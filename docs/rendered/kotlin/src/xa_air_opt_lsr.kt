@@ -394,7 +394,7 @@ private fun xaAirOptLoopLsrUdMap(rbids: Any?, blocks: Any?, acc: Any?): Any? {
     }
 }
 
-// Unions `lin[s] \ defs` for every successor `s` in `ss` into `acc`.
+// Unions `lin[s] \ defs` for every successor `s` in `ss` into `acc` via unordered `map-fold` (zero `map-keys` sort).
 private fun xaAirOptLoopLsrSuccsIn(ss: Any?, lin: Any?, defs: Any?, acc: Any?): Any? {
     if (ss == null) {
         return acc
@@ -404,7 +404,7 @@ private fun xaAirOptLoopLsrSuccsIn(ss: Any?, lin: Any?, defs: Any?, acc: Any?): 
             ss.second,
             lin,
             defs,
-            if (li == null) acc else xaAirOptLicmLvUnion(mapKeys(li), li, defs, acc)
+            if (li == null) acc else xaAirOptLicmLvFoldDiff(li, defs, acc)
         )
     }
 }

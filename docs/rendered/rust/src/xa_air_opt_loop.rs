@@ -3586,38 +3586,40 @@ pub fn xa_air_opt_loop_wf_plan(fx: Val, lp: Val, iv: Val, cks: Val, fcks: Val) -
 pub fn xa_air_opt_loop_wf_conds(wf: Val, am: Val, ms: Val, terms: Val, fx: Val) -> Val {
     let sb = xa_air_opt_loop_emit(ms, "lv_sb", "i64", "l.tc.load", vec![vec![sym("imm-type"), "i64"], vec![sym("imm-sym"), "sandbox"]], fx);
     let cs = xa_air_opt_loop_emit(tail(sb), "lv_sbok", "b1", "l.ne", vec![head(sb), vec![sym("imm-i"), 2]], fx);
-    xa_air_opt_loop_wr_conds(nth(1, wf), am, tail(cs), append(terms, vec![head(cs)]), fx)
+    let r = xa_air_opt_loop_wr_conds_rec(nth(1, wf), am, tail(cs), vec![head(cs)], None, fx);
+    cons(xa_append_fast(terms, reverse(head(r))), tail(r))
 }
 
-/// Emit pairwise `vw != prev` disjointness terms so `lv-wdisp` never enters an unchecked multi-container clone on aliases.
+/// Emit pairwise `vw != prev` disjointness terms onto reversed `rterms` in O(N) (zero quadratic `append`).
 // local
-fn xa_air_opt_loop_wr_disj(vw: Val, prevs: Val, ms: Val, terms: Val, fx: Val) -> Val {
+fn xa_air_opt_loop_wr_disj(vw: Val, prevs: Val, ms: Val, rterms: Val, fx: Val) -> Val {
     if prevs.is_none() {
-        cons(terms, ms)
+        cons(rterms, ms)
     } else {
         let dj = xa_air_opt_loop_emit(ms, "lv_wdj", "b1", "l.ne", vec![vw, head(prevs)], fx);
-        xa_air_opt_loop_wr_disj(vw, tail(prevs), tail(dj), append(terms, vec![head(dj)]), fx)
+        xa_air_opt_loop_wr_disj(vw, tail(prevs), tail(dj), cons(head(dj), rterms), fx)
     }
 }
 
-/// Per-parameter ownership and pairwise disjointness probes over container parameter names `hps`.
+/// Per-parameter ownership and pairwise disjointness probes over container parameter names `hps` onto reversed `rterms`.
 // local
-fn xa_air_opt_loop_wr_conds_rec(hps: Val, am: Val, ms: Val, terms: Val, prevs: Val, fx: Val) -> Val {
+fn xa_air_opt_loop_wr_conds_rec(hps: Val, am: Val, ms: Val, rterms: Val, prevs: Val, fx: Val) -> Val {
     if hps.is_none() {
-        cons(terms, ms)
+        cons(rterms, ms)
     } else {
         let vw = xa_air_opt_loop_emit(ms, "lv_vw", "i64", "l.val.bits", vec![am.get(head(hps))], fx);
         let ob = xa_air_opt_loop_emit(tail(vw), "lv_ob", "i64", "l.sub", vec![head(vw), vec![sym("imm-i"), 5]], fx);
         let ow = xa_air_opt_loop_emit(tail(ob), "lv_ow", "i64", "call.rt", vec![vec![sym("imm-sym"), "rt_w1d_vec_writable"], head(ob)], fx);
         let cw = xa_air_opt_loop_emit(tail(ow), "lv_wok", "b1", "l.ne", vec![head(ow), vec![sym("imm-i"), 0]], fx);
-        let dj = xa_air_opt_loop_wr_disj(head(vw), prevs, tail(cw), append(terms, vec![head(cw)]), fx);
+        let dj = xa_air_opt_loop_wr_disj(head(vw), prevs, tail(cw), cons(head(cw), rterms), fx);
         xa_air_opt_loop_wr_conds_rec(tail(hps), am, tail(dj), head(dj), cons(head(vw), prevs), fx)
     }
 }
 
 /// Per-parameter ownership probes of xa-air-opt-loop-wf-conds over the container parameter names `hps`.
 pub fn xa_air_opt_loop_wr_conds(hps: Val, am: Val, ms: Val, terms: Val, fx: Val) -> Val {
-    xa_air_opt_loop_wr_conds_rec(hps, am, ms, terms, None, fx)
+    let r = xa_air_opt_loop_wr_conds_rec(hps, am, ms, None, None, fx);
+    cons(xa_append_fast(terms, reverse(head(r))), tail(r))
 }
 
 /// Build `(hmap . wmap)` indexing cloned check-block drop counts and probe-block names for O(N) `wf-force`.

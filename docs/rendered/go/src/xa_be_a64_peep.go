@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 239 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 241 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2949,7 +2949,7 @@ func xaBeA64EvSwLoop(v any, os any, ev any, evo any, j any, pp any, c any, acc a
 }
 
 // Index of the first AIR-owned emitted instruction of ev[lo, hi) matching `ins` (exact operands after the first, or
-// for immediate-bearing ops, identical immediate tail after dst/src so shrink-wrap register renames match in order), or -1.
+// for immediate-/tail-bearing ops, identical non-register tail so shrink-wrap register renames match in order), or -1.
 func xaBeA64EvSameOp(ins any, ev any, evo any, lo any, hi any) any {
 	if (lo >= hi) {
 		return -1
@@ -2958,43 +2958,113 @@ func xaBeA64EvSameOp(ins any, ev any, evo any, lo any, hi any) any {
 		(xaListLen(alAt(ev, lo)) == xaListLen(ins)) &&
 		((xaListLen(ins) < 3) ||
 			alEqual(alTail(alTail(alAt(ev, lo))), alTail(alTail(ins))) ||
-			((xaListLen(ins) == 4) &&
+			((xaListLen(ins) == 3) &&
 				alTruthy(member(
 					alHead(ins),
-					[]any{
-						alSym("add-r"),
-						alSym("sub-r"),
-						alSym("adds-r"),
-						alSym("subs-r"),
-						alSym("mul"),
-						alSym("and-r"),
-						alSym("orr-r"),
-						alSym("eor-r"),
-					},
+					[]any{alSym("mvn-r"), alSym("neg-r"), alSym("clz"), alSym("rbit"), alSym("rev"), alSym("rev32")},
 				))) ||
+			((xaListLen(ins) == 4) &&
+				(alTruthy(member(
+						alHead(ins),
+						[]any{
+							alSym("add-r"),
+							alSym("sub-r"),
+							alSym("adds-r"),
+							alSym("subs-r"),
+							alSym("mul"),
+							alSym("and-r"),
+							alSym("bic-r"),
+							alSym("orr-r"),
+							alSym("eor-r"),
+							alSym("orn-r"),
+						},
+					)) ||
+					(alTruthy(member(
+							alHead(ins),
+							[]any{
+								alSym("cmp-r-lsl"),
+								alSym("cmp-r-lsr"),
+								alSym("cmp-r-asr"),
+								alSym("tst-r-lsl"),
+								alSym("tst-r-lsr"),
+								alSym("tst-r-asr"),
+							},
+						)) &&
+						alEqual(nth(3, alAt(ev, lo)), nth(3, ins))))) ||
 			((xaListLen(ins) >= 4) &&
 				alTruthy(member(
 					alHead(ins),
 					[]any{
 						alSym("add-i"),
 						alSym("sub-i"),
+						alSym("add-i12"),
+						alSym("sub-i12"),
 						alSym("adds-i"),
 						alSym("subs-i"),
+						alSym("adds-i12"),
+						alSym("subs-i12"),
+						alSym("ror-i32"),
+						alSym("ror-i64"),
 						alSym("ldur-x"),
 						alSym("ldr-x"),
 						alSym("ldur-w"),
 						alSym("ldr-w"),
+						alSym("ldursw-x"),
+						alSym("ldrsw-x"),
+						alSym("ldur-h"),
+						alSym("ldr-h"),
+						alSym("ldursh-x"),
+						alSym("ldrsh-x"),
+						alSym("ldur-b"),
+						alSym("ldr-b"),
+						alSym("ldursb-x"),
+						alSym("ldrsb-x"),
 						alSym("ldur-d"),
 						alSym("ldr-d"),
 						alSym("ubfm"),
 						alSym("sbfm"),
 						alSym("and-bm"),
+						alSym("and-bm0"),
 						alSym("orr-bm"),
+						alSym("orr-bm0"),
 						alSym("eor-bm"),
+						alSym("eor-bm0"),
 						alSym("tst-bm"),
+						alSym("tst-bm0"),
 					},
 				)) &&
-				alEqual(alTail(alTail(alTail(alAt(ev, lo)))), alTail(alTail(alTail(ins))))))) {
+				alEqual(alTail(alTail(alTail(alAt(ev, lo)))), alTail(alTail(alTail(ins))))) ||
+			((xaListLen(ins) == 5) &&
+				(alTruthy(member(alHead(ins), []any{alSym("csel"), alSym("csinc"), alSym("csinv"), alSym("csneg")})) ||
+					(alTruthy(member(
+							alHead(ins),
+							[]any{
+								alSym("add-r-lsl"),
+								alSym("add-r-lsr"),
+								alSym("add-r-asr"),
+								alSym("sub-r-lsl"),
+								alSym("sub-r-lsr"),
+								alSym("sub-r-asr"),
+								alSym("and-r-lsl"),
+								alSym("and-r-lsr"),
+								alSym("and-r-asr"),
+								alSym("orr-r-lsl"),
+								alSym("orr-r-lsr"),
+								alSym("orr-r-asr"),
+								alSym("eor-r-lsl"),
+								alSym("eor-r-lsr"),
+								alSym("eor-r-asr"),
+								alSym("ldr-rx"),
+								alSym("ldr-rw"),
+								alSym("ldrsw-rx"),
+								alSym("ldr-rh"),
+								alSym("ldrsh-rx"),
+								alSym("ldr-rb"),
+								alSym("ldrsb-rx"),
+								alSym("ldp-off"),
+							},
+						)) &&
+						alEqual(nth(4, alAt(ev, lo)), nth(4, ins))))))) {
 		return lo
 	} else {
 		return xaBeA64EvSameOp(ins, ev, evo, alWrap((lo + 1)), hi)
@@ -5076,8 +5146,28 @@ func xaBeA64EvAnchor(v any, h any, hs any, loc any, afn any, bind any) any {
 	pv0 := func() any { if alTruthy(codeP) { return nil }; return xaBeA64EvPrevRun(hs, alAt(nth(0, h), 0), s, nil) }()
 	pv := func() any { if ((!(pv0 == nil)) && (alAt(nth(0, pv0), 1) == alWrap((alAt(nth(0, h), 1) - 1)))) { return pv0 }; return nil }()
 	nrl := func() any { if (nx == nil) { return "" }; return xaBeA64EvOwnerReg(afn, bind, nth(0, nx)) }()
+	ovfSp := func() any {
+		if ((!alTruthy(codeP)) &&
+			(!(nx == nil)) &&
+			alEqual(loc, "") &&
+			(!(alTruthy(xaBeA64EvHasCallP(v, nth(1, nx), nth(2, nx))))) &&
+			alTruthy(xaBeA64EvOvfBrFusedP(afn, hs, v, alAt(nth(0, h), 0), alAt(nth(0, h), 1)))) {
+			oi := xaBeA64EvAirIns(afn, alAt(nth(0, h), 0), alAt(nth(0, h), 1))
+			od := func() any { if (oi == nil) { return nil }; return xaAirInstDsts(oi) }()
+			soff := func() any { if pairp(od) { return xaBeA64EvRaSlotOff(bind, xaAirVDstName(alHead(od))) }; return 0 }()
+			if (soff <= -16) {
+				return xaBeA64EvSlotSpillDef(v, nth(1, nx), nth(2, nx), soff, alAt(bind, 12))
+			} else {
+				return -1
+			}
+		} else {
+			return -1
+		}
+	}()
 	jn := func() any {
-		if ((nx == nil) ||
+		if (ovfSp >= 0) {
+			return ovfSp
+		} else if ((nx == nil) ||
 			alEqual(loc, "") ||
 			alEqual(nrl, loc) ||
 			alTruthy(xaBeA64EvHasCallP(v, nth(1, nx), nth(2, nx))) ||
@@ -5107,6 +5197,12 @@ func xaBeA64EvAnchor(v any, h any, hs any, loc any, afn any, bind any) any {
 		return jp
 	} else if (jn >= 0) {
 		return jn
+	} else if ((jp >= 0) &&
+		alTruthy(func() any {
+			pi := xaBeA64EvAirIns(afn, alAt(nth(0, pv), 0), alAt(nth(0, pv), 1))
+			return ((!(pi == nil)) && (!(xaBeA64EvCopySrc(pi) == nil)))
+		}())) {
+		return -1
 	} else {
 		return jp
 	}
@@ -5142,6 +5238,30 @@ func xaBeA64EvSpillDef(v any, s any, e any) any {
 		return j
 	} else {
 		return xaBeA64EvLastDupLoop(v, s, e, -1)
+	}
+}
+
+// Index of the last store in v[s, e) writing frame slot `soff <= -16`, or -1.
+// local
+func xaBeA64EvLastSlotStore(v any, s any, e any, soff any, fr any) any {
+	if (e <= s) {
+		return -1
+	} else if alTruthy(xaBeA64EvStoreToSlotP(v, s, alWrap((e - 1)), soff, fr)) {
+		return alWrap((e - 1))
+	} else {
+		return xaBeA64EvLastSlotStore(v, s, alWrap((e - 1)), soff, fr)
+	}
+}
+
+// Def anchor of a value spilled to frame slot `soff <= -16` inside v[s, e): the last write of the register stored to
+// `soff` before that store, or -1.
+func xaBeA64EvSlotSpillDef(v any, s any, e any, soff any, fr any) any {
+	k := xaBeA64EvLastSlotStore(v, s, e, soff, fr)
+	r := func() any { if (k < 0) { return "" }; return xaBeA64EvAnchorReg([]any{alSym("ldur-x"), nth(1, alAt(v, k))}, "") }()
+	if alEqual(r, "") {
+		return -1
+	} else {
+		return xaBeA64EvLastDefBl(v, s, k, r)
 	}
 }
 
@@ -5507,7 +5627,7 @@ func xaBeA64EvDefsLoop(hr any, hs any, v any, afn any, bound any, acc any, bind 
 			if ((d0 == nil) ||
 				alTruthy(xaBeA64EvCallOpP(op)) ||
 				(!(xaBeA64EvCopySrc(ins) == nil)) ||
-				((pass == 1) && (!(alTruthy(xaBeA64EvOvfBrFusedP(afn, hs, alAt(o, 0), alAt(o, 1))))))) {
+				((pass == 1) && (!(alTruthy(xaBeA64EvOvfBrFusedP(afn, hs, v, alAt(o, 0), alAt(o, 1))))))) {
 				return nil
 			} else {
 				x := alGet(alAt(bind, 11), alCons(alAt(o, 0), alAt(o, 1)))
@@ -5601,7 +5721,7 @@ func xaBeA64EvDupAnchors(v any, own any, afn any, hs any, bind any, j any, n any
 			ovfP := alAnd(
 				termP,
 				func() any {
-					return alAnd((idx > 0), func() any { return xaBeA64EvOvfBrFusedP(afn, hs, bid, alWrap((idx - 1))) })
+					return alAnd((idx > 0), func() any { return xaBeA64EvOvfBrFusedP(afn, hs, v, bid, alWrap((idx - 1))) })
 				},
 			)
 			ins := xaBeA64EvAirIns(
@@ -5611,11 +5731,15 @@ func xaBeA64EvDupAnchors(v any, own any, afn any, hs any, bind any, j any, n any
 			)
 			ds := func() any { if ((ins == nil) || (alTruthy(termP) && (!alTruthy(ovfP))) || (!(xaBeA64EvCopySrc(ins) == nil))) { return nil }; return xaAirInstDsts(ins) }()
 			prl := func() any { if (alTruthy(ovfP) && pairp(ds)) { return xaBeA64EvRaReg(bind, xaAirVDstName(alHead(ds))) }; return "" }()
+			psoff := func() any { if (alTruthy(ovfP) && pairp(ds) && alEqual(prl, "")) { return xaBeA64EvRaSlotOff(bind, xaAirVDstName(alHead(ds))) }; return 0 }()
+			ovfSpP := alAnd(ovfP, func() any { return (psoff <= -16) })
 			ja := func() any {
 				if (!pairp(ds)) {
 					return -1
 				} else if (alTruthy(ovfP) && (!(alEqual(prl, "")))) {
 					return xaBeA64EvFirstDef(v, j, e, prl)
+				} else if alTruthy(ovfSpP) {
+					return xaBeA64EvSlotSpillDef(v, j, e, psoff, alAt(bind, 12))
 				} else {
 					return xaBeA64EvLastDupLoop(v, j, e, -1)
 				}
@@ -5630,7 +5754,15 @@ func xaBeA64EvDupAnchors(v any, own any, afn any, hs any, bind any, j any, n any
 				bind,
 				e,
 				n,
-				func() any { if ((ja < 0) || alEqual(r, "") || alTruthy(member(r, []any{"x16", "x17"}))) { return m }; return alPut(m, k, alCons(alCons(ja, r), func() any { if alHas(m, k) { return alGet(m, k) }; return nil }())) }(),
+				func() any {
+					if ((ja < 0) ||
+						alEqual(r, "") ||
+						((!alTruthy(ovfSpP)) && alTruthy(member(r, []any{"x16", "x17"})))) {
+						return m
+					} else {
+						return alPut(m, k, alCons(alCons(ja, r), func() any { if alHas(m, k) { return alGet(m, k) }; return nil }()))
+					}
+				}(),
 			)
 		} else {
 			return xaBeA64EvDupAnchors(v, own, afn, hs, bind, alWrap((j + 1)), n, m)
@@ -5934,11 +6066,19 @@ func xaBeA64EvOvfOpP(op any) any {
 		alEqual(op, "l.sub.c"))
 }
 
-// True when `(bid, idx)` is an empty-range `l.*.ovf`/`l.*.c` fused forwards into the non-empty block terminator `(bid, idx+1)`.
-func xaBeA64EvOvfBrFusedP(afn any, hs any, bid any, idx any) any {
+// True when `(bid, idx)` is a codeless (empty or labels-only) `l.*.ovf`/`l.*.c` fused forwards into the non-empty block terminator `(bid, idx+1)`.
+func xaBeA64EvOvfBrFusedP(afn any, hs any, v any, bid any, idx any) any {
 	ins := xaBeA64EvAirIns(afn, bid, idx)
 	r := func() any { if (ins == nil) { return nil }; return xaBeA64EvRunAt(hs, bid, idx) }()
-	tr := func() any { if (pairp(r) && (nth(1, r) >= nth(2, r)) && alTruthy(xaBeA64EvTermP(afn, bid, alWrap((idx + 1))))) { return xaBeA64EvRunAt(hs, bid, alWrap((idx + 1))) }; return nil }()
+	tr := func() any {
+		if (pairp(r) &&
+			alTruthy(xaBeA64EvLblsOnlyP(v, nth(1, r), nth(2, r))) &&
+			alTruthy(xaBeA64EvTermP(afn, bid, alWrap((idx + 1))))) {
+			return xaBeA64EvRunAt(hs, bid, alWrap((idx + 1)))
+		} else {
+			return nil
+		}
+	}()
 	return alAnd(
 		(!(ins == nil)),
 		func() any {
@@ -5983,75 +6123,85 @@ func xaBeA64EvFusedNextP(afn any, hs any, bind any, o any, rloc any, v any, h an
 								(xaBeA64EvCopySrc(nx) == nil),
 								func() any {
 									return alAnd(
-										(!(alTruthy(xaBeA64EvOvfBrFusedP(afn, hs, alAt(o, 0), alWrap((alAt(o, 1) + 1)))))),
+										(!(cur == nil)),
 										func() any {
 											return alAnd(
-												(!(alEqual(alStr(xaAirVParamType(alHead(ds))), "b1"))),
+												(xaBeA64EvCopySrc(cur) == nil),
 												func() any {
 													return alAnd(
-														(!alTruthy(xaBeA64EvCallOpP(xaBeA64OpStr(xaAirInstOp(nx))))),
+														pairp(cds),
 														func() any {
-															return alOr(
-																((!(alEqual(rn, ""))) && alEqual(rn, rloc)),
+															return alAnd(
+																xaBeA64EvArgsVarP(xaAirInstArgs(nx), xaAirVDstName(alHead(cds))),
 																func() any {
-																	return alOr(
-																		((!(alEqual(rn, ""))) &&
-																			(xaBeA64EvLastDef(v, nth(1, h), nth(2, h), rn) > func() any { if alEqual(rloc, "") { return -1 }; return xaBeA64EvLastDef(v, nth(1, h), nth(2, h), rloc) }())),
+																	return alAnd(
+																		(!(alTruthy(xaBeA64EvOvfBrFusedP(afn, hs, v, alAt(o, 0), alWrap((alAt(o, 1) + 1)))))),
 																		func() any {
-																			return alOr(
-																				alAnd(
-																					(soff <= -16),
-																					func() any {
-																						return alAnd(
-																							pairp(cds),
-																							func() any {
-																								return alAnd(
-																									xaBeA64EvArgsVarP(xaAirInstArgs(nx), xaAirVDstName(alHead(cds))),
-																									func() any {
-																										return alAnd(
-																											(alEqual(rloc, "") || (xaBeA64EvLastDef(v, nth(1, h), nth(2, h), rloc) < 0)),
-																											func() any {
-																												return alAnd(
-																													(!(alTruthy(xaBeA64EvHasCallP(v, nth(1, h), nth(2, h))))),
+																			return alAnd(
+																				(!(alEqual(alStr(xaAirVParamType(alHead(ds))), "b1"))),
+																				func() any {
+																					return alAnd(
+																						(!alTruthy(xaBeA64EvCallOpP(xaBeA64OpStr(xaAirInstOp(nx))))),
+																						func() any {
+																							return alOr(
+																								((!(alEqual(rn, ""))) && alEqual(rn, rloc)),
+																								func() any {
+																									return alOr(
+																										((!(alEqual(rn, ""))) &&
+																											(xaBeA64EvLastDef(v, nth(1, h), nth(2, h), rn) > func() any { if alEqual(rloc, "") { return -1 }; return xaBeA64EvLastDef(v, nth(1, h), nth(2, h), rloc) }())),
+																										func() any {
+																											return alOr(
+																												alAnd(
+																													(soff <= -16),
 																													func() any {
 																														return alAnd(
-																															(!alTruthy(xaBeA64EvCallOpP(xaBeA64OpStr(xaAirInstOp(cur))))),
+																															(alEqual(rloc, "") || (xaBeA64EvLastDef(v, nth(1, h), nth(2, h), rloc) < 0)),
 																															func() any {
 																																return alAnd(
-																																	xaBeA64EvStoreToSlotP(
-																																		v,
-																																		nth(1, h),
-																																		xaBeA64EvLastStore(v, nth(1, h), nth(2, h)),
-																																		soff,
-																																		alAt(bind, 12),
-																																	),
+																																	(!(alTruthy(xaBeA64EvHasCallP(v, nth(1, h), nth(2, h))))),
 																																	func() any {
-																																		return (xaBeA64EvSpillDef(v, nth(1, h), nth(2, h)) >= 0)
+																																		return alAnd(
+																																			(!alTruthy(xaBeA64EvCallOpP(xaBeA64OpStr(xaAirInstOp(cur))))),
+																																			func() any {
+																																				return alAnd(
+																																					xaBeA64EvStoreToSlotP(
+																																						v,
+																																						nth(1, h),
+																																						xaBeA64EvLastStore(v, nth(1, h), nth(2, h)),
+																																						soff,
+																																						alAt(bind, 12),
+																																					),
+																																					func() any {
+																																						return (xaBeA64EvSpillDef(v, nth(1, h), nth(2, h)) >= 0)
+																																					},
+																																				)
+																																			},
+																																		)
 																																	},
 																																)
 																															},
 																														)
 																													},
-																												)
-																											},
-																										)
-																									},
-																								)
-																							},
-																						)
-																					},
-																				),
-																				func() any {
-																					return func() any {
-																						jw := xaBeA64EvLastDef(v, nth(1, h), nth(2, h), "")
-																						return ((!(alEqual(rloc, ""))) &&
-																							(xaBeA64EvLastDef(v, nth(1, h), nth(2, h), rloc) < 0) &&
-																							(jw >= 0) &&
-																							(jw == alWrap((nth(2, h) - 1))) &&
-																							(!(alTruthy(member(xaBeA64EvAnchorReg(alAt(v, jw), ""), []any{"x16", "x17"})))) &&
-																							(!(alTruthy(xaBeA64EvHasCallP(v, nth(1, h), nth(2, h))))) &&
-																							(!alTruthy(xaBeA64EvCallOpP(xaBeA64OpStr(xaAirInstOp(cur))))))
-																					}()
+																												),
+																												func() any {
+																													return func() any {
+																														jw := xaBeA64EvLastDef(v, nth(1, h), nth(2, h), "")
+																														return ((!(alEqual(rloc, ""))) &&
+																															(xaBeA64EvLastDef(v, nth(1, h), nth(2, h), rloc) < 0) &&
+																															(jw >= 0) &&
+																															(jw == alWrap((nth(2, h) - 1))) &&
+																															(!(alTruthy(member(xaBeA64EvAnchorReg(alAt(v, jw), ""), []any{"x16", "x17"})))) &&
+																															(!(alTruthy(xaBeA64EvHasCallP(v, nth(1, h), nth(2, h))))) &&
+																															(!alTruthy(xaBeA64EvCallOpP(xaBeA64OpStr(xaAirInstOp(cur))))))
+																													}()
+																												},
+																											)
+																										},
+																									)
+																								},
+																							)
+																						},
+																					)
 																				},
 																			)
 																		},

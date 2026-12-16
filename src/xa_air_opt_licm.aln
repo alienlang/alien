@@ -987,22 +987,21 @@
     (t (xa-air-opt-licm-lv-exits (cdr es) bm blocks blkidx body msub
          (put sums (fx- -1 (car es)) (vec-ref (xa-air-opt-licm-lv-blk (car es) bm blocks blkidx body (map) msub) 0))))))
 
-;; Adds every key of `src` to the set `dst` unless `minus` holds it.
-(def xa-air-opt-licm-lv-union (ks src minus dst)
-  (cond
-    ((null ks) dst)
-    ((or (has minus (car ks)) (has dst (car ks))) (xa-air-opt-licm-lv-union (cdr ks) src minus dst))
-    (t (xa-air-opt-licm-lv-union (cdr ks) src minus (put dst (car ks) t)))))
+;; Unions every key of `src` not in `minus` into `dst` via expected-O(|src|) unordered `map-fold` (zero `map-keys` sort).
+(def xa-air-opt-licm-lv-fold-diff (src minus dst)
+  (if (or (null src) (fx= (map-len src) 0))
+    dst
+    (map-fold (lambda (d k _v) (if (or (has minus k) (has d k)) d (put d k t))) dst src)))
 
 ;; Live-out set of a block: the live-in sets of its body successors and the uses of its exit blocks.
 (def xa-air-opt-licm-lv-out (succs exits sums lin acc)
   (cond
     ((not (null succs))
      (let ((li (get lin (car succs))))
-       (xa-air-opt-licm-lv-out (cdr succs) exits sums lin (if (null li) acc (xa-air-opt-licm-lv-union (map-keys li) li (map) acc)))))
+       (xa-air-opt-licm-lv-out (cdr succs) exits sums lin (if (null li) acc (xa-air-opt-licm-lv-fold-diff li (map) acc)))))
     ((not (null exits))
      (let ((eu (get sums (fx- -1 (car exits)))))
-       (xa-air-opt-licm-lv-out nil (cdr exits) sums lin (if (null eu) acc (xa-air-opt-licm-lv-union (map-keys eu) eu (map) acc)))))
+       (xa-air-opt-licm-lv-out nil (cdr exits) sums lin (if (null eu) acc (xa-air-opt-licm-lv-fold-diff eu (map) acc)))))
     (t acc)))
 
 ;; One backward pass over the body (`rbids`, reverse RPO): live-in = uses + (live-out - defs). Returns
@@ -1014,8 +1013,7 @@
            (s (get sums b))
            (old (get lin b))
            (out (xa-air-opt-licm-lv-out (vec-ref s 2) (vec-ref s 3) sums lin (map)))
-           (li (xa-air-opt-licm-lv-union (map-keys out) out (vec-ref s 1)
-                 (xa-air-opt-licm-lv-union (map-keys (vec-ref s 0)) (vec-ref s 0) (map) (map))))
+           (li (xa-air-opt-licm-lv-fold-diff out (vec-ref s 1) (vec-ref s 0)))
            (grew (or (null old) (not (fx= (map-len li) (map-len old))))))
       (xa-air-opt-licm-lv-pass (cdr rbids) sums (put lin b li) (or chg grew)))))
 
@@ -1065,6 +1063,19 @@
             (xa-air-opt-licm-pk-add (xa-air-opt-licm-term-vars (xa-air-inst-args ins) nil) msub valtbl
               (xa-air-opt-licm-pk-kill (xa-ffi-cstr-uc-lbls (xa-air-inst-dsts ins) nil) valtbl pk))))))))
 
+;; Adds every live-out key of map `out` directly into pressure counters `pk` via unordered `map-fold` (zero `map-keys` sort).
+(def- xa-air-opt-licm-pk-add-map (out valtbl pk)
+  (if (or (null out) (fx= (map-len out) 0))
+    pk
+    (map-fold
+      (lambda (cur v _val)
+        (if (has (vec-ref cur 0) v)
+          cur
+          (let ((c (xa-air-opt-licm-rclass (xa-air-opt-licm-type-of v valtbl))))
+            (vec (put (vec-ref cur 0) v t) (if (eq c 'gp) (fx+ (vec-ref cur 1) 1) (vec-ref cur 1))
+              (if (eq c 'fp) (fx+ (vec-ref cur 2) 1) (vec-ref cur 2)) (vec-ref cur 3) (vec-ref cur 4)))))
+      pk out)))
+
 ;; Peak GP/FP live counts `(gp . fp)` over the non-cold body blocks, from each block's live-out set backwards.
 (def xa-air-opt-licm-pk-blks (bids bm blocks sums lin hs msub valtbl (gpk i64) (fpk i64))
   (if (null bids)
@@ -1077,7 +1088,7 @@
                (out (xa-air-opt-licm-lv-out (vec-ref s 2) (vec-ref s 3) sums lin (map)))
                (term (xa-air-blk-term blk))
                (pk0 (xa-air-opt-licm-pk-mark
-                      (xa-air-opt-licm-pk-add (map-keys out) (map) valtbl
+                      (xa-air-opt-licm-pk-add-map out valtbl
                         (xa-air-opt-licm-pk-add (if (null term) nil (xa-air-opt-licm-term-vars (xa-air-term-args term) nil))
                           msub valtbl (vec (map) 0 0 0 0)))))
                (insts (get bm b))

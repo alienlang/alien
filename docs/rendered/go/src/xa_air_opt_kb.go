@@ -897,10 +897,23 @@ func xaAirOptKbWidth(ty any) int64 {
 	}
 }
 
-// `(l.zext (type i64) x)` is in [0, 2^w - 1] and `(l.sext (type i64) x)` in [-2^(w-1), 2^(w-1) - 1] for the
-// width w of x's type.
+// `(l.zext (type i64) x)` (or 1-arg `(l.zext x)`) is in `[0, 2^w - 1]` and `(l.sext ... x)` in `[-2^(w-1), 2^(w-1) - 1]`.
 func xaAirOptKbExt(zextP any, args any, valtbl any) any {
-	w := xaAirOptKbWidth(xaAirVOpType(nth(1, args), valtbl))
+	hasTy := (pairp(args) && alEq(xaAirVOpTag(alHead(args)), alSym("imm-type")))
+	src := func() any {
+		if alTruthy(hasTy) {
+			if pairp(alTail(args)) {
+				return nth(1, args)
+			} else {
+				return nil
+			}
+		} else if pairp(args) {
+			return alHead(args)
+		} else {
+			return nil
+		}
+	}()
+	w := func() any { if (src == nil) { return 0 }; return xaAirOptKbWidth(xaAirVOpType(src, valtbl)) }()
 	if (w == 0) {
 		return nil
 	} else if alTruthy(zextP) {

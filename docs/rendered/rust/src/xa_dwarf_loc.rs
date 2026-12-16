@@ -2314,7 +2314,7 @@ pub fn xa_dwl_clip_outer(done: Val, nm: Val, inner_s: Val, inner_e: Val, acc: Va
 /// any overlapping earlier binding of the same name while preserving disjoint sibling-branch bindings.
 pub fn xa_dwl_resolve_shadows(raws: Val, seen: Val, done: Val) -> Val {
     if raws.is_none() {
-        done
+        reverse(done)
     } else {
         let it = head(raws);
         let nm = al_at(it, 0);
@@ -2330,9 +2330,9 @@ pub fn xa_dwl_resolve_shadows(raws: Val, seen: Val, done: Val) -> Val {
                 al_at(it, 6),
                 true
             ];
-            xa_dwl_resolve_shadows(tail(raws), seen, append(done1, vec![nit]))
+            xa_dwl_resolve_shadows(tail(raws), seen, cons(nit, done1))
         } else {
-            xa_dwl_resolve_shadows(tail(raws), map_put(seen, nm, true), append(done, vec![it]))
+            xa_dwl_resolve_shadows(tail(raws), map_put(seen, nm, true), cons(it, done))
         }
     }
 }

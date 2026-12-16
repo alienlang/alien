@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 266 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 267 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -160,6 +160,13 @@ func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
 func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
+func alMapFold[A any, K comparable, V any](fn func(A, K, V) A, init A, m map[K]V) A {
+	acc := init
+	for k, v := range m {
+		acc = fn(acc, k, v)
+	}
+	return acc
+}
 func alPut(m any, k, v any) any {
 	if mp, ok := m.(map[any]any); ok {
 		out := make(map[any]any, len(mp)+1)
@@ -3931,7 +3938,7 @@ func xaAirPwfGcUbdb(insts []any, i int64, n int64, term any, tm any, ub any, db 
 	}
 }
 
-// Union of the live-in sets lin of the blocks of the successor list ss, added to acc.
+// Union of the live-in sets lin of the blocks of the successor list ss, added to acc (O(K) unordered `map-fold`).
 func xaAirPwfGcOut(ss any, lin any, acc any) any {
 	if (ss == nil) {
 		return acc
@@ -3940,7 +3947,19 @@ func xaAirPwfGcOut(ss any, lin any, acc any) any {
 		return xaAirPwfGcOut(
 			alTail(ss),
 			lin,
-			func() any { if (s == nil) { return acc }; return xaAirOptLicmOptionalLoop(mapKeys(s), map[any]any{}, acc) }(),
+			func() any {
+				if ((s == nil) || (alLen(s) == 0)) {
+					return acc
+				} else {
+					return alMapFold(func(d any, k any, _v any) any {
+						if alHas(d, k) {
+							return d
+						} else {
+							return alPut(d, k, true)
+						}
+					}, acc, s)
+				}
+			}(),
 		)
 	}
 }
@@ -3949,11 +3968,33 @@ func xaAirPwfGcOut(ss any, lin any, acc any) any {
 // not define (ubdm: block -> `(ub . db)`, lin: block -> live-in set).
 func xaAirPwfGcTop(b int64, blocks []any, blkidx any, ubdm any, lin any) any {
 	ud := alGet(ubdm, b)
-	return xaAirOptLicmOptionalLoop(
-		mapKeys(xaAirPwfGcOut(xaAirOptBlkSuccsOpt(alVecRef(blocks, b), blkidx, nil), lin, map[any]any{})),
-		alTail(ud),
-		alHead(ud),
-	)
+	out := xaAirPwfGcOut(xaAirOptBlkSuccsOpt(alVecRef(blocks, b), blkidx, nil), lin, map[any]any{})
+	db := alTail(ud)
+	if (alLen(out) == 0) {
+		return alHead(ud)
+	} else {
+		return alMapFold(func(d any, k any, _v any) any {
+			if (alHas(db, k) || alHas(d, k)) {
+				return d
+			} else {
+				return alPut(d, k, true)
+			}
+		}, alHead(ud), out)
+	}
+}
+
+// Removes block parameters `ps` from live set `m` in O(|ps|) without copying or sorting `m`.
+// local
+func xaAirPwfGcDelParams(ps any, m any) any {
+	if ((ps == nil) || (alLen(m) == 0)) {
+		return m
+	} else {
+		nm := xaAirVParamName(alHead(ps))
+		return xaAirPwfGcDelParams(
+			alTail(ps),
+			func() any { if alHas(m, nm) { return alDel(m, nm) }; return m }(),
+		)
+	}
 }
 
 // One backward liveness round over the block list ord; returns `(lin . changed)`. A block's live-in set is its top
@@ -3964,11 +4005,7 @@ func xaAirPwfGcLiveRound(ord any, blocks []any, blkidx any, ubdm any, lin any, c
 	} else {
 		b := alHead(ord)
 		top := xaAirPwfGcTop(b, blocks, blkidx, ubdm, lin)
-		in := xaAirOptLicmOptionalLoop(
-			mapKeys(top),
-			xaBeLeafNnzPmap(xaAirBlkParams(alVecRef(blocks, b)), map[any]any{}),
-			map[any]any{},
-		)
+		in := xaAirPwfGcDelParams(xaAirBlkParams(alVecRef(blocks, b)), top)
 		old := alGet(lin, b)
 		if (alLen(in) > func() any { if (old == nil) { return 0 }; return alLen(old) }()) {
 			return xaAirPwfGcLiveRound(alTail(ord), blocks, blkidx, ubdm, alPut(lin, b, in), true)

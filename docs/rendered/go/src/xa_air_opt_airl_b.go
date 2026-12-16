@@ -941,7 +941,7 @@ func xaAirOptGvnInsts(insts []any, i int64, n int64, av any, cold any, subst any
 			if (alTruthy(one) &&
 				((facts == nil) ||
 					(!(alTruthy(xaAirOptTagsHasP(facts, "unique")) || alTruthy(xaAirOptTagsHasP(facts, "young"))))) &&
-				(!alTruthy(xaAirOptGvnSpecialAttrsP(attrs)))) {
+				((attrs == nil) || (!alTruthy(xaAirOptGvnSpecialAttrsP(attrs))))) {
 				if alTruthy(sbLoad) {
 					return xaAirOptGvnSandboxKey(iargs, attrs)
 				} else if ((vctx1 == nil) || (alLen(nth(0, vctx1)) == 0)) {
@@ -953,17 +953,31 @@ func xaAirOptGvnInsts(insts []any, i int64, n int64, av any, cold any, subst any
 				return nil
 			}
 		}()
-		key := func() any { if (alTruthy(cold) && alTruthy(xaAirOptGvnArithKeyP(key0))) { return nil }; return key0 }()
+		key := func() any { if (alTruthy(cold) && (!(key0 == nil)) && alTruthy(xaAirOptGvnArithKeyP(key0))) { return nil }; return key0 }()
 		subChg := alOr(chg, func() any { return (!(alEq(orig, ins))) })
 		if (key == nil) {
+			isAexit := alEqual(op, "h.arena.exit")
+			isSt := ((!alTruthy(hi)) && (attrs == nil) && (alEqual(op, "l.store") || alEqual(op, "l.storex")))
+			lb1Ne := (alLen(lb1) > 0)
+			barP := alAnd(
+				alOr(avNonempty, func() any { return lb1Ne }),
+				func() any {
+					return alAnd(
+						(!alTruthy(isAexit)),
+						func() any {
+							return alAnd((!alTruthy(isSt)), func() any { return xaAirOptGvnBarrierP(op, attrs) })
+						},
+					)
+				},
+			)
 			next := func() any {
 				if (!alTruthy(avNonempty)) {
 					return av
-				} else if alEqual(op, "h.arena.exit") {
+				} else if alTruthy(isAexit) {
 					return xaAirOptGvnAvEmpty()
-				} else if ((!alTruthy(hi)) && (attrs == nil) && (alEqual(op, "l.store") || alEqual(op, "l.storex"))) {
+				} else if alTruthy(isSt) {
 					return xaAirOptGvnFilterStore(av, op, xaAirInstArgs(ins), valtbl)
-				} else if alTruthy(xaAirOptGvnBarrierP(op, attrs)) {
+				} else if alTruthy(barP) {
 					return xaAirOptGvnOnBarrier(op, attrs, av, vctx1, valtbl)
 				} else {
 					return av
@@ -991,7 +1005,7 @@ func xaAirOptGvnInsts(insts []any, i int64, n int64, av any, cold any, subst any
 				hi,
 				valtbl,
 				vctx1,
-				xaAirOptGvnLb1Next(op, attrs, lb1),
+				func() any { if (alTruthy(lb1Ne) && (alTruthy(isAexit) || alTruthy(isSt) || alTruthy(barP))) { return map[any]any{} }; return lb1 }(),
 			)
 		} else {
 			dst := alHead(dsts)

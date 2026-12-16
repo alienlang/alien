@@ -792,10 +792,23 @@ xa_air_opt_kb_width(Ty) ->
         end
     end.
 
-%% `(l.zext (type i64) x)` is in [0, 2^w - 1] and `(l.sext (type i64) x)` in [-2^(w-1), 2^(w-1) - 1] for the
-%% width w of x's type.
+%% `(l.zext (type i64) x)` (or 1-arg `(l.zext x)`) is in `[0, 2^w - 1]` and `(l.sext ... x)` in `[-2^(w-1), 2^(w-1) - 1]`.
 xa_air_opt_kb_ext(ZextP, Args, Valtbl) ->
-    W = xa_air_opt_kb_width(xa_air_v_op_type(al_nth(1, Args), Valtbl)),
+    HasTy = ((is_list(Args) andalso Args =/= []) andalso (xa_air_v_op_tag(al_car(Args)) =:= 'imm-type')),
+    Src = case al_truthy(HasTy) of
+        true -> case al_pairp(al_cdr(Args)) of
+            true -> al_nth(1, Args);
+            false -> nil
+        end;
+        false -> case (is_list(Args) andalso Args =/= []) of
+            true -> al_car(Args);
+            false -> nil
+        end
+    end,
+    W = case (Src =:= nil orelse Src =:= []) of
+        true -> 0;
+        false -> xa_air_opt_kb_width(xa_air_v_op_type(Src, Valtbl))
+    end,
     case (W =:= 0) of
         true -> nil;
         false -> case al_truthy(ZextP) of

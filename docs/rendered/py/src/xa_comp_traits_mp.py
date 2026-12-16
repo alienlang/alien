@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 229 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 231 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2578,17 +2578,26 @@ def xa_trmp_iface_inh_methods(ms, tlow, comp, pimpl, ctx):
     else:
         return xa_trmp_inh_loop(xa_trmp_defaulted(nth(2, r), None), ms, tlow, comp, ms)
 
-# Appends `(name helper)` for each defaulted method name the method list lacks.
-def xa_trmp_inh_loop(dfs, ms, tlow, comp, acc):
+# Collects `(name helper)` for each defaulted method the method list lacks in reverse, appending once in O(N).
+# local
+def xa_trmp_inh_loop_rev(dfs, ms, tlow, comp, add_rev):
     if (pairp(dfs) is None):
-        return acc
+        return add_rev
     elif al_truthy(xa_trmp_ms_has_p(xa_tr_base_name(head(dfs)), ms)):
-        return xa_trmp_inh_loop(tail(dfs), ms, tlow, comp, acc)
+        return xa_trmp_inh_loop_rev(tail(dfs), ms, tlow, comp, add_rev)
     else:
-        return xa_trmp_inh_loop(tail(dfs), ms, tlow, comp, xa_append_fast(
-            acc,
-            [[xa_tr_base_name(head(dfs)), xa_tr_impl_name_c(tlow, comp, xa_tr_base_name(head(dfs)))]]
+        return xa_trmp_inh_loop_rev(tail(dfs), ms, tlow, comp, cons(
+            [xa_tr_base_name(head(dfs)), xa_tr_impl_name_c(tlow, comp, xa_tr_base_name(head(dfs)))],
+            add_rev
         ))
+
+# Appends `(name helper)` for each defaulted method name the method list lacks in O(N).
+def xa_trmp_inh_loop(dfs, ms, tlow, comp, acc):
+    add_rev = xa_trmp_inh_loop_rev(dfs, ms, tlow, comp, None)
+    if (add_rev is None):
+        return acc
+    else:
+        return xa_append_fast(acc, reverse(add_rev))
 
 # Tests whether a published method list names a method.
 def xa_trmp_ms_has_p(nm, ms):
@@ -2605,10 +2614,11 @@ def xa_trmp_ms_has_p(nm, ms):
 def xa_trmp_iface_add_inherited(forms, defs):
     return xa_trmp_inh_defs(forms, forms, defs)
 
-# Walk of `xa-trmp-iface-add-inherited`.
-def xa_trmp_inh_defs(fs, forms, acc):
+# Linear O(N) collector for `xa-trmp-inh-defs` accumulating inherited stubs in reverse before one append.
+# local
+def xa_trmp_inh_defs_rev(fs, forms, add_rev):
     if (pairp(fs) is None):
-        return acc
+        return add_rev
     else:
         f = head(fs)
         ok = (
@@ -2622,7 +2632,15 @@ def xa_trmp_inh_defs(fs, forms, acc):
             if (al_truthy(h) and symbolp(head(h)))
             else None
         )
-        return xa_trmp_inh_defs(tail(fs), forms, (acc if (tf is None) else xa_append_fast(acc, xa_trmp_inh_stubs(f, h, tf))))
+        return xa_trmp_inh_defs_rev(tail(fs), forms, (add_rev if (tf is None) else xa_rev_prepend(xa_trmp_inh_stubs(f, h, tf), add_rev)))
+
+# Walk of `xa-trmp-iface-add-inherited` (O(N), zero quadratic copying of `acc`).
+def xa_trmp_inh_defs(fs, forms, acc):
+    add_rev = xa_trmp_inh_defs_rev(fs, forms, None)
+    if (add_rev is None):
+        return acc
+    else:
+        return xa_append_fast(acc, reverse(add_rev))
 
 # The `(trait ...)` form of a unit declaring a trait, or nil.
 def xa_trmp_find_trait_form(tlow, fs):

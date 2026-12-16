@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 208 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 211 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2606,30 +2606,48 @@ func xaAirOptLvMsGpairs(gs any, rest any, ps any) any {
 	}
 }
 
-// Value trees of every lane group of `gs`, appended in group order.
-func xaAirOptLvMsTrees(gs any, acc any) any {
+// Value trees of every lane group of `gs`, collected in O(N) via `xa-rev-prepend` + `reverse`.
+// local
+func xaAirOptLvMsTreesRev(gs any, revAcc any) any {
 	if (gs == nil) {
-		return acc
+		return reverse(revAcc)
 	} else {
-		return xaAirOptLvMsTrees(alTail(gs), append(acc, alVecRef(alHead(gs), 4)))
+		return xaAirOptLvMsTreesRev(alTail(gs), xaRevPrepend(alVecRef(alHead(gs), 4), revAcc))
 	}
 }
 
-// Lane groups `gs` with field 7 set: true when a single-latch group's vector no later group's value trees load, so
-// its stores may follow its own values at once (other vectors are proven distinct); two-latch groups store last.
-func xaAirOptLvMsEarly(gs any, mode any, acc any) any {
-	if (gs == nil) {
-		return reverse(acc)
+func xaAirOptLvMsTrees(gs any, acc any) any {
+	ts := xaAirOptLvMsTreesRev(gs, nil)
+	if (acc == nil) {
+		return ts
 	} else {
-		gr := alHead(gs)
-		ok := (alEq(mode, alSym("s")) &&
-			(!(alTruthy(xaAirOptLvMmtRefP(
-				alHead(xaAirOptLvVtLeaves(xaAirOptLvMsTrees(alTail(gs), nil), nil, nil)),
-				alVecRef(gr, 2),
-			)))))
-		return xaAirOptLvMsEarly(
-			alTail(gs),
+		return xaAppendFast(acc, ts)
+	}
+}
+
+// Adds `(nth 1 leaf)` for every load leaf in `lds` to set `m`.
+// local
+func xaAirOptLvMsLdsPut(lds any, m any) any {
+	if (lds == nil) {
+		return m
+	} else {
+		return xaAirOptLvMsLdsPut(alTail(lds), alPut(m, nth(1, alHead(lds)), true))
+	}
+}
+
+// Backward suffix walk for `xa-air-opt-lv-ms-early`: O(G) total tree visits instead of O(G^2).
+// local
+func xaAirOptLvMsEarlyRev(rgs any, mode any, later any, acc any) any {
+	if (rgs == nil) {
+		return acc
+	} else {
+		gr := alHead(rgs)
+		ok := (alEq(mode, alSym("s")) && (!(alHas(later, alVecRef(gr, 2)))))
+		later1 := func() any { if (alEq(mode, alSym("s")) && (!(alTail(rgs) == nil))) { return xaAirOptLvMsLdsPut(alHead(xaAirOptLvVtLeaves(alVecRef(gr, 4), nil, nil)), later) }; return later }()
+		return xaAirOptLvMsEarlyRev(
+			alTail(rgs),
 			mode,
+			later1,
 			alCons([]any{
 				alVecRef(gr, 0),
 				alVecRef(gr, 1),
@@ -2641,6 +2659,17 @@ func xaAirOptLvMsEarly(gs any, mode any, acc any) any {
 				ok,
 			}, acc),
 		)
+	}
+}
+
+// Lane groups `gs` with field 7 set: true when a single-latch group's vector no later group's value trees load, so
+// its stores may follow its own values at once (other vectors are proven distinct); two-latch groups store last.
+func xaAirOptLvMsEarly(gs any, mode any, acc any) any {
+	res := xaAirOptLvMsEarlyRev(reverse(gs), mode, map[any]any{}, nil)
+	if (acc == nil) {
+		return res
+	} else {
+		return xaAppendFast(reverse(acc), res)
 	}
 }
 

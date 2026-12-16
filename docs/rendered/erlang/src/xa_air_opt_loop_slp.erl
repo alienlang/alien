@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 208 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 211 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_air_opt_lv_u_rel/2, xa_air_opt_lv_u_xside/3, xa_air_opt_lv_u_guard/2, xa_air_opt_lv_u_disj_p/3, xa_air_opt_lv_u_rec/3, xa_air_opt_lv_u_iv/3, xa_air_opt_lv_u_res/3, xa_air_opt_lv_u_lenld_p/3, xa_air_opt_lv_u_class/3, xa_air_opt_lv_u_ws/3, xa_air_opt_lv_u_inst/4, xa_air_opt_lv_u_insts/5, xa_air_opt_lv_u_chk/3, xa_air_opt_lv_u_next/4, xa_air_opt_lv_u_bind/3, xa_air_opt_lv_u_args/4, xa_air_opt_lv_u_walk/6, xa_air_opt_lv_u_run/5, xa_air_opt_lv_u_hinv/5, xa_air_opt_lv_ev/6, xa_air_opt_lv_ev_var/6, xa_air_opt_lv_ev_ins/6, xa_air_opt_lv_ev_args/10, xa_air_opt_lv_ev_factor/3, xa_air_opt_lv_ev_op/10, xa_air_opt_lv_u_noflags/4, xa_air_opt_lv_sk/3, xa_air_opt_lv_sks/4, xa_air_opt_lv_small/1, xa_air_opt_lv_u_bkey/2, xa_air_opt_lv_u_bgroups/4, xa_air_opt_lv_u_bidx/7, xa_air_opt_lv_u_bconds/8, xa_air_opt_lv_u_ults/5, xa_air_opt_lv_u_wchks/5, xa_air_opt_lv_u_hoist/7, xa_air_opt_lv_cn/3, xa_air_opt_lv_cn_var/3, xa_air_opt_lv_cn_comb/3, xa_air_opt_lv_cn_sar/2, xa_air_opt_lv_m8_p/2, xa_air_opt_lv_bpos/3, xa_air_opt_lv_mem/2, xa_air_opt_lv_vt/5, xa_air_opt_lv_vt_op/5, xa_air_opt_lv_vt_eq/3, xa_air_opt_lv_vt_leaves/3, xa_air_opt_lv_slp_ents/3, xa_air_opt_lv_slp_min/2, xa_air_opt_lv_slp_lanes/6, xa_air_opt_lv_slp_trees/9, xa_air_opt_lv_slp_unwritten_p/3, xa_air_opt_lv_ms_same_p/5, xa_air_opt_lv_pair_plus_/3, xa_air_opt_lv_ms_x/7, xa_air_opt_lv_ms_alias/11, xa_air_opt_lv_ms_gpairs/3, xa_air_opt_lv_ms_trees/2, xa_air_opt_lv_ms_early/3, xa_air_opt_lv_nn_scan/2, xa_air_opt_lv_ms_plan/8, xa_air_opt_lv_slp_idx_key/3, xa_air_opt_lv_slp_chk/4, xa_air_opt_lv_slp_st_chk_p/4, xa_air_opt_lv_slp_part/3, xa_air_opt_lv_slp_part_out/3, xa_air_opt_lv_slp_gbuild/5, xa_air_opt_lv_slp_plan/2, xa_air_opt_lv_sv_boff/7, xa_air_opt_lv_sv/8, xa_air_opt_lv_sv_op/8, xa_air_opt_lv_sv_fmsub/8, xa_air_opt_lv_sv_comm_p/5, xa_air_opt_lv_sv_rebc/6, xa_air_opt_lv_slp_keep/3, xa_air_opt_lv_slp_pre/9, xa_air_opt_lv_slp_groups/9, xa_air_opt_lv_slp_gk/10, xa_air_opt_lv_slp_stores/5, xa_air_opt_lv_u_addk/1, xa_air_opt_lv_u_fold_idx/5, xa_air_opt_lv_u_items/2, xa_air_opt_lv_u_fold/3, xa_air_opt_lv_u_body/9, xa_air_opt_lv_u_sink/2, xa_air_opt_lv_u_sink_scan/4, xa_air_opt_lv_u_sink_op_p/1, xa_air_opt_lv_u_sink_pick/4, xa_air_opt_lv_u_d1/5, xa_air_opt_lv_u_route/5, xa_air_opt_lv_u_routes/7, xa_air_opt_lv_u_rsel/8, xa_air_opt_lv_u_pfx/7, xa_air_opt_lv_u_d2/8, xa_air_opt_lv_u_build/9, xa_air_opt_lv_slp_nn/6, xa_air_opt_lv_u_arm/15, xa_air_opt_lv_u_dual_names/3, xa_air_opt_lv_u_dual/10, xa_air_opt_lv_u_dual_asm/10, xa_air_opt_lv_mark_wfh/1, xa_air_opt_lv_u_has_w_p/1, xa_air_opt_lv_u_slp/9, xa_air_opt_lv_w4_plan/1, xa_air_opt_lv_w4_ety_p/2, xa_air_opt_lv_w4_ops_p/3, xa_air_opt_lv_w4_gs_p/2, xa_air_opt_lv_press_ok_p/7, xa_air_opt_lv_press/5, xa_air_opt_lv_press_gvn/6, xa_air_opt_lv_press_scan/7, xa_air_opt_lv_press_live_p/2, xa_air_opt_lv_press_use/6, xa_air_opt_lv_press_kill/2, xa_air_opt_lv_ps_set/3, xa_air_opt_lv_press_defs/4, xa_air_opt_lv_press_ds/2, xa_air_opt_lv_press_of/5, xa_air_opt_lv_press_cls/1, xa_air_opt_lv_dv/4, xa_air_opt_lv_dv1/4, xa_air_opt_lv_dv2/4, xa_air_opt_lv_s_gbuild/8, xa_air_opt_lv_s_plan/4, xa_air_opt_lv_s_try/4, xa_air_opt_lv_u_facc_p/4, xa_air_opt_lv_u_try/3, xa_air_opt_loop_ffi_cold_p/2, xa_air_opt_loop_ffi_check/4, xa_air_opt_loop_ffi_checks/5, xa_air_opt_loop_ffi_fmap/2, xa_air_opt_loop_ffi_force/4, xa_air_opt_loop_ffi_conds/8, xa_air_opt_lv_id_fwd_p/3, xa_air_opt_lv_any_tramp_p/3, xa_air_opt_lv_id_tramps/8, xa_air_opt_lv_tramp_tgt/4, xa_air_opt_lv_tramp_res/3, xa_air_opt_lv_tramp_rw/5, xa_air_opt_lv_id_tramp_fn/1, xa_air_opt_lv_try_f64_red/4, xa_air_opt_lv_cache_sel_match_p/6, xa_air_opt_lv_fmm_cache_la_ok_p/5, xa_air_opt_lv_fmm_cidxs_ok_p/2, xa_air_opt_lv_sv_ic/4]).
 
@@ -2667,28 +2667,45 @@ xa_air_opt_lv_ms_gpairs(Gs, Rest, Ps) ->
         end
     end.
 
-%% Value trees of every lane group of `gs`, appended in group order.
-xa_air_opt_lv_ms_trees(Gs, Acc) ->
+%% Value trees of every lane group of `gs`, collected in O(N) via `xa-rev-prepend` + `reverse`.
+% local
+xa_air_opt_lv_ms_trees_rev(Gs, RevAcc) ->
     case (Gs =:= nil orelse Gs =:= []) of
-        true -> Acc;
-        false -> xa_air_opt_lv_ms_trees(al_cdr(Gs), (Acc ++ al_at(al_car(Gs), 4)))
+        true -> lists:reverse(RevAcc);
+        false -> xa_air_opt_lv_ms_trees_rev(al_cdr(Gs), xa_rev_prepend(al_at(al_car(Gs), 4), RevAcc))
     end.
 
-%% Lane groups `gs` with field 7 set: true when a single-latch group's vector no later group's value trees load, so
-%% its stores may follow its own values at once (other vectors are proven distinct); two-latch groups store last.
-xa_air_opt_lv_ms_early(Gs, Mode, Acc) ->
-    case (Gs =:= nil orelse Gs =:= []) of
-        true -> lists:reverse(Acc);
+xa_air_opt_lv_ms_trees(Gs, Acc) ->
+    Ts = xa_air_opt_lv_ms_trees_rev(Gs, nil),
+    case (Acc =:= nil orelse Acc =:= []) of
+        true -> Ts;
+        false -> xa_append_fast(Acc, Ts)
+    end.
+
+%% Adds `(nth 1 leaf)` for every load leaf in `lds` to set `m`.
+% local
+xa_air_opt_lv_ms_lds_put(Lds, M) ->
+    case (Lds =:= nil orelse Lds =:= []) of
+        true -> M;
+        false -> xa_air_opt_lv_ms_lds_put(al_cdr(Lds), al_put(M, al_nth(1, al_car(Lds)), true))
+    end.
+
+%% Backward suffix walk for `xa-air-opt-lv-ms-early`: O(G) total tree visits instead of O(G^2).
+% local
+xa_air_opt_lv_ms_early_rev(Rgs, Mode, Later, Acc) ->
+    case (Rgs =:= nil orelse Rgs =:= []) of
+        true -> Acc;
         false ->
-            Gr = al_car(Gs),
-            Ok = ((Mode =:= s) andalso
-                (not al_truthy(xa_air_opt_lv_mmt_ref_p(
-                    al_car(xa_air_opt_lv_vt_leaves(xa_air_opt_lv_ms_trees(al_cdr(Gs), nil), nil, nil)),
-                    al_at(Gr, 2)
-                )))),
-            xa_air_opt_lv_ms_early(
-                al_cdr(Gs),
+            Gr = al_car(Rgs),
+            Ok = ((Mode =:= s) andalso (not maps:is_key(al_at(Gr, 2), Later))),
+            Later1 = case ((Mode =:= s) andalso (not al_null(al_cdr(Rgs)))) of
+                true -> xa_air_opt_lv_ms_lds_put(al_car(xa_air_opt_lv_vt_leaves(al_at(Gr, 4), nil, nil)), Later);
+                false -> Later
+            end,
+            xa_air_opt_lv_ms_early_rev(
+                al_cdr(Rgs),
                 Mode,
+                Later1,
                 al_cons(al_vec([
                     al_at(Gr, 0),
                     al_at(Gr, 1),
@@ -2700,6 +2717,15 @@ xa_air_opt_lv_ms_early(Gs, Mode, Acc) ->
                     Ok
                 ]), Acc)
             )
+    end.
+
+%% Lane groups `gs` with field 7 set: true when a single-latch group's vector no later group's value trees load, so
+%% its stores may follow its own values at once (other vectors are proven distinct); two-latch groups store last.
+xa_air_opt_lv_ms_early(Gs, Mode, Acc) ->
+    Res = xa_air_opt_lv_ms_early_rev(lists:reverse(Gs), Mode, #{}, nil),
+    case (Acc =:= nil orelse Acc =:= []) of
+        true -> Res;
+        false -> xa_append_fast(lists:reverse(Acc), Res)
     end.
 
 %% Invariant first operands (deduplicated) of the `v.add`/`v.mul` nodes of the value trees in worklist `wl`.

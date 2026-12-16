@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 114 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 116 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_trxu_tdef_name/2, xa_trxu_tdef_name_p/1, xa_trxu_pimpl_head_p/1, xa_trxu_tdef_head_p/1, xa_trxu_seed_vfields/3, xa_trxu_note_vfields/4, xa_trxu_meta_vdecls/3, xa_trxu_zip_fields/3, xa_trxu_meta_p/1, xa_trxu_own_traits/2, xa_trxu_pass_a_post/2, xa_trxu_tdef_traits/4, xa_trxu_tdef_methods/5, xa_trxu_tdef_def/4, xa_trxu_drop_tdefs/2, xa_trxu_has_tdefs_p/1, xa_trxu_strip_tdefs/1, xa_trxu_maybe_form_p/2, xa_trxu_any_dmethod_p/1, xa_trxu_spec_table/2, xa_trxu_local_pimpls/3, xa_trxu_pp_recs/3, xa_trxu_p_rec/4, xa_trxu_pub_ivars/2, xa_trxu_pick_defs/3, xa_trxu_bimpl_names/4, xa_trxu_roots_closure/4, xa_trxu_group_links/3, xa_trxu_group_frees/3, xa_trxu_plan_pimpls/8, xa_trxu_refusal/1, xa_trxu_plan_tdefs/7, xa_trxu_plan_xu/6, xa_trxu_seed_tdef/2, xa_trxu_inherit_x/9, xa_trxu_fwd_mrec/2, xa_trxu_param_syms/2, xa_trxu_tdef_known_p/3, xa_trxu_norm_recs/2, xa_trxu_norm_defs/4, xa_trxu_seed_b/2, xa_trxu_owners/3, xa_trxu_seed_pimpl/2, xa_trxu_seed_p1/4, xa_trxu_sym_list_p/1, xa_trxu_seed_pp/3, xa_trxu_find_old_pimpl/3, xa_trxu_seed_pp_old/3, xa_trxu_split_pp/4, xa_trxu_pimpl_refusal/3, xa_trxu_refused/3, xa_trxu_gen_owner/2, xa_trxu_tname_p/1, xa_trxu_comp_p/1, xa_trxu_comp_loop/3, xa_trxu_owner_p/1, xa_trxu_ivars_p/2, xa_trxu_strs_p/1, xa_trxu_targets_p/1, xa_trxu_bdef_p/2, xa_trxu_bdefs_p/3, xa_trxu_links_p/2, xa_trxu_valid_meta_p/1, xa_trxu_meth_p/1, xa_trxu_iface_inh/3, xa_trxu_inh_walk/4, xa_trxu_find_trait_meta/2, xa_trxu_tdef_methods_of/3, xa_trxu_xinh_stubs/4, xa_trxu_xinh_sigma/2, xa_trxu_impl_sigma/2, xa_trxu_xinh_loop/9, xa_trxu_xinh_stub/5, xa_trxu_stub_params/5, xa_trxu_subst/3, xa_trxu_subst1/3, xa_trxu_bind_of/2, xa_trxu_metas_inh/4, xa_trxu_meta_inh/3, xa_trxu_defaulted_of/3, xa_trxu_form_defaults/2, xa_trxu_mangled_pfx/1, xa_trxu_add_inh/4, xa_trxu_gid_ctx/4, xa_trxu_gid/4, xa_trxu_gen_list/5, xa_trxu_gen_set/2, xa_trxu_ref_map/3, xa_trxu_mentions/3, xa_trxu_reach/3, xa_trxu_push_new/3, xa_trxu_group_loop/4, xa_trxu_all_gen/2, xa_trxu_scc_members/5, xa_trxu_group_put/2, xa_trxu_order/1, xa_trxu_order_keys/3, xa_trxu_anon/3, xa_trxu_replace/5, xa_trxu_delim_p/2, xa_trxu_group_text/4, xa_trxu_index_refs/3, xa_trxu_group_assign/4, xa_trxu_tnames_p/1, xa_trxu_ivars_in_p/2, xa_trxu_targets_comp/3, xa_trxu_pimpl_shape_ok_p/3, xa_trxu_pub_recs/4, xa_trxu_chk_pub_link/3, xa_trxu_seed_sigs/3, xa_trxu_seed_sig/4, xa_trxu_stub_sig/2, xa_trxu_plain_hdr_p/1, xa_trxu_xf_ty/4]).
 
@@ -1140,10 +1140,11 @@ xa_trxu_meth_p(S) ->
 xa_trxu_iface_inh(Forms, Ifm, Defs) ->
     xa_trxu_inh_walk(Forms, Forms, Ifm, Defs).
 
-%% Walk of `xa-trxu-iface-inh`.
-xa_trxu_inh_walk(Fs, Forms, Ifm, Acc) ->
+%% Linear O(N) collector for `xa-trxu-inh-walk` accumulating inherited stubs in reverse before one append.
+% local
+xa_trxu_inh_walk_rev(Fs, Forms, Ifm, AddRev) ->
     case al_null((is_list(Fs) andalso Fs =/= [])) of
-        true -> Acc;
+        true -> AddRev;
         false ->
             F = al_car(Fs),
             Ok = case al_truthy(xa_trm_impl_form_p(F)) of
@@ -1166,21 +1167,29 @@ xa_trxu_inh_walk(Fs, Forms, Ifm, Acc) ->
                 true -> nil;
                 false -> xa_trmp_find_trait_form(Tlow, Forms)
             end,
-            xa_trxu_inh_walk(
+            xa_trxu_inh_walk_rev(
                 al_cdr(Fs),
                 Forms,
                 Ifm,
                 case (Tlow =:= nil orelse Tlow =:= []) of
-                    true -> Acc;
+                    true -> AddRev;
                     false -> case al_truthy(Tf) of
                         true -> case al_truthy(xa_trmp_iface_mp_impl_p(F)) of
-                            true -> Acc;
-                            false -> xa_append_fast(Acc, xa_trmp_inh_stubs(F, H, Tf))
+                            true -> AddRev;
+                            false -> xa_rev_prepend(xa_trmp_inh_stubs(F, H, Tf), AddRev)
                         end;
-                        false -> xa_append_fast(Acc, xa_trxu_xinh_stubs(F, H, Tlow, Ifm))
+                        false -> xa_rev_prepend(xa_trxu_xinh_stubs(F, H, Tlow, Ifm), AddRev)
                     end
                 end
             )
+    end.
+
+%% Walk of `xa-trxu-iface-inh` (O(N), zero quadratic copying of `acc`).
+xa_trxu_inh_walk(Fs, Forms, Ifm, Acc) ->
+    AddRev = xa_trxu_inh_walk_rev(Fs, Forms, Ifm, nil),
+    case (AddRev =:= nil orelse AddRev =:= []) of
+        true -> Acc;
+        false -> xa_append_fast(Acc, lists:reverse(AddRev))
     end.
 
 %% The sibling trait record of `tlow` among interface metas, or nil.
@@ -1435,19 +1444,28 @@ xa_trxu_mangled_pfx(E) ->
         false -> nil
     end.
 
-%% Appends `("<m>" "<prefix><m>")` for each defaulted method the list does not name.
-xa_trxu_add_inh(Dms, Ms, Pfx, Acc) ->
+%% Linear O(N) collector for `xa-trxu-add-inh`.
+% local
+xa_trxu_add_inh_rev(Dms, Ms, Pfx, AddRev) ->
     case (Dms =:= nil orelse Dms =:= []) of
-        true -> Acc;
+        true -> AddRev;
         false -> case al_truthy(xa_trmp_ms_has_p(al_car(Dms), Ms)) of
-            true -> xa_trxu_add_inh(al_cdr(Dms), Ms, Pfx, Acc);
-            false -> xa_trxu_add_inh(
+            true -> xa_trxu_add_inh_rev(al_cdr(Dms), Ms, Pfx, AddRev);
+            false -> xa_trxu_add_inh_rev(
                 al_cdr(Dms),
                 Ms,
                 Pfx,
-                xa_append_fast(Acc, [[al_car(Dms), (Pfx ++ xa_tr_zenc(al_car(Dms)))]])
+                al_cons([al_car(Dms), (Pfx ++ xa_tr_zenc(al_car(Dms)))], AddRev)
             )
         end
+    end.
+
+%% Appends `("<m>" "<prefix><m>")` for each defaulted method the list does not name in O(N).
+xa_trxu_add_inh(Dms, Ms, Pfx, Acc) ->
+    AddRev = xa_trxu_add_inh_rev(Dms, Ms, Pfx, nil),
+    case (AddRev =:= nil orelse AddRev =:= []) of
+        true -> Acc;
+        false -> xa_append_fast(Acc, lists:reverse(AddRev))
     end.
 
 %% Identity context of a unit's generated functions, `(sigs . table)`: `table` maps the lowercase name of every

@@ -375,14 +375,14 @@ fn xa_air_opt_loop_lsr_ud_map(rbids: Val, blocks: Val, acc: Val) -> Val {
     }
 }
 
-/// Unions `lin[s] \ defs` for every successor `s` in `ss` into `acc`.
+/// Unions `lin[s] \ defs` for every successor `s` in `ss` into `acc` via unordered `map-fold` (zero `map-keys` sort).
 // local
 fn xa_air_opt_loop_lsr_succs_in(ss: Val, lin: Val, defs: Val, acc: Val) -> Val {
     if ss.is_none() {
         acc
     } else {
         let li = lin.get(head(ss));
-        xa_air_opt_loop_lsr_succs_in(tail(ss), lin, defs, (if li.is_none() { acc } else { xa_air_opt_licm_lv_union(map_keys(li), li, defs, acc) }))
+        xa_air_opt_loop_lsr_succs_in(tail(ss), lin, defs, (if li.is_none() { acc } else { xa_air_opt_licm_lv_fold_diff(li, defs, acc) }))
     }
 }
 

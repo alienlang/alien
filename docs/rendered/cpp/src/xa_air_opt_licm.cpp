@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 249 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 250 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -448,6 +448,16 @@ template <typename M> inline auto al_map_keys(const M& m) {
     for (const auto& kv : m) out.push_back(kv.first);
     return out;
   } else { (void)m; return std::vector<AlVal>{}; }
+}
+template <typename F, typename A, typename M> inline auto al_map_fold(F&& fn, A acc, const M& m) {
+  using DM = std::decay_t<M>;
+  if constexpr (requires { typename DM::key_type; typename DM::mapped_type; }) {
+    for (const auto& kv : m) acc = fn(acc, kv.first, kv.second);
+    return acc;
+  } else if constexpr (std::is_same_v<DM, AlVal>) {
+    if (const auto* mp = m.template try_as<std::unordered_map<AlVal, AlVal>>()) return al_map_fold(std::forward<F>(fn), std::move(acc), *mp);
+    throw std::runtime_error("Expected map");
+  } else { (void)fn; (void)acc; (void)m; throw std::runtime_error("Expected map"); }
 }
 template <typename C> inline auto al_reverse(const C& xs) {
   using D = std::decay_t<C>;
@@ -2616,14 +2626,18 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Adds every key of `src` to the set `dst` unless `minus` holds it.
-[[nodiscard]] AlVal xa_air_opt_licm_lv_union(auto ks, auto src, auto minus, auto dst) {
-  if (al_is_null(ks)) {
+/// Unions every key of `src` not in `minus` into `dst` via expected-O(|src|) unordered `map-fold` (zero `map-keys` sort).
+[[nodiscard]] AlVal xa_air_opt_licm_lv_fold_diff(auto src, auto minus, auto dst) {
+  if (al_is_null(src) || (al_len(src) == int64_t{0})) {
     return dst;
-  } else if (al_has(minus, al_head(ks)) || al_has(dst, al_head(ks))) {
-    return xa_air_opt_licm_lv_union(al_tail(ks), src, minus, dst);
   } else {
-    return xa_air_opt_licm_lv_union(al_tail(ks), src, minus, al_put(dst, al_head(ks), true));
+    return al_map_fold([=](auto d, auto k, [[maybe_unused]] auto _v) -> AlVal {
+      if (al_has(minus, k) || al_has(d, k)) {
+        return d;
+      } else {
+        return al_put(d, k, true);
+      }
+    }, dst, src);
   }
 }
 
@@ -2636,7 +2650,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       exits,
       sums,
       lin,
-      al_if(al_is_null(li), [&]() { return acc; }, [&]() { return xa_air_opt_licm_lv_union(al_map_keys(li), li, AlMap{}, acc); })
+      al_if(al_is_null(li), [&]() { return acc; }, [&]() { return xa_air_opt_licm_lv_fold_diff(li, AlMap{}, acc); })
     );
   } else if (!al_is_null(exits)) {
     const auto eu = al_get(sums, al_fx_sub(int64_t{-1}, al_head(exits)));
@@ -2645,7 +2659,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       al_tail(exits),
       sums,
       lin,
-      al_if(al_is_null(eu), [&]() { return acc; }, [&]() { return xa_air_opt_licm_lv_union(al_map_keys(eu), eu, AlMap{}, acc); })
+      al_if(al_is_null(eu), [&]() { return acc; }, [&]() { return xa_air_opt_licm_lv_fold_diff(eu, AlMap{}, acc); })
     );
   } else {
     return acc;
@@ -2662,12 +2676,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     const auto s = al_get(sums, b);
     const auto old = al_get(lin, b);
     const auto out = xa_air_opt_licm_lv_out(al_at_c<2>(s), al_at_c<3>(s), sums, lin, AlMap{});
-    const auto li = xa_air_opt_licm_lv_union(
-      al_map_keys(out),
-      out,
-      al_at_c<1>(s),
-      xa_air_opt_licm_lv_union(al_map_keys(al_at_c<0>(s)), al_at_c<0>(s), AlMap{}, AlMap{})
-    );
+    const auto li = xa_air_opt_licm_lv_fold_diff(out, al_at_c<1>(s), al_at_c<0>(s));
     const auto grew = (al_is_null(old) || (!(al_len(li) == al_len(old))));
     return xa_air_opt_licm_lv_pass(
       al_tail(rbids),
@@ -2783,6 +2792,29 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
+/// Adds every live-out key of map `out` directly into pressure counters `pk` via unordered `map-fold` (zero `map-keys` sort).
+// local
+[[nodiscard]] AlVal xa_air_opt_licm_pk_add_map(auto out, auto valtbl, auto pk) {
+  if (al_is_null(out) || (al_len(out) == int64_t{0})) {
+    return pk;
+  } else {
+    return al_map_fold([=](auto cur, auto v, [[maybe_unused]] auto _val) -> AlVal {
+      if (al_has(al_at_c<0>(cur), v)) {
+        return cur;
+      } else {
+        const auto c = xa_air_opt_licm_rclass(xa_air_opt_licm_type_of(v, valtbl));
+        return std::vector<AlVal>{
+          al_put(al_at_c<0>(cur), v, true),
+          al_if(al_eq(c, al_sym("gp")), [&]() { return al_fx_add(al_at_c<1>(cur), int64_t{1}); }, [&]() { return al_at_c<1>(cur); }),
+          al_if(al_eq(c, al_sym("fp")), [&]() { return al_fx_add(al_at_c<2>(cur), int64_t{1}); }, [&]() { return al_at_c<2>(cur); }),
+          al_at_c<3>(cur),
+          al_at_c<4>(cur),
+        };
+      }
+    }, pk, out);
+  }
+}
+
 /// Peak GP/FP live counts `(gp . fp)` over the non-cold body blocks, from each block's live-out set backwards.
 [[nodiscard]] AlVal xa_air_opt_licm_pk_blks(auto bids, auto bm, auto blocks, auto sums, auto lin, auto hs, auto msub, auto valtbl, int64_t gpk, int64_t fpk) {
   if (al_is_null(bids)) {
@@ -2808,9 +2840,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       const auto out = xa_air_opt_licm_lv_out(al_at_c<2>(s), al_at_c<3>(s), sums, lin, AlMap{});
       const auto term = xa_air_blk_term(blk);
       const auto pk0 = xa_air_opt_licm_pk_mark(
-        xa_air_opt_licm_pk_add(
-          al_map_keys(out),
-          AlMap{},
+        xa_air_opt_licm_pk_add_map(
+          out,
           valtbl,
           xa_air_opt_licm_pk_add(
             al_if(al_is_null(term), [&]() { return nullptr; }, [&]() { return xa_air_opt_licm_term_vars(xa_air_term_args(term), nullptr); }),

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 38 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 39 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -464,10 +464,12 @@ export function xaObjLeafTwinBytesP(b: unknown): unknown {
 }
 
 /**
- * Manifest text of bundle b: `(alien-leaf-manifest 1 (locals ...) (globals ...) (exts ...) (trelocs ...))`, each
- * symbol `("name" sec off kind)` and each relocation `(off kind skind "name" addend)`.
+ * Manifest text of bundle b: `(alien-leaf-manifest 1 (locals ...) (globals ...) (exts ...) (trelocs ...) [(pad-ends ...)])`,
+ * each symbol `("name" sec off kind)`, each relocation `(off kind skind "name" addend)`, and each compiler-proven
+ * dead inter-function `(align16-pad)` entry `(entry_off pad_bytes)` sorted by `entry_off` (omitted when empty).
  */
 export function xaObjLeafManifest(b: unknown): unknown {
+  const pe = xaObjBPadEnds(b);
   return bytesConcat(
     [
       "(alien-leaf-manifest 1\n (locals",
@@ -478,9 +480,23 @@ export function xaObjLeafManifest(b: unknown): unknown {
       xaObjLeafMfStrs(xaObjBExts(b), null),
       ")\n (trelocs",
       xaObjLeafMfRels(xaObjBTrelocs(b), null),
-      "))\n"
+      ")",
+      (
+        ((pe === null) || (al_len(pe) === 0n))
+          ? ""
+          : ("\n (pad-ends" + xaObjLeafMfPads(xaMachoSortIntsAsc(mapKeys(pe)), pe, null) + ")")
+      ),
+      ")\n"
     ]
   );
+}
+
+export function xaObjLeafMfPads(ks: unknown, pe: unknown, acc: unknown): unknown {
+  if ((ks === null)) {
+    return bytesConcat(reverse(acc));
+  } else {
+    return xaObjLeafMfPads(tail(ks), pe, cons(("\n  (" + al_str(head(ks)) + " " + al_str((pe.get(head(ks)) ?? null)) + ")"), acc));
+  }
 }
 
 export function xaObjLeafMfQ(s: unknown): unknown {

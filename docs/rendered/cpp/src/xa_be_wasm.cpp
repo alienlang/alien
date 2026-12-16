@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 249 fns, 0 structs | 1 effectful]
+// [Alien pure view (cpp) | 252 fns, 0 structs | 1 effectful]
 
 #include <any>
 #include <cstddef>
@@ -462,6 +462,15 @@ template <typename M, typename K, typename V> inline auto al_put(const M& m, con
     return r;
   } else { (void)m; (void)k; (void)v; return AlMap{}; }
 }
+template <typename M, typename K> inline bool al_has(const M& m, const K& k) {
+  using DM = std::decay_t<M>;
+  if constexpr (requires { typename DM::key_type; m.find(static_cast<typename DM::key_type>(k)); }) {
+    return m.find(static_cast<typename DM::key_type>(k)) != m.end();
+  } else if constexpr (std::is_same_v<DM, AlVal>) {
+    if (const auto* mp = m.template try_as<std::unordered_map<AlVal, AlVal>>()) return al_has(*mp, k);
+    return false;
+  } else { (void)m; (void)k; return false; }
+}
 template <typename M, typename K> inline auto al_del(const M& m, const K& k) {
   using DM = std::decay_t<M>;
   if constexpr (requires { typename DM::key_type; typename DM::mapped_type; }) {
@@ -478,6 +487,16 @@ template <typename M> inline auto al_map_keys(const M& m) {
     for (const auto& kv : m) out.push_back(kv.first);
     return out;
   } else { (void)m; return std::vector<AlVal>{}; }
+}
+template <typename F, typename A, typename M> inline auto al_map_fold(F&& fn, A acc, const M& m) {
+  using DM = std::decay_t<M>;
+  if constexpr (requires { typename DM::key_type; typename DM::mapped_type; }) {
+    for (const auto& kv : m) acc = fn(acc, kv.first, kv.second);
+    return acc;
+  } else if constexpr (std::is_same_v<DM, AlVal>) {
+    if (const auto* mp = m.template try_as<std::unordered_map<AlVal, AlVal>>()) return al_map_fold(std::forward<F>(fn), std::move(acc), *mp);
+    throw std::runtime_error("Expected map");
+  } else { (void)fn; (void)acc; (void)m; throw std::runtime_error("Expected map"); }
 }
 [[noreturn]] inline AlVal al_error(const AlVal& msg) { throw std::runtime_error(al_str(msg)); }
 [[noreturn]] inline AlVal al_big_int(const char* s) { throw std::overflow_error(std::string("Alien integer literal ") + s + " exceeds the C++20 view's 64-bit range"); }
@@ -540,6 +559,9 @@ inline std::string al_string_downcase(std::string s) {
 [[nodiscard]] AlVal xa_be_wasm_import_names(auto imps, auto acc);
 [[nodiscard]] AlVal xa_be_wasm_iota_from(auto base, auto n, auto acc);
 [[nodiscard]] AlVal xa_be_wasm_globals(auto memlim, auto ffi_base, auto ffi_limit, auto mc);
+[[nodiscard]] AlVal xa_be_wasm_set_diff(auto out, auto kill);
+[[nodiscard]] AlVal xa_be_wasm_set_union_fast(auto a, auto b);
+[[nodiscard]] AlVal xa_be_wasm_ssync_meet_pair(auto acc, auto p);
 
 /// Thread-context base address (TC slots of docs/AIR.md Appendix B, 128 KiB).
 [[nodiscard]] AlVal xa_be_wasm_tc_base() {
@@ -2472,18 +2494,18 @@ inline std::string al_string_downcase(std::string s) {
   }
 }
 
-/// Remove a list of names from a set map.
+/// Remove a list of names from a set map, short-circuiting empty maps in O(1).
 [[nodiscard]] AlVal xa_be_wasm_set_del_list(auto names, auto m) {
-  if (al_is_null(names)) {
+  if (al_is_null(names) || (al_len(m) == int64_t{0})) {
     return m;
   } else {
     return xa_be_wasm_set_del_list(al_tail(names), al_del(m, al_head(names)));
   }
 }
 
-/// Union of set maps b into a.
+/// Union of set maps `a` and `b` in O(min(|a|, |b|)), returning immediately on empty or `eq` sets.
 [[nodiscard]] AlVal xa_be_wasm_set_union(auto a, auto b) {
-  return xa_obj_x64_str_set(al_map_keys(b), a);
+  return xa_be_wasm_set_union_fast(a, b);
 }
 
 /// Names of an instruction's destinations.
@@ -2637,10 +2659,10 @@ inline std::string al_string_downcase(std::string s) {
     const auto out = xa_be_wasm_live_out(al_nth(int64_t{0}, inf), livein, AlMap{});
     const auto in = xa_be_wasm_set_union(
       al_nth(int64_t{1}, inf),
-      xa_be_wasm_set_del_list(al_map_keys(al_nth(int64_t{2}, inf)), out)
+      xa_be_wasm_set_diff(out, al_nth(int64_t{2}, inf))
     );
     const auto old = xa_be_wasm_set_of(livein, i);
-    const auto same = (al_len(al_map_keys(in)) == al_len(al_map_keys(old)));
+    const auto same = (al_len(in) == al_len(old));
     if (al_truthy(same)) {
       return xa_be_wasm_live_sweep(infos, livein, al_fx_sub(i, int64_t{1}), changed);
     } else {
@@ -3069,7 +3091,7 @@ inline std::string al_string_downcase(std::string s) {
       al_tail(ps),
       outs,
       true,
-      xa_be_wasm_ssync_inter(al_map_keys(acc), al_head(al_get(outs, al_head(ps))), AlMap{})
+      xa_be_wasm_ssync_meet_pair(acc, al_head(al_get(outs, al_head(ps))))
     );
   }
 }
@@ -7523,6 +7545,74 @@ inline std::string al_string_downcase(std::string s) {
     ));
   } else {
     return g1;
+  }
+}
+
+/// Set difference `out \ kill` in O(min(|out|, |kill|)) via unordered `map-fold`, short-circuiting empty maps in O(1).
+// local
+[[nodiscard]] AlVal xa_be_wasm_set_diff(auto out, auto kill) {
+  const auto no = al_len(out);
+  const auto nk = al_len(kill);
+  if ((no == int64_t{0}) || (nk == int64_t{0})) {
+    return out;
+  } else if (no <= nk) {
+    return al_map_fold([=](auto acc, auto k, [[maybe_unused]] auto _v) -> AlVal {
+      if (al_has(kill, k)) {
+        return acc;
+      } else {
+        return al_put(acc, k, true);
+      }
+    }, AlMap{}, out);
+  } else {
+    return al_map_fold([=](auto acc, auto k, [[maybe_unused]] auto _v) -> AlVal {
+      return al_del(acc, k);
+    }, out, kill);
+  }
+}
+
+/// Union of set maps `a` and `b` in O(min(|a|, |b|)) via unordered `map-fold`, returning immediately on empty or `eq` sets.
+// local
+[[nodiscard]] AlVal xa_be_wasm_set_union_fast(auto a, auto b) {
+  if (al_eq(a, b)) {
+    return a;
+  } else if (al_len(a) == int64_t{0}) {
+    return b;
+  } else if (al_len(b) == int64_t{0}) {
+    return a;
+  } else if (al_len(a) < al_len(b)) {
+    return al_map_fold([=](auto acc, auto k, [[maybe_unused]] auto _v) -> AlVal {
+      return al_put(acc, k, true);
+    }, b, a);
+  } else {
+    return al_map_fold([=](auto acc, auto k, [[maybe_unused]] auto _v) -> AlVal {
+      return al_put(acc, k, true);
+    }, a, b);
+  }
+}
+
+/// Intersect two sync sets `acc` and `p` in O(min(|acc|, |p|)) via unordered `map-fold`, short-circuiting `eq` or empty maps in O(1).
+// local
+[[nodiscard]] AlVal xa_be_wasm_ssync_meet_pair(auto acc, auto p) {
+  if (al_eq(acc, p) || (al_len(acc) == int64_t{0})) {
+    return acc;
+  } else if (al_len(p) == int64_t{0}) {
+    return p;
+  } else if (al_len(acc) <= al_len(p)) {
+    return al_map_fold([=](auto m, auto k, [[maybe_unused]] auto _v) -> AlVal {
+      if (al_is_null(al_get(p, k))) {
+        return m;
+      } else {
+        return al_put(m, k, true);
+      }
+    }, AlMap{}, acc);
+  } else {
+    return al_map_fold([=](auto m, auto k, [[maybe_unused]] auto _v) -> AlVal {
+      if (al_is_null(al_get(acc, k))) {
+        return m;
+      } else {
+        return al_put(m, k, true);
+      }
+    }, AlMap{}, p);
   }
 }
 

@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 266 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 267 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_air_pwf_rt_kind/1, xa_air_pwf_subtag/1, xa_air_pwf_op/1, xa_air_pwf_dst/1, xa_air_pwf_var/1, xa_air_pwf_ro_op_p/1, xa_air_pwf_safe_op_p/1, xa_air_pwf_safe_inst_p/1, xa_air_pwf_use_stk/2, xa_air_pwf_use_insts/4, xa_air_pwf_uses/4, xa_air_pwf_defs/6, xa_air_pwf_def_of/3, xa_air_pwf_irr_stk/3, xa_air_pwf_edges/3, xa_air_pwf_add_preds/3, xa_air_pwf_sw_edges/2, xa_air_pwf_sw_ops/4, xa_air_pwf_sw_in_p/1, xa_air_pwf_one_sw_p/2, xa_air_pwf_sw_irr/4, xa_air_pwf_cfg/6, xa_air_pwf_irr_insts/5, xa_air_pwf_sole_pred/2, xa_air_pwf_br_cond/2, xa_air_pwf_sb_check_p/3, xa_air_pwf_guard_p/6, xa_air_pwf_fail_kind/4, xa_air_pwf_skip_op_p/1, xa_air_pwf_skip_insts_ok_p/5, xa_air_pwf_local_uses/3, xa_air_pwf_skip_ok_p/4, xa_air_pwf_site_h/9, xa_air_pwf_site/6, xa_air_pwf_sites/8, xa_air_pwf_any_probe_p/3, xa_air_pwf_safe_inst_ro_p/2, xa_air_pwf_ro_fns/2, xa_air_pwf_xfer/5, xa_air_pwf_kill/2, xa_air_pwf_edge_st/3, xa_air_pwf_edge_sts/4, xa_air_pwf_all_same_p/3, xa_air_pwf_meet_keys/4, xa_air_pwf_arg_proof/3, xa_air_pwf_param_mode/6, xa_air_pwf_flag_args/5, xa_air_pwf_ekey/2, xa_air_pwf_fresh/2, xa_air_pwf_hdr_mode/2, xa_air_pwf_join_params/8, xa_air_pwf_new_flag/6, xa_air_pwf_join_vals/7, xa_air_pwf_cand_keys/3, xa_air_pwf_join/7, xa_air_pwf_outer_keys/4, xa_air_pwf_def_blks/4, xa_air_pwf_def_insts/4, xa_air_pwf_pred_blks/3, xa_air_pwf_dom_info/4, xa_air_pwf_retreat_p/3, xa_air_pwf_unreach_p/2, xa_air_pwf_barrier_p/5, xa_air_pwf_carry_ok_p/5, xa_air_pwf_latches/4, xa_air_pwf_succ_map/3, xa_air_pwf_succ_add/3, xa_air_pwf_avoid_p/6, xa_air_pwf_disp_in_p/2, xa_air_pwf_versioned_p/3, xa_air_pwf_every_hdrs/7, xa_air_pwf_walk/12, xa_air_pwf_decide/3, xa_air_pwf_wsite/2, xa_air_pwf_dec_flags/2, xa_air_pwf_arg_flags/2, xa_air_pwf_need/3, xa_air_pwf_bflags/3, xa_air_pwf_rec_args/3, xa_air_pwf_ref_args/5, xa_air_pwf_rw_block/5, xa_air_pwf_carry_attrs/2, xa_air_pwf_flag_params/2, xa_air_pwf_rw_blocks/7, xa_air_pwf_take/5, xa_air_pwf_sb_tail/3, xa_air_pwf_mark_cold/1, xa_air_pwf_cold_ids/3, xa_air_pwf_rw_site/5, xa_air_pwf_rw_sites/7, xa_air_pwf_assemble/6, xa_air_pwf_walks/8, xa_air_pwf_sanitize/3, xa_air_pwf_sanitize_args/3, xa_air_pwf_run/4, xa_air_pwf_any_elim_p/1, xa_air_opt_pwf_fn_ro/2, xa_air_opt_pwf_fn/1, xa_air_pwf_entry_loop_p/4, xa_air_pwf_names_blk_p/2, xa_air_pwf_carry_map/5, xa_air_pwf_carry_names/2, xa_air_pwf_carry_idx/4, xa_air_pwf_drop_idx/4, xa_air_pwf_uncarry_targs/3, xa_air_pwf_uncarry_test/3, xa_air_pwf_uncarry_blocks/6, xa_air_pwf_zero_subst/2, xa_air_pwf_uncarry_fn/1, xa_air_sbf_site_p/1, xa_air_sbf_any_p/4, xa_air_sbf_alias_ops/1, xa_air_sbf_names_p/2, xa_air_sbf_pkey/2, xa_air_sbf_add/3, xa_air_sbf_blkref_p/1, xa_air_sbf_use_stk/6, xa_air_sbf_vars/2, xa_air_sbf_arg_uses/6, xa_air_sbf_term_uses/5, xa_air_sbf_param_defs/4, xa_air_sbf_scan_insts/5, xa_air_sbf_scan/5, xa_air_sbf_def_links/2, xa_air_sbf_use_links/4, xa_air_sbf_class/6, xa_air_sbf_borrow_args_ok_p/4, xa_air_sbf_borrow_call_p/2, xa_air_sbf_escape_p/2, xa_air_sbf_any_escape_p/2, xa_air_sbf_use_in_p/3, xa_air_sbf_unseen/3, xa_air_sbf_reach_p/5, xa_air_sbf_live_after_p/6, xa_air_sbf_members_ok_p/6, xa_air_sbf_succ/6, xa_air_sbf_handlers/4, xa_air_sbf_demote/7, xa_air_sbf_rw_insts/6, xa_air_sbf_rw_blocks/5, xa_air_sbf_fn/1, xa_air_pwf_memo_occ_args/6, xa_air_pwf_memo_occ_ops/5, xa_air_pwf_memo_occ_insts/6, xa_air_pwf_memo_occ/5, xa_air_pwf_memo_group/2, xa_air_pwf_memo_ppos/3, xa_air_pwf_memo_bits_of_p/2, xa_air_pwf_memo_classify/6, xa_air_pwf_memo_raw_pos/5, xa_air_pwf_memo_pairs_ok_p/8, xa_air_pwf_memo_pairs_ops_p/6, xa_air_pwf_memo_test_pos/8, xa_air_pwf_memo_eq7_p/5, xa_air_pwf_memo_arms/9, xa_air_pwf_memo_join_p/8, xa_air_pwf_memo_same_args/6, xa_air_pwf_memo_only_p/5, xa_air_pwf_memo_blks/2, xa_air_pwf_memo_live_p/6, xa_air_pwf_memo_sole_pred_p/2, xa_air_pwf_memo_cand/9, xa_air_pwf_memo_plan/8, xa_air_pwf_memo_set_nth/5, xa_air_pwf_memo_rw_args/4, xa_air_pwf_memo_rw_op/3, xa_air_pwf_memo_rw_ops/4, xa_air_pwf_memo_apply/7, xa_air_pwf_memo_run/6, xa_air_pwf_gc_raw_ty_p/1, xa_air_pwf_gc_low_imm_p/1, xa_air_pwf_gc_taints_p/5, xa_air_pwf_gc_taint_dsts/2, xa_air_pwf_gc_taint_insts/6, xa_air_pwf_gc_taint_params/3, xa_air_pwf_gc_taint_edges/4, xa_air_pwf_gc_np_insts/4, xa_air_pwf_gc_np_blks/4, xa_air_pwf_gc_taint_blks/7, xa_air_pwf_gc_taint/6, xa_air_pwf_gc_exposed_ops/4, xa_air_pwf_gc_def_dsts/2, xa_air_pwf_gc_ubdb/7, xa_air_pwf_gc_out/3, xa_air_pwf_gc_top/5, xa_air_pwf_gc_live_round/6, xa_air_pwf_gc_live_fix/5, xa_air_pwf_gc_ubdm/4, xa_air_pwf_gc_unsafe_set/6, xa_air_pwf_gc_unsafe/4, xa_air_opt_l_dp_srng_binop/3, xa_air_opt_l_dp_bind_params/4, xa_air_opt_l_dp_back_preds/3, xa_air_opt_l_dp_loop_srng/5, xa_air_l_tag_mod_locals/4, xa_air_opt_kd_mark_esc_ops/2, xa_air_opt_kd_caller_consts/4, xa_air_opt_kd_eval_cargs/3, xa_air_opt_kd_join_tuples/3, xa_air_opt_kd_add_one/3, xa_air_opt_kd_add_seed/3, xa_air_opt_kd_scan_call_blks/7, xa_air_opt_kd_scan_data_stk/2, xa_air_opt_kd_mod_local_ok_p/1, xa_air_opt_kd_collect_seeds/2, xa_air_opt_kd_apply_one/2, xa_air_opt_kd_mod_pass/2, xa_air_ipa_lsub_site/6, xa_air_ipa_lsub_seed_ps/7, xa_air_ipa_lsub_mod/3, xa_air_kd_scan_fns_hop2/3, xa_air_kd_has_tight_seed_p/1, xa_air_kd_post_seed_fn_lp/2, xa_air_kd_post_seed_fn/1, xa_air_r8_has_2f64st_p/5, xa_air_r8_pure_2f64ldx_p/6, xa_air_m4b_fused_r2_f64_fn/2]).
 
@@ -3988,7 +3988,7 @@ end, Db);
             )
     end.
 
-%% Union of the live-in sets lin of the blocks of the successor list ss, added to acc.
+%% Union of the live-in sets lin of the blocks of the successor list ss, added to acc (O(K) unordered `map-fold`).
 xa_air_pwf_gc_out(Ss, Lin, Acc) ->
     case (Ss =:= nil orelse Ss =:= []) of
         true -> Acc;
@@ -3997,9 +3997,13 @@ xa_air_pwf_gc_out(Ss, Lin, Acc) ->
             xa_air_pwf_gc_out(
                 al_cdr(Ss),
                 Lin,
-                case (S =:= nil orelse S =:= []) of
+                case ((S =:= nil orelse S =:= []) orelse (al_len(S) =:= 0)) of
                     true -> Acc;
-                    false -> xa_air_opt_licm_optional_loop(maps:keys(S), #{}, Acc)
+                    false ->
+                        al_map_fold(fun(D, K, _V) -> case maps:is_key(K, D) of
+                        true -> D;
+                        false -> al_put(D, K, true)
+                    end end, Acc, S)
                 end
             )
     end.
@@ -4009,11 +4013,32 @@ xa_air_pwf_gc_out(Ss, Lin, Acc) ->
 % -spec xa_air_pwf_gc_top(integer(), list(), any(), any(), any()) -> any().
 xa_air_pwf_gc_top(B, Blocks, Blkidx, Ubdm, Lin) ->
     Ud = maps:get(B, Ubdm, nil),
-    xa_air_opt_licm_optional_loop(
-        maps:keys(xa_air_pwf_gc_out(xa_air_opt_blk_succs_opt(al_at(Blocks, B), Blkidx, nil), Lin, #{})),
-        al_cdr(Ud),
-        al_car(Ud)
-    ).
+    Out = xa_air_pwf_gc_out(xa_air_opt_blk_succs_opt(al_at(Blocks, B), Blkidx, nil), Lin, #{}),
+    Db = al_cdr(Ud),
+    case (al_len(Out) =:= 0) of
+        true -> al_car(Ud);
+        false ->
+            al_map_fold(fun(D, K, _V) -> case (maps:is_key(K, Db) orelse maps:is_key(K, D)) of
+        true -> D;
+        false -> al_put(D, K, true)
+    end end, al_car(Ud), Out)
+    end.
+
+%% Removes block parameters `ps` from live set `m` in O(|ps|) without copying or sorting `m`.
+% local
+xa_air_pwf_gc_del_params(Ps, M) ->
+    case ((Ps =:= nil orelse Ps =:= []) orelse (al_len(M) =:= 0)) of
+        true -> M;
+        false ->
+            Nm = xa_air_v_param_name(al_car(Ps)),
+            xa_air_pwf_gc_del_params(
+                al_cdr(Ps),
+                case maps:is_key(Nm, M) of
+                    true -> maps:remove(Nm, M);
+                    false -> M
+                end
+            )
+    end.
 
 %% One backward liveness round over the block list ord; returns `(lin . changed)`. A block's live-in set is its top
 %% set (xa-air-pwf-gc-top) without its own parameters; the sets only grow.
@@ -4024,11 +4049,7 @@ xa_air_pwf_gc_live_round(Ord, Blocks, Blkidx, Ubdm, Lin, Changed) ->
         false ->
             B = al_car(Ord),
             Top = xa_air_pwf_gc_top(B, Blocks, Blkidx, Ubdm, Lin),
-            In = xa_air_opt_licm_optional_loop(
-                maps:keys(Top),
-                xa_be_leaf_nnz_pmap(xa_air_blk_params(al_at(Blocks, B)), #{}),
-                #{}
-            ),
+            In = xa_air_pwf_gc_del_params(xa_air_blk_params(al_at(Blocks, B)), Top),
             Old = maps:get(B, Lin, nil),
             case (al_len(In) > case (Old =:= nil orelse Old =:= []) of
                 true -> 0;
@@ -6373,6 +6394,10 @@ al_at(L, I) when is_list(L) ->
     Len = length(L),
     K = case I < 0 of true -> Len + I; false -> I end,
     lists:nth(K + 1, L).
+
+al_map_fold(Fn, Init, M) when is_function(Fn, 3), is_map(M) ->
+    maps:fold(fun(K, V, Acc) -> Fn(Acc, K, V) end, Init, M);
+al_map_fold(_, _, _) -> erlang:error(badarg).
 
 al_put(M, K, V) when is_map(M) -> maps:put(K, V, M);
 al_put({al_vec, L}, I, V) ->

@@ -408,7 +408,7 @@ xa_air_opt_loop_lsr_ud_map(Rbids, Blocks, Acc) ->
             xa_air_opt_loop_lsr_ud_map(al_cdr(Rbids), Blocks, al_put(Acc, B, al_cons(U2, al_cdr(Ud))))
     end.
 
-%% Unions `lin[s] \ defs` for every successor `s` in `ss` into `acc`.
+%% Unions `lin[s] \ defs` for every successor `s` in `ss` into `acc` via unordered `map-fold` (zero `map-keys` sort).
 % local
 xa_air_opt_loop_lsr_succs_in(Ss, Lin, Defs, Acc) ->
     case (Ss =:= nil orelse Ss =:= []) of
@@ -421,7 +421,7 @@ xa_air_opt_loop_lsr_succs_in(Ss, Lin, Defs, Acc) ->
                 Defs,
                 case (Li =:= nil orelse Li =:= []) of
                     true -> Acc;
-                    false -> xa_air_opt_licm_lv_union(maps:keys(Li), Li, Defs, Acc)
+                    false -> xa_air_opt_licm_lv_fold_diff(Li, Defs, Acc)
                 end
             )
     end.

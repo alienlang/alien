@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 266 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 267 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -3240,16 +3240,22 @@ pub fn xa_air_pwf_gc_ubdb(insts: Vec<Val>, i: i64, n: i64, term: Val, tm: Val, u
     }
 }
 
-/// Union of the live-in sets lin of the blocks of the successor list ss, added to acc.
+/// Union of the live-in sets lin of the blocks of the successor list ss, added to acc (O(K) unordered `map-fold`).
 pub fn xa_air_pwf_gc_out(ss: Val, lin: Val, acc: Val) -> Val {
     if ss.is_none() {
         acc
     } else {
         let s = lin.get(head(ss));
-        xa_air_pwf_gc_out(tail(ss), lin, if s.is_none() {
+        xa_air_pwf_gc_out(tail(ss), lin, if (s.is_none() || (s.len() == 0)) {
             acc
         } else {
-            xa_air_opt_licm_optional_loop(map_keys(s), HashMap::new(), acc)
+            al_map_fold((|d, k, _v| {
+                if d.contains_key(k) {
+                    d
+                } else {
+                    map_put(d, k, true)
+                }
+            }), acc, s)
         })
     }
 }
@@ -3258,11 +3264,30 @@ pub fn xa_air_pwf_gc_out(ss: Val, lin: Val, acc: Val) -> Val {
 /// not define (ubdm: block -> `(ub . db)`, lin: block -> live-in set).
 pub fn xa_air_pwf_gc_top(b: i64, blocks: Vec<Val>, blkidx: Val, ubdm: Val, lin: Val) -> Val {
     let ud = ubdm.get(b);
-    xa_air_opt_licm_optional_loop(
-        map_keys(xa_air_pwf_gc_out(xa_air_opt_blk_succs_opt(al_vec_ref(blocks, b), blkidx, None), lin, HashMap::new())),
-        tail(ud),
+    let out = xa_air_pwf_gc_out(xa_air_opt_blk_succs_opt(al_vec_ref(blocks, b), blkidx, None), lin, HashMap::new());
+    let db = tail(ud);
+    if (out.len() == 0) {
         head(ud)
-    )
+    } else {
+        al_map_fold((|d, k, _v| {
+            if (db.contains_key(k) || d.contains_key(k)) {
+                d
+            } else {
+                map_put(d, k, true)
+            }
+        }), head(ud), out)
+    }
+}
+
+/// Removes block parameters `ps` from live set `m` in O(|ps|) without copying or sorting `m`.
+// local
+fn xa_air_pwf_gc_del_params(ps: Val, m: Val) -> Val {
+    if (ps.is_none() || (m.len() == 0)) {
+        m
+    } else {
+        let nm = xa_air_v_param_name(head(ps));
+        xa_air_pwf_gc_del_params(tail(ps), (if m.contains_key(nm) { map_del(m, nm) } else { m }))
+    }
 }
 
 /// One backward liveness round over the block list ord; returns `(lin . changed)`. A block's live-in set is its top
@@ -3273,11 +3298,7 @@ pub fn xa_air_pwf_gc_live_round(ord: Val, blocks: Vec<Val>, blkidx: Val, ubdm: V
     } else {
         let b = head(ord);
         let top = xa_air_pwf_gc_top(b, blocks, blkidx, ubdm, lin);
-        let in_ = xa_air_opt_licm_optional_loop(
-            map_keys(top),
-            xa_be_leaf_nnz_pmap(xa_air_blk_params(al_vec_ref(blocks, b)), HashMap::new()),
-            HashMap::new()
-        );
+        let in_ = xa_air_pwf_gc_del_params(xa_air_blk_params(al_vec_ref(blocks, b)), top);
         let old = lin.get(b);
         if (in_.len() > (if old.is_none() { 0 } else { old.len() })) {
             xa_air_pwf_gc_live_round(tail(ord), blocks, blkidx, ubdm, map_put(lin, b, in_), true)

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 200 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 202 fns, 0 structs | 0 effectful]
 // effects: pmap=3
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
@@ -269,7 +269,7 @@ fn xa_air_r4sb0_can_append_p(iv: Vec<Val>, i: i64, n: i64, dset: Val) -> Val {
     } else {
         let ins = al_vec_ref(iv, i);
         if ((!al_truthy(&(xa_air_r4sb0_nontrap_alu_p(xa_air_inst_op(ins).to_string())))) ||
-            al_truthy(&(xa_air_sroa_any_in_p(map_keys(dset), xa_air_r4_inst_vars(ins, HashMap::new()))))) {
+            al_truthy(&(xa_air_r4uf_ops_in_m_p(xa_air_inst_args(ins), dset)))) {
             None
         } else {
             xa_air_r4sb0_can_append_p(iv, al_wrap((i + 1)), n, dset)
@@ -5675,7 +5675,7 @@ fn xa_air_r4uf_iv_self_calls_ok(iv: Vec<Val>, i: i64, n: i64, fname: Val, pidx: 
 
 // local
 fn xa_air_r4uf_check_vb(fn_: Val, blks: Vec<Val>, nb: i64, fname: Val, pidx: i64, np: i64, vb: Val) -> Val {
-    let a_res = xa_air_r4uf_scan_vb(blks, 0, nb, vb, HashMap::new(), HashMap::new(), true);
+    let a_res = xa_air_r4uf_scan_vb(blks, 0, nb, vb, map_put(HashMap::new(), vb, true), HashMap::new(), HashMap::new(), true);
     if ((!(al_truthy(&(nth(0, a_res))))) ||
         (!(al_truthy(&(xa_air_r2u_facts_clean_p(fn_, blks, nth(2, a_res)))))) ||
         (!(al_truthy(&(xa_air_r2u_facts_clean_p(fn_, blks, nth(1, a_res))))))) {
@@ -5699,34 +5699,32 @@ fn xa_air_r4uf_check_vb(fn_: Val, blks: Vec<Val>, nb: i64, fname: Val, pidx: i64
 }
 
 // local
-fn xa_air_r4uf_scan_vb(blks: Vec<Val>, b: i64, nb: i64, vb: Val, add_m: Val, sar_m: Val, ok: Val) -> Val {
+fn xa_air_r4uf_scan_vb(blks: Vec<Val>, b: i64, nb: i64, vb: Val, vb_m: Val, add_m: Val, sar_m: Val, ok: Val) -> Val {
     if ((!al_truthy(&(ok))) || (b >= nb)) {
         vec![ok, add_m, sar_m]
     } else {
         let blk = al_vec_ref(blks, b);
         let tm = xa_air_blk_term(blk);
-        if ((!tm.is_none()) &&
-            (xa_air_r4_collect_vars_ops(xa_air_term_args(tm), HashMap::new())).contains_key(vb)) {
+        if ((!tm.is_none()) && al_truthy(&(xa_air_r4uf_ops_in_m_p(xa_air_term_args(tm), vb_m)))) {
             vec![None, add_m, sar_m]
         } else {
-            let r = xa_air_r4uf_scan_vb_iv(xa_air_blk_insts(blk), 0, xa_air_blk_insts(blk).len(), vb, add_m, sar_m);
-            xa_air_r4uf_scan_vb(blks, al_wrap((b + 1)), nb, vb, nth(1, r), nth(2, r), nth(0, r))
+            let r = xa_air_r4uf_scan_vb_iv(xa_air_blk_insts(blk), 0, xa_air_blk_insts(blk).len(), vb, vb_m, add_m, sar_m);
+            xa_air_r4uf_scan_vb(blks, al_wrap((b + 1)), nb, vb, vb_m, nth(1, r), nth(2, r), nth(0, r))
         }
     }
 }
 
 // local
-fn xa_air_r4uf_scan_vb_iv(iv: Vec<Val>, i: i64, n: i64, vb: Val, add_m: Val, sar_m: Val) -> Val {
+fn xa_air_r4uf_scan_vb_iv(iv: Vec<Val>, i: i64, n: i64, vb: Val, vb_m: Val, add_m: Val, sar_m: Val) -> Val {
     if (i >= n) {
         vec![true, add_m, sar_m]
     } else {
         let ins = al_vec_ref(iv, i);
-        let vs = xa_air_r4_inst_vars(ins, HashMap::new());
-        if (!vs.contains_key(vb)) {
-            xa_air_r4uf_scan_vb_iv(iv, al_wrap((i + 1)), n, vb, add_m, sar_m)
+        let as_ = xa_air_inst_args(ins);
+        if (!(al_truthy(&(xa_air_r4uf_ops_in_m_p(as_, vb_m))))) {
+            xa_air_r4uf_scan_vb_iv(iv, al_wrap((i + 1)), n, vb, vb_m, add_m, sar_m)
         } else {
             let op = xa_air_inst_op(ins).to_string();
-            let as_ = xa_air_inst_args(ins);
             let d = xa_air_sroa_dst1(ins);
             if ((op == "l.sar") &&
                 (!d.is_none()) &&
@@ -5736,7 +5734,7 @@ fn xa_air_r4uf_scan_vb_iv(iv: Vec<Val>, i: i64, n: i64, vb: Val, add_m: Val, sar
                 (xa_air_v_op_arg1(nth(0, as_)) == vb) &&
                 al_eq(xa_air_v_op_tag(nth(1, as_)), sym("imm-i")) &&
                 (xa_air_v_op_arg1(nth(1, as_)) == 3)) {
-                xa_air_r4uf_scan_vb_iv(iv, al_wrap((i + 1)), n, vb, add_m, map_put(sar_m, d, true))
+                xa_air_r4uf_scan_vb_iv(iv, al_wrap((i + 1)), n, vb, vb_m, add_m, map_put(sar_m, d, true))
             } else if (al_truthy(&(xa_air_r4uf_cmp_op_p(op))) &&
                 (!d.is_none()) &&
                 xa_air_inst_facts(ins).is_none() &&
@@ -5749,7 +5747,7 @@ fn xa_air_r4uf_scan_vb_iv(iv: Vec<Val>, i: i64, n: i64, vb: Val, add_m: Val, sar
                     let m = xa_air_v_op_arg1(nth(1, as_));
                     ((m >= -1000000000000000) && ((m <= 1000000000000000) && ((m & 7) == 0)))
                 }))) {
-                xa_air_r4uf_scan_vb_iv(iv, al_wrap((i + 1)), n, vb, add_m, sar_m)
+                xa_air_r4uf_scan_vb_iv(iv, al_wrap((i + 1)), n, vb, vb_m, add_m, sar_m)
             } else if ((op == "l.add") &&
                 (!d.is_none()) &&
                 xa_air_inst_facts(ins).is_none() &&
@@ -5762,11 +5760,48 @@ fn xa_air_r4uf_scan_vb_iv(iv: Vec<Val>, i: i64, n: i64, vb: Val, add_m: Val, sar
                     let m = xa_air_v_op_arg1(nth(1, as_));
                     ((m >= -8192) && ((m <= 8192) && ((m & 7) == 0)))
                 }))) {
-                xa_air_r4uf_scan_vb_iv(iv, al_wrap((i + 1)), n, vb, map_put(add_m, d, al_div(xa_air_v_op_arg1(nth(1, as_)), 8)), sar_m)
+                xa_air_r4uf_scan_vb_iv(iv, al_wrap((i + 1)), n, vb, vb_m, map_put(add_m, d, al_div(xa_air_v_op_arg1(nth(1, as_)), 8)), sar_m)
             } else {
                 vec![None, add_m, sar_m]
             }
         }
+    }
+}
+
+/// Zero-allocation O(arity) check returning `t` when any variable operand in `ops` (including `blk-ref`/`sw-arm`) is in `m`.
+// local
+fn xa_air_r4uf_ops_in_m_wl(ops: Val, wl: Val, m: Val) -> Val {
+    if ops.is_none() {
+        if wl.is_none() {
+            None
+        } else {
+            xa_air_r4uf_ops_in_m_wl(head(wl), tail(wl), m)
+        }
+    } else {
+        let a = head(ops);
+        let tg = xa_air_v_op_tag(a);
+        if al_eq(tg, sym("var")) {
+            if m.contains_key(xa_air_v_op_arg1(a)) {
+                true
+            } else {
+                xa_air_r4uf_ops_in_m_wl(tail(ops), wl, m)
+            }
+        } else if al_eq(tg, sym("blk-ref")) {
+            xa_air_r4uf_ops_in_m_wl(xa_air_v_op_arg2(a), (if tail(ops).is_none() { wl } else { cons(tail(ops), wl) }), m)
+        } else if al_eq(tg, sym("sw-arm")) {
+            xa_air_r4uf_ops_in_m_wl(vec![nth(2, a)], (if tail(ops).is_none() { wl } else { cons(tail(ops), wl) }), m)
+        } else {
+            xa_air_r4uf_ops_in_m_wl(tail(ops), wl, m)
+        }
+    }
+}
+
+// local
+fn xa_air_r4uf_ops_in_m_p(ops: Val, m: Val) -> Val {
+    if (ops.is_none() || (m.len() == 0)) {
+        None
+    } else {
+        xa_air_r4uf_ops_in_m_wl(ops, None, m)
     }
 }
 
@@ -5777,11 +5812,7 @@ fn xa_air_r4uf_scan_adds(blks: Vec<Val>, b: i64, nb: i64, add_m: Val, fw_m: Val,
     } else {
         let blk = al_vec_ref(blks, b);
         let tm = xa_air_blk_term(blk);
-        if ((!tm.is_none()) &&
-            al_truthy(&(xa_air_sroa_any_in_p(
-                map_keys(add_m),
-                xa_air_r4_collect_vars_ops(xa_air_term_args(tm), HashMap::new())
-            )))) {
+        if ((!tm.is_none()) && al_truthy(&(xa_air_r4uf_ops_in_m_p(xa_air_term_args(tm), add_m)))) {
             cons(None, fw_m)
         } else {
             let r = xa_air_r4uf_scan_adds_iv(xa_air_blk_insts(blk), 0, xa_air_blk_insts(blk).len(), add_m, fw_m);
@@ -5796,12 +5827,11 @@ fn xa_air_r4uf_scan_adds_iv(iv: Vec<Val>, i: i64, n: i64, add_m: Val, fw_m: Val)
         cons(true, fw_m)
     } else {
         let ins = al_vec_ref(iv, i);
-        let vs = xa_air_r4_inst_vars(ins, HashMap::new());
-        if (!(al_truthy(&(xa_air_sroa_any_in_p(map_keys(add_m), vs))))) {
+        let as_ = xa_air_inst_args(ins);
+        if (!(al_truthy(&(xa_air_r4uf_ops_in_m_p(as_, add_m))))) {
             xa_air_r4uf_scan_adds_iv(iv, al_wrap((i + 1)), n, add_m, fw_m)
         } else {
             let op = xa_air_inst_op(ins).to_string();
-            let as_ = xa_air_inst_args(ins);
             let d = xa_air_sroa_dst1(ins);
             if ((op == "l.fix.word") &&
                 (!d.is_none()) &&
@@ -5824,11 +5854,7 @@ fn xa_air_r4uf_scan_fws(blks: Vec<Val>, b: i64, nb: i64, fname: Val, pidx: i64, 
     } else {
         let blk = al_vec_ref(blks, b);
         let tm = xa_air_blk_term(blk);
-        if ((!tm.is_none()) &&
-            al_truthy(&(xa_air_sroa_any_in_p(
-                map_keys(fw_m),
-                xa_air_r4_collect_vars_ops(xa_air_term_args(tm), HashMap::new())
-            )))) {
+        if ((!tm.is_none()) && al_truthy(&(xa_air_r4uf_ops_in_m_p(xa_air_term_args(tm), fw_m)))) {
             None
         } else if al_truthy(&(xa_air_r4uf_scan_fws_iv(xa_air_blk_insts(blk), 0, xa_air_blk_insts(blk).len(), fname, pidx, fw_m))) {
             xa_air_r4uf_scan_fws(blks, al_wrap((b + 1)), nb, fname, pidx, fw_m)
@@ -5844,12 +5870,11 @@ fn xa_air_r4uf_scan_fws_iv(iv: Vec<Val>, i: i64, n: i64, fname: Val, pidx: i64, 
         true
     } else {
         let ins = al_vec_ref(iv, i);
-        let vs = xa_air_r4_inst_vars(ins, HashMap::new());
-        if (!(al_truthy(&(xa_air_sroa_any_in_p(map_keys(fw_m), vs))))) {
+        let as_ = xa_air_inst_args(ins);
+        if (!(al_truthy(&(xa_air_r4uf_ops_in_m_p(as_, fw_m))))) {
             xa_air_r4uf_scan_fws_iv(iv, al_wrap((i + 1)), n, fname, pidx, fw_m)
         } else {
             let op = xa_air_inst_op(ins).to_string();
-            let as_ = xa_air_inst_args(ins);
             if ((op == "call") &&
                 pairp(as_) &&
                 al_eq(xa_air_v_op_tag(head(as_)), sym("imm-sym")) &&
@@ -5857,10 +5882,7 @@ fn xa_air_r4uf_scan_fws_iv(iv: Vec<Val>, i: i64, n: i64, fname: Val, pidx: i64, 
                 (xa_list_len(tail(as_)) > pidx) &&
                 al_eq(xa_air_v_op_tag(nth(pidx, tail(as_))), sym("var")) &&
                 fw_m.contains_key(xa_air_v_op_arg1(nth(pidx, tail(as_)))) &&
-                (!(al_truthy(&(xa_air_sroa_any_in_p(
-                    map_keys(fw_m),
-                    xa_air_r4_collect_vars_ops(xa_air_r4d2_drop_nth(tail(as_), pidx, 0, None), HashMap::new())
-                )))))) {
+                (!(al_truthy(&(xa_air_r4uf_ops_in_m_p(xa_air_r4d2_drop_nth(tail(as_), pidx, 0, None), fw_m)))))) {
                 xa_air_r4uf_scan_fws_iv(iv, al_wrap((i + 1)), n, fname, pidx, fw_m)
             } else {
                 None

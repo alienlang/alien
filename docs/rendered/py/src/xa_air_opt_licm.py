@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 249 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 250 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -43,6 +43,12 @@ def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out
 def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vectors/lists by element count
     return 0 if v is None else (len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v))
 def al_vec_ref(v, i): return v[i]  # negative i counts from the end; out of range is an error
+def al_map_fold(fn, init, m):  # unordered fold calling fn(acc, k, v) for each entry
+    if not callable(fn): raise TypeError("map-fold: expected function")
+    if not isinstance(m, dict): raise TypeError("map-fold: expected map")
+    acc = init
+    for k, v in m.items(): acc = fn(acc, k, v)
+    return acc
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
 # Normalizes an AIR opcode (string or symbol) to its string spelling.
@@ -1505,23 +1511,21 @@ def xa_air_opt_licm_lv_exits(es, bm, blocks, blkidx, body, msub, sums):
     else:
         return xa_air_opt_licm_lv_exits(tail(es), bm, blocks, blkidx, body, msub, map_put(sums, al_wrap((-1 - head(es))), (xa_air_opt_licm_lv_blk(head(es), bm, blocks, blkidx, body, {}, msub))[0]))
 
-# Adds every key of `src` to the set `dst` unless `minus` holds it.
-def xa_air_opt_licm_lv_union(ks, src, minus, dst):
-    if (ks is None):
+# Unions every key of `src` not in `minus` into `dst` via expected-O(|src|) unordered `map-fold` (zero `map-keys` sort).
+def xa_air_opt_licm_lv_fold_diff(src, minus, dst):
+    if ((src is None) or al_num_eq(al_len(src), 0)):
         return dst
-    elif ((head(ks) in minus) or (head(ks) in dst)):
-        return xa_air_opt_licm_lv_union(tail(ks), src, minus, dst)
     else:
-        return xa_air_opt_licm_lv_union(tail(ks), src, minus, map_put(dst, head(ks), True))
+        return al_map_fold((lambda d, k, _v: (d if ((k in minus) or (k in d)) else map_put(d, k, True))), dst, src)
 
 # Live-out set of a block: the live-in sets of its body successors and the uses of its exit blocks.
 def xa_air_opt_licm_lv_out(succs, exits, sums, lin, acc):
     if (not (succs is None)):
         li = lin.get(head(succs))
-        return xa_air_opt_licm_lv_out(tail(succs), exits, sums, lin, (acc if (li is None) else xa_air_opt_licm_lv_union(map_keys(li), li, {}, acc)))
+        return xa_air_opt_licm_lv_out(tail(succs), exits, sums, lin, (acc if (li is None) else xa_air_opt_licm_lv_fold_diff(li, {}, acc)))
     elif (not (exits is None)):
         eu = sums.get(al_wrap((-1 - head(exits))))
-        return xa_air_opt_licm_lv_out(None, tail(exits), sums, lin, (acc if (eu is None) else xa_air_opt_licm_lv_union(map_keys(eu), eu, {}, acc)))
+        return xa_air_opt_licm_lv_out(None, tail(exits), sums, lin, (acc if (eu is None) else xa_air_opt_licm_lv_fold_diff(eu, {}, acc)))
     else:
         return acc
 
@@ -1535,7 +1539,7 @@ def xa_air_opt_licm_lv_pass(rbids, sums, lin, chg):
         s = sums.get(b)
         old = lin.get(b)
         out = xa_air_opt_licm_lv_out(s[2], s[3], sums, lin, {})
-        li = xa_air_opt_licm_lv_union(map_keys(out), out, s[1], xa_air_opt_licm_lv_union(map_keys(s[0]), s[0], {}, {}))
+        li = xa_air_opt_licm_lv_fold_diff(out, s[1], s[0])
         grew = (al_bool((old is None)) or al_bool((not al_num_eq(al_len(li), al_len(old)))))
         return xa_air_opt_licm_lv_pass(tail(rbids), sums, map_put(lin, b, li), (chg if al_truthy(chg) else grew))
 
@@ -1604,6 +1608,27 @@ def xa_air_opt_licm_pk_back(insts, i: int, hs, msub, valtbl, pk):
             else xa_air_opt_licm_pk_mark(xa_air_opt_licm_pk_add(xa_air_opt_licm_term_vars(xa_air_inst_args(ins), None), msub, valtbl, xa_air_opt_licm_pk_kill(xa_ffi_cstr_uc_lbls(xa_air_inst_dsts(ins), None), valtbl, pk)))
         ))
 
+# Adds every live-out key of map `out` directly into pressure counters `pk` via unordered `map-fold` (zero `map-keys` sort).
+# local
+def xa_air_opt_licm_pk_add_map(out, valtbl, pk):
+    if ((out is None) or al_num_eq(al_len(out), 0)):
+        return pk
+    else:
+        return al_map_fold((lambda cur, v, _val: (
+            cur
+            if (v in cur[0])
+            else (
+                lambda c:
+                    [
+                        map_put(cur[0], v, True),
+                        (al_wrap((cur[1] + 1)) if al_eq(c, sym("gp")) else cur[1]),
+                        (al_wrap((cur[2] + 1)) if al_eq(c, sym("fp")) else cur[2]),
+                        cur[3],
+                        cur[4]
+                    ]
+            )(xa_air_opt_licm_rclass(xa_air_opt_licm_type_of(v, valtbl)))
+        )), pk, out)
+
 # Peak GP/FP live counts `(gp . fp)` over the non-cold body blocks, from each block's live-out set backwards.
 def xa_air_opt_licm_pk_blks(bids, bm, blocks, sums, lin, hs, msub, valtbl, gpk: int, fpk: int):
     if (bids is None):
@@ -1617,7 +1642,7 @@ def xa_air_opt_licm_pk_blks(bids, bm, blocks, sums, lin, hs, msub, valtbl, gpk: 
             s = sums.get(b)
             out = xa_air_opt_licm_lv_out(s[2], s[3], sums, lin, {})
             term = xa_air_blk_term(blk)
-            pk0 = xa_air_opt_licm_pk_mark(xa_air_opt_licm_pk_add(map_keys(out), {}, valtbl, xa_air_opt_licm_pk_add((None if (term is None) else xa_air_opt_licm_term_vars(xa_air_term_args(term), None)), msub, valtbl, [{}, 0, 0, 0, 0])))
+            pk0 = xa_air_opt_licm_pk_mark(xa_air_opt_licm_pk_add_map(out, valtbl, xa_air_opt_licm_pk_add((None if (term is None) else xa_air_opt_licm_term_vars(xa_air_term_args(term), None)), msub, valtbl, [{}, 0, 0, 0, 0])))
             insts = bm.get(b)
             pk = xa_air_opt_licm_pk_back(insts, al_wrap((al_len(insts) - 1)), hs, msub, valtbl, pk0)
             return xa_air_opt_licm_pk_blks(tail(bids), bm, blocks, sums, lin, hs, msub, valtbl, (pk[3] if (pk[3] > gpk) else gpk), (pk[4] if (pk[4] > fpk) else fpk))

@@ -811,7 +811,8 @@ xa_air_opt_gvn_insts(Insts, I, N, Av, Cold, Subst, Tests, Acc, Chg, Hi, Valtbl, 
                 ((Facts =:= nil orelse Facts =:= []) orelse
                     (not (al_truthy(xa_air_opt_tags_has_p(Facts, "unique")) orelse
                         al_truthy(xa_air_opt_tags_has_p(Facts, "young"))))) andalso
-                (not al_truthy(xa_air_opt_gvn_special_attrs_p(Attrs)))) of
+                ((Attrs =:= nil orelse Attrs =:= []) orelse
+                    (not al_truthy(xa_air_opt_gvn_special_attrs_p(Attrs))))) of
                 true ->
                     case al_truthy(SbLoad) of
                         true -> xa_air_opt_gvn_sandbox_key(Iargs, Attrs);
@@ -822,7 +823,9 @@ xa_air_opt_gvn_insts(Insts, I, N, Av, Cold, Subst, Tests, Acc, Chg, Hi, Valtbl, 
                     end;
                 false -> nil
             end,
-            Key = case (al_truthy(Cold) andalso al_truthy(xa_air_opt_gvn_arith_key_p(Key0))) of
+            Key = case (al_truthy(Cold) andalso
+                (not (Key0 =:= nil orelse Key0 =:= [])) andalso
+                al_truthy(xa_air_opt_gvn_arith_key_p(Key0))) of
                 true -> nil;
                 false -> Key0
             end,
@@ -833,15 +836,27 @@ xa_air_opt_gvn_insts(Insts, I, N, Av, Cold, Subst, Tests, Acc, Chg, Hi, Valtbl, 
             end,
             case (Key =:= nil orelse Key =:= []) of
                 true ->
+                    IsAexit = (Op =:= "h.arena.exit"),
+                    IsSt = ((not al_truthy(Hi)) andalso
+                        (Attrs =:= nil orelse Attrs =:= []) andalso
+                        ((Op =:= "l.store") orelse (Op =:= "l.storex"))),
+                    Lb1Ne = (al_len(Lb1) > 0),
+                    BarP = case (al_truthy(AvNonempty) orelse al_truthy(Lb1Ne)) of
+                        true ->
+                            case (not al_truthy(IsAexit)) of
+                                true ->
+                                    case (not al_truthy(IsSt)) of true -> xa_air_opt_gvn_barrier_p(Op, Attrs); false -> nil end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end,
                     Next = case (not al_truthy(AvNonempty)) of
                         true -> Av;
-                        false -> case (Op =:= "h.arena.exit") of
+                        false -> case al_truthy(IsAexit) of
                             true -> xa_air_opt_gvn_av_empty();
-                            false -> case ((not al_truthy(Hi)) andalso
-                                (Attrs =:= nil orelse Attrs =:= []) andalso
-                                ((Op =:= "l.store") orelse (Op =:= "l.storex"))) of
+                            false -> case al_truthy(IsSt) of
                                 true -> xa_air_opt_gvn_filter_store(Av, Op, xa_air_inst_args(Ins), Valtbl);
-                                false -> case al_truthy(xa_air_opt_gvn_barrier_p(Op, Attrs)) of
+                                false -> case al_truthy(BarP) of
                                     true -> xa_air_opt_gvn_on_barrier(Op, Attrs, Av, Vctx1, Valtbl);
                                     false -> Av
                                 end
@@ -868,7 +883,10 @@ xa_air_opt_gvn_insts(Insts, I, N, Av, Cold, Subst, Tests, Acc, Chg, Hi, Valtbl, 
                         Hi,
                         Valtbl,
                         Vctx1,
-                        xa_air_opt_gvn_lb1_next(Op, Attrs, Lb1)
+                        case (al_truthy(Lb1Ne) andalso (al_truthy(IsAexit) orelse al_truthy(IsSt) orelse al_truthy(BarP))) of
+                            true -> #{};
+                            false -> Lb1
+                        end
                     );
                 false ->
                     Dst = al_car(Dsts),

@@ -3537,10 +3537,10 @@ template <typename A = AlVal>
   }
 }
 
-/// Appends RPO traversals of any unreachable blocks after reachable blocks so every block gets a linear span.
-[[nodiscard]] AlVal xa_air_ra_rpo_unreached_loop(auto i, auto nblks, auto blks, auto cold_v, auto heads, auto vis, auto acc) {
+/// Appends RPO traversals of any unreachable blocks onto reversed accumulator `acc-rev`, returning linear-time order.
+[[nodiscard]] AlVal xa_air_ra_rpo_unreached_loop(auto i, auto nblks, auto blks, auto cold_v, auto heads, auto vis, auto acc_rev) {
   if (i >= nblks) {
-    return acc;
+    return al_reverse(acc_rev);
   } else if (!(al_truthy(xa_air_ra_bset_has(vis, i)))) {
     const auto ssuccs = xa_air_ra_rpo_order_succs(i, blks, cold_v, heads, nblks);
     const auto res = xa_air_ra_rpo_dfs_loop(
@@ -3559,7 +3559,7 @@ template <typename A = AlVal>
       cold_v,
       heads,
       al_head(res),
-      xa_append_fast(acc, al_tail(res))
+      xa_rev_prepend(al_tail(res), acc_rev)
     );
   } else {
     return xa_air_ra_rpo_unreached_loop(
@@ -3569,7 +3569,7 @@ template <typename A = AlVal>
       cold_v,
       heads,
       vis,
-      acc
+      acc_rev
     );
   }
 }
@@ -3630,15 +3630,14 @@ template <typename A = AlVal>
 }
 
 /// xa-air-ra-rpo-dfs-loop then xa-air-ra-rpo-unreached-loop over an in-place visited set `vis` (more than 60 blocks):
-/// a finished traversal `rpo` is appended to `acc`, then the next unvisited block from `i` on starts another; returns
-/// the whole order.
+/// each finished traversal `rpo` is rev-prepended onto `acc-rev`, then reversed once at the end in strictly O(B) time.
 // local
 // !unique: vis: !i64-vec
-[[nodiscard]] AlVal xa_air_ra_rpo_dfs_all_u(auto stk, auto i, auto blks, auto cold_v, auto heads, auto nblks, std::vector<int64_t> vis, auto rpo, auto acc) {
+[[nodiscard]] AlVal xa_air_ra_rpo_dfs_all_u(auto stk, auto i, auto blks, auto cold_v, auto heads, auto nblks, std::vector<int64_t> vis, auto rpo, auto acc_rev) {
   if (al_is_null(stk)) {
-    const auto acc1 = al_if(al_is_null(rpo), [&]() { return acc; }, [&]() { return xa_append_fast(acc, rpo); });
+    const auto acc1 = al_if(al_is_null(rpo), [&]() { return acc_rev; }, [&]() { return xa_rev_prepend(rpo, acc_rev); });
     if (i >= nblks) {
-      return acc1;
+      return al_reverse(acc1);
     } else if ((al_vec_ref(vis, al_shr(i, int64_t{5})) & al_shl(int64_t{1}, (i & int64_t{31}))) == int64_t{0}) {
       return xa_air_ra_rpo_dfs_all_u(
         al_list(al_cons(i, xa_air_ra_rpo_order_succs(i, blks, cold_v, heads, nblks))),
@@ -3679,7 +3678,7 @@ template <typename A = AlVal>
         nblks,
         vis,
         al_cons(bid, rpo),
-        acc
+        acc_rev
       );
     } else {
       const auto s = al_head(rem_succs);
@@ -3696,10 +3695,10 @@ template <typename A = AlVal>
           nblks,
           al_vec_set(vis, al_shr(s, int64_t{5}), (al_vec_ref(vis, al_shr(s, int64_t{5})) | al_shl(int64_t{1}, (s & int64_t{31})))),
           rpo,
-          acc
+          acc_rev
         );
       } else {
-        return xa_air_ra_rpo_dfs_all_u(nstk, i, blks, cold_v, heads, nblks, vis, rpo, acc);
+        return xa_air_ra_rpo_dfs_all_u(nstk, i, blks, cold_v, heads, nblks, vis, rpo, acc_rev);
       }
     }
   }
@@ -3761,7 +3760,7 @@ template <typename A = AlVal>
       cold_v,
       heads,
       al_head(res0),
-      reach_rpo
+      al_reverse(reach_rpo)
     );
     return all_rpo;
   }

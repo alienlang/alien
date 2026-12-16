@@ -1033,40 +1033,51 @@ pub fn xa_air_ra_chk_plan_has_p(ents: Val, loc: Val, rk: Val) -> Val {
     }
 }
 
-/// Checks the vregs live across one checker-visited instruction (independent of the interval builder): across a call
-/// or safepoint they need a location legal there (R1/R2 rules with both crossing flags set); across a cold safepoint a
-/// caller-saved register must be saved by the plan (never a SIMD value); and no clobbered register may hold them.
-pub fn xa_air_ra_chk_precise_vids(vids: Val, defs: Val, sp_p: Val, call_p: Val, csp_p: Val, clobs: Val, ents: Val, loc_map: Val, vrep_m: Val, target: Val, counted_p: Val, ipos: Val, errs: Val) -> Val {
-    if vids.is_none() {
+/// Checks the vregs live across one checker-visited instruction via unordered `map-fold` (zero `map-keys` sort):
+/// across a call or safepoint they need a location legal there (R1/R2 rules with both crossing flags set); across a
+/// cold safepoint a caller-saved register must be saved by the plan (never a SIMD value); and no clobbered register
+/// may hold them.
+pub fn xa_air_ra_chk_precise_vids(live: Val, defs: Val, sp_p: Val, call_p: Val, csp_p: Val, clobs: Val, ents: Val, loc_map: Val, vrep_m: Val, target: Val, counted_p: Val, ipos: Val, errs: Val) -> Val {
+    if (live.is_none() || (live.len() == 0)) {
         errs
     } else {
-        let vid = head(vids);
-        let loc = loc_map.get(vid);
-        let rk = xa_air_ra_rep_kind(vrep_m.get(vid));
-        let csave_p = if al_truthy(&(csp_p)) {
-            if stringp(loc) {
-                al_or(xa_air_ra_tgt_is_scratch_p(target, loc), || xa_air_ra_tgt_is_fp_p(target, loc))
+        al_map_fold((|es, vid, _v| {
+            let loc = loc_map.get(vid);
+            let rk = xa_air_ra_rep_kind(vrep_m.get(vid));
+            let csave_p = if al_truthy(&(csp_p)) {
+                if stringp(loc) {
+                    al_or(xa_air_ra_tgt_is_scratch_p(target, loc), || xa_air_ra_tgt_is_fp_p(target, loc))
+                } else {
+                    None
+                }
             } else {
                 None
+            };
+            if (loc.is_none() || defs.contains_key(vid)) {
+                es
+            } else if ((al_truthy(&(sp_p)) ||
+                    al_truthy(&(call_p)) ||
+                    (al_truthy(&(csp_p)) && (!al_truthy(&(csave_p))))) &&
+                (!(al_truthy(&(xa_air_ra_chk_loc_allowed_p(rk, (if al_truthy(&(sp_p)) { sp_p } else { csp_p }), call_p, counted_p, loc, target)))))) {
+                cons(
+                    concat("live-across violation on vreg ", concat(vid.to_string(), concat(" loc=", concat(format_sexp(loc), concat(" at pos ", ipos.to_string()))))),
+                    es
+                )
+            } else if (stringp(loc) && al_truthy(&(xa_air_ra_in_list_p(loc, clobs)))) {
+                cons(
+                    concat("live-across clobber of vreg ", concat(vid.to_string(), concat(" reg=", concat(loc, concat(" at pos ", ipos.to_string()))))),
+                    es
+                )
+            } else if (al_truthy(&(csave_p)) &&
+                (al_eq(rk, sym("simd")) || (!(al_truthy(&(xa_air_ra_chk_plan_has_p(ents, loc, rk))))))) {
+                cons(
+                    concat("cold-safepoint save missing for vreg ", concat(vid.to_string(), concat(" reg=", concat(loc, concat(" at pos ", ipos.to_string()))))),
+                    es
+                )
+            } else {
+                es
             }
-        } else {
-            None
-        };
-        let errs1 = (if (loc.is_none() || defs.contains_key(vid)) { errs } else { (if ((al_truthy(&(sp_p)) ||
-                al_truthy(&(call_p)) ||
-                (al_truthy(&(csp_p)) && (!al_truthy(&(csave_p))))) &&
-            (!(al_truthy(&(xa_air_ra_chk_loc_allowed_p(rk, (if al_truthy(&(sp_p)) { sp_p } else { csp_p }), call_p, counted_p, loc, target)))))) { cons(
-            concat("live-across violation on vreg ", concat(vid.to_string(), concat(" loc=", concat(format_sexp(loc), concat(" at pos ", ipos.to_string()))))),
-            errs
-        ) } else { (if (stringp(loc) && al_truthy(&(xa_air_ra_in_list_p(loc, clobs)))) { cons(
-            concat("live-across clobber of vreg ", concat(vid.to_string(), concat(" reg=", concat(loc, concat(" at pos ", ipos.to_string()))))),
-            errs
-        ) } else { (if (al_truthy(&(csave_p)) &&
-            (al_eq(rk, sym("simd")) || (!(al_truthy(&(xa_air_ra_chk_plan_has_p(ents, loc, rk))))))) { cons(
-            concat("cold-safepoint save missing for vreg ", concat(vid.to_string(), concat(" reg=", concat(loc, concat(" at pos ", ipos.to_string()))))),
-            errs
-        ) } else { errs }) }) }) });
-        xa_air_ra_chk_precise_vids(tail(vids), defs, sp_p, call_p, csp_p, clobs, ents, loc_map, vrep_m, target, counted_p, ipos, errs1)
+        }), errs, live)
     }
 }
 
@@ -1340,20 +1351,23 @@ pub fn xa_air_ra_chk_param_interf(params: Val, live: Val, occ: Val, loc_map: Val
 }
 
 /// Reports locations holding two live vregs (pure copies of one value) across a call, safepoint, cold safepoint or
-/// clobbering instruction, where save plans, scrubs and GC root updates assume one vreg per location.
-pub fn xa_air_ra_chk_coloc(vids: Val, live: Val, occ: Val, loc_map: Val, ipos: Val, errs: Val) -> Val {
-    if vids.is_none() {
+/// clobbering instruction via unordered `map-fold` (zero `map-keys` sort), where save plans, scrubs and GC root
+/// updates assume one vreg per location.
+pub fn xa_air_ra_chk_coloc(live: Val, live_after: Val, occ: Val, loc_map: Val, ipos: Val, errs: Val) -> Val {
+    if (live.is_none() || (live.len() == 0)) {
         errs
     } else {
-        let loc = loc_map.get(head(vids));
-        xa_air_ra_chk_coloc(tail(vids), live, occ, loc_map, ipos, if ((!loc.is_none()) && (xa_air_ra_chk_live_count(occ.get(loc), live, 0) > 1)) {
-            cons(
-                concat("interference: co-located copies live across pos ", concat(ipos.to_string(), concat(" in ", format_sexp(loc)))),
-                errs
-            )
-        } else {
-            errs
-        })
+        al_map_fold((|es, vid, _v| {
+            let loc = loc_map.get(vid);
+            if ((!loc.is_none()) && (xa_air_ra_chk_live_count(occ.get(loc), live_after, 0) > 1)) {
+                cons(
+                    concat("interference: co-located copies live across pos ", concat(ipos.to_string(), concat(" in ", format_sexp(loc)))),
+                    es
+                )
+            } else {
+                es
+            }
+        }), errs, live)
     }
 }
 
@@ -1379,20 +1393,21 @@ pub fn xa_air_ra_chk_plan_ents(ents: Val, dset: Val, live: Val, occ: Val, vrep_m
     }
 }
 
-/// Locations of the `val` vregs among `vids` that are not defined by the instruction (live across an arena exit).
-pub fn xa_air_ra_chk_ae_live_locs(vids: Val, dset: Val, loc_map: Val, vrep_m: Val, m: Val) -> Val {
-    if vids.is_none() {
-        m
+/// Collects live `val` locations directly from `live` map via O(K) unordered `map-fold` (zero `map-keys` sort).
+pub fn xa_air_ra_chk_ae_live_locs_map(live: Val, dset: Val, loc_map: Val, vrep_m: Val) -> Val {
+    if (live.is_none() || (live.len() == 0)) {
+        HashMap::new()
     } else {
-        let v = head(vids);
-        let loc = loc_map.get(v);
-        xa_air_ra_chk_ae_live_locs(tail(vids), dset, loc_map, vrep_m, if ((!loc.is_none()) &&
+        al_map_fold((|m, v, _val| {
+            let loc = loc_map.get(v);
+            if ((!loc.is_none()) &&
                 (!dset.contains_key(v)) &&
                 al_eq(xa_air_ra_rep_kind(vrep_m.get(v)), sym("val"))) {
-            map_put(m, loc, true)
-        } else {
-            m
-        })
+                map_put(m, loc, true)
+            } else {
+                m
+            }
+        }), HashMap::new(), live)
     }
 }
 
@@ -1421,6 +1436,7 @@ pub fn xa_air_ra_chk_precise_insts(minsts: Val, i: Val, blk_start: Val, live: Va
         let defs = mi[2];
         let uses = mi[1];
         let dset = xa_air_ra_opnds_add_defs(defs, HashMap::new());
+        let live1 = xa_air_ra_chk_live_kill(defs, live);
         let special_p = if (!clobs.is_none()) {
             true
         } else {
@@ -1442,12 +1458,12 @@ pub fn xa_air_ra_chk_precise_insts(minsts: Val, i: Val, blk_start: Val, live: Va
         let errs1a = if (!al_truthy(&(special_p))) {
             errs
         } else {
-            xa_air_ra_chk_precise_vids(map_keys(live), dset, sp_p, call_p, csp_p, clobs, (if al_truthy(&(csp_p)) { plan_m.get(ipos) } else { None }), loc_map, vrep_m, target, counted_p, ipos, errs)
+            xa_air_ra_chk_precise_vids(live, dset, sp_p, call_p, csp_p, clobs, (if al_truthy(&(csp_p)) { plan_m.get(ipos) } else { None }), loc_map, vrep_m, target, counted_p, ipos, errs)
         };
         let errs1 = if (!al_truthy(&(coloc_p))) {
             errs1a
         } else {
-            xa_air_ra_chk_coloc(map_keys(live), xa_air_ra_chk_live_kill(defs, live), occ, loc_map, ipos, errs1a)
+            xa_air_ra_chk_coloc(live, live1, occ, loc_map, ipos, errs1a)
         };
         let errs2 = {
             let __th_1 = errs1;
@@ -1473,10 +1489,9 @@ pub fn xa_air_ra_chk_precise_insts(minsts: Val, i: Val, blk_start: Val, live: Va
                     vrep_m
                 )
             } else {
-                xa_air_ra_chk_ae_live_locs(map_keys(live), dset, loc_map, vrep_m, HashMap::new())
+                xa_air_ra_chk_ae_live_locs_map(live, dset, loc_map, vrep_m)
             })
         };
-        let live1 = xa_air_ra_chk_live_kill(defs, live);
         let live2 = xa_air_ra_opnds_add_defs(uses, live1);
         let og = xa_air_ra_chk_occ_gen(xa_air_ra_liv_opnds_vids(uses, None), live2, xa_air_ra_chk_occ_kill(defs, occ, loc_map), loc_map, ccm, ipos, errs3);
         xa_air_ra_chk_precise_insts(minsts, al_wrap((i - 1)), blk_start, live2, head(og), loc_map, vrep_m, target, counted_p, all_caller, plan_m, ccm, ae_m1, abn_ctx, tail(og))

@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 281 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 282 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -6557,14 +6557,41 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// `acc` with every atom of `as` it lacks appended.
+/// `acc` with every atom of `as` it lacks appended once in expected O(|acc| + |as|) using a seen-map (order preserved).
+// local
+[[nodiscard]] AlVal xa_air_wproof_atoms_union_rev(auto acc, auto seed, auto as, auto seen, auto add_rev) {
+  if (!al_is_null(seed)) {
+    return xa_air_wproof_atoms_union_rev(
+      acc,
+      al_tail(seed),
+      as,
+      al_put(seen, al_head(seed), true),
+      add_rev
+    );
+  } else if (al_is_null(as)) {
+    if (al_is_null(add_rev)) {
+      return acc;
+    } else {
+      return xa_append_fast(acc, al_reverse(add_rev));
+    }
+  } else if (al_has(seen, al_head(as))) {
+    return xa_air_wproof_atoms_union_rev(acc, nullptr, al_tail(as), seen, add_rev);
+  } else {
+    return xa_air_wproof_atoms_union_rev(
+      acc,
+      nullptr,
+      al_tail(as),
+      al_put(seen, al_head(as), true),
+      al_cons(al_head(as), add_rev)
+    );
+  }
+}
+
 [[nodiscard]] AlVal xa_air_wproof_atoms_union(auto acc, auto as) {
   if (al_is_null(as)) {
     return acc;
-  } else if (al_truthy(xa_air_h2l_bce_mem_p(al_head(as), acc))) {
-    return xa_air_wproof_atoms_union(acc, al_tail(as));
   } else {
-    return xa_air_wproof_atoms_union(xa_append_fast(acc, al_list(al_head(as))), al_tail(as));
+    return xa_air_wproof_atoms_union_rev(acc, acc, as, AlMap{}, nullptr);
   }
 }
 

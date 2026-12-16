@@ -2494,16 +2494,16 @@ func xaAirRaRpoDfsLoop(_ stk: Any?, _ blks: Any?, _ coldV: Any?, _ heads: Any?, 
     }
 }
 
-/// Appends RPO traversals of any unreachable blocks after reachable blocks so every block gets a linear span.
-func xaAirRaRpoUnreachedLoop(_ i: Any?, _ nblks: Any?, _ blks: Any?, _ coldV: Any?, _ heads: Any?, _ vis: Any?, _ acc: Any?) -> Any? {
+/// Appends RPO traversals of any unreachable blocks onto reversed accumulator `acc-rev`, returning linear-time order.
+func xaAirRaRpoUnreachedLoop(_ i: Any?, _ nblks: Any?, _ blks: Any?, _ coldV: Any?, _ heads: Any?, _ vis: Any?, _ accRev: Any?) -> Any? {
     if i >= nblks {
-        return acc
+        return reverse(accRev)
     } else if !((xaAirRaBsetHas(vis, i)) != nil) {
         let ssuccs = xaAirRaRpoOrderSuccs(i, blks, coldV, heads, nblks)
         let res = xaAirRaRpoDfsLoop([(i, ssuccs)], blks, coldV, heads, nblks, xaAirRaBsetAdd(vis, i), nil)
-        return xaAirRaRpoUnreachedLoop(i + 1, nblks, blks, coldV, heads, res.0, xaAppendFast(acc, res.1))
+        return xaAirRaRpoUnreachedLoop(i + 1, nblks, blks, coldV, heads, res.0, xaRevPrepend(res.1, accRev))
     } else {
-        return xaAirRaRpoUnreachedLoop(i + 1, nblks, blks, coldV, heads, vis, acc)
+        return xaAirRaRpoUnreachedLoop(i + 1, nblks, blks, coldV, heads, vis, accRev)
     }
 }
 
@@ -2558,14 +2558,13 @@ private func xaAirRaRpoHeadsLoopU(_ stk: Any?, _ blks: Any?, _ nblks: Any?, _ vi
 }
 
 /// xa-air-ra-rpo-dfs-loop then xa-air-ra-rpo-unreached-loop over an in-place visited set `vis` (more than 60 blocks):
-/// a finished traversal `rpo` is appended to `acc`, then the next unvisited block from `i` on starts another; returns
-/// the whole order.
+/// each finished traversal `rpo` is rev-prepended onto `acc-rev`, then reversed once at the end in strictly O(B) time.
 // !unique: vis: !i64-vec
-private func xaAirRaRpoDfsAllU(_ stk: Any?, _ i: Any?, _ blks: Any?, _ coldV: Any?, _ heads: Any?, _ nblks: Any?, _ vis: [Int64], _ rpo: Any?, _ acc: Any?) -> Any? {
+private func xaAirRaRpoDfsAllU(_ stk: Any?, _ i: Any?, _ blks: Any?, _ coldV: Any?, _ heads: Any?, _ nblks: Any?, _ vis: [Int64], _ rpo: Any?, _ accRev: Any?) -> Any? {
     if stk == nil {
-        let acc1 = (rpo == nil ? acc : xaAppendFast(acc, rpo))
+        let acc1 = (rpo == nil ? accRev : xaRevPrepend(rpo, accRev))
         if i >= nblks {
-            return acc1
+            return reverse(acc1)
         } else if (vis[Int(i >> 5)] & (1 << (i & 31))) == 0 {
             return xaAirRaRpoDfsAllU(
                 [(i, xaAirRaRpoOrderSuccs(i, blks, coldV, heads, nblks))],
@@ -2587,7 +2586,7 @@ private func xaAirRaRpoDfsAllU(_ stk: Any?, _ i: Any?, _ blks: Any?, _ coldV: An
         let bid = top.0
         let remSuccs = top.1
         if remSuccs == nil {
-            return xaAirRaRpoDfsAllU(remStk, i, blks, coldV, heads, nblks, vis, (bid, rpo), acc)
+            return xaAirRaRpoDfsAllU(remStk, i, blks, coldV, heads, nblks, vis, (bid, rpo), accRev)
         } else {
             let s = remSuccs.0
             let nstk = ((bid, remSuccs.1), remStk)
@@ -2601,10 +2600,10 @@ private func xaAirRaRpoDfsAllU(_ stk: Any?, _ i: Any?, _ blks: Any?, _ coldV: An
                     nblks,
                     i64VecSet(vis, s >> 5, vis[Int(s >> 5)] | (1 << (s & 31))),
                     rpo,
-                    acc
+                    accRev
                 )
             } else {
-                return xaAirRaRpoDfsAllU(nstk, i, blks, coldV, heads, nblks, vis, rpo, acc)
+                return xaAirRaRpoDfsAllU(nstk, i, blks, coldV, heads, nblks, vis, rpo, accRev)
             }
         }
     }
@@ -2634,7 +2633,7 @@ func xaAirRaRpoOrderCv(_ mfn: Any?, _ coldV: Any?) -> Any? {
         let s0 = xaAirRaRpoOrderSuccs(0, blks, coldV, heads, nblks)
         let res0 = xaAirRaRpoDfsLoop([(0, s0)], blks, coldV, heads, nblks, s00, nil)
         let reachRpo = res0.1
-        let allRpo = xaAirRaRpoUnreachedLoop(1, nblks, blks, coldV, heads, res0.0, reachRpo)
+        let allRpo = xaAirRaRpoUnreachedLoop(1, nblks, blks, coldV, heads, res0.0, reverse(reachRpo))
         return allRpo
     }
 }
