@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 26 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 28 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -557,9 +557,7 @@ func xaAirRtW1dHamtPart01() any {
 			alSym("routine"),
 			"rt_w1d_hash_hnode",
 			[]any{[]any{alSym("hn"), alSym("val")}, []any{alSym("d"), alSym("i64")}},
-			alSym("->"),
-			[]any{alSym("i64")},
-			[]any{alSym("attrs"), alSym("noguard")},
+			alSym("i64"),
 			[]any{
 				alSym("if"),
 				[]any{alSym("=="), []any{alSym("tc-load"), alSym("sandbox")}, 2},
@@ -687,10 +685,8 @@ func xaAirRtW1dHamtPart01() any {
 		[]any{
 			alSym("routine"),
 			"rt_w1d_hash_bytes_sb",
-			[]any{[]any{alSym("base"), alSym("i64")}, []any{alSym("slen"), alSym("i64")}},
-			alSym("->"),
-			[]any{alSym("i64")},
-			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{[]any{alSym("$x7"), alSym("base"), alSym("slen")}},
+			alSym("i64"),
 			[]any{
 				alSym("if"),
 				[]any{
@@ -710,10 +706,8 @@ func xaAirRtW1dHamtPart01() any {
 		[]any{
 			alSym("routine"),
 			"rt_w1d_hash_bytes_raw",
-			[]any{[]any{alSym("base"), alSym("i64")}, []any{alSym("slen"), alSym("i64")}},
-			alSym("->"),
-			[]any{alSym("i64")},
-			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{[]any{alSym("$x7"), alSym("base"), alSym("slen")}},
+			alSym("i64"),
 			[]any{
 				alSym("let*"),
 				[]any{
@@ -933,10 +927,8 @@ func xaAirRtW1dHamtPart01() any {
 		[]any{
 			alSym("routine"),
 			"rt_w1d_hash_bytes",
-			[]any{[]any{alSym("base"), alSym("i64")}, []any{alSym("slen"), alSym("i64")}},
-			alSym("->"),
-			[]any{alSym("i64")},
-			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{[]any{alSym("$x7"), alSym("base"), alSym("slen")}},
+			alSym("i64"),
 			[]any{
 				alSym("if"),
 				[]any{alSym("=="), []any{alSym("tc-load"), alSym("sandbox")}, 2},
@@ -948,9 +940,7 @@ func xaAirRtW1dHamtPart01() any {
 			alSym("routine"),
 			"rt_w1d_mix_i64",
 			[]any{[]any{alSym("v"), alSym("i64")}},
-			alSym("->"),
-			[]any{alSym("i64")},
-			[]any{alSym("attrs"), alSym("noguard")},
+			alSym("i64"),
 			[]any{
 				alSym("let*"),
 				[]any{
@@ -991,9 +981,7 @@ func xaAirRtW1dHamtPart01() any {
 			alSym("routine"),
 			"rt_w1d_hash_seed",
 			nil,
-			alSym("->"),
-			[]any{alSym("i64")},
-			[]any{alSym("attrs"), alSym("noguard")},
+			alSym("i64"),
 			[]any{
 				alSym("ret"),
 				[]any{
@@ -1008,9 +996,7 @@ func xaAirRtW1dHamtPart01() any {
 			alSym("routine"),
 			"rt_w1d_hash_take",
 			[]any{[]any{alSym("n"), alSym("i64")}},
-			alSym("->"),
-			[]any{alSym("i64")},
-			[]any{alSym("attrs"), alSym("noguard")},
+			alSym("i64"),
 			[]any{
 				alSym("let*"),
 				[]any{
@@ -1043,10 +1029,8 @@ func xaAirRtW1dHamtPart01() any {
 		[]any{
 			alSym("routine"),
 			"rt_w1d_hash_cost",
-			[]any{[]any{alSym("w"), alSym("i64")}, []any{alSym("d"), alSym("i64")}},
-			alSym("->"),
-			[]any{alSym("i64")},
-			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{[]any{alSym("$x7"), alSym("w"), alSym("d")}},
+			alSym("i64"),
 			[]any{
 				alSym("let"),
 				[]any{[]any{alSym("tg"), alSym("i64"), []any{alSym("and"), alSym("w"), 7}}},
@@ -8607,8 +8591,7 @@ func xaAirRtW1dHamtPart12() any {
 func xaAirRtW1dHamtPart16() any {
 	return []any{[]any{alSym("routine"), "rt_w1d_hnode_put", []any{
 		[]any{alSym("hn"), alSym("val")},
-		[]any{alSym("h_rem"), alSym("i64")},
-		[]any{alSym("depth"), alSym("i64")},
+		[]any{alSym("$x7"), alSym("h_rem"), alSym("depth")},
 		[]any{alSym("k"), alSym("val")},
 		[]any{alSym("v"), alSym("val")},
 	}, alSym("->"), []any{alSym("val"), alSym("i64")}, []any{alSym("let"), []any{
@@ -9110,12 +9093,9 @@ func xaAirRtW1dHamtPart16() any {
 			[]any{alSym("m"), alSym("val")},
 			[]any{alSym("k"), alSym("val")},
 			[]any{alSym("v"), alSym("val")},
-			[]any{alSym("slot_idx"), alSym("i64")},
-			[]any{alSym("i01"), alSym("i64")},
+			[]any{alSym("$x7"), alSym("slot_idx"), alSym("i01")},
 		},
-		alSym("->"),
-		[]any{alSym("val")},
-		[]any{alSym("attrs"), alSym("noguard")},
+		alSym("val"),
 		[]any{
 			alSym("let*"),
 			[]any{
@@ -9368,9 +9348,9 @@ func xaAirRtW1dHamtPart16() any {
 	}}
 }
 
-// Returns the first half of the Group B persistent HAMT map routine bundle, in template order;
-// xa-air-rt-w1d-map-routines (xa_air_rt_w1_data_hamt_b.aln) appends the second half.
-func xaAirRtW1dHamtARoutines() any {
+// Internal helper assembling first half of HAMT map routines with caller-supplied part-01 and part-16 (eager or lazy).
+// local
+func xaAirRtW1dHamtAWith(p01 any, p16 any) any {
 	fg := xaAirRtW1dHamtAFrags()
 	fk := alHead(fg)
 	fv := []any{alTail(fg)}
@@ -9380,7 +9360,7 @@ func xaAirRtW1dHamtARoutines() any {
 	p03 := alHead(xaAirRtSubRows(xaAirRtW1dHamtPart03(), fk, fv, nil))
 	return xaAirRtW1dConcat(
 		[]any{
-			xaAirRtW1dHamtPart01(),
+			p01,
 			[]any{xaAirRtW1dHashDForm(), xaAirRtW1dHashDPackForm()},
 			xaAirRtW1dHamtAExpand(
 				[]any{
@@ -9396,8 +9376,24 @@ func xaAirRtW1dHamtARoutines() any {
 				tmpls,
 				nil,
 			),
-			xaAirRtW1dHamtPart16(),
+			p16,
 		},
+	)
+}
+
+// Returns the first half of the Group B persistent HAMT map routine bundle (eagerly expanded).
+func xaAirRtW1dHamtARoutines() any {
+	return xaAirRtW1dHamtAWith(
+		xaAirRtW1nExpandList(xaAirRtW1dHamtPart01(), nil, xaAirRtW1nStmpl(), nil),
+		xaAirRtW1nExpandList(xaAirRtW1dHamtPart16(), nil, xaAirRtW1nStmpl(), nil),
+	)
+}
+
+// Lazy first half of the Group B persistent HAMT map routine bundle keeping part-01 and part-16 compact until reachable.
+func xaAirRtW1dHamtARoutinesLazy() any {
+	return xaAirRtW1dHamtAWith(
+		xaAirRtW1nLazyList(xaAirRtW1dHamtPart01(), alSym("w2p"), nil, nil),
+		xaAirRtW1nLazyList(xaAirRtW1dHamtPart16(), alSym("w2p"), nil, nil),
 	)
 }
 

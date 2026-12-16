@@ -196,7 +196,7 @@ private fun xaAirRtFullMergedFormsForOpt(target: Any?, lazyP: Any?): Any? {
                 if (lazyP != null) xaAirRtW2pRoutinesLazy() else xaAirRtW2pRoutines(),
                 if (lazyP != null) xaAirRtPalRoutinesLazy() else xaAirRtPalRoutines(),
                 xaAirRtPalFfiBmi2Nonx64Stubs(),
-                xaAirRtPalWinRoutines()
+                if (lazyP != null) xaAirRtPalWinRoutinesLazy() else xaAirRtPalWinRoutines()
             )
             val dlist = xaAirRtFlattenData(dataList, null)
             val routines = xaAirRtMergeRoutineGroups(routineLists, null)
