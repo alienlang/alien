@@ -3323,22 +3323,12 @@ private fun xaBeX64PpHbmPro(xs: Any?, st: Long, refM: Any?, pfx: Any?, sm: Any?,
 // `src/xa_air_rt_w1_data.aln` (every one is `(tailcall "rt_fatal_str" (data "..."))` and never reads `%rax`!).
 private fun xaBeX64PpHbmTrapSymP(sym: Any?): Boolean {
     return (stringp(sym) &&
-        (sym == "rt_err_i32_rng" ||
-            sym == "rt_err_u8_rng" ||
-            sym == "rt_prim_oob" ||
-            sym == "rt_div_zero" ||
-            sym == "rt_err_type" ||
-            sym == "rt_err_pair" ||
-            sym == "rt_err_not_num" ||
-            sym == "rt_err_arity" ||
-            sym == "rt_err_i64raw_ovf" ||
-            sym == "rt_sb_cap_err" ||
-            sym == "rt_sb_stack_err" ||
-            sym == "rt_sandbox_fuel_err" ||
-            sym == "rt_err_match_arity" ||
-            sym == "rt_err_match_fail" ||
-            sym == "rt_gc_oom" ||
-            sym == "rt_err_catch_depth"))
+        sym.size >= 9L &&
+        (stringEqAt(sym, 0L, "rt_")) != null &&
+        (xaSetHas(
+            sym,
+            " rt_err_i32_rng rt_err_u8_rng rt_prim_oob rt_div_zero rt_err_type rt_err_pair rt_err_not_num rt_err_arity rt_err_i64raw_ovf rt_sb_cap_err rt_sb_stack_err rt_sandbox_fuel_err rt_err_match_arity rt_err_match_fail rt_gc_oom rt_err_catch_depth "
+        )) != null)
 }
 
 // True ONLY when `ins` is a verified zero-arg noreturn runtime trap call followed immediately by `op 75` (pause)

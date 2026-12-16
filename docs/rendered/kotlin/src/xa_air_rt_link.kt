@@ -3,23 +3,13 @@
 
 // Identifies runtime builtins using the variadic ABI (arity = -1) in the function-label table.
 fun xaAirRtVariadicRtP(nm: Any?): Any? {
-    return (nm == "rt_b_vec" ||
-        nm == "rt_b_list" ||
-        nm == "rt_b_append" ||
-        nm == "rt_b_string_append" ||
-        nm == "rt_b_print" ||
-        nm == "rt_b_print_err" ||
-        nm == "rt_b_error" ||
-        nm == "rt_b_add" ||
-        nm == "rt_b_sub" ||
-        nm == "rt_b_mul" ||
-        nm == "rt_b_funcall" ||
-        nm == "rt_b_apply" ||
-        nm == "rt_b_fx_sub_v" ||
-        nm == "rt_b_map_new" ||
-        nm == "rt_b_xa_jit_sandbox" ||
-        nm == "rt_b_xa_jit_sandbox_stats" ||
-        nm == "rt_b_xa_jit_sandbox_isolated")
+    return (stringp(nm) &&
+        nm.size >= 8L &&
+        (stringEqAt(nm, 0L, "rt_b_")) != null &&
+        (xaSetHas(
+            nm,
+            " rt_b_vec rt_b_list rt_b_append rt_b_string_append rt_b_print rt_b_print_err rt_b_error rt_b_add rt_b_sub rt_b_mul rt_b_funcall rt_b_apply rt_b_fx_sub_v rt_b_map_new rt_b_xa_jit_sandbox rt_b_xa_jit_sandbox_stats rt_b_xa_jit_sandbox_isolated "
+        )) != null)
 }
 
 // Registers any extra (entry alias ...) labels from a routine's attributes into the label map.
@@ -1650,13 +1640,17 @@ fun xaAirRtRawFilterFormsCached(forms: Any?, visited: Any?, expM: Any?, cache: A
             } else {
                 val lt = xaAirRtW1nFormLazyTag(f)
                 val pre = if (lt == null || expM == null) null else xaSbGetVal(nm, expM)
-                if (pre != null) {
-                    return xaAirRtRawFilterFormsCached(forms.second, visited, expM, cache, Pair(pre, acc))
-                } else if (lt == null) {
-                    return xaAirRtRawFilterFormsCached(forms.second, visited, expM, cache, Pair(f, acc))
-                } else {
-                    val ec = xaAirRtW1nExpandLazyTagCached(lt, cache)
-                    return xaAirRtRawFilterFormsCached(forms.second, visited, expM, ec.second, Pair(ec.first, acc))
+                when {
+                    pre != null -> {
+                        return xaAirRtRawFilterFormsCached(forms.second, visited, expM, cache, Pair(pre, acc))
+                    }
+                    lt == null -> {
+                        return xaAirRtRawFilterFormsCached(forms.second, visited, expM, cache, Pair(f, acc))
+                    }
+                    else -> {
+                        val ec = xaAirRtW1nExpandLazyTagCached(lt, cache)
+                        return xaAirRtRawFilterFormsCached(forms.second, visited, expM, ec.second, Pair(ec.first, acc))
+                    }
                 }
             }
         } else {

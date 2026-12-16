@@ -3249,23 +3249,15 @@ private fun xaAirM4bF64RtSafeUseP(op: Any?, args: Any?, allowUnboxP: Any?): Any?
         (op == "call.rt" &&
             pairp(args) &&
             xaAirVOpTag(args.first) == "imm-sym" &&
-            run {
+            (run {
                 val rtn = xaAirVOpArg1(args.first).toString()
-                (rtn == "rt_b_f64_add" ||
-                    rtn == "rt_b_f64_sub" ||
-                    rtn == "rt_b_f64_mul" ||
-                    rtn == "rt_b_f64_div" ||
-                    rtn == "rt_b_f64_sqrt" ||
-                    rtn == "rt_b_f64_floor" ||
-                    rtn == "rt_b_f64_ceil" ||
-                    rtn == "rt_b_f64_trunc" ||
-                    rtn == "rt_b_f64_lt" ||
-                    rtn == "rt_b_f64_gt" ||
-                    rtn == "rt_b_f64_eq" ||
-                    rtn == "rt_b_f64_to_int" ||
-                    rtn == "rt_b_f64_vec_set" ||
-                    rtn == "rt_b_f32_vec_set")
-            }))
+                (rtn.length >= 11L &&
+                    (stringEqAt(rtn, 0L, "rt_b_f")) != null &&
+                    (xaSetHas(
+                        rtn,
+                        " rt_b_f64_add rt_b_f64_sub rt_b_f64_mul rt_b_f64_div rt_b_f64_sqrt rt_b_f64_floor rt_b_f64_ceil rt_b_f64_trunc rt_b_f64_lt rt_b_f64_gt rt_b_f64_eq rt_b_f64_to_int rt_b_f64_vec_set rt_b_f32_vec_set "
+                    )) != null)
+            }) != null))
 }
 
 // Record every variable referenced in operand list `ops` (including inside `blk-ref` and `sw-arm`) into `esc`.

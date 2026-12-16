@@ -2928,25 +2928,7 @@ func xaBeA64PeepRunR6G3(cfg any, safeSlotMin any, fpdEnv any, copyM any, andM an
 			(r < 31) &&
 			pairp(r1) &&
 			alEq(alHead(alHead(r1)), alSym("bcond")) &&
-			alTruthy(func() any {
-				cc1 := nth(1, alHead(r1))
-				return (alEqual(cc1, "eq") ||
-					alEqual(cc1, "e") ||
-					alEqual(cc1, "ne") ||
-					alEqual(cc1, "lt") ||
-					alEqual(cc1, "l") ||
-					alEqual(cc1, "ge") ||
-					alEqual(cc1, "ls") ||
-					alEqual(cc1, "be") ||
-					alEqual(cc1, "hi") ||
-					alEqual(cc1, "a") ||
-					alEqual(cc1, "cc") ||
-					alEqual(cc1, "lo") ||
-					alEqual(cc1, "b") ||
-					alEqual(cc1, "cs") ||
-					alEqual(cc1, "hs") ||
-					alEqual(cc1, "ae"))
-			}())) {
+			alTruthy(xaSetHas(nth(1, alHead(r1)), " eq e ne lt l ge ls be hi a cc lo b cs hs ae "))) {
 			cc1 := nth(1, alHead(r1))
 			tgt1 := nth(2, alHead(r1))
 			if (alEqual(cc1, "cc") || alEqual(cc1, "lo") || alEqual(cc1, "b")) {
@@ -5834,26 +5816,30 @@ func xaBeA64PeepAligned8LblP(lbl any) any {
 
 // Identify known noreturn runtime error labels (reads at most `x0`, never returns to caller).
 func xaBeA64PeepNoreturnTrapP(lbl any) any {
-	return (stringp(lbl) &&
-		(alLen(lbl) >= 9) &&
-		(alAt(lbl, 0) == 114) &&
-		(alAt(lbl, 1) == 116) &&
-		(alEqual(lbl, "rt_sb_stack_err") ||
-			alEqual(lbl, "rt_sandbox_fuel_err") ||
-			alEqual(lbl, "rt_err_type") ||
-			alEqual(lbl, "rt_err_match_arity") ||
-			alEqual(lbl, "rt_err_match_fail") ||
-			alEqual(lbl, "rt_err_val") ||
-			alEqual(lbl, "rt_err_pair") ||
-			alEqual(lbl, "rt_err_not_num") ||
-			alEqual(lbl, "rt_err_i64_val") ||
-			alEqual(lbl, "rt_prim_oob") ||
-			alEqual(lbl, "rt_div_zero") ||
-			alEqual(lbl, "rt_err_arity") ||
-			alEqual(lbl, "rt_err_i64raw_ovf") ||
-			alEqual(lbl, "rt_sb_cap_err") ||
-			alEqual(lbl, "rt_gc_oom") ||
-			alEqual(lbl, "rt_err_catch_depth")))
+	return alAnd(
+		stringp(lbl),
+		func() any {
+			return alAnd(
+				(alLen(lbl) >= 9),
+				func() any {
+					return alAnd(
+						(alAt(lbl, 0) == 114),
+						func() any {
+							return alAnd(
+								(alAt(lbl, 1) == 116),
+								func() any {
+									return xaSetHas(
+										lbl,
+										" rt_sb_stack_err rt_sandbox_fuel_err rt_err_type rt_err_match_arity rt_err_match_fail rt_err_val rt_err_pair rt_err_not_num rt_err_i64_val rt_prim_oob rt_div_zero rt_err_arity rt_err_i64raw_ovf rt_sb_cap_err rt_gc_oom rt_err_catch_depth ",
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
 }
 
 // Return exact GPR argument bitmask (`0`, `1`, `3`, or `7`) for fixed-arity runtime helpers, or `-1` if unknown.

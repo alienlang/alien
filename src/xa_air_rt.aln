@@ -1987,12 +1987,8 @@
 ;; Lowers the conversion, unary, ALU, comparison, select and fma expression ops of xa-air-rt-step-expr.
 (def- xa-air-rt-step-expr-alu (hd form kstk st)
   (cond
-    ((or (equal hd "val->i64") (equal hd "i64->val") (equal hd "ptr->i64")
-         (equal hd "i64->ptr") (equal hd "fix-word") (equal hd "neg") (equal hd "not")
-         (equal hd "fsqrt") (equal hd "ffloor") (equal hd "fceil") (equal hd "ftrunc") (equal hd "i64->f64") (equal hd "f64->i64")
-         (equal hd "f32->f64") (equal hd "f64->f32")
-         (equal hd "popcnt") (equal hd "popcnt-swar") (equal hd "clz") (equal hd "ctz")
-         (equal hd "bswap32") (equal hd "bswap64"))
+    ((xa-set-has hd
+       " val->i64 i64->val ptr->i64 i64->ptr fix-word neg not fsqrt ffloor fceil ftrunc i64->f64 f64->i64 f32->f64 f64->f32 popcnt popcnt-swar clz ctz bswap32 bswap64 ")
      (xa-air-rt-eval-args 'unop hd (list (nth 1 form)) nil kstk st))
     ((equal hd "f64->bits")
      (xa-air-rt-eval-args 'ty-unop (cons "l.bitcast" "i64") (list (nth 1 form)) nil kstk st))

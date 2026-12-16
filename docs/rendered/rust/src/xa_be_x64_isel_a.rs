@@ -2529,49 +2529,22 @@ pub fn xa_be_x64_pack_nil_runs(ir: Val) -> Val {
 /// True when `tgt` is a zero-argument noreturn runtime trap symbol safe for per-function cold stub deduplication.
 // local
 fn xa_be_x64_zero_arg_trap_p(tgt: Val) -> Val {
-    (
-        stringp(tgt) &&
-        (
-            (tgt == "rt_err_type") ||
-            (
-                (tgt == "rt_err_pair") ||
-                (
-                    (tgt == "rt_err_not_num") ||
-                    (
-                        (tgt == "rt_err_not_str") ||
-                        (
-                            (tgt == "rt_err_not_vec") ||
-                            (
-                                (tgt == "rt_err_notfn") ||
-                                (
-                                    (tgt == "rt_prim_oob") ||
-                                    (
-                                        (tgt == "rt_div_zero") ||
-                                        (
-                                            (tgt == "rt_err_arity") ||
-                                            (
-                                                (tgt == "rt_err_i64raw_ovf") ||
-                                                (
-                                                    (tgt == "rt_sb_cap_err") ||
-                                                    (
-                                                        (tgt == "rt_sb_stack_err") ||
-                                                        (
-                                                            (tgt == "rt_err_match_arity") ||
-                                                            ((tgt == "rt_err_match_fail") || ((tgt == "rt_sandbox_fuel_err") || (tgt == "rt_gc_oom")))
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
+    if stringp(tgt) {
+        if (tgt.len() >= 9) {
+            if al_truthy(&(string_eq_at(tgt, 0, "rt_"))) {
+                xa_set_has(
+                    tgt,
+                    " rt_err_type rt_err_pair rt_err_not_num rt_err_not_str rt_err_not_vec rt_err_notfn rt_prim_oob rt_div_zero rt_err_arity rt_err_i64raw_ovf rt_sb_cap_err rt_sb_stack_err rt_err_match_arity rt_err_match_fail rt_sandbox_fuel_err rt_gc_oom "
                 )
-            )
-        )
-    )
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
 }
 
 /// Collect `(addr-m . br-m)` over `xs`: `addr-m` holds labels referenced by non-branch ops (`call`, `lea-rip`,

@@ -2960,11 +2960,11 @@ def xa_air_opt_r11_i32_sext_shl_fn(fn):
         else:
             return xa_air_opt_l_cfg_dce(xa_air_opt_l_fn_core(f1))
 
-# Map `v -> (untagged-i64-op)` for `(h.const (i K))` (`K` in `i32`) and `(l.fix.word (l.shl u 3)) (tag0)`.
+# Collect `(cons vm tm)` mapping fixnum `val` defs to untagged `i64` ops (`vm`) and tagged `tag0` `i64` ops (`tm`).
 # local
-def xa_air_r12fs_scan_iv(iv: list[Any], i: int, n: int, shl_m, vm):
+def xa_air_r12fs_scan_iv(iv: list[Any], i: int, n: int, shl_m, vm, tm):
     if (i >= n):
-        return vm
+        return cons(vm, tm)
     else:
         ins = al_vec_ref(iv, i)
         op = str(xa_air_inst_op(ins))
@@ -2974,27 +2974,36 @@ def xa_air_r12fs_scan_iv(iv: list[Any], i: int, n: int, shl_m, vm):
             al_equal(op, "h.const") and
             al_num_eq(xa_list_len(as_), 1) and
             al_eq(xa_air_v_op_tag(head(as_)), sym("imm-i")) and
-            al_truthy(xa_air_s3_fixnum_p(xa_air_v_op_arg1(head(as_)))) and
-            (xa_air_v_op_arg1(head(as_)) >= -2147483648) and
-            (xa_air_v_op_arg1(head(as_)) <= 2147483647)):
-            return xa_air_r12fs_scan_iv(iv, al_wrap((i + 1)), n, shl_m, map_put(vm, d, [sym("imm-i"), xa_air_v_op_arg1(head(as_))]))
+            al_truthy(xa_air_s3_fixnum_p(xa_air_v_op_arg1(head(as_))))):
+            kv = xa_air_v_op_arg1(head(as_))
+            vm1 = (map_put(vm, d, [sym("imm-i"), kv]) if ((kv >= -2147483648) and (kv <= 2147483647)) else vm)
+            tm1 = (
+                map_put(tm, d, [sym("imm-i"), al_wrap((kv * 8))])
+                if ((kv >= -144115188075855872) and (kv <= 144115188075855871))
+                else tm
+            )
+            return xa_air_r12fs_scan_iv(iv, al_wrap((i + 1)), n, shl_m, vm1, tm1)
         elif ((not (d is None)) and
             al_equal(op, "l.fix.word") and
             al_num_eq(xa_list_len(as_), 1) and
             al_eq(xa_air_v_op_tag(head(as_)), sym("var")) and
-            al_truthy(xa_air_opt_kd_attr_true_p(xa_air_inst_attrs(ins), "tag0")) and
-            (xa_air_v_op_arg1(head(as_)) in shl_m)):
-            return xa_air_r12fs_scan_iv(iv, al_wrap((i + 1)), n, shl_m, map_put(vm, d, [sym("var"), shl_m.get(xa_air_v_op_arg1(head(as_)))]))
+            al_truthy(xa_air_opt_kd_attr_true_p(xa_air_inst_attrs(ins), "tag0"))):
+            wn = xa_air_v_op_arg1(head(as_))
+            vm1 = (map_put(vm, d, [sym("var"), shl_m.get(wn)]) if (wn in shl_m) else vm)
+            tm1 = map_put(tm, d, head(as_))
+            return xa_air_r12fs_scan_iv(iv, al_wrap((i + 1)), n, shl_m, vm1, tm1)
         else:
-            return xa_air_r12fs_scan_iv(iv, al_wrap((i + 1)), n, shl_m, vm)
+            return xa_air_r12fs_scan_iv(iv, al_wrap((i + 1)), n, shl_m, vm, tm)
 
+# Run `xa-air-r12fs-scan-iv` across all blocks `blks[b..nb)` returning `(cons vm tm)`.
 # local
-def xa_air_r12fs_scan_blks(blks: list[Any], b: int, nb: int, shl_m, vm):
+def xa_air_r12fs_scan_blks(blks: list[Any], b: int, nb: int, shl_m, vm, tm):
     if (b >= nb):
-        return vm
+        return cons(vm, tm)
     else:
         iv = xa_air_blk_insts(al_vec_ref(blks, b))
-        return xa_air_r12fs_scan_blks(blks, al_wrap((b + 1)), nb, shl_m, xa_air_r12fs_scan_iv(iv, 0, al_len(iv), shl_m, vm))
+        r = xa_air_r12fs_scan_iv(iv, 0, al_len(iv), shl_m, vm, tm)
+        return xa_air_r12fs_scan_blks(blks, al_wrap((b + 1)), nb, shl_m, head(r), tail(r))
 
 # local
 def xa_air_r12fs_facts_ok_p(fs):
@@ -3003,8 +3012,9 @@ def xa_air_r12fs_facts_ok_p(fs):
         (pairp(fs) and (al_bool((tail(fs) is None)) and al_equal(str(head(fs)), "fix")))
     )
 
+# Rewrite fixnum `val` `l.select` instructions in `iv` into untagged `l.select` + `l.shl 3` (via `vm`) or tagged `l.select` (via `tm`).
 # local
-def xa_air_r12fs_rw_iv(iv: list[Any], i: int, n: int, vm, vt, tk, acc, chg):
+def xa_air_r12fs_rw_iv(iv: list[Any], i: int, n: int, vm, tm, vt, tk, acc, chg):
     if (i >= n):
         return [(xa_air_list_to_vec(reverse(acc)) if al_truthy(chg) else iv), tk, chg]
     else:
@@ -3012,17 +3022,35 @@ def xa_air_r12fs_rw_iv(iv: list[Any], i: int, n: int, vm, vt, tk, acc, chg):
         op = str(xa_air_inst_op(ins))
         as_ = xa_air_inst_args(ins)
         d = xa_air_sroa_dst1(ins)
-        if ((not (d is None)) and
-            al_equal(op, "l.select") and
-            al_num_eq(xa_list_len(as_), 3) and
-            al_equal(str(xa_air_v_param_type(head(xa_air_inst_dsts(ins)))), "val") and
-            al_truthy(xa_air_r12fs_facts_ok_p(xa_air_inst_facts(ins))) and
-            al_eq(xa_air_v_op_tag(nth(1, as_)), sym("var")) and
-            (xa_air_v_op_arg1(nth(1, as_)) in vm) and
-            al_eq(xa_air_v_op_tag(nth(2, as_)), sym("var")) and
-            (xa_air_v_op_arg1(nth(2, as_)) in vm)):
-            u0 = vm.get(xa_air_v_op_arg1(nth(1, as_)))
-            u1 = vm.get(xa_air_v_op_arg1(nth(2, as_)))
+        sel_ok = (
+            (
+                (
+                    (
+                        (
+                            (
+                                al_eq(xa_air_v_op_tag(nth(1, as_)), sym("var")) and
+                                al_eq(xa_air_v_op_tag(nth(2, as_)), sym("var"))
+                            )
+                            if al_truthy(xa_air_r12fs_facts_ok_p(xa_air_inst_facts(ins)))
+                            else None
+                        )
+                        if al_equal(str(xa_air_v_param_type(head(xa_air_inst_dsts(ins)))), "val")
+                        else None
+                    )
+                    if al_num_eq(xa_list_len(as_), 3)
+                    else None
+                )
+                if al_equal(op, "l.select")
+                else None
+            )
+            if (not (d is None))
+            else None
+        )
+        k1 = (xa_air_v_op_arg1(nth(1, as_)) if al_truthy(sel_ok) else None)
+        k2 = (xa_air_v_op_arg1(nth(2, as_)) if al_truthy(sel_ok) else None)
+        if (al_truthy(sel_ok) and (k1 in vm) and (k2 in vm)):
+            u0 = vm.get(k1)
+            u1 = vm.get(k2)
             du = xa_air_opt_loop_fresh_blk("_r12fs_u_", "", al_len(tk), vt, tk)
             tk1 = map_put(tk, du, True)
             ds = xa_air_opt_loop_fresh_blk("_r12fs_s_", "", al_len(tk1), vt, tk1)
@@ -3044,20 +3072,36 @@ def xa_air_r12fs_rw_iv(iv: list[Any], i: int, n: int, vm, vt, tk, acc, chg):
                 xa_air_inst_src(ins),
                 [["tag0", True]]
             )
-            return xa_air_r12fs_rw_iv(iv, al_wrap((i + 1)), n, vm, vt, tk2, cons(i_fw, cons(i_shl, cons(i_sel, acc))), True)
+            return xa_air_r12fs_rw_iv(iv, al_wrap((i + 1)), n, vm, tm, vt, tk2, cons(i_fw, cons(i_shl, cons(i_sel, acc))), True)
+        elif (al_truthy(sel_ok) and (k1 in tm) and (k2 in tm)):
+            w0 = tm.get(k1)
+            w1 = tm.get(k2)
+            dt = xa_air_opt_loop_fresh_blk("_r12fs_t_", "", al_len(tk), vt, tk)
+            tk1 = map_put(tk, dt, True)
+            i_sel = xa_air_mk_inst([[dt, "i64"]], "l.select", [nth(0, as_), w0, w1], None, xa_air_inst_src(ins), None)
+            i_fw = xa_air_mk_inst(
+                xa_air_inst_dsts(ins),
+                "l.fix.word",
+                [[sym("var"), dt]],
+                xa_air_inst_facts(ins),
+                xa_air_inst_src(ins),
+                [["tag0", True]]
+            )
+            return xa_air_r12fs_rw_iv(iv, al_wrap((i + 1)), n, vm, tm, vt, tk1, cons(i_fw, cons(i_sel, acc)), True)
         else:
-            return xa_air_r12fs_rw_iv(iv, al_wrap((i + 1)), n, vm, vt, tk, cons(ins, acc), chg)
+            return xa_air_r12fs_rw_iv(iv, al_wrap((i + 1)), n, vm, tm, vt, tk, cons(ins, acc), chg)
 
+# Apply `xa-air-r12fs-rw-iv` across all blocks `blks[b..nb)`.
 # local
-def xa_air_r12fs_rw_blks(blks: list[Any], b: int, nb: int, vm, vt, tk, acc, chg):
+def xa_air_r12fs_rw_blks(blks: list[Any], b: int, nb: int, vm, tm, vt, tk, acc, chg):
     if (b >= nb):
         return cons((xa_air_list_to_vec(reverse(acc)) if al_truthy(chg) else blks), chg)
     else:
         blk = al_vec_ref(blks, b)
         iv = xa_air_blk_insts(blk)
-        r = xa_air_r12fs_rw_iv(iv, 0, al_len(iv), vm, vt, tk, None, None)
+        r = xa_air_r12fs_rw_iv(iv, 0, al_len(iv), vm, tm, vt, tk, None, None)
         if al_truthy(nth(2, r)):
-            return xa_air_r12fs_rw_blks(blks, al_wrap((b + 1)), nb, vm, vt, nth(1, r), cons(
+            return xa_air_r12fs_rw_blks(blks, al_wrap((b + 1)), nb, vm, tm, vt, nth(1, r), cons(
                 xa_air_mk_blk(
                     b,
                     xa_air_blk_name(blk),
@@ -3069,7 +3113,7 @@ def xa_air_r12fs_rw_blks(blks: list[Any], b: int, nb: int, vm, vt, tk, acc, chg)
                 acc
             ), True)
         else:
-            return xa_air_r12fs_rw_blks(blks, al_wrap((b + 1)), nb, vm, vt, nth(1, r), cons(blk, acc), chg)
+            return xa_air_r12fs_rw_blks(blks, al_wrap((b + 1)), nb, vm, tm, vt, nth(1, r), cons(blk, acc), chg)
 
 # local
 def xa_air_r12fs_rounds(fn, rem: int, chg):
@@ -3086,11 +3130,13 @@ def xa_air_r12fs_rounds(fn, rem: int, chg):
             i32f_m = xa_air_r11ss_collect_i32f(blks, 0, nb, {})
             i32_m = head(xa_air_r11ss_fix(blks, nb, it, vt, i32f_m, {}, {}, 4))
             shl_m = xa_air_r10fm_scan_shl_blks(blks, 0, nb, xa_air_r12fs_i32_to_sw(map_keys(i32_m), {}), {})
-            vm = xa_air_r12fs_scan_blks(blks, 0, nb, shl_m, {})
-            if al_num_eq(al_len(vm), 0):
+            vmtm = xa_air_r12fs_scan_blks(blks, 0, nb, shl_m, {}, {})
+            vm = head(vmtm)
+            tm = tail(vmtm)
+            if (al_num_eq(al_len(vm), 0) and al_num_eq(al_len(tm), 0)):
                 return cons(fn, chg)
             else:
-                rr = xa_air_r12fs_rw_blks(blks, 0, nb, vm, vt, {}, None, None)
+                rr = xa_air_r12fs_rw_blks(blks, 0, nb, vm, tm, vt, {}, None, None)
                 if (not al_truthy(tail(rr))):
                     return cons(fn, chg)
                 else:
@@ -3104,11 +3150,12 @@ def xa_air_r12fs_i32_to_sw(ks, m):
     else:
         return xa_air_r12fs_i32_to_sw(tail(ks), map_put(m, head(ks), 32))
 
+# Unbox nested fixnum `val` `l.select` trees (up to 8 levels) into a single `i64` `l.select` chain + `l.fix.word`.
 def xa_air_opt_r12_unbox_fix_sel_fn(fn):
     if (not al_truthy(xa_air_opt_loop_enabled_p(fn))):
         return fn
     else:
-        r = xa_air_r12fs_rounds(fn, 4, None)
+        r = xa_air_r12fs_rounds(fn, 8, None)
         if al_truthy(tail(r)):
             return xa_air_opt_l_cfg_dce(xa_air_opt_l_fn_core(head(r)))
         else:

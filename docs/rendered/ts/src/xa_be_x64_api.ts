@@ -3340,50 +3340,20 @@ function xaBeX64PpHbmPro(xs: unknown, st: bigint, refM: unknown, pfx: unknown, s
 // local
 function xaBeX64PpHbmTrapSymP(sym_2: unknown): boolean {
   return (
-    stringp(sym_2) &&
-    (
-      al_equal(sym_2, "rt_err_i32_rng") ||
-      (
-        al_equal(sym_2, "rt_err_u8_rng") ||
-        (
-          al_equal(sym_2, "rt_prim_oob") ||
-          (
-            al_equal(sym_2, "rt_div_zero") ||
-            (
-              al_equal(sym_2, "rt_err_type") ||
-              (
-                al_equal(sym_2, "rt_err_pair") ||
-                (
-                  al_equal(sym_2, "rt_err_not_num") ||
-                  (
-                    al_equal(sym_2, "rt_err_arity") ||
-                    (
-                      al_equal(sym_2, "rt_err_i64raw_ovf") ||
-                      (
-                        al_equal(sym_2, "rt_sb_cap_err") ||
-                        (
-                          al_equal(sym_2, "rt_sb_stack_err") ||
-                          (
-                            al_equal(sym_2, "rt_sandbox_fuel_err") ||
-                            (
-                              al_equal(sym_2, "rt_err_match_arity") ||
-                              (
-                                al_equal(sym_2, "rt_err_match_fail") ||
-                                (al_equal(sym_2, "rt_gc_oom") || al_equal(sym_2, "rt_err_catch_depth"))
-                              )
-                            )
-                          )
-                        )
-                      )
-                    )
-                  )
-                )
+    stringp(sym_2)
+      ? (
+        (al_len(sym_2) >= 9n)
+          ? (
+            al_truthy(stringEqAt(sym_2, 0n, "rt_"))
+              ? xaSetHas(
+                sym_2,
+                " rt_err_i32_rng rt_err_u8_rng rt_prim_oob rt_div_zero rt_err_type rt_err_pair rt_err_not_num rt_err_arity rt_err_i64raw_ovf rt_sb_cap_err rt_sb_stack_err rt_sandbox_fuel_err rt_err_match_arity rt_err_match_fail rt_gc_oom rt_err_catch_depth "
               )
-            )
+              : null
           )
-        )
+          : null
       )
-    )
+      : null
   );
 }
 

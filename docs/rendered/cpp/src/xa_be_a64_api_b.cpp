@@ -5201,23 +5201,25 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// True when `tgt` is a non-GC-walking immediate fatal exit trap (never scans `[x29, #-8]` or unwinds catch frames).
 [[nodiscard]] AlVal xa_be_a64_compact_exit_trap_p(auto tgt) {
-  return (al_is_str(tgt) &&
-    (al_equal(tgt, "rt_prim_oob") ||
-      al_equal(tgt, "rt_prim_oob_val") ||
-      al_equal(tgt, "rt_div_zero") ||
-      al_equal(tgt, "rt_fx_ovf") ||
-      al_equal(tgt, "rt_err_i64raw_ovf") ||
-      al_equal(tgt, "rt_err_type") ||
-      al_equal(tgt, "rt_err_match_arity") ||
-      al_equal(tgt, "rt_err_match_fail") ||
-      al_equal(tgt, "rt_err_pair") ||
-      al_equal(tgt, "rt_err_not_num") ||
-      al_equal(tgt, "rt_err_i64_val") ||
-      al_equal(tgt, "rt_err_arity") ||
-      al_equal(tgt, "rt_sb_stack_err") ||
-      al_equal(tgt, "rt_sb_cap_err") ||
-      al_equal(tgt, "rt_sandbox_fuel_err") ||
-      al_equal(tgt, "rt_gc_oom")));
+  return al_and(
+    al_is_str(tgt),
+    [&]() -> AlVal {
+      return al_and(
+        (al_len(tgt) >= int64_t{9}),
+        [&]() -> AlVal {
+          return al_and(
+            al_string_eq_at(tgt, int64_t{0}, "rt_"),
+            [&]() -> AlVal {
+              return xa_set_has(
+                tgt,
+                " rt_prim_oob rt_prim_oob_val rt_div_zero rt_fx_ovf rt_err_i64raw_ovf rt_err_type rt_err_match_arity rt_err_match_fail rt_err_pair rt_err_not_num rt_err_i64_val rt_err_arity rt_sb_stack_err rt_sb_cap_err rt_sandbox_fuel_err rt_gc_oom "
+              );
+            }
+          );
+        }
+      );
+    }
+  );
 }
 
 /// Validate a spill-free `no-tc` + `noguard` AArch64 IR list for empty 16B GC-header compaction:

@@ -2993,36 +2993,9 @@ def xa_norm_vec_lits(forms):
 # xa-std-* internals). --jit-aln / xa-jit-call compile only embeds the stdlib when the program mentions one of them,
 # so an in-process JIT call stays a sub-millisecond operation.
 def xa_pub_std_name_p(nm):
-    return (
-        al_equal(nm, "pvec-empty") or
-        (
-            al_equal(nm, "pvecp") or
-            (
-                al_equal(nm, "pvec-len") or
-                (
-                    al_equal(nm, "pvec-ref") or
-                    (
-                        al_equal(nm, "pvec-set") or
-                        (
-                            al_equal(nm, "pvec-push") or
-                            (
-                                al_equal(nm, "map-get-or") or
-                                (
-                                    al_equal(nm, "get-or") or
-                                    (
-                                        al_equal(nm, "vec-get-or") or
-                                        (
-                                            al_equal(nm, "pvec-get-or") or
-                                            (al_equal(nm, "list-head-or") or al_equal(nm, "try-parse-lisp"))
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            )
-        )
+    return xa_set_has(
+        nm,
+        " pvec-empty pvecp pvec-len pvec-ref pvec-set pvec-push map-get-or get-or vec-get-or pvec-get-or list-head-or try-parse-lisp "
     )
 
 # Fast scan testing whether JIT user forms reference public stdlib (`pvec-*`), its private library entry points

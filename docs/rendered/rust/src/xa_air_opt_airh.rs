@@ -2196,58 +2196,30 @@ pub fn xa_air_opt_h_inline_dir_call_ok_p(opstr: Val, callee_name: Val, valtbl: V
 /// Zero-alloc pure non-reentrant string/bytes/len runtime leaves safe to clone inside `-O2` multi-value (`mv-rt`) callees.
 // local
 fn xa_air_opt_h_inline_o2_rt_p(rt_name: Val, data_kinds: Val) -> Val {
-    (
-        (!data_kinds.get(sym("rt-ok")).is_none()) &&
-        (
-            (!data_kinds.get(sym("mv-rt")).is_none()) &&
-            (
-                (rt_name == "rt_b_len") ||
-                (
-                    (rt_name == "rt_b_string_length") ||
-                    (
-                        (rt_name == "rt_b_vec_len") ||
-                        (
-                            (rt_name == "rt_b_i64_vec_len") ||
-                            (
-                                (rt_name == "rt_b_i32_vec_len") ||
-                                (
-                                    (rt_name == "rt_b_u8_vec_len") ||
-                                    (
-                                        (rt_name == "rt_b_f64_vec_len") ||
-                                        (
-                                            (rt_name == "rt_b_f32_vec_len") ||
-                                            (
-                                                (rt_name == "rt_b_bytes_find_byte") ||
-                                                (
-                                                    (rt_name == "rt_b_bytes_find_byte_in") ||
-                                                    (
-                                                        (rt_name == "rt_b_bytes_skip_ws") ||
-                                                        (
-                                                            (rt_name == "rt_b_bytes_find_json_special") ||
-                                                            (
-                                                                (rt_name == "rt_b_bytes_byte") ||
-                                                                (
-                                                                    (rt_name == "rt_b_bytes_scan_atom") ||
-                                                                    (
-                                                                        (rt_name == "rt_b_char_code_at") ||
-                                                                        ((rt_name == "rt_b_string_eq_at") || (rt_name == "rt_b_string_find"))
-                                                                    )
-                                                                )
-                                                            )
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
+    if (!data_kinds.get(sym("rt-ok")).is_none()) {
+        if (!data_kinds.get(sym("mv-rt")).is_none()) {
+            if stringp(rt_name) {
+                if (rt_name.len() >= 8) {
+                    if al_truthy(&(string_eq_at(rt_name, 0, "rt_b_"))) {
+                        xa_set_has(
+                            rt_name,
+                            " rt_b_len rt_b_string_length rt_b_vec_len rt_b_i64_vec_len rt_b_i32_vec_len rt_b_u8_vec_len rt_b_f64_vec_len rt_b_f32_vec_len rt_b_bytes_find_byte rt_b_bytes_find_byte_in rt_b_bytes_skip_ws rt_b_bytes_find_json_special rt_b_bytes_byte rt_b_bytes_scan_atom rt_b_char_code_at rt_b_string_eq_at rt_b_string_find "
                         )
-                    )
-                )
-            )
-        )
-    )
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
 }
 
 /// True when a `call.rt` is to a whitelisted leaf runtime safe to clone in an inline (no `unique`/`ret-guard`/

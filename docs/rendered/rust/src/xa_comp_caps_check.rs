@@ -1003,21 +1003,10 @@ pub fn xa_uq_upd_target_idx(hn: Val, argc: Val) -> Val {
     } else if ((argc == 3) && (hn == "f64-vec-axpy")) {
         2
     } else if (((argc == 3) &&
-            ((hn == "put") ||
-                (hn == "vec-set") ||
-                (hn == "i64-vec-set") ||
-                (hn == "f64-vec-set") ||
-                (hn == "f32-vec-set") ||
-                (hn == "i32-vec-set") ||
-                (hn == "u8-vec-set") ||
-                (hn == "u8-vec-set-u16") ||
-                (hn == "u8-vec-set-u32") ||
-                (hn == "u8-vec-set-u56") ||
-                (hn == "u8-vec-copy-str") ||
-                (hn == "map-put") ||
-                (hn == "ffi-read-f64-vec-into!") ||
-                (hn == "ffi-read-bytes-into!") ||
-                (hn == "ffi-read-i32-vec-into!"))) ||
+            al_truthy(&(xa_set_has(
+                hn,
+                " put vec-set i64-vec-set f64-vec-set f32-vec-set i32-vec-set u8-vec-set u8-vec-set-u16 u8-vec-set-u32 u8-vec-set-u56 u8-vec-copy-str map-put ffi-read-f64-vec-into! ffi-read-bytes-into! ffi-read-i32-vec-into! "
+            )))) ||
         ((argc == 4) && (hn == "u8-vec-fill")) ||
         ((argc == 5) && (hn == "u8-vec-copy-str-2d")) ||
         ((argc == 2) && ((hn == "map-del") || (hn == "del")))) {

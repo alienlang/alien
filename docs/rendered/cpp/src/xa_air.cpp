@@ -5310,212 +5310,25 @@ template <typename A = AlVal>
 /// Classify portable non-allocating FFI runtime helpers shared by x86-64, AArch64, and wasm32 call.rt sites so they
 /// omit safepoint flags and avoid forcing counted GC frames.
 [[nodiscard]] AlVal xa_air_ffi_nogc_p(auto nm) {
-  return al_or(
-    al_equal(nm, "rt_ffi_find_json_special"),
+  return al_and(
+    al_is_str(nm),
     [&]() -> AlVal {
-      return al_or(
-        al_equal(nm, "rt_ffi_skip_json_ws"),
+      return al_and(
+        (al_len(nm) >= int64_t{13}),
         [&]() -> AlVal {
-          return al_or(
-            al_equal(nm, "rt_ffi_span_eq"),
+          return al_and(
+            (al_at_c<0>(nm) == int64_t{114}),
             [&]() -> AlVal {
-              return al_or(
-                al_equal(nm, "rt_ffi_memeq"),
+              return al_and(
+                (al_at_c<3>(nm) == int64_t{102}),
                 [&]() -> AlVal {
                   return al_or(
-                    al_equal(nm, "rt_ffi_copy_at"),
+                    xa_set_has(
+                      nm,
+                      " rt_ffi_find_json_special rt_ffi_skip_json_ws rt_ffi_span_eq rt_ffi_memeq rt_ffi_copy_at rt_ffi_memcpy rt_ffi_memset rt_ffi_read_u8 rt_ffi_write_u8 rt_ffi_read_i64_fx rt_ffi_read_i32 rt_ffi_read_u32 rt_ffi_write_i32 rt_ffi_read_u16 rt_ffi_write_u16 rt_ffi_write_i64 rt_ffi_write_f64 rt_ffi_write_f32 rt_ffi_read_f64_u rt_ffi_read_f32_u rt_ffi_write_f64_u rt_ffi_write_f32_u rt_ffi_err_int_ovf rt_ffi_read_u32_be rt_ffi_write_u32_be rt_ffi_write_u64_be rt_ffi_f64_dot_ptr_u rt_ffi_scan_copy_json_str rt_ffi_parse_i64_to rt_ffi_parse_f64_to rt_ffi_read_leb128_to rt_ffi_read_zigzag_to rt_ffi_read_zigzag_array rt_ffi_write_leb128 rt_ffi_write_zigzag rt_ffi_write_zigzag_from rt_ffi_write_zigzag_array rt_ffi_write_bytes rt_ffi_write_i64_dec rt_ffi_crc32 rt_ffi_crc32c rt_ffi_find_byte rt_ffi_write_i32_vec "
+                    ),
                     [&]() -> AlVal {
-                      return al_or(
-                        al_equal(nm, "rt_ffi_memcpy"),
-                        [&]() -> AlVal {
-                          return al_or(
-                            al_equal(nm, "rt_ffi_memset"),
-                            [&]() -> AlVal {
-                              return al_or(
-                                al_equal(nm, "rt_ffi_read_u8"),
-                                [&]() -> AlVal {
-                                  return al_or(
-                                    al_equal(nm, "rt_ffi_write_u8"),
-                                    [&]() -> AlVal {
-                                      return al_or(
-                                        al_equal(nm, "rt_ffi_read_i64_fx"),
-                                        [&]() -> AlVal {
-                                          return al_or(
-                                            al_equal(nm, "rt_ffi_read_i32"),
-                                            [&]() -> AlVal {
-                                              return al_or(
-                                                al_equal(nm, "rt_ffi_read_u32"),
-                                                [&]() -> AlVal {
-                                                  return al_or(
-                                                    al_equal(nm, "rt_ffi_write_i32"),
-                                                    [&]() -> AlVal {
-                                                      return al_or(
-                                                        al_equal(nm, "rt_ffi_read_u16"),
-                                                        [&]() -> AlVal {
-                                                          return al_or(
-                                                            al_equal(nm, "rt_ffi_write_u16"),
-                                                            [&]() -> AlVal {
-                                                              return al_or(
-                                                                al_equal(nm, "rt_ffi_write_i64"),
-                                                                [&]() -> AlVal {
-                                                                  return al_or(
-                                                                    al_equal(nm, "rt_ffi_write_f64"),
-                                                                    [&]() -> AlVal {
-                                                                      return al_or(
-                                                                        al_equal(nm, "rt_ffi_write_f32"),
-                                                                        [&]() -> AlVal {
-                                                                          return al_or(
-                                                                            al_equal(nm, "rt_ffi_read_f64_u"),
-                                                                            [&]() -> AlVal {
-                                                                              return al_or(
-                                                                                al_equal(nm, "rt_ffi_read_f32_u"),
-                                                                                [&]() -> AlVal {
-                                                                                  return al_or(
-                                                                                    al_equal(nm, "rt_ffi_write_f64_u"),
-                                                                                    [&]() -> AlVal {
-                                                                                      return al_or(
-                                                                                        al_equal(nm, "rt_ffi_write_f32_u"),
-                                                                                        [&]() -> AlVal {
-                                                                                          return al_or(
-                                                                                            al_equal(nm, "rt_ffi_err_int_ovf"),
-                                                                                            [&]() -> AlVal {
-                                                                                              return al_or(
-                                                                                                al_equal(nm, "rt_ffi_read_u32_be"),
-                                                                                                [&]() -> AlVal {
-                                                                                                  return al_or(
-                                                                                                    al_equal(nm, "rt_ffi_write_u32_be"),
-                                                                                                    [&]() -> AlVal {
-                                                                                                      return al_or(
-                                                                                                        al_equal(nm, "rt_ffi_write_u64_be"),
-                                                                                                        [&]() -> AlVal {
-                                                                                                          return al_or(
-                                                                                                            al_equal(nm, "rt_ffi_f64_dot_ptr_u"),
-                                                                                                            [&]() -> AlVal {
-                                                                                                              return al_or(
-                                                                                                                al_equal(nm, "rt_ffi_scan_copy_json_str"),
-                                                                                                                [&]() -> AlVal {
-                                                                                                                  return al_or(
-                                                                                                                    al_equal(nm, "rt_ffi_parse_i64_to"),
-                                                                                                                    [&]() -> AlVal {
-                                                                                                                      return al_or(
-                                                                                                                        al_equal(nm, "rt_ffi_parse_f64_to"),
-                                                                                                                        [&]() -> AlVal {
-                                                                                                                          return al_or(
-                                                                                                                            al_equal(nm, "rt_ffi_read_leb128_to"),
-                                                                                                                            [&]() -> AlVal {
-                                                                                                                              return al_or(
-                                                                                                                                al_equal(nm, "rt_ffi_read_zigzag_to"),
-                                                                                                                                [&]() -> AlVal {
-                                                                                                                                  return al_or(
-                                                                                                                                    al_equal(nm, "rt_ffi_read_zigzag_array"),
-                                                                                                                                    [&]() -> AlVal {
-                                                                                                                                      return al_or(
-                                                                                                                                        al_equal(nm, "rt_ffi_write_leb128"),
-                                                                                                                                        [&]() -> AlVal {
-                                                                                                                                          return al_or(
-                                                                                                                                            al_equal(nm, "rt_ffi_write_zigzag"),
-                                                                                                                                            [&]() -> AlVal {
-                                                                                                                                              return al_or(
-                                                                                                                                                al_equal(nm, "rt_ffi_write_zigzag_from"),
-                                                                                                                                                [&]() -> AlVal {
-                                                                                                                                                  return al_or(
-                                                                                                                                                    al_equal(nm, "rt_ffi_write_zigzag_array"),
-                                                                                                                                                    [&]() -> AlVal {
-                                                                                                                                                      return al_or(
-                                                                                                                                                        al_equal(nm, "rt_ffi_write_bytes"),
-                                                                                                                                                        [&]() -> AlVal {
-                                                                                                                                                          return al_or(
-                                                                                                                                                            al_equal(nm, "rt_ffi_write_i64_dec"),
-                                                                                                                                                            [&]() -> AlVal {
-                                                                                                                                                              return al_or(
-                                                                                                                                                                al_equal(nm, "rt_ffi_crc32"),
-                                                                                                                                                                [&]() -> AlVal {
-                                                                                                                                                                  return al_or(
-                                                                                                                                                                    al_equal(nm, "rt_ffi_crc32c"),
-                                                                                                                                                                    [&]() -> AlVal {
-                                                                                                                                                                      return al_or(
-                                                                                                                                                                        al_equal(nm, "rt_ffi_find_byte"),
-                                                                                                                                                                        [&]() -> AlVal {
-                                                                                                                                                                          return al_or(
-                                                                                                                                                                            al_equal(nm, "rt_ffi_write_i32_vec"),
-                                                                                                                                                                            [&]() -> AlVal {
-                                                                                                                                                                              return xa_word_rt_zc_ffi_p(nm);
-                                                                                                                                                                            }
-                                                                                                                                                                          );
-                                                                                                                                                                        }
-                                                                                                                                                                      );
-                                                                                                                                                                    }
-                                                                                                                                                                  );
-                                                                                                                                                                }
-                                                                                                                                                              );
-                                                                                                                                                            }
-                                                                                                                                                          );
-                                                                                                                                                        }
-                                                                                                                                                      );
-                                                                                                                                                    }
-                                                                                                                                                  );
-                                                                                                                                                }
-                                                                                                                                              );
-                                                                                                                                            }
-                                                                                                                                          );
-                                                                                                                                        }
-                                                                                                                                      );
-                                                                                                                                    }
-                                                                                                                                  );
-                                                                                                                                }
-                                                                                                                              );
-                                                                                                                            }
-                                                                                                                          );
-                                                                                                                        }
-                                                                                                                      );
-                                                                                                                    }
-                                                                                                                  );
-                                                                                                                }
-                                                                                                              );
-                                                                                                            }
-                                                                                                          );
-                                                                                                        }
-                                                                                                      );
-                                                                                                    }
-                                                                                                  );
-                                                                                                }
-                                                                                              );
-                                                                                            }
-                                                                                          );
-                                                                                        }
-                                                                                      );
-                                                                                    }
-                                                                                  );
-                                                                                }
-                                                                              );
-                                                                            }
-                                                                          );
-                                                                        }
-                                                                      );
-                                                                    }
-                                                                  );
-                                                                }
-                                                              );
-                                                            }
-                                                          );
-                                                        }
-                                                      );
-                                                    }
-                                                  );
-                                                }
-                                              );
-                                            }
-                                          );
-                                        }
-                                      );
-                                    }
-                                  );
-                                }
-                              );
-                            }
-                          );
-                        }
-                      );
+                      return xa_word_rt_zc_ffi_p(nm);
                     }
                   );
                 }

@@ -3490,33 +3490,9 @@ pub fn xa_norm_vec_lits(forms: Val) -> Val {
 /// xa-std-* internals). --jit-aln / xa-jit-call compile only embeds the stdlib when the program mentions one of them,
 /// so an in-process JIT call stays a sub-millisecond operation.
 pub fn xa_pub_std_name_p(nm: Val) -> Val {
-    (
-        (nm == "pvec-empty") ||
-        (
-            (nm == "pvecp") ||
-            (
-                (nm == "pvec-len") ||
-                (
-                    (nm == "pvec-ref") ||
-                    (
-                        (nm == "pvec-set") ||
-                        (
-                            (nm == "pvec-push") ||
-                            (
-                                (nm == "map-get-or") ||
-                                (
-                                    (nm == "get-or") ||
-                                    (
-                                        (nm == "vec-get-or") ||
-                                        ((nm == "pvec-get-or") || ((nm == "list-head-or") || (nm == "try-parse-lisp")))
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            )
-        )
+    xa_set_has(
+        nm,
+        " pvec-empty pvecp pvec-len pvec-ref pvec-set pvec-push map-get-or get-or vec-get-or pvec-get-or list-head-or try-parse-lisp "
     )
 }
 

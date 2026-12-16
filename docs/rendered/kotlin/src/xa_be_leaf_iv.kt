@@ -2058,12 +2058,30 @@ fun xaBeLeafIvBase(st: Any?, k: Any?): Any? {
 
 // AV of SSA variable name nm under refinement map env (zero-alloc fast path avoiding `(list 'var nm)`).
 private fun xaBeLeafIvVarAvEnv(st: Any?, env: Any?, nm: Any?): Any? {
-    val k = xaBeLeafIvCkey(st["cfg"], nm)
+    val cfg = st["cfg"]
+    val k = xaBeLeafIvCkey(cfg, nm)
     val b = xaBeLeafIvBase(st, k)
-    if (env != null && env.containsKey(k)) {
-        return xaBeLeafIvMeet(b, env[k])
+    val r0 = if (env != null && env.containsKey(k)) xaBeLeafIvMeet(b, env[k]) else b
+    val ins = if (env != null && !(r0 == "bot")) xaBeLeafIvDef(cfg, nm) else null
+    val `as` = if (ins != null && xaAirInstOp(ins).toString() == "l.shl") xaAirInstArgs(ins) else null
+    if (pairp(`as`) &&
+        pairp(`as`.second) &&
+        pairp(`as`.first) &&
+        `as`.first.first == "var" &&
+        nth(1L, `as`) == listOf("imm-i", 3L)) {
+        val xk = xaBeLeafIvCkey(cfg, nth(1L, `as`.first))
+        if (env.containsKey(xk)) {
+            val xv = xaBeLeafIvMeet(xaBeLeafIvBase(st, xk), env[xk])
+            if (xv == "bot") {
+                return "bot"
+            } else {
+                return xaBeLeafIvMeet(r0, xaBeLeafIvShift2("l.shl", xv, xaBeLeafIvConst(3L), listOf("imm-i", 3L)))
+            }
+        } else {
+            return r0
+        }
     } else {
-        return b
+        return r0
     }
 }
 

@@ -2705,50 +2705,20 @@ def xa_be_x64_pp_hbm_pro(xs, st: int, ref_m, pfx, sm, cm, pw_m: int):
 # local
 def xa_be_x64_pp_hbm_trap_sym_p(sym_2) -> bool:
     return (
-        stringp(sym_2) and
         (
-            al_equal(sym_2, "rt_err_i32_rng") or
             (
-                al_equal(sym_2, "rt_err_u8_rng") or
-                (
-                    al_equal(sym_2, "rt_prim_oob") or
-                    (
-                        al_equal(sym_2, "rt_div_zero") or
-                        (
-                            al_equal(sym_2, "rt_err_type") or
-                            (
-                                al_equal(sym_2, "rt_err_pair") or
-                                (
-                                    al_equal(sym_2, "rt_err_not_num") or
-                                    (
-                                        al_equal(sym_2, "rt_err_arity") or
-                                        (
-                                            al_equal(sym_2, "rt_err_i64raw_ovf") or
-                                            (
-                                                al_equal(sym_2, "rt_sb_cap_err") or
-                                                (
-                                                    al_equal(sym_2, "rt_sb_stack_err") or
-                                                    (
-                                                        al_equal(sym_2, "rt_sandbox_fuel_err") or
-                                                        (
-                                                            al_equal(sym_2, "rt_err_match_arity") or
-                                                            (
-                                                                al_equal(sym_2, "rt_err_match_fail") or
-                                                                (al_equal(sym_2, "rt_gc_oom") or al_equal(sym_2, "rt_err_catch_depth"))
-                                                            )
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
+                xa_set_has(
+                    sym_2,
+                    " rt_err_i32_rng rt_err_u8_rng rt_prim_oob rt_div_zero rt_err_type rt_err_pair rt_err_not_num rt_err_arity rt_err_i64raw_ovf rt_sb_cap_err rt_sb_stack_err rt_sandbox_fuel_err rt_err_match_arity rt_err_match_fail rt_gc_oom rt_err_catch_depth "
                 )
+                if al_truthy(string_eq_at(sym_2, 0, "rt_"))
+                else None
             )
+            if (al_len(sym_2) >= 9)
+            else None
         )
+        if stringp(sym_2)
+        else None
     )
 
 # True ONLY when `ins` is a verified zero-arg noreturn runtime trap call followed immediately by `op 75` (pause)

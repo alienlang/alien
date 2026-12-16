@@ -993,22 +993,7 @@ pub fn xa_be_wasm_fcmp_diet(ins: Val, fx: Val, mc: Val, acc: Val) -> Val {
     let vt = (if al_truthy(&(f32p)) { 125 } else { 124 });
     let o = (if al_truthy(&(f32p)) { -6 } else { 0 });
     let dn = xa_air_v_dst_name(head(xa_air_inst_dsts(ins)));
-    if ((pred == "eq") ||
-        (pred == "oeq") ||
-        (pred == "ne") ||
-        (pred == "une") ||
-        (pred == "lt") ||
-        (pred == "olt") ||
-        (pred == "gt") ||
-        (pred == "ogt") ||
-        (pred == "le") ||
-        (pred == "ole") ||
-        (pred == "ge") ||
-        (pred == "oge") ||
-        (pred == "ult") ||
-        (pred == "ule") ||
-        (pred == "ugt") ||
-        (pred == "uge")) {
+    if al_truthy(&(xa_set_has(pred, " eq oeq ne une lt olt gt ogt le ole ge oge ult ule ugt uge "))) {
         let r = xa_be_wasm_op2(rem, vt, fx, mc, acc);
         let a2 = xa_be_wasm_str_case(
             pred,

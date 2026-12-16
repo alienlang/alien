@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 240 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 245 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -7816,6 +7816,153 @@ func xaAirOptR17RetParamFns(fns any) any {
 		return fns
 	} else {
 		return xaAirR17rpApplyFns(fns, rpM, nil)
+	}
+}
+
+// Negative step `-c` (`-2^20 < -c < 0`, multiple of 8 when `pval`) of `(l.sub[.ovf] X c)` or `(l.add[.ovf] X -c)`, else nil.
+func xaAirOptLoopSubStep(op any, args any, p any, pval any, fx_2 any) any {
+	if (!(xaListLen(args) == 2)) {
+		return nil
+	} else {
+		a0 := nth(0, args)
+		a1 := nth(1, args)
+		c0 := xaAirOptLoopImm(a1)
+		c1 := xaAirOptLoopImm(a0)
+		d := func() any {
+			if ((alEqual(op, "l.sub") || alEqual(op, "l.sub.ovf")) &&
+				numberp(c0) &&
+				(c0 > 0) &&
+				alTruthy(xaAirOptLoopXP(a0, p, pval, fx_2))) {
+				return alWrap((0 - c0))
+			} else if ((alEqual(op, "l.add") || alEqual(op, "l.add.ovf")) &&
+				numberp(c0) &&
+				(c0 < 0) &&
+				alTruthy(xaAirOptLoopXP(a0, p, pval, fx_2))) {
+				return c0
+			} else if ((alEqual(op, "l.add") || alEqual(op, "l.add.ovf")) &&
+				numberp(c1) &&
+				(c1 < 0) &&
+				alTruthy(xaAirOptLoopXP(a1, p, pval, fx_2))) {
+				return c1
+			} else {
+				return nil
+			}
+		}()
+		if (numberp(d) && (d < 0) && (d > -1048576) && ((!alTruthy(pval)) || ((d & 7) == 0))) {
+			return d
+		} else {
+			return nil
+		}
+	}
+}
+
+// Negative plain-latch step of downward IV `p` (raw `i64` or tagged `l.fix.word`), else nil.
+func xaAirOptLoopDownPlainStep(u any, p any, pval any, fx_2 any) any {
+	if (!alTruthy(xaAirOptLicmVarP(u))) {
+		return nil
+	} else if (!alTruthy(pval)) {
+		op := xaAirOptLoopDefOp(u, fx_2)
+		if (alEqual(op, "l.sub") || alEqual(op, "l.add")) {
+			return xaAirOptLoopSubStep(op, xaAirOptLoopDefArgs(u, fx_2), p, nil, fx_2)
+		} else {
+			return nil
+		}
+	} else if alEqual(xaAirOptLoopDefOp(u, fx_2), "l.fix.word") {
+		w := alHead(xaAirOptLoopDefArgs(u, fx_2))
+		op := xaAirOptLoopDefOp(w, fx_2)
+		if (alEqual(op, "l.sub") || alEqual(op, "l.add")) {
+			return xaAirOptLoopSubStep(op, xaAirOptLoopDefArgs(w, fx_2), p, true, fx_2)
+		} else {
+			return nil
+		}
+	} else {
+		return nil
+	}
+}
+
+// Classify one incoming edge `q -> M` of a downward overflow-merge latch value (`l.sub.ovf` or `l.add.ovf`).
+// local
+func xaAirOptLoopDovfEdge(q any, mname any, j any, lp any, p any, fx_2 any) any {
+	blocks := alVecRef(fx_2, 0)
+	al := xaAirOptLoopEdgeArgs(alVecRef(blocks, q), mname)
+	a := func() any { if (alEq(al, alSym("no")) || (j >= xaListLen(al))) { return nil }; return nth(j, al) }()
+	w := func() any { if alEqual(xaAirOptLoopDefOp(a, fx_2), "l.fix.word") { return alHead(xaAirOptLoopDefArgs(a, fx_2)) }; return nil }()
+	wi := func() any { if alTruthy(xaAirOptLicmVarP(w)) { return xaAirOptLoopDef(nth(1, w), fx_2) }; return nil }()
+	wds := func() any { if (wi == nil) { return nil }; return xaAirInstDsts(wi) }()
+	wop := func() any { if (wi == nil) { return "" }; return xaAirOptLicmOpstr(xaAirInstOp(wi)) }()
+	qps := alGet(alVecRef(fx_2, 3), q)
+	if ((!(wi == nil)) &&
+		(xaListLen(wds) == 2) &&
+		alEqual(nth(0, alHead(wds)), nth(1, w)) &&
+		(alEqual(wop, "l.sub.ovf") || alEqual(wop, "l.add.ovf")) &&
+		numberp(xaAirOptLoopSubStep(wop, xaAirInstArgs(wi), p, true, fx_2))) {
+		return []any{
+			alSym("fast"),
+			xaAirOptLoopSubStep(wop, xaAirInstArgs(wi), p, true, fx_2),
+			nth(0, nth(1, wds)),
+		}
+	} else if (pairp(qps) &&
+		(alTail(qps) == nil) &&
+		alHas(alVecRef(lp, 1), alHead(qps)) &&
+		(!(alHead(qps) == alVecRef(lp, 0)))) {
+		return xaAirOptLoopSlowEdge(q, alHead(qps), blocks)
+	} else {
+		return nil
+	}
+}
+
+// Fold incoming edges of a downward overflow-merge latch value into `(c flag slow-rs)`, else nil.
+// local
+func xaAirOptLoopDovfFold(qs any, mname any, j any, lp any, p any, fx_2 any, c any, flag any, rs any) any {
+	if (qs == nil) {
+		if (numberp(c) && (!(flag == nil))) {
+			return []any{c, flag, rs}
+		} else {
+			return nil
+		}
+	} else {
+		e := func() any { if alHas(alVecRef(lp, 1), alHead(qs)) { return xaAirOptLoopDovfEdge(alHead(qs), mname, j, lp, p, fx_2) }; return nil }()
+		if (e == nil) {
+			return nil
+		} else if alEq(nth(0, e), alSym("fast")) {
+			if (((c == nil) || alEqual(c, nth(1, e))) && ((flag == nil) || alEqual(flag, nth(2, e)))) {
+				return xaAirOptLoopDovfFold(alTail(qs), mname, j, lp, p, fx_2, nth(1, e), nth(2, e), rs)
+			} else {
+				return nil
+			}
+		} else if ((flag == nil) || alEqual(flag, nth(2, e))) {
+			return xaAirOptLoopDovfFold(alTail(qs), mname, j, lp, p, fx_2, c, nth(2, e), alCons(nth(1, e), rs))
+		} else {
+			return nil
+		}
+	}
+}
+
+// Downward overflow-merge step `(c slow-rs)` (`c < 0`) of a tagged latch value `u`, else nil.
+func xaAirOptLoopDownOvfStep(u any, lp any, p any, fx_2 any) any {
+	site := func() any { if alTruthy(xaAirOptLicmVarP(u)) { return xaAirOptLicmSite(nth(1, u), alVecRef(fx_2, 2), alVecRef(fx_2, 0)) }; return nil }()
+	m := func() any { if (pairp(site) && (nth(1, site) == nil)) { return nth(0, site) }; return nil }()
+	if ((m == nil) || (m == alVecRef(lp, 0)) || (!(alHas(alVecRef(lp, 1), m)))) {
+		return nil
+	} else {
+		mblk := alVecRef(alVecRef(fx_2, 0), m)
+		j := xaAirOptLoopParamIdx(xaAirBlkParams(mblk), nth(1, u), 0)
+		r := xaAirOptLoopDovfFold(
+			alGet(alVecRef(fx_2, 3), m),
+			xaAirBlkName(mblk),
+			j,
+			lp,
+			p,
+			fx_2,
+			nil,
+			nil,
+			nil,
+		)
+		if (r == nil) {
+			return nil
+		} else {
+			return []any{nth(0, r), nth(2, r)}
+		}
 	}
 }
 

@@ -3230,41 +3230,20 @@ def xa_be_x64_fpx_scratch(ins, ds, ptr, raw, ret, nm):
 # local
 def xa_be_x64_fpx_soft_nogc_p(nm):
     return (
-        al_equal(nm, "rt_fma_soft_f64") or
         (
-            al_equal(nm, "rt_fma_soft_f32") or
             (
-                al_equal(nm, "rt_fmsub_soft_f64") or
-                (
-                    al_equal(nm, "rt_fmsub_soft_f32") or
-                    (
-                        al_equal(nm, "rt_fma_soft_v2f64") or
-                        (
-                            al_equal(nm, "rt_fma_soft_v4f32") or
-                            (
-                                al_equal(nm, "rt_f16_to_f32") or
-                                (
-                                    al_equal(nm, "rt_f32_to_f16") or
-                                    (
-                                        al_equal(nm, "rt_f16_widen_v") or
-                                        (
-                                            al_equal(nm, "rt_f16_narrow_v") or
-                                            (
-                                                al_equal(nm, "rt_soft_f64_floor") or
-                                                (
-                                                    al_equal(nm, "rt_soft_f64_ceil") or
-                                                    (al_equal(nm, "rt_soft_f64_trunc") or al_equal(nm, "rt_soft_f64_round"))
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
+                xa_set_has(
+                    nm,
+                    " rt_fma_soft_f64 rt_fma_soft_f32 rt_fmsub_soft_f64 rt_fmsub_soft_f32 rt_fma_soft_v2f64 rt_fma_soft_v4f32 rt_f16_to_f32 rt_f32_to_f16 rt_f16_widen_v rt_f16_narrow_v rt_soft_f64_floor rt_soft_f64_ceil rt_soft_f64_trunc rt_soft_f64_round "
                 )
+                if al_num_eq(al_at(nm, 0), 114)
+                else None
             )
+            if (al_len(nm) >= 13)
+            else None
         )
+        if stringp(nm)
+        else None
     )
 
 # Classify a redundant in-place `movsx-rr` `(145 w d d)` after a zero-extending producer or before a narrow

@@ -1595,78 +1595,9 @@ fn xa_air_l_dual_arg_items(ix: Val, args: Val, bd: Val, stk: Val) -> Val {
 /// True for a builtin whose every result is a newly boxed float, or that never returns (`error`).
 // local
 fn xa_air_l_dual_fresh_op_p(bn: Val) -> Val {
-    (
-        stringp(bn) &&
-        (
-            (bn == "f64+") ||
-            (
-                (bn == "f64-") ||
-                (
-                    (bn == "f64*") ||
-                    (
-                        (bn == "f64/") ||
-                        (
-                            (bn == "f64sqrt") ||
-                            (
-                                (bn == "f64-fma") ||
-                                (
-                                    (bn == "f32-fma") ||
-                                    (
-                                        (bn == "f64-floor") ||
-                                        (
-                                            (bn == "f64-ceil") ||
-                                            (
-                                                (bn == "f64-trunc") ||
-                                                (
-                                                    (bn == "f64-vec-ref") ||
-                                                    (
-                                                        (bn == "f32-vec-ref") ||
-                                                        (
-                                                            (bn == "f64-vec-dot") ||
-                                                            (
-                                                                (bn == "f32-vec-dot") ||
-                                                                (
-                                                                    (bn == "f32-vec-dot-at") ||
-                                                                    (
-                                                                        (bn == "f64-vec-sum") ||
-                                                                        (
-                                                                            (bn == "f32-vec-sum") ||
-                                                                            (
-                                                                                (bn == "ext-bytes-f32-dot-at") ||
-                                                                                (
-                                                                                    (bn == "ext-bytes-f32-l2-at") ||
-                                                                                    (
-                                                                                        (bn == "__xa_raw_f64_ref") ||
-                                                                                        (
-                                                                                            (bn == "bits->f64") ||
-                                                                                            (
-                                                                                                (bn == "bytes-f64-at") ||
-                                                                                                (
-                                                                                                    (bn == "ffi-read-f64") ||
-                                                                                                    ((bn == "ffi-read-f32") || ((bn == "ffi-f64-dot-ptr") || (bn == "error")))
-                                                                                                )
-                                                                                            )
-                                                                                        )
-                                                                                    )
-                                                                                )
-                                                                            )
-                                                                        )
-                                                                    )
-                                                                )
-                                                            )
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            )
-        )
+    xa_set_has(
+        bn,
+        " f64+ f64- f64* f64/ f64sqrt f64-fma f32-fma f64-floor f64-ceil f64-trunc f64-vec-ref f32-vec-ref f64-vec-dot f32-vec-dot f32-vec-dot-at f64-vec-sum f32-vec-sum ext-bytes-f32-dot-at ext-bytes-f32-l2-at __xa_raw_f64_ref bits->f64 bytes-f64-at ffi-read-f64 ffi-read-f32 ffi-f64-dot-ptr error "
     )
 }
 

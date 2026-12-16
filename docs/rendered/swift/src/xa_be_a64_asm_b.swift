@@ -2519,25 +2519,7 @@ private func xaBeA64PeepRunR6G3(_ cfg: Any?, _ safeSlotMin: Any?, _ fpdEnv: Any?
             r < 31 &&
             pairp(r1) &&
             r1.0.0 == "bcond" &&
-            ({
-                let cc1 = nth(1, r1.0)
-                return (cc1 == "eq" ||
-                    cc1 == "e" ||
-                    cc1 == "ne" ||
-                    cc1 == "lt" ||
-                    cc1 == "l" ||
-                    cc1 == "ge" ||
-                    cc1 == "ls" ||
-                    cc1 == "be" ||
-                    cc1 == "hi" ||
-                    cc1 == "a" ||
-                    cc1 == "cc" ||
-                    cc1 == "lo" ||
-                    cc1 == "b" ||
-                    cc1 == "cs" ||
-                    cc1 == "hs" ||
-                    cc1 == "ae")
-            }())) {
+            (xaSetHas(nth(1, r1.0), " eq e ne lt l ge ls be hi a cc lo b cs hs ae ")) != nil) {
             let cc1 = nth(1, r1.0)
             let tgt1 = nth(2, r1.0)
             if (cc1 == "cc" || cc1 == "lo" || cc1 == "b") {
@@ -5322,22 +5304,10 @@ func xaBeA64PeepNoreturnTrapP(_ lbl: Any?) -> Any? {
         Int64(lbl.count) >= 9 &&
         lbl[0] == 114 &&
         lbl[1] == 116 &&
-        (lbl == "rt_sb_stack_err" ||
-            lbl == "rt_sandbox_fuel_err" ||
-            lbl == "rt_err_type" ||
-            lbl == "rt_err_match_arity" ||
-            lbl == "rt_err_match_fail" ||
-            lbl == "rt_err_val" ||
-            lbl == "rt_err_pair" ||
-            lbl == "rt_err_not_num" ||
-            lbl == "rt_err_i64_val" ||
-            lbl == "rt_prim_oob" ||
-            lbl == "rt_div_zero" ||
-            lbl == "rt_err_arity" ||
-            lbl == "rt_err_i64raw_ovf" ||
-            lbl == "rt_sb_cap_err" ||
-            lbl == "rt_gc_oom" ||
-            lbl == "rt_err_catch_depth"))
+        (xaSetHas(
+            lbl,
+            " rt_sb_stack_err rt_sandbox_fuel_err rt_err_type rt_err_match_arity rt_err_match_fail rt_err_val rt_err_pair rt_err_not_num rt_err_i64_val rt_prim_oob rt_div_zero rt_err_arity rt_err_i64raw_ovf rt_sb_cap_err rt_gc_oom rt_err_catch_depth "
+        )) != nil)
 }
 
 /// Return exact GPR argument bitmask (`0`, `1`, `3`, or `7`) for fixed-arity runtime helpers, or `-1` if unknown.

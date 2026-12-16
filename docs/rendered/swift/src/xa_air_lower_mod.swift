@@ -3494,27 +3494,10 @@ private func xaAirLRccKnownF64P(_ e: Any?, _ fpar: Any?, _ fnSigs: Any?) -> Any?
             let rg = nth(3, xaSbGetVal(hn, fnSigs))
             return (pairp(rg) && rg.1 == nil && rg.0 == "f64")
         } else {
-            return (hn == "f64-fma" ||
-                hn == "f32-fma" ||
-                hn == "f64+" ||
-                hn == "f64-" ||
-                hn == "f64*" ||
-                hn == "f64/" ||
-                hn == "f64sqrt" ||
-                hn == "f64-floor" ||
-                hn == "f64-ceil" ||
-                hn == "f64-trunc" ||
-                hn == "f64" ||
-                hn == "f64-vec-ref" ||
-                hn == "f32-vec-ref" ||
-                hn == "f64-vec-dot" ||
-                hn == "ffi-read-f64" ||
-                hn == "ffi-read-f32" ||
-                hn == "ffi-f64-dot-ptr" ||
-                hn == "f32-vec-dot" ||
-                hn == "f32-vec-dot-at" ||
-                hn == "ext-bytes-f32-dot-at" ||
-                hn == "ext-bytes-f32-l2-at")
+            return xaSetHas(
+                hn,
+                " f64-fma f32-fma f64+ f64- f64* f64/ f64sqrt f64-floor f64-ceil f64-trunc f64 f64-vec-ref f32-vec-ref f64-vec-dot ffi-read-f64 ffi-read-f32 ffi-f64-dot-ptr f32-vec-dot f32-vec-dot-at ext-bytes-f32-dot-at ext-bytes-f32-l2-at "
+            )
         }
     }
 }

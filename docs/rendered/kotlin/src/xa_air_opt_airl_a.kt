@@ -2881,7 +2881,7 @@ private fun xaAirOptLSrBinopBits(insts: List<Any?>, i: Long, n: Long, valtbl: An
                 true
             )
         }
-        (opstr == "l.sar" &&
+        ((opstr == "l.sar" || opstr == "l.shr") &&
             cb != null &&
             xaAirLFixnumFits(cb.second) != null &&
             cb.second >= 1L &&
@@ -2892,8 +2892,15 @@ private fun xaAirOptLSrBinopBits(insts: List<Any?>, i: Long, n: Long, valtbl: An
                 val da0 = defM[xaAirVOpArg1(a0)]
                 (pairp(da0) &&
                     da0.first == "select-i64" &&
-                    (xaAirOptLSarSelArmP(nth(2L, da0), d0, defM, valtbl)) != null &&
-                    (xaAirOptLSarSelArmP(nth(3L, da0), d0, defM, valtbl)) != null)
+                    (run {
+                        if (opstr == "l.sar") {
+                            ((xaAirOptLSarSelArmP(nth(2L, da0), d0, defM, valtbl)) != null &&
+                                (xaAirOptLSarSelArmP(nth(3L, da0), d0, defM, valtbl)) != null)
+                        } else {
+                            ((xaAirOptLShrSelArmP(nth(2L, da0), defM)) != null &&
+                                (xaAirOptLShrSelArmP(nth(3L, da0), defM)) != null)
+                        }
+                    }) != null)
             }) != null) -> {
             val da0 = defM[xaAirVOpArg1(a0)]
             val k = cb.second
@@ -2904,22 +2911,8 @@ private fun xaAirOptLSrBinopBits(insts: List<Any?>, i: Long, n: Long, valtbl: An
             val t1 = tr1.first
             val tr2 = xaAirOptFreshVar("_sr_ss_", tr1.second, valtbl)
             val t2 = tr2.first
-            val i1 = xaAirMkInst(
-                listOf(listOf(t1, "i64")),
-                "l.sar",
-                listOf(sa, listOf("imm-i", k)),
-                null,
-                isrc,
-                null
-            )
-            val i2 = xaAirMkInst(
-                listOf(listOf(t2, "i64")),
-                "l.sar",
-                listOf(sb, listOf("imm-i", k)),
-                null,
-                isrc,
-                null
-            )
+            val i1 = xaAirMkInst(listOf(listOf(t1, "i64")), opstr, listOf(sa, listOf("imm-i", k)), null, isrc, null)
+            val i2 = xaAirMkInst(listOf(listOf(t2, "i64")), opstr, listOf(sb, listOf("imm-i", k)), null, isrc, null)
             val i3 = xaAirMkInst(
                 dsts,
                 "l.select",
@@ -2930,7 +2923,7 @@ private fun xaAirOptLSrBinopBits(insts: List<Any?>, i: Long, n: Long, valtbl: An
             )
             val acc0 = if (chg != null) acc else xaAirOptGvnPrefix(insts, 0L, i, null)
             val nacc = Pair(i3, Pair(i2, Pair(i1, acc0)))
-            val nfit = if (k >= 3L) (((fit61M + (t1 to true)) + (t2 to true)) + (d0 to true)) else fit61M
+            val nfit = if (k >= (if (opstr == "l.sar") 3L else 4L)) (((fit61M + (t1 to true)) + (t2 to true)) + (d0 to true)) else fit61M
             val ndef = (defM + (d0 to listOf("select-i64", cOp, listOf("var", t1), listOf("var", t2))))
             return xaAirOptLSrInsts(
                 insts,

@@ -258,50 +258,20 @@ export function xaAirRtRefsUseSymP(refs: unknown): unknown {
   } else if (al_truthy((() => {
     const nm = head(refs);
     return (
-      stringp(nm) &&
-      (
-        al_equal(nm, "rt_intern_buf") ||
-        (
-          al_equal(nm, "rt_intern_buf_ptr") ||
-          (
-            al_equal(nm, "rt_b_string_to_symbol") ||
-            (
-              al_equal(nm, "rt_clo_string_to_symbol") ||
-              (
-                al_equal(nm, "rt_b_sym") ||
-                (
-                  al_equal(nm, "rt_clo_sym") ||
-                  (
-                    al_equal(nm, "rt_b_slice_to_symbol") ||
-                    (
-                      al_equal(nm, "rt_clo_slice_to_symbol") ||
-                      (
-                        al_equal(nm, "rt_str_range_to_sym") ||
-                        (
-                          al_equal(nm, "rt_b_parse_lisp") ||
-                          (
-                            al_equal(nm, "rt_clo_parse_lisp") ||
-                            (
-                              al_equal(nm, "rt_parse_lisp") ||
-                              (
-                                al_equal(nm, "rt_b_format_program") ||
-                                (
-                                  al_equal(nm, "rt_clo_format_program") ||
-                                  (al_equal(nm, "rt_cli_aln_file_arg") || al_equal(nm, "rt_cli_aln_manifest"))
-                                )
-                              )
-                            )
-                          )
-                        )
-                      )
-                    )
-                  )
+      stringp(nm)
+        ? (
+          (al_len(nm) >= 8n)
+            ? (
+              al_truthy(stringEqAt(nm, 0n, "rt_"))
+                ? xaSetHas(
+                  nm,
+                  " rt_intern_buf rt_intern_buf_ptr rt_b_string_to_symbol rt_clo_string_to_symbol rt_b_sym rt_clo_sym rt_b_slice_to_symbol rt_clo_slice_to_symbol rt_str_range_to_sym rt_b_parse_lisp rt_clo_parse_lisp rt_parse_lisp rt_b_format_program rt_clo_format_program rt_cli_aln_file_arg rt_cli_aln_manifest "
                 )
-              )
+                : null
             )
-          )
+            : null
         )
-      )
+        : null
     );
   })())) {
     return true;
@@ -318,44 +288,20 @@ function xaAirRtRefsUseHotSymP(refs: unknown): unknown {
   } else if (al_truthy((() => {
     const nm = head(refs);
     return (
-      stringp(nm) &&
-      (
-        al_equal(nm, "rt_b_string_to_symbol") ||
-        (
-          al_equal(nm, "rt_clo_string_to_symbol") ||
-          (
-            al_equal(nm, "rt_b_sym") ||
-            (
-              al_equal(nm, "rt_clo_sym") ||
-              (
-                al_equal(nm, "rt_b_slice_to_symbol") ||
-                (
-                  al_equal(nm, "rt_clo_slice_to_symbol") ||
-                  (
-                    al_equal(nm, "rt_str_range_to_sym") ||
-                    (
-                      al_equal(nm, "rt_b_parse_lisp") ||
-                      (
-                        al_equal(nm, "rt_clo_parse_lisp") ||
-                        (
-                          al_equal(nm, "rt_parse_lisp") ||
-                          (
-                            al_equal(nm, "rt_b_format_program") ||
-                            (
-                              al_equal(nm, "rt_clo_format_program") ||
-                              (al_equal(nm, "rt_cli_aln_file_arg") || al_equal(nm, "rt_cli_aln_manifest"))
-                            )
-                          )
-                        )
-                      )
-                    )
-                  )
+      stringp(nm)
+        ? (
+          (al_len(nm) >= 8n)
+            ? (
+              al_truthy(stringEqAt(nm, 0n, "rt_"))
+                ? xaSetHas(
+                  nm,
+                  " rt_b_string_to_symbol rt_clo_string_to_symbol rt_b_sym rt_clo_sym rt_b_slice_to_symbol rt_clo_slice_to_symbol rt_str_range_to_sym rt_b_parse_lisp rt_clo_parse_lisp rt_parse_lisp rt_b_format_program rt_clo_format_program rt_cli_aln_file_arg rt_cli_aln_manifest "
                 )
-              )
+                : null
             )
-          )
+            : null
         )
-      )
+        : null
     );
   })())) {
     return true;

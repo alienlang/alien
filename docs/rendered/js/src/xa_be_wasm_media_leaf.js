@@ -1247,35 +1247,20 @@ function xaR4wResampleV16Rec() {
 // local
 function xaBeWasmMediaLeafKnownP(nm) {
   return (
-    al_equal(nm, "rt_r4_byte_op_hw") ||
-    (
-      al_equal(nm, "rt_r4_swizzle4_hw") ||
-      (
-        al_equal(nm, "rt_r4_deinterleave_hw") ||
-        (
-          al_equal(nm, "rt_r4_interleave_hw") ||
-          (
-            al_equal(nm, "rt_r4_macc_u8_hw") ||
-            (
-              al_equal(nm, "rt_r4_resample_h_hw") ||
-              (
-                al_equal(nm, "rt_r4_resample_v16_hw") ||
-                (
-                  al_equal(nm, "rt_r5_png_unfilter_hw") ||
-                  (
-                    al_equal(nm, "rt_r5_vp8l_xform_hw") ||
-                    (
-                      al_equal(nm, "rt_r5_idct8x8_hw") ||
-                      (al_equal(nm, "rt_r5_fdct8x8_hw") || al_equal(nm, "rt_r5_vp8_lpf_hw"))
-                    )
-                  )
-                )
+    stringp(nm)
+      ? (
+        (al_len(nm) >= 16n)
+          ? (
+            al_truthy(stringEqAt(nm, 0n, "rt_r"))
+              ? xaSetHas(
+                nm,
+                " rt_r4_byte_op_hw rt_r4_swizzle4_hw rt_r4_deinterleave_hw rt_r4_interleave_hw rt_r4_macc_u8_hw rt_r4_resample_h_hw rt_r4_resample_v16_hw rt_r5_png_unfilter_hw rt_r5_vp8l_xform_hw rt_r5_idct8x8_hw rt_r5_fdct8x8_hw rt_r5_vp8_lpf_hw "
               )
-            )
+              : null
           )
-        )
+          : null
       )
-    )
+      : null
   );
 }
 

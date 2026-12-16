@@ -1903,7 +1903,7 @@ fn xa_air_opt_l_sr_binop_bits(insts: Vec<Val>, i: i64, n: i64, valtbl: Val, bloc
         let mr = xa_air_opt_l_match_sar3_add_ext(a0, def_m, valtbl, blocks);
         let nins = xa_air_mk_inst(dsts, "l.add", vec![head(mr), vec![sym("imm-i"), tail(mr)]], facts, isrc, attrs);
         xa_air_opt_l_sr_insts(insts, al_wrap((i + 1)), n, valtbl, blocks, tag0_m, ci64_m, cb1_m, not_b1_m, map_put(def_m, d0, vec![sym("add-imm"), head(mr), tail(mr)]), subst, vec![map_put(fit61_m, d0, true), alloc_m, fstore1], tmp_id, xa_air_opt_l_sr_acc(insts, i, nins, acc, chg, true), true)
-    } else if ((opstr == "l.sar") &&
+    } else if (((opstr == "l.sar") || (opstr == "l.shr")) &&
         (!cb.is_none()) &&
         al_truthy(&(xa_air_l_fixnum_fits(tail(cb)))) &&
         (tail(cb) >= 1) &&
@@ -1914,10 +1914,18 @@ fn xa_air_opt_l_sr_binop_bits(insts: Vec<Val>, i: i64, n: i64, valtbl: Val, bloc
             let da0 = def_m.get(xa_air_v_op_arg1(a0));
             if pairp(da0) {
                 if al_eq(head(da0), sym("select-i64")) {
-                    if al_truthy(&(xa_air_opt_l_sar_sel_arm_p(nth(2, da0), d0, def_m, valtbl))) {
-                        xa_air_opt_l_sar_sel_arm_p(nth(3, da0), d0, def_m, valtbl)
+                    if (opstr == "l.sar") {
+                        if al_truthy(&(xa_air_opt_l_sar_sel_arm_p(nth(2, da0), d0, def_m, valtbl))) {
+                            xa_air_opt_l_sar_sel_arm_p(nth(3, da0), d0, def_m, valtbl)
+                        } else {
+                            None
+                        }
                     } else {
-                        None
+                        if al_truthy(&(xa_air_opt_l_shr_sel_arm_p(nth(2, da0), def_m))) {
+                            xa_air_opt_l_shr_sel_arm_p(nth(3, da0), def_m)
+                        } else {
+                            None
+                        }
                     }
                 } else {
                     None
@@ -1935,8 +1943,8 @@ fn xa_air_opt_l_sr_binop_bits(insts: Vec<Val>, i: i64, n: i64, valtbl: Val, bloc
         let t1 = head(tr1);
         let tr2 = xa_air_opt_fresh_var("_sr_ss_", tail(tr1), valtbl);
         let t2 = head(tr2);
-        let i1 = xa_air_mk_inst(vec![vec![t1, "i64"]], "l.sar", vec![sa, vec![sym("imm-i"), k]], None, isrc, None);
-        let i2 = xa_air_mk_inst(vec![vec![t2, "i64"]], "l.sar", vec![sb, vec![sym("imm-i"), k]], None, isrc, None);
+        let i1 = xa_air_mk_inst(vec![vec![t1, "i64"]], opstr, vec![sa, vec![sym("imm-i"), k]], None, isrc, None);
+        let i2 = xa_air_mk_inst(vec![vec![t2, "i64"]], opstr, vec![sb, vec![sym("imm-i"), k]], None, isrc, None);
         let i3 = xa_air_mk_inst(
             dsts,
             "l.select",
@@ -1947,7 +1955,7 @@ fn xa_air_opt_l_sr_binop_bits(insts: Vec<Val>, i: i64, n: i64, valtbl: Val, bloc
         );
         let acc0 = (if al_truthy(&(chg)) { acc } else { xa_air_opt_gvn_prefix(insts, 0, i, None) });
         let nacc = cons(i3, cons(i2, cons(i1, acc0)));
-        let nfit = if (k >= 3) {
+        let nfit = if (k >= (if (opstr == "l.sar") { 3 } else { 4 })) {
             map_put(map_put(map_put(fit61_m, t1, true), t2, true), d0, true)
         } else {
             fit61_m

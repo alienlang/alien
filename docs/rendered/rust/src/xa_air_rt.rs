@@ -2507,27 +2507,10 @@ pub fn xa_air_rt_step_expr(form: Val, kstk: Val, st: Val) -> Val {
 /// Lowers the conversion, unary, ALU, comparison, select and fma expression ops of xa-air-rt-step-expr.
 // local
 fn xa_air_rt_step_expr_alu(hd: Val, form: Val, kstk: Val, st: Val) -> Val {
-    if ((hd == "val->i64") ||
-        (hd == "i64->val") ||
-        (hd == "ptr->i64") ||
-        (hd == "i64->ptr") ||
-        (hd == "fix-word") ||
-        (hd == "neg") ||
-        (hd == "not") ||
-        (hd == "fsqrt") ||
-        (hd == "ffloor") ||
-        (hd == "fceil") ||
-        (hd == "ftrunc") ||
-        (hd == "i64->f64") ||
-        (hd == "f64->i64") ||
-        (hd == "f32->f64") ||
-        (hd == "f64->f32") ||
-        (hd == "popcnt") ||
-        (hd == "popcnt-swar") ||
-        (hd == "clz") ||
-        (hd == "ctz") ||
-        (hd == "bswap32") ||
-        (hd == "bswap64")) {
+    if al_truthy(&(xa_set_has(
+        hd,
+        " val->i64 i64->val ptr->i64 i64->ptr fix-word neg not fsqrt ffloor fceil ftrunc i64->f64 f64->i64 f32->f64 f64->f32 popcnt popcnt-swar clz ctz bswap32 bswap64 "
+    ))) {
         xa_air_rt_eval_args(sym("unop"), hd, vec![nth(1, form)], None, kstk, st)
     } else if (hd == "f64->bits") {
         xa_air_rt_eval_args(sym("ty-unop"), cons("l.bitcast", "i64"), vec![nth(1, form)], None, kstk, st)

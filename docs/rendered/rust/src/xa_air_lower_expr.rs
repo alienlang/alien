@@ -848,23 +848,10 @@ pub fn xa_air_l_ro_upd_base(bn: Val) -> Val {
         (bn == "i32-vec-simd-batch") ||
         (bn == "i32-vec-cms3-add")) {
         "i32-vec"
-    } else if ((bn == "u8-vec-blit-2d") ||
-        (bn == "u8-vec-copy") ||
-        (bn == "u8-vec-byte-op") ||
-        (bn == "u8-vec-lut256") ||
-        (bn == "u8-vec-swizzle4") ||
-        (bn == "u8-vec-deinterleave") ||
-        (bn == "u8-vec-interleave") ||
-        (bn == "u8-vec-macc-u8") ||
-        (bn == "u8-vec-resample-v16") ||
-        (bn == "u8-vec-png-unfilter-row") ||
-        (bn == "u8-vec-vp8-lpf") ||
-        (bn == "secret-slot-aead-seal-into") ||
-        (bn == "secret-slot-aead-open-into") ||
-        (bn == "secret-slot-aes128-ecb-into") ||
-        (bn == "secret-slot-aes256-ecb-into") ||
-        (bn == "secret-slot-quic-1rtt-seal-into") ||
-        (bn == "secret-slot-quic-1rtt-open-into")) {
+    } else if al_truthy(&(xa_set_has(
+        bn,
+        " u8-vec-blit-2d u8-vec-copy u8-vec-byte-op u8-vec-lut256 u8-vec-swizzle4 u8-vec-deinterleave u8-vec-interleave u8-vec-macc-u8 u8-vec-resample-v16 u8-vec-png-unfilter-row u8-vec-vp8-lpf secret-slot-aead-seal-into secret-slot-aead-open-into secret-slot-aes128-ecb-into secret-slot-aes256-ecb-into secret-slot-quic-1rtt-seal-into secret-slot-quic-1rtt-open-into "
+    ))) {
         "u8-vec"
     } else if ((bn == "i64-vec-ntt") ||
         (bn == "i64-vec-pqmul") ||
@@ -885,21 +872,10 @@ pub fn xa_air_l_uniq_upd_idx(bn: Val, argc: Val) -> Val {
     } else if (xa_air_l_ro_upd_idx(bn, argc) >= 0) {
         xa_air_l_ro_upd_idx(bn, argc)
     } else if ((argc == 3) &&
-        ((bn == "put") ||
-            (bn == "vec-set") ||
-            (bn == "i64-vec-set") ||
-            (bn == "f64-vec-set") ||
-            (bn == "f32-vec-set") ||
-            (bn == "i32-vec-set") ||
-            (bn == "u8-vec-set") ||
-            (bn == "u8-vec-set-u16") ||
-            (bn == "u8-vec-set-u32") ||
-            (bn == "u8-vec-set-u56") ||
-            (bn == "u8-vec-copy-str") ||
-            (bn == "map-put") ||
-            (bn == "ffi-read-f64-vec-into!") ||
-            (bn == "ffi-read-bytes-into!") ||
-            (bn == "ffi-read-i32-vec-into!"))) {
+        al_truthy(&(xa_set_has(
+            bn,
+            " put vec-set i64-vec-set f64-vec-set f32-vec-set i32-vec-set u8-vec-set u8-vec-set-u16 u8-vec-set-u32 u8-vec-set-u56 u8-vec-copy-str map-put ffi-read-f64-vec-into! ffi-read-bytes-into! ffi-read-i32-vec-into! "
+        )))) {
         0
     } else if ((argc == 4) && (bn == "u8-vec-fill")) {
         0
@@ -3548,9 +3524,14 @@ pub fn xa_air_l_s1_plan(fname: Val, body: Val, params: Val, raw_pnames: Val, pty
             (!(al_truthy(&(xa_air_l_s1_mentions_p(vec![tail(pc)], string_to_symbol(fname))))))) {
             None
         } else {
+            let pt = xa_air_l_s1_part_guards(fname, names, gs, tail(pc));
+            let igs = (if head(pt).is_none() { gs } else { head(pt) });
+            let vgs = (if head(pt).is_none() { None } else { tail(pt) });
+            let imask = (if head(pt).is_none() { gmask } else { xa_air_l_s1_mask(names, igs, None) });
+            let inner = xa_air_l_s1_wrap(reverse(vgs), tail(pc));
             cons(
-                vec![xa_air_l_s1_wrap(reverse(gs), vec![sym("__xa_self_hdr"), tail(pc)])],
-                vec![sym("self1"), gmask, names, ptys, xa_air_l_s1_col(params, 2, None), None, None, None]
+                vec![xa_air_l_s1_wrap(reverse(igs), vec![sym("__xa_self_hdr"), inner])],
+                vec![sym("self1"), imask, names, ptys, xa_air_l_s1_col(params, 2, None), None, None, None]
             )
         }
     }

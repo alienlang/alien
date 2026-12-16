@@ -3148,6 +3148,14 @@ fun xrtMtMlJobs(cfg: Any?): Any? {
             180L
         ),
         xrtCmdJob(
+            "leaf-cabi-r3w-shared-join",
+            "",
+            xrtAlnScript(repo, "tests/multi_target/leaf_cabi_r3w_shared_join_test.aln", null),
+            env,
+            wd,
+            180L
+        ),
+        xrtCmdJob(
             "export-c-zerocopy-cstr",
             "",
             xrtAlnScript(repo, "tests/multi_target/export_c_zerocopy_cstr_test.aln", null),

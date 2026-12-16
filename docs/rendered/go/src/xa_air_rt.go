@@ -3270,27 +3270,10 @@ func xaAirRtStepExpr(form any, kstk any, st any) any {
 // Lowers the conversion, unary, ALU, comparison, select and fma expression ops of xa-air-rt-step-expr.
 // local
 func xaAirRtStepExprAlu(hd any, form any, kstk any, st any) any {
-	if (alEqual(hd, "val->i64") ||
-		alEqual(hd, "i64->val") ||
-		alEqual(hd, "ptr->i64") ||
-		alEqual(hd, "i64->ptr") ||
-		alEqual(hd, "fix-word") ||
-		alEqual(hd, "neg") ||
-		alEqual(hd, "not") ||
-		alEqual(hd, "fsqrt") ||
-		alEqual(hd, "ffloor") ||
-		alEqual(hd, "fceil") ||
-		alEqual(hd, "ftrunc") ||
-		alEqual(hd, "i64->f64") ||
-		alEqual(hd, "f64->i64") ||
-		alEqual(hd, "f32->f64") ||
-		alEqual(hd, "f64->f32") ||
-		alEqual(hd, "popcnt") ||
-		alEqual(hd, "popcnt-swar") ||
-		alEqual(hd, "clz") ||
-		alEqual(hd, "ctz") ||
-		alEqual(hd, "bswap32") ||
-		alEqual(hd, "bswap64")) {
+	if alTruthy(xaSetHas(
+		hd,
+		" val->i64 i64->val ptr->i64 i64->ptr fix-word neg not fsqrt ffloor fceil ftrunc i64->f64 f64->i64 f32->f64 f64->f32 popcnt popcnt-swar clz ctz bswap32 bswap64 ",
+	)) {
 		return xaAirRtEvalArgs(alSym("unop"), hd, []any{nth(1, form)}, nil, kstk, st)
 	} else if alEqual(hd, "f64->bits") {
 		return xaAirRtEvalArgs(

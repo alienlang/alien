@@ -1744,12 +1744,38 @@ pub fn xa_be_leaf_iv_base(st: Val, k: Val) -> Val {
 /// AV of SSA variable name nm under refinement map env (zero-alloc fast path avoiding `(list 'var nm)`).
 // local
 fn xa_be_leaf_iv_var_av_env(st: Val, env: Val, nm: Val) -> Val {
-    let k = xa_be_leaf_iv_ckey(st.get("cfg"), nm);
+    let cfg = st.get("cfg");
+    let k = xa_be_leaf_iv_ckey(cfg, nm);
     let b = xa_be_leaf_iv_base(st, k);
-    if (al_truthy(&(env)) && env.contains_key(k)) {
-        xa_be_leaf_iv_meet(b, env.get(k))
+    let r0 = (if (al_truthy(&(env)) && env.contains_key(k)) { xa_be_leaf_iv_meet(b, env.get(k)) } else { b });
+    let ins = if (al_truthy(&(env)) && (!(al_eq(r0, sym("bot"))))) {
+        xa_be_leaf_iv_def(cfg, nm)
     } else {
-        b
+        None
+    };
+    let as_ = if (al_truthy(&(ins)) && (xa_air_inst_op(ins).to_string() == "l.shl")) {
+        xa_air_inst_args(ins)
+    } else {
+        None
+    };
+    if (pairp(as_) &&
+        pairp(tail(as_)) &&
+        pairp(head(as_)) &&
+        al_eq(head(head(as_)), sym("var")) &&
+        (nth(1, as_) == vec![sym("imm-i"), 3])) {
+        let xk = xa_be_leaf_iv_ckey(cfg, nth(1, head(as_)));
+        if env.contains_key(xk) {
+            let xv = xa_be_leaf_iv_meet(xa_be_leaf_iv_base(st, xk), env.get(xk));
+            if al_eq(xv, sym("bot")) {
+                sym("bot")
+            } else {
+                xa_be_leaf_iv_meet(r0, xa_be_leaf_iv_shift2("l.shl", xv, xa_be_leaf_iv_const(3), vec![sym("imm-i"), 3]))
+            }
+        } else {
+            r0
+        }
+    } else {
+        r0
     }
 }
 

@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 123 fns, 0 structs | 11 effectful]
+% [Alien pure view (erlang) | 152 fns, 0 structs | 11 effectful]
 -module(alien_mod).
--export([xa_par_pack_cacc/4, xa_push_nops/2, xa_par_unpack_pvec/7, xa_par_merge_intern_map/2, xa_par_push_vec/3, xa_par_preintern_case_key/2, xa_par_preintern_case_keys/2, xa_par_preintern_case_cls/3, xa_par_preintern_node/3, xa_par_preintern_loop/2, xa_par_preintern_defuns/2, xa_par_merge_chunks_range/18, xa_par_merge_chunks_opts/17, xa_o2_precheck_applies_p/1, xa_air_run_deferred_chk/1, xa_o2_precheck_types_with/2, xa_compile_air_a64_to_jit/3, xa_compile_air_a64_to_jit_sandbox/4, xa_compile_air_x64_to_jit/3, xa_compile_air_x64_to_jit_sandbox/4, xa_jit_host_kind/2, xa_jit_aln_std_roots/2, xa_jit_aln_demand_shake/3, xa_jit_aln_ffi_p/1, xa_jit_aln_scan_insts/4, xa_jit_aln_scan_blks/4, xa_jit_aln_scan_fns/2, xa_jit_aln_qtag/1, xa_jit_aln_qspine/2, xa_jit_aln_qmap_entries/2, xa_jit_aln_qv_ok_p/1, xa_jit_aln_tvec_loop/3, xa_jit_aln_data_ok_p/1, xa_jit_aln_whole_p/2, xa_jit_aln_compile_x64/4, xa_jit_aln_par_min/0, xa_jit_compile/3, xa_jit_compile_demand/4, xa_sbx_push_kids/8, xa_sbx_head_is/2, xa_sbx_arith_head_p/1, xa_sbx_msg_shape/0, xa_sbx_msg_cost/0, xa_sbx_step/7, xa_sbx_depth_loop/5, xa_sbx_check_depth/1, xa_jit_compile_sandbox/4, xa_jit_ext_table/2, xa_jit_x64_emit/6, xa_jit_x64_from_cmod/3, xa_jit_x64_compile/3, xa_jit_aln_fe_mod/1, xa_jit_aln_prep_fast/3, xa_jit_aln_chk_prep/1, xa_jit_aln_canon/5, xa_jit_aln_diag/2, xa_jit_aln_diag_chunk/5, xa_jit_aln_diag_whole_p/3, xa_jit_aln_diag_par/2, xa_jit_aln_chk_unique/1, xa_jit_aln_checked_compile/6, xa_jit_aln_mod_weight/4, xa_jit_aln_overlap_worth_p/2, xa_jit_aln_overlap/6, xa_umac_fw_bind_one/2, xa_umac_fw_bind_ps/2, xa_umac_fw_pat_lex/2, xa_umac_fmr_xr/3, xa_umac_fmr_out/4, xa_fev_plen_lim/3, xa_fev_plen/2, xa_fev_safe_equal/2, xa_fev_safe_member/3, xa_fev_clo_p/1, xa_fev_has_clo_p/1, xa_fev_apply_bi_sym/4, xa_fev_apply_bi/4, xa_umac_fw_mgc/3, xa_umac_fw_arg_ok_p/3, xa_umac_fchk_out_l/8, xa_umac_prescan_top/3, xa_umac_nt_desugar_fast/1, xa_umac_cmap_syms/2, xa_umac_syms_in_next/5]).
+-export([xa_par_pack_cacc/4, xa_push_nops/2, xa_par_unpack_pvec/7, xa_par_merge_intern_map/2, xa_par_push_vec/3, xa_par_preintern_case_key/2, xa_par_preintern_case_keys/2, xa_par_preintern_case_cls/3, xa_par_preintern_node/3, xa_par_preintern_loop/2, xa_par_preintern_defuns/2, xa_par_merge_chunks_range/18, xa_par_merge_chunks_opts/17, xa_o2_precheck_applies_p/1, xa_air_run_deferred_chk/1, xa_o2_precheck_types_with/2, xa_compile_air_a64_to_jit/3, xa_compile_air_a64_to_jit_sandbox/4, xa_compile_air_x64_to_jit/3, xa_compile_air_x64_to_jit_sandbox/4, xa_jit_host_kind/2, xa_jit_aln_std_roots/2, xa_jit_aln_demand_shake/3, xa_jit_aln_ffi_p/1, xa_jit_aln_scan_insts/4, xa_jit_aln_scan_blks/4, xa_jit_aln_scan_fns/2, xa_jit_aln_qtag/1, xa_jit_aln_qspine/2, xa_jit_aln_qmap_entries/2, xa_jit_aln_qv_ok_p/1, xa_jit_aln_tvec_loop/3, xa_jit_aln_data_ok_p/1, xa_jit_aln_whole_p/2, xa_jit_aln_compile_x64/4, xa_jit_aln_par_min/0, xa_jit_compile/3, xa_jit_compile_demand/4, xa_sbx_push_kids/8, xa_sbx_head_is/2, xa_sbx_arith_head_p/1, xa_sbx_msg_shape/0, xa_sbx_msg_cost/0, xa_sbx_step/7, xa_sbx_depth_loop/5, xa_sbx_check_depth/1, xa_jit_compile_sandbox/4, xa_jit_ext_table/2, xa_jit_x64_emit/6, xa_jit_x64_from_cmod/3, xa_jit_x64_compile/3, xa_jit_aln_fe_mod/1, xa_jit_aln_prep_fast/3, xa_jit_aln_chk_prep/1, xa_jit_aln_canon/5, xa_jit_aln_diag/2, xa_jit_aln_diag_chunk/5, xa_jit_aln_diag_whole_p/3, xa_jit_aln_diag_par/2, xa_jit_aln_chk_unique/1, xa_jit_aln_checked_compile/6, xa_jit_aln_mod_weight/4, xa_jit_aln_overlap_worth_p/2, xa_jit_aln_overlap/6, xa_umac_fw_bind_one/2, xa_umac_fw_bind_ps/2, xa_umac_fw_pat_lex/2, xa_umac_fmr_xr/3, xa_umac_fmr_out/4, xa_fev_plen_lim/3, xa_fev_plen/2, xa_fev_safe_equal/2, xa_fev_safe_member/3, xa_fev_clo_p/1, xa_fev_has_clo_p/1, xa_fev_apply_bi_sym/4, xa_fev_apply_bi/4, xa_umac_fw_mgc/3, xa_umac_fw_arg_ok_p/3, xa_umac_fchk_out_l/8, xa_umac_prescan_top/3, xa_umac_nt_desugar_fast/1, xa_umac_cmap_syms/2, xa_umac_syms_in_next/5, xa_air_opt_loop_semit_udivrem/4, xa_air_opt_loop_sivs_of/3, xa_air_opt_loop_idx_siv_list/4, xa_air_opt_loop_down_early_exit_p/4, xa_air_opt_loop_ep_lo/2, xa_air_opt_loop_ep_hi/2, xa_air_opt_loop_siv_collect/2, xa_air_opt_loop_siv_slow_rs/2, xa_air_opt_loop_siv_build/7, xa_air_opt_loop_siv_eps_up/13, xa_air_opt_loop_bce_down/11, xa_air_l_s1_part_guards/4]).
 
 %% Split a raw byte-string chunk in reverse code accumulator `cacc` into 1..6 byte packed fixnum chunks for `i64-vec`.
 % local
@@ -3497,6 +3497,812 @@ xa_umac_syms_in_next(Forms, Cmap, Dups, Csym, Out) ->
                 true -> xa_umac_syms_in_next(al_cdr(Forms), Cmap, Dups, Csym, Out);
                 false -> xa_umac_syms_in_walk(al_cdr(Forms), Cmap, Dups, F, nil, Csym, Out)
             end
+    end.
+
+%% Pure unsigned `(rem quot st)` for `rd / c` (`c > 1`, non-power-of-two) via Granlund-Montgomery `l.umulh`+shifts.
+% -spec xa_air_opt_loop_semit_udivrem(any(), any(), integer(), any()) -> any().
+xa_air_opt_loop_semit_udivrem(St, Rd, C, Fx) ->
+    Lp = xa_air_opt_ceil_log2_pair(C, 2, 1),
+    L = al_car(Lp),
+    PL = al_cdr(Lp),
+    S = al_wrap((L - 1)),
+    PS = al_div(PL, 2),
+    W64 = 18446744073709551616,
+    P64s = (W64 * PS),
+    R2 = (C - al_mod(P64s, C)),
+    Nworst = ((W64 - 1) - al_mod(W64, C)),
+    Q = case ((Nworst * R2) < P64s) of
+        true ->
+            T1 = xa_air_opt_loop_semit(St, "lv_um", "i64", "l.umulh", [Rd, ['imm-i', (al_div(P64s, C) + 1)]], Fx),
+            xa_air_opt_loop_semit(al_cdr(T1), "lv_uq", "i64", "l.shr", [al_car(T1), ['imm-i', S]], Fx);
+        false ->
+            M1 = (al_div((W64 * (PL - C)), C) + 1),
+            T1_1 = xa_air_opt_loop_semit(St, "lv_um", "i64", "l.umulh", [Rd, ['imm-i', M1]], Fx),
+            T2 = xa_air_opt_loop_semit(al_cdr(T1_1), "lv_ud", "i64", "l.sub", [Rd, al_car(T1_1)], Fx),
+            T3 = xa_air_opt_loop_semit(al_cdr(T2), "lv_uh", "i64", "l.shr", [al_car(T2), ['imm-i', 1]], Fx),
+            T4 = xa_air_opt_loop_semit(al_cdr(T3), "lv_ua", "i64", "l.add", [al_car(T1_1), al_car(T3)], Fx),
+            xa_air_opt_loop_semit(al_cdr(T4), "lv_uq", "i64", "l.shr", [al_car(T4), ['imm-i', S]], Fx)
+    end,
+    Qd = xa_air_opt_loop_semit(al_cdr(Q), "lv_qd", "i64", "l.mul", [al_car(Q), ['imm-i', C]], Fx),
+    Rm = xa_air_opt_loop_semit(al_cdr(Qd), "lv_rm", "i64", "l.sub", [Rd, al_car(Qd)], Fx),
+    [al_car(Rm), al_car(Q), al_cdr(Rm)].
+
+%% Collect secondary affine IVs `(j pname pval dj slow-rs)` among non-primary header params of `lp` in strict `O(P)`.
+% local
+% -spec xa_air_opt_loop_sivs_loop(any(), integer(), any(), any(), any(), any(), any()) -> any().
+xa_air_opt_loop_sivs_loop(Hps, J, Pidx, Largs, Lp, Fx, Acc) ->
+    case ((Hps =:= nil orelse Hps =:= []) orelse (Largs =:= nil orelse Largs =:= [])) of
+        true -> lists:reverse(Acc);
+        false ->
+            P = al_car(Hps),
+            Pn = al_nth(0, P),
+            Pty = al_nth(1, P),
+            Pval = (Pty =:= "val"),
+            Ok = case (not (J =:= Pidx)) of
+                true ->
+                    case (Pty =:= "i64") of
+                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                        _ ->
+                            case al_truthy(Pval) of true -> xa_air_opt_licm_tag_p(al_nth(2, P), "fix"); false -> nil end
+                    end;
+                false -> nil
+            end,
+            U = case al_truthy(Ok) of
+                true -> al_car(Largs);
+                false -> nil
+            end,
+            C1 = case al_truthy(Ok) of
+                true -> xa_air_opt_loop_plain_step(U, Pn, Pval, Fx);
+                false -> nil
+            end,
+            C2 = case ((not al_truthy(Ok)) orelse is_number(C1)) of
+                true -> nil;
+                false -> xa_air_opt_loop_down_plain_step(U, Pn, Pval, Fx)
+            end,
+            O1 = case ((not al_truthy(Ok)) orelse (not al_truthy(Pval)) orelse is_number(C1) orelse is_number(C2)) of
+                true -> nil;
+                false -> xa_air_opt_loop_ovf_step(U, Lp, Pn, Fx)
+            end,
+            O2 = case ((not al_truthy(Ok)) orelse
+                (not al_truthy(Pval)) orelse
+                is_number(C1) orelse
+                is_number(C2) orelse
+                (is_list(O1) andalso O1 =/= [])) of
+                true -> nil;
+                false -> xa_air_opt_loop_down_ovf_step(U, Lp, Pn, Fx)
+            end,
+            Dj = case is_number(C1) of
+                true -> C1;
+                false -> case is_number(C2) of
+                    true -> C2;
+                    false -> case (is_list(O1) andalso O1 =/= []) of
+                        true -> al_nth(0, O1);
+                        false -> case (is_list(O2) andalso O2 =/= []) of
+                            true -> al_nth(0, O2);
+                            false -> nil
+                        end
+                    end
+                end
+            end,
+            Rs = case (is_list(O1) andalso O1 =/= []) of
+                true -> al_nth(1, O1);
+                false -> case (is_list(O2) andalso O2 =/= []) of
+                    true -> al_nth(1, O2);
+                    false -> nil
+                end
+            end,
+            xa_air_opt_loop_sivs_loop(
+                al_cdr(Hps),
+                al_wrap((J + 1)),
+                Pidx,
+                al_cdr(Largs),
+                Lp,
+                Fx,
+                case is_number(Dj) of
+                    true -> al_cons([J, Pn, Pval, Dj, Rs], Acc);
+                    false -> Acc
+                end
+            )
+    end.
+
+%% Precompute secondary affine IVs of `lp` once per `(lp, iv)` (`O(P)`).
+xa_air_opt_loop_sivs_of(Lp, Iv, Fx) ->
+    Hps = xa_air_blk_params(al_at(al_at(Fx, 0), al_at(Lp, 0))),
+    xa_air_opt_loop_sivs_loop(Hps, 0, al_at(Iv, 0), al_at(Lp, 6), Lp, Fx, nil).
+
+%% Try matching bounds/FFI index `i` over precomputed secondary IVs `sivs` (returns `(lin base sar)` or nil).
+xa_air_opt_loop_idx_siv_list(I, Lp, Sivs, Fx) ->
+    case (Sivs =:= nil orelse Sivs =:= []) of
+        true -> nil;
+        false -> xa_air_opt_loop_idx_siv_try(I, Lp, Sivs, Fx)
+    end.
+
+%% True when any non-header block of `lp` branches to a non-cold exit block outside `bset` (skip downward BCE on early-exit loops).
+xa_air_opt_loop_down_early_exit_p(Bids, H, Bset, Fx) ->
+    case (Bids =:= nil orelse Bids =:= []) of
+        true -> nil;
+        false -> case (al_car(Bids) =:= H) of
+            true -> xa_air_opt_loop_down_early_exit_p(al_cdr(Bids), H, Bset, Fx);
+            false -> Refs = xa_air_opt_loop_blk_refs(al_at(al_at(Fx, 0), al_car(Bids))),
+            case al_truthy(xa_air_opt_loop_succ_out_p(Refs, Bset, al_at(Fx, 1), al_at(Fx, 0))) of
+                true -> true;
+                false -> xa_air_opt_loop_down_early_exit_p(al_cdr(Bids), H, Bset, Fx)
+            end
+        end
+    end.
+
+%% True when any `blk-ref` in `refs` targets a non-cold block outside `bset`.
+% local
+xa_air_opt_loop_succ_out_p(Refs, Bset, Blkidx, Blocks) ->
+    case (Refs =:= nil orelse Refs =:= []) of
+        true -> nil;
+        false -> case al_truthy(begin
+            Sid = maps:get(al_nth(1, al_car(Refs)), Blkidx, nil),
+            (is_number(Sid) andalso
+                (not maps:is_key(Sid, Bset)) andalso
+                (not al_truthy(xa_air_opt_licm_tag_p(xa_air_blk_attrs(al_at(Blocks, Sid)), "cold"))))
+        end) of
+            true -> true;
+            false -> xa_air_opt_loop_succ_out_p(al_cdr(Refs), Bset, Blkidx, Blocks)
+        end
+    end.
+
+%% Try each candidate secondary IV `(j pn pval dj rs)` in `sivs` via `xa-air-opt-loop-idx-one`.
+% local
+xa_air_opt_loop_idx_siv_try(I, Lp, Sivs, Fx) ->
+    case (Sivs =:= nil orelse Sivs =:= []) of
+        true -> nil;
+        false ->
+            Sv = al_car(Sivs),
+            Miv = al_vec([al_nth(0, Sv), al_nth(1, Sv), al_nth(2, Sv)]),
+            R = xa_air_opt_loop_idx_one(I, Lp, Miv, Fx),
+            case (not (R =:= nil orelse R =:= [])) of
+                true ->
+                    [
+                        al_nth(0, R),
+                        [siv, al_nth(1, Sv), al_nth(1, R), al_nth(0, Sv), al_nth(2, Sv), al_nth(3, Sv), al_nth(4, Sv)],
+                        al_nth(2, R)
+                    ];
+                false -> xa_air_opt_loop_idx_siv_try(I, Lp, al_cdr(Sivs), Fx)
+            end
+    end.
+
+%% Endpoint lo/hi lookup supporting both primary (`'x`/`'u`) and secondary (`('siv pname base-ux ...)`) IV bases.
+xa_air_opt_loop_ep_lo(Base, Ep) ->
+    case (is_list(Base) andalso Base =/= []) of
+        true ->
+            al_at(maps:get(al_nth(1, Base), al_at(Ep, 4), nil), case (al_nth(2, Base) =:= x) of
+    true -> 0;
+    false -> 2
+end);
+        false ->
+            al_at(Ep, case (Base =:= x) of
+    true -> 0;
+    false -> 2
+end)
+    end.
+
+%% Upper endpoint lookup paired with `xa-air-opt-loop-ep-lo`.
+xa_air_opt_loop_ep_hi(Base, Ep) ->
+    case (is_list(Base) andalso Base =/= []) of
+        true ->
+            al_at(maps:get(al_nth(1, Base), al_at(Ep, 4), nil), case (al_nth(2, Base) =:= x) of
+    true -> 1;
+    false -> 3
+end);
+        false ->
+            al_at(Ep, case (Base =:= x) of
+    true -> 1;
+    false -> 3
+end)
+    end.
+
+%% Integer base-2 logarithm of a positive power of two `n`.
+% local
+% -spec xa_air_opt_loop_log2(integer(), integer()) -> integer().
+xa_air_opt_loop_log2(N, Acc) ->
+    case (N =< 1) of
+        true -> Acc;
+        false -> xa_air_opt_loop_log2((N bsr 1), al_wrap((Acc + 1)))
+    end.
+
+%% Collect unique secondary IV specs `('siv pname base-ux j pval dj rs)` referenced by bounds/FFI checks.
+% local
+xa_air_opt_loop_siv_add(Base, Seen, Acc) ->
+    case ((is_list(Base) andalso Base =/= []) andalso (not maps:is_key(al_nth(1, Base), Seen))) of
+        true -> [al_put(Seen, al_nth(1, Base), true) | al_cons(Base, Acc)];
+        false -> al_cons(Seen, Acc)
+    end.
+
+%% Walk bounds checks `cks` collecting referenced secondary IV specs.
+% local
+xa_air_opt_loop_siv_cks(Cks, Seen, Acc) ->
+    case (Cks =:= nil orelse Cks =:= []) of
+        true -> al_cons(Seen, Acc);
+        false ->
+            R = xa_air_opt_loop_siv_add(al_nth(1, al_nth(3, al_car(Cks))), Seen, Acc),
+            xa_air_opt_loop_siv_cks(al_cdr(Cks), al_car(R), al_cdr(R))
+    end.
+
+%% Walk FFI checks `fcks` collecting referenced secondary IV specs.
+% local
+xa_air_opt_loop_siv_fcks(Fcks, Seen, Acc) ->
+    case (Fcks =:= nil orelse Fcks =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            Fc = al_car(Fcks),
+            R = case (al_nth(0, Fc) =:= sum) of
+                true -> xa_air_opt_loop_siv_add(al_nth(1, al_nth(0, al_nth(4, Fc))), Seen, Acc);
+                false -> al_cons(Seen, Acc)
+            end,
+            xa_air_opt_loop_siv_fcks(al_cdr(Fcks), al_car(R), al_cdr(R))
+    end.
+
+%% Collect all unique secondary IVs referenced in `cks` and `fcks`.
+xa_air_opt_loop_siv_collect(Cks, Fcks) ->
+    R = xa_air_opt_loop_siv_cks(Cks, #{}, nil),
+    xa_air_opt_loop_siv_fcks(Fcks, al_car(R), al_cdr(R)).
+
+%% Collect all overflow-slow block ids of secondary IVs referenced in `cks` and `fcks`.
+xa_air_opt_loop_siv_slow_rs(Cks, Fcks) ->
+    xa_air_opt_loop_siv_srs_loop(xa_air_opt_loop_siv_collect(Cks, Fcks), nil).
+
+%% Worker of `xa-air-opt-loop-siv-slow-rs` over collected secondary IV records.
+% local
+xa_air_opt_loop_siv_srs_loop(Sivs, Acc) ->
+    case (Sivs =:= nil orelse Sivs =:= []) of
+        true -> Acc;
+        false ->
+            Rs = al_nth(6, al_car(Sivs)),
+            xa_air_opt_loop_siv_srs_loop(
+                al_cdr(Sivs),
+                case (Rs =:= nil orelse Rs =:= []) of
+                    true -> Acc;
+                    false -> (Rs ++ Acc)
+                end
+            )
+    end.
+
+%% Emit overflow-checked endpoint `[ylo, yhi, ulo, uhi]` for each secondary IV in `sivs` given exact `tm1 = T - 1`.
+xa_air_opt_loop_siv_build(Sivs, Lp, Dk, Tm1, St, Fx, Sm) ->
+    case (Sivs =:= nil orelse Sivs =:= []) of
+        true -> al_cons(Sm, St);
+        false ->
+            Sv = al_car(Sivs),
+            Pn = al_nth(1, Sv),
+            J = al_nth(3, Sv),
+            Pval = al_nth(4, Sv),
+            Dj = al_nth(5, Sv),
+            Rs = al_nth(6, Sv),
+            Y0r = xa_air_opt_loop_b0_lp(Lp, al_vec([J, Pn, Pval]), Dk, al_at(St, 2), Fx),
+            St0 = al_vec([al_at(St, 0), al_at(St, 1), al_cdr(Y0r)]),
+            Y0 = al_car(Y0r),
+            Dl = xa_air_opt_loop_ovf("l.mul.ovf", Tm1, ['imm-i', Dj], St0, Fx),
+            Y1 = xa_air_opt_loop_ovf("l.add.ovf", Y0, al_car(Dl), al_cdr(Dl), Fx),
+            St1 = case (Rs =:= nil orelse Rs =:= []) of
+                true -> al_cdr(Y1);
+                false -> al_cdr(xa_air_opt_loop_ovf("l.add.ovf", al_car(Y1), ['imm-i', Dj], al_cdr(Y1), Fx))
+            end,
+            Ylo = case (Dj > 0) of
+                true -> Y0;
+                false -> al_car(Y1)
+            end,
+            Yhi = case (Dj > 0) of
+                true -> al_car(Y1);
+                false -> Y0
+            end,
+            case al_truthy(Pval) of
+                true ->
+                    Ul = xa_air_opt_loop_semit(St1, "lv_sul", "i64", "l.sar", [Ylo, ['imm-i', 3]], Fx),
+                    Uh = xa_air_opt_loop_semit(al_cdr(Ul), "lv_suh", "i64", "l.sar", [Yhi, ['imm-i', 3]], Fx),
+                    xa_air_opt_loop_siv_build(
+                        al_cdr(Sivs),
+                        Lp,
+                        Dk,
+                        Tm1,
+                        al_cdr(Uh),
+                        Fx,
+                        al_put(Sm, Pn, al_vec([Ylo, Yhi, al_car(Ul), al_car(Uh)]))
+                    );
+                false ->
+                    xa_air_opt_loop_siv_build(
+                        al_cdr(Sivs),
+                        Lp,
+                        Dk,
+                        Tm1,
+                        St1,
+                        Fx,
+                        al_put(Sm, Pn, al_vec([Ylo, Yhi, Ylo, Yhi]))
+                    )
+            end
+    end.
+
+%% Build secondary-IV endpoint map for an upward loop (no-op with zero instructions when no secondary IV is used).
+% -spec xa_air_opt_loop_siv_eps_up(any(), any(), any(), any(), any(), any(), any(), any(), integer(), any(), any(), any(), any()) -> any().
+xa_air_opt_loop_siv_eps_up(Cks, Fcks, Lp, Dk, B0, Xhi, Lm1, Uq, C, P2, Np2, St, Fx) ->
+    Sivs = xa_air_opt_loop_siv_collect(Cks, Fcks),
+    case (Sivs =:= nil orelse Sivs =:= []) of
+        true -> al_cons(#{}, St);
+        false ->
+            Sp = xa_air_opt_loop_ovf("l.sub.ovf", Xhi, B0, St, Fx),
+            Tm1r = case (C =:= 1) of
+                true -> Sp;
+                false -> case (al_truthy(P2) orelse (C =:= 8)) of
+                    true -> xa_air_opt_loop_semit(
+                        al_cdr(Sp),
+                        "lv_tm1",
+                        "i64",
+                        "l.shr",
+                        [al_car(Sp), ['imm-i', xa_air_opt_loop_log2(C, 0)]],
+                        Fx
+                    );
+                    false -> case (al_truthy(Np2) andalso
+                        (not (Uq =:= nil orelse Uq =:= [])) andalso
+                        (not (Lm1 =:= nil orelse Lm1 =:= []))) of
+                        true -> al_cons(Uq, al_cdr(xa_air_opt_loop_ovf("l.sub.ovf", Lm1, B0, al_cdr(Sp), Fx)));
+                        false -> nil
+                    end
+                end
+            end,
+            case (Tm1r =:= nil orelse Tm1r =:= []) of
+                true -> nil;
+                false -> xa_air_opt_loop_siv_build(Sivs, Lp, Dk, al_car(Tm1r), al_cdr(Tm1r), Fx, #{})
+            end
+    end.
+
+%% Downward-counting loop BCE dispatch builder (`c < 0`, continue while `X > L` or `X >= L`, `step = c = -d`).
+% -spec xa_air_opt_loop_bce_down(any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), integer()) -> any().
+xa_air_opt_loop_bce_down(Cks, Fcks, Wf, Lp, Iv, Fx, Dk, B0, MlOp, MlMs, Mt) ->
+    Am = al_at(Dk, 2),
+    Pval = al_at(Iv, 2),
+    D = al_wrap((0 - al_at(Iv, 5))),
+    Incl = al_at(Iv, 13),
+    Lv = xa_air_opt_loop_imm(MlOp),
+    StInit = al_vec([nil, nil, MlMs]),
+    L0 = case (not al_truthy(Incl)) of
+        true -> al_cons(MlOp, StInit);
+        false -> case is_number(Lv) of
+            true -> case (Lv =< -1152921504606846976) of
+                true -> nil;
+                false -> al_cons(['imm-i', al_wrap((Lv - 1))], StInit)
+            end;
+            false -> case al_truthy(xa_air_opt_licm_var_p(MlOp)) of
+                true -> xa_air_opt_loop_semit(StInit, "lv_dl", "i64", "l.sub", [MlOp, ['imm-i', 1]], Fx);
+                false -> nil
+            end
+        end
+    end,
+    case (L0 =:= nil orelse L0 =:= []) of
+        true -> nil;
+        false ->
+            Tc = xa_air_opt_loop_semit(al_cdr(L0), "lv_tc", "i64", "l.sub", [al_car(B0), al_car(L0)], Fx),
+            Sm = xa_air_opt_loop_semit(
+                al_cdr(Tc),
+                "lv_sm",
+                "b1",
+                "l.lt",
+                [al_car(Tc), ['imm-i', al_wrap((Mt * D))]],
+                Fx
+            ),
+            K = xa_list_len(al_at(al_at(al_cdr(Sm), 2), 0)),
+            Lck = case (al_truthy(Incl) andalso (not is_number(Lv))) of
+                true -> xa_air_opt_loop_ovf("l.sub.ovf", MlOp, ['imm-i', 1], al_cdr(Sm), Fx);
+                false -> al_cons(al_car(L0), al_cdr(Sm))
+            end,
+            Lim = al_car(Lck),
+            Limv = xa_air_opt_loop_imm(Lim),
+            S0 = xa_air_opt_loop_good("l.gt", al_car(B0), Lim, al_cdr(Lck), Fx),
+            S1 = case is_number(Limv) of
+                true ->
+                    case (Limv >= al_wrap((-1152921504606846976 + D))) of
+                        true -> S0;
+                        false -> nil
+                    end;
+                false -> al_cdr(xa_air_opt_loop_ovf("l.sub.ovf", Lim, ['imm-i', D], S0, Fx))
+            end,
+            Lp1 = case (S1 =:= nil orelse S1 =:= []) of
+                true -> nil;
+                false -> case al_truthy(Incl) of
+                    true -> al_cons(MlOp, S1);
+                    false -> case (is_number(Limv) andalso (Limv < 1152921504606846975)) of
+                        true -> al_cons(['imm-i', al_wrap((Limv + 1))], S1);
+                        false -> xa_air_opt_loop_ovf("l.add.ovf", Lim, ['imm-i', 1], S1, Fx)
+                    end
+                end
+            end,
+            Sp = case (Lp1 =:= nil orelse Lp1 =:= []) of
+                true -> nil;
+                false -> xa_air_opt_loop_ovf("l.sub.ovf", al_car(B0), al_car(Lp1), al_cdr(Lp1), Fx)
+            end,
+            LimT0 = case is_number(Lv) of
+                true -> (al_mod(Lv, 8) == 0);
+                false -> xa_air_opt_tag0_lim_p(al_at(Iv, 4), al_at(Iv, 12), Fx)
+            end,
+            B0T0 = case (al_car(B0) =:= ['imm-i', 0]) of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    xa_air_opt_tags_has_p(xa_air_opt_licm_facts_of(al_at(Iv, 1), al_at(Fx, 2)), "fix")
+            end,
+            T0S8 = case al_truthy(Pval) of
+                true ->
+                    case (D =:= 8) of
+                        true ->
+                            case (not al_truthy(Incl)) of
+                                true ->
+                                    case al_truthy(B0T0) of true -> LimT0; false -> nil end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end,
+            P2 = ((not al_truthy(T0S8)) andalso (D > 1) andalso ((D band al_wrap((D - 1))) =:= 0)),
+            Xr = case (Sp =:= nil orelse Sp =:= []) of
+                true -> nil;
+                false -> case al_truthy(T0S8) of
+                    true -> Xl = case (is_number(Limv) andalso (Limv =< 1152921504606846967)) of
+                        true -> al_cons(['imm-i', al_wrap((Limv + 8))], al_cdr(Sp));
+                        false -> xa_air_opt_loop_ovf("l.add.ovf", Lim, ['imm-i', 8], al_cdr(Sp), Fx)
+                    end,
+                    Xd = xa_air_opt_loop_ovf("l.sub.ovf", al_car(B0), al_car(Xl), al_cdr(Xl), Fx),
+                    Tq = xa_air_opt_loop_semit(al_cdr(Xd), "lv_tm1", "i64", "l.shr", [al_car(Xd), ['imm-i', 3]], Fx),
+                    [al_car(Xl), al_car(Tq), al_cdr(Tq)];
+                    false -> case (D =:= 1) of
+                        true -> [al_car(Lp1), al_car(Sp), al_cdr(Sp)];
+                        false -> case al_truthy(P2) of
+                            true -> Rm = xa_air_opt_loop_semit(
+                                al_cdr(Sp),
+                                "lv_rm",
+                                "i64",
+                                "l.and",
+                                [al_car(Sp), ['imm-i', al_wrap((D - 1))]],
+                                Fx
+                            ),
+                            Xl_1 = xa_air_opt_loop_ovf("l.add.ovf", al_car(Lp1), al_car(Rm), al_cdr(Rm), Fx),
+                            Xd_1 = xa_air_opt_loop_semit(al_cdr(Xl_1), "lv_xd", "i64", "l.sub", [al_car(Sp), al_car(Rm)], Fx),
+                            Tq_1 = xa_air_opt_loop_semit(
+                                al_cdr(Xd_1),
+                                "lv_tm1",
+                                "i64",
+                                "l.shr",
+                                [al_car(Xd_1), ['imm-i', xa_air_opt_loop_log2(D, 0)]],
+                                Fx
+                            ),
+                            [al_car(Xl_1), al_car(Tq_1), al_cdr(Tq_1)];
+                            false -> Qr = xa_air_opt_loop_semit_udivrem(al_cdr(Sp), al_car(Sp), D, Fx),
+                            Xl_2 = xa_air_opt_loop_ovf("l.add.ovf", al_car(Lp1), al_nth(0, Qr), al_nth(2, Qr), Fx),
+                            [al_car(Xl_2), al_nth(1, Qr), al_cdr(Xl_2)]
+                        end
+                    end
+                end
+            end,
+            Xlo = case (Xr =:= nil orelse Xr =:= []) of
+                true -> nil;
+                false -> al_nth(0, Xr)
+            end,
+            Tm1 = case (Xr =:= nil orelse Xr =:= []) of
+                true -> nil;
+                false -> al_nth(1, Xr)
+            end,
+            Stx = case (Xr =:= nil orelse Xr =:= []) of
+                true -> nil;
+                false -> al_nth(2, Xr)
+            end,
+            Ulo = case (Xr =:= nil orelse Xr =:= []) of
+                true -> nil;
+                false -> case al_truthy(Pval) of
+                    true -> xa_air_opt_loop_semit(Stx, "lv_ul", "i64", "l.sar", [Xlo, ['imm-i', 3]], Fx);
+                    false -> al_cons(Xlo, Stx)
+                end
+            end,
+            Uhi = case (Ulo =:= nil orelse Ulo =:= []) of
+                true -> nil;
+                false -> case al_truthy(Pval) of
+                    true -> xa_air_opt_loop_semit(al_cdr(Ulo), "lv_uh", "i64", "l.sar", [al_car(B0), ['imm-i', 3]], Fx);
+                    false -> al_cons(al_car(B0), al_cdr(Ulo))
+                end
+            end,
+            Sivs = case (Uhi =:= nil orelse Uhi =:= []) of
+                true -> nil;
+                false -> xa_air_opt_loop_siv_collect(Cks, Fcks)
+            end,
+            Sr = case (Uhi =:= nil orelse Uhi =:= []) of
+                true -> nil;
+                false -> case (Sivs =:= nil orelse Sivs =:= []) of
+                    true -> al_cons(#{}, al_cdr(Uhi));
+                    false -> xa_air_opt_loop_siv_build(Sivs, Lp, Dk, Tm1, al_cdr(Uhi), Fx, #{})
+                end
+            end,
+            Ep = case (Sr =:= nil orelse Sr =:= []) of
+                true -> nil;
+                false -> al_vec([Xlo, al_car(B0), al_car(Ulo), al_car(Uhi), al_car(Sr)])
+            end,
+            Gs = case (Ep =:= nil orelse Ep =:= []) of
+                true -> nil;
+                false -> xa_air_opt_loop_groups(Cks, Lp, Fx, Am, al_at(al_cdr(Sr), 2), nil)
+            end,
+            St0 = case (Gs =:= nil orelse Gs =:= []) of
+                true -> nil;
+                false ->
+                    xa_air_opt_loop_gconds(
+                        al_car(Gs),
+                        Ep,
+                        al_vec([al_at(al_cdr(Sr), 0), al_at(al_cdr(Sr), 1), al_cdr(Gs)]),
+                        Fx
+                    )
+            end,
+            St1 = case (St0 =:= nil orelse St0 =:= []) of
+                true -> nil;
+                false -> xa_air_opt_loop_ffi_conds(Fcks, Lp, Iv, Fx, Am, Ep, St0, #{})
+            end,
+            St = case (St1 =:= nil orelse St1 =:= []) of
+                true -> nil;
+                false -> xa_air_opt_loop_nobad(St1, Fx)
+            end,
+            Wc = case (St =:= nil orelse St =:= []) of
+                true -> nil;
+                false -> case (Wf =:= nil orelse Wf =:= []) of
+                    true -> al_cons(al_at(St, 0), al_at(St, 2));
+                    false -> xa_air_opt_loop_wf_conds(Wf, Am, al_at(St, 2), al_at(St, 0), Fx)
+                end
+            end,
+            Ok = case (Wc =:= nil orelse Wc =:= []) of
+                true -> nil;
+                false -> xa_air_opt_loop_all(al_car(Wc), al_cdr(Wc), Fx)
+            end,
+            case (Ok =:= nil orelse Ok =:= []) of
+                true -> nil;
+                false -> al_vec([al_car(Ok), al_car(Sm), K, al_cdr(Ok)])
+            end
+    end.
+
+%% Build `(cons psyms pmap)` from parameter name strings `names` (`O(N)`).
+% local
+xa_air_l_s1_build_pmap(Names, Psyms, Pmap) ->
+    case (Names =:= nil orelse Names =:= []) of
+        true -> al_cons(lists:reverse(Psyms), Pmap);
+        false ->
+            S = al_sym(al_car(Names)),
+            xa_air_l_s1_build_pmap(al_cdr(Names), al_cons(S, Psyms), al_put(Pmap, S, true))
+    end.
+
+%% Push pair elements of `xs` paired with shadow map `sh` onto `stk` (`O(|xs|)`).
+% local
+xa_air_l_s1_push_sh(Xs, Sh, Stk) ->
+    case (not (is_list(Xs) andalso Xs =/= [])) of
+        true -> Stk;
+        false ->
+            xa_air_l_s1_push_sh(
+                al_cdr(Xs),
+                Sh,
+                case al_pairp(al_car(Xs)) of
+                    true -> al_cons(al_cons(al_car(Xs), Sh), Stk);
+                    false -> Stk
+                end
+            )
+    end.
+
+%% Push all pair expressions in `cond` clauses `cls` paired with `sh` onto `stk`.
+% local
+xa_air_l_s1_push_cond(Cls, Sh, Stk) ->
+    case (not (is_list(Cls) andalso Cls =/= [])) of
+        true -> Stk;
+        false ->
+            xa_air_l_s1_push_cond(
+                al_cdr(Cls),
+                Sh,
+                case al_pairp(al_car(Cls)) of
+                    true -> xa_air_l_s1_push_sh(al_car(Cls), Sh, Stk);
+                    false -> Stk
+                end
+            )
+    end.
+
+%% Add any parameter symbols from `pmap` bound by binder list/sym `syms` (`x` or `(x T)`) into `sh`.
+% local
+xa_air_l_s1_add_sh(Syms, Pmap, Sh) ->
+    case (Syms =:= nil orelse Syms =:= []) of
+        true -> Sh;
+        false -> case is_atom(Syms) of
+            true -> case maps:is_key(Syms, Pmap) of
+                true -> al_put(Sh, Syms, true);
+                false -> Sh
+            end;
+            false -> case (not (is_list(Syms) andalso Syms =/= [])) of
+                true -> Sh;
+                false -> V = case al_pairp(al_car(Syms)) of
+                    true -> al_car(al_car(Syms));
+                    false -> al_car(Syms)
+                end,
+                xa_air_l_s1_add_sh(
+                    al_cdr(Syms),
+                    Pmap,
+                    case (is_atom(V) andalso (not (V =:= nil orelse V =:= [])) andalso maps:is_key(V, Pmap)) of
+                        true -> al_put(Sh, V, true);
+                        false -> Sh
+                    end
+                )
+            end
+        end
+    end.
+
+%% Walk `let`/`let*` bindings `bnds`, pushing RHSs with `rsh` and accumulating shadowed params in `bsh`.
+% local
+xa_air_l_s1_push_bnds(Bnds, Pmap, Rsh, Bsh, Seq, Stk) ->
+    case (Bnds =:= nil orelse Bnds =:= []) of
+        true -> al_cons(Stk, Bsh);
+        false -> case (not (is_list(Bnds) andalso Bnds =/= [])) of
+            true -> all;
+            false -> B = al_car(Bnds),
+            Bv = case (is_list(B) andalso B =/= []) of
+                true -> xa_mac_bnd_var(B);
+                false -> nil
+            end,
+            S1 = case ((is_list(B) andalso B =/= []) andalso al_pairp(al_cdr(B))) of
+                true -> xa_air_l_s1_push_sh(al_cdr(B), Rsh, Stk);
+                false -> Stk
+            end,
+            B1 = case (is_atom(Bv) andalso (not (Bv =:= nil orelse Bv =:= [])) andalso maps:is_key(Bv, Pmap)) of
+                true -> al_put(Bsh, Bv, true);
+                false -> Bsh
+            end,
+            xa_air_l_s1_push_bnds(
+                al_cdr(Bnds),
+                Pmap,
+                case al_truthy(Seq) of
+                    true -> B1;
+                    false -> Rsh
+                end,
+                B1,
+                Seq,
+                S1
+            )
+        end
+    end.
+
+%% Check `(fsym args...)` against `psyms` under `sh`, marking varying params in `vmap` and pushing pair args.
+% local
+xa_air_l_s1_call_args(As, Psyms, Sh, Vmap, Stk) ->
+    case ((As =:= nil orelse As =:= []) andalso (Psyms =:= nil orelse Psyms =:= [])) of
+        true -> al_cons(Vmap, Stk);
+        false -> case ((As =:= nil orelse As =:= []) orelse (Psyms =:= nil orelse Psyms =:= [])) of
+            true -> all;
+            false -> A = al_car(As),
+            Ps = al_car(Psyms),
+            Vm1 = case ((A =:= Ps) andalso (not maps:is_key(Ps, Sh))) of
+                true -> Vmap;
+                false -> al_put(Vmap, Ps, true)
+            end,
+            xa_air_l_s1_call_args(
+                al_cdr(As),
+                al_cdr(Psyms),
+                Sh,
+                Vm1,
+                case (is_list(A) andalso A =/= []) of
+                    true -> al_cons(al_cons(A, Sh), Stk);
+                    false -> Stk
+                end
+            )
+        end
+    end.
+
+%% Single-pass AST walk collecting all varying parameter symbols into a map (`'all` on improper/arity-mismatch forms).
+% local
+xa_air_l_s1_var_walk(Stk, Fsym, Psyms, Pmap, Vmap, Seen) ->
+    case (Stk =:= nil orelse Stk =:= []) of
+        true ->
+            case al_truthy(Seen) of
+                true -> Vmap;
+                false -> all
+            end;
+        false ->
+            It = al_car(Stk),
+            E = al_car(It),
+            Sh = al_cdr(It),
+            Rem = al_cdr(Stk),
+            case (not (is_list(E) andalso E =/= [])) of
+                true -> xa_air_l_s1_var_walk(Rem, Fsym, Psyms, Pmap, Vmap, Seen);
+                false -> case (not al_truthy(xa_air_proper_list_p(E))) of
+                    true -> all;
+                    false -> Hd = al_car(E),
+                    As = al_cdr(E),
+                    case (Hd =:= quote) of
+                        true -> xa_air_l_s1_var_walk(Rem, Fsym, Psyms, Pmap, Vmap, Seen);
+                        false -> case (Hd =:= Fsym) of
+                            true -> Cr = xa_air_l_s1_call_args(As, Psyms, Sh, Vmap, Rem),
+                            case (Cr =:= all) of
+                                true -> all;
+                                false -> xa_air_l_s1_var_walk(al_cdr(Cr), Fsym, Psyms, Pmap, al_car(Cr), true)
+                            end;
+                            false -> case ((Hd =:= 'let') orelse (Hd =:= 'let*')) of
+                                true -> case (not (is_list(As) andalso As =/= [])) of
+                                    true -> xa_air_l_s1_var_walk(Rem, Fsym, Psyms, Pmap, Vmap, Seen);
+                                    false ->
+                                        Br = xa_air_l_s1_push_bnds(al_car(As), Pmap, Sh, Sh, (Hd =:= 'let*'), Rem),
+                                        case (Br =:= all) of
+                                            true -> all;
+                                            false ->
+                                                xa_air_l_s1_var_walk(
+                                                    xa_air_l_s1_push_sh(al_cdr(As), al_cdr(Br), al_car(Br)),
+                                                    Fsym,
+                                                    Psyms,
+                                                    Pmap,
+                                                    Vmap,
+                                                    Seen
+                                                )
+                                        end
+                                end;
+                                false -> case (Hd =:= lambda) of
+                                    true -> S1 = case (is_list(As) andalso As =/= []) of
+                                        true -> xa_air_l_s1_push_sh(al_cdr(As), xa_air_l_s1_add_sh(al_car(As), Pmap, Sh), Rem);
+                                        false -> Rem
+                                    end,
+                                    xa_air_l_s1_var_walk(S1, Fsym, Psyms, Pmap, Vmap, Seen);
+                                    false -> case (Hd =:= 'mv-let') of
+                                        true -> Sh1 = case (is_list(As) andalso As =/= []) of
+                                            true -> xa_air_l_s1_add_sh(al_car(As), Pmap, Sh);
+                                            false -> Sh
+                                        end,
+                                        S1_1 = case ((is_list(As) andalso As =/= []) andalso
+                                            al_pairp(al_cdr(As)) andalso
+                                            al_pairp(al_car(al_cdr(As)))) of
+                                            true -> al_cons(al_cons(al_car(al_cdr(As)), Sh), Rem);
+                                            false -> Rem
+                                        end,
+                                        S2 = case ((is_list(As) andalso As =/= []) andalso al_pairp(al_cdr(As))) of
+                                            true -> xa_air_l_s1_push_sh(al_cdr(al_cdr(As)), Sh1, S1_1);
+                                            false -> S1_1
+                                        end,
+                                        xa_air_l_s1_var_walk(S2, Fsym, Psyms, Pmap, Vmap, Seen);
+                                        false -> case (Hd =:= 'cond') of
+                                            true -> xa_air_l_s1_var_walk(xa_air_l_s1_push_cond(As, Sh, Rem), Fsym, Psyms, Pmap, Vmap, Seen);
+                                            false -> xa_air_l_s1_var_walk(xa_air_l_s1_push_sh(E, Sh, Rem), Fsym, Psyms, Pmap, Vmap, Seen)
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+    end.
+
+%% True when any symbol in `vmap` occurs anywhere in the trees of worklist `stk` (`O(|stk|)` via `O(1)` lookup).
+% local
+xa_air_l_s1_mentions_set_p(Stk, Vmap) ->
+    case (Stk =:= nil orelse Stk =:= []) of
+        true -> nil;
+        false -> case (is_atom(al_car(Stk)) andalso (not al_null(al_car(Stk))) andalso maps:is_key(al_car(Stk), Vmap)) of
+            true -> true;
+            false -> case al_pairp(al_car(Stk)) of
+                true -> xa_air_l_s1_mentions_set_p([al_car(al_car(Stk)) | al_cons(al_cdr(al_car(Stk)), al_cdr(Stk))], Vmap);
+                false -> xa_air_l_s1_mentions_set_p(al_cdr(Stk), Vmap)
+            end
+        end
+    end.
+
+%% Partition parameter guards `gs` into `(cons inv-gs var-gs)` in single-pass `O(AST + N + G)`.
+xa_air_l_s1_part_guards(Fname, Names, Gs, Core) ->
+    Pm = xa_air_l_s1_build_pmap(Names, nil, #{}),
+    Vr = xa_air_l_s1_var_walk([al_cons(Core, #{})], al_sym(Fname), al_car(Pm), al_cdr(Pm), #{}, nil),
+    Vmap = case (Vr =:= all) of
+        true -> al_cdr(Pm);
+        false -> Vr
+    end,
+    case (al_len(Vmap) =:= 0) of
+        true -> [Gs];
+        false -> xa_air_l_s1_part_loop(Gs, Vmap, nil, nil)
+    end.
+
+%% Worker of `xa-air-l-s1-part-guards` preserving guard order inside both partitions.
+% local
+xa_air_l_s1_part_loop(Gs, Vmap, Inv, Var) ->
+    case (Gs =:= nil orelse Gs =:= []) of
+        true -> al_cons(lists:reverse(Inv), lists:reverse(Var));
+        false -> case al_truthy(xa_air_l_s1_mentions_set_p([al_car(Gs)], Vmap)) of
+            true -> xa_air_l_s1_part_loop(al_cdr(Gs), Vmap, Inv, al_cons(al_car(Gs), Var));
+            false -> xa_air_l_s1_part_loop(al_cdr(Gs), Vmap, al_cons(al_car(Gs), Inv), Var)
+        end
     end.
 
 %% Alien semantics helpers

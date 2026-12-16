@@ -977,23 +977,10 @@ fun xaAirLRoUpdBase(bn: Any?): Any? {
             bn == "i32-vec-cms3-add") -> {
             return "i32-vec"
         }
-        (bn == "u8-vec-blit-2d" ||
-            bn == "u8-vec-copy" ||
-            bn == "u8-vec-byte-op" ||
-            bn == "u8-vec-lut256" ||
-            bn == "u8-vec-swizzle4" ||
-            bn == "u8-vec-deinterleave" ||
-            bn == "u8-vec-interleave" ||
-            bn == "u8-vec-macc-u8" ||
-            bn == "u8-vec-resample-v16" ||
-            bn == "u8-vec-png-unfilter-row" ||
-            bn == "u8-vec-vp8-lpf" ||
-            bn == "secret-slot-aead-seal-into" ||
-            bn == "secret-slot-aead-open-into" ||
-            bn == "secret-slot-aes128-ecb-into" ||
-            bn == "secret-slot-aes256-ecb-into" ||
-            bn == "secret-slot-quic-1rtt-seal-into" ||
-            bn == "secret-slot-quic-1rtt-open-into") -> {
+        (xaSetHas(
+            bn,
+            " u8-vec-blit-2d u8-vec-copy u8-vec-byte-op u8-vec-lut256 u8-vec-swizzle4 u8-vec-deinterleave u8-vec-interleave u8-vec-macc-u8 u8-vec-resample-v16 u8-vec-png-unfilter-row u8-vec-vp8-lpf secret-slot-aead-seal-into secret-slot-aead-open-into secret-slot-aes128-ecb-into secret-slot-aes256-ecb-into secret-slot-quic-1rtt-seal-into secret-slot-quic-1rtt-open-into "
+        )) != null -> {
             return "u8-vec"
         }
         (bn == "i64-vec-ntt" ||
@@ -1021,21 +1008,10 @@ fun xaAirLUniqUpdIdx(bn: Any?, argc: Any?): Any? {
             return xaAirLRoUpdIdx(bn, argc)
         }
         (argc == 3L &&
-            (bn == "put" ||
-                bn == "vec-set" ||
-                bn == "i64-vec-set" ||
-                bn == "f64-vec-set" ||
-                bn == "f32-vec-set" ||
-                bn == "i32-vec-set" ||
-                bn == "u8-vec-set" ||
-                bn == "u8-vec-set-u16" ||
-                bn == "u8-vec-set-u32" ||
-                bn == "u8-vec-set-u56" ||
-                bn == "u8-vec-copy-str" ||
-                bn == "map-put" ||
-                bn == "ffi-read-f64-vec-into!" ||
-                bn == "ffi-read-bytes-into!" ||
-                bn == "ffi-read-i32-vec-into!")) -> {
+            (xaSetHas(
+                bn,
+                " put vec-set i64-vec-set f64-vec-set f32-vec-set i32-vec-set u8-vec-set u8-vec-set-u16 u8-vec-set-u32 u8-vec-set-u56 u8-vec-copy-str map-put ffi-read-f64-vec-into! ffi-read-bytes-into! ffi-read-i32-vec-into! "
+            )) != null) -> {
             return 0L
         }
         (argc == 4L && bn == "u8-vec-fill") -> {
@@ -3896,7 +3872,12 @@ fun xaAirLS1Plan(fname: Any?, body: Any?, params: Any?, rawPnames: Any?, ptys: A
             !((xaAirLS1MentionsP(listOf(pc.second), stringToSymbol(fname))) != null)) {
             return null
         } else {
-            return Pair(listOf(xaAirLS1Wrap(reverse(gs), listOf("__xa_self_hdr", pc.second))), listOf("self1", gmask, names, ptys, xaAirLS1Col(params, 2L, null), null, null, null))
+            val pt = xaAirLS1PartGuards(fname, names, gs, pc.second)
+            val igs = if (pt.first == null) gs else pt.first
+            val vgs = if (pt.first == null) null else pt.second
+            val imask = if (pt.first == null) gmask else xaAirLS1Mask(names, igs, null)
+            val inner = xaAirLS1Wrap(reverse(vgs), pc.second)
+            return Pair(listOf(xaAirLS1Wrap(reverse(igs), listOf("__xa_self_hdr", inner))), listOf("self1", imask, names, ptys, xaAirLS1Col(params, 2L, null), null, null, null))
         }
     }
 }

@@ -2624,104 +2624,20 @@ export function xaBeX64PpSldLvCtx(ir: unknown, noMvRetP: unknown, lvCtx: unknown
  */
 export function xaBeX64PpSldTrapCallP(tgt: unknown): boolean {
   return (
-    stringp(tgt) &&
-    (
-      al_equal(tgt, "rt_prim_oob") ||
-      (
-        al_equal(tgt, "rt_prim_oob_val") ||
-        (
-          al_equal(tgt, "rt_div_zero") ||
-          (
-            al_equal(tgt, "rt_gc_oom") ||
-            (
-              al_equal(tgt, "rt_sb_stack_err") ||
-              (
-                al_equal(tgt, "rt_sandbox_fuel_err") ||
-                (
-                  al_equal(tgt, "rt_err_pair") ||
-                  (
-                    al_equal(tgt, "rt_err_pair_val") ||
-                    (
-                      al_equal(tgt, "rt_err_not_num") ||
-                      (
-                        al_equal(tgt, "rt_err_not_num_val") ||
-                        (
-                          al_equal(tgt, "rt_err_not_str") ||
-                          (
-                            al_equal(tgt, "rt_err_not_str_val") ||
-                            (
-                              al_equal(tgt, "rt_err_not_vec") ||
-                              (
-                                al_equal(tgt, "rt_err_str_big") ||
-                                (
-                                  al_equal(tgt, "rt_err_str_big_val") ||
-                                  (
-                                    al_equal(tgt, "rt_err_arity") ||
-                                    (
-                                      al_equal(tgt, "rt_err_notfn") ||
-                                      (
-                                        al_equal(tgt, "rt_err_type") ||
-                                        (
-                                          al_equal(tgt, "rt_err_type_val") ||
-                                          (
-                                            al_equal(tgt, "rt_err_match_arity") ||
-                                            (
-                                              al_equal(tgt, "rt_err_match_fail") ||
-                                              (
-                                                al_equal(tgt, "rt_err_i64raw_ovf") ||
-                                                (
-                                                  al_equal(tgt, "rt_err_catch_depth") ||
-                                                  (
-                                                    al_equal(tgt, "rt_err_not_map") ||
-                                                    (
-                                                      al_equal(tgt, "rt_err_not_slice") ||
-                                                      (
-                                                        al_equal(tgt, "rt_err_depth") ||
-                                                        (
-                                                          al_equal(tgt, "rt_err_i32_rng") ||
-                                                          (
-                                                            al_equal(tgt, "rt_err_u8_rng") ||
-                                                            (
-                                                              al_equal(tgt, "rt_err_f32add_len") ||
-                                                              (
-                                                                al_equal(tgt, "rt_err_i32add_len") ||
-                                                                (
-                                                                  al_equal(tgt, "rt_err_nul") ||
-                                                                  (
-                                                                    al_equal(tgt, "rt_err_io") ||
-                                                                    (al_equal(tgt, "rt_err_f64_int") || al_equal(tgt, "rt_err_arena_depth"))
-                                                                  )
-                                                                )
-                                                              )
-                                                            )
-                                                          )
-                                                        )
-                                                      )
-                                                    )
-                                                  )
-                                                )
-                                              )
-                                            )
-                                          )
-                                        )
-                                      )
-                                    )
-                                  )
-                                )
-                              )
-                            )
-                          )
-                        )
-                      )
-                    )
-                  )
-                )
+    stringp(tgt)
+      ? (
+        (al_len(tgt) >= 9n)
+          ? (
+            al_truthy(stringEqAt(tgt, 0n, "rt_"))
+              ? xaSetHas(
+                tgt,
+                " rt_prim_oob rt_prim_oob_val rt_div_zero rt_gc_oom rt_sb_stack_err rt_sandbox_fuel_err rt_err_pair rt_err_pair_val rt_err_not_num rt_err_not_num_val rt_err_not_str rt_err_not_str_val rt_err_not_vec rt_err_str_big rt_err_str_big_val rt_err_arity rt_err_notfn rt_err_type rt_err_type_val rt_err_match_arity rt_err_match_fail rt_err_i64raw_ovf rt_err_catch_depth rt_err_not_map rt_err_not_slice rt_err_depth rt_err_i32_rng rt_err_u8_rng rt_err_f32add_len rt_err_i32add_len rt_err_nul rt_err_io rt_err_f64_int rt_err_arena_depth "
               )
-            )
+              : null
           )
-        )
+          : null
       )
-    )
+      : null
   );
 }
 

@@ -977,22 +977,7 @@ function xaBeWasmFcmpDiet(ins, fx, mc, acc) {
   const vt = (al_truthy(f32p) ? 125n : 124n);
   const o = (al_truthy(f32p) ? -6n : 0n);
   const dn = xaAirVDstName(head(xaAirInstDsts(ins)));
-  if ((al_equal(pred, "eq") ||
-    al_equal(pred, "oeq") ||
-    al_equal(pred, "ne") ||
-    al_equal(pred, "une") ||
-    al_equal(pred, "lt") ||
-    al_equal(pred, "olt") ||
-    al_equal(pred, "gt") ||
-    al_equal(pred, "ogt") ||
-    al_equal(pred, "le") ||
-    al_equal(pred, "ole") ||
-    al_equal(pred, "ge") ||
-    al_equal(pred, "oge") ||
-    al_equal(pred, "ult") ||
-    al_equal(pred, "ule") ||
-    al_equal(pred, "ugt") ||
-    al_equal(pred, "uge"))) {
+  if (al_truthy(xaSetHas(pred, " eq oeq ne une lt olt gt ogt le ole ge oge ult ule ugt uge "))) {
     const r = xaBeWasmOp2(rem, vt, fx, mc, acc);
     const a2 = xaBeWasmStrCase(
       pred,

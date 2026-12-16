@@ -1590,21 +1590,10 @@ xa_xif_params_typed_p(Ps) ->
 %% True for the head of a Wave-T9B/T21 length-indexed packed vector type (`(f64-vec N)` .. `(u8-vec N)`), including
 %% its `!`-unique and `&`-borrowed spellings. The plain `(vec T N)` form is headed by `vec`.
 xa_xif_lenvec_head_p(Hs) ->
-    ((Hs =:= "f64-vec") orelse
-        (Hs =:= "i64-vec") orelse
-        (Hs =:= "f32-vec") orelse
-        (Hs =:= "i32-vec") orelse
-        (Hs =:= "u8-vec") orelse
-        (Hs =:= "!f64-vec") orelse
-        (Hs =:= "!i64-vec") orelse
-        (Hs =:= "!f32-vec") orelse
-        (Hs =:= "!i32-vec") orelse
-        (Hs =:= "!u8-vec") orelse
-        (Hs =:= "&f64-vec") orelse
-        (Hs =:= "&i64-vec") orelse
-        (Hs =:= "&f32-vec") orelse
-        (Hs =:= "&i32-vec") orelse
-        (Hs =:= "&u8-vec")).
+    xa_set_has(
+        Hs,
+        " f64-vec i64-vec f32-vec i32-vec u8-vec !f64-vec !i64-vec !f32-vec !i32-vec !u8-vec &f64-vec &i64-vec &f32-vec &i32-vec &u8-vec "
+    ).
 
 %% True for a fixed literal or compound linear length index inside a type application, never a refinement predicate,
 %% so `-> (f64-vec 16)` and `-> (f64-vec (+ N 1))` survive an XIF1 round trip with their length intact.
@@ -2848,19 +2837,7 @@ xa_xif_raw_has_param_p(Stk, Stypes) ->
                 true -> true;
                 false -> case ((is_list(X) andalso X =/= []) andalso is_atom(al_car(X)) andalso al_pairp(al_cdr(X))) of
                     true -> Hs = string:lowercase(al_str(al_car(X))),
-                    case ((Hs =:= "vec") orelse
-                        (Hs =:= "!vec") orelse
-                        (Hs =:= "list") orelse
-                        (Hs =:= "pvec") orelse
-                        (Hs =:= "map") orelse
-                        (Hs =:= "!map") orelse
-                        (Hs =:= "pair") orelse
-                        (Hs =:= "slice") orelse
-                        (Hs =:= "fn") orelse
-                        (Hs =:= "?") orelse
-                        (Hs =:= "tuple") orelse
-                        (Hs =:= "future") orelse
-                        (Hs =:= "values")) of
+                    case al_truthy(xa_set_has(Hs, " vec !vec list pvec map !map pair slice fn ? tuple future values ")) of
                         true -> true;
                         false -> case al_truthy(xa_xif_lenvec_head_p(Hs)) of
                             true -> true;

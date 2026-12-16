@@ -2353,18 +2353,25 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
 /// Returns true when nm is a registered Wasm32 R4 or R5 media leaf routine name.
 // local
 [[nodiscard]] AlVal xa_be_wasm_media_leaf_known_p(auto nm) {
-  return (al_equal(nm, "rt_r4_byte_op_hw") ||
-    al_equal(nm, "rt_r4_swizzle4_hw") ||
-    al_equal(nm, "rt_r4_deinterleave_hw") ||
-    al_equal(nm, "rt_r4_interleave_hw") ||
-    al_equal(nm, "rt_r4_macc_u8_hw") ||
-    al_equal(nm, "rt_r4_resample_h_hw") ||
-    al_equal(nm, "rt_r4_resample_v16_hw") ||
-    al_equal(nm, "rt_r5_png_unfilter_hw") ||
-    al_equal(nm, "rt_r5_vp8l_xform_hw") ||
-    al_equal(nm, "rt_r5_idct8x8_hw") ||
-    al_equal(nm, "rt_r5_fdct8x8_hw") ||
-    al_equal(nm, "rt_r5_vp8_lpf_hw"));
+  return al_and(
+    al_is_str(nm),
+    [&]() -> AlVal {
+      return al_and(
+        (al_len(nm) >= int64_t{16}),
+        [&]() -> AlVal {
+          return al_and(
+            al_string_eq_at(nm, int64_t{0}, "rt_r"),
+            [&]() -> AlVal {
+              return xa_set_has(
+                nm,
+                " rt_r4_byte_op_hw rt_r4_swizzle4_hw rt_r4_deinterleave_hw rt_r4_interleave_hw rt_r4_macc_u8_hw rt_r4_resample_h_hw rt_r4_resample_v16_hw rt_r5_png_unfilter_hw rt_r5_vp8l_xform_hw rt_r5_idct8x8_hw rt_r5_fdct8x8_hw rt_r5_vp8_lpf_hw "
+              );
+            }
+          );
+        }
+      );
+    }
+  );
 }
 
 /// Dispatch Wasm32 SIMD128 R4/R5 media leaf routines and `rt_media_hw_probe`; fails closed on any unregistered

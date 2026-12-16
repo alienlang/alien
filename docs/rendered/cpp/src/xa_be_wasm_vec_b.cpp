@@ -1670,22 +1670,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   const auto vt = (al_truthy(f32p) ? int64_t{125} : int64_t{124});
   const auto o = (al_truthy(f32p) ? int64_t{-6} : int64_t{0});
   const auto dn = xa_air_v_dst_name(al_head(xa_air_inst_dsts(ins)));
-  if (al_equal(pred, "eq") ||
-    al_equal(pred, "oeq") ||
-    al_equal(pred, "ne") ||
-    al_equal(pred, "une") ||
-    al_equal(pred, "lt") ||
-    al_equal(pred, "olt") ||
-    al_equal(pred, "gt") ||
-    al_equal(pred, "ogt") ||
-    al_equal(pred, "le") ||
-    al_equal(pred, "ole") ||
-    al_equal(pred, "ge") ||
-    al_equal(pred, "oge") ||
-    al_equal(pred, "ult") ||
-    al_equal(pred, "ule") ||
-    al_equal(pred, "ugt") ||
-    al_equal(pred, "uge")) {
+  if (al_truthy(xa_set_has(pred, " eq oeq ne une lt olt gt ogt le ole ge oge ult ule ugt uge "))) {
     const auto r = xa_be_wasm_op2(rem, vt, fx, mc, acc);
     const auto a2 = xa_be_wasm_str_case(
       pred,

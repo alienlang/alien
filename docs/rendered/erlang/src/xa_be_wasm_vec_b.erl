@@ -1060,22 +1060,7 @@ xa_be_wasm_fcmp_diet(Ins, Fx, Mc, Acc) ->
         false -> 0
     end,
     Dn = xa_air_v_dst_name(al_car(xa_air_inst_dsts(Ins))),
-    case ((Pred =:= "eq") orelse
-        (Pred =:= "oeq") orelse
-        (Pred =:= "ne") orelse
-        (Pred =:= "une") orelse
-        (Pred =:= "lt") orelse
-        (Pred =:= "olt") orelse
-        (Pred =:= "gt") orelse
-        (Pred =:= "ogt") orelse
-        (Pred =:= "le") orelse
-        (Pred =:= "ole") orelse
-        (Pred =:= "ge") orelse
-        (Pred =:= "oge") orelse
-        (Pred =:= "ult") orelse
-        (Pred =:= "ule") orelse
-        (Pred =:= "ugt") orelse
-        (Pred =:= "uge")) of
+    case al_truthy(xa_set_has(Pred, " eq oeq ne une lt olt gt ogt le ole ge oge ult ule ugt uge ")) of
         true -> R = xa_be_wasm_op2(Rem, Vt, Fx, Mc, Acc),
         A2 = xa_be_wasm_str_case(
             Pred,

@@ -4678,18 +4678,10 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 /// xa-std-* internals). --jit-aln / xa-jit-call compile only embeds the stdlib when the program mentions one of them,
 /// so an in-process JIT call stays a sub-millisecond operation.
 [[nodiscard]] AlVal xa_pub_std_name_p(auto nm) {
-  return (al_equal(nm, "pvec-empty") ||
-    al_equal(nm, "pvecp") ||
-    al_equal(nm, "pvec-len") ||
-    al_equal(nm, "pvec-ref") ||
-    al_equal(nm, "pvec-set") ||
-    al_equal(nm, "pvec-push") ||
-    al_equal(nm, "map-get-or") ||
-    al_equal(nm, "get-or") ||
-    al_equal(nm, "vec-get-or") ||
-    al_equal(nm, "pvec-get-or") ||
-    al_equal(nm, "list-head-or") ||
-    al_equal(nm, "try-parse-lisp"));
+  return xa_set_has(
+    nm,
+    " pvec-empty pvecp pvec-len pvec-ref pvec-set pvec-push map-get-or get-or vec-get-or pvec-get-or list-head-or try-parse-lisp "
+  );
 }
 
 /// Fast scan testing whether JIT user forms reference public stdlib (`pvec-*`), its private library entry points

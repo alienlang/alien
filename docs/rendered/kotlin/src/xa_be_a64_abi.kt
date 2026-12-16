@@ -45,165 +45,18 @@ fun xaBeA64RtVariadicP(rtName: String): Boolean {
 
 // Whitelist runtime helpers proven not to allocate or trigger GC so call.rt sites need no safepoint.
 fun xaBeA64RtNogcP(rtName: String): Boolean {
-    if (xaWordRtNogcP(rtName) != null || xaAirFfiNogcP(rtName) != null) {
-        return true
-    } else {
-        when (rtName.length) {
-            6L -> {
-                return rtName == "rt_cmp"
-            }
-            7L -> {
-                return (rtName == "rt_b_eq" ||
-                    rtName == "rt_b_lt" ||
-                    rtName == "rt_b_gt" ||
-                    rtName == "rt_b_le" ||
-                    rtName == "rt_b_ge")
-            }
-            8L -> {
-                return (rtName == "rt_b_not" || rtName == "rt_cmp_i" || rtName == "rt_b_len" || rtName == "rt_b_nth")
-            }
-            9L -> {
-                return (rtName == "rt_b_fxor" ||
-                    rtName == "rt_b_null" ||
-                    rtName == "rt_b_vecp" ||
-                    rtName == "rt_b_mapp" ||
-                    rtName == "rt_b_pidp" ||
-                    rtName == "rt_b_f64p")
-            }
-            10L -> {
-                return (rtName == "rt_b_fx_lt" ||
-                    rtName == "rt_b_fx_gt" ||
-                    rtName == "rt_b_fx_le" ||
-                    rtName == "rt_b_fx_ge" ||
-                    rtName == "rt_b_fx_eq" ||
-                    rtName == "rt_b_fxand" ||
-                    rtName == "rt_b_fxxor" ||
-                    rtName == "rt_b_fxshl" ||
-                    rtName == "rt_b_fxshr" ||
-                    rtName == "rt_b_pairp" ||
-                    rtName == "rt_b_equal" ||
-                    rtName == "rt_el_core")
-            }
-            11L -> {
-                return (rtName == "rt_b_fx_add" ||
-                    rtName == "rt_b_fx_sub" ||
-                    rtName == "rt_b_fx_mul" ||
-                    rtName == "rt_b_fx_div" ||
-                    rtName == "rt_b_fx_mod" ||
-                    rtName == "rt_b_slicep" ||
-                    rtName == "rt_b_length" ||
-                    rtName == "rt_b_f64_lt" ||
-                    rtName == "rt_b_f64_gt" ||
-                    rtName == "rt_b_f64_eq" ||
-                    rtName == "rt_rem_slot" ||
-                    rtName == "rt_b_num_eq" ||
-                    rtName == "rt_f64_both")
-            }
-            12L -> {
-                return (rtName == "rt_b_symbolp" ||
-                    rtName == "rt_b_stringp" ||
-                    rtName == "rt_b_numberp" ||
-                    rtName == "rt_b_futurep" ||
-                    rtName == "rt_b_u8_vecp" ||
-                    rtName == "rt_b_vec_len" ||
-                    rtName == "rt_b_map_len" ||
-                    rtName == "rt_slice_chk" ||
-                    rtName == "rt_b_map_has" ||
-                    rtName == "rt_b_map_get" ||
-                    rtName == "rt_f64_unbox" ||
-                    rtName == "rt_crc32c_hw")
-            }
-            13L -> {
-                return (rtName == "rt_b_fx_sub_v" ||
-                    rtName == "rt_b_f64_vecp" ||
-                    rtName == "rt_b_i64_vecp" ||
-                    rtName == "rt_b_f32_vecp" ||
-                    rtName == "rt_b_i32_vecp" ||
-                    rtName == "rt_equal_bool" ||
-                    rtName == "rt_b_slice_eq" ||
-                    rtName == "rt_val_to_i64" ||
-                    rtName == "rt_ryu_ent_mv" ||
-                    rtName == "rt_ryu_format" ||
-                    rtName == "rt_err_u8_rng")
-            }
-            14L -> {
-                return (rtName == "rt_b_functionp" ||
-                    rtName == "rt_b_slice_len" ||
-                    rtName == "rt_b_char_code" ||
-                    rtName == "rt_b_slice_ref" ||
-                    rtName == "rt_arena_enter" ||
-                    rtName == "rt_big_cmp_abs" ||
-                    rtName == "rt_err_i32_rng")
-            }
-            15L -> {
-                return (rtName == "rt_b_u8_vec_len" ||
-                    rtName == "rt_b_u8_vec_ref" ||
-                    rtName == "rt_b_u8_vec_sum" ||
-                    rtName == "rt_str_range_eq" ||
-                    rtName == "rt_b_bytes_byte" ||
-                    rtName == "rt_b_unix_close")
-            }
-            16L -> {
-                return (rtName == "rt_b_f64_vec_len" ||
-                    rtName == "rt_b_i64_vec_len" ||
-                    rtName == "rt_b_f32_vec_len" ||
-                    rtName == "rt_b_i32_vec_len" ||
-                    rtName == "rt_b_string_find" ||
-                    rtName == "rt_b_i32_vec_ref" ||
-                    rtName == "rt_b_u8_vec_find" ||
-                    rtName == "rt_b_map_get_raw" ||
-                    rtName == "rt_b_map_has_raw" ||
-                    rtName == "rt_arena_exit_mv" ||
-                    rtName == "rt_w1d_hash_seed")
-            }
-            17L -> {
-                return (rtName == "rt_b_char_code_at" ||
-                    rtName == "rt_b_string_eq_at" ||
-                    rtName == "rt_b_bytes_u32_at" ||
-                    rtName == "rt_val_to_raw_i64" ||
-                    rtName == "rt_f64_from_i64_u" ||
-                    rtName == "rt_w1d_in_nursery" ||
-                    rtName == "rt_ffi_memcpy_raw")
-            }
-            18L -> {
-                return (rtName == "rt_b_string_length" ||
-                    rtName == "rt_b_bytes_skip_ws" ||
-                    rtName == "rt_arena_unwind_to" ||
-                    rtName == "rt_b_recv_deadline" ||
-                    rtName == "rt_b_f64_vec_sum_u" ||
-                    rtName == "rt_b_f64_vec_dot_u")
-            }
-            19L -> {
-                return (rtName == "rt_b_recv_stash_put" ||
-                    rtName == "rt_b_shm_ring_close" ||
-                    rtName == "rt_w1d_vec_writable" ||
-                    rtName == "rt_b_map_get_id_sub")
-            }
-            20L -> {
-                return (rtName == "rt_map_get_str_range" ||
-                    rtName == "rt_b_map_get_sym_raw" ||
-                    rtName == "rt_b_map_has_sym_raw" ||
-                    rtName == "rt_b_map_get_str_sub" ||
-                    rtName == "rt_b_bytes_find_byte" ||
-                    rtName == "rt_b_recv_stash_take" ||
-                    rtName == "rt_b_shm_ring_attach" ||
-                    rtName == "rt_sha1_blocks_shani")
-            }
-            22L -> {
-                return rtName == "rt_sha256_blocks_shani"
-            }
-            24L -> {
-                return rtName == "rt_arena_unwind_to_depth"
-            }
-            25L -> {
-                return rtName == "rt_b_bytes_find_non_ascii"
-            }
-            28L -> {
-                return rtName == "rt_b_bytes_find_html_special"
-            }
-            else -> {
-                return null
-            }
+    when {
+        rtName.length < 6L -> {
+            return null
+        }
+        (xaWordRtNogcP(rtName) != null || xaAirFfiNogcP(rtName) != null) -> {
+            return true
+        }
+        else -> {
+            return xaSetHas(
+                rtName,
+                " rt_cmp rt_b_eq rt_b_lt rt_b_gt rt_b_le rt_b_ge rt_b_not rt_cmp_i rt_b_len rt_b_nth rt_b_fxor rt_b_null rt_b_vecp rt_b_mapp rt_b_pidp rt_b_f64p rt_b_fx_lt rt_b_fx_gt rt_b_fx_le rt_b_fx_ge rt_b_fx_eq rt_b_fxand rt_b_fxxor rt_b_fxshl rt_b_fxshr rt_b_pairp rt_b_equal rt_el_core rt_b_fx_add rt_b_fx_sub rt_b_fx_mul rt_b_fx_div rt_b_fx_mod rt_b_slicep rt_b_length rt_b_f64_lt rt_b_f64_gt rt_b_f64_eq rt_rem_slot rt_b_num_eq rt_f64_both rt_b_symbolp rt_b_stringp rt_b_numberp rt_b_futurep rt_b_u8_vecp rt_b_vec_len rt_b_map_len rt_slice_chk rt_b_map_has rt_b_map_get rt_f64_unbox rt_crc32c_hw rt_b_fx_sub_v rt_b_f64_vecp rt_b_i64_vecp rt_b_f32_vecp rt_b_i32_vecp rt_equal_bool rt_b_slice_eq rt_val_to_i64 rt_ryu_ent_mv rt_ryu_format rt_err_u8_rng rt_b_functionp rt_b_slice_len rt_b_char_code rt_b_slice_ref rt_arena_enter rt_big_cmp_abs rt_err_i32_rng rt_b_u8_vec_len rt_b_u8_vec_ref rt_b_u8_vec_sum rt_str_range_eq rt_b_bytes_byte rt_b_unix_close rt_b_f64_vec_len rt_b_i64_vec_len rt_b_f32_vec_len rt_b_i32_vec_len rt_b_string_find rt_b_i32_vec_ref rt_b_u8_vec_find rt_b_map_get_raw rt_b_map_has_raw rt_arena_exit_mv rt_w1d_hash_seed rt_b_char_code_at rt_b_string_eq_at rt_b_bytes_u32_at rt_val_to_raw_i64 rt_f64_from_i64_u rt_w1d_in_nursery rt_ffi_memcpy_raw rt_b_string_length rt_b_bytes_skip_ws rt_arena_unwind_to rt_b_recv_deadline rt_b_f64_vec_sum_u rt_b_f64_vec_dot_u rt_b_recv_stash_put rt_b_shm_ring_close rt_w1d_vec_writable rt_b_map_get_id_sub rt_map_get_str_range rt_b_map_get_sym_raw rt_b_map_has_sym_raw rt_b_map_get_str_sub rt_b_bytes_find_byte rt_b_recv_stash_take rt_b_shm_ring_attach rt_sha1_blocks_shani rt_sha256_blocks_shani rt_arena_unwind_to_depth rt_b_bytes_find_non_ascii rt_b_bytes_find_html_special "
+            )
         }
     }
 }

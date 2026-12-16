@@ -4661,50 +4661,15 @@ fun xaAirLIdentData(pfx: Any?, kind: Any?, src: Any?, payload: Any?, st: Any?): 
 // Classify portable non-allocating FFI runtime helpers shared by x86-64, AArch64, and wasm32 call.rt sites so they
 // omit safepoint flags and avoid forcing counted GC frames.
 fun xaAirFfiNogcP(nm: Any?): Any? {
-    return (nm == "rt_ffi_find_json_special" ||
-        nm == "rt_ffi_skip_json_ws" ||
-        nm == "rt_ffi_span_eq" ||
-        nm == "rt_ffi_memeq" ||
-        nm == "rt_ffi_copy_at" ||
-        nm == "rt_ffi_memcpy" ||
-        nm == "rt_ffi_memset" ||
-        nm == "rt_ffi_read_u8" ||
-        nm == "rt_ffi_write_u8" ||
-        nm == "rt_ffi_read_i64_fx" ||
-        nm == "rt_ffi_read_i32" ||
-        nm == "rt_ffi_read_u32" ||
-        nm == "rt_ffi_write_i32" ||
-        nm == "rt_ffi_read_u16" ||
-        nm == "rt_ffi_write_u16" ||
-        nm == "rt_ffi_write_i64" ||
-        nm == "rt_ffi_write_f64" ||
-        nm == "rt_ffi_write_f32" ||
-        nm == "rt_ffi_read_f64_u" ||
-        nm == "rt_ffi_read_f32_u" ||
-        nm == "rt_ffi_write_f64_u" ||
-        nm == "rt_ffi_write_f32_u" ||
-        nm == "rt_ffi_err_int_ovf" ||
-        nm == "rt_ffi_read_u32_be" ||
-        nm == "rt_ffi_write_u32_be" ||
-        nm == "rt_ffi_write_u64_be" ||
-        nm == "rt_ffi_f64_dot_ptr_u" ||
-        nm == "rt_ffi_scan_copy_json_str" ||
-        nm == "rt_ffi_parse_i64_to" ||
-        nm == "rt_ffi_parse_f64_to" ||
-        nm == "rt_ffi_read_leb128_to" ||
-        nm == "rt_ffi_read_zigzag_to" ||
-        nm == "rt_ffi_read_zigzag_array" ||
-        nm == "rt_ffi_write_leb128" ||
-        nm == "rt_ffi_write_zigzag" ||
-        nm == "rt_ffi_write_zigzag_from" ||
-        nm == "rt_ffi_write_zigzag_array" ||
-        nm == "rt_ffi_write_bytes" ||
-        nm == "rt_ffi_write_i64_dec" ||
-        nm == "rt_ffi_crc32" ||
-        nm == "rt_ffi_crc32c" ||
-        nm == "rt_ffi_find_byte" ||
-        nm == "rt_ffi_write_i32_vec" ||
-        xaWordRtZcFfiP(nm) != null)
+    return (stringp(nm) &&
+        nm.size >= 13L &&
+        charCodeAt(nm, 0L) == 114L &&
+        charCodeAt(nm, 3L) == 102L &&
+        ((xaSetHas(
+                nm,
+                " rt_ffi_find_json_special rt_ffi_skip_json_ws rt_ffi_span_eq rt_ffi_memeq rt_ffi_copy_at rt_ffi_memcpy rt_ffi_memset rt_ffi_read_u8 rt_ffi_write_u8 rt_ffi_read_i64_fx rt_ffi_read_i32 rt_ffi_read_u32 rt_ffi_write_i32 rt_ffi_read_u16 rt_ffi_write_u16 rt_ffi_write_i64 rt_ffi_write_f64 rt_ffi_write_f32 rt_ffi_read_f64_u rt_ffi_read_f32_u rt_ffi_write_f64_u rt_ffi_write_f32_u rt_ffi_err_int_ovf rt_ffi_read_u32_be rt_ffi_write_u32_be rt_ffi_write_u64_be rt_ffi_f64_dot_ptr_u rt_ffi_scan_copy_json_str rt_ffi_parse_i64_to rt_ffi_parse_f64_to rt_ffi_read_leb128_to rt_ffi_read_zigzag_to rt_ffi_read_zigzag_array rt_ffi_write_leb128 rt_ffi_write_zigzag rt_ffi_write_zigzag_from rt_ffi_write_zigzag_array rt_ffi_write_bytes rt_ffi_write_i64_dec rt_ffi_crc32 rt_ffi_crc32c rt_ffi_find_byte rt_ffi_write_i32_vec "
+            )) != null ||
+            xaWordRtZcFfiP(nm) != null))
 }
 
 // Returns `(arch nargs ndsts sysreg-dir)` for a known privileged `l.isa` intrinsic kind, or nil when unknown.
