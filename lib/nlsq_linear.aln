@@ -14,14 +14,14 @@
     (if (fx>= i m) acc
       (let ((v (f64-vec-ref r i))) (cost-norm2-1 r (fx+ i 1) m (f64+ acc (f64* (f64* 0.5 v) v))))))
 
-  ;; Single-latch 4-way #505-BCE 0.5*||r||^2 with dominating highest-index read (0 inner bounds checks, bit-exact!).
+  ;; Single-latch 4-way #505-BCE 0.5*||r||^2 using pairwise tree (cuts loop-carried addsd latency 4x, keeps (0.5*v)*v!).
   (def- cost-norm2-loop ((r &f64-vec) (i i64) (end4 i64) (m i64) (acc f64)) -> f64
     (if (fx>= i end4) (cost-norm2-1 r i m acc)
       (let* ((v3 (f64-vec-ref r (fx+ i 3))) (v2 (f64-vec-ref r (fx+ i 2)))
              (v1 (f64-vec-ref r (fx+ i 1))) (v0 (f64-vec-ref r i))
-             (s1 (f64+ acc (f64* (f64* 0.5 v0) v0))) (s2 (f64+ s1 (f64* (f64* 0.5 v1) v1)))
-             (s3 (f64+ s2 (f64* (f64* 0.5 v2) v2))))
-        (cost-norm2-loop r (fx+ i 4) end4 m (f64+ s3 (f64* (f64* 0.5 v3) v3))))))
+             (p0 (f64* (f64* v0 0.5) v0)) (p1 (f64* (f64* v1 0.5) v1))
+             (p2 (f64* (f64* v2 0.5) v2)) (p3 (f64* (f64* v3 0.5) v3)))
+        (cost-norm2-loop r (fx+ i 4) end4 m (f64+ acc (f64+ (f64+ p0 p1) (f64+ p2 p3)))))))
 
   ;; Deterministic half squared residual norm 0.5*||r||^2, identical across x86 SSE2/AVX2, AArch64, and Wasm32 (NaN on OOB m).
   (def cost-half-norm2 ((r &f64-vec) (m i64)) -> f64
@@ -58,7 +58,7 @@
           (f64+ g2 (f64* (f64-vec-ref jac (fx+ o 2)) ri))
           (f64+ g3 (f64* (f64-vec-ref jac (fx+ o 3)) ri)) out))))
 
-  ;; Single-latch 2-row unrolled 4-column BCE-clean gradient J^T*r with dominating highest-index reads.
+  ;; Single-latch 2-row unrolled pairwise 4-column BCE-clean gradient J^T*r (halves loop-carried addsd latency!).
   (def- grad4-loop! ((jac &f64-vec) (r &f64-vec) (i i64) (end2 i64) (m i64) (g0 f64) (g1 f64) (g2 f64) (g3 f64)
                      (out !f64-vec)) -> !f64-vec
     (if (fx>= i end2)
@@ -66,13 +66,12 @@
       (let* ((o (fxshl i 2))
              (r1 (f64-vec-ref r (fx+ i 1))) (r0 (f64-vec-ref r i))
              (b3 (f64-vec-ref jac (fx+ o 7))) (b2 (f64-vec-ref jac (fx+ o 6)))
-             (b1 (f64-vec-ref jac (fx+ o 5))) (b0 (f64-vec-ref jac (fx+ o 4)))
-             (a0 (f64+ g0 (f64* (f64-vec-ref jac o) r0)))
-             (a1 (f64+ g1 (f64* (f64-vec-ref jac (fx+ o 1)) r0)))
-             (a2 (f64+ g2 (f64* (f64-vec-ref jac (fx+ o 2)) r0)))
-             (a3 (f64+ g3 (f64* (f64-vec-ref jac (fx+ o 3)) r0))))
+             (b1 (f64-vec-ref jac (fx+ o 5))) (b0 (f64-vec-ref jac (fx+ o 4))))
         (grad4-loop! jac r (fx+ i 2) end2 m
-          (f64+ a0 (f64* b0 r1)) (f64+ a1 (f64* b1 r1)) (f64+ a2 (f64* b2 r1)) (f64+ a3 (f64* b3 r1)) out))))
+          (f64+ g0 (f64+ (f64* (f64-vec-ref jac o) r0) (f64* b0 r1)))
+          (f64+ g1 (f64+ (f64* (f64-vec-ref jac (fx+ o 1)) r0) (f64* b1 r1)))
+          (f64+ g2 (f64+ (f64* (f64-vec-ref jac (fx+ o 2)) r0) (f64* b2 r1)))
+          (f64+ g3 (f64+ (f64* (f64-vec-ref jac (fx+ o 3)) r0) (f64* b3 r1))) out))))
 
   ;; General-width J^T*r writing into caller-owned out.
   (def- gradient-gen! ((jac &f64-vec) (r &f64-vec) (i i64) (n i64) (m i64) (out !f64-vec)) -> !f64-vec
@@ -115,13 +114,12 @@
           (f64+ g11 (f64* j1 j1)) (f64+ g12 (f64* j1 j2)) (f64+ g13 (f64* j1 j3))
           (f64+ g22 (f64* j2 j2)) (f64+ g23 (f64* j2 j3)) (f64+ g33 (f64* j3 j3)) out))))
 
-  ;; Single-latch 2-row unrolled 10-accumulator 4x4 Gram J^T*J with dominating highest-index read.
+  ;; Single-latch 2-row unrolled 10-accumulator 4x4 Gram J^T*J (14 live XMMs -> zero spills; Loop BCE proves all reads safe!).
   (def- gram4-loop! ((jac &f64-vec) (o i64) (end8 i64) (end i64) (g00 f64) (g01 f64) (g02 f64) (g03 f64)
                      (g11 f64) (g12 f64) (g13 f64) (g22 f64) (g23 f64) (g33 f64) (out !f64-vec)) -> !f64-vec
     (if (fx>= o end8)
       (gram4-tail! jac o end g00 g01 g02 g03 g11 g12 g13 g22 g23 g33 out)
-      (let* ((b3 (f64-vec-ref jac (fx+ o 7)))
-             (a0 (f64-vec-ref jac o)) (a1 (f64-vec-ref jac (fx+ o 1)))
+      (let* ((a0 (f64-vec-ref jac o)) (a1 (f64-vec-ref jac (fx+ o 1)))
              (a2 (f64-vec-ref jac (fx+ o 2))) (a3 (f64-vec-ref jac (fx+ o 3)))
              (h00 (f64+ g00 (f64* a0 a0))) (h01 (f64+ g01 (f64* a0 a1)))
              (h02 (f64+ g02 (f64* a0 a2))) (h03 (f64+ g03 (f64* a0 a3)))
@@ -129,7 +127,7 @@
              (h13 (f64+ g13 (f64* a1 a3))) (h22 (f64+ g22 (f64* a2 a2)))
              (h23 (f64+ g23 (f64* a2 a3))) (h33 (f64+ g33 (f64* a3 a3)))
              (b0 (f64-vec-ref jac (fx+ o 4))) (b1 (f64-vec-ref jac (fx+ o 5)))
-             (b2 (f64-vec-ref jac (fx+ o 6))))
+             (b2 (f64-vec-ref jac (fx+ o 6))) (b3 (f64-vec-ref jac (fx+ o 7))))
         (gram4-loop! jac (fx+ o 8) end8 end
           (f64+ h00 (f64* b0 b0)) (f64+ h01 (f64* b0 b1)) (f64+ h02 (f64* b0 b2)) (f64+ h03 (f64* b0 b3))
           (f64+ h11 (f64* b1 b1)) (f64+ h12 (f64* b1 b2)) (f64+ h13 (f64* b1 b3))
