@@ -667,6 +667,29 @@ private func xaAirRtPalFfiErrorsAndPointers() -> Any? {
         ],
         [
             "routine",
+            "rt_ffi_null_ptr",
+            nil,
+            "->",
+            ["val"],
+            ["attrs", "noguard"],
+            ["ret", ["i64->val", 0]]
+        ],
+        [
+            "routine",
+            "rt_ffi_ptr_null_p",
+            [["pv", "val"]],
+            "->",
+            ["val"],
+            ["attrs", "noguard"],
+            [
+                "$x8",
+                ["w", ["val->i64", "pv"], "tg", ["and", "w", 7]],
+                ["if", ["and", ["!=", "tg", 0], ["!=", "tg", 6]], ["tailcall", "rt_err_not_num_val"]],
+                ["ret", ["if", ["==", "w", 0], ["true"], [nil]]]
+            ]
+        ],
+        [
+            "routine",
             "rt_ffi_ptr_add",
             [["pv", "val"], ["offv", "val"]],
             "val",

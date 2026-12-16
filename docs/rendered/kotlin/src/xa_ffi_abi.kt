@@ -974,33 +974,30 @@ fun xaFfiValidateExternsLoop(exts: Any?, isa: Any?, symPfx: Any?, funs: Any?, tb
 fun xaFfiCliObjValFlagP(a: Any?): Any? {
     return xaSetHas(
         a,
-        " --target --out-obj --gc-size --lib-prefix --emit-header --emit-modulemap --minos --sdk-version --caps --file --aln-manifest --wasm-min-pages --wasm-max-pages --wasm-stack-size --debug-comp-dir --debug-src --debug-rt --debug-rt-root "
+        " --target --out-obj --gc-size --lib-prefix --lib-tc --emit-header --emit-modulemap --minos --sdk-version --caps --file --aln-manifest --mod-cache --mod-cache-comp-fp --wasm-min-pages --wasm-max-pages --wasm-stack-size --debug-comp-dir --debug-src --debug-rt --debug-rt-root --debug-map "
     )
 }
 
-// Scan compiler argv after `--` for `--strict-c-abi`, skipping values of value-taking object flags.
-fun xaFfiCliStrictCAbiAfterDdP(argv: Any?, seenDd: Any?): Any? {
+// Scan delimited post-`--` object-CLI argv for `--strict-c-abi`, skipping values of value-taking object flags.
+fun xaFfiCliStrictCAbiAfterDdP(argv: Any?): Any? {
     if (!pairp(argv)) {
         return null
     } else {
         val a = argv.first
         val rest = argv.second
         when {
-            !(seenDd != null) -> {
-                return xaFfiCliStrictCAbiAfterDdP(rest, a == "--")
-            }
             a == "--strict-c-abi" -> {
                 return true
             }
             xaFfiCliObjValFlagP(a) != null -> {
                 if (pairp(rest)) {
-                    return xaFfiCliStrictCAbiAfterDdP(rest.second, true)
+                    return xaFfiCliStrictCAbiAfterDdP(rest.second)
                 } else {
                     return null
                 }
             }
             else -> {
-                return xaFfiCliStrictCAbiAfterDdP(rest, true)
+                return xaFfiCliStrictCAbiAfterDdP(rest)
             }
         }
     }
@@ -1009,12 +1006,7 @@ fun xaFfiCliStrictCAbiAfterDdP(argv: Any?, seenDd: Any?): Any? {
 // Return true when `--strict-c-abi` was passed after `--` in the compiler process argv (nil under Stage-0 VM).
 // !caps: (!io !try)
 fun xaFfiCliStrictCAbiP(): Any? {
-    val r = xaTry({ sysArgv() })
-    if (r[0] == "ok" && pairp(r[1])) {
-        return xaFfiCliStrictCAbiAfterDdP(r[1].second, null)
-    } else {
-        return null
-    }
+    return xaFfiCliStrictCAbiAfterDdP(xaCliArgvAfterDd())
 }
 
 // Return true when C FFI parameter type `fty` is `i64` (int64_t) targeting a narrow 61-bit Alien `i64`/`fixnum` param.
@@ -3012,10 +3004,10 @@ fun xaFfiCstrRtBailP(nm: Any?): Any? {
                 nm,
                 listOf(
                     "rt_prim_oob", "rt_prim_oob_val", "rt_div_zero", "rt_b_error",
-                    "rt_sb_stack_err", "rt_b_char_code_at", "rt_b_string_length",
-                    "rt_ffi_read_u8", "rt_ffi_sb_cap_val", "rt_add2", "rt_sub2", "rt_mul2",
-                    "rt_div2", "rt_mod2", "rt_b_lt", "rt_b_le", "rt_b_gt", "rt_b_ge",
-                    "rt_b_num_eq"
+                    "rt_b_error_str", "rt_sb_stack_err", "rt_b_char_code_at",
+                    "rt_b_string_length", "rt_ffi_read_u8", "rt_ffi_sb_cap_val", "rt_add2",
+                    "rt_sub2", "rt_mul2", "rt_div2", "rt_mod2", "rt_b_lt", "rt_b_le", "rt_b_gt",
+                    "rt_b_ge", "rt_b_num_eq"
                 )
             )) != null))
 }

@@ -2528,22 +2528,26 @@ def xa_compile_xao7_a64(forms, objid, extforms):
 # Stage-0, where sys-argv is unavailable).
 # !caps: (!io !try)
 def xa_cli_fp_contract():
-    r = xa_try((lambda : sys_argv()))
-    if (al_eq(al_at(r, 0), sym("ok")) and pairp(al_at(r, 1))):
-        return xa_cli_fp_contract_loop(xa_obj_cli_after_dd(tail(al_at(r, 1))), None)
-    else:
-        return None
+    return xa_cli_fp_contract_loop(xa_cli_argv_after_dd(), None)
 
-# Last `--fp-contract=` value among the delimited driver flags `av`, or `v`.
+# Last `--fp-contract=` value among the delimited driver flags `av`, skipping values of value-taking object flags.
 def xa_cli_fp_contract_loop(av, v):
-    if (av is None):
+    if (not pairp(av)):
         return v
-    elif al_equal(head(av), "--fp-contract=fast"):
-        return xa_cli_fp_contract_loop(tail(av), "fast")
-    elif al_equal(head(av), "--fp-contract=off"):
-        return xa_cli_fp_contract_loop(tail(av), "off")
     else:
-        return xa_cli_fp_contract_loop(tail(av), v)
+        a = head(av)
+        rest = tail(av)
+        if al_equal(a, "--fp-contract=fast"):
+            return xa_cli_fp_contract_loop(rest, "fast")
+        elif al_equal(a, "--fp-contract=off"):
+            return xa_cli_fp_contract_loop(rest, "off")
+        elif al_truthy(xa_ffi_cli_obj_val_flag_p(a)):
+            if pairp(rest):
+                return xa_cli_fp_contract_loop(tail(rest), v)
+            else:
+                return v
+        else:
+            return xa_cli_fp_contract_loop(rest, v)
 
 # Cache-key and cmod record component of the float-contraction mode: "" for the default (off), so every existing key
 # and object stays byte-identical, else `fp-contract=fast` (alien-link adds the same text as its `+fp-contract=fast`

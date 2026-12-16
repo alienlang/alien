@@ -133,16 +133,247 @@
                                         (cat "const dv = new DataView(instance.exports.memory.buffer);\n"
                                           (cat "dv.setBigUint64(ptr, 0xFFFFFFFFFFFFFFFFn, true);\n"
                                                "if (instance.exports.r64_only(ptr) !== 1) process.exit(1);\n"))))))))
-                         (_rn (must-run (list node-bin "--experimental-wasm-return_call" js) "run wasm32 u64-only BigInt")))
+                         (_rn (must-run (list node-bin js) "run wasm32 u64-only BigInt")))
                     "ok")
                   (progn (print "[SKIP] node unavailable; skipping live wasm32 u64 BigInt check") "skip"))))
+    nil))
+
+;; Verify first-class `ffi-read-u16`/`ffi-write-u16`/`ffi-read-u64`/`ffi-null-ptr`/`ffi-ptr-null?`
+;; (and native `sys-random-bytes`) builtin closures across x86-64, AArch64, and Wasm32, including
+;; wrong-arity and invalid-type traps plus exact stdout assertions.
+(def- test-first-class-bclo ((tmp str)) -> nil (!io !exec !fs)
+  (let* ((clo-src (cat tmp "/bclo_ffi.aln"))
+         (clo-x64 (cat tmp "/bclo_x64"))
+         (clo-a64 (cat tmp "/bclo_a64"))
+         (clo-w32 (cat tmp "/bclo_w32.wasm"))
+         (clo-wsrc (cat tmp "/bclo_w32.aln"))
+         (_w1 (write-file clo-src
+                (cat "(def hide (x) x)\n"
+                     "(def main () -> i64 (!ffi !fs-ro !dyn !try)\n"
+                     "  (let* ((buf (ffi-alloc-buf 32))\n"
+                     "         (fw ffi-write-u16) (fr16 ffi-read-u16) (fr64 ffi-read-u64)\n"
+                     "         (fnp ffi-null-ptr) (fpn ffi-ptr-null?) (frnd sys-random-bytes)\n"
+                     "         (np0 (funcall fnp)) (np1 (apply fnp nil))\n"
+                     "         (is0 (funcall fpn np0)) (is1 (apply fpn (list np1)))\n"
+                     "         (nb (funcall fpn buf)) (nn (funcall fpn -1))\n"
+                     "         (_ (funcall fw buf 1 32768))\n"
+                     "         (v16 (apply fr16 (list buf 1)))\n"
+                     "         (_ (ffi-write-i64 buf 8 -1))\n"
+                     "         (v64 (funcall fr64 buf 8))\n"
+                     "         (nbig (funcall fpn v64))\n"
+                     "         (rnd (funcall frnd 8))\n"
+                     "         (e-np-ar (xa-try (lambda () (funcall (hide fnp) 1))))\n"
+                     "         (e-pn-a0 (xa-try (lambda () (funcall (hide fpn)))))\n"
+                     "         (e-pn-a2 (xa-try (lambda () (funcall (hide fpn) 0 1))))\n"
+                     "         (e-pn-str (xa-try (lambda () (funcall (hide fpn) \"bad\"))))\n"
+                     "         (e-pn-nil (xa-try (lambda () (funcall (hide fpn) nil))))\n"
+                     "         (e-pn-f64 (xa-try (lambda () (funcall (hide fpn) 0.0))))\n"
+                     "         (e-r16-ar (xa-try (lambda () (funcall (hide fr16) buf))))\n"
+                     "         (e-w16-rng (xa-try (lambda () (funcall (hide fw) buf 0 65536))))\n"
+                     "         (e-r64-nul (xa-try (lambda () (funcall (hide fr64) 0 0))))\n"
+                     "         (_ (ffi-free-buf buf 32))\n"
+                     "         (ok (and (= np0 0) (= np1 0) (eq is0 t) (eq is1 t)\n"
+                     "                  (null nb) (null nn) (null nbig)\n"
+                     "                  (= v16 32768) (= v64 18446744073709551615)\n"
+                     "                  (stringp rnd) (= (string-length rnd) 8)\n"
+                     "                  (eq (vec-ref e-np-ar 0) 'err) (eq (vec-ref e-pn-a0 0) 'err)\n"
+                     "                  (eq (vec-ref e-pn-a2 0) 'err) (eq (vec-ref e-pn-str 0) 'err)\n"
+                     "                  (eq (vec-ref e-pn-nil 0) 'err) (eq (vec-ref e-pn-f64 0) 'err)\n"
+                     "                  (eq (vec-ref e-r16-ar 0) 'err) (eq (vec-ref e-w16-rng 0) 'err)\n"
+                     "                  (eq (vec-ref e-r64-nul 0) 'err))))\n"
+                     "    (if ok 42 (error \"bclo check failed\"))))\n")))
+         (_w2 (write-file clo-wsrc
+                (cat "(def hide (x) x)\n"
+                     "(def clo-rw ((p int)) -> i64 (!ffi !dyn)\n"
+                     "  (let* ((fw ffi-write-u16) (fr16 ffi-read-u16) (fr64 ffi-read-u64)\n"
+                     "         (fnp ffi-null-ptr) (fpn ffi-ptr-null?)\n"
+                     "         (np0 (funcall fnp)) (np1 (apply fnp nil))\n"
+                     "         (is0 (funcall fpn np0)) (is1 (apply fpn (list np1)))\n"
+                     "         (nb (funcall fpn p)) (nn (funcall fpn -1))\n"
+                     "         (_ (funcall fw p 1 32768))\n"
+                     "         (v16 (apply fr16 (list p 1)))\n"
+                     "         (v64 (funcall fr64 p 8))\n"
+                     "         (nbig (funcall fpn v64)))\n"
+                     "    (if (and (= np0 0) (= np1 0) (eq is0 t) (eq is1 t)\n"
+                     "             (null nb) (null nn) (null nbig)\n"
+                     "             (= v16 32768) (= v64 18446744073709551615)) 42 0)))\n"
+                     "(def clo-trap-np-ar () -> i64 !dyn (let ((f (hide ffi-null-ptr))) (funcall f 1) 7))\n"
+                     "(def clo-trap-pn-ar () -> i64 !dyn (let ((f (hide ffi-ptr-null?))) (funcall f) 7))\n"
+                     "(def clo-trap-pn-str () -> i64 !dyn (let ((f (hide ffi-ptr-null?))) (if (funcall f \"bad\") 7 8)))\n"
+                     "(def clo-trap-pn-nil () -> i64 !dyn (let ((f (hide ffi-ptr-null?))) (if (funcall f nil) 7 8)))\n"
+                     "(def clo-trap-pn-f64 () -> i64 !dyn (let ((f (hide ffi-ptr-null?))) (if (funcall f 0.0) 7 8)))\n"
+                     "(export-c \"clo_rw\" clo-rw ((p c-ptr)) -> i32)\n"
+                     "(export-c \"clo_trap_np_ar\" clo-trap-np-ar () -> i32 :on-error -1)\n"
+                     "(export-c \"clo_trap_pn_ar\" clo-trap-pn-ar () -> i32 :on-error -1)\n"
+                     "(export-c \"clo_trap_pn_str\" clo-trap-pn-str () -> i32 :on-error -1)\n"
+                     "(export-c \"clo_trap_pn_nil\" clo-trap-pn-nil () -> i32 :on-error -1)\n"
+                     "(export-c \"clo_trap_pn_f64\" clo-trap-pn-f64 () -> i32 :on-error -1)\n")))
+         (_bx (must-run (list "./build/alien" "-O2" "--caps" "all" "--verify-ir" "--file" clo-src "--out-elf" clo-x64) "bclo x64 build"))
+         (_irv (must-run (list "./build/alien-ir-verify" "--file" clo-src) "bclo standalone alien-ir-verify"))
+         (rx (must-run (list clo-x64 "--call" "main") "bclo x64 run"))
+         (_ax (assert-true (equal rx "42\n") (cat "bclo x64 stdout expected 42, got: " rx)))
+         (_ba (must-run (list "./build/alien" "-O2" "--caps" "all" "--verify-ir" "--target" "aarch64-linux" "--file" clo-src "--out-elf" clo-a64) "bclo a64 build"))
+         (qemu-bin (sh/find-qemu-aarch64))
+         (_ra (if (and (stringp qemu-bin) (> (string-length qemu-bin) 0))
+                (let ((ra (must-run (list qemu-bin clo-a64 "--call" "main") "bclo a64 qemu run")))
+                  (assert-true (equal ra "42\n") (cat "bclo a64 stdout expected 42, got: " ra)))
+                (progn (print "[SKIP] qemu-aarch64 unavailable; skipping live a64 bclo run") nil)))
+         (_bw (must-run (list "./build/alien" "-O2" "--lib" "--caps" "all" "--verify-ir" "--target" "wasm32" "--file" clo-wsrc "--out-obj" clo-w32) "bclo wasm32 build"))
+         (node-bin (resolve-cmd "node"))
+         (_rw (if (> (string-length node-bin) 0)
+                (let* ((js (cat tmp "/run_bclo.mjs"))
+                       (_wj (write-file js
+                              (cat "import fs from 'fs';\n"
+                                   "const bytes = fs.readFileSync(" (format-sexp clo-w32) ");\n"
+                                   "const { instance } = await WebAssembly.instantiate(bytes, {});\n"
+                                   "const ptr = instance.exports.alien_wasm_alloc(16);\n"
+                                   "const dv = new DataView(instance.exports.memory.buffer);\n"
+                                   "dv.setBigUint64(ptr + 8, 0xFFFFFFFFFFFFFFFFn, true);\n"
+                                   "if (instance.exports.clo_rw(ptr) !== 42) process.exit(1);\n"
+                                   "for (const fn of ['clo_trap_np_ar','clo_trap_pn_ar','clo_trap_pn_str','clo_trap_pn_nil','clo_trap_pn_f64']) {\n"
+                                   "  const rc = instance.exports[fn]();\n"
+                                   "  if (rc !== -1) { console.error('missing trap:', fn, 'got:', rc); process.exit(2); }\n"
+                                   "}\n"))))
+                  (must-run (list node-bin js) "bclo wasm32 run"))
+                (progn (print "[SKIP] node unavailable; skipping live wasm32 bclo run") ""))))
+    nil))
+
+;; Verify value-flag isolation (`--mod-cache --strict-c-abi`, `--mod-cache --fp-contract=fast` on both
+;; object CLI and direct ELF CLI fallback) and outer `--out --` delimiter preservation.
+(def- test-cli-valflag-and-dd ((tmp str)) -> nil (!io !exec !fs)
+  (let* ((comp-abs (let ((r (must-run (list "realpath" "./build/alien-compiler") "realpath compiler")))
+                     (substring r 0 (- (string-length r) 1))))
+         (vf-src (cat tmp "/valflag_ns.aln"))
+         (vf-o   (cat tmp "/valflag_ns.o"))
+         (_w1 (write-file vf-src
+                (cat "(def f-ns ((x i64)) -> i64 (if (fx= x 0) (error \"e\") x))\n"
+                     "(export-c \"f_ns\" f-ns ((x i64)) -> i64)\n")))
+         (_bvf (must-run (list comp-abs "--call" "xa-compile-air-obj-cli" "--"
+                               "--lib" "--mod-cache" "--strict-c-abi" "--file" vf-src "--out-obj" vf-o)
+                 "valflag non-strict --mod-cache --strict-c-abi"))
+         (fpc-src (cat tmp "/fpc_probe.aln"))
+         (fpc-def (cat tmp "/fpc_def.o"))
+         (fpc-mc  (cat tmp "/fpc_mc.o"))
+         (fpc-fst (cat tmp "/fpc_fast.o"))
+         (fpc-dd  (cat tmp "/fpc_dd.o"))
+         (dd-wd   (cat tmp "/dd_wd"))
+         (_mkd (must-run (list "mkdir" "-p" dd-wd) "mkdir dd_wd"))
+         (_w2 (write-file fpc-src
+                (cat "(def fma-probe ((a f64) (b f64) (c f64)) -> f64 (f64+ (f64* a b) c))\n"
+                     "(export-c \"fma_probe\" fma-probe ((a f64) (b f64) (c f64)) -> f64)\n")))
+         (_bf1 (must-run (list comp-abs "--call" "xa-compile-air-obj-cli" "--"
+                               "-O2" "--lib" "--file" fpc-src "--out-obj" fpc-def)
+                 "fpc default -O2 --lib"))
+         (_bf2 (must-run (list comp-abs "--call" "xa-compile-air-obj-cli" "--"
+                               "-O2" "--lib" "--mod-cache" "--fp-contract=fast" "--file" fpc-src "--out-obj" fpc-mc)
+                 "fpc valflag --mod-cache --fp-contract=fast"))
+         (_bf3 (must-run (list comp-abs "--call" "xa-compile-air-obj-cli" "--"
+                               "-O2" "--lib" "--fp-contract=fast" "--file" fpc-src "--out-obj" fpc-fst)
+                 "fpc explicit --fp-contract=fast"))
+         (_bf4 (must-run (list "/bin/sh" "-c"
+                               "cd \"$1\" && \"$2\" --call xa-compile-air-obj-cli --out -- -- -O2 --lib --mod-cache --fp-contract=fast --file \"$3\" --out-obj \"$4\""
+                               "_" dd-wd comp-abs fpc-src fpc-dd)
+                 "outer --out -- delimiter preservation"))
+         (_chk-dd (must-run (list "test" "-f" (cat dd-wd "/--")) "outer --out -- output file created"))
+         (elf-src (cat tmp "/fpc_elf.aln"))
+         (elf-mc  (cat tmp "/fpc_elf_mc"))
+         (elf-fst (cat tmp "/fpc_elf_fast"))
+         (_w3 (write-file elf-src
+                (cat "(def fma-val ((a f64) (b f64) (c f64)) -> f64 (f64+ (f64* a b) c))\n"
+                     "(def main () -> i64 !io\n"
+                     "  (let* ((z (f64 (fxand (sys-time-ns) 0)))\n"
+                     "         (a (f64+ (bits->f64 4607182418800017409) z))\n"
+                     "         (b (f64+ (bits->f64 4607182418800017406) z))\n"
+                     "         (r (fma-val a b -1.0)))\n"
+                     "    (if (f64= r 0.0) 0 1)))\n")))
+         (_be1 (must-run (list comp-abs "--call" "xa-compile-air-m4b-elf-o2" "--aln-file-arg" elf-src "--out-elf" elf-mc
+                               "--" "--mod-cache" "--fp-contract=fast")
+                 "fpc elf fallback --mod-cache --fp-contract=fast"))
+         (re1 (must-run (list elf-mc "--call" "main") "run fpc elf fallback"))
+         (_ae1 (assert-true (equal re1 "0\n") (cat "fpc elf fallback expected 0, got: " re1)))
+         (_be2 (must-run (list comp-abs "--call" "xa-compile-air-m4b-elf-o2" "--aln-file-arg" elf-src "--out-elf" elf-fst
+                               "--" "--fp-contract=fast")
+                 "fpc elf explicit --fp-contract=fast"))
+         (re2 (must-run (list elf-fst "--call" "main") "run fpc elf explicit"))
+         (_ae2 (assert-true (equal re2 "1\n") (cat "fpc elf explicit expected 1 (FMA), got: " re2)))
+         (gcc-bin (resolve-cmd "gcc"))
+         (_cvf (if (> (string-length gcc-bin) 0)
+                 (let* ((c-vf (cat tmp "/vf_main.c"))
+                        (b-vf (cat tmp "/vf_main"))
+                        (_w4 (write-file c-vf
+                               (cat "#include <stdint.h>\nextern int64_t f_ns(int64_t);\n"
+                                    "int main(void) { return f_ns(0) == 0 ? 0 : 1; }\n")))
+                        (_lk (must-run (list gcc-bin "-O2" c-vf vf-o "-lpthread" "-lm" "-o" b-vf) "link valflag"))
+                        (_rn (must-run (list b-vf) "run valflag"))
+                        (c-f0 (cat tmp "/fpc_zero.c"))
+                        (c-f1 (cat tmp "/fpc_nz.c"))
+                        (_w5 (write-file c-f0
+                               (cat "#include <stdint.h>\n#include <string.h>\nextern double fma_probe(double,double,double);\n"
+                                    "int main(void) {\n"
+                                    "  double r = fma_probe(1.0 + 0x1p-52, 1.0 - 0x1p-52, -1.0);\n"
+                                    "  uint64_t u = 0; memcpy(&u, &r, 8);\n"
+                                    "  return u == 0ULL ? 0 : 1;\n}\n")))
+                        (_w6 (write-file c-f1
+                               (cat "#include <stdint.h>\n#include <string.h>\nextern double fma_probe(double,double,double);\n"
+                                    "int main(void) {\n"
+                                    "  double r = fma_probe(1.0 + 0x1p-52, 1.0 - 0x1p-52, -1.0);\n"
+                                    "  uint64_t u = 0; memcpy(&u, &r, 8);\n"
+                                    "  return (r == -0x1p-104 && u == 0xb970000000000000ULL) ? 0 : 1;\n}\n")))
+                        (_l1 (must-run (list gcc-bin "-O2" c-f0 fpc-def "-lpthread" "-lm" "-o" (cat tmp "/fpc_def")) "link fpc def"))
+                        (_r1 (must-run (list (cat tmp "/fpc_def")) "run fpc def"))
+                        (_l2 (must-run (list gcc-bin "-O2" c-f0 fpc-mc "-lpthread" "-lm" "-o" (cat tmp "/fpc_mc")) "link fpc mc"))
+                        (_r2 (must-run (list (cat tmp "/fpc_mc")) "run fpc mc"))
+                        (_l3 (must-run (list gcc-bin "-O2" c-f0 fpc-dd "-lpthread" "-lm" "-o" (cat tmp "/fpc_dd")) "link fpc dd"))
+                        (_r3 (must-run (list (cat tmp "/fpc_dd")) "run fpc dd"))
+                        (_l4 (must-run (list gcc-bin "-O2" c-f1 fpc-fst "-lpthread" "-lm" "-o" (cat tmp "/fpc_fst")) "link fpc fast"))
+                        (_r4 (must-run (list (cat tmp "/fpc_fst")) "run fpc fast")))
+                   "ok")
+                 "skip")))
+    nil))
+
+;; Invoke a compiler CLI scanner via `--call` and assert its exact printed return value.
+(def- check-scanner-pin ((argv (list str)) (want str) (label str)) -> nil (!io !exec !fs)
+  (let ((got (must-run (cons "./build/alien-compiler" argv) label)))
+    (assert-true (equal got want) (cat label ": expected " want ", got: " got))))
+
+;; Regression pins for all value-aware post-`--` CLI scanners: LSE, dotprod, `-O2`, ACR mode,
+;; freestanding target routing, and `--mod-cache-comp-fp` value skipping.
+(def- test-cli-scanner-pins () -> nil (!io !exec !fs)
+  (progn
+    (check-scanner-pin (list "--call" "xa-be-a64-cli-lse-p" "--" "--mod-cache" "--a64-lse") "nil\n" "lse skip mod-cache")
+    (check-scanner-pin (list "--call" "xa-be-a64-cli-lse-p" "--" "--mod-cache-comp-fp" "--no-a64-lse") "nil\n" "lse skip mod-cache-comp-fp")
+    (check-scanner-pin (list "--call" "xa-be-a64-cli-lse-p" "--" "--a64-lse") "on\n" "lse explicit on")
+    (check-scanner-pin (list "--call" "xa-be-a64-cli-lse-p" "--" "--a64-lse" "--no-a64-lse") "off\n" "lse explicit off")
+    (check-scanner-pin (list "--call" "xa-be-a64-cli-dotprod-p" "--" "--mod-cache" "--a64-dotprod") "nil\n" "dotprod skip mod-cache")
+    (check-scanner-pin (list "--call" "xa-be-a64-cli-dotprod-p" "--" "--file" "--no-a64-dotprod") "nil\n" "dotprod skip file")
+    (check-scanner-pin (list "--call" "xa-be-a64-cli-dotprod-p" "--" "--a64-dotprod") "on\n" "dotprod explicit on")
+    (check-scanner-pin (list "--call" "xa-be-a64-cli-dotprod-p" "--" "--a64-dotprod" "--no-a64-dotprod") "off\n" "dotprod explicit off")
+    (check-scanner-pin (list "--call" "xa-cli-o2-p" "--" "--mod-cache" "-O2") "nil\n" "o2 skip mod-cache")
+    (check-scanner-pin (list "--call" "xa-cli-o2-p" "--" "--file" "--O2") "nil\n" "o2 skip file")
+    (check-scanner-pin (list "--call" "xa-cli-o2-p" "--" "-O2") "t\n" "o2 explicit -O2")
+    (check-scanner-pin (list "--call" "xa-cli-o2-p" "--" "--O2") "t\n" "o2 explicit --O2")
+    (check-scanner-pin (list "--call" "xa-cli-acr-mode" "--" "--mod-cache" "--acr") "nil\n" "acr skip mod-cache")
+    (check-scanner-pin (list "--call" "xa-cli-acr-mode" "--" "--file" "--acr-coop") "nil\n" "acr skip file")
+    (check-scanner-pin (list "--call" "xa-cli-acr-mode" "--" "--acr") "acr\n" "acr explicit")
+    (check-scanner-pin (list "--call" "xa-cli-acr-mode" "--" "--acr" "--acr-coop") "acr-coop\n" "acr-coop explicit")
+    (check-scanner-pin (list "--call" "xa-fs-argv-freestanding-p" "--args" "((\"--mod-cache\" \"--target\" \"x86-64-none\"))") "nil\n" "freestanding skip mod-cache")
+    (check-scanner-pin (list "--call" "xa-fs-argv-freestanding-p" "--args" "((\"--file\" \"--target\" \"aarch64-none\"))") "nil\n" "freestanding skip file")
+    (check-scanner-pin (list "--call" "xa-fs-argv-freestanding-p" "--args" "((\"--target\" \"x86-64-none\"))") "t\n" "freestanding explicit x64")
+    (check-scanner-pin (list "--call" "xa-fs-argv-freestanding-p" "--args" "((\"--target\" \"x86-64-linux\" \"--target\" \"aarch64-none\"))") "t\n" "freestanding explicit a64")
+    (check-scanner-pin (list "--call" "xa-ffi-cli-strict-c-abi-p" "--" "--mod-cache-comp-fp" "--strict-c-abi") "nil\n" "strict-c-abi skip mod-cache-comp-fp")
+    (check-scanner-pin (list "--call" "xa-cli-fp-contract" "--" "--mod-cache-comp-fp" "--fp-contract=fast") "nil\n" "fp-contract skip mod-cache-comp-fp")
+    (check-scanner-pin (list "--call" "xa-ffi-cli-strict-c-abi-p" "--" "--strict-c-abi") "t\n" "strict-c-abi explicit")
     nil))
 
 (def xa-cli-main () (!io !exec !fs !ffi !try)
   (let* ((_t1 (test-scalar-le-runtime))
          (tmp-raw (must-run (list "mktemp" "-d" "/tmp/alien_ffi_u16_u64_XXXXXX") "mktemp"))
          (tmp (substring tmp-raw 0 (- (string-length tmp-raw) 1)))
-         (res (xa-try (lambda () (test-cross-target-and-strict-abi tmp))))
+         (res (xa-try (lambda ()
+                        (test-cross-target-and-strict-abi tmp)
+                        (test-first-class-bclo tmp)
+                        (test-cli-valflag-and-dd tmp)
+                        (test-cli-scanner-pins))))
          (_rm (must-run (list "rm" "-rf" tmp) "rm tmp")))
     (if (eq (vec-ref res 0) 'err) (error (str (vec-ref res 1))) nil)
     (print "PASS: ffi_u16_u64_strict_on_error_test")

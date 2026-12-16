@@ -1974,18 +1974,18 @@
 ;; `--fp-contract=fast|off` value after the compiler's `--` delimiter, "fast" or "off", or nil when absent (also in
 ;; Stage-0, where sys-argv is unavailable).
 (def xa-cli-fp-contract () (!io !try)
-  (let ((r (xa-try (lambda () (sys-argv)))))
-    (if (and (eq (at r 0) 'ok) (pairp (at r 1)))
-      (xa-cli-fp-contract-loop (xa-obj-cli-after-dd (cdr (at r 1))) nil)
-      nil)))
+  (xa-cli-fp-contract-loop (xa-cli-argv-after-dd) nil))
 
-;; Last `--fp-contract=` value among the delimited driver flags `av`, or `v`.
+;; Last `--fp-contract=` value among the delimited driver flags `av`, skipping values of value-taking object flags.
 (def xa-cli-fp-contract-loop (av v)
-  (cond
-    ((null av) v)
-    ((equal (car av) "--fp-contract=fast") (xa-cli-fp-contract-loop (cdr av) "fast"))
-    ((equal (car av) "--fp-contract=off") (xa-cli-fp-contract-loop (cdr av) "off"))
-    (t (xa-cli-fp-contract-loop (cdr av) v))))
+  (if (not (pairp av))
+    v
+    (let ((a (car av)) (rest (cdr av)))
+      (cond
+        ((equal a "--fp-contract=fast") (xa-cli-fp-contract-loop rest "fast"))
+        ((equal a "--fp-contract=off") (xa-cli-fp-contract-loop rest "off"))
+        ((xa-ffi-cli-obj-val-flag-p a) (if (pairp rest) (xa-cli-fp-contract-loop (cdr rest) v) v))
+        (t (xa-cli-fp-contract-loop rest v))))))
 
 ;; Cache-key and cmod record component of the float-contraction mode: "" for the default (off), so every existing key
 ;; and object stays byte-identical, else `fp-contract=fast` (alien-link adds the same text as its `+fp-contract=fast`

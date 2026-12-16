@@ -2451,7 +2451,7 @@ def xa_obj_wasm_selftest_bytes():
 # CLI entry (`alien-compiler --call xa-obj-wasm-selftest-cli -- <out.wasm>`) writing the encoder self-test module.
 # !caps: (!io !fs)
 def xa_obj_wasm_selftest_cli():
-    av = xa_obj_cli_after_dd(sys_argv())
+    av = xa_cli_sys_argv_after_dd()
     out = (head(av) if pairp(av) else "selftest.wasm")
     xa_obj_write_file(out, xa_obj_wasm_selftest_bytes())
     return 0

@@ -1060,7 +1060,7 @@
     "string-append" "string-downcase" "string-eq-at" "string-find" "string-join" "string-length" "string-ref"
     "string-to-number" "string-to-symbol" "stringp" "sub" "substring" "sym" "symbol-to-string" "symbolp" "sys-argv"
     "sys-exec" "sys-fd-read-bytes" "sys-fd-read-exact-ptr" "sys-fd-read-ptr" "sys-fd-write-bytes" "sys-fd-write-ptr"
-    "sys-getcwd" "sys-lstat" "sys-mkdir" "sys-readdir" "sys-readlink" "sys-rename" "sys-stat" "sys-time-ns"
+    "sys-getcwd" "sys-lstat" "sys-mkdir" "sys-random-bytes" "sys-readdir" "sys-readlink" "sys-rename" "sys-stat" "sys-time-ns"
     "sys-unlink" "sys-wall-seconds" "u8-vec-byte-op" "u8-vec-copy-str" "u8-vec-deinterleave" "u8-vec-find" "u8-vec-from-list" "u8-vec-interleave" "u8-vec-len" "u8-vec-lut256" "u8-vec-macc-u8" "u8-vec-make" "u8-vec-png-unfilter-row" "u8-vec-ref" "u8-vec-resample-h" "u8-vec-resample-v16" "u8-vec-swizzle4" "u8-vec-vp8-lpf"
     "u8-vec-set" "u8-vec-sum" "u8-vecp" "unix-accept" "unix-close" "unix-connect" "unix-listen" "unix-read-line"
     "unix-read-line-bounded" "unix-write" "unix-write-bounded" "uring-batch-pread-u8" "uring-batch-pwrite-sync"

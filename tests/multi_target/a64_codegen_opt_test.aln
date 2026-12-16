@@ -473,7 +473,7 @@
          (bad4 (sys-exec (list "build/alien" "--check-only" "--target" "aarch64-linux" "--a64-lse" "--file" pure-src) ""))
          (bad5 (sys-exec (list "build/alien" "--assemble" "src" "--target" "aarch64-linux" "--a64-lse") ""))
          (lse-val (sys-exec (list "build/alien-compiler" "--call" "xa-be-a64-cli-lse-after-dd-p"
-                                  "--args" "((\"--\" \"--out-obj\" \"--a64-lse\" \"--file\" \"--no-a64-lse\") nil nil)") "")))
+                                  "--args" "((\"--out-obj\" \"--a64-lse\" \"--file\" \"--no-a64-lse\") nil)") "")))
     (ac-check s4 "M3: --check-only/--assemble reject --a64-lse and argv scanner skips value-taking flags"
       (and (not (fx= (nth 0 bad4) 0)) (not (fx= (nth 0 bad5) 0))
            (fx= (nth 0 lse-val) 0) (equal (s/trim (nth 1 lse-val)) "nil"))

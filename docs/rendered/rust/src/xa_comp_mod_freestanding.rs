@@ -23,17 +23,27 @@ fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 /// Return true when `av` names a freestanding target (`--target x86-64-none` / `aarch64-none` or alias).
 pub fn xa_fs_argv_freestanding_p(av: Val) -> Val {
-    if av.is_none() {
+    if (!pairp(av)) {
         None
-    } else if ((head(av) == "--target") && pairp(tail(av))) {
-        let td = xa_tgt_lookup(head(tail(av)));
-        if (pairp(td) && al_truthy(&(xa_tgt_freestanding_p(td)))) {
-            true
-        } else {
-            xa_fs_argv_freestanding_p(tail(tail(av)))
-        }
     } else {
-        xa_fs_argv_freestanding_p(tail(av))
+        let a = head(av);
+        let rest = tail(av);
+        if ((a == "--target") && pairp(rest)) {
+            let td = xa_tgt_lookup(head(rest));
+            if (pairp(td) && al_truthy(&(xa_tgt_freestanding_p(td)))) {
+                true
+            } else {
+                xa_fs_argv_freestanding_p(tail(rest))
+            }
+        } else if al_truthy(&(xa_ffi_cli_obj_val_flag_p(a))) {
+            if pairp(rest) {
+                xa_fs_argv_freestanding_p(tail(rest))
+            } else {
+                None
+            }
+        } else {
+            xa_fs_argv_freestanding_p(rest)
+        }
     }
 }
 

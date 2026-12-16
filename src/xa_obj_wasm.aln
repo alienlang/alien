@@ -1723,7 +1723,7 @@
 
 ;; CLI entry (`alien-compiler --call xa-obj-wasm-selftest-cli -- <out.wasm>`) writing the encoder self-test module.
 (def xa-obj-wasm-selftest-cli () (!io !fs)
-  (let* ((av (xa-obj-cli-after-dd (sys-argv)))
+  (let* ((av (xa-cli-sys-argv-after-dd))
          (out (if (pairp av) (car av) "selftest.wasm")))
     (xa-obj-write-file out (xa-obj-wasm-selftest-bytes))
     0))
