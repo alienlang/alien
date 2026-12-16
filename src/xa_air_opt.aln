@@ -298,11 +298,10 @@
     (let ((k (car k1s)))
       (if (or (not (xa-air-opt-lca-has-p k k2)) (has seen k))
         (xa-air-opt-pmap-inter-delta (cdr k1s) k2 seen m1 m2 acc)
-        (let* ((h1 (xa-sb-get k m1))
-               (h2 (xa-sb-get k m2)))
-          (if (and (not (null h1)) (not (null h2)) (equal (cdr h1) (cdr h2)))
+        (let ((v1 (get m1 k)))
+          (if (equal v1 (get m2 k))
             (xa-air-opt-pmap-inter-delta (cdr k1s) k2 (put seen k t) m1 m2
-              (xa-air-opt-pmap-put acc k (cdr h1)))
+              (xa-air-opt-pmap-put acc k v1))
             (xa-air-opt-pmap-inter-delta (cdr k1s) k2 (put seen k t) m1 m2 acc)))))))
 
 ;; Intersects two scalar maps via unordered `map-fold` over `m1` when LCA fallback triggers.
