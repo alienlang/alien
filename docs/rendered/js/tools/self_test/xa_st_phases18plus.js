@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 138 fns, 0 structs | 68 effectful]
+// [Alien pure view (js) | 139 fns, 0 structs | 68 effectful]
 // effects: sys-exec=29, spawn=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -1630,17 +1630,38 @@ function xatP19CollectNames(txt, pos, lim, acc) {
   }
 }
 
-/** Scan `xa_stdlib_embed.aln` for every public embedded stdlib function name (e.g., `pvec-*`). */
+/** Advance index `i` to the end of an embedded `(defun <name>...)` symbol, stopping at whitespace, parens, or `;`. */
+function xatP19SymEnd(txt, i, n) {
+  if ((i >= n)) {
+    return i;
+  } else {
+    const c = al_at(txt, i);
+    if (((c === 32n) ||
+      (c === 40n) ||
+      (c === 41n) ||
+      (c === 9n) ||
+      (c === 10n) ||
+      (c === 13n) ||
+      (c === 59n))) {
+      return i;
+    } else {
+      return xatP19SymEnd(txt, al_wrap((i + 1n)), n);
+    }
+  }
+}
+
+/** Scan `xa_stdlib_embed.aln` for every public embedded stdlib function name (e.g., `pvec-*`, spaced or minified). */
 function xatP19CollectStd(txt, pos, acc) {
-  const p = stringFind(txt, "`defun ", pos);
+  const p = stringFind(txt, "(defun ", pos);
   if ((p < 0n)) {
     return reverse(acc);
   } else {
     const s = al_wrap((p + 7n));
-    const q = stringFind(txt, " ", s);
+    const q = xatP19SymEnd(txt, s, al_len(txt));
     const nm = al_sub(txt, s, q);
     return xatP19CollectStd(txt, q, (
-      ((stringFind(nm, "\"", 0n) >= 0n) ||
+      ((al_len(nm) === 0n) ||
+        (stringFind(nm, "\"", 0n) >= 0n) ||
         ((al_len(nm) >= 3n) && al_equal(al_sub(nm, 0n, 3n), "xa-")))
         ? acc
         : cons(nm, acc)
@@ -1729,10 +1750,8 @@ function xatP19BuiltinParity(cfg, cliBin, comp, td) {
   const emb = readFile(xatPathJoin(dir, "xa_stdlib_embed.aln"));
   const a = stringFind(anal, "(def xa-builtin-info-a", 0n);
   const z = stringFind(anal, "(def xa-builtin-arity-range", 0n);
-  const names = xatP19DropFfi(append(
-    xatP19CollectNames(anal, a, z, null),
-    append(xatP19CollectTbls(anal, a, z, null), xatP19CollectStd(emb, 0n, null))
-  ), null);
+  const stdNames = xatP19CollectStd(emb, 0n, null);
+  const names = xatP19DropFfi(append(xatP19CollectNames(anal, a, z, null), append(xatP19CollectTbls(anal, a, z, null), stdNames)), null);
   const n = al_len(names);
   const sbnames = xatP19DropJit(names, null);
   const nsb = al_len(sbnames);
@@ -1749,8 +1768,8 @@ function xatP19BuiltinParity(cfg, cliBin, comp, td) {
     append(xatP19BuiltinDefs(sbnames, capsSb, 0n, null), [xatP19BuiltinSum(nsb, capsSb, 0n, null)]),
     "\n"
   );
-  if (((a < 0n) || (z < a) || (n < 150n))) {
-    return ("Phase19 builtin-name scan failed (found " + al_str(n) + " names)");
+  if (((a < 0n) || (z < a) || (n < 150n) || (al_len(stdNames) < 10n))) {
+    return ("Phase19 builtin-name scan failed (found " + al_str(n) + " names, " + al_str(al_len(stdNames)) + " stdlib)");
   } else {
     writeFile(lp, src);
     writeFile(lps, srcs);
