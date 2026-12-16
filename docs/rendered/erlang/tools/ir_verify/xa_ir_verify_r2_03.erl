@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 52 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 56 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xav_nilsm_p/2, xav_nilm_put/3, xav_nilsm_put/3, xav_nilsm_clr_range/3, xav_nilsm_clr_slots/2, xav_nfx_clr_mask/2, xav_nfx_merge/2, xav_nilm_step_pop/5, xav_amir_step_nilm/4, xav_amir_fixed_adr_mask/1, xav_amir_nfx_ptr_p/3, xav_amir_adr_store_range/3, xav_amir_adr_store_range_all/3, xav_amir_vk_partial_mr/11, xav_amir_rmw_rslots/9, xav_amir_vk_lea_borrowed_r12/7, xav_air_mir_pos_nilm/0, xav_air_mir_pos_str_eq/0, xav_air_neg_nilm_cases/0, xav_air_neg_nilm_expected/0, xav_air_neg_str_eq_cases/0, xav_air_neg_str_eq_expected/0]).
+-export([xav_nilsm_p/2, xav_nilm_put/3, xav_nilsm_put/3, xav_nilsm_clr_range/3, xav_nilsm_clr_slots/2, xav_nfx_clr_mask/2, xav_nfx_merge/2, xav_nilm_step_pop/5, xav_amir_step_nilm/4, xav_amir_fixed_adr_mask/1, xav_amir_nfx_ptr_p/3, xav_amir_adr_store_range/3, xav_amir_adr_store_range_all/3, xav_amir_vk_partial_mr/11, xav_amir_rmw_rslots/9, xav_amir_vk_lea_borrowed_r12/7, xav_air_mir_pos_nilm/0, xav_air_mir_pos_str_eq/0, xav_air_neg_nilm_cases/0, xav_air_neg_nilm_expected/0, xav_air_neg_str_eq_cases/0, xav_fx_guard_find_or/6, xav_air_neg_str_eq_expected/0, xav_air_mir_pos_or_spill/0, xav_air_neg_or_spill_cases/0, xav_air_neg_or_spill_expected/0]).
 
 %% Helper for AIR negative MIR cases: wraps insts in (xa-air-mir-dump "neg" nil nil ((fn-lbl meta-ngc 80 t insts)))
 % @macro
@@ -2831,6 +2831,41 @@ xav_air_neg_str_eq_cases() ->
         )
     ].
 
+%% Walk backward in `[s, j]` from a fixnum tag test on `tr` to find a preceding `(25 tr r2)` (`or tr, r2`),
+%% skipping only aligned 8-byte `[rbp+off]` frame-slot stores (`op 3` / `op 142`, recording every overwritten
+%% offset in `killed`) and pure non-store single-GPR ops (`xav-fx-slot-skip-p`, recording every written GPR
+%% bit in `ekm`). Returns `(values or-idx ekm killed)`, with `or-idx = -1` if no sound `or` is reached.
+% -spec xav_fx_guard_find_or(xai_inst_vec(), integer(), integer(), integer(), integer(), xai_int_list()) -> {integer(), integer(), xai_int_list()}.
+xav_fx_guard_find_or(Imap, S, J, Tr, Ekm, Killed) ->
+    case (J < S) of
+        true -> {values, -1, Ekm, Killed};
+        false ->
+            Ins = al_at(Imap, J),
+            Op = al_car(Ins),
+            case ((Op =:= 25) andalso
+                (xav_i1(Ins) =:= Tr) andalso
+                al_truthy(fixnump(xav_i2(Ins))) andalso
+                (xav_i2(Ins) >= 0) andalso
+                (xav_i2(Ins) < 16)) of
+                true -> {values, J, Ekm, Killed};
+                false -> case (((Op =:= 3) orelse (Op =:= 142)) andalso (xav_i1(Ins) =:= 5)) of
+                    true -> Off = xav_i2(Ins),
+                    case (is_number(Off) andalso ((Off band 7) =:= 0) andalso (Off =< -16)) of
+                        true -> xav_fx_guard_find_or(Imap, S, al_wrap((J - 1)), Tr, Ekm, al_cons(Off, Killed));
+                        false -> {values, -1, Ekm, Killed}
+                    end;
+                    false -> case al_truthy(xav_fx_slot_skip_p(Ins, Tr)) of
+                        true -> Wm = xav_gpr_write_superset(Ins),
+                        case ((Wm =:= 65535) orelse (not ((Wm band (xav_bitm(Tr) bor 32)) =:= 0))) of
+                            true -> {values, -1, Ekm, Killed};
+                            false -> xav_fx_guard_find_or(Imap, S, al_wrap((J - 1)), Tr, (Ekm bor Wm), Killed)
+                        end;
+                        false -> {values, -1, Ekm, Killed}
+                    end
+                end
+            end
+    end.
+
 %% Expected rejection reasons for `xav-air-neg-str-eq-cases`.
 % -spec xav_air_neg_str_eq_expected() -> xai_str_pair_list().
 xav_air_neg_str_eq_expected() ->
@@ -2838,6 +2873,233 @@ xav_air_neg_str_eq_expected() ->
         al_cons("air-mir-neg-rt-b-str-eq-raw-arg2", "xfn_streq_neg_1@9: raw/unboxed value passed in rsi to rt_b_str_eq"),
         al_cons("air-mir-neg-rt-b-str-eq-raw-arg1", "xfn_streq_neg_2@9: raw/unboxed value passed in rdi to rt_b_str_eq"),
         al_cons("air-mir-neg-rt-b-str-eq-raw-gc-root", "xfn_streq_neg_3@11: R1 violation: raw/uninit value live in GC-root slot at call rt_b_str_eq")
+    ].
+
+%% Positive MIR fixtures for `xav-fx-guard-find-or`: a fused `(or tr, r2) ... (test|and tr, 7)` fixnum guard with an
+%% intervening aligned `[rbp+off]` spill (exact `run_media_tests.aln` `xfn_433` shape) or pure unrelated GPR op.
+% -spec xav_air_mir_pos_or_spill() -> list().
+xav_air_mir_pos_or_spill() ->
+    [
+        xav_amir_pos(
+            "air-mir-pos-or-spill-slot-and-reg",
+            "xfn_orsp_pos_1",
+            2,
+            true,
+            [0, "xfn_orsp_pos_1"],
+            [18, 5],
+            [1, 5, 4],
+            [20, 2],
+            [18, 3],
+            [20, 7],
+            [12, 4, 64],
+            [4, 11, 7],
+            [28, 7, 7],
+            [5, "e", 10],
+            [1, 11, 7],
+            [0, 10],
+            [3, 5, -40, 11],
+            [25, 11, 2],
+            [3, 5, -48, 11],
+            [13, 11, 7],
+            [5, "ne", 20],
+            [1, 0, 2],
+            [2, 11, 5, -40],
+            [23, 0, 11],
+            [3, 5, -40, 0],
+            [2, 2, 5, -40],
+            [1, 6, 2],
+            [4, 7, 7],
+            [9, "rt_add2"],
+            [0, 20],
+            [2, 3, 5, -16],
+            [1, 4, 5],
+            [19, 5],
+            [21]
+        ),
+        xav_amir_pos(
+            "air-mir-pos-or-spill-and7-reg",
+            "xfn_orsp_pos_2",
+            2,
+            true,
+            [0, "xfn_orsp_pos_2"],
+            [18, 5],
+            [1, 5, 4],
+            [20, 2],
+            [18, 3],
+            [20, 7],
+            [12, 4, 64],
+            [4, 2, 7],
+            [28, 7, 7],
+            [5, "e", 10],
+            [1, 2, 7],
+            [0, 10],
+            [1, 11, 6],
+            [25, 11, 2],
+            [3, 5, -48, 11],
+            [4, 9, 0],
+            [31, 11, 7],
+            [5, "ne", 20],
+            [23, 2, 2],
+            [1, 6, 2],
+            [4, 7, 7],
+            [9, "rt_add2"],
+            [0, 20],
+            [2, 3, 5, -16],
+            [1, 4, 5],
+            [19, 5],
+            [21]
+        ),
+        xav_amir_pos(
+            "air-mir-pos-or-spill-r2-slot",
+            "xfn_orsp_pos_3",
+            2,
+            true,
+            [0, "xfn_orsp_pos_3"],
+            [18, 5],
+            [1, 5, 4],
+            [20, 2],
+            [18, 3],
+            [20, 7],
+            [12, 4, 64],
+            [4, 2, 7],
+            [28, 7, 7],
+            [5, "e", 10],
+            [1, 2, 7],
+            [0, 10],
+            [3, 5, -40, 2],
+            [1, 11, 6],
+            [25, 11, 2],
+            [3, 5, -48, 11],
+            [13, 11, 7],
+            [5, "ne", 20],
+            [2, 0, 5, -40],
+            [23, 0, 0],
+            [1, 6, 0],
+            [4, 7, 7],
+            [9, "rt_add2"],
+            [0, 20],
+            [2, 3, 5, -16],
+            [1, 4, 5],
+            [19, 5],
+            [21]
+        ),
+        xav_amir_pos(
+            "air-mir-pos-or-spill-post-or-copy",
+            "xfn_orsp_pos_4",
+            2,
+            true,
+            [0, "xfn_orsp_pos_4"],
+            [18, 5],
+            [1, 5, 4],
+            [20, 2],
+            [18, 3],
+            [20, 7],
+            [12, 4, 64],
+            [4, 2, 7],
+            [28, 7, 7],
+            [5, "e", 10],
+            [1, 2, 7],
+            [0, 10],
+            [1, 11, 6],
+            [25, 11, 2],
+            [1, 9, 11],
+            [13, 11, 7],
+            [5, "ne", 20],
+            [1, 0, 9],
+            [23, 0, 9],
+            [1, 6, 0],
+            [4, 7, 7],
+            [9, "rt_add2"],
+            [0, 20],
+            [2, 3, 5, -16],
+            [1, 4, 5],
+            [19, 5],
+            [21]
+        )
+    ].
+
+%% Hostile negative MIR fixtures pinning every soundness guard in `xav-fx-guard-find-or`.
+% -spec xav_air_neg_or_spill_cases() -> list().
+xav_air_neg_or_spill_cases() ->
+    [
+        xav_amir_neg(
+            "air-mir-neg-or-spill-clobber-slot-op3",
+            "xfn_orsp_neg_1",
+            2,
+            true,
+            [[0, "xfn_orsp_neg_1"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [4, 6, 7], [4, 11, 7], [28, 7, 7], [5, "e", 10], [1, 11, 7], [0, 10], [3, 5, -40, 11], [25, 11, 2], [3, 5, -40, 6], [13, 11, 7], [5, "ne", 20], [1, 0, 2], [2, 11, 5, -40], [23, 0, 11], [1, 6, 0], [4, 7, 7], [9, "rt_add2"], [0, 20], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-or-spill-clobber-slot-op142",
+            "xfn_orsp_neg_2",
+            2,
+            true,
+            [[0, "xfn_orsp_neg_2"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [4, 11, 7], [28, 7, 7], [5, "e", 10], [1, 11, 7], [0, 10], [3, 5, -40, 11], [25, 11, 2], [142, 5, -40, 7], [13, 11, 7], [5, "ne", 20], [1, 0, 2], [2, 11, 5, -40], [23, 0, 11], [1, 6, 0], [4, 7, 7], [9, "rt_add2"], [0, 20], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-or-spill-clobber-r2",
+            "xfn_orsp_neg_3",
+            2,
+            true,
+            [[0, "xfn_orsp_neg_3"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [1, 11, 7], [25, 11, 2], [4, 2, 7], [13, 11, 7], [5, "ne", 20], [23, 2, 2], [1, 6, 2], [4, 7, 7], [9, "rt_add2"], [0, 20], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-or-spill-clobber-copy",
+            "xfn_orsp_neg_4",
+            2,
+            true,
+            [[0, "xfn_orsp_neg_4"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [1, 10, 2], [1, 11, 7], [25, 11, 2], [4, 10, 7], [13, 11, 7], [5, "ne", 20], [23, 10, 10], [1, 6, 10], [4, 7, 7], [9, "rt_add2"], [0, 20], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-or-spill-clobber-tr",
+            "xfn_orsp_neg_5",
+            2,
+            true,
+            [[0, "xfn_orsp_neg_5"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [4, 2, 7], [1, 11, 7], [25, 11, 2], [4, 11, 0], [13, 11, 7], [5, "ne", 20], [23, 2, 2], [1, 6, 2], [4, 7, 7], [9, "rt_add2"], [0, 20], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-or-spill-rsp-alias-store",
+            "xfn_orsp_neg_6",
+            2,
+            true,
+            [[0, "xfn_orsp_neg_6"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [4, 6, 7], [4, 11, 7], [28, 7, 7], [5, "e", 10], [1, 11, 7], [0, 10], [3, 5, -40, 11], [25, 11, 2], [3, 4, 48, 6], [13, 11, 7], [5, "ne", 20], [1, 0, 2], [2, 11, 5, -40], [23, 0, 11], [1, 6, 0], [4, 7, 7], [9, "rt_add2"], [0, 20], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-or-spill-partial-store",
+            "xfn_orsp_neg_7",
+            2,
+            true,
+            [[0, "xfn_orsp_neg_7"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [4, 6, 7], [4, 11, 7], [28, 7, 7], [5, "e", 10], [1, 11, 7], [0, 10], [3, 5, -40, 11], [25, 11, 2], [39, 5, -40, 6], [13, 11, 7], [5, "ne", 20], [1, 0, 2], [2, 11, 5, -40], [23, 0, 11], [1, 6, 0], [4, 7, 7], [9, "rt_add2"], [0, 20], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-or-spill-clobber-r2-slot",
+            "xfn_orsp_neg_8",
+            2,
+            true,
+            [[0, "xfn_orsp_neg_8"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [4, 2, 7], [28, 7, 7], [5, "e", 10], [1, 2, 7], [0, 10], [3, 5, -40, 2], [1, 11, 6], [25, 11, 2], [142, 5, -40, 7], [13, 11, 7], [5, "ne", 20], [2, 0, 5, -40], [23, 0, 0], [1, 6, 0], [4, 7, 7], [9, "rt_add2"], [0, 20], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-or-spill-or-other-dst",
+            "xfn_orsp_neg_9",
+            2,
+            true,
+            [[0, "xfn_orsp_neg_9"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [4, 2, 7], [28, 7, 7], [5, "e", 10], [1, 2, 7], [0, 10], [1, 11, 6], [25, 9, 2], [13, 11, 7], [5, "ne", 20], [23, 2, 2], [1, 6, 2], [4, 7, 7], [9, "rt_add2"], [0, 20], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]]
+        )
+    ].
+
+%% Expected rejection reasons for `xav-air-neg-or-spill-cases`.
+% -spec xav_air_neg_or_spill_expected() -> xai_str_pair_list().
+xav_air_neg_or_spill_expected() ->
+    [
+        al_cons("air-mir-neg-or-spill-clobber-slot-op3", "xfn_orsp_neg_1@23: raw/unboxed value passed in rsi to rt_add2"),
+        al_cons("air-mir-neg-or-spill-clobber-slot-op142", "xfn_orsp_neg_2@22: raw/unboxed value passed in rsi to rt_add2"),
+        al_cons("air-mir-neg-or-spill-clobber-r2", "xfn_orsp_neg_3@15: raw/unboxed value passed in rsi to rt_add2"),
+        al_cons("air-mir-neg-or-spill-clobber-copy", "xfn_orsp_neg_4@16: raw/unboxed value passed in rsi to rt_add2"),
+        al_cons("air-mir-neg-or-spill-clobber-tr", "xfn_orsp_neg_5@16: raw/unboxed value passed in rsi to rt_add2"),
+        al_cons("air-mir-neg-or-spill-rsp-alias-store", "xfn_orsp_neg_6@23: raw/unboxed value passed in rsi to rt_add2"),
+        al_cons("air-mir-neg-or-spill-partial-store", "xfn_orsp_neg_7@23: raw/unboxed value passed in rsi to rt_add2"),
+        al_cons("air-mir-neg-or-spill-clobber-r2-slot", "xfn_orsp_neg_8@22: raw/unboxed value passed in rsi to rt_add2"),
+        al_cons("air-mir-neg-or-spill-or-other-dst", "xfn_orsp_neg_9@19: raw/unboxed value passed in rsi to rt_add2")
     ].
 
 %% Alien semantics helpers
