@@ -911,12 +911,12 @@ function xaAirOptRebuildU(blocks: readonly unknown[], b: bigint, nb: bigint, ful
     return xaAirOptRebuildU(blocks, b, nb, fullP, blkAcc, tail(bparams), curB, insts, i, ni, null, null, null, mapPut(valtbl, head(p), [vid, head(tail(p)), nth(2n, p), curB, -1n, "param"]), cons(head(p), valordRev), al_wrap((vid + 1n)), blkidx);
   } else if ((i < ni)) {
     const ins = al_vec_ref(insts, i);
-    const ds = xaAirInstDsts(ins);
+    const ds = (vecp(ins) ? al_vec_ref(ins, 1n) : nth(1n, ins));
     if ((ds === null)) {
       return xaAirOptRebuildU(blocks, b, nb, fullP, blkAcc, null, curB, insts, al_wrap((i + 1n)), ni, null, null, null, valtbl, valordRev, vid, blkidx);
     } else {
-      const op = xaAirInstOp(ins);
-      const facts = xaAirInstFacts(ins);
+      const op = (vecp(ins) ? al_vec_ref(ins, 2n) : nth(2n, ins));
+      const facts = (vecp(ins) ? al_vec_ref(ins, 4n) : nth(4n, ins));
       const d0 = head(ds);
       if ((tail(ds) === null)) {
         return xaAirOptRebuildU(blocks, b, nb, fullP, blkAcc, null, curB, insts, al_wrap((i + 1n)), ni, null, null, null, mapPut(valtbl, head(d0), [vid, head(tail(d0)), facts, curB, i, op]), cons(head(d0), valordRev), al_wrap((vid + 1n)), blkidx);
@@ -932,17 +932,25 @@ function xaAirOptRebuildU(blocks: readonly unknown[], b: bigint, nb: bigint, ful
     }
   } else {
     const blk0 = al_vec_ref(blocks, b);
-    const bid = xaAirBlkId(blk0);
+    const bv = vecp(blk0);
+    const bid = (al_truthy(bv) ? al_vec_ref(blk0, 1n) : nth(1n, blk0));
     if (((!al_truthy(fullP)) && (!(al_equal(bid, b))))) {
       return null;
     } else {
-      const bname = xaAirBlkName(blk0);
-      const bps = xaAirBlkParams(blk0);
-      const is = xaAirBlkInsts(blk0);
+      const bname = (al_truthy(bv) ? al_vec_ref(blk0, 2n) : nth(2n, blk0));
+      const bps = (al_truthy(bv) ? al_vec_ref(blk0, 3n) : nth(3n, blk0));
+      const is = (al_truthy(bv) ? al_vec_ref(blk0, 4n) : nth(4n, blk0));
       const nblk = (
         ((!al_truthy(fullP)) || (bid === b))
           ? blk0
-          : xaAirMkBlk(b, bname, bps, is, xaAirBlkTerm(blk0), xaAirBlkAttrs(blk0))
+          : xaAirMkBlk(
+            b,
+            bname,
+            bps,
+            is,
+            (al_truthy(bv) ? al_vec_ref(blk0, 5n) : nth(5n, blk0)),
+            (al_truthy(bv) ? al_vec_ref(blk0, 6n) : nth(6n, blk0))
+          )
       );
       return xaAirOptRebuildU(blocks, al_wrap((b + 1n)), nb, fullP, (al_truthy(fullP) ? cons(nblk, blkAcc) : null), bps, b, is, 0n, al_len(is), null, null, null, valtbl, valordRev, vid, (al_truthy(fullP) ? mapPut(blkidx, bname, b) : blkidx));
     }

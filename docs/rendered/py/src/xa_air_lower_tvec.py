@@ -56,6 +56,7 @@ def xa_air_h2l_tvec_kind_str(ek):
         return None
 
 # Packed vector runtime subtag for element kind tag ('f64 'f32 'i64 'i32 'u8).
+# local
 def xa_air_h2l_tvec_subtag(ek):
     if al_eq(ek, sym("f64")):
         return 56
@@ -71,6 +72,7 @@ def xa_air_h2l_tvec_subtag(ek):
         return 0
 
 # Packed vector element byte stride for element kind tag ('f64 'f32 'i64 'i32 'u8).
+# local
 def xa_air_h2l_tvec_scale(ek):
     if (al_eq(ek, sym("f64")) or al_eq(ek, sym("i64"))):
         return 8
@@ -80,6 +82,7 @@ def xa_air_h2l_tvec_scale(ek):
         return 1
 
 # Packed vector raw AIR element type string for element kind tag ('f64 'f32 'i64 'i32 'u8).
+# local
 def xa_air_h2l_tvec_ety(ek):
     if al_eq(ek, sym("f64")):
         return "f64"
@@ -171,6 +174,7 @@ def xa_air_h2l_tvec_ref_kind(cname, args, orig_args, dsts, attrs, kmap, valtbl):
 
 # True for 8-byte lanes (f64/i64 and boxed `vec` slots): a tagged fixnum index's raw bits (`i << 3`) are already the
 # lane's byte offset, so the read indexes with scale 1 and needs no untagging `l.sar`.
+# local
 def xa_air_h2l_tvec_bits_idx_p(ek):
     return al_bool(al_num_eq(xa_air_h2l_tvec_scale(ek), 8))
 
@@ -291,6 +295,7 @@ def xa_air_h2l_tvec_ref_finish(ek, rtn, x_op, i_op, er, sblk, jblk, src, dst, fa
 
 # Emit the checked form of a typed element read (`xa-air-h2l-emit-tvec-ref`), skipping the bounds comparison when
 # `inb` proves the constant index in range; a read whose every failing check raises takes the call-free trap form.
+# local
 def xa_air_h2l_emit_tvec_ref_chk(ek, rtn, x_op, i_op, known, const_k, known_fix, inb, dst, facts, attrs, st):
     if al_truthy(xa_air_h2l_tvec_trap_p(ek, rtn, known, attrs, dst, st)):
         return xa_air_h2l_emit_tvec_ref_trap(ek, rtn, x_op, i_op, known, const_k, known_fix, inb, dst, facts, attrs, st)
@@ -320,6 +325,7 @@ def xa_air_h2l_tvec_trap_p(ek, rtn, known, attrs, dst, st):
 # error), a negative one is rebased in a cold block, and a wrong receiver re-runs `rtn` in a never-returning block.
 # An `inb` of `'var` (a variable index the vector shape facts proved within `[0, count)`) drops only the bounds
 # comparison: the receiver and fixnum index checks stay.
+# local
 def xa_air_h2l_emit_tvec_ref_trap(ek, rtn, x_op, i_op, known, const_k, known_fix, inb, dst, facts, attrs, st):
     src = xa_air_h2l_st_src(st)
     brg = xa_air_h2l_fresh_blk(st)
@@ -514,6 +520,7 @@ def xa_air_h2l_tvec_ref_finish_tr(ek, er, dst, facts, attrs, st):
 
 # Checked typed element read whose slow path may return (an i64 lane, or `at` on an unproven receiver): every
 # failing check calls `rtn` in one cold block that rejoins the fast path's result.
+# local
 def xa_air_h2l_emit_tvec_ref_join(ek, rtn, x_op, i_op, known, const_k, known_fix, inb, dst, facts, attrs, st):
     src = xa_air_h2l_st_src(st)
     brs = xa_air_h2l_fresh_blk(st)
@@ -784,15 +791,18 @@ def xa_air_wproof_partner(s):
         return None
 
 # True when `n` is a canonical constant `K` the schema and the Pillar C arithmetic bound both accept.
+# local
 def xa_air_wproof_k_ok_p(n):
     return xa_air_lin_ok_p(n)
 
 # True when `c` is a peer coefficient `1 <= C <= 2^16`.
+# local
 def xa_air_wproof_c_ok_p(c):
     return ((al_bool((c >= 1)) and al_bool((c <= 65536))) if al_truthy(xa_air_lin_ok_p(c)) else None)
 
 # Insert `(k . c)` into the index-sorted term list `ts` (merging an equal index, dropping a zero sum); `acc` holds
 # the passed smaller terms in reverse.
+# local
 def xa_air_wproof_ins_term(k, c, ts, acc):
     if (ts is None):
         return xa_rev_prepend(acc, [cons(k, c)])
@@ -809,6 +819,7 @@ def xa_air_wproof_ins_term(k, c, ts, acc):
 
 # Terms `ts` renamed through `ren` (root -> index; nil keeps indices) and sorted, or 'bad for an unmapped root or a
 # coefficient outside the Pillar C bound.
+# local
 def xa_air_wproof_canon_loop(ts, ren, acc):
     if (ts is None):
         return acc
@@ -835,6 +846,7 @@ def xa_air_wproof_lin_canon(e, ren):
             return cons(head(e), ts)
 
 # Coefficient of `root` in the Pillar C term list `ts`, 0 when absent.
+# local
 def xa_air_wproof_coef(root, ts):
     if (ts is None):
         return 0
@@ -845,6 +857,7 @@ def xa_air_wproof_coef(root, ts):
 
 # Peer terms of `len(r) = sign*(rest)` for the solved position `i`: each other root of `ts` mapped to its argument
 # position through `pos` with coefficient `sign*c` (which must be a valid peer coefficient), sorted; 'bad otherwise.
+# local
 def xa_air_wproof_solve_terms(ts, r, sign, pos, i, acc):
     if (ts is None):
         return acc
@@ -861,6 +874,7 @@ def xa_air_wproof_solve_terms(ts, r, sign, pos, i, acc):
 # Fact `(i . (K . terms))` the exact relation `d = 0` (a normal form over length roots) gives the parameter at
 # position `i` whose argument root is `r`, peers mapped through `pos` (root -> first position): solvable only when
 # `r` has coefficient +-1, every peer coefficient is in `1 .. 2^16`, at most 4 peers, and `K >= 0` without peers.
+# local
 def xa_air_wproof_solve_at(d, r, i, pos):
     a = xa_air_wproof_coef(r, tail(d))
     if (not (al_num_eq(a, 1) or al_num_eq(a, -1))):
@@ -881,6 +895,7 @@ def xa_air_wproof_solve_at(d, r, i, pos):
             return cons(i, cons(k, cn))
 
 # Facts of `a` that `b` also holds, in `a`'s order.
+# local
 def xa_air_wproof_facts_and(a, b, acc):
     if (a is None):
         return reverse(acc)
@@ -899,6 +914,7 @@ def xa_air_wproof_facts_sub_p(need, have):
         return None
 
 # `fs` with each fact of `xs` it lacks appended (at most 16 facts are kept).
+# local
 def xa_air_wproof_facts_union(fs, xs):
     if ((xs is None) or (xa_list_len(fs) >= 16)):
         return fs
@@ -908,6 +924,7 @@ def xa_air_wproof_facts_union(fs, xs):
         return xa_air_wproof_facts_union(xa_append_fast(fs, [head(xs)]), tail(xs))
 
 # Map from each argument root of `roots` (a list, position order) to its first position.
+# local
 def xa_air_wproof_pos_map(roots, i, acc):
     if (roots is None):
         return acc
@@ -917,6 +934,7 @@ def xa_air_wproof_pos_map(roots, i, acc):
         return xa_air_wproof_pos_map(tail(roots), al_wrap((i + 1)), acc)
 
 # Facts the relation `d = 0` gives every argument position `i..` of `rs` (remaining roots), consed onto `acc`.
+# local
 def xa_air_wproof_solve_rel(d, rs, i, pos, acc):
     if (rs is None):
         return acc
@@ -925,6 +943,7 @@ def xa_air_wproof_solve_rel(d, rs, i, pos, acc):
         return xa_air_wproof_solve_rel(d, tail(rs), al_wrap((i + 1)), pos, (acc if ((f is None) or al_truthy(xa_air_h2l_bce_mem_p(f, acc))) else cons(f, acc)))
 
 # Facts every relation of `rels` gives the argument roots `roots` of one site.
+# local
 def xa_air_wproof_solve_rels(rels, roots, pos, acc):
     if (rels is None):
         return reverse(acc)
@@ -932,6 +951,7 @@ def xa_air_wproof_solve_rels(rels, roots, pos, acc):
         return xa_air_wproof_solve_rels(tail(rels), roots, pos, xa_air_wproof_solve_rel(head(rels), roots, 0, pos, acc))
 
 # True when the relations `d1 = 0` and `d2 = 0` are the same equation (`d1 = d2` or `d1 = -d2` exactly).
+# local
 def xa_air_wproof_rel_eq_p(d1, d2):
     if ((d1 is None) or (d2 is None)):
         return None
@@ -944,6 +964,7 @@ def xa_air_wproof_rel_eq_p(d1, d2):
         )
 
 # Member test of relation `d` in `ds` (as the same equation).
+# local
 def xa_air_wproof_rel_mem_p(d, ds):
     if (ds is None):
         return None
@@ -953,6 +974,7 @@ def xa_air_wproof_rel_mem_p(d, ds):
         return xa_air_wproof_rel_mem_p(d, tail(ds))
 
 # Relations of `a` that `b` also holds.
+# local
 def xa_air_wproof_rels_and(a, b, acc):
     if (a is None):
         return reverse(acc)
@@ -962,6 +984,7 @@ def xa_air_wproof_rels_and(a, b, acc):
         return xa_air_wproof_rels_and(tail(a), b, acc)
 
 # `a` with each relation of `xs` it lacks appended, keeping at most 16 relations.
+# local
 def xa_air_wproof_rels_union(a, xs):
     if ((xs is None) or (xa_list_len(a) >= 16)):
         return a
@@ -974,6 +997,7 @@ def xa_air_wproof_rels_union(a, xs):
 
 # Named fact of canonical form `cn`: `("len-lin" K (C peer) ...)`, peers named through parameter list `ps`, or
 # `("shape" S)` for a `shape` fact.
+# local
 def xa_air_wproof_named_fact(cn, ps):
     if al_truthy(xa_air_wproof_shape_p(cn)):
         return ["shape", nth(1, cn)]
@@ -981,6 +1005,7 @@ def xa_air_wproof_named_fact(cn, ps):
         return cons("len-lin", cons(head(cn), xa_air_wproof_named_terms(tail(cn), ps, None)))
 
 # `(C name)` peer terms of canonical terms `ts`, named through parameter list `ps`.
+# local
 def xa_air_wproof_named_terms(ts, ps, acc):
     if (ts is None):
         return reverse(acc)
@@ -988,6 +1013,7 @@ def xa_air_wproof_named_terms(ts, ps, acc):
         return xa_air_wproof_named_terms(tail(ts), ps, cons([tail(head(ts)), xa_air_v_param_name(nth(head(head(ts)), ps))], acc))
 
 # Refine/check substitution of the instructions `i..n-1` (`h.refine` and `h.check` results map to their source).
+# local
 def xa_air_wproof_subst_insts(insts, i, n, acc):
     if (i >= n):
         return acc
@@ -1007,6 +1033,7 @@ def xa_air_wproof_subst_insts(insts, i, n, acc):
         ))
 
 # Length-read map of the instructions `i..n-1`: result name -> `(root . kind)` by H2L's own read classification.
+# local
 def xa_air_wproof_lenof_insts(insts, i, n, subst, valtbl, blocks, acc):
     if (i >= n):
         return acc
@@ -1048,6 +1075,7 @@ def xa_air_wproof_h_eval(fi, op):
     return xa_air_lin_eval_stk([[1, op, 0]], 0, None, 0, fi[3], fi[2], fi[1], fi[4])
 
 # True for a runtime routine that writes no heap memory a witness depends on (the ACR poll `rt_acr_poll` only yields).
+# local
 def xa_air_wproof_safe_rt_p(cn):
     return (
         True
@@ -1133,6 +1161,7 @@ def xa_air_wproof_make_rt_p(cn):
 
 # True when AIR-H or AIR-L instruction `ins` cannot invalidate a length relation: no direct, closure or unknown
 # runtime call, no FBIP reuse, and no heap `write` in its op-table effect mask.
+# local
 def xa_air_wproof_safe_inst_p(ins):
     op = str(xa_air_inst_op(ins))
     args = xa_air_inst_args(ins)
@@ -1161,6 +1190,7 @@ def xa_air_wproof_safe_inst_p(ins):
         return al_bool(al_num_eq((nth(4, info) & 2), 0))
 
 # True when instructions `i..n-1` are all kill-free.
+# local
 def xa_air_wproof_safe_insts_p(insts, i, n):
     if (i >= n):
         return True
@@ -1172,6 +1202,7 @@ def xa_air_wproof_safe_insts_p(insts, i, n):
 # Relations that `br` condition `c-op` having value `truth` establishes on AIR-H: a true `h.num.eq A B` gives the
 # exact `eval(A) - eval(B) = 0` when both sides normalize (exact promoting arithmetic only; `h.fx.*`, `h.eq` and
 # ordered comparisons give none).
+# local
 def xa_air_wproof_h_cond_rels(fi, c_op, truth):
     ins = (
         xa_air_h2l_vs_def_inst(xa_air_v_op_arg1(c_op), fi[2], fi[1])
@@ -1211,6 +1242,7 @@ def xa_air_wproof_edge_truth(targs, bname):
 # Relations the edge from block `p` into block `x` establishes (its `br` condition), read by the AIR-L patterns when
 # `lvl` is set and by the AIR-H `h.num.eq` reader otherwise; none unless every witness origin of the condition (its
 # length reads and their operands) reaches the branch kill-free, so a length read before a kill is never current.
+# local
 def xa_air_wproof_edge_rels(fi, p, x, lvl):
     blocks = fi[1]
     term = xa_air_blk_term(al_vec_ref(blocks, p))
@@ -1230,6 +1262,7 @@ def xa_air_wproof_edge_rels(fi, p, x, lvl):
 # blocks already walked; 'none when a predecessor is not walked yet (a back edge), else the intersection over every
 # predecessor edge of `in(p)` plus the relation its branch establishes, both dropped when `p` holds a kill (the
 # compared lengths may change before the branch).
+# local
 def xa_air_wproof_preds_rels(fi, ps, x, ins, lvl, acc, first):
     if (ps is None):
         return acc
@@ -1250,6 +1283,7 @@ def xa_air_wproof_preds_rels(fi, ps, x, ins, lvl, acc, first):
 
 # Forward dataflow over the reverse postorder `rpo`: entry relations of every reached block (`in`, block -> list);
 # the entry block and a block entered by an unwalked back edge start with none.
+# local
 def xa_air_wproof_rels_walk(fi, rpo, lvl, ins):
     if (rpo is None):
         return ins
@@ -1265,6 +1299,7 @@ def xa_air_wproof_rels_walk(fi, rpo, lvl, ins):
 
 # W1 relation of the value `r` an AIR-H constructor defines: `len(r) = eval(N)` for `*-vec-make N fill`, `len(r) = k`
 # for a `k`-element `h.vec.new`; nil otherwise.
+# local
 def xa_air_wproof_h_ctor_rel(fi, r):
     ins = xa_air_h2l_vs_def_inst(r, fi[2], fi[1])
     op = ("" if (ins is None) else str(xa_air_inst_op(ins)))
@@ -1285,6 +1320,7 @@ def xa_air_wproof_h_ctor_rel(fi, r):
 
 # W1 relations of every argument root of `roots` whose constructor and length operands reach the site before
 # instruction `i` of block `b` kill-free.
+# local
 def xa_air_wproof_ctor_rels(fi, roots, lvl, b, i, acc):
     if (roots is None):
         return acc
@@ -1298,6 +1334,7 @@ def xa_air_wproof_ctor_rels(fi, roots, lvl, b, i, acc):
         return xa_air_wproof_ctor_rels(fi, tail(roots), lvl, b, i, (acc if (d is None) else xa_air_wproof_rels_union(acc, [d])))
 
 # Argument roots of call operands `args` (position order): the substituted SSA name of a `var`, else nil.
+# local
 def xa_air_wproof_arg_roots(args, subst, acc):
     if (args is None):
         return reverse(acc)
@@ -1323,6 +1360,7 @@ def xa_air_wproof_site_facts_opt(fi, b, i, args, ins, lvl, need_shape_p):
 # W1/W2 facts at the call in block `b` whose instructions before position `i` (all of them for a terminator, `i` =
 # -1) must be kill-free, with argument operands `args`, given the entry relations `ins` of the walk: the solved
 # `len-lin` facts and, per argument, the raw `shape` atoms its constructor and dominating guards establish.
+# local
 def xa_air_wproof_site_facts(fi, b, i, args, ins, lvl):
     return xa_air_wproof_site_facts_opt(fi, b, i, args, ins, lvl, True)
 
@@ -1440,6 +1478,7 @@ def xa_air_wproof_sites_facts_fl(fi, ss, ins, nm, has_len, acc):
 
 # Candidate entry facts per callee: the intersection of the facts of every site that witnesses at least one, over
 # the site lists `sl` (`(caller . sites)`), into `em` (callee -> facts).
+# local
 def xa_air_wproof_entry_facts(sl, em):
     if (sl is None):
         return em
@@ -1447,6 +1486,7 @@ def xa_air_wproof_entry_facts(sl, em):
         return xa_air_wproof_entry_facts(tail(sl), xa_air_wproof_entry_sites(tail(head(sl)), em))
 
 # Fold the sites `ss` of one caller into the candidate entry-fact map `em`.
+# local
 def xa_air_wproof_entry_sites(ss, em):
     if (ss is None):
         return em
@@ -1459,6 +1499,7 @@ def xa_air_wproof_entry_sites(ss, em):
 
 # True when argument `j` of every edge into block 0 (the loop back edges of a self-tail-recursive body) is the
 # block-0 parameter `pn` itself, so an entry fact on it holds on every iteration.
+# local
 def xa_air_wproof_back_id_p(blocks, b, nb, bname, j, pn):
     if (b >= nb):
         return True
@@ -1471,6 +1512,7 @@ def xa_air_wproof_back_id_p(blocks, b, nb, bname, j, pn):
             return None
 
 # Argument lists of the `blk-ref` operands of `ops` (switch arms included) that target the block named `bname`.
+# local
 def xa_air_wproof_edges_to(ops, bname, acc):
     if (ops is None):
         return acc
@@ -1484,6 +1526,7 @@ def xa_air_wproof_edges_to(ops, bname, acc):
             return xa_air_wproof_edges_to(tail(ops), bname, acc)
 
 # True when argument `j` of every argument list of `eds` is the variable `pn`.
+# local
 def xa_air_wproof_args_id_p(eds, j, pn):
     if (eds is None):
         return True
@@ -1496,6 +1539,7 @@ def xa_air_wproof_args_id_p(eds, j, pn):
 
 # True when fact `(I . (K . terms))` (or a `shape` fact on `I`) fits callee `fn`: every named position is a `val`
 # entry parameter that each back edge into block 0 passes unchanged.
+# local
 def xa_air_wproof_fact_fits_p(f, fn):
     return xa_air_wproof_idxs_fit_p((
         [head(f)]
@@ -1511,6 +1555,7 @@ def xa_air_wproof_term_idxs(ts, acc):
         return xa_air_wproof_term_idxs(tail(ts), cons(head(head(ts)), acc))
 
 # True when every index of `js` names a `val` block-0 parameter of `fn` that block 0's back edges keep.
+# local
 def xa_air_wproof_idxs_fit_p(js, fn):
     if (js is None):
         return True
@@ -1543,6 +1588,7 @@ def xa_air_wproof_idxs_fit_p(js, fn):
         )
 
 # Facts of `fs` that fit callee `fn`.
+# local
 def xa_air_wproof_fit_facts(fs, fn, acc):
     if (fs is None):
         return reverse(acc)
@@ -1553,6 +1599,7 @@ def xa_air_wproof_fit_facts(fs, fn, acc):
 
 # Twin of AIR-H function `fn` with entry facts `efs`: `__air_u_<name>`, the same body, parameters and reps, no external
 # entry attributes, the `ipa-owner` of `<name>` (backtraces) and `(wproof-body twin (entry (I . canon) ...))`.
+# local
 def xa_air_wproof_mk_twin(fn, efs):
     attrs = xa_air_ipa_twin_attrs(xa_air_fn_attrs(fn))
     return xa_air_mk_fn(
@@ -1580,10 +1627,12 @@ def xa_air_wproof_twin_facts(fn):
         return None
 
 # Total instruction count of a lowered function (the twin trial metric).
+# local
 def xa_air_wproof_ninsts(fn):
     return xa_air_wproof_ninsts_loop(xa_air_fn_blocks(fn), 0, 0)
 
 # Instruction count of blocks `b..`.
+# local
 def xa_air_wproof_ninsts_loop(blocks, b, acc):
     if (b >= al_len(blocks)):
         return acc
@@ -1593,6 +1642,7 @@ def xa_air_wproof_ninsts_loop(blocks, b, acc):
 # Table entry `(vec role fp facts sites owner)`: `role` 'twin, 'base or 'seen, `fp` the pinned AIR-H text (nil when
 # nothing relies on the body), `facts` a twin's entry facts, `sites` (`"b:i"` -> `(target wits)`), `owner` the twin
 # of a base or the base of a twin.
+# local
 def xa_air_wproof_entry(role, fn, facts, sites, owner):
     return [
         role,
@@ -1604,6 +1654,7 @@ def xa_air_wproof_entry(role, fn, facts, sites, owner):
 
 # True when the guard-free twin of callee `fn` (entry facts `efs`) lowers to fewer AIR-L instructions than `fn` (after
 # the AIR-L cleanup core when a `shape` fact folds guard branches, whose dead blocks only that cleanup removes).
+# local
 def xa_air_wproof_trial_p(fn, efs, dk):
     tw = xa_air_wproof_mk_twin(fn, efs)
     tbl = xa_sb_put(
@@ -1623,6 +1674,7 @@ def xa_air_wproof_trial_p(fn, efs, dk):
 # True for a twin candidate: an `-O2` (`loop-opt`) function with a loop header or a direct user call (a recursion),
 # the kernels whose repeated checks a certified entry fact can remove (straight-line leaves and `-O1` code keep a
 # single checked body).
+# local
 def xa_air_wproof_loop_kernel_p(fn):
     return (
         xa_air_wproof_has_loop_p(xa_air_fn_blocks(fn), 0)
@@ -1631,6 +1683,7 @@ def xa_air_wproof_loop_kernel_p(fn):
     )
 
 # True when a block of `blocks` from index `b` carries the `loop-header` attribute or a direct `call`.
+# local
 def xa_air_wproof_has_loop_p(blocks, b):
     if (b >= al_len(blocks)):
         return None
@@ -1642,6 +1695,7 @@ def xa_air_wproof_has_loop_p(blocks, b):
         return xa_air_wproof_has_loop_p(blocks, al_wrap((b + 1)))
 
 # True when an instruction of `insts` from index `i` is a direct `call`.
+# local
 def xa_air_wproof_has_call_p(insts, i):
     if (i >= al_len(insts)):
         return None
@@ -1652,6 +1706,7 @@ def xa_air_wproof_has_call_p(insts, i):
 
 # Twins worth building: callee -> entry facts, for each loop-kernel candidate of `ks` whose fitting facts are
 # non-empty, whose twin name is free, and whose trial removes code.
+# local
 def xa_air_wproof_pick_twins(ks, em, fm, dk, acc):
     if (ks is None):
         return acc
@@ -1674,6 +1729,7 @@ def xa_air_wproof_pick_twins(ks, em, fm, dk, acc):
 # W3 facts a twin body with entry facts `gefs` forwards at a site: for each entry fact of a caller parameter passed
 # unchanged at callee position `I`, the same relation with every caller peer mapped to the callee position that
 # receives it (`pos`), and a `shape` fact as it is; a fact whose peer reaches no position is not forwarded.
+# local
 def xa_air_wproof_w3_facts(gefs, cps, roots, pos, acc):
     if (gefs is None):
         return acc
@@ -1692,6 +1748,7 @@ def xa_air_wproof_w3_facts(gefs, cps, roots, pos, acc):
         return xa_air_wproof_w3_facts(tail(gefs), cps, roots, pos, (acc if ((f is None) or al_truthy(xa_air_h2l_bce_mem_p(f, acc))) else cons(f, acc)))
 
 # Peer renaming (caller parameter index -> callee position) of canonical terms `ts`, nil when a peer is not passed.
+# local
 def xa_air_wproof_peer_ren(ts, cps, pos, acc):
     if (ts is None):
         return acc
@@ -1704,6 +1761,7 @@ def xa_air_wproof_peer_ren(ts, cps, pos, acc):
             return None
 
 # True when no term of `ts` names position `i`.
+# local
 def xa_air_wproof_term_idx_free_p(ts, i):
     if (ts is None):
         return True
@@ -1740,6 +1798,7 @@ def xa_air_wproof_sites_hit_tw_p(ss, tw):
 # (`tw`: callee -> entry facts) and whose witnessed facts (W1/W2, plus the W3 facts of a twin body with entry facts
 # `gefs` and parameters `cps`, only when the entry reaches the site kill-free in the twin's record `fi`) contain every entry fact of that
 # twin, a `shape` entry fact by containment of its atoms.
+# local
 def xa_air_wproof_retarget(ss, tw, gefs, cps, subst, fi, acc):
     return xa_air_wproof_retarget_fn_opt(ss, tw, gefs, cps, subst, fi, None, acc)
 
@@ -1790,6 +1849,7 @@ def xa_air_wproof_retarget_fn_opt(ss, tw, gefs, cps, subst, fi, fn, acc):
             ))
 
 # Witness entries `(I KIND FACT)` of entry facts `efs` (`w12` when a constructor or guard proved it, else `w3`).
+# local
 def xa_air_wproof_wits(efs, w12, acc):
     if (efs is None):
         return reverse(acc)
@@ -1805,6 +1865,7 @@ def xa_air_wproof_wits(efs, w12, acc):
 
 # Retarget maps of every body: base `f` -> map, and twin `__air_u_f` -> map for the twins in `tw`, skipping callers with
 # no call targeting `tw`.
+# local
 def xa_air_wproof_all_sites(sl, fm, tw, acc):
     if (sl is None):
         return acc
@@ -1848,6 +1909,7 @@ def xa_air_wproof_param_alias(blocks, b, nb, eds, subst):
         return xa_air_wproof_param_alias(blocks, al_wrap((b + 1)), nb, eds, (subst if (es is None) else xa_air_wproof_alias_ps(xa_air_blk_params(blk), 0, es, subst)))
 
 # Alias the parameters `ps` (position `j` on) whose incoming arguments over edges `es` resolve to one root.
+# local
 def xa_air_wproof_alias_ps(ps, j, es, subst):
     if (ps is None):
         return subst
@@ -1857,6 +1919,7 @@ def xa_air_wproof_alias_ps(ps, j, es, subst):
         return xa_air_wproof_alias_ps(tail(ps), al_wrap((j + 1)), es, (xa_sb_put(pn, r, subst) if stringp(r) else subst))
 
 # The one root argument `j` of every edge of `es` resolves to (ignoring edges that pass `pn` itself), else nil.
+# local
 def xa_air_wproof_alias_root(es, j, pn, subst, acc):
     if (es is None):
         return acc
@@ -1878,6 +1941,7 @@ def xa_air_wproof_alias_root(es, j, pn, subst, acc):
             return None
 
 # Twins (callee names) that retargeted sites of the bodies `ks` (`sm`: body -> retarget map) enter, added to `acc`.
+# local
 def xa_air_wproof_targets(ks, sm, acc):
     if (ks is None):
         return acc
@@ -1886,6 +1950,7 @@ def xa_air_wproof_targets(ks, sm, acc):
         return xa_air_wproof_targets(tail(ks), sm, (acc if (m is None) else xa_air_wproof_map_targets(map_keys(m), m, acc)))
 
 # Twin targets of the retarget map `m` (keys `ks`), added to `acc`.
+# local
 def xa_air_wproof_map_targets(ks, m, acc):
     if (ks is None):
         return acc
@@ -1893,6 +1958,7 @@ def xa_air_wproof_map_targets(ks, m, acc):
         return xa_air_wproof_map_targets(tail(ks), m, map_put(acc, head(m.get(head(ks))), True))
 
 # Least set of live twins: those a checked body enters, then those a live twin's body enters, until stable.
+# local
 def xa_air_wproof_live(base_ks, sm, live):
     nl = xa_air_wproof_targets(xa_obj_wasm_bs(map_keys(live), None), sm, xa_air_wproof_targets(base_ks, sm, {}))
     if al_num_eq(al_len(nl), al_len(live)):
@@ -1901,6 +1967,7 @@ def xa_air_wproof_live(base_ks, sm, live):
         return xa_air_wproof_live(base_ks, sm, nl)
 
 # Output function list (the live twins after every original function) and certificate table over `fns`.
+# local
 def xa_air_wproof_assemble(fns, tw, sm, live, accf, tbl):
     if (fns is None):
         return cons(xa_append_fast(reverse(accf), xa_air_wproof_twins_of(reverse(accf), tw, live, None)), tbl)
@@ -1933,6 +2000,7 @@ def xa_air_wproof_assemble(fns, tw, sm, live, accf, tbl):
 
 # Candidate entry facts (callee -> `('set . facts)`) of callees without a twin, from the sites of the caller bodies
 # in `sl` that have a twin in `tw` (facts witnessed there by W1/W2 or forwarded by W3).
+# local
 def xa_air_wproof_w3_cands(sl, fm, tw, em, nm):
     if (sl is None):
         return em
@@ -1949,6 +2017,7 @@ def xa_air_wproof_w3_cands(sl, fm, tw, em, nm):
 # Fold the sites `ss` of one twin body (entry facts `gefs`, parameters `cps`, analysis record `fi`) into the W3
 # candidate map `em`; W3 counts only at a site the entry reaches kill-free, and `shape` facts are matched against the
 # callee's needs (`nm`).
+# local
 def xa_air_wproof_w3_cand_sites(ss, tw, gefs, cps, fi, em, nm):
     if (ss is None):
         return em
@@ -1972,6 +2041,7 @@ def xa_air_wproof_w3_cand_sites(ss, tw, gefs, cps, fi, em, nm):
 
 # Live twins of the bases among `fns`, in module order (appended after every original function, so lifted-lambda
 # numbering and `-g` names of the original functions do not move).
+# local
 def xa_air_wproof_twins_of(fns, tw, live, acc):
     if (fns is None):
         return reverse(acc)
@@ -1982,6 +2052,7 @@ def xa_air_wproof_twins_of(fns, tw, live, acc):
 
 # Site lists `(caller . sites-with-facts)` of every function of `fns` (module function names `names`, callee `shape`
 # needs `nm`).
+# local
 def xa_air_wproof_site_lists(fns, names, nm, acc):
     if (fns is None):
         return reverse(acc)
@@ -1989,6 +2060,7 @@ def xa_air_wproof_site_lists(fns, names, nm, acc):
         return xa_air_wproof_site_lists(tail(fns), names, nm, cons(cons(xa_air_fn_name(head(fns)), xa_air_wproof_fn_sites(head(fns), names, nm)), acc))
 
 # Mark an optimized AIR-H function final (`h-final`), so the per-function pipeline lowers exactly the certified text.
+# local
 def xa_air_wproof_mark_final(fn):
     if al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(fn), "h-final")):
         return fn
@@ -2091,6 +2163,7 @@ def xa_air_wproof_certify_fns_opt(fns, data_kinds):
     return xa_air_wproof_certify_core(fns, data_kinds, True)
 
 # True for a W13-C claim fact the gate strips from parameters (`len-lin`, `shape`, the internal `cert` wrapper).
+# local
 def xa_air_wproof_claim_p(f):
     return (
         (
@@ -2102,6 +2175,7 @@ def xa_air_wproof_claim_p(f):
     )
 
 # True when some parameter of `ps` carries a claim fact.
+# local
 def xa_air_wproof_params_claim_p(ps):
     if (ps is None):
         return None
@@ -2120,6 +2194,7 @@ def xa_air_wproof_facts_claim_p(fs):
         return xa_air_wproof_facts_claim_p(tail(fs))
 
 # Fact list `fs` without claim facts.
+# local
 def xa_air_wproof_strip_facts(fs, acc):
     if (fs is None):
         return reverse(acc)
@@ -2130,6 +2205,7 @@ def xa_air_wproof_strip_facts(fs, acc):
 
 # Parameters `ps` (index `i` on) without claim facts, each `(I . canon)` of `efs` at its index added as a
 # `("cert" FACT)` wrapper named through the parameter list `all`.
+# local
 def xa_air_wproof_reparam(ps, i, efs, all, acc):
     if (ps is None):
         return reverse(acc)
@@ -2140,6 +2216,7 @@ def xa_air_wproof_reparam(ps, i, efs, all, acc):
         return xa_air_wproof_reparam(tail(ps), al_wrap((i + 1)), efs, all, cons(([nth(0, p), nth(1, p)] if (fs is None) else [nth(0, p), nth(1, p), fs]), acc))
 
 # Fact list `fs` plus the `cert` wrapper of every entry fact of `efs` on parameter index `i`.
+# local
 def xa_air_wproof_cert_facts(efs, i, all, fs):
     if (efs is None):
         return fs
@@ -2149,6 +2226,7 @@ def xa_air_wproof_cert_facts(efs, i, all, fs):
         return xa_air_wproof_cert_facts(tail(efs), i, all, fs)
 
 # Attribute list `attrs` without the internal `h-final` marker.
+# local
 def xa_air_wproof_drop_final(attrs, acc):
     if (attrs is None):
         return reverse(acc)
@@ -2159,6 +2237,7 @@ def xa_air_wproof_drop_final(attrs, acc):
 
 # `fn` with parameter claims removed (and `efs` seeded as `cert` facts on the function and block-0 parameters) and
 # without `h-final`; `fn` itself when nothing changes.
+# local
 def xa_air_wproof_reshape(fn, efs):
     attrs = xa_air_fn_attrs(fn)
     hf = xa_air_v_has_attr_p(attrs, "h-final")
@@ -2220,6 +2299,7 @@ def xa_air_wproof_strip_raw(blks):
         return blks
 
 # True when a raw block of `blks` has a parameter or an instruction with a claim fact.
+# local
 def xa_air_wproof_raw_claim_p(blks):
     if (blks is None):
         return None
@@ -2230,6 +2310,7 @@ def xa_air_wproof_raw_claim_p(blks):
         return xa_air_wproof_raw_claim_p(tail(blks))
 
 # True when an instruction of the list `xs` carries a claim fact.
+# local
 def xa_air_wproof_insts_claim_p(xs):
     if (not pairp(xs)):
         return None
@@ -2239,6 +2320,7 @@ def xa_air_wproof_insts_claim_p(xs):
         return xa_air_wproof_insts_claim_p(tail(xs))
 
 # Instruction list `xs` with claim facts removed from every instruction.
+# local
 def xa_air_wproof_strip_insts(xs, acc):
     if (not pairp(xs)):
         return reverse(acc)
@@ -2261,6 +2343,7 @@ def xa_air_wproof_strip_insts(xs, acc):
         ))
 
 # Strip loop of xa-air-wproof-strip-raw.
+# local
 def xa_air_wproof_strip_raw_loop(blks, acc):
     if (blks is None):
         return reverse(acc)
@@ -2282,10 +2365,12 @@ def xa_air_wproof_strip_raw_loop(blks, acc):
         ))
 
 # Copy of vector `v` with slot `i` replaced by `x`.
+# local
 def xa_air_wproof_vec_with(v, i, x):
     return xa_air_list_to_vec(xa_air_wproof_vec_with_loop(v, al_wrap((al_len(v) - 1)), i, x, None))
 
 # Slots `0..k` of `v` as a list, slot `i` replaced by `x`.
+# local
 def xa_air_wproof_vec_with_loop(v, k, i, x, acc):
     if (k < 0):
         return acc
@@ -2293,11 +2378,13 @@ def xa_air_wproof_vec_with_loop(v, k, i, x, acc):
         return xa_air_wproof_vec_with_loop(v, al_wrap((k - 1)), i, x, cons((x if al_num_eq(k, i) else al_vec_ref(v, k)), acc))
 
 # True when a call or tailcall of `fn` names a twin of `tbl` or, with `bases`, a function the table gave a twin.
+# local
 def xa_air_wproof_refs_cert_p(fn, tbl, bases):
     blocks = xa_air_fn_blocks(fn)
     return xa_air_wproof_refs_blks(blocks, 0, al_len(blocks), tbl, bases)
 
 # Scan of blocks `b..nb-1` for `xa-air-wproof-refs-cert-p`.
+# local
 def xa_air_wproof_refs_blks(blocks, b, nb, tbl, bases):
     if (b >= nb):
         return None
@@ -2318,6 +2405,7 @@ def xa_air_wproof_refs_blks(blocks, b, nb, tbl, bases):
         )
 
 # Scan of instructions `i..n-1` for `xa-air-wproof-refs-cert-p`.
+# local
 def xa_air_wproof_refs_insts(insts, i, n, tbl, bases):
     if (i >= n):
         return None
@@ -2334,6 +2422,7 @@ def xa_air_wproof_refs_insts(insts, i, n, tbl, bases):
 
 # True when callee name `cn` is a twin of the table `tbl` or, with `bases`, a base the table gave a twin. A user
 # function whose name merely looks like a worker (`__air_u_x`) is an ordinary table entry and neither.
+# local
 def xa_air_wproof_cert_callee_p(cn, tbl, bases):
     if ((not stringp(cn)) or
         ((bases is None) and
@@ -2404,6 +2493,7 @@ def xa_air_wproof_retarget_fn(fn, sm):
     )
 
 # Retargeted copies of blocks `b..nb-1`.
+# local
 def xa_air_wproof_rt_blks(blocks, b, nb, fname, sm, acc):
     if (b >= nb):
         return reverse(acc)
@@ -2438,6 +2528,7 @@ def xa_air_wproof_rt_blks(blocks, b, nb, fname, sm, acc):
         ))
 
 # Retargeted copies of instructions `i..n-1` of block `b`.
+# local
 def xa_air_wproof_rt_insts(insts, i, n, b, fname, sm, acc):
     if (i >= n):
         return reverse(acc)
@@ -2462,10 +2553,12 @@ def xa_air_wproof_rt_insts(insts, i, n, b, fname, sm, acc):
         ))
 
 # Call operands `args` with the callee replaced by the twin of site entry `se`.
+# local
 def xa_air_wproof_rt_args(args, se):
     return cons([xa_air_v_op_tag(head(args)), head(se)], tail(args))
 
 # The `("wproof" (ID ("ops" V ...) ("wit" (I KIND FACT) ...)))` attribute of a retargeted site.
+# local
 def xa_air_wproof_clause(fname, key, args, se):
     return [
         "wproof",
@@ -2477,6 +2570,7 @@ def xa_air_wproof_clause(fname, key, args, se):
     ]
 
 # SSA names of the `var` operands of `args` (nil for any other operand).
+# local
 def xa_air_wproof_op_names(args, acc):
     if (args is None):
         return reverse(acc)
@@ -2487,6 +2581,7 @@ def xa_air_wproof_op_names(args, acc):
         ))
 
 # `(C name)` peer terms of a named `len-lin` fact as a Pillar C term list over parameter names, starting from `ts`.
+# local
 def xa_air_wproof_seed_terms(xs, ts):
     if al_eq(ts, sym("bad")):
         return sym("bad")
@@ -2557,6 +2652,7 @@ def xa_air_wproof_lin_add_off(op, ins, subst, valtbl, blocks, ml):
             return xa_air_wproof_off_ub(head(head(dsts)), k, bs, ml)
 
 # Record `d < len(p)` for each `len(p) >= len(s) + c` (`c >= k`) of every `s` of `bs`.
+# local
 def xa_air_wproof_off_ub(d, k, bs, ml):
     if (bs is None):
         return ml
@@ -2564,6 +2660,7 @@ def xa_air_wproof_off_ub(d, k, bs, ml):
         return xa_air_wproof_off_ub(d, k, tail(bs), xa_air_wproof_off_ub_one(d, k, xa_sb_get_val((" lin+:" + head(bs)), ml), ml))
 
 # Record `d < len(p)` for each `(p . c)` of `ents` with `c >= k`.
+# local
 def xa_air_wproof_off_ub_one(d, k, ents, ml):
     if (ents is None):
         return ml
@@ -2573,6 +2670,7 @@ def xa_air_wproof_off_ub_one(d, k, ents, ml):
         return xa_air_wproof_off_ub_one(d, k, tail(ents), ml)
 
 # Vector-family header subtags (plain vector and the packed families), whose count word sits at +3.
+# local
 def xa_air_wproof_vec_subtag_p(k):
     return (
         numberp(k) and
@@ -2589,6 +2687,7 @@ def xa_air_wproof_vec_subtag_p(k):
     )
 
 # Block-parameter definitions (name -> `(block . position)`) of blocks `b..nb-1` using in-place `!map`.
+# local
 # !unique: acc: !map, -> !map
 def xa_air_wproof_l_pdefs(blocks, b, nb, acc: dict[Any, Any]) -> dict[Any, Any]:
     if (b >= nb):
@@ -2597,6 +2696,7 @@ def xa_air_wproof_l_pdefs(blocks, b, nb, acc: dict[Any, Any]) -> dict[Any, Any]:
         return xa_air_wproof_l_pdefs(blocks, al_wrap((b + 1)), nb, xa_air_wproof_l_pdef_ps(xa_air_blk_params(al_vec_ref(blocks, b)), b, 0, acc))
 
 # Definitions of the parameters `ps` (position `j` on) of block `b`.
+# local
 # !unique: acc: !map, -> !map
 def xa_air_wproof_l_pdef_ps(ps, b, j, acc: dict[Any, Any]) -> dict[Any, Any]:
     if (ps is None):
@@ -2614,6 +2714,7 @@ def xa_air_wproof_l_edges(blocks, b, nb, acc: dict[Any, Any]) -> dict[Any, Any]:
         return xa_air_wproof_l_edges(blocks, al_wrap((b + 1)), nb, (acc if (term is None) else xa_air_wproof_l_edge_ops(xa_air_term_args(term), b, acc)))
 
 # Record the `blk-ref` operands of `ops` (switch arms included) as incoming edges from block `b`.
+# local
 # !unique: acc: !map, -> !map
 def xa_air_wproof_l_edge_ops(ops, b, acc: dict[Any, Any]) -> dict[Any, Any]:
     if (ops is None):
@@ -2629,6 +2730,7 @@ def xa_air_wproof_l_edge_ops(ops, b, acc: dict[Any, Any]) -> dict[Any, Any]:
             return xa_air_wproof_l_edge_ops(tail(ops), b, acc)
 
 # AIR-L analysis record: as xa-air-wproof-h-info, with slot 4 holding `(pdefs . edges)` instead of a length map.
+# local
 def xa_air_wproof_l_info(fn):
     blocks = xa_air_fn_blocks(fn)
     nb = al_len(blocks)
@@ -2660,6 +2762,7 @@ def xa_air_wproof_l_info(fn):
     ]
 
 # Copy of AIR-L analysis record `fi` whose context block (slot 8, where a value word is used) is `b`.
+# local
 def xa_air_wproof_fi_at(fi, b):
     return [
         fi[0],
@@ -2677,6 +2780,7 @@ def xa_air_wproof_fi_at(fi, b):
     ]
 
 # Copy of AIR-L analysis record `fi` with the worker set (slot 9) `ws`.
+# local
 def xa_air_wproof_fi_ws(fi, ws):
     return [
         fi[0],
@@ -2695,6 +2799,7 @@ def xa_air_wproof_fi_ws(fi, ws):
 
 # True when the value `v` is a fixnum on entry to block `b`: some block on its dominator chain is entered only
 # through the true edge of `l.eq (l.and W 7) 0` where `W` is `v`'s value word (or an `l.or` of it with another word).
+# local
 def xa_air_wproof_l_tag0_p(fi, v, b, steps):
     if ((not numberp(b)) or (b < 0) or (steps <= 0)):
         return None
@@ -2714,6 +2819,7 @@ def xa_air_wproof_l_tag0_p(fi, v, b, steps):
                 return xa_air_wproof_l_tag0_p(fi, v, d, al_wrap((steps - 1)))
 
 # True when the edge `p -> b` is the true edge of a fixnum tag test of `v`'s value word.
+# local
 def xa_air_wproof_l_tag0_edge_p(fi, p, b, v):
     term = xa_air_blk_term(al_vec_ref(fi[1], p))
     targs = (None if (term is None) else xa_air_term_args(term))
@@ -2750,6 +2856,7 @@ def xa_air_wproof_l_tag0_edge_p(fi, p, b, v):
         return None
 
 # True when one of the operands `ops` is the value word of root `vr`.
+# local
 def xa_air_wproof_l_bits_of_p(fi, ops, vr):
     if (ops is None):
         return None
@@ -2768,6 +2875,7 @@ def xa_air_wproof_l_bits_of_p(fi, ops, vr):
         return xa_air_wproof_l_bits_of_p(fi, tail(ops), vr)
 
 # Defining instruction of the root of AIR-L operand `op`, or nil (parameters, immediates).
+# local
 def xa_air_wproof_l_def(fi, op):
     r = xa_air_h2l_vs_root(op, fi[3])
     if (r is None):
@@ -2776,6 +2884,7 @@ def xa_air_wproof_l_def(fi, op):
         return xa_air_h2l_vs_def_inst(r, fi[2], fi[1])
 
 # Call target of `call.rt` instruction `ins`, else nil.
+# local
 def xa_air_wproof_rt_name(ins):
     args = (None if (ins is None) else xa_air_inst_args(ins))
     if ((not (ins is None)) and
@@ -2787,6 +2896,7 @@ def xa_air_wproof_rt_name(ins):
         return None
 
 # True for an immediate operand `(i k)` with value `k`.
+# local
 def xa_air_wproof_imm_p(op, k):
     return (
         al_eq(xa_air_v_op_tag(op), sym("imm-i")) and
@@ -2794,6 +2904,7 @@ def xa_air_wproof_imm_p(op, k):
     )
 
 # Index of the block that defines root `r` of an AIR-L value, else -1.
+# local
 def xa_air_wproof_l_def_blk(fi, r):
     ve = xa_air_v_val_entry(r, fi[2])
     vb = (nth(3, ve) if pairp(ve) else None)
@@ -2804,6 +2915,7 @@ def xa_air_wproof_l_def_blk(fi, r):
 
 # True when the value `x` is proven a vector-family object on entry to block `b`: some block on its dominator chain
 # is entered only through the true edge of `l.eq (l.and (l.load X -5) 248) SUB` with a vector subtag `SUB`.
+# local
 def xa_air_wproof_l_vec_p(fi, x, b, steps):
     if ((b < 0) or (steps <= 0)):
         return None
@@ -2827,6 +2939,7 @@ def xa_air_wproof_l_vec_p(fi, x, b, steps):
 
 # True when root `x` carries a compiler-proven vector-family kind fact (a parameter or value fact H2L and the
 # closed-world analysis maintain; no AIR-L pass weakens it), so its count word at +3 is its length.
+# local
 def xa_air_wproof_l_vec_kind_p(fi, x):
     fs = xa_air_v_val_facts(x, fi[2])
     return al_or(
@@ -2847,6 +2960,7 @@ def xa_air_wproof_l_vec_kind_p(fi, x):
     )
 
 # True when the edge `p -> b` is the true edge of a vector subtag test of `x`.
+# local
 def xa_air_wproof_l_subtag_edge_p(fi, p, b, x):
     term = xa_air_blk_term(al_vec_ref(fi[1], p))
     targs = (None if (term is None) else xa_air_term_args(term))
@@ -2893,6 +3007,7 @@ def xa_air_wproof_l_subtag_edge_p(fi, p, b, x):
 
 # True when AIR-L value operand `op` is a fixnum by construction: a length routine result, an integer constant, an
 # `l.fix.word`, a value H2L tagged `fix`, or a join parameter every incoming argument of which is one of those.
+# local
 def xa_air_wproof_l_fix_p(fi, op):
     ins = xa_air_wproof_l_def(fi, op)
     r = xa_air_h2l_vs_root(op, fi[3])
@@ -2912,6 +3027,7 @@ def xa_air_wproof_l_fix_p(fi, op):
         )
 
 # True when argument `j` of every incoming edge of `eds` has a fixnum-producing definition.
+# local
 def xa_air_wproof_l_fix_eds_p(fi, eds, j):
     if (eds is None):
         return True
@@ -2931,6 +3047,7 @@ def xa_air_wproof_l_fix_eds_p(fi, eds, j):
         return None
 
 # True when AIR-L instruction `ins` always defines a fixnum (see xa-air-wproof-l-fix-p).
+# local
 def xa_air_wproof_l_fix_def_p(ins):
     o = str(xa_air_inst_op(ins))
     cn = xa_air_wproof_rt_name(ins)
@@ -2949,11 +3066,13 @@ def xa_air_wproof_l_fix_def_p(ins):
 
 # True when block `b` (where the result of the checked `l.{add,sub,mul}.ovf` instruction `ovf` is used) is dominated
 # by that operation's no-overflow (false) flag edge: some block on `b`'s dominator chain is entered only through it.
+# local
 def xa_air_wproof_l_noovf_p(fi, ovf, b):
     fl = nth(1, xa_air_inst_dsts(ovf))
     return (xa_air_wproof_l_noovf_at(fi, head(fl), b, 64) if pairp(fl) else None)
 
 # Dominator walk of xa-air-wproof-l-noovf-p for flag name `flag` from block `b`.
+# local
 def xa_air_wproof_l_noovf_at(fi, flag, b, steps):
     if ((not numberp(b)) or (b < 0) or (steps <= 0)):
         return None
@@ -2973,6 +3092,7 @@ def xa_air_wproof_l_noovf_at(fi, flag, b, steps):
                 return xa_air_wproof_l_noovf_at(fi, flag, d, al_wrap((steps - 1)))
 
 # True when the edge `p -> b` is the false edge of a `br` on the variable `flag`.
+# local
 def xa_air_wproof_l_false_edge_p(fi, p, b, flag):
     term = xa_air_blk_term(al_vec_ref(fi[1], p))
     targs = (None if (term is None) else xa_air_term_args(term))
@@ -2991,6 +3111,7 @@ def xa_air_wproof_l_false_edge_p(fi, p, b, flag):
     )
 
 # Linear sum `ea + s*eb` of two normal forms (`s` = 1 or -1), nil past the Pillar C bound.
+# local
 def xa_air_wproof_nf_add(ea, eb, s):
     if ((ea is None) or (eb is None)):
         return None
@@ -3000,6 +3121,7 @@ def xa_air_wproof_nf_add(ea, eb, s):
         return xa_air_lin_sub(ea, eb, 0)
 
 # Normal form `k * e`, nil past the bound.
+# local
 def xa_air_wproof_nf_scale(e, k, acc):
     if (e is None):
         return None
@@ -3007,6 +3129,7 @@ def xa_air_wproof_nf_scale(e, k, acc):
         return xa_air_wproof_nf_scale_ts(tail(e), k, (k * head(e)), None)
 
 # Scale loop of xa-air-wproof-nf-scale over terms `ts`.
+# local
 def xa_air_wproof_nf_scale_ts(ts, k, c0, acc):
     if (not al_truthy(xa_air_lin_ok_p(c0))):
         return None
@@ -3019,6 +3142,7 @@ def xa_air_wproof_nf_scale_ts(ts, k, c0, acc):
 
 # Exact normal form of the AIR-L `val` operand `op` (a fixnum value over length roots), or nil; `fuel` bounds the
 # definition chain (joins evaluate every incoming argument and must agree).
+# local
 def xa_air_wproof_l_eval(fi, op, fuel):
     r = xa_air_h2l_vs_root(op, fi[3])
     ins = (None if ((r is None) or (fuel <= 0)) else xa_air_h2l_vs_def_inst(r, fi[2], fi[1]))
@@ -3065,14 +3189,17 @@ def xa_air_wproof_l_eval(fi, op, fuel):
         return None
 
 # Sub-evaluation step of xa-air-wproof-l-eval with one unit of fuel spent (keeps the walk tail-call shaped).
+# local
 def xa_air_wproof_l_ev(fi, op, fuel):
     return xa_air_wproof_l_eval(fi, op, al_wrap((fuel - 1)))
 
 # Sub-evaluation step of xa-air-wproof-l-ieval with one unit of fuel spent.
+# local
 def xa_air_wproof_l_iev(fi, op, fuel):
     return xa_air_wproof_l_ieval(fi, op, al_wrap((fuel - 1)))
 
 # Normal form of a multiplication by an integer constant (either operand order), or nil.
+# local
 def xa_air_wproof_l_eval_mul(fi, a, b, fuel):
     ea = xa_air_wproof_l_eval(fi, a, al_wrap((fuel - 1)))
     eb = xa_air_wproof_l_eval(fi, b, al_wrap((fuel - 1)))
@@ -3086,6 +3213,7 @@ def xa_air_wproof_l_eval_mul(fi, a, b, fuel):
         return None
 
 # Normal form of block parameter `r`: every incoming edge's argument at its position evaluates to one equal form.
+# local
 def xa_air_wproof_l_eval_param(fi, r, fuel):
     pd = xa_sb_get_val(r, head(fi[4]))
     eds = (
@@ -3099,6 +3227,7 @@ def xa_air_wproof_l_eval_param(fi, r, fuel):
         return xa_air_wproof_l_eval_eds(fi, eds, tail(pd), fuel, None, True)
 
 # Common normal form of argument `j` over incoming edges `eds`, or nil when one differs or does not evaluate.
+# local
 def xa_air_wproof_l_eval_eds(fi, eds, j, fuel, acc, first):
     if (eds is None):
         return acc
@@ -3124,6 +3253,7 @@ def xa_air_wproof_l_eval_eds(fi, eds, j, fuel, acc, first):
 # `(scale . form)` of the raw AIR-L `i64` operand `op`, whose value is `scale * form` (scale 8 for fixnum value words,
 # 1 for raw counts), or nil. A checked `*.ovf` result counts only where its no-overflow edge dominates the context
 # block (slot 8), and `l.shl 3` only over a small form that cannot wrap.
+# local
 def xa_air_wproof_l_ieval(fi, op, fuel):
     ins = (None if (fuel <= 0) else xa_air_wproof_l_def(fi, op))
     o = ("" if (ins is None) else str(xa_air_inst_op(ins)))
@@ -3174,6 +3304,7 @@ def xa_air_wproof_l_ieval(fi, op, fuel):
 
 # `(scale . form)` of an AIR-L integer add or subtract: both operands at one scale, or an immediate (either order for
 # an add) divisible by the scale; a wrapping `l.add` only over small length forms (no `i64` wrap is possible).
+# local
 def xa_air_wproof_l_ieval_add(fi, o, args0, fuel):
     args = (
         [nth(1, args0), nth(0, args0)]
@@ -3207,6 +3338,7 @@ def xa_air_wproof_l_ieval_add(fi, o, args0, fuel):
 
 # `(scale . form)` of a checked AIR-L multiply by an immediate (either order): `m * scale * form`, at scale 8 when that
 # factor is a multiple of 8, else at scale 1.
+# local
 def xa_air_wproof_l_ieval_mul(fi, args, fuel):
     a = nth(0, args)
     b = nth(1, args)
@@ -3231,6 +3363,7 @@ def xa_air_wproof_l_ieval_mul(fi, args, fuel):
 
 # True for a normal form whose raw `i64` sum of two or `l.shl 3` scaling cannot wrap: at most 4 terms, coefficient
 # magnitudes summing to at most 1024, and a Pillar C bounded constant (lengths stay below 2^48, value below 2^59).
+# local
 def xa_air_wproof_small_nf_p(e):
     return (
         (
@@ -3243,6 +3376,7 @@ def xa_air_wproof_small_nf_p(e):
     )
 
 # Sum of the coefficient magnitudes of `ts` (from `acc`).
+# local
 def xa_air_wproof_small_ts_p(ts, acc):
     if (ts is None):
         return acc
@@ -3250,6 +3384,7 @@ def xa_air_wproof_small_ts_p(ts, acc):
         return xa_air_wproof_small_ts_p(tail(ts), (acc + ((0 - tail(head(ts))) if (tail(head(ts)) < 0) else tail(head(ts)))))
 
 # Relations the AIR-L condition `c-op` having value `truth` establishes (the H2L lowering patterns of `h.num.eq`).
+# local
 def xa_air_wproof_l_cond_rels(fi, c_op, truth):
     ins = xa_air_wproof_l_def(fi, c_op)
     r = (xa_air_h2l_vs_root(c_op, fi[3]) if (ins is None) else None)
@@ -3259,6 +3394,7 @@ def xa_air_wproof_l_cond_rels(fi, c_op, truth):
         return xa_air_wproof_l_cmp_rels(fi, ins, truth)
 
 # Relations of a `b1` join parameter `r`: those every incoming argument establishes with value `truth`.
+# local
 def xa_air_wproof_l_join_rels(fi, r, truth):
     pd = xa_sb_get_val(r, head(fi[4]))
     eds = (
@@ -3272,6 +3408,7 @@ def xa_air_wproof_l_join_rels(fi, r, truth):
         return xa_air_wproof_l_join_eds(fi, eds, tail(pd), truth, None, True)
 
 # Intersection over incoming edges `eds` of the relations their argument `j` establishes.
+# local
 def xa_air_wproof_l_join_eds(fi, eds, j, truth, acc, first):
     if (eds is None):
         return acc
@@ -3288,6 +3425,7 @@ def xa_air_wproof_l_join_eds(fi, eds, j, truth, acc, first):
             return xa_air_wproof_l_join_eds(fi, tail(eds), j, truth, (rs if al_truthy(first) else xa_air_wproof_rels_and(acc, rs, None)), None)
 
 # Relations of one AIR-L comparison instruction `ins` with value `truth`.
+# local
 def xa_air_wproof_l_cmp_rels(fi0, ins, truth):
     fi = (
         fi0
@@ -3328,6 +3466,7 @@ def xa_air_wproof_l_cmp_rels(fi0, ins, truth):
         return None
 
 # `(list ea - eb)` when both forms exist and the difference has a length term, else nil.
+# local
 def xa_air_wproof_l_diff_rel(ea, eb):
     d = (None if ((ea is None) or (eb is None)) else xa_air_lin_sub(ea, eb, 0))
     if (pairp(d) and pairp(tail(d))):
@@ -3337,6 +3476,7 @@ def xa_air_wproof_l_diff_rel(ea, eb):
 
 # W1 relation of the AIR-L value `r` defined by a surviving `*-vec-make N fill` (`len(r) = eval(N)`), or by the
 # lowered `h.vec.new` (a plain vector `l.alloc` with subtag 104 whose count word holds `k`: `len(r) = k`), else nil.
+# local
 def xa_air_wproof_l_ctor_rel(fi, r):
     ins = xa_air_h2l_vs_def_inst(r, fi[2], fi[1])
     cn = xa_air_wproof_rt_name(ins)
@@ -3371,6 +3511,7 @@ def xa_air_wproof_drop_clause(attrs, acc):
         return xa_air_wproof_drop_clause(tail(attrs), cons(head(attrs), acc))
 
 # Entry facts `(I . canon)` that the witness list `wits` (`(I KIND FACT)`) claims.
+# local
 def xa_air_wproof_wit_facts(wits, acc):
     if (wits is None):
         return reverse(acc)
@@ -3389,6 +3530,7 @@ def xa_air_wproof_wit_facts(wits, acc):
 # call operands `args` and `wproof` clause `cl`, re-derives every claimed fact from the final AIR-L: W1/W2 relations
 # through xa-air-wproof-site-facts (a `shape` fact by containment of its atoms), and W3 only from the entry facts of a
 # `(wproof-body twin ...)` function whose parameters block 0 never rebinds and whose entry reaches the site kill-free.
+# local
 def xa_air_wproof_l_site_ok_p(fi, b, i, args, cl, ins):
     wits = (tail(nth(2, cl)) if (pairp(cl) and pairp(tail(cl)) and pairp(nth(2, cl))) else None)
     need = xa_air_wproof_wit_facts(wits, None)
@@ -3410,6 +3552,7 @@ def xa_air_wproof_l_site_ok_p(fi, b, i, args, cl, ins):
 # Checked operands, callee and attributes of one AIR-L call site `(callee-op args attrs)`: unchanged when its clause
 # re-derives (operand names refreshed in `ops`), else demoted to the checked same-rep partner without a clause;
 # `strict` collects an error instead of demoting. Returns `(vec args attrs err)`.
+# local
 def xa_air_wproof_l_site(fi, b, i, args, attrs, ins, strict):
     cn = xa_air_v_callee_name(args)
     cl = xa_air_wproof_clause_of(attrs)
@@ -3443,6 +3586,7 @@ def xa_air_wproof_l_site(fi, b, i, args, attrs, ins, strict):
 
 # True when operands `args` of opcode `op` are a direct call of a worker in `ws` (the twins the gate retargeted this
 # function to, plus every module twin for the backstop); a merely worker-named user function is never a worker.
+# local
 def xa_air_wproof_worker_call_p(op, args, ws):
     return (
         (
@@ -3462,6 +3606,7 @@ def xa_air_wproof_worker_call_p(op, args, ws):
     )
 
 # Worker set of function `fn`: the targets its `wproof-calls` attribute names, added to `acc`.
+# local
 def xa_air_wproof_fn_workers(fn, acc):
     return xa_air_wproof_names_set(xa_air_wproof_calls_of(fn), acc)
 
@@ -3470,6 +3615,7 @@ def xa_air_wproof_calls_of(fn):
     return xa_air_wproof_attr_tail(xa_air_fn_attrs(fn), "wproof-calls")
 
 # Tail (after the key) of the first list attribute `(key ...)` of `attrs`, else nil.
+# local
 def xa_air_wproof_attr_tail(attrs, k):
     if (attrs is None):
         return None
@@ -3479,6 +3625,7 @@ def xa_air_wproof_attr_tail(attrs, k):
         return xa_air_wproof_attr_tail(tail(attrs), k)
 
 # Set `acc` with every string of `xs` added.
+# local
 def xa_air_wproof_names_set(xs, acc):
     if (xs is None):
         return acc
@@ -3486,11 +3633,13 @@ def xa_air_wproof_names_set(xs, acc):
         return xa_air_wproof_names_set(tail(xs), (xa_sb_put(head(xs), True, acc) if stringp(head(xs)) else acc))
 
 # True when some instruction or terminator of `fn` calls a worker of `ws` or carries a `wproof` clause.
+# local
 def xa_air_wproof_l_has_sites_p(fn, ws):
     blocks = xa_air_fn_blocks(fn)
     return xa_air_wproof_l_has_blks(blocks, 0, al_len(blocks), ws)
 
 # Scan of blocks `b..nb-1` for xa-air-wproof-l-has-sites-p.
+# local
 def xa_air_wproof_l_has_blks(blocks, b, nb, ws):
     if (b >= nb):
         return None
@@ -3514,6 +3663,7 @@ def xa_air_wproof_l_has_blks(blocks, b, nb, ws):
         )
 
 # Scan of instructions `i..n-1` for xa-air-wproof-l-has-sites-p.
+# local
 def xa_air_wproof_l_has_insts(insts, i, n, ws):
     if (i >= n):
         return None
@@ -3529,6 +3679,7 @@ def xa_air_wproof_l_has_insts(insts, i, n, ws):
         return xa_air_wproof_l_has_insts(insts, al_wrap((i + 1)), n, ws)
 
 # Checked copies of instructions `i..n-1` of block `b`: `(insts . errs)`.
+# local
 def xa_air_wproof_l_insts(fi, insts, i, n, b, ins, strict, acc, errs):
     if (i >= n):
         return cons(reverse(acc), errs)
@@ -3562,6 +3713,7 @@ def xa_air_wproof_l_insts(fi, insts, i, n, b, ins, strict, acc, errs):
         ), (cons(r[2], errs) if ((not (r is None)) and stringp(r[2])) else errs))
 
 # Checked copies of blocks `b..nb-1`: `(blocks . errs)`.
+# local
 def xa_air_wproof_l_blks(fi, b, nb, ins, strict, acc, errs):
     if (b >= nb):
         return cons(reverse(acc), errs)
@@ -3603,6 +3755,7 @@ def xa_air_wproof_l_blks(fi, b, nb, ins, strict, acc, errs):
 
 # `(fn' . errs)` after re-deriving every `wproof` site of AIR-L function `fn` whose callee is in the worker set `ws`
 # or that carries a clause (demoting, or with `strict` reporting).
+# local
 def xa_air_wproof_l_run(fn, strict, ws):
     if (not al_truthy(xa_air_wproof_l_has_sites_p(fn, ws))):
         return cons(fn, None)
@@ -3632,6 +3785,7 @@ def xa_air_wproof_l_check(lfn):
     return head(xa_air_wproof_l_run(lfn, None, xa_air_wproof_fn_workers(lfn, {})))
 
 # Symbol operands of `ops` naming a worker of `ws` outside the callee position (C-U2), as errors consed onto `acc`.
+# local
 def xa_air_wproof_u2_ops(ops, fname, ws, acc):
     if (ops is None):
         return acc
@@ -3649,6 +3803,7 @@ def xa_air_wproof_u2_ops(ops, fname, ws, acc):
         ))
 
 # C-U2 errors of blocks `b..nb-1`: a worker of `ws` named by any operand other than a direct call's callee.
+# local
 def xa_air_wproof_u2_blks(blocks, b, nb, fname, ws, acc):
     if (b >= nb):
         return acc
@@ -3667,6 +3822,7 @@ def xa_air_wproof_u2_blks(blocks, b, nb, fname, ws, acc):
         return xa_air_wproof_u2_blks(blocks, al_wrap((b + 1)), nb, fname, ws, xa_air_wproof_u2_insts(xa_air_blk_insts(blk), 0, fname, ws, a1))
 
 # C-U2 errors of instructions `i..`.
+# local
 def xa_air_wproof_u2_insts(insts, i, fname, ws, acc):
     if (i >= al_len(insts)):
         return acc
@@ -3683,6 +3839,7 @@ def xa_air_wproof_u2_insts(insts, i, fname, ws, acc):
 # every call of a worker (a module twin or a target the function's `wproof-calls` names) must re-derive its `wproof`
 # clause (rejecting instead of demoting), no operand names a worker outside a direct call, and the claim facts obey
 # xa-air-wproof-fact-errs; errors are consed onto `errs`.
+# local
 def xa_air_wproof_verify_fns(fns, tm, errs):
     if (fns is None):
         return errs
@@ -3706,6 +3863,7 @@ def xa_air_wproof_verify_fns(fns, tm, errs):
         return xa_air_wproof_verify_fns(tail(fns), tm, e4)
 
 # Map of every twin of `fns` (name -> its `wproof-body` entry facts).
+# local
 def xa_air_wproof_twin_map(fns, acc):
     if (fns is None):
         return acc
@@ -3715,6 +3873,7 @@ def xa_air_wproof_twin_map(fns, acc):
 
 # Errors for the sites among `ops`-carrying instructions `xs` (instructions or terminators as `(op args attrs)`)
 # whose clause facts differ from the entry list of the twin they enter (`tm`).
+# local
 def xa_air_wproof_xchk(xs, tm, fname, acc):
     if (xs is None):
         return acc
@@ -3741,6 +3900,7 @@ def xa_air_wproof_xchk(xs, tm, fname, acc):
         ))
 
 # `(op args attrs)` triples of every instruction and terminator of blocks `b..nb-1`.
+# local
 def xa_air_wproof_triples(blocks, b, nb, acc):
     if (b >= nb):
         return acc
@@ -3769,6 +3929,7 @@ def xa_air_wproof_verify_mod(fns, errs):
     return xa_air_wproof_verify_xmod(fns, tm, xa_air_wproof_verify_fns(fns, tm, errs))
 
 # Cross-check loop of xa-air-wproof-verify-mod.
+# local
 def xa_air_wproof_verify_xmod(fns, tm, errs):
     if ((fns is None) or al_num_eq(al_len(tm), 0)):
         return errs
@@ -3781,6 +3942,7 @@ def xa_air_wproof_verify_xmod(fns, tm, errs):
         ))
 
 # True when a parameter of `ps` carries an internal `cert` wrapper.
+# local
 def xa_air_wproof_cert_left_p(ps):
     if (ps is None):
         return None
@@ -3790,6 +3952,7 @@ def xa_air_wproof_cert_left_p(ps):
         return xa_air_wproof_cert_left_p(tail(ps))
 
 # True when the fact list `fs` holds a `cert` wrapper.
+# local
 def xa_air_wproof_cert_in_p(fs):
     if (fs is None):
         return None
@@ -3800,6 +3963,7 @@ def xa_air_wproof_cert_in_p(fs):
 
 # True when instruction `i` of `insts` cannot kill a witness whose operand chain holds the roots of `own`: a safe
 # instruction (xa-air-wproof-safe-inst-p), or a store into a still-unescaped fresh allocation outside that chain.
+# local
 def xa_air_wproof_kf_inst_p(fi, own, insts, i):
     ins = al_vec_ref(insts, i)
     args = xa_air_inst_args(ins)
@@ -3834,6 +3998,7 @@ def xa_air_wproof_kf_inst_p(fi, own, insts, i):
 
 # True when instructions `k..i` of `insts` use the allocation `b` only as an `l.store` base: no tag, call, stored
 # value, address arithmetic or other alias of it exists yet, so a store into it cannot reach a witnessed value.
+# local
 def xa_air_wproof_noesc_p(fi, b, insts, k, i):
     x = (None if (k > i) else al_vec_ref(insts, k))
     as_ = (None if (x is None) else xa_air_inst_args(x))
@@ -3849,6 +4014,7 @@ def xa_air_wproof_noesc_p(fi, b, insts, k, i):
         return xa_air_wproof_noesc_p(fi, b, insts, al_wrap((k + 1)), i)
 
 # True when an operand of `ops` (nested lists included) is a variable whose root is `b`.
+# local
 def xa_air_wproof_esc_p(ops, b, subst):
     if (not pairp(ops)):
         return None
@@ -3861,6 +4027,7 @@ def xa_air_wproof_esc_p(ops, b, subst):
         return xa_air_wproof_esc_p(tail(ops), b, subst)
 
 # True when instructions `i..n-1` of `insts` are kill-free for the chain `own`.
+# local
 def xa_air_wproof_kf_insts_p(fi, own, insts, i, n):
     if (i >= n):
         return True
@@ -3989,6 +4156,7 @@ def xa_air_wproof_kf_p(fi, own, q, j, p, upto):
 # `(positions . own)` of the witness origins in the operand chains of `ops`: the `(b . i)` of every defining
 # non-`h.const` instruction (through refine/check substitution, operands and AIR-L join arguments), `own` the roots
 # seen; `l.tag X 5` owns `X` without walking its construction stores. 'bad past `fuel` or for an unknown position.
+# local
 def xa_air_wproof_anchors(fi, lvl, ops, fuel, own, acc):
     if (ops is None):
         return cons(acc, own)
@@ -4014,6 +4182,7 @@ def xa_air_wproof_anchors(fi, lvl, ops, fuel, own, acc):
                 return xa_air_wproof_anchors(fi, lvl, xa_append_fast(more, tail(ops)), al_wrap((fuel - 1)), map_put((map_put(own, tag_x, True) if stringp(tag_x) else own), r, True), (acc if (pos is None) else cons(pos, acc)))
 
 # Incoming arguments of AIR-L join parameter `r` over every edge (none for an entry or unknown parameter).
+# local
 def xa_air_wproof_join_args(fi, r):
     pd = xa_sb_get_val(r, head(fi[4]))
     eds = (
@@ -4024,6 +4193,7 @@ def xa_air_wproof_join_args(fi, r):
     return xa_air_wproof_nth_args(eds, tail(pd), None)
 
 # Argument `j` of each edge `(pred . args)` of `eds`.
+# local
 def xa_air_wproof_nth_args(eds, j, acc):
     if (eds is None):
         return acc
@@ -4033,6 +4203,7 @@ def xa_air_wproof_nth_args(eds, j, acc):
         return xa_air_wproof_nth_args(tail(eds), j, acc)
 
 # `(b . i)` of the instruction defining root `r`, else nil (O(1) via `valtbl` index with scan fallback).
+# local
 def xa_air_wproof_def_pos(fi, r):
     ve = xa_air_v_val_entry(r, fi[2])
     blocks = fi[1]
@@ -4064,6 +4235,7 @@ def xa_air_wproof_dst_idx(insts, i, r):
         return xa_air_wproof_dst_idx(insts, al_wrap((i + 1)), r)
 
 # True when the destination list `ds` names `r`.
+# local
 def xa_air_wproof_dsts_have_p(ds, r):
     if (ds is None):
         return None
@@ -4079,6 +4251,7 @@ def xa_air_wproof_ops_kf_p(fi, lvl, ops, b, i):
     return (xa_air_wproof_poss_kf_p(fi, tail(a), head(a), b, i) if (not al_eq(a, sym("bad"))) else None)
 
 # True when each origin `(q . j)` of `as` reaches the target kill-free.
+# local
 def xa_air_wproof_poss_kf_p(fi, own, as_, b, i):
     if (as_ is None):
         return True
@@ -4101,6 +4274,7 @@ def xa_air_wproof_any_shape_p(fs):
         return xa_air_wproof_any_shape_p(tail(fs))
 
 # Facts of `fs` without the raw `("shape" "*" ...)` site atom sets.
+# local
 def xa_air_wproof_cooked(fs, acc):
     if (fs is None):
         return reverse(acc)
@@ -4110,10 +4284,12 @@ def xa_air_wproof_cooked(fs, acc):
         return xa_air_wproof_cooked(tail(fs), cons(head(fs), acc))
 
 # Atom `"w:O:K:V"` of the word at tagged offset `o`.
+# local
 def xa_air_wproof_w_atom(o, k, v):
     return ("w:" + (str(o) + (":" + (k + (":" + v)))))
 
 # Struct symbol a constant operand names (`h.const (sym S)`, through `l.val.bits` on AIR-L), else nil.
+# local
 def xa_air_wproof_sym_of(fi, op):
     d = (xa_air_wproof_l_def(fi, op) if al_eq(xa_air_v_op_tag(op), sym("var")) else None)
     o = ("" if (d is None) else str(xa_air_inst_op(d)))
@@ -4126,6 +4302,7 @@ def xa_air_wproof_sym_of(fi, op):
         return None
 
 # Integer a constant operand names (an immediate or `h.const (i K)`), else nil.
+# local
 def xa_air_wproof_int_of(fi, op):
     d = (xa_air_wproof_l_def(fi, op) if al_eq(xa_air_v_op_tag(op), sym("var")) else None)
     a = (
@@ -4166,6 +4343,7 @@ def xa_air_wproof_obj_atoms(fi, r):
 
 # Atoms of the tagged allocation `xop` that `l.tag` defines as `r`: the `l.alloc (i SIZE) (i HDR)` in the same block
 # and every store into it between the allocation and the tag; nil when the pointer escapes before the tag.
+# local
 def xa_air_wproof_alloc_atoms(fi, r, xop):
     x = (xa_air_v_op_arg1(xop) if al_eq(xa_air_v_op_tag(xop), sym("var")) else None)
     ap = (None if (x is None) else xa_air_wproof_def_pos(fi, x))
@@ -4186,6 +4364,7 @@ def xa_air_wproof_alloc_atoms(fi, r, xop):
 
 # Atoms `acc` updated by the instructions `i..n-1` before the tag of allocation `x`: a constant store at a fixed
 # offset sets that word's atom, any other store there clears it, and any other use of `x` (an escape) gives nil.
+# local
 def xa_air_wproof_store_atoms(fi, insts, i, n, x, acc):
     if (i >= n):
         return acc
@@ -4215,6 +4394,7 @@ def xa_air_wproof_store_atoms(fi, insts, i, n, x, acc):
             return xa_air_wproof_store_atoms(fi, insts, al_wrap((i + 1)), n, x, acc)
 
 # Atoms of `as` that do not start with `pfx`.
+# local
 def xa_air_wproof_drop_pfx(as_, pfx, acc):
     if (as_ is None):
         return reverse(acc)
@@ -4313,6 +4493,7 @@ def xa_air_wproof_cond_atoms(fi, c_op, r, wit):
         return None
 
 # Atom of the equality `probe = konst` on root `r` (see xa-air-wproof-cond-atoms), else nil.
+# local
 def xa_air_wproof_eq_atom(fi, probe, konst, r):
     pr = xa_air_wproof_probe(fi, probe, r)
     k = (None if (pr is None) else xa_air_wproof_int_of(fi, konst))
@@ -4335,6 +4516,7 @@ def xa_air_wproof_eq_atom(fi, probe, konst, r):
         return None
 
 # Probe shape of operand `op` on root `r`: `("tag")`, `("sub")`, `("hsz")`, `("cnt8")`, `("cnt")` or `("w" O)`.
+# local
 def xa_air_wproof_probe(fi, op, r):
     d = xa_air_wproof_l_def(fi, op)
     o = ("" if (d is None) else str(xa_air_inst_op(d)))
@@ -4687,6 +4869,7 @@ def xa_air_l_r1w_fx_pass(blocks, b, nb, blkidx, rt0_p, in_m, chg):
             return xa_air_l_r1w_fx_pass(blocks, al_wrap((b + 1)), nb, blkidx, rt0_p, head(r), tail(r))
 
 # Bounded fixpoint of `xa-air-l-r1w-fx-pass` (skipped when `nb > 384` for bounded compile time on huge functions).
+# local
 def xa_air_l_r1w_fx_fix(blocks, nb, blkidx, rt0_p, in_m, rem):
     if ((rem <= 0) or (nb > 384)):
         return {}

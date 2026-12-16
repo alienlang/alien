@@ -35,7 +35,7 @@ func xaAirH2lF64SiteP(_ op: Any?, _ args: Any?) -> Any? {
 
 /// Propagate known kinds (fixnum immediates or typed variables) from a single predecessor's branch
 /// arguments to target block parameters.
-func xaAirH2lPropParamKinds(_ params: Any?, _ args: Any?, _ kindMap: Any?) -> Any? {
+private func xaAirH2lPropParamKinds(_ params: Any?, _ args: Any?, _ kindMap: Any?) -> Any? {
     if (params == nil || args == nil) {
         return kindMap
     } else {
@@ -131,7 +131,7 @@ func xaAirH2lMpEdgesArityP(_ edges: Any?, _ np: Any?) -> Any? {
 }
 
 /// Convert recorded edge list `((src . args) ...)` into a list of argument vectors for O(1) param indexing.
-func xaAirH2lMpEdgesVecs(_ edges: Any?, _ acc: Any?) -> Any? {
+private func xaAirH2lMpEdgesVecs(_ edges: Any?, _ acc: Any?) -> Any? {
     if edges == nil {
         return reverse(acc)
     } else {
@@ -141,7 +141,7 @@ func xaAirH2lMpEdgesVecs(_ edges: Any?, _ acc: Any?) -> Any? {
 
 /// Param blocks eligible for edge-based kind inference: (bname params edge-vecs) in forward block order for each
 /// non-entry, non-handler block that no instruction operand names and whose recorded edges all pass one arg per param.
-func xaAirH2lMpCands(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ emap: Any?, _ irefs: Any?, _ acc: Any?) -> Any? {
+private func xaAirH2lMpCands(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ emap: Any?, _ irefs: Any?, _ acc: Any?) -> Any? {
     if b >= nb {
         return reverse(acc)
     } else {
@@ -166,7 +166,7 @@ func xaAirH2lMpCands(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ emap: Any?, _ iref
 }
 
 /// Add the val-typed params of one candidate block that have no kind yet to the candidate set.
-func xaAirH2lMpCsetParams(_ ps: Any?, _ kindMap: Any?, _ acc: Any?) -> Any? {
+private func xaAirH2lMpCsetParams(_ ps: Any?, _ kindMap: Any?, _ acc: Any?) -> Any? {
     if ps == nil {
         return acc
     } else {
@@ -180,7 +180,7 @@ func xaAirH2lMpCsetParams(_ ps: Any?, _ kindMap: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Set of all not-yet-kinded params of the candidate blocks.
-func xaAirH2lMpCset(_ cands: Any?, _ kindMap: Any?, _ acc: Any?) -> Any? {
+private func xaAirH2lMpCset(_ cands: Any?, _ kindMap: Any?, _ acc: Any?) -> Any? {
     if cands == nil {
         return acc
     } else {
@@ -192,7 +192,7 @@ func xaAirH2lMpCset(_ cands: Any?, _ kindMap: Any?, _ acc: Any?) -> Any? {
 /// vector family, strings, symbols, maps and typed vectors; the `str`/`sym` kind aliases of `h.check` canonicalize),
 /// else nil. A param every edge feeds a boxed `f64` (an `if`/`cond` join of f64 arms, a loop-carried float) becomes an
 /// `f64` param: its consumers take the inline unboxed path and `xa-air-h2l-fp-select` may unbox it entirely.
-func xaAirH2lMpKind(_ k: Any?) -> Any? {
+private func xaAirH2lMpKind(_ k: Any?) -> Any? {
     if k == "str" {
         return "string"
     } else if k == "sym" {
@@ -225,23 +225,23 @@ func xaAirH2lMpKind(_ k: Any?) -> Any? {
 }
 
 /// True for the members of the numeric family (`fix`, `bigint`, `int`, `f64`, `number`).
-func xaAirH2lMpNumFamP(_ k: Any?) -> Any? {
+private func xaAirH2lMpNumFamP(_ k: Any?) -> Any? {
     return (xaAirLIntKindP(k) != nil || k == "f64" || k == "number")
 }
 
 /// True for the members of the list family (`pair`, `nil`, `list`).
-func xaAirH2lMpListFamP(_ k: Any?) -> Any? {
+private func xaAirH2lMpListFamP(_ k: Any?) -> Any? {
     return (k == "pair" || k == "nil" || k == "list")
 }
 
 /// True for the members of the vector family (every one a tag-5 object with subtag 104, 120 or 152).
-func xaAirH2lMpVecFamP(_ k: Any?) -> Any? {
+private func xaAirH2lMpVecFamP(_ k: Any?) -> Any? {
     return (k == "vec" || k == "struct" || k == "raw-f64-struct" || k == "raw-i64-struct")
 }
 
 /// Kind of one edge argument under the current assumption: a propagated kind (`xa-air-h2l-mp-kind`; fixnum literals
 /// count as "fix"), 'top (undecided candidate param) or 'none.
-func xaAirH2lMpArgKind(_ a: Any?, _ kindMap: Any?, _ cset: Any?, _ pk: Any?) -> Any? {
+private func xaAirH2lMpArgKind(_ a: Any?, _ kindMap: Any?, _ cset: Any?, _ pk: Any?) -> Any? {
     let tg = xaAirVOpTag(a)
     if tg == "imm-i" {
         if xaAirLFixnumFits(xaAirVOpArg1(a)) != nil {
@@ -278,7 +278,7 @@ func xaAirH2lMpArgKind(_ a: Any?, _ kindMap: Any?, _ cset: Any?, _ pk: Any?) -> 
 
 /// Lattice join of edge kinds: 'top is the identity, 'none absorbs, equal kinds stay, two members of the list or vector
 /// family widen to `list` or `vec`, and any other pair is 'none.
-func xaAirH2lMpMeet(_ acc: Any?, _ k: Any?) -> Any? {
+private func xaAirH2lMpMeet(_ acc: Any?, _ k: Any?) -> Any? {
     if k == "top" {
         return acc
     } else if acc == "top" {
@@ -301,7 +301,7 @@ func xaAirH2lMpMeet(_ acc: Any?, _ k: Any?) -> Any? {
 }
 
 /// Meet of argument j over every edge argument vector.
-func xaAirH2lMpEdgesMeet(_ edges: Any?, _ j: Any?, _ kindMap: Any?, _ cset: Any?, _ pk: Any?, _ acc: Any?) -> Any? {
+private func xaAirH2lMpEdgesMeet(_ edges: Any?, _ j: Any?, _ kindMap: Any?, _ cset: Any?, _ pk: Any?, _ acc: Any?) -> Any? {
     if (edges == nil || acc == "none") {
         return acc
     } else {
@@ -318,7 +318,7 @@ func xaAirH2lMpEdgesMeet(_ edges: Any?, _ j: Any?, _ kindMap: Any?, _ cset: Any?
 
 /// Re-evaluate the candidate params of one block; returns (pk . changed). States only descend (top -> kind -> family
 /// kind -> none), so params already at `'none` are skipped immediately.
-func xaAirH2lMpUpdateParams(_ ps: Any?, _ j: Any?, _ edges: Any?, _ kindMap: Any?, _ cset: Any?, _ pk: Any?, _ changed: Any?) -> Any? {
+private func xaAirH2lMpUpdateParams(_ ps: Any?, _ j: Any?, _ edges: Any?, _ kindMap: Any?, _ cset: Any?, _ pk: Any?, _ changed: Any?) -> Any? {
     if ps == nil {
         return (pk, changed)
     } else {
@@ -343,7 +343,7 @@ func xaAirH2lMpUpdateParams(_ ps: Any?, _ j: Any?, _ edges: Any?, _ kindMap: Any
 }
 
 /// One pass over all candidate blocks; returns (pk . changed).
-func xaAirH2lMpPass(_ cands: Any?, _ kindMap: Any?, _ cset: Any?, _ pk: Any?, _ changed: Any?) -> Any? {
+private func xaAirH2lMpPass(_ cands: Any?, _ kindMap: Any?, _ cset: Any?, _ pk: Any?, _ changed: Any?) -> Any? {
     if cands == nil {
         return (pk, changed)
     } else {
@@ -354,7 +354,7 @@ func xaAirH2lMpPass(_ cands: Any?, _ kindMap: Any?, _ cset: Any?, _ pk: Any?, _ 
 }
 
 /// Iterate passes to the greatest fixpoint; a run that has not converged within `iters` passes infers nothing.
-func xaAirH2lMpFix(_ cands: Any?, _ kindMap: Any?, _ cset: Any?, _ pk: Any?, _ iters: Any?) -> Any? {
+private func xaAirH2lMpFix(_ cands: Any?, _ kindMap: Any?, _ cset: Any?, _ pk: Any?, _ iters: Any?) -> Any? {
     let r = xaAirH2lMpPass(cands, kindMap, cset, pk, nil)
     if r.1 == nil {
         return r.0
@@ -366,7 +366,7 @@ func xaAirH2lMpFix(_ cands: Any?, _ kindMap: Any?, _ cset: Any?, _ pk: Any?, _ i
 }
 
 /// Copy the params that settled on a concrete kind into the kind map.
-func xaAirH2lMpMerge(_ ks: Any?, _ pk: Any?, _ kindMap: Any?) -> Any? {
+private func xaAirH2lMpMerge(_ ks: Any?, _ pk: Any?, _ kindMap: Any?) -> Any? {
     if ks == nil {
         return kindMap
     } else {
@@ -379,7 +379,7 @@ func xaAirH2lMpMerge(_ ks: Any?, _ pk: Any?, _ kindMap: Any?) -> Any? {
 /// every incoming terminator edge passes, with params passed around a cycle optimistically assumed to agree until some
 /// edge disagrees (`sc` is the edge pair from xa-air-h2l-scan-meta). Lets h2l drop tag checks on loop-carried typed counters,
 /// accumulators and lists (a `list` param tested non-nil is a pair).
-func xaAirH2lPropMultiPred(_ blocks: Any?, _ nb: Any?, _ sc: Any?, _ kindMap: Any?) -> Any? {
+private func xaAirH2lPropMultiPred(_ blocks: Any?, _ nb: Any?, _ sc: Any?, _ kindMap: Any?) -> Any? {
     let cands = xaAirH2lMpCands(blocks, 1, nb, sc.0, sc.1, nil)
     let cset = xaAirH2lMpCset(cands, kindMap, [:])
     if Int64(cset.count) == 0 {
@@ -393,7 +393,7 @@ func xaAirH2lPropMultiPred(_ blocks: Any?, _ nb: Any?, _ sc: Any?, _ kindMap: An
 /// Classify an instruction as an inline unboxed-f64 consumer (`'unbox`, `'sqrt` (one f64 operand: `f64sqrt`,
 /// `f64->bits`, `f64->int` or `int`), `'f64-to-str`, `'f64-set`, `'f64-push` (an inline float append), `'bin` or the
 /// `f64-vec-axpy` / `f64-vec-scale` scalar kinds of `xa-air-h2l-f64v-sc-site`) that can read `f64-unbox-map` directly.
-func xaAirH2lIsF64ConsumerOpP(_ op: Any?, _ args: Any?, _ dsts: Any?, _ attrs: Any?, _ valtbl: Any?) -> Any? {
+private func xaAirH2lIsF64ConsumerOpP(_ op: Any?, _ args: Any?, _ dsts: Any?, _ attrs: Any?, _ valtbl: Any?) -> Any? {
     if (op == "h.f64.unbox" &&
         xaListLen(args) == 1 &&
         pairp(dsts) &&
@@ -461,7 +461,7 @@ func xaAirH2lIsF64ConsumerOpP(_ op: Any?, _ args: Any?, _ dsts: Any?, _ attrs: A
 
 /// Check whether an instruction produces a boxed `f64` (`h.f64.box`, known-f64 `f64` math/sqrt, `rt_b_f64`, a
 /// typed `f64-vec` element read, or `f64-vec-sum` / `f64-vec-dot`) eligible for box elision.
-func xaAirH2lIsF64BoxCandP(_ op: Any?, _ args: Any?, _ origArgs: Any?, _ dsts: Any?, _ attrs: Any?, _ valtbl: Any?, _ blocks: Any?, _ kmap: Any?) -> Any? {
+private func xaAirH2lIsF64BoxCandP(_ op: Any?, _ args: Any?, _ origArgs: Any?, _ dsts: Any?, _ attrs: Any?, _ valtbl: Any?, _ blocks: Any?, _ kmap: Any?) -> Any? {
     if !(pairp(dsts) && dsts.1 == nil) {
         return nil
     } else {
@@ -619,7 +619,7 @@ func xaAirH2lMarkF64Arg(_ opnd: Any?, _ origOpnd: Any?, _ b: Any?, _ otherOp: An
 
 /// Scan a block's instructions to mark every SSA value that escapes an intra-block unboxed f64 consumer
 /// as `must-box`.
-func xaAirH2lScanF64UsesInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ b: Any?, _ valtbl: Any?, _ subst: Any?, _ defBlk: Any?, _ kmap: Any?, _ pbox: Any?, _ mustBox: Any?) -> Any? {
+private func xaAirH2lScanF64UsesInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ b: Any?, _ valtbl: Any?, _ subst: Any?, _ defBlk: Any?, _ kmap: Any?, _ pbox: Any?, _ mustBox: Any?) -> Any? {
     if i >= n {
         return mustBox
     } else {
@@ -740,7 +740,7 @@ func xaAirH2lScanF64UsesInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ b: Any?, _ 
 
 /// Mark the edge arguments of one `blk-ref` as `must-box`, except an argument defined in this block `b` that flows into
 /// an unboxed f64 parameter (`conv`): its raw value is still in the block's `f64-unbox-map` at the terminator.
-func xaAirH2lFpMarkEdgeArgs(_ args: Any?, _ qs: Any?, _ b: Any?, _ subst: Any?, _ defBlk: Any?, _ conv: Any?, _ mustBox: Any?) -> Any? {
+private func xaAirH2lFpMarkEdgeArgs(_ args: Any?, _ qs: Any?, _ b: Any?, _ subst: Any?, _ defBlk: Any?, _ conv: Any?, _ mustBox: Any?) -> Any? {
     if args == nil {
         return mustBox
     } else {
@@ -787,7 +787,7 @@ func xaAirH2lFpMarkTerm(_ ops: Any?, _ b: Any?, _ subst: Any?, _ defBlk: Any?, _
 
 /// Scan all instructions and terminators of a function to compute the complete `must-box` set for f64
 /// box-elision analysis.
-func xaAirH2lScanF64UsesBlks(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ valtbl: Any?, _ subst: Any?, _ defBlk: Any?, _ kmap: Any?, _ conv: Any?, _ bpm: Any?, _ pbox: Any?, _ mustBox: Any?) -> Any? {
+private func xaAirH2lScanF64UsesBlks(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ valtbl: Any?, _ subst: Any?, _ defBlk: Any?, _ kmap: Any?, _ conv: Any?, _ bpm: Any?, _ pbox: Any?, _ mustBox: Any?) -> Any? {
     if b >= nb {
         return mustBox
     } else {
@@ -868,7 +868,7 @@ private func xaAirH2lF64ElideSet(_ blocks: Any?, _ nb: Any?, _ valtbl: Any?, _ s
 }
 
 /// Drop candidates used by an instruction or terminator of another block.
-func xaAirH2lLocalfPrune(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ cands: Any?) -> Any? {
+private func xaAirH2lLocalfPrune(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ cands: Any?) -> Any? {
     if b >= nb {
         return cands
     } else {
@@ -885,7 +885,7 @@ func xaAirH2lLocalfPrune(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ cands: Any?) -
 }
 
 /// Prune over one block's instruction operands.
-func xaAirH2lLocalfPruneInsts(_ insts: Any?, _ i: Any?, _ b: Any?, _ cands: Any?) -> Any? {
+private func xaAirH2lLocalfPruneInsts(_ insts: Any?, _ i: Any?, _ b: Any?, _ cands: Any?) -> Any? {
     if i >= Int64(insts.count) {
         return cands
     } else {
@@ -899,7 +899,7 @@ func xaAirH2lLocalfPruneInsts(_ insts: Any?, _ i: Any?, _ b: Any?, _ cands: Any?
 }
 
 /// Prune over an operand list (nested `blk-ref`/`sw-arm` arguments included).
-func xaAirH2lLocalfPruneOps(_ ops: Any?, _ b: Any?, _ cands: Any?) -> Any? {
+private func xaAirH2lLocalfPruneOps(_ ops: Any?, _ b: Any?, _ cands: Any?) -> Any? {
     if ops == nil {
         return cands
     } else {
@@ -972,7 +972,7 @@ private func xaAirH2lFpEdgesOkP(_ edges: Any?, _ ps: Any?, _ blocks: Any?, _ kma
 }
 
 /// True when every edge argument bound to an `f64`-kind parameter is a known `f64` variable.
-func xaAirH2lFpArgsKnownP(_ args: Any?, _ ps: Any?, _ kmap: Any?) -> Any? {
+private func xaAirH2lFpArgsKnownP(_ args: Any?, _ ps: Any?, _ kmap: Any?) -> Any? {
     if (args == nil || ps == nil) {
         return true
     } else if (xaSbGetVal(nth(0, ps.0), kmap) == "f64" && !(xaSbGetVal(xaAirVOpArg1(args.0), kmap) == "f64")) {
@@ -983,7 +983,7 @@ func xaAirH2lFpArgsKnownP(_ args: Any?, _ ps: Any?, _ kmap: Any?) -> Any? {
 }
 
 /// Add a block's `val` parameters whose kind is `f64` to the candidate set.
-func xaAirH2lFpCandParams(_ ps: Any?, _ kmap: Any?, _ acc: Any?) -> Any? {
+private func xaAirH2lFpCandParams(_ ps: Any?, _ kmap: Any?, _ acc: Any?) -> Any? {
     if ps == nil {
         return acc
     } else {
@@ -1027,7 +1027,7 @@ private func xaAirH2lFpCands(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ emap: Any?
 }
 
 /// Mark every candidate variable occurring anywhere in an operand stack (nested `blk-ref`/`sw-arm` included) as bad.
-func xaAirH2lFpBadOps(_ stk: Any?, _ cands: Any?, _ bad: Any?) -> Any? {
+private func xaAirH2lFpBadOps(_ stk: Any?, _ cands: Any?, _ bad: Any?) -> Any? {
     if stk == nil {
         return bad
     } else {
@@ -1053,7 +1053,7 @@ func xaAirH2lFpBadOps(_ stk: Any?, _ cands: Any?, _ bad: Any?) -> Any? {
 
 /// A candidate operand of a binary f64 op stays raw only when the other operand is known f64 (else the op's cold
 /// runtime fallback would need the box).
-func xaAirH2lFpBinOpnd(_ opnd: Any?, _ other: Any?, _ otherOrig: Any?, _ cands: Any?, _ kmap: Any?, _ bad: Any?) -> Any? {
+private func xaAirH2lFpBinOpnd(_ opnd: Any?, _ other: Any?, _ otherOrig: Any?, _ cands: Any?, _ kmap: Any?, _ bad: Any?) -> Any? {
     if (xaAirVOpTag(opnd) == "var" &&
         (xaSbHasP(xaAirVOpArg1(opnd), cands)) != nil &&
         !((xaAirH2lOpIsKindP(other, kmap, "f64")) != nil ||
@@ -1066,7 +1066,7 @@ func xaAirH2lFpBinOpnd(_ opnd: Any?, _ other: Any?, _ otherOrig: Any?, _ cands: 
 
 /// Scan one block's instructions: candidates are fine as inline f64 consumer operands, bad anywhere else (a refinement
 /// the H->L substitution collapses is no use; a narrowing one stays an instruction reading the box).
-func xaAirH2lFpScanInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ subst: Any?, _ valtbl: Any?, _ cands: Any?, _ kmap: Any?, _ bad: Any?) -> Any? {
+private func xaAirH2lFpScanInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ subst: Any?, _ valtbl: Any?, _ cands: Any?, _ kmap: Any?, _ bad: Any?) -> Any? {
     if i >= n {
         return bad
     } else {
@@ -1112,7 +1112,7 @@ func xaAirH2lFpScanInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ subst: Any?, _ v
 
 /// Record the edge uses of one `blk-ref`: a candidate passed to a candidate parameter depends on it, to anything
 /// else it is bad. Returns `(bad . deps)`.
-func xaAirH2lFpEdgeUses(_ args: Any?, _ qs: Any?, _ cands: Any?, _ bad: Any?, _ deps: Any?) -> Any? {
+private func xaAirH2lFpEdgeUses(_ args: Any?, _ qs: Any?, _ cands: Any?, _ bad: Any?, _ deps: Any?) -> Any? {
     if args == nil {
         return (bad, deps)
     } else {
@@ -1131,7 +1131,7 @@ func xaAirH2lFpEdgeUses(_ args: Any?, _ qs: Any?, _ cands: Any?, _ bad: Any?, _ 
 
 /// Scan terminator operands: edges via `xa-air-h2l-fp-edge-uses`, a lone candidate under `ret` is fine, anything else
 /// bad. Returns `(bad . deps)`.
-func xaAirH2lFpScanTerm(_ ops: Any?, _ cands: Any?, _ bpm: Any?, _ bad: Any?, _ deps: Any?) -> Any? {
+private func xaAirH2lFpScanTerm(_ ops: Any?, _ cands: Any?, _ bpm: Any?, _ bad: Any?, _ deps: Any?) -> Any? {
     if ops == nil {
         return (bad, deps)
     } else {
@@ -1148,12 +1148,12 @@ func xaAirH2lFpScanTerm(_ ops: Any?, _ cands: Any?, _ bpm: Any?, _ bad: Any?, _ 
 }
 
 /// True for a terminator that leaves the function (`ret`, `tailcall`, `trap`).
-func xaAirH2lFpExitOpP(_ top: Any?) -> Any? {
+private func xaAirH2lFpExitOpP(_ top: Any?) -> Any? {
     return (top == "ret" || top == "tailcall" || top == "trap")
 }
 
 /// Names of the blocks a terminator's operands branch to (`blk-ref`, also inside `sw-arm`).
-func xaAirH2lFpTermSuccs(_ ops: Any?, _ acc: Any?) -> Any? {
+private func xaAirH2lFpTermSuccs(_ ops: Any?, _ acc: Any?) -> Any? {
     if ops == nil {
         return acc
     } else if (pairp(ops.0) && ops.0.0 == "blk-ref") {
@@ -1166,7 +1166,7 @@ func xaAirH2lFpTermSuccs(_ ops: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Successor names of a block (its terminator's branch targets).
-func xaAirH2lFpBlkSuccs(_ blk: Any?) -> Any? {
+private func xaAirH2lFpBlkSuccs(_ blk: Any?) -> Any? {
     let term = xaAirBlkTerm(blk)
     if term == nil {
         return nil
@@ -1177,7 +1177,7 @@ func xaAirH2lFpBlkSuccs(_ blk: Any?) -> Any? {
 
 /// One backward pass adding to the final region `er` each block that leaves the function or (unless `exits-only`)
 /// only branches into `er`. Returns `(er . changed)`.
-func xaAirH2lFpErPass(_ blocks: Any?, _ b: Any?, _ exitsOnly: Any?, _ er: Any?, _ changed: Any?) -> Any? {
+private func xaAirH2lFpErPass(_ blocks: Any?, _ b: Any?, _ exitsOnly: Any?, _ er: Any?, _ changed: Any?) -> Any? {
     if b < 0 {
         return (er, changed)
     } else {
@@ -1214,7 +1214,7 @@ func xaAirH2lFpEr(_ blocks: Any?, _ nb: Any?, _ irefs: Any?, _ er: Any?) -> Any?
 }
 
 /// The final-region blocks reachable from the names of `stk`, as a set.
-func xaAirH2lFpErReach(_ stk: Any?, _ blocks: Any?, _ bidx: Any?, _ er: Any?, _ seen: Any?) -> Any? {
+private func xaAirH2lFpErReach(_ stk: Any?, _ blocks: Any?, _ bidx: Any?, _ er: Any?, _ seen: Any?) -> Any? {
     if stk == nil {
         return seen
     } else if ((xaSbHasP(stk.0, seen)) != nil || !((xaSbHasP(stk.0, er)) != nil) || bidx[stk.0] == nil) {
@@ -1232,7 +1232,7 @@ func xaAirH2lFpErReach(_ stk: Any?, _ blocks: Any?, _ bidx: Any?, _ er: Any?, _ 
 
 /// Box events of block `b`: the candidates its top re-boxes (`mat`) and the candidate its single-value `ret` returns
 /// (`r1`). Each event boxes its value afresh when the value's memo is `nil` (its box was elided).
-func xaAirH2lFpEvs(_ b: Any?, _ mat: Any?, _ r1: Any?) -> Any? {
+private func xaAirH2lFpEvs(_ b: Any?, _ mat: Any?, _ r1: Any?) -> Any? {
     let ms = xaSbGetVal(b, mat)
     let rv = xaSbGetVal(b, r1)
     if (rv == nil || (xaAirDualStrMemP(rv, ms)) != nil) {
@@ -1279,7 +1279,7 @@ func xaAirH2lFpMatBad(_ us: Any?, _ mat: Any?, _ r1: Any?, _ anc: Any?, _ al: An
 
 /// Resolve each event of `ps` against every other event of its block (`evs`) and every event of a later block
 /// (`later`, where the same candidate counts too).
-func xaAirH2lFpPairBad(_ ps: Any?, _ evs: Any?, _ later: Any?, _ anc: Any?, _ al: Any?, _ cands: Any?, _ ercs: Any?, _ acc: Any?) -> Any? {
+private func xaAirH2lFpPairBad(_ ps: Any?, _ evs: Any?, _ later: Any?, _ anc: Any?, _ al: Any?, _ cands: Any?, _ ercs: Any?, _ acc: Any?) -> Any? {
     if ps == nil {
         return acc
     } else {
@@ -1297,7 +1297,7 @@ func xaAirH2lFpPairBad(_ ps: Any?, _ evs: Any?, _ later: Any?, _ anc: Any?, _ al
 }
 
 /// Resolve the events of `p` and of each name of `qs`.
-func xaAirH2lFpClashAll(_ p: Any?, _ qs: Any?, _ anc: Any?, _ al: Any?, _ cands: Any?, _ ercs: Any?, _ acc: Any?) -> Any? {
+private func xaAirH2lFpClashAll(_ p: Any?, _ qs: Any?, _ anc: Any?, _ al: Any?, _ cands: Any?, _ ercs: Any?, _ acc: Any?) -> Any? {
     if qs == nil {
         return acc
     } else {
@@ -1316,7 +1316,7 @@ func xaAirH2lFpClashAll(_ p: Any?, _ qs: Any?, _ anc: Any?, _ al: Any?, _ cands:
 /// Resolve two box events of `p` and `q`: when `q` is `p` the candidate stays boxed (`bad`, as before), else the
 /// shared final-region ancestry and the origins of each loop-region alias between an ancestor of each keep their box
 /// (`xa-air-h2l-fp-resolve`).
-func xaAirH2lFpClash(_ p: Any?, _ q: Any?, _ anc: Any?, _ al: Any?, _ cands: Any?, _ ercs: Any?, _ acc: Any?) -> Any? {
+private func xaAirH2lFpClash(_ p: Any?, _ q: Any?, _ anc: Any?, _ al: Any?, _ cands: Any?, _ ercs: Any?, _ acc: Any?) -> Any? {
     let pm = xaSbGetVal(p, anc)
     let ap = (pm == nil ? [p] : mapKeys(pm))
     let aq = ((xaSbGetVal(q, anc)) == nil ? xaSbPut(q, true, [:]) : xaSbGetVal(q, anc))
@@ -1335,7 +1335,7 @@ func xaAirH2lFpClash(_ p: Any?, _ q: Any?, _ anc: Any?, _ al: Any?, _ cands: Any
 }
 
 /// Resolve the origins of each loop-region alias between a name of `us` and a name of `vs`.
-func xaAirH2lFpAlClash(_ us: Any?, _ vs: Any?, _ al: Any?, _ cands: Any?, _ ercs: Any?, _ acc: Any?) -> Any? {
+private func xaAirH2lFpAlClash(_ us: Any?, _ vs: Any?, _ al: Any?, _ cands: Any?, _ ercs: Any?, _ acc: Any?) -> Any? {
     if us == nil {
         return acc
     } else {
@@ -1344,7 +1344,7 @@ func xaAirH2lFpAlClash(_ us: Any?, _ vs: Any?, _ al: Any?, _ cands: Any?, _ ercs
 }
 
 /// Resolve the origins of each loop-region alias between `u` and a name of `vs`.
-func xaAirH2lFpAlClash1(_ u: Any?, _ vs: Any?, _ al: Any?, _ cands: Any?, _ ercs: Any?, _ acc: Any?) -> Any? {
+private func xaAirH2lFpAlClash1(_ u: Any?, _ vs: Any?, _ al: Any?, _ cands: Any?, _ ercs: Any?, _ acc: Any?) -> Any? {
     if vs == nil {
         return acc
     } else {
@@ -1363,7 +1363,7 @@ func xaAirH2lFpAlClash1(_ u: Any?, _ vs: Any?, _ al: Any?, _ cands: Any?, _ ercs
 /// Give a box to each possible origin of a shared elided value among `xs`: a box producer keeps its box (`mbox`) and
 /// a candidate defined outside the final region stays boxed (`bad`); a final-region candidate needs nothing, since
 /// its own origins are among `xs` and it then carries their box as its memo. `acc` is `(bad . mbox)`.
-func xaAirH2lFpResolve(_ xs: Any?, _ cands: Any?, _ ercs: Any?, _ acc: Any?) -> Any? {
+private func xaAirH2lFpResolve(_ xs: Any?, _ cands: Any?, _ ercs: Any?, _ acc: Any?) -> Any? {
     if xs == nil {
         return acc
     } else if !((xaSbHasP(xs.0, cands)) != nil) {
@@ -1376,7 +1376,7 @@ func xaAirH2lFpResolve(_ xs: Any?, _ cands: Any?, _ ercs: Any?, _ acc: Any?) -> 
 }
 
 /// The names of `xs` that set `m` holds, prepended to `acc`.
-func xaAirH2lFpInter(_ xs: Any?, _ m: Any?, _ acc: Any?) -> Any? {
+private func xaAirH2lFpInter(_ xs: Any?, _ m: Any?, _ acc: Any?) -> Any? {
     if xs == nil {
         return acc
     } else if (xaSbHasP(xs.0, m)) != nil {
@@ -1387,7 +1387,7 @@ func xaAirH2lFpInter(_ xs: Any?, _ m: Any?, _ acc: Any?) -> Any? {
 }
 
 /// The names of `xs` other than `p`, prepended to `acc`.
-func xaAirH2lFpDropName(_ p: Any?, _ xs: Any?, _ acc: Any?) -> Any? {
+private func xaAirH2lFpDropName(_ p: Any?, _ xs: Any?, _ acc: Any?) -> Any? {
     if xs == nil {
         return acc
     } else if p == xs.0 {
@@ -1409,7 +1409,7 @@ func xaAirH2lFpAncMap(_ ps: Any?, _ rdeps: Any?, _ acc: Any?) -> Any? {
 }
 
 /// The names reachable from the names of `stk` along `rdeps`, as a set.
-func xaAirH2lFpAnc(_ stk: Any?, _ rdeps: Any?, _ seen: Any?) -> Any? {
+private func xaAirH2lFpAnc(_ stk: Any?, _ rdeps: Any?, _ seen: Any?) -> Any? {
     if stk == nil {
         return seen
     } else if (xaSbHasP(stk.0, seen)) != nil {
@@ -1438,7 +1438,7 @@ func xaAirH2lFpEdges(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ subst: Any?, _ acc
 }
 
 /// Add the edges of a terminator's `blk-ref`/`sw-arm` operands leaving block `sn`.
-func xaAirH2lFpEdgesOps(_ ops: Any?, _ sn: Any?, _ acc: Any?) -> Any? {
+private func xaAirH2lFpEdgesOps(_ ops: Any?, _ sn: Any?, _ acc: Any?) -> Any? {
     if ops == nil {
         return acc
     } else if (pairp(ops.0) && ops.0.0 == "blk-ref") {
@@ -1452,7 +1452,7 @@ func xaAirH2lFpEdgesOps(_ ops: Any?, _ sn: Any?, _ acc: Any?) -> Any? {
 
 /// `(param . arg)` pairs of one edge for the target parameters `ps` that are candidates with a variable argument,
 /// prepended to `acc`.
-func xaAirH2lFpEdgePairs(_ ps: Any?, _ args: Any?, _ cands: Any?, _ acc: Any?) -> Any? {
+private func xaAirH2lFpEdgePairs(_ ps: Any?, _ args: Any?, _ cands: Any?, _ acc: Any?) -> Any? {
     if (ps == nil || args == nil) {
         return acc
     } else {
@@ -1497,7 +1497,7 @@ func xaAirH2lFpRdeps(_ es: Any?, _ bpm: Any?, _ er: Any?, _ cands: Any?, _ ncap:
 }
 
 /// Add the nil-flow `(param . arg)` pairs of one edge (`rb`: the candidates its source block re-boxes).
-func xaAirH2lFpRdepsPairs(_ prs: Any?, _ ncap: Any?, _ rb: Any?, _ acc: Any?) -> Any? {
+private func xaAirH2lFpRdepsPairs(_ prs: Any?, _ ncap: Any?, _ rb: Any?, _ acc: Any?) -> Any? {
     if prs == nil {
         return acc
     } else if ((xaSbHasP(prs.0.1, ncap)) != nil && !((xaAirDualStrMemP(prs.0.1, rb)) != nil)) {
@@ -1513,12 +1513,12 @@ func xaAirH2lFpRdepsPairs(_ prs: Any?, _ ncap: Any?, _ rb: Any?, _ acc: Any?) ->
 }
 
 /// Origin set recorded for the may-alias fact of `x` and `y` in `al`, or nil.
-func xaAirH2lFpAlGet(_ al: Any?, _ x: Any?, _ y: Any?) -> Any? {
+private func xaAirH2lFpAlGet(_ al: Any?, _ x: Any?, _ y: Any?) -> Any? {
     return xaSbGetVal(y, xaSbGetVal(x, al))
 }
 
 /// Add origin set `os` to the symmetric may-alias fact of `x` and `y`; returns `(al . changed)`.
-func xaAirH2lFpAlAdd(_ al: Any?, _ x: Any?, _ y: Any?, _ os: Any?) -> Any? {
+private func xaAirH2lFpAlAdd(_ al: Any?, _ x: Any?, _ y: Any?, _ os: Any?) -> Any? {
     let old = xaAirH2lFpAlGet(al, x, y)
     let nw = xaAirLRccNameSet(mapKeys(os), (old == nil ? [:] : old))
     if (old != nil && Int64(nw.count) == Int64(old.count)) {
@@ -1535,7 +1535,7 @@ func xaAirH2lFpAlAdd(_ al: Any?, _ x: Any?, _ y: Any?, _ os: Any?) -> Any? {
 /// `dmap`) when its argument is or aliases that value. A fresh box producer of the loop body aliases nothing older,
 /// so a parameter shifted into another one (the previous best kept as runner-up) is not an alias. Each fact records
 /// the origins of the shared box. Returns `(al . changed)`.
-func xaAirH2lFpAlPass(_ es: Any?, _ bpm: Any?, _ er: Any?, _ cands: Any?, _ ncap: Any?, _ dmap: Any?, _ blkidx: Any?, _ idom: Any?, _ al: Any?, _ changed: Any?) -> Any? {
+private func xaAirH2lFpAlPass(_ es: Any?, _ bpm: Any?, _ er: Any?, _ cands: Any?, _ ncap: Any?, _ dmap: Any?, _ blkidx: Any?, _ idom: Any?, _ al: Any?, _ changed: Any?) -> Any? {
     if es == nil {
         return (al, changed)
     } else {
@@ -1558,7 +1558,7 @@ func xaAirH2lFpAlPass(_ es: Any?, _ bpm: Any?, _ er: Any?, _ cands: Any?, _ ncap
 }
 
 /// Apply both alias rules to each `(param . arg)` pair of `ps` (`prs`: all pairs of the edge into block index `ti`).
-func xaAirH2lFpAlEdge(_ ps: Any?, _ prs: Any?, _ ncap: Any?, _ dmap: Any?, _ ti: Any?, _ idom: Any?, _ al: Any?, _ changed: Any?) -> Any? {
+private func xaAirH2lFpAlEdge(_ ps: Any?, _ prs: Any?, _ ncap: Any?, _ dmap: Any?, _ ti: Any?, _ idom: Any?, _ al: Any?, _ changed: Any?) -> Any? {
     if ps == nil {
         return (al, changed)
     } else {
@@ -1581,7 +1581,7 @@ func xaAirH2lFpAlEdge(_ ps: Any?, _ prs: Any?, _ ncap: Any?, _ dmap: Any?, _ ti:
 }
 
 /// Rule 1: parameter `y` (argument `a`) aliases each other parameter of the edge whose argument is `a` or aliases it.
-func xaAirH2lFpAlR1(_ y: Any?, _ a: Any?, _ qs: Any?, _ ncap: Any?, _ al: Any?, _ changed: Any?) -> Any? {
+private func xaAirH2lFpAlR1(_ y: Any?, _ a: Any?, _ qs: Any?, _ ncap: Any?, _ al: Any?, _ changed: Any?) -> Any? {
     if qs == nil {
         return (al, changed)
     } else {
@@ -1606,7 +1606,7 @@ func xaAirH2lFpAlR1(_ y: Any?, _ a: Any?, _ qs: Any?, _ ncap: Any?, _ al: Any?, 
 
 /// Rule 2: parameter `y` (argument `a`) aliases each value of `zs` (`a` itself, then the values aliasing it) that is
 /// live at the target: not one of its parameters (`prs`) and defined in a strict dominator of block index `ti`.
-func xaAirH2lFpAlR2(_ y: Any?, _ a: Any?, _ zs: Any?, _ prs: Any?, _ dmap: Any?, _ ti: Any?, _ idom: Any?, _ al: Any?, _ changed: Any?) -> Any? {
+private func xaAirH2lFpAlR2(_ y: Any?, _ a: Any?, _ zs: Any?, _ prs: Any?, _ dmap: Any?, _ ti: Any?, _ idom: Any?, _ al: Any?, _ changed: Any?) -> Any? {
     if zs == nil {
         return (al, changed)
     } else {
@@ -1664,7 +1664,7 @@ func xaAirH2lFpCandBlks(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ cands: Any?, _ 
 }
 
 /// Record the candidates among one block's parameters `ps` (block index `b`, final region when `in-er`).
-func xaAirH2lFpCandBlkPs(_ ps: Any?, _ b: Any?, _ inEr: Any?, _ cands: Any?, _ dmap: Any?, _ ercs: Any?) -> Any? {
+private func xaAirH2lFpCandBlkPs(_ ps: Any?, _ b: Any?, _ inEr: Any?, _ cands: Any?, _ dmap: Any?, _ ercs: Any?) -> Any? {
     if ps == nil {
         return (dmap, ercs)
     } else if (xaSbHasP(nth(0, ps.0), cands)) != nil {
@@ -1788,7 +1788,7 @@ func xaAirH2lFpKeep(_ names: Any?, _ bad: Any?, _ deps: Any?, _ acc: Any?) -> An
 }
 
 /// Drop every kept candidate with a dependency outside the kept set; returns `(set . changed)`.
-func xaAirH2lFpPrune(_ names: Any?, _ deps: Any?, _ keep: Any?, _ changed: Any?) -> Any? {
+private func xaAirH2lFpPrune(_ names: Any?, _ deps: Any?, _ keep: Any?, _ changed: Any?) -> Any? {
     if names == nil {
         return (keep, changed)
     } else {
@@ -1804,7 +1804,7 @@ func xaAirH2lFpPrune(_ names: Any?, _ deps: Any?, _ keep: Any?, _ changed: Any?)
 }
 
 /// True when every name of a list is in set `m`.
-func xaAirH2lFpAllInP(_ xs: Any?, _ m: Any?) -> Any? {
+private func xaAirH2lFpAllInP(_ xs: Any?, _ m: Any?) -> Any? {
     if xs == nil {
         return true
     } else if (xaSbHasP(xs.0, m)) != nil {
@@ -1835,7 +1835,7 @@ func xaAirH2lFpMemoFix(_ names: Any?, _ deps: Any?, _ keep: Any?, _ memo: Any?) 
 }
 
 /// One propagation pass of `xa-air-h2l-fp-memo-fix`; returns `(memo . changed)`.
-func xaAirH2lFpMemoPass(_ names: Any?, _ deps: Any?, _ keep: Any?, _ memo: Any?, _ changed: Any?) -> Any? {
+private func xaAirH2lFpMemoPass(_ names: Any?, _ deps: Any?, _ keep: Any?, _ memo: Any?, _ changed: Any?) -> Any? {
     if names == nil {
         return (memo, changed)
     } else {
@@ -1907,7 +1907,7 @@ private func xaAirH2lFpSelect(_ blocks: Any?, _ nb: Any?, _ blkidx: Any?, _ esca
 /// Assign fresh raw `f64` names (and memo `val` names where `memo` asks) to each selected parameter: returns
 /// `((conv . seed) . st)` with `conv`: name -> (raw . memo-or-nil) and `seed`: name -> raw (the `f64-unbox-map` every
 /// block starts with).
-func xaAirH2lFpNames(_ names: Any?, _ memo: Any?, _ conv: Any?, _ seed: Any?, _ st: Any?) -> Any? {
+private func xaAirH2lFpNames(_ names: Any?, _ memo: Any?, _ conv: Any?, _ seed: Any?, _ st: Any?) -> Any? {
     if names == nil {
         return ((conv, seed), st)
     } else {
@@ -1947,7 +1947,7 @@ func xaAirH2lFpBlockParams(_ ps: Any?, _ conv: Any?, _ pacc: Any?, _ macc: Any?)
 /// Raw f64 operand and (when `want-memo`) memo operand for edge argument `a` into a selected parameter: a selected
 /// parameter forwards its own pair; a value with a live unboxed register passes it (memo `nil` when its box was elided,
 /// else the box); any other (known f64) value is loaded. Returns `((raw . memo) . st)`.
-func xaAirH2lFpEdgeArg(_ a: Any?, _ conv: Any?, _ wantMemo: Any?, _ st: Any?) -> Any? {
+private func xaAirH2lFpEdgeArg(_ a: Any?, _ conv: Any?, _ wantMemo: Any?, _ st: Any?) -> Any? {
     let v = xaAirVOpArg1(a)
     let c = xaSbGetVal(v, conv)
     let uv = xaSbGetVal(v, xaAirH2lStF64map(st))
@@ -1970,7 +1970,7 @@ func xaAirH2lFpEdgeArg(_ a: Any?, _ conv: Any?, _ wantMemo: Any?, _ st: Any?) ->
 
 /// Rewrite the arguments of one edge into a block with selected parameters (memo arguments appended in order).
 /// Returns `(args . st)`.
-func xaAirH2lFpEdgeArgs(_ args: Any?, _ qs: Any?, _ conv: Any?, _ racc: Any?, _ macc: Any?, _ st: Any?) -> Any? {
+private func xaAirH2lFpEdgeArgs(_ args: Any?, _ qs: Any?, _ conv: Any?, _ racc: Any?, _ macc: Any?, _ st: Any?) -> Any? {
     if args == nil {
         return (xaAppendFast(reverse(racc), reverse(macc)), st)
     } else {
@@ -1987,7 +1987,7 @@ func xaAirH2lFpEdgeArgs(_ args: Any?, _ qs: Any?, _ conv: Any?, _ racc: Any?, _ 
 }
 
 /// Rewrite the `blk-ref`/`sw-arm` operands of a terminator for targets with selected parameters. Returns `(ops . st)`.
-func xaAirH2lFpTermOps(_ ops: Any?, _ conv: Any?, _ bpm: Any?, _ acc: Any?, _ st: Any?) -> Any? {
+private func xaAirH2lFpTermOps(_ ops: Any?, _ conv: Any?, _ bpm: Any?, _ acc: Any?, _ st: Any?) -> Any? {
     if ops == nil {
         return (reverse(acc), st)
     } else {
@@ -2053,7 +2053,7 @@ func xaAirH2lFpMatBlk(_ ps: Any?, _ conv: Any?, _ st: Any?) -> Any? {
 /// Re-box unboxed parameter `p` (`c` = `(raw . memo-or-nil)`) once: its non-nil memo (the original box, keeping its
 /// identity) or else a fresh box. The block's boxed uses of `p` read the box through the substitution map, and f64
 /// consumers keep the raw register through `f64-unbox-map`.
-func xaAirH2lFpMatOne(_ p: Any?, _ c: Any?, _ st: Any?) -> Any? {
+private func xaAirH2lFpMatOne(_ p: Any?, _ c: Any?, _ st: Any?) -> Any? {
     let src = xaAirH2lStSrc(st)
     let r = ({
         if c.1 == nil {
@@ -2079,7 +2079,7 @@ func xaAirH2lFpMatOne(_ p: Any?, _ c: Any?, _ st: Any?) -> Any? {
 }
 
 /// Lower all AIR-H instructions in a block's instruction vector sequentially into AIR-L.
-func xaAirH2lInstsLoop(_ insts: Any?, _ i: Any?, _ n: Any?, _ valtbl: Any?, _ blocks: Any?, _ st: Any?) -> Any? {
+private func xaAirH2lInstsLoop(_ insts: Any?, _ i: Any?, _ n: Any?, _ valtbl: Any?, _ blocks: Any?, _ st: Any?) -> Any? {
     if i >= n {
         return st
     } else {
@@ -2147,7 +2147,7 @@ func xaAirH2lFpMatVt(_ ps: Any?, _ subst: Any?, _ valtbl: Any?) -> Any? {
 
 /// Lower block `b`'s instructions and its own terminator (the unfused path of `xa-air-h2l-blks-loop`), then continue;
 /// `bvt` is the value table for this block's instructions (`valtbl` plus any re-boxed parameter).
-func xaAirH2lBlksLoopTerm(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ valtbl: Any?, _ bvt: Any?, _ fp: Any?, _ up: Any?, _ seed: Any?, _ insts: Any?, _ term: Any?, _ st1: Any?, _ st: Any?) -> Any? {
+private func xaAirH2lBlksLoopTerm(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ valtbl: Any?, _ bvt: Any?, _ fp: Any?, _ up: Any?, _ seed: Any?, _ insts: Any?, _ term: Any?, _ st1: Any?, _ st: Any?) -> Any? {
     let st2 = xaAirH2lVsLeave(b, xaAirH2lInstsLoop(insts, 0, Int64(insts.count), bvt, blocks, st1))
     let sub2 = xaAirH2lStSubst(st2)
     let nterm0 = ({
@@ -2182,7 +2182,7 @@ func xaAirH2lBlksLoopTerm(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ valtbl: Any?,
 }
 
 /// Append all deferred per-function shared cold trap blocks at the end of the lowered function.
-func xaAirH2lEmitSharedTrapBlks(_ ents: Any?, _ st: Any?) -> Any? {
+private func xaAirH2lEmitSharedTrapBlks(_ ents: Any?, _ st: Any?) -> Any? {
     if ents == nil {
         return st
     } else {
@@ -2217,7 +2217,7 @@ func xaAirH2lVsRoot(_ op: Any?, _ subst: Any?) -> Any? {
 }
 
 /// Constant non-negative index `k` of an element-read index operand (a raw `i64` immediate or a constant fixnum).
-func xaAirH2lVsConstIdx(_ io: Any?, _ valtbl: Any?, _ blocks: Any?) -> Any? {
+private func xaAirH2lVsConstIdx(_ io: Any?, _ valtbl: Any?, _ blocks: Any?) -> Any? {
     let isI64 = xaAirVOpType(io, valtbl) == "i64"
     return xaAirH2lConstNonnegIdx(
         io,
@@ -2242,7 +2242,7 @@ func xaAirH2lVsTlenRtP(_ cn: Any?) -> Any? {
 /// polymorphic `len` (which accepts strings, lists and maps and verifies no vector kind at all) and one tag per
 /// vector family. Nil for anything that is not a length routine. Keys are partitioned by this tag so a length a
 /// dominating read produced under one kind never stands in for a read that must still verify a different one.
-func xaAirH2lVsLenKt(_ cn: Any?) -> Any? {
+private func xaAirH2lVsLenKt(_ cn: Any?) -> Any? {
     if cn == "rt_b_len" {
         return "gen"
     } else if cn == "rt_b_vec_len" {
@@ -2292,7 +2292,7 @@ func xaAirH2lVsTagKt(_ tag: Any?) -> Any? {
 
 /// Kind tags of the typed length families, in key order: the facts a polymorphic `len` may soundly reuse, since
 /// each one was established by a routine that proved its container kind before returning the element/byte count.
-func xaAirH2lVsKindTags() -> Any? {
+private func xaAirH2lVsKindTags() -> Any? {
     return ["vec", "f64v", "i64v", "f32v", "i32v", "u8v", "str"]
 }
 
@@ -2308,7 +2308,7 @@ func xaAirH2lVsTrefRtP(_ cn: Any?) -> Any? {
 
 /// Constant negative index `k` (`-1` = last element) of an element-read index operand, else nil. Only `vec-ref`
 /// and the typed `*-vec-ref` routines resolve a negative index against the length, so only they use this.
-func xaAirH2lVsNegIdx(_ io: Any?, _ valtbl: Any?, _ blocks: Any?) -> Any? {
+private func xaAirH2lVsNegIdx(_ io: Any?, _ valtbl: Any?, _ blocks: Any?) -> Any? {
     let isI64 = xaAirVOpType(io, valtbl) == "i64"
     let k = ({
         if (isI64 != nil && xaAirVOpTag(io) == "imm-i") {
@@ -2430,7 +2430,7 @@ func xaAirH2lVsFbipP(_ op: Any?, _ args: Any?) -> Any? {
 }
 
 /// Read-key string of descriptor tag `tag` on `root` (with constant index `k` for element reads).
-func xaAirH2lVsKey(_ tag: Any?, _ root: Any?, _ k: Any?) -> Any? {
+private func xaAirH2lVsKey(_ tag: Any?, _ root: Any?, _ k: Any?) -> Any? {
     if k == nil {
         return xaCat3(tag, "|", root)
     } else {
@@ -2461,7 +2461,7 @@ func xaAirH2lVsDefInst(_ vn: Any?, _ valtbl: Any?, _ blocks: Any?) -> Any? {
 }
 
 /// Relation of a comparison opcode on fixnums as 'ge/'gt/'le/'lt/'eq, else nil.
-func xaAirH2lVsRel(_ op: Any?) -> Any? {
+private func xaAirH2lVsRel(_ op: Any?) -> Any? {
     if (op == "h.fx.ge" || op == "h.ge") {
         return "ge"
     } else if (op == "h.fx.gt" || op == "h.gt") {
@@ -2478,7 +2478,7 @@ func xaAirH2lVsRel(_ op: Any?) -> Any? {
 }
 
 /// Relation with its operands swapped.
-func xaAirH2lVsFlip(_ rel: Any?) -> Any? {
+private func xaAirH2lVsFlip(_ rel: Any?) -> Any? {
     if rel == "ge" {
         return "le"
     } else if rel == "gt" {
@@ -2506,7 +2506,7 @@ func xaAirH2lVsRaise(_ root: Any?, _ n: Any?, _ ml: Any?) -> Any? {
 /// length read of `root` on this edge is exactly `N`, not merely at least `N`, and the routine that proved it
 /// verified kind `kt`. Partitioning by kind keeps a fact a polymorphic `len` (or one vector family) established
 /// from folding a read that must still verify a different kind. `P|` and `A|` (`at` reads) share the same map.
-func xaAirH2lVsExactKey(_ root: Any?, _ kt: Any?) -> Any? {
+private func xaAirH2lVsExactKey(_ root: Any?, _ kt: Any?) -> Any? {
     return xaCat4("E|", kt, "|", root)
 }
 
@@ -2522,7 +2522,7 @@ func xaAirH2lVsSetExact(_ root: Any?, _ kt: Any?, _ n: Any?, _ ml: Any?) -> Any?
 }
 
 /// Exact length proven for `root` under verified kind `kt`, else nil.
-func xaAirH2lVsExactGet(_ root: Any?, _ kt: Any?, _ ml: Any?) -> Any? {
+private func xaAirH2lVsExactGet(_ root: Any?, _ kt: Any?, _ ml: Any?) -> Any? {
     if (root == nil || kt == nil) {
         return nil
     } else {
@@ -2534,7 +2534,7 @@ func xaAirH2lVsExactGet(_ root: Any?, _ kt: Any?, _ ml: Any?) -> Any? {
 /// by the fact's kind may use this: a fact of any vector family proves both the kind and the element count a
 /// polymorphic `len` would return, and every negative constant index resolves against that same count once the
 /// read's own kind check has passed.
-func xaAirH2lVsExactAny(_ root: Any?, _ kts: Any?, _ ml: Any?) -> Any? {
+private func xaAirH2lVsExactAny(_ root: Any?, _ kts: Any?, _ ml: Any?) -> Any? {
     if (root == nil || kts == nil) {
         return nil
     } else {
@@ -2551,7 +2551,7 @@ func xaAirH2lVsExactAny(_ root: Any?, _ kts: Any?, _ ml: Any?) -> Any? {
 /// whose own verification the fact's kind implies may use it: every family's fact proves both the kind and the
 /// element count `len` returns, and a negative constant index resolves against that count once the read's own kind
 /// check has passed.
-func xaAirH2lVsExactAnyKind(_ root: Any?, _ ml: Any?) -> Any? {
+private func xaAirH2lVsExactAnyKind(_ root: Any?, _ ml: Any?) -> Any? {
     let g = xaAirH2lVsExactGet(root, "gen", ml)
     if g == nil {
         return xaAirH2lVsExactAny(root, xaAirH2lVsKindTags(), ml)
@@ -2561,7 +2561,7 @@ func xaAirH2lVsExactAnyKind(_ root: Any?, _ ml: Any?) -> Any? {
 }
 
 /// Minimum length implied by `len REL k` having truth value `truth` (nil when it bounds nothing from below).
-func xaAirH2lVsBound(_ rel: Any?, _ truth: Any?, _ k: Any?) -> Any? {
+private func xaAirH2lVsBound(_ rel: Any?, _ truth: Any?, _ k: Any?) -> Any? {
     if (truth != nil && (rel == "ge" || rel == "eq")) {
         return k
     } else if (truth != nil && rel == "gt") {
@@ -2579,7 +2579,7 @@ func xaAirH2lVsBound(_ rel: Any?, _ truth: Any?, _ k: Any?) -> Any? {
 /// length-read results to `(root . kind)`, the value read and the kind that read verified) with a fixnum constant
 /// raises the minimum length, and a true `len == N` edge also pins the exact length under that kind (which folds
 /// later length reads verifying the same kind, and proves constant indices in bounds).
-func xaAirH2lVsCondFact(_ cOp: Any?, _ truth: Any?, _ valtbl: Any?, _ blocks: Any?, _ lenof: Any?, _ ml: Any?) -> Any? {
+private func xaAirH2lVsCondFact(_ cOp: Any?, _ truth: Any?, _ valtbl: Any?, _ blocks: Any?, _ lenof: Any?, _ ml: Any?) -> Any? {
     let ins = (xaAirVOpTag(cOp) == "var" ? xaAirH2lVsDefInst(xaAirVOpArg1(cOp), valtbl, blocks) : nil)
     if ins == nil {
         return ml
@@ -2614,7 +2614,7 @@ func xaAirH2lVsCondFact(_ cOp: Any?, _ truth: Any?, _ valtbl: Any?, _ blocks: An
 
 /// Length facts on entry to block `b` from its single predecessor `p`'s `br` terminator: the constant length bounds of
 /// `xa-air-h2l-vs-cond-fact`, then the relational facts of `xa-air-h2l-bce-cond-fact`.
-func xaAirH2lVsEdgeFact(_ p: Any?, _ b: Any?, _ blocks: Any?, _ subst: Any?, _ valtbl: Any?, _ lenof: Any?, _ ml: Any?) -> Any? {
+private func xaAirH2lVsEdgeFact(_ p: Any?, _ b: Any?, _ blocks: Any?, _ subst: Any?, _ valtbl: Any?, _ lenof: Any?, _ ml: Any?) -> Any? {
     let term = xaAirBlkTerm(blocks[Int(p)])
     let targs = (term == nil ? nil : xaAirTermArgs(term))
     if (term == nil ||
@@ -2656,7 +2656,7 @@ func xaAirH2lVsEdgeFact(_ p: Any?, _ b: Any?, _ blocks: Any?, _ subst: Any?, _ v
 /// Truth of comparison `ins` (a length read against a fixnum constant, either operand order) implied by the proven
 /// minimum lengths `ml` (lengths are never negative): 't, 'f, or nil when undecided. Only plain `ml` keys count: the
 /// `A|` keys that `at` reads raise do not bound list lengths (`at` past a list's end yields nil).
-func xaAirH2lVsCmpTruth(_ op: Any?, _ ins: Any?, _ valtbl: Any?, _ blocks: Any?, _ lenof: Any?, _ ml: Any?) -> Any? {
+private func xaAirH2lVsCmpTruth(_ op: Any?, _ ins: Any?, _ valtbl: Any?, _ blocks: Any?, _ lenof: Any?, _ ml: Any?) -> Any? {
     let rel = xaAirH2lVsRel(op)
     let args = xaAirInstArgs(ins)
     let dsts = xaAirInstDsts(ins)
@@ -2706,7 +2706,7 @@ func xaAirH2lVsCmpTruth(_ op: Any?, _ ins: Any?, _ valtbl: Any?, _ blocks: Any?,
 
 /// Extract the `var` operand when `c-op` is `l.eq (l.and (l.load i64 v -5) 248) 104`, proving `v` is a plain
 /// tag-5 boxed vector (subtag 104); returns its resolved root name or nil.
-func xaAirH2lVsPlainCondRoot(_ cOp: Any?, _ subst: Any?, _ valtbl: Any?, _ blocks: Any?) -> Any? {
+private func xaAirH2lVsPlainCondRoot(_ cOp: Any?, _ subst: Any?, _ valtbl: Any?, _ blocks: Any?) -> Any? {
     let cins = (xaAirVOpTag(cOp) == "var" ? xaAirH2lVsDefInst(xaAirVOpArg1(cOp), valtbl, blocks) : nil)
     if (cins == nil ||
         !(String(xaAirInstOp(cins)) == "l.eq") ||
@@ -2759,7 +2759,7 @@ func xaAirH2lVsPlainCondRoot(_ cOp: Any?, _ subst: Any?, _ valtbl: Any?, _ block
 }
 
 /// Plain-vector (`subtag 104`) edge facts on entry to block `b` from its single predecessor `p`'s `br` terminator.
-func xaAirH2lVsEdgePlain(_ p: Any?, _ b: Any?, _ blocks: Any?, _ subst: Any?, _ valtbl: Any?, _ plain: Any?) -> Any? {
+private func xaAirH2lVsEdgePlain(_ p: Any?, _ b: Any?, _ blocks: Any?, _ subst: Any?, _ valtbl: Any?, _ plain: Any?) -> Any? {
     let term = xaAirBlkTerm(blocks[Int(p)])
     let targs = (term == nil ? nil : xaAirTermArgs(term))
     if (term == nil ||
@@ -2786,7 +2786,7 @@ func xaAirH2lVsEdgePlain(_ p: Any?, _ b: Any?, _ blocks: Any?, _ subst: Any?, _ 
 }
 
 /// Extract vector root for dynamic-index `h.vec.ref` / `rt_b_at` (for recording plain-vec reads).
-func xaAirH2lVsDynVecRoot(_ ins: Any?, _ subst: Any?) -> Any? {
+private func xaAirH2lVsDynVecRoot(_ ins: Any?, _ subst: Any?) -> Any? {
     let op0 = xaAirInstOp(ins)
     let op = (stringp(op0) ? op0 : String(op0))
     let args = xaAirInstArgs(ins)
@@ -2806,7 +2806,7 @@ func xaAirH2lVsDynVecRoot(_ ins: Any?, _ subst: Any?) -> Any? {
 }
 
 /// Collect resolved SSA variable names of `h.vec.new` arguments (<= 12 elements, all `'var`), or nil.
-func xaAirH2lVsVnArgs(_ args: Any?, _ subst: Any?, _ cse: Any?, _ acc: Any?) -> Any? {
+private func xaAirH2lVsVnArgs(_ args: Any?, _ subst: Any?, _ cse: Any?, _ acc: Any?) -> Any? {
     if args == nil {
         return xaAirListToVec(reverse(acc))
     } else if !(xaAirVOpTag(args.0) == "var") {
@@ -2820,7 +2820,7 @@ func xaAirH2lVsVnArgs(_ args: Any?, _ subst: Any?, _ cse: Any?, _ acc: Any?) -> 
 
 /// Recognize `(l.load (imm-type "val") v (imm-i off))` at a plain-vector element slot (`off = 11 + 8*k`, `k >= 0`),
 /// returning `(root . k)` or nil.
-func xaAirH2lVsVloadSlot(_ ins: Any?, _ subst: Any?) -> Any? {
+private func xaAirH2lVsVloadSlot(_ ins: Any?, _ subst: Any?) -> Any? {
     let op0 = xaAirInstOp(ins)
     let op = (stringp(op0) ? op0 : String(op0))
     let dsts = xaAirInstDsts(ins)
@@ -2846,7 +2846,7 @@ func xaAirH2lVsVloadSlot(_ ins: Any?, _ subst: Any?) -> Any? {
 }
 
 /// True when a call, raw write, volatile read or fence invalidates heap-vector forwarding.
-func xaAirH2lVsCallClobbersP(_ ins: Any?) -> Any? {
+private func xaAirH2lVsCallClobbersP(_ ins: Any?) -> Any? {
     let op0 = xaAirInstOp(ins)
     let op = (stringp(op0) ? op0 : String(op0))
     if (op == "call" ||
@@ -2877,7 +2877,7 @@ func xaAirH2lVsCallClobbersP(_ ins: Any?) -> Any? {
 }
 
 /// Look up an intra-block forwarded element variable from `vne` (`root -> elem-vec`) for slot `k`, else nil.
-func xaAirH2lVsVneGet(_ root: Any?, _ k: Any?, _ vne: Any?) -> Any? {
+private func xaAirH2lVsVneGet(_ root: Any?, _ k: Any?, _ vne: Any?) -> Any? {
     if (Int64(vne.count) == 0 || root == nil || k == nil || k < 0) {
         return nil
     } else {
@@ -2896,14 +2896,14 @@ func xaAirH2lVsVneGet(_ root: Any?, _ k: Any?, _ vne: Any?) -> Any? {
 /// True when element read `tag` on `root` may stand in for a dominated identical read: never for `at` ("A": each read
 /// of a packed float or wide i64 element boxes afresh), and for `h.vec.ref` ("R") only on a vector this function built
 /// with `h.vec.new` (marked `P|root` in `ml`: its slots hold values, whereas a raw f64 struct field boxes afresh).
-func xaAirH2lVsReuseP(_ tag: Any?, _ root: Any?, _ ml: Any?) -> Any? {
+private func xaAirH2lVsReuseP(_ tag: Any?, _ root: Any?, _ ml: Any?) -> Any? {
     return (tag == "R" && (xaSbGetVal("P|" + root, ml)) != nil)
 }
 
 /// Result of a dominating length read of `root` that a polymorphic `len` read may stand down for: any typed
 /// family's read, which verified its kind and returned the same element count `len` would. The reverse never
 /// holds, so a typed read only ever reuses its own kind's key.
-func xaAirH2lVsGenPrev(_ root: Any?, _ kts: Any?, _ avail: Any?) -> Any? {
+private func xaAirH2lVsGenPrev(_ root: Any?, _ kts: Any?, _ avail: Any?) -> Any? {
     if kts == nil {
         return nil
     } else {
@@ -2917,7 +2917,7 @@ func xaAirH2lVsGenPrev(_ root: Any?, _ kts: Any?, _ avail: Any?) -> Any? {
 }
 
 /// Walk block instructions in order, recording verified vector shapes and redundant reads.
-func xaAirH2lVsInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ subst: Any?, _ valtbl: Any?, _ blocks: Any?, _ dataMap: Any?, _ cseOk: Any?, _ avail: Any?, _ ml: Any?, _ plain: Any?, _ vne: Any?, _ acc: Any?) -> Any? {
+private func xaAirH2lVsInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ subst: Any?, _ valtbl: Any?, _ blocks: Any?, _ dataMap: Any?, _ cseOk: Any?, _ avail: Any?, _ ml: Any?, _ plain: Any?, _ vne: Any?, _ acc: Any?) -> Any? {
     if i >= n {
         return ([avail, ml, plain], acc)
     } else {
@@ -3199,7 +3199,7 @@ func xaAirH2lBceMemP(_ s: Any?, _ xs: Any?) -> Any? {
 }
 
 /// True when some name of `xs` is a member of `ys`.
-func xaAirH2lBceAnyMemP(_ xs: Any?, _ ys: Any?) -> Any? {
+private func xaAirH2lBceAnyMemP(_ xs: Any?, _ ys: Any?) -> Any? {
     if xs == nil {
         return nil
     } else if (xaAirH2lBceMemP(xs.0, ys)) != nil {
@@ -3221,7 +3221,7 @@ func xaAirH2lBceUnion(_ xs: Any?, _ ys: Any?) -> Any? {
 }
 
 /// Equal-length class of `r`, which always contains `r` itself.
-func xaAirH2lBceClass(_ r: Any?, _ ml: Any?) -> Any? {
+private func xaAirH2lBceClass(_ r: Any?, _ ml: Any?) -> Any? {
     let q = xaSbGetVal("Q|" + r, ml)
     if q == nil {
         return [r]
@@ -3231,7 +3231,7 @@ func xaAirH2lBceClass(_ r: Any?, _ ml: Any?) -> Any? {
 }
 
 /// Publish class `cls` under the `Q|` key of every member in `ms`, so the relation stays symmetric.
-func xaAirH2lBcePutClass(_ ms: Any?, _ cls: Any?, _ ml: Any?) -> Any? {
+private func xaAirH2lBcePutClass(_ ms: Any?, _ cls: Any?, _ ml: Any?) -> Any? {
     if ms == nil {
         return ml
     } else {
@@ -3254,7 +3254,7 @@ func xaAirH2lBceEqlen(_ ra: Any?, _ rb: Any?, _ ml: Any?) -> Any? {
 }
 
 /// Largest positive minimum length `ml` proves for a member of `ms`, else `best`.
-func xaAirH2lBceMinlenLoop(_ ms: Any?, _ ml: Any?, _ best: Any?) -> Any? {
+private func xaAirH2lBceMinlenLoop(_ ms: Any?, _ ml: Any?, _ best: Any?) -> Any? {
     if ms == nil {
         return best
     } else {
@@ -3264,7 +3264,7 @@ func xaAirH2lBceMinlenLoop(_ ms: Any?, _ ml: Any?, _ best: Any?) -> Any? {
 }
 
 /// Proven minimum length of `r` through its equal-length class, or nil when none is positive.
-func xaAirH2lBceMinlen(_ r: Any?, _ ml: Any?) -> Any? {
+private func xaAirH2lBceMinlen(_ r: Any?, _ ml: Any?) -> Any? {
     let m = xaAirH2lBceMinlenLoop(xaAirH2lBceClass(r, ml), ml, 0)
     if m > 0 {
         return m
@@ -3281,7 +3281,7 @@ func xaAirH2lBceAddUb(_ i: Any?, _ r: Any?, _ ml: Any?) -> Any? {
 }
 
 /// Record `i < k`, keeping the tightest bound; bounds outside `1 .. 2^28` are not recorded.
-func xaAirH2lBceAddKb(_ i: Any?, _ k: Any?, _ ml: Any?) -> Any? {
+private func xaAirH2lBceAddKb(_ i: Any?, _ k: Any?, _ ml: Any?) -> Any? {
     let cur = xaSbGetVal("K|" + i, ml)
     if (k < 1 || k > 268435454 || (numberp(cur) && cur <= k)) {
         return ml
@@ -3291,7 +3291,7 @@ func xaAirH2lBceAddKb(_ i: Any?, _ k: Any?, _ ml: Any?) -> Any? {
 }
 
 /// Record `i >= 0`.
-func xaAirH2lBceAddGe0(_ i: Any?, _ ml: Any?) -> Any? {
+private func xaAirH2lBceAddGe0(_ i: Any?, _ ml: Any?) -> Any? {
     if i == nil {
         return ml
     } else {
@@ -3310,7 +3310,7 @@ func xaAirH2lBceConst(_ op: Any?, _ valtbl: Any?, _ blocks: Any?) -> Any? {
 }
 
 /// True when operand `op` is proven non-negative: a non-negative fixnum constant, or a value with a `Z|` fact.
-func xaAirH2lBceGe0P(_ op: Any?, _ subst: Any?, _ valtbl: Any?, _ blocks: Any?, _ ml: Any?) -> Any? {
+private func xaAirH2lBceGe0P(_ op: Any?, _ subst: Any?, _ valtbl: Any?, _ blocks: Any?, _ ml: Any?) -> Any? {
     let k = xaAirH2lBceConst(op, valtbl, blocks)
     if k != nil {
         return k >= 0
@@ -3321,13 +3321,13 @@ func xaAirH2lBceGe0P(_ op: Any?, _ subst: Any?, _ valtbl: Any?, _ blocks: Any?, 
 }
 
 /// True when value `r` is bounded above by a length or a constant.
-func xaAirH2lBceBoundedP(_ r: Any?, _ ml: Any?) -> Any? {
+private func xaAirH2lBceBoundedP(_ r: Any?, _ ml: Any?) -> Any? {
     return ((xaSbGetVal("B|" + r, ml)) != nil || (xaSbGetVal("K|" + r, ml)) != nil)
 }
 
 /// Interval `(lo . hi)` (inclusive lower and exclusive upper bound, nil when open) that `i REL k` having value
 /// `truth` implies for `i`, or nil.
-func xaAirH2lBceCint(_ rel: Any?, _ truth: Any?, _ k: Any?) -> Any? {
+private func xaAirH2lBceCint(_ rel: Any?, _ truth: Any?, _ k: Any?) -> Any? {
     if (truth != nil && rel == "lt") {
         return (nil, k)
     } else if (truth != nil && rel == "le") {
@@ -3355,7 +3355,7 @@ func xaAirH2lBceCint(_ rel: Any?, _ truth: Any?, _ k: Any?) -> Any? {
 
 /// Facts of `i REL k` for index root `i` and fixnum constant `k`: a lower bound of at least 0 gives `Z|i`, an upper
 /// bound gives `K|i`.
-func xaAirH2lBceIdxConst(_ i: Any?, _ rel: Any?, _ truth: Any?, _ k: Any?, _ ml: Any?) -> Any? {
+private func xaAirH2lBceIdxConst(_ i: Any?, _ rel: Any?, _ truth: Any?, _ k: Any?, _ ml: Any?) -> Any? {
     let iv = xaAirH2lBceCint(rel, truth, k)
     if (i == nil || iv == nil) {
         return ml
@@ -3370,7 +3370,7 @@ func xaAirH2lBceIdxConst(_ i: Any?, _ rel: Any?, _ truth: Any?, _ k: Any?, _ ml:
 }
 
 /// Facts of `i REL len r`: only `i < len r` (a true `<` or a false `>=`) bounds an index.
-func xaAirH2lBceIdxLen(_ i: Any?, _ rel: Any?, _ truth: Any?, _ r: Any?, _ ml: Any?) -> Any? {
+private func xaAirH2lBceIdxLen(_ i: Any?, _ rel: Any?, _ truth: Any?, _ r: Any?, _ ml: Any?) -> Any? {
     if (i != nil && r != nil && ((truth != nil && rel == "lt") || (!(truth != nil) && rel == "ge"))) {
         return xaAirH2lBceAddUb(i, r, ml)
     } else {
@@ -3433,7 +3433,7 @@ func xaAirH2lBceCmpFact(_ op: Any?, _ rel: Any?, _ truth: Any?, _ a: Any?, _ b: 
 
 /// `Z|` fact for the result of `x + c` (`0 <= c <= 1024`, either operand order) when `x` is non-negative and bounded
 /// above by a length or a constant, so the fixnum sum can neither wrap nor go negative.
-func xaAirH2lBceAddFact(_ op: Any?, _ ins: Any?, _ subst: Any?, _ valtbl: Any?, _ blocks: Any?, _ ml: Any?) -> Any? {
+private func xaAirH2lBceAddFact(_ op: Any?, _ ins: Any?, _ subst: Any?, _ valtbl: Any?, _ blocks: Any?, _ ml: Any?) -> Any? {
     let args = xaAirInstArgs(ins)
     let dsts = xaAirInstDsts(ins)
     if !((op == "h.fx.add" || op == "h.add") && xaListLen(args) == 2 && pairp(dsts) && dsts.1 == nil) {
@@ -3476,7 +3476,7 @@ func xaAirH2lBceVarRead(_ op: Any?, _ ins: Any?, _ subst: Any?, _ valtbl: Any?, 
 }
 
 /// Roots of a read's vector and `val` index operands, nil for an immediate or constant index.
-func xaAirH2lBceVarReadOps(_ vOp: Any?, _ iOp: Any?, _ subst: Any?, _ valtbl: Any?, _ blocks: Any?) -> Any? {
+private func xaAirH2lBceVarReadOps(_ vOp: Any?, _ iOp: Any?, _ subst: Any?, _ valtbl: Any?, _ blocks: Any?) -> Any? {
     let r = xaAirH2lVsRoot(vOp, subst)
     let ir = xaAirH2lVsRoot(iOp, subst)
     if (r == nil ||
@@ -3491,7 +3491,7 @@ func xaAirH2lBceVarReadOps(_ vOp: Any?, _ iOp: Any?, _ subst: Any?, _ valtbl: An
 
 /// True when index root `i` is proven within `[0, len r)`: non-negative, and below the length of a member of `r`'s
 /// class (directly or via ` lin:` relations) or below a constant that the class's proven minimum length reaches.
-func xaAirH2lBceInbP(_ r: Any?, _ i: Any?, _ ml: Any?) -> Any? {
+private func xaAirH2lBceInbP(_ r: Any?, _ i: Any?, _ ml: Any?) -> Any? {
     return ((xaSbGetVal("Z|" + i, ml)) != nil &&
         ({
             let bi = xaSbGetVal("B|" + i, ml)
@@ -3510,7 +3510,7 @@ func xaAirH2lBceInbP(_ r: Any?, _ i: Any?, _ ml: Any?) -> Any? {
 
 /// Loop-header induction for block `b`: proves `ge0` obligations `(pred param arg)` and exact-unchanged-SSA linear
 /// relation obligations `('lin pred param src fwd arg)` checked by `xa-air-h2l-bce-obl-fail`; `deny` blocks retries.
-func xaAirH2lBceInduct(_ b: Any?, _ blocks: Any?, _ predsM: Any?, _ subst: Any?, _ valtbl: Any?, _ ends: Any?, _ deny: Any?, _ ml: Any?, _ obl: Any?) -> Any? {
+private func xaAirH2lBceInduct(_ b: Any?, _ blocks: Any?, _ predsM: Any?, _ subst: Any?, _ valtbl: Any?, _ ends: Any?, _ deny: Any?, _ ml: Any?, _ obl: Any?) -> Any? {
     let blk = blocks[Int(b)]
     let ps = xaAirBlkParams(blk)
     let preds = xaSbGetVal(b, predsM)
@@ -3562,7 +3562,7 @@ func xaAirH2lBceInductParams(_ ps: Any?, _ j: Any?, _ bname: Any?, _ preds: Any?
 }
 
 /// Check parameter `j` (`pn`) on every edge into `bname` from the blocks `preds`: `(ok . obligations)`.
-func xaAirH2lBceInductEdges(_ preds: Any?, _ j: Any?, _ pn: Any?, _ bname: Any?, _ blocks: Any?, _ subst: Any?, _ valtbl: Any?, _ ends: Any?, _ acc: Any?) -> Any? {
+private func xaAirH2lBceInductEdges(_ preds: Any?, _ j: Any?, _ pn: Any?, _ bname: Any?, _ blocks: Any?, _ subst: Any?, _ valtbl: Any?, _ ends: Any?, _ acc: Any?) -> Any? {
     if preds == nil {
         return (true, acc)
     } else {
@@ -3580,7 +3580,7 @@ func xaAirH2lBceInductEdges(_ preds: Any?, _ j: Any?, _ pn: Any?, _ bname: Any?,
 
 /// Check argument `j` on each edge `(pred . args)` of `eds` from one predecessor whose end facts are `pend` (nil when
 /// that block is not walked yet): `(ok . obligations)`.
-func xaAirH2lBceInductArgs(_ eds: Any?, _ j: Any?, _ pn: Any?, _ pend: Any?, _ subst: Any?, _ valtbl: Any?, _ blocks: Any?, _ acc: Any?) -> Any? {
+private func xaAirH2lBceInductArgs(_ eds: Any?, _ j: Any?, _ pn: Any?, _ pend: Any?, _ subst: Any?, _ valtbl: Any?, _ blocks: Any?, _ acc: Any?) -> Any? {
     if eds == nil {
         return (true, acc)
     } else {
@@ -4048,7 +4048,7 @@ private func xaAirLinInductParam(_ preds: Any?, _ j: Any?, _ pn: Any?, _ bname: 
 /// (`xa-o2-bce-*`, attached by `xa-air-l-bce-apply`): `(range LO HI)` with `LO >= 0` gives `Z|p`, `(len-is K)` the exact
 /// length `K` (any kind, as a polymorphic `len` would return it), and parameters sharing one `(len-class ID)` merge into
 /// one equal-length class; a certified `(cert FACT)` (xa-air-wproof-gate) seeds its relation. `cls` accumulates `(ID . first-param)`.
-func xaAirH2lBceParamFacts(_ ps: Any?, _ cls: Any?, _ ml: Any?) -> Any? {
+private func xaAirH2lBceParamFacts(_ ps: Any?, _ cls: Any?, _ ml: Any?) -> Any? {
     if ps == nil {
         return ml
     } else {
@@ -4096,7 +4096,7 @@ func xaAirH2lBceParamFactList(_ fs: Any?, _ pn: Any?, _ cls: Any?, _ ml: Any?) -
 /// `len`; for a typed family, a fact under that family, or any family's fact when the read's operand is already proven
 /// to be of that family (by an `h.refine` kind fact or a parameter kind fact), so folding drops no check that could
 /// fail. Nil when nothing applies.
-func xaAirH2lBceLenExact(_ kt: Any?, _ root: Any?, _ ins: Any?, _ valtbl: Any?, _ blocks: Any?, _ ml: Any?) -> Any? {
+private func xaAirH2lBceLenExact(_ kt: Any?, _ root: Any?, _ ins: Any?, _ valtbl: Any?, _ blocks: Any?, _ ml: Any?) -> Any? {
     if kt == "gen" {
         return xaAirH2lVsExactAnyKind(root, ml)
     } else if (xaAirH2lVsExactGet(root, kt, ml)) != nil {
@@ -4109,7 +4109,7 @@ func xaAirH2lBceLenExact(_ kt: Any?, _ root: Any?, _ ins: Any?, _ valtbl: Any?, 
 }
 
 /// Packed vector kind a typed length tag verifies, else nil (the plain-vector tag spans several subtags).
-func xaAirH2lBceKtKind(_ kt: Any?) -> Any? {
+private func xaAirH2lBceKtKind(_ kt: Any?) -> Any? {
     if kt == "f64v" {
         return "f64-vec"
     } else if kt == "i64v" {
@@ -4127,7 +4127,7 @@ func xaAirH2lBceKtKind(_ kt: Any?) -> Any? {
 
 /// True when the operand of length routine call `ins` carries kind `k`: a parameter or value fact, or an `h.refine` of
 /// that kind defining it.
-func xaAirH2lBceKindProvenP(_ k: Any?, _ ins: Any?, _ valtbl: Any?, _ blocks: Any?) -> Any? {
+private func xaAirH2lBceKindProvenP(_ k: Any?, _ ins: Any?, _ valtbl: Any?, _ blocks: Any?) -> Any? {
     let args = xaAirInstArgs(ins)
     let op = ((stringp(k) && xaListLen(args) == 2) ? nth(1, args) : nil)
     let vn = ((op != nil && xaAirVOpTag(op) == "var") ? xaAirVOpArg1(op) : nil)
@@ -4149,7 +4149,7 @@ func xaAirH2lBceKindProvenP(_ k: Any?, _ ins: Any?, _ valtbl: Any?, _ blocks: An
 
 /// True when block `x`, which `d` (the immediate dominator of `b`) dominates, is dominated by `b`: `b` then lies on the
 /// `idom` chain from `x` below `d`, so the walk stops at `d` instead of climbing to the entry (bounded by `n` steps).
-func xaAirH2lVsDomBelowP(_ x: Any?, _ b: Any?, _ d: Any?, _ idom: Any?, _ n: Any?) -> Any? {
+private func xaAirH2lVsDomBelowP(_ x: Any?, _ b: Any?, _ d: Any?, _ idom: Any?, _ n: Any?) -> Any? {
     if x == b {
         return true
     } else if (x == d || n <= 0) {
@@ -4168,7 +4168,7 @@ func xaAirH2lVsDomBelowP(_ x: Any?, _ b: Any?, _ d: Any?, _ idom: Any?, _ n: Any
 /// blocks `b` dominates. Every path into `b` then crosses that edge first, and back edges change no value defined
 /// before `b`, so the edge's facts (about such values) hold throughout `b`, as for a single-predecessor block. `d`
 /// dominates every predecessor, so each dominance walk ends at `d` (`xa-air-h2l-vs-dom-below-p`), never at the entry.
-func xaAirH2lVsFwdEdgeP(_ ps: Any?, _ d: Any?, _ b: Any?, _ idom: Any?, _ seenD: Any?) -> Any? {
+private func xaAirH2lVsFwdEdgeP(_ ps: Any?, _ d: Any?, _ b: Any?, _ idom: Any?, _ seenD: Any?) -> Any? {
     if ps == nil {
         return seenD
     } else if ps.0 == d {
@@ -4212,7 +4212,7 @@ private func xaAirH2lVsTwinSeed(_ efs: Any?, _ ps: Any?, _ ml: Any?, _ plain: An
 /// Walk the reachable blocks in reverse postorder, starting each from the facts at the end of its immediate dominator
 /// plus its single-predecessor edge facts and its loop-header induction facts (entry seeds any certified twin shape).
 /// Returns `(acc obligations ends)`.
-func xaAirH2lVsWalk(_ rpo: Any?, _ blocks: Any?, _ idom: Any?, _ predsM: Any?, _ subst: Any?, _ valtbl: Any?, _ dataMap: Any?, _ cseOk: Any?, _ ends: Any?, _ acc: Any?, _ deny: Any?, _ obl: Any?, _ twSeed: Any?) -> Any? {
+private func xaAirH2lVsWalk(_ rpo: Any?, _ blocks: Any?, _ idom: Any?, _ predsM: Any?, _ subst: Any?, _ valtbl: Any?, _ dataMap: Any?, _ cseOk: Any?, _ ends: Any?, _ acc: Any?, _ deny: Any?, _ obl: Any?, _ twSeed: Any?) -> Any? {
     if rpo == nil {
         return [acc, obl, ends]
     } else {
@@ -4280,7 +4280,7 @@ func xaAirH2lVsWalk(_ rpo: Any?, _ blocks: Any?, _ idom: Any?, _ predsM: Any?, _
 
 /// Walk until every loop-header induction assumption is discharged: a round whose obligations fail reruns with the
 /// failing parameters denied, and after 8 rounds induction is switched off altogether. Returns the walk's `acc`.
-func xaAirH2lVsFixWalk(_ rpo: Any?, _ blocks: Any?, _ idom: Any?, _ predsM: Any?, _ subst: Any?, _ valtbl: Any?, _ dataMap: Any?, _ cseOk: Any?, _ deny: Any?, _ round: Any?, _ twSeed: Any?) -> Any? {
+private func xaAirH2lVsFixWalk(_ rpo: Any?, _ blocks: Any?, _ idom: Any?, _ predsM: Any?, _ subst: Any?, _ valtbl: Any?, _ dataMap: Any?, _ cseOk: Any?, _ deny: Any?, _ round: Any?, _ twSeed: Any?) -> Any? {
     let w = xaAirH2lVsWalk(
         rpo,
         blocks,
@@ -4441,7 +4441,7 @@ func xaAirH2lVsEnter(_ b: Any?, _ st: Any?) -> Any? {
 /// `(cvar x-op subtags t-name f-name t-idx src)`. The test result has no other use, neither target takes arguments, and the
 /// true target has no other predecessor (nor an instruction operand naming it), so the subtag the fused test loads
 /// dominates that target (`xa-air-h2l-emit-is-br`).
-func xaAirH2lFuseBlocks(_ blocks: Any?, _ nb: Any?, _ blkidx: Any?, _ emap: Any?, _ irefs: Any?) -> Any? {
+private func xaAirH2lFuseBlocks(_ blocks: Any?, _ nb: Any?, _ blkidx: Any?, _ emap: Any?, _ irefs: Any?) -> Any? {
     let cands = xaAirH2lFuseCands(blocks, 0, nb, blkidx, emap, irefs, [:])
     if Int64(cands.count) == 0 {
         return cands
@@ -4453,7 +4453,7 @@ func xaAirH2lFuseBlocks(_ blocks: Any?, _ nb: Any?, _ blkidx: Any?, _ emap: Any?
 }
 
 /// Collect `xa-air-h2l-fuse-cand` entries of blocks `b..nb-1` into `acc`.
-func xaAirH2lFuseCands(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ blkidx: Any?, _ emap: Any?, _ irefs: Any?, _ acc: Any?) -> Any? {
+private func xaAirH2lFuseCands(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ blkidx: Any?, _ emap: Any?, _ irefs: Any?, _ acc: Any?) -> Any? {
     if b >= nb {
         return acc
     } else {
@@ -4463,7 +4463,7 @@ func xaAirH2lFuseCands(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ blkidx: Any?, _ 
 }
 
 /// Fusion entry of one block (see `xa-air-h2l-fuse-blocks`; the single-use check comes later), else nil.
-func xaAirH2lFuseCand(_ blk: Any?, _ blkidx: Any?, _ emap: Any?, _ irefs: Any?) -> Any? {
+private func xaAirH2lFuseCand(_ blk: Any?, _ blkidx: Any?, _ emap: Any?, _ irefs: Any?) -> Any? {
     let term = xaAirBlkTerm(blk)
     let insts = xaAirBlkInsts(blk)
     let n = Int64(insts.count)
@@ -4513,7 +4513,7 @@ func xaAirH2lFuseCand(_ blk: Any?, _ blkidx: Any?, _ emap: Any?, _ irefs: Any?) 
 }
 
 /// Set of the candidates' test result names.
-func xaAirH2lFuseCvars(_ ks: Any?, _ cands: Any?, _ acc: Any?) -> Any? {
+private func xaAirH2lFuseCvars(_ ks: Any?, _ cands: Any?, _ acc: Any?) -> Any? {
     if ks == nil {
         return acc
     } else {
@@ -4522,7 +4522,7 @@ func xaAirH2lFuseCvars(_ ks: Any?, _ cands: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Count the operand uses of the names in `cset` across every instruction and terminator of blocks `b..nb-1`.
-func xaAirH2lFuseUses(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ cset: Any?, _ acc: Any?) -> Any? {
+private func xaAirH2lFuseUses(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ cset: Any?, _ acc: Any?) -> Any? {
     if b >= nb {
         return acc
     } else {
@@ -4541,7 +4541,7 @@ func xaAirH2lFuseUses(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ cset: Any?, _ acc
 }
 
 /// Count candidate uses in the operands of instructions `i..n-1`.
-func xaAirH2lFuseUsesInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ cset: Any?, _ acc: Any?) -> Any? {
+private func xaAirH2lFuseUsesInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ cset: Any?, _ acc: Any?) -> Any? {
     if i >= n {
         return acc
     } else {
@@ -4556,7 +4556,7 @@ func xaAirH2lFuseUsesInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ cset: Any?, _ 
 }
 
 /// Count candidate `var` operands, including those inside `blk-ref` argument lists and `sw-arm` groups.
-func xaAirH2lFuseCountOps(_ ops: Any?, _ cset: Any?, _ acc: Any?) -> Any? {
+private func xaAirH2lFuseCountOps(_ ops: Any?, _ cset: Any?, _ acc: Any?) -> Any? {
     if ops == nil {
         return acc
     } else {
@@ -4581,7 +4581,7 @@ func xaAirH2lFuseCountOps(_ ops: Any?, _ cset: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Keep the candidates whose test result is used exactly once (by their own `br`).
-func xaAirH2lFuseKeep(_ ks: Any?, _ cands: Any?, _ uses: Any?, _ acc: Any?) -> Any? {
+private func xaAirH2lFuseKeep(_ ks: Any?, _ cands: Any?, _ uses: Any?, _ acc: Any?) -> Any? {
     if ks == nil {
         return acc
     } else {
@@ -4593,7 +4593,7 @@ func xaAirH2lFuseKeep(_ ks: Any?, _ cands: Any?, _ uses: Any?, _ acc: Any?) -> A
 /// Lower a fused vector-family test and `br` (`xa-air-h2l-fuse-blocks` entry `fz`) into tag-5 and header-subtag
 /// branches straight to the targets, publishing the loaded subtag for the true target, whose only predecessor this
 /// test is: its first vector read reuses the subtag instead of reloading the header.
-func xaAirH2lEmitIsBr(_ fz: Any?, _ st: Any?) -> Any? {
+private func xaAirH2lEmitIsBr(_ fz: Any?, _ st: Any?) -> Any? {
     let xOp = xaAirH2lSubstOp(nth(1, fz), xaAirH2lStSubst(st))
     let subtags = nth(2, fz)
     let tblk = nth(3, fz)
@@ -4625,7 +4625,7 @@ func xaAirH2lEmitIsBr(_ fz: Any?, _ st: Any?) -> Any? {
 }
 
 /// Branch on masked subtag `subv`: each listed subtag jumps to `tblk`, and a mismatch of the last one to `fblk`.
-func xaAirH2lEmitSubtagBr(_ subv: Any?, _ subtags: Any?, _ tblk: Any?, _ fblk: Any?, _ src: Any?, _ st: Any?) -> Any? {
+private func xaAirH2lEmitSubtagBr(_ subv: Any?, _ subtags: Any?, _ tblk: Any?, _ fblk: Any?, _ src: Any?, _ st: Any?) -> Any? {
     let cr = xaAirH2lEmitFresh("b1", "l.eq", [["var", subv], ["imm-i", subtags.0]], st)
     if subtags.1 == nil {
         return xaAirH2lCloseBlk(xaAirH2lBrTerm(cr.0, tblk, nil, fblk, nil, src), cr.1)
@@ -4639,7 +4639,7 @@ func xaAirH2lEmitSubtagBr(_ subv: Any?, _ subtags: Any?, _ tblk: Any?, _ fblk: A
 }
 
 /// Copy of the 9-slot vector shape state `vs` with slot `i` replaced by `v`.
-func xaAirH2lVsWith(_ vs: Any?, _ i: Any?, _ v: Any?) -> Any? {
+private func xaAirH2lVsWith(_ vs: Any?, _ i: Any?, _ v: Any?) -> Any? {
     return [
         (i == 0 ? v : vs[0]),
         (i == 1 ? v : vs[1]),
@@ -4656,7 +4656,7 @@ func xaAirH2lVsWith(_ vs: Any?, _ i: Any?, _ v: Any?) -> Any? {
 }
 
 /// Finish lowering block `b`: remember its published headers for the blocks it dominates.
-func xaAirH2lVsLeave(_ b: Any?, _ st: Any?) -> Any? {
+private func xaAirH2lVsLeave(_ b: Any?, _ st: Any?) -> Any? {
     let vs = xaAirH2lStVs(st)
     if vs == nil {
         return st
@@ -4799,7 +4799,7 @@ func xaAirH2lFnCore(_ fn: Any?, _ fnBase: Any?, _ dataMap: Any?) -> Any? {
 }
 
 /// Legalize every function in a module from AIR-H to AIR-L in order.
-func xaAirH2lFnsLoop(_ fns: Any?, _ dataMap: Any?, _ acc: Any?) -> Any? {
+private func xaAirH2lFnsLoop(_ fns: Any?, _ dataMap: Any?, _ acc: Any?) -> Any? {
     if fns == nil {
         return reverse(acc)
     } else {

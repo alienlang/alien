@@ -1,6 +1,6 @@
 % [Alien pure view (erlang) | 194 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_opt_gvn_nonbarrier_fast_p/1, xa_air_opt_gvn_barrier_p/2, xa_air_opt_gvn_special_attrs_p/1, xa_air_opt_gvn_special_key_p/1, xa_air_opt_tags_has_p/2, xa_air_opt_h_fix2_cmp_p/1, xa_air_opt_h_both_fix_attrs_loop/2, xa_air_opt_h_both_fix_attrs_p/1, xa_air_opt_gvn_neg_key/1, xa_air_opt_gvn_op_p/2, xa_air_opt_gvn_arith_op_p/1, xa_air_opt_gvn_arith_opnd_key/1, xa_air_opt_gvn_arith_key/2, xa_air_opt_gvn_fxcmp_key/3, xa_air_opt_gvn_test_key/3, xa_air_opt_gvn_key/5, xa_air_opt_gvn_cands_insts/5, xa_air_opt_gvn_cands_blks_p/5, xa_air_opt_gvn_def/2, xa_air_opt_gvn_prefix/4, xa_air_opt_gvn_key_mem_p/1, xa_air_opt_gvn_entry_safe_across_call_p/1, xa_air_opt_gvn_filter_map/1, xa_air_opt_gvn_filter_pure/1, xa_air_opt_gvn_av_of/1, xa_air_opt_gvn_av_empty/0, xa_air_opt_gvn_safe_p/2, xa_air_opt_gvn_barrier_safe_key_p/1, xa_air_opt_gvn_arith_key_p/1, xa_air_opt_gvn_av_safe/1, xa_air_opt_gvn_av_add/3, xa_air_opt_gvn_av_put/3, xa_air_opt_gvn_av_inter/2, xa_air_opt_gvn_sandbox_key/2, xa_air_opt_gvn_in_edge/2, xa_air_opt_gvn_in/3, xa_air_opt_gvn_branch/3, xa_air_opt_gvn_term/3, xa_air_opt_gvn_no_succ_p/1, xa_air_opt_gvn_no_blkref_p/1, xa_air_opt_gvn_preds_opt/5, xa_air_opt_gvn_opt_aux/7, xa_air_opt_jt_pure_insts_p/4, xa_air_opt_jt_cand/3, xa_air_opt_jt_find_cands/7, xa_air_opt_jt_low3/1, xa_air_opt_jt_imm_info/2, xa_air_opt_jt_facts_info/1, xa_air_opt_jt_def_info/1, xa_air_opt_jt_param_info/2, xa_air_opt_jt_inst_info/4, xa_air_opt_jt_scan_blk/3, xa_air_opt_jt_scan_blks/3, xa_air_opt_jt_const_scan/4, xa_air_opt_jt_info/4, xa_air_opt_jt_val_facts_info/2, xa_air_opt_jt_b1/1, xa_air_opt_jt_eq_info/5, xa_air_opt_jt_and_info/2, xa_air_opt_jt_is_info/2, xa_air_opt_jt_eval_op/6, xa_air_opt_jt_opnd_ty/2, xa_air_opt_jt_aget/2, xa_air_opt_jt_args_bound_p/2, xa_air_opt_jt_subst_args/2, xa_air_opt_jt_subst_args_loop/3, xa_air_opt_jt_key_truth/3, xa_air_opt_jt_eval_insts/10, xa_air_opt_jt_cond_truth/7, xa_air_opt_jt_edge_ref/2, xa_air_opt_jt_edge_ref_loop/4, xa_air_opt_jt_bind_params/3, xa_air_opt_jt_decide_edge/9, xa_air_opt_jt_decide_preds/10, xa_air_opt_jt_decide_cands/9, xa_air_opt_jt_blk_defs/5, xa_air_opt_jt_dsts_put/3, xa_air_opt_jt_params_put/3, xa_air_opt_jt_defs_map/3, xa_air_opt_jt_use_name/4, xa_air_opt_jt_use_args/4, xa_air_opt_jt_use_ops/4, xa_air_opt_jt_use_insts/6, xa_air_opt_jt_use_blk/4, xa_air_opt_jt_use_blocks/5, xa_air_opt_jt_use_rpo/5, xa_air_opt_jt_min_rpo/3, xa_air_opt_jt_need_dom_p/2, xa_air_opt_jt_subst_sargs/5, xa_air_opt_jt_isect/5, xa_air_opt_jt_idom_preds/5, xa_air_opt_jt_idom_pass/6, xa_air_opt_jt_idom/5, xa_air_opt_jt_dom_p/4, xa_air_opt_jt_all_dom_p/4, xa_air_opt_jt_dom_ok_p/5, xa_air_opt_jt_inst_defs_map/3, xa_air_opt_jt_rename_params/6, xa_air_opt_jt_sig_args/3, xa_air_opt_jt_lift_ok_p/11, xa_air_opt_jt_valid_loop/12, xa_air_opt_jt_lift_tgts_map/3, xa_air_opt_jt_rewrite_args/3, xa_air_opt_jt_group/2, xa_air_opt_jt_apply/7, xa_air_opt_jt/5, xa_air_opt_h_pre_op_p/1, xa_air_opt_h_pre_classify/14, xa_air_opt_h_pre_preds_ok_p/3, xa_air_opt_h_pre_hit_reps/3, xa_air_opt_h_pre_scan/12, xa_air_opt_h_pre_apply/7, xa_air_opt_h_pre_after_jt/4, xa_air_opt_gvn_jt/7, xa_air_opt_l_sc_scan_rpo/8, xa_air_opt_l_sc_fact_compat_p/2, xa_air_opt_l_sc_facts_compat_p/2, xa_air_opt_l_sc_droppable_fact_p/1, xa_air_opt_l_sc_protected_fact_p/1, xa_air_opt_l_sc_check_param/4, xa_air_opt_l_sc_params_loop/13, xa_air_opt_l_sc_find_elim/11, xa_air_opt_l_sc_strip_blkref/2, xa_air_opt_l_sc_strip_op/2, xa_air_opt_l_sc_strip_ops/4, xa_air_opt_l_sc_strip_term/2, xa_air_opt_l_sc_apply_rpo/6, xa_air_opt_l_sc_blk_at/3, xa_air_opt_l_sc_merge_attrs_ok_p/2, xa_air_opt_l_sc_starts_pinned_p/1, xa_air_opt_l_sc_jump_target_id/2, xa_air_opt_l_sc_merge_chain/13, xa_air_opt_l_sc_merge_rpo/9, xa_air_opt_l_sc_compact_loop/11, xa_air_opt_l_simp_cfg_core/7, xa_air_opt_l_fd_br/3, xa_air_opt_l_fd_jump/2, xa_air_opt_l_fd_has_cand_p/4, xa_air_opt_l_fd_use_ops_wl/4, xa_air_opt_l_fd_use_ops/3, xa_air_opt_l_fd_scan_eq/4, xa_air_opt_l_fd_add_want/4, xa_air_opt_l_fd_incnt_ops/3, xa_air_opt_l_fd_analyze1/6, xa_air_opt_l_fd_collect_want/8, xa_air_opt_l_fd_count_want_insts/5, xa_air_opt_l_fd_count_want/5, xa_air_opt_l_fd_blk_uses/2, xa_air_opt_l_fd_split_j1/9, xa_air_opt_l_fd_append_vec/5, xa_air_opt_l_fd_append_list/3, xa_air_opt_l_fd_subst_ops/3, xa_air_opt_l_fd_same_cond_p/3, xa_air_opt_l_fd_plain_blk_p/1, xa_air_opt_l_fd_param_fusable_p/1, xa_air_opt_l_fd_params_fusable_p/1, xa_air_opt_l_fd_kills_carried_p/1, xa_air_opt_l_fd_kills_carried_insts_p/3, xa_air_opt_l_fd_arms_kill_p/2, xa_air_opt_l_fd_fuse_from/12, xa_air_opt_l_fd_loop/10, xa_air_opt_l_fuse_diamonds_core/4, xa_air_opt_l_kgf_def/3, xa_air_opt_l_kgf_op/1, xa_air_opt_l_kgf_var_imm/1, xa_air_opt_l_kgf_hdr_base/1, xa_air_opt_l_kgf_contra_p/3, xa_air_opt_l_kgf_cond/3, xa_air_opt_l_kgf_scan/5, xa_air_opt_l_kgf_rebuild/5, xa_air_opt_l_kind_guard_fold/1, xa_air_opt_l_fn_pre/1, xa_air_opt_l_fn/1, xa_air_opt_l_fn_core/1, xa_air_opt_l_fns_loop/2, xa_air_opt_l_mod/1, xa_air_opt_l_fold_loadx_inst/6, xa_air_opt_l_fold_storex_inst/5, xa_air_opt_l_sr_void_inst/25, xa_air_brs_has_cand_p/4, xa_air_opt_l_sl_fix_guard/3]).
+-export([xa_air_opt_gvn_nonbarrier_fast_p/1, xa_air_opt_gvn_barrier_p/2, xa_air_opt_gvn_special_attrs_p/1, xa_air_opt_tags_has_p/2, xa_air_opt_gvn_arith_key/2, xa_air_opt_gvn_key/5, xa_air_opt_gvn_prefix/4, xa_air_opt_gvn_key_mem_p/1, xa_air_opt_gvn_filter_pure/1, xa_air_opt_gvn_av_empty/0, xa_air_opt_gvn_safe_p/2, xa_air_opt_gvn_av_safe/1, xa_air_opt_gvn_av_put/3, xa_air_opt_gvn_av_inter/2, xa_air_opt_gvn_sandbox_key/2, xa_air_opt_gvn_in_edge/2, xa_air_opt_gvn_in/3, xa_air_opt_gvn_branch/3, xa_air_opt_gvn_term/3, xa_air_opt_gvn_preds_opt/5, xa_air_opt_gvn_opt_aux/7, xa_air_opt_jt_low3/1, xa_air_opt_jt_imm_info/2, xa_air_opt_jt_and_info/2, xa_air_opt_jt_eval_op/6, xa_air_opt_jt_params_put/3, xa_air_opt_jt_isect/5, xa_air_opt_jt_idom/5, xa_air_opt_jt_dom_p/4, xa_air_opt_jt_dom_ok_p/5, xa_air_opt_h_pre_after_jt/4, xa_air_opt_gvn_jt/7, xa_air_opt_l_sc_facts_compat_p/2, xa_air_opt_l_sc_protected_fact_p/1, xa_air_opt_l_sc_check_param/4, xa_air_opt_l_sc_starts_pinned_p/1, xa_air_opt_l_simp_cfg_core/7, xa_air_opt_l_fd_jump/2, xa_air_opt_l_fd_incnt_ops/3, xa_air_opt_l_fd_count_want/5, xa_air_opt_l_fd_subst_ops/3, xa_air_opt_l_fd_plain_blk_p/1, xa_air_opt_l_fuse_diamonds_core/4, xa_air_opt_l_kgf_def/3, xa_air_opt_l_kgf_op/1, xa_air_opt_l_kgf_var_imm/1, xa_air_opt_l_fn_pre/1, xa_air_opt_l_fn/1, xa_air_opt_l_fn_core/1, xa_air_opt_l_fns_loop/2, xa_air_opt_l_mod/1, xa_air_opt_l_fold_loadx_inst/6, xa_air_opt_l_sr_void_inst/25, xa_air_brs_has_cand_p/4, xa_air_opt_l_sl_fix_guard/3]).
 
 %% Fast-path predicate for common pure/read-only AIR-H and AIR-L ops that never act as GVN memory/GC barriers
 %% when carrying no attribute overrides, dispatching by 1st and 3rd character to avoid xa-air-op-info scans.
@@ -51,6 +51,7 @@ xa_air_opt_gvn_special_attrs_p(Attrs) ->
     end.
 
 %% Tests one attribute entry (an atom, or a list headed by its key) against eff/effects/safepoint/reuse.
+% local
 xa_air_opt_gvn_special_key_p(It) ->
     K = al_str(case (is_list(It) andalso It =/= []) of
     true -> al_car(It);
@@ -79,6 +80,7 @@ xa_air_opt_tags_has_p(Items, Key) ->
     end.
 
 %% True for AIR-H numeric comparison opcodes that are total, NaN-free, and trap-free when both operands carry fix facts.
+% local
 xa_air_opt_h_fix2_cmp_p(Op) ->
     case ((al_len(Op) < 4) orelse (not (al_at(Op, 0) =:= 104))) of
         true -> nil;
@@ -104,6 +106,7 @@ xa_air_opt_h_fix2_cmp_p(Op) ->
     end.
 
 %% Scans `attrs` once to confirm both `(k0 "fix")` and `(k1 "fix")` are present (`bits`: 1=k0, 2=k1).
+% local
 xa_air_opt_h_both_fix_attrs_loop(Attrs, Bits) ->
     case (Bits =:= 3) of
         true -> true;
@@ -129,6 +132,7 @@ xa_air_opt_h_both_fix_attrs_loop(Attrs, Bits) ->
     end.
 
 %% True when `attrs` carries both `(k0 "fix")` and `(k1 "fix")` from AIR-H fact narrowing.
+% local
 xa_air_opt_h_both_fix_attrs_p(Attrs) ->
     case (is_list(Attrs) andalso Attrs =/= []) of
         true ->
@@ -137,6 +141,7 @@ xa_air_opt_h_both_fix_attrs_p(Attrs) ->
     end.
 
 %% Returns the logical complement predicate key for AIR-H fixnum and AIR-L integer comparisons, else nil.
+% local
 xa_air_opt_gvn_neg_key(Key) ->
     case ((not is_list(Key)) orelse (al_len(Key) < 5)) of
         true -> nil;
@@ -164,6 +169,7 @@ xa_air_opt_gvn_neg_key(Key) ->
 
 %% Selects only single-result expressions whose reuse never creates an effect or hoists a trap,
 %% dispatching by prefix character to avoid scanning all op names on every instruction.
+% local
 xa_air_opt_gvn_op_p(Op, Hi) ->
     case (al_len(Op) < 3) of
         true -> nil;
@@ -248,6 +254,7 @@ xa_air_opt_gvn_op_p(Op, Hi) ->
 %% Total, effect-free and trap-free AIR-L arithmetic, bitwise, shift, width-change, bitcast and float opcodes that
 %% GVN keys by opcode and operands (xa-air-opt-gvn-arith-key): equal operands give equal results, so a dominating
 %% computation can replace a recomputation (float ops included: IEEE results are deterministic for fixed operands).
+% local
 xa_air_opt_gvn_arith_op_p(Op) ->
     C2 = case (al_len(Op) < 4) of
         true -> 0;
@@ -308,6 +315,7 @@ xa_air_opt_gvn_arith_op_p(Op) ->
 
 %% Key fragment of one operand of a GVN arithmetic op: `v<len>:<name>` for a variable, `i<n>;` for an integer,
 %% `f<text>;` for a float immediate and `t<type>;` for a scalar type operand; nil for any other operand (no key).
+% local
 xa_air_opt_gvn_arith_opnd_key(A) ->
     Tag = xa_air_v_op_tag(A),
     X = xa_air_v_op_arg1(A),
@@ -340,6 +348,7 @@ xa_air_opt_gvn_arith_key(Args, Acc) ->
     end.
 
 %% Keys a proven-fixnum AIR-H comparison under canonical `h.fxcmp.<op>:` prefixes.
+% local
 xa_air_opt_gvn_fxcmp_key(Op, A, B) ->
     Atag = xa_air_v_op_tag(A),
     Btag = xa_air_v_op_tag(B),
@@ -375,6 +384,7 @@ xa_air_opt_gvn_fxcmp_key(Op, A, B) ->
     end.
 
 %% Keys AIR-L integer comparison tests, canonicalizing only symmetric equality/inequality (`l.eq`/`l.ne`).
+% local
 xa_air_opt_gvn_test_key(Op, A, B) ->
     case ((xa_air_v_op_tag(A) =:= var) andalso (xa_air_v_op_tag(B) =:= 'imm-i')) of
         true -> (Op ++ ":i" ++ al_str(xa_air_v_op_arg1(B)) ++ ":" ++ xa_air_v_op_arg1(A));
@@ -474,6 +484,7 @@ end ++ ":" ++ xa_air_v_op_arg1(B));
     end.
 
 %% Scans for at least two potentially reusable expressions before building predecessor maps.
+% local
 xa_air_opt_gvn_cands_insts(Insts, I, N, Seen, Hi) ->
     case ((I >= N) orelse (Seen >= 2)) of
         true -> Seen;
@@ -496,6 +507,7 @@ xa_air_opt_gvn_cands_insts(Insts, I, N, Seen, Hi) ->
     end.
 
 %% Avoids a dataflow pass on functions too small to have a redundant expression.
+% local
 xa_air_opt_gvn_cands_blks_p(Blocks, B, Nb, Seen, Hi) ->
     case (Seen >= 2) of
         true -> true;
@@ -508,6 +520,7 @@ xa_air_opt_gvn_cands_blks_p(Blocks, B, Nb, Seen, Hi) ->
     end.
 
 %% Records a value and its guaranteed facts so reuse cannot discard a stronger SSA fact.
+% local
 xa_air_opt_gvn_def(Dst, Facts) ->
     [xa_air_v_dst_name(Dst), xa_air_v_param_type(Dst), Facts].
 
@@ -582,6 +595,7 @@ xa_air_opt_gvn_key_mem_p(Key) ->
 %% AIR MIR rule R1 (raw unboxed values in callee-saved GC-root registers at a call). `val`-typed entries
 %% are GC-rooted; `b1`-typed predicate results are never placed in GC-root registers. Raw `i64`/`f64`/`ptr`
 %% dst types are rejected: extending their SSA live range across a call would be the R1 violation itself.
+% local
 xa_air_opt_gvn_entry_safe_across_call_p(Ent) ->
     case (is_list(Ent) andalso Ent =/= []) of
         true ->
@@ -600,6 +614,7 @@ xa_air_opt_gvn_entry_safe_across_call_p(Ent) ->
 %% whose stored dst type is safe to keep live across a call (`val`/`b1`). Raw `i64`/`f64`/`ptr` dst types
 %% are dropped: extending their SSA live range across a safepoint would trigger AIR MIR rule R1.
 %% Filters a GVN map to barrier-safe entries via unordered `map-fold` (zero `map-keys` sort).
+% local
 xa_air_opt_gvn_filter_map(Src) ->
     al_map_fold(fun(Acc, K, Ent) -> case ((not (Ent =:= nil orelse Ent =:= [])) andalso
         al_truthy(xa_air_opt_gvn_barrier_safe_key_p(K)) andalso
@@ -617,6 +632,7 @@ xa_air_opt_gvn_filter_pure(Pm) ->
 
 %% GVN availability state: a persistent-LCA scalar map whose slot 3 carries the pmap of its barrier-safe entries
 %% (xa-air-opt-gvn-safe-p), kept in step on every insert and join so a barrier swaps to it in O(1).
+% local
 xa_air_opt_gvn_av_of(Spm) ->
     al_vec([al_at(Spm, 0), al_at(Spm, 1), al_at(Spm, 2), Spm]).
 
@@ -638,11 +654,13 @@ xa_air_opt_gvn_safe_p(Key, Ent) ->
 
 %% True when a GVN key may survive a barrier: not memory-dependent (xa-air-opt-gvn-key-mem-p) and not an arithmetic
 %% key (`#` prefix), whose operands may be raw pointer bits that a moving GC invalidates.
+% local
 xa_air_opt_gvn_barrier_safe_key_p(Key) ->
     ((not al_truthy(xa_air_opt_gvn_key_mem_p(Key))) andalso
         (not al_truthy(xa_air_opt_gvn_arith_key_p(Key)))).
 
 %% True for an arithmetic GVN key (xa-air-opt-gvn-arith-key), which its `#` prefix marks.
+% local
 xa_air_opt_gvn_arith_key_p(Key) ->
     (is_list(Key) andalso (al_len(Key) > 0) andalso (al_at(Key, 0) =:= 35)).
 
@@ -658,6 +676,7 @@ xa_air_opt_gvn_av_safe(Av) ->
     end.
 
 %% Adds an entry the caller proved absent to a GVN state, mirroring it into the safe pmap when it survives barriers.
+% local
 xa_air_opt_gvn_av_add(Av, Key, Ent) ->
     F = xa_air_opt_pmap_add(Av, Key, Ent),
     S = xa_air_opt_gvn_av_safe(Av),
@@ -748,7 +767,11 @@ xa_air_opt_gvn_insts(Insts, I, N, Av, Cold, Subst, Tests, Acc, Chg, Hi, Valtbl, 
                 true -> Orig;
                 false -> xa_air_opt_subst_inst(Orig, Subst)
             end,
-            Op0 = xa_air_inst_op(Ins),
+            Iv = (is_tuple(Ins) andalso element(1, Ins) =:= al_vec),
+            Op0 = case al_truthy(Iv) of
+                true -> al_at(Ins, 2);
+                false -> al_nth(2, Ins)
+            end,
             Op = case is_list(Op0) of
                 true -> Op0;
                 false -> al_str(Op0)
@@ -760,7 +783,11 @@ xa_air_opt_gvn_insts(Insts, I, N, Av, Cold, Subst, Tests, Acc, Chg, Hi, Valtbl, 
                     xa_air_opt_gvn_op_p(Op, Hi)
             end,
             Dsts = case al_truthy(Eligible) of
-                true -> xa_air_inst_dsts(Ins);
+                true ->
+                    case al_truthy(Iv) of
+                        true -> al_at(Ins, 1);
+                        false -> al_nth(1, Ins)
+                    end;
                 false -> nil
             end,
             One = ((is_list(Dsts) andalso Dsts =/= []) andalso al_null(al_cdr(Dsts))),
@@ -777,15 +804,24 @@ xa_air_opt_gvn_insts(Insts, I, N, Av, Cold, Subst, Tests, Acc, Chg, Hi, Valtbl, 
                 true ->
                     Ds = case al_truthy(Eligible) of
                         true -> Dsts;
-                        false -> xa_air_inst_dsts(Ins)
+                        false -> case al_truthy(Iv) of
+                            true -> al_at(Ins, 1);
+                            false -> al_nth(1, Ins)
+                        end
                     end,
                     case ((is_list(Ds) andalso Ds =/= []) andalso al_null(al_cdr(Ds))) of
                         true ->
                             xa_air_opt_gvn_track_vdef(
                                 Op,
-                                xa_air_inst_args(Ins),
-                                xa_air_v_dst_name(al_car(Ds)),
-                                xa_air_inst_facts(Ins),
+                                case al_truthy(Iv) of
+                                    true -> al_at(Ins, 3);
+                                    false -> al_nth(3, Ins)
+                                end,
+                                al_car(al_car(Ds)),
+                                case al_truthy(Iv) of
+                                    true -> al_at(Ins, 4);
+                                    false -> al_nth(4, Ins)
+                                end,
                                 Valtbl,
                                 Vctx
                             );
@@ -796,15 +832,27 @@ xa_air_opt_gvn_insts(Insts, I, N, Av, Cold, Subst, Tests, Acc, Chg, Hi, Valtbl, 
             AvM = al_at(Av, 0),
             AvNonempty = (al_len(AvM) > 0),
             Facts = case al_truthy(One) of
-                true -> xa_air_inst_facts(Ins);
+                true ->
+                    case al_truthy(Iv) of
+                        true -> al_at(Ins, 4);
+                        false -> al_nth(4, Ins)
+                    end;
                 false -> nil
             end,
             Attrs = case (al_truthy(One) orelse al_truthy(AvNonempty)) of
-                true -> xa_air_inst_attrs(Ins);
+                true ->
+                    case al_truthy(Iv) of
+                        true -> al_at(Ins, 6);
+                        false -> al_nth(6, Ins)
+                    end;
                 false -> nil
             end,
             Iargs = case al_truthy(One) of
-                true -> xa_air_inst_args(Ins);
+                true ->
+                    case al_truthy(Iv) of
+                        true -> al_at(Ins, 3);
+                        false -> al_nth(3, Ins)
+                    end;
                 false -> nil
             end,
             Key0 = case (al_truthy(One) andalso
@@ -1170,6 +1218,7 @@ xa_air_opt_gvn_term(Term, Av, Tests) ->
     end.
 
 %% True when a terminator names no successor block (`ret`, `trap`, tail calls): its block's exit state is never read.
+% local
 xa_air_opt_gvn_no_succ_p(Term) ->
     case (Term =:= nil orelse Term =:= []) of
         AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
@@ -1178,6 +1227,7 @@ xa_air_opt_gvn_no_succ_p(Term) ->
     end.
 
 %% True when no operand is a `blk-ref` or `sw-arm` CFG edge.
+% local
 xa_air_opt_gvn_no_blkref_p(Args) ->
     case (Args =:= nil orelse Args =:= []) of
         true -> true;
@@ -1623,6 +1673,7 @@ xa_air_opt_gvn_opt_aux(Blocks, Blkidx, RrOpt, Hi, Valtbl, HasHnd, ScanBodyP) ->
 %% Jump threading over GVN facts (AIR-H and AIR-L)
 %% A join instruction can be bypassed only when it is pure and non-trapping: zero effects, zero op flags (rejecting
 %% loads, stores, volatiles, fences, calls, traps, and divs), not `l.load.imm`, not protected, no explicit effects.
+% local
 xa_air_opt_jt_pure_insts_p(Insts, I, N, Hi) ->
     case (I >= N) of
         true -> true;
@@ -1651,6 +1702,7 @@ xa_air_opt_jt_pure_insts_p(Insts, I, N, Hi) ->
 
 %% Returns (cond-name t-ref f-ref) when a block is a bypassable two-way join: not a handler or a loop header, at most
 %% `lim` pure non-trapping instructions, and a `br` on a var between two distinct blk-refs not naming the block itself.
+% local
 % -spec xa_air_opt_jt_cand(any(), integer(), any()) -> any().
 xa_air_opt_jt_cand(Blk, Lim, Hi) ->
     Term = xa_air_blk_term(Blk),
@@ -1683,6 +1735,7 @@ xa_air_opt_jt_cand(Blk, Lim, Hi) ->
 %% Lists non-entry candidate joins: up to eight pure instructions at AIR-H, or up to four pure instructions at AIR-L.
 %% Reject CFG backedges even without a loop-header attr: incoming args and GVN facts can refer to a prior
 %% execution of the join, but the edge evaluator keys both executions by the same SSA names.
+% local
 xa_air_opt_jt_find_cands(Blocks, B, Nb, PredM, RpoNum, Hi, Acc) ->
     case (B >= Nb) of
         true -> Acc;
@@ -1755,6 +1808,7 @@ xa_air_opt_jt_imm_info(O, Raw) ->
     end.
 
 %% Derives value info from a fact list (fix, tag or kind facts); a tag-7 value is exactly nil.
+% local
 xa_air_opt_jt_facts_info(Flist) ->
     Tg = xa_air_opt_h_facts_known_tag(Flist),
     case (Tg =:= 7) of
@@ -1766,6 +1820,7 @@ xa_air_opt_jt_facts_info(Flist) ->
     end.
 
 %% Value info proven by a val-producing definition: constants, pointer tagging, fixnum words, or its facts.
+% local
 xa_air_opt_jt_def_info(Ins) ->
     Op0 = xa_air_inst_op(Ins),
     Op = case is_list(Op0) of
@@ -1796,6 +1851,7 @@ xa_air_opt_jt_def_info(Ins) ->
     end.
 
 %% Records value info for val block parameters carrying fix/tag/kind facts.
+% local
 xa_air_opt_jt_param_info(Params, Cst) ->
     case (Params =:= nil orelse Params =:= []) of
         true -> Cst;
@@ -1815,6 +1871,7 @@ xa_air_opt_jt_param_info(Params, Cst) ->
     end.
 
 %% Records value info for every single-destination val or constant i64 definition in a block's instructions.
+% local
 xa_air_opt_jt_inst_info(Insts, I, N, Cst) ->
     case (I >= N) of
         true -> Cst;
@@ -1848,6 +1905,7 @@ xa_air_opt_jt_inst_info(Insts, I, N, Cst) ->
     end.
 
 %% Records value info for one block's parameters and instructions unless the block was already scanned.
+% local
 xa_air_opt_jt_scan_blk(Blocks, B, Cst) ->
     case (not al_null(maps:get(B, Cst, nil))) of
         true -> Cst;
@@ -1859,6 +1917,7 @@ xa_air_opt_jt_scan_blk(Blocks, B, Cst) ->
     end.
 
 %% Records value info for a list of block ids.
+% local
 xa_air_opt_jt_scan_blks(Blocks, Bs, Cst) ->
     case (not (is_list(Bs) andalso Bs =/= [])) of
         true -> Cst;
@@ -1867,6 +1926,7 @@ xa_air_opt_jt_scan_blks(Blocks, Bs, Cst) ->
 
 %% Builds the name -> value-info map from candidate joins and their predecessors only (where edge constants are
 %% defined), keeping the threader linear in the size of the candidate neighbourhoods for both AIR-H and AIR-L.
+% local
 xa_air_opt_jt_const_scan(Cands, Blocks, PredM, Cst) ->
     case (Cands =:= nil orelse Cands =:= []) of
         true -> Cst;
@@ -1882,6 +1942,7 @@ xa_air_opt_jt_const_scan(Cands, Blocks, PredM, Cst) ->
 
 %% Resolves an operand to value info: evaluated join results first, then scanned definitions, declared facts, and
 %% immediates. `cst` is (info-map . valtbl).
+% local
 xa_air_opt_jt_info(O, Raw, Kap, Cst) ->
     case (xa_air_v_op_tag(O) =:= var) of
         true ->
@@ -1899,6 +1960,7 @@ xa_air_opt_jt_info(O, Raw, Kap, Cst) ->
     end.
 
 %% Value info from the declared facts of a val-typed SSA name, or nil for any other type.
+% local
 xa_air_opt_jt_val_facts_info(Nm, Valtbl) ->
     E = xa_air_v_val_entry(Nm, Valtbl),
     case ((is_list(E) andalso E =/= []) andalso al_truthy(xa_air_v_type_is_p(al_nth(1, E), "val"))) of
@@ -1907,6 +1969,7 @@ xa_air_opt_jt_val_facts_info(Nm, Valtbl) ->
     end.
 
 %% Wraps a boolean as exact b1 value info.
+% local
 xa_air_opt_jt_b1(V) ->
     al_cons(b, case al_truthy(V) of
     true -> 1;
@@ -1914,6 +1977,7 @@ xa_air_opt_jt_b1(V) ->
 end).
 
 %% Equality (`eqp`) or inequality of two operands: same var, two exact words, or a word whose tag rules out the other.
+% local
 xa_air_opt_jt_eq_info(Eqp, A0, A1, A, B) ->
     Same = case ((xa_air_v_op_tag(A0) =:= var) andalso
         (xa_air_v_op_tag(A1) =:= var) andalso
@@ -1978,6 +2042,7 @@ xa_air_opt_jt_and_info(A, B) ->
     end.
 
 %% Folds `h.is kind x` from x's value info through the AIR-H fact satisfaction and disjointness rules.
+% local
 xa_air_opt_jt_is_info(Kind, X) ->
     case (X =:= nil orelse X =:= []) of
         true -> nil;
@@ -2110,6 +2175,7 @@ xa_air_opt_jt_eval_op(Op, Args, Kap, Cst, Dty, Oty) ->
     end.
 
 %% Type of the first SSA var among an instruction's operands, or nil when it has none.
+% local
 xa_air_opt_jt_opnd_ty(Args, Valtbl) ->
     case (Args =:= nil orelse Args =:= []) of
         true -> nil;
@@ -2120,6 +2186,7 @@ xa_air_opt_jt_opnd_ty(Args, Valtbl) ->
     end.
 
 %% Looks up a name in a small association list of (name . value) bindings, or nil.
+% local
 xa_air_opt_jt_aget(Al, Nm) ->
     case (Al =:= nil orelse Al =:= []) of
         true -> nil;
@@ -2130,6 +2197,7 @@ xa_air_opt_jt_aget(Al, Nm) ->
     end.
 
 %% Tests whether an operand list mentions a var bound in `sig`.
+% local
 xa_air_opt_jt_args_bound_p(Args, Sig) ->
     case (Args =:= nil orelse Args =:= []) of
         true -> nil;
@@ -2141,6 +2209,7 @@ xa_air_opt_jt_args_bound_p(Args, Sig) ->
     end.
 
 %% Substitutes join parameters (and earlier reused join results) in an operand list, keeping it when none applies.
+% local
 xa_air_opt_jt_subst_args(Args, Sig) ->
     case ((Sig =:= nil orelse Sig =:= []) orelse (not al_truthy(xa_air_opt_jt_args_bound_p(Args, Sig)))) of
         true -> Args;
@@ -2148,6 +2217,7 @@ xa_air_opt_jt_subst_args(Args, Sig) ->
     end.
 
 %% Rebuilds an operand list with `sig` bindings applied.
+% local
 xa_air_opt_jt_subst_args_loop(Args, Sig, Acc) ->
     case (Args =:= nil orelse Args =:= []) of
         true -> lists:reverse(Acc);
@@ -2168,6 +2238,7 @@ xa_air_opt_jt_subst_args_loop(Args, Sig, Acc) ->
     end.
 
 %% Truth of GVN predicate `key` (or its logical complement) on the edge from a predecessor with exit state `st` into `bname`.
+% local
 xa_air_opt_jt_key_truth(St, Bname, Key) ->
     E = maps:get(("?" ++ Key), al_at(al_car(St), 0), nil),
     Tr = case (is_list(E) andalso E =/= []) of
@@ -2208,6 +2279,7 @@ xa_air_opt_jt_key_truth(St, Bname, Key) ->
 %% Evaluates a join block's instructions along one edge: exact infos where computable, else GVN predicate truths and
 %% available equivalent values from the predecessor's exit state `st`. `sig` and `kap` are association lists.
 %% Returns (sig . kap).
+% local
 xa_air_opt_jt_eval_insts(Insts, I, N, Sig, Kap, St, Bname, Hi, Valtbl, Cst) ->
     case (I >= N) of
         true -> al_cons(Sig, Kap);
@@ -2287,6 +2359,7 @@ xa_air_opt_jt_eval_insts(Insts, I, N, Sig, Kap, St, Bname, Hi, Valtbl, Cst) ->
 
 %% Decides a join's branch condition on one edge: exact evaluated info, else the GVN predicate truth of the
 %% (substituted) condition on the edge. Returns 'true, 'false or nil.
+% local
 xa_air_opt_jt_cond_truth(C, Sig, Kap, Tests, St, Bname, Cst) ->
     R = xa_air_opt_jt_aget(Sig, C),
     Cop = case (R =:= nil orelse R =:= []) of
@@ -2313,6 +2386,7 @@ xa_air_opt_jt_cond_truth(C, Sig, Kap, Tests, St, Bname, Cst) ->
     end.
 
 %% Returns a predecessor terminator's single blk-ref to block `bname` (jump or br only), or nil.
+% local
 xa_air_opt_jt_edge_ref(Pblk, Bname) ->
     Term = xa_air_blk_term(Pblk),
     case (Term =:= nil orelse Term =:= []) of
@@ -2326,6 +2400,7 @@ xa_air_opt_jt_edge_ref(Pblk, Bname) ->
     end.
 
 %% Scans terminator operands for blk-refs to `bname`, returning the ref only when there is exactly one.
+% local
 % -spec xa_air_opt_jt_edge_ref_loop(any(), any(), any(), integer()) -> any().
 xa_air_opt_jt_edge_ref_loop(Args, Bname, Found, Cnt) ->
     case (Args =:= nil orelse Args =:= []) of
@@ -2341,6 +2416,7 @@ xa_air_opt_jt_edge_ref_loop(Args, Bname, Found, Cnt) ->
     end.
 
 %% Binds join parameter names to a predecessor's edge arguments as an association list.
+% local
 xa_air_opt_jt_bind_params(Params, Args, Sig) ->
     case ((Params =:= nil orelse Params =:= []) orelse (Args =:= nil orelse Args =:= [])) of
         true -> Sig;
@@ -2354,6 +2430,7 @@ xa_air_opt_jt_bind_params(Params, Args, Sig) ->
 
 %% Decides one predecessor edge into candidate `cand` = (b c t-ref f-ref): returns (p b s-ref o-name sig0) when the
 %% branch outcome is known on that edge, else nil.
+% local
 xa_air_opt_jt_decide_edge(P, Pref, Cand, Blk, St, Tests, Cst, Hi, Valtbl) ->
     Bparams = xa_air_blk_params(Blk),
     Pargs = xa_air_v_op_arg2(Pref),
@@ -2377,6 +2454,7 @@ xa_air_opt_jt_decide_edge(P, Pref, Cand, Blk, St, Tests, Cst, Hi, Valtbl) ->
     end.
 
 %% Collects the decided predecessor edges of one candidate join.
+% local
 xa_air_opt_jt_decide_preds(Preds, Cand, Blk, Blocks, ExitM, Tests, Cst, Hi, Valtbl, Acc) ->
     case (Preds =:= nil orelse Preds =:= []) of
         true -> Acc;
@@ -2413,6 +2491,7 @@ xa_air_opt_jt_decide_preds(Preds, Cand, Blk, Blocks, ExitM, Tests, Cst, Hi, Valt
     end.
 
 %% Collects decided edges across all candidate joins.
+% local
 xa_air_opt_jt_decide_cands(Cands, Blocks, ExitM, Tests, PredM, Cst, Hi, Valtbl, Acc) ->
     case (Cands =:= nil orelse Cands =:= []) of
         true -> Acc;
@@ -2443,6 +2522,7 @@ xa_air_opt_jt_decide_cands(Cands, Blocks, ExitM, Tests, PredM, Cst, Hi, Valtbl, 
     end.
 
 %% Maps a block's parameter and destination names to its id.
+% local
 xa_air_opt_jt_blk_defs(Insts, I, N, B, M) ->
     case (I >= N) of
         true -> M;
@@ -2457,6 +2537,7 @@ xa_air_opt_jt_blk_defs(Insts, I, N, B, M) ->
     end.
 
 %% Maps each destination name to block id `b`.
+% local
 xa_air_opt_jt_dsts_put(Dsts, B, M) ->
     case (Dsts =:= nil orelse Dsts =:= []) of
         true -> M;
@@ -2471,6 +2552,7 @@ xa_air_opt_jt_params_put(Params, B, M) ->
     end.
 
 %% Maps every name defined by a decided join (parameters and instruction results) to the join's id.
+% local
 xa_air_opt_jt_defs_map(Decs, Blocks, M) ->
     case (Decs =:= nil orelse Decs =:= []) of
         true -> M;
@@ -2492,6 +2574,7 @@ xa_air_opt_jt_defs_map(Decs, Blocks, M) ->
     end.
 
 %% Records block `b` as a use site of the decided join defining SSA name `nm` (other than the join itself).
+% local
 xa_air_opt_jt_use_name(Nm, B, DefsM, Acc) ->
     D = maps:get(Nm, DefsM, nil),
     case ((D =:= nil orelse D =:= []) orelse (D =:= B)) of
@@ -2505,6 +2588,7 @@ xa_air_opt_jt_use_name(Nm, B, DefsM, Acc) ->
     end.
 
 %% Records use sites for the SSA names among a blk-ref's edge arguments.
+% local
 xa_air_opt_jt_use_args(Args, B, DefsM, Acc) ->
     case (Args =:= nil orelse Args =:= []) of
         true -> Acc;
@@ -2520,6 +2604,7 @@ xa_air_opt_jt_use_args(Args, B, DefsM, Acc) ->
     end.
 
 %% Records use sites for every SSA name in an operand list, including blk-ref and sw-arm edge arguments.
+% local
 xa_air_opt_jt_use_ops(Ops, B, DefsM, Acc) ->
     case (Ops =:= nil orelse Ops =:= []) of
         true -> Acc;
@@ -2549,6 +2634,7 @@ xa_air_opt_jt_use_ops(Ops, B, DefsM, Acc) ->
     end.
 
 %% Records the use sites in one block's instructions.
+% local
 xa_air_opt_jt_use_insts(Insts, I, N, B, DefsM, Acc) ->
     case (I >= N) of
         true -> Acc;
@@ -2564,6 +2650,7 @@ xa_air_opt_jt_use_insts(Insts, I, N, B, DefsM, Acc) ->
     end.
 
 %% Records the use sites in one block's instructions and terminator.
+% local
 xa_air_opt_jt_use_blk(Blocks, B, DefsM, Acc) ->
     Blk = al_at(Blocks, B),
     Insts = xa_air_blk_insts(Blk),
@@ -2575,6 +2662,7 @@ xa_air_opt_jt_use_blk(Blocks, B, DefsM, Acc) ->
     end.
 
 %% Maps each decided join id to the other blocks that use one of its names, scanning every block.
+% local
 xa_air_opt_jt_use_blocks(Blocks, B, Nb, DefsM, Acc) ->
     case (B >= Nb) of
         true -> Acc;
@@ -2590,6 +2678,7 @@ xa_air_opt_jt_use_blocks(Blocks, B, Nb, DefsM, Acc) ->
 
 %% Same map, scanning only the RPO suffix after the earliest decided join: every reachable use of a join's names
 %% is dominated by that join and so follows it in RPO, and unreachable blocks stay unreachable after threading.
+% local
 % -spec xa_air_opt_jt_use_rpo(any(), integer(), any(), any(), any()) -> any().
 xa_air_opt_jt_use_rpo(Rpo, Skip, Blocks, DefsM, Acc) ->
     case (Rpo =:= nil orelse Rpo =:= []) of
@@ -2607,6 +2696,7 @@ xa_air_opt_jt_use_rpo(Rpo, Skip, Blocks, DefsM, Acc) ->
     end.
 
 %% Smallest RPO position among the decided joins.
+% local
 % -spec xa_air_opt_jt_min_rpo(any(), any(), integer()) -> any().
 xa_air_opt_jt_min_rpo(Decs, RpoNum, M) ->
     case (Decs =:= nil orelse Decs =:= []) of
@@ -2624,6 +2714,7 @@ xa_air_opt_jt_min_rpo(Decs, RpoNum, M) ->
     end.
 
 %% Tests whether some decided edge bypasses a join whose names are used outside it (a dominance check is then needed).
+% local
 xa_air_opt_jt_need_dom_p(Decs, UsesM) ->
     case (Decs =:= nil orelse Decs =:= []) of
         true -> nil;
@@ -2635,6 +2726,7 @@ xa_air_opt_jt_need_dom_p(Decs, UsesM) ->
 
 %% Substitutes the bypassed join's parameters in the chosen successor's edge arguments; 'bad if an argument names
 %% one of the join's instruction results, which the predecessor cannot supply.
+% local
 xa_air_opt_jt_subst_sargs(Args, Sig0, B, DefsM, Acc) ->
     case (Args =:= nil orelse Args =:= []) of
         true -> lists:reverse(Acc);
@@ -2681,6 +2773,7 @@ xa_air_opt_jt_isect(A, B, Idom, RpoNum, Fuel) ->
     end.
 
 %% Folds the processed predecessors of a block into its immediate-dominator candidate.
+% local
 % -spec xa_air_opt_jt_idom_preds(any(), any(), any(), any(), integer()) -> any().
 xa_air_opt_jt_idom_preds(Ps, Cur, Idom, RpoNum, Fuel) ->
     case (not (is_list(Ps) andalso Ps =/= [])) of
@@ -2702,6 +2795,7 @@ xa_air_opt_jt_idom_preds(Ps, Cur, Idom, RpoNum, Fuel) ->
 
 %% One RPO pass of the iterative dominator computation; returns (idom . changed). Roots (entry, handler targets)
 %% are their own immediate dominators.
+% local
 % -spec xa_air_opt_jt_idom_pass(any(), any(), any(), any(), integer(), any()) -> any().
 xa_air_opt_jt_idom_pass(Rpo, PredM, Idom, RpoNum, Fuel, Chg) ->
     case (Rpo =:= nil orelse Rpo =:= []) of
@@ -2759,6 +2853,7 @@ xa_air_opt_jt_dom_p(O, X, Idom, Fuel) ->
     end.
 
 %% Tests whether every block in `us` is dominated by `o`.
+% local
 % -spec xa_air_opt_jt_all_dom_p(any(), any(), any(), integer()) -> any().
 xa_air_opt_jt_all_dom_p(Us, O, Idom, Fuel) ->
     case (Us =:= nil orelse Us =:= []) of
@@ -2810,6 +2905,7 @@ xa_air_opt_jt_dom_ok_p(B, O, S, Us, Dm) ->
     end.
 
 %% Maps only instruction-defined names (excluding block parameters) of decided joins to their join id.
+% local
 xa_air_opt_jt_inst_defs_map(Decs, Blocks, M) ->
     case (Decs =:= nil orelse Decs =:= []) of
         true -> M;
@@ -2825,6 +2921,7 @@ xa_air_opt_jt_inst_defs_map(Decs, Blocks, M) ->
 
 %% Renames a join's block parameters with a fresh `__jt<bid>` suffix; returns `(renamed-params subst-map var-args)`
 %% or nil if any renamed name collides with `valtbl`.
+% local
 xa_air_opt_jt_rename_params(Params, Sfx, Valtbl, Pacc, Sm, Vacc) ->
     case (Params =:= nil orelse Params =:= []) of
         true -> [lists:reverse(Pacc), Sm, lists:reverse(Vacc)];
@@ -2851,6 +2948,7 @@ xa_air_opt_jt_rename_params(Params, Sfx, Valtbl, Pacc, Sm, Vacc) ->
     end.
 
 %% Reconstructs the predecessor's edge argument list in the exact order of `bparams` from `sig0`.
+% local
 xa_air_opt_jt_sig_args(Bparams, Sig0, Acc) ->
     case (Bparams =:= nil orelse Bparams =:= []) of
         true -> lists:reverse(Acc);
@@ -2865,6 +2963,7 @@ xa_air_opt_jt_sig_args(Bparams, Sig0, Acc) ->
 %% Tests whether decided edge `p -> b -> s` qualifies for AIR-H single-pred parameter lifting:
 %% `b` has parameters, zero instruction defs of `b` escape `b`, `s` is a non-handler/non-loop parameter-less
 %% block whose sole predecessor is `b`, `s` dominates all outside uses of `b` and does not dominate `p`.
+% local
 xa_air_opt_jt_lift_ok_p(P, B, S, Sref, Blocks, Us, InstUsesM, Cr, LiftsM, LiftTgtsM, Valtbl) ->
     Blk = al_at(Blocks, B),
     Bparams = xa_air_blk_params(Blk),
@@ -2929,6 +3028,7 @@ xa_air_opt_jt_lift_ok_p(P, B, S, Sref, Blocks, Us, InstUsesM, Cr, LiftsM, LiftTg
 
 %% Validates decided edges, returning `(oks . lifts-m)` where `oks` are `(p join-name new-ref)` rewrites and
 %% `lifts-m` maps lifted join ids `b -> (list s renamed-params subst-m var-args sname orig-params)`.
+% local
 xa_air_opt_jt_valid_loop(Decs, Blocks, Blkidx, DefsM, UsesM, InstUsesM, Cr, Hi, Valtbl, Oks, LiftsM, LiftTgtsM) ->
     case (Decs =:= nil orelse Decs =:= []) of
         true -> al_cons(Oks, LiftsM);
@@ -3048,6 +3148,7 @@ xa_air_opt_jt_valid_loop(Decs, Blocks, Blkidx, DefsM, UsesM, InstUsesM, Cr, Hi, 
     end.
 
 %% Builds `target-id -> orig-params` from `lifts-m` so `xa-air-opt-jt-apply` installs lifted parameters in O(1).
+% local
 xa_air_opt_jt_lift_tgts_map(Ks, LiftsM, M) ->
     case (Ks =:= nil orelse Ks =:= []) of
         true -> M;
@@ -3057,6 +3158,7 @@ xa_air_opt_jt_lift_tgts_map(Ks, LiftsM, M) ->
     end.
 
 %% Replaces terminator blk-refs to bypassed joins (assoc list name -> new ref) in one operand list.
+% local
 xa_air_opt_jt_rewrite_args(Args, Reps, Acc) ->
     case (Args =:= nil orelse Args =:= []) of
         true -> lists:reverse(Acc);
@@ -3077,6 +3179,7 @@ xa_air_opt_jt_rewrite_args(Args, Reps, Acc) ->
     end.
 
 %% Groups threading rewrites by predecessor id: p -> assoc list (join-name . new-ref).
+% local
 xa_air_opt_jt_group(Oks, M) ->
     case (Oks =:= nil orelse Oks =:= []) of
         true -> M;
@@ -3091,6 +3194,7 @@ xa_air_opt_jt_group(Oks, M) ->
 
 %% Applies grouped terminator rewrites and any single-pred lifted parameters to the block vector,
 %% rewriting terminator blk-refs before applying `sm` so threaded edges out of a lifted join rename cleanly.
+% local
 xa_air_opt_jt_apply(Blocks, B, Nb, Grp, LiftsM, LtgtM, Acc) ->
     case (B >= Nb) of
         true -> xa_air_list_to_vec(lists:reverse(Acc));
@@ -3169,6 +3273,7 @@ xa_air_opt_jt_apply(Blocks, B, Nb, Grp, LiftsM, LtgtM, Acc) ->
 %% the known successor; returns the rewritten blocks, or nil when nothing was threaded. Joins whose names are used
 %% later are dominance-checked on GVN's unchanged CFG (and AIR-H also lifts parameters onto a single-pred target
 %% when all outside uses lie under that target).
+% local
 xa_air_opt_jt(Blocks, Blkidx, Aux, Hi, Valtbl) ->
     ExitM = al_nth(0, Aux),
     Tests = al_nth(1, Aux),
@@ -3245,6 +3350,7 @@ xa_air_opt_jt(Blocks, Blkidx, Aux, Hi, Valtbl) ->
     end.
 
 %% Pure read-only AIR-H opcodes eligible for first-instruction Partial Redundancy Elimination across a join.
+% local
 xa_air_opt_h_pre_op_p(Op) ->
     ((Op =:= "h.str.byte") orelse
         (Op =:= "h.str.len") orelse
@@ -3254,6 +3360,7 @@ xa_air_opt_h_pre_op_p(Op) ->
 
 %% Classifies every predecessor of candidate join `s` into HIT `(p . (pref . vhit))` or MISS `(p . (pref . iargs))`.
 %% Returns `(hits . misses)` or nil if any predecessor cannot be safely rewritten.
+% local
 xa_air_opt_h_pre_classify(Preds, Sname, Sparams, Npar, Op, Iargs0, Dty, F0, Attrs, Blocks, ExitM, Valtbl, Hits, Misses) ->
     case (Preds =:= nil orelse Preds =:= []) of
         true -> al_cons(Hits, Misses);
@@ -3322,6 +3429,7 @@ xa_air_opt_h_pre_classify(Preds, Sname, Sparams, Npar, Op, Iargs0, Dty, F0, Attr
 
 %% Checks that no predecessor in `preds` is the PRE split block `s` itself or was already touched by an
 %% earlier insertion, which is what makes inserting into every missing predecessor safe.
+% local
 xa_air_opt_h_pre_preds_ok_p(Preds, S, Touched) ->
     case (Preds =:= nil orelse Preds =:= []) of
         true -> true;
@@ -3332,6 +3440,7 @@ xa_air_opt_h_pre_preds_ok_p(Preds, S, Touched) ->
     end.
 
 %% Records terminator rewrites for every HIT predecessor of a PRE join (appending `(var vhit)` to the edge args).
+% local
 xa_air_opt_h_pre_hit_reps(Hits, Sname, Grp) ->
     case (Hits =:= nil orelse Hits =:= []) of
         true -> Grp;
@@ -3348,6 +3457,7 @@ xa_air_opt_h_pre_hit_reps(Hits, Sname, Grp) ->
     end.
 
 %% Scans joins `b..nb` for first-instruction read-only PRE candidates with >= 1 HIT pred and exactly 1 MISS pred.
+% local
 xa_air_opt_h_pre_scan(Blocks, B, Nb, Blkidx, Valtbl, PredM, ExitM, Touched, Grp, ModS, NewBlks, NextId) ->
     case (B >= Nb) of
         true -> [Grp, ModS, lists:reverse(NewBlks)];
@@ -3523,6 +3633,7 @@ xa_air_opt_h_pre_scan(Blocks, B, Nb, Blkidx, Valtbl, PredM, ExitM, Touched, Grp,
     end.
 
 %% Rebuilds the block vector with PRE terminator rewrites, updated joins, and appended edge-split blocks.
+% local
 xa_air_opt_h_pre_apply(Blocks, B, Nb, Grp, ModS, NewBlks, Acc) ->
     case (B >= Nb) of
         true -> xa_air_list_to_vec(xa_append_fast(lists:reverse(Acc), NewBlks));
@@ -3792,6 +3903,7 @@ xa_air_opt_l_sc_scan_u(Rpo, Blocks, Blkidx, ScanBodyP, B, Targs, Insts, I, Ni, A
     end.
 
 %% Scans reachable blocks in RPO to collect exact incoming edge lists/counts and abnormal/catch metadata via `!map`.
+% local
 xa_air_opt_l_sc_scan_rpo(Rpo, Blocks, Blkidx, ScanBodyP, InEdgesM, InCntM, AbnormalM, HasCeM) ->
     xa_air_opt_l_sc_scan_u(
         Rpo,
@@ -3825,6 +3937,7 @@ xa_air_opt_l_sc_scan_rpo(Rpo, Blocks, Blkidx, ScanBodyP, InEdgesM, InCntM, Abnor
 %% Checks whether a single fact on a block parameter is safely preserved when substituted with `rep-facts` at AIR-L:
 %% `"fix"` is always safe to drop; `("kind" K)` and `("tag" T)` require the exact fact on `rep-facts` (needed by atomic
 %% and offset-checked ops); all other facts (ownership, immutability, range, len-of, noescape, unknown) stay protected.
+% local
 xa_air_opt_l_sc_fact_compat_p(F, RepFacts) ->
     case (F =:= "fix") of
         true -> true;
@@ -3845,6 +3958,7 @@ xa_air_opt_l_sc_facts_compat_p(Facts, RepFacts) ->
     end.
 
 %% Checks whether a single fact is an AIR-L candidate (safe to inspect against `rep-facts`).
+% local
 xa_air_opt_l_sc_droppable_fact_p(F) ->
     ((F =:= "fix") orelse
         ((is_list(F) andalso F =/= []) andalso ((al_car(F) =:= "kind") orelse (al_car(F) =:= "tag")))).
@@ -3885,6 +3999,7 @@ xa_air_opt_l_sc_check_param(Edges, J, Pname, Rep) ->
 
 %% Inspects one block's parameters for trivial single-pred or loop-invariant SSA definitions; returns (kept mask subst any-drop).
 %% Path-compresses rep through subst so long trivial chains always resolve in 1 hop, and guards immutable/unique/young reps.
+% local
 xa_air_opt_l_sc_params_loop(Bparams, J, Edges, BpSet, BRpo, RpoNum, Valtbl, OrigBlocks, MutM, KeptAcc, MaskAcc, Subst, AnyDrop) ->
     case (Bparams =:= nil orelse Bparams =:= []) of
         true -> [lists:reverse(KeptAcc), lists:reverse(MaskAcc), Subst, AnyDrop];
@@ -3946,6 +4061,7 @@ xa_air_opt_l_sc_params_loop(Bparams, J, Edges, BpSet, BRpo, RpoNum, Valtbl, Orig
     end.
 
 %% Collects all trivial and loop-invariant block parameters across reachable non-entry, non-handler blocks.
+% local
 xa_air_opt_l_sc_find_elim(Rpo, Blocks, OrigBlocks, InEdgesM, AbnormalM, RpoNum, Valtbl, MutM, DropM, NewBpM, Subst) ->
     case (Rpo =:= nil orelse Rpo =:= []) of
         true -> [DropM, NewBpM, Subst];
@@ -4040,6 +4156,7 @@ xa_air_opt_l_sc_find_elim(Rpo, Blocks, OrigBlocks, InEdgesM, AbnormalM, RpoNum, 
     end.
 
 %% Strips eliminated parameter slots from a single 'blk-ref operand without self-recursion.
+% local
 xa_air_opt_l_sc_strip_blkref(Opnd, DropM) ->
     case ((is_list(Opnd) andalso Opnd =/= []) andalso (al_car(Opnd) =:= 'blk-ref')) of
         true ->
@@ -4052,6 +4169,7 @@ xa_air_opt_l_sc_strip_blkref(Opnd, DropM) ->
     end.
 
 %% Strips eliminated parameter slots from a single 'blk-ref or 'sw-arm operand.
+% local
 xa_air_opt_l_sc_strip_op(Opnd, DropM) ->
     case (not (is_list(Opnd) andalso Opnd =/= [])) of
         true -> Opnd;
@@ -4072,6 +4190,7 @@ xa_air_opt_l_sc_strip_op(Opnd, DropM) ->
     end.
 
 %% Strips eliminated parameter slots across a terminator's operand list, preserving identity when unchanged.
+% local
 xa_air_opt_l_sc_strip_ops(Ops, DropM, Acc, Chg) ->
     case (Ops =:= nil orelse Ops =:= []) of
         true ->
@@ -4091,6 +4210,7 @@ xa_air_opt_l_sc_strip_ops(Ops, DropM, Acc, Chg) ->
     end.
 
 %% Rewrites a terminator's blk-ref argument lists to match stripped target block parameters.
+% local
 xa_air_opt_l_sc_strip_term(Term, DropM) ->
     case ((Term =:= nil orelse Term =:= []) orelse (al_len(DropM) =:= 0)) of
         true -> Term;
@@ -4105,6 +4225,7 @@ xa_air_opt_l_sc_strip_term(Term, DropM) ->
 
 %% Applies eliminated block params, stripped edge args, and transitive substitutions (parameter `len-of` facts too)
 %% across reachable blocks.
+% local
 xa_air_opt_l_sc_apply_rpo(Rpo, Blocks, DropM, NewBpM, Subst, BlksM) ->
     case (Rpo =:= nil orelse Rpo =:= []) of
         true -> BlksM;
@@ -4130,6 +4251,7 @@ xa_air_opt_l_sc_apply_rpo(Rpo, Blocks, DropM, NewBpM, Subst, BlksM) ->
     end.
 
 %% Looks up a block's latest version from an edit overlay map or falls back to the original block vector.
+% local
 xa_air_opt_l_sc_blk_at(B, Blocks, BlksM) ->
     Eb = maps:get(B, BlksM, nil),
     case (Eb =:= nil orelse Eb =:= []) of
@@ -4138,6 +4260,7 @@ xa_air_opt_l_sc_blk_at(B, Blocks, BlksM) ->
     end.
 
 %% Checks whether target block tblk has compatible attributes for merging into a predecessor with cold flag cur-cold.
+% local
 xa_air_opt_l_sc_merge_attrs_ok_p(Tattrs, CurCold) ->
     case (Tattrs =:= nil orelse Tattrs =:= []) of
         AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
@@ -4168,6 +4291,7 @@ xa_air_opt_l_sc_starts_pinned_p(Insts) ->
     end.
 
 %% Checks if a terminator is a parameterless unconditional jump and returns its target block ID, or nil.
+% local
 xa_air_opt_l_sc_jump_target_id(Term, Blkidx) ->
     case ((not (Term =:= nil orelse Term =:= [])) andalso (al_str(xa_air_term_op(Term)) =:= "jump")) of
         true ->
@@ -4183,6 +4307,7 @@ xa_air_opt_l_sc_jump_target_id(Term, Blkidx) ->
     end.
 
 %% Follows a chain of single-predecessor parameterless unconditional jumps from head block b, absorbing each target.
+% local
 xa_air_opt_l_sc_merge_chain(B, CurTerm, CurCold, CurHasCe, RevAcc, Blocks, BlksM, Blkidx, InCntM, AbnormalM, HasCeM, Absorbed, MergedAny) ->
     Tid = case al_truthy(CurHasCe) of
         true -> nil;
@@ -4235,6 +4360,7 @@ xa_air_opt_l_sc_merge_chain(B, CurTerm, CurCold, CurHasCe, RevAcc, Blocks, BlksM
     end.
 
 %% Merges single-predecessor unconditional-jump blocks in forward RPO order (always starting at chain heads).
+% local
 xa_air_opt_l_sc_merge_rpo(Rpo, Blocks, BlksM, Blkidx, InCntM, AbnormalM, HasCeM, MergedM, Absorbed) ->
     case (Rpo =:= nil orelse Rpo =:= []) of
         true -> al_cons(MergedM, Absorbed);
@@ -4309,6 +4435,7 @@ xa_air_opt_l_sc_merge_rpo(Rpo, Blocks, BlksM, Blkidx, InCntM, AbnormalM, HasCeM,
     end.
 
 %% Compacts surviving reachable, non-absorbed blocks contiguously from 0 while recording old-to-new IDs and blkidx.
+% local
 xa_air_opt_l_sc_compact_loop(Blocks, B, Nb, RpoNum, BlksM, MergedM, Absorbed, NextId, Acc, Blkidx, IdMap) ->
     case (B >= Nb) of
         true -> [xa_air_list_to_vec(lists:reverse(Acc)), Blkidx, IdMap];
@@ -4490,6 +4617,7 @@ xa_air_opt_l_simp_cfg_core(Blocks, OrigBlocks, Blkidx, Valtbl, RrOpt, HasHnd, Ha
     end.
 
 %% Extracts `(cond-var h-id c-id)` from a 0-arg `br` terminator between two distinct non-self blocks, else nil.
+% local
 xa_air_opt_l_fd_br(Blk, B, Blkidx) ->
     Term = xa_air_blk_term(Blk),
     case ((Term =:= nil orelse Term =:= []) orelse
@@ -4555,6 +4683,7 @@ xa_air_opt_l_fd_jump(Blk, Blkidx) ->
 
 %% Fast zero-map probe checking whether any block in `blocks` starts two consecutive diamond shapes
 %% `P->(h1,c1)->j1->(h2,c2)->j2` whose join `j1` has at most 3 instructions.
+% local
 xa_air_opt_l_fd_has_cand_p(Blocks, B, Nb, Blkidx) ->
     case (B >= Nb) of
         true -> nil;
@@ -4595,6 +4724,7 @@ xa_air_opt_l_fd_has_cand_p(Blocks, B, Nb, Blkidx) ->
 
 %% Tail-recursive counting worklist: `ops` is the operand list being scanned and `rest` the stack of operand lists
 %% suspended at a nested blk-ref or sw-arm, keeping the nested walk free of non-tail direct self-recursion.
+% local
 xa_air_opt_l_fd_use_ops_wl(Ops, Rest, Want, Um) ->
     case (Ops =:= nil orelse Ops =:= []) of
         true ->
@@ -4635,10 +4765,12 @@ xa_air_opt_l_fd_use_ops_wl(Ops, Rest, Want, Um) ->
     end.
 
 %% Increments SSA var use counts in `um` for an operand list (only for vars in `want` when `want` is non-nil).
+% local
 xa_air_opt_l_fd_use_ops(Ops, Want, Um) ->
     xa_air_opt_l_fd_use_ops_wl(Ops, nil, Want, Um).
 
 %% Records canonical unattributed `l.eq`/`l.ne` definitions in `eq-m` across one block's instructions.
+% local
 xa_air_opt_l_fd_scan_eq(Insts, I, N, EqM) ->
     case (I >= N) of
         true -> EqM;
@@ -4669,6 +4801,7 @@ xa_air_opt_l_fd_scan_eq(Insts, I, N, EqM) ->
     end.
 
 %% Adds single-dst names of `insts` to `want` so global use counting ignores unrelated SSA variables.
+% local
 xa_air_opt_l_fd_add_want(Insts, I, N, Want) ->
     case (I >= N) of
         true -> Want;
@@ -4722,6 +4855,7 @@ xa_air_opt_l_fd_incnt_ops(Ops, Blkidx, Ic) ->
     end.
 
 %% Pass 1: builds `in-cnt-m` and `eq-def-m` across all blocks without counting unrelated SSA variable uses.
+% local
 xa_air_opt_l_fd_analyze1(Blocks, B, Nb, Blkidx, Ic, EqM) ->
     case (B >= Nb) of
         true -> al_cons(Ic, EqM);
@@ -4745,6 +4879,7 @@ xa_air_opt_l_fd_analyze1(Blocks, B, Nb, Blkidx, Ic, EqM) ->
 
 %% Collects dst names of candidate diamond joins `j1` whose branch condition matches their predecessor diamond's,
 %% returning `(want . any-candidate)` so a 0-instruction `j1` still reports a candidate and fusion stays local.
+% local
 xa_air_opt_l_fd_collect_want(Blocks, B, Nb, Blkidx, Ic, EqM, Want, Cand) ->
     case (B >= Nb) of
         true -> al_cons(Want, Cand);
@@ -4796,6 +4931,7 @@ xa_air_opt_l_fd_collect_want(Blocks, B, Nb, Blkidx, Ic, EqM, Want, Cand) ->
 
 %% Counts uses inside one block's instruction range `i..n`, restricted to the tiny `want` set of
 %% candidate join-block SSA values so unrelated variables never enter the count map.
+% local
 xa_air_opt_l_fd_count_want_insts(Insts, I, N, Want, Um) ->
     case (I >= N) of
         true -> Um;
@@ -4831,6 +4967,7 @@ xa_air_opt_l_fd_count_want(Blocks, B, Nb, Want, Um) ->
     end.
 
 %% Counts only candidate join definitions used by an arm; unrelated SSA values need no counts.
+% local
 xa_air_opt_l_fd_blk_uses(Blk, Want) ->
     Insts = xa_air_blk_insts(Blk),
     U1 = xa_air_opt_l_fd_count_want_insts(Insts, 0, al_len(Insts), Want, #{}),
@@ -4842,6 +4979,7 @@ xa_air_opt_l_fd_blk_uses(Blk, Want) ->
 
 %% Partitions `j1`'s instructions into `(h-insts . c-insts)` (dropping the redundant `br` condition `c2`),
 %% returning nil if any instruction has effects or escapes beyond a single successor arm (`h2` or `c2b`).
+% local
 xa_air_opt_l_fd_split_j1(Insts, I, N, C2, Um, Uh2, Uc2, HAcc, CAcc) ->
     case (I >= N) of
         true -> al_cons(lists:reverse(HAcc), lists:reverse(CAcc));
@@ -4879,6 +5017,7 @@ xa_air_opt_l_fd_split_j1(Insts, I, N, C2, Um, Uh2, Uc2, HAcc, CAcc) ->
     end.
 
 %% Appends vector `v` of instructions onto reverse accumulator `acc` (optionally substituting with `sm`).
+% local
 xa_air_opt_l_fd_append_vec(V, I, N, Sm, Acc) ->
     case (I >= N) of
         true -> Acc;
@@ -4897,6 +5036,7 @@ xa_air_opt_l_fd_append_vec(V, I, N, Sm, Acc) ->
     end.
 
 %% Appends list `ls` of instructions onto reverse accumulator `acc` (optionally substituting with `sm`).
+% local
 xa_air_opt_l_fd_append_list(Ls, Sm, Acc) ->
     case (Ls =:= nil orelse Ls =:= []) of
         true -> Acc;
@@ -4923,6 +5063,7 @@ xa_air_opt_l_fd_subst_ops(Args, Sm, Acc) ->
     end.
 
 %% True when two branch condition vars `c1` and `c2` are provably identical (`eq` or same pure `l.eq`/`l.ne` key).
+% local
 xa_air_opt_l_fd_same_cond_p(C1, C2, EqM) ->
     case (C1 =:= C2) of
         AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
@@ -4942,11 +5083,13 @@ xa_air_opt_l_fd_plain_blk_p(Blk) ->
 %% Rejects a join parameter whose value cannot be carried across the second diamond's arms once fused:
 %% a `ptr` param would be re-read after an intervening safepoint (Rule P1) and any non-droppable fact
 %% (`unique`, `young`, arena/immutable ownership) stops holding once the incoming value outlives the join.
+% local
 xa_air_opt_l_fd_param_fusable_p(P) ->
     ((not al_truthy(xa_air_v_type_is_p(xa_air_v_param_type(P), "ptr"))) andalso
         (not al_truthy(xa_air_opt_l_sc_protected_fact_p(xa_air_v_param_facts(P))))).
 
 %% Gates a join's whole parameter list for fusion, symmetric with `xa-air-opt-l-sc-params-loop`'s rejections.
+% local
 xa_air_opt_l_fd_params_fusable_p(Ps) ->
     case (Ps =:= nil orelse Ps =:= []) of
         true -> true;
@@ -4958,6 +5101,7 @@ xa_air_opt_l_fd_params_fusable_p(Ps) ->
 
 %% True when an instruction ends the lifetime of a value a fused arm would carry past it: `h.arena.exit`
 %% kills every val of the closing arena region and a consuming reuse op invalidates its unique operand.
+% local
 xa_air_opt_l_fd_kills_carried_p(Ins) ->
     Op0 = xa_air_inst_op(Ins),
     Opstr = case is_list(Op0) of
@@ -4975,6 +5119,7 @@ xa_air_opt_l_fd_kills_carried_p(Ins) ->
     end.
 
 %% Scans `insts[i..n)` for any instruction that would kill a join-parameter value carried into the fused terminator.
+% local
 xa_air_opt_l_fd_kills_carried_insts_p(Insts, I, N) ->
     case (I >= N) of
         true -> nil;
@@ -4985,6 +5130,7 @@ xa_air_opt_l_fd_kills_carried_insts_p(Insts, I, N) ->
     end.
 
 %% True when either second-diamond arm kills a value that the join parameters would carry to the new terminator.
+% local
 xa_air_opt_l_fd_arms_kill_p(H2i, C2i) ->
     case xa_air_opt_l_fd_kills_carried_insts_p(H2i, 0, al_len(H2i)) of
         AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
@@ -4994,6 +5140,7 @@ xa_air_opt_l_fd_arms_kill_p(H2i, C2i) ->
 
 %% Attempts to fuse consecutive same-condition diamonds starting at header `p` (`c1`, `h1`, `c1b` -> `j1` -> ...).
 %% Returns `(list blks-m dead-m fused-p)`.
+% local
 xa_air_opt_l_fd_fuse_from(P, C1, H1, C1b, Blocks, Blkidx, Ic, Um, EqM, BlksM, DeadM, Fused) ->
     Bh1 = xa_air_opt_l_sc_blk_at(H1, Blocks, BlksM),
     Bc1 = xa_air_opt_l_sc_blk_at(C1b, Blocks, BlksM),
@@ -5174,6 +5321,7 @@ xa_air_opt_l_fd_fuse_from(P, C1, H1, C1b, Blocks, Blkidx, Ic, Um, EqM, BlksM, De
     end.
 
 %% Drives consecutive same-condition diamond fusion across all blocks `b..nb`.
+% local
 xa_air_opt_l_fd_loop(Blocks, B, Nb, Blkidx, Ic, Um, EqM, BlksM, DeadM, Chg) ->
     case (B >= Nb) of
         true -> al_cons(BlksM, Chg);
@@ -5301,6 +5449,7 @@ xa_air_opt_l_kgf_var_imm(Args) ->
     end.
 
 %% Base SSA name of a raw tag-5 header read `(l.load (type i64) x (i -5))`, or nil for any other load.
+% local
 xa_air_opt_l_kgf_hdr_base(Args) ->
     case ((is_list(Args) andalso Args =/= []) andalso
         al_pairp(al_cdr(Args)) andalso
@@ -5319,6 +5468,7 @@ xa_air_opt_l_kgf_hdr_base(Args) ->
 %% lower to) fails a guard comparing the masked low tag (`mask` 7) or header subtag (`mask` 248) with `want`. A family
 %% kind admits each of its members: "vec" and "struct" cover subtags 104, 120 and 152 (raw structs pass `vec` checks
 %% and keep their raw subtag through `vec-set`), so a raw-struct predicate on a `vec` value never folds.
+% local
 xa_air_opt_l_kgf_contra_p(Spec, Mask, Want) ->
     case (not (is_list(Spec) andalso Spec =/= [])) of
         true -> nil;
@@ -5340,6 +5490,7 @@ xa_air_opt_l_kgf_contra_p(Spec, Mask, Want) ->
 %% Static value of branch condition `cname` when it is an H-to-L fast-path guard that the tested value's `kind`
 %% fact (the verifier's h.refine chain lookup) contradicts: `(l.eq (l.and (l.val.bits x) 7) tag)` or
 %% `(l.eq (l.and (l.load i64 x -5) 248) subtag)` gives 'false (`l.ne` gives 'true); nil otherwise.
+% local
 xa_air_opt_l_kgf_cond(Cname, Valtbl, Blocks) ->
     Ci = xa_air_opt_l_kgf_def(Cname, Valtbl, Blocks),
     Cop = xa_air_opt_l_kgf_op(Ci),
@@ -5400,6 +5551,7 @@ xa_air_opt_l_kgf_cond(Cname, Valtbl, Blocks) ->
     end.
 
 %% Collects `(block-index . folded-term)` for every `br` on a kind-contradicted guard (nil when none folds).
+% local
 xa_air_opt_l_kgf_scan(Blocks, B, Nb, Valtbl, Acc) ->
     case (B >= Nb) of
         true -> Acc;
@@ -5430,6 +5582,7 @@ xa_air_opt_l_kgf_scan(Blocks, B, Nb, Valtbl, Acc) ->
     end.
 
 %% Copies the block vector, replacing the terminator of each block listed in `fm` (a block-index -> term map).
+% local
 xa_air_opt_l_kgf_rebuild(Blocks, B, Nb, Fm, Acc) ->
     case (B >= Nb) of
         true -> xa_air_list_to_vec(lists:reverse(Acc));
@@ -5463,6 +5616,7 @@ xa_air_opt_l_kgf_rebuild(Blocks, B, Nb, Fm, Acc) ->
 %% (xa-air-opt-l-cfg-dce) at once, so a guard block left with only its dead test empties into a pass-through the main
 %% pipeline threads away; a surviving empty block would reach the backend as an orphan label after its branch
 %% threading, which the ACR post-RA CFG check must treat as a possible landing-pad root.
+% local
 xa_air_opt_l_kind_guard_fold(Fn) ->
     Blocks = xa_air_fn_blocks(Fn),
     Nb = al_len(Blocks),
@@ -5855,6 +6009,7 @@ xa_air_opt_l_fold_loadx_inst(Dsts, Args, Facts, Isrc, Attrs, Ci64M) ->
     end.
 
 %% Folds `(l.storex (type T) base (i k) (i sc) [(i d)] val)` to `(l.store (type T) base (i k*sc+d) val)`.
+% local
 xa_air_opt_l_fold_storex_inst(Args, Facts, Isrc, Attrs, Ci64M) ->
     N = xa_list_len(Args),
     case ((N < 5) orelse (N > 6) orelse (not (xa_air_v_op_tag(al_nth(0, Args)) =:= 'imm-type'))) of

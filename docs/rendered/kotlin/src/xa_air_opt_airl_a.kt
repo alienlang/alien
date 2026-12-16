@@ -1123,10 +1123,11 @@ fun xaAirOptLSrInsts(insts: List<Any?>, i: Long, n: Long, valtbl: Any?, blocks: 
         val orig = insts[i.toInt()]
         val ins = if (subst.size == 0L) orig else xaAirOptSubstInst(orig, subst)
         val subChg = !(ins == orig)
-        val dsts = xaAirInstDsts(ins)
-        val iop = xaAirInstOp(ins)
-        val iargs = xaAirInstArgs(ins)
-        val d0 = if (pairp(dsts)) xaAirVDstName(dsts.first) else null
+        val iv = vecp(ins)
+        val dsts = if (iv != null) ins[1] else nth(1L, ins)
+        val iop = if (iv != null) ins[2] else nth(2L, ins)
+        val iargs = if (iv != null) ins[3] else nth(3L, ins)
+        val d0 = if (pairp(dsts)) dsts.first.first else null
         val fit61M = nth(0L, ext)
         val allocM = nth(1L, ext)
         val fstoreM = nth(2L, ext)
@@ -1149,9 +1150,9 @@ fun xaAirOptLSrInsts(insts: List<Any?>, i: Long, n: Long, valtbl: Any?, blocks: 
                 chg,
                 iop,
                 iargs,
-                xaAirInstFacts(ins),
-                xaAirInstSrc(ins),
-                xaAirInstAttrs(ins),
+                if (iv != null) ins[4] else nth(4L, ins),
+                if (iv != null) ins[5] else nth(5L, ins),
+                if (iv != null) ins[6] else nth(6L, ins),
                 ins,
                 subChg,
                 fit61M,

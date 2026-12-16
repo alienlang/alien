@@ -80,7 +80,8 @@ export function xaAirParseType(form: unknown): unknown {
  * Parses an S-expression refinement fact (fix, kind, tag, range, len-of, len-is, len-class, the W13-C claims
  * `len-lin` / `shape`, etc.) with domain validation; the internal `cert` wrapper is rejected.
  */
-export function xaAirParseFact(form: unknown): unknown {
+// local
+function xaAirParseFact(form: unknown): unknown {
   if (symbolp(form)) {
     const s = symbolToString(form);
     if (al_truthy(xaAirFactValidP(s))) {
@@ -144,7 +145,8 @@ export function xaAirParseFact(form: unknown): unknown {
 }
 
 /** Tail-recursively parses a list of refinement facts, short-circuiting on the first error. */
-export function xaAirParseFactsLoop(xs: unknown, acc: unknown): unknown {
+// local
+function xaAirParseFactsLoop(xs: unknown, acc: unknown): unknown {
   if ((xs === null)) {
     return xaAirOk(reverse(acc));
   } else {
@@ -158,7 +160,8 @@ export function xaAirParseFactsLoop(xs: unknown, acc: unknown): unknown {
 }
 
 /** Parses a function or block parameter (bare name defaulting to val, or typed with optional facts). */
-export function xaAirParseParam(form: unknown): unknown {
+// local
+function xaAirParseParam(form: unknown): unknown {
   if (symbolp(form)) {
     const nm = xaAirValIdentStr(form);
     if ((nm === null)) {
@@ -213,7 +216,8 @@ export function xaAirParseParam(form: unknown): unknown {
 }
 
 /** Tail-recursively parses a parameter list into canonical (name type facts) entries. */
-export function xaAirParseParamsLoop(xs: unknown, acc: unknown): unknown {
+// local
+function xaAirParseParamsLoop(xs: unknown, acc: unknown): unknown {
   if ((xs === null)) {
     return xaAirOk(reverse(acc));
   } else {
@@ -227,7 +231,8 @@ export function xaAirParseParamsLoop(xs: unknown, acc: unknown): unknown {
 }
 
 /** Rejects duplicate SSA value names within a parameter list using a balanced string map. */
-export function xaAirCheckDupParamsLoop(ps: unknown, seen: unknown): unknown {
+// local
+function xaAirCheckDupParamsLoop(ps: unknown, seen: unknown): unknown {
   if ((ps === null)) {
     return xaAirOk(true);
   } else {
@@ -241,7 +246,8 @@ export function xaAirCheckDupParamsLoop(ps: unknown, seen: unknown): unknown {
 }
 
 /** Tail-recursively parses a function's return type signature list. */
-export function xaAirParseRetsLoop(xs: unknown, acc: unknown): unknown {
+// local
+function xaAirParseRetsLoop(xs: unknown, acc: unknown): unknown {
   if ((xs === null)) {
     return xaAirOk(reverse(acc));
   } else {
@@ -255,7 +261,8 @@ export function xaAirParseRetsLoop(xs: unknown, acc: unknown): unknown {
 }
 
 /** Folds a list of effect names or integer masks into a validated 9-bit effect bitmask. */
-export function xaAirParseEffsLoop(xs: unknown, mask: unknown): unknown {
+// local
+function xaAirParseEffsLoop(xs: unknown, mask: unknown): unknown {
   if ((xs === null)) {
     return xaAirOk(mask);
   } else {
@@ -283,7 +290,8 @@ export function xaAirParseEffsLoop(xs: unknown, mask: unknown): unknown {
 }
 
 /** Folds a list of capability names or integer masks into a validated 10-bit capability bitmask (0..1023). */
-export function xaAirParseCapsLoop(xs: unknown, mask: unknown): unknown {
+// local
+function xaAirParseCapsLoop(xs: unknown, mask: unknown): unknown {
   if ((xs === null)) {
     return xaAirOk(mask);
   } else {
@@ -311,7 +319,8 @@ export function xaAirParseCapsLoop(xs: unknown, mask: unknown): unknown {
 }
 
 /** Canonicalizes textual special floating-point literals (inf, +inf, -inf, nan). */
-export function xaAirSpecialFloatStr(s: unknown): unknown {
+// local
+function xaAirSpecialFloatStr(s: unknown): unknown {
   const low = stringDowncase(s);
   if ((al_equal(low, "inf") || al_equal(low, "+inf"))) {
     return "inf";
@@ -361,7 +370,8 @@ export function xaAirParseOperandF(v: unknown): unknown {
 }
 
 /** Parses a non-block-ref AIR operand (literals, SSA vars, and tagged immediate forms). */
-export function xaAirParseSimpleOperand(form: unknown): unknown {
+// local
+function xaAirParseSimpleOperand(form: unknown): unknown {
   if ((form === null)) {
     return xaAirOk([sym("imm-nil")]);
   } else if (al_equal(form, true)) {
@@ -443,7 +453,8 @@ export function xaAirParseSimpleOperand(form: unknown): unknown {
 }
 
 /** Tail-recursively parses the argument operands passed to a block target reference. */
-export function xaAirParseBlkRefArgs(xs: unknown, acc: unknown): unknown {
+// local
+function xaAirParseBlkRefArgs(xs: unknown, acc: unknown): unknown {
   if ((xs === null)) {
     return xaAirOk(reverse(acc));
   } else {
@@ -457,7 +468,8 @@ export function xaAirParseBlkRefArgs(xs: unknown, acc: unknown): unknown {
 }
 
 /** Parses a block jump target as either a bare label or (label arg...) carrying block arguments. */
-export function xaAirParseBlkRef(form: unknown): unknown {
+// local
+function xaAirParseBlkRef(form: unknown): unknown {
   if ((symbolp(form) || stringp(form))) {
     const bn = xaAirIdentStr(form);
     if ((bn === null)) {
@@ -483,7 +495,8 @@ export function xaAirParseBlkRef(form: unknown): unknown {
 }
 
 /** Parses any instruction operand, routing (blk ...) forms to block-ref parsing and others to simple operands. */
-export function xaAirParseOperand(form: unknown): unknown {
+// local
+function xaAirParseOperand(form: unknown): unknown {
   if ((pairp(form) &&
     al_truthy(xaAirProperListP(form)) &&
     (xaListLen(form) >= 2n) &&
@@ -495,7 +508,8 @@ export function xaAirParseOperand(form: unknown): unknown {
 }
 
 /** Tests whether an S-expression is a trailing metadata clause (facts, src, ord, reuse, cap, eff, attr). */
-export function xaAirClauseHeadP(x: unknown): unknown {
+// local
+function xaAirClauseHeadP(x: unknown): unknown {
   if ((pairp(x) && al_truthy(xaAirProperListP(x)))) {
     const hd = xaAirIdentStr(head(x));
     return (
@@ -525,7 +539,8 @@ export function xaAirClauseHeadP(x: unknown): unknown {
 }
 
 /** Wave-13 internal trailing clauses: only the compiler creates them in memory, so parsed input must not carry them. */
-export function xaAirReservedClauseP(hd: unknown): boolean {
+// local
+function xaAirReservedClauseP(hd: unknown): boolean {
   return (
     al_equal(hd, "wproof") ||
     (
@@ -552,7 +567,8 @@ export function xaAirReservedClauseP(hd: unknown): boolean {
  * `closed-world`, and the leaf clone compile's `leaf-nojt`), rejected in parsed input as atoms and as list heads since
  * `xa-air-v-has-tag-p` matches both shapes.
  */
-export function xaAirReservedFnAttrP(x: unknown): boolean {
+// local
+function xaAirReservedFnAttrP(x: unknown): boolean {
   const k = ((pairp(x) && al_truthy(xaAirProperListP(x))) ? xaAirIdentStr(head(x)) : ((symbolp(x) || stringp(x)) ? xaAirIdentStr(x) : null));
   return (
     al_equal(k, "h-final") ||
@@ -576,7 +592,8 @@ export function xaAirReservedFnAttrP(x: unknown): boolean {
 }
 
 /** Rejects (attr k v) keys that have dedicated first-class clause syntax. */
-export function xaAirReservedAttrKeyP(k: unknown): unknown {
+// local
+function xaAirReservedAttrKeyP(k: unknown): unknown {
   return (
     al_equal(k, "ord")
       ? true
@@ -608,7 +625,8 @@ export function xaAirAttrHasKeyP(attrs: unknown, k: unknown): unknown {
 }
 
 /** Strips trailing metadata clauses off a reversed raw argument list, separating operands from clauses. */
-export function xaAirSplitTailClausesLoop(revXs: unknown, clauses: unknown): unknown {
+// local
+function xaAirSplitTailClausesLoop(revXs: unknown, clauses: unknown): unknown {
   if ((pairp(revXs) && al_truthy(xaAirClauseHeadP(head(revXs))))) {
     return xaAirSplitTailClausesLoop(tail(revXs), cons(head(revXs), clauses));
   } else {
@@ -698,7 +716,8 @@ export function xaAirParseClausesLoop(xs: unknown, facts: unknown, src: unknown,
 }
 
 /** Tail-recursively parses a homogeneous list of general AIR operands. */
-export function xaAirParseOpListLoop(xs: unknown, acc: unknown): unknown {
+// local
+function xaAirParseOpListLoop(xs: unknown, acc: unknown): unknown {
   if ((xs === null)) {
     return xaAirOk(reverse(acc));
   } else {
@@ -756,7 +775,8 @@ export function xaAirOpTakesType0P(op: unknown): unknown {
 }
 
 /** Identifies call, trap, syscall, and symbol ops whose first argument is a bare symbol name. */
-export function xaAirOpTakesSym0P(op: unknown): unknown {
+// local
+function xaAirOpTakesSym0P(op: unknown): unknown {
   return (
     al_equal(op, "call") ||
     (
@@ -791,12 +811,14 @@ export function xaAirOpTakesSym0P(op: unknown): unknown {
 }
 
 /** Identifies guard ops (h.is, h.check) whose first argument is a runtime kind tag. */
-export function xaAirOpTakesKind0P(op: unknown): unknown {
+// local
+function xaAirOpTakesKind0P(op: unknown): unknown {
   return (al_equal(op, "h.is") || al_equal(op, "h.check"));
 }
 
 /** Tests whether a raw argument parses as an explicit (type ...) form or a bare AIR type name. */
-export function xaAirTypeFormP(x: unknown): unknown {
+// local
+function xaAirTypeFormP(x: unknown): unknown {
   return al_or(
     (
       pairp(x)
@@ -808,7 +830,8 @@ export function xaAirTypeFormP(x: unknown): unknown {
 }
 
 /** Parses a leading type argument, accepting either bare type syntax or explicit (type ...). */
-export function xaAirParseTypeArg0(a0: unknown): unknown {
+// local
+function xaAirParseTypeArg0(a0: unknown): unknown {
   if ((pairp(a0) && al_truthy(xaAirProperListP(a0)) && al_equal(xaAirIdentStr(head(a0)), "type"))) {
     return xaAirParseSimpleOperand(a0);
   } else {
@@ -822,7 +845,8 @@ export function xaAirParseTypeArg0(a0: unknown): unknown {
 }
 
 /** Parses a leading symbol argument, promoting bare symbols or strings to (imm-sym ...) immediates. */
-export function xaAirParseSymArg0(a0: unknown): unknown {
+// local
+function xaAirParseSymArg0(a0: unknown): unknown {
   if ((symbolp(a0) && (!(al_equal(a0, true))))) {
     const s = symbolToString(a0);
     if ((al_len(s) > 0n)) {
@@ -842,7 +866,8 @@ export function xaAirParseSymArg0(a0: unknown): unknown {
 }
 
 /** Checks whether a string is a valid runtime guard kind (header kinds plus fix, nil, number, and list). */
-export function xaAirGuardKindP(k: unknown): unknown {
+// local
+function xaAirGuardKindP(k: unknown): unknown {
   return (
     stringp(k) &&
     (
@@ -859,7 +884,8 @@ export function xaAirGuardKindP(k: unknown): unknown {
 }
 
 /** Parses a leading kind argument for h.is/h.check, accepting bare names or (kind ...). */
-export function xaAirParseKindArg0(a0: unknown): unknown {
+// local
+function xaAirParseKindArg0(a0: unknown): unknown {
   if ((pairp(a0) && al_truthy(xaAirProperListP(a0)) && al_equal(xaAirIdentStr(head(a0)), "kind"))) {
     return xaAirParseSimpleOperand(a0);
   } else {
@@ -873,7 +899,8 @@ export function xaAirParseKindArg0(a0: unknown): unknown {
 }
 
 /** Parses the refinement fact argument of h.refine, accepting bare fact syntax or (fact ...). */
-export function xaAirParseFactArg(a1: unknown): unknown {
+// local
+function xaAirParseFactArg(a1: unknown): unknown {
   if ((pairp(a1) && al_truthy(xaAirProperListP(a1)) && al_equal(xaAirIdentStr(head(a1)), "fact"))) {
     return xaAirParseSimpleOperand(a1);
   } else {
@@ -887,7 +914,8 @@ export function xaAirParseFactArg(a1: unknown): unknown {
 }
 
 /** Parses a switch or h.case arm key (integer, symbol, string, (i ...), or (sym ...)). */
-export function xaAirParseSwKey(k: unknown): unknown {
+// local
+function xaAirParseSwKey(k: unknown): unknown {
   if (numberp(k)) {
     return xaAirOk(k);
   } else if (symbolp(k)) {
@@ -925,7 +953,8 @@ export function xaAirParseSwKey(k: unknown): unknown {
 }
 
 /** Parses a single (key target) branch arm into a (sw-arm key blk-ref) record. */
-export function xaAirParseSwArm(arm: unknown): unknown {
+// local
+function xaAirParseSwArm(arm: unknown): unknown {
   if ((!(pairp(arm) && al_truthy(xaAirProperListP(arm)) && al_equal(xaListLen(arm), 2n)))) {
     return xaAirErr("air-parse: malformed switch arm");
   } else {
@@ -944,7 +973,8 @@ export function xaAirParseSwArm(arm: unknown): unknown {
 }
 
 /** Tail-recursively parses a list of switch arms into sw-arm records. */
-export function xaAirParseSwArmsLoop(xs: unknown, acc: unknown): unknown {
+// local
+function xaAirParseSwArmsLoop(xs: unknown, acc: unknown): unknown {
   if ((xs === null)) {
     return xaAirOk(reverse(acc));
   } else {
@@ -958,12 +988,14 @@ export function xaAirParseSwArmsLoop(xs: unknown, acc: unknown): unknown {
 }
 
 /** Checks whether an element has the 2-item proper-list shape of a grouped switch arm. */
-export function xaAirGroupedSwArmElemP(a: unknown): unknown {
+// local
+function xaAirGroupedSwArmElemP(a: unknown): unknown {
   return (pairp(a) ? (al_truthy(xaAirProperListP(a)) ? al_equal(xaListLen(a), 2n) : null) : null);
 }
 
 /** Verifies that every entry in a candidate grouped switch-arm list has valid 2-item arm shape. */
-export function xaAirAllSwArmsP(xs: unknown): unknown {
+// local
+function xaAirAllSwArmsP(xs: unknown): unknown {
   if ((xs === null)) {
     return true;
   } else if (al_truthy(xaAirGroupedSwArmElemP(head(xs)))) {
@@ -974,7 +1006,8 @@ export function xaAirAllSwArmsP(xs: unknown): unknown {
 }
 
 /** Distinguishes grouped ((k blk) ...) switch syntax from flat arm lists or tagged (i/sym ...) operands. */
-export function xaAirGroupedSwArmsP(r1: unknown): unknown {
+// local
+function xaAirGroupedSwArmsP(r1: unknown): unknown {
   if ((r1 === null)) {
     return true;
   } else if ((pairp(r1) && al_truthy(xaAirProperListP(r1)) && al_truthy(xaAirAllSwArmsP(r1)))) {
@@ -987,7 +1020,8 @@ export function xaAirGroupedSwArmsP(r1: unknown): unknown {
 }
 
 /** Recognizes a (default target) clause in switch and h.case forms. */
-export function xaAirDefaultClauseP(x: unknown): unknown {
+// local
+function xaAirDefaultClauseP(x: unknown): unknown {
   return (
     pairp(x)
       ? (
@@ -1000,7 +1034,8 @@ export function xaAirDefaultClauseP(x: unknown): unknown {
 }
 
 /** Identifies S-expression heads that denote tagged AIR operands rather than h.case dispatch arms. */
-export function xaAirOperandTagHdP(hd: unknown): unknown {
+// local
+function xaAirOperandTagHdP(hd: unknown): unknown {
   return (
     al_equal(hd, "i") ||
     (
@@ -1023,7 +1058,8 @@ export function xaAirOperandTagHdP(hd: unknown): unknown {
 }
 
 /** Parses flat h.case arguments, disambiguating (default ...), tagged operands, and (key target) arms. */
-export function xaAirParseHcaseFlatLoop(xs: unknown, acc: unknown): unknown {
+// local
+function xaAirParseHcaseFlatLoop(xs: unknown, acc: unknown): unknown {
   if ((xs === null)) {
     return xaAirOk(reverse(acc));
   } else {
@@ -1065,7 +1101,8 @@ export function xaAirParseHcaseFlatLoop(xs: unknown, acc: unknown): unknown {
 }
 
 /** Parses h.case arms and optional default target in either grouped or flat textual syntax. */
-export function xaAirParseHcaseTail(rest: unknown): unknown {
+// local
+function xaAirParseHcaseTail(rest: unknown): unknown {
   if ((rest === null)) {
     return xaAirOk(null);
   } else {
@@ -1096,7 +1133,8 @@ export function xaAirParseHcaseTail(rest: unknown): unknown {
 }
 
 /** Parses a leading type argument followed by standard operands for typed memory and cast ops. */
-export function xaAirParseTyped0AndRest(a0: unknown, rest: unknown): unknown {
+// local
+function xaAirParseTyped0AndRest(a0: unknown, rest: unknown): unknown {
   const r0 = xaAirParseTypeArg0(a0);
   if (al_truthy(xaAirErrP(r0))) {
     return r0;
@@ -1111,7 +1149,8 @@ export function xaAirParseTyped0AndRest(a0: unknown, rest: unknown): unknown {
 }
 
 /** Parses a leading symbol argument followed by standard operands for calls, traps, and intrinsics. */
-export function xaAirParseSym0AndRest(a0: unknown, rest: unknown): unknown {
+// local
+function xaAirParseSym0AndRest(a0: unknown, rest: unknown): unknown {
   const r0 = xaAirParseSymArg0(a0);
   if (al_truthy(xaAirErrP(r0))) {
     return r0;
@@ -1126,7 +1165,8 @@ export function xaAirParseSym0AndRest(a0: unknown, rest: unknown): unknown {
 }
 
 /** Parses l.tc.load/l.tc.store arguments, handling the optional leading type before the TC slot name. */
-export function xaAirParseTcArgs(op: unknown, a0: unknown, rest: unknown, n: unknown): unknown {
+// local
+function xaAirParseTcArgs(op: unknown, a0: unknown, rest: unknown, n: unknown): unknown {
   if (((al_equal(op, "l.tc.load") && (al_equal(n, 2n) || al_equal(n, 3n))) ||
     (al_equal(op, "l.tc.store") && (al_equal(n, 3n) || al_equal(n, 4n))))) {
     if (al_truthy(xaAirTypeFormP(a0))) {
@@ -1151,7 +1191,8 @@ export function xaAirParseTcArgs(op: unknown, a0: unknown, rest: unknown, n: unk
 }
 
 /** Identifies conversion and broadcast ops that accept an optional leading target-type argument. */
-export function xaAirParseOptWidthOpP(op: unknown): unknown {
+// local
+function xaAirParseOptWidthOpP(op: unknown): unknown {
   return (
     al_equal(op, "l.zext") ||
     (
@@ -1177,7 +1218,8 @@ export function xaAirParseOptWidthOpP(op: unknown): unknown {
 }
 
 /** Dispatches op-specific argument parsing so bare types, symbols, kinds, facts, and h.case arms normalize cleanly. */
-export function xaAirParseOpArgs(op: unknown, rawArgs: unknown): unknown {
+// local
+function xaAirParseOpArgs(op: unknown, rawArgs: unknown): unknown {
   if ((rawArgs === null)) {
     return xaAirOk(null);
   } else {
@@ -1291,7 +1333,8 @@ export function xaAirParseOpArgs(op: unknown, rawArgs: unknown): unknown {
 }
 
 /** Parses a single SSA destination as either a bare name (defaulting to val) or (name type). */
-export function xaAirParseDstSpec(spec: unknown): unknown {
+// local
+function xaAirParseDstSpec(spec: unknown): unknown {
   if (symbolp(spec)) {
     const nm = xaAirValIdentStr(spec);
     if ((nm === null)) {
@@ -1324,7 +1367,8 @@ export function xaAirParseDstSpec(spec: unknown): unknown {
 }
 
 /** Tail-recursively parses a multi-destination list for instructions returning multiple SSA values. */
-export function xaAirParseDstsLoop(xs: unknown, acc: unknown): unknown {
+// local
+function xaAirParseDstsLoop(xs: unknown, acc: unknown): unknown {
   if ((xs === null)) {
     return xaAirOk(reverse(acc));
   } else {
@@ -1338,7 +1382,8 @@ export function xaAirParseDstsLoop(xs: unknown, acc: unknown): unknown {
 }
 
 /** Disambiguates a single typed destination (v i64) from a 2-element list of untyped destinations. */
-export function xaAirSingleTypedDstP(dstForm: unknown): unknown {
+// local
+function xaAirSingleTypedDstP(dstForm: unknown): unknown {
   if ((pairp(dstForm) && al_truthy(xaAirProperListP(dstForm)) && al_equal(xaListLen(dstForm), 2n))) {
     const nm = head(dstForm);
     const ty = nth(1n, dstForm);
@@ -1352,7 +1397,8 @@ export function xaAirSingleTypedDstP(dstForm: unknown): unknown {
 }
 
 /** Parses the destination clause of (= dst ...) for bare, single-typed, or multi-value bindings. */
-export function xaAirParseDsts(dstForm: unknown): unknown {
+// local
+function xaAirParseDsts(dstForm: unknown): unknown {
   if ((dstForm === null)) {
     return xaAirOk(null);
   } else if (symbolp(dstForm)) {
@@ -1373,7 +1419,8 @@ export function xaAirParseDsts(dstForm: unknown): unknown {
 }
 
 /** Parses a single AIR instruction in either (= dst (op ...)) or void (op ...) form with trailing clauses. */
-export function xaAirParseInst(form: unknown): unknown {
+// local
+function xaAirParseInst(form: unknown): unknown {
   if ((!(pairp(form) && al_truthy(xaAirProperListP(form))))) {
     return xaAirErr("air-parse: malformed instruction");
   } else {
@@ -1432,7 +1479,8 @@ export function xaAirParseInst(form: unknown): unknown {
 }
 
 /** Parses a jump terminator supporting both (jump (blk args...)) and shorthand (jump blk args...). */
-export function xaAirParseJumpTerm(rawArgs: unknown): unknown {
+// local
+function xaAirParseJumpTerm(rawArgs: unknown): unknown {
   if ((rawArgs === null)) {
     return xaAirErr("air-parse: jump requires target block");
   } else if ((al_equal(xaListLen(rawArgs), 1n) && pairp(head(rawArgs)))) {
@@ -1458,7 +1506,8 @@ export function xaAirParseJumpTerm(rawArgs: unknown): unknown {
 }
 
 /** Parses a conditional br terminator's condition operand and true/false block references. */
-export function xaAirParseBrTerm(rawArgs: unknown): unknown {
+// local
+function xaAirParseBrTerm(rawArgs: unknown): unknown {
   if ((!(al_equal(xaListLen(rawArgs), 3n)))) {
     return xaAirErr("air-parse: br requires cond and 2 branch targets");
   } else {
@@ -1478,7 +1527,8 @@ export function xaAirParseBrTerm(rawArgs: unknown): unknown {
 }
 
 /** Splits flat switch arguments at the (default ...) clause into arms, default, and trailing clauses. */
-export function xaAirSplitSwitchFlat(xs: unknown, acc: unknown): unknown {
+// local
+function xaAirSplitSwitchFlat(xs: unknown, acc: unknown): unknown {
   if ((xs === null)) {
     return xaAirErr("air-parse: switch missing (default ...) clause");
   } else if (al_truthy(xaAirDefaultClauseP(head(xs)))) {
@@ -1489,7 +1539,8 @@ export function xaAirSplitSwitchFlat(xs: unknown, acc: unknown): unknown {
 }
 
 /** Parses a switch terminator in grouped or flat arm syntax along with its default target and clauses. */
-export function xaAirParseSwitchTerm(rawArgs: unknown): unknown {
+// local
+function xaAirParseSwitchTerm(rawArgs: unknown): unknown {
   if ((xaListLen(rawArgs) < 2n)) {
     return xaAirErr("air-parse: switch requires value, arms, and default");
   } else {
@@ -1539,7 +1590,8 @@ export function xaAirParseSwitchTerm(rawArgs: unknown): unknown {
 }
 
 /** Validates that a parsed terminator carries no (facts ...) clause and constructs the air-term record. */
-export function xaAirFinishTerm(op: unknown, args: unknown, ci: unknown): unknown {
+// local
+function xaAirFinishTerm(op: unknown, args: unknown, ci: unknown): unknown {
   if ((!(nth(0n, ci) === null))) {
     return xaAirErr("air-parse: terminators cannot have (facts ...) clause");
   } else {
@@ -1548,7 +1600,8 @@ export function xaAirFinishTerm(op: unknown, args: unknown, ci: unknown): unknow
 }
 
 /** Parses a basic block's final terminator form (br, switch, jump, ret, tailcall, trap, unreachable, h.catch-ret). */
-export function xaAirParseTerm(form: unknown): unknown {
+// local
+function xaAirParseTerm(form: unknown): unknown {
   if ((!(pairp(form) && al_truthy(xaAirProperListP(form))))) {
     return xaAirErr("air-parse: malformed terminator");
   } else {
@@ -1618,13 +1671,15 @@ export function xaAirParseTerm(form: unknown): unknown {
 }
 
 /** Tests whether an opcode mnemonic names a block terminator rather than an ordinary instruction. */
-export function xaAirTermOpP(op: unknown): unknown {
+// local
+function xaAirTermOpP(op: unknown): unknown {
   const info = xaAirOpInfoTerm(op);
   return al_bool((!(info === null)));
 }
 
 /** Tail-recursively parses a list of non-empty symbol or string attribute tags. */
-export function xaAirParseStrAttrsLoop(xs: unknown, acc: unknown): unknown {
+// local
+function xaAirParseStrAttrsLoop(xs: unknown, acc: unknown): unknown {
   if ((xs === null)) {
     return xaAirOk(reverse(acc));
   } else {
@@ -1638,7 +1693,8 @@ export function xaAirParseStrAttrsLoop(xs: unknown, acc: unknown): unknown {
 }
 
 /** Parses a block's body forms into sequential instructions and requires the final form to be a terminator. */
-export function xaAirParseBlkInstsLoop(xs: unknown, acc: unknown): unknown {
+// local
+function xaAirParseBlkInstsLoop(xs: unknown, acc: unknown): unknown {
   if ((xs === null)) {
     return xaAirErr("air-parse: block missing terminator");
   } else if ((tail(xs) === null)) {
@@ -1671,7 +1727,8 @@ export function xaAirParseBlkInstsLoop(xs: unknown, acc: unknown): unknown {
 }
 
 /** Parses a (block name (params...) [(attrs ...)] insts... term) form into an air-blk record. */
-export function xaAirParseBlock(form: unknown, blkId: unknown): unknown {
+// local
+function xaAirParseBlock(form: unknown, blkId: unknown): unknown {
   if ((!(pairp(form) && al_truthy(xaAirProperListP(form)) && (xaListLen(form) >= 4n)))) {
     return xaAirErr("air-parse: malformed block form");
   } else {
@@ -1723,7 +1780,8 @@ export function xaAirParseBlock(form: unknown, blkId: unknown): unknown {
 }
 
 /** Registers block parameter SSA bindings into the function value table, rejecting duplicate names. */
-export function xaAirRegParamsValtbl(params: unknown, blkId: unknown, valtbl: unknown, valordRev: unknown, vid: unknown): unknown {
+// local
+function xaAirRegParamsValtbl(params: unknown, blkId: unknown, valtbl: unknown, valordRev: unknown, vid: unknown): unknown {
   if ((params === null)) {
     return xaAirOk([valtbl, valordRev, vid]);
   } else {
@@ -1740,7 +1798,8 @@ export function xaAirRegParamsValtbl(params: unknown, blkId: unknown, valtbl: un
 }
 
 /** Registers an instruction's SSA destination bindings into the value table, rejecting duplicate names. */
-export function xaAirRegDstsValtbl(dsts: unknown, op: unknown, facts: unknown, blkId: unknown, idx: unknown, valtbl: unknown, valordRev: unknown, vid: unknown): unknown {
+// local
+function xaAirRegDstsValtbl(dsts: unknown, op: unknown, facts: unknown, blkId: unknown, idx: unknown, valtbl: unknown, valordRev: unknown, vid: unknown): unknown {
   if ((dsts === null)) {
     return xaAirOk([valtbl, valordRev, vid]);
   } else {
@@ -1756,7 +1815,8 @@ export function xaAirRegDstsValtbl(dsts: unknown, op: unknown, facts: unknown, b
 }
 
 /** Walks all instructions in a block to populate the function's SSA value table and definition order. */
-export function xaAirRegInstsValtbl(insts: unknown, i: unknown, n: unknown, blkId: unknown, valtbl: unknown, valordRev: unknown, vid: unknown): unknown {
+// local
+function xaAirRegInstsValtbl(insts: unknown, i: unknown, n: unknown, blkId: unknown, valtbl: unknown, valordRev: unknown, vid: unknown): unknown {
   if ((i >= n)) {
     return xaAirOk([valtbl, valordRev, vid]);
   } else {
@@ -1775,7 +1835,8 @@ export function xaAirRegInstsValtbl(insts: unknown, i: unknown, n: unknown, blkI
 }
 
 /** Parses all blocks in a function while building its value table, definition order, and block-name index. */
-export function xaAirParseBlocksLoop(bforms: unknown, blkId: unknown, blkAcc: unknown, valtbl: unknown, valordRev: unknown, vid: unknown, blkidx: unknown): unknown {
+// local
+function xaAirParseBlocksLoop(bforms: unknown, blkId: unknown, blkAcc: unknown, valtbl: unknown, valordRev: unknown, vid: unknown, blkidx: unknown): unknown {
   if ((bforms === null)) {
     return xaAirOk([reverse(blkAcc), valtbl, reverse(valordRev), blkidx]);
   } else {
@@ -1805,12 +1866,14 @@ export function xaAirParseBlocksLoop(bforms: unknown, blkId: unknown, blkAcc: un
 }
 
 /** Validates that an (entry ...) function attribute lists at least one valid exported alias. */
-export function xaAirEntryAttrValidP(xs: unknown): unknown {
+// local
+function xaAirEntryAttrValidP(xs: unknown): unknown {
   return (pairp(xs) ? xaAirEntryAliasesOkP(xs) : null);
 }
 
 /** Checks that every entry-point alias in an (entry ...) attribute is a non-empty string or non-t symbol. */
-export function xaAirEntryAliasesOkP(xs: unknown): unknown {
+// local
+function xaAirEntryAliasesOkP(xs: unknown): unknown {
   if ((xs === null)) {
     return true;
   } else {
@@ -1959,12 +2022,14 @@ export function xaAirParseFunc(form: unknown): unknown {
 }
 
 /** Tests whether a value is a non-float integer in the unsigned byte range 0..255. */
-export function xaAirVByteIntP(x: unknown): unknown {
+// local
+function xaAirVByteIntP(x: unknown): unknown {
   return (numberp(x) && (al_bool((!f64p(x))) && (al_bool((x >= 0n)) && al_bool((x <= 255n)))));
 }
 
 /** Validates that a proper list contains only unsigned byte integers (0..255) for static data payloads. */
-export function xaAirVByteListOkP(xs: unknown): unknown {
+// local
+function xaAirVByteListOkP(xs: unknown): unknown {
   if ((xs === null)) {
     return true;
   } else if (pairp(xs)) {
@@ -1979,7 +2044,8 @@ export function xaAirVByteListOkP(xs: unknown): unknown {
 }
 
 /** Tail-recursively verifies that every element of a vector is an unsigned byte (0..255). */
-export function xaAirVByteVecOkLoop(v: unknown, i: unknown, n: unknown): unknown {
+// local
+function xaAirVByteVecOkLoop(v: unknown, i: unknown, n: unknown): unknown {
   if ((i >= n)) {
     return true;
   } else if (al_truthy(xaAirVByteIntP(al_vec_ref(v, i)))) {
@@ -1990,7 +2056,8 @@ export function xaAirVByteVecOkLoop(v: unknown, i: unknown, n: unknown): unknown
 }
 
 /** Tests whether a value is a vector of valid unsigned bytes (0..255). */
-export function xaAirVByteVecOkP(v: unknown): unknown {
+// local
+function xaAirVByteVecOkP(v: unknown): unknown {
   return (vecp(v) ? xaAirVByteVecOkLoop(v, 0n, al_len(v)) : null);
 }
 
@@ -2035,7 +2102,8 @@ export function xaAirParseData(form: unknown): unknown {
 }
 
 /** Partitions top-level module body forms into (attrs ...), (data ...), and (func ...) lists. */
-export function xaAirParseModItems(items: unknown, dataAcc: unknown, fnAcc: unknown, attrAcc: unknown): unknown {
+// local
+function xaAirParseModItems(items: unknown, dataAcc: unknown, fnAcc: unknown, attrAcc: unknown): unknown {
   if ((items === null)) {
     return xaAirOk([reverse(dataAcc), reverse(fnAcc), reverse(attrAcc)]);
   } else {
@@ -2125,7 +2193,8 @@ export function xaAirFmtType(ty: unknown): string {
 }
 
 /** Renders an atomic or structured AIR refinement fact (kind, tag, range, len-of, len-is, len-class) to canonical text. */
-export function xaAirFmtFact(f: unknown): string {
+// local
+function xaAirFmtFact(f: unknown): string {
   if (stringp(f)) {
     return xaAirSymRepr(f);
   } else if (pairp(f)) {
@@ -2153,12 +2222,14 @@ export function xaAirFmtFact(f: unknown): string {
 }
 
 /** Tail-recursively formats a list of refinement facts into printable strings. */
-export function xaAirFmtFactsLoop(fs: readonly unknown[], acc: XaAirStrList): XaAirStrList {
+// local
+function xaAirFmtFactsLoop(fs: readonly unknown[], acc: XaAirStrList): XaAirStrList {
   return xaAirMapListLoop(xaAirFmtFact, fs, acc);
 }
 
 /** Formats a function or block parameter as (name type) or (name type (facts...)). */
-export function xaAirFmtParam(p: readonly unknown[]): string {
+// local
+function xaAirFmtParam(p: readonly unknown[]): string {
   const nm = xaAirSymRepr(nth(0n, p));
   const ty = xaAirFmtType(nth(1n, p));
   const fs = nth(2n, p);
@@ -2170,7 +2241,8 @@ export function xaAirFmtParam(p: readonly unknown[]): string {
 }
 
 /** Formats a parameter list as a parenthesized, space-separated sequence. */
-export function xaAirFmtParamsLoop(ps: readonly unknown[], acc: XaAirStrList): string {
+// local
+function xaAirFmtParamsLoop(ps: readonly unknown[], acc: XaAirStrList): string {
   if ((ps === null)) {
     return xaCat3("(", xaAirJoinSp(reverse(acc)), ")");
   } else {
@@ -2179,7 +2251,8 @@ export function xaAirFmtParamsLoop(ps: readonly unknown[], acc: XaAirStrList): s
 }
 
 /** Formats a function's return type list as a parenthesized, space-separated sequence. */
-export function xaAirFmtRetsLoop(rs: readonly unknown[], acc: XaAirStrList): string {
+// local
+function xaAirFmtRetsLoop(rs: readonly unknown[], acc: XaAirStrList): string {
   if ((rs === null)) {
     return xaCat3("(", xaAirJoinSp(reverse(acc)), ")");
   } else {
@@ -2188,7 +2261,8 @@ export function xaAirFmtRetsLoop(rs: readonly unknown[], acc: XaAirStrList): str
 }
 
 /** Renders a float immediate as (f literal) for hex/numeric literals or (f "str") for special values. */
-export function xaAirFmtImmF(s: string): string {
+// local
+function xaAirFmtImmF(s: string): string {
   if ((al_truthy(xaAirHexImmP(s)) || al_truthy(xaStdFlLitP(s)))) {
     return xaCat3("(f ", s, ")");
   } else {
@@ -2197,7 +2271,8 @@ export function xaAirFmtImmF(s: string): string {
 }
 
 /** Renders a non-block-ref AIR operand (SSA var or tagged immediate) into canonical syntax. */
-export function xaAirFmtSimpleOperand(opnd: unknown): string {
+// local
+function xaAirFmtSimpleOperand(opnd: unknown): string {
   if ((!pairp(opnd))) {
     return xaStdFormatSexp(opnd);
   } else {
@@ -2233,12 +2308,14 @@ export function xaAirFmtSimpleOperand(opnd: unknown): string {
 }
 
 /** Tail-recursively formats a list of simple operands into canonical text fragments. */
-export function xaAirFmtSimpleOpListLoop(xs: readonly unknown[], acc: XaAirStrList): XaAirStrList {
+// local
+function xaAirFmtSimpleOpListLoop(xs: readonly unknown[], acc: XaAirStrList): XaAirStrList {
   return xaAirMapListLoop(xaAirFmtSimpleOperand, xs, acc);
 }
 
 /** Renders a block reference as a parenthesized (label args...) form (used in switch and h.case arms). */
-export function xaAirFmtBlkRefList(br1: readonly unknown[]): string {
+// local
+function xaAirFmtBlkRefList(br1: readonly unknown[]): string {
   const bn = xaAirSymRepr(nth(1n, br1));
   const args = nth(2n, br1);
   if ((args === null)) {
@@ -2249,7 +2326,8 @@ export function xaAirFmtBlkRefList(br1: readonly unknown[]): string {
 }
 
 /** Renders a br target as bare label when nullary or (label args...) when passing block arguments. */
-export function xaAirFmtBlkRefBr(br1: readonly unknown[]): string {
+// local
+function xaAirFmtBlkRefBr(br1: readonly unknown[]): string {
   const bn = xaAirSymRepr(nth(1n, br1));
   const args = nth(2n, br1);
   if ((args === null)) {
@@ -2260,7 +2338,8 @@ export function xaAirFmtBlkRefBr(br1: readonly unknown[]): string {
 }
 
 /** Renders a switch arm key as a decimal integer or canonical AIR symbol. */
-export function xaAirFmtSwKey(k: unknown): string {
+// local
+function xaAirFmtSwKey(k: unknown): string {
   if (numberp(k)) {
     return numberToString(k);
   } else {
@@ -2269,14 +2348,16 @@ export function xaAirFmtSwKey(k: unknown): string {
 }
 
 /** Renders a (sw-arm key blk-ref) entry as (key (label args...)). */
-export function xaAirFmtSwArm(arm: readonly unknown[]): string {
+// local
+function xaAirFmtSwArm(arm: readonly unknown[]): string {
   const k = xaAirFmtSwKey(nth(1n, arm));
   const br1 = xaAirFmtBlkRefList(nth(2n, arm));
   return xaCat5("(", k, " ", br1, ")");
 }
 
 /** Renders any instruction operand, including (blk label args...) references and sw-arm entries. */
-export function xaAirFmtOperand(opnd: unknown): string {
+// local
+function xaAirFmtOperand(opnd: unknown): string {
   if ((!pairp(opnd))) {
     return xaStdFormatSexp(opnd);
   } else {
@@ -2298,12 +2379,14 @@ export function xaAirFmtOperand(opnd: unknown): string {
 }
 
 /** Tail-recursively formats a list of general AIR operands into canonical strings. */
-export function xaAirFmtOpListLoop(xs: readonly unknown[], acc: XaAirStrList): XaAirStrList {
+// local
+function xaAirFmtOpListLoop(xs: readonly unknown[], acc: XaAirStrList): XaAirStrList {
   return xaAirMapListLoop(xaAirFmtOperand, xs, acc);
 }
 
 /** Renders an attribute entry as its dedicated clause (ord/reuse/cap/eff) or generic (attr k v). */
-export function xaAirFmtAttr(kv: unknown): unknown {
+// local
+function xaAirFmtAttr(kv: unknown): unknown {
   if ((!(pairp(kv) && pairp(tail(kv))))) {
     return xaCat3("(attr unknown ", xaStdFormatSexp(kv), ")");
   } else {
@@ -2339,7 +2422,8 @@ export function xaAirFmtAttr(kv: unknown): unknown {
 }
 
 /** Tail-recursively formats an instruction or terminator attribute list into trailing clause strings. */
-export function xaAirFmtAttrsClauses(attrs: unknown, acc: unknown): unknown {
+// local
+function xaAirFmtAttrsClauses(attrs: unknown, acc: unknown): unknown {
   if ((attrs === null)) {
     return reverse(acc);
   } else {
@@ -2348,7 +2432,8 @@ export function xaAirFmtAttrsClauses(attrs: unknown, acc: unknown): unknown {
 }
 
 /** Extracts the integer source position from a plain fixnum or an inlined `#(inl pos chain)` tag. */
-export function xaAirFmtSrcPos(src: unknown): unknown {
+// local
+function xaAirFmtSrcPos(src: unknown): unknown {
   if (numberp(src)) {
     return src;
   } else if ((vecp(src) && (al_len(src) >= 2n) && al_eq(al_vec_ref(src, 0n), sym("inl")))) {
@@ -2359,7 +2444,8 @@ export function xaAirFmtSrcPos(src: unknown): unknown {
 }
 
 /** Assembles trailing (facts ...), (src ...), and attribute clauses for canonical printing. */
-export function xaAirFmtTailClauses(facts: unknown, src: unknown, attrs: unknown): unknown {
+// local
+function xaAirFmtTailClauses(facts: unknown, src: unknown, attrs: unknown): unknown {
   const c1 = (
     (facts === null)
       ? null
@@ -2372,12 +2458,14 @@ export function xaAirFmtTailClauses(facts: unknown, src: unknown, attrs: unknown
 }
 
 /** Formats a single SSA destination binding as (name type). */
-export function xaAirFmtDst(d: unknown): unknown {
+// local
+function xaAirFmtDst(d: unknown): unknown {
   return xaCat5("(", xaAirSymRepr(nth(0n, d)), " ", xaAirFmtType(nth(1n, d)), ")");
 }
 
 /** Formats a multi-value SSA destination list as ((v1 t1) (v2 t2) ...). */
-export function xaAirFmtDstsLoop(ds: unknown, acc: unknown): unknown {
+// local
+function xaAirFmtDstsLoop(ds: unknown, acc: unknown): unknown {
   if ((ds === null)) {
     return xaCat3("(", xaAirJoinSp(reverse(acc)), ")");
   } else {
@@ -2386,7 +2474,8 @@ export function xaAirFmtDstsLoop(ds: unknown, acc: unknown): unknown {
 }
 
 /** Formats an instruction's destination list, omitting outer parens for single-result bindings. */
-export function xaAirFmtDsts(ds: unknown): unknown {
+// local
+function xaAirFmtDsts(ds: unknown): unknown {
   if ((tail(ds) === null)) {
     return xaAirFmtDst(head(ds));
   } else {
@@ -2395,7 +2484,8 @@ export function xaAirFmtDsts(ds: unknown): unknown {
 }
 
 /** Separates h.case arguments into formatted arms, the optional default block ref, and trailing operands. */
-export function xaAirSplitHcaseArgs(xs: unknown, armsAcc: unknown, defBlk: unknown, extraAcc: unknown): unknown {
+// local
+function xaAirSplitHcaseArgs(xs: unknown, armsAcc: unknown, defBlk: unknown, extraAcc: unknown): unknown {
   if ((xs === null)) {
     return [reverse(armsAcc), defBlk, reverse(extraAcc)];
   } else {
@@ -2411,7 +2501,8 @@ export function xaAirSplitHcaseArgs(xs: unknown, armsAcc: unknown, defBlk: unkno
 }
 
 /** Formats h.case into its canonical grouped-arms and (default ...) token sequence. */
-export function xaAirFmtHcaseParts(args: unknown): unknown {
+// local
+function xaAirFmtHcaseParts(args: unknown): unknown {
   if ((args === null)) {
     return ["h.case"];
   } else {
@@ -2432,7 +2523,8 @@ export function xaAirFmtHcaseParts(args: unknown): unknown {
 }
 
 /** Renders the (op args...) RHS expression of an assignment instruction, special-casing h.case. */
-export function xaAirFmtCallStr(op: unknown, args: unknown): unknown {
+// local
+function xaAirFmtCallStr(op: unknown, args: unknown): unknown {
   if (al_equal(op, "h.case")) {
     return xaCat3("(", xaAirJoinSp(xaAirFmtHcaseParts(args)), ")");
   } else {
@@ -2446,7 +2538,8 @@ export function xaAirFmtCallStr(op: unknown, args: unknown): unknown {
 }
 
 /** Renders a single AIR instruction line (assignment or void form) with 6-space indentation and clauses. */
-export function xaAirFmtInst(ins: unknown): unknown {
+// local
+function xaAirFmtInst(ins: unknown): unknown {
   const dsts = xaAirInstDsts(ins);
   const op = xaAirInstOp(ins);
   const args = xaAirInstArgs(ins);
@@ -2474,7 +2567,8 @@ export function xaAirFmtInst(ins: unknown): unknown {
 }
 
 /** Splits a switch terminator's argument tail into formatted arms and the final default block ref. */
-export function xaAirFmtSwitchArms(xs: unknown, armsAcc: unknown): unknown {
+// local
+function xaAirFmtSwitchArms(xs: unknown, armsAcc: unknown): unknown {
   if ((xs === null)) {
     return cons(reverse(armsAcc), null);
   } else if ((tail(xs) === null)) {
@@ -2485,7 +2579,8 @@ export function xaAirFmtSwitchArms(xs: unknown, armsAcc: unknown): unknown {
 }
 
 /** Renders a block's terminator line with canonical syntax for jump, br, switch, and general terminators. */
-export function xaAirFmtTerm(tm: unknown): unknown {
+// local
+function xaAirFmtTerm(tm: unknown): unknown {
   const op = xaAirTermOp(tm);
   const args = xaAirTermArgs(tm);
   const src = xaAirTermSrc(tm);
@@ -2515,7 +2610,8 @@ export function xaAirFmtTerm(tm: unknown): unknown {
 }
 
 /** Tail-recursively formats a list of attribute symbol names using canonical escaping. */
-export function xaAirFmtSymList(xs: unknown, acc: unknown): unknown {
+// local
+function xaAirFmtSymList(xs: unknown, acc: unknown): unknown {
   if ((xs === null)) {
     return reverse(acc);
   } else {
@@ -2524,7 +2620,8 @@ export function xaAirFmtSymList(xs: unknown, acc: unknown): unknown {
 }
 
 /** Appends all formatted instructions of a basic block onto a reversed string accumulator. */
-export function xaAirFmtBlkInsts(insts: unknown, i: unknown, n: unknown, acc: unknown): unknown {
+// local
+function xaAirFmtBlkInsts(insts: unknown, i: unknown, n: unknown, acc: unknown): unknown {
   if ((i >= n)) {
     return acc;
   } else {
@@ -2533,7 +2630,8 @@ export function xaAirFmtBlkInsts(insts: unknown, i: unknown, n: unknown, acc: un
 }
 
 /** Appends a formatted (block ...) form (header, attrs, instructions, terminator) onto a reversed accumulator. */
-export function xaAirFmtBlock(blk: unknown, acc: unknown): unknown {
+// local
+function xaAirFmtBlock(blk: unknown, acc: unknown): unknown {
   const bname = xaAirSymRepr(xaAirBlkName(blk));
   const pstr = xaAirFmtParamsLoop(xaAirBlkParams(blk), null);
   const attrs = xaAirBlkAttrs(blk);
@@ -2551,7 +2649,8 @@ export function xaAirFmtBlock(blk: unknown, acc: unknown): unknown {
 }
 
 /** Appends all formatted basic blocks of a function onto a reversed string accumulator. */
-export function xaAirFmtFnBlocks(blocks: unknown, i: unknown, n: unknown, acc: unknown): unknown {
+// local
+function xaAirFmtFnBlocks(blocks: unknown, i: unknown, n: unknown, acc: unknown): unknown {
   if ((i >= n)) {
     return acc;
   } else {
@@ -2560,7 +2659,8 @@ export function xaAirFmtFnBlocks(blocks: unknown, i: unknown, n: unknown, acc: u
 }
 
 /** Formats non-effects/non-caps function attributes for inclusion in a function's (attrs ...) clause. */
-export function xaAirFmtFnExtraAttrs(xs: unknown, acc: unknown): unknown {
+// local
+function xaAirFmtFnExtraAttrs(xs: unknown, acc: unknown): unknown {
   if ((xs === null)) {
     return reverse(acc);
   } else {
@@ -2577,7 +2677,8 @@ export function xaAirFmtFnExtraAttrs(xs: unknown, acc: unknown): unknown {
 }
 
 /** Collects formatted (effects ...), (caps ...), and extra attribute entries for a function header. */
-export function xaAirFmtFnAttrs(fn: unknown): unknown {
+// local
+function xaAirFmtFnAttrs(fn: unknown): unknown {
   const effs = xaAirFnEffects(fn);
   const caps = xaAirFnCaps(fn);
   const extra = xaAirFnAttrs(fn);
@@ -2592,7 +2693,8 @@ export function xaAirFmtFnAttrs(fn: unknown): unknown {
 }
 
 /** Appends a complete formatted (func ...) definition onto a reversed string accumulator. */
-export function xaAirFmtFnInto(fn: unknown, acc: unknown): unknown {
+// local
+function xaAirFmtFnInto(fn: unknown, acc: unknown): unknown {
   const fname = xaAirSymRepr(xaAirFnName(fn));
   const pstr = xaAirFmtParamsLoop(xaAirFnParams(fn), null);
   const rstr = xaAirFmtRetsLoop(xaAirFnRets(fn), null);
@@ -2615,7 +2717,8 @@ export function xaAirPrintFn(fn: unknown): unknown {
 }
 
 /** Appends all formatted (data ...) declarations of a module onto a reversed string accumulator. */
-export function xaAirFmtModData(ds: unknown, acc: unknown): unknown {
+// local
+function xaAirFmtModData(ds: unknown, acc: unknown): unknown {
   if ((ds === null)) {
     return acc;
   } else {
@@ -2632,7 +2735,8 @@ export function xaAirFmtModData(ds: unknown, acc: unknown): unknown {
 }
 
 /** Appends all formatted (func ...) definitions of a module onto a reversed string accumulator. */
-export function xaAirFmtModFuncs(fns: unknown, acc: unknown): unknown {
+// local
+function xaAirFmtModFuncs(fns: unknown, acc: unknown): unknown {
   if ((fns === null)) {
     return acc;
   } else {
@@ -2677,7 +2781,8 @@ export function xaAirWproofFactErrs(fn: unknown, fname: unknown, acc: unknown): 
 }
 
 /** True when a block of `blocks` from `b` holds an AIR-H operation other than `h.const` / `h.refine`. */
-export function xaAirWproofHOpsP(blocks: unknown, b: unknown): unknown {
+// local
+function xaAirWproofHOpsP(blocks: unknown, b: unknown): unknown {
   if ((b >= al_len(blocks))) {
     return null;
   } else if (al_truthy(xaAirWproofHInstsP(xaAirBlkInsts(al_vec_ref(blocks, b)), 0n))) {
@@ -2688,7 +2793,8 @@ export function xaAirWproofHOpsP(blocks: unknown, b: unknown): unknown {
 }
 
 /** Scan of instructions `i..` for xa-air-wproof-h-ops-p. */
-export function xaAirWproofHInstsP(insts: unknown, i: unknown): unknown {
+// local
+function xaAirWproofHInstsP(insts: unknown, i: unknown): unknown {
   if ((i >= al_len(insts))) {
     return null;
   } else if (al_truthy((() => {
@@ -2706,7 +2812,8 @@ export function xaAirWproofHInstsP(insts: unknown, i: unknown): unknown {
 }
 
 /** Errors of blocks `b..`: their parameters (claims allowed only on block 0 and `body_0` of AIR-H) and instructions. */
-export function xaAirWproofBlkErrs(blocks: unknown, b: unknown, lP: unknown, fname: unknown, acc: unknown): unknown {
+// local
+function xaAirWproofBlkErrs(blocks: unknown, b: unknown, lP: unknown, fname: unknown, acc: unknown): unknown {
   if ((b >= al_len(blocks))) {
     return acc;
   } else {
@@ -2718,7 +2825,8 @@ export function xaAirWproofBlkErrs(blocks: unknown, b: unknown, lP: unknown, fna
 }
 
 /** Errors of parameters `ps` (peer scope `all`, claims placed legally when `ok-place` and not AIR-L `l-p`). */
-export function xaAirWproofPsErrs(ps: unknown, all: unknown, okPlace: unknown, lP: unknown, fname: unknown, acc: unknown): unknown {
+// local
+function xaAirWproofPsErrs(ps: unknown, all: unknown, okPlace: unknown, lP: unknown, fname: unknown, acc: unknown): unknown {
   if ((ps === null)) {
     return acc;
   } else {
@@ -2727,7 +2835,8 @@ export function xaAirWproofPsErrs(ps: unknown, all: unknown, okPlace: unknown, l
 }
 
 /** Errors of the fact list `fs` of one parameter. */
-export function xaAirWproofFsErrs(fs: unknown, all: unknown, okPlace: unknown, lP: unknown, fname: unknown, acc: unknown): unknown {
+// local
+function xaAirWproofFsErrs(fs: unknown, all: unknown, okPlace: unknown, lP: unknown, fname: unknown, acc: unknown): unknown {
   if ((fs === null)) {
     return acc;
   } else {
@@ -2739,7 +2848,8 @@ export function xaAirWproofFsErrs(fs: unknown, all: unknown, okPlace: unknown, l
 }
 
 /** True when every `(C P)` term of `ts` names a parameter of `ps`. */
-export function xaAirWproofPeersInP(ts: unknown, ps: unknown): unknown {
+// local
+function xaAirWproofPeersInP(ts: unknown, ps: unknown): unknown {
   if ((ts === null)) {
     return true;
   } else if ((pairp(head(ts)) && al_truthy(xaAirWproofParamNamedP(ps, al_str(nth(1n, head(ts))))))) {
@@ -2750,7 +2860,8 @@ export function xaAirWproofPeersInP(ts: unknown, ps: unknown): unknown {
 }
 
 /** True when a parameter of `ps` is named `n`. */
-export function xaAirWproofParamNamedP(ps: unknown, n: unknown): unknown {
+// local
+function xaAirWproofParamNamedP(ps: unknown, n: unknown): unknown {
   if ((ps === null)) {
     return null;
   } else if (al_equal(xaAirVParamName(head(ps)), n)) {
@@ -2761,7 +2872,8 @@ export function xaAirWproofParamNamedP(ps: unknown, n: unknown): unknown {
 }
 
 /** Errors of instructions `i..`: a claim or `cert` in instruction facts (C-F1 / C-F2) and `nt:` strings (C-N1). */
-export function xaAirWproofInstErrs(insts: unknown, i: unknown, fname: unknown, acc: unknown): unknown {
+// local
+function xaAirWproofInstErrs(insts: unknown, i: unknown, fname: unknown, acc: unknown): unknown {
   if ((i >= al_len(insts))) {
     return acc;
   } else {
@@ -2776,12 +2888,14 @@ export function xaAirWproofInstErrs(insts: unknown, i: unknown, fname: unknown, 
 }
 
 /** True when the tree `x` (at most `k` nodes visited) holds a string or symbol starting with `nt:`. */
-export function xaAirWproofNtP(x: unknown, k: unknown): unknown {
+// local
+function xaAirWproofNtP(x: unknown, k: unknown): unknown {
   return xaAirWproofNtLoop([x], k);
 }
 
 /** Worklist loop of xa-air-wproof-nt-p. */
-export function xaAirWproofNtLoop(stk: unknown, k: unknown): unknown {
+// local
+function xaAirWproofNtLoop(stk: unknown, k: unknown): unknown {
   if (((stk === null) || (k <= 0n))) {
     return null;
   } else if (pairp(head(stk))) {
@@ -2821,7 +2935,8 @@ export function xaAirWproofPeerDrop(fn: unknown): unknown {
 }
 
 /** True for a parameter fact the peer drop removes. */
-export function xaAirWproofPdFactP(f: unknown, vt: unknown): unknown {
+// local
+function xaAirWproofPdFactP(f: unknown, vt: unknown): unknown {
   if ((!pairp(f))) {
     return null;
   } else {
@@ -2855,7 +2970,8 @@ export function xaAirWproofPdFactP(f: unknown, vt: unknown): unknown {
 }
 
 /** True when a parameter of `ps` carries a fact the peer drop removes. */
-export function xaAirWproofPdPsP(ps: unknown, vt: unknown): unknown {
+// local
+function xaAirWproofPdPsP(ps: unknown, vt: unknown): unknown {
   if ((ps === null)) {
     return null;
   } else if (al_truthy(xaAirWproofPdFsP(xaAirVParamFacts(head(ps)), vt))) {
@@ -2866,7 +2982,8 @@ export function xaAirWproofPdPsP(ps: unknown, vt: unknown): unknown {
 }
 
 /** True when the fact list `fs` holds a fact the peer drop removes. */
-export function xaAirWproofPdFsP(fs: unknown, vt: unknown): unknown {
+// local
+function xaAirWproofPdFsP(fs: unknown, vt: unknown): unknown {
   if ((fs === null)) {
     return null;
   } else if (al_truthy(xaAirWproofPdFactP(head(fs), vt))) {
@@ -2877,7 +2994,8 @@ export function xaAirWproofPdFsP(fs: unknown, vt: unknown): unknown {
 }
 
 /** True when the function or a block of `blocks` (from `b`) carries a fact the peer drop removes. */
-export function xaAirWproofPdBlksP(blocks: unknown, b: unknown, vt: unknown): unknown {
+// local
+function xaAirWproofPdBlksP(blocks: unknown, b: unknown, vt: unknown): unknown {
   if ((b >= al_len(blocks))) {
     return null;
   } else if (al_truthy(xaAirWproofPdPsP(xaAirBlkParams(al_vec_ref(blocks, b)), vt))) {
@@ -2888,7 +3006,8 @@ export function xaAirWproofPdBlksP(blocks: unknown, b: unknown, vt: unknown): un
 }
 
 /** Parameters `ps` with the dropped facts removed. */
-export function xaAirWproofPdPs(ps: unknown, vt: unknown, acc: unknown): unknown {
+// local
+function xaAirWproofPdPs(ps: unknown, vt: unknown, acc: unknown): unknown {
   if ((ps === null)) {
     return reverse(acc);
   } else {
@@ -2899,7 +3018,8 @@ export function xaAirWproofPdPs(ps: unknown, vt: unknown, acc: unknown): unknown
 }
 
 /** Fact list `fs` without the dropped facts. */
-export function xaAirWproofPdFs(fs: unknown, vt: unknown, acc: unknown): unknown {
+// local
+function xaAirWproofPdFs(fs: unknown, vt: unknown, acc: unknown): unknown {
   if ((fs === null)) {
     return reverse(acc);
   } else if (al_truthy(xaAirWproofPdFactP(head(fs), vt))) {
@@ -2910,7 +3030,8 @@ export function xaAirWproofPdFs(fs: unknown, vt: unknown, acc: unknown): unknown
 }
 
 /** Blocks `b..` with the dropped parameter facts removed. */
-export function xaAirWproofPdBlks(blocks: unknown, b: unknown, vt: unknown, acc: unknown): unknown {
+// local
+function xaAirWproofPdBlks(blocks: unknown, b: unknown, vt: unknown, acc: unknown): unknown {
   if ((b >= al_len(blocks))) {
     return reverse(acc);
   } else {
@@ -2937,7 +3058,8 @@ export function xaAirWproofPdBlks(blocks: unknown, b: unknown, vt: unknown, acc:
  * Parse a W13-C claim fact form `(len-lin K (C P) ...)` or `(shape NAME)` (head `hd`) into its validated fact; the
  * internal `(cert ...)` wrapper is never accepted from input.
  */
-export function xaAirWproofParseFact(hd: unknown, form: unknown): unknown {
+// local
+function xaAirWproofParseFact(hd: unknown, form: unknown): unknown {
   if (al_equal(hd, "cert")) {
     return xaAirErr("air-parse: reserved (cert ...) fact");
   } else if (al_equal(hd, "shape")) {
@@ -2959,7 +3081,8 @@ export function xaAirWproofParseFact(hd: unknown, form: unknown): unknown {
 }
 
 /** `(C "P")` terms of a parsed `len-lin` form, or 'bad. */
-export function xaAirWproofParseTerms(xs: unknown, acc: unknown): unknown {
+// local
+function xaAirWproofParseTerms(xs: unknown, acc: unknown): unknown {
   if ((xs === null)) {
     return reverse(acc);
   } else if ((pairp(head(xs)) &&
@@ -2978,7 +3101,8 @@ export function xaAirWproofParseTerms(xs: unknown, acc: unknown): unknown {
 }
 
 /** Canonical text of a claim fact (`len-lin`, `shape`) or of the internal `cert` wrapper (dumps only). */
-export function xaAirWproofFmtFact(f: unknown): unknown {
+// local
+function xaAirWproofFmtFact(f: unknown): unknown {
   if (al_equal(head(f), "cert")) {
     return ("(cert " + (xaAirWproofFmtClaim(nth(1n, f)) + ")"));
   } else {
@@ -2987,7 +3111,8 @@ export function xaAirWproofFmtFact(f: unknown): unknown {
 }
 
 /** Canonical text of a `len-lin` or `shape` claim. */
-export function xaAirWproofFmtClaim(f: unknown): unknown {
+// local
+function xaAirWproofFmtClaim(f: unknown): unknown {
   if ((!pairp(f))) {
     return xaStdFormatSexp(f);
   } else if (al_equal(head(f), "shape")) {
@@ -2998,7 +3123,8 @@ export function xaAirWproofFmtClaim(f: unknown): unknown {
 }
 
 /** ` (C P)` texts of named `len-lin` terms. */
-export function xaAirWproofFmtNamed(ts: unknown, acc: unknown): unknown {
+// local
+function xaAirWproofFmtNamed(ts: unknown, acc: unknown): unknown {
   if ((ts === null)) {
     return xaJoinRev(acc);
   } else {
@@ -3013,7 +3139,8 @@ export function xaAirWproofFmtNamed(ts: unknown, acc: unknown): unknown {
  * Text `(len-lin K (C J) ...)` of a canonical fact `(K . ((J . C) ...))`, peers named by parameter index, or
  * `(shape S)` of a `shape` fact.
  */
-export function xaAirWproofFmtCanon(cn: unknown): unknown {
+// local
+function xaAirWproofFmtCanon(cn: unknown): unknown {
   if (al_truthy(xaAirWproofShapeP(cn))) {
     return ("(shape " + (xaAirSymRepr(al_str(nth(1n, cn))) + ")"));
   } else {
@@ -3022,7 +3149,8 @@ export function xaAirWproofFmtCanon(cn: unknown): unknown {
 }
 
 /** ` (C J)` texts of canonical terms. */
-export function xaAirWproofFmtIdx(ts: unknown, acc: unknown): unknown {
+// local
+function xaAirWproofFmtIdx(ts: unknown, acc: unknown): unknown {
   if ((ts === null)) {
     return xaJoinRev(acc);
   } else {
@@ -3035,7 +3163,8 @@ export function xaAirWproofFmtIdx(ts: unknown, acc: unknown): unknown {
  * FACT) ...)))`, printed for dumps only. The compiler parser rejects the reserved `wproof` attribute key, and the
  * generic `(attr ...)` shape keeps the dump readable by `alien-ir-verify`, which treats it as an untrusted claim.
  */
-export function xaAirWproofFmtClause(v: unknown): unknown {
+// local
+function xaAirWproofFmtClause(v: unknown): unknown {
   if ((!(pairp(v) && pairp(tail(v)) && pairp(tail(tail(v)))))) {
     return "(attr wproof ?)";
   } else {
@@ -3044,7 +3173,8 @@ export function xaAirWproofFmtClause(v: unknown): unknown {
 }
 
 /** ` V` texts of clause operands (`_` for a non-variable operand). */
-export function xaAirWproofFmtOps(xs: unknown, acc: unknown): unknown {
+// local
+function xaAirWproofFmtOps(xs: unknown, acc: unknown): unknown {
   if ((xs === null)) {
     return xaJoinRev(acc);
   } else {
@@ -3053,7 +3183,8 @@ export function xaAirWproofFmtOps(xs: unknown, acc: unknown): unknown {
 }
 
 /** ` (I KIND FACT)` texts of clause witnesses. */
-export function xaAirWproofFmtWits(ws: unknown, acc: unknown): unknown {
+// local
+function xaAirWproofFmtWits(ws: unknown, acc: unknown): unknown {
   if ((ws === null)) {
     return xaJoinRev(acc);
   } else {
@@ -3070,7 +3201,8 @@ export function xaAirWproofFmtWits(ws: unknown, acc: unknown): unknown {
 }
 
 /** Text of the internal function attribute `("wproof-body" ("twin" ("entry" (I . canon) ...)))` (or `checked`). */
-export function xaAirWproofFmtBody(x: unknown): unknown {
+// local
+function xaAirWproofFmtBody(x: unknown): unknown {
   const b = (pairp(tail(x)) ? nth(1n, x) : null);
   const k = (pairp(b) ? al_str(head(b)) : "checked");
   const es = ((pairp(b) && pairp(tail(b))) ? tail(nth(1n, b)) : null);
@@ -3082,7 +3214,8 @@ export function xaAirWproofFmtBody(x: unknown): unknown {
 }
 
 /** ` (I FACT)` texts of a twin's entry facts. */
-export function xaAirWproofFmtEntry(es: unknown, acc: unknown): unknown {
+// local
+function xaAirWproofFmtEntry(es: unknown, acc: unknown): unknown {
   if ((es === null)) {
     return xaJoinRev(acc);
   } else {
@@ -3091,7 +3224,8 @@ export function xaAirWproofFmtEntry(es: unknown, acc: unknown): unknown {
 }
 
 /** True when `pred` is a valid IEEE-754 floating-point comparison predicate for `l.fcmp`. */
-export function xaAirVFcmpPredOkP(pred: unknown): boolean {
+// local
+function xaAirVFcmpPredOkP(pred: unknown): boolean {
   const p = stringDowncase(al_str(pred));
   return (
     al_equal(p, "eq") ||
@@ -3362,7 +3496,8 @@ function xaAirR2uCloneCopy(lbids: unknown, hbid: bigint, blocks: unknown, hname:
   }
 }
 
-export function xaAirR2uCloneAll(k: bigint, trip: bigint, lbids: unknown, hbid: bigint, blocks: unknown, hname: unknown, lsetN: unknown, defkeys: unknown, pfx: unknown, exitOnTrue: unknown, ivbNm: unknown, start: bigint, stp: bigint, pinP: unknown, acc: unknown): unknown {
+// local
+function xaAirR2uCloneAll(k: bigint, trip: bigint, lbids: unknown, hbid: bigint, blocks: unknown, hname: unknown, lsetN: unknown, defkeys: unknown, pfx: unknown, exitOnTrue: unknown, ivbNm: unknown, start: bigint, stp: bigint, pinP: unknown, acc: unknown): unknown {
   if ((k >= trip)) {
     return acc;
   } else {
@@ -4158,7 +4293,8 @@ function xaAirR2jApply(fn: unknown, blocks: readonly unknown[], nb: bigint, hit:
   return xaAirOptRebuildFn(fn, blks2);
 }
 
-export function xaAirR2jLoopEx(fn: unknown, rem: bigint, maxBi: bigint): unknown {
+// local
+function xaAirR2jLoopEx(fn: unknown, rem: bigint, maxBi: bigint): unknown {
   if ((rem <= 0n)) {
     return fn;
   } else {

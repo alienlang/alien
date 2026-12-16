@@ -30,7 +30,8 @@ pub fn xa_air_l_cmod_in_str_list_p(s: String, xs: XaAirLStrList) -> bool {
 }
 
 /// Convert a compiler-module `struct:<name>` type string into its runtime tag symbol name `__struct_<name>`.
-pub fn xa_air_l_cmod_tag_sym_name(pt: String) -> String {
+// local
+fn xa_air_l_cmod_tag_sym_name(pt: String) -> String {
     let low = string_downcase(pt);
     if ((low.len() >= 7) &&
         ((&low[0..7] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "struct:")) {
@@ -52,7 +53,8 @@ pub fn xa_air_l_cmod_body_expr(body: Vec<Val>) -> Val {
 }
 
 /// Tail-recursively parse a non-empty unsigned decimal integer string, returning `nil` on invalid characters.
-pub fn xa_air_l_parse_uint_loop(s: Val, i: Val, n: Val, acc: Val) -> Val {
+// local
+fn xa_air_l_parse_uint_loop(s: Val, i: Val, n: Val, acc: Val) -> Val {
     if (i >= n) {
         acc
     } else {
@@ -66,7 +68,8 @@ pub fn xa_air_l_parse_uint_loop(s: Val, i: Val, n: Val, acc: Val) -> Val {
 }
 
 /// Parse a non-empty unsigned decimal string into an integer, or `nil` if empty or non-decimal.
-pub fn xa_air_l_parse_uint(s: Val) -> Val {
+// local
+fn xa_air_l_parse_uint(s: Val) -> Val {
     if (stringp(s) && (s.len() > 0)) {
         xa_air_l_parse_uint_loop(s, 0, s.len(), 0)
     } else {
@@ -86,7 +89,8 @@ pub fn xa_air_l_strip_opt_pfx(s: Val) -> Val {
 }
 
 /// True when string `s` starts with prefix `p` and carries at least one byte after it.
-pub fn xa_air_l_vn_pfx_p(s: Val, p: Val) -> Val {
+// local
+fn xa_air_l_vn_pfx_p(s: Val, p: Val) -> Val {
     (
         (s.len() > p.len()) &&
         ((&s[0..p.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == p)
@@ -95,7 +99,8 @@ pub fn xa_air_l_vn_pfx_p(s: Val, p: Val) -> Val {
 
 /// Pair a length-indexed descriptor's AIR kind with the fixed length parsed from its `<N>` suffix, or nil
 /// when the suffix is not a decimal count.
-pub fn xa_air_l_vn_mk(kind: Val, ns: Val) -> Val {
+// local
+fn xa_air_l_vn_mk(kind: Val, ns: Val) -> Val {
     if al_truthy(&(xa_vecn_sym_suffix_p(ns))) {
         cons(kind, None)
     } else {
@@ -345,7 +350,8 @@ pub fn xa_air_l_ty_opt_p(pt: Val) -> Val {
 
 /// Inner type of a normalized nullable type, accepting both the dotted `(cons 'opt inner)` spelling and the
 /// `(list 'opt inner)` one.
-pub fn xa_air_l_ty_opt_inner(pt: Val) -> Val {
+// local
+fn xa_air_l_ty_opt_inner(pt: Val) -> Val {
     let d = tail(pt);
     if (!pairp(d)) {
         d
@@ -361,7 +367,8 @@ pub fn xa_air_l_ty_opt_inner(pt: Val) -> Val {
 /// Worklist flattening of a normalized union or nullable type into `(nullable . member-types)`: nested
 /// `(or ...)` members collapse into one list and every `(opt ...)` or `"opt:<inner>"` member contributes a
 /// single `nil` short-circuit, so one guard chain covers the whole type.
-pub fn xa_air_l_ty_flatten_loop(stk: Val, nullable: Val, acc: Val) -> Val {
+// local
+fn xa_air_l_ty_flatten_loop(stk: Val, nullable: Val, acc: Val) -> Val {
     if stk.is_none() {
         cons(nullable, reverse(acc))
     } else if al_truthy(&(xa_air_l_gk_or_p(head(stk)))) {
@@ -410,7 +417,8 @@ pub fn xa_air_l_cmod_member_guard_expr(var_sym: Val, m: Val, cmod: Val) -> Val {
 
 /// Guard expressions of all union members in order, or nil as soon as one member has no synthesizable guard:
 /// an unguardable member makes the union unconstrained, so no guard may be emitted for it at all.
-pub fn xa_air_l_cmod_or_guard_loop(var_sym: Val, ms: Val, cmod: Val, acc: Val) -> Val {
+// local
+fn xa_air_l_cmod_or_guard_loop(var_sym: Val, ms: Val, cmod: Val, acc: Val) -> Val {
     if ms.is_none() {
         reverse(acc)
     } else {
@@ -425,7 +433,8 @@ pub fn xa_air_l_cmod_or_guard_loop(var_sym: Val, ms: Val, cmod: Val, acc: Val) -
 
 /// Synthesize a source-level runtime guard expression for a normalized string type code (`opt:<inner>`,
 /// `tup:<N>`, `pvec`, struct or ADT).
-pub fn xa_air_l_cmod_str_guard_expr(var_sym: Val, pt: Val, cmod: Val) -> Val {
+// local
+fn xa_air_l_cmod_str_guard_expr(var_sym: Val, pt: Val, cmod: Val) -> Val {
     if ((pt.len() >= 5) &&
         ((&pt[0..4] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "opt:")) {
         let inner = xa_air_l_strip_opt_pfx(pt);
@@ -485,7 +494,8 @@ pub fn xa_air_l_cmod_wrap_ret_guard(body: Val, rtype: Val, cmod: Val) -> Val {
 
 /// Check whether any parameter in a compiler-module function signature requires a synthesized struct/ADT/union
 /// runtime guard.
-pub fn xa_air_l_cmod_has_struct_param_p(ptypes: Val, cmod: Val) -> Val {
+// local
+fn xa_air_l_cmod_has_struct_param_p(ptypes: Val, cmod: Val) -> Val {
     if ptypes.is_none() {
         None
     } else {
@@ -598,7 +608,8 @@ pub fn xa_air_l_cmod_guard_reserved_names() -> XaAirLStrList {
 
 /// Check whether any parameter name collides with the builtins/temporaries referenced by synthesized
 /// struct/ADT guards.
-pub fn xa_air_l_cmod_any_reserved_param_p(params: Vec<Val>) -> bool {
+// local
+fn xa_air_l_cmod_any_reserved_param_p(params: Vec<Val>) -> bool {
     if params.is_none() {
         None
     } else if (symbolp(head(params)) &&
@@ -611,7 +622,8 @@ pub fn xa_air_l_cmod_any_reserved_param_p(params: Vec<Val>) -> bool {
 
 /// Generate fresh `__xa_gp<idx>` alpha-renamed parameter symbols so guard expressions cannot be shadowed
 /// by user parameters.
-pub fn xa_air_l_cmod_guard_fresh_params(params: Vec<Val>, idx: i64, acc: XaAirLSymList) -> XaAirLSymList {
+// local
+fn xa_air_l_cmod_guard_fresh_params(params: Vec<Val>, idx: i64, acc: XaAirLSymList) -> XaAirLSymList {
     if params.is_none() {
         reverse(acc)
     } else {
@@ -681,7 +693,8 @@ pub fn xa_air_l_cmod_guard_kind_str(s: Val) -> Val {
 }
 
 /// Validate compiler-module function parameters and pair each name with its scalar AIR guard kind.
-pub fn xa_air_l_cmod_collect_params(ps: Val, ptypes: Val, allowbig: Val, seen: Val, raws_rev: Val) -> Val {
+// local
+fn xa_air_l_cmod_collect_params(ps: Val, ptypes: Val, allowbig: Val, seen: Val, raws_rev: Val) -> Val {
     if ps.is_none() {
         xa_air_ok(cons(reverse(raws_rev), seen))
     } else {
@@ -706,7 +719,8 @@ pub fn xa_air_l_cmod_collect_params(ps: Val, ptypes: Val, allowbig: Val, seen: V
 }
 
 /// Convert a compiler-module function's list of declared capability strings into an AIR capability bitmask.
-pub fn xa_air_l_cmod_caps_mask(dcaps: Val, mask: Val) -> Val {
+// local
+fn xa_air_l_cmod_caps_mask(dcaps: Val, mask: Val) -> Val {
     if dcaps.is_none() {
         xa_air_ok(mask)
     } else {
@@ -787,7 +801,8 @@ pub fn xa_air_l_cmod_struct_ret_guard_nonopt(pt: Val, cmod: Val) -> Val {
 
 /// Structured guard descriptor for one flattened union member: a scalar AIR kind name, or the composite
 /// descriptor of a struct, ADT, `pvec` or tuple member (nil when the member has no runtime guard).
-pub fn xa_air_l_cmod_member_ret_guard(m: Val, cmod: Val) -> Val {
+// local
+fn xa_air_l_cmod_member_ret_guard(m: Val, cmod: Val) -> Val {
     if (m == 1) {
         "fix"
     } else if (!stringp(m)) {
@@ -799,7 +814,8 @@ pub fn xa_air_l_cmod_member_ret_guard(m: Val, cmod: Val) -> Val {
 
 /// Member descriptors of a union in order, or nil as soon as one member has no guard (which leaves the union
 /// unconstrained, so no guard may be emitted for it).
-pub fn xa_air_l_cmod_or_ret_guard_loop(ms: Val, cmod: Val, acc: Val) -> Val {
+// local
+fn xa_air_l_cmod_or_ret_guard_loop(ms: Val, cmod: Val, acc: Val) -> Val {
     if ms.is_none() {
         reverse(acc)
     } else {
@@ -1005,7 +1021,8 @@ pub fn xa_air_l_cmod_build_def(fname: Val, frec: Val, cmod: Val, ftypes: Val, fn
 
 /// FBIP def slot `(rlin-names mlin-names [uret-tbl])`: the `-O2` linear-ownership parameter names, plus the module's
 /// uniqueness table when any definition declares a `!T` signature, so a `!T`-returning call result updates in place.
-pub fn xa_air_l_cmod_fbip_slot(fname: Val, pnames: Val, cmod: Val) -> Val {
+// local
+fn xa_air_l_cmod_fbip_slot(fname: Val, pnames: Val, cmod: Val) -> Val {
     let pn = if al_truthy(&(xa_cmod_o2_p(cmod))) {
         xa_air_l_cmod_fbip_pnames_loop(fname, pnames, cmod, None, None)
     } else {
@@ -1024,7 +1041,8 @@ pub fn xa_air_l_cmod_fbip_slot(fname: Val, pnames: Val, cmod: Val) -> Val {
 
 /// Unique (`!T`) parameters `(pname uniq base)` of a definition from the uniqueness table (whose checker guarantees
 /// affine use), for in-place updates (`xa-air-l-fbip-upd-lbl`).
-pub fn xa_air_l_cmod_uniq_params(fname: Val, params: Val, cmod: Val) -> Val {
+// local
+fn xa_air_l_cmod_uniq_params(fname: Val, params: Val, cmod: Val) -> Val {
     let uhit = xa_uq_utbl_get(fname, xa_cmod_utbl(cmod));
     if (uhit.is_none() || (!pairp(tail(uhit)))) {
         None
@@ -1034,7 +1052,8 @@ pub fn xa_air_l_cmod_uniq_params(fname: Val, params: Val, cmod: Val) -> Val {
 }
 
 /// Zip parameter names with their unique container kinds.
-pub fn xa_air_l_cmod_uniq_params_loop(params: Val, puniqs: Val, acc: Val) -> Val {
+// local
+fn xa_air_l_cmod_uniq_params_loop(params: Val, puniqs: Val, acc: Val) -> Val {
     if (params.is_none() || (!pairp(puniqs))) {
         reverse(acc)
     } else {
@@ -1048,7 +1067,8 @@ pub fn xa_air_l_cmod_uniq_params_loop(params: Val, puniqs: Val, acc: Val) -> Val
 }
 
 /// Struct guard descriptor (`xa-air-l-cmod-struct-ret-guard`) of each parameter's type, nil for the unguarded ones.
-pub fn xa_air_l_cmod_param_descs(params: Val, ptypes: Val, cmod: Val, acc: Val) -> Val {
+// local
+fn xa_air_l_cmod_param_descs(params: Val, ptypes: Val, cmod: Val, acc: Val) -> Val {
     if params.is_none() {
         reverse(acc)
     } else {
@@ -1059,7 +1079,8 @@ pub fn xa_air_l_cmod_param_descs(params: Val, ptypes: Val, cmod: Val, acc: Val) 
 /// Struct parameters of a definition whose struct guard wraps the whole body: raw f64/i64 ones `(pname sub nf)`, whose
 /// fields can be read unchecked inside it (see `xa-air-l-known-raw-struct-nf`), and boxed ones `(pname 'st (nf . tag))`,
 /// whose -O2 inlined accessor calls skip the shape test (see `xa-air-l-sacc-proven-p`).
-pub fn xa_air_l_cmod_raw_struct_params(params: Val, ptypes: Val, cmod: Val, acc: Val) -> Val {
+// local
+fn xa_air_l_cmod_raw_struct_params(params: Val, ptypes: Val, cmod: Val, acc: Val) -> Val {
     if (params.is_none() || (!pairp(ptypes))) {
         reverse(acc)
     } else {
@@ -1071,7 +1092,8 @@ pub fn xa_air_l_cmod_raw_struct_params(params: Val, ptypes: Val, cmod: Val, acc:
 
 /// Iterate over a compiler module's ordered function names to build normalized AIR def records and
 /// signature entries.
-pub fn xa_air_l_cmod_scan_defs_loop(names: Val, funs: Val, cmod: Val, ftypes: Val, fncaps: Val, tfn: Val, fn_sigs: Val, defs_rev: Val) -> Val {
+// local
+fn xa_air_l_cmod_scan_defs_loop(names: Val, funs: Val, cmod: Val, ftypes: Val, fncaps: Val, tfn: Val, fn_sigs: Val, defs_rev: Val) -> Val {
     if names.is_none() {
         xa_air_ok(cons(fn_sigs, defs_rev))
     } else {
@@ -1095,7 +1117,8 @@ pub fn xa_air_l_cmod_scan_defs_loop(names: Val, funs: Val, cmod: Val, ftypes: Va
 }
 
 /// Parse keyword-style `cmod` lowering options (`mod-name`, `pure-clo`, `ext-sigs`) from a property list.
-pub fn xa_air_l_cmod_parse_plist(xs: Val, mn: Val, pc: Val, es: Val) -> Val {
+// local
+fn xa_air_l_cmod_parse_plist(xs: Val, mn: Val, pc: Val, es: Val) -> Val {
     if (xs.is_none() || tail(xs).is_none()) {
         vec![mn, pc, es]
     } else {
@@ -1143,16 +1166,19 @@ pub fn xa_air_l_cmod_parse_opts(opts: Val) -> Val {
 }
 
 /// True for the kinds a `list` guard accepts (`pair`, `nil`, or the `list` union itself).
-pub fn xa_air_l_cw_list_k_p(k: Val) -> Val {
+// local
+fn xa_air_l_cw_list_k_p(k: Val) -> Val {
     ((k == "pair") || ((k == "nil") || ((k == "list") || ((k == "plist") || (k == "ppair")))))
 }
 
-pub fn xa_air_l_cw_plist_k_p(k: Val) -> Val {
+// local
+fn xa_air_l_cw_plist_k_p(k: Val) -> Val {
     ((k == "nil") || ((k == "plist") || (k == "ppair")))
 }
 
 /// True for the kinds a `number` guard accepts (fixnum, bigint, int union, boxed `f64`, or the `number` union itself).
-pub fn xa_air_l_cw_num_k_p(k: Val) -> Val {
+// local
+fn xa_air_l_cw_num_k_p(k: Val) -> Val {
     ((k == "fix") || ((k == "bigint") || ((k == "int") || ((k == "f64") || (k == "number")))))
 }
 
@@ -1164,7 +1190,8 @@ pub fn xa_air_l_cw_st_p(k: Val) -> Val {
 }
 
 /// True for an optional nullable kind `(O . inner)`.
-pub fn xa_air_l_cw_opt_p(k: Val) -> Val {
+// local
+fn xa_air_l_cw_opt_p(k: Val) -> Val {
     (pairp(k) && al_eq(head(k), sym("o")))
 }
 
@@ -1192,7 +1219,8 @@ pub fn xa_air_l_cw_st_plain_len(k: Val) -> Val {
 
 /// AIR kind every value of struct/tuple kind `k` has: raw structs and length-indexed typed vectors keep their
 /// own subtag kind, the others are plain vectors.
-pub fn xa_air_l_cw_st_base(k: Val) -> Val {
+// local
+fn xa_air_l_cw_st_base(k: Val) -> Val {
     if (al_eq(head(k), sym("m")) || al_eq(head(k), sym("l"))) {
         "map"
     } else if (al_eq(head(k), sym("s")) && al_eq(nth(1, k), sym("raw-f64-struct"))) {
@@ -1209,7 +1237,8 @@ pub fn xa_air_l_cw_st_base(k: Val) -> Val {
 /// Closed-world kind of a non-optional structured guard descriptor (`struct`, `raw-*`, `adt`, `pvec`, `tup`,
 /// `tvec`), else `'none`. A `(or ...)` union admits values of several kinds at once, so it is deliberately
 /// unknown here: no caller may read one concrete kind out of it, and no guard of it is ever proven redundant.
-pub fn xa_air_l_cw_desc_kind_nonopt(d: Val) -> Val {
+// local
+fn xa_air_l_cw_desc_kind_nonopt(d: Val) -> Val {
     if stringp(d) {
         d
     } else if al_truthy(&(xa_air_l_gk_or_p(d))) {
@@ -1247,7 +1276,8 @@ pub fn xa_air_l_cw_desc_kind(d: Val) -> Val {
 
 /// True when every value of struct/tuple kind `k` passes the guard of struct/tuple kind `g`: equal kinds, an ADT tag
 /// range inside `[base, base + nvars)`, or a plain-vec kind with exact length matching `(S tup n)`.
-pub fn xa_air_l_cw_st_sat_p(k: Val, g: Val) -> Val {
+// local
+fn xa_air_l_cw_st_sat_p(k: Val, g: Val) -> Val {
     if (k == g) {
         true
     } else if (pairp(k) &&
@@ -1265,7 +1295,8 @@ pub fn xa_air_l_cw_st_sat_p(k: Val, g: Val) -> Val {
 
 /// Join of two struct/tuple kinds: equal kind, hull of two ADT tag ranges (preserving equal length), ADT guard covering
 /// a range, common exact plain-vec length `(S tup n)`, else join of their AIR kinds.
-pub fn xa_air_l_cw_st_join(a: Val, b: Val) -> Val {
+// local
+fn xa_air_l_cw_st_join(a: Val, b: Val) -> Val {
     if (a == b) {
         a
     } else if (al_eq(head(a), sym("r")) && al_eq(head(b), sym("r"))) {
@@ -1300,7 +1331,8 @@ pub fn xa_air_l_cw_st_join(a: Val, b: Val) -> Val {
 /// True for the members of the AIR `vec` family a `vec` guard accepts (plain vectors, raw f64/i64 structs and the
 /// struct kinds). A length-indexed typed vector (`(S tvec "f64-vec" N)`) is NOT one: `f64-vec` .. `u8-vec` carry
 /// their own header subtags and fail a plain `vec` check.
-pub fn xa_air_l_cw_vec_k_p(k: Val) -> Val {
+// local
+fn xa_air_l_cw_vec_k_p(k: Val) -> Val {
     if (k == "vec") {
         true
     } else {
@@ -1337,7 +1369,8 @@ pub fn xa_air_l_cw_k1(k: Val) -> Val {
 }
 
 /// Non-nil projection of a single-value kind (used for short-circuiting non-final `or` operands).
-pub fn xa_air_l_cw_nonnil(k: Val) -> Val {
+// local
+fn xa_air_l_cw_nonnil(k: Val) -> Val {
     let k1 = xa_air_l_cw_k1(k);
     if (k1 == "nil") {
         sym("bot")
@@ -1353,7 +1386,8 @@ pub fn xa_air_l_cw_nonnil(k: Val) -> Val {
 }
 
 /// Slotwise join of two multiple-value slot lists; a slot only one side has becomes `'none` (it may be padded).
-pub fn xa_air_l_cw_join_slots(as_: Val, bs: Val, acc: Val) -> Val {
+// local
+fn xa_air_l_cw_join_slots(as_: Val, bs: Val, acc: Val) -> Val {
     if (as_.is_none() && bs.is_none()) {
         cons(sym("mv"), reverse(acc))
     } else if (as_.is_none() || bs.is_none()) {
@@ -1364,7 +1398,8 @@ pub fn xa_air_l_cw_join_slots(as_: Val, bs: Val, acc: Val) -> Val {
 }
 
 /// Wrap a non-nil joined kind into `(O . j)` unless it is already unknown, multi-value, `nil`, or `list`.
-pub fn xa_air_l_cw_wrap_opt(j: Val) -> Val {
+// local
+fn xa_air_l_cw_wrap_opt(j: Val) -> Val {
     if (al_eq(j, sym("none")) || al_truthy(&(xa_air_l_cw_mv_p(j)))) {
         sym("none")
     } else if al_eq(j, sym("bot")) {
@@ -1500,7 +1535,8 @@ pub fn xa_air_l_cw_sat_p(k: Val, g: Val) -> Val {
 /// A quoted vector literal reaches the walk as the reader's `(__xa_vec_lit e ...)` marker list, never as a `vecp`,
 /// so it must be classified as a tuple before the `pairp` arm (matching `xa-air-l-emit-quoted`); misreading it as
 /// `"pair"` would elide a `pair` guard on a value that is really a boxed vector.
-pub fn xa_air_l_cw_datum_kind(d: Val) -> Val {
+// local
+fn xa_air_l_cw_datum_kind(d: Val) -> Val {
     if d.is_none() {
         "nil"
     } else if f64p(d) {
@@ -1643,7 +1679,8 @@ pub fn xa_air_l_cw_bi_kind(bn: Val, argc: Val, kinds: Val) -> Val {
 
 /// Result kind of a direct call to `nm`: the kind of a single-value scalar return guard (which the callee checks on
 /// every value it returns), else the kind inferred for an unguarded body (`ret-kinds`), else unknown.
-pub fn xa_air_l_cw_ret_kind(nm: Val, ctx: Val) -> Val {
+// local
+fn xa_air_l_cw_ret_kind(nm: Val, ctx: Val) -> Val {
     xa_air_l_cw_ret_kind_rk(xa_sb_get_val(nm, ctx[1]), xa_sb_get_val(nm, ctx[4]))
 }
 
@@ -1675,7 +1712,8 @@ pub fn xa_air_l_cw_all_symlit_p(ms: Val) -> Val {
 
 /// xa-air-l-cw-ret-kind for a callee whose signature `sig` and `ret-kinds` entry `rk` (nil when absent) the call site
 /// already read. Signatures are lists and inferred kinds are never nil, so each read decides membership too.
-pub fn xa_air_l_cw_ret_kind_rk(sig: Val, rk: Val) -> Val {
+// local
+fn xa_air_l_cw_ret_kind_rk(sig: Val, rk: Val) -> Val {
     let rg = if (pairp(sig) && pairp(tail(sig)) && pairp(tail(tail(sig))) && pairp(tail(tail(tail(sig))))) {
         head(tail(tail(tail(sig))))
     } else {
@@ -1725,7 +1763,8 @@ pub fn xa_air_l_cw_ctx_set(ctx: Val, i: Val, v: Val) -> Val {
 
 /// Mark candidate (or hypothesis-eligible helper) `nm` as escaped (used as a value, shadowed, or called with a
 /// mismatched arity). While logging inside `xa-air-l-cw-fix`, only records the event since `ctx[3]` is discarded.
-pub fn xa_air_l_cw_escape(nm: Val, ctx: Val) -> Val {
+// local
+fn xa_air_l_cw_escape(nm: Val, ctx: Val) -> Val {
     if (al_truthy(&(xa_sb_has_p(nm, ctx[0]))) || al_truthy(&(xa_cwh_elig_p(nm, ctx)))) {
         let lg = ctx[7];
         if (!lg.is_none()) {
@@ -1742,12 +1781,14 @@ pub fn xa_air_l_cw_escape(nm: Val, ctx: Val) -> Val {
 
 /// While inferring return kinds (`cur-fn` set), remember that the current function calls `nm` so a change of `nm`'s
 /// inferred kind re-queues it.
-pub fn xa_air_l_cw_note_call(nm: Val, ctx: Val) -> Val {
+// local
+fn xa_air_l_cw_note_call(nm: Val, ctx: Val) -> Val {
     xa_air_l_cw_note_call_rk(nm, xa_sb_has_p(nm, ctx[4]), ctx)
 }
 
 /// xa-air-l-cw-note-call given whether `nm` has an inferred kind (`in-rk`).
-pub fn xa_air_l_cw_note_call_rk(nm: Val, in_rk: Val, ctx: Val) -> Val {
+// local
+fn xa_air_l_cw_note_call_rk(nm: Val, in_rk: Val, ctx: Val) -> Val {
     let cur = ctx[6];
     if ((!stringp(cur)) || (!al_truthy(&(in_rk)))) {
         ctx
@@ -1763,7 +1804,8 @@ pub fn xa_air_l_cw_note_call_rk(nm: Val, in_rk: Val, ctx: Val) -> Val {
 
 /// Bind `nm` to kind `k` in a symbol-keyed closed-world scope `(vars . setq-set)` (unknown when the scope reassigns it);
 /// binding a candidate's name shadows the function, so the candidate is conservatively escaped. Returns `(env . ctx)`.
-pub fn xa_air_l_cw_bind(nm: Val, k: Val, env: Val, ctx: Val) -> Val {
+// local
+fn xa_air_l_cw_bind(nm: Val, k: Val, env: Val, ctx: Val) -> Val {
     let sq = tail(env);
     let vm = head(env);
     cons(
@@ -1784,7 +1826,8 @@ pub fn xa_air_l_cw_bind(nm: Val, k: Val, env: Val, ctx: Val) -> Val {
 }
 
 /// Bind a name list to a kind list in order (parallel `let`), returning `(env . ctx)`.
-pub fn xa_air_l_cw_bind_all(names: Val, kinds: Val, env: Val, ctx: Val) -> Val {
+// local
+fn xa_air_l_cw_bind_all(names: Val, kinds: Val, env: Val, ctx: Val) -> Val {
     if names.is_none() {
         cons(env, ctx)
     } else {
@@ -1794,7 +1837,8 @@ pub fn xa_air_l_cw_bind_all(names: Val, kinds: Val, env: Val, ctx: Val) -> Val {
 }
 
 /// Bind `lambda` or `mv-let` names (bare symbols or typed `(x T)` forms) as unknown kinds, returning `(env . ctx)`.
-pub fn xa_air_l_cw_bind_unknown(ps: Val, env: Val, ctx: Val) -> Val {
+// local
+fn xa_air_l_cw_bind_unknown(ps: Val, env: Val, ctx: Val) -> Val {
     if (!pairp(ps)) {
         cons(env, ctx)
     } else {
@@ -1811,7 +1855,8 @@ pub fn xa_air_l_cw_bind_unknown(ps: Val, env: Val, ctx: Val) -> Val {
 
 /// Bind `mv-let`/`bind` names to the slots of producer kind `p`: per-slot kinds of a multiple-value kind, a single
 /// value's kind for the first name, `'bot` for all when `p` yields nothing, and unknown otherwise. Returns `(env . ctx)`.
-pub fn xa_air_l_cw_bind_mv(vars: Val, p: Val, env: Val, ctx: Val) -> Val {
+// local
+fn xa_air_l_cw_bind_mv(vars: Val, p: Val, env: Val, ctx: Val) -> Val {
     if (!pairp(vars)) {
         cons(env, ctx)
     } else {
@@ -1826,7 +1871,8 @@ pub fn xa_air_l_cw_bind_mv(vars: Val, p: Val, env: Val, ctx: Val) -> Val {
 
 /// Make the bound names among `names` unknown (variables a `lambda` body reassigns; captures are by value, so every
 /// other captured variable keeps its kind).
-pub fn xa_air_l_cw_forget(names: Val, vm: Val) -> Val {
+// local
+fn xa_air_l_cw_forget(names: Val, vm: Val) -> Val {
     if names.is_none() {
         vm
     } else {
@@ -1837,7 +1883,8 @@ pub fn xa_air_l_cw_forget(names: Val, vm: Val) -> Val {
 
 /// Kind of a symbol reference resolved like `xa-air-l-eval`; a candidate used as a value escapes. Returns `(k . ctx)`.
 /// Scope kinds are never nil, so one lookup both finds a bound name and reads its kind.
-pub fn xa_air_l_cw_sym_kind(e: Val, env: Val, ctx: Val) -> Val {
+// local
+fn xa_air_l_cw_sym_kind(e: Val, env: Val, ctx: Val) -> Val {
     let vk = head(env).get(e);
     if (!vk.is_none()) {
         cons(vk, ctx)
@@ -1864,7 +1911,8 @@ pub fn xa_air_l_cw_sym_kind(e: Val, env: Val, ctx: Val) -> Val {
 
 /// Prepend a lazy `(evs exprs . env)` frame evaluating `exprs` left to right (xa-air-l-cw-run evaluates the first and
 /// re-queues the rest), leaving one kind per expression on the kind stack.
-pub fn xa_air_l_cw_push_args(exprs: Val, env: Val, ks: Val) -> Val {
+// local
+fn xa_air_l_cw_push_args(exprs: Val, env: Val, ks: Val) -> Val {
     if pairp(exprs) {
         cons(cons(sym("evs"), cons(exprs, env)), ks)
     } else {
@@ -1874,7 +1922,8 @@ pub fn xa_air_l_cw_push_args(exprs: Val, env: Val, ks: Val) -> Val {
 
 /// Prepend frames evaluating a body sequence (each non-final value popped) so only its last kind remains; an empty
 /// body yields `nil`.
-pub fn xa_air_l_cw_push_seq(body: Val, env: Val, ks: Val) -> Val {
+// local
+fn xa_air_l_cw_push_seq(body: Val, env: Val, ks: Val) -> Val {
     if body.is_none() {
         cons(vec![sym("push"), "nil"], ks)
     } else {
@@ -1883,7 +1932,8 @@ pub fn xa_air_l_cw_push_seq(body: Val, env: Val, ks: Val) -> Val {
 }
 
 /// Prepend the frames of a reversed body sequence; `last-p` marks the final expression, whose kind is kept.
-pub fn xa_air_l_cw_push_seq_rev(rbody: Val, env: Val, ks: Val, last_p: Val) -> Val {
+// local
+fn xa_air_l_cw_push_seq_rev(rbody: Val, env: Val, ks: Val, last_p: Val) -> Val {
     if rbody.is_none() {
         ks
     } else {
@@ -1905,7 +1955,8 @@ pub fn xa_air_l_cw_take(vs: Val, n: Val, acc: Val) -> Val {
 }
 
 /// Pop `n` kinds and push their join.
-pub fn xa_air_l_cw_pop_join(vs: Val, n: Val, acc: Val) -> Val {
+// local
+fn xa_air_l_cw_pop_join(vs: Val, n: Val, acc: Val) -> Val {
     if ((n <= 0) || vs.is_none()) {
         cons(acc, vs)
     } else {
@@ -1914,7 +1965,8 @@ pub fn xa_air_l_cw_pop_join(vs: Val, n: Val, acc: Val) -> Val {
 }
 
 /// Builtin a call head resolves to (an `__xa_b_` alias, else a name no local or user function shadows), or nil.
-pub fn xa_air_l_cw_bi_head(hd: Val, env: Val, ctx: Val) -> Val {
+// local
+fn xa_air_l_cw_bi_head(hd: Val, env: Val, ctx: Val) -> Val {
     if (hd.is_none() || (!symbolp(hd))) {
         None
     } else if head(env).contains_key(hd) {
@@ -1933,7 +1985,8 @@ pub fn xa_air_l_cw_bi_head(hd: Val, env: Val, ctx: Val) -> Val {
 
 /// Narrow variable `x` to kind `k` in a symbol-keyed branch scope, keeping an already more precise kind and leaving
 /// reassigned (`__xa_setq`) or unbound names alone.
-pub fn xa_air_l_cw_narrow(x: Val, k: Val, env: Val) -> Val {
+// local
+fn xa_air_l_cw_narrow(x: Val, k: Val, env: Val) -> Val {
     let vm = head(env);
     let cur = vm.get(x);
     let sq = tail(env);
@@ -1948,7 +2001,8 @@ pub fn xa_air_l_cw_narrow(x: Val, k: Val, env: Val) -> Val {
 
 /// Branch scopes `(then-env . else-env)` of an atomic test: a builtin type predicate applied to a variable, or a bare
 /// `list`-kinded variable (non-nil means `pair`); any other test refines nothing.
-pub fn xa_air_l_cw_refine_atom(tst: Val, env: Val, ctx: Val) -> Val {
+// local
+fn xa_air_l_cw_refine_atom(tst: Val, env: Val, ctx: Val) -> Val {
     if (pairp(tst) &&
         (al_eq(head(tst), sym("__xa_raw_f64_struct_p")) ||
             al_eq(head(tst), sym("__xa_raw_i64_struct_p"))) &&
@@ -2014,7 +2068,8 @@ pub fn xa_air_l_cw_refine_atom(tst: Val, env: Val, ctx: Val) -> Val {
 }
 
 /// Then-scope of an `and` of tests: each atomic conjunct narrows the scope seen by the rest.
-pub fn xa_air_l_cw_refine_and(conj: Val, env: Val, ctx: Val) -> Val {
+// local
+fn xa_air_l_cw_refine_and(conj: Val, env: Val, ctx: Val) -> Val {
     if (!pairp(conj)) {
         env
     } else {
@@ -2023,7 +2078,8 @@ pub fn xa_air_l_cw_refine_and(conj: Val, env: Val, ctx: Val) -> Val {
 }
 
 /// Branch scopes of a test: an atomic test, its builtin `null`/`not` negation (scopes swapped), or an `and` form.
-pub fn xa_air_l_cw_refine(tst: Val, env: Val, ctx: Val) -> Val {
+// local
+fn xa_air_l_cw_refine(tst: Val, env: Val, ctx: Val) -> Val {
     let bn = if (pairp(tst) && al_truthy(&(xa_air_proper_list_p(tst)))) {
         xa_air_l_cw_bi_head(head(tst), env, ctx)
     } else {
@@ -2040,7 +2096,8 @@ pub fn xa_air_l_cw_refine(tst: Val, env: Val, ctx: Val) -> Val {
 }
 
 /// Pair each `and` operand with its scope (narrowed by the atomic tests before it), in reverse order.
-pub fn xa_air_l_cw_and_scopes(args: Val, env: Val, ctx: Val, acc: Val) -> Val {
+// local
+fn xa_air_l_cw_and_scopes(args: Val, env: Val, ctx: Val, acc: Val) -> Val {
     if (!pairp(args)) {
         acc
     } else {
@@ -2049,7 +2106,8 @@ pub fn xa_air_l_cw_and_scopes(args: Val, env: Val, ctx: Val, acc: Val) -> Val {
 }
 
 /// Prepend frames for reversed `(expr . scope)` pairs, popping every value but the last.
-pub fn xa_air_l_cw_push_scoped_rev(rpairs: Val, ks: Val, last_p: Val) -> Val {
+// local
+fn xa_air_l_cw_push_scoped_rev(rpairs: Val, ks: Val, last_p: Val) -> Val {
     if rpairs.is_none() {
         ks
     } else {
@@ -2062,7 +2120,8 @@ pub fn xa_air_l_cw_push_scoped_rev(rpairs: Val, ks: Val, last_p: Val) -> Val {
 }
 
 /// Prepend frames for reversed `or` operands, projecting each non-final result to its non-nil slot-0 kind.
-pub fn xa_air_l_cw_push_or_rev(rargs: Val, env: Val, ks: Val, last_p: Val) -> Val {
+// local
+fn xa_air_l_cw_push_or_rev(rargs: Val, env: Val, ks: Val, last_p: Val) -> Val {
     if rargs.is_none() {
         ks
     } else {
@@ -2074,7 +2133,8 @@ pub fn xa_air_l_cw_push_or_rev(rargs: Val, env: Val, ks: Val, last_p: Val) -> Va
 }
 
 /// True when some `cond` clause always matches (an unshadowed `t`/`else`/`otherwise` test, or a literal test with a body).
-pub fn xa_air_l_cw_cond_has_def(cls: Val, env: Val, fn_sigs: Val) -> Val {
+// local
+fn xa_air_l_cw_cond_has_def(cls: Val, env: Val, fn_sigs: Val) -> Val {
     if cls.is_none() {
         None
     } else if (pairp(head(cls)) &&
@@ -2093,7 +2153,8 @@ pub fn xa_air_l_cw_cond_has_def(cls: Val, env: Val, fn_sigs: Val) -> Val {
 
 /// Prepend the frames of reversed `cond` clauses: a default yields its body (or `t`), a 1-element clause its test value,
 /// any other clause its body (in the test's then-scope) after the popped test. Malformed clauses yield `'none`.
-pub fn xa_air_l_cw_push_cond_rev(rcls: Val, env: Val, ctx: Val, ks: Val) -> Val {
+// local
+fn xa_air_l_cw_push_cond_rev(rcls: Val, env: Val, ctx: Val, ks: Val) -> Val {
     if rcls.is_none() {
         ks
     } else {
@@ -2127,7 +2188,8 @@ pub fn xa_air_l_cw_push_cond_rev(rcls: Val, env: Val, ctx: Val, ks: Val) -> Val 
 }
 
 /// Prepend the frames of reversed `case` clauses (keys are literal data; empty bodies yield `nil`).
-pub fn xa_air_l_cw_push_case_rev(rcls: Val, env: Val, ks: Val) -> Val {
+// local
+fn xa_air_l_cw_push_case_rev(rcls: Val, env: Val, ks: Val) -> Val {
     if rcls.is_none() {
         ks
     } else {
@@ -2141,7 +2203,8 @@ pub fn xa_air_l_cw_push_case_rev(rcls: Val, env: Val, ks: Val) -> Val {
 }
 
 /// True when some `case` clause is a `t`/`else` default.
-pub fn xa_air_l_cw_case_has_def(cls: Val) -> Val {
+// local
+fn xa_air_l_cw_case_has_def(cls: Val) -> Val {
     if cls.is_none() {
         None
     } else if (pairp(head(cls)) && al_truthy(&(xa_air_l_is_case_default_p(head(head(cls)))))) {
@@ -2152,7 +2215,8 @@ pub fn xa_air_l_cw_case_has_def(cls: Val) -> Val {
 }
 
 /// Evaluate the next `let*` binding's right-hand side (bound by a `lets` frame), or queue the body once all are bound.
-pub fn xa_air_l_cw_lets_step(bs: Val, body: Val, env: Val, ks: Val, vs: Val, ctx: Val) -> Val {
+// local
+fn xa_air_l_cw_lets_step(bs: Val, body: Val, env: Val, ks: Val, vs: Val, ctx: Val) -> Val {
     if bs.is_none() {
         xa_air_l_cw_run(xa_air_l_cw_push_seq(body, env, ks), vs, ctx)
     } else {
@@ -2203,7 +2267,8 @@ pub fn xa_air_l_cw_thread(steps: Val, env: Val, ks: Val, vs: Val, ctx: Val) -> V
 
 /// Queue a call whose head symbol resolves like `xa-air-l-plan-call-opts`: `__xa_b_` alias, lexical closure, user
 /// function (a direct call site, or an escape on an arity mismatch), then builtin.
-pub fn xa_air_l_cw_ev_call(hd: Val, args: Val, argc: Val, env: Val, ks: Val, vs: Val, ctx: Val) -> Val {
+// local
+fn xa_air_l_cw_ev_call(hd: Val, args: Val, argc: Val, env: Val, ks: Val, vs: Val, ctx: Val) -> Val {
     if head(env).contains_key(hd) {
         xa_air_l_cw_run(xa_air_l_cw_push_args(args, env, cons(vec![sym("popn"), argc, sym("none")], ks)), vs, ctx)
     } else {
@@ -2242,7 +2307,8 @@ pub fn xa_air_l_cw_plen(xs: Val, n: i64) -> i64 {
 
 /// Dispatch a list form, mirroring the special forms of `xa-air-l-eval-call` (anything malformed yields `'none`, since
 /// lowering rejects it anyway). `e` is a pair, so it is a proper list exactly when its argument list is.
-pub fn xa_air_l_cw_ev_list(e: Val, env: Val, ks: Val, vs: Val, ctx: Val) -> Val {
+// local
+fn xa_air_l_cw_ev_list(e: Val, env: Val, ks: Val, vs: Val, ctx: Val) -> Val {
     xa_air_l_cw_ev_form(e, xa_air_l_cw_plen(tail(e), 0), env, ks, vs, ctx)
 }
 
@@ -2411,7 +2477,8 @@ pub fn xa_air_l_cw_ev_form(e: Val, argc: Val, env: Val, ks: Val, vs: Val, ctx: V
 }
 
 /// Evaluate one AST expression of the closed-world walk: push its kind, or the frames computing it, and resume.
-pub fn xa_air_l_cw_ev(e: Val, env: Val, ks: Val, vs: Val, ctx: Val) -> Val {
+// local
+fn xa_air_l_cw_ev(e: Val, env: Val, ks: Val, vs: Val, ctx: Val) -> Val {
     if e.is_none() {
         xa_air_l_cw_run(ks, cons("nil", vs), ctx)
     } else if symbolp(e) {
@@ -2430,7 +2497,8 @@ pub fn xa_air_l_cw_ev(e: Val, env: Val, ks: Val, vs: Val, ctx: Val) -> Val {
 }
 
 /// Elementwise AND of a candidate's guard proofs with whether each argument kind satisfies its parameter's guard.
-pub fn xa_air_l_cw_and_proofs(pg: Val, kinds: Val, old: Val, acc: Val) -> Val {
+// local
+fn xa_air_l_cw_and_proofs(pg: Val, kinds: Val, old: Val, acc: Val) -> Val {
     if pg.is_none() {
         reverse(acc)
     } else {
@@ -2453,7 +2521,8 @@ pub fn xa_air_l_cw_and_proofs(pg: Val, kinds: Val, old: Val, acc: Val) -> Val {
 
 /// Record one direct call of `nm` (argument kinds `kinds`, in order) against its hypotheses and, escaped or not, its
 /// guard proofs, marking a candidate called (slot 12). While logging in `xa-air-l-cw-fix`, only appends the log event.
-pub fn xa_air_l_cw_record(nm: Val, kinds: Val, ctx0: Val) -> Val {
+// local
+fn xa_air_l_cw_record(nm: Val, kinds: Val, ctx0: Val) -> Val {
     let lg = ctx0[7];
     if (!lg.is_none()) {
         if (al_truthy(&(xa_sb_has_p(nm, ctx0[0]))) || al_truthy(&(xa_cwh_elig_p(nm, ctx0)))) {
@@ -2496,7 +2565,8 @@ pub fn xa_air_l_cw_k1_all(ks: Val, acc: Val) -> Val {
 
 /// True for the builtins whose xa-air-l-cw-bi-kind result reads their argument kinds (`vec-set`, `put`, `at`) or count
 /// (`list`, `vec`); every other builtin's result kind depends on its name alone.
-pub fn xa_air_l_cw_bi_dep_p(bn: Val) -> Val {
+// local
+fn xa_air_l_cw_bi_dep_p(bn: Val) -> Val {
     (
         (bn == "put") ||
         (
@@ -2508,7 +2578,8 @@ pub fn xa_air_l_cw_bi_dep_p(bn: Val) -> Val {
 
 /// Result kind of a builtin outside xa-air-l-cw-bi-dep-p through the context's per-module memo (result kinds are never
 /// nil, so a nil read is a miss). Returns `(kind . ctx)`.
-pub fn xa_air_l_cw_bi_memo(bn: Val, ctx: Val) -> Val {
+// local
+fn xa_air_l_cw_bi_memo(bn: Val, ctx: Val) -> Val {
     let hit = xa_sb_get_val(bn, ctx[8]);
     if (!hit.is_none()) {
         cons(hit, ctx)
@@ -2520,7 +2591,8 @@ pub fn xa_air_l_cw_bi_memo(bn: Val, ctx: Val) -> Val {
 
 /// Frame interpreter of the closed-world walk over the continuation stack `ks` and kind stack `vs`, returning the final
 /// `(vs . ctx)`; `ctx` is the closed-world context of xa-air-l-cw-ctx-set.
-pub fn xa_air_l_cw_run(ks: Val, vs: Val, ctx: Val) -> Val {
+// local
+fn xa_air_l_cw_run(ks: Val, vs: Val, ctx: Val) -> Val {
     if ks.is_none() {
         cons(vs, ctx)
     } else {
@@ -2619,8 +2691,9 @@ pub fn xa_air_l_cw_run(ks: Val, vs: Val, ctx: Val) -> Val {
 }
 
 /// Map each parameter's interned symbol to its runtime guard kind (unknown when unguarded or reassigned by `__xa_setq`).
+// local
 // !unique: vm: !map, -> !map
-pub fn xa_air_l_cw_param_env(rnames: Val, pguards: Val, sq: Val, vm: HashMap<Val, Val>) -> HashMap<Val, Val> {
+fn xa_air_l_cw_param_env(rnames: Val, pguards: Val, sq: Val, vm: HashMap<Val, Val>) -> HashMap<Val, Val> {
     if (!pairp(rnames)) {
         vm
     } else {
@@ -2636,7 +2709,8 @@ pub fn xa_air_l_cw_param_env(rnames: Val, pguards: Val, sq: Val, vm: HashMap<Val
 }
 
 /// Mark candidates shadowed by a definition's parameter names as escaped.
-pub fn xa_air_l_cw_mark_names(rnames: Val, ctx: Val) -> Val {
+// local
+fn xa_air_l_cw_mark_names(rnames: Val, ctx: Val) -> Val {
     if (!pairp(rnames)) {
         ctx
     } else {
@@ -2670,7 +2744,8 @@ pub fn xa_air_l_cw_scan_defs(defs: Val, sqs: Val, ctx: Val, bks: Val) -> Val {
 }
 
 /// The setq name set (xa-air-l-scan-setq-names) of every definition body, in definition order.
-pub fn xa_air_l_cw_setq_sets(defs: Val, acc: Val) -> Val {
+// local
+fn xa_air_l_cw_setq_sets(defs: Val, acc: Val) -> Val {
     if defs.is_none() {
         reverse(acc)
     } else {
@@ -2719,7 +2794,8 @@ pub fn xa_air_l_cw_bot_kinds(names: Val, acc: Val) -> Val {
 
 /// Push the forms of a body sequence onto the tail-self worklist as `(form . tail-p)` items: the last proper element
 /// with flag `tl`, every other element (an improper tail atom included) non-tail.
-pub fn xa_air_l_cw_tself_seq(forms: Val, tl: Val, stk: Val) -> Val {
+// local
+fn xa_air_l_cw_tself_seq(forms: Val, tl: Val, stk: Val) -> Val {
     if forms.is_none() {
         stk
     } else if (!pairp(forms)) {
@@ -2732,7 +2808,8 @@ pub fn xa_air_l_cw_tself_seq(forms: Val, tl: Val, stk: Val) -> Val {
 }
 
 /// Push every element of a (possibly improper) list onto the tail-self worklist as non-tail.
-pub fn xa_air_l_cw_tself_all(xs: Val, stk: Val) -> Val {
+// local
+fn xa_air_l_cw_tself_all(xs: Val, stk: Val) -> Val {
     if xs.is_none() {
         stk
     } else if (!pairp(xs)) {
@@ -2743,7 +2820,8 @@ pub fn xa_air_l_cw_tself_all(xs: Val, stk: Val) -> Val {
 }
 
 /// Push the clauses of a `cond` (test non-tail, body tail `tl`; a test-only or malformed clause wholly non-tail).
-pub fn xa_air_l_cw_tself_cond(cls: Val, tl: Val, stk: Val) -> Val {
+// local
+fn xa_air_l_cw_tself_cond(cls: Val, tl: Val, stk: Val) -> Val {
     if (!pairp(cls)) {
         xa_air_l_cw_tself_all(cls, stk)
     } else {
@@ -2757,7 +2835,8 @@ pub fn xa_air_l_cw_tself_cond(cls: Val, tl: Val, stk: Val) -> Val {
 }
 
 /// Push the clauses of a `case` (literal keys skipped, body tail `tl`; a malformed clause wholly non-tail).
-pub fn xa_air_l_cw_tself_case(cls: Val, tl: Val, stk: Val) -> Val {
+// local
+fn xa_air_l_cw_tself_case(cls: Val, tl: Val, stk: Val) -> Val {
     if (!pairp(cls)) {
         xa_air_l_cw_tself_all(cls, stk)
     } else {
@@ -2772,7 +2851,8 @@ pub fn xa_air_l_cw_tself_case(cls: Val, tl: Val, stk: Val) -> Val {
 
 /// Worklist of xa-air-l-cw-tail-self-p over `(form . tail-p)` items; nil at the first use of `self` that is not the head
 /// of a tail-position call.
-pub fn xa_air_l_cw_tself_loop(stk: Val, self_: Val) -> Val {
+// local
+fn xa_air_l_cw_tself_loop(stk: Val, self_: Val) -> Val {
     if stk.is_none() {
         true
     } else {
@@ -2822,7 +2902,8 @@ pub fn xa_air_l_cw_tself_loop(stk: Val, self_: Val) -> Val {
 
 /// Push every element of each `let` binding (name, type and right-hand side alike) onto the tail-self worklist as
 /// non-tail, so a binding is never mistaken for a form headed by its name.
-pub fn xa_air_l_cw_tself_binds(bs: Val, stk: Val) -> Val {
+// local
+fn xa_air_l_cw_tself_binds(bs: Val, stk: Val) -> Val {
     if (!pairp(bs)) {
         if bs.is_none() {
             stk
@@ -2955,7 +3036,8 @@ pub fn xa_air_l_cw_guards(d: Val) -> Val {
 }
 
 /// Zip scalar parameter guards with struct guard descriptors (a scalar guard wins; there is never both).
-pub fn xa_air_l_cw_guards_loop(pg: Val, sd: Val, acc: Val) -> Val {
+// local
+fn xa_air_l_cw_guards_loop(pg: Val, sd: Val, acc: Val) -> Val {
     if (pg.is_none() && sd.is_none()) {
         reverse(acc)
     } else {
@@ -3028,7 +3110,8 @@ pub fn xa_air_l_cw_init_proofs(names: Val, cands: Val, acc: Val) -> Val {
 }
 
 /// One `t` per element of `xs`.
-pub fn xa_air_l_cw_trues(xs: Val, acc: Val) -> Val {
+// local
+fn xa_air_l_cw_trues(xs: Val, acc: Val) -> Val {
     if xs.is_none() {
         acc
     } else {
@@ -3038,7 +3121,8 @@ pub fn xa_air_l_cw_trues(xs: Val, acc: Val) -> Val {
 
 /// Imported fact for guard kind `g`: `fix`, `(kind K)` for a concrete AIR kind, or nil for the `int`/`list`/`number`
 /// unions, whose values span several kinds (a fixnum-only `fix` fact on an `int` would let a BigInt be read as one).
-pub fn xa_air_l_cw_kind_fact(g: Val) -> Val {
+// local
+fn xa_air_l_cw_kind_fact(g: Val) -> Val {
     if (g == "fix") {
         "fix"
     } else if al_truthy(&(xa_air_l_gk_int_p(g))) {
@@ -3053,7 +3137,8 @@ pub fn xa_air_l_cw_kind_fact(g: Val) -> Val {
 /// Drop each proven guard of the guard kinds `cg` (a nil slot in the scalar guards `pg`; a struct/tuple/opt guard is
 /// dropped by `xa-air-l-cw-rewrap-body`) and move its AIR kind onto the parameter spec as a fact (none for nullable `O`);
 /// returns `(params . pguards)`.
-pub fn xa_air_l_cw_rewrite_params(ps: Val, cg: Val, pg: Val, proofs: Val, pacc: Val, gacc: Val) -> Val {
+// local
+fn xa_air_l_cw_rewrite_params(ps: Val, cg: Val, pg: Val, proofs: Val, pacc: Val, gacc: Val) -> Val {
     if ps.is_none() {
         cons(reverse(pacc), reverse(gacc))
     } else {
@@ -3066,7 +3151,8 @@ pub fn xa_air_l_cw_rewrite_params(ps: Val, cg: Val, pg: Val, proofs: Val, pacc: 
 }
 
 /// Per-parameter flags: a struct/tuple/opt guard kind proven at every call site (its body-wrapping guard is dropped).
-pub fn xa_air_l_cw_st_drops(cg: Val, proofs: Val, acc: Val) -> Val {
+// local
+fn xa_air_l_cw_st_drops(cg: Val, proofs: Val, acc: Val) -> Val {
     if cg.is_none() {
         reverse(acc)
     } else {
@@ -3086,7 +3172,8 @@ pub fn xa_air_l_cw_st_drops(cg: Val, proofs: Val, acc: Val) -> Val {
 
 /// AIR refinement kind string for the inner type of a dropped `(O . inner)` parameter, or nil for unions
 /// (the `int` union included: no single kind covers both a fixnum and a BigInt).
-pub fn xa_air_l_cw_opt_refine_kind(inner: Val) -> Val {
+// local
+fn xa_air_l_cw_opt_refine_kind(inner: Val) -> Val {
     if (inner == "fix") {
         "fix"
     } else if al_truthy(&(xa_air_l_gk_int_p(inner))) {
@@ -3106,7 +3193,8 @@ pub fn xa_air_l_cw_opt_refine_kind(inner: Val) -> Val {
 
 /// Build extra `kst` entries for CW-dropped plain-vec (`(pn 104 len)`, plus `(pn 'st (nf . tag))` for an exact boxed
 /// struct) and optional (`(pn 'opt kind)`) parameters.
-pub fn xa_air_l_cw_dropped_kst(rnames: Val, cg: Val, proofs: Val, acc: Val) -> Val {
+// local
+fn xa_air_l_cw_dropped_kst(rnames: Val, cg: Val, proofs: Val, acc: Val) -> Val {
     if (rnames.is_none() || cg.is_none()) {
         acc
     } else {
@@ -3137,7 +3225,8 @@ pub fn xa_air_l_cw_rewrap_body(sgi: Val, drops: Val, cmod: Val) -> Val {
 }
 
 /// True when single return guard list `rg` of a one-value definition is satisfied by its body kind `bk`.
-pub fn xa_air_l_cw_ret_proven_p(rg: Val, rc: Val, bk: Val) -> Val {
+// local
+fn xa_air_l_cw_ret_proven_p(rg: Val, rc: Val, bk: Val) -> Val {
     if pairp(rg) {
         if tail(rg).is_none() {
             if (rc == 1) {
@@ -3231,7 +3320,8 @@ pub fn xa_air_l_cw_rewrite_defs(defs: Val, ctx: Val, bks: Val, cmod: Val, tfn: V
 
 /// True when an AST body contains a form the raw-return lowering does not handle (`catch-return`, `return-val`,
 /// `with-arena`, `__xa_setq`, `__xa_while`) anywhere (worklist walk).
-pub fn xa_air_l_rcc_body_bad_p(stk: Val) -> Val {
+// local
+fn xa_air_l_rcc_body_bad_p(stk: Val) -> Val {
     if stk.is_none() {
         None
     } else if (!pairp(head(stk))) {
@@ -3258,7 +3348,8 @@ pub fn xa_air_l_rcc_body_bad_p(stk: Val) -> Val {
 }
 
 /// Push the last body form of each `cond`/`case` clause (clauses with a body only).
-pub fn xa_air_l_rcc_push_clauses(cls: Val, stk: Val) -> Val {
+// local
+fn xa_air_l_rcc_push_clauses(cls: Val, stk: Val) -> Val {
     if (!pairp(cls)) {
         stk
     } else if (pairp(head(cls)) && pairp(tail(head(cls)))) {
@@ -3317,7 +3408,8 @@ pub fn xa_air_l_rcc_tails(stk: Val, fn_sigs: Val, acc: Val) -> Val {
 }
 
 /// Every `lambda` form inside an AST (worklist walk), as a list.
-pub fn xa_air_l_rcc_lambdas(stk: Val, acc: Val) -> Val {
+// local
+fn xa_air_l_rcc_lambdas(stk: Val, acc: Val) -> Val {
     if stk.is_none() {
         acc
     } else if (!pairp(head(stk))) {
@@ -3349,7 +3441,8 @@ pub fn xa_air_l_rcc_tail_map(defs: Val, fn_sigs: Val, skip: Val, acc: Val) -> Va
 }
 
 /// Record each lambda body's tail callees with caller "".
-pub fn xa_air_l_rcc_lam_tails(lams: Val, fn_sigs: Val, acc: Val) -> Val {
+// local
+fn xa_air_l_rcc_lam_tails(lams: Val, fn_sigs: Val, acc: Val) -> Val {
     if lams.is_none() {
         acc
     } else {
@@ -3361,7 +3454,8 @@ pub fn xa_air_l_rcc_lam_tails(lams: Val, fn_sigs: Val, acc: Val) -> Val {
 }
 
 /// Add `caller` to the caller set of every callee in `callees`.
-pub fn xa_air_l_rcc_add_callers(callees: Val, caller: Val, acc: Val) -> Val {
+// local
+fn xa_air_l_rcc_add_callers(callees: Val, caller: Val, acc: Val) -> Val {
     if callees.is_none() {
         acc
     } else {
@@ -3375,7 +3469,8 @@ pub fn xa_air_l_rcc_add_callers(callees: Val, caller: Val, acc: Val) -> Val {
 }
 
 /// True when some caller in `callers` other than `self` is outside the raw-return set `rset`.
-pub fn xa_air_l_rcc_bad_caller_p(callers: Val, self_: Val, rset: Val) -> Val {
+// local
+fn xa_air_l_rcc_bad_caller_p(callers: Val, self_: Val, rset: Val) -> Val {
     if callers.is_none() {
         None
     } else if ((!(head(callers) == self_)) && (!(al_truthy(&(xa_sb_has_p(head(callers), rset)))))) {
@@ -3386,7 +3481,8 @@ pub fn xa_air_l_rcc_bad_caller_p(callers: Val, self_: Val, rset: Val) -> Val {
 }
 
 /// One pass removing raw-return functions tail-called from outside the set; returns `(rset . changed)`.
-pub fn xa_air_l_rcc_ret_pass(names: Val, tmap: Val, rset: Val, changed: Val) -> Val {
+// local
+fn xa_air_l_rcc_ret_pass(names: Val, tmap: Val, rset: Val, changed: Val) -> Val {
     if names.is_none() {
         cons(rset, changed)
     } else {
@@ -3401,7 +3497,8 @@ pub fn xa_air_l_rcc_ret_pass(names: Val, tmap: Val, rset: Val, changed: Val) -> 
 }
 
 /// Greatest fixpoint of the raw-return set (bounded; on exhaustion no function returns raw).
-pub fn xa_air_l_rcc_ret_fix(tmap: Val, rset: Val, iters: Val) -> Val {
+// local
+fn xa_air_l_rcc_ret_fix(tmap: Val, rset: Val, iters: Val) -> Val {
     if (rset.len() == 0) {
         rset
     } else if (iters <= 0) {
@@ -3418,7 +3515,8 @@ pub fn xa_air_l_rcc_ret_fix(tmap: Val, rset: Val, iters: Val) -> Val {
 
 /// Parameter representation list of a live candidate: "f64" where its `f64` guard is proven at every call site and
 /// the body never reassigns the parameter, else "val".
-pub fn xa_air_l_rcc_ptys(cg: Val, proofs: Val, rnames: Val, sq: Val, acc: Val) -> Val {
+// local
+fn xa_air_l_rcc_ptys(cg: Val, proofs: Val, rnames: Val, sq: Val, acc: Val) -> Val {
     if cg.is_none() {
         reverse(acc)
     } else {
@@ -3477,7 +3575,8 @@ pub fn xa_air_l_rcc_cap_ptys(ptys: Val, k: Val, acc: Val) -> Val {
 }
 
 /// Applies xa-air-l-rcc-cap-ptys to every entry of a ptys map, dropping entries left with no raw position.
-pub fn xa_air_l_rcc_cap_map(ks: Val, pm: Val, k: Val, acc: Val) -> Val {
+// local
+fn xa_air_l_rcc_cap_map(ks: Val, pm: Val, k: Val, acc: Val) -> Val {
     if ks.is_none() {
         acc
     } else {
@@ -3489,7 +3588,8 @@ pub fn xa_air_l_rcc_cap_map(ks: Val, pm: Val, k: Val, acc: Val) -> Val {
 /// First pass over the original definitions: parameter representations of live candidates (any parameter count; the
 /// FP register budget is applied afterwards by xa-air-l-rcc-cap-map), and the raw-return seed set (single `f64`
 /// return guard, one result, a body the lowering supports). Returns `(ptys-map . rset)`.
-pub fn xa_air_l_rcc_seed(defs: Val, ctx: Val, pm: Val, rset: Val) -> Val {
+// local
+fn xa_air_l_rcc_seed(defs: Val, ctx: Val, pm: Val, rset: Val) -> Val {
     if defs.is_none() {
         cons(pm, rset)
     } else {
@@ -3540,7 +3640,8 @@ pub fn xa_air_l_rcc_seed(defs: Val, ctx: Val, pm: Val, rset: Val) -> Val {
 }
 
 /// Canonical builtin name of a call head (`__xa_b_` alias prefix stripped), or nil when the head is not a symbol.
-pub fn xa_air_l_rcc_head(e: Val) -> Val {
+// local
+fn xa_air_l_rcc_head(e: Val) -> Val {
     if (pairp(e) && symbolp(head(e))) {
         xa_bi_name(symbol_to_string(head(e)))
     } else {
@@ -3580,7 +3681,8 @@ pub fn xa_air_l_rcc_f64_op_class(hn: Val, fn_sigs: Val) -> Val {
 
 /// True when an expression is statically an f64: a literal, a proven-f64 parameter (`fpar`), an f64 builtin result, or
 /// a call to a function with a single `f64` return guard.
-pub fn xa_air_l_rcc_known_f64_p(e: Val, fpar: Val, fn_sigs: Val) -> Val {
+// local
+fn xa_air_l_rcc_known_f64_p(e: Val, fpar: Val, fn_sigs: Val) -> Val {
     if f64p(e) {
         true
     } else if symbolp(e) {
@@ -3655,7 +3757,8 @@ pub fn xa_air_l_rcc_known_f64_p(e: Val, fpar: Val, fn_sigs: Val) -> Val {
 }
 
 /// Push each form of a body under lexical shadow map `shad`: the last with context `ctx`, the others with 'none.
-pub fn xa_air_l_rcc_push_body(forms: Val, ctx: Val, shad: Val, stk: Val) -> Val {
+// local
+fn xa_air_l_rcc_push_body(forms: Val, ctx: Val, shad: Val, stk: Val) -> Val {
     if (!pairp(forms)) {
         stk
     } else if (!pairp(tail(forms))) {
@@ -3666,7 +3769,8 @@ pub fn xa_air_l_rcc_push_body(forms: Val, ctx: Val, shad: Val, stk: Val) -> Val 
 }
 
 /// Push every element of a (possibly improper) list with context 'none under `shad`.
-pub fn xa_air_l_rcc_push_none(xs: Val, shad: Val, stk: Val) -> Val {
+// local
+fn xa_air_l_rcc_push_none(xs: Val, shad: Val, stk: Val) -> Val {
     if pairp(xs) {
         xa_air_l_rcc_push_none(tail(xs), shad, cons(cons(head(xs), cons(sym("none"), shad)), stk))
     } else {
@@ -3676,7 +3780,8 @@ pub fn xa_air_l_rcc_push_none(xs: Val, shad: Val, stk: Val) -> Val {
 
 /// Push the bodies of `cond` clauses (tests 'none, bodies per `xa-air-l-rcc-push-body`), or of `case` clauses when
 /// `case-p` (keys are data), under `shad`.
-pub fn xa_air_l_rcc_push_clauses_ctx(cls: Val, ctx: Val, case_p: Val, shad: Val, stk: Val) -> Val {
+// local
+fn xa_air_l_rcc_push_clauses_ctx(cls: Val, ctx: Val, case_p: Val, shad: Val, stk: Val) -> Val {
     if (!pairp(cls)) {
         stk
     } else if (!pairp(head(cls))) {
@@ -3690,7 +3795,8 @@ pub fn xa_air_l_rcc_push_clauses_ctx(cls: Val, ctx: Val, case_p: Val, shad: Val,
 
 /// True when every value `stk` can produce is statically an f64: the arms of `if`/`cond` and the last form of a
 /// `let`/`let*`/`progn` are followed (worklist walk), each leaf passing `xa-air-l-rcc-known-f64-p`.
-pub fn xa_air_l_rcc_known_f64_tails_p(stk: Val, fpar: Val, fn_sigs: Val) -> Val {
+// local
+fn xa_air_l_rcc_known_f64_tails_p(stk: Val, fpar: Val, fn_sigs: Val) -> Val {
     if stk.is_none() {
         true
     } else {
@@ -3712,7 +3818,8 @@ pub fn xa_air_l_rcc_known_f64_tails_p(stk: Val, fpar: Val, fn_sigs: Val) -> Val 
 
 /// The last body form of every `cond` clause pushed onto `stk`; a clause without a body or a final clause other than
 /// `t`/`else` makes the `cond` able to yield nil, so it pushes nil (never an f64).
-pub fn xa_air_l_rcc_cond_tails(cls: Val, stk: Val) -> Val {
+// local
+fn xa_air_l_rcc_cond_tails(cls: Val, stk: Val) -> Val {
     if (!pairp(cls)) {
         cons(None, stk)
     } else if (!(pairp(head(cls)) && pairp(tail(head(cls))))) {
@@ -3729,7 +3836,8 @@ pub fn xa_air_l_rcc_cond_tails(cls: Val, stk: Val) -> Val {
 /// Push the operands of a binary/unary f64 builtin under `shad`: an operand H->L lowering consumes unboxed gets context
 /// 'f64 (a binary operand needs every value of the other operand statically f64, else the cold runtime fallback reads
 /// the box), the others 'none.
-pub fn xa_air_l_rcc_push_f64_args(args: Val, cls: Val, fpar: Val, fn_sigs: Val, shad: Val, stk: Val) -> Val {
+// local
+fn xa_air_l_rcc_push_f64_args(args: Val, cls: Val, fpar: Val, fn_sigs: Val, shad: Val, stk: Val) -> Val {
     if ((cls == 2) && pairp(args) && pairp(tail(args)) && tail(tail(args)).is_none()) {
         let a = head(args);
         let b = head(tail(args));
@@ -3771,7 +3879,8 @@ pub fn xa_air_l_rcc_push_f64_args(args: Val, cls: Val, fpar: Val, fn_sigs: Val, 
 
 /// Push the arguments of a raw-convention call under `shad`: one at a raw-`f64` position gets context 'f64 (the caller
 /// unboxes it), the others 'none.
-pub fn xa_air_l_rcc_push_call_args(args: Val, ptys: Val, shad: Val, stk: Val) -> Val {
+// local
+fn xa_air_l_rcc_push_call_args(args: Val, ptys: Val, shad: Val, stk: Val) -> Val {
     if (!pairp(args)) {
         stk
     } else {
@@ -3829,7 +3938,8 @@ fn xa_air_l_rcc_push_let(bs: Val, star: Val, body: Val, tl: Val, p: Val, shad: V
 /// `pm`, an unshadowed packed setter lane, or a tail result of a raw-return function when `rraw`, also through the arms
 /// of an `if`/`cond` and the tail of a `let` in such a position), so H->L lowering never re-boxes `p` and preserves `eq`
 /// object identity. Worklist items are `(expr ctx . shad)`.
-pub fn xa_air_l_rcc_uses_ok_p(stk: Val, p: Val, rraw: Val, fpar: Val, pm: Val, fn_sigs: Val) -> Val {
+// local
+fn xa_air_l_rcc_uses_ok_p(stk: Val, p: Val, rraw: Val, fpar: Val, pm: Val, fn_sigs: Val) -> Val {
     if stk.is_none() {
         true
     } else {
@@ -3900,7 +4010,8 @@ pub fn xa_air_l_rcc_uses_ok_p(stk: Val, p: Val, rraw: Val, fpar: Val, pm: Val, f
 
 /// True for a 3-argument `f64-vec-set` / `f32-vec-set` builtin call, whose lane value H->L lowering stores unboxed
 /// (the packed setter's cold path re-boxes it), so a raw `f64` parameter in that position needs no box.
-pub fn xa_air_l_rcc_fset_p(hn: Val, args: Val, fn_sigs: Val) -> Val {
+// local
+fn xa_air_l_rcc_fset_p(hn: Val, args: Val, fn_sigs: Val) -> Val {
     (
         (
             (hn == "f64-vec-set") ||
@@ -3917,7 +4028,8 @@ pub fn xa_air_l_rcc_fset_p(hn: Val, args: Val, fn_sigs: Val) -> Val {
 }
 
 /// Push the operands of a packed f64/f32 setter under `shad`: the vector and index with context 'none, the lane value 'f64.
-pub fn xa_air_l_rcc_push_set_args(args: Val, shad: Val, stk: Val) -> Val {
+// local
+fn xa_air_l_rcc_push_set_args(args: Val, shad: Val, stk: Val) -> Val {
     cons(
         cons(nth(2, args), cons(sym("f64"), shad)),
         cons(
@@ -3928,7 +4040,8 @@ pub fn xa_air_l_rcc_push_set_args(args: Val, shad: Val, stk: Val) -> Val {
 }
 
 /// Push every element of a list with context `ctx` under `shad` (the branches of an `if`).
-pub fn xa_air_l_rcc_push_none_ctx(xs: Val, ctx: Val, shad: Val, stk: Val) -> Val {
+// local
+fn xa_air_l_rcc_push_none_ctx(xs: Val, ctx: Val, shad: Val, stk: Val) -> Val {
     if pairp(xs) {
         xa_air_l_rcc_push_none_ctx(tail(xs), ctx, shad, cons(cons(head(xs), cons(ctx, shad)), stk))
     } else {
@@ -3937,7 +4050,8 @@ pub fn xa_air_l_rcc_push_none_ctx(xs: Val, ctx: Val, shad: Val, stk: Val) -> Val
 }
 
 /// Proven-f64 parameter names of a function: the source names at the `f64` positions of `ptys`.
-pub fn xa_air_l_rcc_fpar(names: Val, ptys: Val, acc: Val) -> Val {
+// local
+fn xa_air_l_rcc_fpar(names: Val, ptys: Val, acc: Val) -> Val {
     if (names.is_none() || ptys.is_none()) {
         acc
     } else {
@@ -3950,7 +4064,8 @@ pub fn xa_air_l_rcc_fpar(names: Val, ptys: Val, acc: Val) -> Val {
 }
 
 /// Re-check each raw position of one function's representation list under parameter shadow map `shad0`; returns the new list.
-pub fn xa_air_l_rcc_recheck(names: Val, ptys: Val, body: Val, rraw: Val, fpar: Val, pm: Val, fn_sigs: Val, shad0: Val, acc: Val) -> Val {
+// local
+fn xa_air_l_rcc_recheck(names: Val, ptys: Val, body: Val, rraw: Val, fpar: Val, pm: Val, fn_sigs: Val, shad0: Val, acc: Val) -> Val {
     if ptys.is_none() {
         reverse(acc)
     } else {
@@ -3964,7 +4079,8 @@ pub fn xa_air_l_rcc_recheck(names: Val, ptys: Val, body: Val, rraw: Val, fpar: V
 }
 
 /// One pass of the raw-parameter profitability fixpoint over `defs`; returns `(pm . changed)`.
-pub fn xa_air_l_rcc_param_pass(defs: Val, pm0: Val, pm: Val, rset: Val, fpars: Val, fn_sigs: Val, changed: Val) -> Val {
+// local
+fn xa_air_l_rcc_param_pass(defs: Val, pm0: Val, pm: Val, rset: Val, fpars: Val, fn_sigs: Val, changed: Val) -> Val {
     if defs.is_none() {
         cons(pm, changed)
     } else {
@@ -3982,7 +4098,8 @@ pub fn xa_air_l_rcc_param_pass(defs: Val, pm0: Val, pm: Val, rset: Val, fpars: V
 }
 
 /// Greatest fixpoint of raw parameter positions (bounded; on exhaustion no parameter is raw).
-pub fn xa_air_l_rcc_param_fix(defs: Val, pm: Val, rset: Val, fpars: Val, fn_sigs: Val, iters: Val) -> Val {
+// local
+fn xa_air_l_rcc_param_fix(defs: Val, pm: Val, rset: Val, fpars: Val, fn_sigs: Val, iters: Val) -> Val {
     if (pm.len() == 0) {
         pm
     } else if (iters <= 0) {
@@ -3999,7 +4116,8 @@ pub fn xa_air_l_rcc_param_fix(defs: Val, pm: Val, rset: Val, fpars: Val, fn_sigs
 
 /// Statically-f64 name sets of every function in `pm`: its proven-f64 parameters plus the let-bound names
 /// xa-air-l-rcc-let-fpar finds through select chains up to 32 locals deep (a 4-way heap sift-down tournament is 6 deep).
-pub fn xa_air_l_rcc_fpars(defs: Val, pm: Val, fn_sigs: Val, acc: Val) -> Val {
+// local
+fn xa_air_l_rcc_fpars(defs: Val, pm: Val, fn_sigs: Val, acc: Val) -> Val {
     if defs.is_none() {
         acc
     } else {
@@ -4022,7 +4140,8 @@ pub fn xa_air_l_rcc_fpars(defs: Val, pm: Val, fn_sigs: Val, acc: Val) -> Val {
 /// name already in the set, or an `if` / `cond` / `let` all of whose tails are), so a binary f64 operand paired with
 /// such a local counts as an unboxed use. A bounded fixpoint follows chains of such locals one link per pass, stopping at
 /// a pass that adds nothing; a name bound anywhere to something else stays out. Only profitability depends on it.
-pub fn xa_air_l_rcc_let_fpar(body: Val, fpar: Val, fn_sigs: Val, iters: i64) -> Val {
+// local
+fn xa_air_l_rcc_let_fpar(body: Val, fpar: Val, fn_sigs: Val, iters: i64) -> Val {
     let r = xa_air_l_rcc_let_scan(vec![body], fpar, fn_sigs, HashMap::new(), HashMap::new());
     let nf = xa_air_l_rcc_let_merge(map_keys(head(r)), tail(r), fpar);
     if ((iters <= 0) || (nf.len() == fpar.len())) {
@@ -4033,7 +4152,8 @@ pub fn xa_air_l_rcc_let_fpar(body: Val, fpar: Val, fn_sigs: Val, iters: i64) -> 
 }
 
 /// Adds the names of `ks` absent from `bad` to `fpar`.
-pub fn xa_air_l_rcc_let_merge(ks: Val, bad: Val, fpar: Val) -> Val {
+// local
+fn xa_air_l_rcc_let_merge(ks: Val, bad: Val, fpar: Val) -> Val {
     if ks.is_none() {
         fpar
     } else if al_truthy(&(xa_sb_has_p(head(ks), bad))) {
@@ -4045,7 +4165,8 @@ pub fn xa_air_l_rcc_let_merge(ks: Val, bad: Val, fpar: Val) -> Val {
 
 /// Worklist walk over expressions `stk` classifying every `let` / `let*` binding name as statically f64 (`good`) or
 /// not (`bad`); returns `(good . bad)`.
-pub fn xa_air_l_rcc_let_scan(stk: Val, fpar: Val, fn_sigs: Val, good: Val, bad: Val) -> Val {
+// local
+fn xa_air_l_rcc_let_scan(stk: Val, fpar: Val, fn_sigs: Val, good: Val, bad: Val) -> Val {
     if stk.is_none() {
         cons(good, bad)
     } else {
@@ -4068,7 +4189,8 @@ pub fn xa_air_l_rcc_let_scan(stk: Val, fpar: Val, fn_sigs: Val, good: Val, bad: 
 
 /// Classifies the bindings `bs` of one `let` (see xa-air-l-rcc-let-scan), pushing their inits and the body forms `body`
 /// onto `stk`; returns `(good bad stk)`.
-pub fn xa_air_l_rcc_let_binds(bs: Val, fpar: Val, fn_sigs: Val, good: Val, bad: Val, body: Val, stk: Val) -> Val {
+// local
+fn xa_air_l_rcc_let_binds(bs: Val, fpar: Val, fn_sigs: Val, good: Val, bad: Val, body: Val, stk: Val) -> Val {
     if (!pairp(bs)) {
         vec![good, bad, xa_air_l_rcc_push_all(body, stk)]
     } else {
@@ -4127,7 +4249,8 @@ pub fn xa_air_l_rcc_apply(defs: Val, ctx: Val, fcap: Val, fn_sigs: Val) -> Val {
 }
 
 /// Names of `xs` plus the keys of `m` not already in `xs`.
-pub fn xa_air_l_rcc_union(xs: Val, m: Val) -> Val {
+// local
+fn xa_air_l_rcc_union(xs: Val, m: Val) -> Val {
     xa_air_l_rcc_union_loop(map_keys(m), xa_air_l_rcc_name_set(xs, HashMap::new()), xs)
 }
 
@@ -4141,7 +4264,8 @@ pub fn xa_air_l_rcc_name_set(xs: Val, acc: Val) -> Val {
 }
 
 /// Append the names not in `seen`.
-pub fn xa_air_l_rcc_union_loop(ks: Val, seen: Val, acc: Val) -> Val {
+// local
+fn xa_air_l_rcc_union_loop(ks: Val, seen: Val, acc: Val) -> Val {
     if ks.is_none() {
         acc
     } else if al_truthy(&(xa_sb_has_p(head(ks), seen))) {
@@ -4162,7 +4286,8 @@ pub fn xa_air_l_rcc_of(nm: Val, fn_sigs: Val) -> Val {
 }
 
 /// True when at least one non-entry definition carries a single-value return guard eligible for return-guard elision.
-pub fn xa_air_l_cw_any_retguard_p(defs: Val, tfn: Val) -> Val {
+// local
+fn xa_air_l_cw_any_retguard_p(defs: Val, tfn: Val) -> Val {
     if defs.is_none() {
         None
     } else if al_truthy(&({
@@ -4232,7 +4357,8 @@ pub fn xa_air_l_cw_apply(sd: Val, cmod: Val, tfn: Val) -> Val {
 
 /// True for a single return guard descriptor the inline accessor can test without trapping: none, or one descriptor
 /// `xa-air-l-sacc-gk-ok-p` accepts.
-pub fn xa_air_l_sacc_rg_ok_p(rgs: Val) -> Val {
+// local
+fn xa_air_l_sacc_rg_ok_p(rgs: Val) -> Val {
     if rgs.is_none() {
         true
     } else if (!pairp(rgs)) {
@@ -4248,7 +4374,8 @@ pub fn xa_air_l_sacc_rg_ok_p(rgs: Val) -> Val {
 /// (`xa-air-l-emit-one-retguard-nonopt`) both lower to the accessor's own return check: an `h.is`-testable kind, `int`
 /// or `num`, a boxed or raw struct, an ADT, a `pvec`, a tuple, a typed length-indexed vector, a singleton symbol, or a
 /// nullable or union of such descriptors. An untestable kind name stays excluded (the two forms would disagree).
-pub fn xa_air_l_sacc_gk_ok_p(gk: Val) -> Val {
+// local
+fn xa_air_l_sacc_gk_ok_p(gk: Val) -> Val {
     if stringp(gk) {
         al_or(xa_air_l_gk_int_p(gk), || xa_air_l_kind_testable_p(xa_air_l_gk_expand(gk)))
     } else if (!pairp(gk)) {
@@ -4287,7 +4414,8 @@ pub fn xa_air_l_sacc_gk_ok_p(gk: Val) -> Val {
 }
 
 /// True when every member of a union guard's (proper) member list passes `xa-air-l-sacc-gk-ok-p`.
-pub fn xa_air_l_sacc_gks_ok_p(ms: Val) -> Val {
+// local
+fn xa_air_l_sacc_gks_ok_p(ms: Val) -> Val {
     if ms.is_none() {
         true
     } else if (!pairp(ms)) {
@@ -4301,7 +4429,8 @@ pub fn xa_air_l_sacc_gks_ok_p(ms: Val) -> Val {
 
 /// Field slot `k` when the single-form body `body` of a one-parameter definition is `(vec-ref p k)` on its parameter
 /// `p` (the builtin, unshadowed by a definition or the parameter of that name) with a fixnum literal `k`, else nil.
-pub fn xa_air_l_sacc_body_slot(params: Val, body: Val, fn_sigs: Val) -> Val {
+// local
+fn xa_air_l_sacc_body_slot(params: Val, body: Val, fn_sigs: Val) -> Val {
     if ((!pairp(params)) || (!tail(params).is_none()) || (!pairp(body)) || (!tail(body).is_none())) {
         None
     } else {
@@ -4368,7 +4497,8 @@ pub fn xa_air_l_sacc_entry(d: Val, fn_sigs: Val, cmod: Val) -> Val {
 }
 
 /// Mark the signature of every inlinable boxed struct field accessor among `defs` with its descriptor.
-pub fn xa_air_l_sacc_sigs(defs: Val, fn_sigs: Val, cmod: Val) -> Val {
+// local
+fn xa_air_l_sacc_sigs(defs: Val, fn_sigs: Val, cmod: Val) -> Val {
     if defs.is_none() {
         fn_sigs
     } else {
@@ -4398,7 +4528,8 @@ pub fn xa_air_l_sacc_sigs(defs: Val, fn_sigs: Val, cmod: Val) -> Val {
 
 /// Add -O2 accessor descriptors to the `(fn-sigs defs)` scan result; unchanged without -O2 or types, and in
 /// instrumented builds (`--trace`, `--profile`, `--check-contracts`), which keep every call as written.
-pub fn xa_air_l_sacc_apply(sd: Val, cmod: Val) -> Val {
+// local
+fn xa_air_l_sacc_apply(sd: Val, cmod: Val) -> Val {
     if ((!al_truthy(&(xa_cmod_o2_p(cmod)))) ||
         xa_cmod_typtbl(cmod).is_none() ||
         (!xa_cmod_trace_fn(cmod).is_none()) ||
@@ -4426,7 +4557,8 @@ pub fn xa_air_l_bce_apply(sd: Val, cmod: Val) -> Val {
 }
 
 /// Rebuild every definition record that has a `bcetbl` entry.
-pub fn xa_air_l_bce_defs(defs: Val, bt: Val, acc: Val) -> Val {
+// local
+fn xa_air_l_bce_defs(defs: Val, bt: Val, acc: Val) -> Val {
     if defs.is_none() {
         reverse(acc)
     } else {
@@ -4437,7 +4569,8 @@ pub fn xa_air_l_bce_defs(defs: Val, bt: Val, acc: Val) -> Val {
 }
 
 /// One definition record with its parameter specs (slot 1) extended by entry `(ge0s lelens eqls lenks)`.
-pub fn xa_air_l_bce_def(d: Val, ent: Val) -> Val {
+// local
+fn xa_air_l_bce_def(d: Val, ent: Val) -> Val {
     let groups = xa_air_l_bce_classes(nth(2, ent), None);
     cons(
         nth(0, d),
@@ -4446,7 +4579,8 @@ pub fn xa_air_l_bce_def(d: Val, ent: Val) -> Val {
 }
 
 /// Group the parameter names linked by equal-length pairs `prs` into disjoint, transitively closed classes.
-pub fn xa_air_l_bce_classes(prs: Val, groups: Val) -> Val {
+// local
+fn xa_air_l_bce_classes(prs: Val, groups: Val) -> Val {
     if prs.is_none() {
         groups
     } else {
@@ -4455,7 +4589,8 @@ pub fn xa_air_l_bce_classes(prs: Val, groups: Val) -> Val {
 }
 
 /// Merge the classes of names `a` and `b`.
-pub fn xa_air_l_bce_link(a: Val, b: Val, groups: Val) -> Val {
+// local
+fn xa_air_l_bce_link(a: Val, b: Val, groups: Val) -> Val {
     let ga = xa_air_l_bce_group_of(a, groups);
     let gb = xa_air_l_bce_group_of(b, groups);
     if ((!ga.is_none()) && (ga == gb)) {
@@ -4472,7 +4607,8 @@ pub fn xa_air_l_bce_link(a: Val, b: Val, groups: Val) -> Val {
 }
 
 /// The class containing `nm`, else nil.
-pub fn xa_air_l_bce_group_of(nm: Val, groups: Val) -> Val {
+// local
+fn xa_air_l_bce_group_of(nm: Val, groups: Val) -> Val {
     if groups.is_none() {
         None
     } else if al_truthy(&(xa_air_h2l_bce_mem_p(nm, head(groups)))) {
@@ -4483,7 +4619,8 @@ pub fn xa_air_l_bce_group_of(nm: Val, groups: Val) -> Val {
 }
 
 /// `groups` without classes `ga` and `gb`.
-pub fn xa_air_l_bce_drop_groups(groups: Val, ga: Val, gb: Val, acc: Val) -> Val {
+// local
+fn xa_air_l_bce_drop_groups(groups: Val, ga: Val, gb: Val, acc: Val) -> Val {
     if groups.is_none() {
         reverse(acc)
     } else if ((head(groups) == ga) || (head(groups) == gb)) {
@@ -4494,7 +4631,8 @@ pub fn xa_air_l_bce_drop_groups(groups: Val, ga: Val, gb: Val, acc: Val) -> Val 
 }
 
 /// Index of the class containing `nm` in `groups`, else nil.
-pub fn xa_air_l_bce_group_idx(nm: Val, groups: Val, i: Val) -> Val {
+// local
+fn xa_air_l_bce_group_idx(nm: Val, groups: Val, i: Val) -> Val {
     if groups.is_none() {
         None
     } else if al_truthy(&(xa_air_h2l_bce_mem_p(nm, head(groups)))) {
@@ -4516,7 +4654,8 @@ pub fn xa_air_l_bce_assoc(nm: Val, al: Val) -> Val {
 }
 
 /// Parameter specs `(name type facts)` with the facts of each name added.
-pub fn xa_air_l_bce_params(ps: Val, ge0s: Val, lenks: Val, groups: Val, acc: Val) -> Val {
+// local
+fn xa_air_l_bce_params(ps: Val, ge0s: Val, lenks: Val, groups: Val, acc: Val) -> Val {
     if ps.is_none() {
         reverse(acc)
     } else {
@@ -4580,7 +4719,8 @@ pub fn xa_air_l_scan_cmod(cmod0: Val, top_fn: Val, ext_sigs: Val) -> Val {
 
 /// Marks every definition of an `-O2` module for the AIR-L loop pass (field 14: `'acr-preempt` under preemptive ACR,
 /// else `t`, wasm32 included via SIMD128); lowering turns it into function attributes.
-pub fn xa_air_l_loop_opt_apply(sd: Val, cmod: Val) -> Val {
+// local
+fn xa_air_l_loop_opt_apply(sd: Val, cmod: Val) -> Val {
     let lo0 = if al_truthy(&(xa_cmod_o2_p(cmod))) {
         (if al_truthy(&(xa_cmod_acr_preempt_p(cmod))) { sym("acr-preempt") } else { true })
     } else {
@@ -4606,7 +4746,8 @@ pub fn xa_air_l_loop_opt_apply(sd: Val, cmod: Val) -> Val {
 }
 
 /// Tail-recursive definition loop of xa-air-l-loop-opt-apply.
-pub fn xa_air_l_loop_opt_defs(defs: Val, tag: Val, acc: Val) -> Val {
+// local
+fn xa_air_l_loop_opt_defs(defs: Val, tag: Val, acc: Val) -> Val {
     if defs.is_none() {
         reverse(acc)
     } else {
@@ -4674,7 +4815,8 @@ pub fn xa_air_l_lower_mod_cmod_opts(cmod: Val, top_fn: Val, opts: Val) -> Val {
 }
 
 /// Public API: lower module forms to AIR-H with a custom entry function name and pure-closure verification flag.
-pub fn xa_air_lower_mod_forms_opts(mod_name: Val, forms: Val, top_fn_name: Val, pure_clo_verified: Val) -> Val {
+// local
+fn xa_air_lower_mod_forms_opts(mod_name: Val, forms: Val, top_fn_name: Val, pure_clo_verified: Val) -> Val {
     xa_air_lower_mod_forms_ext(mod_name, forms, top_fn_name, pure_clo_verified, None)
 }
 
@@ -4684,7 +4826,8 @@ pub fn xa_air_lower_mod_forms(mod_name: Val, forms: Val, top_fn_name: Val) -> Va
 }
 
 /// Public API: lower module forms to AIR-H using the default `xa_main` entry function name.
-pub fn xa_air_lower_forms(mod_name: Val, forms: Val) -> Val {
+// local
+fn xa_air_lower_forms(mod_name: Val, forms: Val) -> Val {
     xa_air_lower_mod_forms(mod_name, forms, "xa_main")
 }
 

@@ -53,6 +53,7 @@ def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum
 
 # Emit the stdlib runtime-bridge hook trampolines (`xfn___xa_*` -> `xfn:xa-std-*`) for an x86-64 AIR XAO unit
 # when forced (the `std_` module) or when the unit itself defines `xa-std-parse-lisp`.
+# local
 def xa_xao_opt_hooks_air_x64(local_set, force_2):
     if (not (al_truthy(force_2) or (not (xa_sb_get("xa-std-parse-lisp", local_set) is None)))):
         return None
@@ -74,6 +75,7 @@ def xa_xao_opt_hooks_air_x64(local_set, force_2):
         )
 
 # Read `-O2` or `--O2` after the compiler's `--` delimiter (nil in Stage-0 where sys-argv is unavailable).
+# local
 def xa_cli_o2_loop(av):
     if (av is None):
         return None
@@ -92,6 +94,7 @@ def xa_cli_o2_p():
         return None
 
 # Scan post-`--` driver flags for `--acr` (preemptive) or `--acr-coop` (cooperative), returning `'acr`, `'acr-coop`, or `nil`.
+# local
 def xa_cli_acr_loop(av, mode):
     if (av is None):
         return mode
@@ -103,6 +106,7 @@ def xa_cli_acr_loop(av, mode):
         return xa_cli_acr_loop(tail(av), mode)
 
 # Read the opt-in ACR mode (`'acr`, `'acr-coop`, or `nil`) after `--` (nil in Stage-0 where sys-argv is unavailable).
+# local
 # !caps: (!io !try)
 def xa_cli_acr_mode():
     r = xa_try((lambda : sys_argv()))
@@ -112,6 +116,7 @@ def xa_cli_acr_mode():
         return None
 
 # Build `n` synthetic `val` parameter specs `((p0 val) ...)` and populate `valtbl`/`valord` for an external AIR stub.
+# local
 def xa_xao_acr_stub_params(i, n, ps, vt, vo):
     if (i >= n):
         return [reverse(ps), vt, reverse(vo)]
@@ -120,6 +125,7 @@ def xa_xao_acr_stub_params(i, n, ps, vt, vo):
         return xa_xao_acr_stub_params(al_wrap((i + 1)), n, cons([pnm, "val"], ps), map_put(vt, pnm, ["val", "param"]), cons(pnm, vo))
 
 # Build `n` `"val"` return type names and matching `(imm-nil)` return operands for an external AIR stub.
+# local
 def xa_xao_acr_stub_rets(n, tys, ops):
     if (n <= 0):
         return cons(tys, ops)
@@ -128,6 +134,7 @@ def xa_xao_acr_stub_rets(n, tys, ops):
 
 # Construct one synthetic 1-block `air-fn` stub matching an `ext-sigs` entry `(arity retcnt capmask)` so
 # `xa-acr-audit-and-rewrite-mod` can verify sibling calls/closures and validate cross-unit ACR hook stubs.
+# local
 def xa_xao_acr_stub_fn(nm, sig):
     ar = nth(0, sig)
     rc = nth(1, sig)
@@ -151,6 +158,7 @@ def xa_xao_acr_stub_fn(nm, sig):
     )
 
 # Convert every entry of `ext-sigs` into a temporary trailing stub `air-fn` for ACR auditing/verification.
+# local
 def xa_xao_acr_ext_stubs(ks, ext_sigs, acc):
     if (ks is None):
         return reverse(acc)
@@ -168,6 +176,7 @@ def xa_xao_take_n(xs, n, acc):
 # Run ACR auditing, actor/hook rewriting, FFI pointer rematerialization, and preemption-poll insertion on an XAO AIR-L
 # module, using temporary stubs for `ext-sigs` during `xa-acr-audit-and-rewrite-mod` and restoring conservative external
 # call effects afterwards.
+# local
 def xa_xao_acr_rewrite_lmod(lmod, cmod0b, ext_sigs, preempt_p):
     if al_truthy(xa_air_rt_mod_uses_jit_p(lmod)):
         raise RuntimeError("acr-compile: JIT-host compilation is not supported by the ACR runtime")
@@ -196,6 +205,7 @@ def xa_xao_acr_rewrite_lmod(lmod, cmod0b, ext_sigs, preempt_p):
             return xa_air_mk_mod(xa_air_mod_name(lmod1), xa_air_mod_data(lmod1), fixed, xa_air_mod_attrs(lmod1))
 
 # Conservative stack-frame byte bound for one normalized x86-64 function IR list (matching `xa-acr-c-frame-bytes`).
+# local
 def xa_xao_acr_frame_bytes(ir_list, acc):
     if (ir_list is None):
         return acc
@@ -216,6 +226,7 @@ def xa_xao_acr_frame_bytes(ir_list, acc):
         return xa_xao_acr_frame_bytes(tail(ir_list), (acc + add))
 
 # Prefix `.Lacr_p_` / `.Lacr_pr_` inline poll labels with `objid` so they stay unit-local and never collide on COMDAT.
+# local
 def xa_xao_acr_loc_lbl(s, objid):
     if (not stringp(s)):
         return s
@@ -227,6 +238,7 @@ def xa_xao_acr_loc_lbl(s, objid):
         return s
 
 # Rewrite `.Lacr_p_*` / `.Lacr_pr_*` labels inside one compiled x86-64 function IR list to unit-local `objid`-prefixed names.
+# local
 def xa_xao_acr_loc_ir(xs, objid, acc):
     if (xs is None):
         return reverse(acc)
@@ -238,6 +250,7 @@ def xa_xao_acr_loc_ir(xs, objid, acc):
 
 # Peephole, optionally inline ACR preemption polls + verify post-RA CFG + localize poll labels, and track max frame bytes.
 # Returns `(cons flat-rev-acc max-frame)`.
+# local
 def xa_air_xao_x64_flatten_irs_acr(irs, fns, mod, objid, preempt_p, jtbl_map, acc, mf):
     if (irs is None):
         return cons(acc, mf)
@@ -263,6 +276,7 @@ def xa_air_xao_x64_flatten_irs_acr(irs, fns, mod, objid, preempt_p, jtbl_map, ac
         return xa_air_xao_x64_flatten_irs_acr(tail(irs), (tail(fns) if pairp(fns) else None), mod, objid, preempt_p, jtbl_map, xa_rev_prepend(opt, acc), mf2)
 
 # Emit a startup `acr_max_frame = max(acr_max_frame, unit-mf)` guard when an ACR unit claims more than 4096 bytes.
+# local
 def xa_xao_acr_bump_mf_ir(objid, unit_mf, buf):
     if (unit_mf <= 4096):
         return buf
@@ -279,6 +293,7 @@ def xa_xao_acr_bump_mf_ir(objid, unit_mf, buf):
         )
 
 # Peephole each per-function x86-64 IR list and prepend it (reversed) onto one flat XAO text accumulator.
+# local
 def xa_air_xao_x64_flatten_irs(irs, mod, acc):
     if (irs is None):
         return acc
@@ -288,6 +303,7 @@ def xa_air_xao_x64_flatten_irs(irs, mod, acc):
 
 # Emit pre-interned `(weight qid . datum)` quotes in order as straight-line `xq_*` slot stores onto a reverse IR
 # accumulator, using M4b's buffer-based quote emitter for AIR XAO7 init.
+# local
 def xa_air_xao_x64_quotes_buf(wquos, qenv, acc):
     if (wquos is None):
         return acc
@@ -299,6 +315,7 @@ def xa_air_xao_x64_quotes_buf(wquos, qenv, acc):
 
 # Build an XAO unit's `initlbl` routine (symbol/bignum interning, optional ACR `acr_max_frame` bump, and quoted data)
 # and, when top-level forms exist, a separate `xa_top_<objpfx>` routine calling the synthetic top-level function.
+# local
 def xa_air_xao_x64_init_ir_acr(initlbl, allowskip, cmod, top_fn, fn_lbl_map, acr_mf):
     qmod0 = xa_cmod_upd(cmod, _code, None, _cold, None)
     pi = xa_init_preintern_quotes(reverse(xa_cmod_xcmquos(qmod0)), 0, 0, 0, None, qmod0)
@@ -329,11 +346,13 @@ def xa_air_xao_x64_init_ir_acr(initlbl, allowskip, cmod, top_fn, fn_lbl_map, acr
     return cons(smod3, opt)
 
 # Standard non-ACR wrapper for `xa-air-xao-x64-init-ir-acr`.
+# local
 def xa_air_xao_x64_init_ir_as(initlbl, allowskip, cmod, top_fn, fn_lbl_map):
     return xa_air_xao_x64_init_ir_acr(initlbl, allowskip, cmod, top_fn, fn_lbl_map, 0)
 
 # Parallel XAO codegen worker: compile one slice of AIR-L functions to x86-64 IR lists on a code-reset copy of
 # the pre-interned module with a disjoint label-id base; returns the `xa-be-x64-compile-mod-loop-opts` result.
+# local
 def xa_air_xao_x64_par_chunk(task):
     base_id = nth(0, task)
     chunk_funcs = nth(1, task)
@@ -365,6 +384,7 @@ def xa_air_xao_x64_par_chunk(task):
 
 # Merge parallel XAO worker results in chunk order: concatenate IR lists and fold each worker's new
 # symbol/string/bignum/quote/data interns back into the master module; propagates the first worker error.
+# local
 def xa_air_xao_x64_par_merge(res_vec, idx, nchunks, cmod, new_id, irs_rev, syms, symord, strs, strord, bigs, bigord, quos, data):
     if (idx >= nchunks):
         return xa_air_ok(
@@ -411,6 +431,7 @@ def xa_air_xao_x64_par_merge(res_vec, idx, nchunks, cmod, new_id, irs_rev, syms,
             return xa_air_xao_x64_par_merge(res_vec, al_wrap((idx + 1)), nchunks, cmod, new_id, xa_rev_prepend(cirs, irs_rev), xa_par_merge_intern_map(csymord, syms), xa_append_fast(csymord, symord), xa_par_merge_intern_map(cstrord, strs), xa_append_fast(cstrord, strord), xa_par_merge_intern_map(cbigord, bigs), xa_append_fast(cbigord, bigord), xa_append_fast(xa_cmod_xcmquos(cm), quos), xa_append_fast(xa_cmod_xcmdata(cm), data))
 
 # Compile XAO functions sequentially for checked builds or below 32 functions, otherwise use pre-interned workers.
+# local
 def xa_air_xao_x64_compile_par(funcs, mod_data, fn_lbl_map, data_map, cmod, check_p):
     nfuncs = xa_list_len(funcs)
     if (al_truthy(check_p) or (nfuncs < 32)):
@@ -580,17 +601,20 @@ def xa_compile_xao_air_x64_core_fmt(forms0, objid, extalist, forcehooks, ifitems
     )
 
 # Compile one x86-64 AIR module into text-format `XAO1`.
+# local
 # !caps: (!jit !io !try)
 def xa_compile_xao_air_x64_core(forms0, objid, extalist, forcehooks, ifitems):
     return xa_compile_xao_air_x64_core_fmt(forms0, objid, extalist, forcehooks, ifitems, None, None)
 
 # Compile one x86-64 AIR module into binary `XAO7`.
+# local
 # !caps: (!jit !io !try)
 def xa_compile_xao7_air_x64_core(forms0, objid, extalist, forcehooks, ifitems):
     return xa_compile_xao_air_x64_core_fmt(forms0, objid, extalist, forcehooks, ifitems, True, None)
 
 # Compile the full (unshaken) portable runtime with the M4b trampolines, JIT compat bridges, and JIT symtab into
 # a linkable x86-64 `_runtime` `XAO1`/`XAO7` object (plus an `xa_init__rt_` routine if it interns literals).
+# local
 def xa_compile_rt_xao_air_x64_fmt(xao7_p):
     rt_pr = xa_air_rt_full_mod_and_lbl_map("x86-64")
     rt_mod = head(rt_pr)
@@ -675,6 +699,7 @@ def xa_compile_rt_xao7_air_x64():
     return xa_compile_rt_xao_air_x64_fmt(True)
 
 # Build the bundled Linux x86-64 ACR optional runtime manifest (core scheduler, dirty I/O, epoll/uring reactor, par).
+# local
 def xa_xao_acr_rt_manifest():
     all_forms = xa_append_fast(
         xa_acr_rt_forms(),
@@ -729,6 +754,7 @@ def xa_xao_acr_rt_manifest():
     )
 
 # Route `rt_gc_entry`'s call from stock `rt_gc_run` to ACR's pooled `rt_acr_gc_run` (fails closed if missing).
+# local
 def xa_xao_acr_gc_gate(ir, seen, acc):
     if (ir is None):
         if al_truthy(seen):
@@ -741,6 +767,7 @@ def xa_xao_acr_gc_gate(ir, seen, acc):
         return xa_xao_acr_gc_gate(tail(ir), seen, cons(head(ir), acc))
 
 # Patch the quad after `(label "acr_max_frame")` in normalized ACR `.data` to `mf` (fails closed if absent).
+# local
 def xa_xao_acr_patch_max_frame(xs, mf, acc):
     if (xs is None):
         raise RuntimeError("acr-xao: acr_max_frame missing from ACR runtime .data")
@@ -755,6 +782,7 @@ def xa_xao_acr_patch_max_frame(xs, mf, acc):
         return xa_xao_acr_patch_max_frame(tail(xs), mf, cons(head(xs), acc))
 
 # Validate, lower, and verify the unshaken optional ACR runtime routines for `_runtime_acr` XAO compilation.
+# local
 def xa_xao_acr_lower_rt():
     man = xa_xao_acr_rt_manifest()
     manifest = xa_acr_prepare_manifest(man)
@@ -784,6 +812,7 @@ def xa_xao_acr_lower_rt():
 
 # Compile the full portable runtime plus the full ACR green-actor runtime (scheduler, dirty I/O, reactor, par,
 # handwritten switch/poll ASM, `rt_acr_gc_run` gate, and ACR `.data`) into a linkable x86-64 `_runtime` `XAO1`/`XAO7`.
+# local
 def xa_compile_rt_acr_xao_air_x64_fmt(xao7_p):
     rt_pr = xa_air_rt_full_mod_and_lbl_map("x86-64")
     rt_mod = head(rt_pr)
@@ -905,6 +934,7 @@ def xa_compile_xao7_air_x64(forms, objid, extforms):
 
 # Extract the bare type-parameter symbol of a generic header entry: the entry itself for a plain parameter or an
 # `!e` effect variable, and `a` for a constrained pair `(a Ord ...)` whose tail names the traits it implements.
+# local
 def xa_trm_hdr_tp(p):
     if (pairp(p) and symbolp(head(p)) and (not (head(p) is None))):
         return head(p)
@@ -912,6 +942,7 @@ def xa_trm_hdr_tp(p):
         return p
 
 # Drop the trait constraints from a generic header tail, keeping the bare type and effect parameters in order.
+# local
 def xa_trm_hdr_bare_tail(ps, acc):
     if ((pairp(ps) is None) or al_truthy(xa_trmp_kw_p(head(ps)))):
         return reverse(acc)
@@ -934,6 +965,7 @@ def xa_trm_def_head_p(hn):
     )
 
 # Test whether a top-level form is a `(trait ...)` declaration.
+# local
 def xa_trm_trait_form_p(f):
     return (pairp(f) and (symbolp(head(f)) and al_equal(string_downcase(str(head(f))), "trait")))
 
@@ -999,6 +1031,7 @@ def xa_trm_trait_super_names(ms, acc):
 # through its definition header, never through the `def` keyword itself. A trait body may not use the private
 # `def-` or `defun-local` heads (`xa-tr-trait-def-head-p`), so such an entry is not read as a default method
 # here either: the trait validator rejects the whole declaration.
+# local
 def xa_trm_trait_member_name(m):
     if (pairp(m) is None):
         return None
@@ -1055,6 +1088,7 @@ def xa_trm_impl_head(f):
 # Rewrite one impl method into a top-level definition of its lowered name, keeping the original definition head
 # (so a `def-` method stays module-private), the generic header tail, parameter list, return type, effects and
 # body; a malformed method yields nil so the unit's own compile diagnoses it.
+# local
 def xa_trm_lower_method(m, trait, type_):
     if (pairp(m) and
         symbolp(head(m)) and
@@ -1074,6 +1108,7 @@ def xa_trm_lower_method(m, trait, type_):
         return None
 
 # Lower every method of one `(impl ...)` block.
+# local
 def xa_trm_lower_impl_methods(ms, trait, type_, acc):
     if (pairp(ms) is None):
         return reverse(acc)
@@ -1101,11 +1136,13 @@ def xa_trm_lower_impls(forms, acc):
 
 # Collect the method names a `(trait ...)` declaration introduces, so they become interface triggers. Wave-T11
 # `:super <spec>` entries contribute no method, and a default `(def lt ...)` method contributes `lt`.
+# local
 def xa_trm_trait_method_names(ms, acc):
     mems = xa_trm_trait_members(ms, None)
     return xa_trm_trait_method_names_loop(mems, acc)
 
 # Fold the method names of already `:super`-filtered trait body entries onto `acc`.
+# local
 def xa_trm_trait_method_names_loop(ms, acc):
     if (pairp(ms) is None):
         return acc
@@ -1157,6 +1194,7 @@ def xa_trm_keep_impls(mod):
             return xa_cmod_with_v(mod, map_put(tail(tail(tail(mod))), 16, xa_append_fast(exps, impls)))
 
 # Check whether a form's head symbol (case-insensitively) matches one of the names in `names`.
+# local
 def xa_xif_head_in_p(f, names):
     if (pairp(f) and symbolp(head(f))):
         hn = string_downcase(str(head(f)))
@@ -1195,6 +1233,7 @@ def xa_xif_param_count(ps, n):
         return xa_xif_param_count(tail(ps), (n + 1))
 
 # Test syntactically whether any parameter in `ps` carries a type annotation `(param type ...)`.
+# local
 def xa_xif_params_typed_p(ps):
     if (pairp(ps) is None):
         return None
@@ -1348,6 +1387,7 @@ def xa_xif_strip_ret_ref(rawret, fntpset):
 
 # True when the second item of a 2-element return spec is a closed union type argument rather than a
 # refinement predicate, so `-> (list (or i64 str))` keeps its element type through an XIF1 stub.
+# local
 def xa_xif_union_type_arg_p(p0, ment_res):
     return (
         al_bool((ment_res is None)) and
@@ -1377,6 +1417,7 @@ def xa_xif_hdr_has_effvar_p(ps):
         return xa_xif_hdr_has_effvar_p(tail(ps))
 
 # Test whether a raw type worklist contains any effect-annotated `(fn (arg...) ret !caps)` form.
+# local
 def xa_xif_raw_has_fn_eff_p(stk):
     if (stk is None):
         return None
@@ -1400,6 +1441,7 @@ def xa_xif_raw_has_fn_eff_p(stk):
             return xa_xif_raw_has_fn_eff_p(rem)
 
 # Map backslash, LF, and CR to single-line XIF1 escapes so S-expression payloads never break line framing.
+# local
 def xa_xif_esc_line_rep(c):
     if al_equal(c, 92):
         return "\\\\"
@@ -1411,6 +1453,7 @@ def xa_xif_esc_line_rep(c):
         return None
 
 # Iteratively escape backslash, LF, and CR bytes in a formatted XIF1 line payload.
+# local
 def xa_xif_esc_line_loop(s, i, n, start, acc):
     if (i >= n):
         return xa_join_rev(cons(al_sub(s, start, n), acc))
@@ -1422,10 +1465,12 @@ def xa_xif_esc_line_loop(s, i, n, start, acc):
             return xa_xif_esc_line_loop(s, (i + 1), n, (i + 1), cons(r, cons(al_sub(s, start, i), acc)))
 
 # Escape backslash, LF, and CR in an XIF1 `M` or `S` S-expression payload to preserve single-line framing.
+# local
 def xa_xif_esc_line(s):
     return xa_xif_esc_line_loop(s, 0, al_len(s), 0, None)
 
 # Return the last element of a non-empty list, or `nil` if empty.
+# local
 def xa_xif_last_form(xs):
     if (pairp(xs) is None):
         return None
@@ -1435,6 +1480,7 @@ def xa_xif_last_form(xs):
         return xa_xif_last_form(tail(xs))
 
 # Build a list of `n` `'any` type symbols for synthesizing an untyped `(values any ...)` XIF1 return stub.
+# local
 def xa_xif_mk_anys(n, acc):
     if (n <= 0):
         return acc
@@ -1442,6 +1488,7 @@ def xa_xif_mk_anys(n, acc):
         return xa_xif_mk_anys((n - 1), cons(sym("any"), acc))
 
 # Explicit-stack tail-recursive walker inferring a static multi-value return count (> 1) from tail expressions, or 1.
+# local
 def xa_xif_body_mv_count_stk(stk):
     if (stk is None):
         return 1
@@ -1480,6 +1527,7 @@ def xa_xif_body_mv_count_stk(stk):
             return xa_xif_body_mv_count_stk(rem)
 
 # Infer a static multi-value return count (> 1) from an untyped function body's tail expression, or 1 if scalar/unknown.
+# local
 def xa_xif_body_mv_count(body):
     e = xa_xif_last_form(body)
     if (e is None):
@@ -1488,6 +1536,7 @@ def xa_xif_body_mv_count(body):
         return xa_xif_body_mv_count_stk([e])
 
 # Canonicalizes one compound linear length AST via `xa-vlin-parse` and `xa-vlin-fmt-user` into grammar-valid user AST.
+# local
 def xa_xif_canon_vlin_slot(expr):
     slot = xa_vlin_parse(expr)
     txt = xa_vlin_fmt_user(slot)
@@ -1498,6 +1547,7 @@ def xa_xif_canon_vlin_slot(expr):
         return expr
 
 # Canonicalizes compound linear lengths across a list of raw type expressions, keeping non-tail recursion mutual.
+# local
 def xa_xif_canon_vlin_list(xs, acc):
     if (pairp(xs) is None):
         return reverse(acc)
@@ -1505,6 +1555,7 @@ def xa_xif_canon_vlin_list(xs, acc):
         return xa_xif_canon_vlin_list(tail(xs), cons(xa_xif_canon_vlin_raw1(head(xs)), acc))
 
 # Canonicalizes compound linear lengths in structural record items, rejecting direct compound field lengths with C9.
+# local
 def xa_xif_canon_vlin_rec(items, acc):
     if (pairp(items) is None):
         return reverse(acc)
@@ -1532,6 +1583,7 @@ def xa_xif_canon_vlin_rec(items, acc):
                 return xa_xif_canon_vlin_rec(tail(items), cons([nth(0, it), xa_xif_canon_vlin_raw1(fty)], acc))
 
 # Canonicalizes compound linear lengths inside associated-type RHS items of a `(dyn (Trait ...))` spec.
+# local
 def xa_xif_canon_vlin_dyn(items, acc):
     if (pairp(items) is None):
         return reverse(acc)
@@ -1545,6 +1597,7 @@ def xa_xif_canon_vlin_dyn(items, acc):
         return xa_xif_canon_vlin_dyn(tail(items), cons(head(items), acc))
 
 # Canonicalizes compound linear lengths inside a raw type expression into user-facing grammar-valid AST.
+# local
 def xa_xif_canon_vlin_raw(ty):
     if ((
         (
@@ -1583,10 +1636,12 @@ def xa_xif_canon_vlin_raw(ty):
             return cons(head(ty), xa_xif_canon_vlin_list(tail(ty), None))
 
 # Mutual-recursion indirection for `xa-xif-canon-vlin-raw` to preserve Stage-0 zero direct non-tail recursion.
+# local
 def xa_xif_canon_vlin_raw1(ty):
     return xa_xif_canon_vlin_raw(ty)
 
 # Canonicalizes compound linear lengths in the type annotations of a stub parameter list.
+# local
 def xa_xif_canon_vlin_params(ps, acc):
     if (pairp(ps) is None):
         return reverse(acc)
@@ -1596,6 +1651,7 @@ def xa_xif_canon_vlin_params(ps, acc):
         return xa_xif_canon_vlin_params(tail(ps), cons(head(ps), acc))
 
 # Canonicalizes raw variant field types `(vname ft1 ...)` of a `__xa_data_meta` `rawvars` list.
+# local
 def xa_xif_canon_vlin_rawvars(rvs, acc):
     if (pairp(rvs) is None):
         return reverse(acc)
@@ -1607,6 +1663,7 @@ def xa_xif_canon_vlin_rawvars(rvs, acc):
         ))
 
 # Canonicalizes compound linear lengths in published `__xa_type_meta`, `__xa_struct_meta`, `__xa_data_meta` and `__xa_newtype_meta` records.
+# local
 def xa_xif_canon_vlin_metas(ms, acc):
     if (pairp(ms) is None):
         return reverse(acc)
@@ -1654,6 +1711,7 @@ def xa_xif_canon_vlin_metas(ms, acc):
         return xa_xif_canon_vlin_metas(tail(ms), cons(nm, acc))
 
 # Checks whether any published metadata record in `ms` carries a Pillar C compound length or `#L:` descriptor.
+# local
 def xa_xif_metas_need_t21_p(ms):
     if (pairp(ms) is None):
         return None
@@ -1664,6 +1722,7 @@ def xa_xif_metas_need_t21_p(ms):
 
 # Format a typed, generic, unique-annotated, effect-polymorphic, untyped-MV, variadic, or generated function definition as `(cons S-line stub-ast)`
 # without validating types against incomplete single-file `stypes`, canonicalizing compound linear lengths into user-facing text.
+# local
 def xa_xif_sig_line_pair(f0, stypes, isgen):
     f = xa_nte_user_spell(f0)
     hdr = nth(1, f)
@@ -1729,6 +1788,7 @@ def xa_xif_sig_line_pair(f0, stypes, isgen):
 # Stub body of a generated definition: a nullary ADT constructor (no parameters, the single generated tag-only body
 # `(__xa_vec_lit k)`) keeps that body, the proof a sibling's checker needs before it types `(C)` at an expected
 # instance (`xa-xif-record-xnull`). A user definition never reaches here with `isgen`, so its stub body stays nil.
+# local
 def xa_xif_null_body(isgen, params, body):
     if (al_truthy(isgen) and
         (params is None) and
@@ -1740,6 +1800,7 @@ def xa_xif_null_body(isgen, params, body):
         return None
 
 # True for a tag-only vector literal `(__xa_vec_lit k)` with an integer tag `k`.
+# local
 def xa_xif_null_lit_p(b):
     return (
         pairp(b) and
@@ -1764,6 +1825,7 @@ def xa_xif_sig_line(f, stypes, isgen):
         return head(pr)
 
 # Emit deduplicated `S` signature lines while tracking whether any emitted stub uses a Pillar C compound length.
+# local
 def xa_xif_sig_lines_t21(defs, stypes, isgen, seen, acc, t21p):
     if (defs is None):
         return [acc, seen, t21p]
@@ -1784,6 +1846,7 @@ def xa_xif_sig_lines_t21(defs, stypes, isgen, seen, acc, t21p):
 
 # Tests that a `def`/`defun` form is a proper list with a header, a proper parameter list (`()` included), and a body
 # tail, the only shape `xa-xif-sig-line` can stub without walking a dotted list or a bare-symbol parameter list.
+# local
 def xa_xif_def_shape_ok_p(f):
     return (
         (
@@ -1796,6 +1859,7 @@ def xa_xif_def_shape_ok_p(f):
     )
 
 # Collect all lowercase constructor names from an expanded `__xa_data_meta` variant descriptor list.
+# local
 def xa_xif_variant_names(vmeta, acc):
     if (vmeta is None):
         return acc
@@ -1803,6 +1867,7 @@ def xa_xif_variant_names(vmeta, acc):
         return xa_xif_variant_names(tail(vmeta), cons(string_downcase(str(head(head(vmeta)))), acc))
 
 # Collect type and variant trigger names from `__xa_struct_meta`/`__xa_data_meta` forms for XIF1 `T` lines.
+# local
 def xa_xif_meta_triggers(metas, acc):
     if (metas is None):
         return acc
@@ -1816,6 +1881,7 @@ def xa_xif_meta_triggers(metas, acc):
             return xa_xif_meta_triggers(tail(metas), cons(string_downcase(str(nth(1, m))), acc))
 
 # Collect generated function names (constructors, accessors, predicates) as XIF1 `T` trigger names.
+# local
 def xa_xif_def_triggers(defs, acc):
     if (defs is None):
         return acc
@@ -1844,6 +1910,7 @@ def xa_xif_mod_triggers(forms, seen, acc):
             return xa_xif_mod_triggers(tail(forms), seen, acc)
 
 # Derive `mod:<prefix>` triggers from slash-qualified symbol names when definitions were pre-flattened.
+# local
 def xa_xif_slash_mod_triggers(names, seen, acc):
     if (names is None):
         return acc
@@ -1857,6 +1924,7 @@ def xa_xif_slash_mod_triggers(names, seen, acc):
             return xa_xif_slash_mod_triggers(tail(names), seen, acc)
 
 # Format expanded struct/data metadata forms as `M <meta>` XIF1 lines.
+# local
 def xa_xif_meta_lines(metas, acc):
     if (metas is None):
         return acc
@@ -1864,6 +1932,7 @@ def xa_xif_meta_lines(metas, acc):
         return xa_xif_meta_lines(tail(metas), cons(("M " + xa_xif_esc_line(xa_std_format_sexp(head(metas))) + "\n"), acc))
 
 # Prepend space-separated escaped trigger names onto an accumulator for building the XIF1 `T` line.
+# local
 def xa_xif_join_names(ns: XaCompStrList, acc: XaCompStrList) -> XaCompStrList:
     if (ns is None):
         return acc
@@ -1872,6 +1941,7 @@ def xa_xif_join_names(ns: XaCompStrList, acc: XaCompStrList) -> XaCompStrList:
 
 # Strip function bodies across top-level forms and nested `module` blocks to accelerate module expansion during XIF extraction;
 # a dotted form list keeps its tail so the module expander reports the malformed `module` form itself.
+# local
 def xa_xif_strip_forms(forms, acc):
     if (forms is None):
         return reverse(acc)
@@ -1881,6 +1951,7 @@ def xa_xif_strip_forms(forms, acc):
         return xa_xif_strip_forms(tail(forms), cons(xa_xif_strip_def(head(forms)), acc))
 
 # Replace a `def`/`defun` body with `nil` while preserving its parameter list, return-type arrow, and capability clause for fast XIF extraction.
+# local
 def xa_xif_strip_def(f):
     if (pairp(f) and symbolp(head(f))):
         hn = string_downcase(str(head(f)))
@@ -1932,11 +2003,13 @@ def xa_xao_iface_with(forms0, extforms):
 # Module-expands a module-using unit's body-stripped forms for its interface, after the whole-program frontend scan
 # (`xa-fe-scan-forms-opts`) so a malformed form such as `(def f x -> i64 1)` inside a module gets the whole-program
 # diagnostic instead of reaching (and crashing) the module rewriter, which trusts the shapes that scan enforces.
+# local
 def xa_xif_expand_mod_forms(forms0, ifm, partial):
     _fe = xa_fe_scan_forms_opts(forms0, None)
     return xa_expand_modules_if_opt(xa_xif_strip_forms(forms0, None), ifm, partial)
 
 # Collects all lowercased symbol names appearing inside a raw type expression tree into an AVL set.
+# local
 def xa_xif_collect_type_syms(stk, acc):
     if (stk is None):
         return acc
@@ -1951,6 +2024,7 @@ def xa_xif_collect_type_syms(stk, acc):
             return xa_xif_collect_type_syms(rem, acc)
 
 # Collects all type symbol names referenced in parameter or return annotations of exported `udefs` so opaque private structs/ADTs stay typecheckable.
+# local
 def xa_xif_udefs_sig_types(defs, acc):
     if (defs is None):
         return acc
@@ -1963,6 +2037,7 @@ def xa_xif_udefs_sig_types(defs, acc):
 
 # Expand a macro-containing unit for interface derivation, deferring unknown sibling imports during Phase-1 (`partial`)
 # so module-private `defmacro`s expand cleanly before sibling module metadata arrives.
+# local
 # !caps: !jit
 def xa_xif_expand_mac_forms(forms0, ifm, partial):
     if (partial is None):
@@ -2156,6 +2231,7 @@ def xa_xif_pick_dbase_pins(items, acc):
         ))
 
 # Record an external function's unique-parameter bitmask under `?xu <name>` in the module's globals map.
+# local
 def xa_xif_record_xu(name, pu, mod):
     umask = xa_xao_pu_mask(pu, 0, 0)
     if (umask > 0):
@@ -2210,6 +2286,7 @@ def xa_xif_raw_has_param_p(stk, stypes):
             return xa_xif_raw_has_param_p(rem, stypes)
 
 # Record a cross-module function's raw parameterized signature under ` ?gfn:<fname>` and optional ` ?gfntp:<fname>` (enabling ` ?has_gen` when needed).
+# local
 def xa_xif_record_gfn(fname, rawptypes, rawret, hasret, fntps, need_gen, mod):
     tt = xa_cmod_typtbl(mod)
     ft = (None if (tt is None) else head(tt))
@@ -2229,12 +2306,14 @@ def xa_xif_record_gfn(fname, rawptypes, rawret, hasret, fntps, need_gen, mod):
 
 # Check whether a raw type expression in a sibling XIF stub references only types known to `stypes` or `fntpset`
 # (strictly: an unknown bare name is not assumed to be a struct).
+# local
 def xa_xif_type_known_p(rawt, stypes, fntpset):
     return xa_is_type_expr_loop([cons(rawt, None)], stypes, True, fntpset, True, True)
 
 # Fails closed when a sibling XIF stub type is unknown to this unit (its own and every pulled sibling's
 # struct/data/alias metas are in `stypes` by now), instead of silently erasing it to `any` or misreading
 # an alias name as a struct.
+# local
 def xa_xif_chk_known_type(rawt, stypes, fntpset, name):
     if al_truthy(xa_xif_type_known_p(rawt, stypes, fntpset)):
         return True
@@ -2243,6 +2322,7 @@ def xa_xif_chk_known_type(rawt, stypes, fntpset, name):
 
 # Checks every typed parameter of a sibling XIF stub with `xa-xif-chk-known-type`; a string-spelled type
 # (`(v "!vec")`) is kept only for the uniqueness mask and drops to an untyped parameter, as before.
+# local
 def xa_xif_sanitize_params(ps, stypes, fntpset, name, acc):
     if (ps is None):
         return reverse(acc)
@@ -2365,6 +2445,7 @@ def xa_xif_record_xnull(name, sname, rawparams, body, mod):
 
 # Record an imported sibling's `&rest` arity under `" ?rest:<name>"` and queue the name in `" ?rest_ext"`,
 # the list `xa-rstl-lower-cmod` reads so a cross-unit variadic call packs exactly like a same-file one.
+# local
 def xa_xif_record_rest(name, ridx, mod):
     tt = xa_cmod_typtbl(mod)
     ft = (None if (tt is None) else head(tt))
@@ -2376,6 +2457,7 @@ def xa_xif_record_rest(name, ridx, mod):
     )
 
 # Append an external function's `(ptypes . rtype)` signature to the `?extft` entry of the module's type table.
+# local
 def xa_xif_put_extft(name, ptypes, rtype, hastyp, mod):
     if (al_truthy(hastyp) or (not al_equal(rtype, 0))):
         tt = xa_cmod_typtbl(mod)
@@ -2388,6 +2470,7 @@ def xa_xif_put_extft(name, ptypes, rtype, hastyp, mod):
 
 # Tail-recursive worker applying all `xif-sig` items with seeded sibling `ifm` type-alias metadata, and marking every
 # `xif-ustd` name (a sibling's user definition of a stdlib function) ` ?user_std:` like a same-unit override (U4).
+# local
 def xa_xif_apply_sigs_loop(items, ifm, mod):
     if (items is None):
         return mod
@@ -2402,6 +2485,7 @@ def xa_xif_apply_sigs_loop(items, ifm, mod):
             return xa_xif_apply_sigs_loop(tail(items), ifm, mod)
 
 # Raw parameter and return type expressions of an (alias-expanded) `xif-sig` stub, skipping string-spelled types.
+# local
 def xa_xif_stub_raw_types(stub):
     ps = (nth(2, stub) if pairp(tail(tail(stub))) else None)
     sig = xa_split_defun_sig((tail(tail(tail(stub))) if pairp(tail(tail(stub))) else None))
@@ -2422,6 +2506,7 @@ def xa_xif_param_raw_types(ps, acc):
 
 # Tests whether any sibling `xif-sig` stub is generic or uses a parameterized type known from the sibling metas, i.e.
 # whether applying the stubs will turn on Wave-2 (`" ?has_gen"`).
+# local
 def xa_xif_sigs_need_gen_p(items, ifm, stypes):
     if (items is None):
         return None
@@ -2487,10 +2572,12 @@ def xa_xif_scan_unit(forms, objid, items, ifm, privmap, mod):
     return xa_tgx_mark_mod(linked, __th_6)
 
 # Check whether an ASCII byte is horizontal whitespace (space, tab, or CR) for manifest parsing.
+# local
 def xa_uxd_ws_p(ch: int) -> bool:
     return (al_equal(ch, 32) or (al_equal(ch, 9) or al_equal(ch, 13)))
 
 # Advance an index past leading horizontal whitespace in a daemon manifest line.
+# local
 def xa_uxd_skip_ws_l(s: str, i: int, end: int) -> int:
     if (i >= end):
         return i
@@ -2500,6 +2587,7 @@ def xa_uxd_skip_ws_l(s: str, i: int, end: int) -> int:
         return i
 
 # Trim trailing horizontal whitespace from a daemon manifest line.
+# local
 def xa_uxd_trim_ws_r(s: str, l0: int, i: int) -> int:
     if (i <= l0):
         return i
@@ -2509,6 +2597,7 @@ def xa_uxd_trim_ws_r(s: str, l0: int, i: int) -> int:
         return i
 
 # Join a base directory and relative file path for daemon manifest resolution.
+# local
 def xa_uxd_join_path(dir: str, rel: str) -> str:
     if al_equal(dir, "."):
         return rel
@@ -2518,12 +2607,14 @@ def xa_uxd_join_path(dir: str, rel: str) -> str:
         return (dir + ("/" + rel))
 
 # Check via `sys-stat` whether a path exists and is a regular file (rejects directories, FIFOs, sockets, and devices).
+# local
 # !caps: !fs-ro
 def xa_uxd_regfile_p(p):
     st = sys_stat(p)
     return (pairp(st) and al_bool(al_num_eq((nth(2, st) & 61440), 32768)))
 
 # Parse a newline-delimited manifest file (ignoring comments/blanks) and parse all referenced `.aln` source files.
+# local
 # !caps: !fs-ro
 def xa_uxd_man_loop(text, pos, n, mdir, acc):
     if (pos >= n):
@@ -2546,6 +2637,7 @@ def xa_uxd_man_loop(text, pos, n, mdir, acc):
                 return xa_uxd_man_loop(text, nxt, n, mdir, xa_rev_prepend(pforms, acc))
 
 # Load and parse all source files listed in a compiler-daemon manifest file.
+# local
 # !caps: !fs-ro
 def xa_uxd_read_manifest(mpath, cwd):
     if (xa_uxd_regfile_p(mpath) is None):
@@ -2555,6 +2647,7 @@ def xa_uxd_read_manifest(mpath, cwd):
         return xa_uxd_man_loop(text, 0, al_len(text), cwd, None)
 
 # Replace CR/LF bytes with spaces so daemon protocol replies remain single-line framed.
+# local
 def xa_uxd_one_line_loop(s: str, i: int, n: int, acc: XaCompStrList) -> str:
     if (i >= n):
         return xa_join_rev(acc)
@@ -2564,20 +2657,24 @@ def xa_uxd_one_line_loop(s: str, i: int, n: int, acc: XaCompStrList) -> str:
         return xa_uxd_one_line_loop(s, (i + 1), n, cons(p, acc))
 
 # Sanitize an arbitrary message string into a single-line daemon response.
+# local
 def xa_uxd_one_line(s: str) -> str:
     return xa_uxd_one_line_loop(s, 0, al_len(s), None)
 
 # Write a bounded-timeout reply to a client Unix socket fd and close it.
+# local
 # !caps: !net
 def xa_uxd_reply_close(cfd, msg):
     _ = unix_write_bounded(cfd, msg, 2000)
     return unix_close(cfd)
 
 # Verify a single capability token requested for daemon eval is empty or `none`.
+# local
 def xa_uxd_eval_cap_safe_p(c: str) -> bool:
     return (al_equal(c, "") or al_equal(c, "none"))
 
 # Verify every comma-separated capability token in a daemon eval request is safe (`none`).
+# local
 def xa_uxd_eval_caps_list_ok_p(xs: XaCompStrList) -> bool:
     if (xs is None):
         return True
@@ -2587,6 +2684,7 @@ def xa_uxd_eval_caps_list_ok_p(xs: XaCompStrList) -> bool:
         return None
 
 # Reject any daemon `(eval ...)` request asking for capabilities beyond `none`.
+# local
 def xa_uxd_eval_caps_ok_p(caps):
     if (caps is None):
         return True
@@ -2599,11 +2697,13 @@ def xa_uxd_eval_caps_ok_p(caps):
         return None
 
 # Check that a daemon compile request path is a non-empty absolute path starting with `/`.
+# local
 def xa_uxd_absolute_path_p(path):
     return (stringp(path) and (al_bool((al_len(path) > 0)) and al_equal(al_at(path, 0), 47)))
 
 # Validate a 13- or 14-element `compile-v2` daemon request (compiler binary fingerprint and absolute paths) and
 # read/parse its source or manifest.
+# local
 # !caps: !fs
 def xa_uxd_read_compile_req(req, fingerprint):
     rlen = xa_list_len(req)
@@ -2633,6 +2733,7 @@ def xa_uxd_read_compile_req(req, fingerprint):
 # Compile the `(forms . privmap)` of `xa-expand-user-macros-try` for a daemon `compile-v2` request through the AIR
 # x86-64 pipeline (request caps, shake, -O2, contracts, trace, and `--no-typecheck`/`--strict-types`, as the cold
 # `alien` build) and write the ELF.
+# local
 # !caps: (!jit !try !fs)
 def xa_uxd_handle_compile_air(fpm, req):
     caps = nth(3, req)
@@ -2658,6 +2759,7 @@ def xa_uxd_handle_compile_air(fpm, req):
     return ("OK " + (str(head(packed)) + "\n"))
 
 # Error payload of a failed `xa-try` (or an error message) as text.
+# local
 def xa_uxd_err_text(v):
     if stringp(v):
         return v
@@ -2665,10 +2767,12 @@ def xa_uxd_err_text(v):
         return format_sexp(v)
 
 # Single-line `ERR <msg>` daemon reply for an error payload.
+# local
 def xa_uxd_err_line(v):
     return ("ERR " + (xa_uxd_one_line(xa_uxd_err_text(v)) + "\n"))
 
 # Compile a prepared request inside `xa-try` and return its `OK <bytes>` / `ERR <msg>` reply line.
+# local
 # !caps: (!jit !try !fs)
 def xa_uxd_compile_air_reply(req, fpm):
     res = xa_try((lambda : xa_uxd_handle_compile_air(fpm, req)))
@@ -2678,6 +2782,7 @@ def xa_uxd_compile_air_reply(req, fpm):
         return xa_uxd_err_line(al_at(res, 1))
 
 # Parse and clamp a 7- or 8-element daemon `(eval ...)` request (checking capability safety, mem/step caps, and optional typecheck mode `nil`/`t`/`strict`).
+# local
 def xa_uxd_eval_parse(req):
     rlen = xa_list_len(req)
     if ((not al_equal(rlen, 7)) and (not al_equal(rlen, 8))):
@@ -2722,6 +2827,7 @@ def xa_uxd_eval_parse(req):
             )
 
 # Worker-side evaluator running a single parsed `(eval ...)` request inside `xa-jit-sandbox` and formatting `OK`/`ERR`.
+# local
 # !caps: !jit
 def xa_uxd_run_eval(line):
     parsed = xa_std_parse_lisp(line)
@@ -2748,6 +2854,7 @@ def xa_uxd_eval_worker():
     return xa_uxd_run_eval(read_line())
 
 # Inspect a raw daemon `(eval ...)` wire line via pure `xa-std-parse-lisp-try` to decode its optional 8th element (`nil`, `t`, or `strict`).
+# local
 def xa_uxd_eval_tc_mode(line: str):
     pres = xa_std_parse_lisp_try(line)
     if (not al_eq(al_at(pres, 0), sym("ok"))):
@@ -2766,6 +2873,7 @@ def xa_uxd_eval_tc_mode(line: str):
             return None
 
 # Spawn a CPU/AS/time-bounded child compiler subprocess to execute a daemon `(eval ...)` request safely.
+# local
 # !caps: (!exec !net)
 def xa_uxd_handle_eval(cfd, line: str):
     tcm = xa_uxd_eval_tc_mode(line)
@@ -2779,6 +2887,7 @@ def xa_uxd_handle_eval(cfd, line: str):
 
 # Parse one `(compile-v2 ...)` wire line (pure `xa-std-parse-lisp-try`), validate it under `xa-try`, read its sources
 # and expand user macros: `(t req forms . privmap)` or `(nil . err-msg)`.
+# local
 # !caps: (!try !fs !jit)
 def xa_uxd_prep_compile(line: str, fingerprint):
     pres = xa_std_parse_lisp_try(line)
@@ -2806,6 +2915,7 @@ def xa_uxd_prep_compile(line: str, fingerprint):
 
 # Handle the control commands of one request line (`(ping)`, `(identity)`, `(eval ...)`, oversized and unknown
 # requests reply and return t; `(quit)` replies and returns nil); a `(compile-v2 ...)` line returns 'compile.
+# local
 # !caps: (!exec !net)
 def xa_uxd_dispatch_control(cfd, line, fingerprint):
     if al_equal(line, "(ping)"):
@@ -2830,6 +2940,7 @@ def xa_uxd_dispatch_control(cfd, line, fingerprint):
         return True
 
 # Route one daemon request: control and eval commands plus compiles; returns nil after `(quit)`.
+# local
 # !caps: (!exec !net !try !fs !jit)
 def xa_uxd_dispatch_air(cfd, line, fingerprint):
     ctl = xa_uxd_dispatch_control(cfd, line, fingerprint)
@@ -2845,6 +2956,7 @@ def xa_uxd_dispatch_air(cfd, line, fingerprint):
         return True
 
 # Close the daemon's listening socket and unlink its path (after `(quit)` or an accept failure), returning 0.
+# local
 # !caps: (!net !fs)
 def xa_uxd_shutdown(lfd, sock_path):
     _ = unix_close(lfd)
@@ -2852,6 +2964,7 @@ def xa_uxd_shutdown(lfd, sock_path):
     return 0
 
 # Accept loop of the warm compile daemon: serve one bounded request line per connection until `(quit)`.
+# local
 # !caps: (!exec !net !try !fs !jit)
 def xa_uxd_loop_air(lfd, sock_path, fingerprint):
     cfd = unix_accept(lfd)
@@ -2868,6 +2981,7 @@ def xa_uxd_loop_air(lfd, sock_path, fingerprint):
             return xa_uxd_shutdown(lfd, sock_path)
 
 # Fingerprint this daemon's own executable (`stat` of `/proc/$PPID/exe` from a child shell) as `dev:ino:size:mtime`.
+# local
 # !caps: !exec
 def xa_uxd_self_fingerprint():
     identity = sys_exec(["/bin/sh", "-c", "exec /usr/bin/stat -Lc '%d:%i:%s:%Y' -- \"/proc/$PPID/exe\""], "")
@@ -2889,6 +3003,7 @@ def xa_unix_daemon_serve_air(sock_path):
         return xa_uxd_loop_air(lfd, sock_path, fingerprint)
 
 # Format a non-negative integer as a Lean 4 `Nat` literal (defaulting invalid values to `999` to fail closed).
+# local
 def xa_lean_nat(n):
     if (numberp(n) and (n >= 0)):
         return str(n)
@@ -2896,6 +3011,7 @@ def xa_lean_nat(n):
         return "999"
 
 # Format a signed integer as a Lean 4 `Int` literal (parenthesizing negatives; invalid values emit out-of-range sentinel).
+# local
 def xa_lean_int(n):
     if (numberp(n) is None):
         return "18446744073709551616"
@@ -2909,6 +3025,7 @@ def xa_lean_push_invalid(op, acc):
     return cons((".invalidOp " + xa_lean_nat(op)), acc)
 
 # Emit a `.branchRel` Lean 4 `RawEncCheck` with the resolved 32-bit PC-relative displacement.
+# local
 def xa_lean_push_br(op, lbl, nextva, tbl, acc):
     dst = xa_sb_get_val(lbl, tbl)
     if (dst is None):
@@ -2918,6 +3035,7 @@ def xa_lean_push_br(op, lbl, nextva, tbl, acc):
         return cons(xa_cat4(".branchRel ", xa_lean_nat(op), " ", xa_lean_int(rel)), acc)
 
 # Emit a `.branchRel8` Lean 4 `RawEncCheck` with the resolved 8-bit short-branch displacement.
+# local
 def xa_lean_push_br8(op, lbl, nextva, tbl, acc):
     dst = xa_sb_get_val(lbl, tbl)
     if (dst is None):
@@ -2927,47 +3045,56 @@ def xa_lean_push_br8(op, lbl, nextva, tbl, acc):
         return cons(xa_cat4(".branchRel8 ", xa_lean_nat(op), " ", xa_lean_int(rel)), acc)
 
 # Emit a `.regReg` Lean 4 `RawEncCheck` recording opcode and register operand indices.
+# local
 def xa_lean_push_regreg(op, dst, src, acc):
     return cons(xa_cat5(".regReg ", xa_lean_nat(op), " ", xa_lean_nat(dst), (" " + xa_lean_nat(src))), acc)
 
 # Emit a `.regMem` Lean 4 `RawEncCheck` recording opcode, register, base register, and displacement.
+# local
 def xa_lean_push_regmem(op, reg, base, disp, acc):
     p1 = xa_cat5(".regMem ", xa_lean_nat(op), " ", xa_lean_nat(reg), " ")
     return cons(xa_cat4(p1, xa_lean_nat(base), " ", xa_lean_int(disp)), acc)
 
 # Emit a `.memImm32` Lean 4 `RawEncCheck` for a `mov qword [base+disp], imm32` store (opcode 142 `mov-mi64`, e.g. the
 # `-O2` GC slot-count stores and nil fills of `xa-gcd-rewrite`), recording base register, displacement, and immediate.
+# local
 def xa_lean_push_memimm(op, base, disp, imm, acc):
     p1 = xa_cat5(".memImm32 ", xa_lean_nat(op), " ", xa_lean_nat(base), " ")
     return cons(xa_cat4(p1, xa_lean_int(disp), " ", xa_lean_int(imm)), acc)
 
 # Emit a `.sibOp` Lean 4 `RawEncCheck` recording opcode, register, base, index, scale, and displacement.
+# local
 def xa_lean_push_sib(op, reg, base, idx, scale, disp, acc):
     p1 = xa_cat5(".sibOp ", xa_lean_nat(op), " ", xa_lean_nat(reg), " ")
     p2 = xa_cat5(xa_lean_nat(base), " ", xa_lean_nat(idx), " ", xa_lean_nat(scale))
     return cons(xa_cat4(p1, p2, " ", xa_lean_int(disp)), acc)
 
 # Emit a `.vexOp` Lean 4 `RawEncCheck` recording a 3-register AVX/VEX opcode and operand register indices.
+# local
 def xa_lean_push_vex(op, dst, src1, src2, acc):
     p1 = xa_cat5(".vexOp ", xa_lean_nat(op), " ", xa_lean_nat(dst), " ")
     return cons(xa_cat4(p1, xa_lean_nat(src1), " ", xa_lean_nat(src2)), acc)
 
 # Emit a `.vexImm` Lean 4 `RawEncCheck` recording a VEX opcode with an 8-bit immediate.
+# local
 def xa_lean_push_veximm(op, dst, src, imm8, acc):
     p1 = xa_cat5(".vexImm ", xa_lean_nat(op), " ", xa_lean_nat(dst), " ")
     return cons(xa_cat4(p1, xa_lean_nat(src), " ", xa_lean_nat(imm8)), acc)
 
 # Emit a `.aluImm32` Lean 4 `RawEncCheck` recording an ALU/TLS immediate instruction.
+# local
 def xa_lean_push_aluimm(op, dst, imm, acc):
     p1 = xa_cat5(".aluImm32 ", xa_lean_nat(op), " ", xa_lean_nat(dst), " ")
     return cons((p1 + xa_lean_int(imm)), acc)
 
 # Emit a `.shiftImm` Lean 4 `RawEncCheck` recording a shift-by-immediate instruction.
+# local
 def xa_lean_push_shiftimm(op, dst, imm, acc):
     p1 = xa_cat5(".shiftImm ", xa_lean_nat(op), " ", xa_lean_nat(dst), " ")
     return cons((p1 + xa_lean_int(imm)), acc)
 
 # Emit a `.movImm64` Lean 4 `RawEncCheck` recording a 64-bit immediate move.
+# local
 def xa_lean_push_movimm(dst, imm, acc):
     return cons(xa_cat4(".movImm64 ", xa_lean_nat(dst), " ", xa_lean_int(imm)), acc)
 
@@ -3096,6 +3223,7 @@ def xa_lean_collect_ir_raw(insts, pos, vbase, tbl, acc):
         return xa_lean_collect_ir_raw(tail(insts), al_wrap((pos + sz)), vbase, tbl, nacc)
 
 # Format a non-empty list of Lean 4 check terms as an indented `[ ... ]` list literal.
+# local
 def xa_lean_fmt_items_loop(items, first, acc):
     if (items is None):
         return xa_join_rev(cons("  ]\n", acc))
@@ -3104,6 +3232,7 @@ def xa_lean_fmt_items_loop(items, first, acc):
         return xa_lean_fmt_items_loop(tail(items), None, cons(xa_cat3(pfx, head(items), "\n"), acc))
 
 # Format a list of Lean 4 `RawEncCheck` terms (or `[]` when empty).
+# local
 def xa_lean_fmt_checks(items):
     if (items is None):
         return "  []\n"
@@ -3118,6 +3247,7 @@ def xa_lean_format_live_ir(items):
     return xa_cat3(hdr, body, ftr)
 
 # Escape backslashes, quotes, and control characters when serializing IR string operands to S-expressions.
+# local
 def xa_ir_sexp_esc_loop(s, i, start, n, acc):
     if (i >= n):
         if (acc is None):
@@ -3140,6 +3270,7 @@ def xa_ir_sexp_esc(s):
     return xa_ir_sexp_esc_loop(s, 0, 0, al_len(s), None)
 
 # Format a single IR instruction argument (number, string, bool, or symbol) as S-expression text.
+# local
 def xa_ir_sexp_arg(v):
     if numberp(v):
         return str(v)
@@ -3162,6 +3293,7 @@ def xa_ir_sexp_args_loop(args, acc):
         return xa_ir_sexp_args_loop(tail(args), cons(xa_ir_sexp_arg(head(args)), cons(" ", acc)))
 
 # Format one IR instruction tuple as a single-line S-expression (summarizing opcode 48 ASCII blobs by byte length).
+# local
 def xa_ir_sexp_inst(ins):
     op = head(ins)
     if al_num_eq(op, 48):
@@ -3191,6 +3323,7 @@ def xa_ir_sexp_inst(ins):
                         return xa_ir_sexp_args_loop(args, cons(str(op), cons("(", None)))
 
 # Serialize a list of IR instructions into an S-expression list body.
+# local
 def xa_ir_sexp_list_loop(insts, acc):
     if (insts is None):
         return xa_join_rev(cons(")", acc))
@@ -3216,6 +3349,7 @@ def xa_emit_raw_ir_gas_to(codeinsts, out_path):
     return "OK"
 
 # Return the byte length represented by one encoded assembler chunk (string, negative zero-fill, or packed word).
+# local
 def xa_enc_chunk_len(ch):
     if stringp(ch):
         return al_len(ch)
@@ -3232,6 +3366,7 @@ def xa_enc_chunks_len(chs, acc):
         return xa_enc_chunks_len(tail(chs), (acc + xa_enc_chunk_len(head(chs))))
 
 # Verify every instruction's `xa-inst-size` prediction matches its actual `xa-enc-inst-raw` byte length and final `codeend`.
+# local
 def xa_check_enc_sizes_loop(insts, pos, codeend, tbl, idx):
     if (insts is None):
         if (not al_equal(pos, codeend)):
@@ -3266,6 +3401,7 @@ def xa_check_enc_sizes(codeinsts):
     return xa_check_enc_sizes_loop(rcode, codeoff, codeend, tbl1, 0)
 
 # SHA-256 round constants.
+# local
 def xa_xif_sha_k():
     return [
         1116352408,
@@ -3335,10 +3471,12 @@ def xa_xif_sha_k():
     ]
 
 # 32-bit right rotation of `x` by `n`.
+# local
 def xa_xif_rotr(x, n):
     return ((x >> (n & 63)) | al_wrap(((x & al_wrap((al_wrap((1 << (n & 63))) - 1))) << (al_wrap((32 - n)) & 63))))
 
 # Padded message of `s` as a byte vector (a multiple of 64 bytes).
+# local
 def xa_xif_sha_pad(s):
     n = al_len(s)
     r0 = cons(128, xa_obj_unpack_str(s, 0, n, None))
@@ -3347,6 +3485,7 @@ def xa_xif_sha_pad(s):
     return xa_air_list_to_vec(xa_rev_prepend(r1, xa_obj_unpack_pk(al_wrap((n * 8)), 8, None)))
 
 # Message schedule word `t` of the block at byte offset `off`, from the reversed list `ws` of words `0..t-1`.
+# local
 def xa_xif_sha_w(m, off, t, ws):
     if (t < 16):
         return (al_wrap((al_vec_ref(m, al_wrap((off + al_wrap((4 * t))))) << 24)) | (al_wrap((al_vec_ref(m, al_wrap((off + al_wrap((al_wrap((4 * t)) + 1))))) << 16)) | (al_wrap((al_vec_ref(m, al_wrap((off + al_wrap((al_wrap((4 * t)) + 2))))) << 8)) | al_vec_ref(m, al_wrap((off + al_wrap((al_wrap((4 * t)) + 3))))))))
@@ -3360,6 +3499,7 @@ def xa_xif_sha_w(m, off, t, ws):
         return (al_wrap((al_wrap((w16 + s0)) + al_wrap((w7 + s1)))) & 4294967295)
 
 # The 64 schedule words of the block at `off`, in reverse order.
+# local
 def xa_xif_sha_sched(m, off, t, ws):
     if (t >= 64):
         return ws
@@ -3367,6 +3507,7 @@ def xa_xif_sha_sched(m, off, t, ws):
         return xa_xif_sha_sched(m, off, al_wrap((t + 1)), cons(xa_xif_sha_w(m, off, t, ws), ws))
 
 # Compression rounds `t..63` over the working state `st` (`(a b c d e f g h)`) with schedule vector `w`.
+# local
 def xa_xif_sha_rounds(st, w, t, k):
     if (t >= 64):
         return st
@@ -3388,6 +3529,7 @@ def xa_xif_sha_rounds(st, w, t, k):
         return xa_xif_sha_rounds([(al_wrap((t1 + t2)) & 4294967295), a, b, c, (al_wrap((d + t1)) & 4294967295), e, f, g], w, al_wrap((t + 1)), k)
 
 # Pairwise 32-bit sums of state lists `xs` and `ys`.
+# local
 def xa_xif_sha_add(xs, ys, acc):
     if (xs is None):
         return reverse(acc)
@@ -3395,6 +3537,7 @@ def xa_xif_sha_add(xs, ys, acc):
         return xa_xif_sha_add(tail(xs), tail(ys), cons((al_wrap((head(xs) + head(ys))) & 4294967295), acc))
 
 # Hash state after the blocks of padded message `m` from byte offset `off`.
+# local
 def xa_xif_sha_blocks(m, off, hs, k):
     if (off >= al_len(m)):
         return hs
@@ -3403,6 +3546,7 @@ def xa_xif_sha_blocks(m, off, hs, k):
         return xa_xif_sha_blocks(m, al_wrap((off + 64)), xa_xif_sha_add(hs, xa_xif_sha_rounds(hs, w, 0, k), None), k)
 
 # Eight lowercase hex digits of the 32-bit word `x`, consed onto `acc` for xa-join-rev.
+# local
 def xa_xif_sha_hex8(x, i, acc):
     if (i < 0):
         return acc
@@ -3418,6 +3562,7 @@ def xa_xif_sha256_hex(s):
     return xa_join_rev(xa_xif_sha_hex_loop(hs, None))
 
 # Hex digits of every state word of `hs`, consed in order for xa-join-rev.
+# local
 def xa_xif_sha_hex_loop(hs, acc):
     if (hs is None):
         return acc
@@ -3429,6 +3574,7 @@ def xa_xif_abi_field_p(f, k):
     return (pairp(f) and (symbolp(head(f)) and al_equal(string_downcase(str(head(f))), k)))
 
 # Field `(k ...)` of `abi-entry` record `m`, else nil.
+# local
 def xa_xif_abi_field(m, k):
     if (not pairp(m)):
         return None
@@ -3438,10 +3584,12 @@ def xa_xif_abi_field(m, k):
         return xa_xif_abi_field(tail(m), k)
 
 # True for an `(abi-entry ...)` record form.
+# local
 def xa_xif_abi_entry_p(m):
     return (pairp(m) and (symbolp(head(m)) and al_equal(string_downcase(str(head(m))), "abi-entry")))
 
 # Record fields of `m` (after the head and the two names) without the `obj` field.
+# local
 def xa_xif_abi_no_obj(fs, acc):
     if (fs is None):
         return reverse(acc)
@@ -3460,6 +3608,7 @@ def xa_xif_abi_entry_wsym(m):
     return ("__air_w_" + (xa_xif_abi_entry_h16(m) + ("_" + nth(1, m))))
 
 # True when every element of `xs` is a rep symbol (`val`, `i64`, `f64`).
+# local
 def xa_xif_abi_reps_p(xs):
     if (xs is None):
         return True
@@ -3472,6 +3621,7 @@ def xa_xif_abi_reps_p(xs):
         return None
 
 # True when every element of `xs` is a dropped guard `(I FACT)` with a non-negative index.
+# local
 def xa_xif_abi_guards_p(xs):
     if (xs is None):
         return True
@@ -3486,6 +3636,7 @@ def xa_xif_abi_guards_p(xs):
         return None
 
 # Count `(ngpr . nfp)` representations in rep list `rs`.
+# local
 def xa_xif_abi_cnt_reps(rs, ng, nf):
     if (rs is None):
         return cons(ng, nf)
@@ -3495,6 +3646,7 @@ def xa_xif_abi_cnt_reps(rs, ng, nf):
         return xa_xif_abi_cnt_reps(tail(rs), al_wrap((ng + 1)), nf)
 
 # True when `(k, tgt, ps, rs)` satisfies target-aware worker-kind representation consistency.
+# local
 def xa_xif_abi_worker_kind_ok_p(k, tgt, ps, rs):
     nrs = xa_list_len(rs)
     nps = xa_list_len(ps)
@@ -3660,6 +3812,7 @@ def xa_xif_abi_entry_valid_p(m):
     )
 
 # True for an interface item `(xif-meta (abi-entry ...))`.
+# local
 def xa_xif_abi_item_p(it):
     return (
         (xa_xif_abi_entry_p(nth(1, it)) if pairp(tail(it)) else None)
@@ -3669,6 +3822,7 @@ def xa_xif_abi_item_p(it):
 
 # Items `items` without every stale `abi-entry` record (malformed, another ABI version, or a worker symbol that no
 # longer matches the record), consed in order onto `acc`.
+# local
 def xa_xif_abi_entry_stale_loop(items, acc):
     if (items is None):
         return reverse(acc)
@@ -3687,6 +3841,7 @@ def xa_xif_abi_entry_stale_items(items):
         return items
 
 # True when some item of `items` is an `abi-entry` record.
+# local
 def xa_xif_abi_any_p(items):
     if (items is None):
         return None
@@ -3696,6 +3851,7 @@ def xa_xif_abi_any_p(items):
         return xa_xif_abi_any_p(tail(items))
 
 # Parse a non-negative decimal integer string into a fixnum (defaults to 0 on empty/non-digit input).
+# local
 def xa_xao_parse_uid_loop(s, i, n, acc):
     if (i >= n):
         return acc
@@ -3707,6 +3863,7 @@ def xa_xao_parse_uid_loop(s, i, n, acc):
             return 0
 
 # Convert a unit-index string argument into its non-negative integer unit id.
+# local
 def xa_xao_parse_uid(s):
     if (stringp(s) and (al_len(s) > 0)):
         return xa_xao_parse_uid_loop(s, 0, al_len(s), 0)
@@ -3714,6 +3871,7 @@ def xa_xao_parse_uid(s):
         return 0
 
 # Tail-recursively walk a worklist of form lists to test whether any `(import ...)` declaration appears.
+# local
 def xa_xao_unit_has_import_stk(stk):
     if (stk is None):
         return None
@@ -3733,10 +3891,12 @@ def xa_xao_unit_has_import_stk(stk):
             return xa_xao_unit_has_import_stk(cons(rest, tail(stk)))
 
 # Check whether a unit's top-level or module-body forms contain any `(import ...)` declaration.
+# local
 def xa_xao_unit_has_import_p(forms):
     return xa_xao_unit_has_import_stk([forms])
 
 # Collect lowercase export names from `(export ...)` forms inside a module body into an AVL set.
+# local
 def xa_xao_mod_export_set(body, acc):
     if (pairp(body) is None):
         return acc
@@ -3748,6 +3908,7 @@ def xa_xao_mod_export_set(body, acc):
             return xa_xao_mod_export_set(tail(body), acc)
 
 # Insert each symbol in an `(export ...)` tail into `acc`.
+# local
 def xa_xao_mod_export_syms(xs, acc):
     if (pairp(xs) is None):
         return acc
@@ -3756,6 +3917,7 @@ def xa_xao_mod_export_syms(xs, acc):
         return xa_xao_mod_export_syms(tail(xs), (xa_avl_put(string_downcase(str(x)), True, acc) if (symbolp(x) and (not (x is None))) else acc))
 
 # Return true if any `defmacro` inside a module body is exported, malformed, reserved, nested, or macro-generating.
+# local
 def xa_xao_mod_body_exp_mac_p(body, exps):
     if (pairp(body) is None):
         return None
@@ -3779,6 +3941,7 @@ def xa_xao_mod_body_exp_mac_p(body, exps):
             return xa_xao_mod_body_exp_mac_p(tail(body), exps)
 
 # Return true if `forms` contains any top-level, exported-module, nested, malformed, or macro-generating `defmacro`.
+# local
 def xa_xao_unit_has_exp_mac_p(forms):
     if (pairp(forms) is None):
         return None
@@ -3823,6 +3986,7 @@ def xa_xao_special_form_p(nm):
 
 # Collect top-level (non-module) public def/struct/data/type/defmacro names defined in a unit into a list of lowercase
 # strings; macro names let a sibling's macro-time use of this unit's macro force the full prelude.
+# local
 def xa_xao_collect_pub_defs(forms, acc):
     if (pairp(forms) is None):
         if (acc is None):
@@ -3868,6 +4032,7 @@ def xa_xao_collect_pub_defs(forms, acc):
             return xa_xao_collect_pub_defs(tail(forms), acc)
 
 # Record every non-local, non-special-form evaluated value/type reference from `todo` into AVL set `acc`.
+# local
 def xa_xao_collect_todo_ext_refs(todo, hmap, tmap, mmap, acc):
     if (todo is None):
         return acc

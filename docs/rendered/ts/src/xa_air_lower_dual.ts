@@ -585,7 +585,8 @@ export function xaAirW13bModeOnP(cmod: unknown): unknown {
 }
 
 /** Name of the raw worker of dual-entry function `nm`. */
-export function xaAirLDualWname(nm: unknown): unknown {
+// local
+function xaAirLDualWname(nm: unknown): unknown {
   return ("__air_lam_" + (nm + "_f64"));
 }
 
@@ -618,7 +619,8 @@ export function xaAirLDualRoot(fname: unknown, fnSigs: unknown): unknown {
  * parameter), no local binding of an f64 builtin name (xa-air-l-dual-shadow-p), and not an -O2 inlinable struct field
  * accessor (7c inlines those instead).
  */
-export function xaAirLDualCandP(d: unknown, locals: unknown, exports: unknown, fnSigs: unknown, cmod: unknown, tfn: unknown): unknown {
+// local
+function xaAirLDualCandP(d: unknown, locals: unknown, exports: unknown, fnSigs: unknown, cmod: unknown, tfn: unknown): unknown {
   const nm = nth(0n, d);
   const rg = nth(7n, d);
   return (
@@ -677,7 +679,8 @@ export function xaAirLDualCandP(d: unknown, locals: unknown, exports: unknown, f
  * (xa-air-l-rcc-f64-op-class) as a parameter, a `let`/`let*`/`bind`/`mv-let`/`lambda` binder or a `match` pattern
  * variable: a call of that local would get a raw parameter re-boxed, a new object in place of the caller's.
  */
-export function xaAirLDualShadowP(d: unknown): unknown {
+// local
+function xaAirLDualShadowP(d: unknown): unknown {
   return al_or(
     xaAirLDualBindersOpP(nth(9n, d)),
     () => al_or(
@@ -688,7 +691,8 @@ export function xaAirLDualShadowP(d: unknown): unknown {
 }
 
 /** True when a symbol or string anywhere in the worklist `stk` (a `match` pattern, deep) names an f64 builtin. */
-export function xaAirLDualOpNamesP(stk: unknown): unknown {
+// local
+function xaAirLDualOpNamesP(stk: unknown): unknown {
   if ((stk === null)) {
     return null;
   } else if (pairp(head(stk))) {
@@ -701,7 +705,8 @@ export function xaAirLDualOpNamesP(stk: unknown): unknown {
 }
 
 /** True when binder `b` (a string or symbol) names an f64 builtin the unboxed convention reads as an unboxed use. */
-export function xaAirLDualOpNameP(b: unknown): unknown {
+// local
+function xaAirLDualOpNameP(b: unknown): unknown {
   const h = (stringp(b) ? xaBiName(b) : ((symbolp(b) && (!(b === null))) ? xaBiName(symbolToString(b)) : null));
   return (
     stringp(h) &&
@@ -716,7 +721,8 @@ export function xaAirLDualOpNameP(b: unknown): unknown {
 }
 
 /** True when a form of the worklist `stk` binds an f64 builtin name (xa-air-l-dual-shadow-p). */
-export function xaAirLDualShadowScan(stk: unknown): unknown {
+// local
+function xaAirLDualShadowScan(stk: unknown): unknown {
   if ((stk === null)) {
     return null;
   } else if ((!pairp(head(stk)))) {
@@ -742,7 +748,8 @@ export function xaAirLDualShadowScan(stk: unknown): unknown {
 }
 
 /** True when a binder list `bs` (names, `(name init)` or `((name type) init)` forms) names an f64 builtin. */
-export function xaAirLDualBindersOpP(bs: unknown): unknown {
+// local
+function xaAirLDualBindersOpP(bs: unknown): unknown {
   if ((!pairp(bs))) {
     return xaAirLDualOpNameP(bs);
   } else if (al_truthy(xaAirLDualOpNameP(((!pairp(head(bs))) ? head(bs) : (pairp(head(head(bs))) ? head(head(head(bs))) : head(head(bs))))))) {
@@ -753,7 +760,8 @@ export function xaAirLDualBindersOpP(bs: unknown): unknown {
 }
 
 /** True when the pattern of a `match` clause of `cls` holds an f64 builtin name (a pattern variable). */
-export function xaAirLDualPatternsOpP(cls: unknown): unknown {
+// local
+function xaAirLDualPatternsOpP(cls: unknown): unknown {
   if ((!pairp(cls))) {
     return null;
   } else if ((pairp(head(cls)) && al_truthy(xaAirLDualOpNamesP([head(head(cls))])))) {
@@ -764,7 +772,8 @@ export function xaAirLDualPatternsOpP(cls: unknown): unknown {
 }
 
 /** True when a guard list holds an `f64` scalar guard. */
-export function xaAirLDualF64P(gs: unknown): unknown {
+// local
+function xaAirLDualF64P(gs: unknown): unknown {
   if ((!pairp(gs))) {
     return null;
   } else if (al_equal(head(gs), "f64")) {
@@ -775,7 +784,8 @@ export function xaAirLDualF64P(gs: unknown): unknown {
 }
 
 /** True when `names` is a list of exactly `n` strings. */
-export function xaAirLDualNamesP(names: unknown, n: unknown): unknown {
+// local
+function xaAirLDualNamesP(names: unknown, n: unknown): unknown {
   if ((names === null)) {
     return al_bool((n === 0n));
   } else if (((!pairp(names)) || (!stringp(head(names))))) {
@@ -822,7 +832,8 @@ export function xaAirLDualMerge(ks: unknown, src: unknown, m: unknown): unknown 
 }
 
 /** Set `acc` plus each key of `ks` that set `b` holds (`in-p` true) or lacks (`in-p` nil). */
-export function xaAirLDualFilter(ks: unknown, b: unknown, inP: unknown, acc: unknown): unknown {
+// local
+function xaAirLDualFilter(ks: unknown, b: unknown, inP: unknown, acc: unknown): unknown {
   if ((ks === null)) {
     return acc;
   } else {
@@ -838,7 +849,8 @@ export function xaAirLDualFilter(ks: unknown, b: unknown, inP: unknown, acc: unk
  * Closed-world context `ctx` with escaped set (slot 3) `esc`, boxed-return set (slot 13) `noraw` and set (slot 14)
  * `skip` of the functions only ever entered from outside (xa-air-l-rcc-tail-map).
  */
-export function xaAirLDualCtx(ctx: unknown, esc: unknown, noraw: unknown, skip: unknown): unknown {
+// local
+function xaAirLDualCtx(ctx: unknown, esc: unknown, noraw: unknown, skip: unknown): unknown {
   return [
     al_vec_ref(ctx, 0n),
     al_vec_ref(ctx, 1n),
@@ -873,7 +885,8 @@ export function xaAirLDualSkip(ctx: unknown): unknown {
 }
 
 /** Closed-world W13-B worker name for non-escaped `def-` function `nm` (`_rmv`, `_rmv6` on Win64, or `_cwv2`). */
-export function xaAirW13bCwWname(nm: unknown, sfx: unknown): unknown {
+// local
+function xaAirW13bCwWname(nm: unknown, sfx: unknown): unknown {
   return ("__air_lam_" + (nm + sfx));
 }
 
@@ -881,7 +894,8 @@ export function xaAirW13bCwWname(nm: unknown, sfx: unknown): unknown {
  * Collect closed-world `def-` functions in `cands0` (not in `esc`, not in `duals`, free worker name) eligible for
  * W13-B `raw-mv` (`2 <= retcnt <= 8`) or `raw-f64-v2` (`> 8` raw f64 params on non-Win64), returning `nm -> wname`.
  */
-export function xaAirW13bCwWorkers(defs: unknown, cands0: unknown, esc: unknown, duals: unknown, fs: unknown, win64P: unknown, acc: unknown): unknown {
+// local
+function xaAirW13bCwWorkers(defs: unknown, cands0: unknown, esc: unknown, duals: unknown, fs: unknown, win64P: unknown, acc: unknown): unknown {
   if ((defs === null)) {
     return acc;
   } else {
@@ -921,7 +935,8 @@ export function xaAirW13bCwWorkers(defs: unknown, cands0: unknown, esc: unknown,
 }
 
 /** Tag a worker function's `fn-sigs` entry with internal `'w13b-worker` marker and `kind` (never set on user fns). */
-export function xaAirW13bMarkWorkerSig(sig: unknown, kind: unknown): unknown {
+// local
+function xaAirW13bMarkWorkerSig(sig: unknown, kind: unknown): unknown {
   return [
     nth(0n, sig),
     nth(1n, sig),
@@ -948,7 +963,8 @@ export function xaAirW13bDefAttrs(fname: unknown, fnsigs: unknown, attrs: unknow
 }
 
 /** Redirect `fn-sigs` entries for closed-world `def-` workers `ks` (`nm -> wn`) via `'dual wn` (no boxed wrapper). */
-export function xaAirW13bCwSigs(ks: unknown, cwm: unknown, fs: unknown): unknown {
+// local
+function xaAirW13bCwSigs(ks: unknown, cwm: unknown, fs: unknown): unknown {
   if ((ks === null)) {
     return fs;
   } else {
@@ -977,7 +993,8 @@ export function xaAirW13bNNils(n: unknown, acc: unknown): unknown {
  * Tiny unreachable stub for a closed-world `def-` redirected to its worker `wn` (keeps `xfn_<fid>` defined for
  * static `fnclos` entries without calling `wn`).
  */
-export function xaAirW13bCwStub(d: unknown): unknown {
+// local
+function xaAirW13bCwStub(d: unknown): unknown {
   const rc = nth(2n, d);
   const body = ((numberp(rc) && (rc >= 2n)) ? [cons(sym("values"), xaAirW13bNNils(rc, null))] : [null]);
   return xaDwsDefKeep(
@@ -987,7 +1004,8 @@ export function xaAirW13bCwStub(d: unknown): unknown {
 }
 
 /** Emit the unreachable stub + closed-world worker `wn` for every definition in `rdefs` whose name is in `cwm`. */
-export function xaAirW13bCwRenameDefs(rdefs: unknown, cwm: unknown, acc: unknown): unknown {
+// local
+function xaAirW13bCwRenameDefs(rdefs: unknown, cwm: unknown, acc: unknown): unknown {
   if ((rdefs === null)) {
     return reverse(acc);
   } else {
@@ -1047,7 +1065,8 @@ export function xaAirLDualFinish(defs: unknown, sqs: unknown, sr: unknown, dset:
 }
 
 /** Map of each string definition name of `defs` to the set of definitions its body tail-calls (xa-air-l-rcc-tails). */
-export function xaAirLDualTailCallees(defs: unknown, fnSigs: unknown, acc: unknown): unknown {
+// local
+function xaAirLDualTailCallees(defs: unknown, fnSigs: unknown, acc: unknown): unknown {
   if ((defs === null)) {
     return acc;
   } else {
@@ -1064,7 +1083,8 @@ export function xaAirLDualTailCallees(defs: unknown, fnSigs: unknown, acc: unkno
  * Set `seen` plus the names of worklist `ks` and, transitively, the definitions they tail-call (`tm`,
  * xa-air-l-dual-tail-callees).
  */
-export function xaAirLDualTailReach(ks: unknown, tm: unknown, seen: unknown): unknown {
+// local
+function xaAirLDualTailReach(ks: unknown, tm: unknown, seen: unknown): unknown {
   if ((ks === null)) {
     return seen;
   } else if (al_truthy(xaSbHasP(head(ks), seen))) {
@@ -1076,7 +1096,8 @@ export function xaAirLDualTailReach(ks: unknown, tm: unknown, seen: unknown): un
 }
 
 /** The names among `ks` that the representation table `fs` gives a raw parameter or return, as a set. */
-export function xaAirLDualChosen(ks: unknown, fs: unknown, acc: unknown): unknown {
+// local
+function xaAirLDualChosen(ks: unknown, fs: unknown, acc: unknown): unknown {
   if ((ks === null)) {
     return acc;
   } else {
@@ -1088,7 +1109,8 @@ export function xaAirLDualChosen(ks: unknown, fs: unknown, acc: unknown): unknow
  * Signatures with each dual-entry function `nm` of `ks` boxed again, its slots 6..7 (`'dual W`) sending direct calls
  * to the worker `W`, which carries `nm`'s representation (marked `'w13b-worker` only when `w13b-p` is true).
  */
-export function xaAirLDualSigsOpts(ks: unknown, fs: unknown, w13bP: unknown): unknown {
+// local
+function xaAirLDualSigsOpts(ks: unknown, fs: unknown, w13bP: unknown): unknown {
   if ((ks === null)) {
     return fs;
   } else {
@@ -1107,7 +1129,8 @@ export function xaAirLDualSigsOpts(ks: unknown, fs: unknown, w13bP: unknown): un
  * Definitions `rdefs` (rewritten from `defs`, in order) with each dual-entry function replaced by its wrapper and then
  * its worker, so the worker's code directly follows the wrapper's; the worker passes the shared W13-C guard-elision hook.
  */
-export function xaAirLDualSplit(defs: unknown, rdefs: unknown, duals: unknown, cmod: unknown, acc: unknown): unknown {
+// local
+function xaAirLDualSplit(defs: unknown, rdefs: unknown, duals: unknown, cmod: unknown, acc: unknown): unknown {
   if ((defs === null)) {
     return reverse(acc);
   } else {
@@ -1156,7 +1179,8 @@ export function xaAirLDualWrapper(d: unknown, cmod: unknown): unknown {
 }
 
 /** Symbols of parameter names, in order. */
-export function xaAirLDualSyms(names: unknown, acc: unknown): unknown {
+// local
+function xaAirLDualSyms(names: unknown, acc: unknown): unknown {
   if ((names === null)) {
     return reverse(acc);
   } else {
@@ -1168,7 +1192,8 @@ export function xaAirLDualSyms(names: unknown, acc: unknown): unknown {
  * Set of the definitions of `defs` whose result may be an existing object (class not empty): the least fixpoint of the
  * classes, so a cycle of definitions with fresh leaves stays fresh. When the fuel runs out every definition counts.
  */
-export function xaAirLDualSharedSet(defs: unknown): unknown {
+// local
+function xaAirLDualSharedSet(defs: unknown): unknown {
   const dn = xaAirLDualDefSet(defs, new Map());
   const lk = xaAirLDualLeakMap(defs, dn, new Map());
   const cls = xaAirLDualClassFix(defs, dn, lk, new Map(), al_wrap((al_wrap((2n * xaListLen(defs))) + 4n)));
@@ -1179,13 +1204,15 @@ export function xaAirLDualSharedSet(defs: unknown): unknown {
  * The definitions of `defs` whose classes those of the definitions named `ks` can depend on: those and, transitively,
  * every definition whose name occurs in their bodies.
  */
-export function xaAirLDualRelevant(defs: unknown, ks: unknown): unknown {
+// local
+function xaAirLDualRelevant(defs: unknown, ks: unknown): unknown {
   const dm = xaAirLDualBodyMap(defs, new Map());
   return xaAirLDualKeepDefs(defs, xaAirLDualReach(ks, dm, new Map()), null);
 }
 
 /** Map of each string definition name of `defs` to the list of its bodies (a name may be defined twice). */
-export function xaAirLDualBodyMap(defs: unknown, acc: unknown): unknown {
+// local
+function xaAirLDualBodyMap(defs: unknown, acc: unknown): unknown {
   if ((defs === null)) {
     return acc;
   } else if (stringp(nth(0n, head(defs)))) {
@@ -1196,7 +1223,8 @@ export function xaAirLDualBodyMap(defs: unknown, acc: unknown): unknown {
 }
 
 /** Set `seen` plus the names of worklist `ks` and, transitively, every definition name of `dm` in their bodies. */
-export function xaAirLDualReach(ks: unknown, dm: unknown, seen: unknown): unknown {
+// local
+function xaAirLDualReach(ks: unknown, dm: unknown, seen: unknown): unknown {
   if ((ks === null)) {
     return seen;
   } else if ((al_truthy(xaSbHasP(head(ks), seen)) || (!(al_truthy(xaSbHasP(head(ks), dm)))))) {
@@ -1207,7 +1235,8 @@ export function xaAirLDualReach(ks: unknown, dm: unknown, seen: unknown): unknow
 }
 
 /** Worklist `ks` plus each definition name of `dm` not yet `seen` that occurs anywhere in the forms of worklist `stk`. */
-export function xaAirLDualNamesIn(stk: unknown, dm: unknown, seen: unknown, ks: unknown): unknown {
+// local
+function xaAirLDualNamesIn(stk: unknown, dm: unknown, seen: unknown, ks: unknown): unknown {
   if ((stk === null)) {
     return ks;
   } else if (pairp(head(stk))) {
@@ -1221,7 +1250,8 @@ export function xaAirLDualNamesIn(stk: unknown, dm: unknown, seen: unknown, ks: 
 }
 
 /** The definitions of `defs` named in set `keep`, in order. */
-export function xaAirLDualKeepDefs(defs: unknown, keep: unknown, acc: unknown): unknown {
+// local
+function xaAirLDualKeepDefs(defs: unknown, keep: unknown, acc: unknown): unknown {
   if ((defs === null)) {
     return reverse(acc);
   } else if ((stringp(nth(0n, head(defs))) && al_truthy(xaSbHasP(nth(0n, head(defs)), keep)))) {
@@ -1232,7 +1262,8 @@ export function xaAirLDualKeepDefs(defs: unknown, keep: unknown, acc: unknown): 
 }
 
 /** Set of the string names of `defs`. */
-export function xaAirLDualDefSet(defs: unknown, acc: unknown): unknown {
+// local
+function xaAirLDualDefSet(defs: unknown, acc: unknown): unknown {
   if ((defs === null)) {
     return acc;
   } else if (stringp(nth(0n, head(defs)))) {
@@ -1246,7 +1277,8 @@ export function xaAirLDualDefSet(defs: unknown, acc: unknown): unknown {
  * Iterate xa-air-l-dual-class-round over `defs` (names `dn`, leaky parameters `lk`) until no class `cls` (name ->
  * non-empty index list or `'all`) grows.
  */
-export function xaAirLDualClassFix(defs: unknown, dn: unknown, lk: unknown, cls: unknown, fuel: unknown): unknown {
+// local
+function xaAirLDualClassFix(defs: unknown, dn: unknown, lk: unknown, cls: unknown, fuel: unknown): unknown {
   const r = xaAirLDualClassRound(defs, dn, lk, cls, null);
   if ((tail(r) === null)) {
     return head(r);
@@ -1258,7 +1290,8 @@ export function xaAirLDualClassFix(defs: unknown, dn: unknown, lk: unknown, cls:
 }
 
 /** Map of every name of `ks` to `'all`. */
-export function xaAirLDualAllMap(ks: unknown, acc: unknown): unknown {
+// local
+function xaAirLDualAllMap(ks: unknown, acc: unknown): unknown {
   if ((ks === null)) {
     return acc;
   } else {
@@ -1270,7 +1303,8 @@ export function xaAirLDualAllMap(ks: unknown, acc: unknown): unknown {
  * One round: reclass each definition of `defs` from the classes `cls` (`'all` for one that binds an f64 builtin name,
  * which the use counts of xa-air-l-dual-clear-p would misread). Returns `(cls . changed)`.
  */
-export function xaAirLDualClassRound(defs: unknown, dn: unknown, lk: unknown, cls: unknown, changed: unknown): unknown {
+// local
+function xaAirLDualClassRound(defs: unknown, dn: unknown, lk: unknown, cls: unknown, changed: unknown): unknown {
   if ((defs === null)) {
     return cons(cls, changed);
   } else {
@@ -1284,7 +1318,8 @@ export function xaAirLDualClassRound(defs: unknown, dn: unknown, lk: unknown, cl
 }
 
 /** Class `c`, or `'all` when it may hand back a parameter of `leaky` (indices, xa-air-l-dual-leak-map). */
-export function xaAirLDualUnleaked(c: unknown, leaky: unknown): unknown {
+// local
+function xaAirLDualUnleaked(c: unknown, leaky: unknown): unknown {
   if ((pairp(c) && al_truthy(xaAirLDualAnyIxP(c, leaky)))) {
     return sym("all");
   } else {
@@ -1293,7 +1328,8 @@ export function xaAirLDualUnleaked(c: unknown, leaky: unknown): unknown {
 }
 
 /** True when an index of list `xs` is in list `ys`. */
-export function xaAirLDualAnyIxP(xs: unknown, ys: unknown): unknown {
+// local
+function xaAirLDualAnyIxP(xs: unknown, ys: unknown): unknown {
   if ((xs === null)) {
     return null;
   } else if (al_truthy(xaAirLDualHasIxP(head(xs), ys))) {
@@ -1307,7 +1343,8 @@ export function xaAirLDualAnyIxP(xs: unknown, ys: unknown): unknown {
  * Map of each string definition name of `defs` to the indices of the parameters its body may keep or pass on (a use
  * that is neither a tail result, an unboxed f64 operand nor an argument of a tail call of a definition of `dn`).
  */
-export function xaAirLDualLeakMap(defs: unknown, dn: unknown, acc: unknown): unknown {
+// local
+function xaAirLDualLeakMap(defs: unknown, dn: unknown, acc: unknown): unknown {
   if ((defs === null)) {
     return acc;
   } else {
@@ -1326,7 +1363,8 @@ export function xaAirLDualLeakMap(defs: unknown, dn: unknown, acc: unknown): unk
 }
 
 /** Indices from `i` of the names of `names` with another use in the forms `body` (xa-air-l-dual-leak-map), onto `acc`. */
-export function xaAirLDualLeaky(names: unknown, body: unknown, dn: unknown, i: unknown, acc: unknown): unknown {
+// local
+function xaAirLDualLeaky(names: unknown, body: unknown, dn: unknown, i: unknown, acc: unknown): unknown {
   if ((!pairp(names))) {
     return acc;
   } else {
@@ -1344,7 +1382,8 @@ export function xaAirLDualLeaky(names: unknown, body: unknown, dn: unknown, i: u
  * that end the function (not a `cond` test or an `and`/`or` operand before the last), onto `acc`: such a call hands
  * the argument back only as its callee's class says.
  */
-export function xaAirLDualTailargs(stk: unknown, n: unknown, dn: unknown, acc: unknown): unknown {
+// local
+function xaAirLDualTailargs(stk: unknown, n: unknown, dn: unknown, acc: unknown): unknown {
   if ((stk === null)) {
     return acc;
   } else {
@@ -1375,7 +1414,8 @@ export function xaAirLDualTailargs(stk: unknown, n: unknown, dn: unknown, acc: u
 }
 
 /** Worklist `stk` plus the last form of each clause of `cls` that has a body (a test-only `cond` clause has none). */
-export function xaAirLDualBodyLasts(cls: unknown, stk: unknown): unknown {
+// local
+function xaAirLDualBodyLasts(cls: unknown, stk: unknown): unknown {
   if ((!pairp(cls))) {
     return stk;
   } else if ((pairp(head(cls)) && pairp(tail(head(cls))))) {
@@ -1386,7 +1426,8 @@ export function xaAirLDualBodyLasts(cls: unknown, stk: unknown): unknown {
 }
 
 /** Worklist `((form . bound))` of definition `d`: its last body form, with each parameter bound to `(index . guard)`. */
-export function xaAirLDualTailItems(d: unknown): unknown {
+// local
+function xaAirLDualTailItems(d: unknown): unknown {
   if (pairp(nth(4n, d))) {
     return [
       cons(
@@ -1400,7 +1441,8 @@ export function xaAirLDualTailItems(d: unknown): unknown {
 }
 
 /** Map `acc` plus each parameter name of `names` (from index `i`) bound to `(i . guard)` (guard `t` when it has none). */
-export function xaAirLDualParamGuards(names: unknown, gs: unknown, i: unknown, acc: unknown): unknown {
+// local
+function xaAirLDualParamGuards(names: unknown, gs: unknown, i: unknown, acc: unknown): unknown {
   if ((!pairp(names))) {
     return acc;
   } else {
@@ -1422,7 +1464,8 @@ export function xaAirLDualBindNames(xs: unknown, acc: unknown): unknown {
 }
 
 /** Map `acc` plus the name binder `b` introduces. */
-export function xaAirLDualBindOne(b: unknown, acc: unknown): unknown {
+// local
+function xaAirLDualBindOne(b: unknown, acc: unknown): unknown {
   if (stringp(b)) {
     return xaSbPut(b, true, acc);
   } else if ((symbolp(b) && (!(b === null)))) {
@@ -1440,7 +1483,8 @@ export function xaAirLDualBindOne(b: unknown, acc: unknown): unknown {
  * `(index . guard)`, a clear `let` local to `('let init . bound)` (xa-air-l-dual-let-binds), any other binder to `t`),
  * which also shadow call heads.
  */
-export function xaAirLDualClassP(stk: unknown, dn: unknown, cls: unknown, acc: unknown): unknown {
+// local
+function xaAirLDualClassP(stk: unknown, dn: unknown, cls: unknown, acc: unknown): unknown {
   if (((stk === null) || al_eq(acc, sym("all")))) {
     return acc;
   } else {
@@ -1488,7 +1532,8 @@ export function xaAirLDualClassP(stk: unknown, dn: unknown, cls: unknown, acc: u
 }
 
 /** Index list `acc` with `i` added. */
-export function xaAirLDualAddIx(i: unknown, acc: unknown): unknown {
+// local
+function xaAirLDualAddIx(i: unknown, acc: unknown): unknown {
   if (al_truthy(xaAirLDualHasIxP(i, acc))) {
     return acc;
   } else {
@@ -1508,7 +1553,8 @@ export function xaAirLDualHasIxP(i: unknown, xs: unknown): unknown {
 }
 
 /** Worklist `stk` plus an item for each argument of `args` at an index of `ix` (a callee may hand those back). */
-export function xaAirLDualArgItems(ix: unknown, args: unknown, bd: unknown, stk: unknown): unknown {
+// local
+function xaAirLDualArgItems(ix: unknown, args: unknown, bd: unknown, stk: unknown): unknown {
   if ((ix === null)) {
     return stk;
   } else {
@@ -1517,7 +1563,8 @@ export function xaAirLDualArgItems(ix: unknown, args: unknown, bd: unknown, stk:
 }
 
 /** True for a builtin whose every result is a newly boxed float, or that never returns (`error`). */
-export function xaAirLDualFreshOpP(bn: unknown): unknown {
+// local
+function xaAirLDualFreshOpP(bn: unknown): unknown {
   return (
     stringp(bn) &&
     (
@@ -1591,7 +1638,8 @@ export function xaAirLDualFreshOpP(bn: unknown): unknown {
  * True when `x` is never a float (so `(f64 x)` boxes a new one rather than returning `x`): an integer literal, a
  * parameter guarded as an integer, or a fixnum builtin call (no local or user definition `dn` of that name).
  */
-export function xaAirLDualIntP(x: unknown, bd: unknown, dn: unknown): unknown {
+// local
+function xaAirLDualIntP(x: unknown, bd: unknown, dn: unknown): unknown {
   if (numberp(x)) {
     return true;
   } else if (symbolp(x)) {
@@ -1626,7 +1674,8 @@ export function xaAirLDualIntP(x: unknown, bd: unknown, dn: unknown): unknown {
  * Worklist items for the values form `e` (builtin head name `bn`, bound names `bd`, definition names `dn`) may return,
  * or `'bad` for a form this walk does not follow.
  */
-export function xaAirLDualTails(e: unknown, bn: unknown, bd: unknown, dn: unknown): unknown {
+// local
+function xaAirLDualTails(e: unknown, bn: unknown, bd: unknown, dn: unknown): unknown {
   if (al_equal(bn, "if")) {
     if ((xaListLen(e) === 4n)) {
       return [cons(nth(2n, e), bd), cons(nth(3n, e), bd)];
@@ -1663,7 +1712,8 @@ export function xaAirLDualTails(e: unknown, bn: unknown, bd: unknown, dn: unknow
 }
 
 /** Items for the last forms of `cond` (`test-p`: a clause without a body yields its test) or `case` clauses `cls`. */
-export function xaAirLDualClauseTails(cls: unknown, bd: unknown, testP: unknown, acc: unknown): unknown {
+// local
+function xaAirLDualClauseTails(cls: unknown, bd: unknown, testP: unknown, acc: unknown): unknown {
   if ((cls === null)) {
     return acc;
   } else if (((!pairp(head(cls))) || ((!al_truthy(testP)) && (!pairp(tail(head(cls))))))) {
@@ -1674,7 +1724,8 @@ export function xaAirLDualClauseTails(cls: unknown, bd: unknown, testP: unknown,
 }
 
 /** One item for the last form of body `forms`, or `'bad` when it is empty. */
-export function xaAirLDualLast(forms: unknown, bd: unknown): unknown {
+// local
+function xaAirLDualLast(forms: unknown, bd: unknown): unknown {
   if (pairp(forms)) {
     return [cons(head(reverse(forms)), bd)];
   } else {
@@ -1687,7 +1738,8 @@ export function xaAirLDualLast(forms: unknown, bd: unknown): unknown {
  * map outside the form): a binder clear in its scope (xa-air-l-dual-clear-p) maps to `('let init . bound)`, so a
  * result through it is its initial form's, any other to `t`.
  */
-export function xaAirLDualLetBinds(bs: unknown, body: unknown, star: unknown, bd0: unknown, bd: unknown, dn: unknown): unknown {
+// local
+function xaAirLDualLetBinds(bs: unknown, body: unknown, star: unknown, bd0: unknown, bd: unknown, dn: unknown): unknown {
   if ((!pairp(bs))) {
     return bd;
   } else {
@@ -1724,12 +1776,14 @@ export function xaAirLDualBinderName(b: unknown): unknown {
  * tail result of `body` or a direct operand of an unboxed f64 builtin, so its object can leave only as the result. Any
  * other use, a rebinding included, counts against it.
  */
-export function xaAirLDualClearP(n: unknown, scope: unknown, body: unknown, dn: unknown): unknown {
+// local
+function xaAirLDualClearP(n: unknown, scope: unknown, body: unknown, dn: unknown): unknown {
   return al_bool((xaAirLDualOcc(scope, n, 0n) === al_wrap((xaAirLDualSafe(scope, n, dn, 0n) + xaAirLDualTailc(xaAirLDualPushLast(body, null), n, 0n)))));
 }
 
 /** Occurrences of the symbol named `n` anywhere in the forms of worklist `stk`, onto `acc`. */
-export function xaAirLDualOcc(stk: unknown, n: unknown, acc: unknown): unknown {
+// local
+function xaAirLDualOcc(stk: unknown, n: unknown, acc: unknown): unknown {
   if ((stk === null)) {
     return acc;
   } else if (pairp(head(stk))) {
@@ -1745,7 +1799,8 @@ export function xaAirLDualOcc(stk: unknown, n: unknown, acc: unknown): unknown {
  * Occurrences of the symbol named `n` in the forms of worklist `stk` as a direct operand of an f64 builtin that the
  * unboxed convention consumes unboxed (xa-air-l-rcc-f64-op-class) and that neither keeps nor returns it.
  */
-export function xaAirLDualSafe(stk: unknown, n: unknown, dn: unknown, acc: unknown): unknown {
+// local
+function xaAirLDualSafe(stk: unknown, n: unknown, dn: unknown, acc: unknown): unknown {
   if ((stk === null)) {
     return acc;
   } else if ((!pairp(head(stk)))) {
@@ -1765,7 +1820,8 @@ export function xaAirLDualSafe(stk: unknown, n: unknown, dn: unknown, acc: unkno
 }
 
 /** Elements of `xs` that are the symbol named `n`, onto `acc`. */
-export function xaAirLDualOccArgs(xs: unknown, n: unknown, acc: unknown): unknown {
+// local
+function xaAirLDualOccArgs(xs: unknown, n: unknown, acc: unknown): unknown {
   if ((!pairp(xs))) {
     return acc;
   } else {
@@ -1774,7 +1830,8 @@ export function xaAirLDualOccArgs(xs: unknown, n: unknown, acc: unknown): unknow
 }
 
 /** True when `x` is the symbol named `n`. */
-export function xaAirLDualSymIsP(x: unknown, n: unknown): unknown {
+// local
+function xaAirLDualSymIsP(x: unknown, n: unknown): unknown {
   return (symbolp(x) && (al_bool((!(x === null))) && al_equal(symbolToString(x), n)));
 }
 
@@ -1782,7 +1839,8 @@ export function xaAirLDualSymIsP(x: unknown, n: unknown): unknown {
  * Tail results of the forms of worklist `stk` that are the symbol named `n`, onto `acc` (the tail positions of
  * xa-air-l-dual-tails).
  */
-export function xaAirLDualTailc(stk: unknown, n: unknown, acc: unknown): unknown {
+// local
+function xaAirLDualTailc(stk: unknown, n: unknown, acc: unknown): unknown {
   if ((stk === null)) {
     return acc;
   } else {
@@ -1815,7 +1873,8 @@ export function xaAirLDualTailc(stk: unknown, n: unknown, acc: unknown): unknown
 }
 
 /** Worklist `stk` plus the last form of each clause of `cls` (its test when it has no body). */
-export function xaAirLDualClauseLasts(cls: unknown, stk: unknown): unknown {
+// local
+function xaAirLDualClauseLasts(cls: unknown, stk: unknown): unknown {
   if ((!pairp(cls))) {
     return stk;
   } else if (pairp(head(cls))) {
@@ -1826,7 +1885,8 @@ export function xaAirLDualClauseLasts(cls: unknown, stk: unknown): unknown {
 }
 
 /** Worklist `stk` plus the last form of `forms`. */
-export function xaAirLDualPushLast(forms: unknown, stk: unknown): unknown {
+// local
+function xaAirLDualPushLast(forms: unknown, stk: unknown): unknown {
   if (pairp(forms)) {
     return cons(head(reverse(forms)), stk);
   } else {
@@ -1846,7 +1906,8 @@ export function xaAirLDualFpCap(cmod: unknown): unknown {
 }
 
 /** Tier-1 FP register ceiling (non-self tailcalls demote Tier-2 callees to this limit): 6 Win64, 16 AArch64, 15 SysV. */
-export function xaAirLDualT1Cap(cmod: unknown): unknown {
+// local
+function xaAirLDualT1Cap(cmod: unknown): unknown {
   const td = xaCmodTargetDesc(cmod);
   if (al_truthy(xaTgtWin64AbiP(td))) {
     return 6n;
@@ -1907,7 +1968,8 @@ export function xaAirLRccPushLast(body: unknown, stk: unknown): unknown {
 }
 
 /** Demote Tier-2 (`> t1-cap`) raw `f64` parameters on any callee reached by a non-self tail call in `defs`. */
-export function xaAirLDualDemoteT2Tails(defs: unknown, fs: unknown, t1Cap: unknown): unknown {
+// local
+function xaAirLDualDemoteT2Tails(defs: unknown, fs: unknown, t1Cap: unknown): unknown {
   const cands = xaAirLDualT2Cands(defs, fs, t1Cap, new Map());
   if ((al_len(cands) === 0n)) {
     return fs;
@@ -1919,7 +1981,8 @@ export function xaAirLDualDemoteT2Tails(defs: unknown, fs: unknown, t1Cap: unkno
 }
 
 /** Helper loop for xa-air-l-dual-demote-t2-tails: cap raw `f64` params of non-self tail-called callees at `t1-cap`. */
-export function xaAirLDualDemoteT2Loop(ks: unknown, tmap: unknown, t1Cap: unknown, fs: unknown): unknown {
+// local
+function xaAirLDualDemoteT2Loop(ks: unknown, tmap: unknown, t1Cap: unknown, fs: unknown): unknown {
   if ((ks === null)) {
     return fs;
   } else {
@@ -1940,7 +2003,8 @@ export function xaAirLDualDemoteT2Loop(ks: unknown, tmap: unknown, t1Cap: unknow
 }
 
 /** True when list `ks` contains a name other than `self`. */
-export function xaAirLDualHasOtherKeyP(ks: unknown, self: unknown): unknown {
+// local
+function xaAirLDualHasOtherKeyP(ks: unknown, self: unknown): unknown {
   if ((ks === null)) {
     return null;
   } else if ((!(al_equal(head(ks), self)))) {
@@ -1951,7 +2015,8 @@ export function xaAirLDualHasOtherKeyP(ks: unknown, self: unknown): unknown {
 }
 
 /** Count `"f64"` entries in representation list `ptys`. */
-export function xaAirLDualCountF64(ptys: unknown, acc: unknown): unknown {
+// local
+function xaAirLDualCountF64(ptys: unknown, acc: unknown): unknown {
   if ((ptys === null)) {
     return acc;
   } else if (al_equal(head(ptys), "f64")) {
@@ -1995,7 +2060,8 @@ export function xaAirDualStrMemP(s: unknown, xs: unknown): unknown {
 }
 
 /** True when single convention atom `x` (symbol or string) equals `tag`. */
-export function xaAirIntConvAtomP(x: unknown, tag: unknown): unknown {
+// local
+function xaAirIntConvAtomP(x: unknown, tag: unknown): unknown {
   if (symbolp(x)) {
     return al_equal(symbolToString(x), tag);
   } else if (stringp(x)) {
@@ -2006,7 +2072,8 @@ export function xaAirIntConvAtomP(x: unknown, tag: unknown): unknown {
 }
 
 /** True when convention descriptor `conv` (symbol, string, or list of them) includes `tag`. */
-export function xaAirIntConvHasP(conv: unknown, tag: unknown): unknown {
+// local
+function xaAirIntConvHasP(conv: unknown, tag: unknown): unknown {
   if ((conv === null)) {
     return null;
   } else if (pairp(conv)) {
@@ -2021,7 +2088,8 @@ export function xaAirIntConvHasP(conv: unknown, tag: unknown): unknown {
 }
 
 /** True when RA target `target` is AArch64. */
-export function xaAirIntA64P(target: unknown): unknown {
+// local
+function xaAirIntA64P(target: unknown): unknown {
   return (vecp(target) && al_equal(xaAirRaTgtName(target), "aarch64"));
 }
 
@@ -2034,7 +2102,8 @@ export function xaAirIntWin64P(target: unknown): unknown {
 }
 
 /** True when any representation in `reps` is SIMD (disqualifies scalar `raw-f64-v2` layout). */
-export function xaAirIntHasSimdP(reps: unknown): unknown {
+// local
+function xaAirIntHasSimdP(reps: unknown): unknown {
   if ((reps === null)) {
     return null;
   } else if (al_eq(xaAirRaRepKind(xaAirRaNormRep(head(reps))), sym("simd"))) {
@@ -2045,7 +2114,8 @@ export function xaAirIntHasSimdP(reps: unknown): unknown {
 }
 
 /** GPR argument registers the direct conventions fill before TC `extra-args` (8 on AArch64, 6 on x86-64). */
-export function xaAirIntGprArgCount(target: unknown): unknown {
+// local
+function xaAirIntGprArgCount(target: unknown): unknown {
   if (al_truthy(xaAirIntA64P(target))) {
     return 8n;
   } else {
@@ -2057,7 +2127,8 @@ export function xaAirIntGprArgCount(target: unknown): unknown {
  * FP argument registers the legacy conventions fill before TC `extra-args`: the first 8 FP registers of `target`, or
  * all of them when it has fewer (6 on Win64).
  */
-export function xaAirIntFpArgCount(target: unknown): unknown {
+// local
+function xaAirIntFpArgCount(target: unknown): unknown {
   const n = xaListLen(xaAirRaTgtFp(target));
   if ((n < 8n)) {
     return n;
@@ -2070,7 +2141,8 @@ export function xaAirIntFpArgCount(target: unknown): unknown {
  * FP argument register count under `raw-f64-v2`: 16 on AArch64 (`d0..d7, d16..d23`), 15 on x86-64 SysV
  * (`xmm0..xmm14`), 6 on Win64.
  */
-export function xaAirIntFpV2Count(target: unknown): unknown {
+// local
+function xaAirIntFpV2Count(target: unknown): unknown {
   if (al_truthy(xaAirIntWin64P(target))) {
     return 6n;
   } else if (al_truthy(xaAirIntA64P(target))) {
@@ -2086,7 +2158,8 @@ export function xaAirIntFpV2Count(target: unknown): unknown {
 }
 
 /** Argument entries `(gpr I)`, `(fp REG)` or `(extra E RK)` of the ordered reps `reps` under legacy conventions. */
-export function xaAirIntArgEntries(reps: unknown, target: unknown, gidx: unknown, fidx: unknown, eidx: unknown, acc: unknown): unknown {
+// local
+function xaAirIntArgEntries(reps: unknown, target: unknown, gidx: unknown, fidx: unknown, eidx: unknown, acc: unknown): unknown {
   if ((reps === null)) {
     return acc;
   } else {
@@ -2105,7 +2178,8 @@ export function xaAirIntArgEntries(reps: unknown, target: unknown, gidx: unknown
 }
 
 /** Argument entries under `raw-f64-v2`: Tier-1 FP regs up to `fcap`, Tier-2 `(tier2 J)` for `fcap..31`, `(boxed)` >= 32. */
-export function xaAirIntArgEntriesV2(reps: unknown, target: unknown, fcap: unknown, gcap: unknown, gidx: unknown, fidx: unknown, t2idx: unknown, eidx: unknown, acc: unknown): unknown {
+// local
+function xaAirIntArgEntriesV2(reps: unknown, target: unknown, fcap: unknown, gcap: unknown, gidx: unknown, fidx: unknown, t2idx: unknown, eidx: unknown, acc: unknown): unknown {
   if ((reps === null)) {
     return cons(acc, t2idx);
   } else {
@@ -2126,7 +2200,8 @@ export function xaAirIntArgEntriesV2(reps: unknown, target: unknown, fcap: unkno
 }
 
 /** Result entries `(gpr R)`, `(fp REG)`, `(mv-root K)` or overflow markers of ordered result reps `reps`. */
-export function xaAirIntRetEntriesEx(reps: unknown, target: unknown, rawMvP: unknown, fretCap: unknown, gidx: unknown, fidx: unknown, acc: unknown): unknown {
+// local
+function xaAirIntRetEntriesEx(reps: unknown, target: unknown, rawMvP: unknown, fretCap: unknown, gidx: unknown, fidx: unknown, acc: unknown): unknown {
   if ((reps === null)) {
     return acc;
   } else {
@@ -2276,7 +2351,8 @@ export function xaAirIntParamTypes(params: unknown, acc: unknown): unknown {
 }
 
 /** Representations of the entry-block parameter vreg ids `params` in `vregs` (unknown ones as "val"), onto `acc`. */
-export function xaAirIntMfnParamReps(vregs: unknown, params: unknown, acc: unknown): unknown {
+// local
+function xaAirIntMfnParamReps(vregs: unknown, params: unknown, acc: unknown): unknown {
   if ((params === null)) {
     return acc;
   } else {
@@ -2336,7 +2412,8 @@ export function xaAirIntTermLayout(tm: unknown, tmOp: unknown, fnLay: unknown, t
 }
 
 /** Format ordered `(POS REP CLASS LOC)` rows for parameter or result vector `svec` and rep list `reps`. */
-export function xaAirDualDescRows(reps: unknown, svec: unknown, pos: unknown, acc: unknown): unknown {
+// local
+function xaAirDualDescRows(reps: unknown, svec: unknown, pos: unknown, acc: unknown): unknown {
   if (((reps === null) || (pos >= al_len(svec)))) {
     return reverse(acc);
   } else {
@@ -2348,7 +2425,8 @@ export function xaAirDualDescRows(reps: unknown, svec: unknown, pos: unknown, ac
 }
 
 /** Stage-0 32-bit FNV-1a hash of string `s` starting from seed `h` (used for deterministic 16-hex worker-sym aliases). */
-export function xaAirDualFnv32(s: unknown, i: unknown, n: unknown, h: unknown): unknown {
+// local
+function xaAirDualFnv32(s: unknown, i: unknown, n: unknown, h: unknown): unknown {
   if ((i >= n)) {
     return h;
   } else {
@@ -2357,7 +2435,8 @@ export function xaAirDualFnv32(s: unknown, i: unknown, n: unknown, h: unknown): 
 }
 
 /** Format unsigned 32-bit integer `v` as 8 lowercase hex characters. */
-export function xaAirDualHex8(v: unknown, i: unknown, acc: unknown): unknown {
+// local
+function xaAirDualHex8(v: unknown, i: unknown, acc: unknown): unknown {
   if ((i >= 8n)) {
     return acc;
   } else {
@@ -2368,7 +2447,8 @@ export function xaAirDualHex8(v: unknown, i: unknown, acc: unknown): unknown {
 }
 
 /** Extract `(dropped-guards ...)` list recorded by `xa-air-l-worker-drop-guards` on `attrs`, or nil if none. */
-export function xaAirDualDroppedGuards(attrs: unknown): unknown {
+// local
+function xaAirDualDroppedGuards(attrs: unknown): unknown {
   if ((!pairp(attrs))) {
     return null;
   } else if ((pairp(head(attrs)) && al_equal(al_str(head(head(attrs))), "dropped-guards"))) {
@@ -2379,7 +2459,8 @@ export function xaAirDualDroppedGuards(attrs: unknown): unknown {
 }
 
 /** Extract explicit `(worker-sym "...")` attribute from `attrs`, or nil. */
-export function xaAirDualAttrWsym(attrs: unknown): unknown {
+// local
+function xaAirDualAttrWsym(attrs: unknown): unknown {
   if ((!pairp(attrs))) {
     return null;
   } else if ((pairp(head(attrs)) &&
@@ -2396,7 +2477,8 @@ export function xaAirDualAttrWsym(attrs: unknown): unknown {
  * Derive hidden global worker alias `__air_w_<h16>_<name>` from worker function `fn`, target `tgt`, reps and dropped
  * guard set (uses explicit `(worker-sym ...)` attr when already attached).
  */
-export function xaAirDualWorkerSym(fn: unknown, target: unknown, preps: unknown, rreps: unknown, dropped: unknown): unknown {
+// local
+function xaAirDualWorkerSym(fn: unknown, target: unknown, preps: unknown, rreps: unknown, dropped: unknown): unknown {
   const ex = xaAirDualAttrWsym(xaAirFnAttrs(fn));
   if (stringp(ex)) {
     return ex;
@@ -2423,7 +2505,8 @@ export function xaAirDualWorkerSym(fn: unknown, target: unknown, preps: unknown,
  * Build exact Section 7.4 emitter-produced `(abi-desc "<worker-sym>" (params (POS REP CLASS LOC) ...) (rets ...)
  * (dropped-guards (I FACT) ...))` records for finalized internal `"closed-world"` workers of verified `lmod`.
  */
-export function xaAirDualAbiDescRecords(fns: unknown, target: unknown, acc: unknown): unknown {
+// local
+function xaAirDualAbiDescRecords(fns: unknown, target: unknown, acc: unknown): unknown {
   if ((fns === null)) {
     return reverse(acc);
   } else {
@@ -2499,7 +2582,8 @@ export function xaAirDualAbiDesc(cmod: unknown, lmod: unknown, xao7P: unknown, o
 }
 
 /** Safe map lookup returning nil when key `k` is absent from map `m`. */
-export function xaAirW13bMget(m: unknown, k: unknown): unknown {
+// local
+function xaAirW13bMget(m: unknown, k: unknown): unknown {
   if (((!(m === null)) && m.has(k))) {
     return (m.get(k) ?? null);
   } else {
@@ -2508,7 +2592,8 @@ export function xaAirW13bMget(m: unknown, k: unknown): unknown {
 }
 
 /** True when function `fn` has an attribute that disqualifies closed-world `raw-mv` / `raw-f64-v2` promotion. */
-export function xaAirW13bFnEscAttrP(fn: unknown): unknown {
+// local
+function xaAirW13bFnEscAttrP(fn: unknown): unknown {
   const attrs = xaAirFnAttrs(fn);
   return al_or(
     xaAirVHasAttrP(attrs, "entry"),
@@ -2683,7 +2768,8 @@ export function xaAirW13bScanMod(funcs: unknown, fm: unknown, st: unknown): unkn
 }
 
 /** True when `pname` is used ONLY as the operand of `h.f64.unbox` across all blocks of `fn` (and has >= 1 such use). */
-export function xaAirW13bParamOnlyUnboxP(blks: unknown, b: unknown, nb: unknown, pname: unknown, seen: unknown): unknown {
+// local
+function xaAirW13bParamOnlyUnboxP(blks: unknown, b: unknown, nb: unknown, pname: unknown, seen: unknown): unknown {
   if ((b >= nb)) {
     return seen;
   } else {
@@ -2701,7 +2787,8 @@ export function xaAirW13bParamOnlyUnboxP(blks: unknown, b: unknown, nb: unknown,
 }
 
 /** Helper for xa-air-w13b-param-only-unbox-p over one block's instructions; returns `'bad`, `t`, or `nil`. */
-export function xaAirW13bInstsOnlyUnboxP(insts: unknown, i: unknown, n: unknown, pname: unknown, seen: unknown): unknown {
+// local
+function xaAirW13bInstsOnlyUnboxP(insts: unknown, i: unknown, n: unknown, pname: unknown, seen: unknown): unknown {
   if ((i >= n)) {
     return seen;
   } else {
@@ -2733,7 +2820,8 @@ export function xaAirW13bFlatOpsHasVarP(ops: unknown, vname: unknown): unknown {
 }
 
 /** True when any operand (including `blk-ref` and `sw-arm` arg lists) in `ops` references SSA variable `vname`. */
-export function xaAirW13bOpsHasVarP(ops: unknown, vname: unknown): unknown {
+// local
+function xaAirW13bOpsHasVarP(ops: unknown, vname: unknown): unknown {
   if ((ops === null)) {
     return null;
   } else {
@@ -2754,7 +2842,8 @@ export function xaAirW13bOpsHasVarP(ops: unknown, vname: unknown): unknown {
 }
 
 /** True when entry parameter `p` carries a proven `(kind f64)` fact (so unboxing at callers never traps speculatively). */
-export function xaAirW13bParamF64FactP(p: unknown): unknown {
+// local
+function xaAirW13bParamF64FactP(p: unknown): unknown {
   const kf = xaAirVGetFact(xaAirVParamFacts(p), "kind");
   return (pairp(kf) && al_equal(al_str(tail(kf)), "f64"));
 }
@@ -2763,7 +2852,8 @@ export function xaAirW13bParamF64FactP(p: unknown): unknown {
  * Select parameter indices of `fn` to promote from `"val"` to `"f64"` (up to `budget` new f64 params), returning
  * `(idx-map . total-f64)` where `idx-map` maps promoted param index -> param name.
  */
-export function xaAirW13bPickF64Promos(params: unknown, idx: unknown, blks: unknown, nb: unknown, budget: unknown, acc: unknown, cnt: unknown): unknown {
+// local
+function xaAirW13bPickF64Promos(params: unknown, idx: unknown, blks: unknown, nb: unknown, budget: unknown, acc: unknown, cnt: unknown): unknown {
   if (((params === null) || (budget <= 0n))) {
     return cons(acc, cnt);
   } else {
@@ -2781,7 +2871,8 @@ export function xaAirW13bPickF64Promos(params: unknown, idx: unknown, blks: unkn
 }
 
 /** Count GPR (`val`/`i64`) and FP (`f64`) return lanes of `rreps`, returning `(ok ng nf)`. */
-export function xaAirW13bRetCounts(rreps: unknown, ng: unknown, nf: unknown): unknown {
+// local
+function xaAirW13bRetCounts(rreps: unknown, ng: unknown, nf: unknown): unknown {
   if ((rreps === null)) {
     return [true, ng, nf];
   } else {
@@ -2809,7 +2900,8 @@ export function xaAirW13bEndsWithP(nm: unknown, sfx: unknown): unknown {
  * Closed-world worker kind of `fn`: accepts internal `"closed-world"` workers (set ONLY by `xa-air-w13b-cw-sigs` /
  * `xa-air-l-dual-sigs-opts`) and module-internal IPA clones (`ipa-owner`), classifying `'rmv6`/`'rmv`/`'cwv2`/`'dual`/`'ipa`.
  */
-export function xaAirW13bWorkerKind(fn: unknown): unknown {
+// local
+function xaAirW13bWorkerKind(fn: unknown): unknown {
   const attrs = xaAirFnAttrs(fn);
   const ioa = xaAirVGetAttr(attrs, "ipa-owner");
   const io = ((pairp(ioa) && stringp(tail(ioa))) ? tail(ioa) : null);
@@ -2840,7 +2932,8 @@ export function xaAirW13bWorkerKind(fn: unknown): unknown {
 }
 
 /** True when fact list `facts` contains a `(fix)` or fixnum-range `(range lo hi)` proof. */
-export function xaAirW13bFactsFixP(facts: unknown): unknown {
+// local
+function xaAirW13bFactsFixP(facts: unknown): unknown {
   if ((!pairp(facts))) {
     return null;
   } else if ((pairp(head(facts)) &&
@@ -2859,7 +2952,8 @@ export function xaAirW13bFactsFixP(facts: unknown): unknown {
 }
 
 /** True when AIR op `op` produces a proven fixed-width `i64` representation. */
-export function xaAirW13bI64OpP(op: unknown): unknown {
+// local
+function xaAirW13bI64OpP(op: unknown): unknown {
   return al_or(
     ((al_len(op) >= 2n) ? stringEqAt(op, 0n, "l.") : null),
     () => (al_equal(op, "h.fix.unbox") || al_equal(op, "h.i64.unbox"))
@@ -2867,14 +2961,16 @@ export function xaAirW13bI64OpP(op: unknown): unknown {
 }
 
 /** Collect proven `i64` SSA variable names across function `fn` (typed `i64` params, `fix`/`range` facts, or `l.*` ops). */
-export function xaAirW13bProvenI64Set(fn: unknown): unknown {
+// local
+function xaAirW13bProvenI64Set(fn: unknown): unknown {
   const m0 = xaAirW13bProvenI64Params(xaAirFnParams(fn), new Map());
   const blks = xaAirFnBlocks(fn);
   return xaAirW13bProvenI64Blks(blks, 0n, al_len(blks), m0);
 }
 
 /** Seed proven `i64` set from typed `i64` function parameters. */
-export function xaAirW13bProvenI64Params(ps: unknown, acc: unknown): unknown {
+// local
+function xaAirW13bProvenI64Params(ps: unknown, acc: unknown): unknown {
   if ((ps === null)) {
     return acc;
   } else {
@@ -2885,7 +2981,8 @@ export function xaAirW13bProvenI64Params(ps: unknown, acc: unknown): unknown {
 }
 
 /** Scan blocks of `fn` to record proven `i64` SSA defs. */
-export function xaAirW13bProvenI64Blks(blks: unknown, b: unknown, nb: unknown, acc: unknown): unknown {
+// local
+function xaAirW13bProvenI64Blks(blks: unknown, b: unknown, nb: unknown, acc: unknown): unknown {
   if ((b >= nb)) {
     return acc;
   } else {
@@ -2897,7 +2994,8 @@ export function xaAirW13bProvenI64Blks(blks: unknown, b: unknown, nb: unknown, a
 }
 
 /** Scan one block's instructions for proven `i64` defs (`fix`/`range` fact or fixed-width `l.*` op). */
-export function xaAirW13bProvenI64Insts(insts: unknown, i: unknown, n: unknown, acc: unknown): unknown {
+// local
+function xaAirW13bProvenI64Insts(insts: unknown, i: unknown, n: unknown, acc: unknown): unknown {
   if ((i >= n)) {
     return acc;
   } else {
@@ -2914,14 +3012,16 @@ export function xaAirW13bProvenI64Insts(insts: unknown, i: unknown, n: unknown, 
 }
 
 /** True when every `ret` in `fn` has proven representations for all `"i64"` lanes (Section 6.1). */
-export function xaAirW13bRetLanesProvenP(fn: unknown, rreps: unknown): unknown {
+// local
+function xaAirW13bRetLanesProvenP(fn: unknown, rreps: unknown): unknown {
   const pi64 = xaAirW13bProvenI64Set(fn);
   const blks = xaAirFnBlocks(fn);
   return xaAirW13bRetBlksProvenP(blks, 0n, al_len(blks), rreps, pi64);
 }
 
 /** Check every `ret` terminator in `blks` against `rreps` and proven-`i64` set `pi64`. */
-export function xaAirW13bRetBlksProvenP(blks: unknown, b: unknown, nb: unknown, rreps: unknown, pi64: unknown): unknown {
+// local
+function xaAirW13bRetBlksProvenP(blks: unknown, b: unknown, nb: unknown, rreps: unknown, pi64: unknown): unknown {
   if ((b >= nb)) {
     return true;
   } else {
@@ -2936,7 +3036,8 @@ export function xaAirW13bRetBlksProvenP(blks: unknown, b: unknown, nb: unknown, 
 }
 
 /** Check that each `"i64"` operand in `ops` is an integer immediate or in `pi64`. */
-export function xaAirW13bRetOpsProvenP(ops: unknown, rreps: unknown, pi64: unknown): unknown {
+// local
+function xaAirW13bRetOpsProvenP(ops: unknown, rreps: unknown, pi64: unknown): unknown {
   if (((ops === null) && (rreps === null))) {
     return true;
   } else if (((ops === null) || (rreps === null))) {
@@ -2960,7 +3061,8 @@ export function xaAirW13bRetOpsProvenP(ops: unknown, rreps: unknown, pi64: unkno
  * workers (for `raw-f64-v2` only) are eligible; `closed` is required for `nf64 > 8`; `i64` lanes require proof;
  * `fp-lim` is target-aware via `xa-be-x64-raw-mv-fp-limit`.
  */
-export function xaAirW13bClassifyFns(funcs: unknown, esc: unknown, nstail: unknown, badMv: unknown, v2m: unknown, rmvm: unknown): unknown {
+// local
+function xaAirW13bClassifyFns(funcs: unknown, esc: unknown, nstail: unknown, badMv: unknown, v2m: unknown, rmvm: unknown): unknown {
   if ((funcs === null)) {
     return cons(v2m, rmvm);
   } else {
@@ -3024,7 +3126,8 @@ export function xaAirW13bClassifyFns(funcs: unknown, esc: unknown, nstail: unkno
  * Greatest fixpoint for `raw-mv` tail-edge consistency: demote any function whose tail callee or tail caller is not
  * `raw-mv` with the exact same return rep vector.
  */
-export function xaAirW13bRmvFix(rmvm: unknown, tedges: unknown, fuel: unknown): unknown {
+// local
+function xaAirW13bRmvFix(rmvm: unknown, tedges: unknown, fuel: unknown): unknown {
   if (((fuel <= 0n) || (al_len(rmvm) === 0n))) {
     return rmvm;
   } else {
@@ -3038,7 +3141,8 @@ export function xaAirW13bRmvFix(rmvm: unknown, tedges: unknown, fuel: unknown): 
 }
 
 /** One pass of xa-air-w13b-rmv-fix over tail-edge callers `ks`. */
-export function xaAirW13bRmvPass(ks: unknown, rmv0: unknown, tedges: unknown, rmvm: unknown, chg: unknown): unknown {
+// local
+function xaAirW13bRmvPass(ks: unknown, rmv0: unknown, tedges: unknown, rmvm: unknown, chg: unknown): unknown {
   if ((ks === null)) {
     return cons(rmvm, chg);
   } else {
@@ -3050,7 +3154,8 @@ export function xaAirW13bRmvPass(ks: unknown, rmv0: unknown, tedges: unknown, rm
 }
 
 /** Check all tailcall callees of `caller` against `rmvm`, demoting mismatched caller or callee. */
-export function xaAirW13bRmvCheckEdges(caller: unknown, callees: unknown, rmvm: unknown, chg: unknown): unknown {
+// local
+function xaAirW13bRmvCheckEdges(caller: unknown, callees: unknown, rmvm: unknown, chg: unknown): unknown {
   if ((callees === null)) {
     return cons(rmvm, chg);
   } else {
@@ -3075,7 +3180,8 @@ export function xaAirW13bRmvCheckEdges(caller: unknown, callees: unknown, rmvm: 
 }
 
 /** Replace promoted `"val"` param types with `"f64"` in param list `params` according to index map `pm`. */
-export function xaAirW13bRewriteParams(params: unknown, idx: unknown, pm: unknown, acc: unknown): unknown {
+// local
+function xaAirW13bRewriteParams(params: unknown, idx: unknown, pm: unknown, acc: unknown): unknown {
   if ((params === null)) {
     return reverse(acc);
   } else {
@@ -3085,7 +3191,8 @@ export function xaAirW13bRewriteParams(params: unknown, idx: unknown, pm: unknow
 }
 
 /** Substitute SSA var names in a flat operand list `ops` using string map `sub`. */
-export function xaAirW13bSubstFlatOps(ops: unknown, sub: unknown, acc: unknown): unknown {
+// local
+function xaAirW13bSubstFlatOps(ops: unknown, sub: unknown, acc: unknown): unknown {
   if ((ops === null)) {
     return reverse(acc);
   } else {
@@ -3102,7 +3209,8 @@ export function xaAirW13bSubstFlatOps(ops: unknown, sub: unknown, acc: unknown):
 }
 
 /** Substitute SSA var names in operand list `ops` (including `blk-ref` and `sw-arm` arg lists) using string map `sub`. */
-export function xaAirW13bSubstOps(ops: unknown, sub: unknown, acc: unknown): unknown {
+// local
+function xaAirW13bSubstOps(ops: unknown, sub: unknown, acc: unknown): unknown {
   if ((ops === null)) {
     return reverse(acc);
   } else {
@@ -3129,7 +3237,8 @@ export function xaAirW13bSubstOps(ops: unknown, sub: unknown, acc: unknown): unk
 }
 
 /** Collect `unbox-dst -> param-name` substitution map for promoted parameters in `blks`. */
-export function xaAirW13bCollectUnboxSub(blks: unknown, b: unknown, nb: unknown, pset: unknown, sub: unknown): unknown {
+// local
+function xaAirW13bCollectUnboxSub(blks: unknown, b: unknown, nb: unknown, pset: unknown, sub: unknown): unknown {
   if ((b >= nb)) {
     return sub;
   } else {
@@ -3139,7 +3248,8 @@ export function xaAirW13bCollectUnboxSub(blks: unknown, b: unknown, nb: unknown,
 }
 
 /** Helper for xa-air-w13b-collect-unbox-sub over one block's instructions. */
-export function xaAirW13bCollectUnboxInsts(insts: unknown, i: unknown, n: unknown, pset: unknown, sub: unknown): unknown {
+// local
+function xaAirW13bCollectUnboxInsts(insts: unknown, i: unknown, n: unknown, pset: unknown, sub: unknown): unknown {
   if ((i >= n)) {
     return sub;
   } else {
@@ -3160,7 +3270,8 @@ export function xaAirW13bCollectUnboxInsts(insts: unknown, i: unknown, n: unknow
 }
 
 /** Update or add an attribute `(k v)` in attribute list `attrs`. */
-export function xaAirW13bPutAttr(attrs: unknown, k: unknown, v: unknown, acc: unknown): unknown {
+// local
+function xaAirW13bPutAttr(attrs: unknown, k: unknown, v: unknown, acc: unknown): unknown {
   if ((attrs === null)) {
     return reverse(cons([k, v], acc));
   } else if ((pairp(head(attrs)) && al_equal(al_str(head(head(attrs))), k))) {
@@ -3171,7 +3282,8 @@ export function xaAirW13bPutAttr(attrs: unknown, k: unknown, v: unknown, acc: un
 }
 
 /** Drop any attribute `(k ...)` from attribute list `attrs`. */
-export function xaAirW13bDropAttr(attrs: unknown, k: unknown, acc: unknown): unknown {
+// local
+function xaAirW13bDropAttr(attrs: unknown, k: unknown, acc: unknown): unknown {
   if ((attrs === null)) {
     return reverse(acc);
   } else if ((pairp(head(attrs)) && al_equal(al_str(head(head(attrs))), k))) {
@@ -3182,7 +3294,8 @@ export function xaAirW13bDropAttr(attrs: unknown, k: unknown, acc: unknown): unk
 }
 
 /** Drop bare symbol/string flag `flag` from function attributes `attrs`. */
-export function xaAirW13bDropFlag(attrs: unknown, flag: unknown, acc: unknown): unknown {
+// local
+function xaAirW13bDropFlag(attrs: unknown, flag: unknown, acc: unknown): unknown {
   if ((attrs === null)) {
     return reverse(acc);
   } else if (((!pairp(head(attrs))) && al_equal(al_str(head(attrs)), flag))) {
@@ -3193,7 +3306,8 @@ export function xaAirW13bDropFlag(attrs: unknown, flag: unknown, acc: unknown): 
 }
 
 /** True when any function in `funcs` already carries `raw-f64-v2` or `raw-mv` (so a demotion round must strip stale tags). */
-export function xaAirW13bAnyTaggedP(funcs: unknown): unknown {
+// local
+function xaAirW13bAnyTaggedP(funcs: unknown): unknown {
   if ((funcs === null)) {
     return null;
   } else if (al_truthy((() => {
@@ -3207,7 +3321,8 @@ export function xaAirW13bAnyTaggedP(funcs: unknown): unknown {
 }
 
 /** Add bare symbol/string flag `flag` to function attributes `attrs` if not already present. */
-export function xaAirW13bAddFlag(attrs: unknown, flag: unknown): unknown {
+// local
+function xaAirW13bAddFlag(attrs: unknown, flag: unknown): unknown {
   if (al_truthy(xaAirVHasAttrP(attrs, flag))) {
     return attrs;
   } else {
@@ -3227,7 +3342,8 @@ export function xaAirW13bVerifyAbiMod(lmod: unknown): unknown {
 }
 
 /** Check every function in `fns` for call-vs-callee `(attr abi ...)` agreement against `fm`. */
-export function xaAirW13bVerifyAbiFns(fns: unknown, fm: unknown): unknown {
+// local
+function xaAirW13bVerifyAbiFns(fns: unknown, fm: unknown): unknown {
   if ((fns === null)) {
     return null;
   } else {
@@ -3244,7 +3360,8 @@ export function xaAirW13bVerifyAbiFns(fns: unknown, fm: unknown): unknown {
 }
 
 /** Check all blocks of one function for `(attr abi ...)` agreement. */
-export function xaAirW13bVerifyAbiBlks(blks: unknown, b: unknown, nb: unknown, fm: unknown): unknown {
+// local
+function xaAirW13bVerifyAbiBlks(blks: unknown, b: unknown, nb: unknown, fm: unknown): unknown {
   if ((b >= nb)) {
     return null;
   } else {
@@ -3272,7 +3389,8 @@ export function xaAirW13bVerifyAbiBlks(blks: unknown, b: unknown, nb: unknown, f
 }
 
 /** Check all instructions of one block for `(attr abi ...)` agreement. */
-export function xaAirW13bVerifyAbiInsts(insts: unknown, i: unknown, n: unknown, fm: unknown): unknown {
+// local
+function xaAirW13bVerifyAbiInsts(insts: unknown, i: unknown, n: unknown, fm: unknown): unknown {
   if ((i >= n)) {
     return null;
   } else {
@@ -3292,7 +3410,8 @@ export function xaAirW13bVerifyAbiInsts(insts: unknown, i: unknown, n: unknown, 
 }
 
 /** True when string/symbol rep lists `a` and `b` have identical lengths and element names. */
-export function xaAirW13bRepsEqP(a: unknown, b: unknown): unknown {
+// local
+function xaAirW13bRepsEqP(a: unknown, b: unknown): unknown {
   if (((a === null) && (b === null))) {
     return true;
   } else if (((a === null) || (b === null))) {
@@ -3305,7 +3424,8 @@ export function xaAirW13bRepsEqP(a: unknown, b: unknown): unknown {
 }
 
 /** Verify one call or tailcall site `site` against its in-module callee's header in `fm`. */
-export function xaAirW13bVerifyAbiSite(site: unknown, args: unknown, dsts: unknown, fm: unknown): unknown {
+// local
+function xaAirW13bVerifyAbiSite(site: unknown, args: unknown, dsts: unknown, fm: unknown): unknown {
   if ((!(pairp(args) && al_eq(xaAirVOpTag(head(args)), sym("imm-sym"))))) {
     return null;
   } else {
@@ -3356,7 +3476,8 @@ export function xaAirW13bVerifyAbiSite(site: unknown, args: unknown, dsts: unkno
 }
 
 /** Allocate a fresh `__w13b_u_<n>` SSA name absent from `vt`, returning `(name . next-uid)`. */
-export function xaAirW13bFreshUnbox(vt: unknown, uid: unknown): unknown {
+// local
+function xaAirW13bFreshUnbox(vt: unknown, uid: unknown): unknown {
   const nm = ("__w13b_u_" + al_str(uid));
   if (((!(vt === null)) && vt.has(nm))) {
     return xaAirW13bFreshUnbox(vt, al_wrap((uid + 1n)));
@@ -3369,7 +3490,8 @@ export function xaAirW13bFreshUnbox(vt: unknown, uid: unknown): unknown {
  * Unbox promoted call arguments `cargs` at positions in index map `pm`, returning `(pre-insts-rev new-cargs next-uid)`.
  * Variables in `pset` were promoted to `"f64"` in this pass and are already unboxed even though `vt` predates promotion.
  */
-export function xaAirW13bUnboxCallArgs(cargs: unknown, idx: unknown, pm: unknown, pset: unknown, vt: unknown, uid: unknown, pre: unknown, acc: unknown): unknown {
+// local
+function xaAirW13bUnboxCallArgs(cargs: unknown, idx: unknown, pm: unknown, pset: unknown, vt: unknown, uid: unknown, pre: unknown, acc: unknown): unknown {
   if ((cargs === null)) {
     return [pre, reverse(acc), uid];
   } else {
@@ -3397,7 +3519,8 @@ export function xaAirW13bUnboxCallArgs(cargs: unknown, idx: unknown, pm: unknown
  * Rewrite one block's instructions: drop promoted-param unboxes, substitute `sub`, unbox promoted call args, and
  * attach (or clear stale) `(attr abi ...)` on direct calls targeting `abi-m` callees.
  */
-export function xaAirW13bRwInsts(insts: unknown, i: unknown, n: unknown, pset: unknown, sub: unknown, promoM: unknown, abiM: unknown, vt: unknown, uid: unknown, acc: unknown): unknown {
+// local
+function xaAirW13bRwInsts(insts: unknown, i: unknown, n: unknown, pset: unknown, sub: unknown, promoM: unknown, abiM: unknown, vt: unknown, uid: unknown, acc: unknown): unknown {
   if ((i >= n)) {
     return cons(xaAirListToVec(reverse(acc)), uid);
   } else {
@@ -3445,7 +3568,8 @@ export function xaAirW13bVecToList(v: unknown, i: unknown, n: unknown, acc: unkn
 }
 
 /** Rewrite all blocks of function `fn` for W13-B promotion and `(attr abi ...)` call tagging. */
-export function xaAirW13bRwBlks(blks: unknown, b: unknown, nb: unknown, pset: unknown, sub: unknown, pmSelf: unknown, promoM: unknown, abiM: unknown, vt: unknown, uid: unknown, acc: unknown): unknown {
+// local
+function xaAirW13bRwBlks(blks: unknown, b: unknown, nb: unknown, pset: unknown, sub: unknown, pmSelf: unknown, promoM: unknown, abiM: unknown, vt: unknown, uid: unknown, acc: unknown): unknown {
   if ((b >= nb)) {
     return xaAirListToVec(reverse(acc));
   } else {
@@ -3489,7 +3613,8 @@ export function xaAirW13bRwBlks(blks: unknown, b: unknown, nb: unknown, pset: un
 }
 
 /** Build `abi-m` (`callee-name -> (convs (params ...) (rets ...))`) from finalized `v2m` and `rmvm`. */
-export function xaAirW13bBuildAbiMap(funcs: unknown, v2m: unknown, rmvm: unknown, acc: unknown): unknown {
+// local
+function xaAirW13bBuildAbiMap(funcs: unknown, v2m: unknown, rmvm: unknown, acc: unknown): unknown {
   if ((funcs === null)) {
     return acc;
   } else {
@@ -3516,7 +3641,8 @@ export function xaAirW13bBuildAbiMap(funcs: unknown, v2m: unknown, rmvm: unknown
 }
 
 /** Rewrite every function in `funcs` with W13-B attributes, promoted f64 params, and call-site `(attr abi ...)` clauses. */
-export function xaAirW13bRwFns(funcs: unknown, v2m: unknown, rmvm: unknown, abiM: unknown, acc: unknown): unknown {
+// local
+function xaAirW13bRwFns(funcs: unknown, v2m: unknown, rmvm: unknown, abiM: unknown, acc: unknown): unknown {
   if ((funcs === null)) {
     return reverse(acc);
   } else {

@@ -1,6 +1,6 @@
 % [Alien pure view (erlang) | 184 fns, 0 structs | 7 effectful]
 -module(alien_mod).
--export([xa_dw_u8/1, xa_dw_u16/1, xa_dw_u32/1, xa_dw_u64/1, xa_dw_cstr/1, xa_dw_uleb/1, xa_dw_sleb_rev/2, xa_dw_sleb/1, xa_dw_join/1, xa_dw_pad/2, xa_dw_zeros/1, xa_dw_zeros_loop/2, xa_dw_prefix_p/2, xa_dw_digits/2, xa_dw_digits_loop/4, xa_dw_skip_ws/3, xa_dw_skip_delim/4, xa_dw_skip_datum/4, xa_dw_unbar/4, xa_dw_read_sym/3, xa_dw_read_def_name/3, xa_dw_def_head_p/1, xa_dw_decl_head_p/1, xa_dw_struct_names/3, xa_dw_struct_fields/4, xa_dw_add_names/4, xa_dw_form_entries/7, xa_dw_data_names/4, xa_dw_variant_names/3, xa_dw_impl_entries/4, xa_dw_impl_methods/6, xa_dw_scan_module/5, xa_dw_scan_top/6, xa_dw_offs_lines/5, xa_dw_lines_map/4, xa_dw_scan_source/3, xa_dw_forms_lines/3, xa_dw_ents_lines/3, xa_dw_off_line_map/3, xa_dw_fn_label_p/1, xa_dw_lbl_addr/1, xa_dw_code_labels/5, xa_dw_fid_names/3, xa_dw_chunk_split/1, xa_dw_lam_owners/2, xa_dw_lam_key/2, xa_dw_user_name/3, xa_dw_strip_lam/3, xa_dw_strip_twin/1, xa_dw_line_key/1, xa_dw_seed_kind/1, xa_dw_primary_label/2, xa_dw_str_less_p/3, xa_dw_rt_line/3, xa_dw_fn_records/4, xa_dw_user_fl/2, xa_dw_get2/3, xa_dw_rec_fid/1, xa_dw_known_fids/2, xa_dw_below/3, xa_dw_above/2, xa_dw_form_between/3, xa_dw_fallback_line/4, xa_dw_with_line/2, xa_dw_fill_pass/6, xa_dw_name_lines/2, xa_dw_fill_lines/2, xa_dw_scan_sources/1, xa_dw_scan_files/5, xa_dw_min_pos/2, xa_dw_rt_entries/5, xa_dw_scan_rt_source/4, xa_dw_scan_rt_sources/4, xa_dw_norm_path/1, xa_dw_norm_segs/4, xa_dw_norm_join/2, xa_dw_norm_all/2, xa_dw_resolve_maps/3, xa_dw_map_find/2, xa_dw_dir_prefix_p/2, xa_dw_map_path/2, xa_dw_map_all/3, xa_dw_rel_all/3, xa_dw_display/1, xa_dw_producer/0, xa_dw_lang/0, xa_dw_strtab_new/0, xa_dw_strtab_add/2, xa_dw_strtab_bytes/1, xa_dw_mod_pfx/3, xa_dw_resolve_alias/4, xa_dw_field_ty/3, xa_dw_builtin_ty_p/1, xa_dw_texpr_sym_p/4, xa_dw_all_field_ty_p/2, xa_dw_list_items/4, xa_dw_struct_field_specs/9, xa_dw_make_field_recs/4, xa_dw_data_struct_specs/7, xa_dw_form_structs/8, xa_dw_tdecl_form/6, xa_dw_tdecl_mod/5, xa_dw_tdecl_top/4, xa_dw_scan_structs_mod/7, xa_dw_scan_structs_top/6, xa_dw_read_texts/2, xa_dw_tdecl_texts/2, xa_dw_scan_structs_texts/4, xa_dw_dedup_structs/3, xa_dw_scan_structs/1, xa_dw_abbrev/0, xa_dw_one_base_type/7, xa_dw_base_types_st/5, xa_dw_struct_members/7, xa_dw_struct_types_st/9, xa_dw_collect_inl_callees_kids/3, xa_dw_collect_inl_callees/3, xa_dw_all_inl_callees/4, xa_dw_abstract_subs_st/9, xa_dw_param_ty/2, xa_dw_param_loc/1, xa_dw_param_dies/4, xa_dw_var_dies/4, xa_dw_inl_dies_kids/2, xa_dw_inl_dies/3, xa_dw_subprogram_die/2, xa_dw_inl_ranges/2, xa_dw_range_overlaps_p/3, xa_dw_filter_var_blocks/3, xa_dw_subprogram_die_kids/7, xa_dw_subprogram_dies/8, xa_dw_cu_info/7, xa_dw_runs/4, xa_dw_ranges/2, xa_dw_aranges/2, xa_dw_aranges_tuples/2, xa_dw_line_close/1, xa_dw_line_row_at/4, xa_dw_line_row/2, xa_dw_rows_from/2, xa_dw_stmt_rows/4, xa_dw_line_rows/4, xa_dw_line_files/2, xa_dw_line/3, xa_dw_debug_sections/8, xa_dw_sec/11, xa_dw_shstrtab/4, xa_dw_shdr/2, xa_dw_place/4, xa_dw_shdrs/3, xa_dw_symtab/5, xa_dw_fn_syms/2, xa_dw_patch_ehdr/4, xa_dw_assemble/2, xa_dw_butlast/2, xa_dw_set_data/2, xa_dw_word_str/1, xa_dw_pvec_str/7, xa_dw_chunk_str/1, xa_dw_flatten/4, xa_dwarf_finish_elf/5, xa_dw_filter_user/3, xa_dw_cfi_funcs/3, xa_dw_x64_ffi_pro_p/4, xa_dw_x64_ffi_find_pro/4, xa_dw_x64_ffi_bit/1, xa_dw_x64_ffi_merge/2, xa_dw_x64_ffi_body/2, xa_dw_x64_ffi_emit_cm/4, xa_dw_x64_ffi_emit_rule/5, xa_dw_x64_ffi_edge/5, xa_dw_x64_ffi_sweep/13, xa_dw_x64_ffi_fix/7, xa_dw_x64_ffi_fn_ops/3, xa_dw_fn_ops/5, xa_dw_frames_loop/9, xa_dw_debug_frame/4, xa_dw_eh_cie/1, xa_dw_eh_fde/3, xa_dw_eh_frames_loop/8, xa_dw_eh_frame/3, xa_dw_elf_sections/4, xa_dwarf_elf_from_capture/3, xa_compile_air_m4b_elf_dbg/9]).
+-export([xa_dw_u8/1, xa_dw_u16/1, xa_dw_u32/1, xa_dw_u64/1, xa_dw_cstr/1, xa_dw_uleb/1, xa_dw_sleb/1, xa_dw_join/1, xa_dw_pad/2, xa_dw_zeros/1, xa_dw_prefix_p/2, xa_dw_digits/2, xa_dw_skip_ws/3, xa_dw_skip_datum/4, xa_dw_def_head_p/1, xa_dw_fn_label_p/1, xa_dw_lbl_addr/1, xa_dw_lam_owners/2, xa_dw_strip_twin/1, xa_dw_line_key/1, xa_dw_fn_records/4, xa_dw_get2/3, xa_dw_fill_lines/2, xa_dw_scan_sources/1, xa_dw_scan_rt_sources/4, xa_dw_display/1, xa_dw_producer/0, xa_dw_lang/0, xa_dw_strtab_new/0, xa_dw_strtab_add/2, xa_dw_strtab_bytes/1, xa_dw_scan_structs/1, xa_dw_abbrev/0, xa_dw_base_types_st/5, xa_dw_struct_types_st/9, xa_dw_all_inl_callees/4, xa_dw_abstract_subs_st/9, xa_dw_param_ty/2, xa_dw_param_loc/1, xa_dw_subprogram_die/2, xa_dw_inl_ranges/2, xa_dw_filter_var_blocks/3, xa_dw_runs/4, xa_dw_ranges/2, xa_dw_aranges/2, xa_dw_line_close/1, xa_dw_line_row/2, xa_dw_rows_from/2, xa_dw_stmt_rows/4, xa_dw_line_rows/4, xa_dw_line_files/2, xa_dw_line/3, xa_dw_sec/11, xa_dw_shstrtab/4, xa_dw_place/4, xa_dw_shdrs/3, xa_dw_set_data/2, xa_dwarf_finish_elf/5, xa_dw_filter_user/3, xa_dw_cfi_funcs/3, xa_dw_fn_ops/5, xa_dw_frames_loop/9, xa_dw_debug_frame/4, xa_dw_eh_frames_loop/8, xa_dw_eh_frame/3, xa_dwarf_elf_from_capture/3, xa_compile_air_m4b_elf_dbg/9]).
 
 %% One-byte string.
 xa_dw_u8(V) ->
@@ -27,6 +27,7 @@ xa_dw_uleb(V) ->
     xa_dwc_bytes(xa_dwc_uleb(V, nil)).
 
 %% Push the SLEB128 encoding of an integer onto a reversed byte list.
+% local
 xa_dw_sleb_rev(V, Acc) ->
     Lo = (V band 127),
     Hi = (V bsr 7),
@@ -64,6 +65,7 @@ xa_dw_zeros(N) ->
     end.
 
 %% Grow a zero string geometrically until it covers `n` bytes.
+% local
 xa_dw_zeros_loop(N, Z) ->
     case (al_len(Z) >= N) of
         true -> al_sub(Z, 0, N);
@@ -83,6 +85,7 @@ xa_dw_digits(S, I) ->
     end.
 
 %% Accumulate decimal digits of `s[i..n)` into `acc`.
+% local
 xa_dw_digits_loop(S, I, N, Acc) ->
     case (I >= N) of
         true -> Acc;
@@ -103,6 +106,7 @@ xa_dw_skip_ws(S, I, N) ->
     end.
 
 %% Index just past the terminator `term` of a string or bar symbol whose body starts at `i` (escapes skip a byte).
+% local
 xa_dw_skip_delim(S, I, N, Term) ->
     case (I >= N) of
         true -> N;
@@ -163,6 +167,7 @@ xa_dw_skip_datum(S, I, N, Depth) ->
     end.
 
 %% Decode the escapes of a bar-symbol body as the reader does (`xa-std-unesc`: `\n`, `\t`, `\r`, else the byte itself).
+% local
 xa_dw_unbar(S, I, N, Acc) ->
     case (I >= N) of
         true -> xa_dw_join(lists:reverse(Acc));
@@ -178,6 +183,7 @@ xa_dw_unbar(S, I, N, Acc) ->
     end.
 
 %% The symbol token at or after `i` as `(downcased-text . end)`, or nil when the next datum is not a symbol.
+% local
 xa_dw_read_sym(S, I, N) ->
     J = xa_dw_skip_ws(S, I, N),
     case (J >= N) of
@@ -194,6 +200,7 @@ xa_dw_read_sym(S, I, N) ->
     end.
 
 %% The name of a definition whose header follows `i`: a plain symbol, or the first symbol of a generic header list.
+% local
 xa_dw_read_def_name(S, I, N) ->
     J = xa_dw_skip_ws(S, I, N),
     case ((J < N) andalso (al_at(S, J) =:= 40)) of
@@ -216,6 +223,7 @@ xa_dw_def_head_p(Hd) ->
     ((Hd =:= "def") orelse (Hd =:= "def-") orelse (Hd =:= "defun") orelse (Hd =:= "defun-local")).
 
 %% True for a head that declares rather than runs code (it does not start the top-level init code).
+% local
 xa_dw_decl_head_p(Hd) ->
     case xa_dw_def_head_p(Hd) of
         AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
@@ -237,6 +245,7 @@ xa_dw_decl_head_p(Hd) ->
     end.
 
 %% Generated function names of a struct with fields `fields`: constructor, predicate, accessors and updaters.
+% local
 xa_dw_struct_names(Nm, Fields, Acc) ->
     case (Fields =:= nil orelse Fields =:= []) of
         true -> [("make-" ++ Nm) | al_cons((Nm ++ "-p"), Acc)];
@@ -246,6 +255,7 @@ xa_dw_struct_names(Nm, Fields, Acc) ->
     end.
 
 %% Field names of the struct field specs from `i` up to the form's closing parenthesis (unwrapping grouped `((f T) ...)`).
+% local
 xa_dw_struct_fields(S, I, N, Acc) ->
     J = xa_dw_skip_ws(S, I, N),
     case ((J >= N) orelse (al_at(S, J) =:= 41)) of
@@ -287,6 +297,7 @@ xa_dw_struct_fields(S, I, N, Acc) ->
     end.
 
 %% Record `(name . off)` for every name in `names`, each qualified by `pfx`.
+% local
 xa_dw_add_names(Names, Pfx, Off, Acc) ->
     case (Names =:= nil orelse Names =:= []) of
         true -> Acc;
@@ -295,6 +306,7 @@ xa_dw_add_names(Names, Pfx, Off, Acc) ->
 
 %% Entries of one list form starting at `j` whose head symbol `hd` ends at `he`: a definition's name, a struct's
 %% generated names, or nothing.
+% local
 xa_dw_form_entries(S, N, J, Hd, He, Pfx, Acc) ->
     case al_truthy(xa_dw_def_head_p(Hd)) of
         true -> Nm = xa_dw_read_def_name(S, He, N),
@@ -333,6 +345,7 @@ xa_dw_form_entries(S, N, J, Hd, He, Pfx, Acc) ->
 
 %% Generated function names of the variants of a `data` form from `i` to its closing parenthesis: each variant's
 %% constructor and `-p` predicate, and a `<variant>-<field>` accessor per field.
+% local
 xa_dw_data_names(S, I, N, Acc) ->
     J = xa_dw_skip_ws(S, I, N),
     case ((J >= N) orelse (al_at(S, J) =:= 41)) of
@@ -367,6 +380,7 @@ xa_dw_data_names(S, I, N, Acc) ->
     end.
 
 %% Accessor names `<variant>-<field>` of a variant's fields.
+% local
 xa_dw_variant_names(V, Fields, Acc) ->
     case (Fields =:= nil orelse Fields =:= []) of
         true -> Acc;
@@ -376,6 +390,7 @@ xa_dw_variant_names(V, Fields, Acc) ->
 %% Entries of an `(impl (Trait type) (def method ...) ...)` form whose header follows `he`: each method's
 %% `__xat_impl_<trait>_<type>_<method>` helper (named by the compiler's own `xa-tr-impl-name`) at its `def`. A
 %% structured target type, or any other shape, adds nothing (the unnamed-function fallback lines those helpers).
+% local
 xa_dw_impl_entries(S, N, He, Acc) ->
     K = xa_dw_skip_ws(S, He, N),
     case (not ((K < N) andalso (al_at(S, K) =:= 40))) of
@@ -393,6 +408,7 @@ xa_dw_impl_entries(S, N, He, Acc) ->
     end.
 
 %% Method entries of an impl body from `i` to its closing parenthesis.
+% local
 xa_dw_impl_methods(S, I, N, Tr, Ty, Acc) ->
     J = xa_dw_skip_ws(S, I, N),
     case ((J >= N) orelse (al_at(S, J) =:= 41)) of
@@ -419,6 +435,7 @@ xa_dw_impl_methods(S, I, N, Tr, Ty, Acc) ->
     end.
 
 %% Scan the body forms of `(module m ...)` from `i` to its closing parenthesis, qualifying names with `pfx`.
+% local
 xa_dw_scan_module(S, I, N, Pfx, Acc) ->
     J = xa_dw_skip_ws(S, I, N),
     case ((J >= N) orelse (al_at(S, J) =:= 41)) of
@@ -442,6 +459,7 @@ xa_dw_scan_module(S, I, N, Pfx, Acc) ->
 %% Scan the top-level data from `i`: returns `#(entries first-init-offset forms)`, entries being reversed
 %% `(name . offset)` pairs, first-init-offset the first top-level datum that is not a declaration (or -1), and
 %% forms every top-level datum as reversed `(offset . declaration-p)` pairs.
+% local
 xa_dw_scan_top(S, I, N, Acc, Init, Forms) ->
     J = xa_dw_skip_ws(S, I, N),
     case (J >= N) of
@@ -483,6 +501,7 @@ xa_dw_scan_top(S, I, N, Acc, Init, Forms) ->
     end.
 
 %% One-based line of each ascending byte offset in `offs` (a single forward pass over the newlines of `s`).
+% local
 xa_dw_offs_lines(S, Offs, Pos, Line, Acc) ->
     case (Offs =:= nil orelse Offs =:= []) of
         true -> lists:reverse(Acc);
@@ -496,6 +515,7 @@ xa_dw_offs_lines(S, Offs, Pos, Line, Acc) ->
 
 %% Add each name of `names` with the matching line of `lines` to the name -> `(file . line)` map `m`. The last
 %% definition of a name wins, as in the compiler, which keeps the later of two same-named definitions.
+% local
 xa_dw_lines_map(Names, Lines, File, M) ->
     case (Names =:= nil orelse Names =:= []) of
         true -> M;
@@ -511,6 +531,7 @@ xa_dw_lines_map(Names, Lines, File, M) ->
 %% Scan source text `s` of file index `file` into the name -> `(file . line)` map `m`; returns
 %% `#(m init-line forms)` where init-line is the line of the first top-level code form (or -1) and forms lists every
 %% top-level form as ascending `(line . declaration-p)` pairs.
+% local
 xa_dw_scan_source(S, File, M) ->
     N = al_len(S),
     Start = case ((N >= 2) andalso al_truthy(string_eq_at(S, 0, "#!"))) of
@@ -533,6 +554,7 @@ xa_dw_scan_source(S, File, M) ->
     ]).
 
 %% `(line . declaration-p)` of each `(offset . declaration-p)` form, in order.
+% local
 xa_dw_forms_lines(Fofs, Lm, Acc) ->
     case (Fofs =:= nil orelse Fofs =:= []) of
         true -> lists:reverse(Acc);
@@ -545,6 +567,7 @@ xa_dw_forms_lines(Fofs, Lm, Acc) ->
     end.
 
 %% Lines of scanner entries, in order, through an offset -> line map.
+% local
 xa_dw_ents_lines(Ents, Lm, Acc) ->
     case (Ents =:= nil orelse Ents =:= []) of
         true -> lists:reverse(Acc);
@@ -552,6 +575,7 @@ xa_dw_ents_lines(Ents, Lm, Acc) ->
     end.
 
 %% Map each offset to its line.
+% local
 xa_dw_off_line_map(Offs, Lines, M) ->
     case (Offs =:= nil orelse Offs =:= []) of
         true -> M;
@@ -576,6 +600,7 @@ xa_dw_lbl_addr(V) ->
     end.
 
 %% Group the function labels of `lbls` whose address lies in `[lo, hi)` into an address -> labels map.
+% local
 xa_dw_code_labels(Lbls, Tbl, Lo, Hi, M) ->
     case (Lbls =:= nil orelse Lbls =:= []) of
         true -> M;
@@ -592,6 +617,7 @@ xa_dw_code_labels(Lbls, Tbl, Lo, Hi, M) ->
     end.
 
 %% fid -> name map inverting the module function table `funs` (name -> (fid arity ...)).
+% local
 xa_dw_fid_names(Names, Funs, M) ->
     case (Names =:= nil orelse Names =:= []) of
         true -> M;
@@ -609,6 +635,7 @@ xa_dw_fid_names(Names, Funs, M) ->
 
 %% `(chunk-prefix . rest)` of a lifted-lambda label: the parallel lowering workers of programs with 64 or more
 %% definitions prefix their lambda labels with `_c<k>_` (each numbering its lambdas from 0), else the prefix is "".
+% local
 xa_dw_chunk_split(L) ->
     case (al_truthy(xa_dw_prefix_p(L, "_c")) andalso (al_len(L) > 3)) of
         true ->
@@ -664,11 +691,13 @@ xa_dw_lam_owners(Lbls, M) ->
     end.
 
 %% Key of lambda `idx` of the lowering chunk with label prefix `pfx`.
+% local
 xa_dw_lam_key(Pfx, Idx) ->
     (Pfx ++ al_str(Idx)).
 
 %% Source name of a user-code label (`xfn_<fid>`, `[_c<k>_]xfn_lam_<idx>`, the top-level init, `xfn:<name>`), or nil
 %% for any other label. Lifted lambdas are named `<owner>.lambda<idx>`, like a compiler-generated part of their owner.
+% local
 xa_dw_user_name(Lbl, Fidn, Lamo) ->
     case (Lbl =:= "xfn___air_top_init") of
         true -> "__air_top_init";
@@ -710,6 +739,7 @@ end ++ (".lambda" ++ al_str(Idx)))
 
 %% `name` without the `.lambda<digits>` suffix `xa-dw-user-name` gives a lifted lambda: only the last `.lambda` (index
 %% `best` once the scan from `i` ends, -1 when none) is cut, and only when digits alone follow it.
+% local
 xa_dw_strip_lam(Name, I, Best) ->
     D = string_find(Name, ".lambda", I),
     case (D < 0) of
@@ -750,6 +780,7 @@ xa_dw_line_key(Name) ->
 %% CFI seed kind of a function whose labels are `lbls`: 2 for the process entry `_start` and the `--acr` green-stack
 %% entry trampolines (no return address), 1 for the trampoline continuation labels entered inside an established rbp
 %% frame, else 0.
+% local
 xa_dw_seed_kind(Lbls) ->
     case (Lbls =:= nil orelse Lbls =:= []) of
         true -> 0;
@@ -765,6 +796,7 @@ xa_dw_seed_kind(Lbls) ->
     end.
 
 %% Preferred display label among aliases: a user-code label first, else the shortest (then alphabetically first).
+% local
 xa_dw_primary_label(Lbls, Best) ->
     case (Lbls =:= nil orelse Lbls =:= []) of
         true -> Best;
@@ -790,6 +822,7 @@ xa_dw_primary_label(Lbls, Best) ->
     end.
 
 %% Byte-wise lexicographic order of two strings of equal length from index `i`.
+% local
 xa_dw_str_less_p(A, B, I) ->
     case (I >= al_len(A)) of
         true -> nil;
@@ -803,6 +836,7 @@ xa_dw_str_less_p(A, B, I) ->
     end.
 
 %% First `(file . line)` of the runtime map `m` for any of the labels `lbls`, else `(pseudo . 1)`.
+% local
 xa_dw_rt_line(Lbls, M, Pseudo) ->
     case (Lbls =:= nil orelse Lbls =:= []) of
         true -> al_cons(Pseudo, 1);
@@ -869,6 +903,7 @@ end);
 %% its embedded standard library definition (`pvec-push`, `get-or`, `xa-std-*`, ...) in the runtime sources (kind
 %% `rt`: the runtime CU lines it, still under its source name), else kind t without a line for `xa-dw-fill-lines`.
 %% The exact name goes first, so a real function named like a lifted lambda (`f.lambda0`) keeps its own definition.
+% local
 xa_dw_user_fl(Uname, Ctx) ->
     Key = xa_dw_line_key(Uname),
     Ufl = xa_dw_get2(al_at(Ctx, 3), Uname, Key),
@@ -890,6 +925,7 @@ xa_dw_get2(M, A, B) ->
     end.
 
 %% Function id of a record's `xfn_<fid>` label, or -1.
+% local
 xa_dw_rec_fid(Lbls) ->
     case (Lbls =:= nil orelse Lbls =:= []) of
         true -> -1;
@@ -901,6 +937,7 @@ xa_dw_rec_fid(Lbls) ->
     end.
 
 %% fid -> `(file . line)` of the user records with a line.
+% local
 xa_dw_known_fids(Fs, M) ->
     case (Fs =:= nil orelse Fs =:= []) of
         true -> M;
@@ -917,6 +954,7 @@ xa_dw_known_fids(Fs, M) ->
     end.
 
 %% Largest key of ascending `ks` below `u` (-1 when none).
+% local
 xa_dw_below(Ks, U, Best) ->
     case ((Ks =:= nil orelse Ks =:= []) orelse (al_car(Ks) >= U)) of
         true -> Best;
@@ -924,6 +962,7 @@ xa_dw_below(Ks, U, Best) ->
     end.
 
 %% Smallest key of ascending `ks` above `u` (-1 when none).
+% local
 xa_dw_above(Ks, U) ->
     case (Ks =:= nil orelse Ks =:= []) of
         true -> -1;
@@ -934,6 +973,7 @@ xa_dw_above(Ks, U) ->
     end.
 
 %% Line of the first non-declaration form strictly between lines `lo` and `hi`, or 0.
+% local
 xa_dw_form_between(Forms, Lo, Hi) ->
     case (Forms =:= nil orelse Forms =:= []) of
         true -> 0;
@@ -947,6 +987,7 @@ xa_dw_form_between(Forms, Lo, Hi) ->
 
 %% `(file . line)` for the unnamed user function with id `u`, from the known fid map `km`, its ascending keys `ks`
 %% and the file -> forms map `fm`; 1073741823 (past any source line) stands for "no upper neighbor in this file".
+% local
 xa_dw_fallback_line(U, Km, Ks, Fm) ->
     Lo = xa_dw_below(Ks, U, -1),
     Hi = xa_dw_above(Ks, U),
@@ -990,6 +1031,7 @@ xa_dw_fallback_line(U, Km, Ks, Fm) ->
 end).
 
 %% Copy of record `f` with file and line.
+% local
 xa_dw_with_line(F, Fl) ->
     al_vec([
         al_at(F, 0),
@@ -1004,6 +1046,7 @@ xa_dw_with_line(F, Fl) ->
 
 %% Fill the lines of unnamed user records with an id (first pass) or a lambda owner (second pass, `nm` maps
 %% names to `(file . line)`).
+% local
 xa_dw_fill_pass(Fs, Km, Ks, Fm, Nm, Acc) ->
     case (Fs =:= nil orelse Fs =:= []) of
         true -> lists:reverse(Acc);
@@ -1046,6 +1089,7 @@ xa_dw_fill_pass(Fs, Km, Ks, Fm, Nm, Acc) ->
     end.
 
 %% name -> `(file . line)` of the lined user records.
+% local
 xa_dw_name_lines(Fs, M) ->
     case (Fs =:= nil orelse Fs =:= []) of
         true -> M;
@@ -1086,6 +1130,7 @@ xa_dw_scan_sources(Paths) ->
 
 %% Scan `paths` with file indices from `file` into the map `m` and the file -> forms map `fm`; `init` is the init
 %% line found for file 1. Returns `#(map init-line forms)`.
+% local
 % !caps: (!fs-ro !try)
 xa_dw_scan_files(Paths, File, M, Init, Fm) ->
     case (Paths =:= nil orelse Paths =:= []) of
@@ -1119,6 +1164,7 @@ xa_dw_scan_files(Paths, File, M, Init, Fm) ->
     end.
 
 %% Earliest of two `string-find` results (-1 = absent).
+% local
 xa_dw_min_pos(A, B) ->
     case (A < 0) of
         true -> B;
@@ -1135,6 +1181,7 @@ xa_dw_min_pos(A, B) ->
 %% v2 routines (`routine "NAME"`, built literally or with `(list 'routine "NAME" ...)`), target-matching ASM labels
 %% (`(label "NAME"` on x86-64; indented `(list 'lbl "NAME"` and `(cons '(lbl "NAME"` on AArch64), Typed Alien-S
 %% definitions (`(def rt_NAME`) and embedded standard library functions (`(defun NAME` / `(defun-local NAME`).
+% local
 xa_dw_rt_entries(S, I, N, A64, Acc) ->
     R = string_find(S, "routine \"", I),
     L = case al_truthy(A64) of
@@ -1195,6 +1242,7 @@ end)),
 
 %% Scan runtime source `s` of file index `file` into the name -> `(file . line)` map `m` for target `a64`
 %% (a later definition of a name replaces an earlier one, as `xa-dw-lines-map` adds them).
+% local
 xa_dw_scan_rt_source(S, File, M, A64) ->
     Ents = xa_dw_rt_entries(S, 0, al_len(S), A64, nil),
     Offs = xa_air_opt_par_strip_idx(Ents, nil),
@@ -1225,6 +1273,7 @@ xa_dw_scan_rt_sources(Paths, File, M, A64) ->
 
 %% Lexically normalized form of absolute path `p` (other paths unchanged): empty and `.` segments dropped, each `..`
 %% removing the segment before it (never above the root), no trailing slash ("/" for the root itself).
+% local
 xa_dw_norm_path(P) ->
     case (not (is_list(P) andalso (al_len(P) > 0) andalso (al_at(P, 0) =:= 47))) of
         true -> P;
@@ -1237,6 +1286,7 @@ xa_dw_norm_path(P) ->
     end.
 
 %% Push the segments of `p[i..n)` onto the reversed stack `acc`, applying the `.`, empty and `..` rules.
+% local
 xa_dw_norm_segs(P, I, N, Acc) ->
     case (I >= N) of
         true -> Acc;
@@ -1265,6 +1315,7 @@ xa_dw_norm_segs(P, I, N, Acc) ->
     end.
 
 %% `("/" a "/" b ...)` from the segments `(a b ...)`.
+% local
 xa_dw_norm_join(Segs, Acc) ->
     case (Segs =:= nil orelse Segs =:= []) of
         true -> lists:reverse(Acc);
@@ -1272,6 +1323,7 @@ xa_dw_norm_join(Segs, Acc) ->
     end.
 
 %% `xa-dw-norm-path` over a list of paths.
+% local
 xa_dw_norm_all(Ps, Acc) ->
     case (Ps =:= nil orelse Ps =:= []) of
         true -> lists:reverse(Acc);
@@ -1279,6 +1331,7 @@ xa_dw_norm_all(Ps, Acc) ->
     end.
 
 %% The prefix maps with each old prefix made absolute against the compilation directory `cdir` and normalized.
+% local
 xa_dw_resolve_maps(Maps, Cdir, Acc) ->
     case (Maps =:= nil orelse Maps =:= []) of
         true -> lists:reverse(Acc);
@@ -1296,6 +1349,7 @@ xa_dw_resolve_maps(Maps, Cdir, Acc) ->
     end.
 
 %% The first `(old . new)` of `maps` whose old is `p` itself or a directory prefix of it, or nil.
+% local
 xa_dw_map_find(Maps, P) ->
     case (Maps =:= nil orelse Maps =:= []) of
         true -> nil;
@@ -1306,6 +1360,7 @@ xa_dw_map_find(Maps, P) ->
     end.
 
 %% True when the non-empty `old` equals `p` or is a prefix of it ending at a `/` boundary.
+% local
 xa_dw_dir_prefix_p(P, Old) ->
     N = al_len(Old),
     case (N > 0) of
@@ -1320,6 +1375,7 @@ xa_dw_dir_prefix_p(P, Old) ->
 
 %% `p` with the prefix of its first matching map replaced, else `p`. The remainder keeps exactly one `/` between
 %% the new prefix and the rest of the path (the old prefix may be the root, the new one may end in `/`).
+% local
 xa_dw_map_path(Maps, P) ->
     M = xa_dw_map_find(Maps, P),
     case (M =:= nil orelse M =:= []) of
@@ -1340,6 +1396,7 @@ xa_dw_map_path(Maps, P) ->
     end.
 
 %% `xa-dw-map-path` over a list of paths.
+% local
 xa_dw_map_all(Maps, Ps, Acc) ->
     case (Ps =:= nil orelse Ps =:= []) of
         true -> lists:reverse(Acc);
@@ -1347,6 +1404,7 @@ xa_dw_map_all(Maps, Ps, Acc) ->
     end.
 
 %% Paths relative to `root` (each `root/...` loses that prefix; others stay as they are).
+% local
 xa_dw_rel_all(Root, Ps, Acc) ->
     case (Ps =:= nil orelse Ps =:= []) of
         true -> lists:reverse(Acc);
@@ -1427,6 +1485,7 @@ xa_dw_strtab_bytes(St) ->
     xa_dw_join(lists:reverse(al_at(St, 1))).
 
 %% Module prefix up to and including the last `/` in `s`, or `""` when unqualified.
+% local
 xa_dw_mod_pfx(S, I, Last) ->
     case (I >= al_len(S)) of
         true ->
@@ -1446,6 +1505,7 @@ xa_dw_mod_pfx(S, I, Last) ->
     end.
 
 %% Resolve non-generic `(type Name Target)` alias chains up to `depth` steps (cycle-safe), honoring module prefix `pfx`.
+% local
 xa_dw_resolve_alias(Nm, Aliases, Pfx, Depth) ->
     case ((Depth =< 0) orelse (Aliases =:= nil orelse Aliases =:= [])) of
         true -> Nm;
@@ -1471,6 +1531,7 @@ xa_dw_resolve_alias(Nm, Aliases, Pfx, Depth) ->
     end.
 
 %% Map a declared struct field type name (resolving `(type ...)` aliases) to a raw-unbox key (`"i64"`, `"f64"`, `"val"`).
+% local
 xa_dw_field_ty(Tname, Aliases, Pfx) ->
     S = xa_dw_resolve_alias(string:lowercase(Tname), Aliases, Pfx, 16),
     case ((S =:= "i64") orelse (S =:= "fixnum")) of
@@ -1482,6 +1543,7 @@ xa_dw_field_ty(Tname, Aliases, Pfx) ->
     end.
 
 %% True when lowercased symbol `s` is a built-in type name or `!T` unique container type.
+% local
 xa_dw_builtin_ty_p(S) ->
     case ((al_len(S) > 1) andalso (al_at(S, 0) =:= 33)) of
         true -> xa_type_fbip_base_p(al_sub(S, 1, al_len(S)));
@@ -1507,6 +1569,7 @@ xa_dw_builtin_ty_p(S) ->
 
 %% True when lowercased symbol `s` is a type expression in a 2-element struct field spec `(a b)`.
 %% Mirrors `xa-mac-field-texpr-p-in`: built-in type, qualified `mod/Type`, generic type param, or declared type name.
+% local
 xa_dw_texpr_sym_p(S, Tnames, Tpset, Pfx) ->
     case xa_dw_builtin_ty_p(S) of
         AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
@@ -1518,6 +1581,7 @@ xa_dw_texpr_sym_p(S, Tnames, Tpset, Pfx) ->
     end.
 
 %% True when every `(fname . fty)` pair in `fs` has field type `want`.
+% local
 xa_dw_all_field_ty_p(Fs, Want) ->
     case (Fs =:= nil orelse Fs =:= []) of
         true -> true;
@@ -1528,6 +1592,7 @@ xa_dw_all_field_ty_p(Fs, Want) ->
     end.
 
 %% Read items inside a parenthesized list from `i` up to `)` as forward `(sym-str . is-list-p)` pairs.
+% local
 xa_dw_list_items(S, I, N, Acc) ->
     J = xa_dw_skip_ws(S, I, N),
     case ((J >= N) orelse (al_at(S, J) =:= 41)) of
@@ -1561,6 +1626,7 @@ xa_dw_list_items(S, I, N, Acc) ->
 %% field only when `a` is a symbol, its tail is empty or a refinement list, and `b` is a list or recognized type name;
 %% otherwise it is a grouped field list (`((x f64) (y f64))`, `(x y)`, `((x i64) y)`) unwrapped once into `'group` mode.
 %% ADT variants (`'data` mode) never unwrap grouped lists and keep every field boxed (`"val"`).
+% local
 xa_dw_struct_field_specs(S, I, N, Mode, Tnames, Aliases, Tpset, Pfx, Acc) ->
     J = xa_dw_skip_ws(S, I, N),
     case ((J >= N) orelse (al_at(S, J) =:= 41)) of
@@ -1653,6 +1719,7 @@ xa_dw_struct_field_specs(S, I, N, Mode, Tnames, Aliases, Tpset, Pfx, Acc) ->
 
 %% Convert `(fname . fty)` pairs into `#(fname fty byte-offset)` records starting at `off` (8-byte stride).
 %% When `force-val` is non-nil (boxed structs and ADTs), every field has type `"val"` (`aln_value`).
+% local
 xa_dw_make_field_recs(Fs, Off, ForceVal, Acc) ->
     case (Fs =:= nil orelse Fs =:= []) of
         true -> lists:reverse(Acc);
@@ -1670,6 +1737,7 @@ xa_dw_make_field_recs(Fs, Off, ForceVal, Acc) ->
     end.
 
 %% Collect compound struct specs for a `data` ADT's variants from `i` to `)`.
+% local
 xa_dw_data_struct_specs(S, I, N, Pfx, Tnames, Aliases, Acc) ->
     J = xa_dw_skip_ws(S, I, N),
     case ((J >= N) orelse (al_at(S, J) =:= 41)) of
@@ -1701,6 +1769,7 @@ xa_dw_data_struct_specs(S, I, N, Pfx, Tnames, Aliases, Acc) ->
 %% Extract struct/ADT specs from one list form starting at `j` with head `hd` ending at `he`.
 %% Non-generic structs with 1..6 all-`i64` or all-`f64` fields (after resolving `(type ...)`/`(newtype ...)` aliases)
 %% use unboxed layout at offset 16; all other structs and ADTs use boxed `vec` layout at offset 24 (ADT `_tag` at 16).
+% local
 xa_dw_form_structs(S, N, Hd, He, Pfx, Tnames, Aliases, Acc) ->
     case ((Hd =:= "struct") orelse (Hd =:= "defstruct")) of
         true -> K = xa_dw_skip_ws(S, He, N),
@@ -1761,6 +1830,7 @@ end + al_wrap((8 * Nf)))),
 
 %% Record declared type names (`struct`/`defstruct`/`data`/`newtype`/`type`) and non-generic `(type Name Target)` /
 %% `(newtype Name Base)` aliases from one list form into `(tnames . aliases)`.
+% local
 xa_dw_tdecl_form(S, N, Hd, He, Pfx, St) ->
     case ((Hd =:= "struct") orelse (Hd =:= "defstruct") orelse (Hd =:= "data")) of
         true -> Nm = xa_dw_read_def_name(S, He, N),
@@ -1792,6 +1862,7 @@ end)
     end.
 
 %% Scan `(module m ...)` body forms from `i` to `)` for type declarations and aliases into `(tnames . aliases)`.
+% local
 xa_dw_tdecl_mod(S, I, N, Pfx, St) ->
     J = xa_dw_skip_ws(S, I, N),
     case ((J >= N) orelse (al_at(S, J) =:= 41)) of
@@ -1813,6 +1884,7 @@ xa_dw_tdecl_mod(S, I, N, Pfx, St) ->
     end.
 
 %% Scan top-level forms of source text `s` from `i` for type declarations and aliases into `(tnames . aliases)`.
+% local
 xa_dw_tdecl_top(S, I, N, St) ->
     J = xa_dw_skip_ws(S, I, N),
     case (J >= N) of
@@ -1846,6 +1918,7 @@ xa_dw_tdecl_top(S, I, N, St) ->
     end.
 
 %% Scan `(module m ...)` body forms from `i` to `)` for `defstruct`/`struct`/`data` declarations.
+% local
 xa_dw_scan_structs_mod(S, I, N, Pfx, Tnames, Aliases, Acc) ->
     J = xa_dw_skip_ws(S, I, N),
     case ((J >= N) orelse (al_at(S, J) =:= 41)) of
@@ -1869,6 +1942,7 @@ xa_dw_scan_structs_mod(S, I, N, Pfx, Tnames, Aliases, Acc) ->
     end.
 
 %% Scan top-level forms of source text `s` from `i` for `defstruct`/`struct`/`data` declarations.
+% local
 xa_dw_scan_structs_top(S, I, N, Tnames, Aliases, Acc) ->
     J = xa_dw_skip_ws(S, I, N),
     case (J >= N) of
@@ -1911,6 +1985,7 @@ xa_dw_scan_structs_top(S, I, N, Tnames, Aliases, Acc) ->
     end.
 
 %% Read readable source files from `paths` into a forward list of texts.
+% local
 % !caps: (!fs-ro !try)
 xa_dw_read_texts(Paths, Acc) ->
     case (Paths =:= nil orelse Paths =:= []) of
@@ -1931,6 +2006,7 @@ xa_dw_read_texts(Paths, Acc) ->
     end.
 
 %% Pass 1 over source texts `txts`: collect `(tnames . aliases)`.
+% local
 xa_dw_tdecl_texts(Txts, St) ->
     case (Txts =:= nil orelse Txts =:= []) of
         true -> St;
@@ -1945,6 +2021,7 @@ xa_dw_tdecl_texts(Txts, St) ->
     end.
 
 %% Pass 2 over source texts `txts`: collect reversed `#(name key byte-size fields)` struct/ADT specs.
+% local
 xa_dw_scan_structs_texts(Txts, Tnames, Aliases, Acc) ->
     case (Txts =:= nil orelse Txts =:= []) of
         true -> Acc;
@@ -1964,6 +2041,7 @@ xa_dw_scan_structs_texts(Txts, Tnames, Aliases, Acc) ->
     end.
 
 %% Deduplicate reversed struct/ADT specs by key (later definition wins) and return in declaration order.
+% local
 xa_dw_dedup_structs(Rev, Seen, Acc) ->
     case (Rev =:= nil orelse Rev =:= []) of
         true -> Acc;
@@ -2207,6 +2285,7 @@ xa_dw_abbrev() ->
     ).
 
 %% Emit one DWARF 4 base type (`DW_TAG_base_type`, abbrev 7) into `st`, returning `#(bytes st1 rels1)`.
+% local
 xa_dw_one_base_type(Name, Enc, Sz, Pos, St, ElfRel, Rels) ->
     Sr = xa_dw_strtab_add(Name, St),
     B = xa_dw_join([xa_dw_u8(7), xa_dw_u32(al_car(Sr)), xa_dw_u8(Enc), xa_dw_u8(Sz)]),
@@ -2238,6 +2317,7 @@ xa_dw_base_types_st(Off, Pos, St, ElfRel, Rels) ->
     ]).
 
 %% Emit `DW_TAG_member` DIEs (abbrev 15) for struct fields `fs` at section offset `pos`, returning `#(bytes st1 rels1)`.
+% local
 xa_dw_struct_members(Fs, TyMap, Pos, St, ElfRel, Rels, Parts) ->
     case (Fs =:= nil orelse Fs =:= []) of
         true -> al_vec([xa_dw_join(lists:reverse(Parts)), St, Rels]);
@@ -2308,6 +2388,7 @@ xa_dw_struct_types_st(Specs, TyMap, Off, Pos, PtrSz, St, ElfRel, Rels, Parts) ->
     end.
 
 %% Collect all distinct callee names from an inline node list (using mutual helper for nested children).
+% local
 xa_dw_collect_inl_callees_kids(Kids, Seen, Acc) ->
     case (Kids =:= nil orelse Kids =:= []) of
         true -> al_cons(Seen, Acc);
@@ -2315,6 +2396,7 @@ xa_dw_collect_inl_callees_kids(Kids, Seen, Acc) ->
     end.
 
 %% Collect all distinct callee names referenced by inline span nodes `nodes`.
+% local
 xa_dw_collect_inl_callees(Nodes, Seen, Acc) ->
     case (Nodes =:= nil orelse Nodes =:= []) of
         true -> al_cons(Seen, Acc);
@@ -2401,6 +2483,7 @@ xa_dw_param_loc(P) ->
     end.
 
 %% DIEs of parameter entries `ps`, threading `.debug_str` builder `st`; returns `(bytes . st1)`.
+% local
 xa_dw_param_dies(Ps, TyMap, St, Acc) ->
     case (Ps =:= nil orelse Ps =:= []) of
         true -> al_cons(xa_dw_join(lists:reverse(Acc)), St);
@@ -2422,6 +2505,7 @@ xa_dw_param_dies(Ps, TyMap, St, Acc) ->
 
 %% DIEs of local variable entries `vs`, wrapping shadowed inner bindings in `DW_TAG_lexical_block` (abbrev 13),
 %% threading `.debug_str` builder `st`; returns `(bytes . st1)`.
+% local
 xa_dw_var_dies(Vs, TyMap, St, Acc) ->
     case (Vs =:= nil orelse Vs =:= []) of
         true -> al_cons(xa_dw_join(lists:reverse(Acc)), St);
@@ -2484,10 +2568,12 @@ xa_dw_var_dies(Vs, TyMap, St, Acc) ->
     end.
 
 %% Mutual helper for nested `DW_TAG_inlined_subroutine` children.
+% local
 xa_dw_inl_dies_kids(Kids, AbsMap) ->
     xa_dw_inl_dies(Kids, AbsMap, nil).
 
 %% DIEs of `DW_TAG_inlined_subroutine` nodes `#(callee call-file call-line lo hi kids)`.
+% local
 xa_dw_inl_dies(Nodes, AbsMap, Acc) ->
     case (Nodes =:= nil orelse Nodes =:= []) of
         true -> xa_dw_join(lists:reverse(Acc));
@@ -2577,6 +2663,7 @@ xa_dw_inl_ranges(Inls, Acc) ->
     end.
 
 %% True when `[s, e)` overlaps any `(lo . hi)` interval in `rs`.
+% local
 xa_dw_range_overlaps_p(S, E, Rs) ->
     case (Rs =:= nil orelse Rs =:= []) of
         true -> nil;
@@ -2611,6 +2698,7 @@ xa_dw_filter_var_blocks(Vs, Used, Acc) ->
     end.
 
 %% DIE of a function record with children (`ps`, `vs`, `inls`), threading `.debug_str` builder `st`: `(bytes . st1)`.
+% local
 xa_dw_subprogram_die_kids(F, Ps, Vs, Inls, TyMap, AbsMap, St) ->
     Vs1 = case (Vs =:= nil orelse Vs =:= []) of
         true -> nil;
@@ -2646,6 +2734,7 @@ xa_dw_subprogram_die_kids(F, Ps, Vs, Inls, TyMap, AbsMap, St) ->
 ), al_cdr(Vr)).
 
 %% DIE byte strings of the function records, threading `.debug_str` builder `st`: `(bytes-list . st1)`.
+% local
 xa_dw_subprogram_dies(Fs, Pm, Vm, Inlm, TyMap, AbsMap, St, Acc) ->
     case (Fs =:= nil orelse Fs =:= []) of
         true -> al_cons(lists:reverse(Acc), St);
@@ -2675,6 +2764,7 @@ xa_dw_subprogram_dies(Fs, Pm, Vm, Inlm, TyMap, AbsMap, St, Acc) ->
 
 %% One compile unit of `.debug_info` threading `.debug_str` builder `st`: returns `(bytes . st1)`.
 %% `extra` is `#(pm vm inlm lmap loc-bytes structs)` (or nil for runtime CU).
+% local
 xa_dw_cu_info(Fs, Name, CompDir, RangesOff, LineOff, Extra, St) ->
     Sp0 = xa_dw_strtab_add(xa_dw_producer(), St),
     Sp1 = xa_dw_strtab_add(Name, al_cdr(Sp0)),
@@ -2801,6 +2891,7 @@ xa_dw_aranges(Runs, CuOff) ->
     (xa_dw_u32(al_len(Body)) ++ Body).
 
 %% `(address, length)` tuple bytes of the runs.
+% local
 xa_dw_aranges_tuples(Runs, Acc) ->
     case (Runs =:= nil orelse Runs =:= []) of
         true -> xa_dw_join(lists:reverse(Acc));
@@ -2824,6 +2915,7 @@ xa_dw_line_close(St) ->
     ).
 
 %% Bytes of a row at `addr` for `file`:`line` given the open sequence `st` (nil to start one there).
+% local
 xa_dw_line_row_at(Addr, File, Line, St) ->
     File0 = case (St =:= nil orelse St =:= []) of
         true -> 1;
@@ -2931,6 +3023,7 @@ xa_dw_line(Fs, Paths, Ss) ->
 %% The DWARF sections for the program CU (records `ufs`, statement rows `uss`, extra `#(pm vm inlm lmap loc-bytes structs)`
 %% or nil, displayed sources `usrcs`, directory `comp-dir`) and the runtime CU (records `rfs`, displayed sources
 %% `rsrcs`, directory `rt-comp-dir`): `#(info line ranges aranges loc str)`.
+% local
 xa_dw_debug_sections(Ufs, Uss, Uext, Usrcs, Rfs, Rsrcs, CompDir, RtCompDir) ->
     L1 = xa_dw_line(Ufs, Usrcs, Uss),
     L2 = xa_dw_line(Rfs, Rsrcs, nil),
@@ -2978,6 +3071,7 @@ xa_dw_shstrtab(Secs, Pos, Parts, Offs) ->
     end.
 
 %% One 64-byte section header.
+% local
 xa_dw_shdr(Sec, NameOff) ->
     xa_dw_join(
         [
@@ -3036,6 +3130,7 @@ xa_dw_shdrs(Secs, Offs, Acc) ->
     end.
 
 %% `.symtab` and `.strtab` for local function symbols `(name addr size)` in section `shndx`: `(symtab . strtab)`.
+% local
 xa_dw_symtab(Syms, Shndx, Pos, Sparts, Nparts) ->
     case (Syms =:= nil orelse Syms =:= []) of
         true -> al_cons(xa_dw_join(lists:reverse(Sparts)), xa_dw_join(lists:reverse(Nparts)));
@@ -3062,6 +3157,7 @@ xa_dw_symtab(Syms, Shndx, Pos, Sparts, Nparts) ->
     end.
 
 %% Function symbols of the records: one per label (aliases share an address), user functions named by source name.
+% local
 xa_dw_fn_syms(Fs, Acc) ->
     case (Fs =:= nil orelse Fs =:= []) of
         true -> lists:reverse(Acc);
@@ -3077,6 +3173,7 @@ xa_dw_fn_syms(Fs, Acc) ->
     end.
 
 %% Patch the section-table fields of the ELF header of `img` (e_shoff, e_shentsize 64, e_shnum, e_shstrndx).
+% local
 xa_dw_patch_ehdr(Img, Shoff, Shnum, Shstrndx) ->
     xa_dw_join(
         [
@@ -3092,6 +3189,7 @@ xa_dw_patch_ehdr(Img, Shoff, Shnum, Shstrndx) ->
 
 %% Append the sections to the image: lay out the appended data after the last image byte, the section header table
 %% after it (8-aligned), and patch the ELF header to point at the table. The last section must be `.shstrtab`.
+% local
 xa_dw_assemble(Img, Secs0) ->
     Names = xa_dw_shstrtab(Secs0, 0, nil, nil),
     Secs1 = (xa_dw_butlast(Secs0, nil) ++ [xa_dw_set_data(xa_word_ziv_last(Secs0), al_car(Names))]),
@@ -3103,6 +3201,7 @@ xa_dw_assemble(Img, Secs0) ->
     xa_dw_join([xa_dw_patch_ehdr(Img, Shoff, al_len(Secs1), al_wrap((al_len(Secs1) - 1))), al_car(Pl), Pad, Table]).
 
 %% All but the last element of a list.
+% local
 xa_dw_butlast(Xs, Acc) ->
     case ((Xs =:= nil orelse Xs =:= []) orelse al_null(al_cdr(Xs))) of
         true -> lists:reverse(Acc);
@@ -3126,6 +3225,7 @@ xa_dw_set_data(S, D) ->
     ).
 
 %% Bytes of one packed scalar chunk: a raw string, a negative zero run, or a word whose top byte holds its length.
+% local
 xa_dw_word_str(Ch) ->
     case is_list(Ch) of
         true -> Ch;
@@ -3137,6 +3237,7 @@ xa_dw_word_str(Ch) ->
     end.
 
 %% Bytes of a parallel-chunk vector: its packed words with the patched relocation words spliced in index order.
+% local
 xa_dw_pvec_str(Pv, Plen, Rv, Rlen, Pi, Ri, Acc) ->
     case (Pi >= Plen) of
         true -> xa_dw_join(lists:reverse(Acc));
@@ -3161,6 +3262,7 @@ xa_dw_pvec_str(Pv, Plen, Rv, Rlen, Pi, Ri, Acc) ->
     end.
 
 %% Bytes of any chunk form of the packed ELF writer.
+% local
 xa_dw_chunk_str(Ch) ->
     case (is_tuple(Ch) andalso element(1, Ch) =:= al_vec) of
         true -> xa_dw_pvec_str(al_at(Ch, 0), al_len(al_at(Ch, 0)), al_at(Ch, 1), al_len(al_at(Ch, 1)), 0, 0, nil);
@@ -3168,6 +3270,7 @@ xa_dw_chunk_str(Ch) ->
     end.
 
 %% Flatten a forward chunk list in blocks of 1024 chunks, so no list ever holds one string per image byte.
+% local
 xa_dw_flatten(Chunks, Blk, Nblk, Done) ->
     case (Chunks =:= nil orelse Chunks =:= []) of
         true -> xa_dw_join(
@@ -3238,6 +3341,7 @@ xa_dw_cfi_funcs(Fs, Lo, Acc) ->
     end.
 
 %% True when `[off + p, off + p + 10)` of `s` is `push rbx; push rbp; push r12; push r13; push r14; push r15`.
+% local
 xa_dw_x64_ffi_pro_p(S, Off, Fnlen, P) ->
     ((al_wrap((P + 10)) =< Fnlen) andalso
         (al_at(S, al_wrap((Off + P))) =:= 83) andalso
@@ -3252,6 +3356,7 @@ xa_dw_x64_ffi_pro_p(S, Off, Fnlen, P) ->
         (al_at(S, al_wrap((Off + al_wrap((P + 9))))) =:= 87)).
 
 %% Find the offset of the x86-64 6-push C-ABI trampoline prologue in `evs`, or -1.
+% local
 xa_dw_x64_ffi_find_pro(S, Off, Fnlen, Evs) ->
     case (Evs =:= nil orelse Evs =:= []) of
         true -> -1;
@@ -3269,6 +3374,7 @@ xa_dw_x64_ffi_find_pro(S, Off, Fnlen, Evs) ->
     end.
 
 %% Bit (0..4) in the 5-bit C callee-saved mask for x86-64 hardware reg `r` (`rbx/r12..r15`), or -1.
+% local
 xa_dw_x64_ffi_bit(R) ->
     case (R =:= 3) of
         true -> 1;
@@ -3288,6 +3394,7 @@ xa_dw_x64_ffi_bit(R) ->
     end.
 
 %% Merge two `(cfa-st . cmask)` states with the same strong/weak priority as `xa-dwc-merge`.
+% local
 xa_dw_x64_ffi_merge(Old, New) ->
     case (Old =:= nil orelse Old =:= []) of
         true -> New;
@@ -3306,6 +3413,7 @@ xa_dw_x64_ffi_merge(Old, New) ->
     end.
 
 %% Update fallback `body` state `(cfa-st . cmask)` for unreached catch-handler blocks.
+% local
 xa_dw_x64_ffi_body(In, Body) ->
     C = al_car(In),
     case (xa_dwc_st_fp(C) < 0) of
@@ -3323,6 +3431,7 @@ xa_dw_x64_ffi_body(In, Body) ->
     end.
 
 %% Emit `DW_CFA_offset` / `DW_CFA_restore` diffs between `prev-cm` and `cur-cm` for `rbx/r12..r15`.
+% local
 xa_dw_x64_ffi_emit_cm(PrevCm, CurCm, Specs, Ops) ->
     case (Specs =:= nil orelse Specs =:= []) of
         true -> Ops;
@@ -3342,6 +3451,7 @@ xa_dw_x64_ffi_emit_cm(PrevCm, CurCm, Specs, Ops) ->
     end.
 
 %% Emit CFI rule + C callee-saved register changes from `(prev-r . prev-cm)` to `(cur-r . cur-cm)`.
+% local
 xa_dw_x64_ffi_emit_rule(PrevR, PrevCm, CurR, CurCm, Ops) ->
     Specs = [[1, 3, 2], [2, 12, 4], [4, 13, 5], [8, 14, 6], [16, 15, 7]],
     Cm2 = case (CurR =:= 0) of
@@ -3355,6 +3465,7 @@ xa_dw_x64_ffi_emit_rule(PrevR, PrevCm, CurR, CurCm, Ops) ->
     xa_dw_x64_ffi_emit_cm(PrevCm, Cm2, Specs, O1).
 
 %% Record a branch edge `(cfa . cmask)` into `pending` map: `(pending1 . changed-p)`.
+% local
 xa_dw_x64_ffi_edge(Pending, Ev, Fnlen, P, Out) ->
     Tg = xa_dwc_ev_target(Ev, Fnlen, nil),
     case (Tg < 0) of
@@ -3369,6 +3480,7 @@ xa_dw_x64_ffi_edge(Pending, Ev, Fnlen, P, Out) ->
     end.
 
 %% One forward CFI sweep over an x86-64 C-ABI FFI wrapper: `#(ops pending changed)`.
+% local
 xa_dw_x64_ffi_sweep(Pts, Evs, All, Pending, Fnlen, Pro, Cur, PrevR, PrevCm, Loc, Body, Changed, Ops) ->
     case (Pts =:= nil orelse Pts =:= []) of
         true -> al_vec([Ops, Pending, Changed]);
@@ -3474,6 +3586,7 @@ xa_dw_x64_ffi_sweep(Pts, Evs, All, Pending, Fnlen, Pro, Cur, PrevR, PrevCm, Loc,
     end.
 
 %% Fixed-point wrapper for `xa-dw-x64-ffi-sweep` (at most `left` iterations).
+% local
 xa_dw_x64_ffi_fix(Pts, Evs, Pending, Fnlen, Pro, Seed, Left) ->
     R = xa_dw_x64_ffi_sweep(
         Pts,
@@ -3502,6 +3615,7 @@ xa_dw_x64_ffi_fix(Pts, Evs, Pending, Fnlen, Pro, Seed, Left) ->
     end.
 
 %% Reversed CFI instructions for an x86-64 `export-c` / `ffi-callback` wrapper `[off, off+fnlen)`, or nil if not one.
+% local
 xa_dw_x64_ffi_fn_ops(S, Off, Fnlen) ->
     Dec = xa_dwc_fn_decode(S, Off, al_wrap((Off + Fnlen)), Off, nil, nil),
     Evs = case al_truthy(al_car(Dec)) of
@@ -3602,6 +3716,7 @@ xa_dw_debug_frame(S, Base, Funcs, A64) ->
     al_vec([bytes_concat([Cie, al_at(R, 0)]), al_at(R, 1), al_at(R, 2), al_at(R, 3)]).
 
 %% Assemble `.eh_frame` CIE (version 1, augmentation `"zR"`, FDE encoding `DW_EH_PE_pcrel | DW_EH_PE_sdata4` = 0x1b).
+% local
 xa_dw_eh_cie(A64) ->
     Body = lists:reverse(case al_truthy(A64) of
     true -> [0, 0, 0, 0, 1, 122, 82, 0, 4, 120, 30, 1, 27, 12, 31, 0, 8, 30];
@@ -3613,6 +3728,7 @@ end),
     xa_dwc_bytes((Padded ++ xa_obj_unpack_pk(al_wrap((Total - 4)), 4, nil))).
 
 %% One `.eh_frame` FDE (self-relative `cie-ptr`, 4-byte PC-relative `pc_begin` zeroed for RELA, 4-byte `flen`, aug len 0).
+% local
 xa_dw_eh_fde(CiePtr, Flen, Ops) ->
     N = al_wrap((17 + al_len(Ops))),
     Pad = (al_wrap((8 - (N band 7))) band 7),
@@ -3691,6 +3807,7 @@ xa_dw_eh_frame(S, Funcs, A64) ->
 %% Section list of a `-g` static ELF: headers over the image's .text/.data/.bss, then the DWARF sections `dw`
 %% (`#(info line ranges aranges)`), CFI, `.symtab`/`.strtab` and `.shstrtab` (filled in by `xa-dw-assemble`).
 %% `lay` is `#(code-off code-end data-off data-size data-memsize data-vaddr)`, vbase 0x400000.
+% local
 xa_dw_elf_sections(Lay, Dw, Fs, Frames) ->
     Codeoff = al_at(Lay, 0),
     Dataoff = al_at(Lay, 2),

@@ -1,6 +1,6 @@
 % [Alien pure view (erlang) | 228 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_l_cmod_in_str_list_p/2, xa_air_l_cmod_tag_sym_name/1, xa_air_l_cmod_body_expr/1, xa_air_l_parse_uint_loop/4, xa_air_l_parse_uint/1, xa_air_l_strip_opt_pfx/1, xa_air_l_vn_pfx_p/2, xa_air_l_vn_mk/2, xa_air_l_vn_spec/1, xa_air_l_gk_tvec_p/1, xa_air_l_cmod_prim_guard_expr/2, xa_air_l_cmod_struct_guard_nonopt/3, xa_air_l_ty_opt_p/1, xa_air_l_ty_opt_inner/1, xa_air_l_ty_flatten_loop/3, xa_air_l_ty_flatten/1, xa_air_l_cmod_member_guard_expr/3, xa_air_l_cmod_or_guard_loop/4, xa_air_l_cmod_str_guard_expr/3, xa_air_l_cmod_struct_guard_expr/3, xa_air_l_cmod_wrap_ret_guard/3, xa_air_l_cmod_has_struct_param_p/2, xa_air_l_cmod_rev_param_types/4, xa_air_l_cmod_wrap_param_guards_rev/4, xa_air_l_cmod_guard_reserved_names/0, xa_air_l_cmod_any_reserved_param_p/1, xa_air_l_cmod_guard_fresh_params/3, xa_air_l_cmod_raw_i64_ref_p/3, xa_air_l_cmod_raw_i64_ctor_p/4, xa_air_l_cmod_type_sym_name/2, xa_air_l_cmod_guard_kind_str/1, xa_air_l_cmod_collect_params/5, xa_air_l_cmod_caps_mask/2, xa_air_l_cmod_struct_ret_guard_nonopt/2, xa_air_l_cmod_member_ret_guard/2, xa_air_l_cmod_or_ret_guard_loop/3, xa_air_l_cmod_struct_ret_guard/2, xa_air_l_cmod_guard_ret_type/3, xa_air_l_cmod_build_def/6, xa_air_l_cmod_fbip_slot/3, xa_air_l_cmod_uniq_params/3, xa_air_l_cmod_uniq_params_loop/3, xa_air_l_cmod_param_descs/4, xa_air_l_cmod_raw_struct_params/4, xa_air_l_cmod_scan_defs_loop/8, xa_air_l_cmod_parse_plist/4, xa_air_l_cmod_parse_opts/1, xa_air_l_cw_list_k_p/1, xa_air_l_cw_plist_k_p/1, xa_air_l_cw_num_k_p/1, xa_air_l_cw_st_p/1, xa_air_l_cw_opt_p/1, xa_air_l_cw_st_plain_len/1, xa_air_l_cw_st_base/1, xa_air_l_cw_desc_kind_nonopt/1, xa_air_l_cw_desc_kind/1, xa_air_l_cw_st_sat_p/2, xa_air_l_cw_st_join/2, xa_air_l_cw_vec_k_p/1, xa_air_l_cw_mv_p/1, xa_air_l_cw_k1/1, xa_air_l_cw_nonnil/1, xa_air_l_cw_join_slots/3, xa_air_l_cw_wrap_opt/1, xa_air_l_cw_join_nonopt/2, xa_air_l_cw_join/2, xa_air_l_cw_sat_p/2, xa_air_l_cw_datum_kind/1, xa_air_l_cw_fact_kind/1, xa_air_l_cw_bi_kind/3, xa_air_l_cw_ret_kind/2, xa_air_l_cw_ret_desc_kind/1, xa_air_l_cw_all_symlit_p/1, xa_air_l_cw_ret_kind_rk/2, xa_air_l_cw_ctx_set/3, xa_air_l_cw_escape/2, xa_air_l_cw_note_call/2, xa_air_l_cw_note_call_rk/3, xa_air_l_cw_bind/4, xa_air_l_cw_bind_all/4, xa_air_l_cw_bind_unknown/3, xa_air_l_cw_bind_mv/4, xa_air_l_cw_forget/2, xa_air_l_cw_sym_kind/3, xa_air_l_cw_push_args/3, xa_air_l_cw_push_seq/3, xa_air_l_cw_push_seq_rev/4, xa_air_l_cw_take/3, xa_air_l_cw_pop_join/3, xa_air_l_cw_bi_head/3, xa_air_l_cw_narrow/3, xa_air_l_cw_refine_atom/3, xa_air_l_cw_refine_and/3, xa_air_l_cw_refine/3, xa_air_l_cw_and_scopes/4, xa_air_l_cw_push_scoped_rev/3, xa_air_l_cw_push_or_rev/4, xa_air_l_cw_cond_has_def/3, xa_air_l_cw_push_cond_rev/4, xa_air_l_cw_push_case_rev/3, xa_air_l_cw_case_has_def/1, xa_air_l_cw_lets_step/6, xa_air_l_cw_thread/5, xa_air_l_cw_ev_call/7, xa_air_l_cw_plen/2, xa_air_l_cw_ev_list/5, xa_air_l_cw_ev_form/6, xa_air_l_cw_ev/5, xa_air_l_cw_and_proofs/4, xa_air_l_cw_record/3, xa_air_l_cw_k1_all/2, xa_air_l_cw_bi_dep_p/1, xa_air_l_cw_bi_memo/2, xa_air_l_cw_run/3, xa_air_l_cw_param_env/4, xa_air_l_cw_mark_names/2, xa_air_l_cw_walk_def_sq/3, xa_air_l_cw_scan_defs/4, xa_air_l_cw_setq_sets/2, xa_air_l_cw_strip_defs/2, xa_air_l_cw_infer_defs/4, xa_air_l_cw_bot_kinds/2, xa_air_l_cw_tself_seq/3, xa_air_l_cw_tself_all/2, xa_air_l_cw_tself_cond/3, xa_air_l_cw_tself_case/3, xa_air_l_cw_tself_loop/2, xa_air_l_cw_tself_binds/2, xa_air_l_cw_tself_seq_all/3, xa_air_l_cw_tail_self_p/2, xa_air_l_cw_drop_name/3, xa_air_l_cw_enqueue/3, xa_air_l_cw_fix/6, xa_air_l_cw_replay/2, xa_air_l_cw_scan_logged/6, xa_air_l_cw_none_kinds/2, xa_air_l_cw_hook_name_p/1, xa_air_l_cw_guards/1, xa_air_l_cw_guards_loop/3, xa_air_l_cw_cands/5, xa_air_l_cw_export_set/2, xa_air_l_cw_init_proofs/3, xa_air_l_cw_trues/2, xa_air_l_cw_kind_fact/1, xa_air_l_cw_rewrite_params/6, xa_air_l_cw_st_drops/3, xa_air_l_cw_opt_refine_kind/1, xa_air_l_cw_dropped_kst/4, xa_air_l_cw_rewrap_body/3, xa_air_l_cw_ret_proven_p/3, xa_air_l_cw_append_kst/2, xa_air_l_cw_rewrite_defs/6, xa_air_l_rcc_body_bad_p/1, xa_air_l_rcc_push_clauses/2, xa_air_l_rcc_tails/3, xa_air_l_rcc_lambdas/2, xa_air_l_rcc_tail_map/4, xa_air_l_rcc_lam_tails/3, xa_air_l_rcc_add_callers/3, xa_air_l_rcc_bad_caller_p/3, xa_air_l_rcc_ret_pass/4, xa_air_l_rcc_ret_fix/3, xa_air_l_rcc_ptys/5, xa_air_l_rcc_any_f64_p/1, xa_air_l_rcc_fp_cap/1, xa_air_l_rcc_cap_ptys/3, xa_air_l_rcc_cap_map/4, xa_air_l_rcc_seed/4, xa_air_l_rcc_head/1, xa_air_l_rcc_f64_op_class/2, xa_air_l_rcc_known_f64_p/3, xa_air_l_rcc_push_body/4, xa_air_l_rcc_push_none/3, xa_air_l_rcc_push_clauses_ctx/5, xa_air_l_rcc_known_f64_tails_p/3, xa_air_l_rcc_cond_tails/2, xa_air_l_rcc_push_f64_args/6, xa_air_l_rcc_push_call_args/4, xa_air_l_rcc_uses_ok_p/6, xa_air_l_rcc_fset_p/3, xa_air_l_rcc_push_set_args/3, xa_air_l_rcc_push_none_ctx/4, xa_air_l_rcc_fpar/3, xa_air_l_rcc_recheck/9, xa_air_l_rcc_param_pass/7, xa_air_l_rcc_param_fix/6, xa_air_l_rcc_fpars/4, xa_air_l_rcc_let_fpar/4, xa_air_l_rcc_let_merge/3, xa_air_l_rcc_let_scan/5, xa_air_l_rcc_let_binds/7, xa_air_l_rcc_push_all/2, xa_air_l_rcc_apply/4, xa_air_l_rcc_union/2, xa_air_l_rcc_name_set/2, xa_air_l_rcc_union_loop/3, xa_air_l_rcc_of/2, xa_air_l_cw_any_retguard_p/2, xa_air_l_cw_apply/3, xa_air_l_sacc_rg_ok_p/1, xa_air_l_sacc_gk_ok_p/1, xa_air_l_sacc_gks_ok_p/1, xa_air_l_sacc_body_slot/3, xa_air_l_sacc_entry/3, xa_air_l_sacc_sigs/3, xa_air_l_sacc_apply/2, xa_air_l_bce_apply/2, xa_air_l_bce_defs/3, xa_air_l_bce_def/2, xa_air_l_bce_classes/2, xa_air_l_bce_link/3, xa_air_l_bce_group_of/2, xa_air_l_bce_drop_groups/4, xa_air_l_bce_group_idx/3, xa_air_l_bce_assoc/2, xa_air_l_bce_params/5, xa_air_l_scan_cmod/3, xa_air_l_loop_opt_apply/2, xa_air_l_loop_opt_defs/3, xa_air_l_cmod_pure_clo_p/2, xa_air_l_lower_mod_cmod_opts/3, xa_air_lower_mod_forms_opts/4, xa_air_lower_mod_forms/3, xa_air_lower_forms/2, xa_air_lower_str/2, xa_air_lower_to_text/2]).
+-export([xa_air_l_cmod_in_str_list_p/2, xa_air_l_cmod_body_expr/1, xa_air_l_strip_opt_pfx/1, xa_air_l_vn_spec/1, xa_air_l_gk_tvec_p/1, xa_air_l_cmod_prim_guard_expr/2, xa_air_l_cmod_struct_guard_nonopt/3, xa_air_l_ty_opt_p/1, xa_air_l_ty_flatten/1, xa_air_l_cmod_member_guard_expr/3, xa_air_l_cmod_struct_guard_expr/3, xa_air_l_cmod_wrap_ret_guard/3, xa_air_l_cmod_rev_param_types/4, xa_air_l_cmod_wrap_param_guards_rev/4, xa_air_l_cmod_guard_reserved_names/0, xa_air_l_cmod_raw_i64_ref_p/3, xa_air_l_cmod_raw_i64_ctor_p/4, xa_air_l_cmod_type_sym_name/2, xa_air_l_cmod_guard_kind_str/1, xa_air_l_cmod_struct_ret_guard_nonopt/2, xa_air_l_cmod_struct_ret_guard/2, xa_air_l_cmod_guard_ret_type/3, xa_air_l_cmod_build_def/6, xa_air_l_cmod_parse_opts/1, xa_air_l_cw_st_p/1, xa_air_l_cw_st_plain_len/1, xa_air_l_cw_desc_kind/1, xa_air_l_cw_mv_p/1, xa_air_l_cw_k1/1, xa_air_l_cw_join_nonopt/2, xa_air_l_cw_join/2, xa_air_l_cw_sat_p/2, xa_air_l_cw_fact_kind/1, xa_air_l_cw_bi_kind/3, xa_air_l_cw_ret_desc_kind/1, xa_air_l_cw_all_symlit_p/1, xa_air_l_cw_ctx_set/3, xa_air_l_cw_take/3, xa_air_l_cw_thread/5, xa_air_l_cw_plen/2, xa_air_l_cw_ev_form/6, xa_air_l_cw_k1_all/2, xa_air_l_cw_walk_def_sq/3, xa_air_l_cw_scan_defs/4, xa_air_l_cw_strip_defs/2, xa_air_l_cw_infer_defs/4, xa_air_l_cw_bot_kinds/2, xa_air_l_cw_tself_seq_all/3, xa_air_l_cw_tail_self_p/2, xa_air_l_cw_drop_name/3, xa_air_l_cw_enqueue/3, xa_air_l_cw_fix/6, xa_air_l_cw_replay/2, xa_air_l_cw_scan_logged/6, xa_air_l_cw_none_kinds/2, xa_air_l_cw_hook_name_p/1, xa_air_l_cw_guards/1, xa_air_l_cw_cands/5, xa_air_l_cw_export_set/2, xa_air_l_cw_init_proofs/3, xa_air_l_cw_rewrap_body/3, xa_air_l_cw_append_kst/2, xa_air_l_cw_rewrite_defs/6, xa_air_l_rcc_tails/3, xa_air_l_rcc_tail_map/4, xa_air_l_rcc_any_f64_p/1, xa_air_l_rcc_fp_cap/1, xa_air_l_rcc_cap_ptys/3, xa_air_l_rcc_f64_op_class/2, xa_air_l_rcc_push_all/2, xa_air_l_rcc_apply/4, xa_air_l_rcc_name_set/2, xa_air_l_rcc_of/2, xa_air_l_cw_apply/3, xa_air_l_sacc_entry/3, xa_air_l_bce_apply/2, xa_air_l_bce_assoc/2, xa_air_l_scan_cmod/3, xa_air_l_cmod_pure_clo_p/2, xa_air_l_lower_mod_cmod_opts/3, xa_air_lower_mod_forms/3, xa_air_lower_str/2, xa_air_lower_to_text/2]).
 
 %% Test whether a string appears in a list of strings (used for reserved-name and capability-list checks).
 % -spec xa_air_l_cmod_in_str_list_p(string(), xa_air_l_str_list()) -> boolean().
@@ -14,6 +14,7 @@ xa_air_l_cmod_in_str_list_p(S, Xs) ->
     end.
 
 %% Convert a compiler-module `struct:<name>` type string into its runtime tag symbol name `__struct_<name>`.
+% local
 % -spec xa_air_l_cmod_tag_sym_name(string()) -> string().
 xa_air_l_cmod_tag_sym_name(Pt) ->
     Low = string:lowercase(Pt),
@@ -34,6 +35,7 @@ xa_air_l_cmod_body_expr(Body) ->
     end.
 
 %% Tail-recursively parse a non-empty unsigned decimal integer string, returning `nil` on invalid characters.
+% local
 xa_air_l_parse_uint_loop(S, I, N, Acc) ->
     case (I >= N) of
         true -> Acc;
@@ -46,6 +48,7 @@ xa_air_l_parse_uint_loop(S, I, N, Acc) ->
     end.
 
 %% Parse a non-empty unsigned decimal string into an integer, or `nil` if empty or non-decimal.
+% local
 xa_air_l_parse_uint(S) ->
     case (is_list(S) andalso (al_len(S) > 0)) of
         true -> xa_air_l_parse_uint_loop(S, 0, al_len(S), 0);
@@ -60,11 +63,13 @@ xa_air_l_strip_opt_pfx(S) ->
     end.
 
 %% True when string `s` starts with prefix `p` and carries at least one byte after it.
+% local
 xa_air_l_vn_pfx_p(S, P) ->
     ((al_len(S) > al_len(P)) andalso (al_sub(S, 0, al_len(P)) =:= P)).
 
 %% Pair a length-indexed descriptor's AIR kind with the fixed length parsed from its `<N>` suffix, or nil
 %% when the suffix is not a decimal count.
+% local
 xa_air_l_vn_mk(Kind, Ns) ->
     case al_truthy(xa_vecn_sym_suffix_p(Ns)) of
         true -> [Kind];
@@ -313,6 +318,7 @@ xa_air_l_ty_opt_p(Pt) ->
 
 %% Inner type of a normalized nullable type, accepting both the dotted `(cons 'opt inner)` spelling and the
 %% `(list 'opt inner)` one.
+% local
 xa_air_l_ty_opt_inner(Pt) ->
     D = al_cdr(Pt),
     case (not (is_list(D) andalso D =/= [])) of
@@ -329,6 +335,7 @@ xa_air_l_ty_opt_inner(Pt) ->
 %% Worklist flattening of a normalized union or nullable type into `(nullable . member-types)`: nested
 %% `(or ...)` members collapse into one list and every `(opt ...)` or `"opt:<inner>"` member contributes a
 %% single `nil` short-circuit, so one guard chain covers the whole type.
+% local
 xa_air_l_ty_flatten_loop(Stk, Nullable, Acc) ->
     case (Stk =:= nil orelse Stk =:= []) of
         true -> al_cons(Nullable, lists:reverse(Acc));
@@ -376,6 +383,7 @@ xa_air_l_cmod_member_guard_expr(VarSym, M, Cmod) ->
 
 %% Guard expressions of all union members in order, or nil as soon as one member has no synthesizable guard:
 %% an unguardable member makes the union unconstrained, so no guard may be emitted for it at all.
+% local
 xa_air_l_cmod_or_guard_loop(VarSym, Ms, Cmod, Acc) ->
     case (Ms =:= nil orelse Ms =:= []) of
         true -> lists:reverse(Acc);
@@ -389,6 +397,7 @@ xa_air_l_cmod_or_guard_loop(VarSym, Ms, Cmod, Acc) ->
 
 %% Synthesize a source-level runtime guard expression for a normalized string type code (`opt:<inner>`,
 %% `tup:<N>`, `pvec`, struct or ADT).
+% local
 xa_air_l_cmod_str_guard_expr(VarSym, Pt, Cmod) ->
     case ((al_len(Pt) >= 5) andalso (al_sub(Pt, 0, 4) =:= "opt:")) of
         true ->
@@ -444,6 +453,7 @@ xa_air_l_cmod_wrap_ret_guard(Body, Rtype, Cmod) ->
 
 %% Check whether any parameter in a compiler-module function signature requires a synthesized struct/ADT/union
 %% runtime guard.
+% local
 xa_air_l_cmod_has_struct_param_p(Ptypes, Cmod) ->
     case (Ptypes =:= nil orelse Ptypes =:= []) of
         true -> nil;
@@ -560,6 +570,7 @@ xa_air_l_cmod_guard_reserved_names() ->
 
 %% Check whether any parameter name collides with the builtins/temporaries referenced by synthesized
 %% struct/ADT guards.
+% local
 % -spec xa_air_l_cmod_any_reserved_param_p(list()) -> boolean().
 xa_air_l_cmod_any_reserved_param_p(Params) ->
     case (Params =:= nil orelse Params =:= []) of
@@ -573,6 +584,7 @@ xa_air_l_cmod_any_reserved_param_p(Params) ->
 
 %% Generate fresh `__xa_gp<idx>` alpha-renamed parameter symbols so guard expressions cannot be shadowed
 %% by user parameters.
+% local
 % -spec xa_air_l_cmod_guard_fresh_params(list(), integer(), xa_air_l_sym_list()) -> xa_air_l_sym_list().
 xa_air_l_cmod_guard_fresh_params(Params, Idx, Acc) ->
     case (Params =:= nil orelse Params =:= []) of
@@ -649,6 +661,7 @@ xa_air_l_cmod_guard_kind_str(S) ->
     end.
 
 %% Validate compiler-module function parameters and pair each name with its scalar AIR guard kind.
+% local
 xa_air_l_cmod_collect_params(Ps, Ptypes, Allowbig, Seen, RawsRev) ->
     case (Ps =:= nil orelse Ps =:= []) of
         true -> xa_air_ok(al_cons(lists:reverse(RawsRev), Seen));
@@ -688,6 +701,7 @@ xa_air_l_cmod_collect_params(Ps, Ptypes, Allowbig, Seen, RawsRev) ->
     end.
 
 %% Convert a compiler-module function's list of declared capability strings into an AIR capability bitmask.
+% local
 xa_air_l_cmod_caps_mask(Dcaps, Mask) ->
     case (Dcaps =:= nil orelse Dcaps =:= []) of
         true -> xa_air_ok(Mask);
@@ -766,6 +780,7 @@ xa_air_l_cmod_struct_ret_guard_nonopt(Pt, Cmod) ->
 
 %% Structured guard descriptor for one flattened union member: a scalar AIR kind name, or the composite
 %% descriptor of a struct, ADT, `pvec` or tuple member (nil when the member has no runtime guard).
+% local
 xa_air_l_cmod_member_ret_guard(M, Cmod) ->
     case (M =:= 1) of
         true -> "fix";
@@ -781,6 +796,7 @@ xa_air_l_cmod_member_ret_guard(M, Cmod) ->
 
 %% Member descriptors of a union in order, or nil as soon as one member has no guard (which leaves the union
 %% unconstrained, so no guard may be emitted for it).
+% local
 xa_air_l_cmod_or_ret_guard_loop(Ms, Cmod, Acc) ->
     case (Ms =:= nil orelse Ms =:= []) of
         true -> lists:reverse(Acc);
@@ -1036,6 +1052,7 @@ xa_air_l_cmod_build_def(Fname, Frec, Cmod, Ftypes, Fncaps, Tfn) ->
 
 %% FBIP def slot `(rlin-names mlin-names [uret-tbl])`: the `-O2` linear-ownership parameter names, plus the module's
 %% uniqueness table when any definition declares a `!T` signature, so a `!T`-returning call result updates in place.
+% local
 xa_air_l_cmod_fbip_slot(Fname, Pnames, Cmod) ->
     Pn = case al_truthy(xa_cmod_o2_p(Cmod)) of
         true -> xa_air_l_cmod_fbip_pnames_loop(Fname, Pnames, Cmod, nil, nil);
@@ -1056,6 +1073,7 @@ xa_air_l_cmod_fbip_slot(Fname, Pnames, Cmod) ->
 
 %% Unique (`!T`) parameters `(pname uniq base)` of a definition from the uniqueness table (whose checker guarantees
 %% affine use), for in-place updates (`xa-air-l-fbip-upd-lbl`).
+% local
 xa_air_l_cmod_uniq_params(Fname, Params, Cmod) ->
     Uhit = xa_uq_utbl_get(Fname, xa_cmod_utbl(Cmod)),
     case ((Uhit =:= nil orelse Uhit =:= []) orelse (not al_pairp(al_cdr(Uhit)))) of
@@ -1064,6 +1082,7 @@ xa_air_l_cmod_uniq_params(Fname, Params, Cmod) ->
     end.
 
 %% Zip parameter names with their unique container kinds.
+% local
 xa_air_l_cmod_uniq_params_loop(Params, Puniqs, Acc) ->
     case ((Params =:= nil orelse Params =:= []) orelse (not (is_list(Puniqs) andalso Puniqs =/= []))) of
         true -> lists:reverse(Acc);
@@ -1083,6 +1102,7 @@ xa_air_l_cmod_uniq_params_loop(Params, Puniqs, Acc) ->
     end.
 
 %% Struct guard descriptor (`xa-air-l-cmod-struct-ret-guard`) of each parameter's type, nil for the unguarded ones.
+% local
 xa_air_l_cmod_param_descs(Params, Ptypes, Cmod, Acc) ->
     case (Params =:= nil orelse Params =:= []) of
         true -> lists:reverse(Acc);
@@ -1104,6 +1124,7 @@ xa_air_l_cmod_param_descs(Params, Ptypes, Cmod, Acc) ->
 %% Struct parameters of a definition whose struct guard wraps the whole body: raw f64/i64 ones `(pname sub nf)`, whose
 %% fields can be read unchecked inside it (see `xa-air-l-known-raw-struct-nf`), and boxed ones `(pname 'st (nf . tag))`,
 %% whose -O2 inlined accessor calls skip the shape test (see `xa-air-l-sacc-proven-p`).
+% local
 xa_air_l_cmod_raw_struct_params(Params, Ptypes, Cmod, Acc) ->
     case ((Params =:= nil orelse Params =:= []) orelse (not (is_list(Ptypes) andalso Ptypes =/= []))) of
         true -> lists:reverse(Acc);
@@ -1135,6 +1156,7 @@ xa_air_l_cmod_raw_struct_params(Params, Ptypes, Cmod, Acc) ->
 
 %% Iterate over a compiler module's ordered function names to build normalized AIR def records and
 %% signature entries.
+% local
 xa_air_l_cmod_scan_defs_loop(Names, Funs, Cmod, Ftypes, Fncaps, Tfn, FnSigs, DefsRev) ->
     case (Names =:= nil orelse Names =:= []) of
         true -> xa_air_ok(al_cons(FnSigs, DefsRev));
@@ -1167,6 +1189,7 @@ xa_air_l_cmod_scan_defs_loop(Names, Funs, Cmod, Ftypes, Fncaps, Tfn, FnSigs, Def
     end.
 
 %% Parse keyword-style `cmod` lowering options (`mod-name`, `pure-clo`, `ext-sigs`) from a property list.
+% local
 xa_air_l_cmod_parse_plist(Xs, Mn, Pc, Es) ->
     case ((Xs =:= nil orelse Xs =:= []) orelse al_null(al_cdr(Xs))) of
         true -> [Mn, Pc, Es];
@@ -1240,6 +1263,7 @@ xa_air_l_cmod_parse_opts(Opts) ->
     end.
 
 %% True for the kinds a `list` guard accepts (`pair`, `nil`, or the `list` union itself).
+% local
 xa_air_l_cw_list_k_p(K) ->
     ((K =:= "pair") orelse
         (K =:= "nil") orelse
@@ -1247,10 +1271,12 @@ xa_air_l_cw_list_k_p(K) ->
         (K =:= "plist") orelse
         (K =:= "ppair")).
 
+% local
 xa_air_l_cw_plist_k_p(K) ->
     ((K =:= "nil") orelse (K =:= "plist") orelse (K =:= "ppair")).
 
 %% True for the kinds a `number` guard accepts (fixnum, bigint, int union, boxed `f64`, or the `number` union itself).
+% local
 xa_air_l_cw_num_k_p(K) ->
     ((K =:= "fix") orelse
         (K =:= "bigint") orelse
@@ -1265,6 +1291,7 @@ xa_air_l_cw_st_p(K) ->
     ((is_list(K) andalso K =/= []) andalso ((al_car(K) =:= s) orelse (al_car(K) =:= r))).
 
 %% True for an optional nullable kind `(O . inner)`.
+% local
 xa_air_l_cw_opt_p(K) ->
     ((is_list(K) andalso K =/= []) andalso (al_car(K) =:= o)).
 
@@ -1293,6 +1320,7 @@ xa_air_l_cw_st_plain_len(K) ->
 
 %% AIR kind every value of struct/tuple kind `k` has: raw structs and length-indexed typed vectors keep their
 %% own subtag kind, the others are plain vectors.
+% local
 xa_air_l_cw_st_base(K) ->
     case ((al_car(K) =:= m) orelse (al_car(K) =:= l)) of
         true -> "map";
@@ -1311,6 +1339,7 @@ xa_air_l_cw_st_base(K) ->
 %% Closed-world kind of a non-optional structured guard descriptor (`struct`, `raw-*`, `adt`, `pvec`, `tup`,
 %% `tvec`), else `'none`. A `(or ...)` union admits values of several kinds at once, so it is deliberately
 %% unknown here: no caller may read one concrete kind out of it, and no guard of it is ever proven redundant.
+% local
 xa_air_l_cw_desc_kind_nonopt(D) ->
     case is_list(D) of
         true -> D;
@@ -1348,6 +1377,7 @@ xa_air_l_cw_desc_kind(D) ->
 
 %% True when every value of struct/tuple kind `k` passes the guard of struct/tuple kind `g`: equal kinds, an ADT tag
 %% range inside `[base, base + nvars)`, or a plain-vec kind with exact length matching `(S tup n)`.
+% local
 xa_air_l_cw_st_sat_p(K, G) ->
     case (K =:= G) of
         true -> true;
@@ -1366,6 +1396,7 @@ xa_air_l_cw_st_sat_p(K, G) ->
 
 %% Join of two struct/tuple kinds: equal kind, hull of two ADT tag ranges (preserving equal length), ADT guard covering
 %% a range, common exact plain-vec length `(S tup n)`, else join of their AIR kinds.
+% local
 xa_air_l_cw_st_join(A, B) ->
     case (A =:= B) of
         true -> A;
@@ -1402,6 +1433,7 @@ xa_air_l_cw_st_join(A, B) ->
 %% True for the members of the AIR `vec` family a `vec` guard accepts (plain vectors, raw f64/i64 structs and the
 %% struct kinds). A length-indexed typed vector (`(S tvec "f64-vec" N)`) is NOT one: `f64-vec` .. `u8-vec` carry
 %% their own header subtags and fail a plain `vec` check.
+% local
 xa_air_l_cw_vec_k_p(K) ->
     case (K =:= "vec") of
         AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
@@ -1436,6 +1468,7 @@ xa_air_l_cw_k1(K) ->
     end.
 
 %% Non-nil projection of a single-value kind (used for short-circuiting non-final `or` operands).
+% local
 xa_air_l_cw_nonnil(K) ->
     K1 = xa_air_l_cw_k1(K),
     case (K1 =:= "nil") of
@@ -1453,6 +1486,7 @@ xa_air_l_cw_nonnil(K) ->
     end.
 
 %% Slotwise join of two multiple-value slot lists; a slot only one side has becomes `'none` (it may be padded).
+% local
 xa_air_l_cw_join_slots(As, Bs, Acc) ->
     case ((As =:= nil orelse As =:= []) andalso (Bs =:= nil orelse Bs =:= [])) of
         true -> al_cons(mv, lists:reverse(Acc));
@@ -1477,6 +1511,7 @@ xa_air_l_cw_join_slots(As, Bs, Acc) ->
     end.
 
 %% Wrap a non-nil joined kind into `(O . j)` unless it is already unknown, multi-value, `nil`, or `list`.
+% local
 xa_air_l_cw_wrap_opt(J) ->
     case ((J =:= none) orelse al_truthy(xa_air_l_cw_mv_p(J))) of
         true -> none;
@@ -1656,6 +1691,7 @@ xa_air_l_cw_sat_p(K, G) ->
 %% A quoted vector literal reaches the walk as the reader's `(__xa_vec_lit e ...)` marker list, never as a `vecp`,
 %% so it must be classified as a tuple before the `pairp` arm (matching `xa-air-l-emit-quoted`); misreading it as
 %% `"pair"` would elide a `pair` guard on a value that is really a boxed vector.
+% local
 xa_air_l_cw_datum_kind(D) ->
     case (D =:= nil orelse D =:= []) of
         true -> "nil";
@@ -1844,6 +1880,7 @@ xa_air_l_cw_bi_kind(Bn, Argc, Kinds) ->
 
 %% Result kind of a direct call to `nm`: the kind of a single-value scalar return guard (which the callee checks on
 %% every value it returns), else the kind inferred for an unguarded body (`ret-kinds`), else unknown.
+% local
 xa_air_l_cw_ret_kind(Nm, Ctx) ->
     xa_air_l_cw_ret_kind_rk(xa_sb_get_val(Nm, al_at(Ctx, 1)), xa_sb_get_val(Nm, al_at(Ctx, 4))).
 
@@ -1874,6 +1911,7 @@ xa_air_l_cw_all_symlit_p(Ms) ->
 
 %% xa-air-l-cw-ret-kind for a callee whose signature `sig` and `ret-kinds` entry `rk` (nil when absent) the call site
 %% already read. Signatures are lists and inferred kinds are never nil, so each read decides membership too.
+% local
 xa_air_l_cw_ret_kind_rk(Sig, Rk) ->
     Rg = case ((is_list(Sig) andalso Sig =/= []) andalso
         al_pairp(al_cdr(Sig)) andalso
@@ -1962,6 +2000,7 @@ xa_air_l_cw_ctx_set(Ctx, I, V) ->
 
 %% Mark candidate (or hypothesis-eligible helper) `nm` as escaped (used as a value, shadowed, or called with a
 %% mismatched arity). While logging inside `xa-air-l-cw-fix`, only records the event since `ctx[3]` is discarded.
+% local
 xa_air_l_cw_escape(Nm, Ctx) ->
     case (al_truthy(xa_sb_has_p(Nm, al_at(Ctx, 0))) orelse al_truthy(xa_cwh_elig_p(Nm, Ctx))) of
         true ->
@@ -1978,10 +2017,12 @@ xa_air_l_cw_escape(Nm, Ctx) ->
 
 %% While inferring return kinds (`cur-fn` set), remember that the current function calls `nm` so a change of `nm`'s
 %% inferred kind re-queues it.
+% local
 xa_air_l_cw_note_call(Nm, Ctx) ->
     xa_air_l_cw_note_call_rk(Nm, xa_sb_has_p(Nm, al_at(Ctx, 4)), Ctx).
 
 %% xa-air-l-cw-note-call given whether `nm` has an inferred kind (`in-rk`).
+% local
 xa_air_l_cw_note_call_rk(Nm, InRk, Ctx) ->
     Cur = al_at(Ctx, 6),
     case ((not is_list(Cur)) orelse (not al_truthy(InRk))) of
@@ -2012,6 +2053,7 @@ xa_air_l_cw_note_call_rk(Nm, InRk, Ctx) ->
 
 %% Bind `nm` to kind `k` in a symbol-keyed closed-world scope `(vars . setq-set)` (unknown when the scope reassigns it);
 %% binding a candidate's name shadows the function, so the candidate is conservatively escaped. Returns `(env . ctx)`.
+% local
 xa_air_l_cw_bind(Nm, K, Env, Ctx) ->
     Sq = al_cdr(Env),
     Vm = al_car(Env),
@@ -2025,6 +2067,7 @@ end)
 end, Sq), xa_air_l_cw_escape(Nm, Ctx)).
 
 %% Bind a name list to a kind list in order (parallel `let`), returning `(env . ctx)`.
+% local
 xa_air_l_cw_bind_all(Names, Kinds, Env, Ctx) ->
     case (Names =:= nil orelse Names =:= []) of
         true -> al_cons(Env, Ctx);
@@ -2050,6 +2093,7 @@ xa_air_l_cw_bind_all(Names, Kinds, Env, Ctx) ->
     end.
 
 %% Bind `lambda` or `mv-let` names (bare symbols or typed `(x T)` forms) as unknown kinds, returning `(env . ctx)`.
+% local
 xa_air_l_cw_bind_unknown(Ps, Env, Ctx) ->
     case (not (is_list(Ps) andalso Ps =/= [])) of
         true -> al_cons(Env, Ctx);
@@ -2072,6 +2116,7 @@ xa_air_l_cw_bind_unknown(Ps, Env, Ctx) ->
 
 %% Bind `mv-let`/`bind` names to the slots of producer kind `p`: per-slot kinds of a multiple-value kind, a single
 %% value's kind for the first name, `'bot` for all when `p` yields nothing, and unknown otherwise. Returns `(env . ctx)`.
+% local
 xa_air_l_cw_bind_mv(Vars, P, Env, Ctx) ->
     case (not (is_list(Vars) andalso Vars =/= [])) of
         true -> al_cons(Env, Ctx);
@@ -2110,6 +2155,7 @@ xa_air_l_cw_bind_mv(Vars, P, Env, Ctx) ->
 
 %% Make the bound names among `names` unknown (variables a `lambda` body reassigns; captures are by value, so every
 %% other captured variable keeps its kind).
+% local
 xa_air_l_cw_forget(Names, Vm) ->
     case (Names =:= nil orelse Names =:= []) of
         true -> Vm;
@@ -2126,6 +2172,7 @@ xa_air_l_cw_forget(Names, Vm) ->
 
 %% Kind of a symbol reference resolved like `xa-air-l-eval`; a candidate used as a value escapes. Returns `(k . ctx)`.
 %% Scope kinds are never nil, so one lookup both finds a bound name and reads its kind.
+% local
 xa_air_l_cw_sym_kind(E, Env, Ctx) ->
     Vk = maps:get(E, al_car(Env), nil),
     case (not (Vk =:= nil orelse Vk =:= [])) of
@@ -2156,6 +2203,7 @@ xa_air_l_cw_sym_kind(E, Env, Ctx) ->
 
 %% Prepend a lazy `(evs exprs . env)` frame evaluating `exprs` left to right (xa-air-l-cw-run evaluates the first and
 %% re-queues the rest), leaving one kind per expression on the kind stack.
+% local
 xa_air_l_cw_push_args(Exprs, Env, Ks) ->
     case (is_list(Exprs) andalso Exprs =/= []) of
         true -> al_cons([evs | al_cons(Exprs, Env)], Ks);
@@ -2164,6 +2212,7 @@ xa_air_l_cw_push_args(Exprs, Env, Ks) ->
 
 %% Prepend frames evaluating a body sequence (each non-final value popped) so only its last kind remains; an empty
 %% body yields `nil`.
+% local
 xa_air_l_cw_push_seq(Body, Env, Ks) ->
     case (Body =:= nil orelse Body =:= []) of
         true -> al_cons([push, "nil"], Ks);
@@ -2171,6 +2220,7 @@ xa_air_l_cw_push_seq(Body, Env, Ks) ->
     end.
 
 %% Prepend the frames of a reversed body sequence; `last-p` marks the final expression, whose kind is kept.
+% local
 xa_air_l_cw_push_seq_rev(Rbody, Env, Ks, LastP) ->
     case (Rbody =:= nil orelse Rbody =:= []) of
         true -> Ks;
@@ -2194,6 +2244,7 @@ xa_air_l_cw_take(Vs, N, Acc) ->
     end.
 
 %% Pop `n` kinds and push their join.
+% local
 xa_air_l_cw_pop_join(Vs, N, Acc) ->
     case ((N =< 0) orelse (Vs =:= nil orelse Vs =:= [])) of
         true -> al_cons(Acc, Vs);
@@ -2201,6 +2252,7 @@ xa_air_l_cw_pop_join(Vs, N, Acc) ->
     end.
 
 %% Builtin a call head resolves to (an `__xa_b_` alias, else a name no local or user function shadows), or nil.
+% local
 xa_air_l_cw_bi_head(Hd, Env, Ctx) ->
     case ((Hd =:= nil orelse Hd =:= []) orelse (not is_atom(Hd))) of
         true -> nil;
@@ -2219,6 +2271,7 @@ xa_air_l_cw_bi_head(Hd, Env, Ctx) ->
 
 %% Narrow variable `x` to kind `k` in a symbol-keyed branch scope, keeping an already more precise kind and leaving
 %% reassigned (`__xa_setq`) or unbound names alone.
+% local
 xa_air_l_cw_narrow(X, K, Env) ->
     Vm = al_car(Env),
     Cur = maps:get(X, Vm, nil),
@@ -2232,6 +2285,7 @@ xa_air_l_cw_narrow(X, K, Env) ->
 
 %% Branch scopes `(then-env . else-env)` of an atomic test: a builtin type predicate applied to a variable, or a bare
 %% `list`-kinded variable (non-nil means `pair`); any other test refines nothing.
+% local
 xa_air_l_cw_refine_atom(Tst, Env, Ctx) ->
     case ((is_list(Tst) andalso Tst =/= []) andalso
         ((al_car(Tst) =:= '__xa_raw_f64_struct_p') orelse (al_car(Tst) =:= '__xa_raw_i64_struct_p')) andalso
@@ -2301,6 +2355,7 @@ xa_air_l_cw_refine_atom(Tst, Env, Ctx) ->
     end.
 
 %% Then-scope of an `and` of tests: each atomic conjunct narrows the scope seen by the rest.
+% local
 xa_air_l_cw_refine_and(Conj, Env, Ctx) ->
     case (not (is_list(Conj) andalso Conj =/= [])) of
         true -> Env;
@@ -2308,6 +2363,7 @@ xa_air_l_cw_refine_and(Conj, Env, Ctx) ->
     end.
 
 %% Branch scopes of a test: an atomic test, its builtin `null`/`not` negation (scopes swapped), or an `and` form.
+% local
 xa_air_l_cw_refine(Tst, Env, Ctx) ->
     Bn = case ((is_list(Tst) andalso Tst =/= []) andalso al_truthy(xa_air_proper_list_p(Tst))) of
         true -> xa_air_l_cw_bi_head(al_car(Tst), Env, Ctx);
@@ -2325,6 +2381,7 @@ xa_air_l_cw_refine(Tst, Env, Ctx) ->
     end.
 
 %% Pair each `and` operand with its scope (narrowed by the atomic tests before it), in reverse order.
+% local
 xa_air_l_cw_and_scopes(Args, Env, Ctx, Acc) ->
     case (not (is_list(Args) andalso Args =/= [])) of
         true -> Acc;
@@ -2338,6 +2395,7 @@ xa_air_l_cw_and_scopes(Args, Env, Ctx, Acc) ->
     end.
 
 %% Prepend frames for reversed `(expr . scope)` pairs, popping every value but the last.
+% local
 xa_air_l_cw_push_scoped_rev(Rpairs, Ks, LastP) ->
     case (Rpairs =:= nil orelse Rpairs =:= []) of
         true -> Ks;
@@ -2353,6 +2411,7 @@ xa_air_l_cw_push_scoped_rev(Rpairs, Ks, LastP) ->
     end.
 
 %% Prepend frames for reversed `or` operands, projecting each non-final result to its non-nil slot-0 kind.
+% local
 xa_air_l_cw_push_or_rev(Rargs, Env, Ks, LastP) ->
     case (Rargs =:= nil orelse Rargs =:= []) of
         true -> Ks;
@@ -2369,6 +2428,7 @@ xa_air_l_cw_push_or_rev(Rargs, Env, Ks, LastP) ->
     end.
 
 %% True when some `cond` clause always matches (an unshadowed `t`/`else`/`otherwise` test, or a literal test with a body).
+% local
 xa_air_l_cw_cond_has_def(Cls, Env, FnSigs) ->
     case (Cls =:= nil orelse Cls =:= []) of
         true -> nil;
@@ -2388,6 +2448,7 @@ xa_air_l_cw_cond_has_def(Cls, Env, FnSigs) ->
 
 %% Prepend the frames of reversed `cond` clauses: a default yields its body (or `t`), a 1-element clause its test value,
 %% any other clause its body (in the test's then-scope) after the popped test. Malformed clauses yield `'none`.
+% local
 xa_air_l_cw_push_cond_rev(Rcls, Env, Ctx, Ks) ->
     case (Rcls =:= nil orelse Rcls =:= []) of
         true -> Ks;
@@ -2423,6 +2484,7 @@ xa_air_l_cw_push_cond_rev(Rcls, Env, Ctx, Ks) ->
     end.
 
 %% Prepend the frames of reversed `case` clauses (keys are literal data; empty bodies yield `nil`).
+% local
 xa_air_l_cw_push_case_rev(Rcls, Env, Ks) ->
     case (Rcls =:= nil orelse Rcls =:= []) of
         true -> Ks;
@@ -2439,6 +2501,7 @@ xa_air_l_cw_push_case_rev(Rcls, Env, Ks) ->
     end.
 
 %% True when some `case` clause is a `t`/`else` default.
+% local
 xa_air_l_cw_case_has_def(Cls) ->
     case (Cls =:= nil orelse Cls =:= []) of
         true -> nil;
@@ -2449,6 +2512,7 @@ xa_air_l_cw_case_has_def(Cls) ->
     end.
 
 %% Evaluate the next `let*` binding's right-hand side (bound by a `lets` frame), or queue the body once all are bound.
+% local
 xa_air_l_cw_lets_step(Bs, Body, Env, Ks, Vs, Ctx) ->
     case (Bs =:= nil orelse Bs =:= []) of
         true -> xa_air_l_cw_run(xa_air_l_cw_push_seq(Body, Env, Ks), Vs, Ctx);
@@ -2520,6 +2584,7 @@ xa_air_l_cw_thread(Steps, Env, Ks, Vs, Ctx) ->
 
 %% Queue a call whose head symbol resolves like `xa-air-l-plan-call-opts`: `__xa_b_` alias, lexical closure, user
 %% function (a direct call site, or an escape on an arity mismatch), then builtin.
+% local
 xa_air_l_cw_ev_call(Hd, Args, Argc, Env, Ks, Vs, Ctx) ->
     case maps:is_key(Hd, al_car(Env)) of
         true -> xa_air_l_cw_run(xa_air_l_cw_push_args(Args, Env, al_cons([popn, Argc, none], Ks)), Vs, Ctx);
@@ -2577,6 +2642,7 @@ xa_air_l_cw_plen(Xs, N) ->
 
 %% Dispatch a list form, mirroring the special forms of `xa-air-l-eval-call` (anything malformed yields `'none`, since
 %% lowering rejects it anyway). `e` is a pair, so it is a proper list exactly when its argument list is.
+% local
 xa_air_l_cw_ev_list(E, Env, Ks, Vs, Ctx) ->
     xa_air_l_cw_ev_form(E, xa_air_l_cw_plen(al_cdr(E), 0), Env, Ks, Vs, Ctx).
 
@@ -2807,6 +2873,7 @@ xa_air_l_cw_ev_form(E, Argc, Env, Ks, Vs, Ctx) ->
     end.
 
 %% Evaluate one AST expression of the closed-world walk: push its kind, or the frames computing it, and resume.
+% local
 xa_air_l_cw_ev(E, Env, Ks, Vs, Ctx) ->
     case (E =:= nil orelse E =:= []) of
         true -> xa_air_l_cw_run(Ks, al_cons("nil", Vs), Ctx);
@@ -2826,6 +2893,7 @@ xa_air_l_cw_ev(E, Env, Ks, Vs, Ctx) ->
     end.
 
 %% Elementwise AND of a candidate's guard proofs with whether each argument kind satisfies its parameter's guard.
+% local
 xa_air_l_cw_and_proofs(Pg, Kinds, Old, Acc) ->
     case (Pg =:= nil orelse Pg =:= []) of
         true -> lists:reverse(Acc);
@@ -2868,6 +2936,7 @@ xa_air_l_cw_and_proofs(Pg, Kinds, Old, Acc) ->
 
 %% Record one direct call of `nm` (argument kinds `kinds`, in order) against its hypotheses and, escaped or not, its
 %% guard proofs, marking a candidate called (slot 12). While logging in `xa-air-l-cw-fix`, only appends the log event.
+% local
 xa_air_l_cw_record(Nm, Kinds, Ctx0) ->
     Lg = al_at(Ctx0, 7),
     case (not (Lg =:= nil orelse Lg =:= [])) of
@@ -2906,6 +2975,7 @@ xa_air_l_cw_k1_all(Ks, Acc) ->
 
 %% True for the builtins whose xa-air-l-cw-bi-kind result reads their argument kinds (`vec-set`, `put`, `at`) or count
 %% (`list`, `vec`); every other builtin's result kind depends on its name alone.
+% local
 xa_air_l_cw_bi_dep_p(Bn) ->
     ((Bn =:= "put") orelse
         (Bn =:= "at") orelse
@@ -2917,6 +2987,7 @@ xa_air_l_cw_bi_dep_p(Bn) ->
 
 %% Result kind of a builtin outside xa-air-l-cw-bi-dep-p through the context's per-module memo (result kinds are never
 %% nil, so a nil read is a miss). Returns `(kind . ctx)`.
+% local
 xa_air_l_cw_bi_memo(Bn, Ctx) ->
     Hit = xa_sb_get_val(Bn, al_at(Ctx, 8)),
     case (not (Hit =:= nil orelse Hit =:= [])) of
@@ -2928,6 +2999,7 @@ xa_air_l_cw_bi_memo(Bn, Ctx) ->
 
 %% Frame interpreter of the closed-world walk over the continuation stack `ks` and kind stack `vs`, returning the final
 %% `(vs . ctx)`; `ctx` is the closed-world context of xa-air-l-cw-ctx-set.
+% local
 xa_air_l_cw_run(Ks, Vs, Ctx) ->
     case (Ks =:= nil orelse Ks =:= []) of
         true -> al_cons(Vs, Ctx);
@@ -3094,6 +3166,7 @@ xa_air_l_cw_run(Ks, Vs, Ctx) ->
     end.
 
 %% Map each parameter's interned symbol to its runtime guard kind (unknown when unguarded or reassigned by `__xa_setq`).
+% local
 % !unique: Vm: !map, -> !map
 % -spec xa_air_l_cw_param_env(any(), any(), any(), map()) -> map().
 xa_air_l_cw_param_env(Rnames, Pguards, Sq, Vm) ->
@@ -3125,6 +3198,7 @@ xa_air_l_cw_param_env(Rnames, Pguards, Sq, Vm) ->
     end.
 
 %% Mark candidates shadowed by a definition's parameter names as escaped.
+% local
 xa_air_l_cw_mark_names(Rnames, Ctx) ->
     case (not (is_list(Rnames) andalso Rnames =/= [])) of
         true -> Ctx;
@@ -3173,6 +3247,7 @@ xa_air_l_cw_scan_defs(Defs, Sqs, Ctx, Bks) ->
     end.
 
 %% The setq name set (xa-air-l-scan-setq-names) of every definition body, in definition order.
+% local
 xa_air_l_cw_setq_sets(Defs, Acc) ->
     case (Defs =:= nil orelse Defs =:= []) of
         true -> lists:reverse(Acc);
@@ -3224,6 +3299,7 @@ xa_air_l_cw_bot_kinds(Names, Acc) ->
 
 %% Push the forms of a body sequence onto the tail-self worklist as `(form . tail-p)` items: the last proper element
 %% with flag `tl`, every other element (an improper tail atom included) non-tail.
+% local
 xa_air_l_cw_tself_seq(Forms, Tl, Stk) ->
     case (Forms =:= nil orelse Forms =:= []) of
         true -> Stk;
@@ -3237,6 +3313,7 @@ xa_air_l_cw_tself_seq(Forms, Tl, Stk) ->
     end.
 
 %% Push every element of a (possibly improper) list onto the tail-self worklist as non-tail.
+% local
 xa_air_l_cw_tself_all(Xs, Stk) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> Stk;
@@ -3247,6 +3324,7 @@ xa_air_l_cw_tself_all(Xs, Stk) ->
     end.
 
 %% Push the clauses of a `cond` (test non-tail, body tail `tl`; a test-only or malformed clause wholly non-tail).
+% local
 xa_air_l_cw_tself_cond(Cls, Tl, Stk) ->
     case (not (is_list(Cls) andalso Cls =/= [])) of
         true -> xa_air_l_cw_tself_all(Cls, Stk);
@@ -3264,6 +3342,7 @@ xa_air_l_cw_tself_cond(Cls, Tl, Stk) ->
     end.
 
 %% Push the clauses of a `case` (literal keys skipped, body tail `tl`; a malformed clause wholly non-tail).
+% local
 xa_air_l_cw_tself_case(Cls, Tl, Stk) ->
     case (not (is_list(Cls) andalso Cls =/= [])) of
         true -> xa_air_l_cw_tself_all(Cls, Stk);
@@ -3280,6 +3359,7 @@ xa_air_l_cw_tself_case(Cls, Tl, Stk) ->
 
 %% Worklist of xa-air-l-cw-tail-self-p over `(form . tail-p)` items; nil at the first use of `self` that is not the head
 %% of a tail-position call.
+% local
 xa_air_l_cw_tself_loop(Stk, Self) ->
     case (Stk =:= nil orelse Stk =:= []) of
         true -> true;
@@ -3344,6 +3424,7 @@ xa_air_l_cw_tself_loop(Stk, Self) ->
 
 %% Push every element of each `let` binding (name, type and right-hand side alike) onto the tail-self worklist as
 %% non-tail, so a binding is never mistaken for a form headed by its name.
+% local
 xa_air_l_cw_tself_binds(Bs, Stk) ->
     case (not (is_list(Bs) andalso Bs =/= [])) of
         true -> case (Bs =:= nil orelse Bs =:= []) of
@@ -3488,6 +3569,7 @@ xa_air_l_cw_guards(D) ->
     end.
 
 %% Zip scalar parameter guards with struct guard descriptors (a scalar guard wins; there is never both).
+% local
 xa_air_l_cw_guards_loop(Pg, Sd, Acc) ->
     case ((Pg =:= nil orelse Pg =:= []) andalso (Sd =:= nil orelse Sd =:= [])) of
         true -> lists:reverse(Acc);
@@ -3585,6 +3667,7 @@ xa_air_l_cw_init_proofs(Names, Cands, Acc) ->
     end.
 
 %% One `t` per element of `xs`.
+% local
 xa_air_l_cw_trues(Xs, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> Acc;
@@ -3593,6 +3676,7 @@ xa_air_l_cw_trues(Xs, Acc) ->
 
 %% Imported fact for guard kind `g`: `fix`, `(kind K)` for a concrete AIR kind, or nil for the `int`/`list`/`number`
 %% unions, whose values span several kinds (a fixnum-only `fix` fact on an `int` would let a BigInt be read as one).
+% local
 xa_air_l_cw_kind_fact(G) ->
     case (G =:= "fix") of
         true -> "fix";
@@ -3608,6 +3692,7 @@ xa_air_l_cw_kind_fact(G) ->
 %% Drop each proven guard of the guard kinds `cg` (a nil slot in the scalar guards `pg`; a struct/tuple/opt guard is
 %% dropped by `xa-air-l-cw-rewrap-body`) and move its AIR kind onto the parameter spec as a fact (none for nullable `O`);
 %% returns `(params . pguards)`.
+% local
 xa_air_l_cw_rewrite_params(Ps, Cg, Pg, Proofs, Pacc, Gacc) ->
     case (Ps =:= nil orelse Ps =:= []) of
         true -> al_cons(lists:reverse(Pacc), lists:reverse(Gacc));
@@ -3658,6 +3743,7 @@ xa_air_l_cw_rewrite_params(Ps, Cg, Pg, Proofs, Pacc, Gacc) ->
     end.
 
 %% Per-parameter flags: a struct/tuple/opt guard kind proven at every call site (its body-wrapping guard is dropped).
+% local
 xa_air_l_cw_st_drops(Cg, Proofs, Acc) ->
     case (Cg =:= nil orelse Cg =:= []) of
         true -> lists:reverse(Acc);
@@ -3684,6 +3770,7 @@ xa_air_l_cw_st_drops(Cg, Proofs, Acc) ->
 
 %% AIR refinement kind string for the inner type of a dropped `(O . inner)` parameter, or nil for unions
 %% (the `int` union included: no single kind covers both a fixnum and a BigInt).
+% local
 xa_air_l_cw_opt_refine_kind(Inner) ->
     case (Inner =:= "fix") of
         true -> "fix";
@@ -3704,6 +3791,7 @@ xa_air_l_cw_opt_refine_kind(Inner) ->
 
 %% Build extra `kst` entries for CW-dropped plain-vec (`(pn 104 len)`, plus `(pn 'st (nf . tag))` for an exact boxed
 %% struct) and optional (`(pn 'opt kind)`) parameters.
+% local
 xa_air_l_cw_dropped_kst(Rnames, Cg, Proofs, Acc) ->
     case ((Rnames =:= nil orelse Rnames =:= []) orelse (Cg =:= nil orelse Cg =:= [])) of
         true -> Acc;
@@ -3757,6 +3845,7 @@ xa_air_l_cw_rewrap_body(Sgi, Drops, Cmod) ->
     xa_air_l_strip_contracts(xa_vlin_wrap_param_guards(al_car(Rp), al_cdr(Rp), al_nth(0, Sgi), Cmod, al_nth(4, Sgi))).
 
 %% True when single return guard list `rg` of a one-value definition is satisfied by its body kind `bk`.
+% local
 xa_air_l_cw_ret_proven_p(Rg, Rc, Bk) ->
     case (is_list(Rg) andalso Rg =/= []) of
         true ->
@@ -3878,6 +3967,7 @@ xa_air_l_cw_rewrite_defs(Defs, Ctx, Bks, Cmod, Tfn, Acc) ->
 
 %% True when an AST body contains a form the raw-return lowering does not handle (`catch-return`, `return-val`,
 %% `with-arena`, `__xa_setq`, `__xa_while`) anywhere (worklist walk).
+% local
 xa_air_l_rcc_body_bad_p(Stk) ->
     case (Stk =:= nil orelse Stk =:= []) of
         true -> nil;
@@ -3901,6 +3991,7 @@ xa_air_l_rcc_body_bad_p(Stk) ->
     end.
 
 %% Push the last body form of each `cond`/`case` clause (clauses with a body only).
+% local
 xa_air_l_rcc_push_clauses(Cls, Stk) ->
     case (not (is_list(Cls) andalso Cls =/= [])) of
         true -> Stk;
@@ -4005,6 +4096,7 @@ xa_air_l_rcc_tails(Stk, FnSigs, Acc) ->
     end.
 
 %% Every `lambda` form inside an AST (worklist walk), as a list.
+% local
 xa_air_l_rcc_lambdas(Stk, Acc) ->
     case (Stk =:= nil orelse Stk =:= []) of
         true -> Acc;
@@ -4050,6 +4142,7 @@ xa_air_l_rcc_tail_map(Defs, FnSigs, Skip, Acc) ->
     end.
 
 %% Record each lambda body's tail callees with caller "".
+% local
 xa_air_l_rcc_lam_tails(Lams, FnSigs, Acc) ->
     case (Lams =:= nil orelse Lams =:= []) of
         true -> Acc;
@@ -4075,6 +4168,7 @@ xa_air_l_rcc_lam_tails(Lams, FnSigs, Acc) ->
     end.
 
 %% Add `caller` to the caller set of every callee in `callees`.
+% local
 xa_air_l_rcc_add_callers(Callees, Caller, Acc) ->
     case (Callees =:= nil orelse Callees =:= []) of
         true -> Acc;
@@ -4099,6 +4193,7 @@ xa_air_l_rcc_add_callers(Callees, Caller, Acc) ->
     end.
 
 %% True when some caller in `callers` other than `self` is outside the raw-return set `rset`.
+% local
 xa_air_l_rcc_bad_caller_p(Callers, Self, Rset) ->
     case (Callers =:= nil orelse Callers =:= []) of
         true -> nil;
@@ -4109,6 +4204,7 @@ xa_air_l_rcc_bad_caller_p(Callers, Self, Rset) ->
     end.
 
 %% One pass removing raw-return functions tail-called from outside the set; returns `(rset . changed)`.
+% local
 xa_air_l_rcc_ret_pass(Names, Tmap, Rset, Changed) ->
     case (Names =:= nil orelse Names =:= []) of
         true -> al_cons(Rset, Changed);
@@ -4123,6 +4219,7 @@ xa_air_l_rcc_ret_pass(Names, Tmap, Rset, Changed) ->
     end.
 
 %% Greatest fixpoint of the raw-return set (bounded; on exhaustion no function returns raw).
+% local
 xa_air_l_rcc_ret_fix(Tmap, Rset, Iters) ->
     case (al_len(Rset) =:= 0) of
         true -> Rset;
@@ -4138,6 +4235,7 @@ xa_air_l_rcc_ret_fix(Tmap, Rset, Iters) ->
 
 %% Parameter representation list of a live candidate: "f64" where its `f64` guard is proven at every call site and
 %% the body never reassigns the parameter, else "val".
+% local
 xa_air_l_rcc_ptys(Cg, Proofs, Rnames, Sq, Acc) ->
     case (Cg =:= nil orelse Cg =:= []) of
         true -> lists:reverse(Acc);
@@ -4213,6 +4311,7 @@ xa_air_l_rcc_cap_ptys(Ptys, K, Acc) ->
     end.
 
 %% Applies xa-air-l-rcc-cap-ptys to every entry of a ptys map, dropping entries left with no raw position.
+% local
 xa_air_l_rcc_cap_map(Ks, Pm, K, Acc) ->
     case (Ks =:= nil orelse Ks =:= []) of
         true -> Acc;
@@ -4232,6 +4331,7 @@ xa_air_l_rcc_cap_map(Ks, Pm, K, Acc) ->
 %% First pass over the original definitions: parameter representations of live candidates (any parameter count; the
 %% FP register budget is applied afterwards by xa-air-l-rcc-cap-map), and the raw-return seed set (single `f64`
 %% return guard, one result, a body the lowering supports). Returns `(ptys-map . rset)`.
+% local
 xa_air_l_rcc_seed(Defs, Ctx, Pm, Rset) ->
     case (Defs =:= nil orelse Defs =:= []) of
         true -> al_cons(Pm, Rset);
@@ -4288,6 +4388,7 @@ xa_air_l_rcc_seed(Defs, Ctx, Pm, Rset) ->
     end.
 
 %% Canonical builtin name of a call head (`__xa_b_` alias prefix stripped), or nil when the head is not a symbol.
+% local
 xa_air_l_rcc_head(E) ->
     case ((is_list(E) andalso E =/= []) andalso is_atom(al_car(E))) of
         true -> xa_bi_name(al_str(al_car(E)));
@@ -4327,6 +4428,7 @@ xa_air_l_rcc_f64_op_class(Hn, FnSigs) ->
 
 %% True when an expression is statically an f64: a literal, a proven-f64 parameter (`fpar`), an f64 builtin result, or
 %% a call to a function with a single `f64` return guard.
+% local
 xa_air_l_rcc_known_f64_p(E, Fpar, FnSigs) ->
     case is_float(E) of
         true -> true;
@@ -4368,6 +4470,7 @@ xa_air_l_rcc_known_f64_p(E, Fpar, FnSigs) ->
     end.
 
 %% Push each form of a body under lexical shadow map `shad`: the last with context `ctx`, the others with 'none.
+% local
 xa_air_l_rcc_push_body(Forms, Ctx, Shad, Stk) ->
     case (not (is_list(Forms) andalso Forms =/= [])) of
         true -> Stk;
@@ -4383,6 +4486,7 @@ xa_air_l_rcc_push_body(Forms, Ctx, Shad, Stk) ->
     end.
 
 %% Push every element of a (possibly improper) list with context 'none under `shad`.
+% local
 xa_air_l_rcc_push_none(Xs, Shad, Stk) ->
     case (is_list(Xs) andalso Xs =/= []) of
         true -> xa_air_l_rcc_push_none(al_cdr(Xs), Shad, al_cons([al_car(Xs) | al_cons(none, Shad)], Stk));
@@ -4391,6 +4495,7 @@ xa_air_l_rcc_push_none(Xs, Shad, Stk) ->
 
 %% Push the bodies of `cond` clauses (tests 'none, bodies per `xa-air-l-rcc-push-body`), or of `case` clauses when
 %% `case-p` (keys are data), under `shad`.
+% local
 xa_air_l_rcc_push_clauses_ctx(Cls, Ctx, CaseP, Shad, Stk) ->
     case (not (is_list(Cls) andalso Cls =/= [])) of
         true -> Stk;
@@ -4413,6 +4518,7 @@ xa_air_l_rcc_push_clauses_ctx(Cls, Ctx, CaseP, Shad, Stk) ->
 
 %% True when every value `stk` can produce is statically an f64: the arms of `if`/`cond` and the last form of a
 %% `let`/`let*`/`progn` are followed (worklist walk), each leaf passing `xa-air-l-rcc-known-f64-p`.
+% local
 xa_air_l_rcc_known_f64_tails_p(Stk, Fpar, FnSigs) ->
     case (Stk =:= nil orelse Stk =:= []) of
         true -> true;
@@ -4444,6 +4550,7 @@ xa_air_l_rcc_known_f64_tails_p(Stk, Fpar, FnSigs) ->
 
 %% The last body form of every `cond` clause pushed onto `stk`; a clause without a body or a final clause other than
 %% `t`/`else` makes the `cond` able to yield nil, so it pushes nil (never an f64).
+% local
 xa_air_l_rcc_cond_tails(Cls, Stk) ->
     case (not (is_list(Cls) andalso Cls =/= [])) of
         true -> al_cons(nil, Stk);
@@ -4461,6 +4568,7 @@ xa_air_l_rcc_cond_tails(Cls, Stk) ->
 %% Push the operands of a binary/unary f64 builtin under `shad`: an operand H->L lowering consumes unboxed gets context
 %% 'f64 (a binary operand needs every value of the other operand statically f64, else the cold runtime fallback reads
 %% the box), the others 'none.
+% local
 xa_air_l_rcc_push_f64_args(Args, Cls, Fpar, FnSigs, Shad, Stk) ->
     case ((Cls =:= 2) andalso
         (is_list(Args) andalso Args =/= []) andalso
@@ -4486,6 +4594,7 @@ end, Shad)], Stk)];
 
 %% Push the arguments of a raw-convention call under `shad`: one at a raw-`f64` position gets context 'f64 (the caller
 %% unboxes it), the others 'none.
+% local
 xa_air_l_rcc_push_call_args(Args, Ptys, Shad, Stk) ->
     case (not (is_list(Args) andalso Args =/= [])) of
         true -> Stk;
@@ -4576,6 +4685,7 @@ xa_air_l_rcc_push_let(Bs, Star, Body, Tl, P, Shad, Oshad, Stk) ->
 %% `pm`, an unshadowed packed setter lane, or a tail result of a raw-return function when `rraw`, also through the arms
 %% of an `if`/`cond` and the tail of a `let` in such a position), so H->L lowering never re-boxes `p` and preserves `eq`
 %% object identity. Worklist items are `(expr ctx . shad)`.
+% local
 xa_air_l_rcc_uses_ok_p(Stk, P, Rraw, Fpar, Pm, FnSigs) ->
     case (Stk =:= nil orelse Stk =:= []) of
         true -> true;
@@ -4686,6 +4796,7 @@ xa_air_l_rcc_uses_ok_p(Stk, P, Rraw, Fpar, Pm, FnSigs) ->
 
 %% True for a 3-argument `f64-vec-set` / `f32-vec-set` builtin call, whose lane value H->L lowering stores unboxed
 %% (the packed setter's cold path re-boxes it), so a raw `f64` parameter in that position needs no box.
+% local
 xa_air_l_rcc_fset_p(Hn, Args, FnSigs) ->
     (((Hn =:= "f64-vec-set") orelse
             (Hn =:= "f32-vec-set") orelse
@@ -4698,10 +4809,12 @@ xa_air_l_rcc_fset_p(Hn, Args, FnSigs) ->
         al_null(al_cdr(al_cdr(al_cdr(Args))))).
 
 %% Push the operands of a packed f64/f32 setter under `shad`: the vector and index with context 'none, the lane value 'f64.
+% local
 xa_air_l_rcc_push_set_args(Args, Shad, Stk) ->
     [[al_nth(2, Args) | al_cons(f64, Shad)] | [[al_car(Args) | al_cons(none, Shad)] | al_cons([al_nth(1, Args) | al_cons(none, Shad)], Stk)]].
 
 %% Push every element of a list with context `ctx` under `shad` (the branches of an `if`).
+% local
 xa_air_l_rcc_push_none_ctx(Xs, Ctx, Shad, Stk) ->
     case (is_list(Xs) andalso Xs =/= []) of
         true -> xa_air_l_rcc_push_none_ctx(al_cdr(Xs), Ctx, Shad, al_cons([al_car(Xs) | al_cons(Ctx, Shad)], Stk));
@@ -4709,6 +4822,7 @@ xa_air_l_rcc_push_none_ctx(Xs, Ctx, Shad, Stk) ->
     end.
 
 %% Proven-f64 parameter names of a function: the source names at the `f64` positions of `ptys`.
+% local
 xa_air_l_rcc_fpar(Names, Ptys, Acc) ->
     case ((Names =:= nil orelse Names =:= []) orelse (Ptys =:= nil orelse Ptys =:= [])) of
         true -> Acc;
@@ -4724,6 +4838,7 @@ xa_air_l_rcc_fpar(Names, Ptys, Acc) ->
     end.
 
 %% Re-check each raw position of one function's representation list under parameter shadow map `shad0`; returns the new list.
+% local
 xa_air_l_rcc_recheck(Names, Ptys, Body, Rraw, Fpar, Pm, FnSigs, Shad0, Acc) ->
     case (Ptys =:= nil orelse Ptys =:= []) of
         true -> lists:reverse(Acc);
@@ -4757,6 +4872,7 @@ xa_air_l_rcc_recheck(Names, Ptys, Body, Rraw, Fpar, Pm, FnSigs, Shad0, Acc) ->
     end.
 
 %% One pass of the raw-parameter profitability fixpoint over `defs`; returns `(pm . changed)`.
+% local
 xa_air_l_rcc_param_pass(Defs, Pm0, Pm, Rset, Fpars, FnSigs, Changed) ->
     case (Defs =:= nil orelse Defs =:= []) of
         true -> al_cons(Pm, Changed);
@@ -4805,6 +4921,7 @@ xa_air_l_rcc_param_pass(Defs, Pm0, Pm, Rset, Fpars, FnSigs, Changed) ->
     end.
 
 %% Greatest fixpoint of raw parameter positions (bounded; on exhaustion no parameter is raw).
+% local
 xa_air_l_rcc_param_fix(Defs, Pm, Rset, Fpars, FnSigs, Iters) ->
     case (al_len(Pm) =:= 0) of
         true -> Pm;
@@ -4820,6 +4937,7 @@ xa_air_l_rcc_param_fix(Defs, Pm, Rset, Fpars, FnSigs, Iters) ->
 
 %% Statically-f64 name sets of every function in `pm`: its proven-f64 parameters plus the let-bound names
 %% xa-air-l-rcc-let-fpar finds through select chains up to 32 locals deep (a 4-way heap sift-down tournament is 6 deep).
+% local
 xa_air_l_rcc_fpars(Defs, Pm, FnSigs, Acc) ->
     case (Defs =:= nil orelse Defs =:= []) of
         true -> Acc;
@@ -4850,6 +4968,7 @@ xa_air_l_rcc_fpars(Defs, Pm, FnSigs, Acc) ->
 %% name already in the set, or an `if` / `cond` / `let` all of whose tails are), so a binary f64 operand paired with
 %% such a local counts as an unboxed use. A bounded fixpoint follows chains of such locals one link per pass, stopping at
 %% a pass that adds nothing; a name bound anywhere to something else stays out. Only profitability depends on it.
+% local
 % -spec xa_air_l_rcc_let_fpar(any(), any(), any(), integer()) -> any().
 xa_air_l_rcc_let_fpar(Body, Fpar, FnSigs, Iters) ->
     R = xa_air_l_rcc_let_scan([Body], Fpar, FnSigs, #{}, #{}),
@@ -4860,6 +4979,7 @@ xa_air_l_rcc_let_fpar(Body, Fpar, FnSigs, Iters) ->
     end.
 
 %% Adds the names of `ks` absent from `bad` to `fpar`.
+% local
 xa_air_l_rcc_let_merge(Ks, Bad, Fpar) ->
     case (Ks =:= nil orelse Ks =:= []) of
         true -> Fpar;
@@ -4871,6 +4991,7 @@ xa_air_l_rcc_let_merge(Ks, Bad, Fpar) ->
 
 %% Worklist walk over expressions `stk` classifying every `let` / `let*` binding name as statically f64 (`good`) or
 %% not (`bad`); returns `(good . bad)`.
+% local
 xa_air_l_rcc_let_scan(Stk, Fpar, FnSigs, Good, Bad) ->
     case (Stk =:= nil orelse Stk =:= []) of
         true -> al_cons(Good, Bad);
@@ -4897,6 +5018,7 @@ xa_air_l_rcc_let_scan(Stk, Fpar, FnSigs, Good, Bad) ->
 
 %% Classifies the bindings `bs` of one `let` (see xa-air-l-rcc-let-scan), pushing their inits and the body forms `body`
 %% onto `stk`; returns `(good bad stk)`.
+% local
 xa_air_l_rcc_let_binds(Bs, Fpar, FnSigs, Good, Bad, Body, Stk) ->
     case (not (is_list(Bs) andalso Bs =/= [])) of
         true -> [Good, Bad, xa_air_l_rcc_push_all(Body, Stk)];
@@ -4996,6 +5118,7 @@ xa_air_l_rcc_apply(Defs, Ctx, Fcap, FnSigs) ->
     end.
 
 %% Names of `xs` plus the keys of `m` not already in `xs`.
+% local
 xa_air_l_rcc_union(Xs, M) ->
     xa_air_l_rcc_union_loop(maps:keys(M), xa_air_l_rcc_name_set(Xs, #{}), Xs).
 
@@ -5007,6 +5130,7 @@ xa_air_l_rcc_name_set(Xs, Acc) ->
     end.
 
 %% Append the names not in `seen`.
+% local
 xa_air_l_rcc_union_loop(Ks, Seen, Acc) ->
     case (Ks =:= nil orelse Ks =:= []) of
         true -> Acc;
@@ -5028,6 +5152,7 @@ xa_air_l_rcc_of(Nm, FnSigs) ->
     end.
 
 %% True when at least one non-entry definition carries a single-value return guard eligible for return-guard elision.
+% local
 xa_air_l_cw_any_retguard_p(Defs, Tfn) ->
     case (Defs =:= nil orelse Defs =:= []) of
         true -> nil;
@@ -5086,6 +5211,7 @@ xa_air_l_cw_apply(Sd, Cmod, Tfn) ->
 
 %% True for a single return guard descriptor the inline accessor can test without trapping: none, or one descriptor
 %% `xa-air-l-sacc-gk-ok-p` accepts.
+% local
 xa_air_l_sacc_rg_ok_p(Rgs) ->
     case (Rgs =:= nil orelse Rgs =:= []) of
         true -> true;
@@ -5102,6 +5228,7 @@ xa_air_l_sacc_rg_ok_p(Rgs) ->
 %% (`xa-air-l-emit-one-retguard-nonopt`) both lower to the accessor's own return check: an `h.is`-testable kind, `int`
 %% or `num`, a boxed or raw struct, an ADT, a `pvec`, a tuple, a typed length-indexed vector, a singleton symbol, or a
 %% nullable or union of such descriptors. An untestable kind name stays excluded (the two forms would disagree).
+% local
 xa_air_l_sacc_gk_ok_p(Gk) ->
     case is_list(Gk) of
         true -> case xa_air_l_gk_int_p(Gk) of
@@ -5150,6 +5277,7 @@ xa_air_l_sacc_gk_ok_p(Gk) ->
     end.
 
 %% True when every member of a union guard's (proper) member list passes `xa-air-l-sacc-gk-ok-p`.
+% local
 xa_air_l_sacc_gks_ok_p(Ms) ->
     case (Ms =:= nil orelse Ms =:= []) of
         true -> true;
@@ -5164,6 +5292,7 @@ xa_air_l_sacc_gks_ok_p(Ms) ->
 
 %% Field slot `k` when the single-form body `body` of a one-parameter definition is `(vec-ref p k)` on its parameter
 %% `p` (the builtin, unshadowed by a definition or the parameter of that name) with a fixnum literal `k`, else nil.
+% local
 xa_air_l_sacc_body_slot(Params, Body, FnSigs) ->
     case ((not (is_list(Params) andalso Params =/= [])) orelse
         (not al_null(al_cdr(Params))) orelse
@@ -5234,6 +5363,7 @@ xa_air_l_sacc_entry(D, FnSigs, Cmod) ->
     end.
 
 %% Mark the signature of every inlinable boxed struct field accessor among `defs` with its descriptor.
+% local
 xa_air_l_sacc_sigs(Defs, FnSigs, Cmod) ->
     case (Defs =:= nil orelse Defs =:= []) of
         true -> FnSigs;
@@ -5270,6 +5400,7 @@ xa_air_l_sacc_sigs(Defs, FnSigs, Cmod) ->
 
 %% Add -O2 accessor descriptors to the `(fn-sigs defs)` scan result; unchanged without -O2 or types, and in
 %% instrumented builds (`--trace`, `--profile`, `--check-contracts`), which keep every call as written.
+% local
 xa_air_l_sacc_apply(Sd, Cmod) ->
     case ((not al_truthy(xa_cmod_o2_p(Cmod))) orelse
         al_null(xa_cmod_typtbl(Cmod)) orelse
@@ -5297,6 +5428,7 @@ xa_air_l_bce_apply(Sd, Cmod) ->
     end.
 
 %% Rebuild every definition record that has a `bcetbl` entry.
+% local
 xa_air_l_bce_defs(Defs, Bt, Acc) ->
     case (Defs =:= nil orelse Defs =:= []) of
         true -> lists:reverse(Acc);
@@ -5317,11 +5449,13 @@ xa_air_l_bce_defs(Defs, Bt, Acc) ->
     end.
 
 %% One definition record with its parameter specs (slot 1) extended by entry `(ge0s lelens eqls lenks)`.
+% local
 xa_air_l_bce_def(D, Ent) ->
     Groups = xa_air_l_bce_classes(al_nth(2, Ent), nil),
     [al_nth(0, D) | al_cons(xa_air_l_bce_params(al_nth(1, D), al_nth(0, Ent), al_nth(3, Ent), Groups, nil), al_cdr(al_cdr(D)))].
 
 %% Group the parameter names linked by equal-length pairs `prs` into disjoint, transitively closed classes.
+% local
 xa_air_l_bce_classes(Prs, Groups) ->
     case (Prs =:= nil orelse Prs =:= []) of
         true -> Groups;
@@ -5333,6 +5467,7 @@ xa_air_l_bce_classes(Prs, Groups) ->
     end.
 
 %% Merge the classes of names `a` and `b`.
+% local
 xa_air_l_bce_link(A, B, Groups) ->
     Ga = xa_air_l_bce_group_of(A, Groups),
     Gb = xa_air_l_bce_group_of(B, Groups),
@@ -5352,6 +5487,7 @@ xa_air_l_bce_link(A, B, Groups) ->
     end.
 
 %% The class containing `nm`, else nil.
+% local
 xa_air_l_bce_group_of(Nm, Groups) ->
     case (Groups =:= nil orelse Groups =:= []) of
         true -> nil;
@@ -5362,6 +5498,7 @@ xa_air_l_bce_group_of(Nm, Groups) ->
     end.
 
 %% `groups` without classes `ga` and `gb`.
+% local
 xa_air_l_bce_drop_groups(Groups, Ga, Gb, Acc) ->
     case (Groups =:= nil orelse Groups =:= []) of
         true -> lists:reverse(Acc);
@@ -5372,6 +5509,7 @@ xa_air_l_bce_drop_groups(Groups, Ga, Gb, Acc) ->
     end.
 
 %% Index of the class containing `nm` in `groups`, else nil.
+% local
 xa_air_l_bce_group_idx(Nm, Groups, I) ->
     case (Groups =:= nil orelse Groups =:= []) of
         true -> nil;
@@ -5392,6 +5530,7 @@ xa_air_l_bce_assoc(Nm, Al) ->
     end.
 
 %% Parameter specs `(name type facts)` with the facts of each name added.
+% local
 xa_air_l_bce_params(Ps, Ge0s, Lenks, Groups, Acc) ->
     case (Ps =:= nil orelse Ps =:= []) of
         true -> lists:reverse(Acc);
@@ -5506,6 +5645,7 @@ xa_air_l_scan_cmod(Cmod0, TopFn, ExtSigs) ->
 
 %% Marks every definition of an `-O2` module for the AIR-L loop pass (field 14: `'acr-preempt` under preemptive ACR,
 %% else `t`, wasm32 included via SIMD128); lowering turns it into function attributes.
+% local
 xa_air_l_loop_opt_apply(Sd, Cmod) ->
     Lo0 = case al_truthy(xa_cmod_o2_p(Cmod)) of
         true ->
@@ -5534,6 +5674,7 @@ xa_air_l_loop_opt_apply(Sd, Cmod) ->
     end.
 
 %% Tail-recursive definition loop of xa-air-l-loop-opt-apply.
+% local
 xa_air_l_loop_opt_defs(Defs, Tag, Acc) ->
     case (Defs =:= nil orelse Defs =:= []) of
         true -> lists:reverse(Acc);
@@ -5614,6 +5755,7 @@ xa_air_l_lower_mod_cmod_opts(Cmod, TopFn, Opts) ->
     end.
 
 %% Public API: lower module forms to AIR-H with a custom entry function name and pure-closure verification flag.
+% local
 xa_air_lower_mod_forms_opts(ModName, Forms, TopFnName, PureCloVerified) ->
     xa_air_lower_mod_forms_ext(ModName, Forms, TopFnName, PureCloVerified, nil).
 
@@ -5622,6 +5764,7 @@ xa_air_lower_mod_forms(ModName, Forms, TopFnName) ->
     xa_air_lower_mod_forms_opts(ModName, Forms, TopFnName, nil).
 
 %% Public API: lower module forms to AIR-H using the default `xa_main` entry function name.
+% local
 xa_air_lower_forms(ModName, Forms) ->
     xa_air_lower_mod_forms(ModName, Forms, "xa_main").
 

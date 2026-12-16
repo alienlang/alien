@@ -38,7 +38,7 @@ func xaAirOptGvnSpecialAttrsP(_ attrs: Any?) -> Any? {
 }
 
 /// Tests one attribute entry (an atom, or a list headed by its key) against eff/effects/safepoint/reuse.
-func xaAirOptGvnSpecialKeyP(_ it: Any?) -> Any? {
+private func xaAirOptGvnSpecialKeyP(_ it: Any?) -> Any? {
     let k = String((pairp(it) ? it.0 : it))
     return (k == "eff" || k == "effects" || k == "safepoint" || k == "reuse")
 }
@@ -60,7 +60,7 @@ func xaAirOptTagsHasP(_ items: Any?, _ key: Any?) -> Any? {
 }
 
 /// True for AIR-H numeric comparison opcodes that are total, NaN-free, and trap-free when both operands carry fix facts.
-func xaAirOptHFix2CmpP(_ op: Any?) -> Any? {
+private func xaAirOptHFix2CmpP(_ op: Any?) -> Any? {
     if (Int64(op.count) < 4 || !(charCodeAt(op, 0) == 104)) {
         return nil
     } else {
@@ -80,7 +80,7 @@ func xaAirOptHFix2CmpP(_ op: Any?) -> Any? {
 }
 
 /// Scans `attrs` once to confirm both `(k0 "fix")` and `(k1 "fix")` are present (`bits`: 1=k0, 2=k1).
-func xaAirOptHBothFixAttrsLoop(_ attrs: Any?, _ bits: Any?) -> Any? {
+private func xaAirOptHBothFixAttrsLoop(_ attrs: Any?, _ bits: Any?) -> Any? {
     if bits == 3 {
         return true
     } else if !pairp(attrs) {
@@ -103,12 +103,12 @@ func xaAirOptHBothFixAttrsLoop(_ attrs: Any?, _ bits: Any?) -> Any? {
 }
 
 /// True when `attrs` carries both `(k0 "fix")` and `(k1 "fix")` from AIR-H fact narrowing.
-func xaAirOptHBothFixAttrsP(_ attrs: Any?) -> Any? {
+private func xaAirOptHBothFixAttrsP(_ attrs: Any?) -> Any? {
     return (pairp(attrs) && (xaAirOptHBothFixAttrsLoop(attrs, 0)) != nil)
 }
 
 /// Returns the logical complement predicate key for AIR-H fixnum and AIR-L integer comparisons, else nil.
-func xaAirOptGvnNegKey(_ key: Any?) -> Any? {
+private func xaAirOptGvnNegKey(_ key: Any?) -> Any? {
     if (!stringp(key) || Int64(key.count) < 5) {
         return nil
     } else if (charCodeAt(key, 0) == 104 && Int64(key.count) >= 11 && charCodeAt(key, 2) == 102) {
@@ -133,7 +133,7 @@ func xaAirOptGvnNegKey(_ key: Any?) -> Any? {
 
 /// Selects only single-result expressions whose reuse never creates an effect or hoists a trap,
 /// dispatching by prefix character to avoid scanning all op names on every instruction.
-func xaAirOptGvnOpP(_ op: Any?, _ hi: Any?) -> Any? {
+private func xaAirOptGvnOpP(_ op: Any?, _ hi: Any?) -> Any? {
     if Int64(op.count) < 3 {
         return nil
     } else {
@@ -195,7 +195,7 @@ func xaAirOptGvnOpP(_ op: Any?, _ hi: Any?) -> Any? {
 /// Total, effect-free and trap-free AIR-L arithmetic, bitwise, shift, width-change, bitcast and float opcodes that
 /// GVN keys by opcode and operands (xa-air-opt-gvn-arith-key): equal operands give equal results, so a dominating
 /// computation can replace a recomputation (float ops included: IEEE results are deterministic for fixed operands).
-func xaAirOptGvnArithOpP(_ op: Any?) -> Any? {
+private func xaAirOptGvnArithOpP(_ op: Any?) -> Any? {
     let c2 = (Int64(op.count) < 4 ? 0 : charCodeAt(op, 2))
     if c2 == 97 {
         return (op == "l.add" || op == "l.and")
@@ -239,7 +239,7 @@ func xaAirOptGvnArithOpP(_ op: Any?) -> Any? {
 
 /// Key fragment of one operand of a GVN arithmetic op: `v<len>:<name>` for a variable, `i<n>;` for an integer,
 /// `f<text>;` for a float immediate and `t<type>;` for a scalar type operand; nil for any other operand (no key).
-func xaAirOptGvnArithOpndKey(_ a: Any?) -> Any? {
+private func xaAirOptGvnArithOpndKey(_ a: Any?) -> Any? {
     let tag = xaAirVOpTag(a)
     let x = xaAirVOpArg1(a)
     if (tag == "var" && stringp(x)) {
@@ -272,7 +272,7 @@ func xaAirOptGvnArithKey(_ args: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Keys a proven-fixnum AIR-H comparison under canonical `h.fxcmp.<op>:` prefixes.
-func xaAirOptGvnFxcmpKey(_ op: Any?, _ a: Any?, _ b: Any?) -> Any? {
+private func xaAirOptGvnFxcmpKey(_ op: Any?, _ a: Any?, _ b: Any?) -> Any? {
     let atag = xaAirVOpTag(a)
     let btag = xaAirVOpTag(b)
     let ck = ({
@@ -305,7 +305,7 @@ func xaAirOptGvnFxcmpKey(_ op: Any?, _ a: Any?, _ b: Any?) -> Any? {
 }
 
 /// Keys AIR-L integer comparison tests, canonicalizing only symmetric equality/inequality (`l.eq`/`l.ne`).
-func xaAirOptGvnTestKey(_ op: Any?, _ a: Any?, _ b: Any?) -> Any? {
+private func xaAirOptGvnTestKey(_ op: Any?, _ a: Any?, _ b: Any?) -> Any? {
     if (xaAirVOpTag(a) == "var" && xaAirVOpTag(b) == "imm-i") {
         return op + ":i" + String(xaAirVOpArg1(b)) + ":" + xaAirVOpArg1(a)
     } else if (xaAirVOpTag(b) == "var" && xaAirVOpTag(a) == "imm-i") {
@@ -383,7 +383,7 @@ func xaAirOptGvnKey(_ op: Any?, _ args: Any?, _ attrs: Any?, _ hi: Any?, _ valtb
 }
 
 /// Scans for at least two potentially reusable expressions before building predecessor maps.
-func xaAirOptGvnCandsInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ seen: Any?, _ hi: Any?) -> Any? {
+private func xaAirOptGvnCandsInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ seen: Any?, _ hi: Any?) -> Any? {
     if (i >= n || seen >= 2) {
         return seen
     } else {
@@ -394,7 +394,7 @@ func xaAirOptGvnCandsInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ seen: Any?, _ 
 }
 
 /// Avoids a dataflow pass on functions too small to have a redundant expression.
-func xaAirOptGvnCandsBlksP(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ seen: Any?, _ hi: Any?) -> Any? {
+private func xaAirOptGvnCandsBlksP(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ seen: Any?, _ hi: Any?) -> Any? {
     if seen >= 2 {
         return true
     } else if b >= nb {
@@ -407,7 +407,7 @@ func xaAirOptGvnCandsBlksP(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ seen: Any?, 
 }
 
 /// Records a value and its guaranteed facts so reuse cannot discard a stronger SSA fact.
-func xaAirOptGvnDef(_ dst: Any?, _ facts: Any?) -> Any? {
+private func xaAirOptGvnDef(_ dst: Any?, _ facts: Any?) -> Any? {
     return [xaAirVDstName(dst), xaAirVParamType(dst), facts]
 }
 
@@ -456,7 +456,7 @@ func xaAirOptGvnKeyMemP(_ key: String) -> Any? {
 /// AIR MIR rule R1 (raw unboxed values in callee-saved GC-root registers at a call). `val`-typed entries
 /// are GC-rooted; `b1`-typed predicate results are never placed in GC-root registers. Raw `i64`/`f64`/`ptr`
 /// dst types are rejected: extending their SSA live range across a call would be the R1 violation itself.
-func xaAirOptGvnEntrySafeAcrossCallP(_ ent: Any?) -> Any? {
+private func xaAirOptGvnEntrySafeAcrossCallP(_ ent: Any?) -> Any? {
     return (pairp(ent) &&
         pairp(ent.1) &&
         ({
@@ -469,7 +469,7 @@ func xaAirOptGvnEntrySafeAcrossCallP(_ ent: Any?) -> Any? {
 /// whose stored dst type is safe to keep live across a call (`val`/`b1`). Raw `i64`/`f64`/`ptr` dst types
 /// are dropped: extending their SSA live range across a safepoint would trigger AIR MIR rule R1.
 /// Filters a GVN map to barrier-safe entries via unordered `map-fold` (zero `map-keys` sort).
-func xaAirOptGvnFilterMap(_ src: Any?) -> Any? {
+private func xaAirOptGvnFilterMap(_ src: Any?) -> Any? {
     return ({ let mf_fn = { (acc, k, ent) in
         if (ent != nil &&
             xaAirOptGvnBarrierSafeKeyP(k) != nil &&
@@ -492,7 +492,7 @@ func xaAirOptGvnFilterPure(_ pm: Any?) -> Any? {
 
 /// GVN availability state: a persistent-LCA scalar map whose slot 3 carries the pmap of its barrier-safe entries
 /// (xa-air-opt-gvn-safe-p), kept in step on every insert and join so a barrier swaps to it in O(1).
-func xaAirOptGvnAvOf(_ spm: Any?) -> Any? {
+private func xaAirOptGvnAvOf(_ spm: Any?) -> Any? {
     return [spm[0], spm[1], spm[2], spm]
 }
 
@@ -510,12 +510,12 @@ func xaAirOptGvnSafeP(_ key: Any?, _ ent: Any?) -> Any? {
 
 /// True when a GVN key may survive a barrier: not memory-dependent (xa-air-opt-gvn-key-mem-p) and not an arithmetic
 /// key (`#` prefix), whose operands may be raw pointer bits that a moving GC invalidates.
-func xaAirOptGvnBarrierSafeKeyP(_ key: Any?) -> Any? {
+private func xaAirOptGvnBarrierSafeKeyP(_ key: Any?) -> Any? {
     return (!(xaAirOptGvnKeyMemP(key) != nil) && !(xaAirOptGvnArithKeyP(key) != nil))
 }
 
 /// True for an arithmetic GVN key (xa-air-opt-gvn-arith-key), which its `#` prefix marks.
-func xaAirOptGvnArithKeyP(_ key: Any?) -> Any? {
+private func xaAirOptGvnArithKeyP(_ key: Any?) -> Any? {
     return (stringp(key) && Int64(key.count) > 0 && charCodeAt(key, 0) == 35)
 }
 
@@ -532,7 +532,7 @@ func xaAirOptGvnAvSafe(_ av: Any?) -> Any? {
 }
 
 /// Adds an entry the caller proved absent to a GVN state, mirroring it into the safe pmap when it survives barriers.
-func xaAirOptGvnAvAdd(_ av: Any?, _ key: Any?, _ ent: Any?) -> Any? {
+private func xaAirOptGvnAvAdd(_ av: Any?, _ key: Any?, _ ent: Any?) -> Any? {
     let f = xaAirOptPmapAdd(av, key, ent)
     let s = xaAirOptGvnAvSafe(av)
     return [
@@ -604,11 +604,12 @@ private func xaAirOptGvnInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ av: Any?
     } else {
         let orig = insts[Int(i)]
         let ins = (Int64(subst.count) == 0 ? orig : xaAirOptSubstInst(orig, subst))
-        let op0 = xaAirInstOp(ins)
+        let iv = vecp(ins)
+        let op0 = (iv != nil ? ins[2] : nth(2, ins))
         let op = (stringp(op0) ? op0 : String(op0))
         let sbLoad = (!(hi != nil) && op == "l.tc.load")
         let eligible = (sbLoad != nil || (xaAirOptGvnOpP(op, hi)) != nil)
-        let dsts = (eligible != nil ? xaAirInstDsts(ins) : nil)
+        let dsts = (eligible != nil ? (iv != nil ? ins[1] : nth(1, ins)) : nil)
         let one = (pairp(dsts) && dsts.1 == nil)
         let vctx1 = ({
             if (vctx != nil &&
@@ -621,13 +622,21 @@ private func xaAirOptGvnInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ av: Any?
                             charCodeAt(op, 3) == 110 &&
                             Int64((nth(1, vctx)).count) > 0))
                 }())) {
-                let ds = (eligible != nil ? dsts : xaAirInstDsts(ins))
+                let ds = ({
+                    if eligible != nil {
+                        return dsts
+                    } else if iv != nil {
+                        return ins[1]
+                    } else {
+                        return nth(1, ins)
+                    }
+                }())
                 if (pairp(ds) && ds.1 == nil) {
                     return xaAirOptGvnTrackVdef(
                         op,
-                        xaAirInstArgs(ins),
-                        xaAirVDstName(ds.0),
-                        xaAirInstFacts(ins),
+                        (iv != nil ? ins[3] : nth(3, ins)),
+                        ds.0.0,
+                        (iv != nil ? ins[4] : nth(4, ins)),
                         valtbl,
                         vctx
                     )
@@ -640,9 +649,9 @@ private func xaAirOptGvnInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ av: Any?
         }())
         let avM = av[0]
         let avNonempty = Int64(avM.count) > 0
-        let facts = (one != nil ? xaAirInstFacts(ins) : nil)
-        let attrs = ((one != nil || avNonempty != nil) ? xaAirInstAttrs(ins) : nil)
-        let iargs = (one != nil ? xaAirInstArgs(ins) : nil)
+        let facts = (one != nil ? (iv != nil ? ins[4] : nth(4, ins)) : nil)
+        let attrs = ((one != nil || avNonempty != nil) ? (iv != nil ? ins[6] : nth(6, ins)) : nil)
+        let iargs = (one != nil ? (iv != nil ? ins[3] : nth(3, ins)) : nil)
         let key0 = ({
             if (one != nil &&
                 (facts == nil ||
@@ -930,12 +939,12 @@ func xaAirOptGvnTerm(_ term: Any?, _ av: Any?, _ tests: Any?) -> Any? {
 }
 
 /// True when a terminator names no successor block (`ret`, `trap`, tail calls): its block's exit state is never read.
-func xaAirOptGvnNoSuccP(_ term: Any?) -> Any? {
+private func xaAirOptGvnNoSuccP(_ term: Any?) -> Any? {
     return (term == nil || xaAirOptGvnNoBlkrefP(xaAirTermArgs(term)) != nil)
 }
 
 /// True when no operand is a `blk-ref` or `sw-arm` CFG edge.
-func xaAirOptGvnNoBlkrefP(_ args: Any?) -> Any? {
+private func xaAirOptGvnNoBlkrefP(_ args: Any?) -> Any? {
     if args == nil {
         return true
     } else if (pairp(args.0) && (args.0.0 == "blk-ref" || args.0.0 == "sw-arm")) {
@@ -1267,7 +1276,7 @@ func xaAirOptGvnOptAux(_ blocks: Any?, _ blkidx: Any?, _ rrOpt: Any?, _ hi: Any?
 /// Jump threading over GVN facts (AIR-H and AIR-L)
 /// A join instruction can be bypassed only when it is pure and non-trapping: zero effects, zero op flags (rejecting
 /// loads, stores, volatiles, fences, calls, traps, and divs), not `l.load.imm`, not protected, no explicit effects.
-func xaAirOptJtPureInstsP(_ insts: Any?, _ i: Any?, _ n: Any?, _ hi: Any?) -> Any? {
+private func xaAirOptJtPureInstsP(_ insts: Any?, _ i: Any?, _ n: Any?, _ hi: Any?) -> Any? {
     if i >= n {
         return true
     } else {
@@ -1292,7 +1301,7 @@ func xaAirOptJtPureInstsP(_ insts: Any?, _ i: Any?, _ n: Any?, _ hi: Any?) -> An
 
 /// Returns (cond-name t-ref f-ref) when a block is a bypassable two-way join: not a handler or a loop header, at most
 /// `lim` pure non-trapping instructions, and a `br` on a var between two distinct blk-refs not naming the block itself.
-func xaAirOptJtCand(_ blk: Any?, _ lim: Int64, _ hi: Any?) -> Any? {
+private func xaAirOptJtCand(_ blk: Any?, _ lim: Int64, _ hi: Any?) -> Any? {
     let term = xaAirBlkTerm(blk)
     let insts = xaAirBlkInsts(blk)
     let battrs = xaAirBlkAttrs(blk)
@@ -1325,7 +1334,7 @@ func xaAirOptJtCand(_ blk: Any?, _ lim: Int64, _ hi: Any?) -> Any? {
 /// Lists non-entry candidate joins: up to eight pure instructions at AIR-H, or up to four pure instructions at AIR-L.
 /// Reject CFG backedges even without a loop-header attr: incoming args and GVN facts can refer to a prior
 /// execution of the join, but the edge evaluator keys both executions by the same SSA names.
-func xaAirOptJtFindCands(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ predM: Any?, _ rpoNum: Any?, _ hi: Any?, _ acc: Any?) -> Any? {
+private func xaAirOptJtFindCands(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ predM: Any?, _ rpoNum: Any?, _ hi: Any?, _ acc: Any?) -> Any? {
     if b >= nb {
         return acc
     } else {
@@ -1393,7 +1402,7 @@ func xaAirOptJtImmInfo(_ o: Any?, _ raw: Any?) -> Any? {
 }
 
 /// Derives value info from a fact list (fix, tag or kind facts); a tag-7 value is exactly nil.
-func xaAirOptJtFactsInfo(_ flist: Any?) -> Any? {
+private func xaAirOptJtFactsInfo(_ flist: Any?) -> Any? {
     let tg = xaAirOptHFactsKnownTag(flist)
     if tg == 7 {
         return ("b", 7)
@@ -1405,7 +1414,7 @@ func xaAirOptJtFactsInfo(_ flist: Any?) -> Any? {
 }
 
 /// Value info proven by a val-producing definition: constants, pointer tagging, fixnum words, or its facts.
-func xaAirOptJtDefInfo(_ ins: Any?) -> Any? {
+private func xaAirOptJtDefInfo(_ ins: Any?) -> Any? {
     let op0 = xaAirInstOp(ins)
     let op = (stringp(op0) ? op0 : String(op0))
     let args = xaAirInstArgs(ins)
@@ -1431,7 +1440,7 @@ func xaAirOptJtDefInfo(_ ins: Any?) -> Any? {
 }
 
 /// Records value info for val block parameters carrying fix/tag/kind facts.
-func xaAirOptJtParamInfo(_ params: Any?, _ cst: Any?) -> Any? {
+private func xaAirOptJtParamInfo(_ params: Any?, _ cst: Any?) -> Any? {
     if params == nil {
         return cst
     } else {
@@ -1445,7 +1454,7 @@ func xaAirOptJtParamInfo(_ params: Any?, _ cst: Any?) -> Any? {
 }
 
 /// Records value info for every single-destination val or constant i64 definition in a block's instructions.
-func xaAirOptJtInstInfo(_ insts: Any?, _ i: Any?, _ n: Any?, _ cst: Any?) -> Any? {
+private func xaAirOptJtInstInfo(_ insts: Any?, _ i: Any?, _ n: Any?, _ cst: Any?) -> Any? {
     if i >= n {
         return cst
     } else {
@@ -1475,7 +1484,7 @@ func xaAirOptJtInstInfo(_ insts: Any?, _ i: Any?, _ n: Any?, _ cst: Any?) -> Any
 }
 
 /// Records value info for one block's parameters and instructions unless the block was already scanned.
-func xaAirOptJtScanBlk(_ blocks: Any?, _ b: Any?, _ cst: Any?) -> Any? {
+private func xaAirOptJtScanBlk(_ blocks: Any?, _ b: Any?, _ cst: Any?) -> Any? {
     if cst[b] != nil {
         return cst
     } else {
@@ -1487,7 +1496,7 @@ func xaAirOptJtScanBlk(_ blocks: Any?, _ b: Any?, _ cst: Any?) -> Any? {
 }
 
 /// Records value info for a list of block ids.
-func xaAirOptJtScanBlks(_ blocks: Any?, _ bs: Any?, _ cst: Any?) -> Any? {
+private func xaAirOptJtScanBlks(_ blocks: Any?, _ bs: Any?, _ cst: Any?) -> Any? {
     if !pairp(bs) {
         return cst
     } else {
@@ -1497,7 +1506,7 @@ func xaAirOptJtScanBlks(_ blocks: Any?, _ bs: Any?, _ cst: Any?) -> Any? {
 
 /// Builds the name -> value-info map from candidate joins and their predecessors only (where edge constants are
 /// defined), keeping the threader linear in the size of the candidate neighbourhoods for both AIR-H and AIR-L.
-func xaAirOptJtConstScan(_ cands: Any?, _ blocks: Any?, _ predM: Any?, _ cst: Any?) -> Any? {
+private func xaAirOptJtConstScan(_ cands: Any?, _ blocks: Any?, _ predM: Any?, _ cst: Any?) -> Any? {
     if cands == nil {
         return cst
     } else {
@@ -1513,7 +1522,7 @@ func xaAirOptJtConstScan(_ cands: Any?, _ blocks: Any?, _ predM: Any?, _ cst: An
 
 /// Resolves an operand to value info: evaluated join results first, then scanned definitions, declared facts, and
 /// immediates. `cst` is (info-map . valtbl).
-func xaAirOptJtInfo(_ o: Any?, _ raw: Any?, _ kap: Any?, _ cst: Any?) -> Any? {
+private func xaAirOptJtInfo(_ o: Any?, _ raw: Any?, _ kap: Any?, _ cst: Any?) -> Any? {
     if xaAirVOpTag(o) == "var" {
         let nm = xaAirVOpArg1(o)
         let k = xaAirOptJtAget(kap, nm)
@@ -1533,7 +1542,7 @@ func xaAirOptJtInfo(_ o: Any?, _ raw: Any?, _ kap: Any?, _ cst: Any?) -> Any? {
 }
 
 /// Value info from the declared facts of a val-typed SSA name, or nil for any other type.
-func xaAirOptJtValFactsInfo(_ nm: Any?, _ valtbl: Any?) -> Any? {
+private func xaAirOptJtValFactsInfo(_ nm: Any?, _ valtbl: Any?) -> Any? {
     let e = xaAirVValEntry(nm, valtbl)
     if (pairp(e) && (xaAirVTypeIsP(nth(1, e), "val")) != nil) {
         return xaAirOptJtFactsInfo(nth(2, e))
@@ -1543,12 +1552,12 @@ func xaAirOptJtValFactsInfo(_ nm: Any?, _ valtbl: Any?) -> Any? {
 }
 
 /// Wraps a boolean as exact b1 value info.
-func xaAirOptJtB1(_ v: Any?) -> Any? {
+private func xaAirOptJtB1(_ v: Any?) -> Any? {
     return ("b", (v != nil ? 1 : 0))
 }
 
 /// Equality (`eqp`) or inequality of two operands: same var, two exact words, or a word whose tag rules out the other.
-func xaAirOptJtEqInfo(_ eqp: Any?, _ a0: Any?, _ a1: Any?, _ a: Any?, _ b: Any?) -> Any? {
+private func xaAirOptJtEqInfo(_ eqp: Any?, _ a0: Any?, _ a1: Any?, _ a: Any?, _ b: Any?) -> Any? {
     let same = ({
         if (xaAirVOpTag(a0) == "var" && xaAirVOpTag(a1) == "var" && xaAirVOpArg1(a0) == xaAirVOpArg1(a1)) {
             return "yes"
@@ -1607,7 +1616,7 @@ func xaAirOptJtAndInfo(_ a: Any?, _ b: Any?) -> Any? {
 }
 
 /// Folds `h.is kind x` from x's value info through the AIR-H fact satisfaction and disjointness rules.
-func xaAirOptJtIsInfo(_ kind: Any?, _ x: Any?) -> Any? {
+private func xaAirOptJtIsInfo(_ kind: Any?, _ x: Any?) -> Any? {
     if x == nil {
         return nil
     } else {
@@ -1701,7 +1710,7 @@ func xaAirOptJtEvalOp(_ op: Any?, _ args: Any?, _ kap: Any?, _ cst: Any?, _ dty:
 }
 
 /// Type of the first SSA var among an instruction's operands, or nil when it has none.
-func xaAirOptJtOpndTy(_ args: Any?, _ valtbl: Any?) -> Any? {
+private func xaAirOptJtOpndTy(_ args: Any?, _ valtbl: Any?) -> Any? {
     if args == nil {
         return nil
     } else if xaAirVOpTag(args.0) == "var" {
@@ -1712,7 +1721,7 @@ func xaAirOptJtOpndTy(_ args: Any?, _ valtbl: Any?) -> Any? {
 }
 
 /// Looks up a name in a small association list of (name . value) bindings, or nil.
-func xaAirOptJtAget(_ al: Any?, _ nm: Any?) -> Any? {
+private func xaAirOptJtAget(_ al: Any?, _ nm: Any?) -> Any? {
     if al == nil {
         return nil
     } else if al.0.0 == nm {
@@ -1723,7 +1732,7 @@ func xaAirOptJtAget(_ al: Any?, _ nm: Any?) -> Any? {
 }
 
 /// Tests whether an operand list mentions a var bound in `sig`.
-func xaAirOptJtArgsBoundP(_ args: Any?, _ sig: Any?) -> Any? {
+private func xaAirOptJtArgsBoundP(_ args: Any?, _ sig: Any?) -> Any? {
     if args == nil {
         return nil
     } else if (xaAirVOpTag(args.0) == "var" && (xaAirOptJtAget(sig, xaAirVOpArg1(args.0))) != nil) {
@@ -1734,7 +1743,7 @@ func xaAirOptJtArgsBoundP(_ args: Any?, _ sig: Any?) -> Any? {
 }
 
 /// Substitutes join parameters (and earlier reused join results) in an operand list, keeping it when none applies.
-func xaAirOptJtSubstArgs(_ args: Any?, _ sig: Any?) -> Any? {
+private func xaAirOptJtSubstArgs(_ args: Any?, _ sig: Any?) -> Any? {
     if (sig == nil || !((xaAirOptJtArgsBoundP(args, sig)) != nil)) {
         return args
     } else {
@@ -1743,7 +1752,7 @@ func xaAirOptJtSubstArgs(_ args: Any?, _ sig: Any?) -> Any? {
 }
 
 /// Rebuilds an operand list with `sig` bindings applied.
-func xaAirOptJtSubstArgsLoop(_ args: Any?, _ sig: Any?, _ acc: Any?) -> Any? {
+private func xaAirOptJtSubstArgsLoop(_ args: Any?, _ sig: Any?, _ acc: Any?) -> Any? {
     if args == nil {
         return reverse(acc)
     } else {
@@ -1754,7 +1763,7 @@ func xaAirOptJtSubstArgsLoop(_ args: Any?, _ sig: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Truth of GVN predicate `key` (or its logical complement) on the edge from a predecessor with exit state `st` into `bname`.
-func xaAirOptJtKeyTruth(_ st: Any?, _ bname: Any?, _ key: Any?) -> Any? {
+private func xaAirOptJtKeyTruth(_ st: Any?, _ bname: Any?, _ key: Any?) -> Any? {
     let e = st.0[0]["?" + key]
     let tr = (pairp(e) ? nth(3, e) : nil)
     let br = st.1
@@ -1789,7 +1798,7 @@ func xaAirOptJtKeyTruth(_ st: Any?, _ bname: Any?, _ key: Any?) -> Any? {
 /// Evaluates a join block's instructions along one edge: exact infos where computable, else GVN predicate truths and
 /// available equivalent values from the predecessor's exit state `st`. `sig` and `kap` are association lists.
 /// Returns (sig . kap).
-func xaAirOptJtEvalInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ sig: Any?, _ kap: Any?, _ st: Any?, _ bname: Any?, _ hi: Any?, _ valtbl: Any?, _ cst: Any?) -> Any? {
+private func xaAirOptJtEvalInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ sig: Any?, _ kap: Any?, _ st: Any?, _ bname: Any?, _ hi: Any?, _ valtbl: Any?, _ cst: Any?) -> Any? {
     if i >= n {
         return (sig, kap)
     } else {
@@ -1847,7 +1856,7 @@ func xaAirOptJtEvalInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ sig: Any?, _ kap
 
 /// Decides a join's branch condition on one edge: exact evaluated info, else the GVN predicate truth of the
 /// (substituted) condition on the edge. Returns 'true, 'false or nil.
-func xaAirOptJtCondTruth(_ c: Any?, _ sig: Any?, _ kap: Any?, _ tests: Any?, _ st: Any?, _ bname: Any?, _ cst: Any?) -> Any? {
+private func xaAirOptJtCondTruth(_ c: Any?, _ sig: Any?, _ kap: Any?, _ tests: Any?, _ st: Any?, _ bname: Any?, _ cst: Any?) -> Any? {
     let r = xaAirOptJtAget(sig, c)
     let cop = (r == nil ? ["var", c] : r)
     let inf = xaAirOptJtInfo(cop, true, kap, cst)
@@ -1870,7 +1879,7 @@ func xaAirOptJtCondTruth(_ c: Any?, _ sig: Any?, _ kap: Any?, _ tests: Any?, _ s
 }
 
 /// Returns a predecessor terminator's single blk-ref to block `bname` (jump or br only), or nil.
-func xaAirOptJtEdgeRef(_ pblk: Any?, _ bname: Any?) -> Any? {
+private func xaAirOptJtEdgeRef(_ pblk: Any?, _ bname: Any?) -> Any? {
     let term = xaAirBlkTerm(pblk)
     if term == nil {
         return nil
@@ -1885,7 +1894,7 @@ func xaAirOptJtEdgeRef(_ pblk: Any?, _ bname: Any?) -> Any? {
 }
 
 /// Scans terminator operands for blk-refs to `bname`, returning the ref only when there is exactly one.
-func xaAirOptJtEdgeRefLoop(_ args: Any?, _ bname: Any?, _ found: Any?, _ cnt: Int64) -> Any? {
+private func xaAirOptJtEdgeRefLoop(_ args: Any?, _ bname: Any?, _ found: Any?, _ cnt: Int64) -> Any? {
     if args == nil {
         if cnt == 1 {
             return found
@@ -1900,7 +1909,7 @@ func xaAirOptJtEdgeRefLoop(_ args: Any?, _ bname: Any?, _ found: Any?, _ cnt: In
 }
 
 /// Binds join parameter names to a predecessor's edge arguments as an association list.
-func xaAirOptJtBindParams(_ params: Any?, _ args: Any?, _ sig: Any?) -> Any? {
+private func xaAirOptJtBindParams(_ params: Any?, _ args: Any?, _ sig: Any?) -> Any? {
     if (params == nil || args == nil) {
         return sig
     } else {
@@ -1910,7 +1919,7 @@ func xaAirOptJtBindParams(_ params: Any?, _ args: Any?, _ sig: Any?) -> Any? {
 
 /// Decides one predecessor edge into candidate `cand` = (b c t-ref f-ref): returns (p b s-ref o-name sig0) when the
 /// branch outcome is known on that edge, else nil.
-func xaAirOptJtDecideEdge(_ p: Any?, _ pref: Any?, _ cand: Any?, _ blk: Any?, _ st: Any?, _ tests: Any?, _ cst: Any?, _ hi: Any?, _ valtbl: Any?) -> Any? {
+private func xaAirOptJtDecideEdge(_ p: Any?, _ pref: Any?, _ cand: Any?, _ blk: Any?, _ st: Any?, _ tests: Any?, _ cst: Any?, _ hi: Any?, _ valtbl: Any?) -> Any? {
     let bparams = xaAirBlkParams(blk)
     let pargs = xaAirVOpArg2(pref)
     if !(xaListLen(bparams) == xaListLen(pargs)) {
@@ -1934,7 +1943,7 @@ func xaAirOptJtDecideEdge(_ p: Any?, _ pref: Any?, _ cand: Any?, _ blk: Any?, _ 
 }
 
 /// Collects the decided predecessor edges of one candidate join.
-func xaAirOptJtDecidePreds(_ preds: Any?, _ cand: Any?, _ blk: Any?, _ blocks: Any?, _ exitM: Any?, _ tests: Any?, _ cst: Any?, _ hi: Any?, _ valtbl: Any?, _ acc: Any?) -> Any? {
+private func xaAirOptJtDecidePreds(_ preds: Any?, _ cand: Any?, _ blk: Any?, _ blocks: Any?, _ exitM: Any?, _ tests: Any?, _ cst: Any?, _ hi: Any?, _ valtbl: Any?, _ acc: Any?) -> Any? {
     if preds == nil {
         return acc
     } else {
@@ -1966,7 +1975,7 @@ func xaAirOptJtDecidePreds(_ preds: Any?, _ cand: Any?, _ blk: Any?, _ blocks: A
 }
 
 /// Collects decided edges across all candidate joins.
-func xaAirOptJtDecideCands(_ cands: Any?, _ blocks: Any?, _ exitM: Any?, _ tests: Any?, _ predM: Any?, _ cst: Any?, _ hi: Any?, _ valtbl: Any?, _ acc: Any?) -> Any? {
+private func xaAirOptJtDecideCands(_ cands: Any?, _ blocks: Any?, _ exitM: Any?, _ tests: Any?, _ predM: Any?, _ cst: Any?, _ hi: Any?, _ valtbl: Any?, _ acc: Any?) -> Any? {
     if cands == nil {
         return acc
     } else {
@@ -1997,7 +2006,7 @@ func xaAirOptJtDecideCands(_ cands: Any?, _ blocks: Any?, _ exitM: Any?, _ tests
 }
 
 /// Maps a block's parameter and destination names to its id.
-func xaAirOptJtBlkDefs(_ insts: Any?, _ i: Any?, _ n: Any?, _ b: Any?, _ m: Any?) -> Any? {
+private func xaAirOptJtBlkDefs(_ insts: Any?, _ i: Any?, _ n: Any?, _ b: Any?, _ m: Any?) -> Any? {
     if i >= n {
         return m
     } else {
@@ -2006,7 +2015,7 @@ func xaAirOptJtBlkDefs(_ insts: Any?, _ i: Any?, _ n: Any?, _ b: Any?, _ m: Any?
 }
 
 /// Maps each destination name to block id `b`.
-func xaAirOptJtDstsPut(_ dsts: Any?, _ b: Any?, _ m: Any?) -> Any? {
+private func xaAirOptJtDstsPut(_ dsts: Any?, _ b: Any?, _ m: Any?) -> Any? {
     if dsts == nil {
         return m
     } else {
@@ -2024,7 +2033,7 @@ func xaAirOptJtParamsPut(_ params: Any?, _ b: Any?, _ m: Any?) -> Any? {
 }
 
 /// Maps every name defined by a decided join (parameters and instruction results) to the join's id.
-func xaAirOptJtDefsMap(_ decs: Any?, _ blocks: Any?, _ m: Any?) -> Any? {
+private func xaAirOptJtDefsMap(_ decs: Any?, _ blocks: Any?, _ m: Any?) -> Any? {
     if decs == nil {
         return m
     } else {
@@ -2046,7 +2055,7 @@ func xaAirOptJtDefsMap(_ decs: Any?, _ blocks: Any?, _ m: Any?) -> Any? {
 }
 
 /// Records block `b` as a use site of the decided join defining SSA name `nm` (other than the join itself).
-func xaAirOptJtUseName(_ nm: Any?, _ b: Any?, _ defsM: Any?, _ acc: Any?) -> Any? {
+private func xaAirOptJtUseName(_ nm: Any?, _ b: Any?, _ defsM: Any?, _ acc: Any?) -> Any? {
     let d = defsM[nm]
     if (d == nil || d == b) {
         return acc
@@ -2061,7 +2070,7 @@ func xaAirOptJtUseName(_ nm: Any?, _ b: Any?, _ defsM: Any?, _ acc: Any?) -> Any
 }
 
 /// Records use sites for the SSA names among a blk-ref's edge arguments.
-func xaAirOptJtUseArgs(_ args: Any?, _ b: Any?, _ defsM: Any?, _ acc: Any?) -> Any? {
+private func xaAirOptJtUseArgs(_ args: Any?, _ b: Any?, _ defsM: Any?, _ acc: Any?) -> Any? {
     if args == nil {
         return acc
     } else if xaAirVOpTag(args.0) == "var" {
@@ -2072,7 +2081,7 @@ func xaAirOptJtUseArgs(_ args: Any?, _ b: Any?, _ defsM: Any?, _ acc: Any?) -> A
 }
 
 /// Records use sites for every SSA name in an operand list, including blk-ref and sw-arm edge arguments.
-func xaAirOptJtUseOps(_ ops: Any?, _ b: Any?, _ defsM: Any?, _ acc: Any?) -> Any? {
+private func xaAirOptJtUseOps(_ ops: Any?, _ b: Any?, _ defsM: Any?, _ acc: Any?) -> Any? {
     if ops == nil {
         return acc
     } else {
@@ -2098,7 +2107,7 @@ func xaAirOptJtUseOps(_ ops: Any?, _ b: Any?, _ defsM: Any?, _ acc: Any?) -> Any
 }
 
 /// Records the use sites in one block's instructions.
-func xaAirOptJtUseInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ b: Any?, _ defsM: Any?, _ acc: Any?) -> Any? {
+private func xaAirOptJtUseInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ b: Any?, _ defsM: Any?, _ acc: Any?) -> Any? {
     if i >= n {
         return acc
     } else {
@@ -2114,7 +2123,7 @@ func xaAirOptJtUseInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ b: Any?, _ defsM:
 }
 
 /// Records the use sites in one block's instructions and terminator.
-func xaAirOptJtUseBlk(_ blocks: Any?, _ b: Any?, _ defsM: Any?, _ acc: Any?) -> Any? {
+private func xaAirOptJtUseBlk(_ blocks: Any?, _ b: Any?, _ defsM: Any?, _ acc: Any?) -> Any? {
     let blk = blocks[Int(b)]
     let insts = xaAirBlkInsts(blk)
     let a1 = xaAirOptJtUseInsts(insts, 0, Int64(insts.count), b, defsM, acc)
@@ -2127,7 +2136,7 @@ func xaAirOptJtUseBlk(_ blocks: Any?, _ b: Any?, _ defsM: Any?, _ acc: Any?) -> 
 }
 
 /// Maps each decided join id to the other blocks that use one of its names, scanning every block.
-func xaAirOptJtUseBlocks(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ defsM: Any?, _ acc: Any?) -> Any? {
+private func xaAirOptJtUseBlocks(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ defsM: Any?, _ acc: Any?) -> Any? {
     if b >= nb {
         return acc
     } else {
@@ -2137,7 +2146,7 @@ func xaAirOptJtUseBlocks(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ defsM: Any?, _
 
 /// Same map, scanning only the RPO suffix after the earliest decided join: every reachable use of a join's names
 /// is dominated by that join and so follows it in RPO, and unreachable blocks stay unreachable after threading.
-func xaAirOptJtUseRpo(_ rpo: Any?, _ skip: Int64, _ blocks: Any?, _ defsM: Any?, _ acc: Any?) -> Any? {
+private func xaAirOptJtUseRpo(_ rpo: Any?, _ skip: Int64, _ blocks: Any?, _ defsM: Any?, _ acc: Any?) -> Any? {
     if rpo == nil {
         return acc
     } else if skip > 0 {
@@ -2148,7 +2157,7 @@ func xaAirOptJtUseRpo(_ rpo: Any?, _ skip: Int64, _ blocks: Any?, _ defsM: Any?,
 }
 
 /// Smallest RPO position among the decided joins.
-func xaAirOptJtMinRpo(_ decs: Any?, _ rpoNum: Any?, _ m: Int64) -> Any? {
+private func xaAirOptJtMinRpo(_ decs: Any?, _ rpoNum: Any?, _ m: Int64) -> Any? {
     if decs == nil {
         return m
     } else {
@@ -2158,7 +2167,7 @@ func xaAirOptJtMinRpo(_ decs: Any?, _ rpoNum: Any?, _ m: Int64) -> Any? {
 }
 
 /// Tests whether some decided edge bypasses a join whose names are used outside it (a dominance check is then needed).
-func xaAirOptJtNeedDomP(_ decs: Any?, _ usesM: Any?) -> Any? {
+private func xaAirOptJtNeedDomP(_ decs: Any?, _ usesM: Any?) -> Any? {
     if decs == nil {
         return nil
     } else if pairp(usesM[nth(1, decs.0)]) {
@@ -2170,7 +2179,7 @@ func xaAirOptJtNeedDomP(_ decs: Any?, _ usesM: Any?) -> Any? {
 
 /// Substitutes the bypassed join's parameters in the chosen successor's edge arguments; 'bad if an argument names
 /// one of the join's instruction results, which the predecessor cannot supply.
-func xaAirOptJtSubstSargs(_ args: Any?, _ sig0: Any?, _ b: Any?, _ defsM: Any?, _ acc: Any?) -> Any? {
+private func xaAirOptJtSubstSargs(_ args: Any?, _ sig0: Any?, _ b: Any?, _ defsM: Any?, _ acc: Any?) -> Any? {
     if args == nil {
         return reverse(acc)
     } else {
@@ -2212,7 +2221,7 @@ func xaAirOptJtIsect(_ a: Int64, _ b: Int64, _ idom: Any?, _ rpoNum: Any?, _ fue
 }
 
 /// Folds the processed predecessors of a block into its immediate-dominator candidate.
-func xaAirOptJtIdomPreds(_ ps: Any?, _ cur: Any?, _ idom: Any?, _ rpoNum: Any?, _ fuel: Int64) -> Any? {
+private func xaAirOptJtIdomPreds(_ ps: Any?, _ cur: Any?, _ idom: Any?, _ rpoNum: Any?, _ fuel: Int64) -> Any? {
     if !pairp(ps) {
         return cur
     } else if idom[ps.0] == nil {
@@ -2226,7 +2235,7 @@ func xaAirOptJtIdomPreds(_ ps: Any?, _ cur: Any?, _ idom: Any?, _ rpoNum: Any?, 
 
 /// One RPO pass of the iterative dominator computation; returns (idom . changed). Roots (entry, handler targets)
 /// are their own immediate dominators.
-func xaAirOptJtIdomPass(_ rpo: Any?, _ predM: Any?, _ idom: Any?, _ rpoNum: Any?, _ fuel: Int64, _ chg: Any?) -> Any? {
+private func xaAirOptJtIdomPass(_ rpo: Any?, _ predM: Any?, _ idom: Any?, _ rpoNum: Any?, _ fuel: Int64, _ chg: Any?) -> Any? {
     if rpo == nil {
         return (idom, chg)
     } else {
@@ -2281,7 +2290,7 @@ func xaAirOptJtDomP(_ o: Int64, _ x: Int64, _ idom: Any?, _ fuel: Int64) -> Any?
 }
 
 /// Tests whether every block in `us` is dominated by `o`.
-func xaAirOptJtAllDomP(_ us: Any?, _ o: Any?, _ idom: Any?, _ fuel: Int64) -> Any? {
+private func xaAirOptJtAllDomP(_ us: Any?, _ o: Any?, _ idom: Any?, _ fuel: Int64) -> Any? {
     if us == nil {
         return true
     } else if (xaAirOptJtDomP(o, us.0, idom, fuel)) != nil {
@@ -2309,7 +2318,7 @@ func xaAirOptJtDomOkP(_ b: Any?, _ o: Any?, _ s: Any?, _ us: Any?, _ dm: Any?) -
 }
 
 /// Maps only instruction-defined names (excluding block parameters) of decided joins to their join id.
-func xaAirOptJtInstDefsMap(_ decs: Any?, _ blocks: Any?, _ m: Any?) -> Any? {
+private func xaAirOptJtInstDefsMap(_ decs: Any?, _ blocks: Any?, _ m: Any?) -> Any? {
     if decs == nil {
         return m
     } else {
@@ -2321,7 +2330,7 @@ func xaAirOptJtInstDefsMap(_ decs: Any?, _ blocks: Any?, _ m: Any?) -> Any? {
 
 /// Renames a join's block parameters with a fresh `__jt<bid>` suffix; returns `(renamed-params subst-map var-args)`
 /// or nil if any renamed name collides with `valtbl`.
-func xaAirOptJtRenameParams(_ params: Any?, _ sfx: Any?, _ valtbl: Any?, _ pacc: Any?, _ sm: Any?, _ vacc: Any?) -> Any? {
+private func xaAirOptJtRenameParams(_ params: Any?, _ sfx: Any?, _ valtbl: Any?, _ pacc: Any?, _ sm: Any?, _ vacc: Any?) -> Any? {
     if params == nil {
         return [reverse(pacc), sm, reverse(vacc)]
     } else {
@@ -2345,7 +2354,7 @@ func xaAirOptJtRenameParams(_ params: Any?, _ sfx: Any?, _ valtbl: Any?, _ pacc:
 }
 
 /// Reconstructs the predecessor's edge argument list in the exact order of `bparams` from `sig0`.
-func xaAirOptJtSigArgs(_ bparams: Any?, _ sig0: Any?, _ acc: Any?) -> Any? {
+private func xaAirOptJtSigArgs(_ bparams: Any?, _ sig0: Any?, _ acc: Any?) -> Any? {
     if bparams == nil {
         return reverse(acc)
     } else {
@@ -2361,7 +2370,7 @@ func xaAirOptJtSigArgs(_ bparams: Any?, _ sig0: Any?, _ acc: Any?) -> Any? {
 /// Tests whether decided edge `p -> b -> s` qualifies for AIR-H single-pred parameter lifting:
 /// `b` has parameters, zero instruction defs of `b` escape `b`, `s` is a non-handler/non-loop parameter-less
 /// block whose sole predecessor is `b`, `s` dominates all outside uses of `b` and does not dominate `p`.
-func xaAirOptJtLiftOkP(_ p: Any?, _ b: Any?, _ s: Any?, _ sref: Any?, _ blocks: Any?, _ us: Any?, _ instUsesM: Any?, _ cr: Any?, _ liftsM: Any?, _ liftTgtsM: Any?, _ valtbl: Any?) -> Any? {
+private func xaAirOptJtLiftOkP(_ p: Any?, _ b: Any?, _ s: Any?, _ sref: Any?, _ blocks: Any?, _ us: Any?, _ instUsesM: Any?, _ cr: Any?, _ liftsM: Any?, _ liftTgtsM: Any?, _ valtbl: Any?) -> Any? {
     let blk = blocks[Int(b)]
     let bparams = xaAirBlkParams(blk)
     let idom = cr.0
@@ -2397,7 +2406,7 @@ func xaAirOptJtLiftOkP(_ p: Any?, _ b: Any?, _ s: Any?, _ sref: Any?, _ blocks: 
 
 /// Validates decided edges, returning `(oks . lifts-m)` where `oks` are `(p join-name new-ref)` rewrites and
 /// `lifts-m` maps lifted join ids `b -> (list s renamed-params subst-m var-args sname orig-params)`.
-func xaAirOptJtValidLoop(_ decs: Any?, _ blocks: Any?, _ blkidx: Any?, _ defsM: Any?, _ usesM: Any?, _ instUsesM: Any?, _ cr: Any?, _ hi: Any?, _ valtbl: Any?, _ oks: Any?, _ liftsM: Any?, _ liftTgtsM: Any?) -> Any? {
+private func xaAirOptJtValidLoop(_ decs: Any?, _ blocks: Any?, _ blkidx: Any?, _ defsM: Any?, _ usesM: Any?, _ instUsesM: Any?, _ cr: Any?, _ hi: Any?, _ valtbl: Any?, _ oks: Any?, _ liftsM: Any?, _ liftTgtsM: Any?) -> Any? {
     if decs == nil {
         return (oks, liftsM)
     } else {
@@ -2503,7 +2512,7 @@ func xaAirOptJtValidLoop(_ decs: Any?, _ blocks: Any?, _ blkidx: Any?, _ defsM: 
 }
 
 /// Builds `target-id -> orig-params` from `lifts-m` so `xa-air-opt-jt-apply` installs lifted parameters in O(1).
-func xaAirOptJtLiftTgtsMap(_ ks: Any?, _ liftsM: Any?, _ m: Any?) -> Any? {
+private func xaAirOptJtLiftTgtsMap(_ ks: Any?, _ liftsM: Any?, _ m: Any?) -> Any? {
     if ks == nil {
         return m
     } else {
@@ -2513,7 +2522,7 @@ func xaAirOptJtLiftTgtsMap(_ ks: Any?, _ liftsM: Any?, _ m: Any?) -> Any? {
 }
 
 /// Replaces terminator blk-refs to bypassed joins (assoc list name -> new ref) in one operand list.
-func xaAirOptJtRewriteArgs(_ args: Any?, _ reps: Any?, _ acc: Any?) -> Any? {
+private func xaAirOptJtRewriteArgs(_ args: Any?, _ reps: Any?, _ acc: Any?) -> Any? {
     if args == nil {
         return reverse(acc)
     } else {
@@ -2524,7 +2533,7 @@ func xaAirOptJtRewriteArgs(_ args: Any?, _ reps: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Groups threading rewrites by predecessor id: p -> assoc list (join-name . new-ref).
-func xaAirOptJtGroup(_ oks: Any?, _ m: Any?) -> Any? {
+private func xaAirOptJtGroup(_ oks: Any?, _ m: Any?) -> Any? {
     if oks == nil {
         return m
     } else {
@@ -2536,7 +2545,7 @@ func xaAirOptJtGroup(_ oks: Any?, _ m: Any?) -> Any? {
 
 /// Applies grouped terminator rewrites and any single-pred lifted parameters to the block vector,
 /// rewriting terminator blk-refs before applying `sm` so threaded edges out of a lifted join rename cleanly.
-func xaAirOptJtApply(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ grp: Any?, _ liftsM: Any?, _ ltgtM: Any?, _ acc: Any?) -> Any? {
+private func xaAirOptJtApply(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ grp: Any?, _ liftsM: Any?, _ ltgtM: Any?, _ acc: Any?) -> Any? {
     if b >= nb {
         return xaAirListToVec(reverse(acc))
     } else {
@@ -2601,7 +2610,7 @@ func xaAirOptJtApply(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ grp: Any?, _ lifts
 /// the known successor; returns the rewritten blocks, or nil when nothing was threaded. Joins whose names are used
 /// later are dominance-checked on GVN's unchanged CFG (and AIR-H also lifts parameters onto a single-pred target
 /// when all outside uses lie under that target).
-func xaAirOptJt(_ blocks: Any?, _ blkidx: Any?, _ aux: Any?, _ hi: Any?, _ valtbl: Any?) -> Any? {
+private func xaAirOptJt(_ blocks: Any?, _ blkidx: Any?, _ aux: Any?, _ hi: Any?, _ valtbl: Any?) -> Any? {
     let exitM = nth(0, aux)
     let tests = nth(1, aux)
     let predM = nth(2, aux)
@@ -2664,13 +2673,13 @@ func xaAirOptJt(_ blocks: Any?, _ blkidx: Any?, _ aux: Any?, _ hi: Any?, _ valtb
 }
 
 /// Pure read-only AIR-H opcodes eligible for first-instruction Partial Redundancy Elimination across a join.
-func xaAirOptHPreOpP(_ op: Any?) -> Any? {
+private func xaAirOptHPreOpP(_ op: Any?) -> Any? {
     return (op == "h.str.byte" || op == "h.str.len" || op == "h.vec.len" || op == "h.car" || op == "h.cdr")
 }
 
 /// Classifies every predecessor of candidate join `s` into HIT `(p . (pref . vhit))` or MISS `(p . (pref . iargs))`.
 /// Returns `(hits . misses)` or nil if any predecessor cannot be safely rewritten.
-func xaAirOptHPreClassify(_ preds: Any?, _ sname: Any?, _ sparams: Any?, _ npar: Any?, _ op: Any?, _ iargs0: Any?, _ dty: Any?, _ f0: Any?, _ attrs: Any?, _ blocks: Any?, _ exitM: Any?, _ valtbl: Any?, _ hits: Any?, _ misses: Any?) -> Any? {
+private func xaAirOptHPreClassify(_ preds: Any?, _ sname: Any?, _ sparams: Any?, _ npar: Any?, _ op: Any?, _ iargs0: Any?, _ dty: Any?, _ f0: Any?, _ attrs: Any?, _ blocks: Any?, _ exitM: Any?, _ valtbl: Any?, _ hits: Any?, _ misses: Any?) -> Any? {
     if preds == nil {
         return (hits, misses)
     } else {
@@ -2730,7 +2739,7 @@ func xaAirOptHPreClassify(_ preds: Any?, _ sname: Any?, _ sparams: Any?, _ npar:
 
 /// Checks that no predecessor in `preds` is the PRE split block `s` itself or was already touched by an
 /// earlier insertion, which is what makes inserting into every missing predecessor safe.
-func xaAirOptHPrePredsOkP(_ preds: Any?, _ s: Any?, _ touched: Any?) -> Any? {
+private func xaAirOptHPrePredsOkP(_ preds: Any?, _ s: Any?, _ touched: Any?) -> Any? {
     if preds == nil {
         return true
     } else if (preds.0 == s || (touched.index(forKey: preds.0) != nil)) {
@@ -2741,7 +2750,7 @@ func xaAirOptHPrePredsOkP(_ preds: Any?, _ s: Any?, _ touched: Any?) -> Any? {
 }
 
 /// Records terminator rewrites for every HIT predecessor of a PRE join (appending `(var vhit)` to the edge args).
-func xaAirOptHPreHitReps(_ hits: Any?, _ sname: Any?, _ grp: Any?) -> Any? {
+private func xaAirOptHPreHitReps(_ hits: Any?, _ sname: Any?, _ grp: Any?) -> Any? {
     if hits == nil {
         return grp
     } else {
@@ -2758,7 +2767,7 @@ func xaAirOptHPreHitReps(_ hits: Any?, _ sname: Any?, _ grp: Any?) -> Any? {
 }
 
 /// Scans joins `b..nb` for first-instruction read-only PRE candidates with >= 1 HIT pred and exactly 1 MISS pred.
-func xaAirOptHPreScan(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ blkidx: Any?, _ valtbl: Any?, _ predM: Any?, _ exitM: Any?, _ touched: Any?, _ grp: Any?, _ modS: Any?, _ newBlks: Any?, _ nextId: Any?) -> Any? {
+private func xaAirOptHPreScan(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ blkidx: Any?, _ valtbl: Any?, _ predM: Any?, _ exitM: Any?, _ touched: Any?, _ grp: Any?, _ modS: Any?, _ newBlks: Any?, _ nextId: Any?) -> Any? {
     if b >= nb {
         return [grp, modS, reverse(newBlks)]
     } else {
@@ -2921,7 +2930,7 @@ func xaAirOptHPreScan(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ blkidx: Any?, _ v
 }
 
 /// Rebuilds the block vector with PRE terminator rewrites, updated joins, and appended edge-split blocks.
-func xaAirOptHPreApply(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ grp: Any?, _ modS: Any?, _ newBlks: Any?, _ acc: Any?) -> Any? {
+private func xaAirOptHPreApply(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ grp: Any?, _ modS: Any?, _ newBlks: Any?, _ acc: Any?) -> Any? {
     if b >= nb {
         return xaAirListToVec(xaAppendFast(reverse(acc), newBlks))
     } else {
@@ -3146,7 +3155,7 @@ private func xaAirOptLScScanU(_ rpo: Any?, _ blocks: [Any], _ blkidx: Any?, _ sc
 }
 
 /// Scans reachable blocks in RPO to collect exact incoming edge lists/counts and abnormal/catch metadata via `!map`.
-func xaAirOptLScScanRpo(_ rpo: Any?, _ blocks: Any?, _ blkidx: Any?, _ scanBodyP: Any?, _ inEdgesM: Any?, _ inCntM: Any?, _ abnormalM: Any?, _ hasCeM: Any?) -> Any? {
+private func xaAirOptLScScanRpo(_ rpo: Any?, _ blocks: Any?, _ blkidx: Any?, _ scanBodyP: Any?, _ inEdgesM: Any?, _ inCntM: Any?, _ abnormalM: Any?, _ hasCeM: Any?) -> Any? {
     return xaAirOptLScScanU(
         rpo,
         blocks,
@@ -3168,7 +3177,7 @@ func xaAirOptLScScanRpo(_ rpo: Any?, _ blocks: Any?, _ blkidx: Any?, _ scanBodyP
 /// Checks whether a single fact on a block parameter is safely preserved when substituted with `rep-facts` at AIR-L:
 /// `"fix"` is always safe to drop; `("kind" K)` and `("tag" T)` require the exact fact on `rep-facts` (needed by atomic
 /// and offset-checked ops); all other facts (ownership, immutability, range, len-of, noescape, unknown) stay protected.
-func xaAirOptLScFactCompatP(_ f: Any?, _ repFacts: Any?) -> Any? {
+private func xaAirOptLScFactCompatP(_ f: Any?, _ repFacts: Any?) -> Any? {
     if f == "fix" {
         return true
     } else if (pairp(f) && (f.0 == "kind" || f.0 == "tag")) {
@@ -3190,7 +3199,7 @@ func xaAirOptLScFactsCompatP(_ facts: Any?, _ repFacts: Any?) -> Any? {
 }
 
 /// Checks whether a single fact is an AIR-L candidate (safe to inspect against `rep-facts`).
-func xaAirOptLScDroppableFactP(_ f: Any?) -> Any? {
+private func xaAirOptLScDroppableFactP(_ f: Any?) -> Any? {
     return (f == "fix" || (pairp(f) && (f.0 == "kind" || f.0 == "tag")))
 }
 
@@ -3231,7 +3240,7 @@ func xaAirOptLScCheckParam(_ edges: Any?, _ j: Any?, _ pname: Any?, _ rep: Any?)
 
 /// Inspects one block's parameters for trivial single-pred or loop-invariant SSA definitions; returns (kept mask subst any-drop).
 /// Path-compresses rep through subst so long trivial chains always resolve in 1 hop, and guards immutable/unique/young reps.
-func xaAirOptLScParamsLoop(_ bparams: Any?, _ j: Any?, _ edges: Any?, _ bpSet: Any?, _ bRpo: Any?, _ rpoNum: Any?, _ valtbl: Any?, _ origBlocks: Any?, _ mutM: Any?, _ keptAcc: Any?, _ maskAcc: Any?, _ subst: Any?, _ anyDrop: Any?) -> Any? {
+private func xaAirOptLScParamsLoop(_ bparams: Any?, _ j: Any?, _ edges: Any?, _ bpSet: Any?, _ bRpo: Any?, _ rpoNum: Any?, _ valtbl: Any?, _ origBlocks: Any?, _ mutM: Any?, _ keptAcc: Any?, _ maskAcc: Any?, _ subst: Any?, _ anyDrop: Any?) -> Any? {
     if bparams == nil {
         return [reverse(keptAcc), reverse(maskAcc), subst, anyDrop]
     } else {
@@ -3292,7 +3301,7 @@ func xaAirOptLScParamsLoop(_ bparams: Any?, _ j: Any?, _ edges: Any?, _ bpSet: A
 }
 
 /// Collects all trivial and loop-invariant block parameters across reachable non-entry, non-handler blocks.
-func xaAirOptLScFindElim(_ rpo: Any?, _ blocks: Any?, _ origBlocks: Any?, _ inEdgesM: Any?, _ abnormalM: Any?, _ rpoNum: Any?, _ valtbl: Any?, _ mutM: Any?, _ dropM: Any?, _ newBpM: Any?, _ subst: Any?) -> Any? {
+private func xaAirOptLScFindElim(_ rpo: Any?, _ blocks: Any?, _ origBlocks: Any?, _ inEdgesM: Any?, _ abnormalM: Any?, _ rpoNum: Any?, _ valtbl: Any?, _ mutM: Any?, _ dropM: Any?, _ newBpM: Any?, _ subst: Any?) -> Any? {
     if rpo == nil {
         return [dropM, newBpM, subst]
     } else {
@@ -3384,7 +3393,7 @@ func xaAirOptLScFindElim(_ rpo: Any?, _ blocks: Any?, _ origBlocks: Any?, _ inEd
 }
 
 /// Strips eliminated parameter slots from a single 'blk-ref operand without self-recursion.
-func xaAirOptLScStripBlkref(_ opnd: Any?, _ dropM: Any?) -> Any? {
+private func xaAirOptLScStripBlkref(_ opnd: Any?, _ dropM: Any?) -> Any? {
     if (pairp(opnd) && opnd.0 == "blk-ref") {
         let mask = dropM[nth(1, opnd)]
         if mask == nil {
@@ -3398,7 +3407,7 @@ func xaAirOptLScStripBlkref(_ opnd: Any?, _ dropM: Any?) -> Any? {
 }
 
 /// Strips eliminated parameter slots from a single 'blk-ref or 'sw-arm operand.
-func xaAirOptLScStripOp(_ opnd: Any?, _ dropM: Any?) -> Any? {
+private func xaAirOptLScStripOp(_ opnd: Any?, _ dropM: Any?) -> Any? {
     if !pairp(opnd) {
         return opnd
     } else {
@@ -3420,7 +3429,7 @@ func xaAirOptLScStripOp(_ opnd: Any?, _ dropM: Any?) -> Any? {
 }
 
 /// Strips eliminated parameter slots across a terminator's operand list, preserving identity when unchanged.
-func xaAirOptLScStripOps(_ ops: Any?, _ dropM: Any?, _ acc: Any?, _ chg: Any?) -> Any? {
+private func xaAirOptLScStripOps(_ ops: Any?, _ dropM: Any?, _ acc: Any?, _ chg: Any?) -> Any? {
     if ops == nil {
         if chg != nil {
             return reverse(acc)
@@ -3435,7 +3444,7 @@ func xaAirOptLScStripOps(_ ops: Any?, _ dropM: Any?, _ acc: Any?, _ chg: Any?) -
 }
 
 /// Rewrites a terminator's blk-ref argument lists to match stripped target block parameters.
-func xaAirOptLScStripTerm(_ term: Any?, _ dropM: Any?) -> Any? {
+private func xaAirOptLScStripTerm(_ term: Any?, _ dropM: Any?) -> Any? {
     if (term == nil || Int64(dropM.count) == 0) {
         return term
     } else {
@@ -3451,7 +3460,7 @@ func xaAirOptLScStripTerm(_ term: Any?, _ dropM: Any?) -> Any? {
 
 /// Applies eliminated block params, stripped edge args, and transitive substitutions (parameter `len-of` facts too)
 /// across reachable blocks.
-func xaAirOptLScApplyRpo(_ rpo: Any?, _ blocks: Any?, _ dropM: Any?, _ newBpM: Any?, _ subst: Any?, _ blksM: Any?) -> Any? {
+private func xaAirOptLScApplyRpo(_ rpo: Any?, _ blocks: Any?, _ dropM: Any?, _ newBpM: Any?, _ subst: Any?, _ blksM: Any?) -> Any? {
     if rpo == nil {
         return blksM
     } else {
@@ -3471,7 +3480,7 @@ func xaAirOptLScApplyRpo(_ rpo: Any?, _ blocks: Any?, _ dropM: Any?, _ newBpM: A
 }
 
 /// Looks up a block's latest version from an edit overlay map or falls back to the original block vector.
-func xaAirOptLScBlkAt(_ b: Any?, _ blocks: Any?, _ blksM: Any?) -> Any? {
+private func xaAirOptLScBlkAt(_ b: Any?, _ blocks: Any?, _ blksM: Any?) -> Any? {
     let eb = blksM[b]
     if eb == nil {
         return blocks[Int(b)]
@@ -3481,7 +3490,7 @@ func xaAirOptLScBlkAt(_ b: Any?, _ blocks: Any?, _ blksM: Any?) -> Any? {
 }
 
 /// Checks whether target block tblk has compatible attributes for merging into a predecessor with cold flag cur-cold.
-func xaAirOptLScMergeAttrsOkP(_ tattrs: Any?, _ curCold: Any?) -> Any? {
+private func xaAirOptLScMergeAttrsOkP(_ tattrs: Any?, _ curCold: Any?) -> Any? {
     return (tattrs == nil ||
         (curCold != nil &&
             pairp(tattrs) &&
@@ -3502,7 +3511,7 @@ func xaAirOptLScStartsPinnedP(_ insts: Any?) -> Any? {
 }
 
 /// Checks if a terminator is a parameterless unconditional jump and returns its target block ID, or nil.
-func xaAirOptLScJumpTargetId(_ term: Any?, _ blkidx: Any?) -> Any? {
+private func xaAirOptLScJumpTargetId(_ term: Any?, _ blkidx: Any?) -> Any? {
     if (term != nil && String(xaAirTermOp(term)) == "jump") {
         let targs = xaAirTermArgs(term)
         if (pairp(targs) &&
@@ -3519,7 +3528,7 @@ func xaAirOptLScJumpTargetId(_ term: Any?, _ blkidx: Any?) -> Any? {
 }
 
 /// Follows a chain of single-predecessor parameterless unconditional jumps from head block b, absorbing each target.
-func xaAirOptLScMergeChain(_ b: Any?, _ curTerm: Any?, _ curCold: Any?, _ curHasCe: Any?, _ revAcc: Any?, _ blocks: Any?, _ blksM: Any?, _ blkidx: Any?, _ inCntM: Any?, _ abnormalM: Any?, _ hasCeM: Any?, _ absorbed: Any?, _ mergedAny: Any?) -> Any? {
+private func xaAirOptLScMergeChain(_ b: Any?, _ curTerm: Any?, _ curCold: Any?, _ curHasCe: Any?, _ revAcc: Any?, _ blocks: Any?, _ blksM: Any?, _ blkidx: Any?, _ inCntM: Any?, _ abnormalM: Any?, _ hasCeM: Any?, _ absorbed: Any?, _ mergedAny: Any?) -> Any? {
     let tid = (curHasCe != nil ? nil : xaAirOptLScJumpTargetId(curTerm, blkidx))
     if (tid == nil ||
         tid == 0 ||
@@ -3568,7 +3577,7 @@ func xaAirOptLScMergeChain(_ b: Any?, _ curTerm: Any?, _ curCold: Any?, _ curHas
 }
 
 /// Merges single-predecessor unconditional-jump blocks in forward RPO order (always starting at chain heads).
-func xaAirOptLScMergeRpo(_ rpo: Any?, _ blocks: Any?, _ blksM: Any?, _ blkidx: Any?, _ inCntM: Any?, _ abnormalM: Any?, _ hasCeM: Any?, _ mergedM: Any?, _ absorbed: Any?) -> Any? {
+private func xaAirOptLScMergeRpo(_ rpo: Any?, _ blocks: Any?, _ blksM: Any?, _ blkidx: Any?, _ inCntM: Any?, _ abnormalM: Any?, _ hasCeM: Any?, _ mergedM: Any?, _ absorbed: Any?) -> Any? {
     if rpo == nil {
         return (mergedM, absorbed)
     } else {
@@ -3621,7 +3630,7 @@ func xaAirOptLScMergeRpo(_ rpo: Any?, _ blocks: Any?, _ blksM: Any?, _ blkidx: A
 }
 
 /// Compacts surviving reachable, non-absorbed blocks contiguously from 0 while recording old-to-new IDs and blkidx.
-func xaAirOptLScCompactLoop(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ rpoNum: Any?, _ blksM: Any?, _ mergedM: Any?, _ absorbed: Any?, _ nextId: Any?, _ acc: Any?, _ blkidx: Any?, _ idMap: Any?) -> Any? {
+private func xaAirOptLScCompactLoop(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ rpoNum: Any?, _ blksM: Any?, _ mergedM: Any?, _ absorbed: Any?, _ nextId: Any?, _ acc: Any?, _ blkidx: Any?, _ idMap: Any?) -> Any? {
     if b >= nb {
         return [xaAirListToVec(reverse(acc)), blkidx, idMap]
     } else if ((b == 0 || (xaAirOptRnHas(rpoNum, b)) != nil) && !(absorbed.index(forKey: b) != nil)) {
@@ -3756,7 +3765,7 @@ func xaAirOptLSimpCfgCore(_ blocks: Any?, _ origBlocks: Any?, _ blkidx: Any?, _ 
 }
 
 /// Extracts `(cond-var h-id c-id)` from a 0-arg `br` terminator between two distinct non-self blocks, else nil.
-func xaAirOptLFdBr(_ blk: Any?, _ b: Any?, _ blkidx: Any?) -> Any? {
+private func xaAirOptLFdBr(_ blk: Any?, _ b: Any?, _ blkidx: Any?) -> Any? {
     let term = xaAirBlkTerm(blk)
     if (term == nil ||
         !(({
@@ -3821,7 +3830,7 @@ func xaAirOptLFdJump(_ blk: Any?, _ blkidx: Any?) -> Any? {
 
 /// Fast zero-map probe checking whether any block in `blocks` starts two consecutive diamond shapes
 /// `P->(h1,c1)->j1->(h2,c2)->j2` whose join `j1` has at most 3 instructions.
-func xaAirOptLFdHasCandP(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ blkidx: Any?) -> Any? {
+private func xaAirOptLFdHasCandP(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ blkidx: Any?) -> Any? {
     if b >= nb {
         return nil
     } else {
@@ -3854,7 +3863,7 @@ func xaAirOptLFdHasCandP(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ blkidx: Any?) 
 
 /// Tail-recursive counting worklist: `ops` is the operand list being scanned and `rest` the stack of operand lists
 /// suspended at a nested blk-ref or sw-arm, keeping the nested walk free of non-tail direct self-recursion.
-func xaAirOptLFdUseOpsWl(_ ops: Any?, _ rest: Any?, _ want: Any?, _ um: Any?) -> Any? {
+private func xaAirOptLFdUseOpsWl(_ ops: Any?, _ rest: Any?, _ want: Any?, _ um: Any?) -> Any? {
     if ops == nil {
         if rest == nil {
             return um
@@ -3888,12 +3897,12 @@ func xaAirOptLFdUseOpsWl(_ ops: Any?, _ rest: Any?, _ want: Any?, _ um: Any?) ->
 }
 
 /// Increments SSA var use counts in `um` for an operand list (only for vars in `want` when `want` is non-nil).
-func xaAirOptLFdUseOps(_ ops: Any?, _ want: Any?, _ um: Any?) -> Any? {
+private func xaAirOptLFdUseOps(_ ops: Any?, _ want: Any?, _ um: Any?) -> Any? {
     return xaAirOptLFdUseOpsWl(ops, nil, want, um)
 }
 
 /// Records canonical unattributed `l.eq`/`l.ne` definitions in `eq-m` across one block's instructions.
-func xaAirOptLFdScanEq(_ insts: Any?, _ i: Any?, _ n: Any?, _ eqM: Any?) -> Any? {
+private func xaAirOptLFdScanEq(_ insts: Any?, _ i: Any?, _ n: Any?, _ eqM: Any?) -> Any? {
     if i >= n {
         return eqM
     } else {
@@ -3924,7 +3933,7 @@ func xaAirOptLFdScanEq(_ insts: Any?, _ i: Any?, _ n: Any?, _ eqM: Any?) -> Any?
 }
 
 /// Adds single-dst names of `insts` to `want` so global use counting ignores unrelated SSA variables.
-func xaAirOptLFdAddWant(_ insts: Any?, _ i: Any?, _ n: Any?, _ want: Any?) -> Any? {
+private func xaAirOptLFdAddWant(_ insts: Any?, _ i: Any?, _ n: Any?, _ want: Any?) -> Any? {
     if i >= n {
         return want
     } else {
@@ -3971,7 +3980,7 @@ func xaAirOptLFdIncntOps(_ ops: Any?, _ blkidx: Any?, _ ic: Any?) -> Any? {
 }
 
 /// Pass 1: builds `in-cnt-m` and `eq-def-m` across all blocks without counting unrelated SSA variable uses.
-func xaAirOptLFdAnalyze1(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ blkidx: Any?, _ ic: Any?, _ eqM: Any?) -> Any? {
+private func xaAirOptLFdAnalyze1(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ blkidx: Any?, _ ic: Any?, _ eqM: Any?) -> Any? {
     if b >= nb {
         return (ic, eqM)
     } else {
@@ -3992,7 +4001,7 @@ func xaAirOptLFdAnalyze1(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ blkidx: Any?, 
 
 /// Collects dst names of candidate diamond joins `j1` whose branch condition matches their predecessor diamond's,
 /// returning `(want . any-candidate)` so a 0-instruction `j1` still reports a candidate and fusion stays local.
-func xaAirOptLFdCollectWant(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ blkidx: Any?, _ ic: Any?, _ eqM: Any?, _ want: Any?, _ cand: Any?) -> Any? {
+private func xaAirOptLFdCollectWant(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ blkidx: Any?, _ ic: Any?, _ eqM: Any?, _ want: Any?, _ cand: Any?) -> Any? {
     if b >= nb {
         return (want, cand)
     } else {
@@ -4032,7 +4041,7 @@ func xaAirOptLFdCollectWant(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ blkidx: Any
 
 /// Counts uses inside one block's instruction range `i..n`, restricted to the tiny `want` set of
 /// candidate join-block SSA values so unrelated variables never enter the count map.
-func xaAirOptLFdCountWantInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ want: Any?, _ um: Any?) -> Any? {
+private func xaAirOptLFdCountWantInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ want: Any?, _ um: Any?) -> Any? {
     if i >= n {
         return um
     } else {
@@ -4066,7 +4075,7 @@ func xaAirOptLFdCountWant(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ want: Any?, _
 }
 
 /// Counts only candidate join definitions used by an arm; unrelated SSA values need no counts.
-func xaAirOptLFdBlkUses(_ blk: Any?, _ want: Any?) -> Any? {
+private func xaAirOptLFdBlkUses(_ blk: Any?, _ want: Any?) -> Any? {
     let insts = xaAirBlkInsts(blk)
     let u1 = xaAirOptLFdCountWantInsts(insts, 0, Int64(insts.count), want, [:])
     let term = xaAirBlkTerm(blk)
@@ -4079,7 +4088,7 @@ func xaAirOptLFdBlkUses(_ blk: Any?, _ want: Any?) -> Any? {
 
 /// Partitions `j1`'s instructions into `(h-insts . c-insts)` (dropping the redundant `br` condition `c2`),
 /// returning nil if any instruction has effects or escapes beyond a single successor arm (`h2` or `c2b`).
-func xaAirOptLFdSplitJ1(_ insts: Any?, _ i: Any?, _ n: Any?, _ c2: Any?, _ um: Any?, _ uh2: Any?, _ uc2: Any?, _ hAcc: Any?, _ cAcc: Any?) -> Any? {
+private func xaAirOptLFdSplitJ1(_ insts: Any?, _ i: Any?, _ n: Any?, _ c2: Any?, _ um: Any?, _ uh2: Any?, _ uc2: Any?, _ hAcc: Any?, _ cAcc: Any?) -> Any? {
     if i >= n {
         return (reverse(hAcc), reverse(cAcc))
     } else {
@@ -4110,7 +4119,7 @@ func xaAirOptLFdSplitJ1(_ insts: Any?, _ i: Any?, _ n: Any?, _ c2: Any?, _ um: A
 }
 
 /// Appends vector `v` of instructions onto reverse accumulator `acc` (optionally substituting with `sm`).
-func xaAirOptLFdAppendVec(_ v: Any?, _ i: Any?, _ n: Any?, _ sm: Any?, _ acc: Any?) -> Any? {
+private func xaAirOptLFdAppendVec(_ v: Any?, _ i: Any?, _ n: Any?, _ sm: Any?, _ acc: Any?) -> Any? {
     if i >= n {
         return acc
     } else {
@@ -4120,7 +4129,7 @@ func xaAirOptLFdAppendVec(_ v: Any?, _ i: Any?, _ n: Any?, _ sm: Any?, _ acc: An
 }
 
 /// Appends list `ls` of instructions onto reverse accumulator `acc` (optionally substituting with `sm`).
-func xaAirOptLFdAppendList(_ ls: Any?, _ sm: Any?, _ acc: Any?) -> Any? {
+private func xaAirOptLFdAppendList(_ ls: Any?, _ sm: Any?, _ acc: Any?) -> Any? {
     if ls == nil {
         return acc
     } else {
@@ -4141,7 +4150,7 @@ func xaAirOptLFdSubstOps(_ args: Any?, _ sm: Any?, _ acc: Any?) -> Any? {
 }
 
 /// True when two branch condition vars `c1` and `c2` are provably identical (`eq` or same pure `l.eq`/`l.ne` key).
-func xaAirOptLFdSameCondP(_ c1: Any?, _ c2: Any?, _ eqM: Any?) -> Any? {
+private func xaAirOptLFdSameCondP(_ c1: Any?, _ c2: Any?, _ eqM: Any?) -> Any? {
     return (c1 == c2 ||
         ({
             let k1 = eqM[c1]
@@ -4158,13 +4167,13 @@ func xaAirOptLFdPlainBlkP(_ blk: Any?) -> Any? {
 /// Rejects a join parameter whose value cannot be carried across the second diamond's arms once fused:
 /// a `ptr` param would be re-read after an intervening safepoint (Rule P1) and any non-droppable fact
 /// (`unique`, `young`, arena/immutable ownership) stops holding once the incoming value outlives the join.
-func xaAirOptLFdParamFusableP(_ p: Any?) -> Any? {
+private func xaAirOptLFdParamFusableP(_ p: Any?) -> Any? {
     return (!((xaAirVTypeIsP(xaAirVParamType(p), "ptr")) != nil) &&
         !(xaAirOptLScProtectedFactP(xaAirVParamFacts(p)) != nil))
 }
 
 /// Gates a join's whole parameter list for fusion, symmetric with `xa-air-opt-l-sc-params-loop`'s rejections.
-func xaAirOptLFdParamsFusableP(_ ps: Any?) -> Any? {
+private func xaAirOptLFdParamsFusableP(_ ps: Any?) -> Any? {
     if ps == nil {
         return true
     } else if xaAirOptLFdParamFusableP(ps.0) != nil {
@@ -4176,7 +4185,7 @@ func xaAirOptLFdParamsFusableP(_ ps: Any?) -> Any? {
 
 /// True when an instruction ends the lifetime of a value a fused arm would carry past it: `h.arena.exit`
 /// kills every val of the closing arena region and a consuming reuse op invalidates its unique operand.
-func xaAirOptLFdKillsCarriedP(_ ins: Any?) -> Any? {
+private func xaAirOptLFdKillsCarriedP(_ ins: Any?) -> Any? {
     let op0 = xaAirInstOp(ins)
     let opstr = (stringp(op0) ? op0 : String(op0))
     return (opstr == "h.arena.exit" ||
@@ -4185,7 +4194,7 @@ func xaAirOptLFdKillsCarriedP(_ ins: Any?) -> Any? {
 }
 
 /// Scans `insts[i..n)` for any instruction that would kill a join-parameter value carried into the fused terminator.
-func xaAirOptLFdKillsCarriedInstsP(_ insts: Any?, _ i: Any?, _ n: Any?) -> Any? {
+private func xaAirOptLFdKillsCarriedInstsP(_ insts: Any?, _ i: Any?, _ n: Any?) -> Any? {
     if i >= n {
         return nil
     } else if xaAirOptLFdKillsCarriedP(insts[Int(i)]) != nil {
@@ -4196,14 +4205,14 @@ func xaAirOptLFdKillsCarriedInstsP(_ insts: Any?, _ i: Any?, _ n: Any?) -> Any? 
 }
 
 /// True when either second-diamond arm kills a value that the join parameters would carry to the new terminator.
-func xaAirOptLFdArmsKillP(_ h2i: Any?, _ c2i: Any?) -> Any? {
+private func xaAirOptLFdArmsKillP(_ h2i: Any?, _ c2i: Any?) -> Any? {
     return ((xaAirOptLFdKillsCarriedInstsP(h2i, 0, Int64(h2i.count))) != nil ||
         (xaAirOptLFdKillsCarriedInstsP(c2i, 0, Int64(c2i.count))) != nil)
 }
 
 /// Attempts to fuse consecutive same-condition diamonds starting at header `p` (`c1`, `h1`, `c1b` -> `j1` -> ...).
 /// Returns `(list blks-m dead-m fused-p)`.
-func xaAirOptLFdFuseFrom(_ p: Any?, _ c1: Any?, _ h1: Any?, _ c1b: Any?, _ blocks: Any?, _ blkidx: Any?, _ ic: Any?, _ um: Any?, _ eqM: Any?, _ blksM: Any?, _ deadM: Any?, _ fused: Any?) -> Any? {
+private func xaAirOptLFdFuseFrom(_ p: Any?, _ c1: Any?, _ h1: Any?, _ c1b: Any?, _ blocks: Any?, _ blkidx: Any?, _ ic: Any?, _ um: Any?, _ eqM: Any?, _ blksM: Any?, _ deadM: Any?, _ fused: Any?) -> Any? {
     let bh1 = xaAirOptLScBlkAt(h1, blocks, blksM)
     let bc1 = xaAirOptLScBlkAt(c1b, blocks, blksM)
     let j1a = xaAirOptLFdJump(bh1, blkidx)
@@ -4374,7 +4383,7 @@ func xaAirOptLFdFuseFrom(_ p: Any?, _ c1: Any?, _ h1: Any?, _ c1b: Any?, _ block
 }
 
 /// Drives consecutive same-condition diamond fusion across all blocks `b..nb`.
-func xaAirOptLFdLoop(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ blkidx: Any?, _ ic: Any?, _ um: Any?, _ eqM: Any?, _ blksM: Any?, _ deadM: Any?, _ chg: Any?) -> Any? {
+private func xaAirOptLFdLoop(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ blkidx: Any?, _ ic: Any?, _ um: Any?, _ eqM: Any?, _ blksM: Any?, _ deadM: Any?, _ chg: Any?) -> Any? {
     if b >= nb {
         return (blksM, chg)
     } else if (deadM.index(forKey: b) != nil) {
@@ -4500,7 +4509,7 @@ func xaAirOptLKgfVarImm(_ args: Any?) -> Any? {
 }
 
 /// Base SSA name of a raw tag-5 header read `(l.load (type i64) x (i -5))`, or nil for any other load.
-func xaAirOptLKgfHdrBase(_ args: Any?) -> Any? {
+private func xaAirOptLKgfHdrBase(_ args: Any?) -> Any? {
     if (pairp(args) &&
         pairp(args.1) &&
         pairp(args.1.1) &&
@@ -4520,7 +4529,7 @@ func xaAirOptLKgfHdrBase(_ args: Any?) -> Any? {
 /// lower to) fails a guard comparing the masked low tag (`mask` 7) or header subtag (`mask` 248) with `want`. A family
 /// kind admits each of its members: "vec" and "struct" cover subtags 104, 120 and 152 (raw structs pass `vec` checks
 /// and keep their raw subtag through `vec-set`), so a raw-struct predicate on a `vec` value never folds.
-func xaAirOptLKgfContraP(_ spec: Any?, _ mask: Any?, _ want: Any?) -> Any? {
+private func xaAirOptLKgfContraP(_ spec: Any?, _ mask: Any?, _ want: Any?) -> Any? {
     if !pairp(spec) {
         return nil
     } else if mask == 7 {
@@ -4541,7 +4550,7 @@ func xaAirOptLKgfContraP(_ spec: Any?, _ mask: Any?, _ want: Any?) -> Any? {
 /// Static value of branch condition `cname` when it is an H-to-L fast-path guard that the tested value's `kind`
 /// fact (the verifier's h.refine chain lookup) contradicts: `(l.eq (l.and (l.val.bits x) 7) tag)` or
 /// `(l.eq (l.and (l.load i64 x -5) 248) subtag)` gives 'false (`l.ne` gives 'true); nil otherwise.
-func xaAirOptLKgfCond(_ cname: Any?, _ valtbl: Any?, _ blocks: Any?) -> Any? {
+private func xaAirOptLKgfCond(_ cname: Any?, _ valtbl: Any?, _ blocks: Any?) -> Any? {
     let ci = xaAirOptLKgfDef(cname, valtbl, blocks)
     let cop = xaAirOptLKgfOp(ci)
     let isEq = cop == "l.eq"
@@ -4586,7 +4595,7 @@ func xaAirOptLKgfCond(_ cname: Any?, _ valtbl: Any?, _ blocks: Any?) -> Any? {
 }
 
 /// Collects `(block-index . folded-term)` for every `br` on a kind-contradicted guard (nil when none folds).
-func xaAirOptLKgfScan(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ valtbl: Any?, _ acc: Any?) -> Any? {
+private func xaAirOptLKgfScan(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ valtbl: Any?, _ acc: Any?) -> Any? {
     if b >= nb {
         return acc
     } else {
@@ -4605,7 +4614,7 @@ func xaAirOptLKgfScan(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ valtbl: Any?, _ a
 }
 
 /// Copies the block vector, replacing the terminator of each block listed in `fm` (a block-index -> term map).
-func xaAirOptLKgfRebuild(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ fm: Any?, _ acc: Any?) -> Any? {
+private func xaAirOptLKgfRebuild(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ fm: Any?, _ acc: Any?) -> Any? {
     if b >= nb {
         return xaAirListToVec(reverse(acc))
     } else {
@@ -4641,7 +4650,7 @@ func xaAirOptLKgfRebuild(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ fm: Any?, _ ac
 /// (xa-air-opt-l-cfg-dce) at once, so a guard block left with only its dead test empties into a pass-through the main
 /// pipeline threads away; a surviving empty block would reach the backend as an orphan label after its branch
 /// threading, which the ACR post-RA CFG check must treat as a possible landing-pad root.
-func xaAirOptLKindGuardFold(_ fn: Any?) -> Any? {
+private func xaAirOptLKindGuardFold(_ fn: Any?) -> Any? {
     let blocks = xaAirFnBlocks(fn)
     let nb = Int64(blocks.count)
     if nb <= 1 {
@@ -4944,7 +4953,7 @@ func xaAirOptLFoldLoadxInst(_ dsts: Any?, _ args: Any?, _ facts: Any?, _ isrc: A
 }
 
 /// Folds `(l.storex (type T) base (i k) (i sc) [(i d)] val)` to `(l.store (type T) base (i k*sc+d) val)`.
-func xaAirOptLFoldStorexInst(_ args: Any?, _ facts: Any?, _ isrc: Any?, _ attrs: Any?, _ ci64M: Any?) -> Any? {
+private func xaAirOptLFoldStorexInst(_ args: Any?, _ facts: Any?, _ isrc: Any?, _ attrs: Any?, _ ci64M: Any?) -> Any? {
     let n = xaListLen(args)
     if (n < 5 || n > 6 || !(xaAirVOpTag(nth(0, args)) == "imm-type")) {
         return nil

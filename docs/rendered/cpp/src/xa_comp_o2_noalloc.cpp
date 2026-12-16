@@ -498,6 +498,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 [[nodiscard]] AlVal xa_o2_pre_loop(auto stk, auto funs, auto globs, auto cspec, auto intop);
 
 /// Scans all module functions to detect whether any raw unboxed struct is constructed.
+// local
 [[nodiscard]] AlVal xa_o2_has_raw_struct_defuns(auto names, auto funs) {
   if (al_is_null(names)) {
     return nullptr;
@@ -528,6 +529,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Unary builtins guaranteed never to allocate heap memory or trigger GC.
+// local
 [[nodiscard]] AlVal xa_o2_noalloc_builtin1_p(auto hn) {
   return xa_set_has(
     hn,
@@ -537,6 +539,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Binary builtins guaranteed never to allocate heap memory (limiting `vec-ref` to slot 0 tag reads where
 /// boxing cannot occur).
+// local
 [[nodiscard]] AlVal xa_o2_noalloc_builtin2_p(auto hn, auto args, [[maybe_unused]] auto hasraw) {
   if (al_equal(hn, "vec-ref")) {
     return al_equal(al_nth(int64_t{1}, args), int64_t{0});
@@ -576,6 +579,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Dispatches non-allocating builtin checks by arity (1-arg, 2-arg, and 3-arg byte/u8-vec find).
+// local
 [[nodiscard]] AlVal xa_o2_noalloc_builtin_p(auto hn, auto args, auto hasraw) {
   const auto argc = xa_list_len(args);
   if (al_equal(argc, int64_t{1})) {
@@ -601,6 +605,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Validates and pushes all `cond` test and body expressions onto the `-O2` non-allocating checker stack.
+// local
 [[nodiscard]] AlVal xa_o2_noalloc_push_cond(auto cls, auto shad, auto stk) {
   if (al_is_null(cls)) {
     return al_cons(true, stk);
@@ -615,6 +620,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Validates and pushes all `case` clause bodies onto the `-O2` non-allocating checker stack.
+// local
 [[nodiscard]] AlVal xa_o2_noalloc_push_case(auto cls, auto shad, auto stk) {
   if (al_is_null(cls)) {
     return al_cons(true, stk);
@@ -629,6 +635,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Sequentially pushes `let*` RHSs and extends `shad` for `-O2` non-allocating body analysis.
+// local
 [[nodiscard]] AlVal xa_o2_noalloc_letstar_step(auto bnds, auto lbody, auto shad, auto rem) {
   if (al_is_null(bnds)) {
     return al_cons(true, xa_push_exprs_with(shad, rem, lbody));
@@ -651,6 +658,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Explicit-stack verifier checking that every call in a function body is a non-allocating builtin or in `curset`.
+// local
 [[nodiscard]] AlVal xa_o2_noalloc_body_loop(auto stk, auto funs, auto curset, auto hasraw) {
   if (al_is_null(stk)) {
     return true;
@@ -787,6 +795,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Checks whether a function body performs zero heap allocations under the current candidate `noalloc` set.
+// local
 [[nodiscard]] AlVal xa_o2_noalloc_body_ok_p(auto params, auto body, auto funs, auto curset, auto hasraw) {
   const auto shad0 = xa_sym_set_add_list(params, nullptr);
   return xa_o2_noalloc_body_loop(xa_push_exprs_with(shad0, nullptr, body), funs, curset, hasraw);
@@ -814,6 +823,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Optimistically seeds unmutated, uncaptured functions whose bodies use only non-allocating builtins and
 /// direct user calls, reusing precomputed `mres-tbl` entries when available.
+// local
 [[nodiscard]] AlVal xa_o2_noalloc_seed_with(auto names, auto funs, auto hasraw, auto mres_tbl, auto cands, auto candlist) {
   if (al_is_null(names)) {
     return al_cons(cands, candlist);
@@ -850,6 +860,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Prunes any candidate function that calls a callee no longer in the `noalloc` set, tracking whether the set shrank.
+// local
 [[nodiscard]] AlVal xa_o2_noalloc_fixpt_step(auto todo, auto funs, auto curset, auto hasraw, auto nextset, auto nextlist, auto changed) {
   if (al_is_null(todo)) {
     if (al_truthy(changed)) {
@@ -883,6 +894,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Greatest-fixpoint loop converging on the exact set of inter-procedurally non-allocating functions.
+// local
 [[nodiscard]] AlVal xa_o2_noalloc_fixpt(auto candlist, auto funs, auto curset, auto hasraw) {
   if (al_is_null(candlist)) {
     return nullptr;
@@ -892,6 +904,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Top-level `-O2` non-allocating function analysis (`noalloc`) reusing precomputed `mres-tbl` entries.
+// local
 [[nodiscard]] AlVal xa_o2_compute_noalloc_with(auto mod, auto hasraw, auto mres_tbl) {
   const auto sr = xa_o2_noalloc_seed_with(
     xa_cmod_xcmfunord(mod),
@@ -906,6 +919,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Seeds pure, unmutated, uncaptured functions whose return types match their bodies into the totality worklist,
 /// reusing precomputed `mres-tbl` entries when available.
+// local
 [[nodiscard]] AlVal xa_o2_total_seed_cands_with(auto names, auto funs, auto fncaps, auto globs, auto tfn, auto ftypes, auto stypes, auto mres_tbl, auto acc) {
   if (al_is_null(names)) {
     return al_reverse(acc);
@@ -1019,6 +1033,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Test whether one totality candidate is trap-free (and strict-fixnum if returning `i64`) under `tset`.
+// local
 [[nodiscard]] AlVal xa_o2_total_cand_ok_p(auto it, auto tset, auto funs, auto ftypes, auto stypes, auto globs) {
   const auto fn = al_nth(int64_t{0}, it);
   const auto body = al_nth(int64_t{1}, it);
@@ -1051,6 +1066,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Single-pass monotonic upper-bound pre-filter: excludes self-calls (via `tstate` `curfn`) and drops every
 /// permanently-trapping or self-recursive candidate in one walk instead of up to 8 fixpoint rounds.
+// local
 [[nodiscard]] AlVal xa_o2_total_prefilter(auto cands, auto candset, auto funs, auto ftypes, auto stypes, auto globs, auto acc) {
   if (al_is_null(cands)) {
     return al_reverse(acc);
@@ -1074,6 +1090,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Promotes candidate functions whose bodies are provably trap-free (and strict-fixnum if returning `i64`)
 /// into `totaltbl`.
+// local
 [[nodiscard]] AlVal xa_o2_total_round_step(auto todo, auto curset, auto funs, auto ftypes, auto stypes, auto globs, auto nextset, auto remcands, auto changed) {
   if (al_is_null(todo)) {
     return al_list(changed, nextset, al_reverse(remcands));
@@ -1109,6 +1126,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Least-fixpoint loop (up to 8 rounds) growing the set of inter-procedurally total, trap-free pure functions.
+// local
 [[nodiscard]] AlVal xa_o2_total_rounds(auto todo, auto curset, auto round, auto funs, auto ftypes, auto stypes, auto globs) {
   if (al_is_null(todo) || (round >= int64_t{8})) {
     return curset;
@@ -1142,6 +1160,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Top-level `-O2` totality analysis (`totaltbl`) using two-pass self-excluding monotonic upper-bound pre-filtering
 /// before least-fixpoint rounds.
+// local
 [[nodiscard]] AlVal xa_o2_compute_totaltbl_with(auto mod, auto mres_tbl) {
   const auto names = xa_cmod_xcmfunord(mod);
   const auto funs = xa_cmod_xcmfuns(mod);
@@ -1181,6 +1200,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// True iff no declared parameter type in `ptypes` carries a runtime guard: absent or `0` is `any`, and `bool`
 /// accepts every value, so the compiled entry checks nothing.
+// local
 [[nodiscard]] AlVal xa_o2_ptypes_guard_free_p(auto ptypes) {
   if (al_is_null(ptypes)) {
     return true;
@@ -1196,6 +1216,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 /// Restricts `totaltbl` to callees whose declared parameters carry no runtime guard. A `--no-typecheck` rewriter
 /// runs without a type table, so it cannot match call arguments against parameter guards that every compiled
 /// build still emits; a call to a guarded total function stays (its guard may trap) instead of being dropped.
+// local
 [[nodiscard]] AlVal xa_o2_total_guard_free(auto names, auto totaltbl, auto ftypes, auto acc) {
   if (al_is_null(names)) {
     return acc;
@@ -1219,6 +1240,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Recognizes indexed container types (`str`, `vec`, typed numeric vecs, `slice`) tracked by `-O2`
 /// bounds-check elimination.
+// local
 [[nodiscard]] AlVal xa_o2_bce_ctr_typ_p(auto tp) {
   return (al_equal(tp, "str") ||
     al_equal(tp, "vec") ||
@@ -1231,6 +1253,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Maps each length builtin to the container type whose length it returns (`"any"` for polymorphic `len`).
+// local
 [[nodiscard]] AlVal xa_o2_bce_len_op_typ(auto hn) {
   if (al_equal(hn, "len")) {
     return "any";
@@ -1256,11 +1279,13 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Identifies length builtins (`*-len`, `string-length`, `map-len`) whose result is guaranteed `>= 0`.
+// local
 [[nodiscard]] AlVal xa_o2_bce_ge0_len_op_p(auto hn) {
   return ((!al_is_null(xa_o2_bce_len_op_typ(hn))) || al_equal(hn, "map-len"));
 }
 
 /// Verifies a builtin name is shadowed by neither local binders nor user function definitions during BCE.
+// local
 [[nodiscard]] AlVal xa_o2_bce_unshad_bi_p(auto hn, auto shad, auto funs) {
   return (al_is_null(xa_sb_has_p(hn, shad)) && al_is_null(xa_sb_has_p(hn, funs)));
 }
@@ -1271,6 +1296,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Removes a key from a BCE fact map if present and collapses an empty result back to `nil` to keep empty tables canonical.
+// local
 [[nodiscard]] AlVal xa_o2_bce_del_key(auto m, auto nm) {
   if (al_is_null(m)) {
     return nullptr;
@@ -1287,42 +1313,50 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Extracts the shadowed-names AVL set from slot 0 of a BCE refinement environment (`benv`).
+// local
 [[nodiscard]] AlVal xa_o2_bce_env_shad(auto benv) {
   return al_nth(int64_t{0}, benv);
 }
 
 /// Extracts the local gradual type environment from slot 1 of a BCE environment (`benv`).
+// local
 [[nodiscard]] AlVal xa_o2_bce_env_tenv(auto benv) {
   return al_nth(int64_t{1}, benv);
 }
 
 /// Extracts the proven non-negative (`>= 0`) variable set from slot 2 of a BCE environment (`benv`).
+// local
 [[nodiscard]] AlVal xa_o2_bce_env_ge0(auto benv) {
   return al_nth(int64_t{2}, benv);
 }
 
 /// Extracts the `var <= (len ctr)` relation map from slot 3 of a BCE environment (`benv`).
+// local
 [[nodiscard]] AlVal xa_o2_bce_env_lelen(auto benv) {
   return al_nth(int64_t{3}, benv);
 }
 
 /// Extracts the strict upper-bound (`var < bnd`) map from slot 4 of a BCE environment (`benv`).
+// local
 [[nodiscard]] AlVal xa_o2_bce_env_ltbnd(auto benv) {
   return al_nth(int64_t{4}, benv);
 }
 
 /// Extracts the proven constant upper-bound (`var <= k`) map from slot 5 of a BCE environment (`benv`).
+// local
 [[nodiscard]] AlVal xa_o2_bce_env_maxk(auto benv) {
   return al_nth(int64_t{5}, benv);
 }
 
 /// Constructs a 6-slot BCE path-refinement environment `(shad tenv ge0 lelen ltbnd maxk)`.
+// local
 [[nodiscard]] AlVal xa_o2_bce_env_mk(auto shad, auto tenv, auto ge0, auto lelen, auto ltbnd, auto maxk) {
   return al_list(shad, tenv, ge0, lelen, ltbnd, maxk);
 }
 
 /// Maps container type predicates (`stringp`, `vecp`, `*-vecp`, `slicep`) to the container type they refine
 /// on true paths.
+// local
 [[nodiscard]] AlVal xa_o2_bce_pred_typ(auto hn) {
   if (al_equal(hn, "stringp")) {
     return "str";
@@ -1348,12 +1382,14 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Records a strict upper-bound relation `nm < bnd` (`('var . v)` or `('len . ctr)`) in `ltbnd`.
+// local
 [[nodiscard]] AlVal xa_o2_bce_add_ltbnd(auto nm, auto bnd, auto ltbnd) {
   const auto cur = xa_sb_get_val(nm, ltbnd);
   return xa_avl_put(nm, al_cons(bnd, cur), ltbnd);
 }
 
 /// Records that integer variable `nm <= (len vk)` in `lelen`, deduplicating container names.
+// local
 [[nodiscard]] AlVal xa_o2_bce_add_lelen(auto nm, auto vk, auto lelen) {
   const auto cur = xa_sb_get_val(nm, lelen);
   if (al_truthy(xa_str_in_list_p(vk, cur))) {
@@ -1364,6 +1400,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Tightens a variable's proven constant upper bound `nm <= k` in `maxk` when `k` is within safe fixnum limits.
+// local
 [[nodiscard]] AlVal xa_o2_bce_add_maxk(auto nm, auto k, auto maxk) {
   if (al_is_null(al_is_int(k)) || (k < int64_t{-1048576}) || (k > int64_t{1000000000})) {
     return maxk;
@@ -1378,6 +1415,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Normalizes comparison ops (`<`, `<=`, `>`, `>=`, `=`, and `fx*` variants) under branch truth polarity `wt`.
+// local
 [[nodiscard]] AlVal xa_o2_bce_cmp_op(auto hn, auto wt) {
   if (al_equal(hn, "fx<") || al_equal(hn, "<")) {
     if (al_truthy(wt)) {
@@ -1411,6 +1449,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Tests whether a comparison builtin is a fixnum-only `fx*` comparison (which also refines operands to `i64`).
+// local
 [[nodiscard]] AlVal xa_o2_bce_fx_cmp_op_p(auto hn) {
   return (al_equal(hn, "fx<") ||
     al_equal(hn, "fx<=") ||
@@ -1420,6 +1459,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Checks whether a variable is already proven to be a fixnum (via `tenv=1` or membership in `ge0`).
+// local
 [[nodiscard]] AlVal xa_o2_bce_known_fix_p(auto nm, auto benv) {
   return al_or(
     al_equal(xa_typ_env_get(nm, xa_o2_bce_env_tenv(benv)), int64_t{1}),
@@ -1430,6 +1470,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Recognizes an unshadowed `(<len-op> ctr)` call on an unmutated variable and returns `(ctr-type . var-name)`.
+// local
 [[nodiscard]] AlVal xa_o2_bce_len_call_var(auto expr, auto shad, auto funs, auto mset) {
   if (al_is_pair(expr) &&
     al_is_sym(al_head(expr)) &&
@@ -1455,6 +1496,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Path-refines `benv` from an `e1 < e2` or `e1 <= e2` fact (deriving `ge0`, `maxk`, `lelen`, and `ltbnd`
 /// including `len - k`).
+// local
 [[nodiscard]] AlVal xa_o2_bce_narrow_cmp_lt(auto cop, auto isfx, auto e1, auto e2, auto benv, auto funs, auto mset) {
   const auto shad = xa_o2_bce_env_shad(benv);
   const auto tenv = xa_o2_bce_env_tenv(benv);
@@ -1556,6 +1598,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Path-refines `benv` from an `e1 = e2` equality against a non-negative constant or container `(len ctr)`.
+// local
 [[nodiscard]] AlVal xa_o2_bce_narrow_cmp_eq(auto isfx, auto e1, auto e2, auto benv, auto funs, auto mset) {
   const auto shad = xa_o2_bce_env_shad(benv);
   const auto tenv = xa_o2_bce_env_tenv(benv);
@@ -1642,6 +1685,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Explicit-stack path-refiner propagating `and`/`or`/`not`, container predicates, and integer comparisons into `benv`.
+// local
 [[nodiscard]] AlVal xa_o2_bce_narrow_loop(auto wl, auto benv, auto funs, auto mset) {
   if (al_is_null(wl)) {
     return benv;
@@ -1748,11 +1792,13 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Refines `benv` along the true (`wt=t`) or false (`wt=nil`) branch of a condition expression `tst`.
+// local
 [[nodiscard]] AlVal xa_o2_bce_narrow(auto tst, auto wt, auto benv, auto funs, auto mset) {
   return xa_o2_bce_narrow_loop(al_list(al_cons(tst, wt)), benv, funs, mset);
 }
 
 /// Checks whether a variable has an upper bound (`lelen`, `maxk`, or `ltbnd`) preventing `i + k` fixnum overflow.
+// local
 [[nodiscard]] AlVal xa_o2_bce_var_bounded_p(auto nm, auto benv) {
   if (al_truthy(xa_o2_bce_avl_true(nm, xa_o2_bce_env_lelen(benv))) ||
     al_truthy(xa_o2_bce_avl_true(nm, xa_o2_bce_env_maxk(benv)))) {
@@ -1768,6 +1814,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Checks whether any `ltbnd` target of a variable is a container length or itself upper-bounded in `lelen`/`maxk`.
+// local
 [[nodiscard]] AlVal xa_o2_bce_ltbnd_bounded_p(auto bnds, auto benv) {
   if (al_is_null(bnds)) {
     return nullptr;
@@ -1789,6 +1836,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Checks whether an operand is bounded above (safe fixnum constant, bounded variable, or length call) so `+
 /// k` cannot overflow.
+// local
 [[nodiscard]] AlVal xa_o2_bce_expr_bounded_p(auto expr, auto benv, auto funs, [[maybe_unused]] auto mset) {
   if (al_is_int(expr)) {
     return al_and(xa_fixnum_fits(expr), [&]() -> AlVal { return (expr <= int64_t{1000000000000LL}); });
@@ -1811,6 +1859,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Proves `(+ a k) >= 0` without fixnum overflow when `a` is non-negative/bounded and `0 <= k <= 1024`.
+// local
 [[nodiscard]] AlVal xa_o2_bce_add_ge0_pair_p(auto a, auto k, auto benv, auto funs, auto mset) {
   if (al_is_null(al_is_int(k)) || (k < int64_t{0}) || al_is_null(xa_fixnum_fits(k))) {
     return nullptr;
@@ -1846,6 +1895,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Proves an argument expression is statically `>= 0` (non-negative constant, `ge0` var, length call, or
 /// bounded `a + k`).
+// local
 [[nodiscard]] AlVal xa_o2_bce_arg_ge0_p(auto expr, auto benv, auto funs, auto mset) {
   if (al_is_int(expr)) {
     return al_and((expr >= int64_t{0}), [&]() -> AlVal { return xa_fixnum_fits(expr); });
@@ -1875,6 +1925,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Collects `(ctr-type . ctr-var)` pairs proving `expr <= (len ctr)` (handling `(len v)`, `lelen` vars, and `x - c`).
+// local
 [[nodiscard]] AlVal xa_o2_bce_expr_lelen_pairs(auto expr, auto benv, auto funs, auto mset) {
   const auto lc = xa_o2_bce_len_call_var(expr, xa_o2_bce_env_shad(benv), funs, mset);
   if (!al_is_null(lc)) {
@@ -1920,6 +1971,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Wraps bare container variable names as `("any" . var)` pairs for uniform `lelen` matching.
+// local
 [[nodiscard]] AlVal xa_o2_bce_wrap_any_vars(auto vs, auto acc) {
   if (al_is_null(vs)) {
     return acc;
@@ -1930,6 +1982,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Verifies an argument's `lelen` proof matches container argument `vnm` and confirms `vnm` has a valid
 /// indexed container type.
+// local
 [[nodiscard]] AlVal xa_o2_bce_lelen_match_vk_p(auto pairs, auto vnm, auto pt_k, auto tenv) {
   if (al_is_null(pairs)) {
     return nullptr;
@@ -1953,6 +2006,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Builds an AVL set of shadowed variable names to purge stale relational BCE facts.
+// local
 [[nodiscard]] AlVal xa_o2_bce_names_to_set(auto names, auto acc) {
   if (al_is_null(names) || al_is_null(al_is_pair(names))) {
     return acc;
@@ -1972,6 +2026,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Removes shadowed container variable names from one variable's `lelen` target list.
+// local
 [[nodiscard]] AlVal xa_o2_bce_filter_lelen_vals(auto vs, auto badset, auto acc) {
   if (al_is_null(vs)) {
     return al_reverse(acc);
@@ -1986,6 +2041,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Removes bounds referencing shadowed variables from one variable's `ltbnd` target list.
+// local
 [[nodiscard]] AlVal xa_o2_bce_filter_ltbnd_vals(auto bs, auto badset, auto acc) {
   if (al_is_null(bs)) {
     return al_reverse(acc);
@@ -2000,6 +2056,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Prunes invalidated variables from each key's `ltbnd` or `lelen` fact list in a BCE map, dropping keys whose entries empty out.
+// local
 [[nodiscard]] AlVal xa_o2_bce_purge_keys(auto ks, auto tr, auto islt, auto badset, auto acc) {
   if (al_is_null(ks)) {
     return acc;
@@ -2025,6 +2082,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Purges all relational `lelen`/`ltbnd` facts targeting any variable in `names` when those names are rebound.
+// local
 [[nodiscard]] AlVal xa_o2_bce_purge_targets_benv(auto names, auto benv) {
   const auto olel = xa_o2_bce_env_lelen(benv);
   const auto oltb = xa_o2_bce_env_ltbnd(benv);
@@ -2054,6 +2112,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Clears all direct `tenv`/`ge0`/`lelen`/`ltbnd`/`maxk` facts for newly bound/shadowed variable names in `benv`.
+// local
 [[nodiscard]] AlVal xa_o2_bce_clear_names_benv(auto names, auto benv) {
   if (al_is_null(names) || al_is_null(al_is_pair(names))) {
     return benv;
@@ -2086,12 +2145,14 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Soundly updates `benv` on lexical rebinding by clearing direct facts and purging relational bounds on shadowed names.
+// local
 [[nodiscard]] AlVal xa_o2_bce_shadow_names_benv(auto names, [[maybe_unused]] auto mset, auto benv) {
   return xa_o2_bce_purge_targets_benv(names, xa_o2_bce_clear_names_benv(names, benv));
 }
 
 /// Propagates gradual type, `ge0`, `lelen`, `ltbnd`, and `maxk` facts from an unmutated `let`/`let*` RHS
 /// into `cur-benv`.
+// local
 [[nodiscard]] AlVal xa_o2_bce_bind_one_fact(auto vn, auto rhs, auto outer_benv, auto cur_benv, auto tstate, auto funs, auto mset) {
   if (!(al_is_null(xa_sb_has_p(vn, mset)))) {
     return cur_benv;
@@ -2132,6 +2193,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Inserts every container variable from a list of `lelen` pairs into `vn`'s `lelen` entry.
+// local
 [[nodiscard]] AlVal xa_o2_bce_add_lelen_list(auto vn, auto ps, auto lelen) {
   if (al_is_null(ps)) {
     return lelen;
@@ -2156,6 +2218,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Propagates BCE facts across all non-duplicate parallel `let` bindings.
+// local
 [[nodiscard]] AlVal xa_o2_bce_bind_let_facts(auto bnds, auto allb, auto outer_benv, auto cur_benv, auto tstate, auto funs, auto mset) {
   if (al_is_null(bnds)) {
     return cur_benv;
@@ -2187,6 +2250,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Checks that a self-recursive call passes both bound parameter `j` and container parameter `k` unchanged
 /// and unshadowed.
+// local
 [[nodiscard]] AlVal xa_o2_bce_self_pair_ok_p(auto args, auto pnames, auto j, auto k, auto pshad) {
   const auto pnj = al_nth(j, pnames);
   const auto pnk = al_nth(k, pnames);
@@ -2201,6 +2265,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Retains only `(j . k)` `lelen` candidate pairs that a self-recursive call preserves unchanged.
+// local
 [[nodiscard]] AlVal xa_o2_bce_self_filter_lelen(auto pairs, auto args, auto pnames, auto pshad, auto acc) {
   if (al_is_null(pairs)) {
     return al_reverse(acc);
@@ -2215,6 +2280,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Filters `(j . k)` `lelen` candidate pairs against an external call site's proven `arg_j <= (len arg_k)` facts.
+// local
 [[nodiscard]] AlVal xa_o2_bce_filter_ext_lelen(auto pairs, auto args, auto ptypes, auto benv, auto funs, auto mset, auto acc) {
   if (al_is_null(pairs)) {
     return al_reverse(acc);
@@ -2268,6 +2334,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Verifies an incremented loop index `i + k` is guarded by `i < (len ctr)` or `i < bound_j` for a proven `lelen` pair.
+// local
 [[nodiscard]] AlVal xa_o2_bce_self_lelen_ub_p(auto ltb, auto pshad, auto ge0, auto lepairs, auto pnames) {
   if (al_is_null(ltb)) {
     return nullptr;
@@ -2294,6 +2361,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Checks whether parameter name `pj` is the upper-bound variable of any active `(j . k)` `lelen` pair.
+// local
 [[nodiscard]] AlVal xa_o2_bce_has_pj_in_pairs_p(auto pj, auto pnames, auto lepairs) {
   if (al_is_null(lepairs)) {
     return nullptr;
@@ -2309,6 +2377,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Proves a self-recursive step `(fx+ i k)` (`1 <= k <= 1024`) stays `>= 0` without overflow because `i` is
 /// `ge0` and upper-bounded (by a parameter's length, a bounded parameter, or a constant `maxk`).
+// local
 [[nodiscard]] AlVal xa_o2_bce_self_step_ge0_p(auto arg, auto pn, auto pshad, auto benv, auto lepairs, auto funs, auto pnames) {
   if (al_is_null(al_is_pair(arg)) || al_is_null(al_is_sym(al_head(arg)))) {
     return nullptr;
@@ -2361,6 +2430,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 /// Intersects `ge0` parameter flags on a self-recursive call, allowing unchanged pass-through, `>= 0` const,
 /// or guarded `i + k` steps. `ps` walks the parameter names in step with `flags` and `args`; `pnames` stays the
 /// whole list, which the step bound check searches.
+// local
 [[nodiscard]] AlVal xa_o2_bce_merge_self_ge0(auto flags, auto args, auto ps, auto pnames, auto pshad, auto benv, auto lepairs, auto funs, auto acc) {
   if (al_is_null(flags)) {
     return al_reverse(acc);
@@ -2413,6 +2483,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Intersects `ge0` parameter flags on an external call site using `xa-o2-bce-arg-ge0-p`.
+// local
 [[nodiscard]] AlVal xa_o2_bce_merge_ext_ge0(auto flags, auto args, auto benv, auto funs, auto mset, auto acc) {
   if (al_is_null(flags)) {
     return al_reverse(acc);
@@ -2443,6 +2514,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Marks a function as escaped (first-class value or arity mismatch) in the BCE table, clearing all its
 /// range invariants.
+// local
 [[nodiscard]] AlVal xa_o2_bce_mark_esc(auto nm, auto tbl) {
   const auto ent = xa_sb_get_val(nm, tbl);
   if (al_is_null(ent)) {
@@ -2459,6 +2531,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Return true if every flag in a BCE `ge0` flag list is already `0`.
+// local
 [[nodiscard]] AlVal xa_o2_bce_flags_all_zero_p(auto fs) {
   if (al_is_null(fs)) {
     return true;
@@ -2470,6 +2543,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Records a direct call site against the BCE table in `lelen`, `ge0`, or `both` mode for fixpoint convergence.
+// local
 [[nodiscard]] AlVal xa_o2_bce_record_call(auto hn, auto args, auto curfn, auto mode, auto benv, auto pshad, auto mset, auto funs, auto finfo, auto tstate, auto tbl) {
   const auto ent = xa_sb_get_val(hn, tbl);
   if (al_is_null(ent)) {
@@ -2531,6 +2605,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Pushes `and`/`or` operands onto the BCE stack, refining `benv` across short-circuiting left-to-right conditions.
+// local
 [[nodiscard]] AlVal xa_o2_bce_push_andor(auto args, auto isand, auto benv, auto pshad, auto funs, auto mset, auto stk) {
   if (al_is_null(args)) {
     return stk;
@@ -2553,6 +2628,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Pushes `cond` clauses onto the BCE stack, refining each body with its test true and later clauses with
 /// earlier tests false.
+// local
 [[nodiscard]] AlVal xa_o2_bce_push_cond(auto cls, auto benv, auto pshad, auto funs, auto globs, auto mset, auto stk) {
   if (al_is_null(cls)) {
     return stk;
@@ -2592,6 +2668,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Sequentially pushes `let*` RHSs, shadowing and propagating BCE facts into each subsequent binding and body.
+// local
 [[nodiscard]] AlVal xa_o2_bce_push_letstar(auto bnds, auto lbody, auto benv, auto pshad, auto tstate, auto funs, auto mset, auto stk) {
   if (al_is_null(bnds)) {
     return xa_pure_push_items(lbody, benv, pshad, stk);
@@ -2624,6 +2701,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Pushes only compound expressions and symbols present in `tbl` onto the BCE call-site scanner stack.
+// local
 [[nodiscard]] AlVal xa_o2_bce_push_list_tbl(auto xs, auto benv, auto pshad, auto tbl, auto stk) {
   if (al_is_null(xs)) {
     return stk;
@@ -2641,6 +2719,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Explicit-stack BCE call-site scanner tracking flow-sensitive `>= 0` and `< (len c)` facts across `if`, `cond`,
 /// `and`/`or`, `let`/`let*`, and `while`.
+// local
 [[nodiscard]] AlVal xa_o2_bce_scan_loop(auto stk, auto curfn, auto mode, auto tstate, auto funs, auto globs, auto mset, auto finfo, auto tbl) {
   if (al_is_null(stk)) {
     return tbl;
@@ -2969,6 +3048,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Generates all candidate `(bound-param-idx . ctr-param-idx)` `lelen` pairs for unmutated parameters of a
 /// `def-` function.
+// local
 [[nodiscard]] AlVal xa_o2_bce_seed_lelen(auto pnames, auto ptypes, auto idx, auto allnames, auto alltypes, auto mset, auto seen, auto acc) {
   if (al_is_null(pnames)) {
     return al_reverse(acc);
@@ -2996,6 +3076,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Pairs candidate bound parameter `j` with every distinct unmutated container-compatible parameter `k`.
+// local
 [[nodiscard]] AlVal xa_o2_bce_seed_lelen_k(auto j, auto pnj, auto klist, auto ktypes, auto k, auto mset, auto acc) {
   if (al_is_null(klist)) {
     return acc;
@@ -3037,6 +3118,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Initializes per-parameter `ge0` candidate flags (`1` for unique unmutated `any`/`i64` params, `0` otherwise).
+// local
 [[nodiscard]] AlVal xa_o2_bce_seed_ge0(auto pnames, auto ptypes, auto mset, auto seen, auto acc) {
   if (al_is_null(pnames)) {
     return al_reverse(acc);
@@ -3060,6 +3142,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// True for a parameter type that may hold a vector (untyped, an indexed container, or a length-indexed vector).
+// local
 [[nodiscard]] AlVal xa_o2_bce_vec_typ_p(auto pt) {
   return al_or(
     al_equal(pt, int64_t{0}),
@@ -3075,6 +3158,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Candidate `eql` pairs over the unique, unmutated vector-typed parameters (none past 8 parameters).
+// local
 [[nodiscard]] AlVal xa_o2_bce_seed_eql(auto pnames, auto ptypes, auto mset) {
   if (xa_list_len(pnames) > int64_t{8}) {
     return nullptr;
@@ -3084,6 +3168,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Pairs parameter `j` (and each later one) with every later vector-typed parameter.
+// local
 [[nodiscard]] AlVal xa_o2_bce_seed_eql_j(auto ps, auto pts, auto j, auto allnames, auto alltypes, auto mset, auto acc) {
   if (al_is_null(ps)) {
     return al_reverse(acc);
@@ -3120,6 +3205,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Adds the pairs `(j . k)` for every eligible parameter `k` of `ps`.
+// local
 [[nodiscard]] AlVal xa_o2_bce_seed_eql_k(auto ps, auto pts, auto j, auto k, auto allnames, auto mset, auto acc) {
   if (al_is_null(ps)) {
     return acc;
@@ -3148,6 +3234,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// A parameter may carry a length relation: a vector-typed name occurring once and never mutated.
+// local
 [[nodiscard]] AlVal xa_o2_bce_rel_param_ok_p(auto pn, auto pt, auto allnames, auto mset) {
   return al_and(
     (!(al_equal(pn, "nil"))),
@@ -3173,6 +3260,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Occurrences of name `nm` in a parameter name list.
+// local
 [[nodiscard]] AlVal xa_o2_bce_name_count(auto nm, auto names, auto n) {
   if (al_is_null(names)) {
     return n;
@@ -3184,6 +3272,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Candidate `lenk` entries `(j . nil)` over the eligible vector-typed parameters.
+// local
 [[nodiscard]] AlVal xa_o2_bce_seed_lenk(auto ps, auto pts, auto j, auto allnames, auto mset, auto acc) {
   if (al_is_null(ps)) {
     return al_reverse(acc);
@@ -3211,6 +3300,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// `(pnames . ptypes)` of the calling definition `curfn` (nil at top level or without a type table).
+// local
 [[nodiscard]] AlVal xa_o2_bce_caller_info(auto curfn, auto tstate, auto funs) {
   const auto frec = al_if(al_equal(curfn, ""), [&]() { return nullptr; }, [&]() { return xa_sb_get_val(curfn, funs); });
   const auto fth = al_if(al_is_null(frec), [&]() { return nullptr; }, [&]() { return xa_sb_get_val(curfn, al_nth(int64_t{1}, tstate)); });
@@ -3223,6 +3313,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Declared type of the caller parameter that argument `arg` names, when the name is a unique caller parameter that
 /// no inner binder (`pshad`) or assignment (`mset`) rebinds; else nil.
+// local
 [[nodiscard]] AlVal xa_o2_bce_arg_ptype(auto arg, auto pshad, auto mset, auto cinfo) {
   if (al_is_null(cinfo) || al_is_null(al_is_sym(arg))) {
     return nullptr;
@@ -3239,6 +3330,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Type paired with name `nm` in parallel name/type lists.
+// local
 [[nodiscard]] AlVal xa_o2_bce_ptype_of(auto nm, auto pnames, auto ptypes) {
   if (al_is_null(pnames) || (!al_is_pair(ptypes))) {
     return nullptr;
@@ -3250,6 +3342,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// True when two call arguments are the same unmutated variable.
+// local
 [[nodiscard]] AlVal xa_o2_bce_same_var_p(auto a1, auto a2, auto mset) {
   return (al_is_sym(a1) &&
     al_is_sym(a2) &&
@@ -3260,6 +3353,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// True when an outside call's arguments `a1`, `a2` are provably equally long (see the section comment).
+// local
 [[nodiscard]] AlVal xa_o2_bce_ext_eql_p(auto a1, auto a2, auto pshad, auto mset, auto cinfo) {
   return al_or(
     xa_o2_bce_same_var_p(a1, a2, mset),
@@ -3290,6 +3384,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// True when a self call passes parameter `j` through unchanged (its own unrebound name).
+// local
 [[nodiscard]] AlVal xa_o2_bce_self_pass_p(auto args, auto pnames, auto j, auto pshad) {
   const auto a = al_nth(j, args);
   const auto pn = al_nth(j, pnames);
@@ -3297,6 +3392,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// `eql` pairs one call keeps.
+// local
 [[nodiscard]] AlVal xa_o2_bce_eql_filter(auto prs, auto args, auto pnames, auto self, auto pshad, auto mset, auto cinfo, auto acc) {
   if (al_is_null(prs)) {
     return al_reverse(acc);
@@ -3335,6 +3431,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// `lenk` entries one call keeps: a self call must pass the parameter through, and an outside call must pass a caller
 /// parameter of literal length `L`, which fixes an unset `K` and must equal a set one.
+// local
 [[nodiscard]] AlVal xa_o2_bce_lenk_filter(auto ens, auto args, auto pnames, auto self, auto pshad, auto mset, auto cinfo, auto acc) {
   if (al_is_null(ens)) {
     return al_reverse(acc);
@@ -3401,6 +3498,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Maps finalized `eql` index pairs to parameter-name pairs.
+// local
 [[nodiscard]] AlVal xa_o2_bce_collect_eql(auto pnames, auto prs, auto acc) {
   if (al_is_null(prs)) {
     return al_reverse(acc);
@@ -3414,6 +3512,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Maps finalized `lenk` entries with a fixed length to `(param-name . K)`.
+// local
 [[nodiscard]] AlVal xa_o2_bce_collect_lenk(auto pnames, auto ens, auto acc) {
   if (al_is_null(ens)) {
     return al_reverse(acc);
@@ -3430,6 +3529,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Seeds untraced, non-exported `defun-local` functions with initial `lelen` and `ge0` candidate invariants for BCE,
 /// skipping functions with no candidate facts and reusing precomputed `mres-tbl` entries when available.
+// local
 [[nodiscard]] AlVal xa_o2_bce_init_cands_with(auto names, auto mod, auto hasexps, auto expset, auto tfn, auto funs, auto ftypes, auto mres_tbl, auto finfo, auto tbl) {
   if (al_is_null(names)) {
     return al_cons(finfo, tbl);
@@ -3526,6 +3626,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Populates a function's entry `benv` `lelen` map from its currently proven `(j . k)` parameter pairs.
+// local
 [[nodiscard]] AlVal xa_o2_bce_seed_fn_lelen(auto pairs, auto pnames, auto lelen) {
   if (al_is_null(pairs)) {
     return lelen;
@@ -3540,6 +3641,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Populates a function's entry `benv` `ge0` set from its currently proven `ge0` parameter flags.
+// local
 [[nodiscard]] AlVal xa_o2_bce_seed_fn_ge0(auto pnames, auto flags, auto ge0) {
   if (al_is_null(pnames) || al_is_null(flags)) {
     return ge0;
@@ -3556,6 +3658,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Constructs a function's entry BCE environment (`benv`) combining parameter types with current
 /// inter-procedural `ge0`/`lelen` proofs.
+// local
 [[nodiscard]] AlVal xa_o2_bce_fn_benv0(auto fn, auto funs, auto ftypes, auto tbl, auto finfo) {
   const auto fi = xa_sb_get_val(fn, finfo);
   if (!al_is_null(fi)) {
@@ -3582,6 +3685,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Runs one BCE call-site/escape scan sweep across function bodies mentioning any BCE candidate, reusing `mres-tbl`.
+// local
 [[nodiscard]] AlVal xa_o2_bce_scan_defuns_with(auto names, auto mode, auto funs, auto globs, auto ftypes, auto stypes, auto finfo, auto mres_tbl, auto tbl) {
   if (al_is_null(names)) {
     return tbl;
@@ -3642,6 +3746,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Executes one full BCE analysis sweep across all module functions and top-level forms with optional `mres-tbl`.
+// local
 [[nodiscard]] AlVal xa_o2_bce_run_pass_with(auto names, auto tops, auto mode, auto funs, auto globs, auto ftypes, auto stypes, auto finfo, auto mres_tbl, auto tbl) {
   const auto t1 = xa_o2_bce_scan_defuns_with(
     names,
@@ -3676,6 +3781,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Diffs two BCE summary tables over the function list and returns names whose entry-env facts (`esc`, `lelen`, `ge0`)
 /// actually changed (ignoring the `called` bit, which does not affect `xa-o2-bce-fn-benv0`).
+// local
 [[nodiscard]] AlVal xa_o2_bce_changed_names(auto names, auto t1, auto t2, auto acc) {
   if (al_is_null(names)) {
     return al_reverse(acc);
@@ -3699,6 +3805,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Iterates BCE inter-procedural analysis over only the dirty function subset (up to 64 rounds), reusing `mres-tbl`.
+// local
 [[nodiscard]] AlVal xa_o2_bce_fixpt_dirty_with(auto allnames, auto dirty, auto mode, auto round, auto funs, auto globs, auto ftypes, auto stypes, auto finfo, auto mres_tbl, auto tbl) {
   if (round >= int64_t{64}) {
     return nullptr;
@@ -3736,6 +3843,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Iterates `xa-o2-bce-run-pass-with` up to 64 rounds until inter-procedural `ge0`/`lelen` invariants stabilize.
+// local
 [[nodiscard]] AlVal xa_o2_bce_fixpt_with(auto names, auto tops, auto mode, auto round, auto funs, auto globs, auto ftypes, auto stypes, auto finfo, auto mres_tbl, auto tbl) {
   if (round >= int64_t{64}) {
     return nullptr;
@@ -3774,6 +3882,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Extracts parameter names whose finalized BCE `ge0` flag remained `1`.
+// local
 [[nodiscard]] AlVal xa_o2_bce_collect_ge0(auto pnames, auto flags, auto acc) {
   if (al_is_null(pnames) || al_is_null(flags)) {
     return al_reverse(acc);
@@ -3787,6 +3896,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Maps finalized `(bound-idx . ctr-idx)` BCE `lelen` pairs into `(bound-name . ctr-name)` pairs.
+// local
 [[nodiscard]] AlVal xa_o2_bce_collect_lelen(auto pnames, auto pairs, auto acc) {
   if (al_is_null(pairs)) {
     return al_reverse(acc);
@@ -3801,6 +3911,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Builds the final `bcetbl` mapping called, non-escaped local functions to `(ge0-params lelen-pairs eql-pairs lenk-pairs)`.
+// local
 [[nodiscard]] AlVal xa_o2_bce_finalize(auto names, auto tbl, auto finfo, auto out) {
   if (al_is_null(names)) {
     return out;
@@ -3832,6 +3943,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Top-level `-O2` inter-procedural BCE analysis reusing precomputed `expset` and `mres-tbl`.
+// local
 [[nodiscard]] AlVal xa_o2_compute_bcetbl_with(auto mod, auto hasexps, auto expset, auto mres_tbl) {
   const auto names = xa_cmod_xcmfunord(mod);
   const auto funs = xa_cmod_xcmfuns(mod);
@@ -3880,6 +3992,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Single-pass bitmask-filtered FBIP candidate seeder populating `cons`, `vec`, `map`, and `rev` candidate tables
 /// simultaneously while reusing `fseed` and cached `mres-tbl`.
+// local
 [[nodiscard]] AlVal xa_o2_fbip_seed_all(auto names, auto mod, auto funs, auto hasexps, auto expset, auto fseed, auto do_c, auto do_r, auto mres_tbl, auto c0, auto v0, auto m0, auto r0) {
   if (al_is_null(names)) {
     return al_list(c0, v0, m0, r0);
@@ -4073,6 +4186,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Build union lookup table of all seeded FBIP candidates (`ccand`, `vcand`, `mcand`, `rcand`) for single-pass caller filtering.
+// local
 [[nodiscard]] AlVal xa_o2_fbip_union_cands(auto names, auto ccand, auto vcand, auto mcand, auto rcand, auto acc) {
   if (al_is_null(names)) {
     return acc;
@@ -4097,6 +4211,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Pre-filter module functions once to those whose body mentions any FBIP candidate, avoiding up to 4 full-module AST scans.
+// local
 [[nodiscard]] AlVal xa_o2_fbip_filter_callers(auto names, auto funs, auto union_tbl, auto acc) {
   if (al_is_null(names)) {
     return al_reverse(acc);
@@ -4114,6 +4229,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// FBIP linearity tables `(ctbl vtbl mtbl rtbl)` from unified single-pass seeding and caller pre-filtering, reusing the
 /// precomputed `fseed`/`mres-tbl`.
+// local
 [[nodiscard]] AlVal xa_o2_lintbl_fbip(auto mod, auto names, auto funs, auto tops, auto hasexps, auto expset, auto fseed, auto mres_tbl) {
   const auto do_c = al_is_null(xa_o2_lin_ops_shadowed_p(funs));
   const auto do_r = al_is_null(xa_o2_rlin_ops_shadowed_p(funs));
@@ -4190,6 +4306,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// `pmap-vec` worker running one independent `-O2` lintbl analysis: the FBIP tables, `noalloc`, `totaltbl`, the
 /// bounds-check table, or a no-op filler (`nil`) that keeps the wave at the pool's 4-task minimum.
+// local
 [[nodiscard]] AlVal xa_o2_lintbl_task(auto task) {
   const auto tag = al_head(task);
   const auto a = al_tail(task);
@@ -4228,6 +4345,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 /// using unified single-pass FBIP seeding and caller pre-filtering, precomputed `fseed`/`hasraw`/`mres-tbl`, and reusing
 /// `noalloc`/`totaltbl` when AST rewriting made no changes. The analyses are mutually independent, so non-sandbox
 /// modules with >=32 defs run them as one 4-task `pmap-vec` wave (in sequential order, so traps keep their precedence).
+// local
 [[nodiscard]] AlVal xa_o2_compute_lintbl_mres(auto mod, auto reuse, auto noalloc0, auto totaltbl0, auto fseed, auto hasraw, auto mres_tbl) {
   const auto names = xa_cmod_xcmfunord(mod);
   const auto funs = xa_cmod_xcmfuns(mod);
@@ -4286,6 +4404,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Push all elements of a vector onto the depth-check worklist at depth `d`.
+// local
 [[nodiscard]] AlVal xa_ast_depth_push_vec(auto v, auto i, auto d, auto stk) {
   if (i < int64_t{0}) {
     return stk;
@@ -4301,6 +4420,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Walk a list spine iteratively at depth `d` (matching `rt_msg_encode`/`rt_w2p_enc_val` spine encoding),
 /// pushing nested pair/vector elements at depth `d + 1` onto `stk`.
+// local
 [[nodiscard]] AlVal xa_ast_depth_scan_list(auto xs, auto d, auto lim, auto stk) {
   if (al_is_pair(xs)) {
     const auto hd = al_head(xs);
@@ -4330,6 +4450,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Explicit-stack traversal checking whether an S-expression / vector tree exceeds `lim` IPC nesting depth.
+// local
 [[nodiscard]] AlVal xa_ast_depth_loop(auto stk, auto lim) {
   if (al_is_null(stk)) {
     return nullptr;
@@ -4372,6 +4493,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Explicit-stack structural equality step for arbitrarily deep ASTs, avoiding runtime `equal`'s 512-level cap.
+// local
 [[nodiscard]] AlVal xa_ast_equal_step(auto a, auto b, auto stk) {
   if (al_eq(a, b)) {
     if (al_is_f64(a)) {
@@ -4449,6 +4571,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Decide whether a function's 1-expression body may be inlined by `xa-o2-try-inline-ctor-acc` or `xa-typ-fn-returns-raw-i64-p`
 /// so `stub-funs` retains it verbatim for parallel `-O2` workers while stripping all other function bodies.
+// local
 [[nodiscard]] AlVal xa_o2_rw_keep_frec_p(auto frec) {
   const auto body = al_nth(int64_t{3}, frec);
   if (al_is_null(body) || (!al_is_null(al_tail(body)))) {
@@ -4483,6 +4606,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Build a compact stub function table for parallel `-O2` rewrite workers (keeping inlineable ctor/acc/pred bodies,
 /// stripping all other AST bodies to `(list 0)` so IPC never ships the full module AST to every worker).
+// local
 [[nodiscard]] AlVal xa_o2_rw_build_stubs(auto names, auto funs, auto acc) {
   if (al_is_null(names)) {
     return acc;
@@ -4510,6 +4634,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Precompute single-return status (`1` vs `2`) for every `noalloc0` function so parallel CSE never needs callee AST bodies.
+// local
 [[nodiscard]] AlVal xa_o2_precompute_noalloc_retcnts(auto names, auto noalloc0, auto funs, auto globs, auto retcnts) {
   if (al_is_null(names)) {
     return retcnts;
@@ -4531,6 +4656,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Partition functions into depth-safe `(fn frec mres)` items (<=200) for parallel `-O2` rewriting and `deep` names for sequential fallback.
+// local
 [[nodiscard]] AlVal xa_o2_rw_collect_items(auto names, auto funs, auto mres_tbl, auto safe, auto deep) {
   if (al_is_null(names)) {
     return al_cons(al_reverse(safe), al_reverse(deep));
@@ -4556,6 +4682,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Worker running `-O2` AST rewrites over one chunk of `(fn frec mres)` items using compact `stub-funs` and computing
 /// updated `mres` in parallel; returns `(fn nfrec nmres)` or `(deep . fn)` for >200-deep rewritten bodies.
+// local
 [[nodiscard]] AlVal xa_o2_rw_chunk_loop(auto items, auto stubs, auto globs, auto fseed, auto tfn, auto typtbl, auto totaltbl0, auto noalloc0, auto fncaps, auto hasraw, auto retcnts, auto utbl, auto acc) {
   if (al_is_null(items)) {
     return al_reverse(acc);
@@ -4633,6 +4760,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// `pmap-vec` worker entry rewriting one slice of functions under `-O2`.
+// local
 [[nodiscard]] AlVal xa_o2_rw_chunk_worker(auto task) {
   return xa_o2_rw_chunk_loop(
     al_nth(int64_t{0}, task),
@@ -4669,6 +4797,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Build a vector of parallel worker tasks from split `(fn frec mres)` chunks and compact `stub-funs`.
+// local
 [[nodiscard]] AlVal xa_o2_mk_rw_tasks_loop(auto chunks, auto stubs, auto globs, auto fseed, auto tfn, auto typtbl, auto totaltbl0, auto noalloc0, auto fncaps, auto hasraw, auto retcnts, auto utbl, auto acc) {
   if (al_is_null(chunks)) {
     return xa_air_list_to_vec(al_reverse(acc));
@@ -4705,6 +4834,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Apply one worker's `(fn nfrec nmres)` updates onto `funs` and `mres`, collecting `(deep . fn)` names for sequential fallback.
+// local
 [[nodiscard]] AlVal xa_o2_apply_rw_updates_mres(auto upds, auto funs, auto mres, auto chg, auto deep) {
   if (al_is_null(upds)) {
     return al_list(funs, chg, deep, mres);
@@ -4729,6 +4859,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Merge all parallel `-O2` worker update lists into `funs` and `mres` in deterministic chunk order.
+// local
 [[nodiscard]] AlVal xa_o2_merge_rw_vec_mres(auto res_vec, auto idx, auto n, auto funs, auto mres, auto chg, auto deep) {
   if (idx >= n) {
     return al_list(funs, chg, al_reverse(deep), mres);
@@ -4750,6 +4881,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 /// for non-sandbox modules with >=160 defs), reusing and updating `mres-tbl` and returning `(list funs chg mres1)`.
 /// The two paths are not interchangeable: the sequential loop lets later functions see earlier rewritten bodies (e.g.
 /// generated constructors/accessors), while workers see the original stubs, so moving this threshold changes `-O2` code.
+// local
 [[nodiscard]] AlVal xa_o2_rw_defuns_par_mres(auto names, auto funs, auto globs, auto fseed, auto tfn, auto typtbl, auto totaltbl0, auto noalloc0, auto fncaps, auto hasraw, auto retcnts, auto mres_tbl, auto sb, auto utbl) {
   const auto n = xa_list_len(names);
   if (al_is_null(sb) && (n >= int64_t{160})) {
@@ -5041,6 +5173,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// True when a declared raw parameter type is a `&` borrow (Wave-T18): a symbol named exactly one of the borrow
 /// container types, or a list headed by one. Whole names only, so `&rest`, `&open` and other markers never match.
+// local
 [[nodiscard]] AlVal xa_o2_borrow_rawt_p(auto rawt) {
   const auto h = al_if(al_is_pair(rawt), [&]() { return al_head(rawt); }, [&]() { return rawt; });
   return al_and(
@@ -5068,6 +5201,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Element `i` of a list, or nil past its end (or for a non-list).
+// local
 [[nodiscard]] AlVal xa_o2_nth_or_nil(auto xs, auto i) {
   if (al_is_null(al_is_pair(xs))) {
     return nullptr;
@@ -5079,6 +5213,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Index of the parameter named `pname` in `params` from `i`, or -1.
+// local
 [[nodiscard]] AlVal xa_o2_param_index(auto params, auto pname, auto i) {
   if (al_is_null(al_is_pair(params))) {
     return int64_t{-1};
@@ -5091,6 +5226,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// True when parameter `pname` of module function `fname` is a `&` borrow: its uniqueness slot is `(bor . base)`, or
 /// its raw type (kept under `" ?gfn:<name>"` in generic modules) is a borrow type (xa-o2-borrow-rawt-p).
+// local
 [[nodiscard]] AlVal xa_o2_param_borrow_p(auto fname, auto pname, auto mod) {
   const auto frec = xa_sb_get_val(fname, xa_cmod_xcmfuns(mod));
   const auto idx = al_if(al_is_pair(frec), [&]() { return xa_o2_param_index(al_nth(int64_t{2}, frec), pname, int64_t{0}); }, [&]() { return int64_t{-1}; });
@@ -5119,6 +5255,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// `mset` extended with every `&` borrow parameter of `fname` (xa-o2-param-borrow-p), so the HAMT map and `reverse`
 /// linear-ownership seeds (xa-o2-mlin-init-flags, xa-o2-rlin-init-flags) never take a borrowed parameter as a candidate.
+// local
 [[nodiscard]] AlVal xa_o2_borrow_mset(auto fname, auto params, auto mod, auto mset) {
   if (al_is_null(al_is_pair(params))) {
     return mset;
@@ -5135,6 +5272,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Enforces static `--caps` permission for a builtin during `-O2` precheck to match `-O1` codegen rejections.
+// local
 [[nodiscard]] AlVal xa_o2_pre_cap_guard(auto hname, auto cspec) {
   if (al_is_null(cspec)) {
     return true;
@@ -5149,6 +5287,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// `xa-o2-pre-cap-guard` for a direct builtin call, using its call-site capability (`xa-op-call-required-cap`).
+// local
 [[nodiscard]] AlVal xa_o2_pre_call_cap_guard(auto hname, auto args, auto cspec) {
   if (al_is_null(cspec)) {
     return true;
@@ -5163,6 +5302,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Validates `let`/`let*` binding lists are proper lists of 2-element `(sym expr)` pairs during `-O2` precheck.
+// local
 [[nodiscard]] AlVal xa_o2_pre_let_bnds_ok_p(auto bnds) {
   if (al_is_null(bnds)) {
     return true;
@@ -5183,6 +5323,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Queues `let*` RHSs and body with sequentially extended lexical scope for `-O2` precheck.
+// local
 [[nodiscard]] AlVal xa_o2_pre_push_letstar(auto bnds, auto body, auto lex, auto stk) {
   if (al_is_null(bnds)) {
     return xa_push_exprs_with(lex, stk, body);
@@ -5199,6 +5340,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Validates `cond` clauses and queues expressions up to the first unconditional catch-all (`t`/`else`/`otherwise`).
+// local
 [[nodiscard]] AlVal xa_o2_pre_push_cond(auto cls, auto lex, auto funs, auto globs, auto stk) {
   if (al_is_null(cls)) {
     return stk;
@@ -5229,6 +5371,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Validates `case` clauses and queues bodies up to the first default arm (`else`/`t`) during `-O2` precheck.
+// local
 [[nodiscard]] AlVal xa_o2_pre_push_case(auto cls, auto lex, auto stk) {
   if (al_is_null(cls)) {
     return stk;
@@ -5248,6 +5391,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Whitelist of compiler-synthesized internal range/paren/subtag helpers accepted by `-O2` precheck at fixed arities.
+// local
 [[nodiscard]] AlVal xa_o2_pre_special_call_p(auto hn, auto argc) {
   return ((al_equal(hn, "xa-std-lparen") && al_equal(argc, int64_t{0})) ||
     (al_equal(hn, "xa-std-rparen") && al_equal(argc, int64_t{0})) ||

@@ -19,7 +19,8 @@ fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truth
 fn al_vec_ref<T: Clone>(v: impl AsRef<[T]>, i: i64) -> T { let s = v.as_ref(); let k = if i < 0 { (s.len() as i64) + i } else { i }; s[k as usize].clone() }
 
 /// Returns the recorded gradual type of a local binding, or nil when it is unknown.
-pub fn xa_tr_env_ty(nm: Val, env: Val) -> Val {
+// local
+fn xa_tr_env_ty(nm: Val, env: Val) -> Val {
     let hit = xa_avl_get(nm, env);
     if hit.is_none() {
         None
@@ -36,7 +37,8 @@ pub fn xa_tr_env_has_p(nm: Val, env: Val) -> Val {
 
 /// Rejects a local binder taking a reserved `__xat_` name: locals shadow globals in head position, so such a
 /// binder would capture the impl helper or specialization calls Pass B writes inside its scope.
-pub fn xa_tr_chk_local(nm: Val) -> Val {
+// local
+fn xa_tr_chk_local(nm: Val) -> Val {
     if al_truthy(&(xa_tr_reserved_name_p(nm))) {
         panic!("{}", concat("Trait error: forbidden internal compiler name ", concat(nm, ": the __xat_ prefix is reserved for trait lowering")));
     } else {
@@ -45,7 +47,8 @@ pub fn xa_tr_chk_local(nm: Val) -> Val {
 }
 
 /// Binds every parameter of a definition or lambda to its declared type for call-site inference.
-pub fn xa_tr_params_env(ps: Val, env: Val) -> Val {
+// local
+fn xa_tr_params_env(ps: Val, env: Val) -> Val {
     if pairp(ps).is_none() {
         env
     } else {
@@ -77,7 +80,8 @@ pub fn xa_tr_pat_env(stk: Val, env: Val) -> Val {
 
 /// Type arguments a scrutinee type supplies to its own declared type parameters: `(Box i64)` at owner `box`
 /// yields `(i64)`, a bare `Box` or an unrelated type yields nil, leaving every parameter unbound.
-pub fn xa_tr_ty_args(ty: Val, owner: Val) -> Val {
+// local
+fn xa_tr_ty_args(ty: Val, owner: Val) -> Val {
     if (pairp(ty) &&
         al_truthy(&(xa_asm_proper_list_p(ty))) &&
         symbolp(head(ty)) &&
@@ -98,12 +102,14 @@ pub fn xa_tr_bind_ty_args(tps: Val, tys: Val, acc: Val) -> Val {
 }
 
 /// Tests whether a call head reads a vector slot, the shape the ADT `match` expansion emits for a field.
-pub fn xa_tr_vecref_head_p(hn: Val) -> Val {
+// local
+fn xa_tr_vecref_head_p(hn: Val) -> Val {
     xa_str_in(hn, "vec-ref", "__xa_b_vec-ref")
 }
 
 /// Lowercase name of the variable a constant-index vector read targets, or nil for any other expression.
-pub fn xa_tr_vecref_var(e: Val) -> Val {
+// local
+fn xa_tr_vecref_var(e: Val) -> Val {
     if (pairp(e) &&
         symbolp(head(e)) &&
         al_truthy(&(xa_asm_proper_list_p(e))) &&
@@ -122,7 +128,8 @@ pub fn xa_tr_vecref_var(e: Val) -> Val {
 
 /// Scrutinee variable of the tag-extraction expression the ADT `match` expansion puts in `case` key position
 /// (`(if (and (vecp v) ...) (vec-ref v 0) -1)`), or nil for an ordinary `case`.
-pub fn xa_tr_case_tag_var(e: Val) -> Val {
+// local
+fn xa_tr_case_tag_var(e: Val) -> Val {
     if (pairp(e) &&
         symbolp(head(e)) &&
         (string_downcase(head(e).to_string()) == "if") &&
@@ -140,7 +147,8 @@ pub fn xa_tr_case_tag_var(e: Val) -> Val {
 }
 
 /// Extends a `case` arm's environment with the single ADT tag it selects, under a key no source name can take.
-pub fn xa_tr_case_arm_env(sv: Val, keys: Val, env: Val) -> Val {
+// local
+fn xa_tr_case_arm_env(sv: Val, keys: Val, env: Val) -> Val {
     if (al_truthy(&(sv)) &&
         pairp(keys) &&
         al_truthy(&(xa_asm_proper_list_p(keys))) &&
@@ -154,7 +162,8 @@ pub fn xa_tr_case_arm_env(sv: Val, keys: Val, env: Val) -> Val {
 }
 
 /// Lowercase name of a metadata entry's variant, which arrives as a string or a symbol.
-pub fn xa_tr_name_low(x: Val) -> Val {
+// local
+fn xa_tr_name_low(x: Val) -> Val {
     if x.is_none() {
         None
     } else if stringp(x) {
@@ -167,7 +176,8 @@ pub fn xa_tr_name_low(x: Val) -> Val {
 }
 
 /// Declared field types of one variant of an expanded `__xa_data_meta`, by variant name.
-pub fn xa_tr_rawvar_tys(vname: Val, rvs: Val) -> Val {
+// local
+fn xa_tr_rawvar_tys(vname: Val, rvs: Val) -> Val {
     if pairp(rvs).is_none() {
         None
     } else if (pairp(head(rvs)) && (xa_tr_name_low(head(head(rvs))) == vname)) {
@@ -187,7 +197,8 @@ pub fn xa_tr_meta_tps(xs: Val, acc: Val) -> Val {
 }
 
 /// Records `(owner tparams field-types)` under each variant's runtime tag.
-pub fn xa_tr_add_vtags(vm: Val, rvs: Val, owner: Val, tps: Val, ctx: Val) -> Val {
+// local
+fn xa_tr_add_vtags(vm: Val, rvs: Val, owner: Val, tps: Val, ctx: Val) -> Val {
     if pairp(vm).is_none() {
         ctx
     } else {
@@ -221,7 +232,8 @@ pub fn xa_tr_collect_dmeta(f: Val, ctx: Val) -> Val {
 }
 
 /// Field-type lists of every variant of an expanded `__xa_data_meta`, in declaration order.
-pub fn xa_tr_rawvar_list(rvs: Val, acc: Val) -> Val {
+// local
+fn xa_tr_rawvar_list(rvs: Val, acc: Val) -> Val {
     if pairp(rvs).is_none() {
         reverse(acc)
     } else {
@@ -230,7 +242,8 @@ pub fn xa_tr_rawvar_list(rvs: Val, acc: Val) -> Val {
 }
 
 /// Collects every expanded ADT's variant tags before Pass B rewrites the program.
-pub fn xa_tr_collect_dmetas(forms: Val, ctx: Val) -> Val {
+// local
+fn xa_tr_collect_dmetas(forms: Val, ctx: Val) -> Val {
     if forms.is_none() {
         ctx
     } else {
@@ -262,7 +275,8 @@ pub fn xa_tr_ty_head(ty: Val) -> Val {
 }
 
 /// Field type every variant declares at index `i`, or nil when one lacks that field or they disagree.
-pub fn xa_tr_common_field_ty(vs: Val, i: Val, cur: Val, first: Val) -> Val {
+// local
+fn xa_tr_common_field_ty(vs: Val, i: Val, cur: Val, first: Val) -> Val {
     if pairp(vs).is_none() {
         if al_truthy(&(first)) {
             None
@@ -282,7 +296,8 @@ pub fn xa_tr_common_field_ty(vs: Val, i: Val, cur: Val, first: Val) -> Val {
 }
 
 /// `(owner tparams field-type)` of the field at index `i` of the variant the arm's tag selected.
-pub fn xa_tr_vtag_field(vt: Val, i: Val) -> Val {
+// local
+fn xa_tr_vtag_field(vt: Val, i: Val) -> Val {
     let fty = xa_nth_safe(i, nth(2, vt));
     if fty.is_none() {
         None
@@ -292,7 +307,8 @@ pub fn xa_tr_vtag_field(vt: Val, i: Val) -> Val {
 }
 
 /// The same, resolved from the scrutinee's own ADT type when every variant agrees at index `i`.
-pub fn xa_tr_dv_field(owner: Val, i: Val, ctx: Val) -> Val {
+// local
+fn xa_tr_dv_field(owner: Val, i: Val, ctx: Val) -> Val {
     let h = (if owner.is_none() { None } else { xa_avl_get(concat("dv:", owner), ctx) });
     if h.is_none() {
         None
@@ -310,7 +326,8 @@ pub fn xa_tr_dv_field(owner: Val, i: Val, ctx: Val) -> Val {
 /// variant and the scrutinee's own type supplies its type arguments. nil whenever the shape, the variant or
 /// the instantiation is unknown, which leaves the binding untyped exactly as before. A typed field-read marker
 /// (`xa-mac-adt-fld-proj`) is seen through to the read it wraps.
-pub fn xa_tr_adt_field_ty(e0: Val, env: Val, ctx: Val) -> Val {
+// local
+fn xa_tr_adt_field_ty(e0: Val, env: Val, ctx: Val) -> Val {
     let e = if (pairp(e0) && (head(e0) == sym("__xa_uniq")) && al_truthy(&(xa_gtyp_mfld_spec(tail(e0))))) {
         nth(2, e0)
     } else {
@@ -339,7 +356,8 @@ pub fn xa_tr_adt_field_ty(e0: Val, env: Val, ctx: Val) -> Val {
 }
 
 /// Keeps the type parameters of `tpset` that `tyenv` leaves unbound.
-pub fn xa_tr_unbound_loop(ks: Val, tyenv: Val, acc: Val) -> Val {
+// local
+fn xa_tr_unbound_loop(ks: Val, tyenv: Val, acc: Val) -> Val {
     if ks.is_none() {
         acc
     } else if (xa_avl_get(head(ks), tyenv)).is_none() {
@@ -362,7 +380,8 @@ pub fn xa_tr_inst_ty(raw: Val, tyenv: Val, tpset: Val) -> Val {
 }
 
 /// Joins the result types of two branches: identical types survive, anything else widens to unknown.
-pub fn xa_tr_join_ty(a: Val, b: Val) -> Val {
+// local
+fn xa_tr_join_ty(a: Val, b: Val) -> Val {
     if a.is_none() {
         None
     } else if b.is_none() {
@@ -420,7 +439,8 @@ pub fn xa_tr_elem_ty(ty: Val) -> Val {
 
 /// Component types of a positionally typed container: the two sides of a `(pair A B)` or the slots of a
 /// `(tuple T0 T1 ...)`. nil for every other type expression, element containers included.
-pub fn xa_tr_slot_tys(ty: Val) -> Val {
+// local
+fn xa_tr_slot_tys(ty: Val) -> Val {
     if (pairp(ty) &&
         al_truthy(&(xa_asm_proper_list_p(ty))) &&
         symbolp(head(ty)) &&
@@ -434,7 +454,8 @@ pub fn xa_tr_slot_tys(ty: Val) -> Val {
 }
 
 /// The two component types of a `(pair A B)`, nil for anything else: the shape `car` and `cdr` take apart.
-pub fn xa_tr_pair_tys(ty: Val) -> Val {
+// local
+fn xa_tr_pair_tys(ty: Val) -> Val {
     if (pairp(ty) &&
         al_truthy(&(xa_asm_proper_list_p(ty))) &&
         symbolp(head(ty)) &&
@@ -449,7 +470,8 @@ pub fn xa_tr_pair_tys(ty: Val) -> Val {
 
 /// Literal index of a constant-index element read `(at v 0)`, or -1 when the second argument is not a
 /// non-negative fixnum literal; only a literal index can name a slot of a `pair` or `tuple`.
-pub fn xa_tr_lit_idx(args: Val) -> Val {
+// local
+fn xa_tr_lit_idx(args: Val) -> Val {
     let i = xa_nth_safe(1, args);
     if (numberp(i) && f64p(i).is_none() && (i >= 0)) {
         i
@@ -461,14 +483,16 @@ pub fn xa_tr_lit_idx(args: Val) -> Val {
 /// Call heads that read one element of a typed container: the slot readers `alien-verify` sees through, so a
 /// receiver inferred here matches the one the verifier infers for the same call. `pvec-ref` is the persistent
 /// vector's own reader, which `at` is statically rejected on.
-pub fn xa_tr_elem_read_head_p(hn: Val) -> Val {
+// local
+fn xa_tr_elem_read_head_p(hn: Val) -> Val {
     xa_str_in(hn, "vec-ref", "at", "vec-get-or", "pvec-ref", "pvec-get", "pvec-get-or", "list-head-or")
 }
 
 /// Type one element read yields: the element type of a `(list T)` / `(vec T)` / `(vec T N)` / `(pvec T)`, or the
 /// component a literal index selects inside a `(pair A B)` or `(tuple T0 ...)`. nil when the container type, or
 /// the index into a positional one, is unknown, which leaves the call untyped exactly as before.
-pub fn xa_tr_elem_read_ty(cty: Val, args: Val) -> Val {
+// local
+fn xa_tr_elem_read_ty(cty: Val, args: Val) -> Val {
     let e = xa_tr_elem_ty(cty);
     if (!e.is_none()) {
         e
@@ -484,7 +508,8 @@ pub fn xa_tr_elem_read_ty(cty: Val, args: Val) -> Val {
 }
 
 /// Type `car` reads: the element type of a container, or the left side of a `(pair A B)`.
-pub fn xa_tr_car_ty(cty: Val) -> Val {
+// local
+fn xa_tr_car_ty(cty: Val) -> Val {
     let e = xa_tr_elem_ty(cty);
     if (!e.is_none()) {
         e
@@ -500,7 +525,8 @@ pub fn xa_tr_car_ty(cty: Val) -> Val {
 
 /// Type `cdr` reads: a `(list T)` spine keeps its own type and a `(pair A B)` yields `B`. A vector or tuple tail
 /// has no type expression of its own, so it stays unknown.
-pub fn xa_tr_cdr_ty(cty: Val) -> Val {
+// local
+fn xa_tr_cdr_ty(cty: Val) -> Val {
     if al_truthy(&(xa_tr_list_ty_p(cty))) {
         cty
     } else {
@@ -514,7 +540,8 @@ pub fn xa_tr_cdr_ty(cty: Val) -> Val {
 }
 
 /// Tests whether a type expression is a `(list T)` spine that `cdr` preserves.
-pub fn xa_tr_list_ty_p(ty: Val) -> Val {
+// local
+fn xa_tr_list_ty_p(ty: Val) -> Val {
     (pairp(ty) && (symbolp(head(ty)) && (string_downcase(head(ty).to_string()) == "list")))
 }
 
@@ -597,7 +624,8 @@ pub fn xa_tr_builtin_ty(hn: Val, tys: Val) -> Val {
 }
 
 /// Resolves `ty` to a `(record ...)` / `(!record ...)` form, expanding top-level type aliases not shadowed by `tps`.
-pub fn xa_tr_rec_ty(ty: Val, tps: Val, ctx: Val) -> Val {
+// local
+fn xa_tr_rec_ty(ty: Val, tps: Val, ctx: Val) -> Val {
     if ty.is_none() {
         None
     } else if al_truthy(&(xa_rec_type_p(ty))) {
@@ -616,7 +644,8 @@ pub fn xa_tr_rec_ty(ty: Val, tps: Val, ctx: Val) -> Val {
 }
 
 /// Keyword name `":k"` pinned by a record lookup's literal key argument or its singleton type, else nil.
-pub fn xa_tr_rec_key(arg: Val, kt: Val) -> Val {
+// local
+fn xa_tr_rec_key(arg: Val, kt: Val) -> Val {
     if (pairp(arg) &&
         symbolp(head(arg)) &&
         (string_downcase(head(arg).to_string()) == "quote") &&
@@ -633,7 +662,8 @@ pub fn xa_tr_rec_key(arg: Val, kt: Val) -> Val {
 }
 
 /// Value type `V` of a typed `(map K V)` / `(!map K V)` / `(&map K V)` (expanding type aliases), or nil.
-pub fn xa_tr_map_val_ty(ty: Val, tps: Val, ctx: Val) -> Val {
+// local
+fn xa_tr_map_val_ty(ty: Val, tps: Val, ctx: Val) -> Val {
     let et = (if ty.is_none() { None } else { (if (pairp(ty) &&
         al_truthy(&(xa_asm_proper_list_p(ty))) &&
         symbolp(head(ty)) &&
@@ -655,7 +685,8 @@ pub fn xa_tr_map_val_ty(ty: Val, tps: Val, ctx: Val) -> Val {
 
 /// Value type inferred for `(get|map-get|get-or|map-get-or m k [d])` when `m` is a typed `(map K V)`:
 /// `(? V)` for `get`/`map-get` or a literal-`nil` default, `V` for `get-or`/`map-get-or` when the default agrees.
-pub fn xa_tr_map_read_ty(is_or: Val, tys: Val, args: Val, tps: Val, ctx: Val) -> Val {
+// local
+fn xa_tr_map_read_ty(is_or: Val, tys: Val, args: Val, tps: Val, ctx: Val) -> Val {
     let vt = (if pairp(tys) { xa_tr_map_val_ty(head(tys), tps, ctx) } else { None });
     if vt.is_none() {
         None
@@ -679,7 +710,8 @@ pub fn xa_tr_map_read_ty(is_or: Val, tys: Val, args: Val, tps: Val, ctx: Val) ->
 
 /// Field or value type inferred for `(get r k)` / `(map-get r k)` (`is-or` nil) or `(get-or r k d)` /
 /// `(map-get-or r k d)` (`is-or` t) on a record type (including aliases) or a typed `(map K V)`.
-pub fn xa_tr_rec_read_ty(is_or: Val, tys: Val, args: Val, tps: Val, ctx: Val) -> Val {
+// local
+fn xa_tr_rec_read_ty(is_or: Val, tys: Val, args: Val, tps: Val, ctx: Val) -> Val {
     let rty = (if pairp(tys) { xa_tr_rec_ty(head(tys), tps, ctx) } else { None });
     let k = (if rty.is_none() { None } else { xa_tr_rec_key(xa_nth_safe(1, args), xa_nth_safe(1, tys)) });
     let f = if k.is_none() {
@@ -778,7 +810,8 @@ pub fn xa_tr_unify(pat: Val, ty: Val, tpset: Val, tyenv: Val) -> Val {
 }
 
 /// Unifies label-aligned `(pattern . type)` field pairs of two record types (records are order-insensitive).
-pub fn xa_tr_unify_pairs(prs: Val, tpset: Val, tyenv: Val) -> Val {
+// local
+fn xa_tr_unify_pairs(prs: Val, tpset: Val, tyenv: Val) -> Val {
     if prs.is_none() {
         tyenv
     } else {
@@ -787,12 +820,14 @@ pub fn xa_tr_unify_pairs(prs: Val, tpset: Val, tyenv: Val) -> Val {
 }
 
 /// Indirection keeping `xa-tr-unify` free of non-tail direct self-recursion.
-pub fn xa_tr_unify1(pat: Val, ty: Val, tpset: Val, tyenv: Val) -> Val {
+// local
+fn xa_tr_unify1(pat: Val, ty: Val, tpset: Val, tyenv: Val) -> Val {
     xa_tr_unify(pat, ty, tpset, tyenv)
 }
 
 /// Unifies the tails of two type expressions position by position.
-pub fn xa_tr_unify_l(ps: Val, ts: Val, tpset: Val, tyenv: Val) -> Val {
+// local
+fn xa_tr_unify_l(ps: Val, ts: Val, tpset: Val, tyenv: Val) -> Val {
     if (pairp(ps) && pairp(ts)) {
         xa_tr_unify_l(tail(ps), tail(ts), tpset, xa_tr_unify1(head(ps), head(ts), tpset, tyenv))
     } else {
@@ -856,7 +891,8 @@ pub fn xa_tr_cp_comps(tys: Val, cps: Val, fname: Val, acc: Val) -> Val {
 }
 
 /// Binds the type parameters of a parameterized impl to the type arguments of one concrete target.
-pub fn xa_tr_zip_env(ns: Val, tys: Val, acc: Val) -> Val {
+// local
+fn xa_tr_zip_env(ns: Val, tys: Val, acc: Val) -> Val {
     if (ns.is_none() || pairp(tys).is_none()) {
         acc
     } else {
@@ -943,7 +979,8 @@ pub fn xa_tr_ty_disp_of(ty: Val, ctx: Val) -> Val {
 
 /// Enforces every trait constraint of one type parameter against the registered impls, resolving a structured
 /// type argument through the parameterized impl of its constructor.
-pub fn xa_tr_chk_one_impl(traits: Val, ty: Val, ctx: Val) -> Val {
+// local
+fn xa_tr_chk_one_impl(traits: Val, ty: Val, ctx: Val) -> Val {
     if traits.is_none() {
         true
     } else if al_truthy(&(xa_tr_has_impl_p(string_downcase(head(traits)), ty, ctx, 0))) {
@@ -973,7 +1010,8 @@ pub fn xa_tr_bind_cps(cps: Val, tys: Val, tyenv: Val) -> Val {
 }
 
 /// Keeps the unconstrained type parameters of a generic, which survive into the specialized header.
-pub fn xa_tr_free_tps(alltp: Val, cps: Val, acc: Val) -> Val {
+// local
+fn xa_tr_free_tps(alltp: Val, cps: Val, acc: Val) -> Val {
     if alltp.is_none() {
         reverse(acc)
     } else if al_truthy(&(xa_air_h2l_fp_pair_name_p(head(alltp), cps))) {
@@ -994,7 +1032,8 @@ pub fn xa_tr_eff_syms(xs: Val, acc: Val) -> Val {
 }
 
 /// Substitutes the concrete type arguments into the declared parameter list of a specialization.
-pub fn xa_tr_subst_params(ps: Val, tyenv: Val, acc: Val) -> Val {
+// local
+fn xa_tr_subst_params(ps: Val, tyenv: Val, acc: Val) -> Val {
     if pairp(ps).is_none() {
         reverse(acc)
     } else {
@@ -1012,7 +1051,8 @@ pub fn xa_tr_subst_params(ps: Val, tyenv: Val, acc: Val) -> Val {
 
 /// Builds the canonical owner key `<fn>|<t1>|<t2>...` (each part `xa-tr-klen`, so injective) of a monomorphized instance
 /// so two distinct concrete type-argument tuples whose z-encoded `<fn>__xat_...` symbols ever collide are detected.
-pub fn xa_tr_spec_owner_loop(names: Val, acc: Val) -> Val {
+// local
+fn xa_tr_spec_owner_loop(names: Val, acc: Val) -> Val {
     if names.is_none() {
         acc
     } else {
@@ -1050,7 +1090,8 @@ pub fn xa_tr_enqueue(fnlow: Val, spec: Val, names: Val, tyargs: Val, benv: Val, 
 }
 
 /// Concrete type-parameter substitution of the specialization being rewritten, or nil outside one.
-pub fn xa_tr_sub_of(tps: Val) -> Val {
+// local
+fn xa_tr_sub_of(tps: Val) -> Val {
     let h = xa_avl_get(" ?sub", tps);
     if h.is_none() {
         None
@@ -1065,7 +1106,8 @@ pub fn xa_tr_abs_p(tps: Val) -> Val {
 }
 
 /// Tests whether a template type variable carries a given trait among its declared bounds (abstract mode only).
-pub fn xa_tr_tv_bound_p(nm: Val, tlow: Val, tps: Val) -> Val {
+// local
+fn xa_tr_tv_bound_p(nm: Val, tlow: Val, tps: Val) -> Val {
     let h = xa_avl_get(nm, tps);
     if (!h.is_none()) {
         (if pairp(tail(h)) { xa_air_dual_str_mem_p(tlow, tail(h)) } else { None })
@@ -1075,7 +1117,8 @@ pub fn xa_tr_tv_bound_p(nm: Val, tlow: Val, tps: Val) -> Val {
 }
 
 /// Rewrites the declared type of one `(name T)` / `(name . T)` binder under a specialization's substitution.
-pub fn xa_tr_subst_binder(v: Val, sub: Val) -> Val {
+// local
+fn xa_tr_subst_binder(v: Val, sub: Val) -> Val {
     if (sub.is_none() || pairp(v).is_none()) {
         v
     } else if pairp(tail(v)) {
@@ -1088,7 +1131,8 @@ pub fn xa_tr_subst_binder(v: Val, sub: Val) -> Val {
 }
 
 /// Rewrites the declared types of a proper binder list (lambda parameters, `bind` binders) under a substitution.
-pub fn xa_tr_subst_plist(ps: Val, sub: Val) -> Val {
+// local
+fn xa_tr_subst_plist(ps: Val, sub: Val) -> Val {
     if (al_truthy(&(sub)) && pairp(ps) && al_truthy(&(xa_asm_proper_list_p(ps)))) {
         xa_tr_subst_params(ps, sub, None)
     } else {
@@ -1107,7 +1151,8 @@ pub fn xa_tr_rw_args(xs: Val, env: Val, tps: Val, ctx: Val, st: Val, acc: Val, t
 }
 
 /// Rewrites a body form list, returning `(forms type-of-last state)`.
-pub fn xa_tr_rw_body(xs: Val, env: Val, tps: Val, ctx: Val, st: Val, acc: Val) -> Val {
+// local
+fn xa_tr_rw_body(xs: Val, env: Val, tps: Val, ctx: Val, st: Val, acc: Val) -> Val {
     if pairp(xs).is_none() {
         vec![reverse(acc), None, st]
     } else {
@@ -1141,7 +1186,8 @@ pub fn xa_tr_rw_bnds(bnds: Val, ienv: Val, benv: Val, seq: Val, tps: Val, ctx: V
 }
 
 /// Rewrites `cond` clauses, joining the result types of every arm.
-pub fn xa_tr_rw_cls(cls: Val, env: Val, tps: Val, ctx: Val, st: Val, acc: Val, ty: Val, first: Val) -> Val {
+// local
+fn xa_tr_rw_cls(cls: Val, env: Val, tps: Val, ctx: Val, st: Val, acc: Val, ty: Val, first: Val) -> Val {
     if pairp(cls).is_none() {
         vec![reverse(acc), ty, st]
     } else {
@@ -1153,7 +1199,8 @@ pub fn xa_tr_rw_cls(cls: Val, env: Val, tps: Val, ctx: Val, st: Val, acc: Val, t
 
 /// Rewrites `case` clause bodies while leaving the key datums of each clause intact; `sv` names the scrutinee
 /// variable when this `case` is a lowered ADT `match`, so each arm knows the variant its tag selects.
-pub fn xa_tr_rw_case_cls(cls: Val, sv: Val, env: Val, tps: Val, ctx: Val, st: Val, acc: Val) -> Val {
+// local
+fn xa_tr_rw_case_cls(cls: Val, sv: Val, env: Val, tps: Val, ctx: Val, st: Val, acc: Val) -> Val {
     if pairp(cls).is_none() {
         vec![reverse(acc), st]
     } else {
@@ -1165,7 +1212,8 @@ pub fn xa_tr_rw_case_cls(cls: Val, sv: Val, env: Val, tps: Val, ctx: Val, st: Va
 }
 
 /// Rewrites `match` clause bodies with every pattern binder bound as an unknown local.
-pub fn xa_tr_rw_match_cls(cls: Val, env: Val, tps: Val, ctx: Val, st: Val, acc: Val) -> Val {
+// local
+fn xa_tr_rw_match_cls(cls: Val, env: Val, tps: Val, ctx: Val, st: Val, acc: Val) -> Val {
     if pairp(cls).is_none() {
         vec![reverse(acc), st]
     } else {
@@ -1177,7 +1225,8 @@ pub fn xa_tr_rw_match_cls(cls: Val, env: Val, tps: Val, ctx: Val, st: Val, acc: 
 }
 
 /// Checks every argument of a resolved trait method call against the instantiated signature.
-pub fn xa_tr_chk_args(ps: Val, tys: Val, tp: Val, dty: Val, mdisp: Val, i: Val) -> Val {
+// local
+fn xa_tr_chk_args(ps: Val, tys: Val, tp: Val, dty: Val, mdisp: Val, i: Val) -> Val {
     if ps.is_none() {
         true
     } else {
@@ -1192,7 +1241,8 @@ pub fn xa_tr_chk_args(ps: Val, tys: Val, tp: Val, dty: Val, mdisp: Val, i: Val) 
 }
 
 /// Declared parameter types of a trait method instantiated at the receiver type.
-pub fn xa_tr_stub_ptys(ps: Val, tp: Val, dty: Val, acc: Val) -> Val {
+// local
+fn xa_tr_stub_ptys(ps: Val, tp: Val, dty: Val, acc: Val) -> Val {
     if pairp(ps).is_none() {
         reverse(acc)
     } else {
@@ -1272,7 +1322,8 @@ pub fn xa_tr_binder_syms(bnds: Val, acc: Val) -> Val {
 }
 
 /// Looks up the generated helper of one trait method at a concrete receiver type, named or structured.
-pub fn xa_tr_impl_hit(tlow: Val, dty: Val, hn: Val, ctx: Val) -> Val {
+// local
+fn xa_tr_impl_hit(tlow: Val, dty: Val, hn: Val, ctx: Val) -> Val {
     let ident = xa_tr_ty_ident(dty);
     if ident.is_none() {
         None
@@ -1296,7 +1347,8 @@ pub fn xa_tr_rw_method(hn: Val, args: Val, tys: Val, tps: Val, ctx: Val, st: Val
 }
 
 /// The Wave-T11 receiver-dispatch path of `xa-tr-rw-method`.
-pub fn xa_tr_rw_method_1(hn: Val, args: Val, tys: Val, tps: Val, ctx: Val, st: Val) -> Val {
+// local
+fn xa_tr_rw_method_1(hn: Val, args: Val, tys: Val, tps: Val, ctx: Val, st: Val) -> Val {
     let tlow = tail(xa_avl_get(concat("m:", hn), ctx));
     let trec = tail(xa_avl_get(concat("t:", tlow), ctx));
     let tdisp = nth(0, trec);
@@ -1395,7 +1447,8 @@ pub fn xa_tr_chk_conc_supers(ss: Val, dty: Val, tdisp: Val, ctx: Val) -> Val {
 }
 
 /// Requires every trait of a callee constraint among the bounds of the template type variable bound to it.
-pub fn xa_tr_chk_tv_traits(traits: Val, nm: Val, tps: Val) -> Val {
+// local
+fn xa_tr_chk_tv_traits(traits: Val, nm: Val, tps: Val) -> Val {
     if traits.is_none() {
         true
     } else if al_truthy(&(xa_tr_tv_bound_p(nm, string_downcase(head(traits)), tps))) {
@@ -1408,7 +1461,8 @@ pub fn xa_tr_chk_tv_traits(traits: Val, nm: Val, tps: Val) -> Val {
 /// Entailment of one constraint by an open type argument inside a template's abstract check copy: the type's
 /// constructor must carry a parameterized impl of the trait. The impl's own element constraints are enforced
 /// when an instance is built, at the concrete types the caller supplies there.
-pub fn xa_tr_chk_abs_traits(traits: Val, ty: Val, ctx: Val) -> Val {
+// local
+fn xa_tr_chk_abs_traits(traits: Val, ty: Val, ctx: Val) -> Val {
     let h = (if (pairp(ty) && al_truthy(&(xa_asm_proper_list_p(ty)))) { xa_tr_ty_head(ty) } else { None });
     if h.is_none() {
         panic!("{}", concat("Type error: type ", concat(xa_tr_ty_show(ty), " cannot instantiate a trait-constrained type parameter")));
@@ -1418,7 +1472,8 @@ pub fn xa_tr_chk_abs_traits(traits: Val, ty: Val, ctx: Val) -> Val {
 }
 
 /// Checks one open type argument against each trait of a bound, by the parameterized impls of its constructor.
-pub fn xa_tr_chk_abs_loop(traits: Val, ty: Val, h: Val, ctx: Val) -> Val {
+// local
+fn xa_tr_chk_abs_loop(traits: Val, ty: Val, h: Val, ctx: Val) -> Val {
     if traits.is_none() {
         true
     } else if al_truthy(&(xa_sb_has_p(concat("p:", xa_tr_k2(string_downcase(head(traits)), h)), ctx))) {
@@ -1456,7 +1511,8 @@ pub fn xa_tr_ty_open_p(ty: Val, tpset: Val) -> Val {
 }
 
 /// Explicit-stack scan for leftover type parameters inside a substituted type expression.
-pub fn xa_tr_ty_open_loop(stk: Val, tpset: Val) -> Val {
+// local
+fn xa_tr_ty_open_loop(stk: Val, tpset: Val) -> Val {
     if stk.is_none() {
         None
     } else {
@@ -1511,7 +1567,8 @@ pub fn xa_tr_rw_lambda(hd: Val, args: Val, env: Val, tps: Val, ctx: Val, st: Val
 
 /// Positional value types produced by a `bind`/`mv-let` producer type (`(values T1 T2 ...)` -> `(T1 T2 ...)`,
 /// any other concrete type -> `(T)`, nil -> nil), expanding top-level aliases when needed.
-pub fn xa_tr_values_tys(pty: Val, tps: Val, ctx: Val) -> Val {
+// local
+fn xa_tr_values_tys(pty: Val, tps: Val, ctx: Val) -> Val {
     if pty.is_none() {
         None
     } else {
@@ -1529,7 +1586,8 @@ pub fn xa_tr_values_tys(pty: Val, tps: Val, ctx: Val) -> Val {
 
 /// Binds `bind`/`mv-let` parameters into `env`, keeping explicit `(x T)` annotations and filling bare binders
 /// from the producer's positional `(values T1 T2 ...)` types `ptys`.
-pub fn xa_tr_bind_params_env(ps: Val, ptys: Val, env: Val) -> Val {
+// local
+fn xa_tr_bind_params_env(ps: Val, ptys: Val, env: Val) -> Val {
     if pairp(ps).is_none() {
         env
     } else {
@@ -1572,7 +1630,8 @@ pub fn xa_tr_rw_uniq(hd: Val, args: Val, env: Val, tps: Val, ctx: Val, st: Val) 
 
 /// Rewrites a Wave-T18 pattern marker: the quoted spec gets the specialization's substitution (types inside type
 /// patterns), the wrapped code is rewritten, and the local inferencer learns the binder's type from the spec.
-pub fn xa_tr_rw_mty_marker(hd: Val, args: Val, env: Val, tps: Val, ctx: Val, st: Val) -> Val {
+// local
+fn xa_tr_rw_mty_marker(hd: Val, args: Val, env: Val, tps: Val, ctx: Val, st: Val) -> Val {
     let spec = xa_mty_marker_spec(args);
     let sub = xa_tr_sub_of(tps);
     let nspec = (if al_truthy(&(sub)) { xa_trat_subst_sub(spec, sub) } else { spec });
@@ -1586,7 +1645,8 @@ pub fn xa_tr_rw_mty_marker(hd: Val, args: Val, env: Val, tps: Val, ctx: Val, st:
 
 /// Raw type the local inferencer gives a marker: a type pattern's type (the wrapped type for `any`), the
 /// non-`nil` part for `__xa_nn`, a single static descriptor's type for `__xa_msrc`, else the wrapped type.
-pub fn xa_tr_mty_ty(spec: Val, ity: Val, env: Val) -> Val {
+// local
+fn xa_tr_mty_ty(spec: Val, ity: Val, env: Val) -> Val {
     let hd = head(spec).to_string();
     if (hd == "__xa_mty") {
         xa_tr_mty_clip(spec, ity)
@@ -1611,12 +1671,14 @@ pub fn xa_tr_mty_ty(spec: Val, ity: Val, env: Val) -> Val {
 
 /// Raw type of a static descriptor (a variable, a type-pattern marker or a record field marker), else nil: the
 /// marker path down to the root variable is collected, then applied innermost first.
-pub fn xa_tr_sdx_ty(sdx: Val, env: Val) -> Val {
+// local
+fn xa_tr_sdx_ty(sdx: Val, env: Val) -> Val {
     xa_tr_sdx_path(sdx, None, env)
 }
 
 /// Collects the marker path of a descriptor (innermost step first) and types its root.
-pub fn xa_tr_sdx_path(sdx: Val, ops: Val, env: Val) -> Val {
+// local
+fn xa_tr_sdx_path(sdx: Val, ops: Val, env: Val) -> Val {
     let spec = if (pairp(sdx) && (head(sdx) == sym("__xa_uniq"))) {
         xa_mty_marker_spec(tail(sdx))
     } else {
@@ -1636,7 +1698,8 @@ pub fn xa_tr_sdx_path(sdx: Val, ops: Val, env: Val) -> Val {
 }
 
 /// Applies collected descriptor steps to a root type.
-pub fn xa_tr_sdx_apply(ops: Val, ty: Val) -> Val {
+// local
+fn xa_tr_sdx_apply(ops: Val, ty: Val) -> Val {
     if ops.is_none() {
         ty
     } else if (head(head(ops)).to_string() == "__xa_mty") {
@@ -1648,7 +1711,8 @@ pub fn xa_tr_sdx_apply(ops: Val, ty: Val) -> Val {
 
 /// Raw type of a type-pattern marker over a value of raw type `ity`: the pattern's type, or for `any` (a binder arm)
 /// `ity` without its `?` once an earlier unguarded arm matched `nil`.
-pub fn xa_tr_mty_clip(spec: Val, ity: Val) -> Val {
+// local
+fn xa_tr_mty_clip(spec: Val, ity: Val) -> Val {
     if (symbolp(nth(1, spec)) && (string_downcase((nth(1, spec)).to_string()) == "any")).is_none() {
         nth(1, spec)
     } else if ((xa_mpat_hn(ity) == "?") && al_truthy(&(xa_air_dual_str_mem_p(vec!["nil"], nth(2, spec))))) {
@@ -1659,7 +1723,8 @@ pub fn xa_tr_mty_clip(spec: Val, ity: Val) -> Val {
 }
 
 /// Raw type of field `k` (mode "req" / "opt" / "dflt") of a raw record or map type, else nil.
-pub fn xa_tr_field_ty(ty: Val, k: Val, mode: Val) -> Val {
+// local
+fn xa_tr_field_ty(ty: Val, k: Val, mode: Val) -> Val {
     if al_truthy(&(xa_rec_type_p(ty))) {
         let f = assoc(k, xa_rec_p_fields(xa_rec_parse(ty)));
         if f.is_none() {
@@ -1681,7 +1746,8 @@ pub fn xa_tr_field_ty(ty: Val, k: Val, mode: Val) -> Val {
 }
 
 /// Rewrites `__xa_uniq` with a quoted type annotation (see `xa-tr-rw-uniq`).
-pub fn xa_tr_rw_uniq_ann(hd: Val, args: Val, env: Val, tps: Val, ctx: Val, st: Val) -> Val {
+// local
+fn xa_tr_rw_uniq_ann(hd: Val, args: Val, env: Val, tps: Val, ctx: Val, st: Val) -> Val {
     let q0 = xa_nth_safe(2, args);
     let qq = (pairp(q0) && (symbolp(head(q0)) && ((head(q0).to_string() == "quote") && pairp(tail(q0)))));
     let sub = xa_tr_sub_of(tps);
@@ -1731,7 +1797,8 @@ pub fn xa_tr_rw_uniq_ann(hd: Val, args: Val, env: Val, tps: Val, ctx: Val, st: V
 }
 
 /// Rewrites one compound form, dispatching the binding forms before ordinary calls.
-pub fn xa_tr_rw_form(hd: Val, hn: Val, args: Val, e: Val, env: Val, tps: Val, ctx: Val, st: Val) -> Val {
+// local
+fn xa_tr_rw_form(hd: Val, hn: Val, args: Val, e: Val, env: Val, tps: Val, ctx: Val, st: Val) -> Val {
     if al_truthy(&(xa_str_in(hn, "quote", "__xa_vec_lit"))) {
         vec![e, (if (hn == "quote") { xa_tr_quote_ty(args) } else { sym("vec") }), st]
     } else if al_truthy(&(xa_str_in(hn, "let", "let*", "par-let"))) {
@@ -1787,7 +1854,8 @@ pub fn xa_tr_rw_form(hd: Val, hn: Val, args: Val, e: Val, env: Val, tps: Val, ct
 /// `allowbig` codegen path legitimately takes one where an `i64` is declared; anything wider is the exact
 /// `int`, so `(sq 1000000000000000000000000)` dispatches to `(impl (Dbl int) ...)` instead of failing to infer
 /// a receiver at all.
-pub fn xa_tr_lit_ty(e: Val) -> Val {
+// local
+fn xa_tr_lit_ty(e: Val) -> Val {
     if al_truthy(&(xa_fixnum_fits(e))) {
         sym("i64")
     } else if ((e >= -9223372036854775808) && (e <= 9223372036854775807)) {
@@ -1864,7 +1932,8 @@ pub fn xa_tr_chk_traits(traits: Val, nm: Val, fname: Val, ctx: Val) -> Val {
 }
 
 /// Validates every constraint of one constrained generic header.
-pub fn xa_tr_chk_cparams(cps: Val, fname: Val, ctx: Val) -> Val {
+// local
+fn xa_tr_chk_cparams(cps: Val, fname: Val, ctx: Val) -> Val {
     if cps.is_none() {
         true
     } else {
@@ -1881,7 +1950,8 @@ pub fn xa_tr_close_bounds(traits: Val, ctx: Val) -> Val {
 }
 
 /// Appends the supertrait closure of each declared bound onto the reversed bound list.
-pub fn xa_tr_close_bounds_loop(todo: Val, ctx: Val, acc: Val) -> Val {
+// local
+fn xa_tr_close_bounds_loop(todo: Val, ctx: Val, acc: Val) -> Val {
     if todo.is_none() {
         reverse(acc)
     } else {
@@ -1890,7 +1960,8 @@ pub fn xa_tr_close_bounds_loop(todo: Val, ctx: Val, acc: Val) -> Val {
 }
 
 /// Pushes one supertrait closure onto a reversed bound list, skipping the traits it already names.
-pub fn xa_tr_push_supers(ss: Val, ctx: Val, acc: Val) -> Val {
+// local
+fn xa_tr_push_supers(ss: Val, ctx: Val, acc: Val) -> Val {
     if ss.is_none() {
         acc
     } else {
@@ -1903,7 +1974,8 @@ pub fn xa_tr_push_supers(ss: Val, ctx: Val, acc: Val) -> Val {
 }
 
 /// Closes the bounds of every constrained type parameter of one generic header under supertraits.
-pub fn xa_tr_cps_with_supers(cps: Val, ctx: Val, acc: Val) -> Val {
+// local
+fn xa_tr_cps_with_supers(cps: Val, ctx: Val, acc: Val) -> Val {
     if cps.is_none() {
         reverse(acc)
     } else {
@@ -2033,7 +2105,8 @@ pub fn xa_tr_macro_hit(forms: Val, mset: Val) -> Val {
 }
 
 /// First method of one trait's method list (source signatures, or metadata tuples when `meta`) named like a macro.
-pub fn xa_tr_macro_hit_ms(ms: Val, tlow: Val, mset: Val, meta: Val) -> Val {
+// local
+fn xa_tr_macro_hit_ms(ms: Val, tlow: Val, mset: Val, meta: Val) -> Val {
     if pairp(ms).is_none() {
         None
     } else {
@@ -2146,7 +2219,8 @@ pub fn xa_tr_split_ret(rawret: Val) -> Val {
 
 /// Rewrites the refinement predicate of every `(x T pred)` parameter under the parameter environment, so a trait
 /// call inside an inline refinement resolves like one in the body.
-pub fn xa_tr_rw_prefs(ps: Val, env: Val, tps: Val, ctx: Val, st: Val, acc: Val) -> Val {
+// local
+fn xa_tr_rw_prefs(ps: Val, env: Val, tps: Val, ctx: Val, st: Val, acc: Val) -> Val {
     if pairp(ps).is_none() {
         vec![reverse(acc), st]
     } else {
@@ -2162,7 +2236,8 @@ pub fn xa_tr_rw_prefs(ps: Val, env: Val, tps: Val, ctx: Val, st: Val, acc: Val) 
 
 /// Rewrites the leading `requires` / `ensures` / `decreases` clauses of a definition body, an `ensures` clause seeing
 /// `result` at the declared return type through `renv`; returns `(clauses remaining-body state)`.
-pub fn xa_tr_rw_ctrs(body: Val, env: Val, renv: Val, tps: Val, ctx: Val, st: Val, acc: Val) -> Val {
+// local
+fn xa_tr_rw_ctrs(body: Val, env: Val, renv: Val, tps: Val, ctx: Val, st: Val, acc: Val) -> Val {
     if (pairp(body) &&
         pairp(head(body)) &&
         symbolp(head(head(body))) &&
@@ -2256,7 +2331,8 @@ pub fn xa_tr_make_spec(it: Val, ctx: Val, st: Val) -> Val {
 }
 
 /// Lowercase trait bounds of one type parameter of a template, or `t` when the template leaves it unconstrained.
-pub fn xa_tr_bounds_of(nm: Val, cps: Val) -> Val {
+// local
+fn xa_tr_bounds_of(nm: Val, cps: Val) -> Val {
     if cps.is_none() {
         true
     } else if (nm == head(head(cps))) {
@@ -2311,7 +2387,8 @@ pub fn xa_tr_make_chk(fnlow: Val, ctx: Val, st: Val) -> Val {
 }
 
 /// Drains the specialization worklist, emitting each instance and queueing the ones it reaches.
-pub fn xa_tr_drain(st: Val, ctx: Val, acc: Val) -> Val {
+// local
+fn xa_tr_drain(st: Val, ctx: Val, acc: Val) -> Val {
     if (nth(1, st)).is_none() {
         cons(reverse(acc), st)
     } else {
@@ -2324,7 +2401,8 @@ pub fn xa_tr_drain(st: Val, ctx: Val, acc: Val) -> Val {
 /// Walks the top level, replacing each constrained generic template by its abstract check copy and rewriting
 /// every other definition and expression; a form left wrapped by module flattening is rewritten inside its
 /// `__xa_mod_top` wrapper the same way.
-pub fn xa_tr_rw_top(forms: Val, ctx: Val, st: Val, acc: Val) -> Val {
+// local
+fn xa_tr_rw_top(forms: Val, ctx: Val, st: Val, acc: Val) -> Val {
     if forms.is_none() {
         vec![reverse(acc), st]
     } else {
@@ -2365,7 +2443,8 @@ pub fn xa_tr_rw_top(forms: Val, ctx: Val, st: Val, acc: Val) -> Val {
 }
 
 /// Indirection keeping `xa-tr-rw-top` free of non-tail direct self-recursion.
-pub fn xa_tr_rw_top1(forms: Val, ctx: Val, st: Val) -> Val {
+// local
+fn xa_tr_rw_top1(forms: Val, ctx: Val, st: Val) -> Val {
     xa_tr_rw_top(forms, ctx, st, None)
 }
 
@@ -2382,7 +2461,8 @@ pub fn xa_tr_last_xat(s: Val, i: Val, best: Val) -> Val {
 /// Lowercase names of the module-qualified definitions the trait passes generated (the specializations and check
 /// copy of a module's constrained generic): exactly the `__xat_` names containing `/`, since user code can bind
 /// no `__xat_` name and an impl helper name never contains `/`.
-pub fn xa_tr_gen_qual_names(forms: Val, acc: Val) -> Val {
+// local
+fn xa_tr_gen_qual_names(forms: Val, acc: Val) -> Val {
     if forms.is_none() {
         acc
     } else {
@@ -2404,7 +2484,8 @@ pub fn xa_tr_gen_qual_names(forms: Val, acc: Val) -> Val {
 }
 
 /// Grants one module authorization slot per generated module-qualified name.
-pub fn xa_tr_auth_counts(names: Val, ac: Val) -> Val {
+// local
+fn xa_tr_auth_counts(names: Val, ac: Val) -> Val {
     if names.is_none() {
         ac
     } else {
@@ -2414,7 +2495,8 @@ pub fn xa_tr_auth_counts(names: Val, ac: Val) -> Val {
 
 /// Gives each generated module-qualified name the privacy of its template: a specialization or check copy of a
 /// module-private generic stays private to that module.
-pub fn xa_tr_auth_priv(names: Val, pm: Val) -> Val {
+// local
+fn xa_tr_auth_priv(names: Val, pm: Val) -> Val {
     if names.is_none() {
         pm
     } else {
@@ -2440,7 +2522,8 @@ pub fn xa_tr_own_privs(owners: Val, pm: Val) -> Val {
 
 /// Rewrites the first module privacy record with the generated names authorized and every module impl helper's
 /// owning module recorded.
-pub fn xa_tr_auth_mod_loop(forms: Val, names: Val, owners: Val, done: Val, acc: Val) -> Val {
+// local
+fn xa_tr_auth_mod_loop(forms: Val, names: Val, owners: Val, done: Val, acc: Val) -> Val {
     if forms.is_none() {
         reverse(acc)
     } else {
@@ -2465,7 +2548,8 @@ pub fn xa_tr_auth_mod_loop(forms: Val, names: Val, owners: Val, done: Val, acc: 
 /// name, so the generated names are authorized here, keeping each owned by its module for privacy; the impl
 /// helpers of a module's `(impl ...)` keep that module's privacy through their recorded owner, and `extra`
 /// carries the same record for the helpers a module's parameterized impl was monomorphized into.
-pub fn xa_tr_auth_mod(forms: Val, ctx: Val, extra: Val) -> Val {
+// local
+fn xa_tr_auth_mod(forms: Val, ctx: Val, extra: Val) -> Val {
     let names = xa_tr_gen_qual_names(forms, None);
     let owners = xa_append_fast(xa_tr_own_ks(xa_avl_keys_stk(vec![ctx], None), ctx, None), extra);
     if (names.is_none() && owners.is_none()) {
@@ -2478,7 +2562,8 @@ pub fn xa_tr_auth_mod(forms: Val, ctx: Val, extra: Val) -> Val {
 /// The owning module of every specialization Pass B built from a module's parameterized impl, read back from
 /// the `so:` keys of the worklist state. Such a helper is named only when its instance is queued, so its owner
 /// is carried through the worklist rather than through the trait table.
-pub fn xa_tr_spec_owner_ks(ks: Val, seen: Val, acc: Val) -> Val {
+// local
+fn xa_tr_spec_owner_ks(ks: Val, seen: Val, acc: Val) -> Val {
     if ks.is_none() {
         reverse(acc)
     } else {
@@ -2500,7 +2585,8 @@ pub fn xa_tr_spec_owner_ks(ks: Val, seen: Val, acc: Val) -> Val {
 
 /// Prepends `(nm . own)` to the impl-owner list, plus `((xa-tr-chk-name nm) . own)` for parameterized-impl
 /// templates (`__xat_bimpl_*`) so their Pass B abstract check copies keep the impl or trait module's privacy.
-pub fn xa_tr_own_ks_cons(nm: Val, own: Val, acc: Val) -> Val {
+// local
+fn xa_tr_own_ks_cons(nm: Val, own: Val, acc: Val) -> Val {
     let acc1 = cons(cons(nm, own), acc);
     if al_truthy(&(xa_tr_bimpl_name_p(nm))) {
         cons(cons(xa_tr_chk_name(nm), own), acc1)
@@ -2511,7 +2597,8 @@ pub fn xa_tr_own_ks_cons(nm: Val, own: Val, acc: Val) -> Val {
 
 /// The impl helpers a module's impl lowered to, each paired with the module that wrote it, read back from the
 /// `io:` keys of the trait table.
-pub fn xa_tr_own_ks(ks: Val, ctx: Val, acc: Val) -> Val {
+// local
+fn xa_tr_own_ks(ks: Val, ctx: Val, acc: Val) -> Val {
     if ks.is_none() {
         reverse(acc)
     } else {
@@ -2547,7 +2634,8 @@ pub fn xa_tr_pass_b_x(forms00: Val, extra: Val, ctx0: Val) -> Val {
 }
 
 /// Seeds the macro table with a sibling module's `__xa_struct_meta` declaration for separate `.xao` compilation.
-pub fn xa_mac_seed_struct_meta(f: Val, stbl: Val) -> Val {
+// local
+fn xa_mac_seed_struct_meta(f: Val, stbl: Val) -> Val {
     let nstr = nth(1, f);
     let nf = nth(2, f);
     let ftypes = (if pairp(tail(tail(tail(f)))) { nth(3, f) } else { None });
@@ -2566,7 +2654,8 @@ pub fn xa_mac_seed_struct_meta(f: Val, stbl: Val) -> Val {
 }
 
 /// Extracts the generic type-parameter list from either `__xa_struct_meta` or `__xa_data_meta`.
-pub fn xa_mac_meta_tparams(f: Val) -> Val {
+// local
+fn xa_mac_meta_tparams(f: Val) -> Val {
     if (head(f) == sym("__xa_struct_meta")) {
         if pairp(tail(tail(tail(tail(tail(tail(f))))))) {
             nth(6, f)
@@ -2581,7 +2670,8 @@ pub fn xa_mac_meta_tparams(f: Val) -> Val {
 }
 
 /// Checks whether a qualified name `mod/base` belongs to a sibling module in `seed-mods` that does NOT export `base`.
-pub fn xa_mac_seed_is_priv_p(nm: Val, seed_mods: Val) -> Val {
+// local
+fn xa_mac_seed_is_priv_p(nm: Val, seed_mods: Val) -> Val {
     if seed_mods.is_none() {
         None
     } else {
@@ -2603,7 +2693,8 @@ pub fn xa_mac_seed_is_priv_p(nm: Val, seed_mods: Val) -> Val {
 }
 
 /// Filters a sibling `__xa_data_meta` variant list to exclude module-private variants before registering `__data_var:` pattern heads.
-pub fn xa_mac_seed_pub_vmeta(vmeta: Val, seed_mods: Val, acc: Val) -> Val {
+// local
+fn xa_mac_seed_pub_vmeta(vmeta: Val, seed_mods: Val, acc: Val) -> Val {
     if vmeta.is_none() {
         reverse(acc)
     } else {
@@ -2615,7 +2706,8 @@ pub fn xa_mac_seed_pub_vmeta(vmeta: Val, seed_mods: Val, acc: Val) -> Val {
 
 /// Registers a sibling `__xa_data_meta` into `stbl` while omitting module-private variants from pattern matching,
 /// failing closed when a different type already owns the same tag base.
-pub fn xa_mac_seed_data_meta_vis(f: Val, seed_mods: Val, stbl: Val) -> Val {
+// local
+fn xa_mac_seed_data_meta_vis(f: Val, seed_mods: Val, stbl: Val) -> Val {
     let tname = string_downcase(nth(1, f));
     let base = nth(2, f);
     let owner = xa_avl_get(concat("__data_base:", base.to_string()), stbl);
@@ -2642,7 +2734,8 @@ pub fn xa_mac_seed_data_meta_vis(f: Val, seed_mods: Val, stbl: Val) -> Val {
 }
 
 /// Tail-recursive worker for `xa-mac-seed-metas` respecting sibling module export privacy from `seed-mods`.
-pub fn xa_mac_seed_metas_loop(ms: Val, seed_mods: Val, stbl: Val, alltp: Val) -> Val {
+// local
+fn xa_mac_seed_metas_loop(ms: Val, seed_mods: Val, stbl: Val, alltp: Val) -> Val {
     if ms.is_none() {
         xa_avl_put("__all_tparams", alltp, stbl)
     } else {
@@ -2888,7 +2981,8 @@ pub fn xa_prep_std_missing(std: Val, defs: Val) -> Val {
 }
 
 /// Finds the first user-defined `xa-std-*` symbol name to report in reserved-name diagnostics.
-pub fn xa_prep_first_std_def(forms: Val) -> Val {
+// local
+fn xa_prep_first_std_def(forms: Val) -> Val {
     if forms.is_none() {
         "xa-std-"
     } else {
@@ -2943,7 +3037,8 @@ pub fn xa_prep_shadow_names(forms: Val, acc: Val) -> Val {
 }
 
 /// Tests whether the byte following a candidate builtin name in stdlib source text is a Lisp token delimiter.
-pub fn xa_prep_delim_p(txt: Val, e: Val) -> Val {
+// local
+fn xa_prep_delim_p(txt: Val, e: Val) -> Val {
     if (e >= txt.len()) {
         true
     } else {
@@ -2953,7 +3048,8 @@ pub fn xa_prep_delim_p(txt: Val, e: Val) -> Val {
 }
 
 /// Rewrites all call-position occurrences of `(<builtin>` in embedded-stdlib source text to `(__xa_b_<builtin>`.
-pub fn xa_prep_rename_loop(txt: Val, pat: Val, pos: Val, acc: Val) -> Val {
+// local
+fn xa_prep_rename_loop(txt: Val, pat: Val, pos: Val, acc: Val) -> Val {
     let p = string_find(txt, pat, pos);
     if (p < 0) {
         xa_join_rev(cons((&txt[pos..txt.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */), acc))
@@ -2971,7 +3067,8 @@ pub fn xa_prep_rename_loop(txt: Val, pat: Val, pos: Val, acc: Val) -> Val {
 }
 
 /// Applies `__xa_b_` call-site renaming across embedded-stdlib source text for every user-shadowed builtin.
-pub fn xa_prep_rename_all(txt: Val, names: Val) -> Val {
+// local
+fn xa_prep_rename_all(txt: Val, names: Val) -> Val {
     if names.is_none() {
         txt
     } else {
@@ -3020,7 +3117,8 @@ pub fn xa_extern_c_p(nm: Val, st: Val) -> Val {
 }
 
 /// Literal substring replacement loop used to rewrite `(apply vec ` to `(apply __xa_b_vec ` in embedded stdlib text.
-pub fn xa_prep_rename_sub_loop(txt: Val, pat: Val, rep: Val, pos: Val, acc: Val) -> Val {
+// local
+fn xa_prep_rename_sub_loop(txt: Val, pat: Val, rep: Val, pos: Val, acc: Val) -> Val {
     let p = string_find(txt, pat, pos);
     if (p < 0) {
         xa_join_rev(cons((&txt[pos..txt.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */), acc))
@@ -3054,7 +3152,8 @@ pub fn xa_prep_std_forms_sn(names: Val) -> Val {
 }
 
 /// Cheap pre-filter for `xa-prep-check-reserved-std`: does any expanded top-level def name start with `xa-`?
-pub fn xa_prep_has_xa_def_p(forms: Val) -> Val {
+// local
+fn xa_prep_has_xa_def_p(forms: Val) -> Val {
     if forms.is_none() {
         None
     } else {
@@ -3085,7 +3184,8 @@ pub fn xa_prep_has_xa_def_p(forms: Val) -> Val {
 
 /// Enforces the same private-stdlib and partial-`xa-std-*` reservation as `xa-prep-embed-std` even when
 /// `embed` is nil (e.g. `air-m4b` / JIT fast paths that skip stdlib prepending).
-pub fn xa_prep_check_reserved_std(expanded: Val) -> Val {
+// local
+fn xa_prep_check_reserved_std(expanded: Val) -> Val {
     if xa_prep_has_xa_def_p(expanded).is_none() {
         expanded
     } else {
@@ -3139,7 +3239,8 @@ pub fn xa_prep_embed_std(expanded: Val) -> Val {
 /// f64 atom inside quoted data stays as is, and an f64 case key is a compile error (case keys compare with eq/equal
 /// semantics that do not exist for floats; use if with f64= instead).
 /// Visit kinds: 1 = code, 4 = quoted data, 5 = case clause, 6 = case key; frame kinds 2 / 3 rebuild a list / vec literal.
-pub fn xa_nvl_has_vec_list(xs: Val, rem: Val) -> Val {
+// local
+fn xa_nvl_has_vec_list(xs: Val, rem: Val) -> Val {
     if pairp(xs) {
         let hd = head(xs);
         let tl = tail(xs);
@@ -3158,7 +3259,8 @@ pub fn xa_nvl_has_vec_list(xs: Val, rem: Val) -> Val {
 }
 
 /// Fast-path scan detecting whether an AST contains any raw vector or f64 literal atoms needing normalization.
-pub fn xa_nvl_has_vec(stk: Val) -> Val {
+// local
+fn xa_nvl_has_vec(stk: Val) -> Val {
     if stk.is_none() {
         None
     } else if (!pairp(stk)) {
@@ -3177,7 +3279,8 @@ pub fn xa_nvl_has_vec(stk: Val) -> Val {
 }
 
 /// Pushes raw vector literal elements onto the normalization worklist in index order.
-pub fn xa_nvl_push_vec_elems(v: Val, i: Val, mode: Val, acc: Val) -> Val {
+// local
+fn xa_nvl_push_vec_elems(v: Val, i: Val, mode: Val, acc: Val) -> Val {
     if (i < 0) {
         acc
     } else {
@@ -3186,7 +3289,8 @@ pub fn xa_nvl_push_vec_elems(v: Val, i: Val, mode: Val, acc: Val) -> Val {
 }
 
 /// push the kids of list x (first kid ends on top); kid 0 gets visit kind ma, kid 1 mb, the rest mc
-pub fn xa_nvl_pk3(rev: Val, i: Val, ma: Val, mb: Val, mc: Val, stk: Val) -> Val {
+// local
+fn xa_nvl_pk3(rev: Val, i: Val, ma: Val, mb: Val, mc: Val, stk: Val) -> Val {
     if rev.is_none() {
         stk
     } else {
@@ -3196,7 +3300,8 @@ pub fn xa_nvl_pk3(rev: Val, i: Val, ma: Val, mb: Val, mc: Val, stk: Val) -> Val 
 }
 
 /// Counts the proper prefix length of a possibly dotted list during literal normalization.
-pub fn xa_nvl_list_len(x: Val, n: Val) -> Val {
+// local
+fn xa_nvl_list_len(x: Val, n: Val) -> Val {
     if pairp(x) {
         xa_nvl_list_len(tail(x), (n + 1))
     } else {
@@ -3205,7 +3310,8 @@ pub fn xa_nvl_list_len(x: Val, n: Val) -> Val {
 }
 
 /// Returns the terminal cdr (nil or dotted atom) of a list during literal normalization.
-pub fn xa_nvl_list_tail(x: Val) -> Val {
+// local
+fn xa_nvl_list_tail(x: Val) -> Val {
     if pairp(x) {
         xa_nvl_list_tail(tail(x))
     } else {
@@ -3235,7 +3341,8 @@ pub fn xa_nvl_same_p(a: Val, b: Val) -> Val {
 
 /// Normalizes an f64 atom: stays bare inside quotes and quasiquote templates, errors as a `case` key,
 /// and wraps in `(quote <f64>)` in code.
-pub fn xa_nvl_f64_atom(kind: Val, x: Val) -> Val {
+// local
+fn xa_nvl_f64_atom(kind: Val, x: Val) -> Val {
     if ((kind == 4) || (kind >= 10)) {
         x
     } else if (kind == 6) {
@@ -3246,7 +3353,8 @@ pub fn xa_nvl_f64_atom(kind: Val, x: Val) -> Val {
 }
 
 /// Chooses element visit mode for a raw vector literal (`6` inside `case` keys, same depth inside quasiquote, `4` otherwise).
-pub fn xa_nvl_vec_mode(kind: Val) -> Val {
+// local
+fn xa_nvl_vec_mode(kind: Val) -> Val {
     if (kind == 6) {
         kind
     } else if (kind >= 10) {
@@ -3304,7 +3412,8 @@ pub fn xa_nvl_visit_qq_pair(kind: Val, x: Val, stk: Val, vals: Val) -> Val {
 }
 
 /// Schedules child normalization for a cons list according to `xa-nvl-modes` and handles improper dotted tails.
-pub fn xa_nvl_visit_pair(kind: Val, x: Val, stk: Val, vals: Val) -> Val {
+// local
+fn xa_nvl_visit_pair(kind: Val, x: Val, stk: Val, vals: Val) -> Val {
     if (kind >= 10) {
         xa_nvl_visit_qq_pair(kind, x, stk, vals)
     } else {
@@ -3322,7 +3431,8 @@ pub fn xa_nvl_visit_pair(kind: Val, x: Val, stk: Val, vals: Val) -> Val {
 }
 
 /// Dispatches literal normalization on pairs, raw vectors (to `__xa_vec_lit`), f64 atoms, and pass-through atoms.
-pub fn xa_nvl_visit(kind: Val, x: Val, stk: Val, vals: Val) -> Val {
+// local
+fn xa_nvl_visit(kind: Val, x: Val, stk: Val, vals: Val) -> Val {
     if pairp(x) {
         xa_nvl_visit_pair(kind, x, stk, vals)
     } else if vecp(x) {
@@ -3337,7 +3447,8 @@ pub fn xa_nvl_visit(kind: Val, x: Val, stk: Val, vals: Val) -> Val {
 
 /// Explicit-stack driver normalizing raw `#(...)` vectors and f64 literals identically across file and
 /// data-reader paths, reusing unchanged pairs by identity (`eq`) so shared datums never split.
-pub fn xa_nvl_loop(stk: Val, vals: Val) -> Val {
+// local
+fn xa_nvl_loop(stk: Val, vals: Val) -> Val {
     if stk.is_none() {
         head(vals)
     } else {
@@ -3436,7 +3547,8 @@ pub fn xa_forms_use_std_p(stk: Val) -> Val {
 
 /// Fused single-pass frontend scan flags: 1=has_vec/f64, 2=has_mod, 4=needs_mac, 8=has_uniq.
 /// Sets a feature bit in the fused frontend scan bitmask when `condp` holds.
-pub fn xa_fe_flag_set(flags: Val, bit: Val, condp: Val) -> Val {
+// local
+fn xa_fe_flag_set(flags: Val, bit: Val, condp: Val) -> Val {
     if (al_truthy(&(condp)) && ((flags & bit) == 0)) {
         (flags | bit)
     } else {
@@ -3445,7 +3557,8 @@ pub fn xa_fe_flag_set(flags: Val, bit: Val, condp: Val) -> Val {
 }
 
 /// Checks `case` datum key lists for raw vector/f64 literals to set frontend bit 1.
-pub fn xa_fe_case_keys_has_vec(cls: Val, flags: Val) -> Val {
+// local
+fn xa_fe_case_keys_has_vec(cls: Val, flags: Val) -> Val {
     if (!((flags & 1) == 0)) {
         flags
     } else if pairp(cls).is_none() {
@@ -3462,7 +3575,8 @@ pub fn xa_fe_case_keys_has_vec(cls: Val, flags: Val) -> Val {
 
 /// Validates `let`/`let*` binding names and type annotations against forbidden internal ops while pushing
 /// binding RHS expressions onto the frontend scan stack.
-pub fn xa_chk_let_bnds_raw(bnds: Val, acc: Val) -> Val {
+// local
+fn xa_chk_let_bnds_raw(bnds: Val, acc: Val) -> Val {
     if bnds.is_none() {
         acc
     } else if pairp(bnds).is_none() {
@@ -3501,7 +3615,8 @@ pub fn xa_chk_let_bnds_raw(bnds: Val, acc: Val) -> Val {
 }
 
 /// Flattens `cond` clause test and body expressions onto the frontend scan stack so `xa-fe-scan-expr` validates every subform.
-pub fn xa_chk_cond_cls_raw(cls: Val, acc: Val) -> Val {
+// local
+fn xa_chk_cond_cls_raw(cls: Val, acc: Val) -> Val {
     if cls.is_none() {
         acc
     } else if pairp(cls).is_none() {
@@ -3517,7 +3632,8 @@ pub fn xa_chk_cond_cls_raw(cls: Val, acc: Val) -> Val {
 }
 
 /// Pushes `case` clause body expressions (skipping literal key datums) onto the frontend scan stack for `xa-fe-scan-expr`.
-pub fn xa_chk_case_cls_raw(cls: Val, acc: Val) -> Val {
+// local
+fn xa_chk_case_cls_raw(cls: Val, acc: Val) -> Val {
     if cls.is_none() {
         acc
     } else if pairp(cls).is_none() {
@@ -3534,7 +3650,8 @@ pub fn xa_chk_case_cls_raw(cls: Val, acc: Val) -> Val {
 
 /// Explicit-stack expression validator and feature-flag scanner for non-top-level forms; checks special-form
 /// shapes/forbidden symbols and tracks literal-normalization (bit 1) and macro-expansion (bit 4) flags.
-pub fn xa_fe_scan_expr(stk: Val, flags: Val) -> Val {
+// local
+fn xa_fe_scan_expr(stk: Val, flags: Val) -> Val {
     if stk.is_none() {
         flags
     } else {
@@ -3674,7 +3791,8 @@ pub fn xa_fe_scan_expr(stk: Val, flags: Val) -> Val {
 }
 
 /// Fused frontend validator/scanner for top-level `def`/`defun` forms checking internal ops, types, and pass-need flags.
-pub fn xa_fe_scan_defun(hn: Val, args: Val, rem: Val, flags: Val) -> Val {
+// local
+fn xa_fe_scan_defun(hn: Val, args: Val, rem: Val, flags: Val) -> Val {
     let isgen = (pairp(args) && pairp(head(args)));
     let fn_ = (if pairp(args) { xa_def_hdr_name(head(args)) } else { None });
     let f0 = xa_fe_flag_set(flags, 4, (if al_truthy(&(isgen)) { isgen } else { ((hn == "def") || (hn == "def-")) }));
@@ -3893,7 +4011,8 @@ pub fn xa_fe_scan_form_b(hd: Val, hn: Val, args: Val, istop: Val, rem: Val, flag
 }
 
 /// Runs shape, duplicate-binder, and fused frontend checks on one compound form.
-pub fn xa_fe_scan_form(hd: Val, hn: Val, args: Val, istop: Val, rem: Val, flags: Val) -> Val {
+// local
+fn xa_fe_scan_form(hd: Val, hn: Val, args: Val, istop: Val, rem: Val, flags: Val) -> Val {
     let _shape = xa_chk_shape_form(hn, args);
     if (hn == "quote") {
         let f1 = xa_fe_flag_set(flags, 1, (if ((flags & 1) == 0) { xa_nvl_has_vec(args) } else { None }));
@@ -3913,7 +4032,8 @@ pub fn xa_fe_scan_form(hd: Val, hn: Val, args: Val, istop: Val, rem: Val, flags:
 
 /// Selectively normalizes vector/f64 literals per top-level form via `xa-nvl-loop`, skipping forms that
 /// contain none and falling back on improper lists.
-pub fn xa_nvl_forms_loop(xs: Val, orig: Val, acc: Val) -> Val {
+// local
+fn xa_nvl_forms_loop(xs: Val, orig: Val, acc: Val) -> Val {
     if xs.is_none() {
         reverse(acc)
     } else if pairp(xs) {
@@ -3936,7 +4056,8 @@ pub fn xa_nvl_forms(forms0: Val) -> Val {
 }
 
 /// Explicit-stack single-pass frontend scan validating user forms and computing `(vec|mod|mac|uniq)` feature flags.
-pub fn xa_fe_scan_loop(stk: Val, flags: Val) -> Val {
+// local
+fn xa_fe_scan_loop(stk: Val, flags: Val) -> Val {
     if stk.is_none() {
         flags
     } else {
@@ -4001,7 +4122,8 @@ pub fn xa_fe_scan_forms_opts(forms: Val, allow_stash: Val) -> Val {
 
 /// Scans reversed top-level forms one by one in the exact order `xa-chk-push-exprs` pops them, recording which
 /// individual forms set flag bit 1 (vector/f64 literal) so `xa-nvl-loop` skips all remaining forms.
-pub fn xa_fe_scan_rev_forms(rforms: Val, base_flags: Val, all_flags: Val, tagged: Val) -> Val {
+// local
+fn xa_fe_scan_rev_forms(rforms: Val, base_flags: Val, all_flags: Val, tagged: Val) -> Val {
     if rforms.is_none() {
         cons(all_flags, tagged)
     } else {
@@ -4012,7 +4134,8 @@ pub fn xa_fe_scan_rev_forms(rforms: Val, base_flags: Val, all_flags: Val, tagged
 }
 
 /// Rebuilds top-level forms from `(form . has-vec)` tags, normalizing only forms that flagged bit 1.
-pub fn xa_nvl_apply_tagged(tagged: Val, acc: Val) -> Val {
+// local
+fn xa_nvl_apply_tagged(tagged: Val, acc: Val) -> Val {
     if tagged.is_none() {
         reverse(acc)
     } else {

@@ -85,12 +85,14 @@ export function xaAirRaParcopyStartsWithP(s: unknown, pfx: unknown): unknown {
 }
 
 /** Checks whether an ASCII code point is a decimal digit `'0'..'9'`. */
-export function xaAirRaParcopyDigitP(cc: unknown): unknown {
+// local
+function xaAirRaParcopyDigitP(cc: unknown): unknown {
   return (al_bool((cc >= 48n)) && al_bool((cc <= 57n)));
 }
 
 /** Identifies 128-bit+ SIMD locations (tagged SIMD slots, `ymm*`/`zmm*`, or AArch64 `q*`/`v*` regs). */
-export function xaAirRaParcopySimdLocP(loc: unknown): unknown {
+// local
+function xaAirRaParcopySimdLocP(loc: unknown): unknown {
   if (pairp(loc)) {
     return (
       al_eq(head(loc), sym("simd-slot")) ||
@@ -121,7 +123,8 @@ export function xaAirRaParcopySimdLocP(loc: unknown): unknown {
 }
 
 /** True when the list `xs` has at most `k` elements; walks at most k+1 cells. */
-export function xaAirRaLenLeP(xs: unknown, k: unknown): unknown {
+// local
+function xaAirRaLenLeP(xs: unknown, k: unknown): unknown {
   if ((xs === null)) {
     return true;
   } else if ((k <= 0n)) {
@@ -135,7 +138,8 @@ export function xaAirRaLenLeP(xs: unknown, k: unknown): unknown {
  * xa-air-ra-parcopy-validate for a short copy list: the destinations seen so far live in a list compared with `equal`,
  * as the map keys compare, so the verdict and its order are unchanged without hashing every location.
  */
-export function xaAirRaParcopyValidateL(copies: unknown, tmpReg: unknown, seen: unknown): unknown {
+// local
+function xaAirRaParcopyValidateL(copies: unknown, tmpReg: unknown, seen: unknown): unknown {
   if ((copies === null)) {
     return null;
   } else {
@@ -153,7 +157,8 @@ export function xaAirRaParcopyValidateL(copies: unknown, tmpReg: unknown, seen: 
 }
 
 /** Rejects parallel copies that touch the reserved cycle-break temp register or assign the same destination twice. */
-export function xaAirRaParcopyValidate(copies: unknown, tmpReg: unknown, dsts: unknown): unknown {
+// local
+function xaAirRaParcopyValidate(copies: unknown, tmpReg: unknown, dsts: unknown): unknown {
   if ((copies === null)) {
     return null;
   } else {
@@ -171,7 +176,8 @@ export function xaAirRaParcopyValidate(copies: unknown, tmpReg: unknown, dsts: u
 }
 
 /** Drops trivial `dst == src` identity moves before parallel-copy scheduling. */
-export function xaAirRaParcopyFilterSelf(copies: unknown, acc: unknown): unknown {
+// local
+function xaAirRaParcopyFilterSelf(copies: unknown, acc: unknown): unknown {
   if ((copies === null)) {
     return reverse(acc);
   } else {
@@ -185,7 +191,8 @@ export function xaAirRaParcopyFilterSelf(copies: unknown, acc: unknown): unknown
  * names `xmm*`/`ymm*`/`zmm*` and `d`/`q`/`v` followed by a digit (`simd-loc-p` or `fp-reg-p`, dispatched on the
  * first character so general-purpose register names cost one test).
  */
-export function xaAirRaParcopyFpSimdP(loc: unknown): unknown {
+// local
+function xaAirRaParcopyFpSimdP(loc: unknown): unknown {
   if (pairp(loc)) {
     return xaAirRaParcopySimdLocP(loc);
   } else if (stringp(loc)) {
@@ -212,7 +219,8 @@ export function xaAirRaParcopyFpSimdP(loc: unknown): unknown {
 }
 
 /** Checks whether an FP/SIMD copy partition touches any 16-byte SIMD location to select wide scratch temporaries. */
-export function xaAirRaParcopyHasSimdP(copies: unknown): unknown {
+// local
+function xaAirRaParcopyHasSimdP(copies: unknown): unknown {
   if ((copies === null)) {
     return null;
   } else if ((al_truthy(xaAirRaParcopySimdLocP(head(head(copies)))) ||
@@ -227,7 +235,8 @@ export function xaAirRaParcopyHasSimdP(copies: unknown): unknown {
  * Checks whether a copy partition names a 256-bit "ymm" register (x86-64 edges carrying AVX vectors), whose cycles
  * must break through the 32-byte `ymm-tmp` rather than a 16-byte temp.
  */
-export function xaAirRaParcopyHasYmmP(copies: unknown): unknown {
+// local
+function xaAirRaParcopyHasYmmP(copies: unknown): unknown {
   if ((copies === null)) {
     return null;
   } else if (((stringp(head(head(copies))) && al_truthy(xaAirRaParcopyStartsWithP(head(head(copies)), "ymm"))) ||
@@ -239,7 +248,8 @@ export function xaAirRaParcopyHasYmmP(copies: unknown): unknown {
 }
 
 /** Splits parallel copies into initial FP/SIMD and GPR buckets while seeding the set of FP/SIMD-touched locations. */
-export function xaAirRaParcopySeed(copies: unknown, fpLocs: unknown, fpSimdAcc: unknown, gprAcc: unknown): unknown {
+// local
+function xaAirRaParcopySeed(copies: unknown, fpLocs: unknown, fpSimdAcc: unknown, gprAcc: unknown): unknown {
   if ((copies === null)) {
     return [fpLocs, fpSimdAcc, reverse(gprAcc)];
   } else {
@@ -255,7 +265,8 @@ export function xaAirRaParcopySeed(copies: unknown, fpLocs: unknown, fpSimdAcc: 
 }
 
 /** Iterates transitive closure over shared slots so any move touching an FP/SIMD-connected slot stays in the FP/SIMD partition. */
-export function xaAirRaParcopyExpand(rem: unknown, fpLocs: unknown, fpSimdAcc: unknown, gprAcc: unknown, changed: unknown): unknown {
+// local
+function xaAirRaParcopyExpand(rem: unknown, fpLocs: unknown, fpSimdAcc: unknown, gprAcc: unknown, changed: unknown): unknown {
   if ((rem === null)) {
     if (al_truthy(changed)) {
       return xaAirRaParcopyExpand(reverse(gprAcc), fpLocs, fpSimdAcc, null, null);
@@ -278,7 +289,8 @@ export function xaAirRaParcopyExpand(rem: unknown, fpLocs: unknown, fpSimdAcc: u
  * Partition GPR vs unified FP/SIMD moves (with transitive slot-closure so shared raw-slots stay together); without an
  * FP/SIMD move no location can join that partition, so the closure is skipped.
  */
-export function xaAirRaParcopyPartition(copies: unknown): unknown {
+// local
+function xaAirRaParcopyPartition(copies: unknown): unknown {
   const seeded = xaAirRaParcopySeed(copies, new Map(), null, null);
   if ((nth(1n, seeded) === null)) {
     return [nth(2n, seeded), null];
@@ -288,7 +300,8 @@ export function xaAirRaParcopyPartition(copies: unknown): unknown {
 }
 
 /** Counts how many pending parallel copies still read each source location to find safe overwrite targets. */
-export function xaAirRaParcopySrcCounts(rem: unknown, counts: unknown): unknown {
+// local
+function xaAirRaParcopySrcCounts(rem: unknown, counts: unknown): unknown {
   if ((rem === null)) {
     return counts;
   } else {
@@ -299,7 +312,8 @@ export function xaAirRaParcopySrcCounts(rem: unknown, counts: unknown): unknown 
 }
 
 /** Finds a pending copy whose destination has zero remaining readers so it can be emitted without clobbering live inputs. */
-export function xaAirRaParcopyFindReady(rem: unknown, counts: unknown, prevRev: unknown): unknown {
+// local
+function xaAirRaParcopyFindReady(rem: unknown, counts: unknown, prevRev: unknown): unknown {
   if ((rem === null)) {
     return null;
   } else {
@@ -317,7 +331,8 @@ export function xaAirRaParcopyFindReady(rem: unknown, counts: unknown, prevRev: 
  * xa-air-ra-parcopy-find-ready for a short pending list `all`: a copy is ready when no pending copy reads its
  * destination (a zero source count), found by scanning instead of building the count map; same pick and order.
  */
-export function xaAirRaParcopyFindReadyL(rem: unknown, all: unknown, prevRev: unknown): unknown {
+// local
+function xaAirRaParcopyFindReadyL(rem: unknown, all: unknown, prevRev: unknown): unknown {
   if ((rem === null)) {
     return null;
   } else {
@@ -331,7 +346,8 @@ export function xaAirRaParcopyFindReadyL(rem: unknown, all: unknown, prevRev: un
 }
 
 /** Picks a slot-targeted copy within a cycle so x86-64 can break memory cycles via `scratch-slot` instead of starving `r11`. */
-export function xaAirRaParcopyFindSlotPair(rem: unknown): unknown {
+// local
+function xaAirRaParcopyFindSlotPair(rem: unknown): unknown {
   if ((rem === null)) {
     return null;
   } else if (al_truthy(xaAirRaParcopySlotP(head(head(rem))))) {
@@ -342,7 +358,8 @@ export function xaAirRaParcopyFindSlotPair(rem: unknown): unknown {
 }
 
 /** Redirects all pending copies reading `old-src` to read from the cycle-break temporary `new-src`. */
-export function xaAirRaParcopyRewriteSrc(rem: unknown, oldSrc: unknown, newSrc: unknown, acc: unknown): unknown {
+// local
+function xaAirRaParcopyRewriteSrc(rem: unknown, oldSrc: unknown, newSrc: unknown, acc: unknown): unknown {
   if ((rem === null)) {
     return reverse(acc);
   } else {
@@ -352,7 +369,8 @@ export function xaAirRaParcopyRewriteSrc(rem: unknown, oldSrc: unknown, newSrc: 
 }
 
 /** Emit move lowering mem-to-mem via `mem-tmp` (never emitting mem-to-mem directly!) */
-export function xaAirRaParcopyEmitMov(dst: unknown, src: unknown, memTmp: unknown, acc: unknown): unknown {
+// local
+function xaAirRaParcopyEmitMov(dst: unknown, src: unknown, memTmp: unknown, acc: unknown): unknown {
   if ((al_truthy(xaAirRaParcopySlotP(dst)) && al_truthy(xaAirRaParcopySlotP(src)))) {
     return cons([sym("mov"), dst, memTmp], cons([sym("mov"), memTmp, src], acc));
   } else {
@@ -361,7 +379,8 @@ export function xaAirRaParcopyEmitMov(dst: unknown, src: unknown, memTmp: unknow
 }
 
 /** The pending copy of `rem` reading location `loc`, or nil. */
-export function xaAirRaParcopyReader(rem: unknown, loc: unknown): unknown {
+// local
+function xaAirRaParcopyReader(rem: unknown, loc: unknown): unknown {
   if ((rem === null)) {
     return null;
   } else if (al_equal(tail(head(rem)), loc)) {
@@ -375,7 +394,8 @@ export function xaAirRaParcopyReader(rem: unknown, loc: unknown): unknown {
  * True when the cycle from copy `p` (each destination read by the next pending copy, back to `p0`, at most `k` steps)
  * holds a slot-to-slot copy, or is no simple cycle, so the memory temp `r11` cannot hold its broken value.
  */
-export function xaAirRaParcopyCycleM2mP(rem: unknown, p0: unknown, p: unknown, k: unknown): unknown {
+// local
+function xaAirRaParcopyCycleM2mP(rem: unknown, p0: unknown, p: unknown, k: unknown): unknown {
   const nx = xaAirRaParcopyReader(rem, head(p));
   if (((nx === null) || (k <= 0n))) {
     return true;
@@ -394,7 +414,8 @@ export function xaAirRaParcopyCycleM2mP(rem: unknown, p0: unknown, p: unknown, k
  * only for a cycle without a slot-to-slot copy, since only that cycle's copies run while it holds the broken value.
  * `m2m` is 'unknown until the cycle is walked; nil when no register may.
  */
-export function xaAirRaParcopyPickRtmp(rem: unknown, p0: unknown, rtmps: unknown, m2m: unknown): unknown {
+// local
+function xaAirRaParcopyPickRtmp(rem: unknown, p0: unknown, rtmps: unknown, m2m: unknown): unknown {
   if ((rtmps === null)) {
     return null;
   } else if (al_truthy(tail(head(rtmps)))) {
@@ -409,7 +430,8 @@ export function xaAirRaParcopyPickRtmp(rem: unknown, p0: unknown, rtmps: unknown
 }
 
 /** True when a copy of `copies` reads or writes location `loc`. */
-export function xaAirRaParcopyTouchesP(copies: unknown, loc: unknown): unknown {
+// local
+function xaAirRaParcopyTouchesP(copies: unknown, loc: unknown): unknown {
   if ((copies === null)) {
     return null;
   } else if ((al_equal(head(head(copies)), loc) || al_equal(tail(head(copies)), loc))) {
@@ -425,7 +447,8 @@ export function xaAirRaParcopyTouchesP(copies: unknown, loc: unknown): unknown {
  * and one exists, else the first pending copy's; its temp is a register of `rtmps` (xa-air-ra-parcopy-pick-rtmp) when
  * one may, else `slot-cycle-tmp` at that slot or `cycle-tmp` (A64 x16 while x17 moves mem-to-mem, or fp/simd temps).
  */
-export function xaAirRaParcopyLoop(rem: unknown, cycleTmp: unknown, memTmp: unknown, slotCycleTmp: unknown, rtmps: unknown, steps: unknown, maxSteps: unknown, acc: unknown): unknown {
+// local
+function xaAirRaParcopyLoop(rem: unknown, cycleTmp: unknown, memTmp: unknown, slotCycleTmp: unknown, rtmps: unknown, steps: unknown, maxSteps: unknown, acc: unknown): unknown {
   if ((rem === null)) {
     return reverse(acc);
   } else if ((steps >= maxSteps)) {
@@ -454,7 +477,8 @@ export function xaAirRaParcopyLoop(rem: unknown, cycleTmp: unknown, memTmp: unkn
 }
 
 /** Runs the parallel-copy scheduler on one non-empty class partition with a `4*(N+1)` step bound. */
-export function xaAirRaParcopyRunPart(part: unknown, cycleTmp: unknown, memTmp: unknown, slotCycleTmp: unknown, rtmps: unknown): unknown {
+// local
+function xaAirRaParcopyRunPart(part: unknown, cycleTmp: unknown, memTmp: unknown, slotCycleTmp: unknown, rtmps: unknown): unknown {
   if ((part === null)) {
     return null;
   } else {
@@ -665,7 +689,8 @@ export function xaAirRaInFlagPostP(pos: unknown, flagRanges: unknown): unknown {
 }
 
 /** Advances a sorted flag-range cursor past ranges that ended strictly before `pos` for amortized-O(1) queries. */
-export function xaAirRaAdvanceFr(pos: unknown, frs: unknown): unknown {
+// local
+function xaAirRaAdvanceFr(pos: unknown, frs: unknown): unknown {
   if ((pairp(frs) && (tail(head(frs)) < pos))) {
     return xaAirRaAdvanceFr(pos, tail(frs));
   } else {
@@ -674,7 +699,8 @@ export function xaAirRaAdvanceFr(pos: unknown, frs: unknown): unknown {
 }
 
 /** Fast sorted-cursor flag-liveness test (`fstart < pos <= fend`) for pre-instruction moves. */
-export function xaAirRaInFlagPreSortedP(pos: unknown, frs: unknown): unknown {
+// local
+function xaAirRaInFlagPreSortedP(pos: unknown, frs: unknown): unknown {
   if ((frs === null)) {
     return null;
   } else {
@@ -690,7 +716,8 @@ export function xaAirRaInFlagPreSortedP(pos: unknown, frs: unknown): unknown {
 }
 
 /** Fast sorted-cursor flag-liveness test (`fstart < pos < fend`) for post-instruction moves. */
-export function xaAirRaInFlagPostSortedP(pos: unknown, frs: unknown): unknown {
+// local
+function xaAirRaInFlagPostSortedP(pos: unknown, frs: unknown): unknown {
   if ((frs === null)) {
     return null;
   } else {
@@ -710,7 +737,8 @@ export function xaAirRaInFlagPostSortedP(pos: unknown, frs: unknown): unknown {
  * Calls and default safepoints (safepoints without explicit clobbers) share one sorted vector
  * for all scratch+fp regs instead of duplicating & sorting 24+ times per function.
  */
-export function xaAirRaClobAddRegs(regs: unknown, pos: unknown, cmap: unknown): unknown {
+// local
+function xaAirRaClobAddRegs(regs: unknown, pos: unknown, cmap: unknown): unknown {
   if ((regs === null)) {
     return cmap;
   } else {
@@ -721,7 +749,8 @@ export function xaAirRaClobAddRegs(regs: unknown, pos: unknown, cmap: unknown): 
 }
 
 /** Records instruction-specific clobber lists and tracks which positions supplied explicit clobbers. */
-export function xaAirRaClobAddExplicit(clobList: unknown, tgtAll: unknown, allPtr: unknown, allPos: unknown, cmap: unknown, posM: unknown): unknown {
+// local
+function xaAirRaClobAddExplicit(clobList: unknown, tgtAll: unknown, allPtr: unknown, allPos: unknown, cmap: unknown, posM: unknown): unknown {
   if ((clobList === null)) {
     return [cmap, posM, reverse(allPos)];
   } else {
@@ -739,7 +768,8 @@ export function xaAirRaClobAddExplicit(clobList: unknown, tgtAll: unknown, allPt
 }
 
 /** Applies default caller-saved clobbers at safepoints that did not declare an explicit clobber list. */
-export function xaAirRaClobFilterSps(sps: unknown, explicitPosM: unknown, acc: unknown): unknown {
+// local
+function xaAirRaClobFilterSps(sps: unknown, explicitPosM: unknown, acc: unknown): unknown {
   if ((sps === null)) {
     return reverse(acc);
   } else {
@@ -753,7 +783,8 @@ export function xaAirRaClobFilterSps(sps: unknown, explicitPosM: unknown, acc: u
 }
 
 /** Checks whether an integer list is already strictly ascending after `prev`. */
-export function xaAirRaStrictAscLoop(xs: unknown, prev: unknown): unknown {
+// local
+function xaAirRaStrictAscLoop(xs: unknown, prev: unknown): unknown {
   if ((xs === null)) {
     return true;
   } else if ((head(xs) <= prev)) {
@@ -777,7 +808,8 @@ export function xaAirRaEnsureIset(xs: unknown): unknown {
 }
 
 /** Sorts, deduplicates, and converts each register's clobber positions into a binary-searchable vector. */
-export function xaAirRaClobFinalizeRegs(regs: unknown, cmap: unknown, out: unknown): unknown {
+// local
+function xaAirRaClobFinalizeRegs(regs: unknown, cmap: unknown, out: unknown): unknown {
   if ((regs === null)) {
     return out;
   } else {
@@ -820,7 +852,8 @@ export function xaAirRaBuildClobMap(target: unknown, safepoints: unknown, calls:
  * Groups soft fixed-operand uses `(reg pos . vid)` (latest first) into `reg -> ((pos . vid) ...)` lists in ascending
  * position order.
  */
-export function xaAirRaSoftGroup(evs: unknown, m: unknown): unknown {
+// local
+function xaAirRaSoftGroup(evs: unknown, m: unknown): unknown {
   if ((evs === null)) {
     return m;
   } else {
@@ -876,7 +909,8 @@ export function xaAirRaRegClobberedP(preg: unknown, s: unknown, e: unknown, clob
  * Walks crossed positions `ps`: a call or default safepoint (in `csp-v`) clobbers every scratch/FP register (`all-p`),
  * an explicit clobber list only the registers indexed in `ev`.
  */
-export function xaAirRaRegClobberedAtLoop(ps: unknown, allP: unknown, cspV: unknown, ev: unknown): unknown {
+// local
+function xaAirRaRegClobberedAtLoop(ps: unknown, allP: unknown, cspV: unknown, ev: unknown): unknown {
   if ((ps === null)) {
     return null;
   } else if ((al_truthy(allP) && al_truthy(xaAirRaVecHasP(cspV, head(ps))))) {
@@ -889,7 +923,8 @@ export function xaAirRaRegClobberedAtLoop(ps: unknown, allP: unknown, cspV: unkn
 }
 
 /** True when physical register `preg` is clobbered at any of the positions in `ps`. */
-export function xaAirRaRegClobberedAtP(preg: unknown, ps: unknown, clobMap: unknown): unknown {
+// local
+function xaAirRaRegClobberedAtP(preg: unknown, ps: unknown, clobMap: unknown): unknown {
   if ((ps === null)) {
     return null;
   } else {
@@ -932,7 +967,8 @@ export function xaAirRaRangesMeetP(a: unknown, b: unknown): unknown {
 }
 
 /** True when ascending range list `a` intersects single closed range `[lo, hi]`. */
-export function xaAirRaRangesMeet1P(a: unknown, lo: unknown, hi: unknown): unknown {
+// local
+function xaAirRaRangesMeet1P(a: unknown, lo: unknown, hi: unknown): unknown {
   if ((a === null)) {
     return null;
   } else if ((tail(head(a)) < lo)) {
@@ -945,7 +981,8 @@ export function xaAirRaRangesMeet1P(a: unknown, lo: unknown, hi: unknown): unkno
 }
 
 /** Fast-path occupancy fit check for a single closed range `[lo, hi]`. */
-export function xaAirRaLxFits1P(occ: unknown, lo: unknown, hi: unknown): unknown {
+// local
+function xaAirRaLxFits1P(occ: unknown, lo: unknown, hi: unknown): unknown {
   if ((occ === null)) {
     return true;
   } else {
@@ -984,7 +1021,8 @@ export function xaAirRaLxFitsP(occ: unknown, rs: unknown, s: unknown): unknown {
 }
 
 /** True when every unexpired occupant of `occ` whose ranges meet `rs` belongs to copy class `cls` (it holds the same bits). */
-export function xaAirRaLxFitsClassP(occ: unknown, rs: unknown, s: unknown, cls: unknown): unknown {
+// local
+function xaAirRaLxFitsClassP(occ: unknown, rs: unknown, s: unknown, cls: unknown): unknown {
   if ((occ === null)) {
     return true;
   } else if (((head(head(occ)) >= s) &&
@@ -1000,7 +1038,8 @@ export function xaAirRaLxFitsClassP(occ: unknown, rs: unknown, s: unknown, cls: 
  * True when pure copy `iv` may take its source's register (occupancy `occ`): it crosses no call, safepoint, or cold
  * safepoint (explicit arithmetic clobbers are excluded by `cm` at the caller) and conflicts only with its copy class.
  */
-export function xaAirRaLxCopyFitsP(occ: unknown, iv: unknown, rs: unknown, s: unknown): unknown {
+// local
+function xaAirRaLxCopyFitsP(occ: unknown, iv: unknown, rs: unknown, s: unknown): unknown {
   const r = xaAirRaIvCroot(iv);
   return (
     (!(r === null))
@@ -1014,7 +1053,8 @@ export function xaAirRaLxCopyFitsP(occ: unknown, iv: unknown, rs: unknown, s: un
 }
 
 /** Unexpired occupants (span end at or after `s`) of an occupancy list (reversed). */
-export function xaAirRaOccLive(occ: unknown, s: unknown, acc: unknown): unknown {
+// local
+function xaAirRaOccLive(occ: unknown, s: unknown, acc: unknown): unknown {
   if ((occ === null)) {
     return acc;
   } else if ((head(head(occ)) < s)) {
@@ -1344,13 +1384,15 @@ export function xaAirRaLxSpillHomesOpt(st: unknown, allowGcP: unknown, holeOk: u
 }
 
 /** Adds `delta` to `vid`'s accumulated spill weight in `wm`. */
-export function xaAirRaWAdd(vid: unknown, delta: unknown, wm: unknown): unknown {
+// local
+function xaAirRaWAdd(vid: unknown, delta: unknown, wm: unknown): unknown {
   const cur = (wm.get(vid) ?? null);
   return mapPut(wm, vid, ((cur === null) ? delta : al_wrap((cur + delta))));
 }
 
 /** Adds `delta` spill weight for every operand vreg in `opnds`. */
-export function xaAirRaWOpnds(opnds: unknown, delta: unknown, wm: unknown): unknown {
+// local
+function xaAirRaWOpnds(opnds: unknown, delta: unknown, wm: unknown): unknown {
   if ((opnds === null)) {
     return wm;
   } else {
@@ -1359,7 +1401,8 @@ export function xaAirRaWOpnds(opnds: unknown, delta: unknown, wm: unknown): unkn
 }
 
 /** Adds `delta` spill weight for every vreg ID in `vids`. */
-export function xaAirRaWVids(vids: unknown, delta: unknown, wm: unknown): unknown {
+// local
+function xaAirRaWVids(vids: unknown, delta: unknown, wm: unknown): unknown {
   if ((vids === null)) {
     return wm;
   } else {
@@ -1371,7 +1414,8 @@ export function xaAirRaWVids(vids: unknown, delta: unknown, wm: unknown): unknow
  * Adds `delta` spill weight for source and destination vregs of edge-copy pairs; a self-copy (a loop-invariant value
  * passed back unchanged) emits no move and adds nothing.
  */
-export function xaAirRaWEcPairs(pairs: unknown, delta: unknown, wm: unknown): unknown {
+// local
+function xaAirRaWEcPairs(pairs: unknown, delta: unknown, wm: unknown): unknown {
   if ((pairs === null)) {
     return wm;
   } else {
@@ -1381,7 +1425,8 @@ export function xaAirRaWEcPairs(pairs: unknown, delta: unknown, wm: unknown): un
 }
 
 /** Adds `delta` spill weight across all outgoing edge copies of a block. */
-export function xaAirRaWEcs(ecs: unknown, delta: unknown, wm: unknown): unknown {
+// local
+function xaAirRaWEcs(ecs: unknown, delta: unknown, wm: unknown): unknown {
   if ((ecs === null)) {
     return wm;
   } else {
@@ -1390,7 +1435,8 @@ export function xaAirRaWEcs(ecs: unknown, delta: unknown, wm: unknown): unknown 
 }
 
 /** Accumulates per-vreg spill weights across one block's MIR instructions. */
-export function xaAirRaWInsts(minsts: unknown, i: unknown, n: unknown, bw: unknown, wm: unknown): unknown {
+// local
+function xaAirRaWInsts(minsts: unknown, i: unknown, n: unknown, bw: unknown, wm: unknown): unknown {
   if ((i >= n)) {
     return wm;
   } else {
@@ -1610,7 +1656,8 @@ export function xaAirRaIvWeight(vid: unknown, weightM: unknown): unknown {
 }
 
 /** Latest end below `s` among the occupants of `occ` (the ones xa-air-ra-occ-live drops), at least `m`. */
-export function xaAirRaOccDroppedMax(occ: unknown, s: unknown, m: unknown): unknown {
+// local
+function xaAirRaOccDroppedMax(occ: unknown, s: unknown, m: unknown): unknown {
   if ((occ === null)) {
     return m;
   } else if ((head(head(occ)) < s)) {
@@ -1788,7 +1835,8 @@ export function xaAirRaParamPrefs(params: unknown, vregs: unknown, target: unkno
  * Stores a soft register preference in slot 10 of the intervals in pref-m, copying only the list prefix
  * up to the last annotated interval (left counts the preferences still to place).
  */
-export function xaAirRaAddPrefs(ivs: unknown, prefM: unknown, left: unknown, acc: unknown): unknown {
+// local
+function xaAirRaAddPrefs(ivs: unknown, prefM: unknown, left: unknown, acc: unknown): unknown {
   if (((ivs === null) || (left <= 0n))) {
     return xaRevPrepend(acc, ivs);
   } else {
@@ -1803,7 +1851,8 @@ export function xaAirRaAddPrefs(ivs: unknown, prefM: unknown, left: unknown, acc
 }
 
 /** Attaches entry-parameter preferences so parameters stay in their incoming registers when those are free. */
-export function xaAirRaPreferEntryParams(ivs: unknown, mfn: unknown, target: unknown): unknown {
+// local
+function xaAirRaPreferEntryParams(ivs: unknown, mfn: unknown, target: unknown): unknown {
   const blks = al_vec_ref(mfn, 3n);
   const params = ((al_len(blks) > 0n) ? al_vec_ref(al_vec_ref(blks, 0n), 3n) : null);
   const prefM = (
@@ -1826,7 +1875,8 @@ export function xaAirRaPreferEntryParams(ivs: unknown, mfn: unknown, target: unk
  * `rp` (xa-air-ra-raw-pressure, nil when the scratch registers never run short inside a loop) and the copy classes of
  * `ivs` with a raw member (xa-air-ra-lx-raw-copied).
  */
-export function xaAirRaLxContext(target: unknown, clobMap: unknown, allowGcP: unknown, allowRawRootP: unknown, masksP: unknown, rp: unknown, ivs: unknown): unknown {
+// local
+function xaAirRaLxContext(target: unknown, clobMap: unknown, allowGcP: unknown, allowRawRootP: unknown, masksP: unknown, rp: unknown, ivs: unknown): unknown {
   const names = xaAirRaTgtRegNames(target);
   const idxM = xaAirRaTgtRegIdxMap(target);
   const expM = al_vec_ref(clobMap, 2n);
@@ -1861,7 +1911,8 @@ export function xaAirRaLxContext(target: unknown, clobMap: unknown, allowGcP: un
  * Copy classes of the intervals `ivs` with a raw-integer member (`l.val.bits` of a `val`), as a set of class roots: such
  * a member shares its class's register only while the class stays out of the root registers, which raws never use.
  */
-export function xaAirRaLxRawCopied(ivs: unknown, m: unknown): unknown {
+// local
+function xaAirRaLxRawCopied(ivs: unknown, m: unknown): unknown {
   if ((ivs === null)) {
     return m;
   } else {
@@ -1893,7 +1944,8 @@ export function xaAirRaLxPosMasks(regs: unknown, expM: unknown, idxM: unknown, m
 }
 
 /** Adds register bit `bit` at every position of vector `v` from index `k`. */
-export function xaAirRaLxPosMasksV(v: unknown, k: unknown, bit: unknown, m: unknown): unknown {
+// local
+function xaAirRaLxPosMasksV(v: unknown, k: unknown, bit: unknown, m: unknown): unknown {
   if ((k >= al_len(v))) {
     return m;
   } else {
@@ -1904,7 +1956,8 @@ export function xaAirRaLxPosMasksV(v: unknown, k: unknown, bit: unknown, m: unkn
 }
 
 /** Vector of the soft fixed-operand `(pos . vid)` lists by register index (registers `names[i..n)`). */
-export function xaAirRaLxSoftVec(i: unknown, n: unknown, names: unknown, softM: unknown, acc: unknown): unknown {
+// local
+function xaAirRaLxSoftVec(i: unknown, n: unknown, names: unknown, softM: unknown, acc: unknown): unknown {
   if ((i >= n)) {
     return xaAirListToVec(reverse(acc));
   } else {
@@ -1934,7 +1987,8 @@ export function xaAirRaLxClobMask(iv: unknown, cx: unknown): unknown {
  * Clobber mask over ascending crossed positions `xp` (`csp-v`: call/default-safepoint positions clobbering the caller
  * mask `caller`; `pos-mask`: explicit clobbers by position, or nil).
  */
-export function xaAirRaLxXpMask(xp: unknown, cspV: unknown, posMask: unknown, caller: unknown, acc: unknown): unknown {
+// local
+function xaAirRaLxXpMask(xp: unknown, cspV: unknown, posMask: unknown, caller: unknown, acc: unknown): unknown {
   if ((xp === null)) {
     return acc;
   } else {
@@ -1946,7 +2000,8 @@ export function xaAirRaLxXpMask(xp: unknown, cspV: unknown, posMask: unknown, ca
 }
 
 /** Span-only clobber mask: bit i is set when xa-air-ra-reg-clobbered-p holds for register `names[i]` over the span. */
-export function xaAirRaLxSpanMask(iv: unknown, clobMap: unknown, names: unknown, i: unknown, acc: unknown): unknown {
+// local
+function xaAirRaLxSpanMask(iv: unknown, clobMap: unknown, names: unknown, i: unknown, acc: unknown): unknown {
   if ((i >= al_len(names))) {
     return acc;
   } else {
@@ -2032,7 +2087,8 @@ function xaAirRaCopyUi64v(src: unknown, i: bigint, n: bigint, dst: bigint[]): bi
   }
 }
 
-export function xaAirRaLsStep(iv: unknown, cx: unknown, st: unknown): unknown {
+// local
+function xaAirRaLsStep(iv: unknown, cx: unknown, st: unknown): unknown {
   const p0 = al_vec_ref(st, 5n);
   const pn = (Array.isArray(p0) ? al_len(p0) : al_len(p0));
   return xaAirRaLsLoopU([iv], cx, al_vec_ref(st, 0n), al_vec_ref(st, 1n), al_vec_ref(st, 2n), al_vec_ref(st, 3n), al_vec_ref(st, 4n), (Array.isArray(p0) ? p0 : xaAirRaCopyUi64v(p0, 0n, pn, new Array(al_idx(pn)).fill(-1n))));
@@ -2058,7 +2114,8 @@ function xaAirRaRpDiffRs(rs: unknown, dv: bigint[]): bigint[] {
  * (it shares its class root's register, xa-air-ra-lx-copy-fits-p), and a raw integer or a `val` live across no call or
  * safepoint.
  */
-export function xaAirRaRpScratchIvP(iv: unknown): unknown {
+// local
+function xaAirRaRpScratchIvP(iv: unknown): unknown {
   return (
     (al_vec_ref(iv, 2n) >= 0n)
       ? (
@@ -2446,7 +2503,8 @@ function xaAirRaLsRun(sortedIvs: unknown, cx: unknown, target: unknown, wst: unk
 }
 
 /** Collects the set of all physical registers actually assigned to at least one vreg. */
-export function xaAirRaCollectUsedRegsMap(vregs: readonly unknown[], i: bigint, n: bigint, locMap: ReadonlyMap<unknown, unknown>, usedM: XaAirRaStrSet): XaAirRaStrSet {
+// local
+function xaAirRaCollectUsedRegsMap(vregs: readonly unknown[], i: bigint, n: bigint, locMap: ReadonlyMap<unknown, unknown>, usedM: XaAirRaStrSet): XaAirRaStrSet {
   if ((i >= n)) {
     return usedM;
   } else {
@@ -2461,7 +2519,8 @@ export function xaAirRaCollectUsedRegsMap(vregs: readonly unknown[], i: bigint, 
 }
 
 /** Filters a target callee-saved register list down to registers used by the allocation, preserving canonical ABI order. */
-export function xaAirRaFilterOrderedUsed(regs: XaAirRaRegList, usedM: XaAirRaStrSet, acc: XaAirRaRegList): XaAirRaRegList {
+// local
+function xaAirRaFilterOrderedUsed(regs: XaAirRaRegList, usedM: XaAirRaStrSet, acc: XaAirRaRegList): XaAirRaRegList {
   if ((regs === null)) {
     return reverse(acc);
   } else {
@@ -2475,8 +2534,9 @@ export function xaAirRaFilterOrderedUsed(regs: XaAirRaRegList, usedM: XaAirRaStr
 }
 
 /** Shifts spilled `(gc-slot i)` indices up by `k` to reserve low GC slots `0..k-1` for callee-saved root registers. */
+// local
 /** @unique accM: !map */
-export function xaAirRaOffsetGcLocMap(vregs: unknown, i: unknown, n: unknown, k: unknown, locMap: unknown, accM: ReadonlyMap<unknown, unknown>, accList: unknown): unknown {
+function xaAirRaOffsetGcLocMap(vregs: unknown, i: unknown, n: unknown, k: unknown, locMap: unknown, accM: ReadonlyMap<unknown, unknown>, accList: unknown): unknown {
   if ((i >= n)) {
     return cons(accM, xaAirListToVec(reverse(accList)));
   } else {
@@ -2499,7 +2559,8 @@ export function xaAirRaOffsetGcLocMap(vregs: unknown, i: unknown, n: unknown, k:
  * - Post-inst: (def dvid (fixed preg)) where loc != preg -> (dpos, dvid, 'fixup-out, loc, preg, in-fl-post, 'mov-noflags)
  * - Post-inst: (def dvid non-fixed) where loc is a slot -> (dpos, dvid, 'spill, loc, 'scratch-tmp, in-fl-post, 'mov-noflags)
  */
-export function xaAirRaLowerUses(uses: unknown, ipos: unknown, locMap: unknown, inFlPre: unknown, acc: unknown): unknown {
+// local
+function xaAirRaLowerUses(uses: unknown, ipos: unknown, locMap: unknown, inFlPre: unknown, acc: unknown): unknown {
   if ((uses === null)) {
     return acc;
   } else {
@@ -2523,7 +2584,8 @@ export function xaAirRaLowerUses(uses: unknown, ipos: unknown, locMap: unknown, 
 }
 
 /** Emits pre-inst `tied-copy` moves and post-inst `fixup-out`/`spill` moves for each instruction's def operands. */
-export function xaAirRaLowerDefs(defs: unknown, uses: unknown, ipos: unknown, locMap: unknown, frCur: unknown, inFlPre: unknown, acc: unknown): unknown {
+// local
+function xaAirRaLowerDefs(defs: unknown, uses: unknown, ipos: unknown, locMap: unknown, frCur: unknown, inFlPre: unknown, acc: unknown): unknown {
   if ((defs === null)) {
     return acc;
   } else {
@@ -2564,7 +2626,8 @@ export function xaAirRaLowerDefs(defs: unknown, uses: unknown, ipos: unknown, lo
 }
 
 /** Walks one block's instructions in order to lower use and def operand constraints while tracking flag liveness. */
-export function xaAirRaLowerInsts(minsts: unknown, i: unknown, n: unknown, bstart: unknown, locMap: unknown, frCur: unknown, acc: unknown): unknown {
+// local
+function xaAirRaLowerInsts(minsts: unknown, i: unknown, n: unknown, bstart: unknown, locMap: unknown, frCur: unknown, acc: unknown): unknown {
   if ((i >= n)) {
     return cons(acc, frCur);
   } else {
@@ -2582,7 +2645,8 @@ export function xaAirRaLowerInsts(minsts: unknown, i: unknown, n: unknown, bstar
 }
 
 /** Runs the post-allocation constraint-lowering pass across all blocks in RPO order. */
-export function xaAirRaLowerConstraintsBlks(blks: unknown, ord: unknown, blkSpans: unknown, locMap: unknown, frCur: unknown, acc: unknown): unknown {
+// local
+function xaAirRaLowerConstraintsBlks(blks: unknown, ord: unknown, blkSpans: unknown, locMap: unknown, frCur: unknown, acc: unknown): unknown {
   if ((ord === null)) {
     return reverse(acc);
   } else {
@@ -2596,7 +2660,8 @@ export function xaAirRaLowerConstraintsBlks(blks: unknown, ord: unknown, blkSpan
 }
 
 /** Segregate 16-byte SIMD slots on 16-byte boundaries before 8-byte scalar slots */
-export function xaAirRaRawLayoutStats(i: unknown, rawNext: unknown, rawSizes: unknown, n16: unknown, n8: unknown): unknown {
+// local
+function xaAirRaRawLayoutStats(i: unknown, rawNext: unknown, rawSizes: unknown, n16: unknown, n8: unknown): unknown {
   if ((i >= rawNext)) {
     return cons(n16, n8);
   } else {
@@ -2611,7 +2676,8 @@ export function xaAirRaRawLayoutStats(i: unknown, rawNext: unknown, rawSizes: un
 }
 
 /** Pairs each saved GC root register with its dedicated low GC slot index `0..k-1`. */
-export function xaAirRaMkSavedRootSlots(roots: unknown, idx: unknown, acc: unknown): unknown {
+// local
+function xaAirRaMkSavedRootSlots(roots: unknown, idx: unknown, acc: unknown): unknown {
   if ((roots === null)) {
     return reverse(acc);
   } else {
@@ -2625,7 +2691,8 @@ export function xaAirRaMkSavedRootSlots(roots: unknown, idx: unknown, acc: unkno
  * - scrub-locs: locations of ALL val vregs born in closing-rid (regardless of linear position!)
  *               not live across ae-pos.
  */
-export function xaAirRaLiveAcrossAeLocs(ivs: unknown, aePos: unknown, locMap: unknown, accM: unknown): unknown {
+// local
+function xaAirRaLiveAcrossAeLocs(ivs: unknown, aePos: unknown, locMap: unknown, accM: unknown): unknown {
   if ((ivs === null)) {
     return accM;
   } else {
@@ -2699,7 +2766,8 @@ export function xaAirRaBuildScrubPlan(aeList: unknown, ivs: unknown, locMap: unk
  * Returns the suffix of `ord` whose first block's linear span `[lo, hi)` contains `pos` (nil when none does).
  * Arena exits are visited in ascending position order, so each lookup resumes from the previous suffix (O(B + E)).
  */
-export function xaAirRaFindPosBlkRest(ord: unknown, blkSpans: unknown, pos: unknown): unknown {
+// local
+function xaAirRaFindPosBlkRest(ord: unknown, blkSpans: unknown, pos: unknown): unknown {
   if ((ord === null)) {
     return null;
   } else {
@@ -2713,7 +2781,8 @@ export function xaAirRaFindPosBlkRest(ord: unknown, blkSpans: unknown, pos: unkn
 }
 
 /** Moves the pending arena-exit candidates read by `opnds` from `pend` into `live`; returns `(vec pend live)`. */
-export function xaAirRaAeMarkUses(opnds: unknown, pend: unknown, live: unknown): unknown {
+// local
+function xaAirRaAeMarkUses(opnds: unknown, pend: unknown, live: unknown): unknown {
   if ((opnds === null)) {
     return [pend, live];
   } else {
@@ -2727,7 +2796,8 @@ export function xaAirRaAeMarkUses(opnds: unknown, pend: unknown, live: unknown):
 }
 
 /** Drops the pending candidates redefined by `opnds` (block params or defs): they are dead on this path. */
-export function xaAirRaAeKillVids(vids: unknown, pend: unknown): unknown {
+// local
+function xaAirRaAeKillVids(vids: unknown, pend: unknown): unknown {
   if ((vids === null)) {
     return pend;
   } else if (pend.has(head(vids))) {
@@ -2741,7 +2811,8 @@ export function xaAirRaAeKillVids(vids: unknown, pend: unknown): unknown {
  * Scans `minsts[i..n-1]` once for every pending candidate (uses before defs, like the exact checker), stopping early
  * when nothing is pending; returns `(vec pend live steps)`.
  */
-export function xaAirRaAeMscan(minsts: unknown, i: unknown, n: unknown, pend: unknown, live: unknown, steps: unknown): unknown {
+// local
+function xaAirRaAeMscan(minsts: unknown, i: unknown, n: unknown, pend: unknown, live: unknown, steps: unknown): unknown {
   if (((i >= n) || (al_len(pend) === 0n))) {
     return [pend, live, steps];
   } else {
@@ -2753,7 +2824,8 @@ export function xaAirRaAeMscan(minsts: unknown, i: unknown, n: unknown, pend: un
 }
 
 /** Moves pending candidates read as sources by the outgoing edge-copy pairs `pairs` into `live`; returns `(vec pend live)`. */
-export function xaAirRaAeMarkEcPairs(pairs: unknown, pend: unknown, live: unknown): unknown {
+// local
+function xaAirRaAeMarkEcPairs(pairs: unknown, pend: unknown, live: unknown): unknown {
   if ((pairs === null)) {
     return [pend, live];
   } else {
@@ -2767,7 +2839,8 @@ export function xaAirRaAeMarkEcPairs(pairs: unknown, pend: unknown, live: unknow
 }
 
 /** Applies every outgoing edge-copy list of a block (they read at block end) to the pending set; returns `(vec pend live)`. */
-export function xaAirRaAeMarkEcs(ecs: unknown, pend: unknown, live: unknown): unknown {
+// local
+function xaAirRaAeMarkEcs(ecs: unknown, pend: unknown, live: unknown): unknown {
   if ((ecs === null)) {
     return [pend, live];
   } else {
@@ -2777,7 +2850,8 @@ export function xaAirRaAeMarkEcs(ecs: unknown, pend: unknown, live: unknown): un
 }
 
 /** Returns the keys `ks` of a pending set that were not yet propagated through a block entry (`seen-b` may be nil). */
-export function xaAirRaAeUnseen(ks: unknown, seenB: unknown, acc: unknown): unknown {
+// local
+function xaAirRaAeUnseen(ks: unknown, seenB: unknown, acc: unknown): unknown {
   if ((ks === null)) {
     return acc;
   } else if (((!(seenB === null)) && seenB.has(head(ks)))) {
@@ -2788,7 +2862,8 @@ export function xaAirRaAeUnseen(ks: unknown, seenB: unknown, acc: unknown): unkn
 }
 
 /** Adds the keys `ks` to the per-block seen set `seen-b` (nil when empty). */
-export function xaAirRaAeSeenAdd(ks: unknown, seenB: unknown): unknown {
+// local
+function xaAirRaAeSeenAdd(ks: unknown, seenB: unknown): unknown {
   if ((ks === null)) {
     return seenB;
   } else {
@@ -2801,7 +2876,8 @@ export function xaAirRaAeSeenAdd(ks: unknown, seenB: unknown): unknown {
  * at that block entry, so every (block, candidate) pair is scanned at most once. Returns `(vec live steps)`, or nil once
  * `steps` exceeds `budget` (the caller then falls back to the linear-span check).
  */
-export function xaAirRaAePassLoop(blks: unknown, wl: unknown, seen: unknown, live: unknown, ncand: unknown, steps: unknown, budget: unknown): unknown {
+// local
+function xaAirRaAePassLoop(blks: unknown, wl: unknown, seen: unknown, live: unknown, ncand: unknown, steps: unknown, budget: unknown): unknown {
   if (((wl === null) || (al_len(live) >= ncand))) {
     return [live, steps];
   } else if ((steps > budget)) {
@@ -2831,7 +2907,8 @@ export function xaAirRaAePassLoop(blks: unknown, wl: unknown, seen: unknown, liv
 }
 
 /** Steps the active catch stack through `minsts[i..lim-1]` (before an arena exit) and returns `(cstk . ce-rem)`. */
-export function xaAirRaAePostCstkPre(minsts: unknown, i: unknown, lim: unknown, cstk: unknown, ceRem: unknown): unknown {
+// local
+function xaAirRaAePostCstkPre(minsts: unknown, i: unknown, lim: unknown, cstk: unknown, ceRem: unknown): unknown {
   if ((i >= lim)) {
     return cons(cstk, ceRem);
   } else {
@@ -2872,7 +2949,8 @@ export function xaAirRaAePostAbnSuf(minsts: unknown, i: unknown, n: unknown, cst
  * Exact successor list reachable strictly after instruction index `i0 - 1` (`h.arena.exit`) in a block carrying
  * abnormal catch edges: all normal successors plus handlers active at calls or catches in `minsts[i0..n-1]`.
  */
-export function xaAirRaAePostSuccs(blk: unknown, inCstk: unknown, i0: unknown): unknown {
+// local
+function xaAirRaAePostSuccs(blk: unknown, inCstk: unknown, i0: unknown): unknown {
   const minsts = xaAirRaMblkMinsts(blk);
   const n = al_len(minsts);
   const iLim = ((i0 < 0n) ? 0n : ((i0 > n) ? n : i0));
@@ -2887,7 +2965,8 @@ export function xaAirRaAePostSuccs(blk: unknown, inCstk: unknown, i0: unknown): 
 }
 
 /** Adds outgoing edge-copy sources for edges targeting any block in `ps-m` into live map `m`. */
-export function xaAirRaAeAddEcs(ecs: unknown, psM: unknown, m: unknown): unknown {
+// local
+function xaAirRaAeAddEcs(ecs: unknown, psM: unknown, m: unknown): unknown {
   if ((ecs === null)) {
     return m;
   } else {
@@ -2897,7 +2976,8 @@ export function xaAirRaAeAddEcs(ecs: unknown, psM: unknown, m: unknown): unknown
 }
 
 /** Builds the exact live-out map for successors `succs` (excluding each successor's formal block parameters). */
-export function xaAirRaAeSuccsLiveOut(succs: unknown, blks: unknown, nblks: unknown, liveIn: unknown, m: unknown): unknown {
+// local
+function xaAirRaAeSuccsLiveOut(succs: unknown, blks: unknown, nblks: unknown, liveIn: unknown, m: unknown): unknown {
   if ((succs === null)) {
     return m;
   } else {
@@ -2913,7 +2993,8 @@ export function xaAirRaAeSuccsLiveOut(succs: unknown, blks: unknown, nblks: unkn
 }
 
 /** Backward live-set scan over `minsts[i..stop]` (from block end down to `stop = i_ae + 1`). */
-export function xaAirRaAeBwdScan(minsts: unknown, i: unknown, stop: unknown, live: unknown): unknown {
+// local
+function xaAirRaAeBwdScan(minsts: unknown, i: unknown, stop: unknown, live: unknown): unknown {
   if ((i < stop)) {
     return live;
   } else {
@@ -2948,7 +3029,8 @@ export function xaAirRaAeExactLiveLocs(blks: unknown, bid: unknown, iAe: unknown
 }
 
 /** True when any `h.arena.exit` in `ae-list` resides in a block carrying abnormal catch edges (slot 9 present). */
-export function xaAirRaAeAnyAbnP(aeList: unknown, blks: unknown, ordRem: unknown, blkSpans: unknown): unknown {
+// local
+function xaAirRaAeAnyAbnP(aeList: unknown, blks: unknown, ordRem: unknown, blkSpans: unknown): unknown {
   if ((aeList === null)) {
     return null;
   } else {
@@ -2967,7 +3049,8 @@ export function xaAirRaAeAnyAbnP(aeList: unknown, blks: unknown, ordRem: unknown
  * Builds the full-allocator scrub plan when at least one `h.arena.exit` shares a block with abnormal catch edges,
  * using exact post-exit suffix liveness there so dead arena-born roots are scrubbed after an earlier `h.catch.exit`.
  */
-export function xaAirRaBuildScrubPlanAbn(aeList: unknown, blks: unknown, ordRem: unknown, blkSpans: unknown, ivs: unknown, locMap: unknown, target: unknown, liveIn: unknown, cstkIn: unknown, vrepM: unknown, acc: unknown): unknown {
+// local
+function xaAirRaBuildScrubPlanAbn(aeList: unknown, blks: unknown, ordRem: unknown, blkSpans: unknown, ivs: unknown, locMap: unknown, target: unknown, liveIn: unknown, cstkIn: unknown, vrepM: unknown, acc: unknown): unknown {
   if ((aeList === null)) {
     return reverse(acc);
   } else {
@@ -2992,7 +3075,8 @@ export function xaAirRaBuildScrubPlanAbn(aeList: unknown, blks: unknown, ordRem:
  * scans the rest of the exit block from the instruction after the exit, then the reachable CFG (filtering abnormal
  * catch edges that are no longer reachable from the block suffix). Returns `(vec live steps)`, or nil on budget exhaust.
  */
-export function xaAirRaAeLivePass(blks: unknown, aeBid: unknown, aeBs: unknown, aePos: unknown, cands: unknown, cstkIn: unknown, steps: unknown, budget: unknown): unknown {
+// local
+function xaAirRaAeLivePass(blks: unknown, aeBid: unknown, aeBs: unknown, aePos: unknown, cands: unknown, cstkIn: unknown, steps: unknown, budget: unknown): unknown {
   const blk = al_vec_ref(blks, aeBid);
   const minsts = al_vec_ref(blk, 4n);
   const n = al_len(minsts);
@@ -3017,7 +3101,8 @@ export function xaAirRaAeLivePass(blks: unknown, aeBid: unknown, aeBs: unknown, 
 }
 
 /** Collects the `val` vregs whose linear span crosses `ae-pos` as `(vec cands vid->loc)` liveness candidates. */
-export function xaAirRaAeSpanCands(ivs: unknown, aePos: unknown, locMap: unknown, cands: unknown, locs: unknown): unknown {
+// local
+function xaAirRaAeSpanCands(ivs: unknown, aePos: unknown, locMap: unknown, cands: unknown, locs: unknown): unknown {
   if ((ivs === null)) {
     return [cands, locs];
   } else {
@@ -3038,7 +3123,8 @@ export function xaAirRaAeSpanCands(ivs: unknown, aePos: unknown, locMap: unknown
 }
 
 /** Total MIR instruction count of `blks[i..n-1]`, sizing the fast scrub-plan step budget. */
-export function xaAirRaAeCountInsts(blks: unknown, i: unknown, n: unknown, acc: unknown): unknown {
+// local
+function xaAirRaAeCountInsts(blks: unknown, i: unknown, n: unknown, acc: unknown): unknown {
   if ((i >= n)) {
     return acc;
   } else {
@@ -3092,7 +3178,8 @@ export function xaAirRaParcopyTagLoc(vid: unknown, loc: unknown, vrepM: unknown)
 }
 
 /** Maps `(dst-vid . src-vid)` edge-copy pairs into allocated physical locations with SIMD slot tagging. */
-export function xaAirRaMapEcPairs(pairs: unknown, locMap: unknown, vrepM: unknown, acc: unknown): unknown {
+// local
+function xaAirRaMapEcPairs(pairs: unknown, locMap: unknown, vrepM: unknown, acc: unknown): unknown {
   if ((pairs === null)) {
     return reverse(acc);
   } else {
@@ -3110,7 +3197,8 @@ export function xaAirRaMapEcPairs(pairs: unknown, locMap: unknown, vrepM: unknow
 }
 
 /** Resolves every outgoing SSA edge-copy list of one block into sequentialized move lists. */
-export function xaAirRaResolveBlkEcs(ecs: unknown, bid: unknown, locMap: unknown, vrepM: unknown, tmpReg: unknown, acc: unknown): unknown {
+// local
+function xaAirRaResolveBlkEcs(ecs: unknown, bid: unknown, locMap: unknown, vrepM: unknown, tmpReg: unknown, acc: unknown): unknown {
   if ((ecs === null)) {
     return acc;
   } else {
@@ -3123,7 +3211,8 @@ export function xaAirRaResolveBlkEcs(ecs: unknown, bid: unknown, locMap: unknown
 }
 
 /** Resolves all CFG edge-copies across the function in RPO order using the target's reserved temp register. */
-export function xaAirRaResolveAllParcopies(ord: unknown, blks: unknown, locMap: unknown, vrepM: unknown, tmpReg: unknown, acc: unknown): unknown {
+// local
+function xaAirRaResolveAllParcopies(ord: unknown, blks: unknown, locMap: unknown, vrepM: unknown, tmpReg: unknown, acc: unknown): unknown {
   if ((ord === null)) {
     return reverse(acc);
   } else {
@@ -3135,7 +3224,8 @@ export function xaAirRaResolveAllParcopies(ord: unknown, blks: unknown, locMap: 
 }
 
 /** Shifts every `gc-slot` index in `loc-map` up by `k` to make room for saved-root GC slots. */
-export function xaAirRaOffsetGcLocOnly(vregs: unknown, i: unknown, n: unknown, k: unknown, locMap: unknown): unknown {
+// local
+function xaAirRaOffsetGcLocOnly(vregs: unknown, i: unknown, n: unknown, k: unknown, locMap: unknown): unknown {
   if ((i >= n)) {
     return locMap;
   } else {
@@ -3150,7 +3240,8 @@ export function xaAirRaOffsetGcLocOnly(vregs: unknown, i: unknown, n: unknown, k
 }
 
 /** Builds a sparse vreg-ID map containing only `"simd"` entries for fast edge-copy slot tagging. */
-export function xaAirRaBuildSimdVrepMap(vregs: unknown, i: unknown, n: unknown, m: unknown): unknown {
+// local
+function xaAirRaBuildSimdVrepMap(vregs: unknown, i: unknown, n: unknown, m: unknown): unknown {
   if ((i >= n)) {
     return m;
   } else {
@@ -3165,7 +3256,8 @@ export function xaAirRaBuildSimdVrepMap(vregs: unknown, i: unknown, n: unknown, 
 }
 
 /** Returns true if any block in `ord` carries parallel edge copies requiring resolution. */
-export function xaAirRaHasAnyEcsP(ord: unknown, blks: unknown): unknown {
+// local
+function xaAirRaHasAnyEcsP(ord: unknown, blks: unknown): unknown {
   if ((ord === null)) {
     return null;
   } else if ((!(al_vec_ref(al_vec_ref(blks, head(ord)), 6n) === null))) {
@@ -3186,7 +3278,8 @@ export function xaAirRaBuildVrepMap(vregs: unknown, i: unknown, n: unknown, m: u
 }
 
 /** Cold-safepoint positions strictly inside the linear span (s, e), for span-only (fast allocator) intervals. */
-export function xaAirRaSpanCspsLoop(v: unknown, k: unknown, e: unknown, acc: unknown): unknown {
+// local
+function xaAirRaSpanCspsLoop(v: unknown, k: unknown, e: unknown, acc: unknown): unknown {
   if (((k >= al_len(v)) || (al_vec_ref(v, k) >= e))) {
     return reverse(acc);
   } else {
@@ -3195,7 +3288,8 @@ export function xaAirRaSpanCspsLoop(v: unknown, k: unknown, e: unknown, acc: unk
 }
 
 /** Cold-safepoint positions an interval with only a linear span (s, e) may be live across. */
-export function xaAirRaSpanCsps(cspV: unknown, s: unknown, e: unknown): unknown {
+// local
+function xaAirRaSpanCsps(cspV: unknown, s: unknown, e: unknown): unknown {
   if ((s < 0n)) {
     return null;
   } else {
@@ -3207,7 +3301,8 @@ export function xaAirRaSpanCsps(cspV: unknown, s: unknown, e: unknown): unknown 
  * Adds save entry `ent` under every cold-safepoint position of `ps` (`csp-m`: the cold-safepoint position set, or nil
  * when every position of `ps` is known to be one).
  */
-export function xaAirRaSaveAdd(ps: unknown, cspM: unknown, ent: unknown, m: unknown): unknown {
+// local
+function xaAirRaSaveAdd(ps: unknown, cspM: unknown, ent: unknown, m: unknown): unknown {
   if ((ps === null)) {
     return m;
   } else if (((cspM === null) || cspM.has(head(ps)))) {
@@ -3224,7 +3319,8 @@ export function xaAirRaSaveAdd(ps: unknown, cspM: unknown, ent: unknown, m: unkn
  * (`csp`) records draw their positions from `csp-v` itself; only an explicit crossed-position list needs the position
  * set `csp-m` of `csps`, built on first use (nil until then).
  */
-export function xaAirRaSaveGroup(ivs: unknown, csps: unknown, cspM: unknown, cspV: unknown, locMap: unknown, target: unknown, m: unknown): unknown {
+// local
+function xaAirRaSaveGroup(ivs: unknown, csps: unknown, cspM: unknown, cspV: unknown, locMap: unknown, target: unknown, m: unknown): unknown {
   if ((ivs === null)) {
     return m;
   } else {
@@ -3262,7 +3358,8 @@ export function xaAirRaRangesKeepAcross(ps: unknown, rs: unknown, acc: unknown):
  * raw-base..; returns `(pairs kv kr)` with pairs `((loc save-loc rk) ...)`. A SIMD entry fails closed (SIMD values
  * never stay in registers across a cold safepoint).
  */
-export function xaAirRaSaveAssign(ents: unknown, countedP: unknown, gcBase: unknown, rawBase: unknown, kv: unknown, kr: unknown, acc: unknown): unknown {
+// local
+function xaAirRaSaveAssign(ents: unknown, countedP: unknown, gcBase: unknown, rawBase: unknown, kv: unknown, kr: unknown, acc: unknown): unknown {
   if ((ents === null)) {
     return [reverse(acc), kv, kr];
   } else {
@@ -3283,7 +3380,8 @@ export function xaAirRaSaveAssign(ents: unknown, countedP: unknown, gcBase: unkn
  * Builds the save plan over ascending cold-safepoint positions: `(plan k-gc k-raw)` with plan
  * `((pos (loc save-loc rk) ...) ...)` and the save slot counts (maximum over positions; slots are shared).
  */
-export function xaAirRaSavePlanLoop(poss: unknown, grp: unknown, countedP: unknown, gcBase: unknown, rawBase: unknown, kg: unknown, kr: unknown, acc: unknown): unknown {
+// local
+function xaAirRaSavePlanLoop(poss: unknown, grp: unknown, countedP: unknown, gcBase: unknown, rawBase: unknown, kg: unknown, kr: unknown, acc: unknown): unknown {
   if ((poss === null)) {
     return [reverse(acc), kg, kr];
   } else {
@@ -3301,7 +3399,8 @@ export function xaAirRaSavePlanLoop(poss: unknown, grp: unknown, countedP: unkno
  * Save plan of a finished allocation (`(plan k-gc k-raw)`, all empty without cold safepoints); `gc-base` is the
  * first free final GC slot index (after saved roots and GC spill slots), `raw-base` the first free raw slot.
  */
-export function xaAirRaBuildSavePlan(csps: unknown, ivs: unknown, locMap: unknown, target: unknown, countedP: unknown, gcBase: unknown, rawBase: unknown): unknown {
+// local
+function xaAirRaBuildSavePlan(csps: unknown, ivs: unknown, locMap: unknown, target: unknown, countedP: unknown, gcBase: unknown, rawBase: unknown): unknown {
   if ((csps === null)) {
     return [null, 0n, 0n];
   } else {
@@ -3315,7 +3414,8 @@ export function xaAirRaBuildSavePlan(csps: unknown, ivs: unknown, locMap: unknow
 }
 
 /** Callee-saved registers of `regs` (canonical order kept) set in the linear scan's used-register mask. */
-export function xaAirRaFilterMaskUsed(regs: unknown, idxM: unknown, mask: unknown, acc: unknown): unknown {
+// local
+function xaAirRaFilterMaskUsed(regs: unknown, idxM: unknown, mask: unknown, acc: unknown): unknown {
   if ((regs === null)) {
     return reverse(acc);
   } else {
@@ -3337,12 +3437,14 @@ export function xaAirRaFinalizeFrameAndResOpts(mode: unknown, mfn: unknown, targ
  * xa-air-ra-finalize-frame-and-res-opts with the linear scan's used-register mask `used-mask` (nil: derive the used
  * registers from `loc-map`).
  */
-export function xaAirRaFinalizeFrameAndResUsed(mode: unknown, mfn: unknown, target: unknown, order: unknown, ivinfo: unknown, ivs: unknown, locMap: unknown, gcNext: unknown, rawNext: unknown, rawSizes: unknown, skipParcopyP: unknown, needMovesP: unknown, usedMask: unknown): unknown {
+// local
+function xaAirRaFinalizeFrameAndResUsed(mode: unknown, mfn: unknown, target: unknown, order: unknown, ivinfo: unknown, ivs: unknown, locMap: unknown, gcNext: unknown, rawNext: unknown, rawSizes: unknown, skipParcopyP: unknown, needMovesP: unknown, usedMask: unknown): unknown {
   return xaAirRaFinalizeFrameAndResLive(mode, mfn, target, order, ivinfo, ivs, locMap, gcNext, rawNext, rawSizes, skipParcopyP, needMovesP, usedMask, null);
 }
 
 /** Frame finalizer with optional `live-in` table for exact post-`h.arena.exit` scrubbing in catch-bearing blocks. */
-export function xaAirRaFinalizeFrameAndResLive(mode: unknown, mfn: unknown, target: unknown, order: unknown, ivinfo: unknown, ivs: unknown, locMap: unknown, gcNext: unknown, rawNext: unknown, rawSizes: unknown, skipParcopyP: unknown, needMovesP: unknown, usedMask: unknown, liveIn: unknown): unknown {
+// local
+function xaAirRaFinalizeFrameAndResLive(mode: unknown, mfn: unknown, target: unknown, order: unknown, ivinfo: unknown, ivs: unknown, locMap: unknown, gcNext: unknown, rawNext: unknown, rawSizes: unknown, skipParcopyP: unknown, needMovesP: unknown, usedMask: unknown, liveIn: unknown): unknown {
   const vregs = al_vec_ref(mfn, 2n);
   const nv = al_len(vregs);
   const blks = al_vec_ref(mfn, 3n);
@@ -3456,7 +3558,8 @@ export function xaAirRaFinalizeFrameAndResLive(mode: unknown, mfn: unknown, targ
 }
 
 /** Accumulates 16-byte-aligned stack offsets for constant-sized `l.alloca` instructions in one AIR block. */
-export function xaAirRaScanAllocasInsts(insts: unknown, i: unknown, n: unknown, tot: unknown, offsM: unknown): unknown {
+// local
+function xaAirRaScanAllocasInsts(insts: unknown, i: unknown, n: unknown, tot: unknown, offsM: unknown): unknown {
   if ((i >= n)) {
     return cons(tot, offsM);
   } else {
@@ -3481,7 +3584,8 @@ export function xaAirRaScanAllocasInsts(insts: unknown, i: unknown, n: unknown, 
 }
 
 /** Scans all AIR blocks to compute total static `l.alloca` bytes and per-destination stack offsets. */
-export function xaAirRaScanAllocasBlks(blocks: unknown, b: unknown, nb: unknown, tot: unknown, offsM: unknown): unknown {
+// local
+function xaAirRaScanAllocasBlks(blocks: unknown, b: unknown, nb: unknown, tot: unknown, offsM: unknown): unknown {
   if ((b >= nb)) {
     return cons(tot, offsM);
   } else {
@@ -3499,7 +3603,8 @@ export function xaAirRaScanAllocas(fn: unknown): unknown {
 }
 
 /** Detects trivial single-block functions (no edges, edge copies, or catch) that can bypass RPO and liveness. */
-export function xaAirRaSingleBlkP(mfn: unknown): unknown {
+// local
+function xaAirRaSingleBlkP(mfn: unknown): unknown {
   const blks = al_vec_ref(mfn, 3n);
   if ((!(al_len(blks) === 1n))) {
     return null;
@@ -3516,7 +3621,8 @@ export function xaAirRaSingleBlkP(mfn: unknown): unknown {
 }
 
 /** Returns true if a call has any overflow/unfixed use operand requiring backend staging slots. */
-export function xaAirRaUsesHasUnfixedP(uses: unknown): unknown {
+// local
+function xaAirRaUsesHasUnfixedP(uses: unknown): unknown {
   if ((uses === null)) {
     return null;
   } else {
@@ -3530,7 +3636,8 @@ export function xaAirRaUsesHasUnfixedP(uses: unknown): unknown {
 }
 
 /** Checks whether any instruction in a block may need backend staging slots (which prevents unlocking root regs for raw ints). */
-export function xaAirRaInstsMayStageP(minsts: unknown, i: unknown, n: unknown): unknown {
+// local
+function xaAirRaInstsMayStageP(minsts: unknown, i: unknown, n: unknown): unknown {
   if ((i >= n)) {
     return null;
   } else {
@@ -3556,7 +3663,8 @@ export function xaAirRaInstsMayStageP(minsts: unknown, i: unknown, n: unknown): 
 }
 
 /** Scans all MIR blocks to detect whether any instruction requires backend argument/call staging. */
-export function xaAirRaBlksMayStageP(blks: unknown, i: unknown, n: unknown): unknown {
+// local
+function xaAirRaBlksMayStageP(blks: unknown, i: unknown, n: unknown): unknown {
   if ((i >= n)) {
     return null;
   } else {
@@ -3570,13 +3678,15 @@ export function xaAirRaBlksMayStageP(blks: unknown, i: unknown, n: unknown): unk
 }
 
 /** Returns true if the MIR function contains ops that may stage through root-reserved areas. */
-export function xaAirRaMfnMayStageP(mfn: unknown): unknown {
+// local
+function xaAirRaMfnMayStageP(mfn: unknown): unknown {
   const blks = al_vec_ref(mfn, 3n);
   return xaAirRaBlksMayStageP(blks, 0n, al_len(blks));
 }
 
 /** True when no vreg used by minsts[i..n) is live into the block (each use reads a value defined earlier in it). */
-export function xaAirRaMinstsNoLiveInP(minsts: unknown, i: unknown, n: unknown, defs: unknown): unknown {
+// local
+function xaAirRaMinstsNoLiveInP(minsts: unknown, i: unknown, n: unknown, defs: unknown): unknown {
   if ((i >= n)) {
     return true;
   } else {
@@ -3590,7 +3700,8 @@ export function xaAirRaMinstsNoLiveInP(minsts: unknown, i: unknown, n: unknown, 
 }
 
 /** True when every operand's vreg is in the `defs` set. */
-export function xaAirRaOpndsDefinedP(opnds: unknown, defs: unknown): unknown {
+// local
+function xaAirRaOpndsDefinedP(opnds: unknown, defs: unknown): unknown {
   if ((opnds === null)) {
     return true;
   } else if (defs.has(al_vec_ref(head(opnds), 1n))) {
@@ -3613,7 +3724,8 @@ export function xaAirRaOpndsAddDefs(opnds: unknown, defs: unknown): unknown {
  * A non-entry, non-handler cold block with no successors, parameters or live-in vregs (an error exit such as a
  * never-returning runtime call then `ret nil`, or a bare `trap`): moving it to the end lengthens no live interval.
  */
-export function xaAirRaSinkableExitP(blk: unknown, bid: unknown, coldV: unknown): unknown {
+// local
+function xaAirRaSinkableExitP(blk: unknown, bid: unknown, coldV: unknown): unknown {
   return (
     (!(bid === 0n))
       ? (
@@ -3641,7 +3753,8 @@ export function xaAirRaSinkableExitP(blk: unknown, bid: unknown, coldV: unknown)
 }
 
 /** Stable partition of a block order into the kept blocks followed by the sinkable exit blocks. */
-export function xaAirRaSinkExitsLoop(ord: unknown, blks: unknown, coldV: unknown, keep: unknown, sink: unknown): unknown {
+// local
+function xaAirRaSinkExitsLoop(ord: unknown, blks: unknown, coldV: unknown, keep: unknown, sink: unknown): unknown {
   if ((ord === null)) {
     if ((sink === null)) {
       return reverse(keep);
@@ -3687,7 +3800,8 @@ export function xaAirRaLinOrder(mfn: unknown): unknown {
  * Maps each block id of the block set `want` (xa-air-ra-bset-new) to its only predecessor, or -1 when it has several
  * (from every block's successor list).
  */
-export function xaAirRaUniquePredsLoop(blks: unknown, i: unknown, n: unknown, want: unknown, m: unknown): unknown {
+// local
+function xaAirRaUniquePredsLoop(blks: unknown, i: unknown, n: unknown, want: unknown, m: unknown): unknown {
   if ((i >= n)) {
     return m;
   } else {
@@ -3699,7 +3813,8 @@ export function xaAirRaUniquePredsLoop(blks: unknown, i: unknown, n: unknown, wa
  * Records predecessor `p` for each successor in `succs` that is a block id below `n` in the block set `want` (a second
  * distinct predecessor turns the entry into -1).
  */
-export function xaAirRaUniquePredsSuccs(succs: unknown, p: unknown, n: unknown, want: unknown, m: unknown): unknown {
+// local
+function xaAirRaUniquePredsSuccs(succs: unknown, p: unknown, n: unknown, want: unknown, m: unknown): unknown {
   if ((succs === null)) {
     return m;
   } else {
@@ -3717,7 +3832,8 @@ export function xaAirRaUniquePredsSuccs(succs: unknown, p: unknown, n: unknown, 
  * The blocks of `ord` passing the predecessor-independent tests of xa-air-ra-hoistable-trap-p (cold `trap` exits
  * without successors, parameters or handler role), consed onto `acc`.
  */
-export function xaAirRaTrapCands(ord: unknown, blks: unknown, coldV: unknown, acc: unknown): unknown {
+// local
+function xaAirRaTrapCands(ord: unknown, blks: unknown, coldV: unknown, acc: unknown): unknown {
   if ((ord === null)) {
     return acc;
   } else {
@@ -3743,7 +3859,8 @@ export function xaAirRaTrapCands(ord: unknown, blks: unknown, coldV: unknown, ac
  * A cold `trap` exit reading live-in values, with one predecessor, no successors, parameters or handler role, and
  * no call/safepoint/arena/catch op (flags 243): moving it after its predecessor makes no interval cross a call.
  */
-export function xaAirRaHoistableTrapP(blk: unknown, bid: unknown, preds: unknown, coldV: unknown): unknown {
+// local
+function xaAirRaHoistableTrapP(blk: unknown, bid: unknown, preds: unknown, coldV: unknown): unknown {
   const minsts = al_vec_ref(blk, 4n);
   const nm = al_len(minsts);
   const tm = ((nm > 0n) ? al_vec_ref(minsts, al_wrap((nm - 1n))) : null);
@@ -3789,7 +3906,8 @@ export function xaAirRaHoistableTrapP(blk: unknown, bid: unknown, preds: unknown
 }
 
 /** True when some MIR instruction in minsts[i..n) has a bit of `mask` set in its flags. */
-export function xaAirRaMinstsFlagP(minsts: unknown, i: unknown, n: unknown, mask: unknown): unknown {
+// local
+function xaAirRaMinstsFlagP(minsts: unknown, i: unknown, n: unknown, mask: unknown): unknown {
   if ((i >= n)) {
     return null;
   } else if ((!((al_vec_ref(al_vec_ref(minsts, i), 4n) & mask) === 0n))) {
@@ -3804,7 +3922,8 @@ export function xaAirRaMinstsFlagP(minsts: unknown, i: unknown, n: unknown, mask
  * predecessors to place traps right after and, per such predecessor, the traps (`pm`); only the candidate blocks of the
  * block set `want` (xa-air-ra-trap-cands) can pass xa-air-ra-hoistable-trap-p.
  */
-export function xaAirRaTrapHoistMap(ord: unknown, blks: unknown, want: unknown, preds: unknown, coldV: unknown, hs: unknown, ps: unknown, pm: unknown, k: unknown): unknown {
+// local
+function xaAirRaTrapHoistMap(ord: unknown, blks: unknown, want: unknown, preds: unknown, coldV: unknown, hs: unknown, ps: unknown, pm: unknown, k: unknown): unknown {
   if ((ord === null)) {
     return [k, hs, ps, pm];
   } else {
@@ -3823,7 +3942,8 @@ export function xaAirRaTrapHoistMap(ord: unknown, blks: unknown, want: unknown, 
  * Rebuilds the block order without the hoisted traps (block set `hs`), placing each predecessor's traps (`pm`, keyed
  * by the block set `ps`) right after it.
  */
-export function xaAirRaHoistTrapsLoop(ord: unknown, hs: unknown, ps: unknown, pm: unknown, acc: unknown): unknown {
+// local
+function xaAirRaHoistTrapsLoop(ord: unknown, hs: unknown, ps: unknown, pm: unknown, acc: unknown): unknown {
   if ((ord === null)) {
     return reverse(acc);
   } else {
@@ -3959,7 +4079,8 @@ function xaAirRaRematMulPairP(op: unknown, args: unknown, ins2: unknown): unknow
  * Scans one block for rematerializable constant definitions (`name -> inst`) and for names that must stay
  * unsplit (referenced by a fact, pinned `h.refine`, fusible x86-64 `l.mul`+`l.umulh`/`l.mulh` pair, or defined twice).
  */
-export function xaAirRaRematScanInsts(insts: unknown, i: bigint, n: bigint, tname: unknown, defs: unknown, bad: unknown): unknown {
+// local
+function xaAirRaRematScanInsts(insts: unknown, i: bigint, n: bigint, tname: unknown, defs: unknown, bad: unknown): unknown {
   if ((i >= n)) {
     return [defs, bad];
   } else {
@@ -4007,7 +4128,8 @@ export function xaAirRaRematScanInsts(insts: unknown, i: bigint, n: bigint, tnam
 }
 
 /** Variable names mentioned by `len-of` facts. */
-export function xaAirRaRematFactVars(facts: unknown, acc: unknown): unknown {
+// local
+function xaAirRaRematFactVars(facts: unknown, acc: unknown): unknown {
   if ((facts === null)) {
     return acc;
   } else if ((pairp(head(facts)) && pairp(tail(head(facts))) && stringp(nth(1n, head(facts))))) {
@@ -4018,7 +4140,8 @@ export function xaAirRaRematFactVars(facts: unknown, acc: unknown): unknown {
 }
 
 /** Variable names referenced directly by an operand list. */
-export function xaAirRaRematArgVars(args: unknown, acc: unknown): unknown {
+// local
+function xaAirRaRematArgVars(args: unknown, acc: unknown): unknown {
   if ((args === null)) {
     return acc;
   } else if ((pairp(head(args)) && al_eq(head(head(args)), sym("var")))) {
@@ -4029,7 +4152,8 @@ export function xaAirRaRematArgVars(args: unknown, acc: unknown): unknown {
 }
 
 /** Adds two name lists to the must-not-split set. */
-export function xaAirRaRematMarkBad(xs: unknown, ys: unknown, bad: unknown): unknown {
+// local
+function xaAirRaRematMarkBad(xs: unknown, ys: unknown, bad: unknown): unknown {
   if ((!(xs === null))) {
     return xaAirRaRematMarkBad(tail(xs), ys, mapPut(bad, head(xs), true));
   } else if ((!(ys === null))) {
@@ -4067,7 +4191,8 @@ export function xaAirRaRematSpilled(vregs: unknown, i: bigint, n: bigint, locMap
 }
 
 /** Rewrites the variables of an edge-argument list through the clone map `cm` (name -> clone name). */
-export function xaAirRaRematSubstVars(args: unknown, cm: unknown, acc: unknown): unknown {
+// local
+function xaAirRaRematSubstVars(args: unknown, cm: unknown, acc: unknown): unknown {
   if ((args === null)) {
     return reverse(acc);
   } else {
@@ -4084,7 +4209,8 @@ export function xaAirRaRematSubstVars(args: unknown, cm: unknown, acc: unknown):
 }
 
 /** Rewrites a `blk-ref` operand's edge arguments through the clone map. */
-export function xaAirRaRematSubstBlkref(r: unknown, cm: unknown): unknown {
+// local
+function xaAirRaRematSubstBlkref(r: unknown, cm: unknown): unknown {
   if ((pairp(r) && al_eq(head(r), sym("blk-ref")))) {
     return [sym("blk-ref"), nth(1n, r), xaAirRaRematSubstVars(nth(2n, r), cm, null)];
   } else {
@@ -4093,7 +4219,8 @@ export function xaAirRaRematSubstBlkref(r: unknown, cm: unknown): unknown {
 }
 
 /** Rewrites one operand list, replacing references to split names by the clone names in `cm` (name -> clone). */
-export function xaAirRaRematSubstArgs(args: unknown, cm: unknown, acc: unknown): unknown {
+// local
+function xaAirRaRematSubstArgs(args: unknown, cm: unknown, acc: unknown): unknown {
   if ((args === null)) {
     return reverse(acc);
   } else {
@@ -4107,7 +4234,8 @@ export function xaAirRaRematSubstArgs(args: unknown, cm: unknown, acc: unknown):
  * For the split names referenced by `args`, emits one fresh clone of each constant onto `acc` (reversed instruction
  * list) and returns `(acc clone-map taken)`.
  */
-export function xaAirRaRematClones(vns: unknown, split: unknown, defs: unknown, valtbl: unknown, taken: unknown, acc: unknown, cm: unknown): unknown {
+// local
+function xaAirRaRematClones(vns: unknown, split: unknown, defs: unknown, valtbl: unknown, taken: unknown, acc: unknown, cm: unknown): unknown {
   if ((vns === null)) {
     return [acc, cm, taken];
   } else if (((!split.has(head(vns))) || cm.has(head(vns)))) {
@@ -4129,7 +4257,8 @@ export function xaAirRaRematClones(vns: unknown, split: unknown, defs: unknown, 
 }
 
 /** Fresh clone name `vn_rmK` absent from the value table and from names already taken. */
-export function xaAirRaRematFresh(vn: unknown, k: bigint, valtbl: unknown, taken: unknown): unknown {
+// local
+function xaAirRaRematFresh(vn: unknown, k: bigint, valtbl: unknown, taken: unknown): unknown {
   const cand = (vn + ("_rm" + numberToString(k)));
   if ((valtbl.has(cand) || taken.has(cand))) {
     return xaAirRaRematFresh(vn, al_wrap((k + 1n)), valtbl, taken);
@@ -4162,7 +4291,8 @@ export function xaAirRaRematAllVars(args: unknown, acc: unknown): unknown {
  * Splits one block: drops the split constants' original definitions and clones them before every use.
  * Returns `(new-insts-vec new-term taken)`.
  */
-export function xaAirRaRematBlkInsts(insts: unknown, i: bigint, n: bigint, term: unknown, split: unknown, defs: unknown, valtbl: unknown, taken: unknown, acc: unknown): unknown {
+// local
+function xaAirRaRematBlkInsts(insts: unknown, i: bigint, n: bigint, term: unknown, split: unknown, defs: unknown, valtbl: unknown, taken: unknown, acc: unknown): unknown {
   if ((i >= n)) {
     const r = xaAirRaRematClones(xaAirRaRematAllVars(xaAirTermArgs(term), null), split, defs, valtbl, taken, acc, new Map());
     return [
@@ -4206,7 +4336,8 @@ export function xaAirRaRematBlkInsts(insts: unknown, i: bigint, n: bigint, term:
 }
 
 /** Splits every block of a function. */
-export function xaAirRaRematBlks(blocks: unknown, b: bigint, nb: bigint, split: unknown, defs: unknown, valtbl: unknown, taken: unknown, acc: unknown): unknown {
+// local
+function xaAirRaRematBlks(blocks: unknown, b: bigint, nb: bigint, split: unknown, defs: unknown, valtbl: unknown, taken: unknown, acc: unknown): unknown {
   if ((b >= nb)) {
     return xaAirListToVec(reverse(acc));
   } else {
@@ -4281,12 +4412,14 @@ export function xaAirRaRematFn(airFn: unknown, mfn: unknown, raRes: unknown, tar
 }
 
 /** Cost bound of the spill-driven retry (max vregs per remat slot so large single-spill functions skip doubling RA time). */
-export function xaAirRaRematVregsPerSlot(): bigint {
+// local
+function xaAirRaRematVregsPerSlot(): bigint {
   return 48n;
 }
 
 /** True when some `val`, `f64`, or `i64` vreg was given a stack slot (the kinds a rematerializable constant can be). */
-export function xaAirRaRematAnyValSlotP(vregs: unknown, i: bigint, n: bigint, locMap: unknown): unknown {
+// local
+function xaAirRaRematAnyValSlotP(vregs: unknown, i: bigint, n: bigint, locMap: unknown): unknown {
   if ((i >= n)) {
     return null;
   } else if (al_truthy((() => {
@@ -4313,7 +4446,8 @@ export function xaAirRaRematBetterP(ra0: unknown, ra1: unknown): unknown {
  * root register or a GC slot. A heuristic only: cloning a constant is correct wherever its uses are. The inline
  * `l.alloc` fast path keeps registers (its slow path saves them through the RA save plan).
  */
-export function xaAirRaRematSpOpP(op: unknown): unknown {
+// local
+function xaAirRaRematSpOpP(op: unknown): unknown {
   if ((al_len(op) < 4n)) {
     return null;
   } else if ((al_at(op, 0n) === 99n)) {

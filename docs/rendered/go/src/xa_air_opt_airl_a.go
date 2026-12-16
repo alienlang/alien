@@ -1257,10 +1257,11 @@ func xaAirOptLSrInsts(insts []any, i int64, n int64, valtbl any, blocks any, tag
 		orig := alVecRef(insts, i)
 		ins := func() any { if (alLen(subst) == 0) { return orig }; return xaAirOptSubstInst(orig, subst) }()
 		subChg := (!(alEq(ins, orig)))
-		dsts := xaAirInstDsts(ins)
-		iop := xaAirInstOp(ins)
-		iargs := xaAirInstArgs(ins)
-		d0 := func() any { if pairp(dsts) { return xaAirVDstName(alHead(dsts)) }; return nil }()
+		iv := vecp(ins)
+		dsts := func() any { if alTruthy(iv) { return alVecRef(ins, 1) }; return nth(1, ins) }()
+		iop := func() any { if alTruthy(iv) { return alVecRef(ins, 2) }; return nth(2, ins) }()
+		iargs := func() any { if alTruthy(iv) { return alVecRef(ins, 3) }; return nth(3, ins) }()
+		d0 := func() any { if pairp(dsts) { return alHead(alHead(dsts)) }; return nil }()
 		fit61M := nth(0, ext)
 		allocM := nth(1, ext)
 		fstoreM := nth(2, ext)
@@ -1283,9 +1284,9 @@ func xaAirOptLSrInsts(insts []any, i int64, n int64, valtbl any, blocks any, tag
 				chg,
 				iop,
 				iargs,
-				xaAirInstFacts(ins),
-				xaAirInstSrc(ins),
-				xaAirInstAttrs(ins),
+				func() any { if alTruthy(iv) { return alVecRef(ins, 4) }; return nth(4, ins) }(),
+				func() any { if alTruthy(iv) { return alVecRef(ins, 5) }; return nth(5, ins) }(),
+				func() any { if alTruthy(iv) { return alVecRef(ins, 6) }; return nth(6, ins) }(),
 				ins,
 				subChg,
 				fit61M,

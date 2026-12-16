@@ -570,6 +570,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Convert a compiler-module `struct:<name>` type string into its runtime tag symbol name `__struct_<name>`.
+// local
 [[nodiscard]] std::string xa_air_l_cmod_tag_sym_name(std::string pt) {
   const auto low = al_string_downcase(pt);
   if ((al_len(low) >= int64_t{7}) && al_equal(al_sub(low, int64_t{0}, int64_t{7}), "struct:")) {
@@ -591,6 +592,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Tail-recursively parse a non-empty unsigned decimal integer string, returning `nil` on invalid characters.
+// local
 [[nodiscard]] AlVal xa_air_l_parse_uint_loop(auto s, auto i, auto n, auto acc) {
   if (i >= n) {
     return acc;
@@ -610,6 +612,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Parse a non-empty unsigned decimal string into an integer, or `nil` if empty or non-decimal.
+// local
 [[nodiscard]] AlVal xa_air_l_parse_uint(auto s) {
   if (al_is_str(s) && (al_len(s) > int64_t{0})) {
     return xa_air_l_parse_uint_loop(s, int64_t{0}, al_len(s), int64_t{0});
@@ -630,12 +633,14 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// True when string `s` starts with prefix `p` and carries at least one byte after it.
+// local
 [[nodiscard]] AlVal xa_air_l_vn_pfx_p(auto s, auto p) {
   return ((al_len(s) > al_len(p)) && al_equal(al_sub(s, int64_t{0}, al_len(p)), p));
 }
 
 /// Pair a length-indexed descriptor's AIR kind with the fixed length parsed from its `<N>` suffix, or nil
 /// when the suffix is not a decimal count.
+// local
 [[nodiscard]] AlVal xa_air_l_vn_mk(auto kind, auto ns) {
   if (al_truthy(xa_vecn_sym_suffix_p(ns))) {
     return al_cons(kind, nullptr);
@@ -911,6 +916,7 @@ inline std::string al_string_downcase(std::string s) {
 
 /// Inner type of a normalized nullable type, accepting both the dotted `(cons 'opt inner)` spelling and the
 /// `(list 'opt inner)` one.
+// local
 [[nodiscard]] AlVal xa_air_l_ty_opt_inner(auto pt) {
   const auto d = al_tail(pt);
   if (!al_is_pair(d)) {
@@ -927,6 +933,7 @@ inline std::string al_string_downcase(std::string s) {
 /// Worklist flattening of a normalized union or nullable type into `(nullable . member-types)`: nested
 /// `(or ...)` members collapse into one list and every `(opt ...)` or `"opt:<inner>"` member contributes a
 /// single `nil` short-circuit, so one guard chain covers the whole type.
+// local
 [[nodiscard]] AlVal xa_air_l_ty_flatten_loop(auto stk, auto nullable, auto acc) {
   if (al_is_null(stk)) {
     return al_cons(nullable, al_reverse(acc));
@@ -982,6 +989,7 @@ inline std::string al_string_downcase(std::string s) {
 
 /// Guard expressions of all union members in order, or nil as soon as one member has no synthesizable guard:
 /// an unguardable member makes the union unconstrained, so no guard may be emitted for it at all.
+// local
 [[nodiscard]] AlVal xa_air_l_cmod_or_guard_loop(auto var_sym, auto ms, auto cmod, auto acc) {
   if (al_is_null(ms)) {
     return al_reverse(acc);
@@ -997,6 +1005,7 @@ inline std::string al_string_downcase(std::string s) {
 
 /// Synthesize a source-level runtime guard expression for a normalized string type code (`opt:<inner>`,
 /// `tup:<N>`, `pvec`, struct or ADT).
+// local
 [[nodiscard]] AlVal xa_air_l_cmod_str_guard_expr(auto var_sym, auto pt, auto cmod) {
   if ((al_len(pt) >= int64_t{5}) && al_equal(al_sub(pt, int64_t{0}, int64_t{4}), "opt:")) {
     const auto inner = xa_air_l_strip_opt_pfx(pt);
@@ -1068,6 +1077,7 @@ inline std::string al_string_downcase(std::string s) {
 
 /// Check whether any parameter in a compiler-module function signature requires a synthesized struct/ADT/union
 /// runtime guard.
+// local
 [[nodiscard]] AlVal xa_air_l_cmod_has_struct_param_p(auto ptypes, auto cmod) {
   if (al_is_null(ptypes)) {
     return nullptr;
@@ -1198,6 +1208,7 @@ inline std::string al_string_downcase(std::string s) {
 
 /// Check whether any parameter name collides with the builtins/temporaries referenced by synthesized
 /// struct/ADT guards.
+// local
 [[nodiscard]] bool xa_air_l_cmod_any_reserved_param_p(std::vector<AlVal> params) {
   if (al_list_empty(params)) {
     return false;
@@ -1214,6 +1225,7 @@ inline std::string al_string_downcase(std::string s) {
 
 /// Generate fresh `__xa_gp<idx>` alpha-renamed parameter symbols so guard expressions cannot be shadowed
 /// by user parameters.
+// local
 [[nodiscard]] XaAirLSymList xa_air_l_cmod_guard_fresh_params(std::vector<AlVal> params, int64_t idx, XaAirLSymList acc) {
   if (al_list_empty(params)) {
     return al_reverse(acc);
@@ -1284,6 +1296,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Validate compiler-module function parameters and pair each name with its scalar AIR guard kind.
+// local
 [[nodiscard]] AlVal xa_air_l_cmod_collect_params(auto ps, auto ptypes, auto allowbig, auto seen, auto raws_rev) {
   if (al_is_null(ps)) {
     return xa_air_ok(al_cons(al_reverse(raws_rev), seen));
@@ -1315,6 +1328,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Convert a compiler-module function's list of declared capability strings into an AIR capability bitmask.
+// local
 [[nodiscard]] AlVal xa_air_l_cmod_caps_mask(auto dcaps, auto mask) {
   if (al_is_null(dcaps)) {
     return xa_air_ok(mask);
@@ -1389,6 +1403,7 @@ inline std::string al_string_downcase(std::string s) {
 
 /// Structured guard descriptor for one flattened union member: a scalar AIR kind name, or the composite
 /// descriptor of a struct, ADT, `pvec` or tuple member (nil when the member has no runtime guard).
+// local
 [[nodiscard]] AlVal xa_air_l_cmod_member_ret_guard(auto m, auto cmod) {
   if (al_equal(m, int64_t{1})) {
     return "fix";
@@ -1406,6 +1421,7 @@ inline std::string al_string_downcase(std::string s) {
 
 /// Member descriptors of a union in order, or nil as soon as one member has no guard (which leaves the union
 /// unconstrained, so no guard may be emitted for it).
+// local
 [[nodiscard]] AlVal xa_air_l_cmod_or_ret_guard_loop(auto ms, auto cmod, auto acc) {
   if (al_is_null(ms)) {
     return al_reverse(acc);
@@ -1661,6 +1677,7 @@ inline std::string al_string_downcase(std::string s) {
 
 /// FBIP def slot `(rlin-names mlin-names [uret-tbl])`: the `-O2` linear-ownership parameter names, plus the module's
 /// uniqueness table when any definition declares a `!T` signature, so a `!T`-returning call result updates in place.
+// local
 [[nodiscard]] AlVal xa_air_l_cmod_fbip_slot(auto fname, auto pnames, auto cmod) {
   const auto pn = al_if(al_truthy(xa_cmod_o2_p(cmod)), [&]() { return xa_air_l_cmod_fbip_pnames_loop(fname, pnames, cmod, nullptr, nullptr); }, [&]() { return nullptr; });
   const auto ut = xa_cmod_utbl(cmod);
@@ -1676,6 +1693,7 @@ inline std::string al_string_downcase(std::string s) {
 
 /// Unique (`!T`) parameters `(pname uniq base)` of a definition from the uniqueness table (whose checker guarantees
 /// affine use), for in-place updates (`xa-air-l-fbip-upd-lbl`).
+// local
 [[nodiscard]] AlVal xa_air_l_cmod_uniq_params(auto fname, auto params, auto cmod) {
   const auto uhit = xa_uq_utbl_get(fname, xa_cmod_utbl(cmod));
   if (al_is_null(uhit) || (!al_is_pair(al_tail(uhit)))) {
@@ -1686,6 +1704,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Zip parameter names with their unique container kinds.
+// local
 [[nodiscard]] AlVal xa_air_l_cmod_uniq_params_loop(auto params, auto puniqs, auto acc) {
   if (al_is_null(params) || (!al_is_pair(puniqs))) {
     return al_reverse(acc);
@@ -1700,6 +1719,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Struct guard descriptor (`xa-air-l-cmod-struct-ret-guard`) of each parameter's type, nil for the unguarded ones.
+// local
 [[nodiscard]] AlVal xa_air_l_cmod_param_descs(auto params, auto ptypes, auto cmod, auto acc) {
   if (al_is_null(params)) {
     return al_reverse(acc);
@@ -1716,6 +1736,7 @@ inline std::string al_string_downcase(std::string s) {
 /// Struct parameters of a definition whose struct guard wraps the whole body: raw f64/i64 ones `(pname sub nf)`, whose
 /// fields can be read unchecked inside it (see `xa-air-l-known-raw-struct-nf`), and boxed ones `(pname 'st (nf . tag))`,
 /// whose -O2 inlined accessor calls skip the shape test (see `xa-air-l-sacc-proven-p`).
+// local
 [[nodiscard]] AlVal xa_air_l_cmod_raw_struct_params(auto params, auto ptypes, auto cmod, auto acc) {
   if (al_is_null(params) || (!al_is_pair(ptypes))) {
     return al_reverse(acc);
@@ -1745,6 +1766,7 @@ inline std::string al_string_downcase(std::string s) {
 
 /// Iterate over a compiler module's ordered function names to build normalized AIR def records and
 /// signature entries.
+// local
 [[nodiscard]] AlVal xa_air_l_cmod_scan_defs_loop(auto names, auto funs, auto cmod, auto ftypes, auto fncaps, auto tfn, auto fn_sigs, auto defs_rev) {
   if (al_is_null(names)) {
     return xa_air_ok(al_cons(fn_sigs, defs_rev));
@@ -1797,6 +1819,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Parse keyword-style `cmod` lowering options (`mod-name`, `pure-clo`, `ext-sigs`) from a property list.
+// local
 [[nodiscard]] AlVal xa_air_l_cmod_parse_plist(auto xs, auto mn, auto pc, auto es) {
   if (al_is_null(xs) || al_is_null(al_tail(xs))) {
     return al_list(mn, pc, es);
@@ -1854,6 +1877,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// True for the kinds a `list` guard accepts (`pair`, `nil`, or the `list` union itself).
+// local
 [[nodiscard]] AlVal xa_air_l_cw_list_k_p(auto k) {
   return (al_equal(k, "pair") ||
     al_equal(k, "nil") ||
@@ -1862,11 +1886,13 @@ inline std::string al_string_downcase(std::string s) {
     al_equal(k, "ppair"));
 }
 
+// local
 [[nodiscard]] AlVal xa_air_l_cw_plist_k_p(auto k) {
   return (al_equal(k, "nil") || al_equal(k, "plist") || al_equal(k, "ppair"));
 }
 
 /// True for the kinds a `number` guard accepts (fixnum, bigint, int union, boxed `f64`, or the `number` union itself).
+// local
 [[nodiscard]] AlVal xa_air_l_cw_num_k_p(auto k) {
   return (al_equal(k, "fix") ||
     al_equal(k, "bigint") ||
@@ -1883,6 +1909,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// True for an optional nullable kind `(O . inner)`.
+// local
 [[nodiscard]] AlVal xa_air_l_cw_opt_p(auto k) {
   return (al_is_pair(k) && al_eq(al_head(k), al_sym("o")));
 }
@@ -1911,6 +1938,7 @@ inline std::string al_string_downcase(std::string s) {
 
 /// AIR kind every value of struct/tuple kind `k` has: raw structs and length-indexed typed vectors keep their
 /// own subtag kind, the others are plain vectors.
+// local
 [[nodiscard]] AlVal xa_air_l_cw_st_base(auto k) {
   if (al_eq(al_head(k), al_sym("m")) || al_eq(al_head(k), al_sym("l"))) {
     return "map";
@@ -1928,6 +1956,7 @@ inline std::string al_string_downcase(std::string s) {
 /// Closed-world kind of a non-optional structured guard descriptor (`struct`, `raw-*`, `adt`, `pvec`, `tup`,
 /// `tvec`), else `'none`. A `(or ...)` union admits values of several kinds at once, so it is deliberately
 /// unknown here: no caller may read one concrete kind out of it, and no guard of it is ever proven redundant.
+// local
 [[nodiscard]] AlVal xa_air_l_cw_desc_kind_nonopt(auto d) {
   if (al_is_str(d)) {
     return d;
@@ -1966,6 +1995,7 @@ inline std::string al_string_downcase(std::string s) {
 
 /// True when every value of struct/tuple kind `k` passes the guard of struct/tuple kind `g`: equal kinds, an ADT tag
 /// range inside `[base, base + nvars)`, or a plain-vec kind with exact length matching `(S tup n)`.
+// local
 [[nodiscard]] AlVal xa_air_l_cw_st_sat_p(auto k, auto g) {
   if (al_equal(k, g)) {
     return true;
@@ -1985,6 +2015,7 @@ inline std::string al_string_downcase(std::string s) {
 
 /// Join of two struct/tuple kinds: equal kind, hull of two ADT tag ranges (preserving equal length), ADT guard covering
 /// a range, common exact plain-vec length `(S tup n)`, else join of their AIR kinds.
+// local
 [[nodiscard]] AlVal xa_air_l_cw_st_join(auto a, auto b) {
   if (al_equal(a, b)) {
     return a;
@@ -2020,6 +2051,7 @@ inline std::string al_string_downcase(std::string s) {
 /// True for the members of the AIR `vec` family a `vec` guard accepts (plain vectors, raw f64/i64 structs and the
 /// struct kinds). A length-indexed typed vector (`(S tvec "f64-vec" N)`) is NOT one: `f64-vec` .. `u8-vec` carry
 /// their own header subtags and fail a plain `vec` check.
+// local
 [[nodiscard]] AlVal xa_air_l_cw_vec_k_p(auto k) {
   return al_or(
     al_equal(k, "vec"),
@@ -2061,6 +2093,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Non-nil projection of a single-value kind (used for short-circuiting non-final `or` operands).
+// local
 [[nodiscard]] AlVal xa_air_l_cw_nonnil(auto k) {
   const auto k1 = xa_air_l_cw_k1(k);
   if (al_equal(k1, "nil")) {
@@ -2077,6 +2110,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Slotwise join of two multiple-value slot lists; a slot only one side has becomes `'none` (it may be padded).
+// local
 [[nodiscard]] AlVal xa_air_l_cw_join_slots(auto as, auto bs, auto acc) {
   if (al_is_null(as) && al_is_null(bs)) {
     return al_cons(al_sym("mv"), al_reverse(acc));
@@ -2096,6 +2130,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Wrap a non-nil joined kind into `(O . j)` unless it is already unknown, multi-value, `nil`, or `list`.
+// local
 [[nodiscard]] AlVal xa_air_l_cw_wrap_opt(auto j) {
   if (al_eq(j, al_sym("none")) || al_truthy(xa_air_l_cw_mv_p(j))) {
     return al_sym("none");
@@ -2244,6 +2279,7 @@ inline std::string al_string_downcase(std::string s) {
 /// A quoted vector literal reaches the walk as the reader's `(__xa_vec_lit e ...)` marker list, never as a `vecp`,
 /// so it must be classified as a tuple before the `pairp` arm (matching `xa-air-l-emit-quoted`); misreading it as
 /// `"pair"` would elide a `pair` guard on a value that is really a boxed vector.
+// local
 [[nodiscard]] AlVal xa_air_l_cw_datum_kind(auto d) {
   if (al_is_null(d)) {
     return "nil";
@@ -2403,6 +2439,7 @@ inline std::string al_string_downcase(std::string s) {
 
 /// Result kind of a direct call to `nm`: the kind of a single-value scalar return guard (which the callee checks on
 /// every value it returns), else the kind inferred for an unguarded body (`ret-kinds`), else unknown.
+// local
 [[nodiscard]] AlVal xa_air_l_cw_ret_kind(auto nm, auto ctx) {
   return xa_air_l_cw_ret_kind_rk(
     xa_sb_get_val(nm, al_at_c<1>(ctx)),
@@ -2438,6 +2475,7 @@ inline std::string al_string_downcase(std::string s) {
 
 /// xa-air-l-cw-ret-kind for a callee whose signature `sig` and `ret-kinds` entry `rk` (nil when absent) the call site
 /// already read. Signatures are lists and inferred kinds are never nil, so each read decides membership too.
+// local
 [[nodiscard]] AlVal xa_air_l_cw_ret_kind_rk(auto sig, auto rk) {
   const auto rg = [&]() -> AlVal {
     if (al_is_pair(sig) &&
@@ -2494,6 +2532,7 @@ inline std::string al_string_downcase(std::string s) {
 
 /// Mark candidate (or hypothesis-eligible helper) `nm` as escaped (used as a value, shadowed, or called with a
 /// mismatched arity). While logging inside `xa-air-l-cw-fix`, only records the event since `ctx[3]` is discarded.
+// local
 [[nodiscard]] AlVal xa_air_l_cw_escape(auto nm, auto ctx) {
   if (al_truthy(xa_sb_has_p(nm, al_at_c<0>(ctx))) || al_truthy(xa_cwh_elig_p(nm, ctx))) {
     const auto lg = al_at_c<7>(ctx);
@@ -2515,11 +2554,13 @@ inline std::string al_string_downcase(std::string s) {
 
 /// While inferring return kinds (`cur-fn` set), remember that the current function calls `nm` so a change of `nm`'s
 /// inferred kind re-queues it.
+// local
 [[nodiscard]] AlVal xa_air_l_cw_note_call(auto nm, auto ctx) {
   return xa_air_l_cw_note_call_rk(nm, xa_sb_has_p(nm, al_at_c<4>(ctx)), ctx);
 }
 
 /// xa-air-l-cw-note-call given whether `nm` has an inferred kind (`in-rk`).
+// local
 [[nodiscard]] AlVal xa_air_l_cw_note_call_rk(auto nm, auto in_rk, auto ctx) {
   const auto cur = al_at_c<6>(ctx);
   if ((!al_is_str(cur)) || (!al_truthy(in_rk))) {
@@ -2548,6 +2589,7 @@ inline std::string al_string_downcase(std::string s) {
 
 /// Bind `nm` to kind `k` in a symbol-keyed closed-world scope `(vars . setq-set)` (unknown when the scope reassigns it);
 /// binding a candidate's name shadows the function, so the candidate is conservatively escaped. Returns `(env . ctx)`.
+// local
 [[nodiscard]] AlVal xa_air_l_cw_bind(auto nm, auto k, auto env, auto ctx) {
   const auto sq = al_tail(env);
   const auto vm = al_head(env);
@@ -2555,6 +2597,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Bind a name list to a kind list in order (parallel `let`), returning `(env . ctx)`.
+// local
 [[nodiscard]] AlVal xa_air_l_cw_bind_all(auto names, auto kinds, auto env, auto ctx) {
   if (al_is_null(names)) {
     return al_cons(env, ctx);
@@ -2575,6 +2618,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Bind `lambda` or `mv-let` names (bare symbols or typed `(x T)` forms) as unknown kinds, returning `(env . ctx)`.
+// local
 [[nodiscard]] AlVal xa_air_l_cw_bind_unknown(auto ps, auto env, auto ctx) {
   if (!al_is_pair(ps)) {
     return al_cons(env, ctx);
@@ -2600,6 +2644,7 @@ inline std::string al_string_downcase(std::string s) {
 
 /// Bind `mv-let`/`bind` names to the slots of producer kind `p`: per-slot kinds of a multiple-value kind, a single
 /// value's kind for the first name, `'bot` for all when `p` yields nothing, and unknown otherwise. Returns `(env . ctx)`.
+// local
 [[nodiscard]] AlVal xa_air_l_cw_bind_mv(auto vars, auto p, auto env, auto ctx) {
   if (!al_is_pair(vars)) {
     return al_cons(env, ctx);
@@ -2639,6 +2684,7 @@ inline std::string al_string_downcase(std::string s) {
 
 /// Make the bound names among `names` unknown (variables a `lambda` body reassigns; captures are by value, so every
 /// other captured variable keeps its kind).
+// local
 [[nodiscard]] AlVal xa_air_l_cw_forget(auto names, auto vm) {
   if (al_is_null(names)) {
     return vm;
@@ -2653,6 +2699,7 @@ inline std::string al_string_downcase(std::string s) {
 
 /// Kind of a symbol reference resolved like `xa-air-l-eval`; a candidate used as a value escapes. Returns `(k . ctx)`.
 /// Scope kinds are never nil, so one lookup both finds a bound name and reads its kind.
+// local
 [[nodiscard]] AlVal xa_air_l_cw_sym_kind(auto e, auto env, auto ctx) {
   const auto vk = al_get(al_head(env), e);
   if (!al_is_null(vk)) {
@@ -2680,6 +2727,7 @@ inline std::string al_string_downcase(std::string s) {
 
 /// Prepend a lazy `(evs exprs . env)` frame evaluating `exprs` left to right (xa-air-l-cw-run evaluates the first and
 /// re-queues the rest), leaving one kind per expression on the kind stack.
+// local
 [[nodiscard]] AlVal xa_air_l_cw_push_args(auto exprs, auto env, auto ks) {
   if (al_is_pair(exprs)) {
     return al_cons(al_cons(al_sym("evs"), al_cons(exprs, env)), ks);
@@ -2690,6 +2738,7 @@ inline std::string al_string_downcase(std::string s) {
 
 /// Prepend frames evaluating a body sequence (each non-final value popped) so only its last kind remains; an empty
 /// body yields `nil`.
+// local
 [[nodiscard]] AlVal xa_air_l_cw_push_seq(auto body, auto env, auto ks) {
   if (al_is_null(body)) {
     return al_cons(al_list(al_sym("push"), "nil"), ks);
@@ -2699,6 +2748,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Prepend the frames of a reversed body sequence; `last-p` marks the final expression, whose kind is kept.
+// local
 [[nodiscard]] AlVal xa_air_l_cw_push_seq_rev(auto rbody, auto env, auto ks, auto last_p) {
   if (al_is_null(rbody)) {
     return ks;
@@ -2722,6 +2772,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Pop `n` kinds and push their join.
+// local
 [[nodiscard]] AlVal xa_air_l_cw_pop_join(auto vs, auto n, auto acc) {
   if ((n <= int64_t{0}) || al_is_null(vs)) {
     return al_cons(acc, vs);
@@ -2735,6 +2786,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Builtin a call head resolves to (an `__xa_b_` alias, else a name no local or user function shadows), or nil.
+// local
 [[nodiscard]] AlVal xa_air_l_cw_bi_head(auto hd, auto env, auto ctx) {
   if (al_is_null(hd) || (!al_is_sym(hd))) {
     return nullptr;
@@ -2754,6 +2806,7 @@ inline std::string al_string_downcase(std::string s) {
 
 /// Narrow variable `x` to kind `k` in a symbol-keyed branch scope, keeping an already more precise kind and leaving
 /// reassigned (`__xa_setq`) or unbound names alone.
+// local
 [[nodiscard]] AlVal xa_air_l_cw_narrow(auto x, auto k, auto env) {
   const auto vm = al_head(env);
   const auto cur = al_get(vm, x);
@@ -2769,6 +2822,7 @@ inline std::string al_string_downcase(std::string s) {
 
 /// Branch scopes `(then-env . else-env)` of an atomic test: a builtin type predicate applied to a variable, or a bare
 /// `list`-kinded variable (non-nil means `pair`); any other test refines nothing.
+// local
 [[nodiscard]] AlVal xa_air_l_cw_refine_atom(auto tst, auto env, auto ctx) {
   if (al_is_pair(tst) &&
     (al_eq(al_head(tst), al_sym("__xa_raw_f64_struct_p")) ||
@@ -2832,6 +2886,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Then-scope of an `and` of tests: each atomic conjunct narrows the scope seen by the rest.
+// local
 [[nodiscard]] AlVal xa_air_l_cw_refine_and(auto conj, auto env, auto ctx) {
   if (!al_is_pair(conj)) {
     return env;
@@ -2845,6 +2900,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Branch scopes of a test: an atomic test, its builtin `null`/`not` negation (scopes swapped), or an `and` form.
+// local
 [[nodiscard]] AlVal xa_air_l_cw_refine(auto tst, auto env, auto ctx) {
   const auto bn = al_if((al_is_pair(tst) && al_truthy(xa_air_proper_list_p(tst))), [&]() { return xa_air_l_cw_bi_head(al_head(tst), env, ctx); }, [&]() { return nullptr; });
   if ((al_equal(bn, "null") || al_equal(bn, "not")) &&
@@ -2860,6 +2916,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Pair each `and` operand with its scope (narrowed by the atomic tests before it), in reverse order.
+// local
 [[nodiscard]] AlVal xa_air_l_cw_and_scopes(auto args, auto env, auto ctx, auto acc) {
   if (!al_is_pair(args)) {
     return acc;
@@ -2874,6 +2931,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Prepend frames for reversed `(expr . scope)` pairs, popping every value but the last.
+// local
 [[nodiscard]] AlVal xa_air_l_cw_push_scoped_rev(auto rpairs, auto ks, auto last_p) {
   if (al_is_null(rpairs)) {
     return ks;
@@ -2887,6 +2945,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Prepend frames for reversed `or` operands, projecting each non-final result to its non-nil slot-0 kind.
+// local
 [[nodiscard]] AlVal xa_air_l_cw_push_or_rev(auto rargs, auto env, auto ks, auto last_p) {
   if (al_is_null(rargs)) {
     return ks;
@@ -2901,6 +2960,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// True when some `cond` clause always matches (an unshadowed `t`/`else`/`otherwise` test, or a literal test with a body).
+// local
 [[nodiscard]] AlVal xa_air_l_cw_cond_has_def(auto cls, auto env, auto fn_sigs) {
   if (al_is_null(cls)) {
     return nullptr;
@@ -2922,6 +2982,7 @@ inline std::string al_string_downcase(std::string s) {
 
 /// Prepend the frames of reversed `cond` clauses: a default yields its body (or `t`), a 1-element clause its test value,
 /// any other clause its body (in the test's then-scope) after the popped test. Malformed clauses yield `'none`.
+// local
 [[nodiscard]] AlVal xa_air_l_cw_push_cond_rev(auto rcls, auto env, auto ctx, auto ks) {
   if (al_is_null(rcls)) {
     return ks;
@@ -2960,6 +3021,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Prepend the frames of reversed `case` clauses (keys are literal data; empty bodies yield `nil`).
+// local
 [[nodiscard]] AlVal xa_air_l_cw_push_case_rev(auto rcls, auto env, auto ks) {
   if (al_is_null(rcls)) {
     return ks;
@@ -2974,6 +3036,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// True when some `case` clause is a `t`/`else` default.
+// local
 [[nodiscard]] AlVal xa_air_l_cw_case_has_def(auto cls) {
   if (al_is_null(cls)) {
     return nullptr;
@@ -2985,6 +3048,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Evaluate the next `let*` binding's right-hand side (bound by a `lets` frame), or queue the body once all are bound.
+// local
 [[nodiscard]] AlVal xa_air_l_cw_lets_step(auto bs, auto body, auto env, auto ks, auto vs, auto ctx) {
   if (al_is_null(bs)) {
     return xa_air_l_cw_run(xa_air_l_cw_push_seq(body, env, ks), vs, ctx);
@@ -3082,6 +3146,7 @@ inline std::string al_string_downcase(std::string s) {
 
 /// Queue a call whose head symbol resolves like `xa-air-l-plan-call-opts`: `__xa_b_` alias, lexical closure, user
 /// function (a direct call site, or an escape on an arity mismatch), then builtin.
+// local
 [[nodiscard]] AlVal xa_air_l_cw_ev_call(auto hd, auto args, auto argc, auto env, auto ks, auto vs, auto ctx) {
   if (al_has(al_head(env), hd)) {
     return xa_air_l_cw_run(
@@ -3161,6 +3226,7 @@ inline std::string al_string_downcase(std::string s) {
 
 /// Dispatch a list form, mirroring the special forms of `xa-air-l-eval-call` (anything malformed yields `'none`, since
 /// lowering rejects it anyway). `e` is a pair, so it is a proper list exactly when its argument list is.
+// local
 [[nodiscard]] AlVal xa_air_l_cw_ev_list(auto e, auto env, auto ks, auto vs, auto ctx) {
   return xa_air_l_cw_ev_form(e, xa_air_l_cw_plen(al_tail(e), int64_t{0}), env, ks, vs, ctx);
 }
@@ -3431,6 +3497,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Evaluate one AST expression of the closed-world walk: push its kind, or the frames computing it, and resume.
+// local
 [[nodiscard]] AlVal xa_air_l_cw_ev(auto e, auto env, auto ks, auto vs, auto ctx) {
   if (al_is_null(e)) {
     return xa_air_l_cw_run(ks, al_cons("nil", vs), ctx);
@@ -3450,6 +3517,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Elementwise AND of a candidate's guard proofs with whether each argument kind satisfies its parameter's guard.
+// local
 [[nodiscard]] AlVal xa_air_l_cw_and_proofs(auto pg, auto kinds, auto old, auto acc) {
   if (al_is_null(pg)) {
     return al_reverse(acc);
@@ -3484,6 +3552,7 @@ inline std::string al_string_downcase(std::string s) {
 
 /// Record one direct call of `nm` (argument kinds `kinds`, in order) against its hypotheses and, escaped or not, its
 /// guard proofs, marking a candidate called (slot 12). While logging in `xa-air-l-cw-fix`, only appends the log event.
+// local
 [[nodiscard]] AlVal xa_air_l_cw_record(auto nm, auto kinds, auto ctx0) {
   const auto lg = al_at_c<7>(ctx0);
   if (!al_is_null(lg)) {
@@ -3527,6 +3596,7 @@ inline std::string al_string_downcase(std::string s) {
 
 /// True for the builtins whose xa-air-l-cw-bi-kind result reads their argument kinds (`vec-set`, `put`, `at`) or count
 /// (`list`, `vec`); every other builtin's result kind depends on its name alone.
+// local
 [[nodiscard]] AlVal xa_air_l_cw_bi_dep_p(auto bn) {
   return (al_equal(bn, "put") ||
     al_equal(bn, "at") ||
@@ -3539,6 +3609,7 @@ inline std::string al_string_downcase(std::string s) {
 
 /// Result kind of a builtin outside xa-air-l-cw-bi-dep-p through the context's per-module memo (result kinds are never
 /// nil, so a nil read is a miss). Returns `(kind . ctx)`.
+// local
 [[nodiscard]] AlVal xa_air_l_cw_bi_memo(auto bn, auto ctx) {
   const auto hit = xa_sb_get_val(bn, al_at_c<8>(ctx));
   if (!al_is_null(hit)) {
@@ -3551,6 +3622,7 @@ inline std::string al_string_downcase(std::string s) {
 
 /// Frame interpreter of the closed-world walk over the continuation stack `ks` and kind stack `vs`, returning the final
 /// `(vs . ctx)`; `ctx` is the closed-world context of xa-air-l-cw-ctx-set.
+// local
 [[nodiscard]] AlVal xa_air_l_cw_run(auto ks, auto vs, auto ctx) {
   if (al_is_null(ks)) {
     return al_cons(vs, ctx);
@@ -3721,6 +3793,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Map each parameter's interned symbol to its runtime guard kind (unknown when unguarded or reassigned by `__xa_setq`).
+// local
 // !unique: vm: !map, -> !map
 [[nodiscard]] AlMap xa_air_l_cw_param_env(auto rnames, auto pguards, auto sq, AlMap vm) {
   if (!al_is_pair(rnames)) {
@@ -3739,6 +3812,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Mark candidates shadowed by a definition's parameter names as escaped.
+// local
 [[nodiscard]] AlVal xa_air_l_cw_mark_names(auto rnames, auto ctx) {
   if (!al_is_pair(rnames)) {
     return ctx;
@@ -3795,6 +3869,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// The setq name set (xa-air-l-scan-setq-names) of every definition body, in definition order.
+// local
 [[nodiscard]] AlVal xa_air_l_cw_setq_sets(auto defs, auto acc) {
   if (al_is_null(defs)) {
     return al_reverse(acc);
@@ -3858,6 +3933,7 @@ inline std::string al_string_downcase(std::string s) {
 
 /// Push the forms of a body sequence onto the tail-self worklist as `(form . tail-p)` items: the last proper element
 /// with flag `tl`, every other element (an improper tail atom included) non-tail.
+// local
 [[nodiscard]] AlVal xa_air_l_cw_tself_seq(auto forms, auto tl, auto stk) {
   if (al_is_null(forms)) {
     return stk;
@@ -3875,6 +3951,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Push every element of a (possibly improper) list onto the tail-self worklist as non-tail.
+// local
 [[nodiscard]] AlVal xa_air_l_cw_tself_all(auto xs, auto stk) {
   if (al_is_null(xs)) {
     return stk;
@@ -3886,6 +3963,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Push the clauses of a `cond` (test non-tail, body tail `tl`; a test-only or malformed clause wholly non-tail).
+// local
 [[nodiscard]] AlVal xa_air_l_cw_tself_cond(auto cls, auto tl, auto stk) {
   if (!al_is_pair(cls)) {
     return xa_air_l_cw_tself_all(cls, stk);
@@ -3900,6 +3978,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Push the clauses of a `case` (literal keys skipped, body tail `tl`; a malformed clause wholly non-tail).
+// local
 [[nodiscard]] AlVal xa_air_l_cw_tself_case(auto cls, auto tl, auto stk) {
   if (!al_is_pair(cls)) {
     return xa_air_l_cw_tself_all(cls, stk);
@@ -3915,6 +3994,7 @@ inline std::string al_string_downcase(std::string s) {
 
 /// Worklist of xa-air-l-cw-tail-self-p over `(form . tail-p)` items; nil at the first use of `self` that is not the head
 /// of a tail-position call.
+// local
 [[nodiscard]] AlVal xa_air_l_cw_tself_loop(auto stk, auto self) {
   if (al_is_null(stk)) {
     return true;
@@ -3980,6 +4060,7 @@ inline std::string al_string_downcase(std::string s) {
 
 /// Push every element of each `let` binding (name, type and right-hand side alike) onto the tail-self worklist as
 /// non-tail, so a binding is never mistaken for a form headed by its name.
+// local
 [[nodiscard]] AlVal xa_air_l_cw_tself_binds(auto bs, auto stk) {
   if (!al_is_pair(bs)) {
     if (al_is_null(bs)) {
@@ -4126,6 +4207,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Zip scalar parameter guards with struct guard descriptors (a scalar guard wins; there is never both).
+// local
 [[nodiscard]] AlVal xa_air_l_cw_guards_loop(auto pg, auto sd, auto acc) {
   if (al_is_null(pg) && al_is_null(sd)) {
     return al_reverse(acc);
@@ -4222,6 +4304,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// One `t` per element of `xs`.
+// local
 [[nodiscard]] AlVal xa_air_l_cw_trues(auto xs, auto acc) {
   if (al_is_null(xs)) {
     return acc;
@@ -4232,6 +4315,7 @@ inline std::string al_string_downcase(std::string s) {
 
 /// Imported fact for guard kind `g`: `fix`, `(kind K)` for a concrete AIR kind, or nil for the `int`/`list`/`number`
 /// unions, whose values span several kinds (a fixnum-only `fix` fact on an `int` would let a BigInt be read as one).
+// local
 [[nodiscard]] AlVal xa_air_l_cw_kind_fact(auto g) {
   if (al_equal(g, "fix")) {
     return "fix";
@@ -4247,6 +4331,7 @@ inline std::string al_string_downcase(std::string s) {
 /// Drop each proven guard of the guard kinds `cg` (a nil slot in the scalar guards `pg`; a struct/tuple/opt guard is
 /// dropped by `xa-air-l-cw-rewrap-body`) and move its AIR kind onto the parameter spec as a fact (none for nullable `O`);
 /// returns `(params . pguards)`.
+// local
 [[nodiscard]] AlVal xa_air_l_cw_rewrite_params(auto ps, auto cg, auto pg, auto proofs, auto pacc, auto gacc) {
   if (al_is_null(ps)) {
     return al_cons(al_reverse(pacc), al_reverse(gacc));
@@ -4282,6 +4367,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Per-parameter flags: a struct/tuple/opt guard kind proven at every call site (its body-wrapping guard is dropped).
+// local
 [[nodiscard]] AlVal xa_air_l_cw_st_drops(auto cg, auto proofs, auto acc) {
   if (al_is_null(cg)) {
     return al_reverse(acc);
@@ -4311,6 +4397,7 @@ inline std::string al_string_downcase(std::string s) {
 
 /// AIR refinement kind string for the inner type of a dropped `(O . inner)` parameter, or nil for unions
 /// (the `int` union included: no single kind covers both a fixnum and a BigInt).
+// local
 [[nodiscard]] AlVal xa_air_l_cw_opt_refine_kind(auto inner) {
   if (al_equal(inner, "fix")) {
     return "fix";
@@ -4331,6 +4418,7 @@ inline std::string al_string_downcase(std::string s) {
 
 /// Build extra `kst` entries for CW-dropped plain-vec (`(pn 104 len)`, plus `(pn 'st (nf . tag))` for an exact boxed
 /// struct) and optional (`(pn 'opt kind)`) parameters.
+// local
 [[nodiscard]] AlVal xa_air_l_cw_dropped_kst(auto rnames, auto cg, auto proofs, auto acc) {
   if (al_is_null(rnames) || al_is_null(cg)) {
     return acc;
@@ -4393,6 +4481,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// True when single return guard list `rg` of a one-value definition is satisfied by its body kind `bk`.
+// local
 [[nodiscard]] AlVal xa_air_l_cw_ret_proven_p(auto rg, auto rc, auto bk) {
   return al_and(
     al_is_pair(rg),
@@ -4528,6 +4617,7 @@ inline std::string al_string_downcase(std::string s) {
 
 /// True when an AST body contains a form the raw-return lowering does not handle (`catch-return`, `return-val`,
 /// `with-arena`, `__xa_setq`, `__xa_while`) anywhere (worklist walk).
+// local
 [[nodiscard]] AlVal xa_air_l_rcc_body_bad_p(auto stk) {
   if (al_is_null(stk)) {
     return nullptr;
@@ -4553,6 +4643,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Push the last body form of each `cond`/`case` clause (clauses with a body only).
+// local
 [[nodiscard]] AlVal xa_air_l_rcc_push_clauses(auto cls, auto stk) {
   if (!al_is_pair(cls)) {
     return stk;
@@ -4652,6 +4743,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Every `lambda` form inside an AST (worklist walk), as a list.
+// local
 [[nodiscard]] AlVal xa_air_l_rcc_lambdas(auto stk, auto acc) {
   if (al_is_null(stk)) {
     return acc;
@@ -4692,6 +4784,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Record each lambda body's tail callees with caller "".
+// local
 [[nodiscard]] AlVal xa_air_l_rcc_lam_tails(auto lams, auto fn_sigs, auto acc) {
   if (al_is_null(lams)) {
     return acc;
@@ -4712,6 +4805,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Add `caller` to the caller set of every callee in `callees`.
+// local
 [[nodiscard]] AlVal xa_air_l_rcc_add_callers(auto callees, auto caller, auto acc) {
   if (al_is_null(callees)) {
     return acc;
@@ -4734,6 +4828,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// True when some caller in `callers` other than `self` is outside the raw-return set `rset`.
+// local
 [[nodiscard]] AlVal xa_air_l_rcc_bad_caller_p(auto callers, auto self, auto rset) {
   if (al_is_null(callers)) {
     return nullptr;
@@ -4746,6 +4841,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// One pass removing raw-return functions tail-called from outside the set; returns `(rset . changed)`.
+// local
 [[nodiscard]] AlVal xa_air_l_rcc_ret_pass(auto names, auto tmap, auto rset, auto changed) {
   if (al_is_null(names)) {
     return al_cons(rset, changed);
@@ -4761,6 +4857,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Greatest fixpoint of the raw-return set (bounded; on exhaustion no function returns raw).
+// local
 [[nodiscard]] AlVal xa_air_l_rcc_ret_fix(auto tmap, auto rset, auto iters) {
   if (al_len(rset) == int64_t{0}) {
     return rset;
@@ -4778,6 +4875,7 @@ inline std::string al_string_downcase(std::string s) {
 
 /// Parameter representation list of a live candidate: "f64" where its `f64` guard is proven at every call site and
 /// the body never reassigns the parameter, else "val".
+// local
 [[nodiscard]] AlVal xa_air_l_rcc_ptys(auto cg, auto proofs, auto rnames, auto sq, auto acc) {
   if (al_is_null(cg)) {
     return al_reverse(acc);
@@ -4849,6 +4947,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Applies xa-air-l-rcc-cap-ptys to every entry of a ptys map, dropping entries left with no raw position.
+// local
 [[nodiscard]] AlVal xa_air_l_rcc_cap_map(auto ks, auto pm, auto k, auto acc) {
   if (al_is_null(ks)) {
     return acc;
@@ -4866,6 +4965,7 @@ inline std::string al_string_downcase(std::string s) {
 /// First pass over the original definitions: parameter representations of live candidates (any parameter count; the
 /// FP register budget is applied afterwards by xa-air-l-rcc-cap-map), and the raw-return seed set (single `f64`
 /// return guard, one result, a body the lowering supports). Returns `(ptys-map . rset)`.
+// local
 [[nodiscard]] AlVal xa_air_l_rcc_seed(auto defs, auto ctx, auto pm, auto rset) {
   if (al_is_null(defs)) {
     return al_cons(pm, rset);
@@ -4919,6 +5019,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Canonical builtin name of a call head (`__xa_b_` alias prefix stripped), or nil when the head is not a symbol.
+// local
 [[nodiscard]] AlVal xa_air_l_rcc_head(auto e) {
   if (al_is_pair(e) && al_is_sym(al_head(e))) {
     return xa_bi_name(al_str(al_head(e)));
@@ -4959,6 +5060,7 @@ inline std::string al_string_downcase(std::string s) {
 
 /// True when an expression is statically an f64: a literal, a proven-f64 parameter (`fpar`), an f64 builtin result, or
 /// a call to a function with a single `f64` return guard.
+// local
 [[nodiscard]] AlVal xa_air_l_rcc_known_f64_p(auto e, auto fpar, auto fn_sigs) {
   if (al_is_f64(e)) {
     return true;
@@ -5000,6 +5102,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Push each form of a body under lexical shadow map `shad`: the last with context `ctx`, the others with 'none.
+// local
 [[nodiscard]] AlVal xa_air_l_rcc_push_body(auto forms, auto ctx, auto shad, auto stk) {
   if (!al_is_pair(forms)) {
     return stk;
@@ -5016,6 +5119,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Push every element of a (possibly improper) list with context 'none under `shad`.
+// local
 [[nodiscard]] AlVal xa_air_l_rcc_push_none(auto xs, auto shad, auto stk) {
   if (al_is_pair(xs)) {
     return xa_air_l_rcc_push_none(
@@ -5030,6 +5134,7 @@ inline std::string al_string_downcase(std::string s) {
 
 /// Push the bodies of `cond` clauses (tests 'none, bodies per `xa-air-l-rcc-push-body`), or of `case` clauses when
 /// `case-p` (keys are data), under `shad`.
+// local
 [[nodiscard]] AlVal xa_air_l_rcc_push_clauses_ctx(auto cls, auto ctx, auto case_p, auto shad, auto stk) {
   if (!al_is_pair(cls)) {
     return stk;
@@ -5050,6 +5155,7 @@ inline std::string al_string_downcase(std::string s) {
 
 /// True when every value `stk` can produce is statically an f64: the arms of `if`/`cond` and the last form of a
 /// `let`/`let*`/`progn` are followed (worklist walk), each leaf passing `xa-air-l-rcc-known-f64-p`.
+// local
 [[nodiscard]] AlVal xa_air_l_rcc_known_f64_tails_p(auto stk, auto fpar, auto fn_sigs) {
   if (al_is_null(stk)) {
     return true;
@@ -5089,6 +5195,7 @@ inline std::string al_string_downcase(std::string s) {
 
 /// The last body form of every `cond` clause pushed onto `stk`; a clause without a body or a final clause other than
 /// `t`/`else` makes the `cond` able to yield nil, so it pushes nil (never an f64).
+// local
 [[nodiscard]] AlVal xa_air_l_rcc_cond_tails(auto cls, auto stk) {
   if (!al_is_pair(cls)) {
     return al_cons(nullptr, stk);
@@ -5110,6 +5217,7 @@ inline std::string al_string_downcase(std::string s) {
 /// Push the operands of a binary/unary f64 builtin under `shad`: an operand H->L lowering consumes unboxed gets context
 /// 'f64 (a binary operand needs every value of the other operand statically f64, else the cold runtime fallback reads
 /// the box), the others 'none.
+// local
 [[nodiscard]] AlVal xa_air_l_rcc_push_f64_args(auto args, auto cls, auto fpar, auto fn_sigs, auto shad, auto stk) {
   if ((cls == int64_t{2}) &&
     al_is_pair(args) &&
@@ -5129,6 +5237,7 @@ inline std::string al_string_downcase(std::string s) {
 
 /// Push the arguments of a raw-convention call under `shad`: one at a raw-`f64` position gets context 'f64 (the caller
 /// unboxes it), the others 'none.
+// local
 [[nodiscard]] AlVal xa_air_l_rcc_push_call_args(auto args, auto ptys, auto shad, auto stk) {
   if (!al_is_pair(args)) {
     return stk;
@@ -5206,6 +5315,7 @@ inline std::string al_string_downcase(std::string s) {
 /// `pm`, an unshadowed packed setter lane, or a tail result of a raw-return function when `rraw`, also through the arms
 /// of an `if`/`cond` and the tail of a `let` in such a position), so H->L lowering never re-boxes `p` and preserves `eq`
 /// object identity. Worklist items are `(expr ctx . shad)`.
+// local
 [[nodiscard]] AlVal xa_air_l_rcc_uses_ok_p(auto stk, auto p, auto rraw, auto fpar, auto pm, auto fn_sigs) {
   if (al_is_null(stk)) {
     return true;
@@ -5324,6 +5434,7 @@ inline std::string al_string_downcase(std::string s) {
 
 /// True for a 3-argument `f64-vec-set` / `f32-vec-set` builtin call, whose lane value H->L lowering stores unboxed
 /// (the packed setter's cold path re-boxes it), so a raw `f64` parameter in that position needs no box.
+// local
 [[nodiscard]] AlVal xa_air_l_rcc_fset_p(auto hn, auto args, auto fn_sigs) {
   return ((al_equal(hn, "f64-vec-set") ||
       al_equal(hn, "f32-vec-set") ||
@@ -5337,11 +5448,13 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Push the operands of a packed f64/f32 setter under `shad`: the vector and index with context 'none, the lane value 'f64.
+// local
 [[nodiscard]] AlVal xa_air_l_rcc_push_set_args(auto args, auto shad, auto stk) {
   return al_cons(al_cons(al_nth(int64_t{2}, args), al_cons(al_sym("f64"), shad)), al_cons(al_cons(al_head(args), al_cons(al_sym("none"), shad)), al_cons(al_cons(al_nth(int64_t{1}, args), al_cons(al_sym("none"), shad)), stk)));
 }
 
 /// Push every element of a list with context `ctx` under `shad` (the branches of an `if`).
+// local
 [[nodiscard]] AlVal xa_air_l_rcc_push_none_ctx(auto xs, auto ctx, auto shad, auto stk) {
   if (al_is_pair(xs)) {
     return xa_air_l_rcc_push_none_ctx(
@@ -5356,6 +5469,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Proven-f64 parameter names of a function: the source names at the `f64` positions of `ptys`.
+// local
 [[nodiscard]] AlVal xa_air_l_rcc_fpar(auto names, auto ptys, auto acc) {
   if (al_is_null(names) || al_is_null(ptys)) {
     return acc;
@@ -5369,6 +5483,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Re-check each raw position of one function's representation list under parameter shadow map `shad0`; returns the new list.
+// local
 [[nodiscard]] AlVal xa_air_l_rcc_recheck(auto names, auto ptys, auto body, auto rraw, auto fpar, auto pm, auto fn_sigs, auto shad0, auto acc) {
   if (al_is_null(ptys)) {
     return al_reverse(acc);
@@ -5401,6 +5516,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// One pass of the raw-parameter profitability fixpoint over `defs`; returns `(pm . changed)`.
+// local
 [[nodiscard]] AlVal xa_air_l_rcc_param_pass(auto defs, auto pm0, auto pm, auto rset, auto fpars, auto fn_sigs, auto changed) {
   if (al_is_null(defs)) {
     return al_cons(pm, changed);
@@ -5445,6 +5561,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Greatest fixpoint of raw parameter positions (bounded; on exhaustion no parameter is raw).
+// local
 [[nodiscard]] AlVal xa_air_l_rcc_param_fix(auto defs, auto pm, auto rset, auto fpars, auto fn_sigs, auto iters) {
   if (al_len(pm) == int64_t{0}) {
     return pm;
@@ -5469,6 +5586,7 @@ inline std::string al_string_downcase(std::string s) {
 
 /// Statically-f64 name sets of every function in `pm`: its proven-f64 parameters plus the let-bound names
 /// xa-air-l-rcc-let-fpar finds through select chains up to 32 locals deep (a 4-way heap sift-down tournament is 6 deep).
+// local
 [[nodiscard]] AlVal xa_air_l_rcc_fpars(auto defs, auto pm, auto fn_sigs, auto acc) {
   if (al_is_null(defs)) {
     return acc;
@@ -5504,6 +5622,7 @@ inline std::string al_string_downcase(std::string s) {
 /// name already in the set, or an `if` / `cond` / `let` all of whose tails are), so a binary f64 operand paired with
 /// such a local counts as an unboxed use. A bounded fixpoint follows chains of such locals one link per pass, stopping at
 /// a pass that adds nothing; a name bound anywhere to something else stays out. Only profitability depends on it.
+// local
 [[nodiscard]] AlVal xa_air_l_rcc_let_fpar(auto body, auto fpar, auto fn_sigs, int64_t iters) {
   const auto r = xa_air_l_rcc_let_scan(al_list(body), fpar, fn_sigs, AlMap{}, AlMap{});
   const auto nf = xa_air_l_rcc_let_merge(al_map_keys(al_head(r)), al_tail(r), fpar);
@@ -5515,6 +5634,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Adds the names of `ks` absent from `bad` to `fpar`.
+// local
 [[nodiscard]] AlVal xa_air_l_rcc_let_merge(auto ks, auto bad, auto fpar) {
   if (al_is_null(ks)) {
     return fpar;
@@ -5527,6 +5647,7 @@ inline std::string al_string_downcase(std::string s) {
 
 /// Worklist walk over expressions `stk` classifying every `let` / `let*` binding name as statically f64 (`good`) or
 /// not (`bad`); returns `(good . bad)`.
+// local
 [[nodiscard]] AlVal xa_air_l_rcc_let_scan(auto stk, auto fpar, auto fn_sigs, auto good, auto bad) {
   if (al_is_null(stk)) {
     return al_cons(good, bad);
@@ -5564,6 +5685,7 @@ inline std::string al_string_downcase(std::string s) {
 
 /// Classifies the bindings `bs` of one `let` (see xa-air-l-rcc-let-scan), pushing their inits and the body forms `body`
 /// onto `stk`; returns `(good bad stk)`.
+// local
 [[nodiscard]] AlVal xa_air_l_rcc_let_binds(auto bs, auto fpar, auto fn_sigs, auto good, auto bad, auto body, auto stk) {
   if (!al_is_pair(bs)) {
     return al_list(good, bad, xa_air_l_rcc_push_all(body, stk));
@@ -5661,6 +5783,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Names of `xs` plus the keys of `m` not already in `xs`.
+// local
 [[nodiscard]] AlVal xa_air_l_rcc_union(auto xs, auto m) {
   return xa_air_l_rcc_union_loop(al_map_keys(m), xa_air_l_rcc_name_set(xs, AlMap{}), xs);
 }
@@ -5675,6 +5798,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Append the names not in `seen`.
+// local
 [[nodiscard]] AlVal xa_air_l_rcc_union_loop(auto ks, auto seen, auto acc) {
   if (al_is_null(ks)) {
     return acc;
@@ -5700,6 +5824,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// True when at least one non-entry definition carries a single-value return guard eligible for return-guard elision.
+// local
 [[nodiscard]] AlVal xa_air_l_cw_any_retguard_p(auto defs, auto tfn) {
   if (al_is_null(defs)) {
     return nullptr;
@@ -5762,6 +5887,7 @@ inline std::string al_string_downcase(std::string s) {
 
 /// True for a single return guard descriptor the inline accessor can test without trapping: none, or one descriptor
 /// `xa-air-l-sacc-gk-ok-p` accepts.
+// local
 [[nodiscard]] AlVal xa_air_l_sacc_rg_ok_p(auto rgs) {
   if (al_is_null(rgs)) {
     return true;
@@ -5778,6 +5904,7 @@ inline std::string al_string_downcase(std::string s) {
 /// (`xa-air-l-emit-one-retguard-nonopt`) both lower to the accessor's own return check: an `h.is`-testable kind, `int`
 /// or `num`, a boxed or raw struct, an ADT, a `pvec`, a tuple, a typed length-indexed vector, a singleton symbol, or a
 /// nullable or union of such descriptors. An untestable kind name stays excluded (the two forms would disagree).
+// local
 [[nodiscard]] AlVal xa_air_l_sacc_gk_ok_p(auto gk) {
   if (al_is_str(gk)) {
     return al_or(
@@ -5828,6 +5955,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// True when every member of a union guard's (proper) member list passes `xa-air-l-sacc-gk-ok-p`.
+// local
 [[nodiscard]] AlVal xa_air_l_sacc_gks_ok_p(auto ms) {
   if (al_is_null(ms)) {
     return true;
@@ -5842,6 +5970,7 @@ inline std::string al_string_downcase(std::string s) {
 
 /// Field slot `k` when the single-form body `body` of a one-parameter definition is `(vec-ref p k)` on its parameter
 /// `p` (the builtin, unshadowed by a definition or the parameter of that name) with a fixnum literal `k`, else nil.
+// local
 [[nodiscard]] AlVal xa_air_l_sacc_body_slot(auto params, auto body, auto fn_sigs) {
   if ((!al_is_pair(params)) ||
     (!al_is_null(al_tail(params))) ||
@@ -5914,6 +6043,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Mark the signature of every inlinable boxed struct field accessor among `defs` with its descriptor.
+// local
 [[nodiscard]] AlVal xa_air_l_sacc_sigs(auto defs, auto fn_sigs, auto cmod) {
   if (al_is_null(defs)) {
     return fn_sigs;
@@ -5950,6 +6080,7 @@ inline std::string al_string_downcase(std::string s) {
 
 /// Add -O2 accessor descriptors to the `(fn-sigs defs)` scan result; unchanged without -O2 or types, and in
 /// instrumented builds (`--trace`, `--profile`, `--check-contracts`), which keep every call as written.
+// local
 [[nodiscard]] AlVal xa_air_l_sacc_apply(auto sd, auto cmod) {
   if ((!al_truthy(xa_cmod_o2_p(cmod))) ||
     al_is_null(xa_cmod_typtbl(cmod)) ||
@@ -5981,6 +6112,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Rebuild every definition record that has a `bcetbl` entry.
+// local
 [[nodiscard]] AlVal xa_air_l_bce_defs(auto defs, auto bt, auto acc) {
   if (al_is_null(defs)) {
     return al_reverse(acc);
@@ -5996,6 +6128,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// One definition record with its parameter specs (slot 1) extended by entry `(ge0s lelens eqls lenks)`.
+// local
 [[nodiscard]] AlVal xa_air_l_bce_def(auto d, auto ent) {
   const auto groups = xa_air_l_bce_classes(al_nth(int64_t{2}, ent), nullptr);
   return al_cons(al_nth(int64_t{0}, d), al_cons(xa_air_l_bce_params(
@@ -6008,6 +6141,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Group the parameter names linked by equal-length pairs `prs` into disjoint, transitively closed classes.
+// local
 [[nodiscard]] AlVal xa_air_l_bce_classes(auto prs, auto groups) {
   if (al_is_null(prs)) {
     return groups;
@@ -6020,6 +6154,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Merge the classes of names `a` and `b`.
+// local
 [[nodiscard]] AlVal xa_air_l_bce_link(auto a, auto b, auto groups) {
   const auto ga = xa_air_l_bce_group_of(a, groups);
   const auto gb = xa_air_l_bce_group_of(b, groups);
@@ -6034,6 +6169,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// The class containing `nm`, else nil.
+// local
 [[nodiscard]] AlVal xa_air_l_bce_group_of(auto nm, auto groups) {
   if (al_is_null(groups)) {
     return nullptr;
@@ -6045,6 +6181,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// `groups` without classes `ga` and `gb`.
+// local
 [[nodiscard]] AlVal xa_air_l_bce_drop_groups(auto groups, auto ga, auto gb, auto acc) {
   if (al_is_null(groups)) {
     return al_reverse(acc);
@@ -6056,6 +6193,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Index of the class containing `nm` in `groups`, else nil.
+// local
 [[nodiscard]] AlVal xa_air_l_bce_group_idx(auto nm, auto groups, auto i) {
   if (al_is_null(groups)) {
     return nullptr;
@@ -6078,6 +6216,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Parameter specs `(name type facts)` with the facts of each name added.
+// local
 [[nodiscard]] AlVal xa_air_l_bce_params(auto ps, auto ge0s, auto lenks, auto groups, auto acc) {
   if (al_is_null(ps)) {
     return al_reverse(acc);
@@ -6164,6 +6303,7 @@ inline std::string al_string_downcase(std::string s) {
 
 /// Marks every definition of an `-O2` module for the AIR-L loop pass (field 14: `'acr-preempt` under preemptive ACR,
 /// else `t`, wasm32 included via SIMD128); lowering turns it into function attributes.
+// local
 [[nodiscard]] AlVal xa_air_l_loop_opt_apply(auto sd, auto cmod) {
   const auto lo0 = al_and(
     xa_cmod_o2_p(cmod),
@@ -6185,6 +6325,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Tail-recursive definition loop of xa-air-l-loop-opt-apply.
+// local
 [[nodiscard]] AlVal xa_air_l_loop_opt_defs(auto defs, auto tag, auto acc) {
   if (al_is_null(defs)) {
     return al_reverse(acc);
@@ -6265,6 +6406,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Public API: lower module forms to AIR-H with a custom entry function name and pure-closure verification flag.
+// local
 [[nodiscard]] AlVal xa_air_lower_mod_forms_opts(auto mod_name, auto forms, auto top_fn_name, auto pure_clo_verified) {
   return xa_air_lower_mod_forms_ext(mod_name, forms, top_fn_name, pure_clo_verified, nullptr);
 }
@@ -6275,6 +6417,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Public API: lower module forms to AIR-H using the default `xa_main` entry function name.
+// local
 [[nodiscard]] AlVal xa_air_lower_forms(auto mod_name, auto forms) {
   return xa_air_lower_mod_forms(mod_name, forms, "xa_main");
 }

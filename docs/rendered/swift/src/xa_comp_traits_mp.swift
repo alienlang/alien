@@ -32,7 +32,7 @@ func xaTrmpTrecSmaps(_ trec: Any?) -> Any? {
 }
 
 /// Identity index maps `(s 0)` of the Wave-T11 supertrait names of a single-parameter trait.
-func xaTrmpIdentSmaps(_ ss: Any?, _ acc: Any?) -> Any? {
+private func xaTrmpIdentSmaps(_ ss: Any?, _ acc: Any?) -> Any? {
     if pairp(ss) == nil {
         return reverse(acc)
     } else {
@@ -66,7 +66,7 @@ func xaTrmpKwP(_ x: Any?) -> Any? {
 }
 
 /// Tests whether a datum is the `:type` keyword that heads an associated type entry.
-func xaTrmpTypeKwP(_ x: Any?) -> Any? {
+private func xaTrmpTypeKwP(_ x: Any?) -> Any? {
     return (symbolp(x) && x != nil && stringDowncase(String(x)) == ":type")
 }
 
@@ -76,7 +76,7 @@ func xaTrmpAssocEntryP(_ e: Any?) -> Any? {
 }
 
 /// Position of a string in a list, or -1.
-func xaTrmpIndexOf(_ s: Any?, _ xs: Any?, _ i: Any?) -> Any? {
+private func xaTrmpIndexOf(_ s: Any?, _ xs: Any?, _ i: Any?) -> Any? {
     if pairp(xs) == nil {
         return -1
     } else if s == xs.0 {
@@ -87,7 +87,7 @@ func xaTrmpIndexOf(_ s: Any?, _ xs: Any?, _ i: Any?) -> Any? {
 }
 
 /// Elements of `xs` at each index of `is`, in index order (nil for an out-of-range index).
-func xaTrmpPick(_ xs: Any?, _ `is`: Any?, _ acc: Any?) -> Any? {
+private func xaTrmpPick(_ xs: Any?, _ `is`: Any?, _ acc: Any?) -> Any? {
     if pairp(`is`) == nil {
         return reverse(acc)
     } else {
@@ -197,7 +197,7 @@ func xaTrmpHasAssocP(_ xs: Any?) -> Any? {
 }
 
 /// Tests whether a `:super` clause applies a supertrait to anything other than the single parameter `tp`.
-func xaTrmpNonidentSuperP(_ xs: Any?, _ tp: Any?) -> Any? {
+private func xaTrmpNonidentSuperP(_ xs: Any?, _ tp: Any?) -> Any? {
     if (pairp(xs) && xaTrSuperKwP(xs.0) != nil && pairp(xs.1) && pairp(nth(1, xs))) == nil {
         return nil
     } else {
@@ -208,7 +208,7 @@ func xaTrmpNonidentSuperP(_ xs: Any?, _ tp: Any?) -> Any? {
 
 /// Scans supertrait entries for one that is not a single-argument `(Super x)` (the Wave-T11 path validates those,
 /// with its own diagnostics, when the declaring trait has one parameter).
-func xaTrmpNonidentLoop(_ es: Any?, _ tp: Any?) -> Any? {
+private func xaTrmpNonidentLoop(_ es: Any?, _ tp: Any?) -> Any? {
     if pairp(es) == nil {
         return nil
     } else if (pairp(es.0) && pairp(es.0.1) && es.0.1.1 == nil) {
@@ -266,7 +266,7 @@ func xaTrmpSuperNamesClose(_ work: Any?, _ ctx: Any?) -> Any? {
 }
 
 /// Breadth-first walk of `xa-trmp-super-names-close`.
-func xaTrmpSncLoop(_ work: Any?, _ ctx: Any?, _ seen: Any?, _ acc: Any?, _ n: Any?) -> Any? {
+private func xaTrmpSncLoop(_ work: Any?, _ ctx: Any?, _ seen: Any?, _ acc: Any?, _ n: Any?) -> Any? {
     if (pairp(work) == nil || n > xaTrSuperCap()) {
         return reverse(acc)
     } else if (xaSbHasP(work.0, seen)) != nil {
@@ -284,7 +284,7 @@ func xaTrmpSncLoop(_ work: Any?, _ ctx: Any?, _ seen: Any?, _ acc: Any?, _ n: An
 }
 
 /// Validates every supertrait entry of a Wave-T15 trait, dropping an exact repeat.
-func xaTrmpSuperEntries(_ es: Any?, _ disp: Any?, _ low: Any?, _ tps: Any?, _ ctx: Any?, _ acc: Any?) -> Any? {
+private func xaTrmpSuperEntries(_ es: Any?, _ disp: Any?, _ low: Any?, _ tps: Any?, _ ctx: Any?, _ acc: Any?) -> Any? {
     if pairp(es) == nil {
         return reverse(acc)
     } else {
@@ -301,7 +301,7 @@ func xaTrmpSuperEntries(_ es: Any?, _ disp: Any?, _ low: Any?, _ tps: Any?, _ ct
 }
 
 /// Tests whether an index-mapped supertrait entry is already in a list.
-func xaTrmpEntryMemberP(_ e: Any?, _ es: Any?) -> Any? {
+private func xaTrmpEntryMemberP(_ e: Any?, _ es: Any?) -> Any? {
     if pairp(es) == nil {
         return nil
     } else if formatSexp(e) == formatSexp(es.0) {
@@ -312,7 +312,7 @@ func xaTrmpEntryMemberP(_ e: Any?, _ es: Any?) -> Any? {
 }
 
 /// Wave-T11 identity supertrait names of a single-parameter trait: entries applying a unary super to index 0.
-func xaTrmpIdentNames(_ sm: Any?, _ n: Any?, _ acc: Any?) -> Any? {
+private func xaTrmpIdentNames(_ sm: Any?, _ n: Any?, _ acc: Any?) -> Any? {
     if (pairp(sm) == nil || n > 1) {
         return reverse(acc)
     } else if (xaListLen(sm.0) == 2 && nth(1, sm.0) == 0) {
@@ -419,7 +419,7 @@ func xaTrmpMethodDets(_ recs: Any?, _ tps: Any?, _ disp: Any?, _ ctx: Any?, _ ac
 
 /// Determinacy entries of one method: the first parameter whose type mentions each trait parameter, nil when only
 /// the return type mentions it, and the Section 2.9 diagnostic when neither does.
-func xaTrmpDetsOf(_ tps: Any?, _ ps: Any?, _ ret: Any?, _ mdisp: Any?, _ disp: Any?, _ ctx: Any?, _ acc: Any?) -> Any? {
+private func xaTrmpDetsOf(_ tps: Any?, _ ps: Any?, _ ret: Any?, _ mdisp: Any?, _ disp: Any?, _ ctx: Any?, _ acc: Any?) -> Any? {
     if tps == nil {
         return reverse(acc)
     } else {
@@ -431,7 +431,7 @@ func xaTrmpDetsOf(_ tps: Any?, _ ps: Any?, _ ret: Any?, _ mdisp: Any?, _ disp: A
 }
 
 /// Index of the first `(name . type)` parameter whose type mentions `tp` outside projections, or -1.
-func xaTrmpParamMention(_ ps: Any?, _ tp: Any?, _ i: Any?, _ ctx: Any?) -> Any? {
+private func xaTrmpParamMention(_ ps: Any?, _ tp: Any?, _ i: Any?, _ ctx: Any?) -> Any? {
     if pairp(ps) == nil {
         return -1
     } else if (xaTrmpMentionsP(ps.0.1, tp, ctx)) != nil {
@@ -442,12 +442,12 @@ func xaTrmpParamMention(_ ps: Any?, _ tp: Any?, _ i: Any?, _ ctx: Any?) -> Any? 
 }
 
 /// Tests whether a type expression mentions the type variable `tp` outside the arguments of a projection.
-func xaTrmpMentionsP(_ ty: Any?, _ tp: Any?, _ ctx: Any?) -> Any? {
+private func xaTrmpMentionsP(_ ty: Any?, _ tp: Any?, _ ctx: Any?) -> Any? {
     return xaTrmpMentionsLoop([ty], tp, ctx)
 }
 
 /// Explicit-stack walk of `xa-trmp-mentions-p`.
-func xaTrmpMentionsLoop(_ stk: Any?, _ tp: Any?, _ ctx: Any?) -> Any? {
+private func xaTrmpMentionsLoop(_ stk: Any?, _ tp: Any?, _ ctx: Any?) -> Any? {
     if stk == nil {
         return nil
     } else {
@@ -537,7 +537,7 @@ func xaTrmpChkRecTargets(_ f: Any?, _ ctx: Any?) -> Any? {
 }
 
 /// Walks the target positions of `xa-trmp-chk-rec-targets`, expanding aliases before the record test.
-func xaTrmpChkRecTargetsLoop(_ tys: Any?, _ ivs: Any?, _ ctx: Any?) -> Any? {
+private func xaTrmpChkRecTargetsLoop(_ tys: Any?, _ ivs: Any?, _ ctx: Any?) -> Any? {
     if pairp(tys) == nil {
         return true
     } else if (xaRecTypeP(tys.0) != nil ||
@@ -552,7 +552,7 @@ func xaTrmpChkRecTargetsLoop(_ tys: Any?, _ ivs: Any?, _ ctx: Any?) -> Any? {
 
 /// Lowercase names of a parameterized impl's variables, from `(a (b Trait ...) ...)`; malformed entries are skipped
 /// here and reported by the impl's own validation.
-func xaTrmpRecIvars(_ xs: Any?, _ acc: Any?) -> Any? {
+private func xaTrmpRecIvars(_ xs: Any?, _ acc: Any?) -> Any? {
     if pairp(xs) == nil {
         return reverse(acc)
     } else if (symbolp(xs.0) && xs.0 != nil) {
@@ -608,7 +608,7 @@ func xaTrmpAllInP(_ xs: Any?, _ ys: Any?) -> Any? {
 }
 
 /// Parses every target position of an impl into patterns.
-func xaTrmpParsePatterns(_ tys: Any?, _ ivs: Any?, _ tdisp: Any?, _ tydisp: Any?, _ ctx: Any?, _ acc: Any?) -> Any? {
+private func xaTrmpParsePatterns(_ tys: Any?, _ ivs: Any?, _ tdisp: Any?, _ tydisp: Any?, _ ctx: Any?, _ acc: Any?) -> Any? {
     if pairp(tys) == nil {
         return reverse(acc)
     } else {
@@ -624,7 +624,7 @@ func xaTrmpParsePatterns(_ tys: Any?, _ ivs: Any?, _ tdisp: Any?, _ tydisp: Any?
 }
 
 /// Impl variables a list of patterns mentions, in order and with repeats.
-func xaTrmpPatternVars(_ pats: Any?, _ acc: Any?) -> Any? {
+private func xaTrmpPatternVars(_ pats: Any?, _ acc: Any?) -> Any? {
     if pats == nil {
         return reverse(acc)
     } else if pats.0.0 == "v" {
@@ -648,7 +648,7 @@ func xaTrmpChkLinear(_ vs: Any?, _ seen: Any?, _ tdisp: Any?) -> Any? {
 }
 
 /// Every declared impl variable must occur in the target, which is what binds it at an instance.
-func xaTrmpChkUsed(_ ivs: Any?, _ vs: Any?, _ tdisp: Any?) -> Any? {
+private func xaTrmpChkUsed(_ ivs: Any?, _ vs: Any?, _ tdisp: Any?) -> Any? {
     if ivs == nil {
         return true
     } else if (xaStrInListP(ivs.0, vs)) != nil {
@@ -670,7 +670,7 @@ func xaTrmpChkAnchor(_ pats: Any?, _ tdisp: Any?) -> Any? {
 }
 
 /// Mangled component of one pattern: a concrete type's component, a constructor's z-encoded head, or `zv`.
-func xaTrmpPatternComp(_ p: Any?) -> Any? {
+private func xaTrmpPatternComp(_ p: Any?) -> Any? {
     if p.0 == "c" {
         return xaTrTyComp(nth(1, p))
     } else if p.0 == "k" {
@@ -694,7 +694,7 @@ func xaTrmpPatternsComp(_ pats: Any?, _ acc: Any?) -> Any? {
 
 /// Tests whether two target patterns unify: a variable unifies with anything, two concrete types iff equal, two
 /// constructor patterns iff their heads (and arities) agree; a concrete named type never unifies with one.
-func xaTrmpPatOverlapP(_ p: Any?, _ q: Any?) -> Any? {
+private func xaTrmpPatOverlapP(_ p: Any?, _ q: Any?) -> Any? {
     if (p.0 == "v" || q.0 == "v") {
         return true
     } else if (p.0 == "c" && q.0 == "c") {
@@ -746,7 +746,7 @@ func xaTrmpNoteIp(_ tlow: Any?, _ pats: Any?, _ tydisp: Any?, _ ctx: Any?) -> An
 /// Substitution an impl of a Wave-T15 trait instantiates the trait's signatures with: every trait parameter
 /// bound to its target type, plus the `" ?norm"` entry through which `xa-trmp-subst-mode` normalizes the
 /// projections the substitution exposes (this impl's own bindings first, then every registered impl).
-func xaTrmpImplEnv(_ tps: Any?, _ targets: Any?, _ tlow: Any?, _ pats: Any?, _ binds: Any?, _ ctx: Any?) -> Any? {
+private func xaTrmpImplEnv(_ tps: Any?, _ targets: Any?, _ tlow: Any?, _ pats: Any?, _ binds: Any?, _ ctx: Any?) -> Any? {
     return xaAvlPut(" ?norm", [ctx, tlow, pats, binds], xaTrBindTyArgs(tps, targets, nil))
 }
 
@@ -820,7 +820,7 @@ func xaTrmpLowerImpl(_ f: Any?, _ ctx: Any?) -> Any? {
 /// Registers one lowered Wave-T15 impl: its target for the overlap check, its concrete tuple (`i:`, `im:`,
 /// `ab:`) or parameterized record (`pp:`, and `p:` for a single-parameter trait so Wave-T11 dispatch finds it),
 /// and a note for the supertrait check that runs once the whole top level is lowered.
-func xaTrmpRegImpl(_ info: Any?, _ trec: Any?, _ ctx: Any?) -> Any? {
+private func xaTrmpRegImpl(_ info: Any?, _ trec: Any?, _ ctx: Any?) -> Any? {
     let tlow = nth(0, info)
     let pats = nth(2, info)
     let targets = nth(3, info)
@@ -876,7 +876,7 @@ func xaTrmpNotes(_ ctx: Any?) -> Any? {
 
 /// Records the in-scope constraints of each inherited default method (`dc:<helper>`), which Section 2.6 step 3
 /// resolves its still-undetermined trait calls against.
-func xaTrmpNoteDc(_ ds: Any?, _ cl: Any?, _ ctx: Any?) -> Any? {
+private func xaTrmpNoteDc(_ ds: Any?, _ cl: Any?, _ ctx: Any?) -> Any? {
     if ds == nil {
         return ctx
     } else {
@@ -887,12 +887,12 @@ func xaTrmpNoteDc(_ ds: Any?, _ cl: Any?, _ ctx: Any?) -> Any? {
 
 /// Closed constraint set of an impl: its own trait application, the unary bounds of its variables, and the
 /// supertrait closure of both, as `((trait-low . args) ...)`.
-func xaTrmpConsOf(_ `self`: Any?, _ ivars: Any?, _ ctx: Any?) -> Any? {
+private func xaTrmpConsOf(_ `self`: Any?, _ ivars: Any?, _ ctx: Any?) -> Any? {
     return xaTrmpCloseCons((`self`, xaTrmpUnaryCons(ivars, nil)), ctx)
 }
 
 /// Constraints `(trait-low var)` of `((var Trait ...) ...)` bound declarations.
-func xaTrmpUnaryCons(_ cps: Any?, _ acc: Any?) -> Any? {
+private func xaTrmpUnaryCons(_ cps: Any?, _ acc: Any?) -> Any? {
     if cps == nil {
         return reverse(acc)
     } else {
@@ -901,7 +901,7 @@ func xaTrmpUnaryCons(_ cps: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Pushes `(trait-low var)` for each trait of one variable's bound list.
-func xaTrmpUnaryCons1(_ v: Any?, _ ts: Any?, _ acc: Any?) -> Any? {
+private func xaTrmpUnaryCons1(_ v: Any?, _ ts: Any?, _ acc: Any?) -> Any? {
     if ts == nil {
         return acc
     } else {
@@ -911,12 +911,12 @@ func xaTrmpUnaryCons1(_ v: Any?, _ ts: Any?, _ acc: Any?) -> Any? {
 
 /// Supertrait closure of a constraint list through the index maps, each constraint kept once and the walk
 /// bounded by `xa-tr-super-cap`.
-func xaTrmpCloseCons(_ cs: Any?, _ ctx: Any?) -> Any? {
+private func xaTrmpCloseCons(_ cs: Any?, _ ctx: Any?) -> Any? {
     return xaTrmpCloseLoop(cs, ctx, nil, nil, 0)
 }
 
 /// Work-list walk of `xa-trmp-close-cons`.
-func xaTrmpCloseLoop(_ work: Any?, _ ctx: Any?, _ seen: Any?, _ acc: Any?, _ n: Any?) -> Any? {
+private func xaTrmpCloseLoop(_ work: Any?, _ ctx: Any?, _ seen: Any?, _ acc: Any?, _ n: Any?) -> Any? {
     if (work == nil || n > xaTrSuperCap()) {
         return reverse(acc)
     } else if (xaSbHasP(xaTrmpConKey(work.0), seen)) != nil {
@@ -936,12 +936,12 @@ func xaTrmpCloseLoop(_ work: Any?, _ ctx: Any?, _ seen: Any?, _ acc: Any?, _ n: 
 }
 
 /// Key of one constraint: its trait and the structural keys of its arguments.
-func xaTrmpConKey(_ c: Any?) -> Any? {
+private func xaTrmpConKey(_ c: Any?) -> Any? {
     return xaTrK2(c.0, formatSexp(xaTrmpKeys(c.1, nil)))
 }
 
 /// The supertrait constraints one constraint's arguments induce through a trait's index maps.
-func xaTrmpSuperInsts(_ sm: Any?, _ args: Any?, _ acc: Any?) -> Any? {
+private func xaTrmpSuperInsts(_ sm: Any?, _ args: Any?, _ acc: Any?) -> Any? {
     if sm == nil {
         return reverse(acc)
     } else {
@@ -964,7 +964,7 @@ func xaTrmpChkSupers(_ notes: Any?, _ ctx: Any?) -> Any? {
 
 /// Section 3.3 item 5: the type an impl binds each associated type to implements every bound the trait declares
 /// on it (a bare impl variable through the impl's own constraints), checked once every impl is registered.
-func xaTrmpChkAssocBounds(_ assocs: Any?, _ info: Any?, _ ctx: Any?) -> Any? {
+private func xaTrmpChkAssocBounds(_ assocs: Any?, _ info: Any?, _ ctx: Any?) -> Any? {
     if pairp(assocs) == nil {
         return true
     } else {
@@ -980,7 +980,7 @@ func xaTrmpChkAssocBounds(_ assocs: Any?, _ info: Any?, _ ctx: Any?) -> Any? {
 }
 
 /// The first trait of `trs` the type `ty` is not known to implement under the impl constraints `cps`, or nil.
-func xaTrmpFirstUnmet(_ trs: Any?, _ ty: Any?, _ cps: Any?, _ ctx: Any?) -> Any? {
+private func xaTrmpFirstUnmet(_ trs: Any?, _ ty: Any?, _ cps: Any?, _ ctx: Any?) -> Any? {
     if pairp(trs) == nil {
         return nil
     } else if (xaTrmpEntailTy([trs.0], ty, cps, ctx)) != nil {
@@ -993,7 +993,7 @@ func xaTrmpFirstUnmet(_ trs: Any?, _ ty: Any?, _ cps: Any?, _ ctx: Any?) -> Any?
 /// Supertrait obligation of one Wave-T15 impl: a concrete impl needs a real impl of the required tuple (element
 /// constraints of a matching parameterized impl included); a parameterized impl needs an impl whose own element
 /// constraints its bounds entail (Section 2.4, mirroring `xa-tr-psuper-ok-p`).
-func xaTrmpSuperOkP(_ slow: Any?, _ req: Any?, _ info: Any?, _ ctx: Any?) -> Any? {
+private func xaTrmpSuperOkP(_ slow: Any?, _ req: Any?, _ info: Any?, _ ctx: Any?) -> Any? {
     if (nth(5, info)) == nil {
         return xaTrmpHasImplP(slow, req, ctx, 0)
     } else if (xaTrmpClosedTupleP(req) != nil &&
@@ -1007,7 +1007,7 @@ func xaTrmpSuperOkP(_ slow: Any?, _ req: Any?, _ info: Any?, _ ctx: Any?) -> Any
 
 /// Tests that every element constraint `(var trait ...)` of a matched parameterized impl holds for the type its
 /// variable is bound to, under the requiring impl's own constraints `cps`.
-func xaTrmpEntailPcps(_ scps: Any?, _ env: Any?, _ cps: Any?, _ ctx: Any?) -> Any? {
+private func xaTrmpEntailPcps(_ scps: Any?, _ env: Any?, _ cps: Any?, _ ctx: Any?) -> Any? {
     if pairp(scps) == nil {
         return true
     } else if (xaTrmpEntailTy(scps.0.1, (xaAvlGet(scps.0.0, env)).1, cps, ctx)) != nil {
@@ -1019,7 +1019,7 @@ func xaTrmpEntailPcps(_ scps: Any?, _ env: Any?, _ cps: Any?, _ ctx: Any?) -> An
 
 /// Tests that a type implements every trait of `need`: an impl variable through the bounds `cps` declares for it
 /// (supertrait closure included), a closed type through a real impl; any other open type entails nothing.
-func xaTrmpEntailTy(_ need: Any?, _ ty: Any?, _ cps: Any?, _ ctx: Any?) -> Any? {
+private func xaTrmpEntailTy(_ need: Any?, _ ty: Any?, _ cps: Any?, _ ctx: Any?) -> Any? {
     let nm = ((symbolp(ty) && ty != nil) ? stringDowncase(String(ty)) : nil)
     if ty == nil {
         return nil
@@ -1033,7 +1033,7 @@ func xaTrmpEntailTy(_ need: Any?, _ ty: Any?, _ cps: Any?, _ ctx: Any?) -> Any? 
 }
 
 /// Tests whether a type mentions a variable some constraint entry of `cps` declares.
-func xaTrmpMentionsCpsP(_ ty: Any?, _ cps: Any?) -> Any? {
+private func xaTrmpMentionsCpsP(_ ty: Any?, _ cps: Any?) -> Any? {
     if pairp(cps) == nil {
         return nil
     } else if (xaTrmpTyMentionsP([ty], cps.0.0)) != nil {
@@ -1061,7 +1061,7 @@ func xaTrmpTyMentionsP(_ stk: Any?, _ nm: Any?) -> Any? {
 }
 
 /// Fails closed when one Wave-T15 impl's target tuple lacks an impl of one of its trait's direct supertraits.
-func xaTrmpChkSuperList(_ sm: Any?, _ info: Any?, _ ctx: Any?) -> Any? {
+private func xaTrmpChkSuperList(_ sm: Any?, _ info: Any?, _ ctx: Any?) -> Any? {
     if sm == nil {
         return true
     } else {
@@ -1160,7 +1160,7 @@ func xaTrmpMatchPimpl(_ tys: Any?, _ pps: Any?) -> Any? {
 }
 
 /// Wildcard marker an expected type carries for a callee type variable it cannot fix (`" ?want"` hygiene).
-func xaTrmpWild() -> Any? {
+private func xaTrmpWild() -> Any? {
     return "__xat_w"
 }
 
@@ -1190,7 +1190,7 @@ func xaTrmpWantClear(_ tps: Any?) -> Any? {
 
 /// Replaces every callee type variable of `tpset` still free in an expected type by the wildcard, so a caller
 /// variable can never be captured by a callee parameter of the same name.
-func xaTrmpWantHyg(_ ty: Any?, _ tpset: Any?) -> Any? {
+private func xaTrmpWantHyg(_ ty: Any?, _ tpset: Any?) -> Any? {
     if ty == nil {
         return ty
     } else if symbolp(ty) {
@@ -1207,13 +1207,13 @@ func xaTrmpWantHyg(_ ty: Any?, _ tpset: Any?) -> Any? {
 }
 
 /// Indirection keeping `xa-trmp-want-hyg` free of non-tail direct self-recursion.
-func xaTrmpWantHyg1(_ ty: Any?, _ tpset: Any?) -> Any? {
+private func xaTrmpWantHyg1(_ ty: Any?, _ tpset: Any?) -> Any? {
     return xaTrmpWantHyg(ty, tpset)
 }
 
 /// Tests whether an inferred or expected type is imprecise and binds nothing: unknown, `any`, the wildcard, or a
 /// bare container name.
-func xaTrmpWildP(_ ty: Any?) -> Any? {
+private func xaTrmpWildP(_ ty: Any?) -> Any? {
     return (ty == nil ||
         ty == 0 ||
         (symbolp(ty) &&
@@ -1221,7 +1221,7 @@ func xaTrmpWildP(_ ty: Any?) -> Any? {
 }
 
 /// Declared parameter types of a `((x T) ...)` / `(x ...)` binder list, nil for an untyped one.
-func xaTrmpPtys(_ ps: Any?, _ acc: Any?) -> Any? {
+private func xaTrmpPtys(_ ps: Any?, _ acc: Any?) -> Any? {
     if pairp(ps) == nil {
         return reverse(acc)
     } else {
@@ -1278,7 +1278,7 @@ func xaTrmpWantCtor(_ hn0: Any?, _ n: Any?, _ w0: Any?, _ ctx: Any?) -> Any? {
 }
 
 /// Expected types of a `(map k v ...)` literal's arguments: nothing for each key, `v` for each value.
-func xaTrmpMapWants(_ v: Any?, _ n: Any?, _ i: Any?, _ acc: Any?) -> Any? {
+private func xaTrmpMapWants(_ v: Any?, _ n: Any?, _ i: Any?, _ acc: Any?) -> Any? {
     if i >= n {
         return reverse(acc)
     } else {
@@ -1288,7 +1288,7 @@ func xaTrmpMapWants(_ v: Any?, _ n: Any?, _ i: Any?, _ acc: Any?) -> Any? {
 
 /// Expected types of the arguments of a struct constructor `make-T` or ADT variant: the declared field types,
 /// with the owner's type parameters bound from the expected type and any other left as the wildcard.
-func xaTrmpWantFields(_ hn: Any?, _ w: Any?, _ ctx: Any?) -> Any? {
+private func xaTrmpWantFields(_ hn: Any?, _ w: Any?, _ ctx: Any?) -> Any? {
     let h = ((xaAvlGet("mkf:" + hn, ctx)) != nil || (xaAvlGet("vf:" + hn, ctx)) != nil)
     if (h == nil || (xaTrmpWantOwnerP(h.1.0, w)) == nil) {
         return nil
@@ -1301,7 +1301,7 @@ func xaTrmpWantFields(_ hn: Any?, _ w: Any?, _ ctx: Any?) -> Any? {
 
 /// Tests whether an expected type names the type a constructor builds (its head or bare name), so an unrelated
 /// expected type (a union, another struct) never lends the constructor its arguments.
-func xaTrmpWantOwnerP(_ owner: Any?, _ w: Any?) -> Any? {
+private func xaTrmpWantOwnerP(_ owner: Any?, _ w: Any?) -> Any? {
     let wh = ({
         if (symbolp(w) && w != nil) {
             return w
@@ -1324,7 +1324,7 @@ func xaTrmpUnopt(_ w: Any?) -> Any? {
 }
 
 /// Instantiates and sanitizes each declared field type of `xa-trmp-want-fields`.
-func xaTrmpWantHygList(_ tys: Any?, _ env: Any?, _ tpset: Any?, _ acc: Any?) -> Any? {
+private func xaTrmpWantHygList(_ tys: Any?, _ env: Any?, _ tpset: Any?, _ acc: Any?) -> Any? {
     if pairp(tys) == nil {
         return reverse(acc)
     } else {
@@ -1343,7 +1343,7 @@ func xaTrmpNoteFields(_ key: Any?, _ owner: Any?, _ tvs: Any?, _ fields: Any?, _
 
 /// Declared types of `(f T)` field entries, after alias expansion; nil for an untyped field. An ADT variant (`adt`)
 /// may also list positional types.
-func xaTrmpFieldTys(_ fs: Any?, _ tvs: Any?, _ adt: Any?, _ ctx: Any?, _ acc: Any?) -> Any? {
+private func xaTrmpFieldTys(_ fs: Any?, _ tvs: Any?, _ adt: Any?, _ ctx: Any?, _ acc: Any?) -> Any? {
     if pairp(fs) == nil {
         return reverse(acc)
     } else {
@@ -1375,7 +1375,7 @@ func xaTrmpFieldTys(_ fs: Any?, _ tvs: Any?, _ adt: Any?, _ ctx: Any?, _ acc: An
 
 /// Tests whether the head of a field entry names a type constructor, so `(list i64)` is a positional ADT field type
 /// rather than a field named `list`.
-func xaTrmpFieldTyHeadP(_ h: Any?, _ ctx: Any?) -> Any? {
+private func xaTrmpFieldTyHeadP(_ h: Any?, _ ctx: Any?) -> Any? {
     return (symbolp(h) &&
         h != nil &&
         (xaBuiltinTypeCtorP(stringDowncase(String(h))) != nil ||
@@ -1410,7 +1410,7 @@ func xaTrmpRwArgsW(_ xs: Any?, _ dts: Any?, _ tpset: Any?, _ ienv: Any?, _ env: 
 
 /// Replaces each callee type variable of `tpset` that `ienv` does not bind yet by the wildcard, before the
 /// bound ones are substituted, so a caller variable sharing a callee parameter's name is never wildcarded.
-func xaTrmpWantHygUnbound(_ ty: Any?, _ tpset: Any?, _ ienv: Any?) -> Any? {
+private func xaTrmpWantHygUnbound(_ ty: Any?, _ tpset: Any?, _ ienv: Any?) -> Any? {
     if ty == nil {
         return ty
     } else if symbolp(ty) {
@@ -1428,7 +1428,7 @@ func xaTrmpWantHygUnbound(_ ty: Any?, _ tpset: Any?, _ ienv: Any?) -> Any? {
 }
 
 /// Indirection keeping `xa-trmp-want-hyg-unbound` free of non-tail direct self-recursion.
-func xaTrmpWantHygUnbound1(_ ty: Any?, _ tpset: Any?, _ ienv: Any?) -> Any? {
+private func xaTrmpWantHygUnbound1(_ ty: Any?, _ tpset: Any?, _ ienv: Any?) -> Any? {
     return xaTrmpWantHygUnbound(ty, tpset, ienv)
 }
 
@@ -1509,7 +1509,7 @@ func xaTrmpMatch(_ pat: Any?, _ ty: Any?, _ tpset: Any?, _ env: Any?, _ ctx: Any
 }
 
 /// Explicit-stack loop of `xa-trmp-match` over `(pattern . type)` pairs.
-func xaTrmpMatchLoop(_ stk: Any?, _ tpset: Any?, _ env: Any?, _ ctx: Any?) -> Any? {
+private func xaTrmpMatchLoop(_ stk: Any?, _ tpset: Any?, _ env: Any?, _ ctx: Any?) -> Any? {
     if stk == nil {
         return env
     } else {
@@ -1549,7 +1549,7 @@ func xaTrmpMatchLoop(_ stk: Any?, _ tpset: Any?, _ env: Any?, _ ctx: Any?) -> An
 }
 
 /// One symbol position of the checked matcher: binds or checks a parameter, or compares a concrete name.
-func xaTrmpMatchSym(_ pat: Any?, _ ty: Any?, _ rem: Any?, _ tpset: Any?, _ env: Any?, _ ctx: Any?) -> Any? {
+private func xaTrmpMatchSym(_ pat: Any?, _ ty: Any?, _ rem: Any?, _ tpset: Any?, _ env: Any?, _ ctx: Any?) -> Any? {
     let s = stringDowncase(String(pat))
     let h = ((xaSbHasP(s, tpset)) != nil ? xaAvlGet(s, env) : nil)
     if ((xaSbHasP(s, tpset)) != nil && h == nil) {
@@ -1588,7 +1588,7 @@ func xaTrmpRecPairs(_ pat: Any?, _ ty: Any?, _ strict: Any?) -> Any? {
 }
 
 /// Walk of `xa-trmp-rec-pairs` over the pattern's fields, returning `(matched-count . pairs)` or `('fail . nil)`.
-func xaTrmpRecPairsLoop(_ pfs: Any?, _ tfs: Any?, _ strict: Any?, _ n: Any?, _ acc: Any?) -> Any? {
+private func xaTrmpRecPairsLoop(_ pfs: Any?, _ tfs: Any?, _ strict: Any?, _ n: Any?, _ acc: Any?) -> Any? {
     if pfs == nil {
         return (n, reverse(acc))
     } else {
@@ -1605,7 +1605,7 @@ func xaTrmpRecPairsLoop(_ pfs: Any?, _ tfs: Any?, _ strict: Any?, _ n: Any?, _ a
 
 /// Matches every argument of a call against its declared parameter type, failing at the first contradiction with
 /// the Section 2.9 argument diagnostic; projection-typed parameters are checked afterwards.
-func xaTrmpMatchArgs(_ ps: Any?, _ tys: Any?, _ tpset: Any?, _ env: Any?, _ mdisp: Any?, _ i: Any?, _ ctx: Any?) -> Any? {
+private func xaTrmpMatchArgs(_ ps: Any?, _ tys: Any?, _ tpset: Any?, _ env: Any?, _ mdisp: Any?, _ i: Any?, _ ctx: Any?) -> Any? {
     if (pairp(ps) == nil || pairp(tys) == nil) {
         return env
     } else {
@@ -1620,7 +1620,7 @@ func xaTrmpMatchArgs(_ ps: Any?, _ tys: Any?, _ tpset: Any?, _ env: Any?, _ mdis
 
 /// Step 2: binds still-unbound parameters from the expected type against the declared return type; a mismatch
 /// binds nothing (the typechecker reports it).
-func xaTrmpMatchWant(_ ret: Any?, _ want: Any?, _ tpset: Any?, _ env: Any?, _ ctx: Any?) -> Any? {
+private func xaTrmpMatchWant(_ ret: Any?, _ want: Any?, _ tpset: Any?, _ env: Any?, _ ctx: Any?) -> Any? {
     if (want == nil || ret == nil) {
         return env
     } else {
@@ -1635,12 +1635,12 @@ func xaTrmpMatchWant(_ ret: Any?, _ want: Any?, _ tpset: Any?, _ env: Any?, _ ct
 }
 
 /// Tests whether a type is a `(? T)` nullable type: its value position expects `T` (Section 2.6 table).
-func xaTrmpOptTyP(_ ty: Any?) -> Any? {
+private func xaTrmpOptTyP(_ ty: Any?) -> Any? {
     return (pairp(ty) && symbolp(ty.0) && String(ty.0) == "?" && pairp(ty.1))
 }
 
 /// Names of the parameters of `tps` that `env` leaves unbound or bound only to a wildcard, in order.
-func xaTrmpUnbound(_ tps: Any?, _ env: Any?, _ acc: Any?) -> Any? {
+private func xaTrmpUnbound(_ tps: Any?, _ env: Any?, _ acc: Any?) -> Any? {
     if tps == nil {
         return reverse(acc)
     } else if ({
@@ -1670,7 +1670,7 @@ func xaTrmpScopeResolve(_ tlow: Any?, _ ttps: Any?, _ env: Any?, _ tps: Any?) ->
 }
 
 /// Constraints of trait `tlow` whose arguments agree with every bound parameter (distinct by key).
-func xaTrmpScopeHits(_ tlow: Any?, _ ttps: Any?, _ env: Any?, _ cs: Any?, _ acc: Any?) -> Any? {
+private func xaTrmpScopeHits(_ tlow: Any?, _ ttps: Any?, _ env: Any?, _ cs: Any?, _ acc: Any?) -> Any? {
     if cs == nil {
         return acc
     } else if (cs.0.0 == tlow && (xaTrmpAgreeP(ttps, cs.0.1, env)) != nil && (xaTrmpConInP(cs.0, acc)) == nil) {
@@ -1681,7 +1681,7 @@ func xaTrmpScopeHits(_ tlow: Any?, _ ttps: Any?, _ env: Any?, _ cs: Any?, _ acc:
 }
 
 /// Tests whether a constraint (by key) is in a list.
-func xaTrmpConInP(_ c: Any?, _ cs: Any?) -> Any? {
+private func xaTrmpConInP(_ c: Any?, _ cs: Any?) -> Any? {
     if cs == nil {
         return nil
     } else if xaTrmpConKey(c) == xaTrmpConKey(cs.0) {
@@ -1692,7 +1692,7 @@ func xaTrmpConInP(_ c: Any?, _ cs: Any?) -> Any? {
 }
 
 /// Tests whether every parameter `env` binds agrees with the constraint argument in its position.
-func xaTrmpAgreeP(_ ttps: Any?, _ args: Any?, _ env: Any?) -> Any? {
+private func xaTrmpAgreeP(_ ttps: Any?, _ args: Any?, _ env: Any?) -> Any? {
     if ttps == nil {
         return true
     } else if pairp(args) == nil {
@@ -1708,7 +1708,7 @@ func xaTrmpAgreeP(_ ttps: Any?, _ args: Any?, _ env: Any?) -> Any? {
 }
 
 /// Step 4: the bound tuple of the trait's parameters, or the determinacy diagnostic for the first unbound one.
-func xaTrmpTupleOf(_ ttps: Any?, _ env: Any?, _ tdisp: Any?, _ mdisp: Any?) -> Any? {
+private func xaTrmpTupleOf(_ ttps: Any?, _ env: Any?, _ tdisp: Any?, _ mdisp: Any?) -> Any? {
     let ub = xaTrmpUnbound(ttps, env, nil)
     if pairp(ub) {
         fatalError("Type error: cannot determine type parameter " + ub.0 + " of trait " + tdisp + " at call to " + mdisp + "; annotate the expected result type")
@@ -1737,7 +1737,7 @@ func xaTrmpCurFn(_ tps: Any?) -> Any? {
 }
 
 /// Tests whether a type tuple mentions a type variable of the definition being rewritten.
-func xaTrmpTupleOpenP(_ tys: Any?, _ tps: Any?) -> Any? {
+private func xaTrmpTupleOpenP(_ tys: Any?, _ tps: Any?) -> Any? {
     if tys == nil {
         return nil
     } else if (xaTrTyOpenP(tys.0, tps)) != nil {
@@ -1748,7 +1748,7 @@ func xaTrmpTupleOpenP(_ tys: Any?, _ tps: Any?) -> Any? {
 }
 
 /// Display of a constraint `(Trait T ...)`.
-func xaTrmpConShow(_ tdisp: Any?, _ tys: Any?) -> Any? {
+private func xaTrmpConShow(_ tdisp: Any?, _ tys: Any?) -> Any? {
     return formatSexp((sym(tdisp), tys))
 }
 
@@ -1782,7 +1782,7 @@ func xaTrmpEntailedP(_ tlow: Any?, _ tys: Any?, _ tps: Any?, _ ctx: Any?, _ d: A
 }
 
 /// Each element constraint `(var trait ...)` of a matched parameterized impl, entailed at its bound type.
-func xaTrmpEntailTcps(_ cps: Any?, _ env: Any?, _ tps: Any?, _ ctx: Any?, _ d: Any?) -> Any? {
+private func xaTrmpEntailTcps(_ cps: Any?, _ env: Any?, _ tps: Any?, _ ctx: Any?, _ d: Any?) -> Any? {
     if pairp(cps) == nil {
         return true
     } else if (xaTrmpEntailTraits(cps.0.1, (xaAvlGet(cps.0.0, env)).1, tps, ctx, d)) != nil {
@@ -1793,7 +1793,7 @@ func xaTrmpEntailTcps(_ cps: Any?, _ env: Any?, _ tps: Any?, _ ctx: Any?, _ d: A
 }
 
 /// Each trait of a list entailed for one type inside a template.
-func xaTrmpEntailTraits(_ trs: Any?, _ ty: Any?, _ tps: Any?, _ ctx: Any?, _ d: Any?) -> Any? {
+private func xaTrmpEntailTraits(_ trs: Any?, _ ty: Any?, _ tps: Any?, _ ctx: Any?, _ d: Any?) -> Any? {
     if pairp(trs) == nil {
         return true
     } else if (xaTrmpEntailedP1(stringDowncase(trs.0), [ty], tps, ctx, d)) != nil {
@@ -1804,14 +1804,14 @@ func xaTrmpEntailTraits(_ trs: Any?, _ ty: Any?, _ tps: Any?, _ ctx: Any?, _ d: 
 }
 
 /// Indirection keeping `xa-trmp-entailed-p` free of non-tail direct self-recursion.
-func xaTrmpEntailedP1(_ tlow: Any?, _ tys: Any?, _ tps: Any?, _ ctx: Any?, _ d: Any?) -> Any? {
+private func xaTrmpEntailedP1(_ tlow: Any?, _ tys: Any?, _ tps: Any?, _ ctx: Any?, _ d: Any?) -> Any? {
     return xaTrmpEntailedP(tlow, tys, tps, ctx, d)
 }
 
 /// Entailment of an open single-parameter (Wave-T11) constraint the scope does not list: the parameterized impl of
 /// the type's constructor (`p:`), or a matching Wave-T15 parameterized impl, exists AND each of its element
 /// constraints is entailed in turn at the type arguments it binds.
-func xaTrmpEntailUnary(_ tlow: Any?, _ ty: Any?, _ tps: Any?, _ ctx: Any?, _ d: Any?) -> Any? {
+private func xaTrmpEntailUnary(_ tlow: Any?, _ ty: Any?, _ tps: Any?, _ ctx: Any?, _ d: Any?) -> Any? {
     let head = ((pairp(ty) && xaAsmProperListP(ty) != nil) ? xaTrTyHead(ty) : nil)
     let pr = (head == nil ? nil : xaAvlGet("p:" + xaTrK2(tlow, head), ctx))
     let pm = (pr == nil ? xaTrmpMatchPimpl([ty], xaTrmpPpOf(tlow, ctx)) : nil)
@@ -1826,7 +1826,7 @@ func xaTrmpEntailUnary(_ tlow: Any?, _ ty: Any?, _ tps: Any?, _ ctx: Any?, _ d: 
 }
 
 /// Checks the projection-typed parameters of a resolved call once every trait parameter is bound.
-func xaTrmpChkProjArgs(_ ps: Any?, _ tys: Any?, _ env: Any?, _ tps: Any?, _ ctx: Any?, _ mdisp: Any?, _ i: Any?) -> Any? {
+private func xaTrmpChkProjArgs(_ ps: Any?, _ tys: Any?, _ env: Any?, _ tps: Any?, _ ctx: Any?, _ mdisp: Any?, _ i: Any?) -> Any? {
     if (pairp(ps) == nil || pairp(tys) == nil) {
         return true
     } else {
@@ -1845,7 +1845,7 @@ func xaTrmpChkProjArgs(_ ps: Any?, _ tys: Any?, _ env: Any?, _ tps: Any?, _ ctx:
 }
 
 /// Instantiates every declared parameter type of a method at the trait parameter binding `env`, projections fixed.
-func xaTrmpInstPtys(_ ps: Any?, _ env: Any?, _ tps: Any?, _ ctx: Any?, _ acc: Any?) -> Any? {
+private func xaTrmpInstPtys(_ ps: Any?, _ env: Any?, _ tps: Any?, _ ctx: Any?, _ acc: Any?) -> Any? {
     if pairp(ps) == nil {
         return reverse(acc)
     } else {
@@ -1897,7 +1897,7 @@ func xaTrmpRwMethod(_ hn: Any?, _ args: Any?, _ tys: Any?, _ tps: Any?, _ ctx: A
 /// a free parameter) is compiled once for every instantiation, so it must never become a runtime stub: it resolves
 /// to the unique parameterized impl that covers every instantiation (instantiated with each impl variable bound to
 /// an open type erased to `any`), or is rejected at compile time.
-func xaTrmpRwOpenLive(_ hn: Any?, _ args: Any?, _ tlow: Any?, _ tdisp: Any?, _ trec: Any?, _ tuple: Any?, _ rty: Any?, _ tps: Any?, _ ctx: Any?, _ st: Any?, _ mdisp: Any?) -> Any? {
+private func xaTrmpRwOpenLive(_ hn: Any?, _ args: Any?, _ tlow: Any?, _ tdisp: Any?, _ trec: Any?, _ tuple: Any?, _ rty: Any?, _ tps: Any?, _ ctx: Any?, _ st: Any?, _ mdisp: Any?) -> Any? {
     let pm = xaTrmpMatchPimpl(tuple, xaTrmpPpOf(tlow, ctx))
     let env = (pm == nil ? "fail" : xaTrmpEraseEnv(pm.0.0, nth(1, pm.0), tuple, pm.1, tps))
     if env == "fail" {
@@ -1910,7 +1910,7 @@ func xaTrmpRwOpenLive(_ hn: Any?, _ args: Any?, _ tlow: Any?, _ tdisp: Any?, _ t
 /// Checks that a parameterized impl matched against an open tuple holds for every instantiation of the open
 /// variables (no concrete position meets an open type, no constrained impl variable is bound to one) and returns
 /// its binding with every open-bound impl variable erased to `any`; `'fail` otherwise.
-func xaTrmpEraseEnv(_ pats: Any?, _ ivars: Any?, _ tys: Any?, _ env: Any?, _ tps: Any?) -> Any? {
+private func xaTrmpEraseEnv(_ pats: Any?, _ ivars: Any?, _ tys: Any?, _ env: Any?, _ tps: Any?) -> Any? {
     if (xaTrmpOpenCP(pats, tys, tps)) != nil {
         return "fail"
     } else {
@@ -1919,7 +1919,7 @@ func xaTrmpEraseEnv(_ pats: Any?, _ ivars: Any?, _ tys: Any?, _ env: Any?, _ tps
 }
 
 /// Tests whether some concrete pattern position of a match meets an open type.
-func xaTrmpOpenCP(_ pats: Any?, _ tys: Any?, _ tps: Any?) -> Any? {
+private func xaTrmpOpenCP(_ pats: Any?, _ tys: Any?, _ tps: Any?) -> Any? {
     if (pats == nil || pairp(tys) == nil) {
         return nil
     } else if (pats.0.0 == "c" && (xaTrTyOpenP(tys.0, tps)) != nil) {
@@ -1930,7 +1930,7 @@ func xaTrmpOpenCP(_ pats: Any?, _ tys: Any?, _ tps: Any?) -> Any? {
 }
 
 /// Erases each impl variable bound to an open type to `any`, failing when that variable carries element constraints.
-func xaTrmpEraseLoop(_ ivars: Any?, _ env: Any?, _ tps: Any?) -> Any? {
+private func xaTrmpEraseLoop(_ ivars: Any?, _ env: Any?, _ tps: Any?) -> Any? {
     if ivars == nil {
         return env
     } else {
@@ -1947,7 +1947,7 @@ func xaTrmpEraseLoop(_ ivars: Any?, _ env: Any?, _ tps: Any?) -> Any? {
 }
 
 /// Concrete tuple a pattern tuple denotes at an impl-variable binding (constructor heads as lowercase symbols).
-func xaTrmpPatsInst(_ pats: Any?, _ env: Any?, _ acc: Any?) -> Any? {
+private func xaTrmpPatsInst(_ pats: Any?, _ env: Any?, _ acc: Any?) -> Any? {
     if pats == nil {
         return reverse(acc)
     } else {
@@ -1993,7 +1993,7 @@ func xaTrmpStubCall(_ mrec: Any?, _ ptys: Any?, _ rty: Any?, _ args: Any?) -> An
 
 /// Concrete resolution of a fully bound tuple: the concrete impl helper, else an instance of the unique matching
 /// parameterized impl (element constraints and supertrait obligations checked per instance).
-func xaTrmpRwConc(_ hn: Any?, _ args: Any?, _ tlow: Any?, _ tdisp: Any?, _ trec: Any?, _ tuple: Any?, _ rty: Any?, _ ctx: Any?, _ st: Any?) -> Any? {
+private func xaTrmpRwConc(_ hn: Any?, _ args: Any?, _ tlow: Any?, _ tdisp: Any?, _ trec: Any?, _ tuple: Any?, _ rty: Any?, _ ctx: Any?, _ st: Any?) -> Any? {
     let ident = xaTrmpTupleIdent(tuple)
     let im = (ident == nil ? nil : xaAvlGet("im:" + xaTrK3(tlow, ident, hn), ctx))
     let pm = (im != nil ? nil : xaTrmpMatchPimpl(tuple, xaTrmpPpOf(tlow, ctx)))
@@ -2047,7 +2047,7 @@ func xaTrmpHasImplP(_ tlow: Any?, _ tys: Any?, _ ctx: Any?, _ d: Any?) -> Any? {
 }
 
 /// Re-checks the supertrait obligations of a trait at the concrete tuple one parameterized impl is instantiated at.
-func xaTrmpChkConcSupers(_ sm: Any?, _ tuple: Any?, _ tdisp: Any?, _ ctx: Any?) -> Any? {
+private func xaTrmpChkConcSupers(_ sm: Any?, _ tuple: Any?, _ tdisp: Any?, _ ctx: Any?) -> Any? {
     if sm == nil {
         return true
     } else {
@@ -2080,7 +2080,7 @@ func xaTrmpEqConP(_ c: Any?) -> Any? {
 /// `(unary multi eqs)` where `unary` lists `(var trait-disp)` for a single-parameter constraint on a bare header
 /// variable (the shorthand's meaning), `multi` every other trait constraint as `(trait-low . args)` and `eqs` the
 /// equality constraints as `(projection . type)`.
-func xaTrmpWhereCons(_ cs: Any?, _ fname: Any?, _ alltp: Any?, _ ctx: Any?, _ un: Any?, _ mu: Any?, _ eqs: Any?) -> Any? {
+private func xaTrmpWhereCons(_ cs: Any?, _ fname: Any?, _ alltp: Any?, _ ctx: Any?, _ un: Any?, _ mu: Any?, _ eqs: Any?) -> Any? {
     if pairp(cs) == nil {
         return [reverse(un), reverse(mu), reverse(eqs)]
     } else {
@@ -2115,7 +2115,7 @@ func xaTrmpWhereCons(_ cs: Any?, _ fname: Any?, _ alltp: Any?, _ ctx: Any?, _ un
 }
 
 /// Header type variables a constraint list mentions (anywhere in its arguments).
-func xaTrmpConsVars(_ cs: Any?, _ alltp: Any?, _ acc: Any?) -> Any? {
+private func xaTrmpConsVars(_ cs: Any?, _ alltp: Any?, _ acc: Any?) -> Any? {
     if cs == nil {
         return acc
     } else {
@@ -2124,7 +2124,7 @@ func xaTrmpConsVars(_ cs: Any?, _ alltp: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Header type variables occurring in a list of type expressions, accumulated into `acc` (no duplicates).
-func xaTrmpVarsIn(_ stk: Any?, _ alltp: Any?, _ acc: Any?) -> Any? {
+private func xaTrmpVarsIn(_ stk: Any?, _ alltp: Any?, _ acc: Any?) -> Any? {
     if stk == nil {
         return acc
     } else if symbolp(stk.0) {
@@ -2144,7 +2144,7 @@ func xaTrmpVarsIn(_ stk: Any?, _ alltp: Any?, _ acc: Any?) -> Any? {
 /// Merges the shorthand constraints, the unary `:where` constraints and the variables the other constraints
 /// mention into one `((var trait-disp ...) ...)` list in header declaration order: the constrained parameters a
 /// specialization is keyed by.
-func xaTrmpMergeCps(_ alltp: Any?, _ cps0: Any?, _ un: Any?, _ mvars: Any?, _ acc: Any?) -> Any? {
+private func xaTrmpMergeCps(_ alltp: Any?, _ cps0: Any?, _ un: Any?, _ mvars: Any?, _ acc: Any?) -> Any? {
     if alltp == nil {
         return reverse(acc)
     } else {
@@ -2162,7 +2162,7 @@ func xaTrmpMergeCps(_ alltp: Any?, _ cps0: Any?, _ un: Any?, _ mvars: Any?, _ ac
 }
 
 /// Trait names the unary `:where` constraints give one variable.
-func xaTrmpUnTraits(_ v: Any?, _ un: Any?, _ acc: Any?) -> Any? {
+private func xaTrmpUnTraits(_ v: Any?, _ un: Any?, _ acc: Any?) -> Any? {
     if un == nil {
         return reverse(acc)
     } else if v == un.0.0 {
@@ -2186,7 +2186,7 @@ func xaTrmpChkHdrDetermined(_ alltp: Any?, _ ptys: Any?, _ ret: Any?, _ fname: A
 
 /// Projection entailment of a signature: every projection over header variables needs a constraint (with its
 /// supertrait closure) of the trait owning the associated type at the same arguments.
-func xaTrmpChkProjEntail(_ stk: Any?, _ cl: Any?, _ alltp: Any?, _ ctx: Any?) -> Any? {
+private func xaTrmpChkProjEntail(_ stk: Any?, _ cl: Any?, _ alltp: Any?, _ ctx: Any?) -> Any? {
     if stk == nil {
         return true
     } else if pairp(stk.0) == nil {
@@ -2205,7 +2205,7 @@ func xaTrmpChkProjEntail(_ stk: Any?, _ cl: Any?, _ alltp: Any?, _ ctx: Any?) ->
 }
 
 /// Rejects a projection in a signature outside a trait-constrained scope (a plain definition).
-func xaTrmpChkNoProj(_ ptys: Any?, _ ret: Any?, _ fname: Any?, _ ctx: Any?) -> Any? {
+private func xaTrmpChkNoProj(_ ptys: Any?, _ ret: Any?, _ fname: Any?, _ ctx: Any?) -> Any? {
     let p = xaTrmpFirstProj([ptys, ret], ctx)
     if p == nil {
         return true
@@ -2215,7 +2215,7 @@ func xaTrmpChkNoProj(_ ptys: Any?, _ ret: Any?, _ fname: Any?, _ ctx: Any?) -> A
 }
 
 /// First projection inside a list of type expressions, or nil.
-func xaTrmpFirstProj(_ stk: Any?, _ ctx: Any?) -> Any? {
+private func xaTrmpFirstProj(_ stk: Any?, _ ctx: Any?) -> Any? {
     if stk == nil {
         return nil
     } else if pairp(stk.0) == nil {
@@ -2239,7 +2239,7 @@ func xaTrmpGenericCons(_ hdr: Any?, _ fname: Any?, _ alltp: Any?, _ cps0: Any?, 
 }
 
 /// Full path of `xa-trmp-generic-cons` for a header with `:where` constraints or a program with associated types.
-func xaTrmpGenericCons1(_ hdr: Any?, _ fname: Any?, _ alltp: Any?, _ cps0: Any?, _ ps: Any?, _ ret: Any?, _ ctx: Any?) -> Any? {
+private func xaTrmpGenericCons1(_ hdr: Any?, _ fname: Any?, _ alltp: Any?, _ cps0: Any?, _ ps: Any?, _ ret: Any?, _ ctx: Any?) -> Any? {
     let wc = xaTrmpWhereCons((pairp(hdr) ? xaTrmpSplitWhere(hdr.1) : nil), fname, alltp, ctx, nil, nil, nil)
     let mu = nth(1, wc)
     let eqs = nth(2, wc)
@@ -2258,7 +2258,7 @@ func xaTrmpGenericCons1(_ hdr: Any?, _ fname: Any?, _ alltp: Any?, _ cps0: Any?,
 }
 
 /// Both sides of every equality constraint, as one list of types.
-func xaTrmpEqTypes(_ eqs: Any?, _ acc: Any?) -> Any? {
+private func xaTrmpEqTypes(_ eqs: Any?, _ acc: Any?) -> Any? {
     if eqs == nil {
         return acc
     } else {
@@ -2288,7 +2288,7 @@ func xaTrmpValuesWant(_ bnds: Any?) -> Any? {
 }
 
 /// Marks each element of a type list `"nil"` when absent, for the all-typed test.
-func xaTrmpNilMarks(_ ts: Any?, _ acc: Any?) -> Any? {
+private func xaTrmpNilMarks(_ ts: Any?, _ acc: Any?) -> Any? {
     if ts == nil {
         return acc
     } else {
@@ -2297,7 +2297,7 @@ func xaTrmpNilMarks(_ ts: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Rewrites each expression of a list under the same mode map (expected type kept): the branches of an `if`.
-func xaTrmpRwKeep(_ xs: Any?, _ env: Any?, _ tps: Any?, _ ctx: Any?, _ st: Any?, _ acc: Any?, _ tacc: Any?) -> Any? {
+private func xaTrmpRwKeep(_ xs: Any?, _ env: Any?, _ tps: Any?, _ ctx: Any?, _ st: Any?, _ acc: Any?, _ tacc: Any?) -> Any? {
     if pairp(xs) == nil {
         return [reverse(acc), reverse(tacc), st]
     } else {
@@ -2308,7 +2308,7 @@ func xaTrmpRwKeep(_ xs: Any?, _ env: Any?, _ tps: Any?, _ ctx: Any?, _ st: Any?,
 
 /// Checked matching of a constrained generic's arguments (used when it carries `:where` multi-parameter or
 /// equality constraints), failing at the first contradiction.
-func xaTrmpMatchGargs(_ ps: Any?, _ tys: Any?, _ tpset: Any?, _ env: Any?, _ fname: Any?, _ i: Any?, _ ctx: Any?) -> Any? {
+private func xaTrmpMatchGargs(_ ps: Any?, _ tys: Any?, _ tpset: Any?, _ env: Any?, _ fname: Any?, _ i: Any?, _ ctx: Any?) -> Any? {
     if (pairp(ps) == nil || pairp(tys) == nil) {
         return env
     } else {
@@ -2325,13 +2325,13 @@ func xaTrmpMatchGargs(_ ps: Any?, _ tys: Any?, _ tpset: Any?, _ env: Any?, _ fna
 /// Checks the multi-parameter and equality constraints of one constrained generic call at the binding `benv`:
 /// inside a template an open constraint must be entailed, otherwise each must have an impl; each equality
 /// constraint must hold after projection normalization.
-func xaTrmpChkGcons(_ mu: Any?, _ eqs: Any?, _ benv: Any?, _ tps: Any?, _ ctx: Any?, _ fname: Any?) -> Any? {
+private func xaTrmpChkGcons(_ mu: Any?, _ eqs: Any?, _ benv: Any?, _ tps: Any?, _ ctx: Any?, _ fname: Any?) -> Any? {
     let _m = xaTrmpChkGconsMu(mu, benv, tps, ctx)
     return xaTrmpChkGconsEq(eqs, benv, tps, ctx, fname)
 }
 
 /// Multi-parameter constraint loop of `xa-trmp-chk-gcons`.
-func xaTrmpChkGconsMu(_ mu: Any?, _ benv: Any?, _ tps: Any?, _ ctx: Any?) -> Any? {
+private func xaTrmpChkGconsMu(_ mu: Any?, _ benv: Any?, _ tps: Any?, _ ctx: Any?) -> Any? {
     if mu == nil {
         return true
     } else {
@@ -2352,7 +2352,7 @@ func xaTrmpChkGconsMu(_ mu: Any?, _ benv: Any?, _ tps: Any?, _ ctx: Any?) -> Any
 }
 
 /// Instantiates each type of a list at `benv` and fixes its projections.
-func xaTrmpFixList(_ tys: Any?, _ benv: Any?, _ tps: Any?, _ ctx: Any?, _ acc: Any?) -> Any? {
+private func xaTrmpFixList(_ tys: Any?, _ benv: Any?, _ tps: Any?, _ ctx: Any?, _ acc: Any?) -> Any? {
     if pairp(tys) == nil {
         return reverse(acc)
     } else {
@@ -2361,7 +2361,7 @@ func xaTrmpFixList(_ tys: Any?, _ benv: Any?, _ tps: Any?, _ ctx: Any?, _ acc: A
 }
 
 /// Equality constraint loop of `xa-trmp-chk-gcons`.
-func xaTrmpChkGconsEq(_ eqs: Any?, _ benv: Any?, _ tps: Any?, _ ctx: Any?, _ fname: Any?) -> Any? {
+private func xaTrmpChkGconsEq(_ eqs: Any?, _ benv: Any?, _ tps: Any?, _ ctx: Any?, _ fname: Any?) -> Any? {
     if eqs == nil {
         return true
     } else {
@@ -2377,7 +2377,7 @@ func xaTrmpChkGconsEq(_ eqs: Any?, _ benv: Any?, _ tps: Any?, _ ctx: Any?, _ fna
 }
 
 /// True when every synthetic Skolem symbol `__xat_at_*` occurring inside `stk` is declared in caller mode map `tps`.
-func xaTrmpSkolemsBoundP(_ stk: Any?, _ tps: Any?) -> Any? {
+private func xaTrmpSkolemsBoundP(_ stk: Any?, _ tps: Any?) -> Any? {
     if stk == nil {
         return true
     } else {
@@ -2453,7 +2453,7 @@ func xaTrmpRwGeneric(_ hn: Any?, _ args: Any?, _ tys: Any?, _ tps: Any?, _ ctx: 
 
 /// Type parameters no parameter type mentions (return-only), as an AVL set: the only ones the expected type may
 /// fix for a generic whose constraints are all single-parameter (Section 2.6.1 N = 1 parity).
-func xaTrmpRetOnlySet(_ alltp: Any?, _ ptys: Any?, _ ctx: Any?, _ acc: Any?) -> Any? {
+private func xaTrmpRetOnlySet(_ alltp: Any?, _ ptys: Any?, _ ctx: Any?, _ acc: Any?) -> Any? {
     if alltp == nil {
         return acc
     } else if (xaTrmpMentionsP(ptys, alltp.0, ctx)) != nil {
@@ -2465,7 +2465,7 @@ func xaTrmpRetOnlySet(_ alltp: Any?, _ ptys: Any?, _ ctx: Any?, _ acc: Any?) -> 
 
 /// Closed in-scope constraints of a template or default copy: its unary bounds, its multi-parameter constraints
 /// and the `dc:` constraints Pass A recorded for an inherited default method, under the supertrait closure.
-func xaTrmpScopeCons(_ fnlow: Any?, _ g: Any?, _ ctx: Any?) -> Any? {
+private func xaTrmpScopeCons(_ fnlow: Any?, _ g: Any?, _ ctx: Any?) -> Any? {
     let dc = xaAvlGet("dc:" + fnlow, ctx)
     return xaTrmpCloseCons(
         xaAppendFast(
@@ -2477,7 +2477,7 @@ func xaTrmpScopeCons(_ fnlow: Any?, _ g: Any?, _ ctx: Any?) -> Any? {
 }
 
 /// Puts one entry into a mode map only when its value is non-nil.
-func xaTrmpPutSome(_ k: Any?, _ v: Any?, _ tps: Any?) -> Any? {
+private func xaTrmpPutSome(_ k: Any?, _ v: Any?, _ tps: Any?) -> Any? {
     if v == nil {
         return tps
     } else {
@@ -2493,7 +2493,7 @@ func xaTrmpDefTps(_ fnlow: Any?, _ tps: Any?, _ ctx: Any?) -> Any? {
 }
 
 /// Equality constraints as `((normalized-projection-key . type) ...)`, the shape `xa-trat-skolemize` reads.
-func xaTrmpEqKeys(_ eqs: Any?, _ tps: Any?, _ ctx: Any?, _ acc: Any?) -> Any? {
+private func xaTrmpEqKeys(_ eqs: Any?, _ tps: Any?, _ ctx: Any?, _ acc: Any?) -> Any? {
     if eqs == nil {
         return reverse(acc)
     } else {
@@ -2531,7 +2531,7 @@ func xaTrmpChkTps(_ fnlow: Any?, _ g: Any?, _ tps0: Any?, _ ctx: Any?) -> Any? {
 /// Every projection `(Assoc T ...)` an in-scope constraint induces (one per associated type of its trait), so a
 /// check copy declares a synthetic parameter for a projection a called method returns without the template ever
 /// writing it.
-func xaTrmpConsProjs(_ cs: Any?, _ ctx: Any?, _ acc: Any?) -> Any? {
+private func xaTrmpConsProjs(_ cs: Any?, _ ctx: Any?, _ acc: Any?) -> Any? {
     if pairp(cs) == nil {
         return acc
     } else {
@@ -2541,7 +2541,7 @@ func xaTrmpConsProjs(_ cs: Any?, _ ctx: Any?, _ acc: Any?) -> Any? {
 }
 
 /// `(assoc . args)` for each associated type declaration of a list.
-func xaTrmpAssocApps(_ `as`: Any?, _ args: Any?, _ acc: Any?) -> Any? {
+private func xaTrmpAssocApps(_ `as`: Any?, _ args: Any?, _ acc: Any?) -> Any? {
     if pairp(`as`) == nil {
         return acc
     } else {
@@ -2550,7 +2550,7 @@ func xaTrmpAssocApps(_ `as`: Any?, _ args: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Right-hand sides of equality constraints `((projection . T) ...)`.
-func xaTrmpEqRhs(_ eqs: Any?, _ acc: Any?) -> Any? {
+private func xaTrmpEqRhs(_ eqs: Any?, _ acc: Any?) -> Any? {
     if pairp(eqs) == nil {
         return acc
     } else {
@@ -2559,7 +2559,7 @@ func xaTrmpEqRhs(_ eqs: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Normalizes each type of a list, the type parameters of `tps` protected (`xa-trmp-norm-prot`).
-func xaTrmpNormList(_ tys: Any?, _ tps: Any?, _ ctx: Any?, _ acc: Any?) -> Any? {
+private func xaTrmpNormList(_ tys: Any?, _ tps: Any?, _ ctx: Any?, _ acc: Any?) -> Any? {
     if tys == nil {
         return reverse(acc)
     } else {
@@ -2579,13 +2579,13 @@ func xaTrmpNormProt(_ ty: Any?, _ tps: Any?, _ ctx: Any?) -> Any? {
 }
 
 /// Reserved placeholder prefix of a protected type parameter (`__xat_` names are reserved to the compiler).
-func xaTrmpTvPfx() -> Any? {
+private func xaTrmpTvPfx() -> Any? {
     return "__xat_tv_"
 }
 
 /// Replaces each type parameter of `tps` inside a type by its placeholder; a `(struct X)` reference names a
 /// declared type and is kept.
-func xaTrmpTvHide(_ ty: Any?, _ tps: Any?) -> Any? {
+private func xaTrmpTvHide(_ ty: Any?, _ tps: Any?) -> Any? {
     if ty == nil {
         return ty
     } else if symbolp(ty) {
@@ -2605,12 +2605,12 @@ func xaTrmpTvHide(_ ty: Any?, _ tps: Any?) -> Any? {
 }
 
 /// Indirection keeping `xa-trmp-tv-hide` free of non-tail direct self-recursion.
-func xaTrmpTvHide1(_ ty: Any?, _ tps: Any?) -> Any? {
+private func xaTrmpTvHide1(_ ty: Any?, _ tps: Any?) -> Any? {
     return xaTrmpTvHide(ty, tps)
 }
 
 /// Restores every placeholder of `xa-trmp-tv-hide` to its type parameter.
-func xaTrmpTvUnhide(_ ty: Any?) -> Any? {
+private func xaTrmpTvUnhide(_ ty: Any?) -> Any? {
     if ty == nil {
         return ty
     } else if symbolp(ty) {
@@ -2629,7 +2629,7 @@ func xaTrmpTvUnhide(_ ty: Any?) -> Any? {
 }
 
 /// Indirection keeping `xa-trmp-tv-unhide` free of non-tail direct self-recursion.
-func xaTrmpTvUnhide1(_ ty: Any?) -> Any? {
+private func xaTrmpTvUnhide1(_ ty: Any?) -> Any? {
     return xaTrmpTvUnhide(ty)
 }
 
@@ -2668,7 +2668,7 @@ func xaTrmpSpecTps(_ fnlow: Any?, _ g: Any?, _ tyenv: Any?, _ tps0: Any?, _ ctx:
 }
 
 /// Instantiates the arguments of each constraint of a list at a substitution.
-func xaTrmpSubstCons(_ cs: Any?, _ env: Any?, _ acc: Any?) -> Any? {
+private func xaTrmpSubstCons(_ cs: Any?, _ env: Any?, _ acc: Any?) -> Any? {
     if cs == nil {
         return reverse(acc)
     } else {
@@ -2677,7 +2677,7 @@ func xaTrmpSubstCons(_ cs: Any?, _ env: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Substitutes every type of a list.
-func xaTrmpSubstAll(_ tys: Any?, _ env: Any?, _ acc: Any?) -> Any? {
+private func xaTrmpSubstAll(_ tys: Any?, _ env: Any?, _ acc: Any?) -> Any? {
     if pairp(tys) == nil {
         return reverse(acc)
     } else {
@@ -2703,7 +2703,7 @@ func xaTrmpMeta2Trait(_ tlow: Any?, _ trec: Any?) -> Any? {
 }
 
 /// Method tuples of a meta2 trait record (the contract slot always present).
-func xaTrmpMeta2Methods(_ recs: Any?, _ acc: Any?) -> Any? {
+private func xaTrmpMeta2Methods(_ recs: Any?, _ acc: Any?) -> Any? {
     if recs == nil {
         return reverse(acc)
     } else {
@@ -2716,7 +2716,7 @@ func xaTrmpMeta2Methods(_ recs: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Associated type tuples `("<assoc>" ("<bound>" ...))` of a meta2 trait record.
-func xaTrmpMeta2Assocs(_ `as`: Any?, _ acc: Any?) -> Any? {
+private func xaTrmpMeta2Assocs(_ `as`: Any?, _ acc: Any?) -> Any? {
     if `as` == nil {
         return reverse(acc)
     } else {
@@ -2725,7 +2725,7 @@ func xaTrmpMeta2Assocs(_ `as`: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Names of the methods of a trait that carry a default body.
-func xaTrmpDefaulted(_ recs: Any?, _ acc: Any?) -> Any? {
+private func xaTrmpDefaulted(_ recs: Any?, _ acc: Any?) -> Any? {
     if recs == nil {
         return reverse(acc)
     } else if (xaNthSafe(7, recs.0)) == nil {
@@ -2783,7 +2783,7 @@ func xaTrmpMeta2Impl(_ f: Any?, _ ctx: Any?) -> Any? {
 
 /// A concrete impl's published method list extended with the trait's defaulted methods the impl inherits (their
 /// helpers are compiled in this unit too); a parameterized impl's inherited methods are per-instance templates.
-func xaTrmpIfaceInhMethods(_ ms: Any?, _ tlow: Any?, _ comp: Any?, _ pimpl: Any?, _ ctx: Any?) -> Any? {
+private func xaTrmpIfaceInhMethods(_ ms: Any?, _ tlow: Any?, _ comp: Any?, _ pimpl: Any?, _ ctx: Any?) -> Any? {
     let r = (pimpl != nil ? nil : xaTrmpTrec(tlow, ctx))
     if r == nil {
         return ms
@@ -2899,7 +2899,7 @@ func xaTrmpInhStubs(_ f: Any?, _ h: Any?, _ tf: Any?) -> Any? {
 }
 
 /// Adds each `("<assoc>" T)` binding to a substitution under its lowercase name and its unqualified base name.
-func xaTrmpBindEnv(_ bs: Any?, _ env: Any?) -> Any? {
+private func xaTrmpBindEnv(_ bs: Any?, _ env: Any?) -> Any? {
     if bs == nil {
         return env
     } else {
@@ -2911,7 +2911,7 @@ func xaTrmpBindEnv(_ bs: Any?, _ env: Any?) -> Any? {
 }
 
 /// One `def` per default member of a trait body the impl does not define.
-func xaTrmpInhStubLoop(_ ms: Any?, _ have: Any?, _ tlow: Any?, _ comp: Any?, _ env: Any?, _ sg: Any?, _ acc: Any?) -> Any? {
+private func xaTrmpInhStubLoop(_ ms: Any?, _ have: Any?, _ tlow: Any?, _ comp: Any?, _ env: Any?, _ sg: Any?, _ acc: Any?) -> Any? {
     if pairp(ms) == nil {
         return reverse(acc)
     } else {
@@ -2977,7 +2977,7 @@ func xaTrmpIfacePats(_ tys: Any?, _ ivs: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Mangled component of published patterns, the parameterized-impl naming contract.
-func xaTrmpIfacePcomp(_ pats: Any?, _ acc: Any?) -> Any? {
+private func xaTrmpIfacePcomp(_ pats: Any?, _ acc: Any?) -> Any? {
     if pats == nil {
         return acc
     } else {
@@ -3091,7 +3091,7 @@ func xaTrmpSeedTrait2(_ f: Any?, _ ctx: Any?) -> Any? {
 }
 
 /// Method records of a seeded meta2 trait.
-func xaTrmpSeedMethods2(_ ms: Any?, _ tps: Any?, _ acc: Any?) -> Any? {
+private func xaTrmpSeedMethods2(_ ms: Any?, _ tps: Any?, _ acc: Any?) -> Any? {
     if ms == nil {
         return reverse(acc)
     } else {
@@ -3116,7 +3116,7 @@ func xaTrmpSeedMethods2(_ ms: Any?, _ tps: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Associated type declarations of a seeded meta2 trait.
-func xaTrmpSeedAssocs(_ `as`: Any?, _ acc: Any?) -> Any? {
+private func xaTrmpSeedAssocs(_ `as`: Any?, _ acc: Any?) -> Any? {
     if `as` == nil {
         return reverse(acc)
     } else {
@@ -3125,7 +3125,7 @@ func xaTrmpSeedAssocs(_ `as`: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Internal pattern of one published pattern.
-func xaTrmpUnpubPat(_ p: Any?) -> Any? {
+private func xaTrmpUnpubPat(_ p: Any?) -> Any? {
     if stringp(p) {
         return ["c", sym(p)]
     } else if pairp(p) {
@@ -3136,7 +3136,7 @@ func xaTrmpUnpubPat(_ p: Any?) -> Any? {
 }
 
 /// Internal patterns of a published pattern list.
-func xaTrmpUnpubPats(_ ps: Any?, _ acc: Any?) -> Any? {
+private func xaTrmpUnpubPats(_ ps: Any?, _ acc: Any?) -> Any? {
     if ps == nil {
         return reverse(acc)
     } else {
@@ -3145,7 +3145,7 @@ func xaTrmpUnpubPats(_ ps: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Target type expression one published pattern stands for (display and component computation).
-func xaTrmpPatType(_ p: Any?) -> Any? {
+private func xaTrmpPatType(_ p: Any?) -> Any? {
     if stringp(p) {
         return sym(p)
     } else if pairp(p) {
@@ -3156,7 +3156,7 @@ func xaTrmpPatType(_ p: Any?) -> Any? {
 }
 
 /// Display tuple of published patterns.
-func xaTrmpPatTypes(_ ps: Any?, _ acc: Any?) -> Any? {
+private func xaTrmpPatTypes(_ ps: Any?, _ acc: Any?) -> Any? {
     if ps == nil {
         return reverse(acc)
     } else {
@@ -3213,7 +3213,7 @@ func xaTrmpSuperSpecNames(_ sp: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Names of each applied header of a supertrait list.
-func xaTrmpSuperSpecList(_ es: Any?, _ acc: Any?) -> Any? {
+private func xaTrmpSuperSpecList(_ es: Any?, _ acc: Any?) -> Any? {
     if pairp(es) == nil {
         return acc
     } else if (pairp(es.0) && symbolp(es.0.0) && es.0.0 != nil) {
@@ -3234,7 +3234,7 @@ func xaTrmpSeedNoteOld(_ f: Any?, _ trec: Any?, _ ctx: Any?) -> Any? {
 }
 
 /// `((var trait-disp ...) ...)` declarations of a seeded parameterized impl.
-func xaTrmpSeedIvars(_ es: Any?, _ acc: Any?) -> Any? {
+private func xaTrmpSeedIvars(_ es: Any?, _ acc: Any?) -> Any? {
     if es == nil {
         return reverse(acc)
     } else {
@@ -3243,7 +3243,7 @@ func xaTrmpSeedIvars(_ es: Any?, _ acc: Any?) -> Any? {
 }
 
 /// `((assoc . type) ...)` bindings of a seeded impl.
-func xaTrmpSeedBinds(_ es: Any?, _ acc: Any?) -> Any? {
+private func xaTrmpSeedBinds(_ es: Any?, _ acc: Any?) -> Any? {
     if es == nil {
         return reverse(acc)
     } else {
@@ -3253,7 +3253,7 @@ func xaTrmpSeedBinds(_ es: Any?, _ acc: Any?) -> Any? {
 
 /// Fails when a call would instantiate a parameterized impl seeded from a sibling unit that published no template
 /// (`__xa_pimpl_meta`) for it, with the sibling's refusal reason when it recorded one.
-func xaTrmpChkNotSeeded(_ rec: Any?, _ tdisp: Any?, _ tlow: Any?, _ ctx: Any?) -> Any? {
+private func xaTrmpChkNotSeeded(_ rec: Any?, _ tdisp: Any?, _ tlow: Any?, _ ctx: Any?) -> Any? {
     if (nth(4, rec)) == nil {
         let why = xaTrxuPimplRefusal(tlow, xaTrmpPatternsComp(nth(0, rec), nil), ctx)
         if why != nil {
@@ -3268,7 +3268,7 @@ func xaTrmpChkNotSeeded(_ rec: Any?, _ tdisp: Any?, _ tlow: Any?, _ ctx: Any?) -
 
 /// Cross-unit default rule: an impl of a seeded trait defines every defaulted method itself unless the trait's unit
 /// published the default (`__xa_tdef_meta`, inherited through `xa-trxu-inherit-x`).
-func xaTrmpChkSeededDefaults(_ dl: Any?, _ seen: Any?, _ tdisp: Any?, _ tlow: Any?, _ ctx: Any?) -> Any? {
+private func xaTrmpChkSeededDefaults(_ dl: Any?, _ seen: Any?, _ tdisp: Any?, _ tlow: Any?, _ ctx: Any?) -> Any? {
     if pairp(dl) == nil {
         return true
     } else if ((xaSbHasP(dl.0, seen)) != nil ||

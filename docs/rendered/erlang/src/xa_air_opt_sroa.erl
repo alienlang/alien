@@ -1,6 +1,6 @@
 % [Alien pure view (erlang) | 309 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_sroa_key/2, xa_air_sroa_imm_int/1, xa_air_sroa_imm_type/1, xa_air_sroa_dst1/1, xa_air_sroa_op_ok_p/2, xa_air_sroa_mk_root/8, xa_air_sroa_r_kind/1, xa_air_sroa_r_tag/1, xa_air_sroa_r_hdr/1, xa_air_sroa_r_slots/1, xa_air_sroa_r_elems/1, xa_air_sroa_hdr_kind/1, xa_air_sroa_kind_test/2, xa_air_sroa_fact_test/2, xa_air_sroa_count_refs/3, xa_air_sroa_scan_allocs/5, xa_air_sroa_scan_ptr_uses/6, xa_air_sroa_store_slots/8, xa_air_sroa_alloc_root/5, xa_air_sroa_vec_slots/3, xa_air_sroa_value_root/3, xa_air_sroa_scan_values/5, xa_air_sroa_add_alloc_roots/4, xa_air_sroa_values_loop/4, xa_air_sroa_ptr_loop/5, xa_air_sroa_allocs_loop/4, xa_air_sroa_discover/2, xa_air_sroa_edges/2, xa_air_sroa_inst_targets/4, xa_air_sroa_mark_edge_targets/2, xa_air_sroa_cfg_loop/5, xa_air_sroa_alias_fwds/3, xa_air_sroa_common_root/4, xa_air_sroa_alias_bparams/8, xa_air_sroa_arg_lens_p/2, xa_air_sroa_alias_blocks/8, xa_air_sroa_alias_fix/7, xa_air_sroa_seed_alias/2, xa_air_sroa_op_root/3, xa_air_sroa_ci_of/2, xa_air_sroa_cv_of/2, xa_air_sroa_fold_i64/3, xa_air_sroa_fold_cmp/3, xa_air_sroa_fold_vcmp/3, xa_air_sroa_field_op/5, xa_air_sroa_hdr_load_p/2, xa_air_sroa_vec_len/1, xa_air_sroa_const_inst/4, xa_air_sroa_const_insts/6, xa_air_sroa_consts/8, xa_air_sroa_succ_names/2, xa_air_sroa_inst_succs/4, xa_air_sroa_edge_names/2, xa_air_sroa_reach/5, xa_air_sroa_alias_args/5, xa_air_sroa_alias_nested/4, xa_air_sroa_mark_bad/2, xa_air_sroa_use_action/6, xa_air_sroa_classify_insts/9, xa_air_sroa_classify_edge/6, xa_air_sroa_grp_edge_p/4, xa_air_sroa_param_name_at/3, xa_air_sroa_classify_term/4, xa_air_sroa_classify/9, xa_air_sroa_drop_bad/4, xa_air_sroa_solve/3, xa_air_sroa_grp_prop/4, xa_air_sroa_any_in_p/2, xa_air_sroa_del_all/2, xa_air_sroa_plan/5, xa_air_sroa_plan_dels/2, xa_air_sroa_plan_acts/3, xa_air_sroa_plan_aliases/5, xa_air_sroa_resolve/3, xa_air_sroa_subst_ops/3, xa_air_sroa_subst_blk_ref/2, xa_air_sroa_drop_args/6, xa_air_sroa_assq/2, xa_air_sroa_expand/4, xa_air_sroa_facts/4, xa_air_sroa_remat/4, xa_air_sroa_rw_insts/6, xa_air_sroa_rw_params/6, xa_air_sroa_rw_blocks/7, xa_air_sroa_blkidx/4, xa_air_sroa_round/2, xa_air_sroa_round_core/1, xa_air_sroa_apply/7, xa_air_sroa_plan_split/3, xa_air_sroa_spec_params/2, xa_air_sroa_cv_insts/4, xa_air_sroa_cv_scan/4, xa_air_sroa_op_const/2, xa_air_sroa_defs_insts/4, xa_air_sroa_defs_dsts/2, xa_air_sroa_defnames/4, xa_air_sroa_inc_edges/3, xa_air_sroa_inc_src/4, xa_air_sroa_src_lens_p/2, xa_air_sroa_gc_params/5, xa_air_sroa_gc_blocks/7, xa_air_sroa_arg_class/6, xa_air_sroa_gc_args_ok/6, xa_air_sroa_gc_sweep/7, xa_air_sroa_gc_fix/7, xa_air_sroa_gc_pairs_es/5, xa_air_sroa_gc_pairs/4, xa_air_sroa_lab_init/3, xa_air_sroa_lab_sweep/3, xa_air_sroa_lab_fix/3, xa_air_sroa_lab_groups/4, xa_air_sroa_gf_es/7, xa_air_sroa_gf/6, xa_air_sroa_slots_match/3, xa_air_sroa_shapes_ok/3, xa_air_sroa_slot_const/5, xa_air_sroa_slot_split/7, xa_air_sroa_on_cycle_p/3, xa_air_sroa_loop_grp_p/4, xa_air_sroa_mk_group/8, xa_air_sroa_mk_groups/10, xa_air_sroa_groups/8, xa_air_sroa_fnames/6, xa_air_sroa_spec_slots/2, xa_air_sroa_pseudo_root/3, xa_air_sroa_gx_params/6, xa_air_sroa_gx_feed/3, xa_air_sroa_gx_loop/5, xa_air_sroa_gx/5, xa_air_sroa_entry_split/1, xa_air_sroa_vp_map/3, xa_air_sroa_vp_params/4, xa_air_sroa_vplan/2, xa_air_sroa_vg_pure_p/3, xa_air_sroa_vg_tail/3, xa_air_sroa_vg_tails/5, xa_air_sroa_version_try/2, xa_air_sroa_insts_defs/4, xa_air_sroa_cl_names/4, xa_air_sroa_cl_maps/8, xa_air_sroa_cl_vars/3, xa_air_sroa_cl_ref/3, xa_air_sroa_cl_ops/4, xa_air_sroa_cl_dsts/3, xa_air_sroa_cl_insts/6, xa_air_sroa_cl_blocks/6, xa_air_sroa_vg_fresh/2, xa_air_sroa_vg_fresh_blk/1, xa_air_sroa_vg_emit/2, xa_air_sroa_vg_def/5, xa_air_sroa_vg_close/3, xa_air_sroa_vg_br/3, xa_air_sroa_vg_consts/5, xa_air_sroa_vg_loads/4, xa_air_sroa_vg_slot_op/4, xa_air_sroa_vg_stores/5, xa_air_sroa_vg_vec/6, xa_air_sroa_vg_build/3, xa_air_sroa_vg_ext/4, xa_air_sroa_ve_exts/5, xa_air_sroa_vg_exts/5, xa_air_sroa_ve_subargs/4, xa_air_sroa_ve_edge/4, xa_air_sroa_ve_ops/5, xa_air_sroa_ve_any_p/2, xa_air_sroa_chain_extend/2, xa_air_sroa_ce_blocks/6, xa_air_sroa_version/2, xa_air_sroa_fn_map/2, xa_air_sroa_clo_attrs_ok/1, xa_air_sroa_all_val_p/1, xa_air_sroa_lam_ok_p/1, xa_air_sroa_self_insts/4, xa_air_sroa_env_insts/8, xa_air_sroa_env_blocks/7, xa_air_sroa_keep_insts/6, xa_air_sroa_env_rebuild/6, xa_air_sroa_cap_params/5, xa_air_sroa_mk_like/4, xa_air_sroa_env_fn/3, xa_air_sroa_self_scan/4, xa_air_sroa_clo_kinds/1, xa_air_sroa_clo_name/4, xa_air_sroa_clo_insts/5, xa_air_sroa_clo_roots/5, xa_air_sroa_clo_alias_grps/7, xa_air_sroa_clo_alias_ps/3, xa_air_sroa_clo_alias/4, xa_air_sroa_clo_site/5, xa_air_sroa_clo_cls_insts/6, xa_air_sroa_clo_cls_term/4, xa_air_sroa_clo_cls/5, xa_air_sroa_clo_analyze/3, xa_air_sroa_clo_pick/2, xa_air_sroa_clo_hof_site/1, xa_air_sroa_inst_at/2, xa_air_sroa_drop_nth/3, xa_air_sroa_param_vars/2, xa_air_sroa_clo_call/4, xa_air_sroa_clo_reps/5, xa_air_sroa_clo_treps/8, xa_air_sroa_clo_drop/5, xa_air_sroa_clo_rw_insts/6, xa_air_sroa_clo_rw/7, xa_air_sroa_clo_apply/7, xa_air_sroa_no_tail_p/3, xa_air_sroa_has_tail_p/1, xa_air_sroa_hof_spec/7, xa_air_sroa_names_pend_p/2, xa_air_sroa_insts_pend_p/4, xa_air_sroa_refs_pend_p/4, xa_air_sroa_dead_clo_insts/6, xa_air_sroa_dead_clo_blks/6, xa_air_sroa_clo_hof/8, xa_air_sroa_clo_step/7, xa_air_sroa_clo_iter/7, xa_air_sroa_clo_fn/3, xa_air_sroa_clo_fns_loop/6, xa_air_sroa_clo_fns/2, xa_air_sroa_fn_loop/3, xa_air_sroa_has_vg_p/1, xa_air_sroa_vg_name_in_p/1, xa_air_opt_sroa_fn/1, xa_air_opt_sroa_inl_kinds_pack/1, xa_air_opt_sroa_inl_kinds_fast/3, xa_air_opt_sroa_inl_kinds/2, xa_air_sroa_traps_cold_p/3, xa_air_sroa_returns_fresh_p/3, xa_air_sroa_defined_fresh_p/4, xa_air_opt_sroa_inl_rt_p/2, xa_air_opt_sroa_fn_dk/2, xa_air_opt_h_fn_dk/2, xa_air_opt_h_fn_dk_lit/3, xa_air_bsw_op/1, xa_air_opt_l_bswap_fn/1, xa_air_opt_dp_keep_ptr_inv2/1, xa_air_opt_dp_track_rel/6, xa_air_opt_dp_eval_rel_ult/3, xa_air_uiv2_edges/6, xa_air_sroa_inc_pos/3, xa_air_opt_uiv2_fn_ex/1, xa_air_opt_uiv2_one_fn_ex/3, xa_air_r8_cnt_load3/4, xa_air_r8_len_root_cse_fn/2]).
+-export([xa_air_sroa_key/2, xa_air_sroa_imm_int/1, xa_air_sroa_imm_type/1, xa_air_sroa_dst1/1, xa_air_sroa_cfg_loop/5, xa_air_sroa_seed_alias/2, xa_air_sroa_fold_i64/3, xa_air_sroa_succ_names/2, xa_air_sroa_mark_bad/2, xa_air_sroa_any_in_p/2, xa_air_sroa_resolve/3, xa_air_sroa_subst_ops/3, xa_air_sroa_rw_blocks/7, xa_air_sroa_blkidx/4, xa_air_sroa_cv_scan/4, xa_air_sroa_defs_insts/4, xa_air_sroa_defs_dsts/2, xa_air_sroa_defnames/4, xa_air_sroa_inc_src/4, xa_air_sroa_lab_init/3, xa_air_sroa_gx_feed/3, xa_air_sroa_ve_subargs/4, xa_air_sroa_fn_map/2, xa_air_sroa_clo_attrs_ok/1, xa_air_sroa_lam_ok_p/1, xa_air_sroa_cap_params/5, xa_air_sroa_env_fn/3, xa_air_sroa_self_scan/4, xa_air_sroa_clo_alias_ps/3, xa_air_sroa_drop_nth/3, xa_air_sroa_param_vars/2, xa_air_sroa_clo_fns_loop/6, xa_air_sroa_clo_fns/2, xa_air_opt_sroa_fn/1, xa_air_opt_sroa_inl_kinds_pack/1, xa_air_opt_sroa_inl_kinds_fast/3, xa_air_opt_sroa_inl_kinds/2, xa_air_opt_sroa_inl_rt_p/2, xa_air_opt_sroa_fn_dk/2, xa_air_opt_h_fn_dk/2, xa_air_opt_h_fn_dk_lit/3, xa_air_bsw_op/1, xa_air_opt_l_bswap_fn/1, xa_air_opt_dp_keep_ptr_inv2/1, xa_air_opt_dp_track_rel/6, xa_air_opt_dp_eval_rel_ult/3, xa_air_uiv2_edges/6, xa_air_sroa_inc_pos/3, xa_air_opt_uiv2_fn_ex/1, xa_air_opt_uiv2_one_fn_ex/3, xa_air_r8_cnt_load3/4, xa_air_r8_len_root_cse_fn/2]).
 
 %% Integer key of instruction `i` of block `b` in the per-function action maps.
 xa_air_sroa_key(B, I) ->
@@ -35,6 +35,7 @@ xa_air_sroa_dst1(Ins) ->
 
 %% True when a field operand of AIR type `ty` can stand in for a read: a variable, or an immediate one instruction
 %% rematerializes (`h.const` for `val`, `l.add k 0` for `i64`).
+% local
 xa_air_sroa_op_ok_p(Op, Ty) ->
     Tag = case (is_list(Op) andalso Op =/= []) of
         true -> al_car(Op);
@@ -57,30 +58,37 @@ xa_air_sroa_op_ok_p(Op, Ty) ->
 %% Root record of one candidate: (kind tag hdr slots elems ptr def-key del-keys). `slots` maps a tagged byte offset to
 %% `(type . operand)`, `elems` holds the pair fields `(car cdr)`, `ptr` names the raw allocation (or nil), `def-key`
 %% keys the defining instruction and `del-keys` the allocation and its initializing stores.
+% local
 xa_air_sroa_mk_root(Kind, Tag, Hdr, Slots, Elems, Ptr, DefKey, DelKeys) ->
     [Kind, Tag, Hdr, Slots, Elems, Ptr, DefKey, DelKeys].
 
 %% Kind name of a root record.
+% local
 xa_air_sroa_r_kind(R) ->
     al_nth(0, R).
 
 %% Pointer tag of a root record.
+% local
 xa_air_sroa_r_tag(R) ->
     al_nth(1, R).
 
 %% Header word of a root record (nil for a pair).
+% local
 xa_air_sroa_r_hdr(R) ->
     al_nth(2, R).
 
 %% Tagged-offset slot map of a root record.
+% local
 xa_air_sroa_r_slots(R) ->
     al_nth(3, R).
 
 %% Pair fields `(car cdr)` of a root record.
+% local
 xa_air_sroa_r_elems(R) ->
     al_nth(4, R).
 
 %% Header kind name of a scalar-replaceable raw allocation (raw i64/f64 struct or boxed vector), or nil.
+% local
 xa_air_sroa_hdr_kind(Hdr) ->
     K = (Hdr band 255),
     case (K =:= 152) of
@@ -97,6 +105,7 @@ xa_air_sroa_hdr_kind(Hdr) ->
 %% Static result of an `h.is` / `h.check` kind test on a root ('yes, 'no, or nil when undecided), evaluated exactly as
 %% H-to-L lowers the test (`xa-air-h2l-kind-spec`): a pair has pointer tag 1, every other root pointer tag 5 and the
 %% header subtag of its kind (so `vec` also holds for a raw struct), and a fresh record is never nil or a number.
+% local
 xa_air_sroa_kind_test(R, K) ->
     Spec = xa_air_h2l_kind_spec(K),
     Tag = xa_air_sroa_r_tag(R),
@@ -137,6 +146,7 @@ xa_air_sroa_kind_test(R, K) ->
     end.
 
 %% Static truth of an `h.refine` / `h.check` fact on a root: kind and pointer-tag facts are decided, any other fact is not.
+% local
 xa_air_sroa_fact_test(R, F) ->
     case ((is_list(F) andalso F =/= []) andalso (al_car(F) =:= "kind")) of
         true -> xa_air_sroa_kind_test(R, al_nth(1, F));
@@ -150,6 +160,7 @@ xa_air_sroa_fact_test(R, F) ->
     end.
 
 %% Adds one to `cnt[name]` for each `(var name)` of `ops` (block-reference arguments included) that `keys` holds.
+% local
 xa_air_sroa_count_refs(Ops, Keys, Cnt) ->
     case (Ops =:= nil orelse Ops =:= []) of
         true -> Cnt;
@@ -185,6 +196,7 @@ xa_air_sroa_count_refs(Ops, Keys, Cnt) ->
     end.
 
 %% Pass A over one block: indexes `l.alloc` results as `name -> (blk idx size hdr)`.
+% local
 xa_air_sroa_scan_allocs(Insts, I, N, B, Allocs) ->
     case (I >= N) of
         true -> Allocs;
@@ -211,6 +223,7 @@ xa_air_sroa_scan_allocs(Insts, I, N, B, Allocs) ->
 
 %% Pass B over one block: for every `l.alloc` pointer, records its `l.store`s `(b i type off val)` and `l.tag`s
 %% `(b i dst tag)` and counts every reference. Returns `(stores tags refs)`.
+% local
 xa_air_sroa_scan_ptr_uses(Insts, I, N, B, Allocs, St) ->
     case (I >= N) of
         true -> St;
@@ -252,6 +265,7 @@ xa_air_sroa_scan_ptr_uses(Insts, I, N, B, Allocs, St) ->
 %% Folds a raw allocation's stores into a tagged-offset slot map plus the keys to delete, or nil when a store is not an
 %% 8-byte aligned in-bounds i64/val/f64 field write between the allocation `ai` and the tag `ti` of block `ab`, writes a
 %% slot twice, or stores a value no read can rematerialize.
+% local
 xa_air_sroa_store_slots(Sts, Ab, Ai, Ti, Size, Tag, Slots, Dels) ->
     case (Sts =:= nil orelse Sts =:= []) of
         true -> al_cons(Slots, Dels);
@@ -286,6 +300,7 @@ xa_air_sroa_store_slots(Sts, Ab, Ai, Ti, Size, Tag, Slots, Dels) ->
 
 %% Root record `(name . record)` of one tagged raw allocation, or nil when its tag, header, stores or reference count
 %% (every reference must be one of its own initializing stores or its single `l.tag`) disqualify it.
+% local
 xa_air_sroa_alloc_root(P, Ainfo, Stores, Tags, Refs) ->
     Tg = maps:get(P, Tags, nil),
     Sts = maps:get(P, Stores, nil),
@@ -323,6 +338,7 @@ xa_air_sroa_alloc_root(P, Ainfo, Stores, Tags, Refs) ->
     end.
 
 %% Element slots of an `h.vec.new` root (element k at tagged offset 11+8k), or nil when an element cannot be read back.
+% local
 xa_air_sroa_vec_slots(Args, K, Slots) ->
     case (Args =:= nil orelse Args =:= []) of
         true -> Slots;
@@ -337,6 +353,7 @@ xa_air_sroa_vec_slots(Args, K, Slots) ->
     end.
 
 %% Root record of a fresh composite value instruction (`h.vec.new` boxed vector or `h.cons` pair), or nil.
+% local
 xa_air_sroa_value_root(Op, Args, Key) ->
     case ((Op =:= "h.cons") andalso
         (xa_list_len(Args) =:= 2) andalso
@@ -366,6 +383,7 @@ xa_air_sroa_value_root(Op, Args, Key) ->
 
 %% Pass C over one block: collects composite value roots, the `h.refine` / `h.check` forwarding pairs `(dst . src)` and
 %% `h.const` integer and symbol constants. Returns `(roots names fwds)`.
+% local
 xa_air_sroa_scan_values(Insts, I, N, B, Acc) ->
     case (I >= N) of
         true -> Acc;
@@ -411,6 +429,7 @@ xa_air_sroa_scan_values(Insts, I, N, B, Acc) ->
     end.
 
 %% Adds the raw allocation roots of `ps` (allocation pointer names) to `(roots names fwds)`.
+% local
 xa_air_sroa_add_alloc_roots(Ps, Allocs, St, Acc) ->
     case (Ps =:= nil orelse Ps =:= []) of
         true -> Acc;
@@ -439,6 +458,7 @@ xa_air_sroa_add_alloc_roots(Ps, Allocs, St, Acc) ->
     end.
 
 %% Discovery pass C over all blocks: composite value roots and forwarding pairs. Returns `(roots names fwds)`.
+% local
 xa_air_sroa_values_loop(Blocks, B, Nb, Acc) ->
     case (B >= Nb) of
         true -> Acc;
@@ -453,6 +473,7 @@ xa_air_sroa_values_loop(Blocks, B, Nb, Acc) ->
     end.
 
 %% Discovery pass B over all blocks (terminators included in the reference counts). Returns `(stores tags refs)`.
+% local
 xa_air_sroa_ptr_loop(Blocks, B, Nb, Allocs, St) ->
     case (B >= Nb) of
         true -> St;
@@ -465,6 +486,7 @@ xa_air_sroa_ptr_loop(Blocks, B, Nb, Allocs, St) ->
     end.
 
 %% Collects the `l.alloc` pointers of all blocks as `name -> (blk idx size hdr)`.
+% local
 xa_air_sroa_allocs_loop(Blocks, B, Nb, Allocs) ->
     case (B >= Nb) of
         true -> Allocs;
@@ -479,6 +501,7 @@ xa_air_sroa_allocs_loop(Blocks, B, Nb, Allocs) ->
     end.
 
 %% Runs candidate discovery over a function's blocks. Returns `(roots names fwds)`.
+% local
 xa_air_sroa_discover(Blocks, Nb) ->
     Acc = xa_air_sroa_values_loop(Blocks, 0, Nb, [#{}, nil, nil]),
     Allocs = xa_air_sroa_allocs_loop(Blocks, 0, Nb, #{}),
@@ -490,6 +513,7 @@ xa_air_sroa_discover(Blocks, Nb) ->
     end.
 
 %% Records every block-reference target of `ops` (and its argument list) into `inc` (name -> list of arg lists).
+% local
 xa_air_sroa_edges(Ops, Inc) ->
     case (Ops =:= nil orelse Ops =:= []) of
         true -> Inc;
@@ -512,6 +536,7 @@ xa_air_sroa_edges(Ops, Inc) ->
     end.
 
 %% Marks block-reference targets of instruction operands (handlers) as ineligible for parameter aliasing.
+% local
 xa_air_sroa_inst_targets(Insts, I, N, Badt) ->
     case (I >= N) of
         true -> Badt;
@@ -525,6 +550,7 @@ xa_air_sroa_inst_targets(Insts, I, N, Badt) ->
     end.
 
 %% Adds every block-reference target name of `ops` to the set `badt`.
+% local
 xa_air_sroa_mark_edge_targets(Ops, Badt) ->
     case (Ops =:= nil orelse Ops =:= []) of
         true -> Badt;
@@ -565,6 +591,7 @@ xa_air_sroa_cfg_loop(Blocks, B, Nb, Inc, Badt) ->
     end.
 
 %% Forwards aliases through `h.refine` / `h.check` pairs. Returns `(alias . changed)`.
+% local
 xa_air_sroa_alias_fwds(Fwds, Alias, Chg) ->
     case (Fwds =:= nil orelse Fwds =:= []) of
         true -> al_cons(Alias, Chg);
@@ -578,6 +605,7 @@ xa_air_sroa_alias_fwds(Fwds, Alias, Chg) ->
     end.
 
 %% Common root of argument `j` over every incoming argument list, or nil when one is missing or not an alias of it.
+% local
 xa_air_sroa_common_root(Arglists, J, Alias, Root) ->
     case (Arglists =:= nil orelse Arglists =:= []) of
         true -> Root;
@@ -596,6 +624,7 @@ xa_air_sroa_common_root(Arglists, J, Alias, Root) ->
 
 %% Aliases each parameter of one block whose incoming arguments all alias one root; records it in `pmap`
 %% (name -> (block . index)). Returns `(alias pmap changed)`.
+% local
 xa_air_sroa_alias_bparams(Ps, J, Bname, Arglists, Nps, Alias, Pmap, Chg) ->
     case (Ps =:= nil orelse Ps =:= []) of
         true -> [Alias, Pmap, Chg];
@@ -623,6 +652,7 @@ xa_air_sroa_alias_bparams(Ps, J, Bname, Arglists, Nps, Alias, Pmap, Chg) ->
     end.
 
 %% True when every incoming argument list has exactly `n` entries.
+% local
 xa_air_sroa_arg_lens_p(Arglists, N) ->
     case (Arglists =:= nil orelse Arglists =:= []) of
         true -> true;
@@ -633,6 +663,7 @@ xa_air_sroa_arg_lens_p(Arglists, N) ->
     end.
 
 %% One parameter-aliasing sweep over all eligible blocks. Returns `(alias pmap changed)`.
+% local
 xa_air_sroa_alias_blocks(Blocks, B, Nb, Inc, Badt, Alias, Pmap, Chg) ->
     case (B >= Nb) of
         true -> [Alias, Pmap, Chg];
@@ -668,6 +699,7 @@ xa_air_sroa_alias_blocks(Blocks, B, Nb, Inc, Badt, Alias, Pmap, Chg) ->
 
 %% Alias fixpoint over forwarding instructions and block parameters (bounded by `fuel` sweeps).
 %% Returns `(alias . pmap)`, `alias` mapping every alias name (roots included) to its root name.
+% local
 % -spec xa_air_sroa_alias_fix(any(), any(), any(), any(), any(), any(), integer()) -> any().
 xa_air_sroa_alias_fix(Blocks, Inc, Badt, Fwds, Alias, Pmap, Fuel) ->
     Fr = xa_air_sroa_alias_fwds(Fwds, Alias, nil),
@@ -685,6 +717,7 @@ xa_air_sroa_seed_alias(Names, Alias) ->
     end.
 
 %% Active root record of an operand (an alias of a root in `good`), or nil.
+% local
 xa_air_sroa_op_root(Op, Ctx, Good) ->
     Nm = xa_ffi_cstr_op_var(Op),
     Rn = case (Nm =:= nil orelse Nm =:= []) of
@@ -697,6 +730,7 @@ xa_air_sroa_op_root(Op, Ctx, Good) ->
     end.
 
 %% Known i64 integer of an operand (`imm-i` or a propagated i64 constant), or nil.
+% local
 xa_air_sroa_ci_of(Op, Ci) ->
     K = xa_air_sroa_imm_int(Op),
     case (not (K =:= nil orelse K =:= [])) of
@@ -710,6 +744,7 @@ xa_air_sroa_ci_of(Op, Ci) ->
     end.
 
 %% Known val constant of an operand as `(i . k)` or `(s . name)`, or nil.
+% local
 xa_air_sroa_cv_of(Op, Cv) ->
     Tag = case (is_list(Op) andalso Op =/= []) of
         true -> al_car(Op);
@@ -748,6 +783,7 @@ xa_air_sroa_fold_i64(Op, Args, Ci) ->
     end.
 
 %% Folds an integer comparison of two non-negative known i64 operands to 'true / 'false, or nil.
+% local
 xa_air_sroa_fold_cmp(Op, Args, Ci) ->
     A = xa_air_sroa_ci_of(al_nth(0, Args), Ci),
     B = xa_air_sroa_ci_of(al_nth(1, Args), Ci),
@@ -783,6 +819,7 @@ xa_air_sroa_fold_cmp(Op, Args, Ci) ->
     end.
 
 %% Folds a fixnum comparison or identity test of two known val constants to 'true / 'false, or nil.
+% local
 xa_air_sroa_fold_vcmp(Op, Args, Cv) ->
     A = xa_air_sroa_cv_of(al_nth(0, Args), Cv),
     B = xa_air_sroa_cv_of(al_nth(1, Args), Cv),
@@ -832,6 +869,7 @@ xa_air_sroa_fold_vcmp(Op, Args, Cv) ->
 
 %% Field operand a read of root `r` yields, or nil: `l.load` (type `ty`, tagged offset), `h.car` / `h.cdr`, or
 %% `h.vec.ref` with a known non-negative index. A header read is resolved separately.
+% local
 xa_air_sroa_field_op(R, Op, Args, Ci, Cv) ->
     case (Op =:= "l.load") of
         true -> Ty = xa_air_sroa_imm_type(al_nth(0, Args)),
@@ -873,6 +911,7 @@ xa_air_sroa_field_op(R, Op, Args, Ci, Cv) ->
     end.
 
 %% True when an `l.load` of root `r` reads its header word.
+% local
 xa_air_sroa_hdr_load_p(R, Args) ->
     ((not al_null(xa_air_sroa_r_hdr(R))) andalso
         (xa_list_len(Args) =:= 3) andalso
@@ -880,6 +919,7 @@ xa_air_sroa_hdr_load_p(R, Args) ->
         (xa_air_sroa_imm_int(al_nth(2, Args)) =:= al_wrap((0 - xa_air_sroa_r_tag(R))))).
 
 %% Vector length of an active vector root, from its length slot, or nil.
+% local
 xa_air_sroa_vec_len(R) ->
     S = maps:get(3, xa_air_sroa_r_slots(R), nil),
     case ((xa_air_sroa_r_kind(R) =:= "vec") andalso
@@ -891,6 +931,7 @@ xa_air_sroa_vec_len(R) ->
 
 %% Records the constant facts one instruction defines given the active roots: header and field reads, kind tests,
 %% vector lengths and the comparisons over them. Returns `(ci cv cb)`.
+% local
 xa_air_sroa_const_inst(Ins, Ctx, Good, Cs) ->
     Op = al_str(xa_air_inst_op(Ins)),
     Args = xa_air_inst_args(Ins),
@@ -1009,6 +1050,7 @@ xa_air_sroa_const_inst(Ins, Ctx, Good, Cs) ->
     end.
 
 %% Constant sweep over one block's instructions.
+% local
 xa_air_sroa_const_insts(Insts, I, N, Ctx, Good, Cs) ->
     case (I >= N) of
         true -> Cs;
@@ -1024,6 +1066,7 @@ xa_air_sroa_const_insts(Insts, I, N, Ctx, Good, Cs) ->
     end.
 
 %% Constant sweeps over all blocks, repeated (bounded by `fuel`) until no new fact appears. Returns `(ci cv cb)`.
+% local
 % -spec xa_air_sroa_consts(any(), any(), any(), any(), any(), any(), integer(), integer()) -> any().
 xa_air_sroa_consts(Blocks, B, Nb, Ctx, Good, Cs, Fuel, N0) ->
     case (B >= Nb) of
@@ -1054,6 +1097,7 @@ xa_air_sroa_succ_names(Blk, Cb) ->
     xa_air_sroa_inst_succs(Insts, 0, al_len(Insts), xa_air_sroa_edge_names(xa_air_term_args(Term), nil)).
 
 %% Appends the instruction-level block-reference targets of `insts` to `acc`.
+% local
 xa_air_sroa_inst_succs(Insts, I, N, Acc) ->
     case (I >= N) of
         true -> Acc;
@@ -1067,6 +1111,7 @@ xa_air_sroa_inst_succs(Insts, I, N, Acc) ->
     end.
 
 %% Prepends the block-reference target names of `ops` to `acc`.
+% local
 xa_air_sroa_edge_names(Ops, Acc) ->
     case (Ops =:= nil orelse Ops =:= []) of
         true -> Acc;
@@ -1086,6 +1131,7 @@ xa_air_sroa_edge_names(Ops, Acc) ->
     end.
 
 %% Worklist reachability from the entry block over decided edges. Returns the set of reachable block names.
+% local
 xa_air_sroa_reach(Work, Blocks, Blkidx, Cb, Seen) ->
     case (Work =:= nil orelse Work =:= []) of
         true -> Seen;
@@ -1111,6 +1157,7 @@ xa_air_sroa_reach(Work, Blocks, Blkidx, Cb, Seen) ->
 
 %% Positions of the operands of `args` that alias an active root, as a list of `(pos . root-name)`. An alias nested in
 %% a `blk-ref` or `sw-arm` operand (an `h.case` target argument) gets position -1, which no use action accepts.
+% local
 xa_air_sroa_alias_args(Args, J, Ctx, Good, Acc) ->
     case (Args =:= nil orelse Args =:= []) of
         true -> Acc;
@@ -1141,6 +1188,7 @@ xa_air_sroa_alias_args(Args, J, Ctx, Good, Acc) ->
     end.
 
 %% Worklist walk of nested `blk-ref` / `sw-arm` operands: every active alias found is recorded at position -1.
+% local
 xa_air_sroa_alias_nested(Ops, Ctx, Good, Acc) ->
     case (Ops =:= nil orelse Ops =:= []) of
         true -> Acc;
@@ -1177,6 +1225,7 @@ xa_air_sroa_mark_bad(Hits, Bad) ->
 %% Rewrite action for one use of root `r` at operand `pos` of instruction `ins`, or nil when the use escapes:
 %% 'del (a decided forwarding check whose result `alias` maps to the same root `rn`), `(rep inst)` or
 %% `(val dst type operand)` for a field read.
+% local
 xa_air_sroa_use_action(R, Rn, Pos, Ins, Cs, Alias) ->
     Op = al_str(xa_air_inst_op(Ins)),
     Args = xa_air_inst_args(Ins),
@@ -1241,6 +1290,7 @@ xa_air_sroa_use_action(R, Rn, Pos, Ins, Cs, Alias) ->
 
 %% Classifies the instructions of one reachable block. Returns `(bad acts)`, `acts` mapping a root name to its list of
 %% `(key . action)`.
+% local
 xa_air_sroa_classify_insts(Insts, I, N, B, Ctx, Good, Cs, Bad, Acts) ->
     case (I >= N) of
         true -> [Bad, Acts];
@@ -1302,6 +1352,7 @@ xa_air_sroa_classify_insts(Insts, I, N, B, Ctx, Good, Cs, Bad, Acts) ->
 
 %% Checks the block-reference arguments of a reachable terminator: an active alias may only flow into a parameter that
 %% aliases the same root. Returns the updated bad set.
+% local
 xa_air_sroa_classify_edge(Bname, Args, J, Ctx, Good, Bad) ->
     case (Args =:= nil orelse Args =:= []) of
         true -> Bad;
@@ -1341,6 +1392,7 @@ xa_air_sroa_classify_edge(Bname, Args, J, Ctx, Good, Bad) ->
     end.
 
 %% True when root `rn` may flow into active phi-group parameter `pn`: a parameter or feeding root of the same group.
+% local
 xa_air_sroa_grp_edge_p(Ctx, Good, Pn, Rn) ->
     Gid = case (Pn =:= nil orelse Pn =:= []) of
         true -> nil;
@@ -1361,6 +1413,7 @@ xa_air_sroa_grp_edge_p(Ctx, Good, Pn, Rn) ->
     end.
 
 %% Name of parameter `j` of block `bname`, or nil.
+% local
 xa_air_sroa_param_name_at(Ctx, Bname, J) ->
     Bi = maps:get(Bname, al_nth(3, Ctx), nil),
     case (Bi =:= nil orelse Bi =:= []) of
@@ -1374,6 +1427,7 @@ xa_air_sroa_param_name_at(Ctx, Bname, J) ->
     end.
 
 %% Checks all operands of a reachable terminator (decided branches folded first): a direct alias operand escapes.
+% local
 xa_air_sroa_classify_term(Ops, Ctx, Good, Bad) ->
     case (Ops =:= nil orelse Ops =:= []) of
         true -> Bad;
@@ -1403,6 +1457,7 @@ xa_air_sroa_classify_term(Ops, Ctx, Good, Bad) ->
     end.
 
 %% Classifies every reachable block. Returns `(bad acts)`.
+% local
 xa_air_sroa_classify(Blocks, B, Nb, Ctx, Good, Cs, Reach, Bad, Acts) ->
     case (B >= Nb) of
         true -> [Bad, Acts];
@@ -1420,6 +1475,7 @@ xa_air_sroa_classify(Blocks, B, Nb, Ctx, Good, Cs, Reach, Bad, Acts) ->
     end.
 
 %% Removes the roots of `names` that `bad` holds from the active set. Returns `(good . removed-any)`.
+% local
 xa_air_sroa_drop_bad(Names, Bad, Good, Chg) ->
     case (Names =:= nil orelse Names =:= []) of
         true -> al_cons(Good, Chg);
@@ -1431,6 +1487,7 @@ xa_air_sroa_drop_bad(Names, Bad, Good, Chg) ->
 
 %% Shrinks the active root set to a fixed point: constant facts and reachability come from the active roots only, and a
 %% root with an escaping use in a reachable block leaves the set. Returns `(good cs reach acts)`.
+% local
 % -spec xa_air_sroa_solve(any(), any(), integer()) -> any().
 xa_air_sroa_solve(Ctx, Good, Fuel) ->
     Blocks = al_nth(2, Ctx),
@@ -1457,6 +1514,7 @@ xa_air_sroa_solve(Ctx, Good, Fuel) ->
 
 %% Drops every parameter of a phi group that has a parameter or feeding root outside the active set. Returns
 %% `(good . removed-any)`.
+% local
 xa_air_sroa_grp_prop(Gids, Gmem, Good, Chg) ->
     case (Gids =:= nil orelse Gids =:= []) of
         true -> al_cons(Good, Chg);
@@ -1482,6 +1540,7 @@ xa_air_sroa_any_in_p(Xs, S) ->
     end.
 
 %% Removes every name of `xs` from the set `s`.
+% local
 xa_air_sroa_del_all(Xs, S) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> S;
@@ -1497,6 +1556,7 @@ xa_air_sroa_del_all(Xs, S) ->
 
 %% Builds the rewrite tables of the surviving roots: `(act subst dead drop)` with `act` (key -> action), `subst`
 %% (field read dst -> variable), `dead` (alias names) and `drop` (block name -> dropped parameter indices).
+% local
 xa_air_sroa_plan(Names, Ctx, Good, Acts, Tbl) ->
     case (Names =:= nil orelse Names =:= []) of
         true -> Tbl;
@@ -1519,6 +1579,7 @@ xa_air_sroa_plan(Names, Ctx, Good, Acts, Tbl) ->
     end.
 
 %% Marks the defining, allocation and store instruction keys of a surviving root for deletion.
+% local
 xa_air_sroa_plan_dels(Keys, Act) ->
     case (Keys =:= nil orelse Keys =:= []) of
         true -> Act;
@@ -1529,6 +1590,7 @@ xa_air_sroa_plan_dels(Keys, Act) ->
     end.
 
 %% Adds one root's use actions to `act`, routing variable field reads into `subst`. Returns `(act . subst)`.
+% local
 xa_air_sroa_plan_acts(As, Act, Subst) ->
     case (As =:= nil orelse As =:= []) of
         true -> al_cons(Act, Subst);
@@ -1544,6 +1606,7 @@ xa_air_sroa_plan_acts(As, Act, Subst) ->
     end.
 
 %% Collects the dead alias names and dropped block parameters of the surviving roots by walking the alias names.
+% local
 xa_air_sroa_plan_aliases(Anames, Ctx, Good, Dead, Drop) ->
     case (Anames =:= nil orelse Anames =:= []) of
         true -> al_cons(Dead, Drop);
@@ -1607,6 +1670,7 @@ xa_air_sroa_subst_ops(Ops, Tbl, Acc) ->
     end.
 
 %% Block reference with the arguments of its target's removed parameters dropped, split ones expanded, rest substituted.
+% local
 xa_air_sroa_subst_blk_ref(Op, Tbl) ->
     [
         'blk-ref',
@@ -1622,6 +1686,7 @@ xa_air_sroa_subst_blk_ref(Op, Tbl) ->
     ].
 
 %% Block-reference argument list without the dropped indices `dj`, split indices `sp` expanded, the rest substituted.
+% local
 xa_air_sroa_drop_args(Args, J, Dj, Sp, Tbl, Acc) ->
     Se = case (Args =:= nil orelse Args =:= []) of
         true -> nil;
@@ -1653,6 +1718,7 @@ xa_air_sroa_drop_args(Args, J, Dj, Sp, Tbl, Acc) ->
     end.
 
 %% Entry `(j . specs)` of a split list, or nil.
+% local
 xa_air_sroa_assq(J, Sp) ->
     case (Sp =:= nil orelse Sp =:= []) of
         true -> nil;
@@ -1663,6 +1729,7 @@ xa_air_sroa_assq(J, Sp) ->
     end.
 
 %% Pushes the field operands (spec order) of the root an argument into a split parameter aliases onto `acc`.
+% local
 xa_air_sroa_expand(Op, Specs, Tbl, Acc) ->
     case (Specs =:= nil orelse Specs =:= []) of
         true -> Acc;
@@ -1681,6 +1748,7 @@ xa_air_sroa_expand(Op, Specs, Tbl, Acc) ->
     end.
 
 %% Facts with `len-of` references renamed through `subst` and dropped when they name a dead alias or a non-variable.
+% local
 xa_air_sroa_facts(Facts, Subst, Dead, Acc) ->
     case (Facts =:= nil orelse Facts =:= []) of
         true -> lists:reverse(Acc);
@@ -1703,6 +1771,7 @@ xa_air_sroa_facts(Facts, Subst, Dead, Acc) ->
     end.
 
 %% Materializes a non-variable field operand read into `dst` of type `ty` (`h.const` or `l.add k 0`).
+% local
 xa_air_sroa_remat(Dst, Ty, Op, Src) ->
     case (Ty =:= "i64") of
         true -> xa_air_mk_inst([[Dst, "i64"]], "l.add", [Op, ['imm-i', 0]], nil, Src, nil);
@@ -1710,6 +1779,7 @@ xa_air_sroa_remat(Dst, Ty, Op, Src) ->
     end.
 
 %% Rewrites one block's instructions under the plan. Returns the new instruction list (reversed in `acc`).
+% local
 xa_air_sroa_rw_insts(Insts, I, N, B, Tbl, Acc) ->
     case (I >= N) of
         true -> lists:reverse(Acc);
@@ -1757,6 +1827,7 @@ xa_air_sroa_rw_insts(Insts, I, N, B, Tbl, Acc) ->
 
 %% Block parameters without the dropped indices, split ones replaced by their field parameters, the `len-of` facts of
 %% the rest renamed like instruction facts.
+% local
 xa_air_sroa_rw_params(Ps, J, Dj, Sp, Tbl, Acc) ->
     case (Ps =:= nil orelse Ps =:= []) of
         true -> lists:reverse(Acc);
@@ -1833,6 +1904,7 @@ xa_air_sroa_blkidx(Blocks, B, Nb, Idx) ->
 
 %% One SROA round over a function, retried on a loop-versioned copy when nothing changes (extending the guard tails of
 %% this pass invocation only when `tails-ok`). Returns `fn` itself when no root survives.
+% local
 xa_air_sroa_round(Fn, TailsOk) ->
     R = xa_air_sroa_round_core(Fn),
     case (R =:= Fn) of
@@ -1842,6 +1914,7 @@ xa_air_sroa_round(Fn, TailsOk) ->
 
 %% One SROA round without loop versioning: discovery, aliasing, loop-carried phi groups, the escape fixed point and
 %% the rewrite. Returns `fn` itself when no root survives.
+% local
 xa_air_sroa_round_core(Fn) ->
     Blocks = xa_air_fn_blocks(Fn),
     Nb = al_len(Blocks),
@@ -1898,6 +1971,7 @@ xa_air_sroa_round_core(Fn) ->
     end.
 
 %% Rewrites `fn` under the solved active set `sv`: deletions, field substitutions, dropped and split parameters.
+% local
 xa_air_sroa_apply(Fn, Blocks, Nb, Ctx, Af, Gx, Sv) ->
     Good = al_nth(0, Sv),
     T0 = xa_air_sroa_plan(al_nth(5, Ctx), Ctx, Good, al_nth(3, Sv), [#{}, #{}, #{}, #{}]),
@@ -1916,6 +1990,7 @@ xa_air_sroa_apply(Fn, Blocks, Nb, Ctx, Af, Gx, Sv) ->
     ).
 
 %% Split table of the surviving group parameters `(p bname j specs)`: block name -> list of `(j . specs)`.
+% local
 xa_air_sroa_plan_split(Ps, Good, Spl) ->
     case (Ps =:= nil orelse Ps =:= []) of
         true -> Spl;
@@ -1932,6 +2007,7 @@ xa_air_sroa_plan_split(Ps, Good, Spl) ->
     end.
 
 %% Field parameters `(name type)` of one split parameter's specs `((slot type name) ...)`, pushed onto `acc`.
+% local
 xa_air_sroa_spec_params(Specs, Acc) ->
     case (Specs =:= nil orelse Specs =:= []) of
         true -> Acc;
@@ -1943,6 +2019,7 @@ xa_air_sroa_spec_params(Specs, Acc) ->
     end.
 
 %% Records the `h.const` symbol or fixnum operand of each destination of one block's instructions into `cvm`.
+% local
 xa_air_sroa_cv_insts(Insts, I, N, Cvm) ->
     case (I >= N) of
         true -> Cvm;
@@ -1984,6 +2061,7 @@ xa_air_sroa_cv_scan(Blocks, B, Nb, Cvm) ->
     end.
 
 %% Constant immediate a field operand stands for (a symbol or fixnum immediate, or an `h.const` of one), or nil.
+% local
 xa_air_sroa_op_const(Op, Cvm) ->
     Tag = case (is_list(Op) andalso Op =/= []) of
         true -> al_car(Op);
@@ -2036,6 +2114,7 @@ xa_air_sroa_defnames(Blocks, B, Nb, S) ->
     end.
 
 %% Adds the terminator edges of `ops` leaving block `b` to `inc` as `(str target) -> list of (b . args)`.
+% local
 xa_air_sroa_inc_edges(Ops, B, Inc) ->
     case (Ops =:= nil orelse Ops =:= []) of
         true -> Inc;
@@ -2073,6 +2152,7 @@ xa_air_sroa_inc_src(Blocks, B, Nb, Inc) ->
     end.
 
 %% True when every incoming edge `(src . args)` of `es` carries exactly `n` arguments.
+% local
 xa_air_sroa_src_lens_p(Es, N) ->
     case (Es =:= nil orelse Es =:= []) of
         true -> true;
@@ -2083,6 +2163,7 @@ xa_air_sroa_src_lens_p(Es, N) ->
     end.
 
 %% Adds the unaliased `val` parameters of one block to the candidates `cand` (name -> (block . index)).
+% local
 xa_air_sroa_gc_params(Ps, J, Bname, Alias, Cand) ->
     case (Ps =:= nil orelse Ps =:= []) of
         true -> Cand;
@@ -2101,6 +2182,7 @@ xa_air_sroa_gc_params(Ps, J, Bname, Alias, Cand) ->
     end.
 
 %% Candidate phi parameters: unaliased `val` parameters of blocks eligible for aliasing with uniform incoming edges.
+% local
 xa_air_sroa_gc_blocks(Blocks, B, Nb, Inc, Badt, Alias, Cand) ->
     case (B >= Nb) of
         true -> Cand;
@@ -2128,6 +2210,7 @@ xa_air_sroa_gc_blocks(Blocks, B, Nb, Inc, Badt, Alias, Cand) ->
 
 %% Class of an incoming argument of a candidate: 'param (a candidate), 'root (an alias of a discovered root), 'ext (a
 %% variable passed by a source block of the set `ext-ok`, or by any block when it is `t`), or nil.
+% local
 xa_air_sroa_arg_class(Op, Src, Alias, Roots, Cand, ExtOk) ->
     Nm = xa_ffi_cstr_op_var(Op),
     case (Nm =:= nil orelse Nm =:= []) of
@@ -2146,6 +2229,7 @@ xa_air_sroa_arg_class(Op, Src, Alias, Roots, Cand, ExtOk) ->
     end.
 
 %% True when argument `j` of every incoming edge of `es` classifies.
+% local
 xa_air_sroa_gc_args_ok(Es, J, Alias, Roots, Cand, ExtOk) ->
     case (Es =:= nil orelse Es =:= []) of
         true -> true;
@@ -2156,6 +2240,7 @@ xa_air_sroa_gc_args_ok(Es, J, Alias, Roots, Cand, ExtOk) ->
     end.
 
 %% One greatest-fixed-point sweep dropping candidates with an unclassifiable incoming argument. Returns (cand . changed).
+% local
 xa_air_sroa_gc_sweep(Names, Inc, Alias, Roots, Cand, ExtOk, Chg) ->
     case (Names =:= nil orelse Names =:= []) of
         true -> al_cons(Cand, Chg);
@@ -2178,6 +2263,7 @@ xa_air_sroa_gc_sweep(Names, Inc, Alias, Roots, Cand, ExtOk, Chg) ->
     end.
 
 %% Coinductive candidate set: sweeps until stable, or no candidate when `fuel` runs out first.
+% local
 % -spec xa_air_sroa_gc_fix(any(), any(), any(), any(), any(), any(), integer()) -> any().
 xa_air_sroa_gc_fix(Names, Inc, Alias, Roots, Cand, ExtOk, Fuel) ->
     R = xa_air_sroa_gc_sweep(Names, Inc, Alias, Roots, Cand, ExtOk, nil),
@@ -2190,6 +2276,7 @@ xa_air_sroa_gc_fix(Names, Inc, Alias, Roots, Cand, ExtOk, Fuel) ->
     end.
 
 %% Appends `(p . q)` for every incoming argument `j` of `es` that names a candidate `q`.
+% local
 xa_air_sroa_gc_pairs_es(Es, J, P, Cand, Acc) ->
     case (Es =:= nil orelse Es =:= []) of
         true -> Acc;
@@ -2208,6 +2295,7 @@ xa_air_sroa_gc_pairs_es(Es, J, P, Cand, Acc) ->
     end.
 
 %% Parameter flow pairs `(p . q)`: candidate `q` passed into candidate `p`.
+% local
 xa_air_sroa_gc_pairs(Names, Inc, Cand, Acc) ->
     case (Names =:= nil orelse Names =:= []) of
         true -> Acc;
@@ -2233,6 +2321,7 @@ xa_air_sroa_lab_init(Names, K, Lab) ->
     end.
 
 %% One label sweep: both ends of each pair take the smaller label. Returns (lab . changed).
+% local
 xa_air_sroa_lab_sweep(Pairs, Lab, Chg) ->
     case (Pairs =:= nil orelse Pairs =:= []) of
         true -> al_cons(Lab, Chg);
@@ -2251,6 +2340,7 @@ xa_air_sroa_lab_sweep(Pairs, Lab, Chg) ->
     end.
 
 %% Connected-component labels of the flow pairs (bounded sweeps; an unconverged split only forms smaller groups).
+% local
 % -spec xa_air_sroa_lab_fix(any(), any(), integer()) -> any().
 xa_air_sroa_lab_fix(Pairs, Lab, Fuel) ->
     R = xa_air_sroa_lab_sweep(Pairs, Lab, nil),
@@ -2260,6 +2350,7 @@ xa_air_sroa_lab_fix(Pairs, Lab, Fuel) ->
     end.
 
 %% Surviving candidates grouped by label: label -> list of names.
+% local
 xa_air_sroa_lab_groups(Names, Lab, Cand, Acc) ->
     case (Names =:= nil orelse Names =:= []) of
         true -> Acc;
@@ -2276,6 +2367,7 @@ xa_air_sroa_lab_groups(Names, Lab, Cand, Acc) ->
     end.
 
 %% Feeding roots of argument `j` of the edges `es` (a set) and whether an entry value feeds it. Returns (fs . ext).
+% local
 xa_air_sroa_gf_es(Es, J, Alias, Roots, Cand, Fs, Ext) ->
     case (Es =:= nil orelse Es =:= []) of
         true -> al_cons(Fs, Ext);
@@ -2297,6 +2389,7 @@ xa_air_sroa_gf_es(Es, J, Alias, Roots, Cand, Fs, Ext) ->
     end.
 
 %% Feeding roots and entry-value flag of the parameters `ps` of one group. Returns (fs . ext).
+% local
 xa_air_sroa_gf(Ps, Inc, Alias, Roots, Cand, Acc) ->
     case (Ps =:= nil orelse Ps =:= []) of
         true -> Acc;
@@ -2321,6 +2414,7 @@ xa_air_sroa_gf(Ps, Inc, Alias, Roots, Cand, Acc) ->
     end.
 
 %% True when every slot of `keys` has the same type in slot maps `a` and `b`.
+% local
 xa_air_sroa_slots_match(Keys, A, B) ->
     case (Keys =:= nil orelse Keys =:= []) of
         true -> true;
@@ -2332,6 +2426,7 @@ xa_air_sroa_slots_match(Keys, A, B) ->
     end.
 
 %% True when every feeding root of `fs` has the kind, pointer tag, header and slot layout of `r0`.
+% local
 xa_air_sroa_shapes_ok(Fs, Roots, R0) ->
     case (Fs =:= nil orelse Fs =:= []) of
         true -> true;
@@ -2365,6 +2460,7 @@ xa_air_sroa_shapes_ok(Fs, Roots, R0) ->
     end.
 
 %% Constant of slot `k` agreed on by every feeding root of `fs`, or nil.
+% local
 xa_air_sroa_slot_const(Fs, Roots, K, Cvm, C) ->
     case (Fs =:= nil orelse Fs =:= []) of
         true -> C;
@@ -2381,6 +2477,7 @@ xa_air_sroa_slot_const(Fs, Roots, K, Cvm, C) ->
 
 %% Splits the slots of the group shape into `(consts . fields)`: consts maps a slot to `(type . immediate)`, fields lists
 %% the varying `(slot . type)` in slot order.
+% local
 xa_air_sroa_slot_split(Keys, R0, Fs, Roots, Cvm, Consts, Fields) ->
     case (Keys =:= nil orelse Keys =:= []) of
         true -> al_cons(Consts, lists:reverse(Fields));
@@ -2395,12 +2492,14 @@ xa_air_sroa_slot_split(Keys, R0, Fs, Roots, Cvm, Consts, Fields) ->
     end.
 
 %% True when block `bname` lies on a CFG cycle (it is reachable from one of its successors).
+% local
 xa_air_sroa_on_cycle_p(Bname, Blocks, Blkidx) ->
     Bi = maps:get(Bname, Blkidx, nil),
     ((not (Bi =:= nil orelse Bi =:= [])) andalso
         maps:is_key(Bname, xa_air_sroa_reach(xa_air_sroa_succ_names(al_at(Blocks, Bi), #{}), Blocks, Blkidx, #{}, #{}))).
 
 %% True when some parameter of `ps` belongs to a block on a CFG cycle (the group is loop-carried).
+% local
 xa_air_sroa_loop_grp_p(Ps, Cand, Blocks, Blkidx) ->
     case (Ps =:= nil orelse Ps =:= []) of
         true -> nil;
@@ -2413,6 +2512,7 @@ xa_air_sroa_loop_grp_p(Ps, Cand, Blocks, Blkidx) ->
 %% One phi group `(ps fs fields consts r0 ext)` from a component `ps`, or nil without a uniformly shaped feeding root,
 %% or with an entry value feeding it unless `ext-ok` and the group is loop-carried (only a loop can version on its
 %% shape). A group every edge feeds with fresh roots may be acyclic: an `if` or `match` whose arms each build the record.
+% local
 xa_air_sroa_mk_group(Ps, Bx, Inc, Alias, Roots, Cand, Cvm, ExtOk) ->
     Fe = xa_air_sroa_gf(Ps, Inc, Alias, Roots, Cand, [#{}]),
     Fs = maps:keys(al_car(Fe)),
@@ -2438,6 +2538,7 @@ xa_air_sroa_mk_group(Ps, Bx, Inc, Alias, Roots, Cand, Cvm, ExtOk) ->
     end.
 
 %% Builds the groups of every component label of `labs`.
+% local
 xa_air_sroa_mk_groups(Labs, Gm, Bx, Inc, Alias, Roots, Cand, Cvm, ExtOk, Acc) ->
     case (Labs =:= nil orelse Labs =:= []) of
         true -> Acc;
@@ -2462,6 +2563,7 @@ xa_air_sroa_mk_groups(Labs, Gm, Bx, Inc, Alias, Roots, Cand, Cvm, ExtOk, Acc) ->
 
 %% Phi groups of a function: candidate parameters every incoming edge feeds with a root alias or another candidate
 %% (greatest fixed point), split into connected components. Returns `(cand . groups)`.
+% local
 xa_air_sroa_groups(Blocks, Nb, Inc, Badt, Alias, Roots, Cvm, ExtOk) ->
     Cand0 = xa_air_sroa_gc_blocks(Blocks, 0, Nb, Inc, Badt, Alias, #{}),
     Names = maps:keys(Cand0),
@@ -2488,6 +2590,7 @@ xa_air_sroa_groups(Blocks, Nb, Inc, Badt, Alias, Roots, Cvm, ExtOk) ->
     end.
 
 %% Field specs `((slot type name) ...)` of group parameter `p` with fresh names. Returns (specs . taken).
+% local
 % -spec xa_air_sroa_fnames(any(), any(), any(), any(), integer(), any()) -> any().
 xa_air_sroa_fnames(Fields, P, Vt, Taken, K, Acc) ->
     case (Fields =:= nil orelse Fields =:= []) of
@@ -2505,6 +2608,7 @@ xa_air_sroa_fnames(Fields, P, Vt, Taken, K, Acc) ->
     end.
 
 %% Slot map of a group parameter's root record: the constants plus one field variable per spec.
+% local
 xa_air_sroa_spec_slots(Specs, Slots) ->
     case (Specs =:= nil orelse Specs =:= []) of
         true -> Slots;
@@ -2516,6 +2620,7 @@ xa_air_sroa_spec_slots(Specs, Slots) ->
     end.
 
 %% Root record of a group parameter: the group shape read through its field variables (no defining instruction).
+% local
 xa_air_sroa_pseudo_root(R0, Consts, Specs) ->
     case (xa_air_sroa_r_kind(R0) =:= "pair") of
         true ->
@@ -2543,6 +2648,7 @@ xa_air_sroa_pseudo_root(R0, Consts, Specs) ->
     end.
 
 %% Adds the parameters of group `g` (number `gid`) to the extension `(roots names gmap gfeed gmem psplit taken)`.
+% local
 xa_air_sroa_gx_params(Ps, G, Gid, Cand, Vt, Gx) ->
     case (Ps =:= nil orelse Ps =:= []) of
         true -> Gx;
@@ -2581,6 +2687,7 @@ xa_air_sroa_gx_feed(Fs, Gid, Gfeed) ->
     end.
 
 %% Adds every group of `gs` to the extension.
+% local
 % -spec xa_air_sroa_gx_loop(any(), integer(), any(), any(), any()) -> any().
 xa_air_sroa_gx_loop(Gs, Gid, Cand, Vt, Gx) ->
     case (Gs =:= nil orelse Gs =:= []) of
@@ -2607,6 +2714,7 @@ xa_air_sroa_gx_loop(Gs, Gid, Cand, Vt, Gx) ->
 
 %% Phi-group extension of the discovered roots: `(roots names gmap gfeed gmem psplit taken)`, where group parameters
 %% become roots of their own read through fresh field variables.
+% local
 xa_air_sroa_gx(Blocks, Nb, Cfg, Alias, Disc) ->
     Gr = xa_air_sroa_groups(
         Blocks,
@@ -2625,6 +2733,7 @@ xa_air_sroa_gx(Blocks, Nb, Cfg, Alias, Disc) ->
     end.
 
 %% Gives a function whose entry block is a loop header a fresh parameter-passing entry block (`fn` when it is not).
+% local
 xa_air_sroa_entry_split(Fn) ->
     Blocks = xa_air_fn_blocks(Fn),
     Nb = al_len(Blocks),
@@ -2646,6 +2755,7 @@ xa_air_sroa_entry_split(Fn) ->
     end.
 
 %% Versioned group parameters of the groups `gs` fed by an entry value: block name -> (index -> group).
+% local
 xa_air_sroa_vp_map(Gs, Cand, Vp) ->
     case (Gs =:= nil orelse Gs =:= []) of
         true -> Vp;
@@ -2661,6 +2771,7 @@ xa_air_sroa_vp_map(Gs, Cand, Vp) ->
     end.
 
 %% Adds each parameter of group `g` to the versioning map.
+% local
 xa_air_sroa_vp_params(Ps, G, Cand, Vp) ->
     case (Ps =:= nil orelse Ps =:= []) of
         true -> Vp;
@@ -2681,6 +2792,7 @@ xa_air_sroa_vp_params(Ps, G, Cand, Vp) ->
 %% Versioning plan `(vp alias roots tails)` of a function, or nil when no group needs a guard or the function has
 %% handlers or instruction-level block targets. Unknown values may enter from the entry block or from the
 %% tail of an earlier version guard (`tails`: block index -> failure edge).
+% local
 xa_air_sroa_vplan(Fn, TailsOk) ->
     Blocks = xa_air_fn_blocks(Fn),
     Nb = al_len(Blocks),
@@ -2721,6 +2833,7 @@ xa_air_sroa_vplan(Fn, TailsOk) ->
     end.
 
 %% True when every instruction of `insts` is a side-effect-free guard or copy operation of a version guard chain.
+% local
 % -spec xa_air_sroa_vg_pure_p(any(), integer(), integer()) -> any().
 xa_air_sroa_vg_pure_p(Insts, I, N) ->
     case (I >= N) of
@@ -2749,6 +2862,7 @@ xa_air_sroa_vg_pure_p(Insts, I, N) ->
 
 %% Failure edge of a version guard tail: block `b` named `sroa_vg*` ending in a jump, with one predecessor ending in a
 %% guard `br` to it, both holding only guard and copy instructions. Returns the failure edge or nil.
+% local
 xa_air_sroa_vg_tail(Blocks, B, Inc) ->
     Blk = al_at(Blocks, B),
     Bn = xa_air_blk_name(Blk),
@@ -2781,6 +2895,7 @@ xa_air_sroa_vg_tail(Blocks, B, Inc) ->
     end.
 
 %% Version guard tails of blocks `b`..: block index -> failure edge.
+% local
 xa_air_sroa_vg_tails(Blocks, B, Nb, Inc, Acc) ->
     case (B >= Nb) of
         true -> Acc;
@@ -2800,6 +2915,7 @@ xa_air_sroa_vg_tails(Blocks, B, Nb, Inc, Acc) ->
 
 %% Second chance for a function the plain round left unchanged: versions its loops whose phi groups an unknown entry
 %% value also feeds, kept only when SROA then replaces every guard-built copy.
+% local
 xa_air_sroa_version_try(Fn, TailsOk) ->
     D = xa_air_sroa_discover(xa_air_fn_blocks(Fn), al_len(xa_air_fn_blocks(Fn))),
     case al_null(al_nth(1, D)) of
@@ -2834,6 +2950,7 @@ xa_air_sroa_version_try(Fn, TailsOk) ->
     end.
 
 %% Names an instruction list defines, pushed onto `acc`.
+% local
 xa_air_sroa_insts_defs(Insts, I, N, Acc) ->
     case (I >= N) of
         true -> Acc;
@@ -2847,6 +2964,7 @@ xa_air_sroa_insts_defs(Insts, I, N, Acc) ->
     end.
 
 %% Renaming map entries `name -> (var fresh)` for the names `ns`. Returns (vm . taken).
+% local
 xa_air_sroa_cl_names(Ns, Vt, Vm, Taken) ->
     case (Ns =:= nil orelse Ns =:= []) of
         true -> al_cons(Vm, Taken);
@@ -2856,6 +2974,7 @@ xa_air_sroa_cl_names(Ns, Vt, Vm, Taken) ->
     end.
 
 %% Clone maps of blocks `b`.. (block and SSA names to fresh `_ov` names). Returns (vm bm bi taken).
+% local
 xa_air_sroa_cl_maps(Blocks, B, Nb, Vt, Bi, Vm, Bm, Taken) ->
     case (B >= Nb) of
         true -> [Vm, Bm, Bi, Taken];
@@ -2882,6 +3001,7 @@ xa_air_sroa_cl_maps(Blocks, B, Nb, Vt, Bi, Vm, Bm, Taken) ->
     end.
 
 %% Variable operands renamed through `vm`.
+% local
 xa_air_sroa_cl_vars(Ops, Vm, Acc) ->
     case (Ops =:= nil orelse Ops =:= []) of
         true -> lists:reverse(Acc);
@@ -2901,6 +3021,7 @@ xa_air_sroa_cl_vars(Ops, Vm, Acc) ->
     end.
 
 %% Block reference retargeted through `bm` with renamed arguments.
+% local
 xa_air_sroa_cl_ref(Op, Vm, Bm) ->
     N = maps:get(al_nth(1, Op), Bm, nil),
     [
@@ -2913,6 +3034,7 @@ xa_air_sroa_cl_ref(Op, Vm, Bm) ->
     ].
 
 %% Operands renamed through the clone maps (block references and switch arms included).
+% local
 xa_air_sroa_cl_ops(Ops, Vm, Bm, Acc) ->
     case (Ops =:= nil orelse Ops =:= []) of
         true -> lists:reverse(Acc);
@@ -2940,6 +3062,7 @@ xa_air_sroa_cl_ops(Ops, Vm, Bm, Acc) ->
     end.
 
 %% Renamed destinations or parameters: the name from `vm`, the type and the facts (`len-of` renamed) kept.
+% local
 xa_air_sroa_cl_dsts(Ds, Vm, Acc) ->
     case (Ds =:= nil orelse Ds =:= []) of
         true -> lists:reverse(Acc);
@@ -2954,6 +3077,7 @@ xa_air_sroa_cl_dsts(Ds, Vm, Acc) ->
     end.
 
 %% Renamed copy of an instruction vector.
+% local
 xa_air_sroa_cl_insts(Insts, I, N, Vm, Bm, Acc) ->
     case (I >= N) of
         true -> xa_air_list_to_vec(lists:reverse(Acc));
@@ -2977,6 +3101,7 @@ xa_air_sroa_cl_insts(Insts, I, N, Vm, Bm, Acc) ->
     end.
 
 %% Renamed copies of blocks `b`.. (the original loop version a failed entry guard runs).
+% local
 xa_air_sroa_cl_blocks(Blocks, B, Nb, Vm, Bm, Acc) ->
     case (B >= Nb) of
         true -> lists:reverse(Acc);
@@ -3007,6 +3132,7 @@ xa_air_sroa_cl_blocks(Blocks, B, Nb, Vm, Bm, Acc) ->
     end.
 
 %% Guard builder state `(vt taken bi cnt blocks records cur-name cur-insts)`: fresh SSA name `<base><n>`.
+% local
 xa_air_sroa_vg_fresh(Base, St) ->
     Nm = xa_air_opt_licm_fresh(Base, "", al_nth(3, St), al_nth(0, St), al_nth(1, St)),
     [Nm | [
@@ -3021,6 +3147,7 @@ xa_air_sroa_vg_fresh(Base, St) ->
 ]].
 
 %% Fresh guard block name; returns (name . st).
+% local
 xa_air_sroa_vg_fresh_blk(St) ->
     Nm = xa_air_opt_licm_fresh_blk("sroa_vg", al_nth(3, St), al_nth(2, St)),
     [Nm | [
@@ -3035,6 +3162,7 @@ xa_air_sroa_vg_fresh_blk(St) ->
 ]].
 
 %% Appends an instruction to the current guard block.
+% local
 xa_air_sroa_vg_emit(Ins, St) ->
     [
         al_nth(0, St),
@@ -3048,11 +3176,13 @@ xa_air_sroa_vg_emit(Ins, St) ->
     ].
 
 %% Emits `(= (<fresh> ty) (op args...))`; returns (var . st).
+% local
 xa_air_sroa_vg_def(Base, Ty, Op, Args, St) ->
     Nr = xa_air_sroa_vg_fresh(Base, St),
     al_cons([var, al_car(Nr)], xa_air_sroa_vg_emit(xa_air_mk_inst([[al_car(Nr), Ty]], Op, Args, nil, nil, nil), al_cdr(Nr))).
 
 %% Ends the current guard block with `term` and opens block `next` (nil for none).
+% local
 xa_air_sroa_vg_close(Term, Next, St) ->
     Blk = xa_air_mk_blk(-1, al_nth(6, St), nil, xa_air_list_to_vec(lists:reverse(al_nth(7, St))), Term, nil),
     [
@@ -3067,6 +3197,7 @@ xa_air_sroa_vg_close(Term, Next, St) ->
     ].
 
 %% Ends the current guard block with `br cnd next fail` and continues in a fresh block `next`.
+% local
 xa_air_sroa_vg_br(Cnd, Fail, St) ->
     Nr = xa_air_sroa_vg_fresh_blk(St),
     xa_air_sroa_vg_close(
@@ -3076,6 +3207,7 @@ xa_air_sroa_vg_br(Cnd, Fail, St) ->
     ).
 
 %% Emits one equality check per constant slot of `keys` on the refined entry value `ur`, failing to `fail`.
+% local
 xa_air_sroa_vg_consts(Keys, Consts, Ur, Fail, St) ->
     case (Keys =:= nil orelse Keys =:= []) of
         true -> St;
@@ -3093,6 +3225,7 @@ xa_air_sroa_vg_consts(Keys, Consts, Ur, Fail, St) ->
     end.
 
 %% Loads the varying fields of the refined entry value `ur`. Returns (slot -> (type . var) . st).
+% local
 xa_air_sroa_vg_loads(Fields, Ur, St, Vals) ->
     case (Fields =:= nil orelse Fields =:= []) of
         true -> al_cons(Vals, St);
@@ -3104,6 +3237,7 @@ xa_air_sroa_vg_loads(Fields, Ur, St, Vals) ->
     end.
 
 %% Operand `(type . op)` of slot `k` for the copy: a loaded field, an `h.const` of a `val` constant or the immediate.
+% local
 xa_air_sroa_vg_slot_op(K, Vals, Consts, St) ->
     V = maps:get(K, Vals, nil),
     C = maps:get(K, Consts, nil),
@@ -3117,6 +3251,7 @@ xa_air_sroa_vg_slot_op(K, Vals, Consts, St) ->
     end.
 
 %% Emits the initializing stores of a raw copy `p` for the slots `keys`.
+% local
 xa_air_sroa_vg_stores(Keys, P, Vals, Consts, St) ->
     case (Keys =:= nil orelse Keys =:= []) of
         true -> St;
@@ -3142,6 +3277,7 @@ xa_air_sroa_vg_stores(Keys, P, Vals, Consts, St) ->
     end.
 
 %% Emits the elements `k`.. of a boxed vector copy and the `h.vec.new`. Returns (var . st).
+% local
 xa_air_sroa_vg_vec(N, K, Vals, Consts, St, Acc) ->
     case (K >= N) of
         true -> xa_air_sroa_vg_def("sroa_vr", "val", "h.vec.new", lists:reverse(Acc), St);
@@ -3151,6 +3287,7 @@ xa_air_sroa_vg_vec(N, K, Vals, Consts, St, Acc) ->
     end.
 
 %% Emits a fresh record of group `g`'s shape holding the fields of the refined entry value `ur`. Returns (var . st).
+% local
 xa_air_sroa_vg_build(Ur, G, St) ->
     R0 = al_nth(4, G),
     Ld = xa_air_sroa_vg_loads(al_nth(2, G), Ur, St, #{}),
@@ -3177,6 +3314,7 @@ xa_air_sroa_vg_build(Ur, G, St) ->
 
 %% Emits the guard and copy of entry value `u` for group `g`: kind and exact header tests, constant slot checks, field
 %% loads and a fresh record of the group shape, any failed test jumping to `fail`. Returns (var . st).
+% local
 xa_air_sroa_vg_ext(U, G, Fail, St) ->
     R0 = al_nth(4, G),
     K = xa_air_sroa_r_kind(R0),
@@ -3219,6 +3357,7 @@ xa_air_sroa_vg_ext(U, G, Fail, St) ->
     end.
 
 %% Entry-value positions `(j . group)` of one entry edge: versioned parameters fed a variable that aliases no root.
+% local
 % -spec xa_air_sroa_ve_exts(any(), integer(), any(), any(), any()) -> any().
 xa_air_sroa_ve_exts(Args, J, Gm, Vx, Acc) ->
     case (Args =:= nil orelse Args =:= []) of
@@ -3246,6 +3385,7 @@ xa_air_sroa_ve_exts(Args, J, Gm, Vx, Acc) ->
     end.
 
 %% Guards and copies every entry value of `ex`. Returns (index -> copy var . st), recording the copies in `st`.
+% local
 xa_air_sroa_vg_exts(Ex, Args, Fail, St, Subs) ->
     case (Ex =:= nil orelse Ex =:= []) of
         true -> al_cons(Subs, St);
@@ -3292,6 +3432,7 @@ xa_air_sroa_ve_subargs(Args, J, Subs, Acc) ->
 %% Routes one edge through a guard chain when it feeds an unknown value to a versioned parameter: success copies the
 %% value and continues into the loop, failure takes `bm` (a fixed edge, or the clone of the target under the map `bm`).
 %% Returns (edge . st).
+% local
 xa_air_sroa_ve_edge(Ref, Vx, Bm, St) ->
     Ex = xa_air_sroa_ve_exts(al_nth(2, Ref), 0, maps:get(al_nth(1, Ref), al_nth(0, Vx), nil), Vx, nil),
     case (Ex =:= nil orelse Ex =:= []) of
@@ -3329,6 +3470,7 @@ xa_air_sroa_ve_edge(Ref, Vx, Bm, St) ->
     end.
 
 %% Rewrites the entry terminator operands edge by edge. Returns (ops . st).
+% local
 xa_air_sroa_ve_ops(Ops, Vx, Bm, St, Acc) ->
     case (Ops =:= nil orelse Ops =:= []) of
         true -> al_cons(lists:reverse(Acc), St);
@@ -3356,6 +3498,7 @@ xa_air_sroa_ve_ops(Ops, Vx, Bm, St, Acc) ->
     end.
 
 %% True when some edge of `ops` feeds an unknown value to a versioned parameter.
+% local
 xa_air_sroa_ve_any_p(Ops, Vx) ->
     case (Ops =:= nil orelse Ops =:= []) of
         true -> nil;
@@ -3378,6 +3521,7 @@ xa_air_sroa_ve_any_p(Ops, Vx) ->
 %% Extends the guard tails of an already versioned function: each tail edge feeding unknown values (fields an earlier
 %% copy loaded) to versioned parameters gets its own guard chain failing to the tail's failure edge. Returns
 %% (fn . copy-names).
+% local
 xa_air_sroa_chain_extend(Fn, Vx) ->
     Blocks = xa_air_fn_blocks(Fn),
     Nb = al_len(Blocks),
@@ -3398,6 +3542,7 @@ xa_air_sroa_chain_extend(Fn, Vx) ->
 ), al_nth(5, al_cdr(R))).
 
 %% Blocks with every guard tail terminator routed through new guard chains. Returns (blocks . st).
+% local
 xa_air_sroa_ce_blocks(Blocks, B, Nb, Vx, St, Acc) ->
     case (B >= Nb) of
         true -> al_cons(lists:reverse(Acc), St);
@@ -3435,6 +3580,7 @@ xa_air_sroa_ce_blocks(Blocks, B, Nb, Vx, St, Acc) ->
 
 %% Loop-versioned copy of `fn` under plan `vx`: the entry block, its guard chains, the blocks to optimize and a renamed
 %% original copy behind every failed guard. Returns (fn . copy-names).
+% local
 xa_air_sroa_version(Fn, Vx) ->
     Blocks = xa_air_fn_blocks(Fn),
     Nb = al_len(Blocks),
@@ -3489,6 +3635,7 @@ xa_air_sroa_clo_attrs_ok(Attrs) ->
     end.
 
 %% True when every parameter spec of `ps` has type `val`.
+% local
 xa_air_sroa_all_val_p(Ps) ->
     case (Ps =:= nil orelse Ps =:= []) of
         true -> true;
@@ -3520,6 +3667,7 @@ xa_air_sroa_lam_ok_p(Fn) ->
     end.
 
 %% Collects `l.clo.self` results of one block's instructions into the set `s`.
+% local
 xa_air_sroa_self_insts(Insts, I, N, S) ->
     case (I >= N) of
         true -> S;
@@ -3538,6 +3686,7 @@ xa_air_sroa_self_insts(Insts, I, N, S) ->
 
 %% Environment rewrite of one block of a lambda: capture loads become cap parameters (`subst`), `l.clo.self` and those
 %% loads are deleted (`dels`). Returns `(subst dels)` or nil when the closure itself is used any other way.
+% local
 xa_air_sroa_env_insts(Insts, I, N, B, Selfs, Ncaps, Cps, St) ->
     case (I >= N) of
         true -> St;
@@ -3600,6 +3749,7 @@ xa_air_sroa_env_insts(Insts, I, N, B, Selfs, Ncaps, Cps, St) ->
     end.
 
 %% Environment rewrite over every block of a lambda (terminators may not use the closure). Returns `(subst dels)` or nil.
+% local
 xa_air_sroa_env_blocks(Blocks, B, Nb, Selfs, Ncaps, Cps, St) ->
     case ((St =:= nil orelse St =:= []) orelse (B >= Nb)) of
         true -> St;
@@ -3619,6 +3769,7 @@ xa_air_sroa_env_blocks(Blocks, B, Nb, Selfs, Ncaps, Cps, St) ->
     end.
 
 %% Instructions of one block without the keys of `dels`.
+% local
 xa_air_sroa_keep_insts(Insts, I, N, B, Dels, Acc) ->
     case (I >= N) of
         true -> xa_air_list_to_vec(lists:reverse(Acc));
@@ -3637,6 +3788,7 @@ xa_air_sroa_keep_insts(Insts, I, N, B, Dels, Acc) ->
     end.
 
 %% Blocks without the deleted instructions; the entry block gets `pre` prepended to its parameters.
+% local
 xa_air_sroa_env_rebuild(Blocks, B, Nb, Dels, Pre, Acc) ->
     case (B >= Nb) of
         true -> xa_air_list_to_vec(lists:reverse(Acc));
@@ -3680,6 +3832,7 @@ xa_air_sroa_cap_params(N, K, Vt, Taken, Acc) ->
     end.
 
 %% Builds the function `name` taking `pre` (fresh parameter specs) before the parameters of `fn`, over `blocks`.
+% local
 xa_air_sroa_mk_like(Fn, Name, Pre, Blocks) ->
     xa_air_opt_rebuild_fn(
         xa_air_mk_fn(
@@ -3729,10 +3882,12 @@ xa_air_sroa_self_scan(Blocks, B, Nb, S) ->
     end.
 
 %% Data kinds under which an unpacked lambda or specialized higher-order function is checked as an inline candidate.
+% local
 xa_air_sroa_clo_kinds(Dk) ->
     al_put(al_put(Dk, 'rt-ok', true), 'trap-ok', true).
 
 %% Fresh module-unique name `<base>__sroa_env<k>`.
+% local
 % -spec xa_air_sroa_clo_name(any(), any(), any(), integer()) -> any().
 xa_air_sroa_clo_name(Base, Fm, Pend, K) ->
     Nm = (Base ++ ("__sroa_env" ++ al_str(K))),
@@ -3742,6 +3897,7 @@ xa_air_sroa_clo_name(Base, Fm, Pend, K) ->
     end.
 
 %% Local closure roots of one block: `name -> (target nparams caps)` for each `h.clo.new` of a known lambda.
+% local
 xa_air_sroa_clo_insts(Insts, I, N, Fm, Roots) ->
     case (I >= N) of
         true -> Roots;
@@ -3779,6 +3935,7 @@ xa_air_sroa_clo_insts(Insts, I, N, Fm, Roots) ->
     end.
 
 %% Local closure roots of a function.
+% local
 xa_air_sroa_clo_roots(Blocks, B, Nb, Fm, Roots) ->
     case (B >= Nb) of
         true -> Roots;
@@ -3794,6 +3951,7 @@ xa_air_sroa_clo_roots(Blocks, B, Nb, Fm, Roots) ->
     end.
 
 %% Aliases each parameter of the components `labs` fed by exactly one closure root. Returns (alias . pmap).
+% local
 xa_air_sroa_clo_alias_grps(Labs, Gm, Inc, Alias, Roots, Cand, Pmap) ->
     case (Labs =:= nil orelse Labs =:= []) of
         true -> al_cons(Alias, Pmap);
@@ -3827,6 +3985,7 @@ xa_air_sroa_clo_alias_ps(Ps, Rn, Alias) ->
 
 %% Aliases of the closure roots through block parameters every edge feeds with one closure (greatest fixed point, so a
 %% closure carried unchanged around a loop stays known). Returns (alias . pmap).
+% local
 xa_air_sroa_clo_alias(Blocks, Nb, Badt, Roots) ->
     Alias = xa_air_sroa_seed_alias(maps:keys(Roots), #{}),
     Inc = xa_air_sroa_inc_src(Blocks, 0, Nb, #{}),
@@ -3849,6 +4008,7 @@ xa_air_sroa_clo_alias(Blocks, Nb, Badt, Roots) ->
 
 %% Site of a closure use at operand `pos` of instruction `ins`, or nil when it escapes: 'fc (`rt_b_funcall`), 'clo
 %% (`call.clo`) with the target's arity, or `(hof . name)` (the closure passed to a known function).
+% local
 xa_air_sroa_clo_site(Ins, Pos, Info, Fm, Fname) ->
     Op = al_str(xa_air_inst_op(Ins)),
     Args = xa_air_inst_args(Ins),
@@ -3881,6 +4041,7 @@ xa_air_sroa_clo_site(Ins, Pos, Info, Fm, Fname) ->
     end.
 
 %% Classifies the closure uses of one block's instructions. Returns `(bad sites)`, sites mapping a root to `(key . site)`.
+% local
 xa_air_sroa_clo_cls_insts(Insts, I, N, B, Cctx, St) ->
     case (I >= N) of
         true -> St;
@@ -3924,6 +4085,7 @@ xa_air_sroa_clo_cls_insts(Insts, I, N, B, Cctx, St) ->
 
 %% Classifies a terminator: a `tailcall.clo` of a closure with matching arity is a 'tail site (keyed -1-b); other
 %% operands escape unless they are edges into a parameter aliasing the same closure.
+% local
 xa_air_sroa_clo_cls_term(Term, B, Cctx, St) ->
     Args = xa_air_term_args(Term),
     Good = al_nth(0, Cctx),
@@ -3947,6 +4109,7 @@ xa_air_sroa_clo_cls_term(Term, B, Cctx, St) ->
     end.
 
 %% Classifies the closure uses of every block. Returns `(bad sites)`.
+% local
 xa_air_sroa_clo_cls(Blocks, B, Nb, Cctx, St) ->
     case (B >= Nb) of
         true -> St;
@@ -3964,6 +4127,7 @@ xa_air_sroa_clo_cls(Blocks, B, Nb, Cctx, St) ->
     end.
 
 %% Closure analysis of a function: `(roots alias pmap bad sites)` for the closure roots `roots`.
+% local
 xa_air_sroa_clo_analyze(Fn, Roots, Fm) ->
     Blocks = xa_air_fn_blocks(Fn),
     Nb = al_len(Blocks),
@@ -3974,6 +4138,7 @@ xa_air_sroa_clo_analyze(Fn, Roots, Fm) ->
     [Roots, al_car(Ap), al_cdr(Ap), al_nth(0, Cl), al_nth(1, Cl)].
 
 %% First closure root of `rns` free of escapes with at least one site, or nil.
+% local
 xa_air_sroa_clo_pick(Rns, An) ->
     case (Rns =:= nil orelse Rns =:= []) of
         true -> nil;
@@ -3985,6 +4150,7 @@ xa_air_sroa_clo_pick(Rns, An) ->
     end.
 
 %% First higher-order site `(key . (hof . name))` among `sites`, or nil.
+% local
 xa_air_sroa_clo_hof_site(Sites) ->
     case (Sites =:= nil orelse Sites =:= []) of
         true -> nil;
@@ -3995,6 +4161,7 @@ xa_air_sroa_clo_hof_site(Sites) ->
     end.
 
 %% Instruction at key `key` of a block vector.
+% local
 xa_air_sroa_inst_at(Blocks, Key) ->
     al_at(xa_air_blk_insts(al_at(Blocks, al_wrap(al_div(Key, 1048576)))), al_mod(Key, 1048576)).
 
@@ -4017,6 +4184,7 @@ xa_air_sroa_param_vars(Ps, Acc) ->
     end.
 
 %% Direct call of a devirtualized closure site: `(call (sym tgt) caps... rest...)` with the site's results and facts.
+% local
 xa_air_sroa_clo_call(Ins, Tgt, Caps, Rest) ->
     xa_air_mk_inst(
         xa_air_inst_dsts(Ins),
@@ -4028,6 +4196,7 @@ xa_air_sroa_clo_call(Ins, Tgt, Caps, Rest) ->
     ).
 
 %% Instruction replacements of the direct sites `sites` (key -> inst) for target `tgt` and captured operands `caps`.
+% local
 xa_air_sroa_clo_reps(Sites, Blocks, Tgt, Caps, Reps) ->
     case (Sites =:= nil orelse Sites =:= []) of
         true -> Reps;
@@ -4059,6 +4228,7 @@ xa_air_sroa_clo_reps(Sites, Blocks, Tgt, Caps, Reps) ->
 
 %% Terminator replacements of the tail sites (block -> (extra-inst . term)): a direct `tailcall` when `spec`, else a
 %% direct call returning its result. Returns (treps . taken).
+% local
 xa_air_sroa_clo_treps(Sites, Blocks, Tgt, Caps, Spec, Vt, Taken, Treps) ->
     case (Sites =:= nil orelse Sites =:= []) of
         true -> al_cons(Treps, Taken);
@@ -4100,6 +4270,7 @@ xa_air_sroa_clo_treps(Sites, Blocks, Tgt, Caps, Spec, Vt, Taken, Treps) ->
     end.
 
 %% Dropped alias parameters of closure root `rn`: block name -> indices.
+% local
 xa_air_sroa_clo_drop(Ps, Alias, Pmap, Rn, Drop) ->
     case (Ps =:= nil orelse Ps =:= []) of
         true -> Drop;
@@ -4118,6 +4289,7 @@ xa_air_sroa_clo_drop(Ps, Alias, Pmap, Rn, Drop) ->
     end.
 
 %% Instructions of one block under the replacements `reps`, reversed onto `acc`.
+% local
 xa_air_sroa_clo_rw_insts(Insts, I, N, B, Reps, Acc) ->
     case (I >= N) of
         true -> Acc;
@@ -4138,6 +4310,7 @@ xa_air_sroa_clo_rw_insts(Insts, I, N, B, Reps, Acc) ->
 
 %% Rewrites every block for closure devirtualization: replaced instructions and terminators, alias parameters and
 %% their edge arguments dropped.
+% local
 xa_air_sroa_clo_rw(Blocks, B, Nb, Reps, Treps, Drop, Acc) ->
     case (B >= Nb) of
         true -> xa_air_list_to_vec(lists:reverse(Acc));
@@ -4184,6 +4357,7 @@ xa_air_sroa_clo_rw(Blocks, B, Nb, Reps, Treps, Drop, Acc) ->
 
 %% Devirtualized blocks of closure root `rn` under analysis `an`: every site calls `tgt` with `caps` directly (tail sites
 %% as a direct tailcall when `spec`), alias parameters dropped, plus the extra dropped parameters `drop0`.
+% local
 xa_air_sroa_clo_apply(Blocks, An, Rn, Tgt, Caps, Spec, Drop0) ->
     Sites = maps:get(Rn, al_nth(4, An), nil),
     Nb = al_len(Blocks),
@@ -4208,6 +4382,7 @@ xa_air_sroa_clo_apply(Blocks, An, Rn, Tgt, Caps, Spec, Drop0) ->
     ).
 
 %% True when no block of `blocks` ends in a direct or unknown tail call.
+% local
 % -spec xa_air_sroa_no_tail_p(any(), integer(), integer()) -> any().
 xa_air_sroa_no_tail_p(Blocks, B, Nb) ->
     case (B >= Nb) of
@@ -4222,6 +4397,7 @@ xa_air_sroa_no_tail_p(Blocks, B, Nb) ->
     end.
 
 %% True when a site list holds a tail site.
+% local
 xa_air_sroa_has_tail_p(Sites) ->
     case (Sites =:= nil orelse Sites =:= []) of
         true -> nil;
@@ -4233,6 +4409,7 @@ xa_air_sroa_has_tail_p(Sites) ->
 
 %% Specialization `name` of higher-order function `h` for a closure passed as its parameter `idx`: the parameter becomes
 %% leading capture parameters and every call of it a direct call of `tgt`. Nil when `h` uses the closure otherwise.
+% local
 xa_air_sroa_hof_spec(H, Idx, Tgt, Nparams, Ncaps, Name, Fm) ->
     Blocks = xa_air_fn_blocks(H),
     Nb = al_len(Blocks),
@@ -4289,6 +4466,7 @@ xa_air_sroa_hof_spec(H, Idx, Tgt, Nparams, Ncaps, Name, Fm) ->
     end.
 
 %% True when an operand list names one of the functions of `pend` by symbol.
+% local
 xa_air_sroa_names_pend_p(Ops, Pend) ->
     case (Ops =:= nil orelse Ops =:= []) of
         true -> nil;
@@ -4300,6 +4478,7 @@ xa_air_sroa_names_pend_p(Ops, Pend) ->
     end.
 
 %% True when some instruction of `insts` names a function of `pend`.
+% local
 % -spec xa_air_sroa_insts_pend_p(any(), integer(), integer(), any()) -> any().
 xa_air_sroa_insts_pend_p(Insts, I, N, Pend) ->
     case (I >= N) of
@@ -4311,6 +4490,7 @@ xa_air_sroa_insts_pend_p(Insts, I, N, Pend) ->
     end.
 
 %% True when some block still refers to a function of `pend` (an unpacked lambda the inliner did not splice).
+% local
 % -spec xa_air_sroa_refs_pend_p(any(), integer(), integer(), any()) -> any().
 xa_air_sroa_refs_pend_p(Blocks, B, Nb, Pend) ->
     case (B >= Nb) of
@@ -4329,6 +4509,7 @@ xa_air_sroa_refs_pend_p(Blocks, B, Nb, Pend) ->
     end.
 
 %% Instructions of one block without the unused `h.clo.new` of the devirtualized closures `names`.
+% local
 % -spec xa_air_sroa_dead_clo_insts(any(), integer(), integer(), any(), any(), any()) -> any().
 xa_air_sroa_dead_clo_insts(Insts, I, N, Names, Uses, Acc) ->
     case (I >= N) of
@@ -4354,6 +4535,7 @@ xa_air_sroa_dead_clo_insts(Insts, I, N, Names, Uses, Acc) ->
     end.
 
 %% Blocks without the unused allocations of the devirtualized closures.
+% local
 % -spec xa_air_sroa_dead_clo_blks(any(), integer(), integer(), any(), any(), any()) -> any().
 xa_air_sroa_dead_clo_blks(Blocks, B, Nb, Names, Uses, Acc) ->
     case (B >= Nb) of
@@ -4386,6 +4568,7 @@ xa_air_sroa_dead_clo_blks(Blocks, B, Nb, Names, Uses, Acc) ->
 
 %% Devirtualizes the higher-order site `site` of closure `rn` (unpacked lambda `ename`): the callee is specialized for
 %% the closure and inlined. Returns the new function, or nil when specialization or inlining fails.
+% local
 xa_air_sroa_clo_hof(Fn, An, Rn, Site, Ename, Fm, Dk, Pend) ->
     Info = maps:get(Rn, al_nth(0, An), nil),
     Hname = al_nth(1, al_cdr(Site)),
@@ -4423,6 +4606,7 @@ xa_air_sroa_clo_hof(Fn, An, Rn, Site, Ename, Fm, Dk, Pend) ->
 
 %% One devirtualization step for closure `rn`: its unpacked lambda `ef` replaces either one higher-order site
 %% (specialized and inlined) or every direct site. Returns the new function, or nil when the step is not possible.
+% local
 xa_air_sroa_clo_step(Fn, An, Rn, Ef, Fm, Dk, Pend) ->
     Sites = maps:get(Rn, al_nth(4, An), nil),
     Hs = xa_air_sroa_clo_hof_site(Sites),
@@ -4453,6 +4637,7 @@ xa_air_sroa_clo_step(Fn, An, Rn, Ef, Fm, Dk, Pend) ->
 
 %% Devirtualizes the local closures of `fn` one step at a time (bounded by `fuel`; closures in `skip` failed). Returns
 %% `(fn pend names)`: the unpacked lambdas still to inline and the devirtualized closure names.
+% local
 % -spec xa_air_sroa_clo_iter(any(), any(), any(), any(), any(), any(), integer()) -> any().
 xa_air_sroa_clo_iter(Fn, Fm, Dk, Pend, Names, Skip, Fuel) ->
     Blocks = xa_air_fn_blocks(Fn),
@@ -4492,6 +4677,7 @@ xa_air_sroa_clo_iter(Fn, Fm, Dk, Pend, Names, Skip, Fuel) ->
 
 %% Devirtualizes the escape-free local closures of one `-O2` (`loop-opt`) function: every unpacked lambda is inlined and
 %% the dead closure allocations dropped, or `fn` is returned unchanged when any unpacked call would remain.
+% local
 xa_air_sroa_clo_fn(Fn, Fm, Dk) ->
     case (not al_truthy(xa_air_opt_licm_tag_p(xa_air_fn_attrs(Fn), "loop-opt"))) of
         true -> Fn;
@@ -4552,6 +4738,7 @@ xa_air_sroa_clo_fns(Fns, Dk) ->
 %% Repeats SROA rounds (bounded by `fuel`) so a record that only escaped into another record's fields (`Point` inside
 %% `Rect`) is replaced once its container is gone. Guard tails become extensible once this invocation versions a
 %% function that had none, so no other pass can have retargeted their failure edges.
+% local
 % -spec xa_air_sroa_fn_loop(any(), integer(), any()) -> any().
 xa_air_sroa_fn_loop(Fn, Fuel, TailsOk) ->
     case (Fuel =< 0) of
@@ -4578,11 +4765,13 @@ xa_air_sroa_fn_loop(Fn, Fuel, TailsOk) ->
     end.
 
 %% True when some block of `fn` is a loop-version guard block (`sroa_vg*`).
+% local
 xa_air_sroa_has_vg_p(Fn) ->
     Bi = xa_air_sroa_blkidx(xa_air_fn_blocks(Fn), 0, al_len(xa_air_fn_blocks(Fn)), #{}),
     xa_air_sroa_vg_name_in_p(maps:keys(Bi)).
 
 %% True when some name of `ns` starts with `sroa_vg`.
+% local
 xa_air_sroa_vg_name_in_p(Ns) ->
     case (Ns =:= nil orelse Ns =:= []) of
         true -> nil;
@@ -4758,6 +4947,7 @@ end =< 40)
     end.
 
 %% True when every block ending in `trap` is marked `cold`.
+% local
 xa_air_sroa_traps_cold_p(Blocks, B, Nb) ->
     case (B >= Nb) of
         true -> true;
@@ -4773,6 +4963,7 @@ xa_air_sroa_traps_cold_p(Blocks, B, Nb) ->
     end.
 
 %% True when some block returns a record it allocates itself (`l.tag`, `h.vec.new` or `h.cons` result).
+% local
 xa_air_sroa_returns_fresh_p(Blocks, B, Nb) ->
     case (B >= Nb) of
         true -> nil;
@@ -4792,6 +4983,7 @@ xa_air_sroa_returns_fresh_p(Blocks, B, Nb) ->
     end.
 
 %% True when `insts` define `v` by a fresh-record instruction.
+% local
 xa_air_sroa_defined_fresh_p(Insts, I, N, V) ->
     case (I >= N) of
         true -> nil;

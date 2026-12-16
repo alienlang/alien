@@ -49,7 +49,8 @@ pub fn xa_trmp_trec_smaps(trec: Val) -> Val {
 }
 
 /// Identity index maps `(s 0)` of the Wave-T11 supertrait names of a single-parameter trait.
-pub fn xa_trmp_ident_smaps(ss: Val, acc: Val) -> Val {
+// local
+fn xa_trmp_ident_smaps(ss: Val, acc: Val) -> Val {
     if pairp(ss).is_none() {
         reverse(acc)
     } else {
@@ -86,7 +87,8 @@ pub fn xa_trmp_kw_p(x: Val) -> Val {
 }
 
 /// Tests whether a datum is the `:type` keyword that heads an associated type entry.
-pub fn xa_trmp_type_kw_p(x: Val) -> Val {
+// local
+fn xa_trmp_type_kw_p(x: Val) -> Val {
     (symbolp(x) && ((!x.is_none()) && (string_downcase(x.to_string()) == ":type")))
 }
 
@@ -96,7 +98,8 @@ pub fn xa_trmp_assoc_entry_p(e: Val) -> Val {
 }
 
 /// Position of a string in a list, or -1.
-pub fn xa_trmp_index_of(s: Val, xs: Val, i: Val) -> Val {
+// local
+fn xa_trmp_index_of(s: Val, xs: Val, i: Val) -> Val {
     if pairp(xs).is_none() {
         -1
     } else if (s == head(xs)) {
@@ -107,7 +110,8 @@ pub fn xa_trmp_index_of(s: Val, xs: Val, i: Val) -> Val {
 }
 
 /// Elements of `xs` at each index of `is`, in index order (nil for an out-of-range index).
-pub fn xa_trmp_pick(xs: Val, is: Val, acc: Val) -> Val {
+// local
+fn xa_trmp_pick(xs: Val, is: Val, acc: Val) -> Val {
     if pairp(is).is_none() {
         reverse(acc)
     } else {
@@ -240,7 +244,8 @@ pub fn xa_trmp_has_assoc_p(xs: Val) -> Val {
 }
 
 /// Tests whether a `:super` clause applies a supertrait to anything other than the single parameter `tp`.
-pub fn xa_trmp_nonident_super_p(xs: Val, tp: Val) -> Val {
+// local
+fn xa_trmp_nonident_super_p(xs: Val, tp: Val) -> Val {
     if (if pairp(xs) {
         if al_truthy(&(xa_tr_super_kw_p(head(xs)))) {
             (pairp(tail(xs)) && pairp(nth(1, xs)))
@@ -259,7 +264,8 @@ pub fn xa_trmp_nonident_super_p(xs: Val, tp: Val) -> Val {
 
 /// Scans supertrait entries for one that is not a single-argument `(Super x)` (the Wave-T11 path validates those,
 /// with its own diagnostics, when the declaring trait has one parameter).
-pub fn xa_trmp_nonident_loop(es: Val, tp: Val) -> Val {
+// local
+fn xa_trmp_nonident_loop(es: Val, tp: Val) -> Val {
     if pairp(es).is_none() {
         None
     } else if (pairp(head(es)) && pairp(tail(head(es))) && tail(tail(head(es))).is_none()) {
@@ -341,7 +347,8 @@ pub fn xa_trmp_super_names_close(work: Val, ctx: Val) -> Val {
 }
 
 /// Breadth-first walk of `xa-trmp-super-names-close`.
-pub fn xa_trmp_snc_loop(work: Val, ctx: Val, seen: Val, acc: Val, n: Val) -> Val {
+// local
+fn xa_trmp_snc_loop(work: Val, ctx: Val, seen: Val, acc: Val, n: Val) -> Val {
     if (pairp(work).is_none() || (n > xa_tr_super_cap())) {
         reverse(acc)
     } else if al_truthy(&(xa_sb_has_p(head(work), seen))) {
@@ -356,7 +363,8 @@ pub fn xa_trmp_snc_loop(work: Val, ctx: Val, seen: Val, acc: Val, n: Val) -> Val
 }
 
 /// Validates every supertrait entry of a Wave-T15 trait, dropping an exact repeat.
-pub fn xa_trmp_super_entries(es: Val, disp: Val, low: Val, tps: Val, ctx: Val, acc: Val) -> Val {
+// local
+fn xa_trmp_super_entries(es: Val, disp: Val, low: Val, tps: Val, ctx: Val, acc: Val) -> Val {
     if pairp(es).is_none() {
         reverse(acc)
     } else {
@@ -366,7 +374,8 @@ pub fn xa_trmp_super_entries(es: Val, disp: Val, low: Val, tps: Val, ctx: Val, a
 }
 
 /// Tests whether an index-mapped supertrait entry is already in a list.
-pub fn xa_trmp_entry_member_p(e: Val, es: Val) -> Val {
+// local
+fn xa_trmp_entry_member_p(e: Val, es: Val) -> Val {
     if pairp(es).is_none() {
         None
     } else if (format_sexp(e) == format_sexp(head(es))) {
@@ -377,7 +386,8 @@ pub fn xa_trmp_entry_member_p(e: Val, es: Val) -> Val {
 }
 
 /// Wave-T11 identity supertrait names of a single-parameter trait: entries applying a unary super to index 0.
-pub fn xa_trmp_ident_names(sm: Val, n: Val, acc: Val) -> Val {
+// local
+fn xa_trmp_ident_names(sm: Val, n: Val, acc: Val) -> Val {
     if (pairp(sm).is_none() || (n > 1)) {
         reverse(acc)
     } else if ((xa_list_len(head(sm)) == 2) && (nth(1, head(sm)) == 0)) {
@@ -492,7 +502,8 @@ pub fn xa_trmp_method_dets(recs: Val, tps: Val, disp: Val, ctx: Val, acc: Val) -
 
 /// Determinacy entries of one method: the first parameter whose type mentions each trait parameter, nil when only
 /// the return type mentions it, and the Section 2.9 diagnostic when neither does.
-pub fn xa_trmp_dets_of(tps: Val, ps: Val, ret: Val, mdisp: Val, disp: Val, ctx: Val, acc: Val) -> Val {
+// local
+fn xa_trmp_dets_of(tps: Val, ps: Val, ret: Val, mdisp: Val, disp: Val, ctx: Val, acc: Val) -> Val {
     if tps.is_none() {
         reverse(acc)
     } else {
@@ -508,7 +519,8 @@ pub fn xa_trmp_dets_of(tps: Val, ps: Val, ret: Val, mdisp: Val, disp: Val, ctx: 
 }
 
 /// Index of the first `(name . type)` parameter whose type mentions `tp` outside projections, or -1.
-pub fn xa_trmp_param_mention(ps: Val, tp: Val, i: Val, ctx: Val) -> Val {
+// local
+fn xa_trmp_param_mention(ps: Val, tp: Val, i: Val, ctx: Val) -> Val {
     if pairp(ps).is_none() {
         -1
     } else if al_truthy(&(xa_trmp_mentions_p(tail(head(ps)), tp, ctx))) {
@@ -519,12 +531,14 @@ pub fn xa_trmp_param_mention(ps: Val, tp: Val, i: Val, ctx: Val) -> Val {
 }
 
 /// Tests whether a type expression mentions the type variable `tp` outside the arguments of a projection.
-pub fn xa_trmp_mentions_p(ty: Val, tp: Val, ctx: Val) -> Val {
+// local
+fn xa_trmp_mentions_p(ty: Val, tp: Val, ctx: Val) -> Val {
     xa_trmp_mentions_loop(vec![ty], tp, ctx)
 }
 
 /// Explicit-stack walk of `xa-trmp-mentions-p`.
-pub fn xa_trmp_mentions_loop(stk: Val, tp: Val, ctx: Val) -> Val {
+// local
+fn xa_trmp_mentions_loop(stk: Val, tp: Val, ctx: Val) -> Val {
     if stk.is_none() {
         None
     } else {
@@ -635,7 +649,8 @@ pub fn xa_trmp_chk_rec_targets(f: Val, ctx: Val) -> Val {
 }
 
 /// Walks the target positions of `xa-trmp-chk-rec-targets`, expanding aliases before the record test.
-pub fn xa_trmp_chk_rec_targets_loop(tys: Val, ivs: Val, ctx: Val) -> Val {
+// local
+fn xa_trmp_chk_rec_targets_loop(tys: Val, ivs: Val, ctx: Val) -> Val {
     if pairp(tys).is_none() {
         true
     } else if (al_truthy(&(xa_rec_type_p(head(tys)))) ||
@@ -650,7 +665,8 @@ pub fn xa_trmp_chk_rec_targets_loop(tys: Val, ivs: Val, ctx: Val) -> Val {
 
 /// Lowercase names of a parameterized impl's variables, from `(a (b Trait ...) ...)`; malformed entries are skipped
 /// here and reported by the impl's own validation.
-pub fn xa_trmp_rec_ivars(xs: Val, acc: Val) -> Val {
+// local
+fn xa_trmp_rec_ivars(xs: Val, acc: Val) -> Val {
     if pairp(xs).is_none() {
         reverse(acc)
     } else if (symbolp(head(xs)) && (!head(xs).is_none())) {
@@ -721,7 +737,8 @@ pub fn xa_trmp_all_in_p(xs: Val, ys: Val) -> Val {
 }
 
 /// Parses every target position of an impl into patterns.
-pub fn xa_trmp_parse_patterns(tys: Val, ivs: Val, tdisp: Val, tydisp: Val, ctx: Val, acc: Val) -> Val {
+// local
+fn xa_trmp_parse_patterns(tys: Val, ivs: Val, tdisp: Val, tydisp: Val, ctx: Val, acc: Val) -> Val {
     if pairp(tys).is_none() {
         reverse(acc)
     } else {
@@ -730,7 +747,8 @@ pub fn xa_trmp_parse_patterns(tys: Val, ivs: Val, tdisp: Val, tydisp: Val, ctx: 
 }
 
 /// Impl variables a list of patterns mentions, in order and with repeats.
-pub fn xa_trmp_pattern_vars(pats: Val, acc: Val) -> Val {
+// local
+fn xa_trmp_pattern_vars(pats: Val, acc: Val) -> Val {
     if pats.is_none() {
         reverse(acc)
     } else if al_eq(head(head(pats)), sym("v")) {
@@ -754,7 +772,8 @@ pub fn xa_trmp_chk_linear(vs: Val, seen: Val, tdisp: Val) -> Val {
 }
 
 /// Every declared impl variable must occur in the target, which is what binds it at an instance.
-pub fn xa_trmp_chk_used(ivs: Val, vs: Val, tdisp: Val) -> Val {
+// local
+fn xa_trmp_chk_used(ivs: Val, vs: Val, tdisp: Val) -> Val {
     if ivs.is_none() {
         true
     } else if al_truthy(&(xa_str_in_list_p(head(ivs), vs))) {
@@ -776,7 +795,8 @@ pub fn xa_trmp_chk_anchor(pats: Val, tdisp: Val) -> Val {
 }
 
 /// Mangled component of one pattern: a concrete type's component, a constructor's z-encoded head, or `zv`.
-pub fn xa_trmp_pattern_comp(p: Val) -> Val {
+// local
+fn xa_trmp_pattern_comp(p: Val) -> Val {
     if al_eq(head(p), sym("c")) {
         xa_tr_ty_comp(nth(1, p))
     } else if al_eq(head(p), sym("k")) {
@@ -801,7 +821,8 @@ pub fn xa_trmp_patterns_comp(pats: Val, acc: Val) -> Val {
 
 /// Tests whether two target patterns unify: a variable unifies with anything, two concrete types iff equal, two
 /// constructor patterns iff their heads (and arities) agree; a concrete named type never unifies with one.
-pub fn xa_trmp_pat_overlap_p(p: Val, q: Val) -> Val {
+// local
+fn xa_trmp_pat_overlap_p(p: Val, q: Val) -> Val {
     if (al_eq(head(p), sym("v")) || al_eq(head(q), sym("v"))) {
         true
     } else if (al_eq(head(p), sym("c")) && al_eq(head(q), sym("c"))) {
@@ -853,7 +874,8 @@ pub fn xa_trmp_note_ip(tlow: Val, pats: Val, tydisp: Val, ctx: Val) -> Val {
 /// Substitution an impl of a Wave-T15 trait instantiates the trait's signatures with: every trait parameter
 /// bound to its target type, plus the `" ?norm"` entry through which `xa-trmp-subst-mode` normalizes the
 /// projections the substitution exposes (this impl's own bindings first, then every registered impl).
-pub fn xa_trmp_impl_env(tps: Val, targets: Val, tlow: Val, pats: Val, binds: Val, ctx: Val) -> Val {
+// local
+fn xa_trmp_impl_env(tps: Val, targets: Val, tlow: Val, pats: Val, binds: Val, ctx: Val) -> Val {
     xa_avl_put(" ?norm", vec![ctx, tlow, pats, binds], xa_tr_bind_ty_args(tps, targets, None))
 }
 
@@ -956,7 +978,8 @@ pub fn xa_trmp_lower_impl(f: Val, ctx: Val) -> Val {
 /// Registers one lowered Wave-T15 impl: its target for the overlap check, its concrete tuple (`i:`, `im:`,
 /// `ab:`) or parameterized record (`pp:`, and `p:` for a single-parameter trait so Wave-T11 dispatch finds it),
 /// and a note for the supertrait check that runs once the whole top level is lowered.
-pub fn xa_trmp_reg_impl(info: Val, trec: Val, ctx: Val) -> Val {
+// local
+fn xa_trmp_reg_impl(info: Val, trec: Val, ctx: Val) -> Val {
     let tlow = nth(0, info);
     let pats = nth(2, info);
     let targets = nth(3, info);
@@ -1012,7 +1035,8 @@ pub fn xa_trmp_notes(ctx: Val) -> Val {
 
 /// Records the in-scope constraints of each inherited default method (`dc:<helper>`), which Section 2.6 step 3
 /// resolves its still-undetermined trait calls against.
-pub fn xa_trmp_note_dc(ds: Val, cl: Val, ctx: Val) -> Val {
+// local
+fn xa_trmp_note_dc(ds: Val, cl: Val, ctx: Val) -> Val {
     if ds.is_none() {
         ctx
     } else {
@@ -1023,12 +1047,14 @@ pub fn xa_trmp_note_dc(ds: Val, cl: Val, ctx: Val) -> Val {
 
 /// Closed constraint set of an impl: its own trait application, the unary bounds of its variables, and the
 /// supertrait closure of both, as `((trait-low . args) ...)`.
-pub fn xa_trmp_cons_of(self_: Val, ivars: Val, ctx: Val) -> Val {
+// local
+fn xa_trmp_cons_of(self_: Val, ivars: Val, ctx: Val) -> Val {
     xa_trmp_close_cons(cons(self_, xa_trmp_unary_cons(ivars, None)), ctx)
 }
 
 /// Constraints `(trait-low var)` of `((var Trait ...) ...)` bound declarations.
-pub fn xa_trmp_unary_cons(cps: Val, acc: Val) -> Val {
+// local
+fn xa_trmp_unary_cons(cps: Val, acc: Val) -> Val {
     if cps.is_none() {
         reverse(acc)
     } else {
@@ -1037,7 +1063,8 @@ pub fn xa_trmp_unary_cons(cps: Val, acc: Val) -> Val {
 }
 
 /// Pushes `(trait-low var)` for each trait of one variable's bound list.
-pub fn xa_trmp_unary_cons_1(v: Val, ts: Val, acc: Val) -> Val {
+// local
+fn xa_trmp_unary_cons_1(v: Val, ts: Val, acc: Val) -> Val {
     if ts.is_none() {
         acc
     } else {
@@ -1047,12 +1074,14 @@ pub fn xa_trmp_unary_cons_1(v: Val, ts: Val, acc: Val) -> Val {
 
 /// Supertrait closure of a constraint list through the index maps, each constraint kept once and the walk
 /// bounded by `xa-tr-super-cap`.
-pub fn xa_trmp_close_cons(cs: Val, ctx: Val) -> Val {
+// local
+fn xa_trmp_close_cons(cs: Val, ctx: Val) -> Val {
     xa_trmp_close_loop(cs, ctx, None, None, 0)
 }
 
 /// Work-list walk of `xa-trmp-close-cons`.
-pub fn xa_trmp_close_loop(work: Val, ctx: Val, seen: Val, acc: Val, n: Val) -> Val {
+// local
+fn xa_trmp_close_loop(work: Val, ctx: Val, seen: Val, acc: Val, n: Val) -> Val {
     if (work.is_none() || (n > xa_tr_super_cap())) {
         reverse(acc)
     } else if al_truthy(&(xa_sb_has_p(xa_trmp_con_key(head(work)), seen))) {
@@ -1066,12 +1095,14 @@ pub fn xa_trmp_close_loop(work: Val, ctx: Val, seen: Val, acc: Val, n: Val) -> V
 }
 
 /// Key of one constraint: its trait and the structural keys of its arguments.
-pub fn xa_trmp_con_key(c: Val) -> Val {
+// local
+fn xa_trmp_con_key(c: Val) -> Val {
     xa_tr_k2(head(c), format_sexp(xa_trmp_keys(tail(c), None)))
 }
 
 /// The supertrait constraints one constraint's arguments induce through a trait's index maps.
-pub fn xa_trmp_super_insts(sm: Val, args: Val, acc: Val) -> Val {
+// local
+fn xa_trmp_super_insts(sm: Val, args: Val, acc: Val) -> Val {
     if sm.is_none() {
         reverse(acc)
     } else {
@@ -1094,7 +1125,8 @@ pub fn xa_trmp_chk_supers(notes: Val, ctx: Val) -> Val {
 
 /// Section 3.3 item 5: the type an impl binds each associated type to implements every bound the trait declares
 /// on it (a bare impl variable through the impl's own constraints), checked once every impl is registered.
-pub fn xa_trmp_chk_assoc_bounds(assocs: Val, info: Val, ctx: Val) -> Val {
+// local
+fn xa_trmp_chk_assoc_bounds(assocs: Val, info: Val, ctx: Val) -> Val {
     if pairp(assocs).is_none() {
         true
     } else {
@@ -1110,7 +1142,8 @@ pub fn xa_trmp_chk_assoc_bounds(assocs: Val, info: Val, ctx: Val) -> Val {
 }
 
 /// The first trait of `trs` the type `ty` is not known to implement under the impl constraints `cps`, or nil.
-pub fn xa_trmp_first_unmet(trs: Val, ty: Val, cps: Val, ctx: Val) -> Val {
+// local
+fn xa_trmp_first_unmet(trs: Val, ty: Val, cps: Val, ctx: Val) -> Val {
     if pairp(trs).is_none() {
         None
     } else if al_truthy(&(xa_trmp_entail_ty(vec![head(trs)], ty, cps, ctx))) {
@@ -1123,7 +1156,8 @@ pub fn xa_trmp_first_unmet(trs: Val, ty: Val, cps: Val, ctx: Val) -> Val {
 /// Supertrait obligation of one Wave-T15 impl: a concrete impl needs a real impl of the required tuple (element
 /// constraints of a matching parameterized impl included); a parameterized impl needs an impl whose own element
 /// constraints its bounds entail (Section 2.4, mirroring `xa-tr-psuper-ok-p`).
-pub fn xa_trmp_super_ok_p(slow: Val, req: Val, info: Val, ctx: Val) -> Val {
+// local
+fn xa_trmp_super_ok_p(slow: Val, req: Val, info: Val, ctx: Val) -> Val {
     if (nth(5, info)).is_none() {
         xa_trmp_has_impl_p(slow, req, ctx, 0)
     } else if (al_truthy(&(xa_trmp_closed_tuple_p(req))) &&
@@ -1141,7 +1175,8 @@ pub fn xa_trmp_super_ok_p(slow: Val, req: Val, info: Val, ctx: Val) -> Val {
 
 /// Tests that every element constraint `(var trait ...)` of a matched parameterized impl holds for the type its
 /// variable is bound to, under the requiring impl's own constraints `cps`.
-pub fn xa_trmp_entail_pcps(scps: Val, env: Val, cps: Val, ctx: Val) -> Val {
+// local
+fn xa_trmp_entail_pcps(scps: Val, env: Val, cps: Val, ctx: Val) -> Val {
     if pairp(scps).is_none() {
         true
     } else if al_truthy(&(xa_trmp_entail_ty(tail(head(scps)), tail(xa_avl_get(head(head(scps)), env)), cps, ctx))) {
@@ -1153,7 +1188,8 @@ pub fn xa_trmp_entail_pcps(scps: Val, env: Val, cps: Val, ctx: Val) -> Val {
 
 /// Tests that a type implements every trait of `need`: an impl variable through the bounds `cps` declares for it
 /// (supertrait closure included), a closed type through a real impl; any other open type entails nothing.
-pub fn xa_trmp_entail_ty(need: Val, ty: Val, cps: Val, ctx: Val) -> Val {
+// local
+fn xa_trmp_entail_ty(need: Val, ty: Val, cps: Val, ctx: Val) -> Val {
     let nm = (if (symbolp(ty) && (!ty.is_none())) { string_downcase(ty.to_string()) } else { None });
     if ty.is_none() {
         None
@@ -1167,7 +1203,8 @@ pub fn xa_trmp_entail_ty(need: Val, ty: Val, cps: Val, ctx: Val) -> Val {
 }
 
 /// Tests whether a type mentions a variable some constraint entry of `cps` declares.
-pub fn xa_trmp_mentions_cps_p(ty: Val, cps: Val) -> Val {
+// local
+fn xa_trmp_mentions_cps_p(ty: Val, cps: Val) -> Val {
     if pairp(cps).is_none() {
         None
     } else if al_truthy(&(xa_trmp_ty_mentions_p(vec![ty], head(head(cps))))) {
@@ -1195,7 +1232,8 @@ pub fn xa_trmp_ty_mentions_p(stk: Val, nm: Val) -> Val {
 }
 
 /// Fails closed when one Wave-T15 impl's target tuple lacks an impl of one of its trait's direct supertraits.
-pub fn xa_trmp_chk_super_list(sm: Val, info: Val, ctx: Val) -> Val {
+// local
+fn xa_trmp_chk_super_list(sm: Val, info: Val, ctx: Val) -> Val {
     if sm.is_none() {
         true
     } else {
@@ -1268,7 +1306,8 @@ pub fn xa_trmp_match_pimpl(tys: Val, pps: Val) -> Val {
 }
 
 /// Wildcard marker an expected type carries for a callee type variable it cannot fix (`" ?want"` hygiene).
-pub fn xa_trmp_wild() -> Val {
+// local
+fn xa_trmp_wild() -> Val {
     sym("__xat_w")
 }
 
@@ -1298,7 +1337,8 @@ pub fn xa_trmp_want_clear(tps: Val) -> Val {
 
 /// Replaces every callee type variable of `tpset` still free in an expected type by the wildcard, so a caller
 /// variable can never be captured by a callee parameter of the same name.
-pub fn xa_trmp_want_hyg(ty: Val, tpset: Val) -> Val {
+// local
+fn xa_trmp_want_hyg(ty: Val, tpset: Val) -> Val {
     if ty.is_none() {
         ty
     } else if symbolp(ty) {
@@ -1315,13 +1355,15 @@ pub fn xa_trmp_want_hyg(ty: Val, tpset: Val) -> Val {
 }
 
 /// Indirection keeping `xa-trmp-want-hyg` free of non-tail direct self-recursion.
-pub fn xa_trmp_want_hyg1(ty: Val, tpset: Val) -> Val {
+// local
+fn xa_trmp_want_hyg1(ty: Val, tpset: Val) -> Val {
     xa_trmp_want_hyg(ty, tpset)
 }
 
 /// Tests whether an inferred or expected type is imprecise and binds nothing: unknown, `any`, the wildcard, or a
 /// bare container name.
-pub fn xa_trmp_wild_p(ty: Val) -> Val {
+// local
+fn xa_trmp_wild_p(ty: Val) -> Val {
     if ty.is_none() {
         true
     } else {
@@ -1338,7 +1380,8 @@ pub fn xa_trmp_wild_p(ty: Val) -> Val {
 }
 
 /// Declared parameter types of a `((x T) ...)` / `(x ...)` binder list, nil for an untyped one.
-pub fn xa_trmp_ptys(ps: Val, acc: Val) -> Val {
+// local
+fn xa_trmp_ptys(ps: Val, acc: Val) -> Val {
     if pairp(ps).is_none() {
         reverse(acc)
     } else {
@@ -1395,7 +1438,8 @@ pub fn xa_trmp_want_ctor(hn0: Val, n: Val, w0: Val, ctx: Val) -> Val {
 }
 
 /// Expected types of a `(map k v ...)` literal's arguments: nothing for each key, `v` for each value.
-pub fn xa_trmp_map_wants(v: Val, n: Val, i: Val, acc: Val) -> Val {
+// local
+fn xa_trmp_map_wants(v: Val, n: Val, i: Val, acc: Val) -> Val {
     if (i >= n) {
         reverse(acc)
     } else {
@@ -1405,7 +1449,8 @@ pub fn xa_trmp_map_wants(v: Val, n: Val, i: Val, acc: Val) -> Val {
 
 /// Expected types of the arguments of a struct constructor `make-T` or ADT variant: the declared field types,
 /// with the owner's type parameters bound from the expected type and any other left as the wildcard.
-pub fn xa_trmp_want_fields(hn: Val, w: Val, ctx: Val) -> Val {
+// local
+fn xa_trmp_want_fields(hn: Val, w: Val, ctx: Val) -> Val {
     let h = al_or(xa_avl_get(concat("mkf:", hn), ctx), || xa_avl_get(concat("vf:", hn), ctx));
     if (h.is_none() || (xa_trmp_want_owner_p(head(tail(h)), w)).is_none()) {
         None
@@ -1418,7 +1463,8 @@ pub fn xa_trmp_want_fields(hn: Val, w: Val, ctx: Val) -> Val {
 
 /// Tests whether an expected type names the type a constructor builds (its head or bare name), so an unrelated
 /// expected type (a union, another struct) never lends the constructor its arguments.
-pub fn xa_trmp_want_owner_p(owner: Val, w: Val) -> Val {
+// local
+fn xa_trmp_want_owner_p(owner: Val, w: Val) -> Val {
     let wh = (if (symbolp(w) && (!w.is_none())) { w } else { (if (pairp(w) && symbolp(head(w)) && (!head(w).is_none())) { head(w) } else { None }) });
     (if al_truthy(&(wh)) { (string_downcase(wh.to_string()) == owner) } else { None })
 }
@@ -1433,7 +1479,8 @@ pub fn xa_trmp_unopt(w: Val) -> Val {
 }
 
 /// Instantiates and sanitizes each declared field type of `xa-trmp-want-fields`.
-pub fn xa_trmp_want_hyg_list(tys: Val, env: Val, tpset: Val, acc: Val) -> Val {
+// local
+fn xa_trmp_want_hyg_list(tys: Val, env: Val, tpset: Val, acc: Val) -> Val {
     if pairp(tys).is_none() {
         reverse(acc)
     } else {
@@ -1458,7 +1505,8 @@ pub fn xa_trmp_note_fields(key: Val, owner: Val, tvs: Val, fields: Val, ctx: Val
 
 /// Declared types of `(f T)` field entries, after alias expansion; nil for an untyped field. An ADT variant (`adt`)
 /// may also list positional types.
-pub fn xa_trmp_field_tys(fs: Val, tvs: Val, adt: Val, ctx: Val, acc: Val) -> Val {
+// local
+fn xa_trmp_field_tys(fs: Val, tvs: Val, adt: Val, ctx: Val, acc: Val) -> Val {
     if pairp(fs).is_none() {
         reverse(acc)
     } else {
@@ -1479,7 +1527,8 @@ pub fn xa_trmp_field_tys(fs: Val, tvs: Val, adt: Val, ctx: Val, acc: Val) -> Val
 
 /// Tests whether the head of a field entry names a type constructor, so `(list i64)` is a positional ADT field type
 /// rather than a field named `list`.
-pub fn xa_trmp_field_ty_head_p(h: Val, ctx: Val) -> Val {
+// local
+fn xa_trmp_field_ty_head_p(h: Val, ctx: Val) -> Val {
     if symbolp(h) {
         if (!h.is_none()) {
             al_or(
@@ -1515,7 +1564,8 @@ pub fn xa_trmp_rw_args_w(xs: Val, dts: Val, tpset: Val, ienv: Val, env: Val, tps
 
 /// Replaces each callee type variable of `tpset` that `ienv` does not bind yet by the wildcard, before the
 /// bound ones are substituted, so a caller variable sharing a callee parameter's name is never wildcarded.
-pub fn xa_trmp_want_hyg_unbound(ty: Val, tpset: Val, ienv: Val) -> Val {
+// local
+fn xa_trmp_want_hyg_unbound(ty: Val, tpset: Val, ienv: Val) -> Val {
     if ty.is_none() {
         ty
     } else if symbolp(ty) {
@@ -1536,7 +1586,8 @@ pub fn xa_trmp_want_hyg_unbound(ty: Val, tpset: Val, ienv: Val) -> Val {
 }
 
 /// Indirection keeping `xa-trmp-want-hyg-unbound` free of non-tail direct self-recursion.
-pub fn xa_trmp_want_hyg_unbound1(ty: Val, tpset: Val, ienv: Val) -> Val {
+// local
+fn xa_trmp_want_hyg_unbound1(ty: Val, tpset: Val, ienv: Val) -> Val {
     xa_trmp_want_hyg_unbound(ty, tpset, ienv)
 }
 
@@ -1593,7 +1644,8 @@ pub fn xa_trmp_match(pat: Val, ty: Val, tpset: Val, env: Val, ctx: Val) -> Val {
 }
 
 /// Explicit-stack loop of `xa-trmp-match` over `(pattern . type)` pairs.
-pub fn xa_trmp_match_loop(stk: Val, tpset: Val, env: Val, ctx: Val) -> Val {
+// local
+fn xa_trmp_match_loop(stk: Val, tpset: Val, env: Val, ctx: Val) -> Val {
     if stk.is_none() {
         env
     } else {
@@ -1633,7 +1685,8 @@ pub fn xa_trmp_match_loop(stk: Val, tpset: Val, env: Val, ctx: Val) -> Val {
 }
 
 /// One symbol position of the checked matcher: binds or checks a parameter, or compares a concrete name.
-pub fn xa_trmp_match_sym(pat: Val, ty: Val, rem: Val, tpset: Val, env: Val, ctx: Val) -> Val {
+// local
+fn xa_trmp_match_sym(pat: Val, ty: Val, rem: Val, tpset: Val, env: Val, ctx: Val) -> Val {
     let s = string_downcase(pat.to_string());
     let h = (if al_truthy(&(xa_sb_has_p(s, tpset))) { xa_avl_get(s, env) } else { None });
     if (al_truthy(&(xa_sb_has_p(s, tpset))) && h.is_none()) {
@@ -1672,7 +1725,8 @@ pub fn xa_trmp_rec_pairs(pat: Val, ty: Val, strict: Val) -> Val {
 }
 
 /// Walk of `xa-trmp-rec-pairs` over the pattern's fields, returning `(matched-count . pairs)` or `('fail . nil)`.
-pub fn xa_trmp_rec_pairs_loop(pfs: Val, tfs: Val, strict: Val, n: Val, acc: Val) -> Val {
+// local
+fn xa_trmp_rec_pairs_loop(pfs: Val, tfs: Val, strict: Val, n: Val, acc: Val) -> Val {
     if pfs.is_none() {
         cons(n, reverse(acc))
     } else {
@@ -1689,7 +1743,8 @@ pub fn xa_trmp_rec_pairs_loop(pfs: Val, tfs: Val, strict: Val, n: Val, acc: Val)
 
 /// Matches every argument of a call against its declared parameter type, failing at the first contradiction with
 /// the Section 2.9 argument diagnostic; projection-typed parameters are checked afterwards.
-pub fn xa_trmp_match_args(ps: Val, tys: Val, tpset: Val, env: Val, mdisp: Val, i: Val, ctx: Val) -> Val {
+// local
+fn xa_trmp_match_args(ps: Val, tys: Val, tpset: Val, env: Val, mdisp: Val, i: Val, ctx: Val) -> Val {
     if (pairp(ps).is_none() || pairp(tys).is_none()) {
         env
     } else {
@@ -1704,7 +1759,8 @@ pub fn xa_trmp_match_args(ps: Val, tys: Val, tpset: Val, env: Val, mdisp: Val, i
 
 /// Step 2: binds still-unbound parameters from the expected type against the declared return type; a mismatch
 /// binds nothing (the typechecker reports it).
-pub fn xa_trmp_match_want(ret: Val, want: Val, tpset: Val, env: Val, ctx: Val) -> Val {
+// local
+fn xa_trmp_match_want(ret: Val, want: Val, tpset: Val, env: Val, ctx: Val) -> Val {
     if (want.is_none() || ret.is_none()) {
         env
     } else {
@@ -1723,12 +1779,14 @@ pub fn xa_trmp_match_want(ret: Val, want: Val, tpset: Val, env: Val, ctx: Val) -
 }
 
 /// Tests whether a type is a `(? T)` nullable type: its value position expects `T` (Section 2.6 table).
-pub fn xa_trmp_opt_ty_p(ty: Val) -> Val {
+// local
+fn xa_trmp_opt_ty_p(ty: Val) -> Val {
     (pairp(ty) && (symbolp(head(ty)) && ((head(ty).to_string() == "?") && pairp(tail(ty)))))
 }
 
 /// Names of the parameters of `tps` that `env` leaves unbound or bound only to a wildcard, in order.
-pub fn xa_trmp_unbound(tps: Val, env: Val, acc: Val) -> Val {
+// local
+fn xa_trmp_unbound(tps: Val, env: Val, acc: Val) -> Val {
     if tps.is_none() {
         reverse(acc)
     } else if al_truthy(&({
@@ -1758,7 +1816,8 @@ pub fn xa_trmp_scope_resolve(tlow: Val, ttps: Val, env: Val, tps: Val) -> Val {
 }
 
 /// Constraints of trait `tlow` whose arguments agree with every bound parameter (distinct by key).
-pub fn xa_trmp_scope_hits(tlow: Val, ttps: Val, env: Val, cs: Val, acc: Val) -> Val {
+// local
+fn xa_trmp_scope_hits(tlow: Val, ttps: Val, env: Val, cs: Val, acc: Val) -> Val {
     if cs.is_none() {
         acc
     } else if ((head(head(cs)) == tlow) &&
@@ -1771,7 +1830,8 @@ pub fn xa_trmp_scope_hits(tlow: Val, ttps: Val, env: Val, cs: Val, acc: Val) -> 
 }
 
 /// Tests whether a constraint (by key) is in a list.
-pub fn xa_trmp_con_in_p(c: Val, cs: Val) -> Val {
+// local
+fn xa_trmp_con_in_p(c: Val, cs: Val) -> Val {
     if cs.is_none() {
         None
     } else if (xa_trmp_con_key(c) == xa_trmp_con_key(head(cs))) {
@@ -1782,7 +1842,8 @@ pub fn xa_trmp_con_in_p(c: Val, cs: Val) -> Val {
 }
 
 /// Tests whether every parameter `env` binds agrees with the constraint argument in its position.
-pub fn xa_trmp_agree_p(ttps: Val, args: Val, env: Val) -> Val {
+// local
+fn xa_trmp_agree_p(ttps: Val, args: Val, env: Val) -> Val {
     if ttps.is_none() {
         true
     } else if pairp(args).is_none() {
@@ -1802,7 +1863,8 @@ pub fn xa_trmp_agree_p(ttps: Val, args: Val, env: Val) -> Val {
 }
 
 /// Step 4: the bound tuple of the trait's parameters, or the determinacy diagnostic for the first unbound one.
-pub fn xa_trmp_tuple_of(ttps: Val, env: Val, tdisp: Val, mdisp: Val) -> Val {
+// local
+fn xa_trmp_tuple_of(ttps: Val, env: Val, tdisp: Val, mdisp: Val) -> Val {
     let ub = xa_trmp_unbound(ttps, env, None);
     if pairp(ub) {
         panic!("{}", concat("Type error: cannot determine type parameter ", concat(head(ub), concat(" of trait ", concat(tdisp, concat(" at call to ", concat(mdisp, "; annotate the expected result type")))))));
@@ -1831,7 +1893,8 @@ pub fn xa_trmp_cur_fn(tps: Val) -> Val {
 }
 
 /// Tests whether a type tuple mentions a type variable of the definition being rewritten.
-pub fn xa_trmp_tuple_open_p(tys: Val, tps: Val) -> Val {
+// local
+fn xa_trmp_tuple_open_p(tys: Val, tps: Val) -> Val {
     if tys.is_none() {
         None
     } else if al_truthy(&(xa_tr_ty_open_p(head(tys), tps))) {
@@ -1842,7 +1905,8 @@ pub fn xa_trmp_tuple_open_p(tys: Val, tps: Val) -> Val {
 }
 
 /// Display of a constraint `(Trait T ...)`.
-pub fn xa_trmp_con_show(tdisp: Val, tys: Val) -> Val {
+// local
+fn xa_trmp_con_show(tdisp: Val, tys: Val) -> Val {
     format_sexp(cons(string_to_symbol(tdisp), tys))
 }
 
@@ -1880,7 +1944,8 @@ pub fn xa_trmp_entailed_p(tlow: Val, tys: Val, tps: Val, ctx: Val, d: Val) -> Va
 }
 
 /// Each element constraint `(var trait ...)` of a matched parameterized impl, entailed at its bound type.
-pub fn xa_trmp_entail_tcps(cps: Val, env: Val, tps: Val, ctx: Val, d: Val) -> Val {
+// local
+fn xa_trmp_entail_tcps(cps: Val, env: Val, tps: Val, ctx: Val, d: Val) -> Val {
     if pairp(cps).is_none() {
         true
     } else if al_truthy(&(xa_trmp_entail_traits(tail(head(cps)), tail(xa_avl_get(head(head(cps)), env)), tps, ctx, d))) {
@@ -1891,7 +1956,8 @@ pub fn xa_trmp_entail_tcps(cps: Val, env: Val, tps: Val, ctx: Val, d: Val) -> Va
 }
 
 /// Each trait of a list entailed for one type inside a template.
-pub fn xa_trmp_entail_traits(trs: Val, ty: Val, tps: Val, ctx: Val, d: Val) -> Val {
+// local
+fn xa_trmp_entail_traits(trs: Val, ty: Val, tps: Val, ctx: Val, d: Val) -> Val {
     if pairp(trs).is_none() {
         true
     } else if al_truthy(&(xa_trmp_entailed_p1(string_downcase(head(trs)), vec![ty], tps, ctx, d))) {
@@ -1902,14 +1968,16 @@ pub fn xa_trmp_entail_traits(trs: Val, ty: Val, tps: Val, ctx: Val, d: Val) -> V
 }
 
 /// Indirection keeping `xa-trmp-entailed-p` free of non-tail direct self-recursion.
-pub fn xa_trmp_entailed_p1(tlow: Val, tys: Val, tps: Val, ctx: Val, d: Val) -> Val {
+// local
+fn xa_trmp_entailed_p1(tlow: Val, tys: Val, tps: Val, ctx: Val, d: Val) -> Val {
     xa_trmp_entailed_p(tlow, tys, tps, ctx, d)
 }
 
 /// Entailment of an open single-parameter (Wave-T11) constraint the scope does not list: the parameterized impl of
 /// the type's constructor (`p:`), or a matching Wave-T15 parameterized impl, exists AND each of its element
 /// constraints is entailed in turn at the type arguments it binds.
-pub fn xa_trmp_entail_unary(tlow: Val, ty: Val, tps: Val, ctx: Val, d: Val) -> Val {
+// local
+fn xa_trmp_entail_unary(tlow: Val, ty: Val, tps: Val, ctx: Val, d: Val) -> Val {
     let head_2 = (if (pairp(ty) && al_truthy(&(xa_asm_proper_list_p(ty)))) { xa_tr_ty_head(ty) } else { None });
     let pr = (if head_2.is_none() { None } else { xa_avl_get(concat("p:", xa_tr_k2(tlow, head_2)), ctx) });
     let pm = (if pr.is_none() { xa_trmp_match_pimpl(vec![ty], xa_trmp_pp_of(tlow, ctx)) } else { None });
@@ -1927,7 +1995,8 @@ pub fn xa_trmp_entail_unary(tlow: Val, ty: Val, tps: Val, ctx: Val, d: Val) -> V
 }
 
 /// Checks the projection-typed parameters of a resolved call once every trait parameter is bound.
-pub fn xa_trmp_chk_proj_args(ps: Val, tys: Val, env: Val, tps: Val, ctx: Val, mdisp: Val, i: Val) -> Val {
+// local
+fn xa_trmp_chk_proj_args(ps: Val, tys: Val, env: Val, tps: Val, ctx: Val, mdisp: Val, i: Val) -> Val {
     if (pairp(ps).is_none() || pairp(tys).is_none()) {
         true
     } else {
@@ -1950,7 +2019,8 @@ pub fn xa_trmp_chk_proj_args(ps: Val, tys: Val, env: Val, tps: Val, ctx: Val, md
 }
 
 /// Instantiates every declared parameter type of a method at the trait parameter binding `env`, projections fixed.
-pub fn xa_trmp_inst_ptys(ps: Val, env: Val, tps: Val, ctx: Val, acc: Val) -> Val {
+// local
+fn xa_trmp_inst_ptys(ps: Val, env: Val, tps: Val, ctx: Val, acc: Val) -> Val {
     if pairp(ps).is_none() {
         reverse(acc)
     } else {
@@ -2006,7 +2076,8 @@ pub fn xa_trmp_rw_method(hn: Val, args: Val, tys: Val, tps: Val, ctx: Val, st: V
 /// a free parameter) is compiled once for every instantiation, so it must never become a runtime stub: it resolves
 /// to the unique parameterized impl that covers every instantiation (instantiated with each impl variable bound to
 /// an open type erased to `any`), or is rejected at compile time.
-pub fn xa_trmp_rw_open_live(hn: Val, args: Val, tlow: Val, tdisp: Val, trec: Val, tuple_2: Val, rty: Val, tps: Val, ctx: Val, st: Val, mdisp: Val) -> Val {
+// local
+fn xa_trmp_rw_open_live(hn: Val, args: Val, tlow: Val, tdisp: Val, trec: Val, tuple_2: Val, rty: Val, tps: Val, ctx: Val, st: Val, mdisp: Val) -> Val {
     let pm = xa_trmp_match_pimpl(tuple_2, xa_trmp_pp_of(tlow, ctx));
     let env = if pm.is_none() {
         sym("fail")
@@ -2023,7 +2094,8 @@ pub fn xa_trmp_rw_open_live(hn: Val, args: Val, tlow: Val, tdisp: Val, trec: Val
 /// Checks that a parameterized impl matched against an open tuple holds for every instantiation of the open
 /// variables (no concrete position meets an open type, no constrained impl variable is bound to one) and returns
 /// its binding with every open-bound impl variable erased to `any`; `'fail` otherwise.
-pub fn xa_trmp_erase_env(pats: Val, ivars: Val, tys: Val, env: Val, tps: Val) -> Val {
+// local
+fn xa_trmp_erase_env(pats: Val, ivars: Val, tys: Val, env: Val, tps: Val) -> Val {
     if al_truthy(&(xa_trmp_open_c_p(pats, tys, tps))) {
         sym("fail")
     } else {
@@ -2032,7 +2104,8 @@ pub fn xa_trmp_erase_env(pats: Val, ivars: Val, tys: Val, env: Val, tps: Val) ->
 }
 
 /// Tests whether some concrete pattern position of a match meets an open type.
-pub fn xa_trmp_open_c_p(pats: Val, tys: Val, tps: Val) -> Val {
+// local
+fn xa_trmp_open_c_p(pats: Val, tys: Val, tps: Val) -> Val {
     if (pats.is_none() || pairp(tys).is_none()) {
         None
     } else if (al_eq(head(head(pats)), sym("c")) && al_truthy(&(xa_tr_ty_open_p(head(tys), tps)))) {
@@ -2043,7 +2116,8 @@ pub fn xa_trmp_open_c_p(pats: Val, tys: Val, tps: Val) -> Val {
 }
 
 /// Erases each impl variable bound to an open type to `any`, failing when that variable carries element constraints.
-pub fn xa_trmp_erase_loop(ivars: Val, env: Val, tps: Val) -> Val {
+// local
+fn xa_trmp_erase_loop(ivars: Val, env: Val, tps: Val) -> Val {
     if ivars.is_none() {
         env
     } else {
@@ -2060,7 +2134,8 @@ pub fn xa_trmp_erase_loop(ivars: Val, env: Val, tps: Val) -> Val {
 }
 
 /// Concrete tuple a pattern tuple denotes at an impl-variable binding (constructor heads as lowercase symbols).
-pub fn xa_trmp_pats_inst(pats: Val, env: Val, acc: Val) -> Val {
+// local
+fn xa_trmp_pats_inst(pats: Val, env: Val, acc: Val) -> Val {
     if pats.is_none() {
         reverse(acc)
     } else {
@@ -2097,7 +2172,8 @@ pub fn xa_trmp_stub_call(mrec: Val, ptys: Val, rty: Val, args: Val) -> Val {
 
 /// Concrete resolution of a fully bound tuple: the concrete impl helper, else an instance of the unique matching
 /// parameterized impl (element constraints and supertrait obligations checked per instance).
-pub fn xa_trmp_rw_conc(hn: Val, args: Val, tlow: Val, tdisp: Val, trec: Val, tuple_2: Val, rty: Val, ctx: Val, st: Val) -> Val {
+// local
+fn xa_trmp_rw_conc(hn: Val, args: Val, tlow: Val, tdisp: Val, trec: Val, tuple_2: Val, rty: Val, ctx: Val, st: Val) -> Val {
     let ident = xa_trmp_tuple_ident(tuple_2);
     let im = (if ident.is_none() { None } else { xa_avl_get(concat("im:", xa_tr_k3(tlow, ident, hn)), ctx) });
     let pm = (if al_truthy(&(im)) { None } else { xa_trmp_match_pimpl(tuple_2, xa_trmp_pp_of(tlow, ctx)) });
@@ -2166,7 +2242,8 @@ pub fn xa_trmp_has_impl_p(tlow: Val, tys: Val, ctx: Val, d: Val) -> Val {
 }
 
 /// Re-checks the supertrait obligations of a trait at the concrete tuple one parameterized impl is instantiated at.
-pub fn xa_trmp_chk_conc_supers(sm: Val, tuple_2: Val, tdisp: Val, ctx: Val) -> Val {
+// local
+fn xa_trmp_chk_conc_supers(sm: Val, tuple_2: Val, tdisp: Val, ctx: Val) -> Val {
     if sm.is_none() {
         true
     } else {
@@ -2201,7 +2278,8 @@ pub fn xa_trmp_eq_con_p(c: Val) -> Val {
 /// `(unary multi eqs)` where `unary` lists `(var trait-disp)` for a single-parameter constraint on a bare header
 /// variable (the shorthand's meaning), `multi` every other trait constraint as `(trait-low . args)` and `eqs` the
 /// equality constraints as `(projection . type)`.
-pub fn xa_trmp_where_cons(cs: Val, fname: Val, alltp: Val, ctx: Val, un: Val, mu: Val, eqs: Val) -> Val {
+// local
+fn xa_trmp_where_cons(cs: Val, fname: Val, alltp: Val, ctx: Val, un: Val, mu: Val, eqs: Val) -> Val {
     if pairp(cs).is_none() {
         vec![reverse(un), reverse(mu), reverse(eqs)]
     } else {
@@ -2255,7 +2333,8 @@ pub fn xa_trmp_where_cons(cs: Val, fname: Val, alltp: Val, ctx: Val, un: Val, mu
 }
 
 /// Header type variables a constraint list mentions (anywhere in its arguments).
-pub fn xa_trmp_cons_vars(cs: Val, alltp: Val, acc: Val) -> Val {
+// local
+fn xa_trmp_cons_vars(cs: Val, alltp: Val, acc: Val) -> Val {
     if cs.is_none() {
         acc
     } else {
@@ -2264,7 +2343,8 @@ pub fn xa_trmp_cons_vars(cs: Val, alltp: Val, acc: Val) -> Val {
 }
 
 /// Header type variables occurring in a list of type expressions, accumulated into `acc` (no duplicates).
-pub fn xa_trmp_vars_in(stk: Val, alltp: Val, acc: Val) -> Val {
+// local
+fn xa_trmp_vars_in(stk: Val, alltp: Val, acc: Val) -> Val {
     if stk.is_none() {
         acc
     } else if symbolp(head(stk)) {
@@ -2284,7 +2364,8 @@ pub fn xa_trmp_vars_in(stk: Val, alltp: Val, acc: Val) -> Val {
 /// Merges the shorthand constraints, the unary `:where` constraints and the variables the other constraints
 /// mention into one `((var trait-disp ...) ...)` list in header declaration order: the constrained parameters a
 /// specialization is keyed by.
-pub fn xa_trmp_merge_cps(alltp: Val, cps0: Val, un: Val, mvars: Val, acc: Val) -> Val {
+// local
+fn xa_trmp_merge_cps(alltp: Val, cps0: Val, un: Val, mvars: Val, acc: Val) -> Val {
     if alltp.is_none() {
         reverse(acc)
     } else {
@@ -2300,7 +2381,8 @@ pub fn xa_trmp_merge_cps(alltp: Val, cps0: Val, un: Val, mvars: Val, acc: Val) -
 }
 
 /// Trait names the unary `:where` constraints give one variable.
-pub fn xa_trmp_un_traits(v: Val, un: Val, acc: Val) -> Val {
+// local
+fn xa_trmp_un_traits(v: Val, un: Val, acc: Val) -> Val {
     if un.is_none() {
         reverse(acc)
     } else if (v == head(head(un))) {
@@ -2325,7 +2407,8 @@ pub fn xa_trmp_chk_hdr_determined(alltp: Val, ptys: Val, ret: Val, fname: Val, c
 
 /// Projection entailment of a signature: every projection over header variables needs a constraint (with its
 /// supertrait closure) of the trait owning the associated type at the same arguments.
-pub fn xa_trmp_chk_proj_entail(stk: Val, cl: Val, alltp: Val, ctx: Val) -> Val {
+// local
+fn xa_trmp_chk_proj_entail(stk: Val, cl: Val, alltp: Val, ctx: Val) -> Val {
     if stk.is_none() {
         true
     } else if pairp(head(stk)).is_none() {
@@ -2345,7 +2428,8 @@ pub fn xa_trmp_chk_proj_entail(stk: Val, cl: Val, alltp: Val, ctx: Val) -> Val {
 }
 
 /// Rejects a projection in a signature outside a trait-constrained scope (a plain definition).
-pub fn xa_trmp_chk_no_proj(ptys: Val, ret: Val, fname: Val, ctx: Val) -> Val {
+// local
+fn xa_trmp_chk_no_proj(ptys: Val, ret: Val, fname: Val, ctx: Val) -> Val {
     let p = xa_trmp_first_proj(vec![ptys, ret], ctx);
     if p.is_none() {
         true
@@ -2355,7 +2439,8 @@ pub fn xa_trmp_chk_no_proj(ptys: Val, ret: Val, fname: Val, ctx: Val) -> Val {
 }
 
 /// First projection inside a list of type expressions, or nil.
-pub fn xa_trmp_first_proj(stk: Val, ctx: Val) -> Val {
+// local
+fn xa_trmp_first_proj(stk: Val, ctx: Val) -> Val {
     if stk.is_none() {
         None
     } else if pairp(head(stk)).is_none() {
@@ -2384,7 +2469,8 @@ pub fn xa_trmp_generic_cons(hdr: Val, fname: Val, alltp: Val, cps0: Val, ps: Val
 }
 
 /// Full path of `xa-trmp-generic-cons` for a header with `:where` constraints or a program with associated types.
-pub fn xa_trmp_generic_cons_1(hdr: Val, fname: Val, alltp: Val, cps0: Val, ps: Val, ret: Val, ctx: Val) -> Val {
+// local
+fn xa_trmp_generic_cons_1(hdr: Val, fname: Val, alltp: Val, cps0: Val, ps: Val, ret: Val, ctx: Val) -> Val {
     let wc = xa_trmp_where_cons((if pairp(hdr) { xa_trmp_split_where(tail(hdr)) } else { None }), fname, alltp, ctx, None, None, None);
     let mu = nth(1, wc);
     let eqs = nth(2, wc);
@@ -2403,7 +2489,8 @@ pub fn xa_trmp_generic_cons_1(hdr: Val, fname: Val, alltp: Val, cps0: Val, ps: V
 }
 
 /// Both sides of every equality constraint, as one list of types.
-pub fn xa_trmp_eq_types(eqs: Val, acc: Val) -> Val {
+// local
+fn xa_trmp_eq_types(eqs: Val, acc: Val) -> Val {
     if eqs.is_none() {
         acc
     } else {
@@ -2433,7 +2520,8 @@ pub fn xa_trmp_values_want(bnds: Val) -> Val {
 }
 
 /// Marks each element of a type list `"nil"` when absent, for the all-typed test.
-pub fn xa_trmp_nil_marks(ts: Val, acc: Val) -> Val {
+// local
+fn xa_trmp_nil_marks(ts: Val, acc: Val) -> Val {
     if ts.is_none() {
         acc
     } else {
@@ -2442,7 +2530,8 @@ pub fn xa_trmp_nil_marks(ts: Val, acc: Val) -> Val {
 }
 
 /// Rewrites each expression of a list under the same mode map (expected type kept): the branches of an `if`.
-pub fn xa_trmp_rw_keep(xs: Val, env: Val, tps: Val, ctx: Val, st: Val, acc: Val, tacc: Val) -> Val {
+// local
+fn xa_trmp_rw_keep(xs: Val, env: Val, tps: Val, ctx: Val, st: Val, acc: Val, tacc: Val) -> Val {
     if pairp(xs).is_none() {
         vec![reverse(acc), reverse(tacc), st]
     } else {
@@ -2453,7 +2542,8 @@ pub fn xa_trmp_rw_keep(xs: Val, env: Val, tps: Val, ctx: Val, st: Val, acc: Val,
 
 /// Checked matching of a constrained generic's arguments (used when it carries `:where` multi-parameter or
 /// equality constraints), failing at the first contradiction.
-pub fn xa_trmp_match_gargs(ps: Val, tys: Val, tpset: Val, env: Val, fname: Val, i: Val, ctx: Val) -> Val {
+// local
+fn xa_trmp_match_gargs(ps: Val, tys: Val, tpset: Val, env: Val, fname: Val, i: Val, ctx: Val) -> Val {
     if (pairp(ps).is_none() || pairp(tys).is_none()) {
         env
     } else {
@@ -2470,13 +2560,15 @@ pub fn xa_trmp_match_gargs(ps: Val, tys: Val, tpset: Val, env: Val, fname: Val, 
 /// Checks the multi-parameter and equality constraints of one constrained generic call at the binding `benv`:
 /// inside a template an open constraint must be entailed, otherwise each must have an impl; each equality
 /// constraint must hold after projection normalization.
-pub fn xa_trmp_chk_gcons(mu: Val, eqs: Val, benv: Val, tps: Val, ctx: Val, fname: Val) -> Val {
+// local
+fn xa_trmp_chk_gcons(mu: Val, eqs: Val, benv: Val, tps: Val, ctx: Val, fname: Val) -> Val {
     let _m = xa_trmp_chk_gcons_mu(mu, benv, tps, ctx);
     xa_trmp_chk_gcons_eq(eqs, benv, tps, ctx, fname)
 }
 
 /// Multi-parameter constraint loop of `xa-trmp-chk-gcons`.
-pub fn xa_trmp_chk_gcons_mu(mu: Val, benv: Val, tps: Val, ctx: Val) -> Val {
+// local
+fn xa_trmp_chk_gcons_mu(mu: Val, benv: Val, tps: Val, ctx: Val) -> Val {
     if mu.is_none() {
         true
     } else {
@@ -2489,7 +2581,8 @@ pub fn xa_trmp_chk_gcons_mu(mu: Val, benv: Val, tps: Val, ctx: Val) -> Val {
 }
 
 /// Instantiates each type of a list at `benv` and fixes its projections.
-pub fn xa_trmp_fix_list(tys: Val, benv: Val, tps: Val, ctx: Val, acc: Val) -> Val {
+// local
+fn xa_trmp_fix_list(tys: Val, benv: Val, tps: Val, ctx: Val, acc: Val) -> Val {
     if pairp(tys).is_none() {
         reverse(acc)
     } else {
@@ -2498,7 +2591,8 @@ pub fn xa_trmp_fix_list(tys: Val, benv: Val, tps: Val, ctx: Val, acc: Val) -> Va
 }
 
 /// Equality constraint loop of `xa-trmp-chk-gcons`.
-pub fn xa_trmp_chk_gcons_eq(eqs: Val, benv: Val, tps: Val, ctx: Val, fname: Val) -> Val {
+// local
+fn xa_trmp_chk_gcons_eq(eqs: Val, benv: Val, tps: Val, ctx: Val, fname: Val) -> Val {
     if eqs.is_none() {
         true
     } else {
@@ -2514,7 +2608,8 @@ pub fn xa_trmp_chk_gcons_eq(eqs: Val, benv: Val, tps: Val, ctx: Val, fname: Val)
 }
 
 /// True when every synthetic Skolem symbol `__xat_at_*` occurring inside `stk` is declared in caller mode map `tps`.
-pub fn xa_trmp_skolems_bound_p(stk: Val, tps: Val) -> Val {
+// local
+fn xa_trmp_skolems_bound_p(stk: Val, tps: Val) -> Val {
     if stk.is_none() {
         true
     } else {
@@ -2635,7 +2730,8 @@ pub fn xa_trmp_rw_generic(hn: Val, args: Val, tys: Val, tps: Val, ctx: Val, st: 
 
 /// Type parameters no parameter type mentions (return-only), as an AVL set: the only ones the expected type may
 /// fix for a generic whose constraints are all single-parameter (Section 2.6.1 N = 1 parity).
-pub fn xa_trmp_ret_only_set(alltp: Val, ptys: Val, ctx: Val, acc: Val) -> Val {
+// local
+fn xa_trmp_ret_only_set(alltp: Val, ptys: Val, ctx: Val, acc: Val) -> Val {
     if alltp.is_none() {
         acc
     } else if al_truthy(&(xa_trmp_mentions_p(ptys, head(alltp), ctx))) {
@@ -2647,7 +2743,8 @@ pub fn xa_trmp_ret_only_set(alltp: Val, ptys: Val, ctx: Val, acc: Val) -> Val {
 
 /// Closed in-scope constraints of a template or default copy: its unary bounds, its multi-parameter constraints
 /// and the `dc:` constraints Pass A recorded for an inherited default method, under the supertrait closure.
-pub fn xa_trmp_scope_cons(fnlow: Val, g: Val, ctx: Val) -> Val {
+// local
+fn xa_trmp_scope_cons(fnlow: Val, g: Val, ctx: Val) -> Val {
     let dc = xa_avl_get(concat("dc:", fnlow), ctx);
     xa_trmp_close_cons(xa_append_fast(
         if g.is_none() {
@@ -2660,7 +2757,8 @@ pub fn xa_trmp_scope_cons(fnlow: Val, g: Val, ctx: Val) -> Val {
 }
 
 /// Puts one entry into a mode map only when its value is non-nil.
-pub fn xa_trmp_put_some(k: Val, v: Val, tps: Val) -> Val {
+// local
+fn xa_trmp_put_some(k: Val, v: Val, tps: Val) -> Val {
     if v.is_none() {
         tps
     } else {
@@ -2676,7 +2774,8 @@ pub fn xa_trmp_def_tps(fnlow: Val, tps: Val, ctx: Val) -> Val {
 }
 
 /// Equality constraints as `((normalized-projection-key . type) ...)`, the shape `xa-trat-skolemize` reads.
-pub fn xa_trmp_eq_keys(eqs: Val, tps: Val, ctx: Val, acc: Val) -> Val {
+// local
+fn xa_trmp_eq_keys(eqs: Val, tps: Val, ctx: Val, acc: Val) -> Val {
     if eqs.is_none() {
         reverse(acc)
     } else {
@@ -2714,7 +2813,8 @@ pub fn xa_trmp_chk_tps(fnlow: Val, g: Val, tps0: Val, ctx: Val) -> Val {
 /// Every projection `(Assoc T ...)` an in-scope constraint induces (one per associated type of its trait), so a
 /// check copy declares a synthetic parameter for a projection a called method returns without the template ever
 /// writing it.
-pub fn xa_trmp_cons_projs(cs: Val, ctx: Val, acc: Val) -> Val {
+// local
+fn xa_trmp_cons_projs(cs: Val, ctx: Val, acc: Val) -> Val {
     if pairp(cs).is_none() {
         acc
     } else {
@@ -2728,7 +2828,8 @@ pub fn xa_trmp_cons_projs(cs: Val, ctx: Val, acc: Val) -> Val {
 }
 
 /// `(assoc . args)` for each associated type declaration of a list.
-pub fn xa_trmp_assoc_apps(as_: Val, args: Val, acc: Val) -> Val {
+// local
+fn xa_trmp_assoc_apps(as_: Val, args: Val, acc: Val) -> Val {
     if pairp(as_).is_none() {
         acc
     } else {
@@ -2737,7 +2838,8 @@ pub fn xa_trmp_assoc_apps(as_: Val, args: Val, acc: Val) -> Val {
 }
 
 /// Right-hand sides of equality constraints `((projection . T) ...)`.
-pub fn xa_trmp_eq_rhs(eqs: Val, acc: Val) -> Val {
+// local
+fn xa_trmp_eq_rhs(eqs: Val, acc: Val) -> Val {
     if pairp(eqs).is_none() {
         acc
     } else {
@@ -2746,7 +2848,8 @@ pub fn xa_trmp_eq_rhs(eqs: Val, acc: Val) -> Val {
 }
 
 /// Normalizes each type of a list, the type parameters of `tps` protected (`xa-trmp-norm-prot`).
-pub fn xa_trmp_norm_list(tys: Val, tps: Val, ctx: Val, acc: Val) -> Val {
+// local
+fn xa_trmp_norm_list(tys: Val, tps: Val, ctx: Val, acc: Val) -> Val {
     if tys.is_none() {
         reverse(acc)
     } else {
@@ -2766,13 +2869,15 @@ pub fn xa_trmp_norm_prot(ty: Val, tps: Val, ctx: Val) -> Val {
 }
 
 /// Reserved placeholder prefix of a protected type parameter (`__xat_` names are reserved to the compiler).
-pub fn xa_trmp_tv_pfx() -> Val {
+// local
+fn xa_trmp_tv_pfx() -> Val {
     "__xat_tv_"
 }
 
 /// Replaces each type parameter of `tps` inside a type by its placeholder; a `(struct X)` reference names a
 /// declared type and is kept.
-pub fn xa_trmp_tv_hide(ty: Val, tps: Val) -> Val {
+// local
+fn xa_trmp_tv_hide(ty: Val, tps: Val) -> Val {
     if ty.is_none() {
         ty
     } else if symbolp(ty) {
@@ -2794,12 +2899,14 @@ pub fn xa_trmp_tv_hide(ty: Val, tps: Val) -> Val {
 }
 
 /// Indirection keeping `xa-trmp-tv-hide` free of non-tail direct self-recursion.
-pub fn xa_trmp_tv_hide1(ty: Val, tps: Val) -> Val {
+// local
+fn xa_trmp_tv_hide1(ty: Val, tps: Val) -> Val {
     xa_trmp_tv_hide(ty, tps)
 }
 
 /// Restores every placeholder of `xa-trmp-tv-hide` to its type parameter.
-pub fn xa_trmp_tv_unhide(ty: Val) -> Val {
+// local
+fn xa_trmp_tv_unhide(ty: Val) -> Val {
     if ty.is_none() {
         ty
     } else if symbolp(ty) {
@@ -2819,7 +2926,8 @@ pub fn xa_trmp_tv_unhide(ty: Val) -> Val {
 }
 
 /// Indirection keeping `xa-trmp-tv-unhide` free of non-tail direct self-recursion.
-pub fn xa_trmp_tv_unhide1(ty: Val) -> Val {
+// local
+fn xa_trmp_tv_unhide1(ty: Val) -> Val {
     xa_trmp_tv_unhide(ty)
 }
 
@@ -2856,7 +2964,8 @@ pub fn xa_trmp_spec_tps(fnlow: Val, g: Val, tyenv: Val, tps0: Val, ctx: Val) -> 
 }
 
 /// Instantiates the arguments of each constraint of a list at a substitution.
-pub fn xa_trmp_subst_cons(cs: Val, env: Val, acc: Val) -> Val {
+// local
+fn xa_trmp_subst_cons(cs: Val, env: Val, acc: Val) -> Val {
     if cs.is_none() {
         reverse(acc)
     } else {
@@ -2865,7 +2974,8 @@ pub fn xa_trmp_subst_cons(cs: Val, env: Val, acc: Val) -> Val {
 }
 
 /// Substitutes every type of a list.
-pub fn xa_trmp_subst_all(tys: Val, env: Val, acc: Val) -> Val {
+// local
+fn xa_trmp_subst_all(tys: Val, env: Val, acc: Val) -> Val {
     if pairp(tys).is_none() {
         reverse(acc)
     } else {
@@ -2891,7 +3001,8 @@ pub fn xa_trmp_meta2_trait(tlow: Val, trec: Val) -> Val {
 }
 
 /// Method tuples of a meta2 trait record (the contract slot always present).
-pub fn xa_trmp_meta2_methods(recs: Val, acc: Val) -> Val {
+// local
+fn xa_trmp_meta2_methods(recs: Val, acc: Val) -> Val {
     if recs.is_none() {
         reverse(acc)
     } else {
@@ -2904,7 +3015,8 @@ pub fn xa_trmp_meta2_methods(recs: Val, acc: Val) -> Val {
 }
 
 /// Associated type tuples `("<assoc>" ("<bound>" ...))` of a meta2 trait record.
-pub fn xa_trmp_meta2_assocs(as_: Val, acc: Val) -> Val {
+// local
+fn xa_trmp_meta2_assocs(as_: Val, acc: Val) -> Val {
     if as_.is_none() {
         reverse(acc)
     } else {
@@ -2913,7 +3025,8 @@ pub fn xa_trmp_meta2_assocs(as_: Val, acc: Val) -> Val {
 }
 
 /// Names of the methods of a trait that carry a default body.
-pub fn xa_trmp_defaulted(recs: Val, acc: Val) -> Val {
+// local
+fn xa_trmp_defaulted(recs: Val, acc: Val) -> Val {
     if recs.is_none() {
         reverse(acc)
     } else if (xa_nth_safe(7, head(recs))).is_none() {
@@ -2998,7 +3111,8 @@ pub fn xa_trmp_meta2_impl(f: Val, ctx: Val) -> Val {
 
 /// A concrete impl's published method list extended with the trait's defaulted methods the impl inherits (their
 /// helpers are compiled in this unit too); a parameterized impl's inherited methods are per-instance templates.
-pub fn xa_trmp_iface_inh_methods(ms: Val, tlow: Val, comp: Val, pimpl: Val, ctx: Val) -> Val {
+// local
+fn xa_trmp_iface_inh_methods(ms: Val, tlow: Val, comp: Val, pimpl: Val, ctx: Val) -> Val {
     let r = (if al_truthy(&(pimpl)) { None } else { xa_trmp_trec(tlow, ctx) });
     if r.is_none() {
         ms
@@ -3121,7 +3235,8 @@ pub fn xa_trmp_inh_stubs(f: Val, h: Val, tf: Val) -> Val {
 }
 
 /// Adds each `("<assoc>" T)` binding to a substitution under its lowercase name and its unqualified base name.
-pub fn xa_trmp_bind_env(bs: Val, env: Val) -> Val {
+// local
+fn xa_trmp_bind_env(bs: Val, env: Val) -> Val {
     if bs.is_none() {
         env
     } else {
@@ -3134,7 +3249,8 @@ pub fn xa_trmp_bind_env(bs: Val, env: Val) -> Val {
 }
 
 /// One `def` per default member of a trait body the impl does not define.
-pub fn xa_trmp_inh_stub_loop(ms: Val, have: Val, tlow: Val, comp: Val, env: Val, sg: Val, acc: Val) -> Val {
+// local
+fn xa_trmp_inh_stub_loop(ms: Val, have: Val, tlow: Val, comp: Val, env: Val, sg: Val, acc: Val) -> Val {
     if pairp(ms).is_none() {
         reverse(acc)
     } else {
@@ -3194,7 +3310,8 @@ pub fn xa_trmp_iface_pats(tys: Val, ivs: Val, acc: Val) -> Val {
 }
 
 /// Mangled component of published patterns, the parameterized-impl naming contract.
-pub fn xa_trmp_iface_pcomp(pats: Val, acc: Val) -> Val {
+// local
+fn xa_trmp_iface_pcomp(pats: Val, acc: Val) -> Val {
     if pats.is_none() {
         acc
     } else {
@@ -3312,7 +3429,8 @@ pub fn xa_trmp_seed_trait2(f: Val, ctx: Val) -> Val {
 }
 
 /// Method records of a seeded meta2 trait.
-pub fn xa_trmp_seed_methods2(ms: Val, tps: Val, acc: Val) -> Val {
+// local
+fn xa_trmp_seed_methods2(ms: Val, tps: Val, acc: Val) -> Val {
     if ms.is_none() {
         reverse(acc)
     } else {
@@ -3336,7 +3454,8 @@ pub fn xa_trmp_seed_methods2(ms: Val, tps: Val, acc: Val) -> Val {
 }
 
 /// Associated type declarations of a seeded meta2 trait.
-pub fn xa_trmp_seed_assocs(as_: Val, acc: Val) -> Val {
+// local
+fn xa_trmp_seed_assocs(as_: Val, acc: Val) -> Val {
     if as_.is_none() {
         reverse(acc)
     } else {
@@ -3345,7 +3464,8 @@ pub fn xa_trmp_seed_assocs(as_: Val, acc: Val) -> Val {
 }
 
 /// Internal pattern of one published pattern.
-pub fn xa_trmp_unpub_pat(p: Val) -> Val {
+// local
+fn xa_trmp_unpub_pat(p: Val) -> Val {
     if stringp(p) {
         vec![sym("c"), string_to_symbol(p)]
     } else if pairp(p) {
@@ -3356,7 +3476,8 @@ pub fn xa_trmp_unpub_pat(p: Val) -> Val {
 }
 
 /// Internal patterns of a published pattern list.
-pub fn xa_trmp_unpub_pats(ps: Val, acc: Val) -> Val {
+// local
+fn xa_trmp_unpub_pats(ps: Val, acc: Val) -> Val {
     if ps.is_none() {
         reverse(acc)
     } else {
@@ -3365,7 +3486,8 @@ pub fn xa_trmp_unpub_pats(ps: Val, acc: Val) -> Val {
 }
 
 /// Target type expression one published pattern stands for (display and component computation).
-pub fn xa_trmp_pat_type(p: Val) -> Val {
+// local
+fn xa_trmp_pat_type(p: Val) -> Val {
     if stringp(p) {
         string_to_symbol(p)
     } else if pairp(p) {
@@ -3376,7 +3498,8 @@ pub fn xa_trmp_pat_type(p: Val) -> Val {
 }
 
 /// Display tuple of published patterns.
-pub fn xa_trmp_pat_types(ps: Val, acc: Val) -> Val {
+// local
+fn xa_trmp_pat_types(ps: Val, acc: Val) -> Val {
     if ps.is_none() {
         reverse(acc)
     } else {
@@ -3430,7 +3553,8 @@ pub fn xa_trmp_super_spec_names(sp: Val, acc: Val) -> Val {
 }
 
 /// Names of each applied header of a supertrait list.
-pub fn xa_trmp_super_spec_list(es: Val, acc: Val) -> Val {
+// local
+fn xa_trmp_super_spec_list(es: Val, acc: Val) -> Val {
     if pairp(es).is_none() {
         acc
     } else if (pairp(head(es)) && symbolp(head(head(es))) && (!head(head(es)).is_none())) {
@@ -3451,7 +3575,8 @@ pub fn xa_trmp_seed_note_old(f: Val, trec: Val, ctx: Val) -> Val {
 }
 
 /// `((var trait-disp ...) ...)` declarations of a seeded parameterized impl.
-pub fn xa_trmp_seed_ivars(es: Val, acc: Val) -> Val {
+// local
+fn xa_trmp_seed_ivars(es: Val, acc: Val) -> Val {
     if es.is_none() {
         reverse(acc)
     } else {
@@ -3460,7 +3585,8 @@ pub fn xa_trmp_seed_ivars(es: Val, acc: Val) -> Val {
 }
 
 /// `((assoc . type) ...)` bindings of a seeded impl.
-pub fn xa_trmp_seed_binds(es: Val, acc: Val) -> Val {
+// local
+fn xa_trmp_seed_binds(es: Val, acc: Val) -> Val {
     if es.is_none() {
         reverse(acc)
     } else {
@@ -3470,7 +3596,8 @@ pub fn xa_trmp_seed_binds(es: Val, acc: Val) -> Val {
 
 /// Fails when a call would instantiate a parameterized impl seeded from a sibling unit that published no template
 /// (`__xa_pimpl_meta`) for it, with the sibling's refusal reason when it recorded one.
-pub fn xa_trmp_chk_not_seeded(rec: Val, tdisp: Val, tlow: Val, ctx: Val) -> Val {
+// local
+fn xa_trmp_chk_not_seeded(rec: Val, tdisp: Val, tlow: Val, ctx: Val) -> Val {
     if (nth(4, rec)).is_none() {
         let why = xa_trxu_pimpl_refusal(tlow, xa_trmp_patterns_comp(nth(0, rec), None), ctx);
         if al_truthy(&(why)) {
@@ -3485,7 +3612,8 @@ pub fn xa_trmp_chk_not_seeded(rec: Val, tdisp: Val, tlow: Val, ctx: Val) -> Val 
 
 /// Cross-unit default rule: an impl of a seeded trait defines every defaulted method itself unless the trait's unit
 /// published the default (`__xa_tdef_meta`, inherited through `xa-trxu-inherit-x`).
-pub fn xa_trmp_chk_seeded_defaults(dl: Val, seen: Val, tdisp: Val, tlow: Val, ctx: Val) -> Val {
+// local
+fn xa_trmp_chk_seeded_defaults(dl: Val, seen: Val, tdisp: Val, tlow: Val, ctx: Val) -> Val {
     if pairp(dl).is_none() {
         true
     } else if (al_truthy(&(xa_sb_has_p(head(dl), seen))) ||

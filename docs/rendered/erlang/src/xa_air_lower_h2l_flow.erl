@@ -1,6 +1,6 @@
 % [Alien pure view (erlang) | 229 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_h2l_f64_site_p/2, xa_air_h2l_prop_param_kinds/3, xa_air_h2l_mark_inst_blkrefs/2, xa_air_h2l_mp_edges_arity_p/2, xa_air_h2l_mp_edges_vecs/2, xa_air_h2l_mp_cands/6, xa_air_h2l_mp_cset_params/3, xa_air_h2l_mp_cset/3, xa_air_h2l_mp_kind/1, xa_air_h2l_mp_num_fam_p/1, xa_air_h2l_mp_list_fam_p/1, xa_air_h2l_mp_vec_fam_p/1, xa_air_h2l_mp_arg_kind/4, xa_air_h2l_mp_meet/2, xa_air_h2l_mp_edges_meet/6, xa_air_h2l_mp_update_params/7, xa_air_h2l_mp_pass/5, xa_air_h2l_mp_fix/5, xa_air_h2l_mp_merge/3, xa_air_h2l_prop_multi_pred/4, xa_air_h2l_is_f64_consumer_op_p/5, xa_air_h2l_is_f64_box_cand_p/8, xa_air_h2l_mark_vars_stk/3, xa_air_h2l_mark_f64_arg/10, xa_air_h2l_scan_f64_uses_insts/10, xa_air_h2l_fp_mark_edge_args/7, xa_air_h2l_fp_mark_term/7, xa_air_h2l_scan_f64_uses_blks/11, xa_air_h2l_build_elide_set/3, xa_air_h2l_localf_prune/4, xa_air_h2l_localf_prune_insts/4, xa_air_h2l_localf_prune_ops/3, xa_air_h2l_merge_maps/3, xa_air_h2l_fp_bparams/4, xa_air_h2l_fp_all_vars_p/1, xa_air_h2l_fp_args_known_p/3, xa_air_h2l_fp_cand_params/3, xa_air_h2l_fp_bad_ops/3, xa_air_h2l_fp_bin_opnd/6, xa_air_h2l_fp_scan_insts/8, xa_air_h2l_fp_edge_uses/5, xa_air_h2l_fp_scan_term/5, xa_air_h2l_fp_exit_op_p/1, xa_air_h2l_fp_term_succs/2, xa_air_h2l_fp_blk_succs/1, xa_air_h2l_fp_er_pass/5, xa_air_h2l_fp_er/4, xa_air_h2l_fp_er_reach/5, xa_air_h2l_fp_evs/3, xa_air_h2l_fp_evs_of/4, xa_air_h2l_fp_mat_bad/11, xa_air_h2l_fp_pair_bad/8, xa_air_h2l_fp_clash_all/7, xa_air_h2l_fp_clash/7, xa_air_h2l_fp_al_clash/6, xa_air_h2l_fp_al_clash1/6, xa_air_h2l_fp_resolve/4, xa_air_h2l_fp_inter/3, xa_air_h2l_fp_drop_name/3, xa_air_h2l_fp_anc_map/3, xa_air_h2l_fp_anc/3, xa_air_h2l_fp_edges/5, xa_air_h2l_fp_edges_ops/3, xa_air_h2l_fp_edge_pairs/4, xa_air_h2l_fp_rdeps/7, xa_air_h2l_fp_rdeps_pairs/4, xa_air_h2l_fp_al_get/3, xa_air_h2l_fp_al_add/4, xa_air_h2l_fp_al_pass/10, xa_air_h2l_fp_al_edge/8, xa_air_h2l_fp_al_r1/6, xa_air_h2l_fp_al_r2/9, xa_air_h2l_fp_pair_name_p/2, xa_air_h2l_fp_al_fix/9, xa_air_h2l_fp_cand_blks/7, xa_air_h2l_fp_cand_blk_ps/6, xa_air_h2l_fp_ev_bad/12, xa_air_h2l_fp_scan_blks/14, xa_air_h2l_fp_mat_cands/3, xa_air_h2l_fp_keep/4, xa_air_h2l_fp_prune/4, xa_air_h2l_fp_all_in_p/2, xa_air_h2l_fp_prune_fix/2, xa_air_h2l_fp_memo_fix/4, xa_air_h2l_fp_memo_pass/5, xa_air_h2l_fp_any_in_p/2, xa_air_h2l_fp_only_kept/3, xa_air_h2l_fp_names/5, xa_air_h2l_fp_block_params/4, xa_air_h2l_fp_edge_arg/4, xa_air_h2l_fp_edge_args/6, xa_air_h2l_fp_term_ops/5, xa_air_h2l_fp_close/4, xa_air_h2l_fp_mat_blk/3, xa_air_h2l_fp_mat_one/3, xa_air_h2l_insts_loop/6, xa_air_h2l_blks_loop/8, xa_air_h2l_fp_mat_vt/3, xa_air_h2l_blks_loop_term/12, xa_air_h2l_emit_shared_trap_blks/2, xa_air_h2l_vs_root/2, xa_air_h2l_vs_const_idx/3, xa_air_h2l_vs_tlen_rt_p/1, xa_air_h2l_vs_len_kt/1, xa_air_h2l_vs_tag_kt/1, xa_air_h2l_vs_kind_tags/0, xa_air_h2l_vs_tref_rt_p/1, xa_air_h2l_vs_neg_idx/3, xa_air_h2l_vs_desc/5, xa_air_h2l_vs_fbip_p/2, xa_air_h2l_vs_key/3, xa_air_h2l_vs_def_inst/3, xa_air_h2l_vs_rel/1, xa_air_h2l_vs_flip/1, xa_air_h2l_vs_raise/3, xa_air_h2l_vs_exact_key/2, xa_air_h2l_vs_set_exact/4, xa_air_h2l_vs_exact_get/3, xa_air_h2l_vs_exact_any/3, xa_air_h2l_vs_exact_any_kind/2, xa_air_h2l_vs_bound/3, xa_air_h2l_vs_cond_fact/6, xa_air_h2l_vs_edge_fact/7, xa_air_h2l_vs_cmp_truth/6, xa_air_h2l_vs_plain_cond_root/4, xa_air_h2l_vs_edge_plain/6, xa_air_h2l_vs_dyn_vec_root/2, xa_air_h2l_vs_vn_args/4, xa_air_h2l_vs_vload_slot/2, xa_air_h2l_vs_call_clobbers_p/1, xa_air_h2l_vs_vne_get/3, xa_air_h2l_vs_reuse_p/3, xa_air_h2l_vs_gen_prev/3, xa_air_h2l_vs_insts/13, xa_air_h2l_bce_mem_p/2, xa_air_h2l_bce_any_mem_p/2, xa_air_h2l_bce_union/2, xa_air_h2l_bce_class/2, xa_air_h2l_bce_put_class/3, xa_air_h2l_bce_eqlen/3, xa_air_h2l_bce_minlen_loop/3, xa_air_h2l_bce_minlen/2, xa_air_h2l_bce_add_ub/3, xa_air_h2l_bce_add_kb/3, xa_air_h2l_bce_add_ge0/2, xa_air_h2l_bce_const/3, xa_air_h2l_bce_ge0_p/5, xa_air_h2l_bce_bounded_p/2, xa_air_h2l_bce_cint/3, xa_air_h2l_bce_idx_const/5, xa_air_h2l_bce_idx_len/5, xa_air_h2l_bce_cond_fact/7, xa_air_h2l_bce_cmp_fact/10, xa_air_h2l_bce_add_fact/6, xa_air_h2l_bce_var_read/5, xa_air_h2l_bce_var_read_ops/5, xa_air_h2l_bce_inb_p/3, xa_air_h2l_bce_induct/9, xa_air_h2l_bce_induct_params/11, xa_air_h2l_bce_induct_edges/9, xa_air_h2l_bce_induct_args/8, xa_air_h2l_bce_back_arg_p/5, xa_air_h2l_bce_obl_fail/6, xa_air_lin_ok_p/1, xa_air_lin_add_term/4, xa_air_lin_eval_stk/8, xa_air_lin_sub_ts/2, xa_air_lin_sub/3, xa_air_lin_record_ge/2, xa_air_h2l_bce_param_facts/3, xa_air_h2l_bce_param_fact_list/4, xa_air_h2l_bce_len_exact/6, xa_air_h2l_bce_kt_kind/1, xa_air_h2l_bce_kind_proven_p/4, xa_air_h2l_vs_dom_below_p/5, xa_air_h2l_vs_fwd_edge_p/5, xa_air_h2l_vs_walk/13, xa_air_h2l_vs_fix_walk/11, xa_air_h2l_vs_analyze/5, xa_air_h2l_vs_plain_p/2, xa_air_h2l_vs_hdr_get/2, xa_air_h2l_vs_hdr/2, xa_air_h2l_vs_len_known/2, xa_air_h2l_vs_negk/2, xa_air_h2l_vs_inb_p/2, xa_air_h2l_vs_enter/2, xa_air_h2l_fuse_blocks/5, xa_air_h2l_fuse_cands/7, xa_air_h2l_fuse_cand/4, xa_air_h2l_fuse_cvars/3, xa_air_h2l_fuse_uses/5, xa_air_h2l_fuse_uses_insts/5, xa_air_h2l_fuse_count_ops/3, xa_air_h2l_fuse_keep/4, xa_air_h2l_emit_is_br/2, xa_air_h2l_emit_subtag_br/6, xa_air_h2l_vs_with/3, xa_air_h2l_vs_leave/2, xa_air_h2l_fn_with_data/2, xa_air_h2l_fn_core/3, xa_air_h2l_fns_loop/3, xa_air_h2l_mod/1, xa_air_h2l_st_sz_wasm_p/1, xa_air_h2l_emit_subtag_vec/4, xa_air_h2l_emit_gen_cmp_rt/5, xa_air_lower_to_l_mod_forms/3]).
+-export([xa_air_h2l_f64_site_p/2, xa_air_h2l_mark_inst_blkrefs/2, xa_air_h2l_mp_edges_arity_p/2, xa_air_h2l_mark_vars_stk/3, xa_air_h2l_mark_f64_arg/10, xa_air_h2l_fp_mark_term/7, xa_air_h2l_build_elide_set/3, xa_air_h2l_merge_maps/3, xa_air_h2l_fp_bparams/4, xa_air_h2l_fp_all_vars_p/1, xa_air_h2l_fp_er/4, xa_air_h2l_fp_evs_of/4, xa_air_h2l_fp_mat_bad/11, xa_air_h2l_fp_anc_map/3, xa_air_h2l_fp_edges/5, xa_air_h2l_fp_rdeps/7, xa_air_h2l_fp_pair_name_p/2, xa_air_h2l_fp_al_fix/9, xa_air_h2l_fp_cand_blks/7, xa_air_h2l_fp_ev_bad/12, xa_air_h2l_fp_scan_blks/14, xa_air_h2l_fp_mat_cands/3, xa_air_h2l_fp_keep/4, xa_air_h2l_fp_prune_fix/2, xa_air_h2l_fp_memo_fix/4, xa_air_h2l_fp_any_in_p/2, xa_air_h2l_fp_only_kept/3, xa_air_h2l_fp_block_params/4, xa_air_h2l_fp_close/4, xa_air_h2l_fp_mat_blk/3, xa_air_h2l_blks_loop/8, xa_air_h2l_fp_mat_vt/3, xa_air_h2l_vs_root/2, xa_air_h2l_vs_tlen_rt_p/1, xa_air_h2l_vs_tag_kt/1, xa_air_h2l_vs_tref_rt_p/1, xa_air_h2l_vs_desc/5, xa_air_h2l_vs_fbip_p/2, xa_air_h2l_vs_def_inst/3, xa_air_h2l_vs_raise/3, xa_air_h2l_vs_set_exact/4, xa_air_h2l_bce_mem_p/2, xa_air_h2l_bce_union/2, xa_air_h2l_bce_eqlen/3, xa_air_h2l_bce_add_ub/3, xa_air_h2l_bce_const/3, xa_air_h2l_bce_cond_fact/7, xa_air_h2l_bce_cmp_fact/10, xa_air_h2l_bce_var_read/5, xa_air_h2l_bce_induct_params/11, xa_air_h2l_bce_back_arg_p/5, xa_air_h2l_bce_obl_fail/6, xa_air_lin_ok_p/1, xa_air_lin_add_term/4, xa_air_lin_eval_stk/8, xa_air_lin_sub_ts/2, xa_air_lin_sub/3, xa_air_lin_record_ge/2, xa_air_h2l_bce_param_fact_list/4, xa_air_h2l_vs_analyze/5, xa_air_h2l_vs_plain_p/2, xa_air_h2l_vs_hdr_get/2, xa_air_h2l_vs_hdr/2, xa_air_h2l_vs_len_known/2, xa_air_h2l_vs_negk/2, xa_air_h2l_vs_inb_p/2, xa_air_h2l_vs_enter/2, xa_air_h2l_fn_with_data/2, xa_air_h2l_fn_core/3, xa_air_h2l_mod/1, xa_air_h2l_st_sz_wasm_p/1, xa_air_h2l_emit_subtag_vec/4, xa_air_h2l_emit_gen_cmp_rt/5, xa_air_lower_to_l_mod_forms/3]).
 
 %% Keep function-signature names reserved even in parsed AIR where only block parameters are indexed.
 % local
@@ -71,6 +71,7 @@ xa_air_h2l_f64_site_p(Op, Args) ->
 
 %% Propagate known kinds (fixnum immediates or typed variables) from a single predecessor's branch
 %% arguments to target block parameters.
+% local
 xa_air_h2l_prop_param_kinds(Params, Args, KindMap) ->
     case ((Params =:= nil orelse Params =:= []) orelse (Args =:= nil orelse Args =:= [])) of
         true -> KindMap;
@@ -171,6 +172,7 @@ xa_air_h2l_mp_edges_arity_p(Edges, Np) ->
     end.
 
 %% Convert recorded edge list `((src . args) ...)` into a list of argument vectors for O(1) param indexing.
+% local
 xa_air_h2l_mp_edges_vecs(Edges, Acc) ->
     case (Edges =:= nil orelse Edges =:= []) of
         true -> lists:reverse(Acc);
@@ -179,6 +181,7 @@ xa_air_h2l_mp_edges_vecs(Edges, Acc) ->
 
 %% Param blocks eligible for edge-based kind inference: (bname params edge-vecs) in forward block order for each
 %% non-entry, non-handler block that no instruction operand names and whose recorded edges all pass one arg per param.
+% local
 xa_air_h2l_mp_cands(Blocks, B, Nb, Emap, Irefs, Acc) ->
     case (B >= Nb) of
         true -> lists:reverse(Acc);
@@ -218,6 +221,7 @@ xa_air_h2l_mp_cands(Blocks, B, Nb, Emap, Irefs, Acc) ->
     end.
 
 %% Add the val-typed params of one candidate block that have no kind yet to the candidate set.
+% local
 xa_air_h2l_mp_cset_params(Ps, KindMap, Acc) ->
     case (Ps =:= nil orelse Ps =:= []) of
         true -> Acc;
@@ -234,6 +238,7 @@ xa_air_h2l_mp_cset_params(Ps, KindMap, Acc) ->
     end.
 
 %% Set of all not-yet-kinded params of the candidate blocks.
+% local
 xa_air_h2l_mp_cset(Cands, KindMap, Acc) ->
     case (Cands =:= nil orelse Cands =:= []) of
         true -> Acc;
@@ -249,6 +254,7 @@ xa_air_h2l_mp_cset(Cands, KindMap, Acc) ->
 %% vector family, strings, symbols, maps and typed vectors; the `str`/`sym` kind aliases of `h.check` canonicalize),
 %% else nil. A param every edge feeds a boxed `f64` (an `if`/`cond` join of f64 arms, a loop-carried float) becomes an
 %% `f64` param: its consumers take the inline unboxed path and `xa-air-h2l-fp-select` may unbox it entirely.
+% local
 xa_air_h2l_mp_kind(K) ->
     case (K =:= "str") of
         true -> "string";
@@ -282,6 +288,7 @@ xa_air_h2l_mp_kind(K) ->
     end.
 
 %% True for the members of the numeric family (`fix`, `bigint`, `int`, `f64`, `number`).
+% local
 xa_air_h2l_mp_num_fam_p(K) ->
     case xa_air_l_int_kind_p(K) of
         AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
@@ -290,10 +297,12 @@ xa_air_h2l_mp_num_fam_p(K) ->
     end.
 
 %% True for the members of the list family (`pair`, `nil`, `list`).
+% local
 xa_air_h2l_mp_list_fam_p(K) ->
     ((K =:= "pair") orelse (K =:= "nil") orelse (K =:= "list")).
 
 %% True for the members of the vector family (every one a tag-5 object with subtag 104, 120 or 152).
+% local
 xa_air_h2l_mp_vec_fam_p(K) ->
     ((K =:= "vec") orelse
         (K =:= "struct") orelse
@@ -302,6 +311,7 @@ xa_air_h2l_mp_vec_fam_p(K) ->
 
 %% Kind of one edge argument under the current assumption: a propagated kind (`xa-air-h2l-mp-kind`; fixnum literals
 %% count as "fix"), 'top (undecided candidate param) or 'none.
+% local
 xa_air_h2l_mp_arg_kind(A, KindMap, Cset, Pk) ->
     Tg = xa_air_v_op_tag(A),
     case (Tg =:= 'imm-i') of
@@ -338,6 +348,7 @@ xa_air_h2l_mp_arg_kind(A, KindMap, Cset, Pk) ->
 
 %% Lattice join of edge kinds: 'top is the identity, 'none absorbs, equal kinds stay, two members of the list or vector
 %% family widen to `list` or `vec`, and any other pair is 'none.
+% local
 xa_air_h2l_mp_meet(Acc, K) ->
     case (K =:= top) of
         true -> Acc;
@@ -366,6 +377,7 @@ xa_air_h2l_mp_meet(Acc, K) ->
     end.
 
 %% Meet of argument j over every edge argument vector.
+% local
 xa_air_h2l_mp_edges_meet(Edges, J, KindMap, Cset, Pk, Acc) ->
     case ((Edges =:= nil orelse Edges =:= []) orelse (Acc =:= none)) of
         true -> Acc;
@@ -382,6 +394,7 @@ xa_air_h2l_mp_edges_meet(Edges, J, KindMap, Cset, Pk, Acc) ->
 
 %% Re-evaluate the candidate params of one block; returns (pk . changed). States only descend (top -> kind -> family
 %% kind -> none), so params already at `'none` are skipped immediately.
+% local
 xa_air_h2l_mp_update_params(Ps, J, Edges, KindMap, Cset, Pk, Changed) ->
     case (Ps =:= nil orelse Ps =:= []) of
         true -> al_cons(Pk, Changed);
@@ -417,6 +430,7 @@ xa_air_h2l_mp_update_params(Ps, J, Edges, KindMap, Cset, Pk, Changed) ->
     end.
 
 %% One pass over all candidate blocks; returns (pk . changed).
+% local
 xa_air_h2l_mp_pass(Cands, KindMap, Cset, Pk, Changed) ->
     case (Cands =:= nil orelse Cands =:= []) of
         true -> al_cons(Pk, Changed);
@@ -427,6 +441,7 @@ xa_air_h2l_mp_pass(Cands, KindMap, Cset, Pk, Changed) ->
     end.
 
 %% Iterate passes to the greatest fixpoint; a run that has not converged within `iters` passes infers nothing.
+% local
 xa_air_h2l_mp_fix(Cands, KindMap, Cset, Pk, Iters) ->
     R = xa_air_h2l_mp_pass(Cands, KindMap, Cset, Pk, nil),
     case al_null(al_cdr(R)) of
@@ -438,6 +453,7 @@ xa_air_h2l_mp_fix(Cands, KindMap, Cset, Pk, Iters) ->
     end.
 
 %% Copy the params that settled on a concrete kind into the kind map.
+% local
 xa_air_h2l_mp_merge(Ks, Pk, KindMap) ->
     case (Ks =:= nil orelse Ks =:= []) of
         true -> KindMap;
@@ -457,6 +473,7 @@ xa_air_h2l_mp_merge(Ks, Pk, KindMap) ->
 %% every incoming terminator edge passes, with params passed around a cycle optimistically assumed to agree until some
 %% edge disagrees (`sc` is the edge pair from xa-air-h2l-scan-meta). Lets h2l drop tag checks on loop-carried typed counters,
 %% accumulators and lists (a `list` param tested non-nil is a pair).
+% local
 xa_air_h2l_prop_multi_pred(Blocks, Nb, Sc, KindMap) ->
     Cands = xa_air_h2l_mp_cands(Blocks, 1, Nb, al_car(Sc), al_cdr(Sc), nil),
     Cset = xa_air_h2l_mp_cset(Cands, KindMap, #{}),
@@ -470,6 +487,7 @@ xa_air_h2l_prop_multi_pred(Blocks, Nb, Sc, KindMap) ->
 %% Classify an instruction as an inline unboxed-f64 consumer (`'unbox`, `'sqrt` (one f64 operand: `f64sqrt`,
 %% `f64->bits`, `f64->int` or `int`), `'f64-to-str`, `'f64-set`, `'f64-push` (an inline float append), `'bin` or the
 %% `f64-vec-axpy` / `f64-vec-scale` scalar kinds of `xa-air-h2l-f64v-sc-site`) that can read `f64-unbox-map` directly.
+% local
 xa_air_h2l_is_f64_consumer_op_p(Op, Args, Dsts, Attrs, Valtbl) ->
     case ((Op =:= "h.f64.unbox") andalso
         (xa_list_len(Args) =:= 1) andalso
@@ -546,6 +564,7 @@ xa_air_h2l_is_f64_consumer_op_p(Op, Args, Dsts, Attrs, Valtbl) ->
 
 %% Check whether an instruction produces a boxed `f64` (`h.f64.box`, known-f64 `f64` math/sqrt, `rt_b_f64`, a
 %% typed `f64-vec` element read, or `f64-vec-sum` / `f64-vec-dot`) eligible for box elision.
+% local
 xa_air_h2l_is_f64_box_cand_p(Op, Args, OrigArgs, Dsts, Attrs, Valtbl, Blocks, Kmap) ->
     case (not ((is_list(Dsts) andalso Dsts =/= []) andalso al_null(al_cdr(Dsts)))) of
         true -> nil;
@@ -734,6 +753,7 @@ xa_air_h2l_mark_f64_arg(Opnd, OrigOpnd, B, OtherOp, OtherOrigOp, IsBin, DefBlk, 
 
 %% Scan a block's instructions to mark every SSA value that escapes an intra-block unboxed f64 consumer
 %% as `must-box`.
+% local
 xa_air_h2l_scan_f64_uses_insts(Insts, I, N, B, Valtbl, Subst, DefBlk, Kmap, Pbox, MustBox) ->
     case (I >= N) of
         true -> MustBox;
@@ -890,6 +910,7 @@ xa_air_h2l_scan_f64_uses_insts(Insts, I, N, B, Valtbl, Subst, DefBlk, Kmap, Pbox
 
 %% Mark the edge arguments of one `blk-ref` as `must-box`, except an argument defined in this block `b` that flows into
 %% an unboxed f64 parameter (`conv`): its raw value is still in the block's `f64-unbox-map` at the terminator.
+% local
 xa_air_h2l_fp_mark_edge_args(Args, Qs, B, Subst, DefBlk, Conv, MustBox) ->
     case (Args =:= nil orelse Args =:= []) of
         true -> MustBox;
@@ -978,6 +999,7 @@ xa_air_h2l_fp_mark_term(Ops, B, Subst, DefBlk, Conv, Bpm, MustBox) ->
 
 %% Scan all instructions and terminators of a function to compute the complete `must-box` set for f64
 %% box-elision analysis.
+% local
 xa_air_h2l_scan_f64_uses_blks(Blocks, B, Nb, Valtbl, Subst, DefBlk, Kmap, Conv, Bpm, Pbox, MustBox) ->
     case (B >= Nb) of
         true -> MustBox;
@@ -1089,6 +1111,7 @@ xa_air_h2l_f64_elide_set(Blocks, Nb, Valtbl, Subst, Kmap, Conv, Bpm, Info, Mb0) 
     end.
 
 %% Drop candidates used by an instruction or terminator of another block.
+% local
 xa_air_h2l_localf_prune(Blocks, B, Nb, Cands) ->
     case (B >= Nb) of
         true -> Cands;
@@ -1108,6 +1131,7 @@ xa_air_h2l_localf_prune(Blocks, B, Nb, Cands) ->
     end.
 
 %% Prune over one block's instruction operands.
+% local
 xa_air_h2l_localf_prune_insts(Insts, I, B, Cands) ->
     case (I >= al_len(Insts)) of
         true -> Cands;
@@ -1121,6 +1145,7 @@ xa_air_h2l_localf_prune_insts(Insts, I, B, Cands) ->
     end.
 
 %% Prune over an operand list (nested `blk-ref`/`sw-arm` arguments included).
+% local
 xa_air_h2l_localf_prune_ops(Ops, B, Cands) ->
     case (Ops =:= nil orelse Ops =:= []) of
         true -> Cands;
@@ -1209,6 +1234,7 @@ xa_air_h2l_fp_edges_ok_p(Edges, Ps, Blocks, Kmap) ->
     end.
 
 %% True when every edge argument bound to an `f64`-kind parameter is a known `f64` variable.
+% local
 xa_air_h2l_fp_args_known_p(Args, Ps, Kmap) ->
     case ((Args =:= nil orelse Args =:= []) orelse (Ps =:= nil orelse Ps =:= [])) of
         true -> true;
@@ -1220,6 +1246,7 @@ xa_air_h2l_fp_args_known_p(Args, Ps, Kmap) ->
     end.
 
 %% Add a block's `val` parameters whose kind is `f64` to the candidate set.
+% local
 xa_air_h2l_fp_cand_params(Ps, Kmap, Acc) ->
     case (Ps =:= nil orelse Ps =:= []) of
         true -> Acc;
@@ -1284,6 +1311,7 @@ xa_air_h2l_fp_cands(Blocks, B, Nb, Emap, Irefs, Kmap, Acc) ->
     end.
 
 %% Mark every candidate variable occurring anywhere in an operand stack (nested `blk-ref`/`sw-arm` included) as bad.
+% local
 xa_air_h2l_fp_bad_ops(Stk, Cands, Bad) ->
     case (Stk =:= nil orelse Stk =:= []) of
         true -> Bad;
@@ -1314,6 +1342,7 @@ xa_air_h2l_fp_bad_ops(Stk, Cands, Bad) ->
 
 %% A candidate operand of a binary f64 op stays raw only when the other operand is known f64 (else the op's cold
 %% runtime fallback would need the box).
+% local
 xa_air_h2l_fp_bin_opnd(Opnd, Other, OtherOrig, Cands, Kmap, Bad) ->
     case ((xa_air_v_op_tag(Opnd) =:= var) andalso
         al_truthy(xa_sb_has_p(xa_air_v_op_arg1(Opnd), Cands)) andalso
@@ -1325,6 +1354,7 @@ xa_air_h2l_fp_bin_opnd(Opnd, Other, OtherOrig, Cands, Kmap, Bad) ->
 
 %% Scan one block's instructions: candidates are fine as inline f64 consumer operands, bad anywhere else (a refinement
 %% the H->L substitution collapses is no use; a narrowing one stays an instruction reading the box).
+% local
 xa_air_h2l_fp_scan_insts(Insts, I, N, Subst, Valtbl, Cands, Kmap, Bad) ->
     case (I >= N) of
         true -> Bad;
@@ -1369,6 +1399,7 @@ xa_air_h2l_fp_scan_insts(Insts, I, N, Subst, Valtbl, Cands, Kmap, Bad) ->
 
 %% Record the edge uses of one `blk-ref`: a candidate passed to a candidate parameter depends on it, to anything
 %% else it is bad. Returns `(bad . deps)`.
+% local
 xa_air_h2l_fp_edge_uses(Args, Qs, Cands, Bad, Deps) ->
     case (Args =:= nil orelse Args =:= []) of
         true -> al_cons(Bad, Deps);
@@ -1417,6 +1448,7 @@ xa_air_h2l_fp_edge_uses(Args, Qs, Cands, Bad, Deps) ->
 
 %% Scan terminator operands: edges via `xa-air-h2l-fp-edge-uses`, a lone candidate under `ret` is fine, anything else
 %% bad. Returns `(bad . deps)`.
+% local
 xa_air_h2l_fp_scan_term(Ops, Cands, Bpm, Bad, Deps) ->
     case (Ops =:= nil orelse Ops =:= []) of
         true -> al_cons(Bad, Deps);
@@ -1433,10 +1465,12 @@ xa_air_h2l_fp_scan_term(Ops, Cands, Bpm, Bad, Deps) ->
     end.
 
 %% True for a terminator that leaves the function (`ret`, `tailcall`, `trap`).
+% local
 xa_air_h2l_fp_exit_op_p(Top) ->
     ((Top =:= "ret") orelse (Top =:= "tailcall") orelse (Top =:= "trap")).
 
 %% Names of the blocks a terminator's operands branch to (`blk-ref`, also inside `sw-arm`).
+% local
 xa_air_h2l_fp_term_succs(Ops, Acc) ->
     case (Ops =:= nil orelse Ops =:= []) of
         true -> Acc;
@@ -1450,6 +1484,7 @@ xa_air_h2l_fp_term_succs(Ops, Acc) ->
     end.
 
 %% Successor names of a block (its terminator's branch targets).
+% local
 xa_air_h2l_fp_blk_succs(Blk) ->
     Term = xa_air_blk_term(Blk),
     case (Term =:= nil orelse Term =:= []) of
@@ -1459,6 +1494,7 @@ xa_air_h2l_fp_blk_succs(Blk) ->
 
 %% One backward pass adding to the final region `er` each block that leaves the function or (unless `exits-only`)
 %% only branches into `er`. Returns `(er . changed)`.
+% local
 xa_air_h2l_fp_er_pass(Blocks, B, ExitsOnly, Er, Changed) ->
     case (B < 0) of
         true -> al_cons(Er, Changed);
@@ -1514,6 +1550,7 @@ xa_air_h2l_fp_er(Blocks, Nb, Irefs, Er) ->
     end.
 
 %% The final-region blocks reachable from the names of `stk`, as a set.
+% local
 xa_air_h2l_fp_er_reach(Stk, Blocks, Bidx, Er, Seen) ->
     case (Stk =:= nil orelse Stk =:= []) of
         true -> Seen;
@@ -1536,6 +1573,7 @@ xa_air_h2l_fp_er_reach(Stk, Blocks, Bidx, Er, Seen) ->
 
 %% Box events of block `b`: the candidates its top re-boxes (`mat`) and the candidate its single-value `ret` returns
 %% (`r1`). Each event boxes its value afresh when the value's memo is `nil` (its box was elided).
+% local
 xa_air_h2l_fp_evs(B, Mat, R1) ->
     Ms = xa_sb_get_val(B, Mat),
     Rv = xa_sb_get_val(B, R1),
@@ -1590,6 +1628,7 @@ xa_air_h2l_fp_mat_bad(Us, Mat, R1, Anc, Al, Cands, Ercs, Blocks, Bidx, Er, Acc) 
 
 %% Resolve each event of `ps` against every other event of its block (`evs`) and every event of a later block
 %% (`later`, where the same candidate counts too).
+% local
 xa_air_h2l_fp_pair_bad(Ps, Evs, Later, Anc, Al, Cands, Ercs, Acc) ->
     case (Ps =:= nil orelse Ps =:= []) of
         true -> Acc;
@@ -1615,6 +1654,7 @@ xa_air_h2l_fp_pair_bad(Ps, Evs, Later, Anc, Al, Cands, Ercs, Acc) ->
     end.
 
 %% Resolve the events of `p` and of each name of `qs`.
+% local
 xa_air_h2l_fp_clash_all(P, Qs, Anc, Al, Cands, Ercs, Acc) ->
     case (Qs =:= nil orelse Qs =:= []) of
         true -> Acc;
@@ -1633,6 +1673,7 @@ xa_air_h2l_fp_clash_all(P, Qs, Anc, Al, Cands, Ercs, Acc) ->
 %% Resolve two box events of `p` and `q`: when `q` is `p` the candidate stays boxed (`bad`, as before), else the
 %% shared final-region ancestry and the origins of each loop-region alias between an ancestor of each keep their box
 %% (`xa-air-h2l-fp-resolve`).
+% local
 xa_air_h2l_fp_clash(P, Q, Anc, Al, Cands, Ercs, Acc) ->
     Pm = xa_sb_get_val(P, Anc),
     Ap = case (Pm =:= nil orelse Pm =:= []) of
@@ -1657,6 +1698,7 @@ xa_air_h2l_fp_clash(P, Q, Anc, Al, Cands, Ercs, Acc) ->
     end.
 
 %% Resolve the origins of each loop-region alias between a name of `us` and a name of `vs`.
+% local
 xa_air_h2l_fp_al_clash(Us, Vs, Al, Cands, Ercs, Acc) ->
     case (Us =:= nil orelse Us =:= []) of
         true -> Acc;
@@ -1672,6 +1714,7 @@ xa_air_h2l_fp_al_clash(Us, Vs, Al, Cands, Ercs, Acc) ->
     end.
 
 %% Resolve the origins of each loop-region alias between `u` and a name of `vs`.
+% local
 xa_air_h2l_fp_al_clash1(U, Vs, Al, Cands, Ercs, Acc) ->
     case (Vs =:= nil orelse Vs =:= []) of
         true -> Acc;
@@ -1693,6 +1736,7 @@ xa_air_h2l_fp_al_clash1(U, Vs, Al, Cands, Ercs, Acc) ->
 %% Give a box to each possible origin of a shared elided value among `xs`: a box producer keeps its box (`mbox`) and
 %% a candidate defined outside the final region stays boxed (`bad`); a final-region candidate needs nothing, since
 %% its own origins are among `xs` and it then carries their box as its memo. `acc` is `(bad . mbox)`.
+% local
 xa_air_h2l_fp_resolve(Xs, Cands, Ercs, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> Acc;
@@ -1716,6 +1760,7 @@ xa_air_h2l_fp_resolve(Xs, Cands, Ercs, Acc) ->
     end.
 
 %% The names of `xs` that set `m` holds, prepended to `acc`.
+% local
 xa_air_h2l_fp_inter(Xs, M, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> Acc;
@@ -1726,6 +1771,7 @@ xa_air_h2l_fp_inter(Xs, M, Acc) ->
     end.
 
 %% The names of `xs` other than `p`, prepended to `acc`.
+% local
 xa_air_h2l_fp_drop_name(P, Xs, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> Acc;
@@ -1750,6 +1796,7 @@ xa_air_h2l_fp_anc_map(Ps, Rdeps, Acc) ->
     end.
 
 %% The names reachable from the names of `stk` along `rdeps`, as a set.
+% local
 xa_air_h2l_fp_anc(Stk, Rdeps, Seen) ->
     case (Stk =:= nil orelse Stk =:= []) of
         true -> Seen;
@@ -1789,6 +1836,7 @@ xa_air_h2l_fp_edges(Blocks, B, Nb, Subst, Acc) ->
     end.
 
 %% Add the edges of a terminator's `blk-ref`/`sw-arm` operands leaving block `sn`.
+% local
 xa_air_h2l_fp_edges_ops(Ops, Sn, Acc) ->
     case (Ops =:= nil orelse Ops =:= []) of
         true -> Acc;
@@ -1807,6 +1855,7 @@ xa_air_h2l_fp_edges_ops(Ops, Sn, Acc) ->
 
 %% `(param . arg)` pairs of one edge for the target parameters `ps` that are candidates with a variable argument,
 %% prepended to `acc`.
+% local
 xa_air_h2l_fp_edge_pairs(Ps, Args, Cands, Acc) ->
     case ((Ps =:= nil orelse Ps =:= []) orelse (Args =:= nil orelse Args =:= [])) of
         true -> Acc;
@@ -1852,6 +1901,7 @@ xa_air_h2l_fp_rdeps(Es, Bpm, Er, Cands, Ncap, Mat, Acc) ->
     end.
 
 %% Add the nil-flow `(param . arg)` pairs of one edge (`rb`: the candidates its source block re-boxes).
+% local
 xa_air_h2l_fp_rdeps_pairs(Prs, Ncap, Rb, Acc) ->
     case (Prs =:= nil orelse Prs =:= []) of
         true -> Acc;
@@ -1872,10 +1922,12 @@ xa_air_h2l_fp_rdeps_pairs(Prs, Ncap, Rb, Acc) ->
     end.
 
 %% Origin set recorded for the may-alias fact of `x` and `y` in `al`, or nil.
+% local
 xa_air_h2l_fp_al_get(Al, X, Y) ->
     xa_sb_get_val(Y, xa_sb_get_val(X, Al)).
 
 %% Add origin set `os` to the symmetric may-alias fact of `x` and `y`; returns `(al . changed)`.
+% local
 xa_air_h2l_fp_al_add(Al, X, Y, Os) ->
     Old = xa_air_h2l_fp_al_get(Al, X, Y),
     Nw = xa_air_l_rcc_name_set(
@@ -1898,6 +1950,7 @@ xa_air_h2l_fp_al_add(Al, X, Y, Os) ->
 %% `dmap`) when its argument is or aliases that value. A fresh box producer of the loop body aliases nothing older,
 %% so a parameter shifted into another one (the previous best kept as runner-up) is not an alias. Each fact records
 %% the origins of the shared box. Returns `(al . changed)`.
+% local
 xa_air_h2l_fp_al_pass(Es, Bpm, Er, Cands, Ncap, Dmap, Blkidx, Idom, Al, Changed) ->
     case (Es =:= nil orelse Es =:= []) of
         true -> al_cons(Al, Changed);
@@ -1923,6 +1976,7 @@ xa_air_h2l_fp_al_pass(Es, Bpm, Er, Cands, Ncap, Dmap, Blkidx, Idom, Al, Changed)
     end.
 
 %% Apply both alias rules to each `(param . arg)` pair of `ps` (`prs`: all pairs of the edge into block index `ti`).
+% local
 xa_air_h2l_fp_al_edge(Ps, Prs, Ncap, Dmap, Ti, Idom, Al, Changed) ->
     case (Ps =:= nil orelse Ps =:= []) of
         true -> al_cons(Al, Changed);
@@ -1943,6 +1997,7 @@ xa_air_h2l_fp_al_edge(Ps, Prs, Ncap, Dmap, Ti, Idom, Al, Changed) ->
     end.
 
 %% Rule 1: parameter `y` (argument `a`) aliases each other parameter of the edge whose argument is `a` or aliases it.
+% local
 xa_air_h2l_fp_al_r1(Y, A, Qs, Ncap, Al, Changed) ->
     case (Qs =:= nil orelse Qs =:= []) of
         true -> al_cons(Al, Changed);
@@ -1974,6 +2029,7 @@ xa_air_h2l_fp_al_r1(Y, A, Qs, Ncap, Al, Changed) ->
 
 %% Rule 2: parameter `y` (argument `a`) aliases each value of `zs` (`a` itself, then the values aliasing it) that is
 %% live at the target: not one of its parameters (`prs`) and defined in a strict dominator of block index `ti`.
+% local
 xa_air_h2l_fp_al_r2(Y, A, Zs, Prs, Dmap, Ti, Idom, Al, Changed) ->
     case (Zs =:= nil orelse Zs =:= []) of
         true -> al_cons(Al, Changed);
@@ -2045,6 +2101,7 @@ xa_air_h2l_fp_cand_blks(Blocks, B, Nb, Cands, Er, Dmap, Ercs) ->
     end.
 
 %% Record the candidates among one block's parameters `ps` (block index `b`, final region when `in-er`).
+% local
 xa_air_h2l_fp_cand_blk_ps(Ps, B, InEr, Cands, Dmap, Ercs) ->
     case (Ps =:= nil orelse Ps =:= []) of
         true -> al_cons(Dmap, Ercs);
@@ -2218,6 +2275,7 @@ xa_air_h2l_fp_keep(Names, Bad, Deps, Acc) ->
     end.
 
 %% Drop every kept candidate with a dependency outside the kept set; returns `(set . changed)`.
+% local
 xa_air_h2l_fp_prune(Names, Deps, Keep, Changed) ->
     case (Names =:= nil orelse Names =:= []) of
         true -> al_cons(Keep, Changed);
@@ -2232,6 +2290,7 @@ xa_air_h2l_fp_prune(Names, Deps, Keep, Changed) ->
     end.
 
 %% True when every name of a list is in set `m`.
+% local
 xa_air_h2l_fp_all_in_p(Xs, M) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> true;
@@ -2258,6 +2317,7 @@ xa_air_h2l_fp_memo_fix(Names, Deps, Keep, Memo) ->
     end.
 
 %% One propagation pass of `xa-air-h2l-fp-memo-fix`; returns `(memo . changed)`.
+% local
 xa_air_h2l_fp_memo_pass(Names, Deps, Keep, Memo, Changed) ->
     case (Names =:= nil orelse Names =:= []) of
         true -> al_cons(Memo, Changed);
@@ -2332,6 +2392,7 @@ xa_air_h2l_fp_select(Blocks, Nb, Blkidx, Escan, Kmap, Subst, Valtbl, Pdef) ->
 %% Assign fresh raw `f64` names (and memo `val` names where `memo` asks) to each selected parameter: returns
 %% `((conv . seed) . st)` with `conv`: name -> (raw . memo-or-nil) and `seed`: name -> raw (the `f64-unbox-map` every
 %% block starts with).
+% local
 xa_air_h2l_fp_names(Names, Memo, Conv, Seed, St) ->
     case (Names =:= nil orelse Names =:= []) of
         true -> al_cons(al_cons(Conv, Seed), St);
@@ -2376,6 +2437,7 @@ xa_air_h2l_fp_block_params(Ps, Conv, Pacc, Macc) ->
 %% Raw f64 operand and (when `want-memo`) memo operand for edge argument `a` into a selected parameter: a selected
 %% parameter forwards its own pair; a value with a live unboxed register passes it (memo `nil` when its box was elided,
 %% else the box); any other (known f64) value is loaded. Returns `((raw . memo) . st)`.
+% local
 xa_air_h2l_fp_edge_arg(A, Conv, WantMemo, St) ->
     V = xa_air_v_op_arg1(A),
     C = xa_sb_get_val(V, Conv),
@@ -2403,6 +2465,7 @@ end), St);
 
 %% Rewrite the arguments of one edge into a block with selected parameters (memo arguments appended in order).
 %% Returns `(args . st)`.
+% local
 xa_air_h2l_fp_edge_args(Args, Qs, Conv, Racc, Macc, St) ->
     case (Args =:= nil orelse Args =:= []) of
         true -> al_cons(xa_append_fast(lists:reverse(Racc), lists:reverse(Macc)), St);
@@ -2443,6 +2506,7 @@ xa_air_h2l_fp_edge_args(Args, Qs, Conv, Racc, Macc, St) ->
     end.
 
 %% Rewrite the `blk-ref`/`sw-arm` operands of a terminator for targets with selected parameters. Returns `(ops . st)`.
+% local
 xa_air_h2l_fp_term_ops(Ops, Conv, Bpm, Acc, St) ->
     case (Ops =:= nil orelse Ops =:= []) of
         true -> al_cons(lists:reverse(Acc), St);
@@ -2528,6 +2592,7 @@ xa_air_h2l_fp_mat_blk(Ps, Conv, St) ->
 %% Re-box unboxed parameter `p` (`c` = `(raw . memo-or-nil)`) once: its non-nil memo (the original box, keeping its
 %% identity) or else a fresh box. The block's boxed uses of `p` read the box through the substitution map, and f64
 %% consumers keep the raw register through `f64-unbox-map`.
+% local
 xa_air_h2l_fp_mat_one(P, C, St) ->
     Src = xa_air_h2l_st_src(St),
     R = case al_null(al_cdr(C)) of
@@ -2558,6 +2623,7 @@ xa_air_h2l_fp_mat_one(P, C, St) ->
     ).
 
 %% Lower all AIR-H instructions in a block's instruction vector sequentially into AIR-L.
+% local
 xa_air_h2l_insts_loop(Insts, I, N, Valtbl, Blocks, St) ->
     case (I >= N) of
         true -> St;
@@ -2652,6 +2718,7 @@ xa_air_h2l_fp_mat_vt(Ps, Subst, Valtbl) ->
 
 %% Lower block `b`'s instructions and its own terminator (the unfused path of `xa-air-h2l-blks-loop`), then continue;
 %% `bvt` is the value table for this block's instructions (`valtbl` plus any re-boxed parameter).
+% local
 xa_air_h2l_blks_loop_term(Blocks, B, Nb, Valtbl, Bvt, Fp, Up, Seed, Insts, Term, St1, St) ->
     St2 = xa_air_h2l_vs_leave(B, xa_air_h2l_insts_loop(Insts, 0, al_len(Insts), Bvt, Blocks, St1)),
     Sub2 = xa_air_h2l_st_subst(St2),
@@ -2683,6 +2750,7 @@ xa_air_h2l_blks_loop_term(Blocks, B, Nb, Valtbl, Bvt, Fp, Up, Seed, Insts, Term,
     ).
 
 %% Append all deferred per-function shared cold trap blocks at the end of the lowered function.
+% local
 xa_air_h2l_emit_shared_trap_blks(Ents, St) ->
     case (Ents =:= nil orelse Ents =:= []) of
         true -> St;
@@ -2712,6 +2780,7 @@ xa_air_h2l_vs_root(Op, Subst) ->
     end.
 
 %% Constant non-negative index `k` of an element-read index operand (a raw `i64` immediate or a constant fixnum).
+% local
 xa_air_h2l_vs_const_idx(Io, Valtbl, Blocks) ->
     IsI64 = (xa_air_v_op_type(Io, Valtbl) =:= "i64"),
     xa_air_h2l_const_nonneg_idx(
@@ -2738,6 +2807,7 @@ xa_air_h2l_vs_tlen_rt_p(Cn) ->
 %% polymorphic `len` (which accepts strings, lists and maps and verifies no vector kind at all) and one tag per
 %% vector family. Nil for anything that is not a length routine. Keys are partitioned by this tag so a length a
 %% dominating read produced under one kind never stands in for a read that must still verify a different one.
+% local
 xa_air_h2l_vs_len_kt(Cn) ->
     case (Cn =:= "rt_b_len") of
         true -> "gen";
@@ -2799,6 +2869,7 @@ xa_air_h2l_vs_tag_kt(Tag) ->
 
 %% Kind tags of the typed length families, in key order: the facts a polymorphic `len` may soundly reuse, since
 %% each one was established by a routine that proved its container kind before returning the element/byte count.
+% local
 xa_air_h2l_vs_kind_tags() ->
     ["vec", "f64v", "i64v", "f32v", "i32v", "u8v", "str"].
 
@@ -2813,6 +2884,7 @@ xa_air_h2l_vs_tref_rt_p(Cn) ->
 
 %% Constant negative index `k` (`-1` = last element) of an element-read index operand, else nil. Only `vec-ref`
 %% and the typed `*-vec-ref` routines resolve a negative index against the length, so only they use this.
+% local
 xa_air_h2l_vs_neg_idx(Io, Valtbl, Blocks) ->
     IsI64 = (xa_air_v_op_type(Io, Valtbl) =:= "i64"),
     K = case (al_truthy(IsI64) andalso (xa_air_v_op_tag(Io) =:= 'imm-i')) of
@@ -2953,6 +3025,7 @@ xa_air_h2l_vs_fbip_p(Op, Args) ->
     end.
 
 %% Read-key string of descriptor tag `tag` on `root` (with constant index `k` for element reads).
+% local
 xa_air_h2l_vs_key(Tag, Root, K) ->
     case (K =:= nil orelse K =:= []) of
         true -> xa_cat3(Tag, "|", Root);
@@ -2984,6 +3057,7 @@ xa_air_h2l_vs_def_inst(Vn, Valtbl, Blocks) ->
     end.
 
 %% Relation of a comparison opcode on fixnums as 'ge/'gt/'le/'lt/'eq, else nil.
+% local
 xa_air_h2l_vs_rel(Op) ->
     case ((Op =:= "h.fx.ge") orelse (Op =:= "h.ge")) of
         true -> ge;
@@ -3003,6 +3077,7 @@ xa_air_h2l_vs_rel(Op) ->
     end.
 
 %% Relation with its operands swapped.
+% local
 xa_air_h2l_vs_flip(Rel) ->
     case (Rel =:= ge) of
         true -> le;
@@ -3030,6 +3105,7 @@ xa_air_h2l_vs_raise(Root, N, Ml) ->
 %% length read of `root` on this edge is exactly `N`, not merely at least `N`, and the routine that proved it
 %% verified kind `kt`. Partitioning by kind keeps a fact a polymorphic `len` (or one vector family) established
 %% from folding a read that must still verify a different kind. `P|` and `A|` (`at` reads) share the same map.
+% local
 xa_air_h2l_vs_exact_key(Root, Kt) ->
     xa_cat4("E|", Kt, "|", Root).
 
@@ -3043,6 +3119,7 @@ xa_air_h2l_vs_set_exact(Root, Kt, N, Ml) ->
     end.
 
 %% Exact length proven for `root` under verified kind `kt`, else nil.
+% local
 xa_air_h2l_vs_exact_get(Root, Kt, Ml) ->
     case ((Root =:= nil orelse Root =:= []) orelse (Kt =:= nil orelse Kt =:= [])) of
         true -> nil;
@@ -3053,6 +3130,7 @@ xa_air_h2l_vs_exact_get(Root, Kt, Ml) ->
 %% by the fact's kind may use this: a fact of any vector family proves both the kind and the element count a
 %% polymorphic `len` would return, and every negative constant index resolves against that same count once the
 %% read's own kind check has passed.
+% local
 xa_air_h2l_vs_exact_any(Root, Kts, Ml) ->
     case ((Root =:= nil orelse Root =:= []) orelse (Kts =:= nil orelse Kts =:= [])) of
         true -> nil;
@@ -3068,6 +3146,7 @@ xa_air_h2l_vs_exact_any(Root, Kts, Ml) ->
 %% whose own verification the fact's kind implies may use it: every family's fact proves both the kind and the
 %% element count `len` returns, and a negative constant index resolves against that count once the read's own kind
 %% check has passed.
+% local
 xa_air_h2l_vs_exact_any_kind(Root, Ml) ->
     G = xa_air_h2l_vs_exact_get(Root, "gen", Ml),
     case (G =:= nil orelse G =:= []) of
@@ -3076,6 +3155,7 @@ xa_air_h2l_vs_exact_any_kind(Root, Ml) ->
     end.
 
 %% Minimum length implied by `len REL k` having truth value `truth` (nil when it bounds nothing from below).
+% local
 xa_air_h2l_vs_bound(Rel, Truth, K) ->
     case (al_truthy(Truth) andalso ((Rel =:= ge) orelse (Rel =:= eq))) of
         true -> K;
@@ -3095,6 +3175,7 @@ xa_air_h2l_vs_bound(Rel, Truth, K) ->
 %% length-read results to `(root . kind)`, the value read and the kind that read verified) with a fixnum constant
 %% raises the minimum length, and a true `len == N` edge also pins the exact length under that kind (which folds
 %% later length reads verifying the same kind, and proves constant indices in bounds).
+% local
 xa_air_h2l_vs_cond_fact(COp, Truth, Valtbl, Blocks, Lenof, Ml) ->
     Ins = case (xa_air_v_op_tag(COp) =:= var) of
         true -> xa_air_h2l_vs_def_inst(xa_air_v_op_arg1(COp), Valtbl, Blocks);
@@ -3170,6 +3251,7 @@ xa_air_h2l_vs_cond_fact(COp, Truth, Valtbl, Blocks, Lenof, Ml) ->
 
 %% Length facts on entry to block `b` from its single predecessor `p`'s `br` terminator: the constant length bounds of
 %% `xa-air-h2l-vs-cond-fact`, then the relational facts of `xa-air-h2l-bce-cond-fact`.
+% local
 xa_air_h2l_vs_edge_fact(P, B, Blocks, Subst, Valtbl, Lenof, Ml) ->
     Term = xa_air_blk_term(al_at(Blocks, P)),
     Targs = case (Term =:= nil orelse Term =:= []) of
@@ -3212,6 +3294,7 @@ xa_air_h2l_vs_edge_fact(P, B, Blocks, Subst, Valtbl, Lenof, Ml) ->
 %% Truth of comparison `ins` (a length read against a fixnum constant, either operand order) implied by the proven
 %% minimum lengths `ml` (lengths are never negative): 't, 'f, or nil when undecided. Only plain `ml` keys count: the
 %% `A|` keys that `at` reads raise do not bound list lengths (`at` past a list's end yields nil).
+% local
 xa_air_h2l_vs_cmp_truth(Op, Ins, Valtbl, Blocks, Lenof, Ml) ->
     Rel = xa_air_h2l_vs_rel(Op),
     Args = xa_air_inst_args(Ins),
@@ -3280,6 +3363,7 @@ xa_air_h2l_vs_cmp_truth(Op, Ins, Valtbl, Blocks, Lenof, Ml) ->
 
 %% Extract the `var` operand when `c-op` is `l.eq (l.and (l.load i64 v -5) 248) 104`, proving `v` is a plain
 %% tag-5 boxed vector (subtag 104); returns its resolved root name or nil.
+% local
 xa_air_h2l_vs_plain_cond_root(COp, Subst, Valtbl, Blocks) ->
     Cins = case (xa_air_v_op_tag(COp) =:= var) of
         true -> xa_air_h2l_vs_def_inst(xa_air_v_op_arg1(COp), Valtbl, Blocks);
@@ -3336,6 +3420,7 @@ xa_air_h2l_vs_plain_cond_root(COp, Subst, Valtbl, Blocks) ->
     end.
 
 %% Plain-vector (`subtag 104`) edge facts on entry to block `b` from its single predecessor `p`'s `br` terminator.
+% local
 xa_air_h2l_vs_edge_plain(P, B, Blocks, Subst, Valtbl, Plain) ->
     Term = xa_air_blk_term(al_at(Blocks, P)),
     Targs = case (Term =:= nil orelse Term =:= []) of
@@ -3364,6 +3449,7 @@ xa_air_h2l_vs_edge_plain(P, B, Blocks, Subst, Valtbl, Plain) ->
     end.
 
 %% Extract vector root for dynamic-index `h.vec.ref` / `rt_b_at` (for recording plain-vec reads).
+% local
 xa_air_h2l_vs_dyn_vec_root(Ins, Subst) ->
     Op0 = xa_air_inst_op(Ins),
     Op = case is_list(Op0) of
@@ -3389,6 +3475,7 @@ xa_air_h2l_vs_dyn_vec_root(Ins, Subst) ->
     end.
 
 %% Collect resolved SSA variable names of `h.vec.new` arguments (<= 12 elements, all `'var`), or nil.
+% local
 xa_air_h2l_vs_vn_args(Args, Subst, Cse, Acc) ->
     case (Args =:= nil orelse Args =:= []) of
         true -> xa_air_list_to_vec(lists:reverse(Acc));
@@ -3402,6 +3489,7 @@ xa_air_h2l_vs_vn_args(Args, Subst, Cse, Acc) ->
 
 %% Recognize `(l.load (imm-type "val") v (imm-i off))` at a plain-vector element slot (`off = 11 + 8*k`, `k >= 0`),
 %% returning `(root . k)` or nil.
+% local
 xa_air_h2l_vs_vload_slot(Ins, Subst) ->
     Op0 = xa_air_inst_op(Ins),
     Op = case is_list(Op0) of
@@ -3431,6 +3519,7 @@ xa_air_h2l_vs_vload_slot(Ins, Subst) ->
     end.
 
 %% True when a call, raw write, volatile read or fence invalidates heap-vector forwarding.
+% local
 xa_air_h2l_vs_call_clobbers_p(Ins) ->
     Op0 = xa_air_inst_op(Ins),
     Op = case is_list(Op0) of
@@ -3467,6 +3556,7 @@ xa_air_h2l_vs_call_clobbers_p(Ins) ->
     end.
 
 %% Look up an intra-block forwarded element variable from `vne` (`root -> elem-vec`) for slot `k`, else nil.
+% local
 xa_air_h2l_vs_vne_get(Root, K, Vne) ->
     case ((al_len(Vne) =:= 0) orelse
         (Root =:= nil orelse Root =:= []) orelse
@@ -3487,12 +3577,14 @@ xa_air_h2l_vs_vne_get(Root, K, Vne) ->
 %% True when element read `tag` on `root` may stand in for a dominated identical read: never for `at` ("A": each read
 %% of a packed float or wide i64 element boxes afresh), and for `h.vec.ref` ("R") only on a vector this function built
 %% with `h.vec.new` (marked `P|root` in `ml`: its slots hold values, whereas a raw f64 struct field boxes afresh).
+% local
 xa_air_h2l_vs_reuse_p(Tag, Root, Ml) ->
     ((Tag =:= "R") andalso (not al_null(xa_sb_get_val(("P|" ++ Root), Ml)))).
 
 %% Result of a dominating length read of `root` that a polymorphic `len` read may stand down for: any typed
 %% family's read, which verified its kind and returned the same element count `len` would. The reverse never
 %% holds, so a typed read only ever reuses its own kind's key.
+% local
 xa_air_h2l_vs_gen_prev(Root, Kts, Avail) ->
     case (Kts =:= nil orelse Kts =:= []) of
         true -> nil;
@@ -3505,6 +3597,7 @@ xa_air_h2l_vs_gen_prev(Root, Kts, Avail) ->
     end.
 
 %% Walk block instructions in order, recording verified vector shapes and redundant reads.
+% local
 xa_air_h2l_vs_insts(Insts, I, N, Subst, Valtbl, Blocks, DataMap, CseOk, Avail, Ml, Plain, Vne, Acc) ->
     case (I >= N) of
         true -> al_cons([Avail, Ml, Plain], Acc);
@@ -3934,6 +4027,7 @@ xa_air_h2l_bce_mem_p(S, Xs) ->
     end.
 
 %% True when some name of `xs` is a member of `ys`.
+% local
 xa_air_h2l_bce_any_mem_p(Xs, Ys) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> nil;
@@ -3954,6 +4048,7 @@ xa_air_h2l_bce_union(Xs, Ys) ->
     end.
 
 %% Equal-length class of `r`, which always contains `r` itself.
+% local
 xa_air_h2l_bce_class(R, Ml) ->
     Q = xa_sb_get_val(("Q|" ++ R), Ml),
     case (Q =:= nil orelse Q =:= []) of
@@ -3962,6 +4057,7 @@ xa_air_h2l_bce_class(R, Ml) ->
     end.
 
 %% Publish class `cls` under the `Q|` key of every member in `ms`, so the relation stays symmetric.
+% local
 xa_air_h2l_bce_put_class(Ms, Cls, Ml) ->
     case (Ms =:= nil orelse Ms =:= []) of
         true -> Ml;
@@ -3981,6 +4077,7 @@ xa_air_h2l_bce_eqlen(Ra, Rb, Ml) ->
     end.
 
 %% Largest positive minimum length `ml` proves for a member of `ms`, else `best`.
+% local
 xa_air_h2l_bce_minlen_loop(Ms, Ml, Best) ->
     case (Ms =:= nil orelse Ms =:= []) of
         true -> Best;
@@ -3997,6 +4094,7 @@ xa_air_h2l_bce_minlen_loop(Ms, Ml, Best) ->
     end.
 
 %% Proven minimum length of `r` through its equal-length class, or nil when none is positive.
+% local
 xa_air_h2l_bce_minlen(R, Ml) ->
     M = xa_air_h2l_bce_minlen_loop(xa_air_h2l_bce_class(R, Ml), Ml, 0),
     case (M > 0) of
@@ -4014,6 +4112,7 @@ xa_air_h2l_bce_add_ub(I, R, Ml) ->
     xa_air_lin_ub_closure(I, R, Ml1).
 
 %% Record `i < k`, keeping the tightest bound; bounds outside `1 .. 2^28` are not recorded.
+% local
 xa_air_h2l_bce_add_kb(I, K, Ml) ->
     Cur = xa_sb_get_val(("K|" ++ I), Ml),
     case ((K < 1) orelse (K > 268435454) orelse (is_number(Cur) andalso (Cur =< K))) of
@@ -4022,6 +4121,7 @@ xa_air_h2l_bce_add_kb(I, K, Ml) ->
     end.
 
 %% Record `i >= 0`.
+% local
 xa_air_h2l_bce_add_ge0(I, Ml) ->
     case (I =:= nil orelse I =:= []) of
         true -> Ml;
@@ -4037,6 +4137,7 @@ xa_air_h2l_bce_const(Op, Valtbl, Blocks) ->
     end.
 
 %% True when operand `op` is proven non-negative: a non-negative fixnum constant, or a value with a `Z|` fact.
+% local
 xa_air_h2l_bce_ge0_p(Op, Subst, Valtbl, Blocks, Ml) ->
     K = xa_air_h2l_bce_const(Op, Valtbl, Blocks),
     case (not (K =:= nil orelse K =:= [])) of
@@ -4047,12 +4148,14 @@ xa_air_h2l_bce_ge0_p(Op, Subst, Valtbl, Blocks, Ml) ->
     end.
 
 %% True when value `r` is bounded above by a length or a constant.
+% local
 xa_air_h2l_bce_bounded_p(R, Ml) ->
     ((not al_null(xa_sb_get_val(("B|" ++ R), Ml))) orelse
         (not al_null(xa_sb_get_val(("K|" ++ R), Ml)))).
 
 %% Interval `(lo . hi)` (inclusive lower and exclusive upper bound, nil when open) that `i REL k` having value
 %% `truth` implies for `i`, or nil.
+% local
 xa_air_h2l_bce_cint(Rel, Truth, K) ->
     case (al_truthy(Truth) andalso (Rel =:= lt)) of
         true -> al_cons(nil, K);
@@ -4088,6 +4191,7 @@ xa_air_h2l_bce_cint(Rel, Truth, K) ->
 
 %% Facts of `i REL k` for index root `i` and fixnum constant `k`: a lower bound of at least 0 gives `Z|i`, an upper
 %% bound gives `K|i`.
+% local
 xa_air_h2l_bce_idx_const(I, Rel, Truth, K, Ml) ->
     Iv = xa_air_h2l_bce_cint(Rel, Truth, K),
     case ((I =:= nil orelse I =:= []) orelse (Iv =:= nil orelse Iv =:= [])) of
@@ -4104,6 +4208,7 @@ xa_air_h2l_bce_idx_const(I, Rel, Truth, K, Ml) ->
     end.
 
 %% Facts of `i REL len r`: only `i < len r` (a true `<` or a false `>=`) bounds an index.
+% local
 xa_air_h2l_bce_idx_len(I, Rel, Truth, R, Ml) ->
     case ((not (I =:= nil orelse I =:= [])) andalso
         (not (R =:= nil orelse R =:= [])) andalso
@@ -4201,6 +4306,7 @@ xa_air_h2l_bce_cmp_fact(Op, Rel, Truth, A, B, Subst, Valtbl, Blocks, Lenof, Ml) 
 
 %% `Z|` fact for the result of `x + c` (`0 <= c <= 1024`, either operand order) when `x` is non-negative and bounded
 %% above by a length or a constant, so the fixnum sum can neither wrap nor go negative.
+% local
 xa_air_h2l_bce_add_fact(Op, Ins, Subst, Valtbl, Blocks, Ml) ->
     Args = xa_air_inst_args(Ins),
     Dsts = xa_air_inst_dsts(Ins),
@@ -4251,6 +4357,7 @@ xa_air_h2l_bce_var_read(Op, Ins, Subst, Valtbl, Blocks) ->
     end.
 
 %% Roots of a read's vector and `val` index operands, nil for an immediate or constant index.
+% local
 xa_air_h2l_bce_var_read_ops(VOp, IOp, Subst, Valtbl, Blocks) ->
     R = xa_air_h2l_vs_root(VOp, Subst),
     Ir = xa_air_h2l_vs_root(IOp, Subst),
@@ -4264,6 +4371,7 @@ xa_air_h2l_bce_var_read_ops(VOp, IOp, Subst, Valtbl, Blocks) ->
 
 %% True when index root `i` is proven within `[0, len r)`: non-negative, and below the length of a member of `r`'s
 %% class (directly or via ` lin:` relations) or below a constant that the class's proven minimum length reaches.
+% local
 xa_air_h2l_bce_inb_p(R, I, Ml) ->
     case (not al_null(xa_sb_get_val(("Z|" ++ I), Ml))) of
         true ->
@@ -4297,6 +4405,7 @@ xa_air_h2l_bce_inb_p(R, I, Ml) ->
 
 %% Loop-header induction for block `b`: proves `ge0` obligations `(pred param arg)` and exact-unchanged-SSA linear
 %% relation obligations `('lin pred param src fwd arg)` checked by `xa-air-h2l-bce-obl-fail`; `deny` blocks retries.
+% local
 xa_air_h2l_bce_induct(B, Blocks, PredsM, Subst, Valtbl, Ends, Deny, Ml, Obl) ->
     Blk = al_at(Blocks, B),
     Ps = xa_air_blk_params(Blk),
@@ -4361,6 +4470,7 @@ xa_air_h2l_bce_induct_params(Ps, J, Bname, Preds, Blocks, Subst, Valtbl, Ends, D
     end.
 
 %% Check parameter `j` (`pn`) on every edge into `bname` from the blocks `preds`: `(ok . obligations)`.
+% local
 xa_air_h2l_bce_induct_edges(Preds, J, Pn, Bname, Blocks, Subst, Valtbl, Ends, Acc) ->
     case (Preds =:= nil orelse Preds =:= []) of
         true -> al_cons(true, Acc);
@@ -4383,6 +4493,7 @@ xa_air_h2l_bce_induct_edges(Preds, J, Pn, Bname, Blocks, Subst, Valtbl, Ends, Ac
 
 %% Check argument `j` on each edge `(pred . args)` of `eds` from one predecessor whose end facts are `pend` (nil when
 %% that block is not walked yet): `(ok . obligations)`.
+% local
 xa_air_h2l_bce_induct_args(Eds, J, Pn, Pend, Subst, Valtbl, Blocks, Acc) ->
     case (Eds =:= nil orelse Eds =:= []) of
         true -> al_cons(true, Acc);
@@ -4983,6 +5094,7 @@ xa_air_lin_induct_param(Preds, J, Pn, Bname, Blocks, Subst, Ends, Ml, Obl) ->
 %% (`xa-o2-bce-*`, attached by `xa-air-l-bce-apply`): `(range LO HI)` with `LO >= 0` gives `Z|p`, `(len-is K)` the exact
 %% length `K` (any kind, as a polymorphic `len` would return it), and parameters sharing one `(len-class ID)` merge into
 %% one equal-length class; a certified `(cert FACT)` (xa-air-wproof-gate) seeds its relation. `cls` accumulates `(ID . first-param)`.
+% local
 xa_air_h2l_bce_param_facts(Ps, Cls, Ml) ->
     case (Ps =:= nil orelse Ps =:= []) of
         true -> Ml;
@@ -5042,6 +5154,7 @@ xa_air_h2l_bce_param_fact_list(Fs, Pn, Cls, Ml) ->
 %% `len`; for a typed family, a fact under that family, or any family's fact when the read's operand is already proven
 %% to be of that family (by an `h.refine` kind fact or a parameter kind fact), so folding drops no check that could
 %% fail. Nil when nothing applies.
+% local
 xa_air_h2l_bce_len_exact(Kt, Root, Ins, Valtbl, Blocks, Ml) ->
     case (Kt =:= "gen") of
         true -> xa_air_h2l_vs_exact_any_kind(Root, Ml);
@@ -5055,6 +5168,7 @@ xa_air_h2l_bce_len_exact(Kt, Root, Ins, Valtbl, Blocks, Ml) ->
     end.
 
 %% Packed vector kind a typed length tag verifies, else nil (the plain-vector tag spans several subtags).
+% local
 xa_air_h2l_bce_kt_kind(Kt) ->
     case (Kt =:= "f64v") of
         true -> "f64-vec";
@@ -5075,6 +5189,7 @@ xa_air_h2l_bce_kt_kind(Kt) ->
 
 %% True when the operand of length routine call `ins` carries kind `k`: a parameter or value fact, or an `h.refine` of
 %% that kind defining it.
+% local
 xa_air_h2l_bce_kind_proven_p(K, Ins, Valtbl, Blocks) ->
     Args = xa_air_inst_args(Ins),
     Op = case (is_list(K) andalso (xa_list_len(Args) =:= 2)) of
@@ -5110,6 +5225,7 @@ xa_air_h2l_bce_kind_proven_p(K, Ins, Valtbl, Blocks) ->
 
 %% True when block `x`, which `d` (the immediate dominator of `b`) dominates, is dominated by `b`: `b` then lies on the
 %% `idom` chain from `x` below `d`, so the walk stops at `d` instead of climbing to the entry (bounded by `n` steps).
+% local
 xa_air_h2l_vs_dom_below_p(X, B, D, Idom, N) ->
     case (X =:= B) of
         true -> true;
@@ -5127,6 +5243,7 @@ xa_air_h2l_vs_dom_below_p(X, B, D, Idom, N) ->
 %% blocks `b` dominates. Every path into `b` then crosses that edge first, and back edges change no value defined
 %% before `b`, so the edge's facts (about such values) hold throughout `b`, as for a single-predecessor block. `d`
 %% dominates every predecessor, so each dominance walk ends at `d` (`xa-air-h2l-vs-dom-below-p`), never at the entry.
+% local
 xa_air_h2l_vs_fwd_edge_p(Ps, D, B, Idom, SeenD) ->
     case (Ps =:= nil orelse Ps =:= []) of
         true -> SeenD;
@@ -5200,6 +5317,7 @@ xa_air_h2l_vs_twin_seed(Efs, Ps, Ml, Plain) ->
 %% Walk the reachable blocks in reverse postorder, starting each from the facts at the end of its immediate dominator
 %% plus its single-predecessor edge facts and its loop-header induction facts (entry seeds any certified twin shape).
 %% Returns `(acc obligations ends)`.
+% local
 xa_air_h2l_vs_walk(Rpo, Blocks, Idom, PredsM, Subst, Valtbl, DataMap, CseOk, Ends, Acc, Deny, Obl, TwSeed) ->
     case (Rpo =:= nil orelse Rpo =:= []) of
         true -> [Acc, Obl, Ends];
@@ -5288,6 +5406,7 @@ xa_air_h2l_vs_walk(Rpo, Blocks, Idom, PredsM, Subst, Valtbl, DataMap, CseOk, End
 
 %% Walk until every loop-header induction assumption is discharged: a round whose obligations fail reruns with the
 %% failing parameters denied, and after 8 rounds induction is switched off altogether. Returns the walk's `acc`.
+% local
 xa_air_h2l_vs_fix_walk(Rpo, Blocks, Idom, PredsM, Subst, Valtbl, DataMap, CseOk, Deny, Round, TwSeed) ->
     W = xa_air_h2l_vs_walk(
         Rpo,
@@ -5507,6 +5626,7 @@ xa_air_h2l_vs_enter(B, St) ->
 %% `(cvar x-op subtags t-name f-name t-idx src)`. The test result has no other use, neither target takes arguments, and the
 %% true target has no other predecessor (nor an instruction operand naming it), so the subtag the fused test loads
 %% dominates that target (`xa-air-h2l-emit-is-br`).
+% local
 xa_air_h2l_fuse_blocks(Blocks, Nb, Blkidx, Emap, Irefs) ->
     Cands = xa_air_h2l_fuse_cands(Blocks, 0, Nb, Blkidx, Emap, Irefs, #{}),
     case (al_len(Cands) =:= 0) of
@@ -5518,6 +5638,7 @@ xa_air_h2l_fuse_blocks(Blocks, Nb, Blkidx, Emap, Irefs) ->
     end.
 
 %% Collect `xa-air-h2l-fuse-cand` entries of blocks `b..nb-1` into `acc`.
+% local
 xa_air_h2l_fuse_cands(Blocks, B, Nb, Blkidx, Emap, Irefs, Acc) ->
     case (B >= Nb) of
         true -> Acc;
@@ -5538,6 +5659,7 @@ xa_air_h2l_fuse_cands(Blocks, B, Nb, Blkidx, Emap, Irefs, Acc) ->
     end.
 
 %% Fusion entry of one block (see `xa-air-h2l-fuse-blocks`; the single-use check comes later), else nil.
+% local
 xa_air_h2l_fuse_cand(Blk, Blkidx, Emap, Irefs) ->
     Term = xa_air_blk_term(Blk),
     Insts = xa_air_blk_insts(Blk),
@@ -5596,6 +5718,7 @@ xa_air_h2l_fuse_cand(Blk, Blkidx, Emap, Irefs) ->
     end.
 
 %% Set of the candidates' test result names.
+% local
 xa_air_h2l_fuse_cvars(Ks, Cands, Acc) ->
     case (Ks =:= nil orelse Ks =:= []) of
         true -> Acc;
@@ -5608,6 +5731,7 @@ xa_air_h2l_fuse_cvars(Ks, Cands, Acc) ->
     end.
 
 %% Count the operand uses of the names in `cset` across every instruction and terminator of blocks `b..nb-1`.
+% local
 xa_air_h2l_fuse_uses(Blocks, B, Nb, Cset, Acc) ->
     case (B >= Nb) of
         true -> Acc;
@@ -5629,6 +5753,7 @@ xa_air_h2l_fuse_uses(Blocks, B, Nb, Cset, Acc) ->
     end.
 
 %% Count candidate uses in the operands of instructions `i..n-1`.
+% local
 xa_air_h2l_fuse_uses_insts(Insts, I, N, Cset, Acc) ->
     case (I >= N) of
         true -> Acc;
@@ -5643,6 +5768,7 @@ xa_air_h2l_fuse_uses_insts(Insts, I, N, Cset, Acc) ->
     end.
 
 %% Count candidate `var` operands, including those inside `blk-ref` argument lists and `sw-arm` groups.
+% local
 xa_air_h2l_fuse_count_ops(Ops, Cset, Acc) ->
     case (Ops =:= nil orelse Ops =:= []) of
         true -> Acc;
@@ -5680,6 +5806,7 @@ xa_air_h2l_fuse_count_ops(Ops, Cset, Acc) ->
     end.
 
 %% Keep the candidates whose test result is used exactly once (by their own `br`).
+% local
 xa_air_h2l_fuse_keep(Ks, Cands, Uses, Acc) ->
     case (Ks =:= nil orelse Ks =:= []) of
         true -> Acc;
@@ -5699,6 +5826,7 @@ xa_air_h2l_fuse_keep(Ks, Cands, Uses, Acc) ->
 %% Lower a fused vector-family test and `br` (`xa-air-h2l-fuse-blocks` entry `fz`) into tag-5 and header-subtag
 %% branches straight to the targets, publishing the loaded subtag for the true target, whose only predecessor this
 %% test is: its first vector read reuses the subtag instead of reloading the header.
+% local
 xa_air_h2l_emit_is_br(Fz, St) ->
     XOp = xa_air_h2l_subst_op(al_nth(1, Fz), xa_air_h2l_st_subst(St)),
     Subtags = al_nth(2, Fz),
@@ -5734,6 +5862,7 @@ xa_air_h2l_emit_is_br(Fz, St) ->
     end.
 
 %% Branch on masked subtag `subv`: each listed subtag jumps to `tblk`, and a mismatch of the last one to `fblk`.
+% local
 xa_air_h2l_emit_subtag_br(Subv, Subtags, Tblk, Fblk, Src, St) ->
     Cr = xa_air_h2l_emit_fresh("b1", "l.eq", [[var, Subv], ['imm-i', al_car(Subtags)]], St),
     case al_null(al_cdr(Subtags)) of
@@ -5747,6 +5876,7 @@ xa_air_h2l_emit_subtag_br(Subv, Subtags, Tblk, Fblk, Src, St) ->
     end.
 
 %% Copy of the 9-slot vector shape state `vs` with slot `i` replaced by `v`.
+% local
 xa_air_h2l_vs_with(Vs, I, V) ->
     al_vec([
         case (I =:= 0) of
@@ -5796,6 +5926,7 @@ xa_air_h2l_vs_with(Vs, I, V) ->
     ]).
 
 %% Finish lowering block `b`: remember its published headers for the blocks it dominates.
+% local
 xa_air_h2l_vs_leave(B, St) ->
     Vs = xa_air_h2l_st_vs(St),
     case (Vs =:= nil orelse Vs =:= []) of
@@ -5980,6 +6111,7 @@ xa_air_h2l_fn_core(Fn, FnBase, DataMap) ->
     end.
 
 %% Legalize every function in a module from AIR-H to AIR-L in order.
+% local
 xa_air_h2l_fns_loop(Fns, DataMap, Acc) ->
     case (Fns =:= nil orelse Fns =:= []) of
         true -> lists:reverse(Acc);

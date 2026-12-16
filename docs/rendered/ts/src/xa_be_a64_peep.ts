@@ -120,7 +120,8 @@ function xaBeA64FindF64PoolLbl(xs: unknown, bits: unknown, lim: unknown): unknow
  * Materialize f64 bits into FPR `freg` with the shortest sequence: `movi` for +0.0, one `fmov #imm8`, a deduplicated
  * data-pool `adrp`+`add`+`ldr d` through GPR `tmp` when move-wide needs >= 3 insns, else move-wide + `fmov`.
  */
-export function xaBeA64EmitF64BitsFpr(bits: unknown, freg: unknown, tmp: unknown, st: unknown): unknown {
+// local
+function xaBeA64EmitF64BitsFpr(bits: unknown, freg: unknown, tmp: unknown, st: unknown): unknown {
   const imm8 = xaBeA64FmovImm8(bits);
   if (al_equal(bits, 0n)) {
     return xaBeA64Emit([sym("v-movi0"), freg], st);
@@ -314,7 +315,8 @@ export function xaBeA64NhrCallDeps(op: unknown, args: unknown, attrs: unknown, d
 }
 
 /** Scan one block's instructions for NHR eligibility, threading the dependency state (nil stops the scan). */
-export function xaBeA64NhrInstDeps(insts: unknown, i: unknown, n: unknown, deps: unknown): unknown {
+// local
+function xaBeA64NhrInstDeps(insts: unknown, i: unknown, n: unknown, deps: unknown): unknown {
   if (((deps === null) || (i >= n))) {
     return deps;
   } else {
@@ -326,7 +328,8 @@ export function xaBeA64NhrInstDeps(insts: unknown, i: unknown, n: unknown, deps:
 }
 
 /** Scan every block (handler blocks and user traps disqualify; tail calls count as call-graph edges). */
-export function xaBeA64NhrBlkDeps(blocks: unknown, i: unknown, n: unknown, deps: unknown): unknown {
+// local
+function xaBeA64NhrBlkDeps(blocks: unknown, i: unknown, n: unknown, deps: unknown): unknown {
   if (((deps === null) || (i >= n))) {
     return deps;
   } else {
@@ -344,13 +347,15 @@ export function xaBeA64NhrBlkDeps(blocks: unknown, i: unknown, n: unknown, deps:
 }
 
 /** Dependency state of one AIR-L function: t (leaf-like), a callee name list, or nil (not NHR). */
-export function xaBeA64NhrFnDeps(fn: unknown): unknown {
+// local
+function xaBeA64NhrFnDeps(fn: unknown): unknown {
   const blocks = xaAirFnBlocks(fn);
   return xaBeA64NhrBlkDeps(blocks, 0n, xaAirVNblks(blocks), true);
 }
 
 /** Collect optimistic NHR candidates and their call-graph edges for greatest-fixpoint pruning. */
-export function xaBeA64NhrInit(funcs: unknown, candidates: unknown, edges: unknown): unknown {
+// local
+function xaBeA64NhrInit(funcs: unknown, candidates: unknown, edges: unknown): unknown {
   if ((funcs === null)) {
     return cons(candidates, edges);
   } else {
@@ -447,7 +452,8 @@ export function xaBeA64NhrDemoteCall(mi: unknown, ins: unknown, op: unknown, c0:
 }
 
 /** True when `ins` neither reads nor writes NZCV nor touches GPR `r`, so a `cset r` may move across it. */
-export function xaBeA64PeepCsetNeutralP(ins: unknown, r: unknown): unknown {
+// local
+function xaBeA64PeepCsetNeutralP(ins: unknown, r: unknown): unknown {
   switch (head(ins)) {
     case sym("movz"):
     case sym("movn"):
@@ -474,7 +480,8 @@ export function xaBeA64PeepCsetNeutralP(ins: unknown, r: unknown): unknown {
 }
 
 /** Scan up to `fuel` neutral insns after `cset r`; returns `(mids-rev . rest)` when `rest` starts with `cmp-i r 0`. */
-export function xaBeA64PeepCsetSinkScan(xs: unknown, r: unknown, fuel: unknown, midsRev: unknown): unknown {
+// local
+function xaBeA64PeepCsetSinkScan(xs: unknown, r: unknown, fuel: unknown, midsRev: unknown): unknown {
   if ((xs === null)) {
     return null;
   } else if (al_truthy((() => {
@@ -496,7 +503,8 @@ export function xaBeA64PeepCsetSinkScan(xs: unknown, r: unknown, fuel: unknown, 
 }
 
 /** Forward loop sinking each `cset r cc` past flag/`r`-neutral moves so it lands next to its `cmp-i r 0` test. */
-export function xaBeA64PeepPreLoop(xs: unknown, acc: unknown): unknown {
+// local
+function xaBeA64PeepPreLoop(xs: unknown, acc: unknown): unknown {
   if ((xs === null)) {
     return reverse(acc);
   } else {
@@ -538,12 +546,14 @@ export function xaBeA64PeepPre(ir: unknown): unknown {
 }
 
 /** True for the frame base registers whose slots are thread-private and never device memory (`x29`, `sp`). */
-export function xaBeA64PeepFrameBaseP(b: unknown): unknown {
+// local
+function xaBeA64PeepFrameBaseP(b: unknown): unknown {
   return (al_equal(b, 29n) || al_equal(b, 31n));
 }
 
 /** Rewrite for `str/stur xR, [fb, off]; ldr/ldur xR2, [fb, off]`: `'drop` (R2 = R), a `mov-rr R2 R`, or nil (no match). */
-export function xaBeA64PeepStLdRep(ins: unknown, ins1: unknown): unknown {
+// local
+function xaBeA64PeepStLdRep(ins: unknown, ins1: unknown): unknown {
   const op = head(ins);
   const op1 = head(ins1);
   if (((al_eq(op, sym("str-x")) || al_eq(op, sym("stur-x"))) &&
@@ -566,7 +576,8 @@ export function xaBeA64PeepStLdRep(ins: unknown, ins1: unknown): unknown {
 }
 
 /** True when `mov-rr d s` is dead because the very next instruction overwrites all of `d` without reading it. */
-export function xaBeA64PeepDeadMovP(ins: unknown, ins1: unknown): unknown {
+// local
+function xaBeA64PeepDeadMovP(ins: unknown, ins1: unknown): unknown {
   const d = nth(1n, ins);
   const s = nth(2n, ins);
   return (
@@ -577,7 +588,8 @@ export function xaBeA64PeepDeadMovP(ins: unknown, ins1: unknown): unknown {
 }
 
 /** Rewrite `cmp-i r 0; bcond cc L` (`eq`/`ne`/`lt`/`ge`/`ls`/`hi`) to `cbz`/`cbnz`/`tbnz #63`/`tbz #63` when flags are dead. */
-export function xaBeA64PeepCmp0Br(ins: unknown, ins1: unknown, rest: unknown, flagM: unknown): unknown {
+// local
+function xaBeA64PeepCmp0Br(ins: unknown, ins1: unknown, rest: unknown, flagM: unknown): unknown {
   if ((al_eq(head(ins), sym("cmp-i")) &&
     al_equal(nth(2n, ins), 0n) &&
     numberp(nth(1n, ins)) &&
@@ -1188,7 +1200,8 @@ function xaBeA64PeepPostLoopEx(xs: unknown, refM: unknown, flagM: unknown, backM
 }
 
 /** True when `xs` holds any late branch, compare, bit-test, `adds`/`subs`, `mul-add`, or shift-ALU opportunity. */
-export function xaBeA64PeepHasCmp0BrP(xs: unknown): unknown {
+// local
+function xaBeA64PeepHasCmp0BrP(xs: unknown): unknown {
   if (((xs === null) || (tail(xs) === null))) {
     return null;
   } else if (al_truthy((() => {
@@ -1238,7 +1251,8 @@ export function xaBeA64PeepHasCmp0BrP(xs: unknown): unknown {
 }
 
 /** True when `xs` holds a self/dead/foldable move, zero-store, retargetable op, `mul-add`, shift-ALU, or frame reload pair. */
-export function xaBeA64PeepHasMovStP(xs: unknown): unknown {
+// local
+function xaBeA64PeepHasMovStP(xs: unknown): unknown {
   if (((xs === null) || (tail(xs) === null))) {
     return null;
   } else if (al_truthy((() => {
@@ -2384,7 +2398,8 @@ export function xaBeA64OwnStep(in_: unknown, oin: unknown, out: unknown): unknow
  * object `eq` to it ahead of the cursor (128 ahead first, then the rest; the cursor moves past it), else behind the
  * cursor (code a pass moved up; the cursor stays), else -1 (a new object).
  */
-export function xaBeA64OwnMatch(xv: unknown, j: unknown, n: unknown, iv: unknown, p: unknown, ni: unknown, acc: unknown): unknown {
+// local
+function xaBeA64OwnMatch(xv: unknown, j: unknown, n: unknown, iv: unknown, p: unknown, ni: unknown, acc: unknown): unknown {
   if ((j >= n)) {
     return reverse(acc);
   } else {
@@ -2398,7 +2413,8 @@ export function xaBeA64OwnMatch(xv: unknown, j: unknown, n: unknown, iv: unknown
 }
 
 /** Set (map) of the input indices m[j, n) matched by some output instruction (kept or moved code). */
-export function xaBeA64OwnUsed(m: unknown, j: unknown, n: unknown, acc: unknown): unknown {
+// local
+function xaBeA64OwnUsed(m: unknown, j: unknown, n: unknown, acc: unknown): unknown {
   if ((j >= n)) {
     return acc;
   } else if ((al_at(m, j) >= 0n)) {
@@ -2414,7 +2430,8 @@ export function xaBeA64OwnUsed(m: unknown, j: unknown, n: unknown, acc: unknown)
  * reversed. A run of new objects between forward matches `pa` and `qb` replaced the input instructions D of (pa, qb)
  * that no output instruction is (code the pass moved elsewhere is not replaced); xa-be-a64-own-new-run assigns them.
  */
-export function xaBeA64OwnRuns(m: unknown, j: unknown, n: unknown, xv: unknown, iv: unknown, ov: unknown, pa: unknown, used: unknown, acc: unknown): unknown {
+// local
+function xaBeA64OwnRuns(m: unknown, j: unknown, n: unknown, xv: unknown, iv: unknown, ov: unknown, pa: unknown, used: unknown, acc: unknown): unknown {
   if ((j >= n)) {
     return reverse(acc);
   } else if ((al_at(m, j) >= 0n)) {
@@ -2439,7 +2456,8 @@ export function xaBeA64OwnRuns(m: unknown, j: unknown, n: unknown, xv: unknown, 
  * instruction; for a run far longer than the code it replaced, `long-p`, only an instruction of an opcode D holds takes
  * an owner).
  */
-export function xaBeA64OwnNewRun(xv: unknown, j0: unknown, j: unknown, e: unknown, iv: unknown, ov: unknown, dv: unknown, i: unknown, one: unknown, acc: unknown, longP: unknown): unknown {
+// local
+function xaBeA64OwnNewRun(xv: unknown, j0: unknown, j: unknown, e: unknown, iv: unknown, ov: unknown, dv: unknown, i: unknown, one: unknown, acc: unknown, longP: unknown): unknown {
   if ((j >= e)) {
     return acc;
   } else {
@@ -2480,7 +2498,8 @@ export function xaBeA64OwnNewRun(xv: unknown, j0: unknown, j: unknown, e: unknow
 }
 
 /** True when every input instruction in dv[i, ..) is a label (no real instruction was replaced in `(pa, qb)`). */
-export function xaBeA64OwnAllLblsP(iv: unknown, dv: unknown, i: unknown): unknown {
+// local
+function xaBeA64OwnAllLblsP(iv: unknown, dv: unknown, i: unknown): unknown {
   if ((i >= al_len(dv))) {
     return true;
   } else if ((!(al_eq(head(al_at(iv, al_at(dv, i))), sym("lbl"))))) {
@@ -2494,7 +2513,8 @@ export function xaBeA64OwnAllLblsP(iv: unknown, dv: unknown, i: unknown): unknow
  * Hot AIR owner of the branch in `dv` that a fused or retargeted branch replaced: prefer the last hot branch in `dv`
  * sharing the preceding owner `po`'s block, else the unique block's last hot branch in `dv`, else nil.
  */
-export function xaBeA64OwnBrOwner(iv: unknown, ov: unknown, dv: unknown, po: unknown): unknown {
+// local
+function xaBeA64OwnBrOwner(iv: unknown, ov: unknown, dv: unknown, po: unknown): unknown {
   const pblk = ((vecp(po) && (!(al_truthy(al_at(po, 2n)))) && (al_at(po, 0n) >= 0n)) ? al_at(po, 0n) : -1n);
   const same = ((pblk >= 0n) ? xaBeA64OwnLastBrBlk(iv, ov, dv, al_len(dv), pblk) : null);
   if ((!(same === null))) {
@@ -2505,7 +2525,8 @@ export function xaBeA64OwnBrOwner(iv: unknown, ov: unknown, dv: unknown, po: unk
 }
 
 /** Last hot AIR-owned branch in dv[0, e) whose block id equals `blk`, or nil. */
-export function xaBeA64OwnLastBrBlk(iv: unknown, ov: unknown, dv: unknown, e: unknown, blk: unknown): unknown {
+// local
+function xaBeA64OwnLastBrBlk(iv: unknown, ov: unknown, dv: unknown, e: unknown, blk: unknown): unknown {
   if ((e <= 0n)) {
     return null;
   } else {
@@ -2523,7 +2544,8 @@ export function xaBeA64OwnLastBrBlk(iv: unknown, ov: unknown, dv: unknown, e: un
 }
 
 /** Last hot AIR-owned branch in dv[i, n) when every hot AIR-owned branch in `dv` shares one block (`best`), else nil. */
-export function xaBeA64OwnUniqBr(iv: unknown, ov: unknown, dv: unknown, i: unknown, n: unknown, best: unknown): unknown {
+// local
+function xaBeA64OwnUniqBr(iv: unknown, ov: unknown, dv: unknown, i: unknown, n: unknown, best: unknown): unknown {
   if ((i >= n)) {
     return best;
   } else {
@@ -2545,7 +2567,8 @@ export function xaBeA64OwnUniqBr(iv: unknown, ov: unknown, dv: unknown, i: unkno
 }
 
 /** True when every register name of `rs` is the scratch `x16` or `x17`. */
-export function xaBeA64EvScratchOnlyP(rs: unknown): unknown {
+// local
+function xaBeA64EvScratchOnlyP(rs: unknown): unknown {
   if ((rs === null)) {
     return true;
   } else if (al_truthy(member(head(rs), ["x16", "x17"]))) {
@@ -2556,7 +2579,8 @@ export function xaBeA64EvScratchOnlyP(rs: unknown): unknown {
 }
 
 /** Number of the instructions of xv[j, e) with opcode `op`, plus `k`. */
-export function xaBeA64OwnOpCount(xv: unknown, j: unknown, e: unknown, op: unknown, k: unknown): unknown {
+// local
+function xaBeA64OwnOpCount(xv: unknown, j: unknown, e: unknown, op: unknown, k: unknown): unknown {
   if ((j >= e)) {
     return k;
   } else if (al_eq(head(al_at(xv, j)), op)) {
@@ -2567,7 +2591,8 @@ export function xaBeA64OwnOpCount(xv: unknown, j: unknown, e: unknown, op: unkno
 }
 
 /** Number of the instructions of xv[j, e) with the same opcode and operand tail after operand 0 as `ins`, plus `k`. */
-export function xaBeA64OwnTailCount(xv: unknown, j: unknown, e: unknown, ins: unknown, k: unknown): unknown {
+// local
+function xaBeA64OwnTailCount(xv: unknown, j: unknown, e: unknown, ins: unknown, k: unknown): unknown {
   if ((j >= e)) {
     return k;
   } else if ((al_eq(head(al_at(xv, j)), head(ins)) &&
@@ -2580,7 +2605,8 @@ export function xaBeA64OwnTailCount(xv: unknown, j: unknown, e: unknown, ins: un
 }
 
 /** Number of the instructions of xv[j, e) with the same opcode and immediate tail after dst/src as `ins`, plus `k`. */
-export function xaBeA64OwnImmCount(xv: unknown, j: unknown, e: unknown, ins: unknown, k: unknown): unknown {
+// local
+function xaBeA64OwnImmCount(xv: unknown, j: unknown, e: unknown, ins: unknown, k: unknown): unknown {
   if ((j >= e)) {
     return k;
   } else if ((al_eq(head(al_at(xv, j)), head(ins)) &&
@@ -2593,7 +2619,8 @@ export function xaBeA64OwnImmCount(xv: unknown, j: unknown, e: unknown, ins: unk
 }
 
 /** Input indices of (lo, i] that no output instruction matched (`used`), ascending, on `acc`. */
-export function xaBeA64OwnUnused(i: unknown, lo: unknown, used: unknown, acc: unknown): unknown {
+// local
+function xaBeA64OwnUnused(i: unknown, lo: unknown, used: unknown, acc: unknown): unknown {
   if ((i <= lo)) {
     return acc;
   } else if (used.has(i)) {
@@ -2609,7 +2636,8 @@ export function xaBeA64OwnUnused(i: unknown, lo: unknown, used: unknown, acc: un
  * tail; else the same opcode writing the same register; else the `ni`-th (or last) of the same opcode and immediate
  * tail; else the `nth`-th (or last) of the same opcode; else the last writing `ins`'s destination, else the first.
  */
-export function xaBeA64OwnSource(ins: unknown, iv: unknown, dv: unknown, nth: unknown, nt: unknown, ni: unknown): unknown {
+// local
+function xaBeA64OwnSource(ins: unknown, iv: unknown, dv: unknown, nth: unknown, nt: unknown, ni: unknown): unknown {
   const ds = xaBeA64EvDstRegs(ins);
   const kw = ((ds === null) ? -1n : xaBeA64OwnLastWrites(head(ds), iv, dv, al_len(dv)));
   const kwn = (
@@ -2674,7 +2702,8 @@ export function xaBeA64OwnSource(ins: unknown, iv: unknown, dv: unknown, nth: un
 }
 
 /** Input index of the `k`-th (from 0) of dv[i, ..) with the same opcode and operand tail after operand 0 as `ins`, or -1. */
-export function xaBeA64OwnNthSameTail(ins: unknown, iv: unknown, dv: unknown, i: unknown, k: unknown): unknown {
+// local
+function xaBeA64OwnNthSameTail(ins: unknown, iv: unknown, dv: unknown, i: unknown, k: unknown): unknown {
   if (((k < 0n) || (i >= al_len(dv)))) {
     return -1n;
   } else {
@@ -2690,7 +2719,8 @@ export function xaBeA64OwnNthSameTail(ins: unknown, iv: unknown, dv: unknown, i:
 }
 
 /** Input index of the last of dv[0, e) with the same opcode and identical operands after operand 0 as `ins`, or -1. */
-export function xaBeA64OwnSameTail(ins: unknown, iv: unknown, dv: unknown, e: unknown): unknown {
+// local
+function xaBeA64OwnSameTail(ins: unknown, iv: unknown, dv: unknown, e: unknown): unknown {
   if ((e <= 0n)) {
     return -1n;
   } else {
@@ -2704,7 +2734,8 @@ export function xaBeA64OwnSameTail(ins: unknown, iv: unknown, dv: unknown, e: un
 }
 
 /** Input index of the `k`-th (from 0) of dv[i, ..) with the same opcode and immediate tail after dst/src as `ins`, or -1. */
-export function xaBeA64OwnNthSameImm(ins: unknown, iv: unknown, dv: unknown, i: unknown, k: unknown): unknown {
+// local
+function xaBeA64OwnNthSameImm(ins: unknown, iv: unknown, dv: unknown, i: unknown, k: unknown): unknown {
   if (((k < 0n) || (i >= al_len(dv)))) {
     return -1n;
   } else {
@@ -2722,7 +2753,8 @@ export function xaBeA64OwnNthSameImm(ins: unknown, iv: unknown, dv: unknown, i: 
 }
 
 /** Input index of the last of dv[0, e) with the same opcode and identical immediate tail after dst/src as `ins`, or -1. */
-export function xaBeA64OwnSameImm(ins: unknown, iv: unknown, dv: unknown, e: unknown): unknown {
+// local
+function xaBeA64OwnSameImm(ins: unknown, iv: unknown, dv: unknown, e: unknown): unknown {
   if ((e <= 0n)) {
     return -1n;
   } else {
@@ -2738,7 +2770,8 @@ export function xaBeA64OwnSameImm(ins: unknown, iv: unknown, dv: unknown, e: unk
 }
 
 /** Input index of the `k`-th (from 0) of dv[i, ..) with opcode `op`, or -1. */
-export function xaBeA64OwnNthOp(op: unknown, iv: unknown, dv: unknown, i: unknown, k: unknown): unknown {
+// local
+function xaBeA64OwnNthOp(op: unknown, iv: unknown, dv: unknown, i: unknown, k: unknown): unknown {
   if ((i >= al_len(dv))) {
     return -1n;
   } else if ((!(al_eq(head(al_at(iv, al_at(dv, i))), op)))) {
@@ -2751,7 +2784,8 @@ export function xaBeA64OwnNthOp(op: unknown, iv: unknown, dv: unknown, i: unknow
 }
 
 /** Input index of the last of dv[0, e) with opcode `op`, or -1. */
-export function xaBeA64OwnLastOp(op: unknown, iv: unknown, dv: unknown, e: unknown): unknown {
+// local
+function xaBeA64OwnLastOp(op: unknown, iv: unknown, dv: unknown, e: unknown): unknown {
   if ((e <= 0n)) {
     return -1n;
   } else if (al_eq(head(al_at(iv, al_at(dv, al_wrap((e - 1n))))), op)) {
@@ -2762,7 +2796,8 @@ export function xaBeA64OwnLastOp(op: unknown, iv: unknown, dv: unknown, e: unkno
 }
 
 /** Input index of the last of dv[0, e) writing register `r`, or -1. */
-export function xaBeA64OwnLastWrites(r: unknown, iv: unknown, dv: unknown, e: unknown): unknown {
+// local
+function xaBeA64OwnLastWrites(r: unknown, iv: unknown, dv: unknown, e: unknown): unknown {
   if ((e <= 0n)) {
     return -1n;
   } else if (al_truthy(xaBeA64EvWritesP(al_at(iv, al_at(dv, al_wrap((e - 1n)))), r))) {
@@ -2776,7 +2811,8 @@ export function xaBeA64OwnLastWrites(r: unknown, iv: unknown, dv: unknown, e: un
  * Input index of the last non-move of dv[0, e) writing register `r`, or -1 (avoids attributing a fused ALU op to a
  * later deleted `mov-rr`/`fmov-dd` that reused `r`).
  */
-export function xaBeA64OwnLastNonmovWrites(r: unknown, iv: unknown, dv: unknown, e: unknown): unknown {
+// local
+function xaBeA64OwnLastNonmovWrites(r: unknown, iv: unknown, dv: unknown, e: unknown): unknown {
   if ((e <= 0n)) {
     return -1n;
   } else {
@@ -2791,7 +2827,8 @@ export function xaBeA64OwnLastNonmovWrites(r: unknown, iv: unknown, dv: unknown,
 }
 
 /** End of the run of -1 entries of m starting at j (below n). */
-export function xaBeA64OwnRunEnd(m: unknown, j: unknown, n: unknown): unknown {
+// local
+function xaBeA64OwnRunEnd(m: unknown, j: unknown, n: unknown): unknown {
   if (((j >= n) || (al_at(m, j) >= 0n))) {
     return j;
   } else {
@@ -2800,7 +2837,8 @@ export function xaBeA64OwnRunEnd(m: unknown, j: unknown, n: unknown): unknown {
 }
 
 /** Input index of the first forward match (greater than `pa`) of m[j, n), else `ni`. */
-export function xaBeA64OwnNextFwd(m: unknown, j: unknown, n: unknown, pa: unknown, ni: unknown): unknown {
+// local
+function xaBeA64OwnNextFwd(m: unknown, j: unknown, n: unknown, pa: unknown, ni: unknown): unknown {
   if ((j >= n)) {
     return ni;
   } else if ((al_at(m, j) > pa)) {
@@ -2811,7 +2849,8 @@ export function xaBeA64OwnNextFwd(m: unknown, j: unknown, n: unknown, pa: unknow
 }
 
 /** `(list o)` when the owner of every input index dv[i, ..) is `equal` to `o`, else nil. */
-export function xaBeA64OwnUniq(ov: unknown, dv: unknown, i: unknown, o: unknown): unknown {
+// local
+function xaBeA64OwnUniq(ov: unknown, dv: unknown, i: unknown, o: unknown): unknown {
   if ((i >= al_len(dv))) {
     return [o];
   } else if (al_equal(al_at(ov, al_at(dv, i)), o)) {
@@ -2864,7 +2903,8 @@ export function xaBeA64EvPayload(evP: unknown, irList: unknown, cmod: unknown, m
 }
 
 /** Index in ev[lo, hi) of the object `eq` to `ins`, or -1. */
-export function xaBeA64EvFind(ins: unknown, ev: unknown, lo: unknown, hi: unknown): unknown {
+// local
+function xaBeA64EvFind(ins: unknown, ev: unknown, lo: unknown, hi: unknown): unknown {
   if ((lo >= hi)) {
     return -1n;
   } else if (al_eq(al_at(ev, lo), ins)) {
@@ -2875,7 +2915,8 @@ export function xaBeA64EvFind(ins: unknown, ev: unknown, lo: unknown, hi: unknow
 }
 
 /** True for an AArch64 MIR op whose operands are all registers and should not be matched by shrink-wrap prefix alignment. */
-export function xaBeA64EvRegOpP(op: unknown): unknown {
+// local
+function xaBeA64EvRegOpP(op: unknown): unknown {
   return member(
     op,
     [
@@ -2912,7 +2953,8 @@ export function xaBeA64EvRegOpP(op: unknown): unknown {
  * (xa-be-a64-ev-same-op, from the first AIR-owned emitted instruction, 8 ahead at most; register moves, branches and
  * labels, which a pass may create or retarget, are left to the fill), unmatched ones nil.
  */
-export function xaBeA64EvSwPrefix(v: unknown, os: unknown, ev: unknown, evo: unknown): unknown {
+// local
+function xaBeA64EvSwPrefix(v: unknown, os: unknown, ev: unknown, evo: unknown): unknown {
   const pp = xaBeA64CspEvPush(v, 0n, al_len(v));
   const b0 = xaBeA64EvFirstOwned(evo, 0n, al_len(evo));
   if (((pp <= 4n) || (b0 < 0n) || al_truthy(xaBeA64EvExitInP(v, 4n, pp)))) {
@@ -2926,7 +2968,8 @@ export function xaBeA64EvSwPrefix(v: unknown, os: unknown, ev: unknown, evo: unk
  * True when v[i, e) holds a return, trap or call (then the first frame push is no shrink-wrapped prologue but a cold
  * bridge after a frameless body).
  */
-export function xaBeA64EvExitInP(v: unknown, i: unknown, e: unknown): unknown {
+// local
+function xaBeA64EvExitInP(v: unknown, i: unknown, e: unknown): unknown {
   if ((i >= e)) {
     return null;
   } else if (al_truthy(member(head(al_at(v, i)), [sym("ret"), sym("brk"), sym("bl"), sym("blr")]))) {
@@ -2937,7 +2980,8 @@ export function xaBeA64EvExitInP(v: unknown, i: unknown, e: unknown): unknown {
 }
 
 /** Index of the first AIR-owned entry of evo[i, n), or -1. */
-export function xaBeA64EvFirstOwned(evo: unknown, i: unknown, n: unknown): unknown {
+// local
+function xaBeA64EvFirstOwned(evo: unknown, i: unknown, n: unknown): unknown {
   if ((i >= n)) {
     return -1n;
   } else if (vecp(al_at(evo, i))) {
@@ -2948,7 +2992,8 @@ export function xaBeA64EvFirstOwned(evo: unknown, i: unknown, n: unknown): unkno
 }
 
 /** Loop of xa-be-a64-ev-sw-prefix over the owners `os` from final index `j` (prefix end `pp`, emitted cursor `c`). */
-export function xaBeA64EvSwLoop(v: unknown, os: unknown, ev: unknown, evo: unknown, j: unknown, pp: unknown, c: unknown, acc: unknown): unknown {
+// local
+function xaBeA64EvSwLoop(v: unknown, os: unknown, ev: unknown, evo: unknown, j: unknown, pp: unknown, c: unknown, acc: unknown): unknown {
   if ((os === null)) {
     return reverse(acc);
   } else if (((j < 4n) ||
@@ -3098,7 +3143,8 @@ export function xaBeA64EvSameOp(ins: unknown, ev: unknown, evo: unknown, lo: unk
  * Order key of an owner (`pos` maps a block id to its emitted position): 0 for the prologue, hot owners by (block
  * position, index), every cold owner after every hot one and a duplicate copy `K` keyed apart from them.
  */
-export function xaBeA64EvKey(o: unknown, pos: unknown): unknown {
+// local
+function xaBeA64EvKey(o: unknown, pos: unknown): unknown {
   if ((!vecp(o))) {
     return 0n;
   } else if ((al_truthy(xaBeA64EvDupP(o)) && (al_at(o, 3n) === 0n))) {
@@ -3113,7 +3159,8 @@ export function xaBeA64EvKey(o: unknown, pos: unknown): unknown {
 }
 
 /** Hot order key of the position of owner `o` (xa-be-a64-ev-key of its main owner). */
-export function xaBeA64EvHotKey(o: unknown, pos: unknown): unknown {
+// local
+function xaBeA64EvHotKey(o: unknown, pos: unknown): unknown {
   return al_wrap((al_wrap((al_wrap((xaAirIpaGetCnt(pos, al_at(o, 0n)) + 1n)) * 65536n)) + al_wrap((al_at(o, 1n) + 1n))));
 }
 
@@ -3123,7 +3170,8 @@ export function xaBeA64EvHotKey(o: unknown, pos: unknown): unknown {
  * instruction is a branch (pass glue ending a block, or a branch a pass retargeted, belongs to the code before it), in
  * which case it is left nil for xa-be-a64-ev-fill-fwd. `nl`: a label or terminator boundary was passed.
  */
-export function xaBeA64EvFill(rv: unknown, ri: unknown, nx: unknown, nl: unknown, acc: unknown): unknown {
+// local
+function xaBeA64EvFill(rv: unknown, ri: unknown, nx: unknown, nl: unknown, acc: unknown): unknown {
   if ((rv === null)) {
     return acc;
   } else {
@@ -3167,7 +3215,8 @@ export function xaBeA64EvBrP(ins: unknown): unknown {
  * Owners `os` of the final instructions `ir` where a cold run that does not begin with a label continues the previous
  * owner (`pv`): out-of-line code a pass placed right after its hot block belongs to that block's range, on `acc`.
  */
-export function xaBeA64EvColdLbl(ir: unknown, os: unknown, pv: unknown, acc: unknown): unknown {
+// local
+function xaBeA64EvColdLbl(ir: unknown, os: unknown, pv: unknown, acc: unknown): unknown {
   if (((ir === null) || (os === null))) {
     return reverse(acc);
   } else {
@@ -3345,7 +3394,8 @@ export function xaBeA64EvBrOwners(ir: unknown, os: unknown, m: unknown): unknown
  * of the same block it matches, or (when a stray block stole the run after a previous block's label) to the nearest
  * matching AIR call at or after the immediately preceding run's owner, from index `j`.
  */
-export function xaBeA64EvCallOwn(v: unknown, ov: unknown, afn: unknown, fnLblMap: unknown, j: unknown, n: unknown): unknown {
+// local
+function xaBeA64EvCallOwn(v: unknown, ov: unknown, afn: unknown, fnLblMap: unknown, j: unknown, n: unknown): unknown {
   if ((j >= n)) {
     return ov;
   } else {
@@ -3399,7 +3449,8 @@ export function xaBeA64EvCallOwn(v: unknown, ov: unknown, afn: unknown, fnLblMap
  * `po` whose block has a matching AIR call at or after `(at po 1)`, return `(rs2 . (vec bid idx nil))` so re-owning
  * `[rs2 .. j]` keeps the block contiguous; else nil.
  */
-export function xaBeA64EvPrevBlkCall(ov: unknown, j: unknown, o: unknown, afn: unknown, m: unknown, fnLblMap: unknown): unknown {
+// local
+function xaBeA64EvPrevBlkCall(ov: unknown, j: unknown, o: unknown, afn: unknown, m: unknown, fnLblMap: unknown): unknown {
   if ((al_eq(head(m), sym("bl")) &&
     stringp(nth(1n, m)) &&
     ((!(al_truthy(stringEqAt(nth(1n, m), 0n, "rt_")))) ||
@@ -3411,7 +3462,8 @@ export function xaBeA64EvPrevBlkCall(ov: unknown, j: unknown, o: unknown, afn: u
 }
 
 /** Walk back up to `k` preceding runs from `rs` looking for a hot owner whose block has a matching AIR call. */
-export function xaBeA64EvPrevBlkCallK(ov: unknown, rs: unknown, afn: unknown, m: unknown, fnLblMap: unknown, k: unknown): unknown {
+// local
+function xaBeA64EvPrevBlkCallK(ov: unknown, rs: unknown, afn: unknown, m: unknown, fnLblMap: unknown, k: unknown): unknown {
   if (((rs <= 0n) || (k <= 0n))) {
     return null;
   } else {
@@ -3433,7 +3485,8 @@ export function xaBeA64EvPrevBlkCallK(ov: unknown, rs: unknown, afn: unknown, m:
 }
 
 /** `ov` with owner `nw` on every index in `[lo, hi]`. */
-export function xaBeA64EvReownRange(ov: unknown, lo: unknown, hi: unknown, nw: unknown): unknown {
+// local
+function xaBeA64EvReownRange(ov: unknown, lo: unknown, hi: unknown, nw: unknown): unknown {
   if ((lo > hi)) {
     return ov;
   } else {
@@ -3445,7 +3498,8 @@ export function xaBeA64EvReownRange(ov: unknown, lo: unknown, hi: unknown, nw: u
  * After re-owning v[lo, hi] to hot owner `nw`, re-own any cold trap stub whose entry label is targeted by a branch in
  * v[lo, hi] to `(vec (at nw 0) (at nw 1) t)` so the stub remains owned by its entering hot range.
  */
-export function xaBeA64EvReownStubs(v: unknown, ov: unknown, lo: unknown, hi: unknown, nw: unknown, n: unknown): unknown {
+// local
+function xaBeA64EvReownStubs(v: unknown, ov: unknown, lo: unknown, hi: unknown, nw: unknown, n: unknown): unknown {
   if ((lo > hi)) {
     return ov;
   } else {
@@ -3459,7 +3513,8 @@ export function xaBeA64EvReownStubs(v: unknown, ov: unknown, lo: unknown, hi: un
 }
 
 /** If `(lbl tg)` at index `i` starts a cold run in `ov`, re-own that cold run to `cnw`. */
-export function xaBeA64EvReownStubLbl(v: unknown, ov: unknown, tg: unknown, cnw: unknown, i: unknown, n: unknown): unknown {
+// local
+function xaBeA64EvReownStubLbl(v: unknown, ov: unknown, tg: unknown, cnw: unknown, i: unknown, n: unknown): unknown {
   if ((i >= n)) {
     return ov;
   } else if ((al_eq(head(al_at(v, i)), sym("lbl")) && al_equal(nth(1n, al_at(v, i)), tg))) {
@@ -3475,7 +3530,8 @@ export function xaBeA64EvReownStubLbl(v: unknown, ov: unknown, tg: unknown, cnw:
 }
 
 /** First index of the contiguous run of owner `o` ending at or after `j`. */
-export function xaBeA64EvRunStart(ov: unknown, j: unknown, o: unknown): unknown {
+// local
+function xaBeA64EvRunStart(ov: unknown, j: unknown, o: unknown): unknown {
   if (((j <= 0n) || (!(al_equal(al_at(ov, al_wrap((j - 1n))), o))))) {
     return j;
   } else {
@@ -3484,7 +3540,8 @@ export function xaBeA64EvRunStart(ov: unknown, j: unknown, o: unknown): unknown 
 }
 
 /** Index of the first AIR call at or after `i` in block `bid` matching machine call `m`, or -1. */
-export function xaBeA64EvNextCall(afn: unknown, bid: unknown, i: unknown, m: unknown, fnLblMap: unknown): unknown {
+// local
+function xaBeA64EvNextCall(afn: unknown, bid: unknown, i: unknown, m: unknown, fnLblMap: unknown): unknown {
   const ni = xaAirVNinsts(xaAirBlkInsts(xaAirVBlkAt(xaAirFnBlocks(afn), bid)));
   if ((i >= ni)) {
     return -1n;
@@ -3496,7 +3553,8 @@ export function xaBeA64EvNextCall(afn: unknown, bid: unknown, i: unknown, m: unk
 }
 
 /** Index of the nearest AIR call at or before `i` in block `bid` matching machine call `m`, or -1. */
-export function xaBeA64EvPrevCall(afn: unknown, bid: unknown, i: unknown, m: unknown, fnLblMap: unknown): unknown {
+// local
+function xaBeA64EvPrevCall(afn: unknown, bid: unknown, i: unknown, m: unknown, fnLblMap: unknown): unknown {
   if ((i < 0n)) {
     return -1n;
   } else if (al_truthy(xaBeA64EvCallMatchP(xaBeA64EvAirIns(afn, bid, i), m, null, fnLblMap))) {
@@ -3507,7 +3565,8 @@ export function xaBeA64EvPrevCall(afn: unknown, bid: unknown, i: unknown, m: unk
 }
 
 /** `ov` with owner `nw` on index `j` and on every earlier index of the same run (owner `o`). */
-export function xaBeA64EvReown(ov: unknown, j: unknown, o: unknown, nw: unknown): unknown {
+// local
+function xaBeA64EvReown(ov: unknown, j: unknown, o: unknown, nw: unknown): unknown {
   if (((j < 0n) || (!(al_equal(al_at(ov, j), o))))) {
     return ov;
   } else {
@@ -3516,7 +3575,8 @@ export function xaBeA64EvReown(ov: unknown, j: unknown, o: unknown, nw: unknown)
 }
 
 /** Map `block label -> bid` of the blocks of the emitted order `ord` (labels `lm`, xa-be-x64-block-label). */
-export function xaBeA64EvBlkLbls(lm: unknown, ord: unknown, m: unknown): unknown {
+// local
+function xaBeA64EvBlkLbls(lm: unknown, ord: unknown, m: unknown): unknown {
   if ((ord === null)) {
     return m;
   } else {
@@ -3528,7 +3588,8 @@ export function xaBeA64EvBlkLbls(lm: unknown, ord: unknown, m: unknown): unknown
  * Owners `os` of the final instructions `ir` with every block label forced to the first instruction of its AIR block
  * (a pass may rebuild a label object, but its name keeps the block), on `acc`.
  */
-export function xaBeA64EvForceLbls(ir: unknown, os: unknown, blM: unknown, acc: unknown): unknown {
+// local
+function xaBeA64EvForceLbls(ir: unknown, os: unknown, blM: unknown, acc: unknown): unknown {
   if (((ir === null) || (os === null))) {
     return reverse(acc);
   } else {
@@ -3542,7 +3603,8 @@ export function xaBeA64EvForceLbls(ir: unknown, os: unknown, blM: unknown, acc: 
  * Owners `os` with every prologue owner after the first AIR owner cleared (prologue code a pass moved into a block, such
  * as a cold-call bridge frame, belongs to the code it now precedes), on `acc` (`seen`: an AIR owner was passed).
  */
-export function xaBeA64EvLatePro(os: unknown, seen: unknown, acc: unknown): unknown {
+// local
+function xaBeA64EvLatePro(os: unknown, seen: unknown, acc: unknown): unknown {
   if ((os === null)) {
     return reverse(acc);
   } else {
@@ -3552,7 +3614,8 @@ export function xaBeA64EvLatePro(os: unknown, seen: unknown, acc: unknown): unkn
 }
 
 /** Forward fill of the owners xa-be-a64-ev-fill left nil with the previous owner (`pv`), on `acc`. */
-export function xaBeA64EvFillFwd(os: unknown, pv: unknown, acc: unknown): unknown {
+// local
+function xaBeA64EvFillFwd(os: unknown, pv: unknown, acc: unknown): unknown {
   if ((os === null)) {
     return reverse(acc);
   } else {
@@ -3606,7 +3669,8 @@ export function xaBeA64EvMono(os: unknown, pos: unknown, cur: unknown, hc: unkno
 }
 
 /** True for a duplicate owner `(vec bid idx nil K)` (copy `K` of a hot instruction's code, xa-be-a64-ev-mark-dups). */
-export function xaBeA64EvDupP(o: unknown): unknown {
+// local
+function xaBeA64EvDupP(o: unknown): unknown {
   return (vecp(o) && al_bool((al_len(o) === 4n)));
 }
 
@@ -3617,7 +3681,8 @@ export function xaBeA64EvDupP(o: unknown): unknown {
  * neighbours (xa-be-a64-ev-run-score), else the first; every other run without a call becomes copy `K` (`(vec bid
  * idx nil K)`, K counting from 1 in machine order).
  */
-export function xaBeA64EvMarkDups(ir: unknown, os: unknown): unknown {
+// local
+function xaBeA64EvMarkDups(ir: unknown, os: unknown): unknown {
   const ov = xaAirListToVec(os);
   const iv = xaAirListToVec(ir);
   const pp = xaBeA64EvSwPush(iv);
@@ -3632,7 +3697,8 @@ export function xaBeA64EvMarkDups(ir: unknown, os: unknown): unknown {
  * Index of the frame push of a shrink-wrapped prefix (the first `stp x29, x30, [sp, #-16]!` past the entry stack check
  * that no label precedes: the prefix falls into it), or -1 (a push at the entry, or only trap-stub pushes).
  */
-export function xaBeA64EvSwPush(iv: unknown): unknown {
+// local
+function xaBeA64EvSwPush(iv: unknown): unknown {
   const p = xaBeA64CspEvPush(iv, 0n, al_len(iv));
   if (al_truthy(xaBeA64EvSwJoinP(iv, p, al_len(iv)))) {
     return p;
@@ -3658,7 +3724,8 @@ export function xaBeA64EvStubAfterP(iv: unknown, j: unknown, n: unknown): unknow
 }
 
 /** The runs of `runs` starting after the shrink-wrap push `pp` (the loop or body copy is the main one), else `dflt`. */
-export function xaBeA64EvAfterRuns(runs: unknown, pp: unknown, dflt: unknown): unknown {
+// local
+function xaBeA64EvAfterRuns(runs: unknown, pp: unknown, dflt: unknown): unknown {
   const a = xaBeA64EvRunsAfter(runs, pp, null);
   if (((pp < 0n) || (a === null))) {
     return dflt;
@@ -3668,7 +3735,8 @@ export function xaBeA64EvAfterRuns(runs: unknown, pp: unknown, dflt: unknown): u
 }
 
 /** The runs of `runs` starting after `pp`, on `acc` (in order). */
-export function xaBeA64EvRunsAfter(runs: unknown, pp: unknown, acc: unknown): unknown {
+// local
+function xaBeA64EvRunsAfter(runs: unknown, pp: unknown, acc: unknown): unknown {
   if ((runs === null)) {
     return reverse(acc);
   } else if ((head(head(runs)) > pp)) {
@@ -3691,7 +3759,8 @@ export function xaBeA64EvPosKey(o: unknown): unknown {
  * Map `key -> ((start . end) ...)` (machine order) of the runs of every hot position over ov[j, n) (`cur` the open
  * run's key, `s` its start).
  */
-export function xaBeA64EvPosRuns(iv: unknown, ov: unknown, j: unknown, n: unknown, cur: unknown, s: unknown, m: unknown): unknown {
+// local
+function xaBeA64EvPosRuns(iv: unknown, ov: unknown, j: unknown, n: unknown, cur: unknown, s: unknown, m: unknown): unknown {
   if ((j >= n)) {
     return xaBeA64EvRunClose(m, cur, s, n);
   } else {
@@ -3707,7 +3776,8 @@ export function xaBeA64EvPosRuns(iv: unknown, ov: unknown, j: unknown, n: unknow
 }
 
 /** `m` with the run `(s . e)` of key `k` appended (no run when `k` is nil). */
-export function xaBeA64EvRunClose(m: unknown, k: unknown, s: unknown, e: unknown): unknown {
+// local
+function xaBeA64EvRunClose(m: unknown, k: unknown, s: unknown, e: unknown): unknown {
   if (((k === null) || (s < 0n))) {
     return m;
   } else {
@@ -3719,7 +3789,8 @@ export function xaBeA64EvRunClose(m: unknown, k: unknown, s: unknown, e: unknown
  * Main run of a position among its runs `runs`: the first holding a call, else the first of the highest
  * xa-be-a64-ev-run-score.
  */
-export function xaBeA64EvMainRun(iv: unknown, ov: unknown, runs: unknown): unknown {
+// local
+function xaBeA64EvMainRun(iv: unknown, ov: unknown, runs: unknown): unknown {
   const c = xaBeA64EvCallRun(iv, runs);
   if (pairp(c)) {
     return c;
@@ -3729,7 +3800,8 @@ export function xaBeA64EvMainRun(iv: unknown, ov: unknown, runs: unknown): unkno
 }
 
 /** First run of `runs` holding a call, or nil. */
-export function xaBeA64EvCallRun(iv: unknown, runs: unknown): unknown {
+// local
+function xaBeA64EvCallRun(iv: unknown, runs: unknown): unknown {
   if ((runs === null)) {
     return null;
   } else if (al_truthy(xaBeA64EvHasCallP(iv, head(head(runs)), tail(head(runs))))) {
@@ -3740,7 +3812,8 @@ export function xaBeA64EvCallRun(iv: unknown, runs: unknown): unknown {
 }
 
 /** First run of the highest score in `runs` (best `b` of score `bs` so far). */
-export function xaBeA64EvBestRun(iv: unknown, ov: unknown, runs: unknown, b: unknown, bs: unknown): unknown {
+// local
+function xaBeA64EvBestRun(iv: unknown, ov: unknown, runs: unknown, b: unknown, bs: unknown): unknown {
   if ((runs === null)) {
     return b;
   } else {
@@ -3758,7 +3831,8 @@ export function xaBeA64EvBestRun(iv: unknown, ov: unknown, runs: unknown, b: unk
  * aside) of the same block at a position not after it, one for the one after it of the same block at a position not
  * before it.
  */
-export function xaBeA64EvRunScore(iv: unknown, ov: unknown, r: unknown): unknown {
+// local
+function xaBeA64EvRunScore(iv: unknown, ov: unknown, r: unknown): unknown {
   const o = al_at(ov, head(r));
   const p = xaBeA64EvPrevOwned(iv, ov, al_wrap((head(r) - 1n)));
   const x = xaBeA64EvNextOwned(iv, ov, tail(r), al_len(ov));
@@ -3766,7 +3840,8 @@ export function xaBeA64EvRunScore(iv: unknown, ov: unknown, r: unknown): unknown
 }
 
 /** Owner of the last hot-owned non-label instruction of ov[0, j], or nil. */
-export function xaBeA64EvPrevOwned(iv: unknown, ov: unknown, j: unknown): unknown {
+// local
+function xaBeA64EvPrevOwned(iv: unknown, ov: unknown, j: unknown): unknown {
   if ((j < 0n)) {
     return null;
   } else if (((!(al_eq(head(al_at(iv, j)), sym("lbl")))) && pairp(xaBeA64EvPosKey(al_at(ov, j))))) {
@@ -3777,7 +3852,8 @@ export function xaBeA64EvPrevOwned(iv: unknown, ov: unknown, j: unknown): unknow
 }
 
 /** Owner of the first hot-owned non-label instruction of ov[j, n), or nil. */
-export function xaBeA64EvNextOwned(iv: unknown, ov: unknown, j: unknown, n: unknown): unknown {
+// local
+function xaBeA64EvNextOwned(iv: unknown, ov: unknown, j: unknown, n: unknown): unknown {
   if ((j >= n)) {
     return null;
   } else if (((!(al_eq(head(al_at(iv, j)), sym("lbl")))) && pairp(xaBeA64EvPosKey(al_at(ov, j))))) {
@@ -3792,7 +3868,8 @@ export function xaBeA64EvNextOwned(iv: unknown, ov: unknown, j: unknown, n: unkn
  * marked as copy `K` (`kd`: copies so far per position; a label inside a run keeps its owner); the copy of body code a
  * shrink-wrapped prefix runs before the frame push at `pp` is a duplicate whatever precedes it.
  */
-export function xaBeA64EvDupApply(iv: unknown, ov: unknown, j: unknown, n: unknown, rs: unknown, mains: unknown, kd: unknown, acc: unknown, pp: unknown): unknown {
+// local
+function xaBeA64EvDupApply(iv: unknown, ov: unknown, j: unknown, n: unknown, rs: unknown, mains: unknown, kd: unknown, acc: unknown, pp: unknown): unknown {
   if ((j >= n)) {
     return reverse(acc);
   } else {
@@ -3873,7 +3950,8 @@ export function xaBeA64EvDupApply(iv: unknown, ov: unknown, j: unknown, n: unkno
  * `(ms . me)` starts with, and some computation is copied when the run branches (the shape alien-ir-verify demands of a
  * duplicate range: a copy of the start of its position's code; frame pushes or glue a pass attached are no copy).
  */
-export function xaBeA64EvCopyLikeP(iv: unknown, s: unknown, e: unknown, m: unknown): unknown {
+// local
+function xaBeA64EvCopyLikeP(iv: unknown, s: unknown, e: unknown, m: unknown): unknown {
   const d = xaBeA64EvOpsOf(iv, s, e, null);
   return (
     pairp(m)
@@ -3887,7 +3965,8 @@ export function xaBeA64EvCopyLikeP(iv: unknown, s: unknown, e: unknown, m: unkno
 }
 
 /** Opcodes of v[s, e) but labels, branches and register moves, reversed on `acc`. */
-export function xaBeA64EvOpsOf(iv: unknown, s: unknown, e: unknown, acc: unknown): unknown {
+// local
+function xaBeA64EvOpsOf(iv: unknown, s: unknown, e: unknown, acc: unknown): unknown {
   if ((s >= e)) {
     return acc;
   } else if ((al_truthy(member(head(al_at(iv, s)), [sym("lbl"), sym("mov-rr"), sym("fmov-dd")])) ||
@@ -3899,7 +3978,8 @@ export function xaBeA64EvOpsOf(iv: unknown, s: unknown, e: unknown, acc: unknown
 }
 
 /** True when list `a` is a prefix of list `b`. */
-export function xaBeA64EvOpsPrefixP(a: unknown, b: unknown): unknown {
+// local
+function xaBeA64EvOpsPrefixP(a: unknown, b: unknown): unknown {
   if ((a === null)) {
     return true;
   } else if ((b === null)) {
@@ -3912,7 +3992,8 @@ export function xaBeA64EvOpsPrefixP(a: unknown, b: unknown): unknown {
 }
 
 /** True when v[s, e) holds a branch. */
-export function xaBeA64EvBrInP(iv: unknown, s: unknown, e: unknown): unknown {
+// local
+function xaBeA64EvBrInP(iv: unknown, s: unknown, e: unknown): unknown {
   if ((s >= e)) {
     return null;
   } else if (al_truthy(xaBeA64EvBrP(al_at(iv, s)))) {
@@ -3927,7 +4008,8 @@ export function xaBeA64EvBrInP(iv: unknown, s: unknown, e: unknown): unknown {
  * it (`ms`: the owners before marking; no label between: the branches a pass appended to its copy), on `acc` (`pd`: the
  * duplicate the open copy continues).
  */
-export function xaBeA64EvDupExt(ir: unknown, ds: unknown, ms: unknown, pd: unknown, acc: unknown): unknown {
+// local
+function xaBeA64EvDupExt(ir: unknown, ds: unknown, ms: unknown, pd: unknown, acc: unknown): unknown {
   if (((ir === null) || (ds === null))) {
     return reverse(acc);
   } else {
@@ -3948,7 +4030,8 @@ export function xaBeA64EvDupExt(ir: unknown, ds: unknown, ms: unknown, pd: unkno
  * before it and the next owner after it, labels aside, differ: the copy sits between two positions' code, not inside
  * one), from index `j`.
  */
-export function xaBeA64EvDupOverlay(iv: unknown, bv: unknown, dv: unknown, j: unknown, n: unknown, acc: unknown, pp: unknown): unknown {
+// local
+function xaBeA64EvDupOverlay(iv: unknown, bv: unknown, dv: unknown, j: unknown, n: unknown, acc: unknown, pp: unknown): unknown {
   if ((j >= n)) {
     return xaAirListToVec(reverse(acc));
   } else if ((!(al_truthy(xaBeA64EvDupP(al_at(dv, j)))))) {
@@ -3977,7 +4060,8 @@ export function xaBeA64EvDupOverlay(iv: unknown, bv: unknown, dv: unknown, j: un
  * range (xa-be-a64-ev-copy-like-p against the final tiling) given to the code before it (`pv`: the last owner that is no
  * duplicate), as a vector.
  */
-export function xaBeA64EvDupCheck(iv: unknown, ov: unknown, j: unknown, n: unknown, acc: unknown): unknown {
+// local
+function xaBeA64EvDupCheck(iv: unknown, ov: unknown, j: unknown, n: unknown, acc: unknown): unknown {
   if ((j >= n)) {
     return xaAirListToVec(reverse(acc));
   } else if ((!(al_truthy(xaBeA64EvDupP(al_at(ov, j)))))) {
@@ -3999,7 +4083,8 @@ export function xaBeA64EvDupCheck(iv: unknown, ov: unknown, j: unknown, n: unkno
 }
 
 /** First index of ov[j, n) owned by `o` (`equal`), or -1. */
-export function xaBeA64EvOwnerAt(ov: unknown, o: unknown, j: unknown, n: unknown): unknown {
+// local
+function xaBeA64EvOwnerAt(ov: unknown, o: unknown, j: unknown, n: unknown): unknown {
   if ((j >= n)) {
     return -1n;
   } else if (al_equal(al_at(ov, j), o)) {
@@ -4049,7 +4134,8 @@ export function xaBeA64EvFinalOwners(v: unknown, ir: unknown, os: unknown, pos: 
 }
 
 /** Set of `(bid . idx)` keys that currently own a cold range in `ov`. */
-export function xaBeA64EvColdSet(ov: unknown, j: unknown, n: unknown, m: unknown): unknown {
+// local
+function xaBeA64EvColdSet(ov: unknown, j: unknown, n: unknown, m: unknown): unknown {
   if ((j >= n)) {
     return m;
   } else {
@@ -4063,7 +4149,8 @@ export function xaBeA64EvColdSet(ov: unknown, j: unknown, n: unknown, m: unknown
 }
 
 /** Branch target label of instruction `ins`, or nil. */
-export function xaBeA64EvBrTgt(ins: unknown): unknown {
+// local
+function xaBeA64EvBrTgt(ins: unknown): unknown {
   const op = head(ins);
   if ((al_eq(op, sym("b")) || al_eq(op, sym("b-far")))) {
     return nth(1n, ins);
@@ -4085,7 +4172,8 @@ export function xaBeA64EvBrTgt(ins: unknown): unknown {
 }
 
 /** Map `lbl -> list of owners` in `ov` that branch to `lbl` (hot, cold, duplicate, or `pro`), built in one O(N) pass. */
-export function xaBeA64EvHotBrMap(v: unknown, ov: unknown, j: unknown, n: unknown, m: unknown): unknown {
+// local
+function xaBeA64EvHotBrMap(v: unknown, ov: unknown, j: unknown, n: unknown, m: unknown): unknown {
   if ((j >= n)) {
     return m;
   } else {
@@ -4095,7 +4183,8 @@ export function xaBeA64EvHotBrMap(v: unknown, ov: unknown, j: unknown, n: unknow
 }
 
 /** True when owner list `os` contains hot AIR owner `(bid, idx)`. */
-export function xaBeA64EvOwnersHasP(os: unknown, bid: unknown, idx: unknown): unknown {
+// local
+function xaBeA64EvOwnersHasP(os: unknown, bid: unknown, idx: unknown): unknown {
   if ((os === null)) {
     return null;
   } else if (al_truthy((() => {
@@ -4217,7 +4306,8 @@ function xaBeA64EvColdRunEnd(v: unknown, ov: unknown, k: unknown, lim: unknown, 
  * its entry label, a non-small-trap range is entered from outside its owner, or a call-free `ret` stub was attributed
  * to an AIR owner) to the actual entering hot owner or prologue stub `(-1 -1 t)` when stub-safe.
  */
-export function xaBeA64EvFixColdOwners(v: unknown, ov: unknown, j: unknown, n: unknown, cset: unknown, bmap: unknown, acc: unknown): unknown {
+// local
+function xaBeA64EvFixColdOwners(v: unknown, ov: unknown, j: unknown, n: unknown, cset: unknown, bmap: unknown, acc: unknown): unknown {
   if ((j >= n)) {
     return xaAirListToVec(reverse(acc));
   } else {
@@ -4285,12 +4375,14 @@ export function xaBeA64EvFixColdOwners(v: unknown, ov: unknown, j: unknown, n: u
  * (xa-be-a64-ev-twin-p; the first one from the cursor `c` on, else from the body start): the renamed copy of the body
  * code a pass hoisted before the frame push.
  */
-export function xaBeA64EvPrefixTwins(v: unknown, mv: unknown, j: unknown, pp: unknown, re: unknown, n: unknown, acc: unknown): unknown {
+// local
+function xaBeA64EvPrefixTwins(v: unknown, mv: unknown, j: unknown, pp: unknown, re: unknown, n: unknown, acc: unknown): unknown {
   return xaBeA64EvTwinsLoop(v, mv, j, pp, re, n, re, acc);
 }
 
 /** Loop of xa-be-a64-ev-prefix-twins from index `j` (body cursor `c`). */
-export function xaBeA64EvTwinsLoop(v: unknown, mv: unknown, j: unknown, pp: unknown, re: unknown, n: unknown, c: unknown, acc: unknown): unknown {
+// local
+function xaBeA64EvTwinsLoop(v: unknown, mv: unknown, j: unknown, pp: unknown, re: unknown, n: unknown, c: unknown, acc: unknown): unknown {
   if ((j >= al_len(mv))) {
     return reverse(acc);
   } else if (((j >= pp) ||
@@ -4310,7 +4402,8 @@ export function xaBeA64EvTwinsLoop(v: unknown, mv: unknown, j: unknown, pp: unkn
 }
 
 /** Index of the first hot-owned instruction of v[c, e) twin to `ins` (xa-be-a64-ev-twin-p), or -1. */
-export function xaBeA64EvTwinAt(v: unknown, mv: unknown, ins: unknown, c: unknown, e: unknown): unknown {
+// local
+function xaBeA64EvTwinAt(v: unknown, mv: unknown, ins: unknown, c: unknown, e: unknown): unknown {
   if ((c >= e)) {
     return -1n;
   } else if ((pairp(xaBeA64EvPosKey(al_at(mv, c))) && al_truthy(xaBeA64EvTwinP(al_at(v, c), ins)))) {
@@ -4325,7 +4418,8 @@ export function xaBeA64EvTwinAt(v: unknown, mv: unknown, ins: unknown, c: unknow
  * numbers (fixnums 0..30, a renamed copy); a conditional branch's target is not compared (the copy branches to the
  * copy's labels).
  */
-export function xaBeA64EvTwinP(a: unknown, b: unknown): unknown {
+// local
+function xaBeA64EvTwinP(a: unknown, b: unknown): unknown {
   return (
     al_eq(head(a), head(b))
       ? (
@@ -4342,7 +4436,8 @@ export function xaBeA64EvTwinP(a: unknown, b: unknown): unknown {
 }
 
 /** Operand loop of xa-be-a64-ev-twin-p (`eq-p`: an operand agreed exactly so far). */
-export function xaBeA64EvTwinOpsP(a: unknown, b: unknown, eqP: unknown): unknown {
+// local
+function xaBeA64EvTwinOpsP(a: unknown, b: unknown, eqP: unknown): unknown {
   if (((a === null) || (b === null))) {
     return ((a === null) ? ((b === null) ? eqP : null) : null);
   } else if (al_equal(head(a), head(b))) {
@@ -4363,7 +4458,8 @@ export function xaBeA64EvTwinOpsP(a: unknown, b: unknown, eqP: unknown): unknown
  * Set of the hot position keys of the owners ov[j, n) of computing instructions (no label, branch or register move:
  * the glue a pass attaches to a position is no copy of its code).
  */
-export function xaBeA64EvHotKeys(iv: unknown, ov: unknown, j: unknown, n: unknown, m: unknown): unknown {
+// local
+function xaBeA64EvHotKeys(iv: unknown, ov: unknown, j: unknown, n: unknown, m: unknown): unknown {
   if ((j >= n)) {
     return m;
   } else {
@@ -4383,7 +4479,8 @@ export function xaBeA64EvHotKeys(iv: unknown, ov: unknown, j: unknown, n: unknow
  * continuing such a copy), else code of no AIR owner (`(vec -1 -1 nil 0)`, glue a pass made); a position only the prefix
  * runs keeps its owner unless it comes back after other code (`kd`: the ones met), then glue of the code before it.
  */
-export function xaBeA64EvPrefixDups(iv: unknown, ov: unknown, tv: unknown, j: unknown, e: unknown, ks: unknown, bks: unknown, kd: unknown, acc: unknown): unknown {
+// local
+function xaBeA64EvPrefixDups(iv: unknown, ov: unknown, tv: unknown, j: unknown, e: unknown, ks: unknown, bks: unknown, kd: unknown, acc: unknown): unknown {
   if ((j >= e)) {
     return reverse(acc);
   } else {
@@ -4413,7 +4510,8 @@ export function xaBeA64EvPrefixDups(iv: unknown, ov: unknown, tv: unknown, j: un
  * and the jump into the body; a label, call, conditional branch or other AIR-owned instruction of the pre-fill owners
  * `mv` ends it).
  */
-export function xaBeA64EvRegionEnd(iv: unknown, mv: unknown, j: unknown, n: unknown): unknown {
+// local
+function xaBeA64EvRegionEnd(iv: unknown, mv: unknown, j: unknown, n: unknown): unknown {
   const ins = ((j < n) ? al_at(iv, j) : null);
   if (((ins === null) ||
     ((!(al_equal(ins, [sym("stp-pre"), 29n, 30n, 31n, -2n]))) &&
@@ -4430,7 +4528,8 @@ export function xaBeA64EvRegionEnd(iv: unknown, mv: unknown, j: unknown, n: unkn
 }
 
 /** End of the run of owners equal to `o` in dv[j, n). */
-export function xaBeA64EvSameRun(dv: unknown, j: unknown, n: unknown, o: unknown): unknown {
+// local
+function xaBeA64EvSameRun(dv: unknown, j: unknown, n: unknown, o: unknown): unknown {
   if (((j >= n) || (!(al_equal(al_at(dv, j), o))))) {
     return j;
   } else {
@@ -4442,7 +4541,8 @@ export function xaBeA64EvSameRun(dv: unknown, j: unknown, n: unknown, o: unknown
  * True when the last instruction of ov[0, j] with an owner (an unowned label skipped) is owned by the prologue (`pro`,
  * nil, or its cold code `(-1 ...)`): code a shrink-wrapped prefix reaches stays in the prologue's code.
  */
-export function xaBeA64EvProBeforeP(iv: unknown, ov: unknown, j: unknown): unknown {
+// local
+function xaBeA64EvProBeforeP(iv: unknown, ov: unknown, j: unknown): unknown {
   if ((j < 0n)) {
     return true;
   } else if ((al_eq(head(al_at(iv, j)), sym("lbl")) &&
@@ -4456,7 +4556,8 @@ export function xaBeA64EvProBeforeP(iv: unknown, ov: unknown, j: unknown): unkno
 }
 
 /** The run `(s . e)` of `runs` holding index `j`, or nil. */
-export function xaBeA64EvRunOfIdx(runs: unknown, j: unknown): unknown {
+// local
+function xaBeA64EvRunOfIdx(runs: unknown, j: unknown): unknown {
   if ((runs === null)) {
     return null;
   } else if (((j >= head(head(runs))) && (j < tail(head(runs))))) {
@@ -4467,7 +4568,8 @@ export function xaBeA64EvRunOfIdx(runs: unknown, j: unknown): unknown {
 }
 
 /** First non-label index from `s` (the first instruction a run's copy number is counted at). */
-export function xaBeA64EvRunFirst(iv: unknown, s: unknown): unknown {
+// local
+function xaBeA64EvRunFirst(iv: unknown, s: unknown): unknown {
   if (((s >= al_len(iv)) || (!(al_eq(head(al_at(iv, s)), sym("lbl")))))) {
     return s;
   } else {
@@ -4476,7 +4578,8 @@ export function xaBeA64EvRunFirst(iv: unknown, s: unknown): unknown {
 }
 
 /** Maximal runs `(owner start end)` of equal owner keys `kv` over the owner vector ov[j, n) from the run opened at `s`. */
-export function xaBeA64EvRuns(ov: unknown, kv: unknown, j: unknown, n: unknown, s: unknown, acc: unknown): unknown {
+// local
+function xaBeA64EvRuns(ov: unknown, kv: unknown, j: unknown, n: unknown, s: unknown, acc: unknown): unknown {
   if ((j >= n)) {
     return reverse(((s < n) ? cons([al_at(ov, s), s, n], acc) : acc));
   } else if ((al_at(kv, j) === al_at(kv, s))) {
@@ -4487,7 +4590,8 @@ export function xaBeA64EvRuns(ov: unknown, kv: unknown, j: unknown, n: unknown, 
 }
 
 /** AIR instruction `idx` of block `bid` of `air-fn` (its terminator when `idx` is the instruction count), or nil. */
-export function xaBeA64EvAirIns(airFn: unknown, bid: unknown, idx: unknown): unknown {
+// local
+function xaBeA64EvAirIns(airFn: unknown, bid: unknown, idx: unknown): unknown {
   const blks = xaAirFnBlocks(airFn);
   if (((bid < 0n) || (bid >= xaAirVNblks(blks)))) {
     return null;
@@ -4512,7 +4616,8 @@ export function xaBeA64EvAirIns(airFn: unknown, bid: unknown, idx: unknown): unk
  * label for `call` / `call.u`, the runtime label for `call.rt`, `blr` (hot) or `bl rt_call_clo` for `call.clo`, and
  * any `bl` / `blr` for `call.ext*`.
  */
-export function xaBeA64EvCallMatchP(ins: unknown, m: unknown, coldP: unknown, fnLblMap: unknown): unknown {
+// local
+function xaBeA64EvCallMatchP(ins: unknown, m: unknown, coldP: unknown, fnLblMap: unknown): unknown {
   const op = ((ins === null) ? "" : xaBeA64OpStr(xaAirInstOp(ins)));
   if ((al_equal(op, "call") || al_equal(op, "call.u"))) {
     return (
@@ -4541,7 +4646,8 @@ export function xaBeA64EvCallMatchP(ins: unknown, m: unknown, coldP: unknown, fn
 }
 
 /** MIR flags of AIR instruction `idx` of block `bid` in the MIR function `mfn`, or 0. */
-export function xaBeA64EvMflags(mfn: unknown, bid: unknown, idx: unknown): unknown {
+// local
+function xaBeA64EvMflags(mfn: unknown, bid: unknown, idx: unknown): unknown {
   const blks = xaAirRaMfnBlks(mfn);
   if (((bid < 0n) || (bid >= al_len(blks)))) {
     return 0n;
@@ -4556,7 +4662,8 @@ export function xaBeA64EvMflags(mfn: unknown, bid: unknown, idx: unknown): unkno
 }
 
 /** Path name of owner `o` for AIR instruction `ins` (`two-p`: a `call.clo` with a cold slow path). */
-export function xaBeA64EvPath(o: unknown, twoP: unknown): unknown {
+// local
+function xaBeA64EvPath(o: unknown, twoP: unknown): unknown {
   if ((al_truthy(xaBeA64EvDupP(o)) && (al_at(o, 3n) === 0n))) {
     return "(pro)";
   } else if (al_truthy(xaBeA64EvDupP(o))) {
@@ -4575,7 +4682,8 @@ export function xaBeA64EvPath(o: unknown, twoP: unknown): unknown {
 }
 
 /** Owner keys (xa-be-a64-ev-key) of the owner vector ov[j, n), on `acc`, as a vector. */
-export function xaBeA64EvKeys(ov: unknown, pos: unknown, j: unknown, n: unknown, acc: unknown): unknown {
+// local
+function xaBeA64EvKeys(ov: unknown, pos: unknown, j: unknown, n: unknown, acc: unknown): unknown {
   if ((j >= n)) {
     return xaAirListToVec(reverse(acc));
   } else {
@@ -4584,7 +4692,8 @@ export function xaBeA64EvKeys(ov: unknown, pos: unknown, j: unknown, n: unknown,
 }
 
 /** True when some cold run of `runs` is owned by AIR instruction `(bid, idx)`. */
-export function xaBeA64EvHasColdP(runs: unknown, bid: unknown, idx: unknown): unknown {
+// local
+function xaBeA64EvHasColdP(runs: unknown, bid: unknown, idx: unknown): unknown {
   if ((runs === null)) {
     return null;
   } else if (al_truthy((() => {
@@ -4606,7 +4715,8 @@ export function xaBeA64EvHasColdP(runs: unknown, bid: unknown, idx: unknown): un
 }
 
 /** True when AIR instruction `(bid, idx)` of `afn` is a `call.clo` lowered with a cold slow path (`runs`). */
-export function xaBeA64EvTwoP(afn: unknown, runs: unknown, bid: unknown, idx: unknown): unknown {
+// local
+function xaBeA64EvTwoP(afn: unknown, runs: unknown, bid: unknown, idx: unknown): unknown {
   const ins = xaBeA64EvAirIns(afn, bid, idx);
   return (
     (!(ins === null))
@@ -4620,7 +4730,8 @@ export function xaBeA64EvTwoP(afn: unknown, runs: unknown, bid: unknown, idx: un
 }
 
 /** `(blk idx path start end)` text of one range of owner `o`. */
-export function xaBeA64EvRngText(bid: unknown, idx: unknown, path: unknown, s: unknown, e: unknown): unknown {
+// local
+function xaBeA64EvRngText(bid: unknown, idx: unknown, path: unknown, s: unknown, e: unknown): unknown {
   return xaCat5(
     xaCat4(" (", al_str(bid), " ", al_str(idx)),
     " ",
@@ -4635,7 +4746,8 @@ export function xaBeA64EvRngText(bid: unknown, idx: unknown, path: unknown, s: u
  * its block's next code position for each AIR position without code (`cb`/`ni`: the open hot block and its next
  * position; `seen`: blocks opened), every block without code at the end `n`. The prologue region's runs are dropped.
  */
-export function xaBeA64EvSeq(runs: unknown, afn: unknown, n: unknown, cb: unknown, ni: unknown, seen: unknown, acc: unknown): unknown {
+// local
+function xaBeA64EvSeq(runs: unknown, afn: unknown, n: unknown, cb: unknown, ni: unknown, seen: unknown, acc: unknown): unknown {
   if ((runs === null)) {
     return xaBeA64EvSeqRest(afn, 0n, n, seen, xaBeA64EvClose(afn, cb, ni, n, acc));
   } else {
@@ -4655,7 +4767,8 @@ export function xaBeA64EvSeq(runs: unknown, afn: unknown, n: unknown, cb: unknow
 }
 
 /** Empty hot ranges of block `bid` positions [i, k) at `pos`, consed on `acc`. */
-export function xaBeA64EvEmpties(bid: unknown, i: unknown, k: unknown, pos: unknown, acc: unknown): unknown {
+// local
+function xaBeA64EvEmpties(bid: unknown, i: unknown, k: unknown, pos: unknown, acc: unknown): unknown {
   if ((i >= k)) {
     return acc;
   } else {
@@ -4664,7 +4777,8 @@ export function xaBeA64EvEmpties(bid: unknown, i: unknown, k: unknown, pos: unkn
 }
 
 /** `acc` with the open block `cb`'s remaining positions from `ni` through its terminator as empty ranges at `pos`. */
-export function xaBeA64EvClose(afn: unknown, cb: unknown, ni: unknown, pos: unknown, acc: unknown): unknown {
+// local
+function xaBeA64EvClose(afn: unknown, cb: unknown, ni: unknown, pos: unknown, acc: unknown): unknown {
   if (((cb === null) || (cb < 0n))) {
     return acc;
   } else {
@@ -4673,7 +4787,8 @@ export function xaBeA64EvClose(afn: unknown, cb: unknown, ni: unknown, pos: unkn
 }
 
 /** `acc` (reversed entries) completed with empty ranges at `n` for every block from `b` not `seen`, in order. */
-export function xaBeA64EvSeqRest(afn: unknown, b: unknown, n: unknown, seen: unknown, acc: unknown): unknown {
+// local
+function xaBeA64EvSeqRest(afn: unknown, b: unknown, n: unknown, seen: unknown, acc: unknown): unknown {
   if ((b >= xaAirVNblks(xaAirFnBlocks(afn)))) {
     return reverse(acc);
   } else {
@@ -4682,7 +4797,8 @@ export function xaBeA64EvSeqRest(afn: unknown, b: unknown, n: unknown, seen: unk
 }
 
 /** imap range texts of the sequence entries `es`, on `acc`. */
-export function xaBeA64EvSeqText(es: unknown, afn: unknown, runs: unknown, acc: unknown): unknown {
+// local
+function xaBeA64EvSeqText(es: unknown, afn: unknown, runs: unknown, acc: unknown): unknown {
   if ((es === null)) {
     return acc;
   } else {
@@ -4695,7 +4811,8 @@ export function xaBeA64EvSeqText(es: unknown, afn: unknown, runs: unknown, acc: 
 }
 
 /** Hot runs (`cold-p` nil) or cold runs (`cold-p` t) of `runs` with an AIR owner (prologue runs excluded from hot). */
-export function xaBeA64EvSelRuns(runs: unknown, coldP: unknown, acc: unknown): unknown {
+// local
+function xaBeA64EvSelRuns(runs: unknown, coldP: unknown, acc: unknown): unknown {
   if ((runs === null)) {
     return reverse(acc);
   } else {
@@ -4716,7 +4833,8 @@ export function xaBeA64EvSelRuns(runs: unknown, coldP: unknown, acc: unknown): u
  * a call matching its owner's AIR call (xa-be-a64-ev-call-match-p, first match per range) gets `(air BLK IDX PATH)`
  * and the instruction's MIR safepoint bit, any other call its machine-shape origin (xa-be-a64-csp-ev-origin).
  */
-export function xaBeA64EvCalls(v: unknown, j: unknown, n: unknown, own: unknown, kv: unknown, afn: unknown, mfn: unknown, runs: unknown, fnLblMap: unknown, used: unknown, acc: unknown, bound: unknown): unknown {
+// local
+function xaBeA64EvCalls(v: unknown, j: unknown, n: unknown, own: unknown, kv: unknown, afn: unknown, mfn: unknown, runs: unknown, fnLblMap: unknown, used: unknown, acc: unknown, bound: unknown): unknown {
   if ((j >= n)) {
     return cons(reverse(acc), reverse(bound));
   } else {
@@ -4767,7 +4885,8 @@ export function xaBeA64EvCalls(v: unknown, j: unknown, n: unknown, own: unknown,
  * paths and bridge saves included), and an empty `(site J (plan))` for each bound AIR call converted to a cold
  * safepoint (MIR flag 256, `bound`) whose call saves nothing.
  */
-export function xaBeA64EvSites(v: unknown, sp: unknown, n: unknown, nn: unknown, bound: unknown, acc: unknown): unknown {
+// local
+function xaBeA64EvSites(v: unknown, sp: unknown, n: unknown, nn: unknown, bound: unknown, acc: unknown): unknown {
   if ((bound === null)) {
     return acc;
   } else {
@@ -4795,7 +4914,8 @@ export function xaBeA64EvSites(v: unknown, sp: unknown, n: unknown, nn: unknown,
  * Set of the machine call indices of the bound AIR calls `bound` (`(j bid idx path flags)`) that are no cold safepoint
  * (MIR flag 256 clear): their frame stores and loads are spills, never a save plan.
  */
-export function xaBeA64EvOrdinary(bound: unknown, m: unknown): unknown {
+// local
+function xaBeA64EvOrdinary(bound: unknown, m: unknown): unknown {
   if ((bound === null)) {
     return m;
   } else {
@@ -4804,7 +4924,8 @@ export function xaBeA64EvOrdinary(bound: unknown, m: unknown): unknown {
 }
 
 /** Index of the first instruction of v[s, e) writing register `loc` (as xa-be-a64-ev-last-def), or -1. */
-export function xaBeA64EvFirstDef(v: unknown, s: unknown, e: unknown, loc: unknown): unknown {
+// local
+function xaBeA64EvFirstDef(v: unknown, s: unknown, e: unknown, loc: unknown): unknown {
   if ((s >= e)) {
     return -1n;
   } else if (al_truthy(xaBeA64EvWritesP(al_at(v, s), loc))) {
@@ -4818,7 +4939,8 @@ export function xaBeA64EvFirstDef(v: unknown, s: unknown, e: unknown, loc: unkno
  * Index of the last instruction of v[s, e) writing register `loc` ("xN" / "dN"; "" for any GPR other than x29, x30
  * or sp, or any FP register), or -1.
  */
-export function xaBeA64EvLastDef(v: unknown, s: unknown, e: unknown, loc: unknown): unknown {
+// local
+function xaBeA64EvLastDef(v: unknown, s: unknown, e: unknown, loc: unknown): unknown {
   if ((e <= s)) {
     return -1n;
   } else if (al_truthy(xaBeA64EvWritesP(al_at(v, al_wrap((e - 1n))), loc))) {
@@ -4832,7 +4954,8 @@ export function xaBeA64EvLastDef(v: unknown, s: unknown, e: unknown, loc: unknow
  * xa-be-a64-ev-last-def over an instruction's own range, where a backend call (a `bl` / `blr` in the range of an AIR
  * instruction that is no call, such as the `rt_alloc_clo` of an `h.clo.new`) also writes its result `x0`.
  */
-export function xaBeA64EvLastDefBl(v: unknown, s: unknown, e: unknown, loc: unknown): unknown {
+// local
+function xaBeA64EvLastDefBl(v: unknown, s: unknown, e: unknown, loc: unknown): unknown {
   if ((e <= s)) {
     return -1n;
   } else if (al_truthy(xaBeA64EvWritesP(al_at(v, al_wrap((e - 1n))), loc))) {
@@ -4846,7 +4969,8 @@ export function xaBeA64EvLastDefBl(v: unknown, s: unknown, e: unknown, loc: unkn
 }
 
 /** Register name of the RA location of AIR value `nm` (`bind` slots 7 and 8: vmap and locations), or "". */
-export function xaBeA64EvRaReg(bind: unknown, nm: unknown): unknown {
+// local
+function xaBeA64EvRaReg(bind: unknown, nm: unknown): unknown {
   const vid = xaAirRaVmapGet(al_at(bind, 7n), nm);
   const loc = ((vid === null) ? null : xaBeA64RaLoc(al_at(bind, 8n), vid));
   if ((stringp(loc) &&
@@ -4863,7 +4987,8 @@ export function xaBeA64EvRaReg(bind: unknown, nm: unknown): unknown {
  * True when the register allocator gave AIR value `nm` a location (a register or a frame slot; a value fused into its
  * user, such as a compare feeding a branch, has none and gets no def anchor).
  */
-export function xaBeA64EvLocP(bind: unknown, nm: unknown): unknown {
+// local
+function xaBeA64EvLocP(bind: unknown, nm: unknown): unknown {
   const vid = xaAirRaVmapGet(al_at(bind, 7n), nm);
   return (al_bool((!(vid === null))) && al_bool((!(xaBeA64RaLoc(al_at(bind, 8n), vid) === null))));
 }
@@ -4969,7 +5094,8 @@ export function xaBeA64EvAnchor(v: unknown, h: unknown, hs: unknown, loc: unknow
 }
 
 /** True when v[s, e) holds labels only (a range with no code: the block label of an instruction lowered elsewhere). */
-export function xaBeA64EvLblsOnlyP(v: unknown, s: unknown, e: unknown): unknown {
+// local
+function xaBeA64EvLblsOnlyP(v: unknown, s: unknown, e: unknown): unknown {
   if ((s >= e)) {
     return true;
   } else if ((!(al_eq(head(al_at(v, s)), sym("lbl"))))) {
@@ -4984,7 +5110,8 @@ export function xaBeA64EvLblsOnlyP(v: unknown, s: unknown, e: unknown): unknown 
  * register the range's last frame store stores (the value's bits on their way to its slot), else the last register
  * write that is no frame address computation (`add`/`sub` of x29 into a scratch address register), or -1.
  */
-export function xaBeA64EvSpillDef(v: unknown, s: unknown, e: unknown): unknown {
+// local
+function xaBeA64EvSpillDef(v: unknown, s: unknown, e: unknown): unknown {
   const k = xaBeA64EvLastStore(v, s, e);
   const r = ((k < 0n) ? "" : (al_truthy(member(head(al_at(v, k)), [sym("stur-d"), sym("str-d")])) ? ("d" + al_str(nth(1n, al_at(v, k)))) : xaBeA64EvAnchorReg([sym("ldur-x"), nth(1n, al_at(v, k))], "")));
   const j = (al_equal(r, "") ? -1n : xaBeA64EvLastDefBl(v, s, k, r));
@@ -5022,7 +5149,8 @@ export function xaBeA64EvSlotSpillDef(v: unknown, s: unknown, e: unknown, soff: 
 }
 
 /** Index of the last non-nil-scrub 8-byte X or D store of v[s, e), or -1. */
-export function xaBeA64EvLastStore(v: unknown, s: unknown, e: unknown): unknown {
+// local
+function xaBeA64EvLastStore(v: unknown, s: unknown, e: unknown): unknown {
   if ((e <= s)) {
     return -1n;
   } else if ((al_truthy(member(
@@ -5068,7 +5196,8 @@ export function xaBeA64EvLastNonaddr(v: unknown, s: unknown, e: unknown): unknow
 }
 
 /** RA register of the first result of the AIR instruction of owner `o` ("" for none, a terminator or a frame slot). */
-export function xaBeA64EvOwnerReg(afn: unknown, bind: unknown, o: unknown): unknown {
+// local
+function xaBeA64EvOwnerReg(afn: unknown, bind: unknown, o: unknown): unknown {
   const ins = xaBeA64EvAirIns(afn, al_at(o, 0n), al_at(o, 1n));
   const ds = (
     ((ins === null) || al_truthy(xaBeA64EvTermP(afn, al_at(o, 0n), al_at(o, 1n))))
@@ -5083,7 +5212,8 @@ export function xaBeA64EvOwnerReg(afn: unknown, bind: unknown, o: unknown): unkn
 }
 
 /** The non-empty run of `hs` holding index `j`, or nil. */
-export function xaBeA64EvRunOf(hs: unknown, j: unknown): unknown {
+// local
+function xaBeA64EvRunOf(hs: unknown, j: unknown): unknown {
   if ((hs === null)) {
     return null;
   } else if (((j >= nth(1n, head(hs))) && (j < nth(2n, head(hs))))) {
@@ -5097,12 +5227,14 @@ export function xaBeA64EvRunOf(hs: unknown, j: unknown): unknown {
  * Key of the `claimed` map of an anchor `j` binding RA location `rloc`: the index and the register it writes for it (a
  * pair load anchors two values, one per register).
  */
-export function xaBeA64EvClaimKey(v: unknown, j: unknown, rloc: unknown): unknown {
+// local
+function xaBeA64EvClaimKey(v: unknown, j: unknown, rloc: unknown): unknown {
   return (al_str(j) + (":" + xaBeA64EvAnchorReg(al_at(v, j), rloc)));
 }
 
 /** Index of the last register write of v[s, e) not `claimed` by another value's anchor, or -1. */
-export function xaBeA64EvLastFree(v: unknown, s: unknown, e: unknown, claimed: unknown): unknown {
+// local
+function xaBeA64EvLastFree(v: unknown, s: unknown, e: unknown, claimed: unknown): unknown {
   const j = xaBeA64EvLastDef(v, s, e, "");
   if ((j < 0n)) {
     return -1n;
@@ -5114,7 +5246,8 @@ export function xaBeA64EvLastFree(v: unknown, s: unknown, e: unknown, claimed: u
 }
 
 /** Last non-empty hot run of block `bid` ending at `s` in `hs` (the code an empty range's lowering merged into), or nil. */
-export function xaBeA64EvPrevRun(hs: unknown, bid: unknown, s: unknown, acc: unknown): unknown {
+// local
+function xaBeA64EvPrevRun(hs: unknown, bid: unknown, s: unknown, acc: unknown): unknown {
   if ((hs === null)) {
     return acc;
   } else if (((al_at(nth(0n, head(hs)), 0n) === bid) &&
@@ -5127,7 +5260,8 @@ export function xaBeA64EvPrevRun(hs: unknown, bid: unknown, s: unknown, acc: unk
 }
 
 /** First non-empty hot run of block `bid` starting at `s` in `hs`, or nil. */
-export function xaBeA64EvNextRun(hs: unknown, bid: unknown, s: unknown): unknown {
+// local
+function xaBeA64EvNextRun(hs: unknown, bid: unknown, s: unknown): unknown {
   if ((hs === null)) {
     return null;
   } else if (((al_at(nth(0n, head(hs)), 0n) === bid) &&
@@ -5140,7 +5274,8 @@ export function xaBeA64EvNextRun(hs: unknown, bid: unknown, s: unknown): unknown
 }
 
 /** True when `ins` writes register `loc` ("" for any register of xa-be-a64-ev-dst-regs). */
-export function xaBeA64EvWritesP(ins: unknown, loc: unknown): unknown {
+// local
+function xaBeA64EvWritesP(ins: unknown, loc: unknown): unknown {
   const ds = xaBeA64EvDstRegs(ins);
   return (pairp(ds) && (al_equal(loc, "") || al_bool((!(member(loc, ds) === null)))));
 }
@@ -5149,7 +5284,8 @@ export function xaBeA64EvWritesP(ins: unknown, loc: unknown): unknown {
  * Destination register names ("xN" below x29 / "dN") of `ins`: both registers of a pair load, else its single
  * destination (xa-be-a64-ev-dst-reg), else nil.
  */
-export function xaBeA64EvDstRegs(ins: unknown): unknown {
+// local
+function xaBeA64EvDstRegs(ins: unknown): unknown {
   switch (head(ins)) {
     case sym("ldp-off"):
     case sym("ldp-pre"):
@@ -5175,7 +5311,8 @@ export function xaBeA64EvDstRegs(ins: unknown): unknown {
 }
 
 /** Names "xN" of the register numbers `rs` below 29, in order, appended to `acc` reversed. */
-export function xaBeA64EvGprsBelow29(rs: unknown, acc: unknown): unknown {
+// local
+function xaBeA64EvGprsBelow29(rs: unknown, acc: unknown): unknown {
   if ((rs === null)) {
     return reverse(acc);
   } else if ((numberp(head(rs)) && (head(rs) < 29n))) {
@@ -5189,7 +5326,8 @@ export function xaBeA64EvGprsBelow29(rs: unknown, acc: unknown): unknown {
  * Name of the register an anchor `ins` writes for RA location `rloc`: `rloc` itself when `ins` writes it, else its
  * first destination (xa-be-a64-ev-dst-regs; x0 for a call), else "".
  */
-export function xaBeA64EvAnchorReg(ins: unknown, rloc: unknown): unknown {
+// local
+function xaBeA64EvAnchorReg(ins: unknown, rloc: unknown): unknown {
   const ds = (al_truthy(member(head(ins), [sym("bl"), sym("blr")])) ? ["x0"] : xaBeA64EvDstRegs(ins));
   if ((ds === null)) {
     return "";
@@ -5201,7 +5339,8 @@ export function xaBeA64EvAnchorReg(ins: unknown, rloc: unknown): unknown {
 }
 
 /** Destination register name ("xN" / "dN") of a single-destination instruction, or "". */
-export function xaBeA64EvDstReg(ins: unknown): unknown {
+// local
+function xaBeA64EvDstReg(ins: unknown): unknown {
   const op = head(ins);
   if ((al_truthy(xaBeA64PeepSingleGprDefP(op)) && numberp(nth(1n, ins)) && (nth(1n, ins) < 29n))) {
     return ("x" + al_str(nth(1n, ins)));
@@ -5312,7 +5451,8 @@ export function xaBeA64EvCallOpP(op: unknown): unknown {
 }
 
 /** `((PATH J 0) ...)` anchor texts of the bound calls of AIR instruction `(bid, idx)` in `bound`, on `acc`. */
-export function xaBeA64EvCallAnchors(bound: unknown, bid: unknown, idx: unknown, acc: unknown): unknown {
+// local
+function xaBeA64EvCallAnchors(bound: unknown, bid: unknown, idx: unknown, acc: unknown): unknown {
   if ((bound === null)) {
     return acc;
   } else if (((nth(1n, head(bound)) === bid) && (nth(2n, head(bound)) === idx))) {
@@ -5327,7 +5467,8 @@ export function xaBeA64EvCallAnchors(bound: unknown, bid: unknown, idx: unknown,
  * for a call to its machine calls (`x0`, or `d0` for an `f64` / `f32` result) and otherwise to the last register
  * write of its hot range.
  */
-export function xaBeA64EvDefs(hs: unknown, v: unknown, afn: unknown, bound: unknown, acc: unknown, bind: unknown): unknown {
+// local
+function xaBeA64EvDefs(hs: unknown, v: unknown, afn: unknown, bound: unknown, acc: unknown, bind: unknown): unknown {
   const r0 = xaBeA64EvDefsLoop(hs, hs, v, afn, bound, acc, bind, new Map(), 0n);
   return head(xaBeA64EvDefsLoop(hs, hs, v, afn, bound, head(r0), bind, tail(r0), 1n));
 }
@@ -5337,7 +5478,8 @@ export function xaBeA64EvDefs(hs: unknown, v: unknown, afn: unknown, bound: unkn
  * own, pass 1 the empty ranges (to a neighbour's unclaimed write), so an own-range write is never taken by a merged
  * neighbour; an anchor register already `claimed` (xa-be-a64-ev-claim-key) binds no other value. Returns `(acc . claimed)`.
  */
-export function xaBeA64EvDefsLoop(hr: unknown, hs: unknown, v: unknown, afn: unknown, bound: unknown, acc: unknown, bind: unknown, claimed: unknown, pass: unknown): unknown {
+// local
+function xaBeA64EvDefsLoop(hr: unknown, hs: unknown, v: unknown, afn: unknown, bound: unknown, acc: unknown, bind: unknown, claimed: unknown, pass: unknown): unknown {
   if ((hr === null)) {
     return cons(acc, claimed);
   } else if ((!(al_eq(al_bool((nth(1n, head(hr)) < nth(2n, head(hr)))), al_bool((pass === 0n)))))) {
@@ -5419,7 +5561,8 @@ export function xaBeA64EvDefsLoop(hr: unknown, hs: unknown, v: unknown, afn: unk
 }
 
 /** Anchor texts ` (dup J 0 "REG")` of the duplicate anchors `ds` (`((J . REG) ...)`), on `acc`. */
-export function xaBeA64EvDupTexts(ds: unknown, acc: unknown): unknown {
+// local
+function xaBeA64EvDupTexts(ds: unknown, acc: unknown): unknown {
   if ((ds === null)) {
     return acc;
   } else {
@@ -5480,7 +5623,8 @@ export function xaBeA64EvDupAnchors(v: unknown, own: unknown, afn: unknown, hs: 
  * `(j . path)` of the hot-path machine call bound to AIR call `(bid, idx)` in `bound` (`(j bid idx path flags)`), or
  * `(-1 . "main")`.
  */
-export function xaBeA64EvHotCall(bound: unknown, bid: unknown, idx: unknown): unknown {
+// local
+function xaBeA64EvHotCall(bound: unknown, bid: unknown, idx: unknown): unknown {
   if ((bound === null)) {
     return cons(-1n, "main");
   } else if (al_truthy((() => {
@@ -5497,7 +5641,8 @@ export function xaBeA64EvHotCall(bound: unknown, bid: unknown, idx: unknown): un
 }
 
 /** Index of the first `csel` of v[s, e) selecting register `xk` (the multi-value receive of result `k`), or -1. */
-export function xaBeA64EvRecvCsel(v: unknown, s: unknown, e: unknown, k: unknown): unknown {
+// local
+function xaBeA64EvRecvCsel(v: unknown, s: unknown, e: unknown, k: unknown): unknown {
   if ((s >= e)) {
     return -1n;
   } else if ((al_eq(head(al_at(v, s)), sym("csel")) && al_equal(nth(2n, al_at(v, s)), k))) {
@@ -5526,7 +5671,8 @@ function xaBeA64EvOtherMvCselP(ins: unknown, k: unknown): unknown {
  * Emit `(def ...)` anchors for multi-result AIR call `dsts` from hot machine call `hc`: prefers the result's own
  * receive `csel`, then its last/first write (excluding another result's receive `csel`), else the call itself.
  */
-export function xaBeA64EvMvDefs(h: unknown, v: unknown, dsts: unknown, hc: unknown, bind: unknown, i: unknown, g: unknown, f: unknown, acc: unknown, claimed: unknown): unknown {
+// local
+function xaBeA64EvMvDefs(h: unknown, v: unknown, dsts: unknown, hc: unknown, bind: unknown, i: unknown, g: unknown, f: unknown, acc: unknown, claimed: unknown): unknown {
   if (((dsts === null) || (head(hc) < 0n))) {
     return cons(acc, claimed);
   } else {
@@ -5560,7 +5706,8 @@ export function xaBeA64EvMvDefs(h: unknown, v: unknown, dsts: unknown, hc: unkno
  * `(def ...)` texts on `acc` of the block parameters of `afn` from block `b` with a register RA location: `(main -2 0)`
  * records the register a parameter takes at its block's entry (where the verifier renames each edge argument).
  */
-export function xaBeA64EvParamDefs(afn: unknown, b: unknown, bind: unknown, acc: unknown): unknown {
+// local
+function xaBeA64EvParamDefs(afn: unknown, b: unknown, bind: unknown, acc: unknown): unknown {
   const blks = xaAirFnBlocks(afn);
   if ((b >= xaAirVNblks(blks))) {
     return acc;
@@ -5570,7 +5717,8 @@ export function xaBeA64EvParamDefs(afn: unknown, b: unknown, bind: unknown, acc:
 }
 
 /** Frame offset (`<= -16`, 8-byte aligned) of `nm`'s RA stack slot (`gc-slot`/`raw-slot`), or 0 when not frame-allocated. */
-export function xaBeA64EvRaSlotOff(bind: unknown, nm: unknown): unknown {
+// local
+function xaBeA64EvRaSlotOff(bind: unknown, nm: unknown): unknown {
   const vid = xaAirRaVmapGet(al_at(bind, 7n), nm);
   const loc = ((vid === null) ? null : xaBeA64RaLoc(al_at(bind, 8n), vid));
   if ((pairp(loc) &&
@@ -5594,7 +5742,8 @@ export function xaBeA64EvRaSlotOff(bind: unknown, nm: unknown): unknown {
 }
 
 /** xa-be-a64-ev-param-defs over one block's parameter list `ps` (records register or GC-slot RA location). */
-export function xaBeA64EvParamDefsLoop(ps: unknown, bind: unknown, acc: unknown): unknown {
+// local
+function xaBeA64EvParamDefsLoop(ps: unknown, bind: unknown, acc: unknown): unknown {
   if ((ps === null)) {
     return acc;
   } else {
@@ -5621,7 +5770,8 @@ export function xaBeA64EvParamDefsLoop(ps: unknown, bind: unknown, acc: unknown)
 }
 
 /** True when any operand in AIR argument list `args` is variable `nm`. */
-export function xaBeA64EvArgsVarP(args: unknown, nm: unknown): unknown {
+// local
+function xaBeA64EvArgsVarP(args: unknown, nm: unknown): unknown {
   if ((args === null)) {
     return null;
   } else if ((al_eq(xaAirVOpTag(head(args)), sym("var")) && al_equal(xaAirVOpArg1(head(args)), nm))) {
@@ -5632,7 +5782,8 @@ export function xaBeA64EvArgsVarP(args: unknown, nm: unknown): unknown {
 }
 
 /** True when store `v[k]` inside `v[s, e)` writes to frame slot offset `soff <= -16` (direct `stur-x`, `sp`-relative, or deep `sub-i`). */
-export function xaBeA64EvStoreToSlotP(v: unknown, s: unknown, k: unknown, soff: unknown, fr: unknown): unknown {
+// local
+function xaBeA64EvStoreToSlotP(v: unknown, s: unknown, k: unknown, soff: unknown, fr: unknown): unknown {
   if (((k < s) || (soff > -16n))) {
     return null;
   } else {
@@ -5723,7 +5874,8 @@ export function xaBeA64EvStoreToSlotP(v: unknown, s: unknown, k: unknown, soff: 
 }
 
 /** True for two-result overflow/carry ops that `xa-be-a64-match-br-fusion` can fuse forwards into the block terminator. */
-export function xaBeA64EvOvfOpP(op: unknown): unknown {
+// local
+function xaBeA64EvOvfOpP(op: unknown): unknown {
   return (
     al_equal(op, "l.add.ovf") ||
     (
@@ -5734,7 +5886,8 @@ export function xaBeA64EvOvfOpP(op: unknown): unknown {
 }
 
 /** True when `(bid, idx)` is a codeless (empty or labels-only) `l.*.ovf`/`l.*.c` fused forwards into the non-empty block terminator `(bid, idx+1)`. */
-export function xaBeA64EvOvfBrFusedP(afn: unknown, hs: unknown, v: unknown, bid: unknown, idx: unknown): unknown {
+// local
+function xaBeA64EvOvfBrFusedP(afn: unknown, hs: unknown, v: unknown, bid: unknown, idx: unknown): unknown {
   const ins = xaBeA64EvAirIns(afn, bid, idx);
   const r = ((ins === null) ? null : xaBeA64EvRunAt(hs, bid, idx));
   const tr = (
@@ -5883,7 +6036,8 @@ export function xaBeA64EvFusedNextP(afn: unknown, hs: unknown, bind: unknown, o:
 }
 
 /** True when v[s, e) holds a call. */
-export function xaBeA64EvHasCallP(v: unknown, s: unknown, e: unknown): unknown {
+// local
+function xaBeA64EvHasCallP(v: unknown, s: unknown, e: unknown): unknown {
   if ((s >= e)) {
     return null;
   } else if (al_truthy(member(head(al_at(v, s)), [sym("bl"), sym("blr")]))) {
@@ -5898,7 +6052,8 @@ export function xaBeA64EvHasCallP(v: unknown, s: unknown, e: unknown): unknown {
  * instruction's lowering computed (xa-be-a64-ev-fused-next-p): the spill-store's source write when `o` is spilled, else
  * the range's last register write (into `o`'s register, or the register its edge argument goes to); else -1.
  */
-export function xaBeA64EvFusedPrev(afn: unknown, hs: unknown, bind: unknown, o: unknown, v: unknown): unknown {
+// local
+function xaBeA64EvFusedPrev(afn: unknown, hs: unknown, bind: unknown, o: unknown, v: unknown): unknown {
   const po = ((al_at(o, 1n) > 0n) ? [al_at(o, 0n), al_wrap((al_at(o, 1n) - 1n)), al_at(o, 2n)] : null);
   const ph = ((po === null) ? null : xaBeA64EvRunAt(hs, al_at(po, 0n), al_at(po, 1n)));
   const pi = ((po === null) ? null : xaBeA64EvAirIns(afn, al_at(po, 0n), al_at(po, 1n)));
@@ -5923,7 +6078,8 @@ export function xaBeA64EvFusedPrev(afn: unknown, hs: unknown, bind: unknown, o: 
 }
 
 /** The hot run of AIR position `(bid, idx)` in `hs`, or nil. */
-export function xaBeA64EvRunAt(hs: unknown, bid: unknown, idx: unknown): unknown {
+// local
+function xaBeA64EvRunAt(hs: unknown, bid: unknown, idx: unknown): unknown {
   if ((hs === null)) {
     return null;
   } else if (al_truthy((() => {
@@ -5940,7 +6096,8 @@ export function xaBeA64EvRunAt(hs: unknown, bid: unknown, idx: unknown): unknown
  * Operand name of a one-operand identity AIR instruction (a bit reinterpretation, move, refinement, or `l.fix.word` of
  * a tag-0 word) lowered to no code, whose result therefore shares its operand's register; else nil.
  */
-export function xaBeA64EvCopySrc(ins: unknown): unknown {
+// local
+function xaBeA64EvCopySrc(ins: unknown): unknown {
   const op = xaBeA64OpStr(xaAirInstOp(ins));
   const args = xaAirInstArgs(ins);
   const a0 = (pairp(args) ? head(args) : null);
@@ -5960,7 +6117,8 @@ export function xaBeA64EvCopySrc(ins: unknown): unknown {
 }
 
 /** True when `(bid, idx)` names the terminator of its block. */
-export function xaBeA64EvTermP(afn: unknown, bid: unknown, idx: unknown): unknown {
+// local
+function xaBeA64EvTermP(afn: unknown, bid: unknown, idx: unknown): unknown {
   return al_bool((idx === xaAirVNinsts(xaAirBlkInsts(xaAirVBlkAt(xaAirFnBlocks(afn), bid)))));
 }
 

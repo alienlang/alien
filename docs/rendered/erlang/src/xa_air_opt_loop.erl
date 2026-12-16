@@ -1,6 +1,6 @@
 % [Alien pure view (erlang) | 259 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_opt_loop_enabled_p/1, xa_air_opt_loop_ref_p/1, xa_air_opt_loop_imm/1, xa_air_opt_loop_def/2, xa_air_opt_loop_dblk/2, xa_air_opt_loop_def_op/2, xa_air_opt_loop_def_args/2, xa_air_opt_loop_kind_p/2, xa_air_opt_loop_param_idx/3, xa_air_opt_loop_fresh_blk/5, xa_air_opt_loop_ninsts/3, xa_air_opt_loop_ncost/4, xa_air_opt_loop_local_facts/2, xa_air_opt_loop_refs/2, xa_air_opt_loop_blk_refs/1, xa_air_opt_loop_refs_to/3, xa_air_opt_loop_edge_args/2, xa_air_opt_loop_rt_ref/4, xa_air_opt_loop_rt_args/5, xa_air_opt_loop_rt_term/4, xa_air_opt_loop_with/3, xa_air_opt_loop_retarget/4, xa_air_opt_loop_jump/1, xa_air_opt_loop_closed_p/5, xa_air_opt_loop_refs_in_p/3, xa_air_opt_loop_fcx/1, xa_air_opt_loop_nested_p/3, xa_air_opt_loop_rec/2, xa_air_opt_loop_rec_n/3, xa_air_opt_loop_join_in_args/3, xa_air_opt_loop_inv_wl/6, xa_air_opt_loop_inv_param_p/3, xa_air_opt_loop_ms/1, xa_air_opt_loop_emit/6, xa_air_opt_loop_emit2/8, xa_air_opt_loop_len_load_p/3, xa_air_opt_loop_len_fact_p/3, xa_air_opt_loop_len_opnd_p/4, xa_air_opt_loop_mat/6, xa_air_opt_loop_mat_var/6, xa_air_opt_loop_bits_ok_p/4, xa_air_opt_loop_imm_dom_p/5, xa_air_opt_loop_tag_test_p/3, xa_air_opt_loop_mat_ins/6, xa_air_opt_loop_mat_args/7, xa_air_opt_loop_inv_p/3, xa_air_opt_loop_identity_am/2, xa_air_opt_loop_rel/2, xa_air_opt_loop_goff/2, xa_air_opt_loop_gform/5, xa_air_opt_loop_guard_at/4, xa_air_opt_loop_spine_next/3, xa_air_opt_loop_guard_sp/6, xa_air_opt_loop_x_p/4, xa_air_opt_loop_add_step/5, xa_air_opt_loop_plain_step/4, xa_air_opt_loop_join_iv/10, xa_air_opt_loop_ovf_edge/6, xa_air_opt_loop_slow_edge/3, xa_air_opt_loop_ovf_fold/9, xa_air_opt_loop_ovf_step/4, xa_air_opt_loop_iv/2, xa_air_opt_loop_iv_x/3, xa_air_opt_loop_name_vals/4, xa_air_opt_loop_name_insts/6, xa_air_opt_loop_name_blks/6, xa_air_opt_loop_ren_ds/3, xa_air_opt_loop_ren_params/3, xa_air_opt_loop_ren_insts/5, xa_air_opt_loop_clone_blk/3, xa_air_opt_loop_clone/4, xa_air_opt_loop_clone_list/4, xa_air_opt_loop_cur_blks/4, xa_air_opt_loop_replace_named/4, xa_air_opt_loop_find_named/2, xa_air_opt_loop_disp/3, xa_air_opt_loop_assemble/6, xa_air_opt_loop_blk_list/6, xa_air_opt_loop_disp_blk/3, xa_air_opt_loop_b0/4, xa_air_opt_loop_all/3, xa_air_opt_loop_fold/4, xa_air_opt_loop_fold_defs/2, xa_air_opt_loop_fold_pend/3, xa_air_opt_loop_fold_outs/6, xa_air_opt_loop_fold_one/5, xa_air_opt_loop_fold_walk/6, xa_air_opt_loop_fold_dsts/6, xa_air_opt_loop_all_latches_inv_p/5, xa_air_opt_loop_outs_same_var/5, xa_air_opt_loop_merge_facts/6, xa_air_opt_loop_prop_params/10, xa_air_opt_loop_prop_hdrs/5, xa_air_opt_loop_prop_facts_fx/2, xa_air_opt_opt_rebuild_or_noop/3, xa_air_opt_loop_u_p/4, xa_air_opt_loop_inv_i64_p/3, xa_air_opt_loop_lin_mk/4, xa_air_opt_loop_lin_small_p/1, xa_air_opt_loop_lin_t1/4, xa_air_opt_loop_lin_ts/3, xa_air_opt_loop_lin_add/3, xa_air_opt_loop_lin_str/4, xa_air_opt_loop_lin/6, xa_air_opt_loop_lin1/6, xa_air_opt_loop_idx/4, xa_air_opt_loop_check/4, xa_air_opt_loop_checks/5, xa_air_opt_loop_semit/6, xa_air_opt_loop_good/5, xa_air_opt_loop_ovf/5, xa_air_opt_loop_nobad/2, xa_air_opt_loop_leff/5, xa_air_opt_loop_op2/6, xa_air_opt_loop_mat_ts/6, xa_air_opt_loop_gput/4, xa_air_opt_loop_groups/6, xa_air_opt_loop_tsum/4, xa_air_opt_loop_gend/7, xa_air_opt_loop_gcond/4, xa_air_opt_loop_gconds/4, xa_air_opt_loop_bce_cond_ex/8, xa_air_opt_loop_split/3, xa_air_opt_loop_defs/3, xa_air_opt_loop_dset_insts/4, xa_air_opt_loop_dset/2, xa_air_opt_loop_uses_ops/3, xa_air_opt_loop_uses_insts/5, xa_air_opt_loop_out_uses/6, xa_air_opt_loop_uses_params/3, xa_air_opt_loop_exit_params/5, xa_air_opt_loop_subst_out/6, xa_air_opt_loop_lcssa/6, xa_air_opt_loop_shut_p/6, xa_air_opt_loop_shut_refs_p/5, xa_air_opt_loop_name_vars/2, xa_air_opt_loop_all_in_p/4, xa_air_opt_loop_force/5, xa_air_opt_loop_ck_bids/2, xa_air_opt_loop_bce/4, xa_air_opt_loop_bce_n/5, xa_air_opt_loop_region/2, xa_air_opt_loop_domtree/6, xa_air_opt_loop_sinks/6, xa_air_opt_loop_sinks_refs/6, xa_air_opt_loop_find_ivx/4, xa_air_opt_loop_bce_apply/11, xa_air_opt_loop_set_rt_p/1, xa_air_opt_loop_in_args/5, xa_air_opt_loop_leneq_srcs/3, xa_air_opt_loop_leneq_p/6, xa_air_opt_loop_lenstable_p/3, xa_air_opt_loop_stable_len_hp/5, xa_air_opt_loop_len_hp/5, xa_air_opt_loop_fmap_sites/2, xa_air_opt_loop_ref_ids/3, xa_air_opt_loop_reach/6, xa_air_opt_loop_safe_insts_p/3, xa_air_opt_loop_safe_blks_p/2, xa_air_opt_loop_ident/5, xa_air_opt_loop_wf_hps/5, xa_air_opt_loop_wf_sites/8, xa_air_opt_loop_hdrop/4, xa_air_opt_loop_wf_plan/5, xa_air_opt_loop_wf_conds/5, xa_air_opt_loop_wr_conds/5, xa_air_opt_loop_wf_force/5, xa_air_opt_loop_mark_fh/2, xa_air_opt_loop_attr_any_p/4, xa_air_opt_loop_unforce_blks/4, xa_air_opt_loop_wdisp_names/4, xa_air_opt_loop_dead_op_p/1, xa_air_opt_loop_unuse/2, xa_air_opt_loop_dce_insts/4, xa_air_opt_loop_dce_blks/6, xa_air_opt_loop_unforce_fn/1, xa_air_opt_loop_sr_spec/5, xa_air_opt_loop_sr_mul/5, xa_air_opt_loop_fix_param_p/3, xa_air_opt_loop_sr_cands/10, xa_air_opt_loop_sr_init/7, xa_air_opt_loop_sr_inits/8, xa_air_opt_loop_sr_names/8, xa_air_opt_loop_drop/5, xa_air_opt_loop_lsr/4, xa_air_opt_loop_lsr_apply/6, xa_air_opt_loop_q0s/2, xa_air_opt_loop_cand_set/2, xa_air_opt_loop_drop_blks/4, xa_air_opt_loop_no_cold_p/2, xa_air_opt_loop_factor/3, xa_air_opt_loop_copies/5, xa_air_opt_loop_unroll_copy/7, xa_air_opt_loop_no_lh/2, xa_air_opt_loop_move_tick/3, xa_air_opt_loop_unroll_head/7, xa_air_opt_loop_unroll_all/10, xa_air_opt_loop_copy_hns/3, xa_air_opt_loop_unroll/4, xa_air_opt_loop_unroll_apply/8, xa_air_opt_loop_dom_ops_p/4, xa_air_opt_loop_arity_p/2, xa_air_opt_loop_arg_types_p/3, xa_air_opt_loop_dom_use_p/4, xa_air_opt_loop_dom_insts_p/5, xa_air_opt_loop_ssa_ok_p/2, xa_air_opt_loop_fn_ok_p/1, xa_air_opt_loop_apply/5, xa_air_opt_loop_mark/3, xa_air_opt_loop_canon_entry/2, xa_air_opt_loop_fwd/4, xa_air_opt_loop_fwd_rm/4, xa_air_opt_loop_reaches_p/6, xa_air_opt_loop_sep_bce/5, xa_air_opt_loop_sep_sets/3, xa_air_opt_loop_by_size/4, xa_air_opt_loop_ins_desc/3, xa_air_opt_loop_try/5, xa_air_opt_loop_took/7, xa_air_opt_loop_fcx_c/2, xa_air_opt_loop_phase_c/6, xa_air_opt_loop_phases/1, xa_air_opt_loop_fn/1, xa_air_opt_lv_mmt_unwrap_inv/4, xa_air_opt_lv_mmt_sel_same_p/4, xa_air_opt_lv_mmt_val_pair_p/4, xa_air_opt_lv_mmt_i32/6, xa_air_opt_lv_i32_guard_loads/8, xa_air_opt_lv_i32_st_val_p/3, xa_air_opt_lv_pow2/2, xa_air_opt_lv_i64_const/2]).
+-export([xa_air_opt_loop_enabled_p/1, xa_air_opt_loop_ref_p/1, xa_air_opt_loop_imm/1, xa_air_opt_loop_def/2, xa_air_opt_loop_dblk/2, xa_air_opt_loop_def_op/2, xa_air_opt_loop_def_args/2, xa_air_opt_loop_kind_p/2, xa_air_opt_loop_param_idx/3, xa_air_opt_loop_fresh_blk/5, xa_air_opt_loop_blk_refs/1, xa_air_opt_loop_edge_args/2, xa_air_opt_loop_retarget/4, xa_air_opt_loop_jump/1, xa_air_opt_loop_closed_p/5, xa_air_opt_loop_fcx/1, xa_air_opt_loop_nested_p/3, xa_air_opt_loop_rec/2, xa_air_opt_loop_rec_n/3, xa_air_opt_loop_ms/1, xa_air_opt_loop_emit/6, xa_air_opt_loop_emit2/8, xa_air_opt_loop_mat/6, xa_air_opt_loop_inv_p/3, xa_air_opt_loop_x_p/4, xa_air_opt_loop_plain_step/4, xa_air_opt_loop_iv/2, xa_air_opt_loop_name_vals/4, xa_air_opt_loop_ren_ds/3, xa_air_opt_loop_ren_params/3, xa_air_opt_loop_clone/4, xa_air_opt_loop_cur_blks/4, xa_air_opt_loop_find_named/2, xa_air_opt_loop_disp/3, xa_air_opt_loop_assemble/6, xa_air_opt_loop_blk_list/6, xa_air_opt_loop_disp_blk/3, xa_air_opt_loop_b0/4, xa_air_opt_loop_all/3, xa_air_opt_loop_fold/4, xa_air_opt_loop_all_latches_inv_p/5, xa_air_opt_loop_u_p/4, xa_air_opt_loop_inv_i64_p/3, xa_air_opt_loop_idx/4, xa_air_opt_loop_semit/6, xa_air_opt_loop_good/5, xa_air_opt_loop_ovf/5, xa_air_opt_loop_mat_ts/6, xa_air_opt_loop_tsum/4, xa_air_opt_loop_gend/7, xa_air_opt_loop_split/3, xa_air_opt_loop_defs/3, xa_air_opt_loop_dset_insts/4, xa_air_opt_loop_dset/2, xa_air_opt_loop_out_uses/6, xa_air_opt_loop_force/5, xa_air_opt_loop_ck_bids/2, xa_air_opt_loop_region/2, xa_air_opt_loop_find_ivx/4, xa_air_opt_loop_bce_apply/11, xa_air_opt_loop_in_args/5, xa_air_opt_loop_lenstable_p/3, xa_air_opt_loop_wf_sites/8, xa_air_opt_loop_wf_plan/5, xa_air_opt_loop_wf_conds/5, xa_air_opt_loop_wf_force/5, xa_air_opt_loop_mark_fh/2, xa_air_opt_loop_attr_any_p/4, xa_air_opt_loop_dce_blks/6, xa_air_opt_loop_unforce_fn/1, xa_air_opt_loop_fix_param_p/3, xa_air_opt_loop_sr_names/8, xa_air_opt_loop_lsr/4, xa_air_opt_loop_no_cold_p/2, xa_air_opt_loop_no_lh/2, xa_air_opt_loop_fn_ok_p/1, xa_air_opt_loop_canon_entry/2, xa_air_opt_loop_phase_c/6, xa_air_opt_loop_phases/1, xa_air_opt_loop_fn/1, xa_air_opt_lv_mmt_sel_same_p/4, xa_air_opt_lv_mmt_i32/6, xa_air_opt_lv_i32_guard_loads/8, xa_air_opt_lv_i32_st_val_p/3, xa_air_opt_lv_pow2/2, xa_air_opt_lv_i64_const/2]).
 
 %% True when the function carries the `loop-opt` attribute that enables this pass.
 xa_air_opt_loop_enabled_p(Fn) ->
@@ -97,6 +97,7 @@ xa_air_opt_loop_fresh_blk(Base, Sfx, N, Blkidx, Taken) ->
     end.
 
 %% Number of code-emitting instructions (free re-tags and constants excluded) of the blocks `bids`.
+% local
 % -spec xa_air_opt_loop_ninsts(any(), any(), integer()) -> any().
 xa_air_opt_loop_ninsts(Bids, Blocks, Acc) ->
     case (Bids =:= nil orelse Bids =:= []) of
@@ -107,6 +108,7 @@ xa_air_opt_loop_ninsts(Bids, Blocks, Acc) ->
     end.
 
 %% Adds the code-emitting instructions of insts[i..n) to a count.
+% local
 % -spec xa_air_opt_loop_ncost(any(), integer(), integer(), integer()) -> any().
 xa_air_opt_loop_ncost(Insts, I, N, Acc) ->
     case (I >= N) of
@@ -124,6 +126,7 @@ xa_air_opt_loop_ncost(Insts, I, N, Acc) ->
     end.
 
 %% Facts of a fact list without `len-of` entries (which would name values of another scope).
+% local
 xa_air_opt_loop_local_facts(Facts, Acc) ->
     case (Facts =:= nil orelse Facts =:= []) of
         true -> lists:reverse(Acc);
@@ -134,6 +137,7 @@ xa_air_opt_loop_local_facts(Facts, Acc) ->
     end.
 
 %% Block references of a terminator operand list (`blk-ref` operands and `sw-arm` targets), in order.
+% local
 xa_air_opt_loop_refs(Args, Acc) ->
     case (Args =:= nil orelse Args =:= []) of
         true -> lists:reverse(Acc);
@@ -164,6 +168,7 @@ xa_air_opt_loop_blk_refs(Blk) ->
     end.
 
 %% Block references among `refs` that target block `name`.
+% local
 xa_air_opt_loop_refs_to(Refs, Name, Acc) ->
     case (Refs =:= nil orelse Refs =:= []) of
         true -> lists:reverse(Acc);
@@ -183,6 +188,7 @@ xa_air_opt_loop_edge_args(Blk, Name) ->
 
 %% Rewrites one block reference: its target renamed through `bmap`, and `extra` appended to its arguments when it
 %% targets `ext-name`.
+% local
 xa_air_opt_loop_rt_ref(R, Bmap, ExtName, Extra) ->
     Args = case (al_nth(1, R) =:= ExtName) of
         true -> (al_nth(2, R) ++ Extra);
@@ -198,6 +204,7 @@ xa_air_opt_loop_rt_ref(R, Bmap, ExtName, Extra) ->
     ].
 
 %% Rewrites the block references of a terminator operand list (see xa-air-opt-loop-rt-ref).
+% local
 xa_air_opt_loop_rt_args(Args, Bmap, ExtName, Extra, Acc) ->
     case (Args =:= nil orelse Args =:= []) of
         true -> lists:reverse(Acc);
@@ -216,6 +223,7 @@ xa_air_opt_loop_rt_args(Args, Bmap, ExtName, Extra, Acc) ->
     end.
 
 %% Terminator with its targets renamed through `bmap` and `extra` arguments appended on the edge to `ext-name`.
+% local
 xa_air_opt_loop_rt_term(Term, Bmap, ExtName, Extra) ->
     case (Term =:= nil orelse Term =:= []) of
         true -> Term;
@@ -229,6 +237,7 @@ xa_air_opt_loop_rt_term(Term, Bmap, ExtName, Extra) ->
     end.
 
 %% Block with a replaced instruction vector and terminator.
+% local
 xa_air_opt_loop_with(Blk, Insts, Term) ->
     xa_air_mk_blk(
         xa_air_blk_id(Blk),
@@ -265,6 +274,7 @@ xa_air_opt_loop_closed_p(Bids, H, Body, Blocks, Blkidx) ->
     end.
 
 %% True when every block reference targets a body block.
+% local
 xa_air_opt_loop_refs_in_p(Refs, Body, Blkidx) ->
     case (Refs =:= nil orelse Refs =:= []) of
         true -> true;
@@ -351,6 +361,7 @@ xa_air_opt_loop_rec_n(H, Fx, Lim) ->
     end.
 
 %% Incoming edge arguments for a parameter `u` of a non-header body block of `lp`, or nil.
+% local
 xa_air_opt_loop_join_in_args(U, Lp, Fx) ->
     Site = case al_truthy(xa_air_opt_licm_var_p(U)) of
         true -> xa_air_opt_licm_site(al_nth(1, U), al_at(Fx, 2), al_at(Fx, 0));
@@ -383,6 +394,7 @@ xa_air_opt_loop_join_in_args(U, Lp, Fx) ->
     end.
 
 %% True when every operand of worklist `ws` equals `want`, directly or through non-header body joins of `lp`.
+% local
 % -spec xa_air_opt_loop_inv_wl(any(), any(), any(), any(), any(), integer()) -> any().
 xa_air_opt_loop_inv_wl(Ws, Want, Lp, Fx, Seen, N) ->
     case (Ws =:= nil orelse Ws =:= []) of
@@ -413,6 +425,7 @@ xa_air_opt_loop_inv_wl(Ws, Want, Lp, Fx, Seen, N) ->
 
 %% True when header parameter `vn` (at index k) is passed back unchanged by the latch (directly or through
 %% non-header body joins, as xa-air-opt-loop-fwd's merged latch).
+% local
 xa_air_opt_loop_inv_param_p(Vn, Lp, Fx) ->
     K = xa_air_opt_loop_param_idx(xa_air_blk_params(al_at(al_at(Fx, 0), al_at(Lp, 0))), Vn, 0),
     La = case (K < 0) of
@@ -461,6 +474,7 @@ xa_air_opt_loop_emit2(Ms, B1, T1, B2, T2, Op, Args, Fx) ->
 
 %% True when `(l.load (type i64) V (i off))` reads the immutable length word of a packed vector (off 3) or string
 %% (off 6) whose kind V's facts prove.
+% local
 xa_air_opt_loop_len_load_p(Op, Args, Fx) ->
     case (Op =:= "l.load") of
         true ->
@@ -497,6 +511,7 @@ xa_air_opt_loop_len_load_p(Op, Args, Fx) ->
     end.
 
 %% True when a fact list carries `(len-of V)` where V is a proven packed vector or string that is loop invariant.
+% local
 xa_air_opt_loop_len_fact_p(Facts, Lp, Fx) ->
     case (Facts =:= nil orelse Facts =:= []) of
         true -> nil;
@@ -518,6 +533,7 @@ xa_air_opt_loop_len_fact_p(Facts, Lp, Fx) ->
 %% True when variable operand `n` of loop `lp` is the length word of a loop-invariant or length-stable
 %% (xa-air-opt-loop-lenstable-p) packed vector or string (loaded or carrying a propagated `(len-of V)` fact), or that
 %% word shifted left by 3 (the limit a raw tagged index is checked against).
+% local
 % -spec xa_air_opt_loop_len_opnd_p(any(), any(), any(), integer()) -> any().
 xa_air_opt_loop_len_opnd_p(N, Lp, Fx, D) ->
     Ni = xa_air_opt_loop_def(al_nth(1, N), Fx),
@@ -579,6 +595,7 @@ xa_air_opt_loop_mat(A, Lp, Fx, Am, Ms, D) ->
 
 %% Variable case of xa-air-opt-loop-mat: outside values stay, invariant header parameters map through `am`, and pure
 %% or length-word instructions of the body are re-emitted over materialized operands.
+% local
 xa_air_opt_loop_mat_var(Vn, Lp, Fx, Am, Ms, D) ->
     Site = xa_air_opt_licm_site(Vn, al_at(Fx, 2), al_at(Fx, 0)),
     case (Site =:= nil orelse Site =:= []) of
@@ -600,6 +617,7 @@ xa_air_opt_loop_mat_var(Vn, Lp, Fx, Am, Ms, D) ->
 %% True unless `(l.val.bits A)` reads a `val` not proven a non-pointer (by a fact or a dominating tag test) in a loop
 %% with a safepoint (or an unknown or region op): the raw bits of a heap pointer taken at the loop entry go stale once
 %% the loop moves the object, the rule LICM follows (xa-air-opt-licm-stable-p).
+% local
 xa_air_opt_loop_bits_ok_p(Op, Args, Lp, Fx) ->
     case (not (Op =:= "l.val.bits")) of
         AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
@@ -637,6 +655,7 @@ xa_air_opt_loop_bits_ok_p(Op, Args, Lp, Fx) ->
 %% true arm: the true block is the header entered from outside only from the branch, or a block other than the entry
 %% (whose implicit function-entry edge no predecessor list shows) that the branch alone enters and that dominates the
 %% header. A then never moves, so its raw bits are stable across safepoints.
+% local
 % -spec xa_air_opt_loop_imm_dom_p(any(), any(), any(), integer(), integer()) -> any().
 xa_air_opt_loop_imm_dom_p(An, Lp, Fx, B, N) ->
     D = xa_sb_get_val(B, al_at(Fx, 5)),
@@ -694,6 +713,7 @@ xa_air_opt_loop_imm_dom_p(An, Lp, Fx, B, N) ->
     end.
 
 %% True when operand `c` is `(l.eq (l.and (l.val.bits A) 7) k)` with k 0 or 7 and A the `val` named `an`.
+% local
 xa_air_opt_loop_tag_test_p(C, An, Fx) ->
     Ca = case (xa_air_opt_loop_def_op(C, Fx) =:= "l.eq") of
         true -> xa_air_opt_loop_def_args(C, Fx);
@@ -721,6 +741,7 @@ xa_air_opt_loop_tag_test_p(C, An, Fx) ->
 %% Instruction case of xa-air-opt-loop-mat (single non-`b1`, non-`ptr` result; total pure op or length word; raw
 %% bits only of a proven non-pointer). The length word of a vector length-equal to a length-stable header parameter
 %% reads that parameter's entry operand (xa-air-opt-loop-stable-len-hp). Equal re-emitted instructions are shared.
+% local
 xa_air_opt_loop_mat_ins(Ins, Lp, Fx, Am, Ms, D) ->
     Op = xa_air_opt_licm_opstr(xa_air_inst_op(Ins)),
     Dsts = xa_air_inst_dsts(Ins),
@@ -762,6 +783,7 @@ xa_air_opt_loop_mat_ins(Ins, Lp, Fx, Am, Ms, D) ->
     end.
 
 %% Materializes an operand list: (operands . state), or nil when any operand varies.
+% local
 xa_air_opt_loop_mat_args(Args, Lp, Fx, Am, Ms, D, Acc) ->
     case (Args =:= nil orelse Args =:= []) of
         true -> al_cons(lists:reverse(Acc), Ms);
@@ -778,6 +800,7 @@ xa_air_opt_loop_inv_p(A, Lp, Fx) ->
     (not al_null(xa_air_opt_loop_mat(A, Lp, Fx, xa_air_opt_loop_identity_am(Lp, Fx), xa_air_opt_loop_ms(#{}), 0))).
 
 %% Parameter map sending each header parameter to itself (for invariance probes).
+% local
 xa_air_opt_loop_identity_am(Lp, Fx) ->
     xa_air_vsum_bind_map(
         xa_air_blk_params(al_at(al_at(Fx, 0), al_at(Lp, 0))),
@@ -787,6 +810,7 @@ xa_air_opt_loop_identity_am(Lp, Fx) ->
 
 %% Continue relation ("lt" "le" "gt" "ge" "ne") of a loop that stays on the true arm of a compare `op` (on its false arm
 %% when `inv`), or nil.
+% local
 xa_air_opt_loop_rel(Op, Inv) ->
     case (Op =:= "l.lt") of
         true -> case al_truthy(Inv) of
@@ -827,6 +851,7 @@ xa_air_opt_loop_rel(Op, Inv) ->
     end.
 
 %% (Y . k) when operand `a` is `(l.add Y (i k))` (either order) with k in 1..2^20, else nil.
+% local
 xa_air_opt_loop_goff(A, Fx) ->
     Args = case (xa_air_opt_loop_def_op(A, Fx) =:= "l.add") of
         true -> xa_air_opt_loop_def_args(A, Fx);
@@ -849,6 +874,7 @@ end, K);
 
 %% (x l incl k eq) of continue relation `rel` over the compare operands (P Q): the loop runs while X + k < L (incl nil)
 %% or X + k <= L (incl t), or while X != L (eq t), L invariant. Mode 0 accepts only the strict k = 0 forms.
+% local
 % -spec xa_air_opt_loop_gform(any(), any(), any(), any(), integer()) -> any().
 xa_air_opt_loop_gform(Rel, Ca, Lp, Fx, Gm) ->
     Pq = ((Rel =:= "lt") orelse (Rel =:= "le")),
@@ -884,6 +910,7 @@ xa_air_opt_loop_gform(Rel, Ca, Lp, Fx, Gm) ->
 %% satisfy the relation of xa-air-opt-loop-gform. inv-p marks continuing on the false arm: mode 0 accepts `l.lt X L`
 %% or `l.gt L X`, or the inverted `l.ge X L` or `l.le L X` that `(if (>= i n) done ...)` lowers to; mode 1 adds
 %% inclusive, offset (`(fx<= (fx+ i 4) n)`) and `l.eq`/`l.ne` guards. Else nil.
+% local
 % -spec xa_air_opt_loop_guard_at(any(), any(), any(), integer()) -> any().
 xa_air_opt_loop_guard_at(B, Lp, Fx, Gm) ->
     Term = xa_air_blk_term(al_at(al_at(Fx, 0), B)),
@@ -953,6 +980,7 @@ end, Args)), al_at(Fx, 1), nil),
 
 %% Next block of the header's spine after body block `b` of loop `lp`: b ends in a branch with one arm outside the
 %% body and the other entering a non-header block that b alone enters, which is returned; else nil.
+% local
 xa_air_opt_loop_spine_next(B, Lp, Fx) ->
     Rs = xa_air_opt_loop_blk_refs(al_at(al_at(Fx, 0), B)),
     R1 = case (xa_list_len(Rs) =:= 2) of
@@ -987,6 +1015,7 @@ xa_air_opt_loop_spine_next(B, Lp, Fx) ->
 %% Guard of loop `lp` at block `b` (xa-air-opt-loop-guard-at) or, in mode 2, at a block of the header's spine
 %% (xa-air-opt-loop-spine-next, at most 4 deep), a deeper ordered guard beating the first `l.ne` one (`best`): the body
 %% past the guard is entered only through its continuing arm, and earlier spine exits just leave the loop sooner.
+% local
 % -spec xa_air_opt_loop_guard_sp(any(), any(), any(), integer(), integer(), any()) -> any().
 xa_air_opt_loop_guard_sp(B, Lp, Fx, Gm, N, Best) ->
     G = xa_air_opt_loop_guard_at(
@@ -1034,6 +1063,7 @@ xa_air_opt_loop_x_p(A, P, Pval, Fx) ->
 
 %% Step c of `(l.add X (i c))` or `(l.add (i c) X)` over the IV value of `p`, or nil (c > 0, below 2^20, a
 %% multiple of 8 when p is tagged).
+% local
 xa_air_opt_loop_add_step(Op, Args, P, Pval, Fx) ->
     C0 = case (xa_list_len(Args) =:= 2) of
         true -> xa_air_opt_loop_imm(al_nth(1, Args));
@@ -1081,6 +1111,7 @@ xa_air_opt_loop_plain_step(U, P, Pval, Fx) ->
 
 %% Step `(c ovf-p slow-rs)` shared by every operand of worklist `ws` (walking non-header body joins of `lp`), each
 %% operand a plain step (or, when `pval`, an overflow-merge step) with the same step `c`, or nil.
+% local
 % -spec xa_air_opt_loop_join_iv(any(), any(), any(), any(), any(), any(), any(), any(), any(), integer()) -> any().
 xa_air_opt_loop_join_iv(Ws, P, Pval, Lp, Fx, C, Ovf, Rs, Seen, N) ->
     case (Ws =:= nil orelse Ws =:= []) of
@@ -1139,6 +1170,7 @@ xa_air_opt_loop_join_iv(Ws, P, Pval, Lp, Fx, C, Ovf, Rs, Seen, N) ->
 
 %% Classifies one incoming edge `q -> M` of an overflow-merge latch value: ('fast c flag) for `(l.fix.word w)` of a
 %% `l.add.ovf` result, ('slow r flag) when q is reached only from the true arm of `br flag` in block r, else nil.
+% local
 xa_air_opt_loop_ovf_edge(Q, Mname, J, Lp, P, Fx) ->
     Blocks = al_at(Fx, 0),
     Al = xa_air_opt_loop_edge_args(al_at(Blocks, Q), Mname),
@@ -1185,6 +1217,7 @@ xa_air_opt_loop_ovf_edge(Q, Mname, J, Lp, P, Fx) ->
     end.
 
 %% ('slow r flag) when block r ends in `br flag Q X` whose true arm is block q and false arm another block.
+% local
 xa_air_opt_loop_slow_edge(Q, R, Blocks) ->
     Term = xa_air_blk_term(al_at(Blocks, R)),
     Args = case (Term =:= nil orelse Term =:= []) of
@@ -1205,6 +1238,7 @@ xa_air_opt_loop_slow_edge(Q, R, Blocks) ->
     end.
 
 %% Folds the edge classes of an overflow-merge latch value into (c flag slow-rs), or nil when inconsistent.
+% local
 xa_air_opt_loop_ovf_fold(Qs, Mname, J, Lp, P, Fx, C, Flag, Rs) ->
     case (Qs =:= nil orelse Qs =:= []) of
         true ->
@@ -1244,6 +1278,7 @@ xa_air_opt_loop_ovf_fold(Qs, Mname, J, Lp, P, Fx, C, Flag, Rs) ->
     end.
 
 %% Overflow-merge step (c slow-rs) of a tagged latch value `u` that is a body block parameter, or nil.
+% local
 xa_air_opt_loop_ovf_step(U, Lp, P, Fx) ->
     Site = case al_truthy(xa_air_opt_licm_var_p(U)) of
         true -> xa_air_opt_licm_site(al_nth(1, U), al_at(Fx, 2), al_at(Fx, 0));
@@ -1285,6 +1320,7 @@ xa_air_opt_loop_iv(Lp, Fx) ->
 %% Induction record of loop `lp` under guard mode `gm` (xa-air-opt-loop-guard-sp), or nil. A tagged IV must carry the
 %% `fix` fact: its raw bits then never move under a GC, so every `(l.val.bits p)` agrees. inv-p marks an inverted
 %% guard (exit on the true arm), gblk is the guard block; an `l.ne`/`l.eq` guard needs a power-of-two step.
+% local
 % -spec xa_air_opt_loop_iv_x(any(), any(), integer()) -> any().
 xa_air_opt_loop_iv_x(Lp, Fx, Gm) ->
     G = xa_air_opt_loop_guard_sp(al_at(Lp, 0), Lp, Fx, Gm, 0, nil),
@@ -1403,6 +1439,7 @@ xa_air_opt_loop_name_vals(Ds, Fx, Vmap, Taken) ->
     end.
 
 %% Adds fresh names for the destinations of insts[i..n) to the value map: returns (vmap . taken).
+% local
 % -spec xa_air_opt_loop_name_insts(any(), integer(), integer(), any(), any(), any()) -> any().
 xa_air_opt_loop_name_insts(Insts, I, N, Fx, Vmap, Taken) ->
     case (I >= N) of
@@ -1413,6 +1450,7 @@ xa_air_opt_loop_name_insts(Insts, I, N, Fx, Vmap, Taken) ->
     end.
 
 %% Fresh block and value names for a clone of `blks` (block records): returns #(bmap vmap taken).
+% local
 xa_air_opt_loop_name_blks(Blks, Fx, Sfx, Bmap, Vmap, Taken) ->
     case (Blks =:= nil orelse Blks =:= []) of
         true -> al_vec([Bmap, Vmap, Taken]);
@@ -1469,6 +1507,7 @@ xa_air_opt_loop_ren_params(Ps, Vmap, Acc) ->
     end.
 
 %% Instructions of a cloned block: operands substituted and destinations renamed.
+% local
 % -spec xa_air_opt_loop_ren_insts(any(), integer(), integer(), any(), any()) -> any().
 xa_air_opt_loop_ren_insts(Insts, I, N, Vmap, Acc) ->
     case (I >= N) of
@@ -1492,6 +1531,7 @@ xa_air_opt_loop_ren_insts(Insts, I, N, Vmap, Acc) ->
     end.
 
 %% Clone of one block under (bmap vmap): renamed parameters, instructions, edge arguments and in-loop targets.
+% local
 xa_air_opt_loop_clone_blk(Blk, Bmap, Vmap) ->
     Insts = xa_air_blk_insts(Blk),
     xa_air_mk_blk(
@@ -1514,6 +1554,7 @@ xa_air_opt_loop_clone(Blks, Fx, Sfx, Taken) ->
     ]).
 
 %% Tail-recursive list loop of xa-air-opt-loop-clone.
+% local
 xa_air_opt_loop_clone_list(Blks, Bmap, Vmap, Acc) ->
     case (Blks =:= nil orelse Blks =:= []) of
         true -> lists:reverse(Acc);
@@ -1543,6 +1584,7 @@ xa_air_opt_loop_cur_blks(Bids, Rm, Blocks, Acc) ->
     end.
 
 %% Replaces, in a block list, the block named `name` by the block record `nblk`.
+% local
 xa_air_opt_loop_replace_named(Blks, Name, Nblk, Acc) ->
     case (Blks =:= nil orelse Blks =:= []) of
         true -> lists:reverse(Acc);
@@ -1658,6 +1700,7 @@ xa_air_opt_loop_fold(Op, Cs, Ms, Fx) ->
     ).
 
 %% Map of every destination name of the instructions `insts`.
+% local
 xa_air_opt_loop_fold_defs(Insts, M) ->
     case (Insts =:= nil orelse Insts =:= []) of
         true -> M;
@@ -1665,6 +1708,7 @@ xa_air_opt_loop_fold_defs(Insts, M) ->
     end.
 
 %% Map of the variable operands of `cs` that `defs` defines (folded during the walk).
+% local
 xa_air_opt_loop_fold_pend(Cs, Defs, M) ->
     case (Cs =:= nil orelse Cs =:= []) of
         true -> M;
@@ -1676,6 +1720,7 @@ xa_air_opt_loop_fold_pend(Cs, Defs, M) ->
 
 %% Folds the operands of `cs` that `defs` does not define (each distinct one once, `seen` by text) into the pair
 %% (acc . state), acc nil before the first. Returns the pair.
+% local
 xa_air_opt_loop_fold_outs(Op, Cs, Defs, Seen, S, Fx) ->
     case (Cs =:= nil orelse Cs =:= []) of
         true -> S;
@@ -1694,6 +1739,7 @@ xa_air_opt_loop_fold_outs(Op, Cs, Defs, Seen, S, Fx) ->
     end.
 
 %% Zero-extension of `c` folded into `acc` (nil: the extension itself becomes the accumulator). Returns (acc . state).
+% local
 xa_air_opt_loop_fold_one(Op, C, Acc, Ms, Fx) ->
     Z = xa_air_opt_loop_emit(Ms, "lv_z", "i64", "l.zext", [['imm-type', "i64"], C], Fx),
     case (Acc =:= nil orelse Acc =:= []) of
@@ -1714,6 +1760,7 @@ xa_air_opt_loop_fold_one(Op, C, Acc, Ms, Fx) ->
 
 %% Forward walk of xa-air-opt-loop-fold over the instructions `insts` in order: each is re-emitted, then every pending
 %% flag among its destinations is folded once. Returns (acc . state).
+% local
 xa_air_opt_loop_fold_walk(Op, Insts, Pend, Acc, Ms, Fx) ->
     case (Insts =:= nil orelse Insts =:= []) of
         true -> al_cons(Acc, Ms);
@@ -1730,6 +1777,7 @@ xa_air_opt_loop_fold_walk(Op, Insts, Pend, Acc, Ms, Fx) ->
     end.
 
 %% Folds the pending flags among destinations `ds` (removing them from `pend`): returns #(pend acc state).
+% local
 xa_air_opt_loop_fold_dsts(Op, Ds, Pend, Acc, Ms, Fx) ->
     case (Ds =:= nil orelse Ds =:= []) of
         true -> al_vec([Pend, Acc, Ms]);
@@ -1761,6 +1809,7 @@ xa_air_opt_loop_all_latches_inv_p(Latches, Hname, Pname, K, Blocks) ->
     end.
 
 %% Common variable name passed at parameter index `k` by all outside predecessors `outs` into `hname`, or nil.
+% local
 % -spec xa_air_opt_loop_outs_same_var(any(), any(), integer(), any(), any()) -> any().
 xa_air_opt_loop_outs_same_var(Outs, Hname, K, Blocks, Cur) ->
     case (Outs =:= nil orelse Outs =:= []) of
@@ -1779,6 +1828,7 @@ xa_air_opt_loop_outs_same_var(Outs, Hname, K, Blocks, Cur) ->
     end.
 
 %% Merges propagatable facts (`fix`, `kind`, and dominating `len-of`) from `src-facts` into `dst-facts`.
+% local
 xa_air_opt_loop_merge_facts(SrcFacts, DstFacts, Pty, H, Fx, Changed) ->
     case (SrcFacts =:= nil orelse SrcFacts =:= []) of
         true -> al_cons(DstFacts, Changed);
@@ -1815,6 +1865,7 @@ xa_air_opt_loop_merge_facts(SrcFacts, DstFacts, Pty, H, Fx, Changed) ->
     end.
 
 %% Propagates invariant facts into the parameters of one loop header `h`: returns (new-params extra-fm changed-p).
+% local
 % -spec xa_air_opt_loop_prop_params(any(), integer(), any(), any(), any(), any(), any(), any(), any(), any()) -> any().
 xa_air_opt_loop_prop_params(Ps, K, H, Hname, Latches, Outs, Fx, Fm, Acc, Changed) ->
     case (Ps =:= nil orelse Ps =:= []) of
@@ -1866,6 +1917,7 @@ xa_air_opt_loop_prop_params(Ps, K, H, Hname, Latches, Outs, Fx, Fm, Acc, Changed
     end.
 
 %% Walks RPO headers (outer before inner) propagating invariant `kind`, `fix` and `len-of` facts across nested loops.
+% local
 xa_air_opt_loop_prop_hdrs(Rpo, Fx, Rm, Fm, Changed) ->
     case (Rpo =:= nil orelse Rpo =:= []) of
         true -> al_cons(Rm, Changed);
@@ -1923,6 +1975,7 @@ xa_air_opt_loop_prop_hdrs(Rpo, Fx, Rm, Fm, Changed) ->
 
 %% Propagates invariant vector/string `kind`, `fix`, and dominating `len-of` facts across the nested loop headers of
 %% `fn`, given its already built (non-nil) function context `fx`.
+% local
 xa_air_opt_loop_prop_facts_fx(Fn, Fx) ->
     R = xa_air_opt_loop_prop_hdrs(al_at(Fx, 4), Fx, #{}, #{}, nil),
     case (not al_truthy(al_cdr(R))) of
@@ -1931,6 +1984,7 @@ xa_air_opt_loop_prop_facts_fx(Fn, Fx) ->
     end.
 
 %% Rebuilds `fn` from `fx` with replaced blocks `rm`.
+% local
 xa_air_opt_opt_rebuild_or_noop(Fn, Fx, Rm) ->
     xa_air_opt_rebuild_fn(
         Fn,
@@ -1971,6 +2025,7 @@ xa_air_opt_loop_inv_i64_p(K, Lp, Fx) ->
 
 %% Linear form (s S ts c), S dropped when s = 0, or nil past the small ranges the dispatch assumes (|s|, |k| <= 2^20,
 %% |c| <= 2^32, at most 4 terms).
+% local
 % -spec xa_air_opt_loop_lin_mk(integer(), any(), any(), integer()) -> any().
 xa_air_opt_loop_lin_mk(S, Sv, Ts, C) ->
     case ((S > 1048576) orelse
@@ -1993,6 +2048,7 @@ xa_air_opt_loop_lin_mk(S, Sv, Ts, C) ->
     end.
 
 %% True when every term coefficient of `ts` lies in -2^20..2^20.
+% local
 xa_air_opt_loop_lin_small_p(Ts) ->
     case (Ts =:= nil orelse Ts =:= []) of
         true -> true;
@@ -2003,6 +2059,7 @@ xa_air_opt_loop_lin_small_p(Ts) ->
     end.
 
 %% Term list `ts` with `(k . a)` added: k joins the coefficient of an equal operand (a zero sum drops the term).
+% local
 % -spec xa_air_opt_loop_lin_t1(any(), integer(), any(), any()) -> any().
 xa_air_opt_loop_lin_t1(Ts, K, A, Acc) ->
     case (Ts =:= nil orelse Ts =:= []) of
@@ -2023,6 +2080,7 @@ xa_air_opt_loop_lin_t1(Ts, K, A, Acc) ->
     end.
 
 %% Term list `ts` plus every term of `us` scaled by `k`.
+% local
 % -spec xa_air_opt_loop_lin_ts(any(), any(), integer()) -> any().
 xa_air_opt_loop_lin_ts(Ts, Us, K) ->
     case (Us =:= nil orelse Us =:= []) of
@@ -2036,6 +2094,7 @@ xa_air_opt_loop_lin_ts(Ts, Us, K) ->
     end.
 
 %% Linear form l1 + k*l2 (|k| at most 2^20), or nil when either is nil or both scale the base by different strides.
+% local
 % -spec xa_air_opt_loop_lin_add(any(), any(), integer()) -> any().
 xa_air_opt_loop_lin_add(L1, L2, K) ->
     case ((L1 =:= nil orelse L1 =:= []) orelse
@@ -2057,6 +2116,7 @@ xa_air_opt_loop_lin_add(L1, L2, K) ->
     end.
 
 %% Form (s y nil 0) when `l` is a pure multiple (s nil nil 0) of the base and `y` an invariant `i64` operand, else nil.
+% local
 xa_air_opt_loop_lin_str(L, Y, Lp, Fx) ->
     case ((is_list(L) andalso L =/= []) andalso
         (not (al_nth(0, L) =:= 0)) andalso
@@ -2071,6 +2131,7 @@ xa_air_opt_loop_lin_str(L, Y, Lp, Fx) ->
 %% Linear form (s S ts c) of `i64` operand `a` over IV base B (`b` 'u: untagged, 'x: raw tagged bits): s*B (times the
 %% invariant stride S) + sum of k*t over the invariant terms (k . t) of ts + c, through sums, differences, shifts,
 %% disjoint-bit `l.or`, and constant multiples, and a pure multiple of B times one invariant operand; else nil.
+% local
 % -spec xa_air_opt_loop_lin(any(), any(), any(), any(), any(), integer()) -> any().
 xa_air_opt_loop_lin(A, B, Lp, Iv, Fx, D) ->
     Op = xa_air_opt_loop_def_op(A, Fx),
@@ -2142,6 +2203,7 @@ xa_air_opt_loop_lin(A, B, Lp, Iv, Fx, D) ->
     end.
 
 %% Linear form (xa-air-opt-loop-lin) of the subexpression `a` one level deeper.
+% local
 % -spec xa_air_opt_loop_lin1(any(), any(), any(), any(), any(), integer()) -> any().
 xa_air_opt_loop_lin1(A, B, Lp, Iv, Fx, D) ->
     xa_air_opt_loop_lin(A, B, Lp, Iv, Fx, al_wrap((D + 1))).
@@ -2181,6 +2243,7 @@ xa_air_opt_loop_idx(I, Lp, Iv, Fx) ->
 %% Bounds check `(bid cname n-opnd spec)` of body block `b`: it ends in `br (l.ult I N) ...` defined in b, with I an
 %% index of spec xa-air-opt-loop-idx (not a negative constant, which always wraps from the end) and N an invariant
 %% length operand; else nil.
+% local
 xa_air_opt_loop_check(B, Lp, Iv, Fx) ->
     Term = xa_air_blk_term(al_at(al_at(Fx, 0), B)),
     Args = case (Term =:= nil orelse Term =:= []) of
@@ -2260,6 +2323,7 @@ xa_air_opt_loop_check(B, Lp, Iv, Fx) ->
 %% Bounds checks of the non-cold body blocks `bids` past the guard (dominated by its continuing arm, so the IV stays
 %% below its limit there), at most 128. Cold negative-index wraparound blocks (e.g. `i + len <u len`) are skipped so
 %% they never pollute the fast-path dispatch conjunction.
+% local
 xa_air_opt_loop_checks(Bids, Lp, Iv, Fx, Acc) ->
     case ((Bids =:= nil orelse Bids =:= []) orelse (xa_list_len(Acc) >= 128)) of
         true -> lists:reverse(Acc);
@@ -2302,6 +2366,7 @@ xa_air_opt_loop_ovf(Op, A, B, St, Fx) ->
     end.
 
 %% Adds one term holding when no overflow flag of the state's `bad` list is set: returns the state (nil stays nil).
+% local
 xa_air_opt_loop_nobad(St, Fx) ->
     case ((St =:= nil orelse St =:= []) orelse al_null(al_at(St, 1))) of
         true -> St;
@@ -2314,6 +2379,7 @@ xa_air_opt_loop_nobad(St, Fx) ->
 %% Effective exclusive IV limit L': L, else L - k (+ 1 when inclusive), wrapping for the short-trip test; with `ck` it
 %% and L + c are redone overflow-checked, so `X + k` never wraps below L' + c. A constant L' is folded only inside the
 %% fixnum range the compiler computes in. Returns (limit . state), or nil for a BigInt L or an out-of-range constant.
+% local
 xa_air_opt_loop_leff(Iv, L, St, Fx, Ck) ->
     K = al_at(Iv, 14),
     Incl = al_at(Iv, 13),
@@ -2352,6 +2418,7 @@ xa_air_opt_loop_leff(Iv, L, St, Fx, Ck) ->
     end.
 
 %% `(op a b)` into the dispatch state: overflow-checked (xa-air-opt-loop-ovf) when `ck`, else wrapping.
+% local
 xa_air_opt_loop_op2(Ck, Op, A, B, St, Fx) ->
     case al_truthy(Ck) of
         true -> xa_air_opt_loop_ovf((Op ++ ".ovf"), A, B, St, Fx);
@@ -2379,6 +2446,7 @@ xa_air_opt_loop_mat_ts(Ts, Lp, Fx, Am, Ms, Acc) ->
     end.
 
 %% Group list `gs` of (key cmin cmax) with the constant `c` joined to the group of `key` (a new one when absent).
+% local
 % -spec xa_air_opt_loop_gput(any(), any(), integer(), any()) -> any().
 xa_air_opt_loop_gput(Gs, Key, C, Acc) ->
     case (Gs =:= nil orelse Gs =:= []) of
@@ -2405,6 +2473,7 @@ xa_air_opt_loop_gput(Gs, Key, C, Acc) ->
 
 %% Dispatch groups (key cmin cmax) of the checks `cks`: checks of one length N whose indices differ only in c share
 %% the key (N base sar s S terms) of materialized operands. Returns (groups . ms), or nil.
+% local
 xa_air_opt_loop_groups(Cks, Lp, Fx, Am, Ms, Acc) ->
     case (Cks =:= nil orelse Cks =:= []) of
         true -> al_cons(Acc, Ms);
@@ -2508,6 +2577,7 @@ end, al_cdr(P));
 %% Dispatch terms of group `g` over the IV endpoints `ep` #(b0 xhi ulo uhi): S >= 0 for a stride S, lo = s*Wlo + T +
 %% cmin >= 0 and hi = s*Whi + T + cmax < N (W the endpoints times S, swapped for s < 0; shifted right by 3 under sar),
 %% exactly the conjunction of its checks. Returns the state, or nil for a negative constant endpoint.
+% local
 xa_air_opt_loop_gcond(G, Ep, St, Fx) ->
     Key = al_nth(0, G),
     S = al_nth(3, Key),
@@ -2600,6 +2670,7 @@ end), al_cdr(W0));
     end.
 
 %% Dispatch terms of every group: returns the state or nil.
+% local
 xa_air_opt_loop_gconds(Gs, Ep, St, Fx) ->
     case ((Gs =:= nil orelse Gs =:= []) orelse (St =:= nil orelse St =:= [])) of
         true -> St;
@@ -2653,6 +2724,7 @@ xa_air_opt_loop_semit_urem(St, Rd, C, Fx) ->
     Qd = xa_air_opt_loop_semit(al_cdr(Q), "lv_qd", "i64", "l.mul", [al_car(Q), ['imm-i', C]], Fx),
     xa_air_opt_loop_semit(al_cdr(Qd), "lv_rm", "i64", "l.sub", [Rd, al_car(Qd)], Fx).
 
+% local
 xa_air_opt_loop_bce_cond_ex(Cks, Fcks, Wf, Lp, Iv, Fx, Dk, TrapOk) ->
     Am = al_at(Dk, 2),
     Pval = al_at(Iv, 2),
@@ -2876,6 +2948,7 @@ xa_air_opt_loop_dset(Ds, M) ->
     end.
 
 %% Adds to `acc` (a set) the names of `defs` read by the operands, edge arguments or `len-of` facts in `ops`.
+% local
 xa_air_opt_loop_uses_ops(Ops, Defs, Acc) ->
     case (Ops =:= nil orelse Ops =:= []) of
         true -> Acc;
@@ -2900,6 +2973,7 @@ xa_air_opt_loop_uses_ops(Ops, Defs, Acc) ->
     end.
 
 %% Adds the uses of `defs` by insts[i..n) to a set.
+% local
 % -spec xa_air_opt_loop_uses_insts(any(), integer(), integer(), any(), any()) -> any().
 xa_air_opt_loop_uses_insts(Insts, I, N, Defs, Acc) ->
     case (I >= N) of
@@ -2949,6 +3023,7 @@ xa_air_opt_loop_out_uses(Blocks, B, Nb, Body, Defs, Acc) ->
     end.
 
 %% Adds the uses of `defs` by the `len-of` facts of block parameters to a set.
+% local
 xa_air_opt_loop_uses_params(Ps, Defs, Acc) ->
     case (Ps =:= nil orelse Ps =:= []) of
         true -> Acc;
@@ -2965,6 +3040,7 @@ xa_air_opt_loop_uses_params(Ps, Defs, Acc) ->
 
 %% Exit parameters for the loop values `us` used after the loop: returns (params subst taken) with fresh names, the
 %% values' types and their facts minus `len-of`.
+% local
 xa_air_opt_loop_exit_params(Us, Fx, Taken, Ps, Subst) ->
     case (Us =:= nil orelse Us =:= []) of
         true -> [lists:reverse(Ps), Subst, Taken];
@@ -2982,6 +3058,7 @@ xa_air_opt_loop_exit_params(Us, Fx, Taken, Ps, Subst) ->
     end.
 
 %% Rewrites every block outside the loop body through `subst`, into the replacement map.
+% local
 % -spec xa_air_opt_loop_subst_out(any(), integer(), integer(), any(), any(), any()) -> any().
 xa_air_opt_loop_subst_out(Blocks, B, Nb, Body, Subst, Rm) ->
     case (B >= Nb) of
@@ -3008,6 +3085,7 @@ xa_air_opt_loop_subst_out(Blocks, B, Nb, Body, Subst, Rm) ->
 %% Exit SSA repair for versioning region `rg` = (set . ids): loop values used outside it become new parameters of
 %% dedicated exit blocks entered only from `rg` (single guard-only exit fast path, or disjoint multi-exit LCSSA).
 %% Returns (replacements . taken), or 'no when exits share outside blocks or have outside predecessors.
+% local
 xa_air_opt_loop_lcssa(Lp, Iv, Fx, Rg, Taken, MultiOk) ->
     Blocks = al_at(Fx, 0),
     H = al_at(Iv, 12),
@@ -3228,6 +3306,7 @@ xa_air_opt_loop_lcssa_multi(Lp, Fx, Rg, Defs, Taken) ->
 
 %% True when every successor of the region blocks `bids` but the guard block `g` lies in the region `set` or is a
 %% terminal block reading no region value `defs` (a shared trap, which both copies may then enter).
+% local
 % -spec xa_air_opt_loop_shut_p(any(), integer(), any(), any(), any(), any()) -> any().
 xa_air_opt_loop_shut_p(Bids, G, Set, Blocks, Blkidx, Defs) ->
     case (Bids =:= nil orelse Bids =:= []) of
@@ -3246,6 +3325,7 @@ xa_air_opt_loop_shut_p(Bids, G, Set, Blocks, Blkidx, Defs) ->
     end.
 
 %% Successor test of xa-air-opt-loop-shut-p over the block references `refs`.
+% local
 xa_air_opt_loop_shut_refs_p(Refs, Set, Blocks, Blkidx, Defs) ->
     S = case (Refs =:= nil orelse Refs =:= []) of
         true -> nil;
@@ -3263,6 +3343,7 @@ xa_air_opt_loop_shut_refs_p(Refs, Set, Blocks, Blkidx, Defs) ->
     end.
 
 %% Variable operands of a name list.
+% local
 xa_air_opt_loop_name_vars(Ns, Acc) ->
     case (Ns =:= nil orelse Ns =:= []) of
         true -> lists:reverse(Acc);
@@ -3270,6 +3351,7 @@ xa_air_opt_loop_name_vars(Ns, Acc) ->
     end.
 
 %% True when every name is defined in a body block of loop `lp` that dominates block `g`.
+% local
 xa_air_opt_loop_all_in_p(Ns, G, Lp, Fx) ->
     D = case (Ns =:= nil orelse Ns =:= []) of
         true -> nil;
@@ -3350,11 +3432,13 @@ xa_air_opt_loop_ck_bids(Cks, Acc) ->
     end.
 
 %% Loop BCE versioning of one canonical loop with at least one bounds check.
+% local
 xa_air_opt_loop_bce(Fn, Fx, Lp, Iv) ->
     xa_air_opt_loop_bce_n(Fn, Fx, Lp, Iv, 1).
 
 %% Loop BCE/FFI/writable versioning of one canonical loop with at least `mn` bounds/FFI/writable guards, or (when
 %% `mn == 1`) any hoistable writable-setter plan (`wf`) even after `(len-is N)` folded away all bounds checks.
+% local
 % -spec xa_air_opt_loop_bce_n(any(), any(), any(), any(), integer()) -> any().
 xa_air_opt_loop_bce_n(Fn, Fx, Lp, Iv, Mn) ->
     Cks = xa_air_opt_loop_checks(al_at(Lp, 2), Lp, Iv, Fx, nil),
@@ -3418,6 +3502,7 @@ xa_air_opt_loop_region(Lp, Fx) ->
     end.
 
 %% Blocks of `rpo` dominated by `h` as (set . ids), or nil above 40 blocks or 400 instructions.
+% local
 % -spec xa_air_opt_loop_domtree(any(), any(), any(), any(), any(), integer()) -> any().
 xa_air_opt_loop_domtree(Rpo, H, Fx, Set, Rev, Ni) ->
     case ((xa_list_len(Rev) > 40) orelse (Ni > 400)) of
@@ -3439,6 +3524,7 @@ xa_air_opt_loop_domtree(Rpo, H, Fx, Set, Rev, Ni) ->
     end.
 
 %% Tail-recursive scan of xa-air-opt-loop-region over the body ids.
+% local
 % -spec xa_air_opt_loop_sinks(any(), any(), any(), any(), any(), integer()) -> any().
 xa_air_opt_loop_sinks(Bids, Lp, Fx, Set, Rev, Nrev) ->
     case (Bids =:= nil orelse Bids =:= []) of
@@ -3457,6 +3543,7 @@ xa_air_opt_loop_sinks(Bids, Lp, Fx, Set, Rev, Nrev) ->
 
 %% Adds the terminal targets among `refs` whose predecessors all lie in the body to the region: returns `(set rev nrev)`.
 %% A sink also reached from outside the body would stay reachable from the clone through that path.
+% local
 % -spec xa_air_opt_loop_sinks_refs(any(), any(), any(), any(), any(), integer()) -> any().
 xa_air_opt_loop_sinks_refs(Refs, Lp, Fx, Set, Rev, Nrev) ->
     case (Refs =:= nil orelse Refs =:= []) of
@@ -3916,6 +4003,7 @@ xa_air_opt_loop_bce_apply(Fn, Fx, Lp, Iv, Cks, Fcks, Rm, Dk, Cr, Rids, Wf) ->
 
 %% True when `rtn` names a packed setter routine (`rt_fbip_*_vec_set`, `rt_b_*_vec_set` of the five packed kinds): it
 %% stores in place and returns its vector, returns a copy of the same length, or raises.
+% local
 xa_air_opt_loop_set_rt_p(Rtn) ->
     (is_list(Rtn) andalso
         ((Rtn =:= "rt_fbip_i64_vec_set") orelse
@@ -3950,6 +4038,7 @@ xa_air_opt_loop_in_args(J, Preds, Blocks, Bname, Acc) ->
     end.
 
 %% Operands whose length the value `vn` of loop `lp` has (see xa-air-opt-loop-leneq-p), or 'no.
+% local
 xa_air_opt_loop_leneq_srcs(Vn, Lp, Fx) ->
     Site = xa_air_opt_licm_site(Vn, al_at(Fx, 2), al_at(Fx, 0)),
     B = case (is_list(Site) andalso Site =/= []) of
@@ -3998,6 +4087,7 @@ xa_air_opt_loop_leneq_srcs(Vn, Lp, Fx) ->
 %% True when every operand of the worklist `ws` has the length of header parameter `pn` on every path of one
 %% iteration: `pn` itself, or a value all of whose sources (xa-air-opt-loop-leneq-srcs) do. `seen` skips values already
 %% expanded; at most 256 values are examined.
+% local
 % -spec xa_air_opt_loop_leneq_p(any(), any(), any(), any(), any(), integer()) -> any().
 xa_air_opt_loop_leneq_p(Ws, Pn, Lp, Fx, Seen, N) ->
     case (Ws =:= nil orelse Ws =:= []) of
@@ -4042,6 +4132,7 @@ xa_air_opt_loop_lenstable_p(Pn, Lp, Fx) ->
 %% the word then materializes from P's entry. V is P or length-equal to it (xa-air-opt-loop-leneq-p), as a setter
 %% chain's later updates are; every such value is a vector of P's packed kind (a setter returns its vector or a copy
 %% of it, or raises), so offset 3 is its length word even when V itself carries no kind fact.
+% local
 xa_air_opt_loop_stable_len_hp(Op, Args, Lp, Fx, Am) ->
     case ((Op =:= "l.load") andalso
         (xa_list_len(Args) =:= 3) andalso
@@ -4062,6 +4153,7 @@ xa_air_opt_loop_stable_len_hp(Op, Args, Lp, Fx, Am) ->
     end.
 
 %% First header parameter of `ps` that `am` covers, that is length-stable, and that operand `v` is length-equal to.
+% local
 xa_air_opt_loop_len_hp(Ps, V, Lp, Fx, Am) ->
     case (Ps =:= nil orelse Ps =:= []) of
         true -> nil;
@@ -4083,6 +4175,7 @@ xa_air_opt_loop_len_hp(Ps, V, Lp, Fx, Am) ->
     end.
 
 %% Forcing map `m` with the check block H and the probe block W of every site forced to their pass arm (1).
+% local
 xa_air_opt_loop_fmap_sites(Sites, M) ->
     case (Sites =:= nil orelse Sites =:= []) of
         true -> M;
@@ -4094,6 +4187,7 @@ xa_air_opt_loop_fmap_sites(Sites, M) ->
     end.
 
 %% Block ids of the block references `refs` pushed onto the worklist `wl`.
+% local
 xa_air_opt_loop_ref_ids(Refs, Blkidx, Wl) ->
     case (Refs =:= nil orelse Refs =:= []) of
         true -> Wl;
@@ -4107,6 +4201,7 @@ xa_air_opt_loop_ref_ids(Refs, Blkidx, Wl) ->
 
 %% Blocks of the body set `body` reachable from the worklist `wl` when each block of the forcing map `fm` follows only
 %% the forced arm of its `br`: a set.
+% local
 xa_air_opt_loop_reach(Wl, Fm, Blocks, Blkidx, Body, Seen) ->
     case (Wl =:= nil orelse Wl =:= []) of
         true -> Seen;
@@ -4136,6 +4231,7 @@ xa_air_opt_loop_reach(Wl, Fm, Blocks, Blkidx, Body, Seen) ->
     end.
 
 %% True when every instruction of insts[i..n) keeps a pwf proof (xa-air-pwf-safe-inst-p).
+% local
 % -spec xa_air_opt_loop_safe_insts_p(any(), integer(), integer()) -> any().
 xa_air_opt_loop_safe_insts_p(Insts, I, N) ->
     case (I >= N) of
@@ -4147,6 +4243,7 @@ xa_air_opt_loop_safe_insts_p(Insts, I, N) ->
     end.
 
 %% True when every instruction of the blocks `ids` keeps a pwf proof.
+% local
 xa_air_opt_loop_safe_blks_p(Ids, Blocks) ->
     case (Ids =:= nil orelse Ids =:= []) of
         true -> true;
@@ -4242,6 +4339,7 @@ xa_air_opt_loop_ident_wl(Ws, Lp, Fx, Rs, Seen, Hp, N) ->
     end.
 
 %% Header parameter that the value `v` is on every path reachable under the forcing (the set `rs`), or nil.
+% local
 % -spec xa_air_opt_loop_ident(any(), any(), any(), any(), integer()) -> any().
 xa_air_opt_loop_ident(V, Lp, Fx, Rs, N) ->
     _ = N,
@@ -4249,6 +4347,7 @@ xa_air_opt_loop_ident(V, Lp, Fx, Rs, N) ->
 
 %% Distinct container header parameters of `sites` (xa-air-opt-loop-ident under the reachable set `rs`) consed onto
 %% `acc`, or 'no when some container is not one or its latch argument is not that very parameter.
+% local
 xa_air_opt_loop_wf_hps(Sites, Lp, Fx, Rs, Acc) ->
     case (Sites =:= nil orelse Sites =:= []) of
         true -> Acc;
@@ -4297,6 +4396,7 @@ xa_air_opt_loop_wf_sites(Bids, Blocks, Preds, Defs, Uses, Blkidx, Body, Acc) ->
 
 %% Map from each site's check block H to the length of its trailing single-use sandbox test (xa-air-pwf-sb-tail),
 %% which the forced clone drops.
+% local
 xa_air_opt_loop_hdrop(Sites, Blocks, Uses, M) ->
     case (Sites =:= nil orelse Sites =:= []) of
         true -> M;
@@ -4437,6 +4537,7 @@ xa_air_opt_loop_wr_conds_rec(Hps, Am, Ms, Rterms, Prevs, Fx) ->
     end.
 
 %% Per-parameter ownership probes of xa-air-opt-loop-wf-conds over the container parameter names `hps`.
+% local
 xa_air_opt_loop_wr_conds(Hps, Am, Ms, Terms, Fx) ->
     R = xa_air_opt_loop_wr_conds_rec(Hps, Am, Ms, nil, nil, Fx),
     al_cons(xa_append_fast(Terms, lists:reverse(al_car(R))), al_cdr(R)).
@@ -4530,6 +4631,7 @@ xa_air_opt_loop_attr_any_p(Blocks, B, Nb, Key) ->
 
 %% The blocks `b..nb-1` with every `lv-wdisp` dispatch `br c F S` replaced by an unmarked `jump S` that keeps its
 %% parameters and instructions, as a list: LICM or GVN may have placed values there that the original loop uses.
+% local
 % -spec xa_air_opt_loop_unforce_blks(any(), integer(), integer(), any()) -> any().
 xa_air_opt_loop_unforce_blks(Blocks, B, Nb, Acc) ->
     case (B >= Nb) of
@@ -4564,6 +4666,7 @@ xa_air_opt_loop_unforce_blks(Blocks, B, Nb, Acc) ->
     end.
 
 %% Names of the `lv-wdisp` blocks of `b..nb-1` as a set.
+% local
 % -spec xa_air_opt_loop_wdisp_names(any(), integer(), integer(), any()) -> any().
 xa_air_opt_loop_wdisp_names(Blocks, B, Nb, M) ->
     case (B >= Nb) of
@@ -4581,6 +4684,7 @@ xa_air_opt_loop_wdisp_names(Blocks, B, Nb, M) ->
 
 %% True when instruction `ins` only computes its result (a pure op, a comparison, a load, a thread-context read, the
 %% ownership probe or a CPU-feature query), so it can go once nothing uses that result.
+% local
 xa_air_opt_loop_dead_op_p(Ins) ->
     Op = xa_air_opt_licm_opstr(xa_air_inst_op(Ins)),
     K = xa_air_opt_licm_op_class(Op),
@@ -4602,6 +4706,7 @@ xa_air_opt_loop_dead_op_p(Ins) ->
             (xa_air_v_callee_name(xa_air_inst_args(Ins)) =:= "rt_w1d_vec_writable"))).
 
 %% Use counts `uses` with one use of every variable operand of `args` taken back.
+% local
 xa_air_opt_loop_unuse(Args, Uses) ->
     case (Args =:= nil orelse Args =:= []) of
         true -> Uses;
@@ -4621,6 +4726,7 @@ xa_air_opt_loop_unuse(Args, Uses) ->
 %% Instructions insts[0..i] of a revoked dispatch, scanned last to first, minus those whose single result has no use
 %% left and whose op only computes it (xa-air-opt-loop-dead-op-p): the dispatch tests die with its branch, a value
 %% the loop uses stays. Returns (kept instructions in order . uses).
+% local
 % -spec xa_air_opt_loop_dce_insts(any(), integer(), any(), any()) -> any().
 xa_air_opt_loop_dce_insts(Insts, I, Uses, Acc) ->
     case (I < 0) of
@@ -4702,6 +4808,7 @@ xa_air_opt_loop_unforce_fn(Fn) ->
     end.
 
 %% Strength-reduction spec of `ins` for `mode` ('mul or 'shl), or nil: ('b K) for X*K / X<<s, ('s K) for (l.sar X 3)*K.
+% local
 xa_air_opt_loop_sr_spec(Ins, Lp, Iv, Fx, Mode) ->
     Op = xa_air_opt_licm_opstr(xa_air_inst_op(Ins)),
     Args = xa_air_inst_args(Ins),
@@ -4729,6 +4836,7 @@ xa_air_opt_loop_sr_spec(Ins, Lp, Iv, Fx, Mode) ->
     end.
 
 %% Multiplier spec of `x * k` (see xa-air-opt-loop-sr-spec), or nil.
+% local
 xa_air_opt_loop_sr_mul(X, K, Lp, Iv, Fx) ->
     Pn = al_at(Iv, 1),
     Pval = al_at(Iv, 2),
@@ -4772,6 +4880,7 @@ xa_air_opt_loop_fix_param_p(Pn, Lp, Fx) ->
     end.
 
 %% Fused scan of strength-reduction candidates (dst-name spec) over non-cold-dominated blocks of `bids`, up to `lim`.
+% local
 % -spec xa_air_opt_loop_sr_cands(any(), any(), any(), any(), integer(), any(), integer(), any(), integer(), any()) -> any().
 xa_air_opt_loop_sr_cands(Bids, Lp, Iv, Fx, Lim, Mode, I, Insts, Ni, Acc) ->
     case (Lim =< xa_list_len(Acc)) of
@@ -4809,6 +4918,7 @@ xa_air_opt_loop_sr_cands(Bids, Lp, Iv, Fx, Lim, Mode, I, Insts, Ni, Acc) ->
     end.
 
 %% Emits entry value Q0 and step S of one candidate at the dispatch block: returns ((q0 s) . state).
+% local
 xa_air_opt_loop_sr_init(Cand, B0, Lp, Iv, Fx, Am, Ms) ->
     Sp = al_nth(1, Cand),
     K = al_nth(1, Sp),
@@ -4833,6 +4943,7 @@ xa_air_opt_loop_sr_init(Cand, B0, Lp, Iv, Fx, Am, Ms) ->
     al_cons([al_car(Q0), al_car(St)], al_cdr(St)).
 
 %% Emits Q0 and S for every candidate: returns (((q0 s) ...) . state).
+% local
 xa_air_opt_loop_sr_inits(Cands, B0, Lp, Iv, Fx, Am, Ms, Acc) ->
     case (Cands =:= nil orelse Cands =:= []) of
         true -> al_cons(lists:reverse(Acc), Ms);
@@ -4861,6 +4972,7 @@ xa_air_opt_loop_sr_names(Cands, Qs, Fx, Taken, Ps, Incs, Las, Subst) ->
     end.
 
 %% Removes instructions whose single destination is in `dead` from insts[i..n).
+% local
 % -spec xa_air_opt_loop_drop(any(), integer(), integer(), any(), any()) -> any().
 xa_air_opt_loop_drop(Insts, I, N, Dead, Acc) ->
     case (I >= N) of
@@ -4935,6 +5047,7 @@ end),
     end.
 
 %% Rewriting half of xa-air-opt-loop-lsr: adds Q header params and latch increments, drops candidates, substitutes uses.
+% local
 xa_air_opt_loop_lsr_apply(Fn, Fx, Lp, Cands, Dk, Ir) ->
     Blocks = al_at(Fx, 0),
     H = al_at(Lp, 0),
@@ -4972,6 +5085,7 @@ xa_air_opt_loop_lsr_apply(Fn, Fx, Lp, Cands, Dk, Ir) ->
     [xa_air_opt_rebuild_fn(F1, xa_air_opt_apply_subst_blks(Bs, 0, al_len(Bs), al_nth(3, Nm), nil)) | [al_at(Lp, 5)]].
 
 %% Entry values Q0 of the candidate inits.
+% local
 xa_air_opt_loop_q0s(Inits, Acc) ->
     case (Inits =:= nil orelse Inits =:= []) of
         true -> lists:reverse(Acc);
@@ -4979,6 +5093,7 @@ xa_air_opt_loop_q0s(Inits, Acc) ->
     end.
 
 %% Set of candidate destination names.
+% local
 xa_air_opt_loop_cand_set(Cands, M) ->
     case (Cands =:= nil orelse Cands =:= []) of
         true -> M;
@@ -4986,6 +5101,7 @@ xa_air_opt_loop_cand_set(Cands, M) ->
     end.
 
 %% Drops the candidate instructions from every loop block into the replacement map (keeping prior replacements).
+% local
 xa_air_opt_loop_drop_blks(Bids, Blocks, Dead, Rm) ->
     case (Bids =:= nil orelse Bids =:= []) of
         true -> Rm;
@@ -5018,6 +5134,7 @@ xa_air_opt_loop_no_cold_p(Bids, Blocks) ->
     end.
 
 %% Unroll factor of a canonical loop with induction record `iv`: 4, 2, or 0 when the loop is not a tiny pure loop.
+% local
 xa_air_opt_loop_factor(Lp, Iv, Fx) ->
     Blocks = al_at(Fx, 0),
     Bids = al_at(Lp, 2),
@@ -5031,6 +5148,7 @@ xa_air_opt_loop_factor(Lp, Iv, Fx) ->
     xa_word_loop_unroll_factor(Bids, Blocks, N, Sum, Lp, Fx).
 
 %% Clones the loop `f` times: returns (copies . taken) with copies a list of #(blocks bmap vmap).
+% local
 % -spec xa_air_opt_loop_copies(any(), any(), integer(), any(), any()) -> any().
 xa_air_opt_loop_copies(Blks, Fx, F, Taken, Acc) ->
     case (F =< 0) of
@@ -5042,6 +5160,7 @@ xa_air_opt_loop_copies(Blks, Fx, F, Taken, Acc) ->
 
 %% Rewrites copy j of the unrolled body: its header ends in `br (l.lt X_j Lm) T_j H` for j = 0 and in a jump to T_j
 %% otherwise, and its latch edge enters the header of the next copy (copy 0 after the last).
+% local
 xa_air_opt_loop_unroll_copy(Cl, NextHn, Lp, Iv, Fx, Lm, Cu) ->
     Bmap = al_at(Cl, 1),
     Vmap = al_at(Cl, 2),
@@ -5090,6 +5209,7 @@ xa_air_opt_loop_no_lh(Attrs, Acc) ->
 %% Moves the `loop-header` mark of copy 0 from its header `hn` to its guard's true block `tn`: the sandbox fuel tick then runs
 %% once per iteration, and a failing guard reaches the original header (which ticks) without a second tick. A header
 %% without the mark leaves `blks` unchanged.
+% local
 xa_air_opt_loop_move_tick(Blks, Hn, Tn) ->
     Hb = xa_air_opt_loop_find_named(Blks, Hn),
     Tb = xa_air_opt_loop_find_named(Blks, Tn),
@@ -5116,6 +5236,7 @@ xa_air_opt_loop_move_tick(Blks, Hn, Tn) ->
     end.
 
 %% Header of copy 0: appends `(= (cu b1) (l.lt X_0 Lm))` and branches to T_0 or to the original header.
+% local
 xa_air_opt_loop_unroll_head(Hb, Tref, Lp, Iv, Vmap, Lm, Cu) ->
     X = al_at(Iv, 3),
     X0 = case maps:is_key(al_nth(1, X), Vmap) of
@@ -5137,6 +5258,7 @@ xa_air_opt_loop_unroll_head(Hb, Tref, Lp, Iv, Vmap, Lm, Cu) ->
 
 %% Rewrites every copy (j = 0..f-1, `hs` the headers from copy j on, `h0` the header of copy 0) and concatenates
 %% their blocks.
+% local
 % -spec xa_air_opt_loop_unroll_all(any(), any(), any(), any(), any(), any(), any(), any(), integer(), any()) -> any().
 xa_air_opt_loop_unroll_all(Cls, Hs, H0, Lp, Iv, Fx, Lm, Cu, J, Acc) ->
     case (Cls =:= nil orelse Cls =:= []) of
@@ -5172,6 +5294,7 @@ xa_air_opt_loop_unroll_all(Cls, Hs, H0, Lp, Iv, Fx, Lm, Cu, J, Acc) ->
     end.
 
 %% Copy header names of the clone list.
+% local
 xa_air_opt_loop_copy_hns(Cls, Hn, Acc) ->
     case (Cls =:= nil orelse Cls =:= []) of
         true -> lists:reverse(Acc);
@@ -5179,6 +5302,7 @@ xa_air_opt_loop_copy_hns(Cls, Hn, Acc) ->
     end.
 
 %% Unrolling of one tiny canonical loop: returns (new-fn . header-names) or nil.
+% local
 xa_air_opt_loop_unroll(Fn, Fx, Lp, Iv) ->
     F = xa_air_opt_loop_factor(Lp, Iv, Fx),
     K = al_wrap((al_wrap((F - 1)) * al_at(Iv, 5))),
@@ -5197,6 +5321,7 @@ xa_air_opt_loop_unroll(Fn, Fx, Lp, Iv) ->
     end.
 
 %% Rewriting half of xa-air-opt-loop-unroll: builds the copies, chains them, and dispatches on the wrap test.
+% local
 xa_air_opt_loop_unroll_apply(Fn, Fx, Lp, Iv, F, Dk, Lm, Ok) ->
     Blocks = al_at(Fx, 0),
     Ms = al_cdr(Ok),
@@ -5222,6 +5347,7 @@ xa_air_opt_loop_unroll_apply(Fn, Fx, Lp, Iv, F, Dk, Lm, Ok) ->
 
 %% True when operand `a` (a variable, edge reference or switch arm, recursively) only reads values that dominate
 %% position `i` of reachable block `b` (block parameters sit at position -1) and every edge matches its target's arity.
+% local
 % -spec xa_air_opt_loop_dom_ops_p(any(), any(), integer(), any()) -> any().
 xa_air_opt_loop_dom_ops_p(Ops, B, I, Fx) ->
     case (Ops =:= nil orelse Ops =:= []) of
@@ -5248,6 +5374,7 @@ xa_air_opt_loop_dom_ops_p(Ops, B, I, Fx) ->
     end.
 
 %% True when block reference `r` names an existing block and passes one argument of the right type per parameter.
+% local
 xa_air_opt_loop_arity_p(R, Fx) ->
     T0 = maps:get(al_nth(1, R), al_at(Fx, 1), nil),
     case is_number(T0) of
@@ -5261,6 +5388,7 @@ xa_air_opt_loop_arity_p(R, Fx) ->
     end.
 
 %% True when every variable edge argument has its target parameter's type (immediates are not checked).
+% local
 xa_air_opt_loop_arg_types_p(Args, Ps, Fx) ->
     case ((Args =:= nil orelse Args =:= []) orelse (Ps =:= nil orelse Ps =:= [])) of
         true -> true;
@@ -5272,6 +5400,7 @@ xa_air_opt_loop_arg_types_p(Args, Ps, Fx) ->
     end.
 
 %% True when the value-table entry `e` of a used value defines it before position `i` of block `b` or in a dominator.
+% local
 % -spec xa_air_opt_loop_dom_use_p(any(), any(), integer(), any()) -> any().
 xa_air_opt_loop_dom_use_p(E, B, I, Fx) ->
     case (is_list(E) andalso E =/= []) of
@@ -5292,6 +5421,7 @@ xa_air_opt_loop_dom_use_p(E, B, I, Fx) ->
     end.
 
 %% True when every instruction and the terminator of reachable block `b` read only dominating values.
+% local
 % -spec xa_air_opt_loop_dom_insts_p(any(), integer(), integer(), any(), any()) -> any().
 xa_air_opt_loop_dom_insts_p(Insts, I, N, B, Fx) ->
     case (I >= N) of
@@ -5305,6 +5435,7 @@ xa_air_opt_loop_dom_insts_p(Insts, I, N, B, Fx) ->
     end.
 
 %% SSA safety net over the reachable blocks `rpo` of a rewritten function: every use is dominated by its definition.
+% local
 xa_air_opt_loop_ssa_ok_p(Rpo, Fx) ->
     case (Rpo =:= nil orelse Rpo =:= []) of
         true -> true;
@@ -5350,6 +5481,7 @@ xa_air_opt_loop_fn_ok_p(Fn) ->
     xa_air_opt_loop_ssa_ok_p(al_nth(1, Pri), Fx).
 
 %% Applies transformation `kind` ('bce, 'lsr or 'unroll) to a canonical loop: (new-fn . header-names) or nil.
+% local
 xa_air_opt_loop_apply(Kind, Fn, Fx, Lp, Iv) ->
     case (Kind =:= bce) of
         true -> xa_air_opt_loop_bce(Fn, Fx, Lp, Iv);
@@ -5360,6 +5492,7 @@ xa_air_opt_loop_apply(Kind, Fn, Fx, Lp, Iv) ->
     end.
 
 %% Marks `kind` done for every header name.
+% local
 xa_air_opt_loop_mark(Kind, Names, Done) ->
     case (Names =:= nil orelse Names =:= []) of
         true -> Done;
@@ -5382,6 +5515,7 @@ xa_air_opt_loop_canon_entry(Fn, Fx) ->
 %% Function `fn` with a fresh block O passing its parameters (copies of header h's, facts kept) on to h, entered instead
 %% of h by the predecessors `ps`: the outside ones and all latches but one (that latch alone then closes an inner loop
 %% nested in O's, as LLVM's loop-simplify separates nested loops), or every latch (O then is the only latch).
+% local
 % -spec xa_air_opt_loop_fwd(any(), any(), integer(), any()) -> any().
 xa_air_opt_loop_fwd(Fn, Fx, H, Ps) ->
     Blocks = al_at(Fx, 0),
@@ -5412,6 +5546,7 @@ xa_air_opt_loop_fwd(Fn, Fx, H, Ps) ->
     ).
 
 %% Replacement map retargeting, through `bm`, the edges of every block of `ps`.
+% local
 xa_air_opt_loop_fwd_rm(Ps, Blocks, Bm, Rm) ->
     case (Ps =:= nil orelse Ps =:= []) of
         true -> Rm;
@@ -5425,6 +5560,7 @@ xa_air_opt_loop_fwd_rm(Ps, Blocks, Bm, Rm) ->
     end.
 
 %% True when block `tgt` is reachable from worklist `wl` without passing through blocks `s1` or `s2`.
+% local
 % -spec xa_air_opt_loop_reaches_p(any(), integer(), integer(), integer(), any(), any()) -> any().
 xa_air_opt_loop_reaches_p(Wl, Tgt, S1, S2, Fx, Seen) ->
     case (Wl =:= nil orelse Wl =:= []) of
@@ -5454,6 +5590,7 @@ xa_air_opt_loop_reaches_p(Wl, Tgt, S1, S2, Fx, Seen) ->
 %% (the paths of one loop body), then (two latches) with each latch in turn, largest natural loop first, closing an
 %% inner loop whose guard exit reaches the separated outer latch: (new-fn . header-names) or nil. `cs` lists
 %% `(preds . outer-latch)` candidates; an inner loop needs at least `mn` (4) checks to pay for its per-outer-trip guard.
+% local
 % -spec xa_air_opt_loop_sep_bce(any(), any(), any(), integer(), integer()) -> any().
 xa_air_opt_loop_sep_bce(Cs, Fn, Fx, H, Mn) ->
     case (Cs =:= nil orelse Cs =:= []) of
@@ -5498,6 +5635,7 @@ xa_air_opt_loop_sep_bce(Cs, Fn, Fx, H, Mn) ->
 
 %% Candidate `(preds . outer-latch)` entries of xa-air-opt-loop-sep-bce for header `h` with latches `ls`: all latches
 %% merged (`outer-latch` nil), then, for two latches only, each by decreasing natural-loop size with every other pred.
+% local
 % -spec xa_air_opt_loop_sep_sets(any(), any(), integer()) -> any().
 xa_air_opt_loop_sep_sets(Ls, Fx, H) ->
     al_cons([Ls], case al_pairp(al_cdr(al_cdr(Ls))) of
@@ -5512,6 +5650,7 @@ xa_air_opt_loop_sep_sets(Ls, Fx, H) ->
 end).
 
 %% Latches `ls` of header `h` by decreasing natural-loop size, inserted as (latch size) into `acc`.
+% local
 % -spec xa_air_opt_loop_by_size(any(), any(), integer(), any()) -> any().
 xa_air_opt_loop_by_size(Ls, Fx, H, Acc) ->
     case (Ls =:= nil orelse Ls =:= []) of
@@ -5526,6 +5665,7 @@ xa_air_opt_loop_by_size(Ls, Fx, H, Acc) ->
     end.
 
 %% List `ps` of (latch size) with `x` inserted before the first entry of a smaller size.
+% local
 xa_air_opt_loop_ins_desc(X, Ps, Acc) ->
     case ((Ps =:= nil orelse Ps =:= []) orelse (al_nth(1, X) > al_nth(1, al_car(Ps)))) of
         true -> xa_rev_prepend(Acc, al_cons(X, Ps));
@@ -5550,6 +5690,7 @@ xa_air_opt_loop_wbce_multi(Fn, Fx, H, Ls) ->
 %% Tries `kind` on the headers `hdrs` (inner loops first): returns (fn done real-p), or nil when no header is left.
 %% BCE takes loops of up to 128 blocks and guards down the header's spine, 'mbce multi-latch loops (2 to 4 latches),
 %% 'wbce IV-free writable-only loops; strength reduction takes mode-1 guards, unrolling only mode-0 ones.
+% local
 xa_air_opt_loop_try(Kind, Hdrs, Fn, Fx, Done) ->
     case (Hdrs =:= nil orelse Hdrs =:= []) of
         true -> nil;
@@ -5647,6 +5788,7 @@ xa_air_opt_loop_try(Kind, Hdrs, Fn, Fx, Done) ->
 
 %% Outcome of xa-air-opt-loop-try for the rewrite `r` (or nil) of loop `key`: (fn done t) when it keeps SSA dominance
 %% (xa-air-opt-loop-fn-ok-p), else the search goes on past the loop.
+% local
 xa_air_opt_loop_took(Kind, R, Hdrs, Fn, Fx, Done, Key) ->
     case ((R =:= nil orelse R =:= []) orelse (not al_truthy(xa_air_opt_loop_fn_ok_p(al_car(R))))) of
         true -> xa_air_opt_loop_try(Kind, al_cdr(Hdrs), Fn, Fx, al_put(Done, Key, true));
@@ -5656,6 +5798,7 @@ xa_air_opt_loop_took(Kind, R, Hdrs, Fn, Fx, Done, Key) ->
 %% Function context of `fn` (xa-air-opt-loop-fcx), reusing `cache` `(fn0 . fx0)` when `fn` is still the very function
 %% `fx0` was built for: a phase that rewrites nothing hands its context on, so a loop-carrying function whose loops no
 %% phase transforms builds its CFG, RPO and dominator tables once instead of once per phase.
+% local
 xa_air_opt_loop_fcx_c(Fn, Cache) ->
     case ((is_list(Cache) andalso Cache =/= []) andalso (al_car(Cache) =:= Fn)) of
         true -> al_cdr(Cache);
@@ -5848,6 +5991,7 @@ xa_air_opt_loop_fn(Fn) ->
     end.
 
 %% Unwrap loop-invariant header params and single-predecessor block params to their canonical incoming operand (depth <= 8).
+% local
 % -spec xa_air_opt_lv_mmt_unwrap_inv(any(), any(), any(), integer()) -> any().
 xa_air_opt_lv_mmt_unwrap_inv(Op, Lp, Fx, D) ->
     case ((D >= 8) orelse (not al_truthy(xa_air_opt_licm_var_p(Op)))) of
@@ -5949,6 +6093,7 @@ xa_air_opt_lv_mmt_sel_same_p(Arg, C, Lp, Fx) ->
     end.
 
 %% Whether untagged `i64` operand `u` represents the same value as tagged `val` operand `v`.
+% local
 xa_air_opt_lv_mmt_val_pair_p(U, V, Lp, Fx) ->
     case ((xa_air_opt_loop_def_op(V, Fx) =:= "l.fix.word") andalso
         al_truthy(xa_air_opt_lv_mmt_sel_same_p(U, al_car(xa_air_opt_loop_def_args(V, Fx)), Lp, Fx))) of

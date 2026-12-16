@@ -459,6 +459,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 [[nodiscard]] AlVal xa_fe_scan_loop(auto stk, auto flags);
 
 /// Returns the recorded gradual type of a local binding, or nil when it is unknown.
+// local
 [[nodiscard]] AlVal xa_tr_env_ty(auto nm, auto env) {
   const auto hit = xa_avl_get(nm, env);
   if (al_is_null(hit)) {
@@ -476,6 +477,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 
 /// Rejects a local binder taking a reserved `__xat_` name: locals shadow globals in head position, so such a
 /// binder would capture the impl helper or specialization calls Pass B writes inside its scope.
+// local
 [[nodiscard]] AlVal xa_tr_chk_local(auto nm) {
   if (al_truthy(xa_tr_reserved_name_p(nm))) {
     throw std::runtime_error(al_str(al_cat("Trait error: forbidden internal compiler name ", al_cat(nm, ": the __xat_ prefix is reserved for trait lowering"))));
@@ -485,6 +487,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Binds every parameter of a definition or lambda to its declared type for call-site inference.
+// local
 [[nodiscard]] AlVal xa_tr_params_env(auto ps, auto env) {
   if (al_is_null(al_is_pair(ps))) {
     return env;
@@ -531,6 +534,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 
 /// Type arguments a scrutinee type supplies to its own declared type parameters: `(Box i64)` at owner `box`
 /// yields `(i64)`, a bare `Box` or an unrelated type yields nil, leaving every parameter unbound.
+// local
 [[nodiscard]] AlVal xa_tr_ty_args(auto ty, auto owner) {
   if (al_is_pair(ty) &&
     al_truthy(xa_asm_proper_list_p(ty)) &&
@@ -556,11 +560,13 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Tests whether a call head reads a vector slot, the shape the ADT `match` expansion emits for a field.
+// local
 [[nodiscard]] AlVal xa_tr_vecref_head_p(auto hn) {
   return xa_str_in(hn, "vec-ref", "__xa_b_vec-ref");
 }
 
 /// Lowercase name of the variable a constant-index vector read targets, or nil for any other expression.
+// local
 [[nodiscard]] AlVal xa_tr_vecref_var(auto e) {
   if (al_is_pair(e) &&
     al_is_sym(al_head(e)) &&
@@ -580,6 +586,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 
 /// Scrutinee variable of the tag-extraction expression the ADT `match` expansion puts in `case` key position
 /// (`(if (and (vecp v) ...) (vec-ref v 0) -1)`), or nil for an ordinary `case`.
+// local
 [[nodiscard]] AlVal xa_tr_case_tag_var(auto e) {
   if (al_is_pair(e) &&
     al_is_sym(al_head(e)) &&
@@ -598,6 +605,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Extends a `case` arm's environment with the single ADT tag it selects, under a key no source name can take.
+// local
 [[nodiscard]] AlVal xa_tr_case_arm_env(auto sv, auto keys, auto env) {
   if (al_truthy(sv) &&
     al_is_pair(keys) &&
@@ -612,6 +620,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Lowercase name of a metadata entry's variant, which arrives as a string or a symbol.
+// local
 [[nodiscard]] AlVal xa_tr_name_low(auto x) {
   if (al_is_null(x)) {
     return nullptr;
@@ -625,6 +634,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Declared field types of one variant of an expanded `__xa_data_meta`, by variant name.
+// local
 [[nodiscard]] AlVal xa_tr_rawvar_tys(auto vname, auto rvs) {
   if (al_is_null(al_is_pair(rvs))) {
     return nullptr;
@@ -645,6 +655,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Records `(owner tparams field-types)` under each variant's runtime tag.
+// local
 [[nodiscard]] AlVal xa_tr_add_vtags(auto vm, auto rvs, auto owner, auto tps, auto ctx) {
   if (al_is_null(al_is_pair(vm))) {
     return ctx;
@@ -705,6 +716,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Field-type lists of every variant of an expanded `__xa_data_meta`, in declaration order.
+// local
 [[nodiscard]] AlVal xa_tr_rawvar_list(auto rvs, auto acc) {
   if (al_is_null(al_is_pair(rvs))) {
     return al_reverse(acc);
@@ -717,6 +729,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Collects every expanded ADT's variant tags before Pass B rewrites the program.
+// local
 [[nodiscard]] AlVal xa_tr_collect_dmetas(auto forms, auto ctx) {
   if (al_is_null(forms)) {
     return ctx;
@@ -749,6 +762,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Field type every variant declares at index `i`, or nil when one lacks that field or they disagree.
+// local
 [[nodiscard]] AlVal xa_tr_common_field_ty(auto vs, auto i, auto cur, auto first) {
   if (al_is_null(al_is_pair(vs))) {
     if (al_truthy(first)) {
@@ -769,6 +783,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// `(owner tparams field-type)` of the field at index `i` of the variant the arm's tag selected.
+// local
 [[nodiscard]] AlVal xa_tr_vtag_field(auto vt, auto i) {
   const auto fty = xa_nth_safe(i, al_nth(int64_t{2}, vt));
   if (al_is_null(fty)) {
@@ -779,6 +794,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// The same, resolved from the scrutinee's own ADT type when every variant agrees at index `i`.
+// local
 [[nodiscard]] AlVal xa_tr_dv_field(auto owner, auto i, auto ctx) {
   const auto h = al_if(al_is_null(owner), [&]() { return nullptr; }, [&]() { return xa_avl_get(al_cat("dv:", owner), ctx); });
   if (al_is_null(h)) {
@@ -797,6 +813,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 /// variant and the scrutinee's own type supplies its type arguments. nil whenever the shape, the variant or
 /// the instantiation is unknown, which leaves the binding untyped exactly as before. A typed field-read marker
 /// (`xa-mac-adt-fld-proj`) is seen through to the read it wraps.
+// local
 [[nodiscard]] AlVal xa_tr_adt_field_ty(auto e0, auto env, auto ctx) {
   const auto e = [&]() -> AlVal {
     if (al_is_pair(e0) &&
@@ -830,6 +847,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Keeps the type parameters of `tpset` that `tyenv` leaves unbound.
+// local
 [[nodiscard]] AlVal xa_tr_unbound_loop(auto ks, auto tyenv, auto acc) {
   if (al_is_null(ks)) {
     return acc;
@@ -856,6 +874,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Joins the result types of two branches: identical types survive, anything else widens to unknown.
+// local
 [[nodiscard]] AlVal xa_tr_join_ty(auto a, auto b) {
   if (al_is_null(a)) {
     return nullptr;
@@ -915,6 +934,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 
 /// Component types of a positionally typed container: the two sides of a `(pair A B)` or the slots of a
 /// `(tuple T0 T1 ...)`. nil for every other type expression, element containers included.
+// local
 [[nodiscard]] AlVal xa_tr_slot_tys(auto ty) {
   if (al_is_pair(ty) &&
     al_truthy(xa_asm_proper_list_p(ty)) &&
@@ -929,6 +949,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// The two component types of a `(pair A B)`, nil for anything else: the shape `car` and `cdr` take apart.
+// local
 [[nodiscard]] AlVal xa_tr_pair_tys(auto ty) {
   if (al_is_pair(ty) &&
     al_truthy(xa_asm_proper_list_p(ty)) &&
@@ -944,6 +965,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 
 /// Literal index of a constant-index element read `(at v 0)`, or -1 when the second argument is not a
 /// non-negative fixnum literal; only a literal index can name a slot of a `pair` or `tuple`.
+// local
 [[nodiscard]] AlVal xa_tr_lit_idx(auto args) {
   const auto i = xa_nth_safe(int64_t{1}, args);
   if (al_is_int(i) && al_is_null(al_is_f64(i)) && (i >= int64_t{0})) {
@@ -956,6 +978,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 /// Call heads that read one element of a typed container: the slot readers `alien-verify` sees through, so a
 /// receiver inferred here matches the one the verifier infers for the same call. `pvec-ref` is the persistent
 /// vector's own reader, which `at` is statically rejected on.
+// local
 [[nodiscard]] AlVal xa_tr_elem_read_head_p(auto hn) {
   return xa_str_in(
     hn,
@@ -972,6 +995,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 /// Type one element read yields: the element type of a `(list T)` / `(vec T)` / `(vec T N)` / `(pvec T)`, or the
 /// component a literal index selects inside a `(pair A B)` or `(tuple T0 ...)`. nil when the container type, or
 /// the index into a positional one, is unknown, which leaves the call untyped exactly as before.
+// local
 [[nodiscard]] AlVal xa_tr_elem_read_ty(auto cty, auto args) {
   const auto e = xa_tr_elem_ty(cty);
   if (!al_is_null(e)) {
@@ -988,6 +1012,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Type `car` reads: the element type of a container, or the left side of a `(pair A B)`.
+// local
 [[nodiscard]] AlVal xa_tr_car_ty(auto cty) {
   const auto e = xa_tr_elem_ty(cty);
   if (!al_is_null(e)) {
@@ -1004,6 +1029,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 
 /// Type `cdr` reads: a `(list T)` spine keeps its own type and a `(pair A B)` yields `B`. A vector or tuple tail
 /// has no type expression of its own, so it stays unknown.
+// local
 [[nodiscard]] AlVal xa_tr_cdr_ty(auto cty) {
   if (al_truthy(xa_tr_list_ty_p(cty))) {
     return cty;
@@ -1018,6 +1044,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Tests whether a type expression is a `(list T)` spine that `cdr` preserves.
+// local
 [[nodiscard]] AlVal xa_tr_list_ty_p(auto ty) {
   return (al_is_pair(ty) &&
     al_is_sym(al_head(ty)) &&
@@ -1113,6 +1140,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Resolves `ty` to a `(record ...)` / `(!record ...)` form, expanding top-level type aliases not shadowed by `tps`.
+// local
 [[nodiscard]] AlVal xa_tr_rec_ty(auto ty, auto tps, auto ctx) {
   if (al_is_null(ty)) {
     return nullptr;
@@ -1132,6 +1160,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Keyword name `":k"` pinned by a record lookup's literal key argument or its singleton type, else nil.
+// local
 [[nodiscard]] AlVal xa_tr_rec_key(auto arg, auto kt) {
   if (al_is_pair(arg) &&
     al_is_sym(al_head(arg)) &&
@@ -1149,6 +1178,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Value type `V` of a typed `(map K V)` / `(!map K V)` / `(&map K V)` (expanding type aliases), or nil.
+// local
 [[nodiscard]] AlVal xa_tr_map_val_ty(auto ty, auto tps, auto ctx) {
   const auto et = [&]() -> AlVal {
     if (al_is_null(ty)) {
@@ -1179,6 +1209,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 
 /// Value type inferred for `(get|map-get|get-or|map-get-or m k [d])` when `m` is a typed `(map K V)`:
 /// `(? V)` for `get`/`map-get` or a literal-`nil` default, `V` for `get-or`/`map-get-or` when the default agrees.
+// local
 [[nodiscard]] AlVal xa_tr_map_read_ty(auto is_or, auto tys, auto args, auto tps, auto ctx) {
   const auto vt = al_if(al_is_pair(tys), [&]() { return xa_tr_map_val_ty(al_head(tys), tps, ctx); }, [&]() { return nullptr; });
   if (al_is_null(vt)) {
@@ -1205,6 +1236,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 
 /// Field or value type inferred for `(get r k)` / `(map-get r k)` (`is-or` nil) or `(get-or r k d)` /
 /// `(map-get-or r k d)` (`is-or` t) on a record type (including aliases) or a typed `(map K V)`.
+// local
 [[nodiscard]] AlVal xa_tr_rec_read_ty(auto is_or, auto tys, auto args, auto tps, auto ctx) {
   const auto rty = al_if(al_is_pair(tys), [&]() { return xa_tr_rec_ty(al_head(tys), tps, ctx); }, [&]() { return nullptr; });
   const auto k = al_if(al_is_null(rty), [&]() { return nullptr; }, [&]() { return xa_tr_rec_key(xa_nth_safe(int64_t{1}, args), xa_nth_safe(int64_t{1}, tys)); });
@@ -1313,6 +1345,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Unifies label-aligned `(pattern . type)` field pairs of two record types (records are order-insensitive).
+// local
 [[nodiscard]] AlVal xa_tr_unify_pairs(auto prs, auto tpset, auto tyenv) {
   if (al_is_null(prs)) {
     return tyenv;
@@ -1326,11 +1359,13 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Indirection keeping `xa-tr-unify` free of non-tail direct self-recursion.
+// local
 [[nodiscard]] AlVal xa_tr_unify1(auto pat, auto ty, auto tpset, auto tyenv) {
   return xa_tr_unify(pat, ty, tpset, tyenv);
 }
 
 /// Unifies the tails of two type expressions position by position.
+// local
 [[nodiscard]] AlVal xa_tr_unify_l(auto ps, auto ts, auto tpset, auto tyenv) {
   if (al_is_pair(ps) && al_is_pair(ts)) {
     return xa_tr_unify_l(
@@ -1405,6 +1440,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Binds the type parameters of a parameterized impl to the type arguments of one concrete target.
+// local
 [[nodiscard]] AlVal xa_tr_zip_env(auto ns, auto tys, auto acc) {
   if (al_is_null(ns) || al_is_null(al_is_pair(tys))) {
     return acc;
@@ -1505,6 +1541,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 
 /// Enforces every trait constraint of one type parameter against the registered impls, resolving a structured
 /// type argument through the parameterized impl of its constructor.
+// local
 [[nodiscard]] AlVal xa_tr_chk_one_impl(auto traits, auto ty, auto ctx) {
   if (al_is_null(traits)) {
     return true;
@@ -1539,6 +1576,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Keeps the unconstrained type parameters of a generic, which survive into the specialized header.
+// local
 [[nodiscard]] AlVal xa_tr_free_tps(auto alltp, auto cps, auto acc) {
   if (al_is_null(alltp)) {
     return al_reverse(acc);
@@ -1560,6 +1598,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Substitutes the concrete type arguments into the declared parameter list of a specialization.
+// local
 [[nodiscard]] AlVal xa_tr_subst_params(auto ps, auto tyenv, auto acc) {
   if (al_is_null(al_is_pair(ps))) {
     return al_reverse(acc);
@@ -1575,6 +1614,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 
 /// Builds the canonical owner key `<fn>|<t1>|<t2>...` (each part `xa-tr-klen`, so injective) of a monomorphized instance
 /// so two distinct concrete type-argument tuples whose z-encoded `<fn>__xat_...` symbols ever collide are detected.
+// local
 [[nodiscard]] AlVal xa_tr_spec_owner_loop(auto names, auto acc) {
   if (al_is_null(names)) {
     return acc;
@@ -1616,6 +1656,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Concrete type-parameter substitution of the specialization being rewritten, or nil outside one.
+// local
 [[nodiscard]] AlVal xa_tr_sub_of(auto tps) {
   const auto h = xa_avl_get(" ?sub", tps);
   if (al_is_null(h)) {
@@ -1631,6 +1672,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Tests whether a template type variable carries a given trait among its declared bounds (abstract mode only).
+// local
 [[nodiscard]] AlVal xa_tr_tv_bound_p(auto nm, auto tlow, auto tps) {
   const auto h = xa_avl_get(nm, tps);
   return al_and(
@@ -1647,6 +1689,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Rewrites the declared type of one `(name T)` / `(name . T)` binder under a specialization's substitution.
+// local
 [[nodiscard]] AlVal xa_tr_subst_binder(auto v, auto sub) {
   if (al_is_null(sub) || al_is_null(al_is_pair(v))) {
     return v;
@@ -1660,6 +1703,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Rewrites the declared types of a proper binder list (lambda parameters, `bind` binders) under a substitution.
+// local
 [[nodiscard]] AlVal xa_tr_subst_plist(auto ps, auto sub) {
   if (al_truthy(sub) && al_is_pair(ps) && al_truthy(xa_asm_proper_list_p(ps))) {
     return xa_tr_subst_params(ps, sub, nullptr);
@@ -1687,6 +1731,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Rewrites a body form list, returning `(forms type-of-last state)`.
+// local
 [[nodiscard]] AlVal xa_tr_rw_body(auto xs, auto env, auto tps, auto ctx, auto st, auto acc) {
   if (al_is_null(al_is_pair(xs))) {
     return al_list(al_reverse(acc), nullptr, st);
@@ -1768,6 +1813,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Rewrites `cond` clauses, joining the result types of every arm.
+// local
 [[nodiscard]] AlVal xa_tr_rw_cls(auto cls, auto env, auto tps, auto ctx, auto st, auto acc, auto ty, auto first) {
   if (al_is_null(al_is_pair(cls))) {
     return al_list(al_reverse(acc), ty, st);
@@ -1796,6 +1842,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 
 /// Rewrites `case` clause bodies while leaving the key datums of each clause intact; `sv` names the scrutinee
 /// variable when this `case` is a lowered ADT `match`, so each arm knows the variant its tag selects.
+// local
 [[nodiscard]] AlVal xa_tr_rw_case_cls(auto cls, auto sv, auto env, auto tps, auto ctx, auto st, auto acc) {
   if (al_is_null(al_is_pair(cls))) {
     return al_list(al_reverse(acc), st);
@@ -1823,6 +1870,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Rewrites `match` clause bodies with every pattern binder bound as an unknown local.
+// local
 [[nodiscard]] AlVal xa_tr_rw_match_cls(auto cls, auto env, auto tps, auto ctx, auto st, auto acc) {
   if (al_is_null(al_is_pair(cls))) {
     return al_list(al_reverse(acc), st);
@@ -1849,6 +1897,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Checks every argument of a resolved trait method call against the instantiated signature.
+// local
 [[nodiscard]] AlVal xa_tr_chk_args(auto ps, auto tys, auto tp, auto dty, auto mdisp, auto i) {
   if (al_is_null(ps)) {
     return true;
@@ -1873,6 +1922,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Declared parameter types of a trait method instantiated at the receiver type.
+// local
 [[nodiscard]] AlVal xa_tr_stub_ptys(auto ps, auto tp, auto dty, auto acc) {
   if (al_is_null(al_is_pair(ps))) {
     return al_reverse(acc);
@@ -1974,6 +2024,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Looks up the generated helper of one trait method at a concrete receiver type, named or structured.
+// local
 [[nodiscard]] AlVal xa_tr_impl_hit(auto tlow, auto dty, auto hn, auto ctx) {
   const auto ident = xa_tr_ty_ident(dty);
   if (al_is_null(ident)) {
@@ -1998,6 +2049,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// The Wave-T11 receiver-dispatch path of `xa-tr-rw-method`.
+// local
 [[nodiscard]] AlVal xa_tr_rw_method_1(auto hn, auto args, auto tys, auto tps, auto ctx, auto st) {
   const auto tlow = al_tail(xa_avl_get(al_cat("m:", hn), ctx));
   const auto trec = al_tail(xa_avl_get(al_cat("t:", tlow), ctx));
@@ -2135,6 +2187,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Requires every trait of a callee constraint among the bounds of the template type variable bound to it.
+// local
 [[nodiscard]] AlVal xa_tr_chk_tv_traits(auto traits, auto nm, auto tps) {
   if (al_is_null(traits)) {
     return true;
@@ -2148,6 +2201,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 /// Entailment of one constraint by an open type argument inside a template's abstract check copy: the type's
 /// constructor must carry a parameterized impl of the trait. The impl's own element constraints are enforced
 /// when an instance is built, at the concrete types the caller supplies there.
+// local
 [[nodiscard]] AlVal xa_tr_chk_abs_traits(auto traits, auto ty, auto ctx) {
   const auto h = al_if((al_is_pair(ty) && al_truthy(xa_asm_proper_list_p(ty))), [&]() { return xa_tr_ty_head(ty); }, [&]() { return nullptr; });
   if (al_is_null(h)) {
@@ -2158,6 +2212,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Checks one open type argument against each trait of a bound, by the parameterized impls of its constructor.
+// local
 [[nodiscard]] AlVal xa_tr_chk_abs_loop(auto traits, auto ty, auto h, auto ctx) {
   if (al_is_null(traits)) {
     return true;
@@ -2206,6 +2261,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Explicit-stack scan for leftover type parameters inside a substituted type expression.
+// local
 [[nodiscard]] AlVal xa_tr_ty_open_loop(auto stk, auto tpset) {
   if (al_is_null(stk)) {
     return nullptr;
@@ -2285,6 +2341,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 
 /// Positional value types produced by a `bind`/`mv-let` producer type (`(values T1 T2 ...)` -> `(T1 T2 ...)`,
 /// any other concrete type -> `(T)`, nil -> nil), expanding top-level aliases when needed.
+// local
 [[nodiscard]] AlVal xa_tr_values_tys(auto pty, auto tps, auto ctx) {
   if (al_is_null(pty)) {
     return nullptr;
@@ -2317,6 +2374,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 
 /// Binds `bind`/`mv-let` parameters into `env`, keeping explicit `(x T)` annotations and filling bare binders
 /// from the producer's positional `(values T1 T2 ...)` types `ptys`.
+// local
 [[nodiscard]] AlVal xa_tr_bind_params_env(auto ps, auto ptys, auto env) {
   if (al_is_null(al_is_pair(ps))) {
     return env;
@@ -2378,6 +2436,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 
 /// Rewrites a Wave-T18 pattern marker: the quoted spec gets the specialization's substitution (types inside type
 /// patterns), the wrapped code is rewritten, and the local inferencer learns the binder's type from the spec.
+// local
 [[nodiscard]] AlVal xa_tr_rw_mty_marker(auto hd, auto args, auto env, auto tps, auto ctx, auto st) {
   const auto spec = xa_mty_marker_spec(args);
   const auto sub = xa_tr_sub_of(tps);
@@ -2392,6 +2451,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 
 /// Raw type the local inferencer gives a marker: a type pattern's type (the wrapped type for `any`), the
 /// non-`nil` part for `__xa_nn`, a single static descriptor's type for `__xa_msrc`, else the wrapped type.
+// local
 [[nodiscard]] AlVal xa_tr_mty_ty(auto spec, auto ity, auto env) {
   const auto hd = al_str(al_head(spec));
   if (al_equal(hd, "__xa_mty")) {
@@ -2417,11 +2477,13 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 
 /// Raw type of a static descriptor (a variable, a type-pattern marker or a record field marker), else nil: the
 /// marker path down to the root variable is collected, then applied innermost first.
+// local
 [[nodiscard]] AlVal xa_tr_sdx_ty(auto sdx, auto env) {
   return xa_tr_sdx_path(sdx, nullptr, env);
 }
 
 /// Collects the marker path of a descriptor (innermost step first) and types its root.
+// local
 [[nodiscard]] AlVal xa_tr_sdx_path(auto sdx, auto ops, auto env) {
   const auto spec = al_if((al_is_pair(sdx) && al_equal(al_head(sdx), al_sym("__xa_uniq"))), [&]() { return xa_mty_marker_spec(al_tail(sdx)); }, [&]() { return nullptr; });
   if (al_is_sym(sdx) && (!al_is_null(sdx))) {
@@ -2438,6 +2500,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Applies collected descriptor steps to a root type.
+// local
 [[nodiscard]] AlVal xa_tr_sdx_apply(auto ops, auto ty) {
   if (al_is_null(ops)) {
     return ty;
@@ -2457,6 +2520,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 
 /// Raw type of a type-pattern marker over a value of raw type `ity`: the pattern's type, or for `any` (a binder arm)
 /// `ity` without its `?` once an earlier unguarded arm matched `nil`.
+// local
 [[nodiscard]] AlVal xa_tr_mty_clip(auto spec, auto ity) {
   if (al_is_null((al_is_sym(al_nth(int64_t{1}, spec)) &&
     al_equal(al_string_downcase(al_str(al_nth(int64_t{1}, spec))), "any")))) {
@@ -2470,6 +2534,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Raw type of field `k` (mode "req" / "opt" / "dflt") of a raw record or map type, else nil.
+// local
 [[nodiscard]] AlVal xa_tr_field_ty(auto ty, auto k, auto mode) {
   if (al_truthy(xa_rec_type_p(ty))) {
     const auto f = al_assoc(k, xa_rec_p_fields(xa_rec_parse(ty)));
@@ -2492,6 +2557,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Rewrites `__xa_uniq` with a quoted type annotation (see `xa-tr-rw-uniq`).
+// local
 [[nodiscard]] AlVal xa_tr_rw_uniq_ann(auto hd, auto args, auto env, auto tps, auto ctx, auto st) {
   const auto q0 = xa_nth_safe(int64_t{2}, args);
   const auto qq = (al_is_pair(q0) &&
@@ -2549,6 +2615,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Rewrites one compound form, dispatching the binding forms before ordinary calls.
+// local
 [[nodiscard]] AlVal xa_tr_rw_form(auto hd, auto hn, auto args, auto e, auto env, auto tps, auto ctx, auto st) {
   if (al_truthy(xa_str_in(hn, "quote", "__xa_vec_lit"))) {
     return al_list(
@@ -2649,6 +2716,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 /// `allowbig` codegen path legitimately takes one where an `i64` is declared; anything wider is the exact
 /// `int`, so `(sq 1000000000000000000000000)` dispatches to `(impl (Dbl int) ...)` instead of failing to infer
 /// a receiver at all.
+// local
 [[nodiscard]] AlVal xa_tr_lit_ty(auto e) {
   if (al_truthy(xa_fixnum_fits(e))) {
     return al_sym("i64");
@@ -2737,6 +2805,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Validates every constraint of one constrained generic header.
+// local
 [[nodiscard]] AlVal xa_tr_chk_cparams(auto cps, auto fname, auto ctx) {
   if (al_is_null(cps)) {
     return true;
@@ -2754,6 +2823,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Appends the supertrait closure of each declared bound onto the reversed bound list.
+// local
 [[nodiscard]] AlVal xa_tr_close_bounds_loop(auto todo, auto ctx, auto acc) {
   if (al_is_null(todo)) {
     return al_reverse(acc);
@@ -2767,6 +2837,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Pushes one supertrait closure onto a reversed bound list, skipping the traits it already names.
+// local
 [[nodiscard]] AlVal xa_tr_push_supers(auto ss, auto ctx, auto acc) {
   if (al_is_null(ss)) {
     return acc;
@@ -2780,6 +2851,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Closes the bounds of every constrained type parameter of one generic header under supertraits.
+// local
 [[nodiscard]] AlVal xa_tr_cps_with_supers(auto cps, auto ctx, auto acc) {
   if (al_is_null(cps)) {
     return al_reverse(acc);
@@ -2954,6 +3026,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// First method of one trait's method list (source signatures, or metadata tuples when `meta`) named like a macro.
+// local
 [[nodiscard]] AlVal xa_tr_macro_hit_ms(auto ms, auto tlow, auto mset, auto meta) {
   if (al_is_null(al_is_pair(ms))) {
     return nullptr;
@@ -3083,6 +3156,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 
 /// Rewrites the refinement predicate of every `(x T pred)` parameter under the parameter environment, so a trait
 /// call inside an inline refinement resolves like one in the body.
+// local
 [[nodiscard]] AlVal xa_tr_rw_prefs(auto ps, auto env, auto tps, auto ctx, auto st, auto acc) {
   if (al_is_null(al_is_pair(ps))) {
     return al_list(al_reverse(acc), st);
@@ -3109,6 +3183,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 
 /// Rewrites the leading `requires` / `ensures` / `decreases` clauses of a definition body, an `ensures` clause seeing
 /// `result` at the declared return type through `renv`; returns `(clauses remaining-body state)`.
+// local
 [[nodiscard]] AlVal xa_tr_rw_ctrs(auto body, auto env, auto renv, auto tps, auto ctx, auto st, auto acc) {
   if (al_is_pair(body) &&
     al_is_pair(al_head(body)) &&
@@ -3247,6 +3322,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Lowercase trait bounds of one type parameter of a template, or `t` when the template leaves it unconstrained.
+// local
 [[nodiscard]] AlVal xa_tr_bounds_of(auto nm, auto cps) {
   if (al_is_null(cps)) {
     return true;
@@ -3323,6 +3399,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Drains the specialization worklist, emitting each instance and queueing the ones it reaches.
+// local
 [[nodiscard]] AlVal xa_tr_drain(auto st, auto ctx, auto acc) {
   if (al_is_null(al_nth(int64_t{1}, st))) {
     return al_cons(al_reverse(acc), st);
@@ -3340,6 +3417,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 /// Walks the top level, replacing each constrained generic template by its abstract check copy and rewriting
 /// every other definition and expression; a form left wrapped by module flattening is rewritten inside its
 /// `__xa_mod_top` wrapper the same way.
+// local
 [[nodiscard]] AlVal xa_tr_rw_top(auto forms, auto ctx, auto st, auto acc) {
   if (al_is_null(forms)) {
     return al_list(al_reverse(acc), st);
@@ -3393,6 +3471,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Indirection keeping `xa-tr-rw-top` free of non-tail direct self-recursion.
+// local
 [[nodiscard]] AlVal xa_tr_rw_top1(auto forms, auto ctx, auto st) {
   return xa_tr_rw_top(forms, ctx, st, nullptr);
 }
@@ -3410,6 +3489,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 /// Lowercase names of the module-qualified definitions the trait passes generated (the specializations and check
 /// copy of a module's constrained generic): exactly the `__xat_` names containing `/`, since user code can bind
 /// no `__xat_` name and an impl helper name never contains `/`.
+// local
 [[nodiscard]] AlVal xa_tr_gen_qual_names(auto forms, auto acc) {
   if (al_is_null(forms)) {
     return acc;
@@ -3441,6 +3521,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Grants one module authorization slot per generated module-qualified name.
+// local
 [[nodiscard]] AlVal xa_tr_auth_counts(auto names, auto ac) {
   if (al_is_null(names)) {
     return ac;
@@ -3451,6 +3532,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 
 /// Gives each generated module-qualified name the privacy of its template: a specialization or check copy of a
 /// module-private generic stays private to that module.
+// local
 [[nodiscard]] AlVal xa_tr_auth_priv(auto names, auto pm) {
   if (al_is_null(names)) {
     return pm;
@@ -3480,6 +3562,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 
 /// Rewrites the first module privacy record with the generated names authorized and every module impl helper's
 /// owning module recorded.
+// local
 [[nodiscard]] AlVal xa_tr_auth_mod_loop(auto forms, auto names, auto owners, auto done, auto acc) {
   if (al_is_null(forms)) {
     return al_reverse(acc);
@@ -3511,6 +3594,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 /// name, so the generated names are authorized here, keeping each owned by its module for privacy; the impl
 /// helpers of a module's `(impl ...)` keep that module's privacy through their recorded owner, and `extra`
 /// carries the same record for the helpers a module's parameterized impl was monomorphized into.
+// local
 [[nodiscard]] AlVal xa_tr_auth_mod(auto forms, auto ctx, auto extra) {
   const auto names = xa_tr_gen_qual_names(forms, nullptr);
   const auto owners = xa_append_fast(
@@ -3527,6 +3611,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 /// The owning module of every specialization Pass B built from a module's parameterized impl, read back from
 /// the `so:` keys of the worklist state. Such a helper is named only when its instance is queued, so its owner
 /// is carried through the worklist rather than through the trait table.
+// local
 [[nodiscard]] AlVal xa_tr_spec_owner_ks(auto ks, auto seen, auto acc) {
   if (al_is_null(ks)) {
     return al_reverse(acc);
@@ -3542,6 +3627,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 
 /// Prepends `(nm . own)` to the impl-owner list, plus `((xa-tr-chk-name nm) . own)` for parameterized-impl
 /// templates (`__xat_bimpl_*`) so their Pass B abstract check copies keep the impl or trait module's privacy.
+// local
 [[nodiscard]] AlVal xa_tr_own_ks_cons(auto nm, auto own, auto acc) {
   const auto acc1 = al_cons(al_cons(nm, own), acc);
   if (al_truthy(xa_tr_bimpl_name_p(nm))) {
@@ -3553,6 +3639,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 
 /// The impl helpers a module's impl lowered to, each paired with the module that wrote it, read back from the
 /// `io:` keys of the trait table.
+// local
 [[nodiscard]] AlVal xa_tr_own_ks(auto ks, auto ctx, auto acc) {
   if (al_is_null(ks)) {
     return al_reverse(acc);
@@ -3598,6 +3685,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Seeds the macro table with a sibling module's `__xa_struct_meta` declaration for separate `.xao` compilation.
+// local
 [[nodiscard]] AlVal xa_mac_seed_struct_meta(auto f, auto stbl) {
   const auto nstr = al_nth(int64_t{1}, f);
   const auto nf = al_nth(int64_t{2}, f);
@@ -3637,6 +3725,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Extracts the generic type-parameter list from either `__xa_struct_meta` or `__xa_data_meta`.
+// local
 [[nodiscard]] AlVal xa_mac_meta_tparams(auto f) {
   if (al_equal(al_head(f), al_sym("__xa_struct_meta"))) {
     if (al_is_pair(al_tail(al_tail(al_tail(al_tail(al_tail(al_tail(f)))))))) {
@@ -3652,6 +3741,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Checks whether a qualified name `mod/base` belongs to a sibling module in `seed-mods` that does NOT export `base`.
+// local
 [[nodiscard]] AlVal xa_mac_seed_is_priv_p(auto nm, auto seed_mods) {
   if (al_is_null(seed_mods)) {
     return nullptr;
@@ -3674,6 +3764,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Filters a sibling `__xa_data_meta` variant list to exclude module-private variants before registering `__data_var:` pattern heads.
+// local
 [[nodiscard]] AlVal xa_mac_seed_pub_vmeta(auto vmeta, auto seed_mods, auto acc) {
   if (al_is_null(vmeta)) {
     return al_reverse(acc);
@@ -3690,6 +3781,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 
 /// Registers a sibling `__xa_data_meta` into `stbl` while omitting module-private variants from pattern matching,
 /// failing closed when a different type already owns the same tag base.
+// local
 [[nodiscard]] AlVal xa_mac_seed_data_meta_vis(auto f, auto seed_mods, auto stbl) {
   const auto tname = al_string_downcase(al_nth(int64_t{1}, f));
   const auto base = al_nth(int64_t{2}, f);
@@ -3719,6 +3811,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Tail-recursive worker for `xa-mac-seed-metas` respecting sibling module export privacy from `seed-mods`.
+// local
 [[nodiscard]] AlVal xa_mac_seed_metas_loop(auto ms, auto seed_mods, auto stbl, auto alltp) {
   if (al_is_null(ms)) {
     return xa_avl_put("__all_tparams", alltp, stbl);
@@ -4004,6 +4097,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Finds the first user-defined `xa-std-*` symbol name to report in reserved-name diagnostics.
+// local
 [[nodiscard]] AlVal xa_prep_first_std_def(auto forms) {
   if (al_is_null(forms)) {
     return "xa-std-";
@@ -4059,6 +4153,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Tests whether the byte following a candidate builtin name in stdlib source text is a Lisp token delimiter.
+// local
 [[nodiscard]] AlVal xa_prep_delim_p(auto txt, auto e) {
   if (e >= al_len(txt)) {
     return true;
@@ -4072,6 +4167,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Rewrites all call-position occurrences of `(<builtin>` in embedded-stdlib source text to `(__xa_b_<builtin>`.
+// local
 [[nodiscard]] AlVal xa_prep_rename_loop(auto txt, auto pat, auto pos, auto acc) {
   const auto p = al_string_find(txt, pat, pos);
   if (p < int64_t{0}) {
@@ -4092,6 +4188,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Applies `__xa_b_` call-site renaming across embedded-stdlib source text for every user-shadowed builtin.
+// local
 [[nodiscard]] AlVal xa_prep_rename_all(auto txt, auto names) {
   if (al_is_null(names)) {
     return txt;
@@ -4140,6 +4237,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Literal substring replacement loop used to rewrite `(apply vec ` to `(apply __xa_b_vec ` in embedded stdlib text.
+// local
 [[nodiscard]] AlVal xa_prep_rename_sub_loop(auto txt, auto pat, auto rep, auto pos, auto acc) {
   const auto p = al_string_find(txt, pat, pos);
   if (p < int64_t{0}) {
@@ -4176,6 +4274,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Cheap pre-filter for `xa-prep-check-reserved-std`: does any expanded top-level def name start with `xa-`?
+// local
 [[nodiscard]] AlVal xa_prep_has_xa_def_p(auto forms) {
   if (al_is_null(forms)) {
     return nullptr;
@@ -4213,6 +4312,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 
 /// Enforces the same private-stdlib and partial-`xa-std-*` reservation as `xa-prep-embed-std` even when
 /// `embed` is nil (e.g. `air-m4b` / JIT fast paths that skip stdlib prepending).
+// local
 [[nodiscard]] AlVal xa_prep_check_reserved_std(auto expanded) {
   if (al_is_null(xa_prep_has_xa_def_p(expanded))) {
     return expanded;
@@ -4267,6 +4367,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 /// f64 atom inside quoted data stays as is, and an f64 case key is a compile error (case keys compare with eq/equal
 /// semantics that do not exist for floats; use if with f64= instead).
 /// Visit kinds: 1 = code, 4 = quoted data, 5 = case clause, 6 = case key; frame kinds 2 / 3 rebuild a list / vec literal.
+// local
 [[nodiscard]] AlVal xa_nvl_has_vec_list(auto xs, auto rem) {
   if (al_is_pair(xs)) {
     const auto hd = al_head(xs);
@@ -4286,6 +4387,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Fast-path scan detecting whether an AST contains any raw vector or f64 literal atoms needing normalization.
+// local
 [[nodiscard]] AlVal xa_nvl_has_vec(auto stk) {
   if (al_is_null(stk)) {
     return nullptr;
@@ -4305,6 +4407,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Pushes raw vector literal elements onto the normalization worklist in index order.
+// local
 [[nodiscard]] AlVal xa_nvl_push_vec_elems(auto v, auto i, auto mode, auto acc) {
   if (i < int64_t{0}) {
     return acc;
@@ -4319,6 +4422,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// push the kids of list x (first kid ends on top); kid 0 gets visit kind ma, kid 1 mb, the rest mc
+// local
 [[nodiscard]] AlVal xa_nvl_pk3(auto rev, auto i, auto ma, auto mb, auto mc, auto stk) {
   if (al_is_null(rev)) {
     return stk;
@@ -4344,6 +4448,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Counts the proper prefix length of a possibly dotted list during literal normalization.
+// local
 [[nodiscard]] AlVal xa_nvl_list_len(auto x, auto n) {
   if (al_is_pair(x)) {
     return xa_nvl_list_len(al_tail(x), (n + int64_t{1}));
@@ -4353,6 +4458,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Returns the terminal cdr (nil or dotted atom) of a list during literal normalization.
+// local
 [[nodiscard]] AlVal xa_nvl_list_tail(auto x) {
   if (al_is_pair(x)) {
     return xa_nvl_list_tail(al_tail(x));
@@ -4383,6 +4489,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 
 /// Normalizes an f64 atom: stays bare inside quotes and quasiquote templates, errors as a `case` key,
 /// and wraps in `(quote <f64>)` in code.
+// local
 [[nodiscard]] AlVal xa_nvl_f64_atom(auto kind, auto x) {
   if (al_equal(kind, int64_t{4}) || (kind >= int64_t{10})) {
     return x;
@@ -4394,6 +4501,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Chooses element visit mode for a raw vector literal (`6` inside `case` keys, same depth inside quasiquote, `4` otherwise).
+// local
 [[nodiscard]] AlVal xa_nvl_vec_mode(auto kind) {
   if (al_equal(kind, int64_t{6})) {
     return kind;
@@ -4462,6 +4570,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Schedules child normalization for a cons list according to `xa-nvl-modes` and handles improper dotted tails.
+// local
 [[nodiscard]] AlVal xa_nvl_visit_pair(auto kind, auto x, auto stk, auto vals) {
   if (kind >= int64_t{10}) {
     return xa_nvl_visit_qq_pair(kind, x, stk, vals);
@@ -4493,6 +4602,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Dispatches literal normalization on pairs, raw vectors (to `__xa_vec_lit`), f64 atoms, and pass-through atoms.
+// local
 [[nodiscard]] AlVal xa_nvl_visit(auto kind, auto x, auto stk, auto vals) {
   if (al_is_pair(x)) {
     return xa_nvl_visit_pair(kind, x, stk, vals);
@@ -4516,6 +4626,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 
 /// Explicit-stack driver normalizing raw `#(...)` vectors and f64 literals identically across file and
 /// data-reader paths, reusing unchanged pairs by identity (`eq`) so shared datums never split.
+// local
 [[nodiscard]] AlVal xa_nvl_loop(auto stk, auto vals) {
   if (al_is_null(stk)) {
     return al_head(vals);
@@ -4608,6 +4719,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 
 /// Fused single-pass frontend scan flags: 1=has_vec/f64, 2=has_mod, 4=needs_mac, 8=has_uniq.
 /// Sets a feature bit in the fused frontend scan bitmask when `condp` holds.
+// local
 [[nodiscard]] AlVal xa_fe_flag_set(auto flags, auto bit, auto condp) {
   if (al_truthy(condp) && al_equal((flags & bit), int64_t{0})) {
     return (flags | bit);
@@ -4617,6 +4729,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Checks `case` datum key lists for raw vector/f64 literals to set frontend bit 1.
+// local
 [[nodiscard]] AlVal xa_fe_case_keys_has_vec(auto cls, auto flags) {
   if (!(al_equal((flags & int64_t{1}), int64_t{0}))) {
     return flags;
@@ -4634,6 +4747,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 
 /// Validates `let`/`let*` binding names and type annotations against forbidden internal ops while pushing
 /// binding RHS expressions onto the frontend scan stack.
+// local
 [[nodiscard]] AlVal xa_chk_let_bnds_raw(auto bnds, auto acc) {
   if (al_is_null(bnds)) {
     return acc;
@@ -4683,6 +4797,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Flattens `cond` clause test and body expressions onto the frontend scan stack so `xa-fe-scan-expr` validates every subform.
+// local
 [[nodiscard]] AlVal xa_chk_cond_cls_raw(auto cls, auto acc) {
   if (al_is_null(cls)) {
     return acc;
@@ -4699,6 +4814,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Pushes `case` clause body expressions (skipping literal key datums) onto the frontend scan stack for `xa-fe-scan-expr`.
+// local
 [[nodiscard]] AlVal xa_chk_case_cls_raw(auto cls, auto acc) {
   if (al_is_null(cls)) {
     return acc;
@@ -4716,6 +4832,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 
 /// Explicit-stack expression validator and feature-flag scanner for non-top-level forms; checks special-form
 /// shapes/forbidden symbols and tracks literal-normalization (bit 1) and macro-expansion (bit 4) flags.
+// local
 [[nodiscard]] AlVal xa_fe_scan_expr(auto stk, auto flags) {
   if (al_is_null(stk)) {
     return flags;
@@ -4924,6 +5041,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Fused frontend validator/scanner for top-level `def`/`defun` forms checking internal ops, types, and pass-need flags.
+// local
 [[nodiscard]] AlVal xa_fe_scan_defun(auto hn, auto args, auto rem, auto flags) {
   const auto isgen = (al_is_pair(args) && al_is_pair(al_head(args)));
   const auto fn = al_if(al_is_pair(args), [&]() { return xa_def_hdr_name(al_head(args)); }, [&]() { return nullptr; });
@@ -5320,6 +5438,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Runs shape, duplicate-binder, and fused frontend checks on one compound form.
+// local
 [[nodiscard]] AlVal xa_fe_scan_form(auto hd, auto hn, auto args, auto istop, auto rem, auto flags) {
   [[maybe_unused]] const auto _shape = xa_chk_shape_form(hn, args);
   if (al_equal(hn, "quote")) {
@@ -5358,6 +5477,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 
 /// Selectively normalizes vector/f64 literals per top-level form via `xa-nvl-loop`, skipping forms that
 /// contain none and falling back on improper lists.
+// local
 [[nodiscard]] AlVal xa_nvl_forms_loop(auto xs, auto orig, auto acc) {
   if (al_is_null(xs)) {
     return al_reverse(acc);
@@ -5381,6 +5501,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Explicit-stack single-pass frontend scan validating user forms and computing `(vec|mod|mac|uniq)` feature flags.
+// local
 [[nodiscard]] AlVal xa_fe_scan_loop(auto stk, auto flags) {
   if (al_is_null(stk)) {
     return flags;
@@ -5454,6 +5575,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 
 /// Scans reversed top-level forms one by one in the exact order `xa-chk-push-exprs` pops them, recording which
 /// individual forms set flag bit 1 (vector/f64 literal) so `xa-nvl-loop` skips all remaining forms.
+// local
 [[nodiscard]] AlVal xa_fe_scan_rev_forms(auto rforms, auto base_flags, auto all_flags, auto tagged) {
   if (al_is_null(rforms)) {
     return al_cons(all_flags, tagged);
@@ -5470,6 +5592,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Rebuilds top-level forms from `(form . has-vec)` tags, normalizing only forms that flagged bit 1.
+// local
 [[nodiscard]] AlVal xa_nvl_apply_tagged(auto tagged, auto acc) {
   if (al_is_null(tagged)) {
     return al_reverse(acc);

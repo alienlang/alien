@@ -26,7 +26,7 @@ fun xaAirH2lTvecKindStr(ek: Any?): Any? {
 }
 
 // Packed vector runtime subtag for element kind tag ('f64 'f32 'i64 'i32 'u8).
-fun xaAirH2lTvecSubtag(ek: Any?): Any? {
+private fun xaAirH2lTvecSubtag(ek: Any?): Any? {
     when {
         ek == "f64" -> {
             return 56L
@@ -50,7 +50,7 @@ fun xaAirH2lTvecSubtag(ek: Any?): Any? {
 }
 
 // Packed vector element byte stride for element kind tag ('f64 'f32 'i64 'i32 'u8).
-fun xaAirH2lTvecScale(ek: Any?): Any? {
+private fun xaAirH2lTvecScale(ek: Any?): Any? {
     when {
         (ek == "f64" || ek == "i64") -> {
             return 8L
@@ -65,7 +65,7 @@ fun xaAirH2lTvecScale(ek: Any?): Any? {
 }
 
 // Packed vector raw AIR element type string for element kind tag ('f64 'f32 'i64 'i32 'u8).
-fun xaAirH2lTvecEty(ek: Any?): Any? {
+private fun xaAirH2lTvecEty(ek: Any?): Any? {
     when {
         ek == "f64" -> {
             return "f64"
@@ -201,7 +201,7 @@ fun xaAirH2lTvecRefKind(cname: Any?, args: Any?, origArgs: Any?, dsts: Any?, att
 
 // True for 8-byte lanes (f64/i64 and boxed `vec` slots): a tagged fixnum index's raw bits (`i << 3`) are already the
 // lane's byte offset, so the read indexes with scale 1 and needs no untagging `l.sar`.
-fun xaAirH2lTvecBitsIdxP(ek: Any?): Any? {
+private fun xaAirH2lTvecBitsIdxP(ek: Any?): Any? {
     return xaAirH2lTvecScale(ek) == 8L
 }
 
@@ -358,7 +358,7 @@ private fun xaAirH2lTvecRefFinish(ek: Any?, rtn: Any?, xOp: Any?, iOp: Any?, er:
 
 // Emit the checked form of a typed element read (`xa-air-h2l-emit-tvec-ref`), skipping the bounds comparison when
 // `inb` proves the constant index in range; a read whose every failing check raises takes the call-free trap form.
-fun xaAirH2lEmitTvecRefChk(ek: Any?, rtn: Any?, xOp: Any?, iOp: Any?, known: Any?, constK: Any?, knownFix: Any?, inb: Any?, dst: Any?, facts: Any?, attrs: Any?, st: Any?): Any? {
+private fun xaAirH2lEmitTvecRefChk(ek: Any?, rtn: Any?, xOp: Any?, iOp: Any?, known: Any?, constK: Any?, knownFix: Any?, inb: Any?, dst: Any?, facts: Any?, attrs: Any?, st: Any?): Any? {
     if ((xaAirH2lTvecTrapP(ek, rtn, known, attrs, dst, st)) != null) {
         return xaAirH2lEmitTvecRefTrap(ek, rtn, xOp, iOp, known, constK, knownFix, inb, dst, facts, attrs, st)
     } else {
@@ -380,7 +380,7 @@ private fun xaAirH2lTvecTrapP(ek: Any?, rtn: Any?, known: Any?, attrs: Any?, dst
 // error), a negative one is rebased in a cold block, and a wrong receiver re-runs `rtn` in a never-returning block.
 // An `inb` of `'var` (a variable index the vector shape facts proved within `[0, count)`) drops only the bounds
 // comparison: the receiver and fixnum index checks stay.
-fun xaAirH2lEmitTvecRefTrap(ek: Any?, rtn: Any?, xOp: Any?, iOp: Any?, known: Any?, constK: Any?, knownFix: Any?, inb: Any?, dst: Any?, facts: Any?, attrs: Any?, st: Any?): Any? {
+private fun xaAirH2lEmitTvecRefTrap(ek: Any?, rtn: Any?, xOp: Any?, iOp: Any?, known: Any?, constK: Any?, knownFix: Any?, inb: Any?, dst: Any?, facts: Any?, attrs: Any?, st: Any?): Any? {
     val src = xaAirH2lStSrc(st)
     val brg = xaAirH2lFreshBlk(st)
     val gblk = brg.first
@@ -635,7 +635,7 @@ private fun xaAirH2lTvecRefFinishTr(ek: Any?, er: Any?, dst: Any?, facts: Any?, 
 
 // Checked typed element read whose slow path may return (an i64 lane, or `at` on an unproven receiver): every
 // failing check calls `rtn` in one cold block that rejoins the fast path's result.
-fun xaAirH2lEmitTvecRefJoin(ek: Any?, rtn: Any?, xOp: Any?, iOp: Any?, known: Any?, constK: Any?, knownFix: Any?, inb: Any?, dst: Any?, facts: Any?, attrs: Any?, st: Any?): Any? {
+private fun xaAirH2lEmitTvecRefJoin(ek: Any?, rtn: Any?, xOp: Any?, iOp: Any?, known: Any?, constK: Any?, knownFix: Any?, inb: Any?, dst: Any?, facts: Any?, attrs: Any?, st: Any?): Any? {
     val src = xaAirH2lStSrc(st)
     val brs = xaAirH2lFreshBlk(st)
     val sblk = brs.first
@@ -999,18 +999,18 @@ fun xaAirWproofPartner(s: Any?): Any? {
 }
 
 // True when `n` is a canonical constant `K` the schema and the Pillar C arithmetic bound both accept.
-fun xaAirWproofKOkP(n: Any?): Any? {
+private fun xaAirWproofKOkP(n: Any?): Any? {
     return xaAirLinOkP(n)
 }
 
 // True when `c` is a peer coefficient `1 <= C <= 2^16`.
-fun xaAirWproofCOkP(c: Any?): Any? {
+private fun xaAirWproofCOkP(c: Any?): Any? {
     return (xaAirLinOkP(c) != null && c >= 1L && c <= 65536L)
 }
 
 // Insert `(k . c)` into the index-sorted term list `ts` (merging an equal index, dropping a zero sum); `acc` holds
 // the passed smaller terms in reverse.
-fun xaAirWproofInsTerm(k: Any?, c: Any?, ts: Any?, acc: Any?): Any? {
+private fun xaAirWproofInsTerm(k: Any?, c: Any?, ts: Any?, acc: Any?): Any? {
     when {
         ts == null -> {
             return xaRevPrepend(acc, listOf(Pair(k, c)))
@@ -1034,7 +1034,7 @@ fun xaAirWproofInsTerm(k: Any?, c: Any?, ts: Any?, acc: Any?): Any? {
 
 // Terms `ts` renamed through `ren` (root -> index; nil keeps indices) and sorted, or 'bad for an unmapped root or a
 // coefficient outside the Pillar C bound.
-fun xaAirWproofCanonLoop(ts: Any?, ren: Any?, acc: Any?): Any? {
+private fun xaAirWproofCanonLoop(ts: Any?, ren: Any?, acc: Any?): Any? {
     if (ts == null) {
         return acc
     } else {
@@ -1066,7 +1066,7 @@ fun xaAirWproofLinCanon(e: Any?, ren: Any?): Any? {
 }
 
 // Coefficient of `root` in the Pillar C term list `ts`, 0 when absent.
-fun xaAirWproofCoef(root: Any?, ts: Any?): Any? {
+private fun xaAirWproofCoef(root: Any?, ts: Any?): Any? {
     when {
         ts == null -> {
             return 0L
@@ -1082,7 +1082,7 @@ fun xaAirWproofCoef(root: Any?, ts: Any?): Any? {
 
 // Peer terms of `len(r) = sign*(rest)` for the solved position `i`: each other root of `ts` mapped to its argument
 // position through `pos` with coefficient `sign*c` (which must be a valid peer coefficient), sorted; 'bad otherwise.
-fun xaAirWproofSolveTerms(ts: Any?, r: Any?, sign: Any?, pos: Any?, i: Any?, acc: Any?): Any? {
+private fun xaAirWproofSolveTerms(ts: Any?, r: Any?, sign: Any?, pos: Any?, i: Any?, acc: Any?): Any? {
     when {
         ts == null -> {
             return acc
@@ -1105,7 +1105,7 @@ fun xaAirWproofSolveTerms(ts: Any?, r: Any?, sign: Any?, pos: Any?, i: Any?, acc
 // Fact `(i . (K . terms))` the exact relation `d = 0` (a normal form over length roots) gives the parameter at
 // position `i` whose argument root is `r`, peers mapped through `pos` (root -> first position): solvable only when
 // `r` has coefficient +-1, every peer coefficient is in `1 .. 2^16`, at most 4 peers, and `K >= 0` without peers.
-fun xaAirWproofSolveAt(d: Any?, r: Any?, i: Any?, pos: Any?): Any? {
+private fun xaAirWproofSolveAt(d: Any?, r: Any?, i: Any?, pos: Any?): Any? {
     val a = xaAirWproofCoef(r, d.second)
     if (!(a == 1L || a == -1L)) {
         return null
@@ -1134,7 +1134,7 @@ fun xaAirWproofSolveAt(d: Any?, r: Any?, i: Any?, pos: Any?): Any? {
 }
 
 // Facts of `a` that `b` also holds, in `a`'s order.
-fun xaAirWproofFactsAnd(a: Any?, b: Any?, acc: Any?): Any? {
+private fun xaAirWproofFactsAnd(a: Any?, b: Any?, acc: Any?): Any? {
     when {
         a == null -> {
             return reverse(acc)
@@ -1164,7 +1164,7 @@ fun xaAirWproofFactsSubP(need: Any?, have: Any?): Any? {
 }
 
 // `fs` with each fact of `xs` it lacks appended (at most 16 facts are kept).
-fun xaAirWproofFactsUnion(fs: Any?, xs: Any?): Any? {
+private fun xaAirWproofFactsUnion(fs: Any?, xs: Any?): Any? {
     when {
         (xs == null || xaListLen(fs) >= 16L) -> {
             return fs
@@ -1179,7 +1179,7 @@ fun xaAirWproofFactsUnion(fs: Any?, xs: Any?): Any? {
 }
 
 // Map from each argument root of `roots` (a list, position order) to its first position.
-fun xaAirWproofPosMap(roots: Any?, i: Any?, acc: Any?): Any? {
+private fun xaAirWproofPosMap(roots: Any?, i: Any?, acc: Any?): Any? {
     when {
         roots == null -> {
             return acc
@@ -1194,7 +1194,7 @@ fun xaAirWproofPosMap(roots: Any?, i: Any?, acc: Any?): Any? {
 }
 
 // Facts the relation `d = 0` gives every argument position `i..` of `rs` (remaining roots), consed onto `acc`.
-fun xaAirWproofSolveRel(d: Any?, rs: Any?, i: Any?, pos: Any?, acc: Any?): Any? {
+private fun xaAirWproofSolveRel(d: Any?, rs: Any?, i: Any?, pos: Any?, acc: Any?): Any? {
     if (rs == null) {
         return acc
     } else {
@@ -1210,7 +1210,7 @@ fun xaAirWproofSolveRel(d: Any?, rs: Any?, i: Any?, pos: Any?, acc: Any?): Any? 
 }
 
 // Facts every relation of `rels` gives the argument roots `roots` of one site.
-fun xaAirWproofSolveRels(rels: Any?, roots: Any?, pos: Any?, acc: Any?): Any? {
+private fun xaAirWproofSolveRels(rels: Any?, roots: Any?, pos: Any?, acc: Any?): Any? {
     if (rels == null) {
         return reverse(acc)
     } else {
@@ -1224,7 +1224,7 @@ fun xaAirWproofSolveRels(rels: Any?, roots: Any?, pos: Any?, acc: Any?): Any? {
 }
 
 // True when the relations `d1 = 0` and `d2 = 0` are the same equation (`d1 = d2` or `d1 = -d2` exactly).
-fun xaAirWproofRelEqP(d1: Any?, d2: Any?): Any? {
+private fun xaAirWproofRelEqP(d1: Any?, d2: Any?): Any? {
     if (d1 == null || d2 == null) {
         return null
     } else {
@@ -1236,7 +1236,7 @@ fun xaAirWproofRelEqP(d1: Any?, d2: Any?): Any? {
 }
 
 // Member test of relation `d` in `ds` (as the same equation).
-fun xaAirWproofRelMemP(d: Any?, ds: Any?): Any? {
+private fun xaAirWproofRelMemP(d: Any?, ds: Any?): Any? {
     when {
         ds == null -> {
             return null
@@ -1251,7 +1251,7 @@ fun xaAirWproofRelMemP(d: Any?, ds: Any?): Any? {
 }
 
 // Relations of `a` that `b` also holds.
-fun xaAirWproofRelsAnd(a: Any?, b: Any?, acc: Any?): Any? {
+private fun xaAirWproofRelsAnd(a: Any?, b: Any?, acc: Any?): Any? {
     when {
         a == null -> {
             return reverse(acc)
@@ -1266,7 +1266,7 @@ fun xaAirWproofRelsAnd(a: Any?, b: Any?, acc: Any?): Any? {
 }
 
 // `a` with each relation of `xs` it lacks appended, keeping at most 16 relations.
-fun xaAirWproofRelsUnion(a: Any?, xs: Any?): Any? {
+private fun xaAirWproofRelsUnion(a: Any?, xs: Any?): Any? {
     when {
         (xs == null || xaListLen(a) >= 16L) -> {
             return a
@@ -1282,7 +1282,7 @@ fun xaAirWproofRelsUnion(a: Any?, xs: Any?): Any? {
 
 // Named fact of canonical form `cn`: `("len-lin" K (C peer) ...)`, peers named through parameter list `ps`, or
 // `("shape" S)` for a `shape` fact.
-fun xaAirWproofNamedFact(cn: Any?, ps: Any?): Any? {
+private fun xaAirWproofNamedFact(cn: Any?, ps: Any?): Any? {
     if (xaAirWproofShapeP(cn) != null) {
         return listOf("shape", nth(1L, cn))
     } else {
@@ -1291,7 +1291,7 @@ fun xaAirWproofNamedFact(cn: Any?, ps: Any?): Any? {
 }
 
 // `(C name)` peer terms of canonical terms `ts`, named through parameter list `ps`.
-fun xaAirWproofNamedTerms(ts: Any?, ps: Any?, acc: Any?): Any? {
+private fun xaAirWproofNamedTerms(ts: Any?, ps: Any?, acc: Any?): Any? {
     if (ts == null) {
         return reverse(acc)
     } else {
@@ -1304,7 +1304,7 @@ fun xaAirWproofNamedTerms(ts: Any?, ps: Any?, acc: Any?): Any? {
 }
 
 // Refine/check substitution of the instructions `i..n-1` (`h.refine` and `h.check` results map to their source).
-fun xaAirWproofSubstInsts(insts: Any?, i: Any?, n: Any?, acc: Any?): Any? {
+private fun xaAirWproofSubstInsts(insts: Any?, i: Any?, n: Any?, acc: Any?): Any? {
     if (i >= n) {
         return acc
     } else {
@@ -1335,7 +1335,7 @@ fun xaAirWproofSubstInsts(insts: Any?, i: Any?, n: Any?, acc: Any?): Any? {
 }
 
 // Length-read map of the instructions `i..n-1`: result name -> `(root . kind)` by H2L's own read classification.
-fun xaAirWproofLenofInsts(insts: Any?, i: Any?, n: Any?, subst: Any?, valtbl: Any?, blocks: Any?, acc: Any?): Any? {
+private fun xaAirWproofLenofInsts(insts: Any?, i: Any?, n: Any?, subst: Any?, valtbl: Any?, blocks: Any?, acc: Any?): Any? {
     if (i >= n) {
         return acc
     } else {
@@ -1398,7 +1398,7 @@ fun xaAirWproofHEval(fi: Any?, op: Any?): Any? {
 }
 
 // True for a runtime routine that writes no heap memory a witness depends on (the ACR poll `rt_acr_poll` only yields).
-fun xaAirWproofSafeRtP(cn: Any?): Any? {
+private fun xaAirWproofSafeRtP(cn: Any?): Any? {
     return (cn == "rt_b_len" ||
         xaAirH2lVsTlenRtP(cn) != null ||
         cn == "rt_b_add" ||
@@ -1434,7 +1434,7 @@ fun xaAirWproofMakeRtP(cn: Any?): Any? {
 
 // True when AIR-H or AIR-L instruction `ins` cannot invalidate a length relation: no direct, closure or unknown
 // runtime call, no FBIP reuse, and no heap `write` in its op-table effect mask.
-fun xaAirWproofSafeInstP(ins: Any?): Any? {
+private fun xaAirWproofSafeInstP(ins: Any?): Any? {
     val op = xaAirInstOp(ins).toString()
     val args = xaAirInstArgs(ins)
     val info = xaAirOpInfo(op)
@@ -1460,7 +1460,7 @@ fun xaAirWproofSafeInstP(ins: Any?): Any? {
 }
 
 // True when instructions `i..n-1` are all kill-free.
-fun xaAirWproofSafeInstsP(insts: Any?, i: Any?, n: Any?): Any? {
+private fun xaAirWproofSafeInstsP(insts: Any?, i: Any?, n: Any?): Any? {
     when {
         i >= n -> {
             return true
@@ -1477,7 +1477,7 @@ fun xaAirWproofSafeInstsP(insts: Any?, i: Any?, n: Any?): Any? {
 // Relations that `br` condition `c-op` having value `truth` establishes on AIR-H: a true `h.num.eq A B` gives the
 // exact `eval(A) - eval(B) = 0` when both sides normalize (exact promoting arithmetic only; `h.fx.*`, `h.eq` and
 // ordered comparisons give none).
-fun xaAirWproofHCondRels(fi: Any?, cOp: Any?, truth: Any?): Any? {
+private fun xaAirWproofHCondRels(fi: Any?, cOp: Any?, truth: Any?): Any? {
     val ins = if (truth != null && xaAirVOpTag(cOp) == "var") xaAirH2lVsDefInst(xaAirVOpArg1(cOp), fi[2], fi[1]) else null
     if (ins == null ||
         !(xaAirInstOp(ins).toString() == "h.num.eq") ||
@@ -1522,7 +1522,7 @@ fun xaAirWproofEdgeTruth(targs: Any?, bname: Any?): Any? {
 // Relations the edge from block `p` into block `x` establishes (its `br` condition), read by the AIR-L patterns when
 // `lvl` is set and by the AIR-H `h.num.eq` reader otherwise; none unless every witness origin of the condition (its
 // length reads and their operands) reaches the branch kill-free, so a length read before a kill is never current.
-fun xaAirWproofEdgeRels(fi: Any?, p: Any?, x: Any?, lvl: Any?): Any? {
+private fun xaAirWproofEdgeRels(fi: Any?, p: Any?, x: Any?, lvl: Any?): Any? {
     val blocks = fi[1]
     val term = xaAirBlkTerm(blocks[p.toInt()])
     val targs = if (term == null) null else xaAirTermArgs(term)
@@ -1551,7 +1551,7 @@ fun xaAirWproofEdgeRels(fi: Any?, p: Any?, x: Any?, lvl: Any?): Any? {
 // blocks already walked; 'none when a predecessor is not walked yet (a back edge), else the intersection over every
 // predecessor edge of `in(p)` plus the relation its branch establishes, both dropped when `p` holds a kill (the
 // compared lengths may change before the branch).
-fun xaAirWproofPredsRels(fi: Any?, ps: Any?, x: Any?, ins: Any?, lvl: Any?, acc: Any?, first: Any?): Any? {
+private fun xaAirWproofPredsRels(fi: Any?, ps: Any?, x: Any?, ins: Any?, lvl: Any?, acc: Any?, first: Any?): Any? {
     if (ps == null) {
         return acc
     } else {
@@ -1578,7 +1578,7 @@ fun xaAirWproofPredsRels(fi: Any?, ps: Any?, x: Any?, ins: Any?, lvl: Any?, acc:
 
 // Forward dataflow over the reverse postorder `rpo`: entry relations of every reached block (`in`, block -> list);
 // the entry block and a block entered by an unwalked back edge start with none.
-fun xaAirWproofRelsWalk(fi: Any?, rpo: Any?, lvl: Any?, ins: Any?): Any? {
+private fun xaAirWproofRelsWalk(fi: Any?, rpo: Any?, lvl: Any?, ins: Any?): Any? {
     if (rpo == null) {
         return ins
     } else {
@@ -1591,7 +1591,7 @@ fun xaAirWproofRelsWalk(fi: Any?, rpo: Any?, lvl: Any?, ins: Any?): Any? {
 
 // W1 relation of the value `r` an AIR-H constructor defines: `len(r) = eval(N)` for `*-vec-make N fill`, `len(r) = k`
 // for a `k`-element `h.vec.new`; nil otherwise.
-fun xaAirWproofHCtorRel(fi: Any?, r: Any?): Any? {
+private fun xaAirWproofHCtorRel(fi: Any?, r: Any?): Any? {
     val ins = xaAirH2lVsDefInst(r, fi[2], fi[1])
     val op = if (ins == null) "" else xaAirInstOp(ins).toString()
     val args = if (ins == null) null else xaAirInstArgs(ins)
@@ -1618,7 +1618,7 @@ fun xaAirWproofHCtorRel(fi: Any?, r: Any?): Any? {
 
 // W1 relations of every argument root of `roots` whose constructor and length operands reach the site before
 // instruction `i` of block `b` kill-free.
-fun xaAirWproofCtorRels(fi: Any?, roots: Any?, lvl: Any?, b: Any?, i: Any?, acc: Any?): Any? {
+private fun xaAirWproofCtorRels(fi: Any?, roots: Any?, lvl: Any?, b: Any?, i: Any?, acc: Any?): Any? {
     if (roots == null) {
         return acc
     } else {
@@ -1648,7 +1648,7 @@ fun xaAirWproofCtorRels(fi: Any?, roots: Any?, lvl: Any?, b: Any?, i: Any?, acc:
 }
 
 // Argument roots of call operands `args` (position order): the substituted SSA name of a `var`, else nil.
-fun xaAirWproofArgRoots(args: Any?, subst: Any?, acc: Any?): Any? {
+private fun xaAirWproofArgRoots(args: Any?, subst: Any?, acc: Any?): Any? {
     if (args == null) {
         return reverse(acc)
     } else {
@@ -1676,7 +1676,7 @@ private fun xaAirWproofSiteFactsOpt(fi: Any?, b: Any?, i: Any?, args: Any?, ins:
 // W1/W2 facts at the call in block `b` whose instructions before position `i` (all of them for a terminator, `i` =
 // -1) must be kill-free, with argument operands `args`, given the entry relations `ins` of the walk: the solved
 // `len-lin` facts and, per argument, the raw `shape` atoms its constructor and dominating guards establish.
-fun xaAirWproofSiteFacts(fi: Any?, b: Any?, i: Any?, args: Any?, ins: Any?, lvl: Any?): Any? {
+private fun xaAirWproofSiteFacts(fi: Any?, b: Any?, i: Any?, args: Any?, ins: Any?, lvl: Any?): Any? {
     return xaAirWproofSiteFactsOpt(fi, b, i, args, ins, lvl, true)
 }
 
@@ -1836,7 +1836,7 @@ private fun xaAirWproofSitesFactsFl(fi: Any?, ss: Any?, ins: Any?, nm: Any?, has
 
 // Candidate entry facts per callee: the intersection of the facts of every site that witnesses at least one, over
 // the site lists `sl` (`(caller . sites)`), into `em` (callee -> facts).
-fun xaAirWproofEntryFacts(sl: Any?, em: Any?): Any? {
+private fun xaAirWproofEntryFacts(sl: Any?, em: Any?): Any? {
     if (sl == null) {
         return em
     } else {
@@ -1845,7 +1845,7 @@ fun xaAirWproofEntryFacts(sl: Any?, em: Any?): Any? {
 }
 
 // Fold the sites `ss` of one caller into the candidate entry-fact map `em`.
-fun xaAirWproofEntrySites(ss: Any?, em: Any?): Any? {
+private fun xaAirWproofEntrySites(ss: Any?, em: Any?): Any? {
     if (ss == null) {
         return em
     } else {
@@ -1874,7 +1874,7 @@ fun xaAirWproofEntrySites(ss: Any?, em: Any?): Any? {
 
 // True when argument `j` of every edge into block 0 (the loop back edges of a self-tail-recursive body) is the
 // block-0 parameter `pn` itself, so an entry fact on it holds on every iteration.
-fun xaAirWproofBackIdP(blocks: Any?, b: Any?, nb: Any?, bname: Any?, j: Any?, pn: Any?): Any? {
+private fun xaAirWproofBackIdP(blocks: Any?, b: Any?, nb: Any?, bname: Any?, j: Any?, pn: Any?): Any? {
     if (b >= nb) {
         return true
     } else {
@@ -1889,7 +1889,7 @@ fun xaAirWproofBackIdP(blocks: Any?, b: Any?, nb: Any?, bname: Any?, j: Any?, pn
 }
 
 // Argument lists of the `blk-ref` operands of `ops` (switch arms included) that target the block named `bname`.
-fun xaAirWproofEdgesTo(ops: Any?, bname: Any?, acc: Any?): Any? {
+private fun xaAirWproofEdgesTo(ops: Any?, bname: Any?, acc: Any?): Any? {
     if (ops == null) {
         return acc
     } else {
@@ -1909,7 +1909,7 @@ fun xaAirWproofEdgesTo(ops: Any?, bname: Any?, acc: Any?): Any? {
 }
 
 // True when argument `j` of every argument list of `eds` is the variable `pn`.
-fun xaAirWproofArgsIdP(eds: Any?, j: Any?, pn: Any?): Any? {
+private fun xaAirWproofArgsIdP(eds: Any?, j: Any?, pn: Any?): Any? {
     when {
         eds == null -> {
             return true
@@ -1927,7 +1927,7 @@ fun xaAirWproofArgsIdP(eds: Any?, j: Any?, pn: Any?): Any? {
 
 // True when fact `(I . (K . terms))` (or a `shape` fact on `I`) fits callee `fn`: every named position is a `val`
 // entry parameter that each back edge into block 0 passes unchanged.
-fun xaAirWproofFactFitsP(f: Any?, fn: Any?): Any? {
+private fun xaAirWproofFactFitsP(f: Any?, fn: Any?): Any? {
     return xaAirWproofIdxsFitP(
         if (xaAirWproofShapeP(f.second) != null) listOf(f.first) else Pair(f.first, xaAirWproofTermIdxs(f.second.second, null)),
         fn
@@ -1944,7 +1944,7 @@ fun xaAirWproofTermIdxs(ts: Any?, acc: Any?): Any? {
 }
 
 // True when every index of `js` names a `val` block-0 parameter of `fn` that block 0's back edges keep.
-fun xaAirWproofIdxsFitP(js: Any?, fn: Any?): Any? {
+private fun xaAirWproofIdxsFitP(js: Any?, fn: Any?): Any? {
     if (js == null) {
         return true
     } else {
@@ -1963,7 +1963,7 @@ fun xaAirWproofIdxsFitP(js: Any?, fn: Any?): Any? {
 }
 
 // Facts of `fs` that fit callee `fn`.
-fun xaAirWproofFitFacts(fs: Any?, fn: Any?, acc: Any?): Any? {
+private fun xaAirWproofFitFacts(fs: Any?, fn: Any?, acc: Any?): Any? {
     when {
         fs == null -> {
             return reverse(acc)
@@ -1979,7 +1979,7 @@ fun xaAirWproofFitFacts(fs: Any?, fn: Any?, acc: Any?): Any? {
 
 // Twin of AIR-H function `fn` with entry facts `efs`: `__air_u_<name>`, the same body, parameters and reps, no external
 // entry attributes, the `ipa-owner` of `<name>` (backtraces) and `(wproof-body twin (entry (I . canon) ...))`.
-fun xaAirWproofMkTwin(fn: Any?, efs: Any?): Any? {
+private fun xaAirWproofMkTwin(fn: Any?, efs: Any?): Any? {
     val attrs = xaAirIpaTwinAttrs(xaAirFnAttrs(fn))
     return xaAirMkFn(
         xaAirWproofTwinName(xaAirFnName(fn)),
@@ -2006,12 +2006,12 @@ fun xaAirWproofTwinFacts(fn: Any?): Any? {
 }
 
 // Total instruction count of a lowered function (the twin trial metric).
-fun xaAirWproofNinsts(fn: Any?): Any? {
+private fun xaAirWproofNinsts(fn: Any?): Any? {
     return xaAirWproofNinstsLoop(xaAirFnBlocks(fn), 0L, 0L)
 }
 
 // Instruction count of blocks `b..`.
-fun xaAirWproofNinstsLoop(blocks: Any?, b: Any?, acc: Any?): Any? {
+private fun xaAirWproofNinstsLoop(blocks: Any?, b: Any?, acc: Any?): Any? {
     if (b >= blocks.size) {
         return acc
     } else {
@@ -2022,7 +2022,7 @@ fun xaAirWproofNinstsLoop(blocks: Any?, b: Any?, acc: Any?): Any? {
 // Table entry `(vec role fp facts sites owner)`: `role` 'twin, 'base or 'seen, `fp` the pinned AIR-H text (nil when
 // nothing relies on the body), `facts` a twin's entry facts, `sites` (`"b:i"` -> `(target wits)`), `owner` the twin
 // of a base or the base of a twin.
-fun xaAirWproofEntry(role: Any?, fn: Any?, facts: Any?, sites: Any?, owner: Any?): Any? {
+private fun xaAirWproofEntry(role: Any?, fn: Any?, facts: Any?, sites: Any?, owner: Any?): Any? {
     return listOf(
         role,
         if (role == "twin" || pairp(sites) || stringp(owner)) xaAirPrintFn(fn) else null,
@@ -2034,7 +2034,7 @@ fun xaAirWproofEntry(role: Any?, fn: Any?, facts: Any?, sites: Any?, owner: Any?
 
 // True when the guard-free twin of callee `fn` (entry facts `efs`) lowers to fewer AIR-L instructions than `fn` (after
 // the AIR-L cleanup core when a `shape` fact folds guard branches, whose dead blocks only that cleanup removes).
-fun xaAirWproofTrialP(fn: Any?, efs: Any?, dk: Any?): Any? {
+private fun xaAirWproofTrialP(fn: Any?, efs: Any?, dk: Any?): Any? {
     val tw = xaAirWproofMkTwin(fn, efs)
     val tbl = xaSbPut(
         xaAirFnName(tw),
@@ -2055,13 +2055,13 @@ fun xaAirWproofTrialP(fn: Any?, efs: Any?, dk: Any?): Any? {
 // True for a twin candidate: an `-O2` (`loop-opt`) function with a loop header or a direct user call (a recursion),
 // the kernels whose repeated checks a certified entry fact can remove (straight-line leaves and `-O1` code keep a
 // single checked body).
-fun xaAirWproofLoopKernelP(fn: Any?): Any? {
+private fun xaAirWproofLoopKernelP(fn: Any?): Any? {
     return ((xaAirOptLicmTagP(xaAirFnAttrs(fn), "loop-opt")) != null &&
         (xaAirWproofHasLoopP(xaAirFnBlocks(fn), 0L)) != null)
 }
 
 // True when a block of `blocks` from index `b` carries the `loop-header` attribute or a direct `call`.
-fun xaAirWproofHasLoopP(blocks: Any?, b: Any?): Any? {
+private fun xaAirWproofHasLoopP(blocks: Any?, b: Any?): Any? {
     when {
         b >= blocks.size -> {
             return null
@@ -2079,7 +2079,7 @@ fun xaAirWproofHasLoopP(blocks: Any?, b: Any?): Any? {
 }
 
 // True when an instruction of `insts` from index `i` is a direct `call`.
-fun xaAirWproofHasCallP(insts: Any?, i: Any?): Any? {
+private fun xaAirWproofHasCallP(insts: Any?, i: Any?): Any? {
     when {
         i >= insts.size -> {
             return null
@@ -2095,7 +2095,7 @@ fun xaAirWproofHasCallP(insts: Any?, i: Any?): Any? {
 
 // Twins worth building: callee -> entry facts, for each loop-kernel candidate of `ks` whose fitting facts are
 // non-empty, whose twin name is free, and whose trial removes code.
-fun xaAirWproofPickTwins(ks: Any?, em: Any?, fm: Any?, dk: Any?, acc: Any?): Any? {
+private fun xaAirWproofPickTwins(ks: Any?, em: Any?, fm: Any?, dk: Any?, acc: Any?): Any? {
     if (ks == null) {
         return acc
     } else {
@@ -2123,7 +2123,7 @@ fun xaAirWproofPickTwins(ks: Any?, em: Any?, fm: Any?, dk: Any?, acc: Any?): Any
 // W3 facts a twin body with entry facts `gefs` forwards at a site: for each entry fact of a caller parameter passed
 // unchanged at callee position `I`, the same relation with every caller peer mapped to the callee position that
 // receives it (`pos`), and a `shape` fact as it is; a fact whose peer reaches no position is not forwarded.
-fun xaAirWproofW3Facts(gefs: Any?, cps: Any?, roots: Any?, pos: Any?, acc: Any?): Any? {
+private fun xaAirWproofW3Facts(gefs: Any?, cps: Any?, roots: Any?, pos: Any?, acc: Any?): Any? {
     if (gefs == null) {
         return acc
     } else {
@@ -2157,7 +2157,7 @@ fun xaAirWproofW3Facts(gefs: Any?, cps: Any?, roots: Any?, pos: Any?, acc: Any?)
 }
 
 // Peer renaming (caller parameter index -> callee position) of canonical terms `ts`, nil when a peer is not passed.
-fun xaAirWproofPeerRen(ts: Any?, cps: Any?, pos: Any?, acc: Any?): Any? {
+private fun xaAirWproofPeerRen(ts: Any?, cps: Any?, pos: Any?, acc: Any?): Any? {
     if (ts == null) {
         return acc
     } else {
@@ -2172,7 +2172,7 @@ fun xaAirWproofPeerRen(ts: Any?, cps: Any?, pos: Any?, acc: Any?): Any? {
 }
 
 // True when no term of `ts` names position `i`.
-fun xaAirWproofTermIdxFreeP(ts: Any?, i: Any?): Any? {
+private fun xaAirWproofTermIdxFreeP(ts: Any?, i: Any?): Any? {
     when {
         ts == null -> {
             return true
@@ -2225,7 +2225,7 @@ private fun xaAirWproofSitesHitTwP(ss: Any?, tw: Any?): Any? {
 // (`tw`: callee -> entry facts) and whose witnessed facts (W1/W2, plus the W3 facts of a twin body with entry facts
 // `gefs` and parameters `cps`, only when the entry reaches the site kill-free in the twin's record `fi`) contain every entry fact of that
 // twin, a `shape` entry fact by containment of its atoms.
-fun xaAirWproofRetarget(ss: Any?, tw: Any?, gefs: Any?, cps: Any?, subst: Any?, fi: Any?, acc: Any?): Any? {
+private fun xaAirWproofRetarget(ss: Any?, tw: Any?, gefs: Any?, cps: Any?, subst: Any?, fi: Any?, acc: Any?): Any? {
     return xaAirWproofRetargetFnOpt(ss, tw, gefs, cps, subst, fi, null, acc)
 }
 
@@ -2275,7 +2275,7 @@ private fun xaAirWproofRetargetFnOpt(ss: Any?, tw: Any?, gefs: Any?, cps: Any?, 
 }
 
 // Witness entries `(I KIND FACT)` of entry facts `efs` (`w12` when a constructor or guard proved it, else `w3`).
-fun xaAirWproofWits(efs: Any?, w12: Any?, acc: Any?): Any? {
+private fun xaAirWproofWits(efs: Any?, w12: Any?, acc: Any?): Any? {
     if (efs == null) {
         return reverse(acc)
     } else {
@@ -2293,7 +2293,7 @@ fun xaAirWproofWits(efs: Any?, w12: Any?, acc: Any?): Any? {
 
 // Retarget maps of every body: base `f` -> map, and twin `__air_u_f` -> map for the twins in `tw`, skipping callers with
 // no call targeting `tw`.
-fun xaAirWproofAllSites(sl: Any?, fm: Any?, tw: Any?, acc: Any?): Any? {
+private fun xaAirWproofAllSites(sl: Any?, fm: Any?, tw: Any?, acc: Any?): Any? {
     if (sl == null) {
         return acc
     } else {
@@ -2366,7 +2366,7 @@ fun xaAirWproofParamAlias(blocks: Any?, b: Any?, nb: Any?, eds: Any?, subst: Any
 }
 
 // Alias the parameters `ps` (position `j` on) whose incoming arguments over edges `es` resolve to one root.
-fun xaAirWproofAliasPs(ps: Any?, j: Any?, es: Any?, subst: Any?): Any? {
+private fun xaAirWproofAliasPs(ps: Any?, j: Any?, es: Any?, subst: Any?): Any? {
     if (ps == null) {
         return subst
     } else {
@@ -2377,7 +2377,7 @@ fun xaAirWproofAliasPs(ps: Any?, j: Any?, es: Any?, subst: Any?): Any? {
 }
 
 // The one root argument `j` of every edge of `es` resolves to (ignoring edges that pass `pn` itself), else nil.
-fun xaAirWproofAliasRoot(es: Any?, j: Any?, pn: Any?, subst: Any?, acc: Any?): Any? {
+private fun xaAirWproofAliasRoot(es: Any?, j: Any?, pn: Any?, subst: Any?, acc: Any?): Any? {
     if (es == null) {
         return acc
     } else {
@@ -2402,7 +2402,7 @@ fun xaAirWproofAliasRoot(es: Any?, j: Any?, pn: Any?, subst: Any?, acc: Any?): A
 }
 
 // Twins (callee names) that retargeted sites of the bodies `ks` (`sm`: body -> retarget map) enter, added to `acc`.
-fun xaAirWproofTargets(ks: Any?, sm: Any?, acc: Any?): Any? {
+private fun xaAirWproofTargets(ks: Any?, sm: Any?, acc: Any?): Any? {
     if (ks == null) {
         return acc
     } else {
@@ -2416,7 +2416,7 @@ fun xaAirWproofTargets(ks: Any?, sm: Any?, acc: Any?): Any? {
 }
 
 // Twin targets of the retarget map `m` (keys `ks`), added to `acc`.
-fun xaAirWproofMapTargets(ks: Any?, m: Any?, acc: Any?): Any? {
+private fun xaAirWproofMapTargets(ks: Any?, m: Any?, acc: Any?): Any? {
     if (ks == null) {
         return acc
     } else {
@@ -2425,7 +2425,7 @@ fun xaAirWproofMapTargets(ks: Any?, m: Any?, acc: Any?): Any? {
 }
 
 // Least set of live twins: those a checked body enters, then those a live twin's body enters, until stable.
-fun xaAirWproofLive(baseKs: Any?, sm: Any?, live: Any?): Any? {
+private fun xaAirWproofLive(baseKs: Any?, sm: Any?, live: Any?): Any? {
     val nl = xaAirWproofTargets(
         xaObjWasmBs(mapKeys(live), null),
         sm,
@@ -2439,7 +2439,7 @@ fun xaAirWproofLive(baseKs: Any?, sm: Any?, live: Any?): Any? {
 }
 
 // Output function list (the live twins after every original function) and certificate table over `fns`.
-fun xaAirWproofAssemble(fns: Any?, tw: Any?, sm: Any?, live: Any?, accf: Any?, tbl: Any?): Any? {
+private fun xaAirWproofAssemble(fns: Any?, tw: Any?, sm: Any?, live: Any?, accf: Any?, tbl: Any?): Any? {
     if (fns == null) {
         return Pair(xaAppendFast(reverse(accf), xaAirWproofTwinsOf(reverse(accf), tw, live, null)), tbl)
     } else {
@@ -2483,7 +2483,7 @@ fun xaAirWproofAssemble(fns: Any?, tw: Any?, sm: Any?, live: Any?, accf: Any?, t
 
 // Candidate entry facts (callee -> `('set . facts)`) of callees without a twin, from the sites of the caller bodies
 // in `sl` that have a twin in `tw` (facts witnessed there by W1/W2 or forwarded by W3).
-fun xaAirWproofW3Cands(sl: Any?, fm: Any?, tw: Any?, em: Any?, nm: Any?): Any? {
+private fun xaAirWproofW3Cands(sl: Any?, fm: Any?, tw: Any?, em: Any?, nm: Any?): Any? {
     if (sl == null) {
         return em
     } else {
@@ -2517,7 +2517,7 @@ fun xaAirWproofW3Cands(sl: Any?, fm: Any?, tw: Any?, em: Any?, nm: Any?): Any? {
 // Fold the sites `ss` of one twin body (entry facts `gefs`, parameters `cps`, analysis record `fi`) into the W3
 // candidate map `em`; W3 counts only at a site the entry reaches kill-free, and `shape` facts are matched against the
 // callee's needs (`nm`).
-fun xaAirWproofW3CandSites(ss: Any?, tw: Any?, gefs: Any?, cps: Any?, fi: Any?, em: Any?, nm: Any?): Any? {
+private fun xaAirWproofW3CandSites(ss: Any?, tw: Any?, gefs: Any?, cps: Any?, fi: Any?, em: Any?, nm: Any?): Any? {
     if (ss == null) {
         return em
     } else {
@@ -2554,7 +2554,7 @@ fun xaAirWproofW3CandSites(ss: Any?, tw: Any?, gefs: Any?, cps: Any?, fi: Any?, 
 
 // Live twins of the bases among `fns`, in module order (appended after every original function, so lifted-lambda
 // numbering and `-g` names of the original functions do not move).
-fun xaAirWproofTwinsOf(fns: Any?, tw: Any?, live: Any?, acc: Any?): Any? {
+private fun xaAirWproofTwinsOf(fns: Any?, tw: Any?, live: Any?, acc: Any?): Any? {
     when {
         fns == null -> {
             return reverse(acc)
@@ -2575,7 +2575,7 @@ fun xaAirWproofTwinsOf(fns: Any?, tw: Any?, live: Any?, acc: Any?): Any? {
 
 // Site lists `(caller . sites-with-facts)` of every function of `fns` (module function names `names`, callee `shape`
 // needs `nm`).
-fun xaAirWproofSiteLists(fns: Any?, names: Any?, nm: Any?, acc: Any?): Any? {
+private fun xaAirWproofSiteLists(fns: Any?, names: Any?, nm: Any?, acc: Any?): Any? {
     if (fns == null) {
         return reverse(acc)
     } else {
@@ -2589,7 +2589,7 @@ fun xaAirWproofSiteLists(fns: Any?, names: Any?, nm: Any?, acc: Any?): Any? {
 }
 
 // Mark an optimized AIR-H function final (`h-final`), so the per-function pipeline lowers exactly the certified text.
-fun xaAirWproofMarkFinal(fn: Any?): Any? {
+private fun xaAirWproofMarkFinal(fn: Any?): Any? {
     if ((xaAirVHasAttrP(xaAirFnAttrs(fn), "h-final")) != null) {
         return fn
     } else {
@@ -2704,7 +2704,7 @@ fun xaAirWproofCertifyFnsOpt(fns: Any?, dataKinds: Any?): Any? {
 }
 
 // True for a W13-C claim fact the gate strips from parameters (`len-lin`, `shape`, the internal `cert` wrapper).
-fun xaAirWproofClaimP(f: Any?): Any? {
+private fun xaAirWproofClaimP(f: Any?): Any? {
     return (pairp(f) &&
         run {
             val h = f.first.toString()
@@ -2713,7 +2713,7 @@ fun xaAirWproofClaimP(f: Any?): Any? {
 }
 
 // True when some parameter of `ps` carries a claim fact.
-fun xaAirWproofParamsClaimP(ps: Any?): Any? {
+private fun xaAirWproofParamsClaimP(ps: Any?): Any? {
     when {
         ps == null -> {
             return null
@@ -2743,7 +2743,7 @@ fun xaAirWproofFactsClaimP(fs: Any?): Any? {
 }
 
 // Fact list `fs` without claim facts.
-fun xaAirWproofStripFacts(fs: Any?, acc: Any?): Any? {
+private fun xaAirWproofStripFacts(fs: Any?, acc: Any?): Any? {
     when {
         fs == null -> {
             return reverse(acc)
@@ -2759,7 +2759,7 @@ fun xaAirWproofStripFacts(fs: Any?, acc: Any?): Any? {
 
 // Parameters `ps` (index `i` on) without claim facts, each `(I . canon)` of `efs` at its index added as a
 // `("cert" FACT)` wrapper named through the parameter list `all`.
-fun xaAirWproofReparam(ps: Any?, i: Any?, efs: Any?, all: Any?, acc: Any?): Any? {
+private fun xaAirWproofReparam(ps: Any?, i: Any?, efs: Any?, all: Any?, acc: Any?): Any? {
     if (ps == null) {
         return reverse(acc)
     } else {
@@ -2777,7 +2777,7 @@ fun xaAirWproofReparam(ps: Any?, i: Any?, efs: Any?, all: Any?, acc: Any?): Any?
 }
 
 // Fact list `fs` plus the `cert` wrapper of every entry fact of `efs` on parameter index `i`.
-fun xaAirWproofCertFacts(efs: Any?, i: Any?, all: Any?, fs: Any?): Any? {
+private fun xaAirWproofCertFacts(efs: Any?, i: Any?, all: Any?, fs: Any?): Any? {
     when {
         efs == null -> {
             return fs
@@ -2797,7 +2797,7 @@ fun xaAirWproofCertFacts(efs: Any?, i: Any?, all: Any?, fs: Any?): Any? {
 }
 
 // Attribute list `attrs` without the internal `h-final` marker.
-fun xaAirWproofDropFinal(attrs: Any?, acc: Any?): Any? {
+private fun xaAirWproofDropFinal(attrs: Any?, acc: Any?): Any? {
     when {
         attrs == null -> {
             return reverse(acc)
@@ -2813,7 +2813,7 @@ fun xaAirWproofDropFinal(attrs: Any?, acc: Any?): Any? {
 
 // `fn` with parameter claims removed (and `efs` seeded as `cert` facts on the function and block-0 parameters) and
 // without `h-final`; `fn` itself when nothing changes.
-fun xaAirWproofReshape(fn: Any?, efs: Any?): Any? {
+private fun xaAirWproofReshape(fn: Any?, efs: Any?): Any? {
     val attrs = xaAirFnAttrs(fn)
     val hf = xaAirVHasAttrP(attrs, "h-final")
     val blocks = xaAirFnBlocks(fn)
@@ -2877,7 +2877,7 @@ fun xaAirWproofStripRaw(blks: Any?): Any? {
 }
 
 // True when a raw block of `blks` has a parameter or an instruction with a claim fact.
-fun xaAirWproofRawClaimP(blks: Any?): Any? {
+private fun xaAirWproofRawClaimP(blks: Any?): Any? {
     when {
         blks == null -> {
             return null
@@ -2893,7 +2893,7 @@ fun xaAirWproofRawClaimP(blks: Any?): Any? {
 }
 
 // True when an instruction of the list `xs` carries a claim fact.
-fun xaAirWproofInstsClaimP(xs: Any?): Any? {
+private fun xaAirWproofInstsClaimP(xs: Any?): Any? {
     when {
         !pairp(xs) -> {
             return null
@@ -2908,7 +2908,7 @@ fun xaAirWproofInstsClaimP(xs: Any?): Any? {
 }
 
 // Instruction list `xs` with claim facts removed from every instruction.
-fun xaAirWproofStripInsts(xs: Any?, acc: Any?): Any? {
+private fun xaAirWproofStripInsts(xs: Any?, acc: Any?): Any? {
     if (!pairp(xs)) {
         return reverse(acc)
     } else {
@@ -2934,7 +2934,7 @@ fun xaAirWproofStripInsts(xs: Any?, acc: Any?): Any? {
 }
 
 // Strip loop of xa-air-wproof-strip-raw.
-fun xaAirWproofStripRawLoop(blks: Any?, acc: Any?): Any? {
+private fun xaAirWproofStripRawLoop(blks: Any?, acc: Any?): Any? {
     if (blks == null) {
         return reverse(acc)
     } else {
@@ -2953,12 +2953,12 @@ fun xaAirWproofStripRawLoop(blks: Any?, acc: Any?): Any? {
 }
 
 // Copy of vector `v` with slot `i` replaced by `x`.
-fun xaAirWproofVecWith(v: Any?, i: Any?, x: Any?): Any? {
+private fun xaAirWproofVecWith(v: Any?, i: Any?, x: Any?): Any? {
     return xaAirListToVec(xaAirWproofVecWithLoop(v, v.size - 1L, i, x, null))
 }
 
 // Slots `0..k` of `v` as a list, slot `i` replaced by `x`.
-fun xaAirWproofVecWithLoop(v: Any?, k: Any?, i: Any?, x: Any?, acc: Any?): Any? {
+private fun xaAirWproofVecWithLoop(v: Any?, k: Any?, i: Any?, x: Any?, acc: Any?): Any? {
     if (k < 0L) {
         return acc
     } else {
@@ -2967,13 +2967,13 @@ fun xaAirWproofVecWithLoop(v: Any?, k: Any?, i: Any?, x: Any?, acc: Any?): Any? 
 }
 
 // True when a call or tailcall of `fn` names a twin of `tbl` or, with `bases`, a function the table gave a twin.
-fun xaAirWproofRefsCertP(fn: Any?, tbl: Any?, bases: Any?): Any? {
+private fun xaAirWproofRefsCertP(fn: Any?, tbl: Any?, bases: Any?): Any? {
     val blocks = xaAirFnBlocks(fn)
     return xaAirWproofRefsBlks(blocks, 0L, blocks.size, tbl, bases)
 }
 
 // Scan of blocks `b..nb-1` for `xa-air-wproof-refs-cert-p`.
-fun xaAirWproofRefsBlks(blocks: Any?, b: Any?, nb: Any?, tbl: Any?, bases: Any?): Any? {
+private fun xaAirWproofRefsBlks(blocks: Any?, b: Any?, nb: Any?, tbl: Any?, bases: Any?): Any? {
     if (b >= nb) {
         return null
     } else {
@@ -2988,7 +2988,7 @@ fun xaAirWproofRefsBlks(blocks: Any?, b: Any?, nb: Any?, tbl: Any?, bases: Any?)
 }
 
 // Scan of instructions `i..n-1` for `xa-air-wproof-refs-cert-p`.
-fun xaAirWproofRefsInsts(insts: Any?, i: Any?, n: Any?, tbl: Any?, bases: Any?): Any? {
+private fun xaAirWproofRefsInsts(insts: Any?, i: Any?, n: Any?, tbl: Any?, bases: Any?): Any? {
     if (i >= n) {
         return null
     } else {
@@ -3011,7 +3011,7 @@ fun xaAirWproofRefsInsts(insts: Any?, i: Any?, n: Any?, tbl: Any?, bases: Any?):
 
 // True when callee name `cn` is a twin of the table `tbl` or, with `bases`, a base the table gave a twin. A user
 // function whose name merely looks like a worker (`__air_u_x`) is an ordinary table entry and neither.
-fun xaAirWproofCertCalleeP(cn: Any?, tbl: Any?, bases: Any?): Any? {
+private fun xaAirWproofCertCalleeP(cn: Any?, tbl: Any?, bases: Any?): Any? {
     if (!stringp(cn) ||
         (bases == null &&
             !(cn.size >= 8L && charCodeAt(cn, 0L) == 95L && (stringEqAt(cn, 0L, "__air_u_")) != null))) {
@@ -3077,7 +3077,7 @@ fun xaAirWproofRetargetFn(fn: Any?, sm: Any?): Any? {
 }
 
 // Retargeted copies of blocks `b..nb-1`.
-fun xaAirWproofRtBlks(blocks: Any?, b: Any?, nb: Any?, fname: Any?, sm: Any?, acc: Any?): Any? {
+private fun xaAirWproofRtBlks(blocks: Any?, b: Any?, nb: Any?, fname: Any?, sm: Any?, acc: Any?): Any? {
     if (b >= nb) {
         return reverse(acc)
     } else {
@@ -3119,7 +3119,7 @@ fun xaAirWproofRtBlks(blocks: Any?, b: Any?, nb: Any?, fname: Any?, sm: Any?, ac
 }
 
 // Retargeted copies of instructions `i..n-1` of block `b`.
-fun xaAirWproofRtInsts(insts: Any?, i: Any?, n: Any?, b: Any?, fname: Any?, sm: Any?, acc: Any?): Any? {
+private fun xaAirWproofRtInsts(insts: Any?, i: Any?, n: Any?, b: Any?, fname: Any?, sm: Any?, acc: Any?): Any? {
     if (i >= n) {
         return reverse(acc)
     } else {
@@ -3152,12 +3152,12 @@ fun xaAirWproofRtInsts(insts: Any?, i: Any?, n: Any?, b: Any?, fname: Any?, sm: 
 }
 
 // Call operands `args` with the callee replaced by the twin of site entry `se`.
-fun xaAirWproofRtArgs(args: Any?, se: Any?): Any? {
+private fun xaAirWproofRtArgs(args: Any?, se: Any?): Any? {
     return Pair(listOf(xaAirVOpTag(args.first), se.first), args.second)
 }
 
 // The `("wproof" (ID ("ops" V ...) ("wit" (I KIND FACT) ...)))` attribute of a retargeted site.
-fun xaAirWproofClause(fname: Any?, key: Any?, args: Any?, se: Any?): Any? {
+private fun xaAirWproofClause(fname: Any?, key: Any?, args: Any?, se: Any?): Any? {
     return listOf(
         "wproof",
         listOf(
@@ -3169,7 +3169,7 @@ fun xaAirWproofClause(fname: Any?, key: Any?, args: Any?, se: Any?): Any? {
 }
 
 // SSA names of the `var` operands of `args` (nil for any other operand).
-fun xaAirWproofOpNames(args: Any?, acc: Any?): Any? {
+private fun xaAirWproofOpNames(args: Any?, acc: Any?): Any? {
     if (args == null) {
         return reverse(acc)
     } else {
@@ -3181,7 +3181,7 @@ fun xaAirWproofOpNames(args: Any?, acc: Any?): Any? {
 }
 
 // `(C name)` peer terms of a named `len-lin` fact as a Pillar C term list over parameter names, starting from `ts`.
-fun xaAirWproofSeedTerms(xs: Any?, ts: Any?): Any? {
+private fun xaAirWproofSeedTerms(xs: Any?, ts: Any?): Any? {
     when {
         ts == "bad" -> {
             return "bad"
@@ -3266,7 +3266,7 @@ fun xaAirWproofLinAddOff(op: Any?, ins: Any?, subst: Any?, valtbl: Any?, blocks:
 }
 
 // Record `d < len(p)` for each `len(p) >= len(s) + c` (`c >= k`) of every `s` of `bs`.
-fun xaAirWproofOffUb(d: Any?, k: Any?, bs: Any?, ml: Any?): Any? {
+private fun xaAirWproofOffUb(d: Any?, k: Any?, bs: Any?, ml: Any?): Any? {
     if (bs == null) {
         return ml
     } else {
@@ -3280,7 +3280,7 @@ fun xaAirWproofOffUb(d: Any?, k: Any?, bs: Any?, ml: Any?): Any? {
 }
 
 // Record `d < len(p)` for each `(p . c)` of `ents` with `c >= k`.
-fun xaAirWproofOffUbOne(d: Any?, k: Any?, ents: Any?, ml: Any?): Any? {
+private fun xaAirWproofOffUbOne(d: Any?, k: Any?, ents: Any?, ml: Any?): Any? {
     when {
         ents == null -> {
             return ml
@@ -3295,13 +3295,13 @@ fun xaAirWproofOffUbOne(d: Any?, k: Any?, ents: Any?, ml: Any?): Any? {
 }
 
 // Vector-family header subtags (plain vector and the packed families), whose count word sits at +3.
-fun xaAirWproofVecSubtagP(k: Any?): Any? {
+private fun xaAirWproofVecSubtagP(k: Any?): Any? {
     return (numberp(k) && (k == 104L || k == 56L || k == 88L || k == 136L || k == 184L || k == 248L))
 }
 
 // Block-parameter definitions (name -> `(block . position)`) of blocks `b..nb-1` using in-place `!map`.
 // !unique: acc: !map, -> !map
-fun xaAirWproofLPdefs(blocks: Any?, b: Any?, nb: Any?, acc: Map<Any?, Any?>): Map<Any?, Any?> {
+private fun xaAirWproofLPdefs(blocks: Any?, b: Any?, nb: Any?, acc: Map<Any?, Any?>): Map<Any?, Any?> {
     if (b >= nb) {
         return acc
     } else {
@@ -3316,7 +3316,7 @@ fun xaAirWproofLPdefs(blocks: Any?, b: Any?, nb: Any?, acc: Map<Any?, Any?>): Ma
 
 // Definitions of the parameters `ps` (position `j` on) of block `b`.
 // !unique: acc: !map, -> !map
-fun xaAirWproofLPdefPs(ps: Any?, b: Any?, j: Any?, acc: Map<Any?, Any?>): Map<Any?, Any?> {
+private fun xaAirWproofLPdefPs(ps: Any?, b: Any?, j: Any?, acc: Map<Any?, Any?>): Map<Any?, Any?> {
     if (ps == null) {
         return acc
     } else {
@@ -3342,7 +3342,7 @@ fun xaAirWproofLEdges(blocks: Any?, b: Any?, nb: Any?, acc: Map<Any?, Any?>): Ma
 
 // Record the `blk-ref` operands of `ops` (switch arms included) as incoming edges from block `b`.
 // !unique: acc: !map, -> !map
-fun xaAirWproofLEdgeOps(ops: Any?, b: Any?, acc: Map<Any?, Any?>): Map<Any?, Any?> {
+private fun xaAirWproofLEdgeOps(ops: Any?, b: Any?, acc: Map<Any?, Any?>): Map<Any?, Any?> {
     if (ops == null) {
         return acc
     } else {
@@ -3363,7 +3363,7 @@ fun xaAirWproofLEdgeOps(ops: Any?, b: Any?, acc: Map<Any?, Any?>): Map<Any?, Any
 }
 
 // AIR-L analysis record: as xa-air-wproof-h-info, with slot 4 holding `(pdefs . edges)` instead of a length map.
-fun xaAirWproofLInfo(fn: Any?): Any? {
+private fun xaAirWproofLInfo(fn: Any?): Any? {
     val blocks = xaAirFnBlocks(fn)
     val nb = blocks.size
     val cr = xaAirOptBlksPri(blocks, xaAirFnBlkidx(fn))
@@ -3399,7 +3399,7 @@ fun xaAirWproofLInfo(fn: Any?): Any? {
 }
 
 // Copy of AIR-L analysis record `fi` whose context block (slot 8, where a value word is used) is `b`.
-fun xaAirWproofFiAt(fi: Any?, b: Any?): Any? {
+private fun xaAirWproofFiAt(fi: Any?, b: Any?): Any? {
     return listOf(
         fi[0],
         fi[1],
@@ -3417,7 +3417,7 @@ fun xaAirWproofFiAt(fi: Any?, b: Any?): Any? {
 }
 
 // Copy of AIR-L analysis record `fi` with the worker set (slot 9) `ws`.
-fun xaAirWproofFiWs(fi: Any?, ws: Any?): Any? {
+private fun xaAirWproofFiWs(fi: Any?, ws: Any?): Any? {
     return listOf(
         fi[0],
         fi[1],
@@ -3436,7 +3436,7 @@ fun xaAirWproofFiWs(fi: Any?, ws: Any?): Any? {
 
 // True when the value `v` is a fixnum on entry to block `b`: some block on its dominator chain is entered only
 // through the true edge of `l.eq (l.and W 7) 0` where `W` is `v`'s value word (or an `l.or` of it with another word).
-fun xaAirWproofLTag0P(fi: Any?, v: Any?, b: Any?, steps: Any?): Any? {
+private fun xaAirWproofLTag0P(fi: Any?, v: Any?, b: Any?, steps: Any?): Any? {
     if (!numberp(b) || b < 0L || steps <= 0L) {
         return null
     } else {
@@ -3461,7 +3461,7 @@ fun xaAirWproofLTag0P(fi: Any?, v: Any?, b: Any?, steps: Any?): Any? {
 }
 
 // True when the edge `p -> b` is the true edge of a fixnum tag test of `v`'s value word.
-fun xaAirWproofLTag0EdgeP(fi: Any?, p: Any?, b: Any?, v: Any?): Any? {
+private fun xaAirWproofLTag0EdgeP(fi: Any?, p: Any?, b: Any?, v: Any?): Any? {
     val term = xaAirBlkTerm(fi[1][p.toInt()])
     val targs = if (term == null) null else xaAirTermArgs(term)
     val tr = if (term != null && xaAirTermOp(term).toString() == "br") xaAirWproofEdgeTruth(targs, xaAirBlkName(fi[1][b.toInt()])) else null
@@ -3504,7 +3504,7 @@ fun xaAirWproofLTag0EdgeP(fi: Any?, p: Any?, b: Any?, v: Any?): Any? {
 }
 
 // True when one of the operands `ops` is the value word of root `vr`.
-fun xaAirWproofLBitsOfP(fi: Any?, ops: Any?, vr: Any?): Any? {
+private fun xaAirWproofLBitsOfP(fi: Any?, ops: Any?, vr: Any?): Any? {
     when {
         ops == null -> {
             return null
@@ -3524,7 +3524,7 @@ fun xaAirWproofLBitsOfP(fi: Any?, ops: Any?, vr: Any?): Any? {
 }
 
 // Defining instruction of the root of AIR-L operand `op`, or nil (parameters, immediates).
-fun xaAirWproofLDef(fi: Any?, op: Any?): Any? {
+private fun xaAirWproofLDef(fi: Any?, op: Any?): Any? {
     val r = xaAirH2lVsRoot(op, fi[3])
     if (r == null) {
         return null
@@ -3534,7 +3534,7 @@ fun xaAirWproofLDef(fi: Any?, op: Any?): Any? {
 }
 
 // Call target of `call.rt` instruction `ins`, else nil.
-fun xaAirWproofRtName(ins: Any?): Any? {
+private fun xaAirWproofRtName(ins: Any?): Any? {
     val args = if (ins == null) null else xaAirInstArgs(ins)
     if (ins != null &&
         xaAirInstOp(ins).toString() == "call.rt" &&
@@ -3547,12 +3547,12 @@ fun xaAirWproofRtName(ins: Any?): Any? {
 }
 
 // True for an immediate operand `(i k)` with value `k`.
-fun xaAirWproofImmP(op: Any?, k: Any?): Any? {
+private fun xaAirWproofImmP(op: Any?, k: Any?): Any? {
     return (xaAirVOpTag(op) == "imm-i" && numberp(xaAirVOpArg1(op)) && xaAirVOpArg1(op) == k)
 }
 
 // Index of the block that defines root `r` of an AIR-L value, else -1.
-fun xaAirWproofLDefBlk(fi: Any?, r: Any?): Any? {
+private fun xaAirWproofLDefBlk(fi: Any?, r: Any?): Any? {
     val ve = xaAirVValEntry(r, fi[2])
     val vb = if (pairp(ve)) nth(3L, ve) else null
     if (numberp(vb)) {
@@ -3564,7 +3564,7 @@ fun xaAirWproofLDefBlk(fi: Any?, r: Any?): Any? {
 
 // True when the value `x` is proven a vector-family object on entry to block `b`: some block on its dominator chain
 // is entered only through the true edge of `l.eq (l.and (l.load X -5) 248) SUB` with a vector subtag `SUB`.
-fun xaAirWproofLVecP(fi: Any?, x: Any?, b: Any?, steps: Any?): Any? {
+private fun xaAirWproofLVecP(fi: Any?, x: Any?, b: Any?, steps: Any?): Any? {
     if (b < 0L || steps <= 0L) {
         return null
     } else {
@@ -3591,7 +3591,7 @@ fun xaAirWproofLVecP(fi: Any?, x: Any?, b: Any?, steps: Any?): Any? {
 
 // True when root `x` carries a compiler-proven vector-family kind fact (a parameter or value fact H2L and the
 // closed-world analysis maintain; no AIR-L pass weakens it), so its count word at +3 is its length.
-fun xaAirWproofLVecKindP(fi: Any?, x: Any?): Any? {
+private fun xaAirWproofLVecKindP(fi: Any?, x: Any?): Any? {
     val fs = xaAirVValFacts(x, fi[2])
     return ((xaAirH2lBceMemP(listOf("kind", "vec"), fs)) != null ||
         (xaAirH2lBceMemP(listOf("kind", "f64-vec"), fs)) != null ||
@@ -3602,7 +3602,7 @@ fun xaAirWproofLVecKindP(fi: Any?, x: Any?): Any? {
 }
 
 // True when the edge `p -> b` is the true edge of a vector subtag test of `x`.
-fun xaAirWproofLSubtagEdgeP(fi: Any?, p: Any?, b: Any?, x: Any?): Any? {
+private fun xaAirWproofLSubtagEdgeP(fi: Any?, p: Any?, b: Any?, x: Any?): Any? {
     val term = xaAirBlkTerm(fi[1][p.toInt()])
     val targs = if (term == null) null else xaAirTermArgs(term)
     val tr = if (term != null && xaAirTermOp(term).toString() == "br") xaAirWproofEdgeTruth(targs, xaAirBlkName(fi[1][b.toInt()])) else null
@@ -3637,7 +3637,7 @@ fun xaAirWproofLSubtagEdgeP(fi: Any?, p: Any?, b: Any?, x: Any?): Any? {
 
 // True when AIR-L value operand `op` is a fixnum by construction: a length routine result, an integer constant, an
 // `l.fix.word`, a value H2L tagged `fix`, or a join parameter every incoming argument of which is one of those.
-fun xaAirWproofLFixP(fi: Any?, op: Any?): Any? {
+private fun xaAirWproofLFixP(fi: Any?, op: Any?): Any? {
     val ins = xaAirWproofLDef(fi, op)
     val r = xaAirH2lVsRoot(op, fi[3])
     if (ins != null) {
@@ -3650,7 +3650,7 @@ fun xaAirWproofLFixP(fi: Any?, op: Any?): Any? {
 }
 
 // True when argument `j` of every incoming edge of `eds` has a fixnum-producing definition.
-fun xaAirWproofLFixEdsP(fi: Any?, eds: Any?, j: Any?): Any? {
+private fun xaAirWproofLFixEdsP(fi: Any?, eds: Any?, j: Any?): Any? {
     when {
         eds == null -> {
             return true
@@ -3672,7 +3672,7 @@ fun xaAirWproofLFixEdsP(fi: Any?, eds: Any?, j: Any?): Any? {
 }
 
 // True when AIR-L instruction `ins` always defines a fixnum (see xa-air-wproof-l-fix-p).
-fun xaAirWproofLFixDefP(ins: Any?): Any? {
+private fun xaAirWproofLFixDefP(ins: Any?): Any? {
     val o = xaAirInstOp(ins).toString()
     val cn = xaAirWproofRtName(ins)
     return (o == "l.fix.word" ||
@@ -3683,13 +3683,13 @@ fun xaAirWproofLFixDefP(ins: Any?): Any? {
 
 // True when block `b` (where the result of the checked `l.{add,sub,mul}.ovf` instruction `ovf` is used) is dominated
 // by that operation's no-overflow (false) flag edge: some block on `b`'s dominator chain is entered only through it.
-fun xaAirWproofLNoovfP(fi: Any?, ovf: Any?, b: Any?): Any? {
+private fun xaAirWproofLNoovfP(fi: Any?, ovf: Any?, b: Any?): Any? {
     val fl = nth(1L, xaAirInstDsts(ovf))
     return (pairp(fl) && (xaAirWproofLNoovfAt(fi, fl.first, b, 64L)) != null)
 }
 
 // Dominator walk of xa-air-wproof-l-noovf-p for flag name `flag` from block `b`.
-fun xaAirWproofLNoovfAt(fi: Any?, flag: Any?, b: Any?, steps: Any?): Any? {
+private fun xaAirWproofLNoovfAt(fi: Any?, flag: Any?, b: Any?, steps: Any?): Any? {
     if (!numberp(b) || b < 0L || steps <= 0L) {
         return null
     } else {
@@ -3714,7 +3714,7 @@ fun xaAirWproofLNoovfAt(fi: Any?, flag: Any?, b: Any?, steps: Any?): Any? {
 }
 
 // True when the edge `p -> b` is the false edge of a `br` on the variable `flag`.
-fun xaAirWproofLFalseEdgeP(fi: Any?, p: Any?, b: Any?, flag: Any?): Any? {
+private fun xaAirWproofLFalseEdgeP(fi: Any?, p: Any?, b: Any?, flag: Any?): Any? {
     val term = xaAirBlkTerm(fi[1][p.toInt()])
     val targs = if (term == null) null else xaAirTermArgs(term)
     return (term != null &&
@@ -3725,7 +3725,7 @@ fun xaAirWproofLFalseEdgeP(fi: Any?, p: Any?, b: Any?, flag: Any?): Any? {
 }
 
 // Linear sum `ea + s*eb` of two normal forms (`s` = 1 or -1), nil past the Pillar C bound.
-fun xaAirWproofNfAdd(ea: Any?, eb: Any?, s: Any?): Any? {
+private fun xaAirWproofNfAdd(ea: Any?, eb: Any?, s: Any?): Any? {
     when {
         (ea == null || eb == null) -> {
             return null
@@ -3740,7 +3740,7 @@ fun xaAirWproofNfAdd(ea: Any?, eb: Any?, s: Any?): Any? {
 }
 
 // Normal form `k * e`, nil past the bound.
-fun xaAirWproofNfScale(e: Any?, k: Any?, acc: Any?): Any? {
+private fun xaAirWproofNfScale(e: Any?, k: Any?, acc: Any?): Any? {
     if (e == null) {
         return null
     } else {
@@ -3749,7 +3749,7 @@ fun xaAirWproofNfScale(e: Any?, k: Any?, acc: Any?): Any? {
 }
 
 // Scale loop of xa-air-wproof-nf-scale over terms `ts`.
-fun xaAirWproofNfScaleTs(ts: Any?, k: Any?, c0: Any?, acc: Any?): Any? {
+private fun xaAirWproofNfScaleTs(ts: Any?, k: Any?, c0: Any?, acc: Any?): Any? {
     when {
         !(xaAirLinOkP(c0) != null) -> {
             return null
@@ -3768,7 +3768,7 @@ fun xaAirWproofNfScaleTs(ts: Any?, k: Any?, c0: Any?, acc: Any?): Any? {
 
 // Exact normal form of the AIR-L `val` operand `op` (a fixnum value over length roots), or nil; `fuel` bounds the
 // definition chain (joins evaluate every incoming argument and must agree).
-fun xaAirWproofLEval(fi: Any?, op: Any?, fuel: Any?): Any? {
+private fun xaAirWproofLEval(fi: Any?, op: Any?, fuel: Any?): Any? {
     val r = xaAirH2lVsRoot(op, fi[3])
     val ins = if (r == null || fuel <= 0L) null else xaAirH2lVsDefInst(r, fi[2], fi[1])
     val o = if (ins == null) "" else xaAirInstOp(ins).toString()
@@ -3829,17 +3829,17 @@ fun xaAirWproofLEval(fi: Any?, op: Any?, fuel: Any?): Any? {
 }
 
 // Sub-evaluation step of xa-air-wproof-l-eval with one unit of fuel spent (keeps the walk tail-call shaped).
-fun xaAirWproofLEv(fi: Any?, op: Any?, fuel: Any?): Any? {
+private fun xaAirWproofLEv(fi: Any?, op: Any?, fuel: Any?): Any? {
     return xaAirWproofLEval(fi, op, fuel - 1L)
 }
 
 // Sub-evaluation step of xa-air-wproof-l-ieval with one unit of fuel spent.
-fun xaAirWproofLIev(fi: Any?, op: Any?, fuel: Any?): Any? {
+private fun xaAirWproofLIev(fi: Any?, op: Any?, fuel: Any?): Any? {
     return xaAirWproofLIeval(fi, op, fuel - 1L)
 }
 
 // Normal form of a multiplication by an integer constant (either operand order), or nil.
-fun xaAirWproofLEvalMul(fi: Any?, a: Any?, b: Any?, fuel: Any?): Any? {
+private fun xaAirWproofLEvalMul(fi: Any?, a: Any?, b: Any?, fuel: Any?): Any? {
     val ea = xaAirWproofLEval(fi, a, fuel - 1L)
     val eb = xaAirWproofLEval(fi, b, fuel - 1L)
     when {
@@ -3859,7 +3859,7 @@ fun xaAirWproofLEvalMul(fi: Any?, a: Any?, b: Any?, fuel: Any?): Any? {
 }
 
 // Normal form of block parameter `r`: every incoming edge's argument at its position evaluates to one equal form.
-fun xaAirWproofLEvalParam(fi: Any?, r: Any?, fuel: Any?): Any? {
+private fun xaAirWproofLEvalParam(fi: Any?, r: Any?, fuel: Any?): Any? {
     val pd = xaSbGetVal(r, fi[4].first)
     val eds = if (pd == null) null else xaSbGetVal(xaAirBlkName(fi[1][pd.first.toInt()]), fi[4].second)
     if (eds == null || pd.first == 0L) {
@@ -3870,7 +3870,7 @@ fun xaAirWproofLEvalParam(fi: Any?, r: Any?, fuel: Any?): Any? {
 }
 
 // Common normal form of argument `j` over incoming edges `eds`, or nil when one differs or does not evaluate.
-fun xaAirWproofLEvalEds(fi: Any?, eds: Any?, j: Any?, fuel: Any?, acc: Any?, first: Any?): Any? {
+private fun xaAirWproofLEvalEds(fi: Any?, eds: Any?, j: Any?, fuel: Any?, acc: Any?, first: Any?): Any? {
     if (eds == null) {
         return acc
     } else {
@@ -3899,7 +3899,7 @@ fun xaAirWproofLEvalEds(fi: Any?, eds: Any?, j: Any?, fuel: Any?, acc: Any?, fir
 // `(scale . form)` of the raw AIR-L `i64` operand `op`, whose value is `scale * form` (scale 8 for fixnum value words,
 // 1 for raw counts), or nil. A checked `*.ovf` result counts only where its no-overflow edge dominates the context
 // block (slot 8), and `l.shl 3` only over a small form that cannot wrap.
-fun xaAirWproofLIeval(fi: Any?, op: Any?, fuel: Any?): Any? {
+private fun xaAirWproofLIeval(fi: Any?, op: Any?, fuel: Any?): Any? {
     val ins = if (fuel <= 0L) null else xaAirWproofLDef(fi, op)
     val o = if (ins == null) "" else xaAirInstOp(ins).toString()
     val args = if (ins == null) null else xaAirInstArgs(ins)
@@ -3964,7 +3964,7 @@ fun xaAirWproofLIeval(fi: Any?, op: Any?, fuel: Any?): Any? {
 
 // `(scale . form)` of an AIR-L integer add or subtract: both operands at one scale, or an immediate (either order for
 // an add) divisible by the scale; a wrapping `l.add` only over small length forms (no `i64` wrap is possible).
-fun xaAirWproofLIevalAdd(fi: Any?, o: Any?, args0: Any?, fuel: Any?): Any? {
+private fun xaAirWproofLIevalAdd(fi: Any?, o: Any?, args0: Any?, fuel: Any?): Any? {
     val args = if (!(o == "l.sub.ovf") && xaAirVOpTag(nth(0L, args0)) == "imm-i") listOf(nth(1L, args0), nth(0L, args0)) else args0
     val ea = xaAirWproofLIeval(fi, nth(0L, args), fuel - 1L)
     val b = nth(1L, args)
@@ -4003,7 +4003,7 @@ fun xaAirWproofLIevalAdd(fi: Any?, o: Any?, args0: Any?, fuel: Any?): Any? {
 
 // `(scale . form)` of a checked AIR-L multiply by an immediate (either order): `m * scale * form`, at scale 8 when that
 // factor is a multiple of 8, else at scale 1.
-fun xaAirWproofLIevalMul(fi: Any?, args: Any?, fuel: Any?): Any? {
+private fun xaAirWproofLIevalMul(fi: Any?, args: Any?, fuel: Any?): Any? {
     val a = nth(0L, args)
     val b = nth(1L, args)
     val immA = xaAirVOpTag(a) == "imm-i"
@@ -4047,14 +4047,14 @@ fun xaAirWproofLIevalMul(fi: Any?, args: Any?, fuel: Any?): Any? {
 
 // True for a normal form whose raw `i64` sum of two or `l.shl 3` scaling cannot wrap: at most 4 terms, coefficient
 // magnitudes summing to at most 1024, and a Pillar C bounded constant (lengths stay below 2^48, value below 2^59).
-fun xaAirWproofSmallNfP(e: Any?): Any? {
+private fun xaAirWproofSmallNfP(e: Any?): Any? {
     return (xaListLen(e.second) <= 4L &&
         xaAirLinOkP(e.first) != null &&
         xaAirWproofSmallTsP(e.second, 0L) <= 1024L)
 }
 
 // Sum of the coefficient magnitudes of `ts` (from `acc`).
-fun xaAirWproofSmallTsP(ts: Any?, acc: Any?): Any? {
+private fun xaAirWproofSmallTsP(ts: Any?, acc: Any?): Any? {
     if (ts == null) {
         return acc
     } else {
@@ -4066,7 +4066,7 @@ fun xaAirWproofSmallTsP(ts: Any?, acc: Any?): Any? {
 }
 
 // Relations the AIR-L condition `c-op` having value `truth` establishes (the H2L lowering patterns of `h.num.eq`).
-fun xaAirWproofLCondRels(fi: Any?, cOp: Any?, truth: Any?): Any? {
+private fun xaAirWproofLCondRels(fi: Any?, cOp: Any?, truth: Any?): Any? {
     val ins = xaAirWproofLDef(fi, cOp)
     val r = if (ins == null) xaAirH2lVsRoot(cOp, fi[3]) else null
     if (ins == null && stringp(r)) {
@@ -4077,7 +4077,7 @@ fun xaAirWproofLCondRels(fi: Any?, cOp: Any?, truth: Any?): Any? {
 }
 
 // Relations of a `b1` join parameter `r`: those every incoming argument establishes with value `truth`.
-fun xaAirWproofLJoinRels(fi: Any?, r: Any?, truth: Any?): Any? {
+private fun xaAirWproofLJoinRels(fi: Any?, r: Any?, truth: Any?): Any? {
     val pd = xaSbGetVal(r, fi[4].first)
     val eds = if (pd == null) null else xaSbGetVal(xaAirBlkName(fi[1][pd.first.toInt()]), fi[4].second)
     if (eds == null) {
@@ -4088,7 +4088,7 @@ fun xaAirWproofLJoinRels(fi: Any?, r: Any?, truth: Any?): Any? {
 }
 
 // Intersection over incoming edges `eds` of the relations their argument `j` establishes.
-fun xaAirWproofLJoinEds(fi: Any?, eds: Any?, j: Any?, truth: Any?, acc: Any?, first: Any?): Any? {
+private fun xaAirWproofLJoinEds(fi: Any?, eds: Any?, j: Any?, truth: Any?, acc: Any?, first: Any?): Any? {
     if (eds == null) {
         return acc
     } else {
@@ -4110,7 +4110,7 @@ fun xaAirWproofLJoinEds(fi: Any?, eds: Any?, j: Any?, truth: Any?, acc: Any?, fi
 }
 
 // Relations of one AIR-L comparison instruction `ins` with value `truth`.
-fun xaAirWproofLCmpRels(fi0: Any?, ins: Any?, truth: Any?): Any? {
+private fun xaAirWproofLCmpRels(fi0: Any?, ins: Any?, truth: Any?): Any? {
     val fi = if (ins == null) fi0 else xaAirWproofFiAt(fi0, xaAirWproofLDefBlk(fi0, xaAirInstDsts(ins).first.first))
     val o = if (ins == null) "" else xaAirInstOp(ins).toString()
     val args = if (ins == null) null else xaAirInstArgs(ins)
@@ -4162,7 +4162,7 @@ fun xaAirWproofLCmpRels(fi0: Any?, ins: Any?, truth: Any?): Any? {
 }
 
 // `(list ea - eb)` when both forms exist and the difference has a length term, else nil.
-fun xaAirWproofLDiffRel(ea: Any?, eb: Any?): Any? {
+private fun xaAirWproofLDiffRel(ea: Any?, eb: Any?): Any? {
     val d = if (ea == null || eb == null) null else xaAirLinSub(ea, eb, 0L)
     if (pairp(d) && pairp(d.second)) {
         return listOf(d)
@@ -4173,7 +4173,7 @@ fun xaAirWproofLDiffRel(ea: Any?, eb: Any?): Any? {
 
 // W1 relation of the AIR-L value `r` defined by a surviving `*-vec-make N fill` (`len(r) = eval(N)`), or by the
 // lowered `h.vec.new` (a plain vector `l.alloc` with subtag 104 whose count word holds `k`: `len(r) = k`), else nil.
-fun xaAirWproofLCtorRel(fi: Any?, r: Any?): Any? {
+private fun xaAirWproofLCtorRel(fi: Any?, r: Any?): Any? {
     val ins = xaAirH2lVsDefInst(r, fi[2], fi[1])
     val cn = xaAirWproofRtName(ins)
     val args = if (ins == null) null else xaAirInstArgs(ins)
@@ -4217,7 +4217,7 @@ fun xaAirWproofDropClause(attrs: Any?, acc: Any?): Any? {
 }
 
 // Entry facts `(I . canon)` that the witness list `wits` (`(I KIND FACT)`) claims.
-fun xaAirWproofWitFacts(wits: Any?, acc: Any?): Any? {
+private fun xaAirWproofWitFacts(wits: Any?, acc: Any?): Any? {
     if (wits == null) {
         return reverse(acc)
     } else {
@@ -4238,7 +4238,7 @@ fun xaAirWproofWitFacts(wits: Any?, acc: Any?): Any? {
 // call operands `args` and `wproof` clause `cl`, re-derives every claimed fact from the final AIR-L: W1/W2 relations
 // through xa-air-wproof-site-facts (a `shape` fact by containment of its atoms), and W3 only from the entry facts of a
 // `(wproof-body twin ...)` function whose parameters block 0 never rebinds and whose entry reaches the site kill-free.
-fun xaAirWproofLSiteOkP(fi: Any?, b: Any?, i: Any?, args: Any?, cl: Any?, ins: Any?): Any? {
+private fun xaAirWproofLSiteOkP(fi: Any?, b: Any?, i: Any?, args: Any?, cl: Any?, ins: Any?): Any? {
     val wits = if (pairp(cl) && pairp(cl.second) && pairp(nth(2L, cl))) (nth(2L, cl)).second else null
     val need = xaAirWproofWitFacts(wits, null)
     val fn = fi[0]
@@ -4269,7 +4269,7 @@ fun xaAirWproofLSiteOkP(fi: Any?, b: Any?, i: Any?, args: Any?, cl: Any?, ins: A
 // Checked operands, callee and attributes of one AIR-L call site `(callee-op args attrs)`: unchanged when its clause
 // re-derives (operand names refreshed in `ops`), else demoted to the checked same-rep partner without a clause;
 // `strict` collects an error instead of demoting. Returns `(vec args attrs err)`.
-fun xaAirWproofLSite(fi: Any?, b: Any?, i: Any?, args: Any?, attrs: Any?, ins: Any?, strict: Any?): Any? {
+private fun xaAirWproofLSite(fi: Any?, b: Any?, i: Any?, args: Any?, attrs: Any?, ins: Any?, strict: Any?): Any? {
     val cn = xaAirVCalleeName(args)
     val cl = xaAirWproofClauseOf(attrs)
     val fname = xaAirFnName(fi[0])
@@ -4313,7 +4313,7 @@ fun xaAirWproofLSite(fi: Any?, b: Any?, i: Any?, args: Any?, attrs: Any?, ins: A
 
 // True when operands `args` of opcode `op` are a direct call of a worker in `ws` (the twins the gate retargeted this
 // function to, plus every module twin for the backstop); a merely worker-named user function is never a worker.
-fun xaAirWproofWorkerCallP(op: Any?, args: Any?, ws: Any?): Any? {
+private fun xaAirWproofWorkerCallP(op: Any?, args: Any?, ws: Any?): Any? {
     return ((op == "call" || op == "call.u" || op == "tailcall" || op == "tailcall.u") &&
         pairp(args) &&
         xaAirVOpTag(args.first) == "imm-sym" &&
@@ -4321,7 +4321,7 @@ fun xaAirWproofWorkerCallP(op: Any?, args: Any?, ws: Any?): Any? {
 }
 
 // Worker set of function `fn`: the targets its `wproof-calls` attribute names, added to `acc`.
-fun xaAirWproofFnWorkers(fn: Any?, acc: Any?): Any? {
+private fun xaAirWproofFnWorkers(fn: Any?, acc: Any?): Any? {
     return xaAirWproofNamesSet(xaAirWproofCallsOf(fn), acc)
 }
 
@@ -4331,7 +4331,7 @@ fun xaAirWproofCallsOf(fn: Any?): Any? {
 }
 
 // Tail (after the key) of the first list attribute `(key ...)` of `attrs`, else nil.
-fun xaAirWproofAttrTail(attrs: Any?, k: Any?): Any? {
+private fun xaAirWproofAttrTail(attrs: Any?, k: Any?): Any? {
     when {
         attrs == null -> {
             return null
@@ -4346,7 +4346,7 @@ fun xaAirWproofAttrTail(attrs: Any?, k: Any?): Any? {
 }
 
 // Set `acc` with every string of `xs` added.
-fun xaAirWproofNamesSet(xs: Any?, acc: Any?): Any? {
+private fun xaAirWproofNamesSet(xs: Any?, acc: Any?): Any? {
     if (xs == null) {
         return acc
     } else {
@@ -4355,13 +4355,13 @@ fun xaAirWproofNamesSet(xs: Any?, acc: Any?): Any? {
 }
 
 // True when some instruction or terminator of `fn` calls a worker of `ws` or carries a `wproof` clause.
-fun xaAirWproofLHasSitesP(fn: Any?, ws: Any?): Any? {
+private fun xaAirWproofLHasSitesP(fn: Any?, ws: Any?): Any? {
     val blocks = xaAirFnBlocks(fn)
     return xaAirWproofLHasBlks(blocks, 0L, blocks.size, ws)
 }
 
 // Scan of blocks `b..nb-1` for xa-air-wproof-l-has-sites-p.
-fun xaAirWproofLHasBlks(blocks: Any?, b: Any?, nb: Any?, ws: Any?): Any? {
+private fun xaAirWproofLHasBlks(blocks: Any?, b: Any?, nb: Any?, ws: Any?): Any? {
     if (b >= nb) {
         return null
     } else {
@@ -4377,7 +4377,7 @@ fun xaAirWproofLHasBlks(blocks: Any?, b: Any?, nb: Any?, ws: Any?): Any? {
 }
 
 // Scan of instructions `i..n-1` for xa-air-wproof-l-has-sites-p.
-fun xaAirWproofLHasInsts(insts: Any?, i: Any?, n: Any?, ws: Any?): Any? {
+private fun xaAirWproofLHasInsts(insts: Any?, i: Any?, n: Any?, ws: Any?): Any? {
     when {
         i >= n -> {
             return null
@@ -4396,7 +4396,7 @@ fun xaAirWproofLHasInsts(insts: Any?, i: Any?, n: Any?, ws: Any?): Any? {
 }
 
 // Checked copies of instructions `i..n-1` of block `b`: `(insts . errs)`.
-fun xaAirWproofLInsts(fi: Any?, insts: Any?, i: Any?, n: Any?, b: Any?, ins: Any?, strict: Any?, acc: Any?, errs: Any?): Any? {
+private fun xaAirWproofLInsts(fi: Any?, insts: Any?, i: Any?, n: Any?, b: Any?, ins: Any?, strict: Any?, acc: Any?, errs: Any?): Any? {
     if (i >= n) {
         return Pair(reverse(acc), errs)
     } else {
@@ -4421,7 +4421,7 @@ fun xaAirWproofLInsts(fi: Any?, insts: Any?, i: Any?, n: Any?, b: Any?, ins: Any
 }
 
 // Checked copies of blocks `b..nb-1`: `(blocks . errs)`.
-fun xaAirWproofLBlks(fi: Any?, b: Any?, nb: Any?, ins: Any?, strict: Any?, acc: Any?, errs: Any?): Any? {
+private fun xaAirWproofLBlks(fi: Any?, b: Any?, nb: Any?, ins: Any?, strict: Any?, acc: Any?, errs: Any?): Any? {
     if (b >= nb) {
         return Pair(reverse(acc), errs)
     } else {
@@ -4456,7 +4456,7 @@ fun xaAirWproofLBlks(fi: Any?, b: Any?, nb: Any?, ins: Any?, strict: Any?, acc: 
 
 // `(fn' . errs)` after re-deriving every `wproof` site of AIR-L function `fn` whose callee is in the worker set `ws`
 // or that carries a clause (demoting, or with `strict` reporting).
-fun xaAirWproofLRun(fn: Any?, strict: Any?, ws: Any?): Any? {
+private fun xaAirWproofLRun(fn: Any?, strict: Any?, ws: Any?): Any? {
     if (!((xaAirWproofLHasSitesP(fn, ws)) != null)) {
         return Pair(fn, null)
     } else {
@@ -4485,7 +4485,7 @@ fun xaAirWproofLCheck(lfn: Any?): Any? {
 }
 
 // Symbol operands of `ops` naming a worker of `ws` outside the callee position (C-U2), as errors consed onto `acc`.
-fun xaAirWproofU2Ops(ops: Any?, fname: Any?, ws: Any?, acc: Any?): Any? {
+private fun xaAirWproofU2Ops(ops: Any?, fname: Any?, ws: Any?, acc: Any?): Any? {
     if (ops == null) {
         return acc
     } else {
@@ -4508,7 +4508,7 @@ fun xaAirWproofU2Ops(ops: Any?, fname: Any?, ws: Any?, acc: Any?): Any? {
 }
 
 // C-U2 errors of blocks `b..nb-1`: a worker of `ws` named by any operand other than a direct call's callee.
-fun xaAirWproofU2Blks(blocks: Any?, b: Any?, nb: Any?, fname: Any?, ws: Any?, acc: Any?): Any? {
+private fun xaAirWproofU2Blks(blocks: Any?, b: Any?, nb: Any?, fname: Any?, ws: Any?, acc: Any?): Any? {
     if (b >= nb) {
         return acc
     } else {
@@ -4538,7 +4538,7 @@ fun xaAirWproofU2Blks(blocks: Any?, b: Any?, nb: Any?, fname: Any?, ws: Any?, ac
 }
 
 // C-U2 errors of instructions `i..`.
-fun xaAirWproofU2Insts(insts: Any?, i: Any?, fname: Any?, ws: Any?, acc: Any?): Any? {
+private fun xaAirWproofU2Insts(insts: Any?, i: Any?, fname: Any?, ws: Any?, acc: Any?): Any? {
     if (i >= insts.size) {
         return acc
     } else {
@@ -4563,7 +4563,7 @@ fun xaAirWproofU2Insts(insts: Any?, i: Any?, fname: Any?, ws: Any?, acc: Any?): 
 // every call of a worker (a module twin or a target the function's `wproof-calls` names) must re-derive its `wproof`
 // clause (rejecting instead of demoting), no operand names a worker outside a direct call, and the claim facts obey
 // xa-air-wproof-fact-errs; errors are consed onto `errs`.
-fun xaAirWproofVerifyFns(fns: Any?, tm: Any?, errs: Any?): Any? {
+private fun xaAirWproofVerifyFns(fns: Any?, tm: Any?, errs: Any?): Any? {
     if (fns == null) {
         return errs
     } else {
@@ -4580,7 +4580,7 @@ fun xaAirWproofVerifyFns(fns: Any?, tm: Any?, errs: Any?): Any? {
 }
 
 // Map of every twin of `fns` (name -> its `wproof-body` entry facts).
-fun xaAirWproofTwinMap(fns: Any?, acc: Any?): Any? {
+private fun xaAirWproofTwinMap(fns: Any?, acc: Any?): Any? {
     if (fns == null) {
         return acc
     } else {
@@ -4594,7 +4594,7 @@ fun xaAirWproofTwinMap(fns: Any?, acc: Any?): Any? {
 
 // Errors for the sites among `ops`-carrying instructions `xs` (instructions or terminators as `(op args attrs)`)
 // whose clause facts differ from the entry list of the twin they enter (`tm`).
-fun xaAirWproofXchk(xs: Any?, tm: Any?, fname: Any?, acc: Any?): Any? {
+private fun xaAirWproofXchk(xs: Any?, tm: Any?, fname: Any?, acc: Any?): Any? {
     if (xs == null) {
         return acc
     } else {
@@ -4621,7 +4621,7 @@ fun xaAirWproofXchk(xs: Any?, tm: Any?, fname: Any?, acc: Any?): Any? {
 }
 
 // `(op args attrs)` triples of every instruction and terminator of blocks `b..nb-1`.
-fun xaAirWproofTriples(blocks: Any?, b: Any?, nb: Any?, acc: Any?): Any? {
+private fun xaAirWproofTriples(blocks: Any?, b: Any?, nb: Any?, acc: Any?): Any? {
     if (b >= nb) {
         return acc
     } else {
@@ -4654,7 +4654,7 @@ fun xaAirWproofVerifyMod(fns: Any?, errs: Any?): Any? {
 }
 
 // Cross-check loop of xa-air-wproof-verify-mod.
-fun xaAirWproofVerifyXmod(fns: Any?, tm: Any?, errs: Any?): Any? {
+private fun xaAirWproofVerifyXmod(fns: Any?, tm: Any?, errs: Any?): Any? {
     if (fns == null || tm.size == 0L) {
         return errs
     } else {
@@ -4679,7 +4679,7 @@ fun xaAirWproofVerifyXmod(fns: Any?, tm: Any?, errs: Any?): Any? {
 }
 
 // True when a parameter of `ps` carries an internal `cert` wrapper.
-fun xaAirWproofCertLeftP(ps: Any?): Any? {
+private fun xaAirWproofCertLeftP(ps: Any?): Any? {
     when {
         ps == null -> {
             return null
@@ -4694,7 +4694,7 @@ fun xaAirWproofCertLeftP(ps: Any?): Any? {
 }
 
 // True when the fact list `fs` holds a `cert` wrapper.
-fun xaAirWproofCertInP(fs: Any?): Any? {
+private fun xaAirWproofCertInP(fs: Any?): Any? {
     when {
         fs == null -> {
             return null
@@ -4710,7 +4710,7 @@ fun xaAirWproofCertInP(fs: Any?): Any? {
 
 // True when instruction `i` of `insts` cannot kill a witness whose operand chain holds the roots of `own`: a safe
 // instruction (xa-air-wproof-safe-inst-p), or a store into a still-unescaped fresh allocation outside that chain.
-fun xaAirWproofKfInstP(fi: Any?, own: Any?, insts: Any?, i: Any?): Any? {
+private fun xaAirWproofKfInstP(fi: Any?, own: Any?, insts: Any?, i: Any?): Any? {
     val ins = insts[i.toInt()]
     val args = xaAirInstArgs(ins)
     val b = if (xaAirInstOp(ins).toString() == "l.store" && pairp(args) && pairp(args.second)) xaAirH2lVsRoot(nth(1L, args), fi[3]) else null
@@ -4727,7 +4727,7 @@ fun xaAirWproofKfInstP(fi: Any?, own: Any?, insts: Any?, i: Any?): Any? {
 
 // True when instructions `k..i` of `insts` use the allocation `b` only as an `l.store` base: no tag, call, stored
 // value, address arithmetic or other alias of it exists yet, so a store into it cannot reach a witnessed value.
-fun xaAirWproofNoescP(fi: Any?, b: Any?, insts: Any?, k: Any?, i: Any?): Any? {
+private fun xaAirWproofNoescP(fi: Any?, b: Any?, insts: Any?, k: Any?, i: Any?): Any? {
     val x = if (k > i) null else insts[k.toInt()]
     val `as` = if (x == null) null else xaAirInstArgs(x)
     val st = (x != null && xaAirInstOp(x).toString() == "l.store" && pairp(`as`) && pairp(`as`.second))
@@ -4745,7 +4745,7 @@ fun xaAirWproofNoescP(fi: Any?, b: Any?, insts: Any?, k: Any?, i: Any?): Any? {
 }
 
 // True when an operand of `ops` (nested lists included) is a variable whose root is `b`.
-fun xaAirWproofEscP(ops: Any?, b: Any?, subst: Any?): Any? {
+private fun xaAirWproofEscP(ops: Any?, b: Any?, subst: Any?): Any? {
     when {
         !pairp(ops) -> {
             return null
@@ -4763,7 +4763,7 @@ fun xaAirWproofEscP(ops: Any?, b: Any?, subst: Any?): Any? {
 }
 
 // True when instructions `i..n-1` of `insts` are kill-free for the chain `own`.
-fun xaAirWproofKfInstsP(fi: Any?, own: Any?, insts: Any?, i: Any?, n: Any?): Any? {
+private fun xaAirWproofKfInstsP(fi: Any?, own: Any?, insts: Any?, i: Any?, n: Any?): Any? {
     when {
         i >= n -> {
             return true
@@ -4915,7 +4915,7 @@ fun xaAirWproofKfP(fi: Any?, own: Any?, q: Any?, j: Any?, p: Any?, upto: Any?): 
 // `(positions . own)` of the witness origins in the operand chains of `ops`: the `(b . i)` of every defining
 // non-`h.const` instruction (through refine/check substitution, operands and AIR-L join arguments), `own` the roots
 // seen; `l.tag X 5` owns `X` without walking its construction stores. 'bad past `fuel` or for an unknown position.
-fun xaAirWproofAnchors(fi: Any?, lvl: Any?, ops: Any?, fuel: Any?, own: Any?, acc: Any?): Any? {
+private fun xaAirWproofAnchors(fi: Any?, lvl: Any?, ops: Any?, fuel: Any?, own: Any?, acc: Any?): Any? {
     when {
         ops == null -> {
             return Pair(acc, own)
@@ -4966,14 +4966,14 @@ fun xaAirWproofAnchors(fi: Any?, lvl: Any?, ops: Any?, fuel: Any?, own: Any?, ac
 }
 
 // Incoming arguments of AIR-L join parameter `r` over every edge (none for an entry or unknown parameter).
-fun xaAirWproofJoinArgs(fi: Any?, r: Any?): Any? {
+private fun xaAirWproofJoinArgs(fi: Any?, r: Any?): Any? {
     val pd = xaSbGetVal(r, fi[4].first)
     val eds = if (pd == null || pd.first == 0L) null else xaSbGetVal(xaAirBlkName(fi[1][pd.first.toInt()]), fi[4].second)
     return xaAirWproofNthArgs(eds, pd.second, null)
 }
 
 // Argument `j` of each edge `(pred . args)` of `eds`.
-fun xaAirWproofNthArgs(eds: Any?, j: Any?, acc: Any?): Any? {
+private fun xaAirWproofNthArgs(eds: Any?, j: Any?, acc: Any?): Any? {
     when {
         eds == null -> {
             return acc
@@ -4988,7 +4988,7 @@ fun xaAirWproofNthArgs(eds: Any?, j: Any?, acc: Any?): Any? {
 }
 
 // `(b . i)` of the instruction defining root `r`, else nil (O(1) via `valtbl` index with scan fallback).
-fun xaAirWproofDefPos(fi: Any?, r: Any?): Any? {
+private fun xaAirWproofDefPos(fi: Any?, r: Any?): Any? {
     val ve = xaAirVValEntry(r, fi[2])
     val blocks = fi[1]
     val b = if (pairp(ve) && numberp(nth(3L, ve))) nth(3L, ve) else -1L
@@ -5029,7 +5029,7 @@ fun xaAirWproofDstIdx(insts: Any?, i: Any?, r: Any?): Any? {
 }
 
 // True when the destination list `ds` names `r`.
-fun xaAirWproofDstsHaveP(ds: Any?, r: Any?): Any? {
+private fun xaAirWproofDstsHaveP(ds: Any?, r: Any?): Any? {
     when {
         ds == null -> {
             return null
@@ -5051,7 +5051,7 @@ fun xaAirWproofOpsKfP(fi: Any?, lvl: Any?, ops: Any?, b: Any?, i: Any?): Any? {
 }
 
 // True when each origin `(q . j)` of `as` reaches the target kill-free.
-fun xaAirWproofPossKfP(fi: Any?, own: Any?, `as`: Any?, b: Any?, i: Any?): Any? {
+private fun xaAirWproofPossKfP(fi: Any?, own: Any?, `as`: Any?, b: Any?, i: Any?): Any? {
     when {
         `as` == null -> {
             return true
@@ -5086,7 +5086,7 @@ fun xaAirWproofAnyShapeP(fs: Any?): Any? {
 }
 
 // Facts of `fs` without the raw `("shape" "*" ...)` site atom sets.
-fun xaAirWproofCooked(fs: Any?, acc: Any?): Any? {
+private fun xaAirWproofCooked(fs: Any?, acc: Any?): Any? {
     when {
         fs == null -> {
             return reverse(acc)
@@ -5101,12 +5101,12 @@ fun xaAirWproofCooked(fs: Any?, acc: Any?): Any? {
 }
 
 // Atom `"w:O:K:V"` of the word at tagged offset `o`.
-fun xaAirWproofWAtom(o: Any?, k: Any?, v: Any?): Any? {
+private fun xaAirWproofWAtom(o: Any?, k: Any?, v: Any?): Any? {
     return "w:" + o.toString() + ":" + k + ":" + v
 }
 
 // Struct symbol a constant operand names (`h.const (sym S)`, through `l.val.bits` on AIR-L), else nil.
-fun xaAirWproofSymOf(fi: Any?, op: Any?): Any? {
+private fun xaAirWproofSymOf(fi: Any?, op: Any?): Any? {
     val d = if (xaAirVOpTag(op) == "var") xaAirWproofLDef(fi, op) else null
     val o = if (d == null) "" else xaAirInstOp(d).toString()
     val a = if (d == null) null else xaAirInstArgs(d).first
@@ -5124,7 +5124,7 @@ fun xaAirWproofSymOf(fi: Any?, op: Any?): Any? {
 }
 
 // Integer a constant operand names (an immediate or `h.const (i K)`), else nil.
-fun xaAirWproofIntOf(fi: Any?, op: Any?): Any? {
+private fun xaAirWproofIntOf(fi: Any?, op: Any?): Any? {
     val d = if (xaAirVOpTag(op) == "var") xaAirWproofLDef(fi, op) else null
     val a = if (d != null && xaAirInstOp(d).toString() == "h.const") xaAirInstArgs(d).first else op
     if (xaAirVOpTag(a) == "imm-i" && numberp(xaAirVOpArg1(a))) {
@@ -5157,7 +5157,7 @@ fun xaAirWproofObjAtoms(fi: Any?, r: Any?): Any? {
 
 // Atoms of the tagged allocation `xop` that `l.tag` defines as `r`: the `l.alloc (i SIZE) (i HDR)` in the same block
 // and every store into it between the allocation and the tag; nil when the pointer escapes before the tag.
-fun xaAirWproofAllocAtoms(fi: Any?, r: Any?, xop: Any?): Any? {
+private fun xaAirWproofAllocAtoms(fi: Any?, r: Any?, xop: Any?): Any? {
     val x = if (xaAirVOpTag(xop) == "var") xaAirVOpArg1(xop) else null
     val ap = if (x == null) null else xaAirWproofDefPos(fi, x)
     val tp = xaAirWproofDefPos(fi, r)
@@ -5186,7 +5186,7 @@ fun xaAirWproofAllocAtoms(fi: Any?, r: Any?, xop: Any?): Any? {
 
 // Atoms `acc` updated by the instructions `i..n-1` before the tag of allocation `x`: a constant store at a fixed
 // offset sets that word's atom, any other store there clears it, and any other use of `x` (an escape) gives nil.
-fun xaAirWproofStoreAtoms(fi: Any?, insts: Any?, i: Any?, n: Any?, x: Any?, acc: Any?): Any? {
+private fun xaAirWproofStoreAtoms(fi: Any?, insts: Any?, i: Any?, n: Any?, x: Any?, acc: Any?): Any? {
     if (i >= n) {
         return acc
     } else {
@@ -5228,7 +5228,7 @@ fun xaAirWproofStoreAtoms(fi: Any?, insts: Any?, i: Any?, n: Any?, x: Any?, acc:
 }
 
 // Atoms of `as` that do not start with `pfx`.
-fun xaAirWproofDropPfx(`as`: Any?, pfx: Any?, acc: Any?): Any? {
+private fun xaAirWproofDropPfx(`as`: Any?, pfx: Any?, acc: Any?): Any? {
     when {
         `as` == null -> {
             return reverse(acc)
@@ -5372,7 +5372,7 @@ fun xaAirWproofCondAtoms(fi: Any?, cOp: Any?, r: Any?, wit: Any?): Any? {
 }
 
 // Atom of the equality `probe = konst` on root `r` (see xa-air-wproof-cond-atoms), else nil.
-fun xaAirWproofEqAtom(fi: Any?, probe: Any?, konst: Any?, r: Any?): Any? {
+private fun xaAirWproofEqAtom(fi: Any?, probe: Any?, konst: Any?, r: Any?): Any? {
     val pr = xaAirWproofProbe(fi, probe, r)
     val k = if (pr == null) null else xaAirWproofIntOf(fi, konst)
     val sy = if (pr == null) null else xaAirWproofSymOf(fi, konst)
@@ -5405,7 +5405,7 @@ fun xaAirWproofEqAtom(fi: Any?, probe: Any?, konst: Any?, r: Any?): Any? {
 }
 
 // Probe shape of operand `op` on root `r`: `("tag")`, `("sub")`, `("hsz")`, `("cnt8")`, `("cnt")` or `("w" O)`.
-fun xaAirWproofProbe(fi: Any?, op: Any?, r: Any?): Any? {
+private fun xaAirWproofProbe(fi: Any?, op: Any?, r: Any?): Any? {
     val d = xaAirWproofLDef(fi, op)
     val o = if (d == null) "" else xaAirInstOp(d).toString()
     val `as` = if (d == null) null else xaAirInstArgs(d)
@@ -5795,7 +5795,7 @@ private fun xaAirLR1wFxPass(blocks: Any?, b: Any?, nb: Any?, blkidx: Any?, rt0P:
 }
 
 // Bounded fixpoint of `xa-air-l-r1w-fx-pass` (skipped when `nb > 384` for bounded compile time on huge functions).
-fun xaAirLR1wFxFix(blocks: Any?, nb: Any?, blkidx: Any?, rt0P: Any?, inM: Any?, rem: Any?): Any? {
+private fun xaAirLR1wFxFix(blocks: Any?, nb: Any?, blkidx: Any?, rt0P: Any?, inM: Any?, rem: Any?): Any? {
     when {
         (rem <= 0L || nb > 384L) -> {
             return emptyMap()

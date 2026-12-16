@@ -553,6 +553,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Emit the stdlib runtime-bridge hook trampolines (`xfn___xa_*` -> `xfn:xa-std-*`) for an x86-64 AIR XAO unit
 /// when forced (the `std_` module) or when the unit itself defines `xa-std-parse-lisp`.
+// local
 [[nodiscard]] AlVal xa_xao_opt_hooks_air_x64(auto local_set, auto force) {
   if (!(al_truthy(force) || (!(al_is_null(xa_sb_get("xa-std-parse-lisp", local_set)))))) {
     return nullptr;
@@ -574,6 +575,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Read `-O2` or `--O2` after the compiler's `--` delimiter (nil in Stage-0 where sys-argv is unavailable).
+// local
 [[nodiscard]] AlVal xa_cli_o2_loop(auto av) {
   if (al_is_null(av)) {
     return nullptr;
@@ -598,6 +600,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Scan post-`--` driver flags for `--acr` (preemptive) or `--acr-coop` (cooperative), returning `'acr`, `'acr-coop`, or `nil`.
+// local
 [[nodiscard]] AlVal xa_cli_acr_loop(auto av, auto mode) {
   if (al_is_null(av)) {
     return mode;
@@ -614,6 +617,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Read the opt-in ACR mode (`'acr`, `'acr-coop`, or `nil`) after `--` (nil in Stage-0 where sys-argv is unavailable).
+// local
 // effects: (!io !try)
 [[nodiscard]] AlVal xa_cli_acr_mode() {
   const auto r = al_try([=]() -> AlVal {
@@ -627,6 +631,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Build `n` synthetic `val` parameter specs `((p0 val) ...)` and populate `valtbl`/`valord` for an external AIR stub.
+// local
 [[nodiscard]] AlVal xa_xao_acr_stub_params(auto i, auto n, auto ps, auto vt, auto vo) {
   if (i >= n) {
     return al_list(al_reverse(ps), vt, al_reverse(vo));
@@ -643,6 +648,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Build `n` `"val"` return type names and matching `(imm-nil)` return operands for an external AIR stub.
+// local
 [[nodiscard]] AlVal xa_xao_acr_stub_rets(auto n, auto tys, auto ops) {
   if (n <= int64_t{0}) {
     return al_cons(tys, ops);
@@ -657,6 +663,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Construct one synthetic 1-block `air-fn` stub matching an `ext-sigs` entry `(arity retcnt capmask)` so
 /// `xa-acr-audit-and-rewrite-mod` can verify sibling calls/closures and validate cross-unit ACR hook stubs.
+// local
 [[nodiscard]] AlVal xa_xao_acr_stub_fn(auto nm, auto sig) {
   const auto ar = al_nth(int64_t{0}, sig);
   const auto rc = al_nth(int64_t{1}, sig);
@@ -696,6 +703,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Convert every entry of `ext-sigs` into a temporary trailing stub `air-fn` for ACR auditing/verification.
+// local
 [[nodiscard]] AlVal xa_xao_acr_ext_stubs(auto ks, auto ext_sigs, auto acc) {
   if (al_is_null(ks)) {
     return al_reverse(acc);
@@ -721,6 +729,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 /// Run ACR auditing, actor/hook rewriting, FFI pointer rematerialization, and preemption-poll insertion on an XAO AIR-L
 /// module, using temporary stubs for `ext-sigs` during `xa-acr-audit-and-rewrite-mod` and restoring conservative external
 /// call effects afterwards.
+// local
 [[nodiscard]] AlVal xa_xao_acr_rewrite_lmod(auto lmod, auto cmod0b, auto ext_sigs, auto preempt_p) {
   if (al_truthy(xa_air_rt_mod_uses_jit_p(lmod))) {
     throw std::runtime_error(al_str("acr-compile: JIT-host compilation is not supported by the ACR runtime"));
@@ -759,6 +768,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Conservative stack-frame byte bound for one normalized x86-64 function IR list (matching `xa-acr-c-frame-bytes`).
+// local
 [[nodiscard]] AlVal xa_xao_acr_frame_bytes(auto ir_list, auto acc) {
   if (al_is_null(ir_list)) {
     return acc;
@@ -807,6 +817,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Prefix `.Lacr_p_` / `.Lacr_pr_` inline poll labels with `objid` so they stay unit-local and never collide on COMDAT.
+// local
 [[nodiscard]] AlVal xa_xao_acr_loc_lbl(auto s, auto objid) {
   if (!al_is_str(s)) {
     return s;
@@ -820,6 +831,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Rewrite `.Lacr_p_*` / `.Lacr_pr_*` labels inside one compiled x86-64 function IR list to unit-local `objid`-prefixed names.
+// local
 [[nodiscard]] AlVal xa_xao_acr_loc_ir(auto xs, auto objid, auto acc) {
   if (al_is_null(xs)) {
     return al_reverse(acc);
@@ -841,6 +853,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Peephole, optionally inline ACR preemption polls + verify post-RA CFG + localize poll labels, and track max frame bytes.
 /// Returns `(cons flat-rev-acc max-frame)`.
+// local
 [[nodiscard]] AlVal xa_air_xao_x64_flatten_irs_acr(auto irs, auto fns, auto mod, auto objid, auto preempt_p, auto jtbl_map, auto acc, auto mf) {
   if (al_is_null(irs)) {
     return al_cons(acc, mf);
@@ -877,6 +890,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Emit a startup `acr_max_frame = max(acr_max_frame, unit-mf)` guard when an ACR unit claims more than 4096 bytes.
+// local
 [[nodiscard]] AlVal xa_xao_acr_bump_mf_ir(auto objid, auto unit_mf, auto buf) {
   if (unit_mf <= int64_t{4096}) {
     return buf;
@@ -895,6 +909,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Peephole each per-function x86-64 IR list and prepend it (reversed) onto one flat XAO text accumulator.
+// local
 [[nodiscard]] AlVal xa_air_xao_x64_flatten_irs(auto irs, auto mod, auto acc) {
   if (al_is_null(irs)) {
     return acc;
@@ -906,6 +921,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Emit pre-interned `(weight qid . datum)` quotes in order as straight-line `xq_*` slot stores onto a reverse IR
 /// accumulator, using M4b's buffer-based quote emitter for AIR XAO7 init.
+// local
 [[nodiscard]] AlVal xa_air_xao_x64_quotes_buf(auto wquos, auto qenv, auto acc) {
   if (al_is_null(wquos)) {
     return acc;
@@ -919,6 +935,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Build an XAO unit's `initlbl` routine (symbol/bignum interning, optional ACR `acr_max_frame` bump, and quoted data)
 /// and, when top-level forms exist, a separate `xa_top_<objpfx>` routine calling the synthetic top-level function.
+// local
 [[nodiscard]] AlVal xa_air_xao_x64_init_ir_acr(auto initlbl, auto allowskip, auto cmod, auto top_fn, auto fn_lbl_map, auto acr_mf) {
   const auto qmod0 = xa_cmod_upd(cmod, al_sym(":code"), nullptr, al_sym(":cold"), nullptr);
   const auto pi = xa_init_preintern_quotes(
@@ -979,12 +996,14 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Standard non-ACR wrapper for `xa-air-xao-x64-init-ir-acr`.
+// local
 [[nodiscard]] AlVal xa_air_xao_x64_init_ir_as(auto initlbl, auto allowskip, auto cmod, auto top_fn, auto fn_lbl_map) {
   return xa_air_xao_x64_init_ir_acr(initlbl, allowskip, cmod, top_fn, fn_lbl_map, int64_t{0});
 }
 
 /// Parallel XAO codegen worker: compile one slice of AIR-L functions to x86-64 IR lists on a code-reset copy of
 /// the pre-interned module with a disjoint label-id base; returns the `xa-be-x64-compile-mod-loop-opts` result.
+// local
 [[nodiscard]] AlVal xa_air_xao_x64_par_chunk(auto task) {
   const auto base_id = al_nth(int64_t{0}, task);
   const auto chunk_funcs = al_nth(int64_t{1}, task);
@@ -1025,6 +1044,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Merge parallel XAO worker results in chunk order: concatenate IR lists and fold each worker's new
 /// symbol/string/bignum/quote/data interns back into the master module; propagates the first worker error.
+// local
 [[nodiscard]] AlVal xa_air_xao_x64_par_merge(auto res_vec, auto idx, auto nchunks, auto cmod, auto new_id, auto irs_rev, auto syms, auto symord, auto strs, auto strord, auto bigs, auto bigord, auto quos, auto data) {
   if (idx >= nchunks) {
     return xa_air_ok(
@@ -1089,6 +1109,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Compile XAO functions sequentially for checked builds or below 32 functions, otherwise use pre-interned workers.
+// local
 [[nodiscard]] AlVal xa_air_xao_x64_compile_par(auto funcs, auto mod_data, auto fn_lbl_map, auto data_map, auto cmod, auto check_p) {
   const auto nfuncs = xa_list_len(funcs);
   if (al_truthy(check_p) || (nfuncs < int64_t{32})) {
@@ -1359,6 +1380,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Compile one x86-64 AIR module into text-format `XAO1`.
+// local
 // effects: (!jit !io !try)
 [[nodiscard]] AlVal xa_compile_xao_air_x64_core(auto forms0, auto objid, auto extalist, auto forcehooks, auto ifitems) {
   return xa_compile_xao_air_x64_core_fmt(
@@ -1373,6 +1395,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Compile one x86-64 AIR module into binary `XAO7`.
+// local
 // effects: (!jit !io !try)
 [[nodiscard]] AlVal xa_compile_xao7_air_x64_core(auto forms0, auto objid, auto extalist, auto forcehooks, auto ifitems) {
   return xa_compile_xao_air_x64_core_fmt(
@@ -1388,6 +1411,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Compile the full (unshaken) portable runtime with the M4b trampolines, JIT compat bridges, and JIT symtab into
 /// a linkable x86-64 `_runtime` `XAO1`/`XAO7` object (plus an `xa_init__rt_` routine if it interns literals).
+// local
 [[nodiscard]] AlVal xa_compile_rt_xao_air_x64_fmt(auto xao7_p) {
   const auto rt_pr = xa_air_rt_full_mod_and_lbl_map("x86-64");
   const auto rt_mod = al_head(rt_pr);
@@ -1493,6 +1517,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Build the bundled Linux x86-64 ACR optional runtime manifest (core scheduler, dirty I/O, epoll/uring reactor, par).
+// local
 [[nodiscard]] AlVal xa_xao_acr_rt_manifest() {
   const auto all_forms = xa_append_fast(
     xa_acr_rt_forms(),
@@ -1551,6 +1576,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Route `rt_gc_entry`'s call from stock `rt_gc_run` to ACR's pooled `rt_acr_gc_run` (fails closed if missing).
+// local
 [[nodiscard]] AlVal xa_xao_acr_gc_gate(auto ir, auto seen, auto acc) {
   if (al_is_null(ir)) {
     if (al_truthy(seen)) {
@@ -1571,6 +1597,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Patch the quad after `(label "acr_max_frame")` in normalized ACR `.data` to `mf` (fails closed if absent).
+// local
 [[nodiscard]] AlVal xa_xao_acr_patch_max_frame(auto xs, auto mf, auto acc) {
   if (al_is_null(xs)) {
     throw std::runtime_error(al_str("acr-xao: acr_max_frame missing from ACR runtime .data"));
@@ -1593,6 +1620,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Validate, lower, and verify the unshaken optional ACR runtime routines for `_runtime_acr` XAO compilation.
+// local
 [[nodiscard]] AlVal xa_xao_acr_lower_rt() {
   const auto man = xa_xao_acr_rt_manifest();
   const auto manifest = xa_acr_prepare_manifest(man);
@@ -1625,6 +1653,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Compile the full portable runtime plus the full ACR green-actor runtime (scheduler, dirty I/O, reactor, par,
 /// handwritten switch/poll ASM, `rt_acr_gc_run` gate, and ACR `.data`) into a linkable x86-64 `_runtime` `XAO1`/`XAO7`.
+// local
 [[nodiscard]] AlVal xa_compile_rt_acr_xao_air_x64_fmt(auto xao7_p) {
   const auto rt_pr = xa_air_rt_full_mod_and_lbl_map("x86-64");
   const auto rt_mod = al_head(rt_pr);
@@ -1788,6 +1817,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Extract the bare type-parameter symbol of a generic header entry: the entry itself for a plain parameter or an
 /// `!e` effect variable, and `a` for a constrained pair `(a Ord ...)` whose tail names the traits it implements.
+// local
 [[nodiscard]] AlVal xa_trm_hdr_tp(auto p) {
   if (al_is_pair(p) && al_is_sym(al_head(p)) && (!al_is_null(al_head(p)))) {
     return al_head(p);
@@ -1797,6 +1827,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Drop the trait constraints from a generic header tail, keeping the bare type and effect parameters in order.
+// local
 [[nodiscard]] AlVal xa_trm_hdr_bare_tail(auto ps, auto acc) {
   if (al_is_null(al_is_pair(ps)) || al_truthy(xa_trmp_kw_p(al_head(ps)))) {
     return al_reverse(acc);
@@ -1824,6 +1855,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Test whether a top-level form is a `(trait ...)` declaration.
+// local
 [[nodiscard]] AlVal xa_trm_trait_form_p(auto f) {
   return (al_is_pair(f) &&
     al_is_sym(al_head(f)) &&
@@ -1912,6 +1944,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 /// through its definition header, never through the `def` keyword itself. A trait body may not use the private
 /// `def-` or `defun-local` heads (`xa-tr-trait-def-head-p`), so such an entry is not read as a default method
 /// here either: the trait validator rejects the whole declaration.
+// local
 [[nodiscard]] AlVal xa_trm_trait_member_name(auto m) {
   if (al_is_null(al_is_pair(m))) {
     return nullptr;
@@ -1983,6 +2016,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 /// Rewrite one impl method into a top-level definition of its lowered name, keeping the original definition head
 /// (so a `def-` method stays module-private), the generic header tail, parameter list, return type, effects and
 /// body; a malformed method yields nil so the unit's own compile diagnoses it.
+// local
 [[nodiscard]] AlVal xa_trm_lower_method(auto m, auto trait, auto type) {
   if (al_is_pair(m) &&
     al_is_sym(al_head(m)) &&
@@ -2005,6 +2039,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Lower every method of one `(impl ...)` block.
+// local
 [[nodiscard]] AlVal xa_trm_lower_impl_methods(auto ms, auto trait, auto type, auto acc) {
   if (al_is_null(al_is_pair(ms))) {
     return al_reverse(acc);
@@ -2055,12 +2090,14 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Collect the method names a `(trait ...)` declaration introduces, so they become interface triggers. Wave-T11
 /// `:super <spec>` entries contribute no method, and a default `(def lt ...)` method contributes `lt`.
+// local
 [[nodiscard]] AlVal xa_trm_trait_method_names(auto ms, auto acc) {
   const auto mems = xa_trm_trait_members(ms, nullptr);
   return xa_trm_trait_method_names_loop(mems, acc);
 }
 
 /// Fold the method names of already `:super`-filtered trait body entries onto `acc`.
+// local
 [[nodiscard]] AlVal xa_trm_trait_method_names_loop(auto ms, auto acc) {
   if (al_is_null(al_is_pair(ms))) {
     return acc;
@@ -2148,6 +2185,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Check whether a form's head symbol (case-insensitively) matches one of the names in `names`.
+// local
 [[nodiscard]] AlVal xa_xif_head_in_p(auto f, auto names) {
   if (al_is_pair(f) && al_is_sym(al_head(f))) {
     const auto hn = al_string_downcase(al_str(al_head(f)));
@@ -2202,6 +2240,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Test syntactically whether any parameter in `ps` carries a type annotation `(param type ...)`.
+// local
 [[nodiscard]] AlVal xa_xif_params_typed_p(auto ps) {
   if (al_is_null(al_is_pair(ps))) {
     return nullptr;
@@ -2357,6 +2396,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// True when the second item of a 2-element return spec is a closed union type argument rather than a
 /// refinement predicate, so `-> (list (or i64 str))` keeps its element type through an XIF1 stub.
+// local
 [[nodiscard]] AlVal xa_xif_union_type_arg_p(auto p0, auto ment_res) {
   return (al_is_null(ment_res) &&
     al_is_pair(p0) &&
@@ -2392,6 +2432,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Test whether a raw type worklist contains any effect-annotated `(fn (arg...) ret !caps)` form.
+// local
 [[nodiscard]] AlVal xa_xif_raw_has_fn_eff_p(auto stk) {
   if (al_is_null(stk)) {
     return nullptr;
@@ -2423,6 +2464,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Map backslash, LF, and CR to single-line XIF1 escapes so S-expression payloads never break line framing.
+// local
 [[nodiscard]] AlVal xa_xif_esc_line_rep(auto c) {
   if (al_equal(c, int64_t{92})) {
     return "\\\\";
@@ -2436,6 +2478,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Iteratively escape backslash, LF, and CR bytes in a formatted XIF1 line payload.
+// local
 [[nodiscard]] AlVal xa_xif_esc_line_loop(auto s, auto i, auto n, auto start, auto acc) {
   if (i >= n) {
     return xa_join_rev(al_cons(al_sub(s, start, n), acc));
@@ -2456,11 +2499,13 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Escape backslash, LF, and CR in an XIF1 `M` or `S` S-expression payload to preserve single-line framing.
+// local
 [[nodiscard]] AlVal xa_xif_esc_line(auto s) {
   return xa_xif_esc_line_loop(s, int64_t{0}, al_len(s), int64_t{0}, nullptr);
 }
 
 /// Return the last element of a non-empty list, or `nil` if empty.
+// local
 [[nodiscard]] AlVal xa_xif_last_form(auto xs) {
   if (al_is_null(al_is_pair(xs))) {
     return nullptr;
@@ -2472,6 +2517,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Build a list of `n` `'any` type symbols for synthesizing an untyped `(values any ...)` XIF1 return stub.
+// local
 [[nodiscard]] AlVal xa_xif_mk_anys(auto n, auto acc) {
   if (n <= int64_t{0}) {
     return acc;
@@ -2481,6 +2527,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Explicit-stack tail-recursive walker inferring a static multi-value return count (> 1) from tail expressions, or 1.
+// local
 [[nodiscard]] AlVal xa_xif_body_mv_count_stk(auto stk) {
   if (al_is_null(stk)) {
     return int64_t{1};
@@ -2520,6 +2567,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Infer a static multi-value return count (> 1) from an untyped function body's tail expression, or 1 if scalar/unknown.
+// local
 [[nodiscard]] AlVal xa_xif_body_mv_count(auto body) {
   const auto e = xa_xif_last_form(body);
   if (al_is_null(e)) {
@@ -2530,6 +2578,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Canonicalizes one compound linear length AST via `xa-vlin-parse` and `xa-vlin-fmt-user` into grammar-valid user AST.
+// local
 [[nodiscard]] AlVal xa_xif_canon_vlin_slot(auto expr) {
   const auto slot = xa_vlin_parse(expr);
   const auto txt = xa_vlin_fmt_user(slot);
@@ -2542,6 +2591,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Canonicalizes compound linear lengths across a list of raw type expressions, keeping non-tail recursion mutual.
+// local
 [[nodiscard]] AlVal xa_xif_canon_vlin_list(auto xs, auto acc) {
   if (al_is_null(al_is_pair(xs))) {
     return al_reverse(acc);
@@ -2551,6 +2601,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Canonicalizes compound linear lengths in structural record items, rejecting direct compound field lengths with C9.
+// local
 [[nodiscard]] AlVal xa_xif_canon_vlin_rec(auto items, auto acc) {
   if (al_is_null(al_is_pair(items))) {
     return al_reverse(acc);
@@ -2594,6 +2645,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Canonicalizes compound linear lengths inside associated-type RHS items of a `(dyn (Trait ...))` spec.
+// local
 [[nodiscard]] AlVal xa_xif_canon_vlin_dyn(auto items, auto acc) {
   if (al_is_null(al_is_pair(items))) {
     return al_reverse(acc);
@@ -2616,6 +2668,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Canonicalizes compound linear lengths inside a raw type expression into user-facing grammar-valid AST.
+// local
 [[nodiscard]] AlVal xa_xif_canon_vlin_raw(auto ty) {
   if (al_is_null(al_and(
     al_is_pair(ty),
@@ -2665,11 +2718,13 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Mutual-recursion indirection for `xa-xif-canon-vlin-raw` to preserve Stage-0 zero direct non-tail recursion.
+// local
 [[nodiscard]] AlVal xa_xif_canon_vlin_raw1(auto ty) {
   return xa_xif_canon_vlin_raw(ty);
 }
 
 /// Canonicalizes compound linear lengths in the type annotations of a stub parameter list.
+// local
 [[nodiscard]] AlVal xa_xif_canon_vlin_params(auto ps, auto acc) {
   if (al_is_null(al_is_pair(ps))) {
     return al_reverse(acc);
@@ -2686,6 +2741,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Canonicalizes raw variant field types `(vname ft1 ...)` of a `__xa_data_meta` `rawvars` list.
+// local
 [[nodiscard]] AlVal xa_xif_canon_vlin_rawvars(auto rvs, auto acc) {
   if (al_is_null(al_is_pair(rvs))) {
     return al_reverse(acc);
@@ -2699,6 +2755,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Canonicalizes compound linear lengths in published `__xa_type_meta`, `__xa_struct_meta`, `__xa_data_meta` and `__xa_newtype_meta` records.
+// local
 [[nodiscard]] AlVal xa_xif_canon_vlin_metas(auto ms, auto acc) {
   if (al_is_null(al_is_pair(ms))) {
     return al_reverse(acc);
@@ -2777,6 +2834,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Checks whether any published metadata record in `ms` carries a Pillar C compound length or `#L:` descriptor.
+// local
 [[nodiscard]] AlVal xa_xif_metas_need_t21_p(auto ms) {
   if (al_is_null(al_is_pair(ms))) {
     return nullptr;
@@ -2789,6 +2847,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Format a typed, generic, unique-annotated, effect-polymorphic, untyped-MV, variadic, or generated function definition as `(cons S-line stub-ast)`
 /// without validating types against incomplete single-file `stypes`, canonicalizing compound linear lengths into user-facing text.
+// local
 [[nodiscard]] AlVal xa_xif_sig_line_pair(auto f0, [[maybe_unused]] auto stypes, auto isgen) {
   const auto f = xa_nte_user_spell(f0);
   const auto hdr = al_nth(int64_t{1}, f);
@@ -2895,6 +2954,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 /// Stub body of a generated definition: a nullary ADT constructor (no parameters, the single generated tag-only body
 /// `(__xa_vec_lit k)`) keeps that body, the proof a sibling's checker needs before it types `(C)` at an expected
 /// instance (`xa-xif-record-xnull`). A user definition never reaches here with `isgen`, so its stub body stays nil.
+// local
 [[nodiscard]] AlVal xa_xif_null_body(auto isgen, auto params, auto body) {
   if (al_truthy(isgen) &&
     al_is_null(params) &&
@@ -2908,6 +2968,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// True for a tag-only vector literal `(__xa_vec_lit k)` with an integer tag `k`.
+// local
 [[nodiscard]] AlVal xa_xif_null_lit_p(auto b) {
   return (al_is_pair(b) &&
     al_is_sym(al_head(b)) &&
@@ -2929,6 +2990,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Emit deduplicated `S` signature lines while tracking whether any emitted stub uses a Pillar C compound length.
+// local
 [[nodiscard]] AlVal xa_xif_sig_lines_t21(auto defs, auto stypes, auto isgen, auto seen, auto acc, auto t21p) {
   if (al_is_null(defs)) {
     return al_list(acc, seen, t21p);
@@ -2960,6 +3022,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Tests that a `def`/`defun` form is a proper list with a header, a proper parameter list (`()` included), and a body
 /// tail, the only shape `xa-xif-sig-line` can stub without walking a dotted list or a bare-symbol parameter list.
+// local
 [[nodiscard]] AlVal xa_xif_def_shape_ok_p(auto f) {
   return al_and(
     xa_asm_proper_list_p(f),
@@ -2980,6 +3043,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Collect all lowercase constructor names from an expanded `__xa_data_meta` variant descriptor list.
+// local
 [[nodiscard]] AlVal xa_xif_variant_names(auto vmeta, auto acc) {
   if (al_is_null(vmeta)) {
     return acc;
@@ -2992,6 +3056,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Collect type and variant trigger names from `__xa_struct_meta`/`__xa_data_meta` forms for XIF1 `T` lines.
+// local
 [[nodiscard]] AlVal xa_xif_meta_triggers(auto metas, auto acc) {
   if (al_is_null(metas)) {
     return acc;
@@ -3018,6 +3083,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Collect generated function names (constructors, accessors, predicates) as XIF1 `T` trigger names.
+// local
 [[nodiscard]] AlVal xa_xif_def_triggers(auto defs, auto acc) {
   if (al_is_null(defs)) {
     return acc;
@@ -3059,6 +3125,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Derive `mod:<prefix>` triggers from slash-qualified symbol names when definitions were pre-flattened.
+// local
 [[nodiscard]] AlVal xa_xif_slash_mod_triggers(auto names, auto seen, auto acc) {
   if (al_is_null(names)) {
     return acc;
@@ -3079,6 +3146,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Format expanded struct/data metadata forms as `M <meta>` XIF1 lines.
+// local
 [[nodiscard]] AlVal xa_xif_meta_lines(auto metas, auto acc) {
   if (al_is_null(metas)) {
     return acc;
@@ -3091,6 +3159,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Prepend space-separated escaped trigger names onto an accumulator for building the XIF1 `T` line.
+// local
 [[nodiscard]] XaCompStrList xa_xif_join_names(XaCompStrList ns, XaCompStrList acc) {
   if (al_is_null(ns)) {
     return acc;
@@ -3101,6 +3170,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Strip function bodies across top-level forms and nested `module` blocks to accelerate module expansion during XIF extraction;
 /// a dotted form list keeps its tail so the module expander reports the malformed `module` form itself.
+// local
 [[nodiscard]] AlVal xa_xif_strip_forms(auto forms, auto acc) {
   if (al_is_null(forms)) {
     return al_reverse(acc);
@@ -3112,6 +3182,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Replace a `def`/`defun` body with `nil` while preserving its parameter list, return-type arrow, and capability clause for fast XIF extraction.
+// local
 [[nodiscard]] AlVal xa_xif_strip_def(auto f) {
   if (al_is_pair(f) && al_is_sym(al_head(f))) {
     const auto hn = al_string_downcase(al_str(al_head(f)));
@@ -3201,12 +3272,14 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 /// Module-expands a module-using unit's body-stripped forms for its interface, after the whole-program frontend scan
 /// (`xa-fe-scan-forms-opts`) so a malformed form such as `(def f x -> i64 1)` inside a module gets the whole-program
 /// diagnostic instead of reaching (and crashing) the module rewriter, which trusts the shapes that scan enforces.
+// local
 [[nodiscard]] AlVal xa_xif_expand_mod_forms(auto forms0, auto ifm, auto partial) {
   [[maybe_unused]] const auto _fe = xa_fe_scan_forms_opts(forms0, nullptr);
   return xa_expand_modules_if_opt(xa_xif_strip_forms(forms0, nullptr), ifm, partial);
 }
 
 /// Collects all lowercased symbol names appearing inside a raw type expression tree into an AVL set.
+// local
 [[nodiscard]] AlVal xa_xif_collect_type_syms(auto stk, auto acc) {
   if (al_is_null(stk)) {
     return acc;
@@ -3227,6 +3300,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Collects all type symbol names referenced in parameter or return annotations of exported `udefs` so opaque private structs/ADTs stay typecheckable.
+// local
 [[nodiscard]] AlVal xa_xif_udefs_sig_types(auto defs, auto acc) {
   if (al_is_null(defs)) {
     return acc;
@@ -3245,6 +3319,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Expand a macro-containing unit for interface derivation, deferring unknown sibling imports during Phase-1 (`partial`)
 /// so module-private `defmacro`s expand cleanly before sibling module metadata arrives.
+// local
 // effects: !jit
 [[nodiscard]] AlVal xa_xif_expand_mac_forms(auto forms0, auto ifm, auto partial) {
   if (al_is_null(partial)) {
@@ -3510,6 +3585,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Record an external function's unique-parameter bitmask under `?xu <name>` in the module's globals map.
+// local
 [[nodiscard]] AlVal xa_xif_record_xu(auto name, auto pu, auto mod) {
   const auto umask = xa_xao_pu_mask(pu, int64_t{0}, int64_t{0});
   if (umask > int64_t{0}) {
@@ -3571,6 +3647,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Record a cross-module function's raw parameterized signature under ` ?gfn:<fname>` and optional ` ?gfntp:<fname>` (enabling ` ?has_gen` when needed).
+// local
 [[nodiscard]] AlVal xa_xif_record_gfn(auto fname, auto rawptypes, auto rawret, auto hasret, auto fntps, auto need_gen, auto mod) {
   const auto tt = xa_cmod_typtbl(mod);
   const auto ft = al_if(al_is_null(tt), [&]() { return nullptr; }, [&]() { return al_head(tt); });
@@ -3598,6 +3675,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Check whether a raw type expression in a sibling XIF stub references only types known to `stypes` or `fntpset`
 /// (strictly: an unknown bare name is not assumed to be a struct).
+// local
 [[nodiscard]] AlVal xa_xif_type_known_p(auto rawt, auto stypes, auto fntpset) {
   return xa_is_type_expr_loop(al_list(al_cons(rawt, nullptr)), stypes, true, fntpset, true, true);
 }
@@ -3605,6 +3683,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 /// Fails closed when a sibling XIF stub type is unknown to this unit (its own and every pulled sibling's
 /// struct/data/alias metas are in `stypes` by now), instead of silently erasing it to `any` or misreading
 /// an alias name as a struct.
+// local
 [[nodiscard]] AlVal xa_xif_chk_known_type(auto rawt, auto stypes, auto fntpset, auto name) {
   if (al_truthy(xa_xif_type_known_p(rawt, stypes, fntpset))) {
     return true;
@@ -3615,6 +3694,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Checks every typed parameter of a sibling XIF stub with `xa-xif-chk-known-type`; a string-spelled type
 /// (`(v "!vec")`) is kept only for the uniqueness mask and drops to an untyped parameter, as before.
+// local
 [[nodiscard]] AlVal xa_xif_sanitize_params(auto ps, auto stypes, auto fntpset, auto name, auto acc) {
   if (al_is_null(ps)) {
     return al_reverse(acc);
@@ -3781,6 +3861,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Record an imported sibling's `&rest` arity under `" ?rest:<name>"` and queue the name in `" ?rest_ext"`,
 /// the list `xa-rstl-lower-cmod` reads so a cross-unit variadic call packs exactly like a same-file one.
+// local
 [[nodiscard]] AlVal xa_xif_record_rest(auto name, auto ridx, auto mod) {
   const auto tt = xa_cmod_typtbl(mod);
   const auto ft = al_if(al_is_null(tt), [&]() { return nullptr; }, [&]() { return al_head(tt); });
@@ -3796,6 +3877,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Append an external function's `(ptypes . rtype)` signature to the `?extft` entry of the module's type table.
+// local
 [[nodiscard]] AlVal xa_xif_put_extft(auto name, auto ptypes, auto rtype, auto hastyp, auto mod) {
   if (al_truthy(hastyp) || (!(al_equal(rtype, int64_t{0})))) {
     const auto tt = xa_cmod_typtbl(mod);
@@ -3823,6 +3905,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Tail-recursive worker applying all `xif-sig` items with seeded sibling `ifm` type-alias metadata, and marking every
 /// `xif-ustd` name (a sibling's user definition of a stdlib function) ` ?user_std:` like a same-unit override (U4).
+// local
 [[nodiscard]] AlVal xa_xif_apply_sigs_loop(auto items, auto ifm, auto mod) {
   if (al_is_null(items)) {
     return mod;
@@ -3848,6 +3931,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Raw parameter and return type expressions of an (alias-expanded) `xif-sig` stub, skipping string-spelled types.
+// local
 [[nodiscard]] AlVal xa_xif_stub_raw_types(auto stub) {
   const auto ps = al_if(al_is_pair(al_tail(al_tail(stub))), [&]() { return al_nth(int64_t{2}, stub); }, [&]() { return nullptr; });
   const auto sig = xa_split_defun_sig(al_if(al_is_pair(al_tail(al_tail(stub))), [&]() { return al_tail(al_tail(al_tail(stub))); }, [&]() { return nullptr; }));
@@ -3874,6 +3958,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Tests whether any sibling `xif-sig` stub is generic or uses a parameterized type known from the sibling metas, i.e.
 /// whether applying the stubs will turn on Wave-2 (`" ?has_gen"`).
+// local
 [[nodiscard]] AlVal xa_xif_sigs_need_gen_p(auto items, auto ifm, auto stypes) {
   if (al_is_null(items)) {
     return nullptr;
@@ -3953,11 +4038,13 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Check whether an ASCII byte is horizontal whitespace (space, tab, or CR) for manifest parsing.
+// local
 [[nodiscard]] bool xa_uxd_ws_p(int64_t ch) {
   return (al_equal(ch, int64_t{32}) || al_equal(ch, int64_t{9}) || al_equal(ch, int64_t{13}));
 }
 
 /// Advance an index past leading horizontal whitespace in a daemon manifest line.
+// local
 [[nodiscard]] int64_t xa_uxd_skip_ws_l(std::string s, int64_t i, int64_t end) {
   if (i >= end) {
     return i;
@@ -3969,6 +4056,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Trim trailing horizontal whitespace from a daemon manifest line.
+// local
 [[nodiscard]] int64_t xa_uxd_trim_ws_r(std::string s, int64_t l0, int64_t i) {
   if (i <= l0) {
     return i;
@@ -3980,6 +4068,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Join a base directory and relative file path for daemon manifest resolution.
+// local
 [[nodiscard]] std::string xa_uxd_join_path(std::string dir, std::string rel) {
   if (al_equal(dir, ".")) {
     return rel;
@@ -3991,6 +4080,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Check via `sys-stat` whether a path exists and is a regular file (rejects directories, FIFOs, sockets, and devices).
+// local
 // effects: !fs-ro
 [[nodiscard]] AlVal xa_uxd_regfile_p(auto p) {
   const auto st = al_sys_stat(p);
@@ -3998,6 +4088,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Parse a newline-delimited manifest file (ignoring comments/blanks) and parse all referenced `.aln` source files.
+// local
 // effects: !fs-ro
 [[nodiscard]] AlVal xa_uxd_man_loop(auto text, auto pos, auto n, auto mdir, auto acc) {
   if (pos >= n) {
@@ -4024,6 +4115,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Load and parse all source files listed in a compiler-daemon manifest file.
+// local
 // effects: !fs-ro
 [[nodiscard]] AlVal xa_uxd_read_manifest(auto mpath, auto cwd) {
   if (al_is_null(xa_uxd_regfile_p(mpath))) {
@@ -4035,6 +4127,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Replace CR/LF bytes with spaces so daemon protocol replies remain single-line framed.
+// local
 [[nodiscard]] std::string xa_uxd_one_line_loop(std::string s, int64_t i, int64_t n, XaCompStrList acc) {
   if (i >= n) {
     return xa_join_rev(acc);
@@ -4046,11 +4139,13 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Sanitize an arbitrary message string into a single-line daemon response.
+// local
 [[nodiscard]] std::string xa_uxd_one_line(std::string s) {
   return xa_uxd_one_line_loop(s, int64_t{0}, al_len(s), nullptr);
 }
 
 /// Write a bounded-timeout reply to a client Unix socket fd and close it.
+// local
 // effects: !net
 [[nodiscard]] AlVal xa_uxd_reply_close(auto cfd, auto msg) {
   (void)(unix_write_bounded(cfd, msg, int64_t{2000}));
@@ -4058,11 +4153,13 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Verify a single capability token requested for daemon eval is empty or `none`.
+// local
 [[nodiscard]] bool xa_uxd_eval_cap_safe_p(std::string c) {
   return (al_equal(c, "") || al_equal(c, "none"));
 }
 
 /// Verify every comma-separated capability token in a daemon eval request is safe (`none`).
+// local
 [[nodiscard]] bool xa_uxd_eval_caps_list_ok_p(XaCompStrList xs) {
   if (al_is_null(xs)) {
     return true;
@@ -4074,6 +4171,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Reject any daemon `(eval ...)` request asking for capabilities beyond `none`.
+// local
 [[nodiscard]] AlVal xa_uxd_eval_caps_ok_p(auto caps) {
   if (al_is_null(caps)) {
     return true;
@@ -4089,12 +4187,14 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Check that a daemon compile request path is a non-empty absolute path starting with `/`.
+// local
 [[nodiscard]] AlVal xa_uxd_absolute_path_p(auto path) {
   return (al_is_str(path) && (al_len(path) > int64_t{0}) && al_equal(al_at_c<0>(path), int64_t{47}));
 }
 
 /// Validate a 13- or 14-element `compile-v2` daemon request (compiler binary fingerprint and absolute paths) and
 /// read/parse its source or manifest.
+// local
 // effects: !fs
 [[nodiscard]] AlVal xa_uxd_read_compile_req(auto req, auto fingerprint) {
   const auto rlen = xa_list_len(req);
@@ -4127,6 +4227,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 /// Compile the `(forms . privmap)` of `xa-expand-user-macros-try` for a daemon `compile-v2` request through the AIR
 /// x86-64 pipeline (request caps, shake, -O2, contracts, trace, and `--no-typecheck`/`--strict-types`, as the cold
 /// `alien` build) and write the ELF.
+// local
 // effects: (!jit !try !fs)
 [[nodiscard]] AlVal xa_uxd_handle_compile_air(auto fpm, auto req) {
   const auto caps = al_nth(int64_t{3}, req);
@@ -4161,6 +4262,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Error payload of a failed `xa-try` (or an error message) as text.
+// local
 [[nodiscard]] AlVal xa_uxd_err_text(auto v) {
   if (al_is_str(v)) {
     return v;
@@ -4170,11 +4272,13 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Single-line `ERR <msg>` daemon reply for an error payload.
+// local
 [[nodiscard]] AlVal xa_uxd_err_line(auto v) {
   return al_cat("ERR ", al_cat(xa_uxd_one_line(xa_uxd_err_text(v)), "\n"));
 }
 
 /// Compile a prepared request inside `xa-try` and return its `OK <bytes>` / `ERR <msg>` reply line.
+// local
 // effects: (!jit !try !fs)
 [[nodiscard]] AlVal xa_uxd_compile_air_reply(auto req, auto fpm) {
   const auto res = al_try([=]() -> AlVal {
@@ -4188,6 +4292,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Parse and clamp a 7- or 8-element daemon `(eval ...)` request (checking capability safety, mem/step caps, and optional typecheck mode `nil`/`t`/`strict`).
+// local
 [[nodiscard]] AlVal xa_uxd_eval_parse(auto req) {
   const auto rlen = xa_list_len(req);
   if ((!(al_equal(rlen, int64_t{7}))) && (!(al_equal(rlen, int64_t{8})))) {
@@ -4267,6 +4372,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Worker-side evaluator running a single parsed `(eval ...)` request inside `xa-jit-sandbox` and formatting `OK`/`ERR`.
+// local
 // effects: !jit
 [[nodiscard]] AlVal xa_uxd_run_eval(auto line) {
   const auto parsed = xa_std_parse_lisp(line);
@@ -4305,6 +4411,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Inspect a raw daemon `(eval ...)` wire line via pure `xa-std-parse-lisp-try` to decode its optional 8th element (`nil`, `t`, or `strict`).
+// local
 [[nodiscard]] AlVal xa_uxd_eval_tc_mode(std::string line) {
   const auto pres = al_try_parse_lisp(line);
   if (!(al_eq(al_at_c<0>(pres), al_sym("ok")))) {
@@ -4329,6 +4436,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Spawn a CPU/AS/time-bounded child compiler subprocess to execute a daemon `(eval ...)` request safely.
+// local
 // effects: (!exec !net)
 [[nodiscard]] AlVal xa_uxd_handle_eval(auto cfd, std::string line) {
   const auto tcm = xa_uxd_eval_tc_mode(line);
@@ -4354,6 +4462,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Parse one `(compile-v2 ...)` wire line (pure `xa-std-parse-lisp-try`), validate it under `xa-try`, read its sources
 /// and expand user macros: `(t req forms . privmap)` or `(nil . err-msg)`.
+// local
 // effects: (!try !fs !jit)
 [[nodiscard]] AlVal xa_uxd_prep_compile(std::string line, auto fingerprint) {
   const auto pres = al_try_parse_lisp(line);
@@ -4388,6 +4497,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Handle the control commands of one request line (`(ping)`, `(identity)`, `(eval ...)`, oversized and unknown
 /// requests reply and return t; `(quit)` replies and returns nil); a `(compile-v2 ...)` line returns 'compile.
+// local
 // effects: (!exec !net)
 [[nodiscard]] AlVal xa_uxd_dispatch_control(auto cfd, auto line, auto fingerprint) {
   if (al_equal(line, "(ping)")) {
@@ -4414,6 +4524,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Route one daemon request: control and eval commands plus compiles; returns nil after `(quit)`.
+// local
 // effects: (!exec !net !try !fs !jit)
 [[nodiscard]] AlVal xa_uxd_dispatch_air(auto cfd, auto line, auto fingerprint) {
   const auto ctl = xa_uxd_dispatch_control(cfd, line, fingerprint);
@@ -4430,6 +4541,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Close the daemon's listening socket and unlink its path (after `(quit)` or an accept failure), returning 0.
+// local
 // effects: (!net !fs)
 [[nodiscard]] AlVal xa_uxd_shutdown(auto lfd, auto sock_path) {
   (void)(unix_close(lfd));
@@ -4438,6 +4550,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Accept loop of the warm compile daemon: serve one bounded request line per connection until `(quit)`.
+// local
 // effects: (!exec !net !try !fs !jit)
 [[nodiscard]] AlVal xa_uxd_loop_air(auto lfd, auto sock_path, auto fingerprint) {
   const auto cfd = unix_accept(lfd);
@@ -4457,6 +4570,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Fingerprint this daemon's own executable (`stat` of `/proc/$PPID/exe` from a child shell) as `dev:ino:size:mtime`.
+// local
 // effects: !exec
 [[nodiscard]] AlVal xa_uxd_self_fingerprint() {
   const auto identity = al_sys_exec(al_list("/bin/sh", "-c", "exec /usr/bin/stat -Lc '%d:%i:%s:%Y' -- \"/proc/$PPID/exe\""), "");
@@ -4482,6 +4596,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Format a non-negative integer as a Lean 4 `Nat` literal (defaulting invalid values to `999` to fail closed).
+// local
 [[nodiscard]] AlVal xa_lean_nat(auto n) {
   if (al_is_int(n) && (n >= int64_t{0})) {
     return al_str(n);
@@ -4491,6 +4606,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Format a signed integer as a Lean 4 `Int` literal (parenthesizing negatives; invalid values emit out-of-range sentinel).
+// local
 [[nodiscard]] AlVal xa_lean_int(auto n) {
   if (al_is_null(al_is_int(n))) {
     return "18446744073709551616";
@@ -4507,6 +4623,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Emit a `.branchRel` Lean 4 `RawEncCheck` with the resolved 32-bit PC-relative displacement.
+// local
 [[nodiscard]] AlVal xa_lean_push_br(auto op, auto lbl, auto nextva, auto tbl, auto acc) {
   const auto dst = xa_sb_get_val(lbl, tbl);
   if (al_is_null(dst)) {
@@ -4518,6 +4635,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Emit a `.branchRel8` Lean 4 `RawEncCheck` with the resolved 8-bit short-branch displacement.
+// local
 [[nodiscard]] AlVal xa_lean_push_br8(auto op, auto lbl, auto nextva, auto tbl, auto acc) {
   const auto dst = xa_sb_get_val(lbl, tbl);
   if (al_is_null(dst)) {
@@ -4529,6 +4647,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Emit a `.regReg` Lean 4 `RawEncCheck` recording opcode and register operand indices.
+// local
 [[nodiscard]] AlVal xa_lean_push_regreg(auto op, auto dst, auto src, auto acc) {
   return al_cons(xa_cat5(
     ".regReg ",
@@ -4540,6 +4659,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Emit a `.regMem` Lean 4 `RawEncCheck` recording opcode, register, base register, and displacement.
+// local
 [[nodiscard]] AlVal xa_lean_push_regmem(auto op, auto reg, auto base, auto disp, auto acc) {
   const auto p1 = xa_cat5(".regMem ", xa_lean_nat(op), " ", xa_lean_nat(reg), " ");
   return al_cons(xa_cat4(p1, xa_lean_nat(base), " ", xa_lean_int(disp)), acc);
@@ -4547,12 +4667,14 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Emit a `.memImm32` Lean 4 `RawEncCheck` for a `mov qword [base+disp], imm32` store (opcode 142 `mov-mi64`, e.g. the
 /// `-O2` GC slot-count stores and nil fills of `xa-gcd-rewrite`), recording base register, displacement, and immediate.
+// local
 [[nodiscard]] AlVal xa_lean_push_memimm(auto op, auto base, auto disp, auto imm, auto acc) {
   const auto p1 = xa_cat5(".memImm32 ", xa_lean_nat(op), " ", xa_lean_nat(base), " ");
   return al_cons(xa_cat4(p1, xa_lean_int(disp), " ", xa_lean_int(imm)), acc);
 }
 
 /// Emit a `.sibOp` Lean 4 `RawEncCheck` recording opcode, register, base, index, scale, and displacement.
+// local
 [[nodiscard]] AlVal xa_lean_push_sib(auto op, auto reg, auto base, auto idx, auto scale, auto disp, auto acc) {
   const auto p1 = xa_cat5(".sibOp ", xa_lean_nat(op), " ", xa_lean_nat(reg), " ");
   const auto p2 = xa_cat5(xa_lean_nat(base), " ", xa_lean_nat(idx), " ", xa_lean_nat(scale));
@@ -4560,30 +4682,35 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Emit a `.vexOp` Lean 4 `RawEncCheck` recording a 3-register AVX/VEX opcode and operand register indices.
+// local
 [[nodiscard]] AlVal xa_lean_push_vex(auto op, auto dst, auto src1, auto src2, auto acc) {
   const auto p1 = xa_cat5(".vexOp ", xa_lean_nat(op), " ", xa_lean_nat(dst), " ");
   return al_cons(xa_cat4(p1, xa_lean_nat(src1), " ", xa_lean_nat(src2)), acc);
 }
 
 /// Emit a `.vexImm` Lean 4 `RawEncCheck` recording a VEX opcode with an 8-bit immediate.
+// local
 [[nodiscard]] AlVal xa_lean_push_veximm(auto op, auto dst, auto src, auto imm8, auto acc) {
   const auto p1 = xa_cat5(".vexImm ", xa_lean_nat(op), " ", xa_lean_nat(dst), " ");
   return al_cons(xa_cat4(p1, xa_lean_nat(src), " ", xa_lean_nat(imm8)), acc);
 }
 
 /// Emit a `.aluImm32` Lean 4 `RawEncCheck` recording an ALU/TLS immediate instruction.
+// local
 [[nodiscard]] AlVal xa_lean_push_aluimm(auto op, auto dst, auto imm, auto acc) {
   const auto p1 = xa_cat5(".aluImm32 ", xa_lean_nat(op), " ", xa_lean_nat(dst), " ");
   return al_cons(al_cat(p1, xa_lean_int(imm)), acc);
 }
 
 /// Emit a `.shiftImm` Lean 4 `RawEncCheck` recording a shift-by-immediate instruction.
+// local
 [[nodiscard]] AlVal xa_lean_push_shiftimm(auto op, auto dst, auto imm, auto acc) {
   const auto p1 = xa_cat5(".shiftImm ", xa_lean_nat(op), " ", xa_lean_nat(dst), " ");
   return al_cons(al_cat(p1, xa_lean_int(imm)), acc);
 }
 
 /// Emit a `.movImm64` Lean 4 `RawEncCheck` recording a 64-bit immediate move.
+// local
 [[nodiscard]] AlVal xa_lean_push_movimm(auto dst, auto imm, auto acc) {
   return al_cons(xa_cat4(".movImm64 ", xa_lean_nat(dst), " ", xa_lean_int(imm)), acc);
 }
@@ -5107,6 +5234,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Format a non-empty list of Lean 4 check terms as an indented `[ ... ]` list literal.
+// local
 [[nodiscard]] AlVal xa_lean_fmt_items_loop(auto items, auto first, auto acc) {
   if (al_is_null(items)) {
     return xa_join_rev(al_cons("  ]\n", acc));
@@ -5121,6 +5249,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Format a list of Lean 4 `RawEncCheck` terms (or `[]` when empty).
+// local
 [[nodiscard]] AlVal xa_lean_fmt_checks(auto items) {
   if (al_is_null(items)) {
     return "  []\n";
@@ -5138,6 +5267,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Escape backslashes, quotes, and control characters when serializing IR string operands to S-expressions.
+// local
 [[nodiscard]] AlVal xa_ir_sexp_esc_loop(auto s, auto i, auto start, auto n, auto acc) {
   if (i >= n) {
     if (al_is_null(acc)) {
@@ -5199,6 +5329,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Format a single IR instruction argument (number, string, bool, or symbol) as S-expression text.
+// local
 [[nodiscard]] AlVal xa_ir_sexp_arg(auto v) {
   if (al_is_int(v)) {
     return al_str(v);
@@ -5228,6 +5359,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Format one IR instruction tuple as a single-line S-expression (summarizing opcode 48 ASCII blobs by byte length).
+// local
 [[nodiscard]] AlVal xa_ir_sexp_inst(auto ins) {
   const auto op = al_head(ins);
   if (op == int64_t{48}) {
@@ -5271,6 +5403,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Serialize a list of IR instructions into an S-expression list body.
+// local
 [[nodiscard]] AlVal xa_ir_sexp_list_loop(auto insts, auto acc) {
   if (al_is_null(insts)) {
     return xa_join_rev(al_cons(")", acc));
@@ -5302,6 +5435,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Return the byte length represented by one encoded assembler chunk (string, negative zero-fill, or packed word).
+// local
 [[nodiscard]] AlVal xa_enc_chunk_len(auto ch) {
   if (al_is_str(ch)) {
     return al_len(ch);
@@ -5322,6 +5456,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Verify every instruction's `xa-inst-size` prediction matches its actual `xa-enc-inst-raw` byte length and final `codeend`.
+// local
 [[nodiscard]] AlVal xa_check_enc_sizes_loop(auto insts, auto pos, auto codeend, auto tbl, auto idx) {
   if (al_is_null(insts)) {
     if (!(al_equal(pos, codeend))) {
@@ -5361,6 +5496,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// SHA-256 round constants.
+// local
 [[nodiscard]] AlVal xa_xif_sha_k() {
   return std::vector<AlVal>{
     int64_t{1116352408},
@@ -5431,11 +5567,13 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// 32-bit right rotation of `x` by `n`.
+// local
 [[nodiscard]] AlVal xa_xif_rotr(auto x, auto n) {
   return (al_shr(x, n) | al_shl((x & al_fx_sub(al_shl(int64_t{1}, n), int64_t{1})), al_fx_sub(int64_t{32}, n)));
 }
 
 /// Padded message of `s` as a byte vector (a multiple of 64 bytes).
+// local
 [[nodiscard]] AlVal xa_xif_sha_pad(auto s) {
   const auto n = al_len(s);
   const auto r0 = al_cons(int64_t{128}, xa_obj_unpack_str(s, int64_t{0}, n, nullptr));
@@ -5445,6 +5583,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Message schedule word `t` of the block at byte offset `off`, from the reversed list `ws` of words `0..t-1`.
+// local
 [[nodiscard]] AlVal xa_xif_sha_w(auto m, auto off, auto t, auto ws) {
   if (t < int64_t{16}) {
     return (al_shl(al_vec_ref(m, al_fx_add(off, al_fx_mul(int64_t{4}, t))), int64_t{24}) | (al_shl(al_vec_ref(m, al_fx_add(off, al_fx_add(al_fx_mul(int64_t{4}, t), int64_t{1}))), int64_t{16}) | (al_shl(al_vec_ref(m, al_fx_add(off, al_fx_add(al_fx_mul(int64_t{4}, t), int64_t{2}))), int64_t{8}) | al_vec_ref(m, al_fx_add(off, al_fx_add(al_fx_mul(int64_t{4}, t), int64_t{3}))))));
@@ -5460,6 +5599,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// The 64 schedule words of the block at `off`, in reverse order.
+// local
 [[nodiscard]] AlVal xa_xif_sha_sched(auto m, auto off, auto t, auto ws) {
   if (t >= int64_t{64}) {
     return ws;
@@ -5474,6 +5614,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Compression rounds `t..63` over the working state `st` (`(a b c d e f g h)`) with schedule vector `w`.
+// local
 [[nodiscard]] AlVal xa_xif_sha_rounds(auto st, auto w, auto t, auto k) {
   if (t >= int64_t{64}) {
     return st;
@@ -5511,6 +5652,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Pairwise 32-bit sums of state lists `xs` and `ys`.
+// local
 [[nodiscard]] AlVal xa_xif_sha_add(auto xs, auto ys, auto acc) {
   if (al_is_null(xs)) {
     return al_reverse(acc);
@@ -5524,6 +5666,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Hash state after the blocks of padded message `m` from byte offset `off`.
+// local
 [[nodiscard]] AlVal xa_xif_sha_blocks(auto m, auto off, auto hs, auto k) {
   if (off >= al_len(m)) {
     return hs;
@@ -5539,6 +5682,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Eight lowercase hex digits of the 32-bit word `x`, consed onto `acc` for xa-join-rev.
+// local
 [[nodiscard]] AlVal xa_xif_sha_hex8(auto x, auto i, auto acc) {
   if (i < int64_t{0}) {
     return acc;
@@ -5572,6 +5716,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Hex digits of every state word of `hs`, consed in order for xa-join-rev.
+// local
 [[nodiscard]] AlVal xa_xif_sha_hex_loop(auto hs, auto acc) {
   if (al_is_null(hs)) {
     return acc;
@@ -5588,6 +5733,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Field `(k ...)` of `abi-entry` record `m`, else nil.
+// local
 [[nodiscard]] AlVal xa_xif_abi_field(auto m, auto k) {
   if (!al_is_pair(m)) {
     return nullptr;
@@ -5599,6 +5745,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// True for an `(abi-entry ...)` record form.
+// local
 [[nodiscard]] AlVal xa_xif_abi_entry_p(auto m) {
   return (al_is_pair(m) &&
     al_is_sym(al_head(m)) &&
@@ -5606,6 +5753,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Record fields of `m` (after the head and the two names) without the `obj` field.
+// local
 [[nodiscard]] AlVal xa_xif_abi_no_obj(auto fs, auto acc) {
   if (al_is_null(fs)) {
     return al_reverse(acc);
@@ -5628,6 +5776,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// True when every element of `xs` is a rep symbol (`val`, `i64`, `f64`).
+// local
 [[nodiscard]] AlVal xa_xif_abi_reps_p(auto xs) {
   if (al_is_null(xs)) {
     return true;
@@ -5645,6 +5794,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// True when every element of `xs` is a dropped guard `(I FACT)` with a non-negative index.
+// local
 [[nodiscard]] AlVal xa_xif_abi_guards_p(auto xs) {
   if (al_is_null(xs)) {
     return true;
@@ -5661,6 +5811,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Count `(ngpr . nfp)` representations in rep list `rs`.
+// local
 [[nodiscard]] AlVal xa_xif_abi_cnt_reps(auto rs, auto ng, auto nf) {
   if (al_is_null(rs)) {
     return al_cons(ng, nf);
@@ -5672,6 +5823,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// True when `(k, tgt, ps, rs)` satisfies target-aware worker-kind representation consistency.
+// local
 [[nodiscard]] AlVal xa_xif_abi_worker_kind_ok_p(auto k, auto tgt, auto ps, auto rs) {
   const auto nrs = xa_list_len(rs);
   const auto nps = xa_list_len(ps);
@@ -5866,6 +6018,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// True for an interface item `(xif-meta (abi-entry ...))`.
+// local
 [[nodiscard]] AlVal xa_xif_abi_item_p(auto it) {
   return al_and(
     xa_xif_item_kind_p(it, "xif-meta"),
@@ -5882,6 +6035,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Items `items` without every stale `abi-entry` record (malformed, another ABI version, or a worker symbol that no
 /// longer matches the record), consed in order onto `acc`.
+// local
 [[nodiscard]] AlVal xa_xif_abi_entry_stale_loop(auto items, auto acc) {
   if (al_is_null(items)) {
     return al_reverse(acc);
@@ -5904,6 +6058,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// True when some item of `items` is an `abi-entry` record.
+// local
 [[nodiscard]] AlVal xa_xif_abi_any_p(auto items) {
   if (al_is_null(items)) {
     return nullptr;
@@ -5915,6 +6070,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Parse a non-negative decimal integer string into a fixnum (defaults to 0 on empty/non-digit input).
+// local
 [[nodiscard]] AlVal xa_xao_parse_uid_loop(auto s, auto i, auto n, auto acc) {
   if (i >= n) {
     return acc;
@@ -5934,6 +6090,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Convert a unit-index string argument into its non-negative integer unit id.
+// local
 [[nodiscard]] AlVal xa_xao_parse_uid(auto s) {
   if (al_is_str(s) && (al_len(s) > int64_t{0})) {
     return xa_xao_parse_uid_loop(s, int64_t{0}, al_len(s), int64_t{0});
@@ -5943,6 +6100,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Tail-recursively walk a worklist of form lists to test whether any `(import ...)` declaration appears.
+// local
 [[nodiscard]] AlVal xa_xao_unit_has_import_stk(auto stk) {
   if (al_is_null(stk)) {
     return nullptr;
@@ -5967,11 +6125,13 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Check whether a unit's top-level or module-body forms contain any `(import ...)` declaration.
+// local
 [[nodiscard]] AlVal xa_xao_unit_has_import_p(auto forms) {
   return xa_xao_unit_has_import_stk(al_list(forms));
 }
 
 /// Collect lowercase export names from `(export ...)` forms inside a module body into an AVL set.
+// local
 [[nodiscard]] AlVal xa_xao_mod_export_set(auto body, auto acc) {
   if (al_is_null(al_is_pair(body))) {
     return acc;
@@ -5988,6 +6148,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Insert each symbol in an `(export ...)` tail into `acc`.
+// local
 [[nodiscard]] AlVal xa_xao_mod_export_syms(auto xs, auto acc) {
   if (al_is_null(al_is_pair(xs))) {
     return acc;
@@ -6001,6 +6162,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Return true if any `defmacro` inside a module body is exported, malformed, reserved, nested, or macro-generating.
+// local
 [[nodiscard]] AlVal xa_xao_mod_body_exp_mac_p(auto body, auto exps) {
   if (al_is_null(al_is_pair(body))) {
     return nullptr;
@@ -6031,6 +6193,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Return true if `forms` contains any top-level, exported-module, nested, malformed, or macro-generating `defmacro`.
+// local
 [[nodiscard]] AlVal xa_xao_unit_has_exp_mac_p(auto forms) {
   if (al_is_null(al_is_pair(forms))) {
     return nullptr;
@@ -6082,6 +6245,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Collect top-level (non-module) public def/struct/data/type/defmacro names defined in a unit into a list of lowercase
 /// strings; macro names let a sibling's macro-time use of this unit's macro force the full prelude.
+// local
 [[nodiscard]] AlVal xa_xao_collect_pub_defs(auto forms, auto acc) {
   if (al_is_null(al_is_pair(forms))) {
     if (al_is_null(acc)) {
@@ -6164,6 +6328,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Record every non-local, non-special-form evaluated value/type reference from `todo` into AVL set `acc`.
+// local
 [[nodiscard]] AlVal xa_xao_collect_todo_ext_refs(auto todo, auto hmap, auto tmap, auto mmap, auto acc) {
   if (al_is_null(todo)) {
     return acc;

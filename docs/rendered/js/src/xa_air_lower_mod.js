@@ -65,6 +65,7 @@ function xaAirLCmodInStrListP(s, xs) {
 }
 
 /** Convert a compiler-module `struct:<name>` type string into its runtime tag symbol name `__struct_<name>`. */
+// local
 /** @param {string} pt @returns {string} */
 function xaAirLCmodTagSymName(pt) {
   const low = stringDowncase(pt);
@@ -88,6 +89,7 @@ function xaAirLCmodBodyExpr(body) {
 }
 
 /** Tail-recursively parse a non-empty unsigned decimal integer string, returning `nil` on invalid characters. */
+// local
 function xaAirLParseUintLoop(s, i, n, acc) {
   if ((i >= n)) {
     return acc;
@@ -102,6 +104,7 @@ function xaAirLParseUintLoop(s, i, n, acc) {
 }
 
 /** Parse a non-empty unsigned decimal string into an integer, or `nil` if empty or non-decimal. */
+// local
 function xaAirLParseUint(s) {
   if ((stringp(s) && (al_len(s) > 0n))) {
     return xaAirLParseUintLoop(s, 0n, al_len(s), 0n);
@@ -120,6 +123,7 @@ function xaAirLStripOptPfx(s) {
 }
 
 /** True when string `s` starts with prefix `p` and carries at least one byte after it. */
+// local
 function xaAirLVnPfxP(s, p) {
   return (al_bool((al_len(s) > al_len(p))) && al_equal(al_sub(s, 0n, al_len(p)), p));
 }
@@ -128,6 +132,7 @@ function xaAirLVnPfxP(s, p) {
  * Pair a length-indexed descriptor's AIR kind with the fixed length parsed from its `<N>` suffix, or nil
  * when the suffix is not a decimal count.
  */
+// local
 function xaAirLVnMk(kind, ns) {
   if (al_truthy(xaVecnSymSuffixP(ns))) {
     return cons(kind, null);
@@ -369,6 +374,7 @@ function xaAirLTyOptP(pt) {
  * Inner type of a normalized nullable type, accepting both the dotted `(cons 'opt inner)` spelling and the
  * `(list 'opt inner)` one.
  */
+// local
 function xaAirLTyOptInner(pt) {
   const d = tail(pt);
   if ((!pairp(d))) {
@@ -387,6 +393,7 @@ function xaAirLTyOptInner(pt) {
  * `(or ...)` members collapse into one list and every `(opt ...)` or `"opt:<inner>"` member contributes a
  * single `nil` short-circuit, so one guard chain covers the whole type.
  */
+// local
 function xaAirLTyFlattenLoop(stk, nullable, acc) {
   if ((stk === null)) {
     return cons(nullable, reverse(acc));
@@ -431,6 +438,7 @@ function xaAirLCmodMemberGuardExpr(varSym, m, cmod) {
  * Guard expressions of all union members in order, or nil as soon as one member has no synthesizable guard:
  * an unguardable member makes the union unconstrained, so no guard may be emitted for it at all.
  */
+// local
 function xaAirLCmodOrGuardLoop(varSym, ms, cmod, acc) {
   if ((ms === null)) {
     return reverse(acc);
@@ -448,6 +456,7 @@ function xaAirLCmodOrGuardLoop(varSym, ms, cmod, acc) {
  * Synthesize a source-level runtime guard expression for a normalized string type code (`opt:<inner>`,
  * `tup:<N>`, `pvec`, struct or ADT).
  */
+// local
 function xaAirLCmodStrGuardExpr(varSym, pt, cmod) {
   if (((al_len(pt) >= 5n) && al_equal(al_sub(pt, 0n, 4n), "opt:"))) {
     const inner = xaAirLStripOptPfx(pt);
@@ -511,6 +520,7 @@ function xaAirLCmodWrapRetGuard(body, rtype, cmod) {
  * Check whether any parameter in a compiler-module function signature requires a synthesized struct/ADT/union
  * runtime guard.
  */
+// local
 function xaAirLCmodHasStructParamP(ptypes, cmod) {
   if ((ptypes === null)) {
     return null;
@@ -631,6 +641,7 @@ function xaAirLCmodGuardReservedNames() {
  * Check whether any parameter name collides with the builtins/temporaries referenced by synthesized
  * struct/ADT guards.
  */
+// local
 /** @param {readonly unknown[]} params @returns {boolean} */
 function xaAirLCmodAnyReservedParamP(params) {
   if ((params === null)) {
@@ -647,6 +658,7 @@ function xaAirLCmodAnyReservedParamP(params) {
  * Generate fresh `__xa_gp<idx>` alpha-renamed parameter symbols so guard expressions cannot be shadowed
  * by user parameters.
  */
+// local
 /** @param {readonly unknown[]} params @param {bigint} idx @param {XaAirLSymList} acc @returns {XaAirLSymList} */
 function xaAirLCmodGuardFreshParams(params, idx, acc) {
   if ((params === null)) {
@@ -722,6 +734,7 @@ function xaAirLCmodGuardKindStr(s) {
 }
 
 /** Validate compiler-module function parameters and pair each name with its scalar AIR guard kind. */
+// local
 function xaAirLCmodCollectParams(ps, ptypes, allowbig, seen, rawsRev) {
   if ((ps === null)) {
     return xaAirOk(cons(reverse(rawsRev), seen));
@@ -747,6 +760,7 @@ function xaAirLCmodCollectParams(ps, ptypes, allowbig, seen, rawsRev) {
 }
 
 /** Convert a compiler-module function's list of declared capability strings into an AIR capability bitmask. */
+// local
 function xaAirLCmodCapsMask(dcaps, mask) {
   if ((dcaps === null)) {
     return xaAirOk(mask);
@@ -829,6 +843,7 @@ function xaAirLCmodStructRetGuardNonopt(pt, cmod) {
  * Structured guard descriptor for one flattened union member: a scalar AIR kind name, or the composite
  * descriptor of a struct, ADT, `pvec` or tuple member (nil when the member has no runtime guard).
  */
+// local
 function xaAirLCmodMemberRetGuard(m, cmod) {
   if (al_equal(m, 1n)) {
     return "fix";
@@ -843,6 +858,7 @@ function xaAirLCmodMemberRetGuard(m, cmod) {
  * Member descriptors of a union in order, or nil as soon as one member has no guard (which leaves the union
  * unconstrained, so no guard may be emitted for it).
  */
+// local
 function xaAirLCmodOrRetGuardLoop(ms, cmod, acc) {
   if ((ms === null)) {
     return reverse(acc);
@@ -1036,6 +1052,7 @@ function xaAirLCmodBuildDef(fname, frec, cmod, ftypes, fncaps, tfn) {
  * FBIP def slot `(rlin-names mlin-names [uret-tbl])`: the `-O2` linear-ownership parameter names, plus the module's
  * uniqueness table when any definition declares a `!T` signature, so a `!T`-returning call result updates in place.
  */
+// local
 function xaAirLCmodFbipSlot(fname, pnames, cmod) {
   const pn = (al_truthy(xaCmodO2P(cmod)) ? xaAirLCmodFbipPnamesLoop(fname, pnames, cmod, null, null) : null);
   const ut = xaCmodUtbl(cmod);
@@ -1053,6 +1070,7 @@ function xaAirLCmodFbipSlot(fname, pnames, cmod) {
  * Unique (`!T`) parameters `(pname uniq base)` of a definition from the uniqueness table (whose checker guarantees
  * affine use), for in-place updates (`xa-air-l-fbip-upd-lbl`).
  */
+// local
 function xaAirLCmodUniqParams(fname, params, cmod) {
   const uhit = xaUqUtblGet(fname, xaCmodUtbl(cmod));
   if (((uhit === null) || (!pairp(tail(uhit))))) {
@@ -1063,6 +1081,7 @@ function xaAirLCmodUniqParams(fname, params, cmod) {
 }
 
 /** Zip parameter names with their unique container kinds. */
+// local
 function xaAirLCmodUniqParamsLoop(params, puniqs, acc) {
   if (((params === null) || (!pairp(puniqs)))) {
     return reverse(acc);
@@ -1073,6 +1092,7 @@ function xaAirLCmodUniqParamsLoop(params, puniqs, acc) {
 }
 
 /** Struct guard descriptor (`xa-air-l-cmod-struct-ret-guard`) of each parameter's type, nil for the unguarded ones. */
+// local
 function xaAirLCmodParamDescs(params, ptypes, cmod, acc) {
   if ((params === null)) {
     return reverse(acc);
@@ -1086,6 +1106,7 @@ function xaAirLCmodParamDescs(params, ptypes, cmod, acc) {
  * fields can be read unchecked inside it (see `xa-air-l-known-raw-struct-nf`), and boxed ones `(pname 'st (nf . tag))`,
  * whose -O2 inlined accessor calls skip the shape test (see `xa-air-l-sacc-proven-p`).
  */
+// local
 function xaAirLCmodRawStructParams(params, ptypes, cmod, acc) {
   if (((params === null) || (!pairp(ptypes)))) {
     return reverse(acc);
@@ -1100,6 +1121,7 @@ function xaAirLCmodRawStructParams(params, ptypes, cmod, acc) {
  * Iterate over a compiler module's ordered function names to build normalized AIR def records and
  * signature entries.
  */
+// local
 function xaAirLCmodScanDefsLoop(names, funs, cmod, ftypes, fncaps, tfn, fnSigs, defsRev) {
   if ((names === null)) {
     return xaAirOk(cons(fnSigs, defsRev));
@@ -1124,6 +1146,7 @@ function xaAirLCmodScanDefsLoop(names, funs, cmod, ftypes, fncaps, tfn, fnSigs, 
 }
 
 /** Parse keyword-style `cmod` lowering options (`mod-name`, `pure-clo`, `ext-sigs`) from a property list. */
+// local
 function xaAirLCmodParsePlist(xs, mn, pc, es) {
   if (((xs === null) || (tail(xs) === null))) {
     return [mn, pc, es];
@@ -1174,6 +1197,7 @@ function xaAirLCmodParseOpts(opts) {
 }
 
 /** True for the kinds a `list` guard accepts (`pair`, `nil`, or the `list` union itself). */
+// local
 function xaAirLCwListKP(k) {
   return (
     al_equal(k, "pair") ||
@@ -1181,11 +1205,13 @@ function xaAirLCwListKP(k) {
   );
 }
 
+// local
 function xaAirLCwPlistKP(k) {
   return (al_equal(k, "nil") || (al_equal(k, "plist") || al_equal(k, "ppair")));
 }
 
 /** True for the kinds a `number` guard accepts (fixnum, bigint, int union, boxed `f64`, or the `number` union itself). */
+// local
 function xaAirLCwNumKP(k) {
   return (
     al_equal(k, "fix") ||
@@ -1203,6 +1229,7 @@ function xaAirLCwStP(k) {
 }
 
 /** True for an optional nullable kind `(O . inner)`. */
+// local
 function xaAirLCwOptP(k) {
   return (pairp(k) && al_eq(head(k), sym("o")));
 }
@@ -1233,6 +1260,7 @@ function xaAirLCwStPlainLen(k) {
  * AIR kind every value of struct/tuple kind `k` has: raw structs and length-indexed typed vectors keep their
  * own subtag kind, the others are plain vectors.
  */
+// local
 function xaAirLCwStBase(k) {
   if ((al_eq(head(k), sym("m")) || al_eq(head(k), sym("l")))) {
     return "map";
@@ -1252,6 +1280,7 @@ function xaAirLCwStBase(k) {
  * `tvec`), else `'none`. A `(or ...)` union admits values of several kinds at once, so it is deliberately
  * unknown here: no caller may read one concrete kind out of it, and no guard of it is ever proven redundant.
  */
+// local
 function xaAirLCwDescKindNonopt(d) {
   if (stringp(d)) {
     return d;
@@ -1294,6 +1323,7 @@ function xaAirLCwDescKind(d) {
  * True when every value of struct/tuple kind `k` passes the guard of struct/tuple kind `g`: equal kinds, an ADT tag
  * range inside `[base, base + nvars)`, or a plain-vec kind with exact length matching `(S tup n)`.
  */
+// local
 function xaAirLCwStSatP(k, g) {
   if (al_equal(k, g)) {
     return true;
@@ -1314,6 +1344,7 @@ function xaAirLCwStSatP(k, g) {
  * Join of two struct/tuple kinds: equal kind, hull of two ADT tag ranges (preserving equal length), ADT guard covering
  * a range, common exact plain-vec length `(S tup n)`, else join of their AIR kinds.
  */
+// local
 function xaAirLCwStJoin(a, b) {
   if (al_equal(a, b)) {
     return a;
@@ -1347,6 +1378,7 @@ function xaAirLCwStJoin(a, b) {
  * struct kinds). A length-indexed typed vector (`(S tvec "f64-vec" N)`) is NOT one: `f64-vec` .. `u8-vec` carry
  * their own header subtags and fail a plain `vec` check.
  */
+// local
 function xaAirLCwVecKP(k) {
   return (
     al_equal(k, "vec")
@@ -1384,6 +1416,7 @@ function xaAirLCwK1(k) {
 }
 
 /** Non-nil projection of a single-value kind (used for short-circuiting non-final `or` operands). */
+// local
 function xaAirLCwNonnil(k) {
   const k1 = xaAirLCwK1(k);
   if (al_equal(k1, "nil")) {
@@ -1400,6 +1433,7 @@ function xaAirLCwNonnil(k) {
 }
 
 /** Slotwise join of two multiple-value slot lists; a slot only one side has becomes `'none` (it may be padded). */
+// local
 function xaAirLCwJoinSlots(as, bs, acc) {
   if (((as === null) && (bs === null))) {
     return cons(sym("mv"), reverse(acc));
@@ -1411,6 +1445,7 @@ function xaAirLCwJoinSlots(as, bs, acc) {
 }
 
 /** Wrap a non-nil joined kind into `(O . j)` unless it is already unknown, multi-value, `nil`, or `list`. */
+// local
 function xaAirLCwWrapOpt(j) {
   if ((al_eq(j, sym("none")) || al_truthy(xaAirLCwMvP(j)))) {
     return sym("none");
@@ -1556,6 +1591,7 @@ function xaAirLCwSatP(k, g) {
  * so it must be classified as a tuple before the `pairp` arm (matching `xa-air-l-emit-quoted`); misreading it as
  * `"pair"` would elide a `pair` guard on a value that is really a boxed vector.
  */
+// local
 function xaAirLCwDatumKind(d) {
   if ((d === null)) {
     return "nil";
@@ -1701,6 +1737,7 @@ function xaAirLCwBiKind(bn, argc, kinds) {
  * Result kind of a direct call to `nm`: the kind of a single-value scalar return guard (which the callee checks on
  * every value it returns), else the kind inferred for an unguarded body (`ret-kinds`), else unknown.
  */
+// local
 function xaAirLCwRetKind(nm, ctx) {
   return xaAirLCwRetKindRk(xaSbGetVal(nm, al_vec_ref(ctx, 1n)), xaSbGetVal(nm, al_vec_ref(ctx, 4n)));
 }
@@ -1737,6 +1774,7 @@ function xaAirLCwAllSymlitP(ms) {
  * xa-air-l-cw-ret-kind for a callee whose signature `sig` and `ret-kinds` entry `rk` (nil when absent) the call site
  * already read. Signatures are lists and inferred kinds are never nil, so each read decides membership too.
  */
+// local
 function xaAirLCwRetKindRk(sig, rk) {
   const rg = (
     (pairp(sig) && pairp(tail(sig)) && pairp(tail(tail(sig))) && pairp(tail(tail(tail(sig)))))
@@ -1791,6 +1829,7 @@ function xaAirLCwCtxSet(ctx, i, v) {
  * Mark candidate (or hypothesis-eligible helper) `nm` as escaped (used as a value, shadowed, or called with a
  * mismatched arity). While logging inside `xa-air-l-cw-fix`, only records the event since `ctx[3]` is discarded.
  */
+// local
 function xaAirLCwEscape(nm, ctx) {
   if ((al_truthy(xaSbHasP(nm, al_vec_ref(ctx, 0n))) || al_truthy(xaCwhEligP(nm, ctx)))) {
     const lg = al_vec_ref(ctx, 7n);
@@ -1810,11 +1849,13 @@ function xaAirLCwEscape(nm, ctx) {
  * While inferring return kinds (`cur-fn` set), remember that the current function calls `nm` so a change of `nm`'s
  * inferred kind re-queues it.
  */
+// local
 function xaAirLCwNoteCall(nm, ctx) {
   return xaAirLCwNoteCallRk(nm, xaSbHasP(nm, al_vec_ref(ctx, 4n)), ctx);
 }
 
 /** xa-air-l-cw-note-call given whether `nm` has an inferred kind (`in-rk`). */
+// local
 function xaAirLCwNoteCallRk(nm, inRk, ctx) {
   const cur = al_vec_ref(ctx, 6n);
   if (((!stringp(cur)) || (!al_truthy(inRk)))) {
@@ -1833,6 +1874,7 @@ function xaAirLCwNoteCallRk(nm, inRk, ctx) {
  * Bind `nm` to kind `k` in a symbol-keyed closed-world scope `(vars . setq-set)` (unknown when the scope reassigns it);
  * binding a candidate's name shadows the function, so the candidate is conservatively escaped. Returns `(env . ctx)`.
  */
+// local
 function xaAirLCwBind(nm, k, env, ctx) {
   const sq = tail(env);
   const vm = head(env);
@@ -1850,6 +1892,7 @@ function xaAirLCwBind(nm, k, env, ctx) {
 }
 
 /** Bind a name list to a kind list in order (parallel `let`), returning `(env . ctx)`. */
+// local
 function xaAirLCwBindAll(names, kinds, env, ctx) {
   if ((names === null)) {
     return cons(env, ctx);
@@ -1860,6 +1903,7 @@ function xaAirLCwBindAll(names, kinds, env, ctx) {
 }
 
 /** Bind `lambda` or `mv-let` names (bare symbols or typed `(x T)` forms) as unknown kinds, returning `(env . ctx)`. */
+// local
 function xaAirLCwBindUnknown(ps, env, ctx) {
   if ((!pairp(ps))) {
     return cons(env, ctx);
@@ -1879,6 +1923,7 @@ function xaAirLCwBindUnknown(ps, env, ctx) {
  * Bind `mv-let`/`bind` names to the slots of producer kind `p`: per-slot kinds of a multiple-value kind, a single
  * value's kind for the first name, `'bot` for all when `p` yields nothing, and unknown otherwise. Returns `(env . ctx)`.
  */
+// local
 function xaAirLCwBindMv(vars, p, env, ctx) {
   if ((!pairp(vars))) {
     return cons(env, ctx);
@@ -1896,6 +1941,7 @@ function xaAirLCwBindMv(vars, p, env, ctx) {
  * Make the bound names among `names` unknown (variables a `lambda` body reassigns; captures are by value, so every
  * other captured variable keeps its kind).
  */
+// local
 function xaAirLCwForget(names, vm) {
   if ((names === null)) {
     return vm;
@@ -1909,6 +1955,7 @@ function xaAirLCwForget(names, vm) {
  * Kind of a symbol reference resolved like `xa-air-l-eval`; a candidate used as a value escapes. Returns `(k . ctx)`.
  * Scope kinds are never nil, so one lookup both finds a bound name and reads its kind.
  */
+// local
 function xaAirLCwSymKind(e, env, ctx) {
   const vk = (head(env).get(e) ?? null);
   if ((!(vk === null))) {
@@ -1938,6 +1985,7 @@ function xaAirLCwSymKind(e, env, ctx) {
  * Prepend a lazy `(evs exprs . env)` frame evaluating `exprs` left to right (xa-air-l-cw-run evaluates the first and
  * re-queues the rest), leaving one kind per expression on the kind stack.
  */
+// local
 function xaAirLCwPushArgs(exprs, env, ks) {
   if (pairp(exprs)) {
     return cons(cons(sym("evs"), cons(exprs, env)), ks);
@@ -1950,6 +1998,7 @@ function xaAirLCwPushArgs(exprs, env, ks) {
  * Prepend frames evaluating a body sequence (each non-final value popped) so only its last kind remains; an empty
  * body yields `nil`.
  */
+// local
 function xaAirLCwPushSeq(body, env, ks) {
   if ((body === null)) {
     return cons([sym("push"), "nil"], ks);
@@ -1959,6 +2008,7 @@ function xaAirLCwPushSeq(body, env, ks) {
 }
 
 /** Prepend the frames of a reversed body sequence; `last-p` marks the final expression, whose kind is kept. */
+// local
 function xaAirLCwPushSeqRev(rbody, env, ks, lastP) {
   if ((rbody === null)) {
     return ks;
@@ -1981,6 +2031,7 @@ function xaAirLCwTake(vs, n, acc) {
 }
 
 /** Pop `n` kinds and push their join. */
+// local
 function xaAirLCwPopJoin(vs, n, acc) {
   if (((n <= 0n) || (vs === null))) {
     return cons(acc, vs);
@@ -1990,6 +2041,7 @@ function xaAirLCwPopJoin(vs, n, acc) {
 }
 
 /** Builtin a call head resolves to (an `__xa_b_` alias, else a name no local or user function shadows), or nil. */
+// local
 function xaAirLCwBiHead(hd, env, ctx) {
   if (((hd === null) || (!symbolp(hd)))) {
     return null;
@@ -2011,6 +2063,7 @@ function xaAirLCwBiHead(hd, env, ctx) {
  * Narrow variable `x` to kind `k` in a symbol-keyed branch scope, keeping an already more precise kind and leaving
  * reassigned (`__xa_setq`) or unbound names alone.
  */
+// local
 function xaAirLCwNarrow(x, k, env) {
   const vm = head(env);
   const cur = (vm.get(x) ?? null);
@@ -2028,6 +2081,7 @@ function xaAirLCwNarrow(x, k, env) {
  * Branch scopes `(then-env . else-env)` of an atomic test: a builtin type predicate applied to a variable, or a bare
  * `list`-kinded variable (non-nil means `pair`); any other test refines nothing.
  */
+// local
 function xaAirLCwRefineAtom(tst, env, ctx) {
   if ((pairp(tst) &&
     (al_eq(head(tst), sym("__xa_raw_f64_struct_p")) ||
@@ -2090,6 +2144,7 @@ function xaAirLCwRefineAtom(tst, env, ctx) {
 }
 
 /** Then-scope of an `and` of tests: each atomic conjunct narrows the scope seen by the rest. */
+// local
 function xaAirLCwRefineAnd(conj, env, ctx) {
   if ((!pairp(conj))) {
     return env;
@@ -2099,6 +2154,7 @@ function xaAirLCwRefineAnd(conj, env, ctx) {
 }
 
 /** Branch scopes of a test: an atomic test, its builtin `null`/`not` negation (scopes swapped), or an `and` form. */
+// local
 function xaAirLCwRefine(tst, env, ctx) {
   const bn = ((pairp(tst) && al_truthy(xaAirProperListP(tst))) ? xaAirLCwBiHead(head(tst), env, ctx) : null);
   if (((al_equal(bn, "null") || al_equal(bn, "not")) &&
@@ -2114,6 +2170,7 @@ function xaAirLCwRefine(tst, env, ctx) {
 }
 
 /** Pair each `and` operand with its scope (narrowed by the atomic tests before it), in reverse order. */
+// local
 function xaAirLCwAndScopes(args, env, ctx, acc) {
   if ((!pairp(args))) {
     return acc;
@@ -2123,6 +2180,7 @@ function xaAirLCwAndScopes(args, env, ctx, acc) {
 }
 
 /** Prepend frames for reversed `(expr . scope)` pairs, popping every value but the last. */
+// local
 function xaAirLCwPushScopedRev(rpairs, ks, lastP) {
   if ((rpairs === null)) {
     return ks;
@@ -2136,6 +2194,7 @@ function xaAirLCwPushScopedRev(rpairs, ks, lastP) {
 }
 
 /** Prepend frames for reversed `or` operands, projecting each non-final result to its non-nil slot-0 kind. */
+// local
 function xaAirLCwPushOrRev(rargs, env, ks, lastP) {
   if ((rargs === null)) {
     return ks;
@@ -2145,6 +2204,7 @@ function xaAirLCwPushOrRev(rargs, env, ks, lastP) {
 }
 
 /** True when some `cond` clause always matches (an unshadowed `t`/`else`/`otherwise` test, or a literal test with a body). */
+// local
 function xaAirLCwCondHasDef(cls, env, fnSigs) {
   if ((cls === null)) {
     return null;
@@ -2166,6 +2226,7 @@ function xaAirLCwCondHasDef(cls, env, fnSigs) {
  * Prepend the frames of reversed `cond` clauses: a default yields its body (or `t`), a 1-element clause its test value,
  * any other clause its body (in the test's then-scope) after the popped test. Malformed clauses yield `'none`.
  */
+// local
 function xaAirLCwPushCondRev(rcls, env, ctx, ks) {
   if ((rcls === null)) {
     return ks;
@@ -2200,6 +2261,7 @@ function xaAirLCwPushCondRev(rcls, env, ctx, ks) {
 }
 
 /** Prepend the frames of reversed `case` clauses (keys are literal data; empty bodies yield `nil`). */
+// local
 function xaAirLCwPushCaseRev(rcls, env, ks) {
   if ((rcls === null)) {
     return ks;
@@ -2214,6 +2276,7 @@ function xaAirLCwPushCaseRev(rcls, env, ks) {
 }
 
 /** True when some `case` clause is a `t`/`else` default. */
+// local
 function xaAirLCwCaseHasDef(cls) {
   if ((cls === null)) {
     return null;
@@ -2225,6 +2288,7 @@ function xaAirLCwCaseHasDef(cls) {
 }
 
 /** Evaluate the next `let*` binding's right-hand side (bound by a `lets` frame), or queue the body once all are bound. */
+// local
 function xaAirLCwLetsStep(bs, body, env, ks, vs, ctx) {
   if ((bs === null)) {
     return xaAirLCwRun(xaAirLCwPushSeq(body, env, ks), vs, ctx);
@@ -2280,6 +2344,7 @@ function xaAirLCwThread(steps, env, ks, vs, ctx) {
  * Queue a call whose head symbol resolves like `xa-air-l-plan-call-opts`: `__xa_b_` alias, lexical closure, user
  * function (a direct call site, or an escape on an arity mismatch), then builtin.
  */
+// local
 function xaAirLCwEvCall(hd, args, argc, env, ks, vs, ctx) {
   if (head(env).has(hd)) {
     return xaAirLCwRun(xaAirLCwPushArgs(args, env, cons([sym("popn"), argc, sym("none")], ks)), vs, ctx);
@@ -2322,6 +2387,7 @@ function xaAirLCwPlen(xs, n) {
  * Dispatch a list form, mirroring the special forms of `xa-air-l-eval-call` (anything malformed yields `'none`, since
  * lowering rejects it anyway). `e` is a pair, so it is a proper list exactly when its argument list is.
  */
+// local
 function xaAirLCwEvList(e, env, ks, vs, ctx) {
   return xaAirLCwEvForm(e, xaAirLCwPlen(tail(e), 0n), env, ks, vs, ctx);
 }
@@ -2491,6 +2557,7 @@ function xaAirLCwEvForm(e, argc, env, ks, vs, ctx) {
 }
 
 /** Evaluate one AST expression of the closed-world walk: push its kind, or the frames computing it, and resume. */
+// local
 function xaAirLCwEv(e, env, ks, vs, ctx) {
   if ((e === null)) {
     return xaAirLCwRun(ks, cons("nil", vs), ctx);
@@ -2510,6 +2577,7 @@ function xaAirLCwEv(e, env, ks, vs, ctx) {
 }
 
 /** Elementwise AND of a candidate's guard proofs with whether each argument kind satisfies its parameter's guard. */
+// local
 function xaAirLCwAndProofs(pg, kinds, old, acc) {
   if ((pg === null)) {
     return reverse(acc);
@@ -2535,6 +2603,7 @@ function xaAirLCwAndProofs(pg, kinds, old, acc) {
  * Record one direct call of `nm` (argument kinds `kinds`, in order) against its hypotheses and, escaped or not, its
  * guard proofs, marking a candidate called (slot 12). While logging in `xa-air-l-cw-fix`, only appends the log event.
  */
+// local
 function xaAirLCwRecord(nm, kinds, ctx0) {
   const lg = al_vec_ref(ctx0, 7n);
   if ((!(lg === null))) {
@@ -2580,6 +2649,7 @@ function xaAirLCwK1All(ks, acc) {
  * True for the builtins whose xa-air-l-cw-bi-kind result reads their argument kinds (`vec-set`, `put`, `at`) or count
  * (`list`, `vec`); every other builtin's result kind depends on its name alone.
  */
+// local
 function xaAirLCwBiDepP(bn) {
   return (
     al_equal(bn, "put") ||
@@ -2600,6 +2670,7 @@ function xaAirLCwBiDepP(bn) {
  * Result kind of a builtin outside xa-air-l-cw-bi-dep-p through the context's per-module memo (result kinds are never
  * nil, so a nil read is a miss). Returns `(kind . ctx)`.
  */
+// local
 function xaAirLCwBiMemo(bn, ctx) {
   const hit = xaSbGetVal(bn, al_vec_ref(ctx, 8n));
   if ((!(hit === null))) {
@@ -2614,6 +2685,7 @@ function xaAirLCwBiMemo(bn, ctx) {
  * Frame interpreter of the closed-world walk over the continuation stack `ks` and kind stack `vs`, returning the final
  * `(vs . ctx)`; `ctx` is the closed-world context of xa-air-l-cw-ctx-set.
  */
+// local
 function xaAirLCwRun(ks, vs, ctx) {
   if ((ks === null)) {
     return cons(vs, ctx);
@@ -2713,6 +2785,7 @@ function xaAirLCwRun(ks, vs, ctx) {
 }
 
 /** Map each parameter's interned symbol to its runtime guard kind (unknown when unguarded or reassigned by `__xa_setq`). */
+// local
 /** @param {ReadonlyMap<unknown, unknown>} vm @unique vm: !map, -> !map @returns {ReadonlyMap<unknown, unknown>} */
 function xaAirLCwParamEnv(rnames, pguards, sq, vm) {
   if ((!pairp(rnames))) {
@@ -2726,6 +2799,7 @@ function xaAirLCwParamEnv(rnames, pguards, sq, vm) {
 }
 
 /** Mark candidates shadowed by a definition's parameter names as escaped. */
+// local
 function xaAirLCwMarkNames(rnames, ctx) {
   if ((!pairp(rnames))) {
     return ctx;
@@ -2761,6 +2835,7 @@ function xaAirLCwScanDefs(defs, sqs, ctx, bks) {
 }
 
 /** The setq name set (xa-air-l-scan-setq-names) of every definition body, in definition order. */
+// local
 function xaAirLCwSetqSets(defs, acc) {
   if ((defs === null)) {
     return reverse(acc);
@@ -2814,6 +2889,7 @@ function xaAirLCwBotKinds(names, acc) {
  * Push the forms of a body sequence onto the tail-self worklist as `(form . tail-p)` items: the last proper element
  * with flag `tl`, every other element (an improper tail atom included) non-tail.
  */
+// local
 function xaAirLCwTselfSeq(forms, tl, stk) {
   if ((forms === null)) {
     return stk;
@@ -2827,6 +2903,7 @@ function xaAirLCwTselfSeq(forms, tl, stk) {
 }
 
 /** Push every element of a (possibly improper) list onto the tail-self worklist as non-tail. */
+// local
 function xaAirLCwTselfAll(xs, stk) {
   if ((xs === null)) {
     return stk;
@@ -2838,6 +2915,7 @@ function xaAirLCwTselfAll(xs, stk) {
 }
 
 /** Push the clauses of a `cond` (test non-tail, body tail `tl`; a test-only or malformed clause wholly non-tail). */
+// local
 function xaAirLCwTselfCond(cls, tl, stk) {
   if ((!pairp(cls))) {
     return xaAirLCwTselfAll(cls, stk);
@@ -2852,6 +2930,7 @@ function xaAirLCwTselfCond(cls, tl, stk) {
 }
 
 /** Push the clauses of a `case` (literal keys skipped, body tail `tl`; a malformed clause wholly non-tail). */
+// local
 function xaAirLCwTselfCase(cls, tl, stk) {
   if ((!pairp(cls))) {
     return xaAirLCwTselfAll(cls, stk);
@@ -2869,6 +2948,7 @@ function xaAirLCwTselfCase(cls, tl, stk) {
  * Worklist of xa-air-l-cw-tail-self-p over `(form . tail-p)` items; nil at the first use of `self` that is not the head
  * of a tail-position call.
  */
+// local
 function xaAirLCwTselfLoop(stk, self) {
   if ((stk === null)) {
     return true;
@@ -2921,6 +3001,7 @@ function xaAirLCwTselfLoop(stk, self) {
  * Push every element of each `let` binding (name, type and right-hand side alike) onto the tail-self worklist as
  * non-tail, so a binding is never mistaken for a form headed by its name.
  */
+// local
 function xaAirLCwTselfBinds(bs, stk) {
   if ((!pairp(bs))) {
     if ((bs === null)) {
@@ -3057,6 +3138,7 @@ function xaAirLCwGuards(d) {
 }
 
 /** Zip scalar parameter guards with struct guard descriptors (a scalar guard wins; there is never both). */
+// local
 function xaAirLCwGuardsLoop(pg, sd, acc) {
   if (((pg === null) && (sd === null))) {
     return reverse(acc);
@@ -3132,6 +3214,7 @@ function xaAirLCwInitProofs(names, cands, acc) {
 }
 
 /** One `t` per element of `xs`. */
+// local
 function xaAirLCwTrues(xs, acc) {
   if ((xs === null)) {
     return acc;
@@ -3144,6 +3227,7 @@ function xaAirLCwTrues(xs, acc) {
  * Imported fact for guard kind `g`: `fix`, `(kind K)` for a concrete AIR kind, or nil for the `int`/`list`/`number`
  * unions, whose values span several kinds (a fixnum-only `fix` fact on an `int` would let a BigInt be read as one).
  */
+// local
 function xaAirLCwKindFact(g) {
   if (al_equal(g, "fix")) {
     return "fix";
@@ -3161,6 +3245,7 @@ function xaAirLCwKindFact(g) {
  * dropped by `xa-air-l-cw-rewrap-body`) and move its AIR kind onto the parameter spec as a fact (none for nullable `O`);
  * returns `(params . pguards)`.
  */
+// local
 function xaAirLCwRewriteParams(ps, cg, pg, proofs, pacc, gacc) {
   if ((ps === null)) {
     return cons(reverse(pacc), reverse(gacc));
@@ -3174,6 +3259,7 @@ function xaAirLCwRewriteParams(ps, cg, pg, proofs, pacc, gacc) {
 }
 
 /** Per-parameter flags: a struct/tuple/opt guard kind proven at every call site (its body-wrapping guard is dropped). */
+// local
 function xaAirLCwStDrops(cg, proofs, acc) {
   if ((cg === null)) {
     return reverse(acc);
@@ -3193,6 +3279,7 @@ function xaAirLCwStDrops(cg, proofs, acc) {
  * AIR refinement kind string for the inner type of a dropped `(O . inner)` parameter, or nil for unions
  * (the `int` union included: no single kind covers both a fixnum and a BigInt).
  */
+// local
 function xaAirLCwOptRefineKind(inner) {
   if (al_equal(inner, "fix")) {
     return "fix";
@@ -3215,6 +3302,7 @@ function xaAirLCwOptRefineKind(inner) {
  * Build extra `kst` entries for CW-dropped plain-vec (`(pn 104 len)`, plus `(pn 'st (nf . tag))` for an exact boxed
  * struct) and optional (`(pn 'opt kind)`) parameters.
  */
+// local
 function xaAirLCwDroppedKst(rnames, cg, proofs, acc) {
   if (((rnames === null) || (cg === null))) {
     return acc;
@@ -3244,6 +3332,7 @@ function xaAirLCwRewrapBody(sgi, drops, cmod) {
 }
 
 /** True when single return guard list `rg` of a one-value definition is satisfied by its body kind `bk`. */
+// local
 function xaAirLCwRetProvenP(rg, rc, bk) {
   return (
     pairp(rg)
@@ -3353,6 +3442,7 @@ function xaAirLCwRewriteDefs(defs, ctx, bks, cmod, tfn, acc) {
  * True when an AST body contains a form the raw-return lowering does not handle (`catch-return`, `return-val`,
  * `with-arena`, `__xa_setq`, `__xa_while`) anywhere (worklist walk).
  */
+// local
 function xaAirLRccBodyBadP(stk) {
   if ((stk === null)) {
     return null;
@@ -3380,6 +3470,7 @@ function xaAirLRccBodyBadP(stk) {
 }
 
 /** Push the last body form of each `cond`/`case` clause (clauses with a body only). */
+// local
 function xaAirLRccPushClauses(cls, stk) {
   if ((!pairp(cls))) {
     return stk;
@@ -3441,6 +3532,7 @@ function xaAirLRccTails(stk, fnSigs, acc) {
 }
 
 /** Every `lambda` form inside an AST (worklist walk), as a list. */
+// local
 function xaAirLRccLambdas(stk, acc) {
   if ((stk === null)) {
     return acc;
@@ -3475,6 +3567,7 @@ function xaAirLRccTailMap(defs, fnSigs, skip, acc) {
 }
 
 /** Record each lambda body's tail callees with caller "". */
+// local
 function xaAirLRccLamTails(lams, fnSigs, acc) {
   if ((lams === null)) {
     return acc;
@@ -3487,6 +3580,7 @@ function xaAirLRccLamTails(lams, fnSigs, acc) {
 }
 
 /** Add `caller` to the caller set of every callee in `callees`. */
+// local
 function xaAirLRccAddCallers(callees, caller, acc) {
   if ((callees === null)) {
     return acc;
@@ -3497,6 +3591,7 @@ function xaAirLRccAddCallers(callees, caller, acc) {
 }
 
 /** True when some caller in `callers` other than `self` is outside the raw-return set `rset`. */
+// local
 function xaAirLRccBadCallerP(callers, self, rset) {
   if ((callers === null)) {
     return null;
@@ -3508,6 +3603,7 @@ function xaAirLRccBadCallerP(callers, self, rset) {
 }
 
 /** One pass removing raw-return functions tail-called from outside the set; returns `(rset . changed)`. */
+// local
 function xaAirLRccRetPass(names, tmap, rset, changed) {
   if ((names === null)) {
     return cons(rset, changed);
@@ -3523,6 +3619,7 @@ function xaAirLRccRetPass(names, tmap, rset, changed) {
 }
 
 /** Greatest fixpoint of the raw-return set (bounded; on exhaustion no function returns raw). */
+// local
 function xaAirLRccRetFix(tmap, rset, iters) {
   if ((al_len(rset) === 0n)) {
     return rset;
@@ -3542,6 +3639,7 @@ function xaAirLRccRetFix(tmap, rset, iters) {
  * Parameter representation list of a live candidate: "f64" where its `f64` guard is proven at every call site and
  * the body never reassigns the parameter, else "val".
  */
+// local
 function xaAirLRccPtys(cg, proofs, rnames, sq, acc) {
   if ((cg === null)) {
     return reverse(acc);
@@ -3606,6 +3704,7 @@ function xaAirLRccCapPtys(ptys, k, acc) {
 }
 
 /** Applies xa-air-l-rcc-cap-ptys to every entry of a ptys map, dropping entries left with no raw position. */
+// local
 function xaAirLRccCapMap(ks, pm, k, acc) {
   if ((ks === null)) {
     return acc;
@@ -3620,6 +3719,7 @@ function xaAirLRccCapMap(ks, pm, k, acc) {
  * FP register budget is applied afterwards by xa-air-l-rcc-cap-map), and the raw-return seed set (single `f64`
  * return guard, one result, a body the lowering supports). Returns `(ptys-map . rset)`.
  */
+// local
 function xaAirLRccSeed(defs, ctx, pm, rset) {
   if ((defs === null)) {
     return cons(pm, rset);
@@ -3667,6 +3767,7 @@ function xaAirLRccSeed(defs, ctx, pm, rset) {
 }
 
 /** Canonical builtin name of a call head (`__xa_b_` alias prefix stripped), or nil when the head is not a symbol. */
+// local
 function xaAirLRccHead(e) {
   if ((pairp(e) && symbolp(head(e)))) {
     return xaBiName(symbolToString(head(e)));
@@ -3711,6 +3812,7 @@ function xaAirLRccF64OpClass(hn, fnSigs) {
  * True when an expression is statically an f64: a literal, a proven-f64 parameter (`fpar`), an f64 builtin result, or
  * a call to a function with a single `f64` return guard.
  */
+// local
 function xaAirLRccKnownF64P(e, fpar, fnSigs) {
   if (f64p(e)) {
     return true;
@@ -3789,6 +3891,7 @@ function xaAirLRccKnownF64P(e, fpar, fnSigs) {
 }
 
 /** Push each form of a body under lexical shadow map `shad`: the last with context `ctx`, the others with 'none. */
+// local
 function xaAirLRccPushBody(forms, ctx, shad, stk) {
   if ((!pairp(forms))) {
     return stk;
@@ -3800,6 +3903,7 @@ function xaAirLRccPushBody(forms, ctx, shad, stk) {
 }
 
 /** Push every element of a (possibly improper) list with context 'none under `shad`. */
+// local
 function xaAirLRccPushNone(xs, shad, stk) {
   if (pairp(xs)) {
     return xaAirLRccPushNone(tail(xs), shad, cons(cons(head(xs), cons(sym("none"), shad)), stk));
@@ -3812,6 +3916,7 @@ function xaAirLRccPushNone(xs, shad, stk) {
  * Push the bodies of `cond` clauses (tests 'none, bodies per `xa-air-l-rcc-push-body`), or of `case` clauses when
  * `case-p` (keys are data), under `shad`.
  */
+// local
 function xaAirLRccPushClausesCtx(cls, ctx, caseP, shad, stk) {
   if ((!pairp(cls))) {
     return stk;
@@ -3828,6 +3933,7 @@ function xaAirLRccPushClausesCtx(cls, ctx, caseP, shad, stk) {
  * True when every value `stk` can produce is statically an f64: the arms of `if`/`cond` and the last form of a
  * `let`/`let*`/`progn` are followed (worklist walk), each leaf passing `xa-air-l-rcc-known-f64-p`.
  */
+// local
 function xaAirLRccKnownF64TailsP(stk, fpar, fnSigs) {
   if ((stk === null)) {
     return true;
@@ -3852,6 +3958,7 @@ function xaAirLRccKnownF64TailsP(stk, fpar, fnSigs) {
  * The last body form of every `cond` clause pushed onto `stk`; a clause without a body or a final clause other than
  * `t`/`else` makes the `cond` able to yield nil, so it pushes nil (never an f64).
  */
+// local
 function xaAirLRccCondTails(cls, stk) {
   if ((!pairp(cls))) {
     return cons(null, stk);
@@ -3872,6 +3979,7 @@ function xaAirLRccCondTails(cls, stk) {
  * 'f64 (a binary operand needs every value of the other operand statically f64, else the cold runtime fallback reads
  * the box), the others 'none.
  */
+// local
 function xaAirLRccPushF64Args(args, cls, fpar, fnSigs, shad, stk) {
   if (((cls === 2n) && pairp(args) && pairp(tail(args)) && (tail(tail(args)) === null))) {
     const a = head(args);
@@ -3902,6 +4010,7 @@ function xaAirLRccPushF64Args(args, cls, fpar, fnSigs, shad, stk) {
  * Push the arguments of a raw-convention call under `shad`: one at a raw-`f64` position gets context 'f64 (the caller
  * unboxes it), the others 'none.
  */
+// local
 function xaAirLRccPushCallArgs(args, ptys, shad, stk) {
   if ((!pairp(args))) {
     return stk;
@@ -3954,6 +4063,7 @@ function xaAirLRccPushLet(bs, star, body, tl, p, shad, oshad, stk) {
  * of an `if`/`cond` and the tail of a `let` in such a position), so H->L lowering never re-boxes `p` and preserves `eq`
  * object identity. Worklist items are `(expr ctx . shad)`.
  */
+// local
 function xaAirLRccUsesOkP(stk, p, rraw, fpar, pm, fnSigs) {
   if ((stk === null)) {
     return true;
@@ -4024,6 +4134,7 @@ function xaAirLRccUsesOkP(stk, p, rraw, fpar, pm, fnSigs) {
  * True for a 3-argument `f64-vec-set` / `f32-vec-set` builtin call, whose lane value H->L lowering stores unboxed
  * (the packed setter's cold path re-boxes it), so a raw `f64` parameter in that position needs no box.
  */
+// local
 function xaAirLRccFsetP(hn, args, fnSigs) {
   return (
     (
@@ -4044,6 +4155,7 @@ function xaAirLRccFsetP(hn, args, fnSigs) {
 }
 
 /** Push the operands of a packed f64/f32 setter under `shad`: the vector and index with context 'none, the lane value 'f64. */
+// local
 function xaAirLRccPushSetArgs(args, shad, stk) {
   return cons(
     cons(nth(2n, args), cons(sym("f64"), shad)),
@@ -4055,6 +4167,7 @@ function xaAirLRccPushSetArgs(args, shad, stk) {
 }
 
 /** Push every element of a list with context `ctx` under `shad` (the branches of an `if`). */
+// local
 function xaAirLRccPushNoneCtx(xs, ctx, shad, stk) {
   if (pairp(xs)) {
     return xaAirLRccPushNoneCtx(tail(xs), ctx, shad, cons(cons(head(xs), cons(ctx, shad)), stk));
@@ -4064,6 +4177,7 @@ function xaAirLRccPushNoneCtx(xs, ctx, shad, stk) {
 }
 
 /** Proven-f64 parameter names of a function: the source names at the `f64` positions of `ptys`. */
+// local
 function xaAirLRccFpar(names, ptys, acc) {
   if (((names === null) || (ptys === null))) {
     return acc;
@@ -4073,6 +4187,7 @@ function xaAirLRccFpar(names, ptys, acc) {
 }
 
 /** Re-check each raw position of one function's representation list under parameter shadow map `shad0`; returns the new list. */
+// local
 function xaAirLRccRecheck(names, ptys, body, rraw, fpar, pm, fnSigs, shad0, acc) {
   if ((ptys === null)) {
     return reverse(acc);
@@ -4087,6 +4202,7 @@ function xaAirLRccRecheck(names, ptys, body, rraw, fpar, pm, fnSigs, shad0, acc)
 }
 
 /** One pass of the raw-parameter profitability fixpoint over `defs`; returns `(pm . changed)`. */
+// local
 function xaAirLRccParamPass(defs, pm0, pm, rset, fpars, fnSigs, changed) {
   if ((defs === null)) {
     return cons(pm, changed);
@@ -4105,6 +4221,7 @@ function xaAirLRccParamPass(defs, pm0, pm, rset, fpars, fnSigs, changed) {
 }
 
 /** Greatest fixpoint of raw parameter positions (bounded; on exhaustion no parameter is raw). */
+// local
 function xaAirLRccParamFix(defs, pm, rset, fpars, fnSigs, iters) {
   if ((al_len(pm) === 0n)) {
     return pm;
@@ -4124,6 +4241,7 @@ function xaAirLRccParamFix(defs, pm, rset, fpars, fnSigs, iters) {
  * Statically-f64 name sets of every function in `pm`: its proven-f64 parameters plus the let-bound names
  * xa-air-l-rcc-let-fpar finds through select chains up to 32 locals deep (a 4-way heap sift-down tournament is 6 deep).
  */
+// local
 function xaAirLRccFpars(defs, pm, fnSigs, acc) {
   if ((defs === null)) {
     return acc;
@@ -4149,6 +4267,7 @@ function xaAirLRccFpars(defs, pm, fnSigs, acc) {
  * such a local counts as an unboxed use. A bounded fixpoint follows chains of such locals one link per pass, stopping at
  * a pass that adds nothing; a name bound anywhere to something else stays out. Only profitability depends on it.
  */
+// local
 /** @param {bigint} iters */
 function xaAirLRccLetFpar(body, fpar, fnSigs, iters) {
   const r = xaAirLRccLetScan([body], fpar, fnSigs, new Map(), new Map());
@@ -4161,6 +4280,7 @@ function xaAirLRccLetFpar(body, fpar, fnSigs, iters) {
 }
 
 /** Adds the names of `ks` absent from `bad` to `fpar`. */
+// local
 function xaAirLRccLetMerge(ks, bad, fpar) {
   if ((ks === null)) {
     return fpar;
@@ -4175,6 +4295,7 @@ function xaAirLRccLetMerge(ks, bad, fpar) {
  * Worklist walk over expressions `stk` classifying every `let` / `let*` binding name as statically f64 (`good`) or
  * not (`bad`); returns `(good . bad)`.
  */
+// local
 function xaAirLRccLetScan(stk, fpar, fnSigs, good, bad) {
   if ((stk === null)) {
     return cons(good, bad);
@@ -4200,6 +4321,7 @@ function xaAirLRccLetScan(stk, fpar, fnSigs, good, bad) {
  * Classifies the bindings `bs` of one `let` (see xa-air-l-rcc-let-scan), pushing their inits and the body forms `body`
  * onto `stk`; returns `(good bad stk)`.
  */
+// local
 function xaAirLRccLetBinds(bs, fpar, fnSigs, good, bad, body, stk) {
   if ((!pairp(bs))) {
     return [good, bad, xaAirLRccPushAll(body, stk)];
@@ -4257,6 +4379,7 @@ function xaAirLRccApply(defs, ctx, fcap, fnSigs) {
 }
 
 /** Names of `xs` plus the keys of `m` not already in `xs`. */
+// local
 function xaAirLRccUnion(xs, m) {
   return xaAirLRccUnionLoop(mapKeys(m), xaAirLRccNameSet(xs, new Map()), xs);
 }
@@ -4271,6 +4394,7 @@ function xaAirLRccNameSet(xs, acc) {
 }
 
 /** Append the names not in `seen`. */
+// local
 function xaAirLRccUnionLoop(ks, seen, acc) {
   if ((ks === null)) {
     return acc;
@@ -4292,6 +4416,7 @@ function xaAirLRccOf(nm, fnSigs) {
 }
 
 /** True when at least one non-entry definition carries a single-value return guard eligible for return-guard elision. */
+// local
 function xaAirLCwAnyRetguardP(defs, tfn) {
   if ((defs === null)) {
     return null;
@@ -4358,6 +4483,7 @@ function xaAirLCwApply(sd, cmod, tfn) {
  * True for a single return guard descriptor the inline accessor can test without trapping: none, or one descriptor
  * `xa-air-l-sacc-gk-ok-p` accepts.
  */
+// local
 function xaAirLSaccRgOkP(rgs) {
   if ((rgs === null)) {
     return true;
@@ -4376,6 +4502,7 @@ function xaAirLSaccRgOkP(rgs) {
  * or `num`, a boxed or raw struct, an ADT, a `pvec`, a tuple, a typed length-indexed vector, a singleton symbol, or a
  * nullable or union of such descriptors. An untestable kind name stays excluded (the two forms would disagree).
  */
+// local
 function xaAirLSaccGkOkP(gk) {
   if (stringp(gk)) {
     return al_or(xaAirLGkIntP(gk), () => xaAirLKindTestableP(xaAirLGkExpand(gk)));
@@ -4411,6 +4538,7 @@ function xaAirLSaccGkOkP(gk) {
 }
 
 /** True when every member of a union guard's (proper) member list passes `xa-air-l-sacc-gk-ok-p`. */
+// local
 function xaAirLSaccGksOkP(ms) {
   if ((ms === null)) {
     return true;
@@ -4427,6 +4555,7 @@ function xaAirLSaccGksOkP(ms) {
  * Field slot `k` when the single-form body `body` of a one-parameter definition is `(vec-ref p k)` on its parameter
  * `p` (the builtin, unshadowed by a definition or the parameter of that name) with a fixnum literal `k`, else nil.
  */
+// local
 function xaAirLSaccBodySlot(params, body, fnSigs) {
   if (((!pairp(params)) || (!(tail(params) === null)) || (!pairp(body)) || (!(tail(body) === null)))) {
     return null;
@@ -4488,6 +4617,7 @@ function xaAirLSaccEntry(d, fnSigs, cmod) {
 }
 
 /** Mark the signature of every inlinable boxed struct field accessor among `defs` with its descriptor. */
+// local
 function xaAirLSaccSigs(defs, fnSigs, cmod) {
   if ((defs === null)) {
     return fnSigs;
@@ -4520,6 +4650,7 @@ function xaAirLSaccSigs(defs, fnSigs, cmod) {
  * Add -O2 accessor descriptors to the `(fn-sigs defs)` scan result; unchanged without -O2 or types, and in
  * instrumented builds (`--trace`, `--profile`, `--check-contracts`), which keep every call as written.
  */
+// local
 function xaAirLSaccApply(sd, cmod) {
   if (((!al_truthy(xaCmodO2P(cmod))) ||
     (xaCmodTyptbl(cmod) === null) ||
@@ -4550,6 +4681,7 @@ function xaAirLBceApply(sd, cmod) {
 }
 
 /** Rebuild every definition record that has a `bcetbl` entry. */
+// local
 function xaAirLBceDefs(defs, bt, acc) {
   if ((defs === null)) {
     return reverse(acc);
@@ -4561,6 +4693,7 @@ function xaAirLBceDefs(defs, bt, acc) {
 }
 
 /** One definition record with its parameter specs (slot 1) extended by entry `(ge0s lelens eqls lenks)`. */
+// local
 function xaAirLBceDef(d, ent) {
   const groups = xaAirLBceClasses(nth(2n, ent), null);
   return cons(
@@ -4570,6 +4703,7 @@ function xaAirLBceDef(d, ent) {
 }
 
 /** Group the parameter names linked by equal-length pairs `prs` into disjoint, transitively closed classes. */
+// local
 function xaAirLBceClasses(prs, groups) {
   if ((prs === null)) {
     return groups;
@@ -4579,6 +4713,7 @@ function xaAirLBceClasses(prs, groups) {
 }
 
 /** Merge the classes of names `a` and `b`. */
+// local
 function xaAirLBceLink(a, b, groups) {
   const ga = xaAirLBceGroupOf(a, groups);
   const gb = xaAirLBceGroupOf(b, groups);
@@ -4593,6 +4728,7 @@ function xaAirLBceLink(a, b, groups) {
 }
 
 /** The class containing `nm`, else nil. */
+// local
 function xaAirLBceGroupOf(nm, groups) {
   if ((groups === null)) {
     return null;
@@ -4604,6 +4740,7 @@ function xaAirLBceGroupOf(nm, groups) {
 }
 
 /** `groups` without classes `ga` and `gb`. */
+// local
 function xaAirLBceDropGroups(groups, ga, gb, acc) {
   if ((groups === null)) {
     return reverse(acc);
@@ -4615,6 +4752,7 @@ function xaAirLBceDropGroups(groups, ga, gb, acc) {
 }
 
 /** Index of the class containing `nm` in `groups`, else nil. */
+// local
 function xaAirLBceGroupIdx(nm, groups, i) {
   if ((groups === null)) {
     return null;
@@ -4637,6 +4775,7 @@ function xaAirLBceAssoc(nm, al) {
 }
 
 /** Parameter specs `(name type facts)` with the facts of each name added. */
+// local
 function xaAirLBceParams(ps, ge0s, lenks, groups, acc) {
   if ((ps === null)) {
     return reverse(acc);
@@ -4705,6 +4844,7 @@ function xaAirLScanCmod(cmod0, topFn, extSigs) {
  * Marks every definition of an `-O2` module for the AIR-L loop pass (field 14: `'acr-preempt` under preemptive ACR,
  * else `t`, wasm32 included via SIMD128); lowering turns it into function attributes.
  */
+// local
 function xaAirLLoopOptApply(sd, cmod) {
   const lo0 = (
     al_truthy(xaCmodO2P(cmod))
@@ -4727,6 +4867,7 @@ function xaAirLLoopOptApply(sd, cmod) {
 }
 
 /** Tail-recursive definition loop of xa-air-l-loop-opt-apply. */
+// local
 function xaAirLLoopOptDefs(defs, tag, acc) {
   if ((defs === null)) {
     return reverse(acc);
@@ -4796,6 +4937,7 @@ function xaAirLLowerModCmodOpts(cmod, topFn, opts) {
 }
 
 /** Public API: lower module forms to AIR-H with a custom entry function name and pure-closure verification flag. */
+// local
 function xaAirLowerModFormsOpts(modName, forms, topFnName, pureCloVerified) {
   return xaAirLowerModFormsExt(modName, forms, topFnName, pureCloVerified, null);
 }
@@ -4806,6 +4948,7 @@ function xaAirLowerModForms(modName, forms, topFnName) {
 }
 
 /** Public API: lower module forms to AIR-H using the default `xa_main` entry function name. */
+// local
 function xaAirLowerForms(modName, forms) {
   return xaAirLowerModForms(modName, forms, "xa_main");
 }

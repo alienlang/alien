@@ -51,7 +51,8 @@ pub fn xa_dw_uleb(v: Val) -> Val {
 }
 
 /// Push the SLEB128 encoding of an integer onto a reversed byte list.
-pub fn xa_dw_sleb_rev(v: Val, acc: Val) -> Val {
+// local
+fn xa_dw_sleb_rev(v: Val, acc: Val) -> Val {
     let lo = (v & 127);
     let hi = (v >> 7);
     let done = (((hi == 0) && ((lo & 64) == 0)) || ((hi == -1) && (!((lo & 64) == 0))));
@@ -96,7 +97,8 @@ pub fn xa_dw_zeros(n: Val) -> Val {
 }
 
 /// Grow a zero string geometrically until it covers `n` bytes.
-pub fn xa_dw_zeros_loop(n: Val, z: Val) -> Val {
+// local
+fn xa_dw_zeros_loop(n: Val, z: Val) -> Val {
     if (z.len() >= n) {
         (&z[0..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
     } else {
@@ -120,7 +122,8 @@ pub fn xa_dw_digits(s: Val, i: Val) -> Val {
 }
 
 /// Accumulate decimal digits of `s[i..n)` into `acc`.
-pub fn xa_dw_digits_loop(s: Val, i: Val, n: Val, acc: Val) -> Val {
+// local
+fn xa_dw_digits_loop(s: Val, i: Val, n: Val, acc: Val) -> Val {
     if (i >= n) {
         acc
     } else {
@@ -144,7 +147,8 @@ pub fn xa_dw_skip_ws(s: Val, i: Val, n: Val) -> Val {
 }
 
 /// Index just past the terminator `term` of a string or bar symbol whose body starts at `i` (escapes skip a byte).
-pub fn xa_dw_skip_delim(s: Val, i: Val, n: Val, term: Val) -> Val {
+// local
+fn xa_dw_skip_delim(s: Val, i: Val, n: Val, term: Val) -> Val {
     if (i >= n) {
         n
     } else if (al_at(s, i) == 92) {
@@ -200,7 +204,8 @@ pub fn xa_dw_skip_datum(s: Val, i: Val, n: Val, depth: Val) -> Val {
 }
 
 /// Decode the escapes of a bar-symbol body as the reader does (`xa-std-unesc`: `\n`, `\t`, `\r`, else the byte itself).
-pub fn xa_dw_unbar(s: Val, i: Val, n: Val, acc: Val) -> Val {
+// local
+fn xa_dw_unbar(s: Val, i: Val, n: Val, acc: Val) -> Val {
     if (i >= n) {
         xa_dw_join(reverse(acc))
     } else if ((al_at(s, i) == 92) && (al_wrap((i + 1)) < n)) {
@@ -214,7 +219,8 @@ pub fn xa_dw_unbar(s: Val, i: Val, n: Val, acc: Val) -> Val {
 }
 
 /// The symbol token at or after `i` as `(downcased-text . end)`, or nil when the next datum is not a symbol.
-pub fn xa_dw_read_sym(s: Val, i: Val, n: Val) -> Val {
+// local
+fn xa_dw_read_sym(s: Val, i: Val, n: Val) -> Val {
     let j = xa_dw_skip_ws(s, i, n);
     if (j >= n) {
         None
@@ -230,7 +236,8 @@ pub fn xa_dw_read_sym(s: Val, i: Val, n: Val) -> Val {
 }
 
 /// The name of a definition whose header follows `i`: a plain symbol, or the first symbol of a generic header list.
-pub fn xa_dw_read_def_name(s: Val, i: Val, n: Val) -> Val {
+// local
+fn xa_dw_read_def_name(s: Val, i: Val, n: Val) -> Val {
     let j = xa_dw_skip_ws(s, i, n);
     if ((j < n) && (al_at(s, j) == 40)) {
         let r = xa_dw_read_sym(s, al_wrap((j + 1)), n);
@@ -255,7 +262,8 @@ pub fn xa_dw_def_head_p(hd: Val) -> Val {
 }
 
 /// True for a head that declares rather than runs code (it does not start the top-level init code).
-pub fn xa_dw_decl_head_p(hd: Val) -> Val {
+// local
+fn xa_dw_decl_head_p(hd: Val) -> Val {
     al_or(
         xa_dw_def_head_p(hd),
         || (
@@ -293,7 +301,8 @@ pub fn xa_dw_decl_head_p(hd: Val) -> Val {
 }
 
 /// Generated function names of a struct with fields `fields`: constructor, predicate, accessors and updaters.
-pub fn xa_dw_struct_names(nm: Val, fields: Val, acc: Val) -> Val {
+// local
+fn xa_dw_struct_names(nm: Val, fields: Val, acc: Val) -> Val {
     if fields.is_none() {
         cons(concat("make-", nm), cons(concat(nm, "-p"), acc))
     } else {
@@ -303,7 +312,8 @@ pub fn xa_dw_struct_names(nm: Val, fields: Val, acc: Val) -> Val {
 }
 
 /// Field names of the struct field specs from `i` up to the form's closing parenthesis (unwrapping grouped `((f T) ...)`).
-pub fn xa_dw_struct_fields(s: Val, i: Val, n: Val, acc: Val) -> Val {
+// local
+fn xa_dw_struct_fields(s: Val, i: Val, n: Val, acc: Val) -> Val {
     let j = xa_dw_skip_ws(s, i, n);
     if ((j >= n) || (al_at(s, j) == 41)) {
         reverse(acc)
@@ -327,7 +337,8 @@ pub fn xa_dw_struct_fields(s: Val, i: Val, n: Val, acc: Val) -> Val {
 }
 
 /// Record `(name . off)` for every name in `names`, each qualified by `pfx`.
-pub fn xa_dw_add_names(names: Val, pfx: Val, off: Val, acc: Val) -> Val {
+// local
+fn xa_dw_add_names(names: Val, pfx: Val, off: Val, acc: Val) -> Val {
     if names.is_none() {
         acc
     } else {
@@ -337,7 +348,8 @@ pub fn xa_dw_add_names(names: Val, pfx: Val, off: Val, acc: Val) -> Val {
 
 /// Entries of one list form starting at `j` whose head symbol `hd` ends at `he`: a definition's name, a struct's
 /// generated names, or nothing.
-pub fn xa_dw_form_entries(s: Val, n: Val, j: Val, hd: Val, he: Val, pfx: Val, acc: Val) -> Val {
+// local
+fn xa_dw_form_entries(s: Val, n: Val, j: Val, hd: Val, he: Val, pfx: Val, acc: Val) -> Val {
     if al_truthy(&(xa_dw_def_head_p(hd))) {
         let nm = xa_dw_read_def_name(s, he, n);
         if nm.is_none() {
@@ -371,7 +383,8 @@ pub fn xa_dw_form_entries(s: Val, n: Val, j: Val, hd: Val, he: Val, pfx: Val, ac
 
 /// Generated function names of the variants of a `data` form from `i` to its closing parenthesis: each variant's
 /// constructor and `-p` predicate, and a `<variant>-<field>` accessor per field.
-pub fn xa_dw_data_names(s: Val, i: Val, n: Val, acc: Val) -> Val {
+// local
+fn xa_dw_data_names(s: Val, i: Val, n: Val, acc: Val) -> Val {
     let j = xa_dw_skip_ws(s, i, n);
     if ((j >= n) || (al_at(s, j) == 41)) {
         acc
@@ -389,7 +402,8 @@ pub fn xa_dw_data_names(s: Val, i: Val, n: Val, acc: Val) -> Val {
 }
 
 /// Accessor names `<variant>-<field>` of a variant's fields.
-pub fn xa_dw_variant_names(v: Val, fields: Val, acc: Val) -> Val {
+// local
+fn xa_dw_variant_names(v: Val, fields: Val, acc: Val) -> Val {
     if fields.is_none() {
         acc
     } else {
@@ -400,7 +414,8 @@ pub fn xa_dw_variant_names(v: Val, fields: Val, acc: Val) -> Val {
 /// Entries of an `(impl (Trait type) (def method ...) ...)` form whose header follows `he`: each method's
 /// `__xat_impl_<trait>_<type>_<method>` helper (named by the compiler's own `xa-tr-impl-name`) at its `def`. A
 /// structured target type, or any other shape, adds nothing (the unnamed-function fallback lines those helpers).
-pub fn xa_dw_impl_entries(s: Val, n: Val, he: Val, acc: Val) -> Val {
+// local
+fn xa_dw_impl_entries(s: Val, n: Val, he: Val, acc: Val) -> Val {
     let k = xa_dw_skip_ws(s, he, n);
     if (!((k < n) && (al_at(s, k) == 40))) {
         acc
@@ -416,7 +431,8 @@ pub fn xa_dw_impl_entries(s: Val, n: Val, he: Val, acc: Val) -> Val {
 }
 
 /// Method entries of an impl body from `i` to its closing parenthesis.
-pub fn xa_dw_impl_methods(s: Val, i: Val, n: Val, tr: Val, ty: Val, acc: Val) -> Val {
+// local
+fn xa_dw_impl_methods(s: Val, i: Val, n: Val, tr: Val, ty: Val, acc: Val) -> Val {
     let j = xa_dw_skip_ws(s, i, n);
     if ((j >= n) || (al_at(s, j) == 41)) {
         acc
@@ -434,7 +450,8 @@ pub fn xa_dw_impl_methods(s: Val, i: Val, n: Val, tr: Val, ty: Val, acc: Val) ->
 }
 
 /// Scan the body forms of `(module m ...)` from `i` to its closing parenthesis, qualifying names with `pfx`.
-pub fn xa_dw_scan_module(s: Val, i: Val, n: Val, pfx: Val, acc: Val) -> Val {
+// local
+fn xa_dw_scan_module(s: Val, i: Val, n: Val, pfx: Val, acc: Val) -> Val {
     let j = xa_dw_skip_ws(s, i, n);
     if ((j >= n) || (al_at(s, j) == 41)) {
         acc
@@ -449,7 +466,8 @@ pub fn xa_dw_scan_module(s: Val, i: Val, n: Val, pfx: Val, acc: Val) -> Val {
 /// Scan the top-level data from `i`: returns `#(entries first-init-offset forms)`, entries being reversed
 /// `(name . offset)` pairs, first-init-offset the first top-level datum that is not a declaration (or -1), and
 /// forms every top-level datum as reversed `(offset . declaration-p)` pairs.
-pub fn xa_dw_scan_top(s: Val, i: Val, n: Val, acc: Val, init: Val, forms: Val) -> Val {
+// local
+fn xa_dw_scan_top(s: Val, i: Val, n: Val, acc: Val, init: Val, forms: Val) -> Val {
     let j = xa_dw_skip_ws(s, i, n);
     if (j >= n) {
         vec![acc, init, forms]
@@ -472,7 +490,8 @@ pub fn xa_dw_scan_top(s: Val, i: Val, n: Val, acc: Val, init: Val, forms: Val) -
 }
 
 /// One-based line of each ascending byte offset in `offs` (a single forward pass over the newlines of `s`).
-pub fn xa_dw_offs_lines(s: Val, offs: Val, pos: Val, line: Val, acc: Val) -> Val {
+// local
+fn xa_dw_offs_lines(s: Val, offs: Val, pos: Val, line: Val, acc: Val) -> Val {
     if offs.is_none() {
         reverse(acc)
     } else {
@@ -487,7 +506,8 @@ pub fn xa_dw_offs_lines(s: Val, offs: Val, pos: Val, line: Val, acc: Val) -> Val
 
 /// Add each name of `names` with the matching line of `lines` to the name -> `(file . line)` map `m`. The last
 /// definition of a name wins, as in the compiler, which keeps the later of two same-named definitions.
-pub fn xa_dw_lines_map(names: Val, lines: Val, file: Val, m: Val) -> Val {
+// local
+fn xa_dw_lines_map(names: Val, lines: Val, file: Val, m: Val) -> Val {
     if names.is_none() {
         m
     } else {
@@ -498,7 +518,8 @@ pub fn xa_dw_lines_map(names: Val, lines: Val, file: Val, m: Val) -> Val {
 /// Scan source text `s` of file index `file` into the name -> `(file . line)` map `m`; returns
 /// `#(m init-line forms)` where init-line is the line of the first top-level code form (or -1) and forms lists every
 /// top-level form as ascending `(line . declaration-p)` pairs.
-pub fn xa_dw_scan_source(s: Val, file: Val, m: Val) -> Val {
+// local
+fn xa_dw_scan_source(s: Val, file: Val, m: Val) -> Val {
     let n = s.len();
     let start = if ((n >= 2) && al_truthy(&(string_eq_at(s, 0, "#!")))) {
         xa_std_tok_comment(s, 2, n)
@@ -519,7 +540,8 @@ pub fn xa_dw_scan_source(s: Val, file: Val, m: Val) -> Val {
 }
 
 /// `(line . declaration-p)` of each `(offset . declaration-p)` form, in order.
-pub fn xa_dw_forms_lines(fofs: Val, lm: Val, acc: Val) -> Val {
+// local
+fn xa_dw_forms_lines(fofs: Val, lm: Val, acc: Val) -> Val {
     if fofs.is_none() {
         reverse(acc)
     } else {
@@ -528,7 +550,8 @@ pub fn xa_dw_forms_lines(fofs: Val, lm: Val, acc: Val) -> Val {
 }
 
 /// Lines of scanner entries, in order, through an offset -> line map.
-pub fn xa_dw_ents_lines(ents: Val, lm: Val, acc: Val) -> Val {
+// local
+fn xa_dw_ents_lines(ents: Val, lm: Val, acc: Val) -> Val {
     if ents.is_none() {
         reverse(acc)
     } else {
@@ -537,7 +560,8 @@ pub fn xa_dw_ents_lines(ents: Val, lm: Val, acc: Val) -> Val {
 }
 
 /// Map each offset to its line.
-pub fn xa_dw_off_line_map(offs: Val, lines: Val, m: Val) -> Val {
+// local
+fn xa_dw_off_line_map(offs: Val, lines: Val, m: Val) -> Val {
     if offs.is_none() {
         m
     } else {
@@ -578,7 +602,8 @@ pub fn xa_dw_lbl_addr(v: Val) -> Val {
 }
 
 /// Group the function labels of `lbls` whose address lies in `[lo, hi)` into an address -> labels map.
-pub fn xa_dw_code_labels(lbls: Val, tbl: Val, lo: Val, hi: Val, m: Val) -> Val {
+// local
+fn xa_dw_code_labels(lbls: Val, tbl: Val, lo: Val, hi: Val, m: Val) -> Val {
     if lbls.is_none() {
         m
     } else {
@@ -593,7 +618,8 @@ pub fn xa_dw_code_labels(lbls: Val, tbl: Val, lo: Val, hi: Val, m: Val) -> Val {
 }
 
 /// fid -> name map inverting the module function table `funs` (name -> (fid arity ...)).
-pub fn xa_dw_fid_names(names: Val, funs: Val, m: Val) -> Val {
+// local
+fn xa_dw_fid_names(names: Val, funs: Val, m: Val) -> Val {
     if names.is_none() {
         m
     } else {
@@ -604,7 +630,8 @@ pub fn xa_dw_fid_names(names: Val, funs: Val, m: Val) -> Val {
 
 /// `(chunk-prefix . rest)` of a lifted-lambda label: the parallel lowering workers of programs with 64 or more
 /// definitions prefix their lambda labels with `_c<k>_` (each numbering its lambdas from 0), else the prefix is "".
-pub fn xa_dw_chunk_split(l: Val) -> Val {
+// local
+fn xa_dw_chunk_split(l: Val) -> Val {
     if (al_truthy(&(xa_dw_prefix_p(l, "_c"))) && (l.len() > 3)) {
         let us = string_find(l, "_", 2);
         if ((us > 2) &&
@@ -653,13 +680,15 @@ pub fn xa_dw_lam_owners(lbls: Val, m: Val) -> Val {
 }
 
 /// Key of lambda `idx` of the lowering chunk with label prefix `pfx`.
-pub fn xa_dw_lam_key(pfx: Val, idx: Val) -> Val {
+// local
+fn xa_dw_lam_key(pfx: Val, idx: Val) -> Val {
     concat(pfx, number_to_string(idx))
 }
 
 /// Source name of a user-code label (`xfn_<fid>`, `[_c<k>_]xfn_lam_<idx>`, the top-level init, `xfn:<name>`), or nil
 /// for any other label. Lifted lambdas are named `<owner>.lambda<idx>`, like a compiler-generated part of their owner.
-pub fn xa_dw_user_name(lbl: Val, fidn: Val, lamo: Val) -> Val {
+// local
+fn xa_dw_user_name(lbl: Val, fidn: Val, lamo: Val) -> Val {
     if (lbl == "xfn___air_top_init") {
         "__air_top_init"
     } else if al_truthy(&(xa_dw_prefix_p(tail(xa_dw_chunk_split(lbl)), "xfn_lam_"))) {
@@ -688,7 +717,8 @@ pub fn xa_dw_user_name(lbl: Val, fidn: Val, lamo: Val) -> Val {
 
 /// `name` without the `.lambda<digits>` suffix `xa-dw-user-name` gives a lifted lambda: only the last `.lambda` (index
 /// `best` once the scan from `i` ends, -1 when none) is cut, and only when digits alone follow it.
-pub fn xa_dw_strip_lam(name: Val, i: Val, best: Val) -> Val {
+// local
+fn xa_dw_strip_lam(name: Val, i: Val, best: Val) -> Val {
     let d = string_find(name, ".lambda", i);
     if (d < 0) {
         if ((best > 0) && al_truthy(&(xa_dw_digits(name, al_wrap((best + 7)))))) {
@@ -733,7 +763,8 @@ pub fn xa_dw_line_key(name: Val) -> Val {
 /// CFI seed kind of a function whose labels are `lbls`: 2 for the process entry `_start` and the `--acr` green-stack
 /// entry trampolines (no return address), 1 for the trampoline continuation labels entered inside an established rbp
 /// frame, else 0.
-pub fn xa_dw_seed_kind(lbls: Val) -> Val {
+// local
+fn xa_dw_seed_kind(lbls: Val) -> Val {
     if lbls.is_none() {
         0
     } else if ((head(lbls) == "_start") ||
@@ -748,7 +779,8 @@ pub fn xa_dw_seed_kind(lbls: Val) -> Val {
 }
 
 /// Preferred display label among aliases: a user-code label first, else the shortest (then alphabetically first).
-pub fn xa_dw_primary_label(lbls: Val, best: Val) -> Val {
+// local
+fn xa_dw_primary_label(lbls: Val, best: Val) -> Val {
     if lbls.is_none() {
         best
     } else if best.is_none() {
@@ -769,7 +801,8 @@ pub fn xa_dw_primary_label(lbls: Val, best: Val) -> Val {
 }
 
 /// Byte-wise lexicographic order of two strings of equal length from index `i`.
-pub fn xa_dw_str_less_p(a: Val, b: Val, i: Val) -> Val {
+// local
+fn xa_dw_str_less_p(a: Val, b: Val, i: Val) -> Val {
     if (i >= a.len()) {
         None
     } else if (al_at(a, i) < al_at(b, i)) {
@@ -782,7 +815,8 @@ pub fn xa_dw_str_less_p(a: Val, b: Val, i: Val) -> Val {
 }
 
 /// First `(file . line)` of the runtime map `m` for any of the labels `lbls`, else `(pseudo . 1)`.
-pub fn xa_dw_rt_line(lbls: Val, m: Val, pseudo: Val) -> Val {
+// local
+fn xa_dw_rt_line(lbls: Val, m: Val, pseudo: Val) -> Val {
     if lbls.is_none() {
         cons(pseudo, 1)
     } else if m.contains_key(head(lbls)) {
@@ -827,7 +861,8 @@ pub fn xa_dw_fn_records(starts: Val, hi: Val, ctx: Val, acc: Val) -> Val {
 /// its embedded standard library definition (`pvec-push`, `get-or`, `xa-std-*`, ...) in the runtime sources (kind
 /// `rt`: the runtime CU lines it, still under its source name), else kind t without a line for `xa-dw-fill-lines`.
 /// The exact name goes first, so a real function named like a lifted lambda (`f.lambda0`) keeps its own definition.
-pub fn xa_dw_user_fl(uname: Val, ctx: Val) -> Val {
+// local
+fn xa_dw_user_fl(uname: Val, ctx: Val) -> Val {
     let key = xa_dw_line_key(uname);
     let ufl = xa_dw_get2(al_at(ctx, 3), uname, key);
     let sfl = (if ufl.is_none() { xa_dw_get2(al_at(ctx, 5), uname, key) } else { None });
@@ -849,7 +884,8 @@ pub fn xa_dw_get2(m: Val, a: Val, b: Val) -> Val {
 }
 
 /// Function id of a record's `xfn_<fid>` label, or -1.
-pub fn xa_dw_rec_fid(lbls: Val) -> Val {
+// local
+fn xa_dw_rec_fid(lbls: Val) -> Val {
     if lbls.is_none() {
         -1
     } else if (al_truthy(&(xa_dw_prefix_p(head(lbls), "xfn_"))) && al_truthy(&(xa_dw_digits(head(lbls), 4)))) {
@@ -860,7 +896,8 @@ pub fn xa_dw_rec_fid(lbls: Val) -> Val {
 }
 
 /// fid -> `(file . line)` of the user records with a line.
-pub fn xa_dw_known_fids(fs: Val, m: Val) -> Val {
+// local
+fn xa_dw_known_fids(fs: Val, m: Val) -> Val {
     if fs.is_none() {
         m
     } else {
@@ -875,7 +912,8 @@ pub fn xa_dw_known_fids(fs: Val, m: Val) -> Val {
 }
 
 /// Largest key of ascending `ks` below `u` (-1 when none).
-pub fn xa_dw_below(ks: Val, u: Val, best: Val) -> Val {
+// local
+fn xa_dw_below(ks: Val, u: Val, best: Val) -> Val {
     if (ks.is_none() || (head(ks) >= u)) {
         best
     } else {
@@ -884,7 +922,8 @@ pub fn xa_dw_below(ks: Val, u: Val, best: Val) -> Val {
 }
 
 /// Smallest key of ascending `ks` above `u` (-1 when none).
-pub fn xa_dw_above(ks: Val, u: Val) -> Val {
+// local
+fn xa_dw_above(ks: Val, u: Val) -> Val {
     if ks.is_none() {
         -1
     } else if (head(ks) > u) {
@@ -895,7 +934,8 @@ pub fn xa_dw_above(ks: Val, u: Val) -> Val {
 }
 
 /// Line of the first non-declaration form strictly between lines `lo` and `hi`, or 0.
-pub fn xa_dw_form_between(forms: Val, lo: Val, hi: Val) -> Val {
+// local
+fn xa_dw_form_between(forms: Val, lo: Val, hi: Val) -> Val {
     if forms.is_none() {
         0
     } else if ((head(head(forms)) > lo) && (head(head(forms)) < hi) && (!al_truthy(&(tail(head(forms)))))) {
@@ -907,7 +947,8 @@ pub fn xa_dw_form_between(forms: Val, lo: Val, hi: Val) -> Val {
 
 /// `(file . line)` for the unnamed user function with id `u`, from the known fid map `km`, its ascending keys `ks`
 /// and the file -> forms map `fm`; 1073741823 (past any source line) stands for "no upper neighbor in this file".
-pub fn xa_dw_fallback_line(u: Val, km: Val, ks: Val, fm: Val) -> Val {
+// local
+fn xa_dw_fallback_line(u: Val, km: Val, ks: Val, fm: Val) -> Val {
     let lo = xa_dw_below(ks, u, -1);
     let hi = xa_dw_above(ks, u);
     let lof = (if (lo < 0) { None } else { km.get(lo) });
@@ -930,7 +971,8 @@ pub fn xa_dw_fallback_line(u: Val, km: Val, ks: Val, fm: Val) -> Val {
 }
 
 /// Copy of record `f` with file and line.
-pub fn xa_dw_with_line(f: Val, fl: Val) -> Val {
+// local
+fn xa_dw_with_line(f: Val, fl: Val) -> Val {
     vec![
         al_at(f, 0),
         al_at(f, 1),
@@ -945,7 +987,8 @@ pub fn xa_dw_with_line(f: Val, fl: Val) -> Val {
 
 /// Fill the lines of unnamed user records with an id (first pass) or a lambda owner (second pass, `nm` maps
 /// names to `(file . line)`).
-pub fn xa_dw_fill_pass(fs: Val, km: Val, ks: Val, fm: Val, nm: Val, acc: Val) -> Val {
+// local
+fn xa_dw_fill_pass(fs: Val, km: Val, ks: Val, fm: Val, nm: Val, acc: Val) -> Val {
     if fs.is_none() {
         reverse(acc)
     } else {
@@ -970,7 +1013,8 @@ pub fn xa_dw_fill_pass(fs: Val, km: Val, ks: Val, fm: Val, nm: Val, acc: Val) ->
 }
 
 /// name -> `(file . line)` of the lined user records.
-pub fn xa_dw_name_lines(fs: Val, m: Val) -> Val {
+// local
+fn xa_dw_name_lines(fs: Val, m: Val) -> Val {
     if fs.is_none() {
         m
     } else {
@@ -1002,8 +1046,9 @@ pub fn xa_dw_scan_sources(paths: Val) -> Val {
 
 /// Scan `paths` with file indices from `file` into the map `m` and the file -> forms map `fm`; `init` is the init
 /// line found for file 1. Returns `#(map init-line forms)`.
+// local
 // !caps: (!fs-ro !try)
-pub fn xa_dw_scan_files(paths: Val, file: Val, m: Val, init: Val, fm: Val) -> Val {
+fn xa_dw_scan_files(paths: Val, file: Val, m: Val, init: Val, fm: Val) -> Val {
     if paths.is_none() {
         vec![m, init, fm]
     } else {
@@ -1019,7 +1064,8 @@ pub fn xa_dw_scan_files(paths: Val, file: Val, m: Val, init: Val, fm: Val) -> Va
 }
 
 /// Earliest of two `string-find` results (-1 = absent).
-pub fn xa_dw_min_pos(a: Val, b: Val) -> Val {
+// local
+fn xa_dw_min_pos(a: Val, b: Val) -> Val {
     if (a < 0) {
         b
     } else if (b < 0) {
@@ -1035,7 +1081,8 @@ pub fn xa_dw_min_pos(a: Val, b: Val) -> Val {
 /// v2 routines (`routine "NAME"`, built literally or with `(list 'routine "NAME" ...)`), target-matching ASM labels
 /// (`(label "NAME"` on x86-64; indented `(list 'lbl "NAME"` and `(cons '(lbl "NAME"` on AArch64), Typed Alien-S
 /// definitions (`(def rt_NAME`) and embedded standard library functions (`(defun NAME` / `(defun-local NAME`).
-pub fn xa_dw_rt_entries(s: Val, i: Val, n: Val, a64: Val, acc: Val) -> Val {
+// local
+fn xa_dw_rt_entries(s: Val, i: Val, n: Val, a64: Val, acc: Val) -> Val {
     let r = string_find(s, "routine \"", i);
     let l = (if al_truthy(&(a64)) { -1 } else { string_find(s, "(label \"", i) });
     let a = (if al_truthy(&(a64)) { string_find(s, "\n    (list 'lbl \"", i) } else { -1 });
@@ -1068,7 +1115,8 @@ pub fn xa_dw_rt_entries(s: Val, i: Val, n: Val, a64: Val, acc: Val) -> Val {
 
 /// Scan runtime source `s` of file index `file` into the name -> `(file . line)` map `m` for target `a64`
 /// (a later definition of a name replaces an earlier one, as `xa-dw-lines-map` adds them).
-pub fn xa_dw_scan_rt_source(s: Val, file: Val, m: Val, a64: Val) -> Val {
+// local
+fn xa_dw_scan_rt_source(s: Val, file: Val, m: Val, a64: Val) -> Val {
     let ents = xa_dw_rt_entries(s, 0, s.len(), a64, None);
     let offs = xa_air_opt_par_strip_idx(ents, None);
     let lm = xa_dw_off_line_map(offs, xa_dw_offs_lines(s, offs, 0, 1, None), HashMap::new());
@@ -1093,7 +1141,8 @@ pub fn xa_dw_scan_rt_sources(paths: Val, file: Val, m: Val, a64: Val) -> Val {
 
 /// Lexically normalized form of absolute path `p` (other paths unchanged): empty and `.` segments dropped, each `..`
 /// removing the segment before it (never above the root), no trailing slash ("/" for the root itself).
-pub fn xa_dw_norm_path(p: Val) -> Val {
+// local
+fn xa_dw_norm_path(p: Val) -> Val {
     if (!(stringp(p) && (p.len() > 0) && (al_at(p, 0) == 47))) {
         p
     } else {
@@ -1107,7 +1156,8 @@ pub fn xa_dw_norm_path(p: Val) -> Val {
 }
 
 /// Push the segments of `p[i..n)` onto the reversed stack `acc`, applying the `.`, empty and `..` rules.
-pub fn xa_dw_norm_segs(p: Val, i: Val, n: Val, acc: Val) -> Val {
+// local
+fn xa_dw_norm_segs(p: Val, i: Val, n: Val, acc: Val) -> Val {
     if (i >= n) {
         acc
     } else {
@@ -1119,7 +1169,8 @@ pub fn xa_dw_norm_segs(p: Val, i: Val, n: Val, acc: Val) -> Val {
 }
 
 /// `("/" a "/" b ...)` from the segments `(a b ...)`.
-pub fn xa_dw_norm_join(segs: Val, acc: Val) -> Val {
+// local
+fn xa_dw_norm_join(segs: Val, acc: Val) -> Val {
     if segs.is_none() {
         reverse(acc)
     } else {
@@ -1128,7 +1179,8 @@ pub fn xa_dw_norm_join(segs: Val, acc: Val) -> Val {
 }
 
 /// `xa-dw-norm-path` over a list of paths.
-pub fn xa_dw_norm_all(ps: Val, acc: Val) -> Val {
+// local
+fn xa_dw_norm_all(ps: Val, acc: Val) -> Val {
     if ps.is_none() {
         reverse(acc)
     } else {
@@ -1137,7 +1189,8 @@ pub fn xa_dw_norm_all(ps: Val, acc: Val) -> Val {
 }
 
 /// The prefix maps with each old prefix made absolute against the compilation directory `cdir` and normalized.
-pub fn xa_dw_resolve_maps(maps: Val, cdir: Val, acc: Val) -> Val {
+// local
+fn xa_dw_resolve_maps(maps: Val, cdir: Val, acc: Val) -> Val {
     if maps.is_none() {
         reverse(acc)
     } else {
@@ -1148,7 +1201,8 @@ pub fn xa_dw_resolve_maps(maps: Val, cdir: Val, acc: Val) -> Val {
 }
 
 /// The first `(old . new)` of `maps` whose old is `p` itself or a directory prefix of it, or nil.
-pub fn xa_dw_map_find(maps: Val, p: Val) -> Val {
+// local
+fn xa_dw_map_find(maps: Val, p: Val) -> Val {
     if maps.is_none() {
         None
     } else if al_truthy(&(xa_dw_dir_prefix_p(p, head(head(maps))))) {
@@ -1159,7 +1213,8 @@ pub fn xa_dw_map_find(maps: Val, p: Val) -> Val {
 }
 
 /// True when the non-empty `old` equals `p` or is a prefix of it ending at a `/` boundary.
-pub fn xa_dw_dir_prefix_p(p: Val, old: Val) -> Val {
+// local
+fn xa_dw_dir_prefix_p(p: Val, old: Val) -> Val {
     let n = old.len();
     if (n > 0) {
         if al_truthy(&(xa_dw_prefix_p(p, old))) {
@@ -1174,7 +1229,8 @@ pub fn xa_dw_dir_prefix_p(p: Val, old: Val) -> Val {
 
 /// `p` with the prefix of its first matching map replaced, else `p`. The remainder keeps exactly one `/` between
 /// the new prefix and the rest of the path (the old prefix may be the root, the new one may end in `/`).
-pub fn xa_dw_map_path(maps: Val, p: Val) -> Val {
+// local
+fn xa_dw_map_path(maps: Val, p: Val) -> Val {
     let m = xa_dw_map_find(maps, p);
     if m.is_none() {
         p
@@ -1193,7 +1249,8 @@ pub fn xa_dw_map_path(maps: Val, p: Val) -> Val {
 }
 
 /// `xa-dw-map-path` over a list of paths.
-pub fn xa_dw_map_all(maps: Val, ps: Val, acc: Val) -> Val {
+// local
+fn xa_dw_map_all(maps: Val, ps: Val, acc: Val) -> Val {
     if ps.is_none() {
         reverse(acc)
     } else {
@@ -1202,7 +1259,8 @@ pub fn xa_dw_map_all(maps: Val, ps: Val, acc: Val) -> Val {
 }
 
 /// Paths relative to `root` (each `root/...` loses that prefix; others stay as they are).
-pub fn xa_dw_rel_all(root: Val, ps: Val, acc: Val) -> Val {
+// local
+fn xa_dw_rel_all(root: Val, ps: Val, acc: Val) -> Val {
     if ps.is_none() {
         reverse(acc)
     } else {
@@ -1276,7 +1334,8 @@ pub fn xa_dw_strtab_bytes(st: Val) -> Val {
 }
 
 /// Module prefix up to and including the last `/` in `s`, or `""` when unqualified.
-pub fn xa_dw_mod_pfx(s: Val, i: Val, last: Val) -> Val {
+// local
+fn xa_dw_mod_pfx(s: Val, i: Val, last: Val) -> Val {
     if (i >= s.len()) {
         if (last < 0) {
             ""
@@ -1289,7 +1348,8 @@ pub fn xa_dw_mod_pfx(s: Val, i: Val, last: Val) -> Val {
 }
 
 /// Resolve non-generic `(type Name Target)` alias chains up to `depth` steps (cycle-safe), honoring module prefix `pfx`.
-pub fn xa_dw_resolve_alias(nm: Val, aliases: Val, pfx: Val, depth: Val) -> Val {
+// local
+fn xa_dw_resolve_alias(nm: Val, aliases: Val, pfx: Val, depth: Val) -> Val {
     if ((depth <= 0) || aliases.is_none()) {
         nm
     } else {
@@ -1306,7 +1366,8 @@ pub fn xa_dw_resolve_alias(nm: Val, aliases: Val, pfx: Val, depth: Val) -> Val {
 }
 
 /// Map a declared struct field type name (resolving `(type ...)` aliases) to a raw-unbox key (`"i64"`, `"f64"`, `"val"`).
-pub fn xa_dw_field_ty(tname: Val, aliases: Val, pfx: Val) -> Val {
+// local
+fn xa_dw_field_ty(tname: Val, aliases: Val, pfx: Val) -> Val {
     let s = xa_dw_resolve_alias(string_downcase(tname), aliases, pfx, 16);
     if ((s == "i64") || (s == "fixnum")) {
         "i64"
@@ -1318,7 +1379,8 @@ pub fn xa_dw_field_ty(tname: Val, aliases: Val, pfx: Val) -> Val {
 }
 
 /// True when lowercased symbol `s` is a built-in type name or `!T` unique container type.
-pub fn xa_dw_builtin_ty_p(s: Val) -> Val {
+// local
+fn xa_dw_builtin_ty_p(s: Val) -> Val {
     if ((s.len() > 1) && (al_at(s, 0) == 33)) {
         xa_type_fbip_base_p((&s[1..s.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
     } else if al_truthy(&(xa_num_prim_name_p(s))) {
@@ -1343,7 +1405,8 @@ pub fn xa_dw_builtin_ty_p(s: Val) -> Val {
 
 /// True when lowercased symbol `s` is a type expression in a 2-element struct field spec `(a b)`.
 /// Mirrors `xa-mac-field-texpr-p-in`: built-in type, qualified `mod/Type`, generic type param, or declared type name.
-pub fn xa_dw_texpr_sym_p(s: Val, tnames: Val, tpset: Val, pfx: Val) -> Val {
+// local
+fn xa_dw_texpr_sym_p(s: Val, tnames: Val, tpset: Val, pfx: Val) -> Val {
     al_or(
         xa_dw_builtin_ty_p(s),
         || (
@@ -1357,7 +1420,8 @@ pub fn xa_dw_texpr_sym_p(s: Val, tnames: Val, tpset: Val, pfx: Val) -> Val {
 }
 
 /// True when every `(fname . fty)` pair in `fs` has field type `want`.
-pub fn xa_dw_all_field_ty_p(fs: Val, want: Val) -> Val {
+// local
+fn xa_dw_all_field_ty_p(fs: Val, want: Val) -> Val {
     if fs.is_none() {
         true
     } else if (tail(head(fs)) == want) {
@@ -1368,7 +1432,8 @@ pub fn xa_dw_all_field_ty_p(fs: Val, want: Val) -> Val {
 }
 
 /// Read items inside a parenthesized list from `i` up to `)` as forward `(sym-str . is-list-p)` pairs.
-pub fn xa_dw_list_items(s: Val, i: Val, n: Val, acc: Val) -> Val {
+// local
+fn xa_dw_list_items(s: Val, i: Val, n: Val, acc: Val) -> Val {
     let j = xa_dw_skip_ws(s, i, n);
     if ((j >= n) || (al_at(s, j) == 41)) {
         reverse(acc)
@@ -1386,7 +1451,8 @@ pub fn xa_dw_list_items(s: Val, i: Val, n: Val, acc: Val) -> Val {
 /// field only when `a` is a symbol, its tail is empty or a refinement list, and `b` is a list or recognized type name;
 /// otherwise it is a grouped field list (`((x f64) (y f64))`, `(x y)`, `((x i64) y)`) unwrapped once into `'group` mode.
 /// ADT variants (`'data` mode) never unwrap grouped lists and keep every field boxed (`"val"`).
-pub fn xa_dw_struct_field_specs(s: Val, i: Val, n: Val, mode: Val, tnames: Val, aliases: Val, tpset: Val, pfx: Val, acc: Val) -> Val {
+// local
+fn xa_dw_struct_field_specs(s: Val, i: Val, n: Val, mode: Val, tnames: Val, aliases: Val, tpset: Val, pfx: Val, acc: Val) -> Val {
     let j = xa_dw_skip_ws(s, i, n);
     if ((j >= n) || (al_at(s, j) == 41)) {
         reverse(acc)
@@ -1451,7 +1517,8 @@ pub fn xa_dw_struct_field_specs(s: Val, i: Val, n: Val, mode: Val, tnames: Val, 
 
 /// Convert `(fname . fty)` pairs into `#(fname fty byte-offset)` records starting at `off` (8-byte stride).
 /// When `force-val` is non-nil (boxed structs and ADTs), every field has type `"val"` (`aln_value`).
-pub fn xa_dw_make_field_recs(fs: Val, off: Val, force_val: Val, acc: Val) -> Val {
+// local
+fn xa_dw_make_field_recs(fs: Val, off: Val, force_val: Val, acc: Val) -> Val {
     if fs.is_none() {
         reverse(acc)
     } else {
@@ -1461,7 +1528,8 @@ pub fn xa_dw_make_field_recs(fs: Val, off: Val, force_val: Val, acc: Val) -> Val
 }
 
 /// Collect compound struct specs for a `data` ADT's variants from `i` to `)`.
-pub fn xa_dw_data_struct_specs(s: Val, i: Val, n: Val, pfx: Val, tnames: Val, aliases: Val, acc: Val) -> Val {
+// local
+fn xa_dw_data_struct_specs(s: Val, i: Val, n: Val, pfx: Val, tnames: Val, aliases: Val, acc: Val) -> Val {
     let j = xa_dw_skip_ws(s, i, n);
     if ((j >= n) || (al_at(s, j) == 41)) {
         acc
@@ -1485,7 +1553,8 @@ pub fn xa_dw_data_struct_specs(s: Val, i: Val, n: Val, pfx: Val, tnames: Val, al
 /// Extract struct/ADT specs from one list form starting at `j` with head `hd` ending at `he`.
 /// Non-generic structs with 1..6 all-`i64` or all-`f64` fields (after resolving `(type ...)`/`(newtype ...)` aliases)
 /// use unboxed layout at offset 16; all other structs and ADTs use boxed `vec` layout at offset 24 (ADT `_tag` at 16).
-pub fn xa_dw_form_structs(s: Val, n: Val, hd: Val, he: Val, pfx: Val, tnames: Val, aliases: Val, acc: Val) -> Val {
+// local
+fn xa_dw_form_structs(s: Val, n: Val, hd: Val, he: Val, pfx: Val, tnames: Val, aliases: Val, acc: Val) -> Val {
     if ((hd == "struct") || (hd == "defstruct")) {
         let k = xa_dw_skip_ws(s, he, n);
         let is_gen = ((k < n) && (al_at(s, k) == 40));
@@ -1541,7 +1610,8 @@ pub fn xa_dw_form_structs(s: Val, n: Val, hd: Val, he: Val, pfx: Val, tnames: Va
 
 /// Record declared type names (`struct`/`defstruct`/`data`/`newtype`/`type`) and non-generic `(type Name Target)` /
 /// `(newtype Name Base)` aliases from one list form into `(tnames . aliases)`.
-pub fn xa_dw_tdecl_form(s: Val, n: Val, hd: Val, he: Val, pfx: Val, st: Val) -> Val {
+// local
+fn xa_dw_tdecl_form(s: Val, n: Val, hd: Val, he: Val, pfx: Val, st: Val) -> Val {
     if ((hd == "struct") || (hd == "defstruct") || (hd == "data")) {
         let nm = xa_dw_read_def_name(s, he, n);
         if nm.is_none() {
@@ -1568,7 +1638,8 @@ pub fn xa_dw_tdecl_form(s: Val, n: Val, hd: Val, he: Val, pfx: Val, st: Val) -> 
 }
 
 /// Scan `(module m ...)` body forms from `i` to `)` for type declarations and aliases into `(tnames . aliases)`.
-pub fn xa_dw_tdecl_mod(s: Val, i: Val, n: Val, pfx: Val, st: Val) -> Val {
+// local
+fn xa_dw_tdecl_mod(s: Val, i: Val, n: Val, pfx: Val, st: Val) -> Val {
     let j = xa_dw_skip_ws(s, i, n);
     if ((j >= n) || (al_at(s, j) == 41)) {
         st
@@ -1581,7 +1652,8 @@ pub fn xa_dw_tdecl_mod(s: Val, i: Val, n: Val, pfx: Val, st: Val) -> Val {
 }
 
 /// Scan top-level forms of source text `s` from `i` for type declarations and aliases into `(tnames . aliases)`.
-pub fn xa_dw_tdecl_top(s: Val, i: Val, n: Val, st: Val) -> Val {
+// local
+fn xa_dw_tdecl_top(s: Val, i: Val, n: Val, st: Val) -> Val {
     let j = xa_dw_skip_ws(s, i, n);
     if (j >= n) {
         st
@@ -1601,7 +1673,8 @@ pub fn xa_dw_tdecl_top(s: Val, i: Val, n: Val, st: Val) -> Val {
 }
 
 /// Scan `(module m ...)` body forms from `i` to `)` for `defstruct`/`struct`/`data` declarations.
-pub fn xa_dw_scan_structs_mod(s: Val, i: Val, n: Val, pfx: Val, tnames: Val, aliases: Val, acc: Val) -> Val {
+// local
+fn xa_dw_scan_structs_mod(s: Val, i: Val, n: Val, pfx: Val, tnames: Val, aliases: Val, acc: Val) -> Val {
     let j = xa_dw_skip_ws(s, i, n);
     if ((j >= n) || (al_at(s, j) == 41)) {
         acc
@@ -1618,7 +1691,8 @@ pub fn xa_dw_scan_structs_mod(s: Val, i: Val, n: Val, pfx: Val, tnames: Val, ali
 }
 
 /// Scan top-level forms of source text `s` from `i` for `defstruct`/`struct`/`data` declarations.
-pub fn xa_dw_scan_structs_top(s: Val, i: Val, n: Val, tnames: Val, aliases: Val, acc: Val) -> Val {
+// local
+fn xa_dw_scan_structs_top(s: Val, i: Val, n: Val, tnames: Val, aliases: Val, acc: Val) -> Val {
     let j = xa_dw_skip_ws(s, i, n);
     if (j >= n) {
         acc
@@ -1642,8 +1716,9 @@ pub fn xa_dw_scan_structs_top(s: Val, i: Val, n: Val, tnames: Val, aliases: Val,
 }
 
 /// Read readable source files from `paths` into a forward list of texts.
+// local
 // !caps: (!fs-ro !try)
-pub fn xa_dw_read_texts(paths: Val, acc: Val) -> Val {
+fn xa_dw_read_texts(paths: Val, acc: Val) -> Val {
     if paths.is_none() {
         reverse(acc)
     } else {
@@ -1658,7 +1733,8 @@ pub fn xa_dw_read_texts(paths: Val, acc: Val) -> Val {
 }
 
 /// Pass 1 over source texts `txts`: collect `(tnames . aliases)`.
-pub fn xa_dw_tdecl_texts(txts: Val, st: Val) -> Val {
+// local
+fn xa_dw_tdecl_texts(txts: Val, st: Val) -> Val {
     if txts.is_none() {
         st
     } else {
@@ -1674,7 +1750,8 @@ pub fn xa_dw_tdecl_texts(txts: Val, st: Val) -> Val {
 }
 
 /// Pass 2 over source texts `txts`: collect reversed `#(name key byte-size fields)` struct/ADT specs.
-pub fn xa_dw_scan_structs_texts(txts: Val, tnames: Val, aliases: Val, acc: Val) -> Val {
+// local
+fn xa_dw_scan_structs_texts(txts: Val, tnames: Val, aliases: Val, acc: Val) -> Val {
     if txts.is_none() {
         acc
     } else {
@@ -1690,7 +1767,8 @@ pub fn xa_dw_scan_structs_texts(txts: Val, tnames: Val, aliases: Val, acc: Val) 
 }
 
 /// Deduplicate reversed struct/ADT specs by key (later definition wins) and return in declaration order.
-pub fn xa_dw_dedup_structs(rev: Val, seen: Val, acc: Val) -> Val {
+// local
+fn xa_dw_dedup_structs(rev: Val, seen: Val, acc: Val) -> Val {
     if rev.is_none() {
         acc
     } else {
@@ -1939,7 +2017,8 @@ pub fn xa_dw_abbrev() -> Val {
 }
 
 /// Emit one DWARF 4 base type (`DW_TAG_base_type`, abbrev 7) into `st`, returning `#(bytes st1 rels1)`.
-pub fn xa_dw_one_base_type(name: Val, enc: Val, sz: Val, pos: Val, st: Val, elf_rel: Val, rels: Val) -> Val {
+// local
+fn xa_dw_one_base_type(name: Val, enc: Val, sz: Val, pos: Val, st: Val, elf_rel: Val, rels: Val) -> Val {
     let sr = xa_dw_strtab_add(name, st);
     let b = xa_dw_join(vec![xa_dw_u8(7), xa_dw_u32(head(sr)), xa_dw_u8(enc), xa_dw_u8(sz)]);
     let r1 = if al_truthy(&(elf_rel)) {
@@ -1973,7 +2052,8 @@ pub fn xa_dw_base_types_st(off: Val, pos: Val, st: Val, elf_rel: Val, rels: Val)
 }
 
 /// Emit `DW_TAG_member` DIEs (abbrev 15) for struct fields `fs` at section offset `pos`, returning `#(bytes st1 rels1)`.
-pub fn xa_dw_struct_members(fs: Val, ty_map: Val, pos: Val, st: Val, elf_rel: Val, rels: Val, parts: Val) -> Val {
+// local
+fn xa_dw_struct_members(fs: Val, ty_map: Val, pos: Val, st: Val, elf_rel: Val, rels: Val, parts: Val) -> Val {
     if fs.is_none() {
         vec![xa_dw_join(reverse(parts)), st, rels]
     } else {
@@ -2018,7 +2098,8 @@ pub fn xa_dw_struct_types_st(specs: Val, ty_map: Val, off: Val, pos: Val, ptr_sz
 }
 
 /// Collect all distinct callee names from an inline node list (using mutual helper for nested children).
-pub fn xa_dw_collect_inl_callees_kids(kids: Val, seen: Val, acc: Val) -> Val {
+// local
+fn xa_dw_collect_inl_callees_kids(kids: Val, seen: Val, acc: Val) -> Val {
     if kids.is_none() {
         cons(seen, acc)
     } else {
@@ -2027,7 +2108,8 @@ pub fn xa_dw_collect_inl_callees_kids(kids: Val, seen: Val, acc: Val) -> Val {
 }
 
 /// Collect all distinct callee names referenced by inline span nodes `nodes`.
-pub fn xa_dw_collect_inl_callees(nodes: Val, seen: Val, acc: Val) -> Val {
+// local
+fn xa_dw_collect_inl_callees(nodes: Val, seen: Val, acc: Val) -> Val {
     if nodes.is_none() {
         cons(seen, acc)
     } else {
@@ -2093,7 +2175,8 @@ pub fn xa_dw_param_loc(p: Val) -> Val {
 }
 
 /// DIEs of parameter entries `ps`, threading `.debug_str` builder `st`; returns `(bytes . st1)`.
-pub fn xa_dw_param_dies(ps: Val, ty_map: Val, st: Val, acc: Val) -> Val {
+// local
+fn xa_dw_param_dies(ps: Val, ty_map: Val, st: Val, acc: Val) -> Val {
     if ps.is_none() {
         cons(xa_dw_join(reverse(acc)), st)
     } else {
@@ -2114,7 +2197,8 @@ pub fn xa_dw_param_dies(ps: Val, ty_map: Val, st: Val, acc: Val) -> Val {
 
 /// DIEs of local variable entries `vs`, wrapping shadowed inner bindings in `DW_TAG_lexical_block` (abbrev 13),
 /// threading `.debug_str` builder `st`; returns `(bytes . st1)`.
-pub fn xa_dw_var_dies(vs: Val, ty_map: Val, st: Val, acc: Val) -> Val {
+// local
+fn xa_dw_var_dies(vs: Val, ty_map: Val, st: Val, acc: Val) -> Val {
     if vs.is_none() {
         cons(xa_dw_join(reverse(acc)), st)
     } else {
@@ -2161,12 +2245,14 @@ pub fn xa_dw_var_dies(vs: Val, ty_map: Val, st: Val, acc: Val) -> Val {
 }
 
 /// Mutual helper for nested `DW_TAG_inlined_subroutine` children.
-pub fn xa_dw_inl_dies_kids(kids: Val, abs_map: Val) -> Val {
+// local
+fn xa_dw_inl_dies_kids(kids: Val, abs_map: Val) -> Val {
     xa_dw_inl_dies(kids, abs_map, None)
 }
 
 /// DIEs of `DW_TAG_inlined_subroutine` nodes `#(callee call-file call-line lo hi kids)`.
-pub fn xa_dw_inl_dies(nodes: Val, abs_map: Val, acc: Val) -> Val {
+// local
+fn xa_dw_inl_dies(nodes: Val, abs_map: Val, acc: Val) -> Val {
     if nodes.is_none() {
         xa_dw_join(reverse(acc))
     } else {
@@ -2244,7 +2330,8 @@ pub fn xa_dw_inl_ranges(inls: Val, acc: Val) -> Val {
 }
 
 /// True when `[s, e)` overlaps any `(lo . hi)` interval in `rs`.
-pub fn xa_dw_range_overlaps_p(s: Val, e: Val, rs: Val) -> Val {
+// local
+fn xa_dw_range_overlaps_p(s: Val, e: Val, rs: Val) -> Val {
     if rs.is_none() {
         None
     } else if ((s < tail(head(rs))) && (e > head(head(rs)))) {
@@ -2279,7 +2366,8 @@ pub fn xa_dw_filter_var_blocks(vs: Val, used: Val, acc: Val) -> Val {
 }
 
 /// DIE of a function record with children (`ps`, `vs`, `inls`), threading `.debug_str` builder `st`: `(bytes . st1)`.
-pub fn xa_dw_subprogram_die_kids(f: Val, ps: Val, vs: Val, inls: Val, ty_map: Val, abs_map: Val, st: Val) -> Val {
+// local
+fn xa_dw_subprogram_die_kids(f: Val, ps: Val, vs: Val, inls: Val, ty_map: Val, abs_map: Val, st: Val) -> Val {
     let vs1 = if vs.is_none() {
         None
     } else {
@@ -2308,7 +2396,8 @@ pub fn xa_dw_subprogram_die_kids(f: Val, ps: Val, vs: Val, inls: Val, ty_map: Va
 }
 
 /// DIE byte strings of the function records, threading `.debug_str` builder `st`: `(bytes-list . st1)`.
-pub fn xa_dw_subprogram_dies(fs: Val, pm: Val, vm: Val, inlm: Val, ty_map: Val, abs_map: Val, st: Val, acc: Val) -> Val {
+// local
+fn xa_dw_subprogram_dies(fs: Val, pm: Val, vm: Val, inlm: Val, ty_map: Val, abs_map: Val, st: Val, acc: Val) -> Val {
     if fs.is_none() {
         cons(reverse(acc), st)
     } else {
@@ -2328,7 +2417,8 @@ pub fn xa_dw_subprogram_dies(fs: Val, pm: Val, vm: Val, inlm: Val, ty_map: Val, 
 
 /// One compile unit of `.debug_info` threading `.debug_str` builder `st`: returns `(bytes . st1)`.
 /// `extra` is `#(pm vm inlm lmap loc-bytes structs)` (or nil for runtime CU).
-pub fn xa_dw_cu_info(fs: Val, name: Val, comp_dir: Val, ranges_off: Val, line_off: Val, extra: Val, st: Val) -> Val {
+// local
+fn xa_dw_cu_info(fs: Val, name: Val, comp_dir: Val, ranges_off: Val, line_off: Val, extra: Val, st: Val) -> Val {
     let sp0 = xa_dw_strtab_add(xa_dw_producer(), st);
     let sp1 = xa_dw_strtab_add(name, tail(sp0));
     let sp2 = xa_dw_strtab_add(comp_dir, tail(sp1));
@@ -2421,7 +2511,8 @@ pub fn xa_dw_aranges(runs: Val, cu_off: Val) -> Val {
 }
 
 /// `(address, length)` tuple bytes of the runs.
-pub fn xa_dw_aranges_tuples(runs: Val, acc: Val) -> Val {
+// local
+fn xa_dw_aranges_tuples(runs: Val, acc: Val) -> Val {
     if runs.is_none() {
         xa_dw_join(reverse(acc))
     } else {
@@ -2444,7 +2535,8 @@ pub fn xa_dw_line_close(st: Val) -> Val {
 }
 
 /// Bytes of a row at `addr` for `file`:`line` given the open sequence `st` (nil to start one there).
-pub fn xa_dw_line_row_at(addr: Val, file: Val, line: Val, st: Val) -> Val {
+// local
+fn xa_dw_line_row_at(addr: Val, file: Val, line: Val, st: Val) -> Val {
     let file0 = (if st.is_none() { 1 } else { nth(1, st) });
     let line0 = (if st.is_none() { 1 } else { nth(2, st) });
     xa_dw_join(vec![
@@ -2534,7 +2626,8 @@ pub fn xa_dw_line(fs: Val, paths: Val, ss: Val) -> Val {
 /// The DWARF sections for the program CU (records `ufs`, statement rows `uss`, extra `#(pm vm inlm lmap loc-bytes structs)`
 /// or nil, displayed sources `usrcs`, directory `comp-dir`) and the runtime CU (records `rfs`, displayed sources
 /// `rsrcs`, directory `rt-comp-dir`): `#(info line ranges aranges loc str)`.
-pub fn xa_dw_debug_sections(ufs: Val, uss: Val, uext: Val, usrcs: Val, rfs: Val, rsrcs: Val, comp_dir: Val, rt_comp_dir: Val) -> Val {
+// local
+fn xa_dw_debug_sections(ufs: Val, uss: Val, uext: Val, usrcs: Val, rfs: Val, rsrcs: Val, comp_dir: Val, rt_comp_dir: Val) -> Val {
     let l1 = xa_dw_line(ufs, usrcs, uss);
     let l2 = xa_dw_line(rfs, rsrcs, None);
     let u_runs = xa_dw_runs(ufs, 0, None, None);
@@ -2570,7 +2663,8 @@ pub fn xa_dw_shstrtab(secs: Val, pos: Val, parts: Val, offs: Val) -> Val {
 }
 
 /// One 64-byte section header.
-pub fn xa_dw_shdr(sec: Val, name_off: Val) -> Val {
+// local
+fn xa_dw_shdr(sec: Val, name_off: Val) -> Val {
     xa_dw_join(vec![
         xa_dw_u32(name_off),
         xa_dw_u32(al_at(sec, 1)),
@@ -2616,7 +2710,8 @@ pub fn xa_dw_shdrs(secs: Val, offs: Val, acc: Val) -> Val {
 }
 
 /// `.symtab` and `.strtab` for local function symbols `(name addr size)` in section `shndx`: `(symtab . strtab)`.
-pub fn xa_dw_symtab(syms: Val, shndx: Val, pos: Val, sparts: Val, nparts: Val) -> Val {
+// local
+fn xa_dw_symtab(syms: Val, shndx: Val, pos: Val, sparts: Val, nparts: Val) -> Val {
     if syms.is_none() {
         cons(xa_dw_join(reverse(sparts)), xa_dw_join(reverse(nparts)))
     } else {
@@ -2635,7 +2730,8 @@ pub fn xa_dw_symtab(syms: Val, shndx: Val, pos: Val, sparts: Val, nparts: Val) -
 }
 
 /// Function symbols of the records: one per label (aliases share an address), user functions named by source name.
-pub fn xa_dw_fn_syms(fs: Val, acc: Val) -> Val {
+// local
+fn xa_dw_fn_syms(fs: Val, acc: Val) -> Val {
     if fs.is_none() {
         reverse(acc)
     } else {
@@ -2649,7 +2745,8 @@ pub fn xa_dw_fn_syms(fs: Val, acc: Val) -> Val {
 }
 
 /// Patch the section-table fields of the ELF header of `img` (e_shoff, e_shentsize 64, e_shnum, e_shstrndx).
-pub fn xa_dw_patch_ehdr(img: Val, shoff: Val, shnum: Val, shstrndx: Val) -> Val {
+// local
+fn xa_dw_patch_ehdr(img: Val, shoff: Val, shnum: Val, shstrndx: Val) -> Val {
     xa_dw_join(vec![
         (&img[0..40] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
         xa_dw_u64(shoff),
@@ -2663,7 +2760,8 @@ pub fn xa_dw_patch_ehdr(img: Val, shoff: Val, shnum: Val, shstrndx: Val) -> Val 
 
 /// Append the sections to the image: lay out the appended data after the last image byte, the section header table
 /// after it (8-aligned), and patch the ELF header to point at the table. The last section must be `.shstrtab`.
-pub fn xa_dw_assemble(img: Val, secs0: Val) -> Val {
+// local
+fn xa_dw_assemble(img: Val, secs0: Val) -> Val {
     let names = xa_dw_shstrtab(secs0, 0, None, None);
     let secs1 = append(xa_dw_butlast(secs0, None), vec![xa_dw_set_data(xa_word_ziv_last(secs0), head(names))]);
     let pl = xa_dw_place(secs1, img.len(), None, None);
@@ -2675,7 +2773,8 @@ pub fn xa_dw_assemble(img: Val, secs0: Val) -> Val {
 }
 
 /// All but the last element of a list.
-pub fn xa_dw_butlast(xs: Val, acc: Val) -> Val {
+// local
+fn xa_dw_butlast(xs: Val, acc: Val) -> Val {
     if (xs.is_none() || tail(xs).is_none()) {
         reverse(acc)
     } else {
@@ -2689,7 +2788,8 @@ pub fn xa_dw_set_data(s: Val, d: Val) -> Val {
 }
 
 /// Bytes of one packed scalar chunk: a raw string, a negative zero run, or a word whose top byte holds its length.
-pub fn xa_dw_word_str(ch: Val) -> Val {
+// local
+fn xa_dw_word_str(ch: Val) -> Val {
     if stringp(ch) {
         ch
     } else if (ch < 0) {
@@ -2701,7 +2801,8 @@ pub fn xa_dw_word_str(ch: Val) -> Val {
 }
 
 /// Bytes of a parallel-chunk vector: its packed words with the patched relocation words spliced in index order.
-pub fn xa_dw_pvec_str(pv: Val, plen: Val, rv: Val, rlen: Val, pi: Val, ri: Val, acc: Val) -> Val {
+// local
+fn xa_dw_pvec_str(pv: Val, plen: Val, rv: Val, rlen: Val, pi: Val, ri: Val, acc: Val) -> Val {
     if (pi >= plen) {
         xa_dw_join(reverse(acc))
     } else {
@@ -2712,7 +2813,8 @@ pub fn xa_dw_pvec_str(pv: Val, plen: Val, rv: Val, rlen: Val, pi: Val, ri: Val, 
 }
 
 /// Bytes of any chunk form of the packed ELF writer.
-pub fn xa_dw_chunk_str(ch: Val) -> Val {
+// local
+fn xa_dw_chunk_str(ch: Val) -> Val {
     if vecp(ch) {
         xa_dw_pvec_str(al_at(ch, 0), (al_at(ch, 0)).len(), al_at(ch, 1), (al_at(ch, 1)).len(), 0, 0, None)
     } else {
@@ -2721,7 +2823,8 @@ pub fn xa_dw_chunk_str(ch: Val) -> Val {
 }
 
 /// Flatten a forward chunk list in blocks of 1024 chunks, so no list ever holds one string per image byte.
-pub fn xa_dw_flatten(chunks: Val, blk: Val, nblk: Val, done: Val) -> Val {
+// local
+fn xa_dw_flatten(chunks: Val, blk: Val, nblk: Val, done: Val) -> Val {
     if chunks.is_none() {
         xa_dw_join(reverse((if blk.is_none() { done } else { cons(xa_dw_join(reverse(blk)), done) })))
     } else if (nblk >= 1024) {
@@ -2775,7 +2878,8 @@ pub fn xa_dw_cfi_funcs(fs: Val, lo: Val, acc: Val) -> Val {
 }
 
 /// True when `[off + p, off + p + 10)` of `s` is `push rbx; push rbp; push r12; push r13; push r14; push r15`.
-pub fn xa_dw_x64_ffi_pro_p(s: Val, off: Val, fnlen: Val, p: Val) -> Val {
+// local
+fn xa_dw_x64_ffi_pro_p(s: Val, off: Val, fnlen: Val, p: Val) -> Val {
     (
         (al_wrap((p + 10)) <= fnlen) &&
         (
@@ -2810,7 +2914,8 @@ pub fn xa_dw_x64_ffi_pro_p(s: Val, off: Val, fnlen: Val, p: Val) -> Val {
 }
 
 /// Find the offset of the x86-64 6-push C-ABI trampoline prologue in `evs`, or -1.
-pub fn xa_dw_x64_ffi_find_pro(s: Val, off: Val, fnlen: Val, evs: Val) -> Val {
+// local
+fn xa_dw_x64_ffi_find_pro(s: Val, off: Val, fnlen: Val, evs: Val) -> Val {
     if evs.is_none() {
         -1
     } else if al_truthy(&({
@@ -2828,7 +2933,8 @@ pub fn xa_dw_x64_ffi_find_pro(s: Val, off: Val, fnlen: Val, evs: Val) -> Val {
 }
 
 /// Bit (0..4) in the 5-bit C callee-saved mask for x86-64 hardware reg `r` (`rbx/r12..r15`), or -1.
-pub fn xa_dw_x64_ffi_bit(r: Val) -> Val {
+// local
+fn xa_dw_x64_ffi_bit(r: Val) -> Val {
     if (r == 3) {
         1
     } else if (r == 12) {
@@ -2845,7 +2951,8 @@ pub fn xa_dw_x64_ffi_bit(r: Val) -> Val {
 }
 
 /// Merge two `(cfa-st . cmask)` states with the same strong/weak priority as `xa-dwc-merge`.
-pub fn xa_dw_x64_ffi_merge(old: Val, new: Val) -> Val {
+// local
+fn xa_dw_x64_ffi_merge(old: Val, new: Val) -> Val {
     if old.is_none() {
         new
     } else if new.is_none() {
@@ -2864,7 +2971,8 @@ pub fn xa_dw_x64_ffi_merge(old: Val, new: Val) -> Val {
 }
 
 /// Update fallback `body` state `(cfa-st . cmask)` for unreached catch-handler blocks.
-pub fn xa_dw_x64_ffi_body(in_: Val, body: Val) -> Val {
+// local
+fn xa_dw_x64_ffi_body(in_: Val, body: Val) -> Val {
     let c = head(in_);
     if (xa_dwc_st_fp(c) < 0) {
         body
@@ -2880,7 +2988,8 @@ pub fn xa_dw_x64_ffi_body(in_: Val, body: Val) -> Val {
 }
 
 /// Emit `DW_CFA_offset` / `DW_CFA_restore` diffs between `prev-cm` and `cur-cm` for `rbx/r12..r15`.
-pub fn xa_dw_x64_ffi_emit_cm(prev_cm: Val, cur_cm: Val, specs: Val, ops: Val) -> Val {
+// local
+fn xa_dw_x64_ffi_emit_cm(prev_cm: Val, cur_cm: Val, specs: Val, ops: Val) -> Val {
     if specs.is_none() {
         ops
     } else {
@@ -2894,7 +3003,8 @@ pub fn xa_dw_x64_ffi_emit_cm(prev_cm: Val, cur_cm: Val, specs: Val, ops: Val) ->
 }
 
 /// Emit CFI rule + C callee-saved register changes from `(prev-r . prev-cm)` to `(cur-r . cur-cm)`.
-pub fn xa_dw_x64_ffi_emit_rule(prev_r: Val, prev_cm: Val, cur_r: Val, cur_cm: Val, ops: Val) -> Val {
+// local
+fn xa_dw_x64_ffi_emit_rule(prev_r: Val, prev_cm: Val, cur_r: Val, cur_cm: Val, ops: Val) -> Val {
     let specs = vec![vec![1, 3, 2], vec![2, 12, 4], vec![4, 13, 5], vec![8, 14, 6], vec![16, 15, 7]];
     let cm2 = (if (cur_r == 0) { 0 } else { cur_cm });
     let o1 = (if (prev_r == cur_r) { ops } else { xa_dwc_emit_rule(prev_r, cur_r, ops, None, None) });
@@ -2902,7 +3012,8 @@ pub fn xa_dw_x64_ffi_emit_rule(prev_r: Val, prev_cm: Val, cur_r: Val, cur_cm: Va
 }
 
 /// Record a branch edge `(cfa . cmask)` into `pending` map: `(pending1 . changed-p)`.
-pub fn xa_dw_x64_ffi_edge(pending: Val, ev: Val, fnlen: Val, p: Val, out: Val) -> Val {
+// local
+fn xa_dw_x64_ffi_edge(pending: Val, ev: Val, fnlen: Val, p: Val, out: Val) -> Val {
     let tg = xa_dwc_ev_target(ev, fnlen, None);
     if (tg < 0) {
         cons(pending, None)
@@ -2918,7 +3029,8 @@ pub fn xa_dw_x64_ffi_edge(pending: Val, ev: Val, fnlen: Val, p: Val, out: Val) -
 }
 
 /// One forward CFI sweep over an x86-64 C-ABI FFI wrapper: `#(ops pending changed)`.
-pub fn xa_dw_x64_ffi_sweep(pts: Val, evs: Val, all: Val, pending: Val, fnlen: Val, pro: Val, cur: Val, prev_r: Val, prev_cm: Val, loc: Val, body: Val, changed: Val, ops: Val) -> Val {
+// local
+fn xa_dw_x64_ffi_sweep(pts: Val, evs: Val, all: Val, pending: Val, fnlen: Val, pro: Val, cur: Val, prev_r: Val, prev_cm: Val, loc: Val, body: Val, changed: Val, ops: Val) -> Val {
     if pts.is_none() {
         vec![ops, pending, changed]
     } else {
@@ -2957,7 +3069,8 @@ pub fn xa_dw_x64_ffi_sweep(pts: Val, evs: Val, all: Val, pending: Val, fnlen: Va
 }
 
 /// Fixed-point wrapper for `xa-dw-x64-ffi-sweep` (at most `left` iterations).
-pub fn xa_dw_x64_ffi_fix(pts: Val, evs: Val, pending: Val, fnlen: Val, pro: Val, seed: Val, left: Val) -> Val {
+// local
+fn xa_dw_x64_ffi_fix(pts: Val, evs: Val, pending: Val, fnlen: Val, pro: Val, seed: Val, left: Val) -> Val {
     let r = xa_dw_x64_ffi_sweep(pts, evs, evs, pending, fnlen, pro, seed, xa_dwc_rule_entry(None), 0, 0, seed, None, None);
     if (!(al_truthy(&(al_at(r, 2))))) {
         if (al_at(r, 0)).is_none() {
@@ -2973,7 +3086,8 @@ pub fn xa_dw_x64_ffi_fix(pts: Val, evs: Val, pending: Val, fnlen: Val, pro: Val,
 }
 
 /// Reversed CFI instructions for an x86-64 `export-c` / `ffi-callback` wrapper `[off, off+fnlen)`, or nil if not one.
-pub fn xa_dw_x64_ffi_fn_ops(s: Val, off: Val, fnlen: Val) -> Val {
+// local
+fn xa_dw_x64_ffi_fn_ops(s: Val, off: Val, fnlen: Val) -> Val {
     let dec = xa_dwc_fn_decode(s, off, al_wrap((off + fnlen)), off, None, None);
     let evs = (if al_truthy(&(head(dec))) { reverse(tail(dec)) } else { None });
     let pro = (if evs.is_none() { -1 } else { xa_dw_x64_ffi_find_pro(s, off, fnlen, evs) });
@@ -3037,7 +3151,8 @@ pub fn xa_dw_debug_frame(s: Val, base: Val, funcs: Val, a64: Val) -> Val {
 }
 
 /// Assemble `.eh_frame` CIE (version 1, augmentation `"zR"`, FDE encoding `DW_EH_PE_pcrel | DW_EH_PE_sdata4` = 0x1b).
-pub fn xa_dw_eh_cie(a64: Val) -> Val {
+// local
+fn xa_dw_eh_cie(a64: Val) -> Val {
     let body = reverse(
         if al_truthy(&(a64)) {
             vec![0, 0, 0, 0, 1, 122, 82, 0, 4, 120, 30, 1, 27, 12, 31, 0, 8, 30]
@@ -3052,7 +3167,8 @@ pub fn xa_dw_eh_cie(a64: Val) -> Val {
 }
 
 /// One `.eh_frame` FDE (self-relative `cie-ptr`, 4-byte PC-relative `pc_begin` zeroed for RELA, 4-byte `flen`, aug len 0).
-pub fn xa_dw_eh_fde(cie_ptr: Val, flen: Val, ops: Val) -> Val {
+// local
+fn xa_dw_eh_fde(cie_ptr: Val, flen: Val, ops: Val) -> Val {
     let n = al_wrap((17 + ops.len()));
     let pad = (al_wrap((8 - (n & 7))) & 7);
     let hdr = xa_obj_unpack_pk(
@@ -3099,7 +3215,8 @@ pub fn xa_dw_eh_frame(s: Val, funcs: Val, a64: Val) -> Val {
 /// Section list of a `-g` static ELF: headers over the image's .text/.data/.bss, then the DWARF sections `dw`
 /// (`#(info line ranges aranges)`), CFI, `.symtab`/`.strtab` and `.shstrtab` (filled in by `xa-dw-assemble`).
 /// `lay` is `#(code-off code-end data-off data-size data-memsize data-vaddr)`, vbase 0x400000.
-pub fn xa_dw_elf_sections(lay: Val, dw: Val, fs: Val, frames: Val) -> Val {
+// local
+fn xa_dw_elf_sections(lay: Val, dw: Val, fs: Val, frames: Val) -> Val {
     let codeoff = al_at(lay, 0);
     let dataoff = al_at(lay, 2);
     let datasz = al_at(lay, 3);

@@ -563,6 +563,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Identity index maps `(s 0)` of the Wave-T11 supertrait names of a single-parameter trait.
+// local
 [[nodiscard]] AlVal xa_trmp_ident_smaps(auto ss, auto acc) {
   if (al_is_null(al_is_pair(ss))) {
     return al_reverse(acc);
@@ -600,6 +601,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Tests whether a datum is the `:type` keyword that heads an associated type entry.
+// local
 [[nodiscard]] AlVal xa_trmp_type_kw_p(auto x) {
   return (al_is_sym(x) && (!al_is_null(x)) && al_equal(al_string_downcase(al_str(x)), ":type"));
 }
@@ -610,6 +612,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Position of a string in a list, or -1.
+// local
 [[nodiscard]] AlVal xa_trmp_index_of(auto s, auto xs, auto i) {
   if (al_is_null(al_is_pair(xs))) {
     return int64_t{-1};
@@ -621,6 +624,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Elements of `xs` at each index of `is`, in index order (nil for an out-of-range index).
+// local
 [[nodiscard]] AlVal xa_trmp_pick(auto xs, auto is, auto acc) {
   if (al_is_null(al_is_pair(is))) {
     return al_reverse(acc);
@@ -766,6 +770,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Tests whether a `:super` clause applies a supertrait to anything other than the single parameter `tp`.
+// local
 [[nodiscard]] AlVal xa_trmp_nonident_super_p(auto xs, auto tp) {
   if (al_is_null(al_and(
     al_is_pair(xs),
@@ -790,6 +795,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Scans supertrait entries for one that is not a single-argument `(Super x)` (the Wave-T11 path validates those,
 /// with its own diagnostics, when the declaring trait has one parameter).
+// local
 [[nodiscard]] AlVal xa_trmp_nonident_loop(auto es, auto tp) {
   if (al_is_null(al_is_pair(es))) {
     return nullptr;
@@ -878,6 +884,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Breadth-first walk of `xa-trmp-super-names-close`.
+// local
 [[nodiscard]] AlVal xa_trmp_snc_loop(auto work, auto ctx, auto seen, auto acc, auto n) {
   if (al_is_null(al_is_pair(work)) || (n > xa_tr_super_cap())) {
     return al_reverse(acc);
@@ -899,6 +906,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Validates every supertrait entry of a Wave-T15 trait, dropping an exact repeat.
+// local
 [[nodiscard]] AlVal xa_trmp_super_entries(auto es, auto disp, auto low, auto tps, auto ctx, auto acc) {
   if (al_is_null(al_is_pair(es))) {
     return al_reverse(acc);
@@ -916,6 +924,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Tests whether an index-mapped supertrait entry is already in a list.
+// local
 [[nodiscard]] AlVal xa_trmp_entry_member_p(auto e, auto es) {
   if (al_is_null(al_is_pair(es))) {
     return nullptr;
@@ -927,6 +936,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Wave-T11 identity supertrait names of a single-parameter trait: entries applying a unary super to index 0.
+// local
 [[nodiscard]] AlVal xa_trmp_ident_names(auto sm, auto n, auto acc) {
   if (al_is_null(al_is_pair(sm)) || (n > int64_t{1})) {
     return al_reverse(acc);
@@ -1077,6 +1087,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Determinacy entries of one method: the first parameter whose type mentions each trait parameter, nil when only
 /// the return type mentions it, and the Section 2.9 diagnostic when neither does.
+// local
 [[nodiscard]] AlVal xa_trmp_dets_of(auto tps, auto ps, auto ret, auto mdisp, auto disp, auto ctx, auto acc) {
   if (al_is_null(tps)) {
     return al_reverse(acc);
@@ -1103,6 +1114,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Index of the first `(name . type)` parameter whose type mentions `tp` outside projections, or -1.
+// local
 [[nodiscard]] AlVal xa_trmp_param_mention(auto ps, auto tp, auto i, auto ctx) {
   if (al_is_null(al_is_pair(ps))) {
     return int64_t{-1};
@@ -1114,11 +1126,13 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Tests whether a type expression mentions the type variable `tp` outside the arguments of a projection.
+// local
 [[nodiscard]] AlVal xa_trmp_mentions_p(auto ty, auto tp, auto ctx) {
   return xa_trmp_mentions_loop(al_list(ty), tp, ctx);
 }
 
 /// Explicit-stack walk of `xa-trmp-mentions-p`.
+// local
 [[nodiscard]] AlVal xa_trmp_mentions_loop(auto stk, auto tp, auto ctx) {
   if (al_is_null(stk)) {
     return nullptr;
@@ -1233,6 +1247,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Walks the target positions of `xa-trmp-chk-rec-targets`, expanding aliases before the record test.
+// local
 [[nodiscard]] AlVal xa_trmp_chk_rec_targets_loop(auto tys, auto ivs, auto ctx) {
   if (al_is_null(al_is_pair(tys))) {
     return true;
@@ -1250,6 +1265,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Lowercase names of a parameterized impl's variables, from `(a (b Trait ...) ...)`; malformed entries are skipped
 /// here and reported by the impl's own validation.
+// local
 [[nodiscard]] AlVal xa_trmp_rec_ivars(auto xs, auto acc) {
   if (al_is_null(al_is_pair(xs))) {
     return al_reverse(acc);
@@ -1323,6 +1339,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Parses every target position of an impl into patterns.
+// local
 [[nodiscard]] AlVal xa_trmp_parse_patterns(auto tys, auto ivs, auto tdisp, auto tydisp, auto ctx, auto acc) {
   if (al_is_null(al_is_pair(tys))) {
     return al_reverse(acc);
@@ -1339,6 +1356,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Impl variables a list of patterns mentions, in order and with repeats.
+// local
 [[nodiscard]] AlVal xa_trmp_pattern_vars(auto pats, auto acc) {
   if (al_is_null(pats)) {
     return al_reverse(acc);
@@ -1366,6 +1384,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Every declared impl variable must occur in the target, which is what binds it at an instance.
+// local
 [[nodiscard]] AlVal xa_trmp_chk_used(auto ivs, auto vs, auto tdisp) {
   if (al_is_null(ivs)) {
     return true;
@@ -1388,6 +1407,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Mangled component of one pattern: a concrete type's component, a constructor's z-encoded head, or `zv`.
+// local
 [[nodiscard]] AlVal xa_trmp_pattern_comp(auto p) {
   if (al_eq(al_head(p), al_sym("c"))) {
     return xa_tr_ty_comp(al_nth(int64_t{1}, p));
@@ -1412,6 +1432,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Tests whether two target patterns unify: a variable unifies with anything, two concrete types iff equal, two
 /// constructor patterns iff their heads (and arities) agree; a concrete named type never unifies with one.
+// local
 [[nodiscard]] AlVal xa_trmp_pat_overlap_p(auto p, auto q) {
   if (al_eq(al_head(p), al_sym("v")) || al_eq(al_head(q), al_sym("v"))) {
     return true;
@@ -1469,6 +1490,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// Substitution an impl of a Wave-T15 trait instantiates the trait's signatures with: every trait parameter
 /// bound to its target type, plus the `" ?norm"` entry through which `xa-trmp-subst-mode` normalizes the
 /// projections the substitution exposes (this impl's own bindings first, then every registered impl).
+// local
 [[nodiscard]] AlVal xa_trmp_impl_env(auto tps, auto targets, auto tlow, auto pats, auto binds, auto ctx) {
   return xa_avl_put(
     " ?norm",
@@ -1606,6 +1628,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// Registers one lowered Wave-T15 impl: its target for the overlap check, its concrete tuple (`i:`, `im:`,
 /// `ab:`) or parameterized record (`pp:`, and `p:` for a single-parameter trait so Wave-T11 dispatch finds it),
 /// and a note for the supertrait check that runs once the whole top level is lowered.
+// local
 [[nodiscard]] AlVal xa_trmp_reg_impl(auto info, auto trec, auto ctx) {
   const auto tlow = al_nth(int64_t{0}, info);
   const auto pats = al_nth(int64_t{2}, info);
@@ -1685,6 +1708,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Records the in-scope constraints of each inherited default method (`dc:<helper>`), which Section 2.6 step 3
 /// resolves its still-undetermined trait calls against.
+// local
 [[nodiscard]] AlVal xa_trmp_note_dc(auto ds, auto cl, auto ctx) {
   if (al_is_null(ds)) {
     return ctx;
@@ -1700,11 +1724,13 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Closed constraint set of an impl: its own trait application, the unary bounds of its variables, and the
 /// supertrait closure of both, as `((trait-low . args) ...)`.
+// local
 [[nodiscard]] AlVal xa_trmp_cons_of(auto self, auto ivars, auto ctx) {
   return xa_trmp_close_cons(al_cons(self, xa_trmp_unary_cons(ivars, nullptr)), ctx);
 }
 
 /// Constraints `(trait-low var)` of `((var Trait ...) ...)` bound declarations.
+// local
 [[nodiscard]] AlVal xa_trmp_unary_cons(auto cps, auto acc) {
   if (al_is_null(cps)) {
     return al_reverse(acc);
@@ -1717,6 +1743,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Pushes `(trait-low var)` for each trait of one variable's bound list.
+// local
 [[nodiscard]] AlVal xa_trmp_unary_cons_1(auto v, auto ts, auto acc) {
   if (al_is_null(ts)) {
     return acc;
@@ -1731,11 +1758,13 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Supertrait closure of a constraint list through the index maps, each constraint kept once and the walk
 /// bounded by `xa-tr-super-cap`.
+// local
 [[nodiscard]] AlVal xa_trmp_close_cons(auto cs, auto ctx) {
   return xa_trmp_close_loop(cs, ctx, nullptr, nullptr, int64_t{0});
 }
 
 /// Work-list walk of `xa-trmp-close-cons`.
+// local
 [[nodiscard]] AlVal xa_trmp_close_loop(auto work, auto ctx, auto seen, auto acc, auto n) {
   if (al_is_null(work) || (n > xa_tr_super_cap())) {
     return al_reverse(acc);
@@ -1756,11 +1785,13 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Key of one constraint: its trait and the structural keys of its arguments.
+// local
 [[nodiscard]] AlVal xa_trmp_con_key(auto c) {
   return xa_tr_k2(al_head(c), al_format_sexp(xa_trmp_keys(al_tail(c), nullptr)));
 }
 
 /// The supertrait constraints one constraint's arguments induce through a trait's index maps.
+// local
 [[nodiscard]] AlVal xa_trmp_super_insts(auto sm, auto args, auto acc) {
   if (al_is_null(sm)) {
     return al_reverse(acc);
@@ -1788,6 +1819,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Section 3.3 item 5: the type an impl binds each associated type to implements every bound the trait declares
 /// on it (a bare impl variable through the impl's own constraints), checked once every impl is registered.
+// local
 [[nodiscard]] AlVal xa_trmp_chk_assoc_bounds(auto assocs, auto info, auto ctx) {
   if (al_is_null(al_is_pair(assocs))) {
     return true;
@@ -1804,6 +1836,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// The first trait of `trs` the type `ty` is not known to implement under the impl constraints `cps`, or nil.
+// local
 [[nodiscard]] AlVal xa_trmp_first_unmet(auto trs, auto ty, auto cps, auto ctx) {
   if (al_is_null(al_is_pair(trs))) {
     return nullptr;
@@ -1817,6 +1850,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// Supertrait obligation of one Wave-T15 impl: a concrete impl needs a real impl of the required tuple (element
 /// constraints of a matching parameterized impl included); a parameterized impl needs an impl whose own element
 /// constraints its bounds entail (Section 2.4, mirroring `xa-tr-psuper-ok-p`).
+// local
 [[nodiscard]] AlVal xa_trmp_super_ok_p(auto slow, auto req, auto info, auto ctx) {
   if (al_is_null(al_nth(int64_t{5}, info))) {
     return xa_trmp_has_impl_p(slow, req, ctx, int64_t{0});
@@ -1841,6 +1875,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Tests that every element constraint `(var trait ...)` of a matched parameterized impl holds for the type its
 /// variable is bound to, under the requiring impl's own constraints `cps`.
+// local
 [[nodiscard]] AlVal xa_trmp_entail_pcps(auto scps, auto env, auto cps, auto ctx) {
   if (al_is_null(al_is_pair(scps))) {
     return true;
@@ -1858,6 +1893,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Tests that a type implements every trait of `need`: an impl variable through the bounds `cps` declares for it
 /// (supertrait closure included), a closed type through a real impl; any other open type entails nothing.
+// local
 [[nodiscard]] AlVal xa_trmp_entail_ty(auto need, auto ty, auto cps, auto ctx) {
   const auto nm = al_if((al_is_sym(ty) && (!al_is_null(ty))), [&]() { return al_string_downcase(al_str(ty)); }, [&]() { return nullptr; });
   if (al_is_null(ty)) {
@@ -1872,6 +1908,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Tests whether a type mentions a variable some constraint entry of `cps` declares.
+// local
 [[nodiscard]] AlVal xa_trmp_mentions_cps_p(auto ty, auto cps) {
   if (al_is_null(al_is_pair(cps))) {
     return nullptr;
@@ -1903,6 +1940,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Fails closed when one Wave-T15 impl's target tuple lacks an impl of one of its trait's direct supertraits.
+// local
 [[nodiscard]] AlVal xa_trmp_chk_super_list(auto sm, auto info, auto ctx) {
   if (al_is_null(sm)) {
     return true;
@@ -2002,6 +2040,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Wildcard marker an expected type carries for a callee type variable it cannot fix (`" ?want"` hygiene).
+// local
 [[nodiscard]] AlVal xa_trmp_wild() {
   return al_sym("__xat_w");
 }
@@ -2032,6 +2071,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Replaces every callee type variable of `tpset` still free in an expected type by the wildcard, so a caller
 /// variable can never be captured by a callee parameter of the same name.
+// local
 [[nodiscard]] AlVal xa_trmp_want_hyg(auto ty, auto tpset) {
   if (al_is_null(ty)) {
     return ty;
@@ -2049,12 +2089,14 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Indirection keeping `xa-trmp-want-hyg` free of non-tail direct self-recursion.
+// local
 [[nodiscard]] AlVal xa_trmp_want_hyg1(auto ty, auto tpset) {
   return xa_trmp_want_hyg(ty, tpset);
 }
 
 /// Tests whether an inferred or expected type is imprecise and binds nothing: unknown, `any`, the wildcard, or a
 /// bare container name.
+// local
 [[nodiscard]] AlVal xa_trmp_wild_p(auto ty) {
   return al_or(
     al_is_null(ty),
@@ -2083,6 +2125,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Declared parameter types of a `((x T) ...)` / `(x ...)` binder list, nil for an untyped one.
+// local
 [[nodiscard]] AlVal xa_trmp_ptys(auto ps, auto acc) {
   if (al_is_null(al_is_pair(ps))) {
     return al_reverse(acc);
@@ -2143,6 +2186,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Expected types of a `(map k v ...)` literal's arguments: nothing for each key, `v` for each value.
+// local
 [[nodiscard]] AlVal xa_trmp_map_wants(auto v, auto n, auto i, auto acc) {
   if (i >= n) {
     return al_reverse(acc);
@@ -2158,6 +2202,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Expected types of the arguments of a struct constructor `make-T` or ADT variant: the declared field types,
 /// with the owner's type parameters bound from the expected type and any other left as the wildcard.
+// local
 [[nodiscard]] AlVal xa_trmp_want_fields(auto hn, auto w, auto ctx) {
   const auto h = al_or(
     xa_avl_get(al_cat("mkf:", hn), ctx),
@@ -2185,6 +2230,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Tests whether an expected type names the type a constructor builds (its head or bare name), so an unrelated
 /// expected type (a union, another struct) never lends the constructor its arguments.
+// local
 [[nodiscard]] AlVal xa_trmp_want_owner_p(auto owner, auto w) {
   const auto wh = [&]() -> AlVal {
     if (al_is_sym(w) && (!al_is_null(w))) {
@@ -2211,6 +2257,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Instantiates and sanitizes each declared field type of `xa-trmp-want-fields`.
+// local
 [[nodiscard]] AlVal xa_trmp_want_hyg_list(auto tys, auto env, auto tpset, auto acc) {
   if (al_is_null(al_is_pair(tys))) {
     return al_reverse(acc);
@@ -2241,6 +2288,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Declared types of `(f T)` field entries, after alias expansion; nil for an untyped field. An ADT variant (`adt`)
 /// may also list positional types.
+// local
 [[nodiscard]] AlVal xa_trmp_field_tys(auto fs, auto tvs, auto adt, auto ctx, auto acc) {
   if (al_is_null(al_is_pair(fs))) {
     return al_reverse(acc);
@@ -2275,6 +2323,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Tests whether the head of a field entry names a type constructor, so `(list i64)` is a positional ADT field type
 /// rather than a field named `list`.
+// local
 [[nodiscard]] AlVal xa_trmp_field_ty_head_p(auto h, auto ctx) {
   return al_and(
     al_is_sym(h),
@@ -2322,6 +2371,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Replaces each callee type variable of `tpset` that `ienv` does not bind yet by the wildcard, before the
 /// bound ones are substituted, so a caller variable sharing a callee parameter's name is never wildcarded.
+// local
 [[nodiscard]] AlVal xa_trmp_want_hyg_unbound(auto ty, auto tpset, auto ienv) {
   if (al_is_null(ty)) {
     return ty;
@@ -2340,6 +2390,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Indirection keeping `xa-trmp-want-hyg-unbound` free of non-tail direct self-recursion.
+// local
 [[nodiscard]] AlVal xa_trmp_want_hyg_unbound1(auto ty, auto tpset, auto ienv) {
   return xa_trmp_want_hyg_unbound(ty, tpset, ienv);
 }
@@ -2444,6 +2495,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Explicit-stack loop of `xa-trmp-match` over `(pattern . type)` pairs.
+// local
 [[nodiscard]] AlVal xa_trmp_match_loop(auto stk, auto tpset, auto env, auto ctx) {
   if (al_is_null(stk)) {
     return env;
@@ -2484,6 +2536,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// One symbol position of the checked matcher: binds or checks a parameter, or compares a concrete name.
+// local
 [[nodiscard]] AlVal xa_trmp_match_sym(auto pat, auto ty, auto rem, auto tpset, auto env, auto ctx) {
   const auto s = al_string_downcase(al_str(pat));
   const auto h = al_if(al_truthy(xa_sb_has_p(s, tpset)), [&]() { return xa_avl_get(s, env); }, [&]() { return nullptr; });
@@ -2530,6 +2583,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Walk of `xa-trmp-rec-pairs` over the pattern's fields, returning `(matched-count . pairs)` or `('fail . nil)`.
+// local
 [[nodiscard]] AlVal xa_trmp_rec_pairs_loop(auto pfs, auto tfs, auto strict, auto n, auto acc) {
   if (al_is_null(pfs)) {
     return al_cons(n, al_reverse(acc));
@@ -2553,6 +2607,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Matches every argument of a call against its declared parameter type, failing at the first contradiction with
 /// the Section 2.9 argument diagnostic; projection-typed parameters are checked afterwards.
+// local
 [[nodiscard]] AlVal xa_trmp_match_args(auto ps, auto tys, auto tpset, auto env, auto mdisp, auto i, auto ctx) {
   if (al_is_null(al_is_pair(ps)) || al_is_null(al_is_pair(tys))) {
     return env;
@@ -2568,6 +2623,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Step 2: binds still-unbound parameters from the expected type against the declared return type; a mismatch
 /// binds nothing (the typechecker reports it).
+// local
 [[nodiscard]] AlVal xa_trmp_match_want(auto ret, auto want, auto tpset, auto env, auto ctx) {
   if (al_is_null(want) || al_is_null(ret)) {
     return env;
@@ -2583,6 +2639,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Tests whether a type is a `(? T)` nullable type: its value position expects `T` (Section 2.6 table).
+// local
 [[nodiscard]] AlVal xa_trmp_opt_ty_p(auto ty) {
   return (al_is_pair(ty) &&
     al_is_sym(al_head(ty)) &&
@@ -2591,6 +2648,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Names of the parameters of `tps` that `env` leaves unbound or bound only to a wildcard, in order.
+// local
 [[nodiscard]] AlVal xa_trmp_unbound(auto tps, auto env, auto acc) {
   if (al_is_null(tps)) {
     return al_reverse(acc);
@@ -2621,6 +2679,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Constraints of trait `tlow` whose arguments agree with every bound parameter (distinct by key).
+// local
 [[nodiscard]] AlVal xa_trmp_scope_hits(auto tlow, auto ttps, auto env, auto cs, auto acc) {
   if (al_is_null(cs)) {
     return acc;
@@ -2634,6 +2693,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Tests whether a constraint (by key) is in a list.
+// local
 [[nodiscard]] AlVal xa_trmp_con_in_p(auto c, auto cs) {
   if (al_is_null(cs)) {
     return nullptr;
@@ -2645,6 +2705,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Tests whether every parameter `env` binds agrees with the constraint argument in its position.
+// local
 [[nodiscard]] AlVal xa_trmp_agree_p(auto ttps, auto args, auto env) {
   if (al_is_null(ttps)) {
     return true;
@@ -2671,6 +2732,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Step 4: the bound tuple of the trait's parameters, or the determinacy diagnostic for the first unbound one.
+// local
 [[nodiscard]] AlVal xa_trmp_tuple_of(auto ttps, auto env, auto tdisp, auto mdisp) {
   const auto ub = xa_trmp_unbound(ttps, env, nullptr);
   if (al_is_pair(ub)) {
@@ -2700,6 +2762,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Tests whether a type tuple mentions a type variable of the definition being rewritten.
+// local
 [[nodiscard]] AlVal xa_trmp_tuple_open_p(auto tys, auto tps) {
   if (al_is_null(tys)) {
     return nullptr;
@@ -2711,6 +2774,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Display of a constraint `(Trait T ...)`.
+// local
 [[nodiscard]] AlVal xa_trmp_con_show(auto tdisp, auto tys) {
   return al_format_sexp(al_cons(al_sym(tdisp), tys));
 }
@@ -2756,6 +2820,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Each element constraint `(var trait ...)` of a matched parameterized impl, entailed at its bound type.
+// local
 [[nodiscard]] AlVal xa_trmp_entail_tcps(auto cps, auto env, auto tps, auto ctx, auto d) {
   if (al_is_null(al_is_pair(cps))) {
     return true;
@@ -2773,6 +2838,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Each trait of a list entailed for one type inside a template.
+// local
 [[nodiscard]] AlVal xa_trmp_entail_traits(auto trs, auto ty, auto tps, auto ctx, auto d) {
   if (al_is_null(al_is_pair(trs))) {
     return true;
@@ -2784,6 +2850,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Indirection keeping `xa-trmp-entailed-p` free of non-tail direct self-recursion.
+// local
 [[nodiscard]] AlVal xa_trmp_entailed_p1(auto tlow, auto tys, auto tps, auto ctx, auto d) {
   return xa_trmp_entailed_p(tlow, tys, tps, ctx, d);
 }
@@ -2791,6 +2858,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// Entailment of an open single-parameter (Wave-T11) constraint the scope does not list: the parameterized impl of
 /// the type's constructor (`p:`), or a matching Wave-T15 parameterized impl, exists AND each of its element
 /// constraints is entailed in turn at the type arguments it binds.
+// local
 [[nodiscard]] AlVal xa_trmp_entail_unary(auto tlow, auto ty, auto tps, auto ctx, auto d) {
   const auto head = al_if((al_is_pair(ty) && al_truthy(xa_asm_proper_list_p(ty))), [&]() { return xa_tr_ty_head(ty); }, [&]() { return nullptr; });
   const auto pr = al_if(al_is_null(head), [&]() { return nullptr; }, [&]() { return xa_avl_get(al_cat("p:", xa_tr_k2(tlow, head)), ctx); });
@@ -2816,6 +2884,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Checks the projection-typed parameters of a resolved call once every trait parameter is bound.
+// local
 [[nodiscard]] AlVal xa_trmp_chk_proj_args(auto ps, auto tys, auto env, auto tps, auto ctx, auto mdisp, auto i) {
   if (al_is_null(al_is_pair(ps)) || al_is_null(al_is_pair(tys))) {
     return true;
@@ -2835,6 +2904,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Instantiates every declared parameter type of a method at the trait parameter binding `env`, projections fixed.
+// local
 [[nodiscard]] AlVal xa_trmp_inst_ptys(auto ps, auto env, auto tps, auto ctx, auto acc) {
   if (al_is_null(al_is_pair(ps))) {
     return al_reverse(acc);
@@ -2899,6 +2969,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// a free parameter) is compiled once for every instantiation, so it must never become a runtime stub: it resolves
 /// to the unique parameterized impl that covers every instantiation (instantiated with each impl variable bound to
 /// an open type erased to `any`), or is rejected at compile time.
+// local
 [[nodiscard]] AlVal xa_trmp_rw_open_live(auto hn, auto args, auto tlow, auto tdisp, auto trec, auto tuple, auto rty, auto tps, auto ctx, auto st, auto mdisp) {
   const auto pm = xa_trmp_match_pimpl(tuple, xa_trmp_pp_of(tlow, ctx));
   const auto env = [&]() -> AlVal {
@@ -2934,6 +3005,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// Checks that a parameterized impl matched against an open tuple holds for every instantiation of the open
 /// variables (no concrete position meets an open type, no constrained impl variable is bound to one) and returns
 /// its binding with every open-bound impl variable erased to `any`; `'fail` otherwise.
+// local
 [[nodiscard]] AlVal xa_trmp_erase_env(auto pats, auto ivars, auto tys, auto env, auto tps) {
   if (al_truthy(xa_trmp_open_c_p(pats, tys, tps))) {
     return al_sym("fail");
@@ -2943,6 +3015,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Tests whether some concrete pattern position of a match meets an open type.
+// local
 [[nodiscard]] AlVal xa_trmp_open_c_p(auto pats, auto tys, auto tps) {
   if (al_is_null(pats) || al_is_null(al_is_pair(tys))) {
     return nullptr;
@@ -2955,6 +3028,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Erases each impl variable bound to an open type to `any`, failing when that variable carries element constraints.
+// local
 [[nodiscard]] AlVal xa_trmp_erase_loop(auto ivars, auto env, auto tps) {
   if (al_is_null(ivars)) {
     return env;
@@ -2972,6 +3046,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Concrete tuple a pattern tuple denotes at an impl-variable binding (constructor heads as lowercase symbols).
+// local
 [[nodiscard]] AlVal xa_trmp_pats_inst(auto pats, auto env, auto acc) {
   if (al_is_null(pats)) {
     return al_reverse(acc);
@@ -3026,6 +3101,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Concrete resolution of a fully bound tuple: the concrete impl helper, else an instance of the unique matching
 /// parameterized impl (element constraints and supertrait obligations checked per instance).
+// local
 [[nodiscard]] AlVal xa_trmp_rw_conc(auto hn, auto args, auto tlow, auto tdisp, auto trec, auto tuple, auto rty, auto ctx, auto st) {
   const auto ident = xa_trmp_tuple_ident(tuple);
   const auto im = al_if(al_is_null(ident), [&]() { return nullptr; }, [&]() { return xa_avl_get(al_cat("im:", xa_tr_k3(tlow, ident, hn)), ctx); });
@@ -3108,6 +3184,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Re-checks the supertrait obligations of a trait at the concrete tuple one parameterized impl is instantiated at.
+// local
 [[nodiscard]] AlVal xa_trmp_chk_conc_supers(auto sm, auto tuple, auto tdisp, auto ctx) {
   if (al_is_null(sm)) {
     return true;
@@ -3146,6 +3223,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// `(unary multi eqs)` where `unary` lists `(var trait-disp)` for a single-parameter constraint on a bare header
 /// variable (the shorthand's meaning), `multi` every other trait constraint as `(trait-low . args)` and `eqs` the
 /// equality constraints as `(projection . type)`.
+// local
 [[nodiscard]] AlVal xa_trmp_where_cons(auto cs, auto fname, auto alltp, auto ctx, auto un, auto mu, auto eqs) {
   if (al_is_null(al_is_pair(cs))) {
     return al_list(al_reverse(un), al_reverse(mu), al_reverse(eqs));
@@ -3235,6 +3313,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Header type variables a constraint list mentions (anywhere in its arguments).
+// local
 [[nodiscard]] AlVal xa_trmp_cons_vars(auto cs, auto alltp, auto acc) {
   if (al_is_null(cs)) {
     return acc;
@@ -3248,6 +3327,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Header type variables occurring in a list of type expressions, accumulated into `acc` (no duplicates).
+// local
 [[nodiscard]] AlVal xa_trmp_vars_in(auto stk, auto alltp, auto acc) {
   if (al_is_null(stk)) {
     return acc;
@@ -3272,6 +3352,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// Merges the shorthand constraints, the unary `:where` constraints and the variables the other constraints
 /// mention into one `((var trait-disp ...) ...)` list in header declaration order: the constrained parameters a
 /// specialization is keyed by.
+// local
 [[nodiscard]] AlVal xa_trmp_merge_cps(auto alltp, auto cps0, auto un, auto mvars, auto acc) {
   if (al_is_null(alltp)) {
     return al_reverse(acc);
@@ -3293,6 +3374,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Trait names the unary `:where` constraints give one variable.
+// local
 [[nodiscard]] AlVal xa_trmp_un_traits(auto v, auto un, auto acc) {
   if (al_is_null(un)) {
     return al_reverse(acc);
@@ -3318,6 +3400,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Projection entailment of a signature: every projection over header variables needs a constraint (with its
 /// supertrait closure) of the trait owning the associated type at the same arguments.
+// local
 [[nodiscard]] AlVal xa_trmp_chk_proj_entail(auto stk, auto cl, auto alltp, auto ctx) {
   if (al_is_null(stk)) {
     return true;
@@ -3343,6 +3426,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Rejects a projection in a signature outside a trait-constrained scope (a plain definition).
+// local
 [[nodiscard]] AlVal xa_trmp_chk_no_proj(auto ptys, auto ret, [[maybe_unused]] auto fname, auto ctx) {
   const auto p = xa_trmp_first_proj(al_list(ptys, ret), ctx);
   if (al_is_null(p)) {
@@ -3353,6 +3437,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// First projection inside a list of type expressions, or nil.
+// local
 [[nodiscard]] AlVal xa_trmp_first_proj(auto stk, auto ctx) {
   if (al_is_null(stk)) {
     return nullptr;
@@ -3381,6 +3466,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Full path of `xa-trmp-generic-cons` for a header with `:where` constraints or a program with associated types.
+// local
 [[nodiscard]] AlVal xa_trmp_generic_cons_1(auto hdr, auto fname, auto alltp, auto cps0, auto ps, auto ret, auto ctx) {
   const auto wc = xa_trmp_where_cons(
     al_if(al_is_pair(hdr), [&]() { return xa_trmp_split_where(al_tail(hdr)); }, [&]() { return nullptr; }),
@@ -3417,6 +3503,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Both sides of every equality constraint, as one list of types.
+// local
 [[nodiscard]] AlVal xa_trmp_eq_types(auto eqs, auto acc) {
   if (al_is_null(eqs)) {
     return acc;
@@ -3454,6 +3541,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Marks each element of a type list `"nil"` when absent, for the all-typed test.
+// local
 [[nodiscard]] AlVal xa_trmp_nil_marks(auto ts, auto acc) {
   if (al_is_null(ts)) {
     return acc;
@@ -3463,6 +3551,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Rewrites each expression of a list under the same mode map (expected type kept): the branches of an `if`.
+// local
 [[nodiscard]] AlVal xa_trmp_rw_keep(auto xs, auto env, auto tps, auto ctx, auto st, auto acc, auto tacc) {
   if (al_is_null(al_is_pair(xs))) {
     return al_list(al_reverse(acc), al_reverse(tacc), st);
@@ -3482,6 +3571,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Checked matching of a constrained generic's arguments (used when it carries `:where` multi-parameter or
 /// equality constraints), failing at the first contradiction.
+// local
 [[nodiscard]] AlVal xa_trmp_match_gargs(auto ps, auto tys, auto tpset, auto env, auto fname, auto i, auto ctx) {
   if (al_is_null(al_is_pair(ps)) || al_is_null(al_is_pair(tys))) {
     return env;
@@ -3507,12 +3597,14 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// Checks the multi-parameter and equality constraints of one constrained generic call at the binding `benv`:
 /// inside a template an open constraint must be entailed, otherwise each must have an impl; each equality
 /// constraint must hold after projection normalization.
+// local
 [[nodiscard]] AlVal xa_trmp_chk_gcons(auto mu, auto eqs, auto benv, auto tps, auto ctx, auto fname) {
   [[maybe_unused]] const auto _m = xa_trmp_chk_gcons_mu(mu, benv, tps, ctx);
   return xa_trmp_chk_gcons_eq(eqs, benv, tps, ctx, fname);
 }
 
 /// Multi-parameter constraint loop of `xa-trmp-chk-gcons`.
+// local
 [[nodiscard]] AlVal xa_trmp_chk_gcons_mu(auto mu, auto benv, auto tps, auto ctx) {
   if (al_is_null(mu)) {
     return true;
@@ -3534,6 +3626,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Instantiates each type of a list at `benv` and fixes its projections.
+// local
 [[nodiscard]] AlVal xa_trmp_fix_list(auto tys, auto benv, auto tps, auto ctx, auto acc) {
   if (al_is_null(al_is_pair(tys))) {
     return al_reverse(acc);
@@ -3549,6 +3642,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Equality constraint loop of `xa-trmp-chk-gcons`.
+// local
 [[nodiscard]] AlVal xa_trmp_chk_gcons_eq(auto eqs, auto benv, auto tps, auto ctx, auto fname) {
   if (al_is_null(eqs)) {
     return true;
@@ -3565,6 +3659,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when every synthetic Skolem symbol `__xat_at_*` occurring inside `stk` is declared in caller mode map `tps`.
+// local
 [[nodiscard]] AlVal xa_trmp_skolems_bound_p(auto stk, auto tps) {
   if (al_is_null(stk)) {
     return true;
@@ -3680,6 +3775,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Type parameters no parameter type mentions (return-only), as an AVL set: the only ones the expected type may
 /// fix for a generic whose constraints are all single-parameter (Section 2.6.1 N = 1 parity).
+// local
 [[nodiscard]] AlVal xa_trmp_ret_only_set(auto alltp, auto ptys, auto ctx, auto acc) {
   if (al_is_null(alltp)) {
     return acc;
@@ -3692,6 +3788,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Closed in-scope constraints of a template or default copy: its unary bounds, its multi-parameter constraints
 /// and the `dc:` constraints Pass A recorded for an inherited default method, under the supertrait closure.
+// local
 [[nodiscard]] AlVal xa_trmp_scope_cons(auto fnlow, auto g, auto ctx) {
   const auto dc = xa_avl_get(al_cat("dc:", fnlow), ctx);
   return xa_trmp_close_cons(
@@ -3713,6 +3810,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Puts one entry into a mode map only when its value is non-nil.
+// local
 [[nodiscard]] AlVal xa_trmp_put_some(auto k, auto v, auto tps) {
   if (al_is_null(v)) {
     return tps;
@@ -3733,6 +3831,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Equality constraints as `((normalized-projection-key . type) ...)`, the shape `xa-trat-skolemize` reads.
+// local
 [[nodiscard]] AlVal xa_trmp_eq_keys(auto eqs, auto tps, auto ctx, auto acc) {
   if (al_is_null(eqs)) {
     return al_reverse(acc);
@@ -3788,6 +3887,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// Every projection `(Assoc T ...)` an in-scope constraint induces (one per associated type of its trait), so a
 /// check copy declares a synthetic parameter for a projection a called method returns without the template ever
 /// writing it.
+// local
 [[nodiscard]] AlVal xa_trmp_cons_projs(auto cs, auto ctx, auto acc) {
   if (al_is_null(al_is_pair(cs))) {
     return acc;
@@ -3802,6 +3902,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// `(assoc . args)` for each associated type declaration of a list.
+// local
 [[nodiscard]] AlVal xa_trmp_assoc_apps(auto as, auto args, auto acc) {
   if (al_is_null(al_is_pair(as))) {
     return acc;
@@ -3815,6 +3916,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Right-hand sides of equality constraints `((projection . T) ...)`.
+// local
 [[nodiscard]] AlVal xa_trmp_eq_rhs(auto eqs, auto acc) {
   if (al_is_null(al_is_pair(eqs))) {
     return acc;
@@ -3824,6 +3926,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Normalizes each type of a list, the type parameters of `tps` protected (`xa-trmp-norm-prot`).
+// local
 [[nodiscard]] AlVal xa_trmp_norm_list(auto tys, auto tps, auto ctx, auto acc) {
   if (al_is_null(tys)) {
     return al_reverse(acc);
@@ -3849,12 +3952,14 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Reserved placeholder prefix of a protected type parameter (`__xat_` names are reserved to the compiler).
+// local
 [[nodiscard]] AlVal xa_trmp_tv_pfx() {
   return "__xat_tv_";
 }
 
 /// Replaces each type parameter of `tps` inside a type by its placeholder; a `(struct X)` reference names a
 /// declared type and is kept.
+// local
 [[nodiscard]] AlVal xa_trmp_tv_hide(auto ty, auto tps) {
   if (al_is_null(ty)) {
     return ty;
@@ -3877,11 +3982,13 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Indirection keeping `xa-trmp-tv-hide` free of non-tail direct self-recursion.
+// local
 [[nodiscard]] AlVal xa_trmp_tv_hide1(auto ty, auto tps) {
   return xa_trmp_tv_hide(ty, tps);
 }
 
 /// Restores every placeholder of `xa-trmp-tv-hide` to its type parameter.
+// local
 [[nodiscard]] AlVal xa_trmp_tv_unhide(auto ty) {
   if (al_is_null(ty)) {
     return ty;
@@ -3901,6 +4008,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Indirection keeping `xa-trmp-tv-unhide` free of non-tail direct self-recursion.
+// local
 [[nodiscard]] AlVal xa_trmp_tv_unhide1(auto ty) {
   return xa_trmp_tv_unhide(ty);
 }
@@ -3940,6 +4048,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Instantiates the arguments of each constraint of a list at a substitution.
+// local
 [[nodiscard]] AlVal xa_trmp_subst_cons(auto cs, auto env, auto acc) {
   if (al_is_null(cs)) {
     return al_reverse(acc);
@@ -3953,6 +4062,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Substitutes every type of a list.
+// local
 [[nodiscard]] AlVal xa_trmp_subst_all(auto tys, auto env, auto acc) {
   if (al_is_null(al_is_pair(tys))) {
     return al_reverse(acc);
@@ -3979,6 +4089,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Method tuples of a meta2 trait record (the contract slot always present).
+// local
 [[nodiscard]] AlVal xa_trmp_meta2_methods(auto recs, auto acc) {
   if (al_is_null(recs)) {
     return al_reverse(acc);
@@ -3998,6 +4109,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Associated type tuples `("<assoc>" ("<bound>" ...))` of a meta2 trait record.
+// local
 [[nodiscard]] AlVal xa_trmp_meta2_assocs(auto as, auto acc) {
   if (al_is_null(as)) {
     return al_reverse(acc);
@@ -4010,6 +4122,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Names of the methods of a trait that carry a default body.
+// local
 [[nodiscard]] AlVal xa_trmp_defaulted(auto recs, auto acc) {
   if (al_is_null(recs)) {
     return al_reverse(acc);
@@ -4098,6 +4211,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// A concrete impl's published method list extended with the trait's defaulted methods the impl inherits (their
 /// helpers are compiled in this unit too); a parameterized impl's inherited methods are per-instance templates.
+// local
 [[nodiscard]] AlVal xa_trmp_iface_inh_methods(auto ms, auto tlow, auto comp, auto pimpl, auto ctx) {
   const auto r = al_if(al_truthy(pimpl), [&]() { return nullptr; }, [&]() { return xa_trmp_trec(tlow, ctx); });
   if (al_is_null(r)) {
@@ -4239,6 +4353,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Adds each `("<assoc>" T)` binding to a substitution under its lowercase name and its unqualified base name.
+// local
 [[nodiscard]] AlVal xa_trmp_bind_env(auto bs, auto env) {
   if (al_is_null(bs)) {
     return env;
@@ -4255,6 +4370,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// One `def` per default member of a trait body the impl does not define.
+// local
 [[nodiscard]] AlVal xa_trmp_inh_stub_loop(auto ms, auto have, auto tlow, auto comp, auto env, auto sg, auto acc) {
   if (al_is_null(al_is_pair(ms))) {
     return al_reverse(acc);
@@ -4326,6 +4442,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Mangled component of published patterns, the parameterized-impl naming contract.
+// local
 [[nodiscard]] AlVal xa_trmp_iface_pcomp(auto pats, auto acc) {
   if (al_is_null(pats)) {
     return acc;
@@ -4468,6 +4585,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Method records of a seeded meta2 trait.
+// local
 [[nodiscard]] AlVal xa_trmp_seed_methods2(auto ms, auto tps, auto acc) {
   if (al_is_null(ms)) {
     return al_reverse(acc);
@@ -4493,6 +4611,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Associated type declarations of a seeded meta2 trait.
+// local
 [[nodiscard]] AlVal xa_trmp_seed_assocs(auto as, auto acc) {
   if (al_is_null(as)) {
     return al_reverse(acc);
@@ -4505,6 +4624,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Internal pattern of one published pattern.
+// local
 [[nodiscard]] AlVal xa_trmp_unpub_pat(auto p) {
   if (al_is_str(p)) {
     return al_list(al_sym("c"), al_sym(p));
@@ -4516,6 +4636,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Internal patterns of a published pattern list.
+// local
 [[nodiscard]] AlVal xa_trmp_unpub_pats(auto ps, auto acc) {
   if (al_is_null(ps)) {
     return al_reverse(acc);
@@ -4525,6 +4646,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Target type expression one published pattern stands for (display and component computation).
+// local
 [[nodiscard]] AlVal xa_trmp_pat_type(auto p) {
   if (al_is_str(p)) {
     return al_sym(p);
@@ -4536,6 +4658,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Display tuple of published patterns.
+// local
 [[nodiscard]] AlVal xa_trmp_pat_types(auto ps, auto acc) {
   if (al_is_null(ps)) {
     return al_reverse(acc);
@@ -4602,6 +4725,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Names of each applied header of a supertrait list.
+// local
 [[nodiscard]] AlVal xa_trmp_super_spec_list(auto es, auto acc) {
   if (al_is_null(al_is_pair(es))) {
     return acc;
@@ -4633,6 +4757,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// `((var trait-disp ...) ...)` declarations of a seeded parameterized impl.
+// local
 [[nodiscard]] AlVal xa_trmp_seed_ivars(auto es, auto acc) {
   if (al_is_null(es)) {
     return al_reverse(acc);
@@ -4645,6 +4770,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// `((assoc . type) ...)` bindings of a seeded impl.
+// local
 [[nodiscard]] AlVal xa_trmp_seed_binds(auto es, auto acc) {
   if (al_is_null(es)) {
     return al_reverse(acc);
@@ -4658,6 +4784,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Fails when a call would instantiate a parameterized impl seeded from a sibling unit that published no template
 /// (`__xa_pimpl_meta`) for it, with the sibling's refusal reason when it recorded one.
+// local
 [[nodiscard]] AlVal xa_trmp_chk_not_seeded(auto rec, auto tdisp, auto tlow, auto ctx) {
   if (al_is_null(al_nth(int64_t{4}, rec))) {
     const auto why = xa_trxu_pimpl_refusal(
@@ -4677,6 +4804,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Cross-unit default rule: an impl of a seeded trait defines every defaulted method itself unless the trait's unit
 /// published the default (`__xa_tdef_meta`, inherited through `xa-trxu-inherit-x`).
+// local
 [[nodiscard]] AlVal xa_trmp_chk_seeded_defaults(auto dl, auto seen, auto tdisp, auto tlow, auto ctx) {
   if (al_is_null(al_is_pair(dl))) {
     return true;
