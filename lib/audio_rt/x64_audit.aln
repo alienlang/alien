@@ -1433,7 +1433,7 @@
                          2 (if interleaved (ROLE-HOST-OUT) (ROLE-UNK))))
            (e-abi (append (check-proc-abi-bind nm insns) (check-proc-abi-const nm insns 0 ret-idxs nil)))
            (be-tg (collect-be-targets insns (map)))
-           (be (if (null (map-keys be-tg)) (map)
+           (be (if (fx= (len be-tg) 0) (map)
                  (role-fix insns rel-map ro-spans slab-sz esoff interleaved rm0 (map) 0))))
       (audit-proc-mem-loop nm insns rel-map ro-spans slab-sz esoff co interleaved rm0 -1 0 -1 0 -1 -1 e-abi
                            be-tg t (map) (map) be)))
@@ -1610,11 +1610,15 @@
       (let ((last (nth (fx- (len insns) 1) insns)))
         (or (fx= (dec/decinsn-op last) (dec/OP-RET)) (fx= (dec/decinsn-op last) (dec/OP-JMP))))))
 
+  ;; Prepend elements of `xs` in reverse onto `acc` (O(|xs|) tail-recursive).
+  (def- rev-prepend-insns ((xs (list dec/DecInsn)) (acc (list dec/DecInsn))) -> (list dec/DecInsn)
+    (if (null xs) acc (rev-prepend-insns (cdr xs) (cons (car xs) acc))))
+
   ;; Decode all 18 exported functions in `.text`, checking terminal instruction on each (M3).
   (def- decode-all-fns ((text str) (pfx str) (sfxs (list str)) (syms (list od/DecSym)) (mode i64)
                         (fmap (map str (list dec/DecInsn))) (all (list dec/DecInsn)) (errs (list str)))
       -> (pair (map str (list dec/DecInsn)) (pair (list dec/DecInsn) (list str)))
-    (if (null sfxs) (cons fmap (cons all errs))
+    (if (null sfxs) (cons fmap (cons (reverse all) errs))
       (let* ((nm (cat pfx (car sfxs)))
              (sy (find-sym syms nm)))
         (if (null sy)
@@ -1627,7 +1631,7 @@
               ((res/Ok insns)
                (let ((e1 (if (ends-with-term-p insns) errs
                            (cons (cat "x64_audit: function " nm " does not end in terminator (ret/jmp)") errs))))
-                 (decode-all-fns text pfx (cdr sfxs) syms mode (map-put fmap nm insns) (append all insns) e1)))))))))
+                 (decode-all-fns text pfx (cdr sfxs) syms mode (map-put fmap nm insns) (rev-prepend-insns insns all) e1)))))))))
 
   ;; Reject forbidden `[rbx + ...]` stores (direct & SIB-indexed) and header `lea [rbx + disp]` in non-`_process`/non-`_init` entries:
   ;; - All 4 reject out-of-slab stores/LEAs and header `[0, 264)` (except exact `prod @ 128` in `_ring_push_n`,

@@ -266,14 +266,174 @@
   ;; A revocation or drain waiting for every one of its keys to retire.
   (struct RevOp (ref i64) (deadline i64) (reply (pid LiveReply)) (keys (list str)) (fenced i64))
 
+  ;; Persistent binary min-heap ordered by (exp asc, sid asc) for O(log N) sid revocation expiry and eviction.
+  (struct SidHeap (exps (pvec i64)) (keys (pvec str)) (size i64))
+
+  ;; Persistent binary min-heap ordered by (ts asc, uid asc) for O(log N) uid revocation eviction.
+  (struct UidHeap (tss (pvec i64)) (uids (pvec i64)) (size i64))
+
+  ;; Empty SidHeap.
+  (def- sid-heap-empty () -> SidHeap (make-sidheap (pvec-empty) (pvec-empty) 0))
+
+  ;; Empty UidHeap.
+  (def- uid-heap-empty () -> UidHeap (make-uidheap (pvec-empty) (pvec-empty) 0))
+
+  ;; Unsigned bytewise string less-than matching canonical map-keys tie-breaking.
+  (def- str-lt-bytes ((a str) (b str) (i i64) (na i64) (nb i64)) -> bool
+    (cond
+      ((and (fx>= i na) (fx>= i nb)) nil)
+      ((fx>= i na) t)
+      ((fx>= i nb) nil)
+      ((fx< (byte a i) (byte b i)) t)
+      ((fx> (byte a i) (byte b i)) nil)
+      (t (str-lt-bytes a b (fx+ i 1) na nb))))
+
+  ;; Total order on SidHeap entries: ascending expiry, tie-breaking by ascending bytewise sid.
+  (def- sid-lt ((e1 i64) (k1 str) (e2 i64) (k2 str)) -> bool
+    (or (fx< e1 e2) (and (fx= e1 e2) (str-lt-bytes k1 k2 0 (len k1) (len k2)))))
+
+  ;; Total order on UidHeap entries: ascending timestamp, tie-breaking by ascending uid.
+  (def- uid-lt ((t1 i64) (u1 i64) (t2 i64) (u2 i64)) -> bool
+    (or (fx< t1 t2) (and (fx= t1 t2) (fx< u1 u2))))
+
+  ;; Hole-sift (exp, key) upward in a SidHeap.
+  (def- sid-sift-up ((es (pvec i64)) (ks (pvec str)) (i i64) (e i64) (k str)) -> (pair (pvec i64) (pvec str))
+    (if (fx<= i 0)
+      (cons (pvec-set es 0 e) (pvec-set ks 0 k))
+      (let* ((p (fxshr (fx- i 1) 1)) (pe (pvec-ref es p)) (pk (pvec-ref ks p)))
+        (if (sid-lt e k pe pk)
+          (sid-sift-up (pvec-set es i pe) (pvec-set ks i pk) p e k)
+          (cons (pvec-set es i e) (pvec-set ks i k))))))
+
+  ;; Hole-sift (exp, key) downward in a SidHeap within size sz.
+  (def- sid-sift-down ((es (pvec i64)) (ks (pvec str)) (sz i64) (i i64) (e i64) (k str)) -> (pair (pvec i64) (pvec str))
+    (let ((l (fx+ (fxshl i 1) 1)))
+      (if (fx>= l sz)
+        (cons (pvec-set es i e) (pvec-set ks i k))
+        (let* ((r (fx+ l 1)) (le (pvec-ref es l)) (lk (pvec-ref ks l))
+               (use-r (and (fx< r sz) (sid-lt (pvec-ref es r) (pvec-ref ks r) le lk)))
+               (c (if use-r r l)) (ce (if use-r (pvec-ref es r) le)) (ck (if use-r (pvec-ref ks r) lk)))
+          (if (sid-lt ce ck e k)
+            (sid-sift-down (pvec-set es i ce) (pvec-set ks i ck) sz c e k)
+            (cons (pvec-set es i e) (pvec-set ks i k)))))))
+
+  ;; Push (exp, sid) onto SidHeap in O(log N).
+  (def- sid-heap-push ((h SidHeap) (e i64) (k str)) -> SidHeap
+    (let* ((sz (sidheap-size h)) (es0 (sidheap-exps h)) (ks0 (sidheap-keys h))
+           (at-end (fx= sz (pvec-len es0)))
+           (es1 (if at-end (pvec-push es0 e) (pvec-set es0 sz e)))
+           (ks1 (if at-end (pvec-push ks0 k) (pvec-set ks0 sz k))))
+      (if (fx= sz 0) (make-sidheap es1 ks1 1)
+        (let ((r (sid-sift-up es1 ks1 sz e k))) (make-sidheap (car r) (cdr r) (fx+ sz 1))))))
+
+  ;; Pop minimum root from a non-empty SidHeap in O(log N), clearing the vacated string slot.
+  (def- sid-heap-pop ((h SidHeap)) -> SidHeap
+    (let ((sz1 (fx- (sidheap-size h) 1)))
+      (if (fx<= sz1 0) (sid-heap-empty)
+        (let* ((es (sidheap-exps h)) (ks (sidheap-keys h))
+               (le (pvec-ref es sz1)) (lk (pvec-ref ks sz1))
+               (ks0 (pvec-set ks sz1 ""))
+               (r (sid-sift-down es ks0 sz1 0 le lk)))
+          (make-sidheap (car r) (cdr r) sz1)))))
+
+  ;; Collect deduplicated live SidHeap entries matching current m into fresh pvecs.
+  (def- sid-collect-live ((es (pvec i64)) (ks (pvec str)) (i i64) (sz i64) (m (map str i64))
+                          (seen (map str bool)) (nes (pvec i64)) (nks (pvec str))) -> (pair (pvec i64) (pvec str))
+    (if (fx>= i sz) (cons nes nks)
+      (let* ((k (pvec-ref ks i)) (e (pvec-ref es i))
+             (cur (if (has seen k) nil (get m k))))
+        (if (and (not (null cur)) (fx= cur e))
+          (sid-collect-live es ks (fx+ i 1) sz m (put seen k t) (pvec-push nes e) (pvec-push nks k))
+          (sid-collect-live es ks (fx+ i 1) sz m seen nes nks)))))
+
+  ;; Bottom-up Floyd O(N) heapify for SidHeap.
+  (def- sid-heapify ((es (pvec i64)) (ks (pvec str)) (sz i64) (i i64)) -> SidHeap
+    (if (fx< i 0) (make-sidheap es ks sz)
+      (let ((r (sid-sift-down es ks sz i (pvec-ref es i) (pvec-ref ks i))))
+        (sid-heapify (car r) (cdr r) sz (fx- i 1)))))
+
+  ;; Compact SidHeap when backing pvec-len exceeds 2 * live + 64 (O(1) amortized).
+  (def- sid-heap-compact ((h SidHeap) (m (map str i64))) -> SidHeap
+    (let ((live (len m)))
+      (cond
+        ((fx= live 0) (sid-heap-empty))
+        ((fx<= (pvec-len (sidheap-exps h)) (fx+ (fx* live 2) 64)) h)
+        (t (let* ((c (sid-collect-live (sidheap-exps h) (sidheap-keys h) 0 (sidheap-size h) m (map) (pvec-empty) (pvec-empty)))
+                  (nes (car c)) (nks (cdr c)) (nsz (pvec-len nes)))
+             (if (fx<= nsz 1) (make-sidheap nes nks nsz) (sid-heapify nes nks nsz (fx- (fxshr nsz 1) 1))))))))
+
+  ;; Hole-sift (ts, uid) upward in a UidHeap.
+  (def- uid-sift-up ((ts (pvec i64)) (us (pvec i64)) (i i64) (tv i64) (u i64)) -> (pair (pvec i64) (pvec i64))
+    (if (fx<= i 0)
+      (cons (pvec-set ts 0 tv) (pvec-set us 0 u))
+      (let* ((p (fxshr (fx- i 1) 1)) (pt (pvec-ref ts p)) (pu (pvec-ref us p)))
+        (if (uid-lt tv u pt pu)
+          (uid-sift-up (pvec-set ts i pt) (pvec-set us i pu) p tv u)
+          (cons (pvec-set ts i tv) (pvec-set us i u))))))
+
+  ;; Hole-sift (ts, uid) downward in a UidHeap within size sz.
+  (def- uid-sift-down ((ts (pvec i64)) (us (pvec i64)) (sz i64) (i i64) (tv i64) (u i64)) -> (pair (pvec i64) (pvec i64))
+    (let ((l (fx+ (fxshl i 1) 1)))
+      (if (fx>= l sz)
+        (cons (pvec-set ts i tv) (pvec-set us i u))
+        (let* ((r (fx+ l 1)) (lt (pvec-ref ts l)) (lu (pvec-ref us l))
+               (use-r (and (fx< r sz) (uid-lt (pvec-ref ts r) (pvec-ref us r) lt lu)))
+               (c (if use-r r l)) (ct (if use-r (pvec-ref ts r) lt)) (cu (if use-r (pvec-ref us r) lu)))
+          (if (uid-lt ct cu tv u)
+            (uid-sift-down (pvec-set ts i ct) (pvec-set us i cu) sz c tv u)
+            (cons (pvec-set ts i tv) (pvec-set us i u)))))))
+
+  ;; Push (ts, uid) onto UidHeap in O(log N).
+  (def- uid-heap-push ((h UidHeap) (tv i64) (u i64)) -> UidHeap
+    (let* ((sz (uidheap-size h)) (ts0 (uidheap-tss h)) (us0 (uidheap-uids h))
+           (at-end (fx= sz (pvec-len ts0)))
+           (ts1 (if at-end (pvec-push ts0 tv) (pvec-set ts0 sz tv)))
+           (us1 (if at-end (pvec-push us0 u) (pvec-set us0 sz u))))
+      (if (fx= sz 0) (make-uidheap ts1 us1 1)
+        (let ((r (uid-sift-up ts1 us1 sz tv u))) (make-uidheap (car r) (cdr r) (fx+ sz 1))))))
+
+  ;; Pop minimum root from a non-empty UidHeap in O(log N).
+  (def- uid-heap-pop ((h UidHeap)) -> UidHeap
+    (let ((sz1 (fx- (uidheap-size h) 1)))
+      (if (fx<= sz1 0) (uid-heap-empty)
+        (let* ((ts (uidheap-tss h)) (us (uidheap-uids h))
+               (r (uid-sift-down ts us sz1 0 (pvec-ref ts sz1) (pvec-ref us sz1))))
+          (make-uidheap (car r) (cdr r) sz1)))))
+
+  ;; Collect deduplicated live UidHeap entries matching current m into fresh pvecs.
+  (def- uid-collect-live ((ts (pvec i64)) (us (pvec i64)) (i i64) (sz i64) (m (map i64 (pair i64 i64)))
+                          (seen (map i64 bool)) (nts (pvec i64)) (nus (pvec i64))) -> (pair (pvec i64) (pvec i64))
+    (if (fx>= i sz) (cons nts nus)
+      (let* ((u (pvec-ref us i)) (tv (pvec-ref ts i))
+             (cur (if (has seen u) nil (get m u))))
+        (if (and (not (null cur)) (fx= (cdr cur) tv))
+          (uid-collect-live ts us (fx+ i 1) sz m (put seen u t) (pvec-push nts tv) (pvec-push nus u))
+          (uid-collect-live ts us (fx+ i 1) sz m seen nts nus)))))
+
+  ;; Bottom-up Floyd O(N) heapify for UidHeap.
+  (def- uid-heapify ((ts (pvec i64)) (us (pvec i64)) (sz i64) (i i64)) -> UidHeap
+    (if (fx< i 0) (make-uidheap ts us sz)
+      (let ((r (uid-sift-down ts us sz i (pvec-ref ts i) (pvec-ref us i))))
+        (uid-heapify (car r) (cdr r) sz (fx- i 1)))))
+
+  ;; Compact UidHeap when backing pvec-len exceeds 2 * live + 64 (O(1) amortized).
+  (def- uid-heap-compact ((h UidHeap) (m (map i64 (pair i64 i64)))) -> UidHeap
+    (let ((live (len m)))
+      (cond
+        ((fx= live 0) (uid-heap-empty))
+        ((fx<= (pvec-len (uidheap-tss h)) (fx+ (fx* live 2) 64)) h)
+        (t (let* ((c (uid-collect-live (uidheap-tss h) (uidheap-uids h) 0 (uidheap-size h) m (map) (pvec-empty) (pvec-empty)))
+                  (nts (car c)) (nus (cdr c)) (nsz (pvec-len nts)))
+             (if (fx<= nsz 1) (make-uidheap nts nus nsz) (uid-heapify nts nus nsz (fx- (fxshr nsz 1) 1))))))))
+
   ;; Core state: configuration and rate, the broker lane and ingress lanes, entries, channel index, counters and
-  ;; buckets, pending revocations, bounded revocation ledger (rev-sids, rev-uid-ep), drain flag, tick and
+  ;; buckets, pending revocations, bounded revocation ledger (rev-sids, rev-uid-ep + min-heaps), drain flag, tick and
   ;; priority-scan clocks, round-robin cursor, lane dequeue counts.
   (struct CoreSt (cfg LiveCfg) (gp rlc/GcraParams) (slane ms/StreamLiveLane) (data (pid LaneMsg)) (ctl (pid LaneMsg))
     (entries (map str Entry)) (chans (map str str)) (next-gen i64) (n-sess i64) (n-anon i64) (n-pending i64) (bytes i64)
     (anon-bytes i64) (tenants (map str i64)) (princs (map str i64)) (revs (list RevOp)) (retiring (list str)) (draining bool)
     (tick-ns i64) (scan-ns i64) (rr i64) (dq-data i64) (dq-ctl i64)
-    (rev-sids (map str i64)) (rev-uid-ep (map i64 (pair i64 i64))))
+    (rev-sids (map str i64)) (rev-sid-heap SidHeap) (rev-uid-ep (map i64 (pair i64 i64))) (rev-uid-heap UidHeap))
 
   ;; Maximum entries retained in each registry revocation ledger map (bounded memory).
   (def- REV-LEDGER-MAX () -> i64 4096)
@@ -286,52 +446,78 @@
     (let ((t2 (fx* (livecfg-idle-ttl-ms cfg) 2000000)))
       (if (fx> t2 (REV-SID-MIN-NS)) t2 (REV-SID-MIN-NS))))
 
-  ;; Prune expired entries (exp <= now) from the revoked-sid map.
-  (def- prune-rev-sids ((ks (list str)) (now i64) (m (map str i64))) -> (map str i64)
-    (cond
-      ((null ks) m)
-      ((fx<= (get-or m (car ks) 0) now) (prune-rev-sids (cdr ks) now (del m (car ks))))
-      (t (prune-rev-sids (cdr ks) now m))))
+  ;; Prune expired entries (exp <= now) from the revoked-sid map via SidHeap in O(1) peek / O(log N) per expiry.
+  (def- prune-rev-sids-heap ((h SidHeap) (now i64) (m (map str i64))) -> (pair SidHeap (map str i64))
+    (if (fx= (sidheap-size h) 0)
+      (cons h m)
+      (let ((e (pvec-ref (sidheap-exps h) 0)))
+        (if (fx> e now)
+          (cons h m)
+          (let* ((k (pvec-ref (sidheap-keys h) 0))
+                 (h1 (sid-heap-pop h))
+                 (cur (get m k))
+                 (m1 (if (and (not (null cur)) (fx<= cur now)) (del m k) m)))
+            (prune-rev-sids-heap h1 now m1))))))
 
-  ;; Key with the smallest monotonic expiry in a non-empty string->i64 map (for bounded-capacity eviction).
-  (def- oldest-str-key ((ks (list str)) (m (map str i64)) (best str) (bt i64)) -> str
-    (if (null ks) best
-      (let ((v (get-or m (car ks) bt)))
-        (if (or (equal best "") (fx< v bt))
-          (oldest-str-key (cdr ks) m (car ks) v)
-          (oldest-str-key (cdr ks) m best bt)))))
+  ;; Evict the single live entry with smallest (exp, sid) from SidHeap and m in O(log N) amortized.
+  (def- evict-oldest-sid ((h SidHeap) (m (map str i64))) -> (pair SidHeap (map str i64))
+    (if (fx= (sidheap-size h) 0)
+      (cons h m)
+      (let* ((e (pvec-ref (sidheap-exps h) 0))
+             (k (pvec-ref (sidheap-keys h) 0))
+             (h1 (sid-heap-pop h))
+             (cur (get m k)))
+        (if (and (not (null cur)) (fx= cur e))
+          (cons h1 (del m k))
+          (evict-oldest-sid h1 m)))))
 
-  ;; Key with the smallest last-updated timestamp in a non-empty uid->(min-ep . ts) map.
-  (def- oldest-uid-key ((ks (list i64)) (m (map i64 (pair i64 i64))) (best i64) (bt i64) (has-b bool)) -> i64
-    (if (null ks) best
-      (let ((p (get m (car ks))))
-        (if (and (not (null p)) (or (not has-b) (fx< (cdr p) bt)))
-          (oldest-uid-key (cdr ks) m (car ks) (cdr p) t)
-          (oldest-uid-key (cdr ks) m best bt has-b)))))
+  ;; Evict the single live entry with smallest (ts, uid) from UidHeap and m in O(log N) amortized.
+  (def- evict-oldest-uid ((h UidHeap) (m (map i64 (pair i64 i64)))) -> (pair UidHeap (map i64 (pair i64 i64)))
+    (if (fx= (uidheap-size h) 0)
+      (cons h m)
+      (let* ((tv (pvec-ref (uidheap-tss h) 0))
+             (u (pvec-ref (uidheap-uids h) 0))
+             (h1 (uid-heap-pop h))
+             (cur (get m u)))
+        (if (and (not (null cur)) (fx= (cdr cur) tv))
+          (cons h1 (del m u))
+          (evict-oldest-uid h1 m)))))
 
-  ;; Record sid in the registry's revoked-sid ledger (pruning expired entries and capping at REV-LEDGER-MAX).
+  ;; Record sid in the registry's revoked-sid ledger (pruning expired entries and capping at REV-LEDGER-MAX in O(log N)).
   (def- record-revoke-sid ((st CoreSt) (sid str) (now i64)) -> CoreSt
     (if (fx= (len sid) 0) st
       (let* ((exp (fx+ now (rev-sid-ttl-ns (corest-cfg st))))
              (m0 (corest-rev-sids st))
-             (m1 (if (and (not (has m0 sid)) (fx>= (len m0) (REV-LEDGER-MAX)))
-                   (let ((mp (prune-rev-sids (map-keys m0) now m0)))
-                     (if (fx>= (len mp) (REV-LEDGER-MAX)) (del mp (oldest-str-key (map-keys mp) mp "" 0)) mp))
-                   m0))
-             (cur (get-or m1 sid 0)))
-        (corest-with-rev-sids st (put m1 sid (if (fx> exp cur) exp cur))))))
+             (h0 (corest-rev-sid-heap st))
+             (pr (if (and (not (has m0 sid)) (fx>= (len m0) (REV-LEDGER-MAX)))
+                   (let* ((p1 (prune-rev-sids-heap h0 now m0))
+                          (hp (car p1)) (mp (cdr p1)))
+                     (if (fx>= (len mp) (REV-LEDGER-MAX)) (evict-oldest-sid hp mp) p1))
+                   (cons h0 m0)))
+             (h1 (car pr)) (m1 (cdr pr))
+             (cur0 (get m1 sid))
+             (new-exp (if (and (not (null cur0)) (fx>= cur0 exp)) cur0 exp))
+             (m2 (put m1 sid new-exp))
+             (h2 (if (and (not (null cur0)) (fx= new-exp cur0)) h1 (sid-heap-push h1 new-exp sid)))
+             (h3 (sid-heap-compact h2 m2)))
+        (corest-with-rev-sid-heap (corest-with-rev-sids st m2) h3))))
 
-  ;; Record uid -> min-epoch in the registry's revoked-uid ledger (monotonic; mep < 0 revokes all valid epochs).
+  ;; Record uid -> min-epoch in the registry's revoked-uid ledger (monotonic; mep < 0 revokes all valid epochs; O(log N)).
   (def- record-revoke-uid ((st CoreSt) (uid i64) (mep i64) (now i64)) -> CoreSt
     (if (fx< uid 0) st
       (let* ((eff (if (fx< mep 0) (fx+ (lc/LIVE-INT-MAX) 1) mep))
              (m0 (corest-rev-uid-ep st))
+             (h0 (corest-rev-uid-heap st))
              (cur (get m0 uid))
              (ep (if (and (not (null cur)) (fx> (car cur) eff)) (car cur) eff))
-             (m1 (if (and (null cur) (fx>= (len m0) (REV-LEDGER-MAX)))
-                   (del m0 (oldest-uid-key (map-keys m0) m0 0 0 nil))
-                   m0)))
-        (corest-with-rev-uid-ep st (put m1 uid (cons ep now))))))
+             (pr (if (and (null cur) (fx>= (len m0) (REV-LEDGER-MAX)))
+                   (evict-oldest-uid h0 m0)
+                   (cons h0 m0)))
+             (h1 (car pr)) (m1 (cdr pr))
+             (m2 (put m1 uid (cons ep now)))
+             (h2 (if (and (not (null cur)) (fx= (cdr cur) now)) h1 (uid-heap-push h1 now uid)))
+             (h3 (uid-heap-compact h2 m2)))
+        (corest-with-rev-uid-heap (corest-with-rev-uid-ep st m2) h3))))
 
   ;; True iff (uid, epoch, sid) is fenced by the registry's revocation ledger at now.
   (def- ledger-revoked-p ((st CoreSt) (uid i64) (ep i64) (sid str) (now i64)) -> bool
@@ -358,7 +544,8 @@
         (fx+ (corest-bytes st) b) (if an (fx+ (corest-anon-bytes st) b) (corest-anon-bytes st))
         (if an (corest-tenants st) (bump (corest-tenants st) (entry-tkey e) d)) (bump (corest-princs st) (entry-pkey e) d)
         (corest-revs st) (corest-retiring st) (corest-draining st) (corest-tick-ns st) (corest-scan-ns st) (corest-rr st)
-        (corest-dq-data st) (corest-dq-ctl st) (corest-rev-sids st) (corest-rev-uid-ep st))))
+        (corest-dq-data st) (corest-dq-ctl st) (corest-rev-sids st) (corest-rev-sid-heap st)
+        (corest-rev-uid-ep st) (corest-rev-uid-heap st))))
 
   ;; State without entry e (charges released, channel index and pending-anonymous count updated).
   (def- drop-e ((st CoreSt) (e Entry)) -> CoreSt
@@ -738,7 +925,8 @@
            (st1 (tick-probe st (rotate ks (corest-rr st)) 256 now))
            (st2 (tick-retiring (corest-with-rr st1 (fx+ (corest-rr st1) 256)) (corest-retiring st1) now))
            (st3 (settle st2 (corest-retiring st2)))
-           (st4 (corest-with-rev-sids st3 (prune-rev-sids (map-keys (corest-rev-sids st3)) now (corest-rev-sids st3)))))
+           (pr (prune-rev-sids-heap (corest-rev-sid-heap st3) now (corest-rev-sids st3)))
+           (st4 (corest-with-rev-sid-heap (corest-with-rev-sids st3 (cdr pr)) (sid-heap-compact (car pr) (cdr pr)))))
       (safe-tell (corest-data st4) (LnCredit (corest-dq-data st4)))
       (safe-tell (corest-ctl st4) (LnCredit (corest-dq-ctl st4)))
       (corest-with-tick-ns (corest-with-revs st4 (expire-revs (corest-revs st4) now nil)) (fx+ now 1000000000))))
@@ -875,7 +1063,7 @@
     (recv-match
       ((LrInit d c)
        (core-loop (make-corest cfg gp lane d c (map) (map) 1 0 0 0 0 0 (map) (map) nil nil nil
-                    (fx+ (net/acr-monotonic-ns) 1000000000) 0 0 0 0 (map) (map))))
+                    (fx+ (net/acr-monotonic-ns) 1000000000) 0 0 0 0 (map) (sid-heap-empty) (map) (uid-heap-empty))))
       ((:after 5000) nil)))
 
   ;; Start the registry on an explicit live lane whose options are o: o must be a live-ns set (live-quiesce-ms within

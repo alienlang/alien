@@ -880,7 +880,7 @@
            (m (len mb-in))
            (ish (ten/tensor-shape (car mb-in)))
            (act-shape (list (nth 0 ish) (nth 1 ish) (nn/minigptcfg-d-model cfg)))
-           (ks (s/sort-strings (map-keys params)))
+           (ks (map-keys params))
            (acts (pp-1f1b-schedule s n m))
            (r (pp-run-loop! pg cfg params ks mb-in mb-tgt m act-shape acts
                             (make-ppstate seq 0 nil nil nil nil nil nil 0.0))))

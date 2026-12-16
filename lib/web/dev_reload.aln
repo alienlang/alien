@@ -485,14 +485,14 @@
 
   ;; Wait for DOWN from every worker, closing each socket only after its worker has exited.
   (def- drain-workers ((active (map (pid sym) i64))) -> bool (!io !actors)
-    (if (null (map-keys active))
+    (if (fx= (len active) 0)
       t
       (recv-match
         ((list 'down p _reason) (drain-workers (reap-worker active p))))))
 
   ;; After stop: let clients finish their Close 1000 handshake until deadline, then kill stragglers and reclaim fds.
   (def- stop-workers ((active (map (pid sym) i64)) (deadline i64)) -> bool (!io !actors)
-    (if (null (map-keys active))
+    (if (fx= (len active) 0)
       t
       (let ((rem (fx/ (fx- deadline (net/acr-monotonic-ns)) 1000000)))
         (if (fx<= rem 0)

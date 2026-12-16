@@ -51,21 +51,31 @@
 
   ;; --- 1. Canonical Pinned 41-Tag Allowlist (`#72 sec-dom-mutate-v16-ok`: tag-id in 1..41, 0 = rejected) ---
 
+  ;; Return canonical pinned tag ID (1..41) via O(1) first-byte jump table, or 0 when disallowed.
   (def v16-tag-id ((raw str)) -> i64
-    (let ((t0 (bytes-ascii-downcase (trim raw))))
-      (cond
-        ((equal t0 "div") 1) ((equal t0 "span") 2) ((equal t0 "p") 3) ((equal t0 "section") 4)
-        ((equal t0 "article") 5) ((equal t0 "header") 6) ((equal t0 "footer") 7) ((equal t0 "nav") 8)
-        ((equal t0 "main") 9) ((equal t0 "aside") 10) ((equal t0 "ul") 11) ((equal t0 "ol") 12)
-        ((equal t0 "li") 13) ((equal t0 "h1") 14) ((equal t0 "h2") 15) ((equal t0 "h3") 16)
-        ((equal t0 "h4") 17) ((equal t0 "h5") 18) ((equal t0 "h6") 19) ((equal t0 "a") 20)
-        ((equal t0 "button") 21) ((equal t0 "input") 22) ((equal t0 "label") 23) ((equal t0 "form") 24)
-        ((equal t0 "table") 25) ((equal t0 "thead") 26) ((equal t0 "tbody") 27) ((equal t0 "tr") 28)
-        ((equal t0 "td") 29) ((equal t0 "th") 30) ((equal t0 "code") 31) ((equal t0 "pre") 32)
-        ((equal t0 "strong") 33) ((equal t0 "em") 34) ((equal t0 "small") 35) ((equal t0 "img") 36)
-        ((equal t0 "canvas") 37) ((equal t0 "br") 38) ((equal t0 "hr") 39) ((equal t0 "progress") 40)
-        ((equal t0 "meter") 41)
-        (t 0))))
+    (let* ((t0 (bytes-ascii-downcase (trim raw)))
+           (n (len t0)))
+      (if (or (fx< n 1) (fx> n 8)) 0
+        (case (byte t0 0)
+          (97 (cond ((equal t0 "article") 5) ((equal t0 "aside") 10) ((equal t0 "a") 20) (t 0)))
+          (98 (cond ((equal t0 "button") 21) ((equal t0 "br") 38) (t 0)))
+          (99 (cond ((equal t0 "code") 31) ((equal t0 "canvas") 37) (t 0)))
+          (100 (if (equal t0 "div") 1 0))
+          (101 (if (equal t0 "em") 34 0))
+          (102 (cond ((equal t0 "footer") 7) ((equal t0 "form") 24) (t 0)))
+          (104 (cond ((equal t0 "header") 6) ((equal t0 "h1") 14) ((equal t0 "h2") 15) ((equal t0 "h3") 16)
+                     ((equal t0 "h4") 17) ((equal t0 "h5") 18) ((equal t0 "h6") 19) ((equal t0 "hr") 39) (t 0)))
+          (105 (cond ((equal t0 "input") 22) ((equal t0 "img") 36) (t 0)))
+          (108 (cond ((equal t0 "li") 13) ((equal t0 "label") 23) (t 0)))
+          (109 (cond ((equal t0 "main") 9) ((equal t0 "meter") 41) (t 0)))
+          (110 (if (equal t0 "nav") 8 0))
+          (111 (if (equal t0 "ol") 12 0))
+          (112 (cond ((equal t0 "p") 3) ((equal t0 "pre") 32) ((equal t0 "progress") 40) (t 0)))
+          (115 (cond ((equal t0 "span") 2) ((equal t0 "section") 4) ((equal t0 "strong") 33) ((equal t0 "small") 35) (t 0)))
+          (116 (cond ((equal t0 "table") 25) ((equal t0 "thead") 26) ((equal t0 "tbody") 27)
+                     ((equal t0 "tr") 28) ((equal t0 "td") 29) ((equal t0 "th") 30) (t 0)))
+          (117 (if (equal t0 "ul") 11 0))
+          (else 0)))))
 
   ;; --- 2. Positive Per-Tag Attribute Allowlist & Canonical sec_url Scheme Sanitizer ---
 
@@ -235,8 +245,94 @@
 
   ;; --- 3. Safe Atomic DOM Tree Mutation (`#72 sec-dom-mutate-v16-ok`, depth + 1 + subtree_height <= 64) ---
 
-  (struct DomNodeV16
-    (uid i64) (tag str) (parent i64) (children (list i64)) (attrs (map str str)) (text str) (attached bool))
+  ;; DOM element node with O(1) indexed child maps preserving exact append order.
+  (data DomNodeV16
+    (DomNode16
+      (uid i64)
+      (tag str)
+      (parent i64)
+      (child-seq (map i64 i64))
+      (child-ord (map i64 i64))
+      (next-cseq i64)
+      (attrs (map str str))
+      (text str)
+      (attached bool)))
+
+  ;; Build (child-seq, child-ord, next-cseq) maps from a child UID list (-1 marks forged duplicate UIDs).
+  (def- build-child-idx ((ks (list i64)) (seq i64) (cseq (map i64 i64)) (cord (map i64 i64)))
+      -> (tuple (map i64 i64) (map i64 i64) i64)
+    (if (null ks)
+      (vec cseq cord seq)
+      (let ((k (car ks)))
+        (build-child-idx (cdr ks) (fx+ seq 1) (put cseq k (if (has cseq k) -1 seq)) (put cord seq k)))))
+
+  ;; Remove all occurrences of `cid` from `cord` (O(1) via `sq` for unique children; fallback scan for forged duplicates).
+  (def- cord-drop-cid ((cord (map i64 i64)) (cid i64) (sq i64)) -> (map i64 i64)
+    (if (fx>= sq 0)
+      (del cord sq)
+      (map-fold (lambda ((acc (map i64 i64)) (s i64) (v i64)) -> (map i64 i64)
+                  (if (fx= v cid) (del acc s) acc))
+                cord cord)))
+
+  ;; Collect ordered child UIDs in ascending sequence order.
+  (def- collect-child-ord ((cord (map i64 i64)) (ks (list i64)) (acc (list i64))) -> (list i64)
+    (if (null ks) (reverse acc) (collect-child-ord cord (cdr ks) (cons (get cord (car ks)) acc))))
+
+  ;; Construct a DomNodeV16 with O(1) indexed child storage.
+  (def make-domnodev16 ((uid i64) (tag str) (parent i64) (children (list i64))
+                        (attrs (map str str)) (text str) (attached bool)) -> DomNodeV16
+    (if (null children)
+      (DomNode16 uid tag parent (map) (map) 0 attrs text attached)
+      (let ((ci (build-child-idx children 0 (map) (map))))
+        (DomNode16 uid tag parent (at ci 0) (at ci 1) (at ci 2) attrs text attached))))
+
+  ;; Accessors for DomNodeV16 fields.
+  (def domnodev16-uid ((nd DomNodeV16)) -> i64 (match nd ((DomNode16 uid _ _ _ _ _ _ _ _) uid)))
+  ;; Tag name of a DomNodeV16.
+  (def domnodev16-tag ((nd DomNodeV16)) -> str (match nd ((DomNode16 _ tag _ _ _ _ _ _ _) tag)))
+  ;; Parent UID of a DomNodeV16 (-1 when detached/root).
+  (def domnodev16-parent ((nd DomNodeV16)) -> i64 (match nd ((DomNode16 _ _ parent _ _ _ _ _ _) parent)))
+  ;; Ordered child UIDs of a DomNodeV16.
+  (def domnodev16-children ((nd DomNodeV16)) -> (list i64)
+    (match nd ((DomNode16 _ _ _ _ cord _ _ _ _)
+               (if (fx= (len cord) 0) nil (collect-child-ord cord (map-keys cord) nil)))))
+  ;; Sanitized attribute map of a DomNodeV16.
+  (def domnodev16-attrs ((nd DomNodeV16)) -> (map str str) (match nd ((DomNode16 _ _ _ _ _ _ attrs _ _) attrs)))
+  ;; Plain textContent of a DomNodeV16.
+  (def domnodev16-text ((nd DomNodeV16)) -> str (match nd ((DomNode16 _ _ _ _ _ _ _ text _) text)))
+  ;; Whether a DomNodeV16 is attached to the document root.
+  (def domnodev16-attached ((nd DomNodeV16)) -> bool (match nd ((DomNode16 _ _ _ _ _ _ _ _ att) att)))
+
+  ;; True when a DomNodeV16 has zero children in O(1).
+  (def- domnode-no-kids? ((nd DomNodeV16)) -> bool
+    (match nd ((DomNode16 _ _ _ _ cord _ _ _ _) (fx= (len cord) 0))))
+
+  ;; Append child UID `cid` to `nd` in O(1), preserving child insertion order.
+  (def- domnode-add-child ((nd DomNodeV16) (cid i64)) -> DomNodeV16
+    (match nd
+      ((DomNode16 uid tag par cseq cord nseq attrs text att)
+       (let ((cord0 (if (has cseq cid) (cord-drop-cid cord cid (get cseq cid)) cord)))
+         (DomNode16 uid tag par (put cseq cid nseq) (put cord0 nseq cid) (fx+ nseq 1) attrs text att)))))
+
+  ;; Remove child UID `cid` from `nd` in O(1) (falling back to full sweep on forged duplicate child lists).
+  (def- domnode-del-child ((nd DomNodeV16) (cid i64)) -> DomNodeV16
+    (match nd
+      ((DomNode16 uid tag par cseq cord nseq attrs text att)
+       (if (not (has cseq cid))
+         nd
+         (DomNode16 uid tag par (del cseq cid) (cord-drop-cid cord cid (get cseq cid)) nseq attrs text att)))))
+
+  ;; Update parent and attached flags of `nd` in O(1) without touching its child maps.
+  (def- domnode-with-par-att ((nd DomNodeV16) (par i64) (att bool)) -> DomNodeV16
+    (match nd ((DomNode16 uid tag _ cseq cord nseq attrs text _) (DomNode16 uid tag par cseq cord nseq attrs text att))))
+
+  ;; Update attrs map of `nd` in O(1) without touching its child maps.
+  (def- domnode-with-attrs ((nd DomNodeV16) (attrs (map str str))) -> DomNodeV16
+    (match nd ((DomNode16 uid tag par cseq cord nseq _ text att) (DomNode16 uid tag par cseq cord nseq attrs text att))))
+
+  ;; Update textContent of `nd` in O(1) without touching its child maps.
+  (def- domnode-with-text ((nd DomNodeV16) (text str)) -> DomNodeV16
+    (match nd ((DomNode16 uid tag par cseq cord nseq attrs _ att) (DomNode16 uid tag par cseq cord nseq attrs text att))))
 
   (struct DomTreeV16
     (nodes (map i64 DomNodeV16)) (root-uid i64) (next-uid i64) (total-alloc i64) (turn-muts i64) (base-url str))
@@ -268,8 +364,8 @@
       ((fx<= depth-rem 0) 65)
       ((not (has ns uid)) 0)
       (t
-       (let ((ks (domnodev16-children (get ns uid))))
-         (if (null ks) 0 (fx+ 1 (max-kid-ht ns ks depth-rem 0)))))))
+       (let ((nd (get ns uid)))
+         (if (domnode-no-kids? nd) 0 (fx+ 1 (max-kid-ht ns (domnodev16-children nd) depth-rem 0)))))))
 
   (def v16-dom-subtree-height ((dt DomTreeV16) (uid i64)) -> i64
     (subtree-ht-go (domtreev16-nodes dt) uid 66))
@@ -319,10 +415,9 @@
                   (tid (v16-tag-id (domnodev16-tag nd))))
              (if (not (dom-mut-ok? (domtreev16-total-alloc dt) 0 0 muts1 tid acnt is-url sch 0))
                (res/Err "ERR_LIMIT: attribute cap or contract failed")
-               (let ((nd1 (make-domnodev16 uid (domnodev16-tag nd) (domnodev16-parent nd)
-                            (domnodev16-children nd) as1 (domnodev16-text nd) (domnodev16-attached nd))))
-                 (res/Ok (make-domtreev16 (put (domtreev16-nodes dt) uid nd1) (domtreev16-root-uid dt)
-                           (domtreev16-next-uid dt) (domtreev16-total-alloc dt) muts1 (domtreev16-base-url dt)))))))))))
+               (res/Ok (make-domtreev16 (put (domtreev16-nodes dt) uid (domnode-with-attrs nd as1))
+                         (domtreev16-root-uid dt) (domtreev16-next-uid dt) (domtreev16-total-alloc dt)
+                         muts1 (domtreev16-base-url dt))))))))))
 
   (def v16-dom-set-dataset ((dt DomTreeV16) (uid i64) (key str) (val str)) -> (res/Result DomTreeV16 str)
     (match (v16-sanitize-dataset-key key)
@@ -340,10 +435,9 @@
               (tid (v16-tag-id (domnodev16-tag nd))))
          (if (not (dom-mut-ok? (domtreev16-total-alloc dt) 0 0 muts1 tid 0 0 0 0))
            (res/Err "ERR_LIMIT: mutation cap exceeded")
-           (let ((nd1 (make-domnodev16 uid (domnodev16-tag nd) (domnodev16-parent nd)
-                        (domnodev16-children nd) (domnodev16-attrs nd) txt (domnodev16-attached nd))))
-             (res/Ok (make-domtreev16 (put (domtreev16-nodes dt) uid nd1) (domtreev16-root-uid dt)
-                       (domtreev16-next-uid dt) (domtreev16-total-alloc dt) muts1 (domtreev16-base-url dt)))))))))
+           (res/Ok (make-domtreev16 (put (domtreev16-nodes dt) uid (domnode-with-text nd txt))
+                     (domtreev16-root-uid dt) (domtreev16-next-uid dt) (domtreev16-total-alloc dt)
+                     muts1 (domtreev16-base-url dt))))))))
 
   ;; Propagate `attached` state down a bounded subtree (depth-rem <= 66) so descendants match their root.
   (def- set-kids-attached ((ns (map i64 DomNodeV16)) (ks (list i64)) (att bool) (depth-rem i64)) -> (map i64 DomNodeV16)
@@ -357,11 +451,10 @@
       (let* ((nd (get ns uid))
              (ns1 (if (equal (domnodev16-attached nd) att)
                     ns
-                    (put ns uid (make-domnodev16 uid (domnodev16-tag nd) (domnodev16-parent nd)
-                                  (domnodev16-children nd) (domnodev16-attrs nd) (domnodev16-text nd) att)))))
-        (set-kids-attached ns1 (domnodev16-children nd) att (fx- depth-rem 1)))))
+                    (put ns uid (domnode-with-par-att nd (domnodev16-parent nd) att)))))
+        (if (domnode-no-kids? nd) ns1 (set-kids-attached ns1 (domnodev16-children nd) att (fx- depth-rem 1))))))
 
-  ;; Detach child from any prior parent (preserving strict tree, never DAG) and append under parent.
+  ;; Detach child from any prior parent (preserving strict tree, never DAG) and append under parent in O(1).
   ;; Enforces exact `parent_depth + 1 + subtree_height(child) <= 64`, `is_anc == 0` via `#72`, and non-root reparenting!
   (def v16-dom-append-child ((dt DomTreeV16) (par-uid i64) (ch-uid i64)) -> (res/Result DomTreeV16 str)
     (let ((ns0 (domtreev16-nodes dt)))
@@ -380,20 +473,14 @@
              (res/Err "ERR_SECURITY: DOM depth > 64 or cycle detected")
              (let* ((old-par (domnodev16-parent ch))
                     (ns1 (if (and (fx>= old-par 0) (has ns0 old-par))
-                           (let ((op (get ns0 old-par)))
-                             (put ns0 old-par (make-domnodev16 old-par (domnodev16-tag op) (domnodev16-parent op)
-                                                (_cu/remove-int (domnodev16-children op) ch-uid nil)
-                                                (domnodev16-attrs op) (domnodev16-text op) (domnodev16-attached op))))
+                           (put ns0 old-par (domnode-del-child (get ns0 old-par) ch-uid))
                            ns0))
                     (pnd (get ns1 par-uid))
                     (patt (domnodev16-attached pnd))
-                    (pnd1 (make-domnodev16 par-uid (domnodev16-tag pnd) (domnodev16-parent pnd)
-                            (append (domnodev16-children pnd) (list ch-uid))
-                            (domnodev16-attrs pnd) (domnodev16-text pnd) patt))
-                    (ch1 (make-domnodev16 ch-uid (domnodev16-tag ch) par-uid (domnodev16-children ch)
-                           (domnodev16-attrs ch) (domnodev16-text ch) patt))
+                    (pnd1 (domnode-add-child pnd ch-uid))
+                    (ch1 (domnode-with-par-att ch par-uid patt))
                     (ns2 (put (put ns1 par-uid pnd1) ch-uid ch1))
-                    (ns3 (if (equal (domnodev16-attached ch) patt)
+                    (ns3 (if (or (equal (domnodev16-attached ch) patt) (domnode-no-kids? ch))
                            ns2
                            (set-kids-attached ns2 (domnodev16-children ch) patt 66))))
                (res/Ok (make-domtreev16 ns3 (domtreev16-root-uid dt) (domtreev16-next-uid dt)
@@ -411,14 +498,10 @@
             ((not (dom-mut-ok? (domtreev16-total-alloc dt) 0 0 muts1 1 0 0 0 0))
              (res/Err "ERR_LIMIT: DOM mutation cap (256/turn) exceeded"))
             (t
-             (let* ((pnd (get ns0 par-uid))
-                    (pnd1 (make-domnodev16 par-uid (domnodev16-tag pnd) (domnodev16-parent pnd)
-                            (_cu/remove-int (domnodev16-children pnd) ch-uid nil)
-                            (domnodev16-attrs pnd) (domnodev16-text pnd) (domnodev16-attached pnd)))
-                    (ch1 (make-domnodev16 ch-uid (domnodev16-tag ch) -1 (domnodev16-children ch)
-                           (domnodev16-attrs ch) (domnodev16-text ch) nil))
+             (let* ((pnd1 (domnode-del-child (get ns0 par-uid) ch-uid))
+                    (ch1 (domnode-with-par-att ch -1 nil))
                     (ns1 (put (put ns0 par-uid pnd1) ch-uid ch1))
-                    (ns2 (if (domnodev16-attached ch)
+                    (ns2 (if (and (domnodev16-attached ch) (not (domnode-no-kids? ch)))
                            (set-kids-attached ns1 (domnodev16-children ch) nil 66)
                            ns1)))
                (res/Ok (make-domtreev16 ns2 (domtreev16-root-uid dt) (domtreev16-next-uid dt)
@@ -450,15 +533,47 @@
   (struct PromiseSlotV16
     (pid i64) (state i64) (val str) (val-pids (list i64)) (deps (list i64)) (fetch-req i64))
 
-  (struct PromiseTableV16
-    (slots (map i64 PromiseSlotV16)) (next-pid i64) (turn-created i64) (waves i64) (raf-q (list str)))
+  ;; Live promise table with O(1) pending counter and O(1) reversed rAF queue.
+  (data PromiseTableV16
+    (PTab16
+      (slots (map i64 PromiseSlotV16))
+      (next-pid i64)
+      (turn-created i64)
+      (waves i64)
+      (raf-rev (list str))
+      (raf-len i64)
+      (pend-cnt i64)))
 
+  ;; Count pending promises in `m` via zero-sort map-fold.
+  (def- count-pending-map ((m (map i64 PromiseSlotV16))) -> i64
+    (map-fold (lambda ((acc i64) (_k i64) (sl PromiseSlotV16)) -> i64
+                (if (fx= (promiseslotv16-state sl) 0) (fx+ acc 1) acc))
+              0 m))
+
+  ;; Construct a PromiseTableV16 with O(1) cached pending count and rAF queue length.
+  (def make-promisetablev16 ((slots (map i64 PromiseSlotV16)) (next-pid i64) (turn-created i64)
+                             (waves i64) (raf-q (list str))) -> PromiseTableV16
+    (PTab16 slots next-pid turn-created waves (reverse raf-q) (len raf-q) (count-pending-map slots)))
+
+  ;; Return the promise slot map of `pt`.
+  (def promisetablev16-slots ((pt PromiseTableV16)) -> (map i64 PromiseSlotV16)
+    (match pt ((PTab16 slots _ _ _ _ _ _) slots)))
+  ;; Return the next monotonic promise ID of `pt`.
+  (def promisetablev16-next-pid ((pt PromiseTableV16)) -> i64
+    (match pt ((PTab16 _ next-pid _ _ _ _ _) next-pid)))
+  ;; Return the per-turn created promise counter of `pt`.
+  (def promisetablev16-turn-created ((pt PromiseTableV16)) -> i64
+    (match pt ((PTab16 _ _ tc _ _ _ _) tc)))
+  ;; Return the settlement wave counter of `pt`.
+  (def promisetablev16-waves ((pt PromiseTableV16)) -> i64
+    (match pt ((PTab16 _ _ _ waves _ _ _) waves)))
+  ;; Return queued rAF callback sources in FIFO order.
+  (def promisetablev16-raf-q ((pt PromiseTableV16)) -> (list str)
+    (match pt ((PTab16 _ _ _ _ raf-rev _ _) (reverse raf-rev))))
+
+  ;; Construct an empty PromiseTableV16.
   (def v16-ptab-new () -> PromiseTableV16
-    (make-promisetablev16 (map) 1 0 0 nil))
-
-  (def- count-pending-go ((ks (list i64)) (m (map i64 PromiseSlotV16)) (acc i64)) -> i64
-    (if (null ks) acc
-      (count-pending-go (cdr ks) m (if (fx= (promiseslotv16-state (get m (car ks))) 0) (fx+ acc 1) acc))))
+    (PTab16 (map) 1 0 0 nil 0 0))
 
   ;; Pre-guarded wrapper over Lean #70 `sec-js-promise-v16-ok` so forged PromiseTableV16 counters fail closed without trapping requires.
   (def- ptab-ok? ((live i64) (pend i64) (tc i64) (reacts i64) (waves i64) (qlen i64) (arity i64) (raf i64)) -> bool
@@ -467,114 +582,133 @@
          (fx>= arity 0) (fx<= arity 32) (fx>= raf 0) (fx<= raf 8)
          (fx= (vs/sec-js-promise-v16-ok live pend tc reacts waves qlen arity raf) 1)))
 
+  ;; Allocate a new pending promise slot in O(1) while enforcing #70 live/pending/turn/rAF budgets.
   (def v16-ptab-create ((pt PromiseTableV16) (fetch-req i64)) -> (res/Result (pair PromiseTableV16 i64) str)
-    (let* ((pid (promisetablev16-next-pid pt))
-           (m (promisetablev16-slots pt))
-           (live1 (fx+ (len m) 1))
-           (pend1 (fx+ (count-pending-go (map-keys m) m 0) 1))
-           (tc1 (fx+ (promisetablev16-turn-created pt) 1))
-           (rafn (len (promisetablev16-raf-q pt))))
-      (cond
-        ((fx>= pid (MAX-MONO-ID)) (res/Err "ERR_LIMIT: promise pid exhausted"))
-        ((not (ptab-ok? live1 pend1 tc1 0 (promisetablev16-waves pt) 0 0 rafn))
-         (res/Err "ERR_LIMIT: promise table cap exceeded"))
-        (t
-         (let ((sl (make-promiseslotv16 pid 0 "" nil nil fetch-req)))
-           (res/Ok (cons (make-promisetablev16 (put m pid sl) (fx+ pid 1) tc1 (promisetablev16-waves pt) (promisetablev16-raf-q pt))
-                         pid)))))))
+    (match pt
+      ((PTab16 m pid tc waves raf-rev rafn pend0)
+       (let ((live1 (fx+ (len m) 1))
+             (pend1 (fx+ pend0 1))
+             (tc1 (fx+ tc 1)))
+         (cond
+           ((fx>= pid (MAX-MONO-ID)) (res/Err "ERR_LIMIT: promise pid exhausted"))
+           ((not (ptab-ok? live1 pend1 tc1 0 waves 0 0 rafn))
+            (res/Err "ERR_LIMIT: promise table cap exceeded"))
+           (t
+            (let ((sl (make-promiseslotv16 pid 0 "" nil nil fetch-req)))
+              (res/Ok (cons (PTab16 (put m pid sl) (fx+ pid 1) tc1 waves raf-rev rafn pend1) pid)))))))))
 
   (def v16-ptab-deref ((pt PromiseTableV16) (pid i64)) -> (res/Result PromiseSlotV16 str)
-    (if (has (promisetablev16-slots pt) pid)
-      (res/Ok (get (promisetablev16-slots pt) pid))
-      (res/Err "TypeError: expired promise")))
+    (let ((m (promisetablev16-slots pt)))
+      (if (has m pid) (res/Ok (get m pid)) (res/Err "TypeError: expired promise"))))
 
   (def v16-ptab-fulfill ((pt PromiseTableV16) (pid i64) (val str) (val-pids (list i64))) -> (res/Result PromiseTableV16 str)
-    (if (not (has (promisetablev16-slots pt) pid))
-      (res/Err "TypeError: expired promise")
-      (let ((sl (get (promisetablev16-slots pt) pid)))
-        (cond
-          ((not (fx= (promiseslotv16-state sl) 0)) (res/Ok pt)) ;; already settled (idempotent)
-          ((_cu/has-int-p val-pids pid) (v16-ptab-reject pt pid "TypeError: chaining cycle"))
-          (t
-           (let ((sl1 (make-promiseslotv16 pid 1 val val-pids (promiseslotv16-deps sl) (promiseslotv16-fetch-req sl))))
-             (res/Ok (make-promisetablev16 (put (promisetablev16-slots pt) pid sl1) (promisetablev16-next-pid pt)
-                       (promisetablev16-turn-created pt) (promisetablev16-waves pt) (promisetablev16-raf-q pt)))))))))
+    (match pt
+      ((PTab16 m npid tc waves raf-rev rafn pend0)
+       (if (not (has m pid))
+         (res/Err "TypeError: expired promise")
+         (let ((sl (get m pid)))
+           (cond
+             ((not (fx= (promiseslotv16-state sl) 0)) (res/Ok pt)) ;; already settled (idempotent)
+             ((_cu/has-int-p val-pids pid) (v16-ptab-reject pt pid "TypeError: chaining cycle"))
+             (t
+              (let ((sl1 (make-promiseslotv16 pid 1 val val-pids (promiseslotv16-deps sl) (promiseslotv16-fetch-req sl)))
+                    (pend1 (if (fx> pend0 0) (fx- pend0 1) 0)))
+                (res/Ok (PTab16 (put m pid sl1) npid tc waves raf-rev rafn pend1))))))))))
 
   (def v16-ptab-reject ((pt PromiseTableV16) (pid i64) (reason str)) -> (res/Result PromiseTableV16 str)
-    (if (not (has (promisetablev16-slots pt) pid))
-      (res/Err "TypeError: expired promise")
-      (let ((sl (get (promisetablev16-slots pt) pid)))
-        (if (not (fx= (promiseslotv16-state sl) 0))
-          (res/Ok pt)
-          (let ((sl1 (make-promiseslotv16 pid 2 reason nil (promiseslotv16-deps sl) (promiseslotv16-fetch-req sl))))
-            (res/Ok (make-promisetablev16 (put (promisetablev16-slots pt) pid sl1) (promisetablev16-next-pid pt)
-                      (promisetablev16-turn-created pt) (promisetablev16-waves pt) (promisetablev16-raf-q pt))))))))
+    (match pt
+      ((PTab16 m npid tc waves raf-rev rafn pend0)
+       (if (not (has m pid))
+         (res/Err "TypeError: expired promise")
+         (let ((sl (get m pid)))
+           (if (not (fx= (promiseslotv16-state sl) 0))
+             (res/Ok pt)
+             (let ((sl1 (make-promiseslotv16 pid 2 reason nil (promiseslotv16-deps sl) (promiseslotv16-fetch-req sl)))
+                   (pend1 (if (fx> pend0 0) (fx- pend0 1) 0)))
+               (res/Ok (PTab16 (put m pid sl1) npid tc waves raf-rev rafn pend1)))))))))
 
   (def v16-ptab-add-dep ((pt PromiseTableV16) (src-pid i64) (dep-pid i64)) -> (res/Result PromiseTableV16 str)
-    (if (not (has (promisetablev16-slots pt) src-pid))
-      (res/Err "TypeError: expired promise")
-      (let* ((sl (get (promisetablev16-slots pt) src-pid))
-             (ds (promiseslotv16-deps sl))
-             (dn1 (fx+ (len ds) 1)))
-        (if (not (ptab-ok? (len (promisetablev16-slots pt)) 0 0 dn1 0 0 0 0))
-          (res/Err "ERR_LIMIT: promise reaction cap (16) exceeded")
-          (let ((sl1 (make-promiseslotv16 src-pid (promiseslotv16-state sl) (promiseslotv16-val sl)
-                       (promiseslotv16-val-pids sl) (cons dep-pid ds) (promiseslotv16-fetch-req sl))))
-            (res/Ok (make-promisetablev16 (put (promisetablev16-slots pt) src-pid sl1) (promisetablev16-next-pid pt)
-                      (promisetablev16-turn-created pt) (promisetablev16-waves pt) (promisetablev16-raf-q pt))))))))
+    (match pt
+      ((PTab16 m npid tc waves raf-rev rafn pend0)
+       (if (not (has m src-pid))
+         (res/Err "TypeError: expired promise")
+         (let* ((sl (get m src-pid))
+                (ds (promiseslotv16-deps sl))
+                (dn1 (fx+ (len ds) 1)))
+           (if (not (ptab-ok? (len m) 0 0 dn1 0 0 0 0))
+             (res/Err "ERR_LIMIT: promise reaction cap (16) exceeded")
+             (let ((sl1 (make-promiseslotv16 src-pid (promiseslotv16-state sl) (promiseslotv16-val sl)
+                          (promiseslotv16-val-pids sl) (cons dep-pid ds) (promiseslotv16-fetch-req sl))))
+               (res/Ok (PTab16 (put m src-pid sl1) npid tc waves raf-rev rafn pend0)))))))))
 
-  ;; Non-guest BFS terminal failure cascade (<= 128 promises, ZERO JS execution!):
+  ;; Push all IDs of `xs` onto the back of an Okasaki queue in O(|xs|).
+  (def- rev-onto-i64 ((xs (list i64)) (acc (list i64))) -> (list i64)
+    (if (null xs) acc (rev-onto-i64 (cdr xs) (cons (car xs) acc))))
+
+  ;; Non-guest BFS terminal failure cascade (<= 128 promises, ZERO JS execution, O(1) amortized Okasaki queue):
   ;; Transitions `pid` and every reachable dependent `.then`/combinator/`async` promise to Rejected(ERR_LIMIT)
   ;; with reaction lists cleared so zero dependent promises remain orphaned!
-  (def- bfs-cancel-go ((q (list i64)) (vis (map i64 bool)) (m (map i64 PromiseSlotV16)) (steps i64)) -> (map i64 PromiseSlotV16)
-    (if (or (null q) (fx>= steps 128))
-      m
-      (let ((cur (car q)))
-        (if (or (has vis cur) (not (has m cur)))
-          (bfs-cancel-go (cdr q) vis m steps)
-          (let* ((sl (get m cur))
-                 (ds (promiseslotv16-deps sl))
-                 (sl1 (make-promiseslotv16 cur (if (fx= (promiseslotv16-state sl) 0) 2 (promiseslotv16-state sl))
-                        (if (fx= (promiseslotv16-state sl) 0) "ERR_LIMIT: terminal settlement rollback" (promiseslotv16-val sl))
-                        (if (fx= (promiseslotv16-state sl) 0) nil (promiseslotv16-val-pids sl))
-                        nil (promiseslotv16-fetch-req sl))))
-            (bfs-cancel-go (append (cdr q) ds) (put vis cur t) (put m cur sl1) (fx+ steps 1)))))))
+  (def- bfs-cancel-go ((qf (list i64)) (qb (list i64)) (vis (map i64 bool)) (m (map i64 PromiseSlotV16))
+                       (steps i64) (settled i64)) -> (pair (map i64 PromiseSlotV16) i64)
+    (cond
+      ((fx>= steps 128) (cons m settled))
+      ((null qf)
+       (if (null qb) (cons m settled) (bfs-cancel-go (reverse qb) nil vis m steps settled)))
+      (t
+       (let ((cur (car qf)) (qf1 (cdr qf)))
+         (if (or (has vis cur) (not (has m cur)))
+           (bfs-cancel-go qf1 qb vis m steps settled)
+           (let* ((sl (get m cur))
+                  (was-pend (fx= (promiseslotv16-state sl) 0))
+                  (ds (promiseslotv16-deps sl))
+                  (sl1 (make-promiseslotv16 cur (if was-pend 2 (promiseslotv16-state sl))
+                         (if was-pend "ERR_LIMIT: terminal settlement rollback" (promiseslotv16-val sl))
+                         (if was-pend nil (promiseslotv16-val-pids sl))
+                         nil (promiseslotv16-fetch-req sl))))
+             (bfs-cancel-go qf1 (rev-onto-i64 ds qb) (put vis cur t) (put m cur sl1)
+               (fx+ steps 1) (if was-pend (fx+ settled 1) settled))))))))
 
   (def v16-ptab-terminal-cancel ((pt PromiseTableV16) (pid i64)) -> PromiseTableV16
-    (make-promisetablev16 (bfs-cancel-go (list pid) (map) (promisetablev16-slots pt) 0)
-      (promisetablev16-next-pid pt) (promisetablev16-turn-created pt) (promisetablev16-waves pt) (promisetablev16-raf-q pt)))
+    (match pt
+      ((PTab16 m npid tc waves raf-rev rafn pend0)
+       (let* ((r (bfs-cancel-go (list pid) nil (map) m 0 0))
+              (pend1 (fx- pend0 (cdr r))))
+         (PTab16 (car r) npid tc waves raf-rev rafn (if (fx< pend1 0) 0 pend1))))))
 
-  ;; Transitive graph-tracing reclamation sweep:
+  ;; Transitive graph-tracing reclamation sweep using an O(1) amortized Okasaki BFS queue:
   ;; Explicitly traces ALL roots AND `JPromise(pid) -> PromiseSlot(pid) -> stored outcome val-pids` AND `deps`,
   ;; preserving pending promises & reachable settled promises, reclaiming only unreachable settled promises with empty deps!
-  (def- trace-pids-go ((q (list i64)) (m (map i64 PromiseSlotV16)) (vis (map i64 bool)) (steps i64)) -> (map i64 bool)
-    (if (or (null q) (fx>= steps 256))
-      vis
-      (let ((cur (car q)))
-        (if (or (has vis cur) (not (has m cur)))
-          (trace-pids-go (cdr q) m vis steps)
-          (let* ((sl (get m cur))
-                 (nxt (append (promiseslotv16-val-pids sl) (promiseslotv16-deps sl))))
-            (trace-pids-go (append (cdr q) nxt) m (put vis cur t) (fx+ steps 1)))))))
+  (def- trace-pids-go ((qf (list i64)) (qb (list i64)) (m (map i64 PromiseSlotV16))
+                       (vis (map i64 bool)) (steps i64)) -> (map i64 bool)
+    (cond
+      ((fx>= steps 256) vis)
+      ((null qf)
+       (if (null qb) vis (trace-pids-go (reverse qb) nil m vis steps)))
+      (t
+       (let ((cur (car qf)) (qf1 (cdr qf)))
+         (if (or (has vis cur) (not (has m cur)))
+           (trace-pids-go qf1 qb m vis steps)
+           (let* ((sl (get m cur))
+                  (qb1 (rev-onto-i64 (promiseslotv16-deps sl) (rev-onto-i64 (promiseslotv16-val-pids sl) qb))))
+             (trace-pids-go qf1 qb1 m (put vis cur t) (fx+ steps 1))))))))
 
-  (def- collect-pending-roots ((ks (list i64)) (m (map i64 PromiseSlotV16)) (acc (list i64))) -> (list i64)
-    (if (null ks) acc
-      (let ((sl (get m (car ks))))
-        (collect-pending-roots (cdr ks) m
-          (if (or (fx= (promiseslotv16-state sl) 0) (not (null (promiseslotv16-deps sl))))
-            (cons (car ks) acc) acc)))))
-
-  (def- keep-reached-go ((ks (list i64)) (m (map i64 PromiseSlotV16)) (reach (map i64 bool)) (out (map i64 PromiseSlotV16))) -> (map i64 PromiseSlotV16)
-    (if (null ks) out
-      (let ((k (car ks)))
-        (keep-reached-go (cdr ks) m reach (if (has reach k) (put out k (get m k)) out)))))
-
+  ;; Reclaim unreachable settled promises with empty dependency lists via zero-sort map-fold passes.
   (def v16-ptab-sweep ((pt PromiseTableV16) (extra-roots (list i64))) -> PromiseTableV16
-    (let* ((m (promisetablev16-slots pt))
-           (ks (map-keys m))
-           (roots (append extra-roots (collect-pending-roots ks m nil)))
-           (reach (trace-pids-go roots m (map) 0)))
-      (make-promisetablev16 (keep-reached-go ks m reach (map)) (promisetablev16-next-pid pt) 0 0 (promisetablev16-raf-q pt))))
+    (match pt
+      ((PTab16 m npid _ _ raf-rev rafn _)
+       (let* ((roots (map-fold (lambda ((acc (list i64)) (k i64) (sl PromiseSlotV16)) -> (list i64)
+                                 (if (or (fx= (promiseslotv16-state sl) 0) (not (null (promiseslotv16-deps sl))))
+                                   (cons k acc) acc))
+                               extra-roots m))
+              (reach (trace-pids-go roots nil m (map) 0))
+              (out (map-fold (lambda ((acc (pair (map i64 PromiseSlotV16) i64)) (k i64) (sl PromiseSlotV16))
+                                 -> (pair (map i64 PromiseSlotV16) i64)
+                               (if (has reach k)
+                                 (cons (put (car acc) k sl)
+                                       (if (fx= (promiseslotv16-state sl) 0) (fx+ (cdr acc) 1) (cdr acc)))
+                                 acc))
+                             (cons (map) 0) m)))
+         (PTab16 (car out) npid 0 0 raf-rev rafn (cdr out))))))
 
   (def v16-ptab-all-check ((arity i64)) -> bool
     (and (fx>= arity 0) (fx<= arity 32) (fx= (vs/sec-js-promise-v16-ok 1 0 0 0 0 0 arity 0) 1)))
@@ -582,25 +716,26 @@
   (def v16-ptab-race-check ((arity i64)) -> bool
     (and (fx>= arity 0) (fx<= arity 32) (fx= (vs/sec-js-promise-v16-ok 1 0 0 0 0 0 arity 0) 1)))
 
-  ;; Double-buffered rAF queue (<= 8 callbacks) + headroom check (in_flight_fetches + 1 <= rem_ids)!
+  ;; Double-buffered rAF queue (<= 8 callbacks) with O(1) enqueue + headroom check (in_flight_fetches + 1 <= rem_ids)!
   (def v16-ptab-raf-enqueue ((pt PromiseTableV16) (cb-src str)) -> (res/Result PromiseTableV16 str)
-    (let* ((rq (promisetablev16-raf-q pt)) (rn1 (fx+ (len rq) 1)))
-      (if (not (ptab-ok? 0 0 0 0 0 0 0 rn1))
-        (res/Err "ERR_LIMIT: requestAnimationFrame queue cap (8) exceeded")
-        (res/Ok (make-promisetablev16 (promisetablev16-slots pt) (promisetablev16-next-pid pt)
-                  (promisetablev16-turn-created pt) (promisetablev16-waves pt) (append rq (list cb-src)))))))
+    (match pt
+      ((PTab16 m npid tc waves raf-rev rafn pend0)
+       (let ((rn1 (fx+ rafn 1)))
+         (if (not (ptab-ok? 0 0 0 0 0 0 0 rn1))
+           (res/Err "ERR_LIMIT: requestAnimationFrame queue cap (8) exceeded")
+           (res/Ok (PTab16 m npid tc waves (cons cb-src raf-rev) rn1 pend0)))))))
 
   ;; Snapshot-before-run rAF tick admission:
   ;; - Empty queue -> returns Ok(cons nil pt) with ZERO turn_id mint!
   ;; - Non-empty -> requires `in_flight + 1 <= rem_ids` BEFORE minting turn_id, clearing raf_q immediately!
   (def v16-ptab-raf-tick-admit ((pt PromiseTableV16) (in-flight i64) (rem-ids i64))
                                -> (res/Result (pair (list str) PromiseTableV16) str)
-    (let ((rq (promisetablev16-raf-q pt)))
-      (cond
-        ((null rq) (res/Ok (cons nil pt)))
-        ((fx> (fx+ in-flight 1) rem-ids) (res/Err "ERR_LIMIT: rAF refused to preserve fetch settlement headroom"))
-        (t (res/Ok (cons rq (make-promisetablev16 (promisetablev16-slots pt) (promisetablev16-next-pid pt)
-                              (promisetablev16-turn-created pt) (promisetablev16-waves pt) nil)))))))
+    (match pt
+      ((PTab16 m npid tc waves raf-rev rafn pend0)
+       (cond
+         ((fx= rafn 0) (res/Ok (cons nil pt)))
+         ((fx> (fx+ in-flight 1) rem-ids) (res/Err "ERR_LIMIT: rAF refused to preserve fetch settlement headroom"))
+         (t (res/Ok (cons (reverse raf-rev) (PTab16 m npid tc waves nil 0 pend0))))))))
 
   ;; --- 5. Strict 4-Form Whitelist `async`/`await` Validator ---
   ;; Accepts `await <sync_expr>` ONLY at top-level statement position of an `async` body or `try { ... } catch (e) { ... }`

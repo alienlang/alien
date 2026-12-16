@@ -482,16 +482,24 @@
                                   (reverse (walkacc-scripts acc)) (reverse (walkacc-blocked acc))
                                   (reverse (walkacc-ext-urls acc)) hdoc))))))))))))))
 
-  ;; Named HTML character references decoded by `legacy-decode-entities` (code point, or -1 when unknown).
+  ;; Named HTML character references decoded by `legacy-decode-entities` via O(1) first-byte jump table (or -1).
   (def- named-entity-cp ((nm str)) -> i64
-    (cond
-      ((equal nm "amp") 38) ((equal nm "lt") 60) ((equal nm "gt") 62) ((equal nm "quot") 34)
-      ((equal nm "apos") 39) ((equal nm "nbsp") 160) ((equal nm "mdash") 8212) ((equal nm "ndash") 8211)
-      ((equal nm "rsquo") 8217) ((equal nm "lsquo") 8216) ((equal nm "ldquo") 8220) ((equal nm "rdquo") 8221)
-      ((equal nm "copy") 169) ((equal nm "reg") 174) ((equal nm "trade") 8482) ((equal nm "bull") 8226)
-      ((equal nm "rarr") 8594) ((equal nm "larr") 8592) ((equal nm "hellip") 8230) ((equal nm "middot") 183)
-      ((equal nm "laquo") 171) ((equal nm "raquo") 187) ((equal nm "times") 215) ((equal nm "deg") 176)
-      (t -1)))
+    (let ((n (len nm)))
+      (if (or (fx< n 2) (fx> n 6)) -1
+        (case (byte nm 0)
+          (97 (cond ((equal nm "amp") 38) ((equal nm "apos") 39) (t -1)))
+          (98 (if (equal nm "bull") 8226 -1))
+          (99 (if (equal nm "copy") 169 -1))
+          (100 (if (equal nm "deg") 176 -1))
+          (103 (if (equal nm "gt") 62 -1))
+          (104 (if (equal nm "hellip") 8230 -1))
+          (108 (cond ((equal nm "lt") 60) ((equal nm "lsquo") 8216) ((equal nm "ldquo") 8220) ((equal nm "larr") 8592) ((equal nm "laquo") 171) (t -1)))
+          (109 (cond ((equal nm "mdash") 8212) ((equal nm "middot") 183) (t -1)))
+          (110 (cond ((equal nm "nbsp") 160) ((equal nm "ndash") 8211) (t -1)))
+          (113 (if (equal nm "quot") 34 -1))
+          (114 (cond ((equal nm "rsquo") 8217) ((equal nm "rdquo") 8221) ((equal nm "reg") 174) ((equal nm "rarr") 8594) ((equal nm "raquo") 187) (t -1)))
+          (116 (cond ((equal nm "trade") 8482) ((equal nm "times") 215) (t -1)))
+          (else -1)))))
 
   ;; Appends code point cp to sb as UTF-8 (invalid and surrogate code points become U+FFFD).
   (def- push-cp ((sb !strbuf) (cp0 i64)) -> !strbuf

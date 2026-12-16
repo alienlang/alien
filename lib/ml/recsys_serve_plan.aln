@@ -558,7 +558,7 @@
   ;; Checks a shape map equals the expected one exactly (no missing, extra or mismatched tensors).
   (def check-shapes-exact ((want (map str (list i64))) (got (map str (list i64)))) -> (pair sym any)
     (cond
-      ((not (fx= (len (map-keys want)) (len (map-keys got)))) (cons 'err "serving: unexpected or missing tensors"))
+      ((not (fx= (len want) (len got))) (cons 'err "serving: unexpected or missing tensors"))
       (t (check-shapes-loop (map-keys want) want got))))
 
   ;; Tail loop of check-shapes-exact.

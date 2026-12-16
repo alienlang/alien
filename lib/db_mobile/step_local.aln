@@ -1204,7 +1204,7 @@
   (def- finish-local-publish ((st LocalState) (eng1 en/Engine) (pend-fl i64)) -> LocalStepOut
     (let* ((pub (en/engine-published-lsn eng1))
            (stm (ss/corestate-staged-tids st))
-           (dr (drain-local-staged stm (cd/sort-i64 (map-keys stm) nil) pub nil nil nil))
+           (dr (drain-local-staged stm (map-keys stm) pub nil nil nil))
            (stm1 (car dr))
            (tids (car (cdr dr)))
            (ops (car (cdr (cdr dr))))

@@ -642,7 +642,7 @@
   ;; Deterministically partitions a parameter map into num-shards balanced shard maps by sorted key order.
   (def shard-param-map ((params (map str ten/Tensor)) (num-shards i64)) -> (list (map str ten/Tensor))
     (let* ((k (if (fx<= num-shards 1) 1 num-shards))
-           (ks (s/sort-strings (map-keys params)))
+           (ks (map-keys params))
            (filled (shard-assign-loop ks params (map) 0 k)))
       (buckets-to-shard-list filled (fx- k 1) nil)))
 

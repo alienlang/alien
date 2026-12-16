@@ -579,12 +579,207 @@
   ;; Result of hop admission against breakers, global/per-scope physical key caps and per-origin concurrency.
   (data GateHopAdmit (GateHopOk (state GateState) (br-gen i64) (is-probe bool)) (GateHopDenied (state GateState) (err ClientErr)))
 
-  ;; Complete pure gate accounting state: reservations, tombstones, permits, keys, bounded breakers, slots and wedged table.
+  ;; Persistent binary min-heap of (score:i64, key:str) supporting O(1) peek and O(log N) push/pop.
+  (struct StrMinHeap (scores (pvec i64)) (keys (pvec str)) (size i64))
+
+  ;; Persistent binary min-heap of (ts:i64, scope:str, key:str) for O(1)-idle cross-scope pruning in gate-tick.
+  (struct ScopeMinHeap (scores (pvec i64)) (scopes (pvec str)) (keys (pvec str)) (size i64))
+
+  ;; Five tier-indexed breaker eviction heaps (ordered by seen seq) plus an open-expiry promotion heap.
+  (struct BreakerHeaps
+    (t0 StrMinHeap) (t1 StrMinHeap) (t2 StrMinHeap) (t3 StrMinHeap) (t4 StrMinHeap) (open-exp StrMinHeap))
+
+  ;; Indexed active transport permits supporting O(1) per-key/per-origin counts, O(1) take, and O(1) per-lease drop.
+  (struct PermitIndex
+    (by-key (map (pair (pair i64 i64) i64) (list GatePermit)))
+    (by-lease (map (pair i64 i64) (list i64)))
+    (phys-cnt (map str i64))
+    (orig-cnt (map str i64))
+    (key-scopes (map str (map str bool))))
+
+  ;; Empty StrMinHeap.
+  (def- smh-empty () -> StrMinHeap (make-strminheap (pvec-empty) (pvec-empty) 0))
+
+  ;; Empty ScopeMinHeap.
+  (def- scmh-empty () -> ScopeMinHeap (make-scopeminheap (pvec-empty) (pvec-empty) (pvec-empty) 0))
+
+  ;; Empty BreakerHeaps.
+  (def- bheaps-empty () -> BreakerHeaps
+    (let ((e (smh-empty))) (make-breakerheaps e e e e e e)))
+
+  ;; Empty PermitIndex.
+  (def- pidx-empty () -> PermitIndex
+    (make-permitindex (map) (map) (map) (map) (map)))
+
+  ;; Hole-sift (sc, k) upward in StrMinHeap.
+  (def- smh-sift-up ((ss (pvec i64)) (ks (pvec str)) (i i64) (sc i64) (k str)) -> (pair (pvec i64) (pvec str))
+    (if (fx<= i 0)
+      (cons (pvec-set ss 0 sc) (pvec-set ks 0 k))
+      (let* ((p (fxshr (fx- i 1) 1)) (ps (pvec-ref ss p)))
+        (if (fx<= ps sc)
+          (cons (pvec-set ss i sc) (pvec-set ks i k))
+          (smh-sift-up (pvec-set ss i ps) (pvec-set ks i (pvec-ref ks p)) p sc k)))))
+
+  ;; Hole-sift (sc, k) downward in StrMinHeap within size sz.
+  (def- smh-sift-down ((ss (pvec i64)) (ks (pvec str)) (sz i64) (i i64) (sc i64) (k str)) -> (pair (pvec i64) (pvec str))
+    (let ((l (fx+ (fxshl i 1) 1)))
+      (if (fx>= l sz)
+        (cons (pvec-set ss i sc) (pvec-set ks i k))
+        (let* ((r (fx+ l 1)) (ls (pvec-ref ss l))
+               (use-r (and (fx< r sz) (fx< (pvec-ref ss r) ls)))
+               (c (if use-r r l)) (cs (if use-r (pvec-ref ss r) ls)))
+          (if (fx<= sc cs)
+            (cons (pvec-set ss i sc) (pvec-set ks i k))
+            (smh-sift-down (pvec-set ss i cs) (pvec-set ks i (pvec-ref ks c)) sz c sc k))))))
+
+  ;; Push (sc, k) onto StrMinHeap in O(log N).
+  (def- smh-push ((h StrMinHeap) (sc i64) (k str)) -> StrMinHeap
+    (let* ((sz (strminheap-size h)) (ss0 (strminheap-scores h)) (ks0 (strminheap-keys h))
+           (at-end (fx= sz (pvec-len ss0)))
+           (ss1 (if at-end (pvec-push ss0 sc) (pvec-set ss0 sz sc)))
+           (ks1 (if at-end (pvec-push ks0 k) (pvec-set ks0 sz k))))
+      (if (fx= sz 0) (make-strminheap ss1 ks1 1)
+        (let ((r (smh-sift-up ss1 ks1 sz sc k))) (make-strminheap (car r) (cdr r) (fx+ sz 1))))))
+
+  ;; Pop root from non-empty StrMinHeap in O(log N), clearing the vacated string slot.
+  (def- smh-pop ((h StrMinHeap)) -> StrMinHeap
+    (let ((sz1 (fx- (strminheap-size h) 1)))
+      (if (fx<= sz1 0) (smh-empty)
+        (let* ((ss (strminheap-scores h)) (ks (strminheap-keys h))
+               (ls (pvec-ref ss sz1)) (lk (pvec-ref ks sz1))
+               (ks0 (pvec-set ks sz1 ""))
+               (r (smh-sift-down ss ks0 sz1 0 ls lk)))
+          (make-strminheap (car r) (cdr r) sz1)))))
+
+  ;; Floyd bottom-up heapify for StrMinHeap.
+  (def- smh-heapify ((ss (pvec i64)) (ks (pvec str)) (sz i64) (i i64)) -> StrMinHeap
+    (if (fx< i 0) (make-strminheap ss ks sz)
+      (let ((r (smh-sift-down ss ks sz i (pvec-ref ss i) (pvec-ref ks i))))
+        (smh-heapify (car r) (cdr r) sz (fx- i 1)))))
+
+  ;; Collect live StrMinHeap entries whose score equals m[k] (and optionally phys-cnt[k] == 0).
+  (def- smh-collect-map ((ss (pvec i64)) (ks (pvec str)) (i i64) (sz i64) (m (map str i64))
+                         (pc (? (map str i64))) (seen (map str bool))
+                         (nss (pvec i64)) (nks (pvec str))) -> (pair (pvec i64) (pvec str))
+    (if (fx>= i sz) (cons nss nks)
+      (let* ((k (pvec-ref ks i)) (sc (pvec-ref ss i))
+             (cur (if (has seen k) nil (get m k)))
+             (ok (and (not (null cur)) (fx= cur sc) (or (null pc) (fx= (get-or pc k 0) 0)))))
+        (if ok
+          (smh-collect-map ss ks (fx+ i 1) sz m pc (put seen k t) (pvec-push nss sc) (pvec-push nks k))
+          (smh-collect-map ss ks (fx+ i 1) sz m pc seen nss nks)))))
+
+  ;; Compact StrMinHeap against key->score map m when backing pvec-len exceeds 2 * len(m) + 64 (O(1) amortized).
+  (def- smh-compact-map ((h StrMinHeap) (m (map str i64)) (pc (? (map str i64)))) -> StrMinHeap
+    (let ((live (len m)))
+      (cond
+        ((fx= live 0) (smh-empty))
+        ((fx<= (pvec-len (strminheap-scores h)) (fx+ (fx* live 2) 64)) h)
+        (t (let* ((c (smh-collect-map (strminheap-scores h) (strminheap-keys h) 0 (strminheap-size h)
+                       m pc (map) (pvec-empty) (pvec-empty)))
+                  (nss (car c)) (nks (cdr c)) (nsz (pvec-len nss)))
+             (if (fx<= nsz 1) (make-strminheap nss nks nsz) (smh-heapify nss nks nsz (fx- (fxshr nsz 1) 1))))))))
+
+  ;; Hole-sift (ts, sc, k) upward in ScopeMinHeap.
+  (def- scmh-sift-up ((ss (pvec i64)) (scs (pvec str)) (ks (pvec str)) (i i64)
+                      (tv i64) (sc str) (k str)) -> (tuple (pvec i64) (pvec str) (pvec str))
+    (if (fx<= i 0)
+      (vec (pvec-set ss 0 tv) (pvec-set scs 0 sc) (pvec-set ks 0 k))
+      (let* ((p (fxshr (fx- i 1) 1)) (ps (pvec-ref ss p)))
+        (if (fx<= ps tv)
+          (vec (pvec-set ss i tv) (pvec-set scs i sc) (pvec-set ks i k))
+          (scmh-sift-up (pvec-set ss i ps) (pvec-set scs i (pvec-ref scs p))
+            (pvec-set ks i (pvec-ref ks p)) p tv sc k)))))
+
+  ;; Hole-sift (ts, sc, k) downward in ScopeMinHeap within size sz.
+  (def- scmh-sift-down ((ss (pvec i64)) (scs (pvec str)) (ks (pvec str)) (sz i64) (i i64)
+                        (tv i64) (sc str) (k str)) -> (tuple (pvec i64) (pvec str) (pvec str))
+    (let ((l (fx+ (fxshl i 1) 1)))
+      (if (fx>= l sz)
+        (vec (pvec-set ss i tv) (pvec-set scs i sc) (pvec-set ks i k))
+        (let* ((r (fx+ l 1)) (ls (pvec-ref ss l))
+               (use-r (and (fx< r sz) (fx< (pvec-ref ss r) ls)))
+               (c (if use-r r l)) (cs (if use-r (pvec-ref ss r) ls)))
+          (if (fx<= tv cs)
+            (vec (pvec-set ss i tv) (pvec-set scs i sc) (pvec-set ks i k))
+            (scmh-sift-down (pvec-set ss i cs) (pvec-set scs i (pvec-ref scs c))
+              (pvec-set ks i (pvec-ref ks c)) sz c tv sc k))))))
+
+  ;; Push (ts, sc, k) onto ScopeMinHeap in O(log N).
+  (def- scmh-push ((h ScopeMinHeap) (tv i64) (sc str) (k str)) -> ScopeMinHeap
+    (let* ((sz (scopeminheap-size h)) (ss0 (scopeminheap-scores h))
+           (scs0 (scopeminheap-scopes h)) (ks0 (scopeminheap-keys h))
+           (at-end (fx= sz (pvec-len ss0)))
+           (ss1 (if at-end (pvec-push ss0 tv) (pvec-set ss0 sz tv)))
+           (scs1 (if at-end (pvec-push scs0 sc) (pvec-set scs0 sz sc)))
+           (ks1 (if at-end (pvec-push ks0 k) (pvec-set ks0 sz k))))
+      (if (fx= sz 0) (make-scopeminheap ss1 scs1 ks1 1)
+        (let ((r (scmh-sift-up ss1 scs1 ks1 sz tv sc k)))
+          (make-scopeminheap (at r 0) (at r 1) (at r 2) (fx+ sz 1))))))
+
+  ;; Pop root from non-empty ScopeMinHeap in O(log N), clearing vacated string slots.
+  (def- scmh-pop ((h ScopeMinHeap)) -> ScopeMinHeap
+    (let ((sz1 (fx- (scopeminheap-size h) 1)))
+      (if (fx<= sz1 0) (scmh-empty)
+        (let* ((ss (scopeminheap-scores h)) (scs (scopeminheap-scopes h)) (ks (scopeminheap-keys h))
+               (lt (pvec-ref ss sz1)) (lsc (pvec-ref scs sz1)) (lk (pvec-ref ks sz1))
+               (scs0 (pvec-set scs sz1 "")) (ks0 (pvec-set ks sz1 ""))
+               (r (scmh-sift-down ss scs0 ks0 sz1 0 lt lsc lk)))
+          (make-scopeminheap (at r 0) (at r 1) (at r 2) sz1)))))
+
+  ;; Collect live ScopeMinHeap entries matching scope-keys[sc][k] == ts and phys-cnt[k] == 0.
+  (def- scmh-collect ((ss (pvec i64)) (scs (pvec str)) (ks (pvec str)) (i i64) (sz i64)
+                      (sk (map str (map str i64))) (pc (map str i64)) (seen (map (pair str str) bool))
+                      (nss (pvec i64)) (nscs (pvec str)) (nks (pvec str)))
+      -> (tuple (pvec i64) (pvec str) (pvec str))
+    (if (fx>= i sz) (vec nss nscs nks)
+      (let* ((sc (pvec-ref scs i)) (k (pvec-ref ks i)) (tv (pvec-ref ss i))
+             (pk (cons sc k)) (sm (if (has seen pk) nil (get sk sc)))
+             (cur (if (null sm) nil (get sm k))))
+        (if (and (not (null cur)) (fx= cur tv) (fx= (get-or pc k 0) 0))
+          (scmh-collect ss scs ks (fx+ i 1) sz sk pc (put seen pk t)
+            (pvec-push nss tv) (pvec-push nscs sc) (pvec-push nks k))
+          (scmh-collect ss scs ks (fx+ i 1) sz sk pc seen nss nscs nks)))))
+
+  ;; Floyd bottom-up heapify for ScopeMinHeap.
+  (def- scmh-heapify ((ss (pvec i64)) (scs (pvec str)) (ks (pvec str)) (sz i64) (i i64)) -> ScopeMinHeap
+    (if (fx< i 0) (make-scopeminheap ss scs ks sz)
+      (let ((r (scmh-sift-down ss scs ks sz i (pvec-ref ss i) (pvec-ref scs i) (pvec-ref ks i))))
+        (scmh-heapify (at r 0) (at r 1) (at r 2) sz (fx- i 1)))))
+
+  ;; Compact ScopeMinHeap when backing pvec-len exceeds 2 * live-entries + 64 (O(1) amortized).
+  (def- scmh-compact ((h ScopeMinHeap) (sk (map str (map str i64))) (pc (map str i64)) (live i64)) -> ScopeMinHeap
+    (cond
+      ((fx<= live 0) (scmh-empty))
+      ((fx<= (pvec-len (scopeminheap-scores h)) (fx+ (fx* live 2) 64)) h)
+      (t (let* ((c (scmh-collect (scopeminheap-scores h) (scopeminheap-scopes h) (scopeminheap-keys h) 0
+                     (scopeminheap-size h) sk pc (map) (pvec-empty) (pvec-empty) (pvec-empty)))
+                (nss (at c 0)) (nscs (at c 1)) (nks (at c 2)) (nsz (pvec-len nss)))
+           (if (fx<= nsz 1) (make-scopeminheap nss nscs nks nsz)
+             (scmh-heapify nss nscs nks nsz (fx- (fxshr nsz 1) 1)))))))
+
+  ;; Complete pure gate accounting state: reservations, tombstones, indexed permits, idle-key heaps,
+  ;; bounded breakers + tier heaps, slots, busy-count and wedged table.
   (struct GateState
     (plan ClientPlan) (queued-bytes i64) (resvs (map i64 GateResv)) (tombstones (list (pair i64 i64)))
-    (permits (list GatePermit)) (global-keys (map str i64)) (scope-keys (map str (map str i64)))
-    (breakers (map str Breaker)) (breaker-seen (map str i64)) (breaker-seq i64) (half-open (map str bool))
-    (slots (map i64 WorkerSlot)) (wedged (list WedgedEntry)) (next-wedged-id i64))
+    (pidx PermitIndex) (global-keys (map str i64)) (global-heap StrMinHeap)
+    (scope-keys (map str (map str i64))) (scope-heaps (map str StrMinHeap))
+    (all-scope-heap ScopeMinHeap) (scope-entries i64)
+    (breakers (map str Breaker)) (breaker-seen (map str i64)) (breaker-seq i64) (bheaps BreakerHeaps)
+    (half-open (map str bool)) (slots (map i64 WorkerSlot)) (busy-count i64)
+    (wedged (list WedgedEntry)) (next-wedged-id i64))
+
+  ;; Collect all active permits from PermitIndex into a flat list (API-compatible gatestate-permits).
+  (def- collect-permits-keys ((ks (list (pair (pair i64 i64) i64)))
+                              (pm (map (pair (pair i64 i64) i64) (list GatePermit)))
+                              (acc (list GatePermit))) -> (list GatePermit)
+    (if (null ks) acc
+      (collect-permits-keys (cdr ks) pm (append (get-or pm (car ks) nil) acc))))
+
+  ;; Return all currently held transport permits as a flat list.
+  (def gatestate-permits ((st GateState)) -> (list GatePermit)
+    (let ((pm (permitindex-by-key (gatestate-pidx st))))
+      (if (fx= (len pm) 0) nil (collect-permits-keys (map-keys pm) pm nil))))
 
   ;; Initialize worker slots 1..n in the gate state map.
   (def- init-slots ((i i64) (n i64) (acc (map i64 WorkerSlot))) -> (map i64 WorkerSlot)
@@ -593,8 +788,9 @@
 
   ;; Create a fresh pure GateState for a validated ClientPlan.
   (def gate-state-new ((plan ClientPlan)) -> GateState
-    (make-gatestate plan 0 (map) nil nil (map) (map) (map) (map) 0 (map)
-      (init-slots 1 (clientcfg-workers (clientplan-cfg plan)) (map)) nil 1))
+    (make-gatestate plan 0 (map) nil (pidx-empty) (map) (smh-empty) (map) (map) (scmh-empty) 0
+      (map) (map) 0 (bheaps-empty) (map)
+      (init-slots 1 (clientcfg-workers (clientplan-cfg plan)) (map)) 0 nil 1))
 
   ;; Look up worker slot id in st.
   (def gate-slot-get ((st GateState) (id i64)) -> (? WorkerSlot) (get (gatestate-slots st) id))
@@ -603,15 +799,9 @@
   (def gate-wedged-full-p ((st GateState)) -> bool
     (fx>= (len (gatestate-wedged st)) (clientcfg-workers (clientplan-cfg (gatestate-plan st)))))
 
-  ;; Count currently busy worker slots.
-  (def- count-busy-slots ((ks (list i64)) (slots (map i64 WorkerSlot)) (acc i64)) -> i64
-    (if (null ks) acc
-      (let ((s (get slots (car ks))))
-        (count-busy-slots (cdr ks) slots (if (and (not (null s)) (workerslot-busy s)) (fx+ acc 1) acc)))))
-
-  ;; Number of active busy worker slots in st.
+  ;; Number of active busy worker slots in st in O(1).
   (def gate-active-worker-count ((st GateState)) -> i64
-    (count-busy-slots (map-keys (gatestate-slots st)) (gatestate-slots st) 0))
+    (gatestate-busy-count st))
 
   ;; Find the lowest-id idle worker slot, or nil if all slots are busy.
   (def- free-slot-loop ((i i64) (n i64) (slots (map i64 WorkerSlot))) -> (? i64)
@@ -644,16 +834,23 @@
 
   ;; Copy GateState updating queued-bytes, reservations and early-cancel tombstones.
   (def- gs-with-resv ((st GateState) (qb i64) (resvs (map i64 GateResv)) (ts (list (pair i64 i64)))) -> GateState
-    (make-gatestate (gatestate-plan st) qb resvs ts (gatestate-permits st) (gatestate-global-keys st)
-      (gatestate-scope-keys st) (gatestate-breakers st) (gatestate-breaker-seen st) (gatestate-breaker-seq st)
-      (gatestate-half-open st) (gatestate-slots st) (gatestate-wedged st) (gatestate-next-wedged-id st)))
+    (make-gatestate (gatestate-plan st) qb resvs ts (gatestate-pidx st)
+      (gatestate-global-keys st) (gatestate-global-heap st)
+      (gatestate-scope-keys st) (gatestate-scope-heaps st)
+      (gatestate-all-scope-heap st) (gatestate-scope-entries st)
+      (gatestate-breakers st) (gatestate-breaker-seen st) (gatestate-breaker-seq st) (gatestate-bheaps st)
+      (gatestate-half-open st) (gatestate-slots st) (gatestate-busy-count st)
+      (gatestate-wedged st) (gatestate-next-wedged-id st)))
 
-  ;; Copy GateState updating permits, breakers, half-open index, slots, wedged entries and next-wedged-id.
-  (def- gs-with-work ((st GateState) (qb i64) (ps (list GatePermit)) (brs (map str Breaker)) (ho (map str bool))
-                      (slots (map i64 WorkerSlot)) (wedged (list WedgedEntry)) (nwid i64)) -> GateState
-    (make-gatestate (gatestate-plan st) qb (gatestate-resvs st) (gatestate-tombstones st) ps
-      (gatestate-global-keys st) (gatestate-scope-keys st) brs (gatestate-breaker-seen st) (gatestate-breaker-seq st)
-      ho slots wedged nwid))
+  ;; Copy GateState updating permits/heaps, breakers/heaps, slots, busy-count, wedged and next-wedged-id.
+  (def- gs-with-work ((st GateState) (qb i64) (pidx PermitIndex) (gh StrMinHeap)
+                      (sh (map str StrMinHeap)) (ash ScopeMinHeap)
+                      (brs (map str Breaker)) (bh BreakerHeaps) (ho (map str bool))
+                      (slots (map i64 WorkerSlot)) (busy i64)
+                      (wedged (list WedgedEntry)) (nwid i64)) -> GateState
+    (make-gatestate (gatestate-plan st) qb (gatestate-resvs st) (gatestate-tombstones st) pidx
+      (gatestate-global-keys st) gh (gatestate-scope-keys st) sh ash (gatestate-scope-entries st)
+      brs (gatestate-breaker-seen st) (gatestate-breaker-seq st) bh ho slots busy wedged nwid))
 
   ;; Reserve pre-enqueue body bytes unless tombstoned, already reserved or over max-queued-bytes.
   (def gate-reserve ((st GateState) (ref i64) (bytes i64) (deadline-ms i64) (now-ms i64)) -> (pair bool GateState)
@@ -697,42 +894,141 @@
   (def gate-assign-worker ((st GateState) (worker-id i64) (call-ref i64) (call-bytes i64)
                            (deadline-ms i64)) -> (pair ClientLease GateState)
     (let* ((slots (gatestate-slots st)) (s0 (get slots worker-id))
+           (was-busy (and (not (null s0)) (workerslot-busy s0)))
            (g1 (next-gen (if (null s0) 0 (workerslot-gen s0))))
            (comp (if (null s0) nil (workerslot-completed s0)))
-           (s1 (make-workerslot worker-id g1 t call-ref call-bytes deadline-ms 0 comp)))
+           (s1 (make-workerslot worker-id g1 t call-ref call-bytes deadline-ms 0 comp))
+           (busy1 (if was-busy (gatestate-busy-count st) (fx+ (gatestate-busy-count st) 1))))
       (cons (make-clientlease worker-id g1)
-            (gs-with-work st (gatestate-queued-bytes st) (gatestate-permits st) (gatestate-breakers st)
-              (gatestate-half-open st) (put slots worker-id s1) (gatestate-wedged st) (gatestate-next-wedged-id st)))))
+            (gs-with-work st (gatestate-queued-bytes st) (gatestate-pidx st)
+              (gatestate-global-heap st) (gatestate-scope-heaps st) (gatestate-all-scope-heap st)
+              (gatestate-breakers st) (gatestate-bheaps st) (gatestate-half-open st)
+              (put slots worker-id s1) busy1 (gatestate-wedged st) (gatestate-next-wedged-id st)))))
 
-  ;; Count active transport permits holding phys-key (including live wedged workers).
-  (def- count-permits-key ((ps (list GatePermit)) (pk str) (acc i64)) -> i64
-    (cond ((null ps) acc)
-          ((equal (gatepermit-phys-key (car ps)) pk) (count-permits-key (cdr ps) pk (fx+ acc 1)))
-          (t (count-permits-key (cdr ps) pk acc))))
+  ;; Build a compact pair key for a ClientLease.
+  (def- lease-key ((l ClientLease)) -> (pair i64 i64)
+    (cons (clientlease-worker-id l) (clientlease-assign-gen l)))
 
-  ;; Prune idle physical keys older than idle-ms while keeping every key with an active permit.
-  (def- prune-key-map ((ks (list str)) (m (map str i64)) (ps (list GatePermit)) (now-ms i64) (idle-ms i64)) -> (map str i64)
-    (if (null ks) m
-      (let* ((k (car ks)) (ts (get-or m k 0))
-             (drop (and (fx>= (safe-diff-pos now-ms ts) idle-ms) (fx= (count-permits-key ps k 0) 0))))
-        (prune-key-map (cdr ks) (if drop (del m k) m) ps now-ms idle-ms))))
+  ;; Increment string counter map entry by 1.
+  (def- inc-str-cnt ((m (map str i64)) (k str)) -> (map str i64)
+    (put m k (fx+ (get-or m k 0) 1)))
 
-  ;; Prune expired entries across every scope's physical-key map without rebuilding unchanged entries.
-  (def- prune-scope-keys ((scs (list str)) (sm (map str (map str i64))) (ps (list GatePermit))
-                          (now-ms i64) (idle-ms i64)) -> (map str (map str i64))
-    (if (null scs) sm
-      (let* ((sc (car scs)) (km (get sm sc)) (n0 (if (null km) 0 (len km)))
-             (km1 (if (fx= n0 0) (map) (prune-key-map (map-keys km) km ps now-ms idle-ms)))
-             (n1 (len km1)))
-        (prune-scope-keys (cdr scs)
-          (cond ((fx= n1 0) (del sm sc)) ((fx= n1 n0) sm) (t (put sm sc km1))) ps now-ms idle-ms))))
+  ;; Decrement string counter map entry by 1, deleting key at 0.
+  (def- dec-str-cnt ((m (map str i64)) (k str)) -> (map str i64)
+    (let ((v (get-or m k 0))) (if (fx<= v 1) (del m k) (put m k (fx- v 1)))))
+
+  ;; Record that phys-key appears in scope's key map.
+  (def- add-key-scope ((ks (map str (map str bool))) (pk str) (sc str)) -> (map str (map str bool))
+    (let ((sm (get-or ks pk (map))))
+      (if (has sm sc) ks (put ks pk (put sm sc t)))))
+
+  ;; Remove scope from phys-key's scope membership set, deleting phys-key when empty.
+  (def- del-key-scope ((ks (map str (map str bool))) (pk str) (sc str)) -> (map str (map str bool))
+    (let ((sm (get ks pk)))
+      (if (null sm) ks
+        (let ((sm1 (del sm sc)))
+          (if (fx= (len sm1) 0) (del ks pk) (put ks pk sm1))))))
+
+  ;; Insert one admitted GatePermit into PermitIndex in O(1).
+  (def- pidx-add ((pi PermitIndex) (p GatePermit) (sc str)) -> PermitIndex
+    (let* ((lk (lease-key (gatepermit-lease p))) (hs (gatepermit-hop-seq p)) (pk (cons lk hs))
+           (bk0 (permitindex-by-key pi)) (xs0 (get-or bk0 pk nil))
+           (bl0 (permitindex-by-lease pi))
+           (bl1 (if (null xs0) (put bl0 lk (cons hs (get-or bl0 lk nil))) bl0)))
+      (make-permitindex (put bk0 pk (cons p xs0)) bl1
+        (inc-str-cnt (permitindex-phys-cnt pi) (gatepermit-phys-key p))
+        (inc-str-cnt (permitindex-orig-cnt pi) (gatepermit-origin p))
+        (add-key-scope (permitindex-key-scopes pi) (gatepermit-phys-key p) sc))))
+
+  ;; Pop one GatePermit matching (lease, hop-seq) from PermitIndex in O(1).
+  (def- pidx-take ((pi PermitIndex) (lease ClientLease) (hop-seq i64)) -> (pair (? GatePermit) PermitIndex)
+    (let* ((lk (lease-key lease)) (pk (cons lk hop-seq))
+           (bk0 (permitindex-by-key pi)) (xs (get bk0 pk)))
+      (if (null xs) (cons nil pi)
+        (let* ((p (car xs)) (xs1 (cdr xs))
+               (bk1 (if (null xs1) (del bk0 pk) (put bk0 pk xs1)))
+               (bl0 (permitindex-by-lease pi))
+               (bl1 (if (null xs1)
+                      (let ((hss (_cu/remove-int (get-or bl0 lk nil) hop-seq nil)))
+                        (if (null hss) (del bl0 lk) (put bl0 lk hss)))
+                      bl0)))
+          (cons p (make-permitindex bk1 bl1
+                    (dec-str-cnt (permitindex-phys-cnt pi) (gatepermit-phys-key p))
+                    (dec-str-cnt (permitindex-orig-cnt pi) (gatepermit-origin p))
+                    (permitindex-key-scopes pi)))))))
+
+  ;; Schedule newly-idle phys-key across scope-heaps and all-scope-heap for each scope in scs.
+  (def- schedule-key-scopes ((pk str) (scs (list str)) (sk (map str (map str i64)))
+                             (sh (map str StrMinHeap)) (ash ScopeMinHeap) (pc (map str i64)) (se i64))
+      -> (pair (map str StrMinHeap) ScopeMinHeap)
+    (if (null scs) (cons sh ash)
+      (let* ((sc (car scs)) (sm (get sk sc)) (sts (if (null sm) nil (get sm pk))))
+        (if (null sts)
+          (schedule-key-scopes pk (cdr scs) sk sh ash pc se)
+          (let* ((h0 (get-or sh sc (smh-empty)))
+                 (h1 (smh-compact-map (smh-push h0 sts pk) sm pc))
+                 (ash1 (scmh-compact (scmh-push ash sts sc pk) sk pc se)))
+            (schedule-key-scopes pk (cdr scs) sk (put sh sc h1) ash1 pc se))))))
+
+  ;; When phys-key's active permit count reaches 0, push its timestamps onto the idle expiry heaps.
+  (def- schedule-idle-key ((pk str) (gk (map str i64)) (gh StrMinHeap)
+                           (sk (map str (map str i64))) (sh (map str StrMinHeap))
+                           (ash ScopeMinHeap) (se i64) (pi PermitIndex))
+      -> (tuple StrMinHeap (map str StrMinHeap) ScopeMinHeap)
+    (let ((pc (permitindex-phys-cnt pi)))
+      (if (fx> (get-or pc pk 0) 0) (vec gh sh ash)
+        (let* ((gts (get gk pk))
+               (gh1 (if (null gts) gh (smh-compact-map (smh-push gh gts pk) gk pc)))
+               (ksm (get (permitindex-key-scopes pi) pk))
+               (scs (if (or (null ksm) (fx= (len ksm) 0)) nil (map-keys ksm)))
+               (sr (schedule-key-scopes pk scs sk sh ash pc se)))
+          (vec gh1 (car sr) (cdr sr))))))
+
+  ;; Prune expired idle keys from global-keys via global-heap in O(1) when none expired.
+  (def- prune-global-heap ((h StrMinHeap) (m (map str i64)) (pc (map str i64))
+                           (now-ms i64) (idle-ms i64)) -> (pair StrMinHeap (map str i64))
+    (if (fx= (strminheap-size h) 0) (cons h m)
+      (let ((ts (pvec-ref (strminheap-scores h) 0)))
+        (if (fx< (safe-diff-pos now-ms ts) idle-ms) (cons h m)
+          (let* ((k (pvec-ref (strminheap-keys h) 0)) (h1 (smh-pop h)) (cur (get m k))
+                 (drop (and (not (null cur)) (fx= cur ts) (fx= (get-or pc k 0) 0))))
+            (prune-global-heap h1 (if drop (del m k) m) pc now-ms idle-ms))))))
+
+  ;; Prune expired idle keys from one scope map via its StrMinHeap in O(1) when none expired.
+  (def- prune-one-scope-heap ((sc str) (h StrMinHeap) (sm (map str i64)) (pc (map str i64))
+                              (ksc (map str (map str bool))) (now-ms i64) (idle-ms i64) (dropped i64))
+      -> (tuple StrMinHeap (map str i64) (map str (map str bool)) i64)
+    (if (fx= (strminheap-size h) 0) (vec h sm ksc dropped)
+      (let ((ts (pvec-ref (strminheap-scores h) 0)))
+        (if (fx< (safe-diff-pos now-ms ts) idle-ms) (vec h sm ksc dropped)
+          (let* ((k (pvec-ref (strminheap-keys h) 0)) (h1 (smh-pop h)) (cur (get sm k))
+                 (drop (and (not (null cur)) (fx= cur ts) (fx= (get-or pc k 0) 0))))
+            (if drop
+              (prune-one-scope-heap sc h1 (del sm k) pc (del-key-scope ksc k sc) now-ms idle-ms (fx+ dropped 1))
+              (prune-one-scope-heap sc h1 sm pc ksc now-ms idle-ms dropped)))))))
+
+  ;; Prune expired idle keys across all scopes via all-scope-heap in O(1) when none expired.
+  (def- prune-all-scope-heap ((ash ScopeMinHeap) (sk (map str (map str i64))) (sh (map str StrMinHeap))
+                              (pc (map str i64)) (ksc (map str (map str bool)))
+                              (now-ms i64) (idle-ms i64) (se i64))
+      -> (tuple ScopeMinHeap (map str (map str i64)) (map str StrMinHeap) (map str (map str bool)) i64)
+    (if (fx= (scopeminheap-size ash) 0) (vec ash sk sh ksc se)
+      (let ((ts (pvec-ref (scopeminheap-scores ash) 0)))
+        (if (fx< (safe-diff-pos now-ms ts) idle-ms) (vec ash sk sh ksc se)
+          (let* ((sc (pvec-ref (scopeminheap-scopes ash) 0))
+                 (k (pvec-ref (scopeminheap-keys ash) 0))
+                 (ash1 (scmh-pop ash)) (sm (get sk sc))
+                 (cur (if (null sm) nil (get sm k))))
+            (if (and (not (null cur)) (fx= cur ts) (fx= (get-or pc k 0) 0))
+              (let* ((sm1 (del sm k)) (empty (fx= (len sm1) 0))
+                     (sk1 (if empty (del sk sc) (put sk sc sm1)))
+                     (sh1 (if empty (del sh sc) sh)))
+                (prune-all-scope-heap ash1 sk1 sh1 pc (del-key-scope ksc k sc) now-ms idle-ms
+                  (if (fx> se 0) (fx- se 1) 0)))
+              (prune-all-scope-heap ash1 sk sh pc ksc now-ms idle-ms se)))))))
 
   ;; True iff b is currently in BrHalfOpen state.
   (def- breaker-half-open-p ((b Breaker)) -> bool (match b ((BrHalfOpen _ _) t) (_ nil)))
-
-  ;; Build the set of origins currently holding at least one active transport permit.
-  (def- permit-origins-map ((ps (list GatePermit)) (acc (map str bool))) -> (map str bool)
-    (if (null ps) acc (permit-origins-map (cdr ps) (put acc (gatepermit-origin (car ps)) t))))
 
   ;; Eviction priority tier (lower evicted first): idle Closed(0), idle Closed(>0), expired Open, active Open/HalfOpen, active permit.
   (def- breaker-evict-tier ((b Breaker) (active bool) (now-ms i64)) -> i64
@@ -742,98 +1038,293 @@
         ((BrOpen _ u) (if (fx>= now-ms u) 2 3))
         ((BrHalfOpen _ _) 3))))
 
-  ;; Deterministic eviction scan choosing the lowest-tier oldest origin in bm.
+  ;; Deterministic fallback eviction scan choosing the lowest-tier oldest origin in bm (used only on backward clock jumps).
   (def- pick-breaker-victim ((ks (list str)) (bm (map str Breaker)) (seen (map str i64))
-                             (act (map str bool)) (now-ms i64) (best (? str)) (bt i64) (bs i64)) -> (? str)
+                             (oc (map str i64)) (now-ms i64) (best (? str)) (bt i64) (bs i64)) -> (? str)
     (if (null ks) best
       (let* ((k (car ks)) (b (get bm k))
-             (tr (if (null b) 0 (breaker-evict-tier b (has act k) now-ms)))
+             (tr (if (null b) 0 (breaker-evict-tier b (fx> (get-or oc k 0) 0) now-ms)))
              (sq (get-or seen k 0))
              (win (or (null best) (fx< tr bt) (and (fx= tr bt) (fx< sq bs)))))
-        (pick-breaker-victim (cdr ks) bm seen act now-ms (if win k best) (if win tr bt) (if win sq bs)))))
+        (pick-breaker-victim (cdr ks) bm seen oc now-ms (if win k best) (if win tr bt) (if win sq bs)))))
 
-  ;; Insert or update origin's breaker while bounding gatestate-breakers at CLIENT-MAX-BREAKERS (1024).
-  (def- put-breaker ((st GateState) (origin str) (br Breaker) (now-ms i64))
-      -> (tuple (map str Breaker) (map str i64) i64 (map str bool))
+  ;; Collect live idle BrOpen entries from open-exp matching bm[org] = (BrOpen _ u).
+  (def- oe-collect-live ((ss (pvec i64)) (ks (pvec str)) (i i64) (sz i64) (bm (map str Breaker))
+                         (oc (map str i64)) (seen (map str bool))
+                         (nss (pvec i64)) (nks (pvec str))) -> (pair (pvec i64) (pvec str))
+    (if (fx>= i sz) (cons nss nks)
+      (let* ((org (pvec-ref ks i)) (u (pvec-ref ss i))
+             (b (if (has seen org) nil (get bm org)))
+             (ok (and (not (null b)) (fx= (get-or oc org 0) 0)
+                      (match b ((BrOpen _ u1) (fx= u1 u)) (_ nil)))))
+        (if ok
+          (oe-collect-live ss ks (fx+ i 1) sz bm oc (put seen org t) (pvec-push nss u) (pvec-push nks org))
+          (oe-collect-live ss ks (fx+ i 1) sz bm oc seen nss nks)))))
+
+  ;; Compact open-exp heap when backing pvec-len exceeds 2 * len(bm) + 64 (O(1) amortized).
+  (def- oe-compact ((oe StrMinHeap) (bm (map str Breaker)) (oc (map str i64))) -> StrMinHeap
+    (let ((live (len bm)))
+      (cond
+        ((fx= live 0) (smh-empty))
+        ((fx<= (pvec-len (strminheap-scores oe)) (fx+ (fx* live 2) 64)) oe)
+        (t (let* ((c (oe-collect-live (strminheap-scores oe) (strminheap-keys oe) 0 (strminheap-size oe)
+                       bm oc (map) (pvec-empty) (pvec-empty)))
+                  (nss (car c)) (nks (cdr c)) (nsz (pvec-len nss)))
+             (if (fx<= nsz 1) (make-strminheap nss nks nsz) (smh-heapify nss nks nsz (fx- (fxshr nsz 1) 1))))))))
+
+  ;; Record origin's current breaker state and activity in its tier heap(s) (O(log K), no now-ms required).
+  (def- bheaps-record ((bh BreakerHeaps) (org str) (b Breaker) (sq i64) (active bool)
+                       (bm (map str Breaker)) (seen (map str i64)) (oc (map str i64))) -> BreakerHeaps
+    (let ((t0 (breakerheaps-t0 bh)) (t1 (breakerheaps-t1 bh)) (t2 (breakerheaps-t2 bh))
+          (t3 (breakerheaps-t3 bh)) (t4 (breakerheaps-t4 bh)) (oe (breakerheaps-open-exp bh)))
+      (if active
+        (make-breakerheaps t0 t1 t2 t3 (smh-compact-map (smh-push t4 sq org) seen nil) oe)
+        (match b
+          ((BrClosed _ f)
+           (if (fx= f 0)
+             (make-breakerheaps (smh-compact-map (smh-push t0 sq org) seen nil) t1 t2 t3 t4 oe)
+             (make-breakerheaps t0 (smh-compact-map (smh-push t1 sq org) seen nil) t2 t3 t4 oe)))
+          ((BrOpen _ u)
+           (make-breakerheaps t0 t1 t2 (smh-compact-map (smh-push t3 sq org) seen nil) t4
+             (oe-compact (smh-push oe u org) bm oc)))
+          ((BrHalfOpen _ _)
+           (make-breakerheaps t0 t1 t2 (smh-compact-map (smh-push t3 sq org) seen nil) t4 oe))))))
+
+  ;; Promote all idle BrOpen origins with until-ms <= now-ms from open-exp into tier-2 heap.
+  (def- bheaps-promote-open ((oe StrMinHeap) (t2 StrMinHeap) (bm (map str Breaker))
+                             (seen (map str i64)) (oc (map str i64)) (now-ms i64)) -> (pair StrMinHeap StrMinHeap)
+    (if (fx= (strminheap-size oe) 0) (cons oe t2)
+      (let ((u (pvec-ref (strminheap-scores oe) 0)))
+        (if (fx> u now-ms) (cons oe t2)
+          (let* ((org (pvec-ref (strminheap-keys oe) 0)) (oe1 (smh-pop oe)) (b (get bm org))
+                 (sq (get seen org))
+                 (ok (and (not (null b)) (not (null sq)) (fx= (get-or oc org 0) 0)
+                          (match b ((BrOpen _ u1) (fx= u1 u)) (_ nil)))))
+            (bheaps-promote-open oe1 (if ok (smh-compact-map (smh-push t2 sq org) seen nil) t2) bm seen oc now-ms))))))
+
+  ;; Pop the oldest live origin currently matching target tier tr from heap h in O(log K) amortized.
+  (def- bheaps-pop-tier ((h StrMinHeap) (tr i64) (bm (map str Breaker)) (seen (map str i64))
+                         (oc (map str i64)) (now-ms i64)) -> (pair (? str) StrMinHeap)
+    (if (fx= (strminheap-size h) 0) (cons nil h)
+      (let* ((sq (pvec-ref (strminheap-scores h) 0)) (org (pvec-ref (strminheap-keys h) 0))
+             (h1 (smh-pop h)) (b (get bm org)) (cur-sq (get seen org)))
+        (if (and (not (null b)) (not (null cur-sq)) (fx= cur-sq sq)
+                 (fx= (breaker-evict-tier b (fx> (get-or oc org 0) 0) now-ms) tr))
+          (cons org h1)
+          (bheaps-pop-tier h1 tr bm seen oc now-ms)))))
+
+  ;; Pop the oldest live tier-2 origin from t2; on non-monotonic now-ms, re-insert still-open idle BrOpen origins into open-exp.
+  (def- bheaps-pop-t2 ((h StrMinHeap) (oe StrMinHeap) (bm (map str Breaker)) (seen (map str i64))
+                       (oc (map str i64)) (now-ms i64)) -> (tuple (? str) StrMinHeap StrMinHeap)
+    (if (fx= (strminheap-size h) 0)
+      (vec nil h oe)
+      (let* ((sq (pvec-ref (strminheap-scores h) 0)) (org (pvec-ref (strminheap-keys h) 0))
+             (h1 (smh-pop h)) (b (get bm org)) (cur-sq (get seen org)))
+        (if (and (not (null b)) (not (null cur-sq)) (fx= cur-sq sq))
+          (let* ((active (fx> (get-or oc org 0) 0))
+                 (tier (breaker-evict-tier b active now-ms)))
+            (cond
+              ((fx= tier 2) (vec org h1 oe))
+              ((and (fx= tier 3) (not active))
+               (let ((oe1 (match b
+                            ((BrOpen _ u) (if (fx> u now-ms) (oe-compact (smh-push oe u org) bm oc) oe))
+                            (_ oe))))
+                 (bheaps-pop-t2 h1 oe1 bm seen oc now-ms)))
+              (t (bheaps-pop-t2 h1 oe bm seen oc now-ms))))
+          (bheaps-pop-t2 h1 oe bm seen oc now-ms)))))
+
+  ;; Evict the lowest-tier oldest origin from BreakerHeaps in O(log K) amortized with fallback safety net.
+  (def- bheaps-evict ((bh BreakerHeaps) (bm (map str Breaker)) (seen (map str i64))
+                      (oc (map str i64)) (now-ms i64)) -> (pair (? str) BreakerHeaps)
+    (let* ((t0 (breakerheaps-t0 bh)) (t1 (breakerheaps-t1 bh)) (t2 (breakerheaps-t2 bh))
+           (t3 (breakerheaps-t3 bh)) (t4 (breakerheaps-t4 bh)) (oe (breakerheaps-open-exp bh))
+           (r0 (bheaps-pop-tier t0 0 bm seen oc now-ms)))
+      (if (not (null (car r0)))
+        (cons (car r0) (make-breakerheaps (cdr r0) t1 t2 t3 t4 oe))
+        (let ((r1 (bheaps-pop-tier t1 1 bm seen oc now-ms)))
+          (if (not (null (car r1)))
+            (cons (car r1) (make-breakerheaps (cdr r0) (cdr r1) t2 t3 t4 oe))
+            (let* ((pr (bheaps-promote-open oe t2 bm seen oc now-ms))
+                   (r2 (bheaps-pop-t2 (cdr pr) (car pr) bm seen oc now-ms))
+                   (vic2 (at r2 0)) (t2b (at r2 1)) (oe1 (at r2 2)))
+              (if (not (null vic2))
+                (cons vic2 (make-breakerheaps (cdr r0) (cdr r1) t2b t3 t4 oe1))
+                (let ((r3 (bheaps-pop-tier t3 3 bm seen oc now-ms)))
+                  (if (not (null (car r3)))
+                    (cons (car r3) (make-breakerheaps (cdr r0) (cdr r1) t2b (cdr r3) t4 oe1))
+                    (let* ((r4 (bheaps-pop-tier t4 4 bm seen oc now-ms))
+                           (bh1 (make-breakerheaps (cdr r0) (cdr r1) t2b (cdr r3) (cdr r4) oe1)))
+                      (if (not (null (car r4)))
+                        (cons (car r4) bh1)
+                        (cons (pick-breaker-victim (map-keys bm) bm seen oc now-ms nil 99 (CLIENT-I61-MAX)) bh1))))))))))))
+
+  ;; Insert or update origin's breaker while bounding gatestate-breakers at CLIENT-MAX-BREAKERS (1024) in O(log K).
+  (def- put-breaker ((st GateState) (origin str) (br Breaker) (active-after bool) (now-ms i64))
+      -> (tuple (map str Breaker) (map str i64) i64 BreakerHeaps (map str bool))
     (let* ((bm0 (gatestate-breakers st)) (sn0 (gatestate-breaker-seen st))
            (sq1 (next-gen (gatestate-breaker-seq st))) (ho0 (gatestate-half-open st))
-           (vic (if (and (not (has bm0 origin)) (fx>= (len bm0) (CLIENT-MAX-BREAKERS)))
-                  (pick-breaker-victim (map-keys bm0) bm0 sn0 (permit-origins-map (gatestate-permits st) (map))
-                    now-ms nil 99 (CLIENT-I61-MAX))
-                  nil))
+           (bh0 (gatestate-bheaps st)) (oc (permitindex-orig-cnt (gatestate-pidx st)))
+           (ev (if (and (not (has bm0 origin)) (fx>= (len bm0) (CLIENT-MAX-BREAKERS)))
+                 (bheaps-evict bh0 bm0 sn0 oc now-ms)
+                 (cons nil bh0)))
+           (vic (car ev)) (bh1 (cdr ev))
            (bm1 (if (null vic) bm0 (del bm0 vic)))
            (sn1 (if (null vic) sn0 (del sn0 vic)))
            (ho1 (if (null vic) ho0 (del ho0 vic)))
-           (ho2 (if (breaker-half-open-p br) (put ho1 origin t) (del ho1 origin))))
-      (vec (put bm1 origin br) (put sn1 origin sq1) sq1 ho2)))
+           (bm2 (put bm1 origin br)) (sn2 (put sn1 origin sq1))
+           (ho2 (if (breaker-half-open-p br) (put ho1 origin t) (del ho1 origin)))
+           (bh2 (bheaps-record bh1 origin br sq1 active-after bm2 sn2 oc)))
+      (vec bm2 sn2 sq1 bh2 ho2)))
 
   ;; True iff lease matches the current active assignment of its worker slot.
   (def- current-lease-p ((st GateState) (lease ClientLease)) -> bool
     (let ((s (get (gatestate-slots st) (clientlease-worker-id lease))))
       (and (not (null s)) (workerslot-busy s) (fx= (workerslot-gen s) (clientlease-assign-gen lease)))))
 
-  ;; Admit one hop on (origin, phys-key, scope): checks breaker, per-scope/global key caps and conns-per-origin.
+  ;; Admit one hop on (origin, phys-key, scope): checks breaker, per-scope/global key caps and conns-per-origin in O(1) amortized.
   (def gate-hop-admit ((st GateState) (lease ClientLease) (hop-seq i64) (origin str)
                        (phys-key str) (scope str) (now-ms i64)) -> GateHopAdmit
     (if (not (current-lease-p st lease))
       (GateHopDenied st (ClientErrTimeout))
-      (let* ((plan (gatestate-plan st)) (cfg (clientplan-cfg plan))
-             (ps (gatestate-permits st)) (idle (clientcfg-idle-ms cfg))
-             (gk0 (gatestate-global-keys st))
-             (gk (if (fx= (len gk0) 0) gk0 (prune-key-map (map-keys gk0) gk0 ps now-ms idle)))
-             (sk0 (gatestate-scope-keys st)) (sm0 (get sk0 scope))
-             (sm (if (or (null sm0) (fx= (len sm0) 0)) (map) (prune-key-map (map-keys sm0) sm0 ps now-ms idle)))
-             (sk (if (and (not (null sm0)) (fx= (len sm) 0)) (del sk0 scope) sk0))
+      (let* ((plan (gatestate-plan st))
+             (cfg (clientplan-cfg plan))
+             (pi0 (gatestate-pidx st))
+             (pc0 (permitindex-phys-cnt pi0))
+             (idle (clientcfg-idle-ms cfg))
+             (pg (prune-global-heap (gatestate-global-heap st) (gatestate-global-keys st) pc0 now-ms idle))
+             (gk (cdr pg))
+             (gh1 (smh-compact-map (car pg) gk pc0))
+             (sk0 (gatestate-scope-keys st))
+             (sh0 (gatestate-scope-heaps st))
+             (sm0 (get sk0 scope))
+             (sh-old (if (or (null sm0) (fx= (len sm0) 0)) (smh-empty) (get-or sh0 scope (smh-empty))))
+             (ps (if (or (null sm0) (fx= (len sm0) 0))
+                   (vec (smh-empty) (map) (permitindex-key-scopes pi0) 0)
+                   (prune-one-scope-heap scope sh-old sm0 pc0
+                     (permitindex-key-scopes pi0) now-ms idle 0)))
+             (sh-sc (at ps 0))
+             (sm (at ps 1))
+             (ksc1 (at ps 2))
+             (sdrop (at ps 3))
+             (pi1 (make-permitindex (permitindex-by-key pi0) (permitindex-by-lease pi0)
+                    pc0 (permitindex-orig-cnt pi0) ksc1))
+             (se1 (let ((d (fx- (gatestate-scope-entries st) sdrop))) (if (fx< d 0) 0 d)))
+             (sk
+               (cond
+                 ((and (not (null sm0)) (fx= (len sm) 0)) (del sk0 scope))
+                 ((fx> sdrop 0) (put sk0 scope sm))
+                 (t sk0)))
+             (sh
+               (cond
+                 ((and (not (null sm0)) (fx= (len sm) 0)) (del sh0 scope))
+                 ((and (not (null sm0))
+                       (or (fx> sdrop 0)
+                           (not (fx= (strminheap-size sh-sc) (strminheap-size sh-old)))))
+                  (put sh0 scope (smh-compact-map sh-sc sm pc0)))
+                 (t sh0)))
              (slot (get (gatestate-slots st) (clientlease-worker-id lease)))
              (cref (if (null slot) 0 (workerslot-call-ref slot)))
              (br0 (let ((b (get (gatestate-breakers st) origin))) (if (null b) (breaker-new) (breaker-tick b now-ms))))
-             (open-rem (match br0 ((BrOpen _ u) (safe-diff-pos u now-ms)) (_ 0))))
+             (open-rem (match br0 ((BrOpen _ u) (safe-diff-pos u now-ms)) (_ 0)))
+             (st-pruned (make-gatestate plan (gatestate-queued-bytes st) (gatestate-resvs st)
+                          (gatestate-tombstones st) pi1 gk gh1 sk sh (gatestate-all-scope-heap st) se1
+                          (gatestate-breakers st) (gatestate-breaker-seen st) (gatestate-breaker-seq st)
+                          (gatestate-bheaps st) (gatestate-half-open st) (gatestate-slots st)
+                          (gatestate-busy-count st) (gatestate-wedged st) (gatestate-next-wedged-id st))))
         (cond
-          ((fx> open-rem 0) (GateHopDenied st (ClientErrCircuitOpen open-rem)))
+          ((fx> open-rem 0) (GateHopDenied st-pruned (ClientErrCircuitOpen open-rem)))
           ((and (not (has sm phys-key)) (fx>= (len sm) (clientcfg-max-origins-per-scope cfg)))
-           (GateHopDenied st (ClientErrBusy)))
+           (GateHopDenied st-pruned (ClientErrBusy)))
           ((and (not (has gk phys-key)) (fx>= (len gk) (clientcfg-max-origins cfg)))
-           (GateHopDenied st (ClientErrBusy)))
-          ((fx>= (count-permits-key ps phys-key 0) (clientcfg-conns-per-origin cfg))
-           (GateHopDenied st (ClientErrBusy)))
+           (GateHopDenied st-pruned (ClientErrBusy)))
+          ((fx>= (get-or pc0 phys-key 0) (clientcfg-conns-per-origin cfg))
+           (GateHopDenied st-pruned (ClientErrBusy)))
           (t (match (breaker-admit plan br0 cref now-ms)
                ((BrRejected ra br1)
-                (let ((bu (put-breaker st origin br1 now-ms)))
+                (let* ((act (fx> (get-or (permitindex-orig-cnt pi1) origin 0) 0))
+                       (bu (put-breaker st-pruned origin br1 act now-ms)))
                   (GateHopDenied (make-gatestate plan (gatestate-queued-bytes st) (gatestate-resvs st)
-                                   (gatestate-tombstones st) ps gk sk (at bu 0) (at bu 1) (at bu 2) (at bu 3)
-                                   (gatestate-slots st) (gatestate-wedged st) (gatestate-next-wedged-id st))
+                                   (gatestate-tombstones st) pi1 gk gh1 sk sh (gatestate-all-scope-heap st) se1
+                                   (at bu 0) (at bu 1) (at bu 2) (at bu 3) (at bu 4)
+                                   (gatestate-slots st) (gatestate-busy-count st) (gatestate-wedged st)
+                                   (gatestate-next-wedged-id st))
                                  (ClientErrCircuitOpen ra))))
                ((BrAdmitted br1 gen is-probe)
-                (let ((p1 (make-gatepermit lease hop-seq phys-key origin gen cref))
-                      (bu (put-breaker st origin br1 now-ms)))
+                (let* ((p1 (make-gatepermit lease hop-seq phys-key origin gen cref))
+                       (bu (put-breaker st-pruned origin br1 t now-ms))
+                       (pi2 (pidx-add pi1 p1 scope))
+                       (new-sc-entry (not (has sm phys-key)))
+                       (se2 (if new-sc-entry (fx+ se1 1) se1)))
                   (GateHopOk (make-gatestate plan (gatestate-queued-bytes st) (gatestate-resvs st)
-                               (gatestate-tombstones st) (cons p1 ps) (put gk phys-key now-ms)
-                               (put sk scope (put sm phys-key now-ms)) (at bu 0) (at bu 1) (at bu 2) (at bu 3)
-                               (gatestate-slots st) (gatestate-wedged st) (gatestate-next-wedged-id st))
+                               (gatestate-tombstones st) pi2 (put gk phys-key now-ms) gh1
+                               (put sk scope (put sm phys-key now-ms)) sh (gatestate-all-scope-heap st) se2
+                               (at bu 0) (at bu 1) (at bu 2) (at bu 3) (at bu 4)
+                               (gatestate-slots st) (gatestate-busy-count st) (gatestate-wedged st)
+                               (gatestate-next-wedged-id st))
                              gen is-probe)))))))))
 
-  ;; Find and remove the permit matching (lease, hop-seq), returning (found-permit . remaining-permits).
-  (def- take-permit ((ps (list GatePermit)) (lease ClientLease) (hop-seq i64)
-                     (acc (list GatePermit))) -> (pair (? GatePermit) (list GatePermit))
-    (cond ((null ps) (cons nil (reverse acc)))
-          ((and (lease-eq-p (gatepermit-lease (car ps)) lease) (fx= (gatepermit-hop-seq (car ps)) hop-seq))
-           (cons (car ps) (append (reverse acc) (cdr ps))))
-          (t (take-permit (cdr ps) lease hop-seq (cons (car ps) acc)))))
+  ;; Release one dropped permit list from a dead/freed lease, updating counts, idle heaps, breakers and breaker heaps.
+  (def- drop-permit-list ((plan ClientPlan) (ps (list GatePermit)) (pi PermitIndex)
+                          (gk (map str i64)) (gh StrMinHeap) (sk (map str (map str i64)))
+                          (sh (map str StrMinHeap)) (ash ScopeMinHeap) (se i64)
+                          (brs (map str Breaker)) (seen (map str i64)) (bh BreakerHeaps) (ho (map str bool))) -> (tuple PermitIndex StrMinHeap (map str StrMinHeap) ScopeMinHeap (map str Breaker) BreakerHeaps (map str bool))
+    (if (null ps)
+      (vec pi gh sh ash brs bh ho)
+      (let* ((p (car ps))
+             (pk (gatepermit-phys-key p))
+             (org (gatepermit-origin p))
+             (pi1 (make-permitindex (permitindex-by-key pi) (permitindex-by-lease pi)
+                    (dec-str-cnt (permitindex-phys-cnt pi) pk)
+                    (dec-str-cnt (permitindex-orig-cnt pi) org)
+                    (permitindex-key-scopes pi)))
+             (ih (schedule-idle-key pk gk gh sk sh ash se pi1))
+             (b0 (get brs org))
+             (oc-now (get-or (permitindex-orig-cnt pi1) org 0))
+             (sq (get seen org))
+             (br-ho-bh
+               (cond
+                 ((null b0) (vec brs ho bh))
+                 ((breaker-half-open-p b0)
+                  (let* ((b1 (breaker-record plan b0 (gatepermit-br-gen p) (gatepermit-call-ref p) (BrNeutral) 0))
+                         (brs1 (put brs org b1))
+                         (ho1 (if (breaker-half-open-p b1) (put ho org t) (del ho org)))
+                         (bh1 (if (null sq) bh (bheaps-record bh org b1 sq (fx> oc-now 0) brs1 seen (permitindex-orig-cnt pi1)))))
+                    (vec brs1 ho1 bh1)))
+                 (t
+                  (let ((bh1 (if (and (fx= oc-now 0) (not (null sq)))
+                               (bheaps-record bh org b0 sq nil brs seen (permitindex-orig-cnt pi1)) bh)))
+                    (vec brs ho bh1))))))
+        (drop-permit-list plan (cdr ps) pi1 gk (at ih 0) sk (at ih 1) (at ih 2) se
+          (at br-ho-bh 0) seen (at br-ho-bh 2) (at br-ho-bh 1)))))
+
+  ;; Drop every hop-seq owned by lease from PermitIndex in O(permits-of-lease).
+  (def- drop-lease-hss ((plan ClientPlan) (lk (pair i64 i64)) (hss (list i64)) (pi PermitIndex)
+                        (gk (map str i64)) (gh StrMinHeap) (sk (map str (map str i64)))
+                        (sh (map str StrMinHeap)) (ash ScopeMinHeap) (se i64)
+                        (brs (map str Breaker)) (seen (map str i64)) (bh BreakerHeaps) (ho (map str bool)))
+      -> (tuple PermitIndex StrMinHeap (map str StrMinHeap) ScopeMinHeap (map str Breaker) BreakerHeaps (map str bool))
+    (if (null hss) (vec pi gh sh ash brs bh ho)
+      (let* ((pk (cons lk (car hss))) (ps (get-or (permitindex-by-key pi) pk nil))
+             (pi0 (make-permitindex (del (permitindex-by-key pi) pk) (permitindex-by-lease pi)
+                    (permitindex-phys-cnt pi) (permitindex-orig-cnt pi) (permitindex-key-scopes pi)))
+             (r (drop-permit-list plan ps pi0 gk gh sk sh ash se brs seen bh ho)))
+        (drop-lease-hss plan lk (cdr hss) (at r 0) gk (at r 1) sk (at r 2) (at r 3) se
+          (at r 4) seen (at r 5) (at r 6)))))
 
   ;; Drop every permit belonging to lease and release any half-open breaker probes held by a crashed/freed lease.
-  (def- drop-lease-permits-br ((plan ClientPlan) (ps (list GatePermit)) (lease ClientLease)
-                               (brs (map str Breaker)) (ho (map str bool)) (acc (list GatePermit)))
-      -> (tuple (list GatePermit) (map str Breaker) (map str bool))
-    (cond
-      ((null ps) (vec (reverse acc) brs ho))
-      ((lease-eq-p (gatepermit-lease (car ps)) lease)
-       (let* ((p (car ps)) (org (gatepermit-origin p)) (b0 (get brs org)))
-         (if (or (null b0) (not (breaker-half-open-p b0)))
-           (drop-lease-permits-br plan (cdr ps) lease brs ho acc)
-           (let* ((b1 (breaker-record plan b0 (gatepermit-br-gen p) (gatepermit-call-ref p) (BrNeutral) 0))
-                  (ho1 (if (breaker-half-open-p b1) (put ho org t) (del ho org))))
-             (drop-lease-permits-br plan (cdr ps) lease (put brs org b1) ho1 acc)))))
-      (t (drop-lease-permits-br plan (cdr ps) lease brs ho (cons (car ps) acc)))))
+  (def- drop-lease-permits-br ((st GateState) (lease ClientLease))
+      -> (tuple PermitIndex StrMinHeap (map str StrMinHeap) ScopeMinHeap (map str Breaker) BreakerHeaps (map str bool))
+    (let* ((pi (gatestate-pidx st)) (lk (lease-key lease))
+           (hss (get (permitindex-by-lease pi) lk)))
+      (if (null hss)
+        (vec pi (gatestate-global-heap st) (gatestate-scope-heaps st) (gatestate-all-scope-heap st)
+          (gatestate-breakers st) (gatestate-bheaps st) (gatestate-half-open st))
+        (let ((pi0 (make-permitindex (permitindex-by-key pi) (del (permitindex-by-lease pi) lk)
+                     (permitindex-phys-cnt pi) (permitindex-orig-cnt pi) (permitindex-key-scopes pi))))
+          (drop-lease-hss (gatestate-plan st) lk hss pi0 (gatestate-global-keys st) (gatestate-global-heap st)
+            (gatestate-scope-keys st) (gatestate-scope-heaps st) (gatestate-all-scope-heap st)
+            (gatestate-scope-entries st) (gatestate-breakers st) (gatestate-breaker-seen st)
+            (gatestate-bheaps st) (gatestate-half-open st))))))
 
   ;; Find a wedged entry matching lease.
   (def- find-wedged ((ws (list WedgedEntry)) (lease ClientLease)) -> (? WedgedEntry)
@@ -845,18 +1336,24 @@
           ((fx= (wedgedentry-id (car ws)) (wedgedentry-id w1)) (replace-wedged (cdr ws) w1 (cons w1 acc)))
           (t (replace-wedged (cdr ws) w1 (cons (car ws) acc)))))
 
-  ;; Release one permit and update its origin breaker and half-open index for CgHopDone.
+  ;; Release one permit and update its origin breaker, half-open index, idle heaps and breaker heaps for CgHopDone.
   (def- apply-hop-done-permit ((st GateState) (lease ClientLease) (hop-seq i64) (br-gen i64)
                                 (outcome BreakerOutcome) (now-ms i64))
-      -> (tuple (list GatePermit) (map str Breaker) (map str bool))
-    (let* ((taken (take-permit (gatestate-permits st) lease hop-seq nil)) (perm (car taken)) (ps1 (cdr taken))
-           (brs (gatestate-breakers st)) (ho (gatestate-half-open st)))
-      (if (null perm) (vec ps1 brs ho)
-        (let* ((org (gatepermit-origin perm)) (b0 (get brs org)))
-          (if (null b0) (vec ps1 brs ho)
+      -> (tuple PermitIndex StrMinHeap (map str StrMinHeap) ScopeMinHeap (map str Breaker) BreakerHeaps (map str bool))
+    (let* ((taken (pidx-take (gatestate-pidx st) lease hop-seq)) (perm (car taken)) (pi1 (cdr taken))
+           (brs (gatestate-breakers st)) (bh (gatestate-bheaps st)) (ho (gatestate-half-open st))
+           (gh (gatestate-global-heap st)) (sh (gatestate-scope-heaps st)) (ash (gatestate-all-scope-heap st)))
+      (if (null perm) (vec pi1 gh sh ash brs bh ho)
+        (let* ((ih (schedule-idle-key (gatepermit-phys-key perm) (gatestate-global-keys st) gh
+                     (gatestate-scope-keys st) sh ash (gatestate-scope-entries st) pi1))
+               (org (gatepermit-origin perm)) (b0 (get brs org)) (seen (gatestate-breaker-seen st))
+               (sq (get seen org)) (act (fx> (get-or (permitindex-orig-cnt pi1) org 0) 0)))
+          (if (null b0) (vec pi1 (at ih 0) (at ih 1) (at ih 2) brs bh ho)
             (let* ((b1 (breaker-record (gatestate-plan st) b0 br-gen (gatepermit-call-ref perm) outcome now-ms))
-                   (ho1 (if (breaker-half-open-p b1) (put ho org t) (del ho org))))
-              (vec ps1 (put brs org b1) ho1)))))))
+                   (brs1 (put brs org b1))
+                   (ho1 (if (breaker-half-open-p b1) (put ho org t) (del ho org)))
+                   (bh1 (if (null sq) bh (bheaps-record bh org b1 sq act brs1 seen (permitindex-orig-cnt pi1)))))
+              (vec pi1 (at ih 0) (at ih 1) (at ih 2) brs1 bh1 ho1)))))))
 
   ;; Apply CgHopDone for a current or wedged lease at most once per (lease, op-seq); duplicates re-ack without mutation.
   (def gate-hop-done ((st GateState) (lease ClientLease) (hop-seq i64) (op-seq i64)
@@ -868,8 +1365,9 @@
                  (s1 (make-workerslot wid (workerslot-gen slot) t (workerslot-call-ref slot)
                        (workerslot-call-bytes slot) (workerslot-deadline-ms slot) op-seq (workerslot-completed slot))))
             (cons (GateEmitAck lease op-seq)
-                  (gs-with-work st (gatestate-queued-bytes st) (at pb 0) (at pb 1) (at pb 2)
-                    (put (gatestate-slots st) wid s1) (gatestate-wedged st) (gatestate-next-wedged-id st)))))
+                  (gs-with-work st (gatestate-queued-bytes st) (at pb 0) (at pb 1) (at pb 2) (at pb 3)
+                    (at pb 4) (at pb 5) (at pb 6) (put (gatestate-slots st) wid s1) (gatestate-busy-count st)
+                    (gatestate-wedged st) (gatestate-next-wedged-id st)))))
         (let ((we (find-wedged (gatestate-wedged st) lease)))
           (cond
             ((or (null we) (wedgedentry-retiring we)) (cons (GateEmitNone) st))
@@ -878,8 +1376,9 @@
                       (w1 (make-wedgedentry (wedgedentry-id we) (wedgedentry-worker-id we) lease
                             (wedgedentry-call-bytes we) op-seq nil 0)))
                  (cons (GateEmitAck lease op-seq)
-                       (gs-with-work st (gatestate-queued-bytes st) (at pb 0) (at pb 1) (at pb 2)
-                         (gatestate-slots st) (replace-wedged (gatestate-wedged st) w1 nil) (gatestate-next-wedged-id st))))))))))
+                       (gs-with-work st (gatestate-queued-bytes st) (at pb 0) (at pb 1) (at pb 2) (at pb 3)
+                         (at pb 4) (at pb 5) (at pb 6) (gatestate-slots st) (gatestate-busy-count st)
+                         (replace-wedged (gatestate-wedged st) w1 nil) (gatestate-next-wedged-id st))))))))))
 
   ;; Push (lease . op-seq) onto the slot's 2-entry completed ring.
   (def- push-completed ((ring (list (pair ClientLease i64))) (lease ClientLease) (op-seq i64)) -> (list (pair ClientLease i64))
@@ -895,25 +1394,25 @@
   (def gate-free ((st GateState) (lease ClientLease) (op-seq i64) (release-bytes bool)) -> (pair GateEmit GateState)
     (let* ((wid (clientlease-worker-id lease)) (slot (get (gatestate-slots st) wid)))
       (if (and (not (null slot)) (workerslot-busy slot) (fx= (workerslot-gen slot) (clientlease-assign-gen lease)))
-        (let* ((dp (drop-lease-permits-br (gatestate-plan st) (gatestate-permits st) lease
-                     (gatestate-breakers st) (gatestate-half-open st) nil))
+        (let* ((dp (drop-lease-permits-br st lease))
                (qb1 (if release-bytes
                       (let ((d (fx- (gatestate-queued-bytes st) (workerslot-call-bytes slot)))) (if (fx< d 0) 0 d))
                       (gatestate-queued-bytes st)))
+               (busy1 (if (fx> (gatestate-busy-count st) 0) (fx- (gatestate-busy-count st) 1) 0))
                (s1 (make-workerslot wid (workerslot-gen slot) nil 0 0 0 op-seq
                      (push-completed (workerslot-completed slot) lease op-seq))))
           (cons (GateEmitAck lease op-seq)
-                (gs-with-work st qb1 (at dp 0) (at dp 1) (at dp 2) (put (gatestate-slots st) wid s1)
-                  (gatestate-wedged st) (gatestate-next-wedged-id st))))
+                (gs-with-work st qb1 (at dp 0) (at dp 1) (at dp 2) (at dp 3) (at dp 4) (at dp 5) (at dp 6)
+                  (put (gatestate-slots st) wid s1) busy1 (gatestate-wedged st) (gatestate-next-wedged-id st))))
         (let ((we (find-wedged (gatestate-wedged st) lease)))
           (cond
             ((and (not (null we)) (not (wedgedentry-retiring we)))
-             (let* ((dp (drop-lease-permits-br (gatestate-plan st) (gatestate-permits st) lease
-                          (gatestate-breakers st) (gatestate-half-open st) nil))
+             (let* ((dp (drop-lease-permits-br st lease))
                     (d (fx- (gatestate-queued-bytes st) (wedgedentry-call-bytes we)))
                     (w1 (make-wedgedentry (wedgedentry-id we) (wedgedentry-worker-id we) lease 0 op-seq t op-seq)))
                (cons (GateEmitAckRetire lease op-seq)
-                     (gs-with-work st (if (fx< d 0) 0 d) (at dp 0) (at dp 1) (at dp 2) (gatestate-slots st)
+                     (gs-with-work st (if (fx< d 0) 0 d) (at dp 0) (at dp 1) (at dp 2) (at dp 3)
+                       (at dp 4) (at dp 5) (at dp 6) (gatestate-slots st) (gatestate-busy-count st)
                        (replace-wedged (gatestate-wedged st) w1 nil) (gatestate-next-wedged-id st)))))
             ((and (not (null we)) (wedgedentry-retiring we) (fx= (wedgedentry-retire-op-seq we) op-seq))
              (cons (GateEmitAckRetire lease op-seq) st))
@@ -927,9 +1426,12 @@
       (if (or (null slot) (not (workerslot-busy slot)) (gate-wedged-full-p st)) (cons nil st)
         (let* ((wid (gatestate-next-wedged-id st)) (lease (make-clientlease worker-id (workerslot-gen slot)))
                (we (make-wedgedentry wid worker-id lease (workerslot-call-bytes slot) (workerslot-last-op-seq slot) nil 0))
+               (busy1 (if (fx> (gatestate-busy-count st) 0) (fx- (gatestate-busy-count st) 1) 0))
                (s1 (make-workerslot worker-id (workerslot-gen slot) nil 0 0 0 0 (workerslot-completed slot))))
-          (cons we (gs-with-work st (gatestate-queued-bytes st) (gatestate-permits st) (gatestate-breakers st)
-                     (gatestate-half-open st) (put (gatestate-slots st) worker-id s1)
+          (cons we (gs-with-work st (gatestate-queued-bytes st) (gatestate-pidx st)
+                     (gatestate-global-heap st) (gatestate-scope-heaps st) (gatestate-all-scope-heap st)
+                     (gatestate-breakers st) (gatestate-bheaps st) (gatestate-half-open st)
+                     (put (gatestate-slots st) worker-id s1) busy1
                      (cons we (gatestate-wedged st)) (client-safe-add wid 1)))))))
 
   ;; Remove a wedged entry by id once __acr_rt_pid_alive confirms exit, releasing any remaining permits and bytes.
@@ -942,10 +1444,10 @@
   (def gate-reap-dead-wedged ((st GateState) (wedged-id i64)) -> GateState
     (let* ((res (drop-wedged-id (gatestate-wedged st) wedged-id nil)) (we (car res)))
       (if (null we) st
-        (let* ((dp (drop-lease-permits-br (gatestate-plan st) (gatestate-permits st) (wedgedentry-lease we)
-                     (gatestate-breakers st) (gatestate-half-open st) nil))
+        (let* ((dp (drop-lease-permits-br st (wedgedentry-lease we)))
                (d (fx- (gatestate-queued-bytes st) (wedgedentry-call-bytes we))))
-          (gs-with-work st (if (fx< d 0) 0 d) (at dp 0) (at dp 1) (at dp 2) (gatestate-slots st)
+          (gs-with-work st (if (fx< d 0) 0 d) (at dp 0) (at dp 1) (at dp 2) (at dp 3)
+            (at dp 4) (at dp 5) (at dp 6) (gatestate-slots st) (gatestate-busy-count st)
             (cdr res) (gatestate-next-wedged-id st))))))
 
   ;; Tick only half-open origin breakers without rebuilding the map when no probe expires.
@@ -958,19 +1460,25 @@
              (tick-breakers (cdr ks) (if (fx= (len ps1) (len ps)) bm (put bm k (BrHalfOpen g ps1))) now-ms)))
           (_ (tick-breakers (cdr ks) bm now-ms))))))
 
-  ;; Periodic maintenance: ticks half-open breakers, prunes idle physical keys and expired tombstones.
+  ;; Periodic maintenance: ticks half-open breakers, prunes idle physical keys via min-heaps and expired tombstones.
   ;; Never releases live reservations or live wedged workers' permits.
   (def gate-tick ((st GateState) (now-ms i64)) -> GateState
     (let* ((idle (clientcfg-idle-ms (clientplan-cfg (gatestate-plan st))))
-           (ps (gatestate-permits st))
-           (gk0 (gatestate-global-keys st))
-           (gk (if (fx= (len gk0) 0) gk0 (prune-key-map (map-keys gk0) gk0 ps now-ms idle)))
-           (sk0 (gatestate-scope-keys st))
-           (sk (if (fx= (len sk0) 0) sk0 (prune-scope-keys (map-keys sk0) sk0 ps now-ms idle)))
+           (pi0 (gatestate-pidx st)) (pc (permitindex-phys-cnt pi0))
+           (pg (prune-global-heap (gatestate-global-heap st) (gatestate-global-keys st) pc now-ms idle))
+           (gk (cdr pg))
+           (gh1 (smh-compact-map (car pg) gk pc))
+           (ps (prune-all-scope-heap (gatestate-all-scope-heap st) (gatestate-scope-keys st)
+                 (gatestate-scope-heaps st) pc (permitindex-key-scopes pi0) now-ms idle
+                 (gatestate-scope-entries st)))
+           (ash1 (scmh-compact (at ps 0) (at ps 1) pc (at ps 4)))
+           (pi1 (make-permitindex (permitindex-by-key pi0) (permitindex-by-lease pi0)
+                  pc (permitindex-orig-cnt pi0) (at ps 3)))
            (ho (gatestate-half-open st))
            (brs (if (fx= (len ho) 0) (gatestate-breakers st) (tick-breakers (map-keys ho) (gatestate-breakers st) now-ms)))
            (ts0 (gatestate-tombstones st))
            (ts (if (null ts0) ts0 (prune-tombstones ts0 now-ms nil))))
       (make-gatestate (gatestate-plan st) (gatestate-queued-bytes st) (gatestate-resvs st)
-        ts ps gk sk brs (gatestate-breaker-seen st) (gatestate-breaker-seq st) ho
-        (gatestate-slots st) (gatestate-wedged st) (gatestate-next-wedged-id st)))))
+        ts pi1 gk gh1 (at ps 1) (at ps 2) ash1 (at ps 4)
+        brs (gatestate-breaker-seen st) (gatestate-breaker-seq st) (gatestate-bheaps st) ho
+        (gatestate-slots st) (gatestate-busy-count st) (gatestate-wedged st) (gatestate-next-wedged-id st)))))
