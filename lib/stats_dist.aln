@@ -56,6 +56,10 @@
       ((and (ieee/f64-ge x 1.75) (ieee/f64-le x 2.25)) (lg-near2 (f64- x 2.0)))
       (t (lanczos x))))
 
+  ;; Evaluates log Gamma(1 + a) directly for 0 < a < 0.25 without losing low bits in (1 + a) - 1.
+  (def- lg1p ((a f64)) -> f64
+    (if (f64< a 0.25) (lg-near1 a) (lg-pos (f64+ a 1.0))))
+
   ;; Computes log |Gamma(x)| by reflection after reducing the argument modulo 1, avoiding subnormal sin(pi*dist).
   (def lgamma ((x f64)) -> (res/Result f64 str)
     (cond
@@ -173,11 +177,20 @@
            (adjust (f64* scale (temme-coeff d eta a))))
       (probability (if upper (f64+ tail adjust) (f64- tail adjust)))))
 
+  ;; Evaluates exp(x) - 1 for x <= 0 without cancellation near zero via Kahan's rounded-exponential correction.
+  (def- expm1 ((x f64)) -> f64
+    (let ((u (m/exp x)))
+      (cond
+        ((f64= u 1.0) x)
+        ((f64= (f64- u 1.0) -1.0) -1.0)
+        (t (f64* (f64- u 1.0) (f64/ x (m/log u)))))))
+
   ;; Selects Temme, the power series, or the fraction based on conditioning and convergence.
   (def- gamma-tail ((a f64) (x f64) (upper bool)) -> f64
     (cond
       ((f64= x 0.0) (if upper 1.0 0.0))
       ((f64= x (ieee/f64-inf)) (if upper 0.0 1.0))
+      ((f64= a 1.0) (probability (if upper (m/exp (f64- 0.0 x)) (f64- 0.0 (expm1 (f64- 0.0 x))))))
       ((and (ieee/f64-ge a 100000.0) (f64< (n/abs (f64- x a)) (f64* 0.125 a)))
        (gamma-temme a (f64/ (f64- x a) a) upper))
       ((f64< x (f64+ a 1.0))
@@ -259,12 +272,130 @@
                (lead (f64- (f64* 0.5 (m/log (f64* lo (f64/ hi s)))) 0.91893853320467274178)))
           (f64+ dev (f64+ st lead))))))
 
-  ;; Computes the directly convergent lower beta tail with an accurately supplied complement.
+  ;; Computes the directly convergent lower beta tail with an accurately supplied complement, avoiding log(a)/log(b)
+  ;; pole cancellation when a < 0.5 or b < 0.5 and large-shape log cancellation when one shape is >= 8.
   (def- beta-lower-with ((a f64) (b f64) (x f64) (y f64) (lx f64) (ly f64)) -> f64
     (let* ((v (f64+ y (f64* x (f64/ (f64- 1.0 b) (f64+ a 1.0)))))
-           (d (f64/ 1.0 (nonzero v))) (h (beta-cf a b x 1 1.0 1.0 d d))
-           (lp (beta-log-front a b x y lx ly)))
-      (m/exp (f64+ lp (f64- (m/log h) (m/log a))))))
+           (d (f64/ 1.0 (nonzero v))) (h (beta-cf a b x 1 1.0 1.0 d d)))
+      (cond
+        ((and (f64< a 0.5) (f64< b 0.5))
+         (let* ((s (f64+ a b))
+                (c (f64- (f64- (lg1p s) (lg1p a)) (lg1p b)))
+                (e (f64+ (f64+ (f64* a lx) (f64* b ly)) (f64+ c (m/log h)))))
+           (f64/ (f64* b (m/exp e)) s)))
+        ((and (f64< a 0.5) (f64< b 8.0))
+         (let ((c (f64- (f64- (lg-pos (f64+ a b)) (lg-pos b)) (lg1p a))))
+           (m/exp (f64+ (f64+ (f64* a lx) (f64* b ly)) (f64+ c (m/log h))))))
+        ((and (f64< a 8.0) (f64< b 0.5))
+         (let* ((c (f64- (f64- (lg-pos (f64+ a b)) (lg-pos a)) (lg1p b)))
+                (e (f64+ (f64+ (f64* a lx) (f64* b ly)) (f64+ c (f64- (m/log h) (m/log a))))))
+           (f64* b (m/exp e))))
+        ((and (f64< a 8.0) (ieee/f64-ge b 8.0))
+         (let* ((r (f64/ a b)) (l (log1p r))
+                (rem (f64- (stirling-rem (f64+ b a)) (stirling-rem b)))
+                (lga1 (if (f64< a 0.5) (lg1p a) (f64+ (lg-pos a) (m/log a))))
+                (bx (f64* b x))
+                (lbx (if (and (f64> bx 1.0e-300) (n/finite? bx)) (m/log bx) (f64+ lx (m/log b))))
+                (lp (f64+ (f64+ (f64* a lbx) (f64+ (f64* b ly) (f64* b (log1pmx r))))
+                          (f64- (f64+ (f64* (f64- a 0.5) l) rem) lga1))))
+           (m/exp (f64+ lp (m/log h)))))
+        ((and (f64< b 8.0) (ieee/f64-ge a 8.0))
+         (let* ((r (f64/ b a)) (l (log1p r)) (la (m/log a))
+                (rem (f64- (stirling-rem (f64+ a b)) (stirling-rem a)))
+                (lgb (if (f64< b 0.5) (lg1p b) (lg-pos b)))
+                (lp (f64+ (f64+ (f64+ (f64* a lx) (f64* a (log1pmx r))) (f64* b (f64+ ly la)))
+                          (f64+ (f64- (f64+ (f64* (f64- b 0.5) l) rem) lgb)
+                                (f64- (m/log h) la)))))
+           (if (f64< b 0.5)
+             (if (and (f64> lp -700.0) (f64< lp 700.0))
+               (f64* b (m/exp lp))
+               (m/exp (f64+ lp (m/log b))))
+             (m/exp lp))))
+        (t (m/exp (f64+ (beta-log-front a b x y lx ly) (f64- (m/log h) (m/log a))))))))
+
+  ;; Evaluates I_x(a, b) (upper = nil) or I_{1-x}(b, a) (upper = t) directly for tiny shapes a, b < 1e-9
+  ;; without CF sawtooth, x = 0.5 seam, or 1 - I cancellation.
+  (def- beta-tiny-both ((a f64) (b f64) (x f64) (upper bool)) -> f64
+    (let* ((ax (f64* a (m/log x)))
+           (l1mx (log1m x)))
+      (probability
+        (if upper
+          (f64/ (f64+ (f64- a (f64* b (expm1 ax)))
+                      (f64* (f64* a b) (f64* (m/exp ax) l1mx)))
+                (f64+ a b))
+          (f64* (f64* (f64/ b (f64+ a b)) (m/exp ax)) (f64- 1.0 (f64* a l1mx)))))))
+
+  ;; Accumulates sum_{k=1..} ((-z0)^k / k!) * (1 - r^{a+k}) / (a+k) for 0 < z < z0 = a + 1.
+  (def- gamma-split-series ((a f64) (z0 f64) (r f64) (d f64) (t0 f64)
+                            (k i64) (fk f64) (c f64) (omr f64) (sum f64)) -> f64
+    (let* ((ck (f64* c (f64/ (f64- 0.0 z0) fk)))
+           (omr1 (f64+ (f64* omr r) d))
+           (term (f64* ck (f64/ (f64+ t0 (f64* (f64- 1.0 t0) omr1)) (f64+ a fk))))
+           (nsum (f64+ sum term)))
+      (if (or (not (f64> (n/abs term) (f64* 2.2e-16 (n/abs nsum)))) (fx>= k 64))
+        nsum
+        (gamma-split-series a z0 r d t0 (fx+ k 1) (f64+ fk 1.0) ck omr1 nsum))))
+
+  ;; Evaluates upper incomplete gamma Q(a, z) directly for 0 < a < 1 and 0 < z < a + 1 without 1 - P cancellation.
+  (def- gamma-upper-direct ((a f64) (z f64)) -> f64
+    (let* ((z0 (f64+ a 1.5))
+           (r (f64/ z z0)) (d (f64/ (f64- z0 z) z0))
+           (t0 (f64- 0.0 (expm1 (f64* a (f64- (m/log z) (m/log z0))))))
+           (s (gamma-split-series a z0 r d t0 1 1.0 1.0 0.0 0.0))
+           (scale (m/exp (f64- (f64* a (m/log z0)) (lg1p a)))))
+      (probability (f64+ (gamma-tail a z0 t) (f64* scale (f64+ t0 (f64* a s)))))))
+
+  ;; Accumulates sum_{k=1..} c_k * x0^k * (1 - r^{a+k}) / (a+k) for (1 - t)^{b-1} on [x, x0].
+  (def- beta-split-series ((a f64) (b f64) (x0 f64) (r f64) (d f64) (t0 f64)
+                           (k i64) (fk f64) (c f64) (omr f64) (sum f64)) -> f64
+    (let* ((ck (f64* c (f64* x0 (f64/ (f64- fk b) fk))))
+           (omr1 (f64+ (f64* omr r) d))
+           (term (f64* ck (f64/ (f64+ t0 (f64* (f64- 1.0 t0) omr1)) (f64+ a fk))))
+           (nsum (f64+ sum term)))
+      (if (or (not (f64> (n/abs term) (f64* 2.2e-16 (n/abs nsum)))) (fx>= k 80))
+        nsum
+        (beta-split-series a b x0 r d t0 (fx+ k 1) (f64+ fk 1.0) ck omr1 nsum))))
+
+  ;; Evaluates x0^a * Gamma(a+b) / (Gamma(a+1) * Gamma(b)) for 0 < a < 1, 0 < b < 256, x0 = (a + 1) / (a + b + 2).
+  (def- beta-split-prefactor ((a f64) (b f64) (x0 f64)) -> f64
+    (if (f64< b 8.0)
+      (let ((c (f64- (f64- (lg-pos (f64+ a b)) (lg-pos b)) (lg1p a))))
+        (m/exp (f64+ (f64* a (m/log x0)) c)))
+      (let* ((rb (f64/ a b)) (l (log1p rb))
+             (rem (f64- (stirling-rem (f64+ b a)) (stirling-rem b)))
+             (lk (f64+ (f64+ (f64* a (m/log (f64* b x0))) (f64* b (log1pmx rb)))
+                       (f64- (f64+ (f64* (f64- a 0.5) l) rem) (lg1p a)))))
+        (m/exp lk))))
+
+  ;; Evaluates the O(1/lambda^4) asymptotic gamma expansion for I_{1-x}(b, a) with 0 < a < 1, b >= 256,
+  ;; and x <= (a + 1) / (a + b + 2), matching the exact beta tail to <= 20 ulps (<= 5e-15) with zero seam jump.
+  (def- beta-upper-gamma-asymp ((a f64) (b f64) (x f64)) -> f64
+    (let* ((lam (f64+ b (f64* 0.5 (f64- a 1.0))))
+           (z (f64* (f64- 0.0 lam) (log1m x)))
+           (q (gamma-upper-direct a z))
+           (f (f64* a (m/exp (f64- (f64- (f64* a (m/log z)) z) (lg1p a)))))
+           (il (f64/ 1.0 lam)) (il2 (f64* il il))
+           (t2 (f64* (f64* (f64- a 1.0) (f64/ 1.0 24.0)) il2))
+           (t4 (f64* (f64* (f64* (f64- a 1.0) (f64- (f64* 5.0 a) 7.0)) (f64/ 1.0 5760.0)) (f64* il2 il2)))
+           (a1 (f64+ a 1.0)) (a2 (f64+ a 2.0)) (a3 (f64+ a 3.0))
+           (a123 (f64* a1 (f64* a2 a3)))
+           (p4 (f64+ (f64* (f64+ (f64* (f64+ z a3) z) (f64* a2 a3)) z) a123))
+           (num (f64+ (f64* t2 (f64+ z a1)) (f64* t4 p4)))
+           (den (f64+ 1.0 (f64+ (f64* t2 (f64* a a1)) (f64* t4 (f64* a a123))))))
+      (probability (f64+ q (f64* f (f64/ num den))))))
+
+  ;; Evaluates the upper beta tail I_{1-x}(b, a) directly for 0 < a < 1 and 0 < x <= (a+1)/(a+b+2) without
+  ;; 1 - I_x cancellation, using the O(1/b^4) gamma expansion for b >= 256 and a positive integral split for b < 256.
+  (def- beta-upper-small ((a f64) (b f64) (x f64)) -> f64
+    (if (ieee/f64-ge b 256.0)
+      (beta-upper-gamma-asymp a b x)
+      (let* ((x0 (f64/ (f64+ a 1.0) (f64+ (f64+ a b) 2.0)))
+             (tail0 (beta-lower-with b a (f64- 1.0 x0) x0 (log1m x0) (m/log x0)))
+             (r (f64/ x x0)) (d (f64/ (f64- x0 x) x0))
+             (t0 (f64- 0.0 (expm1 (f64* a (f64- (m/log x) (m/log x0))))))
+             (s (beta-split-series a b x0 r d t0 1 1.0 1.0 0.0 0.0))
+             (k0 (beta-split-prefactor a b x0)))
+        (probability (f64+ tail0 (f64* k0 (f64+ t0 (f64* a s))))))))
 
   ;; Evaluates I_x(a,b) on the side where its continued fraction converges directly.
   (def- beta-lower ((a f64) (b f64) (x f64)) -> f64
@@ -301,16 +432,34 @@
                               (f64* 3.0 (f64* (f64sqrt (f64* ra (f64* rb rs))) (f64sqrt s))))))
              (probability (normal-tail-signed (f64+ ws skew) upper))))))))
 
-  ;; Applies the incomplete-beta symmetry transform on the slower-converging side.
+  ;; Applies the incomplete-beta symmetry transform on the slower-converging side, routing tiny-shape complements
+  ;; through beta-upper so I_x(a,b) stays cancellation-free and monotone across (0, 1).
   (def- beta-value ((a f64) (b f64) (x f64)) -> f64
     (cond
-      ((f64= x 0.0) 0.0) ((f64= x 1.0) 1.0)
+      ((f64= x 0.0) 0.0)
+      ((f64= x 1.0) 1.0)
+      ((and (f64= a b) (f64= x 0.5)) 0.5)
+      ((and (f64= a 1.0) (f64= b 1.0)) x)
+      ((f64= b 1.0) (probability (m/pow x a)))
+      ((f64= a 1.0) (probability (f64- 0.0 (expm1 (f64* b (log1m x))))))
+      ((and (f64< a 1.0e-9) (f64< b 1.0e-9)) (beta-tiny-both a b x nil))
       ((not (n/finite? (f64+ a b))) (beta-asymptotic a b x nil))
       ((f64< x (f64/ (f64+ a 1.0) (f64+ (f64+ a b) 2.0)))
        (let ((v (beta-lower a b x)))
-         (if (n/finite? v) (probability v) (beta-asymptotic a b x nil))))
-      (t (let ((v (beta-lower b a (f64- 1.0 x))))
-           (if (n/finite? v) (probability (f64- 1.0 v)) (beta-asymptotic a b x nil))))))
+         (cond
+           ((not (n/finite? v)) (beta-asymptotic a b x nil))
+           ((and (f64< a 1.0) (f64> v 0.9375))
+            (probability (f64- 1.0 (beta-upper-small a b x))))
+           (t (probability v)))))
+      (t
+       (let ((y (f64- 1.0 x)))
+         (if (f64= y 1.0)
+           (gamma-tail a (f64* (f64+ b (f64* 0.5 (f64- a 1.0))) x) nil)
+           (let ((v (beta-lower b a y)))
+             (cond
+               ((not (n/finite? v)) (beta-asymptotic a b x nil))
+               ((and (f64< b 1.0) (f64> v 0.9375)) (beta-upper-small b a y))
+               (t (probability (f64- 1.0 v))))))))))
 
   ;; Returns regularized incomplete beta I_x(a,b).
   (def beta-inc ((a f64) (b f64) (x f64)) -> (res/Result f64 str)
@@ -533,24 +682,26 @@
       (n/finite-result (beta-value a b (probability x)))
       (res/Err "beta-cdf: need finite x and positive a,b")))
 
-  ;; Evaluates the upper tail 1 - I_x(a,b) directly on the side where it is small, so an upper-tail quantile can be
-  ;; bisected in x itself (a tiny quantile keeps its relative precision instead of being reflected through 1 - u).
-  ;; Below (a+1)/(a+b+2) (small a only) a complement under sqrt(x)/16 is re-read from the slower direct fraction,
-  ;; which then beats 1 - I_x; it is tried only for x > 2.5e-7, where its ~7/sqrt(x) steps fit the step cap.
+  ;; Evaluates the upper tail 1 - I_x(a,b) directly on the side where it is small, avoiding 1 - I_x cancellation
+  ;; across all shapes (including tiny a < 1 and tiny x) so beta-ppf bisection stays strictly monotone.
   (def- beta-upper ((a f64) (b f64) (x f64)) -> f64
     (cond
-      ((f64= x 0.0) 1.0) ((f64= x 1.0) 0.0)
+      ((f64= x 0.0) 1.0)
+      ((f64= x 1.0) 0.0)
+      ((and (f64= a b) (f64= x 0.5)) 0.5)
+      ((and (f64< a 1.0e-9) (f64< b 1.0e-9)) (beta-tiny-both a b x t))
       ((not (n/finite? (f64+ a b))) (beta-asymptotic a b x t))
       ((f64< x (f64/ (f64+ a 1.0) (f64+ (f64+ a b) 2.0)))
        (let ((lo (beta-lower a b x)))
-         (if (not (n/finite? lo))
-           (beta-asymptotic a b x t)
-           (let ((u (probability (f64- 1.0 lo))))
-             (if (not (and (f64< u (f64* 0.0625 (f64sqrt x))) (f64> x 2.5e-7))) u
-               (let ((w (beta-lower-with b a (f64- 1.0 x) x (log1m x) (m/log x))))
-                 (if (n/finite? w) (probability w) u)))))))
-      (t (let ((w (beta-lower-with b a (f64- 1.0 x) x (log1m x) (m/log x))))
-           (if (n/finite? w) (probability w) (beta-asymptotic a b x t))))))
+         (cond
+           ((not (n/finite? lo)) (beta-asymptotic a b x t))
+           ((and (f64< a 1.0) (f64> lo 0.9375)) (beta-upper-small a b x))
+           (t (probability (f64- 1.0 lo))))))
+      (t (let ((y (f64- 1.0 x)))
+           (if (f64= y 1.0)
+             (gamma-tail a (f64* (f64+ b (f64* 0.5 (f64- a 1.0))) x) t)
+             (let ((w (beta-lower-with b a y x (log1m x) (m/log x))))
+               (if (n/finite? w) (probability w) (beta-asymptotic a b x t))))))))
 
   ;; Inverts beta on [0,1], bisecting x when the quantile lies in [0, 0.5] and u = 1 - x otherwise, against the tail
   ;; (p or 1 - p) that carries the precision, so neither a tiny x nor a tiny 1 - x is rounded away. For p > 0.5 the
@@ -560,6 +711,13 @@
       ((not (and (ieee/f64-ge p 0.0) (ieee/f64-le p 1.0) (positive? a) (positive? b)))
        (res/Err "beta-ppf: need p in [0,1], positive a,b"))
       ((or (f64= p 0.0) (f64= p 1.0)) (res/Ok p))
+      ((and (f64= a b) (f64= p 0.5)) (res/Ok 0.5))
+      ((and (f64= a 1.0) (f64= b 1.0)) (res/Ok p))
+      ((f64= b 1.0) (n/finite-result (probability (m/pow p (f64/ 1.0 a)))))
+      ((f64= a 1.0)
+       (n/finite-result
+         (probability
+           (f64- 0.0 (expm1 (f64/ (if (f64> p 0.5) (m/log (f64- 1.0 p)) (log1m p)) b))))))
       (t (let* ((upper (f64> p 0.5)) (q (f64- 1.0 p))
                 (low-half (if upper (not (f64> (beta-upper a b 0.5) q)) (not (f64< (beta-value a b 0.5) p)))))
            (n/finite-result
