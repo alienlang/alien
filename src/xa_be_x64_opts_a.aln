@@ -1954,15 +1954,14 @@
 ;; liveness rewrites, emitting every remaining `movsd` register copy as a rename-eliminated full `movdqa`, followed by
 ;; low-mispredict `f64=` branch ordering and partial-XMM dependency breaking (`pxor` before `cvtsi2sd`/`sqrtsd`).
 (def xa-be-x64-xs-peep (ir fr has-fp-get-p safe-slot-min)
-  (if (null ir)
-    ir
-    (let ((s1 (if (or (xa-be-x64-fr-has-simd fr) (not (xa-be-x64-xs-scalar-ir-p ir nil)))
-                ir
-                (let ((f (if (or has-fp-get-p (xa-be-x64-fr-frameless-p fr))
-                           ir
-                           (xa-be-x64-xs-fwd ir safe-slot-min nil nil nil))))
-                  (xa-be-x64-xs-bwd (reverse f) 65535 nil nil)))))
-      (xa-be-x64-xs-dep-break (xa-be-x64-fcmp-br-opt s1 nil) nil nil))))
+  (if (null ir) ir
+    (let* ((s1 (if (or (xa-be-x64-fr-has-simd fr) (not (xa-be-x64-xs-scalar-ir-p ir nil))) ir
+                 (let ((f (if (or has-fp-get-p (xa-be-x64-fr-frameless-p fr)) ir
+                            (xa-be-x64-xs-fwd ir safe-slot-min nil nil nil))))
+                   (xa-be-x64-xs-bwd (reverse f) 65535 nil nil))))
+           (pm (xa-be-x64-xs-post-mask s1 0))
+           (s2 (if (fx= (fxand pm 1) 0) s1 (xa-be-x64-fcmp-br-opt s1 nil))))
+      (if (fx= (fxand pm 2) 0) s2 (xa-be-x64-xs-dep-break s2 nil nil)))))
 
 ;;; ============================================================================
 ;;; 8f. General-purpose Hybrid Scalar + 256-bit AVX2 counted-loop codegen (0..260)
