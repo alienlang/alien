@@ -13,6 +13,7 @@
 (import ml.gpu_verify :as gv)
 (import ml.simt_sim :as sim)
 (import ml.ptx_emit :as ptx)
+(import ml.ptx_parse :as pp)
 (import ml.ptx_interp :as pi)
 (import ml.air_ptx :as ap)
 
@@ -836,6 +837,219 @@
         (list (cdr r1) (cdr r2) (cdr r3) (cdr r4) (cdr r5))))))
 
 ;; ---------------------------------------------------------------------------
+;; Section 6a (W4): Soundness & Codegen Optimization Regressions
+;; ---------------------------------------------------------------------------
+
+;; Verify transitive :alias cp.async WAR rejection and ptx_parse empty/whitespace label rejection.
+(def- test-w4-soundness-regressions () -> (list any) !io
+  (let* ((k-war-bad (assert-ok "w4-war-bad parse"
+                      (fe/parse-kernel
+                        '(def-kernel w4_cp_async_transitive_war
+                           ((ro (slice f32 global))
+                            (mut1 (slice f32 global mut))
+                            (mut2 (slice f32 global mut)))
+                           (:block (32 1 1)
+                            :smem ((s f32 32))
+                            :alias ((ro mut1) (ro mut2)))
+                           (let ((i i32 (tid-x)))
+                             (cp-async s i mut1 (cast i64 i))
+                             (put! mut2 (cast i64 i) 1.0)
+                             (cp-async-commit)
+                             (cp-async-wait 0))))))
+         (k-war-ok (parse-and-verify "w4-war-ok"
+                     '(def-kernel w4_cp_async_transitive_ok
+                        ((ro (slice f32 global))
+                         (mut1 (slice f32 global mut))
+                         (mut2 (slice f32 global mut)))
+                        (:block (32 1 1)
+                         :smem ((s f32 32))
+                         :alias ((ro mut1) (ro mut2)))
+                        (let ((i i32 (tid-x)))
+                          (cp-async s i mut1 (cast i64 i))
+                          (cp-async-commit)
+                          (cp-async-wait 0)
+                          (sync-threads)
+                          (put! mut2 (cast i64 i) (shared-at s i))))))
+         (sp-war (emit-both "w4_war_ok" k-war-ok))
+         (bad-empty-lbl (pp/ptx-parse ".version 7.0\n.target sm_80\n.address_size 64\n.visible .entry e()\n.maxntid 32, 1, 1\n{\n:\n    ret;\n}"))
+         (bad-ws-lbl (pp/ptx-parse ".version 7.0\n.target sm_80\n.address_size 64\n.visible .entry e()\n.maxntid 32, 1, 1\n{\nbad lbl:\n    ret;\n}")))
+    (assert-err-substr "transitive alias cp.async WAR rejected"
+                       (gv/verify-kernel k-war-bad)
+                       "races with a pending cp-async")
+    (assert-err-substr "empty PTX label rejected" bad-empty-lbl "invalid PTX label")
+    (assert-err-substr "whitespace PTX label rejected" bad-ws-lbl "invalid PTX label")
+    (print "  [PASS] Section 6a (W4-S1): transitive :alias cp.async WAR race and malformed PTX labels rejected")
+    (list sp-war)))
+
+;; Build a zero-initialized auto-id SimBuf of length n and element type ty.
+(def- buf-zeros-loop ((n i64) (z any) (pv any)) -> any
+  (if (fx<= n 0) pv (buf-zeros-loop (fx- n 1) z (pvec-push pv z))))
+
+;; Construct an auto-id SimBuf of length n filled with zero value z.
+(def- buf-zeros ((ty sym) (n i64) (z any)) -> sim/SimBuf
+  (sim/make-simbuf -1 ty (buf-zeros-loop n z (pvec-empty))))
+
+;; Verify short-circuiting impure and/or, NaN !=/bool-cast, checked smem OOB, and 3D warp-id parity.
+(def- test-w4-edge-parity () -> (list any) !io
+  (let* ((k-sc (parse-and-verify "w4-sc"
+                 '(def-kernel w4_short_circuit
+                    ((x (slice f32 global)) (out (slice i32 global mut)))
+                    (:block (32 1 1))
+                    (let* ((tx i32 (tid-x))
+                           (gi i64 (cast i64 tx))
+                           (b1 bool (and (< tx 0) (= (at x -1) 0.0)))
+                           (b2 bool (or (>= tx 0) (= (at x -1) 0.0)))
+                           (fnan bool (!= (at x gi) (at x gi)))
+                           (ftruth bool (!= (at x gi) 0.0)))
+                      (put! out gi (+ (+ (if b1 1 0) (if b2 2 0))
+                                      (+ (if fnan 4 0) (if ftruth 8 0))))))))
+         (sp-sc (emit-both "w4_sc" k-sc))
+         (k-soob (parse-and-verify "w4-soob"
+                   '(def-kernel w4_smem_oob
+                      ((idxs (slice i32 global)) (out (slice i32 global mut)))
+                      (:block (32 1 1) :smem ((s i32 8)))
+                      (let* ((tx i32 (tid-x))
+                             (idx i32 (at idxs (cast i64 tx))))
+                        (if (< tx 8) (shared-put! s tx (+ tx 10)))
+                        (sync-threads)
+                        (put! out (cast i64 tx) (shared-at s idx))))))
+         (sp-soob (emit-both "w4_soob" k-soob))
+         (k-wid3 (parse-and-verify "w4-wid3"
+                   '(def-kernel w4_warp_id_3d
+                      ((out (slice i32 global mut)))
+                      (:block (4 4 4))
+                      (let ((lin i32 (+ (+ (* (+ (* (tid-z) (bdim-y)) (tid-y)) (bdim-x)) (tid-x)) 0)))
+                        (put! out (cast i64 lin) (warp-id))))))
+         (sp-wid3 (emit-both "w4_wid3" k-wid3))
+         (mk-sc (lambda ()
+                  (let* ((nan-v (bc/bits-to-f32 2143289344))
+                         (neg0 (bc/bits-to-f32 2147483648))
+                         (xs (list nan-v neg0 0.0 1.0 -2.5 3.0 0.0 nan-v
+                                   1.0 1.0 1.0 1.0 1.0 1.0 1.0 1.0
+                                   1.0 1.0 1.0 1.0 1.0 1.0 1.0 1.0
+                                   1.0 1.0 1.0 1.0 1.0 1.0 1.0 1.0)))
+                    (list (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list xs))
+                          (sim/sim-arg-slice 'i32 (buf-zeros 'i32 32 0))))))
+         (mk-soob (lambda ()
+                    (list (sim/sim-arg-slice 'i32 (buf-i32-from-list
+                            (list -2147483648 -1 0 7 8 2147483647 1 2
+                                  0 1 2 3 4 5 6 7
+                                  0 1 2 3 4 5 6 7
+                                  0 1 2 3 4 5 6 7)))
+                          (sim/sim-arg-slice 'i32 (buf-zeros 'i32 32 0)))))
+         (mk-wid3 (lambda () (list (sim/sim-arg-slice 'i32 (buf-zeros 'i32 64 0))))))
+    (assert-true "setp.neu.f32 emitted" (strx/contains (nth 1 sp-sc) "setp.neu.f32 "))
+    (assert-true "setp.ge.u32 smem check emitted" (strx/contains (nth 1 sp-soob) "setp.ge.u32 "))
+    (check-sim-ptx-parity "w4-short-circuit" k-sc sp-sc (list 1 1 1) mk-sc 0 (list "out"))
+    (check-sim-ptx-parity "w4-smem-oob" k-soob sp-soob (list 1 1 1) mk-soob 1 (list "out"))
+    (check-sim-ptx-parity "w4-warp-id-3d" k-wid3 sp-wid3 (list 1 1 1) mk-wid3 0 (list "out"))
+    (let* ((sub-r (assert-ok "w4-wid3 sub-launch"
+                    (pi/ptx-launch (nth 1 sp-wid3) (list 1 1 1) (list 4 4 2) (funcall mk-wid3) 200000)))
+           (sub-b (get (cadr sub-r) "out")))
+      (assert-eq "sub-launch warp-id lane 0 == 0" 0 (pvec-ref (sim/simbuf-data sub-b) 0))
+      (assert-eq "sub-launch warp-id lane 31 == 0" 0 (pvec-ref (sim/simbuf-data sub-b) 31)))
+    (list sp-sc sp-soob sp-wid3)))
+
+;; Verify integer mad.lo, direct bitwise/shifts, pow2 mul/div/rem, s-let aliasing, and branchless and/or.
+(def- test-w4-codegen-opt-parity () -> (list any) !io
+  (let* ((k-arith (parse-and-verify "w4-arith"
+                    '(def-kernel w4_arith_opt
+                       ((a (slice i32 global))
+                        (u (slice u32 global))
+                        (out-i (slice i32 global mut))
+                        (out-u (slice u32 global mut)))
+                       (:block (32 1 1) :smem ((s i32 8)))
+                       (let* ((tx i32 (tid-x))
+                              (gi i64 (cast i64 tx))
+                              (av i32 (at a gi))
+                              (uv u32 (at u gi))
+                              (m1 i32 (+ (* av 3) tx))
+                              (m2 i32 (+ tx (* av 5)))
+                              (orig i32 (+ m1 m2))
+                              (alias i32 orig)
+                              (p1 i32 (* 4 (+ av 0)))
+                              (p2 i32 (* (- av 0) 8))
+                              (b1 u32 (bit-xor (bit-or (bit-and uv 255) (shl uv 3)) (bit-not (shr uv 2))))
+                              (b2 u32 (+ (shl uv 32) (shr uv 0)))
+                              (d1 u32 (+ (+ (/ uv 1) (% uv 1)) (+ (/ uv 8) (% uv 16))))
+                              (d2 i32 (+ (+ (/ av 1) (% av 1)) (+ (/ av 3) (% av 3))))
+                              (ok-pure bool (and (>= tx 0) (< tx 8)))
+                              (pick i32 (if (or ok-pure (= tx 15)) p1 p2)))
+                         (set! alias 999999)
+                         (if ok-pure
+                           (shared-put! s tx (+ orig pick)))
+                         (sync-threads)
+                         (put! out-i gi (+ (+ orig d2) (if ok-pure (shared-at s tx) 0)))
+                         (put! out-u gi (+ (+ b1 b2) d1))))))
+         (k-arith-u (ir/gir-with-checked k-arith nil))
+         (sp-a (emit-both "w4_arith_chk" k-arith))
+         (sp-au (emit-both "w4_arith_unchk" k-arith-u))
+         (p80 (nth 1 sp-a))
+         (p80u (nth 1 sp-au))
+         (mk-a (lambda ()
+                 (list (sim/sim-arg-slice 'i32 (buf-i32-from-list
+                         (list -100 -7 -1 0 1 7 100 2147483647
+                               -2147483648 13 -13 42 -42 99 -99 5
+                               10 20 30 40 50 60 70 80
+                               -10 -20 -30 -40 -50 -60 -70 -80)))
+                       (sim/sim-arg-slice 'u32 (buf-u32-from-list
+                         (list 0 1 7 8 15 16 31 32
+                               255 256 1023 1024 65535 65536 2147483647 2147483648
+                               4294967295 4294967280 12345 54321 111 222 333 444
+                               555 666 777 888 999 1000 2000 3000)))
+                       (sim/sim-arg-slice 'i32 (buf-zeros 'i32 32 0))
+                       (sim/sim-arg-slice 'u32 (buf-zeros 'u32 32 0)))))
+         (edge-specs (test-w4-edge-parity)))
+    (assert-true "mad.lo.s32 emitted" (strx/contains p80 "mad.lo.s32 "))
+    (assert-true "0 bra.uni in emitted PTX" (not (strx/contains p80 "bra.uni")))
+    (assert-true "unchecked elides dead _len loads" (not (strx/contains p80u "[p_a_len]")))
+    (check-sim-ptx-parity "w4-arith-chk" k-arith sp-a (list 1 1 1) mk-a 0 (list "out-i" "out-u"))
+    (check-sim-ptx-parity "w4-arith-unchk" k-arith-u sp-au (list 1 1 1) mk-a 0 (list "out-i" "out-u"))
+    (print "  [PASS] Section 6b (W4-OPT): mad.lo, bitwise/shifts, pow2 div/rem, branchless and/or, s-let aliasing, smem OOB, warp-id 3D parity")
+    (cons sp-a (cons sp-au edge-specs))))
+
+;; Verify every (arch . ptx) entry has 0 bra.uni.
+(def- check-zero-bra-uni-loop ((pairs (list (pair str str)))) -> bool
+  (if (null pairs)
+    t
+    (progn
+      (assert-true (cat "0 bra.uni " (car (car pairs))) (not (strx/contains (cdr (car pairs)) "bra.uni")))
+      (check-zero-bra-uni-loop (cdr pairs)))))
+
+;; Run ptxas -v on every (arch . ptx) entry with 0 stack, 0 spills, and 0 bra.uni.
+(def- run-multi-arch-ptxas-loop ((ptxas-bin str) (td str) (pairs (list (pair str str)))) -> bool (!fs !exec)
+  (if (null pairs)
+    t
+    (progn
+      (run-ptxas-one ptxas-bin "multi" (car (car pairs)) td "w4_arith" (cdr (car pairs)))
+      (run-multi-arch-ptxas-loop ptxas-bin td (cdr pairs)))))
+
+;; Verify multi-arch sm_80/86/89/90/100 emission with 0 bra.uni and real ptxas 0-stack/0-spill compilation.
+(def- test-w4-multi-arch-ptxas ((k ir/GirKernel)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((p80 (assert-ok "multi sm_80" (ptx/emit-ptx k 'sm_80)))
+         (p86 (assert-ok "multi sm_86" (ptx/emit-ptx k 'sm_86)))
+         (p89 (assert-ok "multi sm_89" (ptx/emit-ptx k 'sm_89)))
+         (p90 (assert-ok "multi sm_90" (ptx/emit-ptx k 'sm_90)))
+         (p100 (assert-ok "multi sm_100" (ptx/emit-ptx k 'sm_100)))
+         (pairs (list (cons "sm_80" p80) (cons "sm_86" p86) (cons "sm_89" p89)
+                      (cons "sm_90" p90) (cons "sm_100" p100))))
+    (assert-err-substr "unsupported sm_70 rejected" (ptx/emit-ptx k 'sm_70) "unsupported PTX target")
+    (check-zero-bra-uni-loop pairs)
+    (let ((ptxas-bin (cond
+                       ((exe-path-p (cuda13-ptxas-path)) (cuda13-ptxas-path))
+                       ((exe-path-p (cuda12-ptxas-path)) (cuda12-ptxas-path))
+                       ((exe-path-p (sh/which "ptxas")) (sh/which "ptxas"))
+                       (t nil))))
+      (if (null ptxas-bin)
+        (progn (print "[SKIP] multi-arch ptxas: ptxas not found") t)
+        (let* ((td (sh/mktemp-dir "m9-w4-arch"))
+               (tr (xa-try (lambda () (run-multi-arch-ptxas-loop ptxas-bin td pairs)))))
+          (sh/rm-rf td)
+          (if (and (vecp tr) (eq (at tr 0) 'ok))
+            (progn (print "  [PASS] Section 6c (W4-ARCH): sm_80/86/89/90/100 PTX emitted & verified with ptxas (0 stack, 0 spills, 0 bra.uni)") t)
+            (error (cat "multi-arch ptxas failed: " (format-sexp tr)))))))))
+
+;; ---------------------------------------------------------------------------
 ;; Section 6: Real NVIDIA ptxas (CUDA 12.0 & 13.3, sm_80 & sm_90) Gate
 ;; ---------------------------------------------------------------------------
 
@@ -865,6 +1079,10 @@
        (error (cat "ptxas FAILED for " base " (rc=" (str rc) "):\n" combined)))
       ((not (strx/contains combined "0 bytes spill stores, 0 bytes spill loads"))
        (error (cat "ptxas SPILL DETECTED for " base ":\n" combined)))
+      ((not (strx/contains combined "0 bytes stack frame"))
+       (error (cat "ptxas STACK FRAME DETECTED for " base ":\n" combined)))
+      ((strx/contains ptx-str "bra.uni")
+       (error (cat "ptxas HYGIENE FAIL: bra.uni in " base)))
       (t t))))
 
 ;; Assemble every (ident ptx-80 ptx-90) spec on both sm_80 and sm_90.
@@ -915,7 +1133,16 @@
          (s3 (test-w13-h1-nested-while-lmut))
          (s4 (test-w13-m1-ptx-alias-and-bigint-bool))
          (s5 (test-w13-m2-air-ptx-composition))
-         (all-specs (append s1 (append s2 (append s3 (append s4 s5))))))
+         (s6a (test-w4-soundness-regressions))
+         (s6b (test-w4-codegen-opt-parity))
+         (all-specs (append s1 (append s2 (append s3 (append s4 (append s5 (append s6a s6b))))))))
+    (test-w4-multi-arch-ptxas
+      (parse-and-verify "w4-arch-k"
+        '(def-kernel w4_arch_probe ((x (slice u32 global)) (out (slice u32 global mut))) (:block (32 1 1))
+           (let* ((tx i32 (tid-x))
+                  (gi i64 (cast i64 tx))
+                  (v u32 (at x gi)))
+             (put! out gi (+ (* v 4) (/ (bit-xor v 255) 8)))))))
     (test-nvidia-ptxas all-specs)
     (print "=== ALL M9 GPU VERIFIER R12 TESTS PASSED ===")
     0))
