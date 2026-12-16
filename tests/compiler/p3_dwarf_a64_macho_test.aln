@@ -314,8 +314,11 @@
              (gb (read-file go))
              (ps (elf-sections pb))
              (gs (elf-sections gb))
-             (f0 (chk "AArch64 ELF --out-obj -g keeps exact .text and .data bytes"
-                      (and (equal (elf-sec-bytes pb ps ".text") (elf-sec-bytes gb gs ".text"))
+             (pr (elf-sec-bytes pb ps ".rodata"))
+             (f0 (chk "AArch64 ELF --out-obj -g keeps exact .text, .rodata and .data bytes"
+                      (and (fx> (len pr) 0)
+                           (equal (elf-sec-bytes pb ps ".text") (elf-sec-bytes gb gs ".text"))
+                           (equal pr (elf-sec-bytes gb gs ".rodata"))
                            (equal (elf-sec-bytes pb ps ".data") (elf-sec-bytes gb gs ".data")))
                       ""))
              (re (sh/sys-which "readelf"))

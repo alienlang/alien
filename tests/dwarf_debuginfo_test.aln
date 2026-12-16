@@ -478,9 +478,12 @@
              (gb (read-file go))
              (ps (sections pb))
              (gs (sections gb))
-             (syms (symbols gb gs)))
-        (fx+ (check "--out-obj -g keeps the plain object's .text and .data bytes"
-                    (and (equal (sec-bytes pb ps ".text") (sec-bytes gb gs ".text"))
+             (syms (symbols gb gs))
+             (pr (sec-bytes pb ps ".rodata")))
+        (fx+ (check "--out-obj -g keeps the plain object's .text, .rodata and .data bytes"
+                    (and (fx> (len pr) 0)
+                         (equal (sec-bytes pb ps ".text") (sec-bytes gb gs ".text"))
+                         (equal pr (sec-bytes gb gs ".rodata"))
                          (equal (sec-bytes pb ps ".data") (sec-bytes gb gs ".data")))
                     "")
              (check "--out-obj -g adds .debug_* sections, their .rela.debug_* relocations and source-named symbols"
@@ -865,10 +868,14 @@
              (sa (sections a))
              (sb (sections b))
              (ri (sec-bytes b sb ".rela.debug_info"))
+             (ar (sec-bytes a sa ".rodata"))
              (dd (find-dwarfdump))
              (vr (if (null dd) nil (run (list dd "--verify" g)))))
-        (check "AArch64 --out-obj -g: same .text/.data bytes, debug sections with R_AARCH64_ABS32/ABS64 relocations, verified"
-               (and (equal (sec-bytes a sa ".text") (sec-bytes b sb ".text")) (equal (sec-bytes a sa ".data") (sec-bytes b sb ".data"))
+        (check "AArch64 --out-obj -g: same .text/.rodata/.data bytes, debug sections with R_AARCH64_ABS32/ABS64 relocations, verified"
+               (and (fx> (len ar) 0)
+                    (equal (sec-bytes a sa ".text") (sec-bytes b sb ".text"))
+                    (equal ar (sec-bytes b sb ".rodata"))
+                    (equal (sec-bytes a sa ".data") (sec-bytes b sb ".data"))
                     (has sb ".debug_info") (has sb ".debug_line") (has sb ".debug_frame") (fx>= (len ri) 48)
                     (rela-has-type ri 0 258) (rela-has-type ri 0 257) (or (null vr) (fx= (car vr) 0)))
                (if (null vr) "" (cdr vr)))))))
