@@ -507,7 +507,7 @@ xa_acr_reactor_apple_kqueue_routines() ->
         [
             routine,
             "rt_acr_kqueue_pack_ev",
-            [[kev_ptr, i64], [ident, i64], [filter, i64], [flags, i64], [fflags, i64], [udata, i64]],
+            [['$x7', kev_ptr, ident, filter, flags, fflags, udata]],
             '->',
             nil,
             [attrs, noguard],
@@ -518,43 +518,42 @@ xa_acr_reactor_apple_kqueue_routines() ->
                 [store, i16, kp, 8, [trunc, i16, filter]],
                 [store, i16, kp, 10, [trunc, i16, flags]],
                 [store, i32, kp, 12, [trunc, i32, fflags]],
-                [store, i64, kp, 16, 0],
-                [store, i64, kp, 24, udata]
+                ['$x3', kp, 16, 0, 24, udata]
             ]
         ],
         [
             routine,
             "rt_acr_kqueue_apply",
-            [[kq, i64], [kevs, i64], [nch, i64]],
-            '->',
-            [i64],
-            [attrs, noguard],
+            [['$x7', kq, kevs, nch]],
+            i64,
             [
-                'let',
-                [[ts, i64, ['ptr->i64', [alloca, 16]]], [rc, i64, 0], [i, i64, 0]],
-                [store, i64, ['i64->ptr', ts], 0, 0],
-                [store, i64, ['i64->ptr', ts], 8, 0],
+                '$x9',
+                [ts, ['ptr->i64', [alloca, 16]], rc, 0, i, 0],
+                ['$x3', ['i64->ptr', ts], 0, 0, 8, 0],
                 [
                     while,
                     ['==', 1, 1],
                     ['set!', rc, [sext, i64, [trunc, i32, ['call-ext-raw', "kevent", 0, kq, kevs, nch, kevs, nch, ts]]]],
                     ['if', ['>=', rc, 0], [break]],
-                    ['let', [[e, i64, [call, "rt_pal_neg_errno"]]], ['if', ['!=', e, -4], [ret, e]]]
+                    ['$x9', [e, [call, "rt_pal_neg_errno"]], ['if', ['!=', e, -4], [ret, e]]]
                 ],
                 [
                     while,
                     ['<', i, rc],
                     [
-                        'let*',
+                        '$x8',
                         [
-                            [kp, i64, ['+', kevs, [shl, i, 5]]],
-                            [kfl, i64, ['and', [zext, i64, [load, i16, ['i64->ptr', kp], 10]], 65535]],
-                            [err, i64, [load, i64, ['i64->ptr', kp], 16]]
+                            kp,
+                            ['+', kevs, [shl, i, 5]],
+                            kfl,
+                            ['and', [zext, i64, [load, i16, ['i64->ptr', kp], 10]], 65535],
+                            err,
+                            ['$x6', kp, 16]
                         ],
                         [
-                            'if',
+                            '$x14',
                             ['and', ['!=', ['and', kfl, 16384], 0], ['and', ['!=', err, 0], ['!=', err, 2]]],
-                            [ret, ['-', 0, [call, "rt_pal_map_os_errno", err]]]
+                            ['-', 0, [call, "rt_pal_map_os_errno", err]]
                         ]
                     ],
                     ['set!', i, ['+', i, 1]]
@@ -565,21 +564,19 @@ xa_acr_reactor_apple_kqueue_routines() ->
         [
             routine,
             "rt_acr_reactor_arm_fd",
-            [[kq, i64], [fd, i64], [mask, i64], [udata, i64], [persist, i64]],
-            '->',
-            [i64],
-            [attrs, noguard],
+            [['$x7', kq, fd, mask, udata, persist]],
+            i64,
             [
-                'let',
-                [[kevs, i64, ['ptr->i64', [alloca, 128]]], [rfl, i64, 66], [wfl, i64, 66]],
+                '$x9',
+                [kevs, ['ptr->i64', [alloca, 128]], rfl, 66, wfl, 66],
                 [
-                    'if',
-                    ['!=', persist, 0],
-                    [progn, ['set!', rfl, 97], ['set!', wfl, 97]],
+                    '$x12',
+                    persist,
+                    [progn, ['$x10', rfl, 97, wfl, 97]],
                     [
                         progn,
-                        ['if', ['!=', ['and', mask, 1], 0], ['set!', rfl, 81]],
-                        ['if', ['!=', ['and', mask, 4], 0], ['set!', wfl, 81]]
+                        ['$x12', ['and', mask, 1], ['set!', rfl, 81]],
+                        ['$x12', ['and', mask, 4], ['set!', wfl, 81]]
                     ]
                 ],
                 ['call-void', "rt_acr_kqueue_pack_ev", kevs, fd, -1, 66, 0, 0],
@@ -592,13 +589,11 @@ xa_acr_reactor_apple_kqueue_routines() ->
         [
             routine,
             "rt_acr_kqueue_del_fd",
-            [[kq, i64], [fd, i64]],
-            '->',
-            [i64],
-            [attrs, noguard],
+            [['$x7', kq, fd]],
+            i64,
             [
-                'let',
-                [[kevs, i64, ['ptr->i64', [alloca, 64]]]],
+                '$x9',
+                [kevs, ['ptr->i64', [alloca, 64]]],
                 ['call-void', "rt_acr_kqueue_pack_ev", kevs, fd, -1, 66, 0, 0],
                 ['call-void', "rt_acr_kqueue_pack_ev", ['+', kevs, 32], fd, -2, 66, 0, 0],
                 ['call-void', "rt_acr_kqueue_apply", kq, kevs, 2],
@@ -613,8 +608,8 @@ xa_acr_reactor_apple_kqueue_routines() ->
             nil,
             [attrs, noguard],
             [
-                'let',
-                [[kev, i64, ['ptr->i64', [alloca, 32]]]],
+                '$x9',
+                [kev, ['ptr->i64', [alloca, 32]]],
                 ['call-void', "rt_acr_kqueue_pack_ev", kev, 1, -10, 0, 16777216, 0],
                 [
                     while,
@@ -627,29 +622,23 @@ xa_acr_reactor_apple_kqueue_routines() ->
             routine,
             "rt_acr_sys_epoll_create1",
             [[flags, i64]],
-            '->',
-            [i64],
-            [attrs, noguard],
+            i64,
             [
-                'let',
-                [[kq, i64, -1], [kev, i64, ['ptr->i64', [alloca, 32]]]],
+                '$x9',
+                [kq, -1, kev, ['ptr->i64', [alloca, 32]]],
                 [
                     while,
                     ['==', 1, 1],
                     ['set!', kq, [sext, i64, [trunc, i32, ['call-ext-raw', "kqueue", 0]]]],
                     ['if', ['>=', kq, 0], [break]],
-                    ['let', [[e, i64, [call, "rt_pal_neg_errno"]]], ['if', ['!=', e, -4], [ret, e]]]
+                    ['$x9', [e, [call, "rt_pal_neg_errno"]], ['if', ['!=', e, -4], [ret, e]]]
                 ],
                 ['call-void', "rt_pal_fcntl_cloexec", kq],
                 ['call-void', "rt_acr_kqueue_pack_ev", kev, 1, -10, 33, 0, 0],
                 [
                     while,
                     ['<', [sext, i64, [trunc, i32, ['call-ext-raw', "kevent", 0, kq, kev, 1, 0, 0, 0]]], 0],
-                    [
-                        'let',
-                        [[e, i64, [call, "rt_pal_neg_errno"]]],
-                        ['if', ['!=', e, -4], [progn, ['sys-void', close, kq], [ret, e]]]
-                    ]
+                    ['$x9', [e, [call, "rt_pal_neg_errno"]], ['$x11', ['!=', e, -4], ['sys-void', close, kq], [ret, e]]]
                 ],
                 [ret, kq]
             ]
@@ -657,26 +646,18 @@ xa_acr_reactor_apple_kqueue_routines() ->
         [
             routine,
             "rt_acr_sys_epoll_ctl",
-            [[kq, i64], [op, i64], [fd, i64], [ev, i64]],
-            '->',
-            [i64],
-            [attrs, noguard],
-            ['if', ['==', op, 2], [tailcall, "rt_acr_kqueue_del_fd", kq, fd]],
+            [['$x7', kq, op, fd, ev]],
+            i64,
+            ['$x16', ['==', op, 2], "rt_acr_kqueue_del_fd", kq, fd],
             [
-                'let*',
+                '$x8',
                 [
-                    [em, i64, ['and', [zext, i64, [load, i32, ['i64->ptr', ev], 0]], 4294967295]],
-                    [dat, i64, [load, i64, ['i64->ptr', ['+', ev, ['if', ['==', ['arch-id'], 0], 4, 8]]], 0]]
-                ],
-                [
-                    tailcall,
-                    "rt_acr_reactor_arm_fd",
-                    kq,
-                    fd,
                     em,
+                    ['and', ['$x29', ['i64->ptr', ev], 0], 4294967295],
                     dat,
-                    ['if', ['!=', ['and', em, 2147483648], 0], 1, 0]
-                ]
+                    ['$x6', ['+', ev, ['if', ['==', ['arch-id'], 0], 4, 8]], 0]
+                ],
+                [tailcall, "rt_acr_reactor_arm_fd", kq, fd, em, dat, ['$x12', ['and', em, 2147483648], 1, 0]]
             ]
         ]
     ].
@@ -688,73 +669,78 @@ xa_acr_reactor_apple_sys_routines() ->
         [
             routine,
             "rt_acr_sys_epoll_pwait",
-            [[kq, i64], [buf, i64], [maxev, i64], [tmo, i64], [sm, i64], [ssz, i64]],
-            '->',
-            [i64],
-            [attrs, noguard],
+            [['$x7', kq, buf, maxev, tmo, sm, ssz]],
+            i64,
             [
                 'let',
                 [
                     [ts, ptr, [alloca, 16]],
                     [one, ptr, [alloca, 32]],
-                    [ts_i, i64, 0],
-                    [nk, i64, [shr, maxev, 1]],
-                    [kbuf, i64, buf],
-                    [stride, i64, ['if', ['==', ['arch-id'], 0], 12, 16]],
-                    [n, i64, 0],
-                    [i, i64, 0],
-                    [o, i64, 0]
+                    [
+                        '$x2',
+                        ts_i,
+                        0,
+                        nk,
+                        [shr, maxev, 1],
+                        kbuf,
+                        buf,
+                        stride,
+                        ['if', ['==', ['arch-id'], 0], 12, 16],
+                        n,
+                        0,
+                        i,
+                        0,
+                        o,
+                        0
+                    ]
                 ],
                 ['if', ['<', maxev, 1], [ret, -22]],
                 [
-                    'if',
+                    '$x11',
                     ['>=', tmo, 0],
-                    [
-                        progn,
-                        [store, i64, ts, 0, [sdiv, tmo, 1000]],
-                        [store, i64, ts, 8, ['*', [srem, tmo, 1000], 1000000]],
-                        ['set!', ts_i, ['ptr->i64', ts]]
-                    ]
+                    ['$x3', ts, 0, [sdiv, tmo, 1000], 8, ['*', [srem, tmo, 1000], 1000000]],
+                    ['set!', ts_i, ['ptr->i64', ts]]
                 ],
-                ['if', ['<', nk, 1], [progn, ['set!', nk, 1], ['set!', kbuf, ['ptr->i64', one]]]],
+                ['$x11', ['<', nk, 1], ['$x10', nk, 1, kbuf, ['ptr->i64', one]]],
                 ['set!', n, [sext, i64, [trunc, i32, ['call-ext-raw', "kevent", 0, kq, 0, 0, kbuf, nk, ts_i]]]],
                 ['if', ['<', n, 0], [tailcall, "rt_pal_neg_errno"]],
                 [
                     while,
                     ['<', i, n],
                     [
-                        'let*',
+                        '$x8',
                         [
-                            [kp, i64, ['+', kbuf, [shl, i, 5]]],
-                            [filt, i64, [sext, i64, [load, i16, ['i64->ptr', kp], 8]]],
-                            [kfl, i64, ['and', [zext, i64, [load, i16, ['i64->ptr', kp], 10]], 65535]],
-                            [kff, i64, [zext, i64, [load, i32, ['i64->ptr', kp], 12]]],
-                            [ud, i64, [load, i64, ['i64->ptr', kp], 24]],
-                            [rev, i64, 0]
+                            kp,
+                            ['+', kbuf, [shl, i, 5]],
+                            filt,
+                            [sext, i64, [load, i16, ['i64->ptr', kp], 8]],
+                            kfl,
+                            ['and', [zext, i64, [load, i16, ['i64->ptr', kp], 10]], 65535],
+                            kff,
+                            ['$x29', ['i64->ptr', kp], 12],
+                            ud,
+                            ['$x6', kp, 24],
+                            rev,
+                            0
                         ],
                         [
-                            'if',
+                            '$x11',
                             ['!=', filt, -10],
                             [
-                                progn,
-                                [
-                                    'if',
-                                    ['==', filt, -1],
-                                    [progn, ['set!', rev, 1], ['if', ['!=', ['and', kfl, 32768], 0], ['set!', rev, ['or', rev, 16]]]]
-                                ],
-                                [
-                                    'if',
-                                    ['==', filt, -2],
-                                    [
-                                        progn,
-                                        ['set!', rev, 4],
-                                        ['if', ['and', ['!=', ['and', kfl, 32768], 0], ['!=', kff, 0]], ['set!', rev, ['or', rev, 8]]]
-                                    ]
-                                ],
-                                ['if', ['!=', ['and', kfl, 16384], 0], ['set!', rev, ['or', rev, 8]]],
-                                ['call-void', "rt_acr_reactor_pack_ev", ['+', buf, ['*', o, stride]], rev, ud],
-                                ['set!', o, ['+', o, 1]]
-                            ]
+                                '$x11',
+                                ['==', filt, -1],
+                                ['set!', rev, 1],
+                                ['$x12', ['and', kfl, 32768], ['set!', rev, ['or', rev, 16]]]
+                            ],
+                            [
+                                '$x11',
+                                ['==', filt, -2],
+                                ['set!', rev, 4],
+                                ['$x15', ['and', ['!=', ['and', kfl, 32768], 0], ['!=', kff, 0]], rev, ['or', rev, 8]]
+                            ],
+                            ['$x15', ['!=', ['and', kfl, 16384], 0], rev, ['or', rev, 8]],
+                            ['call-void', "rt_acr_reactor_pack_ev", ['+', buf, ['*', o, stride]], rev, ud],
+                            ['$x23', o, 1]
                         ]
                     ],
                     ['set!', i, ['+', i, 1]]
@@ -762,147 +748,70 @@ xa_acr_reactor_apple_sys_routines() ->
                 [ret, o]
             ]
         ],
-        [
-            routine,
-            "rt_acr_sys_epoll_pwait2",
-            [[kq, i64], [buf, i64], [maxev, i64], [ts, i64], [sm, i64], [ssz, i64]],
-            '->',
-            [i64],
-            [attrs, noguard],
-            [ret, -38]
-        ],
+        [routine, "rt_acr_sys_epoll_pwait2", [['$x7', kq, buf, maxev, ts, sm, ssz]], i64, [ret, -38]],
         [
             routine,
             "rt_acr_sys_getsockname",
-            [[fd, i64], [sa, i64], [alen, i64]],
-            '->',
-            [i64],
-            [attrs, noguard],
+            [['$x7', fd, sa, alen]],
+            i64,
             [tailcall, "rt_pal_getsockname", fd, sa, alen]
         ],
         [
             routine,
             "rt_acr_sys_getpeername",
-            [[fd, i64], [sa, i64], [alen, i64]],
-            '->',
-            [i64],
-            [attrs, noguard],
+            [['$x7', fd, sa, alen]],
+            i64,
             [tailcall, "rt_pal_getpeername", fd, sa, alen]
         ],
         [
             routine,
             "rt_acr_sys_sendmsg",
-            [[fd, i64], [mh, i64], [flags, i64]],
-            '->',
-            [i64],
-            [attrs, noguard],
+            [['$x7', fd, mh, flags]],
+            i64,
             [tailcall, "rt_pal_sendmsg", fd, mh, flags]
         ],
         [
             routine,
             "rt_acr_sys_sendfile",
-            [[fd, i64], [ffd, i64], [offp, i64], [count, i64]],
-            '->',
-            [i64],
-            [attrs, noguard],
+            [['$x7', fd, ffd, offp, count]],
+            i64,
             [
                 'let',
-                [[lenp, ptr, [alloca, 8]], [off, i64, [load, i64, ['i64->ptr', offp], 0]]],
+                [[lenp, ptr, [alloca, 8]], [off, i64, ['$x6', offp, 0]]],
                 [store, i64, lenp, 0, count],
                 [
-                    'let*',
+                    '$x8',
                     [
-                        [
-                            rc,
-                            i64,
-                            [sext, i64, [trunc, i32, ['call-ext-raw', "sendfile", 0, ffd, fd, off, ['ptr->i64', lenp], 0, 0]]]
-                        ],
-                        [sent, i64, [load, i64, lenp, 0]]
+                        rc,
+                        [sext, i64, [trunc, i32, ['call-ext-raw', "sendfile", 0, ffd, fd, off, ['ptr->i64', lenp], 0, 0]]],
+                        sent,
+                        [load, i64, lenp, 0]
                     ],
-                    ['if', ['>', sent, 0], [progn, [store, i64, ['i64->ptr', offp], 0, ['+', off, sent]], [ret, sent]]],
+                    ['$x11', ['>', sent, 0], [store, i64, ['i64->ptr', offp], 0, ['+', off, sent]], [ret, sent]],
                     ['if', ['<', rc, 0], [tailcall, "rt_pal_neg_errno"]],
                     [ret, 0]
                 ]
             ]
         ],
-        [
-            routine,
-            "rt_acr_sys_splice",
-            [[fi, i64], [oi, i64], [fo, i64], [oo, i64], [n, i64], [fl, i64]],
-            '->',
-            [i64],
-            [attrs, noguard],
-            [ret, -38]
-        ],
-        [
-            routine,
-            "rt_acr_sys_io_uring_setup",
-            [[entries, i64], [params, i64]],
-            '->',
-            [i64],
-            [attrs, noguard],
-            [ret, -38]
-        ],
-        [
-            routine,
-            "rt_acr_sys_io_uring_enter",
-            [[rfd, i64], [sub, i64], [minc, i64], [fl, i64], [sig, i64], [ssz, i64]],
-            '->',
-            [i64],
-            [attrs, noguard],
-            [ret, -38]
-        ],
-        [
-            routine,
-            "rt_acr_sys_io_uring_register",
-            [[rfd, i64], [op, i64], [arg, i64], [nargs, i64]],
-            '->',
-            [i64],
-            [attrs, noguard],
-            [ret, -38]
-        ],
-        [
-            routine,
-            "rt_acr_sys_recvmmsg",
-            [[fd, i64], [mvec, i64], [vlen, i64], [fl, i64], [tmo, i64]],
-            '->',
-            [i64],
-            [attrs, noguard],
-            [ret, -38]
-        ],
-        [
-            routine,
-            "rt_acr_sys_sendmmsg",
-            [[fd, i64], [mvec, i64], [vlen, i64], [fl, i64]],
-            '->',
-            [i64],
-            [attrs, noguard],
-            [ret, -38]
-        ],
-        [
-            routine,
-            "rt_acr_sys_recvmsg",
-            [[fd, i64], [mh, i64], [fl, i64]],
-            '->',
-            [i64],
-            [attrs, noguard],
-            [ret, -38]
-        ],
-        [
-            routine,
-            "rt_acr_sys_membarrier",
-            [[cmd, i64], [fl, i64]],
-            '->',
-            [i64],
-            [attrs, noguard],
-            [ret, -38]
-        ]
+        [routine, "rt_acr_sys_splice", [['$x7', fi, oi, fo, oo, n, fl]], i64, [ret, -38]],
+        [routine, "rt_acr_sys_io_uring_setup", [['$x7', entries, params]], i64, [ret, -38]],
+        [routine, "rt_acr_sys_io_uring_enter", [['$x7', rfd, sub, minc, fl, sig, ssz]], i64, [ret, -38]],
+        [routine, "rt_acr_sys_io_uring_register", [['$x7', rfd, op, arg, nargs]], i64, [ret, -38]],
+        [routine, "rt_acr_sys_recvmmsg", [['$x7', fd, mvec, vlen, fl, tmo]], i64, [ret, -38]],
+        [routine, "rt_acr_sys_sendmmsg", [['$x7', fd, mvec, vlen, fl]], i64, [ret, -38]],
+        [routine, "rt_acr_sys_recvmsg", [['$x7', fd, mh, fl]], i64, [ret, -38]],
+        [routine, "rt_acr_sys_membarrier", [['$x7', cmd, fl]], i64, [ret, -38]]
     ].
 
 %% Return Alien-S v2 routines that replace the Linux epoll/eventfd/socket ASM stubs on Apple targets.
 % local
 xa_acr_reactor_apple_routines() ->
-    xa_acr_reactor_concat([xa_acr_reactor_apple_kqueue_routines(), xa_acr_reactor_apple_sys_routines()]).
+    xa_air_rt_w1n_expand_list(
+        xa_acr_reactor_concat([xa_acr_reactor_apple_kqueue_routines(), xa_acr_reactor_apple_sys_routines()]),
+        nil,
+        xa_air_rt_w1n_stmpl(),
+        nil
+    ).
 
 %% Return the signature allowlist for xa-acr-reactor-apple-routines (Apple manifests only).
 xa_acr_reactor_apple_expected_sigs() ->
