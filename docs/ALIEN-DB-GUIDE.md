@@ -959,7 +959,7 @@ node examples/db/offline_wasm_demo.mjs /tmp/offline.wasm
   - **Scope & Guarantee**: **10 contracts, 215 VCs, 150 kernel certs** (~35 ms, pure `--caps none`): 61-bit balance transfer conservation, FCW SI commit guard, WAL non-interleaved FSM, AlienGraph refill-version fencing, O(1) `edge_count` non-negativity, overflow-safe shard modulo.
 - **Extracted Lean 4 Contracts (`--verify`)**
   - **Artifact**: `tests/db/verify_txns.aln`
-  - **Scope & Guarantee**: **10 mechanically extracted Lean 4 theorems (`0 sorry`)** compiled directly from the Alien AST.
+  - **Scope & Guarantee**: **10 mechanically extracted Lean 4 theorems (zero unproven gaps)** compiled directly from the Alien AST.
 - **Hand-Modeled Lean 4 Safety Proofs (`--verify-acr-file`)**
   - **Artifact**: `bench/verify/db/AlienDbSafety.lean`
   - **Proof count & audit**: **356 sealed public theorems** (`154` private helpers, `510` total; `0 sorry`, `0` custom axioms, `#print axioms` audited on every public theorem under Lean 4.36.0). Combined with the `68` extracted-code theorems and `10` `--verify` contracts, AlienDB totals **`434` public proofs** (`424` sealed Lean 4.36.0 theorems).
