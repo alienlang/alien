@@ -1048,7 +1048,7 @@
       (check-err (mt/media-decode-region dup-png 0 0 1 1 lim) "tile PNG rejects duplicate tRNS after empty tRNS")
       (check (res/ok-p (mt/media-decode-region one-png 0 0 1 1 lim)) "tile PNG accepts single empty tRNS"))
     ;; VP8 prefix tail validation with unlimited work budget (rem-work = -1) must succeed on valid tail and reject truncated tail.
-    (let* ((im32 (unwrap-ok (img/image-make 32 32 3 8 (u8-vec-make 3072 90)) "vp8t 32x32"))
+    (let* ((im32 (make-pattern-image 32 32 3))
            (raw32 (unwrap-ok (vp8e/webp-encode-vp8 im32 75) "vp8t encode"))
            (n32 (len raw32))
            (ok-unlim (unwrap-ok (vp8t/vp8-decode-yuv-prefix raw32 20 n32 1 t -1) "vp8t val-tail=t rem-work=-1")))
