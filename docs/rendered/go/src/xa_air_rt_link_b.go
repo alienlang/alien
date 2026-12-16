@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 70 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 77 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -99,6 +99,31 @@ func alSub(s any, i, j int64) any {
 		return x[i:j]
 	default:
 		return nil
+	}
+}
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
 	}
 }
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
@@ -507,6 +532,195 @@ func xaAirRtRefsUseBigP(refs any) any {
 	}
 }
 
+// True when every compile-time BigInt literal in `bigord` has fewer than `lim` decimal digits.
+// local
+func xaAirRtBigsAllSmallP(bigord any, lim any) any {
+	if (bigord == nil) {
+		return true
+	} else if (alLen(alTail(alHead(bigord))) >= lim) {
+		return nil
+	} else {
+		return xaAirRtBigsAllSmallP(alTail(bigord), lim)
+	}
+}
+
+// True when any string symbol in `refs` appears in space-delimited `set`.
+// local
+func xaAirRtRefsInP(refs any, set any) any {
+	if (refs == nil) {
+		return nil
+	} else if (stringp(alHead(refs)) && alTruthy(xaSetHas(alHead(refs), set))) {
+		return true
+	} else {
+		return xaAirRtRefsInP(alTail(refs), set)
+	}
+}
+
+// True when compiler-module type code `rt` may hold an arbitrary-precision BigInt (not strictly scalar/SIMD).
+// local
+func xaAirRtRtMayBigP(rt any) any {
+	if ((rt == nil) || alEqual(rt, 0)) {
+		return true
+	} else if (alEqual(rt, 1) ||
+		(!stringp(rt)) ||
+		alTruthy(xaSetHas(rt, " f64 str sym bool nil u8-vec i32-vec i64-vec f32-vec f64-vec "))) {
+		return nil
+	} else {
+		return alOr(
+			xaAirRtDietHasSubP(rt, "int"),
+			func() any {
+				return alOr(
+					xaAirRtDietHasSubP(rt, "num"),
+					func() any {
+						return alOr(
+							xaAirRtDietHasSubP(rt, "i64b"),
+							func() any {
+								return alOr(
+									xaAirRtDietHasSubP(rt, "any"),
+									func() any {
+										return alOr(
+											xaAirRtDietHasSubP(rt, "list"),
+											func() any {
+												return alOr(
+													xaAirRtDietHasSubP(rt, "pair"),
+													func() any {
+														return alOr(
+															xaAirRtDietHasSubP(rt, "map"),
+															func() any {
+																return alOr(
+																	xaAirRtDietHasSubP(rt, "struct:"),
+																	func() any {
+																		return alOr(
+																			xaAirRtDietHasSubP(rt, "adt:"),
+																			func() any {
+																				return alOr(xaAirRtDietHasSubP(rt, "pvec"), func() any { return xaAirRtDietHasSubP(rt, "rec:") })
+																			},
+																		)
+																	},
+																)
+															},
+														)
+													},
+												)
+											},
+										)
+									},
+								)
+							},
+						)
+					},
+				)
+			},
+		)
+	}
+}
+
+// Push every `(var init)` binding init expression from `bs` onto `stk` for `xa-air-rt-trivial-work-p`.
+// local
+func xaAirRtPushLetInits(bs any, stk any) any {
+	if (bs == nil) {
+		return stk
+	} else {
+		b := alHead(bs)
+		return xaAirRtPushLetInits(
+			alTail(bs),
+			func() any { if (pairp(b) && pairp(alTail(b))) { return alCons(alHead(alTail(b)), stk) }; return stk }(),
+		)
+	}
+}
+
+// True when every S-expression in `stk` is a pure constructor/accessor/predicate that cannot synthesize a BigInt.
+// local
+func xaAirRtTrivialWorkP(stk any) any {
+	if (stk == nil) {
+		return true
+	} else {
+		e := alHead(stk)
+		if ((e == nil) || symbolp(e) || numberp(e) || stringp(e)) {
+			return xaAirRtTrivialWorkP(alTail(stk))
+		} else if (pairp(e) && symbolp(alHead(e))) {
+			s0 := alStr(alHead(e))
+			s := func() any { if ((alLen(s0) >= 7) && alEqual(alSub(s0, 0, 7), "__xa_b_")) { return alSub(s0, 7, alLen(s0)) }; return s0 }()
+			if alEqual(s, "quote") {
+				return xaAirRtTrivialWorkP(alTail(stk))
+			} else if ((alEqual(s, "let") || alEqual(s, "let*")) && pairp(alTail(e))) {
+				return xaAirRtTrivialWorkP(xaAirRtPushLetInits(alHead(alTail(e)), xaAppendFast(alTail(alTail(e)), alTail(stk))))
+			} else if alTruthy(xaSetHas(
+				s,
+				" vec vec-ref vec-set vec-len vecp eq fx= fx>= fx< fx<= fx> and or not if progn error null pairp __xa_vec_lit __xa_plain_vec_p __xa_raw_f64_struct_p __xa_raw_i64_struct_p __xa_raw_f64_struct __xa_raw_i64_struct __xa_raw_f64_ref __xa_raw_i64_ref ",
+			)) {
+				return xaAirRtTrivialWorkP(xaAppendFast(alTail(e), alTail(stk)))
+			} else {
+				return nil
+			}
+		} else {
+			return nil
+		}
+	}
+}
+
+// True when any exported function in `cmod` has a BigInt-capable return type and a non-trivial body.
+// local
+func xaAirRtExportsComputeBigLoop(names any, cmod any, funs any, ftypes any) any {
+	if (names == nil) {
+		return nil
+	} else {
+		nm := alHead(names)
+		if ((!(alTruthy(xaAirM4bExportP(cmod, nm)))) ||
+			alTruthy(xaSetHas(nm, " vec-get-or pvec-get-or map-get-or get-or list-head-or "))) {
+			return xaAirRtExportsComputeBigLoop(alTail(names), cmod, funs, ftypes)
+		} else {
+			rec := xaSbGetVal(nm, funs)
+			thit := xaSbGet(nm, ftypes)
+			rt := func() any { if (pairp(thit) && pairp(alTail(thit))) { return alTail(alTail(thit)) }; return 0 }()
+			if (alTruthy(xaAirRtRtMayBigP(rt)) &&
+				(!(alTruthy(xaAirRtTrivialWorkP(func() any { if pairp(rec) { return nth(3, rec) }; return nil }()))))) {
+				return true
+			} else {
+				return xaAirRtExportsComputeBigLoop(alTail(names), cmod, funs, ftypes)
+			}
+		}
+	}
+}
+
+// Append sub-quadratic BigInt s2n/fmt dead-shaking aliases onto `acc` when unreachable by module literals, refs, or exports.
+// local
+func xaAirRtAppendDcAlts(parP any, cmod any, r1 any, r2 any, reqNoQuos any, libP any, acc any) any {
+	if (alTruthy(parP) || (cmod == nil) || (alTruthy(reqNoQuos) && (!(xaCmodXcmquos(cmod) == nil)))) {
+		return acc
+	} else {
+		bigs := xaCmodXcmbigord(cmod)
+		s2nSet := " rt_b_string_to_number rt_clo_string_to_number rt_b_int rt_clo_int rt_b_parse_lisp rt_clo_parse_lisp rt_b_try_parse_lisp rt_clo_try_parse_lisp "
+		fmtSet := " rt_b_number_to_string rt_clo_number_to_string rt_b_str rt_clo_str rt_b_format_sexp rt_clo_format_sexp rt_b_format_program rt_clo_format_program rt_b_print rt_clo_print rt_b_print_err rt_clo_print_err "
+		a1 := func() any {
+			if (alTruthy(xaAirRtBigsAllSmallP(bigs, 4000)) &&
+				(!(alTruthy(xaAirRtRefsInP(r1, s2nSet)))) &&
+				(!(alTruthy(xaAirRtRefsInP(r2, s2nSet))))) {
+				return alCons(alCons("rt_w1n_s2n_dc", "rt_w1n_s2n_big_loop"), acc)
+			} else {
+				return acc
+			}
+		}()
+		tt := xaCmodTyptbl(cmod)
+		ft := func() any { if pairp(tt) { return alHead(tt) }; return nil }()
+		noExp := alOr(
+			libP,
+			func() any {
+				return ((!(ft == nil)) &&
+					(!(alTruthy(xaAirRtExportsComputeBigLoop(xaCmodXcmfunord(cmod), cmod, xaCmodXcmfuns(cmod), ft)))))
+			},
+		)
+		if (alTruthy(noExp) &&
+			alTruthy(xaAirRtBigsAllSmallP(bigs, 2300)) &&
+			(!(alTruthy(xaAirRtRefsInP(r1, fmtSet)))) &&
+			(!(alTruthy(xaAirRtRefsInP(r2, fmtSet))))) {
+			return alCons(alCons("rt_w1n_fmt_big_dc", "rt_w1n_fmt_big_quad"), a1)
+		} else {
+			return a1
+		}
+	}
+}
+
 // Append closed-world generic-CLI zero-arity and scalar-result aliases onto `acc`.
 // local
 func xaAirRtAppendCliZeroAlts(uAll any, cmod any, cliMainP any, allZeroP any, hasReplP any, scalarP any, cliArgsP any, ubits any, acc any) any {
@@ -763,7 +977,8 @@ func xaAirRtCompactElfAltsExt(uRefs any, uAll any, extraRoots any, daemonP any, 
 		}()
 		a5 := func() any { if ((bits & 2) == 0) { return xaAppendFast(xaAirRtNoFutElfAlts(), a4) }; return a4 }()
 		a5b := func() any { if ((bits & 508) == 0) { return alCons(alCons("rt_w1d_eq_rec_pack", "rt_lib_stop_threads_nopar"), alCons(alCons("rt_w1d_hash_d_pack", "rt_lib_stop_threads_nopar"), alCons(alCons("rt_w1d_key_cmp_pack", "rt_lib_stop_threads_nopar"), a5))) }; return a5 }()
-		a6 := xaAirRtAppendSubElfAlts(bits, a5b)
+		a5d := xaAirRtAppendDcAlts(parP, cmod, uBoth, nil, nil, nil, a5b)
+		a6 := xaAirRtAppendSubElfAlts(bits, a5d)
 		if ((!alTruthy(arenaP)) &&
 			(!alTruthy(parP)) &&
 			(!alTruthy(tryP)) &&
@@ -1043,7 +1258,8 @@ func xaAirRtCompactObjAltsExtBtbl(uRefs any, extraRoots any, libP any, hasFfi an
 				(!alTruthy(xaAirRtRefsUseBigP(uRefs))) &&
 				(!alTruthy(xaAirRtRefsUseBigP(extraRoots))))
 			a4a := func() any { if alTruthy(noBigP) { return alCons(alCons("rt_w1n_fmt_big", "rt_err_type"), a4) }; return a4 }()
-			a4b := func() any { if ((bits & 508) == 0) { return alCons(alCons("rt_w1d_eq_rec_pack", "rt_lib_stop_threads_nopar"), alCons(alCons("rt_w1d_hash_d_pack", "rt_lib_stop_threads_nopar"), alCons(alCons("rt_w1d_key_cmp_pack", "rt_lib_stop_threads_nopar"), a4a))) }; return a4a }()
+			a4a3 := xaAirRtAppendDcAlts(parP, cmod, uRefs, extraRoots, true, libP, a4a)
+			a4b := func() any { if ((bits & 508) == 0) { return alCons(alCons("rt_w1d_eq_rec_pack", "rt_lib_stop_threads_nopar"), alCons(alCons("rt_w1d_hash_d_pack", "rt_lib_stop_threads_nopar"), alCons(alCons("rt_w1d_key_cmp_pack", "rt_lib_stop_threads_nopar"), a4a3))) }; return a4a3 }()
 			return xaAirRtAppendSubObjAlts(bits, a4b)
 		}
 	}
