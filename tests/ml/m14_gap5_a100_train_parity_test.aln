@@ -962,8 +962,40 @@
     (free-all! sess (list hl ht hloss hs))
     (pass! "CE in-place aligned BF16 V=1025 ld=1088 (NaN padding -> exact 0)" t)))
 
+;; Sets [i, end) of an f64-vec to val (helper for multi-tile -Inf / offset CE edge cases).
+(def- f64v-fill-range-loop ((v !f64-vec) (i i64) (end i64) (val f64)) -> f64-vec
+  (if (fx>= i end) v (f64v-fill-range-loop (put v i val) (fx+ i 1) end val)))
+
+;; Builds a length-n f64-vec with val-lo in [0, split) and val-hi in [split, n).
+(def- f64v-two-zone ((n i64) (split i64) (val-lo f64) (val-hi f64)) -> f64-vec
+  (let* (((v0 !f64-vec) (f64-vec-fresh n val-hi)))
+    (f64v-fill-range-loop v0 0 split val-lo)))
+
+;; Exercises 64-bit CE row*ld > INT32_MAX (N=3, V=2^30, row 2 starts at 2^31) on 80 GiB data-center GPUs.
+(def- ce-64bit-row-stride-case! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let ((arch (info-sm-arch! sess))
+        (skip (sh/getenv "ALIEN_ML_CE_SKIP_64BIT")))
+    (cond
+      ((or (not (v2-required-arch-p arch)) (and (stringp skip) (fx> (len skip) 0)))
+       (print (cat "[SKIP] CE BF16 64-bit row*ld > INT32_MAX (arch=" arch ")"))
+       t)
+      (t
+       (let* ((n 3)
+              (v 1073741824)
+              (hl (rpc-i64! sess "FILL bf16 64-bit CE" (cat "FILL bf16 " (str (fx* n v)) " 0.0")))
+              (ht (ok-handle! "ce 64-bit targets" (rt/rt-upload-i32 sess (i32v-of (list 0 0 0)))))
+              (hloss (up-f32! sess "ce 64-bit loss" (f64-vec-fill 1 99.0)))
+              (hs (alloc! sess "f32" (ce-scratch-len n v))))
+         (rpc-ce! sess hl ht hloss 0 hs n v -100 1.0)
+         (let ((gl (f32-vec-ref (dl-f32! sess "ce 64-bit loss out" hloss) 0))
+               (ref (mp/log (f64 v))))
+           (check! (cat "CE BF16 64-bit row*ld > INT32_MAX loss: got=" (str gl) " ref=" (str ref))
+                   (f64-close-p gl ref 0.0005 0.0001)))
+         (free-all! sess (list hl ht hloss hs))
+         (pass! "CE BF16 64-bit row*ld > INT32_MAX (N=3, V=2^30, row2=2^31)" t))))))
+
 ;; Runs the complete CE parity matrix: V across 1024/>256-tile boundaries, NaN/ignore/invalid, ld padding, BF16.
-(def- test-ce-parity! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+(def- test-ce-parity! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !exec !try)
   (ce-f32-case! sess "CE F32 V=513 (<1024)" (gen-f64v (fx* 4 513) 102 3.0) (list 0 -100 512 255) nil 4 513 -100 1.0)
   (ce-f32-case! sess "CE F32 V=1024 (boundary, i64 targets)" (gen-f64v (fx* 3 1024) 103 3.0)
                 (list 1023 0 511) t 3 1024 -100 0.75)
@@ -974,6 +1006,21 @@
   ;; >256 tiles (ceil(262146/1024) = 257 tiles) with target in the final tile.
   (ce-f32-case! sess "CE F32 N=1 V=262146 (257 tiles >256)" (gen-f64v 262146 110 2.0)
                 (list 262145) nil 1 262146 -100 1.0)
+  ;; Multi-tile all--Inf tiles must NOT poison valid rows, while an all--Inf row still poisons to NaN.
+  (ce-f32-case! sess "CE F32 multi-tile all--Inf tile 0 (V=2048)" (f64v-two-zone 2048 1024 (num/f64-ninf) 0.0)
+                (list 1024) nil 1 2048 -100 1.0)
+  (ce-f32-case! sess "CE F32 multi-tile all--Inf tile 1 (V=1025)" (f64v-two-zone 1025 1 0.0 (num/f64-ninf))
+                (list 0) nil 1 1025 -100 1.0)
+  (ce-f32-case! sess "CE F32 all--Inf row poisons NaN (V=2048)" (f64-vec-fill 2048 (num/f64-ninf))
+                (list 0) nil 1 2048 -100 1.0)
+  ;; Shift-invariance under large common logit offsets (must not collapse log(sumexp) into m).
+  (ce-f32-case! sess "CE F32 shift-invariant [16777216, 16777216]" (f64-vec-fill 2 16777216.0)
+                (list 0) nil 1 2 -100 1.0)
+  (ce-f32-case! sess "CE F32 shift-invariant V=1024 at 1e8" (f64-vec-fill 1024 100000000.0)
+                (list 511) nil 1 1024 -100 1.0)
+  ;; FP64 batch-mean accumulation must not overflow to +Inf on two 2e38-loss rows.
+  (let ((big2 (vec-set-f64 (vec-set-f64 (f64-vec-fill 4 0.0) 1 2.0e38) 3 2.0e38)))
+    (ce-f32-case! sess "CE F32 FP64 batch-mean no overflow (2x 2e38)" big2 (list 0 0) nil 2 2 -100 1.0))
   (ce-fwd-only-case! sess)
   ;; Ignored NaN in both tiles (<1024 and >=1024) must not poison loss or ignored-row dlogits.
   (let* ((base (gen-f64v (fx* 4 1025) 106 2.5))
@@ -1001,6 +1048,8 @@
   ;; Optional trailing logits_ld=1088 padding (F32 out-of-place and BF16 in-place aligned) with NaN padding.
   (ce-padded-f32-case! sess)
   (ce-padded-bf16-inplace-case! sess)
+  ;; Live 64-bit row*ld > INT32_MAX check (N=3, V=2^30 -> row 2 starts at 2^31).
+  (ce-64bit-row-stride-case! sess)
   (assert-zero-handles! sess "after CE parity"))
 
 ;; ---------------------------------------------------------------------------
