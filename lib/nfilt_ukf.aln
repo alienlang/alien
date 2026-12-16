@@ -835,7 +835,7 @@
                                  (xpost (add-mv! xp gain (f64-vec-set (f64-vec-set (f64-vec-make 2 0.0) 1 d1) 0 d0) 0 5 2 (f64-vec-make 5 0.0)))
                                  (w0v (f64/ d0 l00)) (w1v (f64/ (f64- d1 (f64* l10 w0v)) l11)) (nis (f64+ (f64* w0v w0v) (f64* w1v w1v)))
                                  (ll (f64* -0.5 (f64+ 3.6757541328186907 (f64+ (f64* 2.0 (f64+ (log-u l00) (log-u l11))) nis)))))
-                            (if (all-if (syl5-ok? pp2 0) (fin5? xpost) (fin? ll) (fin? nis)) (r/Ok (mk-frame (mk-state-p xp pp) (mk-state-p xpost pp2) w2 t ll nis))
+                            (if (all-if (syl5-ok? pp2 0) (fin5? xpost) (fin25? w2 0) (fin? ll) (fin? nis)) (r/Ok (mk-frame (mk-state-p xp pp) (mk-state-p xpost pp2) w2 t ll nis))
                               (r/Err "nfilt: singular posterior or nonfinite update"))))))))))
   ;; Cold non-inlined general 2x5 observation fallback delegating to ekf-condition-ws once pp is validated SPD.
   (def- ekf-5-2-gen ((xp f64-vec) (pp f64-vec) (w2 f64-vec) (a &f64-vec) (j f64-vec) (r0 f64-vec) (d0 f64) (d1 f64) (g i64)) -> (r/Result NfiltFrame str)
@@ -1072,7 +1072,8 @@
       ((frame5-ok? raw t)
        (let* (((f NfiltFrame) (narrow raw)) (po (nfiltframe-post f))) (values t po (nfiltstate-x po) (narrow (nfiltstate-cov po)) (nfiltframe-ll f))))
       ((frame5-ok? raw nil)
-       (let* (((f NfiltFrame) (narrow raw)) (po (nfiltframe-post f))) (values t po (nfiltstate-x po) (llt (narrow (nfiltstate-l po)) 5) (nfiltframe-ll f))))
+       (let* (((f NfiltFrame) (narrow raw)) (po (nfiltframe-post f)) (p (llt (narrow (nfiltstate-l po)) 5)))
+         (if (fin25? p 0) (values t po (nfiltstate-x po) p (nfiltframe-ll f)) (values nil nil (empty-f) (empty-f) 0.0))))
       (t (values nil nil (empty-f) (empty-f) 0.0))))
   ;; Zero-trust 5D factor-backed NfiltState unpacker (kept exported for API & regression parity).
   (def (nfilt-state5-l-unpack a) ((raw a)) -> (values bool f64-vec f64-vec)
@@ -1081,7 +1082,9 @@
   (def (nfilt-state5-p-unpack a) ((raw a)) -> (values bool f64-vec f64-vec)
     (cond
       ((state5-p-ok? raw) (let (((s NfiltState) (narrow raw))) (values t (nfiltstate-x s) (narrow (nfiltstate-cov s)))))
-      ((state5-l-ok? raw) (let (((s NfiltState) (narrow raw))) (values t (nfiltstate-x s) (llt (narrow (nfiltstate-l s)) 5))))
+      ((state5-l-ok? raw)
+       (let* (((s NfiltState) (narrow raw)) (p (llt (narrow (nfiltstate-l s)) 5)))
+         (if (fin25? p 0) (values t (nfiltstate-x s) p) (values nil (empty-f) (empty-f)))))
       (t (values nil (empty-f) (empty-f)))))
   ;; Unforgeable 5D state builder from a mean and 15-float packed lower-triangle covariance (validates fin5? + exact chol-5).
   (def nfilt-state5-from-lo15 ((mx f64-vec) (mp &f64-vec)) -> (? NfiltState)
