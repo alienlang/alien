@@ -5770,6 +5770,7 @@ template <typename... Args> inline AlVal sexp(Args&&...) { return {}; }
           int64_t{0}
         ),
         sexp(al_sym("call-void"), "rt_lib_free_perm_slabs"),
+        sexp(al_sym("call-void"), "rt_ffi_slab_shutdown"),
         sexp(al_sym("call-void"), "rt_pal_futex_table_destroy"),
         sexp(al_sym("call-void"), "rt_lib_lock_release"),
         sexp(al_sym("ret"), int64_t{0})
@@ -5782,6 +5783,55 @@ template <typename... Args> inline AlVal sexp(Args&&...) { return {}; }
       al_sym("->"),
       sexp(al_sym("i64")),
       sexp(al_sym("attrs"), al_sym("noguard"), al_sym("no-tc")),
+      sexp(
+        al_sym("if"),
+        sexp(
+          al_sym("=="),
+          sexp(
+            al_sym("load-acq"),
+            al_sym("i64"),
+            sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "rt_lib_init_state")),
+            int64_t{0}
+          ),
+          int64_t{1}
+        ),
+        sexp(
+          al_sym("$x8"),
+          sexp(
+            al_sym("key"),
+            sexp(
+              al_sym("load"),
+              al_sym("i64"),
+              sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "rt_lib_tc_key")),
+              int64_t{0}
+            ),
+            al_sym("tc"),
+            sexp(al_sym("call-ext-raw"), "TlsGetValue", int64_t{0}, al_sym("key"))
+          ),
+          sexp(
+            al_sym("if"),
+            sexp(al_sym("!="), al_sym("tc"), int64_t{0}),
+            sexp(
+              al_sym("ret"),
+              sexp(
+                al_sym("if"),
+                sexp(
+                  al_sym("!="),
+                  sexp(
+                    al_sym("load"),
+                    al_sym("i64"),
+                    sexp(al_sym("i64->ptr"), sexp(al_sym("+"), al_sym("tc"), int64_t{70048})),
+                    int64_t{0}
+                  ),
+                  int64_t{0}
+                ),
+                sexp(al_sym("+"), al_sym("tc"), int64_t{65536}),
+                int64_t{0}
+              )
+            )
+          )
+        )
+      ),
       sexp(al_sym("call-void"), "rt_lib_lock_acquire"),
       sexp(
         al_sym("$x9"),

@@ -4625,6 +4625,7 @@ func xaAirRtPalWinShutdownAndError() any {
 					0,
 				},
 				[]any{alSym("call-void"), "rt_lib_free_perm_slabs"},
+				[]any{alSym("call-void"), "rt_ffi_slab_shutdown"},
 				[]any{alSym("call-void"), "rt_pal_futex_table_destroy"},
 				[]any{alSym("call-void"), "rt_lib_lock_release"},
 				[]any{alSym("ret"), 0},
@@ -4637,6 +4638,55 @@ func xaAirRtPalWinShutdownAndError() any {
 			alSym("->"),
 			[]any{alSym("i64")},
 			[]any{alSym("attrs"), alSym("noguard"), alSym("no-tc")},
+			[]any{
+				alSym("if"),
+				[]any{
+					alSym("=="),
+					[]any{
+						alSym("load-acq"),
+						alSym("i64"),
+						[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "rt_lib_init_state"}},
+						0,
+					},
+					1,
+				},
+				[]any{
+					alSym("$x8"),
+					[]any{
+						alSym("key"),
+						[]any{
+							alSym("load"),
+							alSym("i64"),
+							[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "rt_lib_tc_key"}},
+							0,
+						},
+						alSym("tc"),
+						[]any{alSym("call-ext-raw"), "TlsGetValue", 0, alSym("key")},
+					},
+					[]any{
+						alSym("if"),
+						[]any{alSym("!="), alSym("tc"), 0},
+						[]any{
+							alSym("ret"),
+							[]any{
+								alSym("if"),
+								[]any{
+									alSym("!="),
+									[]any{
+										alSym("load"),
+										alSym("i64"),
+										[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("tc"), 70048}},
+										0,
+									},
+									0,
+								},
+								[]any{alSym("+"), alSym("tc"), 65536},
+								0,
+							},
+						},
+					},
+				},
+			},
 			[]any{alSym("call-void"), "rt_lib_lock_acquire"},
 			[]any{
 				alSym("$x9"),

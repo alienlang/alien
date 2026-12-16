@@ -926,6 +926,7 @@ fn xa_air_rt_pal_lib_init_and_rollback() -> Val {
                     vec![sym("$x48"), vec![sym("sym-addr"), "rt_const_frozen"], 0, 0],
                     vec![sym("call-void"), "rt_lib_free_orphans_raw"],
                     vec![sym("call-void"), "rt_lib_free_perm_slabs"],
+                    vec![sym("call-void"), "rt_ffi_slab_shutdown"],
                     vec![
                         sym("let"),
                         vec![vec![sym("_dr"), sym("i64"), vec![sym("call"), "rt_w1s_slab_pool_op", 2, 0, 0]]],
@@ -2937,6 +2938,45 @@ fn xa_air_rt_pal_lib_shutdown_and_error() -> Val {
                 vec![sym("static"), vec![sym("ret"), 0]],
                 vec![
                     sym("portable"),
+                    vec![
+                        sym("if"),
+                        vec![
+                            sym("=="),
+                            vec![
+                                sym("load-acq"),
+                                sym("i64"),
+                                vec![sym("i64->ptr"), vec![sym("sym-addr"), "rt_lib_init_state"]],
+                                0
+                            ],
+                            1
+                        ],
+                        vec![
+                            sym("$x8"),
+                            vec![
+                                sym("key"),
+                                vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("sym-addr"), "rt_lib_tc_key"]], 0],
+                                sym("tc"),
+                                vec![sym("call-ext-raw"), "pthread_getspecific", 0, sym("key")]
+                            ],
+                            vec![
+                                sym("if"),
+                                vec![sym("!="), sym("tc"), 0],
+                                vec![
+                                    sym("ret"),
+                                    vec![
+                                        sym("if"),
+                                        vec![
+                                            sym("!="),
+                                            vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 70048]], 0],
+                                            0
+                                        ],
+                                        vec![sym("+"), sym("tc"), 65536],
+                                        0
+                                    ]
+                                ]
+                            ]
+                        ]
+                    ],
                     vec![sym("call-void"), "rt_lib_lock_acquire"],
                     vec![
                         sym("$x9"),
