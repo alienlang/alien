@@ -1919,8 +1919,11 @@ fun xaBeLeafProvIdxOkP(pt: Any?, tb: Any?, ti: Any?, disp: Any?, sc: Any?, sz: A
         (xaBeLeafProvTrackedP(tb) != null && xaBeLeafProvTrackedP(ti) != null) -> {
             return null
         }
-        (tb == "ro" || ti == "ro") -> {
+        tb == "ro" -> {
             return !(storeP != null)
+        }
+        ti == "ro" -> {
+            return (!(storeP != null) && sc == 1L)
         }
         (pairp(tb) && tb.first == "al") -> {
             val d = nth(1L, tb)
@@ -1996,8 +1999,15 @@ fun xaBeLeafProvComb(t1: Any?, t2: Any?, disp: Any?, sc: Any?): Any? {
         (xaBeLeafProvTrackedP(t1) != null && xaBeLeafProvTrackedP(t2) != null) -> {
             return "bad-al"
         }
-        (t1 == "ro" || t2 == "ro") -> {
+        t1 == "ro" -> {
             return "ro"
+        }
+        t2 == "ro" -> {
+            if (sc == 1L) {
+                return "ro"
+            } else {
+                return "bad-al"
+            }
         }
         (pairp(t1) && t1.first == "al") -> {
             if (pairp(t2) && t2.first == "k") {
@@ -2206,6 +2216,13 @@ fun xaBeLeafProvStepX64(ins: Any?, pt: Any?, ffiP: Any?, alSz: Any?, hi: Any?): 
         !numberp(op) -> {
             return pt
         }
+        op == 21L -> {
+            if (xaBeLeafProvTrackedP(pt[0L]) != null) {
+                return "fail"
+            } else {
+                return pt
+            }
+        }
         ((op == 2L || op == 95L) && nth(2L, ins) == 5L && numberp(nth(3L, ins)) && nth(3L, ins) < 0L) -> {
             val sv = pt[nth(3L, ins)]
             when {
@@ -2243,7 +2260,7 @@ fun xaBeLeafProvStepX64(ins: Any?, pt: Any?, ffiP: Any?, alSz: Any?, hi: Any?): 
                 if (numberp(nth(2L, ins)) && !(f64p(nth(2L, ins)))) Pair("k", nth(2L, ins)) else null
             )
         }
-        ((op == 27L || op == 24L) && nth(1L, ins) == nth(2L, ins)) -> {
+        ((op == 27L || op == 24L || op == 163L) && nth(1L, ins) == nth(2L, ins)) -> {
             return xaBeLeafProvSet(pt, nth(1L, ins), Pair("k", 0L))
         }
         (op == 79L || op == 92L) -> {
@@ -2258,7 +2275,7 @@ fun xaBeLeafProvStepX64(ins: Any?, pt: Any?, ffiP: Any?, alSz: Any?, hi: Any?): 
         }
         (op == 14L && nth(2L, ins) == 5L) -> {
             val d = nth(3L, ins)
-            val r0 = hi - d
+            val r0 = if (numberp(d) && d < 0L) hi - d else 0L
             val rem = if (alSz < r0) alSz else r0
             if (rem < 1L) {
                 return "fail"
@@ -2360,6 +2377,13 @@ fun xaBeLeafProvStepX64(ins: Any?, pt: Any?, ffiP: Any?, alSz: Any?, hi: Any?): 
 fun xaBeLeafProvStepA64(ins: Any?, pt: Any?, ffiP: Any?, alSz: Any?, hi: Any?, raS: Any?): Any? {
     val op = if (pairp(ins)) ins.first else null
     when {
+        op == "ret" -> {
+            if (xaBeLeafProvTrackedP(pt[0L]) != null) {
+                return "fail"
+            } else {
+                return pt
+            }
+        }
         ((op == "ldur-x" || op == "ldur-d") && nth(2L, ins) == 29L && nth(3L, ins) < 0L) -> {
             val sv = pt[nth(3L, ins)]
             when {
@@ -2378,21 +2402,31 @@ fun xaBeLeafProvStepA64(ins: Any?, pt: Any?, ffiP: Any?, alSz: Any?, hi: Any?, r
             return xaBeLeafProvSet(pt, nth(3L, ins), if (op == "stur-x") pt[nth(1L, ins)] else null)
         }
         ((op == "ldr-x" || op == "ldr-d") && nth(2L, ins) == 31L) -> {
-            val sv = pt[nth(3L, ins) - raS]
-            when {
-                op == "ldr-x" -> {
-                    return xaBeLeafProvSet(pt, nth(1L, ins), sv)
-                }
-                xaBeLeafProvTrackedP(sv) != null -> {
-                    return "fail"
-                }
-                else -> {
-                    return pt
+            val off = if (raS > 256L && numberp(nth(3L, ins))) nth(3L, ins) - raS else 0L
+            if (off >= 0L) {
+                return "fail"
+            } else {
+                val sv = pt[off]
+                when {
+                    op == "ldr-x" -> {
+                        return xaBeLeafProvSet(pt, nth(1L, ins), sv)
+                    }
+                    xaBeLeafProvTrackedP(sv) != null -> {
+                        return "fail"
+                    }
+                    else -> {
+                        return pt
+                    }
                 }
             }
         }
         ((op == "str-x" || op == "str-d") && nth(2L, ins) == 31L) -> {
-            return xaBeLeafProvSet(pt, nth(3L, ins) - raS, if (op == "str-x") pt[nth(1L, ins)] else null)
+            val off = if (raS > 256L && numberp(nth(3L, ins))) nth(3L, ins) - raS else 0L
+            if (off >= 0L) {
+                return "fail"
+            } else {
+                return xaBeLeafProvSet(pt, off, if (op == "str-x") pt[nth(1L, ins)] else null)
+            }
         }
         ((op == "ldr-x" || op == "ldr-w" || op == "ldrsw-x" || op == "ldr-b" || op == "ldr-d") &&
             nth(2L, ins) == 29L &&
@@ -2417,8 +2451,8 @@ fun xaBeLeafProvStepA64(ins: Any?, pt: Any?, ffiP: Any?, alSz: Any?, hi: Any?, r
             return xaBeLeafProvSet(pt, nth(1L, ins), "ro")
         }
         (op == "sub-i" && nth(2L, ins) == 29L) -> {
-            val d = 0L - nth(3L, ins)
-            val r0 = hi - d
+            val d = if (numberp(nth(3L, ins)) && nth(3L, ins) > 0L) 0L - nth(3L, ins) else 0L
+            val r0 = if (d < 0L) hi - d else 0L
             val rem = if (alSz < r0) alSz else r0
             if (rem < 1L) {
                 return "fail"

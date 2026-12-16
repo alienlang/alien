@@ -652,6 +652,7 @@ def xa_be_x64_leaf_reads_reg_p(ins, r):
         6,
         7,
         8,
+        15,
         16,
         51,
         80,

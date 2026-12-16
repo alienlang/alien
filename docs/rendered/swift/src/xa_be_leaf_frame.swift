@@ -1608,8 +1608,10 @@ func xaBeLeafProvIdxOkP(_ pt: Any?, _ tb: Any?, _ ti: Any?, _ disp: Any?, _ sc: 
         return nil
     } else if (xaBeLeafProvTrackedP(tb) != nil && xaBeLeafProvTrackedP(ti) != nil) {
         return nil
-    } else if (tb == "ro" || ti == "ro") {
+    } else if tb == "ro" {
         return !(storeP != nil)
+    } else if ti == "ro" {
+        return (!(storeP != nil) && sc == 1)
     } else if (pairp(tb) && tb.0 == "al") {
         let d = nth(1, tb)
         let rem = nth(2, tb)
@@ -1669,8 +1671,14 @@ func xaBeLeafProvComb(_ t1: Any?, _ t2: Any?, _ disp: Any?, _ sc: Any?) -> Any? 
         return "bad-al"
     } else if (xaBeLeafProvTrackedP(t1) != nil && xaBeLeafProvTrackedP(t2) != nil) {
         return "bad-al"
-    } else if (t1 == "ro" || t2 == "ro") {
+    } else if t1 == "ro" {
         return "ro"
+    } else if t2 == "ro" {
+        if sc == 1 {
+            return "ro"
+        } else {
+            return "bad-al"
+        }
     } else if (pairp(t1) && t1.0 == "al") {
         if (pairp(t2) && t2.0 == "k") {
             return xaBeLeafProvOff(t1, disp + (t2.1 * sc))
@@ -1849,6 +1857,12 @@ func xaBeLeafProvStepX64(_ ins: Any?, _ pt: Any?, _ ffiP: Any?, _ alSz: Any?, _ 
     let op = (pairp(ins) ? ins.0 : nil)
     if !numberp(op) {
         return pt
+    } else if op == 21 {
+        if xaBeLeafProvTrackedP(pt[0]) != nil {
+            return "fail"
+        } else {
+            return pt
+        }
     } else if ((op == 2 || op == 95) && nth(2, ins) == 5 && numberp(nth(3, ins)) && nth(3, ins) < 0) {
         let sv = pt[nth(3, ins)]
         if op == 2 {
@@ -1878,7 +1892,7 @@ func xaBeLeafProvStepX64(_ ins: Any?, _ pt: Any?, _ ffiP: Any?, _ alSz: Any?, _ 
             nth(1, ins),
             ((numberp(nth(2, ins)) && !(f64p(nth(2, ins)))) ? ("k", nth(2, ins)) : nil)
         )
-    } else if ((op == 27 || op == 24) && nth(1, ins) == nth(2, ins)) {
+    } else if ((op == 27 || op == 24 || op == 163) && nth(1, ins) == nth(2, ins)) {
         return xaBeLeafProvSet(pt, nth(1, ins), ("k", 0))
     } else if (op == 79 || op == 92) {
         if (xaBeLeafProvTrackedP(pt[nth(2, ins)])) != nil {
@@ -1890,7 +1904,7 @@ func xaBeLeafProvStepX64(_ ins: Any?, _ pt: Any?, _ ffiP: Any?, _ alSz: Any?, _ 
         return xaBeLeafProvSet(pt, nth(1, ins), "ro")
     } else if (op == 14 && nth(2, ins) == 5) {
         let d = nth(3, ins)
-        let r0 = hi - d
+        let r0 = ((numberp(d) && d < 0) ? hi - d : 0)
         let rem = (alSz < r0 ? alSz : r0)
         if rem < 1 {
             return "fail"
@@ -1979,7 +1993,13 @@ func xaBeLeafProvStepX64(_ ins: Any?, _ pt: Any?, _ ffiP: Any?, _ alSz: Any?, _ 
 /// Single-instruction provenance transfer for AArch64 MIR.
 func xaBeLeafProvStepA64(_ ins: Any?, _ pt: Any?, _ ffiP: Any?, _ alSz: Any?, _ hi: Any?, _ raS: Any?) -> Any? {
     let op = (pairp(ins) ? ins.0 : nil)
-    if ((op == "ldur-x" || op == "ldur-d") && nth(2, ins) == 29 && nth(3, ins) < 0) {
+    if op == "ret" {
+        if xaBeLeafProvTrackedP(pt[0]) != nil {
+            return "fail"
+        } else {
+            return pt
+        }
+    } else if ((op == "ldur-x" || op == "ldur-d") && nth(2, ins) == 29 && nth(3, ins) < 0) {
         let sv = pt[nth(3, ins)]
         if op == "ldur-x" {
             return xaBeLeafProvSet(pt, nth(1, ins), sv)
@@ -1991,16 +2011,26 @@ func xaBeLeafProvStepA64(_ ins: Any?, _ pt: Any?, _ ffiP: Any?, _ alSz: Any?, _ 
     } else if ((op == "stur-x" || op == "stur-d") && nth(2, ins) == 29 && nth(3, ins) < 0) {
         return xaBeLeafProvSet(pt, nth(3, ins), (op == "stur-x" ? pt[nth(1, ins)] : nil))
     } else if ((op == "ldr-x" || op == "ldr-d") && nth(2, ins) == 31) {
-        let sv = pt[nth(3, ins) - raS]
-        if op == "ldr-x" {
-            return xaBeLeafProvSet(pt, nth(1, ins), sv)
-        } else if xaBeLeafProvTrackedP(sv) != nil {
+        let off = ((raS > 256 && numberp(nth(3, ins))) ? nth(3, ins) - raS : 0)
+        if off >= 0 {
             return "fail"
         } else {
-            return pt
+            let sv = pt[off]
+            if op == "ldr-x" {
+                return xaBeLeafProvSet(pt, nth(1, ins), sv)
+            } else if xaBeLeafProvTrackedP(sv) != nil {
+                return "fail"
+            } else {
+                return pt
+            }
         }
     } else if ((op == "str-x" || op == "str-d") && nth(2, ins) == 31) {
-        return xaBeLeafProvSet(pt, nth(3, ins) - raS, (op == "str-x" ? pt[nth(1, ins)] : nil))
+        let off = ((raS > 256 && numberp(nth(3, ins))) ? nth(3, ins) - raS : 0)
+        if off >= 0 {
+            return "fail"
+        } else {
+            return xaBeLeafProvSet(pt, off, (op == "str-x" ? pt[nth(1, ins)] : nil))
+        }
     } else if ((op == "ldr-x" || op == "ldr-w" || op == "ldrsw-x" || op == "ldr-b" || op == "ldr-d") &&
         nth(2, ins) == 29 &&
         nth(3, ins) >= 16) {
@@ -2020,8 +2050,8 @@ func xaBeLeafProvStepA64(_ ins: Any?, _ pt: Any?, _ ffiP: Any?, _ alSz: Any?, _ 
     } else if op == "adr-lbl-add" {
         return xaBeLeafProvSet(pt, nth(1, ins), "ro")
     } else if (op == "sub-i" && nth(2, ins) == 29) {
-        let d = 0 - nth(3, ins)
-        let r0 = hi - d
+        let d = ((numberp(nth(3, ins)) && nth(3, ins) > 0) ? 0 - nth(3, ins) : 0)
+        let r0 = (d < 0 ? hi - d : 0)
         let rem = (alSz < r0 ? alSz : r0)
         if rem < 1 {
             return "fail"

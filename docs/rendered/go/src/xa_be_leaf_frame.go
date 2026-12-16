@@ -2118,8 +2118,10 @@ func xaBeLeafProvIdxOkP(pt any, tb any, ti any, disp any, sc any, sz any, storeP
 		return nil
 	} else if (alTruthy(xaBeLeafProvTrackedP(tb)) && alTruthy(xaBeLeafProvTrackedP(ti))) {
 		return nil
-	} else if (alEq(tb, alSym("ro")) || alEq(ti, alSym("ro"))) {
+	} else if alEq(tb, alSym("ro")) {
 		return (!alTruthy(storeP))
+	} else if alEq(ti, alSym("ro")) {
+		return ((!alTruthy(storeP)) && (sc == 1))
 	} else if (pairp(tb) && alEq(alHead(tb), alSym("al"))) {
 		d := nth(1, tb)
 		rem := nth(2, tb)
@@ -2239,8 +2241,14 @@ func xaBeLeafProvComb(t1 any, t2 any, disp any, sc any) any {
 		return alSym("bad-al")
 	} else if (alTruthy(xaBeLeafProvTrackedP(t1)) && alTruthy(xaBeLeafProvTrackedP(t2))) {
 		return alSym("bad-al")
-	} else if (alEq(t1, alSym("ro")) || alEq(t2, alSym("ro"))) {
+	} else if alEq(t1, alSym("ro")) {
 		return alSym("ro")
+	} else if alEq(t2, alSym("ro")) {
+		if (sc == 1) {
+			return alSym("ro")
+		} else {
+			return alSym("bad-al")
+		}
 	} else if (pairp(t1) && alEq(alHead(t1), alSym("al"))) {
 		if (pairp(t2) && alEq(alHead(t2), alSym("k"))) {
 			return xaBeLeafProvOff(t1, (disp + (alTail(t2) * sc)))
@@ -2445,6 +2453,12 @@ func xaBeLeafProvStepX64(ins any, pt any, ffiP any, alSz any, hi any) any {
 	op := func() any { if pairp(ins) { return alHead(ins) }; return nil }()
 	if (!numberp(op)) {
 		return pt
+	} else if (op == 21) {
+		if alTruthy(xaBeLeafProvTrackedP(alGet(pt, 0))) {
+			return alSym("fail")
+		} else {
+			return pt
+		}
 	} else if (((op == 2) || (op == 95)) &&
 		alEqual(nth(2, ins), 5) &&
 		numberp(nth(3, ins)) &&
@@ -2481,7 +2495,7 @@ func xaBeLeafProvStepX64(ins any, pt any, ffiP any, alSz any, hi any) any {
 			nth(1, ins),
 			func() any { if (numberp(nth(2, ins)) && (!(f64p(nth(2, ins))))) { return alCons(alSym("k"), nth(2, ins)) }; return nil }(),
 		)
-	} else if (((op == 27) || (op == 24)) && alEqual(nth(1, ins), nth(2, ins))) {
+	} else if (((op == 27) || (op == 24) || (op == 163)) && alEqual(nth(1, ins), nth(2, ins))) {
 		return xaBeLeafProvSet(pt, nth(1, ins), alCons(alSym("k"), 0))
 	} else if ((op == 79) || (op == 92)) {
 		if alTruthy(xaBeLeafProvTrackedP(alGet(pt, nth(2, ins)))) {
@@ -2493,7 +2507,7 @@ func xaBeLeafProvStepX64(ins any, pt any, ffiP any, alSz any, hi any) any {
 		return xaBeLeafProvSet(pt, nth(1, ins), alSym("ro"))
 	} else if ((op == 14) && alEqual(nth(2, ins), 5)) {
 		d := nth(3, ins)
-		r0 := alWrap((hi - d))
+		r0 := func() any { if (numberp(d) && (d < 0)) { return alWrap((hi - d)) }; return 0 }()
 		rem := func() any { if (alSz < r0) { return alSz }; return r0 }()
 		if (rem < 1) {
 			return alSym("fail")
@@ -2596,7 +2610,13 @@ func xaBeLeafProvStepX64(ins any, pt any, ffiP any, alSz any, hi any) any {
 // Single-instruction provenance transfer for AArch64 MIR.
 func xaBeLeafProvStepA64(ins any, pt any, ffiP any, alSz any, hi any, raS any) any {
 	op := func() any { if pairp(ins) { return alHead(ins) }; return nil }()
-	if ((alEq(op, alSym("ldur-x")) || alEq(op, alSym("ldur-d"))) &&
+	if alEq(op, alSym("ret")) {
+		if alTruthy(xaBeLeafProvTrackedP(alGet(pt, 0))) {
+			return alSym("fail")
+		} else {
+			return pt
+		}
+	} else if ((alEq(op, alSym("ldur-x")) || alEq(op, alSym("ldur-d"))) &&
 		alEqual(nth(2, ins), 29) &&
 		(nth(3, ins) < 0)) {
 		sv := alGet(pt, nth(3, ins))
@@ -2616,20 +2636,30 @@ func xaBeLeafProvStepA64(ins any, pt any, ffiP any, alSz any, hi any, raS any) a
 			func() any { if alEq(op, alSym("stur-x")) { return alGet(pt, nth(1, ins)) }; return nil }(),
 		)
 	} else if ((alEq(op, alSym("ldr-x")) || alEq(op, alSym("ldr-d"))) && alEqual(nth(2, ins), 31)) {
-		sv := alGet(pt, alWrap((nth(3, ins) - raS)))
-		if alEq(op, alSym("ldr-x")) {
-			return xaBeLeafProvSet(pt, nth(1, ins), sv)
-		} else if alTruthy(xaBeLeafProvTrackedP(sv)) {
+		off := func() any { if ((raS > 256) && numberp(nth(3, ins))) { return alWrap((nth(3, ins) - raS)) }; return 0 }()
+		if (off >= 0) {
 			return alSym("fail")
 		} else {
-			return pt
+			sv := alGet(pt, off)
+			if alEq(op, alSym("ldr-x")) {
+				return xaBeLeafProvSet(pt, nth(1, ins), sv)
+			} else if alTruthy(xaBeLeafProvTrackedP(sv)) {
+				return alSym("fail")
+			} else {
+				return pt
+			}
 		}
 	} else if ((alEq(op, alSym("str-x")) || alEq(op, alSym("str-d"))) && alEqual(nth(2, ins), 31)) {
-		return xaBeLeafProvSet(
-			pt,
-			alWrap((nth(3, ins) - raS)),
-			func() any { if alEq(op, alSym("str-x")) { return alGet(pt, nth(1, ins)) }; return nil }(),
-		)
+		off := func() any { if ((raS > 256) && numberp(nth(3, ins))) { return alWrap((nth(3, ins) - raS)) }; return 0 }()
+		if (off >= 0) {
+			return alSym("fail")
+		} else {
+			return xaBeLeafProvSet(
+				pt,
+				off,
+				func() any { if alEq(op, alSym("str-x")) { return alGet(pt, nth(1, ins)) }; return nil }(),
+			)
+		}
 	} else if ((alEq(op, alSym("ldr-x")) ||
 			alEq(op, alSym("ldr-w")) ||
 			alEq(op, alSym("ldrsw-x")) ||
@@ -2653,8 +2683,8 @@ func xaBeLeafProvStepA64(ins any, pt any, ffiP any, alSz any, hi any, raS any) a
 	} else if alEq(op, alSym("adr-lbl-add")) {
 		return xaBeLeafProvSet(pt, nth(1, ins), alSym("ro"))
 	} else if (alEq(op, alSym("sub-i")) && alEqual(nth(2, ins), 29)) {
-		d := alWrap((0 - nth(3, ins)))
-		r0 := alWrap((hi - d))
+		d := func() any { if (numberp(nth(3, ins)) && (nth(3, ins) > 0)) { return alWrap((0 - nth(3, ins))) }; return 0 }()
+		r0 := func() any { if (d < 0) { return alWrap((hi - d)) }; return 0 }()
 		rem := func() any { if (alSz < r0) { return alSz }; return r0 }()
 		if (rem < 1) {
 			return alSym("fail")

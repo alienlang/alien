@@ -1968,76 +1968,40 @@ xa_be_leaf_prov_idx_ok_p(Pt, Tb, Ti, Disp, Sc, Sz, StoreP, FfiP) ->
         true -> nil;
         false -> case (al_truthy(xa_be_leaf_prov_tracked_p(Tb)) andalso al_truthy(xa_be_leaf_prov_tracked_p(Ti))) of
             true -> nil;
-            false -> case ((Tb =:= ro) orelse (Ti =:= ro)) of
+            false -> case (Tb =:= ro) of
                 true -> (not al_truthy(StoreP));
-                false -> case ((is_list(Tb) andalso Tb =/= []) andalso (al_car(Tb) =:= al)) of
-                    true -> D = al_nth(1, Tb),
-                    Rem = al_nth(2, Tb),
-                    case ((is_list(Ti) andalso Ti =/= []) andalso (al_car(Ti) =:= k)) of
-                        true ->
-                            Eo = (Disp + (al_cdr(Ti) * Sc)),
-                            case (Eo >= 0) of
-                                true ->
-                                    case ((Eo + Sz) =< Rem) of
-                                        true ->
-                                            case StoreP of
-                                                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-                                                _ ->
-                                                    (not al_truthy(xa_be_leaf_prov_ovlp_spill_p(Pt, (D + Eo), ((D + Eo) + Sz), maps:keys(Pt))))
-                                            end;
-                                        false -> nil
-                                    end;
-                                false -> nil
-                            end;
-                        false ->
-                            case is_number(Disp) of
-                                true ->
-                                    case (Disp >= 0) of
-                                        true ->
-                                            case ((Disp + Sz) =< Rem) of
-                                                true ->
-                                                    case StoreP of
-                                                        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
-                                                        _ ->
-                                                            (not al_truthy(xa_be_leaf_prov_ovlp_spill_p(Pt, D, (D + Rem), maps:keys(Pt))))
-                                                    end;
-                                                false -> nil
-                                            end;
-                                        false -> nil
-                                    end;
-                                false -> nil
-                            end
-                    end;
-                    false -> case ((is_list(Ti) andalso Ti =/= []) andalso (al_car(Ti) =:= al)) of
-                        true -> D_1 = al_nth(1, Ti),
-                        Rem_1 = al_nth(2, Ti),
-                        case (not (Sc =:= 1)) of
-                            true -> nil;
-                            false -> case ((is_list(Tb) andalso Tb =/= []) andalso (al_car(Tb) =:= k)) of
-                                true -> Eo_1 = (Disp + al_cdr(Tb)),
-                                case (Eo_1 >= 0) of
+                false -> case (Ti =:= ro) of
+                    true -> ((not al_truthy(StoreP)) andalso (Sc =:= 1));
+                    false -> case ((is_list(Tb) andalso Tb =/= []) andalso (al_car(Tb) =:= al)) of
+                        true -> D = al_nth(1, Tb),
+                        Rem = al_nth(2, Tb),
+                        case ((is_list(Ti) andalso Ti =/= []) andalso (al_car(Ti) =:= k)) of
+                            true ->
+                                Eo = (Disp + (al_cdr(Ti) * Sc)),
+                                case (Eo >= 0) of
                                     true ->
-                                        case ((Eo_1 + Sz) =< Rem_1) of
+                                        case ((Eo + Sz) =< Rem) of
                                             true ->
                                                 case StoreP of
-                                                    AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                                                    AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
                                                     _ ->
-                                                        (not al_truthy(xa_be_leaf_prov_ovlp_spill_p(Pt, (D_1 + Eo_1), ((D_1 + Eo_1) + Sz), maps:keys(Pt))))
+                                                        (not al_truthy(xa_be_leaf_prov_ovlp_spill_p(Pt, (D + Eo), ((D + Eo) + Sz), maps:keys(Pt))))
                                                 end;
                                             false -> nil
                                         end;
                                     false -> nil
                                 end;
-                                false -> case is_number(Disp) of
+                            false ->
+                                case is_number(Disp) of
                                     true ->
                                         case (Disp >= 0) of
                                             true ->
-                                                case ((Disp + Sz) =< Rem_1) of
+                                                case ((Disp + Sz) =< Rem) of
                                                     true ->
                                                         case StoreP of
-                                                            AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
+                                                            AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
                                                             _ ->
-                                                                (not al_truthy(xa_be_leaf_prov_ovlp_spill_p(Pt, D_1, (D_1 + Rem_1), maps:keys(Pt))))
+                                                                (not al_truthy(xa_be_leaf_prov_ovlp_spill_p(Pt, D, (D + Rem), maps:keys(Pt))))
                                                         end;
                                                     false -> nil
                                                 end;
@@ -2045,9 +2009,48 @@ xa_be_leaf_prov_idx_ok_p(Pt, Tb, Ti, Disp, Sc, Sz, StoreP, FfiP) ->
                                         end;
                                     false -> nil
                                 end
-                            end
                         end;
-                        false -> FfiP
+                        false -> case ((is_list(Ti) andalso Ti =/= []) andalso (al_car(Ti) =:= al)) of
+                            true -> D_1 = al_nth(1, Ti),
+                            Rem_1 = al_nth(2, Ti),
+                            case (not (Sc =:= 1)) of
+                                true -> nil;
+                                false -> case ((is_list(Tb) andalso Tb =/= []) andalso (al_car(Tb) =:= k)) of
+                                    true -> Eo_1 = (Disp + al_cdr(Tb)),
+                                    case (Eo_1 >= 0) of
+                                        true ->
+                                            case ((Eo_1 + Sz) =< Rem_1) of
+                                                true ->
+                                                    case StoreP of
+                                                        AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                                                        _ ->
+                                                            (not al_truthy(xa_be_leaf_prov_ovlp_spill_p(Pt, (D_1 + Eo_1), ((D_1 + Eo_1) + Sz), maps:keys(Pt))))
+                                                    end;
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                    false -> case is_number(Disp) of
+                                        true ->
+                                            case (Disp >= 0) of
+                                                true ->
+                                                    case ((Disp + Sz) =< Rem_1) of
+                                                        true ->
+                                                            case StoreP of
+                                                                AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
+                                                                _ ->
+                                                                    (not al_truthy(xa_be_leaf_prov_ovlp_spill_p(Pt, D_1, (D_1 + Rem_1), maps:keys(Pt))))
+                                                            end;
+                                                        false -> nil
+                                                    end;
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end
+                                end
+                            end;
+                            false -> FfiP
+                        end
                     end
                 end
             end
@@ -2077,19 +2080,25 @@ xa_be_leaf_prov_comb(T1, T2, Disp, Sc) ->
         true -> 'bad-al';
         false -> case (al_truthy(xa_be_leaf_prov_tracked_p(T1)) andalso al_truthy(xa_be_leaf_prov_tracked_p(T2))) of
             true -> 'bad-al';
-            false -> case ((T1 =:= ro) orelse (T2 =:= ro)) of
+            false -> case (T1 =:= ro) of
                 true -> ro;
-                false -> case ((is_list(T1) andalso T1 =/= []) andalso (al_car(T1) =:= al)) of
-                    true -> case ((is_list(T2) andalso T2 =/= []) andalso (al_car(T2) =:= k)) of
-                        true -> xa_be_leaf_prov_off(T1, (Disp + (al_cdr(T2) * Sc)));
+                false -> case (T2 =:= ro) of
+                    true -> case (Sc =:= 1) of
+                        true -> ro;
                         false -> 'bad-al'
                     end;
-                    false -> case ((is_list(T2) andalso T2 =/= []) andalso (al_car(T2) =:= al)) of
-                        true -> case ((Sc =:= 1) andalso (is_list(T1) andalso T1 =/= []) andalso (al_car(T1) =:= k)) of
-                            true -> xa_be_leaf_prov_off(T2, (Disp + al_cdr(T1)));
+                    false -> case ((is_list(T1) andalso T1 =/= []) andalso (al_car(T1) =:= al)) of
+                        true -> case ((is_list(T2) andalso T2 =/= []) andalso (al_car(T2) =:= k)) of
+                            true -> xa_be_leaf_prov_off(T1, (Disp + (al_cdr(T2) * Sc)));
                             false -> 'bad-al'
                         end;
-                        false -> nil
+                        false -> case ((is_list(T2) andalso T2 =/= []) andalso (al_car(T2) =:= al)) of
+                            true -> case ((Sc =:= 1) andalso (is_list(T1) andalso T1 =/= []) andalso (al_car(T1) =:= k)) of
+                                true -> xa_be_leaf_prov_off(T2, (Disp + al_cdr(T1)));
+                                false -> 'bad-al'
+                            end;
+                            false -> nil
+                        end
                     end
                 end
             end
@@ -2289,160 +2298,170 @@ xa_be_leaf_prov_step_x64(Ins, Pt, FfiP, AlSz, Hi) ->
     end,
     case (not is_number(Op)) of
         true -> Pt;
-        false -> case (((Op =:= 2) orelse (Op =:= 95)) andalso
-            (al_nth(2, Ins) =:= 5) andalso
-            is_number(al_nth(3, Ins)) andalso
-            (al_nth(3, Ins) < 0)) of
-            true -> Sv = maps:get(al_nth(3, Ins), Pt, nil),
-            case (Op =:= 2) of
-                true -> xa_be_leaf_prov_set(Pt, al_nth(1, Ins), Sv);
-                false -> case al_truthy(xa_be_leaf_prov_tracked_p(Sv)) of
-                    true -> fail;
-                    false -> Pt
-                end
+        false -> case (Op =:= 21) of
+            true -> case al_truthy(xa_be_leaf_prov_tracked_p(maps:get(0, Pt, nil))) of
+                true -> fail;
+                false -> Pt
             end;
-            false -> case (((Op =:= 3) orelse (Op =:= 96) orelse (Op =:= 142)) andalso
-                (al_nth(1, Ins) =:= 5) andalso
-                is_number(al_nth(2, Ins)) andalso
-                (al_nth(2, Ins) < 0)) of
-                true -> xa_be_leaf_prov_set(
-                    Pt,
-                    al_nth(2, Ins),
-                    case (Op =:= 3) of
-                        true -> maps:get(al_nth(3, Ins), Pt, nil);
-                        false -> nil
+            false -> case (((Op =:= 2) orelse (Op =:= 95)) andalso
+                (al_nth(2, Ins) =:= 5) andalso
+                is_number(al_nth(3, Ins)) andalso
+                (al_nth(3, Ins) < 0)) of
+                true -> Sv = maps:get(al_nth(3, Ins), Pt, nil),
+                case (Op =:= 2) of
+                    true -> xa_be_leaf_prov_set(Pt, al_nth(1, Ins), Sv);
+                    false -> case al_truthy(xa_be_leaf_prov_tracked_p(Sv)) of
+                        true -> fail;
+                        false -> Pt
                     end
-                );
-                false -> case (((Op =:= 2) orelse (Op =:= 38) orelse (Op =:= 95) orelse (Op =:= 135)) andalso
-                    (al_nth(2, Ins) =:= 5) andalso
-                    is_number(al_nth(3, Ins)) andalso
-                    (al_nth(3, Ins) >= 16)) of
-                    true -> case (Op =:= 95) of
-                        true -> Pt;
-                        false -> xa_be_leaf_prov_set(Pt, al_nth(1, Ins), nil)
-                    end;
-                    false -> case (Op =:= 4) of
-                        true -> xa_be_leaf_prov_set(
-                            Pt,
-                            al_nth(1, Ins),
-                            case (is_number(al_nth(2, Ins)) andalso (not is_float(al_nth(2, Ins)))) of
-                                true -> al_cons(k, al_nth(2, Ins));
-                                false -> nil
-                            end
-                        );
-                        false -> case (((Op =:= 27) orelse (Op =:= 24)) andalso (al_nth(1, Ins) =:= al_nth(2, Ins))) of
-                            true -> xa_be_leaf_prov_set(Pt, al_nth(1, Ins), al_cons(k, 0));
-                            false -> case ((Op =:= 79) orelse (Op =:= 92)) of
-                                true -> case al_truthy(xa_be_leaf_prov_tracked_p(maps:get(al_nth(2, Ins), Pt, nil))) of
-                                    true -> fail;
-                                    false -> Pt
-                                end;
-                                false -> case (Op =:= 15) of
-                                    true -> xa_be_leaf_prov_set(Pt, al_nth(1, Ins), ro);
-                                    false -> case ((Op =:= 14) andalso (al_nth(2, Ins) =:= 5)) of
-                                        true -> D = al_nth(3, Ins),
-                                        R0 = al_wrap((Hi - D)),
-                                        Rem = case (AlSz < R0) of
-                                            true -> AlSz;
-                                            false -> R0
-                                        end,
-                                        case (Rem < 1) of
-                                            true -> fail;
-                                            false -> xa_be_leaf_prov_set(Pt, al_nth(1, Ins), [al, D, Rem])
-                                        end;
-                                        false -> case (Op =:= 1) of
-                                            true -> xa_be_leaf_prov_set(Pt, al_nth(1, Ins), maps:get(al_nth(2, Ins), Pt, nil));
-                                            false -> case (Op =:= 11) of
-                                                true -> xa_be_leaf_prov_set(
-                                                    Pt,
-                                                    al_nth(1, Ins),
-                                                    xa_be_leaf_prov_off(maps:get(al_nth(1, Ins), Pt, nil), al_nth(2, Ins))
-                                                );
-                                                false -> case (Op =:= 14) of
+                end;
+                false -> case (((Op =:= 3) orelse (Op =:= 96) orelse (Op =:= 142)) andalso
+                    (al_nth(1, Ins) =:= 5) andalso
+                    is_number(al_nth(2, Ins)) andalso
+                    (al_nth(2, Ins) < 0)) of
+                    true -> xa_be_leaf_prov_set(
+                        Pt,
+                        al_nth(2, Ins),
+                        case (Op =:= 3) of
+                            true -> maps:get(al_nth(3, Ins), Pt, nil);
+                            false -> nil
+                        end
+                    );
+                    false -> case (((Op =:= 2) orelse (Op =:= 38) orelse (Op =:= 95) orelse (Op =:= 135)) andalso
+                        (al_nth(2, Ins) =:= 5) andalso
+                        is_number(al_nth(3, Ins)) andalso
+                        (al_nth(3, Ins) >= 16)) of
+                        true -> case (Op =:= 95) of
+                            true -> Pt;
+                            false -> xa_be_leaf_prov_set(Pt, al_nth(1, Ins), nil)
+                        end;
+                        false -> case (Op =:= 4) of
+                            true -> xa_be_leaf_prov_set(
+                                Pt,
+                                al_nth(1, Ins),
+                                case (is_number(al_nth(2, Ins)) andalso (not is_float(al_nth(2, Ins)))) of
+                                    true -> al_cons(k, al_nth(2, Ins));
+                                    false -> nil
+                                end
+                            );
+                            false -> case (((Op =:= 27) orelse (Op =:= 24) orelse (Op =:= 163)) andalso
+                                (al_nth(1, Ins) =:= al_nth(2, Ins))) of
+                                true -> xa_be_leaf_prov_set(Pt, al_nth(1, Ins), al_cons(k, 0));
+                                false -> case ((Op =:= 79) orelse (Op =:= 92)) of
+                                    true -> case al_truthy(xa_be_leaf_prov_tracked_p(maps:get(al_nth(2, Ins), Pt, nil))) of
+                                        true -> fail;
+                                        false -> Pt
+                                    end;
+                                    false -> case (Op =:= 15) of
+                                        true -> xa_be_leaf_prov_set(Pt, al_nth(1, Ins), ro);
+                                        false -> case ((Op =:= 14) andalso (al_nth(2, Ins) =:= 5)) of
+                                            true -> D = al_nth(3, Ins),
+                                            R0 = case (is_number(D) andalso (D < 0)) of
+                                                true -> al_wrap((Hi - D));
+                                                false -> 0
+                                            end,
+                                            Rem = case (AlSz < R0) of
+                                                true -> AlSz;
+                                                false -> R0
+                                            end,
+                                            case (Rem < 1) of
+                                                true -> fail;
+                                                false -> xa_be_leaf_prov_set(Pt, al_nth(1, Ins), [al, D, Rem])
+                                            end;
+                                            false -> case (Op =:= 1) of
+                                                true -> xa_be_leaf_prov_set(Pt, al_nth(1, Ins), maps:get(al_nth(2, Ins), Pt, nil));
+                                                false -> case (Op =:= 11) of
                                                     true -> xa_be_leaf_prov_set(
                                                         Pt,
                                                         al_nth(1, Ins),
-                                                        xa_be_leaf_prov_off(maps:get(al_nth(2, Ins), Pt, nil), al_nth(3, Ins))
+                                                        xa_be_leaf_prov_off(maps:get(al_nth(1, Ins), Pt, nil), al_nth(2, Ins))
                                                     );
-                                                    false -> case (Op =:= 23) of
+                                                    false -> case (Op =:= 14) of
                                                         true -> xa_be_leaf_prov_set(
                                                             Pt,
                                                             al_nth(1, Ins),
-                                                            xa_be_leaf_prov_comb(maps:get(al_nth(1, Ins), Pt, nil), maps:get(al_nth(2, Ins), Pt, nil), 0, 1)
+                                                            xa_be_leaf_prov_off(maps:get(al_nth(2, Ins), Pt, nil), al_nth(3, Ins))
                                                         );
-                                                        false -> case (Op =:= 148) of
+                                                        false -> case (Op =:= 23) of
                                                             true -> xa_be_leaf_prov_set(
                                                                 Pt,
                                                                 al_nth(1, Ins),
-                                                                xa_be_leaf_prov_comb(
-                                                                    maps:get(al_nth(2, Ins), Pt, nil),
-                                                                    maps:get(al_nth(3, Ins), Pt, nil),
-                                                                    al_nth(5, Ins),
-                                                                    al_wrap((1 bsl (al_nth(4, Ins) band 63)))
-                                                                )
+                                                                xa_be_leaf_prov_comb(maps:get(al_nth(1, Ins), Pt, nil), maps:get(al_nth(2, Ins), Pt, nil), 0, 1)
                                                             );
-                                                            false -> case Op of
-                                                                AlCase_1 when AlCase_1 =:= 2; AlCase_1 =:= 38; AlCase_1 =:= 135; AlCase_1 =:= 143; AlCase_1 =:= 245; AlCase_1 =:= 95; AlCase_1 =:= 114 -> case al_truthy(xa_be_leaf_prov_mem_ok_p(
+                                                            false -> case (Op =:= 148) of
+                                                                true -> xa_be_leaf_prov_set(
                                                                     Pt,
-                                                                    maps:get(al_nth(2, Ins), Pt, nil),
-                                                                    al_nth(3, Ins),
-                                                                    xa_be_leaf_x64_mem_sz(Op),
-                                                                    nil,
-                                                                    FfiP
-                                                                )) of
-                                                                    true -> xa_be_leaf_prov_kill_ws(Pt, xa_be_leaf_x64_gw(Ins), nil);
-                                                                    false -> fail
-                                                                end;
-                                                                AlCase_2 when AlCase_2 =:= 40; AlCase_2 =:= 42; AlCase_2 =:= 44; AlCase_2 =:= 120; AlCase_2 =:= 187; AlCase_2 =:= 246; AlCase_2 =:= 247; AlCase_2 =:= 196; AlCase_2 =:= 197 -> case al_truthy(xa_be_leaf_prov_idx_ok_p(
-                                                                    Pt,
-                                                                    maps:get(al_nth(2, Ins), Pt, nil),
-                                                                    maps:get(al_nth(3, Ins), Pt, nil),
-                                                                    xa_be_x64_leaf_idx_disp(Ins),
-                                                                    xa_be_leaf_x64_sib_sc(Ins, Op),
-                                                                    xa_be_leaf_x64_mem_sz(Op),
-                                                                    nil,
-                                                                    FfiP
-                                                                )) of
-                                                                    true -> xa_be_leaf_prov_kill_ws(Pt, xa_be_leaf_x64_gw(Ins), nil);
-                                                                    false -> fail
-                                                                end;
-                                                                AlCase_3 when AlCase_3 =:= 3; AlCase_3 =:= 39; AlCase_3 =:= 136; AlCase_3 =:= 144; AlCase_3 =:= 142; AlCase_3 =:= 96; AlCase_3 =:= 115 -> Tb = maps:get(al_nth(1, Ins), Pt, nil),
-                                                                Vtr = case ((Op =:= 3) orelse (Op =:= 39) orelse (Op =:= 136) orelse (Op =:= 144)) of
-                                                                    true ->
-                                                                        xa_be_leaf_prov_tracked_p(maps:get(al_nth(3, Ins), Pt, nil));
-                                                                    false -> nil
-                                                                end,
-                                                                case ((not al_truthy(Vtr)) andalso
-                                                                    al_truthy(xa_be_leaf_prov_mem_ok_p(Pt, Tb, al_nth(2, Ins), xa_be_leaf_x64_mem_sz(Op), true, FfiP))) of
-                                                                    true ->
-                                                                        case ((is_list(Tb) andalso Tb =/= []) andalso (al_car(Tb) =:= al)) of
-                                                                            true -> xa_be_leaf_prov_clr_spills(Pt, maps:keys(Pt));
-                                                                            false -> Pt
-                                                                        end;
-                                                                    false -> fail
-                                                                end;
-                                                                AlCase_4 when AlCase_4 =:= 41; AlCase_4 =:= 43; AlCase_4 =:= 45; AlCase_4 =:= 188; AlCase_4 =:= 248 -> Tb_1 = maps:get(al_nth(1, Ins), Pt, nil),
-                                                                Ti = maps:get(al_nth(2, Ins), Pt, nil),
-                                                                case ((not al_truthy(xa_be_leaf_prov_tracked_p(maps:get(al_nth(3, Ins), Pt, nil)))) andalso
-                                                                    al_truthy(xa_be_leaf_prov_idx_ok_p(
+                                                                    al_nth(1, Ins),
+                                                                    xa_be_leaf_prov_comb(
+                                                                        maps:get(al_nth(2, Ins), Pt, nil),
+                                                                        maps:get(al_nth(3, Ins), Pt, nil),
+                                                                        al_nth(5, Ins),
+                                                                        al_wrap((1 bsl (al_nth(4, Ins) band 63)))
+                                                                    )
+                                                                );
+                                                                false -> case Op of
+                                                                    AlCase_1 when AlCase_1 =:= 2; AlCase_1 =:= 38; AlCase_1 =:= 135; AlCase_1 =:= 143; AlCase_1 =:= 245; AlCase_1 =:= 95; AlCase_1 =:= 114 -> case al_truthy(xa_be_leaf_prov_mem_ok_p(
                                                                         Pt,
-                                                                        Tb_1,
-                                                                        Ti,
+                                                                        maps:get(al_nth(2, Ins), Pt, nil),
+                                                                        al_nth(3, Ins),
+                                                                        xa_be_leaf_x64_mem_sz(Op),
+                                                                        nil,
+                                                                        FfiP
+                                                                    )) of
+                                                                        true -> xa_be_leaf_prov_kill_ws(Pt, xa_be_leaf_x64_gw(Ins), nil);
+                                                                        false -> fail
+                                                                    end;
+                                                                    AlCase_2 when AlCase_2 =:= 40; AlCase_2 =:= 42; AlCase_2 =:= 44; AlCase_2 =:= 120; AlCase_2 =:= 187; AlCase_2 =:= 246; AlCase_2 =:= 247; AlCase_2 =:= 196; AlCase_2 =:= 197 -> case al_truthy(xa_be_leaf_prov_idx_ok_p(
+                                                                        Pt,
+                                                                        maps:get(al_nth(2, Ins), Pt, nil),
+                                                                        maps:get(al_nth(3, Ins), Pt, nil),
                                                                         xa_be_x64_leaf_idx_disp(Ins),
                                                                         xa_be_leaf_x64_sib_sc(Ins, Op),
                                                                         xa_be_leaf_x64_mem_sz(Op),
-                                                                        true,
+                                                                        nil,
                                                                         FfiP
-                                                                    ))) of
-                                                                    true ->
-                                                                        case (((is_list(Tb_1) andalso Tb_1 =/= []) andalso (al_car(Tb_1) =:= al)) orelse
-                                                                            ((is_list(Ti) andalso Ti =/= []) andalso (al_car(Ti) =:= al))) of
-                                                                            true -> xa_be_leaf_prov_clr_spills(Pt, maps:keys(Pt));
-                                                                            false -> Pt
-                                                                        end;
-                                                                    false -> fail
-                                                                end;
-                                                                _ -> xa_be_leaf_prov_kill(Pt, Ins, "x86-64")
+                                                                    )) of
+                                                                        true -> xa_be_leaf_prov_kill_ws(Pt, xa_be_leaf_x64_gw(Ins), nil);
+                                                                        false -> fail
+                                                                    end;
+                                                                    AlCase_3 when AlCase_3 =:= 3; AlCase_3 =:= 39; AlCase_3 =:= 136; AlCase_3 =:= 144; AlCase_3 =:= 142; AlCase_3 =:= 96; AlCase_3 =:= 115 -> Tb = maps:get(al_nth(1, Ins), Pt, nil),
+                                                                    Vtr = case ((Op =:= 3) orelse (Op =:= 39) orelse (Op =:= 136) orelse (Op =:= 144)) of
+                                                                        true ->
+                                                                            xa_be_leaf_prov_tracked_p(maps:get(al_nth(3, Ins), Pt, nil));
+                                                                        false -> nil
+                                                                    end,
+                                                                    case ((not al_truthy(Vtr)) andalso
+                                                                        al_truthy(xa_be_leaf_prov_mem_ok_p(Pt, Tb, al_nth(2, Ins), xa_be_leaf_x64_mem_sz(Op), true, FfiP))) of
+                                                                        true ->
+                                                                            case ((is_list(Tb) andalso Tb =/= []) andalso (al_car(Tb) =:= al)) of
+                                                                                true -> xa_be_leaf_prov_clr_spills(Pt, maps:keys(Pt));
+                                                                                false -> Pt
+                                                                            end;
+                                                                        false -> fail
+                                                                    end;
+                                                                    AlCase_4 when AlCase_4 =:= 41; AlCase_4 =:= 43; AlCase_4 =:= 45; AlCase_4 =:= 188; AlCase_4 =:= 248 -> Tb_1 = maps:get(al_nth(1, Ins), Pt, nil),
+                                                                    Ti = maps:get(al_nth(2, Ins), Pt, nil),
+                                                                    case ((not al_truthy(xa_be_leaf_prov_tracked_p(maps:get(al_nth(3, Ins), Pt, nil)))) andalso
+                                                                        al_truthy(xa_be_leaf_prov_idx_ok_p(
+                                                                            Pt,
+                                                                            Tb_1,
+                                                                            Ti,
+                                                                            xa_be_x64_leaf_idx_disp(Ins),
+                                                                            xa_be_leaf_x64_sib_sc(Ins, Op),
+                                                                            xa_be_leaf_x64_mem_sz(Op),
+                                                                            true,
+                                                                            FfiP
+                                                                        ))) of
+                                                                        true ->
+                                                                            case (((is_list(Tb_1) andalso Tb_1 =/= []) andalso (al_car(Tb_1) =:= al)) orelse
+                                                                                ((is_list(Ti) andalso Ti =/= []) andalso (al_car(Ti) =:= al))) of
+                                                                                true -> xa_be_leaf_prov_clr_spills(Pt, maps:keys(Pt));
+                                                                                false -> Pt
+                                                                            end;
+                                                                        false -> fail
+                                                                    end;
+                                                                    _ -> xa_be_leaf_prov_kill(Pt, Ins, "x86-64")
+                                                                end
                                                             end
                                                         end
                                                     end
@@ -2465,198 +2484,226 @@ xa_be_leaf_prov_step_a64(Ins, Pt, FfiP, AlSz, Hi, RaS) ->
         true -> al_car(Ins);
         false -> nil
     end,
-    case (((Op =:= 'ldur-x') orelse (Op =:= 'ldur-d')) andalso
-        (al_nth(2, Ins) =:= 29) andalso
-        (al_nth(3, Ins) < 0)) of
-        true -> Sv = maps:get(al_nth(3, Ins), Pt, nil),
-        case (Op =:= 'ldur-x') of
-            true -> xa_be_leaf_prov_set(Pt, al_nth(1, Ins), Sv);
-            false -> case al_truthy(xa_be_leaf_prov_tracked_p(Sv)) of
-                true -> fail;
-                false -> Pt
-            end
+    case (Op =:= ret) of
+        true -> case al_truthy(xa_be_leaf_prov_tracked_p(maps:get(0, Pt, nil))) of
+            true -> fail;
+            false -> Pt
         end;
-        false -> case (((Op =:= 'stur-x') orelse (Op =:= 'stur-d')) andalso
+        false -> case (((Op =:= 'ldur-x') orelse (Op =:= 'ldur-d')) andalso
             (al_nth(2, Ins) =:= 29) andalso
             (al_nth(3, Ins) < 0)) of
-            true -> xa_be_leaf_prov_set(
-                Pt,
-                al_nth(3, Ins),
-                case (Op =:= 'stur-x') of
-                    true -> maps:get(al_nth(1, Ins), Pt, nil);
-                    false -> nil
+            true -> Sv = maps:get(al_nth(3, Ins), Pt, nil),
+            case (Op =:= 'ldur-x') of
+                true -> xa_be_leaf_prov_set(Pt, al_nth(1, Ins), Sv);
+                false -> case al_truthy(xa_be_leaf_prov_tracked_p(Sv)) of
+                    true -> fail;
+                    false -> Pt
                 end
-            );
-            false -> case (((Op =:= 'ldr-x') orelse (Op =:= 'ldr-d')) andalso (al_nth(2, Ins) =:= 31)) of
-                true -> Sv_1 = maps:get(al_wrap((al_nth(3, Ins) - RaS)), Pt, nil),
-                case (Op =:= 'ldr-x') of
-                    true -> xa_be_leaf_prov_set(Pt, al_nth(1, Ins), Sv_1);
-                    false -> case al_truthy(xa_be_leaf_prov_tracked_p(Sv_1)) of
-                        true -> fail;
-                        false -> Pt
+            end;
+            false -> case (((Op =:= 'stur-x') orelse (Op =:= 'stur-d')) andalso
+                (al_nth(2, Ins) =:= 29) andalso
+                (al_nth(3, Ins) < 0)) of
+                true -> xa_be_leaf_prov_set(
+                    Pt,
+                    al_nth(3, Ins),
+                    case (Op =:= 'stur-x') of
+                        true -> maps:get(al_nth(1, Ins), Pt, nil);
+                        false -> nil
                     end
-                end;
-                false -> case (((Op =:= 'str-x') orelse (Op =:= 'str-d')) andalso (al_nth(2, Ins) =:= 31)) of
-                    true -> xa_be_leaf_prov_set(
-                        Pt,
-                        al_wrap((al_nth(3, Ins) - RaS)),
-                        case (Op =:= 'str-x') of
-                            true -> maps:get(al_nth(1, Ins), Pt, nil);
-                            false -> nil
-                        end
-                    );
-                    false -> case (((Op =:= 'ldr-x') orelse
-                            (Op =:= 'ldr-w') orelse
-                            (Op =:= 'ldrsw-x') orelse
-                            (Op =:= 'ldr-b') orelse
-                            (Op =:= 'ldr-d')) andalso
-                        (al_nth(2, Ins) =:= 29) andalso
-                        (al_nth(3, Ins) >= 16)) of
-                        true -> xa_be_leaf_prov_kill_ws(Pt, xa_be_a64_leaf_gw(Ins), nil);
-                        false -> case (Op =:= movz) of
-                            true -> xa_be_leaf_prov_set(
-                                Pt,
-                                al_nth(1, Ins),
-                                case (is_number(al_nth(2, Ins)) andalso (al_nth(3, Ins) =:= 0)) of
-                                    true -> al_cons(k, al_nth(2, Ins));
-                                    false -> nil
-                                end
-                            );
-                            false -> case ((Op =:= 'fmov-dx') orelse (Op =:= 'scvtf-dx')) of
-                                true -> case al_truthy(xa_be_leaf_prov_tracked_p(maps:get(al_nth(2, Ins), Pt, nil))) of
+                );
+                false -> case (((Op =:= 'ldr-x') orelse (Op =:= 'ldr-d')) andalso (al_nth(2, Ins) =:= 31)) of
+                    true -> Off = case ((RaS > 256) andalso is_number(al_nth(3, Ins))) of
+                        true -> al_wrap((al_nth(3, Ins) - RaS));
+                        false -> 0
+                    end,
+                    case (Off >= 0) of
+                        true -> fail;
+                        false ->
+                            Sv_1 = maps:get(Off, Pt, nil),
+                            case (Op =:= 'ldr-x') of
+                                true -> xa_be_leaf_prov_set(Pt, al_nth(1, Ins), Sv_1);
+                                false -> case al_truthy(xa_be_leaf_prov_tracked_p(Sv_1)) of
                                     true -> fail;
                                     false -> Pt
-                                end;
-                                false -> case (Op =:= 'adr-lbl-add') of
-                                    true -> xa_be_leaf_prov_set(Pt, al_nth(1, Ins), ro);
-                                    false -> case ((Op =:= 'sub-i') andalso (al_nth(2, Ins) =:= 29)) of
-                                        true -> D = al_wrap((0 - al_nth(3, Ins))),
-                                        R0 = al_wrap((Hi - D)),
-                                        Rem = case (AlSz < R0) of
-                                            true -> AlSz;
-                                            false -> R0
-                                        end,
-                                        case (Rem < 1) of
-                                            true -> fail;
-                                            false -> xa_be_leaf_prov_set(Pt, al_nth(1, Ins), [al, D, Rem])
-                                        end;
-                                        false -> case (Op =:= 'mov-rr') of
-                                            true -> xa_be_leaf_prov_set(Pt, al_nth(1, Ins), maps:get(al_nth(2, Ins), Pt, nil));
-                                            false -> case (Op =:= 'add-i') of
-                                                true -> xa_be_leaf_prov_set(
-                                                    Pt,
-                                                    al_nth(1, Ins),
-                                                    xa_be_leaf_prov_off(maps:get(al_nth(2, Ins), Pt, nil), al_nth(3, Ins))
-                                                );
-                                                false -> case (Op =:= 'add-r') of
+                                end
+                            end
+                    end;
+                    false -> case (((Op =:= 'str-x') orelse (Op =:= 'str-d')) andalso (al_nth(2, Ins) =:= 31)) of
+                        true -> Off_1 = case ((RaS > 256) andalso is_number(al_nth(3, Ins))) of
+                            true -> al_wrap((al_nth(3, Ins) - RaS));
+                            false -> 0
+                        end,
+                        case (Off_1 >= 0) of
+                            true -> fail;
+                            false ->
+                                xa_be_leaf_prov_set(
+                                    Pt,
+                                    Off_1,
+                                    case (Op =:= 'str-x') of
+                                        true -> maps:get(al_nth(1, Ins), Pt, nil);
+                                        false -> nil
+                                    end
+                                )
+                        end;
+                        false -> case (((Op =:= 'ldr-x') orelse
+                                (Op =:= 'ldr-w') orelse
+                                (Op =:= 'ldrsw-x') orelse
+                                (Op =:= 'ldr-b') orelse
+                                (Op =:= 'ldr-d')) andalso
+                            (al_nth(2, Ins) =:= 29) andalso
+                            (al_nth(3, Ins) >= 16)) of
+                            true -> xa_be_leaf_prov_kill_ws(Pt, xa_be_a64_leaf_gw(Ins), nil);
+                            false -> case (Op =:= movz) of
+                                true -> xa_be_leaf_prov_set(
+                                    Pt,
+                                    al_nth(1, Ins),
+                                    case (is_number(al_nth(2, Ins)) andalso (al_nth(3, Ins) =:= 0)) of
+                                        true -> al_cons(k, al_nth(2, Ins));
+                                        false -> nil
+                                    end
+                                );
+                                false -> case ((Op =:= 'fmov-dx') orelse (Op =:= 'scvtf-dx')) of
+                                    true -> case al_truthy(xa_be_leaf_prov_tracked_p(maps:get(al_nth(2, Ins), Pt, nil))) of
+                                        true -> fail;
+                                        false -> Pt
+                                    end;
+                                    false -> case (Op =:= 'adr-lbl-add') of
+                                        true -> xa_be_leaf_prov_set(Pt, al_nth(1, Ins), ro);
+                                        false -> case ((Op =:= 'sub-i') andalso (al_nth(2, Ins) =:= 29)) of
+                                            true -> D = case (is_number(al_nth(3, Ins)) andalso (al_nth(3, Ins) > 0)) of
+                                                true -> al_wrap((0 - al_nth(3, Ins)));
+                                                false -> 0
+                                            end,
+                                            R0 = case (D < 0) of
+                                                true -> al_wrap((Hi - D));
+                                                false -> 0
+                                            end,
+                                            Rem = case (AlSz < R0) of
+                                                true -> AlSz;
+                                                false -> R0
+                                            end,
+                                            case (Rem < 1) of
+                                                true -> fail;
+                                                false -> xa_be_leaf_prov_set(Pt, al_nth(1, Ins), [al, D, Rem])
+                                            end;
+                                            false -> case (Op =:= 'mov-rr') of
+                                                true -> xa_be_leaf_prov_set(Pt, al_nth(1, Ins), maps:get(al_nth(2, Ins), Pt, nil));
+                                                false -> case (Op =:= 'add-i') of
                                                     true -> xa_be_leaf_prov_set(
                                                         Pt,
                                                         al_nth(1, Ins),
-                                                        xa_be_leaf_prov_comb(maps:get(al_nth(2, Ins), Pt, nil), maps:get(al_nth(3, Ins), Pt, nil), 0, 1)
+                                                        xa_be_leaf_prov_off(maps:get(al_nth(2, Ins), Pt, nil), al_nth(3, Ins))
                                                     );
-                                                    false -> case (Op =:= 'add-r-lsl') of
+                                                    false -> case (Op =:= 'add-r') of
                                                         true -> xa_be_leaf_prov_set(
                                                             Pt,
                                                             al_nth(1, Ins),
-                                                            xa_be_leaf_prov_comb(
-                                                                maps:get(al_nth(2, Ins), Pt, nil),
-                                                                maps:get(al_nth(3, Ins), Pt, nil),
-                                                                0,
-                                                                al_wrap((1 bsl (al_nth(4, Ins) band 63)))
-                                                            )
+                                                            xa_be_leaf_prov_comb(maps:get(al_nth(2, Ins), Pt, nil), maps:get(al_nth(3, Ins), Pt, nil), 0, 1)
                                                         );
-                                                        false -> case Op of
-                                                            AlCase_1 when AlCase_1 =:= 'ldr-x'; AlCase_1 =:= 'ldr-w'; AlCase_1 =:= 'ldrsw-x'; AlCase_1 =:= 'ldr-h'; AlCase_1 =:= 'ldrsh-x'; AlCase_1 =:= 'ldr-b'; AlCase_1 =:= 'ldrsb-x'; AlCase_1 =:= 'ldur-x'; AlCase_1 =:= 'ldur-w'; AlCase_1 =:= 'ldursw-x'; AlCase_1 =:= 'ldur-h'; AlCase_1 =:= 'ldursh-x'; AlCase_1 =:= 'ldur-b'; AlCase_1 =:= 'ldursb-x'; AlCase_1 =:= 'ldr-d'; AlCase_1 =:= 'ldr-s'; AlCase_1 =:= 'ldur-d'; AlCase_1 =:= 'ldur-s' -> case al_truthy(xa_be_leaf_prov_mem_ok_p(
+                                                        false -> case (Op =:= 'add-r-lsl') of
+                                                            true -> xa_be_leaf_prov_set(
                                                                 Pt,
-                                                                maps:get(al_nth(2, Ins), Pt, nil),
-                                                                al_nth(3, Ins),
-                                                                xa_be_a64_leaf_ldst_size(Op),
-                                                                nil,
-                                                                FfiP
-                                                            )) of
-                                                                true -> xa_be_leaf_prov_kill_ws(Pt, xa_be_a64_leaf_gw(Ins), nil);
-                                                                false -> fail
-                                                            end;
-                                                            AlCase_2 when AlCase_2 =:= 'ldr-rx'; AlCase_2 =:= 'ldr-rw'; AlCase_2 =:= 'ldr-rh'; AlCase_2 =:= 'ldr-rb'; AlCase_2 =:= 'ldrsw-rx'; AlCase_2 =:= 'ldrsh-rx'; AlCase_2 =:= 'ldrsb-rx'; AlCase_2 =:= 'ldr-rd'; AlCase_2 =:= 'ldr-rs' -> Sz = xa_be_a64_leaf_ldst_size(Op),
-                                                            case al_truthy(xa_be_leaf_prov_idx_ok_p(
-                                                                Pt,
-                                                                maps:get(al_nth(2, Ins), Pt, nil),
-                                                                maps:get(al_nth(3, Ins), Pt, nil),
-                                                                0,
-                                                                case (al_nth(4, Ins) =:= 1) of
-                                                                    true -> Sz;
-                                                                    false -> 1
-                                                                end,
-                                                                Sz,
-                                                                nil,
-                                                                FfiP
-                                                            )) of
-                                                                true -> xa_be_leaf_prov_kill_ws(Pt, xa_be_a64_leaf_gw(Ins), nil);
-                                                                false -> fail
-                                                            end;
-                                                            AlCase_3 when AlCase_3 =:= 'str-x'; AlCase_3 =:= 'str-w'; AlCase_3 =:= 'str-h'; AlCase_3 =:= 'str-b'; AlCase_3 =:= 'stur-x'; AlCase_3 =:= 'stur-w'; AlCase_3 =:= 'stur-h'; AlCase_3 =:= 'stur-b'; AlCase_3 =:= 'str-d'; AlCase_3 =:= 'str-s'; AlCase_3 =:= 'stur-d'; AlCase_3 =:= 'stur-s' -> Tb = maps:get(al_nth(2, Ins), Pt, nil),
-                                                            Vtr = case (not ((Op =:= 'str-d') orelse (Op =:= 'str-s') orelse (Op =:= 'stur-d') orelse (Op =:= 'stur-s'))) of
-                                                                true ->
-                                                                    xa_be_leaf_prov_tracked_p(maps:get(al_nth(1, Ins), Pt, nil));
-                                                                false -> nil
-                                                            end,
-                                                            case ((not al_truthy(Vtr)) andalso
-                                                                al_truthy(xa_be_leaf_prov_mem_ok_p(Pt, Tb, al_nth(3, Ins), xa_be_a64_leaf_ldst_size(Op), true, FfiP))) of
-                                                                true ->
-                                                                    case ((is_list(Tb) andalso Tb =/= []) andalso (al_car(Tb) =:= al)) of
-                                                                        true -> xa_be_leaf_prov_clr_spills(Pt, maps:keys(Pt));
-                                                                        false -> Pt
-                                                                    end;
-                                                                false -> fail
-                                                            end;
-                                                            AlCase_4 when AlCase_4 =:= 'str-rx'; AlCase_4 =:= 'str-rw'; AlCase_4 =:= 'str-rh'; AlCase_4 =:= 'str-rb'; AlCase_4 =:= 'str-rd'; AlCase_4 =:= 'str-rs' -> Tb_1 = maps:get(al_nth(2, Ins), Pt, nil),
-                                                            Ti = maps:get(al_nth(3, Ins), Pt, nil),
-                                                            Sz_1 = xa_be_a64_leaf_ldst_size(Op),
-                                                            Vtr_1 = case (not ((Op =:= 'str-rd') orelse (Op =:= 'str-rs'))) of
-                                                                true ->
-                                                                    xa_be_leaf_prov_tracked_p(maps:get(al_nth(1, Ins), Pt, nil));
-                                                                false -> nil
-                                                            end,
-                                                            case ((not al_truthy(Vtr_1)) andalso
-                                                                al_truthy(xa_be_leaf_prov_idx_ok_p(
+                                                                al_nth(1, Ins),
+                                                                xa_be_leaf_prov_comb(
+                                                                    maps:get(al_nth(2, Ins), Pt, nil),
+                                                                    maps:get(al_nth(3, Ins), Pt, nil),
+                                                                    0,
+                                                                    al_wrap((1 bsl (al_nth(4, Ins) band 63)))
+                                                                )
+                                                            );
+                                                            false -> case Op of
+                                                                AlCase_1 when AlCase_1 =:= 'ldr-x'; AlCase_1 =:= 'ldr-w'; AlCase_1 =:= 'ldrsw-x'; AlCase_1 =:= 'ldr-h'; AlCase_1 =:= 'ldrsh-x'; AlCase_1 =:= 'ldr-b'; AlCase_1 =:= 'ldrsb-x'; AlCase_1 =:= 'ldur-x'; AlCase_1 =:= 'ldur-w'; AlCase_1 =:= 'ldursw-x'; AlCase_1 =:= 'ldur-h'; AlCase_1 =:= 'ldursh-x'; AlCase_1 =:= 'ldur-b'; AlCase_1 =:= 'ldursb-x'; AlCase_1 =:= 'ldr-d'; AlCase_1 =:= 'ldr-s'; AlCase_1 =:= 'ldur-d'; AlCase_1 =:= 'ldur-s' -> case al_truthy(xa_be_leaf_prov_mem_ok_p(
                                                                     Pt,
-                                                                    Tb_1,
-                                                                    Ti,
+                                                                    maps:get(al_nth(2, Ins), Pt, nil),
+                                                                    al_nth(3, Ins),
+                                                                    xa_be_a64_leaf_ldst_size(Op),
+                                                                    nil,
+                                                                    FfiP
+                                                                )) of
+                                                                    true -> xa_be_leaf_prov_kill_ws(Pt, xa_be_a64_leaf_gw(Ins), nil);
+                                                                    false -> fail
+                                                                end;
+                                                                AlCase_2 when AlCase_2 =:= 'ldr-rx'; AlCase_2 =:= 'ldr-rw'; AlCase_2 =:= 'ldr-rh'; AlCase_2 =:= 'ldr-rb'; AlCase_2 =:= 'ldrsw-rx'; AlCase_2 =:= 'ldrsh-rx'; AlCase_2 =:= 'ldrsb-rx'; AlCase_2 =:= 'ldr-rd'; AlCase_2 =:= 'ldr-rs' -> Sz = xa_be_a64_leaf_ldst_size(Op),
+                                                                case al_truthy(xa_be_leaf_prov_idx_ok_p(
+                                                                    Pt,
+                                                                    maps:get(al_nth(2, Ins), Pt, nil),
+                                                                    maps:get(al_nth(3, Ins), Pt, nil),
                                                                     0,
                                                                     case (al_nth(4, Ins) =:= 1) of
-                                                                        true -> Sz_1;
+                                                                        true -> Sz;
                                                                         false -> 1
                                                                     end,
-                                                                    Sz_1,
-                                                                    true,
+                                                                    Sz,
+                                                                    nil,
                                                                     FfiP
-                                                                ))) of
-                                                                true ->
-                                                                    case (((is_list(Tb_1) andalso Tb_1 =/= []) andalso (al_car(Tb_1) =:= al)) orelse
-                                                                        ((is_list(Ti) andalso Ti =/= []) andalso (al_car(Ti) =:= al))) of
-                                                                        true -> xa_be_leaf_prov_clr_spills(Pt, maps:keys(Pt));
-                                                                        false -> Pt
-                                                                    end;
-                                                                false -> fail
-                                                            end;
-                                                            AlCase_5 when AlCase_5 =:= 'ldp-off'; AlCase_5 =:= 'stp-off' -> Tb_2 = maps:get(al_nth(3, Ins), Pt, nil),
-                                                            Sp = (Op =:= 'stp-off'),
-                                                            case (((not al_truthy(Sp)) orelse
-                                                                    ((not al_truthy(xa_be_leaf_prov_tracked_p(maps:get(al_nth(1, Ins), Pt, nil)))) andalso
-                                                                        (not al_truthy(xa_be_leaf_prov_tracked_p(maps:get(al_nth(2, Ins), Pt, nil)))))) andalso
-                                                                al_truthy(xa_be_leaf_prov_mem_ok_p(Pt, Tb_2, al_wrap((8 * al_nth(4, Ins))), 16, Sp, FfiP))) of
-                                                                true ->
-                                                                    case al_truthy(Sp) of
-                                                                        true ->
-                                                                            case ((is_list(Tb_2) andalso Tb_2 =/= []) andalso (al_car(Tb_2) =:= al)) of
-                                                                                true -> xa_be_leaf_prov_clr_spills(Pt, maps:keys(Pt));
-                                                                                false -> Pt
-                                                                            end;
-                                                                        false -> xa_be_leaf_prov_kill_ws(Pt, xa_be_a64_leaf_gw(Ins), nil)
-                                                                    end;
-                                                                false -> fail
-                                                            end;
-                                                            _ -> xa_be_leaf_prov_kill(Pt, Ins, "aarch64")
+                                                                )) of
+                                                                    true -> xa_be_leaf_prov_kill_ws(Pt, xa_be_a64_leaf_gw(Ins), nil);
+                                                                    false -> fail
+                                                                end;
+                                                                AlCase_3 when AlCase_3 =:= 'str-x'; AlCase_3 =:= 'str-w'; AlCase_3 =:= 'str-h'; AlCase_3 =:= 'str-b'; AlCase_3 =:= 'stur-x'; AlCase_3 =:= 'stur-w'; AlCase_3 =:= 'stur-h'; AlCase_3 =:= 'stur-b'; AlCase_3 =:= 'str-d'; AlCase_3 =:= 'str-s'; AlCase_3 =:= 'stur-d'; AlCase_3 =:= 'stur-s' -> Tb = maps:get(al_nth(2, Ins), Pt, nil),
+                                                                Vtr = case (not ((Op =:= 'str-d') orelse (Op =:= 'str-s') orelse (Op =:= 'stur-d') orelse (Op =:= 'stur-s'))) of
+                                                                    true ->
+                                                                        xa_be_leaf_prov_tracked_p(maps:get(al_nth(1, Ins), Pt, nil));
+                                                                    false -> nil
+                                                                end,
+                                                                case ((not al_truthy(Vtr)) andalso
+                                                                    al_truthy(xa_be_leaf_prov_mem_ok_p(Pt, Tb, al_nth(3, Ins), xa_be_a64_leaf_ldst_size(Op), true, FfiP))) of
+                                                                    true ->
+                                                                        case ((is_list(Tb) andalso Tb =/= []) andalso (al_car(Tb) =:= al)) of
+                                                                            true -> xa_be_leaf_prov_clr_spills(Pt, maps:keys(Pt));
+                                                                            false -> Pt
+                                                                        end;
+                                                                    false -> fail
+                                                                end;
+                                                                AlCase_4 when AlCase_4 =:= 'str-rx'; AlCase_4 =:= 'str-rw'; AlCase_4 =:= 'str-rh'; AlCase_4 =:= 'str-rb'; AlCase_4 =:= 'str-rd'; AlCase_4 =:= 'str-rs' -> Tb_1 = maps:get(al_nth(2, Ins), Pt, nil),
+                                                                Ti = maps:get(al_nth(3, Ins), Pt, nil),
+                                                                Sz_1 = xa_be_a64_leaf_ldst_size(Op),
+                                                                Vtr_1 = case (not ((Op =:= 'str-rd') orelse (Op =:= 'str-rs'))) of
+                                                                    true ->
+                                                                        xa_be_leaf_prov_tracked_p(maps:get(al_nth(1, Ins), Pt, nil));
+                                                                    false -> nil
+                                                                end,
+                                                                case ((not al_truthy(Vtr_1)) andalso
+                                                                    al_truthy(xa_be_leaf_prov_idx_ok_p(
+                                                                        Pt,
+                                                                        Tb_1,
+                                                                        Ti,
+                                                                        0,
+                                                                        case (al_nth(4, Ins) =:= 1) of
+                                                                            true -> Sz_1;
+                                                                            false -> 1
+                                                                        end,
+                                                                        Sz_1,
+                                                                        true,
+                                                                        FfiP
+                                                                    ))) of
+                                                                    true ->
+                                                                        case (((is_list(Tb_1) andalso Tb_1 =/= []) andalso (al_car(Tb_1) =:= al)) orelse
+                                                                            ((is_list(Ti) andalso Ti =/= []) andalso (al_car(Ti) =:= al))) of
+                                                                            true -> xa_be_leaf_prov_clr_spills(Pt, maps:keys(Pt));
+                                                                            false -> Pt
+                                                                        end;
+                                                                    false -> fail
+                                                                end;
+                                                                AlCase_5 when AlCase_5 =:= 'ldp-off'; AlCase_5 =:= 'stp-off' -> Tb_2 = maps:get(al_nth(3, Ins), Pt, nil),
+                                                                Sp = (Op =:= 'stp-off'),
+                                                                case (((not al_truthy(Sp)) orelse
+                                                                        ((not al_truthy(xa_be_leaf_prov_tracked_p(maps:get(al_nth(1, Ins), Pt, nil)))) andalso
+                                                                            (not al_truthy(xa_be_leaf_prov_tracked_p(maps:get(al_nth(2, Ins), Pt, nil)))))) andalso
+                                                                    al_truthy(xa_be_leaf_prov_mem_ok_p(Pt, Tb_2, al_wrap((8 * al_nth(4, Ins))), 16, Sp, FfiP))) of
+                                                                    true ->
+                                                                        case al_truthy(Sp) of
+                                                                            true ->
+                                                                                case ((is_list(Tb_2) andalso Tb_2 =/= []) andalso (al_car(Tb_2) =:= al)) of
+                                                                                    true -> xa_be_leaf_prov_clr_spills(Pt, maps:keys(Pt));
+                                                                                    false -> Pt
+                                                                                end;
+                                                                            false -> xa_be_leaf_prov_kill_ws(Pt, xa_be_a64_leaf_gw(Ins), nil)
+                                                                        end;
+                                                                    false -> fail
+                                                                end;
+                                                                _ -> xa_be_leaf_prov_kill(Pt, Ins, "aarch64")
+                                                            end
                                                         end
                                                     end
                                                 end
