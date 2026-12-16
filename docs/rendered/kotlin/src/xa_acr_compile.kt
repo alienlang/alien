@@ -3094,6 +3094,8 @@ private fun xaAcrLibGateRoutines(): Any? {
             listOf("\$x48", listOf("sym-addr", "acr_lib_map_tab"), 0L, 0L),
             listOf("\$x48", listOf("sym-addr", "acr_workers_ptr"), 0L, 0L),
             listOf("\$x48", listOf("sym-addr", "acr_nworkers"), 0L, 0L),
+            listOf("\$x48", listOf("sym-addr", "acr_allowed_cpus"), 0L, 0L),
+            listOf("\$x48", listOf("sym-addr", "acr_w_asleep"), 0L, 0L),
             listOf("\$x48", listOf("sym-addr", "acr_tbl_ptr"), 0L, 0L),
             listOf("\$x48", listOf("sym-addr", "acr_desc_ptr"), 0L, 0L),
             listOf("\$x48", listOf("sym-addr", "acr_desc_end"), 0L, 0L),

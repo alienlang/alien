@@ -5367,6 +5367,7 @@ fn xa_acr_rt_core_io_wake() -> Val {
                         vec![
                             sym("$x11"),
                             sym("claimed"),
+                            vec![sym("xadd"), sym("i64"), vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_w_asleep"]], 0, -1],
                             vec![sym("xadd"), sym("i64"), sym("wp"), 32, 1],
                             vec![sym("ret"), 1]
                         ]
@@ -5387,6 +5388,7 @@ fn xa_acr_rt_core_io_wake() -> Val {
                                 vec![
                                     sym("$x11"),
                                     sym("claimed2"),
+                                    vec![sym("xadd"), sym("i64"), vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_w_asleep"]], 0, -1],
                                     vec![sym("xadd"), sym("i64"), sym("wp"), 32, 1],
                                     vec![sym("ret"), 2]
                                 ]
@@ -6864,7 +6866,7 @@ fn xa_acr_rt_core_old_pool() -> Val {
                                 sym("mslot"),
                                 vec![sym("call"), "rt_acr_mag_slot", vec![sym("+"), 127792, vec![sym("shl"), sym("b"), 4]]],
                                 sym("wcap"),
-                                vec![sym("if"), vec![sym(">"), sym("b"), 3], 1, vec![sym("shr"), 8, sym("b")]]
+                                vec![sym("if"), vec![sym("=="), sym("b"), 0], 2, 1]
                             ],
                             vec![
                                 sym("$x12"),

@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 111 fns, 7 structs | 90 effectful]
+// [Alien pure view (cpp) | 112 fns, 7 structs | 91 effectful]
 // effects: spawn=6
 
 #include <any>
@@ -927,11 +927,11 @@ template <typename V = AlVal>
 // local
 // effects: !io
 [[nodiscard]] bool write_http_wire(int64_t fd, std::string wire, int64_t timeout_ms) {
-  [[maybe_unused]] const auto _x_xar_t18_tmp697 = _x_acr_rt_tcp_write(fd, wire, timeout_ms);
-  if (al_is_null(_x_xar_t18_tmp697)) {
+  [[maybe_unused]] const auto _x_xar_t18_tmp700 = _x_acr_rt_tcp_write(fd, wire, timeout_ms);
+  if (al_is_null(_x_xar_t18_tmp700)) {
     return false;
   } else {
-    const auto nw = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp697);
+    const auto nw = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp700);
     return (nw == al_len(wire));
   }
 }
@@ -951,14 +951,14 @@ template <typename V = AlVal>
 // local
 // effects: !io
 [[nodiscard]] bool write_http_response(int64_t fd, HttpResp resp, bool keep_alive, int64_t timeout_ms, bool head_p) {
-  [[maybe_unused]] const auto _x_xar_t18_tmp697 = resp;
-  if (([&](const auto& _x) -> bool { using _D = std::decay_t<decltype(_x)>; if constexpr (requires { typename _D::mapped_type; }) { (void)_x; return true; } else if constexpr (std::is_same_v<_D, AlVal>) return _x.template try_as<AlMap>() != nullptr; else if constexpr (requires { _x.has_value(); *_x; }) { if (!_x.has_value()) return false; using _E = std::decay_t<decltype(*_x)>; if constexpr (requires { typename _E::mapped_type; }) return true; else if constexpr (std::is_same_v<_E, AlVal>) return _x->template try_as<AlMap>() != nullptr; else return false; } else { (void)_x; return false; } }(_x_xar_t18_tmp697)) &&
-    ([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp697, al_sym(":status"))) &&
-    ([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp697, al_sym(":headers"))) &&
-    ([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp697, al_sym(":body")))) {
-    const auto status = al_narrow<int64_t>(([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp697, al_sym(":status"))));
-    const auto hdrs = ([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp697, al_sym(":headers")));
-    const auto body = al_narrow<std::string>(([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp697, al_sym(":body"))));
+  [[maybe_unused]] const auto _x_xar_t18_tmp700 = resp;
+  if (([&](const auto& _x) -> bool { using _D = std::decay_t<decltype(_x)>; if constexpr (requires { typename _D::mapped_type; }) { (void)_x; return true; } else if constexpr (std::is_same_v<_D, AlVal>) return _x.template try_as<AlMap>() != nullptr; else if constexpr (requires { _x.has_value(); *_x; }) { if (!_x.has_value()) return false; using _E = std::decay_t<decltype(*_x)>; if constexpr (requires { typename _E::mapped_type; }) return true; else if constexpr (std::is_same_v<_E, AlVal>) return _x->template try_as<AlMap>() != nullptr; else return false; } else { (void)_x; return false; } }(_x_xar_t18_tmp700)) &&
+    ([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp700, al_sym(":status"))) &&
+    ([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp700, al_sym(":headers"))) &&
+    ([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp700, al_sym(":body")))) {
+    const auto status = al_narrow<int64_t>(([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp700, al_sym(":status"))));
+    const auto hdrs = ([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp700, al_sym(":headers")));
+    const auto body = al_narrow<std::string>(([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp700, al_sym(":body"))));
     return write_http_response_parts(fd, status, hdrs, body, keep_alive, timeout_ms, head_p);
   } else {
     throw std::runtime_error(al_str("Match failure"));
@@ -977,14 +977,14 @@ template <typename V = AlVal>
 // local
 // effects: !io
 [[nodiscard]] std::optional<tls::Tlsconnection> tls_write_http_response(tls::Tlsconnection conn, HttpResp resp, bool keep_alive, bool head_p) {
-  [[maybe_unused]] const auto _x_xar_t18_tmp697 = resp;
-  if (([&](const auto& _x) -> bool { using _D = std::decay_t<decltype(_x)>; if constexpr (requires { typename _D::mapped_type; }) { (void)_x; return true; } else if constexpr (std::is_same_v<_D, AlVal>) return _x.template try_as<AlMap>() != nullptr; else if constexpr (requires { _x.has_value(); *_x; }) { if (!_x.has_value()) return false; using _E = std::decay_t<decltype(*_x)>; if constexpr (requires { typename _E::mapped_type; }) return true; else if constexpr (std::is_same_v<_E, AlVal>) return _x->template try_as<AlMap>() != nullptr; else return false; } else { (void)_x; return false; } }(_x_xar_t18_tmp697)) &&
-    ([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp697, al_sym(":status"))) &&
-    ([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp697, al_sym(":headers"))) &&
-    ([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp697, al_sym(":body")))) {
-    const auto status = al_narrow<int64_t>(([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp697, al_sym(":status"))));
-    const auto hdrs = ([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp697, al_sym(":headers")));
-    const auto body = al_narrow<std::string>(([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp697, al_sym(":body"))));
+  [[maybe_unused]] const auto _x_xar_t18_tmp700 = resp;
+  if (([&](const auto& _x) -> bool { using _D = std::decay_t<decltype(_x)>; if constexpr (requires { typename _D::mapped_type; }) { (void)_x; return true; } else if constexpr (std::is_same_v<_D, AlVal>) return _x.template try_as<AlMap>() != nullptr; else if constexpr (requires { _x.has_value(); *_x; }) { if (!_x.has_value()) return false; using _E = std::decay_t<decltype(*_x)>; if constexpr (requires { typename _E::mapped_type; }) return true; else if constexpr (std::is_same_v<_E, AlVal>) return _x->template try_as<AlMap>() != nullptr; else return false; } else { (void)_x; return false; } }(_x_xar_t18_tmp700)) &&
+    ([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp700, al_sym(":status"))) &&
+    ([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp700, al_sym(":headers"))) &&
+    ([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp700, al_sym(":body")))) {
+    const auto status = al_narrow<int64_t>(([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp700, al_sym(":status"))));
+    const auto hdrs = ([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp700, al_sym(":headers")));
+    const auto body = al_narrow<std::string>(([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp700, al_sym(":body"))));
     return tls_write_http_response_parts(conn, status, hdrs, body, keep_alive, head_p);
   } else {
     throw std::runtime_error(al_str("Match failure"));
@@ -1305,16 +1305,16 @@ template <typename M = AlVal>
 // local
 // effects: (!io !actors)
 [[nodiscard]] bool tls_gate_call(HttpStreamHandle st, std::string wire, bool finish) {
-  [[maybe_unused]] const auto _x_xar_t18_tmp697 = st;
-  if (([&](const auto& _x) -> bool { using _D = std::decay_t<decltype(_x)>; if constexpr (requires { typename _D::mapped_type; }) { (void)_x; return true; } else if constexpr (std::is_same_v<_D, AlVal>) return _x.template try_as<AlMap>() != nullptr; else if constexpr (requires { _x.has_value(); *_x; }) { if (!_x.has_value()) return false; using _E = std::decay_t<decltype(*_x)>; if constexpr (requires { typename _E::mapped_type; }) return true; else if constexpr (std::is_same_v<_E, AlVal>) return _x->template try_as<AlMap>() != nullptr; else return false; } else { (void)_x; return false; } }(_x_xar_t18_tmp697)) &&
-    ([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp697, al_sym(":tls-gate"))) &&
-    ([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp697, al_sym(":tls-sid"))) &&
-    ([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp697, al_sym(":tls-fd"))) &&
-    ([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp697, al_sym(":timeout-ms")))) {
-    const auto gate = ([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp697, al_sym(":tls-gate")));
-    const auto sid = al_narrow<int64_t>(([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp697, al_sym(":tls-sid"))));
-    const auto raw_fd = al_narrow<int64_t>(([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp697, al_sym(":tls-fd"))));
-    const auto tmo = al_narrow<int64_t>(([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp697, al_sym(":timeout-ms"))));
+  [[maybe_unused]] const auto _x_xar_t18_tmp700 = st;
+  if (([&](const auto& _x) -> bool { using _D = std::decay_t<decltype(_x)>; if constexpr (requires { typename _D::mapped_type; }) { (void)_x; return true; } else if constexpr (std::is_same_v<_D, AlVal>) return _x.template try_as<AlMap>() != nullptr; else if constexpr (requires { _x.has_value(); *_x; }) { if (!_x.has_value()) return false; using _E = std::decay_t<decltype(*_x)>; if constexpr (requires { typename _E::mapped_type; }) return true; else if constexpr (std::is_same_v<_E, AlVal>) return _x->template try_as<AlMap>() != nullptr; else return false; } else { (void)_x; return false; } }(_x_xar_t18_tmp700)) &&
+    ([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp700, al_sym(":tls-gate"))) &&
+    ([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp700, al_sym(":tls-sid"))) &&
+    ([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp700, al_sym(":tls-fd"))) &&
+    ([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp700, al_sym(":timeout-ms")))) {
+    const auto gate = ([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp700, al_sym(":tls-gate")));
+    const auto sid = al_narrow<int64_t>(([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp700, al_sym(":tls-sid"))));
+    const auto raw_fd = al_narrow<int64_t>(([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp700, al_sym(":tls-fd"))));
+    const auto tmo = al_narrow<int64_t>(([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp700, al_sym(":timeout-ms"))));
     const AlPid<TlsGateAns> me = al_self();
     const auto nonce = al_sys_time_ns();
     const auto res = tls_gate_request(
@@ -1340,18 +1340,18 @@ template <typename M = AlVal>
 // effects: (!io !actors)
 template <typename K = AlVal, typename U = AlVal>
 [[nodiscard]] HttpStreamHandle acr_http_stream_start(HttpStreamReq rq, int64_t status0, std::optional<std::unordered_map<K, U>> headers) {
-  [[maybe_unused]] const auto _x_xar_t18_tmp697 = rq;
-  if (([&](const auto& _x) -> bool { using _D = std::decay_t<decltype(_x)>; if constexpr (requires { typename _D::mapped_type; }) { (void)_x; return true; } else if constexpr (std::is_same_v<_D, AlVal>) return _x.template try_as<AlMap>() != nullptr; else if constexpr (requires { _x.has_value(); *_x; }) { if (!_x.has_value()) return false; using _E = std::decay_t<decltype(*_x)>; if constexpr (requires { typename _E::mapped_type; }) return true; else if constexpr (std::is_same_v<_E, AlVal>) return _x->template try_as<AlMap>() != nullptr; else return false; } else { (void)_x; return false; } }(_x_xar_t18_tmp697)) &&
-    ([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp697, al_sym(":fd"))) &&
-    ([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp697, al_sym(":method"))) &&
-    ([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp697, al_sym(":version"))) &&
-    ([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp697, al_sym(":keep-alive"))) &&
-    ([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp697, al_sym(":write-timeout-ms")))) {
-    const auto fd = al_narrow<int64_t>(([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp697, al_sym(":fd"))));
-    const auto method = al_narrow<std::string>(([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp697, al_sym(":method"))));
-    const auto version = al_narrow<std::string>(([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp697, al_sym(":version"))));
-    const auto req_ka = ([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp697, al_sym(":keep-alive")));
-    const auto tmo = al_narrow<int64_t>(([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp697, al_sym(":write-timeout-ms"))));
+  [[maybe_unused]] const auto _x_xar_t18_tmp700 = rq;
+  if (([&](const auto& _x) -> bool { using _D = std::decay_t<decltype(_x)>; if constexpr (requires { typename _D::mapped_type; }) { (void)_x; return true; } else if constexpr (std::is_same_v<_D, AlVal>) return _x.template try_as<AlMap>() != nullptr; else if constexpr (requires { _x.has_value(); *_x; }) { if (!_x.has_value()) return false; using _E = std::decay_t<decltype(*_x)>; if constexpr (requires { typename _E::mapped_type; }) return true; else if constexpr (std::is_same_v<_E, AlVal>) return _x->template try_as<AlMap>() != nullptr; else return false; } else { (void)_x; return false; } }(_x_xar_t18_tmp700)) &&
+    ([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp700, al_sym(":fd"))) &&
+    ([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp700, al_sym(":method"))) &&
+    ([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp700, al_sym(":version"))) &&
+    ([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp700, al_sym(":keep-alive"))) &&
+    ([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp700, al_sym(":write-timeout-ms")))) {
+    const auto fd = al_narrow<int64_t>(([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp700, al_sym(":fd"))));
+    const auto method = al_narrow<std::string>(([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp700, al_sym(":method"))));
+    const auto version = al_narrow<std::string>(([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp700, al_sym(":version"))));
+    const auto req_ka = ([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp700, al_sym(":keep-alive")));
+    const auto tmo = al_narrow<int64_t>(([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp700, al_sym(":write-timeout-ms"))));
     const auto status = valid_http_status(status0);
     const auto no_body = al_or(status_no_body_p(status), [&]() -> AlVal { return al_equal(method, "HEAD"); });
     const auto raw = ((!al_truthy(no_body)) && al_equal(version, "HTTP/1.0"));
@@ -1364,16 +1364,16 @@ template <typename K = AlVal, typename U = AlVal>
       }
     );
     const auto wire = stream_head_wire(status, hdrs, no_body, raw, ka_eff);
-    [[maybe_unused]] const auto _x_xar_t18_tmp697_2 = rq;
-    if (([&](const auto& _x) -> bool { using _D = std::decay_t<decltype(_x)>; if constexpr (requires { typename _D::mapped_type; }) { (void)_x; return true; } else if constexpr (std::is_same_v<_D, AlVal>) return _x.template try_as<AlMap>() != nullptr; else if constexpr (requires { _x.has_value(); *_x; }) { if (!_x.has_value()) return false; using _E = std::decay_t<decltype(*_x)>; if constexpr (requires { typename _E::mapped_type; }) return true; else if constexpr (std::is_same_v<_E, AlVal>) return _x->template try_as<AlMap>() != nullptr; else return false; } else { (void)_x; return false; } }(_x_xar_t18_tmp697_2)) &&
-      ([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp697_2, al_sym(":tls-conn"))) &&
-      ([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp697_2, al_sym(":tls-owner"))) &&
-      ([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp697_2, al_sym(":tls-gate"))) &&
-      ([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp697_2, al_sym(":tls-epoch")))) {
-      const auto tls_conn = ([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp697_2, al_sym(":tls-conn")));
-      const auto owner = ([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp697_2, al_sym(":tls-owner")));
-      const auto gate = ([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp697_2, al_sym(":tls-gate")));
-      const auto epoch = al_narrow<int64_t>(([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp697_2, al_sym(":tls-epoch"))));
+    [[maybe_unused]] const auto _x_xar_t18_tmp700_2 = rq;
+    if (([&](const auto& _x) -> bool { using _D = std::decay_t<decltype(_x)>; if constexpr (requires { typename _D::mapped_type; }) { (void)_x; return true; } else if constexpr (std::is_same_v<_D, AlVal>) return _x.template try_as<AlMap>() != nullptr; else if constexpr (requires { _x.has_value(); *_x; }) { if (!_x.has_value()) return false; using _E = std::decay_t<decltype(*_x)>; if constexpr (requires { typename _E::mapped_type; }) return true; else if constexpr (std::is_same_v<_E, AlVal>) return _x->template try_as<AlMap>() != nullptr; else return false; } else { (void)_x; return false; } }(_x_xar_t18_tmp700_2)) &&
+      ([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp700_2, al_sym(":tls-conn"))) &&
+      ([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp700_2, al_sym(":tls-owner"))) &&
+      ([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp700_2, al_sym(":tls-gate"))) &&
+      ([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp700_2, al_sym(":tls-epoch")))) {
+      const auto tls_conn = ([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp700_2, al_sym(":tls-conn")));
+      const auto owner = ([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp700_2, al_sym(":tls-owner")));
+      const auto gate = ([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp700_2, al_sym(":tls-gate")));
+      const auto epoch = al_narrow<int64_t>(([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp700_2, al_sym(":tls-epoch"))));
       const AlPid<TlsGateAns> me = al_self();
       if (al_equal(me, owner)) {
         const auto raw_fd = tls_conn_fd(tls_conn);
@@ -1408,8 +1408,8 @@ template <typename K = AlVal, typename U = AlVal>
           {al_sym(":raw"), nullptr},
         };
       }
-    } else if (([&](const auto& _x) -> bool { using _D = std::decay_t<decltype(_x)>; if constexpr (requires { typename _D::mapped_type; }) { (void)_x; return true; } else if constexpr (std::is_same_v<_D, AlVal>) return _x.template try_as<AlMap>() != nullptr; else if constexpr (requires { _x.has_value(); *_x; }) { if (!_x.has_value()) return false; using _E = std::decay_t<decltype(*_x)>; if constexpr (requires { typename _E::mapped_type; }) return true; else if constexpr (std::is_same_v<_E, AlVal>) return _x->template try_as<AlMap>() != nullptr; else return false; } else { (void)_x; return false; } }(_x_xar_t18_tmp697_2)) &&
-      ([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp697_2, al_sym(":tls-conn")))) {
+    } else if (([&](const auto& _x) -> bool { using _D = std::decay_t<decltype(_x)>; if constexpr (requires { typename _D::mapped_type; }) { (void)_x; return true; } else if constexpr (std::is_same_v<_D, AlVal>) return _x.template try_as<AlMap>() != nullptr; else if constexpr (requires { _x.has_value(); *_x; }) { if (!_x.has_value()) return false; using _E = std::decay_t<decltype(*_x)>; if constexpr (requires { typename _E::mapped_type; }) return true; else if constexpr (std::is_same_v<_E, AlVal>) return _x->template try_as<AlMap>() != nullptr; else return false; } else { (void)_x; return false; } }(_x_xar_t18_tmp700_2)) &&
+      ([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp700_2, al_sym(":tls-conn")))) {
       return AlMap{
         {al_sym(":fd"), fd},
         {al_sym(":keep-alive"), nullptr},
@@ -1420,11 +1420,11 @@ template <typename K = AlVal, typename U = AlVal>
       };
     } else {
       const auto ok = [&]() -> AlVal {
-        [[maybe_unused]] const auto _x_xar_t18_tmp697_3 = net::acr_tcp_write_opt(fd, wire, tmo);
-        if (al_is_null(_x_xar_t18_tmp697_3)) {
+        [[maybe_unused]] const auto _x_xar_t18_tmp700_3 = net::acr_tcp_write_opt(fd, wire, tmo);
+        if (al_is_null(_x_xar_t18_tmp700_3)) {
           return nullptr;
         } else {
-          const auto nw = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp697_3);
+          const auto nw = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp700_3);
           return (nw == al_len(wire));
         }
       }();
@@ -1446,32 +1446,32 @@ template <typename K = AlVal, typename U = AlVal>
 /// handle st (HTTP or HTTPS), returning t on success.
 // effects: (!io !actors)
 [[nodiscard]] bool acr_http_stream_chunk(HttpStreamHandle st, std::string data) {
-  [[maybe_unused]] const auto _x_xar_t18_tmp697 = st;
-  if (([&](const auto& _x) -> bool { using _D = std::decay_t<decltype(_x)>; if constexpr (requires { typename _D::mapped_type; }) { (void)_x; return true; } else if constexpr (std::is_same_v<_D, AlVal>) return _x.template try_as<AlMap>() != nullptr; else if constexpr (requires { _x.has_value(); *_x; }) { if (!_x.has_value()) return false; using _E = std::decay_t<decltype(*_x)>; if constexpr (requires { typename _E::mapped_type; }) return true; else if constexpr (std::is_same_v<_E, AlVal>) return _x->template try_as<AlMap>() != nullptr; else return false; } else { (void)_x; return false; } }(_x_xar_t18_tmp697)) &&
-    ([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp697, al_sym(":ok"))) &&
-    ([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp697, al_sym(":no-body"))) &&
-    ([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp697, al_sym(":fd"))) &&
-    ([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp697, al_sym(":timeout-ms"))) &&
-    ([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp697, al_sym(":raw")))) {
-    const auto ok = ([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp697, al_sym(":ok")));
-    const auto no_body = ([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp697, al_sym(":no-body")));
-    const auto fd = al_narrow<int64_t>(([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp697, al_sym(":fd"))));
-    const auto tmo = al_narrow<int64_t>(([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp697, al_sym(":timeout-ms"))));
-    const auto raw = ([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp697, al_sym(":raw")));
-    const auto gate = ([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp697, al_sym(":tls-gate")));
+  [[maybe_unused]] const auto _x_xar_t18_tmp700 = st;
+  if (([&](const auto& _x) -> bool { using _D = std::decay_t<decltype(_x)>; if constexpr (requires { typename _D::mapped_type; }) { (void)_x; return true; } else if constexpr (std::is_same_v<_D, AlVal>) return _x.template try_as<AlMap>() != nullptr; else if constexpr (requires { _x.has_value(); *_x; }) { if (!_x.has_value()) return false; using _E = std::decay_t<decltype(*_x)>; if constexpr (requires { typename _E::mapped_type; }) return true; else if constexpr (std::is_same_v<_E, AlVal>) return _x->template try_as<AlMap>() != nullptr; else return false; } else { (void)_x; return false; } }(_x_xar_t18_tmp700)) &&
+    ([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp700, al_sym(":ok"))) &&
+    ([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp700, al_sym(":no-body"))) &&
+    ([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp700, al_sym(":fd"))) &&
+    ([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp700, al_sym(":timeout-ms"))) &&
+    ([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp700, al_sym(":raw")))) {
+    const auto ok = ([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp700, al_sym(":ok")));
+    const auto no_body = ([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp700, al_sym(":no-body")));
+    const auto fd = al_narrow<int64_t>(([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp700, al_sym(":fd"))));
+    const auto tmo = al_narrow<int64_t>(([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp700, al_sym(":timeout-ms"))));
+    const auto raw = ([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp700, al_sym(":raw")));
+    const auto gate = ([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp700, al_sym(":tls-gate")));
     if (!al_truthy(ok)) {
       return false;
     } else if (al_truthy(no_body) || (al_len(data) == int64_t{0})) {
       return true;
     } else {
       const auto frame = al_if(al_truthy(raw), [&]() { return data; }, [&]() { return al_cat(int_to_hex(al_len(data)), "\r\n", data, "\r\n"); });
-      [[maybe_unused]] const auto _x_xar_t18_tmp697_2 = gate;
-      if (al_is_null(_x_xar_t18_tmp697_2)) {
-        [[maybe_unused]] const auto _x_xar_t18_tmp697_3 = net::acr_tcp_write_opt(fd, frame, tmo);
-        if (al_is_null(_x_xar_t18_tmp697_3)) {
+      [[maybe_unused]] const auto _x_xar_t18_tmp700_2 = gate;
+      if (al_is_null(_x_xar_t18_tmp700_2)) {
+        [[maybe_unused]] const auto _x_xar_t18_tmp700_3 = net::acr_tcp_write_opt(fd, frame, tmo);
+        if (al_is_null(_x_xar_t18_tmp700_3)) {
           return false;
         } else {
-          const auto nw = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp697_3);
+          const auto nw = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp700_3);
           return (nw == al_len(frame));
         }
       } else {
@@ -1487,21 +1487,21 @@ template <typename K = AlVal, typename U = AlVal>
 /// returning a streamed completion marker record handlers can return directly; HTTPS final state stays at the gate.
 // effects: (!io !actors)
 [[nodiscard]] HttpStreamDone acr_http_stream_end(HttpStreamHandle st) {
-  [[maybe_unused]] const auto _x_xar_t18_tmp697 = st;
-  if (([&](const auto& _x) -> bool { using _D = std::decay_t<decltype(_x)>; if constexpr (requires { typename _D::mapped_type; }) { (void)_x; return true; } else if constexpr (std::is_same_v<_D, AlVal>) return _x.template try_as<AlMap>() != nullptr; else if constexpr (requires { _x.has_value(); *_x; }) { if (!_x.has_value()) return false; using _E = std::decay_t<decltype(*_x)>; if constexpr (requires { typename _E::mapped_type; }) return true; else if constexpr (std::is_same_v<_E, AlVal>) return _x->template try_as<AlMap>() != nullptr; else return false; } else { (void)_x; return false; } }(_x_xar_t18_tmp697)) &&
-    ([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp697, al_sym(":ok"))) &&
-    ([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp697, al_sym(":keep-alive"))) &&
-    ([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp697, al_sym(":no-body"))) &&
-    ([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp697, al_sym(":raw"))) &&
-    ([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp697, al_sym(":fd"))) &&
-    ([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp697, al_sym(":timeout-ms")))) {
-    const auto ok = ([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp697, al_sym(":ok")));
-    const auto ka = ([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp697, al_sym(":keep-alive")));
-    const auto no_body = ([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp697, al_sym(":no-body")));
-    const auto raw = ([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp697, al_sym(":raw")));
-    const auto fd = al_narrow<int64_t>(([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp697, al_sym(":fd"))));
-    const auto tmo = al_narrow<int64_t>(([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp697, al_sym(":timeout-ms"))));
-    const auto gate = ([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp697, al_sym(":tls-gate")));
+  [[maybe_unused]] const auto _x_xar_t18_tmp700 = st;
+  if (([&](const auto& _x) -> bool { using _D = std::decay_t<decltype(_x)>; if constexpr (requires { typename _D::mapped_type; }) { (void)_x; return true; } else if constexpr (std::is_same_v<_D, AlVal>) return _x.template try_as<AlMap>() != nullptr; else if constexpr (requires { _x.has_value(); *_x; }) { if (!_x.has_value()) return false; using _E = std::decay_t<decltype(*_x)>; if constexpr (requires { typename _E::mapped_type; }) return true; else if constexpr (std::is_same_v<_E, AlVal>) return _x->template try_as<AlMap>() != nullptr; else return false; } else { (void)_x; return false; } }(_x_xar_t18_tmp700)) &&
+    ([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp700, al_sym(":ok"))) &&
+    ([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp700, al_sym(":keep-alive"))) &&
+    ([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp700, al_sym(":no-body"))) &&
+    ([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp700, al_sym(":raw"))) &&
+    ([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp700, al_sym(":fd"))) &&
+    ([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp700, al_sym(":timeout-ms")))) {
+    const auto ok = ([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp700, al_sym(":ok")));
+    const auto ka = ([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp700, al_sym(":keep-alive")));
+    const auto no_body = ([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp700, al_sym(":no-body")));
+    const auto raw = ([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp700, al_sym(":raw")));
+    const auto fd = al_narrow<int64_t>(([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp700, al_sym(":fd"))));
+    const auto tmo = al_narrow<int64_t>(([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp700, al_sym(":timeout-ms"))));
+    const auto gate = ([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp700, al_sym(":tls-gate")));
     if (!al_truthy(ok)) {
       return AlMap{
         {al_sym(":streamed"), true},
@@ -1523,11 +1523,11 @@ template <typename K = AlVal, typename U = AlVal>
       return AlMap{{al_sym(":streamed"), true}, {al_sym(":keep-alive"), ka}, {al_sym(":ok"), true}};
     } else {
       const auto wrote_ok = [&]() -> AlVal {
-        [[maybe_unused]] const auto _x_xar_t18_tmp697_2 = net::acr_tcp_write_opt(fd, "0\r\n\r\n", tmo);
-        if (al_is_null(_x_xar_t18_tmp697_2)) {
+        [[maybe_unused]] const auto _x_xar_t18_tmp700_2 = net::acr_tcp_write_opt(fd, "0\r\n\r\n", tmo);
+        if (al_is_null(_x_xar_t18_tmp700_2)) {
           return nullptr;
         } else {
-          const auto nw = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp697_2);
+          const auto nw = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp700_2);
           return (nw == int64_t{5});
         }
       }();
@@ -1589,15 +1589,15 @@ template <typename K = AlVal, typename U = AlVal>
   if ((body_cnt + al_len(wire)) > int64_t{1152921504606846975LL}) {
     return acr_http_text(int64_t{500}, "Internal Server Error");
   } else {
-    [[maybe_unused]] const auto _x_xar_t18_tmp697 = net::acr_net_sendfile_status(fd, wire, path, int64_t{0}, body_cnt, tmo);
-    if (al_is_null(_x_xar_t18_tmp697)) {
+    [[maybe_unused]] const auto _x_xar_t18_tmp700 = net::acr_net_sendfile_status(fd, wire, path, int64_t{0}, body_cnt, tmo);
+    if (al_is_null(_x_xar_t18_tmp700)) {
       return AlMap{
         {al_sym(":streamed"), true},
         {al_sym(":keep-alive"), nullptr},
         {al_sym(":ok"), nullptr},
       };
     } else {
-      const auto nw = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp697);
+      const auto nw = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp700);
       if (nw < int64_t{0}) {
         return acr_http_text(int64_t{404}, "Not Found");
       } else {
@@ -1631,19 +1631,19 @@ template <typename K = AlVal, typename U = AlVal>
   } else if (al_head(st) > int64_t{1152921504606846975LL}) {
     return acr_http_text(int64_t{500}, "Internal Server Error");
   } else {
-    [[maybe_unused]] const auto _x_xar_t18_tmp697 = rq;
-    if (([&](const auto& _x) -> bool { using _D = std::decay_t<decltype(_x)>; if constexpr (requires { typename _D::mapped_type; }) { (void)_x; return true; } else if constexpr (std::is_same_v<_D, AlVal>) return _x.template try_as<AlMap>() != nullptr; else if constexpr (requires { _x.has_value(); *_x; }) { if (!_x.has_value()) return false; using _E = std::decay_t<decltype(*_x)>; if constexpr (requires { typename _E::mapped_type; }) return true; else if constexpr (std::is_same_v<_E, AlVal>) return _x->template try_as<AlMap>() != nullptr; else return false; } else { (void)_x; return false; } }(_x_xar_t18_tmp697)) &&
-      ([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp697, al_sym(":tls-conn")))) {
+    [[maybe_unused]] const auto _x_xar_t18_tmp700 = rq;
+    if (([&](const auto& _x) -> bool { using _D = std::decay_t<decltype(_x)>; if constexpr (requires { typename _D::mapped_type; }) { (void)_x; return true; } else if constexpr (std::is_same_v<_D, AlVal>) return _x.template try_as<AlMap>() != nullptr; else if constexpr (requires { _x.has_value(); *_x; }) { if (!_x.has_value()) return false; using _E = std::decay_t<decltype(*_x)>; if constexpr (requires { typename _E::mapped_type; }) return true; else if constexpr (std::is_same_v<_E, AlVal>) return _x->template try_as<AlMap>() != nullptr; else return false; } else { (void)_x; return false; } }(_x_xar_t18_tmp700)) &&
+      ([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp700, al_sym(":tls-conn")))) {
       return send_file_read_fallback(status, hdrs, al_truthy(closes), path);
-    } else if (([&](const auto& _x) -> bool { using _D = std::decay_t<decltype(_x)>; if constexpr (requires { typename _D::mapped_type; }) { (void)_x; return true; } else if constexpr (std::is_same_v<_D, AlVal>) return _x.template try_as<AlMap>() != nullptr; else if constexpr (requires { _x.has_value(); *_x; }) { if (!_x.has_value()) return false; using _E = std::decay_t<decltype(*_x)>; if constexpr (requires { typename _E::mapped_type; }) return true; else if constexpr (std::is_same_v<_E, AlVal>) return _x->template try_as<AlMap>() != nullptr; else return false; } else { (void)_x; return false; } }(_x_xar_t18_tmp697)) &&
-      ([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp697, al_sym(":fd"))) &&
-      ([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp697, al_sym(":method")))) {
-      [[maybe_unused]] const auto _x_xar_t18_tmp698 = al_if(([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp697, al_sym(":keep-alive"))), [&]() { return ([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp697, al_sym(":keep-alive"))); }, [&]() { return nullptr; });
-      [[maybe_unused]] const auto _x_xar_t18_tmp699 = al_narrow<int64_t>(al_if(([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp697, al_sym(":write-timeout-ms"))), [&]() { return ([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp697, al_sym(":write-timeout-ms"))); }, [&]() { return int64_t{15000}; }));
-      const auto fd = al_narrow<int64_t>(([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp697, al_sym(":fd"))));
-      const auto method = al_narrow<std::string>(([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp697, al_sym(":method"))));
-      const auto req_ka = _x_xar_t18_tmp698;
-      const auto tmo = _x_xar_t18_tmp699;
+    } else if (([&](const auto& _x) -> bool { using _D = std::decay_t<decltype(_x)>; if constexpr (requires { typename _D::mapped_type; }) { (void)_x; return true; } else if constexpr (std::is_same_v<_D, AlVal>) return _x.template try_as<AlMap>() != nullptr; else if constexpr (requires { _x.has_value(); *_x; }) { if (!_x.has_value()) return false; using _E = std::decay_t<decltype(*_x)>; if constexpr (requires { typename _E::mapped_type; }) return true; else if constexpr (std::is_same_v<_E, AlVal>) return _x->template try_as<AlMap>() != nullptr; else return false; } else { (void)_x; return false; } }(_x_xar_t18_tmp700)) &&
+      ([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp700, al_sym(":fd"))) &&
+      ([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp700, al_sym(":method")))) {
+      [[maybe_unused]] const auto _x_xar_t18_tmp701 = al_if(([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp700, al_sym(":keep-alive"))), [&]() { return ([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp700, al_sym(":keep-alive"))); }, [&]() { return nullptr; });
+      [[maybe_unused]] const auto _x_xar_t18_tmp702 = al_narrow<int64_t>(al_if(([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp700, al_sym(":write-timeout-ms"))), [&]() { return ([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp700, al_sym(":write-timeout-ms"))); }, [&]() { return int64_t{15000}; }));
+      const auto fd = al_narrow<int64_t>(([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp700, al_sym(":fd"))));
+      const auto method = al_narrow<std::string>(([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp700, al_sym(":method"))));
+      const auto req_ka = _x_xar_t18_tmp701;
+      const auto tmo = _x_xar_t18_tmp702;
       return send_file_zero_copy(
         fd,
         method,
@@ -1699,11 +1699,11 @@ template <typename K = AlVal, typename U = AlVal>
       );
     } else {
       const auto paths = [&]() -> AlVal {
-        [[maybe_unused]] const auto _x_xar_t18_tmp697 = al_get(exact, method);
-        if (al_is_null(_x_xar_t18_tmp697)) {
+        [[maybe_unused]] const auto _x_xar_t18_tmp700 = al_get(exact, method);
+        if (al_is_null(_x_xar_t18_tmp700)) {
           return AlMap{};
         } else {
-          const auto old = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp697);
+          const auto old = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp700);
           return old;
         }
       }();
@@ -1768,18 +1768,18 @@ template <typename K = AlVal, typename U = AlVal>
     const auto dynamic = al_tail(table);
     const std::vector<Route> entries = al_vec_from_list(routes);
     return [=](RouteReq req) -> AlVal {
-      [[maybe_unused]] const auto _x_xar_t18_tmp697 = req;
-      if (([&](const auto& _x) -> bool { using _D = std::decay_t<decltype(_x)>; if constexpr (requires { typename _D::mapped_type; }) { (void)_x; return true; } else if constexpr (std::is_same_v<_D, AlVal>) return _x.template try_as<AlMap>() != nullptr; else if constexpr (requires { _x.has_value(); *_x; }) { if (!_x.has_value()) return false; using _E = std::decay_t<decltype(*_x)>; if constexpr (requires { typename _E::mapped_type; }) return true; else if constexpr (std::is_same_v<_E, AlVal>) return _x->template try_as<AlMap>() != nullptr; else return false; } else { (void)_x; return false; } }(_x_xar_t18_tmp697)) &&
-        ([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp697, al_sym(":method"))) &&
-        ([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp697, al_sym(":path")))) {
-        const auto method = al_narrow<std::string>(([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp697, al_sym(":method"))));
-        const auto path = al_narrow<std::string>(([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp697, al_sym(":path"))));
+      [[maybe_unused]] const auto _x_xar_t18_tmp700 = req;
+      if (([&](const auto& _x) -> bool { using _D = std::decay_t<decltype(_x)>; if constexpr (requires { typename _D::mapped_type; }) { (void)_x; return true; } else if constexpr (std::is_same_v<_D, AlVal>) return _x.template try_as<AlMap>() != nullptr; else if constexpr (requires { _x.has_value(); *_x; }) { if (!_x.has_value()) return false; using _E = std::decay_t<decltype(*_x)>; if constexpr (requires { typename _E::mapped_type; }) return true; else if constexpr (std::is_same_v<_E, AlVal>) return _x->template try_as<AlMap>() != nullptr; else return false; } else { (void)_x; return false; } }(_x_xar_t18_tmp700)) &&
+        ([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp700, al_sym(":method"))) &&
+        ([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp700, al_sym(":path")))) {
+        const auto method = al_narrow<std::string>(([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp700, al_sym(":method"))));
+        const auto path = al_narrow<std::string>(([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp700, al_sym(":path"))));
         const auto hit = [&]() -> AlVal {
-          [[maybe_unused]] const auto _x_xar_t18_tmp697_2 = al_get(exact, method);
-          if (al_is_null(_x_xar_t18_tmp697_2)) {
+          [[maybe_unused]] const auto _x_xar_t18_tmp700_2 = al_get(exact, method);
+          if (al_is_null(_x_xar_t18_tmp700_2)) {
             return nullptr;
           } else {
-            const auto by_path = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp697_2);
+            const auto by_path = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp700_2);
             return al_get(by_path, path);
           }
         }();
@@ -2167,11 +2167,11 @@ template <typename V = AlVal, typename Q = AlVal>
 [[nodiscard]] std::optional<WireCache> serve_keep_alive(int64_t fd, std::type_identity_t<std::function<std::unordered_map<AlSym, V>(Q)>> handler, Q req, bool head_p, int64_t wr_tmo, WireCache cache) {
   const auto resp = handler(req);
   if (al_eq(resp, al_at_c<7>(cache)) && (!al_is_null(resp)) && al_eq(head_p, al_at_c<5>(cache))) {
-    [[maybe_unused]] const auto _x_xar_t18_tmp697 = _x_acr_rt_tcp_write(fd, al_at_c<3>(cache), wr_tmo);
-    if (al_is_null(_x_xar_t18_tmp697)) {
+    [[maybe_unused]] const auto _x_xar_t18_tmp700 = _x_acr_rt_tcp_write(fd, al_at_c<3>(cache), wr_tmo);
+    if (al_is_null(_x_xar_t18_tmp700)) {
       return std::nullopt;
     } else {
-      const auto nw = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp697);
+      const auto nw = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp700);
       if (nw == al_at_c<4>(cache)) {
         return cache;
       } else {
@@ -2199,11 +2199,11 @@ template <typename V>
     al_eq(body0, al_at_c<1>(cache)) &&
     al_eq(ct, al_at_c<2>(cache)) &&
     al_eq(head_p, al_at_c<5>(cache))) {
-    [[maybe_unused]] const auto _x_xar_t18_tmp697 = _x_acr_rt_tcp_write(fd, al_at_c<3>(cache), wr_tmo);
-    if (al_is_null(_x_xar_t18_tmp697)) {
+    [[maybe_unused]] const auto _x_xar_t18_tmp700 = _x_acr_rt_tcp_write(fd, al_at_c<3>(cache), wr_tmo);
+    if (al_is_null(_x_xar_t18_tmp700)) {
       return std::nullopt;
     } else {
-      const auto nw = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp697);
+      const auto nw = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp700);
       if (nw == al_at_c<4>(cache)) {
         return cache;
       } else {
@@ -2281,11 +2281,11 @@ template <typename V = AlVal, typename U = AlVal, typename R = AlVal>
   const auto wel = al_fx_sub(wlen, suflen);
   const auto wtail7 = al_if((wel >= int64_t{7}), [&]() { return bytes_u56_at(nwire, al_fx_sub(wel, int64_t{7})); }, [&]() { return int64_t{-1}; });
   if ((!al_is_null(cresp)) && al_eq(resp, cresp)) {
-    [[maybe_unused]] const auto _x_xar_t18_tmp697 = _x_acr_rt_tcp_write(fd, cwire, wr_tmo);
-    if (al_is_null(_x_xar_t18_tmp697)) {
+    [[maybe_unused]] const auto _x_xar_t18_tmp700 = _x_acr_rt_tcp_write(fd, cwire, wr_tmo);
+    if (al_is_null(_x_xar_t18_tmp700)) {
       return al_sym("done");
     } else {
-      const auto nw = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp697);
+      const auto nw = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp700);
       if (nw == cwlen) {
         return conn_serve_memo(
           fd,
@@ -2316,11 +2316,11 @@ template <typename V = AlVal, typename U = AlVal, typename R = AlVal>
       }
     }
   } else {
-    [[maybe_unused]] const auto _x_xar_t18_tmp697 = serve_keep_alive_miss(fd, resp, head_p, wr_tmo, cache);
-    if (al_is_null(_x_xar_t18_tmp697)) {
+    [[maybe_unused]] const auto _x_xar_t18_tmp700 = serve_keep_alive_miss(fd, resp, head_p, wr_tmo, cache);
+    if (al_is_null(_x_xar_t18_tmp700)) {
       return al_sym("done");
     } else {
-      const auto nc = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp697);
+      const auto nc = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp700);
       return conn_serve_memo(
         fd,
         handler,
@@ -2483,11 +2483,11 @@ template <typename V, typename U, typename R>
       if (al_truthy(same_val)) {
         const auto resp = handler(al_if((int64_t{0} == int64_t{1}), [&]() { return al_sym("req"); }, [&]() { return req; }));
         if ((!al_is_null(cresp)) && al_eq(resp, cresp)) {
-          [[maybe_unused]] const auto _x_xar_t18_tmp697 = _x_acr_rt_tcp_write(fd, cwire, wr_tmo);
-          if (al_is_null(_x_xar_t18_tmp697)) {
+          [[maybe_unused]] const auto _x_xar_t18_tmp700 = _x_acr_rt_tcp_write(fd, cwire, wr_tmo);
+          if (al_is_null(_x_xar_t18_tmp700)) {
             return al_sym("done");
           } else {
-            const auto nw = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp697);
+            const auto nw = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp700);
             if (nw == cwlen) {
               return conn_serve_memo(
                 fd,
@@ -2518,11 +2518,11 @@ template <typename V, typename U, typename R>
             }
           }
         } else {
-          [[maybe_unused]] const auto _x_xar_t18_tmp697 = serve_keep_alive_miss(fd, resp, head_p, wr_tmo, cache);
-          if (al_is_null(_x_xar_t18_tmp697)) {
+          [[maybe_unused]] const auto _x_xar_t18_tmp700 = serve_keep_alive_miss(fd, resp, head_p, wr_tmo, cache);
+          if (al_is_null(_x_xar_t18_tmp700)) {
             return al_sym("done");
           } else {
-            const auto nc = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp697);
+            const auto nc = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp700);
             return conn_serve_memo(
               fd,
               handler,
@@ -2605,11 +2605,11 @@ template <typename V, typename U, typename R>
           const auto nreq = al_put(req, al_sym(":headers"), al_if((int64_t{0} == int64_t{1}), [&]() { return al_get(req, al_sym(":headers")); }, [&]() { return nhdrs; }));
           const auto resp = handler(al_if((int64_t{0} == int64_t{1}), [&]() { return al_sym("req"); }, [&]() { return nreq; }));
           if ((!al_is_null(cresp)) && al_eq(resp, cresp)) {
-            [[maybe_unused]] const auto _x_xar_t18_tmp697 = _x_acr_rt_tcp_write(fd, cwire, wr_tmo);
-            if (al_is_null(_x_xar_t18_tmp697)) {
+            [[maybe_unused]] const auto _x_xar_t18_tmp700 = _x_acr_rt_tcp_write(fd, cwire, wr_tmo);
+            if (al_is_null(_x_xar_t18_tmp700)) {
               return al_sym("done");
             } else {
-              const auto nw = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp697);
+              const auto nw = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp700);
               if (nw == cwlen) {
                 return conn_serve_memo(
                   fd,
@@ -2640,11 +2640,11 @@ template <typename V, typename U, typename R>
               }
             }
           } else {
-            [[maybe_unused]] const auto _x_xar_t18_tmp697 = serve_keep_alive_miss(fd, resp, head_p, wr_tmo, cache);
-            if (al_is_null(_x_xar_t18_tmp697)) {
+            [[maybe_unused]] const auto _x_xar_t18_tmp700 = serve_keep_alive_miss(fd, resp, head_p, wr_tmo, cache);
+            if (al_is_null(_x_xar_t18_tmp700)) {
               return al_sym("done");
             } else {
-              const auto nc = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp697);
+              const auto nc = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp700);
               return conn_serve_memo(
                 fd,
                 handler,
@@ -2743,11 +2743,11 @@ template <typename V = AlVal, typename U = AlVal, typename R = AlVal>
     } else {
       const auto resp = handler(al_if((int64_t{0} == int64_t{1}), [&]() { return al_sym("req"); }, [&]() { return req; }));
       if ((!al_is_null(cresp)) && al_eq(resp, cresp)) {
-        [[maybe_unused]] const auto _x_xar_t18_tmp697 = _x_acr_rt_tcp_write(fd, cwire, wr_tmo);
-        if (al_is_null(_x_xar_t18_tmp697)) {
+        [[maybe_unused]] const auto _x_xar_t18_tmp700 = _x_acr_rt_tcp_write(fd, cwire, wr_tmo);
+        if (al_is_null(_x_xar_t18_tmp700)) {
           return al_sym("done");
         } else {
-          const auto nw = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp697);
+          const auto nw = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp700);
           if (nw == cwlen) {
             return conn_serve_exact(
               fd,
@@ -2772,11 +2772,11 @@ template <typename V = AlVal, typename U = AlVal, typename R = AlVal>
           }
         }
       } else {
-        [[maybe_unused]] const auto _x_xar_t18_tmp697 = serve_keep_alive_miss(fd, resp, head_p, wr_tmo, cache);
-        if (al_is_null(_x_xar_t18_tmp697)) {
+        [[maybe_unused]] const auto _x_xar_t18_tmp700 = serve_keep_alive_miss(fd, resp, head_p, wr_tmo, cache);
+        if (al_is_null(_x_xar_t18_tmp700)) {
           return al_sym("done");
         } else {
-          const auto nc = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp697);
+          const auto nc = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp700);
           return conn_serve_exact(
             fd,
             handler,
@@ -2810,16 +2810,16 @@ template <typename V>
   if (rem_reqs <= int64_t{0}) {
     return al_sym("max-requests");
   } else {
-    [[maybe_unused]] const auto _x_xar_t18_tmp697 = cfg;
-    if (([&](const auto& _x) -> bool { using _D = std::decay_t<decltype(_x)>; if constexpr (requires { typename _D::mapped_type; }) { (void)_x; return true; } else if constexpr (std::is_same_v<_D, AlVal>) return _x.template try_as<AlMap>() != nullptr; else if constexpr (requires { _x.has_value(); *_x; }) { if (!_x.has_value()) return false; using _E = std::decay_t<decltype(*_x)>; if constexpr (requires { typename _E::mapped_type; }) return true; else if constexpr (std::is_same_v<_E, AlVal>) return _x->template try_as<AlMap>() != nullptr; else return false; } else { (void)_x; return false; } }(_x_xar_t18_tmp697)) &&
-      ([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp697, al_sym(":read-timeout-ms"))) &&
-      ([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp697, al_sym(":write-timeout-ms"))) &&
-      ([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp697, al_sym(":max-header-bytes"))) &&
-      ([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp697, al_sym(":max-body-bytes")))) {
-      const auto rd_tmo = ([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp697, al_sym(":read-timeout-ms")));
-      const auto wr_tmo = ([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp697, al_sym(":write-timeout-ms")));
-      const auto max_hdr = ([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp697, al_sym(":max-header-bytes")));
-      const auto max_body = ([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp697, al_sym(":max-body-bytes")));
+    [[maybe_unused]] const auto _x_xar_t18_tmp700 = cfg;
+    if (([&](const auto& _x) -> bool { using _D = std::decay_t<decltype(_x)>; if constexpr (requires { typename _D::mapped_type; }) { (void)_x; return true; } else if constexpr (std::is_same_v<_D, AlVal>) return _x.template try_as<AlMap>() != nullptr; else if constexpr (requires { _x.has_value(); *_x; }) { if (!_x.has_value()) return false; using _E = std::decay_t<decltype(*_x)>; if constexpr (requires { typename _E::mapped_type; }) return true; else if constexpr (std::is_same_v<_E, AlVal>) return _x->template try_as<AlMap>() != nullptr; else return false; } else { (void)_x; return false; } }(_x_xar_t18_tmp700)) &&
+      ([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp700, al_sym(":read-timeout-ms"))) &&
+      ([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp700, al_sym(":write-timeout-ms"))) &&
+      ([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp700, al_sym(":max-header-bytes"))) &&
+      ([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp700, al_sym(":max-body-bytes")))) {
+      const auto rd_tmo = ([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp700, al_sym(":read-timeout-ms")));
+      const auto wr_tmo = ([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp700, al_sym(":write-timeout-ms")));
+      const auto max_hdr = ([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp700, al_sym(":max-header-bytes")));
+      const auto max_body = ([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp700, al_sym(":max-body-bytes")));
       const auto rr = read_http_request_from(fd, buf, start, rd_tmo, max_hdr, max_body, wr_tmo, prev);
       const auto req0 = al_at_c<2>(rr);
       if ((!(al_eq(al_at_c<0>(rr), al_sym("ok")))) || al_is_null(req0)) {
@@ -2853,14 +2853,14 @@ template <typename V>
         }
         return tag;
       } else {
-        [[maybe_unused]] const auto _x_xar_t18_tmp697_2 = req0;
-        if (([&](const auto& _x) -> bool { using _D = std::decay_t<decltype(_x)>; if constexpr (requires { typename _D::mapped_type; }) { (void)_x; return true; } else if constexpr (std::is_same_v<_D, AlVal>) return _x.template try_as<AlMap>() != nullptr; else if constexpr (requires { _x.has_value(); *_x; }) { if (!_x.has_value()) return false; using _E = std::decay_t<decltype(*_x)>; if constexpr (requires { typename _E::mapped_type; }) return true; else if constexpr (std::is_same_v<_E, AlVal>) return _x->template try_as<AlMap>() != nullptr; else return false; } else { (void)_x; return false; } }(_x_xar_t18_tmp697_2)) &&
-          ([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp697_2, al_sym(":keep-alive"))) &&
-          ([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp697_2, al_sym(":method"))) &&
-          ([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp697_2, al_sym(":headers")))) {
-          const auto req_ka = ([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp697_2, al_sym(":keep-alive")));
-          const auto method = ([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp697_2, al_sym(":method")));
-          const auto hdrs = ([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp697_2, al_sym(":headers")));
+        [[maybe_unused]] const auto _x_xar_t18_tmp700_2 = req0;
+        if (([&](const auto& _x) -> bool { using _D = std::decay_t<decltype(_x)>; if constexpr (requires { typename _D::mapped_type; }) { (void)_x; return true; } else if constexpr (std::is_same_v<_D, AlVal>) return _x.template try_as<AlMap>() != nullptr; else if constexpr (requires { _x.has_value(); *_x; }) { if (!_x.has_value()) return false; using _E = std::decay_t<decltype(*_x)>; if constexpr (requires { typename _E::mapped_type; }) return true; else if constexpr (std::is_same_v<_E, AlVal>) return _x->template try_as<AlMap>() != nullptr; else return false; } else { (void)_x; return false; } }(_x_xar_t18_tmp700_2)) &&
+          ([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp700_2, al_sym(":keep-alive"))) &&
+          ([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp700_2, al_sym(":method"))) &&
+          ([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp700_2, al_sym(":headers")))) {
+          const auto req_ka = ([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp700_2, al_sym(":keep-alive")));
+          const auto method = ([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp700_2, al_sym(":method")));
+          const auto hdrs = ([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp700_2, al_sym(":headers")));
           const auto next_buf = al_at_c<3>(rr);
           const auto next_start = al_at_c<4>(rr);
           const auto ka = al_and(req_ka, [&]() -> AlVal { return (rem_reqs > int64_t{1}); });
@@ -2870,11 +2870,11 @@ template <typename V>
             (void)(serve_tcp_request(fd, handler, req, false, al_truthy(head_p), wr_tmo));
             return al_sym("done");
           } else {
-            [[maybe_unused]] const auto _x_xar_t18_tmp697_3 = serve_keep_alive(fd, handler, req, al_truthy(head_p), wr_tmo, cache);
-            if (al_is_null(_x_xar_t18_tmp697_3)) {
+            [[maybe_unused]] const auto _x_xar_t18_tmp700_3 = serve_keep_alive(fd, handler, req, al_truthy(head_p), wr_tmo, cache);
+            if (al_is_null(_x_xar_t18_tmp700_3)) {
               return al_sym("done");
             } else {
-              const auto next = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp697_3);
+              const auto next = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp700_3);
               if (al_truthy(al_at_c<5>(rr))) {
                 const auto lim = al_fx_add(max_hdr, int64_t{4});
                 return conn_serve_exact(
@@ -3017,11 +3017,11 @@ template <typename M = AlVal>
     if (rem_ms <= int64_t{0}) {
       return false;
     } else {
-      [[maybe_unused]] const auto _x_xar_t18_tmp697 = recv_timeout(rem_ms);
-      if (al_is_null(_x_xar_t18_tmp697)) {
+      [[maybe_unused]] const auto _x_xar_t18_tmp700 = recv_timeout(rem_ms);
+      if (al_is_null(_x_xar_t18_tmp700)) {
         return false;
       } else {
-        const auto got = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp697);
+        const auto got = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp700);
         const auto msg = al_tail(got);
         if (al_is_pair(msg) && al_eq(al_head(msg), al_sym("down"))) {
           const auto cpid = al_nth(int64_t{1}, msg);
@@ -3210,8 +3210,8 @@ template <typename V = AlVal>
 // local
 // effects: (!io !actors)
 [[nodiscard]] AlSym accept_loop_actor(int64_t lfd, AlPid<HttpReaperMsg> reaper, int64_t poll_ms) {
-  [[maybe_unused]] const auto _x_xar_t18_tmp697 = net::acr_tcp_accept_opt(lfd, poll_ms);
-  if (al_is_null(_x_xar_t18_tmp697)) {
+  [[maybe_unused]] const auto _x_xar_t18_tmp700 = net::acr_tcp_accept_opt(lfd, poll_ms);
+  if (al_is_null(_x_xar_t18_tmp700)) {
     if (listener_closed_p(lfd)) {
       (void)(al_send(reaper, al_cons(al_sym("drained"), al_cons(al_self(), nullptr))));
       return acceptor_park();
@@ -3219,7 +3219,7 @@ template <typename V = AlVal>
       return accept_loop_actor(lfd, reaper, poll_ms);
     }
   } else {
-    const auto cfd = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp697);
+    const auto cfd = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp700);
     (void)(al_send(reaper, cfd));
     return accept_loop_actor(lfd, reaper, poll_ms);
   }
@@ -3244,12 +3244,12 @@ template <typename V = AlVal>
   if (remaining <= int64_t{0}) {
     return al_reverse(listeners);
   } else {
-    [[maybe_unused]] const auto _x_xar_t18_tmp697 = net::acr_tcp_listen_reuseport_opt(port);
-    if (al_is_null(_x_xar_t18_tmp697)) {
+    [[maybe_unused]] const auto _x_xar_t18_tmp700 = net::acr_tcp_listen_reuseport_opt(port);
+    if (al_is_null(_x_xar_t18_tmp700)) {
       (void)(close_http_listeners(listeners));
       return {};
     } else {
-      const auto lp = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp697);
+      const auto lp = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp700);
       return bind_http_listeners(
         port,
         al_fx_sub(remaining, int64_t{1}),
@@ -3294,8 +3294,8 @@ template <typename V = AlVal>
 /// Build an HttpCfg record from optional startup options.
 // local
 [[nodiscard]] Httpcfg build_http_cfg(std::optional<HttpStartOpts> opts) {
-  [[maybe_unused]] const auto _x_xar_t18_tmp697 = opts;
-  if (al_is_null(_x_xar_t18_tmp697)) {
+  [[maybe_unused]] const auto _x_xar_t18_tmp700 = opts;
+  if (al_is_null(_x_xar_t18_tmp700)) {
     return AlMap{
       {al_sym(":read-timeout-ms"), int64_t{15000}},
       {al_sym(":write-timeout-ms"), int64_t{15000}},
@@ -3303,17 +3303,17 @@ template <typename V = AlVal>
       {al_sym(":max-body-bytes"), int64_t{16777216}},
       {al_sym(":max-keep-alive-requests"), int64_t{1000}},
     };
-  } else if ([&](const auto& _x) -> bool { using _D = std::decay_t<decltype(_x)>; if constexpr (requires { typename _D::mapped_type; }) { (void)_x; return true; } else if constexpr (std::is_same_v<_D, AlVal>) return _x.template try_as<AlMap>() != nullptr; else if constexpr (requires { _x.has_value(); *_x; }) { if (!_x.has_value()) return false; using _E = std::decay_t<decltype(*_x)>; if constexpr (requires { typename _E::mapped_type; }) return true; else if constexpr (std::is_same_v<_E, AlVal>) return _x->template try_as<AlMap>() != nullptr; else return false; } else { (void)_x; return false; } }(_x_xar_t18_tmp697)) {
-    [[maybe_unused]] const auto _x_xar_t18_tmp698 = al_narrow<int64_t>(al_if(([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp697, al_sym(":read-timeout-ms"))), [&]() { return ([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp697, al_sym(":read-timeout-ms"))); }, [&]() { return int64_t{15000}; }));
-    [[maybe_unused]] const auto _x_xar_t18_tmp699 = al_narrow<int64_t>(al_if(([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp697, al_sym(":write-timeout-ms"))), [&]() { return ([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp697, al_sym(":write-timeout-ms"))); }, [&]() { return int64_t{15000}; }));
-    [[maybe_unused]] const auto _x_xar_t18_tmp700 = al_narrow<int64_t>(al_if(([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp697, al_sym(":max-header-bytes"))), [&]() { return ([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp697, al_sym(":max-header-bytes"))); }, [&]() { return int64_t{65536}; }));
-    [[maybe_unused]] const auto _x_xar_t18_tmp701 = al_narrow<int64_t>(al_if(([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp697, al_sym(":max-body-bytes"))), [&]() { return ([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp697, al_sym(":max-body-bytes"))); }, [&]() { return int64_t{16777216}; }));
-    [[maybe_unused]] const auto _x_xar_t18_tmp702 = al_narrow<int64_t>(al_if(([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp697, al_sym(":max-keep-alive-requests"))), [&]() { return ([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp697, al_sym(":max-keep-alive-requests"))); }, [&]() { return int64_t{1000}; }));
-    const auto rd = _x_xar_t18_tmp698;
-    const auto wr = _x_xar_t18_tmp699;
-    const auto mh = _x_xar_t18_tmp700;
-    const auto mb = _x_xar_t18_tmp701;
-    const auto mk = _x_xar_t18_tmp702;
+  } else if ([&](const auto& _x) -> bool { using _D = std::decay_t<decltype(_x)>; if constexpr (requires { typename _D::mapped_type; }) { (void)_x; return true; } else if constexpr (std::is_same_v<_D, AlVal>) return _x.template try_as<AlMap>() != nullptr; else if constexpr (requires { _x.has_value(); *_x; }) { if (!_x.has_value()) return false; using _E = std::decay_t<decltype(*_x)>; if constexpr (requires { typename _E::mapped_type; }) return true; else if constexpr (std::is_same_v<_E, AlVal>) return _x->template try_as<AlMap>() != nullptr; else return false; } else { (void)_x; return false; } }(_x_xar_t18_tmp700)) {
+    [[maybe_unused]] const auto _x_xar_t18_tmp701 = al_narrow<int64_t>(al_if(([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp700, al_sym(":read-timeout-ms"))), [&]() { return ([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp700, al_sym(":read-timeout-ms"))); }, [&]() { return int64_t{15000}; }));
+    [[maybe_unused]] const auto _x_xar_t18_tmp702 = al_narrow<int64_t>(al_if(([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp700, al_sym(":write-timeout-ms"))), [&]() { return ([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp700, al_sym(":write-timeout-ms"))); }, [&]() { return int64_t{15000}; }));
+    [[maybe_unused]] const auto _x_xar_t18_tmp703 = al_narrow<int64_t>(al_if(([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp700, al_sym(":max-header-bytes"))), [&]() { return ([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp700, al_sym(":max-header-bytes"))); }, [&]() { return int64_t{65536}; }));
+    [[maybe_unused]] const auto _x_xar_t18_tmp704 = al_narrow<int64_t>(al_if(([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp700, al_sym(":max-body-bytes"))), [&]() { return ([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp700, al_sym(":max-body-bytes"))); }, [&]() { return int64_t{16777216}; }));
+    [[maybe_unused]] const auto _x_xar_t18_tmp705 = al_narrow<int64_t>(al_if(([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp700, al_sym(":max-keep-alive-requests"))), [&]() { return ([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp700, al_sym(":max-keep-alive-requests"))); }, [&]() { return int64_t{1000}; }));
+    const auto rd = _x_xar_t18_tmp701;
+    const auto wr = _x_xar_t18_tmp702;
+    const auto mh = _x_xar_t18_tmp703;
+    const auto mb = _x_xar_t18_tmp704;
+    const auto mk = _x_xar_t18_tmp705;
     return AlMap{
       {al_sym(":read-timeout-ms"), rd},
       {al_sym(":write-timeout-ms"), wr},
@@ -3331,11 +3331,11 @@ template <typename V = AlVal>
 // effects: (!io !actors !e)
 template <typename V = AlVal>
 [[nodiscard]] std::optional<HttpServerHandle> http_start_impl(int64_t port, std::type_identity_t<std::function<std::unordered_map<AlSym, V>(HttpReq)>> handler, std::optional<HttpStartOpts> opts, int64_t n, bool reuseport) {
-  [[maybe_unused]] const auto _x_xar_t18_tmp697 = al_if(reuseport, [&]() { return net::acr_tcp_listen_reuseport_opt(port); }, [&]() { return net::acr_tcp_listen_opt(port); });
-  if (al_is_null(_x_xar_t18_tmp697)) {
+  [[maybe_unused]] const auto _x_xar_t18_tmp700 = al_if(reuseport, [&]() { return net::acr_tcp_listen_reuseport_opt(port); }, [&]() { return net::acr_tcp_listen_opt(port); });
+  if (al_is_null(_x_xar_t18_tmp700)) {
     return std::nullopt;
   } else {
-    const auto lp = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp697);
+    const auto lp = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp700);
     const auto lfd = al_head(lp);
     const auto bound_port = al_tail(lp);
     const auto listeners = [&]() -> AlVal {
@@ -3355,10 +3355,10 @@ template <typename V = AlVal>
     } else {
       const auto cfg = build_http_cfg(opts);
       const auto poll_ms = [&]() -> AlVal {
-        [[maybe_unused]] const auto _x_xar_t18_tmp697_2 = opts;
-        if ([&](const auto& _x) -> bool { using _D = std::decay_t<decltype(_x)>; if constexpr (requires { typename _D::mapped_type; }) { (void)_x; return true; } else if constexpr (std::is_same_v<_D, AlVal>) return _x.template try_as<AlMap>() != nullptr; else if constexpr (requires { _x.has_value(); *_x; }) { if (!_x.has_value()) return false; using _E = std::decay_t<decltype(*_x)>; if constexpr (requires { typename _E::mapped_type; }) return true; else if constexpr (std::is_same_v<_E, AlVal>) return _x->template try_as<AlMap>() != nullptr; else return false; } else { (void)_x; return false; } }(_x_xar_t18_tmp697_2)) {
-          [[maybe_unused]] const auto _x_xar_t18_tmp698 = al_narrow<int64_t>(al_if(([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp697_2, al_sym(":accept-poll-ms"))), [&]() { return ([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp697_2, al_sym(":accept-poll-ms"))); }, [&]() { return int64_t{200}; }));
-          const auto p = _x_xar_t18_tmp698;
+        [[maybe_unused]] const auto _x_xar_t18_tmp700_2 = opts;
+        if ([&](const auto& _x) -> bool { using _D = std::decay_t<decltype(_x)>; if constexpr (requires { typename _D::mapped_type; }) { (void)_x; return true; } else if constexpr (std::is_same_v<_D, AlVal>) return _x.template try_as<AlMap>() != nullptr; else if constexpr (requires { _x.has_value(); *_x; }) { if (!_x.has_value()) return false; using _E = std::decay_t<decltype(*_x)>; if constexpr (requires { typename _E::mapped_type; }) return true; else if constexpr (std::is_same_v<_E, AlVal>) return _x->template try_as<AlMap>() != nullptr; else return false; } else { (void)_x; return false; } }(_x_xar_t18_tmp700_2)) {
+          [[maybe_unused]] const auto _x_xar_t18_tmp701 = al_narrow<int64_t>(al_if(([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp700_2, al_sym(":accept-poll-ms"))), [&]() { return ([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp700_2, al_sym(":accept-poll-ms"))); }, [&]() { return int64_t{200}; }));
+          const auto p = _x_xar_t18_tmp701;
           return p;
         } else {
           return int64_t{200};
@@ -3409,14 +3409,14 @@ template <typename V = AlVal>
 template <typename V = AlVal>
 [[nodiscard]] std::optional<HttpServerHandle> acr_http_start(int64_t port, std::type_identity_t<std::function<std::unordered_map<AlSym, V>(HttpReq)>> handler, std::optional<HttpStartOpts> opts) {
   const auto def_n = ((port < int64_t{0}) ? int64_t{1} : int64_t{4});
-  [[maybe_unused]] const auto _x_xar_t18_tmp697 = opts;
-  if (al_is_null(_x_xar_t18_tmp697)) {
+  [[maybe_unused]] const auto _x_xar_t18_tmp700 = opts;
+  if (al_is_null(_x_xar_t18_tmp700)) {
     return http_start_impl(port, handler, opts, def_n, false);
-  } else if ([&](const auto& _x) -> bool { using _D = std::decay_t<decltype(_x)>; if constexpr (requires { typename _D::mapped_type; }) { (void)_x; return true; } else if constexpr (std::is_same_v<_D, AlVal>) return _x.template try_as<AlMap>() != nullptr; else if constexpr (requires { _x.has_value(); *_x; }) { if (!_x.has_value()) return false; using _E = std::decay_t<decltype(*_x)>; if constexpr (requires { typename _E::mapped_type; }) return true; else if constexpr (std::is_same_v<_E, AlVal>) return _x->template try_as<AlMap>() != nullptr; else return false; } else { (void)_x; return false; } }(_x_xar_t18_tmp697)) {
-    [[maybe_unused]] const auto _x_xar_t18_tmp698 = al_narrow<int64_t>(al_if(([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp697, al_sym(":acceptors"))), [&]() { return ([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp697, al_sym(":acceptors"))); }, [&]() { return def_n; }));
-    [[maybe_unused]] const auto _x_xar_t18_tmp699 = al_if(([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp697, al_sym(":reuseport"))), [&]() { return ([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp697, al_sym(":reuseport"))); }, [&]() { return nullptr; });
-    const auto n = _x_xar_t18_tmp698;
-    const auto reuseport = _x_xar_t18_tmp699;
+  } else if ([&](const auto& _x) -> bool { using _D = std::decay_t<decltype(_x)>; if constexpr (requires { typename _D::mapped_type; }) { (void)_x; return true; } else if constexpr (std::is_same_v<_D, AlVal>) return _x.template try_as<AlMap>() != nullptr; else if constexpr (requires { _x.has_value(); *_x; }) { if (!_x.has_value()) return false; using _E = std::decay_t<decltype(*_x)>; if constexpr (requires { typename _E::mapped_type; }) return true; else if constexpr (std::is_same_v<_E, AlVal>) return _x->template try_as<AlMap>() != nullptr; else return false; } else { (void)_x; return false; } }(_x_xar_t18_tmp700)) {
+    [[maybe_unused]] const auto _x_xar_t18_tmp701 = al_narrow<int64_t>(al_if(([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp700, al_sym(":acceptors"))), [&]() { return ([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp700, al_sym(":acceptors"))); }, [&]() { return def_n; }));
+    [[maybe_unused]] const auto _x_xar_t18_tmp702 = al_if(([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp700, al_sym(":reuseport"))), [&]() { return ([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp700, al_sym(":reuseport"))); }, [&]() { return nullptr; });
+    const auto n = _x_xar_t18_tmp701;
+    const auto reuseport = _x_xar_t18_tmp702;
     return http_start_impl(
       port,
       handler,
@@ -3453,12 +3453,12 @@ template <typename V = AlVal>
 
 /// Returns the bound TCP port number of a running HTTP server handle.
 [[nodiscard]] int64_t acr_http_port(std::optional<HttpServerHandle> handle) {
-  [[maybe_unused]] const auto _x_xar_t18_tmp697 = handle;
-  if (al_is_null(_x_xar_t18_tmp697)) {
+  [[maybe_unused]] const auto _x_xar_t18_tmp700 = handle;
+  if (al_is_null(_x_xar_t18_tmp700)) {
     throw std::runtime_error(al_str("acr-http-port: nil server handle"));
-  } else if (([&](const auto& _x) -> bool { using _D = std::decay_t<decltype(_x)>; if constexpr (requires { typename _D::mapped_type; }) { (void)_x; return true; } else if constexpr (std::is_same_v<_D, AlVal>) return _x.template try_as<AlMap>() != nullptr; else if constexpr (requires { _x.has_value(); *_x; }) { if (!_x.has_value()) return false; using _E = std::decay_t<decltype(*_x)>; if constexpr (requires { typename _E::mapped_type; }) return true; else if constexpr (std::is_same_v<_E, AlVal>) return _x->template try_as<AlMap>() != nullptr; else return false; } else { (void)_x; return false; } }(_x_xar_t18_tmp697)) &&
-    ([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp697, al_sym(":port")))) {
-    const auto port = al_narrow<int64_t>(([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp697, al_sym(":port"))));
+  } else if (([&](const auto& _x) -> bool { using _D = std::decay_t<decltype(_x)>; if constexpr (requires { typename _D::mapped_type; }) { (void)_x; return true; } else if constexpr (std::is_same_v<_D, AlVal>) return _x.template try_as<AlMap>() != nullptr; else if constexpr (requires { _x.has_value(); *_x; }) { if (!_x.has_value()) return false; using _E = std::decay_t<decltype(*_x)>; if constexpr (requires { typename _E::mapped_type; }) return true; else if constexpr (std::is_same_v<_E, AlVal>) return _x->template try_as<AlMap>() != nullptr; else return false; } else { (void)_x; return false; } }(_x_xar_t18_tmp700)) &&
+    ([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp700, al_sym(":port")))) {
+    const auto port = al_narrow<int64_t>(([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp700, al_sym(":port"))));
     return port;
   } else {
     throw std::runtime_error(al_str("Match failure"));
@@ -3512,26 +3512,26 @@ template <typename P = AlVal>
 /// Drain accepts before shutdown, then monitor both children so concurrent or repeated stops do not wait on timeouts.
 // effects: (!io !actors)
 [[nodiscard]] bool acr_http_stop(std::optional<HttpServerHandle> handle) {
-  [[maybe_unused]] const auto _x_xar_t18_tmp697 = handle;
-  if (al_is_null(_x_xar_t18_tmp697)) {
+  [[maybe_unused]] const auto _x_xar_t18_tmp700 = handle;
+  if (al_is_null(_x_xar_t18_tmp700)) {
     return false;
-  } else if (([&](const auto& _x) -> bool { using _D = std::decay_t<decltype(_x)>; if constexpr (requires { typename _D::mapped_type; }) { (void)_x; return true; } else if constexpr (std::is_same_v<_D, AlVal>) return _x.template try_as<AlMap>() != nullptr; else if constexpr (requires { _x.has_value(); *_x; }) { if (!_x.has_value()) return false; using _E = std::decay_t<decltype(*_x)>; if constexpr (requires { typename _E::mapped_type; }) return true; else if constexpr (std::is_same_v<_E, AlVal>) return _x->template try_as<AlMap>() != nullptr; else return false; } else { (void)_x; return false; } }(_x_xar_t18_tmp697)) &&
-    ([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp697, al_sym(":sup"))) &&
-    ([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp697, al_sym(":lfd"))) &&
-    ([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp697, al_sym(":reaper")))) {
-    [[maybe_unused]] const auto _x_xar_t18_tmp698 = al_narrow<int64_t>(al_if(([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp697, al_sym(":acceptors"))), [&]() { return ([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp697, al_sym(":acceptors"))); }, [&]() { return int64_t{1}; }));
-    const auto sup_pid = ([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp697, al_sym(":sup")));
-    const auto lfd = al_narrow<int64_t>(([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp697, al_sym(":lfd"))));
-    const auto reaper = ([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp697, al_sym(":reaper")));
-    const auto acceptors = _x_xar_t18_tmp698;
+  } else if (([&](const auto& _x) -> bool { using _D = std::decay_t<decltype(_x)>; if constexpr (requires { typename _D::mapped_type; }) { (void)_x; return true; } else if constexpr (std::is_same_v<_D, AlVal>) return _x.template try_as<AlMap>() != nullptr; else if constexpr (requires { _x.has_value(); *_x; }) { if (!_x.has_value()) return false; using _E = std::decay_t<decltype(*_x)>; if constexpr (requires { typename _E::mapped_type; }) return true; else if constexpr (std::is_same_v<_E, AlVal>) return _x->template try_as<AlMap>() != nullptr; else return false; } else { (void)_x; return false; } }(_x_xar_t18_tmp700)) &&
+    ([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp700, al_sym(":sup"))) &&
+    ([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp700, al_sym(":lfd"))) &&
+    ([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp700, al_sym(":reaper")))) {
+    [[maybe_unused]] const auto _x_xar_t18_tmp701 = al_narrow<int64_t>(al_if(([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp700, al_sym(":acceptors"))), [&]() { return ([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp700, al_sym(":acceptors"))); }, [&]() { return int64_t{1}; }));
+    const auto sup_pid = ([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp700, al_sym(":sup")));
+    const auto lfd = al_narrow<int64_t>(([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp700, al_sym(":lfd"))));
+    const auto reaper = ([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp700, al_sym(":reaper")));
+    const auto acceptors = _x_xar_t18_tmp701;
     const AlPid<sup::Supnotice> me = al_self();
     (void)(al_monitor(reaper));
     (void)(al_send(reaper, al_cons(al_sym("drain"), al_cons(acceptors, al_cons(me, nullptr)))));
     {
-      [[maybe_unused]] const auto _x_xar_t18_tmp697_2 = handle;
-      if (([&](const auto& _x) -> bool { using _D = std::decay_t<decltype(_x)>; if constexpr (requires { typename _D::mapped_type; }) { (void)_x; return true; } else if constexpr (std::is_same_v<_D, AlVal>) return _x.template try_as<AlMap>() != nullptr; else if constexpr (requires { _x.has_value(); *_x; }) { if (!_x.has_value()) return false; using _E = std::decay_t<decltype(*_x)>; if constexpr (requires { typename _E::mapped_type; }) return true; else if constexpr (std::is_same_v<_E, AlVal>) return _x->template try_as<AlMap>() != nullptr; else return false; } else { (void)_x; return false; } }(_x_xar_t18_tmp697_2)) &&
-        ([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp697_2, al_sym(":listeners")))) {
-        const auto ls = ([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp697_2, al_sym(":listeners")));
+      [[maybe_unused]] const auto _x_xar_t18_tmp700_2 = handle;
+      if (([&](const auto& _x) -> bool { using _D = std::decay_t<decltype(_x)>; if constexpr (requires { typename _D::mapped_type; }) { (void)_x; return true; } else if constexpr (std::is_same_v<_D, AlVal>) return _x.template try_as<AlMap>() != nullptr; else if constexpr (requires { _x.has_value(); *_x; }) { if (!_x.has_value()) return false; using _E = std::decay_t<decltype(*_x)>; if constexpr (requires { typename _E::mapped_type; }) return true; else if constexpr (std::is_same_v<_E, AlVal>) return _x->template try_as<AlMap>() != nullptr; else return false; } else { (void)_x; return false; } }(_x_xar_t18_tmp700_2)) &&
+        ([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp700_2, al_sym(":listeners")))) {
+        const auto ls = ([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp700_2, al_sym(":listeners")));
         (void)(close_http_listeners(ls));
       } else {
         (void)(net::acr_tcp_close(lfd));
@@ -3588,9 +3588,25 @@ template <typename P = AlVal>
   return al_put(al_put(al_put(r1, al_sym(":tls-owner"), owner), al_sym(":tls-gate"), gate), al_sym(":tls-epoch"), epoch);
 }
 
-/// Serves sequential keep-alive requests over one TLS 1.3 connection, closing each request's epoch at the
-/// connection's TLS gate (spawned with the first request) before writing: its own state only on 'free, the
-/// gate's final state on 'done, nothing otherwise. Returns the TLSConnection for close_notify, or nil.
+/// Close the current request's gate epoch when a handler streamed or failed a plain TLS write (e.g. spent c1).
+// local
+// effects: (!io !actors)
+[[nodiscard]] GateRes https_close_gate(AlPid<TlsGateAns> me, AlPid<TlsGateCmd> gate, int64_t epoch, Httpcfg cfg, tls::Tlsconnection c1) {
+  const auto tmo = al_get(cfg, al_sym(":write-timeout-ms"));
+  const auto nonce = al_sys_time_ns();
+  return tls_gate_request(
+    gate,
+    TlsGateClose{me, epoch, nonce},
+    epoch,
+    nonce,
+    al_if((tmo > int64_t{0}), [&]() { return tmo; }, [&]() { return int64_t{15000}; }),
+    tls_conn_fd(c1)
+  );
+}
+
+/// Serves sequential keep-alive requests over one TLS 1.3 connection. Streamed replies close their gate epoch to
+/// recover the final TLSConnection; plain replies write directly on c1 (whose single-owner runtime epoch fails closed
+/// if a stream claimed it, settling the gate on failure). Returns the TLSConnection for close_notify, or nil.
 // local
 // effects: (!io !actors !e)
 template <typename V = AlVal>
@@ -3623,19 +3639,19 @@ template <typename V = AlVal>
         return c1;
       }
     } else {
-      [[maybe_unused]] const auto _x_xar_t18_tmp697 = req0;
-      if (([&](const auto& _x) -> bool { using _D = std::decay_t<decltype(_x)>; if constexpr (requires { typename _D::mapped_type; }) { (void)_x; return true; } else if constexpr (std::is_same_v<_D, AlVal>) return _x.template try_as<AlMap>() != nullptr; else if constexpr (requires { _x.has_value(); *_x; }) { if (!_x.has_value()) return false; using _E = std::decay_t<decltype(*_x)>; if constexpr (requires { typename _E::mapped_type; }) return true; else if constexpr (std::is_same_v<_E, AlVal>) return _x->template try_as<AlMap>() != nullptr; else return false; } else { (void)_x; return false; } }(_x_xar_t18_tmp697)) &&
-        ([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp697, al_sym(":keep-alive"))) &&
-        ([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp697, al_sym(":method")))) {
-        const auto req_ka = ([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp697, al_sym(":keep-alive")));
-        const auto method = ([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp697, al_sym(":method")));
+      [[maybe_unused]] const auto _x_xar_t18_tmp700 = req0;
+      if (([&](const auto& _x) -> bool { using _D = std::decay_t<decltype(_x)>; if constexpr (requires { typename _D::mapped_type; }) { (void)_x; return true; } else if constexpr (std::is_same_v<_D, AlVal>) return _x.template try_as<AlMap>() != nullptr; else if constexpr (requires { _x.has_value(); *_x; }) { if (!_x.has_value()) return false; using _E = std::decay_t<decltype(*_x)>; if constexpr (requires { typename _E::mapped_type; }) return true; else if constexpr (std::is_same_v<_E, AlVal>) return _x->template try_as<AlMap>() != nullptr; else return false; } else { (void)_x; return false; } }(_x_xar_t18_tmp700)) &&
+        ([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp700, al_sym(":keep-alive"))) &&
+        ([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp700, al_sym(":method")))) {
+        const auto req_ka = ([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp700, al_sym(":keep-alive")));
+        const auto method = ([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp700, al_sym(":method")));
         const AlPid<TlsGateAns> me = al_self();
         const auto gate = [&]() -> AlVal {
-          [[maybe_unused]] const auto _x_xar_t18_tmp697_2 = gate0;
-          if (al_is_null(_x_xar_t18_tmp697_2)) {
+          [[maybe_unused]] const auto _x_xar_t18_tmp700_2 = gate0;
+          if (al_is_null(_x_xar_t18_tmp700_2)) {
             return tls_gate_spawn(me);
           } else {
-            const auto g = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp697_2);
+            const auto g = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp700_2);
             return g;
           }
         }();
@@ -3644,30 +3660,99 @@ template <typename V = AlVal>
         const auto req = https_bind_req(req0, al_truthy(ka), me, gate, epoch);
         const auto head_p = al_equal(method, "HEAD");
         const auto resp = handler(req);
-        const auto tmo = al_get(cfg, al_sym(":write-timeout-ms"));
-        const auto nonce = al_sys_time_ns();
-        const auto closed = tls_gate_request(
-          gate,
-          TlsGateClose{me, epoch, nonce},
-          epoch,
-          nonce,
-          al_if((tmo > int64_t{0}), [&]() { return tmo; }, [&]() { return int64_t{15000}; }),
-          tls_conn_fd(c1)
-        );
-        const auto outcome = al_at_c<0>(closed);
-        if (al_eq(outcome, al_sym("done"))) {
-          [[maybe_unused]] const auto _x_xar_t18_tmp697_2 = al_at_c<1>(closed);
-          if (al_is_null(_x_xar_t18_tmp697_2)) {
-            return std::nullopt;
+        const auto streamed = (al_is_map(resp) &&
+          al_has(resp, al_sym(":streamed")) &&
+          (!(al_is_null(al_get(resp, al_sym(":streamed"))))));
+        if (al_truthy(streamed)) {
+          const auto closed = https_close_gate(me, gate, epoch, cfg, c1);
+          if (al_eq(al_at_c<0>(closed), al_sym("done"))) {
+            [[maybe_unused]] const auto _x_xar_t18_tmp700_2 = al_at_c<1>(closed);
+            if (al_is_null(_x_xar_t18_tmp700_2)) {
+              return std::nullopt;
+            } else {
+              const auto cf = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp700_2);
+              if (al_truthy(ka) &&
+                al_truthy(al_at_c<2>(closed)) &&
+                al_has(resp, al_sym(":keep-alive")) &&
+                (!(al_is_null(al_get(resp, al_sym(":keep-alive")))))) {
+                return https_conn_serve_loop(
+                  cf,
+                  next_buf,
+                  handler,
+                  cfg,
+                  al_fx_sub(rem_reqs, int64_t{1}),
+                  gate,
+                  al_fx_add(epoch, int64_t{1})
+                );
+              } else {
+                return cf;
+              }
+            }
           } else {
-            const auto cf = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp697_2);
-            if (al_truthy(ka) &&
-              al_truthy(al_at_c<2>(closed)) &&
-              al_is_map(resp) &&
-              al_has(resp, al_sym(":streamed")) &&
-              (!(al_is_null(al_get(resp, al_sym(":streamed"))))) &&
-              al_has(resp, al_sym(":keep-alive")) &&
-              (!(al_is_null(al_get(resp, al_sym(":keep-alive")))))) {
+            return std::nullopt;
+          }
+        } else {
+          const auto valid = al_is_map(resp);
+          const auto s0 = al_if((al_truthy(valid) && al_has(resp, al_sym(":status"))), [&]() { return al_get(resp, al_sym(":status")); }, [&]() { return int64_t{200}; });
+          const auto status = [&]() -> AlVal {
+            if (!al_truthy(valid)) {
+              return int64_t{500};
+            } else if (al_truthy(fixnump(s0)) && (s0 >= int64_t{100}) && (s0 <= int64_t{999})) {
+              return s0;
+            } else {
+              return int64_t{200};
+            }
+          }();
+          const auto h0 = al_if((al_truthy(valid) && al_has(resp, al_sym(":headers"))), [&]() { return al_get(resp, al_sym(":headers")); }, [&]() { return nullptr; });
+          const auto hdrs = [&]() -> AlVal {
+            if (!al_truthy(valid)) {
+              return AlMap{{"content-type", "text/plain; charset=utf-8"}};
+            } else if (al_is_map(h0)) {
+              return coerce_resp_hdrs(h0);
+            } else {
+              return AlMap{};
+            }
+          }();
+          const auto b0 = al_if((al_truthy(valid) && al_has(resp, al_sym(":body"))), [&]() { return al_get(resp, al_sym(":body")); }, [&]() { return ""; });
+          const auto body = [&]() -> AlVal {
+            if (!al_truthy(valid)) {
+              return "Invalid Handler Response";
+            } else if (al_is_str(b0)) {
+              return b0;
+            } else {
+              return "";
+            }
+          }();
+          const auto ka2 = al_and(
+            valid,
+            [&]() -> AlVal {
+              return al_and(
+                ka,
+                [&]() -> AlVal {
+                  return ((!al_truthy(status_interim_p(status))) && (!al_truthy(hdrs_closes_conn_p(hdrs))));
+                }
+              );
+            }
+          );
+          const auto c2 = tls_write_http_response_parts(
+            c1,
+            status,
+            hdrs,
+            body,
+            al_truthy(ka2),
+            (al_truthy(valid) && al_truthy(head_p))
+          );
+          [[maybe_unused]] const auto _x_xar_t18_tmp700_2 = c2;
+          if (al_is_null(_x_xar_t18_tmp700_2)) {
+            const auto closed = https_close_gate(me, gate, epoch, cfg, c1);
+            if (al_eq(al_at_c<0>(closed), al_sym("done"))) {
+              return al_at_c<1>(closed);
+            } else {
+              return std::nullopt;
+            }
+          } else {
+            const auto cf = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp700_2);
+            if (al_truthy(ka2)) {
               return https_conn_serve_loop(
                 cf,
                 next_buf,
@@ -3675,53 +3760,10 @@ template <typename V = AlVal>
                 cfg,
                 al_fx_sub(rem_reqs, int64_t{1}),
                 gate,
-                al_fx_add(epoch, int64_t{1})
+                epoch
               );
             } else {
               return cf;
-            }
-          }
-        } else if (!(al_eq(outcome, al_sym("free")))) {
-          return std::nullopt;
-        } else if (!al_is_map(resp)) {
-          return tls_write_http_response(
-            c1,
-            acr_http_text(int64_t{500}, "Invalid Handler Response"),
-            false,
-            false
-          );
-        } else if (al_has(resp, al_sym(":streamed")) && (!(al_is_null(al_get(resp, al_sym(":streamed")))))) {
-          return std::nullopt;
-        } else {
-          const auto s0 = al_if(al_has(resp, al_sym(":status")), [&]() { return al_get(resp, al_sym(":status")); }, [&]() { return int64_t{200}; });
-          const auto status = al_if((al_truthy(fixnump(s0)) && (s0 >= int64_t{100}) && (s0 <= int64_t{999})), [&]() { return s0; }, [&]() { return int64_t{200}; });
-          const auto h0 = al_if(al_has(resp, al_sym(":headers")), [&]() { return al_get(resp, al_sym(":headers")); }, [&]() { return nullptr; });
-          const auto hdrs = al_if(al_is_map(h0), [&]() { return coerce_resp_hdrs(h0); }, [&]() { return AlMap{}; });
-          const auto b0 = al_if(al_has(resp, al_sym(":body")), [&]() { return al_get(resp, al_sym(":body")); }, [&]() { return ""; });
-          const auto body = al_if(al_is_str(b0), [&]() { return b0; }, [&]() { return ""; });
-          const auto ka2 = al_and(
-            ka,
-            [&]() -> AlVal {
-              return ((!al_truthy(status_interim_p(status))) && (!al_truthy(hdrs_closes_conn_p(hdrs))));
-            }
-          );
-          [[maybe_unused]] const auto _x_xar_t18_tmp697_2 = tls_write_http_response_parts(c1, status, hdrs, body, al_truthy(ka2), al_truthy(head_p));
-          if (al_is_null(_x_xar_t18_tmp697_2)) {
-            return std::nullopt;
-          } else {
-            const auto c2 = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp697_2);
-            if (al_truthy(ka2)) {
-              return https_conn_serve_loop(
-                c2,
-                next_buf,
-                handler,
-                cfg,
-                al_fx_sub(rem_reqs, int64_t{1}),
-                gate,
-                al_fx_add(epoch, int64_t{1})
-              );
-            } else {
-              return c2;
             }
           }
         }
@@ -3739,23 +3781,23 @@ template <typename V = AlVal>
 // effects: (!io !fs-ro !actors !e)
 template <typename V = AlVal>
 [[nodiscard]] AlSym https_conn_actor(int64_t cfd, std::optional<tls::Tlsservercfg> tcfg, std::type_identity_t<std::function<std::unordered_map<AlSym, V>(HttpReq)>> handler, Httpcfg cfg, int64_t hs_tmo, AlPid<HttpsReaperMsg> reaper) {
-  [[maybe_unused]] const auto _x_xar_t18_tmp697 = [&]() -> AlVal {
-    [[maybe_unused]] const auto _x_xar_t18_tmp697 = tcfg;
-    if (al_is_null(_x_xar_t18_tmp697)) {
+  [[maybe_unused]] const auto _x_xar_t18_tmp700 = [&]() -> AlVal {
+    [[maybe_unused]] const auto _x_xar_t18_tmp700 = tcfg;
+    if (al_is_null(_x_xar_t18_tmp700)) {
       return nullptr;
     } else {
-      const auto tc = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp697);
+      const auto tc = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp700);
       return tls::acr_tls_accept_fd_opts(cfd, tc, hs_tmo);
     }
   }();
-  if (al_is_null(_x_xar_t18_tmp697)) {
+  if (al_is_null(_x_xar_t18_tmp700)) {
     (void)(net::acr_tcp_close(cfd));
     (void)(al_send(reaper, al_cons(al_sym("closed"), al_cons(al_self(), nullptr))));
     return al_sym("bad-handshake");
   } else {
-    const auto conn = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp697);
+    const auto conn = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp700);
     {
-      [[maybe_unused]] const auto _x_xar_t18_tmp697_2 = https_conn_serve_loop(
+      [[maybe_unused]] const auto _x_xar_t18_tmp700_2 = https_conn_serve_loop(
         conn,
         "",
         handler,
@@ -3764,10 +3806,10 @@ template <typename V = AlVal>
         std::nullopt,
         int64_t{1}
       );
-      if (al_is_null(_x_xar_t18_tmp697_2)) {
+      if (al_is_null(_x_xar_t18_tmp700_2)) {
         (void)(nullptr);
       } else {
-        const auto final_conn = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp697_2);
+        const auto final_conn = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp700_2);
         (void)(tls::acr_tls_close_notify(final_conn));
         (void)(linger_drain(cfd, int64_t{20}));
       }
@@ -3789,11 +3831,11 @@ template <typename V = AlVal>
     if (rem_ms <= int64_t{0}) {
       return false;
     } else {
-      [[maybe_unused]] const auto _x_xar_t18_tmp697 = recv_timeout(rem_ms);
-      if (al_is_null(_x_xar_t18_tmp697)) {
+      [[maybe_unused]] const auto _x_xar_t18_tmp700 = recv_timeout(rem_ms);
+      if (al_is_null(_x_xar_t18_tmp700)) {
         return false;
       } else {
-        const auto got = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp697);
+        const auto got = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp700);
         const auto msg = al_tail(got);
         if (al_is_pair(msg) && al_eq(al_head(msg), al_sym("down"))) {
           const auto cpid = al_nth(int64_t{1}, msg);
@@ -3882,8 +3924,8 @@ template <typename V = AlVal>
 // local
 // effects: (!io !actors)
 [[nodiscard]] AlSym https_accept_loop_actor(int64_t lfd, AlPid<HttpsReaperMsg> reaper, int64_t poll_ms) {
-  [[maybe_unused]] const auto _x_xar_t18_tmp697 = net::acr_tcp_accept_opt(lfd, poll_ms);
-  if (al_is_null(_x_xar_t18_tmp697)) {
+  [[maybe_unused]] const auto _x_xar_t18_tmp700 = net::acr_tcp_accept_opt(lfd, poll_ms);
+  if (al_is_null(_x_xar_t18_tmp700)) {
     if (listener_closed_p(lfd)) {
       (void)(al_send(reaper, al_cons(al_sym("drained"), al_cons(al_self(), nullptr))));
       return acceptor_park();
@@ -3891,7 +3933,7 @@ template <typename V = AlVal>
       return https_accept_loop_actor(lfd, reaper, poll_ms);
     }
   } else {
-    const auto cfd = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp697);
+    const auto cfd = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp700);
     (void)(al_send(reaper, al_cons(al_sym("accept-fd"), al_cons(cfd, nullptr))));
     return https_accept_loop_actor(lfd, reaper, poll_ms);
   }
@@ -3902,30 +3944,30 @@ template <typename V = AlVal>
 // effects: (!io !fs-ro !actors !e)
 template <typename V = AlVal>
 [[nodiscard]] std::optional<HttpServerHandle> https_start_impl(int64_t port, std::type_identity_t<std::function<std::unordered_map<AlSym, V>(HttpReq)>> handler, tls::Tlsservercfg tcfg, std::optional<HttpStartOpts> opts) {
-  [[maybe_unused]] const auto _x_xar_t18_tmp697 = net::acr_tcp_listen_opt(port);
-  if (al_is_null(_x_xar_t18_tmp697)) {
+  [[maybe_unused]] const auto _x_xar_t18_tmp700 = net::acr_tcp_listen_opt(port);
+  if (al_is_null(_x_xar_t18_tmp700)) {
     return std::nullopt;
   } else {
-    const auto lp = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp697);
+    const auto lp = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp700);
     const auto lfd = al_head(lp);
     const auto bound_port = al_tail(lp);
     const auto cfg = build_http_cfg(opts);
     const auto rd_tmo = al_get(cfg, al_sym(":read-timeout-ms"));
     const auto hs_tmo = [&]() -> AlVal {
-      [[maybe_unused]] const auto _x_xar_t18_tmp697_2 = opts;
-      if ([&](const auto& _x) -> bool { using _D = std::decay_t<decltype(_x)>; if constexpr (requires { typename _D::mapped_type; }) { (void)_x; return true; } else if constexpr (std::is_same_v<_D, AlVal>) return _x.template try_as<AlMap>() != nullptr; else if constexpr (requires { _x.has_value(); *_x; }) { if (!_x.has_value()) return false; using _E = std::decay_t<decltype(*_x)>; if constexpr (requires { typename _E::mapped_type; }) return true; else if constexpr (std::is_same_v<_E, AlVal>) return _x->template try_as<AlMap>() != nullptr; else return false; } else { (void)_x; return false; } }(_x_xar_t18_tmp697_2)) {
-        [[maybe_unused]] const auto _x_xar_t18_tmp698 = al_narrow<int64_t>(al_if(([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp697_2, al_sym(":handshake-timeout-ms"))), [&]() { return ([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp697_2, al_sym(":handshake-timeout-ms"))); }, [&]() { return rd_tmo; }));
-        const auto h = _x_xar_t18_tmp698;
+      [[maybe_unused]] const auto _x_xar_t18_tmp700_2 = opts;
+      if ([&](const auto& _x) -> bool { using _D = std::decay_t<decltype(_x)>; if constexpr (requires { typename _D::mapped_type; }) { (void)_x; return true; } else if constexpr (std::is_same_v<_D, AlVal>) return _x.template try_as<AlMap>() != nullptr; else if constexpr (requires { _x.has_value(); *_x; }) { if (!_x.has_value()) return false; using _E = std::decay_t<decltype(*_x)>; if constexpr (requires { typename _E::mapped_type; }) return true; else if constexpr (std::is_same_v<_E, AlVal>) return _x->template try_as<AlMap>() != nullptr; else return false; } else { (void)_x; return false; } }(_x_xar_t18_tmp700_2)) {
+        [[maybe_unused]] const auto _x_xar_t18_tmp701 = al_narrow<int64_t>(al_if(([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp700_2, al_sym(":handshake-timeout-ms"))), [&]() { return ([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp700_2, al_sym(":handshake-timeout-ms"))); }, [&]() { return rd_tmo; }));
+        const auto h = _x_xar_t18_tmp701;
         return h;
       } else {
         return rd_tmo;
       }
     }();
     const auto poll_ms = [&]() -> AlVal {
-      [[maybe_unused]] const auto _x_xar_t18_tmp697_2 = opts;
-      if ([&](const auto& _x) -> bool { using _D = std::decay_t<decltype(_x)>; if constexpr (requires { typename _D::mapped_type; }) { (void)_x; return true; } else if constexpr (std::is_same_v<_D, AlVal>) return _x.template try_as<AlMap>() != nullptr; else if constexpr (requires { _x.has_value(); *_x; }) { if (!_x.has_value()) return false; using _E = std::decay_t<decltype(*_x)>; if constexpr (requires { typename _E::mapped_type; }) return true; else if constexpr (std::is_same_v<_E, AlVal>) return _x->template try_as<AlMap>() != nullptr; else return false; } else { (void)_x; return false; } }(_x_xar_t18_tmp697_2)) {
-        [[maybe_unused]] const auto _x_xar_t18_tmp698 = al_narrow<int64_t>(al_if(([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp697_2, al_sym(":accept-poll-ms"))), [&]() { return ([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp697_2, al_sym(":accept-poll-ms"))); }, [&]() { return int64_t{200}; }));
-        const auto p = _x_xar_t18_tmp698;
+      [[maybe_unused]] const auto _x_xar_t18_tmp700_2 = opts;
+      if ([&](const auto& _x) -> bool { using _D = std::decay_t<decltype(_x)>; if constexpr (requires { typename _D::mapped_type; }) { (void)_x; return true; } else if constexpr (std::is_same_v<_D, AlVal>) return _x.template try_as<AlMap>() != nullptr; else if constexpr (requires { _x.has_value(); *_x; }) { if (!_x.has_value()) return false; using _E = std::decay_t<decltype(*_x)>; if constexpr (requires { typename _E::mapped_type; }) return true; else if constexpr (std::is_same_v<_E, AlVal>) return _x->template try_as<AlMap>() != nullptr; else return false; } else { (void)_x; return false; } }(_x_xar_t18_tmp700_2)) {
+        [[maybe_unused]] const auto _x_xar_t18_tmp701 = al_narrow<int64_t>(al_if(([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp700_2, al_sym(":accept-poll-ms"))), [&]() { return ([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp700_2, al_sym(":accept-poll-ms"))); }, [&]() { return int64_t{200}; }));
+        const auto p = _x_xar_t18_tmp701;
         return p;
       } else {
         return int64_t{200};
@@ -3982,21 +4024,21 @@ template <typename V = AlVal>
 template <typename V = AlVal>
 [[nodiscard]] std::optional<HttpServerHandle> acr_https_serve_opts(int64_t port, std::type_identity_t<std::function<std::unordered_map<AlSym, V>(HttpReq)>> handler, std::string cert_der, std::string priv_seed, std::optional<HttpStartOpts> opts) {
   const auto tickets = [&]() -> AlVal {
-    [[maybe_unused]] const auto _x_xar_t18_tmp697 = opts;
-    if ([&](const auto& _x) -> bool { using _D = std::decay_t<decltype(_x)>; if constexpr (requires { typename _D::mapped_type; }) { (void)_x; return true; } else if constexpr (std::is_same_v<_D, AlVal>) return _x.template try_as<AlMap>() != nullptr; else if constexpr (requires { _x.has_value(); *_x; }) { if (!_x.has_value()) return false; using _E = std::decay_t<decltype(*_x)>; if constexpr (requires { typename _E::mapped_type; }) return true; else if constexpr (std::is_same_v<_E, AlVal>) return _x->template try_as<AlMap>() != nullptr; else return false; } else { (void)_x; return false; } }(_x_xar_t18_tmp697)) {
-      [[maybe_unused]] const auto _x_xar_t18_tmp698 = al_if(([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp697, al_sym(":tls-session-tickets"))), [&]() { return ([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp697, al_sym(":tls-session-tickets"))); }, [&]() { return nullptr; });
-      const auto enabled = _x_xar_t18_tmp698;
+    [[maybe_unused]] const auto _x_xar_t18_tmp700 = opts;
+    if ([&](const auto& _x) -> bool { using _D = std::decay_t<decltype(_x)>; if constexpr (requires { typename _D::mapped_type; }) { (void)_x; return true; } else if constexpr (std::is_same_v<_D, AlVal>) return _x.template try_as<AlMap>() != nullptr; else if constexpr (requires { _x.has_value(); *_x; }) { if (!_x.has_value()) return false; using _E = std::decay_t<decltype(*_x)>; if constexpr (requires { typename _E::mapped_type; }) return true; else if constexpr (std::is_same_v<_E, AlVal>) return _x->template try_as<AlMap>() != nullptr; else return false; } else { (void)_x; return false; } }(_x_xar_t18_tmp700)) {
+      [[maybe_unused]] const auto _x_xar_t18_tmp701 = al_if(([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp700, al_sym(":tls-session-tickets"))), [&]() { return ([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp700, al_sym(":tls-session-tickets"))); }, [&]() { return nullptr; });
+      const auto enabled = _x_xar_t18_tmp701;
       return enabled;
     } else {
       return nullptr;
     }
   }();
   const auto topts = al_if(al_truthy(tickets), [&]() { return AlMap{{al_sym("session-tickets"), "true"}}; }, [&]() { return AlMap{}; });
-  [[maybe_unused]] const auto _x_xar_t18_tmp697 = tls::acr_tls_server_cfg_opts(cert_der, priv_seed, topts);
-  if (al_is_null(_x_xar_t18_tmp697)) {
+  [[maybe_unused]] const auto _x_xar_t18_tmp700 = tls::acr_tls_server_cfg_opts(cert_der, priv_seed, topts);
+  if (al_is_null(_x_xar_t18_tmp700)) {
     return std::nullopt;
   } else {
-    const auto tcfg = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp697);
+    const auto tcfg = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp700);
     return https_start_impl(port, handler, tcfg, opts);
   }
 }
@@ -4068,11 +4110,11 @@ template <typename K = AlVal, typename U = AlVal>
   if (!(al_truthy(wire_atom_p(host)) && (al_len(expected_pub) == int64_t{32}))) {
     return std::nullopt;
   } else {
-    [[maybe_unused]] const auto _x_xar_t18_tmp697 = tls::acr_tls_connect_pinned(host, port, expected_pub, timeout_ms);
-    if (al_is_null(_x_xar_t18_tmp697)) {
+    [[maybe_unused]] const auto _x_xar_t18_tmp700 = tls::acr_tls_connect_pinned(host, port, expected_pub, timeout_ms);
+    if (al_is_null(_x_xar_t18_tmp700)) {
       return std::nullopt;
     } else {
-      const auto conn = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp697);
+      const auto conn = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp700);
       return make_httpssession(conn, host, port, "");
     }
   }
@@ -4096,11 +4138,11 @@ template <typename K = AlVal, typename U = AlVal>
     const auto port = sess.port;
     const auto buf = sess.buf;
     const auto wire = hc::format_http_request_wire(host, port, method, req_path, headers, body, true);
-    [[maybe_unused]] const auto _x_xar_t18_tmp697 = tls::acr_tls_write(conn, wire);
-    if (al_is_null(_x_xar_t18_tmp697)) {
+    [[maybe_unused]] const auto _x_xar_t18_tmp700 = tls::acr_tls_write(conn, wire);
+    if (al_is_null(_x_xar_t18_tmp700)) {
       return std::nullopt;
     } else {
-      const auto c2 = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp697);
+      const auto c2 = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp700);
       const auto rr = hc::tls_read_http_response_loop(c2, buf, method, timeout_ms, int64_t{16});
       const auto resp = al_at_c<1>(rr);
       if (al_eq(al_at_c<0>(rr), al_sym("ok")) && (!al_is_null(resp))) {
