@@ -1159,25 +1159,51 @@
          (scan-squote-oneline s (fx+ q 2) n))
         (t (fx+ q 1)))))
 
+  ;; True when flow lookahead state prev is at a YAML 1.2 flow node start (0: direct, 1: after whitespace).
+  (def- flow-quote-start? ((prev i64)) -> bool
+    (or (fx= prev 0) (fx= prev 1)))
+
+  ;; Advances flow lookahead state across non-bracket/non-quote byte b (0/1 node start, 2 after '?',
+  ;; 3 anchor/tag property, 4 after node-start '!', 5 inside verbatim '!<...>', -1/-2 post-JSON).
+  (def- flow-next-prev ((b i64) (prev i64)) -> i64
+    (let ((json (or (fx< prev 0) (fx= prev 93) (fx= prev 125))))
+      (cond
+        ((or (fx= b 32) (fx= b 9))
+         (cond
+           ((or (fx= prev 0) (fx= prev 1) (fx= prev 2) (fx= prev 3) (fx= prev 4) (fx= prev 5) (fx= prev 58)) 1)
+           (json -2)
+           (t 32)))
+        ((fx= prev 5) (if (fx= b 62) 3 5))
+        ((fx= b 44) 0)
+        ((and (fx= prev 4) (fx= b 60)) 5)
+        ((or (fx= prev 3) (fx= prev 4)) 3)
+        ((and (flow-quote-start? prev) (fx= b 33)) 4)
+        ((and (flow-quote-start? prev) (fx= b 38)) 3)
+        ((fx= b 58) (if json 0 58))
+        ((fx= b 63) (if (flow-quote-start? prev) 2 63))
+        (t b))))
+
   ;; Scans a single-line balanced flow collection for complex-key lookahead, returning end index or -1.
-  (def- scan-flow-oneline ((s str) (i i64) (n i64) (depth i64)) -> i64
+  ;; Stops on '#' comments after whitespace and opens quotes only at flow node starts (never inside a plain scalar).
+  (def- scan-flow-oneline ((s str) (i i64) (n i64) (depth i64) (prev i64)) -> i64
     (cond
       ((or (fx>= i n) (fx> depth 128)) -1)
       (t
        (let ((b (byte s i)))
          (cond
            ((nl-byte? b) -1)
-           ((fx= b 34)
+           ((and (fx= b 35) (or (fx= prev 1) (fx= prev 32) (fx= prev -2))) -1)
+           ((and (fx= b 34) (flow-quote-start? prev))
             (let ((e (scan-dquote-oneline s (fx+ i 1) n)))
-              (if (fx< e 0) -1 (scan-flow-oneline s e n depth))))
-           ((fx= b 39)
+              (if (fx< e 0) -1 (scan-flow-oneline s e n depth -1))))
+           ((and (fx= b 39) (flow-quote-start? prev))
             (let ((e (scan-squote-oneline s (fx+ i 1) n)))
-              (if (fx< e 0) -1 (scan-flow-oneline s e n depth))))
-           ((or (fx= b 91) (fx= b 123))
-            (scan-flow-oneline s (fx+ i 1) n (fx+ depth 1)))
-           ((or (fx= b 93) (fx= b 125))
-            (if (fx= depth 1) (fx+ i 1) (scan-flow-oneline s (fx+ i 1) n (fx- depth 1))))
-           (t (scan-flow-oneline s (fx+ i 1) n depth)))))))
+              (if (fx< e 0) -1 (scan-flow-oneline s e n depth -1))))
+           ((and (not (fx= prev 5)) (or (fx= b 91) (fx= b 123)))
+            (scan-flow-oneline s (fx+ i 1) n (fx+ depth 1) 0))
+           ((and (not (fx= prev 5)) (or (fx= b 93) (fx= b 125)))
+            (if (fx= depth 1) (fx+ i 1) (scan-flow-oneline s (fx+ i 1) n (fx- depth 1) b)))
+           (t (scan-flow-oneline s (fx+ i 1) n depth (flow-next-prev b prev))))))))
 
   ;; Skips inline properties (&anchor / !tag) on the same line during block-mapping key lookahead.
   (def- skip-props-oneline ((s str) (p i64) (n i64)) -> i64
@@ -1216,7 +1242,7 @@
                  (let ((c (skip-hspace-idx s e n)))
                    (and (fx< c n) (fx= (byte s c) 58) (end-or-ws? s (fx+ c 1) n))))))
             ((or (fx= b 91) (fx= b 123))
-             (let ((e (scan-flow-oneline s p1 n 0)))
+             (let ((e (scan-flow-oneline s p1 n 0 0)))
                (if (fx< e 0)
                  nil
                  (let ((c (skip-hspace-idx s e n)))

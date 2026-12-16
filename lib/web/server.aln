@@ -107,6 +107,19 @@
         nil
         (slice-eq-ci-loop s lo lit 0 n))))
 
+  ;; True iff comma-separated OWS-trimmed Connection header value buf[pos..end) contains token tok (lowercase).
+  (def- conn-has-token-ci-p ((buf str) (pos i64) (end i64) (tok str)) -> bool
+    (if (fx>= pos end)
+      nil
+      (let* ((comma (bytes-find-byte-in buf pos end 44))
+             (seg-end (if (fx< comma 0) end comma))
+             (ts (trim-slice-left buf pos seg-end))
+             (te (trim-slice-right buf ts seg-end)))
+        (cond
+          ((slice-eq-ci-p buf ts te tok) t)
+          ((fx< comma 0) nil)
+          (t (conn-has-token-ci-p buf (fx+ comma 1) end tok))))))
+
   ;; Zero-allocation RFC 9110 tchar token check over s[i..end).
   (def- slice-tchar-loop ((s str) (i i64) (end i64)) -> bool
     (cond
@@ -497,9 +510,10 @@
                            (cons (cons "connection" "close") acc) has-cl cl chunked host has-host t conn-ka has-auth exp-100))
                         (t
                          (let* ((v (if (fx>= vs ve) "" (sub buf vs ve)))
-                                (cc (or conn-close (fx>= (string-find (wt/ascii-lower v) "close" 0) 0))))
+                                (cc (or conn-close (conn-has-token-ci-p buf vs ve "close")))
+                                (ck (or conn-ka (conn-has-token-ci-p buf vs ve "keep-alive"))))
                            (parse-h1-hdrs-loop buf (fx+ eol 2) hdr-end ver (fx+ cnt 1)
-                             (cons (cons "connection" v) acc) has-cl cl chunked host has-host cc conn-ka has-auth exp-100)))))
+                             (cons (cons "connection" v) acc) has-cl cl chunked host has-host cc ck has-auth exp-100)))))
                      ((slice-eq-ci-p buf pos colon "content-length")
                       (let* ((v (if (fx>= vs ve) "" (sub buf vs ve)))
                              (pv (wt/parse-nonneg-i64-strict v)))
