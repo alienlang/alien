@@ -805,6 +805,7 @@ export function xaBeX64LeafReadsRegP(ins: unknown, r: unknown): unknown {
     6n,
     7n,
     8n,
+    15n,
     16n,
     51n,
     80n,

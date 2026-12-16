@@ -1393,6 +1393,48 @@
       (list "stride-loopraw-not-better-keeps-base" (and us (or (member "r14" (xa-be-leaf-st-rules (nth 2 us))) (member "r12g" (xa-be-leaf-st-rules (nth 2 us))))) nil)
       (list "stride-loopraw-base-untag-kept" (and us (not (null (member "r13" (xa-be-leaf-st-rules (nth 2 us)))))) t))))
 
+;; MIR memory-provenance verifier regression pins (return escape, scaled .rodata forgery, xor32 zeroing, sp bounds, op 15 reads-reg).
+(def xa-be-leaf-st-prov-cases ()
+  (list
+    (list "prov-x64-ret-escapes-alloca-rejects"
+      (xa-be-leaf-mir-mem-prov-ok-p '((0 ".Lleaf_t") (14 0 5 -64) (21)) "x86-64" '(alloca . 64) -8 0 ".Lbail") nil)
+    (list "prov-x64-ret-escapes-ro-rejects"
+      (xa-be-leaf-mir-mem-prov-ok-p '((0 ".Lleaf_t") (15 0 "xa_lf_ro_lut") (21)) "x86-64" 'ro 0 0 ".Lbail") nil)
+    (list "prov-a64-ret-escapes-alloca-rejects"
+      (xa-be-leaf-mir-mem-prov-ok-p '((lbl ".Lleaf_a64_t") (sub-i 0 29 64) (ret)) "aarch64" '(alloca . 64) -8 0 ".Lbail") nil)
+    (list "prov-a64-ret-escapes-ro-rejects"
+      (xa-be-leaf-mir-mem-prov-ok-p '((lbl ".Lleaf_a64_t") (adr-lbl-add 0 "xa_lf_ro_lut" 5) (ret)) "aarch64" 'ro 0 0 ".Lbail") nil)
+    (list "prov-x64-lea-scaled-ro-rejects"
+      (xa-be-leaf-mir-mem-prov-ok-p '((0 ".Lleaf_t") (15 1 "xa_lf_ro_lut") (148 0 7 1 3 0) (2 0 0 0) (21)) "x86-64" 'ro 0 0 ".Lbail") nil)
+    (list "prov-x64-sib-scaled-ro-rejects"
+      (xa-be-leaf-mir-mem-prov-ok-p '((0 ".Lleaf_t") (15 1 "xa_lf_ro_lut") (44 0 7 1 0) (21)) "x86-64" 'ro 0 0 ".Lbail") nil)
+    (list "prov-a64-addlsl-scaled-ro-rejects"
+      (xa-be-leaf-mir-mem-prov-ok-p '((lbl ".Lleaf_a64_t") (adr-lbl-add 1 "xa_lf_ro_lut" 5) (add-r-lsl 0 2 1 3) (ldr-x 0 0 0) (ret)) "aarch64" 'ro 0 0 ".Lbail") nil)
+    (list "prov-a64-ldrrx-scaled-ro-rejects"
+      (xa-be-leaf-mir-mem-prov-ok-p '((lbl ".Lleaf_a64_t") (adr-lbl-add 1 "xa_lf_ro_lut" 5) (ldr-rx 0 2 1 1) (ret)) "aarch64" 'ro 0 0 ".Lbail") nil)
+    (list "prov-x64-xor32-zeroes-tracked-ok"
+      (xa-be-leaf-mir-mem-prov-ok-p '((0 ".Lleaf_t") (14 1 5 -64) (163 1 1) (3 7 0 1) (21)) "x86-64" '(ffi . 64) -8 0 ".Lbail") t)
+    (list "prov-x64-op15-reads-no-gpr"
+      (xa-be-x64-leaf-reads-reg-p '(15 11 "xa_lf_ro_lut") 11) nil)
+    (list "prov-a64-sp-nonneg-off-rejects"
+      (xa-be-leaf-mir-mem-prov-ok-p '((lbl ".Lleaf_a64_t") (str-x 1 31 0) (ret)) "aarch64" '(alloca . 64) -8 0 ".Lbail") nil)
+    (list "prov-x64-ro-load-unscaled-ok"
+      (xa-be-leaf-mir-mem-prov-ok-p '((0 ".Lleaf_t") (15 1 "xa_lf_ro_lut") (40 0 1 7 14) (21)) "x86-64" 'ro 0 0 ".Lbail") t)
+    (list "prov-a64-ro-load-unscaled-ok"
+      (xa-be-leaf-mir-mem-prov-ok-p '((lbl ".Lleaf_a64_t") (adr-lbl-add 1 "xa_lf_ro_lut" 5) (ldr-rx 0 1 2 0) (ret)) "aarch64" 'ro 0 0 ".Lbail") t)
+    (list "prov-a64-sp-ldr-nonneg-off-rejects"
+      (xa-be-leaf-mir-mem-prov-ok-p '((lbl ".Lleaf_a64_t") (sub-i 0 29 64) (movz 3 0 0) (ldr-x 0 31 3) (ret)) "aarch64" '(alloca . 64) -8 0 ".Lbail") nil)
+    (list "prov-a64-sp-ldr-shallow-frame-rejects"
+      (xa-be-leaf-mir-mem-prov-ok-p '((lbl ".Lleaf_a64_t") (ldr-x 1 31 8) (movz 0 0 0) (ret)) "aarch64" '(alloca . 64) -8 64 ".Lbail") nil)
+    (list "prov-a64-sp-str-shallow-frame-rejects"
+      (xa-be-leaf-mir-mem-prov-ok-p '((lbl ".Lleaf_a64_t") (str-x 1 31 8) (movz 0 0 0) (ret)) "aarch64" '(alloca . 64) -8 64 ".Lbail") nil)
+    (list "prov-a64-sp-deep-spill-ok"
+      (xa-be-leaf-mir-mem-prov-ok-p '((lbl ".Lleaf_a64_t") (movz 1 5 0) (str-x 1 31 8) (ldr-x 0 31 8) (ret)) "aarch64" '(alloca . 64) -8 320 ".Lbail") t)
+    (list "prov-x64-lea-rbp-nonneg-rejects"
+      (xa-be-leaf-mir-mem-prov-ok-p '((0 ".Lleaf_t") (14 0 5 16) (2 1 0 0) (4 0 0) (21)) "x86-64" '(alloca . 64) 64 0 ".Lbail") nil)
+    (list "prov-a64-sub-x29-nonpos-rejects"
+      (xa-be-leaf-mir-mem-prov-ok-p '((lbl ".Lleaf_a64_t") (sub-i 0 29 -16) (ldr-x 1 0 0) (movz 0 0 0) (ret)) "aarch64" '(alloca . 64) 64 0 ".Lbail") nil)))
+
 ;; Part B backend self-test entry: "OK <n>" or raises.
 (def xa-be-leaf-backend-selftest ()
   (let ((n (xa-be-leaf-st-loop "xa-be-leaf-backend-selftest"
@@ -1406,6 +1448,11 @@
                            (xa-append-fast (xa-be-leaf-st-div-r2-cases)
                              (xa-append-fast (xa-be-leaf-st-div-r3-cases)
                                (xa-append-fast (xa-be-leaf-st-cap-cases)
-                                 (xa-append-fast (xa-be-leaf-st-misc-cases) (xa-append-fast (xa-be-leaf-st-spill142-cases) (xa-append-fast (xa-be-leaf-st-mc-cases) (xa-append-fast (xa-be-leaf-st-r15-cases) (xa-append-fast (xa-be-leaf-st-r15-pipe-cases) (xa-be-leaf-st-loopraw-cases))))))))))))))))
+                                 (xa-append-fast (xa-be-leaf-st-misc-cases)
+                                   (xa-append-fast (xa-be-leaf-st-spill142-cases)
+                                     (xa-append-fast (xa-be-leaf-st-prov-cases)
+                                       (xa-append-fast (xa-be-leaf-st-mc-cases)
+                                         (xa-append-fast (xa-be-leaf-st-r15-cases)
+                                           (xa-append-fast (xa-be-leaf-st-r15-pipe-cases) (xa-be-leaf-st-loopraw-cases)))))))))))))))))
              0)))
     (cat "OK " (str n))))
