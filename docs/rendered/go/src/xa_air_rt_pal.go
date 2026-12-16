@@ -2715,10 +2715,9 @@ func xaAirRtPalSyncNetStackAndYield() any {
 										[]any{alSym("+"), alSym("base"), []any{alSym("shr"), alSym("sz"), 1}},
 									},
 								},
-								[]any{alSym("ret"), -1},
 							},
 						},
-						[]any{alSym("ret"), []any{alSym("-"), alSym("fp"), 524288}},
+						[]any{alSym("ret"), -1},
 					},
 				},
 				[]any{
@@ -5070,6 +5069,30 @@ func xaAirRtPalVdsoClock() any {
 				alSym("if"),
 				[]any{alSym("=="), []any{alSym("tc-load"), alSym("sandbox")}, 2},
 				[]any{alSym("ret"), 0},
+			},
+			[]any{
+				alSym("impl"),
+				[]any{alSym("static"), []any{alSym("progn")}},
+				[]any{
+					alSym("portable"),
+					[]any{
+						alSym("$x9"),
+						[]any{alSym("slim"), []any{alSym("tc-load"), alSym("stack-limit")}},
+						[]any{
+							alSym("$x14"),
+							[]any{
+								alSym("and"),
+								[]any{alSym("!="), alSym("slim"), 0},
+								[]any{
+									alSym("or"),
+									[]any{alSym("u>"), alSym("slim"), -8193},
+									[]any{alSym("u<="), []any{alSym("fp-get")}, []any{alSym("+"), alSym("slim"), 8192}},
+								},
+							},
+							0,
+						},
+					},
+				},
 			},
 			[]any{
 				alSym("let-mv"),
@@ -8762,11 +8785,16 @@ func xaAirRtPalLibExitTrimRoutines() any {
 				},
 			},
 			[]any{
+				alSym("ad0"),
+				alSym("b1"),
+				[]any{alSym("=="), []any{alSym("tc-load"), alSym("arena-depth")}, 0},
+			},
+			[]any{
 				alSym("need_gc"),
 				alSym("b1"),
 				[]any{
 					alSym("and"),
-					[]any{alSym("=="), []any{alSym("tc-load"), alSym("arena-depth")}, 0},
+					alSym("ad0"),
 					[]any{
 						alSym("or"),
 						[]any{alSym("u>"), alSym("u_nur"), alSym("thr")},
@@ -8840,6 +8868,7 @@ func xaAirRtPalLibExitTrimRoutines() any {
 					alSym("b1"),
 					[]any{
 						alSym("and"),
+						alSym("ad0"),
 						[]any{alSym("!="), alSym("ep"), []any{alSym("$x6"), []any{alSym("+"), alSym("tc"), 70136}, 0}},
 						[]any{
 							alSym("or"),
@@ -8866,11 +8895,15 @@ func xaAirRtPalLibExitTrimRoutines() any {
 					},
 				},
 				[]any{
-					alSym("store"),
-					alSym("i64"),
-					[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("tc"), 70136}},
-					0,
-					alSym("ep"),
+					alSym("if"),
+					alSym("ad0"),
+					[]any{
+						alSym("store"),
+						alSym("i64"),
+						[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("tc"), 70136}},
+						0,
+						alSym("ep"),
+					},
 				},
 				[]any{alSym("ret")},
 			},

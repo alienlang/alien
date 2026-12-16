@@ -7266,7 +7266,7 @@ inline std::string al_string_downcase(std::string s) {
   }
 }
 
-/// Collect vars with any use outside `xa-air-l-r1w-clears-p` (or in a terminator) across `blocks[b..nb)`.
+/// Collect vars with any use outside surviving `xa-air-l-r1w-clears-p` (excluding `l.and _ -8`, which A64 peephole may elide) or in a terminator.
 // local
 [[nodiscard]] AlVal xa_air_l_r1w_nc_i(auto is, auto j, auto n, auto nc) {
   if (j >= n) {
@@ -7277,7 +7277,15 @@ inline std::string al_string_downcase(std::string s) {
       is,
       al_fx_add(j, int64_t{1}),
       n,
-      al_if(al_truthy(xa_air_l_r1w_clears_p(ins)), [&]() { return nc; }, [&]() { return xa_air_l_r1w_cnt_ops(xa_air_inst_args(ins), nullptr, nc); })
+      [&]() -> AlVal {
+        if (al_truthy(xa_air_l_r1w_clears_p(ins)) &&
+          (!(al_equal(al_str(xa_air_inst_op(ins)), "l.and") &&
+            (xa_air_v_op_arg1(al_nth(int64_t{1}, xa_air_inst_args(ins))) == int64_t{-8})))) {
+          return nc;
+        } else {
+          return xa_air_l_r1w_cnt_ops(xa_air_inst_args(ins), nullptr, nc);
+        }
+      }()
     );
   }
 }
@@ -7300,17 +7308,19 @@ inline std::string al_string_downcase(std::string s) {
   }
 }
 
-/// If `av` is `(var sr)` (`sr -> w` in `sar3m`, `w` in `fx` or `rt0`+clear-only `p`) and `ac` is `8*c`, return `(list w new-c k)`.
+/// If `av` is `(var sr)` (`sr -> w` in `sar3m`, `w` in `fx` or `rt0`+clear-only `p`) and `ac` is `8*c` (`c != 1` for `rt0`-only), return `(list w new-c k)`.
 // local
 [[nodiscard]] AlVal xa_air_l_r1w_sm_pair(auto av, auto ac, auto p, auto fx, auto rt0, auto nc, auto sar3m, auto cm, auto ok_cm) {
   const auto w = al_if(al_eq(xa_air_v_op_tag(av), al_sym("var")), [&]() { return al_get(sar3m, xa_air_v_op_arg1(av)); }, [&]() { return nullptr; });
-  if (al_is_null(w) || (!(al_has(fx, w) || (al_has(rt0, w) && (!(al_has(nc, p))))))) {
+  const auto fxp = ((!al_is_null(w)) && al_has(fx, w));
+  if (al_is_null(w) || (!(al_truthy(fxp) || (al_has(rt0, w) && (!(al_has(nc, p))))))) {
     return nullptr;
   } else if (al_eq(xa_air_v_op_tag(ac), al_sym("imm-i"))) {
     const auto c = xa_air_v_op_arg1(ac);
     if (al_is_int(c) &&
       (!al_is_f64(c)) &&
       (!(c == int64_t{0})) &&
+      (al_truthy(fxp) || (!(c == int64_t{8}))) &&
       (al_mod(c, int64_t{8}) == int64_t{0})) {
       return al_list(w, al_list(al_sym("imm-i"), al_div(c, int64_t{8})), nullptr);
     } else {
@@ -7320,7 +7330,7 @@ inline std::string al_string_downcase(std::string s) {
     const auto kn = xa_air_v_op_arg1(ac);
     const auto c = al_if(al_equal(kn, w), [&]() { return nullptr; }, [&]() { return al_get(cm, kn); });
     const auto c8 = al_if(al_is_null(c), [&]() { return int64_t{0}; }, [&]() { return al_div(c, int64_t{8}); });
-    if (al_is_null(c)) {
+    if (al_is_null(c) || ((!al_truthy(fxp)) && (c == int64_t{8}))) {
       return nullptr;
     } else if ((c8 >= int64_t{-2147483648}) && (c8 <= int64_t{2147483647})) {
       return al_list(w, al_list(al_sym("imm-i"), c8), kn);

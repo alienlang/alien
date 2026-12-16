@@ -497,7 +497,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 [[nodiscard]] AlVal xa_be_x64_lower_term_tailcall_rt(auto args, auto term, auto valtbl, auto loc_map, auto vmap, auto fr, auto data_map, auto st);
 [[nodiscard]] AlVal xa_be_x64_emit_seq(auto xs, auto st);
 [[nodiscard]] AlVal xa_be_x64_lower_term_catch_ret(auto args, auto loc_map, auto vmap, auto fr, auto data_map, auto st);
-[[nodiscard]] AlVal xa_be_x64_lower_term_trap(auto args, auto air_fn, auto loc_map, auto vmap, auto fr, auto data_map, auto st);
+[[nodiscard]] AlVal xa_be_x64_lower_term_trap(auto bid, auto args, auto air_fn, auto loc_map, auto vmap, auto fr, auto data_map, auto st);
 [[nodiscard]] AlVal xa_be_x64_try_sib_mem_tail(auto insts, auto m_idx, auto n, auto pname, auto bg, auto ig, auto k, auto air_fn, auto ctx, auto st);
 [[nodiscard]] AlVal xa_be_x64_try_rotate(auto insts, auto i, auto n, auto air_fn, auto ctx, auto st);
 [[nodiscard]] AlVal xa_be_x64_try_vload_widen(auto ins0, auto ins1, auto ctx, auto st);
@@ -3229,7 +3229,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
     } else if (al_equal(opstr, "h.catch-ret")) {
       return xa_be_x64_lower_term_catch_ret(args, loc_map, vmap, fr, data_map, st);
     } else if (al_equal(opstr, "trap")) {
-      return xa_be_x64_lower_term_trap(args, air_fn, loc_map, vmap, fr, data_map, st);
+      return xa_be_x64_lower_term_trap(bid, args, air_fn, loc_map, vmap, fr, data_map, st);
     } else if (al_equal(opstr, "unreachable")) {
       return xa_be_x64_emit_trap_call("rt_err_type", fr, st);
     } else {
@@ -3409,10 +3409,14 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Lower a `trap` terminator (user `error` w/ argv, typed `i64`-guard trap w/ bad value, or unary rt_err_* trap).
-[[nodiscard]] AlVal xa_be_x64_lower_term_trap(auto args, auto air_fn, auto loc_map, auto vmap, auto fr, auto data_map, auto st) {
+[[nodiscard]] AlVal xa_be_x64_lower_term_trap(auto bid, auto args, auto air_fn, auto loc_map, auto vmap, auto fr, auto data_map, auto st) {
   const auto kind = al_str(xa_air_v_op_arg1(al_head(args)));
   if (al_equal(kind, "leaf_bail")) {
-    return xa_be_x64_leaf_bail_lower(data_map, st);
+    return xa_be_x64_leaf_bail_lower(
+      data_map,
+      xa_air_blk_name(xa_air_v_blk_at(xa_air_fn_blocks(air_fn), bid)),
+      st
+    );
   } else if (al_equal(kind, "user")) {
     const auto targs = al_tail(args);
     const auto argc = xa_list_len(targs);

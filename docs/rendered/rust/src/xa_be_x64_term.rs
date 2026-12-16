@@ -2207,7 +2207,7 @@ pub fn xa_be_x64_lower_term(bid: Val, term: Val, next_bid: Val, air_fn: Val, ctx
         } else if (opstr == "h.catch-ret") {
             xa_be_x64_lower_term_catch_ret(args, loc_map, vmap, fr, data_map, st)
         } else if (opstr == "trap") {
-            xa_be_x64_lower_term_trap(args, air_fn, loc_map, vmap, fr, data_map, st)
+            xa_be_x64_lower_term_trap(bid, args, air_fn, loc_map, vmap, fr, data_map, st)
         } else if (opstr == "unreachable") {
             xa_be_x64_emit_trap_call("rt_err_type", fr, st)
         } else {
@@ -2340,10 +2340,14 @@ pub fn xa_be_x64_lower_term_catch_ret(args: Val, loc_map: Val, vmap: Val, fr: Va
 }
 
 /// Lower a `trap` terminator (user `error` w/ argv, typed `i64`-guard trap w/ bad value, or unary rt_err_* trap).
-pub fn xa_be_x64_lower_term_trap(args: Val, air_fn: Val, loc_map: Val, vmap: Val, fr: Val, data_map: Val, st: Val) -> Val {
+pub fn xa_be_x64_lower_term_trap(bid: Val, args: Val, air_fn: Val, loc_map: Val, vmap: Val, fr: Val, data_map: Val, st: Val) -> Val {
     let kind = xa_air_v_op_arg1(head(args)).to_string();
     if (kind == "leaf_bail") {
-        xa_be_x64_leaf_bail_lower(data_map, st)
+        xa_be_x64_leaf_bail_lower(
+            data_map,
+            xa_air_blk_name(xa_air_v_blk_at(xa_air_fn_blocks(air_fn), bid)),
+            st
+        )
     } else if (kind == "user") {
         let targs = tail(args);
         let argc = xa_list_len(targs);

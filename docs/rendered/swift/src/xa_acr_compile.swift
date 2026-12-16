@@ -3175,8 +3175,11 @@ func xaAcrCompileX64ObjTdFpc(_ forms: Any?, _ td: Any?, _ o2P: Any?, _ preemptP:
             let cbs = xaFfiCollectCallbacks(cmod0b)
             let hasFfi = (exps != nil || exts != nil || cbs != nil)
             let extraRoots = xaAppendFast(
-                (libP != nil ? xaFfiEbRtRoots() : nil),
-                xaAppendFast(uRefs, xaObjRtRootsFor(cmod0c, libP, hasFfi, bcloFlbls))
+                (pairp(exps) ? ["rt_lib_exit_maybe_trim"] : nil),
+                xaAppendFast(
+                    (libP != nil ? xaFfiEbRtRoots() : nil),
+                    xaAppendFast(uRefs, xaObjRtRootsFor(cmod0c, libP, hasFfi, bcloFlbls))
+                )
             )
             let rtPr = xaAirRtShakenModAndLblMapOpts(td1, nil, extraRoots, nil)
             let rtMod = rtPr.0

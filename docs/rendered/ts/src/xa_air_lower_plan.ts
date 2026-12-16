@@ -4633,14 +4633,20 @@ function xaAirLR1wCntB(blocks: unknown, b: unknown, nb: unknown, watch: unknown,
   }
 }
 
-/** Collect vars with any use outside `xa-air-l-r1w-clears-p` (or in a terminator) across `blocks[b..nb)`. */
+/** Collect vars with any use outside surviving `xa-air-l-r1w-clears-p` (excluding `l.and _ -8`, which A64 peephole may elide) or in a terminator. */
 // local
 function xaAirLR1wNcI(is: unknown, j: unknown, n: unknown, nc: unknown): unknown {
   if ((j >= n)) {
     return nc;
   } else {
     const ins = al_vec_ref(is, j);
-    return xaAirLR1wNcI(is, al_wrap((j + 1n)), n, (al_truthy(xaAirLR1wClearsP(ins)) ? nc : xaAirLR1wCntOps(xaAirInstArgs(ins), null, nc)));
+    return xaAirLR1wNcI(is, al_wrap((j + 1n)), n, (
+      (al_truthy(xaAirLR1wClearsP(ins)) &&
+        (!(al_equal(al_str(xaAirInstOp(ins)), "l.and") &&
+          (xaAirVOpArg1(nth(1n, xaAirInstArgs(ins))) === -8n))))
+        ? nc
+        : xaAirLR1wCntOps(xaAirInstArgs(ins), null, nc)
+    ));
   }
 }
 
@@ -4657,15 +4663,20 @@ function xaAirLR1wNcB(blocks: unknown, b: unknown, nb: unknown, nc: unknown): un
   }
 }
 
-/** If `av` is `(var sr)` (`sr -> w` in `sar3m`, `w` in `fx` or `rt0`+clear-only `p`) and `ac` is `8*c`, return `(list w new-c k)`. */
+/** If `av` is `(var sr)` (`sr -> w` in `sar3m`, `w` in `fx` or `rt0`+clear-only `p`) and `ac` is `8*c` (`c != 1` for `rt0`-only), return `(list w new-c k)`. */
 // local
 function xaAirLR1wSmPair(av: unknown, ac: unknown, p: unknown, fx_2: unknown, rt0: unknown, nc: unknown, sar3m: unknown, cm: unknown, okCm: unknown): unknown {
   const w = (al_eq(xaAirVOpTag(av), sym("var")) ? (sar3m.get(xaAirVOpArg1(av)) ?? null) : null);
-  if (((w === null) || (!(fx_2.has(w) || (rt0.has(w) && (!nc.has(p))))))) {
+  const fxp = (al_bool((!(w === null))) && al_bool(fx_2.has(w)));
+  if (((w === null) || (!(al_truthy(fxp) || (rt0.has(w) && (!nc.has(p))))))) {
     return null;
   } else if (al_eq(xaAirVOpTag(ac), sym("imm-i"))) {
     const c = xaAirVOpArg1(ac);
-    if ((numberp(c) && (!f64p(c)) && (!(c === 0n)) && (al_mod(c, 8n) === 0n))) {
+    if ((numberp(c) &&
+      (!f64p(c)) &&
+      (!(c === 0n)) &&
+      (al_truthy(fxp) || (!(c === 8n))) &&
+      (al_mod(c, 8n) === 0n))) {
       return [w, [sym("imm-i"), al_div(c, 8n)], null];
     } else {
       return null;
@@ -4674,7 +4685,7 @@ function xaAirLR1wSmPair(av: unknown, ac: unknown, p: unknown, fx_2: unknown, rt
     const kn = xaAirVOpArg1(ac);
     const c = (al_equal(kn, w) ? null : (cm.get(kn) ?? null));
     const c8 = ((c === null) ? 0n : al_div(c, 8n));
-    if ((c === null)) {
+    if (((c === null) || ((!al_truthy(fxp)) && (c === 8n)))) {
       return null;
     } else if (((c8 >= -2147483648n) && (c8 <= 2147483647n))) {
       return [w, [sym("imm-i"), c8], kn];

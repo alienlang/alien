@@ -1242,11 +1242,11 @@
                    (xa-be-a64-emit (list 'adr-lbl 10 rt-name))
                    (xa-be-a64-emit (list 'movz 11 tg 0))
                    (xa-be-a64-emit (list 'b "rt_tail_guard"))))))))
-        (t (xa-be-a64-lower-term-g2 st opstr args data-map loc-map vmap fr))))))
+        (t (xa-be-a64-lower-term-g2 st bid air-fn opstr args data-map loc-map vmap fr))))))
 
 ;; Dispatch group 2 of `xa-be-a64-lower-term` covering the `(equal opstr "h.catch-ret")` through `(equal opstr "unreachable")` arms, split out to
 ;; respect the function size cap; it also holds the original fallback.
-(def- xa-be-a64-lower-term-g2 (st opstr args data-map loc-map vmap fr)
+(def- xa-be-a64-lower-term-g2 (st bid air-fn opstr args data-map loc-map vmap fr)
   (cond
     ((equal opstr "h.catch-ret")
      (let ((m (xa-list-len args)))
@@ -1306,7 +1306,8 @@
     ((equal opstr "trap")
      (let ((kind (xa-be-a64-op-str (xa-air-v-op-arg1 (car args)))))
        (cond
-         ((equal kind "leaf_bail") (xa-be-a64-leaf-bail-lower data-map st))
+         ((equal kind "leaf_bail")
+          (xa-be-a64-leaf-bail-lower data-map (xa-air-blk-name (xa-air-v-blk-at (xa-air-fn-blocks air-fn) bid)) st))
          ((equal kind "user")
           (let* ((targs (cdr args))
                  (argc (xa-list-len targs)))

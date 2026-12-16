@@ -404,7 +404,7 @@ private fun xaAirRtW2pXferG2(): Any? {
                 ),
                 listOf(
                     "if",
-                    listOf("==", "cap", 32L),
+                    listOf("and", listOf("==", "cap", 32L), listOf("!=", listOf("load", "i64", "stp", 104L), 0L)),
                     listOf(
                         "progn",
                         listOf("\$x10", "ncap", 512L, "nt", listOf("load", "i64", "stp", 104L)),
@@ -1631,200 +1631,209 @@ private fun xaAirRtW2pXferG5(): Any? {
 
 // Compact Wave 2 parallel transfer routines (part 6).
 private fun xaAirRtW2pXferG6(): Any? {
-    return listOf(listOf("routine", "rt_w2p_xfer_pack_opt", listOf(listOf("v", "val"), listOf("allow_small", "i64")), "->", listOf("i64", "i64"), listOf("attrs", "noguard"), listOf(
-        "if",
-        listOf("!=", listOf("call", "rt_ext_bytes_prescan_no_host_chk", listOf("val->i64", "v")), 0L),
-        listOf("ret", 0L, 4L)
-    ), listOf(
-        "\$x8",
-        listOf(
-            "vw",
-            listOf("val->i64", "v"),
-            "vtg",
-            listOf("and", "vw", 7L),
-            "poa",
-            listOf("if", listOf("!=", "allow_small", 0L), listOf("call", "rt_w2p_poa_state"), 0L)
-        ),
+    return listOf(listOf(
+        "routine",
+        "rt_w2p_xfer_pack_opt",
+        listOf(listOf("v", "val"), listOf("allow_small", "i64")),
+        "->",
+        listOf("i64", "i64"),
+        listOf("attrs", "noguard"),
         listOf(
             "if",
-            listOf("or", listOf("==", "vtg", 0L), listOf("==", listOf("and", "vtg", 3L), 3L)),
-            listOf(
-                "\$x9",
-                listOf("msg0", listOf("call", "rt_w2p_xf_small_msg", "poa", "allow_small", 24L)),
-                listOf("\$x13", "msg0", listOf("ret", 0L, 2L)),
-                listOf(
-                    "let",
-                    listOf(listOf("mp", "ptr", listOf("i64->ptr", "msg0"))),
-                    listOf("\$x3", "mp", 16L, 24L, 24L, "vw", 32L, 0L, 40L, 0L),
-                    listOf("ret", "msg0", 0L)
-                )
-            )
+            listOf("!=", listOf("call", "rt_ext_bytes_prescan_no_host_chk", listOf("val->i64", "v")), 0L),
+            listOf("ret", 0L, 4L)
         ),
         listOf(
             "\$x8",
             listOf(
-                "vobj",
-                listOf("-", "vw", "vtg"),
-                "vhdr",
-                listOf("load", "i64", listOf("i64->ptr", "vobj"), 0L),
-                "vsub",
-                listOf("and", "vhdr", 248L),
-                "vtotb",
-                listOf("shr", "vhdr", 8L)
+                "vw",
+                listOf("val->i64", "v"),
+                "vtg",
+                listOf("and", "vw", 7L),
+                "poa",
+                listOf("if", listOf("!=", "allow_small", 0L), listOf("call", "rt_w2p_poa_state"), 0L)
             ),
             listOf(
                 "if",
-                listOf(
-                    "and",
-                    listOf("==", listOf("and", "vhdr", 1799L), 0L),
-                    listOf("u>=", "vtotb", 16L),
-                    listOf("u<=", "vtotb", 4048L),
-                    listOf(
-                        "or",
-                        listOf("==", "vsub", 16L),
-                        listOf("==", "vsub", 72L),
-                        listOf("==", "vsub", 216L),
-                        listOf("==", "vsub", 48L),
-                        listOf("==", "vsub", 56L),
-                        listOf("==", "vsub", 88L),
-                        listOf("==", "vsub", 136L),
-                        listOf("==", "vsub", 184L),
-                        listOf("==", "vsub", 248L)
-                    )
-                ),
+                listOf("or", listOf("==", "vtg", 0L), listOf("==", listOf("and", "vtg", 3L), 3L)),
                 listOf(
                     "\$x9",
-                    listOf(
-                        "msg1",
-                        listOf("call", "rt_w2p_xf_small_msg", "poa", "allow_small", listOf("+", 24L, "vtotb"))
-                    ),
-                    listOf("\$x13", "msg1", listOf("ret", 0L, 2L)),
+                    listOf("msg0", listOf("call", "rt_w2p_xf_small_msg", "poa", "allow_small", 24L)),
+                    listOf("\$x13", "msg0", listOf("ret", 0L, 2L)),
                     listOf(
                         "let",
-                        listOf(listOf("mp", "ptr", listOf("i64->ptr", "msg1"))),
-                        listOf(
-                            "memcpy",
-                            listOf("i64->ptr", listOf("+", "msg1", 48L)),
-                            listOf("i64->ptr", "vobj"),
-                            "vtotb"
-                        ),
-                        listOf(
-                            "\$x3",
-                            "mp",
-                            16L,
-                            listOf("+", 24L, "vtotb"),
-                            24L,
-                            listOf("or", "vtg", -9223372036854775808L),
-                            32L,
-                            "vtotb",
-                            40L,
-                            0L
-                        ),
-                        listOf("ret", "msg1", 0L)
+                        listOf(listOf("mp", "ptr", listOf("i64->ptr", "msg0"))),
+                        listOf("\$x3", "mp", 16L, 24L, 24L, "vw", 32L, 0L, 40L, 0L),
+                        listOf("ret", "msg0", 0L)
                     )
                 )
             ),
             listOf(
-                "\$x16",
+                "\$x8",
                 listOf(
-                    "and",
-                    listOf("==", listOf("and", "vhdr", 1799L), 0L),
-                    listOf("u>", "vtotb", 4048L),
-                    listOf("u<", "vtotb", 1048576L),
-                    listOf(
-                        "or",
-                        listOf("==", "vsub", 16L),
-                        listOf("==", "vsub", 56L),
-                        listOf("==", "vsub", 88L),
-                        listOf("==", "vsub", 136L),
-                        listOf("==", "vsub", 184L),
-                        listOf("==", "vsub", 248L)
-                    )
-                ),
-                "rt_w2p_xf_pack_medium",
-                "vobj",
-                "vtg",
-                "vtotb",
-                "poa"
-            ),
-            listOf(
-                "if",
-                listOf(
-                    "and",
-                    listOf("==", "vtg", 5L),
-                    listOf("==", "vsub", 104L),
-                    listOf("==", listOf("and", "vhdr", 1799L), 0L),
-                    listOf("u>=", "vtotb", 16L),
-                    listOf("u<=", "vtotb", 4048L)
+                    "vobj",
+                    listOf("-", "vw", "vtg"),
+                    "vhdr",
+                    listOf("load", "i64", listOf("i64->ptr", "vobj"), 0L),
+                    "vsub",
+                    listOf("and", "vhdr", 248L),
+                    "vtotb",
+                    listOf("shr", "vhdr", 8L)
                 ),
                 listOf(
-                    "\$x8",
+                    "if",
                     listOf(
-                        "vlen",
-                        listOf("load", "i64", listOf("i64->ptr", "vobj"), 8L),
-                        "fe",
-                        listOf("+", 16L, listOf("shl", "vlen", 3L))
+                        "and",
+                        listOf("==", listOf("and", "vhdr", 1799L), 0L),
+                        listOf("u>=", "vtotb", 16L),
+                        listOf("u<=", "vtotb", 4048L),
+                        listOf(
+                            "or",
+                            listOf("==", "vsub", 16L),
+                            listOf("==", "vsub", 72L),
+                            listOf("==", "vsub", 216L),
+                            listOf("==", "vsub", 48L),
+                            listOf("==", "vsub", 56L),
+                            listOf("==", "vsub", 88L),
+                            listOf("==", "vsub", 136L),
+                            listOf("==", "vsub", 184L),
+                            listOf("==", "vsub", 248L)
+                        )
                     ),
                     listOf(
-                        "if",
-                        listOf("u<=", "fe", "vtotb"),
+                        "\$x9",
                         listOf(
-                            "\$x9",
-                            listOf("f", 16L, "all_imm", 1L),
+                            "msg1",
+                            listOf("call", "rt_w2p_xf_small_msg", "poa", "allow_small", listOf("+", 24L, "vtotb"))
+                        ),
+                        listOf("\$x13", "msg1", listOf("ret", 0L, 2L)),
+                        listOf(
+                            "let",
+                            listOf(listOf("mp", "ptr", listOf("i64->ptr", "msg1"))),
                             listOf(
-                                "while",
-                                listOf("u<", "f", "fe"),
-                                listOf(
-                                    "\$x9",
-                                    listOf("el", listOf("\$x6", "vobj", "f")),
-                                    listOf(
-                                        "\$x11",
-                                        listOf(
-                                            "not",
-                                            listOf(
-                                                "or",
-                                                listOf("==", listOf("and", "el", 7L), 0L),
-                                                listOf("and", listOf(">=", "el", 0L), listOf("==", listOf("and", "el", 3L), 3L))
-                                            )
-                                        ),
-                                        listOf("set!", "all_imm", 0L),
-                                        listOf("break")
-                                    )
-                                ),
-                                listOf("\$x23", "f", 8L)
+                                "memcpy",
+                                listOf("i64->ptr", listOf("+", "msg1", 48L)),
+                                listOf("i64->ptr", "vobj"),
+                                "vtotb"
                             ),
                             listOf(
-                                "\$x12",
-                                "all_imm",
+                                "\$x3",
+                                "mp",
+                                16L,
+                                listOf("+", 24L, "vtotb"),
+                                24L,
+                                listOf("or", "vtg", -9223372036854775808L),
+                                32L,
+                                "vtotb",
+                                40L,
+                                0L
+                            ),
+                            listOf("ret", "msg1", 0L)
+                        )
+                    )
+                ),
+                listOf(
+                    "\$x16",
+                    listOf(
+                        "and",
+                        listOf("==", listOf("and", "vhdr", 1799L), 0L),
+                        listOf("u>", "vtotb", 4048L),
+                        listOf("u<", "vtotb", 1048576L),
+                        listOf(
+                            "or",
+                            listOf("==", "vsub", 16L),
+                            listOf("==", "vsub", 56L),
+                            listOf("==", "vsub", 88L),
+                            listOf("==", "vsub", 136L),
+                            listOf("==", "vsub", 184L),
+                            listOf("==", "vsub", 248L)
+                        )
+                    ),
+                    "rt_w2p_xf_pack_medium",
+                    "vobj",
+                    "vtg",
+                    "vtotb",
+                    "poa"
+                ),
+                listOf(
+                    "if",
+                    listOf(
+                        "and",
+                        listOf("==", "vtg", 5L),
+                        listOf("==", "vsub", 104L),
+                        listOf("==", listOf("and", "vhdr", 1799L), 0L),
+                        listOf("u>=", "vtotb", 16L),
+                        listOf("u<=", "vtotb", 4048L)
+                    ),
+                    listOf(
+                        "\$x8",
+                        listOf(
+                            "vlen",
+                            listOf("load", "i64", listOf("i64->ptr", "vobj"), 8L),
+                            "fe",
+                            listOf("+", 16L, listOf("shl", "vlen", 3L))
+                        ),
+                        listOf(
+                            "if",
+                            listOf("u<=", "fe", "vtotb"),
+                            listOf(
+                                "\$x9",
+                                listOf("f", 16L, "all_imm", 1L),
                                 listOf(
-                                    "\$x9",
+                                    "while",
+                                    listOf("u<", "f", "fe"),
                                     listOf(
-                                        "msg2",
-                                        listOf("call", "rt_w2p_xf_small_msg", "poa", "allow_small", listOf("+", 24L, "vtotb"))
+                                        "\$x9",
+                                        listOf("el", listOf("\$x6", "vobj", "f")),
+                                        listOf(
+                                            "\$x11",
+                                            listOf(
+                                                "not",
+                                                listOf(
+                                                    "or",
+                                                    listOf("==", listOf("and", "el", 7L), 0L),
+                                                    listOf("and", listOf(">=", "el", 0L), listOf("==", listOf("and", "el", 3L), 3L))
+                                                )
+                                            ),
+                                            listOf("set!", "all_imm", 0L),
+                                            listOf("break")
+                                        )
                                     ),
-                                    listOf("\$x13", "msg2", listOf("ret", 0L, 2L)),
+                                    listOf("\$x23", "f", 8L)
+                                ),
+                                listOf(
+                                    "\$x12",
+                                    "all_imm",
                                     listOf(
-                                        "let",
-                                        listOf(listOf("mp", "ptr", listOf("i64->ptr", "msg2"))),
+                                        "\$x9",
                                         listOf(
-                                            "memcpy",
-                                            listOf("i64->ptr", listOf("+", "msg2", 48L)),
-                                            listOf("i64->ptr", "vobj"),
-                                            "vtotb"
+                                            "msg2",
+                                            listOf("call", "rt_w2p_xf_small_msg", "poa", "allow_small", listOf("+", 24L, "vtotb"))
                                         ),
+                                        listOf("\$x13", "msg2", listOf("ret", 0L, 2L)),
                                         listOf(
-                                            "\$x3",
-                                            "mp",
-                                            16L,
-                                            listOf("+", 24L, "vtotb"),
-                                            24L,
-                                            listOf("or", "vtg", -9223372036854775808L),
-                                            32L,
-                                            "vtotb",
-                                            40L,
-                                            0L
-                                        ),
-                                        listOf("ret", "msg2", 0L)
+                                            "let",
+                                            listOf(listOf("mp", "ptr", listOf("i64->ptr", "msg2"))),
+                                            listOf(
+                                                "memcpy",
+                                                listOf("i64->ptr", listOf("+", "msg2", 48L)),
+                                                listOf("i64->ptr", "vobj"),
+                                                "vtotb"
+                                            ),
+                                            listOf(
+                                                "\$x3",
+                                                "mp",
+                                                16L,
+                                                listOf("+", 24L, "vtotb"),
+                                                24L,
+                                                listOf("or", "vtg", -9223372036854775808L),
+                                                32L,
+                                                "vtotb",
+                                                40L,
+                                                0L
+                                            ),
+                                            listOf("ret", "msg2", 0L)
+                                        )
                                     )
                                 )
                             )
@@ -1832,32 +1841,101 @@ private fun xaAirRtW2pXferG6(): Any? {
                     )
                 )
             )
+        ),
+        listOf(
+            "let",
+            listOf(listOf("slim", "i64", listOf("tc-load", "stack-limit"))),
+            listOf(
+                "if",
+                listOf(
+                    "or",
+                    listOf("==", "slim", 0L),
+                    listOf(
+                        "and",
+                        listOf("u<=", "slim", -20481L),
+                        listOf("u>", listOf("fp-get"), listOf("+", "slim", 20480L))
+                    )
+                ),
+                listOf("tailcall", "rt_w2p_xf_pack_graph_big", "v", "allow_small"),
+                listOf("tailcall", "rt_w2p_xf_pack_graph_small", "v", "allow_small")
+            )
         )
     ), listOf(
-        "let*",
+        "routine",
+        "rt_w2p_xf_pack_graph_big",
+        listOf(listOf("v", "val"), listOf("allow_small", "i64")),
+        "->",
+        listOf("i64", "i64"),
+        listOf("attrs", "noguard"),
         listOf(
+            "let*",
             listOf(
-                "\$x2",
-                "st",
-                listOf("ptr->i64", listOf("alloca", 120L)),
-                "sbuf",
-                listOf("ptr->i64", listOf("alloca", 4096L)),
-                "sht0",
-                listOf("ptr->i64", listOf("alloca", 512L)),
-                "sht1",
-                listOf("ptr->i64", listOf("alloca", 8192L)),
-                "sref",
-                listOf("ptr->i64", listOf("alloca", 256L))
+                listOf(
+                    "\$x2",
+                    "st",
+                    listOf("ptr->i64", listOf("alloca", 120L)),
+                    "sbuf",
+                    listOf("ptr->i64", listOf("alloca", 4096L)),
+                    "sht0",
+                    listOf("ptr->i64", listOf("alloca", 512L)),
+                    "sht1",
+                    listOf("ptr->i64", listOf("alloca", 8192L)),
+                    "sref",
+                    listOf("ptr->i64", listOf("alloca", 256L))
+                ),
+                listOf("stp", "ptr", listOf("i64->ptr", "st"))
             ),
-            listOf("stp", "ptr", listOf("i64->ptr", "st")),
-            listOf("\$x2", "root", 0L, "scan", 0L)
-        ),
+            listOf(
+                "\$x3", "stp", 0L, "sbuf", 8L, 4096L, 16L, 0L, 24L, "sht0", 32L, 32L, 40L,
+                0L, 48L, 0L, 56L, 0L, 64L, 0L, 72L, "sref", 80L, 32L, 88L, 0L, 96L, 0L,
+                104L, "sht1", 112L, 0L
+            ),
+            listOf(
+                "let-mv",
+                listOf(listOf("msg", "i64"), listOf("status", "i64")),
+                listOf("call", "rt_w2p_xf_pack_graph_run", "v", "allow_small", "st"),
+                listOf("ret", "msg", "status")
+            )
+        )
+    ), listOf(
+        "routine",
+        "rt_w2p_xf_pack_graph_small",
+        listOf(listOf("v", "val"), listOf("allow_small", "i64")),
+        "->",
+        listOf("i64", "i64"),
+        listOf("attrs", "noguard"),
         listOf(
-            "\$x3", "stp", 0L, "sbuf", 8L, 4096L, 16L, 0L, 24L, "sht0", 32L, 32L, 40L,
-            0L, 48L, 0L, 56L, 0L, 64L, 0L, 72L, "sref", 80L, 32L, 88L, 0L, 96L, 0L,
-            104L, "sht1", 112L, 0L
-        ),
-        listOf("call-void", "rt_w2p_zero_qwords", "sht0", 256L),
+            "let*",
+            listOf(
+                listOf(
+                    "\$x2",
+                    "st",
+                    listOf("ptr->i64", listOf("alloca", 120L)),
+                    "sbuf",
+                    listOf("ptr->i64", listOf("alloca", 1024L)),
+                    "sht0",
+                    listOf("ptr->i64", listOf("alloca", 512L)),
+                    "sref",
+                    listOf("ptr->i64", listOf("alloca", 256L))
+                ),
+                listOf("stp", "ptr", listOf("i64->ptr", "st"))
+            ),
+            listOf(
+                "\$x3", "stp", 0L, "sbuf", 8L, 1024L, 16L, 0L, 24L, "sht0", 32L, 32L, 40L,
+                0L, 48L, 0L, 56L, 0L, 64L, 0L, 72L, "sref", 80L, 32L, 88L, 0L, 96L, 0L,
+                104L, 0L, 112L, 0L
+            ),
+            listOf(
+                "let-mv",
+                listOf(listOf("msg", "i64"), listOf("status", "i64")),
+                listOf("call", "rt_w2p_xf_pack_graph_run", "v", "allow_small", "st"),
+                listOf("ret", "msg", "status")
+            )
+        )
+    ), listOf("routine", "rt_w2p_xf_pack_graph_run", listOf(listOf("v", "val"), listOf("\$x7", "allow_small", "st")), "->", listOf("i64", "i64"), listOf("attrs", "noguard"), listOf(
+        "let*",
+        listOf(listOf("\$x2", "root", 0L, "scan", 0L)),
+        listOf("call-void", "rt_w2p_zero_qwords", listOf("\$x6", "st", 24L), 256L),
         listOf("set!", "root", listOf("call", "rt_w2p_xf_val", "st", listOf("val->i64", "v"))),
         listOf(
             "while",

@@ -457,7 +457,11 @@ fn xa_air_rt_w2p_xfer_g_2() -> Val {
                 ],
                 vec![
                     sym("if"),
-                    vec![sym("=="), sym("cap"), 32],
+                    vec![
+                        sym("and"),
+                        vec![sym("=="), sym("cap"), 32],
+                        vec![sym("!="), vec![sym("load"), sym("i64"), sym("stp"), 104], 0]
+                    ],
                     vec![
                         sym("progn"),
                         vec![sym("$x10"), sym("ncap"), 512, sym("nt"), vec![sym("load"), sym("i64"), sym("stp"), 104]],
@@ -2106,59 +2110,156 @@ fn xa_air_rt_w2p_xfer_g_6() -> Val {
             ]
         ]
     ], vec![
-        sym("let*"),
+        sym("let"),
+        vec![vec![sym("slim"), sym("i64"), vec![sym("tc-load"), sym("stack-limit")]]],
         vec![
+            sym("if"),
             vec![
-                sym("$x2"),
-                sym("st"),
-                vec![sym("ptr->i64"), vec![sym("alloca"), 120]],
-                sym("sbuf"),
-                vec![sym("ptr->i64"), vec![sym("alloca"), 4096]],
-                sym("sht0"),
-                vec![sym("ptr->i64"), vec![sym("alloca"), 512]],
-                sym("sht1"),
-                vec![sym("ptr->i64"), vec![sym("alloca"), 8192]],
-                sym("sref"),
-                vec![sym("ptr->i64"), vec![sym("alloca"), 256]]
+                sym("or"),
+                vec![sym("=="), sym("slim"), 0],
+                vec![
+                    sym("and"),
+                    vec![sym("u<="), sym("slim"), -20481],
+                    vec![sym("u>"), vec![sym("fp-get")], vec![sym("+"), sym("slim"), 20480]]
+                ]
             ],
-            vec![sym("stp"), sym("ptr"), vec![sym("i64->ptr"), sym("st")]],
-            vec![sym("$x2"), sym("root"), 0, sym("scan"), 0]
-        ],
+            vec![sym("tailcall"), "rt_w2p_xf_pack_graph_big", sym("v"), sym("allow_small")],
+            vec![sym("tailcall"), "rt_w2p_xf_pack_graph_small", sym("v"), sym("allow_small")]
+        ]
+    ]], vec![
+        sym("routine"),
+        "rt_w2p_xf_pack_graph_big",
+        vec![vec![sym("v"), sym("val")], vec![sym("allow_small"), sym("i64")]],
+        sym("->"),
+        vec![sym("i64"), sym("i64")],
+        vec![sym("attrs"), sym("noguard")],
         vec![
-            sym("$x3"),
-            sym("stp"),
-            0,
-            sym("sbuf"),
-            8,
-            4096,
-            16,
-            0,
-            24,
-            sym("sht0"),
-            32,
-            32,
-            40,
-            0,
-            48,
-            0,
-            56,
-            0,
-            64,
-            0,
-            72,
-            sym("sref"),
-            80,
-            32,
-            88,
-            0,
-            96,
-            0,
-            104,
-            sym("sht1"),
-            112,
-            0
-        ],
-        vec![sym("call-void"), "rt_w2p_zero_qwords", sym("sht0"), 256],
+            sym("let*"),
+            vec![
+                vec![
+                    sym("$x2"),
+                    sym("st"),
+                    vec![sym("ptr->i64"), vec![sym("alloca"), 120]],
+                    sym("sbuf"),
+                    vec![sym("ptr->i64"), vec![sym("alloca"), 4096]],
+                    sym("sht0"),
+                    vec![sym("ptr->i64"), vec![sym("alloca"), 512]],
+                    sym("sht1"),
+                    vec![sym("ptr->i64"), vec![sym("alloca"), 8192]],
+                    sym("sref"),
+                    vec![sym("ptr->i64"), vec![sym("alloca"), 256]]
+                ],
+                vec![sym("stp"), sym("ptr"), vec![sym("i64->ptr"), sym("st")]]
+            ],
+            vec![
+                sym("$x3"),
+                sym("stp"),
+                0,
+                sym("sbuf"),
+                8,
+                4096,
+                16,
+                0,
+                24,
+                sym("sht0"),
+                32,
+                32,
+                40,
+                0,
+                48,
+                0,
+                56,
+                0,
+                64,
+                0,
+                72,
+                sym("sref"),
+                80,
+                32,
+                88,
+                0,
+                96,
+                0,
+                104,
+                sym("sht1"),
+                112,
+                0
+            ],
+            vec![
+                sym("let-mv"),
+                vec![vec![sym("msg"), sym("i64")], vec![sym("status"), sym("i64")]],
+                vec![sym("call"), "rt_w2p_xf_pack_graph_run", sym("v"), sym("allow_small"), sym("st")],
+                vec![sym("ret"), sym("msg"), sym("status")]
+            ]
+        ]
+    ], vec![
+        sym("routine"),
+        "rt_w2p_xf_pack_graph_small",
+        vec![vec![sym("v"), sym("val")], vec![sym("allow_small"), sym("i64")]],
+        sym("->"),
+        vec![sym("i64"), sym("i64")],
+        vec![sym("attrs"), sym("noguard")],
+        vec![
+            sym("let*"),
+            vec![
+                vec![
+                    sym("$x2"),
+                    sym("st"),
+                    vec![sym("ptr->i64"), vec![sym("alloca"), 120]],
+                    sym("sbuf"),
+                    vec![sym("ptr->i64"), vec![sym("alloca"), 1024]],
+                    sym("sht0"),
+                    vec![sym("ptr->i64"), vec![sym("alloca"), 512]],
+                    sym("sref"),
+                    vec![sym("ptr->i64"), vec![sym("alloca"), 256]]
+                ],
+                vec![sym("stp"), sym("ptr"), vec![sym("i64->ptr"), sym("st")]]
+            ],
+            vec![
+                sym("$x3"),
+                sym("stp"),
+                0,
+                sym("sbuf"),
+                8,
+                1024,
+                16,
+                0,
+                24,
+                sym("sht0"),
+                32,
+                32,
+                40,
+                0,
+                48,
+                0,
+                56,
+                0,
+                64,
+                0,
+                72,
+                sym("sref"),
+                80,
+                32,
+                88,
+                0,
+                96,
+                0,
+                104,
+                0,
+                112,
+                0
+            ],
+            vec![
+                sym("let-mv"),
+                vec![vec![sym("msg"), sym("i64")], vec![sym("status"), sym("i64")]],
+                vec![sym("call"), "rt_w2p_xf_pack_graph_run", sym("v"), sym("allow_small"), sym("st")],
+                vec![sym("ret"), sym("msg"), sym("status")]
+            ]
+        ]
+    ], vec![sym("routine"), "rt_w2p_xf_pack_graph_run", vec![vec![sym("v"), sym("val")], vec![sym("$x7"), sym("allow_small"), sym("st")]], sym("->"), vec![sym("i64"), sym("i64")], vec![sym("attrs"), sym("noguard")], vec![
+        sym("let*"),
+        vec![vec![sym("$x2"), sym("root"), 0, sym("scan"), 0]],
+        vec![sym("call-void"), "rt_w2p_zero_qwords", vec![sym("$x6"), sym("st"), 24], 256],
         vec![
             sym("set!"),
             sym("root"),

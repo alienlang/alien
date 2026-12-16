@@ -1905,7 +1905,7 @@ func xaBeA64LowerTerm(bid any, term any, nextBid any, airFn any, ctx any, st any
 				}
 			}
 		} else {
-			return xaBeA64LowerTermG2(st, opstr, args, dataMap, locMap, vmap, fr)
+			return xaBeA64LowerTermG2(st, bid, airFn, opstr, args, dataMap, locMap, vmap, fr)
 		}
 	}
 }
@@ -1913,7 +1913,7 @@ func xaBeA64LowerTerm(bid any, term any, nextBid any, airFn any, ctx any, st any
 // Dispatch group 2 of `xa-be-a64-lower-term` covering the `(equal opstr "h.catch-ret")` through `(equal opstr "unreachable")` arms, split out to
 // respect the function size cap; it also holds the original fallback.
 // local
-func xaBeA64LowerTermG2(st any, opstr any, args any, dataMap any, locMap any, vmap any, fr any) any {
+func xaBeA64LowerTermG2(st any, bid any, airFn any, opstr any, args any, dataMap any, locMap any, vmap any, fr any) any {
 	if alEqual(opstr, "h.catch-ret") {
 		m := xaListLen(args)
 		if (m == 0) {
@@ -1968,7 +1968,7 @@ func xaBeA64LowerTermG2(st any, opstr any, args any, dataMap any, locMap any, vm
 	} else if alEqual(opstr, "trap") {
 		kind := xaBeA64OpStr(xaAirVOpArg1(alHead(args)))
 		if alEqual(kind, "leaf_bail") {
-			return xaBeA64LeafBailLower(dataMap, st)
+			return xaBeA64LeafBailLower(dataMap, xaAirBlkName(xaAirVBlkAt(xaAirFnBlocks(airFn), bid)), st)
 		} else if alEqual(kind, "user") {
 			targs := alTail(args)
 			argc := xaListLen(targs)

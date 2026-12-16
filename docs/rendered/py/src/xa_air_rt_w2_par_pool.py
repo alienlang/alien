@@ -4297,14 +4297,31 @@ def xa_air_rt_w2p_pool_g_14():
         sym("->"),
         None,
         [
-            sym("$x9"),
+            sym("$x8"),
             [
                 sym("save_buf"),
                 [sym("ptr->i64"), [sym("alloca"), 3088]],
                 sym("jn"),
-                [sym("load"), sym("i64"), [sym("i64->ptr"), sym("job")], 8]
+                [sym("load"), sym("i64"), [sym("i64->ptr"), sym("job")], 8],
+                sym("slim"),
+                [sym("tc-load"), sym("stack-limit")],
+                sym("can_steal"),
+                [
+                    sym("if"),
+                    [
+                        sym("or"),
+                        [sym("=="), sym("slim"), 0],
+                        [
+                            sym("and"),
+                            [sym("u<="), sym("slim"), -8193],
+                            [sym("u>"), [sym("fp-get")], [sym("+"), sym("slim"), 8192]]
+                        ]
+                    ],
+                    1,
+                    0
+                ]
             ],
-            [sym("call-void"), "rt_w2p_pool_enter_steal", sym("save_buf"), 0],
+            [sym("$x12"), sym("can_steal"), [sym("call-void"), "rt_w2p_pool_enter_steal", sym("save_buf"), 0]],
             [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_pool_l0_done"]], 0, 0],
             [
                 sym("store-rel"),
@@ -4325,15 +4342,22 @@ def xa_air_rt_w2p_pool_g_14():
                 0,
                 0
             ],
-            [sym("call-void"), "rt_w2p_pool_grow", [sym("-"), sym("jn"), 1]],
             [
-                sym("while"),
-                [sym("=="), 1, 1],
+                sym("$x12"),
+                sym("can_steal"),
                 [
-                    sym("$x9"),
-                    [sym("idx"), [sym("xadd"), sym("i64"), [sym("i64->ptr"), sym("job")], 16, 1]],
-                    [sym("if"), [sym("u>="), sym("idx"), sym("jn")], [sym("break")]],
-                    [sym("call-void"), "rt_pool_exec_task", sym("job"), sym("idx")]
+                    sym("progn"),
+                    [sym("call-void"), "rt_w2p_pool_grow", [sym("-"), sym("jn"), 1]],
+                    [
+                        sym("while"),
+                        [sym("=="), 1, 1],
+                        [
+                            sym("$x9"),
+                            [sym("idx"), [sym("xadd"), sym("i64"), [sym("i64->ptr"), sym("job")], 16, 1]],
+                            [sym("if"), [sym("u>="), sym("idx"), sym("jn")], [sym("break")]],
+                            [sym("call-void"), "rt_pool_exec_task", sym("job"), sym("idx")]
+                        ]
+                    ]
                 ]
             ],
             [
@@ -4370,7 +4394,7 @@ def xa_air_rt_w2p_pool_g_14():
                 ]
             ],
             [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_pool_l0_job"]], 0, 0],
-            [sym("call-void"), "rt_w2p_pool_exit_steal", sym("save_buf")]
+            [sym("$x12"), sym("can_steal"), [sym("call-void"), "rt_w2p_pool_exit_steal", sym("save_buf")]]
         ]
     ], [sym("routine"), "rt_b_pmap", [[sym("fn"), sym("val")], [sym("xs"), sym("val")]], sym("->"), [sym("val")], [
         sym("if"),

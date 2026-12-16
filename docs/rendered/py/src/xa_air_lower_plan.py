@@ -4331,7 +4331,7 @@ def xa_air_l_r1w_cnt_b(blocks, b, nb, watch, cnt):
         c1 = xa_air_l_r1w_cnt_i(is_, 0, al_len(is_), watch, cnt)
         return xa_air_l_r1w_cnt_b(blocks, al_wrap((b + 1)), nb, watch, (c1 if (tm is None) else xa_air_l_r1w_cnt_ops(xa_air_term_args(tm), watch, c1)))
 
-# Collect vars with any use outside `xa-air-l-r1w-clears-p` (or in a terminator) across `blocks[b..nb)`.
+# Collect vars with any use outside surviving `xa-air-l-r1w-clears-p` (excluding `l.and _ -8`, which A64 peephole may elide) or in a terminator.
 # local
 def xa_air_l_r1w_nc_i(is_, j, n, nc):
     if (j >= n):
@@ -4340,7 +4340,9 @@ def xa_air_l_r1w_nc_i(is_, j, n, nc):
         ins = al_vec_ref(is_, j)
         return xa_air_l_r1w_nc_i(is_, al_wrap((j + 1)), n, (
             nc
-            if al_truthy(xa_air_l_r1w_clears_p(ins))
+            if (al_truthy(xa_air_l_r1w_clears_p(ins)) and
+                (not (al_equal(str(xa_air_inst_op(ins)), "l.and") and
+                    al_num_eq(xa_air_v_op_arg1(nth(1, xa_air_inst_args(ins))), -8))))
             else xa_air_l_r1w_cnt_ops(xa_air_inst_args(ins), None, nc)
         ))
 
@@ -4355,15 +4357,20 @@ def xa_air_l_r1w_nc_b(blocks, b, nb, nc):
         nc1 = xa_air_l_r1w_nc_i(is_, 0, al_len(is_), nc)
         return xa_air_l_r1w_nc_b(blocks, al_wrap((b + 1)), nb, (nc1 if (tm is None) else xa_air_l_r1w_cnt_ops(xa_air_term_args(tm), None, nc1)))
 
-# If `av` is `(var sr)` (`sr -> w` in `sar3m`, `w` in `fx` or `rt0`+clear-only `p`) and `ac` is `8*c`, return `(list w new-c k)`.
+# If `av` is `(var sr)` (`sr -> w` in `sar3m`, `w` in `fx` or `rt0`+clear-only `p`) and `ac` is `8*c` (`c != 1` for `rt0`-only), return `(list w new-c k)`.
 # local
 def xa_air_l_r1w_sm_pair(av, ac, p, fx, rt0, nc, sar3m, cm, ok_cm):
     w = (sar3m.get(xa_air_v_op_arg1(av)) if al_eq(xa_air_v_op_tag(av), sym("var")) else None)
-    if ((w is None) or (not ((w in fx) or ((w in rt0) and (not (p in nc)))))):
+    fxp = (al_bool((not (w is None))) and al_bool((w in fx)))
+    if ((w is None) or (not (al_truthy(fxp) or ((w in rt0) and (not (p in nc)))))):
         return None
     elif al_eq(xa_air_v_op_tag(ac), sym("imm-i")):
         c = xa_air_v_op_arg1(ac)
-        if (numberp(c) and (not f64p(c)) and (not al_num_eq(c, 0)) and al_num_eq((c % 8), 0)):
+        if (numberp(c) and
+            (not f64p(c)) and
+            (not al_num_eq(c, 0)) and
+            (al_truthy(fxp) or (not al_num_eq(c, 8))) and
+            al_num_eq((c % 8), 0)):
             return [w, [sym("imm-i"), al_div(c, 8)], None]
         else:
             return None
@@ -4371,7 +4378,7 @@ def xa_air_l_r1w_sm_pair(av, ac, p, fx, rt0, nc, sar3m, cm, ok_cm):
         kn = xa_air_v_op_arg1(ac)
         c = (None if al_equal(kn, w) else cm.get(kn))
         c8 = (0 if (c is None) else al_div(c, 8))
-        if (c is None):
+        if ((c is None) or ((not al_truthy(fxp)) and al_num_eq(c, 8))):
             return None
         elif ((c8 >= -2147483648) and (c8 <= 2147483647)):
             return [w, [sym("imm-i"), c8], kn]

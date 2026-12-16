@@ -1184,10 +1184,9 @@ private func xaAirRtPalWinProcessAndThreads() -> Any? {
                 [
                     "let",
                     [["v", "i64", ["load", "i64", "lo", 0]], ["h", "i64", ["load", "i64", "hi", 0]]],
-                    ["if", ["==", "v", 0], ["ret", 0]],
                     [
                         "if",
-                        ["u>", "h", "v"],
+                        ["and", ["!=", "v", 0], ["u>", "h", "v"]],
                         [
                             "let",
                             [["sz", "i64", ["-", "h", "v"]]],
@@ -1215,19 +1214,15 @@ private func xaAirRtPalWinProcessAndThreads() -> Any? {
                 [
                     "let",
                     [["v", "i64", ["load", "i64", "lo", 0]], ["h", "i64", ["load", "i64", "hi", 0]]],
-                    ["if", ["==", "v", 0], ["ret", 0]],
                     [
                         "if",
-                        ["u>", "h", "v"],
+                        ["and", ["!=", "v", 0], ["u>", "h", "v"]],
                         [
-                            "let*",
-                            [
-                                ["sz", "i64", ["-", "h", "v"]],
-                                ["top", "i64", ["if", ["u<=", "h", -4097], ["+", "h", 4096], -1]]
-                            ],
+                            "let",
+                            [["sz", "i64", ["-", "h", "v"]]],
                             [
                                 "if",
-                                ["and", ["u>", "fp", "v"], ["u<", "fp", "top"]],
+                                ["and", ["u>", "fp", "v"], ["u<", "fp", "h"]],
                                 [
                                     "progn",
                                     ["if", ["u>=", "sz", 131072], ["ret", ["+", "v", 65536]]],
@@ -2942,6 +2937,58 @@ private func xaAirRtPalWinShutdownAndError() -> Any? {
         ],
         [
             "routine",
+            "rt_lib_thread_trim",
+            nil,
+            "->",
+            ["i64"],
+            ["attrs", "noguard", "no-tc"],
+            [
+                "if",
+                ["!=", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "rt_lib_init_state"]], 0], 1],
+                ["ret", -1]
+            ],
+            ["call-void", "rt_lib_lock_acquire"],
+            [
+                "let",
+                [["res", "i64", -1]],
+                [
+                    "if",
+                    ["==", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "rt_lib_init_state"]], 0], 1],
+                    [
+                        "let",
+                        [
+                            [
+                                "tc",
+                                "i64",
+                                [
+                                    "call-ext-raw",
+                                    "TlsGetValue",
+                                    0,
+                                    ["load", "i64", ["i64->ptr", ["sym-addr", "rt_lib_tc_key"]], 0]
+                                ]
+                            ]
+                        ],
+                        [
+                            "if",
+                            [
+                                "or",
+                                ["==", "tc", 0],
+                                [
+                                    "and",
+                                    ["==", ["load", "i64", ["i64->ptr", ["+", "tc", 70040]], 0], 0],
+                                    ["==", ["load", "i64", ["i64->ptr", ["+", "tc", 70072]], 0], 0]
+                                ]
+                            ],
+                            ["set!", "res", 0]
+                        ]
+                    ]
+                ],
+                ["call-void", "rt_lib_lock_release"],
+                ["ret", "res"]
+            ]
+        ],
+        [
+            "routine",
             "rt_lib_shutdown",
             nil,
             "->",
@@ -3107,6 +3154,7 @@ func xaAirRtPalDarwinReuseRoutines() -> Any? {
                 ],
                 [
                     "portable",
+                    ["if", ["!=", ["load", "i64", ["i64->ptr", ["sym-addr", "rt_opt_sbworker"]], 0], 0], ["ret", 0]],
                     [
                         "let*",
                         [["a", "i64", ["and", ["+", "lo", 65535], -65536]], ["b", "i64", ["and", "hi", -65536]]],
@@ -3455,10 +3503,11 @@ func xaAirRtPalLibTrimRoutines() -> Any? {
                 ["wasm32", ["ret", 0]],
                 [
                     "portable",
+                    ["call-void", "rt_lib_lock_acquire"],
                     [
                         "if",
                         ["!=", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "rt_lib_init_state"]], 0], 1],
-                        ["ret", -1]
+                        ["progn", ["call-void", "rt_lib_lock_release"], ["ret", -1]]
                     ],
                     [
                         "let*",
@@ -3466,7 +3515,7 @@ func xaAirRtPalLibTrimRoutines() -> Any? {
                             ["key", "i64", ["load", "i64", ["i64->ptr", ["sym-addr", "rt_lib_tc_key"]], 0]],
                             ["tc", "i64", ["call-ext-raw", "pthread_getspecific", 0, "key"]]
                         ],
-                        ["if", ["==", "tc", 0], ["ret", 0]],
+                        ["if", ["==", "tc", 0], ["progn", ["call-void", "rt_lib_lock_release"], ["ret", 0]]],
                         [
                             "if",
                             [
@@ -3474,33 +3523,35 @@ func xaAirRtPalLibTrimRoutines() -> Any? {
                                 ["!=", ["load", "i64", ["i64->ptr", ["+", "tc", 70040]], 0], 0],
                                 ["!=", ["load", "i64", ["i64->ptr", ["+", "tc", 70072]], 0], 0]
                             ],
-                            ["ret", -1]
+                            ["progn", ["call-void", "rt_lib_lock_release"], ["ret", -1]]
                         ],
                         [
-                            "let*",
+                            "let",
+                            [["hp", "i64", ["load", "i64", ["i64->ptr", ["+", "tc", 70016]], 0]]],
+                            ["call-void", "rt_lib_lock_release"],
                             [
-                                ["hp", "i64", ["load", "i64", ["i64->ptr", ["+", "tc", 70016]], 0]],
-                                ["advised", "i64", ["call", "rt_lib_trim_tc_unused", "tc", "hp", 1048576, 1048576]]
-                            ],
-                            [
-                                "impl",
+                                "let",
+                                [["advised", "i64", ["call", "rt_lib_trim_tc_unused", "tc", "hp", 1048576, 1048576]]],
                                 [
-                                    "apple",
+                                    "impl",
                                     [
-                                        "let",
+                                        "apple",
                                         [
-                                            ["rlo", "i64", ["load", "i64", ["i64->ptr", ["+", "tc", 73776]], 0]],
-                                            ["shl", "i64", ["load", "i64", ["i64->ptr", ["+", "tc", 70024]], 0]]
-                                        ],
-                                        [
-                                            "if",
-                                            ["and", ["!=", "rlo", 0], ["u>=", "rlo", "hp"], ["u<", "rlo", "shl"]],
-                                            ["store", "i64", ["i64->ptr", ["+", "tc", 70024]], 0, "rlo"]
+                                            "let",
+                                            [
+                                                ["rlo", "i64", ["load", "i64", ["i64->ptr", ["+", "tc", 73776]], 0]],
+                                                ["shl", "i64", ["load", "i64", ["i64->ptr", ["+", "tc", 70024]], 0]]
+                                            ],
+                                            [
+                                                "if",
+                                                ["and", ["!=", "rlo", 0], ["u>=", "rlo", "hp"], ["u<", "rlo", "shl"]],
+                                                ["store", "i64", ["i64->ptr", ["+", "tc", 70024]], 0, "rlo"]
+                                            ]
                                         ]
                                     ]
-                                ]
-                            ],
-                            ["ret", "advised"]
+                                ],
+                                ["ret", "advised"]
+                            ]
                         ]
                     ]
                 ]
