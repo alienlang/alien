@@ -202,9 +202,129 @@
          (check (funcall ok-dual (a/assign-linear-sum (alt-f64 32 0 (f64-vec-make 1024 0.0)) 32 32 'min l)) "f64 pack-i64-opt min")
          (check (funcall ok-dual (a/assign-linear-sum (alt-f64 32 0 (f64-vec-make 1024 0.0)) 32 32 'max l)) "f64 pack-i64-opt max"))))
 
+;; Converts an integer list into an f64-vec for compact MILP regression literals.
+(def- ints->f64-vec ((xs (list i64)) (out !f64-vec) (i i64)) -> f64-vec
+  (if (null xs) out (ints->f64-vec (cdr xs) (f64-vec-set out i (f64 (car xs))) (fx+ i 1))))
+
+;; Verifies canceling +/-1e6 integer objectives never falsely prune optimal -1 behind incumbent 0 due to dual defect or scale collapse.
+(def- milp-canceling-dual-defect () -> bool
+  (let* ((a-list '(-3210 -4494 2644 4126 3462 2336 284 -2909 -6482 7282
+                   -3210 -4495 2644 4127 3463 2336 284 -2911 -6482 7282
+                   -3210 -4496 2642 4127 3464 2336 285 -2911 -6480 7282
+                   -3212 -4496 2642 4127 3462 2334 284 -2911 -6481 7283
+                   -3210 -4494 2643 4126 3464 2335 284 -2911 -6482 7283
+                   -6528 -5031 8391 6731 2590 -6173 1298 -1849 366 -6996
+                   -6529 -5033 8389 6732 2591 -6174 1297 -1848 365 -6996
+                   -6528 -5032 8389 6732 2590 -6174 1298 -1849 367 -6996
+                   -6527 -5032 8389 6731 2590 -6173 1296 -1849 367 -6994
+                   -6529 -5031 8390 6733 2592 -6175 1297 -1848 367 -6995
+                   2275 4537 -1756 -5896 -3862 -1138 -8824 -2259 8208 -3349
+                   -2063 -6712 -2686 -4187 -3244 6279 6227 5331 -2454 919
+                   -5823 3416 2091 9175 -2414 -2788 2953 -6322 4768 -1541
+                   2867 7784 5637 4866 477 -5736 -1912 4261 605 -93
+                   4724 9932 9276 -282 -6272 -3681 4110 3389 9072 -7897
+                   -4312 3621 -5304 -659 4698 -6650 1710 7033 -7013 5482
+                   9425 396 -6566 3311 -2060 1650 -7547 -8001 9584 -3550
+                   -4994 -2318 -3890 -2142 2051 -4053 795 -8212 -6167 1972
+                   -142 9799 -4603 -9699 -5364 9189 8772 1797 2600 5784))
+         (b-list '(2244 2245 2247 2241 2244 6473 6469 6470 6469 6471
+                   1 4123 4610 1 12505 0 0 0 10594))
+         (c-list '(-1000000 1000000 1000000 -1000000 -1000000 1000000 -1000000 -1000000 -1 -1000000))
+         (a (ints->f64-vec a-list (f64-vec-make 190 0.0) 0))
+         (b (ints->f64-vec b-list (f64-vec-make 19 0.0) 0))
+         (c (ints->f64-vec c-list (f64-vec-make 10 0.0) 0))
+         (lo (vec-make 10 0.0)) (hi (vec-make 10 1.0)) (ig (u8-vec-make 10 1))
+         (l (lim/make-optlimits 10485760 5000 10000)))
+    (check (match (m/milp-solve a b c lo hi ig l)
+             ((m/MilpOptimal v x)
+              (and (f64= v -1.0) (f64= (f64-vec-ref x 2) 1.0) (f64= (f64-vec-ref x 4) 1.0)
+                   (f64= (f64-vec-ref x 5) 1.0) (f64= (f64-vec-ref x 6) 1.0) (f64= (f64-vec-ref x 8) 1.0)))
+             (_ nil))
+      "canceling +/-1e6 integer MILP must not falsely prune optimal -1 behind incumbent 0")))
+
+;; Helper asserting an exact MilpOptimal objective value.
+(def- opt-eq? ((r m/MilpResult) (want f64)) -> bool
+  (match r ((m/MilpOptimal v _x) (f64= v want)) (_ nil)))
+
+;; Verifies uncapped, 2-hop uncapped, and capped tiny-residual chains (HIGH-1) solve to exact -1.0 on both MILP and pure LP.
+(def- milp-uncapped-dual-defect () -> bool
+  (let* ((l (lim/opt-limits))
+         (a1 (f64-vec-from-list (list 1.0 0.0 -1.0 1.0 0.0 0.0 (f64- 1.0 5e-13) -1.0 0.0 1.0 1.0 0.0)))
+         (b1 (f64-vec-from-list (list 0.0 0.0 1e14)))
+         (c1 (f64-vec-from-list (list -1.0 0.0 0.0 0.0)))
+         (lo1 (vec 0.0 0.0 0.0 0.0))
+         (hi-uncap (vec 1.0 1.0 nil nil))
+         (hi-cap (vec 1.0 1.0 1e14 1e14))
+         (ig-milp (u8-vec-from-list (list 1 1 0 0)))
+         (ig-lp (u8-vec-from-list (list 0 0 0 0)))
+         ;; 2-hop uncapped chain: xe has no Pass-1 or Pass-2 finite upper bound so uncapped fail-closed triggers.
+         (a2 (f64-vec-from-list (list 1.0 0.0 0.0 -1.0 1.0
+                                      0.0 0.0 -1.0 1.0 0.0
+                                      0.0 0.0 (f64- 1.0 5e-13) 0.0 -1.0
+                                      0.0 1.0 1.0 0.0 0.0)))
+         (b2 (f64-vec-from-list (list 0.0 0.0 0.0 1e14)))
+         (c2 (f64-vec-from-list (list -1.0 0.0 0.0 0.0 0.0)))
+         (lo2 (vec 0.0 0.0 0.0 0.0 0.0))
+         (hi2 (vec 1.0 1.0 nil nil nil)))
+    (and
+      (check (opt-eq? (m/milp-solve a1 b1 c1 lo1 hi-uncap ig-milp l) -1.0) "HIGH-1 uncapped 1-hop MILP optimum -1.0")
+      (check (opt-eq? (m/milp-solve a1 b1 c1 lo1 hi-uncap ig-lp l) -1.0) "HIGH-1 uncapped 1-hop pure LP optimum -1.0")
+      (check (opt-eq? (m/milp-solve a1 b1 c1 lo1 hi-cap ig-milp l) -1.0) "HIGH-1 capped Pass-1 rdef MILP optimum -1.0")
+      (check (opt-eq? (m/milp-solve a1 b1 c1 lo1 hi-cap ig-lp l) -1.0) "HIGH-1 capped Pass-1 rdef pure LP optimum -1.0")
+      (check (opt-eq? (m/milp-solve a2 b2 c2 lo2 hi2 (u8-vec-from-list (list 1 1 0 0 0)) l) -1.0)
+        "HIGH-1 2-hop uncapped MILP optimum -1.0")
+      (check (opt-eq? (m/milp-solve a2 b2 c2 lo2 hi2 (u8-vec-from-list (list 0 0 0 0 0)) l) -1.0)
+        "HIGH-1 2-hop uncapped pure LP optimum -1.0"))))
+
+;; Verifies MED-1 (huge_c_11_7 availability + huge_c_13_43 soundness), MED-2 (mixed_cont0_28_21), and independent c-scale pruning.
+(def- milp-huge-c-and-mixed () -> bool
+  (let* ((l (lim/opt-limits))
+         ;; MED-1a: huge_c_11_7 -> exact -4e13 (branches on unfixed integer instead of MilpInvalid).
+         (a1 (f64-vec-from-list (list 7663.0 41.0 1823.0 -1929.0 -5106.0
+                                      7660.0 42.0 1821.0 -1930.0 -5109.0
+                                      7663.0 43.0 1819.0 -1932.0 -5107.0)))
+         (b1 (f64-vec-from-list (list 2453.0 2443.0 2444.0)))
+         (c1 (f64-vec-from-list (list -1e13 1e13 1.0 -1e13 -1e13)))
+         ;; MED-1b: huge_c_13_43 -> exact 0.0 (snapped gap > 0.5 branches instead of accepting wrong 1.0).
+         (a2 (f64-vec-from-list (list 728.0 7607.0 -2691.0 -6693.0
+                                      729.0 7609.0 -2693.0 -6696.0
+                                      730.0 7608.0 -2691.0 -6697.0
+                                      729.0 7611.0 -2693.0 -6694.0
+                                      -669.0 226.0 -680.0 -59.0
+                                      373.0 -857.0 834.0 -259.0)))
+         (b2 (f64-vec-from-list (list 13252.0 13254.0 13257.0 13258.0 -896.0 -506.0)))
+         (c2 (f64-vec-from-list (list 1e14 -1e14 1e14 1.0)))
+         ;; MED-2: mixed_cont0_28_21 -> exact 0.0 (retains sound weaker dual bound from rdef*big-M instead of MilpInvalid).
+         (a3 (f64-vec-from-list (list 9276.0 -8140.0 -8830.0 4175.0 -332.0
+                                      9279.0 -8140.0 -8830.0 4172.0 589.0
+                                      0.0 0.0 0.0 0.0 1.0)))
+         (b3 (f64-vec-from-list (list 0.0 0.0 1e9)))
+         (c3 (f64-vec-from-list (list 1.0 1e6 1e6 -1e6 0.0)))
+         ;; Independent c-scale pin: rdef == 0.0, f64 dot cancellation lifts root lb above -1 + 1e-6; only c-scale prevents pruning -1.
+         (a4 (f64-vec-from-list (list 1.0 0.0 0.0 0.0 0.0 0.0 0.0
+                                      0.0 3.0 0.0 0.0 0.0 0.0 -2.0
+                                      0.0 0.0 3.0 0.0 0.0 0.0 1.0
+                                      0.0 0.0 0.0 3.0 0.0 0.0 1.0
+                                      0.0 1.0 1.0 1.0 0.0 -2.0 0.0
+                                      0.0 0.0 0.0 0.0 -1.0 0.0 0.0
+                                      0.0 0.0 0.0 0.0 0.0 2.0 -1.0)))
+         (b4 (f64-vec-from-list (list 1.0 1.0 1.0 1.0 0.0 -1.0 1.0)))
+         (c4 (f64-vec-from-list (list -1e14 -1.0 -1.0 -1.0 1e14 0.0 0.0))))
+    (and
+      (check (opt-eq? (m/milp-solve a1 b1 c1 (vec 0.0 0.0 0.0 0.0 0.0) (vec 1.0 2.0 1.0 1.0 2.0) (u8-vec-make 5 1) l) -4e13)
+        "MED-1a huge_c_11_7 must solve to exact -4e13")
+      (check (opt-eq? (m/milp-solve a2 b2 c2 (vec 0.0 0.0 0.0 0.0) (vec 1.0 2.0 1.0 1.0) (u8-vec-make 4 1) l) 0.0)
+        "MED-1b huge_c_13_43 must solve to exact 0.0")
+      (check (opt-eq? (m/milp-solve a3 b3 c3 (vec 0.0 0.0 0.0 0.0 0.0) (vec 1.0 1.0 1.0 1.0 1e9)
+                        (u8-vec-from-list (list 1 1 1 1 0)) l) 0.0)
+        "MED-2 mixed_cont0_28_21 must solve to exact 0.0")
+      (check (opt-eq? (m/milp-solve a4 b4 c4 (vec-make 7 0.0) (vec-make 7 1.0) (u8-vec-make 7 1) l) -1.0)
+        "independent c-scale cancellation pin (rdef=0) must solve to exact -1.0"))))
+
 ;; Throws only for a test assertion. Any solver raise also exits the test with a failure.
 (def main () -> str
   (if (and (flow-boundaries) (cycles) (assignment-boundaries) (assignment-w7c-fastpaths) (dyadic-certificate)
-           (milp-statuses) (tiny-row) (flow-deep-chain-stack) (fuzz 0 43 (lim/opt-limits)))
+           (milp-statuses) (tiny-row) (milp-canceling-dual-defect) (milp-uncapped-dual-defect) (milp-huge-c-and-mixed)
+           (flow-deep-chain-stack) (fuzz 0 43 (lim/opt-limits)))
     "COMBOPT_EDGE_OK trials=60000 raises=0 ALL_TESTS_PASSED"
     (error "combopt edge verification failed")))

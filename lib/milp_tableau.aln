@@ -151,6 +151,22 @@
                  (choose (or (fx< pick 0) (f64< q ratio) (and (f64= q ratio) (fx< (i32-vec-ref basic i) (i32-vec-ref basic pick))))))
             (leave-step dv basic (fx+ col-idx w) w rhs-d (fx+ i 1) m (if choose i pick) (if choose q ratio) min-pivot))))))
 
+  ;; Verifies that stepping by ratio q along entering column s does not materially violate any sub-1e-12 positive row.
+  (def- leave-safe-step? ((dv &f64-vec) (col-idx i64) (w i64) (rhs-d i64) (i i64) (m i64) (q f64)) -> bool
+    (if (fx>= i m) t
+      (let ((d (f64-vec-ref dv col-idx)))
+        (if (or (not (f64> d 0.0)) (f64> d 1e-12))
+          (leave-safe-step? dv (fx+ col-idx w) w rhs-d (fx+ i 1) m q)
+          (let ((rhs (f64-vec-ref dv (fx+ col-idx rhs-d))))
+            (and (not (f64< (f64- rhs (f64* q d)) (f64* -1e-9 (max-f 1.0 (abs-f rhs)))))
+              (leave-safe-step? dv (fx+ col-idx w) w rhs-d (fx+ i 1) m q)))))))
+
+  ;; True when stable leaving row r stays primal-feasible on every row with 0 < d_is <= 1e-12.
+  (def- leave-safe? ((dv &f64-vec) (m i64) (p i64) (r i64) (s i64)) -> bool
+    (let ((q (f64/ (max-f 0.0 (cell dv p r (fx+ p 1))) (cell dv p r s))))
+      (or (not (f64> q 0.0))
+        (leave-safe-step? dv s (fx+ p 2) (fx- (fx+ p 1) s) 0 m q))))
+
   ;; First seek a well-scaled pivot; the caller retries smaller positive divisors before allowing a ray.
   (def- leave ((dv &f64-vec) (basic &i32-vec) (m i64) (p i64) (s i64) (min-pivot f64)) -> i64
     (leave-step dv basic s (fx+ p 2) (fx- (fx+ p 1) s) 0 m -1 0.0 min-pivot))
@@ -172,38 +188,150 @@
                  (e (if (f64> (abs-f sum) (abs-f v)) (f64+ (f64- sum z) v) (f64+ (f64- v z) sum))))
             (reduced a y w j (fx+ i 1) z (f64+ err e) (max-f scale (abs-f v))))))))
 
-  ;; A dual-infeasible reduced column prevents declaring an optimal relaxation.
-  (def- dual-ok? ((a f64-vec) (c f64-vec) (y f64-vec) (j i64)) -> bool
-    (or (fx= j (len c))
-      (let ((z (f64-vec-ref c j)))
-        (bind ((resid f64) (scale f64)) (reduced a y (len c) j 0 z 0.0 (abs-f z))
-          (and (finite-f? resid) (finite-f? scale)
-            (not (f64> resid (f64* 1e-9 (min-f scale (max-f 1.0 (abs-f z)))))) (dual-ok? a c y (fx+ j 1)))))))
+  ;; True when every entry in row off..off+w is nonnegative (since x >= 0, a nonnegative row caps every positive column).
+  (def- row-nonneg? ((a f64-vec) (off i64) (j i64) (w i64)) -> bool
+    (or (fx>= j w)
+      (and (not (f64< (f64-vec-ref a (fx+ off j)) 0.0)) (row-nonneg? a off (fx+ j 1) w))))
 
-  ;; A one-column upper bound can repair a dual deficit without weakening any other column.
-  (def- cap-row? ((a f64-vec) (off i64) (w i64) (col i64) (j i64)) -> bool
-    (or (fx= j w)
-      (and (or (fx= j col) (f64= (f64-vec-ref a (fx+ off j)) 0.0)) (cap-row? a off w col (fx+ j 1)))))
-
-  ;; Finds an existing cap row; all synthetic upper bounds already have this shape.
-  (def- cap-row ((a f64-vec) (b f64-vec) (w i64) (col i64) (r i64)) -> i64
+  ;; Scans all rows once in O(m*w) updating tightest nonnegative-row upper bounds in caps and row indices in crows in place.
+  (def- nonneg-caps-loop ((a f64-vec) (b f64-vec) (w i64) (r i64) (j i64) (m i64)
+                         (caps !f64-vec) (crows !i32-vec)) -> (values f64-vec i32-vec)
     (cond
-      ((fx= r (len b)) -1)
-      ((and (not (f64< (f64-vec-ref b r) 0.0)) (f64> (f64-vec-ref a (fx+ (fx* r w) col)) 0.0)
-         (cap-row? a (fx* r w) w col 0)) r)
-      (t (cap-row a b w col (fx+ r 1)))))
+      ((fx>= r m) (values caps crows))
+      ((fx>= j w) (nonneg-caps-loop a b w (fx+ r 1) 0 m caps crows))
+      ((and (fx= j 0) (or (f64< (f64-vec-ref b r) 0.0) (not (row-nonneg? a (fx* r w) 0 w))))
+       (nonneg-caps-loop a b w (fx+ r 1) 0 m caps crows))
+      (t (let ((aij (f64-vec-ref a (fx+ (fx* r w) j))))
+           (if (not (f64> aij 0.0))
+             (nonneg-caps-loop a b w r (fx+ j 1) m caps crows)
+             (let ((u (f64* (f64/ (f64-vec-ref b r) aij) 1.000000000001)))
+               (if (and (finite-f? u) (f64< u (f64-vec-ref caps j)))
+                 (nonneg-caps-loop a b w r (fx+ j 1) m (f64-vec-set caps j u) (i32-vec-set crows j r))
+                 (nonneg-caps-loop a b w r (fx+ j 1) m caps crows))))))))
 
-  ;; Reprices only capped columns when recomputed reduced costs disagree with the terminal basis.
-  (def- repair-prices ((a f64-vec) (b f64-vec) (c f64-vec) (base f64-vec) (out !f64-vec) (j i64)) -> !f64-vec
+  ;; Precomputes tightest nonnegative-row column upper bounds and row indices in a single O(m*w) pass.
+  (def- nonneg-caps ((a f64-vec) (b f64-vec) (w i64)) -> (values f64-vec i32-vec)
+    (nonneg-caps-loop a b w 0 0 (len b) (f64-vec-make w (f64/ 1.0 0.0)) (i32-vec-make w -1)))
+
+  ;; True when columns j and k are exact negations in c and every row of A (split free-variable pair x_j - x_k).
+  (def- col-negation? ((a f64-vec) (w i64) (m i64) (j i64) (k i64) (r i64)) -> bool
+    (or (fx>= r m)
+      (let ((off (fx* r w)))
+        (and (f64= (f64+ (f64-vec-ref a (fx+ off j)) (f64-vec-ref a (fx+ off k))) 0.0)
+          (col-negation? a w m j k (fx+ r 1))))))
+
+  ;; Populates mirror partner indices for split columns (j, j + w/2) in O(m*w) total.
+  (def- find-mirrors-loop ((a f64-vec) (c f64-vec) (w i64) (m i64) (half i64) (j i64) (out !i32-vec)) -> i32-vec
+    (if (fx>= j half) out
+      (let ((k (fx+ j half)))
+        (if (and (f64= (f64+ (f64-vec-ref c j) (f64-vec-ref c k)) 0.0) (col-negation? a w m j k 0))
+          (find-mirrors-loop a c w m half (fx+ j 1) (i32-vec-set (i32-vec-set out j k) k j))
+          (find-mirrors-loop a c w m half (fx+ j 1) out)))))
+
+  ;; Builds exact split-column mirror map (-1 if none) in O(m*w).
+  (def- find-mirrors ((a f64-vec) (c f64-vec) (w i64) (m i64)) -> i32-vec
+    (let (((out !i32-vec) (i32-vec-make w -1)))
+      (if (fx= (fxand w 1) 1) out (find-mirrors-loop a c w m (fxshr w 1) 0 out))))
+
+  ;; Summarizes negative entries in row off: returns (values bad-count single-bad-col rhs-eff mag).
+  (def- scan-hop-row ((a f64-vec) (caps f64-vec) (off i64) (j i64) (w i64)
+                      (bad i64) (bcol i64) (rhs f64) (mag f64)) -> (values i64 i64 f64 f64)
+    (if (fx>= j w) (values bad bcol rhs mag)
+      (let ((aij (f64-vec-ref a (fx+ off j))))
+        (if (not (f64< aij 0.0))
+          (scan-hop-row a caps off (fx+ j 1) w bad bcol rhs mag)
+          (let ((cj (f64-vec-ref caps j)))
+            (if (finite-f? cj)
+              (let ((term (f64* (f64- 0.0 aij) cj)))
+                (scan-hop-row a caps off (fx+ j 1) w bad bcol (f64+ rhs term) (f64+ mag term)))
+              (scan-hop-row a caps off (fx+ j 1) w (fx+ bad 1) (if (fx= bad 0) j -1) rhs mag)))))))
+
+  ;; Tightens caps2 for all positive entries in row off using certified upper bound eff.
+  (def- apply-hop-row ((a f64-vec) (off i64) (eff f64) (j i64) (w i64) (caps2 !f64-vec)) -> !f64-vec
+    (if (fx>= j w) caps2
+      (let ((aij (f64-vec-ref a (fx+ off j))))
+        (if (not (f64> aij 0.0))
+          (apply-hop-row a off eff (fx+ j 1) w caps2)
+          (let ((u (f64* (f64/ eff aij) 1.000000000001)))
+            (apply-hop-row a off eff (fx+ j 1) w
+              (if (and (finite-f? u) (f64< u (f64-vec-ref caps2 j))) (f64-vec-set caps2 j u) caps2)))))))
+
+  ;; Runs one O(m*w) bound-propagation pass (using Pass-1 caps and exact split mirrors) for uncapped columns.
+  (def- one-hop-loop ((a f64-vec) (b f64-vec) (caps f64-vec) (mirrors i32-vec) (w i64) (r i64) (m i64)
+                      (caps2 !f64-vec)) -> f64-vec
+    (if (fx>= r m) caps2
+      (let ((br (f64-vec-ref b r)) (off (fx* r w)))
+        (bind ((bad i64) (bcol i64) (rhs f64) (mag f64)) (scan-hop-row a caps off 0 w 0 -1 br (abs-f br))
+          (cond
+            ((not (and (finite-f? rhs) (finite-f? mag))) (one-hop-loop a b caps mirrors w (fx+ r 1) m caps2))
+            ((fx= bad 0)
+             (let ((eff (f64* (max-f 0.0 (f64+ rhs (f64* 1e-12 mag))) 1.000000000001)))
+               (one-hop-loop a b caps mirrors w (fx+ r 1) m (apply-hop-row a off eff 0 w caps2))))
+            ((and (fx= bad 1) (fx>= bcol 0))
+             (let ((mk (i32-vec-ref mirrors bcol)))
+               (if (and (fx>= mk 0) (f64> (f64-vec-ref a (fx+ off mk)) 0.0))
+                 (let* ((eff (f64* (max-f 0.0 (f64+ rhs (f64* 1e-12 mag))) 1.000000000001))
+                        (u (f64* (f64/ eff (f64-vec-ref a (fx+ off mk))) 1.000000000001))
+                        ((caps3 !f64-vec) (if (and (finite-f? u) (f64< u (f64-vec-ref caps2 mk)))
+                                            (f64-vec-set caps2 mk u) caps2)))
+                   (one-hop-loop a b caps mirrors w (fx+ r 1) m caps3))
+                 (one-hop-loop a b caps mirrors w (fx+ r 1) m caps2))))
+            (t (one-hop-loop a b caps mirrors w (fx+ r 1) m caps2)))))))
+
+  ;; Accumulates exact sound positive dual defect over columns j..w-1 using O(m*w) caps (lazy 1-hop + mirror); NaN if uncapped.
+  (def- dual-defect ((a f64-vec) (b f64-vec) (c f64-vec) (y f64-vec) (caps f64-vec) (caps2 (? f64-vec))
+                     (j i64) (rdef f64)) -> f64
+    (if (fx= j (len c)) rdef
+      (let* ((w (len c)) (z (f64-vec-ref c j)))
+        (bind ((resid f64) (scale f64)) (reduced a y w j 0 z 0.0 (abs-f z))
+          (cond
+            ((or (not (finite-f? resid)) (not (finite-f? scale))
+               (f64> resid (f64* 1e-9 (min-f scale (max-f 1.0 (abs-f z))))))
+             (f64/ 0.0 0.0))
+            ((not (f64> resid 0.0)) (dual-defect a b c y caps caps2 (fx+ j 1) rdef))
+            (t (let ((u1 (f64-vec-ref caps j)))
+                 (if (finite-f? u1)
+                   (let ((add (f64* (f64* resid u1) 1.000000000001)))
+                     (if (finite-f? add) (dual-defect a b c y caps caps2 (fx+ j 1) (f64+ rdef add)) (f64/ 0.0 0.0)))
+                   (let* ((c2 (if (null caps2)
+                                (one-hop-loop a b caps (find-mirrors a c w (len b)) w 0 (len b) (f64-vec-scale caps 1.0))
+                                caps2))
+                          (u2 (f64-vec-ref c2 j)))
+                     (if (finite-f? u2)
+                       (let ((add (f64* (f64* resid u2) 1.000000000001)))
+                         (if (finite-f? add) (dual-defect a b c y caps c2 (fx+ j 1) (f64+ rdef add)) (f64/ 0.0 0.0)))
+                       (f64/ 0.0 0.0)))))))))))
+
+  ;; Verifies dual feasibility on every column in O(m*w) (zero alloc when resid <= 0); fails closed (NaN) on uncapped resid > 0.
+  (def- dual-check ((a f64-vec) (b f64-vec) (c f64-vec) (y f64-vec) (j i64)) -> f64
+    (if (fx= j (len c)) 0.0
+      (let* ((w (len c)) (z (f64-vec-ref c j)))
+        (bind ((resid f64) (scale f64)) (reduced a y w j 0 z 0.0 (abs-f z))
+          (cond
+            ((or (not (finite-f? resid)) (not (finite-f? scale))
+               (f64> resid (f64* 1e-9 (min-f scale (max-f 1.0 (abs-f z))))))
+             (f64/ 0.0 0.0))
+            ((f64> resid 0.0)
+             (bind ((caps f64-vec) (_crows i32-vec)) (nonneg-caps a b w)
+               (dual-defect a b c y caps nil j 0.0)))
+            (t (dual-check a b c y (fx+ j 1))))))))
+
+  ;; Reprices columns using O(m*w) precomputed nonnegative cap rows when recomputed reduced costs disagree with the terminal basis.
+  (def- repair-prices-loop ((a f64-vec) (c f64-vec) (base f64-vec) (crows i32-vec) (out !f64-vec) (j i64)) -> !f64-vec
     (if (fx= j (len c)) out
       (let* ((w (len c)) (z (f64-vec-ref c j)))
         (bind ((resid f64) (scale f64)) (reduced a base w j 0 z 0.0 (abs-f z))
           (let ((r (if (and (finite-f? resid) (f64> resid (f64* 1e-9 (min-f scale (max-f 1.0 (abs-f z))))))
-                     (cap-row a b w j 0) -1)))
-            (if (fx< r 0) (repair-prices a b c base out (fx+ j 1))
+                     (i32-vec-ref crows j) -1)))
+            (if (fx< r 0) (repair-prices-loop a c base crows out (fx+ j 1))
               (let* ((d (f64/ (f64* resid 1.000000001) (f64-vec-ref a (fx+ (fx* r w) j))))
-                     (v (f64+ (f64-vec-ref base r) d)))
-                (repair-prices a b c base (f64-vec-set out r v) (fx+ j 1)))))))))
+                     (v (max-f (f64-vec-ref out r) (f64+ (f64-vec-ref base r) d))))
+                (repair-prices-loop a c base crows (f64-vec-set out r v) (fx+ j 1)))))))))
+
+  ;; Reprices only columns backed by nonnegative rows in O(m*w) without weakening any other column.
+  (def- repair-prices ((a f64-vec) (b f64-vec) (c f64-vec) (base f64-vec) (out !f64-vec)) -> !f64-vec
+    (bind ((_caps f64-vec) (crows i32-vec)) (nonneg-caps a b (len c))
+      (repair-prices-loop a c base crows out 0)))
 
   ;; Certifies infeasibility via exact original-model Farkas verification (with bounded repair when allow-repair is true).
   (def- farkas-infeasible? ((dv &f64-vec) (free &i32-vec) (m i64) (p i64) (farkas exact/FarkasCtx) (allow-repair bool)) -> bool
@@ -271,34 +399,43 @@
       (let ((v (f64-vec-ref x j)))
         (snap-tiny x thresh (f64-vec-set out j (if (not (f64> v thresh)) 0.0 v)) (fx+ j 1)))))
 
-  ;; Certifies candidate primal point x against both primal feasibility and primal-dual objective gap.
-  (def- certify-optimal ((a f64-vec) (b f64-vec) (c f64-vec) (x f64-vec) (y f64-vec)) -> Relaxation
-    (let* ((u (f64-vec-dot c x)) (v (f64-vec-dot b y)) (gap (f64- v u))
-           (scale (max-f 1.0 (max-f (abs-f u) (abs-f v)))))
+  ;; Accumulates sum_i |u_i * v_i| for cancellation-safe weak-duality tolerance scaling.
+  (def- dot-abs ((u f64-vec) (v f64-vec) (i i64) (n i64) (acc f64)) -> f64
+    (if (fx>= i n) acc (dot-abs u v (fx+ i 1) n (f64+ acc (abs-f (f64* (f64-vec-ref u i) (f64-vec-ref v i)))))))
+
+  ;; Certifies candidate primal point x against primal feasibility and weak duality (v = b'y + rdef >= u - tol).
+  (def- certify-optimal ((a f64-vec) (b f64-vec) (c f64-vec) (x f64-vec) (y f64-vec) (rdef f64)) -> Relaxation
+    (let* ((u (f64-vec-dot c x)) (v0 (f64-vec-dot b y))
+           (v (f64+ v0 rdef)) (gap (f64- v u))
+           (scale (max-f 1.0 (max-f (abs-f u) (abs-f v0))))
+           (mag (max-f (dot-abs c x 0 (len c) 0.0) (dot-abs b y 0 (len b) 0.0)))
+           (tol (max-f (f64* 1e-9 scale) (f64* 1e-13 mag))))
       (cond
         ((not (primal-ok? a b x 0)) (LpNumerical "milp: LP transformed primal certificate failed"))
-        ((and (finite-f? u) (finite-f? v) (not (f64> (abs-f gap) (f64* 1e-9 scale))))
+        ((and (finite-f? u) (finite-f? v0) (finite-f? v) (finite-f? tol) (not (f64< gap (f64- 0.0 tol))))
          (LpOptimal x (max-f 0.0 gap)))
         (t (LpNumerical "milp: LP primal-dual gap")))))
 
   ;; Preserves the conservative dual correction; retries snapping tiny pivot-roundoff zeros if primal-ok? rejects them.
-  (def- optimal ((dv &f64-vec) (basic &i32-vec) (m i64) (p i64) (a f64-vec) (b f64-vec) (c f64-vec) (y f64-vec)) -> Relaxation
-    (let* ((x (primal dv basic m p)) (res (certify-optimal a b c x y)))
+  (def- optimal ((dv &f64-vec) (basic &i32-vec) (m i64) (p i64) (a f64-vec) (b f64-vec) (c f64-vec)
+                  (y f64-vec) (rdef f64)) -> Relaxation
+    (let* ((x (primal dv basic m p)) (res (certify-optimal a b c x y rdef)))
       (match res
         ((LpOptimal _ _) res)
         (_ (let* ((mx (vec-max-abs x 0 0.0))
                   (x1 (if (f64> mx 0.0) (snap-tiny x (f64* 1e-13 mx) (f64-vec-make (len x) 0.0) 0) x))
-                  (r1 (if (f64> mx 0.0) (certify-optimal a b c x1 y) res)))
+                  (r1 (if (f64> mx 0.0) (certify-optimal a b c x1 y rdef) res)))
              (match r1
                ((LpOptimal _ _) r1)
                (_ (if (f64> mx 0.0)
-                    (certify-optimal a b c (snap-tiny x (f64* 1e-12 mx) (f64-vec-make (len x) 0.0) 0) y)
+                    (certify-optimal a b c (snap-tiny x (f64* 1e-12 mx) (f64-vec-make (len x) 0.0) 0) y rdef)
                     res))))))))
 
   ;; Verify the repaired dual independently, including its objective gap, before returning a bound.
   (def- repaired ((dv &f64-vec) (basic &i32-vec) (m i64) (p i64) (a f64-vec) (b f64-vec) (c f64-vec) (y f64-vec)) -> Relaxation
-    (let ((v (repair-prices a b c y (f64-vec-scale y 1.0) 0)))
-      (if (and (vec-finite? v) (dual-ok? a c v 0)) (optimal dv basic m p a b c v)
+    (let* ((v (repair-prices a b c y (f64-vec-scale y 1.0)))
+           (rdef (if (vec-finite? v) (dual-check a b c v 0) (f64/ 0.0 0.0))))
+      (if (finite-f? rdef) (optimal dv basic m p a b c v rdef)
         (LpNumerical "milp: LP reduced-cost certificate failed"))))
 
   ;; Extracts the nonnegative recession direction induced by entering column s.
@@ -386,7 +523,8 @@
                      (farkas-infeasible? dv free m p farkas (fx> can-repair 0)))
                  (LpInfeasible)
                  (LpNumerical "milp: LP pivot budget exhausted")))
-      (let ((stable (leave dv basic m p s 1e-12)))
+      (let* ((stable0 (leave dv basic m p s 1e-12))
+             (stable (if (and (fx>= stable0 0) (leave-safe? dv m p stable0 s)) stable0 -1)))
         (if (fx>= stable 0) (ActPivot stable s phase1 (fx- left 1) can-repair -1)
           (let ((exact-d (if (and (not phase1) (basic-ok? dv m p)) (exact-ray-dir dv basic free m p a c s) nil)))
             (if (not (null exact-d)) (ActDone (LpRay (primal dv basic m p) exact-d))
@@ -418,11 +556,17 @@
                   (if try-rep (fx- can-repair 1) can-repair))))
              (t (end-phase1-step dv basic free m p a b left)))))
         ((not (basic-ok? dv m p)) (ActDone (LpNumerical "milp: LP primal basis drift")))
-        (t (let ((y (prices dv free p m (f64-vec-make m 0.0) 0)))
-             (if (dual-ok? a c y 0) (ActDone (optimal dv basic m p a b c y))
+        (t (let* ((y (prices dv free p m (f64-vec-make m 0.0) 0))
+                  (rdef (dual-check a b c y 0))
+                  (v0 (if (finite-f? rdef) (f64-vec-dot b y) 0.0))
+                  (rdef-ok (and (finite-f? rdef) (finite-f? v0)
+                             (not (f64> rdef (f64* 1e-9 (max-f 1.0 (abs-f v0))))))))
+             (if rdef-ok (ActDone (optimal dv basic m p a b c y rdef))
                (let ((small (enter dv free p m 0.0)))
-                 (if (fx< small 0) (ActDone (repaired dv basic m p a b c y))
-                   (pivot-step dv basic free m p a c nil left small farkas 0)))))))))
+                 (cond
+                   ((fx>= small 0) (pivot-step dv basic free m p a c nil left small farkas 0))
+                   ((finite-f? rdef) (ActDone (optimal dv basic m p a b c y rdef)))
+                   (t (ActDone (repaired dv basic m p a b c y)))))))))))
 
   ;; Strictly self-tail-recursive in-place sparse simplex driver (O(1) stack on Wasm32 --wasm-no-tail-call).
   (def- iterate-in ((dv !f64-vec) (basic !i32-vec) (free !i32-vec) (nzcols !i32-vec) (nzvals !f64-vec)
