@@ -1397,7 +1397,6 @@
   (def- proc-max-back-edges ((p sc/Program) (interleaved bool)) -> i64
     (let* ((k (sc/program-kernel p)) (sts (ir/kernel-steps k))
            (ci (ir/kernel-chans-in k)) (co (ir/kernel-chans-out k))
-           (io-l (if interleaved (fx+ (if (fx> ci 0) 2 0) (if (fx> co 0) 2 0)) (fx+ (fx* 2 ci) (fx* 2 co))))
            (blk-in-l (fx* 2 (count-blk-in-wires sts (sc/program-step-wires p) 0)))
            (nb (len (sc/program-banks p))) (np (len (sc/program-params p)))
            (ir-l (count-prog-step-loops sts (fx> nb 0) 0))
@@ -1406,6 +1405,11 @@
                         3 0))
            (cas-extra (if (fx= sfi-extra 0) (cas-extra-back-edges p) 0))
            (ro-extra (if (and (fx= sfi-extra 0) (fx= cas-extra 0)) (vec/bulk-readout-extra-be p) 0))
+           (direct-blk-io (and (not interleaved) (fx= sfi-extra 0) (fx= cas-extra 0) (not (null (vec/try-bulk-readout p)))))
+           (io-l (cond
+                   (direct-blk-io 0)
+                   (interleaved (fx+ (if (fx> ci 0) 2 0) (if (fx> co 0) 2 0)))
+                   (t (fx+ (fx* 2 ci) (fx* 2 co)))))
            (base-l (fx+ (fx+ 8 (fx+ sfi-extra (fx+ cas-extra ro-extra)))
                         (fx+ (if (fx> np 0) 1 0) (fx* nb 24)))))
       (fx+ blk-in-l (fx+ io-l (fx+ base-l ir-l)))))
