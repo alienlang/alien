@@ -379,9 +379,9 @@
                                                 (fx= (u8-vec-len y63) 3072)
                                                 (fx= (u8-vec-len u63) 768)
                                                 (fx= (u8-vec-len v63) 768)
-                                                (fx= (u8-vec-sum y63 0 3072 0) 369854)
-                                                (fx= (u8-vec-sum u63 0 768 0) 105588)
-                                                (fx= (u8-vec-sum v63 0 768 0) 95506)
+                                                (fx= (u8-vec-sum y63 0 3072 0) 370240)
+                                                (fx= (u8-vec-sum u63 0 768 0) 105491)
+                                                (fx= (u8-vec-sum v63 0 768 0) 95513)
                                                 (not (u8-vec-eq ey63 y63 0 3072)))))))))
                    (fx+ f0 (fx+ f63-pre f63-dec)))))))))))))
 
@@ -659,6 +659,170 @@
                                          (check-prefilter-zero-drift (make-gray-ramp 65 49) 75))))))))
     (fx+ (fx+ f-tex f-sol) f-odd)))
 
+;; ---------------------------------------------------------------------------
+;; 8. Wave M2K: I4x4 (B_PRED) modes, 1px stripes, adaptive LPF, and u8-vec ch=1/3/4 + wide-strip
+;; ---------------------------------------------------------------------------
+
+;; Builds a mixed diagonal/edge/right-edge RGB8 image that triggers I4x4 (B_PRED) across multiple directional modes.
+(def- make-i4-stress-loop! ((w i64) (h i64) (x i64) (y i64) (buf !u8-vec)) -> u8-vec
+  (cond
+    ((fx>= y h) buf)
+    ((fx>= x w) (make-i4-stress-loop! w h 0 (fx+ y 1) buf))
+    (t
+     (let* ((off (fx* (fx+ (fx* y w) x) 3))
+            (v
+              (cond
+                ((fx< x (fxshr w 1)) (if (fx< (fxand (fx+ x y) 3) 2) 240 16))
+                ((fx< (fxand (fx- x y) 3) 2) 240)
+                (t 16)))
+            ((b1 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set buf off v) (fx+ off 1) v) (fx+ off 2) v)))
+       (make-i4-stress-loop! w h (fx+ x 1) y b1)))))
+
+;; Builds a 1px horizontal black/white stripe RGB8 image (0 vs 255) of size w x h.
+(def- make-1px-stripes-loop! ((w i64) (h i64) (x i64) (y i64) (buf !u8-vec)) -> u8-vec
+  (cond
+    ((fx>= y h) buf)
+    ((fx>= x w) (make-1px-stripes-loop! w h 0 (fx+ y 1) buf))
+    (t (let* ((off (fx* (fx+ (fx* y w) x) 3))
+              (c (if (fx= (fxand y 1) 0) 255 0))
+              ((b1 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set buf off c) (fx+ off 1) c) (fx+ off 2) c)))
+         (make-1px-stripes-loop! w h (fx+ x 1) y b1)))))
+
+;; Accumulates bitmask of emitted I4x4 subblock modes (bits 0..9) and counts I4x4 MBs for one Partition 0 row.
+(def- scan-i4-submodes ((p0st &i64-vec) (off i64) (bi i64) (mask i64)) -> i64
+  (if (fx>= bi 16)
+    mask
+    (let ((m (i64-vec-ref p0st (fx+ off (fx+ 4 bi)))))
+      (scan-i4-submodes p0st off (fx+ bi 1) (fxor mask (fxshl 1 m))))))
+
+;; Scans one Partition 0 intra row, returning (i4-count | (mode-mask << 20)).
+(def- scan-i4-row ((p0st &i64-vec) (rb i64) (x i64) (mw i64) (acc i64)) -> i64
+  (if (fx>= x mw)
+    acc
+    (let* ((off (fx+ rb (fx* x 20)))
+           (is-i4 (i64-vec-ref p0st (fx+ off 2))))
+      (if (fx= is-i4 0)
+        (scan-i4-row p0st rb (fx+ x 1) mw acc)
+        (let ((cnt (fx+ (fxand acc 1048575) 1))
+              (msk (scan-i4-submodes p0st off 0 (fxshr acc 20))))
+          (scan-i4-row p0st rb (fx+ x 1) mw (fxor cnt (fxshl msk 20))))))))
+
+;; Scans all Partition 0 intra rows of a VP8 bitstream, returning (i4-count | (mode-mask << 20)).
+(def- scan-i4-frame ((bs str) (p0st !i64-vec) (hdr vd/Vp8Hdr) (t0 vd/Vp8Tables)
+                     (rb i64) (y i64) (acc i64)) -> i64
+  (if (fx>= y (vd/vp8hdr-mb-h hdr))
+    acc
+    (let* (((p1 !i64-vec) (vd/vp8-parse-intra-row-step! bs p0st hdr t0 rb))
+           (acc1 (scan-i4-row p1 rb 0 (vd/vp8hdr-mb-w hdr) acc)))
+      (scan-i4-frame bs p1 hdr t0 rb (fx+ y 1) acc1))))
+
+;; Computes total RGB squared error between original RGB8 u8-vec ref and decoded RGBA8 u8-vec dec over n pixels.
+(def- rgb-vs-rgba-sse ((ref u8-vec) (dec u8-vec) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let* ((o3 (fx* i 3)) (o4 (fxshl i 2))
+           (dr (fx- (u8-vec-ref ref o3) (u8-vec-ref dec o4)))
+           (dg (fx- (u8-vec-ref ref (fx+ o3 1)) (u8-vec-ref dec (fx+ o4 1))))
+           (db (fx- (u8-vec-ref ref (fx+ o3 2)) (u8-vec-ref dec (fx+ o4 2)))))
+      (rgb-vs-rgba-sse ref dec (fx+ i 1) n (fx+ acc (fx+ (fx* dr dr) (fx+ (fx* dg dg) (fx* db db))))))))
+
+;; Expands an RGB8 u8-vec into RGBA8 with varying non-255 alpha bytes to test alpha-drop parity in webp-encode-vp8-u8.
+(def- rgb-to-rgba-var! ((rgb u8-vec) (i i64) (n i64) (out !u8-vec)) -> u8-vec
+  (if (fx>= i n)
+    out
+    (let* ((o3 (fx* i 3)) (o4 (fxshl i 2))
+           ((o1 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set out o4 (u8-vec-ref rgb o3))
+                                                 (fx+ o4 1) (u8-vec-ref rgb (fx+ o3 1)))
+                                     (fx+ o4 2) (u8-vec-ref rgb (fx+ o3 2)))))
+      (rgb-to-rgba-var! rgb (fx+ i 1) n (u8-vec-set o1 (fx+ o4 3) (fxand (fx* i 37) 255))))))
+
+;; Extracts parsed VP8 header loop-filter level for a WebP bitstream, or -1 on error.
+(def- webp-hdr-lf-level ((bs str)) -> i64
+  (let ((vsz (read-u32le bs 16)))
+    (match (vd/vp8-parse-frame-hdr bs 20 (fx+ 20 vsz))
+      ((res/Err _) -1)
+      ((res/Ok pr) (vd/vp8hdr-lf-level (car (car pr)))))))
+
+;; Verifies I4x4 emission + mode diversity + 0-diff pre-filter drift and 1px stripes quality/size.
+(def- test-i4x4-and-stripes () -> i64
+  (let* ((sbuf (make-i4-stress-loop! 80 64 0 0 (u8-vec-make (fx* (fx* 80 64) 3) 0)))
+         (sim (match (img/image-make 80 64 3 8 sbuf) ((res/Ok im) im) ((res/Err e) (error e))))
+         (f-drift (check-prefilter-zero-drift sim 75))
+         (f-i4
+           (match (enc/webp-encode-vp8 sim 75)
+             ((res/Err _) 1)
+             ((res/Ok bs)
+              (let ((vsz (read-u32le bs 16)))
+                (match (vd/vp8-parse-frame-hdr bs 20 (fx+ 20 vsz))
+                  ((res/Err _) 1)
+                  ((res/Ok pr)
+                   (let* ((hdr (car (car pr))) (t0 (cdr (car pr))) (st0 (cdr pr))
+                          (mw (vd/vp8hdr-mb-w hdr)) (rb (fx+ 11 (fxshl mw 2)))
+                          ((p0st !i64-vec) (vd/vp8-copy-i64! st0 0 (i64-vec-make (fx+ rb (fx* mw 20)) 0) 0 0 7))
+                          (res (scan-i4-frame bs p0st hdr t0 rb 0 0))
+                          (cnt (fxand res 1048575))
+                          (msk (fxshr res 20)))
+                     ;; Assert I4x4 MBs were chosen and exercised both B_RD (mode 4) and B_LD (mode 6, using top-right pixels).
+                     (chk (and (fx>= cnt 8) (fx= (fxand msk 80) 80))))))))))
+         ;; 1px horizontal black/white stripes (256x128) at Q=75: high PSNR (>= 45 dB -> avg MSE <= 2) & tiny size.
+         (st-buf (make-1px-stripes-loop! 256 128 0 0 (u8-vec-make (fx* (fx* 256 128) 3) 0)))
+         (f-str
+           (match (enc/webp-encode-vp8-u8 st-buf 256 128 3 75)
+             ((res/Err _) 1)
+             ((res/Ok bs)
+              (match (webp/webp-decode bs)
+                ((res/Err _) 1)
+                ((res/Ok dec)
+                 (let ((sse (rgb-vs-rgba-sse st-buf (img/image-bytes dec) 0 (fx* 256 128) 0)))
+                   (chk (and (fx<= (len bs) 1200) (fx<= sse (fx* (fx* 256 128) 6)))))))))))
+    (fx+ f-drift (fx+ f-i4 f-str))))
+
+;; Verifies adaptive/explicit loop-filter header levels, u8-vec ch=1/3/4 entrypoints, wide-strip cdst>65535, and negative guards.
+(def- test-lpf-and-u8-entrypoints () -> i64
+  (let* ((im (make-synth-rgb 65 49))
+         (gim (make-gray-ramp 65 49))
+         ;; Adaptive loop-filter header levels: q=100/95 -> 0, q=75 -> 14, q=50 -> 28; explicit 0 -> 0, 37 -> 37.
+         (f-lf
+           (fx+ (match (enc/webp-encode-vp8 im 100) ((res/Ok bs) (chk (fx= (webp-hdr-lf-level bs) 0))) ((res/Err _) 1))
+                (fx+ (match (enc/webp-encode-vp8 im 95) ((res/Ok bs) (chk (fx= (webp-hdr-lf-level bs) 0))) ((res/Err _) 1))
+                     (fx+ (match (enc/webp-encode-vp8 im 75) ((res/Ok bs) (chk (fx= (webp-hdr-lf-level bs) 14))) ((res/Err _) 1))
+                          (fx+ (match (enc/webp-encode-vp8 im 50) ((res/Ok bs) (chk (fx= (webp-hdr-lf-level bs) 28))) ((res/Err _) 1))
+                               (fx+ (match (enc/webp-encode-vp8-opts im (enc/vp8encopts-with-filter-strength (enc/vp8-enc-default-opts) 0))
+                                      ((res/Ok bs) (chk (fx= (webp-hdr-lf-level bs) 0))) ((res/Err _) 1))
+                                    (match (enc/webp-encode-vp8-opts im (enc/vp8encopts-with-filter-strength (enc/vp8-enc-default-opts) 37))
+                                      ((res/Ok bs) (chk (fx= (webp-hdr-lf-level bs) 37))) ((res/Err _) 1))))))))
+         ;; u8-vec ch=1, ch=3, ch=4 bit-exact parity with Image entrypoints (odd width 65x49).
+         (rgb (img/image-bytes im))
+         (rgba (rgb-to-rgba-var! rgb 0 (fx* 65 49) (u8-vec-make (fx* (fx* 65 49) 4) 0)))
+         (f-u8-eq
+           (match (enc/webp-encode-vp8 im 75)
+             ((res/Err _) 1)
+             ((res/Ok b-im)
+              (fx+ (match (enc/webp-encode-vp8-u8 rgb 65 49 3 75) ((res/Ok b3) (chk (equal b-im b3))) ((res/Err _) 1))
+                   (fx+ (match (enc/webp-encode-vp8-u8 rgba 65 49 4 75) ((res/Ok b4) (chk (equal b-im b4))) ((res/Err _) 1))
+                        (match (enc/webp-encode-vp8 gim 75)
+                          ((res/Err _) 1)
+                          ((res/Ok bg)
+                           (match (enc/webp-encode-vp8-u8 (img/image-bytes gim) 65 49 1 75)
+                             ((res/Ok bg2) (chk (equal bg bg2))) ((res/Err _) 1)))))))))
+         ;; Wide strip 4096x16 (mb_w=256 -> ry-off=108032 > 65535) exercises 24-bit cdst offsets used by 24-48 MP.
+         (wbuf (make-i4-stress-loop! 4096 16 0 0 (u8-vec-make (fx* (fx* 4096 16) 3) 0)))
+         (f-wide
+           (match (enc/webp-encode-vp8-u8 wbuf 4096 16 3 75)
+             ((res/Err _) 1)
+             ((res/Ok wbs)
+              (match (webp/webp-decode wbs)
+                ((res/Err _) 1)
+                ((res/Ok wdec) (chk (and (fx= (img/image-width wdec) 4096) (fx= (img/image-height wdec) 16))))))))
+         ;; Negative guards on webp-encode-vp8-u8-opts.
+         (f-neg
+           (fx+ (match (enc/webp-encode-vp8-u8 rgb 65 49 2 75) ((res/Err _) 0) ((res/Ok _) 1))
+                (fx+ (match (enc/webp-encode-vp8-u8 rgb 65 49 5 75) ((res/Err _) 0) ((res/Ok _) 1))
+                     (fx+ (match (enc/webp-encode-vp8-u8 rgb 65 49 4 75) ((res/Err _) 0) ((res/Ok _) 1))
+                          (fx+ (match (enc/webp-encode-vp8-u8 rgb 0 49 3 75) ((res/Err _) 0) ((res/Ok _) 1))
+                               (match (enc/webp-encode-vp8-u8 rgb 16384 1 3 75) ((res/Err _) 0) ((res/Ok _) 1))))))))
+    (fx+ (fx+ f-lf f-u8-eq) (fx+ f-wide f-neg))))
+
 ;; Entry point: returns "MEDIA_WEBP_VP8_ENC_OK" on 0 failures, else errors with failure count.
 (def main () -> str
   (let* ((f1 (test-geom))
@@ -667,8 +831,9 @@
          (f4 (test-prefilter-drift-oracle))
          (f5 (fx+ (test-formats-and-cat) (test-adaptive-skip-and-odd-widths)))
          (f6 (fx+ (test-caps-and-negatives) (test-vp8-enc-entry-guards)))
-         (tot (fx+ (fx+ f1 f2) (fx+ (fx+ f3 f4) (fx+ f5 f6)))))
+         (f7 (fx+ (test-i4x4-and-stripes) (test-lpf-and-u8-entrypoints)))
+         (tot (fx+ (fx+ f1 f2) (fx+ (fx+ f3 f4) (fx+ f5 (fx+ f6 f7))))))
     (if (fx= tot 0)
       "MEDIA_WEBP_VP8_ENC_OK"
       (error (cat "MEDIA_WEBP_VP8_ENC_FAIL f1=" (str f1) " f2=" (str f2) " f3=" (str f3)
-                  " f4=" (str f4) " f5=" (str f5) " f6=" (str f6))))))
+                  " f4=" (str f4) " f5=" (str f5) " f6=" (str f6) " f7=" (str f7))))))
