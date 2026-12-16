@@ -859,11 +859,12 @@
     (let ((jc (if (and (not (null run)) (fx= (ws/sg (cdr (car run)) "flt" 0) 2)) 3 0)))
       (ws/sp (ws/sp (ws/sp (ws/sp (ws/sp st "gap" 0) "rgap" 0) "ai" 0) "hrun" 1) "jc" jc)))
 
-  ;; Digits of s[i, n) as a non-negative integer, or -1 when empty or not all digits.
+  ;; Digits of s[i, n) as a non-negative integer saturated at 100000, or -1 when empty or non-digit.
   (def- digits-go ((s str) (i i64) (n i64) (acc i64)) -> i64
     (cond ((fx>= i n) (if (fx= n 0) -1 acc))
-          ((and (fx>= (byte s i) 48) (fx<= (byte s i) 57) (fx< acc 100000))
-           (digits-go s (fx+ i 1) n (fx+ (fx* acc 10) (fx- (byte s i) 48))))
+          ((and (fx>= (byte s i) 48) (fx<= (byte s i) 57))
+           (let ((nxt (if (fx>= acc 100000) 100000 (fx+ (fx* acc 10) (fx- (byte s i) 48)))))
+             (digits-go s (fx+ i 1) n nxt)))
           (t -1)))
 
   ;; Signed integer token (`3`, `-1`), or 0 when tok is not a plain integer (grid line 0 is invalid in CSS).
@@ -985,9 +986,15 @@
   (def- slash-l ((s str)) -> str (let ((i (string-find s "/" 0))) (ws/trim (if (fx< i 0) s (sub s 0 i)))))
   (def- slash-r ((s str)) -> str (let ((i (string-find s "/" 0))) (if (fx< i 0) "" (ws/trim (sub s (fx+ i 1) (len s))))))
 
-  ;; `span N` count of a grid line token, or 0 when tok is not a span.
+  ;; `span [N]` count of a grid line token (case-insensitive, whitespace-delimited, bare `span` = 1), or 0 if invalid.
   (def- span-n ((tok str)) -> i64
-    (if (and (fx>= (len tok) 5) (equal (sub tok 0 4) "span")) (ws/clampi (line-int (ws/trim (sub tok 4 (len tok)))) 0 64) 0))
+    (let* ((lo (bytes-ascii-downcase tok)) (n (len lo)))
+      (cond
+        ((equal lo "span") 1)
+        ((and (fx> n 4) (equal (sub lo 0 4) "span") (css/css-ws? (byte lo 4)))
+         (let ((v (line-int (ws/trim (sub lo 4 n)))))
+           (if (fx> v 0) (ws/clampi v 1 64) 0)))
+        (t 0))))
 
   ;; Convert a non-zero CSS Grid line number (1..cols+1 or -(cols+1)..-1) to a 0-based grid line in [0, cols].
   (def- grid-line-idx ((li i64) (cols i64)) -> i64
