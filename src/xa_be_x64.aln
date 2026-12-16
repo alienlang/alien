@@ -1711,7 +1711,7 @@
                           (cm1 (xa-be-x64-emit-raw-str-data lbl payload (nth 2 st1))))
                      (xa-be-x64-emit (list 15 reg lbl) (list (nth 0 st1) (nth 1 st1) cm1))))
                   ((or (pairp payload) (vecp payload))
-                   (let* ((lp (xa-be-x64-new-data-lbl "xbx_dr_" st))
+                   (let* ((lp (xa-be-x64-new-data-lbl (if (xa-air-raw-data-ro-p a1) "xbx_dr_" "xbx_dm_") st))
                           (lbl (car lp))
                           (st1 (cdr lp))
                           (bs (xa-be-x64-vec-to-list payload))

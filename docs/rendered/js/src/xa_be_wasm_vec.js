@@ -750,14 +750,17 @@ function xaBeWasmImmLblP(nm) {
       ? al_or(
         stringEqAt(nm, 0n, "xstr_"),
         () => al_or(
-          stringEqAt(nm, 0n, "xsymn_"),
+          stringEqAt(nm, 0n, "xsymp_"),
           () => al_or(
-            stringEqAt(nm, 0n, "xbign_"),
+            stringEqAt(nm, 0n, "xsymn_"),
             () => al_or(
-              stringEqAt(nm, 0n, "xen_"),
+              stringEqAt(nm, 0n, "xbign_"),
               () => al_or(
-                stringEqAt(nm, 0n, "xbw_df64_"),
-                () => al_or(stringEqAt(nm, 0n, "xbw_qsf64_"), () => stringEqAt(nm, 0n, "xbw_dtv_"))
+                stringEqAt(nm, 0n, "xen_"),
+                () => al_or(
+                  stringEqAt(nm, 0n, "xbw_df64_"),
+                  () => al_or(stringEqAt(nm, 0n, "xbw_qsf64_"), () => stringEqAt(nm, 0n, "xbw_dtv_"))
+                )
               )
             )
           )

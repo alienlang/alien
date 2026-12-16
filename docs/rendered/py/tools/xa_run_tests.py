@@ -2776,6 +2776,13 @@ def xrt_wave1_core_jobs(repo, need_cd, wd, self_exe, script_path, env_s, env_m5b
             xrt_aln_script(repo, "tests/compiler/p2b_native_diet_test.aln", None),
             env_s
         ]),
+        xrt_mk_job(sym("temp-cmd"), "rodata-const-section", "", [
+            repo,
+            need_cd,
+            "rodata",
+            xrt_aln_script(repo, "tests/compiler/rodata_const_section_test.aln", None),
+            env_s
+        ]),
         xrt_mk_job(sym("temp-cmd"), "p3-a64-static-quote", "", [
             repo,
             need_cd,

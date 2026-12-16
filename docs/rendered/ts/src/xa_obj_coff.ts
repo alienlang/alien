@@ -409,10 +409,12 @@ export function xaObjCoffBuildUnwindLoop(entries: unknown, xrev: unknown, xoff: 
   }
 }
 
-/** Map logical section symbol (text/data/bss) to COFF section number (1=.text, 3=.data, 4=.bss). */
+/** Map logical section symbol (text/rodata/data/bss) to COFF section number (1=.text, 2=.rdata, 3=.data, 4=.bss). */
 export function xaObjCoffSecNum(sec: unknown): unknown {
   if ((al_eq(sec, sym("text")) || al_equal(sec, "text"))) {
     return 1n;
+  } else if ((al_eq(sec, sym("rodata")) || al_equal(sec, "rodata"))) {
+    return 2n;
   } else if ((al_eq(sec, sym("data")) || al_equal(sec, "data"))) {
     return 3n;
   } else if ((al_eq(sec, sym("bss")) || al_equal(sec, "bss"))) {
@@ -422,10 +424,12 @@ export function xaObjCoffSecNum(sec: unknown): unknown {
   }
 }
 
-/** Map logical section symbol (text/data/bss) to its COFF section symbol table index (0, 4, 6). */
+/** Map logical section symbol (text/rodata/data/bss) to its COFF section symbol table index (0, 2, 4, 6). */
 export function xaObjCoffSecSymIdx(sec: unknown): unknown {
   if ((al_eq(sec, sym("text")) || al_equal(sec, "text"))) {
     return 0n;
+  } else if ((al_eq(sec, sym("rodata")) || al_equal(sec, "rodata"))) {
+    return 2n;
   } else if ((al_eq(sec, sym("data")) || al_equal(sec, "data"))) {
     return 4n;
   } else if ((al_eq(sec, sym("bss")) || al_equal(sec, "bss"))) {
@@ -435,11 +439,13 @@ export function xaObjCoffSecSymIdx(sec: unknown): unknown {
   }
 }
 
-/** Return the byte length of logical section `sec` (text/data/bss), failing closed on unknown section kinds. */
+/** Return the byte length of logical section `sec` (text/rodata/data/bss), failing closed on unknown section kinds. */
 // local
-function xaObjCoffSecSz(sec: unknown, textSz: unknown, dataSz: unknown, bssSz: unknown): unknown {
+function xaObjCoffSecSz(sec: unknown, textSz: unknown, roSz: unknown, dataSz: unknown, bssSz: unknown): unknown {
   if ((al_eq(sec, sym("text")) || al_equal(sec, "text"))) {
     return textSz;
+  } else if ((al_eq(sec, sym("rodata")) || al_equal(sec, "rodata"))) {
+    return roSz;
   } else if ((al_eq(sec, sym("data")) || al_equal(sec, "data"))) {
     return dataSz;
   } else if ((al_eq(sec, sym("bss")) || al_equal(sec, "bss"))) {
@@ -451,17 +457,19 @@ function xaObjCoffSecSz(sec: unknown, textSz: unknown, dataSz: unknown, bssSz: u
 
 /** Validate defined symbol names, section kinds, offset/size bounds, and (when `dup-p`) duplicate global names. */
 // local
-function xaObjCoffCheckSyms(syms: unknown, textSz: unknown, dataSz: unknown, bssSz: unknown, dupP: unknown, seen: unknown): unknown {
+function xaObjCoffCheckSyms(syms: unknown, textSz: unknown, roSz: unknown, dataSz: unknown, bssSz: unknown, dupP: unknown, seen: unknown): unknown {
   if ((syms === null)) {
     return seen;
   } else {
     const s = head(syms);
     const nm = xaObjSymName(s);
-    const lim = xaObjCoffSecSz(xaObjSymSec(s), textSz, dataSz, bssSz);
+    const lim = xaObjCoffSecSz(xaObjSymSec(s), textSz, roSz, dataSz, bssSz);
     const off = xaObjSymOff(s);
     const sz = xaObjSymSize(s);
     if ((xaObjSymNameValidP(nm) === null)) {
       throw new Error("xa-obj-coff-emit: symbol name must be non-empty and contain no NUL bytes");
+    } else if ((al_truthy(xaObjRodataSecP(xaObjSymSec(s))) && (roSz <= 0n))) {
+      throw new Error(("xa-obj-coff-emit: rodata symbol without .rdata payload: " + nm));
     } else if ((al_truthy(dupP) && seen.has(nm))) {
       throw new Error(("xa-obj-coff-emit: duplicate global symbol: " + nm));
     } else if (((!numberp(off)) ||
@@ -474,7 +482,7 @@ function xaObjCoffCheckSyms(syms: unknown, textSz: unknown, dataSz: unknown, bss
       ((off + sz) > lim))) {
       throw new Error(("xa-obj-coff-emit: symbol out of section bounds: " + nm));
     } else {
-      return xaObjCoffCheckSyms(tail(syms), textSz, dataSz, bssSz, dupP, (al_truthy(dupP) ? mapPut(seen, nm, true) : seen));
+      return xaObjCoffCheckSyms(tail(syms), textSz, roSz, dataSz, bssSz, dupP, (al_truthy(dupP) ? mapPut(seen, nm, true) : seen));
     }
   }
 }
@@ -670,14 +678,15 @@ export function xaObjCoffRelocTblSz(nrels: unknown): unknown {
 }
 
 /**
- * Emit a complete PE/COFF AMD64 .obj byte list from an already-pruned x86-64 ObjBundle and optional DWARF 4 section
- * list `dsecs`. Keeps `.text`, `.rdata`, `.data`, `.bss`, `.xdata`, and `.pdata` section bytes identical whether
- * `dsecs` is nil or not.
+ * Emit a complete PE/COFF AMD64 .obj byte list from an already-pruned/split x86-64 ObjBundle, read-only `.rdata`
+ * payload `ro-str`, and optional DWARF 4 section list `dsecs`. Keeps `.text`, `.rdata`, `.data`, `.bss`, `.xdata`,
+ * and `.pdata` section bytes identical whether `dsecs` is nil or not.
  */
 // local
-function xaObjCoffEmitWithDsecs(bundle: unknown, dsecs: unknown): unknown {
+function xaObjCoffEmitWithDsecs(bundle: unknown, roStr: unknown, dsecs: unknown): unknown {
   const textPayload = xaObjBText(bundle);
   const textSz = xaObjCoffPayloadLen(textPayload);
+  const roSz = al_len(roStr);
   const dataPayload = xaObjBData(bundle);
   const dataSz = xaObjCoffPayloadLen(dataPayload);
   const bssSz = xaObjBBss(bundle);
@@ -685,6 +694,7 @@ function xaObjCoffEmitWithDsecs(bundle: unknown, dsecs: unknown): unknown {
     ((!numberp(bssSz)) ||
       (bssSz < 0n) ||
       (textSz > 2147483647n) ||
+      (roSz > 2147483647n) ||
       (dataSz > 2147483647n) ||
       (bssSz > 2147483647n))
       ? (() => { throw new Error("xa-obj-coff-emit: section size out of 32-bit COFF range"); })()
@@ -706,8 +716,8 @@ function xaObjCoffEmitWithDsecs(bundle: unknown, dsecs: unknown): unknown {
   const npRels = xaListLen(prelocs);
   const ndw = xaListLen(dsecs);
   const nsec = al_wrap((6n + ndw));
-  const _lchk = xaObjCoffCheckSyms(localsIn, textSz, dataSz, bssSz, null, new Map());
-  const gset = xaObjCoffCheckSyms(globalsIn, textSz, dataSz, bssSz, true, new Map());
+  const _lchk = xaObjCoffCheckSyms(localsIn, textSz, roSz, dataSz, bssSz, null, new Map());
+  const gset = xaObjCoffCheckSyms(globalsIn, textSz, roSz, dataSz, bssSz, true, new Map());
   const localM = xaObjCoffIndexLocals(localsIn, new Map());
   const flocals = xaObjCoffFilterLocals(localsIn, gset, null);
   const ntRels = xaListLen(trelocsIn);
@@ -715,7 +725,7 @@ function xaObjCoffEmitWithDsecs(bundle: unknown, dsecs: unknown): unknown {
   const sr0 = xaObjCoffPushSym(".text", 0n, 1n, 0n, 3n, 1n, null, 4n, null);
   const sa0 = xaObjCoffPushAuxSec(textSz, ntRels, 1n, nth(0n, sr0));
   const sr1 = xaObjCoffPushSym(".rdata", 0n, 2n, 0n, 3n, 1n, nth(1n, sr0), nth(2n, sr0), sa0);
-  const sa1 = xaObjCoffPushAuxSec(0n, 0n, 2n, nth(0n, sr1));
+  const sa1 = xaObjCoffPushAuxSec(roSz, 0n, 2n, nth(0n, sr1));
   const sr2 = xaObjCoffPushSym(".data", 0n, 3n, 0n, 3n, 1n, nth(1n, sr1), nth(2n, sr1), sa1);
   const sa2 = xaObjCoffPushAuxSec(dataSz, ndRels, 3n, nth(0n, sr2));
   const sr3 = xaObjCoffPushSym(".bss", 0n, 4n, 0n, 3n, 1n, nth(1n, sr2), nth(2n, sr2), sa2);
@@ -746,8 +756,12 @@ function xaObjCoffEmitWithDsecs(bundle: unknown, dsecs: unknown): unknown {
   const afterText = al_wrap((hdrEnd + textSz));
   const trelPtr = ((ntRels > 0n) ? afterText : 0n);
   const afterTrel = al_wrap((afterText + xaObjCoffRelocTblSz(ntRels)));
-  const dataOff = xaObjElfAlign(afterTrel, 4n);
-  const padData = al_wrap((dataOff - afterTrel));
+  const rdataOff = ((roSz > 0n) ? xaObjElfAlign(afterTrel, 16n) : afterTrel);
+  const padRdata = al_wrap((rdataOff - afterTrel));
+  const rdataPtr = ((roSz > 0n) ? rdataOff : 0n);
+  const afterRdata = al_wrap((rdataOff + roSz));
+  const dataOff = xaObjElfAlign(afterRdata, 4n);
+  const padData = al_wrap((dataOff - afterRdata));
   const dataPtr = ((dataSz > 0n) ? dataOff : 0n);
   const afterData = al_wrap((dataOff + dataSz));
   const drelPtr = ((ndRels > 0n) ? afterData : 0n);
@@ -774,7 +788,7 @@ function xaObjCoffEmitWithDsecs(bundle: unknown, dsecs: unknown): unknown {
     const __th_1 = null;
     const __th_2 = xaObjCoffPushFhdr(nsec, symPtr, nsyms, __th_1);
     const __th_3 = xaObjCoffPushShdr(".text", textSz, textPtr, trelPtr, ntRels, 1617952800n, __th_2);
-    const __th_4 = xaObjCoffPushShdr(".rdata", 0n, 0n, 0n, 0n, 1077936192n, __th_3);
+    const __th_4 = xaObjCoffPushShdr(".rdata", roSz, rdataPtr, 0n, 0n, 1078984768n, __th_3);
     const __th_5 = xaObjCoffPushShdr(".data", dataSz, dataPtr, drelPtr, ndRels, 3226468416n, __th_4);
     const __th_6 = xaObjCoffPushShdr(".bss", bssSz, 0n, 0n, 0n, 3226468480n, __th_5);
     const __th_7 = xaObjCoffPushShdr(".xdata", xdataSz, xdataPtr, 0n, 0n, 1076887616n, __th_6);
@@ -782,26 +796,28 @@ function xaObjCoffEmitWithDsecs(bundle: unknown, dsecs: unknown): unknown {
     const __th_9 = xaObjCoffPushDwShdrs(dwShnames, dwLays, __th_8);
     const __th_10 = xaObjCoffPushPayloadPatched(textPayload, tpatchM, __th_9);
     const __th_11 = xaObjCoffPushRelocTbl(trelocs, ntRels, __th_10);
-    const __th_12 = xaGcdZeros(padData, __th_11);
-    const __th_13 = xaObjCoffPushPayloadPatched(dataPayload, dpatchM, __th_12);
-    const __th_14 = xaObjCoffPushRelocTbl(drelocs, ndRels, __th_13);
-    const __th_15 = xaGcdZeros(padXdata, __th_14);
-    const __th_16 = xaObjElfPushBytesList(xdataBytes, __th_15);
-    const __th_17 = xaGcdZeros(padPdata, __th_16);
-    const __th_18 = xaObjElfPushBytesList(pdataBytes, __th_17);
-    const __th_19 = xaObjCoffPushRelocTbl(prelocs, npRels, __th_18);
-    const __th_20 = xaObjCoffPushDwBodies(dsecs, dwLays, __th_19);
-    const __th_21 = xaObjElfPushBytesList(symBytes, __th_20);
-    const __th_22 = xaObjElfPushU32(strSz, __th_21);
-    return xaObjElfPushBytesList(reverse(strRev), __th_22);
+    const __th_12 = xaGcdZeros(padRdata, __th_11);
+    const __th_13 = xaObjCoffPushPayloadPatched(roStr, new Map(), __th_12);
+    const __th_14 = xaGcdZeros(padData, __th_13);
+    const __th_15 = xaObjCoffPushPayloadPatched(dataPayload, dpatchM, __th_14);
+    const __th_16 = xaObjCoffPushRelocTbl(drelocs, ndRels, __th_15);
+    const __th_17 = xaGcdZeros(padXdata, __th_16);
+    const __th_18 = xaObjElfPushBytesList(xdataBytes, __th_17);
+    const __th_19 = xaGcdZeros(padPdata, __th_18);
+    const __th_20 = xaObjElfPushBytesList(pdataBytes, __th_19);
+    const __th_21 = xaObjCoffPushRelocTbl(prelocs, npRels, __th_20);
+    const __th_22 = xaObjCoffPushDwBodies(dsecs, dwLays, __th_21);
+    const __th_23 = xaObjElfPushBytesList(symBytes, __th_22);
+    const __th_24 = xaObjElfPushU32(strSz, __th_23);
+    return xaObjElfPushBytesList(reverse(strRev), __th_24);
   })();
   return reverse(outRev);
 }
 
 /** Emit a complete PE/COFF AMD64 .obj byte list from an x86-64 ObjBundle (with optional 16th unwind field). */
 export function xaObjCoffEmit(bundle0: unknown): unknown {
-  const b = xaObjPruneBssBundle(bundle0);
-  return xaObjCoffEmitWithDsecs(b, xaObjLeafCoffDsecs(b, null));
+  const rsp = xaObjSplitRodataBundle(xaObjPruneBssBundle(bundle0));
+  return xaObjCoffEmitWithDsecs(tail(rsp), head(rsp), xaObjLeafCoffDsecs(tail(rsp), null));
 }
 
 /**
@@ -966,14 +982,14 @@ function xaObjCoffProcDwRels(rels: unknown, secSz: unknown, patchM: unknown, acc
 }
 
 /**
- * Build all 8 DWARF 4 section records for Win64 COFF from assembled `.text`/`.data`, ObjBundle symbols, `-g` spec
+ * Build all 8 DWARF 4 section records for Win64 COFF from assembled `.text`/`.data`/`.rdata`, ObjBundle symbols, `-g` spec
  * and optional `extra` (`#(xdbg-tbl dctx funs ftypes)` for locals, statement lines, inlined frames and structs).
  * Returns a list of 8 records `(name payload patch-map relocs align-chars)` for `.debug_abbrev`..`.debug_str`.
  */
 // local
 /** @caps (!fs-ro !try) */
-function xaObjCoffBuildDwarf(textS: unknown, dataS: unknown, locals: unknown, globals: unknown, dbg: unknown, extra: unknown): unknown {
-  const bs = xaDwoMBundleSyms(append(locals, globals), dataS, new Map(), new Map(), null);
+function xaObjCoffBuildDwarf(textS: unknown, dataS: unknown, roS: unknown, locals: unknown, globals: unknown, dbg: unknown, extra: unknown): unknown {
+  const bs = xaDwoMBundleSyms(append(locals, globals), dataS, roS, new Map(), new Map(), null);
   const lmap = al_at(bs, 0n);
   const usrcs = nth(1n, dbg);
   const rsrcs = nth(2n, dbg);
@@ -1122,13 +1138,15 @@ function xaObjCoffPushDwBodies(dsecs: unknown, lays: unknown, acc: unknown): unk
 
 /**
  * Emit a PE/COFF AMD64 .obj byte list with DWARF 4 debug sections (`.debug_abbrev`..`.debug_str`) and 0-byte
- * `.text`/`.data`/`.bss`/`.xdata`/`.pdata` section drift vs `xa-obj-coff-emit`.
+ * `.text`/`.rdata`/`.data`/`.bss`/`.xdata`/`.pdata` section drift vs `xa-obj-coff-emit`.
  */
 /** @caps (!fs-ro !try) */
 export function xaObjCoffEmitDbg(bundle0: unknown, dbg: unknown, extra: unknown): unknown {
-  const bundle = xaObjPruneBssBundle(bundle0);
-  const dsecs = xaObjCoffBuildDwarf(xaObjCoffAsStr(xaObjBText(bundle)), xaObjCoffAsStr(xaObjBData(bundle)), xaObjBLocals(bundle), xaObjBGlobals(bundle), dbg, extra);
-  return xaObjCoffEmitWithDsecs(bundle, xaObjLeafCoffDsecs(bundle, dsecs));
+  const rsp = xaObjSplitRodataBundle(xaObjPruneBssBundle(bundle0));
+  const roStr = head(rsp);
+  const bundle = tail(rsp);
+  const dsecs = xaObjCoffBuildDwarf(xaObjCoffAsStr(xaObjBText(bundle)), xaObjCoffAsStr(xaObjBData(bundle)), roStr, xaObjBLocals(bundle), xaObjBGlobals(bundle), dbg, extra);
+  return xaObjCoffEmitWithDsecs(bundle, roStr, xaObjLeafCoffDsecs(bundle, dsecs));
 }
 
 /** True when any FFI parameter descriptor in `params` has C type `"f64"`. */

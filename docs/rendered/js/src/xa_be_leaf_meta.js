@@ -447,7 +447,7 @@ function xaObjLeafAppleEmit(pb, td) {
   if (al_eq(m, sym("elf"))) {
     return xaObjElfEmit(pb);
   } else if (al_eq(m, sym("manifest"))) {
-    return xaObjLeafManifest(pb);
+    return xaObjLeafManifest(tail(xaObjSplitRodataBundle(xaObjPruneBssBundle(pb))));
   } else {
     return xaObjMachoEmit(pb);
   }

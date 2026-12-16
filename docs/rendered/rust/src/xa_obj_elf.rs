@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 136 fns, 0 structs | 1 effectful]
+// [Alien pure view (rust) | 167 fns, 0 structs | 1 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -447,7 +447,7 @@ pub fn xa_obj_elf_align(n: Val, align: Val) -> Val {
     (al_wrap((n + mask)) & al_wrap((0 - align)))
 }
 
-/// Map logical section symbol (text, data, bss) to its ELF64 section header index (1, 2, 3).
+/// Map logical section symbol (text, data, bss, rodata) to its ELF64 section header index (1, 2, 3, 4).
 pub fn xa_obj_elf_sec_shndx(sec: Val) -> Val {
     if (al_eq(sec, sym("text")) || (sec == "text")) {
         1
@@ -455,6 +455,8 @@ pub fn xa_obj_elf_sec_shndx(sec: Val) -> Val {
         2
     } else if (al_eq(sec, sym("bss")) || (sec == "bss")) {
         3
+    } else if (al_eq(sec, sym("rodata")) || (sec == "rodata")) {
+        4
     } else {
         panic!("{}", concat("xa-obj-elf-emit: invalid section ", sec.to_string()));
     }
@@ -977,9 +979,1040 @@ pub fn xa_obj_prune_bss_bundle(bundle: Val) -> Val {
     }
 }
 
+/// Pad `xs` to length `n` with `nil` and set field `n` to `v`.
+// local
+fn xa_obj_set_field(xs: Val, n: Val, v: Val, i: Val, acc: Val) -> Val {
+    if (i == n) {
+        xa_rev_prepend(acc, cons(v, (if pairp(xs) { tail(xs) } else { None })))
+    } else if xs.is_none() {
+        xa_obj_set_field(None, n, v, al_wrap((i + 1)), cons(None, acc))
+    } else {
+        xa_obj_set_field(tail(xs), n, v, al_wrap((i + 1)), cons(head(xs), acc))
+    }
+}
+
+/// Mark a compiler-lowered ObjBundle (field 18 = `'ro-split-ok`) as obeying Alien's whole-bundle `.data` layout contract.
+pub fn xa_obj_mark_ro_ok(b: Val) -> Val {
+    xa_obj_set_field(b, 18, sym("ro-split-ok"), 0, None)
+}
+
+/// Sum exact x86-64 `.data` payload bytes up to an explicit label/align terminator (op 0/50/51); unknown opcodes fail closed to 0.
+// local
+fn xa_obj_x64_data_payload_sz(insts: Val, acc: Val) -> Val {
+    if insts.is_none() {
+        acc
+    } else if (!pairp(head(insts))) {
+        0
+    } else {
+        let ins = head(insts);
+        match head(ins) {
+            0 | 50 | 51 => {
+                acc
+            }
+            46 | 47 => {
+                xa_obj_x64_data_payload_sz(tail(insts), al_wrap((acc + 8)))
+            }
+            48 => {
+                xa_obj_x64_data_payload_sz(tail(insts), al_wrap((acc + (nth(1, ins)).len())))
+            }
+            49 => {
+                let n = nth(1, ins);
+                if (numberp(n) && (!f64p(n)) && (n >= 0)) {
+                    xa_obj_x64_data_payload_sz(tail(insts), al_wrap((acc + n)))
+                } else {
+                    0
+                }
+            }
+            _ => {
+                0
+            }
+        }
+    }
+}
+
+/// Emit `(nm 'data off sz 'obj)` for alias group `grp` (dot labels keep size 0).
+// local
+fn xa_obj_x64_flush_dgrp(grp: Val, psz: Val, acc: Val) -> Val {
+    if grp.is_none() {
+        acc
+    } else {
+        let nm = head(head(grp));
+        let off = tail(head(grp));
+        xa_obj_x64_flush_dgrp(tail(grp), psz, cons(
+            vec![nm, sym("data"), off, (if al_truthy(&(xa_obj_dot_lbl_p(nm))) { 0 } else { psz }), sym("obj")],
+            acc
+        ))
+    }
+}
+
+/// Derive exact x86-64 `.data` symbol definitions and producer-emitted payload extents directly from normalized `ndata`.
+pub fn xa_obj_x64_data_defs(insts: Val, data_m: Val, grp: Val, acc: Val) -> Val {
+    if insts.is_none() {
+        reverse((if grp.is_none() { acc } else { xa_obj_x64_flush_dgrp(reverse(grp), 0, acc) }))
+    } else {
+        let ins = head(insts);
+        if (pairp(ins) && (head(ins) == 0)) {
+            let nm = nth(1, ins);
+            if (!stringp(nm)) {
+                xa_obj_x64_data_defs(tail(insts), data_m, grp, acc)
+            } else {
+                let off = data_m.get(nm);
+                if (!numberp(off)) {
+                    panic!("{}", concat("undef ", nm));
+                } else {
+                    xa_obj_x64_data_defs(tail(insts), data_m, cons(cons(nm, off), grp), acc)
+                }
+            }
+        } else if grp.is_none() {
+            xa_obj_x64_data_defs(tail(insts), data_m, None, acc)
+        } else {
+            xa_obj_x64_data_defs(tail(insts), data_m, None, xa_obj_x64_flush_dgrp(reverse(grp), xa_obj_x64_data_payload_sz(insts, 0), acc))
+        }
+    }
+}
+
+/// Strict allowlist of proven-immutable AIR-RT `(data name "raw" byte-list)` constant tables (mutable/unlisted fail closed to `.data`).
+pub fn xa_air_raw_data_ro_p(nm: Val) -> Val {
+    (
+        stringp(nm) &&
+        (
+            (nm == "rt_d_aes_rcon") ||
+            (
+                (nm == "rt_d_bit32") ||
+                (
+                    (nm == "rt_d_blake2b_iv") ||
+                    (
+                        (nm == "rt_d_byte_strs") ||
+                        (
+                            (nm == "rt_d_crc32c_s8") ||
+                            (
+                                (nm == "rt_d_empty_map_raw") ||
+                                (
+                                    (nm == "rt_d_f64_pow10") ||
+                                    (
+                                        (nm == "rt_d_hmac_consts") ||
+                                        (
+                                            (nm == "rt_d_keccak_rc") ||
+                                            (
+                                                (nm == "rt_d_lut_delim") ||
+                                                (
+                                                    (nm == "rt_d_lut_ws") ||
+                                                    (
+                                                        (nm == "rt_d_mask8_idx") ||
+                                                        (
+                                                            (nm == "rt_d_mldsa_zeta") ||
+                                                            (
+                                                                (nm == "rt_d_mlkem_zeta") ||
+                                                                (
+                                                                    (nm == "rt_d_pow10_16") ||
+                                                                    (
+                                                                        (nm == "rt_d_pq_mul_zeta") ||
+                                                                        (
+                                                                            (nm == "rt_d_pq_ntt_aux") ||
+                                                                            (
+                                                                                (nm == "rt_d_ryu_binv") ||
+                                                                                (
+                                                                                    (nm == "rt_d_ryu_bsp") ||
+                                                                                    (
+                                                                                        (nm == "rt_d_ryu_cinv") ||
+                                                                                        (
+                                                                                            (nm == "rt_d_ryu_csp") ||
+                                                                                            (
+                                                                                                (nm == "rt_d_ryu_p5") ||
+                                                                                                (
+                                                                                                    (nm == "rt_d_ryu_pow10_u64") ||
+                                                                                                    (
+                                                                                                        (nm == "rt_d_sha1_iv") ||
+                                                                                                        (
+                                                                                                            (nm == "rt_d_sha384_iv") ||
+                                                                                                            (
+                                                                                                                (nm == "rt_d_sha512_iv") ||
+                                                                                                                (
+                                                                                                                    (nm == "rt_d_sha512_k") ||
+                                                                                                                    (
+                                                                                                                        (nm == "rt_d_sha_h0") ||
+                                                                                                                        (
+                                                                                                                            (nm == "rt_d_sha_k") ||
+                                                                                                                            (
+                                                                                                                                (nm == "rt_d_sha_k64") ||
+                                                                                                                                (
+                                                                                                                                    (nm == "rt_d_simd_atom_k") ||
+                                                                                                                                    (
+                                                                                                                                        (nm == "rt_d_simd_delim") ||
+                                                                                                                                        (
+                                                                                                                                            (nm == "rt_d_simd_hmask") ||
+                                                                                                                                            (
+                                                                                                                                                (nm == "rt_d_simd_html") ||
+                                                                                                                                                (
+                                                                                                                                                    (nm == "rt_d_simd_ws") ||
+                                                                                                                                                    (
+                                                                                                                                                        (nm == "rt_d_w1f_crc32_ieee_s8") ||
+                                                                                                                                                        (
+                                                                                                                                                            (nm == "rt_d_w1f_crc32_ieee_t0") ||
+                                                                                                                                                            (
+                                                                                                                                                                (nm == "rt_d_w1f_crc32c_tab") ||
+                                                                                                                                                                (
+                                                                                                                                                                    (nm == "rt_d_w1n_i100_strs") ||
+                                                                                                                                                                    (
+                                                                                                                                                                        (nm == "rt_d_w1n_p5div") ||
+                                                                                                                                                                        (
+                                                                                                                                                                            (nm == "rt_d_w1n_ryu_hot_inv") ||
+                                                                                                                                                                            (
+                                                                                                                                                                                (nm == "rt_d_w1n_ryu_hot_pos") ||
+                                                                                                                                                                                (
+                                                                                                                                                                                    (nm == "rt_d_w1r5_qrecip") ||
+                                                                                                                                                                                    (
+                                                                                                                                                                                        (nm == "rt_d_w1s_pl_delim") ||
+                                                                                                                                                                                        (
+                                                                                                                                                                                            (nm == "rt_d_w2p_lc256") ||
+                                                                                                                                                                                            (
+                                                                                                                                                                                                (nm == "rt_d_w2p_mask8") ||
+                                                                                                                                                                                                (
+                                                                                                                                                                                                    (nm == "rt_d_w2p_nsec_lbl_c") ||
+                                                                                                                                                                                                    (
+                                                                                                                                                                                                        (nm == "rt_d_w2p_nsec_lbl_s") ||
+                                                                                                                                                                                                        (
+                                                                                                                                                                                                            (nm == "rt_d_w2p_nsec_magic") ||
+                                                                                                                                                                                                            (
+                                                                                                                                                                                                                (nm == "acr_d_down_error") ||
+                                                                                                                                                                                                                (
+                                                                                                                                                                                                                    (nm == "acr_d_down_normal") ||
+                                                                                                                                                                                                                    (
+                                                                                                                                                                                                                        (nm == "acr_d_node_lbl_c") ||
+                                                                                                                                                                                                                        ((nm == "acr_d_node_lbl_s") || ((nm == "acr_d_node_magic") || (nm == "acr_d_probe_bytes")))
+                                                                                                                                                                                                                    )
+                                                                                                                                                                                                                )
+                                                                                                                                                                                                            )
+                                                                                                                                                                                                        )
+                                                                                                                                                                                                    )
+                                                                                                                                                                                                )
+                                                                                                                                                                                            )
+                                                                                                                                                                                        )
+                                                                                                                                                                                    )
+                                                                                                                                                                                )
+                                                                                                                                                                            )
+                                                                                                                                                                        )
+                                                                                                                                                                    )
+                                                                                                                                                                )
+                                                                                                                                                            )
+                                                                                                                                                        )
+                                                                                                                                                    )
+                                                                                                                                                )
+                                                                                                                                            )
+                                                                                                                                        )
+                                                                                                                                    )
+                                                                                                                                )
+                                                                                                                            )
+                                                                                                                        )
+                                                                                                                    )
+                                                                                                                )
+                                                                                                            )
+                                                                                                        )
+                                                                                                    )
+                                                                                                )
+                                                                                            )
+                                                                                        )
+                                                                                    )
+                                                                                )
+                                                                            )
+                                                                        )
+                                                                    )
+                                                                )
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+}
+
+/// True when a symbol/reloc section tag denotes `.rodata`.
+pub fn xa_obj_rodata_sec_p(sec: Val) -> Val {
+    (al_eq(sec, sym("rodata")) || (sec == "rodata"))
+}
+
+/// Strict read-only symbol classifier: 0 (mutable/unlisted), 1 (1B), 2 (preserve align), 8 (8B), or 16 (16B).
+// local
+fn xa_obj_ro_sym_cls(nm: Val) -> Val {
+    if (!stringp(nm)) {
+        0
+    } else {
+        let n = nm.len();
+        if (((n >= 6) &&
+                (al_truthy(&(string_eq_at(nm, 0, "xsymp_"))) ||
+                    al_truthy(&(string_eq_at(nm, 0, "xsymn_"))) ||
+                    al_truthy(&(string_eq_at(nm, 0, "xbign_"))) ||
+                    al_truthy(&(string_eq_at(nm, 0, "rt_js_"))))) ||
+            ((n >= 4) && al_truthy(&(string_eq_at(nm, 0, "xen_")))) ||
+            ((n >= 7) && al_truthy(&(string_eq_at(nm, 0, "m4b_fl_")))) ||
+            ((n >= 8) &&
+                (al_truthy(&(string_eq_at(nm, 0, "m4b_str_"))) ||
+                    al_truthy(&(string_eq_at(nm, 0, "m4b_env_"))) ||
+                    al_truthy(&(string_eq_at(nm, 0, "a64_str_"))))) ||
+            ((n >= 9) && al_truthy(&(string_eq_at(nm, 0, "m4b_cstr_"))))) {
+            1
+        } else if (((n >= 10) && al_truthy(&(string_eq_at(nm, 0, "m4b_shani_")))) ||
+            ((nm == "a64_sha256_k64") ||
+                (nm == "Lr5pf_shuf") ||
+                (nm == "Lr5v_lpf_consts") ||
+                (nm == "Lr5vf_fl16") ||
+                (nm == "Lr5v_ntu_tab"))) {
+            16
+        } else if (((n >= 5) && al_truthy(&(string_eq_at(nm, 0, "xstr_")))) ||
+            ((n >= 8) &&
+                (al_truthy(&(string_eq_at(nm, 0, "xbx_dfk_"))) ||
+                    al_truthy(&(string_eq_at(nm, 0, "xba_dfk_"))) ||
+                    al_truthy(&(string_eq_at(nm, 0, "m4b_msg_"))))) ||
+            ((n >= 9) &&
+                (al_truthy(&(string_eq_at(nm, 0, "xbx_df64_"))) ||
+                    al_truthy(&(string_eq_at(nm, 0, "xba_df64_"))) ||
+                    al_truthy(&(string_eq_at(nm, 0, "xbx_vb16_"))))) ||
+            ((n >= 10) && al_truthy(&(string_eq_at(nm, 0, "a64_d_msg_")))) ||
+            (nm == "rt_str_empty")) {
+            8
+        } else if ((n >= 7) &&
+            (al_truthy(&(string_eq_at(nm, 0, "xbx_dr_"))) || al_truthy(&(string_eq_at(nm, 0, "xba_dr_"))))) {
+            2
+        } else {
+            0
+        }
+    }
+}
+
+/// Maximum required alignment across all alias symbols sharing a `.rodata` span at `orig-off`.
+// local
+fn xa_obj_ro_span_align(nms: Val, orig_off: Val, cur: Val) -> Val {
+    if nms.is_none() {
+        cur
+    } else {
+        let oa = (if ((orig_off & 15) == 0) { 16 } else { (if ((orig_off & 7) == 0) { 8 } else { (if ((orig_off & 3) == 0) { 4 } else { (if ((orig_off & 1) == 0) { 2 } else { 1 }) }) }) });
+        let c = xa_obj_ro_sym_cls(head(nms));
+        let a = (if (c == 1) { 1 } else { (if (c == 16) { 16 } else { (if (c == 8) { (if (oa > 8) { oa } else { 8 }) } else { oa }) }) });
+        xa_obj_ro_span_align(tail(nms), orig_off, (if (a > cur) { a } else { cur }))
+    }
+}
+
+/// Scan local-defs for `'data` offset groups `off -> (non-ro-p . names)`, `sym-off-m`, max declared end `sz-end-m`, and `end-p`.
+// local
+fn xa_obj_ro_scan_locals(defs: Val, data_sz: Val, off_m: Val, sym_off_m: Val, sz_end_m: Val, offs: Val, any_ro: Val, end_p: Val) -> Val {
+    if defs.is_none() {
+        if al_truthy(&(any_ro)) {
+            vec![off_m, sym_off_m, sz_end_m, offs, end_p]
+        } else {
+            None
+        }
+    } else {
+        let d = head(defs);
+        let nm = xa_obj_sym_name(d);
+        let sec = xa_obj_sym_sec(d);
+        let off = xa_obj_sym_off(d);
+        let sz = xa_obj_sym_size(d);
+        if al_truthy(&(xa_obj_rodata_sec_p(sec))) {
+            None
+        } else if (!(al_eq(sec, sym("data")) || (sec == "data"))) {
+            xa_obj_ro_scan_locals(tail(defs), data_sz, off_m, sym_off_m, sz_end_m, offs, any_ro, end_p)
+        } else if ((!stringp(nm)) ||
+            (!numberp(off)) ||
+            f64p(off) ||
+            (!numberp(sz)) ||
+            f64p(sz) ||
+            (off < 0) ||
+            (off > data_sz) ||
+            (sz < 0) ||
+            ((off + sz) > data_sz)) {
+            None
+        } else if (sym_off_m.contains_key(nm) && (!(sym_off_m.get(nm) == off))) {
+            None
+        } else if (off == data_sz) {
+            xa_obj_ro_scan_locals(tail(defs), data_sz, off_m, map_put(sym_off_m, nm, off), sz_end_m, offs, any_ro, true)
+        } else {
+            let ro_p = ((xa_obj_ro_sym_cls(nm) > 0) && (sz > 0));
+            let prev = off_m.get(off);
+            let non_ro = (if (!al_truthy(&(ro_p))) { true } else { (if pairp(prev) { head(prev) } else { None }) });
+            let nms = cons(nm, (if pairp(prev) { tail(prev) } else { None }));
+            let offs1 = (if pairp(prev) { offs } else { cons(off, offs) });
+            let pe = sz_end_m.get(off);
+            let ee = (if (sz > 0) { al_wrap((off + sz)) } else { 0 });
+            let se1 = (if ((ee > 0) && (pe.is_none() || (ee > pe))) { map_put(sz_end_m, off, ee) } else { sz_end_m });
+            xa_obj_ro_scan_locals(tail(defs), data_sz, map_put(off_m, off, cons(non_ro, nms)), map_put(sym_off_m, nm, off), se1, offs1, (if al_truthy(&(any_ro)) { any_ro } else { ro_p }), end_p)
+        }
+    }
+}
+
+/// Pin `'data` global-defs and index global names into `rng-m` for boundary-range pinning.
+// local
+fn xa_obj_ro_scan_globals(gdefs: Val, data_sz: Val, off_m: Val, offs: Val, end_p: Val, rng_m: Val) -> Val {
+    if gdefs.is_none() {
+        vec![off_m, offs, end_p, rng_m]
+    } else {
+        let d = head(gdefs);
+        let nm = xa_obj_sym_name(d);
+        let sec = xa_obj_sym_sec(d);
+        let off = xa_obj_sym_off(d);
+        let sz = xa_obj_sym_size(d);
+        if al_truthy(&(xa_obj_rodata_sec_p(sec))) {
+            None
+        } else if (!(al_eq(sec, sym("data")) || (sec == "data"))) {
+            xa_obj_ro_scan_globals(tail(gdefs), data_sz, off_m, offs, end_p, rng_m)
+        } else if ((!stringp(nm)) ||
+            (!numberp(off)) ||
+            f64p(off) ||
+            (!numberp(sz)) ||
+            f64p(sz) ||
+            (off < 0) ||
+            (off > data_sz) ||
+            (sz < 0) ||
+            ((off + sz) > data_sz)) {
+            None
+        } else if (rng_m.contains_key(nm) && (!(rng_m.get(nm) == off))) {
+            None
+        } else if (off == data_sz) {
+            xa_obj_ro_scan_globals(tail(gdefs), data_sz, off_m, offs, true, map_put(rng_m, nm, off))
+        } else {
+            let prev = off_m.get(off);
+            let nms = (if pairp(prev) { tail(prev) } else { None });
+            xa_obj_ro_scan_globals(tail(gdefs), data_sz, map_put(off_m, off, cons(true, nms)), (if pairp(prev) { offs } else { cons(off, offs) }), end_p, map_put(rng_m, nm, off))
+        }
+    }
+}
+
+/// Build contiguous spans `#(off nxt ro-ok names)` over `[0, data-sz)` requiring certified `de > off`; unlabeled `[de, nxt)` stays in `.data`.
+// local
+fn xa_obj_ro_build_spans(offs: Val, data_sz: Val, off_m: Val, sz_end_m: Val, end_m: Val, acc: Val) -> Val {
+    if offs.is_none() {
+        cons(reverse(acc), end_m)
+    } else {
+        let off = head(offs);
+        let nxt = (if pairp(tail(offs)) { head(tail(offs)) } else { data_sz });
+        let grp = off_m.get(off);
+        let ro0 = (pairp(grp) && ((!al_truthy(&(head(grp)))) && pairp(tail(grp))));
+        let nms = (if pairp(grp) { tail(grp) } else { None });
+        let de = (if al_truthy(&(ro0)) { sz_end_m.get(off) } else { None });
+        let has_ext = (numberp(de) && (de > off));
+        if (al_truthy(&(ro0)) && al_truthy(&(has_ext)) && (de < nxt)) {
+            xa_obj_ro_build_spans(tail(offs), data_sz, off_m, sz_end_m, map_put(map_put(end_m, off, de), de, nxt), cons(vec![de, nxt, None, None], cons(vec![off, de, true, nms], acc)))
+        } else {
+            xa_obj_ro_build_spans(tail(offs), data_sz, off_m, sz_end_m, map_put(end_m, off, nxt), cons(vec![off, nxt, (if al_truthy(&(ro0)) { has_ext } else { None }), nms], acc))
+        }
+    }
+}
+
+/// Collect sorted ascending `.data` reloc site offsets with bounds check, or `'bad`.
+// local
+fn xa_obj_ro_drel_offs(drelocs: Val, data_sz: Val, acc: Val) -> Val {
+    if drelocs.is_none() {
+        xa_obj_elf_sort_ints(acc)
+    } else {
+        let off = xa_obj_dr_off(head(drelocs));
+        if ((!numberp(off)) || f64p(off) || (off < 0) || ((off + 8) > data_sz)) {
+            sym("bad")
+        } else {
+            xa_obj_ro_drel_offs(tail(drelocs), data_sz, cons(off, acc))
+        }
+    }
+}
+
+/// Collect pinned `[off, off + sz)` intervals for `'data` symbols spanning past `nxt`.
+// local
+fn xa_obj_ro_pin_syms(defs: Val, end_m: Val, data_sz: Val, pins: Val) -> Val {
+    if defs.is_none() {
+        pins
+    } else {
+        let d = head(defs);
+        let sec = xa_obj_sym_sec(d);
+        if (!(al_eq(sec, sym("data")) || (sec == "data"))) {
+            xa_obj_ro_pin_syms(tail(defs), end_m, data_sz, pins)
+        } else {
+            let off = xa_obj_sym_off(d);
+            let sz = xa_obj_sym_size(d);
+            let nxt = (if (off < data_sz) { end_m.get(off) } else { data_sz });
+            xa_obj_ro_pin_syms(tail(defs), end_m, data_sz, if ((sz > 0) && (al_wrap((off + sz)) > nxt)) {
+                cons(cons(off, al_wrap((off + sz))), pins)
+            } else {
+                pins
+            })
+        }
+    }
+}
+
+/// Pin `[start, end)` for one strict `(s1 s2 e1 e2)` boundary marker pair in `rng-m`; fails closed on unmatched side.
+// local
+fn xa_obj_ro_pin_one(s1: Val, s2: Val, e1: Val, e2: Val, rng_m: Val, pins: Val) -> Val {
+    if al_eq(pins, sym("bad")) {
+        sym("bad")
+    } else {
+        let hs1 = rng_m.contains_key(s1);
+        let hs2 = (stringp(s2) && rng_m.contains_key(s2));
+        let hs = (if al_truthy(&(hs1)) { hs1 } else { hs2 });
+        let he1 = rng_m.contains_key(e1);
+        let he2 = (stringp(e2) && rng_m.contains_key(e2));
+        let he = (if al_truthy(&(he1)) { he1 } else { he2 });
+        if ((!al_truthy(&(hs))) && (!al_truthy(&(he)))) {
+            pins
+        } else if ((!al_truthy(&(hs))) || (!al_truthy(&(he)))) {
+            sym("bad")
+        } else {
+            let os1 = (if al_truthy(&(hs1)) { rng_m.get(s1) } else { None });
+            let os2 = (if al_truthy(&(hs2)) { rng_m.get(s2) } else { None });
+            let so = (if (al_truthy(&(hs1)) && al_truthy(&(hs2))) { (if (os1 < os2) { os1 } else { os2 }) } else { (if al_truthy(&(hs1)) { os1 } else { os2 }) });
+            let oe1 = (if al_truthy(&(he1)) { rng_m.get(e1) } else { None });
+            let oe2 = (if al_truthy(&(he2)) { rng_m.get(e2) } else { None });
+            let eo = (if (al_truthy(&(he1)) && al_truthy(&(he2))) { (if (oe1 > oe2) { oe1 } else { oe2 }) } else { (if al_truthy(&(he1)) { oe1 } else { oe2 }) });
+            if (so > eo) {
+                sym("bad")
+            } else if (so < eo) {
+                cons(cons(so, eo), pins)
+            } else {
+                pins
+            }
+        }
+    }
+}
+
+/// Byte access width for a `.text` reloc (`+w` load, `-w` store, `1` addr-only, `0` unknown/fail-closed).
+// local
+fn xa_obj_ro_trel_w(r: Val, ts: Val) -> Val {
+    let rk = xa_obj_tr_kind(r);
+    let off = xa_obj_tr_off(r);
+    let d = (if (al_eq(rk, sym("x64-pc32")) || (rk == "x64-pc32")) { 0 } else { (if (al_eq(rk, sym("a64-adrp")) ||
+        (rk == "a64-adrp") ||
+        al_eq(rk, sym("a64-add-lo12")) ||
+        (rk == "a64-add-lo12")) { 1 } else { (if (al_eq(rk, sym("a64-ldst128-lo12")) || (rk == "a64-ldst128-lo12")) { 16 } else { (if (al_eq(rk, sym("a64-ldst64-lo12")) || (rk == "a64-ldst64-lo12")) { 8 } else { (if (al_eq(rk, sym("a64-ldst32-lo12")) || (rk == "a64-ldst32-lo12")) { 4 } else { (if (al_eq(rk, sym("a64-ldst16-lo12")) || (rk == "a64-ldst16-lo12")) { 2 } else { (if (al_eq(rk, sym("a64-ldst8-lo12")) || (rk == "a64-ldst8-lo12")) { 9 } else { -1 }) }) }) }) }) }) });
+    if (d < 0) {
+        0
+    } else if (d == 0) {
+        if ((!stringp(ts)) || (!numberp(off)) || f64p(off) || (off < 3) || (al_wrap((off + 4)) > ts.len())) {
+            0
+        } else {
+            let b1 = al_at(ts, al_wrap((off - 1)));
+            let b2 = al_at(ts, al_wrap((off - 2)));
+            let b3 = al_at(ts, al_wrap((off - 3)));
+            if (!((b1 & 199) == 5)) {
+                0
+            } else if ((b2 == 141) && ((b3 == 72) || (b3 == 76))) {
+                1
+            } else if ((b2 == 139) && ((b3 == 72) || (b3 == 76))) {
+                8
+            } else if ((b2 == 137) && ((b3 == 72) || (b3 == 76))) {
+                -8
+            } else if ((b2 == 111) &&
+                (b3 == 15) &&
+                (off >= 4) &&
+                ((al_at(ts, al_wrap((off - 4))) == 243) ||
+                    ((off >= 5) && (al_at(ts, al_wrap((off - 4))) == 68) && (al_at(ts, al_wrap((off - 5))) == 243)))) {
+                16
+            } else {
+                0
+            }
+        }
+    } else if (d == 1) {
+        1
+    } else {
+        let w = (if (d == 9) { 1 } else { d });
+        if ((!stringp(ts)) ||
+            (!numberp(off)) ||
+            f64p(off) ||
+            (off < 0) ||
+            (!((off & 3) == 0)) ||
+            (al_wrap((off + 4)) > ts.len())) {
+            0
+        } else {
+            let b2 = al_at(ts, al_wrap((off + 2)));
+            let b3 = al_at(ts, al_wrap((off + 3)));
+            let opc = (b2 >> 6);
+            if ((w == 16) && (b3 == 61)) {
+                if (opc == 3) {
+                    16
+                } else if (opc == 2) {
+                    -16
+                } else {
+                    0
+                }
+            } else if ((w == 8) && ((b3 == 249) || (b3 == 253))) {
+                if (opc == 0) {
+                    -8
+                } else if (opc == 1) {
+                    8
+                } else {
+                    0
+                }
+            } else if ((w == 4) && ((b3 == 185) || (b3 == 189))) {
+                if (opc == 0) {
+                    -4
+                } else if ((opc == 1) || ((b3 == 185) && (opc == 2))) {
+                    4
+                } else {
+                    0
+                }
+            } else if ((w == 2) && ((b3 == 121) || (b3 == 125))) {
+                if (opc == 0) {
+                    -2
+                } else if ((opc == 1) || ((b3 == 121) && (opc >= 2))) {
+                    2
+                } else {
+                    0
+                }
+            } else if ((w == 1) && ((b3 == 57) || (b3 == 61))) {
+                if (opc == 0) {
+                    -1
+                } else if ((opc == 1) || ((b3 == 57) && (opc >= 2))) {
+                    1
+                } else {
+                    0
+                }
+            } else {
+                0
+            }
+        }
+    }
+}
+
+/// Collect out-of-span/write `'data` reloc pins (checking full load/store access width) and mark mod-16 offsets in `mod16-m`.
+// local
+fn xa_obj_ro_pin_rels(rels: Val, is_trel: Val, ts: Val, sym_off_m: Val, end_m: Val, data_sz: Val, pins: Val, mod16_m: Val) -> Val {
+    if rels.is_none() {
+        cons(pins, mod16_m)
+    } else {
+        let r = head(rels);
+        let skind = (if al_truthy(&(is_trel)) { xa_obj_tr_skind(r) } else { xa_obj_dr_skind(r) });
+        if (!(al_eq(skind, sym("data")) || (skind == "data"))) {
+            xa_obj_ro_pin_rels(tail(rels), is_trel, ts, sym_off_m, end_m, data_sz, pins, mod16_m)
+        } else {
+            let sname = (if al_truthy(&(is_trel)) { xa_obj_tr_sname(r) } else { xa_obj_dr_sname(r) });
+            let add = (if al_truthy(&(is_trel)) { xa_obj_tr_addend(r) } else { xa_obj_dr_addend(r) });
+            let soff = sym_off_m.get(sname);
+            let raw_w = (if al_truthy(&(is_trel)) { xa_obj_ro_trel_w(r, ts) } else { 1 });
+            if (soff.is_none() ||
+                (raw_w == 0) ||
+                (!numberp(add)) ||
+                f64p(add) ||
+                (add < -2147483648) ||
+                (add > 2147483647)) {
+                sym("bad")
+            } else {
+                let send = (if (soff < data_sz) { end_m.get(soff) } else { data_sz });
+                let slen = al_wrap((send - soff));
+                let wr_p = (raw_w < 0);
+                let acc_w = (if al_truthy(&(wr_p)) { al_wrap((0 - raw_w)) } else { raw_w });
+                let m1 = if ((!(add == 0)) || ((!al_truthy(&(wr_p))) && (acc_w > 1))) {
+                    map_put(mod16_m, soff, true)
+                } else {
+                    mod16_m
+                };
+                if ((!al_truthy(&(wr_p))) &&
+                    (((add == 0) && (acc_w == 1)) || ((add >= 0) && (al_wrap((add + acc_w)) <= slen)))) {
+                    xa_obj_ro_pin_rels(tail(rels), is_trel, ts, sym_off_m, end_m, data_sz, pins, m1)
+                } else {
+                    let tgt = al_wrap((soff + add));
+                    let lo0 = (if (tgt < soff) { tgt } else { soff });
+                    let lo = (if (lo0 < 0) { 0 } else { lo0 });
+                    let hi0 = al_wrap((tgt + acc_w));
+                    let hi1 = (if (hi0 > send) { hi0 } else { send });
+                    let hi = (if (hi1 > data_sz) { data_sz } else { hi1 });
+                    xa_obj_ro_pin_rels(tail(rels), is_trel, ts, sym_off_m, end_m, data_sz, (if (lo < hi) { cons(cons(lo, hi), pins) } else { pins }), m1)
+                }
+            }
+        }
+    }
+}
+
+/// Merge two ascending `(lo . hi)` pin interval lists.
+// local
+fn xa_obj_ro_merge_pins(a: Val, b: Val, acc: Val) -> Val {
+    if a.is_none() {
+        xa_rev_prepend(acc, b)
+    } else if b.is_none() {
+        xa_rev_prepend(acc, a)
+    } else if (head(head(a)) <= head(head(b))) {
+        xa_obj_ro_merge_pins(tail(a), b, cons(head(a), acc))
+    } else {
+        xa_obj_ro_merge_pins(a, tail(b), cons(head(b), acc))
+    }
+}
+
+/// Pairwise merge pass over sorted `(lo . hi)` pin interval runs.
+// local
+fn xa_obj_ro_merge_pin_runs(runs: Val, acc: Val) -> Val {
+    if runs.is_none() {
+        reverse(acc)
+    } else if tail(runs).is_none() {
+        reverse(cons(head(runs), acc))
+    } else {
+        xa_obj_ro_merge_pin_runs(tail(tail(runs)), cons(xa_obj_ro_merge_pins(head(runs), head(tail(runs)), None), acc))
+    }
+}
+
+/// Bottom-up O(P log P) merge sort of `(lo . hi)` pin intervals ascending by `lo`.
+// local
+fn xa_obj_ro_sort_pins(runs: Val) -> Val {
+    if runs.is_none() {
+        None
+    } else if tail(runs).is_none() {
+        head(runs)
+    } else {
+        xa_obj_ro_sort_pins(xa_obj_ro_merge_pin_runs(runs, None))
+    }
+}
+
+/// True when `nms` contains any `xsymp_` (or `xsymn_` when `pfx-only` is nil) packed symbol-table label.
+// local
+fn xa_obj_ro_symrun_nms_p(nms: Val, pfx_only: Val) -> Val {
+    if nms.is_none() {
+        None
+    } else if (stringp(head(nms)) &&
+        (head(nms).len() >= 6) &&
+        al_truthy(&(string_eq_at(head(nms), 0, "xsymp_")))) {
+        true
+    } else if ((!al_truthy(&(pfx_only))) &&
+        stringp(head(nms)) &&
+        (head(nms).len() >= 6) &&
+        al_truthy(&(string_eq_at(head(nms), 0, "xsymn_")))) {
+        true
+    } else {
+        xa_obj_ro_symrun_nms_p(tail(nms), pfx_only)
+    }
+}
+
+/// Find `[lo, hi)` bounding the packed `xsymp_*..xsymn_*` run when `xsymp_` is present (`nil` otherwise).
+// local
+fn xa_obj_ro_symrun_bounds(spans: Val, has_p: Val, lo: Val, hi: Val) -> Val {
+    if spans.is_none() {
+        if (al_truthy(&(has_p)) && (lo >= 0) && (lo < hi)) {
+            cons(lo, hi)
+        } else {
+            None
+        }
+    } else {
+        let sp = head(spans);
+        let off = al_at(sp, 0);
+        let nxt = al_at(sp, 1);
+        let nms = al_at(sp, 3);
+        let is_p = xa_obj_ro_symrun_nms_p(nms, true);
+        let is_s = (if al_truthy(&(is_p)) { is_p } else { xa_obj_ro_symrun_nms_p(nms, None) });
+        xa_obj_ro_symrun_bounds(tail(spans), (if al_truthy(&(has_p)) { has_p } else { is_p }), (if (al_truthy(&(is_s)) && ((lo < 0) || (off < lo))) { off } else { lo }), (if (al_truthy(&(is_s)) && (nxt > hi)) { nxt } else { hi }))
+    }
+}
+
+/// True when every span intersecting `[lo, hi)` moves atomically to `.rodata` with 0 inter-span alignment padding.
+// local
+fn xa_obj_ro_symrun_ok_p(spans: Val, lo: Val, hi: Val, droffs: Val, pins: Val, pin_hi: Val, mod16_m: Val, first_p: Val) -> Val {
+    if spans.is_none() {
+        true
+    } else {
+        let sp = head(spans);
+        let off = al_at(sp, 0);
+        let nxt = al_at(sp, 1);
+        let ro0 = al_at(sp, 2);
+        let nms = al_at(sp, 3);
+        let dr1 = xa_obj_ro_adv_droffs(droffs, off);
+        let ap = xa_obj_ro_adv_pins(pins, nxt, pin_hi);
+        let pins1 = head(ap);
+        let pin_hi1 = tail(ap);
+        if (nxt <= lo) {
+            xa_obj_ro_symrun_ok_p(tail(spans), lo, hi, dr1, pins1, pin_hi1, mod16_m, first_p)
+        } else if (off >= hi) {
+            true
+        } else if (al_truthy(&(ro0)) &&
+            (!(pairp(dr1) && (head(dr1) < nxt))) &&
+            (!(pin_hi1 > off)) &&
+            (al_truthy(&(first_p)) ||
+                ((!mod16_m.contains_key(off)) && (xa_obj_ro_span_align(nms, off, 1) == 1)))) {
+            xa_obj_ro_symrun_ok_p(tail(spans), lo, hi, dr1, pins1, pin_hi1, mod16_m, None)
+        } else {
+            None
+        }
+    }
+}
+
+/// Advance sorted ascending `(lo . hi)` pin intervals with `lo < nxt`, updating running `pin-hi`.
+// local
+fn xa_obj_ro_adv_pins(pins: Val, nxt: Val, pin_hi: Val) -> Val {
+    if (pairp(pins) && (head(head(pins)) < nxt)) {
+        let hi = tail(head(pins));
+        xa_obj_ro_adv_pins(tail(pins), nxt, (if (hi > pin_hi) { hi } else { pin_hi }))
+    } else {
+        cons(pins, pin_hi)
+    }
+}
+
+/// Advance sorted ascending `.data` relocation site offsets past entries ending at or before `off`.
+// local
+fn xa_obj_ro_adv_droffs(droffs: Val, off: Val) -> Val {
+    if (pairp(droffs) && (al_wrap((head(droffs) + 8)) <= off)) {
+        xa_obj_ro_adv_droffs(tail(droffs), off)
+    } else {
+        droffs
+    }
+}
+
+/// Partition spans into `.rodata` and `.data` chunks in one O(N + R + P) sweep with mod-16 congruence & required alignment.
+// local
+fn xa_obj_ro_partition(spans: Val, data_str: Val, droffs: Val, pins: Val, pin_hi: Val, mod16_m: Val, ro_pos: Val, da_pos: Val, ro_ch: Val, da_ch: Val, moved_m: Val, kept_m: Val, kept_ivs: Val, end_p: Val, data_sz: Val) -> Val {
+    if spans.is_none() {
+        let end_pad = if al_truthy(&(end_p)) {
+            (al_wrap((al_wrap(((data_sz & 15) - (da_pos & 15))) + 16)) & 15)
+        } else {
+            0
+        };
+        let da_ch1 = (if (end_pad > 0) { cons(xa_obj_elf_zeros_str(end_pad), da_ch) } else { da_ch });
+        vec![
+            (if ro_ch.is_none() { "" } else { bytes_concat(reverse(ro_ch)) }),
+            (if da_ch1.is_none() { "" } else { bytes_concat(reverse(da_ch1)) }),
+            al_wrap((da_pos + end_pad)),
+            moved_m,
+            kept_m,
+            apply(vec, reverse(kept_ivs))
+        ]
+    } else {
+        let sp = head(spans);
+        let off = al_at(sp, 0);
+        let nxt = al_at(sp, 1);
+        let ro0 = al_at(sp, 2);
+        let nms = al_at(sp, 3);
+        let dr1 = xa_obj_ro_adv_droffs(droffs, off);
+        let ap = xa_obj_ro_adv_pins(pins, nxt, pin_hi);
+        let pins1 = head(ap);
+        let pin_hi1 = tail(ap);
+        let slen = al_wrap((nxt - off));
+        let slice = (&data_str[off..nxt] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
+        let move_p = if al_truthy(&(ro0)) {
+            ((!(pairp(dr1) && (head(dr1) < nxt))) && (!(pin_hi1 > off)))
+        } else {
+            None
+        };
+        if al_truthy(&(move_p)) {
+            let ro_al = if mod16_m.contains_key(off) {
+                al_wrap((ro_pos + (al_wrap((al_wrap(((off & 15) - (ro_pos & 15))) + 16)) & 15)))
+            } else {
+                xa_obj_elf_align(ro_pos, xa_obj_ro_span_align(nms, off, 1))
+            };
+            let pad = al_wrap((ro_al - ro_pos));
+            let ch1 = if (pad > 0) {
+                cons(slice, cons(xa_obj_elf_zeros_str(pad), ro_ch))
+            } else {
+                cons(slice, ro_ch)
+            };
+            xa_obj_ro_partition(tail(spans), data_str, dr1, pins1, pin_hi1, mod16_m, al_wrap((ro_al + slen)), da_pos, ch1, da_ch, map_put(moved_m, off, ro_al), kept_m, kept_ivs, end_p, data_sz)
+        } else {
+            let pad = (al_wrap((al_wrap(((off & 15) - (da_pos & 15))) + 16)) & 15);
+            let da_al = al_wrap((da_pos + pad));
+            let ch1 = if (pad > 0) {
+                cons(slice, cons(xa_obj_elf_zeros_str(pad), da_ch))
+            } else {
+                cons(slice, da_ch)
+            };
+            xa_obj_ro_partition(tail(spans), data_str, dr1, pins1, pin_hi1, mod16_m, ro_pos, al_wrap((da_al + slen)), ro_ch, ch1, moved_m, map_put(kept_m, off, da_al), cons(vec![off, nxt, da_al], kept_ivs), end_p, data_sz)
+        }
+    }
+}
+
+/// Rewrite `'data` symbol definitions to `'rodata` or remapped `'data` offsets and collect moved symbol names.
+// local
+fn xa_obj_ro_remap_syms(defs: Val, data_sz: Val, da_sz: Val, moved_m: Val, kept_m: Val, ro_set: Val, acc: Val) -> Val {
+    if defs.is_none() {
+        cons(reverse(acc), ro_set)
+    } else {
+        let d = head(defs);
+        let sec = xa_obj_sym_sec(d);
+        if (!(al_eq(sec, sym("data")) || (sec == "data"))) {
+            xa_obj_ro_remap_syms(tail(defs), data_sz, da_sz, moved_m, kept_m, ro_set, cons(d, acc))
+        } else {
+            let nm = xa_obj_sym_name(d);
+            let off = xa_obj_sym_off(d);
+            let sz = xa_obj_sym_size(d);
+            let tail_2 = xa_obj_bss_drop(d, 4);
+            if (off == data_sz) {
+                xa_obj_ro_remap_syms(tail(defs), data_sz, da_sz, moved_m, kept_m, ro_set, cons(cons(nm, cons(sym("data"), cons(da_sz, cons(0, tail_2)))), acc))
+            } else if moved_m.contains_key(off) {
+                xa_obj_ro_remap_syms(tail(defs), data_sz, da_sz, moved_m, kept_m, map_put(ro_set, nm, true), cons(cons(nm, cons(sym("rodata"), cons(moved_m.get(off), cons(sz, tail_2)))), acc))
+            } else {
+                xa_obj_ro_remap_syms(tail(defs), data_sz, da_sz, moved_m, kept_m, ro_set, cons(cons(nm, cons(sym("data"), cons(kept_m.get(off), cons(sz, tail_2)))), acc))
+            }
+        }
+    }
+}
+
+/// Rewrite `.text` relocation section kinds from `'data` -> `'rodata` for moved targets.
+// local
+fn xa_obj_ro_remap_trels(trels: Val, ro_set: Val, acc: Val) -> Val {
+    if trels.is_none() {
+        reverse(acc)
+    } else {
+        let r = head(trels);
+        let skind = xa_obj_tr_skind(r);
+        let sname = xa_obj_tr_sname(r);
+        xa_obj_ro_remap_trels(tail(trels), ro_set, cons(
+            if ((al_eq(skind, sym("data")) || (skind == "data")) && ro_set.contains_key(sname)) {
+                xa_obj_mk_treloc(xa_obj_tr_off(r), xa_obj_tr_kind(r), sym("rodata"), sname, xa_obj_tr_addend(r), xa_obj_tr_nextoff(r))
+            } else {
+                r
+            },
+            acc
+        ))
+    }
+}
+
+/// Binary search `kept-ivs` (`#(orig-off orig-nxt new-da-off)`) for the kept `.data` span containing `off`.
+// local
+fn xa_obj_ro_find_iv(ivs: Val, off: Val, lo: Val, hi: Val) -> Val {
+    if (lo > hi) {
+        panic!("{}", concat("ro-split: unmapped drel ", off.to_string()));
+    } else {
+        let mid = (al_wrap((lo + hi)) >> 1);
+        let iv = al_at(ivs, mid);
+        if (off < al_at(iv, 0)) {
+            xa_obj_ro_find_iv(ivs, off, lo, al_wrap((mid - 1)))
+        } else if (off >= al_at(iv, 1)) {
+            xa_obj_ro_find_iv(ivs, off, al_wrap((mid + 1)), hi)
+        } else {
+            iv
+        }
+    }
+}
+
+/// Remap `.data` relocation site offsets into compacted `.data` and update moved target `skind` to `'rodata`.
+// local
+fn xa_obj_ro_remap_drels(drels: Val, kept_ivs: Val, n_ivs: Val, ro_set: Val, acc: Val) -> Val {
+    if drels.is_none() {
+        reverse(acc)
+    } else {
+        let r = head(drels);
+        let off = xa_obj_dr_off(r);
+        let iv = xa_obj_ro_find_iv(kept_ivs, off, 0, al_wrap((n_ivs - 1)));
+        let noff = al_wrap((al_at(iv, 2) + al_wrap((off - al_at(iv, 0)))));
+        let skind = xa_obj_dr_skind(r);
+        let sname = xa_obj_dr_sname(r);
+        let nskind = if ((al_eq(skind, sym("data")) || (skind == "data")) && ro_set.contains_key(sname)) {
+            sym("rodata")
+        } else {
+            skind
+        };
+        xa_obj_ro_remap_drels(tail(drels), kept_ivs, n_ivs, ro_set, cons(xa_obj_mk_dreloc(noff, nskind, sname, xa_obj_dr_addend(r)), acc))
+    }
+}
+
+/// Partition provably immutable, relocation-free static data into `(rodata-str . new-bundle)` for ELF64/Mach-O64/PE-COFF
+/// in O(N log N + D log K + P log P); one-shot pass requiring whole-bundle `'ro-split-ok` (field 18) from trusted lowering.
+pub fn xa_obj_split_rodata_bundle(bundle: Val) -> Val {
+    let data_str = xa_obj_elf_payload_str(xa_obj_b_data(bundle));
+    let data_sz = data_str.len();
+    if ((data_sz <= 0) ||
+        (!((xa_list_len(bundle) > 18) && al_eq(nth(18, bundle), sym("ro-split-ok"))))) {
+        cons("", bundle)
+    } else {
+        let locals = xa_obj_b_locals(bundle);
+        let globals = xa_obj_b_globals(bundle);
+        let trelocs = xa_obj_b_trelocs(bundle);
+        let drelocs = xa_obj_b_drelocs(bundle);
+        let sc = xa_obj_ro_scan_locals(locals, data_sz, HashMap::new(), HashMap::new(), HashMap::new(), None, None, None);
+        if sc.is_none() {
+            cons("", bundle)
+        } else {
+            let gc = xa_obj_ro_scan_globals(globals, data_sz, nth(0, sc), nth(3, sc), nth(4, sc), nth(1, sc));
+            if gc.is_none() {
+                cons("", bundle)
+            } else {
+                let offs0 = xa_obj_elf_sort_ints(nth(1, gc));
+                let offs = (if (pairp(offs0) && (head(offs0) > 0)) { cons(0, offs0) } else { offs0 });
+                let sp_res = xa_obj_ro_build_spans(offs, data_sz, nth(0, gc), nth(2, sc), HashMap::new(), None);
+                let spans = head(sp_res);
+                let end_m = tail(sp_res);
+                let droffs = xa_obj_ro_drel_offs(drelocs, data_sz, None);
+                let sym_off_m = nth(1, sc);
+                let p0 = if al_eq(droffs, sym("bad")) {
+                    sym("bad")
+                } else {
+                    {
+                        let rm = nth(3, gc);
+                        let ps = xa_obj_ro_pin_syms(globals, end_m, data_sz, xa_obj_ro_pin_syms(locals, end_m, data_sz, None));
+                        let __th_1 = ps;
+                        let __th_2 = xa_obj_ro_pin_one("rt_static_roots_start", "a64_static_roots_start", "rt_static_roots_end", None, rm, __th_1);
+                        let __th_3 = xa_obj_ro_pin_one("xa_user_globals_start", None, "xa_user_globals_end", None, rm, __th_2);
+                        let __th_4 = xa_obj_ro_pin_one("xa_const_globals_start", None, "xa_const_globals_end", None, rm, __th_3);
+                        let __th_5 = xa_obj_ro_pin_one("xa_mut_globals_start", None, "xa_mut_globals_end", None, rm, __th_4);
+                        xa_obj_ro_pin_one("rt_cli_argc", None, "rt_peer_lock", "rt_semi_size", rm, __th_5)
+                    }
+                };
+                let text_str = (if trelocs.is_none() { "" } else { xa_obj_elf_payload_str(xa_obj_b_text(bundle)) });
+                let r1 = if al_eq(p0, sym("bad")) {
+                    sym("bad")
+                } else {
+                    xa_obj_ro_pin_rels(trelocs, true, text_str, sym_off_m, end_m, data_sz, p0, HashMap::new())
+                };
+                let r2 = if al_eq(r1, sym("bad")) {
+                    sym("bad")
+                } else {
+                    xa_obj_ro_pin_rels(drelocs, None, "", sym_off_m, end_m, data_sz, head(r1), tail(r1))
+                };
+                if al_eq(r2, sym("bad")) {
+                    cons("", bundle)
+                } else {
+                    let pins0 = xa_obj_ro_sort_pins(xa_obj_elf_singletons(head(r2), None));
+                    let sr = xa_obj_ro_symrun_bounds(spans, None, -1, 0);
+                    let pins = if (pairp(sr) &&
+                            (!(al_truthy(&(xa_obj_ro_symrun_ok_p(spans, head(sr), tail(sr), droffs, pins0, 0, tail(r2), true)))))) {
+                        xa_obj_ro_sort_pins(xa_obj_elf_singletons(cons(sr, head(r2)), None))
+                    } else {
+                        pins0
+                    };
+                    let pr = xa_obj_ro_partition(spans, data_str, droffs, pins, 0, tail(r2), 0, 0, None, None, HashMap::new(), HashMap::new(), None, nth(2, gc), data_sz);
+                    let ro_str = nth(0, pr);
+                    let da_str = nth(1, pr);
+                    if (ro_str.len() == 0) {
+                        cons("", bundle)
+                    } else {
+                        let da_sz = nth(2, pr);
+                        let moved_m = nth(3, pr);
+                        let kept_m = nth(4, pr);
+                        let kept_ivs = nth(5, pr);
+                        let lr = xa_obj_ro_remap_syms(locals, data_sz, da_sz, moved_m, kept_m, HashMap::new(), None);
+                        let gr = xa_obj_ro_remap_syms(globals, data_sz, da_sz, moved_m, kept_m, tail(lr), None);
+                        let ro_set = tail(gr);
+                        let trels1 = xa_obj_ro_remap_trels(trelocs, ro_set, None);
+                        let drels1 = if drelocs.is_none() {
+                            None
+                        } else {
+                            xa_obj_ro_remap_drels(drelocs, kept_ivs, kept_ivs.len(), ro_set, None)
+                        };
+                        let tail0 = xa_obj_bss_drop(bundle, 15);
+                        let nb = xa_append_fast(
+                            xa_obj_mk_bundle(xa_obj_b_arch(bundle), xa_obj_b_os(bundle), xa_obj_b_fmt(bundle), xa_obj_b_lib_p(bundle), xa_obj_b_lib_pfx(bundle), xa_obj_b_minos(bundle), xa_obj_b_sdk(bundle), xa_obj_b_text(bundle), da_str, xa_obj_b_bss(bundle), trels1, drels1, head(lr), head(gr), xa_obj_b_exts(bundle)),
+                            if pairp(tail0) {
+                                cons(
+                                    head(tail0),
+                                    if pairp(tail(tail0)) {
+                                        cons(
+                                            head(tail(tail0)),
+                                            (if pairp(tail(tail(tail0))) { vec![head(tail(tail(tail0)))] } else { None })
+                                        )
+                                    } else {
+                                        None
+                                    }
+                                )
+                            } else {
+                                None
+                            }
+                        );
+                        cons(ro_str, nb)
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Build `.shstrtab` bytes and section-name offset table for executable section `text-sec-name` (default `".text"`).
 // local
-fn xa_obj_elf_build_shstr(text_sec_name: Val, leaf_p: Val) -> Val {
+fn xa_obj_elf_build_shstr(text_sec_name: Val, ro_p: Val, leaf_p: Val) -> Val {
     let rt_name = concat(".rela", text_sec_name);
     let o_text = 1;
     let o_data = al_wrap((o_text + al_wrap((text_sec_name.len() + 1))));
@@ -990,7 +2023,9 @@ fn xa_obj_elf_build_shstr(text_sec_name: Val, leaf_p: Val) -> Val {
     let o_str = al_wrap((o_sym + 8));
     let o_shstr = al_wrap((o_str + 8));
     let o_gnu = al_wrap((o_shstr + 10));
-    let shstr_rev = {
+    let o_ro = al_wrap((o_gnu + 16));
+    let o_leaf = (if al_truthy(&(ro_p)) { al_wrap((o_ro + 8)) } else { o_ro });
+    let r0 = {
         let __th_1 = vec![0];
         let __th_2 = xa_obj_elf_push_cstr(text_sec_name, __th_1);
         let __th_3 = xa_obj_elf_push_cstr(".data", __th_2);
@@ -1002,15 +2037,10 @@ fn xa_obj_elf_build_shstr(text_sec_name: Val, leaf_p: Val) -> Val {
         let __th_9 = xa_obj_elf_push_cstr(".shstrtab", __th_8);
         xa_obj_elf_push_cstr(".note.GNU-stack", __th_9)
     };
-    let o_leaf = al_wrap((o_gnu + 16));
-    let shstr_str = xa_obj_elf_blist_str_loop(reverse(
-        if al_truthy(&(leaf_p)) {
-            xa_obj_elf_push_cstr(".note.alien.leaf", shstr_rev)
-        } else {
-            shstr_rev
-        }
-    ), None, 0, None);
-    vec![shstr_str, o_text, o_data, o_bss, o_rt, o_rd, o_sym, o_str, o_shstr, o_gnu, o_leaf]
+    let r1 = (if al_truthy(&(ro_p)) { xa_obj_elf_push_cstr(".rodata", r0) } else { r0 });
+    let r2 = (if al_truthy(&(leaf_p)) { xa_obj_elf_push_cstr(".note.alien.leaf", r1) } else { r1 });
+    let shstr_str = xa_obj_elf_blist_str_loop(reverse(r2), None, 0, None);
+    vec![shstr_str, o_text, o_data, o_bss, o_rt, o_rd, o_sym, o_str, o_shstr, o_gnu, o_leaf, o_ro]
 }
 
 /// Extract optional tail metadata slot `(text-sec-name text-align explicit-sizes-map)` from `bundle`, defaulting to `(".text" 64 nil)`.
@@ -1028,21 +2058,25 @@ fn xa_obj_elf_tail_meta(bundle: Val) -> Val {
     vec![sec, al, szm]
 }
 
-/// Map ELF64 section index (1, 2, 3) back to its logical section name for mismatch diagnostics.
+/// Map ELF64 section index (1, 2, 3, 4) back to its logical section name for mismatch diagnostics.
 // local
 fn xa_obj_elf_shndx_name(shndx: Val) -> Val {
     if (shndx == 1) {
         "text"
     } else if (shndx == 2) {
         "data"
-    } else {
+    } else if (shndx == 3) {
         "bss"
+    } else if (shndx == 4) {
+        "rodata"
+    } else {
+        shndx.to_string()
     }
 }
 
 /// Single-pass local symbol indexer: validates bounds, stores `name -> (shndx . off)` in `m`, and collects code-entry func offsets.
 // local
-fn xa_obj_elf_index_locals_fast(defs: Val, text_sz: Val, data_sz: Val, bss_sz: Val, m: Val, foffs: Val) -> Val {
+fn xa_obj_elf_index_locals_fast(defs: Val, text_sz: Val, data_sz: Val, bss_sz: Val, ro_sz: Val, m: Val, foffs: Val) -> Val {
     if defs.is_none() {
         cons(m, foffs)
     } else {
@@ -1056,9 +2090,11 @@ fn xa_obj_elf_index_locals_fast(defs: Val, text_sz: Val, data_sz: Val, bss_sz: V
         let sz = head(r3);
         let kind = head(tail(r3));
         let shndx = xa_obj_elf_sec_shndx(sec);
-        let lim = (if (shndx == 1) { text_sz } else { (if (shndx == 2) { data_sz } else { bss_sz }) });
+        let lim = (if (shndx == 1) { text_sz } else { (if (shndx == 2) { data_sz } else { (if (shndx == 3) { bss_sz } else { ro_sz }) }) });
         if xa_obj_sym_name_valid_p(nm).is_none() {
             panic!("{}", "xa-obj-elf-emit: local symbol name must be non-empty and contain no NUL bytes");
+        } else if ((shndx == 4) && (ro_sz <= 0)) {
+            panic!("{}", concat("xa-obj-elf-emit: rodata symbol without .rodata payload: ", nm));
         } else if ((off < 0) || (off > lim) || (sz < 0) || ((off + sz) > lim)) {
             panic!("{}", concat("xa-obj-elf-emit: local symbol out of section bounds: ", nm));
         } else {
@@ -1069,14 +2105,14 @@ fn xa_obj_elf_index_locals_fast(defs: Val, text_sz: Val, data_sz: Val, bss_sz: V
             } else {
                 foffs
             };
-            xa_obj_elf_index_locals_fast(tail(defs), text_sz, data_sz, bss_sz, map_put(m, nm, cons(shndx, off)), foffs1)
+            xa_obj_elf_index_locals_fast(tail(defs), text_sz, data_sz, bss_sz, ro_sz, map_put(m, nm, cons(shndx, off)), foffs1)
         }
     }
 }
 
 /// Single-pass global symbol validator: checks duplicates/bounds and collects code-entry func offsets into `foffs`.
 // local
-fn xa_obj_elf_check_globals_fast(defs: Val, text_sz: Val, data_sz: Val, bss_sz: Val, seen: Val, foffs: Val) -> Val {
+fn xa_obj_elf_check_globals_fast(defs: Val, text_sz: Val, data_sz: Val, bss_sz: Val, ro_sz: Val, seen: Val, foffs: Val) -> Val {
     if defs.is_none() {
         cons(seen, foffs)
     } else {
@@ -1090,11 +2126,13 @@ fn xa_obj_elf_check_globals_fast(defs: Val, text_sz: Val, data_sz: Val, bss_sz: 
         let sz = head(r3);
         let kind = head(tail(r3));
         let shndx = xa_obj_elf_sec_shndx(sec);
-        let lim = (if (shndx == 1) { text_sz } else { (if (shndx == 2) { data_sz } else { bss_sz }) });
+        let lim = (if (shndx == 1) { text_sz } else { (if (shndx == 2) { data_sz } else { (if (shndx == 3) { bss_sz } else { ro_sz }) }) });
         if xa_obj_sym_name_valid_p(nm).is_none() {
             panic!("{}", "xa-obj-elf-emit: global symbol name must be non-empty and contain no NUL bytes");
         } else if seen.contains_key(nm) {
             panic!("{}", concat("xa-obj-elf-emit: duplicate global symbol: ", nm));
+        } else if ((shndx == 4) && (ro_sz <= 0)) {
+            panic!("{}", concat("xa-obj-elf-emit: rodata global symbol without .rodata payload: ", nm));
         } else if ((off < 0) || (off > lim) || (sz < 0) || ((off + sz) > lim)) {
             panic!("{}", concat("xa-obj-elf-emit: global symbol out of section bounds: ", nm));
         } else {
@@ -1105,7 +2143,7 @@ fn xa_obj_elf_check_globals_fast(defs: Val, text_sz: Val, data_sz: Val, bss_sz: 
             } else {
                 foffs
             };
-            xa_obj_elf_check_globals_fast(tail(defs), text_sz, data_sz, bss_sz, map_put(seen, nm, true), foffs1)
+            xa_obj_elf_check_globals_fast(tail(defs), text_sz, data_sz, bss_sz, ro_sz, map_put(seen, nm, true), foffs1)
         }
     }
 }
@@ -1340,7 +2378,12 @@ fn xa_obj_elf_emit_drelocs_fast(drelocs: Val, rtype_s: Val, data_sz: Val, local_
 /// Emit a standard ELF64 relocatable object (ET_REL) as one flat byte string from an ObjBundle (x86-64 or AArch64).
 /// Sections, relocations, symbols, and strings stream into bounded string blocks to avoid per-byte cons OOM on large objects.
 pub fn xa_obj_elf_emit(bundle0: Val) -> Val {
-    let bundle = xa_obj_prune_bss_bundle(bundle0);
+    let rsp = xa_obj_split_rodata_bundle(xa_obj_prune_bss_bundle(bundle0));
+    let ro_str = head(rsp);
+    let ro_sz = ro_str.len();
+    let has_ro = (ro_sz > 0);
+    let ro_d = (if al_truthy(&(has_ro)) { 1 } else { 0 });
+    let bundle = tail(rsp);
     let tmeta = xa_obj_elf_tail_meta(bundle);
     let text_sec_name = nth(0, tmeta);
     let text_align = nth(1, tmeta);
@@ -1361,22 +2404,26 @@ pub fn xa_obj_elf_emit(bundle0: Val) -> Val {
     let data_str = xa_obj_elf_payload_str(data_p);
     let text_sz = text_str.len();
     let data_sz = data_str.len();
-    let _ = if ((bss_sz < 0) || (text_sz > 2147483647) || (data_sz > 2147483647) || (bss_sz > 2147483647)) {
+    let _ = if ((bss_sz < 0) ||
+            (text_sz > 2147483647) ||
+            (data_sz > 2147483647) ||
+            (ro_sz > 2147483647) ||
+            (bss_sz > 2147483647)) {
         panic!("{}", "xa-obj-elf-emit: section size exceeds small-PIC 2 GiB limit")
     } else {
         true
     };
     let ext_syms = xa_obj_elf_sort_unique_strs(raw_exts, None);
-    let gpair = xa_obj_elf_check_globals_fast(global_defs, text_sz, data_sz, bss_sz, HashMap::new(), None);
+    let gpair = xa_obj_elf_check_globals_fast(global_defs, text_sz, data_sz, bss_sz, ro_sz, HashMap::new(), None);
     let gseen = head(gpair);
-    let lpair = xa_obj_elf_index_locals_fast(local_defs, text_sz, data_sz, bss_sz, HashMap::new(), tail(gpair));
+    let lpair = xa_obj_elf_index_locals_fast(local_defs, text_sz, data_sz, bss_sz, ro_sz, HashMap::new(), tail(gpair));
     let local_m = head(lpair);
     let __2 = xa_obj_elf_check_exts(ext_syms, gseen);
     let nxt = xa_obj_elf_next_map(xa_obj_elf_sort_ints(tail(lpair)), text_sz, HashMap::new());
     let nul = bytes_byte(0);
     let z8 = bytes_u64(0);
     let z4 = bytes_u32(0);
-    let sym0_blk = vec![
+    let sym0_base = vec![
         z8,
         z8,
         bytes_u32(196611),
@@ -1394,8 +2441,14 @@ pub fn xa_obj_elf_emit(bundle0: Val) -> Val {
         z4,
         z4
     ];
-    let loc_r = xa_obj_elf_emit_syms_fast(local_defs, 0, gseen, nxt, explicit_sz_m, true, HashMap::new(), 1, vec![nul], 1, None, sym0_blk, 4, None, 0, nul);
-    let first_global = al_wrap((4 + head(loc_r)));
+    let sym0_blk = if al_truthy(&(has_ro)) {
+        cons(z8, cons(z8, cons(bytes_u32(262147), cons(z4, sym0_base))))
+    } else {
+        sym0_base
+    };
+    let head_n = al_wrap((4 + ro_d));
+    let loc_r = xa_obj_elf_emit_syms_fast(local_defs, 0, gseen, nxt, explicit_sz_m, true, HashMap::new(), 1, vec![nul], 1, None, sym0_blk, head_n, None, 0, nul);
+    let first_global = al_wrap((head_n + head(loc_r)));
     let glob_r = xa_obj_elf_emit_syms_fast(global_defs, 1, gseen, nxt, explicit_sz_m, None, nth(1, loc_r), nth(2, loc_r), nth(3, loc_r), nth(4, loc_r), nth(5, loc_r), nth(6, loc_r), nth(7, loc_r), nth(8, loc_r), 0, nul);
     let ext_start = al_wrap((first_global + head(glob_r)));
     let ext_r = xa_obj_elf_emit_exts_fast(ext_syms, ext_start, HashMap::new(), nth(1, glob_r), nth(2, glob_r), nth(3, glob_r), nth(4, glob_r), nth(5, glob_r), nth(6, glob_r), nth(7, glob_r), nth(8, glob_r), nul);
@@ -1420,7 +2473,7 @@ pub fn xa_obj_elf_emit(bundle0: Val) -> Val {
             xa_obj_leaf_elf_note(m)
         }
     };
-    let shs = xa_obj_elf_build_shstr(text_sec_name, (!leaf_note.is_none()));
+    let shs = xa_obj_elf_build_shstr(text_sec_name, has_ro, (!leaf_note.is_none()));
     let shstr_str = nth(0, shs);
     let shstr_sz = shstr_str.len();
     let _uchk = if ((first_global > 4294967295) || (ext_start > 4294967295) || (str_sz > 4294967295)) {
@@ -1438,9 +2491,12 @@ pub fn xa_obj_elf_emit(bundle0: Val) -> Val {
     let data_off = xa_obj_elf_align(al_wrap((text_off + text_sz)), 16);
     let pad_text = al_wrap((data_off - al_wrap((text_off + text_sz))));
     let after_data = al_wrap((data_off + data_sz));
-    let bss_off = xa_obj_elf_align(after_data, 16);
-    let rt_off = xa_obj_elf_align(after_data, 8);
-    let pad_rt = al_wrap((rt_off - after_data));
+    let ro_off = (if al_truthy(&(has_ro)) { xa_obj_elf_align(after_data, 16) } else { after_data });
+    let pad_ro = al_wrap((ro_off - after_data));
+    let after_ro = al_wrap((ro_off + ro_sz));
+    let bss_off = xa_obj_elf_align(after_ro, 16);
+    let rt_off = xa_obj_elf_align(after_ro, 8);
+    let pad_rt = al_wrap((rt_off - after_ro));
     let rd_off = al_wrap((rt_off + rt_sz));
     let sym_off = al_wrap((rd_off + rd_sz));
     let str_off = al_wrap((sym_off + sym_sz));
@@ -1450,20 +2506,32 @@ pub fn xa_obj_elf_emit(bundle0: Val) -> Val {
     let leaf_end = (if leaf_note.is_none() { gnustack_off } else { al_wrap((leaf_off + leaf_note.len())) });
     let shdr_off = xa_obj_elf_align(leaf_end, 8);
     let pad_shdr = al_wrap((shdr_off - leaf_end));
-    let ehdr_str = xa_obj_elf_blist_str_loop(reverse(xa_obj_elf_push_ehdr(e_machine, shdr_off, (if leaf_note.is_none() { 10 } else { 11 }), 8, None)), None, 0, None);
-    let shdr_rev = {
+    let sh_sym = al_wrap((6 + ro_d));
+    let sh_str = al_wrap((7 + ro_d));
+    let sh_shstr = al_wrap((8 + ro_d));
+    let shnum = al_wrap((al_wrap((10 + ro_d)) + (if leaf_note.is_none() { 0 } else { 1 })));
+    let ehdr_str = xa_obj_elf_blist_str_loop(reverse(xa_obj_elf_push_ehdr(e_machine, shdr_off, shnum, sh_shstr, None)), None, 0, None);
+    let sh0 = {
         let __th_1 = None;
         let __th_2 = xa_obj_elf_push_shdr(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, __th_1);
         let __th_3 = xa_obj_elf_push_shdr(nth(1, shs), 1, 6, 0, text_off, text_sz, 0, 0, text_align, 0, __th_2);
         let __th_4 = xa_obj_elf_push_shdr(nth(2, shs), 1, 3, 0, data_off, data_sz, 0, 0, 16, 0, __th_3);
-        let __th_5 = xa_obj_elf_push_shdr(nth(3, shs), 8, 3, 0, bss_off, bss_sz, 0, 0, 16, 0, __th_4);
-        let __th_6 = xa_obj_elf_push_shdr(nth(4, shs), 4, 64, 0, rt_off, rt_sz, 6, 1, 8, 24, __th_5);
-        let __th_7 = xa_obj_elf_push_shdr(nth(5, shs), 4, 64, 0, rd_off, rd_sz, 6, 2, 8, 24, __th_6);
-        let __th_8 = xa_obj_elf_push_shdr(nth(6, shs), 2, 0, 0, sym_off, sym_sz, 7, first_global, 8, 24, __th_7);
-        let __th_9 = xa_obj_elf_push_shdr(nth(7, shs), 3, 0, 0, str_off, str_sz, 0, 0, 1, 0, __th_8);
-        let __th_10 = xa_obj_elf_push_shdr(nth(8, shs), 3, 0, 0, shstr_off, shstr_sz, 0, 0, 1, 0, __th_9);
-        let __th_11 = xa_obj_elf_push_shdr(nth(9, shs), 1, 0, 0, gnustack_off, 0, 0, 0, 1, 0, __th_10);
-        xa_be_leaf_elf_note_shdr(leaf_note, nth(10, shs), leaf_off, __th_11)
+        xa_obj_elf_push_shdr(nth(3, shs), 8, 3, 0, bss_off, bss_sz, 0, 0, 16, 0, __th_4)
+    };
+    let sh1 = if al_truthy(&(has_ro)) {
+        xa_obj_elf_push_shdr(nth(11, shs), 1, 2, 0, ro_off, ro_sz, 0, 0, 16, 0, sh0)
+    } else {
+        sh0
+    };
+    let shdr_rev = {
+        let __th_1 = sh1;
+        let __th_2 = xa_obj_elf_push_shdr(nth(4, shs), 4, 64, 0, rt_off, rt_sz, sh_sym, 1, 8, 24, __th_1);
+        let __th_3 = xa_obj_elf_push_shdr(nth(5, shs), 4, 64, 0, rd_off, rd_sz, sh_sym, 2, 8, 24, __th_2);
+        let __th_4 = xa_obj_elf_push_shdr(nth(6, shs), 2, 0, 0, sym_off, sym_sz, sh_str, first_global, 8, 24, __th_3);
+        let __th_5 = xa_obj_elf_push_shdr(nth(7, shs), 3, 0, 0, str_off, str_sz, 0, 0, 1, 0, __th_4);
+        let __th_6 = xa_obj_elf_push_shdr(nth(8, shs), 3, 0, 0, shstr_off, shstr_sz, 0, 0, 1, 0, __th_5);
+        let __th_7 = xa_obj_elf_push_shdr(nth(9, shs), 1, 0, 0, gnustack_off, 0, 0, 0, 1, 0, __th_6);
+        xa_be_leaf_elf_note_shdr(leaf_note, nth(10, shs), leaf_off, __th_7)
     };
     let shdr_str = xa_obj_elf_blist_str_loop(reverse(shdr_rev), None, 0, None);
     bytes_concat(
@@ -1473,6 +2541,8 @@ pub fn xa_obj_elf_emit(bundle0: Val) -> Val {
             text_str,
             xa_obj_elf_zeros_str(pad_text),
             data_str,
+            xa_obj_elf_zeros_str(pad_ro),
+            ro_str,
             xa_obj_elf_zeros_str(pad_rt),
             rt_str,
             rd_str,

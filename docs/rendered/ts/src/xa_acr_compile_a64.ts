@@ -1533,7 +1533,7 @@ export function xaAcrCompileA64ObjTdFpc(forms: unknown, td: unknown, o2P: unknow
         cons(sym("sdk"), null),
         cons(sym("bss-lbls"), tail(tail(rtSplit)))
       ];
-      const bundle = xaBeA64EmitObjBundle(codeAll, dataAll, head(tail(rtSplit)), gdefs, null, td1, opts);
+      const bundle = xaObjMarkRoOk(xaBeA64EmitObjBundle(codeAll, dataAll, head(tail(rtSplit)), gdefs, null, td1, opts));
       const acrExts = xaAirRtPalExtNamesLoop(optRforms0, ["madvise", "_exit"]);
       const _xchk = xaObjCheckExts(xaObjBExts(bundle), xaObjX64StrSet(acrExts, xaObjAllowedExtsTd(exts, td1)));
       return cons((al_truthy(appleP) ? xaObjMachoEmit(bundle) : xaObjElfEmit(bundle)), ffi);

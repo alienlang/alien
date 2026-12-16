@@ -2804,7 +2804,7 @@ func xaBeX64LoadConstReg(_ op: Any?, _ reg: Any?, _ boxIntP: Any?, _ dataMap: An
                     let cm1 = xaBeX64EmitRawStrData(lbl, payload, nth(2, st1))
                     return xaBeX64Emit([15, reg, lbl], [nth(0, st1), nth(1, st1), cm1])
                 } else if (pairp(payload) || vecp(payload)) {
-                    let lp = xaBeX64NewDataLbl("xbx_dr_", st)
+                    let lp = xaBeX64NewDataLbl((xaAirRawDataRoP(a1) != nil ? "xbx_dr_" : "xbx_dm_"), st)
                     let lbl = lp.0
                     let st1 = lp.1
                     let bs = xaBeX64VecToList(payload)

@@ -1499,7 +1499,7 @@ private fun xaObjX64EmitBundleWithTmpl(codeInsts: Any?, dataInsts: Any?, bssSize
     val bssSyms = xaAppendFast(bssR.second, xaObjX64MkSecSyms(rtBssLabels, "bss", bssSize, "obj", null))
     val extM = xaObjX64StrSet(extSyms, emptyMap())
     val textSyms = xaObjX64MkSecSyms(textOrd, "text", textSz, "func", null)
-    val dataSyms = xaObjX64MkSecSyms(dataOrd, "data", dataSz, "obj", null)
+    val dataSyms = xaObjX64DataDefs(ndata, dataM, null, null)
     val localDefs = append(textSyms, append(dataSyms, bssSyms))
     val symM = xaObjX64SymMap(localDefs, emptyMap())
     val gdefsResolved = xaObjX64ResolveGlobals(globalDefs, symM, null)
@@ -1912,21 +1912,23 @@ private fun xaObjFinishX64Tmpl(cmod0: Any?, topFn: Any?, libP: Any?, libPfx: Any
         Pair("rt-bss-labels", rtBssLabels),
         Pair("target", tgtDesc)
     )
-    val bundle = xaObjLeafAttach(
-        xaObjX64EmitBundleWithTmpl(
+    val bundle = xaObjMarkRoOk(
+        xaObjLeafAttach(
+            xaObjX64EmitBundleWithTmpl(
+                ncode,
+                ndata,
+                cadr(rtSplit),
+                gdefs,
+                extSyms,
+                bopts,
+                rtPos,
+                rtSdefs,
+                rtCacc
+            ),
             ncode,
-            ndata,
-            cadr(rtSplit),
-            gdefs,
-            extSyms,
-            bopts,
-            rtPos,
-            rtSdefs,
-            rtCacc
-        ),
-        ncode,
-        "x86-64",
-        if (libP != null) expCsyms else null
+            "x86-64",
+            if (libP != null) expCsyms else null
+        )
     )
     return xaObjEmitElfWithDbg(bundle, modf, tgtDesc)
 }
@@ -2230,11 +2232,13 @@ fun xaObjFinishX64(cmod0: Any?, lmod: Any?, topFn: Any?, fnLblMap: Any?, dataMap
                 Pair("win64", win64P),
                 Pair("target", tgtDesc)
             )
-            val bundle = xaObjLeafAttach(
-                xaEmitX64ObjBundleOpts(ncode, ndata, cadr(rtSplit), gdefs, extSyms, bopts),
-                ncode,
-                "x86-64",
-                if (libP != null) expCsyms else null
+            val bundle = xaObjMarkRoOk(
+                xaObjLeafAttach(
+                    xaEmitX64ObjBundleOpts(ncode, ndata, cadr(rtSplit), gdefs, extSyms, bopts),
+                    ncode,
+                    "x86-64",
+                    if (libP != null) expCsyms else null
+                )
             )
             if (tgtDesc != null && xaTgtCoffP(tgtDesc) != null) {
                 val dbg = if (xaListLen(tgtDesc) > 8L) nth(8L, tgtDesc) else null
@@ -2674,11 +2678,13 @@ fun xaObjA64BuildBundle(ir: Any?, libP: Any?, libPfx: Any?, minos: Any?, sdk: An
         Pair("sdk", xaObjParseVer(sdk)),
         Pair("bss-lbls", nth(4L, ir))
     )
-    val bundle = xaObjLeafAttach(
-        xaBeA64EmitObjBundle(nth(0L, ir), nth(1L, ir), nth(2L, ir), nth(3L, ir), null, tgtDesc, opts),
-        nth(0L, ir),
-        "aarch64",
-        xaBeLeafGmExports(nth(3L, ir), libP, libPfx)
+    val bundle = xaObjMarkRoOk(
+        xaObjLeafAttach(
+            xaBeA64EmitObjBundle(nth(0L, ir), nth(1L, ir), nth(2L, ir), nth(3L, ir), null, tgtDesc, opts),
+            nth(0L, ir),
+            "aarch64",
+            xaBeLeafGmExports(nth(3L, ir), libP, libPfx)
+        )
     )
     val _xchk = xaObjCheckExts(xaObjBExts(bundle), xaObjAllowedExtsTd(exts, tgtDesc))
     return bundle

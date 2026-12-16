@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 120 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 124 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2901,6 +2901,101 @@ func xaBeA64ObjCollectDefs(forms any, sec any, lbls any, kind any, seen any, acc
 	}
 }
 
+// True when `forms` contains an `align32` directive (exceeding 16B `.data`/`.rodata` section alignment).
+// local
+func xaBeA64HasA32P(forms any) any {
+	if (forms == nil) {
+		return nil
+	} else if (pairp(alHead(forms)) && alEq(alHead(alHead(forms)), alSym("align32"))) {
+		return true
+	} else {
+		return xaBeA64HasA32P(alTail(forms))
+	}
+}
+
+// Sum exact payload bytes following a label up to an explicit `lbl`/`align8`/`align16` terminator; unknown forms fail closed to 0.
+// local
+func xaBeA64DataPayloadSz(forms any, acc any) any {
+	if (forms == nil) {
+		return acc
+	} else if (!pairp(alHead(forms))) {
+		return 0
+	} else {
+		f := alHead(forms)
+		__xar_case_k := alHead(f)
+		switch __xar_case_k {
+		case alSym("lbl"), alSym("align8"), alSym("align16"):
+			return acc
+		case alSym("u64"), alSym("u64-lbl"), alSym("addr"):
+			return xaBeA64DataPayloadSz(alTail(forms), alWrap((acc + 8)))
+		case alSym("bytes"):
+			return xaBeA64DataPayloadSz(alTail(forms), alWrap((acc + alLen(nth(1, f)))))
+		case alSym("zeros"):
+			n := nth(1, f)
+			if (numberp(n) && (!f64p(n)) && (n >= 0)) {
+				return xaBeA64DataPayloadSz(alTail(forms), alWrap((acc + n)))
+			} else {
+				return 0
+			}
+		default:
+			return 0
+		}
+	}
+}
+
+// Emit `(nm 'data off psz 'obj)` records for all alias labels in `grp` onto reversed `acc`.
+// local
+func xaBeA64ObjFlushDgrp(grp any, psz any, acc any) any {
+	if (grp == nil) {
+		return acc
+	} else {
+		return xaBeA64ObjFlushDgrp(
+			alTail(grp),
+			psz,
+			alCons(xaObjMkSym(alHead(alHead(grp)), alSym("data"), alTail(alHead(grp)), psz, alSym("obj")), acc),
+		)
+	}
+}
+
+// Collect `.data` symbol defs with producer-emitted payload extents from `data-forms` (excluding `align*` fill).
+func xaBeA64ObjDataDefs(forms any, lbls any, seen any, grp any, acc any) any {
+	if (forms == nil) {
+		return reverse(func() any { if (grp == nil) { return acc }; return xaBeA64ObjFlushDgrp(reverse(grp), 0, acc) }())
+	} else {
+		form := alHead(forms)
+		if (pairp(form) && alEq(alHead(form), alSym("lbl"))) {
+			nm := nth(1, form)
+			if ((!stringp(nm)) || alHas(seen, nm)) {
+				return xaBeA64ObjDataDefs(alTail(forms), lbls, seen, grp, acc)
+			} else {
+				info := alGet(lbls, nm)
+				off := func() any { if pairp(info) { return alHead(info) }; return info }()
+				if (!numberp(off)) {
+					panic(alCat("xa-be-a64-obj-data-defs: undefined data label: ", nm))
+				} else {
+					return xaBeA64ObjDataDefs(
+						alTail(forms),
+						lbls,
+						alPut(seen, nm, true),
+						alCons(alCons(nm, off), grp),
+						acc,
+					)
+				}
+			}
+		} else if (grp == nil) {
+			return xaBeA64ObjDataDefs(alTail(forms), lbls, seen, nil, acc)
+		} else {
+			return xaBeA64ObjDataDefs(
+				alTail(forms),
+				lbls,
+				seen,
+				nil,
+				xaBeA64ObjFlushDgrp(reverse(grp), xaBeA64DataPayloadSz(forms, 0), acc),
+			)
+		}
+	}
+}
+
 // Collect .bss local-def records from (name . off) pairs plus xa_bss_base.
 func xaBeA64ObjCollectBssDefs(pairs any, seen any, acc any) any {
 	if (pairs == nil) {
@@ -3635,7 +3730,7 @@ func xaBeA64EmitObjBundle(codeForms0 any, dataForms0 any, bssSize0 any, globalDe
 	textRelocs := nth(0, tmap)
 	dataRelocs := nth(0, dmap)
 	tDefs := xaBeA64ObjCollectDefs(wcode, alSym("text"), textLbls, alSym("func"), map[any]any{}, nil)
-	dDefs := xaBeA64ObjCollectDefs(dataForms, alSym("data"), dataLbls, alSym("obj"), map[any]any{}, nil)
+	dDefs := func() any { if alTruthy(xaBeA64HasA32P(dataForms)) { return xaBeA64ObjCollectDefs(dataForms, alSym("data"), dataLbls, alSym("obj"), map[any]any{}, nil) }; return xaBeA64ObjDataDefs(dataForms, dataLbls, map[any]any{}, nil, nil) }()
 	bDefs := xaBeA64ObjCollectBssDefs(bssPairs, map[any]any{}, nil)
 	localDefs := xaAppendFast(tDefs, xaAppendFast(dDefs, xaAppendFast(bDefs, reverse(nth(1, dmap)))))
 	resolvedGlobals := xaBeA64ObjResolveGlobals(globalDefs, textLbls, dataLbls, bssLbls, nil)

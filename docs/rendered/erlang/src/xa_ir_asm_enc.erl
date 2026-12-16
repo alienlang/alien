@@ -4868,7 +4868,7 @@ xa_emit_x64_obj_bundle_format(CodeInsts, DataInsts, BssSize, GlobalDefs, ExtSyms
         true -> TextSyms0;
         false -> xa_obj_x64_apply_sym_names(TextSyms0, SymNames, nil)
     end,
-    DataSyms = xa_obj_x64_mk_sec_syms(DataOrd, data, DataSz, obj, nil),
+    DataSyms = xa_obj_x64_data_defs(Ndata, DataM, nil, nil),
     LocalDefs = (TextSyms ++ (DataSyms ++ BssSyms)),
     SymM = xa_obj_x64_sym_map(LocalDefs, #{}),
     GdefsResolved = xa_obj_x64_resolve_globals(GlobalDefs, SymM, nil),
@@ -5618,7 +5618,7 @@ xa_emit_x64_obj_bundle_opts(CodeInsts, DataInsts, BssSize, GlobalDefs, ExtSyms, 
             BssSyms = xa_append_fast(al_cdr(BssR), xa_obj_x64_mk_sec_syms(RtBssLabels, bss, BssSize, obj, nil)),
             ExtM = xa_obj_x64_str_set(ExtSyms, #{}),
             TextSyms = xa_obj_x64_mk_sec_syms(TextOrd, text, TextSz, func, nil),
-            DataSyms = xa_obj_x64_mk_sec_syms(DataOrd, data, DataSz, obj, nil),
+            DataSyms = xa_obj_x64_data_defs(Ndata, DataM, nil, nil),
             LocalDefs = (TextSyms ++ (DataSyms ++ BssSyms)),
             SymM = xa_obj_x64_sym_map(LocalDefs, #{}),
             GdefsResolved = xa_obj_x64_resolve_globals(GlobalDefs, SymM, nil),

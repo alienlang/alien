@@ -269,48 +269,53 @@
           p1
           (fx+ poff 12))))))
 
-;; Map logical section symbol (text/data/bss) to COFF section number (1=.text, 3=.data, 4=.bss).
+;; Map logical section symbol (text/rodata/data/bss) to COFF section number (1=.text, 2=.rdata, 3=.data, 4=.bss).
 (def xa-obj-coff-sec-num (sec)
   (cond
     ((or (eq sec 'text) (equal sec "text")) 1)
+    ((or (eq sec 'rodata) (equal sec "rodata")) 2)
     ((or (eq sec 'data) (equal sec "data")) 3)
     ((or (eq sec 'bss) (equal sec "bss")) 4)
     (t (error (cat "xa-obj-coff-emit: unknown section kind: " (str sec))))))
 
-;; Map logical section symbol (text/data/bss) to its COFF section symbol table index (0, 4, 6).
+;; Map logical section symbol (text/rodata/data/bss) to its COFF section symbol table index (0, 2, 4, 6).
 (def xa-obj-coff-sec-sym-idx (sec)
   (cond
     ((or (eq sec 'text) (equal sec "text")) 0)
+    ((or (eq sec 'rodata) (equal sec "rodata")) 2)
     ((or (eq sec 'data) (equal sec "data")) 4)
     ((or (eq sec 'bss) (equal sec "bss")) 6)
     (t (error (cat "xa-obj-coff-emit: unknown section kind: " (str sec))))))
 
-;; Return the byte length of logical section `sec` (text/data/bss), failing closed on unknown section kinds.
-(def- xa-obj-coff-sec-sz (sec text-sz data-sz bss-sz)
+;; Return the byte length of logical section `sec` (text/rodata/data/bss), failing closed on unknown section kinds.
+(def- xa-obj-coff-sec-sz (sec text-sz ro-sz data-sz bss-sz)
   (cond
     ((or (eq sec 'text) (equal sec "text")) text-sz)
+    ((or (eq sec 'rodata) (equal sec "rodata")) ro-sz)
     ((or (eq sec 'data) (equal sec "data")) data-sz)
     ((or (eq sec 'bss) (equal sec "bss")) bss-sz)
     (t (error (cat "xa-obj-coff-emit: unknown section kind: " (str sec))))))
 
 ;; Validate defined symbol names, section kinds, offset/size bounds, and (when `dup-p`) duplicate global names.
-(def- xa-obj-coff-check-syms (syms text-sz data-sz bss-sz dup-p seen)
+(def- xa-obj-coff-check-syms (syms text-sz ro-sz data-sz bss-sz dup-p seen)
   (if (null syms)
     seen
     (let* ((s (car syms))
            (nm (xa-obj-sym-name s))
-           (lim (xa-obj-coff-sec-sz (xa-obj-sym-sec s) text-sz data-sz bss-sz))
+           (lim (xa-obj-coff-sec-sz (xa-obj-sym-sec s) text-sz ro-sz data-sz bss-sz))
            (off (xa-obj-sym-off s))
            (sz (xa-obj-sym-size s)))
       (cond
         ((null (xa-obj-sym-name-valid-p nm))
          (error "xa-obj-coff-emit: symbol name must be non-empty and contain no NUL bytes"))
+        ((and (xa-obj-rodata-sec-p (xa-obj-sym-sec s)) (fx<= ro-sz 0))
+         (error (cat "xa-obj-coff-emit: rodata symbol without .rdata payload: " nm)))
         ((and dup-p (has seen nm))
          (error (cat "xa-obj-coff-emit: duplicate global symbol: " nm)))
         ((or (not (numberp off)) (f64p off) (< off 0) (> off lim)
              (not (numberp sz)) (f64p sz) (< sz 0) (> (+ off sz) lim))
          (error (cat "xa-obj-coff-emit: symbol out of section bounds: " nm)))
-        (t (xa-obj-coff-check-syms (cdr syms) text-sz data-sz bss-sz dup-p (if dup-p (put seen nm t) seen)))))))
+        (t (xa-obj-coff-check-syms (cdr syms) text-sz ro-sz data-sz bss-sz dup-p (if dup-p (put seen nm t) seen)))))))
 
 ;; Build a map of symbol-name -> t from global symbol definition records.
 (def xa-obj-coff-global-set (gdefs m)
@@ -459,17 +464,18 @@
     0
     (fx* (if (fx>= nrels 65535) (fx+ nrels 1) nrels) 10)))
 
-;; Emit a complete PE/COFF AMD64 .obj byte list from an already-pruned x86-64 ObjBundle and optional DWARF 4 section
-;; list `dsecs`. Keeps `.text`, `.rdata`, `.data`, `.bss`, `.xdata`, and `.pdata` section bytes identical whether
-;; `dsecs` is nil or not.
-(def- xa-obj-coff-emit-with-dsecs (bundle dsecs)
+;; Emit a complete PE/COFF AMD64 .obj byte list from an already-pruned/split x86-64 ObjBundle, read-only `.rdata`
+;; payload `ro-str`, and optional DWARF 4 section list `dsecs`. Keeps `.text`, `.rdata`, `.data`, `.bss`, `.xdata`,
+;; and `.pdata` section bytes identical whether `dsecs` is nil or not.
+(def- xa-obj-coff-emit-with-dsecs (bundle ro-str dsecs)
   (let* ((text-payload (xa-obj-b-text bundle))
          (text-sz (xa-obj-coff-payload-len text-payload))
+         (ro-sz (len ro-str))
          (data-payload (xa-obj-b-data bundle))
          (data-sz (xa-obj-coff-payload-len data-payload))
          (bss-sz (xa-obj-b-bss bundle))
          (_schk (if (or (not (numberp bss-sz)) (< bss-sz 0)
-                        (> text-sz 2147483647) (> data-sz 2147483647) (> bss-sz 2147483647))
+                        (> text-sz 2147483647) (> ro-sz 2147483647) (> data-sz 2147483647) (> bss-sz 2147483647))
                   (error "xa-obj-coff-emit: section size out of 32-bit COFF range")
                   t))
          (trelocs-in (xa-obj-b-trelocs bundle))
@@ -488,8 +494,8 @@
          (np-rels (xa-list-len prelocs))
          (ndw (xa-list-len dsecs))
          (nsec (fx+ 6 ndw))
-         (_lchk (xa-obj-coff-check-syms locals-in text-sz data-sz bss-sz nil (map)))
-         (gset (xa-obj-coff-check-syms globals-in text-sz data-sz bss-sz t (map)))
+         (_lchk (xa-obj-coff-check-syms locals-in text-sz ro-sz data-sz bss-sz nil (map)))
+         (gset (xa-obj-coff-check-syms globals-in text-sz ro-sz data-sz bss-sz t (map)))
          (local-m (xa-obj-coff-index-locals locals-in (map)))
          (flocals (xa-obj-coff-filter-locals locals-in gset nil))
          (nt-rels (xa-list-len trelocs-in))
@@ -498,7 +504,7 @@
          (sr0 (xa-obj-coff-push-sym ".text" 0 1 0 3 1 nil 4 nil))
          (sa0 (xa-obj-coff-push-aux-sec text-sz nt-rels 1 (nth 0 sr0)))
          (sr1 (xa-obj-coff-push-sym ".rdata" 0 2 0 3 1 (nth 1 sr0) (nth 2 sr0) sa0))
-         (sa1 (xa-obj-coff-push-aux-sec 0 0 2 (nth 0 sr1)))
+         (sa1 (xa-obj-coff-push-aux-sec ro-sz 0 2 (nth 0 sr1)))
          (sr2 (xa-obj-coff-push-sym ".data" 0 3 0 3 1 (nth 1 sr1) (nth 2 sr1) sa1))
          (sa2 (xa-obj-coff-push-aux-sec data-sz nd-rels 3 (nth 0 sr2)))
          (sr3 (xa-obj-coff-push-sym ".bss" 0 4 0 3 1 (nth 1 sr2) (nth 2 sr2) sa2))
@@ -530,8 +536,12 @@
          (after-text (fx+ hdr-end text-sz))
          (trel-ptr (if (fx> nt-rels 0) after-text 0))
          (after-trel (fx+ after-text (xa-obj-coff-reloc-tbl-sz nt-rels)))
-         (data-off (xa-obj-elf-align after-trel 4))
-         (pad-data (fx- data-off after-trel))
+         (rdata-off (if (fx> ro-sz 0) (xa-obj-elf-align after-trel 16) after-trel))
+         (pad-rdata (fx- rdata-off after-trel))
+         (rdata-ptr (if (fx> ro-sz 0) rdata-off 0))
+         (after-rdata (fx+ rdata-off ro-sz))
+         (data-off (xa-obj-elf-align after-rdata 4))
+         (pad-data (fx- data-off after-rdata))
          (data-ptr (if (fx> data-sz 0) data-off 0))
          (after-data (fx+ data-off data-sz))
          (drel-ptr (if (fx> nd-rels 0) after-data 0))
@@ -556,8 +566,8 @@
                     (xa-obj-coff-push-fhdr nsec sym-ptr nsyms)
                     ;; [1] .text: CNT_CODE|ALIGN_64BYTES|MEM_EXECUTE|MEM_READ = 0x60700020 (1617952800)
                     (xa-obj-coff-push-shdr ".text" text-sz text-ptr trel-ptr nt-rels 1617952800)
-                    ;; [2] .rdata: CNT_INITIALIZED_DATA|ALIGN_8BYTES|MEM_READ = 0x40400040 (1077936192)
-                    (xa-obj-coff-push-shdr ".rdata" 0 0 0 0 1077936192)
+                    ;; [2] .rdata: CNT_INITIALIZED_DATA|ALIGN_16BYTES|MEM_READ = 0x40500040 (1078984768), 0 relocs
+                    (xa-obj-coff-push-shdr ".rdata" ro-sz rdata-ptr 0 0 1078984768)
                     ;; [3] .data: CNT_INITIALIZED_DATA|ALIGN_16BYTES|MEM_READ|MEM_WRITE = 0xC0500040 (3226468416), like ELF
                     (xa-obj-coff-push-shdr ".data" data-sz data-ptr drel-ptr nd-rels 3226468416)
                     ;; [4] .bss: CNT_UNINITIALIZED_DATA|ALIGN_16BYTES|MEM_READ|MEM_WRITE = 0xC0500080 (3226468480), like ELF
@@ -569,6 +579,8 @@
                     (xa-obj-coff-push-dw-shdrs dw-shnames dw-lays)
                     (xa-obj-coff-push-payload-patched text-payload tpatch-m)
                     (xa-obj-coff-push-reloc-tbl trelocs nt-rels)
+                    (xa-gcd-zeros pad-rdata)
+                    (xa-obj-coff-push-payload-patched ro-str (map))
                     (xa-gcd-zeros pad-data)
                     (xa-obj-coff-push-payload-patched data-payload dpatch-m)
                     (xa-obj-coff-push-reloc-tbl drelocs nd-rels)
@@ -585,7 +597,8 @@
 
 ;; Emit a complete PE/COFF AMD64 .obj byte list from an x86-64 ObjBundle (with optional 16th unwind field).
 (def xa-obj-coff-emit (bundle0)
-  (let ((b (xa-obj-prune-bss-bundle bundle0))) (xa-obj-coff-emit-with-dsecs b (xa-obj-leaf-coff-dsecs b nil))))
+  (let ((rsp (xa-obj-split-rodata-bundle (xa-obj-prune-bss-bundle bundle0))))
+    (xa-obj-coff-emit-with-dsecs (cdr rsp) (car rsp) (xa-obj-leaf-coff-dsecs (cdr rsp) nil))))
 
 ;;; ============================================================================
 ;;; Win64 COFF Static-Quote DAG (Pure User-Space x64, Win64 SEH-Compliant)
@@ -723,11 +736,11 @@
            (pm1 (if (fx= ty 1) (xa-obj-coff-patch-u64 patch-m off add) (xa-obj-coff-patch-u32 patch-m off add))))
       (xa-obj-coff-proc-dw-rels (cdr rels) sec-sz pm1 (cons (list off sidx rtype) acc)))))
 
-;; Build all 8 DWARF 4 section records for Win64 COFF from assembled `.text`/`.data`, ObjBundle symbols, `-g` spec
+;; Build all 8 DWARF 4 section records for Win64 COFF from assembled `.text`/`.data`/`.rdata`, ObjBundle symbols, `-g` spec
 ;; and optional `extra` (`#(xdbg-tbl dctx funs ftypes)` for locals, statement lines, inlined frames and structs).
 ;; Returns a list of 8 records `(name payload patch-map relocs align-chars)` for `.debug_abbrev`..`.debug_str`.
-(def- xa-obj-coff-build-dwarf (text-s data-s locals globals dbg extra) (!fs-ro !try)
-  (let* ((bs (xa-dwo-m-bundle-syms (append locals globals) data-s (map) (map) nil))
+(def- xa-obj-coff-build-dwarf (text-s data-s ro-s locals globals dbg extra) (!fs-ro !try)
+  (let* ((bs (xa-dwo-m-bundle-syms (append locals globals) data-s ro-s (map) (map) nil))
          (lmap (at bs 0))
          (usrcs (nth 1 dbg))
          (rsrcs (nth 2 dbg))
@@ -833,13 +846,15 @@
         (xa-obj-coff-push-dw-bodies (cdr dsecs) (cdr lays))))))
 
 ;; Emit a PE/COFF AMD64 .obj byte list with DWARF 4 debug sections (`.debug_abbrev`..`.debug_str`) and 0-byte
-;; `.text`/`.data`/`.bss`/`.xdata`/`.pdata` section drift vs `xa-obj-coff-emit`.
+;; `.text`/`.rdata`/`.data`/`.bss`/`.xdata`/`.pdata` section drift vs `xa-obj-coff-emit`.
 (def xa-obj-coff-emit-dbg (bundle0 dbg extra) (!fs-ro !try)
-  (let* ((bundle (xa-obj-prune-bss-bundle bundle0))
+  (let* ((rsp (xa-obj-split-rodata-bundle (xa-obj-prune-bss-bundle bundle0)))
+         (ro-str (car rsp))
+         (bundle (cdr rsp))
          (dsecs (xa-obj-coff-build-dwarf (xa-obj-coff-as-str (xa-obj-b-text bundle))
-                  (xa-obj-coff-as-str (xa-obj-b-data bundle))
+                  (xa-obj-coff-as-str (xa-obj-b-data bundle)) ro-str
                   (xa-obj-b-locals bundle) (xa-obj-b-globals bundle) dbg extra)))
-    (xa-obj-coff-emit-with-dsecs bundle (xa-obj-leaf-coff-dsecs bundle dsecs))))
+    (xa-obj-coff-emit-with-dsecs bundle ro-str (xa-obj-leaf-coff-dsecs bundle dsecs))))
 
 ;;; ============================================================================
 ;;; Shared AIR-L f64 Leaf Unboxing & Multi-Target x86-64 Leaf Export Helpers

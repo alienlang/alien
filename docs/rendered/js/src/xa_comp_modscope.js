@@ -2689,7 +2689,7 @@ function xaObjEmitX64Freestanding(lmod1, cmod0, topFn, exps, exts, cbs, libPfx, 
     cons(sym("win64"), null),
     cons(sym("target"), tgtDesc)
   ];
-  const bundle = xaEmitX64ObjBundleOpts(ncode, ndata, 0n, gdefs, null, bopts);
+  const bundle = xaObjMarkRoOk(xaEmitX64ObjBundleOpts(ncode, ndata, 0n, gdefs, null, bopts));
   return xaObjEmitElfWithDbg(bundle, cmod0, tgtDesc);
 }
 

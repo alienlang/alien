@@ -2785,7 +2785,7 @@ fun xaObjEmitX64Freestanding(lmod1: Any?, cmod0: Any?, topFn: Any?, exps: Any?, 
         Pair("win64", null),
         Pair("target", tgtDesc)
     )
-    val bundle = xaEmitX64ObjBundleOpts(ncode, ndata, 0L, gdefs, null, bopts)
+    val bundle = xaObjMarkRoOk(xaEmitX64ObjBundleOpts(ncode, ndata, 0L, gdefs, null, bopts))
     return xaObjEmitElfWithDbg(bundle, cmod0, tgtDesc)
 }
 

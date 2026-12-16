@@ -2917,7 +2917,13 @@ xa_be_x64_load_const_reg(Op, Reg, BoxIntP, DataMap, St) ->
                                                                 xa_be_x64_emit([15, Reg, Lbl_5], [al_nth(0, St1_5), al_nth(1, St1_5), Cm1_1]);
                                                                 false -> case ((is_list(Payload) andalso Payload =/= []) orelse
                                                                     (is_tuple(Payload) andalso element(1, Payload) =:= al_vec)) of
-                                                                    true -> Lp_2 = xa_be_x64_new_data_lbl("xbx_dr_", St),
+                                                                    true -> Lp_2 = xa_be_x64_new_data_lbl(
+                                                                        case al_truthy(xa_air_raw_data_ro_p(A1)) of
+                                                                            true -> "xbx_dr_";
+                                                                            false -> "xbx_dm_"
+                                                                        end,
+                                                                        St
+                                                                    ),
                                                                     Lbl_6 = al_car(Lp_2),
                                                                     St1_6 = al_cdr(Lp_2),
                                                                     Bs_1 = xa_be_x64_vec_to_list(Payload),

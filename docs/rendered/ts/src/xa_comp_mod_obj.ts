@@ -1442,7 +1442,7 @@ function xaObjX64EmitBundleWithTmpl(codeInsts: unknown, dataInsts: unknown, bssS
   const bssSyms = xaAppendFast(tail(bssR), xaObjX64MkSecSyms(rtBssLabels, sym("bss"), bssSize, sym("obj"), null));
   const extM = xaObjX64StrSet(extSyms, new Map());
   const textSyms = xaObjX64MkSecSyms(textOrd, sym("text"), textSz, sym("func"), null);
-  const dataSyms = xaObjX64MkSecSyms(dataOrd, sym("data"), dataSz, sym("obj"), null);
+  const dataSyms = xaObjX64DataDefs(ndata, dataM, null, null);
   const localDefs = append(textSyms, append(dataSyms, bssSyms));
   const symM = xaObjX64SymMap(localDefs, new Map());
   const gdefsResolved = xaObjX64ResolveGlobals(globalDefs, symM, null);
@@ -1892,11 +1892,13 @@ function xaObjFinishX64Tmpl(cmod0: unknown, topFn: unknown, libP: unknown, libPf
     cons(sym("rt-bss-labels"), rtBssLabels),
     cons(sym("target"), tgtDesc)
   ];
-  const bundle = xaObjLeafAttach(
-    xaObjX64EmitBundleWithTmpl(ncode, ndata, head(tail(rtSplit)), gdefs, extSyms, bopts, rtPos, rtSdefs, rtCacc),
-    ncode,
-    "x86-64",
-    (al_truthy(libP) ? expCsyms : null)
+  const bundle = xaObjMarkRoOk(
+    xaObjLeafAttach(
+      xaObjX64EmitBundleWithTmpl(ncode, ndata, head(tail(rtSplit)), gdefs, extSyms, bopts, rtPos, rtSdefs, rtCacc),
+      ncode,
+      "x86-64",
+      (al_truthy(libP) ? expCsyms : null)
+    )
   );
   return xaObjEmitElfWithDbg(bundle, modf, tgtDesc);
 }
@@ -2167,11 +2169,13 @@ export function xaObjFinishX64(cmod0: unknown, lmod: unknown, topFn: unknown, fn
         cons(sym("win64"), win64P),
         cons(sym("target"), tgtDesc)
       ];
-      const bundle = xaObjLeafAttach(
-        xaEmitX64ObjBundleOpts(ncode, ndata, head(tail(rtSplit)), gdefs, extSyms, bopts),
-        ncode,
-        "x86-64",
-        (al_truthy(libP) ? expCsyms : null)
+      const bundle = xaObjMarkRoOk(
+        xaObjLeafAttach(
+          xaEmitX64ObjBundleOpts(ncode, ndata, head(tail(rtSplit)), gdefs, extSyms, bopts),
+          ncode,
+          "x86-64",
+          (al_truthy(libP) ? expCsyms : null)
+        )
       );
       if (((!(tgtDesc === null)) && al_truthy(xaTgtCoffP(tgtDesc)))) {
         const dbg = ((xaListLen(tgtDesc) > 8n) ? nth(8n, tgtDesc) : null);
@@ -2576,11 +2580,13 @@ export function xaObjA64BuildBundle(ir: unknown, libP: unknown, libPfx: unknown,
     cons(sym("sdk"), xaObjParseVer(sdk)),
     cons(sym("bss-lbls"), nth(4n, ir))
   ];
-  const bundle = xaObjLeafAttach(
-    xaBeA64EmitObjBundle(nth(0n, ir), nth(1n, ir), nth(2n, ir), nth(3n, ir), null, tgtDesc, opts),
-    nth(0n, ir),
-    "aarch64",
-    xaBeLeafGmExports(nth(3n, ir), libP, libPfx)
+  const bundle = xaObjMarkRoOk(
+    xaObjLeafAttach(
+      xaBeA64EmitObjBundle(nth(0n, ir), nth(1n, ir), nth(2n, ir), nth(3n, ir), null, tgtDesc, opts),
+      nth(0n, ir),
+      "aarch64",
+      xaBeLeafGmExports(nth(3n, ir), libP, libPfx)
+    )
   );
   const _xchk = xaObjCheckExts(xaObjBExts(bundle), xaObjAllowedExtsTd(exts, tgtDesc));
   return bundle;
