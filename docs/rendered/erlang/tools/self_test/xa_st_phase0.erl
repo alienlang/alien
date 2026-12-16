@@ -1459,14 +1459,18 @@ xat_sl_take(Xs, K, Acc) ->
         false -> xat_sl_take(al_cdr(Xs), al_wrap((K - 1)), al_cons(al_car(Xs), Acc))
     end.
 
-%% Report whether a path names a generated compiler source exempt from the size policy.
+%% Report whether a path names a generator-owned compiler source exempt from the size policy
+%% (exact 7-shard manifest matching tests/run_air_m4b_gen_templates.aln and tools/scripts/perf_guard/formats.aln).
 % local
 xat_sl_generated_p(P) ->
-    case (P =:= "src/xa_compiler_all.aln") of
-        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-        _ ->
-            xat_startswith(P, "src/xa_air_rt_x64_tmpl_")
-    end.
+    ((P =:= "src/xa_compiler_all.aln") orelse
+        (P =:= "src/xa_air_rt_x64_tmpl_core.aln") orelse
+        (P =:= "src/xa_air_rt_x64_tmpl_num.aln") orelse
+        (P =:= "src/xa_air_rt_x64_tmpl_data.aln") orelse
+        (P =:= "src/xa_air_rt_x64_tmpl_sys.aln") orelse
+        (P =:= "src/xa_air_rt_x64_tmpl_sb.aln") orelse
+        (P =:= "src/xa_air_rt_x64_tmpl_par.aln") orelse
+        (P =:= "src/xa_air_rt_x64_tmpl_pal.aln")).
 
 %% Split entries into `prefix/name` `.aln` files (minus generated ones) and visible subdirectories that are not symlinks.
 % local
