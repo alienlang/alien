@@ -1082,7 +1082,6 @@
            (finish-eoi st rw0 c0 c1 c2 c3))
           ((or (and (fx>= mk 208) (fx<= mk 215)) (fx= mk 1))
            (marker-loop data n p1 0 st lim flags rw0 c0 c1 c2 c3))
-          ((and (fx>= rw0 0) (fx< rw0 2)) (res/Err "jpeg: work budget exceeded"))
           ((fx> (fx+ p1 2) n)
            (if (lenient-seg-ok? lenient mk st c0 c1 c2 c3) (finish-lenient-rem st rw0 p1 n c0 c1 c2 c3)
              (res/Err "jpeg: truncated marker segment length")))
