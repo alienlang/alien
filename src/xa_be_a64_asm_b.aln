@@ -952,7 +952,7 @@
     (and (fx> w 0) (equal (if pp (nth 3 ins) (nth 2 ins)) 28) (fx< o 216) (fx> (fx+ o w) 208))))
 
 ;; True when `xs` writes the TC catch-record top `[x28 + 208]`, disabling trap deduplication across handler depths.
-(def- xa-be-a64-peep-has-catch-top-p (xs)
+(def xa-be-a64-peep-has-catch-top-p (xs)
   (cond
     ((null xs) nil)
     ((xa-be-a64-peep-ctop-store-p (car xs)) t)
@@ -1989,6 +1989,9 @@
        (or (equal lbl "rt_sb_stack_err")
            (equal lbl "rt_sandbox_fuel_err")
            (equal lbl "rt_err_type")
+           (equal lbl "rt_err_match_arity")
+           (equal lbl "rt_err_match_fail")
+           (equal lbl "rt_err_val")
            (equal lbl "rt_err_pair")
            (equal lbl "rt_err_not_num")
            (equal lbl "rt_err_i64_val")

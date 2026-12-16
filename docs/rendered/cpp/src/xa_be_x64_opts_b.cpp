@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 159 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 160 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -953,6 +953,16 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
+/// Eliminate redundant `(150 224 0)` (`mov gs:[224], 0`) MV-marker clears via full-CFG forward known-zero dataflow
+/// whenever every incoming path already zeroed `gs:[224]` (via an earlier clear or single-value callee in `sv-m`).
+[[nodiscard]] AlVal xa_be_x64_mv_fwd_elim(auto ir, auto ref0, auto sv_m) {
+  if (al_is_null(ir) || (!(al_truthy(xa_be_x64_mv_fwd_prescan(ir, sv_m, int64_t{0}, nullptr))))) {
+    return ir;
+  } else {
+    return xa_be_x64_mv_fwd_run(ir, ref0, sv_m);
+  }
+}
+
 /// Eliminate dead `(150 224 0)` (`mov gs:[224], 0`) MV-marker clears in framed, catch-free functions whenever every
 /// path overwrites `gs:[224]` before any MV read, runtime/indirect call, tailcall, or return. Returns `ir` itself when no
 /// clear can go (every clear provably read on its straight-line path, or none dead after the CFG solve).
@@ -1067,7 +1077,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     const auto p2o = xa_be_x64_ovf_undo(p2, call_arity_m, mv_ret_p);
     const auto p3 = xa_be_x64_post_lv_br_clean(p2o, ref0, cold_first, xa_be_x64_fr_counted_p(fr));
     const auto p3h = xa_be_x64_steady_peep(p3, fr, has_fp_get_p, call_arity_m, safe_slot_min, cmod_out);
-    const auto p4 = xa_be_x64_dead_mv_clear(p3h, fr, sv_m);
+    const auto p4a = xa_be_x64_mv_fwd_elim(p3h, ref0, sv_m);
+    const auto p4 = xa_be_x64_dead_mv_clear(p4a, fr, sv_m);
     const auto p4x = xa_be_x64_fwd_imm_ovf_stores(
       xa_be_x64_xs_peep(p4, fr, has_fp_get_p, safe_slot_min),
       safe_slot_min

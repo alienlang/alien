@@ -135,7 +135,7 @@ private func xaAirRtAddTrampFlat(_ s: Any?, _ i: Int64, _ n: Int64, _ m: Any?) -
 }
 
 func xaAirRtAddTrampLbls(_ m: Any?) -> Any? {
-    let s = "rt_gc_entry:0 rt_call_clo:3 rt_call_clo_vec:2 rt_b_xa_try:1 rt_unwind_return:1 rt_clone_thread:4 rt_jit_invoke_tramp:7 rt_sb_longjmp:1 rt_lib_run_init_on_tc:1 xa_init_program:0 rt_sha256_blocks_shani:3 rt_crc32c_hw:3 rt_x64_detect_avx2_fma:0 rt_x64_detect_avx512vl_dq:0 rt_x64_detect_sse41:0 rt_x64_detect_sha_ni:0 rt_aead_hw_probe:1 rt_aead_aes128_ecb_hw:1 rt_aead_aes256_ecb_hw:1 rt_aead_aes_ecb_hw:1 rt_aead_aes128_cbcmac_hw:1 rt_aead_aes128_ctr_hw:1 rt_aead_chacha20_block_hw:1 rt_aead_chacha20_xor_hw:1 rt_aead_aes128_gcm_hw:1 rt_aead_aes256_gcm_hw:1 rt_aead_aes128_gcm_fast_hw:1 rt_aead_aes256_gcm_fast_hw:1 rt_aead_chacha20_avx2:1 rt_aead_chacha20_avx512:1 rt_aead_aes256_gcm_siv_hw:1 rt_argon2_fill_block_avx512:4 rt_argon2_fill_block_avx2:4 rt_sha512_hw_probe:1 rt_sha512_blocks_hw:4 rt_sha512_blocks_avx512:4 rt_pqc_hw_probe:1 rt_keccak4x_hw:2 rt_keccak1x_hw:2 rt_keccak1x_avx512:2 rt_keccak1x_absorb_avx512:5 rt_pqmul_avx2:6 rt_ntt_avx2:4 rt_ecc_hw_probe:1 rt_fe25519_mul_hw:3 rt_fe25519_sq_hw:3 rt_p256_mont_mul_hw:3 rt_p256_mont_sq_hw:3 rt_fe25519_add_hw:3 rt_fe25519_sub_hw:3 rt_p256_add_hw:3 rt_p256_sub_hw:3 rt_p256_dbl_hw:2 rt_p256_madd_hw:4 rt_fe25519_ed_dbl_hw:3 rt_fe25519_ed_add_hw:4 rt_ecc_lookup_hw:5 rt_p384_mont_mul_hw:3 rt_p384_mont_sq_hw:3 rt_p384_add_hw:3 rt_p384_sub_hw:3 rt_p384_lookup_hw:4 rt_modexp_hw_probe:1 rt_mont_mul_hw:6 rt_mont_sqr_hw:6 rt_mont_gather_hw:4 rt_mont_rmodn_hw:4 rt_ffi_bmi2_probe:1 rt_ffi_leb128_dec_bmi2:5 rt_ffi_leb128_enc_bmi2:5 "
+    let s = "rt_gc_entry:0 rt_call_clo:3 rt_call_clo_vec:2 rt_b_xa_try:1 rt_unwind_return:1 rt_clone_thread:4 rt_jit_invoke_tramp:7 rt_sb_longjmp:1 rt_lib_run_init_on_tc:1 rt_lib_run_trim_gc_on_tc:1 xa_init_program:0 rt_sha256_blocks_shani:3 rt_crc32c_hw:3 rt_x64_detect_avx2_fma:0 rt_x64_detect_avx512vl_dq:0 rt_x64_detect_sse41:0 rt_x64_detect_sha_ni:0 rt_aead_hw_probe:1 rt_aead_aes128_ecb_hw:1 rt_aead_aes256_ecb_hw:1 rt_aead_aes_ecb_hw:1 rt_aead_aes128_cbcmac_hw:1 rt_aead_aes128_ctr_hw:1 rt_aead_chacha20_block_hw:1 rt_aead_chacha20_xor_hw:1 rt_aead_aes128_gcm_hw:1 rt_aead_aes256_gcm_hw:1 rt_aead_aes128_gcm_fast_hw:1 rt_aead_aes256_gcm_fast_hw:1 rt_aead_chacha20_avx2:1 rt_aead_chacha20_avx512:1 rt_aead_aes256_gcm_siv_hw:1 rt_argon2_fill_block_avx512:4 rt_argon2_fill_block_avx2:4 rt_sha512_hw_probe:1 rt_sha512_blocks_hw:4 rt_sha512_blocks_avx512:4 rt_pqc_hw_probe:1 rt_keccak4x_hw:2 rt_keccak1x_hw:2 rt_keccak1x_avx512:2 rt_keccak1x_absorb_avx512:5 rt_pqmul_avx2:6 rt_ntt_avx2:4 rt_ecc_hw_probe:1 rt_fe25519_mul_hw:3 rt_fe25519_sq_hw:3 rt_p256_mont_mul_hw:3 rt_p256_mont_sq_hw:3 rt_fe25519_add_hw:3 rt_fe25519_sub_hw:3 rt_p256_add_hw:3 rt_p256_sub_hw:3 rt_p256_dbl_hw:2 rt_p256_madd_hw:4 rt_fe25519_ed_dbl_hw:3 rt_fe25519_ed_add_hw:4 rt_ecc_lookup_hw:5 rt_p384_mont_mul_hw:3 rt_p384_mont_sq_hw:3 rt_p384_add_hw:3 rt_p384_sub_hw:3 rt_p384_lookup_hw:4 rt_modexp_hw_probe:1 rt_mont_mul_hw:6 rt_mont_sqr_hw:6 rt_mont_gather_hw:4 rt_mont_rmodn_hw:4 rt_ffi_bmi2_probe:1 rt_ffi_leb128_dec_bmi2:5 rt_ffi_leb128_enc_bmi2:5 "
     return xaAirRtAddTrampFlat(s, 0, Int64(s.count), m)
 }
 
@@ -547,6 +547,10 @@ func xaAirRtTrapLabel(_ kind: Any?) -> Any? {
         return "rt_sandbox_fuel_err"
     } else if kind == "oom" {
         return "rt_gc_oom"
+    } else if kind == "match_arity" {
+        return "rt_err_match_arity"
+    } else if kind == "match_fail" {
+        return "rt_err_match_fail"
     } else {
         return "rt_err_type"
     }
@@ -791,7 +795,7 @@ func xaAirRtShakeFnRefsTerm(_ tm: Any?, _ acc: Any?) -> Any? {
             if pairp(args) {
                 let k0 = xaAirVOpArg1(args.0)
                 let kind = (stringp(k0) ? k0 : String(k0))
-                return ((kind == "user" ? "rt_b_error" : xaAirRtTrapLabel(kind)), acc)
+                return ((kind == "user" ? (xaListLen(args) == 2 ? "rt_err_val" : "rt_b_error") : xaAirRtTrapLabel(kind)), acc)
             } else {
                 return acc
             }
@@ -1296,7 +1300,7 @@ func xaAirRtRawScanBody(_ stk: Any?, _ target: Any?, _ bcloTbl: Any?, _ acc: Any
                     rem,
                     target,
                     bcloTbl,
-                    ((kind == "user" ? "rt_b_error" : xaAirRtTrapLabel(kind)), acc_2)
+                    ((kind == "user" ? (xaListLen(form) == 3 ? "rt_err_val" : "rt_b_error") : xaAirRtTrapLabel(kind)), acc_2)
                 )
             } else {
                 return xaAirRtRawScanBody(xaObjWasmBs(form.1, rem), target, bcloTbl, acc_2)
@@ -1322,7 +1326,17 @@ func xaAirRtRawBuildMapsAndLbls(_ forms: Any?, _ bodyM: Any?, _ aliasM: Any?, _ 
             let bodyM1 = xaSbPut(nm, body, bodyM)
             let aliasM1 = xaAirRtShakeRegAttrAliases(attrs, nm, xaSbPut(nm, nm, aliasM))
             let sigs1 = xaSbPut(nm, rets, sigs)
-            let err1 = ((Int64(nm.count) >= 7 && sub(nm, 0, 7) == "rt_err_") ? (nm, errAcc) : errAcc)
+            let err1 = ({
+                if (Int64(nm.count) >= 7 &&
+                    sub(nm, 0, 7) == "rt_err_" &&
+                    !(nm == "rt_err_val") &&
+                    !(nm == "rt_err_match_arity") &&
+                    !(nm == "rt_err_match_fail")) {
+                    return (nm, errAcc)
+                } else {
+                    return errAcc
+                }
+            }())
             let lblM1 = xaAirRtRegEntryAliases(attrs, arity, xaSbPut(nm, [nm, nil, arity], lblM))
             return xaAirRtRawBuildMapsAndLbls(forms.1, bodyM1, aliasM1, sigs1, err1, lblM1)
         } else {

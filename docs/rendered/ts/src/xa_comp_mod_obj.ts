@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 216 fns, 0 structs | 22 effectful]
+// [Alien pure view (ts) | 218 fns, 0 structs | 22 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -255,6 +255,7 @@ export function xaObjRtExtraRootsOpts(libP: unknown, hasFfiP: unknown, exactFfiP
         "rt_lib_attach_tc",
         "rt_lib_thread_detach",
         "rt_lib_thread_trim",
+        "rt_lib_trim_gc_body",
         "rt_lib_exit_maybe_trim",
         "rt_lib_shutdown",
         "rt_lib_last_error",
@@ -491,7 +492,7 @@ export function xaObjPickEntryLbl(fnLblMap: unknown): unknown {
  * builds re-check each peepholed function, since the post-emission check inside the backend precedes the peephole.
  */
 // local
-function xaObjX64CompileFnsTdLoop(funcs: unknown, fnLblMap: unknown, dataMap: unknown, cmod: unknown, raTgt: unknown, td: unknown, checkP: unknown, nogc: unknown, nhrCtx: unknown, fpre: unknown, qsP: unknown, acc: unknown): unknown {
+function xaObjX64CompileFnsTdLoop(funcs: unknown, fnLblMap: unknown, dataMap: unknown, cmod: unknown, raTgt: unknown, td: unknown, checkP: unknown, svM: unknown, nogc: unknown, nhrCtx: unknown, fpre: unknown, qsP: unknown, acc: unknown): unknown {
   if ((funcs === null)) {
     return cons(cmod, reverse(acc));
   } else {
@@ -505,13 +506,25 @@ function xaObjX64CompileFnsTdLoop(funcs: unknown, fnLblMap: unknown, dataMap: un
           null,
           checkP,
           raTgt,
-          null,
+          svM,
           td,
           nogc,
           nhrCtx,
           null
         )
-        : xaBeX64CompileFnTdNhr(head(funcs), fnLblMap, dataMap, cmod, null, checkP, raTgt, td, nogc, nhrCtx)
+        : xaBeX64CompileFnRaSvTdNhr(
+          head(funcs),
+          fnLblMap,
+          dataMap,
+          cmod,
+          null,
+          checkP,
+          raTgt,
+          svM,
+          td,
+          nogc,
+          nhrCtx
+        )
     );
     if (al_truthy(xaAirErrP(res))) {
       throw new Error(tail(res));
@@ -525,7 +538,7 @@ function xaObjX64CompileFnsTdLoop(funcs: unknown, fnLblMap: unknown, dataMap: un
       if (al_truthy(e)) {
         throw new Error(e);
       } else {
-        return xaObjX64CompileFnsTdLoop(tail(funcs), fnLblMap, dataMap, xaCmodUpd(newMod, _code, null), raTgt, td, checkP, nogc, nhrCtx, fpre, qsP, cons(ir, acc));
+        return xaObjX64CompileFnsTdLoop(tail(funcs), fnLblMap, dataMap, xaCmodUpd(newMod, _code, null), raTgt, td, checkP, svM, nogc, nhrCtx, fpre, qsP, cons(ir, acc));
       }
     }
   }
@@ -538,17 +551,18 @@ export function xaObjX64CompileFnsTd(funcs: unknown, fnLblMap: unknown, dataMap:
 
 /** Compile x86-64 user functions with optional backend IR checks. */
 export function xaObjX64CompileFnsTdIr(funcs: unknown, fnLblMap: unknown, dataMap: unknown, cmod: unknown, raTgt: unknown, td: unknown, checkP: unknown, acc: unknown): unknown {
+  const flm = xaBeX64FpxLabelMap(fnLblMap);
   const qsP = (
     (!(td === null))
       ? (al_truthy(xaTgtCoffP(td)) ? al_bool((!al_truthy(xaCmodSandboxP(cmod)))) : null)
       : null
   );
-  return xaObjX64CompileFnsTdLoop(funcs, xaBeX64FpxLabelMap(fnLblMap), dataMap, cmod, raTgt, td, checkP, xaBeX64ComputeNogcFns(funcs), xaBeX64MkNhrCtx(funcs, raTgt), null, qsP, acc);
+  return xaObjX64CompileFnsTdLoop(funcs, flm, dataMap, cmod, raTgt, td, checkP, xaBeX64ComputeSvLbls(funcs, flm), xaBeX64ComputeNogcFns(funcs), xaBeX64MkNhrCtx(funcs, raTgt), null, qsP, acc);
 }
 
 /** Runtime object bodies inherit checked whole-runtime FP feature preconditions from the template shards. */
 export function xaObjX64CompileRtTd(funcs: unknown, fnLblMap: unknown, dataMap: unknown, cmod: unknown, raTgt: unknown, td: unknown): unknown {
-  return xaObjX64CompileFnsTdLoop(funcs, fnLblMap, dataMap, cmod, raTgt, td, null, xaBeX64ComputeNogcFns(funcs), xaBeX64MkNhrCtx(funcs, raTgt), xaBeX64FpxUserTable(), null, null);
+  return xaObjX64CompileFnsTdLoop(funcs, fnLblMap, dataMap, cmod, raTgt, td, null, xaBeX64ComputeSvLbls(funcs, fnLblMap), xaBeX64ComputeNogcFns(funcs), xaBeX64MkNhrCtx(funcs, raTgt), xaBeX64FpxUserTable(), null, null);
 }
 
 /** Flatten a list of IR instruction lists into one forward IR list tail-recursively. */
@@ -719,21 +733,27 @@ export function xaObjA64CompileFns(funcs: unknown, fnLblMap: unknown, dataMap: u
   return xaObjA64CompileFnsNhr(funcs, fnLblMap, dataMap, cmod, raTgt, null, null, acc);
 }
 
-/** `xa-obj-a64-compile-fns` with AArch64 no-heap-regs facts `nhr` (a module map from `xa-be-a64-user-nhr-fns`, or nil). */
-export function xaObjA64CompileFnsNhr(funcs: unknown, fnLblMap: unknown, dataMap: unknown, cmod: unknown, raTgt: unknown, nhr: unknown, checkP: unknown, acc: unknown): unknown {
+/** Compile AArch64 functions with precomputed single-value map `sv-m` and no-heap-regs facts `nhr`. */
+// local
+function xaObjA64CompileFnsSvLoop(funcs: unknown, fnLblMap: unknown, dataMap: unknown, cmod: unknown, raTgt: unknown, svM: unknown, nhr: unknown, checkP: unknown, acc: unknown): unknown {
   if ((funcs === null)) {
     return cons(cmod, reverse(acc));
   } else {
-    const res = xaBeA64CompileFnWithTgtSvNhr(head(funcs), fnLblMap, dataMap, cmod, null, checkP, raTgt, null, nhr);
+    const res = xaBeA64CompileFnWithTgtSvNhr(head(funcs), fnLblMap, dataMap, cmod, null, checkP, raTgt, svM, nhr);
     if (al_truthy(xaAirErrP(res))) {
       throw new Error(tail(res));
     } else {
       const pl = tail(res);
       const ir = nth(0n, pl);
       const ncmod = xaBeA64CmodResetCode(nth(1n, pl));
-      return xaObjA64CompileFnsNhr(tail(funcs), fnLblMap, dataMap, ncmod, raTgt, nhr, checkP, cons(ir, acc));
+      return xaObjA64CompileFnsSvLoop(tail(funcs), fnLblMap, dataMap, ncmod, raTgt, svM, nhr, checkP, cons(ir, acc));
     }
   }
+}
+
+/** `xa-obj-a64-compile-fns` with AArch64 no-heap-regs facts `nhr` (a module map from `xa-be-a64-user-nhr-fns`, or nil). */
+export function xaObjA64CompileFnsNhr(funcs: unknown, fnLblMap: unknown, dataMap: unknown, cmod: unknown, raTgt: unknown, nhr: unknown, checkP: unknown, acc: unknown): unknown {
+  return xaObjA64CompileFnsSvLoop(funcs, fnLblMap, dataMap, cmod, raTgt, xaBeA64ComputeSvLbls(funcs, fnLblMap), nhr, checkP, acc);
 }
 
 /** True when flattened AArch64 MIR list `ir` contains a direct `(bl sym)` call. */
@@ -1929,7 +1949,7 @@ function xaObjX64ShakeLits(cmod: unknown, keptFlbls: unknown, entryIr: unknown, 
 /** Finish a Linux x86-64 ELF64 `.o` using preassembled runtime templates for all non-divergent routines. */
 // local
 /** @caps (!fs-ro !try) */
-function xaObjFinishX64Tmpl(cmod0: unknown, topFn: unknown, libP: unknown, libPfx: unknown, exps: unknown, exts: unknown, tgtDesc: unknown, raTgt: unknown, bcloTbl: unknown, bcloRefs0: unknown, hasFfi: unknown, cmod2: unknown, uIrs: unknown, expIr: unknown, cbIr: unknown, saP: unknown, cbEnterIr: unknown, entryIr: unknown, extraRoots: unknown, uRefs0: unknown, objAlts: unknown, linkMode: unknown, keptFns: unknown, keptFlbls: unknown, ebP: unknown, btblP: unknown): unknown {
+function xaObjFinishX64Tmpl(cmod0: unknown, topFn: unknown, libP: unknown, libPfx: unknown, exps: unknown, exts: unknown, tgtDesc: unknown, raTgt: unknown, bcloTbl: unknown, bcloRefs0: unknown, hasFfi: unknown, cmod2: unknown, uIrs: unknown, expIr: unknown, cbIr: unknown, saP: unknown, cbEnterIr: unknown, entryIr: unknown, extraRoots: unknown, uRefs0: unknown, objAlts: unknown, linkMode: unknown, keptFns: unknown, keptFlbls: unknown, ebP: unknown, btblP: unknown, mvSkip: unknown): unknown {
   const _chkChain = (
     al_equal(xaAirRtTargetChain("x86-64"), cons("static", xaAirRtTargetChain("x86-64-linux")))
       ? null
@@ -1978,6 +1998,11 @@ function xaObjFinishX64Tmpl(cmod0: unknown, topFn: unknown, libP: unknown, libPf
   );
   const stubRefs = xaObjX64CollectRefLbls(pthrIr, xaObjX64CollectRefLbls(trampBase, preRefs));
   const cstubs = xaObjX64CompactStubsLiveM(objAlts, keptM, stubRefs, new Map(), null);
+  const mvRes = (
+    al_eq(mvSkip, sym("off"))
+      ? [rtIrs, uIrs, null]
+      : xaBeX64OutlineMvclrRetSkip(rtIrs, uIrs, mvSkip, null)
+  );
   const codeAll = xaObjFlattenIrsRev([
     entryIr_2,
     cbEnterIr,
@@ -1985,8 +2010,9 @@ function xaObjFinishX64Tmpl(cmod0: unknown, topFn: unknown, libP: unknown, libPf
     cbIr,
     xaAppendFast(trampBase, cstubs),
     pthrIr,
-    xaObjFlattenIrsRev(rtIrs, null),
-    xaObjFlattenIrsRev(uIrs, null),
+    xaObjFlattenIrsRev(nth(0n, mvRes), null),
+    xaObjFlattenIrsRev(nth(1n, mvRes), null),
+    nth(2n, mvRes),
     initIr
   ], null);
   const ncode = xaNormInsts(codeAll);
@@ -2071,6 +2097,16 @@ export function xaObjX64ExpTrampsRo(exps: unknown, libPfx: unknown, tgtDesc: unk
     alignP
   );
   return cons(expIr, (al_truthy(expMd) ? xaBeLeafCmodAddRo(expIr, expMd, cmod, "x86-64") : cmod));
+}
+
+/** Return ISR skip map for `-Os --lib` non-`-g` `mvclr_ret` outlining, or `'off` when disabled. */
+// local
+function xaObjX64MvSkip(libP: unknown, lmod1: unknown, cmod0: unknown, fnLblMap: unknown): unknown {
+  if ((al_truthy(libP) && al_truthy(xaObjLmodOptSizeP(lmod1)) && (xaCmodXcmdbg(cmod0) === null))) {
+    return xaBeX64IsrLbls(xaAirModFuncs(lmod1), fnLblMap, new Map());
+  } else {
+    return sym("off");
+  }
 }
 
 /** Emit x86-64 relocatable ELF64 or PE/COFF .obj bytes from prepared cmod, user lmod, and target options. */
@@ -2177,6 +2213,7 @@ export function xaObjFinishX64(cmod0: unknown, lmod: unknown, topFn: unknown, fn
           btblP
         )
     );
+    const mvSkip = xaObjX64MvSkip(libP, lmod1, cmod0, fnLblMap);
     const linkMode = (
       al_truthy(usesJitP)
         ? null
@@ -2185,9 +2222,9 @@ export function xaObjFinishX64(cmod0: unknown, lmod: unknown, topFn: unknown, fn
     if (((!al_truthy(tcR15P)) &&
       (!al_truthy(win64P)) &&
       (!al_truthy(usesJitP)) &&
-      ((tgtDesc === null) || al_equal(xaTgtName(tgtDesc), "x86-64-linux")) &&
-      al_truthy(xaAirM4bTmplHaveP()))) {
-      return xaObjFinishX64Tmpl(cmod0, topFn, libP, libPfx, exps, exts, tgtDesc, raTgt, bcloTbl, bcloRefs0, hasFfi, cmod2_2, uIrs_2, expIr, cbIr, saP, cbEnterIr, entryIr, extraRoots, uRefs0, objAlts, linkMode, keptFns, keptFlbls, ebP, btblP);
+      al_truthy(xaAirM4bTmplHaveP()) &&
+      ((tgtDesc === null) || al_equal(xaTgtName(tgtDesc), "x86-64-linux")))) {
+      return xaObjFinishX64Tmpl(cmod0, topFn, libP, libPfx, exps, exts, tgtDesc, raTgt, bcloTbl, bcloRefs0, hasFfi, cmod2_2, uIrs_2, expIr, cbIr, saP, cbEnterIr, entryIr, extraRoots, uRefs0, objAlts, linkMode, keptFns, keptFlbls, ebP, btblP, mvSkip);
     } else {
       const rtPr = xaAirRtShakenModAndLblMapMode(tgtDesc, lmod1, extraRoots, null, linkMode);
       const rtMod = head(rtPr);
@@ -2246,6 +2283,11 @@ export function xaObjFinishX64(cmod0: unknown, lmod: unknown, topFn: unknown, fn
           ? null
           : xaObjX64CompactStubsLive(objAlts, rtFns, stubRefs, new Map(), null)
       );
+      const mvRes = (
+        al_eq(mvSkip, sym("off"))
+          ? [rtIrs, uIrs_2, null]
+          : xaBeX64OutlineMvclrRetSkip(rtIrs, uIrs_2, mvSkip, tcR15P)
+      );
       const codeAll = xaObjFlattenIrsRev([
         entryIr_2,
         cbEnterIr,
@@ -2253,8 +2295,9 @@ export function xaObjFinishX64(cmod0: unknown, lmod: unknown, topFn: unknown, fn
         cbIr,
         xaAppendFast(trampBase, cstubs),
         pthrIr,
-        xaObjFlattenIrsRev(rtIrs, null),
-        xaObjFlattenIrsRev(uIrs_2, null),
+        xaObjFlattenIrsRev(nth(0n, mvRes), null),
+        xaObjFlattenIrsRev(nth(1n, mvRes), null),
+        nth(2n, mvRes),
         initIr
       ], null);
       const ncode = xaNormInsts(codeAll);
@@ -2698,14 +2741,25 @@ export function xaObjA64BuildIr(cmod0: unknown, lmod: unknown, topFn: unknown, f
         : xaObjA64CompactStubsLiveM(objAlts, rtNamesM, stubRefs, new Map(), null)
     );
     const trampIr = xaAppendFast(trampBase, cstubs);
+    const epiRes = (
+      (al_truthy(xaObjLmodOptSizeP(lmod1)) && (xaCmodXcmdbg(cmod0) === null))
+        ? xaBeA64OutlineEpiloguesPair(
+          rtIrs,
+          uIrs_2,
+          xaBeA64EpiIsrLbls(xaAirModFuncs(lmod1), fnLblMap, new Map()),
+          "__xa_a64_epi_"
+        )
+        : [rtIrs, uIrs_2, null]
+    );
     const codeAll = xaObjFlattenIrsRev([
       entryIr_2,
       expIr,
       cbIr,
       trampIr,
       pthrIr,
-      xaObjFlattenIrsRev(rtIrs, null),
-      xaObjFlattenIrsRev(uIrs_2, null),
+      xaObjFlattenIrsRev(nth(0n, epiRes), null),
+      xaObjFlattenIrsRev(nth(1n, epiRes), null),
+      nth(2n, epiRes),
       initIr
     ], null);
     const rtDataPal = xaBeA64RtDataPal(appleP);

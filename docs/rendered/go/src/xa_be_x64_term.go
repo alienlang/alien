@@ -2446,6 +2446,10 @@ func xaBeX64TrapLabel(kind any) any {
 		return "rt_sandbox_fuel_err"
 	case "oom":
 		return "rt_gc_oom"
+	case "match_arity":
+		return "rt_err_match_arity"
+	case "match_fail":
+		return "rt_err_match_fail"
 	default:
 		return "rt_err_type"
 	}
@@ -2686,30 +2690,7 @@ func xaBeX64LowerTermTrap(bid any, args any, airFn any, locMap any, vmap any, fr
 	if alEqual(kind, "leaf_bail") {
 		return xaBeX64LeafBailLower(dataMap, xaAirBlkName(xaAirVBlkAt(xaAirFnBlocks(airFn), bid)), st)
 	} else if alEqual(kind, "user") {
-		targs := alTail(args)
-		argc := xaListLen(targs)
-		st1 := xaBeX64StageArgvLoop(targs, 0, argc, fr, locMap, vmap, dataMap, st)
-		st2 := func() any {
-			if ((argc > 0) &&
-				alTruthy(xaBeX64FrCountedP(fr)) &&
-				alTruthy(xaCmodO2P(nth(2, st1))) &&
-				(xaBeX64FrNTot(fr) <= 50) &&
-				alTruthy(func() any {
-					fblks := xaAirFnBlocks(airFn)
-					return (!(alTruthy(xaAirRaBlocksHaveHandlerP(fblks, 0, xaAirVNblks(fblks)))))
-				}())) {
-				return xaBeX64EmitNilGcRange(xaListLen(xaBeX64FrSavedRoots(fr)), xaBeX64FrStageStart(fr), st1)
-			} else {
-				return st1
-			}
-		}()
-		__th_1 := st2
-		__th_2 := xaBeX64Emit([]any{4, 7, argc}, __th_1)
-		__th_3 := xaBeX64Emit(
-			func() any { if (argc == 0) { return []any{4, 6, 0} }; return []any{14, 6, 5, xaBeX64StageArgvOff(fr, argc)} }(),
-			__th_2,
-		)
-		return xaBeX64EmitTrapCall("rt_b_error", fr, __th_3)
+		return xaBeX64LowerTermTrapUser(alTail(args), airFn, locMap, vmap, fr, dataMap, st)
 	} else if (alEqual(kind, "i64") && pairp(alTail(args))) {
 		__th_1 := st
 		__th_2 := xaBeX64LoadOpGpr(nth(1, args), 7, locMap, vmap, fr, nil, dataMap, __th_1)

@@ -1715,6 +1715,12 @@ fun xaBeA64TrapLabel(kind: Any?): Any? {
         kind == "oom" -> {
             return "rt_gc_oom"
         }
+        kind == "match_arity" -> {
+            return "rt_err_match_arity"
+        }
+        kind == "match_fail" -> {
+            return "rt_err_match_fail"
+        }
         else -> {
             return "rt_err_type"
         }
@@ -1907,11 +1913,17 @@ private fun xaBeA64LowerTermG2(st: Any?, bid: Any?, airFn: Any?, opstr: Any?, ar
                 kind == "user" -> {
                     val targs = args.second
                     val argc = xaListLen(targs)
-                    val __th_1 = st
-                    val __th_2 = xaBeA64StageArgvLoop(targs, 0L, argc, fr, locMap, vmap, dataMap, __th_1)
-                    val __th_3 = xaBeA64EmitImm64(0L, argc, __th_2)
-                    val __th_4 = xaBeA64EmitArgvPtr(1L, argc, fr, __th_3)
-                    return xaBeA64EmitTrapCall("rt_b_error", fr, __th_4)
+                    if (argc == 1L) {
+                        val __th_1 = st
+                        val __th_2 = xaBeA64LoadOpGpr(targs.first, 0L, locMap, vmap, fr, true, dataMap, __th_1)
+                        return xaBeA64EmitTrapCall("rt_err_val", fr, __th_2)
+                    } else {
+                        val __th_1 = st
+                        val __th_2 = xaBeA64StageArgvLoop(targs, 0L, argc, fr, locMap, vmap, dataMap, __th_1)
+                        val __th_3 = xaBeA64EmitImm64(0L, argc, __th_2)
+                        val __th_4 = xaBeA64EmitArgvPtr(1L, argc, fr, __th_3)
+                        return xaBeA64EmitTrapCall("rt_b_error", fr, __th_4)
+                    }
                 }
                 (kind == "i64" && pairp(args.second)) -> {
                     val __th_1 = st

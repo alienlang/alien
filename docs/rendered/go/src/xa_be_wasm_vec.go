@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 191 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 202 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -461,8 +461,22 @@ func xaBeWasmMemPlan(imagePages any, wasi any, imports any, mc any) any {
 	}
 }
 
-// Whole 64 KiB pages the runtime maps above the static image while it starts (rt_init_main_tc): the --gc-size
-// nursery (when uses-heap) plus the symbol table (4 KiB under --wasm-embedded, 135168 B otherwise, when uses-syms).
+// Sum exact startup perm-slab bytes needed by `rt_init_syms_wasm` across `xsyms` (`32 + ((len + 24) & -8)` per symbol).
+// local
+func xaBeWasmInitSymSlabBytes(xsyms any, acc any) any {
+	if (xsyms == nil) {
+		return acc
+	} else {
+		e := alHead(xsyms)
+		nm := func() any { if pairp(e) { return alTail(e) }; return "" }()
+		n := func() any { if stringp(nm) { return alLen(nm) }; return 0 }()
+		return xaBeWasmInitSymSlabBytes(alTail(xsyms), alWrap((acc + alWrap((32 + (alWrap((n + 24)) & -8))))))
+	}
+}
+
+// Whole 64 KiB pages the runtime maps above the static image while it starts (rt_init_main_tc + rt_init_syms_wasm):
+// the --gc-size nursery (when uses-heap), the symbol table (4 KiB under --wasm-embedded, 135168 B otherwise, when
+// uses-syms), and the page-rounded startup permanent symbol slab.
 func xaBeWasmInitHeapPages(mc any) any {
 	caps := alGet(mc, "caps")
 	useH := ((caps == nil) || (!(alGet(caps, "uses-heap") == nil)))
@@ -470,12 +484,13 @@ func xaBeWasmInitHeapPages(mc any) any {
 	nb := xaBeWasmMg(mc, "nursery")
 	hB := func() any { if alTruthy(useH) { return func() any { if numberp(nb) { return nb }; return 4194304 }() }; return 0 }()
 	sB := func() any { if alTruthy(useS) { return func() any { if alTruthy(xaBeWasmO(mc, "embedded")) { return 4096 }; return 135168 }() }; return 0 }()
-	tot := alWrap((hB + sB))
-	if (tot <= 0) {
-		return 0
-	} else {
-		return alDiv(alWrap((tot + 65535)), 65536)
-	}
+	cm := alGet(mc, "cmod")
+	syms := func() any { if (!alTruthy(useS)) { return nil }; return func() any { if alHas(mc, "live-syms") { return alGet(mc, "live-syms") }; return func() any { if (cm == nil) { return nil }; return xaCmodXcmsymord(cm) }() }() }()
+	slabB := func() any { if alTruthy(useS) { return xaBeWasmInitSymSlabBytes(syms, 0) }; return 0 }()
+	nurP := func() any { if (hB <= 0) { return 0 }; return alDiv(alWrap((hB + 65535)), 65536) }()
+	symP := func() any { if (sB <= 0) { return 0 }; return alDiv(alWrap((sB + 65535)), 65536) }()
+	slabP := func() any { if (slabB <= 0) { return 0 }; return alDiv(alWrap((slabB + 65535)), 65536) }()
+	return alWrap((nurP + alWrap((symP + slabP))))
 }
 
 // True when an import entry of `imps` (`(module field ...)`) is `env.<field>`.
@@ -1987,6 +2002,205 @@ func xaBeWasmQuotesRefs(quos any, mod any, ref any) any {
 
 // Generate compact `xa_init_program`: loops over packed symbol/BigInt blobs and initializes only live quotes/tops.
 // Records `(live-syms live-bigs live-quos has-init)` in `mc3`; returns `(cons record mc3)`.
+// Count `(0 3 41 (a32 lbl 0))` loads of `"rt_val_t"`, `"rt_val_empty_str"`, and `"xsym_*"` inside reversed body `rev`.
+// local
+func xaBeWasmPromoScanBody(rev any, m any) any {
+	if ((rev == nil) ||
+		(alTail(rev) == nil) ||
+		(alTail(alTail(rev)) == nil) ||
+		(alTail(alTail(alTail(rev))) == nil)) {
+		return m
+	} else {
+		b0 := alHead(rev)
+		b1 := alHead(alTail(rev))
+		b2 := nth(2, rev)
+		a3 := nth(3, rev)
+		if (alEqual(b0, 0) &&
+			alEqual(b1, 3) &&
+			alEqual(b2, 41) &&
+			pairp(a3) &&
+			alEq(alHead(a3), alSym("a32")) &&
+			alEqual(nth(2, a3), 0) &&
+			alTruthy(func() any {
+				lbl := nth(1, a3)
+				return alAnd(
+					stringp(lbl),
+					func() any {
+						return alOr(
+							alEqual(lbl, "rt_val_t"),
+							func() any {
+								return alOr(alEqual(lbl, "rt_val_empty_str"), func() any { return stringEqAt(lbl, 0, "xsym_") })
+							},
+						)
+					},
+				)
+			}())) {
+			lbl := nth(1, a3)
+			c0 := alGet(m, lbl)
+			return xaBeWasmPromoScanBody(
+				alTail(alTail(alTail(alTail(rev)))),
+				alPut(m, lbl, func() any { if (c0 == nil) { return 1 }; return alWrap((c0 + 1)) }()),
+			)
+		} else {
+			return xaBeWasmPromoScanBody(alTail(rev), m)
+		}
+	}
+}
+
+// Scan a list of compiled Wasm function records `recs` counting promotable cell loads.
+// local
+func xaBeWasmPromoScanRecs(recs any, m any) any {
+	if (recs == nil) {
+		return m
+	} else {
+		r := alHead(recs)
+		nm := nth(0, r)
+		if (alEqual(nm, "__wasm_rt_init") ||
+			alEqual(nm, "xa_init_program") ||
+			alEqual(nm, "rt_init_main_tc")) {
+			return xaBeWasmPromoScanRecs(alTail(recs), m)
+		} else {
+			return xaBeWasmPromoScanRecs(alTail(recs), xaBeWasmPromoScanBody(nth(4, r), m))
+		}
+	}
+}
+
+// Collect `((-cnt . lbl) . lbl)` entries for `xsym_*` labels occurring `>= 3` times.
+// local
+func xaBeWasmPromoSymEnts(ks any, cntM any, acc any) any {
+	if (ks == nil) {
+		return acc
+	} else {
+		k := alHead(ks)
+		c := alGet(cntM, k)
+		return xaBeWasmPromoSymEnts(
+			alTail(ks),
+			cntM,
+			func() any { if (alTruthy(stringEqAt(k, 0, "xsym_")) && (!(c == nil)) && (c >= 3)) { return alCons(alCons(alCons(alWrap((0 - c)), k), k), acc) }; return acc }(),
+		)
+	}
+}
+
+// Deterministic comparator on `((-cnt . lbl) . lbl)`: highest frequency first, then label name ascending.
+// local
+func xaBeWasmPromoLt(a any, b any) any {
+	ka := alHead(a)
+	kb := alHead(b)
+	return alOr(
+		(alHead(ka) < alHead(kb)),
+		func() any {
+			return alAnd(
+				(alHead(ka) == alHead(kb)),
+				func() any {
+					return xaBeWasmStrLt(alTail(ka), alTail(kb), 0, alLen(alTail(ka)), alLen(alTail(kb)))
+				},
+			)
+		},
+	)
+}
+
+// Insert `e` into a descending-priority list `top` capped at `lim` elements (strictly O(lim) = O(1) for lim=30).
+// local
+func xaBeWasmPromoInsK(e any, top any, lim any, acc any) any {
+	if (lim <= 0) {
+		return reverse(acc)
+	} else if (top == nil) {
+		return reverse(alCons(e, acc))
+	} else if alTruthy(xaBeWasmPromoLt(e, alHead(top))) {
+		return xaBeWasmPromoTakeK(top, alWrap((lim - 1)), alCons(e, acc))
+	} else {
+		return xaBeWasmPromoInsK(e, alTail(top), alWrap((lim - 1)), alCons(alHead(top), acc))
+	}
+}
+
+// Append at most `lim` elements from `xs` onto reversed accumulator `acc` and reverse.
+// local
+func xaBeWasmPromoTakeK(xs any, lim any, acc any) any {
+	if ((lim <= 0) || (xs == nil)) {
+		return reverse(acc)
+	} else {
+		return xaBeWasmPromoTakeK(alTail(xs), alWrap((lim - 1)), alCons(alHead(xs), acc))
+	}
+}
+
+// Select the top `lim` (30) symbol candidates in one O(S * lim) = O(S) pass without sorting all S symbols.
+// local
+func xaBeWasmPromoTopK(es any, lim any, top any) any {
+	if (es == nil) {
+		return top
+	} else {
+		return xaBeWasmPromoTopK(alTail(es), lim, xaBeWasmPromoInsK(alHead(es), top, lim, nil))
+	}
+}
+
+// Assign consecutive Wasm global indices `gidx..` to at most `rem` sorted `xsym_*` entries.
+// local
+func xaBeWasmPromoAssignSyms(es any, rem any, gidx any, pm any, psRev any) any {
+	if ((es == nil) || (rem <= 0)) {
+		return []any{gidx, pm, reverse(psRev)}
+	} else {
+		lbl := alTail(alHead(es))
+		return xaBeWasmPromoAssignSyms(
+			alTail(es),
+			alWrap((rem - 1)),
+			alWrap((gidx + 1)),
+			alPut(pm, lbl, gidx),
+			alCons(alCons(lbl, gidx), psRev),
+		)
+	}
+}
+
+// Build `--wasm-compact` global promotion plan for `rt_val_t`, `rt_val_empty_str`, and top-30 frozen `xsym_*` slots;
+// stores `"promo-m"`, `"promo-rt"`, `"promo-syms"`, and `"promo-n"` on `mc`.
+func xaBeWasmBuildPromoPlan(recs any, mc any) any {
+	if (!(alTruthy(xaBeWasmO(mc, "compact")))) {
+		return mc
+	} else {
+		cntM := xaBeWasmPromoScanRecs(recs, map[any]any{})
+		gbase := alWrap((func() any { if alTruthy(xaBeWasmHasTgP(mc)) { return 30 }; return 28 }() + func() any { if alTruthy(xaBeWasmHasImpP(mc)) { return 6 }; return 0 }()))
+		hasT := func() any {
+			c := alGet(cntM, "rt_val_t")
+			return ((!(c == nil)) && (c >= 2))
+		}()
+		hasE := func() any {
+			c := alGet(cntM, "rt_val_empty_str")
+			return ((!(c == nil)) && (c >= 2))
+		}()
+		g1 := func() any { if alTruthy(hasT) { return alWrap((gbase + 1)) }; return gbase }()
+		pm1 := func() any { if alTruthy(hasT) { return alPut(map[any]any{}, "rt_val_t", gbase) }; return map[any]any{} }()
+		pr1 := func() any { if alTruthy(hasT) { return []any{alCons("rt_val_t", gbase)} }; return nil }()
+		g2 := func() any { if alTruthy(hasE) { return alWrap((g1 + 1)) }; return g1 }()
+		pm2 := func() any { if alTruthy(hasE) { return alPut(pm1, "rt_val_empty_str", g1) }; return pm1 }()
+		pr2 := func() any { if alTruthy(hasE) { return alCons(alCons("rt_val_empty_str", g1), pr1) }; return pr1 }()
+		syme := xaBeWasmPromoSymEnts(mapKeys(cntM), cntM, nil)
+		symsS := func() any { if (syme == nil) { return nil }; return xaBeWasmPromoTopK(syme, 30, nil) }()
+		sr := xaBeWasmPromoAssignSyms(symsS, 30, g2, pm2, nil)
+		tot := alWrap((nth(0, sr) - gbase))
+		if (tot == 0) {
+			return mc
+		} else {
+			__th_1 := mc
+			__th_2 := xaBeWasmMput("promo-m", nth(1, sr), __th_1)
+			__th_3 := xaBeWasmMput("promo-rt", reverse(pr2), __th_2)
+			__th_4 := xaBeWasmMput("promo-syms", nth(2, sr), __th_3)
+			return xaBeWasmMput("promo-n", tot, __th_4)
+		}
+	}
+}
+
+// Emit `global.set G (i64.load (addr32 lbl))` initialization sequence for each `(lbl . gidx)` pair in `ps`.
+func xaBeWasmEmitPromoInits(ps any, acc any) any {
+	if (ps == nil) {
+		return acc
+	} else {
+		p := alHead(ps)
+		return xaBeWasmEmitPromoInits(
+			alTail(ps),
+			xaObjWasmGlobalSet(alTail(p), xaObjWasmMem(41, 3, 0, xaBeWasmAddr32(alHead(p), 0, acc))),
+		)
+	}
+}
+
 func xaBeWasmGenInitProgramDiet(topFn any, recs any, mc0 any) any {
 	ref0 := xaBeWasmRecsDataLbls(recs, map[any]any{})
 	cm0 := alGet(mc0, "cmod")
@@ -2029,7 +2243,8 @@ func xaBeWasmGenInitProgramDiet(topFn any, recs any, mc0 any) any {
 				__th_2 := xaBeWasmAddr64("xa_wasm_sym_slots_start", 0, __th_1)
 				__th_3 := xaObjWasmI64Const(nsyms, __th_2)
 				__th_4 := xaBeWasmAddr64("xa_wasm_sym_blob", 0, __th_3)
-				return xaObjWasmCall(xaBeWasmFidx("rt_init_syms_wasm", mc1), __th_4)
+				__th_5 := xaObjWasmCall(xaBeWasmFidx("rt_init_syms_wasm", mc1), __th_4)
+				return xaBeWasmEmitPromoInits(alGet(mc1, "promo-syms"), __th_5)
 			}
 		}()
 		a2 := func() any {

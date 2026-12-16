@@ -6805,6 +6805,11 @@ def xa_air_rt_pal_lib_exit_trim_routines():
                 ]
             ],
             [
+                sym("if"),
+                [sym("or"), [sym("!="), [sym("and"), sym("hdr"), 4], 0], sym("in_old")],
+                [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 73832]], 0, 1]
+            ],
+            [
                 sym("$x11"),
                 [
                     sym("or"),
@@ -6904,7 +6909,7 @@ def xa_air_rt_pal_lib_exit_trim_routines():
                     0
                 ],
                 sym("u_los"),
-                [sym("call"), "rt_lib_tc_los_bytes", sym("tc")],
+                [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 69992]], 0],
                 sym("u_ten"),
                 [
                     sym("if"),
@@ -6988,7 +6993,7 @@ def xa_air_rt_pal_lib_exit_trim_routines():
                     [sym("or"), [sym("u>"), sym("u_nur"), sym("thr")], [sym("u>"), sym("delta_ten"), sym("thr")]]
                 ]
             ],
-            [sym("$x2"), sym("pool_b"), 0, sym("nf"), 8388608, sym("nf_loc"), 8388608]
+            [sym("$x2"), sym("pool_b"), 0, sym("nf"), 4194304, sym("nf_loc"), 4194304]
         ],
         [
             sym("if"),
@@ -7074,7 +7079,7 @@ def xa_air_rt_pal_lib_exit_trim_routines():
                     sym("l1"),
                     [sym("tc-load"), sym("gc-bytes-live")],
                     sym("l2"),
-                    [sym("call"), "rt_lib_tc_los_bytes", sym("tc")]
+                    [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 69992]], 0]
                 ],
                 [
                     sym("store"),
@@ -7087,7 +7092,8 @@ def xa_air_rt_pal_lib_exit_trim_routines():
                         9223372036854775807,
                         [sym("+"), sym("l1"), sym("l2")]
                     ]
-                ]
+                ],
+                [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 73832]], 0, 0]
             ]
         ],
         [
@@ -7183,7 +7189,7 @@ def xa_air_rt_pal_lib_exit_trim_routines():
                         sym("u_old"),
                         [sym("-"), [sym("tc-load"), sym("old-bump")], [sym("tc-load"), sym("old-start")]],
                         sym("nf_loc"),
-                        8388608
+                        4194304
                     ],
                     [
                         sym("impl"),

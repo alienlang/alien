@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 242 fns, 0 structs | 3 effectful]
+// [Alien pure view (go) | 241 fns, 0 structs | 3 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -248,41 +248,19 @@ func xaBeX64SvInitLoop(funcs any, fnLblMap any, svM any, deps any) any {
 	}
 }
 
-// One pruning pass of greatest-fixpoint single-value analysis over `deps`, returning `(list sv-m1 next-deps changed-p)`.
-func xaBeX64SvPrunePass(deps any, svM any, keep any, chg any) any {
-	if (deps == nil) {
-		return []any{svM, keep, chg}
-	} else {
-		ent := alHead(deps)
-		flbl := alHead(ent)
-		if (!(alHas(svM, flbl))) {
-			return xaBeX64SvPrunePass(alTail(deps), svM, keep, chg)
-		} else if alTruthy(xaAirPwfRoCsInP(alTail(ent), svM)) {
-			return xaBeX64SvPrunePass(alTail(deps), svM, alCons(ent, keep), chg)
-		} else {
-			return xaBeX64SvPrunePass(alTail(deps), alDel(svM, flbl), keep, true)
-		}
-	}
-}
-
-// Iterate single-value tailcall pruning to a fixed point.
+// Propagate single-value tailcall disqualifications to a fixed point in strict O(V+E) via reverse-edge worklist.
 func xaBeX64SvFixpoint(deps any, svM any) any {
-	pr := xaBeX64SvPrunePass(deps, svM, nil, nil)
-	if alTruthy(nth(2, pr)) {
-		return xaBeX64SvFixpoint(nth(1, pr), nth(0, pr))
+	if (deps == nil) {
+		return svM
 	} else {
-		return nth(0, pr)
+		return xaBeX64SvWorklist(deps, svM)
 	}
 }
 
-// Compute the exact set of module function labels guaranteed to return with `gs:[224] == 0`.
+// Compute the exact set of module function labels guaranteed to return with `gs:[224] == 0` in O(V+E).
 func xaBeX64ComputeSvLbls(funcs any, fnLblMap any) any {
 	ir := xaBeX64SvInitLoop(funcs, fnLblMap, map[any]any{}, nil)
-	if (alTail(ir) == nil) {
-		return alHead(ir)
-	} else {
-		return xaBeX64SvFixpoint(alTail(ir), alHead(ir))
-	}
+	return xaBeX64SvFixpoint(alTail(ir), alHead(ir))
 }
 
 // Classify a call for transitive GC analysis. Only explicit, audited runtime
@@ -4397,15 +4375,20 @@ func xaBeX64EmitJit(uIrs any, initIr any, topIrs any, udata any, symalist any, j
 		__th_4 := xaBeX64JitNeedIrs(topN, localLbls, __th_3)
 		return xaBeX64JitNeedLbls(udataN, localLbls, __th_4)
 	}()
-	extTbl := func() any { if (alLen(need) == 0) { return map[any]any{} }; return xaBeX64JitExtNeed(symalist, need, map[any]any{}) }()
-	jc := []any{localLbls, extTbl, jitvbase}
+	extTbl0 := func() any { if (alLen(need) == 0) { return map[any]any{} }; return xaBeX64JitExtNeed(symalist, need, map[any]any{}) }()
+	bp := xaBeX64JitBootTrapPatch(topN, udataN, localLbls, need, extTbl0, symalist)
+	topN_2 := nth(0, bp)
+	udataN_2 := nth(1, bp)
+	localLbls_2 := nth(2, bp)
+	extTbl := nth(3, bp)
+	jc := []any{localLbls_2, extTbl, jitvbase}
 	sst0 := xaStreamNew(0, extTbl)
 	r1 := xaBeX64JitStreamIrs(uN, jc, 0, map[any]any{}, nil, sst0)
 	r2 := xaBeX64JitStreamIrs([]any{initN}, jc, nth(1, r1), nth(2, r1), nth(3, r1), nth(0, r1))
-	r3 := xaBeX64JitStreamIrs(topN, jc, nth(1, r2), nth(2, r2), nth(3, r2), nth(0, r2))
+	r3 := xaBeX64JitStreamIrs(topN_2, jc, nth(1, r2), nth(2, r2), nth(3, r2), nth(0, r2))
 	venRev := nth(3, r3)
 	sst4 := func() any { if (venRev == nil) { return nth(0, r3) }; return xaStreamAddIr(reverse(venRev), jitvbase, nth(0, r3)) }()
-	return xaStreamFinishJit(sst4, xaBeX64JitRewriteData(udataN, localLbls, extTbl, nil), jitvbase)
+	return xaStreamFinishJit(sst4, xaBeX64JitRewriteData(udataN_2, localLbls_2, extTbl, nil), jitvbase)
 }
 
 // Synthesize the JIT unit's `xa_init_program`: frame-sized gs:[504] stack check, sandbox fuel tick, counted frame,

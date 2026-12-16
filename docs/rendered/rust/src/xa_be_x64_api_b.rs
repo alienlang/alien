@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 242 fns, 0 structs | 3 effectful]
+// [Alien pure view (rust) | 241 fns, 0 structs | 3 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -80,41 +80,19 @@ pub fn xa_be_x64_sv_init_loop(funcs: Val, fn_lbl_map: Val, sv_m: Val, deps: Val)
     }
 }
 
-/// One pruning pass of greatest-fixpoint single-value analysis over `deps`, returning `(list sv-m1 next-deps changed-p)`.
-pub fn xa_be_x64_sv_prune_pass(deps: Val, sv_m: Val, keep: Val, chg: Val) -> Val {
-    if deps.is_none() {
-        vec![sv_m, keep, chg]
-    } else {
-        let ent = head(deps);
-        let flbl = head(ent);
-        if (!sv_m.contains_key(flbl)) {
-            xa_be_x64_sv_prune_pass(tail(deps), sv_m, keep, chg)
-        } else if al_truthy(&(xa_air_pwf_ro_cs_in_p(tail(ent), sv_m))) {
-            xa_be_x64_sv_prune_pass(tail(deps), sv_m, cons(ent, keep), chg)
-        } else {
-            xa_be_x64_sv_prune_pass(tail(deps), map_del(sv_m, flbl), keep, true)
-        }
-    }
-}
-
-/// Iterate single-value tailcall pruning to a fixed point.
+/// Propagate single-value tailcall disqualifications to a fixed point in strict O(V+E) via reverse-edge worklist.
 pub fn xa_be_x64_sv_fixpoint(deps: Val, sv_m: Val) -> Val {
-    let pr = xa_be_x64_sv_prune_pass(deps, sv_m, None, None);
-    if al_truthy(&(nth(2, pr))) {
-        xa_be_x64_sv_fixpoint(nth(1, pr), nth(0, pr))
+    if deps.is_none() {
+        sv_m
     } else {
-        nth(0, pr)
+        xa_be_x64_sv_worklist(deps, sv_m)
     }
 }
 
-/// Compute the exact set of module function labels guaranteed to return with `gs:[224] == 0`.
+/// Compute the exact set of module function labels guaranteed to return with `gs:[224] == 0` in O(V+E).
 pub fn xa_be_x64_compute_sv_lbls(funcs: Val, fn_lbl_map: Val) -> Val {
     let ir = xa_be_x64_sv_init_loop(funcs, fn_lbl_map, HashMap::new(), None);
-    if tail(ir).is_none() {
-        head(ir)
-    } else {
-        xa_be_x64_sv_fixpoint(tail(ir), head(ir))
-    }
+    xa_be_x64_sv_fixpoint(tail(ir), head(ir))
 }
 
 /// Classify a call for transitive GC analysis. Only explicit, audited runtime
@@ -3820,23 +3798,32 @@ pub fn xa_be_x64_emit_jit(u_irs: Val, init_ir: Val, top_irs: Val, udata: Val, sy
         let __th_4 = xa_be_x64_jit_need_irs(top_n, local_lbls, __th_3);
         xa_be_x64_jit_need_lbls(udata_n, local_lbls, __th_4)
     };
-    let ext_tbl = if (need.len() == 0) {
+    let ext_tbl0 = if (need.len() == 0) {
         HashMap::new()
     } else {
         xa_be_x64_jit_ext_need(symalist, need, HashMap::new())
     };
-    let jc = vec![local_lbls, ext_tbl, jitvbase];
+    let bp = xa_be_x64_jit_boot_trap_patch(top_n, udata_n, local_lbls, need, ext_tbl0, symalist);
+    let top_n_2 = nth(0, bp);
+    let udata_n_2 = nth(1, bp);
+    let local_lbls_2 = nth(2, bp);
+    let ext_tbl = nth(3, bp);
+    let jc = vec![local_lbls_2, ext_tbl, jitvbase];
     let sst0 = xa_stream_new(0, ext_tbl);
     let r1 = xa_be_x64_jit_stream_irs(u_n, jc, 0, HashMap::new(), None, sst0);
     let r2 = xa_be_x64_jit_stream_irs(vec![init_n], jc, nth(1, r1), nth(2, r1), nth(3, r1), nth(0, r1));
-    let r3 = xa_be_x64_jit_stream_irs(top_n, jc, nth(1, r2), nth(2, r2), nth(3, r2), nth(0, r2));
+    let r3 = xa_be_x64_jit_stream_irs(top_n_2, jc, nth(1, r2), nth(2, r2), nth(3, r2), nth(0, r2));
     let ven_rev = nth(3, r3);
     let sst4 = if ven_rev.is_none() {
         nth(0, r3)
     } else {
         xa_stream_add_ir(reverse(ven_rev), jitvbase, nth(0, r3))
     };
-    xa_stream_finish_jit(sst4, xa_be_x64_jit_rewrite_data(udata_n, local_lbls, ext_tbl, None), jitvbase)
+    xa_stream_finish_jit(
+        sst4,
+        xa_be_x64_jit_rewrite_data(udata_n_2, local_lbls_2, ext_tbl, None),
+        jitvbase
+    )
 }
 
 /// Synthesize the JIT unit's `xa_init_program`: frame-sized gs:[504] stack check, sandbox fuel tick, counted frame,

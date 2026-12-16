@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 241 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 237 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_be_a64_fmov_imm8/1, xa_be_a64_imm_f_bits/1, xa_be_a64_load_const_fpr/5, xa_be_a64_f64_imm_to_fpr_p/2, xa_be_a64_emit_f64_imm_to_fpr/3, xa_be_a64_rt_nhr_p/1, xa_be_a64_nhr_l_op_ok_p/1, xa_be_a64_nhr_call_deps/4, xa_be_a64_compute_nhr_fns/1, xa_be_a64_fn_local_nhr_p/1, xa_be_a64_nhr_resolve/4, xa_be_a64_user_nhr_fns/2, xa_be_a64_par_tasks_add_nhr/4, xa_be_a64_nhr_demote_call/5, xa_be_a64_peep_has_op_p/2, xa_be_a64_peep_pre/1, xa_be_a64_peep_post/1, xa_be_a64_peep_fold_csel_op/2, xa_be_a64_elide_pure_leaf_frame/5, xa_be_a64_mark_os_direct_allocs/1, xa_be_a64_hoist_loop_consts/1, xa_be_a64_own_chain/3, xa_be_a64_own_step/3, xa_be_a64_ev_split/7, xa_be_a64_ev_strip_em/2, xa_be_a64_ev_payload/5, xa_be_a64_ev_same_op/5, xa_be_a64_ev_br_p/1, xa_be_a64_ev_stubs/6, xa_be_a64_ev_br_owners/3, xa_be_a64_ev_mono/6, xa_be_a64_ev_stub_after_p/3, xa_be_a64_ev_pos_key/1, xa_be_a64_ev_final_owners/4, xa_be_a64_ev_anchor/6, xa_be_a64_ev_slot_spill_def/5, xa_be_a64_ev_last_nonaddr/3, xa_be_a64_ev_call_op_p/1, xa_be_a64_ev_dup_anchors/8, xa_be_a64_ev_fused_next_p/7, xa_be_a64_csp_bind_ev/3]).
 
@@ -1887,62 +1887,6 @@ xa_be_a64_os_da_inst_p(Ins) ->
         false -> nil
     end.
 
-%% True if any successor in `ss` of block `b` (RPO number `rb`) forms an irreducible retreating edge.
-% local
-xa_be_a64_os_da_irred_s(Ss, B, Rb, Rn, Idom) ->
-    case (Ss =:= nil orelse Ss =:= []) of
-        true -> nil;
-        false -> case al_truthy(begin
-            Rs = maps:get(al_car(Ss), Rn, nil),
-            ((not (Rs =:= nil orelse Rs =:= [])) andalso
-                (Rs =< Rb) andalso
-                (not al_truthy(xa_air_v_dom_p(al_car(Ss), B, Idom))))
-        end) of
-            true -> true;
-            false -> xa_be_a64_os_da_irred_s(al_cdr(Ss), B, Rb, Rn, Idom)
-        end
-    end.
-
-%% True if any reachable block in `rpo` has a non-dominating retreating edge (irreducible cycle).
-% local
-xa_be_a64_os_da_irred_p(Rpo, Blks, Blkidx, Rn, Idom) ->
-    case (Rpo =:= nil orelse Rpo =:= []) of
-        true -> nil;
-        false -> case al_truthy(xa_be_a64_os_da_irred_s(
-            xa_air_opt_blk_succs_opt(al_at(Blks, al_car(Rpo)), Blkidx, nil),
-            al_car(Rpo),
-            maps:get(al_car(Rpo), Rn, nil),
-            Rn,
-            Idom
-        )) of
-            true -> true;
-            false -> xa_be_a64_os_da_irred_p(al_cdr(Rpo), Blks, Blkidx, Rn, Idom)
-        end
-    end.
-
-%% Insert all keys `ks` into loop-membership map `acc`.
-% local
-xa_be_a64_os_da_union(Ks, Acc) ->
-    case (Ks =:= nil orelse Ks =:= []) of
-        true -> Acc;
-        false -> xa_be_a64_os_da_union(al_cdr(Ks), al_put(Acc, al_car(Ks), true))
-    end.
-
-%% Compute the union of all natural loop bodies using a fresh visited map per header so inner loops never truncate outer loops.
-% local
-xa_be_a64_os_da_loop_set(Hdrs, Hm, PredsM, Rn, Acc) ->
-    case (Hdrs =:= nil orelse Hdrs =:= []) of
-        true -> Acc;
-        false ->
-            Body = xa_air_opt_licm_body_wl(
-                maps:get(al_car(Hdrs), Hm, nil),
-                al_put(#{}, al_car(Hdrs), true),
-                PredsM,
-                Rn
-            ),
-            xa_be_a64_os_da_loop_set(al_cdr(Hdrs), Hm, PredsM, Rn, xa_be_a64_os_da_union(maps:keys(Body), Acc))
-    end.
-
 %% Stamp `"alloc-direct"` onto eligible `l.alloc` instructions in block vector `iv`; return `nil` if unchanged.
 % local
 % -spec xa_be_a64_os_da_rw_iv(any(), integer(), integer(), any(), any()) -> any().
@@ -2017,7 +1961,8 @@ xa_be_a64_os_da_rw_blks(Blks, I, Nb, Lset, Acc, Chg) ->
             )
     end.
 
-%% Mark non-loop, non-batched constant `l.alloc` instructions with `"alloc-direct"` under `-Os` (bails on handlers/h.case/irreducible loops).
+%% Mark non-loop, non-batched constant `l.alloc` instructions with `"alloc-direct"` under `-Os`
+%% (walks `switch`, `h.case`, and `h.catch.enter` edges; bails only on irreducible cycles).
 xa_be_a64_mark_os_direct_allocs(Fn) ->
     At = xa_air_fn_attrs(Fn),
     Blocks = xa_air_fn_blocks(Fn),
@@ -2032,22 +1977,7 @@ xa_be_a64_mark_os_direct_allocs(Fn) ->
         al_truthy(xa_air_v_has_attr_p(At, "isr"))) of
         true -> Fn;
         false ->
-            Lset = case (not al_truthy(xa_air_opt_licm_has_retreat_p(Blocks, 0, Nb, Blkidx))) of
-                true -> #{};
-                false -> case (al_truthy(xa_air_opt_has_handler_p(Blocks, 0, Nb)) orelse
-                    al_truthy(xa_air_opt_rpo_has_hcase_p(xa_air_opt_licm_iota(0, Nb, nil), Blocks))) of
-                    true -> nil;
-                    false -> Pri = xa_air_opt_blks_pri(Blocks, Blkidx),
-                    Rpo = al_nth(1, Pri),
-                    Idom = al_nth(2, Pri),
-                    Rn = xa_air_opt_build_rpo_num(Rpo, 0, #{}),
-                    Hm = xa_air_opt_licm_backedges(Rpo, Blocks, Blkidx, Idom, #{}),
-                    case al_truthy(xa_be_a64_os_da_irred_p(Rpo, Blocks, Blkidx, Rn, Idom)) of
-                        true -> nil;
-                        false -> xa_be_a64_os_da_loop_set(maps:keys(Hm), Hm, al_nth(0, Pri), Rn, #{})
-                    end
-                end
-            end,
+            Lset = xa_air_os_da_loop_set_ex(Blocks, Nb, Blkidx),
             case (Lset =:= nil orelse Lset =:= []) of
                 true -> Fn;
                 false ->

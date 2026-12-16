@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 159 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 160 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -546,6 +546,18 @@ function xaBeX64MvDeadInBlkP(revInsts, live, lblToBid, liveInM, svM) {
 }
 
 /**
+ * Eliminate redundant `(150 224 0)` (`mov gs:[224], 0`) MV-marker clears via full-CFG forward known-zero dataflow
+ * whenever every incoming path already zeroed `gs:[224]` (via an earlier clear or single-value callee in `sv-m`).
+ */
+function xaBeX64MvFwdElim(ir, ref0, svM) {
+  if (((ir === null) || (!(al_truthy(xaBeX64MvFwdPrescan(ir, svM, 0n, null)))))) {
+    return ir;
+  } else {
+    return xaBeX64MvFwdRun(ir, ref0, svM);
+  }
+}
+
+/**
  * Eliminate dead `(150 224 0)` (`mov gs:[224], 0`) MV-marker clears in framed, catch-free functions whenever every
  * path overwrites `gs:[224]` before any MV read, runtime/indirect call, tailcall, or return. Returns `ir` itself when no
  * clear can go (every clear provably read on its straight-line path, or none dead after the CFG solve).
@@ -617,7 +629,8 @@ function xaBeX64PeepholeSvEx(irList, fr, hasJtblP, hasFpGetP, cmodIn, cmodOut, c
     const p2o = xaBeX64OvfUndo(p2, callArityM, mvRetP);
     const p3 = xaBeX64PostLvBrClean(p2o, ref0, coldFirst, xaBeX64FrCountedP(fr));
     const p3h = xaBeX64SteadyPeep(p3, fr, hasFpGetP, callArityM, safeSlotMin, cmodOut);
-    const p4 = xaBeX64DeadMvClear(p3h, fr, svM);
+    const p4a = xaBeX64MvFwdElim(p3h, ref0, svM);
+    const p4 = xaBeX64DeadMvClear(p4a, fr, svM);
     const p4x = xaBeX64FwdImmOvfStores(xaBeX64XsPeep(p4, fr, hasFpGetP, safeSlotMin), safeSlotMin);
     const p4n = xaBeX64DropNoopTmpsave(p4x, fr, safeSlotMin, hasFpGetP);
     return xaBeX64DeadSlotStores(p4n, fr, safeSlotMin, hasFpGetP);

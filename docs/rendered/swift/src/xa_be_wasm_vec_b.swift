@@ -1502,7 +1502,8 @@ func xaBeWasmGdTagTail(_ insts: Any?, _ ni: Any?) -> Any? {
     }
 }
 
-/// Return `imm-data` label if `eb` is a 0-param non-handler block doing `h.const (imm-data K)` + `trap user_str`, else nil.
+/// Return `imm-data` label if `eb` is a 0-param non-handler block doing `h.const (imm-data K)` + `trap user_str`,
+/// or a 0-inst 0-arg `match_arity` / `match_fail` trap block, else nil (`type` keeps single-newline `rt_err_type`).
 func xaBeWasmGdErrStr(_ eb: Any?) -> Any? {
     if (eb == nil ||
         pairp(xaAirBlkParams(eb)) ||
@@ -1510,8 +1511,23 @@ func xaBeWasmGdErrStr(_ eb: Any?) -> Any? {
         return nil
     } else {
         let `is` = xaAirBlkInsts(eb)
+        let ni = xaAirVNinsts(`is`)
         let tm = xaAirBlkTerm(eb)
-        if (xaAirVNinsts(`is`) == 1 && tm != nil && String(xaAirTermOp(tm)) == "trap") {
+        if (ni == 0 && tm != nil && String(xaAirTermOp(tm)) == "trap") {
+            let ta = xaAirTermArgs(tm)
+            if xaListLen(ta) == 1 {
+                let k = String(xaAirVOpArg1(ta.0))
+                if k == "match_arity" {
+                    return "rt_d_msg_match_arity"
+                } else if k == "match_fail" {
+                    return "rt_d_msg_match_fail"
+                } else {
+                    return nil
+                }
+            } else {
+                return nil
+            }
+        } else if (ni == 1 && tm != nil && String(xaAirTermOp(tm)) == "trap") {
             let i0 = xaAirVInstAt(`is`, 0)
             let dn = xaAirSroaDst1(i0)
             let a0 = xaAirInstArgs(i0)
@@ -2333,7 +2349,7 @@ private func xaBeWasmGdOutlineBlks(_ blks: Any?, _ bi: Any?, _ nb: Any?, _ bmap:
             let err = nth(1, nth(2, ta))
             let eb = bmap[err]
             let estr = xaBeWasmGdErrStr(eb)
-            let rtypeP = (estr != nil && (xaBeWasmGdIsRtypeErrP(estr, dm)) != nil)
+            let rtypeP = (estr != nil && (estr == "rt_d_msg_type" || (xaBeWasmGdIsRtypeErrP(estr, dm)) != nil))
             let subLen = ((k == 5 && rtypeP != nil) ? xaBeWasmGdMatchSub104(bmap[ok], v, err, bmap, uc) : nil)
             let stM = (subLen == nil ? nil : xaBeWasmGdMatchStruct(bmap[subLen], v, err, bmap, uc))
             let adtM = ((subLen == nil || stM != nil) ? nil : xaBeWasmGdMatchAdt(bmap[subLen], v, err, bmap, uc))

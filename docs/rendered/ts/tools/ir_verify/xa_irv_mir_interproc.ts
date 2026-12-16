@@ -113,6 +113,8 @@ function xavAmirRtUseMask(tgt: string): bigint {
     return 192n;
   } else if (al_equal(tgt, "rt_unwind_return")) {
     return 128n;
+  } else if ((al_equal(tgt, "rt_err_i64_val") || al_equal(tgt, "rt_err_val"))) {
+    return 128n;
   } else if (al_truthy(xavTrapLabelP(tgt))) {
     return 0n;
   } else if (al_equal(tgt, "rt_tail_guard")) {

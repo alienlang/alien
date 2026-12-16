@@ -1391,6 +1391,8 @@ func xaAirTrapValidP(name string) bool {
 		alEqual(name, "stack") ||
 		alEqual(name, "fuel") ||
 		alEqual(name, "oom") ||
+		alEqual(name, "match_arity") ||
+		alEqual(name, "match_fail") ||
 		alEqual(name, "user"))
 }
 

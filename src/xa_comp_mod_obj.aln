@@ -132,7 +132,7 @@
                       (t nil)))
          (mode-roots (if lib-p
                        (list "rt_lib_init" "rt_lib_attach_tc" "rt_lib_thread_detach"
-                             "rt_lib_thread_trim" "rt_lib_exit_maybe_trim"
+                             "rt_lib_thread_trim" "rt_lib_trim_gc_body" "rt_lib_exit_maybe_trim"
                              "rt_lib_shutdown" "rt_lib_last_error"
                              "rt_lib_init_globals_on_tc" "rt_lib_tc_destroy"
                              "rt_ffi_cleanup_unwind" "rt_ffi_set_last_err_val")
@@ -281,12 +281,12 @@
 
 ;; Compile a list of AIR-L functions to x86-64 peepholed IR lists for target descriptor td, threading cmod; checked
 ;; builds re-check each peepholed function, since the post-emission check inside the backend precedes the peephole.
-(def- xa-obj-x64-compile-fns-td-loop (funcs fn-lbl-map data-map cmod ra-tgt td check-p nogc nhr-ctx fpre qs-p acc)
+(def- xa-obj-x64-compile-fns-td-loop (funcs fn-lbl-map data-map cmod ra-tgt td check-p sv-m nogc nhr-ctx fpre qs-p acc)
   (if (null funcs) (cons cmod (reverse acc))
     (let ((res (if fpre
                  (xa-be-x64-compile-fn-legalized (xa-be-x64-legalize-fpx (car funcs) fpre t)
-                   fn-lbl-map data-map cmod nil check-p ra-tgt nil td nogc nhr-ctx nil)
-                 (xa-be-x64-compile-fn-td-nhr (car funcs) fn-lbl-map data-map cmod nil check-p ra-tgt td nogc nhr-ctx))))
+                   fn-lbl-map data-map cmod nil check-p ra-tgt sv-m td nogc nhr-ctx nil)
+                 (xa-be-x64-compile-fn-ra-sv-td-nhr (car funcs) fn-lbl-map data-map cmod nil check-p ra-tgt sv-m td nogc nhr-ctx))))
       (if (xa-air-err-p res) (error (cdr res))
         (let* ((pl (cdr res))
                (new-mod (nth 1 pl))
@@ -297,7 +297,7 @@
                (ir (if (null qsl) ir0 (xa-qs-rewrite-ir ir0 qsl nil))))
           (if e
             (error e)
-            (xa-obj-x64-compile-fns-td-loop (cdr funcs) fn-lbl-map data-map (xa-cmod-upd new-mod :code nil) ra-tgt td check-p nogc nhr-ctx
+            (xa-obj-x64-compile-fns-td-loop (cdr funcs) fn-lbl-map data-map (xa-cmod-upd new-mod :code nil) ra-tgt td check-p sv-m nogc nhr-ctx
               fpre qs-p (cons ir acc))))))))
 ;; Compile a list of AIR-L functions to x86-64 IR for td, threading module-wide nogc and no-heap-regs facts.
 (def xa-obj-x64-compile-fns-td (funcs fn-lbl-map data-map cmod ra-tgt td acc)
@@ -305,13 +305,16 @@
 
 ;; Compile x86-64 user functions with optional backend IR checks.
 (def xa-obj-x64-compile-fns-td-ir (funcs fn-lbl-map data-map cmod ra-tgt td check-p acc)
-  (let ((qs-p (and (not (null td)) (xa-tgt-coff-p td) (not (xa-cmod-sandbox-p cmod)))))
-    (xa-obj-x64-compile-fns-td-loop funcs (xa-be-x64-fpx-label-map fn-lbl-map) data-map cmod ra-tgt td check-p
+  (let* ((flm (xa-be-x64-fpx-label-map fn-lbl-map))
+         (qs-p (and (not (null td)) (xa-tgt-coff-p td) (not (xa-cmod-sandbox-p cmod)))))
+    (xa-obj-x64-compile-fns-td-loop funcs flm data-map cmod ra-tgt td check-p
+      (xa-be-x64-compute-sv-lbls funcs flm)
       (xa-be-x64-compute-nogc-fns funcs) (xa-be-x64-mk-nhr-ctx funcs ra-tgt) nil qs-p acc)))
 
 ;; Runtime object bodies inherit checked whole-runtime FP feature preconditions from the template shards.
 (def xa-obj-x64-compile-rt-td (funcs fn-lbl-map data-map cmod ra-tgt td)
   (xa-obj-x64-compile-fns-td-loop funcs fn-lbl-map data-map cmod ra-tgt td nil
+    (xa-be-x64-compute-sv-lbls funcs fn-lbl-map)
     (xa-be-x64-compute-nogc-fns funcs) (xa-be-x64-mk-nhr-ctx funcs ra-tgt)
     (xa-be-x64-fpx-user-table) nil nil))
 
@@ -432,17 +435,22 @@
 (def xa-obj-a64-compile-fns (funcs fn-lbl-map data-map cmod ra-tgt acc)
   (xa-obj-a64-compile-fns-nhr funcs fn-lbl-map data-map cmod ra-tgt nil nil acc))
 
-;; `xa-obj-a64-compile-fns` with AArch64 no-heap-regs facts `nhr` (a module map from `xa-be-a64-user-nhr-fns`, or nil).
-(def xa-obj-a64-compile-fns-nhr (funcs fn-lbl-map data-map cmod ra-tgt nhr check-p acc)
+;; Compile AArch64 functions with precomputed single-value map `sv-m` and no-heap-regs facts `nhr`.
+(def- xa-obj-a64-compile-fns-sv-loop (funcs fn-lbl-map data-map cmod ra-tgt sv-m nhr check-p acc)
   (if (null funcs)
     (cons cmod (reverse acc))
-    (let ((res (xa-be-a64-compile-fn-with-tgt-sv-nhr (car funcs) fn-lbl-map data-map cmod nil check-p ra-tgt nil nhr)))
+    (let ((res (xa-be-a64-compile-fn-with-tgt-sv-nhr (car funcs) fn-lbl-map data-map cmod nil check-p ra-tgt sv-m nhr)))
       (if (xa-air-err-p res)
         (error (cdr res))
         (let* ((pl (cdr res))
                (ir (nth 0 pl))
                (ncmod (xa-be-a64-cmod-reset-code (nth 1 pl))))
-          (xa-obj-a64-compile-fns-nhr (cdr funcs) fn-lbl-map data-map ncmod ra-tgt nhr check-p (cons ir acc)))))))
+          (xa-obj-a64-compile-fns-sv-loop (cdr funcs) fn-lbl-map data-map ncmod ra-tgt sv-m nhr check-p (cons ir acc)))))))
+
+;; `xa-obj-a64-compile-fns` with AArch64 no-heap-regs facts `nhr` (a module map from `xa-be-a64-user-nhr-fns`, or nil).
+(def xa-obj-a64-compile-fns-nhr (funcs fn-lbl-map data-map cmod ra-tgt nhr check-p acc)
+  (xa-obj-a64-compile-fns-sv-loop funcs fn-lbl-map data-map cmod ra-tgt
+    (xa-be-a64-compute-sv-lbls funcs fn-lbl-map) nhr check-p acc))
 
 ;; True when flattened AArch64 MIR list `ir` contains a direct `(bl sym)` call.
 (def xa-obj-a64-ir-uses-bl-p (ir sym)
@@ -1120,7 +1128,7 @@
 
 ;; Finish a Linux x86-64 ELF64 `.o` using preassembled runtime templates for all non-divergent routines.
 (def- xa-obj-finish-x64-tmpl (cmod0 top-fn lib-p lib-pfx exps exts tgt-desc ra-tgt bclo-tbl bclo-refs0
-                              has-ffi cmod2 u-irs exp-ir cb-ir sa-p cb-enter-ir entry-ir extra-roots u-refs0 obj-alts link-mode kept-fns kept-flbls eb-p btbl-p) (!fs-ro !try)
+                              has-ffi cmod2 u-irs exp-ir cb-ir sa-p cb-enter-ir entry-ir extra-roots u-refs0 obj-alts link-mode kept-fns kept-flbls eb-p btbl-p mv-skip) (!fs-ro !try)
   (let* ((_chk-chain (if (equal (xa-air-rt-target-chain "x86-64") (cons "static" (xa-air-rt-target-chain "x86-64-linux"))) nil (error "xa-obj-finish-x64-tmpl: x86-64 impl chain diverged")))
          (hyb (xa-obj-x64-compile-rt-hybrid tgt-desc u-refs0 extra-roots link-mode bclo-refs0 bclo-tbl cmod0 cmod2 ra-tgt))
          (cmod3 (nth 0 hyb))
@@ -1155,10 +1163,14 @@
                     nil (xa-be-x64-emit-pthread-start-tramp sa-p)))
          (stub-refs (xa-obj-x64-collect-ref-lbls pthr-ir (xa-obj-x64-collect-ref-lbls tramp-base pre-refs)))
          (cstubs (xa-obj-x64-compact-stubs-live-m obj-alts kept-m stub-refs (map) nil))
+         (mv-res (if (eq mv-skip 'off)
+                   (list rt-irs u-irs nil)
+                   (xa-be-x64-outline-mvclr-ret-skip rt-irs u-irs mv-skip nil)))
          (code-all (xa-obj-flatten-irs-rev
                      (list entry-ir cb-enter-ir exp-ir cb-ir (xa-append-fast tramp-base cstubs) pthr-ir
-                           (xa-obj-flatten-irs-rev rt-irs nil)
-                           (xa-obj-flatten-irs-rev u-irs nil) init-ir)
+                           (xa-obj-flatten-irs-rev (nth 0 mv-res) nil)
+                           (xa-obj-flatten-irs-rev (nth 1 mv-res) nil)
+                           (nth 2 mv-res) init-ir)
                      nil))
          (ncode (xa-norm-insts code-all))
          (live-lbls (xa-obj-x64-collect-ref-lbls ncode (xa-obj-x64-collect-ref-lbls udata tmpl-refs)))
@@ -1206,6 +1218,12 @@
                    (if skip-leaf nil (xa-air-mod-funcs lmod1)) (if skip-leaf nil u-irs) exp-md align-p)))
     (cons exp-ir (if exp-md (xa-be-leaf-cmod-add-ro exp-ir exp-md cmod "x86-64") cmod))))
 
+;; Return ISR skip map for `-Os --lib` non-`-g` `mvclr_ret` outlining, or `'off` when disabled.
+(def- xa-obj-x64-mv-skip (lib-p lmod1 cmod0 fn-lbl-map)
+  (if (and lib-p (xa-obj-lmod-opt-size-p lmod1) (null (xa-cmod-xcmdbg cmod0)))
+    (xa-be-x64-isr-lbls (xa-air-mod-funcs lmod1) fn-lbl-map (map))
+    'off))
+
 ;; Emit x86-64 relocatable ELF64 or PE/COFF .obj bytes from prepared cmod, user lmod, and target options.
 (def xa-obj-finish-x64 (cmod0 lmod top-fn fn-lbl-map data-map lib-p lib-pfx exps exts tgt-desc nursery-bytes check-p) (!fs-ro !try)
   (let* ((tc-r15-p (and (not (null tgt-desc)) (xa-tgt-tc-r15-p tgt-desc)))
@@ -1228,8 +1246,7 @@
          (bclo-refs0 (if shake-p (xa-air-rt-collect-bclo-refs lmod1 cmod0) bclo-pre))
          (bclo-flbls (xa-be-a64-collect-bclo-flbls bclo-refs0 bclo-tbl nil))
          (ur (xa-obj-x64-compile-fns-td-ir (xa-air-mod-funcs lmod1) fn-lbl-map data-map cmod0 ra-tgt tgt-desc check-p nil))
-         (cmod2 (car ur))
-         (u-irs (cdr ur)))
+         (cmod2 (car ur)) (u-irs (cdr ur)))
     (if (and lib-p (xa-air-v-has-attr-p (xa-air-mod-attrs lmod) "freestanding"))
       (xa-obj-emit-x64-freestanding lmod1 cmod0 top-fn exps exts cbs lib-pfx tgt-desc fn-lbl-map u-irs)
       (let* ((exp-pr (xa-obj-x64-exp-tramps-ro exps lib-pfx tgt-desc fn-lbl-map lib-p lmod1 u-irs
@@ -1257,18 +1274,16 @@
          (ffi-fl (if uses-jit-p (cons t t) (xa-obj-ffi-ty-flags exps exts cbs)))
          (btbl-p (xa-obj-keep-btbl-p lib-p lmod1 cmod0 tgt-desc))
          (obj-alts (if uses-jit-p nil (xa-air-rt-compact-obj-alts-ext-btbl u-refs0 extra-roots lib-p has-ffi (car ffi-fl) (cdr ffi-fl) cmod2-lits btbl-p)))
+         (mv-skip (xa-obj-x64-mv-skip lib-p lmod1 cmod0 fn-lbl-map))
          (link-mode (if uses-jit-p nil (cons (if lib-p 'compact-lib 'compact) obj-alts))))
-    (if (and (not tc-r15-p) (not win64-p) (not uses-jit-p)
-             (or (null tgt-desc) (equal (xa-tgt-name tgt-desc) "x86-64-linux"))
-             (xa-air-m4b-tmpl-have-p))
+    (if (and (not tc-r15-p) (not win64-p) (not uses-jit-p) (xa-air-m4b-tmpl-have-p)
+             (or (null tgt-desc) (equal (xa-tgt-name tgt-desc) "x86-64-linux")))
       (xa-obj-finish-x64-tmpl cmod0 top-fn lib-p lib-pfx exps exts tgt-desc ra-tgt bclo-tbl bclo-refs0
-        has-ffi cmod2 u-irs exp-ir cb-ir sa-p cb-enter-ir entry-ir extra-roots u-refs0 obj-alts link-mode kept-fns kept-flbls eb-p btbl-p)
+        has-ffi cmod2 u-irs exp-ir cb-ir sa-p cb-enter-ir entry-ir extra-roots u-refs0 obj-alts link-mode kept-fns kept-flbls eb-p btbl-p mv-skip)
       (let* ((rt-pr (xa-air-rt-shaken-mod-and-lbl-map-mode tgt-desc lmod1 extra-roots nil link-mode))
-             (rt-mod (car rt-pr))
-             (rt-lbl-map (cdr rt-pr))
+             (rt-mod (car rt-pr)) (rt-lbl-map (cdr rt-pr))
              (bclo-refs1 (xa-air-m4b-merge-bclos bclo-refs0 (xa-air-rt-collect-bclo-refs rt-mod cmod0)))
-             (rt-mod-data (xa-air-mod-data rt-mod))
-             (rt-dm (xa-air-build-data-map-loop rt-mod-data (map)))
+             (rt-mod-data (xa-air-mod-data rt-mod)) (rt-dm (xa-air-build-data-map-loop rt-mod-data (map)))
              ;; POSIX tc-r15 objects swap rt_pal_pthread_trampoline for the tc-r15 machine trampoline when referenced.
              (pswap (xa-obj-x64-android-pthread-swap (and tc-r15-p (not win64-p)) (xa-air-mod-funcs rt-mod)))
              (rr (xa-obj-x64-compile-rt-td (car pswap) rt-lbl-map rt-dm cmod2 ra-tgt tgt-desc))
@@ -1301,11 +1316,12 @@
                           nil
                           (xa-obj-x64-collect-ref-lbls pthr-ir (xa-obj-x64-collect-ref-lbls tramp-base pre-refs))))
              (cstubs (if uses-jit-p nil (xa-obj-x64-compact-stubs-live obj-alts rt-fns stub-refs (map) nil)))
+             (mv-res (if (eq mv-skip 'off) (list rt-irs u-irs nil)
+                       (xa-be-x64-outline-mvclr-ret-skip rt-irs u-irs mv-skip tc-r15-p)))
              (code-all (xa-obj-flatten-irs-rev
                          (list entry-ir cb-enter-ir exp-ir cb-ir (xa-append-fast tramp-base cstubs) pthr-ir
-                               (xa-obj-flatten-irs-rev rt-irs nil)
-                               (xa-obj-flatten-irs-rev u-irs nil) init-ir)
-                         nil))
+                               (xa-obj-flatten-irs-rev (nth 0 mv-res) nil) (xa-obj-flatten-irs-rev (nth 1 mv-res) nil)
+                               (nth 2 mv-res) init-ir) nil))
              (ncode (xa-norm-insts code-all))
              (live-lbls (if uses-jit-p nil (xa-obj-x64-collect-ref-lbls ncode (xa-obj-x64-collect-ref-lbls udata (map)))))
              (rt-base (if uses-jit-p
@@ -1578,10 +1594,16 @@
                       (xa-obj-a64-collect-ref-lbls pthr-ir (xa-obj-a64-collect-ref-lbls tramp-base pre-refs))))
          (cstubs (if uses-jit-p nil (xa-obj-a64-compact-stubs-live-m obj-alts rt-names-m stub-refs (map) nil)))
          (tramp-ir (xa-append-fast tramp-base cstubs))
+         (epi-res (if (and (xa-obj-lmod-opt-size-p lmod1) (null (xa-cmod-xcmdbg cmod0)))
+                    (xa-be-a64-outline-epilogues-pair rt-irs u-irs
+                      (xa-be-a64-epi-isr-lbls (xa-air-mod-funcs lmod1) fn-lbl-map (map))
+                      "__xa_a64_epi_")
+                    (list rt-irs u-irs nil)))
          (code-all (xa-obj-flatten-irs-rev
                      (list entry-ir exp-ir cb-ir tramp-ir pthr-ir
-                           (xa-obj-flatten-irs-rev rt-irs nil)
-                           (xa-obj-flatten-irs-rev u-irs nil) init-ir)
+                           (xa-obj-flatten-irs-rev (nth 0 epi-res) nil)
+                           (xa-obj-flatten-irs-rev (nth 1 epi-res) nil)
+                           (nth 2 epi-res) init-ir)
                      nil))
          (rt-data-pal (xa-be-a64-rt-data-pal apple-p))
          (jit-syms (xa-obj-a64-jit-syms uses-jit-p rt-lbl-map tramp-ir rt-irs

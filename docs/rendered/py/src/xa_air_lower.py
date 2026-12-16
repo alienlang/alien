@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 244 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 245 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -4028,4 +4028,15 @@ def xa_air_h2l_emit_gen_cmp(info, a_op, b_op, dst, a_fix, b_fix, a_const, b_cons
             scr = xa_air_h2l_emit_fresh("b1", "l.ne", [[sym("var"), head(swr)], [sym("imm-i"), 7]], tail(swr))
             st6 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(jblk, [head(scr)], src), tail(scr))
             return xa_air_h2l_open_blk(jblk, [[dst, "b1", None]], None, st6)
+
+# Map compiler-emitted constant error messages to zero-arg AIR trap kinds with exact xa-try and stderr parity.
+# Note: `"Runtime type error\n"` is NOT mapped here because user `(error "Runtime type error\n")` appends a
+# second newline on uncaught stderr, whereas compiler type guards emit `(trap (sym type))` directly.
+def xa_air_l_const_trap_kind(s):
+    if al_equal(s, "Match error: corrupted ADT arity"):
+        return "match_arity"
+    elif al_equal(s, "Match failure"):
+        return "match_fail"
+    else:
+        return None
 

@@ -612,6 +612,8 @@
       (equal name "stack")
       (equal name "fuel")
       (equal name "oom")
+      (equal name "match_arity")
+      (equal name "match_fail")
       (equal name "user")))
 
 ;; Recognizes explicit hardware I/O orderings, which are valid only on l.fence.

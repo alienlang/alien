@@ -2652,6 +2652,7 @@ func xavAmirVecScratchErr(st XaiAmirSt, sz int64, tgt string, fnName string, idx
 // local
 func xavAmirRtValArgN(tgt string) int64 {
 	if (alEqual(tgt, "rt_err_i64_val") ||
+		alEqual(tgt, "rt_err_val") ||
 		alEqual(tgt, "rt_w1d_val_to_low_u64") ||
 		alEqual(tgt, "rt_neg") ||
 		alEqual(tgt, "rt_f64_unbox") ||
@@ -2999,7 +3000,7 @@ func xavAmirCallProvErr(op int64, tgt any, st XaiAmirSt, rtTbls any, fnName stri
 		}
 	} else if (xavAmirVecScratchSize(tgt) > 0) {
 		return xavAmirVecScratchErr(st, xavAmirVecScratchSize(tgt), tgt, fnName, idx)
-	} else if alEqual(tgt, "rt_err_i64_val") {
+	} else if (alEqual(tgt, "rt_err_i64_val") || alEqual(tgt, "rt_err_val")) {
 		pe := func() any { if alTruthy(clean) { return "" }; return xavAmirCheckSysvN(1, fpm, dm, tgt, -1, -1, -1, fnName, idx) }()
 		if (!(alEqual(pe, ""))) {
 			return pe

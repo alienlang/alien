@@ -4346,10 +4346,10 @@ private fun xavA64GcBset(m: Long, r: Long, on: Boolean): Long {
     }
 }
 
-// True when 64-bit constant `v` is GC-safe (fixnum `(v & 7) == 0`, `t` 3, or `nil` 7).
+// True when 64-bit constant `v` is GC-safe (fixnum `(v & 7) == 0` or `nil` 7; native `t` is loaded from `rt_val_t`).
 private fun xavA64GcConstTagP(v: Long): Boolean {
     val tg = v and 7L
-    return (tg == 0L || v == 3L || v == 7L)
+    return (tg == 0L || v == 7L)
 }
 
 // True when `(and-bm rd rn immr imms)` clears low 3 bits (`1 <= immr <= 61` and `imms < immr`, e.g. `-8` = 61/60).
@@ -4765,6 +4765,9 @@ private fun xavA64GcStepCall(ins: List<Any?>, st: List<Any?>, metaNgc: Long, sn:
     val badCs = if (isGc != null) xavA64GcBadCsroot(19L, cd, csl, gcLo) else -1L
     val tname = if (stringp(tgt)) tgt else "<indirect>"
     when {
+        (xavA64GcErrValBadP(tgt, st)) != null -> {
+            return Triple(null, st, fnName + "@" + idx.toString() + ": R1 violation: raw/forged value in x0 at call " + tname)
+        }
         (isGc != null && needHdr != null && (!(fr != null) || hn < 0L)) -> {
             return Triple(null, st, fnName + "@" + idx.toString() + ": R4 violation: GC-capable call " + tname + " without counted frame header [x29-8]")
         }
@@ -6354,7 +6357,16 @@ private fun xavA64GcStepBlk(imap: List<Any?>, i: Long, lim: Long, st: List<Any?>
                 return listOf(true, st, "", true)
             }
             (op == "bl" && stringp(xavI1(ins)) && xavA64TrapLblP(xavI1(ins)) != null && nextBrk != null) -> {
-                return listOf(true, st, "", true)
+                if ((xavA64GcErrValBadP(xavI1(ins), st)) != null) {
+                    return listOf(
+                        null,
+                        st,
+                        fnName + "@" + i.toString() + ": R1 violation: raw/forged value in x0 at call " + xavI1(ins),
+                        true
+                    )
+                } else {
+                    return listOf(true, st, "", true)
+                }
             }
             else -> {
                 val (ok, nst, msg) = xavA64GcStepInst(ins, st, metaNgc, sn, ln, lf, fnName, i)
@@ -6604,12 +6616,19 @@ private fun xavA64GcWl(wl: List<Any?>, inM: Map<Any?, Any?>, bmap: List<Any?>, i
                     return xavA64GcWl(w1, m1, bmap, imap, l2b, jtbls, metaNgc, sn, ln, lf, fnName, steps + 1L, lim)
                 }
                 top == "b" -> {
-                    val ti = l2b.getOrDefault(xavLblKey(xavI1(lastIns)), -1L)
-                    if (ti >= 0L) {
-                        val (w1, m1) = xavA64GcPush(ti, st1, rest, inM)
-                        return xavA64GcWl(w1, m1, bmap, imap, l2b, jtbls, metaNgc, sn, ln, lf, fnName, steps + 1L, lim)
-                    } else {
-                        return xavA64GcWl(rest, inM, bmap, imap, l2b, jtbls, metaNgc, sn, ln, lf, fnName, steps + 1L, lim)
+                    val btgt = xavI1(lastIns)
+                    val ti = l2b.getOrDefault(xavLblKey(btgt), -1L)
+                    when {
+                        ti >= 0L -> {
+                            val (w1, m1) = xavA64GcPush(ti, st1, rest, inM)
+                            return xavA64GcWl(w1, m1, bmap, imap, l2b, jtbls, metaNgc, sn, ln, lf, fnName, steps + 1L, lim)
+                        }
+                        (xavA64GcErrValBadP(btgt, st1)) != null -> {
+                            return Pair(null, fnName + "@" + lastI.toString() + ": R1 violation: raw/forged value in x0 at tail call " + btgt)
+                        }
+                        else -> {
+                            return xavA64GcWl(rest, inM, bmap, imap, l2b, jtbls, metaNgc, sn, ln, lf, fnName, steps + 1L, lim)
+                        }
                     }
                 }
                 else -> {
@@ -6687,9 +6706,13 @@ private fun xavA64GcWl(wl: List<Any?>, inM: Map<Any?, Any?>, bmap: List<Any?>, i
                         xavI1(lastIns),
                         null
                     )
-                    val (w1, m1) = if (ti >= 0L) xavA64GcPush(ti, stT, rest, inM) else Pair(rest, inM)
-                    val (w2, m2) = if ((bi + 1L) < bmap.size) xavA64GcPush(bi + 1L, stF, w1, m1) else Pair(w1, m1)
-                    return xavA64GcWl(w2, m2, bmap, imap, l2b, jtbls, metaNgc, sn, ln, lf, fnName, steps + 1L, lim)
+                    if (ti < 0L && (xavA64GcErrValBadP(tgt, stT)) != null) {
+                        return Pair(null, fnName + "@" + lastI.toString() + ": R1 violation: raw/forged value in x0 at branch " + tgt)
+                    } else {
+                        val (w1, m1) = if (ti >= 0L) xavA64GcPush(ti, stT, rest, inM) else Pair(rest, inM)
+                        val (w2, m2) = if ((bi + 1L) < bmap.size) xavA64GcPush(bi + 1L, stF, w1, m1) else Pair(w1, m1)
+                        return xavA64GcWl(w2, m2, bmap, imap, l2b, jtbls, metaNgc, sn, ln, lf, fnName, steps + 1L, lim)
+                    }
                 }
             }
         }

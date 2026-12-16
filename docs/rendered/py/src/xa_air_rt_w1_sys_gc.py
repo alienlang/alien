@@ -4933,31 +4933,32 @@ def xa_air_rt_w1s_los_routines():
                                             sym("if"),
                                             [sym("!="), sym("m"), 0],
                                             [
-                                                sym("if"),
-                                                [sym("=="), [sym("call"), "rt_w1s_los_reg", sym("tc"), sym("m"), sym("totb"), 1], 0],
+                                                sym("let"),
+                                                [[sym("mp"), sym("ptr"), [sym("i64->ptr"), sym("m")]]],
+                                                [sym("store"), sym("i64"), sym("mp"), 0, sym("bytes")],
                                                 [
-                                                    sym("impl"),
-                                                    [sym("apple"), [sym("call-void"), "rt_pal_munmap_raw", sym("m"), sym("bytes")]],
-                                                    [sym("portable"), [sym("sys-void"), sym("munmap"), sym("m"), sym("bytes")]]
-                                                ],
-                                                [
-                                                    sym("let"),
+                                                    sym("if"),
+                                                    [sym("=="), [sym("call"), "rt_w1s_los_reg", sym("tc"), sym("m"), sym("totb"), 1], 0],
                                                     [
-                                                        [sym("mp"), sym("ptr"), [sym("i64->ptr"), sym("m")]],
-                                                        [sym("nobj"), sym("i64"), [sym("+"), sym("m"), 16]]
+                                                        sym("impl"),
+                                                        [sym("apple"), [sym("call-void"), "rt_pal_munmap_raw", sym("m"), sym("bytes")]],
+                                                        [sym("portable"), [sym("sys-void"), sym("munmap"), sym("m"), sym("bytes")]]
                                                     ],
-                                                    [sym("store"), sym("i64"), sym("mp"), 0, sym("bytes")],
-                                                    [sym("store"), sym("i64"), sym("mp"), 8, 1],
-                                                    [sym("store"), sym("i64"), sym("mp"), 16, [sym("or"), sym("chdr"), 4]],
                                                     [
-                                                        sym("memcpy"),
-                                                        [sym("i64->ptr"), [sym("+"), sym("m"), 24]],
-                                                        [sym("i64->ptr"), [sym("+"), sym("op_i"), 8]],
-                                                        [sym("-"), sym("totb"), 8]
-                                                    ],
-                                                    [sym("store"), sym("i64"), sym("mp"), [sym("+"), sym("totb"), 16], 0],
-                                                    [sym("store"), sym("i64"), [sym("i64->ptr"), sym("op_i")], 0, [sym("or"), sym("nobj"), 1]],
-                                                    [sym("set!"), sym("out"), [sym("or"), sym("nobj"), sym("tg")]]
+                                                        sym("let"),
+                                                        [[sym("nobj"), sym("i64"), [sym("+"), sym("m"), 16]]],
+                                                        [sym("store"), sym("i64"), sym("mp"), 8, 1],
+                                                        [sym("store"), sym("i64"), sym("mp"), 16, [sym("or"), sym("chdr"), 4]],
+                                                        [
+                                                            sym("memcpy"),
+                                                            [sym("i64->ptr"), [sym("+"), sym("m"), 24]],
+                                                            [sym("i64->ptr"), [sym("+"), sym("op_i"), 8]],
+                                                            [sym("-"), sym("totb"), 8]
+                                                        ],
+                                                        [sym("store"), sym("i64"), sym("mp"), [sym("+"), sym("totb"), 16], 0],
+                                                        [sym("store"), sym("i64"), [sym("i64->ptr"), sym("op_i")], 0, [sym("or"), sym("nobj"), 1]],
+                                                        [sym("set!"), sym("out"), [sym("or"), sym("nobj"), sym("tg")]]
+                                                    ]
                                                 ]
                                             ]
                                         ]
@@ -5001,6 +5002,7 @@ def xa_air_rt_w1s_los_routines():
             [sym("attrs"), sym("noguard"), sym("no-tc")],
             [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 69704]], 0, 0],
             [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 69712]], 0, 0],
+            [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 69992]], 0, 0],
             [
                 sym("let"),
                 [

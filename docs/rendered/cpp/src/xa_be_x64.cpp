@@ -1699,7 +1699,12 @@ template <typename Tk = AlVal, typename Tv = AlVal>
       }
     } else if (al_equal(op, "trap")) {
       if (al_is_pair(args) && al_equal(al_str(xa_air_v_op_arg1(al_head(args))), "user")) {
-        return xa_be_x64_max2(int64_t{0}, al_fx_sub(xa_list_len(args), int64_t{1}));
+        const auto na = al_fx_sub(xa_list_len(args), int64_t{1});
+        if (na == int64_t{1}) {
+          return int64_t{0};
+        } else {
+          return xa_be_x64_max2(int64_t{0}, na);
+        }
       } else {
         return int64_t{0};
       }

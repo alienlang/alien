@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 84 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 86 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -843,36 +843,15 @@ func xaBeX64OsDaInstP(ins any) any {
 	)
 }
 
-// True when any successor in `ss` of block `b` (RPO number `rb`) forms an irreducible retreating edge.
+// True when any block in `blocks[b..nb)` has a retreating CFG edge (scanning body `h.case`/`h.catch.enter` when `scan-p`).
 // local
-func xaBeX64OsDaIrredS(ss any, b any, rb any, rn any, idom any) any {
-	if (ss == nil) {
+func xaAirOsDaHasRetreatP(blocks any, b int64, nb int64, blkidx any, scanP any) any {
+	if (b >= nb) {
 		return nil
-	} else if alTruthy(func() any {
-		rs := alGet(rn, alHead(ss))
-		return ((!(rs == nil)) && (rs <= rb) && (!(alTruthy(xaAirVDomP(alHead(ss), b, idom)))))
-	}()) {
+	} else if alTruthy(xaAirOptLicmAnyLeP(xaAirOptBlkSuccsOpt(alVecRef(blocks, b), blkidx, scanP), b)) {
 		return true
 	} else {
-		return xaBeX64OsDaIrredS(alTail(ss), b, rb, rn, idom)
-	}
-}
-
-// True when any reachable block in `rpo` has a non-dominating retreating edge (irreducible cycle).
-// local
-func xaBeX64OsDaIrredP(rpo any, blks any, blkidx any, rn any, idom any) any {
-	if (rpo == nil) {
-		return nil
-	} else if alTruthy(xaBeX64OsDaIrredS(
-		xaAirOptBlkSuccsOpt(alVecRef(blks, alHead(rpo)), blkidx, nil),
-		alHead(rpo),
-		alGet(rn, alHead(rpo)),
-		rn,
-		idom,
-	)) {
-		return true
-	} else {
-		return xaBeX64OsDaIrredP(alTail(rpo), blks, blkidx, rn, idom)
+		return xaAirOsDaHasRetreatP(blocks, alWrap((b + 1)), nb, blkidx, scanP)
 	}
 }
 
@@ -886,19 +865,192 @@ func xaBeX64OsDaUnion(ks any, acc any) any {
 	}
 }
 
-// Compute the union of all natural loop bodies using a fresh visited map per header.
+// Clear `onstk[w] = 0` for all nodes `w` on Tarjan stack `tstk` down through `u`, returning updated `!i64-vec`.
 // local
-func xaBeX64OsDaLoopSet(hdrs any, hm any, predsM any, rn any, acc any) any {
-	if (hdrs == nil) {
-		return acc
+// !unique: onstk: !i64-vec, -> !i64-vec
+func xaAirOsDaSccClrOnstk(u any, tstk any, onstk []int64) []int64 {
+	w := alHead(tstk)
+	var os1 []int64 = i64VecSet(onstk, w, 0) // !unique
+	if (w == u) {
+		return os1
 	} else {
-		body := xaAirOptLicmBodyWl(
-			alGet(hm, alHead(hdrs)),
-			alPut(map[any]any{}, alHead(hdrs), true),
-			predsM,
-			rn,
+		return xaAirOsDaSccClrOnstk(u, alTail(tstk), os1)
+	}
+}
+
+// Pop Tarjan stack `tstk` through `u`, returning `(cons rest-tstk cycle-members-or-nil)` (`sz >= 2`).
+// local
+func xaAirOsDaSccPop(u any, tstk any, comp any, sz any) any {
+	w := alHead(tstk)
+	ts1 := alTail(tstk)
+	c1 := alCons(w, comp)
+	s1 := alWrap((sz + 1))
+	if (w == u) {
+		return alCons(ts1, func() any { if (s1 >= 2) { return c1 }; return nil }())
+	} else {
+		return xaAirOsDaSccPop(u, ts1, c1, s1)
+	}
+}
+
+// Iterative Tarjan SCC DFS over `blocks[0..nb)` using complete `xa-air-opt-blk-succs-opt` edges (covering `switch`,
+// `h.case`, and `h.catch.enter`); marks every block on any cycle (SCC size >= 2 or self-loop) in `lset` in O(B+E).
+// local
+// !unique: disc: !i64-vec, low: !i64-vec, onstk: !i64-vec
+func xaAirOsDaSccDfs(blocks any, nb any, blkidx any, scanP any, dfs any, tstk any, disc []int64, low []int64, onstk []int64, timer any, lset any, nextR any) any {
+	if (dfs == nil) {
+		if (nextR >= nb) {
+			return lset
+		} else if (alVecRef(disc, nextR) >= 0) {
+			return xaAirOsDaSccDfs(
+				blocks,
+				nb,
+				blkidx,
+				scanP,
+				nil,
+				tstk,
+				disc,
+				low,
+				onstk,
+				timer,
+				lset,
+				alWrap((nextR + 1)),
+			)
+		} else {
+			var d1 []int64 = i64VecSet(disc, nextR, timer) // !unique
+			var l1 []int64 = i64VecSet(low, nextR, timer) // !unique
+			var o1 []int64 = i64VecSet(onstk, nextR, 1) // !unique
+			ss := xaAirOptBlkSuccsOpt(alVecRef(blocks, nextR), blkidx, scanP)
+			return xaAirOsDaSccDfs(
+				blocks,
+				nb,
+				blkidx,
+				scanP,
+				[]any{alCons(nextR, ss)},
+				alCons(nextR, tstk),
+				d1,
+				l1,
+				o1,
+				alWrap((timer + 1)),
+				lset,
+				alWrap((nextR + 1)),
+			)
+		}
+	} else {
+		fr := alHead(dfs)
+		u := alHead(fr)
+		ss := alTail(fr)
+		if (ss == nil) {
+			du := alVecRef(disc, u)
+			lu := alVecRef(low, u)
+			dfs1 := alTail(dfs)
+			var low1 []int64 = func() any {
+				if (dfs1 == nil) {
+					return low
+				} else {
+					p := alHead(alHead(dfs1))
+					lp := alVecRef(low, p)
+					if (lu < lp) {
+						return i64VecSet(low, p, lu)
+					} else {
+						return low
+					}
+				}
+			}() // !unique
+			if (lu == du) {
+				var o1 []int64 = xaAirOsDaSccClrOnstk(u, tstk, onstk) // !unique
+				pr := xaAirOsDaSccPop(u, tstk, nil, 0)
+				ls1 := func() any { if (alTail(pr) == nil) { return lset }; return xaBeX64OsDaUnion(alTail(pr), lset) }()
+				return xaAirOsDaSccDfs(blocks, nb, blkidx, scanP, dfs1, alHead(pr), disc, low1, o1, timer, ls1, nextR)
+			} else {
+				return xaAirOsDaSccDfs(blocks, nb, blkidx, scanP, dfs1, tstk, disc, low1, onstk, timer, lset, nextR)
+			}
+		} else {
+			v := alHead(ss)
+			ss1 := alTail(ss)
+			ls1 := func() any { if (v == u) { return alPut(lset, u, true) }; return lset }()
+			dv := alVecRef(disc, v)
+			if (dv < 0) {
+				var d1 []int64 = i64VecSet(disc, v, timer) // !unique
+				var l1 []int64 = i64VecSet(low, v, timer) // !unique
+				var o1 []int64 = i64VecSet(onstk, v, 1) // !unique
+				vss := xaAirOptBlkSuccsOpt(alVecRef(blocks, v), blkidx, scanP)
+				return xaAirOsDaSccDfs(
+					blocks,
+					nb,
+					blkidx,
+					scanP,
+					alCons(alCons(v, vss), alCons(alCons(u, ss1), alTail(dfs))),
+					alCons(v, tstk),
+					d1,
+					l1,
+					o1,
+					alWrap((timer + 1)),
+					ls1,
+					nextR,
+				)
+			} else if (alVecRef(onstk, v) == 1) {
+				lu := alVecRef(low, u)
+				var l1 []int64 = func() any { if (dv < lu) { return i64VecSet(low, u, dv) }; return low }() // !unique
+				return xaAirOsDaSccDfs(
+					blocks,
+					nb,
+					blkidx,
+					scanP,
+					alCons(alCons(u, ss1), alTail(dfs)),
+					tstk,
+					disc,
+					l1,
+					onstk,
+					timer,
+					ls1,
+					nextR,
+				)
+			} else {
+				return xaAirOsDaSccDfs(
+					blocks,
+					nb,
+					blkidx,
+					scanP,
+					alCons(alCons(u, ss1), alTail(dfs)),
+					tstk,
+					disc,
+					low,
+					onstk,
+					timer,
+					ls1,
+					nextR,
+				)
+			}
+		}
+	}
+}
+
+// Shared `-Os` loop-block set for `alloc-direct` (AArch64 and x86-64): walks `switch`, `h.case`, and `h.catch.enter`
+// edges via O(B+E) iterative Tarjan SCC so nested, `h.case`, and irreducible cycles are all classified accurately.
+func xaAirOsDaLoopSetEx(blocks any, nb any, blkidx any) any {
+	scanP := alOr(
+		xaAirOptHasHandlerP(blocks, 0, nb),
+		func() any {
+			return xaAirOptLIcHasHcaseP(blocks, 0, nb)
+		},
+	)
+	if (!(alTruthy(xaAirOsDaHasRetreatP(blocks, 0, nb, blkidx, scanP)))) {
+		return map[any]any{}
+	} else {
+		return xaAirOsDaSccDfs(
+			blocks,
+			nb,
+			blkidx,
+			scanP,
+			nil,
+			nil,
+			i64VecMake(nb, -1),
+			i64VecMake(nb, 0),
+			i64VecMake(nb, 0),
+			0,
+			map[any]any{},
+			0,
 		)
-		return xaBeX64OsDaLoopSet(alTail(hdrs), hm, predsM, rn, xaBeX64OsDaUnion(mapKeys(body), acc))
 	}
 }
 
@@ -968,7 +1120,7 @@ func xaBeX64OsDaRwBlks(blks any, i int64, nb int64, lset any, acc any, chg any) 
 }
 
 // Mark non-loop, non-batched constant `l.alloc` instructions with `"alloc-direct"` under x86-64 `-Os`
-// (bails on handlers, `h.case`, or irreducible cycles).
+// (walks `switch`, `h.case`, and `h.catch.enter` edges; bails only on irreducible cycles).
 func xaBeX64MarkOsDirectAllocs(fn any) any {
 	at := xaAirFnAttrs(fn)
 	blocks := xaAirFnBlocks(fn)
@@ -980,25 +1132,7 @@ func xaBeX64MarkOsDirectAllocs(fn any) any {
 		alTruthy(xaAirVHasAttrP(at, "isr"))) {
 		return fn
 	} else {
-		lset := func() any {
-			if (!(alTruthy(xaAirOptLicmHasRetreatP(blocks, 0, nb, blkidx)))) {
-				return map[any]any{}
-			} else if (alTruthy(xaAirOptHasHandlerP(blocks, 0, nb)) ||
-				alTruthy(xaAirOptRpoHasHcaseP(xaAirOptLicmIota(0, nb, nil), blocks))) {
-				return nil
-			} else {
-				pri := xaAirOptBlksPri(blocks, blkidx)
-				rpo := nth(1, pri)
-				idom := nth(2, pri)
-				rn := xaAirOptBuildRpoNum(rpo, 0, map[any]any{})
-				hm := xaAirOptLicmBackedges(rpo, blocks, blkidx, idom, map[any]any{})
-				if alTruthy(xaBeX64OsDaIrredP(rpo, blocks, blkidx, rn, idom)) {
-					return nil
-				} else {
-					return xaBeX64OsDaLoopSet(mapKeys(hm), hm, nth(0, pri), rn, map[any]any{})
-				}
-			}
-		}()
+		lset := xaAirOsDaLoopSetEx(blocks, nb, blkidx)
 		if (lset == nil) {
 			return fn
 		} else {

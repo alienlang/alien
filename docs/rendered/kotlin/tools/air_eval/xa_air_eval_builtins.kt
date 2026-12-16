@@ -4560,7 +4560,26 @@ private fun xaireExecTerm(term: XaaeAnyList, st: XaaeState): Any? {
                             Pair(null, rvals)
                         }
                         rvals == null -> {
-                            Pair(null, listOf("trap", kind, kind))
+                            Pair(null, listOf(
+                                "trap",
+                                kind,
+                                run {
+                                    when {
+                                        kind == "match_arity" -> {
+                                            "Match error: corrupted ADT arity"
+                                        }
+                                        kind == "match_fail" -> {
+                                            "Match failure"
+                                        }
+                                        kind == "type" -> {
+                                            "Runtime type error\n"
+                                        }
+                                        else -> {
+                                            kind
+                                        }
+                                    }
+                                }
+                            ))
                         }
                         else -> {
                             val (okf, parts) = xaireFmtTrapVals(rvals, dgen, mem, null)

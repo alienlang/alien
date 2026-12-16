@@ -4063,10 +4063,10 @@ private func xavA64GcBset(_ m: Int64, _ r: Int64, _ on: Bool) -> Int64 {
     }
 }
 
-/// True when 64-bit constant `v` is GC-safe (fixnum `(v & 7) == 0`, `t` 3, or `nil` 7).
+/// True when 64-bit constant `v` is GC-safe (fixnum `(v & 7) == 0` or `nil` 7; native `t` is loaded from `rt_val_t`).
 private func xavA64GcConstTagP(_ v: Int64) -> Bool {
     let tg = v & 7
-    return (tg == 0 || v == 3 || v == 7)
+    return (tg == 0 || v == 7)
 }
 
 /// True when `(and-bm rd rn immr imms)` clears low 3 bits (`1 <= immr <= 61` and `imms < immr`, e.g. `-8` = 61/60).
@@ -4445,7 +4445,9 @@ private func xavA64GcStepCall(_ ins: [Any], _ st: [Any], _ metaNgc: Int64, _ sn:
     let badRr = (isGc != nil ? xavA64GcBadRootreg(19, rr) : -1)
     let badCs = (isGc != nil ? xavA64GcBadCsroot(19, cd, csl, gcLo) : -1)
     let tname = (stringp(tgt) ? tgt : "<indirect>")
-    if (isGc != nil && needHdr != nil && (!(fr != nil) || hn < 0)) {
+    if (xavA64GcErrValBadP(tgt, st)) != nil {
+        return (nil, st, fnName + "@" + String(idx) + ": R1 violation: raw/forged value in x0 at call " + tname)
+    } else if (isGc != nil && needHdr != nil && (!(fr != nil) || hn < 0)) {
         return (nil, st, fnName + "@" + String(idx) + ": R4 violation: GC-capable call " + tname + " without counted frame header [x29-8]")
     } else if (isGc != nil && metaNgc > 0 && hn < metaNgc) {
         return (nil, st, fnName + "@" + String(idx) + ": R4 violation: GC frame header count N=" + String(hn) + " < required " + String(metaNgc))
@@ -5878,7 +5880,11 @@ private func xavA64GcStepBlk(_ imap: [Any], _ i: Int64, _ lim: Int64, _ st: [Any
         if op == "brk" {
             return (true, st, "", true)
         } else if (op == "bl" && stringp(xavI1(ins)) && xavA64TrapLblP(xavI1(ins)) != nil && nextBrk != nil) {
-            return (true, st, "", true)
+            if (xavA64GcErrValBadP(xavI1(ins), st)) != nil {
+                return (nil, st, fnName + "@" + String(i) + ": R1 violation: raw/forged value in x0 at call " + xavI1(ins), true)
+            } else {
+                return (true, st, "", true)
+            }
         } else {
             let (ok, nst, msg) = xavA64GcStepInst(ins, st, metaNgc, sn, ln, lf, fnName, i)
             if !(ok != nil) {
@@ -6107,10 +6113,13 @@ private func xavA64GcWl(_ wl: [Any], _ inM: [AnyHashable: Any], _ bmap: [Any], _
             let (w1, m1) = (pairp(tgts) ? xavA64GcPushLbls(tgts, st1, l2b, rest, inM) : xavA64GcPushJtbls(jtbls, st1, l2b, rest, inM))
             return xavA64GcWl(w1, m1, bmap, imap, l2b, jtbls, metaNgc, sn, ln, lf, fnName, steps + 1, lim)
         } else if top == "b" {
-            let ti = l2b[xavLblKey(xavI1(lastIns)), default: -1]
+            let btgt = xavI1(lastIns)
+            let ti = l2b[xavLblKey(btgt), default: -1]
             if ti >= 0 {
                 let (w1, m1) = xavA64GcPush(ti, st1, rest, inM)
                 return xavA64GcWl(w1, m1, bmap, imap, l2b, jtbls, metaNgc, sn, ln, lf, fnName, steps + 1, lim)
+            } else if (xavA64GcErrValBadP(btgt, st1)) != nil {
+                return (nil, fnName + "@" + String(lastI) + ": R1 violation: raw/forged value in x0 at tail call " + btgt)
             } else {
                 return xavA64GcWl(rest, inM, bmap, imap, l2b, jtbls, metaNgc, sn, ln, lf, fnName, steps + 1, lim)
             }
@@ -6177,9 +6186,13 @@ private func xavA64GcWl(_ wl: [Any], _ inM: [AnyHashable: Any], _ bmap: [Any], _
                 xavI1(lastIns),
                 nil
             )
-            let (w1, m1) = (ti >= 0 ? xavA64GcPush(ti, stT, rest, inM) : (rest, inM))
-            let (w2, m2) = ((bi + 1) < Int64(bmap.count) ? xavA64GcPush(bi + 1, stF, w1, m1) : (w1, m1))
-            return xavA64GcWl(w2, m2, bmap, imap, l2b, jtbls, metaNgc, sn, ln, lf, fnName, steps + 1, lim)
+            if (ti < 0 && (xavA64GcErrValBadP(tgt, stT)) != nil) {
+                return (nil, fnName + "@" + String(lastI) + ": R1 violation: raw/forged value in x0 at branch " + tgt)
+            } else {
+                let (w1, m1) = (ti >= 0 ? xavA64GcPush(ti, stT, rest, inM) : (rest, inM))
+                let (w2, m2) = ((bi + 1) < Int64(bmap.count) ? xavA64GcPush(bi + 1, stF, w1, m1) : (w1, m1))
+                return xavA64GcWl(w2, m2, bmap, imap, l2b, jtbls, metaNgc, sn, ln, lf, fnName, steps + 1, lim)
+            }
         }
     }
 }

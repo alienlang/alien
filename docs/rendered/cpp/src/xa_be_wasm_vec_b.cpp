@@ -2480,7 +2480,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Return `imm-data` label if `eb` is a 0-param non-handler block doing `h.const (imm-data K)` + `trap user_str`, else nil.
+/// Return `imm-data` label if `eb` is a 0-param non-handler block doing `h.const (imm-data K)` + `trap user_str`,
+/// or a 0-inst 0-arg `match_arity` / `match_fail` trap block, else nil (`type` keeps single-newline `rt_err_type`).
 [[nodiscard]] AlVal xa_be_wasm_gd_err_str(auto eb) {
   if (al_is_null(eb) ||
     al_is_pair(xa_air_blk_params(eb)) ||
@@ -2488,10 +2489,23 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     return nullptr;
   } else {
     const auto is = xa_air_blk_insts(eb);
+    const auto ni = xa_air_v_ninsts(is);
     const auto tm = xa_air_blk_term(eb);
-    if ((xa_air_v_ninsts(is) == int64_t{1}) &&
-      (!al_is_null(tm)) &&
-      al_equal(al_str(xa_air_term_op(tm)), "trap")) {
+    if ((ni == int64_t{0}) && (!al_is_null(tm)) && al_equal(al_str(xa_air_term_op(tm)), "trap")) {
+      const auto ta = xa_air_term_args(tm);
+      if (xa_list_len(ta) == int64_t{1}) {
+        const auto k = al_str(xa_air_v_op_arg1(al_head(ta)));
+        if (al_equal(k, "match_arity")) {
+          return "rt_d_msg_match_arity";
+        } else if (al_equal(k, "match_fail")) {
+          return "rt_d_msg_match_fail";
+        } else {
+          return nullptr;
+        }
+      } else {
+        return nullptr;
+      }
+    } else if ((ni == int64_t{1}) && (!al_is_null(tm)) && al_equal(al_str(xa_air_term_op(tm)), "trap")) {
       const auto i0 = xa_air_v_inst_at(is, int64_t{0});
       const auto dn = xa_air_sroa_dst1(i0);
       const auto a0 = xa_air_inst_args(i0);
@@ -3427,7 +3441,12 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       const auto rtype_p = al_and(
         (!al_is_null(estr)),
         [&]() -> AlVal {
-          return xa_be_wasm_gd_is_rtype_err_p(estr, dm);
+          return al_or(
+            al_equal(estr, "rt_d_msg_type"),
+            [&]() -> AlVal {
+              return xa_be_wasm_gd_is_rtype_err_p(estr, dm);
+            }
+          );
         }
       );
       const auto sub_len = al_if(((k == int64_t{5}) && al_truthy(rtype_p)), [&]() { return xa_be_wasm_gd_match_sub104(al_get(bmap, ok), v, err, bmap, uc); }, [&]() { return nullptr; });

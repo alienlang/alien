@@ -2518,15 +2518,18 @@
       (xa-be-wasm-clr-compose-lmap (cdr ks) cmap (if (null f) lmap (put lmap k f)) np))))
 
 ;; Finish one live function record through resolve, peepholes, stub-folding, `pp-body-rw`, coloring, and relocal.
-(def- xa-be-wasm-finish-one (r tidx amap thunks trap-fn stub-m)
+(def- xa-be-wasm-finish-one (r tidx amap thunks trap-fn stub-m promo-m compact-p)
   (let* ((np (xa-obj-wasm-len (nth 1 r)))
-         (res0 (xa-be-wasm-peep-opt (xa-be-wasm-resolve-body (nth 4 r) amap thunks nil) np))
          (fnm (nth 0 r))
+         (pm (if (or (null promo-m) (equal fnm "__wasm_rt_init") (equal fnm "xa_init_program")
+                     (equal fnm "rt_init_main_tc"))
+               nil promo-m))
+         (res0 (xa-be-wasm-peep-opt (xa-be-wasm-resolve-body-promo (nth 4 r) amap thunks pm nil) np))
          (res1 (if (and (stringp fnm) (string-eq-at fnm 0 "__wasm_")) res0
                  (xa-be-wasm-peep-stub-loads res0 stub-m (not (and (stringp fnm) (string-eq-at fnm 0 "rt_"))))))
          (rw (xa-obj-wasm-pp-body-rw res1 np (nth 3 r) (nth 2 r) trap-fn))
          (cp (xa-be-wasm-color-locals-map (car rw) np (nth 1 r) (nth 3 r)))
-         (crev (xa-be-wasm-pcp-ext (xa-be-wasm-post-color-peep (car cp)) np stub-m))
+         (crev (xa-be-wasm-pcp-ext (xa-be-wasm-post-color-peep (car cp)) np stub-m compact-p))
          (cmap (cdr cp))
          (lr (xa-be-wasm-relocal-freq crev np (nth 3 r)))
          (nspec (if (pairp (cdr (cdr (cdr (cdr (cdr r)))))) (nth 5 r) nil))
@@ -2548,17 +2551,17 @@
             (cons (cons w (list pos (car tr) r)) witems) (fx+ live-cnt 1) (cons (nth 0 r) names)))))))
 
 ;; Worker inner loop finishing one LPT bucket of `(pos tidx rec)` items.
-(def- xa-be-wasm-finish-loop (items amap thunks trap-fn stub-m acc)
+(def- xa-be-wasm-finish-loop (items amap thunks trap-fn stub-m promo-m compact-p acc)
   (if (null items)
     (reverse acc)
     (let ((it (car items)))
-      (xa-be-wasm-finish-loop (cdr items) amap thunks trap-fn stub-m
-        (cons (cons (nth 0 it) (xa-be-wasm-finish-one (nth 2 it) (nth 1 it) amap thunks trap-fn stub-m)) acc)))))
+      (xa-be-wasm-finish-loop (cdr items) amap thunks trap-fn stub-m promo-m compact-p
+        (cons (cons (nth 0 it) (xa-be-wasm-finish-one (nth 2 it) (nth 1 it) amap thunks trap-fn stub-m promo-m compact-p)) acc)))))
 
 ;; `pmap-vec` worker finishing one LPT chunk of live Wasm functions.
 (def xa-be-wasm-finish-chunk (task)
   (let ((sh (cdr task)))
-    (xa-be-wasm-finish-loop (car task) (nth 0 sh) (nth 1 sh) (nth 2 sh) (nth 3 sh) nil)))
+    (xa-be-wasm-finish-loop (car task) (nth 0 sh) (nth 1 sh) (nth 2 sh) (nth 3 sh) (nth 4 sh) (nth 5 sh) nil)))
 
 ;; Reassemble finished live records and empty stubs for dead records in exact `0..total-1` order.
 (def- xa-be-wasm-finish-assemble (pos total live-pairs acc)
@@ -2581,12 +2584,14 @@
          (total (nth 4 prep))
          (thunks (get mc2 "thunks"))
          (trap-fn (xa-be-wasm-fidx "rt_wasm_oob_trap" mc2))
+         (promo-m (get mc2 "promo-m"))
+         (compact-p (xa-be-wasm-o mc2 "compact"))
          (nw (xa-be-wasm-choose-workers live-cnt mc2))
          (live-pairs
            (if (or (fx< live-cnt 16) (fx<= nw 1))
-             (xa-be-wasm-finish-loop (xa-air-opt-par-strip-idx witems nil) amap thunks trap-fn stub-m nil)
+             (xa-be-wasm-finish-loop (xa-air-opt-par-strip-idx witems nil) amap thunks trap-fn stub-m promo-m compact-p nil)
              (let* ((buckets (xa-air-opt-par-lpt-buckets witems nw))
-                    (tasks (xa-air-opt-par-mk-tasks buckets (list amap thunks trap-fn stub-m) nil))
+                    (tasks (xa-air-opt-par-mk-tasks buckets (list amap thunks trap-fn stub-m promo-m compact-p) nil))
                     (res-vec (pmap-vec xa-be-wasm-finish-chunk tasks)))
                (xa-air-opt-par-merge-runs-idx (xa-be-wasm-par-collect-runs res-vec 0 (vec-len res-vec) nil))))))
     (list (xa-be-wasm-finish-assemble 0 total live-pairs nil) mc2 names)))

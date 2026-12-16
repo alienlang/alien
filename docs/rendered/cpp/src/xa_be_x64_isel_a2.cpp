@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 84 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 86 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -189,6 +189,30 @@ template <typename T> inline bool al_is_null(const T& x) {
   else { (void)x; return false; }
 }
 template <typename T> inline bool al_truthy(const T& x) { return !al_is_null(x); }
+template <typename R, typename T> inline R al_narrow(T&& x) {
+  using D = std::decay_t<T>;
+  if constexpr (std::is_same_v<D, R>) return static_cast<T&&>(x);
+  else if constexpr (std::is_same_v<D, std::nullptr_t>) { (void)x; return R{}; }
+  else if constexpr (requires { typename R::value_type; std::declval<const R&>().has_value(); *std::declval<const R&>(); }) {
+    if constexpr (requires { x.is_null(); }) return x.is_null() ? R{} : R(al_narrow<typename R::value_type>(static_cast<T&&>(x)));
+    else if constexpr (requires { x.has_value(); *x; }) return x.has_value() ? R(al_narrow<typename R::value_type>(*x)) : R{};
+    else return R(al_narrow<typename R::value_type>(static_cast<T&&>(x)));
+  } else if constexpr (requires { x.template try_as<R>(); }) {
+    if (const auto* p = x.template try_as<R>()) return *p;
+    if constexpr (requires { R(static_cast<T&&>(x)); }) return R(static_cast<T&&>(x));
+    else return R{};
+  } else if constexpr (requires { R(static_cast<T&&>(x)); }) return R(static_cast<T&&>(x));
+  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() ? al_narrow<R>(*x) : R{};
+  else if constexpr (!std::is_pointer_v<D> && requires { static_cast<bool>(x); *x; }) return static_cast<bool>(x) ? al_narrow<R>(*x) : R{};
+  else if constexpr (!std::is_same_v<R, std::string> && !std::is_same_v<D, std::string> &&
+                     requires { typename R::value_type; std::declval<R&>().push_back(std::declval<typename R::value_type>()); } &&
+                     requires { x.begin(); x.end(); x.size(); }) {
+    R out;
+    if constexpr (requires { out.reserve(x.size()); }) out.reserve(x.size());
+    for (const auto& e : x) out.push_back(al_narrow<typename R::value_type>(e));
+    return out;
+  } else { (void)x; return R{}; }
+}
 template <typename A, typename F> inline AlVal al_and(const A& a, F&& b) { return al_truthy(a) ? AlVal(b()) : AlVal(nullptr); }
 template <typename A, typename F> inline AlVal al_or(const A& a, F&& b) { return al_truthy(a) ? AlVal(a) : AlVal(b()); }
 template <typename F1, typename F2> inline auto al_if(bool c, F1&& a, F2&& b) {
@@ -332,6 +356,13 @@ template <typename T> inline int64_t al_int(const T& x) {
   else if constexpr (requires { x.has_value(); *x; }) return x.has_value() ? al_int(*x) : 0;
   else { (void)x; return 0; }
 }
+template <typename T> inline double al_f64(const T& x) {
+  using D = std::decay_t<T>;
+  if constexpr (std::is_arithmetic_v<D> && !std::is_same_v<D, bool>) return static_cast<double>(x);
+  else if constexpr (std::is_same_v<D, AlVal>) return static_cast<double>(x);
+  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() ? al_f64(*x) : 0.0;
+  else { (void)x; return 0.0; }
+}
 template <typename T> inline std::string al_str(const T& x) {
   using D = std::decay_t<T>;
   if constexpr (std::is_same_v<D, std::string>) return x;
@@ -370,6 +401,19 @@ template <std::size_t I, typename C> inline auto al_at_c(const C& c) {
 }
 template <typename C, typename I> inline auto al_nth(const C& c, const I& i) { return al_at(c, i); }
 template <typename C, typename I> inline auto al_vec_ref(const C& c, const I& i) { return al_at(c, i); }
+inline std::vector<int64_t> al_i64_vec_make(int64_t n, int64_t v) { return std::vector<int64_t>(static_cast<std::size_t>(n > 0 ? n : 0), v); }
+template <typename C, typename I, typename V> inline C al_vec_set(C c, const I& idx, const V& v) {
+  if constexpr (requires { c.size(); c[std::size_t{0}]; typename C::value_type; }) {
+    using E = typename C::value_type;
+    const int64_t k = al_int(idx);
+    if (k >= 0 && k < static_cast<int64_t>(c.size())) {
+      if constexpr (std::is_integral_v<E> && !std::is_same_v<E, bool>) c[static_cast<std::size_t>(k)] = static_cast<E>(al_int(v));
+      else if constexpr (std::is_floating_point_v<E>) c[static_cast<std::size_t>(k)] = static_cast<E>(al_f64(v));
+      else c[static_cast<std::size_t>(k)] = static_cast<E>(v);
+    }
+  } else { (void)idx; (void)v; }
+  return c;
+}
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
   if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());
@@ -421,14 +465,6 @@ template <typename M, typename K> inline bool al_has(const M& m, const K& k) {
     if (const auto* mp = m.template try_as<std::unordered_map<AlVal, AlVal>>()) return al_has(*mp, k);
     return false;
   } else { (void)m; (void)k; return false; }
-}
-template <typename M> inline auto al_map_keys(const M& m) {
-  using DM = std::decay_t<M>;
-  if constexpr (requires { typename DM::key_type; }) {
-    std::vector<typename DM::key_type> out; out.reserve(m.size());
-    for (const auto& kv : m) out.push_back(kv.first);
-    return out;
-  } else { (void)m; return std::vector<AlVal>{}; }
 }
 template <typename C> inline auto al_reverse(const C& xs) {
   using D = std::decay_t<C>;
@@ -1289,36 +1325,18 @@ template <typename C> inline auto al_reverse(const C& xs) {
   );
 }
 
-/// True when any successor in `ss` of block `b` (RPO number `rb`) forms an irreducible retreating edge.
+/// True when any block in `blocks[b..nb)` has a retreating CFG edge (scanning body `h.case`/`h.catch.enter` when `scan-p`).
 // local
-[[nodiscard]] AlVal xa_be_x64_os_da_irred_s(auto ss, auto b, auto rb, auto rn, auto idom) {
-  if (al_is_null(ss)) {
+[[nodiscard]] AlVal xa_air_os_da_has_retreat_p(auto blocks, int64_t b, int64_t nb, auto blkidx, auto scan_p) {
+  if (b >= nb) {
     return nullptr;
-  } else if (al_truthy([&]() -> AlVal {
-    const auto rs = al_get(rn, al_head(ss));
-    return ((!al_is_null(rs)) && (rs <= rb) && (!(al_truthy(xa_air_v_dom_p(al_head(ss), b, idom)))));
-  }())) {
-    return true;
-  } else {
-    return xa_be_x64_os_da_irred_s(al_tail(ss), b, rb, rn, idom);
-  }
-}
-
-/// True when any reachable block in `rpo` has a non-dominating retreating edge (irreducible cycle).
-// local
-[[nodiscard]] AlVal xa_be_x64_os_da_irred_p(auto rpo, auto blks, auto blkidx, auto rn, auto idom) {
-  if (al_is_null(rpo)) {
-    return nullptr;
-  } else if (al_truthy(xa_be_x64_os_da_irred_s(
-    xa_air_opt_blk_succs_opt(al_vec_ref(blks, al_head(rpo)), blkidx, nullptr),
-    al_head(rpo),
-    al_get(rn, al_head(rpo)),
-    rn,
-    idom
+  } else if (al_truthy(xa_air_opt_licm_any_le_p(
+    xa_air_opt_blk_succs_opt(al_vec_ref(blocks, b), blkidx, scan_p),
+    b
   ))) {
     return true;
   } else {
-    return xa_be_x64_os_da_irred_p(al_tail(rpo), blks, blkidx, rn, idom);
+    return xa_air_os_da_has_retreat_p(blocks, al_fx_add(b, int64_t{1}), nb, blkidx, scan_p);
   }
 }
 
@@ -1332,24 +1350,217 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
-/// Compute the union of all natural loop bodies using a fresh visited map per header.
+/// Clear `onstk[w] = 0` for all nodes `w` on Tarjan stack `tstk` down through `u`, returning updated `!i64-vec`.
 // local
-[[nodiscard]] AlVal xa_be_x64_os_da_loop_set(auto hdrs, auto hm, auto preds_m, auto rn, auto acc) {
-  if (al_is_null(hdrs)) {
-    return acc;
+// !unique: onstk: !i64-vec, -> !i64-vec
+[[nodiscard]] std::vector<int64_t> xa_air_os_da_scc_clr_onstk(auto u, auto tstk, std::vector<int64_t> onstk) {
+  const auto w = al_head(tstk);
+  const std::vector<int64_t> os1 = al_vec_set(onstk, w, int64_t{0}); // !unique
+  if (w == u) {
+    return os1;
   } else {
-    const auto body = xa_air_opt_licm_body_wl(
-      al_get(hm, al_head(hdrs)),
-      al_put(AlMap{}, al_head(hdrs), true),
-      preds_m,
-      rn
-    );
-    return xa_be_x64_os_da_loop_set(
-      al_tail(hdrs),
-      hm,
-      preds_m,
-      rn,
-      xa_be_x64_os_da_union(al_map_keys(body), acc)
+    return xa_air_os_da_scc_clr_onstk(u, al_tail(tstk), os1);
+  }
+}
+
+/// Pop Tarjan stack `tstk` through `u`, returning `(cons rest-tstk cycle-members-or-nil)` (`sz >= 2`).
+// local
+[[nodiscard]] AlVal xa_air_os_da_scc_pop(auto u, auto tstk, auto comp, auto sz) {
+  const auto w = al_head(tstk);
+  const auto ts1 = al_tail(tstk);
+  const auto c1 = al_cons(w, comp);
+  const auto s1 = al_fx_add(sz, int64_t{1});
+  if (w == u) {
+    return al_cons(ts1, al_if((s1 >= int64_t{2}), [&]() { return c1; }, [&]() { return nullptr; }));
+  } else {
+    return xa_air_os_da_scc_pop(u, ts1, c1, s1);
+  }
+}
+
+/// Iterative Tarjan SCC DFS over `blocks[0..nb)` using complete `xa-air-opt-blk-succs-opt` edges (covering `switch`,
+/// `h.case`, and `h.catch.enter`); marks every block on any cycle (SCC size >= 2 or self-loop) in `lset` in O(B+E).
+// local
+// !unique: disc: !i64-vec, low: !i64-vec, onstk: !i64-vec
+[[nodiscard]] AlVal xa_air_os_da_scc_dfs(auto blocks, auto nb, auto blkidx, auto scan_p, auto dfs, auto tstk, std::vector<int64_t> disc, std::vector<int64_t> low, std::vector<int64_t> onstk, auto timer, auto lset, auto next_r) {
+  if (al_is_null(dfs)) {
+    if (next_r >= nb) {
+      return lset;
+    } else if (al_vec_ref(disc, next_r) >= int64_t{0}) {
+      return xa_air_os_da_scc_dfs(
+        blocks,
+        nb,
+        blkidx,
+        scan_p,
+        nullptr,
+        tstk,
+        disc,
+        low,
+        onstk,
+        timer,
+        lset,
+        al_fx_add(next_r, int64_t{1})
+      );
+    } else {
+      const std::vector<int64_t> d1 = al_vec_set(disc, next_r, timer); // !unique
+      const std::vector<int64_t> l1 = al_vec_set(low, next_r, timer); // !unique
+      const std::vector<int64_t> o1 = al_vec_set(onstk, next_r, int64_t{1}); // !unique
+      const auto ss = xa_air_opt_blk_succs_opt(al_vec_ref(blocks, next_r), blkidx, scan_p);
+      return xa_air_os_da_scc_dfs(
+        blocks,
+        nb,
+        blkidx,
+        scan_p,
+        al_list(al_cons(next_r, ss)),
+        al_cons(next_r, tstk),
+        d1,
+        l1,
+        o1,
+        al_fx_add(timer, int64_t{1}),
+        lset,
+        al_fx_add(next_r, int64_t{1})
+      );
+    }
+  } else {
+    const auto fr = al_head(dfs);
+    const auto u = al_head(fr);
+    const auto ss = al_tail(fr);
+    if (al_is_null(ss)) {
+      const auto du = al_vec_ref(disc, u);
+      const auto lu = al_vec_ref(low, u);
+      const auto dfs1 = al_tail(dfs);
+      const std::vector<int64_t> low1 = [&]() -> AlVal {
+        if (al_is_null(dfs1)) {
+          return low;
+        } else {
+          const auto p = al_head(al_head(dfs1));
+          const auto lp = al_vec_ref(low, p);
+          if (lu < lp) {
+            return al_vec_set(low, p, lu);
+          } else {
+            return low;
+          }
+        }
+      }(); // !unique
+      if (lu == du) {
+        const std::vector<int64_t> o1 = xa_air_os_da_scc_clr_onstk(u, tstk, onstk); // !unique
+        const auto pr = xa_air_os_da_scc_pop(u, tstk, nullptr, int64_t{0});
+        const auto ls1 = al_if(al_is_null(al_tail(pr)), [&]() { return lset; }, [&]() { return xa_be_x64_os_da_union(al_tail(pr), lset); });
+        return xa_air_os_da_scc_dfs(
+          blocks,
+          nb,
+          blkidx,
+          scan_p,
+          dfs1,
+          al_head(pr),
+          disc,
+          low1,
+          o1,
+          timer,
+          ls1,
+          next_r
+        );
+      } else {
+        return xa_air_os_da_scc_dfs(
+          blocks,
+          nb,
+          blkidx,
+          scan_p,
+          dfs1,
+          tstk,
+          disc,
+          low1,
+          onstk,
+          timer,
+          lset,
+          next_r
+        );
+      }
+    } else {
+      const auto v = al_head(ss);
+      const auto ss1 = al_tail(ss);
+      const auto ls1 = al_if((v == u), [&]() { return al_put(lset, u, true); }, [&]() { return lset; });
+      const auto dv = al_vec_ref(disc, v);
+      if (dv < int64_t{0}) {
+        const std::vector<int64_t> d1 = al_vec_set(disc, v, timer); // !unique
+        const std::vector<int64_t> l1 = al_vec_set(low, v, timer); // !unique
+        const std::vector<int64_t> o1 = al_vec_set(onstk, v, int64_t{1}); // !unique
+        const auto vss = xa_air_opt_blk_succs_opt(al_vec_ref(blocks, v), blkidx, scan_p);
+        return xa_air_os_da_scc_dfs(
+          blocks,
+          nb,
+          blkidx,
+          scan_p,
+          al_cons(al_cons(v, vss), al_cons(al_cons(u, ss1), al_tail(dfs))),
+          al_cons(v, tstk),
+          d1,
+          l1,
+          o1,
+          al_fx_add(timer, int64_t{1}),
+          ls1,
+          next_r
+        );
+      } else if (al_vec_ref(onstk, v) == int64_t{1}) {
+        const auto lu = al_vec_ref(low, u);
+        const std::vector<int64_t> l1 = al_if((dv < lu), [&]() { return al_vec_set(low, u, dv); }, [&]() { return low; }); // !unique
+        return xa_air_os_da_scc_dfs(
+          blocks,
+          nb,
+          blkidx,
+          scan_p,
+          al_cons(al_cons(u, ss1), al_tail(dfs)),
+          tstk,
+          disc,
+          l1,
+          onstk,
+          timer,
+          ls1,
+          next_r
+        );
+      } else {
+        return xa_air_os_da_scc_dfs(
+          blocks,
+          nb,
+          blkidx,
+          scan_p,
+          al_cons(al_cons(u, ss1), al_tail(dfs)),
+          tstk,
+          disc,
+          low,
+          onstk,
+          timer,
+          ls1,
+          next_r
+        );
+      }
+    }
+  }
+}
+
+/// Shared `-Os` loop-block set for `alloc-direct` (AArch64 and x86-64): walks `switch`, `h.case`, and `h.catch.enter`
+/// edges via O(B+E) iterative Tarjan SCC so nested, `h.case`, and irreducible cycles are all classified accurately.
+[[nodiscard]] AlVal xa_air_os_da_loop_set_ex(auto blocks, auto nb, auto blkidx) {
+  const auto scan_p = al_or(
+    xa_air_opt_has_handler_p(blocks, int64_t{0}, nb),
+    [&]() -> AlVal {
+      return xa_air_opt_l_ic_has_hcase_p(blocks, int64_t{0}, nb);
+    }
+  );
+  if (!(al_truthy(xa_air_os_da_has_retreat_p(blocks, int64_t{0}, al_narrow<int64_t>(nb), blkidx, scan_p)))) {
+    return AlMap{};
+  } else {
+    return xa_air_os_da_scc_dfs(
+      blocks,
+      nb,
+      blkidx,
+      scan_p,
+      nullptr,
+      nullptr,
+      al_i64_vec_make(nb, int64_t{-1}),
+      al_i64_vec_make(nb, int64_t{0}),
+      al_i64_vec_make(nb, int64_t{0}),
+      int64_t{0},
+      AlMap{},
+      int64_t{0}
     );
   }
 }
@@ -1420,7 +1631,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Mark non-loop, non-batched constant `l.alloc` instructions with `"alloc-direct"` under x86-64 `-Os`
-/// (bails on handlers, `h.case`, or irreducible cycles).
+/// (walks `switch`, `h.case`, and `h.catch.enter` edges; bails only on irreducible cycles).
 [[nodiscard]] AlVal xa_be_x64_mark_os_direct_allocs(auto fn) {
   const auto at = xa_air_fn_attrs(fn);
   const auto blocks = xa_air_fn_blocks(fn);
@@ -1432,25 +1643,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
     al_truthy(xa_air_v_has_attr_p(at, "isr"))) {
     return fn;
   } else {
-    const auto lset = [&]() -> AlVal {
-      if (!(al_truthy(xa_air_opt_licm_has_retreat_p(blocks, int64_t{0}, nb, blkidx)))) {
-        return AlMap{};
-      } else if (al_truthy(xa_air_opt_has_handler_p(blocks, int64_t{0}, nb)) ||
-        al_truthy(xa_air_opt_rpo_has_hcase_p(xa_air_opt_licm_iota(int64_t{0}, nb, nullptr), blocks))) {
-        return nullptr;
-      } else {
-        const auto pri = xa_air_opt_blks_pri(blocks, blkidx);
-        const auto rpo = al_nth(int64_t{1}, pri);
-        const auto idom = al_nth(int64_t{2}, pri);
-        const auto rn = xa_air_opt_build_rpo_num(rpo, int64_t{0}, AlMap{});
-        const auto hm = xa_air_opt_licm_backedges(rpo, blocks, blkidx, idom, AlMap{});
-        if (al_truthy(xa_be_x64_os_da_irred_p(rpo, blocks, blkidx, rn, idom))) {
-          return nullptr;
-        } else {
-          return xa_be_x64_os_da_loop_set(al_map_keys(hm), hm, al_nth(int64_t{0}, pri), rn, AlMap{});
-        }
-      }
-    }();
+    const auto lset = xa_air_os_da_loop_set_ex(blocks, nb, blkidx);
     if (al_is_null(lset)) {
       return fn;
     } else {

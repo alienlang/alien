@@ -2923,13 +2923,14 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   const auto ipr = xa_be_a64_init_program_ir_as("xa_init_program", nullptr, cmod0c, top_fn, fn_lbl_map);
   const auto modf = al_head(ipr);
   const auto init_ir = al_tail(ipr);
-  const auto code_forms = al_reverse(xa_air_rt_pal_concat_rev(
+  const auto code_forms0 = al_reverse(xa_air_rt_pal_concat_rev(
     top_irs,
     xa_rev_prepend(init_ir, xa_air_rt_pal_concat_rev(u_irs, nullptr))
   ));
-  const auto udata = xa_be_a64_x86data_to_a64_loop(xa_build_user_data(modf), nullptr);
+  const auto udata0 = xa_be_a64_x86data_to_a64_loop(xa_build_user_data(modf), nullptr);
   const auto ext_tbl = xa_o2_fwd_alist_to_map(symalist, AlMap{});
-  return xa_be_a64_emit_jit(code_forms, udata, ext_tbl, jitvbase);
+  const auto bp = xa_be_a64_jit_boot_trap_patch(code_forms0, udata0, ext_tbl);
+  return xa_be_a64_emit_jit(al_head(bp), al_tail(bp), ext_tbl, jitvbase);
 }
 
 /// Compile raw Alien AST forms (with macro/std expansion and type inference) into an in-process AArch64 JIT image.

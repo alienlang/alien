@@ -31,6 +31,8 @@ private func xavAmirRtUseMask(_ tgt: String) -> Int64 {
         return 192
     } else if tgt == "rt_unwind_return" {
         return 128
+    } else if (tgt == "rt_err_i64_val" || tgt == "rt_err_val") {
+        return 128
     } else if xavTrapLabelP(tgt) != nil {
         return 0
     } else if tgt == "rt_tail_guard" {

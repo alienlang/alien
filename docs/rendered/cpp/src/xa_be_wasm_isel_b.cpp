@@ -576,6 +576,8 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
   return (al_equal(nm, "rt_err_i64_val") ||
     al_equal(nm, "rt_err_not_num") ||
     al_equal(nm, "rt_err_type") ||
+    al_equal(nm, "rt_err_match_arity") ||
+    al_equal(nm, "rt_err_match_fail") ||
     al_equal(nm, "rt_err_pair") ||
     al_equal(nm, "rt_wasm_error_str") ||
     al_equal(nm, "rt_b_error_str"));
@@ -1631,18 +1633,28 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
     const auto kind = al_str(xa_air_v_op_arg1(al_head(args)));
     if (al_equal(kind, "user")) {
       const auto targs = al_tail(args);
-      const auto r = xa_be_wasm_stage(targs, int64_t{0}, fx, mc, acc);
-      return al_cons([&]() -> AlVal {
-        [[maybe_unused]] const auto _x_th_1 = al_head(r);
-        [[maybe_unused]] const auto _x_th_2 = xa_obj_wasm_i64_const(xa_list_len(targs), _x_th_1);
-        [[maybe_unused]] const auto _x_th_3 = xa_be_wasm_argv32(fx, _x_th_2);
-        [[maybe_unused]] const auto _x_th_4 = xa_obj_wasm_op(int64_t{173}, _x_th_3);
-        [[maybe_unused]] const auto _x_th_5 = xa_obj_wasm_call(
-          al_nth(int64_t{0}, xa_be_wasm_fn_info("rt_b_error", al_tail(r))),
-          _x_th_4
-        );
-        return xa_obj_wasm_unreachable(_x_th_5);
-      }(), al_tail(r));
+      if (xa_list_len(targs) == int64_t{1}) {
+        const auto r = xa_be_wasm_ops(targs, sexp(int64_t{126}), fx, mc, acc);
+        return al_cons(xa_obj_wasm_unreachable(
+          xa_obj_wasm_call(
+            al_nth(int64_t{0}, xa_be_wasm_fn_info("rt_err_val", al_tail(r))),
+            al_head(r)
+          )
+        ), al_tail(r));
+      } else {
+        const auto r = xa_be_wasm_stage(targs, int64_t{0}, fx, mc, acc);
+        return al_cons([&]() -> AlVal {
+          [[maybe_unused]] const auto _x_th_1 = al_head(r);
+          [[maybe_unused]] const auto _x_th_2 = xa_obj_wasm_i64_const(xa_list_len(targs), _x_th_1);
+          [[maybe_unused]] const auto _x_th_3 = xa_be_wasm_argv32(fx, _x_th_2);
+          [[maybe_unused]] const auto _x_th_4 = xa_obj_wasm_op(int64_t{173}, _x_th_3);
+          [[maybe_unused]] const auto _x_th_5 = xa_obj_wasm_call(
+            al_nth(int64_t{0}, xa_be_wasm_fn_info("rt_b_error", al_tail(r))),
+            _x_th_4
+          );
+          return xa_obj_wasm_unreachable(_x_th_5);
+        }(), al_tail(r));
+      }
     } else {
       const auto fnm = xa_be_wasm_trap_fn(kind);
       const auto info = xa_be_wasm_fn_info(fnm, mc);
@@ -2153,7 +2165,12 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
         return int64_t{0};
       }
     } else if (al_equal(op, "trap") && al_equal(al_str(xa_air_v_op_arg1(al_head(args))), "user")) {
-      return al_fx_sub(xa_list_len(args), int64_t{1});
+      const auto na = al_fx_sub(xa_list_len(args), int64_t{1});
+      if (na == int64_t{1}) {
+        return int64_t{0};
+      } else {
+        return na;
+      }
     } else {
       return int64_t{0};
     }

@@ -1127,7 +1127,8 @@
 
 ;; Audited cold-block noreturn error routines eligible for B3 box-at-sink (never store or return their argument).
 (def xa-air-dual-b3-sinks ()
-  (list "rt_err_expects" "rt_err_len_type" "rt_err_i64_val" "rt_err_type" "rt_err_not_num" "rt_err_not_str"
+  (list "rt_err_expects" "rt_err_len_type" "rt_err_i64_val" "rt_err_type" "rt_err_match_arity" "rt_err_match_fail"
+        "rt_err_val" "rt_err_not_num" "rt_err_not_str"
         "rt_err_not_vec" "rt_err_pair" "rt_err_arity" "rt_err_notfn" "rt_err_i64raw_ovf"))
 
 ;; True when `name` is in the audited B3 cold-sink table.

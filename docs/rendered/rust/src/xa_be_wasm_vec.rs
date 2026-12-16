@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 191 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 202 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -318,8 +318,22 @@ pub fn xa_be_wasm_mem_plan(image_pages: Val, wasi: Val, imports: Val, mc: Val) -
     }
 }
 
-/// Whole 64 KiB pages the runtime maps above the static image while it starts (rt_init_main_tc): the --gc-size
-/// nursery (when uses-heap) plus the symbol table (4 KiB under --wasm-embedded, 135168 B otherwise, when uses-syms).
+/// Sum exact startup perm-slab bytes needed by `rt_init_syms_wasm` across `xsyms` (`32 + ((len + 24) & -8)` per symbol).
+// local
+fn xa_be_wasm_init_sym_slab_bytes(xsyms: Val, acc: Val) -> Val {
+    if xsyms.is_none() {
+        acc
+    } else {
+        let e = head(xsyms);
+        let nm = (if pairp(e) { tail(e) } else { "" });
+        let n = (if stringp(nm) { nm.len() } else { 0 });
+        xa_be_wasm_init_sym_slab_bytes(tail(xsyms), al_wrap((acc + al_wrap((32 + (al_wrap((n + 24)) & -8))))))
+    }
+}
+
+/// Whole 64 KiB pages the runtime maps above the static image while it starts (rt_init_main_tc + rt_init_syms_wasm):
+/// the --gc-size nursery (when uses-heap), the symbol table (4 KiB under --wasm-embedded, 135168 B otherwise, when
+/// uses-syms), and the page-rounded startup permanent symbol slab.
 pub fn xa_be_wasm_init_heap_pages(mc: Val) -> Val {
     let caps = mc.get("caps");
     let use_h = (caps.is_none() || (!caps.get("uses-heap").is_none()));
@@ -331,12 +345,21 @@ pub fn xa_be_wasm_init_heap_pages(mc: Val) -> Val {
     } else {
         0
     };
-    let tot = al_wrap((h_b + s_b));
-    if (tot <= 0) {
-        0
+    let cm = mc.get("cmod");
+    let syms = if (!al_truthy(&(use_s))) {
+        None
     } else {
-        al_div(al_wrap((tot + 65535)), 65536)
-    }
+        if mc.contains_key("live-syms") {
+            mc.get("live-syms")
+        } else {
+            (if cm.is_none() { None } else { xa_cmod_xcmsymord(cm) })
+        }
+    };
+    let slab_b = (if al_truthy(&(use_s)) { xa_be_wasm_init_sym_slab_bytes(syms, 0) } else { 0 });
+    let nur_p = (if (h_b <= 0) { 0 } else { al_div(al_wrap((h_b + 65535)), 65536) });
+    let sym_p = (if (s_b <= 0) { 0 } else { al_div(al_wrap((s_b + 65535)), 65536) });
+    let slab_p = (if (slab_b <= 0) { 0 } else { al_div(al_wrap((slab_b + 65535)), 65536) });
+    al_wrap((nur_p + al_wrap((sym_p + slab_p))))
 }
 
 /// True when an import entry of `imps` (`(module field ...)`) is `env.<field>`.
@@ -1641,6 +1664,187 @@ fn xa_be_wasm_quotes_refs(quos: Val, mod_: Val, ref_: Val) -> Val {
 
 /// Generate compact `xa_init_program`: loops over packed symbol/BigInt blobs and initializes only live quotes/tops.
 /// Records `(live-syms live-bigs live-quos has-init)` in `mc3`; returns `(cons record mc3)`.
+/// Count `(0 3 41 (a32 lbl 0))` loads of `"rt_val_t"`, `"rt_val_empty_str"`, and `"xsym_*"` inside reversed body `rev`.
+// local
+fn xa_be_wasm_promo_scan_body(rev: Val, m: Val) -> Val {
+    if (rev.is_none() ||
+        tail(rev).is_none() ||
+        tail(tail(rev)).is_none() ||
+        tail(tail(tail(rev))).is_none()) {
+        m
+    } else {
+        let b0 = head(rev);
+        let b1 = head(tail(rev));
+        let b2 = nth(2, rev);
+        let a3 = nth(3, rev);
+        if ((b0 == 0) &&
+            (b1 == 3) &&
+            (b2 == 41) &&
+            pairp(a3) &&
+            al_eq(head(a3), sym("a32")) &&
+            (nth(2, a3) == 0) &&
+            al_truthy(&({
+                let lbl = nth(1, a3);
+                if stringp(lbl) {
+                    if (lbl == "rt_val_t") {
+                        true
+                    } else {
+                        (if (lbl == "rt_val_empty_str") { true } else { string_eq_at(lbl, 0, "xsym_") })
+                    }
+                } else {
+                    None
+                }
+            }))) {
+            let lbl = nth(1, a3);
+            let c0 = m.get(lbl);
+            xa_be_wasm_promo_scan_body(tail(tail(tail(tail(rev)))), map_put(m, lbl, (if c0.is_none() { 1 } else { al_wrap((c0 + 1)) })))
+        } else {
+            xa_be_wasm_promo_scan_body(tail(rev), m)
+        }
+    }
+}
+
+/// Scan a list of compiled Wasm function records `recs` counting promotable cell loads.
+// local
+fn xa_be_wasm_promo_scan_recs(recs: Val, m: Val) -> Val {
+    if recs.is_none() {
+        m
+    } else {
+        let r = head(recs);
+        let nm = nth(0, r);
+        if ((nm == "__wasm_rt_init") || (nm == "xa_init_program") || (nm == "rt_init_main_tc")) {
+            xa_be_wasm_promo_scan_recs(tail(recs), m)
+        } else {
+            xa_be_wasm_promo_scan_recs(tail(recs), xa_be_wasm_promo_scan_body(nth(4, r), m))
+        }
+    }
+}
+
+/// Collect `((-cnt . lbl) . lbl)` entries for `xsym_*` labels occurring `>= 3` times.
+// local
+fn xa_be_wasm_promo_sym_ents(ks: Val, cnt_m: Val, acc: Val) -> Val {
+    if ks.is_none() {
+        acc
+    } else {
+        let k = head(ks);
+        let c = cnt_m.get(k);
+        xa_be_wasm_promo_sym_ents(tail(ks), cnt_m, if (al_truthy(&(string_eq_at(k, 0, "xsym_"))) && (!c.is_none()) && (c >= 3)) {
+            cons(cons(cons(al_wrap((0 - c)), k), k), acc)
+        } else {
+            acc
+        })
+    }
+}
+
+/// Deterministic comparator on `((-cnt . lbl) . lbl)`: highest frequency first, then label name ascending.
+// local
+fn xa_be_wasm_promo_lt(a: Val, b: Val) -> Val {
+    let ka = head(a);
+    let kb = head(b);
+    if (head(ka) < head(kb)) {
+        true
+    } else {
+        if (head(ka) == head(kb)) {
+            xa_be_wasm_str_lt(tail(ka), tail(kb), 0, tail(ka).len(), tail(kb).len())
+        } else {
+            None
+        }
+    }
+}
+
+/// Insert `e` into a descending-priority list `top` capped at `lim` elements (strictly O(lim) = O(1) for lim=30).
+// local
+fn xa_be_wasm_promo_ins_k(e: Val, top: Val, lim: Val, acc: Val) -> Val {
+    if (lim <= 0) {
+        reverse(acc)
+    } else if top.is_none() {
+        reverse(cons(e, acc))
+    } else if al_truthy(&(xa_be_wasm_promo_lt(e, head(top)))) {
+        xa_be_wasm_promo_take_k(top, al_wrap((lim - 1)), cons(e, acc))
+    } else {
+        xa_be_wasm_promo_ins_k(e, tail(top), al_wrap((lim - 1)), cons(head(top), acc))
+    }
+}
+
+/// Append at most `lim` elements from `xs` onto reversed accumulator `acc` and reverse.
+// local
+fn xa_be_wasm_promo_take_k(xs: Val, lim: Val, acc: Val) -> Val {
+    if ((lim <= 0) || xs.is_none()) {
+        reverse(acc)
+    } else {
+        xa_be_wasm_promo_take_k(tail(xs), al_wrap((lim - 1)), cons(head(xs), acc))
+    }
+}
+
+/// Select the top `lim` (30) symbol candidates in one O(S * lim) = O(S) pass without sorting all S symbols.
+// local
+fn xa_be_wasm_promo_top_k(es: Val, lim: Val, top: Val) -> Val {
+    if es.is_none() {
+        top
+    } else {
+        xa_be_wasm_promo_top_k(tail(es), lim, xa_be_wasm_promo_ins_k(head(es), top, lim, None))
+    }
+}
+
+/// Assign consecutive Wasm global indices `gidx..` to at most `rem` sorted `xsym_*` entries.
+// local
+fn xa_be_wasm_promo_assign_syms(es: Val, rem: Val, gidx: Val, pm: Val, ps_rev: Val) -> Val {
+    if (es.is_none() || (rem <= 0)) {
+        vec![gidx, pm, reverse(ps_rev)]
+    } else {
+        let lbl = tail(head(es));
+        xa_be_wasm_promo_assign_syms(tail(es), al_wrap((rem - 1)), al_wrap((gidx + 1)), map_put(pm, lbl, gidx), cons(cons(lbl, gidx), ps_rev))
+    }
+}
+
+/// Build `--wasm-compact` global promotion plan for `rt_val_t`, `rt_val_empty_str`, and top-30 frozen `xsym_*` slots;
+/// stores `"promo-m"`, `"promo-rt"`, `"promo-syms"`, and `"promo-n"` on `mc`.
+pub fn xa_be_wasm_build_promo_plan(recs: Val, mc: Val) -> Val {
+    if (!(al_truthy(&(xa_be_wasm_o(mc, "compact"))))) {
+        mc
+    } else {
+        let cnt_m = xa_be_wasm_promo_scan_recs(recs, HashMap::new());
+        let gbase = al_wrap(((if al_truthy(&(xa_be_wasm_has_tg_p(mc))) { 30 } else { 28 }) + (if al_truthy(&(xa_be_wasm_has_imp_p(mc))) { 6 } else { 0 })));
+        let has_t = {
+            let c = cnt_m.get("rt_val_t");
+            ((!c.is_none()) && (c >= 2))
+        };
+        let has_e = {
+            let c = cnt_m.get("rt_val_empty_str");
+            ((!c.is_none()) && (c >= 2))
+        };
+        let g1 = (if al_truthy(&(has_t)) { al_wrap((gbase + 1)) } else { gbase });
+        let pm1 = (if al_truthy(&(has_t)) { map_put(HashMap::new(), "rt_val_t", gbase) } else { HashMap::new() });
+        let pr1 = (if al_truthy(&(has_t)) { vec![cons("rt_val_t", gbase)] } else { None });
+        let g2 = (if al_truthy(&(has_e)) { al_wrap((g1 + 1)) } else { g1 });
+        let pm2 = (if al_truthy(&(has_e)) { map_put(pm1, "rt_val_empty_str", g1) } else { pm1 });
+        let pr2 = (if al_truthy(&(has_e)) { cons(cons("rt_val_empty_str", g1), pr1) } else { pr1 });
+        let syme = xa_be_wasm_promo_sym_ents(map_keys(cnt_m), cnt_m, None);
+        let syms_s = (if syme.is_none() { None } else { xa_be_wasm_promo_top_k(syme, 30, None) });
+        let sr = xa_be_wasm_promo_assign_syms(syms_s, 30, g2, pm2, None);
+        let tot = al_wrap((nth(0, sr) - gbase));
+        if (tot == 0) {
+            mc
+        } else {
+            let __th_1 = mc;
+            let __th_2 = xa_be_wasm_mput("promo-m", nth(1, sr), __th_1);
+            let __th_3 = xa_be_wasm_mput("promo-rt", reverse(pr2), __th_2);
+            let __th_4 = xa_be_wasm_mput("promo-syms", nth(2, sr), __th_3);
+            xa_be_wasm_mput("promo-n", tot, __th_4)
+        }
+    }
+}
+
+/// Emit `global.set G (i64.load (addr32 lbl))` initialization sequence for each `(lbl . gidx)` pair in `ps`.
+pub fn xa_be_wasm_emit_promo_inits(ps: Val, acc: Val) -> Val {
+    if ps.is_none() {
+        acc
+    } else {
+        let p = head(ps);
+        xa_be_wasm_emit_promo_inits(tail(ps), xa_obj_wasm_global_set(tail(p), xa_obj_wasm_mem(41, 3, 0, xa_be_wasm_addr32(head(p), 0, acc))))
+    }
+}
+
 pub fn xa_be_wasm_gen_init_program_diet(top_fn: Val, recs: Val, mc0: Val) -> Val {
     let ref0 = xa_be_wasm_recs_data_lbls(recs, HashMap::new());
     let cm0 = mc0.get("cmod");
@@ -1686,7 +1890,8 @@ pub fn xa_be_wasm_gen_init_program_diet(top_fn: Val, recs: Val, mc0: Val) -> Val
                 let __th_2 = xa_be_wasm_addr64("xa_wasm_sym_slots_start", 0, __th_1);
                 let __th_3 = xa_obj_wasm_i64_const(nsyms, __th_2);
                 let __th_4 = xa_be_wasm_addr64("xa_wasm_sym_blob", 0, __th_3);
-                xa_obj_wasm_call(xa_be_wasm_fidx("rt_init_syms_wasm", mc1), __th_4)
+                let __th_5 = xa_obj_wasm_call(xa_be_wasm_fidx("rt_init_syms_wasm", mc1), __th_4);
+                xa_be_wasm_emit_promo_inits(mc1.get("promo-syms"), __th_5)
             }
         };
         let a2 = if (nbigs == 0) {

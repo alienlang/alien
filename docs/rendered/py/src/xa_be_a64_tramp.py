@@ -1,4 +1,5 @@
-# [Alien pure view (python) | 44 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 68 fns, 0 structs | 0 effectful]
+from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -311,9 +312,201 @@ def xa_be_a64_emit_lib_lifecycle_wrappers_opt(lib_pfx, eb_p):
                 if al_truthy(eb_p)
                 else None
             ),
-            reverse(a1)
+            xa_append_fast(reverse(a1), xa_be_a64_emit_run_trim_gc())
         )
     )
+
+# Emit AArch64 internal `rt_lib_run_trim_gc_on_tc(x0=tc) -> 0/-1`: safely runs a major GC on an idle `--lib` TC.
+# local
+def xa_be_a64_emit_run_trim_gc():
+    gprs = xa_append_fast([cons(29, 32), cons(30, 40)], xa_be_a64_tramp_reg_pairs(19, 28, 48, None))
+    fprs = xa_be_a64_tramp_reg_pairs(8, 15, 128, None)
+    frame_sz = 192
+    a = (
+        lambda __th_1:
+            (
+                lambda __th_2:
+                    (
+                        lambda __th_3:
+                            (
+                                lambda __th_4:
+                                    (
+                                        lambda __th_5:
+                                            (
+                                                lambda __th_6:
+                                                    (
+                                                        lambda __th_7:
+                                                            (
+                                                                lambda __th_8:
+                                                                    (
+                                                                        lambda __th_9:
+                                                                            (
+                                                                                lambda __th_10:
+                                                                                    (
+                                                                                        lambda __th_11:
+                                                                                            (
+                                                                                                lambda __th_12:
+                                                                                                    (
+                                                                                                        lambda __th_13:
+                                                                                                            (
+                                                                                                                lambda __th_14:
+                                                                                                                    (
+                                                                                                                        lambda __th_15:
+                                                                                                                            (
+                                                                                                                                lambda __th_16:
+                                                                                                                                    (
+                                                                                                                                        lambda __th_17:
+                                                                                                                                            (
+                                                                                                                                                lambda __th_18:
+                                                                                                                                                    (
+                                                                                                                                                        lambda __th_19:
+                                                                                                                                                            (
+                                                                                                                                                                lambda __th_20:
+                                                                                                                                                                    (
+                                                                                                                                                                        lambda __th_21:
+                                                                                                                                                                            (
+                                                                                                                                                                                lambda __th_22:
+                                                                                                                                                                                    (
+                                                                                                                                                                                        lambda __th_23:
+                                                                                                                                                                                            (
+                                                                                                                                                                                                lambda __th_24:
+                                                                                                                                                                                                    (
+                                                                                                                                                                                                        lambda __th_25:
+                                                                                                                                                                                                            (
+                                                                                                                                                                                                                lambda __th_26:
+                                                                                                                                                                                                                    (
+                                                                                                                                                                                                                        lambda __th_27:
+                                                                                                                                                                                                                            (
+                                                                                                                                                                                                                                lambda __th_28:
+                                                                                                                                                                                                                                    (
+                                                                                                                                                                                                                                        lambda __th_29:
+                                                                                                                                                                                                                                            (
+                                                                                                                                                                                                                                                lambda __th_30:
+                                                                                                                                                                                                                                                    (
+                                                                                                                                                                                                                                                        lambda __th_31:
+                                                                                                                                                                                                                                                            (
+                                                                                                                                                                                                                                                                lambda __th_32:
+                                                                                                                                                                                                                                                                    (
+                                                                                                                                                                                                                                                                        lambda __th_33:
+                                                                                                                                                                                                                                                                            (
+                                                                                                                                                                                                                                                                                lambda __th_34:
+                                                                                                                                                                                                                                                                                    (
+                                                                                                                                                                                                                                                                                        lambda __th_35:
+                                                                                                                                                                                                                                                                                            (
+                                                                                                                                                                                                                                                                                                lambda __th_36:
+                                                                                                                                                                                                                                                                                                    (
+                                                                                                                                                                                                                                                                                                        lambda __th_37:
+                                                                                                                                                                                                                                                                                                            (
+                                                                                                                                                                                                                                                                                                                lambda __th_38:
+                                                                                                                                                                                                                                                                                                                    (
+                                                                                                                                                                                                                                                                                                                        lambda __th_39:
+                                                                                                                                                                                                                                                                                                                            (
+                                                                                                                                                                                                                                                                                                                                lambda __th_40:
+                                                                                                                                                                                                                                                                                                                                    (
+                                                                                                                                                                                                                                                                                                                                        lambda __th_41:
+                                                                                                                                                                                                                                                                                                                                            (
+                                                                                                                                                                                                                                                                                                                                                lambda __th_42:
+                                                                                                                                                                                                                                                                                                                                                    (
+                                                                                                                                                                                                                                                                                                                                                        lambda __th_43:
+                                                                                                                                                                                                                                                                                                                                                            (
+                                                                                                                                                                                                                                                                                                                                                                lambda __th_44:
+                                                                                                                                                                                                                                                                                                                                                                    (
+                                                                                                                                                                                                                                                                                                                                                                        lambda __th_45:
+                                                                                                                                                                                                                                                                                                                                                                            (
+                                                                                                                                                                                                                                                                                                                                                                                lambda __th_46:
+                                                                                                                                                                                                                                                                                                                                                                                    (
+                                                                                                                                                                                                                                                                                                                                                                                        lambda __th_47:
+                                                                                                                                                                                                                                                                                                                                                                                            (
+                                                                                                                                                                                                                                                                                                                                                                                                lambda __th_48:
+                                                                                                                                                                                                                                                                                                                                                                                                    (
+                                                                                                                                                                                                                                                                                                                                                                                                        lambda __th_49:
+                                                                                                                                                                                                                                                                                                                                                                                                            (
+                                                                                                                                                                                                                                                                                                                                                                                                                lambda __th_50:
+                                                                                                                                                                                                                                                                                                                                                                                                                    (
+                                                                                                                                                                                                                                                                                                                                                                                                                        lambda __th_51:
+                                                                                                                                                                                                                                                                                                                                                                                                                            (
+                                                                                                                                                                                                                                                                                                                                                                                                                                lambda __th_52:
+                                                                                                                                                                                                                                                                                                                                                                                                                                    (
+                                                                                                                                                                                                                                                                                                                                                                                                                                        lambda __th_53:
+                                                                                                                                                                                                                                                                                                                                                                                                                                            (
+                                                                                                                                                                                                                                                                                                                                                                                                                                                lambda __th_54:
+                                                                                                                                                                                                                                                                                                                                                                                                                                                    (
+                                                                                                                                                                                                                                                                                                                                                                                                                                                        lambda __th_55:
+                                                                                                                                                                                                                                                                                                                                                                                                                                                            (
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                lambda __th_56:
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                    (
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                        lambda __th_57:
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                            (
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                lambda __th_58:
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    (
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        lambda __th_59:
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            (
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                lambda __th_60:
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    (
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        lambda __th_61:
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            cons([sym("ret")], __th_61)
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    )(xa_be_a64_emit_add_off_onto(31, 31, frame_sz, 17, __th_60))
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            )(xa_be_a64_tramp_load_regs(sym("x"), gprs, __th_59))
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    )(xa_be_a64_tramp_load_regs(sym("d"), fprs, __th_58))
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                            )(cons([sym("lbl"), ".Lrt_a64_tgc_done"], __th_57))
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                    )(cons([sym("movn"), 0, 0, 0], __th_56))
+                                                                                                                                                                                                                                                                                                                                                                                                                                                            )(xa_be_a64_emit_store_off_onto(sym("x"), 31, 28, 70040, 17, __th_55))
+                                                                                                                                                                                                                                                                                                                                                                                                                                                    )(xa_be_a64_emit_store_off_onto(sym("x"), 26, 28, 70024, 17, __th_54))
+                                                                                                                                                                                                                                                                                                                                                                                                                                            )(xa_be_a64_emit_store_off_onto(sym("x"), 27, 28, 70016, 17, __th_53))
+                                                                                                                                                                                                                                                                                                                                                                                                                                    )(xa_be_a64_emit_store_off_onto(sym("x"), 16, 28, 320, 17, __th_52))
+                                                                                                                                                                                                                                                                                                                                                                                                                            )(cons([sym("movz"), 16, 3, 0], __th_51))
+                                                                                                                                                                                                                                                                                                                                                                                                                    )(cons([sym("str-x"), 31, 28, 224], __th_50))
+                                                                                                                                                                                                                                                                                                                                                                                                            )(cons([sym("str-x"), 31, 28, 200], __th_49))
+                                                                                                                                                                                                                                                                                                                                                                                                    )(xa_be_a64_emit_store_off_onto(sym("x"), 31, 28, 63392, 17, __th_48))
+                                                                                                                                                                                                                                                                                                                                                                                            )(cons([sym("str-x"), 31, 28, 208], __th_47))
+                                                                                                                                                                                                                                                                                                                                                                                    )(xa_be_a64_emit_store_off_onto(sym("x"), 16, 28, 504, 17, __th_46))
+                                                                                                                                                                                                                                                                                                                                                                            )(xa_be_a64_emit_load_off_onto(sym("x"), 16, 28, 73808, 17, __th_45))
+                                                                                                                                                                                                                                                                                                                                                                    )(cons([sym("bl"), "rt_ffi_set_last_err_val"], __th_44))
+                                                                                                                                                                                                                                                                                                                                                            )(cons([sym("add-i"), 31, 16, 0], __th_43))
+                                                                                                                                                                                                                                                                                                                                                    )(xa_be_a64_emit_load_off_onto(sym("x"), 16, 28, 352, 17, __th_42))
+                                                                                                                                                                                                                                                                                                                                            )(xa_be_a64_emit_load_off_onto(sym("x"), 29, 28, 344, 17, __th_41))
+                                                                                                                                                                                                                                                                                                                                    )(cons([sym("movz"), 22, 7, 0], __th_40))
+                                                                                                                                                                                                                                                                                                                            )(cons([sym("movz"), 21, 7, 0], __th_39))
+                                                                                                                                                                                                                                                                                                                    )(cons([sym("movz"), 20, 7, 0], __th_38))
+                                                                                                                                                                                                                                                                                                            )(cons([sym("movz"), 19, 7, 0], __th_37))
+                                                                                                                                                                                                                                                                                                    )(cons([sym("lbl"), ".Lrt_a64_tgc_catch"], __th_36))
+                                                                                                                                                                                                                                                                                            )(cons([sym("b"), ".Lrt_a64_tgc_done"], __th_35))
+                                                                                                                                                                                                                                                                                    )(cons([sym("movz"), 0, 0, 0], __th_34))
+                                                                                                                                                                                                                                                                            )(xa_be_a64_emit_store_off_onto(sym("x"), 31, 28, 70040, 17, __th_33))
+                                                                                                                                                                                                                                                                    )(cons([sym("str-x"), 31, 28, 208], __th_32))
+                                                                                                                                                                                                                                                            )(cons([sym("str-x"), 31, 28, 224], __th_31))
+                                                                                                                                                                                                                                                    )(cons([sym("str-x"), 31, 28, 200], __th_30))
+                                                                                                                                                                                                                                            )(xa_be_a64_emit_store_off_onto(sym("x"), 26, 28, 70024, 17, __th_29))
+                                                                                                                                                                                                                                    )(xa_be_a64_emit_store_off_onto(sym("x"), 27, 28, 70016, 17, __th_28))
+                                                                                                                                                                                                                            )(cons([sym("bl"), "rt_lib_trim_gc_body"], __th_27))
+                                                                                                                                                                                                                    )(xa_be_a64_emit_store_off_onto(sym("x"), 16, 28, 70040, 17, __th_26))
+                                                                                                                                                                                                            )(cons([sym("movz"), 16, 1, 0], __th_25))
+                                                                                                                                                                                                    )(xa_be_a64_emit_store_off_onto(sym("x"), 16, 28, 320, 17, __th_24))
+                                                                                                                                                                                            )(cons([sym("movz"), 16, 3, 0], __th_23))
+                                                                                                                                                                                    )(xa_be_a64_emit_store_off_onto(sym("x"), 16, 28, 360, 17, __th_22))
+                                                                                                                                                                            )(cons([sym("adr-lbl"), 16, ".Lrt_a64_tgc_catch"], __th_21))
+                                                                                                                                                                    )(xa_be_a64_emit_store_off_onto(sym("x"), 16, 28, 352, 17, __th_20))
+                                                                                                                                                            )(cons([sym("add-i"), 16, 31, 0], __th_19))
+                                                                                                                                                    )(xa_be_a64_emit_store_off_onto(sym("x"), 29, 28, 344, 17, __th_18))
+                                                                                                                                            )(xa_be_a64_emit_store_off_onto(sym("x"), 31, 28, 63392, 17, __th_17))
+                                                                                                                                    )(cons([sym("str-x"), 31, 28, 208], __th_16))
+                                                                                                                            )(cons([sym("str-x"), 31, 28, 224], __th_15))
+                                                                                                                    )(cons([sym("str-x"), 31, 28, 200], __th_14))
+                                                                                                            )(cons([sym("stur-x"), 31, 29, -8], __th_13))
+                                                                                                    )(cons([sym("str-x"), 31, 29, 0], __th_12))
+                                                                                            )(xa_be_a64_emit_add_off_onto(29, 31, 16, 17, __th_11))
+                                                                                    )(cons([sym("movz"), 22, 7, 0], __th_10))
+                                                                            )(cons([sym("movz"), 21, 7, 0], __th_9))
+                                                                    )(cons([sym("movz"), 20, 7, 0], __th_8))
+                                                            )(cons([sym("movz"), 19, 7, 0], __th_7))
+                                                    )(xa_be_a64_emit_load_off_onto(sym("x"), 26, 28, 70024, 17, __th_6))
+                                            )(xa_be_a64_emit_load_off_onto(sym("x"), 27, 28, 70016, 17, __th_5))
+                                    )(cons([sym("mov-rr"), 28, 0], __th_4))
+                            )(xa_be_a64_tramp_save_regs(sym("d"), fprs, __th_3))
+                    )(xa_be_a64_tramp_save_regs(sym("x"), gprs, __th_2))
+            )(xa_be_a64_emit_add_off_onto(31, 31, al_wrap((0 - frame_sz)), 17, __th_1))
+    )([[sym("lbl"), "rt_lib_run_trim_gc_on_tc"]])
+    return reverse(a)
 
 # Compatibility wrapper emitting all 18 AArch64 `--lib` lifecycle wrappers (5 core + 13 ext-bytes).
 def xa_be_a64_emit_lib_lifecycle_wrappers(lib_pfx):
@@ -811,6 +1004,45 @@ def xa_be_a64_compile_fns_packed_loop_nhr(funcs, fn_lbl_map, data_map, cmod, fas
             sst1 = xa_be_a64_stream_add_fn_ir(fn_ir, 0, sst)
             return xa_be_a64_compile_fns_packed_loop_nhr(tail(funcs), fn_lbl_map, data_map, cmod1, fast_ra_p, check_p, target, sst1, sv_m, nhr)
 
+# Stream a list of AArch64 function IRs into packed stream `sst`.
+# local
+def xa_be_a64_stream_irs_loop(irs, sst):
+    if (irs is None):
+        return sst
+    else:
+        return xa_be_a64_stream_irs_loop(tail(irs), xa_be_a64_stream_add_fn_ir(head(irs), 0, sst))
+
+# Compile `funcs` to IRs under `-Os` (collecting ISR labels), outline repeated epilogues, and stream into `sst`.
+# local
+def xa_be_a64_compile_fns_os_ir_loop(funcs, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target, sv_m, nhr, irs_acc, isr_m):
+    if (funcs is None):
+        return xa_air_ok([reverse(irs_acc), cmod, isr_m])
+    else:
+        fn = head(funcs)
+        res = xa_be_a64_compile_fn_with_tgt_sv_nhr(
+            fn,
+            fn_lbl_map,
+            data_map,
+            cmod,
+            fast_ra_p,
+            check_p,
+            target,
+            sv_m,
+            nhr
+        )
+        if al_truthy(xa_air_err_p(res)):
+            return res
+        else:
+            pl = tail(res)
+            cmod1 = nth(1, pl)
+            fn_ir = xa_be_a64_qs_guard_fn_ir(nth(0, pl), cmod1, cmod)
+            isr1 = (
+                map_put(isr_m, xa_be_a64_fn_lbl(xa_air_fn_name(fn), fn_lbl_map), True)
+                if al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(fn), "isr"))
+                else isr_m
+            )
+            return xa_be_a64_compile_fns_os_ir_loop(tail(funcs), fn_lbl_map, data_map, cmod1, fast_ra_p, check_p, target, sv_m, nhr, cons(fn_ir, irs_acc), isr1)
+
 # Worker entry point compiling and stream-assembling a chunk of functions into a packed code chunk.
 def xa_be_a64_par_compile_packed_chunk(task):
     base_id = nth(0, task)
@@ -823,7 +1055,22 @@ def xa_be_a64_par_compile_packed_chunk(task):
     sv_m = (nth(7, task) if (xa_list_len(task) > 7) else None)
     nhr = (nth(8, task) if (xa_list_len(task) > 8) else None)
     m0 = xa_be_a64_cmod_chunk_init(cmod, base_id)
-    return xa_be_a64_compile_fns_packed_loop_nhr(chunk_funcs, fn_lbl_map, data_map, m0, fast_ra_p, check_p, xa_air_ra_target_a64(), xa_be_a64_stream_new(0, None), sv_m, nhr)
+    if (al_truthy(xa_cmod_opt_size_p(m0)) and
+        (xa_cmod_xcmdbg(m0) is None) and
+        pairp(chunk_funcs) and
+        al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(head(chunk_funcs)), "opt-size"))):
+        r = xa_be_a64_compile_fns_os_ir_loop(chunk_funcs, fn_lbl_map, data_map, m0, fast_ra_p, check_p, xa_air_ra_target_a64(), sv_m, nhr, None, {})
+        if al_truthy(xa_air_err_p(r)):
+            return r
+        else:
+            pl = tail(r)
+            pfx = ("__xa_a64_epi_w" + (str(base_id) + "_"))
+            ep = xa_be_a64_outline_epilogues_pair(nth(0, pl), None, nth(2, pl), pfx)
+            sst1 = xa_be_a64_stream_irs_loop(nth(0, ep), xa_be_a64_stream_new(0, None))
+            sst2 = (sst1 if (nth(2, ep) is None) else xa_be_a64_stream_add_fn_ir(nth(2, ep), 0, sst1))
+            return xa_air_ok([xa_be_a64_stream_finish_chunk(sst2), nth(1, pl)])
+    else:
+        return xa_be_a64_compile_fns_packed_loop_nhr(chunk_funcs, fn_lbl_map, data_map, m0, fast_ra_p, check_p, xa_air_ra_target_a64(), xa_be_a64_stream_new(0, None), sv_m, nhr)
 
 # Merge parallel-assembled packed code chunks and intern tables in deterministic worker order.
 def xa_be_a64_par_merge_packed_res(res_vec, idx, nchunks, cmod, new_id, chunks_rev, syms, symord, strs, strord, bigs, bigord, quos, data):
@@ -858,7 +1105,36 @@ def xa_be_a64_compile_mod_packed_par_nhr(funcs, fn_lbl_map, data_map, cmod, fast
     nfuncs = xa_list_len(funcs)
     sv_m = xa_be_a64_compute_sv_lbls(funcs, fn_lbl_map)
     if ((nfuncs < 32) or (not (xa_cmod_sandbox_p(cmod) is None))):
-        r = xa_be_a64_compile_fns_packed_loop_nhr(funcs, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, xa_air_ra_target_a64(), xa_be_a64_stream_new(0, None), sv_m, nhr)
+        r = (
+            (
+                lambda r0:
+                    (
+                        r0
+                        if al_truthy(xa_air_err_p(r0))
+                        else (
+                            lambda pl:
+                                (
+                                    lambda pfx:
+                                        (
+                                            lambda ep:
+                                                (
+                                                    lambda sst1:
+                                                        (
+                                                            lambda sst2:
+                                                                xa_air_ok([xa_be_a64_stream_finish_chunk(sst2), nth(1, pl)])
+                                                        )((sst1 if (nth(2, ep) is None) else xa_be_a64_stream_add_fn_ir(nth(2, ep), 0, sst1)))
+                                                )(xa_be_a64_stream_irs_loop(nth(0, ep), xa_be_a64_stream_new(0, None)))
+                                        )(xa_be_a64_outline_epilogues_pair(nth(0, pl), None, nth(2, pl), pfx))
+                                )(("__xa_a64_epi_" + (xa_be_a64_fn_lbl(xa_air_fn_name(head(funcs)), fn_lbl_map) + "_")))
+                        )(tail(r0))
+                    )
+            )(xa_be_a64_compile_fns_os_ir_loop(funcs, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, xa_air_ra_target_a64(), sv_m, nhr, None, {}))
+            if (al_truthy(xa_cmod_opt_size_p(cmod)) and
+                (xa_cmod_xcmdbg(cmod) is None) and
+                pairp(funcs) and
+                al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(head(funcs)), "opt-size")))
+            else xa_be_a64_compile_fns_packed_loop_nhr(funcs, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, xa_air_ra_target_a64(), xa_be_a64_stream_new(0, None), sv_m, nhr)
+        )
         if al_truthy(xa_air_err_p(r)):
             return r
         else:
@@ -1287,7 +1563,19 @@ def xa_be_a64_par_fused_chunk_loop(hfuncs, data_kinds, funs, top_fn, prof, sv_m,
             payload = tail(res)
             new_mod = nth(1, payload)
             fn_ir = xa_be_a64_qs_guard_fn_ir(nth(0, payload), new_mod, mod)
-            nsst = xa_be_a64_stream_add_fn_ir(fn_ir, 0, sst)
+            nsst = (
+                [
+                    sym("epi-buf"),
+                    cons(fn_ir, nth(1, sst)),
+                    (
+                        map_put(nth(2, sst), xa_be_a64_fn_lbl(xa_air_fn_name(afn4), fn_lbl_map), True)
+                        if al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(afn4), "isr"))
+                        else nth(2, sst)
+                    )
+                ]
+                if (pairp(sst) and al_eq(head(sst), sym("epi-buf")))
+                else xa_be_a64_stream_add_fn_ir(fn_ir, 0, sst)
+            )
             return xa_be_a64_par_fused_chunk_loop(tail(hfuncs), data_kinds, funs, top_fn, prof, sv_m, fn_lbl_map, data_map, bclo_tbl, xa_be_a64_cmod_reset_code(new_mod), nsst, target, jit1, nb_seen, nb_acc, head(rr), tail(rr))
 
 # Worker entry point for large programs (>=64 defs): lowers AST defs through AIR to a packed AArch64 chunk
@@ -1322,9 +1610,20 @@ def xa_be_a64_par_fused_chunk(task):
         )
         bclo_tbl = xa_air_rt_bclo_table()
         target = xa_air_ra_target_a64()
-        res = xa_be_a64_par_fused_chunk_loop(hfuncs, data_kinds, xa_cmod_xcmfuns(m0), top_fn, prof, sv_m, fn_lbl_map, data_map, bclo_tbl, m0, xa_be_a64_stream_new(0, None), target, None, {}, None, {}, None)
+        os_p = (al_bool((xa_cmod_xcmdbg(m0) is None)) if al_truthy(xa_cmod_opt_size_p(m0)) else None)
+        res = xa_be_a64_par_fused_chunk_loop(hfuncs, data_kinds, xa_cmod_xcmfuns(m0), top_fn, prof, sv_m, fn_lbl_map, data_map, bclo_tbl, m0, ([sym("epi-buf"), None, {}] if al_truthy(os_p) else xa_be_a64_stream_new(0, None)), target, None, {}, None, {}, None)
         mf = nth(0, res)
-        csst = nth(1, res)
+        csst = (
+            (
+                lambda ep:
+                    (
+                        lambda s1:
+                            (s1 if (nth(2, ep) is None) else xa_be_a64_stream_add_fn_ir(nth(2, ep), 0, s1))
+                    )(xa_be_a64_stream_irs_loop(nth(0, ep), xa_be_a64_stream_new(0, None)))
+            )(xa_be_a64_outline_epilogues_pair(reverse(nth(1, nth(1, res))), None, nth(2, nth(1, res)), ("__xa_a64_epi_c" + (str(k) + "_"))))
+            if al_truthy(os_p)
+            else nth(1, res)
+        )
         jit0 = nth(2, res)
         bseen0 = nth(3, res)
         bacc0 = nth(4, res)
@@ -1409,4 +1708,410 @@ def xa_be_a64_compile_mod_full_opts(air_l_mod, fn_lbl_map, cmod, fast_ra_p, allo
 # Verify and compile an AIR-L module with checks enabled and configurable privileged-op permission.
 def xa_be_a64_compile_mod_opts(air_l_mod, fn_lbl_map, cmod, fast_ra_p, allow_priv_p):
     return xa_be_a64_compile_mod_full_opts(air_l_mod, fn_lbl_map, cmod, fast_ra_p, allow_priv_p, True, True)
+
+# True when `ins` is a position-independent callee-saved restore, frame teardown, or MV-clear safe to outline before `ret`.
+# local
+def xa_be_a64_epi_ins1_ok_p(ins):
+    op = head(ins)
+    __xar_case_k = op
+    if al_equal(__xar_case_k, sym("str-x")):
+        return (al_equal(nth(1, ins), 31) and (al_equal(nth(2, ins), 28) and al_equal(nth(3, ins), 224)))
+    elif al_equal(__xar_case_k, sym("mov-rr")):
+        return (al_equal(nth(1, ins), 31) and al_equal(nth(2, ins), 29))
+    elif al_equal(__xar_case_k, sym("add-i")) or al_equal(__xar_case_k, sym("add-i12")):
+        return (al_equal(nth(1, ins), 31) and al_equal(nth(2, ins), 31))
+    elif al_equal(__xar_case_k, sym("ldp-post")):
+        r1 = nth(1, ins)
+        r2 = nth(2, ins)
+        return (
+            al_equal(nth(3, ins), 31) and
+            (
+                al_bool((r1 >= 19)) and
+                (al_bool((r1 <= 30)) and (al_bool((r2 >= 19)) and al_bool((r2 <= 30))))
+            )
+        )
+    elif al_equal(__xar_case_k, sym("ldp-off")):
+        r1 = nth(1, ins)
+        r2 = nth(2, ins)
+        b = nth(3, ins)
+        return (
+            (al_bool(al_num_eq(b, 29)) or al_bool(al_num_eq(b, 31))) and
+            (
+                al_bool((r1 >= 19)) and
+                (al_bool((r1 <= 30)) and (al_bool((r2 >= 19)) and al_bool((r2 <= 30))))
+            )
+        )
+    elif al_equal(__xar_case_k, sym("ldur-x")) or al_equal(__xar_case_k, sym("ldr-x")):
+        r = nth(1, ins)
+        b = nth(2, ins)
+        return (
+            (al_bool(al_num_eq(b, 29)) or al_bool(al_num_eq(b, 31))) and
+            (al_bool((r >= 19)) and al_bool((r <= 30)))
+        )
+    elif al_equal(__xar_case_k, sym("ldp-d-off")):
+        d1 = nth(1, ins)
+        d2 = nth(2, ins)
+        b = nth(3, ins)
+        return (
+            (al_bool(al_num_eq(b, 29)) or al_bool(al_num_eq(b, 31))) and
+            (al_bool((d1 >= 8)) and (al_bool((d1 <= 15)) and (al_bool((d2 >= 8)) and al_bool((d2 <= 15)))))
+        )
+    elif al_equal(__xar_case_k, sym("ldur-d")) or al_equal(__xar_case_k, sym("ldr-d")):
+        d = nth(1, ins)
+        b = nth(2, ins)
+        return (
+            (al_bool(al_num_eq(b, 29)) or al_bool(al_num_eq(b, 31))) and
+            (al_bool((d >= 8)) and al_bool((d <= 15)))
+        )
+    else:
+        return None
+
+# True when `(ins1, ins2)` is an atomic 2-instruction deep-frame callee-saved restore (`sub-i/sub-i12 + ldr/ldur`).
+# local
+def xa_be_a64_epi_pair_ok_p(ins1, ins2):
+    op1 = head(ins1)
+    op2 = head(ins2)
+    return (
+        (
+            (
+                lambda r:
+                    (
+                        (
+                            al_bool((r >= 19)) and
+                            (
+                                al_bool((r <= 28)) and
+                                (
+                                    (al_eq(op2, sym("ldr-x")) or al_eq(op2, sym("ldur-x"))) and
+                                    (al_equal(nth(1, ins2), r) and al_equal(nth(2, ins2), r))
+                                )
+                            )
+                        ) or
+                        (
+                            al_bool(al_num_eq(r, 17)) and
+                            (
+                                (al_eq(op2, sym("ldr-d")) or al_eq(op2, sym("ldur-d"))) and
+                                (
+                                    al_bool((nth(1, ins2) >= 8)) and
+                                    (al_bool((nth(1, ins2) <= 15)) and al_equal(nth(2, ins2), 17))
+                                )
+                            )
+                        )
+                    )
+            )(nth(1, ins1))
+            if al_equal(nth(2, ins1), 29)
+            else None
+        )
+        if (al_eq(op1, sym("sub-i")) or al_eq(op1, sym("sub-i12")))
+        else None
+    )
+
+# Flatten a forward list of `(ins-len . ins-list)` epilogue units into a plain instruction list.
+# local
+def xa_be_a64_epi_flat_units(us, acc):
+    if (us is None):
+        return reverse(acc)
+    else:
+        return xa_be_a64_epi_flat_units(tail(us), xa_rev_prepend(tail(head(us)), acc))
+
+# Push reversed units `urev` verbatim onto reversed IR accumulator `acc`.
+# local
+def xa_be_a64_epi_flush_rev(urev, acc):
+    if (urev is None):
+        return acc
+    else:
+        return xa_be_a64_epi_flush_rev(tail(urev), xa_rev_prepend(tail(head(urev)), acc))
+
+# First label string of function IR `ir`, or `""` if none.
+# local
+def xa_be_a64_epi_fn_lbl(ir):
+    if (pairp(ir) and al_eq(head(head(ir)), sym("lbl")) and stringp(nth(1, head(ir)))):
+        return nth(1, head(ir))
+    else:
+        return ""
+
+# Trim reversed epilogue unit list `urev` (instruction count `ilen`) to keep at most `cap` (24) trailing instructions,
+# returning `(cons trimmed-urev trimmed-ilen)` so per-`ret` suffix hashing and lookup stay strictly O(1).
+# local
+def xa_be_a64_epi_trim_rev(urev, cap, acc, tot):
+    if ((urev is None) or (al_wrap((tot + head(head(urev)))) > cap)):
+        return cons(reverse(acc), tot)
+    else:
+        u = head(urev)
+        return xa_be_a64_epi_trim_rev(tail(urev), cap, cons(u, acc), al_wrap((tot + head(u))))
+
+# Split reversed epilogue unit list `urev` into `(cons keep-rev flush-fwd)` keeping at most `cap` trailing instructions
+# (flush-fwd contains any older overflow units in forward order so `rw-ir` preserves them verbatim).
+# local
+def xa_be_a64_epi_split_rev(urev, cap, keep, tot):
+    if ((urev is None) or (al_wrap((tot + head(head(urev)))) > cap)):
+        return cons(reverse(keep), reverse(urev))
+    else:
+        u = head(urev)
+        return xa_be_a64_epi_split_rev(tail(urev), cap, cons(u, keep), al_wrap((tot + head(u))))
+
+# Scan one function IR for epilogue sites (`3 <= len <= 24`), returning `(list full-cnt full-ord sites tot-ins)`.
+# local
+def xa_be_a64_epi_scan_ir(xs, urev, ilen, fcnt, ford, sites, tot):
+    if (xs is None):
+        return [fcnt, ford, sites, tot]
+    else:
+        ins = head(xs)
+        r1 = tail(xs)
+        if (al_eq(head(ins), sym("ret")) and (ilen >= 2)):
+            tr = (xa_be_a64_epi_trim_rev(urev, 23, None, 0) if (ilen > 23) else cons(urev, ilen))
+            units = reverse(cons(cons(1, [ins]), head(tr)))
+            seq = xa_be_a64_epi_flat_units(units, None)
+            c0 = fcnt.get(seq)
+            fc1 = map_put(fcnt, seq, (1 if (c0 is None) else al_wrap((c0 + 1))))
+            fo1 = (cons(seq, ford) if (c0 is None) else ford)
+            return xa_be_a64_epi_scan_ir(r1, None, 0, fc1, fo1, cons(cons(al_wrap((tail(tr) + 1)), units), sites), al_wrap((tot + 1)))
+        elif (pairp(r1) and al_truthy(xa_be_a64_epi_pair_ok_p(ins, head(r1)))):
+            return xa_be_a64_epi_scan_ir(tail(r1), cons(cons(2, [ins, head(r1)]), urev), al_wrap((ilen + 2)), fcnt, ford, sites, al_wrap((tot + 2)))
+        elif al_truthy(xa_be_a64_epi_ins1_ok_p(ins)):
+            return xa_be_a64_epi_scan_ir(r1, cons(cons(1, [ins]), urev), al_wrap((ilen + 1)), fcnt, ford, sites, al_wrap((tot + 1)))
+        else:
+            return xa_be_a64_epi_scan_ir(r1, None, 0, fcnt, ford, sites, al_wrap((tot + 1)))
+
+# Scan all IR lists in `irs`, counting ALL functions' instructions in `tot-ins` (including skipped functions so
+# `+-128 MiB` branch reachability accounts for skipped text), and collecting sites only from non-skipped functions.
+# local
+def xa_be_a64_epi_scan_irs(irs, skip_m, fcnt, ford, sites, tot):
+    if (irs is None):
+        return [fcnt, ford, sites, tot]
+    else:
+        ir = head(irs)
+        if ((not (skip_m is None)) and (xa_be_a64_epi_fn_lbl(ir) in skip_m)):
+            return xa_be_a64_epi_scan_irs(tail(irs), skip_m, fcnt, ford, sites, al_wrap((tot + xa_list_len(ir))))
+        else:
+            r = xa_be_a64_epi_scan_ir(ir, None, 0, fcnt, ford, sites, tot)
+            return xa_be_a64_epi_scan_irs(tail(irs), skip_m, nth(0, r), nth(1, r), nth(2, r), nth(3, r))
+
+# Find the longest suffix of `units` (total instruction count `rem`) with length `>= 3` whose flat sequence is in `m`;
+# returns `(cons prefix-insns-rev value)` or nil.
+# local
+def xa_be_a64_epi_match_longest(units, rem, m, pfx_rev):
+    if (rem < 3):
+        return None
+    else:
+        seq = xa_be_a64_epi_flat_units(units, None)
+        hit = m.get(seq)
+        if (not (hit is None)):
+            return cons(pfx_rev, hit)
+        else:
+            u0 = head(units)
+            return xa_be_a64_epi_match_longest(tail(units), al_wrap((rem - head(u0))), m, xa_rev_prepend(tail(u0), pfx_rev))
+
+# Record proper suffixes (`len >= 3`) of `units` (total `rem`) into `(cons suf-cnt suf-ord)`.
+# local
+def xa_be_a64_epi_add_sufs(units, rem, scnt, sord):
+    if (rem < 3):
+        return cons(scnt, sord)
+    else:
+        seq = xa_be_a64_epi_flat_units(units, None)
+        c0 = scnt.get(seq)
+        sc1 = map_put(scnt, seq, (1 if (c0 is None) else al_wrap((c0 + 1))))
+        so1 = (cons(seq, sord) if (c0 is None) else sord)
+        return xa_be_a64_epi_add_sufs(tail(units), al_wrap((rem - head(head(units)))), sc1, so1)
+
+# Collect proper-suffix counts across sites not already covered by `chosen-m`.
+# local
+def xa_be_a64_epi_count_rem_sufs(sites, chosen_m, scnt, sord, rem_acc):
+    if (sites is None):
+        return [scnt, sord, rem_acc]
+    else:
+        st = head(sites)
+        len_2 = head(st)
+        us = tail(st)
+        if (not (xa_be_a64_epi_match_longest(us, len_2, chosen_m, None) is None)):
+            return xa_be_a64_epi_count_rem_sufs(tail(sites), chosen_m, scnt, sord, rem_acc)
+        else:
+            u0 = head(us)
+            sr = xa_be_a64_epi_add_sufs(tail(us), al_wrap((len_2 - head(u0))), scnt, sord)
+            return xa_be_a64_epi_count_rem_sufs(tail(sites), chosen_m, head(sr), tail(sr), cons(st, rem_acc))
+
+# Tally actual longest-match hits across `rem-sites` against `cand-m`.
+# local
+def xa_be_a64_epi_tally_hits(rem_sites, cand_m, hcnt):
+    if (rem_sites is None):
+        return hcnt
+    else:
+        st = head(rem_sites)
+        hit = xa_be_a64_epi_match_longest(tail(st), head(st), cand_m, None)
+        if (hit is None):
+            return xa_be_a64_epi_tally_hits(tail(rem_sites), cand_m, hcnt)
+        else:
+            k = tail(hit)
+            c0 = hcnt.get(k)
+            return xa_be_a64_epi_tally_hits(tail(rem_sites), cand_m, map_put(hcnt, k, (1 if (c0 is None) else al_wrap((c0 + 1)))))
+
+# Promote sequences in `ord` with count `>= 3` in `cnt-m` into `chosen-m` and `helpers-rev`.
+# local
+def xa_be_a64_epi_promote(ord, cnt_m, pfx, idx, chosen_m, helpers_rev):
+    if (ord is None):
+        return [idx, chosen_m, helpers_rev]
+    else:
+        seq = head(ord)
+        c = cnt_m.get(seq)
+        if ((not (c is None)) and (c >= 3) and (not (seq in chosen_m))):
+            lbl = (pfx + str(idx))
+            return xa_be_a64_epi_promote(tail(ord), cnt_m, pfx, al_wrap((idx + 1)), map_put(chosen_m, seq, lbl), cons(cons(lbl, seq), helpers_rev))
+        else:
+            return xa_be_a64_epi_promote(tail(ord), cnt_m, pfx, idx, chosen_m, helpers_rev)
+
+# Build candidate set mapping every sequence in `ord` with `(get scnt seq) >= 3` to itself.
+# local
+def xa_be_a64_epi_cand_set(ord, scnt, cm):
+    if (ord is None):
+        return cm
+    else:
+        seq = head(ord)
+        c = scnt.get(seq)
+        return xa_be_a64_epi_cand_set(tail(ord), scnt, (map_put(cm, seq, seq) if ((not (c is None)) and (c >= 3)) else cm))
+
+# Rewrite one function IR replacing each matched return-epilogue suffix (`<= 24` insns) with `(b __xa_a64_epi_N)`.
+# local
+def xa_be_a64_epi_rw_ir(xs, urev, ilen, chosen_m, acc):
+    if (xs is None):
+        return reverse(xa_be_a64_epi_flush_rev(reverse(urev), acc))
+    else:
+        ins = head(xs)
+        r1 = tail(xs)
+        if (al_eq(head(ins), sym("ret")) and (ilen >= 2)):
+            sp = (xa_be_a64_epi_split_rev(urev, 23, None, 0) if (ilen > 23) else cons(urev, None))
+            acc0 = (acc if (tail(sp) is None) else xa_be_a64_epi_flush_rev(tail(sp), acc))
+            keep_rev = head(sp)
+            keep_len = (tail(xa_be_a64_epi_trim_rev(urev, 23, None, 0)) if (ilen > 23) else ilen)
+            units = reverse(cons(cons(1, [ins]), keep_rev))
+            hit = xa_be_a64_epi_match_longest(units, al_wrap((keep_len + 1)), chosen_m, None)
+            if (hit is None):
+                return xa_be_a64_epi_rw_ir(r1, None, 0, chosen_m, cons(ins, xa_be_a64_epi_flush_rev(reverse(keep_rev), acc0)))
+            else:
+                return xa_be_a64_epi_rw_ir(r1, None, 0, chosen_m, cons([sym("b"), tail(hit)], xa_append_fast(head(hit), acc0)))
+        elif (pairp(r1) and al_truthy(xa_be_a64_epi_pair_ok_p(ins, head(r1)))):
+            return xa_be_a64_epi_rw_ir(tail(r1), cons(cons(2, [ins, head(r1)]), urev), al_wrap((ilen + 2)), chosen_m, acc)
+        elif al_truthy(xa_be_a64_epi_ins1_ok_p(ins)):
+            return xa_be_a64_epi_rw_ir(r1, cons(cons(1, [ins]), urev), al_wrap((ilen + 1)), chosen_m, acc)
+        else:
+            return xa_be_a64_epi_rw_ir(r1, None, 0, chosen_m, cons(ins, xa_be_a64_epi_flush_rev(reverse(urev), acc)))
+
+# Rewrite all non-skipped function IR lists in `irs` using `chosen-m`.
+# local
+def xa_be_a64_epi_rw_irs(irs, skip_m, chosen_m, acc):
+    if (irs is None):
+        return reverse(acc)
+    else:
+        ir = head(irs)
+        return xa_be_a64_epi_rw_irs(tail(irs), skip_m, chosen_m, cons(
+            (
+                ir
+                if ((not (skip_m is None)) and (xa_be_a64_epi_fn_lbl(ir) in skip_m))
+                else xa_be_a64_epi_rw_ir(ir, None, 0, chosen_m, None)
+            ),
+            acc
+        ))
+
+# Emit flat shared helper IR list `(lbl __xa_a64_epi_N) ... (ret)` from `(reverse helpers-rev)`.
+# local
+def xa_be_a64_epi_emit_helpers(hs, acc):
+    if (hs is None):
+        return reverse(acc)
+    else:
+        h = head(hs)
+        return xa_be_a64_epi_emit_helpers(tail(hs), xa_rev_prepend(tail(h), cons([sym("lbl"), head(h)], acc)))
+
+# Outline repeated AArch64 `-Os` return-epilogue sequences (`len >= 3`, `count >= 3`) across two IR list groups
+# `(irs-a, irs-b)`, skipping any function whose entry label is in `skip-m`; returns `(list irs-a2 irs-b2 helper-ir)`.
+def xa_be_a64_outline_epilogues_pair(irs_a, irs_b, skip_m, pfx):
+    sa = xa_be_a64_epi_scan_irs(irs_a, skip_m, {}, None, None, 0)
+    sb = xa_be_a64_epi_scan_irs(irs_b, skip_m, nth(0, sa), nth(1, sa), nth(2, sa), nth(3, sa))
+    if ((nth(3, sb) >= 8388608) or (nth(2, sb) is None)):
+        return [irs_a, irs_b, None]
+    else:
+        p1 = xa_be_a64_epi_promote(reverse(nth(1, sb)), nth(0, sb), pfx, 0, {}, None)
+        rs = xa_be_a64_epi_count_rem_sufs(nth(2, sb), nth(1, p1), {}, None, None)
+        sord = reverse(nth(1, rs))
+        cand_m = xa_be_a64_epi_cand_set(sord, nth(0, rs), {})
+        hcnt = ({} if al_num_eq(al_len(cand_m), 0) else xa_be_a64_epi_tally_hits(nth(2, rs), cand_m, {}))
+        p2 = xa_be_a64_epi_promote(sord, hcnt, pfx, nth(0, p1), nth(1, p1), nth(2, p1))
+        chosen_m = nth(1, p2)
+        helpers = reverse(nth(2, p2))
+        if (helpers is None):
+            return [irs_a, irs_b, None]
+        else:
+            return [
+                xa_be_a64_epi_rw_irs(irs_a, skip_m, chosen_m, None),
+                xa_be_a64_epi_rw_irs(irs_b, skip_m, chosen_m, None),
+                xa_be_a64_epi_emit_helpers(helpers, None)
+            ]
+
+# Collect label set of functions carrying `"isr"` attribute so epilogue outlining never alters ISR frames.
+def xa_be_a64_epi_isr_lbls(funcs, fn_lbl_map, m):
+    if (funcs is None):
+        return m
+    else:
+        fn = head(funcs)
+        return xa_be_a64_epi_isr_lbls(tail(funcs), fn_lbl_map, (
+            map_put(m, xa_be_a64_fn_lbl(xa_air_fn_name(fn), fn_lbl_map), True)
+            if al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(fn), "isr"))
+            else m
+        ))
+
+# Provide local AArch64 JIT fallback stubs for Wave S7 traps missing from an older Stage-0 host's `rt_jit_symtab`.
+def xa_be_a64_jit_boot_trap_patch(code_forms, udata, ext_tbl):
+    m_val = al_bool((not ("rt_err_val" in ext_tbl)))
+    m_ma = al_bool((not ("rt_err_match_arity" in ext_tbl)))
+    m_mf = al_bool((not ("rt_err_match_fail" in ext_tbl)))
+    if (not (al_truthy(m_val) or al_truthy(m_ma) or al_truthy(m_mf))):
+        return cons(code_forms, udata)
+    else:
+        s_val = (
+            [
+                [sym("lbl"), "rt_err_val"],
+                [sym("sub-i"), 31, 31, 16],
+                [sym("str-x"), 0, 31, 0],
+                [sym("movz"), 0, 1, 0],
+                [sym("add-i"), 1, 31, 0],
+                [sym("bl"), "rt_b_error"],
+                [sym("brk"), 0]
+            ]
+            if al_truthy(m_val)
+            else None
+        )
+        s_ma = (
+            [
+                [sym("lbl"), "rt_err_match_arity"],
+                [sym("adr-lbl"), 0, ".Ljb_ma"],
+                [sym("add-i"), 0, 0, 2],
+                [sym("b"), "rt_fatal_str"]
+            ]
+            if al_truthy(m_ma)
+            else None
+        )
+        s_mf = (
+            [
+                [sym("lbl"), "rt_err_match_fail"],
+                [sym("adr-lbl"), 0, ".Ljb_mf"],
+                [sym("add-i"), 0, 0, 2],
+                [sym("b"), "rt_fatal_str"]
+            ]
+            if al_truthy(m_mf)
+            else None
+        )
+        d_ma = (
+            xa_be_a64_x86data_to_a64_loop(
+                xa_be_x64_jit_boot_str_ir(".Ljb_ma", "Match error: corrupted ADT arity"),
+                None
+            )
+            if al_truthy(m_ma)
+            else None
+        )
+        d_mf = (
+            xa_be_a64_x86data_to_a64_loop(xa_be_x64_jit_boot_str_ir(".Ljb_mf", "Match failure"), None)
+            if al_truthy(m_mf)
+            else None
+        )
+        return cons(
+            xa_append_fast(code_forms, xa_append_fast(s_val, xa_append_fast(s_ma, s_mf))),
+            xa_append_fast(udata, xa_append_fast(d_ma, d_mf))
+        )
 

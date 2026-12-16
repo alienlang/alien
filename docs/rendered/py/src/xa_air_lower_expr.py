@@ -410,7 +410,15 @@ def xa_air_l_eval_call_planned(hd, hn, argc, args, env, fn_sigs, in_tail, want_m
             plan = tail(pr)
             tag = nth(0, plan)
             data = nth(1, plan)
-            if al_eq(tag, sym("call-clo-sym")):
+            if (al_eq(tag, sym("prim-error")) and
+                al_num_eq(argc, 1) and
+                stringp(head(args)) and
+                (not (xa_air_l_const_trap_kind(head(args)) is None))):
+                return xa_air_l_cont([sym("term")], kstk, xa_air_l_close_blk(
+                    xa_air_mk_term("trap", [[sym("imm-sym"), xa_air_l_const_trap_kind(head(args))]], None, None),
+                    st
+                ))
+            elif al_eq(tag, sym("call-clo-sym")):
                 return xa_air_l_eval_args(cons(hd, args), env, sym("call-clo"), data, kstk, st)
             elif (al_eq(tag, sym("prim-call-rt")) and
                 al_equal(nth(0, data), "rt_b_funcall") and

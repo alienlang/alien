@@ -5929,13 +5929,23 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Finish one live function record through resolve, peepholes, stub-folding, `pp-body-rw`, coloring, and relocal.
 // local
-[[nodiscard]] AlVal xa_be_wasm_finish_one(auto r, auto tidx, auto amap, auto thunks, auto trap_fn, auto stub_m) {
+[[nodiscard]] AlVal xa_be_wasm_finish_one(auto r, auto tidx, auto amap, auto thunks, auto trap_fn, auto stub_m, auto promo_m, auto compact_p) {
   const auto np = xa_obj_wasm_len(al_nth(int64_t{1}, r));
+  const auto fnm = al_nth(int64_t{0}, r);
+  const auto pm = [&]() -> AlVal {
+    if (al_is_null(promo_m) ||
+      al_equal(fnm, "__wasm_rt_init") ||
+      al_equal(fnm, "xa_init_program") ||
+      al_equal(fnm, "rt_init_main_tc")) {
+      return nullptr;
+    } else {
+      return promo_m;
+    }
+  }();
   const auto res0 = xa_be_wasm_peep_opt(
-    xa_be_wasm_resolve_body(al_nth(int64_t{4}, r), amap, thunks, nullptr),
+    xa_be_wasm_resolve_body_promo(al_nth(int64_t{4}, r), amap, thunks, pm, nullptr),
     np
   );
-  const auto fnm = al_nth(int64_t{0}, r);
   const auto res1 = [&]() -> AlVal {
     if (al_is_str(fnm) && al_string_eq_at(fnm, int64_t{0}, "__wasm_")) {
       return res0;
@@ -5954,7 +5964,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     al_nth(int64_t{1}, r),
     al_nth(int64_t{3}, r)
   );
-  const auto crev = xa_be_wasm_pcp_ext(xa_be_wasm_post_color_peep(al_head(cp)), np, stub_m);
+  const auto crev = xa_be_wasm_pcp_ext(xa_be_wasm_post_color_peep(al_head(cp)), np, stub_m, compact_p);
   const auto cmap = al_tail(cp);
   const auto lr = xa_be_wasm_relocal_freq(crev, np, al_nth(int64_t{3}, r));
   const auto nspec = al_if(al_is_pair(al_tail(al_tail(al_tail(al_tail(al_tail(r)))))), [&]() { return al_nth(int64_t{5}, r); }, [&]() { return nullptr; });
@@ -6002,7 +6012,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Worker inner loop finishing one LPT bucket of `(pos tidx rec)` items.
 // local
-[[nodiscard]] AlVal xa_be_wasm_finish_loop(auto items, auto amap, auto thunks, auto trap_fn, auto stub_m, auto acc) {
+[[nodiscard]] AlVal xa_be_wasm_finish_loop(auto items, auto amap, auto thunks, auto trap_fn, auto stub_m, auto promo_m, auto compact_p, auto acc) {
   if (al_is_null(items)) {
     return al_reverse(acc);
   } else {
@@ -6013,13 +6023,17 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       thunks,
       trap_fn,
       stub_m,
+      promo_m,
+      compact_p,
       al_cons(al_cons(al_nth(int64_t{0}, it), xa_be_wasm_finish_one(
         al_nth(int64_t{2}, it),
         al_nth(int64_t{1}, it),
         amap,
         thunks,
         trap_fn,
-        stub_m
+        stub_m,
+        promo_m,
+        compact_p
       )), acc)
     );
   }
@@ -6034,6 +6048,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     al_nth(int64_t{1}, sh),
     al_nth(int64_t{2}, sh),
     al_nth(int64_t{3}, sh),
+    al_nth(int64_t{4}, sh),
+    al_nth(int64_t{5}, sh),
     nullptr
   );
 }
@@ -6082,6 +6098,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   const auto total = al_nth(int64_t{4}, prep);
   const auto thunks = al_get(mc2, "thunks");
   const auto trap_fn = xa_be_wasm_fidx("rt_wasm_oob_trap", mc2);
+  const auto promo_m = al_get(mc2, "promo-m");
+  const auto compact_p = xa_be_wasm_o(mc2, "compact");
   const auto nw = xa_be_wasm_choose_workers(live_cnt, mc2);
   const auto live_pairs = [&]() -> AlVal {
     if ((live_cnt < int64_t{16}) || (nw <= int64_t{1})) {
@@ -6091,11 +6109,17 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         thunks,
         trap_fn,
         stub_m,
+        promo_m,
+        compact_p,
         nullptr
       );
     } else {
       const auto buckets = xa_air_opt_par_lpt_buckets(witems, nw);
-      const auto tasks = xa_air_opt_par_mk_tasks(buckets, al_list(amap, thunks, trap_fn, stub_m), nullptr);
+      const auto tasks = xa_air_opt_par_mk_tasks(
+        buckets,
+        al_list(amap, thunks, trap_fn, stub_m, promo_m, compact_p),
+        nullptr
+      );
       const auto res_vec = al_pmap(xa_be_wasm_finish_chunk, tasks);
       return xa_air_opt_par_merge_runs_idx(xa_be_wasm_par_collect_runs(res_vec, int64_t{0}, al_len(res_vec), nullptr));
     }

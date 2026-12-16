@@ -4366,13 +4366,7 @@ fn xa_air_rt_core_vec_io_part_4() -> Val {
                 ],
                 vec![sym("tailcall"), "rt_fatal_str", sym("msg")]
             ],
-            vec![sym("call-void"), "rt_restore_heap_regs"],
-            vec![sym("call-void"), "rt_write_cstr", 2, vec![sym("data"), "rt_d_err_pfx"]],
-            vec![sym("call-void"), "rt_write_cstr", 2, sym("msg")],
-            vec![sym("call-void"), "rt_write_cstr", 2, vec![sym("data"), "rt_d_nl"]],
-            vec![sym("call-void"), "rt_print_backtrace"],
-            vec![sym("sys-void"), sym("exit_group"), 1],
-            vec![sym("ret")]
+            vec![sym("tailcall"), "rt_fatal_str_ex", sym("msg"), 1]
         ],
         vec![
             sym("routine"),
@@ -4425,6 +4419,25 @@ fn xa_air_rt_core_vec_io_part_4() -> Val {
                 vec![sym("call-void"), "rt_print_backtrace"],
                 vec![sym("sys-void"), sym("exit_group"), 1],
                 vec![sym("ret")]
+            ]
+        ],
+        vec![
+            sym("routine"),
+            "rt_err_val",
+            vec![vec![sym("arg"), sym("val")]],
+            sym("->"),
+            None,
+            vec![sym("attrs"), sym("noguard"), sym("noreturn")],
+            vec![
+                sym("if"),
+                vec![sym("=="), vec![sym("and"), vec![sym("val->i64"), sym("arg")], 7], 2],
+                vec![sym("tailcall"), "rt_fatal_str_ex", sym("arg"), 1]
+            ],
+            vec![sym("call-void"), "rt_restore_heap_regs"],
+            vec![
+                sym("let"),
+                vec![vec![sym("s"), sym("val"), vec![sym("call"), "rt_b_format_sexp", sym("arg")]]],
+                vec![sym("tailcall"), "rt_fatal_str_ex", sym("s"), 1]
             ]
         ],
         vec![

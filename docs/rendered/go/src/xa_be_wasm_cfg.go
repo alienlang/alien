@@ -5100,14 +5100,24 @@ func xaBeWasmClrComposeLmap(ks any, cmap any, lmap any, np any) any {
 
 // Finish one live function record through resolve, peepholes, stub-folding, `pp-body-rw`, coloring, and relocal.
 // local
-func xaBeWasmFinishOne(r any, tidx any, amap any, thunks any, trapFn any, stubM any) any {
+func xaBeWasmFinishOne(r any, tidx any, amap any, thunks any, trapFn any, stubM any, promoM any, compactP any) any {
 	np := xaObjWasmLen(nth(1, r))
-	res0 := xaBeWasmPeepOpt(xaBeWasmResolveBody(nth(4, r), amap, thunks, nil), np)
 	fnm := nth(0, r)
+	pm := func() any {
+		if ((promoM == nil) ||
+			alEqual(fnm, "__wasm_rt_init") ||
+			alEqual(fnm, "xa_init_program") ||
+			alEqual(fnm, "rt_init_main_tc")) {
+			return nil
+		} else {
+			return promoM
+		}
+	}()
+	res0 := xaBeWasmPeepOpt(xaBeWasmResolveBodyPromo(nth(4, r), amap, thunks, pm, nil), np)
 	res1 := func() any { if (stringp(fnm) && alTruthy(stringEqAt(fnm, 0, "__wasm_"))) { return res0 }; return xaBeWasmPeepStubLoads(res0, stubM, (!(stringp(fnm) && alTruthy(stringEqAt(fnm, 0, "rt_"))))) }()
 	rw := xaObjWasmPpBodyRw(res1, np, nth(3, r), nth(2, r), trapFn)
 	cp := xaBeWasmColorLocalsMap(alHead(rw), np, nth(1, r), nth(3, r))
-	crev := xaBeWasmPcpExt(xaBeWasmPostColorPeep(alHead(cp)), np, stubM)
+	crev := xaBeWasmPcpExt(xaBeWasmPostColorPeep(alHead(cp)), np, stubM, compactP)
 	cmap := alTail(cp)
 	lr := xaBeWasmRelocalFreq(crev, np, nth(3, r))
 	nspec := func() any { if pairp(alTail(alTail(alTail(alTail(alTail(r)))))) { return nth(5, r) }; return nil }()
@@ -5155,7 +5165,7 @@ func xaBeWasmFinishPrep(recs any, idx any, thunkBase any, liveSeen any, mc any, 
 
 // Worker inner loop finishing one LPT bucket of `(pos tidx rec)` items.
 // local
-func xaBeWasmFinishLoop(items any, amap any, thunks any, trapFn any, stubM any, acc any) any {
+func xaBeWasmFinishLoop(items any, amap any, thunks any, trapFn any, stubM any, promoM any, compactP any, acc any) any {
 	if (items == nil) {
 		return reverse(acc)
 	} else {
@@ -5166,7 +5176,9 @@ func xaBeWasmFinishLoop(items any, amap any, thunks any, trapFn any, stubM any, 
 			thunks,
 			trapFn,
 			stubM,
-			alCons(alCons(nth(0, it), xaBeWasmFinishOne(nth(2, it), nth(1, it), amap, thunks, trapFn, stubM)), acc),
+			promoM,
+			compactP,
+			alCons(alCons(nth(0, it), xaBeWasmFinishOne(nth(2, it), nth(1, it), amap, thunks, trapFn, stubM, promoM, compactP)), acc),
 		)
 	}
 }
@@ -5174,7 +5186,16 @@ func xaBeWasmFinishLoop(items any, amap any, thunks any, trapFn any, stubM any, 
 // `pmap-vec` worker finishing one LPT chunk of live Wasm functions.
 func xaBeWasmFinishChunk(task any) any {
 	sh := alTail(task)
-	return xaBeWasmFinishLoop(alHead(task), nth(0, sh), nth(1, sh), nth(2, sh), nth(3, sh), nil)
+	return xaBeWasmFinishLoop(
+		alHead(task),
+		nth(0, sh),
+		nth(1, sh),
+		nth(2, sh),
+		nth(3, sh),
+		nth(4, sh),
+		nth(5, sh),
+		nil,
+	)
 }
 
 // Reassemble finished live records and empty stubs for dead records in exact `0..total-1` order.
@@ -5211,13 +5232,24 @@ func xaBeWasmFinishFuncsLivePar(recs any, idx any, thunkBase any, liveSeen any, 
 	total := nth(4, prep)
 	thunks := alGet(mc2, "thunks")
 	trapFn := xaBeWasmFidx("rt_wasm_oob_trap", mc2)
+	promoM := alGet(mc2, "promo-m")
+	compactP := xaBeWasmO(mc2, "compact")
 	nw := xaBeWasmChooseWorkers(liveCnt, mc2)
 	livePairs := func() any {
 		if ((liveCnt < 16) || (nw <= 1)) {
-			return xaBeWasmFinishLoop(xaAirOptParStripIdx(witems, nil), amap, thunks, trapFn, stubM, nil)
+			return xaBeWasmFinishLoop(
+				xaAirOptParStripIdx(witems, nil),
+				amap,
+				thunks,
+				trapFn,
+				stubM,
+				promoM,
+				compactP,
+				nil,
+			)
 		} else {
 			buckets := xaAirOptParLptBuckets(witems, nw)
-			tasks := xaAirOptParMkTasks(buckets, []any{amap, thunks, trapFn, stubM}, nil)
+			tasks := xaAirOptParMkTasks(buckets, []any{amap, thunks, trapFn, stubM, promoM, compactP}, nil)
 			resVec := pmapVec(xaBeWasmFinishChunk, tasks)
 			return xaAirOptParMergeRunsIdx(xaBeWasmParCollectRuns(resVec, 0, alLen(resVec), nil))
 		}

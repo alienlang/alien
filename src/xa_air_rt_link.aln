@@ -109,7 +109,7 @@
       (xa-air-rt-add-tramp-flat s (fx+ sp 1) n (xa-sb-put nm (list nm nil ar) m)))))
 
 (def xa-air-rt-add-tramp-lbls (m)
-  (let ((s "rt_gc_entry:0 rt_call_clo:3 rt_call_clo_vec:2 rt_b_xa_try:1 rt_unwind_return:1 rt_clone_thread:4 rt_jit_invoke_tramp:7 rt_sb_longjmp:1 rt_lib_run_init_on_tc:1 xa_init_program:0 rt_sha256_blocks_shani:3 rt_crc32c_hw:3 rt_x64_detect_avx2_fma:0 rt_x64_detect_avx512vl_dq:0 rt_x64_detect_sse41:0 rt_x64_detect_sha_ni:0 rt_aead_hw_probe:1 rt_aead_aes128_ecb_hw:1 rt_aead_aes256_ecb_hw:1 rt_aead_aes_ecb_hw:1 rt_aead_aes128_cbcmac_hw:1 rt_aead_aes128_ctr_hw:1 rt_aead_chacha20_block_hw:1 rt_aead_chacha20_xor_hw:1 rt_aead_aes128_gcm_hw:1 rt_aead_aes256_gcm_hw:1 rt_aead_aes128_gcm_fast_hw:1 rt_aead_aes256_gcm_fast_hw:1 rt_aead_chacha20_avx2:1 rt_aead_chacha20_avx512:1 rt_aead_aes256_gcm_siv_hw:1 rt_argon2_fill_block_avx512:4 rt_argon2_fill_block_avx2:4 rt_sha512_hw_probe:1 rt_sha512_blocks_hw:4 rt_sha512_blocks_avx512:4 rt_pqc_hw_probe:1 rt_keccak4x_hw:2 rt_keccak1x_hw:2 rt_keccak1x_avx512:2 rt_keccak1x_absorb_avx512:5 rt_pqmul_avx2:6 rt_ntt_avx2:4 rt_ecc_hw_probe:1 rt_fe25519_mul_hw:3 rt_fe25519_sq_hw:3 rt_p256_mont_mul_hw:3 rt_p256_mont_sq_hw:3 rt_fe25519_add_hw:3 rt_fe25519_sub_hw:3 rt_p256_add_hw:3 rt_p256_sub_hw:3 rt_p256_dbl_hw:2 rt_p256_madd_hw:4 rt_fe25519_ed_dbl_hw:3 rt_fe25519_ed_add_hw:4 rt_ecc_lookup_hw:5 rt_p384_mont_mul_hw:3 rt_p384_mont_sq_hw:3 rt_p384_add_hw:3 rt_p384_sub_hw:3 rt_p384_lookup_hw:4 rt_modexp_hw_probe:1 rt_mont_mul_hw:6 rt_mont_sqr_hw:6 rt_mont_gather_hw:4 rt_mont_rmodn_hw:4 rt_ffi_bmi2_probe:1 rt_ffi_leb128_dec_bmi2:5 rt_ffi_leb128_enc_bmi2:5 "))
+  (let ((s "rt_gc_entry:0 rt_call_clo:3 rt_call_clo_vec:2 rt_b_xa_try:1 rt_unwind_return:1 rt_clone_thread:4 rt_jit_invoke_tramp:7 rt_sb_longjmp:1 rt_lib_run_init_on_tc:1 rt_lib_run_trim_gc_on_tc:1 xa_init_program:0 rt_sha256_blocks_shani:3 rt_crc32c_hw:3 rt_x64_detect_avx2_fma:0 rt_x64_detect_avx512vl_dq:0 rt_x64_detect_sse41:0 rt_x64_detect_sha_ni:0 rt_aead_hw_probe:1 rt_aead_aes128_ecb_hw:1 rt_aead_aes256_ecb_hw:1 rt_aead_aes_ecb_hw:1 rt_aead_aes128_cbcmac_hw:1 rt_aead_aes128_ctr_hw:1 rt_aead_chacha20_block_hw:1 rt_aead_chacha20_xor_hw:1 rt_aead_aes128_gcm_hw:1 rt_aead_aes256_gcm_hw:1 rt_aead_aes128_gcm_fast_hw:1 rt_aead_aes256_gcm_fast_hw:1 rt_aead_chacha20_avx2:1 rt_aead_chacha20_avx512:1 rt_aead_aes256_gcm_siv_hw:1 rt_argon2_fill_block_avx512:4 rt_argon2_fill_block_avx2:4 rt_sha512_hw_probe:1 rt_sha512_blocks_hw:4 rt_sha512_blocks_avx512:4 rt_pqc_hw_probe:1 rt_keccak4x_hw:2 rt_keccak1x_hw:2 rt_keccak1x_avx512:2 rt_keccak1x_absorb_avx512:5 rt_pqmul_avx2:6 rt_ntt_avx2:4 rt_ecc_hw_probe:1 rt_fe25519_mul_hw:3 rt_fe25519_sq_hw:3 rt_p256_mont_mul_hw:3 rt_p256_mont_sq_hw:3 rt_fe25519_add_hw:3 rt_fe25519_sub_hw:3 rt_p256_add_hw:3 rt_p256_sub_hw:3 rt_p256_dbl_hw:2 rt_p256_madd_hw:4 rt_fe25519_ed_dbl_hw:3 rt_fe25519_ed_add_hw:4 rt_ecc_lookup_hw:5 rt_p384_mont_mul_hw:3 rt_p384_mont_sq_hw:3 rt_p384_add_hw:3 rt_p384_sub_hw:3 rt_p384_lookup_hw:4 rt_modexp_hw_probe:1 rt_mont_mul_hw:6 rt_mont_sqr_hw:6 rt_mont_gather_hw:4 rt_mont_rmodn_hw:4 rt_ffi_bmi2_probe:1 rt_ffi_leb128_dec_bmi2:5 rt_ffi_leb128_enc_bmi2:5 "))
     (xa-air-rt-add-tramp-flat s 0 (len s) m)))
 
 ;; True when `target` (string or target descriptor) uses x86-64 SysV ABI (where hand-assembled AEAD/ECC/ModExp HW leaves are linked).
@@ -417,6 +417,8 @@
     ((equal kind "stack") "rt_sb_stack_err")
     ((equal kind "fuel") "rt_sandbox_fuel_err")
     ((equal kind "oom") "rt_gc_oom")
+    ((equal kind "match_arity") "rt_err_match_arity")
+    ((equal kind "match_fail") "rt_err_match_fail")
     (t "rt_err_type")))
 
 ;; Adds both the underlying builtin function and rt_clo_* label referenced by an h.clo.new callee.
@@ -570,7 +572,10 @@
          (if (pairp args)
            (let* ((k0 (xa-air-v-op-arg1 (car args)))
                   (kind (if (stringp k0) k0 (str k0))))
-             (cons (if (equal kind "user") "rt_b_error" (xa-air-rt-trap-label kind)) acc))
+             (cons (if (equal kind "user")
+                     (if (fx= (xa-list-len args) 2) "rt_err_val" "rt_b_error")
+                     (xa-air-rt-trap-label kind))
+                   acc))
            acc))
         ((equal op "unreachable") (cons "rt_err_type" acc))
         (t acc)))))
@@ -946,7 +951,10 @@
              ((equal hd "trap")
               (let ((kind (xa-air-rt-kw-str (nth 1 form))))
                 (xa-air-rt-raw-scan-body rem target bclo-tbl
-                  (cons (if (equal kind "user") "rt_b_error" (xa-air-rt-trap-label kind)) acc))))
+                  (cons (if (equal kind "user")
+                          (if (fx= (xa-list-len form) 3) "rt_err_val" "rt_b_error")
+                          (xa-air-rt-trap-label kind))
+                        acc))))
              (t
               (xa-air-rt-raw-scan-body (xa-obj-wasm-bs (cdr form) rem) target bclo-tbl acc)))))))))
 
@@ -966,7 +974,10 @@
                (body-m1 (xa-sb-put nm body body-m))
                (alias-m1 (xa-air-rt-shake-reg-attr-aliases attrs nm (xa-sb-put nm nm alias-m)))
                (sigs1 (xa-sb-put nm rets sigs))
-               (err1 (if (and (fx>= (len nm) 7) (equal (sub nm 0 7) "rt_err_"))
+               (err1 (if (and (fx>= (len nm) 7) (equal (sub nm 0 7) "rt_err_")
+                              (not (equal nm "rt_err_val"))
+                              (not (equal nm "rt_err_match_arity"))
+                              (not (equal nm "rt_err_match_fail")))
                        (cons nm err-acc)
                        err-acc))
                (lbl-m1 (xa-air-rt-reg-entry-aliases attrs arity

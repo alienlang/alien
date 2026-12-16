@@ -1033,7 +1033,12 @@ xa_be_a64_term_stage_need(Term) ->
                     false -> case (Op =:= "trap") of
                         true -> case ((is_list(Args) andalso Args =/= []) andalso
                             (al_str(xa_air_v_op_arg1(al_car(Args))) =:= "user")) of
-                            true -> xa_be_a64_max2(0, al_wrap((xa_list_len(Args) - 1)));
+                            true ->
+                                Na = al_wrap((xa_list_len(Args) - 1)),
+                                case (Na =:= 1) of
+                                    true -> 0;
+                                    false -> xa_be_a64_max2(0, Na)
+                                end;
                             false -> 0
                         end;
                         false -> 0
@@ -3716,13 +3721,17 @@ end))),
                     end
                 end;
                 false -> case al_truthy(UserTrapP) of
-                    true -> Tneed_2 = xa_be_a64_max2(0, al_wrap((xa_list_len(TmArgs) - 1))),
-                    [
-                        xa_be_a64_max2(al_nth(0, Sc1), Tneed_2),
-                        true,
-                        al_nth(2, Sc1),
-                        xa_be_a64_call_use_put(al_nth(3, Sc1), "rt_b_error", 3)
-                    ];
+                    true -> Na = al_wrap((xa_list_len(TmArgs) - 1)),
+                    case (Na =:= 1) of
+                        true -> [al_nth(0, Sc1), true, al_nth(2, Sc1), xa_be_a64_call_use_put(al_nth(3, Sc1), "rt_err_val", 1)];
+                        false ->
+                            [
+                                xa_be_a64_max2(al_nth(0, Sc1), xa_be_a64_max2(0, Na)),
+                                true,
+                                al_nth(2, Sc1),
+                                xa_be_a64_call_use_put(al_nth(3, Sc1), "rt_b_error", 3)
+                            ]
+                    end;
                     false -> case al_truthy(CretP) of
                         true -> [
                             al_nth(0, Sc1),

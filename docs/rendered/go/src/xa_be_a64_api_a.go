@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 149 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 155 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -156,6 +156,7 @@ func alStr(x any) string {
 		return ""
 	}
 }
+func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
@@ -1886,19 +1887,25 @@ func xaBeA64StripSvNomv(ir any, airFn any) any {
 	}
 }
 
-// True when `fn` omits return `mv_count = 0` clears (`raw-mv`, `sv-nomv`, `sv-nomv-a64`, or `sv-clean-x64`), so it must not enter `sv-m`.
+// True when `fn` omits return `mv_count = 0` clears (`raw-mv`, `no-tc`, `sv-nomv`, `sv-nomv-a64`, or `sv-clean-x64`),
+// so callers must not assume `gs:[224] == 0` on return.
 func xaAirFnNoSvClearP(fn any) any {
 	attrs := xaAirFnAttrs(fn)
 	return alOr(
 		xaAirIntFnRawMvP(fn),
 		func() any {
 			return alOr(
-				xaAirVHasAttrP(attrs, "sv-nomv"),
+				xaAirVHasAttrP(attrs, "no-tc"),
 				func() any {
 					return alOr(
-						xaAirVHasAttrP(attrs, "sv-nomv-a64"),
+						xaAirVHasAttrP(attrs, "sv-nomv"),
 						func() any {
-							return xaAirVHasAttrP(attrs, "sv-clean-x64")
+							return alOr(
+								xaAirVHasAttrP(attrs, "sv-nomv-a64"),
+								func() any {
+									return xaAirVHasAttrP(attrs, "sv-clean-x64")
+								},
+							)
 						},
 					)
 				},
@@ -5368,6 +5375,210 @@ func xaBeA64NeonF32QuietFn(fn any) any {
 			map[any]any{},
 		)
 		return xaAirOptRebuildFn(fn, xaAirListToVec(xaBeA64W256OutBlks(blocks, bmap, 0, nb, nil)))
+	}
+}
+
+// True when `tgt` is a zero-argument noreturn AArch64 runtime trap symbol safe for per-function cold stub dedup.
+func xaBeA64ZeroArgTrapP(tgt any) any {
+	return (stringp(tgt) &&
+		(alEqual(tgt, "rt_err_type") ||
+			alEqual(tgt, "rt_err_pair") ||
+			alEqual(tgt, "rt_err_not_num") ||
+			alEqual(tgt, "rt_err_not_str") ||
+			alEqual(tgt, "rt_err_not_vec") ||
+			alEqual(tgt, "rt_err_notfn") ||
+			alEqual(tgt, "rt_prim_oob") ||
+			alEqual(tgt, "rt_div_zero") ||
+			alEqual(tgt, "rt_err_arity") ||
+			alEqual(tgt, "rt_err_i64raw_ovf") ||
+			alEqual(tgt, "rt_sb_cap_err") ||
+			alEqual(tgt, "rt_sb_stack_err") ||
+			alEqual(tgt, "rt_err_match_arity") ||
+			alEqual(tgt, "rt_err_match_fail") ||
+			alEqual(tgt, "rt_sandbox_fuel_err") ||
+			alEqual(tgt, "rt_gc_oom")))
+}
+
+// True when `ins` is a dead pure caller-saved scratch move into `x0..x17` before a 0-arg noreturn trap.
+// local
+func xaBeA64DtsDeadArgP(ins any) any {
+	op := alHead(ins)
+	return ((alEq(op, alSym("mov-rr")) ||
+			alEq(op, alSym("movz")) ||
+			alEq(op, alSym("movn")) ||
+			alEq(op, alSym("movk"))) &&
+		numberp(nth(1, ins)) &&
+		(nth(1, ins) >= 0) &&
+		(nth(1, ins) <= 17))
+}
+
+// Match `[0..6 dead x0..x17 moves] + [(stp-pre 29 30 31 -2) (mov-rr 29 31)] + (bl zero-arg-trap) + (brk 0)` at `xs`;
+// returns `(list key clean-body rest-after-brk had-dead-p)` or nil.
+// local
+func xaBeA64DtsMatch(xs any, n any) any {
+	if ((xs == nil) || (n > 6)) {
+		return nil
+	} else if (alEq(alHead(alHead(xs)), alSym("bl")) &&
+		alTruthy(xaBeA64ZeroArgTrapP(nth(1, alHead(xs)))) &&
+		pairp(alTail(xs)) &&
+		alEqual(alHead(alTail(xs)), []any{alSym("brk"), 0})) {
+		return []any{
+			alCat("t:", nth(1, alHead(xs))),
+			[]any{alHead(xs), []any{alSym("brk"), 0}},
+			alTail(alTail(xs)),
+			(n > 0),
+		}
+	} else if (alEqual(alHead(xs), []any{alSym("stp-pre"), 29, 30, 31, -2}) &&
+		pairp(alTail(xs)) &&
+		alEqual(alHead(alTail(xs)), []any{alSym("mov-rr"), 29, 31}) &&
+		pairp(alTail(alTail(xs))) &&
+		alEq(alHead(nth(2, xs)), alSym("bl")) &&
+		alTruthy(xaBeA64ZeroArgTrapP(nth(1, nth(2, xs)))) &&
+		pairp(alTail(alTail(alTail(xs)))) &&
+		alEqual(nth(3, xs), []any{alSym("brk"), 0})) {
+		return []any{
+			alCat("ft:", nth(1, nth(2, xs))),
+			[]any{
+				[]any{alSym("stp-pre"), 29, 30, 31, -2},
+				[]any{alSym("mov-rr"), 29, 31},
+				nth(2, xs),
+				[]any{alSym("brk"), 0},
+			},
+			alTail(alTail(alTail(alTail(xs)))),
+			(n > 0),
+		}
+	} else if alTruthy(xaBeA64DtsDeadArgP(alHead(xs))) {
+		return xaBeA64DtsMatch(alTail(xs), alWrap((n + 1)))
+	} else {
+		return nil
+	}
+}
+
+// Scan `xs` for duplicate or dead-arg-prefixed unreachable-by-fallthrough local-labeled 0-arg cold trap stubs;
+// returns `(cons dup-m clean-m)` where `dup-m` maps `L_dup -> L_canon` and `clean-m` marks canonical stubs to strip.
+// local
+func xaBeA64DtsScan(xs any, prevNf any, nonbrM any, seen any, dupM any, cleanM any) any {
+	if (xs == nil) {
+		return alCons(dupM, cleanM)
+	} else {
+		ins := alHead(xs)
+		op := alHead(ins)
+		r1 := alTail(xs)
+		if (alTruthy(prevNf) &&
+			alEq(op, alSym("lbl")) &&
+			alTruthy(xaBeX64PeepLocalLblP(nth(1, ins))) &&
+			(!(alHas(nonbrM, nth(1, ins))))) {
+			mt := xaBeA64DtsMatch(r1, 0)
+			if (mt == nil) {
+				return xaBeA64DtsScan(r1, nil, nonbrM, seen, dupM, cleanM)
+			} else {
+				lbl := nth(1, ins)
+				c := alGet(seen, nth(0, mt))
+				if (c == nil) {
+					return xaBeA64DtsScan(
+						nth(2, mt),
+						true,
+						nonbrM,
+						alPut(seen, nth(0, mt), lbl),
+						dupM,
+						func() any { if alTruthy(nth(3, mt)) { return alPut(cleanM, lbl, nth(1, mt)) }; return cleanM }(),
+					)
+				} else {
+					return xaBeA64DtsScan(nth(2, mt), true, nonbrM, seen, alPut(dupM, lbl, c), cleanM)
+				}
+			}
+		} else {
+			return xaBeA64DtsScan(
+				r1,
+				(alEq(op, alSym("b")) ||
+					alEq(op, alSym("b-far")) ||
+					alEq(op, alSym("ret")) ||
+					alEq(op, alSym("brk"))),
+				nonbrM,
+				seen,
+				dupM,
+				cleanM,
+			)
+		}
+	}
+}
+
+// Rewrite branch targets via `dup-m`, drop duplicate 0-arg trap stubs, and strip dead arg moves on canonical stubs.
+// local
+func xaBeA64DtsRw(xs any, dupM any, cleanM any, acc any) any {
+	if (xs == nil) {
+		return reverse(acc)
+	} else {
+		ins := alHead(xs)
+		op := alHead(ins)
+		r1 := alTail(xs)
+		if (alEq(op, alSym("lbl")) && alHas(dupM, nth(1, ins))) {
+			mt := xaBeA64DtsMatch(r1, 0)
+			if (mt == nil) {
+				return xaBeA64DtsRw(r1, dupM, cleanM, alCons(ins, acc))
+			} else {
+				return xaBeA64DtsRw(nth(2, mt), dupM, cleanM, acc)
+			}
+		} else if (alEq(op, alSym("lbl")) && alHas(cleanM, nth(1, ins))) {
+			mt := xaBeA64DtsMatch(r1, 0)
+			if (mt == nil) {
+				return xaBeA64DtsRw(r1, dupM, cleanM, alCons(ins, acc))
+			} else {
+				return xaBeA64DtsRw(nth(2, mt), dupM, cleanM, xaRevPrepend(nth(1, mt), alCons(ins, acc)))
+			}
+		} else if (alEq(op, alSym("b")) || alEq(op, alSym("b-far"))) {
+			h := alGet(dupM, nth(1, ins))
+			return xaBeA64DtsRw(
+				r1,
+				dupM,
+				cleanM,
+				alCons(func() any { if (h == nil) { return ins }; return []any{op, h} }(), acc),
+			)
+		} else if (alEq(op, alSym("bcond")) ||
+			alEq(op, alSym("bcond-far")) ||
+			alEq(op, alSym("cbz")) ||
+			alEq(op, alSym("cbz-far")) ||
+			alEq(op, alSym("cbnz")) ||
+			alEq(op, alSym("cbnz-far"))) {
+			h := alGet(dupM, nth(2, ins))
+			return xaBeA64DtsRw(
+				r1,
+				dupM,
+				cleanM,
+				alCons(func() any { if (h == nil) { return ins }; return []any{op, nth(1, ins), h} }(), acc),
+			)
+		} else if (alEq(op, alSym("tbz")) ||
+			alEq(op, alSym("tbz-far")) ||
+			alEq(op, alSym("tbnz")) ||
+			alEq(op, alSym("tbnz-far"))) {
+			h := alGet(dupM, nth(3, ins))
+			return xaBeA64DtsRw(
+				r1,
+				dupM,
+				cleanM,
+				alCons(func() any { if (h == nil) { return ins }; return []any{op, nth(1, ins), nth(2, ins), h} }(), acc),
+			)
+		} else {
+			return xaBeA64DtsRw(r1, dupM, cleanM, alCons(ins, acc))
+		}
+	}
+}
+
+// Late AArch64 MIR trap-stub deduplication (after shrink-wrap / post-peep): strips dead caller-saved arg setup moves
+// before 0-arg noreturn traps and folds duplicate cold stubs per handler-free function.
+func xaBeA64DedupTrapStubs(ir any) any {
+	if ((ir == nil) ||
+		(xaBeA64IrCountOpLoop(ir, alSym("brk"), 0) < 2) ||
+		alTruthy(xaBeA64PeepHasCatchTopP(ir))) {
+		return ir
+	} else {
+		nonbrM := xaBeA64PeepTrapNonbrRefs(ir, map[any]any{})
+		sc := xaBeA64DtsScan(ir, nil, nonbrM, map[any]any{}, map[any]any{}, map[any]any{})
+		if ((alLen(alHead(sc)) == 0) && (alLen(alTail(sc)) == 0)) {
+			return ir
+		} else {
+			return xaBeA64DtsRw(ir, alHead(sc), alTail(sc), nil)
+		}
 	}
 }
 

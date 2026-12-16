@@ -2317,6 +2317,12 @@ fun xaBeX64TrapLabel(kind: Any?): Any? {
         "oom" -> {
             return "rt_gc_oom"
         }
+        "match_arity" -> {
+            return "rt_err_match_arity"
+        }
+        "match_fail" -> {
+            return "rt_err_match_fail"
+        }
         else -> {
             return "rt_err_type"
         }
@@ -2568,30 +2574,7 @@ fun xaBeX64LowerTermTrap(bid: Any?, args: Any?, airFn: Any?, locMap: Any?, vmap:
             return xaBeX64LeafBailLower(dataMap, xaAirBlkName(xaAirVBlkAt(xaAirFnBlocks(airFn), bid)), st)
         }
         kind == "user" -> {
-            val targs = args.second
-            val argc = xaListLen(targs)
-            val st1 = xaBeX64StageArgvLoop(targs, 0L, argc, fr, locMap, vmap, dataMap, st)
-            val st2 = run {
-                if (argc > 0L &&
-                    xaBeX64FrCountedP(fr) != null &&
-                    (xaCmodO2P(nth(2L, st1))) != null &&
-                    xaBeX64FrNTot(fr) <= 50L &&
-                    run {
-                        val fblks = xaAirFnBlocks(airFn)
-                        !((xaAirRaBlocksHaveHandlerP(fblks, 0L, xaAirVNblks(fblks))) != null)
-                    }) {
-                    xaBeX64EmitNilGcRange(xaListLen(xaBeX64FrSavedRoots(fr)), xaBeX64FrStageStart(fr), st1)
-                } else {
-                    st1
-                }
-            }
-            val __th_1 = st2
-            val __th_2 = xaBeX64Emit(listOf(4L, 7L, argc), __th_1)
-            val __th_3 = xaBeX64Emit(
-                if (argc == 0L) listOf(4L, 6L, 0L) else listOf(14L, 6L, 5L, xaBeX64StageArgvOff(fr, argc)),
-                __th_2
-            )
-            return xaBeX64EmitTrapCall("rt_b_error", fr, __th_3)
+            return xaBeX64LowerTermTrapUser(args.second, airFn, locMap, vmap, fr, dataMap, st)
         }
         (kind == "i64" && pairp(args.second)) -> {
             val __th_1 = st

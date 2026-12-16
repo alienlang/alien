@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 191 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 202 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -301,8 +301,20 @@ def xa_be_wasm_mem_plan(image_pages, wasi, imports, mc):
     else:
         return [init_pages, max_pages, imp_mem]
 
-# Whole 64 KiB pages the runtime maps above the static image while it starts (rt_init_main_tc): the --gc-size
-# nursery (when uses-heap) plus the symbol table (4 KiB under --wasm-embedded, 135168 B otherwise, when uses-syms).
+# Sum exact startup perm-slab bytes needed by `rt_init_syms_wasm` across `xsyms` (`32 + ((len + 24) & -8)` per symbol).
+# local
+def xa_be_wasm_init_sym_slab_bytes(xsyms, acc):
+    if (xsyms is None):
+        return acc
+    else:
+        e = head(xsyms)
+        nm = (tail(e) if pairp(e) else "")
+        n = (al_len(nm) if stringp(nm) else 0)
+        return xa_be_wasm_init_sym_slab_bytes(tail(xsyms), al_wrap((acc + al_wrap((32 + (al_wrap((n + 24)) & -8))))))
+
+# Whole 64 KiB pages the runtime maps above the static image while it starts (rt_init_main_tc + rt_init_syms_wasm):
+# the --gc-size nursery (when uses-heap), the symbol table (4 KiB under --wasm-embedded, 135168 B otherwise, when
+# uses-syms), and the page-rounded startup permanent symbol slab.
 def xa_be_wasm_init_heap_pages(mc):
     caps = mc.get("caps")
     use_h = (al_bool((caps is None)) or al_bool((not (caps.get("uses-heap") is None))))
@@ -310,11 +322,21 @@ def xa_be_wasm_init_heap_pages(mc):
     nb = xa_be_wasm_mg(mc, "nursery")
     h_b = ((nb if numberp(nb) else 4194304) if al_truthy(use_h) else 0)
     s_b = ((4096 if al_truthy(xa_be_wasm_o(mc, "embedded")) else 135168) if al_truthy(use_s) else 0)
-    tot = al_wrap((h_b + s_b))
-    if (tot <= 0):
-        return 0
-    else:
-        return al_div(al_wrap((tot + 65535)), 65536)
+    cm = mc.get("cmod")
+    syms = (
+        None
+        if (not al_truthy(use_s))
+        else (
+            mc.get("live-syms")
+            if ("live-syms" in mc)
+            else (None if (cm is None) else xa_cmod_xcmsymord(cm))
+        )
+    )
+    slab_b = (xa_be_wasm_init_sym_slab_bytes(syms, 0) if al_truthy(use_s) else 0)
+    nur_p = (0 if (h_b <= 0) else al_div(al_wrap((h_b + 65535)), 65536))
+    sym_p = (0 if (s_b <= 0) else al_div(al_wrap((s_b + 65535)), 65536))
+    slab_p = (0 if (slab_b <= 0) else al_div(al_wrap((slab_b + 65535)), 65536))
+    return al_wrap((nur_p + al_wrap((sym_p + slab_p))))
 
 # True when an import entry of `imps` (`(module field ...)`) is `env.<field>`.
 def xa_be_wasm_env_import_p(imps, field):
@@ -1496,6 +1518,161 @@ def xa_be_wasm_quotes_refs(quos, mod, ref):
 
 # Generate compact `xa_init_program`: loops over packed symbol/BigInt blobs and initializes only live quotes/tops.
 # Records `(live-syms live-bigs live-quos has-init)` in `mc3`; returns `(cons record mc3)`.
+# Count `(0 3 41 (a32 lbl 0))` loads of `"rt_val_t"`, `"rt_val_empty_str"`, and `"xsym_*"` inside reversed body `rev`.
+# local
+def xa_be_wasm_promo_scan_body(rev, m):
+    if ((rev is None) or
+        (tail(rev) is None) or
+        (tail(tail(rev)) is None) or
+        (tail(tail(tail(rev))) is None)):
+        return m
+    else:
+        b0 = head(rev)
+        b1 = head(tail(rev))
+        b2 = nth(2, rev)
+        a3 = nth(3, rev)
+        if (al_equal(b0, 0) and
+            al_equal(b1, 3) and
+            al_equal(b2, 41) and
+            pairp(a3) and
+            al_eq(head(a3), sym("a32")) and
+            al_equal(nth(2, a3), 0) and
+            al_truthy((
+                lambda lbl:
+                    (
+                        (
+                            True
+                            if al_equal(lbl, "rt_val_t")
+                            else (True if al_equal(lbl, "rt_val_empty_str") else string_eq_at(lbl, 0, "xsym_"))
+                        )
+                        if stringp(lbl)
+                        else None
+                    )
+            )(nth(1, a3)))):
+            lbl = nth(1, a3)
+            c0 = m.get(lbl)
+            return xa_be_wasm_promo_scan_body(tail(tail(tail(tail(rev)))), map_put(m, lbl, (1 if (c0 is None) else al_wrap((c0 + 1)))))
+        else:
+            return xa_be_wasm_promo_scan_body(tail(rev), m)
+
+# Scan a list of compiled Wasm function records `recs` counting promotable cell loads.
+# local
+def xa_be_wasm_promo_scan_recs(recs, m):
+    if (recs is None):
+        return m
+    else:
+        r = head(recs)
+        nm = nth(0, r)
+        if (al_equal(nm, "__wasm_rt_init") or
+            al_equal(nm, "xa_init_program") or
+            al_equal(nm, "rt_init_main_tc")):
+            return xa_be_wasm_promo_scan_recs(tail(recs), m)
+        else:
+            return xa_be_wasm_promo_scan_recs(tail(recs), xa_be_wasm_promo_scan_body(nth(4, r), m))
+
+# Collect `((-cnt . lbl) . lbl)` entries for `xsym_*` labels occurring `>= 3` times.
+# local
+def xa_be_wasm_promo_sym_ents(ks, cnt_m, acc):
+    if (ks is None):
+        return acc
+    else:
+        k = head(ks)
+        c = cnt_m.get(k)
+        return xa_be_wasm_promo_sym_ents(tail(ks), cnt_m, (
+            cons(cons(cons(al_wrap((0 - c)), k), k), acc)
+            if (al_truthy(string_eq_at(k, 0, "xsym_")) and (not (c is None)) and (c >= 3))
+            else acc
+        ))
+
+# Deterministic comparator on `((-cnt . lbl) . lbl)`: highest frequency first, then label name ascending.
+# local
+def xa_be_wasm_promo_lt(a, b):
+    ka = head(a)
+    kb = head(b)
+    return (
+        True
+        if (head(ka) < head(kb))
+        else (
+            xa_be_wasm_str_lt(tail(ka), tail(kb), 0, al_len(tail(ka)), al_len(tail(kb)))
+            if al_num_eq(head(ka), head(kb))
+            else None
+        )
+    )
+
+# Insert `e` into a descending-priority list `top` capped at `lim` elements (strictly O(lim) = O(1) for lim=30).
+# local
+def xa_be_wasm_promo_ins_k(e, top, lim, acc):
+    if (lim <= 0):
+        return reverse(acc)
+    elif (top is None):
+        return reverse(cons(e, acc))
+    elif al_truthy(xa_be_wasm_promo_lt(e, head(top))):
+        return xa_be_wasm_promo_take_k(top, al_wrap((lim - 1)), cons(e, acc))
+    else:
+        return xa_be_wasm_promo_ins_k(e, tail(top), al_wrap((lim - 1)), cons(head(top), acc))
+
+# Append at most `lim` elements from `xs` onto reversed accumulator `acc` and reverse.
+# local
+def xa_be_wasm_promo_take_k(xs, lim, acc):
+    if ((lim <= 0) or (xs is None)):
+        return reverse(acc)
+    else:
+        return xa_be_wasm_promo_take_k(tail(xs), al_wrap((lim - 1)), cons(head(xs), acc))
+
+# Select the top `lim` (30) symbol candidates in one O(S * lim) = O(S) pass without sorting all S symbols.
+# local
+def xa_be_wasm_promo_top_k(es, lim, top):
+    if (es is None):
+        return top
+    else:
+        return xa_be_wasm_promo_top_k(tail(es), lim, xa_be_wasm_promo_ins_k(head(es), top, lim, None))
+
+# Assign consecutive Wasm global indices `gidx..` to at most `rem` sorted `xsym_*` entries.
+# local
+def xa_be_wasm_promo_assign_syms(es, rem, gidx, pm, ps_rev):
+    if ((es is None) or (rem <= 0)):
+        return [gidx, pm, reverse(ps_rev)]
+    else:
+        lbl = tail(head(es))
+        return xa_be_wasm_promo_assign_syms(tail(es), al_wrap((rem - 1)), al_wrap((gidx + 1)), map_put(pm, lbl, gidx), cons(cons(lbl, gidx), ps_rev))
+
+# Build `--wasm-compact` global promotion plan for `rt_val_t`, `rt_val_empty_str`, and top-30 frozen `xsym_*` slots;
+# stores `"promo-m"`, `"promo-rt"`, `"promo-syms"`, and `"promo-n"` on `mc`.
+def xa_be_wasm_build_promo_plan(recs, mc):
+    if (not al_truthy(xa_be_wasm_o(mc, "compact"))):
+        return mc
+    else:
+        cnt_m = xa_be_wasm_promo_scan_recs(recs, {})
+        gbase = al_wrap(((30 if al_truthy(xa_be_wasm_has_tg_p(mc)) else 28) + (6 if al_truthy(xa_be_wasm_has_imp_p(mc)) else 0)))
+        has_t = (lambda c: (al_bool((not (c is None))) and al_bool((c >= 2))))(cnt_m.get("rt_val_t"))
+        has_e = (lambda c: (al_bool((not (c is None))) and al_bool((c >= 2))))(cnt_m.get("rt_val_empty_str"))
+        g1 = (al_wrap((gbase + 1)) if al_truthy(has_t) else gbase)
+        pm1 = (map_put({}, "rt_val_t", gbase) if al_truthy(has_t) else {})
+        pr1 = ([cons("rt_val_t", gbase)] if al_truthy(has_t) else None)
+        g2 = (al_wrap((g1 + 1)) if al_truthy(has_e) else g1)
+        pm2 = (map_put(pm1, "rt_val_empty_str", g1) if al_truthy(has_e) else pm1)
+        pr2 = (cons(cons("rt_val_empty_str", g1), pr1) if al_truthy(has_e) else pr1)
+        syme = xa_be_wasm_promo_sym_ents(map_keys(cnt_m), cnt_m, None)
+        syms_s = (None if (syme is None) else xa_be_wasm_promo_top_k(syme, 30, None))
+        sr = xa_be_wasm_promo_assign_syms(syms_s, 30, g2, pm2, None)
+        tot = al_wrap((nth(0, sr) - gbase))
+        if al_num_eq(tot, 0):
+            return mc
+        else:
+            __th_1 = mc
+            __th_2 = xa_be_wasm_mput("promo-m", nth(1, sr), __th_1)
+            __th_3 = xa_be_wasm_mput("promo-rt", reverse(pr2), __th_2)
+            __th_4 = xa_be_wasm_mput("promo-syms", nth(2, sr), __th_3)
+            return xa_be_wasm_mput("promo-n", tot, __th_4)
+
+# Emit `global.set G (i64.load (addr32 lbl))` initialization sequence for each `(lbl . gidx)` pair in `ps`.
+def xa_be_wasm_emit_promo_inits(ps, acc):
+    if (ps is None):
+        return acc
+    else:
+        p = head(ps)
+        return xa_be_wasm_emit_promo_inits(tail(ps), xa_obj_wasm_global_set(tail(p), xa_obj_wasm_mem(41, 3, 0, xa_be_wasm_addr32(head(p), 0, acc))))
+
 def xa_be_wasm_gen_init_program_diet(top_fn, recs, mc0):
     ref0 = xa_be_wasm_recs_data_lbls(recs, {})
     cm0 = mc0.get("cmod")
@@ -1559,7 +1736,10 @@ def xa_be_wasm_gen_init_program_diet(top_fn, recs, mc0):
                                 lambda __th_3:
                                     (
                                         lambda __th_4:
-                                            xa_obj_wasm_call(xa_be_wasm_fidx("rt_init_syms_wasm", mc1), __th_4)
+                                            (
+                                                lambda __th_5:
+                                                    xa_be_wasm_emit_promo_inits(mc1.get("promo-syms"), __th_5)
+                                            )(xa_obj_wasm_call(xa_be_wasm_fidx("rt_init_syms_wasm", mc1), __th_4))
                                     )(xa_be_wasm_addr64("xa_wasm_sym_blob", 0, __th_3))
                             )(xa_obj_wasm_i64_const(nsyms, __th_2))
                     )(xa_be_wasm_addr64("xa_wasm_sym_slots_start", 0, __th_1))

@@ -5741,6 +5741,59 @@ def xav_a64_neg_sa_oc_bcs_ft_cases(c_str: list[Any]) -> list[Any]:
                 [sym("ret")]
             ], None),
             "forbidden store through static code/data label address x0"
+        ],
+        [
+            "a64-neg-s7-err-val-fp",
+            True,
+            xav_a64_dump("xfn_s7_a64_errv", [
+                [sym("lbl"), "xfn_s7_a64_errv"],
+                [sym("stp-pre"), 29, 30, 31, -2],
+                [sym("mov-rr"), 29, 31],
+                [sym("mov-rr"), 0, 29],
+                [sym("bl"), "rt_err_val"],
+                [sym("brk"), 0]
+            ]),
+            "frame/stack/TC pointer"
+        ],
+        [
+            "a64-neg-s7-err-val-forged-imm",
+            True,
+            xav_a64_dump("xfn_s7_a64_errv_imm", [
+                [sym("lbl"), "xfn_s7_a64_errv_imm"],
+                [sym("stp-pre"), 29, 30, 31, -2],
+                [sym("mov-rr"), 29, 31],
+                [sym("movz"), 0, 4098, 0],
+                [sym("bl"), "rt_err_val"],
+                [sym("brk"), 0]
+            ]),
+            "forged"
+        ],
+        [
+            "a64-neg-s7-err-val-tail-raw",
+            True,
+            xav_a64_dump("xfn_s7_a64_errv_tail", [
+                [sym("lbl"), "xfn_s7_a64_errv_tail"],
+                [sym("stp-pre"), 29, 30, 31, -2],
+                [sym("mov-rr"), 29, 31],
+                [sym("add-i"), 0, 0, 2],
+                [sym("mov-rr"), 31, 29],
+                [sym("ldp-post"), 29, 30, 31, 2],
+                [sym("b"), "rt_err_val"]
+            ]),
+            "raw/forged"
+        ],
+        [
+            "a64-neg-s7-err-val-imm-3",
+            True,
+            xav_a64_dump("xfn_s7_a64_errv_imm3", [
+                [sym("lbl"), "xfn_s7_a64_errv_imm3"],
+                [sym("stp-pre"), 29, 30, 31, -2],
+                [sym("mov-rr"), 29, 31],
+                [sym("movz"), 0, 3, 0],
+                [sym("bl"), "rt_err_val"],
+                [sym("brk"), 0]
+            ]),
+            "forged"
         ]
     ]
 

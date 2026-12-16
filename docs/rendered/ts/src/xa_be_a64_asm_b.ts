@@ -1776,8 +1776,7 @@ function xaBeA64PeepCtopStoreP(ins: unknown): unknown {
 }
 
 /** True when `xs` writes the TC catch-record top `[x28 + 208]`, disabling trap deduplication across handler depths. */
-// local
-function xaBeA64PeepHasCatchTopP(xs: unknown): unknown {
+export function xaBeA64PeepHasCatchTopP(xs: unknown): unknown {
   if ((xs === null)) {
     return null;
   } else if (al_truthy(xaBeA64PeepCtopStoreP(head(xs)))) {
@@ -3661,22 +3660,31 @@ export function xaBeA64PeepNoreturnTrapP(lbl: unknown): unknown {
               (
                 al_equal(lbl, "rt_err_type") ||
                 (
-                  al_equal(lbl, "rt_err_pair") ||
+                  al_equal(lbl, "rt_err_match_arity") ||
                   (
-                    al_equal(lbl, "rt_err_not_num") ||
+                    al_equal(lbl, "rt_err_match_fail") ||
                     (
-                      al_equal(lbl, "rt_err_i64_val") ||
+                      al_equal(lbl, "rt_err_val") ||
                       (
-                        al_equal(lbl, "rt_prim_oob") ||
+                        al_equal(lbl, "rt_err_pair") ||
                         (
-                          al_equal(lbl, "rt_div_zero") ||
+                          al_equal(lbl, "rt_err_not_num") ||
                           (
-                            al_equal(lbl, "rt_err_arity") ||
+                            al_equal(lbl, "rt_err_i64_val") ||
                             (
-                              al_equal(lbl, "rt_err_i64raw_ovf") ||
+                              al_equal(lbl, "rt_prim_oob") ||
                               (
-                                al_equal(lbl, "rt_sb_cap_err") ||
-                                (al_equal(lbl, "rt_gc_oom") || al_equal(lbl, "rt_err_catch_depth"))
+                                al_equal(lbl, "rt_div_zero") ||
+                                (
+                                  al_equal(lbl, "rt_err_arity") ||
+                                  (
+                                    al_equal(lbl, "rt_err_i64raw_ovf") ||
+                                    (
+                                      al_equal(lbl, "rt_sb_cap_err") ||
+                                      (al_equal(lbl, "rt_gc_oom") || al_equal(lbl, "rt_err_catch_depth"))
+                                    )
+                                  )
+                                )
                               )
                             )
                           )

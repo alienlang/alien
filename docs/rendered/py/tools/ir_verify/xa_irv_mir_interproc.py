@@ -80,6 +80,8 @@ def xav_amir_rt_use_mask(tgt: str) -> int:
         return 192
     elif al_equal(tgt, "rt_unwind_return"):
         return 128
+    elif (al_equal(tgt, "rt_err_i64_val") or al_equal(tgt, "rt_err_val")):
+        return 128
     elif al_truthy(xav_trap_label_p(tgt)):
         return 0
     elif al_equal(tgt, "rt_tail_guard"):

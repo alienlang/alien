@@ -7492,6 +7492,71 @@ func xavA64NegSaOcBcsFtCases(cStr []any) []any {
 			),
 			"forbidden store through static code/data label address x0",
 		},
+		[]any{
+			"a64-neg-s7-err-val-fp",
+			true,
+			xavA64Dump(
+				"xfn_s7_a64_errv",
+				[]any{
+					[]any{alSym("lbl"), "xfn_s7_a64_errv"},
+					[]any{alSym("stp-pre"), 29, 30, 31, -2},
+					[]any{alSym("mov-rr"), 29, 31},
+					[]any{alSym("mov-rr"), 0, 29},
+					[]any{alSym("bl"), "rt_err_val"},
+					[]any{alSym("brk"), 0},
+				},
+			),
+			"frame/stack/TC pointer",
+		},
+		[]any{
+			"a64-neg-s7-err-val-forged-imm",
+			true,
+			xavA64Dump(
+				"xfn_s7_a64_errv_imm",
+				[]any{
+					[]any{alSym("lbl"), "xfn_s7_a64_errv_imm"},
+					[]any{alSym("stp-pre"), 29, 30, 31, -2},
+					[]any{alSym("mov-rr"), 29, 31},
+					[]any{alSym("movz"), 0, 4098, 0},
+					[]any{alSym("bl"), "rt_err_val"},
+					[]any{alSym("brk"), 0},
+				},
+			),
+			"forged",
+		},
+		[]any{
+			"a64-neg-s7-err-val-tail-raw",
+			true,
+			xavA64Dump(
+				"xfn_s7_a64_errv_tail",
+				[]any{
+					[]any{alSym("lbl"), "xfn_s7_a64_errv_tail"},
+					[]any{alSym("stp-pre"), 29, 30, 31, -2},
+					[]any{alSym("mov-rr"), 29, 31},
+					[]any{alSym("add-i"), 0, 0, 2},
+					[]any{alSym("mov-rr"), 31, 29},
+					[]any{alSym("ldp-post"), 29, 30, 31, 2},
+					[]any{alSym("b"), "rt_err_val"},
+				},
+			),
+			"raw/forged",
+		},
+		[]any{
+			"a64-neg-s7-err-val-imm-3",
+			true,
+			xavA64Dump(
+				"xfn_s7_a64_errv_imm3",
+				[]any{
+					[]any{alSym("lbl"), "xfn_s7_a64_errv_imm3"},
+					[]any{alSym("stp-pre"), 29, 30, 31, -2},
+					[]any{alSym("mov-rr"), 29, 31},
+					[]any{alSym("movz"), 0, 3, 0},
+					[]any{alSym("bl"), "rt_err_val"},
+					[]any{alSym("brk"), 0},
+				},
+			),
+			"forged",
+		},
 	}
 }
 

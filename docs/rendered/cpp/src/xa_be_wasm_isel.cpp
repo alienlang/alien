@@ -673,7 +673,15 @@ inline std::string al_string_downcase(std::string s) {
   const auto dm = al_get(fx, "dm");
   const auto entry = al_if(al_is_null(dm), [&]() { return nullptr; }, [&]() { return al_get(dm, lbl); });
   if (al_is_null(entry)) {
-    throw std::runtime_error(al_str(al_cat("unsupported on wasm32: unresolved AIR data label ", al_str(lbl))));
+    if (al_equal(lbl, "rt_d_msg_match_arity")) {
+      return xa_be_wasm_str_const("Match error: corrupted ADT arity", mc, acc);
+    } else if (al_equal(lbl, "rt_d_msg_match_fail")) {
+      return xa_be_wasm_str_const("Match failure", mc, acc);
+    } else if (al_equal(lbl, "rt_d_msg_type")) {
+      return xa_be_wasm_str_const("Runtime type error\n", mc, acc);
+    } else {
+      throw std::runtime_error(al_str(al_cat("unsupported on wasm32: unresolved AIR data label ", al_str(lbl))));
+    }
   } else {
     const auto kind = al_nth(int64_t{0}, entry);
     const auto payload = al_nth(int64_t{1}, entry);
@@ -4996,7 +5004,7 @@ inline std::string al_string_downcase(std::string s) {
 
 /// Single pass of extended post-coloring peepholes over forward `(loc/call/dbg/byte)` stream `xs`.
 // local
-[[nodiscard]] AlVal xa_be_wasm_pcp_ext_pass(auto xs, auto np, auto gcnt, auto stub_m, auto cstk, auto acc, auto chg) {
+[[nodiscard]] AlVal xa_be_wasm_pcp_ext_pass(auto xs, auto np, auto gcnt, auto stub_m, auto compact_p, auto cstk, auto acc, auto chg) {
   if (al_is_null(xs)) {
     return al_cons(acc, chg);
   } else {
@@ -5027,12 +5035,30 @@ inline std::string al_string_downcase(std::string s) {
           }
         }();
         if (!al_is_null(m)) {
-          return xa_be_wasm_pcp_ext_pass(al_head(m), np, gcnt, stub_m, cstk, al_tail(m), true);
+          return xa_be_wasm_pcp_ext_pass(al_head(m), np, gcnt, stub_m, compact_p, cstk, al_tail(m), true);
         } else {
-          return xa_be_wasm_pcp_ext_pass(al_tail(xs), np, gcnt, stub_m, cstk, al_cons(x, acc), chg);
+          return xa_be_wasm_pcp_ext_pass(
+            al_tail(xs),
+            np,
+            gcnt,
+            stub_m,
+            compact_p,
+            cstk,
+            al_cons(x, acc),
+            chg
+          );
         }
       } else {
-        return xa_be_wasm_pcp_ext_pass(al_tail(xs), np, gcnt, stub_m, cstk, al_cons(x, acc), chg);
+        return xa_be_wasm_pcp_ext_pass(
+          al_tail(xs),
+          np,
+          gcnt,
+          stub_m,
+          compact_p,
+          cstk,
+          al_cons(x, acc),
+          chg
+        );
       }
     } else if ((x == int64_t{65}) || (x == int64_t{66})) {
       const auto cp0 = xa_obj_wasm_pp_copy_imm(x, al_tail(xs), al_list(x));
@@ -5053,13 +5079,14 @@ inline std::string al_string_downcase(std::string s) {
         }
       );
       if (!al_is_null(m)) {
-        return xa_be_wasm_pcp_ext_pass(al_head(m), np, gcnt, stub_m, cstk, al_tail(m), true);
+        return xa_be_wasm_pcp_ext_pass(al_head(m), np, gcnt, stub_m, compact_p, cstk, al_tail(m), true);
       } else {
         return xa_be_wasm_pcp_ext_pass(
           al_head(cp0),
           np,
           gcnt,
           stub_m,
+          compact_p,
           cstk,
           xa_obj_wasm_bs(al_reverse(al_tail(cp0)), acc),
           chg
@@ -5068,13 +5095,14 @@ inline std::string al_string_downcase(std::string s) {
     } else if (x == int64_t{69}) {
       const auto m = xa_be_wasm_pcp_eqz(al_tail(xs), cstk, acc);
       if (!al_is_null(m)) {
-        return xa_be_wasm_pcp_ext_pass(al_head(m), np, gcnt, stub_m, cstk, al_tail(m), true);
+        return xa_be_wasm_pcp_ext_pass(al_head(m), np, gcnt, stub_m, compact_p, cstk, al_tail(m), true);
       } else {
         return xa_be_wasm_pcp_ext_pass(
           al_tail(xs),
           np,
           gcnt,
           stub_m,
+          compact_p,
           cstk,
           al_cons(int64_t{69}, acc),
           chg
@@ -5088,6 +5116,7 @@ inline std::string al_string_downcase(std::string s) {
           np,
           gcnt,
           stub_m,
+          compact_p,
           cstk,
           al_nth(int64_t{2}, m),
           true
@@ -5098,8 +5127,41 @@ inline std::string al_string_downcase(std::string s) {
           np,
           gcnt,
           stub_m,
+          compact_p,
           cstk,
           al_cons(int64_t{167}, acc),
+          chg
+        );
+      }
+    } else if (al_truthy(compact_p) &&
+      (x == int64_t{15}) &&
+      al_is_null(cstk) &&
+      al_is_null(xa_be_wasm_pcp_next(al_tail(xs), nullptr))) {
+      return xa_be_wasm_pcp_ext_pass(al_tail(xs), np, gcnt, stub_m, compact_p, cstk, acc, true);
+    } else if (x == int64_t{5}) {
+      const auto nx = al_if((al_is_pair(cstk) && (al_head(cstk) == int64_t{3})), [&]() { return xa_be_wasm_pcp_next(al_tail(xs), nullptr); }, [&]() { return nullptr; });
+      if ((!al_is_null(nx)) &&
+        (!al_is_pair(al_head(al_head(nx)))) &&
+        (al_head(al_head(nx)) == int64_t{11})) {
+        return xa_be_wasm_pcp_ext_pass(
+          al_head(nx),
+          np,
+          gcnt,
+          stub_m,
+          compact_p,
+          cstk,
+          xa_obj_wasm_bs(al_reverse(al_tail(nx)), acc),
+          true
+        );
+      } else {
+        return xa_be_wasm_pcp_ext_pass(
+          al_tail(xs),
+          np,
+          gcnt,
+          stub_m,
+          compact_p,
+          cstk,
+          al_cons(int64_t{5}, acc),
           chg
         );
       }
@@ -5126,7 +5188,17 @@ inline std::string al_string_downcase(std::string s) {
               return int64_t{2};
             }
           }(), cstk);
-        } else if ((x == int64_t{4}) || (x == int64_t{6})) {
+        } else if (x == int64_t{4}) {
+          return al_cons([&]() -> AlVal {
+            if (al_is_pair(al_tail(xs)) &&
+              (!al_is_pair(al_head(al_tail(xs)))) &&
+              (al_head(al_tail(xs)) == int64_t{64})) {
+              return int64_t{3};
+            } else {
+              return int64_t{2};
+            }
+          }(), cstk);
+        } else if (x == int64_t{6}) {
           return al_cons(int64_t{2}, cstk);
         } else if ((x == int64_t{11}) || (x == int64_t{24})) {
           if (al_is_pair(cstk)) {
@@ -5138,20 +5210,29 @@ inline std::string al_string_downcase(std::string s) {
           return cstk;
         }
       }();
-      return xa_be_wasm_pcp_ext_pass(al_head(cp), np, gcnt, stub_m, cstk2, al_tail(cp), chg);
+      return xa_be_wasm_pcp_ext_pass(
+        al_head(cp),
+        np,
+        gcnt,
+        stub_m,
+        compact_p,
+        cstk2,
+        al_tail(cp),
+        chg
+      );
     }
   }
 }
 
 /// Fixpoint driver for extended post-coloring peepholes on reversed `crev`.
 // local
-[[nodiscard]] AlVal xa_be_wasm_pcp_ext_fix(auto crev, auto np, auto stub_m, auto fuel) {
+[[nodiscard]] AlVal xa_be_wasm_pcp_ext_fix(auto crev, auto np, auto stub_m, auto compact_p, auto fuel) {
   if (fuel <= int64_t{0}) {
     return crev;
   } else {
     const auto fwd = al_reverse(crev);
     const auto gcnt = xa_be_wasm_pcp_gcnt(fwd, AlMap{});
-    const auto r = xa_be_wasm_pcp_ext_pass(fwd, np, gcnt, stub_m, nullptr, nullptr, nullptr);
+    const auto r = xa_be_wasm_pcp_ext_pass(fwd, np, gcnt, stub_m, compact_p, nullptr, nullptr, nullptr);
     if (!al_truthy(al_tail(r))) {
       return al_head(r);
     } else {
@@ -5159,14 +5240,15 @@ inline std::string al_string_downcase(std::string s) {
         xa_be_wasm_post_color_peep(al_head(r)),
         np,
         stub_m,
+        compact_p,
         al_fx_sub(fuel, int64_t{1})
       );
     }
   }
 }
 
-/// Run extended post-coloring peepholes (tee-set-get, duplicate const/get stores, generalized spg, i64ne0) on `crev`.
-[[nodiscard]] AlVal xa_be_wasm_pcp_ext(auto crev, auto np, auto stub_m) {
-  return xa_be_wasm_pcp_ext_fix(crev, np, stub_m, int64_t{4});
+/// Run extended post-coloring peepholes (tee-set-get, duplicate const/get stores, generalized spg, i64ne0, tail-ret) on `crev`.
+[[nodiscard]] AlVal xa_be_wasm_pcp_ext(auto crev, auto np, auto stub_m, auto compact_p) {
+  return xa_be_wasm_pcp_ext_fix(crev, np, stub_m, compact_p, int64_t{4});
 }
 

@@ -5116,10 +5116,17 @@ xa_be_wasm_clr_compose_lmap(Ks, Cmap, Lmap, Np) ->
 
 %% Finish one live function record through resolve, peepholes, stub-folding, `pp-body-rw`, coloring, and relocal.
 % local
-xa_be_wasm_finish_one(R, Tidx, Amap, Thunks, TrapFn, StubM) ->
+xa_be_wasm_finish_one(R, Tidx, Amap, Thunks, TrapFn, StubM, PromoM, CompactP) ->
     Np = xa_obj_wasm_len(al_nth(1, R)),
-    Res0 = xa_be_wasm_peep_opt(xa_be_wasm_resolve_body(al_nth(4, R), Amap, Thunks, nil), Np),
     Fnm = al_nth(0, R),
+    Pm = case ((PromoM =:= nil orelse PromoM =:= []) orelse
+        (Fnm =:= "__wasm_rt_init") orelse
+        (Fnm =:= "xa_init_program") orelse
+        (Fnm =:= "rt_init_main_tc")) of
+        true -> nil;
+        false -> PromoM
+    end,
+    Res0 = xa_be_wasm_peep_opt(xa_be_wasm_resolve_body_promo(al_nth(4, R), Amap, Thunks, Pm, nil), Np),
     Res1 = case (is_list(Fnm) andalso al_truthy(string_eq_at(Fnm, 0, "__wasm_"))) of
         true -> Res0;
         false ->
@@ -5131,7 +5138,7 @@ xa_be_wasm_finish_one(R, Tidx, Amap, Thunks, TrapFn, StubM) ->
     end,
     Rw = xa_obj_wasm_pp_body_rw(Res1, Np, al_nth(3, R), al_nth(2, R), TrapFn),
     Cp = xa_be_wasm_color_locals_map(al_car(Rw), Np, al_nth(1, R), al_nth(3, R)),
-    Crev = xa_be_wasm_pcp_ext(xa_be_wasm_post_color_peep(al_car(Cp)), Np, StubM),
+    Crev = xa_be_wasm_pcp_ext(xa_be_wasm_post_color_peep(al_car(Cp)), Np, StubM, CompactP),
     Cmap = al_cdr(Cp),
     Lr = xa_be_wasm_relocal_freq(Crev, Np, al_nth(3, R)),
     Nspec = case al_pairp(al_cdr(al_cdr(al_cdr(al_cdr(al_cdr(R)))))) of
@@ -5187,7 +5194,7 @@ xa_be_wasm_finish_prep(Recs, Idx, ThunkBase, LiveSeen, Mc, Pos, Witems, LiveCnt,
 
 %% Worker inner loop finishing one LPT bucket of `(pos tidx rec)` items.
 % local
-xa_be_wasm_finish_loop(Items, Amap, Thunks, TrapFn, StubM, Acc) ->
+xa_be_wasm_finish_loop(Items, Amap, Thunks, TrapFn, StubM, PromoM, CompactP, Acc) ->
     case (Items =:= nil orelse Items =:= []) of
         true -> lists:reverse(Acc);
         false ->
@@ -5198,7 +5205,9 @@ xa_be_wasm_finish_loop(Items, Amap, Thunks, TrapFn, StubM, Acc) ->
                 Thunks,
                 TrapFn,
                 StubM,
-                al_cons(al_cons(al_nth(0, It), xa_be_wasm_finish_one(al_nth(2, It), al_nth(1, It), Amap, Thunks, TrapFn, StubM)), Acc)
+                PromoM,
+                CompactP,
+                al_cons(al_cons(al_nth(0, It), xa_be_wasm_finish_one(al_nth(2, It), al_nth(1, It), Amap, Thunks, TrapFn, StubM, PromoM, CompactP)), Acc)
             )
     end.
 
@@ -5211,6 +5220,8 @@ xa_be_wasm_finish_chunk(Task) ->
         al_nth(1, Sh),
         al_nth(2, Sh),
         al_nth(3, Sh),
+        al_nth(4, Sh),
+        al_nth(5, Sh),
         nil
     ).
 
@@ -5247,12 +5258,24 @@ xa_be_wasm_finish_funcs_live_par(Recs, Idx, ThunkBase, LiveSeen, Amap, Mc) ->
     Total = al_nth(4, Prep),
     Thunks = maps:get("thunks", Mc2, nil),
     TrapFn = xa_be_wasm_fidx("rt_wasm_oob_trap", Mc2),
+    PromoM = maps:get("promo-m", Mc2, nil),
+    CompactP = xa_be_wasm_o(Mc2, "compact"),
     Nw = xa_be_wasm_choose_workers(LiveCnt, Mc2),
     LivePairs = case ((LiveCnt < 16) orelse (Nw =< 1)) of
-        true -> xa_be_wasm_finish_loop(xa_air_opt_par_strip_idx(Witems, nil), Amap, Thunks, TrapFn, StubM, nil);
+        true ->
+            xa_be_wasm_finish_loop(
+                xa_air_opt_par_strip_idx(Witems, nil),
+                Amap,
+                Thunks,
+                TrapFn,
+                StubM,
+                PromoM,
+                CompactP,
+                nil
+            );
         false ->
             Buckets = xa_air_opt_par_lpt_buckets(Witems, Nw),
-            Tasks = xa_air_opt_par_mk_tasks(Buckets, [Amap, Thunks, TrapFn, StubM], nil),
+            Tasks = xa_air_opt_par_mk_tasks(Buckets, [Amap, Thunks, TrapFn, StubM, PromoM, CompactP], nil),
             ResVec = pmap_vec(fun xa_be_wasm_finish_chunk/1, Tasks),
             xa_air_opt_par_merge_runs_idx(xa_be_wasm_par_collect_runs(ResVec, 0, al_len(ResVec), nil))
     end,

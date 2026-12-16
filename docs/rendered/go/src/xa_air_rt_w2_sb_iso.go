@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 24 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 25 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -694,12 +694,7 @@ func xaAirRtW2sGuardG2() any {
 					},
 				},
 			},
-			[]any{alSym("call-void"), "rt_write_cstr", 2, []any{alSym("data"), "rt_d_err_pfx"}},
-			[]any{alSym("call-void"), "rt_write_cstr", 2, alSym("msg")},
-			[]any{alSym("call-void"), "rt_fatal_nl", alSym("msg")},
-			[]any{alSym("call-void"), "rt_print_backtrace"},
-			[]any{alSym("sys-void"), alSym("exit_group"), 1},
-			[]any{alSym("ret")},
+			[]any{alSym("tailcall"), "rt_fatal_str_ex", alSym("msg"), 0},
 		},
 		[]any{
 			alSym("routine"),
@@ -6247,12 +6242,118 @@ func xaAirRtW2sSbG6() any {
 	}}
 }
 
+// Single-argument user error trap preserving sandbox `sb == 2` scrubbing, actor catch, and exact newline parity.
+// local
+func xaAirRtW2sGuardG2b() any {
+	return []any{
+		[]any{
+			alSym("routine"),
+			"rt_err_val",
+			[]any{[]any{alSym("msg"), alSym("val")}},
+			alSym("->"),
+			nil,
+			[]any{alSym("attrs"), alSym("noguard"), alSym("noreturn")},
+			[]any{alSym("call-void"), "rt_restore_heap_regs"},
+			[]any{
+				alSym("let"),
+				[]any{[]any{alSym("sb"), alSym("i64"), []any{alSym("tc-load"), alSym("sandbox")}}},
+				[]any{
+					alSym("if"),
+					[]any{alSym("=="), alSym("sb"), 0},
+					[]any{
+						alSym("progn"),
+						[]any{
+							alSym("$x9"),
+							[]any{alSym("act_catch"), []any{alSym("$x6"), []any{alSym("tc-load"), alSym("base")}, 63392}},
+							[]any{alSym("call-void"), "rt_w2s_jev_memo_end"},
+							[]any{
+								alSym("$x12"),
+								alSym("act_catch"),
+								[]any{
+									alSym("let"),
+									[]any{
+										[]any{alSym("emsg"), alSym("val"), []any{alSym("call"), "rt_w2s_error_part", alSym("msg")}},
+										[]any{alSym("av"), alSym("ptr"), []any{alSym("alloca"), 8}},
+									},
+									[]any{alSym("store"), alSym("val"), alSym("av"), 0, alSym("emsg")},
+									[]any{
+										alSym("let"),
+										[]any{
+											[]any{
+												alSym("_ign"),
+												alSym("val"),
+												[]any{
+													alSym("call-rt"),
+													"rt_jit_invoke_tramp",
+													alSym("act_catch"),
+													1,
+													[]any{alSym("ptr->i64"), alSym("av")},
+													0,
+													0,
+													0,
+													0,
+												},
+											},
+										},
+										[]any{alSym("sys-void"), alSym("exit_group"), 1},
+										[]any{alSym("ret")},
+									},
+								},
+							},
+						},
+						[]any{alSym("call-void"), "rt_write_cstr", 2, []any{alSym("data"), "rt_d_err_pfx"}},
+						[]any{
+							alSym("if"),
+							[]any{alSym("=="), []any{alSym("and"), []any{alSym("val->i64"), alSym("msg")}, 7}, 2},
+							[]any{alSym("call-void"), "rt_write_cstr", 2, alSym("msg")},
+							[]any{
+								alSym("let"),
+								[]any{[]any{alSym("s"), alSym("val"), []any{alSym("call"), "rt_b_format_sexp", alSym("msg")}}},
+								[]any{alSym("call-void"), "rt_write_cstr", 2, alSym("s")},
+							},
+						},
+						[]any{alSym("call-void"), "rt_write_cstr", 2, []any{alSym("data"), "rt_d_nl"}},
+						[]any{alSym("call-void"), "rt_print_backtrace"},
+						[]any{alSym("sys-void"), alSym("exit_group"), 1},
+						[]any{alSym("ret")},
+					},
+				},
+				[]any{
+					alSym("let"),
+					[]any{[]any{alSym("tg"), alSym("i64"), []any{alSym("and"), []any{alSym("val->i64"), alSym("msg")}, 7}}},
+					[]any{
+						alSym("if"),
+						[]any{alSym("=="), alSym("tg"), 2},
+						[]any{alSym("tailcall"), "rt_fatal_str", alSym("msg")},
+					},
+					[]any{
+						alSym("$x16"),
+						[]any{
+							alSym("and"),
+							[]any{alSym("=="), alSym("sb"), 2},
+							[]any{alSym("!="), alSym("tg"), 0},
+							[]any{alSym("!="), alSym("tg"), 3},
+							[]any{alSym("!="), alSym("tg"), 7},
+						},
+						"rt_fatal_str",
+						[]any{alSym("data"), "rt_d_w2s_msg_sb_err"},
+					},
+					[]any{alSym("tailcall"), "rt_w2s_error_format", alSym("msg")},
+				},
+			},
+		},
+	}
+}
+
 // Raw compact guard routine group for w2_sb_iso.
 // local
 func xaAirRtW2sGuardRaw() any {
 	return append(
 		xaAirRtW2sGuardG1(),
-		append(xaAirRtW2sGuardG2(), append(xaAirRtW2sGuardG3(), xaAirRtW2sGuardG4())),
+		append(
+			xaAirRtW2sGuardG2(),
+			append(xaAirRtW2sGuardG2b(), append(xaAirRtW2sGuardG3(), xaAirRtW2sGuardG4())),
+		),
 	)
 }
 
