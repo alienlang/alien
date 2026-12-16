@@ -4,8 +4,9 @@
 ;;; 100% pure (--caps none), --strict-types, 0 !dyn.
 
 (module touch.aot_swift_ui
+  (import touch.aot_native_common :as nc)
   (import touch.aot_swift_views :as swv)
-  (export emit-swift-ui)
+  (export emit-swift-ui emit-swift-ui-for)
 
   ;; Emit SwiftUI imports, native slot protocol, receipts, and row view identity.
   (def- swift-ui-types ((app-name str)) -> str
@@ -209,8 +210,60 @@ public final class " app-name "Store: Observation.Observable {
   #if canImport(UIKit)
   fileprivate weak var hostWindow: UIWindow? = nil
   #endif
+"))
 
-  fileprivate var _snapshot: RevisionSnapshot
+  ;; Emit Store Observation registrar, fail-closed feature validator, and init.
+  (def- swift-ui-store-init ((app-name str) (mf nc/MirFeatures)) -> str
+    (let ((vm (nc/mirfeatures-vnode-mask mf))
+          (ff (nc/mf-feature-flags mf)))
+      (cat "  fileprivate var _snapshot: RevisionSnapshot
+  nonisolated public static let supportedVNodeMask: Swift.UInt32 = " (str vm) "
+  nonisolated public static let supportedFeatureFlags: Swift.UInt32 = " (str ff) "
+
+  nonisolated fileprivate static func validateSupportedVNode(_ vn: " app-name "Runtime.AlienVNode) throws {
+    let k = Swift.UInt32(vn.kind)
+    guard k <= 12 && ((supportedVNodeMask >> k) & 1) != 0 else { throw " app-name "Runtime.AlienTrap(" app-name "Runtime.AmStatus.errInvalid) }
+    if (vn.kind == 1 || vn.kind == 2) && (vn.style.layoutFlags & 3) != 0 && (supportedFeatureFlags & 2) == 0 {
+      throw " app-name "Runtime.AlienTrap(" app-name "Runtime.AmStatus.errInvalid)
+    }
+    for b in vn.binds {
+      let ek = b.evKind
+      if (ek == 2 || ek == 3 || ek == 11 || ek == 15 || ek == 16 || ek == 17) && (supportedFeatureFlags & 4) == 0 {
+        throw " app-name "Runtime.AlienTrap(" app-name "Runtime.AmStatus.errInvalid)
+      }
+      if vn.kind == 5 && (ek == 3 || ek == 17) && (supportedFeatureFlags & 8) == 0 {
+        throw " app-name "Runtime.AlienTrap(" app-name "Runtime.AmStatus.errInvalid)
+      }
+      if ek == 12 && (supportedFeatureFlags & 16) == 0 {
+        throw " app-name "Runtime.AlienTrap(" app-name "Runtime.AmStatus.errInvalid)
+      }
+    }
+    for p in vn.props {
+      let pid = p.propId
+      if (pid == 1 || pid == 5 || pid == 6 || pid == 12) && (supportedFeatureFlags & 32) == 0 {
+        throw " app-name "Runtime.AlienTrap(" app-name "Runtime.AmStatus.errInvalid)
+      }
+      if (pid == 8 || pid == 23 || pid == 24 || pid == 25 || pid == 26) && (supportedFeatureFlags & 64) == 0 {
+        throw " app-name "Runtime.AlienTrap(" app-name "Runtime.AmStatus.errInvalid)
+      }
+      if (pid == 22 || pid == 103 || pid == 104 || pid == 105) && (supportedFeatureFlags & 128) == 0 {
+        throw " app-name "Runtime.AlienTrap(" app-name "Runtime.AmStatus.errInvalid)
+      }
+      if pid == 21 && vn.kind <= 3 && !p.isStr && (p.i32Val == 1 || p.i32Val == 2) && (supportedFeatureFlags & 256) == 0 {
+        throw " app-name "Runtime.AlienTrap(" app-name "Runtime.AmStatus.errInvalid)
+      }
+    }
+    for ch in vn.children { if case .vnodeVal(let cv) = ch { try validateSupportedVNode(cv) } }
+  }
+
+  nonisolated fileprivate static func validateSupportedTree(_ vt: " app-name "Runtime.ValidatedViewTree) throws {
+    if !vt.screens.isEmpty && (supportedFeatureFlags & 1) == 0 {
+      throw " app-name "Runtime.AlienTrap(" app-name "Runtime.AmStatus.errInvalid)
+    }
+    if let mr = vt.mainRoot { try validateSupportedVNode(mr) }
+    for sc in vt.screens { try validateSupportedVNode(sc.root) }
+  }
+
   public var snapshot: RevisionSnapshot {
     get { _$observationRegistrar.access(self, keyPath: \\.snapshot); return _snapshot }
   }
@@ -230,7 +283,7 @@ public final class " app-name "Store: Observation.Observable {
               resourceBundle: Foundation.Bundle = .main) {
     self.storeInstanceId = Self.nextStoreInstance; Self.nextStoreInstance += 1
     self.resourceBundle = resourceBundle
-    self.session = " app-name "Runtime.HeadlessSession(hooks)
+    self.session = " app-name "Runtime.HeadlessSession(hooks, treeValidator: Self.validateSupportedTree)
     self._snapshot = RevisionSnapshot(revision: 0, mountEpoch: 1, viewEpoch: 0, codeEpoch: 1,
                                       modalReopenTick: 0, mainRoot: nil, screens: [], stateAmst: [], pendingEffects: [])
     self.mountDefaultViewport()
@@ -238,14 +291,14 @@ public final class " app-name "Store: Observation.Observable {
   #else
   public init(hooks: " app-name "Runtime.KernelHooks = " app-name "Kernel.defaultHooks()) {
     self.storeInstanceId = Self.nextStoreInstance; Self.nextStoreInstance += 1
-    self.session = " app-name "Runtime.HeadlessSession(hooks)
+    self.session = " app-name "Runtime.HeadlessSession(hooks, treeValidator: Self.validateSupportedTree)
     self._snapshot = RevisionSnapshot(revision: 0, mountEpoch: 1, viewEpoch: 0, codeEpoch: 1,
                                       modalReopenTick: 0, mainRoot: nil, screens: [], stateAmst: [], pendingEffects: [])
     self.mountDefaultViewport()
   }
   #endif
 }
-"))
+")))
 
   ;; Emit Store host-window binding and viewport/inset management (window-scoped keyboardLayoutGuide is sole keyboard authority).
   (def- swift-ui-store-vp ((app-name str)) -> str
@@ -476,13 +529,6 @@ extension " app-name "Store {
   (def- swift-ui-store-scroll ((app-name str)) -> str
     (cat "
 extension " app-name "Store {
-  public func nextScrollMountGen() -> Swift.UInt64 {
-    guard nextMountGenId < Swift.UInt64.max else { return 0 }
-    let g = nextMountGenId; nextMountGenId += 1
-    if g > maxMountGenSeen { maxMountGenSeen = g }
-    return g
-  }
-
   public func markLazyMounted(listId: Swift.UInt32, mountGen: Swift.UInt64,
                               expectedMountEpoch: Swift.UInt64? = nil) {
     enqueueAction {
@@ -719,10 +765,17 @@ extension " app-name "Store {
 }
 "))
 
-  ;; Emit O(1) committed wire lookup, row sampling, and scroll observation dispatchers on Store.
+  ;; Emit O(1) committed wire lookup, scroll mount generation, row sampling, and scroll observation dispatchers on Store.
   (def- swift-ui-store-scroll-b ((app-name str)) -> str
     (cat "
 extension " app-name "Store {
+  public func nextScrollMountGen() -> Swift.UInt64 {
+    guard nextMountGenId < Swift.UInt64.max else { return 0 }
+    let g = nextMountGenId; nextMountGenId += 1
+    if g > maxMountGenSeen { maxMountGenSeen = g }
+    return g
+  }
+
   fileprivate func findCommittedWire(_ wireId: Swift.UInt32) -> " app-name "Runtime.WireTree? {
     committedWireMap[wireId]
   }
@@ -1540,22 +1593,214 @@ fileprivate struct " app-name "SlidePaneHost<Content: View>: View {
 #endif
 "))
 
+  ;; Emit default-deny SwiftUI ImagePolicy and ImageLoader slot/cache state.
+  (def- swift-ui-image-policy ((app-name str)) -> str
+    (cat "
+public struct " app-name "ImagePolicy: Swift.Sendable {
+  public let allowedHosts: Swift.Set<Swift.String>
+  public let maxRedirects: Swift.Int
+  public let maxDownloadBytes: Swift.Int
+  public let maxInFlight: Swift.Int
+  public let maxDecodedCacheBytes: Swift.Int
+  public let maxPixels: Swift.Int
+  public init(allowedHosts: Swift.Set<Swift.String> = [],
+              maxRedirects: Swift.Int = 5,
+              maxDownloadBytes: Swift.Int = 10 * 1024 * 1024,
+              maxInFlight: Swift.Int = 4,
+              maxDecodedCacheBytes: Swift.Int = 32 * 1024 * 1024,
+              maxPixels: Swift.Int = 16_777_216) {
+    self.allowedHosts = Swift.Set(allowedHosts.map { $0.lowercased() })
+    self.maxRedirects = Swift.max(0, maxRedirects)
+    self.maxDownloadBytes = Swift.max(1024, maxDownloadBytes)
+    self.maxInFlight = Swift.max(1, maxInFlight)
+    self.maxDecodedCacheBytes = Swift.max(4096, maxDecodedCacheBytes)
+    self.maxPixels = Swift.max(1, maxPixels)
+  }
+}
+
+public final class " app-name "ImageLoader: @unchecked Swift.Sendable {
+  public let policy: " app-name "ImagePolicy
+  #if canImport(Foundation) && canImport(ImageIO) && canImport(CoreGraphics)
+  private let lock = Foundation.NSLock()
+  private let session: Foundation.URLSession = Foundation.URLSession(configuration: .ephemeral)
+  private var inFlight = 0
+  private var inFlightBytes = 0
+  private var waiters: [CheckedContinuation<Void, Never>] = []
+  private var cacheOrder: [Swift.String] = []
+  private var cacheMap: [Swift.String: (cg: CGImage, bytes: Swift.Int)] = [:]
+  private var cacheBytes = 0
+
+  private final class RedirectGuard: Foundation.NSObject, Foundation.URLSessionTaskDelegate, @unchecked Swift.Sendable {
+    let policy: " app-name "ImagePolicy
+    private let glock = Foundation.NSLock()
+    private var hops = 0
+    init(policy: " app-name "ImagePolicy) { self.policy = policy }
+    nonisolated func urlSession(_ session: Foundation.URLSession, task: Foundation.URLSessionTask,
+                                willPerformHTTPRedirection response: Foundation.HTTPURLResponse,
+                                newRequest request: Foundation.URLRequest,
+                                completionHandler: @escaping @Sendable (Foundation.URLRequest?) -> Void) {
+      glock.lock()
+      let nextHops = hops + 1; hops = nextHops
+      glock.unlock()
+      guard nextHops <= policy.maxRedirects,
+            let url = request.url, url.scheme?.lowercased() == \"https\",
+            let host = url.host?.lowercased(), policy.allowedHosts.contains(host),
+            " app-name "Runtime.validImageUri(url.absoluteString) else {
+        completionHandler(nil); return
+      }
+      completionHandler(request)
+    }
+  }
+  #endif
+
+  public init(policy: " app-name "ImagePolicy = " app-name "ImagePolicy()) {
+    self.policy = policy
+  }
+
+  #if canImport(Foundation) && canImport(ImageIO) && canImport(CoreGraphics)
+  deinit { session.finishTasksAndInvalidate() }
+"))
+
+  ;; Emit aggregate-budgeted SwiftUI ImageLoader acquire/decode/cache methods.
+  (def- swift-ui-image-loader ((app-name str)) -> str
+    (cat "  private func acquireSlot() async {
+    await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+      lock.lock()
+      if inFlight < policy.maxInFlight {
+        inFlight += 1; lock.unlock(); cont.resume()
+      } else {
+        waiters.append(cont); lock.unlock()
+      }
+    }
+  }
+
+  private func releaseSlot() {
+    lock.lock()
+    if !waiters.isEmpty {
+      let next = waiters.removeFirst(); lock.unlock(); next.resume()
+    } else {
+      inFlight = Swift.max(0, inFlight - 1); lock.unlock()
+    }
+  }
+
+  private func cachedImage(_ key: Swift.String) -> CGImage? {
+    lock.lock(); defer { lock.unlock() }
+    guard let entry = cacheMap[key] else { return nil }
+    cacheOrder.removeAll { $0 == key }; cacheOrder.append(key)
+    return entry.cg
+  }
+
+  private func reserveDecodeBytes(_ est: Swift.Int) -> Swift.Bool {
+    guard est > 0 && est <= policy.maxDecodedCacheBytes else { return false }
+    lock.lock(); defer { lock.unlock() }
+    while cacheBytes + inFlightBytes + est > policy.maxDecodedCacheBytes && !cacheOrder.isEmpty {
+      let oldK = cacheOrder.removeFirst()
+      if let old = cacheMap.removeValue(forKey: oldK) { cacheBytes = Swift.max(0, cacheBytes - old.bytes) }
+    }
+    if cacheBytes + inFlightBytes + est > policy.maxDecodedCacheBytes { return false }
+    inFlightBytes += est
+    return true
+  }
+
+  private func releaseDecodeBytes(_ est: Swift.Int) {
+    lock.lock(); inFlightBytes = Swift.max(0, inFlightBytes - est); lock.unlock()
+  }
+
+  private func storeImage(_ key: Swift.String, _ cg: CGImage, reservedEst: Swift.Int) -> Swift.Bool {
+    let (actual, ov) = cg.bytesPerRow.multipliedReportingOverflow(by: cg.height)
+    guard !ov && actual > 0 && actual <= policy.maxDecodedCacheBytes else { return false }
+    lock.lock(); defer { lock.unlock() }
+    let otherInFlight = Swift.max(0, inFlightBytes - reservedEst)
+    if let prev = cacheMap.removeValue(forKey: key) {
+      cacheBytes = Swift.max(0, cacheBytes - prev.bytes)
+      cacheOrder.removeAll { $0 == key }
+    }
+    while cacheBytes + otherInFlight + actual > policy.maxDecodedCacheBytes && !cacheOrder.isEmpty {
+      let oldK = cacheOrder.removeFirst()
+      if let old = cacheMap.removeValue(forKey: oldK) { cacheBytes = Swift.max(0, cacheBytes - old.bytes) }
+    }
+    guard cacheBytes + otherInFlight + actual <= policy.maxDecodedCacheBytes else { return false }
+    cacheMap[key] = (cg, actual); cacheOrder.append(key); cacheBytes += actual
+    return true
+  }
+
+  public func loadHttps(uri: Swift.String) async -> CGImage? {
+    guard !policy.allowedHosts.isEmpty, uri.hasPrefix(\"https://\"),
+          " app-name "Runtime.validImageUri(uri),
+          let url = Foundation.URL(string: uri),
+          let host = url.host?.lowercased(), policy.allowedHosts.contains(host) else { return nil }
+    if let hit = cachedImage(uri) { return hit }
+    await acquireSlot()
+    defer { releaseSlot() }
+    if _Concurrency.Task.isCancelled { return nil }
+    if let hit = cachedImage(uri) { return hit }
+    do {
+      var req = Foundation.URLRequest(url: url)
+      req.timeoutInterval = 5.0
+      let guardDel = RedirectGuard(policy: policy)
+      let (asyncBytes, resp) = try await session.bytes(for: req, delegate: guardDel)
+      guard let http = resp as? Foundation.HTTPURLResponse, http.statusCode == 200,
+            let fUrl = http.url, fUrl.scheme?.lowercased() == \"https\",
+            let fHost = fUrl.host?.lowercased(), policy.allowedHosts.contains(fHost),
+            " app-name "Runtime.validImageUri(fUrl.absoluteString) else { return nil }
+      var data = Foundation.Data()
+      data.reserveCapacity(Swift.min(policy.maxDownloadBytes, 65536))
+      for try await b in asyncBytes {
+        if _Concurrency.Task.isCancelled || data.count >= policy.maxDownloadBytes { return nil }
+        data.append(b)
+      }
+      guard !data.isEmpty, let src = CGImageSourceCreateWithData(data as CFData, nil),
+            CGImageSourceGetCount(src) == 1,
+            let uti = CGImageSourceGetType(src) as Swift.String?,
+            (uti == \"public.png\" || uti == \"public.jpeg\" || uti == \"org.webmproject.webp\"),
+            let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
+            let pw = props[kCGImagePropertyPixelWidth] as? Swift.Int,
+            let ph = props[kCGImagePropertyPixelHeight] as? Swift.Int,
+            pw > 0 && ph > 0 && pw <= policy.maxPixels / ph else { return nil }
+      let depth = Swift.max(8, (props[kCGImagePropertyDepth] as? Swift.Int) ?? 8)
+      let bpp = Swift.max(4, ((depth + 7) / 8) * 4)
+      let dw = Swift.min(pw, 4096); let dh = Swift.min(ph, 4096)
+      let (rawRow, ovR) = dw.multipliedReportingOverflow(by: bpp)
+      let (padRow, ovP) = rawRow.addingReportingOverflow(63)
+      let rowBytes = (padRow / 64) * 64
+      let (est, ovE) = rowBytes.multipliedReportingOverflow(by: dh)
+      guard !ovR && !ovP && !ovE && reserveDecodeBytes(est) else { return nil }
+      defer { releaseDecodeBytes(est) }
+      guard let cg = " app-name "Store.decodeBoundedImageSource(src, maxDim: 4096, maxDecodedBytes: Swift.Int64(Swift.min(policy.maxDecodedCacheBytes, est)))
+      else { return nil }
+      guard storeImage(uri, cg, reservedEst: est) else { return nil }
+      return cg
+    } catch { return nil }
+  }
+  #endif
+}
+"))
+
+  ;; Emit SwiftUI store and declarative View renderer tailored to MirFeatures mf.
+  (def emit-swift-ui-for ((app-name str) (mf nc/MirFeatures)) -> str
+    (let ((has-img (nc/mf-has-vnode? mf 7))
+          (has-slide (nc/mf-has-slide-pane? mf)))
+      (bytes-concat
+       (list (swift-ui-types app-name)
+             (swift-ui-store app-name)
+             (swift-ui-store-fields app-name)
+             (swift-ui-store-init app-name mf)
+             (swift-ui-store-vp app-name)
+             (swift-ui-store-dispatch app-name)
+             (if (nc/mf-has-vnode? mf 9) (swift-ui-store-scroll app-name) "")
+             (if (nc/mf-has-vnode? mf 8) (swift-ui-store-scroll-sv app-name) "")
+             (swift-ui-store-scroll-b app-name)
+             (swift-ui-store-dispatch-b app-name)
+             (swift-ui-store-dispatch-c app-name)
+             (swift-ui-store-b app-name)
+             (swift-ui-store-drain app-name)
+             (swift-ui-store-pub app-name)
+             (swift-ui-store-gest app-name)
+             (if has-img (swift-ui-image-policy app-name) "")
+             (if has-img (swift-ui-image-loader app-name) "")
+             (swv/emit-swift-views-for app-name mf)
+             (if has-slide (swift-ui-slide-pane app-name) "")))))
+
   ;; Emit the SwiftUI store and 13-kind View renderer for app-name.
   (def emit-swift-ui ((app-name str)) -> str
-    (bytes-concat
-     (list (swift-ui-types app-name)
-           (swift-ui-store app-name)
-           (swift-ui-store-fields app-name)
-           (swift-ui-store-vp app-name)
-           (swift-ui-store-dispatch app-name)
-           (swift-ui-store-scroll app-name)
-           (swift-ui-store-scroll-sv app-name)
-           (swift-ui-store-scroll-b app-name)
-           (swift-ui-store-dispatch-b app-name)
-           (swift-ui-store-dispatch-c app-name)
-           (swift-ui-store-b app-name)
-           (swift-ui-store-drain app-name)
-           (swift-ui-store-pub app-name)
-           (swift-ui-store-gest app-name)
-           (swv/emit-swift-views app-name)
-           (swift-ui-slide-pane app-name)))))
+    (emit-swift-ui-for app-name (nc/mf-all-features))))
