@@ -8,7 +8,6 @@
 (import media_decode :as md)
 (import webp :as webp)
 (import webp_encode :as wenc)
-(import webp_vp8_enc :as venc)
 (import webp_vp8_tables :as tbl)
 (import webp_vp8_bool :as bd)
 (import webp_vp8_pred :as pred)
@@ -1187,45 +1186,25 @@
                   ((res/Ok im) (and (fx= y0 0) (u8-vec-eq-range (img/image-bytes im) 0 ref 0 (u8-vec-len ref))))))))
            "wht4x4 s16 wrap (37125 -> -28411 -> Y=0, not sat 32767 -> 255)")))
 
-;; Builds deterministic 33x33 RGB8 scene whose encoded VP8 stream rolls back row 2 at bits==53 with bit-60 set in val.
-(def- mk-bits53-scene-loop ((v !u8-vec) (x i64) (y i64)) -> u8-vec
-  (cond
-    ((fx>= y 33) v)
-    ((fx>= x 33) (mk-bits53-scene-loop v 0 (fx+ y 1)))
-    (t
-     (let* ((o (fx* (fx+ (fx* y 33) x) 3))
-            (blk (fxand (fx+ (fxshr x 4) (fxshr y 4)) 3))
-            (r (cond ((fx= blk 0) 120) ((fx= blk 1) (fxand (fx+ (fx* x 19) (fx* y 7)) 255))
-                     ((fx= blk 2) (if (fx= (fxand (fx+ x y) 4) 0) 245 15)) (t (fxand (fx+ (fx* (fx+ x 132) 73) (fx* y 37)) 255))))
-            (g (cond ((fx= blk 0) 120) ((fx= blk 1) (fxand (fx+ (fx* y 23) (fx* x 5)) 255))
-                     ((fx= blk 2) (if (fx= (fxand x 2) 0) 230 20)) (t (fxand (fx+ (fx* x 41) (fx* (fx+ y 132) 89)) 255))))
-            (b (cond ((fx= blk 0) 120) ((fx= blk 1) (fxand (fx* (fx+ x y) 13) 255))
-                     ((fx= blk 2) (if (fx= (fxand y 2) 0) 250 10)) (t (fxand (fx+ (fx* x 113) (fx* y 59)) 255)))))
-       (mk-bits53-scene-loop (u8-vec-set (u8-vec-set (u8-vec-set v o r) (fx+ o 1) g) (fx+ o 2) b) (fx+ x 1) y)))))
-
 ;; Verifies HW VP8 bool-decoder exit un-reads 1 byte when bits==53 so 61-bit fixnum val never wraps negative on fallback.
+;; Frozen exact 454-byte 33x33 q=25 f=63 WebP fixture whose row-2 rollback hits bits==53 with bit-60 set in val.
 (def- check-bool-bits53-eof-parity () -> i64 (!io)
-  (let* ((pix (mk-bits53-scene-loop (u8-vec-make 3267 0) 0 0))
-         (opts (venc/vp8encopts-with-sharpness
-                 (venc/vp8encopts-with-filter-strength (venc/vp8encopts-with-quality (venc/vp8-enc-default-opts) 25) 63) 7)))
-    (check (match (img/image-make 33 33 3 8 pix)
-             ((res/Err _) nil)
-             ((res/Ok im0)
-              (match (venc/webp-encode-vp8-opts im0 opts)
-                ((res/Err _) nil)
-                ((res/Ok wb)
-                 (match (dec-yuv-dfl (sub wb 20 (len wb)))
-                   ((res/Err _) nil)
-                   ((res/Ok yuv)
-                    (let ((ref (yuv-to-rgba-op yuv)))
-                      (match (webp/webp-decode wb)
-                        ((res/Err _) nil)
-                        ((res/Ok im)
-                         (and (fx= (u8-vec-ref (vd/vp8yuv-y yuv) 1568) 120)
-                              (fx= (u8-vec-ref (vd/vp8yuv-u yuv) 400) 130)
-                              (fx= (u8-vec-ref (vd/vp8yuv-v yuv) 400) 126)
-                              (u8-vec-eq-range (img/image-bytes im) 0 ref 0 (u8-vec-len ref))))))))))))
-           "vp8 hw bool bits==53 exit un-read parity (33x33 q=25 f=63 last MB Y=120 U=130 V=126)")))
+  (let* ((b64s
+          "UklGRr4BAABXRUJQVlA4ILEBAACQAQCdASohACEAD/jAAAASziawiUUA/gyx/wEPuEVTuzsDGrWUMdrx7TCks1MObU5XTk355f8pzDQ0mdgUPskZaTM/gc8UFtPt7V//rEHb1vqs19MGFfJsDX+hvW4Gv9DR8Bj/g0fAY/4Ny1YSQeWEeBQEeBQEggP+jymL2PJmXkLYhjl3aP+a2Y0cZsrtHJLWBFnhB399I+bJdkxU0WCbLTffEw8jq2d5aXQ4xaYeeFXj8WqaQmkJ8fnNUlEj3zqUPHq8vbBMULFI3rFgv0ZoT1u7b/+C6dNPOr9C6dNPOr9C6dNPOr9BKG2P5u7YXulfN3bC90r5u7YXulfN3bBhgfsu4H+Li47jjBpdAwVOdxxg0ugYKXicNZaXE4ay1YqhqoaqGqXlnonD+DGHaJfKv42rff7b77jMMfZlTjdtda6oHl/iMH4QWMDDudLjAd4RgxR1kDoMI0UMIWwRSOQzpPHmyTdVwh+c5xn+pW84z/U13HFf1K3nGf6m/mkqgA+9b/EDGxn8fBBgMbGfx8EGAxsZ/HwQYDGx0+4zZuXtG/e9raHXuLuKEx0ewsKTD5AAAA==")
+         (wb (match (b64/base64-decode b64s) ((res/Ok s) s) ((res/Err _) ""))))
+    (check (and (fx= (len wb) 454)
+                (match (dec-yuv-dfl (sub wb 20 (len wb)))
+                  ((res/Err _) nil)
+                  ((res/Ok yuv)
+                   (let ((ref (yuv-to-rgba-op yuv)))
+                     (match (webp/webp-decode wb)
+                       ((res/Err _) nil)
+                       ((res/Ok im)
+                        (and (fx= (u8-vec-ref (vd/vp8yuv-y yuv) 1568) 118)
+                             (fx= (u8-vec-ref (vd/vp8yuv-u yuv) 400) 130)
+                             (fx= (u8-vec-ref (vd/vp8yuv-v yuv) 400) 134)
+                             (u8-vec-eq-range (img/image-bytes im) 0 ref 0 (u8-vec-len ref)))))))))
+           "vp8 hw bool bits==53 exit un-read parity (frozen 454B 33x33 q=25 f=63 last MB Y=118 U=130 V=134)")))
 
 ;; Group 12: Wave 42 branchless has_nz s16-wraparound + WHT4x4 s16-wrap + bits==53 EOF-handoff regressions.
 (def- test-w42-hasnz-wrap-parity () -> i64 (!io)
