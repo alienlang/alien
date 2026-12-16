@@ -1091,7 +1091,34 @@
                         (qpack/qpack-encode-int 128 7 1000)
                         (rep-byte 0 1000 (strbuf-new 1000))))
          (qdec-bad-idx (qpack/qpack-decode-section-dyn qt0 qbad-idx))
-         (qforged (qpack/make-qpacktable 4096 4096 4096 100 1000000 0 1000000 0 (map) (map) 0 (qpack/qpacktable-huff qt0))))
+         (qforged (qpack/make-qpacktable 4096 4096 4096 100 1000000 0 1000000 0 (map) (map) 0 (qpack/qpacktable-huff qt0)))
+         ;; RFC 9204 Section 2.2.1: a decoder MAY treat an over-declared Required Insert Count as a decompression error;
+         ;; this decoder enforces exact RIC and returns QPACK_DECOMPRESSION_FAILED (512).
+         (qt-c (qpack/qpack-table-set-cap qt0 4096))
+         (qt-1 (if (null qt-c) qt0 (let ((t1 (qpack/qpack-table-insert qt-c "x-a" "1"))) (if (null t1) qt0 t1))))
+         (qt-2 (let ((t2 (qpack/qpack-table-insert qt-1 "x-b" "2"))) (if (null t2) qt-1 t2)))
+         ;; RIC=2 (encoded=3), Base=2: static-only (:method GET = 0xD1) has expected RIC=0 != 2 -> status 2 / err 512.
+         (qdec-ric-over-static (qpack/qpack-decode-section-dyn qt-2 (cat (bytes-byte 3) (bytes-byte 0) (bytes-byte 209))))
+         ;; RIC=2, Base=2: dynamic relative index 1 -> abs=0 -> expected RIC=1 != 2 -> status 2 / err 512.
+         (qdec-ric-over-partial (qpack/qpack-decode-section-dyn qt-2 (cat (bytes-byte 3) (bytes-byte 0) (bytes-byte 129))))
+         ;; RIC=2, Base=2: dynamic relative index 0 -> abs=1 -> expected RIC=2 == 2 -> status 0.
+         (qdec-ric-exact-rel (qpack/qpack-decode-section-dyn qt-2 (cat (bytes-byte 3) (bytes-byte 0) (bytes-byte 128))))
+         ;; RIC=2, Base=0 (S=1, DeltaBase=1 -> base = 2 - 1 - 1 = 0): post-base index 1 -> abs=1 -> expected RIC=2 == 2.
+         (qdec-ric-exact-pb (qpack/qpack-decode-section-dyn qt-2 (cat (bytes-byte 3) (bytes-byte 129) (bytes-byte 17))))
+         ;; RIC=2, Base=2: literal with dynamic name ref rel=0 -> abs=1, value "v" -> expected RIC=2 == 2.
+         (qdec-ric-exact-nref (qpack/qpack-decode-section-dyn qt-2 (cat (bytes-byte 3) (bytes-byte 0) (bytes-byte 64) (bytes-byte 1) "v")))
+         ;; RIC=2, Base=0: literal with post-base name ref pb=1 -> abs=1, value "v" -> expected RIC=2 == 2.
+         (qdec-ric-exact-pbnref (qpack/qpack-decode-section-dyn qt-2 (cat (bytes-byte 3) (bytes-byte 129) (bytes-byte 1) (bytes-byte 1) "v")))
+         ;; RIC=2, Base=2: descending dynamic refs rel=0 (abs=1) then rel=1 (abs=0) -> max_ref=1, expected RIC=2 == 2.
+         (qdec-ric-desc (qpack/qpack-decode-section-dyn qt-2 (cat (bytes-byte 3) (bytes-byte 0) (bytes-byte 128) (bytes-byte 129))))
+         ;; RIC=0, Base=0: static-only (:method GET = 0xD1) -> max_ref=-1, expected RIC=0 == 0.
+         (qdec-ric0-static (qpack/qpack-decode-section-dyn qt-2 (cat (bytes-byte 0) (bytes-byte 0) (bytes-byte 209))))
+         ;; RIC=0, Base=0: literal-only ("ab" . "z") -> max_ref=-1, expected RIC=0 == 0.
+         (qdec-ric0-lit (qpack/qpack-decode-section-dyn qt-2 (cat (bytes-byte 0) (bytes-byte 0) (bytes-byte 34) "ab" (bytes-byte 1) "z")))
+         ;; RIC=0, Base=0: literal with static name ref (:path = 1 -> 0x51 = 81), value "/" -> max_ref=-1, expected RIC=0 == 0.
+         (qdec-ric0-st-nref (qpack/qpack-decode-section-dyn qt-2 (cat (bytes-byte 0) (bytes-byte 0) (bytes-byte 81) (bytes-byte 1) "/")))
+         ;; RIC=1 (encoded=2), Base=1: static-only has max_ref=-1, expected RIC=0 != 1 -> status 2 / err 512.
+         (qdec-ric1-static (qpack/qpack-decode-section-dyn qt-2 (cat (bytes-byte 2) (bytes-byte 0) (bytes-byte 209)))))
     (and (chk "acr-huff-6k-o1-roundtrip" (and (not (null d6k)) (equal d6k s6k)))
          (chk "acr-h2-huff-30bit-roundtrip" (and (not (null h2dec-long)) (equal h2dec-long h2long)))
          (chk "acr-h2-hpack-1800-fields-o1"
@@ -1108,7 +1135,35 @@
               (fx= (qpack/qpackencres-ric (qpack/qpack-encode-section-dyn qforged (list (cons "x-k" "v")) nil)) 0))
          (chk "qpack-encode-int-clamps-neg-and-prefix"
               (and (fx= (byte (qpack/qpack-encode-int 192 6 -1) 0) 192)
-                   (fx= (byte (qpack/qpack-encode-int 0 0 0) 0) 0))))))
+                   (fx= (byte (qpack/qpack-encode-int 0 0 0) 0) 0)))
+         (chk "qpack-over-declared-ric-static-rejected"
+              (and (fx= (qpack/qpackdecres-status qdec-ric-over-static) 2)
+                   (fx= (qpack/qpackdecres-err qdec-ric-over-static) 512)))
+         (chk "qpack-over-declared-ric-partial-rejected"
+              (and (fx= (qpack/qpackdecres-status qdec-ric-over-partial) 2)
+                   (fx= (qpack/qpackdecres-err qdec-ric-over-partial) 512)))
+         (chk "qpack-exact-ric-all-4-dyn-forms-ok"
+              (and (fx= (qpack/qpackdecres-status qdec-ric-exact-rel) 0)
+                   (equal (qpack/qpackdecres-fields qdec-ric-exact-rel) (list (cons "x-b" "2")))
+                   (fx= (qpack/qpackdecres-status qdec-ric-exact-pb) 0)
+                   (equal (qpack/qpackdecres-fields qdec-ric-exact-pb) (list (cons "x-b" "2")))
+                   (fx= (qpack/qpackdecres-status qdec-ric-exact-nref) 0)
+                   (equal (qpack/qpackdecres-fields qdec-ric-exact-nref) (list (cons "x-b" "v")))
+                   (fx= (qpack/qpackdecres-status qdec-ric-exact-pbnref) 0)
+                   (equal (qpack/qpackdecres-fields qdec-ric-exact-pbnref) (list (cons "x-b" "v")))))
+         (chk "qpack-ric-max-of-descending-refs"
+              (and (fx= (qpack/qpackdecres-status qdec-ric-desc) 0)
+                   (equal (qpack/qpackdecres-fields qdec-ric-desc) (list (cons "x-b" "2") (cons "x-a" "1")))))
+         (chk "qpack-ric0-static-and-literal-ok"
+              (and (fx= (qpack/qpackdecres-status qdec-ric0-static) 0)
+                   (equal (qpack/qpackdecres-fields qdec-ric0-static) (list (cons ":method" "GET")))
+                   (fx= (qpack/qpackdecres-status qdec-ric0-lit) 0)
+                   (equal (qpack/qpackdecres-fields qdec-ric0-lit) (list (cons "ab" "z")))
+                   (fx= (qpack/qpackdecres-status qdec-ric0-st-nref) 0)
+                   (equal (qpack/qpackdecres-fields qdec-ric0-st-nref) (list (cons ":path" "/")))))
+         (chk "qpack-ric1-static-only-rejected"
+              (and (fx= (qpack/qpackdecres-status qdec-ric1-static) 2)
+                   (fx= (qpack/qpackdecres-err qdec-ric1-static) 512))))))
 
 ;; Entry point: run every fuzz family; any property violation raises with its label.
 (def main () -> i64
