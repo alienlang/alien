@@ -1890,7 +1890,58 @@
       (print "R5_M2D_VP8_PRED hw=0 (portable fallback)"))
     (sha256 (cat (u8->str f1) (u8->str f3)))))
 
-;; Entry point: runs all R5 suites + Wave 18 extended ops + Wave 39/40/M2D NEON regressions + GC clone stress and returns hex digest.
+;; Packs canonical JPEG zigzag-to-natural permutation into qzz[128..191] with s16 quant qv at qzz[0..127].
+(def- fill-m1f-qzz ((v !u8-vec) (i i64) (qv i64)) -> u8-vec
+  (if (fx>= i 64) v
+    (let* ((zz (list 0 1 8 16 9 2 3 10 17 24 32 25 18 11 4 5 12 19 26 33 40 48 41 34 27 20 13 6 7 14 21 28
+                     35 42 49 56 57 50 43 36 29 22 15 23 30 37 44 51 58 59 52 45 38 31 39 46 53 60 61 54 47 55 62 63))
+           ((v1 !u8-vec) (u8-vec-set-u16 v (fxshl i 1) (fxand qv 65535)))
+           ((v2 !u8-vec) (u8-vec-set v1 (fx+ 128 i) (nth i zz))))
+      (fill-m1f-qzz v2 (fx+ i 1) qv))))
+
+;; Verifies Wave M1F AArch64 NEON JPEG decode: ybase+uzp2 BT.601 corners, wrap-free prog_safe, prog strip IDCT, and prog AC/DC rollback!
+(def- test-m1f-jpeg-neon-parity () -> str (!io)
+  ;; 1) flt=9 bpp=3/4 & flt=10 bpp=3 extreme BT.601 corners (0/1/127/128/254/255) verifying exact uzp2.8h parity.
+  (let* ((w 36)
+         (y0 (u8-vec-fill (u8-vec-fill (u8-vec-make w 0) 0 12 255) 12 12 128))
+         (c0 (u8-vec-fill (u8-vec-fill (u8-vec-make (fxshl w 1) 0) 0 18 255) 36 18 255))
+         (r9a (u8-vec-png-unfilter-row 9 3 (u8-vec-make (fx* w 3) 0) 0 y0 0 c0 0 w))
+         (r9b (u8-vec-png-unfilter-row 9 4 (u8-vec-make (fx* w 4) 0) 0 y0 0 c0 0 w))
+         ;; 2) flt=19 mode=5 wrap-free prog_safe: exact -1024/+1023 pass, -1025/+1024/-32768*255 fail, DC-only skipped!
+         (q1 (fill-m1f-qzz (u8-vec-make 192 0) 0 1))
+         (q255 (fill-m1f-qzz (u8-vec-make 192 0) 0 255))
+         (b-ok (u8-vec-set-u16 (u8-vec-set-u16 (u8-vec-make 256 0) 2 1023) 124 (fxand -1024 65535)))
+         (b-hi (u8-vec-set-u16 (u8-vec-make 128 0) 4 1024))
+         (b-lo (u8-vec-set-u16 (u8-vec-make 128 0) 6 (fxand -1025 65535)))
+         (b-wr (u8-vec-set-u16 (u8-vec-make 128 0) 2 32768))
+         (s-ok (u8-vec-png-unfilter-row 19 5 (u8-vec-make 8 0) 0 b-ok 0 q1 0 2))
+         (s-hi (u8-vec-png-unfilter-row 19 5 (u8-vec-make 8 0) 0 b-hi 0 q1 0 1))
+         (s-lo (u8-vec-png-unfilter-row 19 5 (u8-vec-make 8 0) 0 b-lo 0 q1 0 1))
+         (s-wr (u8-vec-png-unfilter-row 19 5 (u8-vec-make 8 0) 0 b-wr 0 q255 0 1))
+         (hw-p (not (fx= (u8-vec-ref s-ok 0) 0)))
+         ;; 3) flt=19 mode=2 progressive strip IDCT on 2x1 blocks (block 0 full AC + block 1 DC-only).
+         ((c-id !u8-vec) (u8-vec-set-u16 (u8-vec-set-u16 (u8-vec-set-u16 (u8-vec-make 256 0) 0 120) 2 (fxand -300 65535)) 128 50))
+         (c-id2 (u8-vec-set-u16 (u8-vec-set-u16 c-id 14 250) 126 (fxand -90 65535)))
+         (p-id (u8-vec-png-unfilter-row 19 2 (u8-vec-make 128 0) 2 c-id2 0 q1 0 1))
+         ;; 4) flt=19 mode=1 AC Refine rollback on truncated stream restores 128B block verbatim!
+         ((ac-st0 !u8-vec) (u8-vec-set-u16 (u8-vec-set-u16 (u8-vec-make 320 0) 2 4) 4 (fxand -8 65535)))
+         (prm (fxor 1 (fxor (fxshl 63 8) (fxor (fxshl 1 16) (fxor (fxshl 2 24) (fxshl 2 40))))))
+         ((ac-st1 !u8-vec) (put-i64-le! (put-i64-le! (put-i64-le! ac-st0 256 0) 288 2) 296 1))
+         ((ac-st2 !u8-vec) (put-i64-le! ac-st1 304 prm))
+         (ac-rb (u8-vec-png-unfilter-row 19 1 ac-st2 256 "" 0 (u8-vec-make 4608 0) 0 0)))
+    (if hw-p
+      (let ((pdig (sha256 (u8->str p-id))))
+        (chk (fx= (u8-vec-ref s-ok 0) 1) "m1f prog_safe -1024/+1023 pass")
+        (chk (fx= (u8-vec-ref s-hi 0) 2) "m1f prog_safe +1024 fail")
+        (chk (fx= (u8-vec-ref s-lo 0) 2) "m1f prog_safe -1025 fail")
+        (chk (fx= (u8-vec-ref s-wr 0) 2) "m1f prog_safe -32768*255 wrap-free fail")
+        (chk (and (fx= (u8-vec-ref ac-rb 312) 2) (fx= (u8-vec-u16-at ac-rb 2) 4)
+                  (fx= (u8-vec-u16-at ac-rb 4) (fxand -8 65535))) "m1f prog_ac refine rollback exact")
+        (print (cat "R5_M1F_JPEG hw=1 " (to-hex-loop pdig 0 (len pdig) (strbuf-new 64)))))
+      (print "R5_M1F_JPEG hw=0 (portable fallback)"))
+    (sha256 (cat (u8->str r9a) (u8->str r9b)))))
+
+;; Entry point: runs all R5 suites + Wave 18 extended ops + Wave 39/40/M2D/M1F NEON regressions + GC clone stress and returns hex digest.
 (def main () -> str (!io !try)
   (test-flt16-scaled-oob)
   (test-flt15-opt-modes)
@@ -1907,8 +1958,9 @@
          (d9 (test-m1a-r5-parity))
          (d10 (test-flt19-scaled-parity))
          (d11 (test-m2d-vp8-pred-yuv-parity))
+         (d12 (test-m1f-jpeg-neon-parity))
          (gcs (test-gc-clone-loop 0 (make-rand-u8 4096 501) (make-rand-i32 1024 502)
                                   (i64-vec-make 160 12) (i64-vec-make 64 4) 0))
-         (tr (sha256 (cat d1 d2 d3 d4 d5 d6 d7 d8 d9 d10 d11 (str gcs))))
+         (tr (sha256 (cat d1 d2 d3 d4 d5 d6 d7 d8 d9 d10 d11 d12 (str gcs))))
          (hex (to-hex-loop tr 0 (len tr) (strbuf-new 64))))
     (cat "MEDIA_R5_SIMD_OK " hex)))
