@@ -5557,11 +5557,11 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       }();
       const auto mid = xa_air_ptw_mod_pass_safe(pre, mod_data);
       if (al_eq(mid, pre)) {
-        return al_list(hfuncs, nullptr, nullptr);
+        return al_list(al_tail(pt), xa_air_ipa_svnm_promote_x64(pre), nullptr);
       } else {
         const auto keep = xa_air_pwf_ptw_chained(mid, xa_air_pwf_ptw_twin_set(mid, all_m, AlMap{}), AlMap{});
         if (al_len(keep) == int64_t{0}) {
-          return al_list(hfuncs, nullptr, nullptr);
+          return al_list(al_tail(pt), xa_air_ipa_svnm_promote_x64(pre), nullptr);
         } else {
           const auto mk = xa_air_pwf_ptw_filter_mark(
             mid,

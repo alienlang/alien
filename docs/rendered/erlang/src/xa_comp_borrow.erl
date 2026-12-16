@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 181 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 184 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_bor_head_p/1, xa_bor_type_p/1, xa_bor_tail/1, xa_bor_erase/1, xa_bor_to_bang/1, xa_bor_valid_bang_p/1, xa_bor_base/1, xa_bor_pos_msg/0, xa_bor_chk_not_here/1, xa_bor_chk_lambda_param/1, xa_bor_slot_p/1, xa_bor_mk_slot/1, xa_bor_param_slot/1, xa_bor_mask/3, xa_bor_mask_merge/5, xa_bor_env_pu/3, xa_bor_val_p/1, xa_bor_err/2, xa_bor_err_slot/3, xa_bor_read/5, xa_bor_alias_slot/1, xa_bor_bind_alias_list/6, xa_bor_store_ctor_p/1, xa_bor_call_arg/4, xa_bor_collect_lent/4, xa_bor_cast_binder/1, xa_bor_build_ext/5, xa_bor_drop/2, xa_bor_tv/1, xa_bor_tree_has_loop/1, xa_bor_chk_trait_sig/4, xa_bor_chk_type_name/1, xa_bor_uniq_only/1, xa_bor_uniq_only_loop/2, xa_bor_collect_bexp/3, xa_bor_collect_bchk/3, xa_bor_mod_bchk/1, xa_bor_emit_lines/3, xa_bor_fmt_xao/3, xa_bor_record_xb/3, xa_bor_cap60/3, xa_bor_chk_trait_rec/3, xa_bor_exp_param_tys/3, xa_bor_utbl_bmask/2, xa_bor_cmod_with_ext/1, xa_borp_thunk_p/1, xa_borp_thunks_p/1, xa_borp_shape_p/1, xa_borp_in_branch_p/1, xa_borp_err/3, xa_borp_eval/6, xa_borp_chk_result/3, xa_borp_uid_name/3, xa_borp_outer_dead/7, xa_borp_cont/6, xa_borp_chk_setq/3, xa_air_ptw_sk_nonempty_p/1, xa_air_ptw_sk_uniform/1, xa_air_ptw_kind_dup_p/4, xa_air_ptw_infer_local/7, xa_air_ptw_prop_callees/4, xa_air_ptw_st_mix3_ok_p/0, xa_air_ptw_st_root_fbox_ok_p/0, xa_air_ptw_nm_p/3, xa_air_ptw_val_fix_p/2, xa_air_ptw_match_fbox_at/4, xa_air_ptw_fixword_vt/4, xa_air_ptw_match_fbip1_at/3, xa_air_ptw_match_cold_at/6, xa_air_ptw_split_cold_blk/7, xa_air_ptw_inline_cold_blks_ex/9, xa_air_ptw_name_entries/8, xa_air_opt_loop_wf_scan_rs/7, xa_air_opt_loop_wf_hps_ex/7, xa_air_opt_loop_wf_site_reqs/2, xa_air_opt_loop_wf_expand_clone/8, xa_air_opt_loop_wbce_skip_ptw_p/1, xa_air_opt_loop_wbce/3, xa_air_ptw_root_collect/4, xa_air_ptw_root_apply/5, xa_air_ptw_collapse_cw_mod/3]).
+-export([xa_bor_head_p/1, xa_bor_type_p/1, xa_bor_tail/1, xa_bor_erase/1, xa_bor_to_bang/1, xa_bor_valid_bang_p/1, xa_bor_base/1, xa_bor_pos_msg/0, xa_bor_chk_not_here/1, xa_bor_chk_lambda_param/1, xa_bor_slot_p/1, xa_bor_mk_slot/1, xa_bor_param_slot/1, xa_bor_mask/3, xa_bor_mask_merge/5, xa_bor_env_pu/3, xa_bor_val_p/1, xa_bor_err/2, xa_bor_err_slot/3, xa_bor_read/5, xa_bor_alias_slot/1, xa_bor_bind_alias_list/6, xa_bor_store_ctor_p/1, xa_bor_call_arg/4, xa_bor_collect_lent/4, xa_bor_cast_binder/1, xa_bor_build_ext/5, xa_bor_drop/2, xa_bor_tv/1, xa_bor_tree_has_loop/1, xa_bor_chk_trait_sig/4, xa_bor_chk_type_name/1, xa_bor_uniq_only/1, xa_bor_uniq_only_loop/2, xa_bor_collect_bexp/3, xa_bor_collect_bchk/3, xa_bor_mod_bchk/1, xa_bor_emit_lines/3, xa_bor_fmt_xao/3, xa_bor_record_xb/3, xa_bor_cap60/3, xa_bor_chk_trait_rec/3, xa_bor_exp_param_tys/3, xa_bor_utbl_bmask/2, xa_bor_cmod_with_ext/1, xa_borp_thunk_p/1, xa_borp_thunks_p/1, xa_borp_shape_p/1, xa_borp_in_branch_p/1, xa_borp_err/3, xa_borp_eval/6, xa_borp_chk_result/3, xa_borp_uid_name/3, xa_borp_outer_dead/7, xa_borp_cont/6, xa_borp_chk_setq/3, xa_air_ptw_sk_nonempty_p/1, xa_air_ptw_sk_uniform/1, xa_air_ptw_sk_has_sb_p/1, xa_air_ptw_kind_dup_p/4, xa_air_ptw_infer_local/7, xa_air_ptw_prop_callees/4, xa_air_ptw_st_mix3_ok_p/0, xa_air_ptw_st_root_fbox_ok_p/0, xa_air_ptw_nm_p/3, xa_air_ptw_val_fix_p/2, xa_air_ptw_match_fbox_at/4, xa_air_ptw_fixword_vt/4, xa_air_ptw_match_fbip1_at/3, xa_air_ptw_match_cold_at/6, xa_air_ptw_split_cold_blk/7, xa_air_ptw_inline_cold_blks_ex/9, xa_air_ptw_name_entries/8, xa_air_opt_loop_wf_scan_rs/7, xa_air_opt_loop_wf_hps_ex/7, xa_air_opt_loop_wf_site_reqs/2, xa_air_opt_loop_wf_expand_clone/8, xa_air_opt_loop_wbce_skip_ptw_p/1, xa_air_opt_loop_wbce/3, xa_air_ptw_root_collect/5, xa_air_ptw_root_apply/5, xa_air_ptw_collapse_cw_mod/3]).
 
 %% True for the exact borrow head names (lowercased). Matching is by whole name, never by prefix, so `&rest`,
 %% `&open` and other `&` markers are never mistaken for a borrow type.
@@ -853,6 +853,27 @@ xa_air_ptw_sk_uniform(Sk) ->
                 true -> xa_air_ptw_kmap_uniform(maps:keys(Sk), Sk, nil);
                 false -> nil
             end
+        end
+    end.
+
+%% True when any entry of `kmap` over keys `ks` has kind `'strbuf`.
+% local
+xa_air_ptw_kmap_has_sb_p(Ks, Kmap) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> nil;
+        false -> case (maps:get(al_car(Ks), Kmap, nil) =:= strbuf) of
+            true -> true;
+            false -> xa_air_ptw_kmap_has_sb_p(al_cdr(Ks), Kmap)
+        end
+    end.
+
+%% True when PTW kind descriptor `sk` includes `'strbuf` (whose cold push slow path may reallocate and trigger GC).
+xa_air_ptw_sk_has_sb_p(Sk) ->
+    case (Sk =:= strbuf) of
+        true -> true;
+        false -> case is_map(Sk) of
+            true -> xa_air_ptw_kmap_has_sb_p(maps:keys(Sk), Sk);
+            false -> nil
         end
     end.
 
@@ -2773,7 +2794,11 @@ xa_air_opt_loop_wbce_ptw_insts_p(Insts, I, N, ColdP, Uses) ->
                         case xa_air_ptw_trap_rt_p(Rtn) of
                             AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
                             _ ->
-                                case xa_air_ptw_fbip_rt_p(Rtn) of
+                                case case al_truthy(xa_air_ptw_fbip_rt_p(Rtn)) of
+                                    true ->
+                                        (not (xa_air_pwf_rt_kind(Rtn) =:= strbuf));
+                                    false -> nil
+                                end of
                                     AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
                                     _ ->
                                         xa_air_ptw_ro_rt_p(Rtn)
@@ -3082,7 +3107,8 @@ xa_air_ptw_root_prov_insts(Insts, I, N, ColdOk, St, Env, Uses, Valtbl) ->
                             Valtbl
                         );
                         false -> case ((Op =:= "call.rt") andalso al_truthy(xa_air_ptw_fbip_rt_p(xa_air_v_callee_name(Args)))) of
-                            true -> V_2 = case ((is_list(Args) andalso Args =/= []) andalso al_pairp(al_cdr(Args))) of
+                            true -> Fk = xa_air_pwf_rt_kind(xa_air_v_callee_name(Args)),
+                            V_2 = case ((is_list(Args) andalso Args =/= []) andalso al_pairp(al_cdr(Args))) of
                                 true -> xa_air_pwf_var(al_nth(1, Args));
                                 false -> nil
                             end,
@@ -3095,6 +3121,10 @@ xa_air_ptw_root_prov_insts(Insts, I, N, ColdOk, St, Env, Uses, Valtbl) ->
                                     (not al_null(xa_air_ptw_match_fbip1_at(Insts, I, Valtbl)));
                                 false -> nil
                             end,
+                            BaseSt = case (Fk =:= strbuf) of
+                                true -> #{};
+                                false -> St
+                            end,
                             case (Ve_1 =:= nil orelse Ve_1 =:= []) of
                                 true -> #{};
                                 false ->
@@ -3104,8 +3134,8 @@ xa_air_ptw_root_prov_insts(Insts, I, N, ColdOk, St, Env, Uses, Valtbl) ->
                                         N,
                                         ExpOk,
                                         case (Dst =:= nil orelse Dst =:= []) of
-                                            true -> St;
-                                            false -> al_put(St, Dst, Ve_1)
+                                            true -> BaseSt;
+                                            false -> al_put(BaseSt, Dst, Ve_1)
                                         end,
                                         Env,
                                         Uses,
@@ -3152,11 +3182,15 @@ xa_air_ptw_root_prov_insts(Insts, I, N, ColdOk, St, Env, Uses, Valtbl) ->
                                                 true -> nil;
                                                 false -> maps:get(Cv, St, nil)
                                             end,
+                                            BaseSt_1 = case al_truthy(xa_air_ptw_sk_has_sb_p(al_at(Cr, 3))) of
+                                                true -> #{};
+                                                false -> St
+                                            end,
                                             St1 = case (Dst =:= nil orelse Dst =:= []) of
-                                                true -> St;
+                                                true -> BaseSt_1;
                                                 false -> case (not (Ve_2 =:= nil orelse Ve_2 =:= [])) of
-                                                    true -> al_put(St, Dst, Ve_2);
-                                                    false -> xa_air_pwf_kill(St, Dst)
+                                                    true -> al_put(BaseSt_1, Dst, Ve_2);
+                                                    false -> xa_air_pwf_kill(BaseSt_1, Dst)
                                                 end
                                             end,
                                             xa_air_ptw_root_prov_insts(Insts, al_wrap((I + 1)), N, nil, St1, Env, Uses, Valtbl);
@@ -3394,11 +3428,15 @@ xa_air_ptw_root_xfer(Insts, I, N, ColdOk, St, Env, Uses, Valtbl, RwP, Nrt, Acc) 
                                     end;
                                 false -> nil
                             end,
+                            BaseSt = case (Fk =:= strbuf) of
+                                true -> #{};
+                                false -> St
+                            end,
                             St1_2 = case al_truthy(Ok) of
                                 true ->
                                     case (Dst =:= nil orelse Dst =:= []) of
-                                        true -> St;
-                                        false -> al_put(St, Dst, Ve_1)
+                                        true -> BaseSt;
+                                        false -> al_put(BaseSt, Dst, Ve_1)
                                     end;
                                 false -> #{}
                             end,
@@ -3452,13 +3490,17 @@ xa_air_ptw_root_xfer(Insts, I, N, ColdOk, St, Env, Uses, Valtbl, RwP, Nrt, Acc) 
                                     end,
                                     case al_truthy(Ok_1) of
                                         true -> Rk = maps:get(Cn, Retp, nil),
+                                        BaseSt_1 = case al_truthy(xa_air_ptw_sk_has_sb_p(al_at(Cr, 3))) of
+                                            true -> #{};
+                                            false -> St
+                                        end,
                                         St1_3 = case maps:is_key(Cn, ExtTc) of
                                             true -> #{};
                                             false -> case (Dst =:= nil orelse Dst =:= []) of
-                                                true -> St;
+                                                true -> BaseSt_1;
                                                 false -> case (Rk =:= nil orelse Rk =:= []) of
-                                                    true -> xa_air_pwf_kill(St, Dst);
-                                                    false -> al_put(St, Dst, [Rk])
+                                                    true -> xa_air_pwf_kill(BaseSt_1, Dst);
+                                                    false -> al_put(BaseSt_1, Dst, [Rk])
                                                 end
                                             end
                                         end,
@@ -3770,6 +3812,17 @@ xa_air_ptw_root_unexp_fbox_p(Blocks, B, Nb, Nent, Uses, Valtbl) ->
             end
     end.
 
+%% True when any site in `sites` has kind `'strbuf`.
+% local
+xa_air_ptw_sites_has_sb_p(Sites) ->
+    case (Sites =:= nil orelse Sites =:= []) of
+        true -> nil;
+        false -> case (al_nth(5, al_car(Sites)) =:= strbuf) of
+            true -> true;
+            false -> xa_air_ptw_sites_has_sb_p(al_cdr(Sites))
+        end
+    end.
+
 %% Analyze one non-`twins` function as a root (exit-allocating) PTW candidate; returns `(rec psites exits nent)` or nil.
 % local
 xa_air_ptw_root_analyze(Fn, AllNames, Env) ->
@@ -3860,6 +3913,7 @@ xa_air_ptw_root_analyze(Fn, AllNames, Env) ->
                     Uses = xa_air_pwf_uses(Blocks, 0, Nb, #{}),
                     Sites = xa_air_pwf_sites(Blocks, 0, Nb, Preds, Defs, Uses, Blkidx, nil),
                     case ((not al_truthy(xa_air_ptw_sites_kind_ok_p(Sites))) orelse
+                        (al_truthy(xa_air_ptw_sites_has_sb_p(Sites)) andalso (xa_list_len(Sites) < 4)) orelse
                         ((xa_list_len(Sites) < 2) andalso
                             (not al_truthy(xa_air_ptw_root_has_twin_call_p(Blocks, 0, Nb, Twins))))) of
                         true -> nil;
@@ -3894,7 +3948,8 @@ xa_air_ptw_root_analyze(Fn, AllNames, Env) ->
                                         true -> nil;
                                         false ->
                                             Psites = xa_air_ptw_root_proven_sites(Sites, al_car(Vp), nil),
-                                            case ((xa_list_len(Psites) < 2) andalso (al_cdr(Vp) < 1)) of
+                                            case (((xa_list_len(Psites) < 2) andalso (al_cdr(Vp) < 1)) orelse
+                                                (al_truthy(xa_air_ptw_sk_has_sb_p(Km0)) andalso (xa_list_len(Psites) < 4))) of
                                                 true -> nil;
                                                 false ->
                                                     Nent = xa_air_ptw_name_entries(Blocks, 0, Nb, Preds, al_car(Vp), Est, #{}, #{}),
@@ -3966,14 +4021,14 @@ xa_air_ptw_build_root_twin(Rinfo, Env) ->
             xa_air_opt_l_cfg_dce(xa_air_opt_bw_fn(xa_air_opt_licm_fn(xa_air_opt_l_fn_core(xa_air_opt_l_cfg_dce(Tfn2)))))
     end.
 
-%% Collect root (exit-allocating) PTW candidates across `fns` not already in `twins` (`env = (twins ro-fns retp ext-tc)`).
-xa_air_ptw_root_collect(Fns, AllNames, Env, Acc) ->
+%% Collect root (exit-allocating) PTW candidates across `fns` not already in `twins` or `skip-m` (`env = (twins ro-fns retp ext-tc)`).
+xa_air_ptw_root_collect(Fns, AllNames, Env, SkipM, Acc) ->
     case (Fns =:= nil orelse Fns =:= []) of
         true -> Acc;
         false ->
             Fn = al_car(Fns),
             Nm = xa_air_fn_name(Fn),
-            Ri = case maps:is_key(Nm, al_nth(0, Env)) of
+            Ri = case (maps:is_key(Nm, al_nth(0, Env)) orelse maps:is_key(Nm, SkipM)) of
                 true -> nil;
                 false -> xa_air_ptw_root_analyze(Fn, AllNames, Env)
             end,
@@ -3981,6 +4036,7 @@ xa_air_ptw_root_collect(Fns, AllNames, Env, Acc) ->
                 al_cdr(Fns),
                 AllNames,
                 Env,
+                SkipM,
                 case (Ri =:= nil orelse Ri =:= []) of
                     true -> Acc;
                     false -> al_put(Acc, Nm, Ri)
@@ -4052,7 +4108,13 @@ xa_air_ptw_cw_rt_sub(Nm) ->
                         (Nm =:= "rt_fbip_u8_vec_set") orelse
                         (Nm =:= "rt_w1d_u8v_copy")) of
                         true -> 248;
-                        false -> 0
+                        false -> case al_truthy(xa_set_has(
+                            Nm,
+                            " rt_b_strbuf_new rt_b_strbuf_clear rt_b_strbuf_push_byte rt_b_strbuf_push_u16 rt_b_strbuf_push_u32 rt_b_strbuf_push_u56 rt_b_strbuf_push_u64 rt_b_strbuf_push_f32 rt_b_strbuf_push_f64 rt_b_strbuf_push_i64 "
+                        )) of
+                            true -> 208;
+                            false -> 0
+                        end
                     end
                 end
             end
@@ -4069,7 +4131,13 @@ xa_air_ptw_cw_pass0_sub(Nm) ->
             (Nm =:= "rt_b_u8_vec_fill") orelse
             (Nm =:= "rt_fbip_u8_vec_fill")) of
             true -> 248;
-            false -> 0
+            false -> case al_truthy(xa_set_has(
+                Nm,
+                " rt_fbip_strbuf_clear rt_fbip_strbuf_push_byte rt_fbip_strbuf_push_u16 rt_fbip_strbuf_push_u32 rt_fbip_strbuf_push_u56 rt_fbip_strbuf_push_u64 rt_fbip_strbuf_push_f32 rt_fbip_strbuf_push_f64 rt_fbip_strbuf_push_i64 rt_fbip_strbuf_push_str rt_fbip_strbuf_push_slice rt_fbip_strbuf_push_backref rt_b_strbuf_push_str rt_b_strbuf_push_slice rt_b_strbuf_push_backref "
+            )) of
+                true -> 208;
+                false -> 0
+            end
         end
     end.
 
@@ -4445,7 +4513,8 @@ xa_air_ptw_cw_match_cand(Fn, FnM, ExpM, TopFn) ->
                                     (Sub =:= 88) orelse
                                     (Sub =:= 136) orelse
                                     (Sub =:= 184) orelse
-                                    (Sub =:= 248)) andalso
+                                    (Sub =:= 248) orelse
+                                    (Sub =:= 208)) andalso
                                 (xa_list_len(T3a) >= 2) andalso
                                 (al_car(al_nth(1, T3a)) =:= 'blk-ref') andalso
                                 (al_str(al_nth(1, al_nth(1, T3a))) =:= "ptw_go") andalso

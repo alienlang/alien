@@ -1487,7 +1487,7 @@
 ;;; `<callee>__pwf`, and running full AIR-L GVN/KB/LICM cleanup.
 
 (def- xa-air-ptw-kind-ok-p (k)
-  (or (eq k 'i64) (eq k 'f64) (eq k 'i32) (eq k 'f32) (eq k 'u8)))
+  (or (eq k 'i64) (eq k 'f64) (eq k 'i32) (eq k 'f32) (eq k 'u8) (eq k 'strbuf)))
 
 (def- xa-air-ptw-kind-str (k)
   (cond
@@ -1496,6 +1496,7 @@
     ((eq k 'i32) "i32-vec")
     ((eq k 'f32) "f32-vec")
     ((eq k 'u8) "u8-vec")
+    ((eq k 'strbuf) "strbuf")
     (t nil)))
 
 (def- xa-air-ptw-trap-rt-p (rtn)
@@ -1507,11 +1508,7 @@
 ;; any returning path, so the entry `rt_w1d_vec_writable` proof holds; `rt_b_vec_ref` is excluded because raw-f64
 ;; structs box via `rt_f64_box`; `rt_b_u8_vec_eq_range` never charges sandbox fuel since twin entry proves `sandbox != 2`).
 (def- xa-air-ptw-ro-rt-p (rtn)
-  (and (stringp rtn)
-       (or (equal rtn "rt_b_u8_vec_ref") (equal rtn "rt_b_i32_vec_ref")
-           (equal rtn "rt_b_u8_vec_u16_at") (equal rtn "rt_b_u8_vec_u32_at") (equal rtn "rt_b_u8_vec_u56_at")
-           (equal rtn "rt_b_char_code_at") (equal rtn "rt_b_u8_vec_eq_range")
-           (equal rtn "rt_b_car") (equal rtn "rt_b_cdr"))))
+  (xa-set-has rtn " rt_w1d_val_to_low_u64 rt_b_u8_vec_ref rt_b_i32_vec_ref rt_b_u8_vec_u16_at rt_b_u8_vec_u32_at rt_b_u8_vec_u56_at rt_b_bytes_u16_at rt_b_bytes_u32_at rt_b_bytes_u56_at rt_b_bytes_u16be_at rt_b_bytes_u32be_at rt_b_char_code_at rt_b_u8_vec_eq_range rt_b_strbuf_len rt_b_string_length rt_b_vec_len rt_b_car rt_b_cdr "))
 
 (def- xa-air-ptw-fbip-rt-p (rtn)
   (let ((k (xa-air-pwf-rt-kind rtn)))
@@ -1795,7 +1792,8 @@
               (if (not (xa-air-ptw-call-args-ok-p (vec-ref cr 1) (cdr args) st (vec-ref cr 3)))
                 (cons nil st)
                 (let* ((rk (get retp cn))
-                       (st1 (cond ((null dst) st) ((null rk) (xa-air-pwf-kill st dst)) (t (put st dst (cons rk nil))))))
+                       (base-st (if (xa-air-ptw-sk-has-sb-p (vec-ref cr 3)) (map) st))
+                       (st1 (cond ((null dst) base-st) ((null rk) (xa-air-pwf-kill base-st dst)) (t (put base-st dst (cons rk nil))))))
                   (xa-air-ptw-xfer-insts insts (fx+ i 1) n st1 cands ro-fns retp))))
              ((has ro-fns cn)
               (xa-air-ptw-xfer-insts insts (fx+ i 1) n (xa-air-ptw-kill-dsts (xa-air-inst-dsts ins) st) cands ro-fns retp))
@@ -1806,7 +1804,8 @@
                 (ve (if (null v) nil (get st v)))
                 (ok (and (not (null v)) (eq (xa-air-ptw-vk ve) fk))))
            (if (not ok) (cons nil st)
-             (let ((st1 (if (null dst) st (put st dst ve))))
+             (let* ((base-st (if (eq fk 'strbuf) (map) st))
+                    (st1 (if (null dst) base-st (put base-st dst ve))))
                (xa-air-ptw-xfer-insts insts (fx+ i 1) n st1 cands ro-fns retp)))))
         (t (xa-air-ptw-xfer-insts insts (fx+ i 1) n (xa-air-ptw-kill-dsts (xa-air-inst-dsts ins) st) cands ro-fns retp))))))
 
@@ -1972,7 +1971,11 @@
            (r (get cands nm))
            (fn (vec-ref r 0))
            (blks (xa-air-fn-blocks fn))
-           (worth (or (has called nm) (pairp (vec-ref r 5)) (xa-air-ptw-has-loop-p blks 0 (vec-len blks)))))
+           (has-lp (xa-air-ptw-has-loop-p blks 0 (vec-len blks)))
+           (nsites (xa-list-len (vec-ref r 4)))
+           (worth (if (xa-air-ptw-sk-has-sb-p (vec-ref r 3))
+                    (or (and has-lp (fx>= nsites 3)) (fx>= nsites 6))
+                    (or (has called nm) (pairp (vec-ref r 5)) has-lp))))
       (xa-air-ptw-select-twins (cdr ks) cands called (if worth (put acc nm r) acc)))))
 
 ;; Inline a cold 1-inst `rt_fbip_{i32,u8}_vec_set` fallback block inside `<fn>__pwf` into zero-alloc `nogc` AIR-L
@@ -2684,7 +2687,7 @@
                   (xa-air-ptw-select-twins (map-keys conv) conv (xa-air-ptw-called-set (map-keys conv) conv (map)) (map))))
          (ext-tc (if (fx= (map-len conv) 0) (map) (xa-air-ptw-ext-tc-set conv ro-fns (map) 16)))
          (renv (list twins ro-fns retp ext-tc))
-         (roots (xa-air-ptw-root-collect fns all-names renv (map)))
+         (roots (xa-air-ptw-root-collect fns all-names renv conv (map)))
          (f1 (if (fx= (map-len twins) 0) fns (xa-air-ptw-apply-fns fns twins conv ro-fns retp nil nil))))
     (if (fx= (map-len roots) 0) f1 (xa-air-ptw-root-apply f1 roots renv nil nil))))
 

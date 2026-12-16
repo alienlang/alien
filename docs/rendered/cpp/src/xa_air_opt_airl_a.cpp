@@ -4893,7 +4893,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   );
 }
 
-/// Scan AIR-H instructions `i..n-1` for packed-vector FBIP writes and direct call or closure-capture targets.
+/// Scan AIR-H instructions `i..n-1` for packed-vector/strbuf FBIP writes and direct call or closure-capture targets.
+/// Encodes `fb` as `-1` once any packed-vector FBIP op is seen, else the count of `strbuf` FBIP ops (seeded at `>= 3`).
 // local
 [[nodiscard]] AlVal xa_air_pwf_ptw_scan_insts(auto insts, auto i, auto n, auto fb, auto cs) {
   if (i >= n) {
@@ -4904,13 +4905,18 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     const auto args = xa_air_inst_args(ins);
     if (al_equal(op, "call.rt")) {
       const auto k = xa_air_pwf_rt_kind(xa_air_v_callee_name(args));
-      return xa_air_pwf_ptw_scan_insts(
-        insts,
-        al_fx_add(i, int64_t{1}),
-        n,
-        al_or(fb, [&]() -> AlVal { return ((!al_is_null(k)) && (!(al_eq(k, al_sym("strbuf"))))); }),
-        cs
-      );
+      const auto fb1 = [&]() -> AlVal {
+        if (fb < int64_t{0}) {
+          return fb;
+        } else if (al_is_null(k)) {
+          return fb;
+        } else if (al_eq(k, al_sym("strbuf"))) {
+          return al_fx_add(fb, int64_t{1});
+        } else {
+          return int64_t{-1};
+        }
+      }();
+      return xa_air_pwf_ptw_scan_insts(insts, al_fx_add(i, int64_t{1}), n, fb1, cs);
     } else if (al_truthy(xa_air_v_call_op_p(op)) || al_equal(op, "h.clo.new")) {
       const auto cn = xa_air_v_callee_name(args);
       return xa_air_pwf_ptw_scan_insts(
@@ -4926,7 +4932,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Scan AIR-H blocks `b..nb-1` for packed-vector FBIP writes and direct/tailcall/closure targets.
+/// Scan AIR-H blocks `b..nb-1` for packed-vector/strbuf FBIP writes and direct/tailcall/closure targets.
 // local
 [[nodiscard]] AlVal xa_air_pwf_ptw_scan_blks(auto blks, auto b, auto nb, auto fb, auto cs) {
   if (b >= nb) {
@@ -4976,12 +4982,29 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       return xa_air_pwf_ptw_scan_all(al_tail(fns), am, rev, seeds);
     } else {
       const auto bs = xa_air_fn_blocks(fn);
-      const auto sr = xa_air_pwf_ptw_scan_blks(bs, int64_t{0}, al_len(bs), nullptr, nullptr);
+      const auto sr = xa_air_pwf_ptw_scan_blks(bs, int64_t{0}, al_len(bs), int64_t{0}, nullptr);
+      const auto fb = al_head(sr);
+      const auto is_seed = al_or(
+        (fb < int64_t{0}),
+        [&]() -> AlVal {
+          return al_or(
+            (fb >= int64_t{6}),
+            [&]() -> AlVal {
+              return al_and(
+                (fb >= int64_t{3}),
+                [&]() -> AlVal {
+                  return xa_air_ptw_has_loop_p(bs, int64_t{0}, al_len(bs));
+                }
+              );
+            }
+          );
+        }
+      );
       return xa_air_pwf_ptw_scan_all(
         al_tail(fns),
         am,
         xa_air_pwf_ptw_add_rev(al_tail(sr), nm, rev),
-        al_if(al_truthy(al_head(sr)), [&]() { return al_cons(nm, seeds); }, [&]() { return seeds; })
+        al_if(al_truthy(is_seed), [&]() { return al_cons(nm, seeds); }, [&]() { return seeds; })
       );
     }
   }
@@ -5031,13 +5054,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     return nullptr;
   } else {
     const auto x = al_head(pu);
-    if (al_is_str(x) &&
-      (al_equal(x, "i64-vec") ||
-        al_equal(x, "f64-vec") ||
-        al_equal(x, "i32-vec") ||
-        al_equal(x, "f32-vec") ||
-        al_equal(x, "u8-vec") ||
-        al_equal(x, "!any"))) {
+    if (al_is_str(x) && al_truthy(xa_set_has(x, " i64-vec f64-vec i32-vec f32-vec u8-vec !any "))) {
       return true;
     } else {
       return xa_air_pwf_pu_pvec_p(al_tail(pu));
@@ -5118,7 +5135,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         al_if(al_truthy(keep_st), [&]() { return al_put(acc, twn, true); }, [&]() { return acc; })
       );
     } else {
-      const auto sr = xa_air_pwf_ptw_scan_blks(bs, int64_t{0}, nb, nullptr, nullptr);
+      const auto sr = xa_air_pwf_ptw_scan_blks(bs, int64_t{0}, nb, int64_t{0}, nullptr);
       return xa_air_pwf_ptw_chained(
         al_tail(fns),
         twm,

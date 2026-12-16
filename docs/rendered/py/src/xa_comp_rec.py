@@ -2058,7 +2058,10 @@ def xa_air_ptw_kind_ok_p(k):
         al_eq(k, sym("i64")) or
         (
             al_eq(k, sym("f64")) or
-            (al_eq(k, sym("i32")) or (al_eq(k, sym("f32")) or al_eq(k, sym("u8"))))
+            (
+                al_eq(k, sym("i32")) or
+                (al_eq(k, sym("f32")) or (al_eq(k, sym("u8")) or al_eq(k, sym("strbuf"))))
+            )
         )
     )
 
@@ -2074,6 +2077,8 @@ def xa_air_ptw_kind_str(k):
         return "f32-vec"
     elif al_eq(k, sym("u8")):
         return "u8-vec"
+    elif al_eq(k, sym("strbuf")):
+        return "strbuf"
     else:
         return None
 
@@ -2100,30 +2105,9 @@ def xa_air_ptw_trap_rt_p(rtn):
 # structs box via `rt_f64_box`; `rt_b_u8_vec_eq_range` never charges sandbox fuel since twin entry proves `sandbox != 2`).
 # local
 def xa_air_ptw_ro_rt_p(rtn):
-    return (
-        stringp(rtn) and
-        (
-            al_equal(rtn, "rt_b_u8_vec_ref") or
-            (
-                al_equal(rtn, "rt_b_i32_vec_ref") or
-                (
-                    al_equal(rtn, "rt_b_u8_vec_u16_at") or
-                    (
-                        al_equal(rtn, "rt_b_u8_vec_u32_at") or
-                        (
-                            al_equal(rtn, "rt_b_u8_vec_u56_at") or
-                            (
-                                al_equal(rtn, "rt_b_char_code_at") or
-                                (
-                                    al_equal(rtn, "rt_b_u8_vec_eq_range") or
-                                    (al_equal(rtn, "rt_b_car") or al_equal(rtn, "rt_b_cdr"))
-                                )
-                            )
-                        )
-                    )
-                )
-            )
-        )
+    return xa_set_has(
+        rtn,
+        " rt_w1d_val_to_low_u64 rt_b_u8_vec_ref rt_b_i32_vec_ref rt_b_u8_vec_u16_at rt_b_u8_vec_u32_at rt_b_u8_vec_u56_at rt_b_bytes_u16_at rt_b_bytes_u32_at rt_b_bytes_u56_at rt_b_bytes_u16be_at rt_b_bytes_u32be_at rt_b_char_code_at rt_b_u8_vec_eq_range rt_b_strbuf_len rt_b_string_length rt_b_vec_len rt_b_car rt_b_cdr "
     )
 
 # local
@@ -2561,7 +2545,8 @@ def xa_air_ptw_xfer_insts(insts, i, n, st, cands, ro_fns, retp):
                     return cons(None, st)
                 else:
                     rk = retp.get(cn)
-                    st1 = (st if (dst is None) else (xa_air_pwf_kill(st, dst) if (rk is None) else map_put(st, dst, cons(rk, None))))
+                    base_st = ({} if al_truthy(xa_air_ptw_sk_has_sb_p(cr[3])) else st)
+                    st1 = (base_st if (dst is None) else (xa_air_pwf_kill(base_st, dst) if (rk is None) else map_put(base_st, dst, cons(rk, None))))
                     return xa_air_ptw_xfer_insts(insts, al_wrap((i + 1)), n, st1, cands, ro_fns, retp)
             elif (cn in ro_fns):
                 return xa_air_ptw_xfer_insts(insts, al_wrap((i + 1)), n, xa_air_ptw_kill_dsts(xa_air_inst_dsts(ins), st), cands, ro_fns, retp)
@@ -2575,7 +2560,8 @@ def xa_air_ptw_xfer_insts(insts, i, n, st, cands, ro_fns, retp):
             if (not al_truthy(ok)):
                 return cons(None, st)
             else:
-                st1 = (st if (dst is None) else map_put(st, dst, ve))
+                base_st = ({} if al_eq(fk, sym("strbuf")) else st)
+                st1 = (base_st if (dst is None) else map_put(base_st, dst, ve))
                 return xa_air_ptw_xfer_insts(insts, al_wrap((i + 1)), n, st1, cands, ro_fns, retp)
         else:
             return xa_air_ptw_xfer_insts(insts, al_wrap((i + 1)), n, xa_air_ptw_kill_dsts(xa_air_inst_dsts(ins), st), cands, ro_fns, retp)
@@ -2791,10 +2777,12 @@ def xa_air_ptw_select_twins(ks, cands, called, acc):
         r = cands.get(nm)
         fn = r[0]
         blks = xa_air_fn_blocks(fn)
+        has_lp = xa_air_ptw_has_loop_p(blks, 0, al_len(blks))
+        nsites = xa_list_len(r[4])
         worth = (
-            True
-            if (nm in called)
-            else (True if pairp(r[5]) else xa_air_ptw_has_loop_p(blks, 0, al_len(blks)))
+            al_or((al_bool((nsites >= 3)) if al_truthy(has_lp) else None), lambda: al_bool((nsites >= 6)))
+            if al_truthy(xa_air_ptw_sk_has_sb_p(r[3]))
+            else (True if (nm in called) else (True if pairp(r[5]) else has_lp))
         )
         return xa_air_ptw_select_twins(tail(ks), cands, called, (map_put(acc, nm, r) if al_truthy(worth) else acc))
 
@@ -4463,7 +4451,7 @@ def xa_air_ptw_mod_pass(fns, mod_data):
     )
     ext_tc = ({} if al_num_eq(al_len(conv), 0) else xa_air_ptw_ext_tc_set(conv, ro_fns, {}, 16))
     renv = [twins, ro_fns, retp, ext_tc]
-    roots = xa_air_ptw_root_collect(fns, all_names, renv, {})
+    roots = xa_air_ptw_root_collect(fns, all_names, renv, conv, {})
     f1 = (
         fns
         if al_num_eq(al_len(twins), 0)

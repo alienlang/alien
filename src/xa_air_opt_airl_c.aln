@@ -1614,7 +1614,7 @@
       (xa-air-mk-inst (xa-air-inst-dsts ins) op0 (xa-air-inst-args ins) nil (xa-air-inst-src ins) nil))))
 
 ;; True when any instruction in `insts[i..n-1]` uses `(var nm)`.
-(def- xa-air-opt-l-ic-vec-uses-p (insts i n nm)
+(def xa-air-opt-l-ic-vec-uses-p (insts i n nm)
   (cond
     ((fx>= i n) nil)
     ((xa-air-w13b-flat-ops-has-var-p (xa-air-inst-args (vec-ref insts i)) nm) t)
@@ -1867,7 +1867,7 @@
                (let* ((bj be)
                       (jps (xa-air-blk-params bj))
                       (ti (xa-air-blk-insts bt)))
-                 (if (and (pairp jps) (fx<= (xa-list-len jps) 2))
+                 (if (and (pairp jps) (fx<= (xa-list-len jps) 2) (not (xa-air-opt-l-ic-mul-guard-p blk ti c-name e-ea)))
                    (let* ((tm1 (xa-air-opt-l-ic-arm-types ti 0 (vec-len ti) (map)))
                           (fm1 (xa-air-opt-l-ic-arm-fix ti 0 (vec-len ti) valtbl (map)))
                           (sr (xa-air-opt-l-ic-build-sels c-op jps (cdr tj) e-ea src valtbl blkidx tm1 fm1 n used nil nil)))
@@ -1884,7 +1884,7 @@
                (let* ((bj bt)
                       (jps (xa-air-blk-params bj))
                       (ei (xa-air-blk-insts be)))
-                 (if (and (pairp jps) (fx<= (xa-list-len jps) 2))
+                 (if (and (pairp jps) (fx<= (xa-list-len jps) 2) (not (xa-air-opt-l-ic-mul-guard-p blk ei c-name t-ea)))
                    (let* ((tm1 (xa-air-opt-l-ic-arm-types ei 0 (vec-len ei) (map)))
                           (fm1 (xa-air-opt-l-ic-arm-fix ei 0 (vec-len ei) valtbl (map)))
                           (sr (xa-air-opt-l-ic-build-sels c-op jps t-ea (cdr ej) src valtbl blkidx tm1 fm1 n used nil nil)))

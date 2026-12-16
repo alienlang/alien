@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 181 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 184 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -855,6 +855,29 @@ export function xaAirPtwSkUniform(sk: unknown): unknown {
     }
   } else if (mapp(sk)) {
     return xaAirPtwKmapUniform(mapKeys(sk), sk, null);
+  } else {
+    return null;
+  }
+}
+
+/** True when any entry of `kmap` over keys `ks` has kind `'strbuf`. */
+// local
+function xaAirPtwKmapHasSbP(ks: unknown, kmap: unknown): unknown {
+  if ((ks === null)) {
+    return null;
+  } else if (al_eq((kmap.get(head(ks)) ?? null), sym("strbuf"))) {
+    return true;
+  } else {
+    return xaAirPtwKmapHasSbP(tail(ks), kmap);
+  }
+}
+
+/** True when PTW kind descriptor `sk` includes `'strbuf` (whose cold push slow path may reallocate and trigger GC). */
+export function xaAirPtwSkHasSbP(sk: unknown): unknown {
+  if (al_eq(sk, sym("strbuf"))) {
+    return true;
+  } else if (mapp(sk)) {
+    return xaAirPtwKmapHasSbP(mapKeys(sk), sk);
   } else {
     return null;
   }
@@ -2642,7 +2665,17 @@ function xaAirOptLoopWbcePtwInstsP(insts: unknown, i: bigint, n: bigint, coldP: 
     } else if ((al_equal(op, "call.rt") &&
       al_truthy((() => {
         const rtn = xaAirVCalleeName(args);
-        return al_or(xaAirPtwTrapRtP(rtn), () => al_or(xaAirPtwFbipRtP(rtn), () => xaAirPtwRoRtP(rtn)));
+        return al_or(
+          xaAirPtwTrapRtP(rtn),
+          () => al_or(
+            (
+              al_truthy(xaAirPtwFbipRtP(rtn))
+                ? al_bool((!(al_eq(xaAirPwfRtKind(rtn), sym("strbuf")))))
+                : null
+            ),
+            () => xaAirPtwRoRtP(rtn)
+          )
+        );
       })()))) {
       return xaAirOptLoopWbcePtwInstsP(insts, al_wrap((i + 1n)), n, coldP, uses);
     } else if ((al_truthy(coldP) && (!(xaAirPtwMatchFboxAt(insts, i, n, uses) === null)))) {
@@ -2895,13 +2928,15 @@ function xaAirPtwRootProvInsts(insts: unknown, i: bigint, n: bigint, coldOk: unk
       );
       return xaAirPtwRootProvInsts(insts, al_wrap((i + 1n)), n, coldOk, ((mv === null) ? xaAirPwfKill(st, dst) : mapPut(st, dst, mv)), env, uses, valtbl);
     } else if ((al_equal(op, "call.rt") && al_truthy(xaAirPtwFbipRtP(xaAirVCalleeName(args))))) {
+      const fk = xaAirPwfRtKind(xaAirVCalleeName(args));
       const v = ((pairp(args) && pairp(tail(args))) ? xaAirPwfVar(nth(1n, args)) : null);
       const ve = ((v === null) ? null : (st.get(v) ?? null));
       const expOk = (al_truthy(coldOk) ? al_bool((!(xaAirPtwMatchFbip1At(insts, i, valtbl) === null))) : null);
+      const baseSt = (al_eq(fk, sym("strbuf")) ? new Map() : st);
       if ((ve === null)) {
         return new Map();
       } else {
-        return xaAirPtwRootProvInsts(insts, al_wrap((i + 1n)), n, expOk, ((dst === null) ? st : mapPut(st, dst, ve)), env, uses, valtbl);
+        return xaAirPtwRootProvInsts(insts, al_wrap((i + 1n)), n, expOk, ((dst === null) ? baseSt : mapPut(baseSt, dst, ve)), env, uses, valtbl);
       }
     } else if ((al_truthy(xaAirPwfSafeInstP(ins)) ||
       al_truthy(xaAirPtwOvfAluP(op)) ||
@@ -2927,7 +2962,8 @@ function xaAirPtwRootProvInsts(insts: unknown, i: bigint, n: bigint, coldOk: unk
         );
         const cv = ((c0 === null) ? null : xaAirPwfVar(c0));
         const ve = ((cv === null) ? null : (st.get(cv) ?? null));
-        const st1 = ((dst === null) ? st : ((!(ve === null)) ? mapPut(st, dst, ve) : xaAirPwfKill(st, dst)));
+        const baseSt = (al_truthy(xaAirPtwSkHasSbP(al_vec_ref(cr, 3n))) ? new Map() : st);
+        const st1 = ((dst === null) ? baseSt : ((!(ve === null)) ? mapPut(baseSt, dst, ve) : xaAirPwfKill(baseSt, dst)));
         return xaAirPtwRootProvInsts(insts, al_wrap((i + 1n)), n, null, st1, env, uses, valtbl);
       } else if (roFns.has(cn)) {
         return xaAirPtwRootProvInsts(insts, al_wrap((i + 1n)), n, null, xaAirPtwKillDsts(xaAirInstDsts(ins), st), env, uses, valtbl);
@@ -3085,7 +3121,8 @@ function xaAirPtwRootXfer(insts: unknown, i: bigint, n: bigint, coldOk: unknown,
           ? (al_truthy(ok) ? al_bool((!(xaAirPtwMatchFbip1At(insts, i, valtbl) === null))) : null)
           : null
       );
-      const st1 = (al_truthy(ok) ? ((dst === null) ? st : mapPut(st, dst, ve)) : new Map());
+      const baseSt = (al_eq(fk, sym("strbuf")) ? new Map() : st);
+      const st1 = (al_truthy(ok) ? ((dst === null) ? baseSt : mapPut(baseSt, dst, ve)) : new Map());
       return xaAirPtwRootXfer(insts, al_wrap((i + 1n)), n, expOk, st1, env, uses, valtbl, rwP, nrt, (al_truthy(rwP) ? cons(ins, acc) : acc));
     } else if ((al_truthy(xaAirPwfSafeInstP(ins)) ||
       al_truthy(xaAirPtwOvfAluP(op)) ||
@@ -3106,7 +3143,8 @@ function xaAirPtwRootXfer(insts: unknown, i: bigint, n: bigint, coldOk: unknown,
       );
       if (al_truthy(ok)) {
         const rk = (retp.get(cn) ?? null);
-        const st1 = (extTc.has(cn) ? new Map() : ((dst === null) ? st : ((rk === null) ? xaAirPwfKill(st, dst) : mapPut(st, dst, cons(rk, null)))));
+        const baseSt = (al_truthy(xaAirPtwSkHasSbP(al_vec_ref(cr, 3n))) ? new Map() : st);
+        const st1 = (extTc.has(cn) ? new Map() : ((dst === null) ? baseSt : ((rk === null) ? xaAirPwfKill(baseSt, dst) : mapPut(baseSt, dst, cons(rk, null)))));
         const nins = (
           al_truthy(rwP)
             ? xaAirMkInst(
@@ -3293,6 +3331,18 @@ function xaAirPtwRootUnexpFboxP(blocks: unknown, b: bigint, nb: bigint, nent: un
   }
 }
 
+/** True when any site in `sites` has kind `'strbuf`. */
+// local
+function xaAirPtwSitesHasSbP(sites: unknown): unknown {
+  if ((sites === null)) {
+    return null;
+  } else if (al_eq(nth(5n, head(sites)), sym("strbuf"))) {
+    return true;
+  } else {
+    return xaAirPtwSitesHasSbP(tail(sites));
+  }
+}
+
 /** Analyze one non-`twins` function as a root (exit-allocating) PTW candidate; returns `(rec psites exits nent)` or nil. */
 // local
 function xaAirPtwRootAnalyze(fn: unknown, allNames: unknown, env: unknown): unknown {
@@ -3376,6 +3426,7 @@ function xaAirPtwRootAnalyze(fn: unknown, allNames: unknown, env: unknown): unkn
       const uses = xaAirPwfUses(blocks, 0n, nb, new Map());
       const sites = xaAirPwfSites(blocks, 0n, nb, preds, defs, uses, blkidx, null);
       if (((!al_truthy(xaAirPtwSitesKindOkP(sites))) ||
+        (al_truthy(xaAirPtwSitesHasSbP(sites)) && (xaListLen(sites) < 4n)) ||
         ((xaListLen(sites) < 2n) && (!(al_truthy(xaAirPtwRootHasTwinCallP(blocks, 0n, nb, twins))))))) {
         return null;
       } else {
@@ -3405,7 +3456,8 @@ function xaAirPtwRootAnalyze(fn: unknown, allNames: unknown, env: unknown): unkn
             return null;
           } else {
             const psites = xaAirPtwRootProvenSites(sites, head(vp), null);
-            if (((xaListLen(psites) < 2n) && (tail(vp) < 1n))) {
+            if ((((xaListLen(psites) < 2n) && (tail(vp) < 1n)) ||
+              (al_truthy(xaAirPtwSkHasSbP(km0)) && (xaListLen(psites) < 4n)))) {
               return null;
             } else {
               const nent = xaAirPtwNameEntries(blocks, 0n, nb, preds, head(vp), est, new Map(), new Map());
@@ -3481,15 +3533,15 @@ function xaAirPtwBuildRootTwin(rinfo: unknown, env: unknown): unknown {
   }
 }
 
-/** Collect root (exit-allocating) PTW candidates across `fns` not already in `twins` (`env = (twins ro-fns retp ext-tc)`). */
-export function xaAirPtwRootCollect(fns: unknown, allNames: unknown, env: unknown, acc: unknown): unknown {
+/** Collect root (exit-allocating) PTW candidates across `fns` not already in `twins` or `skip-m` (`env = (twins ro-fns retp ext-tc)`). */
+export function xaAirPtwRootCollect(fns: unknown, allNames: unknown, env: unknown, skipM: unknown, acc: unknown): unknown {
   if ((fns === null)) {
     return acc;
   } else {
     const fn = head(fns);
     const nm = xaAirFnName(fn);
-    const ri = ((nth(0n, env)).has(nm) ? null : xaAirPtwRootAnalyze(fn, allNames, env));
-    return xaAirPtwRootCollect(tail(fns), allNames, env, ((ri === null) ? acc : mapPut(acc, nm, ri)));
+    const ri = (((nth(0n, env)).has(nm) || skipM.has(nm)) ? null : xaAirPtwRootAnalyze(fn, allNames, env));
+    return xaAirPtwRootCollect(tail(fns), allNames, env, skipM, ((ri === null) ? acc : mapPut(acc, nm, ri)));
   }
 }
 
@@ -3552,6 +3604,11 @@ function xaAirPtwCwRtSub(nm: unknown): unknown {
     al_equal(nm, "rt_fbip_u8_vec_set") ||
     al_equal(nm, "rt_w1d_u8v_copy"))) {
     return 248n;
+  } else if (al_truthy(xaSetHas(
+    nm,
+    " rt_b_strbuf_new rt_b_strbuf_clear rt_b_strbuf_push_byte rt_b_strbuf_push_u16 rt_b_strbuf_push_u32 rt_b_strbuf_push_u56 rt_b_strbuf_push_u64 rt_b_strbuf_push_f32 rt_b_strbuf_push_f64 rt_b_strbuf_push_i64 "
+  ))) {
+    return 208n;
   } else {
     return 0n;
   }
@@ -3567,6 +3624,11 @@ function xaAirPtwCwPass0Sub(nm: unknown): unknown {
     al_equal(nm, "rt_b_u8_vec_fill") ||
     al_equal(nm, "rt_fbip_u8_vec_fill"))) {
     return 248n;
+  } else if (al_truthy(xaSetHas(
+    nm,
+    " rt_fbip_strbuf_clear rt_fbip_strbuf_push_byte rt_fbip_strbuf_push_u16 rt_fbip_strbuf_push_u32 rt_fbip_strbuf_push_u56 rt_fbip_strbuf_push_u64 rt_fbip_strbuf_push_f32 rt_fbip_strbuf_push_f64 rt_fbip_strbuf_push_i64 rt_fbip_strbuf_push_str rt_fbip_strbuf_push_slice rt_fbip_strbuf_push_backref rt_b_strbuf_push_str rt_b_strbuf_push_slice rt_b_strbuf_push_backref "
+  ))) {
+    return 208n;
   } else {
     return 0n;
   }
@@ -3885,7 +3947,12 @@ function xaAirPtwCwMatchCand(fn: unknown, fnM: unknown, expM: unknown, topFn: un
         const pwfPidx = ((al_truthy(pnm) && pairp(t4a)) ? xaAirPtwCwArgVarIdx(tail(t4a), pnm, 0n) : -1n);
         if (((pidx >= 0n) &&
           (pwfPidx >= 0n) &&
-          ((sub === 56n) || (sub === 88n) || (sub === 136n) || (sub === 184n) || (sub === 248n)) &&
+          ((sub === 56n) ||
+            (sub === 88n) ||
+            (sub === 136n) ||
+            (sub === 184n) ||
+            (sub === 248n) ||
+            (sub === 208n)) &&
           (xaListLen(t3a) >= 2n) &&
           al_eq(head(nth(1n, t3a)), sym("blk-ref")) &&
           al_equal(al_str(nth(1n, nth(1n, t3a))), "ptw_go") &&
