@@ -4363,7 +4363,8 @@ inline AlVal al_monitor(const AlVal&) { return nullptr; }
       xav_air_mir_pos_group_09(),
       xav_air_mir_pos_group_10(),
       xav_air_mir_pos_nilm(),
-      xav_air_mir_pos_str_eq()
+      xav_air_mir_pos_str_eq(),
+      xav_air_mir_pos_or_spill()
     ),
     nullptr
   );
@@ -5625,7 +5626,8 @@ inline AlVal al_monitor(const AlVal&) { return nullptr; }
       xav_air_neg_expected_soundness(),
       xav_air_neg_expected_leaf(),
       xav_air_neg_nilm_expected(),
-      xav_air_neg_str_eq_expected()
+      xav_air_neg_str_eq_expected(),
+      xav_air_neg_or_spill_expected()
     ),
     nullptr
   );
@@ -5949,7 +5951,7 @@ inline AlVal al_monitor(const AlVal&) { return nullptr; }
 /// check of xav-st-suite-integrity-err) turns into a self-test failure.
 // local
 [[nodiscard]] int64_t xav_air_mir_pos_count() {
-  return int64_t{128};
+  return int64_t{132};
 }
 
 /// First string of `xs` already in `seen` (a repeated fixture name), or nil.

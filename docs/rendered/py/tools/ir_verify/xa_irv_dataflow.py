@@ -2532,7 +2532,6 @@ def xav_amir_copy_eq(n: int, nb: int, bmap: XaiBlkVec, imap: XaiInstVec, llist: 
 
 # Pure non-store GPR load/move opcodes whose destination `(nth 1 ins)` is their only write (safe to skip when
 # scanning backward from `(13 tr 7)` to a matching frame-slot load/spill of `tr` in the same basic block).
-# local
 def xav_fx_slot_skip_p(ins: list[Any], tr: int) -> bool:
     __xar_case_k = head(ins)
     if al_equal(__xar_case_k, 1) or al_equal(__xar_case_k, 2) or al_equal(__xar_case_k, 4) or al_equal(__xar_case_k, 14) or al_equal(__xar_case_k, 15) or al_equal(__xar_case_k, 16) or al_equal(__xar_case_k, 38) or al_equal(__xar_case_k, 40) or al_equal(__xar_case_k, 42) or al_equal(__xar_case_k, 44) or al_equal(__xar_case_k, 56) or al_equal(__xar_case_k, 120) or al_equal(__xar_case_k, 135) or al_equal(__xar_case_k, 143) or al_equal(__xar_case_k, 148) or al_equal(__xar_case_k, 163) or al_equal(__xar_case_k, 187) or al_equal(__xar_case_k, 245) or al_equal(__xar_case_k, 246) or al_equal(__xar_case_k, 247) or al_equal(__xar_case_k, 261):
@@ -2647,12 +2646,12 @@ def xav_fx_guard_slot(imap: XaiInstVec, s: int, e: int) -> XaiIntList:
             if ((tr < 0) or al_num_eq(tr, 5) or (not al_num_eq((kill_m & xav_bitm(tr)), 0))):
                 return None
             else:
-                prev = al_at(imap, al_wrap((k - 1)))
-                if (al_num_eq(head(prev), 25) and al_num_eq(nth(1, prev), tr) and (al_wrap((k - 2)) >= s)):
-                    r2 = nth(2, prev)
-                    s1 = xav_fx_guard_slot_scan(imap, s, al_wrap((k - 2)), tr, None)
+                oi, _ekm, killed = xav_fx_guard_find_or(imap, s, al_wrap((k - 1)), tr, 0, None)
+                if ((oi >= s) and (al_wrap((oi - 1)) >= s)):
+                    r2 = nth(2, al_at(imap, oi))
+                    s1 = xav_fx_guard_slot_scan(imap, s, al_wrap((oi - 1)), tr, killed)
                     s2 = (
-                        xav_fx_guard_slot_scan(imap, s, al_wrap((k - 2)), r2, None)
+                        xav_fx_guard_slot_scan(imap, s, al_wrap((oi - 1)), r2, killed)
                         if (numberp(r2) and (not al_num_eq(r2, 5)) and (not al_num_eq(r2, tr)))
                         else None
                     )
@@ -2748,22 +2747,18 @@ def xav_fx_flag_slot_edge(imap: XaiInstVec, s: int, e: int, l2b: XaiStrIntMap, f
 # `(25 reg r2)`), excluding any register overwritten by a trailing flag-preserving `setcc`+`movzx` (`kill-m`).
 # local
 def xav_fx_guard_mask(imap: XaiInstVec, s: int, k: int, reg: int, kill_m: int, eq0) -> int:
-    km = ((65535 ^ kill_m) & 65535)
-    if ((al_wrap((k - 1)) >= s) and
-        al_truthy((
-            lambda p:
-                (al_bool(al_num_eq(head(p), 25)) and al_bool(al_num_eq(nth(1, p), reg)))
-        )(al_at(imap, al_wrap((k - 1)))))):
-        p = al_at(imap, al_wrap((k - 1)))
-        r2 = nth(2, p)
-        vids = xav_vid_sim_loop(imap, s, al_wrap((k - 1)), xav_eq_to_vids(eq0, 0, {}), 16)
-        v1 = al_map_get_or(vids, reg, reg)
-        v2 = al_map_get_or(vids, r2, r2)
-        return (xav_vid_match_mask_loop(vids, v1, v2, 0, 0) & km)
-    else:
-        vids = xav_vid_sim_loop(imap, s, k, xav_eq_to_vids(eq0, 0, {}), 16)
-        v1 = al_map_get_or(vids, reg, reg)
-        return (xav_vid_match_mask_loop(vids, v1, v1, 0, 0) & km)
+    vk = xav_vid_sim_loop(imap, s, k, xav_eq_to_vids(eq0, 0, {}), 16)
+    m0 = xav_vid_match_mask_loop(vk, al_map_get_or(vk, reg, reg), al_map_get_or(vk, reg, reg), 0, 0)
+    oi, ekm, _killed = xav_fx_guard_find_or(imap, s, al_wrap((k - 1)), reg, 0, None)
+    m1 = (
+        0
+        if (oi < s)
+        else (
+            lambda vids, r2:
+                (xav_vid_match_mask_loop(vids, al_map_get_or(vids, reg, reg), al_map_get_or(vids, r2, r2), 0, 0) & ((65535 ^ ekm) & 65535))
+        )(xav_vid_sim_loop(imap, s, oi, xav_eq_to_vids(eq0, 0, {}), 16), nth(2, al_at(imap, oi)))
+    )
+    return ((m0 | m1) & ((65535 ^ kill_m) & 65535))
 
 # Scan backward in `[s, j]` from `(28 tmp tmp)` / `(10 tmp 0)` for `(31 tmp 7)` defining `tmp`, accumulating every
 # intervening GPR write into `kill-m` (stopping on any call/syscall or any other write to `tmp`), returning `(values idx kill-m)`.
