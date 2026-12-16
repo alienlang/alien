@@ -476,18 +476,19 @@
            (enc-ogg-loop (opusencodedpacket-encoder ep) pcm (fx+ pos 960) pre-skip tot-fr pad-total cc
                          (cons (opusencodedpacket-bytes ep) acc)))))))
 
-  ;; Encode 48 kHz interleaved float PCM (`tot-fr <= AUDIO-RT-MAX-FRAMES`) into an RFC 7845 Ogg Opus stream.
+  ;; Encode 48 kHz interleaved float PCM (`1 <= tot-fr <= AUDIO-RT-MAX-FRAMES - pre-skip`) into an RFC 7845 Ogg Opus stream.
   (def opus-encode-ogg ((enc OpusEncoder) (pcm f64-vec) (tot-fr i64) (serial i64) (vendor str))
     -> (res/Result str str)
-    (let ((cc (opusencoder-channels enc)))
+    (let* ((cc (opusencoder-channels enc))
+           (pre-skip (match (opusencoder-mode enc) ((toc/ModeCelt) 120) ((toc/ModeHybrid) 53) (_ 312)))
+           (max-fr (fx- (ogg/AUDIO-RT-MAX-FRAMES) pre-skip)))
       (cond
-        ((or (fx<= tot-fr 0) (fx> tot-fr (ogg/AUDIO-RT-MAX-FRAMES)))
-         (res/Err "opus: Ogg encode frame count out of 1..AUDIO-RT-MAX-FRAMES"))
+        ((or (fx<= tot-fr 0) (fx> tot-fr max-fr))
+         (res/Err "opus: Ogg encode frame count out of 1..(AUDIO-RT-MAX-FRAMES - pre-skip)"))
         ((fx< (f64-vec-len pcm) (fx* tot-fr cc))
          (res/Err "opus: PCM buffer shorter than tot_fr * channels"))
         (t
-         (let* ((pre-skip (match (opusencoder-mode enc) ((toc/ModeCelt) 120) ((toc/ModeHybrid) 53) (_ 312)))
-                (pad-total (fx+ tot-fr pre-skip)))
+         (let ((pad-total (fx+ tot-fr pre-skip)))
            (match (enc-ogg-loop enc pcm 0 pre-skip tot-fr pad-total cc nil)
              ((res/Err e) (res/Err e))
              ((res/Ok pkts)

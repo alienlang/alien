@@ -327,6 +327,46 @@
               (assert! (and (fx= (f64-vec-len f-sh) 2) (f64= (f64-vec-ref f-sh 1) 1.5)) "concat-f64-strips short total clamped")
               t)))))))
 
+;; Verifies exact zero-variance constant-patch ZNCC (no catastrophic cancellation) and overflow-safe extreme CIELAB.
+(def- test-ncc-const-patch-and-lab-overflow () -> bool
+  (let* ((g7 (vis/make-grayimg 7 7 (u8-vec-make 49 255)))
+         ((t7b !u8-vec) (u8-vec-set (u8-vec-make 49 10) 0 11))
+         (t7 (vis/make-grayimg 7 7 t7b))
+         (r7 (match (vis/vision-match-template g7 t7) ((res/Ok v) v) ((res/Err e) (error e))))
+         (g501 (vis/make-grayimg 501 501 (u8-vec-make 251001 255)))
+         ((t501b !u8-vec) (u8-vec-set (u8-vec-make 251001 10) 0 11))
+         (t501 (vis/make-grayimg 501 501 t501b))
+         (r501 (match (vis/vision-match-template g501 t501) ((res/Ok v) v) ((res/Err e) (error e))))
+         ;; Non-constant 7x7 patch with non-zero remainder r = 24 (25*200 + 24*201) checks exact variance terms.
+         (p24 (fill-step-u8 (u8-vec-make 49 200) 0 24 201))
+         (g24 (vis/make-grayimg 7 7 p24))
+         (r24 (match (vis/vision-match-template g24 g24) ((res/Ok v) v) ((res/Err e) (error e))))
+         (lab-hi (f64-vec-from-list (list 1.0e120 0.0 0.0)))
+         (rg-hi (match (vis/vision-lab-to-rgb 1 1 lab-hi) ((res/Ok v) v) ((res/Err e) (error e)))))
+    (assert! (f64= (vis/templatematchresult-best-score r7) 0.0) "7x7 constant patch ZNCC exact 0.0")
+    (assert! (f64= (vis/templatematchresult-best-score r501) 0.0) "501x501 constant patch ZNCC exact 0.0")
+    (assert! (f64> (vis/templatematchresult-best-score r24) 0.999999) "7x7 non-constant r=24 self-match ZNCC == 1.0")
+    (bind ((rw1 i64) (gw1 i64) (bw1 i64)) (vg/lab-to-rgb-px 1.0e120 0.0 0.0)
+      (bind ((rw2 i64) (gw2 i64) (bw2 i64)) (vg/lab-to-rgb-px 1.0e308 0.0 0.0)
+        (bind ((rb i64) (gb i64) (bb i64)) (vg/lab-to-rgb-px -1.0e120 0.0 0.0)
+          (bind ((ra i64) (ga i64) (ba i64)) (vg/lab-to-rgb-px 50.0 5.0e120 -1.0e120)
+            (bind ((rz i64) (gz i64) (bz i64)) (vg/lab-to-rgb-px 1.0e70 -5.0e202 0.0)
+              (bind ((rn i64) (gn i64) (bn i64)) (vg/lab-to-rgb-px 50.0 0.0 0.0)
+                (assert! (and (fx= rw1 255) (fx= gw1 255) (fx= bw1 255)) "lab L=1e120 -> white")
+                (assert! (and (fx= rw2 255) (fx= gw2 255) (fx= bw2 255)) "lab L=1e308 -> white")
+                (assert! (and (fx= rb 0) (fx= gb 0) (fx= bb 0)) "lab L=-1e120 -> black")
+                (assert! (and (fx= ra 255) (fx= ga 0) (fx= ba 255)) "lab a=+5e120 b=-1e120 -> magenta")
+                (assert! (and (fx= rz 0) (fx= gz 255) (fx= bz 255)) "lab L=1e70 a=-5e202 preserves cubic vs linear ratio")
+                (assert! (and (fx= rn 119) (fx= gn 119) (fx= bn 119)) "lab L=50 neutral unchanged")
+                (assert! (and (fx= (vis/vision-rgba-at rg-hi 0 0 0) 255)
+                              (fx= (vis/vision-rgba-at rg-hi 0 0 1) 255)
+                              (fx= (vis/vision-rgba-at rg-hi 0 0 2) 255)) "vision-lab-to-rgb L=1e120 -> white")
+                t))))))))
+
+;; Fills indices [i, n) of v with val.
+(def- fill-step-u8 ((v !u8-vec) (i i64) (n i64) (val i64)) -> u8-vec
+  (if (fx>= i n) v (fill-step-u8 (u8-vec-set v i val) (fx+ i 1) n val)))
+
 ;; Pure entry point running all adversarial-review regressions.
 (def main () -> str
   (test-h1)
@@ -337,4 +377,5 @@
   (test-wasm-no-tail-call-stack)
   (test-strip-ranges-61bit)
   (test-hsv-large-hue-and-strip-bounds)
+  (test-ncc-const-patch-and-lab-overflow)
   "VISION_REGRESS_OK ALL_TESTS_PASSED")
