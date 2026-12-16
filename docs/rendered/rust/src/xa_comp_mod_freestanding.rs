@@ -4088,71 +4088,13 @@ fn xa_fs_build_outputs(cfg: Val, structs: Val, leaves: Val, lfuncs: Val, prepped
 /// Return `t` when AIR-L op `op` accepts a non-imm32 `i64` immediate suitable for freestanding loop hoisting on `is-x64`.
 // local
 fn xa_fs_hl_op_p(op: Val, is_x64: Val) -> Val {
-    if (op == "l.mul") {
-        true
-    } else {
-        if (op == "l.mulh") {
-            true
-        } else {
-            if (op == "l.umulh") {
-                true
-            } else {
-                if (op == "l.add") {
-                    true
-                } else {
-                    if (op == "l.sub") {
-                        true
-                    } else {
-                        if (op == "l.eq") {
-                            true
-                        } else {
-                            if (op == "l.ne") {
-                                true
-                            } else {
-                                if (op == "l.lt") {
-                                    true
-                                } else {
-                                    if (op == "l.le") {
-                                        true
-                                    } else {
-                                        if (op == "l.gt") {
-                                            true
-                                        } else {
-                                            if (op == "l.ge") {
-                                                true
-                                            } else {
-                                                if (op == "l.ult") {
-                                                    true
-                                                } else {
-                                                    if (op == "l.ule") {
-                                                        true
-                                                    } else {
-                                                        if (op == "l.ugt") {
-                                                            true
-                                                        } else {
-                                                            if (op == "l.uge") {
-                                                                true
-                                                            } else {
-                                                                if al_truthy(&(is_x64)) {
-                                                                    ((op == "l.and") || ((op == "l.or") || (op == "l.xor")))
-                                                                } else {
-                                                                    None
-                                                                }
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
+    al_or(
+        xa_set_has(
+            op,
+            " l.mul l.mulh l.umulh l.add l.sub l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge "
+        ),
+        || (if al_truthy(&(is_x64)) { xa_set_has(op, " l.and l.or l.xor ") } else { None })
+    )
 }
 
 /// Return `c` when operand `arg` is a non-imm32 `i64` immediate (excluding `l.add` with `0`), else `nil`.

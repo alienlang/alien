@@ -769,42 +769,23 @@ xa_be_a64_emit_fcmp_flags(Args, Valtbl, LocMap, Vmap, Fr, DataMap, St) ->
 
 %% Map IEEE-754 float predicates representable by a single ARMv8 condition code after `fcmp-d` (all except `ueq`/`one`).
 xa_be_a64_fcmp_single_cc(Pred) ->
-    case ((Pred =:= "oeq") orelse (Pred =:= "eq")) of
-        true -> "eq";
-        false -> case ((Pred =:= "une") orelse (Pred =:= "ne")) of
-            true -> "ne";
-            false -> case ((Pred =:= "olt") orelse (Pred =:= "lt")) of
-                true -> "mi";
-                false -> case ((Pred =:= "ole") orelse (Pred =:= "le")) of
-                    true -> "ls";
-                    false -> case ((Pred =:= "ogt") orelse (Pred =:= "gt")) of
-                        true -> "gt";
-                        false -> case ((Pred =:= "oge") orelse (Pred =:= "ge")) of
-                            true -> "ge";
-                            false -> case (Pred =:= "ult") of
-                                true -> "lt";
-                                false -> case (Pred =:= "ule") of
-                                    true -> "le";
-                                    false -> case (Pred =:= "ugt") of
-                                        true -> "hi";
-                                        false -> case (Pred =:= "uge") of
-                                            true -> "pl";
-                                            false -> case (Pred =:= "ord") of
-                                                true -> "vc";
-                                                false -> case (Pred =:= "uno") of
-                                                    true -> "vs";
-                                                    false -> nil
-                                                end
-                                            end
-                                        end
-                                    end
-                                end
-                            end
-                        end
-                    end
-                end
-            end
-        end
+    case xa_kv_uint(
+    Pred,
+    " oeq:0 eq:0 une:1 ne:1 olt:2 lt:2 ole:3 le:3 ogt:4 gt:4 oge:5 ge:5 ult:6 ule:7 ugt:8 uge:9 ord:10 uno:11 "
+) of
+        0 -> "eq";
+        1 -> "ne";
+        2 -> "mi";
+        3 -> "ls";
+        4 -> "gt";
+        5 -> "ge";
+        6 -> "lt";
+        7 -> "le";
+        8 -> "hi";
+        9 -> "pl";
+        10 -> "vc";
+        11 -> "vs";
+        _ -> nil
     end.
 
 %% Materialize an IEEE-754 floating-point comparison to 0/1 via `cset` (combining two `cset`s for `ueq`/`one`).

@@ -2930,6 +2930,38 @@ function xaAirRtW1dHamtP19(): unknown {
       [sym("val")],
       [sym("attrs"), sym("noguard")],
       [
+        sym("let"),
+        [[sym("ad"), sym("i64"), [sym("tc-load"), sym("arena-depth")]]],
+        [
+          sym("if"),
+          [sym("!="), sym("ad"), 0n],
+          [
+            sym("let"),
+            [
+              [
+                sym("ep"),
+                sym("ptr"),
+                [
+                  sym("i64->ptr"),
+                  [
+                    sym("+"),
+                    [sym("+"), [sym("tc-load"), sym("base")], 63424n],
+                    [sym("shl"), [sym("-"), sym("ad"), 1n], 5n]
+                  ]
+                ]
+              ]
+            ],
+            [
+              sym("store"),
+              sym("i64"),
+              sym("ep"),
+              16n,
+              [sym("or"), [sym("load"), sym("i64"), sym("ep"), 16n], 4n]
+            ]
+          ]
+        ]
+      ],
+      [
         sym("let*"),
         [
           [sym("mp"), sym("ptr"), [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("m")], 5n]]],
@@ -3128,6 +3160,38 @@ function xaAirRtW1dHamtP20(): unknown {
           sym("if"),
           [sym("!="), [sym("load"), sym("i64"), sym("mp"), 0n], 6312n],
           [sym("tailcall"), "rt_w1d_err_not_map_val"]
+        ],
+        [
+          sym("let"),
+          [[sym("ad"), sym("i64"), [sym("tc-load"), sym("arena-depth")]]],
+          [
+            sym("if"),
+            [sym("!="), sym("ad"), 0n],
+            [
+              sym("let"),
+              [
+                [
+                  sym("ep"),
+                  sym("ptr"),
+                  [
+                    sym("i64->ptr"),
+                    [
+                      sym("+"),
+                      [sym("+"), [sym("tc-load"), sym("base")], 63424n],
+                      [sym("shl"), [sym("-"), sym("ad"), 1n], 5n]
+                    ]
+                  ]
+                ]
+              ],
+              [
+                sym("store"),
+                sym("i64"),
+                sym("ep"),
+                16n,
+                [sym("or"), [sym("load"), sym("i64"), sym("ep"), 16n], 4n]
+              ]
+            ]
+          ]
         ],
         [
           sym("let*"),

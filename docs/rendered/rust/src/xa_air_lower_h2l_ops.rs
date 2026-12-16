@@ -4408,8 +4408,8 @@ pub fn xa_air_h2l_emit_f64_unbox(x_op: Val, known_f64: Val, dst: Val, st: Val) -
         xa_air_h2l_emit_dst(
             dst,
             "f64",
-            "l.fsub",
-            vec![vec![sym("var"), uv], vec![sym("imm-f"), "0.0"]],
+            "l.bitcast",
+            vec![vec![sym("imm-type"), "f64"], vec![sym("var"), uv]],
             None,
             st
         )
@@ -5867,14 +5867,27 @@ fn xa_air_h2l_lower_rt_access(ins: Val, dsts: Val, orig_args: Val, args: Val, fa
             st0
         )
     } else if al_truthy(&(xa_air_h2l_word_b2f_p(cname, args, valtbl))) {
-        xa_air_h2l_word_emit_b2f(
-            nth(1, args),
-            xa_air_h2l_arg_fix_p(1, ak1, orig_args, args, kmap, valtbl, blocks),
-            dst,
-            facts,
-            attrs,
+        let cb = xa_word_b2f_const_bits(nth(1, args), nth(1, orig_args), valtbl, blocks, xa_air_h2l_st_dkmap(st0));
+        if cb.is_none() {
+            xa_air_h2l_word_emit_b2f(
+                nth(1, args),
+                xa_air_h2l_arg_fix_p(1, ak1, orig_args, args, kmap, valtbl, blocks),
+                dst,
+                facts,
+                attrs,
+                st0
+            )
+        } else if dst.is_none() {
             st0
-        )
+        } else {
+            let fr = xa_air_h2l_emit_fresh(
+                "f64",
+                "l.bitcast",
+                vec![vec![sym("imm-type"), "f64"], vec![sym("imm-i"), tail(cb)]],
+                st0
+            );
+            tail(xa_air_h2l_box_f64_to(head(fr), dst, facts, attrs, tail(fr)))
+        }
     } else if al_truthy(&(xa_air_h2l_word_f64_p(cname, args, valtbl))) {
         xa_air_h2l_word_emit_f64(
             cname,

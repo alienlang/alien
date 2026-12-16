@@ -1106,82 +1106,25 @@ pub fn xa_be_wasm_switch_arms(scrut: Val, valp: Val, arms: Val, dflt: Val, bi: V
 
 /// Ops the lowering dispatcher implements (used by the fail-closed pre-scan).
 pub fn xa_be_wasm_op_supported_p(op: Val) -> Val {
-    if (op == "h.const") {
-        true
-    } else {
-        if (op == "h.refine") {
-            true
-        } else {
-            if (op == "h.clo.new") {
-                true
-            } else {
-                if (op == "h.arena.enter") {
-                    true
-                } else {
-                    if (op == "h.arena.exit") {
-                        true
-                    } else {
-                        if (op == "h.mv.call") {
-                            true
-                        } else {
-                            if (op == "call") {
-                                true
-                            } else {
-                                if (op == "call.u") {
-                                    true
-                                } else {
-                                    if (op == "call.rt") {
-                                        true
-                                    } else {
-                                        if (op == "call.clo") {
-                                            true
-                                        } else {
-                                            if (op == "call.ext") {
-                                                true
-                                            } else {
-                                                if (op == "call.ext.raw") {
-                                                    true
-                                                } else {
-                                                    if (op == "v.load") {
-                                                        true
-                                                    } else {
-                                                        if (op == "v.store") {
-                                                            true
-                                                        } else {
-                                                            if (op == "v.zeroupper") {
-                                                                true
-                                                            } else {
-                                                                al_or(
-                                                                    xa_be_wasm_simd_op_p(op),
-                                                                    || (
-                                                                        (op.len() >= 2) &&
-                                                                        (
-                                                                            ((&op[0..2] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "l.") &&
-                                                                            (
-                                                                                (!xa_air_op_info(op).is_none()) &&
-                                                                                (
-                                                                                    (!(op == "l.alloca.dyn")) &&
-                                                                                    ((!(op == "l.load.vol")) && ((!(op == "l.store.vol")) && (!(op == "l.isa"))))
-                                                                                )
-                                                                            )
-                                                                        )
-                                                                    )
-                                                                )
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
+    al_or(
+        xa_set_has(
+            op,
+            " h.const h.refine h.clo.new h.arena.enter h.arena.exit h.mv.call call call.u call.rt call.clo call.ext call.ext.raw v.load v.store v.zeroupper "
+        ),
+        || al_or(
+            xa_be_wasm_simd_op_p(op),
+            || (
+                (op.len() >= 2) &&
+                (
+                    ((&op[0..2] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "l.") &&
+                    (
+                        (!xa_air_op_info(op).is_none()) &&
+                        (!(al_truthy(&(xa_set_has(op, " l.alloca.dyn l.load.vol l.store.vol l.isa ")))))
+                    )
+                )
+            )
+        )
+    )
 }
 
 /// Return an "unsupported on wasm32" message for the first unsupported construct of a function, or nil.

@@ -682,51 +682,9 @@ def xa_obj_bss_sec_p(sec):
 # True when `nm` is one of the standalone 16-byte-aligned runtime or static-quote `.bss` buffers moved by `xa-rt-bss-split`.
 # local
 def xa_obj_rt_bss_prunable_p(nm):
-    return (
-        stringp(nm) and
-        (
-            al_equal(nm, "rt_actor_buckets") or
-            (
-                al_equal(nm, "rt_pool_l0_inline_job") or
-                (
-                    al_equal(nm, "rt_pool_l1_inline_job") or
-                    (
-                        al_equal(nm, "rt_peer_buckets") or
-                        (
-                            al_equal(nm, "rt_conn_pend") or
-                            (
-                                al_equal(nm, "rt_hs_slots") or
-                                (
-                                    al_equal(nm, "rt_unix_fd_tab") or
-                                    (
-                                        al_equal(nm, "rt_shm_tab") or
-                                        (
-                                            al_equal(nm, "rt_proc_tab") or
-                                            (
-                                                al_equal(nm, "rt_mmap_tab") or
-                                                (
-                                                    al_equal(nm, "rt_uring_tab") or
-                                                    (
-                                                        al_equal(nm, "rt_pal_futex_table") or
-                                                        (
-                                                            al_equal(nm, "rt_lib_init_errbuf") or
-                                                            (
-                                                                al_equal(nm, "rt_lib_pool_thr") or
-                                                                (al_equal(nm, "rt_slab_pool") or al_equal(nm, "xa_qs_cells"))
-                                                            )
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            )
-        )
+    return xa_set_has(
+        nm,
+        " rt_actor_buckets rt_pool_l0_inline_job rt_pool_l1_inline_job rt_peer_buckets rt_conn_pend rt_hs_slots rt_unix_fd_tab rt_shm_tab rt_proc_tab rt_mmap_tab rt_uring_tab rt_pal_futex_table rt_lib_init_errbuf rt_lib_pool_thr rt_slab_pool xa_qs_cells "
     )
 
 # Mark every target symbol referenced by `.text` relocations regardless of `skind` so no backend tagging quirk drops a `.bss` target.
@@ -934,168 +892,9 @@ def xa_obj_x64_data_defs(insts, data_m, grp, acc):
 
 # Strict allowlist of proven-immutable AIR-RT `(data name "raw" byte-list)` constant tables (mutable/unlisted fail closed to `.data`).
 def xa_air_raw_data_ro_p(nm):
-    return (
-        stringp(nm) and
-        (
-            al_equal(nm, "rt_d_aes_rcon") or
-            (
-                al_equal(nm, "rt_d_bit32") or
-                (
-                    al_equal(nm, "rt_d_blake2b_iv") or
-                    (
-                        al_equal(nm, "rt_d_byte_strs") or
-                        (
-                            al_equal(nm, "rt_d_crc32c_s8") or
-                            (
-                                al_equal(nm, "rt_d_empty_map_raw") or
-                                (
-                                    al_equal(nm, "rt_d_f64_pow10") or
-                                    (
-                                        al_equal(nm, "rt_d_hmac_consts") or
-                                        (
-                                            al_equal(nm, "rt_d_keccak_rc") or
-                                            (
-                                                al_equal(nm, "rt_d_lut_delim") or
-                                                (
-                                                    al_equal(nm, "rt_d_lut_ws") or
-                                                    (
-                                                        al_equal(nm, "rt_d_mask8_idx") or
-                                                        (
-                                                            al_equal(nm, "rt_d_mldsa_zeta") or
-                                                            (
-                                                                al_equal(nm, "rt_d_mlkem_zeta") or
-                                                                (
-                                                                    al_equal(nm, "rt_d_pow10_16") or
-                                                                    (
-                                                                        al_equal(nm, "rt_d_pq_mul_zeta") or
-                                                                        (
-                                                                            al_equal(nm, "rt_d_pq_ntt_aux") or
-                                                                            (
-                                                                                al_equal(nm, "rt_d_ryu_binv") or
-                                                                                (
-                                                                                    al_equal(nm, "rt_d_ryu_bsp") or
-                                                                                    (
-                                                                                        al_equal(nm, "rt_d_ryu_cinv") or
-                                                                                        (
-                                                                                            al_equal(nm, "rt_d_ryu_csp") or
-                                                                                            (
-                                                                                                al_equal(nm, "rt_d_ryu_p5") or
-                                                                                                (
-                                                                                                    al_equal(nm, "rt_d_ryu_pow10_u64") or
-                                                                                                    (
-                                                                                                        al_equal(nm, "rt_d_sha1_iv") or
-                                                                                                        (
-                                                                                                            al_equal(nm, "rt_d_sha384_iv") or
-                                                                                                            (
-                                                                                                                al_equal(nm, "rt_d_sha512_iv") or
-                                                                                                                (
-                                                                                                                    al_equal(nm, "rt_d_sha512_k") or
-                                                                                                                    (
-                                                                                                                        al_equal(nm, "rt_d_sha_h0") or
-                                                                                                                        (
-                                                                                                                            al_equal(nm, "rt_d_sha_k") or
-                                                                                                                            (
-                                                                                                                                al_equal(nm, "rt_d_sha_k64") or
-                                                                                                                                (
-                                                                                                                                    al_equal(nm, "rt_d_simd_atom_k") or
-                                                                                                                                    (
-                                                                                                                                        al_equal(nm, "rt_d_simd_delim") or
-                                                                                                                                        (
-                                                                                                                                            al_equal(nm, "rt_d_simd_hmask") or
-                                                                                                                                            (
-                                                                                                                                                al_equal(nm, "rt_d_simd_html") or
-                                                                                                                                                (
-                                                                                                                                                    al_equal(nm, "rt_d_simd_ws") or
-                                                                                                                                                    (
-                                                                                                                                                        al_equal(nm, "rt_d_w1f_crc32_ieee_s8") or
-                                                                                                                                                        (
-                                                                                                                                                            al_equal(nm, "rt_d_w1f_crc32_ieee_t0") or
-                                                                                                                                                            (
-                                                                                                                                                                al_equal(nm, "rt_d_w1f_crc32c_tab") or
-                                                                                                                                                                (
-                                                                                                                                                                    al_equal(nm, "rt_d_w1n_i100_strs") or
-                                                                                                                                                                    (
-                                                                                                                                                                        al_equal(nm, "rt_d_w1n_p5div") or
-                                                                                                                                                                        (
-                                                                                                                                                                            al_equal(nm, "rt_d_w1n_ryu_hot_inv") or
-                                                                                                                                                                            (
-                                                                                                                                                                                al_equal(nm, "rt_d_w1n_ryu_hot_pos") or
-                                                                                                                                                                                (
-                                                                                                                                                                                    al_equal(nm, "rt_d_w1r5_qrecip") or
-                                                                                                                                                                                    (
-                                                                                                                                                                                        al_equal(nm, "rt_d_w1s_pl_delim") or
-                                                                                                                                                                                        (
-                                                                                                                                                                                            al_equal(nm, "rt_d_w2p_lc256") or
-                                                                                                                                                                                            (
-                                                                                                                                                                                                al_equal(nm, "rt_d_w2p_mask8") or
-                                                                                                                                                                                                (
-                                                                                                                                                                                                    al_equal(nm, "rt_d_w2p_nsec_lbl_c") or
-                                                                                                                                                                                                    (
-                                                                                                                                                                                                        al_equal(nm, "rt_d_w2p_nsec_lbl_s") or
-                                                                                                                                                                                                        (
-                                                                                                                                                                                                            al_equal(nm, "rt_d_w2p_nsec_magic") or
-                                                                                                                                                                                                            (
-                                                                                                                                                                                                                al_equal(nm, "acr_d_down_error") or
-                                                                                                                                                                                                                (
-                                                                                                                                                                                                                    al_equal(nm, "acr_d_down_normal") or
-                                                                                                                                                                                                                    (
-                                                                                                                                                                                                                        al_equal(nm, "acr_d_node_lbl_c") or
-                                                                                                                                                                                                                        (
-                                                                                                                                                                                                                            al_equal(nm, "acr_d_node_lbl_s") or
-                                                                                                                                                                                                                            (al_equal(nm, "acr_d_node_magic") or al_equal(nm, "acr_d_probe_bytes"))
-                                                                                                                                                                                                                        )
-                                                                                                                                                                                                                    )
-                                                                                                                                                                                                                )
-                                                                                                                                                                                                            )
-                                                                                                                                                                                                        )
-                                                                                                                                                                                                    )
-                                                                                                                                                                                                )
-                                                                                                                                                                                            )
-                                                                                                                                                                                        )
-                                                                                                                                                                                    )
-                                                                                                                                                                                )
-                                                                                                                                                                            )
-                                                                                                                                                                        )
-                                                                                                                                                                    )
-                                                                                                                                                                )
-                                                                                                                                                            )
-                                                                                                                                                        )
-                                                                                                                                                    )
-                                                                                                                                                )
-                                                                                                                                            )
-                                                                                                                                        )
-                                                                                                                                    )
-                                                                                                                                )
-                                                                                                                            )
-                                                                                                                        )
-                                                                                                                    )
-                                                                                                                )
-                                                                                                            )
-                                                                                                        )
-                                                                                                    )
-                                                                                                )
-                                                                                            )
-                                                                                        )
-                                                                                    )
-                                                                                )
-                                                                            )
-                                                                        )
-                                                                    )
-                                                                )
-                                                            )
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            )
-        )
+    return xa_set_has(
+        nm,
+        " rt_d_aes_rcon rt_d_bit32 rt_d_blake2b_iv rt_d_byte_strs rt_d_crc32c_s8 rt_d_empty_map_raw rt_d_f64_pow10 rt_d_hmac_consts rt_d_keccak_rc rt_d_lut_delim rt_d_lut_ws rt_d_mask8_idx rt_d_mldsa_zeta rt_d_mlkem_zeta rt_d_pow10_16 rt_d_pq_mul_zeta rt_d_pq_ntt_aux rt_d_ryu_binv rt_d_ryu_bsp rt_d_ryu_cinv rt_d_ryu_csp rt_d_ryu_p5 rt_d_ryu_pow10_u64 rt_d_sha1_iv rt_d_sha384_iv rt_d_sha512_iv rt_d_sha512_k rt_d_sha_h0 rt_d_sha_k rt_d_sha_k64 rt_d_simd_atom_k rt_d_simd_delim rt_d_simd_hmask rt_d_simd_html rt_d_simd_ws rt_d_w1f_crc32_ieee_s8 rt_d_w1f_crc32_ieee_t0 rt_d_w1f_crc32c_tab rt_d_w1n_i100_strs rt_d_w1n_p5div rt_d_w1n_ryu_hot_inv rt_d_w1n_ryu_hot_pos rt_d_w1r5_qrecip rt_d_w1s_pl_delim rt_d_w2p_lc256 rt_d_w2p_mask8 rt_d_w2p_nsec_lbl_c rt_d_w2p_nsec_lbl_s rt_d_w2p_nsec_magic acr_d_down_error acr_d_down_normal acr_d_node_lbl_c acr_d_node_lbl_s acr_d_node_magic acr_d_probe_bytes "
     )
 
 # True when a symbol/reloc section tag denotes `.rodata`.
@@ -1123,11 +922,11 @@ def xa_obj_ro_sym_cls(nm):
             ((n >= 9) and al_truthy(string_eq_at(nm, 0, "m4b_cstr_")))):
             return 1
         elif (((n >= 10) and al_truthy(string_eq_at(nm, 0, "m4b_shani_"))) or
-            (al_equal(nm, "a64_sha256_k64") or
-                al_equal(nm, "Lr5pf_shuf") or
-                al_equal(nm, "Lr5v_lpf_consts") or
-                al_equal(nm, "Lr5vf_fl16") or
-                al_equal(nm, "Lr5v_ntu_tab"))):
+            al_equal(nm, "a64_sha256_k64") or
+            al_equal(nm, "Lr5pf_shuf") or
+            al_equal(nm, "Lr5v_lpf_consts") or
+            al_equal(nm, "Lr5vf_fl16") or
+            al_equal(nm, "Lr5v_ntu_tab")):
             return 16
         elif (((n >= 5) and al_truthy(string_eq_at(nm, 0, "xstr_"))) or
             ((n >= 8) and

@@ -1308,75 +1308,19 @@ xa_be_wasm_switch_arms(Scrut, Valp, Arms, Dflt, Bi, D, Fx, Mc, Acc) ->
 
 %% Ops the lowering dispatcher implements (used by the fail-closed pre-scan).
 xa_be_wasm_op_supported_p(Op) ->
-    case (Op =:= "h.const") of
+    case xa_set_has(
+        Op,
+        " h.const h.refine h.clo.new h.arena.enter h.arena.exit h.mv.call call call.u call.rt call.clo call.ext call.ext.raw v.load v.store v.zeroupper "
+    ) of
         AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
         _ ->
-            case (Op =:= "h.refine") of
+            case xa_be_wasm_simd_op_p(Op) of
                 AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
                 _ ->
-                    case (Op =:= "h.clo.new") of
-                        AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
-                        _ ->
-                            case (Op =:= "h.arena.enter") of
-                                AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
-                                _ ->
-                                    case (Op =:= "h.arena.exit") of
-                                        AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5;
-                                        _ ->
-                                            case (Op =:= "h.mv.call") of
-                                                AlOr_6 when AlOr_6 =/= nil, AlOr_6 =/= false -> AlOr_6;
-                                                _ ->
-                                                    case (Op =:= "call") of
-                                                        AlOr_7 when AlOr_7 =/= nil, AlOr_7 =/= false -> AlOr_7;
-                                                        _ ->
-                                                            case (Op =:= "call.u") of
-                                                                AlOr_8 when AlOr_8 =/= nil, AlOr_8 =/= false -> AlOr_8;
-                                                                _ ->
-                                                                    case (Op =:= "call.rt") of
-                                                                        AlOr_9 when AlOr_9 =/= nil, AlOr_9 =/= false -> AlOr_9;
-                                                                        _ ->
-                                                                            case (Op =:= "call.clo") of
-                                                                                AlOr_10 when AlOr_10 =/= nil, AlOr_10 =/= false -> AlOr_10;
-                                                                                _ ->
-                                                                                    case (Op =:= "call.ext") of
-                                                                                        AlOr_11 when AlOr_11 =/= nil, AlOr_11 =/= false -> AlOr_11;
-                                                                                        _ ->
-                                                                                            case (Op =:= "call.ext.raw") of
-                                                                                                AlOr_12 when AlOr_12 =/= nil, AlOr_12 =/= false -> AlOr_12;
-                                                                                                _ ->
-                                                                                                    case (Op =:= "v.load") of
-                                                                                                        AlOr_13 when AlOr_13 =/= nil, AlOr_13 =/= false -> AlOr_13;
-                                                                                                        _ ->
-                                                                                                            case (Op =:= "v.store") of
-                                                                                                                AlOr_14 when AlOr_14 =/= nil, AlOr_14 =/= false -> AlOr_14;
-                                                                                                                _ ->
-                                                                                                                    case (Op =:= "v.zeroupper") of
-                                                                                                                        AlOr_15 when AlOr_15 =/= nil, AlOr_15 =/= false -> AlOr_15;
-                                                                                                                        _ ->
-                                                                                                                            case xa_be_wasm_simd_op_p(Op) of
-                                                                                                                                AlOr_16 when AlOr_16 =/= nil, AlOr_16 =/= false -> AlOr_16;
-                                                                                                                                _ ->
-                                                                                                                                    ((al_len(Op) >= 2) andalso
-                                                                                                                                        (al_sub(Op, 0, 2) =:= "l.") andalso
-                                                                                                                                        (not al_null(xa_air_op_info(Op))) andalso
-                                                                                                                                        (not (Op =:= "l.alloca.dyn")) andalso
-                                                                                                                                        (not (Op =:= "l.load.vol")) andalso
-                                                                                                                                        (not (Op =:= "l.store.vol")) andalso
-                                                                                                                                        (not (Op =:= "l.isa")))
-                                                                                                                            end
-                                                                                                                    end
-                                                                                                            end
-                                                                                                    end
-                                                                                            end
-                                                                                    end
-                                                                            end
-                                                                    end
-                                                            end
-                                                    end
-                                            end
-                                    end
-                            end
-                    end
+                    ((al_len(Op) >= 2) andalso
+                        (al_sub(Op, 0, 2) =:= "l.") andalso
+                        (not al_null(xa_air_op_info(Op))) andalso
+                        (not al_truthy(xa_set_has(Op, " l.alloca.dyn l.load.vol l.store.vol l.isa "))))
             end
     end.
 

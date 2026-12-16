@@ -1051,31 +1051,12 @@ function xaBeA64CcswPartition(xs, prevTerm, nCold, anyFp, acc) {
 
 /** Return the exact argument GPR bitmask for known cold slow-path runtime helpers, defaulting conservatively to 255 (`x0..x7`). */
 function xaBeA64CcswRtArgMask(lbl) {
-  if (al_equal(lbl, "rt_neg")) {
-    return 1n;
-  } else if ((al_equal(lbl, "rt_b_char_code_at") ||
-    al_equal(lbl, "rt_b_vec_ref") ||
-    al_equal(lbl, "rt_b_string_ref") ||
-    al_equal(lbl, "rt_add2") ||
-    al_equal(lbl, "rt_sub2") ||
-    al_equal(lbl, "rt_mul2") ||
-    al_equal(lbl, "rt_div2") ||
-    al_equal(lbl, "rt_mod2") ||
-    al_equal(lbl, "rt_add2_fold") ||
-    al_equal(lbl, "rt_sub2_fold") ||
-    al_equal(lbl, "rt_mul2_fold") ||
-    al_equal(lbl, "rt_cmp") ||
-    al_equal(lbl, "rt_b_lt") ||
-    al_equal(lbl, "rt_b_gt") ||
-    al_equal(lbl, "rt_b_le") ||
-    al_equal(lbl, "rt_b_ge") ||
-    al_equal(lbl, "rt_b_num_eq") ||
-    al_equal(lbl, "rt_b_at"))) {
-    return 3n;
-  } else if ((al_equal(lbl, "rt_b_bytes_skip_ws") || al_equal(lbl, "rt_b_bytes_scan_atom"))) {
-    return 7n;
-  } else if (al_equal(lbl, "rt_b_bytes_find_byte")) {
-    return 15n;
+  const v = xaKvUint(
+    lbl,
+    " rt_neg:1 rt_b_char_code_at:3 rt_b_vec_ref:3 rt_b_string_ref:3 rt_add2:3 rt_sub2:3 rt_mul2:3 rt_div2:3 rt_mod2:3 rt_add2_fold:3 rt_sub2_fold:3 rt_mul2_fold:3 rt_cmp:3 rt_b_lt:3 rt_b_gt:3 rt_b_le:3 rt_b_ge:3 rt_b_num_eq:3 rt_b_at:3 rt_b_bytes_skip_ws:7 rt_b_bytes_scan_atom:7 rt_b_bytes_find_byte:15 "
+  );
+  if ((v >= 0n)) {
+    return v;
   } else {
     return 255n;
   }

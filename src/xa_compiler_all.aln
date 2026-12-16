@@ -44143,7 +44143,7 @@
       ((and (not (null uv)) (not (null dst)) (xa-sb-has-p dst (xa-air-h2l-st-localf st)))
        (xa-air-h2l-st-set-subst st (xa-sb-put dst uv (xa-air-h2l-st-subst st))))
       ((not (null uv))
-       (xa-air-h2l-emit-dst dst "f64" "l.fsub" (list (list 'var uv) (list 'imm-f "0.0")) nil st))
+       (xa-air-h2l-emit-dst dst "f64" "l.bitcast" (list (list 'imm-type "f64") (list 'var uv)) nil st))
       (known-f64
        (xa-air-h2l-emit-dst dst "f64" "l.load" (list (list 'imm-type "f64") x-op (list 'imm-i 3)) nil st))
       (t
@@ -44886,8 +44886,12 @@
     ((xa-air-h2l-word-bitop-p cname args valtbl dst)
      (xa-air-h2l-word-emit-bitop cname (nth 1 args) (xa-air-h2l-arg-fix-p 1 ak1 orig-args args kmap valtbl blocks) dst st0))
     ((xa-air-h2l-word-b2f-p cname args valtbl)
-     (xa-air-h2l-word-emit-b2f (nth 1 args) (xa-air-h2l-arg-fix-p 1 ak1 orig-args args kmap valtbl blocks) dst facts attrs
-       st0))
+     (let ((cb (xa-word-b2f-const-bits (nth 1 args) (nth 1 orig-args) valtbl blocks (xa-air-h2l-st-dkmap st0))))
+       (cond
+         ((null cb) (xa-air-h2l-word-emit-b2f (nth 1 args) (xa-air-h2l-arg-fix-p 1 ak1 orig-args args kmap valtbl blocks) dst facts attrs st0))
+         ((null dst) st0)
+         (t (let ((fr (xa-air-h2l-emit-fresh "f64" "l.bitcast" (list (list 'imm-type "f64") (list 'imm-i (cdr cb))) st0)))
+              (cdr (xa-air-h2l-box-f64-to (car fr) dst facts attrs (cdr fr))))))))
     ((xa-air-h2l-word-f64-p cname args valtbl)
      (xa-air-h2l-word-emit-f64 cname args orig-args ak1 ak2 kmap valtbl blocks dst facts attrs st0))
     ((xa-air-h2l-word-p cname args orig-args ak1 kmap valtbl dst)
@@ -142596,7 +142600,7 @@ gI U2 ^ !gI0 xA8w
 ;; Tailcall-aware RPO clone used by the fast-path / cold-slow-path AIR-H inliner: identical to
 ;; `xa-air-opt-h-inline-clone-blks-rpo` but threads `callee-frets` through `xa-air-opt-h-inline-clone-term-tc`
 ;; so block-ending `tailcall` / `tailcall.u` terminators are lowered into `(call g ...)` + `(jump post-bname ...)`.
-(def xa-air-opt-h-inline-clone-blks-rpo-tc (crpo cblocks bname-map post-bname call-src callee-frets mv-exact-p
+(def xa-air-opt-h-inline-clone-blks-rpo-tc (crpo cblocks bname-map post-bname call-src callee-frets mv-exact-p cold-tc-p
                                             used-names cur-vt cnt inl-subst next-bid extra-blks-m)
   (if (null crpo)
     (list used-names cur-vt cnt inl-subst next-bid extra-blks-m)
@@ -142619,10 +142623,13 @@ gI U2 ^ !gI0 xA8w
            (cnt2 (nth 4 tr))
            (ninsts (xa-air-list-to-vec
                      (reverse (if (null tc-extra) (nth 4 cl)
-                                (cons (car tc-extra) (nth 4 cl)))))))
-      (xa-air-opt-h-inline-clone-blks-rpo-tc (cdr crpo) cblocks bname-map post-bname call-src callee-frets mv-exact-p
+                                (cons (car tc-extra) (nth 4 cl))))))
+           (battrs0 (xa-air-blk-attrs cblk))
+           (battrs (if (and cold-tc-p (not (null tc-extra)) (not (fx= cb 0)) (not (xa-air-v-has-attr-p battrs0 "cold")))
+                     (cons "cold" battrs0) battrs0)))
+      (xa-air-opt-h-inline-clone-blks-rpo-tc (cdr crpo) cblocks bname-map post-bname call-src callee-frets mv-exact-p cold-tc-p
         u2 vt2 cnt2 (nth 3 cl) (fx+ next-bid 1)
-        (put extra-blks-m next-bid (xa-air-mk-blk next-bid new-bn nbparams ninsts nterm (xa-air-blk-attrs cblk)))))))
+        (put extra-blks-m next-bid (xa-air-mk-blk next-bid new-bn nbparams ninsts nterm battrs))))))
 
 ;; Operand is provably "fix"-tagged: fixnum-fitting `imm-i`, or SSA `var` whose valtbl facts carry "fix".
 (def xa-air-opt-h-op-proven-fix-p (opnd valtbl)
@@ -142856,6 +142863,8 @@ gI U2 ^ !gI0 xA8w
                            (xa-air-fn-rets callee)
                            (and (not (null (xa-air-v-get-attr (xa-air-inst-attrs ins) "mv-exact")))
                                 (fx= (xa-list-len dsts) (xa-list-len (xa-air-fn-rets callee))))
+                           (let ((fr (xa-air-fn-rets callee)))
+                             (and (pairp fr) (null (cdr fr)) (equal (str (car fr)) "f64")))
                            u1 vt1 cnt1 inl-sub1 next-bid ex1))
                     (u2 (nth 0 clb))
                     (vt2 (nth 1 clb))
@@ -145283,16 +145292,19 @@ gI U2 ^ !gI0 xA8w
 ;; routines (no `loop-opt`) keep the stricter rule.
 (def xa-air-opt-sroa-inl-kinds (fn data-kinds)
   (let* ((p0 (car (xa-air-fn-params fn)))
+         (attrs (xa-air-fn-attrs fn))
          (blocks (xa-air-fn-blocks fn))
-         (nb (vec-len blocks)))
-    (cond
-      ((or (not (xa-air-opt-licm-tag-p (xa-air-fn-attrs fn) "loop-opt"))
-           (and (pairp p0) (equal (str (xa-air-v-param-name p0)) "__xa_sv")))
-       data-kinds)
-      ((or (xa-air-sroa-traps-cold-p blocks 0 nb) (xa-air-sroa-returns-fresh-p blocks 0 nb)
-           (fx<= (xa-air-opt-h-inline-count-insts-blks blocks 0 nb 0) 40))
-       (put (put data-kinds 'rt-ok t) 'trap-ok t))
-      (t (put data-kinds 'rt-ok t)))))
+         (nb (vec-len blocks))
+         (sz-p (or (xa-air-v-has-attr-p attrs "opt-size") (xa-air-v-has-attr-p attrs "wasm-compact"))))
+    (if (or (not (xa-air-opt-licm-tag-p attrs "loop-opt"))
+            (and (pairp p0) (equal (str (xa-air-v-param-name p0)) "__xa_sv")))
+      data-kinds
+      (let* ((ni (xa-air-opt-h-inline-count-insts-blks blocks 0 nb 0))
+             (d1 (put data-kinds 'rt-ok t))
+             (d2 (if (and (not sz-p) (fx<= nb 7) (fx<= ni 75)) (put d1 'bytes-rt-ok t) d1)))
+        (if (or (xa-air-sroa-traps-cold-p blocks 0 nb) (xa-air-sroa-returns-fresh-p blocks 0 nb) (fx<= ni 40))
+          (put d2 'trap-ok t)
+          d2)))))
 
 ;; True when every block ending in `trap` is marked `cold`.
 (def xa-air-sroa-traps-cold-p (blocks b nb)
@@ -145331,6 +145343,8 @@ gI U2 ^ !gI0 xA8w
 ;; the scalar boxing/unboxing and checked-read slow paths of typed struct constructors and accessors.
 (def xa-air-opt-sroa-inl-rt-p (rt-name data-kinds)
   (or (xa-air-opt-h-inline-leaf-rt-p rt-name)
+      (and (not (null (get data-kinds 'bytes-rt-ok)))
+           (or (xa-word-rt-f64-p rt-name) (equal rt-name "rt_b_bytes_u64_at") (equal rt-name "rt_b_bytes_i64_at")))
       (and (not (null (get data-kinds 'rt-ok)))
            (or (xa-word-rt-bitop-p rt-name) (xa-word-rt-fix-p rt-name) (xa-word-u64-rt-p rt-name) (equal rt-name "rt_val_to_raw_i64") (equal rt-name "rt_i64_to_val") (equal rt-name "rt_b_vec_ref") (equal rt-name "rt_b_f64") (equal rt-name "rt_b_f64_i64") (equal rt-name "rt_f64_from_i64_u") (equal rt-name "rt_b_f64_add") (equal rt-name "rt_b_f64_sub") (equal rt-name "rt_b_f64_mul") (equal rt-name "rt_b_f64_div") (equal rt-name "rt_b_f64_lt") (equal rt-name "rt_b_f64_gt") (equal rt-name "rt_b_f64_eq") (equal rt-name "rt_b_f64_sqrt") (equal rt-name "rt_b_f64_floor") (equal rt-name "rt_b_f64_ceil") (equal rt-name "rt_b_f64_trunc") (equal rt-name "rt_b_f64_to_int") (equal rt-name "rt_b_f64_to_bits") (equal rt-name "rt_b_bits_to_f64") (equal rt-name "rt_b_f64_vec_ref") (equal rt-name "rt_b_f32_vec_ref") (equal rt-name "rt_b_i64_vec_ref") (equal rt-name "rt_b_i32_vec_ref") (equal rt-name "rt_b_u8_vec_ref") (equal rt-name "rt_fbip_i64_vec_set") (equal rt-name "rt_fbip_f64_vec_set") (equal rt-name "rt_fbip_i32_vec_set") (equal rt-name "rt_fbip_f32_vec_set") (equal rt-name "rt_fbip_u8_vec_set")))))
 
@@ -152543,6 +152557,9 @@ gI U2 ^ !gI0 xA8w
             ((and (fx= c2 102) (equal opstr "l.fix.word") (pairp args))
              (xa-air-opt-l-sr-fix-word insts i n valtbl blocks tag0-m ci64-m cb1-m not-b1-m def-m subst ext1
                tmp-id acc chg acc-keep nchg-keep d0 dsts op args facts isrc attrs ins sub-chg fit61-m))
+            ((and (fx= c2 98) (equal opstr "l.bitcast") (pairp args) (pairp (cdr args)))
+             (xa-air-opt-l-sr-bitcast insts i n valtbl blocks tag0-m ci64-m cb1-m not-b1-m def-m subst ext1
+               tmp-id acc chg acc-keep nchg-keep d0 dsts dty args facts isrc attrs ins fit61-m alloc-m fstore1))
             ((and (fx= c2 97) (equal opstr "l.alloc"))
              (xa-air-opt-l-sr-insts insts (fx+ i 1) n valtbl blocks tag0-m ci64-m cb1-m not-b1-m def-m subst
                (list fit61-m (put (if (null alloc-m) (map) alloc-m) d0 t) fstore1) tmp-id acc-keep nchg-keep))
@@ -152758,6 +152775,44 @@ gI U2 ^ !gI0 xA8w
         (xa-air-opt-l-sr-insts insts (fx+ i 1) n valtbl blocks
           (nth 1 cr) (nth 2 cr) cb1-m not-b1-m (nth 3 cr) (nth 0 cr) ext1 tmp-id
           (xa-air-opt-l-sr-acc insts i ins acc chg t) t)))))
+
+;; Constant-folds `l.bitcast` across `f64 <-> i64` constants and cancels bit-exact `f64 <-> i64` / same-type `f64` copies.
+(def- xa-air-opt-l-sr-bitcast ((insts vec) (i i64) (n i64) valtbl blocks tag0-m ci64-m cb1-m not-b1-m def-m subst ext1
+                               tmp-id acc chg acc-keep nchg-keep d0 dsts dty args facts isrc attrs ins fit61-m alloc-m fstore1)
+  (let* ((ok2 (and (pairp args) (pairp (cdr args)) (null (cddr args)) (eq (xa-air-v-op-tag (car args)) 'imm-type)))
+         (src-op (if ok2 (nth 1 args) nil))
+         (s-var (if (and ok2 (eq (xa-air-v-op-tag src-op) 'var)) (xa-air-v-op-arg1 src-op) nil))
+         (s-ty (if (null s-var) "" (str (xa-air-v-op-type src-op valtbl))))
+         (sd (if (null s-var) nil (get def-m s-var)))
+         (ci (if (and ok2 (equal dty "f64")) (xa-air-opt-l-op-const-i64 src-op ci64-m) nil)))
+    (cond
+      ((and (not (null ci)) (numberp (cdr ci)) (not (f64p (cdr ci))) (xa-air-opt-kb-word-p (cdr ci)))
+       (let ((ndef (put def-m d0 (list 'f64-bits (cdr ci)))))
+         (if (eq (xa-air-v-op-tag src-op) 'imm-i)
+           (xa-air-opt-l-sr-insts insts (fx+ i 1) n valtbl blocks tag0-m ci64-m cb1-m not-b1-m ndef subst ext1 tmp-id acc-keep nchg-keep)
+           (let ((nins (xa-air-mk-inst dsts "l.bitcast" (list (car args) (list 'imm-i (cdr ci))) facts isrc attrs)))
+             (xa-air-opt-l-sr-insts insts (fx+ i 1) n valtbl blocks tag0-m ci64-m cb1-m not-b1-m ndef subst ext1 tmp-id
+               (xa-air-opt-l-sr-acc insts i nins acc chg t) t)))))
+      ((and ok2 (equal dty "i64") (not (null sd)) (eq (car sd) 'f64-bits))
+       (let* ((rv (nth 1 sd))
+              (nins (xa-air-mk-inst dsts "l.add" (list (list 'imm-i rv) (list 'imm-i 0)) facts isrc attrs))
+              (ntag0 (if (= (mod rv 8) 0) (put tag0-m d0 t) tag0-m))
+              (nfit (if (xa-air-l-fixnum-fits rv) (put fit61-m d0 t) fit61-m)))
+         (xa-air-opt-l-sr-insts insts (fx+ i 1) n valtbl blocks ntag0 (put ci64-m d0 rv) cb1-m not-b1-m def-m
+           (put subst d0 (list 'imm-i rv)) (list nfit alloc-m fstore1) tmp-id (xa-air-opt-l-sr-acc insts i nins acc chg t) t)))
+      ((and ok2 (not (null s-var))
+            (or (and (equal dty "f64") (equal s-ty "f64"))
+                (and (not (null sd))
+                     (or (and (equal dty "f64") (eq (car sd) 'i64-from-f64)) (and (equal dty "i64") (eq (car sd) 'f64-from-i64)))
+                     (eq (xa-air-v-op-tag (nth 1 sd)) 'var) (equal (str (xa-air-v-op-type (nth 1 sd) valtbl)) dty))))
+       (let ((cr (xa-air-opt-l-copy-to-op d0 (if (equal s-ty dty) src-op (nth 1 sd)) dty valtbl tag0-m ci64-m def-m fit61-m subst)))
+         (xa-air-opt-l-sr-insts insts (fx+ i 1) n valtbl blocks (nth 1 cr) (nth 2 cr) cb1-m not-b1-m (nth 3 cr)
+           (nth 0 cr) (list (nth 4 cr) alloc-m fstore1) tmp-id (xa-air-opt-l-sr-acc insts i ins acc chg t) t)))
+      (t
+       (let ((ndef (cond ((and ok2 (equal dty "f64") (equal s-ty "i64")) (put def-m d0 (list 'f64-from-i64 src-op)))
+                         ((and ok2 (equal dty "i64") (equal s-ty "f64")) (put def-m d0 (list 'i64-from-f64 src-op)))
+                         (t def-m))))
+         (xa-air-opt-l-sr-insts insts (fx+ i 1) n valtbl blocks tag0-m ci64-m cb1-m not-b1-m ndef subst ext1 tmp-id acc-keep nchg-keep))))))
 
 ;; Folds or lowers unsigned division and remainder by supported positive constants.
 (def- xa-air-opt-l-sr-unsigned-divrem ((insts vec) (i i64) (n i64) valtbl blocks tag0-m ci64-m cb1-m not-b1-m
@@ -153156,7 +153211,10 @@ gI U2 ^ !gI0 xA8w
                    (equal (xa-air-v-op-arg1 a0) (xa-air-v-op-arg1 a1)))
               (xa-air-opt-l-same-cmp-truth opstr))
              ((and (not (null ca)) (not (null cb))
-                   (xa-air-l-fixnum-fits (cdr ca)) (xa-air-l-fixnum-fits (cdr cb)))
+                   (or (and (xa-air-l-fixnum-fits (cdr ca)) (xa-air-l-fixnum-fits (cdr cb)))
+                       (and (xa-air-opt-kb-word-p (cdr ca)) (xa-air-opt-kb-word-p (cdr cb))
+                            (xa-air-v-type-is-p (xa-air-v-op-type a0 valtbl) "i64")
+                            (xa-air-v-type-is-p (xa-air-v-op-type a1 valtbl) "i64"))))
               (xa-air-opt-l-eval-cmp opstr (cdr ca) (cdr cb)))
              (t nil))))
     (if (not (null res))
@@ -431502,29 +431560,36 @@ gI U2 ^ !gI0 xA8w
     ((equal words (caar bucket)) (cdar bucket))
     (t (xa-air-pool-qwords-find words (cdr bucket)))))
 
-;; Pool large backend-generated numeric constants, leaving addresses, strings, boxed data and mutable globals alone.
-;; Both native backends emit an align8/xb*_dr_ label/qword run for an address of an immutable raw data literal.
+;; True when `s` consists solely of ASCII digits from index `i` through `n - 1`.
+(def- xa-air-pool-digits-p (s i n)
+  (if (fx>= i n) t (let ((c (at s i))) (and (fx>= c 48) (fx<= c 57) (xa-air-pool-digits-p s (fx+ i 1) n)))))
+
+;; True when `nm` ends with `<pfx><digits>` for an immutable backend FP/SIMD pool label.
+(def- xa-air-pool-fp-pfx-p (nm pfx)
+  (let* ((p (string-find nm pfx 0)) (st (fx+ p (len pfx))) (n (len nm)))
+    (and (fx>= p 0) (fx< st n) (xa-air-pool-digits-p nm st n))))
+
+;; Pool immutable backend-generated numeric constants (large `xb*_dr_` tables and 1..2-qword FP/SIMD pool slots),
+;; leaving addresses, strings, boxed data and mutable globals alone.
 (def xa-air-pool-raw-data-loop (xs table aliases acc)
   (if (null xs)
     (cons aliases acc)
-    (let* ((f (car xs))
-           (lab (cadr xs))
-           (nm (if (eq (car lab) 0) (cadr lab) nil))
-           (body (cddr xs)))
-      (if (and (eq (car f) 50) (stringp nm)
-               (or (string-eq-at nm 0 "xbx_dr_") (string-eq-at nm 0 "xba_dr_"))
-               (eq (caar body) 46))
-        (let* ((run (xa-air-pool-qwords body nil))
-               (words (car run))
-               (rest (cdr run))
-               (acc1 (cons lab (cons f acc))))
-          (if (and (fx>= (xa-list-len words) 16)
+    (let* ((f (car xs)) (lab (cadr xs)) (nm (if (and (pairp lab) (eq (car lab) 0)) (cadr lab) nil)) (body (cddr xs))
+           (fp-p (and (eq (car f) 50) (stringp nm)
+                      (or (xa-air-pool-fp-pfx-p nm "xbx_dfk_") (xa-air-pool-fp-pfx-p nm "xba_dfk_")
+                          (xa-air-pool-fp-pfx-p nm "xbx_vb16_"))))
+           (dr-p (and (eq (car f) 50) (stringp nm) (not fp-p)
+                      (or (string-eq-at nm 0 "xbx_dr_") (string-eq-at nm 0 "xba_dr_")))))
+      (if (and (or fp-p dr-p) (pairp body) (eq (caar body) 46))
+        (let* ((run (xa-air-pool-qwords body nil)) (words (car run)) (nw (xa-list-len words))
+               (rest (cdr run)) (acc1 (cons lab (cons f acc))))
+          (if (and (if fp-p (and (fx>= nw 1) (fx<= nw 2)) (fx>= nw 16))
                    (or (null rest) (eq (caar rest) 50) (eq (caar rest) 0)))
-            (let* ((key (cadr (car body)))
-                   (bucket (get table key))
-                   (canon (xa-air-pool-qwords-find words bucket)))
+            (let* ((ro-p (and fp-p (or (string-eq-at nm 0 "xbx_dfk_") (string-eq-at nm 0 "xba_dfk_") (string-eq-at nm 0 "xbx_vb16_"))))
+                   (wkey (if fp-p (cons (if ro-p 1 2) words) words))
+                   (key (cadr (car body))) (bucket (get table key)) (canon (xa-air-pool-qwords-find wkey bucket)))
               (if (null canon)
-                (xa-air-pool-raw-data-loop rest (put table key (cons (cons words nm) bucket)) aliases
+                (xa-air-pool-raw-data-loop rest (put table key (cons (cons wkey nm) bucket)) aliases
                   (xa-x64-compact-tc-prefix body rest acc1))
                 (xa-air-pool-raw-data-loop rest table (put aliases canon (cons lab (get aliases canon))) (cons f acc))))
             (xa-air-pool-raw-data-loop rest table aliases (xa-x64-compact-tc-prefix body rest acc1))))
@@ -462923,6 +462988,15 @@ gI U2 ^ !gI0 xA8w
              (fvr (xa-air-h2l-fresh-val st5))
              (st6 (xa-air-h2l-open-blk jblk (list (list (car fvr) "f64" nil)) nil (cdr fvr))))
         (cdr (xa-air-h2l-box-f64-to (car fvr) dst facts attrs st6))))))
+
+;; Exact signed 64-bit pattern `(t . i64)` for a constant canonical `[0, 2^64 - 1]` operand of `bits->f64`, else nil.
+(def xa-word-b2f-const-bits (x-op orig-x valtbl blocks dkmap)
+  (cond
+    ((xa-word-u64-const-canon x-op valtbl blocks dkmap)
+     (xa-word-u64-const-i64 x-op valtbl blocks dkmap))
+    ((and (not (eq orig-x x-op)) (xa-word-u64-const-canon orig-x valtbl blocks dkmap))
+     (xa-word-u64-const-i64 orig-x valtbl blocks dkmap))
+    (t nil)))
 
 ;; Selects the `rt_b_i64_{popcnt,ctz,clz}` sites lowered inline (one tagged argument and a destination).
 (def xa-air-h2l-word-bitop-p (cname args valtbl dst)

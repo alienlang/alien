@@ -647,6 +647,34 @@ template <typename C> inline auto al_reverse(const C& xs) {
           int64_t{0},
           int64_t{0}
         )
+      ),
+      sexp(
+        al_sym("if"),
+        sexp(
+          al_sym("!="),
+          sexp(al_sym("@l"), sexp(al_sym("+"), al_sym("tc"), int64_t{73816}), int64_t{0}),
+          int64_t{0}
+        ),
+        sexp(
+          al_sym("@s"),
+          sexp(al_sym("+"), al_sym("tc"), int64_t{73816}),
+          int64_t{0},
+          int64_t{0}
+        )
+      ),
+      sexp(
+        al_sym("if"),
+        sexp(
+          al_sym("!="),
+          sexp(al_sym("@l"), sexp(al_sym("+"), al_sym("tc"), int64_t{73824}), int64_t{0}),
+          int64_t{0}
+        ),
+        sexp(
+          al_sym("@s"),
+          sexp(al_sym("+"), al_sym("tc"), int64_t{73824}),
+          int64_t{0},
+          int64_t{0}
+        )
       )
     )
   );
@@ -2701,6 +2729,34 @@ template <typename C> inline auto al_reverse(const C& xs) {
           sexp(al_sym("+"), al_sym("tc"), int64_t{123000}),
           int64_t{0},
           int64_t{0}
+        ),
+        sexp(
+          al_sym("if"),
+          sexp(
+            al_sym("!="),
+            sexp(al_sym("@l"), sexp(al_sym("+"), al_sym("tc"), int64_t{73816}), int64_t{0}),
+            int64_t{0}
+          ),
+          sexp(
+            al_sym("@s"),
+            sexp(al_sym("+"), al_sym("tc"), int64_t{73816}),
+            int64_t{0},
+            int64_t{0}
+          )
+        ),
+        sexp(
+          al_sym("if"),
+          sexp(
+            al_sym("!="),
+            sexp(al_sym("@l"), sexp(al_sym("+"), al_sym("tc"), int64_t{73824}), int64_t{0}),
+            int64_t{0}
+          ),
+          sexp(
+            al_sym("@s"),
+            sexp(al_sym("+"), al_sym("tc"), int64_t{73824}),
+            int64_t{0},
+            int64_t{0}
+          )
         ),
         sexp(
           al_sym("if"),

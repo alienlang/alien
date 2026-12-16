@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 141 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 142 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1094,6 +1094,8 @@ def xa_air_opt_l_sr_insts(insts: list[Any], i: int, n: int, valtbl, blocks, tag0
                 return xa_air_opt_l_sr_val_bits(insts, i, n, valtbl, blocks, tag0_m, ci64_m, cb1_m, not_b1_m, def_m, subst, ext1, tmp_id, acc, chg, acc_keep, nchg_keep, d0, dsts, args, facts, isrc, attrs, ins_2, fit61_m, alloc_m, fstore1)
             elif (al_num_eq(c2, 102) and al_equal(opstr, "l.fix.word") and pairp(args)):
                 return xa_air_opt_l_sr_fix_word(insts, i, n, valtbl, blocks, tag0_m, ci64_m, cb1_m, not_b1_m, def_m, subst, ext1, tmp_id, acc, chg, acc_keep, nchg_keep, d0, dsts, op, args, facts, isrc, attrs, ins_2, sub_chg_2, fit61_m)
+            elif (al_num_eq(c2, 98) and al_equal(opstr, "l.bitcast") and pairp(args) and pairp(tail(args))):
+                return xa_air_opt_l_sr_bitcast(insts, i, n, valtbl, blocks, tag0_m, ci64_m, cb1_m, not_b1_m, def_m, subst, ext1, tmp_id, acc, chg, acc_keep, nchg_keep, d0, dsts, dty, args, facts, isrc, attrs, ins_2, fit61_m, alloc_m, fstore1)
             elif (al_num_eq(c2, 97) and al_equal(opstr, "l.alloc")):
                 return xa_air_opt_l_sr_insts(insts, al_wrap((i + 1)), n, valtbl, blocks, tag0_m, ci64_m, cb1_m, not_b1_m, def_m, subst, [fit61_m, map_put(({} if (alloc_m is None) else alloc_m), d0, True), fstore1], tmp_id, acc_keep, nchg_keep)
             elif (al_num_eq(c2, 116) and
@@ -1366,6 +1368,62 @@ def xa_air_opt_l_sr_f64_load(insts: list[Any], i: int, n: int, valtbl, blocks, t
     else:
         cr = xa_air_opt_l_copy_to_op(d0, fwd, "f64", valtbl, tag0_m, ci64_m, def_m, fit61_m, subst)
         return xa_air_opt_l_sr_insts(insts, al_wrap((i + 1)), n, valtbl, blocks, nth(1, cr), nth(2, cr), cb1_m, not_b1_m, nth(3, cr), nth(0, cr), ext1, tmp_id, xa_air_opt_l_sr_acc(insts, i, ins, acc, chg, True), True)
+
+# Constant-folds `l.bitcast` across `f64 <-> i64` constants and cancels bit-exact `f64 <-> i64` / same-type `f64` copies.
+# local
+def xa_air_opt_l_sr_bitcast(insts: list[Any], i: int, n: int, valtbl, blocks, tag0_m, ci64_m, cb1_m, not_b1_m, def_m, subst, ext1, tmp_id, acc, chg, acc_keep, nchg_keep, d0, dsts, dty, args, facts, isrc, attrs, ins, fit61_m, alloc_m, fstore1):
+    ok2 = (
+        pairp(args) and
+        (
+            pairp(tail(args)) and
+            (al_bool((tail(tail(args)) is None)) and al_eq(xa_air_v_op_tag(head(args)), sym("imm-type")))
+        )
+    )
+    src_op = (nth(1, args) if al_truthy(ok2) else None)
+    s_var = (
+        xa_air_v_op_arg1(src_op)
+        if (al_truthy(ok2) and al_eq(xa_air_v_op_tag(src_op), sym("var")))
+        else None
+    )
+    s_ty = ("" if (s_var is None) else str(xa_air_v_op_type(src_op, valtbl)))
+    sd = (None if (s_var is None) else def_m.get(s_var))
+    ci = (
+        xa_air_opt_l_op_const_i64(src_op, ci64_m)
+        if (al_truthy(ok2) and al_equal(dty, "f64"))
+        else None
+    )
+    if ((not (ci is None)) and
+        numberp(tail(ci)) and
+        (not f64p(tail(ci))) and
+        al_truthy(xa_air_opt_kb_word_p(tail(ci)))):
+        ndef = map_put(def_m, d0, [sym("f64-bits"), tail(ci)])
+        if al_eq(xa_air_v_op_tag(src_op), sym("imm-i")):
+            return xa_air_opt_l_sr_insts(insts, al_wrap((i + 1)), n, valtbl, blocks, tag0_m, ci64_m, cb1_m, not_b1_m, ndef, subst, ext1, tmp_id, acc_keep, nchg_keep)
+        else:
+            nins = xa_air_mk_inst(dsts, "l.bitcast", [head(args), [sym("imm-i"), tail(ci)]], facts, isrc, attrs)
+            return xa_air_opt_l_sr_insts(insts, al_wrap((i + 1)), n, valtbl, blocks, tag0_m, ci64_m, cb1_m, not_b1_m, ndef, subst, ext1, tmp_id, xa_air_opt_l_sr_acc(insts, i, nins, acc, chg, True), True)
+    elif (al_truthy(ok2) and
+        al_equal(dty, "i64") and
+        (not (sd is None)) and
+        al_eq(head(sd), sym("f64-bits"))):
+        rv = nth(1, sd)
+        nins = xa_air_mk_inst(dsts, "l.add", [[sym("imm-i"), rv], [sym("imm-i"), 0]], facts, isrc, attrs)
+        ntag0 = (map_put(tag0_m, d0, True) if al_num_eq((rv % 8), 0) else tag0_m)
+        nfit = (map_put(fit61_m, d0, True) if al_truthy(xa_air_l_fixnum_fits(rv)) else fit61_m)
+        return xa_air_opt_l_sr_insts(insts, al_wrap((i + 1)), n, valtbl, blocks, ntag0, map_put(ci64_m, d0, rv), cb1_m, not_b1_m, def_m, map_put(subst, d0, [sym("imm-i"), rv]), [nfit, alloc_m, fstore1], tmp_id, xa_air_opt_l_sr_acc(insts, i, nins, acc, chg, True), True)
+    elif (al_truthy(ok2) and
+        (not (s_var is None)) and
+        ((al_equal(dty, "f64") and al_equal(s_ty, "f64")) or
+            ((not (sd is None)) and
+                ((al_equal(dty, "f64") and al_eq(head(sd), sym("i64-from-f64"))) or
+                    (al_equal(dty, "i64") and al_eq(head(sd), sym("f64-from-i64")))) and
+                al_eq(xa_air_v_op_tag(nth(1, sd)), sym("var")) and
+                al_equal(str(xa_air_v_op_type(nth(1, sd), valtbl)), dty)))):
+        cr = xa_air_opt_l_copy_to_op(d0, (src_op if al_equal(s_ty, dty) else nth(1, sd)), dty, valtbl, tag0_m, ci64_m, def_m, fit61_m, subst)
+        return xa_air_opt_l_sr_insts(insts, al_wrap((i + 1)), n, valtbl, blocks, nth(1, cr), nth(2, cr), cb1_m, not_b1_m, nth(3, cr), nth(0, cr), [nth(4, cr), alloc_m, fstore1], tmp_id, xa_air_opt_l_sr_acc(insts, i, ins, acc, chg, True), True)
+    else:
+        ndef = (map_put(def_m, d0, [sym("f64-from-i64"), src_op]) if (al_truthy(ok2) and al_equal(dty, "f64") and al_equal(s_ty, "i64")) else (map_put(def_m, d0, [sym("i64-from-f64"), src_op]) if (al_truthy(ok2) and al_equal(dty, "i64") and al_equal(s_ty, "f64")) else def_m))
+        return xa_air_opt_l_sr_insts(insts, al_wrap((i + 1)), n, valtbl, blocks, tag0_m, ci64_m, cb1_m, not_b1_m, ndef, subst, ext1, tmp_id, acc_keep, nchg_keep)
 
 # Folds or lowers unsigned division and remainder by supported positive constants.
 # local
@@ -1901,8 +1959,11 @@ def xa_air_opt_l_sr_compare(insts: list[Any], i: int, n: int, valtbl, blocks, ta
         al_eq(xa_air_v_op_tag(a1), sym("var")) and
         al_equal(xa_air_v_op_arg1(a0), xa_air_v_op_arg1(a1))) else (xa_air_opt_l_eval_cmp(opstr, tail(ca), tail(cb)) if ((not (ca is None)) and
         (not (cb is None)) and
-        al_truthy(xa_air_l_fixnum_fits(tail(ca))) and
-        al_truthy(xa_air_l_fixnum_fits(tail(cb)))) else None))
+        ((al_truthy(xa_air_l_fixnum_fits(tail(ca))) and al_truthy(xa_air_l_fixnum_fits(tail(cb)))) or
+            (al_truthy(xa_air_opt_kb_word_p(tail(ca))) and
+                al_truthy(xa_air_opt_kb_word_p(tail(cb))) and
+                al_truthy(xa_air_v_type_is_p(xa_air_v_op_type(a0, valtbl), "i64")) and
+                al_truthy(xa_air_v_type_is_p(xa_air_v_op_type(a1, valtbl), "i64"))))) else None))
     if (not (res is None)):
         truth = tail(res)
         nins = xa_air_opt_l_b1_fold_inst(dsts, isrc, attrs, truth)

@@ -244,6 +244,16 @@ fn xa_acr_rt_core_env_and_tc_cleanup() -> Val {
                 sym("if"),
                 vec![sym("!="), vec![sym("@l"), vec![sym("+"), sym("tc"), 70080], 0], 0],
                 vec![sym("@s"), vec![sym("+"), sym("tc"), 70080], 0, 0]
+            ],
+            vec![
+                sym("if"),
+                vec![sym("!="), vec![sym("@l"), vec![sym("+"), sym("tc"), 73816], 0], 0],
+                vec![sym("@s"), vec![sym("+"), sym("tc"), 73816], 0, 0]
+            ],
+            vec![
+                sym("if"),
+                vec![sym("!="), vec![sym("@l"), vec![sym("+"), sym("tc"), 73824], 0], 0],
+                vec![sym("@s"), vec![sym("+"), sym("tc"), 73824], 0, 0]
             ]
         ]
     ]
@@ -1396,6 +1406,16 @@ fn xa_acr_rt_core_tc_pool_state() -> Val {
                 ],
                 vec![sym("@s"), vec![sym("+"), sym("tc"), 122992], 0, 0],
                 vec![sym("@s"), vec![sym("+"), sym("tc"), 123000], 0, 0],
+                vec![
+                    sym("if"),
+                    vec![sym("!="), vec![sym("@l"), vec![sym("+"), sym("tc"), 73816], 0], 0],
+                    vec![sym("@s"), vec![sym("+"), sym("tc"), 73816], 0, 0]
+                ],
+                vec![
+                    sym("if"),
+                    vec![sym("!="), vec![sym("@l"), vec![sym("+"), sym("tc"), 73824], 0], 0],
+                    vec![sym("@s"), vec![sym("+"), sym("tc"), 73824], 0, 0]
+                ],
                 vec![
                     sym("if"),
                     vec![sym("<="), vec![sym("@gla"), "acr_pool_cap"], 16],

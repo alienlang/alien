@@ -2940,6 +2940,14 @@ func xrtMtMlJobs(_ cfg: Any?) -> Any? {
             env,
             wd,
             180
+        ),
+        xrtCmdJob(
+            "arena-streaming-rss",
+            "",
+            xrtAlnScript(repo, "tests/multi_target/arena_streaming_rss_test.aln", nil),
+            env,
+            wd,
+            300
         )
     ]
 }

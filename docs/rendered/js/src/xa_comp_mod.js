@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 164 fns, 0 structs | 5 effectful]
+// [Alien pure view (js) | 166 fns, 0 structs | 5 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1825,9 +1825,29 @@ function xaAirPoolQwordsFind(words, bucket) {
   }
 }
 
+/** True when `s` consists solely of ASCII digits from index `i` through `n - 1`. */
+// local
+function xaAirPoolDigitsP(s, i, n) {
+  if ((i >= n)) {
+    return true;
+  } else {
+    const c = al_at(s, i);
+    return ((c >= 48n) ? ((c <= 57n) ? xaAirPoolDigitsP(s, al_wrap((i + 1n)), n) : null) : null);
+  }
+}
+
+/** True when `nm` ends with `<pfx><digits>` for an immutable backend FP/SIMD pool label. */
+// local
+function xaAirPoolFpPfxP(nm, pfx) {
+  const p = stringFind(nm, pfx, 0n);
+  const st = al_wrap((p + al_len(pfx)));
+  const n = al_len(nm);
+  return ((p >= 0n) ? ((st < n) ? xaAirPoolDigitsP(nm, st, n) : null) : null);
+}
+
 /**
- * Pool large backend-generated numeric constants, leaving addresses, strings, boxed data and mutable globals alone.
- * Both native backends emit an align8/xb*_dr_ label/qword run for an address of an immutable raw data literal.
+ * Pool immutable backend-generated numeric constants (large `xb*_dr_` tables and 1..2-qword FP/SIMD pool slots),
+ * leaving addresses, strings, boxed data and mutable globals alone.
  */
 function xaAirPoolRawDataLoop(xs, table, aliases, acc) {
   if ((xs === null)) {
@@ -1835,23 +1855,55 @@ function xaAirPoolRawDataLoop(xs, table, aliases, acc) {
   } else {
     const f = head(xs);
     const lab = head(tail(xs));
-    const nm = (al_eq(head(lab), 0n) ? head(tail(lab)) : null);
+    const nm = ((pairp(lab) && al_eq(head(lab), 0n)) ? head(tail(lab)) : null);
     const body = tail(tail(xs));
-    if ((al_eq(head(f), 50n) &&
-      stringp(nm) &&
-      (al_truthy(stringEqAt(nm, 0n, "xbx_dr_")) || al_truthy(stringEqAt(nm, 0n, "xba_dr_"))) &&
-      al_eq(caar(body), 46n))) {
+    const fpP = (
+      al_eq(head(f), 50n)
+        ? (
+          stringp(nm)
+            ? al_or(
+              xaAirPoolFpPfxP(nm, "xbx_dfk_"),
+              () => al_or(xaAirPoolFpPfxP(nm, "xba_dfk_"), () => xaAirPoolFpPfxP(nm, "xbx_vb16_"))
+            )
+            : null
+        )
+        : null
+    );
+    const drP = (
+      al_eq(head(f), 50n)
+        ? (
+          stringp(nm)
+            ? (
+              (!al_truthy(fpP))
+                ? al_or(stringEqAt(nm, 0n, "xbx_dr_"), () => stringEqAt(nm, 0n, "xba_dr_"))
+                : null
+            )
+            : null
+        )
+        : null
+    );
+    if (((al_truthy(fpP) || al_truthy(drP)) && pairp(body) && al_eq(caar(body), 46n))) {
       const run = xaAirPoolQwords(body, null);
       const words = head(run);
+      const nw = xaListLen(words);
       const rest = tail(run);
       const acc1 = cons(lab, cons(f, acc));
-      if (((xaListLen(words) >= 16n) &&
+      if ((al_truthy((al_truthy(fpP) ? (al_bool((nw >= 1n)) && al_bool((nw <= 2n))) : al_bool((nw >= 16n)))) &&
         ((rest === null) || al_eq(caar(rest), 50n) || al_eq(caar(rest), 0n)))) {
+        const roP = (
+          al_truthy(fpP)
+            ? al_or(
+              stringEqAt(nm, 0n, "xbx_dfk_"),
+              () => al_or(stringEqAt(nm, 0n, "xba_dfk_"), () => stringEqAt(nm, 0n, "xbx_vb16_"))
+            )
+            : null
+        );
+        const wkey = (al_truthy(fpP) ? cons((al_truthy(roP) ? 1n : 2n), words) : words);
         const key = head(tail(head(body)));
         const bucket = (table.get(key) ?? null);
-        const canon = xaAirPoolQwordsFind(words, bucket);
+        const canon = xaAirPoolQwordsFind(wkey, bucket);
         if ((canon === null)) {
-          return xaAirPoolRawDataLoop(rest, mapPut(table, key, cons(cons(words, nm), bucket)), aliases, xaX64CompactTcPrefix(body, rest, acc1));
+          return xaAirPoolRawDataLoop(rest, mapPut(table, key, cons(cons(wkey, nm), bucket)), aliases, xaX64CompactTcPrefix(body, rest, acc1));
         } else {
           return xaAirPoolRawDataLoop(rest, table, mapPut(aliases, canon, cons(lab, (aliases.get(canon) ?? null))), cons(f, acc));
         }

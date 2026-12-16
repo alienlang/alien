@@ -960,31 +960,12 @@ func xaBeA64CcswPartition(_ xs: Any?, _ prevTerm: Any?, _ nCold: Any?, _ anyFp: 
 
 /// Return the exact argument GPR bitmask for known cold slow-path runtime helpers, defaulting conservatively to 255 (`x0..x7`).
 func xaBeA64CcswRtArgMask(_ lbl: Any?) -> Any? {
-    if lbl == "rt_neg" {
-        return 1
-    } else if (lbl == "rt_b_char_code_at" ||
-        lbl == "rt_b_vec_ref" ||
-        lbl == "rt_b_string_ref" ||
-        lbl == "rt_add2" ||
-        lbl == "rt_sub2" ||
-        lbl == "rt_mul2" ||
-        lbl == "rt_div2" ||
-        lbl == "rt_mod2" ||
-        lbl == "rt_add2_fold" ||
-        lbl == "rt_sub2_fold" ||
-        lbl == "rt_mul2_fold" ||
-        lbl == "rt_cmp" ||
-        lbl == "rt_b_lt" ||
-        lbl == "rt_b_gt" ||
-        lbl == "rt_b_le" ||
-        lbl == "rt_b_ge" ||
-        lbl == "rt_b_num_eq" ||
-        lbl == "rt_b_at") {
-        return 3
-    } else if (lbl == "rt_b_bytes_skip_ws" || lbl == "rt_b_bytes_scan_atom") {
-        return 7
-    } else if lbl == "rt_b_bytes_find_byte" {
-        return 15
+    let v = xaKvUint(
+        lbl,
+        " rt_neg:1 rt_b_char_code_at:3 rt_b_vec_ref:3 rt_b_string_ref:3 rt_add2:3 rt_sub2:3 rt_mul2:3 rt_div2:3 rt_mod2:3 rt_add2_fold:3 rt_sub2_fold:3 rt_mul2_fold:3 rt_cmp:3 rt_b_lt:3 rt_b_gt:3 rt_b_le:3 rt_b_ge:3 rt_b_num_eq:3 rt_b_at:3 rt_b_bytes_skip_ws:7 rt_b_bytes_scan_atom:7 rt_b_bytes_find_byte:15 "
+    )
+    if v >= 0 {
+        return v
     } else {
         return 255
     }

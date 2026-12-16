@@ -5002,70 +5002,12 @@ function xaFsBuildOutputs(cfg, structs, leaves, lfuncs, prepped, hasOob, lay, en
 /** Return `t` when AIR-L op `op` accepts a non-imm32 `i64` immediate suitable for freestanding loop hoisting on `is-x64`. */
 // local
 function xaFsHlOpP(op, isX64) {
-  return (
-    al_equal(op, "l.mul")
-      ? true
-      : (
-        al_equal(op, "l.mulh")
-          ? true
-          : (
-            al_equal(op, "l.umulh")
-              ? true
-              : (
-                al_equal(op, "l.add")
-                  ? true
-                  : (
-                    al_equal(op, "l.sub")
-                      ? true
-                      : (
-                        al_equal(op, "l.eq")
-                          ? true
-                          : (
-                            al_equal(op, "l.ne")
-                              ? true
-                              : (
-                                al_equal(op, "l.lt")
-                                  ? true
-                                  : (
-                                    al_equal(op, "l.le")
-                                      ? true
-                                      : (
-                                        al_equal(op, "l.gt")
-                                          ? true
-                                          : (
-                                            al_equal(op, "l.ge")
-                                              ? true
-                                              : (
-                                                al_equal(op, "l.ult")
-                                                  ? true
-                                                  : (
-                                                    al_equal(op, "l.ule")
-                                                      ? true
-                                                      : (
-                                                        al_equal(op, "l.ugt")
-                                                          ? true
-                                                          : (
-                                                            al_equal(op, "l.uge")
-                                                              ? true
-                                                              : (
-                                                                al_truthy(isX64)
-                                                                  ? (al_equal(op, "l.and") || (al_equal(op, "l.or") || al_equal(op, "l.xor")))
-                                                                  : null
-                                                              )
-                                                          )
-                                                      )
-                                                  )
-                                              )
-                                          )
-                                      )
-                                  )
-                              )
-                          )
-                      )
-                  )
-              )
-          )
-      )
+  return al_or(
+    xaSetHas(
+      op,
+      " l.mul l.mulh l.umulh l.add l.sub l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge "
+    ),
+    () => (al_truthy(isX64) ? xaSetHas(op, " l.and l.or l.xor ") : null)
   );
 }
 

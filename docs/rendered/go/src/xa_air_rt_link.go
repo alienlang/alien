@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 117 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 118 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1879,17 +1879,20 @@ func xaAirRtNoFutElfAlts() any {
 	}
 }
 
-// Closed-world static-ELF aliases for minimal programs with no arenas, vectors, or file writes.
-// local
-func xaAirRtCliMinElfAlts() any {
+// Closed-world static-ELF aliases for programs with no reachable with-arena entry or parallel tasks.
+func xaAirRtNoArenaElfAlts() any {
 	return []any{
 		alCons("rt_arena_unwind_to", "rt_pal_futex_table_destroy"),
 		alCons("rt_arena_unwind_to_depth", "rt_pal_futex_table_destroy"),
 		alCons("rt_w1s_sync_arenas", "rt_pal_futex_table_destroy"),
 		alCons("rt_w1s_arena_grow", "rt_pal_futex_table_init"),
-		alCons("rt_b_vec", "rt_pal_futex_table_init"),
-		alCons("rt_w1s_file_str_storage", "rt_pal_futex_table_init"),
 	}
+}
+
+// Closed-world static-ELF aliases for minimal programs with no arenas, vectors, or file writes.
+// local
+func xaAirRtCliMinElfAlts() any {
+	return alCons(alCons("rt_b_vec", "rt_pal_futex_table_init"), alCons(alCons("rt_w1s_file_str_storage", "rt_pal_futex_table_init"), xaAirRtNoArenaElfAlts()))
 }
 
 // Closed-world static-ELF subtype and pool-kind aliases, each family bound to its own exclusive 3-6 B target.
