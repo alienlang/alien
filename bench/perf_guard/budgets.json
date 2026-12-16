@@ -266,7 +266,7 @@
     "size.app_crypto_x64.rodata": 0,
     "size.app_crypto_x64.text": 131098,
     "size.app_db_offline_wasm32.bytes": 200574,
-    "size.app_db_offline_wasm32.code": 179178,
+    "size.app_db_offline_wasm32.code": 179089,
     "size.app_db_offline_wasm32.custom": 0,
     "size.app_db_offline_wasm32.data": 19982,
     "size.app_dbm_native_a64.bss": 800,
