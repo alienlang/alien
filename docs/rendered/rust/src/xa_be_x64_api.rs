@@ -2446,12 +2446,23 @@ pub fn xa_be_x64_emit_fn_body_sv_td(air_l_fn: Val, ra_res: Val, loc_map: Val, vm
             } else {
                 sr0
             };
-            xa_be_x64_pp_r2_pass_ex4(
+            let ir_pp = xa_be_x64_pp_r2_pass_ex5(
                 ir_clean0,
                 sr,
                 (if (!al_truthy(&(has_sw))) { no_eh } else { None }),
-                o2_reloc
-            )
+                o2_reloc,
+                if al_truthy(&(noguard_p)) {
+                    xa_be_x64_fn_has_vol_p(blks, 0, xa_air_v_nblks(blks))
+                } else {
+                    None
+                }
+            );
+            if (al_truthy(&(noguard_p)) &&
+                (!(al_truthy(&(xa_air_v_has_attr_p(xa_air_fn_attrs(air_l_fn), "opt-size")))))) {
+                xa_be_x64_align_backedge_loops(xa_be_x64_tail_merge_mov_tramp(xa_be_x64_strip_dead_push_pop(ir_pp)))
+            } else {
+                ir_pp
+            }
         }
     };
     xa_dws_x64_finish_fn(

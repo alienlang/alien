@@ -515,6 +515,10 @@ template <typename C> inline auto al_reverse(const C& xs) {
   if constexpr (requires { xs.rbegin(); xs.rend(); } && !std::is_same_v<D, std::string>) return D(xs.rbegin(), xs.rend());
   else return AlVal(xs);
 }
+inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string& pat) {
+  if (pos < 0 || static_cast<std::size_t>(pos) + pat.size() > s.size()) return false;
+  return s.compare(static_cast<std::size_t>(pos), pat.size(), pat) == 0;
+}
 template <typename C> inline std::string al_bytes_concat(const C& xs) {
   if constexpr (requires { xs.begin(); xs.end(); } && !std::is_same_v<std::decay_t<C>, std::string>) {
     std::string out; for (const auto& s : xs) out += al_str(s); return out;
@@ -721,10 +725,14 @@ template <typename Tk = AlVal, typename Tv = AlVal>
 /// Resolve an AIR function name to its AArch64 code label, defaulting to "xfn_<name>".
 [[nodiscard]] AlVal xa_be_a64_fn_lbl(auto fname, auto fn_lbl_map) {
   const auto h = al_if(al_is_null(fn_lbl_map), [&]() { return nullptr; }, [&]() { return al_get(fn_lbl_map, fname); });
-  if (al_is_null(h)) {
-    return al_cat("xfn_", fname);
-  } else {
+  if (!al_is_null(h)) {
     return al_nth(int64_t{0}, h);
+  } else if (al_is_str(fname) &&
+    (al_len(fname) >= int64_t{4}) &&
+    al_string_eq_at(fname, int64_t{0}, "xfn_")) {
+    return fname;
+  } else {
+    return al_cat("xfn_", fname);
   }
 }
 

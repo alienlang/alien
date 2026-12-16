@@ -2305,7 +2305,18 @@ func xaBeX64EmitFnBodySvTd(_ airLFn: Any?, _ raRes: Any?, _ locMap: Any?, _ vmap
                 xaListLen(rets) <= 1 &&
                 (xaAirVHasAttrP(xaAirFnAttrs(airLFn), "sv-nomv")) != nil)
             let sr = ((sr0 != nil && (rets == nil || (!(String(rets.0) == "i128") && !(String(rets.0) == "u128")))) ? "sr1" : sr0)
-            return xaBeX64PpR2PassEx4(irClean0, sr, (!(hasSw != nil) && noEh != nil), o2Reloc)
+            let irPp = xaBeX64PpR2PassEx5(
+                irClean0,
+                sr,
+                (!(hasSw != nil) && noEh != nil),
+                o2Reloc,
+                (noguardP != nil && (xaBeX64FnHasVolP(blks, 0, xaAirVNblks(blks))) != nil)
+            )
+            if (noguardP != nil && !((xaAirVHasAttrP(xaAirFnAttrs(airLFn), "opt-size")) != nil)) {
+                return xaBeX64AlignBackedgeLoops(xaBeX64TailMergeMovTramp(xaBeX64StripDeadPushPop(irPp)))
+            } else {
+                return irPp
+            }
         }
     }())
     return xaDwsX64FinishFn(

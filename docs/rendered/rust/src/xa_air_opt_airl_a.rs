@@ -360,14 +360,14 @@ pub fn xa_air_opt_l_cmp_result_p(op: Val, valtbl: Val) -> Val {
 
 /// Bypass an SSA count mask at the shift use. AIR reduces every shift count modulo 64,
 /// including shifts of narrow integers. Normal DCE handles an otherwise unused mask.
+/// Also strips `(l.add/l.sub y (i K))` when `(K mod 64) == 0`, since shift counts wrap modulo 64.
 pub fn xa_air_opt_l_unmask_shift_count(op: Val, valtbl: Val, blocks: Val) -> Val {
     if (!(al_eq(xa_air_v_op_tag(op), sym("var")))) {
         op
     } else {
         let ent = xa_air_v_val_entry(xa_air_v_op_arg1(op), valtbl);
-        if (!((nth(5, ent)).to_string() == "l.and")) {
-            op
-        } else {
+        let dop = (nth(5, ent)).to_string();
+        if (dop == "l.and") {
             let blk = xa_air_v_blk_at(blocks, nth(3, ent));
             let ins = xa_air_v_inst_at(xa_air_blk_insts(blk), nth(4, ent));
             let args = xa_air_inst_args(ins);
@@ -380,6 +380,28 @@ pub fn xa_air_opt_l_unmask_shift_count(op: Val, valtbl: Val, blocks: Val) -> Val
             } else {
                 op
             }
+        } else if ((dop == "l.add") || (dop == "l.sub")) {
+            let blk = xa_air_v_blk_at(blocks, nth(3, ent));
+            let ins = xa_air_v_inst_at(xa_air_blk_insts(blk), nth(4, ent));
+            let args = xa_air_inst_args(ins);
+            let a = nth(0, args);
+            let b = nth(1, args);
+            if (al_eq(xa_air_v_op_tag(b), sym("imm-i")) &&
+                numberp(xa_air_v_op_arg1(b)) &&
+                (!f64p(xa_air_v_op_arg1(b))) &&
+                (al_mod(xa_air_v_op_arg1(b), 64) == 0)) {
+                a
+            } else if ((dop == "l.add") &&
+                al_eq(xa_air_v_op_tag(a), sym("imm-i")) &&
+                numberp(xa_air_v_op_arg1(a)) &&
+                (!f64p(xa_air_v_op_arg1(a))) &&
+                (al_mod(xa_air_v_op_arg1(a), 64) == 0)) {
+                b
+            } else {
+                op
+            }
+        } else {
+            op
         }
     }
 }
@@ -1258,6 +1280,24 @@ pub fn xa_air_opt_l_sr_insts(insts: Vec<Val>, i: i64, n: i64, valtbl: Val, block
                 xa_air_opt_l_sr_zext(insts, i, n, valtbl, blocks, tag0_m, ci64_m, cb1_m, not_b1_m, def_m, subst, ext1, tmp_id, acc, chg, acc_keep, nchg_keep, d0, dsts, args, facts, isrc, attrs, fit61_m, alloc_m, fstore1)
             } else if ((c2 == 115) && al_truthy(&(is_i64)) && (opstr == "l.sext") && pairp(args)) {
                 xa_air_opt_l_sr_sext(insts, i, n, valtbl, blocks, tag0_m, ci64_m, cb1_m, not_b1_m, def_m, subst, ext1, tmp_id, acc_keep, nchg_keep, d0, args, fit61_m, alloc_m, fstore1)
+            } else if ((c2 == 116) &&
+                (opstr == "l.trunc") &&
+                pairp(args) &&
+                pairp(tail(args)) &&
+                al_eq(xa_air_v_op_tag(nth(1, args)), sym("var")) &&
+                def_m.contains_key(xa_air_v_op_arg1(nth(1, args))) &&
+                al_truthy(&({
+                    let zd = def_m.get(xa_air_v_op_arg1(nth(1, args)));
+                    (
+                        pairp(zd) &&
+                        (
+                            al_eq(head(zd), sym("zext-narrow")) &&
+                            (nth(1, zd) == xa_air_v_param_type(head(dsts)).to_string())
+                        )
+                    )
+                }))) {
+                let orig_2 = nth(2, def_m.get(xa_air_v_op_arg1(nth(1, args))));
+                xa_air_opt_l_sr_insts(insts, al_wrap((i + 1)), n, valtbl, blocks, tag0_m, ci64_m, cb1_m, not_b1_m, def_m, map_put(subst, d0, orig_2), ext1, tmp_id, (if al_truthy(&(chg)) { acc } else { xa_air_opt_gvn_prefix(insts, 0, i, None) }), true)
             } else if ((olen == 5) &&
                 al_truthy(&(is_i64)) &&
                 pairp(args) &&
@@ -2205,11 +2245,8 @@ fn xa_air_opt_l_sr_zext(insts: Vec<Val>, i: i64, n: i64, valtbl: Val, blocks: Va
         let sty = (if s_op.is_none() { None } else { (xa_air_v_op_type(s_op, valtbl)).to_string() });
         let is_small = ((sty == "b1") || ((sty == "i8") || ((sty == "i16") || (sty == "i32"))));
         let nfit = (if al_truthy(&(is_small)) { map_put(fit61_m, d0, true) } else { fit61_m });
-        let ndef = if ((sty == "b1") && al_eq(xa_air_v_op_tag(s_op), sym("var"))) {
-            map_put(def_m, d0, vec![sym("zext-b1"), s_op])
-        } else {
-            def_m
-        };
+        let ndef = (if ((sty == "b1") && al_eq(xa_air_v_op_tag(s_op), sym("var"))) { map_put(def_m, d0, vec![sym("zext-b1"), s_op]) } else { (if (((sty == "i8") || (sty == "i16") || (sty == "i32")) &&
+            al_eq(xa_air_v_op_tag(s_op), sym("var"))) { map_put(def_m, d0, vec![sym("zext-narrow"), sty, s_op]) } else { def_m }) });
         let next = (if al_eq(nfit, fit61_m) { ext1 } else { vec![nfit, alloc_m, fstore1] });
         xa_air_opt_l_sr_insts(insts, al_wrap((i + 1)), n, valtbl, blocks, tag0_m, ci64_m, cb1_m, not_b1_m, ndef, subst, next, tmp_id, acc_keep, nchg_keep)
     } else {

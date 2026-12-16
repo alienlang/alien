@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 247 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 246 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -529,9 +529,9 @@ func xaAirRtSElimMmioAlign(fs any, lenNm any) any {
 	return xaAirRtSElimOnes(fs, []any{alCat("xa-s-al4-", lenNm), alCat("xa-s-al8-", lenNm)})
 }
 
-// Forgets atom x (and any derived `xa-s-sar-*-<x>` and MMIO-alignment atoms when x is a slice length), keeping implied facts.
+// Forgets atom x (and any derived `xa-s-sum|*`, `xa-s-sar-*`, and MMIO-alignment atoms), keeping implied facts.
 func xaAirRtSElim(fs any, x any) any {
-	fs1 := xaAirRtSElimOne(fs, x)
+	fs1 := xaAirRtSElimOne(xaAirRtSElimSums(fs, x), x)
 	if ((alLen(x) >= 9) && alEqual(alSub(x, 0, 9), "xa-s-len-")) {
 		return xaAirRtSElimMmioAlign(
 			xaAirRtSElimOnes(fs1, xaAirRtSSarAtomsFor(xaAirRtSAtoms(fs1, nil), x, nil)),
@@ -1044,14 +1044,12 @@ func xaAirRtSRelP(a any, env any) any {
 				alEqual(a, xaAirRtSZero()),
 				func() any {
 					return alOr(
-						((alLen(a) >= 9) && alEqual(alSub(a, 0, 9), "xa-s-len-")),
+						((alLen(a) >= 9) &&
+							(alEqual(alSub(a, 0, 9), "xa-s-len-") ||
+								alEqual(alSub(a, 0, 9), "xa-s-sar-") ||
+								alEqual(alSub(a, 0, 9), "xa-s-sum|"))),
 						func() any {
-							return alOr(
-								((alLen(a) >= 9) && alEqual(alSub(a, 0, 9), "xa-s-sar-")),
-								func() any {
-									return xaSbHasP(a, rel)
-								},
-							)
+							return xaSbHasP(a, rel)
 						},
 					)
 				},
@@ -1153,7 +1151,7 @@ func xaAirRtSLinAtom(x any, env any) any {
 			return nil
 		}
 	} else {
-		return nil
+		return xaAirRtSLinSumAtom(x, env)
 	}
 }
 
@@ -1255,32 +1253,38 @@ func xaAirRtSCmpFactsLin(op any, a any, b any, pol any, env any, fs any) any {
 	la := xaAirRtSRelLin(a, env, fs_2)
 	lb := xaAirRtSRelLin(b, env, fs_2)
 	z := alCons(xaAirRtSZero(), 0)
-	if alEq(op, alSym("<")) {
-		if alTruthy(pol) {
-			return xaAirRtSFactLin(fs_2, la, lb, -1)
-		} else {
-			return xaAirRtSFactLin(fs_2, lb, la, 0)
-		}
-	} else if alEq(op, alSym("<=")) {
-		if alTruthy(pol) {
-			return xaAirRtSFactLin(fs_2, la, lb, 0)
-		} else {
-			return xaAirRtSFactLin(fs_2, lb, la, -1)
-		}
-	} else if ((alEq(op, alSym("=")) && alTruthy(pol)) || (alEq(op, alSym("!=")) && (!alTruthy(pol)))) {
-		return xaAirRtSFactLin(xaAirRtSFactLin(fs_2, la, lb, 0), lb, la, 0)
-	} else if (alEq(op, alSym("u<")) || alEq(op, alSym("u<="))) {
-		strict := func() any { if alEq(op, alSym("u<")) { return -1 }; return 0 }()
-		if (alTruthy(pol) && alTruthy(xaAirRtSNonnegP(fs_2, lb))) {
-			return xaAirRtSFactLin(xaAirRtSFactLin(fs_2, z, la, 0), la, lb, strict)
-		} else if ((!alTruthy(pol)) && alTruthy(xaAirRtSNonnegP(fs_2, la))) {
-			return xaAirRtSFactLin(xaAirRtSFactLin(fs_2, z, lb, 0), lb, la, (-1 - strict))
-		} else {
-			return fs_2
-		}
-	} else {
-		return fs_2
-	}
+	return xaAirRtSPostCmpSums(
+		la,
+		lb,
+		func() any {
+			if alEq(op, alSym("<")) {
+				if alTruthy(pol) {
+					return xaAirRtSFactLin(fs_2, la, lb, -1)
+				} else {
+					return xaAirRtSFactLin(fs_2, lb, la, 0)
+				}
+			} else if alEq(op, alSym("<=")) {
+				if alTruthy(pol) {
+					return xaAirRtSFactLin(fs_2, la, lb, 0)
+				} else {
+					return xaAirRtSFactLin(fs_2, lb, la, -1)
+				}
+			} else if ((alEq(op, alSym("=")) && alTruthy(pol)) || (alEq(op, alSym("!=")) && (!alTruthy(pol)))) {
+				return xaAirRtSFactLin(xaAirRtSFactLin(fs_2, la, lb, 0), lb, la, 0)
+			} else if (alEq(op, alSym("u<")) || alEq(op, alSym("u<="))) {
+				strict := func() any { if alEq(op, alSym("u<")) { return -1 }; return 0 }()
+				if (alTruthy(pol) && alTruthy(xaAirRtSNonnegP(fs_2, lb))) {
+					return xaAirRtSFactLin(xaAirRtSFactLin(fs_2, z, la, 0), la, lb, strict)
+				} else if ((!alTruthy(pol)) && alTruthy(xaAirRtSNonnegP(fs_2, la))) {
+					return xaAirRtSFactLin(xaAirRtSFactLin(fs_2, z, lb, 0), lb, la, (-1 - strict))
+				} else {
+					return fs_2
+				}
+			} else {
+				return fs_2
+			}
+		}(),
+	)
 }
 
 // Adds the facts implied by bool condition c evaluating to pol (and/or/not follow short-circuit order).
@@ -1644,7 +1648,7 @@ func xaAirRtSAssign(fs any, x any, e any, env any) any {
 		l := xaAirRtSRelLin(e, env, fs)
 		sbs := func() any { if (l == nil) { return xaAirRtSSarBounds(fs, e, env) }; return nil }()
 		next := xaAirRtSSarAddBounds(xaAirRtSAssignLin(fs, x, l), x, sbs)
-		hi := func() any { if (l == nil) { return xaAirRtSUnsignedUpper(e, env, fs) }; return nil }()
+		hi := func() any { if ((l == nil) || alTruthy(xaAirRtSSumAtomP(alHead(l)))) { return xaAirRtSUnsignedUpper(e, env, fs) }; return nil }()
 		if (hi == nil) {
 			return next
 		} else {
@@ -1655,10 +1659,10 @@ func xaAirRtSAssign(fs any, x any, e any, env any) any {
 
 // Facts after local x takes the value lin l = (atom . k) (or an unknown value when l is nil).
 func xaAirRtSAssignLin(fs any, x any, l any) any {
-	if (l == nil) {
+	if ((l == nil) || alTruthy(xaAirRtSSumHasP(alHead(l), x))) {
 		return xaAirRtSElim(fs, x)
 	} else if alEqual(alHead(l), x) {
-		return xaAirRtSShift(fs, x, alTail(l), nil)
+		return xaAirRtSShift(xaAirRtSElimSums(fs, x), x, alTail(l), nil)
 	} else {
 		fs1 := xaAirRtSElim(fs, x)
 		return xaAirRtSFactAdd(xaAirRtSFactAdd(fs1, x, alHead(l), alTail(l)), alHead(l), x, (0 - alTail(l)))
@@ -1676,7 +1680,9 @@ func xaAirRtSCheckMode(idx any, sl any, w any, env any, fs any) any {
 			return xaAirRtSProve(fs, alHead(l), n, (0 - (alTail(l) + w)))
 		},
 	)
-	if ((alTruthy(lo) && alTruthy(hi)) || alTruthy(xaAirRtSScaledInboundsP(idx, n, w, env, fs))) {
+	if ((alTruthy(lo) && alTruthy(hi)) ||
+		alTruthy(xaAirRtSScaledInboundsP(idx, n, w, env, fs)) ||
+		alTruthy(xaAirRtSSumInboundsP(idx, n, w, env, fs))) {
 		return alSym("none")
 	} else if alTruthy(hi) {
 		return alSym("neg")
@@ -1698,16 +1704,27 @@ func xaAirRtSSmallTopP(fs any, l any, w any) any {
 	return ((!(u == nil)) && ((u + (alTail(l) + w)) <= 4611686018427387904))
 }
 
-// Keeps the facts of cands that still follow from fs.
+// Keeps the facts of cands that still follow from fs, weakening failing strict bounds (k < 0) to 0 when provable.
 func xaAirRtSProvable(fs any, cands any, acc any) any {
 	if (cands == nil) {
 		return reverse(acc)
 	} else {
 		c := alHead(cands)
+		a := nth(0, c)
+		b := nth(1, c)
+		k := nth(2, c)
 		return xaAirRtSProvable(
 			fs,
 			alTail(cands),
-			func() any { if alTruthy(xaAirRtSProve(fs, nth(0, c), nth(1, c), nth(2, c))) { return alCons(c, acc) }; return acc }(),
+			func() any {
+				if alTruthy(xaAirRtSProve(fs, a, b, k)) {
+					return alCons(c, acc)
+				} else if ((k < 0) && alTruthy(xaAirRtSProve(fs, a, b, 0))) {
+					return alCons([]any{a, b, 0}, acc)
+				} else {
+					return acc
+				}
+			}(),
 		)
 	}
 }
@@ -2492,14 +2509,32 @@ func xaAirRtSStmts(xs any, env any, fs any, brk any, acc any, exits any) any {
 	} else {
 		ys := xaAirRtSBlRetPair(xs, env)
 		r := xaAirRtSStmt(alHead(ys), env, fs, brk)
-		return xaAirRtSStmts(
-			alTail(ys),
-			env,
-			func() any { if alTruthy(nth(2, r)) { return fs }; return nth(1, r) }(),
-			nth(3, r),
-			alCons(nth(0, r), acc),
-			alOr(exits, func() any { return nth(2, r) }),
-		)
+		if ((!(alTruthy(nth(2, r)))) &&
+			pairp(alHead(ys)) &&
+			alEq(alHead(alHead(ys)), alSym("while")) &&
+			pairp(alTail(ys)) &&
+			pairp(alHead(alTail(ys))) &&
+			alEq(alHead(alHead(alTail(ys))), alSym("if"))) {
+			r2 := xaAirRtSStmt(alHead(alTail(ys)), env, nth(1, r), nth(3, r))
+			fs2 := func() any { if alTruthy(nth(2, r2)) { return nth(1, r) }; return xaAirRtSWhileNonzeroTrip(alHead(ys), alHead(alTail(ys)), fs, nth(1, r2)) }()
+			return xaAirRtSStmts(
+				alTail(alTail(ys)),
+				env,
+				fs2,
+				nth(3, r2),
+				alCons(nth(0, r2), alCons(nth(0, r), acc)),
+				alOr(exits, func() any { return nth(2, r2) }),
+			)
+		} else {
+			return xaAirRtSStmts(
+				alTail(ys),
+				env,
+				func() any { if alTruthy(nth(2, r)) { return fs }; return nth(1, r) }(),
+				nth(3, r),
+				alCons(nth(0, r), acc),
+				alOr(exits, func() any { return nth(2, r) }),
+			)
+		}
 	}
 }
 
@@ -2583,7 +2618,6 @@ func xaAirRtSMatchAddCmp(c any, env any, assigned any) any {
 }
 
 // Rewrites `(<=|< (+ i K) bound)` to `(<=|< i (- bound K))` when `fs` proves neither `i + K` nor `bound - K` wraps.
-// local
 func xaAirRtSRewriteAddCmp(c any, env any, fs any, assigned any) any {
 	m := xaAirRtSMatchAddCmp(c, env, assigned)
 	if ((!(m == nil)) &&
@@ -2592,32 +2626,6 @@ func xaAirRtSRewriteAddCmp(c any, env any, fs any, assigned any) any {
 		return []any{alHead(c), nth(0, m), []any{alSym("-"), nth(2, m), nth(1, m)}}
 	} else {
 		return c
-	}
-}
-
-// Expands a while loop: candidate invariants that fail at the end of the body are dropped and the body re-expanded.
-func xaAirRtSWhileFix(x any, env any, base any, cands any, brk any, assigned any) any {
-	head := xaAirRtSFactAddAll(base, cands)
-	c0 := xaAirRtSRewriteAddCmp(xaAirRtSFoldAnd(nth(1, x), env, head), env, head, assigned)
-	c := xaAirRtSExpr(c0, alSym("bool"), env, head)
-	r := xaAirRtSStmts(
-		alTail(alTail(x)),
-		env,
-		xaAirRtSCondFacts(nth(1, x), true, env, head),
-		nil,
-		nil,
-		nil,
-	)
-	kept := func() any { if alTruthy(nth(2, r)) { return cands }; return xaAirRtSProvable(nth(1, r), cands, nil) }()
-	if (xaListLen(kept) < xaListLen(cands)) {
-		return xaAirRtSWhileFix(x, env, base, kept, brk, assigned)
-	} else {
-		return []any{
-			alCons(alSym("while"), alCons(c, nth(0, r))),
-			xaAirRtSJoinAll(nth(3, r), xaAirRtSCondFacts(nth(1, x), nil, env, head)),
-			nil,
-			brk,
-		}
 	}
 }
 
@@ -4715,12 +4723,18 @@ func xaAirRtSWhile(x any, env any, fs any, brk any) any {
 			if ((lens == nil) && (ivs == nil)) {
 				return []any{
 					xaAirRtSHoistAndInvert(alHead(r1), nth(1, x), env, fs, assigned, depth),
-					nth(1, r1),
+					xaAirRtSSum3AfterWhile(nth(1, x), alTail(alTail(x)), assigned, fs, nth(1, r1)),
 					nth(2, r1),
 					nth(3, r1),
 				}
 			} else {
-				return xaAirRtSWhileVersion(x, env, env2, fs, assigned, depth, brk, r1, g1, lens, ivs)
+				vr := xaAirRtSWhileVersion(x, env, env2, fs, assigned, depth, brk, r1, g1, lens, ivs)
+				return []any{
+					nth(0, vr),
+					xaAirRtSSum3AfterWhile(nth(1, x), alTail(alTail(x)), assigned, fs, nth(1, vr)),
+					nth(2, vr),
+					nth(3, vr),
+				}
 			}
 		}
 	}

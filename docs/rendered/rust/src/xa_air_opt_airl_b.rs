@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 188 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 190 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -4122,7 +4122,9 @@ pub fn xa_air_opt_l_kind_guard_fold(fn_: Val) -> Val {
 /// straight-line bounds-check window coalescing (xa-air-opt-bw-fn), writable-flag threading between chained in-place
 /// FBIP updates (xa-air-opt-pwf-fn) and back-edge identity trampoline collapse (xa-air-opt-lv-id-tramp-fn, final CFG);
 /// W13-C first drops stale peer facts (xa-air-wproof-peer-drop) and last revalidates (or demotes) `wproof` sites.
-pub fn xa_air_opt_l_fn_pre(fn0: Val) -> Val {
+/// First stage of `xa-air-opt-l-fn` (`allow-ml-p` controls 16B SIMD memloop, disabled on GPR-only freestanding modules).
+// local
+fn xa_air_opt_l_fn_pre_ex(fn0: Val, allow_ml_p: Val) -> Val {
     let wasm_p = xa_air_v_has_attr_p(xa_air_fn_attrs(fn0), "tgt-wasm");
     let f0 = xa_air_opt_l_alg_fold_fn(xa_air_opt_l_ifconv_fn(xa_air_opt_l_fminmax_fn(xa_air_opt_l_str_bypass_fn(xa_air_opt_l_unswitch_fn(xa_air_opt_licm_sink_fn(xa_air_opt_kb_lo32_fn(xa_air_opt_l_bswap_fn(xa_air_opt_l_fn_core(xa_air_wproof_peer_drop(fn0))))))))));
     let f1 = xa_air_opt_licm_fn(xa_air_opt_licm_vsum_fn(f0));
@@ -4135,10 +4137,11 @@ pub fn xa_air_opt_l_fn_pre(fn0: Val) -> Val {
     } else {
         f1
     };
+    let f2m = (if al_truthy(&(allow_ml_p)) { xa_air_opt_r8_memloop_fn(f2) } else { f2 });
     let f3 = if al_truthy(&(xa_air_v_has_attr_p(xa_air_fn_attrs(f2), "opt-size"))) {
         xa_air_opt_l_o2_pre(f2)
     } else {
-        xa_air_opt_bw_fn(xa_air_opt_loop_fn(xa_air_opt_l_o2_pre(xa_air_opt_l_unroll_scan_fn(f2))))
+        xa_air_opt_r8_fold_idx_mem_fn(xa_air_opt_r8_ifconv_inc_fn(xa_air_opt_r8_cold_ret_fn(xa_air_opt_bw_fn(xa_air_opt_loop_fn(xa_air_opt_l_o2_pre(xa_air_opt_l_unroll_scan_fn(xa_air_opt_r8_sink_extract_fn(f2m))))))))
     };
     let f4 = xa_air_opt_kb_lo32_fn(xa_air_opt_l_o2_post_pre(f3));
     if al_truthy(&(wasm_p)) {
@@ -4146,6 +4149,10 @@ pub fn xa_air_opt_l_fn_pre(fn0: Val) -> Val {
     } else {
         xa_air_opt_l_cse_imm64_fn(xa_air_opt_l_hoist_imm64_fn(f4))
     }
+}
+
+pub fn xa_air_opt_l_fn_pre(fn0: Val) -> Val {
+    xa_air_opt_l_fn_pre_ex(fn0, true)
 }
 
 /// Full AIR-L optimization pipeline for one function (`pre` followed by `post`, which includes string/int specialization).
@@ -4372,13 +4379,31 @@ pub fn xa_air_opt_l_fns_loop(fns: Val, acc: Val) -> Val {
     }
 }
 
+/// Applies `xa-air-opt-l-fn-pre-ex` across a module's function list.
+// local
+fn xa_air_opt_l_fns_pre_loop_ex(fns: Val, allow_ml_p: Val, acc: Val) -> Val {
+    if fns.is_none() {
+        reverse(acc)
+    } else {
+        xa_air_opt_l_fns_pre_loop_ex(tail(fns), allow_ml_p, cons(xa_air_opt_l_fn_pre_ex(head(fns), allow_ml_p), acc))
+    }
+}
+
 /// Public AIR-L module optimizer entry point: optimizes all functions and recomputes effect fixpoints.
 pub fn xa_air_opt_l_mod(lmod: Val) -> Val {
     if (!(pairp(lmod) && al_eq(head(lmod), sym("air-mod")))) {
         xa_air_err("xa-air-opt-l-mod: expected air-mod record")
     } else {
+        let fs_p = (xa_air_mod_name(lmod).to_string() == "freestanding");
         let fns0 = xa_air_opt_kd_mod_pass(xa_air_mod_funcs(lmod), xa_air_mod_data(lmod));
-        let fns0b = xa_air_ptw_mod_pass_safe(xa_air_opt_l_fns_pre_loop(fns0, None), xa_air_mod_data(lmod));
+        let cp_idx = (if al_truthy(&(fs_p)) { None } else { xa_air_opt_r8_constprop_index(fns0) });
+        let fns0p = if al_truthy(&(fs_p)) {
+            xa_air_opt_l_fns_pre_loop_ex(fns0, None, None)
+        } else {
+            xa_air_opt_l_fns_pre_loop(fns0, None)
+        };
+        let fns0a = (if al_truthy(&(fs_p)) { fns0p } else { xa_air_opt_r8_constprop_mod(fns0p, cp_idx) });
+        let fns0b = xa_air_ptw_mod_pass_safe(fns0a, xa_air_mod_data(lmod));
         let fns1 = xa_air_ptw_post_fns_data(fns0b, xa_air_mod_data(lmod));
         let priv_p = xa_air_v_has_attr_p(xa_air_mod_attrs(lmod), "privileged");
         let fns = xa_air_l_fix_effects_opts(fns1, priv_p);

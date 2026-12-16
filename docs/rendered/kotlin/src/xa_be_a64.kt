@@ -191,10 +191,16 @@ fun xaBeA64NormQval(x: Any?): Any? {
 // Resolve an AIR function name to its AArch64 code label, defaulting to "xfn_<name>".
 fun xaBeA64FnLbl(fname: Any?, fnLblMap: Any?): Any? {
     val h = if (fnLblMap == null) null else fnLblMap[fname]
-    if (h == null) {
-        return "xfn_" + fname
-    } else {
-        return nth(0L, h)
+    when {
+        h != null -> {
+            return nth(0L, h)
+        }
+        (stringp(fname) && fname.size >= 4L && (stringEqAt(fname, 0L, "xfn_")) != null) -> {
+            return fname
+        }
+        else -> {
+            return "xfn_" + fname
+        }
     }
 }
 

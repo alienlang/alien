@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 231 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 232 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -576,7 +576,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 [[nodiscard]] AlVal xa_air_opt_su_no_abn_insts_p(std::vector<AlVal> insts, int64_t i, int64_t n);
 [[nodiscard]] AlVal xa_air_opt_kd_all_nil_p(auto xs);
 [[nodiscard]] AlVal xa_air_opt_kd_nils(auto xs, auto acc);
-[[nodiscard]] AlVal xa_air_opt_lh_loops(auto hdrs, auto hm, auto preds_m, auto rn, auto rpo, auto blocks, auto blkidx, auto valtbl, auto allow_and, auto bm, auto entry_ins, int64_t id, auto chg);
+[[nodiscard]] AlVal xa_air_opt_lh_loops(auto hdrs, auto hm, auto preds_m, auto rn, auto rpo, auto blocks, auto blkidx, auto valtbl, auto allow_and, auto bm, auto entry_ins, auto pre_km, int64_t id, auto chg);
 [[nodiscard]] AlVal xa_air_opt_lv_bc_rw_go(auto insts, int64_t i, int64_t n, auto sub, auto env, auto acc);
 [[nodiscard]] AlVal xa_air_opt_lv_i32_iv_op(auto nd, auto b, auto ivm);
 
@@ -6335,7 +6335,36 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   );
 }
 
-/// Weight non-imm32 `i64` immediates in `insts[i..n)` for loop preheader hoisting (multiply > ALU > `l.and`).
+/// Extract the hoistable non-imm32 `i64` constant `(pos . val)` of `ins` (`pos` = 0 for `l.shr` mask, 1 otherwise), or nil.
+// local
+[[nodiscard]] AlVal xa_air_opt_lh_imm_info(auto op, auto args, auto allow_and) {
+  if (!(al_is_pair(args) && al_is_pair(al_tail(args)))) {
+    return nullptr;
+  } else {
+    if (al_equal(op, "l.shr") && al_eq(xa_air_v_op_tag(al_nth(int64_t{0}, args)), al_sym("imm-i"))) {
+      const auto c = xa_air_v_op_arg1(al_nth(int64_t{0}, args));
+      if (al_is_int(c) && (!al_is_f64(c)) && (!al_truthy(xa_air_opt_kb_imm32_p(c)))) {
+        return al_cons(int64_t{0}, c);
+      } else {
+        return nullptr;
+      }
+    } else if (al_truthy(xa_air_opt_lh_op_ok_p(op, allow_and)) &&
+      (!(al_equal(op, "l.add") &&
+        al_equal(al_nth(int64_t{1}, args), sexp(al_sym("imm-i"), int64_t{0})))) &&
+      al_eq(xa_air_v_op_tag(al_nth(int64_t{1}, args)), al_sym("imm-i"))) {
+      const auto c = xa_air_v_op_arg1(al_nth(int64_t{1}, args));
+      if (al_is_int(c) && (!al_is_f64(c)) && (!al_truthy(xa_air_opt_kb_imm32_p(c)))) {
+        return al_cons(int64_t{1}, c);
+      } else {
+        return nullptr;
+      }
+    } else {
+      return nullptr;
+    }
+  }
+}
+
+/// Weight non-imm32 `i64` immediates in `insts[i..n)` for loop preheader hoisting (multiply > shift-mask > ALU > `l.and`).
 // local
 [[nodiscard]] AlVal xa_air_opt_lh_count_insts(std::vector<AlVal> insts, int64_t i, int64_t n, auto allow_and, auto cnt_m, auto ks) {
   if (i >= n) {
@@ -6344,39 +6373,30 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     const auto ins = al_vec_ref(insts, i);
     const auto op = al_str(xa_air_inst_op(ins));
     const auto dsts = xa_air_inst_dsts(ins);
-    const auto args = xa_air_inst_args(ins);
-    if (al_truthy(xa_air_opt_lh_op_ok_p(op, allow_and)) &&
-      al_is_pair(dsts) &&
-      al_equal(al_str(xa_air_v_param_type(al_head(dsts))), "i64") &&
-      al_is_pair(args) &&
-      al_is_pair(al_tail(args)) &&
-      (!(al_equal(op, "l.add") &&
-        al_equal(al_nth(int64_t{1}, args), sexp(al_sym("imm-i"), int64_t{0})))) &&
-      al_eq(xa_air_v_op_tag(al_nth(int64_t{1}, args)), al_sym("imm-i"))) {
-      const auto c = xa_air_v_op_arg1(al_nth(int64_t{1}, args));
-      if (al_is_int(c) && (!al_is_f64(c)) && (!al_truthy(xa_air_opt_kb_imm32_p(c)))) {
-        const auto w = [&]() -> AlVal {
-          if (al_equal(op, "l.umulh") || al_equal(op, "l.mulh") || al_equal(op, "l.mul")) {
-            return int64_t{12};
-          } else if (al_equal(op, "l.and")) {
-            return int64_t{1};
-          } else {
-            return int64_t{4};
-          }
-        }();
-        const auto prev = al_if(al_has(cnt_m, c), [&]() { return al_get(cnt_m, c); }, [&]() { return int64_t{0}; });
-        const auto nks = al_if((prev == int64_t{0}), [&]() { return al_cons(c, ks); }, [&]() { return ks; });
-        return xa_air_opt_lh_count_insts(
-          insts,
-          al_fx_add(i, int64_t{1}),
-          n,
-          allow_and,
-          al_put(cnt_m, c, al_fx_add(prev, w)),
-          nks
-        );
-      } else {
-        return xa_air_opt_lh_count_insts(insts, al_fx_add(i, int64_t{1}), n, allow_and, cnt_m, ks);
-      }
+    const auto info = al_if((al_is_pair(dsts) && al_equal(al_str(xa_air_v_param_type(al_head(dsts))), "i64")), [&]() { return xa_air_opt_lh_imm_info(op, xa_air_inst_args(ins), allow_and); }, [&]() { return nullptr; });
+    if (!al_is_null(info)) {
+      const auto c = al_tail(info);
+      const auto w = [&]() -> AlVal {
+        if (al_equal(op, "l.umulh") || al_equal(op, "l.mulh") || al_equal(op, "l.mul")) {
+          return int64_t{12};
+        } else if (al_equal(op, "l.shr")) {
+          return int64_t{8};
+        } else if (al_equal(op, "l.and")) {
+          return int64_t{1};
+        } else {
+          return int64_t{4};
+        }
+      }();
+      const auto prev = al_if(al_has(cnt_m, c), [&]() { return al_get(cnt_m, c); }, [&]() { return int64_t{0}; });
+      const auto nks = al_if((prev == int64_t{0}), [&]() { return al_cons(c, ks); }, [&]() { return ks; });
+      return xa_air_opt_lh_count_insts(
+        insts,
+        al_fx_add(i, int64_t{1}),
+        n,
+        allow_and,
+        al_put(cnt_m, c, al_fx_add(prev, w)),
+        nks
+      );
     } else {
       return xa_air_opt_lh_count_insts(insts, al_fx_add(i, int64_t{1}), n, allow_and, cnt_m, ks);
     }
@@ -6455,22 +6475,11 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     const auto op = al_str(xa_air_inst_op(ins));
     const auto dsts = xa_air_inst_dsts(ins);
     const auto args = xa_air_inst_args(ins);
-    const auto hit = al_and(
-      xa_air_opt_lh_op_ok_p(op, allow_and),
-      [&]() -> AlVal {
-        return (al_is_pair(dsts) &&
-          al_equal(al_str(xa_air_v_param_type(al_head(dsts))), "i64") &&
-          al_is_pair(args) &&
-          al_is_pair(al_tail(args)) &&
-          (!(al_equal(op, "l.add") &&
-            al_equal(al_nth(int64_t{1}, args), sexp(al_sym("imm-i"), int64_t{0})))) &&
-          al_eq(xa_air_v_op_tag(al_nth(int64_t{1}, args)), al_sym("imm-i")) &&
-          al_has(km, xa_air_v_op_arg1(al_nth(int64_t{1}, args))));
-      }
-    );
+    const auto info = al_if((al_is_pair(dsts) && al_equal(al_str(xa_air_v_param_type(al_head(dsts))), "i64")), [&]() { return xa_air_opt_lh_imm_info(op, args, allow_and); }, [&]() { return nullptr; });
+    const auto hit = ((!al_is_null(info)) && al_has(km, al_tail(info)));
     if (al_truthy(hit)) {
-      const auto vn = al_get(km, xa_air_v_op_arg1(al_nth(int64_t{1}, args)));
-      const auto nargs = al_cons(al_nth(int64_t{0}, args), al_cons(al_list(al_sym("var"), vn), al_tail(al_tail(args))));
+      const auto vn = al_get(km, al_tail(info));
+      const auto nargs = al_if((al_head(info) == int64_t{0}), [&]() { return al_cons(al_list(al_sym("var"), vn), al_tail(args)); }, [&]() { return al_cons(al_nth(int64_t{0}, args), al_cons(al_list(al_sym("var"), vn), al_tail(al_tail(args)))); });
       const auto nins = xa_air_mk_inst(
         xa_air_inst_dsts(ins),
         xa_air_inst_op(ins),
@@ -6529,29 +6538,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     const auto ins = al_vec_ref(insts, i);
     const auto op0 = xa_air_inst_op(ins);
     const auto op = al_if(al_is_str(op0), [&]() { return op0; }, [&]() { return al_str(op0); });
-    if (al_truthy(xa_air_opt_lh_op_ok_p(op, allow_and)) &&
-      al_truthy([&]() -> AlVal {
-        const auto args = xa_air_inst_args(ins);
-        return al_and(
-          al_is_pair(args),
-          [&]() -> AlVal {
-            return al_and(
-              al_is_pair(al_tail(args)),
-              [&]() -> AlVal {
-                return al_and(
-                  al_eq(xa_air_v_op_tag(al_nth(int64_t{1}, args)), al_sym("imm-i")),
-                  [&]() -> AlVal {
-                    return [&]() -> AlVal {
-                      const auto c = xa_air_v_op_arg1(al_nth(int64_t{1}, args));
-                      return (al_is_int(c) && (!al_is_f64(c)) && (!al_truthy(xa_air_opt_kb_imm32_p(c))));
-                    }();
-                  }
-                );
-              }
-            );
-          }
-        );
-      }())) {
+    if (!(al_is_null(xa_air_opt_lh_imm_info(op, xa_air_inst_args(ins), allow_and)))) {
       return true;
     } else {
       return xa_air_opt_lh_insts_cand_p(insts, al_fx_add(i, int64_t{1}), n, allow_and);
@@ -6614,6 +6601,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         allow_and,
         bm0,
         nullptr,
+        AlMap{},
         int64_t{0},
         nullptr
       );
@@ -6628,9 +6616,10 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Hoist up to 4 weighted non-imm32 constants per call-free natural loop into its preheader.
+/// Hoist up to 4 weighted non-imm32 constants per call-free natural loop into its preheader, reusing constants
+/// already hoisted into the same preheader block `pre` (`pre-km`).
 // local
-[[nodiscard]] AlVal xa_air_opt_lh_loops(auto hdrs, auto hm, auto preds_m, auto rn, auto rpo, auto blocks, auto blkidx, auto valtbl, auto allow_and, auto bm, auto entry_ins, int64_t id, auto chg) {
+[[nodiscard]] AlVal xa_air_opt_lh_loops(auto hdrs, auto hm, auto preds_m, auto rn, auto rpo, auto blocks, auto blkidx, auto valtbl, auto allow_and, auto bm, auto entry_ins, auto pre_km, int64_t id, auto chg) {
   if (al_is_null(hdrs)) {
     return al_list(bm, entry_ins, id, chg);
   } else {
@@ -6653,15 +6642,18 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         allow_and,
         bm,
         entry_ins,
+        pre_km,
         id,
         chg
       );
     } else {
       const auto cr = xa_air_opt_lh_count_blks(bids, bm, allow_and, AlMap{}, nullptr);
-      const auto pr = xa_air_opt_lh_pick_n(al_tail(cr), al_head(cr), valtbl, int64_t{4}, id, AlMap{}, nullptr);
+      const auto base_km = al_if(al_has(pre_km, pre), [&]() { return al_get(pre_km, pre); }, [&]() { return AlMap{}; });
+      const auto pr = xa_air_opt_lh_pick_n(al_tail(cr), al_head(cr), valtbl, int64_t{4}, id, base_km, nullptr);
       const auto km = al_nth(int64_t{0}, pr);
       const auto pins = al_nth(int64_t{1}, pr);
-      if (al_is_null(pins)) {
+      const auto reused = (al_is_null(pins) && (!(al_len(base_km) == int64_t{0})));
+      if (al_is_null(pins) && (!al_truthy(reused))) {
         return xa_air_opt_lh_loops(
           al_tail(hdrs),
           hm,
@@ -6674,12 +6666,31 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
           allow_and,
           bm,
           entry_ins,
+          pre_km,
           al_nth(int64_t{2}, pr),
           chg
         );
       } else {
         const auto bm1 = xa_air_opt_lh_rw_blks(bids, bm, allow_and, km);
-        if (al_eq(pre, al_sym("entry"))) {
+        const auto pkm1 = al_put(pre_km, pre, km);
+        if (al_is_null(pins)) {
+          return xa_air_opt_lh_loops(
+            al_tail(hdrs),
+            hm,
+            preds_m,
+            rn,
+            rpo,
+            blocks,
+            blkidx,
+            valtbl,
+            allow_and,
+            bm1,
+            entry_ins,
+            pkm1,
+            al_nth(int64_t{2}, pr),
+            true
+          );
+        } else if (al_eq(pre, al_sym("entry"))) {
           return xa_air_opt_lh_loops(
             al_tail(hdrs),
             hm,
@@ -6692,6 +6703,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
             allow_and,
             bm1,
             xa_append_fast(entry_ins, pins),
+            pkm1,
             al_nth(int64_t{2}, pr),
             true
           );
@@ -6710,6 +6722,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
             allow_and,
             al_put(bm1, pre, npv),
             entry_ins,
+            pkm1,
             al_nth(int64_t{2}, pr),
             true
           );

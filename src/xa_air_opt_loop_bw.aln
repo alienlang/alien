@@ -2559,28 +2559,40 @@
       (equal op "l.add") (equal op "l.sub") (equal op "l.xor")
       (and allow-and (equal op "l.and"))))
 
-;; Weight non-imm32 `i64` immediates in `insts[i..n)` for loop preheader hoisting (multiply > ALU > `l.and`).
+;; Extract the hoistable non-imm32 `i64` constant `(pos . val)` of `ins` (`pos` = 0 for `l.shr` mask, 1 otherwise), or nil.
+(def- xa-air-opt-lh-imm-info (op args allow-and)
+  (if (not (and (pairp args) (pairp (cdr args))))
+    nil
+    (cond
+      ((and (equal op "l.shr") (eq (xa-air-v-op-tag (nth 0 args)) 'imm-i))
+       (let ((c (xa-air-v-op-arg1 (nth 0 args))))
+         (if (and (numberp c) (not (f64p c)) (not (xa-air-opt-kb-imm32-p c))) (cons 0 c) nil)))
+      ((and (xa-air-opt-lh-op-ok-p op allow-and)
+            (not (and (equal op "l.add") (equal (nth 1 args) '(imm-i 0))))
+            (eq (xa-air-v-op-tag (nth 1 args)) 'imm-i))
+       (let ((c (xa-air-v-op-arg1 (nth 1 args))))
+         (if (and (numberp c) (not (f64p c)) (not (xa-air-opt-kb-imm32-p c))) (cons 1 c) nil)))
+      (t nil))))
+
+;; Weight non-imm32 `i64` immediates in `insts[i..n)` for loop preheader hoisting (multiply > shift-mask > ALU > `l.and`).
 (def- xa-air-opt-lh-count-insts ((insts vec) (i i64) (n i64) allow-and cnt-m ks)
   (if (fx>= i n)
     (cons cnt-m ks)
     (let* ((ins (vec-ref insts i))
            (op (str (xa-air-inst-op ins)))
            (dsts (xa-air-inst-dsts ins))
-           (args (xa-air-inst-args ins)))
-      (if (and (xa-air-opt-lh-op-ok-p op allow-and) (pairp dsts)
-               (equal (str (xa-air-v-param-type (car dsts))) "i64")
-               (pairp args) (pairp (cdr args))
-               (not (and (equal op "l.add") (equal (nth 1 args) '(imm-i 0))))
-               (eq (xa-air-v-op-tag (nth 1 args)) 'imm-i))
-        (let ((c (xa-air-v-op-arg1 (nth 1 args))))
-          (if (and (numberp c) (not (f64p c)) (not (xa-air-opt-kb-imm32-p c)))
-            (let* ((w (cond ((or (equal op "l.umulh") (equal op "l.mulh") (equal op "l.mul")) 12)
-                            ((equal op "l.and") 1)
-                            (t 4)))
-                   (prev (if (has cnt-m c) (get cnt-m c) 0))
-                   (nks (if (fx= prev 0) (cons c ks) ks)))
-              (xa-air-opt-lh-count-insts insts (fx+ i 1) n allow-and (put cnt-m c (fx+ prev w)) nks))
-            (xa-air-opt-lh-count-insts insts (fx+ i 1) n allow-and cnt-m ks)))
+           (info (if (and (pairp dsts) (equal (str (xa-air-v-param-type (car dsts))) "i64"))
+                   (xa-air-opt-lh-imm-info op (xa-air-inst-args ins) allow-and)
+                   nil)))
+      (if (not (null info))
+        (let* ((c (cdr info))
+               (w (cond ((or (equal op "l.umulh") (equal op "l.mulh") (equal op "l.mul")) 12)
+                        ((equal op "l.shr") 8)
+                        ((equal op "l.and") 1)
+                        (t 4)))
+               (prev (if (has cnt-m c) (get cnt-m c) 0))
+               (nks (if (fx= prev 0) (cons c ks) ks)))
+          (xa-air-opt-lh-count-insts insts (fx+ i 1) n allow-and (put cnt-m c (fx+ prev w)) nks))
         (xa-air-opt-lh-count-insts insts (fx+ i 1) n allow-and cnt-m ks)))))
 
 ;; Accumulate non-imm32 hoist weights across all blocks `bids` of a call-free natural loop.
@@ -2619,15 +2631,15 @@
            (op (str (xa-air-inst-op ins)))
            (dsts (xa-air-inst-dsts ins))
            (args (xa-air-inst-args ins))
-           (hit (and (xa-air-opt-lh-op-ok-p op allow-and) (pairp dsts)
-                     (equal (str (xa-air-v-param-type (car dsts))) "i64")
-                     (pairp args) (pairp (cdr args))
-                     (not (and (equal op "l.add") (equal (nth 1 args) '(imm-i 0))))
-                     (eq (xa-air-v-op-tag (nth 1 args)) 'imm-i)
-                     (has km (xa-air-v-op-arg1 (nth 1 args))))))
+           (info (if (and (pairp dsts) (equal (str (xa-air-v-param-type (car dsts))) "i64"))
+                   (xa-air-opt-lh-imm-info op args allow-and)
+                   nil))
+           (hit (and (not (null info)) (has km (cdr info)))))
       (if hit
-        (let* ((vn (get km (xa-air-v-op-arg1 (nth 1 args))))
-               (nargs (cons (nth 0 args) (cons (list 'var vn) (cdr (cdr args)))))
+        (let* ((vn (get km (cdr info)))
+               (nargs (if (fx= (car info) 0)
+                        (cons (list 'var vn) (cdr args))
+                        (cons (nth 0 args) (cons (list 'var vn) (cdr (cdr args))))))
                (nins (xa-air-mk-inst (xa-air-inst-dsts ins) (xa-air-inst-op ins) nargs
                        (xa-air-inst-facts ins) (xa-air-inst-src ins) (xa-air-inst-attrs ins))))
           (xa-air-opt-lh-rw-insts insts (fx+ i 1) n allow-and km (cons nins acc) t))
@@ -2649,11 +2661,7 @@
     (let* ((ins (vec-ref insts i))
            (op0 (xa-air-inst-op ins))
            (op (if (stringp op0) op0 (str op0))))
-      (if (and (xa-air-opt-lh-op-ok-p op allow-and)
-               (let ((args (xa-air-inst-args ins)))
-                 (and (pairp args) (pairp (cdr args)) (eq (xa-air-v-op-tag (nth 1 args)) 'imm-i)
-                      (let ((c (xa-air-v-op-arg1 (nth 1 args))))
-                        (and (numberp c) (not (f64p c)) (not (xa-air-opt-kb-imm32-p c)))))))
+      (if (not (null (xa-air-opt-lh-imm-info op (xa-air-inst-args ins) allow-and)))
         t
         (xa-air-opt-lh-insts-cand-p insts (fx+ i 1) n allow-and)))))
 
@@ -2689,15 +2697,16 @@
           (let* ((rn (xa-air-opt-build-rpo-num rpo 0 (map)))
                  (bm0 (xa-air-opt-licm-bm-init blocks 0 nb (map)))
                  (hdrs (xa-air-opt-licm-headers rpo hm nil))
-                 (res (xa-air-opt-lh-loops hdrs hm preds-m rn rpo blocks blkidx valtbl allow-and bm0 nil 0 nil)))
+                 (res (xa-air-opt-lh-loops hdrs hm preds-m rn rpo blocks blkidx valtbl allow-and bm0 nil (map) 0 nil)))
             (if (not (nth 3 res))
               fn
               (let* ((blks (xa-air-opt-licm-blks-from-bm blocks 0 nb (nth 0 res) nil))
                      (blks2 (if (null (nth 1 res)) blks (xa-air-opt-licm-entry-pre blks (nth 1 res) blkidx valtbl))))
                 (xa-air-opt-rebuild-fn fn (xa-air-list-to-vec blks2))))))))))
 
-;; Hoist up to 4 weighted non-imm32 constants per call-free natural loop into its preheader.
-(def- xa-air-opt-lh-loops (hdrs hm preds-m rn rpo blocks blkidx valtbl allow-and bm entry-ins (id i64) chg)
+;; Hoist up to 4 weighted non-imm32 constants per call-free natural loop into its preheader, reusing constants
+;; already hoisted into the same preheader block `pre` (`pre-km`).
+(def- xa-air-opt-lh-loops (hdrs hm preds-m rn rpo blocks blkidx valtbl allow-and bm entry-ins pre-km (id i64) chg)
   (if (null hdrs)
     (list bm entry-ins id chg)
     (let* ((h (car hdrs))
@@ -2705,21 +2714,28 @@
            (bids (nth 1 li))
            (pre (nth 2 li)))
       (if (or (null pre) (and (numberp pre) (has hm pre)) (not (xa-air-opt-lh-loop-safe-p bids bm)))
-        (xa-air-opt-lh-loops (cdr hdrs) hm preds-m rn rpo blocks blkidx valtbl allow-and bm entry-ins id chg)
+        (xa-air-opt-lh-loops (cdr hdrs) hm preds-m rn rpo blocks blkidx valtbl allow-and bm entry-ins pre-km id chg)
         (let* ((cr (xa-air-opt-lh-count-blks bids bm allow-and (map) nil))
-               (pr (xa-air-opt-lh-pick-n (cdr cr) (car cr) valtbl 4 id (map) nil))
+               (base-km (if (has pre-km pre) (get pre-km pre) (map)))
+               (pr (xa-air-opt-lh-pick-n (cdr cr) (car cr) valtbl 4 id base-km nil))
                (km (nth 0 pr))
-               (pins (nth 1 pr)))
-          (if (null pins)
-            (xa-air-opt-lh-loops (cdr hdrs) hm preds-m rn rpo blocks blkidx valtbl allow-and bm entry-ins (nth 2 pr) chg)
-            (let ((bm1 (xa-air-opt-lh-rw-blks bids bm allow-and km)))
-              (if (eq pre 'entry)
-                (xa-air-opt-lh-loops (cdr hdrs) hm preds-m rn rpo blocks blkidx valtbl allow-and bm1
-                  (xa-append-fast entry-ins pins) (nth 2 pr) t)
-                (let* ((pv (get bm1 pre))
-                       (npv (xa-air-opt-licm-vec-append pv 0 (vec-len pv) pins nil)))
-                  (xa-air-opt-lh-loops (cdr hdrs) hm preds-m rn rpo blocks blkidx valtbl allow-and
-                    (put bm1 pre npv) entry-ins (nth 2 pr) t))))))))))
+               (pins (nth 1 pr))
+               (reused (and (null pins) (not (fx= (map-len base-km) 0)))))
+          (if (and (null pins) (not reused))
+            (xa-air-opt-lh-loops (cdr hdrs) hm preds-m rn rpo blocks blkidx valtbl allow-and bm entry-ins pre-km (nth 2 pr) chg)
+            (let ((bm1 (xa-air-opt-lh-rw-blks bids bm allow-and km))
+                  (pkm1 (put pre-km pre km)))
+              (cond
+                ((null pins)
+                 (xa-air-opt-lh-loops (cdr hdrs) hm preds-m rn rpo blocks blkidx valtbl allow-and bm1 entry-ins pkm1 (nth 2 pr) t))
+                ((eq pre 'entry)
+                 (xa-air-opt-lh-loops (cdr hdrs) hm preds-m rn rpo blocks blkidx valtbl allow-and bm1
+                   (xa-append-fast entry-ins pins) pkm1 (nth 2 pr) t))
+                (t
+                 (let* ((pv (get bm1 pre))
+                        (npv (xa-air-opt-licm-vec-append pv 0 (vec-len pv) pins nil)))
+                   (xa-air-opt-lh-loops (cdr hdrs) hm preds-m rn rpo blocks blkidx valtbl allow-and
+                     (put bm1 pre npv) entry-ins pkm1 (nth 2 pr) t)))))))))))
 
 ;;; ============================================================================
 ;;; 6. Generalized i32 DAG Intervals & Adaptive Constant-Broadcast Hoisting

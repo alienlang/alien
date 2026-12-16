@@ -2645,7 +2645,8 @@
 ;; straight-line bounds-check window coalescing (xa-air-opt-bw-fn), writable-flag threading between chained in-place
 ;; FBIP updates (xa-air-opt-pwf-fn) and back-edge identity trampoline collapse (xa-air-opt-lv-id-tramp-fn, final CFG);
 ;; W13-C first drops stale peer facts (xa-air-wproof-peer-drop) and last revalidates (or demotes) `wproof` sites.
-(def xa-air-opt-l-fn-pre (fn0)
+;; First stage of `xa-air-opt-l-fn` (`allow-ml-p` controls 16B SIMD memloop, disabled on GPR-only freestanding modules).
+(def- xa-air-opt-l-fn-pre-ex (fn0 allow-ml-p)
   (let* ((wasm-p (xa-air-v-has-attr-p (xa-air-fn-attrs fn0) "tgt-wasm"))
          (f0 (xa-air-opt-l-alg-fold-fn (xa-air-opt-l-ifconv-fn
                (xa-air-opt-l-fminmax-fn
@@ -2656,11 +2657,15 @@
          (f2 (if (and (not (eq f1 f0)) (numberp caps1) (not (fx= (fxand caps1 512) 0))
                       (not (fx= (vec-len (xa-air-fn-blocks f1)) (vec-len (xa-air-fn-blocks f0)))))
                (xa-air-opt-l-fn-core f1) f1))
+         (f2m (if allow-ml-p (xa-air-opt-r8-memloop-fn f2) f2))
          (f3 (if (xa-air-v-has-attr-p (xa-air-fn-attrs f2) "opt-size")
                (xa-air-opt-l-o2-pre f2)
-               (xa-air-opt-bw-fn (xa-air-opt-loop-fn (xa-air-opt-l-o2-pre (xa-air-opt-l-unroll-scan-fn f2))))))
+               (xa-air-opt-r8-fold-idx-mem-fn (xa-air-opt-r8-ifconv-inc-fn (xa-air-opt-r8-cold-ret-fn (xa-air-opt-bw-fn (xa-air-opt-loop-fn (xa-air-opt-l-o2-pre (xa-air-opt-l-unroll-scan-fn (xa-air-opt-r8-sink-extract-fn f2m))))))))))
          (f4 (xa-air-opt-kb-lo32-fn (xa-air-opt-l-o2-post-pre f3))))
     (if wasm-p f4 (xa-air-opt-l-cse-imm64-fn (xa-air-opt-l-hoist-imm64-fn f4)))))
+
+(def xa-air-opt-l-fn-pre (fn0)
+  (xa-air-opt-l-fn-pre-ex fn0 t))
 
 ;; Full AIR-L optimization pipeline for one function (`pre` followed by `post`, which includes string/int specialization).
 (def xa-air-opt-l-fn (fn0)
@@ -2758,12 +2763,22 @@
     (reverse acc)
     (xa-air-opt-l-fns-loop (cdr fns) (cons (xa-air-opt-l-fn (car fns)) acc))))
 
+;; Applies `xa-air-opt-l-fn-pre-ex` across a module's function list.
+(def- xa-air-opt-l-fns-pre-loop-ex (fns allow-ml-p acc)
+  (if (null fns)
+    (reverse acc)
+    (xa-air-opt-l-fns-pre-loop-ex (cdr fns) allow-ml-p (cons (xa-air-opt-l-fn-pre-ex (car fns) allow-ml-p) acc))))
+
 ;; Public AIR-L module optimizer entry point: optimizes all functions and recomputes effect fixpoints.
 (def xa-air-opt-l-mod (lmod)
   (if (not (and (pairp lmod) (eq (car lmod) 'air-mod)))
     (xa-air-err "xa-air-opt-l-mod: expected air-mod record")
-    (let* ((fns0 (xa-air-opt-kd-mod-pass (xa-air-mod-funcs lmod) (xa-air-mod-data lmod)))
-           (fns0b (xa-air-ptw-mod-pass-safe (xa-air-opt-l-fns-pre-loop fns0 nil) (xa-air-mod-data lmod)))
+    (let* ((fs-p (equal (str (xa-air-mod-name lmod)) "freestanding"))
+           (fns0 (xa-air-opt-kd-mod-pass (xa-air-mod-funcs lmod) (xa-air-mod-data lmod)))
+           (cp-idx (if fs-p nil (xa-air-opt-r8-constprop-index fns0)))
+           (fns0p (if fs-p (xa-air-opt-l-fns-pre-loop-ex fns0 nil nil) (xa-air-opt-l-fns-pre-loop fns0 nil)))
+           (fns0a (if fs-p fns0p (xa-air-opt-r8-constprop-mod fns0p cp-idx)))
+           (fns0b (xa-air-ptw-mod-pass-safe fns0a (xa-air-mod-data lmod)))
            (fns1 (xa-air-ptw-post-fns-data fns0b (xa-air-mod-data lmod)))
            (priv-p (xa-air-v-has-attr-p (xa-air-mod-attrs lmod) "privileged"))
            (fns (xa-air-l-fix-effects-opts fns1 priv-p)))

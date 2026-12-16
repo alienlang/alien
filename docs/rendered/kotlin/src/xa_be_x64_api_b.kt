@@ -726,6 +726,12 @@ fun xaBeX64IpraInsMask(ins: Any?, own: Any?, lblM: Any?): Any? {
         18L, 19L, 57L -> {
             return 1L shl nth(1L, ins)
         }
+        81L, 151L, 210L, 211L -> {
+            return 65536L or xaBeX64LvStraightRwMask(ins)
+        }
+        168L -> {
+            return 65536L
+        }
         79L, 92L -> {
             return -1L
         }
@@ -735,11 +741,10 @@ fun xaBeX64IpraInsMask(ins: Any?, own: Any?, lblM: Any?): Any? {
     }
 }
 
-// Union of the instruction masks of `ir` restricted to the caller-saved GPRs (callee-saved ones are restored by
-// every function's own frame), or -1 as soon as one instruction is unknown.
+// Union of the instruction masks of `ir` restricted to caller-saved GPRs + bit 16 (XMM clobber flag), or -1 if unknown.
 fun xaBeX64IpraIrMask(ir: Any?, own: Any?, lblM: Any?, acc: Any?): Any? {
     if (ir == null) {
-        return acc and 4039L
+        return acc and 69575L
     } else {
         val m = xaBeX64IpraInsMask(ir.first, own, lblM)
         if (m < 0L) {
@@ -857,6 +862,7 @@ fun xaBeX64IpraApplyInsts(insts: Any?, j: Any?, n: Any?, minsts: Any?, ipraM: An
             n,
             run {
                 if (mask >= 0L) {
+                    val gprs = xaBeX64IpraMaskNames(listOf(0L, 1L, 2L, 6L, 7L, 8L, 9L, 10L), mask, null)
                     vecSet(
                         minsts,
                         j,
@@ -864,7 +870,19 @@ fun xaBeX64IpraApplyInsts(insts: Any?, j: Any?, n: Any?, minsts: Any?, ipraM: An
                             mi[0],
                             mi[1],
                             mi[2],
-                            Pair("flags", xaBeX64IpraMaskNames(listOf(0L, 1L, 2L, 6L, 7L, 8L, 9L, 10L), mask, null)),
+                            Pair("flags", run {
+                                if ((mask and 65536L) == 0L) {
+                                    gprs
+                                } else {
+                                    xaAppendFast(
+                                        gprs,
+                                        listOf(
+                                            "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8",
+                                            "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15"
+                                        )
+                                    )
+                                }
+                            }),
                             0L
                         )
                     )
@@ -3278,7 +3296,7 @@ private fun xaBeX64CompileFnLegalizedB(airLFn0: Any?, fnLblMap: Any?, dataMap: A
                 val useCntM = xaBeX64CountFnUses(blks, nblks, vmap, xaAirRaMfnVregs(mfn).size)
                 val bjoinM = xaBeX64MapOrNil(xaBeX64BuildBoolJoins(blks, 0L, nblks, useCntM, emptyMap()))
                 val emitOrd0 = xaBeX64PartitionColdOrderEx(xaAirRaResOrder(raRes), blks, bjoinM, null, null)
-                val emitOrd = xaBeX64R3LatchFallthrough(emitOrd0, blks, airLFn)
+                val emitOrd = xaBeX64R3LatchFallthrough(xaBeX64OrderShallowDag(emitOrd0, blks, airLFn), blks, airLFn)
                 val leafPlan = xaBeLeafCAbiPlan(dataMap)
                 val xcands = if (td != null && xaTgtWin64AbiP(td) != null && xaBeLeafCtxOf(dataMap) != null) listOf(5L, 4L, 3L, 2L, 1L, 0L) else null
                 val fmode0 = if (leafPlan != null) "force-frame" else "try-frameless"

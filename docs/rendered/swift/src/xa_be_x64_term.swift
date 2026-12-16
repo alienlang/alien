@@ -1142,8 +1142,12 @@ func xaBeX64EmitCcBr(_ cc: Any?, _ bid: Any?, _ tbref0: Any?, _ fbref0: Any?, _ 
     let fecP = (xaBeX64EdgeHasConstP(xaAirVOpArg2(fbref)) != nil ||
         pairp(fmovs) ||
         pairp(xaBeX64BackedgeScrubLocs(fbref, airFn, ctx)))
-    let tLh = (tbid == bid || (xaBeX64BlkLhP(airFn, tbid)) != nil)
-    let fLh = (fbid == bid || (xaBeX64BlkLhP(airFn, fbid)) != nil)
+    let tLh = (tbid == bid ||
+        ((xaBeX64BlkLhP(airFn, tbid)) != nil &&
+            !((xaAirVHasAttrP(xaAirBlkAttrs(xaAirVBlkAt(xaAirFnBlocks(airFn), tbid)), "cold")) != nil)))
+    let fLh = (fbid == bid ||
+        ((xaBeX64BlkLhP(airFn, fbid)) != nil &&
+            !((xaAirVHasAttrP(xaAirBlkAttrs(xaAirVBlkAt(xaAirFnBlocks(airFn), fbid)), "cold")) != nil)))
     let invCc = xaBeX64InvertCc(cc)
     if (!(tecP != nil) && !(fecP != nil)) {
         if (nextBid != nil && fbid == nextBid) {
@@ -1720,7 +1724,18 @@ func xaBeX64FusibleBrKind(_ insts: Any?, _ ni: Any?, _ term: Any?, _ useCntM: An
                     return 3
                 } else if (xaBeX64CmpOpP(lop) != nil || lop == "l.fcmp") {
                     if (pairp(ldsts) && ldsts.1 == nil && xaAirVDstName(ldsts.0) == cname) {
-                        if (ni >= 2 &&
+                        if (ni >= 3 &&
+                            (xaBeX64BtTestInfo(
+                                xaAirVInstAt(insts, ni - 3),
+                                xaAirVInstAt(insts, ni - 2),
+                                lastIns,
+                                useCntM,
+                                ctx[2],
+                                ctx[3],
+                                ctx[4]
+                            )) != nil) {
+                            return 4
+                        } else if (ni >= 2 &&
                             (xaBeX64AndTestInfo(xaAirVInstAt(insts, ni - 2), lastIns, useCntM, ctx[2], ctx[3], ctx[4])) != nil) {
                             return 2
                         } else {
@@ -3230,7 +3245,9 @@ func xaBeX64LowerBlksLoop(_ ord: Any?, _ airFn: Any?, _ ctx: Any?, _ st: Any?) -
         let fromBjoinP = !(term == origTerm)
         let fkind = xaBeX64FusibleBrKind(insts, ni, term, ctx[8], airFn, ctx, fromBjoinP)
         let emitN = ({
-            if (fkind == 2 || fkind == 3) {
+            if fkind == 4 {
+                return ni - 3
+            } else if (fkind == 2 || fkind == 3) {
                 return ni - 2
             } else if fkind == 1 {
                 return ni - 1
@@ -3240,7 +3257,19 @@ func xaBeX64LowerBlksLoop(_ ord: Any?, _ airFn: Any?, _ ctx: Any?, _ st: Any?) -
         }())
         let st2 = xaBeX64LowerBlkInsts(insts, 0, emitN, bstart, airFn, ctx, st1)
         let st3 = ({
-            if fkind == 3 {
+            if fkind == 4 {
+                return xaBeX64LowerFusedBtBr(
+                    bid,
+                    xaAirVInstAt(insts, ni - 3),
+                    xaAirVInstAt(insts, ni - 2),
+                    xaAirVInstAt(insts, ni - 1),
+                    term,
+                    nextBid,
+                    airFn,
+                    ctx,
+                    st2
+                )
+            } else if fkind == 3 {
                 return xaBeX64LowerFusedWrBr(
                     bid,
                     xaAirVInstAt(insts, ni - 2),
@@ -4355,6 +4384,35 @@ private func xaBeX64UpWalk(_ xs: Any?, _ smin: Any?, _ ks: Any?, _ sm: Any?, _ a
                     ([1, d, sr], acc)
                 )
             }
+        } else if (smin < 0 &&
+            op == 3 &&
+            nth(1, ins) == 5 &&
+            nth(2, ins) < -8 &&
+            nth(2, ins) >= smin &&
+            !(nth(3, ins) == 4) &&
+            !(nth(3, ins) == 5) &&
+            pairp(r1) &&
+            r1.0.0 == 2 &&
+            nth(1, r1.0) == nth(3, ins) &&
+            nth(2, r1.0) == 5 &&
+            !(nth(3, r1.0) == nth(2, ins)) &&
+            pairp(r1.1) &&
+            cadr(r1).0 == 2 &&
+            nth(2, cadr(r1)) == 5 &&
+            nth(3, cadr(r1)) == nth(2, ins) &&
+            !(nth(1, cadr(r1)) == 4) &&
+            !(nth(1, cadr(r1)) == 5) &&
+            !(nth(1, cadr(r1)) == nth(3, ins))) {
+            let m1 = [1, nth(1, cadr(r1)), nth(3, ins)]
+            let ks1 = xaBeX64UpNextKs(
+                r1.0,
+                2,
+                smin,
+                xaBeX64UpNextKs(m1, 1, smin, xaBeX64UpNextKs(ins, 3, smin, ks, acc), acc),
+                acc
+            )
+            let sm1 = xaBeX64UpNextSm(r1.0, 2, smin, xaBeX64UpNextSm(m1, 1, smin, xaBeX64UpNextSm(ins, 3, smin, sm)))
+            return xaBeX64UpWalk(r1.1.1, smin, ks1, sm1, (r1.0, (m1, (ins, acc))))
         } else if (op == 1 &&
             !(nth(1, ins) == 4) &&
             !(nth(1, ins) == 5) &&

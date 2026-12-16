@@ -715,8 +715,12 @@
          (fmovs (xa-be-x64-bref-edge-movs fbref air-fn ctx))
          (tec-p (or (xa-be-x64-edge-has-const-p (xa-air-v-op-arg2 tbref)) (pairp tmovs) (pairp (xa-be-x64-backedge-scrub-locs tbref air-fn ctx))))
          (fec-p (or (xa-be-x64-edge-has-const-p (xa-air-v-op-arg2 fbref)) (pairp fmovs) (pairp (xa-be-x64-backedge-scrub-locs fbref air-fn ctx))))
-         (t-lh (or (fx= tbid bid) (xa-be-x64-blk-lh-p air-fn tbid)))
-         (f-lh (or (fx= fbid bid) (xa-be-x64-blk-lh-p air-fn fbid)))
+         (t-lh (or (fx= tbid bid)
+                   (and (xa-be-x64-blk-lh-p air-fn tbid)
+                        (not (xa-air-v-has-attr-p (xa-air-blk-attrs (xa-air-v-blk-at (xa-air-fn-blocks air-fn) tbid)) "cold")))))
+         (f-lh (or (fx= fbid bid)
+                   (and (xa-be-x64-blk-lh-p air-fn fbid)
+                        (not (xa-air-v-has-attr-p (xa-air-blk-attrs (xa-air-v-blk-at (xa-air-fn-blocks air-fn) fbid)) "cold")))))
          (inv-cc (xa-be-x64-invert-cc cc)))
     (cond
       ((and (not tec-p) (not fec-p))
@@ -1135,12 +1139,18 @@
                  ((or (xa-be-x64-cmp-op-p lop) (equal lop "l.fcmp"))
                   (if (and (pairp ldsts) (null (cdr ldsts))
                            (equal (xa-air-v-dst-name (car ldsts)) cname))
-                    (if (and (fx>= ni 2)
-                             (not (null (xa-be-x64-and-test-info
-                                          (xa-air-v-inst-at insts (fx- ni 2)) last-ins use-cnt-m
-                                          (at ctx 2) (at ctx 3) (at ctx 4)))))
-                      2
-                      1)
+                    (cond
+                      ((and (fx>= ni 3)
+                            (not (null (xa-be-x64-bt-test-info
+                                         (xa-air-v-inst-at insts (fx- ni 3)) (xa-air-v-inst-at insts (fx- ni 2))
+                                         last-ins use-cnt-m (at ctx 2) (at ctx 3) (at ctx 4)))))
+                       4)
+                      ((and (fx>= ni 2)
+                            (not (null (xa-be-x64-and-test-info
+                                         (xa-air-v-inst-at insts (fx- ni 2)) last-ins use-cnt-m
+                                         (at ctx 2) (at ctx 3) (at ctx 4)))))
+                       2)
+                      (t 1))
                     0))
                  ((or (equal lop "l.add.ovf") (equal lop "l.sub.ovf") (equal lop "l.mul.ovf")
                       (equal lop "l.add.c") (equal lop "l.sub.c"))
@@ -2239,9 +2249,15 @@
            (term (xa-be-x64-norm-term-bjoin orig-term (at ctx 9)))
            (from-bjoin-p (not (eq term orig-term)))
            (fkind (xa-be-x64-fusible-br-kind insts ni term (at ctx 8) air-fn ctx from-bjoin-p))
-           (emit-n (cond ((or (fx= fkind 2) (fx= fkind 3)) (fx- ni 2)) ((fx= fkind 1) (fx- ni 1)) (t ni)))
+           (emit-n (cond ((fx= fkind 4) (fx- ni 3)) ((or (fx= fkind 2) (fx= fkind 3)) (fx- ni 2)) ((fx= fkind 1) (fx- ni 1)) (t ni)))
            (st2 (xa-be-x64-lower-blk-insts insts 0 emit-n bstart air-fn ctx st1))
            (st3 (cond
+                  ((fx= fkind 4)
+                   (xa-be-x64-lower-fused-bt-br bid
+                     (xa-air-v-inst-at insts (fx- ni 3))
+                     (xa-air-v-inst-at insts (fx- ni 2))
+                     (xa-air-v-inst-at insts (fx- ni 1))
+                     term next-bid air-fn ctx st2))
                   ((fx= fkind 3)
                    (xa-be-x64-lower-fused-wr-br bid
                      (xa-air-v-inst-at insts (fx- ni 2))
@@ -2835,6 +2851,17 @@
              ((numberp kv) (xa-be-x64-up-walk r1 smin ks (if (null sm) nil (xa-be-x64-peep-al-del-slot-reg d sm nil)) (cons (list 4 d kv) acc)))
              ((fx= sr d) (xa-be-x64-up-walk r1 smin ks sm acc))
              (t (xa-be-x64-up-walk r1 smin ks (if (null sm) nil (xa-be-x64-peep-al-del-slot-reg d sm nil)) (cons (list 1 d sr) acc))))))
+        ((and (fx< smin 0) (fx= op 3) (fx= (nth 1 ins) 5) (fx< (nth 2 ins) -8) (fx>= (nth 2 ins) smin)
+              (not (fx= (nth 3 ins) 4)) (not (fx= (nth 3 ins) 5))
+              (pairp r1) (fx= (car (car r1)) 2) (fx= (nth 1 (car r1)) (nth 3 ins)) (fx= (nth 2 (car r1)) 5)
+              (not (fx= (nth 3 (car r1)) (nth 2 ins)))
+              (pairp (cdr r1)) (fx= (car (cadr r1)) 2) (fx= (nth 2 (cadr r1)) 5) (fx= (nth 3 (cadr r1)) (nth 2 ins))
+              (not (fx= (nth 1 (cadr r1)) 4)) (not (fx= (nth 1 (cadr r1)) 5))
+              (not (fx= (nth 1 (cadr r1)) (nth 3 ins))))
+         (let* ((m1 (list 1 (nth 1 (cadr r1)) (nth 3 ins)))
+                (ks1 (xa-be-x64-up-next-ks (car r1) 2 smin (xa-be-x64-up-next-ks m1 1 smin (xa-be-x64-up-next-ks ins 3 smin ks acc) acc) acc))
+                (sm1 (xa-be-x64-up-next-sm (car r1) 2 smin (xa-be-x64-up-next-sm m1 1 smin (xa-be-x64-up-next-sm ins 3 smin sm)))))
+           (xa-be-x64-up-walk (cdr (cdr r1)) smin ks1 sm1 (cons (car r1) (cons m1 (cons ins acc))))))
         ((and (fx= op 1) (not (fx= (nth 1 ins) 4)) (not (fx= (nth 1 ins) 5))
               (not (fx= (nth 2 ins) 4)) (not (fx= (nth 2 ins) 5)) (not (fx= (nth 1 ins) (nth 2 ins)))
               (pairp r1) (fx= (car (car r1)) 1) (fx= (nth 2 (car r1)) (nth 1 ins))

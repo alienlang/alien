@@ -2617,3 +2617,17 @@
         ((pairp x)
          (xa-air-rt-flatten-data (cdr xs) (xa-rev-prepend x acc)))
         (t (error "xa-air-rt: invalid data-list item"))))))
+
+;; Expands a while loop: candidate invariants that fail at the end of the body are dropped and the body re-expanded.
+(def xa-air-rt-s-while-fix (x env base cands brk assigned)
+  (let* ((head (xa-air-rt-s-fact-add-all base cands))
+         (c0 (xa-air-rt-s-rewrite-add-cmp (xa-air-rt-s-fold-and (nth 1 x) env head) env head assigned))
+         (c (xa-air-rt-s-expr c0 'bool env head))
+         (r (xa-air-rt-s-stmts (cdr (cdr x)) env (xa-air-rt-s-cond-facts (nth 1 x) t env head) nil nil nil))
+         (kept (if (nth 2 r) cands (xa-air-rt-s-provable (nth 1 r) cands nil))))
+    (if (not (equal kept cands))
+      (xa-air-rt-s-while-fix x env base kept brk assigned)
+      (list (cons 'while (cons c (nth 0 r)))
+            (xa-air-rt-s-join-all (nth 3 r) (xa-air-rt-s-cond-facts (nth 1 x) nil env head))
+            nil
+            brk))))
