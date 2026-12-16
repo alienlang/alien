@@ -56,7 +56,7 @@
   ;; Core v1 compiles (keys kept stable for continuous budget history).
   (def- compile-catalog-v1 () -> (list any)
     (let ((pc "tests/multi_target/fixtures/leaf_cabi/pc.aln")
-          (db "bench/awfy/aln/DeltaBlue.aln")
+          (db "bench/perf_guard/awfy/DeltaBlue.aln")
           (mini "bench/mini_alien.aln"))
       (list (vec "hello_o1_x64" "quick" "examples/hello_pure.aln" "-O1" "x86-64-linux" "elf" nil)
             (vec "mini_o1_x64" "quick" mini "-O1" "x86-64-linux" "elf" nil)
@@ -64,8 +64,8 @@
             (vec "mini_o1_a64" "full" mini "-O1" "aarch64-linux" "elf" nil)
             (vec "mini_o2_a64" "full" mini "-O2" "aarch64-linux" "elf" nil)
             (vec "hello_o1_wasm32" "quick" "examples/hello_pure.aln" "-O1" "wasm32" "obj" nil)
-            (vec "queens_o1_wasm32" "quick" "bench/awfy/aln/Queens.aln" "-O1" "wasm32" "obj" nil)
-            (vec "richards_o2_x64" "quick" "bench/awfy/aln/Richards.aln" "-O2" "x86-64-linux" "elf" nil)
+            (vec "queens_o1_wasm32" "quick" "bench/perf_guard/awfy/Queens.aln" "-O1" "wasm32" "obj" nil)
+            (vec "richards_o2_x64" "quick" "bench/perf_guard/awfy/Richards.aln" "-O2" "x86-64-linux" "elf" nil)
             (vec "deltablue_o2_x64" "quick" db "-O2" "x86-64-linux" "elf" nil)
             (vec "deltablue_o2_a64" "full" db "-O2" "aarch64-linux" "elf" nil)
             (vec "deltablue_o2_wasm32" "full" db "-O2" "wasm32" "obj" nil)
@@ -81,8 +81,8 @@
             (vec "pc_lib_o2_a64" "full1" pc "-O2" "aarch64-linux" "obj" (lib-flags))
             (vec "pc_lib_os_a64" "full1" pc "-Os" "aarch64-linux" "obj" (lib-flags))
             (vec "mini_os_a64" "full1" "bench/mini_alien.aln" "-Os" "aarch64-linux" "elf" nil)
-            (vec "deltablue_o1_a64" "full1" "bench/awfy/aln/DeltaBlue.aln" "-O1" "aarch64-linux" "elf" nil)
-            (vec "deltablue_os_a64" "full1" "bench/awfy/aln/DeltaBlue.aln" "-Os" "aarch64-linux" "elf" nil)
+            (vec "deltablue_o1_a64" "full1" "bench/perf_guard/awfy/DeltaBlue.aln" "-O1" "aarch64-linux" "elf" nil)
+            (vec "deltablue_os_a64" "full1" "bench/perf_guard/awfy/DeltaBlue.aln" "-Os" "aarch64-linux" "elf" nil)
             (vec "media_os_a64" "full1" media "-Os" "aarch64-linux" "obj" (media-flags))
             (vec "browser_web_wasm32" "full1" "examples/alien_browser/browser_wasm_web.aln" "-O1" "wasm32-web" "obj"
                  (browser-flags)))))
@@ -183,7 +183,7 @@
   ;; v3.0 developer-loop -O0 quick compiles.
   (def- compile-catalog-devloop () -> (list any)
     (list (vec "hello_o0_x64" "quick" "examples/hello_pure.aln" "-O0" "x86-64-linux" "elf" nil)
-          (vec "deltablue_o0_x64" "quick" "bench/awfy/aln/DeltaBlue.aln" "-O0" "x86-64-linux" "elf" nil)))
+          (vec "deltablue_o0_x64" "quick" "bench/perf_guard/awfy/DeltaBlue.aln" "-O0" "x86-64-linux" "elf" nil)))
 
   ;; ===========================================================================
   ;; Output format, size, memory, and invariant target lists
@@ -266,8 +266,8 @@
 
   ;; Developer-loop solo/warm compile probes: #(id tier kind src opt target extra-flags).
   (def devloop-runs () -> (list any)
-    (list (vec "deltablue_o2_x64_par" "full1" "par-compile" "bench/awfy/aln/DeltaBlue.aln" "-O2" "x86-64-linux" nil)
-          (vec "deltablue_o2_x64_warm" "full1" "warm-compile" "bench/awfy/aln/DeltaBlue.aln" "-O2" "x86-64-linux" nil)))
+    (list (vec "deltablue_o2_x64_par" "full1" "par-compile" "bench/perf_guard/awfy/DeltaBlue.aln" "-O2" "x86-64-linux" nil)
+          (vec "deltablue_o2_x64_warm" "full1" "warm-compile" "bench/perf_guard/awfy/DeltaBlue.aln" "-O2" "x86-64-linux" nil)))
 
   ;; ===========================================================================
   ;; Constants, ceilings, frozen workloads, and absolute byte-growth overrides
@@ -291,6 +291,20 @@
   ;; Frozen guard workload and catalog files tracked by SHA-256 in budgets.json `workloads`.
   (def frozen-workloads () -> (list str)
     (list "tools/scripts/perf_guard/catalog.aln"
+          "examples/hello_pure.aln"
+          "bench/mini_alien.aln"
+          "tests/multi_target/fixtures/leaf_cabi/pc.aln"
+          "bench/perf_guard/awfy/Bounce.aln"
+          "bench/perf_guard/awfy/DeltaBlue.aln"
+          "bench/perf_guard/awfy/List.aln"
+          "bench/perf_guard/awfy/Mandelbrot.aln"
+          "bench/perf_guard/awfy/NBody.aln"
+          "bench/perf_guard/awfy/Permute.aln"
+          "bench/perf_guard/awfy/Queens.aln"
+          "bench/perf_guard/awfy/Richards.aln"
+          "bench/perf_guard/awfy/Sieve.aln"
+          "bench/perf_guard/awfy/Storage.aln"
+          "bench/perf_guard/awfy/Towers.aln"
           "bench/perf_guard/maxrss.c"
           "bench/perf_guard/hot.aln"
           "bench/perf_guard/domain.aln"
@@ -363,7 +377,7 @@
   (def- runtime-catalog-tools-and-emit () -> (list any)
     (list (vec "startup_hello" "quick" "hello_elf" nil "plain" nil)
           (vec "startup_eval" "quick" "tool:alien-eval" (list "--eval" "(+ 1 2)") "plain" nil)
-          (vec "ir_verify_richards" "quick" "tool:alien-ir-verify" (list "--file" "@ROOT@/bench/awfy/aln/Richards.aln")
+          (vec "ir_verify_richards" "quick" "tool:alien-ir-verify" (list "--file" "@ROOT@/bench/perf_guard/awfy/Richards.aln")
                "plain" nil)
           (vec "app_alienpic_aot" "full" "emit_arm64"
                (list "@ROOT@/examples/alienpic/alienpic.aln" "@WORK@/alienpic_a64_aot.r@REP@.o"
@@ -386,17 +400,17 @@
 
   ;; AWFY runtime builds (reusing repetition-1 outputs where compile-catalog already builds the exact binary).
   (def- runtime-builds-awfy () -> (list any)
-    (list (vec "Permute" "bench/awfy/aln/Permute.aln" nil "elf" "")
-          (vec "Queens" "bench/awfy/aln/Queens.aln" nil "elf" "")
-          (vec "Richards" "bench/awfy/aln/Richards.aln" nil "elf" "richards_o2_x64")
-          (vec "DeltaBlue" "bench/awfy/aln/DeltaBlue.aln" nil "elf" "deltablue_o2_x64")
-          (vec "NBody" "bench/awfy/aln/NBody.aln" nil "elf" "")
-          (vec "Sieve" "bench/awfy/aln/Sieve.aln" nil "elf" "")
-          (vec "Bounce" "bench/awfy/aln/Bounce.aln" nil "elf" "")
-          (vec "List" "bench/awfy/aln/List.aln" nil "elf" "")
-          (vec "Mandelbrot" "bench/awfy/aln/Mandelbrot.aln" nil "elf" "")
-          (vec "Storage" "bench/awfy/aln/Storage.aln" nil "elf" "")
-          (vec "Towers" "bench/awfy/aln/Towers.aln" nil "elf" "")))
+    (list (vec "Permute" "bench/perf_guard/awfy/Permute.aln" nil "elf" "")
+          (vec "Queens" "bench/perf_guard/awfy/Queens.aln" nil "elf" "")
+          (vec "Richards" "bench/perf_guard/awfy/Richards.aln" nil "elf" "richards_o2_x64")
+          (vec "DeltaBlue" "bench/perf_guard/awfy/DeltaBlue.aln" nil "elf" "deltablue_o2_x64")
+          (vec "NBody" "bench/perf_guard/awfy/NBody.aln" nil "elf" "")
+          (vec "Sieve" "bench/perf_guard/awfy/Sieve.aln" nil "elf" "")
+          (vec "Bounce" "bench/perf_guard/awfy/Bounce.aln" nil "elf" "")
+          (vec "List" "bench/perf_guard/awfy/List.aln" nil "elf" "")
+          (vec "Mandelbrot" "bench/perf_guard/awfy/Mandelbrot.aln" nil "elf" "")
+          (vec "Storage" "bench/perf_guard/awfy/Storage.aln" nil "elf" "")
+          (vec "Towers" "bench/perf_guard/awfy/Towers.aln" nil "elf" "")))
 
   ;; Kernel, RSS, actor, startup, and emit tool builds.
   (def- runtime-builds-apps () -> (list any)

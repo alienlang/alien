@@ -15,6 +15,7 @@
 (import sh :as sh)
 (import str :as s)
 (import sjson :as js)
+(import perf_guard.measure :as pgm)
 
 ;; Prints CLI usage help text.
 (def- print-usage () -> i64 !io
@@ -166,15 +167,19 @@
 
 ;; Builds argv for check_perf_guard.aln for one bisect evaluation step.
 ;; Passes --allow-unbudgeted --skip-workload-check so bisect works cleanly across v2->v3 commit boundaries,
-;; and --stage2-solo whenever heavy is set so bisecting Stage-2 RSS never mixes 3-core and solo measurements.
-(def- guard-argv ((gscript str) (mode str) (heavy bool) (only str) (json-out str)) -> (list str)
-  (let* ((base (list "./build/alien-run" "--lib-dir" "lib" gscript (cat "--" mode)
+;; --awfy-dir <staged>/awfy so pre-v3.0.9 commits measure exact frozen AWFY sources without writing AWFY
+;; files into the checkout, and --stage2-solo whenever heavy is set.
+(def- guard-argv ((gscript str) (mode str) (heavy bool) (only str) (json-out str)) -> (list str) !fs-ro
+  (let* ((staged-awfy (cat (sh/dirname gscript) "/awfy"))
+         (base (list "./build/alien-run" "--lib-dir" "lib" gscript (cat "--" mode)
                      "--allow-unbudgeted" "--skip-workload-check"))
-         (with-h (if heavy (append base (list "--heavy" "--stage2-solo")) base))
+         (with-awfy (if (sh/dir-p staged-awfy) (append base (list "--awfy-dir" staged-awfy)) base))
+         (with-h (if heavy (append with-awfy (list "--heavy" "--stage2-solo")) with-awfy))
          (with-only (if (equal only "") with-h (append with-h (list "--only" only)))))
     (append with-only (list "--json-out" json-out))))
 
 ;; Executes one bisect step: unconditionally rebuilds all tools with make -B, runs guard, judges metric.
+;; AWFY staging stays outside the moving checkout (never writing into bench/perf_guard/awfy/).
 (def- run-step ((o any)) -> i64 (!io !fs-ro !fs !exec !try)
   (let* ((metric (get o "metric"))
          (thresh (get o "threshold"))
@@ -199,7 +204,7 @@
                 (gv (exec-guard-metric gscript mode heavy only jout metric))
                 (grc (at gv 0))
                 (val (at gv 1))
-                (_rm (sh/rm-rf wdir)))
+                (_rm (xa-try (lambda () -> any (sh/rm-rf wdir)))))
            (cond
              ((or (fx= grc 2) (fx< val 0))
               (progn
@@ -214,13 +219,75 @@
                 (print (cat "[BISECT] BAD: " metric " = " (s/fmt-commas val) " > " (s/fmt-commas thresh)))
                 1))))))))
 
-;; Stages bisect_perf_guard.aln, check_perf_guard.aln, and perf_guard/ outside the moving checkout.
+;; Extracts expected filename -> sha256 map strictly for the exact 11 canonical AWFY filenames (ignoring any
+;; alias or traversal entries in budgets.json workloads). Returns nil if any canonical entry is missing.
+(def- awfy-canon-shas ((names (list str)) (wl any) (acc any)) -> any
+  (cond
+    ((null names) acc)
+    ((let* ((n (car names))
+            (v (get wl (cat "bench/perf_guard/awfy/" n))))
+       (and (stringp v) (fx= (len v) 64)))
+     (awfy-canon-shas (cdr names) wl (put acc (car names) (get wl (cat "bench/perf_guard/awfy/" (car names))))))
+    (t nil)))
+
+;; Loads the pinned SHA-256 digests for the exact 11 canonical AWFY files from bench/perf_guard/budgets.json.
+(def- load-pinned-awfy-shas () -> any (!fs-ro !try)
+  (let ((tr (xa-try (lambda () -> str (read-file "bench/perf_guard/budgets.json")))))
+    (if (not (eq (at tr 0) 'ok))
+      nil
+      (let ((d (js/decode (at tr 1))))
+        (if (and (eq (car d) 'ok) (mapp (cdr d)) (mapp (get (cdr d) "workloads")))
+          (awfy-canon-shas (pgm/canonical-awfy-files) (get (cdr d) "workloads") (make-map))
+          nil)))))
+
+;; Strictly resolves canonical existing directory path via realpath -e -z; returns "" on any failure (fail-closed).
+(def- canon-dir-strict ((p str)) -> str (!fs-ro !exec !try)
+  (let* ((r (sh/exec-cmd (list "realpath" "-e" "-z" "--" p) ""))
+         (o (at r 1))
+         (n (len o)))
+    (if (and (fx= (at r 0) 0) (fx> n 1) (fx= (at o (fx- n 1)) 0)) (sub o 0 (fx- n 1)) "")))
+
+;; True when canonical path cp is equal to or nested inside canonical directory cr.
+(def- canon-inside-p ((cp str) (cr str)) -> bool
+  (or (equal cp cr) (s/starts-with cp (cat cr "/"))))
+
+;; Creates and returns a CANONICAL private staging directory strictly outside canonical checkout root
+;; (never returning a symlinked alias inside root, and failing closed with "" if realpath cannot prove separation).
+(def- mk-out-of-tree-stage-dir ((root str)) -> str (!io !fs-ro !fs !exec !try)
+  (let ((cr (canon-dir-strict root)))
+    (if (equal cr "")
+      ""
+      (let* ((d0 (sh/mktemp-dir "alien-bisect-stage-"))
+             (cd0 (canon-dir-strict d0)))
+        (if (and (not (equal cd0 "")) (not (canon-inside-p cd0 cr)))
+          cd0
+          (progn
+            (xa-try (lambda () -> any (sh/rm-rf d0)))
+            (let* ((r (sh/exec-cmd (list "mktemp" "-d" "/tmp/alien-bisect-stage-XXXXXX") ""))
+                   (d1 (if (fx= (at r 0) 0) (s/trim (at r 1)) ""))
+                   (cd1 (if (equal d1 "") "" (canon-dir-strict d1))))
+              (cond
+                ((equal cd1 "") (progn (if (equal d1 "") nil (xa-try (lambda () -> any (sh/rm-rf d1)))) ""))
+                ((canon-inside-p cd1 cr) (progn (xa-try (lambda () -> any (sh/rm-rf cd1))) ""))
+                (t cd1)))))))))
+
+;; Stages bisect_perf_guard.aln, check_perf_guard.aln, perf_guard/, and SHA-256-verified vendored AWFY files
+;; strictly outside the moving checkout so bisecting across pre-v3.0.9 commits preserves exact frozen AWFY inputs.
 (def- stage-driver-scripts () -> str (!io !fs-ro !fs !exec !try)
-  (let* ((sdir (sh/mktemp-dir "alien-bisect-stage-"))
-         (r (sh/exec-cmd (list "cp" "-R" "tools/scripts/bisect_perf_guard.aln"
-                               "tools/scripts/check_perf_guard.aln"
-                               "tools/scripts/perf_guard" sdir) "")))
-    (if (fx= (at r 0) 0) sdir "")))
+  (let* ((root (or (sh/cwd) "."))
+         (sdir (mk-out-of-tree-stage-dir root)))
+    (if (equal sdir "")
+      ""
+      (let* ((r (sh/exec-cmd (list "cp" "-R" "tools/scripts/bisect_perf_guard.aln"
+                                   "tools/scripts/check_perf_guard.aln"
+                                   "tools/scripts/perf_guard" sdir) ""))
+             (shas (load-pinned-awfy-shas))
+             (aw-ok (if (and (fx= (at r 0) 0) (mapp shas))
+                      (pgm/bisect-stage-awfy "." (cat sdir "/awfy") shas)
+                      nil)))
+        (if (and (fx= (at r 0) 0) aw-ok)
+          sdir
+          (progn (xa-try (lambda () -> any (sh/rm-rf sdir))) ""))))))
 
 ;; Builds argv for git bisect run invoking the staged step runner outside the moving checkout.
 (def- step-runner-argv ((o any) (sdir str)) -> (list str)
