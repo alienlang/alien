@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 102 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 104 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -280,65 +280,59 @@ fn xa_r5a_dup_s4_full(vd: Val, c: Val, acc: Val) -> Val {
     cons(xa_r4a_r2(1308888064, vd, 14), a0)
 }
 
-/// Hoist exact 32-bit JPEG BT.601 constants into v20..v23, v25 (.4s): 91881, -22554, -46802, 116130, 32768.
+/// Hoist exact 16-bit JPEG BT.601 constants into v20..v23 (.8h): 13172 (R), -7471 (B), -22554 (G cb), 18734 (G cr).
 // local
 fn xa_r5a_hoist_jpeg_ycc(acc: Val) -> Val {
-    let __th_1 = acc;
-    let __th_2 = xa_r5a_dup_s4_full(20, 91881, __th_1);
-    let __th_3 = xa_r5a_dup_s4_full(21, -22554, __th_2);
-    let __th_4 = xa_r5a_dup_s4_full(22, -46802, __th_3);
-    let __th_5 = xa_r5a_dup_s4_full(23, 116130, __th_4);
-    xa_r5a_dup_s4_full(25, 32768, __th_5)
+    xa_sba_s("mz 14 13172 0;q3 20 14;movn 14 7470 0;q3 21 14;movn 14 22553 0;q3 22 14;mz 14 18734 0;q3 23 14", acc)
 }
 
-/// Fancy 4:2:0 chroma upsample (8+2 bytes at [r0] & [r1] -> 16 u16 pixels in v_lo.8h & v_hi.8h; optional -128 if sub128).
-/// Clobbers v0, v1, v28, v29, v30, v31; uses hoisted v27 = 8 (8h), v26 = 128 (8h), v24 = odd-bias delta (8h, when sub128). Preserves v2!
+/// Fancy 4:2:0 chroma upsample (8+2 bytes at [r0] & [r1] -> 16 u16/s16 pixels in v_lo.8h & v_hi.8h; optional -128 if sub128).
+/// When sub128 is true (JPEG), uses hoisted v26.8b=3, v25.8h=3, v27.8h=-2040/-2041, v24.8h=-1/+1 and post-indexes r0,r1 by +8.
 // local
 fn xa_r5a_fancy_ch(r0: Val, r1: Val, v_lo: Val, v_hi: Val, sub128: Val, acc: Val) -> Val {
-    let a0 = {
+    if al_truthy(&(sub128)) {
+        let __th_1 = acc;
+        let __th_2 = cons(xa_r4a_r2(4232060928, 0, r0), __th_1);
+        let __th_3 = cons(xa_r4a_r2(4232060928, 1, r1), __th_2);
+        let __th_4 = xa_sba_s("r3 773898240 30 0 26;r3 773853184 30 30 1", __th_3);
+        let __th_5 = cons(xa_r4a_r2(4232086528, 0, r0), __th_4);
+        let __th_6 = cons(xa_r4a_r2(4232086528, 1, r1), __th_5);
+        let __th_7 = xa_sba_s("r3 773898240 28 0 26;r3 773853184 28 28 1;v-ext 29 28 30 2;ru 1847486429;v-mov 31 27;r3 1314952192 31 29 25;v-add h8 28 31 28;r2 1327236096 28 28;v-add h8 30 31 30;v-add h8 30 30 24;r2 1327236096 30 30", __th_6);
+        let __th_8 = cons(xa_r4a_r3(1312831488, v_lo, 28, 30), __th_7);
+        cons(xa_r4a_r3(1312847872, v_hi, 28, 30), __th_8)
+    } else {
         let __th_1 = acc;
         let __th_2 = cons(vec![sym("ldr-d"), 0, r0, 0], __th_1);
         let __th_3 = cons(vec![sym("ldr-d"), 1, r1, 0], __th_2);
         let __th_4 = xa_sba_s("q1 0 0;q1 1 1;v-add h8 28 0 0;v-add h8 28 28 0;v-add h8 28 28 1", __th_3);
         let __th_5 = cons(vec![sym("add-i"), 14, r0, 2], __th_4);
         let __th_6 = cons(vec![sym("add-i"), 15, r1, 2], __th_5);
-        xa_sba_s("ldr-d 0 14 0;ldr-d 1 15 0;q1 0 0;q1 1 1;v-add h8 30 0 0;v-add h8 30 30 0;v-add h8 30 30 1;v-ext 29 28 30 2;ru 1847486429;v-add h8 31 29 29;v-add h8 31 31 29;v-add h8 31 31 27;v-add h8 28 31 28;r2 1864107008 28 28;v-add h8 30 31 30", __th_6)
-    };
-    let a1 = if al_truthy(&(sub128)) {
-        xa_sba_s("v-add h8 30 30 24;r2 1864107008 30 30", a0)
-    } else {
-        cons(xa_r4a_r2(1864107008, 30, 30), a0)
-    };
-    let a2 = {
-        let __th_1 = a1;
-        let __th_2 = cons(xa_r4a_r3(1312831488, v_lo, 28, 30), __th_1);
-        cons(xa_r4a_r3(1312847872, v_hi, 28, 30), __th_2)
-    };
-    if al_truthy(&(sub128)) {
-        let __th_1 = a2;
-        let __th_2 = cons(vec![sym("v-sub"), sym("h8"), v_lo, v_lo, 26], __th_1);
-        cons(vec![sym("v-sub"), sym("h8"), v_hi, v_hi, 26], __th_2)
-    } else {
-        a2
+        let __th_7 = xa_sba_s("ldr-d 0 14 0;ldr-d 1 15 0;q1 0 0;q1 1 1;v-add h8 30 0 0;v-add h8 30 30 0;v-add h8 30 30 1;v-ext 29 28 30 2;ru 1847486429;v-add h8 31 29 29;v-add h8 31 31 29;v-add h8 31 31 27;v-add h8 28 31 28;r2 1864107008 28 28;v-add h8 30 31 30;r2 1864107008 30 30", __th_6);
+        let __th_8 = cons(xa_r4a_r3(1312831488, v_lo, 28, 30), __th_7);
+        cons(xa_r4a_r3(1312847872, v_hi, 28, 30), __th_8)
     }
 }
 
-/// Convert 8 pixels (vy.8h, vcb.8h signed, vcr.8h signed) -> R/G/B in v28/v29/v30 (.8h) via native s4 mla + uzp2.8h!
-/// Hoisted .4s constants: v20=91881, v21=-22554, v22=-46802, v23=116130, v25=32768. Zero sshr, zero sqxtn, bit-exact!
+/// Convert 8 pixels (vy.8h, vcb.8h signed, vcr.8h signed) -> R/G/B in v28/v29/v30 (.8h), bit-exact across all 256^3 triples!
+/// Uses 8-wide sqrdmulh.8h for R/B and smull/smlal+rshrn #16 for G; hoisted .8h: v20=13172, v21=-7471, v22=-22554, v23=18734.
 // local
 fn xa_r5a_jpeg_ycc8(vy: Val, vcb: Val, vcr: Val, acc: Val) -> Val {
     let __th_1 = acc;
-    let __th_2 = cons(xa_r4a_r2(789619712, 2, vy), __th_1);
-    let __th_3 = xa_sba_s("r2 1328567296 2 2;a 2 2 25", __th_2);
-    let __th_4 = cons(xa_r4a_r2(252748800, 3, vcb), __th_3);
-    let __th_5 = cons(xa_r4a_r2(252748800, 31, vcr), __th_4);
-    let __th_6 = xa_sba_s("v-mov 28 2;p0 28 31 20;v-mov 29 2;p0 29 3 21;p0 29 31 22;v-mov 30 2;p0 30 3 23", __th_5);
-    let __th_7 = cons(xa_r4a_r2(1863361536, 2, vy), __th_6);
-    let __th_8 = xa_sba_s("r2 1328567296 2 2;a 2 2 25", __th_7);
-    let __th_9 = cons(xa_r4a_r2(1326490624, 31, vcr), __th_8);
-    let __th_10 = xa_sba_s("v-mov 3 2;p0 3 31 20;r3 1312839680 28 28 3", __th_9);
-    let __th_11 = cons(xa_r4a_r2(1326490624, 3, vcb), __th_10);
-    xa_sba_s("m 31 31 22;p0 31 3 21;a 31 31 2;r3 1312839680 29 29 31;p0 2 3 23;r3 1312839680 30 30 2", __th_11)
+    let __th_2 = cons(xa_r4a_r3(1851831296, 28, vcr, 20), __th_1);
+    let __th_3 = cons(vec![sym("v-add"), sym("h8"), 28, 28, vcr], __th_2);
+    let __th_4 = cons(vec![sym("v-add"), sym("h8"), 28, 28, vy], __th_3);
+    let __th_5 = cons(xa_r4a_r3(1851831296, 30, vcb, 21), __th_4);
+    let __th_6 = cons(vec![sym("v-add"), sym("h8"), 30, 30, vcb], __th_5);
+    let __th_7 = cons(vec![sym("v-add"), sym("h8"), 30, 30, vcb], __th_6);
+    let __th_8 = cons(vec![sym("v-add"), sym("h8"), 30, 30, vy], __th_7);
+    let __th_9 = cons(xa_r4a_r3(241221632, 2, vcb, 22), __th_8);
+    let __th_10 = cons(xa_r4a_r3(241205248, 2, vcr, 23), __th_9);
+    let __th_11 = xa_sba_s("r2 252742656 29 2", __th_10);
+    let __th_12 = cons(xa_r4a_r3(1314963456, 2, vcb, 22), __th_11);
+    let __th_13 = cons(xa_r4a_r3(1314947072, 2, vcr, 23), __th_12);
+    let __th_14 = xa_sba_s("r2 1326484480 29 2", __th_13);
+    let __th_15 = cons(vec![sym("v-sub"), sym("h8"), 29, 29, vcr], __th_14);
+    cons(vec![sym("v-add"), sym("h8"), 29, 29, vy], __th_15)
 }
 
 /// Convert 8 pixels (vy.8h, vu.8h, vv.8h unsigned) -> R/G/B in v28/v29/v30 (8h) using exact 32b VP8 ITU-R BT.601!
@@ -388,14 +382,14 @@ fn xa_r5a_color_onto(acc: Val) -> Val {
     let __th_1 = acc;
     let __th_2 = xa_sba_s("l .Lq11;ci 4 20;bc lo .Lq2;si 6 4 4;ub 6 6 4 63;ub 6 6 60 59;cz 6 .Lq2;ub 7 15 0 3;ub 8 15 4 27;ci 5 11;bc eq .Lq12;ci 5 12;bc eq .Lq13;ci 5 15;bc eq .Lq14;ci 5 14;bc eq .Lq15;b .Lq2;l .Lq13;lx 9 3 8;lx 10 3 16;lx 11 3 24;lx 3 3 0;b .Lq16;l .Lq12;mr 9 3;ci 7 1;bc ne .Lq17;ar 9 3 8;b .LqQ;l .Lq17;ci 7 2;bc ne .LqQ;sr 9 3 8;l .LqQ;al 10 3 8 3;al 11 9 8 3;l .Lq16;ai 1 1 6;ai 2 2 2;mr 12 6", __th_1);
     let __th_3 = xa_r5a_hoist_jpeg_ycc(__th_2);
-    let __th_4 = xa_sba_s("mz 14 128 0;q3 26 14;mz 14 8 0;movn 13 0 0;ci 7 3;bc ne .Lq18;mz 14 7 0;mz 13 1 0;l .Lq18;q3 27 14;q3 24 13;l .Lq19", __th_3);
+    let __th_4 = xa_sba_s("mz 14 3 0;q8 26 14;q3 25 14;movn 14 2039 0;movn 13 0 0;ci 7 3;bc ne .Lq18;movn 14 2040 0;mz 13 1 0;l .Lq18;q3 27 14;q3 24 13;l .Lq19", __th_3);
     let __th_5 = xa_r5a_fancy_ch(3, 9, 4, 5, true, __th_4);
     let __th_6 = xa_r5a_fancy_ch(10, 11, 6, 7, true, __th_5);
     let __th_7 = xa_sba_s("q7 0 2;q5 1 0;q1 0 0", __th_6);
     let __th_8 = xa_r5a_jpeg_ycc8(0, 4, 6, __th_7);
     let __th_9 = xa_sba_s("q2 16 28;q2 17 29;q2 18 30", __th_8);
     let __th_10 = xa_r5a_jpeg_ycc8(1, 5, 7, __th_9);
-    let __th_11 = xa_sba_s("q6 16 28;q6 17 29;q6 18 30;ru 1285505072;ai 3 3 8;ai 9 9 8;ai 10 10 8;ai 11 11 8;si 12 12 16;nz 12 .Lq19;mr 0 6;b .Lq9;l .Lq15;lx 9 3 8;lx 10 3 16;lx 11 3 24;lx 3 3 0;b .Lq1a;l .Lq14;mr 9 3;ci 7 1;bc ne .Lq1b;ar 9 3 8;b .LqR;l .Lq1b;ci 7 2;bc ne .LqR;sr 9 3 8;l .LqR;al 14 8 8 2;ar 14 14 14;ar 10 3 14;ar 11 9 14;l .Lq1a;ai 1 1 8;ai 2 2 2;mr 12 6;mz 14 19077 0;v-dup-gpr h8 20 14;mz 14 26149 0;v-dup-gpr h8 21 14;mz 14 6419 0;v-dup-gpr h8 22 14;mz 14 13320 0;v-dup-gpr h8 23 14;mz 14 282 0;v-dup-gpr h8 24 14;mz 14 51302 0;v-dup-gpr h8 25 14;mz 14 8708 0;v-dup-gpr h8 26 14;mz 14 47851 0;v-dup-gpr h8 2 14;mz 14 8 0;v-dup-gpr h8 27 14;ru 1325918195;l .Lq1c;ci 7 3;bc eq .Lq1d", __th_10);
+    let __th_11 = xa_sba_s("q6 16 28;q6 17 29;q6 18 30;ru 1285505072;si 12 12 16;nz 12 .Lq19;mr 0 6;b .Lq9;l .Lq15;lx 9 3 8;lx 10 3 16;lx 11 3 24;lx 3 3 0;b .Lq1a;l .Lq14;mr 9 3;ci 7 1;bc ne .Lq1b;ar 9 3 8;b .LqR;l .Lq1b;ci 7 2;bc ne .LqR;sr 9 3 8;l .LqR;al 14 8 8 2;ar 14 14 14;ar 10 3 14;ar 11 9 14;l .Lq1a;ai 1 1 8;ai 2 2 2;mr 12 6;mz 14 19077 0;v-dup-gpr h8 20 14;mz 14 26149 0;v-dup-gpr h8 21 14;mz 14 6419 0;v-dup-gpr h8 22 14;mz 14 13320 0;v-dup-gpr h8 23 14;mz 14 282 0;v-dup-gpr h8 24 14;mz 14 51302 0;v-dup-gpr h8 25 14;mz 14 8708 0;v-dup-gpr h8 26 14;mz 14 47851 0;v-dup-gpr h8 2 14;mz 14 8 0;v-dup-gpr h8 27 14;ru 1325918195;l .Lq1c;ci 7 3;bc eq .Lq1d", __th_10);
     let __th_12 = xa_r5a_fancy_ch(3, 9, 4, 5, None, __th_11);
     let __th_13 = xa_r5a_fancy_ch(10, 11, 6, 7, None, __th_12);
     let __th_14 = xa_sba_s("b .Lq1e;l .Lq1d;ai 14 3 1;ldr-d 4 14 0;ai 15 10 1;ldr-d 6 15 0;ru 1308899460;ru 1309030598;q5 5 4;q1 4 4;q5 7 6;q1 6 6;l .Lq1e;q7 0 2;q5 1 0;q1 0 0", __th_13);
@@ -432,48 +426,98 @@ fn xa_r5a_jdec_refill_ex(pfx: Val, send_off: Val, acc: Val) -> Val {
     cons(vec![sym("lbl"), lok], __th_2)
 }
 
-/// Emit inline 32-bit SWAR JPEG refill for `.Lq1f` (send_ptr at [sp+536]).
+/// Emit inline 48-bit (6-byte) 64-bit-SWAR JPEG refill for `.Lq1f` (`x23 = send - 8`, `x12 = 0x0101..01`, `x13 = 0x8080..80`).
+/// Refills whenever `bc <= 16` so fast path guarantees `bc >= 17` (6 bytes loaded via 8B `ldr x0`, strictly within `x22 <= send - 8`).
+// local
+fn xa_r5a_jdec_refill_48_body(lsl: Val, lok: Val, acc: Val) -> Val {
+    let __th_1 = acc;
+    let __th_2 = xa_sba_s("cr 22 23", __th_1);
+    let __th_3 = cons(vec![sym("bcond"), "hi", lsl], __th_2);
+    let __th_4 = xa_sba_s("lx 0 22 0;ru 3670019072;ub 0 0 16 63;mvn-r 6 0;sr 6 6 12;and-r 6 6 0;and-r 6 6 13", __th_3);
+    let __th_5 = cons(vec![sym("cbnz"), 6, lsl], __th_4);
+    let __th_6 = xa_sba_s("mz 1 16 0;sr 1 1 25;lv 0 0 1;or 24 24 0;ai 25 25 48;ai 22 22 6", __th_5);
+    let __th_7 = cons(vec![sym("b"), lok], __th_6);
+    let __th_8 = cons(vec![sym("lbl"), lsl], __th_7);
+    xa_sba_s("lx 2 31 536;bl .Lqm", __th_8)
+}
+
+/// Emit inline 48-bit SWAR JPEG refill for `.Lq1f` (send_ptr at [sp+536], triggers when `bc <= 12` so `bc_new <= 60`).
 // local
 fn xa_r5a_jdec_refill(pfx: Val, acc: Val) -> Val {
-    xa_r5a_jdec_refill_ex(pfx, 536, acc)
+    let lok = concat(pfx, "_ok");
+    let lsl = concat(pfx, "_sl");
+    let __th_1 = acc;
+    let __th_2 = xa_sba_s("ci 25 12", __th_1);
+    let __th_3 = cons(vec![sym("bcond"), "hi", lok], __th_2);
+    let __th_4 = xa_r5a_jdec_refill_48_body(lsl, lok, __th_3);
+    cons(vec![sym("lbl"), lok], __th_4)
 }
 
 /// Emit inline 1..16-bit canonical JPEG Huffman slow decode from MSB-aligned x24 (tbl-off=0 for DC, 512 for AC).
+/// Ensures `bc >= 16` while preserving `bc <= 60` and computes `slow_ptr` directly from `x21` + `[sp+624]` (zero per-block spill).
 // local
 fn xa_r5a_jdec_slow(tbl_off: Val, pfx: Val, lgot: Val, acc: Val) -> Val {
     let llp = concat(pfx, "_lp");
     let lnx = concat(pfx, "_nx");
-    let __th_1 = xa_r5a_jdec_refill(concat(pfx, "_r"), acc);
-    let __th_2 = xa_sba_s("lx 11 31 664", __th_1);
-    let __th_3 = cons(vec![sym("add-i"), 11, 11, tbl_off], __th_2);
-    let __th_4 = xa_sba_s("mz 6 1 0", __th_3);
-    let __th_5 = cons(vec![sym("lbl"), llp], __th_4);
-    let __th_6 = xa_sba_s("ci 6 16;bc hi .Lq1;cr 6 25;bc hi .Lq1;si 2 6 1;al 2 11 2 2;lw 9 2 0;sb 9 9 0 31;mz 1 64 0;sr 1 1 6;lsrv 0 24 1;cr 0 9", __th_5);
-    let __th_7 = cons(vec![sym("bcond"), "ge", lnx], __th_6);
-    let __th_8 = xa_sba_s("lv 24 24 6;sr 25 25 6;lw 9 2 64;sb 9 9 0 31;ar 0 0 9;ci 0 0;bc lt .Lq1;ci 0 255;bc hi .Lq1;ar 0 11 0;lb 0 0 128", __th_7);
-    let __th_9 = cons(vec![sym("b"), lgot], __th_8);
-    let __th_10 = cons(vec![sym("lbl"), lnx], __th_9);
-    let __th_11 = xa_sba_s("ai 6 6 1", __th_10);
-    cons(vec![sym("b"), llp], __th_11)
+    let lok = concat(pfx, "_rok");
+    let lsl = concat(pfx, "_rsl");
+    let lcy = concat(pfx, "_cy");
+    let __th_1 = acc;
+    let __th_2 = xa_sba_s("ci 25 16", __th_1);
+    let __th_3 = cons(vec![sym("bcond"), "hs", lok], __th_2);
+    let __th_4 = xa_sba_s("ci 25 12", __th_3);
+    let __th_5 = cons(vec![sym("bcond"), "hi", lsl], __th_4);
+    let __th_6 = xa_r5a_jdec_refill_48_body(lsl, lok, __th_5);
+    let __th_7 = cons(vec![sym("lbl"), lok], __th_6);
+    let __th_8 = xa_sba_s("add-i12 11 21 4;lx 2 31 624", __th_7);
+    let __th_9 = cons(vec![sym("cbz"), 2, lcy], __th_8);
+    let __th_10 = xa_sba_s("ai 11 11 1024", __th_9);
+    let __th_11 = cons(vec![sym("lbl"), lcy], __th_10);
+    let __th_12 = cons(vec![sym("add-i"), 11, 11, (512 + tbl_off)], __th_11);
+    let __th_13 = xa_sba_s("mz 6 1 0", __th_12);
+    let __th_14 = cons(vec![sym("lbl"), llp], __th_13);
+    let __th_15 = xa_sba_s("ci 6 16;bc hi .Lq1;cr 6 25;bc hi .Lq1;si 2 6 1;al 2 11 2 2;lw 9 2 0;sb 9 9 0 31;neg-r 1 6;lsrv 0 24 1;cr 0 9", __th_14);
+    let __th_16 = cons(vec![sym("bcond"), "ge", lnx], __th_15);
+    let __th_17 = xa_sba_s("lv 24 24 6;sr 25 25 6;lw 9 2 64;sb 9 9 0 31;ar 0 0 9;ci 0 0;bc lt .Lq1;ci 0 255;bc hi .Lq1;ar 0 11 0;lb 0 0 128", __th_16);
+    let __th_18 = cons(vec![sym("b"), lgot], __th_17);
+    let __th_19 = cons(vec![sym("lbl"), lnx], __th_18);
+    let __th_20 = xa_sba_s("ai 6 6 1", __th_19);
+    cons(vec![sym("b"), llp], __th_20)
 }
 
-/// Emit AArch64 Baseline JPEG DC + AC Huffman decode into s16[64] at [sp+256..383] (sets x17=has_ac, x14=bs, [sp+672]=dc0).
+/// Emit compact `bs == 1` (1/8 thumbnail) AC skip loop (`x16 = k - 64`) so full/1/2/1/4 AC hot path never checks `x14 == 1`.
+// local
+fn xa_r5a_jdec_ac_skip1(acc: Val) -> Val {
+    let __th_1 = acc;
+    let __th_2 = xa_sba_s("l .Lq6k", __th_1);
+    let __th_3 = xa_r5a_jdec_refill(".Lq6l", __th_2);
+    let __th_4 = xa_sba_s("ci 25 10;bc lo .Lq6m;ub 0 24 54 63;ldr-rw 0 10 0 1;ub 1 0 0 4;subs-r 25 25 1;bc lo .Lq1;lv 24 24 1;tbz 0 5 .Lq6n;ub 6 0 6 9;adds-r 16 16 6;bc ge .Lq1;b .Lq6o;l .Lq6m", __th_3);
+    let __th_5 = xa_r5a_jdec_slow(512, ".Lq6p", ".Lq6q", __th_4);
+    let __th_6 = xa_sba_s("l .Lq6n;cz 0 .Lq6m;ub 0 0 6 31;l .Lq6q;cz 0 .Lqp;ci 0 240;bc ne .Lq6r;adds-i 16 16 16;bc gt .Lq1;bc eq .Lqp;b .Lq6k;l .Lq6r;ub 9 0 0 3;cz 9 .Lq1;ci 9 11;bc hi .Lq1;ub 6 0 4 7;adds-r 16 16 6;bc ge .Lq1", __th_5);
+    let __th_7 = xa_r5a_jdec_refill(".Lq6s", __th_6);
+    xa_sba_s("cr 9 25;bc hi .Lq1;lv 24 24 9;sr 25 25 9;l .Lq6o;adds-i 16 16 1;bc lt .Lq6k;b .Lqp", __th_7)
+}
+
+/// Emit AArch64 Baseline JPEG DC + AC Huffman decode into s16[64] at [x8+0..127] (entry: x14=bs, x15=qzz, x10=htab_dc).
+/// Sets x17=sparsity mask (bit 6=row>=4, bit 3=col>=4), x27=dc0, x16=k-64; 25-insn hot AC loop with 48-bit refill.
 // local
 fn xa_r5a_jdec_huff(acc: Val) -> Val {
     let __th_1 = acc;
-    let __th_2 = xa_sba_s("mz 17 0 0;lx 14 31 752;ci 14 1;bc eq .Lq1g;v-movi0 0;mr 6 8;ru 2894135488;ru 2894135488;ru 2894135488;ru 2894135488;l .Lq1g", __th_1);
+    let __th_2 = xa_sba_s("mz 17 0 0", __th_1);
     let __th_3 = xa_r5a_jdec_refill(".Lq5r", __th_2);
-    let __th_4 = xa_sba_s("ci 25 10;bc lo .LqS;ub 0 24 54 63;lx 11 31 656;ldr-rw 0 11 0 1;cbz 0 .LqS;ub 1 0 0 4;cr 1 25;bc hi .Lq1;lslv 24 24 1;sr 25 25 1;ub 6 0 5 5;cbz 6 .Lq1h;ub 0 0 10 31;si 0 0 2048;b .LqT;l .LqS", __th_3);
+    let __th_4 = xa_sba_s("ci 25 10;bc lo .LqS;ub 0 24 54 63;ldr-rw 0 10 0 1;ub 1 0 0 4;subs-r 25 25 1;bc lo .Lq1;lv 24 24 1;tbz 0 5 .Lq1h;ub 0 0 10 31;si 0 0 2048;b .LqT;l .LqS", __th_3);
     let __th_5 = xa_r5a_jdec_slow(0, ".Lq5s", ".Lq1i", __th_4);
-    let __th_6 = xa_sba_s("l .Lq1h;ub 0 0 6 31;l .Lq1i;ci 0 11;bc hi .Lq1;cbz 0 .LqT;mr 9 0", __th_5);
+    let __th_6 = xa_sba_s("l .Lq1h;cz 0 .LqS;ub 0 0 6 31;l .Lq1i;ci 0 11;bc hi .Lq1;cz 0 .LqT;mr 9 0", __th_5);
     let __th_7 = xa_r5a_jdec_refill(".Lq5t", __th_6);
-    let __th_8 = xa_sba_s("cr 9 25;bc hi .Lq1;mz 1 64 0;sr 1 1 9;lsrv 0 24 1;ci 24 0;bc lt .Lq1j;r3 2854223872 2 31 24;lsrv 2 2 1;sr 0 31 2;l .Lq1j;lslv 24 24 9;sr 25 25 9;l .LqT;lx 7 31 624;ai 11 31 592;al 11 11 7 3;lx 2 11 0;ar 0 0 2;sx 0 11 0;lx 15 31 648;ldr-h 2 15 2;sb 2 2 0 15;mul 0 0 2;sx 0 31 672;str-h 0 8 0;mz 16 1 0;lx 10 31 656;add-i12 10 10 1;l .LqU;ci 16 64;bc hs .Lqp", __th_7);
-    let __th_9 = xa_r5a_jdec_refill(".Lq5u", __th_8);
-    let __th_10 = xa_sba_s("ci 25 10;bc lo .LqV;ub 0 24 54 63;ldr-rw 0 10 0 1;cbz 0 .LqV;ub 1 0 0 4;cr 1 25;bc hi .Lq1;lslv 24 24 1;sr 25 25 1;ub 6 0 5 5;cbz 6 .Lq1k;ub 6 0 6 9;ar 16 16 6;ci 16 64;bc hs .Lq1;ub 0 0 10 31;si 0 0 2048;b .Lq1l;l .LqV", __th_9);
+    let __th_8 = xa_sba_s("cr 9 25;bc hi .Lq1;neg-r 1 9;lsrv 0 24 1;mvn-r 2 24;lsrv 2 2 1;ci 24 0;csneg 0 0 2 \"lt\";lv 24 24 9;sr 25 25 9;l .LqT;lx 7 31 624;ai 11 31 592;al 11 11 7 3;lx 2 11 0;ar 0 0 2;sx 0 11 0;ldr-h 2 15 2;sb 2 2 0 15;mul 27 0 2;str-h 27 8 0;ai 15 15 256;movn 16 62 0;add-i12 10 10 1;ci 14 1;bc eq .Lq6k;l .LqU;ci 25 12;bc ls .Lq6f;l .Lq6g;ub 0 24 54 63;ldr-rw 0 10 0 1;ub 1 0 0 4;subs-r 25 25 1;bc lo .Lq1;lv 24 24 1;tbz 0 5 .Lq1k;ub 6 0 6 9;adds-r 16 16 6;bc ge .Lq1;ub 0 0 10 31;si 0 0 2048;l .Lq1l;ldr-rw 2 15 16 1;ub 6 2 0 15;sb 2 2 16 31;mul 0 0 2;ai 11 0 1024;ci 11 2047;bc hi .Lq1;str-rh 0 8 6 0;or 17 17 6;adds-i 16 16 1;bc lt .LqU;b .Lqp;l .Lq6f", __th_7);
+    let __th_9 = xa_r5a_jdec_refill_48_body(".Lq6i", ".Lq6g", __th_8);
+    let __th_10 = xa_sba_s("ci 25 10;bc hs .Lq6g;l .LqV", __th_9);
     let __th_11 = xa_r5a_jdec_slow(512, ".Lq5v", ".Lq1m", __th_10);
-    let __th_12 = xa_sba_s("l .Lq1k;ub 0 0 6 31;l .Lq1m;cbz 0 .Lqp;ci 0 240;bc ne .Lq1n;ai 16 16 16;ci 16 64;bc hi .Lq1;bc eq .Lqp;b .LqU;l .Lq1n;ub 9 0 0 3;cbz 9 .Lq1;ci 9 11;bc hi .Lq1;ub 6 0 4 7;ar 16 16 6;ci 16 64;bc hs .Lq1", __th_11);
+    let __th_12 = xa_sba_s("l .Lq1k;cz 0 .LqV;ub 0 0 6 31;l .Lq1m;cz 0 .Lqp;ci 0 240;bc ne .Lq1n;adds-i 16 16 16;bc gt .Lq1;bc eq .Lqp;b .LqU;l .Lq1n;ub 9 0 0 3;cz 9 .Lq1;ci 9 11;bc hi .Lq1;ub 6 0 4 7;adds-r 16 16 6;bc ge .Lq1", __th_11);
     let __th_13 = xa_r5a_jdec_refill(".Lq5w", __th_12);
-    xa_sba_s("cr 9 25;bc hi .Lq1;mz 1 64 0;sr 1 1 9;lsrv 0 24 1;ci 24 0;bc lt .Lq1o;r3 2854223872 2 31 24;lsrv 2 2 1;sr 0 31 2;l .Lq1o;lv 24 24 9;sr 25 25 9;l .Lq1l;ci 14 1;bc eq .Lq1p;ldr-rw 2 15 16 1;ub 6 2 0 15;sb 2 2 16 31;mul 0 0 2;ai 11 0 1024;ci 11 2047;bc hi .Lq1;ar 11 8 6;str-h 0 11 0;mz 17 1 0;l .Lq1p;ai 16 16 1;b .LqU;l .Lqp", __th_13)
+    let __th_14 = xa_sba_s("cr 9 25;bc hi .Lq1;neg-r 1 9;lsrv 0 24 1;mvn-r 2 24;lsrv 2 2 1;ci 24 0;csneg 0 0 2 \"lt\";lv 24 24 9;sr 25 25 9;b .Lq1l", __th_13);
+    let __th_15 = xa_r5a_jdec_ac_skip1(__th_14);
+    xa_sba_s("l .Lqp", __th_15)
 }
 
 /// Emit one NEON exact s4 4x4 scaled IDCT pass (IJG jidctred) from [sp+256] to [sp+0] (ncol_b=32 for Pass 1, 16 for Pass 2).
