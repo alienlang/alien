@@ -272,7 +272,29 @@ All core codecs compile under `--caps none --strict-types` using one zero-GC too
 - **Verified GPU & CPU results ([`benchmarks.md`](benchmarks.md#5-alien-ml-benchmarks-vs-pytorch--quantized-inference)):**
   - A100-80GB Llama-3 inference vs PyTorch `gpt-fast`: **1.05x-4.32x** faster across all 60 cells (60 wins, 0 ties, 0 PyTorch wins).
   - A100-80GB single-GPU LLM pre-training vs PyTorch (`torch.compile` + CUDA Graph + FA2 + fused AdamW): **1.009x** FP32 (`83.1%` MFU) and **1.089x-1.262x** BF16 across all 8 cells (`24/24` strict 5-step parity reps PASS, 0 PyTorch wins).
-  - Cross-framework A100 GPU (111 cells): **1.16x-2.04x** geomean over JAX, ONNX Runtime, `llama.cpp`, and vLLM (0 framework wins).
+  - Cross-framework A100 GPU (vs JAX, ONNX Runtime, `llama.cpp`, and vLLM):
+    - **Per-cell speedup range:** **1.034x-5.586x** faster
+    - **Cross-framework geomean range:** **1.17x-2.06x** faster
+    - **Cells won:** **111/111**
+    - **Ties:** `0`
+    - **Framework wins:** `0`
+    - **JAX:**
+      - Geomean speedup: **1.171x** faster
+      - Cells won: **30/30**
+    - **ONNX Runtime:**
+      - Geomean speedup: **1.202x** faster
+      - Cells won: **21/21**
+    - **`llama.cpp`:**
+      - Geomean speedup: **2.064x** faster
+      - Peak per-cell speedup: **5.586x** faster
+      - Cells won: **45/45**
+    - **vLLM:**
+      - Geomean speedup: **1.548x** faster
+      - Cells won: **15/15**
+    - **Capture setup:** Pairs fresh Alien-ML runs with carried-forward same-host A100 framework baselines in `bench/ml/results_a100_oss_frameworks.json` (`baseline_provenance`).
+    - **Narrowest JAX margins (same-window re-runs need a JAX-equipped A100 host):**
+      - Narrowest 4 JAX margins: **1.034x-1.045x**
+      - Minimum margin (`1B FP32 S=128` and `8B BF16 B=8`): **1.034x** faster
   - A100 43-cell RecSys suite (`36W/7T/0L`, `43/43` faster in raw latency, up to **13.37x** faster, `0` PyTorch wins; dual-scope `A100-80GB` + retained `A100-40GB` interleaved).
   - 4xA100 live 70B & 235B MoE serving vs vLLM 0.34.0 & SGLang 1.0.0 (**#1** on 37/38 metrics per model): **3.95x-6.03x** faster cold start, **1.14x-1.52x** higher throughput, **11.0x-25.5x** lower worst-request ITL stall, and **30-46% less VRAM**.
   - 8xA100 scale-out: **1.54x** TP8 70B, **1.42x** FSDP8, **2.40x** Ring FA2, and **1.67x** EP8 MoE; 4xA100 70B GRPO RL reaches **1.59x** BF16 and **1.73x** QLoRA.
