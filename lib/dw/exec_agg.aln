@@ -973,39 +973,90 @@
       (agg-children-loop tbl seed children (fx+ p 1) f-fan budget pass shift
                          (agg-radix-part tbl seed (pvec-ref children p) budget pass shift acc))))
 
-  ;; Deterministic Top-K comparator: sum DESC (total order), tie-break key ASC.
-  (def- topn-kv-better-p ((a (pair i64 f64)) (b (pair i64 f64))) -> bool
-    (let ((c-sum (s/dw-f64-cmp-total (cdr a) (cdr b))))
+  ;; Unboxed Top-K comparator: true when (ka, va) strictly beats (kb, vb) under (sum DESC, key ASC).
+  (def- topn-better-p ((ka i64) (va f64) (kb i64) (vb f64)) -> bool
+    (let ((c-sum (s/dw-f64-cmp-total va vb)))
       (cond
         ((fx> c-sum 0) t)
         ((fx< c-sum 0) nil)
-        (t (< (car a) (car b))))))
+        (t (< ka kb)))))
 
-  ;; Merge-sort (key . sum) pairs in exact Top-N order (sum DESC, key ASC).
-  (def- merge-kv-topn ((a (list (pair i64 f64))) (b (list (pair i64 f64))) (acc (list (pair i64 f64))))
-                      -> (list (pair i64 f64))
+  ;; Unboxed min-heap order: true when (ka, va) is strictly worse than (kb, vb) under (sum DESC, key ASC).
+  (def- topn-worse-p ((ka i64) (va f64) (kb i64) (vb f64)) -> bool
+    (let ((c-sum (s/dw-f64-cmp-total va vb)))
+      (cond
+        ((fx< c-sum 0) t)
+        ((fx> c-sum 0) nil)
+        (t (> ka kb)))))
+
+  ;; Deterministic Top-K comparator: sum DESC (total order), tie-break key ASC.
+  (def- topn-kv-better-p ((a (pair i64 f64)) (b (pair i64 f64))) -> bool
+    (topn-better-p (car a) (cdr a) (car b) (cdr b)))
+
+  ;; Bounded length of xs capped at lim (walks at most lim cons cells so huge k never over-allocates).
+  (def- bounded-len-kv ((xs (list (pair i64 f64))) (lim i64) (acc i64)) -> i64
+    (if (or (null xs) (fx>= acc lim)) acc (bounded-len-kv (cdr xs) lim (fx+ acc 1))))
+
+  ;; Self-tail-recursive affine size-K min-heap (worst at root) extracting Top-K (sum DESC, key ASC) in O(N + K log K).
+  ;; Modes: 0=scan xs, 1=sift-up, 2=sift-down(ret->0), 3=drain, 4=sift-down(ret->3).
+  (def- topn-heap-run ((mode i64) (xs (list (pair i64 f64))) (hk !i64-vec) (hv !f64-vec)
+                       (sz i64) (k i64) (pos i64) (ck i64) (cv f64)
+                       (acc (list (pair i64 f64)))) -> (list (pair i64 f64))
     (cond
-      ((null a) (append (reverse acc) b))
-      ((null b) (append (reverse acc) a))
-      ((topn-kv-better-p (car a) (car b)) (merge-kv-topn (cdr a) b (cons (car a) acc)))
-      (t (merge-kv-topn a (cdr b) (cons (car b) acc)))))
+      ((fx= mode 0)
+       (if (null xs)
+         (topn-heap-run 3 nil hk hv sz k 0 0 0.0 acc)
+         (let* ((p (car xs)) (nk (car p)) (nv (cdr p)))
+           (cond
+             ((fx< sz k)
+              (topn-heap-run 1 (cdr xs) hk hv (fx+ sz 1) k sz nk nv acc))
+             ((f64< nv (f64-vec-ref hv 0))
+              (topn-heap-run 0 (cdr xs) hk hv sz k 0 0 0.0 acc))
+             ((topn-better-p nk nv (i64-vec-ref hk 0) (f64-vec-ref hv 0))
+              (topn-heap-run 2 (cdr xs) hk hv sz k 0 nk nv acc))
+             (t (topn-heap-run 0 (cdr xs) hk hv sz k 0 0 0.0 acc))))))
+      ((fx= mode 1)
+       (if (fx<= pos 0)
+         (topn-heap-run 0 xs (i64-vec-set hk 0 ck) (f64-vec-set hv 0 cv) sz k 0 0 0.0 acc)
+         (let* ((par (fxshr (fx- pos 1) 1))
+                (pk (i64-vec-ref hk par))
+                (pv (f64-vec-ref hv par)))
+           (if (topn-worse-p ck cv pk pv)
+             (topn-heap-run 1 xs (i64-vec-set hk pos pk) (f64-vec-set hv pos pv) sz k par ck cv acc)
+             (topn-heap-run 0 xs (i64-vec-set hk pos ck) (f64-vec-set hv pos cv) sz k 0 0 0.0 acc)))))
+      ((or (fx= mode 2) (fx= mode 4))
+       (let ((l (fx+ (fxshl pos 1) 1))
+             (ret (if (fx= mode 2) 0 3)))
+         (if (fx>= l sz)
+           (topn-heap-run ret xs (i64-vec-set hk pos ck) (f64-vec-set hv pos cv) sz k 0 0 0.0 acc)
+           (let* ((r (fx+ l 1))
+                  (lk (i64-vec-ref hk l))
+                  (lv (f64-vec-ref hv l))
+                  (ch (if (and (fx< r sz) (topn-worse-p (i64-vec-ref hk r) (f64-vec-ref hv r) lk lv)) r l))
+                  (chk (i64-vec-ref hk ch))
+                  (chv (f64-vec-ref hv ch)))
+             (if (topn-worse-p chk chv ck cv)
+               (topn-heap-run mode xs (i64-vec-set hk pos chk) (f64-vec-set hv pos chv) sz k ch ck cv acc)
+               (topn-heap-run ret xs (i64-vec-set hk pos ck) (f64-vec-set hv pos cv) sz k 0 0 0.0 acc))))))
+      (t
+       (if (fx<= sz 0)
+         acc
+         (let* ((k0 (i64-vec-ref hk 0))
+                (v0 (f64-vec-ref hv 0))
+                (sz1 (fx- sz 1))
+                (acc1 (cons (cons k0 v0) acc)))
+           (if (fx= sz1 0)
+             acc1
+             (let ((lk (i64-vec-ref hk sz1))
+                   (lv (f64-vec-ref hv sz1)))
+               (topn-heap-run 4 nil hk hv sz1 k 0 lk lv acc1))))))))
 
-  ;; Sort (key . sum) pairs by sum DESC, key ASC.
-  (def- sort-kv-topn ((xs (list (pair i64 f64)))) -> (list (pair i64 f64))
-    (if (or (null xs) (null (cdr xs)))
-      xs
-      (let ((halves (split-kv-list xs nil nil)))
-        (merge-kv-topn (sort-kv-topn (car halves)) (sort-kv-topn (cdr halves)) nil))))
-
-  ;; Take first k elements of a list.
-  (def- take-kv-loop ((xs (list (pair i64 f64))) (k i64) (acc (list (pair i64 f64)))) -> (list (pair i64 f64))
-    (if (or (fx<= k 0) (null xs))
-      (reverse acc)
-      (take-kv-loop (cdr xs) (fx- k 1) (cons (car xs) acc))))
-
-  ;; Extract deterministic Top-K (key . sum) pairs ordered by (sum DESC, key ASC).
+  ;; Extract deterministic Top-K (key . sum) pairs ordered by (sum DESC, key ASC) via flat size-K min-heap.
   (def dw-topn-i64-f64 ((xs (list (pair i64 f64))) (k i64)) -> (list (pair i64 f64))
-    (take-kv-loop (sort-kv-topn xs) k nil))
+    (if (or (fx<= k 0) (null xs))
+      nil
+      (let ((kk (bounded-len-kv xs k 0)))
+        (topn-heap-run 0 xs (i64-vec-make kk 0) (s/dw-make-f64-vec-mut kk 0.0) 0 kk 0 0 0.0 nil))))
 
   ;; Compact non-NULL key rows (with 0.0 for NULL amt) into a clean PartChunk (never reading uninitialized NULL backing slots!).
   (def- compact-valid-kv ((ks i64-vec) (k-bm (? i64-vec)) (vs f64-vec) (v-bm (? i64-vec))
