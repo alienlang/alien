@@ -1027,6 +1027,74 @@
          (u64= (f64->bits fa4) (f64->bits ex4)) (f64= fa4 1.0)
          lm-ok)))
 
+;; Verifies call-free ad-tbuf-val-sin across minimax, 2/4-part Cody-Waite, Payne-Hanek >= 2^20, -0.0, Inf, and NaN.
+(def- tbuf-sin-range-loop ((xs (list f64)) (lim ad/AdLimits)) -> bool
+  (if (null xs) t
+    (let* ((x (car xs))
+           ((b0 !f64-vec) (rev/ad-tbuf-seed-buf (rev/ad-tbuf-new-buf 4 lim) (one x) 4))
+           ((b1 !f64-vec) (rev/ad-tbuf-val-sin b0 1 4 0))
+           (gs (f64-vec-ref b1 1)) (gc (f64-vec-ref b1 5))
+           (ds (abs-f (f64- gs (math/sin x)))) (dc (abs-f (f64- gc (math/cos x)))))
+      (if (and (rev/ad-tbuf-ok? b1 4) (f64< ds 4.5e-16) (f64< dc 4.5e-16))
+        (tbuf-sin-range-loop (cdr xs) lim)
+        nil))))
+
+;; Guards call-free ad-tbuf-val-sin (tbuf-sincos-cold + tbuf-ph-reduce) against range-reduction, sign, and nonfinite drift.
+(def- tbuf-sin-full-range-check () -> bool
+  (let* ((lim (ad/ad-limits))
+         (xs (list 0.0 1e-12 -1e-12 0.7853981633974483 -0.7853981633974483 0.7853981633974484
+                   1.0 -1.0 1.5707963267948966 3.141592653589793 -3.141592653589793 355.0 -355.0
+                   100000.0 -100000.0 1048575.5 1048576.0 -1048576.0 1048576.5 1e7 -1e7
+                   1e10 -1e10 1e20 -1e20 1e50 -1e50 1e100 -1e100 1e200 -1e200 1e300 -1e300))
+         (nz (f64* -1.0 0.0))
+         ((bz !f64-vec) (rev/ad-tbuf-val-sin (rev/ad-tbuf-seed-buf (rev/ad-tbuf-new-buf 4 lim) (one nz) 4) 1 4 0))
+         ((bi !f64-vec) (rev/ad-tbuf-val-sin (f64-vec-set (rev/ad-tbuf-new-buf 4 lim) 0 (f64/ 1.0 0.0)) 1 4 0))
+         ((bn !f64-vec) (rev/ad-tbuf-val-sin (f64-vec-set (rev/ad-tbuf-new-buf 4 lim) 0 (f64/ 0.0 0.0)) 1 4 0)))
+    (and (tbuf-sin-range-loop xs lim)
+         (rev/ad-tbuf-ok? bz 4) (u64= (f64->bits (f64-vec-ref bz 1)) (f64->bits nz)) (f64= (f64-vec-ref bz 5) 1.0)
+         (not (rev/ad-tbuf-ok? bi 4)) (not (rev/ad-tbuf-ok? bn 4)))))
+
+;; Runs all autodiff review checks and returns AUTODIFF_REVIEW_OK on full pass.
+;; True when ad-tbuf-val-sin records exactly math_pure sin(x) and cos(x) bits on a valid 4-slot buffer.
+(def- tbuf-sin-bits-ok? ((x f64) (lim ad/AdLimits)) -> bool
+  (let* (((b0 !f64-vec) (f64-vec-set (rev/ad-tbuf-new-buf 4 lim) 0 x))
+         ((b1 !f64-vec) (rev/ad-tbuf-val-sin b0 1 4 0)))
+    (and (rev/ad-tbuf-ok? b1 4)
+         (u64= (f64->bits (f64-vec-ref b1 1)) (f64->bits (math/sin x)))
+         (u64= (f64->bits (f64-vec-ref b1 5)) (f64->bits (math/cos x))))))
+
+;; Near multiples k*pi/2 (4-part Cody-Waite tail), their +-1 ulp neighbors and negation, plus the 1e-7*k switch band.
+(def- tbuf-sin-cw-loop ((k i64) (step i64) (lim ad/AdLimits)) -> bool
+  (if (fx> k 667000) t
+    (let* ((fk (f64 k)) (x (f64* fk 1.5707963267948966)) (b (f64->bits x)))
+      (and (tbuf-sin-bits-ok? x lim) (tbuf-sin-bits-ok? (bits->f64 (u64+ b 1)) lim)
+           (tbuf-sin-bits-ok? (bits->f64 (u64- b 1)) lim) (tbuf-sin-bits-ok? (f64* -1.0 x) lim)
+           (tbuf-sin-bits-ok? (f64+ x (f64* fk 1.0e-8)) lim) (tbuf-sin-bits-ok? (f64- x (f64* fk 9.0e-8)) lim)
+           (tbuf-sin-cw-loop (fx+ k step) step lim)))))
+
+;; Every Payne-Hanek biased exponent 1043..2046 (all 24-bit chunk offsets) with three mixed mantissas and both signs.
+(def- tbuf-sin-ph-loop ((e i64) (m i64) (lim ad/AdLimits)) -> bool
+  (if (fx> e 2046) t
+    (let* ((mm (fxand (fx* (fx* (fx+ m 1) 2654435761) 1597334677) 4503599627370495))
+           (x (bits->f64 (u64-or (u64-shl (u64 e) 52) (u64 mm)))))
+      (and (tbuf-sin-bits-ok? x lim) (tbuf-sin-bits-ok? (f64* -1.0 x) lim)
+           (tbuf-sin-ph-loop (if (fx= (fxmod m 3) 2) (fx+ e 1) e) (fx+ m 1) lim)))))
+
+;; Hard reductions: continued-fraction near-multiples of pi/2, the 2/4-part switch band, and the largest doubles.
+(def- tbuf-sin-hard-loop ((xs (list f64)) (lim ad/AdLimits)) -> bool
+  (or (null xs)
+      (and (tbuf-sin-bits-ok? (car xs) lim) (tbuf-sin-bits-ok? (f64* -1.0 (car xs)) lim) (tbuf-sin-hard-loop (cdr xs) lim))))
+
+;; Pins the call-free tbuf-sincos-cold / tbuf-ph-reduce copy bit-for-bit to math_pure sin and cos (its reference).
+(def- tbuf-sin-math-pure-parity-check () -> bool
+  (let ((lim (ad/ad-limits)))
+    (and (tbuf-sin-cw-loop 1 1 lim) (tbuf-sin-cw-loop 301 167 lim) (tbuf-sin-ph-loop 1043 0 lim)
+         (tbuf-sin-hard-loop (list 8.833087609208732e+130 4.416543804604366e+130 1.5346096032209434e+169
+                                   1.1252175170517417e+214 1277954576721209.2 975500.5975050211 944331.3874552153
+                                   897138.2770590425 5.319372648326541e+255 8.611788017096695e+165
+                                   8.98846567431158e+307 1.7976931348623157e+308 1.0e22 1048575.9999999999)
+           lim))))
+
 (def main () -> str
   (let ((r (report)))
     (if (and (equal r "pow=111111111 active-pow=111 leaf=111111111111 active-adj=11 box=1111111 h1=111 m4=1111 m5=1")
@@ -1036,7 +1104,8 @@
              (tbuf-seed-error-lanes-check) (tbuf-adj-hygiene-check) (jet4-fusion-and-bce-check)
              (jet4-name-capture-check) (tbuf-lookahead2-and-u64-fin-check) (tbuf-negzero-adj-check)
              (nlsq-swing221-parity-check) (tbuf-macro-err-semantics-check)
-             (nlsq-pred-gram-normal-guards-check))
+             (nlsq-pred-gram-normal-guards-check) (tbuf-sin-full-range-check)
+             (tbuf-sin-math-pure-parity-check))
       "AUTODIFF_REVIEW_OK"
       (error (cat r " sc=" (bit (sincos-check)) " hlp=" (bit (helpers-check))
                   " tb=" (bit (tbuf-check)) " fad=" (bit (fast-ad-check))
@@ -1045,4 +1114,7 @@
                   " j4e=" (bit (jet4-exp-check)) " tsp=" (bit (tbuf-same-prev-check))
                   " tuje=" (bit (tbuf-unrolled-and-jet4-exp-check)) " tsel=" (bit (tbuf-seed-error-lanes-check))
                   " tahy=" (bit (tbuf-adj-hygiene-check)) " j4fb=" (bit (jet4-fusion-and-bce-check))
-                  " j4nc=" (bit (jet4-name-capture-check)) " tla2=" (bit (tbuf-lookahead2-and-u64-fin-check)) " tnz=" (bit (tbuf-negzero-adj-check)) " tme=" (bit (tbuf-macro-err-semantics-check)) " npg=" (bit (nlsq-pred-gram-normal-guards-check)))))))
+                  " j4nc=" (bit (jet4-name-capture-check)) " tla2=" (bit (tbuf-lookahead2-and-u64-fin-check))
+                  " tnz=" (bit (tbuf-negzero-adj-check)) " tme=" (bit (tbuf-macro-err-semantics-check))
+                  " npg=" (bit (nlsq-pred-gram-normal-guards-check)) " tsfr=" (bit (tbuf-sin-full-range-check))
+                  " tsmp=" (bit (tbuf-sin-math-pure-parity-check)))))))
