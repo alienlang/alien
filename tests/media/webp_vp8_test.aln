@@ -1724,6 +1724,7 @@
                             (m2e-check-alph-geom 3 13 0) (m2e-check-alph-geom 5 7 0) (m2e-check-alph-geom 5 13 0)
                             (m2e-check-alph-geom 17 13 0) (m2e-check-alph-geom 17 19 0) (m2e-check-alph-geom 33 13 0)
                             (m2e-check-alph-geom 65 9 0)
+                            (m2h-check-vp8l-alph 1 1 0 0) (m2h-check-vp8l-alph 64 64 0 0)
                             (m2h-check-vp8l-alph 17 19 3 0) (m2h-check-vp8l-alph 65 65 3 0)
                             (m2h-check-vp8l-alph 65 65 1 16) (m2h-check-vp8l-alph 65 65 3 64)
                             (m2h-check-vp8l-alph 65 65 2 2))
