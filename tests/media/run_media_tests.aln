@@ -740,7 +740,7 @@
 ;; current definition's first line (-1 outside one); a definition ends at the next top-level form or docblock.
 (def- longest-def ((ls (list str)) (i i64) (start i64) (name str) (last i64) (acc str)) -> str
   (cond ((fx> (len acc) 0) acc)
-        ((null ls) (if (and (fx>= start 0) (fx> (fx- last start) 150)) (cat name " spans " (str (fx+ 1 (fx- last start))) " lines") ""))
+        ((null ls) (if (and (fx>= start 0) (fx> (fx- last start) 149)) (cat name " spans " (str (fx+ 1 (fx- last start))) " lines") ""))
         (t (let* ((l (car ls)) (top (and (fx> (len l) 0) (or (string-eq-at l 0 "(") (string-eq-at l 0 ";;"))))
                   (closes (and top (fx>= start 0)))
                   (over (and closes (fx> (fx- last start) 149))))
@@ -1157,17 +1157,31 @@
   (let* ((args (cdr (sys-argv)))
          (env-full (equal (or (sh/getenv "MEDIA_TIER") "") "full")))
     (cond
+      ((or (member "--help" args) (member "-h" args))
+       (progn (print "usage: run_media_tests.aln [--fast|--full] [--oracles] [--require-wasm-rt] SCRATCH_DIR [ALIEN]") 0))
       ((and (= (len args) 6) (equal (car args) "--suite"))
        (run-one-suite (nth 5 args) (nth 2 args) (nth 3 args) (nth 4 args) (equal (nth 1 args) "full")))
       (t (let* ((full (and (not (member "--fast" args)) (or env-full (member "--full" args))))
                 (oracles (member "--oracles" args))
                 (req-wasm-rt (member "--require-wasm-rt" args))
-                (pos (positional args nil)))
-           (if (not (or (= (len pos) 1) (= (len pos) 2)))
-             (progn (print-err "usage: run_media_tests.aln [--fast|--full] [--oracles] [--require-wasm-rt] SCRATCH_DIR [ALIEN]") 2)
-             (let ((tmp (car pos)))
-               (sh/mkdir-p tmp)
-               (run-all (if (= (len pos) 2) (nth 1 pos) "build/alien") tmp (if full t nil) (if oracles t nil) (if req-wasm-rt t nil)))))))))
+                (pos (positional args nil))
+                (bad-flag (first-unknown-flag pos)))
+           (cond
+             ((fx> (len bad-flag) 0)
+              (progn (print-err (cat "run_media_tests.aln: unknown flag: " bad-flag))
+                     (print-err "usage: run_media_tests.aln [--fast|--full] [--oracles] [--require-wasm-rt] SCRATCH_DIR [ALIEN]") 2))
+             ((not (or (= (len pos) 1) (= (len pos) 2)))
+              (progn (print-err "usage: run_media_tests.aln [--fast|--full] [--oracles] [--require-wasm-rt] SCRATCH_DIR [ALIEN]") 2))
+             (t (let ((tmp (car pos)))
+                  (sh/mkdir-p tmp)
+                  (run-all (if (= (len pos) 2) (nth 1 pos) "build/alien") tmp (if full t nil) (if oracles t nil) (if req-wasm-rt t nil))))))))))
+
+;; Returns the first dash-prefixed unrecognized argument in args, or "".
+(def- first-unknown-flag ((args (list str))) -> str
+  (cond
+    ((null args) "")
+    ((and (fx> (len (car args)) 0) (fx= (byte (car args) 0) 45)) (car args))
+    (t (first-unknown-flag (cdr args)))))
 
 ;; Arguments that are not tier, oracle, or wasm-rt flags.
 (def- positional ((args (list str)) (acc (list str))) -> (list str)

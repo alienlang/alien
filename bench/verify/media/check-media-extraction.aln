@@ -2,7 +2,7 @@
 ;;; bench/verify/media/check-media-extraction.aln -- Verify MediaExtracted.lean extraction freshness,
 ;;; MediaProofs.lean static/contract/import audit (reusing run_verify.aln's single manifest), structural
 ;;; S-expression caller drift checks (Addendum Section 8, not a formal proof of caller semantics), and
-;;; automated 56-case negative self-tests (--self-test).
+;;; automated 58-case negative self-tests (--self-test).
 (import sh :as sh)
 (import str :as s)
 
@@ -1463,7 +1463,14 @@
   (let ((hit (s/index-of s old)))
     (if (fx< hit 0) s (cat (sub s 0 hit) new (sub s (fx+ hit (len old)) (len s))))))
 
-;; Runs lane/dispatch/shadowing negative self-test cases 13..22 against media_resize.aln.
+;; Prints the first failing self-test assertion message in cases ((cons ok? msg) ...) and returns 1, or 0 if all pass.
+(def- first-fail ((cases (list (pair bool str)))) -> i64 !io
+  (cond
+    ((null cases) 0)
+    ((not (car (car cases))) (progn (print-err (cat "[FAIL] media proof self-test" (cdr (car cases)))) 1))
+    (t (first-fail (cdr cases)))))
+
+;; Runs lane/dispatch/shadowing negative self-test cases 13..25 against media_resize.aln and media_lut.aln.
 (def- run-self-test-lanes ((pf str) (pu str) (pn str) (im str) (mf str) (mr str) (my str) (ml str) (mz str)) -> i64 !io
   (let* (;; 13) Replacing ONLY p0's alpha input with red inside h-bilin-row4! (p1 still uses 24)
          (mz-lane (replace-once mz "(mg/bilinear-h-q8 w0 (fxshr p0 24) w1 (fxshr p1 24))"
@@ -1515,34 +1522,21 @@
          (mz-r4v (replace-once mz "(u8-vec-resample-v16 dst dst-off hbuf row-elems"
                                   "(progn (v-pass-rows-scalar! plan hbuf sy0 y0 y y1 dst dst-off dst-stride)) ;; (u8-vec-resample-v16 dst dst-off hbuf row-elems"))
          (miss25 (check-all-caller-links pf pu pn im mf mr my ml mz-r4v)))
-    (cond
-      ((not (str-in-list? "media_resize:h-bilin-row4!:lanes4" miss13))
-       (progn (print-err "[FAIL] media proof self-test: single-input alpha swap in h-bilin-row4! was accepted") 1))
-      ((not (str-in-list? "media_resize:h-pass-rows-scalar!:bilin4" miss14))
-       (progn (print-err "[FAIL] media proof self-test: unreachable (if nil ...) RGBA dispatch was accepted") 1))
-      ((not (str-in-list? "media_resize:v-bilin-row!:lanes5" miss15))
-       (progn (print-err "[FAIL] media proof self-test: unreachable v-bilin-row! tail cond clause was accepted") 1))
-      ((not (str-in-list? "media_resize:h-pass-rows-scalar!:bilin4" miss16))
-       (progn (print-err "[FAIL] media proof self-test: wrapped (if t nil ...) RGBA dispatch was accepted") 1))
-      ((not (str-in-list? "media_resize:h-area-row4!:lanes4" miss17))
-       (progn (print-err "[FAIL] media proof self-test: swapped s0/s1 bind in h-area-row4! was accepted") 1))
-      ((not (str-in-list? "media_resize:h-pass-rows-scalar!:bilin4" miss18))
-       (progn (print-err "[FAIL] media proof self-test: bodyless (not (cond (t))) RGBA dispatch was accepted") 1))
-      ((not (str-in-list? "media_resize:h-area-row4!:lanes4" miss19))
-       (progn (print-err "[FAIL] media proof self-test: dead-cond decoy bind with swapped s0/s1 was accepted") 1))
-      ((not (str-in-list? "media_resize:h-area-row4!:lanes4" miss20))
-       (progn (print-err "[FAIL] media proof self-test: shadowed s0/s1 swap inside store let* was accepted") 1))
-      ((not (str-in-list? "media_resize:h-area-row4!:lanes4" miss21))
-       (progn (print-err "[FAIL] media proof self-test: compound dst ho shadowing in h-area-row4! was accepted") 1))
-      ((not (str-in-list? "media_resize:h-area-row4!:lanes4" miss22))
-       (progn (print-err "[FAIL] media proof self-test: nested bind ho shadowing in h-area-row4! was accepted") 1))
-      ((not (str-in-list? "media_lut:build-axis-go!:pos" miss23))
-       (progn (print-err "[FAIL] media proof self-test: dropped mg/lut-pos in build-axis-go! was accepted") 1))
-      ((not (str-in-list? "media_resize:h-pass-rows!:r4" miss24))
-       (progn (print-err "[FAIL] media proof self-test: disabled R4 h-pass-r4! dispatch was accepted") 1))
-      ((not (str-in-list? "media_resize:v-pass-rows!:resample-v16" miss25))
-       (progn (print-err "[FAIL] media proof self-test: disabled R4 u8-vec-resample-v16 dispatch was accepted") 1))
-      (t 0))))
+    (first-fail
+      (list
+        (cons (str-in-list? "media_resize:h-bilin-row4!:lanes4" miss13) ": single-input alpha swap in h-bilin-row4! was accepted")
+        (cons (str-in-list? "media_resize:h-pass-rows-scalar!:bilin4" miss14) ": unreachable (if nil ...) RGBA dispatch was accepted")
+        (cons (str-in-list? "media_resize:v-bilin-row!:lanes5" miss15) ": unreachable v-bilin-row! tail cond clause was accepted")
+        (cons (str-in-list? "media_resize:h-pass-rows-scalar!:bilin4" miss16) ": wrapped (if t nil ...) RGBA dispatch was accepted")
+        (cons (str-in-list? "media_resize:h-area-row4!:lanes4" miss17) ": swapped s0/s1 bind in h-area-row4! was accepted")
+        (cons (str-in-list? "media_resize:h-pass-rows-scalar!:bilin4" miss18) ": bodyless (not (cond (t))) RGBA dispatch was accepted")
+        (cons (str-in-list? "media_resize:h-area-row4!:lanes4" miss19) ": dead-cond decoy bind with swapped s0/s1 was accepted")
+        (cons (str-in-list? "media_resize:h-area-row4!:lanes4" miss20) ": shadowed s0/s1 swap inside store let* was accepted")
+        (cons (str-in-list? "media_resize:h-area-row4!:lanes4" miss21) ": compound dst ho shadowing in h-area-row4! was accepted")
+        (cons (str-in-list? "media_resize:h-area-row4!:lanes4" miss22) ": nested bind ho shadowing in h-area-row4! was accepted")
+        (cons (str-in-list? "media_lut:build-axis-go!:pos" miss23) ": dropped mg/lut-pos in build-axis-go! was accepted")
+        (cons (str-in-list? "media_resize:h-pass-rows!:r4" miss24) ": disabled R4 h-pass-r4! dispatch was accepted")
+        (cons (str-in-list? "media_resize:v-pass-rows!:resample-v16" miss25) ": disabled R4 u8-vec-resample-v16 dispatch was accepted")))))
 
 ;; True iff any string in xs starts with pfx.
 (def- any-starts-with? ((xs (list str)) (pfx str)) -> bool
@@ -1599,26 +1593,17 @@
          (mf58b (replace-once mf58 "dw dh dstride nbytes))"
                               "dw dh dstride nbytes)))"))
          (miss58 (check-w11-caller-links et d4 mf58b im io ve vb)))
-    (cond
-      ((not (str-in-list? "media_exif_tiff:opt:ifd-hdr-dom" miss26))
-       (progn (print-err "[FAIL] media proof self-test: removed exif-ifd-hdr-ok on str path was accepted") 1))
-      ((not (str-in-list? "media_exif_tiff:opt:ifd-hdr-dom" miss27))
-       (progn (print-err "[FAIL] media proof self-test: late exif-ifd-hdr-ok on str path was accepted") 1))
-      ((not (str-in-list? "media_exif_tiff:opt:ifd-hdr-dom" miss28))
-       (progn (print-err "[FAIL] media proof self-test: conditional bypass of exif-ifd-hdr-ok on str path was accepted") 1))
-      ((not (str-in-list? "media_exif_tiff:u8:ifd-hdr-dom" miss29))
-       (progn (print-err "[FAIL] media proof self-test: removed exif-ifd-hdr-ok on u8-vec path was accepted") 1))
-      ((not (str-in-list? "media_exif_tiff:u8:ifd-hdr-dom" miss30))
-       (progn (print-err "[FAIL] media proof self-test: late exif-ifd-hdr-ok on u8-vec path was accepted") 1))
-      ((not (str-in-list? "media_exif_tiff:u8:ifd-hdr-dom" miss31))
-       (progn (print-err "[FAIL] media proof self-test: conditional bypass of exif-ifd-hdr-ok on u8-vec path was accepted") 1))
-      ((not (str-in-list? "media_d4_buf:orient-src-at:d4-map-x" miss32))
-       (progn (print-err "[FAIL] media proof self-test: shadowed D4 coordinate dx was accepted") 1))
-      ((not (str-in-list? "image:image-apply-orientation:orient-buf!" miss57))
-       (progn (print-err "[FAIL] media proof self-test 57: shadowed bpp in image-apply-orientation was accepted") 1))
-      ((not (str-in-list? "media_frame:frame-orient:orient-buf!" miss58))
-       (progn (print-err "[FAIL] media proof self-test 58: shadowed ch in frame-orient was accepted") 1))
-      (t 0))))
+    (first-fail
+      (list
+        (cons (str-in-list? "media_exif_tiff:opt:ifd-hdr-dom" miss26) ": removed exif-ifd-hdr-ok on str path was accepted")
+        (cons (str-in-list? "media_exif_tiff:opt:ifd-hdr-dom" miss27) ": late exif-ifd-hdr-ok on str path was accepted")
+        (cons (str-in-list? "media_exif_tiff:opt:ifd-hdr-dom" miss28) ": conditional bypass of exif-ifd-hdr-ok on str path was accepted")
+        (cons (str-in-list? "media_exif_tiff:u8:ifd-hdr-dom" miss29) ": removed exif-ifd-hdr-ok on u8-vec path was accepted")
+        (cons (str-in-list? "media_exif_tiff:u8:ifd-hdr-dom" miss30) ": late exif-ifd-hdr-ok on u8-vec path was accepted")
+        (cons (str-in-list? "media_exif_tiff:u8:ifd-hdr-dom" miss31) ": conditional bypass of exif-ifd-hdr-ok on u8-vec path was accepted")
+        (cons (str-in-list? "media_d4_buf:orient-src-at:d4-map-x" miss32) ": shadowed D4 coordinate dx was accepted")
+        (cons (str-in-list? "image:image-apply-orientation:orient-buf!" miss57) " 57: shadowed bpp in image-apply-orientation was accepted")
+        (cons (str-in-list? "media_frame:frame-orient:orient-buf!" miss58) " 58: shadowed ch in frame-orient was accepted")))))
 
 ;; Checks exact S-expression substring presence in a stripped def body for argument-preserving caller dominance.
 ;; Verifies decode-mbs-prefix! runs raster loop filter (Y + U + V) inside the (fx>= mb-y mb-end) base-case arm.
@@ -1694,7 +1679,8 @@
 
 ;; Runs Wave 13 P20..P21 AST dominance, (and nil ...), literal-arg, loop-filter, and closure self-tests (cases 44..56).
 (def- run-self-test-w13 ((jp str) (jt str) (mt str) (vp8 str)) -> i64 (!io !fs-ro !try)
-  (let* (;; 44) Removed scale-ok guard in jpeg-decode-scaled-work
+  (let* (
+         ;; 44) Removed scale-ok guard in jpeg-decode-scaled-work
          (jt44 (replace-once jt "(not (jtg/jpeg-scale-ok? scale))" "nil"))
          (miss44 (check-w13-caller-links jp jt44 mt vp8))
          ;; 45) (and nil ...) wrapper around prog-work-ok in parse-sof-region-scaled
@@ -1738,40 +1724,29 @@
          (miss55 (check-decode-import-closure (decode-only-roots) "jpeg" jp55 nil))
          ;; 56) Prohibited jpeg_thumb import in lib/jpeg.aln (decode-only closure violation)
          (jp56 (replace-once jp "(import result :as res)" "(import result :as res)\n  (import jpeg_thumb :as bad)"))
-         (miss56 (check-decode-import-closure (decode-only-roots) "jpeg" jp56 nil)))
-    (cond
-      ((not (str-in-list? "jpeg_thumb:jpeg-decode-scaled-work:scale-ok" miss44))
-       (progn (print-err "[FAIL] media proof self-test 44: removed jpeg-scale-ok? was accepted") 1))
-      ((not (str-in-list? "jpeg:parse-sof-region-scaled:prog-work-ok" miss45))
-       (progn (print-err "[FAIL] media proof self-test 45: (and nil ...) around tile-prog-work-ok? in jpeg was accepted") 1))
-      ((not (str-in-list? "jpeg:parse-sof-region-scaled:prog-work-ok" miss46))
-       (progn (print-err "[FAIL] media proof self-test 46: literal 67108864 arg in jpeg prog-work-ok was accepted") 1))
-      ((not (str-in-list? "media_tile:thumb-jpeg:choose-scale" miss47))
-       (progn (print-err "[FAIL] media proof self-test 47: bypassed jpeg-choose-scale in thumb-jpeg was accepted") 1))
-      ((not (str-in-list? "media_tile:thumb-jpeg:prog-work-ok" miss48))
-       (progn (print-err "[FAIL] media proof self-test 48: (and nil ...) around tile-prog-work-ok? in thumb-jpeg was accepted") 1))
-      ((not (str-in-list? "media_tile:decode-webp-vp8-region-rw:vp8-mb-end" miss49))
-       (progn (print-err "[FAIL] media proof self-test 49: substituted ry for (fx+ ry rh) in vp8-mb-end was accepted") 1))
-      ((not (str-in-list? "media_tile:decode-webp-vp8-region-rw:vp8-work-ok" miss50))
-       (progn (print-err "[FAIL] media proof self-test 50: (and nil ...) around tile-vp8-work-ok? was accepted") 1))
-      ((not (str-in-list? "media_tile:decode-webp-vp8-region-rw:vp8-work-ok" miss51))
-       (progn (print-err "[FAIL] media proof self-test 51: literal 67108864 arg in tile-vp8-work-ok? was accepted") 1))
-      ((not (str-in-list? "media_tile:decode-webp-vp8l-region-rw:vp8l-work-ok" miss52))
-       (progn (print-err "[FAIL] media proof self-test 52: substituted nil for may-unbundle in vp8l-work-ok? was accepted") 1))
-      ((not (str-in-list? "webp_vp8_tile:vp8-decode-yuv-prefix:loop-filter" miss53))
-       (progn (print-err "[FAIL] media proof self-test 53: removed VP8 Y loop-filter in decode-mbs-tile! was accepted") 1))
-      ((not (str-in-list? "webp_vp8_tile:vp8-decode-yuv-prefix:loop-filter" miss54))
-       (progn (print-err "[FAIL] media proof self-test 54: removed VP8 UV loop-filter in decode-mbs-tile! was accepted") 1))
-      ((not (any-starts-with? miss55 "closure:jpeg:prohibited:media_resize"))
-       (progn (print-err "[FAIL] media proof self-test 55: prohibited media_resize import in jpeg was accepted") 1))
-      ((not (any-starts-with? miss56 "closure:jpeg:prohibited:jpeg_thumb"))
-       (progn (print-err "[FAIL] media proof self-test 56: prohibited jpeg_thumb import in jpeg was accepted") 1))
-      (t (progn (print "MEDIA_EXTRACTION_SELFTEST_OK cases=58") 0)))))
+         (miss56 (check-decode-import-closure (decode-only-roots) "jpeg" jp56 nil))
+         (rc (first-fail
+               (list
+                 (cons (str-in-list? "jpeg_thumb:jpeg-decode-scaled-work:scale-ok" miss44) " 44: removed jpeg-scale-ok? was accepted")
+                 (cons (str-in-list? "jpeg:parse-sof-region-scaled:prog-work-ok" miss45) " 45: (and nil ...) around tile-prog-work-ok? in jpeg was accepted")
+                 (cons (str-in-list? "jpeg:parse-sof-region-scaled:prog-work-ok" miss46) " 46: literal 67108864 arg in jpeg prog-work-ok was accepted")
+                 (cons (str-in-list? "media_tile:thumb-jpeg:choose-scale" miss47) " 47: bypassed jpeg-choose-scale in thumb-jpeg was accepted")
+                 (cons (str-in-list? "media_tile:thumb-jpeg:prog-work-ok" miss48) " 48: (and nil ...) around tile-prog-work-ok? in thumb-jpeg was accepted")
+                 (cons (str-in-list? "media_tile:decode-webp-vp8-region-rw:vp8-mb-end" miss49) " 49: substituted ry for (fx+ ry rh) in vp8-mb-end was accepted")
+                 (cons (str-in-list? "media_tile:decode-webp-vp8-region-rw:vp8-work-ok" miss50) " 50: (and nil ...) around tile-vp8-work-ok? was accepted")
+                 (cons (str-in-list? "media_tile:decode-webp-vp8-region-rw:vp8-work-ok" miss51) " 51: literal 67108864 arg in tile-vp8-work-ok? was accepted")
+                 (cons (str-in-list? "media_tile:decode-webp-vp8l-region-rw:vp8l-work-ok" miss52) " 52: substituted nil for may-unbundle in vp8l-work-ok? was accepted")
+                 (cons (str-in-list? "webp_vp8_tile:vp8-decode-yuv-prefix:loop-filter" miss53) " 53: removed VP8 Y loop-filter in decode-mbs-tile! was accepted")
+                 (cons (str-in-list? "webp_vp8_tile:vp8-decode-yuv-prefix:loop-filter" miss54) " 54: removed VP8 UV loop-filter in decode-mbs-tile! was accepted")
+                 (cons (any-starts-with? miss55 "closure:jpeg:prohibited:media_resize") " 55: prohibited media_resize import in jpeg was accepted")
+                 (cons (any-starts-with? miss56 "closure:jpeg:prohibited:jpeg_thumb") " 56: prohibited jpeg_thumb import in jpeg was accepted")))))
+    (if (fx= rc 0) (progn (print "MEDIA_EXTRACTION_SELFTEST_OK cases=58") 0) rc)))
 
 ;; Runs W11 VP8 + closure negative self-tests (cases 33..43), then W13 P20..P21 self-tests (cases 44..56).
 (def- run-self-test-w11-vp8 ((et str) (d4 str) (mf str) (im str) (io str) (ve str) (vb str)
                              (pd str) (jp str) (jt str) (mdc str) (mfw str) (mt str) (vp8 str)) -> i64 (!io !fs-ro !try)
-  (let* (;; 33) Weakened VP8 final-caps-ok wrapped in (and (fx= p1-len 0) ...)
+  (let* (
+         ;; 33) Weakened VP8 final-caps-ok wrapped in (and (fx= p1-len 0) ...)
          (ve33 (replace-once ve "(not (eg/vp8-enc-final-caps-ok w h p0-len p1-len max-out))"
                              "(and (fx= p1-len 0) (not (eg/vp8-enc-final-caps-ok w h p0-len p1-len max-out)))"))
          (miss33 (check-w11-caller-links et d4 mf im io ve33 vb))
@@ -1805,31 +1780,21 @@
          (miss42 (check-decode-import-closure (decode-only-roots) "media_decode_core" mdc42 nil))
          ;; 43) Wave 12 prohibited media_tile import in decode-only closure
          (mdc43 (replace-once mdc "(import result :as res)" "(import result :as res)\n  (import media_tile :as bad)"))
-         (miss43 (check-decode-import-closure (decode-only-roots) "media_decode_core" mdc43 nil)))
-    (cond
-      ((not (str-in-list? "webp_vp8_enc:finalize-riff:final-caps-ok" miss33))
-       (progn (print-err "[FAIL] media proof self-test: weakened vp8-enc-final-caps-ok was accepted") 1))
-      ((not (str-in-list? "webp_vp8_enc:validate-cfg:working-bytes-ok" miss34))
-       (progn (print-err "[FAIL] media proof self-test: weakened vp8-enc-working-bytes-ok was accepted") 1))
-      ((not (str-in-list? "webp_vp8_enc_bool:vp8-bool-enc-bit!:step-branches" miss35))
-       (progn (print-err "[FAIL] media proof self-test: mutated VP8 bool-step rng1 was accepted") 1))
-      ((not (any-starts-with? miss36 "closure:media_ffi_decode_wasm:prohibited:gif_encode"))
-       (progn (print-err "[FAIL] media proof self-test: bar-escaped transitive |gif_encode| import was accepted") 1))
-      ((not (any-starts-with? miss37 "closure:media_ffi_decode_wasm:prohibited:webp_vp8_enc_extra"))
-       (progn (print-err "[FAIL] media proof self-test: prohibited wildcard shard webp_vp8_enc_extra was accepted") 1))
-      ((not (any-starts-with? miss38 "closure:media_ffi_decode_wasm:prohibited:gif_encode"))
-       (progn (print-err "[FAIL] media proof self-test: prohibited import in media_ffi_decode_wasm was accepted") 1))
-      ((not (any-starts-with? miss39 "closure:jpeg:webp:"))
-       (progn (print-err "[FAIL] media proof self-test: webp import in jpeg root was accepted") 1))
-      ((not (any-starts-with? miss40 "closure:png_decode:unresolved-import:nonexistent_media_mod_xyz"))
-       (progn (print-err "[FAIL] media proof self-test: unresolved import in png_decode was accepted") 1))
-      ((not (any-starts-with? miss41 "closure:media_ffi_decode_wasm:prohibited:webp_anim_enc"))
-       (progn (print-err "[FAIL] media proof self-test: prohibited webp_anim_enc import was accepted") 1))
-      ((not (any-starts-with? miss42 "closure:media_ffi_decode_wasm:prohibited:media_meta"))
-       (progn (print-err "[FAIL] media proof self-test: prohibited media_meta import was accepted") 1))
-      ((not (any-starts-with? miss43 "closure:media_ffi_decode_wasm:prohibited:media_tile"))
-       (progn (print-err "[FAIL] media proof self-test: prohibited media_tile import was accepted") 1))
-      (t (run-self-test-w13 jp jt mt vp8)))))
+         (miss43 (check-decode-import-closure (decode-only-roots) "media_decode_core" mdc43 nil))
+         (rc (first-fail
+               (list
+                 (cons (str-in-list? "webp_vp8_enc:finalize-riff:final-caps-ok" miss33) ": weakened vp8-enc-final-caps-ok was accepted")
+                 (cons (str-in-list? "webp_vp8_enc:validate-cfg:working-bytes-ok" miss34) ": weakened vp8-enc-working-bytes-ok was accepted")
+                 (cons (str-in-list? "webp_vp8_enc_bool:vp8-bool-enc-bit!:step-branches" miss35) ": mutated VP8 bool-step rng1 was accepted")
+                 (cons (any-starts-with? miss36 "closure:media_ffi_decode_wasm:prohibited:gif_encode") ": bar-escaped transitive |gif_encode| import was accepted")
+                 (cons (any-starts-with? miss37 "closure:media_ffi_decode_wasm:prohibited:webp_vp8_enc_extra") ": prohibited wildcard shard webp_vp8_enc_extra was accepted")
+                 (cons (any-starts-with? miss38 "closure:media_ffi_decode_wasm:prohibited:gif_encode") ": prohibited import in media_ffi_decode_wasm was accepted")
+                 (cons (any-starts-with? miss39 "closure:jpeg:webp:") ": webp import in jpeg root was accepted")
+                 (cons (any-starts-with? miss40 "closure:png_decode:unresolved-import:nonexistent_media_mod_xyz") ": unresolved import in png_decode was accepted")
+                 (cons (any-starts-with? miss41 "closure:media_ffi_decode_wasm:prohibited:webp_anim_enc") ": prohibited webp_anim_enc import was accepted")
+                 (cons (any-starts-with? miss42 "closure:media_ffi_decode_wasm:prohibited:media_meta") ": prohibited media_meta import was accepted")
+                 (cons (any-starts-with? miss43 "closure:media_ffi_decode_wasm:prohibited:media_tile") ": prohibited media_tile import was accepted")))))
+    (if (fx= rc 0) (run-self-test-w13 jp jt mt vp8) rc)))
 
 ;; Automated negative gate self-test without mutating repository files.
 (def- run-self-test ((runner str) (rv-path str) (proofs-path str)) -> i64 (!io !fs !fs-ro !exec !try)
@@ -1937,26 +1902,29 @@
                        "(plane-row-stride pl) rspan max-bytes)"
                        "(plane-row-stride pl) rspan max-bytes))) (or t fits?))"))
              (miss12 (check-all-caller-links pf pu pn im mf-sc2 mr my ml mz))
-             (_ (sh/rm-rf tmp)))
-        (cond
-          ((not (null base-miss)) (progn (print-err (cat "[FAIL] media proof self-test: dirty baseline: " (string-join base-miss ", "))) 1))
-          ((fx= (at r1 0) 0) (progn (print-err "[FAIL] media proof self-test: import Std spoof was accepted") 1))
-          ((fx= (at r2 0) 0) (progn (print-err "[FAIL] media proof self-test: block-commented theorem was accepted") 1))
-          ((fx= (at r3 0) 0) (progn (print-err "[FAIL] media proof self-test: weakened theorem statement was accepted") 1))
-          ((null miss4) (progn (print-err "[FAIL] media proof self-test: commented-out caller link was accepted") 1))
-          ((null miss5) (progn (print-err "[FAIL] media proof self-test: discarded mg/premul-u8 call was accepted") 1))
-          ((null miss6) (progn (print-err "[FAIL] media proof self-test: identical-branch conditional was accepted") 1))
-          ((null miss7) (progn (print-err "[FAIL] media proof self-test: dead-chain binding to _ was accepted") 1))
-          ((null miss8) (progn (print-err "[FAIL] media proof self-test: dropped 1 of 3 spans-disjoint? guards was accepted") 1))
-          ((null miss9) (progn (print-err "[FAIL] media proof self-test: shadowed mg/premul-u8 binding was accepted") 1))
-          ((null miss10) (progn (print-err "[FAIL] media proof self-test: predicate discarded inside test was accepted") 1))
-          ((null miss11) (progn (print-err "[FAIL] media proof self-test: nested short-circuited predicate was accepted") 1))
-          ((null miss12) (progn (print-err "[FAIL] media proof self-test: bound var in (or t fits?) was accepted") 1))
-          (t (let ((rc-l (run-self-test-lanes pf pu pn im mf mr my ml mz)))
-               (if (not (fx= rc-l 0))
-                 rc-l
-                 (let ((rc-e (run-self-test-w11-exif et d4 mf im io ve vb)))
-                   (if (not (fx= rc-e 0)) rc-e (run-self-test-w11-vp8 et d4 mf im io ve vb pn jp jt mdc mfw mt vp8)))))))))))
+             (_ (sh/rm-rf tmp))
+             (rc0 (first-fail
+                    (list
+                      (cons (null base-miss) (cat ": dirty baseline: " (string-join base-miss ", ")))
+                      (cons (not (fx= (at r1 0) 0)) ": import Std spoof was accepted")
+                      (cons (not (fx= (at r2 0) 0)) ": block-commented theorem was accepted")
+                      (cons (not (fx= (at r3 0) 0)) ": weakened theorem statement was accepted")
+                      (cons (not (null miss4)) ": commented-out caller link was accepted")
+                      (cons (not (null miss5)) ": discarded mg/premul-u8 call was accepted")
+                      (cons (not (null miss6)) ": identical-branch conditional was accepted")
+                      (cons (not (null miss7)) ": dead-chain binding to _ was accepted")
+                      (cons (not (null miss8)) ": dropped 1 of 3 spans-disjoint? guards was accepted")
+                      (cons (not (null miss9)) ": shadowed mg/premul-u8 binding was accepted")
+                      (cons (not (null miss10)) ": predicate discarded inside test was accepted")
+                      (cons (not (null miss11)) ": nested short-circuited predicate was accepted")
+                      (cons (not (null miss12)) ": bound var in (or t fits?) was accepted")))))
+        (if (not (fx= rc0 0))
+          rc0
+          (let ((rc-l (run-self-test-lanes pf pu pn im mf mr my ml mz)))
+            (if (not (fx= rc-l 0))
+              rc-l
+              (let ((rc-e (run-self-test-w11-exif et d4 mf im io ve vb)))
+                (if (not (fx= rc-e 0)) rc-e (run-self-test-w11-vp8 et d4 mf im io ve vb pn jp jt mdc mfw mt vp8))))))))))
 
 ;; Verifies extraction parity, run_verify.aln static/contract/import gate, and structural caller drift checks.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)

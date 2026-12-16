@@ -702,19 +702,32 @@
               nil)
             0))))))
 
-;; Sync the two Touch clean AOT size charts, failing closed if the generator is absent.
+;; Sync the two Touch clean AOT size charts, skipping only when neither generator nor results exist under --root, and failing closed when one is missing.
 (def- sync-touch-clean-aot-svgs (root check-mode quiet) (!io !fs-ro !exec !try)
-  (let ((script (sh/path-join root "bench/touch/gen_clean_aot_chart.aln")))
-    (if (not (try-file-p script))
-      (progn (print-err (cat "ERROR: Touch clean AOT chart generator missing: " script)) 1)
-      (let* ((local-ar (sh/path-join root "build/alien-run"))
-             (ar (if (try-file-p local-ar) local-ar "alien-run"))
-             (base (list ar "--lib-dir" (sh/path-join root "lib") script "--root" root))
-             (cmd (if check-mode (append base (list "--check")) base))
-             (res (sh/exec-cmd cmd "")))
-        (if (fx= (at res 0) 0)
-          (progn (if (not quiet) (print "[OK] both Touch clean AOT size SVGs are up to date") nil) 0)
-          (progn (print-err (cat "ERROR: Touch clean AOT SVG check/update failed: " (str (at res 2)))) 1))))))
+  (let* ((script (sh/path-join root "bench/touch/gen_clean_aot_chart.aln"))
+         (res-p (sh/path-join root "bench/touch/results_clean_aot_compile.json"))
+         (has-s (try-file-p script))
+         (has-r (try-file-p res-p)))
+    (cond
+      ((and (not has-s) (not has-r))
+       (progn
+         (if (not quiet)
+           (print "[SKIP] touch clean AOT SVG sync: missing gen_clean_aot_chart.aln and results_clean_aot_compile.json under --root")
+           nil)
+         0))
+      ((not has-s)
+       (progn (print-err (cat "ERROR: Touch clean AOT chart generator missing: " script)) 1))
+      ((not has-r)
+       (progn (print-err (cat "ERROR: Touch clean AOT results missing: " res-p)) 1))
+      (t
+       (let* ((local-ar (sh/path-join root "build/alien-run"))
+              (ar (if (try-file-p local-ar) local-ar "alien-run"))
+              (base (list ar "--lib-dir" (sh/path-join root "lib") script "--root" root))
+              (cmd (if check-mode (append base (list "--check")) base))
+              (res (sh/exec-cmd cmd "")))
+         (if (fx= (at res 0) 0)
+           (progn (if (not quiet) (print "[OK] both Touch clean AOT size SVGs are up to date") nil) 0)
+           (progn (print-err (cat "ERROR: Touch clean AOT SVG check/update failed: " (str (at res 2)))) 1)))))))
 
 ;; Executes the full benchmark doc/chart generation, validation, and check/write workflow.
 (def- run-update (root results-path opt-specs check-mode quiet) (!io !fs !exec !try)
