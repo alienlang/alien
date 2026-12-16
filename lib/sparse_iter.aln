@@ -240,35 +240,119 @@
       (let ((x (sc/f64-absv (f64-vec-ref v i))))
         (max-abs-scan v (fx+ i 1) n (if (f64> x best) x best)))))
 
+  ;; Smallest strictly positive absolute entry of v[i..n), or best (0.0 when all entries are zero).
+  (def- min-nz-abs-scan ((v f64-vec) (i i64) (n i64) (best f64)) -> f64
+    (if (fx>= i n)
+      best
+      (let ((x (sc/f64-absv (f64-vec-ref v i))))
+        (min-nz-abs-scan v (fx+ i 1) n
+                         (if (and (f64> x 0.0) (or (f64= best 0.0) (f64< x best))) x best)))))
+
+  ;; Clamps a positive down-scaling exponent so min-nz stays >= 2^-950 while keeping scaled peaks < 2^481.
+  (def- clamp-down-exp ((e i64) (min-nz f64)) -> i64
+    (if (or (fx<= e 0) (not (and (sc/finite-p min-nz) (f64> min-nz 0.0))))
+      e
+      (let ((cap (fx+ (exp2-of min-nz 0) 950))
+            (lo (if (fx> e 480) (fx- e 480) 0)))
+        (cond ((fx<= cap lo) lo) ((fx< cap e) cap) (t e)))))
+
+  ;; True iff scaling flushed any lane of orig with |orig[i]| > floor to 0.0 in scaled.
+  (def- vec-underflowed? ((orig f64-vec) (scaled f64-vec) (floor f64) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) nil)
+      ((and (f64> (sc/f64-absv (f64-vec-ref orig i)) floor) (f64= (f64-vec-ref scaled i) 0.0))
+       t)
+      (t (vec-underflowed? orig scaled floor (fx+ i 1) n))))
+
+  ;; Unscales a SolveResult from A_s = 2^(-ea) A, b_s = 2^(-eb) b back to x = 2^(eb - ea) x_s, r = 2^eb r_s.
+  (def- finish-scaled ((r SolveResult) (ea i64) (eb i64)) -> (res/Result SolveResult str)
+    (let ((x (scale-pow2-vec (solveresult-x r) (fx- eb ea)))
+          (rn (f64* (solveresult-residual r) (pow2-mul eb 1.0))))
+      (res/Ok (make-solveresult x (solveresult-iterations r) rn
+                                (if (and (sc/vec-finite-p x) (sc/finite-p rn)) (solveresult-status r) 3)))))
+
+  ;; Runs solve on exact power-of-two rescaled (ea, eb) without underflow clamping, falling back to unscaled on non-finite.
+  (def- run-unclamped ((a sc/CsrMatrix) (b f64-vec) (xs f64-vec) (opts SolveOpts) (ea i64) (eb i64)
+                       (solve (fn (sc/CsrMatrix f64-vec f64-vec SolveOpts) (res/Result SolveResult str))))
+      -> (res/Result SolveResult str)
+    (let* ((ad (sc/csrmatrix-data a))
+           (as (if (fx= ea 0)
+                 a
+                 (sc/make-csrmatrix (sc/csrmatrix-nrows a) (sc/csrmatrix-ncols a)
+                                    (sc/csrmatrix-indptr a) (sc/csrmatrix-indices a)
+                                    (scale-pow2-vec ad (fx- 0 ea)))))
+           (bs (scale-pow2-vec b (fx- 0 eb)))
+           (x1 (scale-pow2-vec xs (fx- ea eb)))
+           (at (f64* (solveopts-atol opts) (pow2-mul (fx- 0 eb) 1.0))))
+      (if (not (and (sc/vec-finite-p (sc/csrmatrix-data as)) (sc/vec-finite-p bs)
+                    (sc/vec-finite-p x1) (sc/finite-p at)))
+        (solve a b xs opts)
+        (match (solve as bs x1 (make-solveopts (solveopts-rtol opts) at (solveopts-maxiter opts)
+                                               (solveopts-restart opts)))
+          ((res/Err e) (res/Err e))
+          ((res/Ok r) (finish-scaled r ea eb))))))
+
+  ;; Retries a non-converged primary result with unclamped (ea0, eb0), keeping primary unless the retry improves it.
+  (def- retry-unclamped ((primary (res/Result SolveResult str)) (a sc/CsrMatrix) (b f64-vec) (xs f64-vec)
+                         (opts SolveOpts) (ea0 i64) (eb0 i64)
+                         (solve (fn (sc/CsrMatrix f64-vec f64-vec SolveOpts) (res/Result SolveResult str))))
+      -> (res/Result SolveResult str)
+    (match primary
+      ((res/Ok r1)
+       (if (fx= (solveresult-status r1) 0)
+         primary
+         (match (run-unclamped a b xs opts ea0 eb0 solve)
+           ((res/Err _e) primary)
+           ((res/Ok r2)
+            (if (or (fx= (solveresult-status r2) 0)
+                    (and (fx= (solveresult-status r1) 3) (not (fx= (solveresult-status r2) 3))))
+              (res/Ok r2)
+              primary)))))
+      ((res/Err _e)
+       (match (run-unclamped a b xs opts ea0 eb0 solve)
+         ((res/Ok r2) (res/Ok r2))
+         ((res/Err _e2) primary)))))
+
   ;; Runs solve on exact power-of-two rescaled A_s = 2^(-ea) A, b_s = 2^(-eb) b, x_s = 2^(ea - eb) x0 when either
-  ;; max|A| or ||b|| lies outside [1e-60, 1e60], then maps x = 2^(eb - ea) x_s and residual = 2^eb r_s back.
+  ;; max|A| or ||b|| lies outside [1e-60, 1e60], clamping down-scales without flushing significant A/b/atol lanes,
+  ;; and retrying unclamped (ea0, eb0) if the clamped or unscaled attempt does not converge.
   (def- scaled-run-ab ((a sc/CsrMatrix) (b f64-vec) (xs f64-vec) (opts SolveOpts)
                        (solve (fn (sc/CsrMatrix f64-vec f64-vec SolveOpts) (res/Result SolveResult str))))
       -> (res/Result SolveResult str)
     (let* ((ad (sc/csrmatrix-data a))
-           (ea (scale-exp (max-abs-scan ad 0 (f64-vec-len ad) 0.0)))
-           (eb (scale-exp (sc/vec-norm2 b))))
-      (if (and (fx= ea 0) (fx= eb 0))
+           (ea0 (scale-exp (max-abs-scan ad 0 (f64-vec-len ad) 0.0)))
+           (eb0 (scale-exp (sc/vec-norm2 b))))
+      (if (and (fx= ea0 0) (fx= eb0 0))
         (solve a b xs opts)
-        (let* ((as (if (fx= ea 0)
-                     a
-                     (sc/make-csrmatrix (sc/csrmatrix-nrows a) (sc/csrmatrix-ncols a)
-                                        (sc/csrmatrix-indptr a) (sc/csrmatrix-indices a)
-                                        (scale-pow2-vec ad (fx- 0 ea)))))
-               (bs (scale-pow2-vec b (fx- 0 eb)))
-               (x1 (scale-pow2-vec xs (fx- ea eb)))
-               (at (f64* (solveopts-atol opts) (pow2-mul (fx- 0 eb) 1.0))))
-          (if (not (and (sc/vec-finite-p (sc/csrmatrix-data as)) (sc/vec-finite-p bs)
-                        (sc/vec-finite-p x1) (sc/finite-p at)))
-            (solve a b xs opts)
-            (match (solve as bs x1 (make-solveopts (solveopts-rtol opts) at (solveopts-maxiter opts)
-                                                   (solveopts-restart opts)))
-              ((res/Err e) (res/Err e))
-              ((res/Ok r)
-               (let ((x (scale-pow2-vec (solveresult-x r) (fx- eb ea)))
-                     (rn (f64* (solveresult-residual r) (pow2-mul eb 1.0))))
-                 (res/Ok (make-solveresult x (solveresult-iterations r) rn
-                                           (if (and (sc/vec-finite-p x) (sc/finite-p rn)) (solveresult-status r) 3)))))))))))
+        (let* ((ea (if (fx> ea0 0) (clamp-down-exp ea0 (min-nz-abs-scan ad 0 (f64-vec-len ad) 0.0)) ea0))
+               (at0 (solveopts-atol opts))
+               (th (threshold b opts))
+               (bmin0 (if (fx> eb0 0) (min-nz-abs-scan b 0 (f64-vec-len b) 0.0) 0.0))
+               (bmin (if (and (f64> at0 0.0) (not (f64< at0 th)) (or (f64= bmin0 0.0) (f64< at0 bmin0))) at0 bmin0))
+               (eb (if (fx> eb0 0) (clamp-down-exp eb0 bmin) eb0)))
+          (if (and (fx= ea 0) (fx= eb 0))
+            (retry-unclamped (solve a b xs opts) a b xs opts ea0 eb0 solve)
+            (let* ((as (if (fx= ea 0)
+                         a
+                         (sc/make-csrmatrix (sc/csrmatrix-nrows a) (sc/csrmatrix-ncols a)
+                                            (sc/csrmatrix-indptr a) (sc/csrmatrix-indices a)
+                                            (scale-pow2-vec ad (fx- 0 ea)))))
+                   (asd (sc/csrmatrix-data as))
+                   (bs (scale-pow2-vec b (fx- 0 eb)))
+                   (x1 (scale-pow2-vec xs (fx- ea eb)))
+                   (at (f64* at0 (pow2-mul (fx- 0 eb) 1.0))))
+              (if (or (not (and (sc/vec-finite-p asd) (sc/vec-finite-p bs) (sc/vec-finite-p x1) (sc/finite-p at)))
+                      (vec-underflowed? ad asd 0.0 0 (f64-vec-len ad))
+                      (vec-underflowed? b bs (f64* th 2.3283064365386963e-10) 0 (f64-vec-len b))
+                      (and (f64> at0 0.0) (not (f64< at0 th)) (f64= at 0.0)))
+                (retry-unclamped (solve a b xs opts) a b xs opts ea0 eb0 solve)
+                (let ((res1 (match (solve as bs x1 (make-solveopts (solveopts-rtol opts) at (solveopts-maxiter opts)
+                                                                   (solveopts-restart opts)))
+                              ((res/Err e) (res/Err e))
+                              ((res/Ok r) (finish-scaled r ea eb)))))
+                  (if (and (fx= ea ea0) (fx= eb eb0))
+                    res1
+                    (retry-unclamped res1 a b xs opts ea0 eb0 solve))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Conjugate Gradient (optionally preconditioned, zero inner-loop allocation)
