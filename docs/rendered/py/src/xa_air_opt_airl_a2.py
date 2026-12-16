@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 207 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 215 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1020,12 +1020,51 @@ def xa_air_opt_l_sbpos_nth_var_name(args, k):
     else:
         return None
 
+# Empty delete-safe LCA persistent-log boolean set `(vec map log depth)`.
+# local
+def xa_air_opt_l_sbpos_set_empty():
+    return [{}, None, 0]
+
+# Tests membership of `k` in either a plain map or a persistent-log set.
+# local
+def xa_air_opt_l_sbpos_set_has_p(ps, k):
+    return al_bool((k in (ps if mapp(ps) else ps[0])))
+
+# Adds `k -> t` to a plain map or persistent-log set, preserving identity when already present.
+# local
+def xa_air_opt_l_sbpos_set_put(ps, k):
+    if mapp(ps):
+        return map_put(ps, k, True)
+    else:
+        m = ps[0]
+        if (k in m):
+            return ps
+        else:
+            nm = map_put(m, k, True)
+            return [nm, [k, nm, ps[1]], al_wrap((ps[2] + 1))]
+
+# Removes `k` from a persistent-log set (or plain map), recording a log step for delete-safe LCA meets.
+# local
+def xa_air_opt_l_sbpos_set_del(ps, k):
+    if mapp(ps):
+        if (k in ps):
+            return map_del(ps, k)
+        else:
+            return ps
+    else:
+        m = ps[0]
+        if (not (k in m)):
+            return ps
+        else:
+            nm = map_del(m, k)
+            return [nm, [k, nm, ps[1]], al_wrap((ps[2] + 1))]
+
 # Puts `v` into `m` when `v` is non-nil; returns `m` unchanged otherwise.
 def xa_air_opt_l_sbpos_maybe_put(m, v):
     if (v is None):
         return m
     else:
-        return map_put(m, v, True)
+        return xa_air_opt_l_sbpos_set_put(m, v)
 
 # Records proven (val.bits p) > 0 on canonical user-space platforms (< 2^63); never populate with weaker !=0 facts pointer arguments guaranteed on normal return from verified FFI runtime calls.
 def xa_air_opt_l_sbpos_rt_nz_args(rtn, args, zero_m, nz_m):
@@ -1041,39 +1080,28 @@ def xa_air_opt_l_sbpos_rt_nz_args(rtn, args, zero_m, nz_m):
         al_equal(rtn, "rt_ffi_skip_json_ws") or
         al_equal(rtn, "rt_ffi_span_eq") or
         al_equal(rtn, "rt_ffi_memset")):
-        return map_put(nz_m, p1, True)
+        return xa_air_opt_l_sbpos_set_put(nz_m, p1)
     elif al_equal(rtn, "rt_ffi_memcpy"):
-        m1 = map_put(nz_m, p1, True)
-        a2 = (nth(2, args) if pairp(tail(tail(args))) else None)
-        if ((not (a2 is None)) and al_eq(xa_air_v_op_tag(a2), sym("var"))):
-            return map_put(m1, xa_air_v_op_arg1(a2), True)
-        else:
-            return m1
+        return xa_air_opt_l_sbpos_maybe_put(xa_air_opt_l_sbpos_set_put(nz_m, p1), xa_air_opt_l_sbpos_nth_var_name(args, 2))
     elif (al_equal(rtn, "rt_ffi_copy_at") or
         al_equal(rtn, "rt_ffi_memeq") or
         al_equal(rtn, "rt_ffi_write_zigzag_from") or
         al_equal(rtn, "rt_ffi_write_zigzag_array")):
-        m1 = map_put(nz_m, p1, True)
-        a3 = (nth(3, args) if (pairp(tail(tail(args))) and pairp(tail(tail(tail(args))))) else None)
-        if ((not (a3 is None)) and al_eq(xa_air_v_op_tag(a3), sym("var"))):
-            return map_put(m1, xa_air_v_op_arg1(a3), True)
-        else:
-            return m1
+        return xa_air_opt_l_sbpos_maybe_put(xa_air_opt_l_sbpos_set_put(nz_m, p1), xa_air_opt_l_sbpos_nth_var_name(args, 3))
     elif (al_equal(rtn, "rt_ffi_scan_copy_json_str") or
         al_equal(rtn, "rt_ffi_parse_i64_to") or
         al_equal(rtn, "rt_ffi_parse_f64_to") or
         al_equal(rtn, "rt_ffi_read_leb128_to") or
         al_equal(rtn, "rt_ffi_read_zigzag_to") or
         al_equal(rtn, "rt_ffi_read_zigzag_array")):
-        m1 = map_put(nz_m, p1, True)
-        return xa_air_opt_l_sbpos_maybe_put(m1, xa_air_opt_l_sbpos_nth_var_name(args, 4))
+        return xa_air_opt_l_sbpos_maybe_put(xa_air_opt_l_sbpos_set_put(nz_m, p1), xa_air_opt_l_sbpos_nth_var_name(args, 4))
     elif (stringp(rtn) and
         al_truthy(string_eq_at(rtn, 0, "rt_ffi_")) and
         al_truthy(xa_set_has(
             rtn,
             " rt_ffi_read_u8 rt_ffi_write_u8 rt_ffi_read_i64 rt_ffi_read_i64_fx rt_ffi_write_i64 rt_ffi_read_i32 rt_ffi_read_u32 rt_ffi_write_i32 rt_ffi_read_u32_be rt_ffi_write_u32_be rt_ffi_read_u64_be rt_ffi_write_u64_be rt_ffi_read_f64 rt_ffi_write_f64 rt_ffi_read_f32 rt_ffi_write_f32 rt_ffi_write_leb128 rt_ffi_write_zigzag rt_ffi_write_bytes rt_ffi_write_i64_dec rt_ffi_crc32 rt_ffi_crc32c rt_ffi_xxh64 rt_ffi_find_byte rt_ffi_write_i32_vec rt_ffi_ptr_add "
         ))):
-        return map_put(nz_m, p1, True)
+        return xa_air_opt_l_sbpos_set_put(nz_m, p1)
     else:
         return nz_m
 
@@ -1095,7 +1123,11 @@ def xa_air_opt_l_sbpos_rt_fix_ret_p(rtn):
 # True when operand `opnd` is a proven fixnum SSA variable under `fix-v` (raw `'imm-i` immediates are never
 # treated as tagged `val` fixnums, preventing any unboxed-immediate confusion on `l.select` or block edges).
 def xa_air_opt_l_sbpos_op_is_fix_p(opnd, ptype, fix_v):
-    return (al_eq(xa_air_v_op_tag(opnd), sym("var")) and al_bool((xa_air_v_op_arg1(opnd) in fix_v)))
+    return (
+        xa_air_opt_l_sbpos_set_has_p(fix_v, xa_air_v_op_arg1(opnd))
+        if al_eq(xa_air_v_op_tag(opnd), sym("var"))
+        else None
+    )
 
 # True for instruction forms that introduce a fresh provably-fix-tagged value: `l.fix.word`, any
 # instruction whose refinement facts already carry the "fix" bit, fixnum `h.const` / copy / refine / select,
@@ -1136,11 +1168,13 @@ def xa_air_opt_l_sbpos_def_adds_fix_p(op, ins, fix_v):
     elif (al_equal(op, "h.refine") or al_equal(op, "h.copy") or al_equal(op, "l.copy")):
         args = xa_air_inst_args(ins)
         return (
-            pairp(args) and
             (
-                al_eq(xa_air_v_op_tag(head(args)), sym("var")) and
-                al_bool((xa_air_v_op_arg1(head(args)) in fix_v))
+                xa_air_opt_l_sbpos_set_has_p(fix_v, xa_air_v_op_arg1(head(args)))
+                if al_eq(xa_air_v_op_tag(head(args)), sym("var"))
+                else None
             )
+            if pairp(args)
+            else None
         )
     elif al_equal(op, "l.select"):
         dsts = xa_air_inst_dsts(ins)
@@ -1200,7 +1234,7 @@ def xa_air_opt_l_sbpos_init_fix_v_params(params, acc):
     else:
         p = head(params)
         return xa_air_opt_l_sbpos_init_fix_v_params(tail(params), (
-            map_put(acc, xa_air_v_param_name(p), True)
+            xa_air_opt_l_sbpos_set_put(acc, xa_air_v_param_name(p))
             if al_truthy(xa_air_v_has_fact_p(xa_air_v_param_facts(p), "fix"))
             else acc
         ))
@@ -1304,34 +1338,95 @@ def xa_air_opt_l_sbpos_prescan_u(rpo, blocks: list[Any], insts, i: int, ni: int,
 def xa_air_opt_l_sbpos_prescan_rpo(rpo, blocks, has_cand, zero_m, vb_m, a7_m, fix_m, nfix_m, gt0_m):
     return xa_air_opt_l_sbpos_prescan_u(rpo, blocks, None, 0, 0, has_cand, None, {}, {}, {}, {}, {}, {})
 
-# Intersects keys of `ks` against `other`, accumulating matching entries into `acc`.
-# Unordered `map-fold` intersection of two boolean fact maps (order-independent, zero `map-keys` sort).
+# Applies `k1s` delta keys since LCA onto `acc`, keeping `k` iff present in both `m1` and `m2`.
+# local
+def xa_air_opt_l_sbpos_inter_k1(ks, m1, m2, acc):
+    if (ks is None):
+        return acc
+    else:
+        k = head(ks)
+        return xa_air_opt_l_sbpos_inter_k1(tail(ks), m1, m2, (
+            xa_air_opt_l_sbpos_set_put(acc, k)
+            if ((k in m1) and (k in m2))
+            else xa_air_opt_l_sbpos_set_del(acc, k)
+        ))
+
+# Applies `k2s` delta deletions since LCA onto `acc` for keys absent in `m2`.
+# local
+def xa_air_opt_l_sbpos_inter_k2(ks, m2, acc):
+    if (ks is None):
+        return acc
+    else:
+        return xa_air_opt_l_sbpos_inter_k2(tail(ks), m2, (acc if (head(ks) in m2) else xa_air_opt_l_sbpos_set_del(acc, head(ks))))
+
+# Unordered `map-fold` intersection fallback when LCA step cap is exceeded.
 # local
 def xa_air_opt_l_sbpos_map_inter_fold(m1, other):
-    return al_map_fold((lambda acc, k, _v: (map_put(acc, k, True) if (k in other) else acc)), {}, m1)
+    return al_map_fold((lambda acc, k, _v: (xa_air_opt_l_sbpos_set_put(acc, k) if (k in other) else acc)), xa_air_opt_l_sbpos_set_empty(), m1)
 
-# Computes the key intersection of two boolean fact maps (every value is `t`): an operand contained in the other is
-# the result as is; otherwise the smaller map's keys are folded.
-def xa_air_opt_l_sbpos_map_inter(m1, m2):
-    n1 = al_len(m1)
-    n2 = al_len(m2)
-    if al_eq(m1, m2):
-        return m1
-    elif (al_num_eq(n1, 0) or al_num_eq(n2, 0)):
-        return {}
-    elif (n1 <= n2):
-        if al_truthy(xa_air_v_set_keys_sub_p(m1, m2)):
-            return m1
-        else:
-            return xa_air_opt_l_sbpos_map_inter_fold(m1, m2)
-    elif al_truthy(xa_air_v_set_keys_sub_p(m2, m1)):
-        return m2
+# Computes the key intersection of two persistent-log boolean fact sets in O(delta) via LCA walk.
+def xa_air_opt_l_sbpos_map_inter(ps1, ps2):
+    if al_eq(ps1, ps2):
+        return ps1
     else:
-        return xa_air_opt_l_sbpos_map_inter_fold(m2, m1)
+        m1 = ps1[0]
+        m2 = ps2[0]
+        n1 = al_len(m1)
+        n2 = al_len(m2)
+        if (al_num_eq(n1, 0) or al_num_eq(n2, 0)):
+            return xa_air_opt_l_sbpos_set_empty()
+        elif al_eq(m1, m2):
+            return ps1
+        else:
+            lca = xa_air_opt_lca_walk(ps1[1], ps1[2], ps2[1], ps2[2], None, None, 0)
+            if al_truthy(nth(0, lca)):
+                blog = nth(1, lca)
+                bd = nth(2, lca)
+                k1s = nth(3, lca)
+                k2s = nth(4, lca)
+                base = (ps1 if ((k1s is None) and al_eq(blog, ps1[1])) else (ps2 if ((k2s is None) and al_eq(blog, ps2[1])) else (xa_air_opt_l_sbpos_set_empty() if (blog is None) else [blog[1], blog, bd])))
+                return xa_air_opt_l_sbpos_inter_k2(k2s, m2, xa_air_opt_l_sbpos_inter_k1(k1s, m1, m2, base))
+            elif (n1 <= n2):
+                if al_truthy(xa_air_v_set_keys_sub_p(m1, m2)):
+                    return ps1
+                else:
+                    return xa_air_opt_l_sbpos_map_inter_fold(m1, m2)
+            elif al_truthy(xa_air_v_set_keys_sub_p(m2, m1)):
+                return ps2
+            else:
+                return xa_air_opt_l_sbpos_map_inter_fold(m2, m1)
 
-# True when two boolean fact maps contain the exact same key set.
-def xa_air_opt_l_sbpos_map_eq_p(m1, m2):
-    return (xa_air_v_set_keys_sub_p(m1, m2) if al_num_eq(al_len(m1), al_len(m2)) else None)
+# True when every key in `ks` has identical membership in maps `m1` and `m2`.
+# local
+def xa_air_opt_l_sbpos_eq_ks_p(ks, m1, m2):
+    if (ks is None):
+        return True
+    elif (not al_eq(al_bool((head(ks) in m1)), al_bool((head(ks) in m2)))):
+        return None
+    else:
+        return xa_air_opt_l_sbpos_eq_ks_p(tail(ks), m1, m2)
+
+# True when two persistent-log boolean fact sets contain the exact same key set (O(delta) via LCA).
+def xa_air_opt_l_sbpos_map_eq_p(ps1, ps2):
+    return (
+        True
+        if al_eq(ps1, ps2)
+        else (
+            lambda m1, m2:
+                (True if al_eq(m1, m2) else (None if (not al_num_eq(al_len(m1), al_len(m2))) else (True if al_num_eq(al_len(m1), 0) else (
+                    lambda lca:
+                        (
+                            (
+                                xa_air_opt_l_sbpos_eq_ks_p(nth(4, lca), m1, m2)
+                                if al_truthy(xa_air_opt_l_sbpos_eq_ks_p(nth(3, lca), m1, m2))
+                                else None
+                            )
+                            if al_truthy(nth(0, lca))
+                            else xa_air_v_set_keys_sub_p(m1, m2)
+                        )
+                )(xa_air_opt_lca_walk(ps1[1], ps1[2], ps2[1], ps2[2], None, None, 0)))))
+        )(ps1[0], ps2[0])
+    )
 
 # Lattice meet of two dataflow states (`'top` is the identity element).
 def xa_air_opt_l_sbpos_meet(s1, s2):
@@ -1386,7 +1481,7 @@ def xa_air_opt_l_sbpos_xfer_insts(insts, i, n, sb, pos_m, pos_v, nz_v, fix_v, sb
         args = xa_air_inst_args(ins)
         attrs = xa_air_inst_attrs(ins)
         fix_v_2 = (
-            map_put(fix_v, d0, True)
+            xa_air_opt_l_sbpos_set_put(fix_v, d0)
             if ((not (d0 is None)) and al_truthy(xa_air_opt_l_sbpos_def_adds_fix_p(op, ins, fix_v)))
             else fix_v
         )
@@ -1418,8 +1513,7 @@ def xa_air_opt_l_sbpos_del_params(params, fix_v):
     if (params is None):
         return fix_v
     else:
-        pn = xa_air_v_param_name(head(params))
-        return xa_air_opt_l_sbpos_del_params(tail(params), (map_del(fix_v, pn) if (pn in fix_v) else fix_v))
+        return xa_air_opt_l_sbpos_del_params(tail(params), xa_air_opt_l_sbpos_set_del(fix_v, xa_air_v_param_name(head(params))))
 
 # Simultaneously binds `params` from incoming `eargs` against snapshot `old-fix`, setting proven-fix params and
 # clearing non-fix params so backedges cannot retain stale loop-header facts from prior fixpoint iterations.
@@ -1434,7 +1528,11 @@ def xa_air_opt_l_sbpos_bind_params_loop(params, eargs, old_fix, cur_fix):
             xa_air_v_has_fact_p(xa_air_v_param_facts(p), "fix"),
             lambda: xa_air_opt_l_sbpos_op_is_fix_p(head(eargs), pt, old_fix)
         )
-        nf = (map_put(cur_fix, pn, True) if al_truthy(ok) else (map_del(cur_fix, pn) if (pn in cur_fix) else cur_fix))
+        nf = (
+            xa_air_opt_l_sbpos_set_put(cur_fix, pn)
+            if al_truthy(ok)
+            else xa_air_opt_l_sbpos_set_del(cur_fix, pn)
+        )
         return xa_air_opt_l_sbpos_bind_params_loop(tail(params), tail(eargs), old_fix, nf)
 
 # Applies incoming edge argument list `eargs` to target block parameters `bparams` on state `st`.
@@ -1484,11 +1582,11 @@ def xa_air_opt_l_sbpos_br_arm_state(out_pair, c_op, is_true_p, bt, bf, info):
         else:
             gv = gt0_m.get(cn)
             gp = (None if (gv is None) else vb_m.get(gv))
-            pos1 = (pos_m if (gv is None) else map_put(pos_m, gv, True))
-            pv1 = (pos_v if (gp is None) else map_put(pos_v, gp, True))
-            nz1 = (nz_v if (gp is None) else map_put(nz_v, gp, True))
+            pos1 = (pos_m if (gv is None) else xa_air_opt_l_sbpos_set_put(pos_m, gv))
+            pv1 = (pos_v if (gp is None) else xa_air_opt_l_sbpos_set_put(pos_v, gp))
+            nz1 = (nz_v if (gp is None) else xa_air_opt_l_sbpos_set_put(nz_v, gp))
             fp = fix_m.get(cn)
-            fx1 = (fix_v if (fp is None) else map_put(fix_v, fp, True))
+            fx1 = (fix_v if (fp is None) else xa_air_opt_l_sbpos_set_put(fix_v, fp))
             return [sb, pos1, pv1, nz1, fx1]
 
 # Meets all `switch` outgoing arms targeting `dst-b` (with their edge argument lists) into `acc`, returning `(cons acc hit-p)`.
@@ -1563,7 +1661,8 @@ def xa_air_opt_l_sbpos_meet_preds(ps, dst_b, bparams, blocks, out_m, blkidx, inf
 # Entry/handler/unreachable fallback: carries the per-fn `init-fix-v` seeded from (facts fix) params so
 # immutable parameter facts hold on every reachable block including handlers.
 def xa_air_opt_l_sbpos_bot_init(init_fix_v):
-    return [None, {}, {}, {}, init_fix_v]
+    e = xa_air_opt_l_sbpos_set_empty()
+    return [None, e, e, e, init_fix_v]
 
 # Fast transfer over one block when `has-sb == nil` and `gt0-m` is empty: only tracks `fix-v` additions (zero map allocs).
 # local
@@ -1580,12 +1679,22 @@ def xa_air_opt_l_sbpos_xfer_fix_only(insts, i: int, n: int, fix_v):
             op0 = xa_air_inst_op(ins)
             op = (op0 if stringp(op0) else str(op0))
             return xa_air_opt_l_sbpos_xfer_fix_only(insts, al_wrap((i + 1)), n, (
-                map_put(fix_v, d0, True)
+                xa_air_opt_l_sbpos_set_put(fix_v, d0)
                 if al_truthy(xa_air_opt_l_sbpos_def_adds_fix_p(op, ins, fix_v))
                 else fix_v
             ))
 
-# Fused `!map` (`in-m`) bounded optimistic fixpoint solver (up to `max-iter` RPO sweeps).
+# True when any predecessor in `ps` has no computed exit state in `out-m` yet (backedge/cycle on first sweep).
+# local
+def xa_air_opt_l_sbpos_preds_miss_p(ps, out_m):
+    if (ps is None):
+        return None
+    elif (out_m.get(head(ps)) is None):
+        return True
+    else:
+        return xa_air_opt_l_sbpos_preds_miss_p(tail(ps), out_m)
+
+# Fused `!map` (`in-m`) bounded optimistic fixpoint solver (up to `max-iter` RPO sweeps; 1 sweep on acyclic CFGs).
 # local
 # !unique: in_m: !map
 def xa_air_opt_l_sbpos_fix_u(iter, max_iter, full_rpo, rpo, blocks, preds, blkidx, info, init_bot, in_m: dict[Any, Any], out_m, chg):
@@ -1600,10 +1709,24 @@ def xa_air_opt_l_sbpos_fix_u(iter, max_iter, full_rpo, rpo, blocks, preds, blkid
         b = head(rpo)
         ps = preds.get(b)
         bparams = (None if al_num_eq(b, 0) else xa_air_blk_params(al_vec_ref(blocks, b)))
-        st_in0 = (init_bot if (al_num_eq(b, 0) or al_eq(ps, sym("handler")) or (ps is None)) else (
-            lambda m:
-                (init_bot if al_eq(m, sym("top")) else m)
-        )(xa_air_opt_l_sbpos_meet_preds(ps, b, bparams, blocks, out_m, blkidx, info, sym("top"))))
+        is_root = (al_bool(al_num_eq(b, 0)) or (al_eq(ps, sym("handler")) or al_bool((ps is None))))
+        miss0 = (
+            (
+                (xa_air_opt_l_sbpos_preds_miss_p(ps, out_m) if (not al_truthy(is_root)) else None)
+                if (not al_truthy(chg))
+                else None
+            )
+            if al_num_eq(iter, 0)
+            else None
+        )
+        st_in0 = (
+            init_bot
+            if al_truthy(is_root)
+            else (
+                lambda m:
+                    (init_bot if al_eq(m, sym("top")) else m)
+            )(xa_air_opt_l_sbpos_meet_preds(ps, b, bparams, blocks, out_m, blkidx, info, sym("top")))
+        )
         st_in = (
             st_in0
             if (bparams is None)
@@ -1641,7 +1764,7 @@ def xa_air_opt_l_sbpos_fix_u(iter, max_iter, full_rpo, rpo, blocks, preds, blkid
             if (al_truthy(bchg) or (out_m.get(b) is None))
             else out_m.get(b)
         )
-        return xa_air_opt_l_sbpos_fix_u(iter, max_iter, full_rpo, tail(rpo), blocks, preds, blkidx, info, init_bot, (map_put(in_m, b, st_in) if al_truthy(bchg) else in_m), (map_put(out_m, b, out_pair) if al_truthy(bchg) else out_m), (chg if al_truthy(chg) else bchg))
+        return xa_air_opt_l_sbpos_fix_u(iter, max_iter, full_rpo, tail(rpo), blocks, preds, blkidx, info, init_bot, (map_put(in_m, b, st_in) if al_truthy(bchg) else in_m), (map_put(out_m, b, out_pair) if al_truthy(bchg) else out_m), (chg if al_truthy(chg) else (miss0 if al_num_eq(iter, 0) else bchg)))
 
 # Bounded optimistic fixpoint solver (up to `max-iter` RPO sweeps); returns `(cons in-m out-m)` or nil.
 def xa_air_opt_l_sbpos_fixpoint(iter, max_iter, rpo, blocks, preds, blkidx, info, init_bot, in_m, out_m):
@@ -1743,7 +1866,7 @@ def xa_air_opt_l_sbpos_rw_rpo(rpo, blocks, in_m, info, folded_b1, blks_m):
         blk = al_vec_ref(blocks, b)
         st = in_m.get(b)
         insts = xa_air_blk_insts(blk)
-        rr = xa_air_opt_l_sbpos_rw_insts(insts, 0, al_len(insts), nth(0, st), nth(1, st), nth(2, st), nth(3, st), nth(4, st), {}, info, folded_b1, None, None)
+        rr = xa_air_opt_l_sbpos_rw_insts(insts, 0, al_len(insts), nth(0, st), (nth(1, st))[0], (nth(2, st))[0], (nth(3, st))[0], (nth(4, st))[0], {}, info, folded_b1, None, None)
         ninsts = nth(0, rr)
         fb1 = nth(1, rr)
         ichg = nth(2, rr)
@@ -2163,7 +2286,7 @@ def xa_air_opt_l_sb_pos_core(blocks, blkidx, rr_opt, has_hnd, has_hcase):
             if (preds is None):
                 return cons(blocks, None)
             else:
-                init_fix_v = xa_air_opt_l_sbpos_init_fix_v_params(xa_air_blk_params(blocks[0]), {})
+                init_fix_v = xa_air_opt_l_sbpos_init_fix_v_params(xa_air_blk_params(blocks[0]), xa_air_opt_l_sbpos_set_empty())
                 init_bot = xa_air_opt_l_sbpos_bot_init(init_fix_v)
                 fxp = xa_air_opt_l_sbpos_fixpoint(0, 12, rpo, blocks, preds, blkidx, info, init_bot, {}, {})
                 if (fxp is None):

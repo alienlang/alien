@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 173 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 175 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -796,10 +796,127 @@ function xaO2SimplifyLetstarLoop(rbnds, renvs, curbody, kept, mset, globs, ctxin
   }
 }
 
+/**
+ * Bottom-up `-O2` loop for large `let*` blocks maintaining incremental `!map` free-var and flat-CSE sets
+ * (O(1) free-var delta on fallback copy-prop; full index rebuild only on structural SRA, slice, or fallback CSE rewrites).
+ */
+// local
+/** @param {ReadonlyMap<unknown, unknown>} fvs @param {ReadonlyMap<unknown, unknown>} cex @unique fvs: !map, cex: !map */
+function xaO2SimplifyLetstarFastLoop(rbnds, renvs, curbody, kept, fvs, cex, mset, globs, ctxinfo) {
+  if ((rbnds === null)) {
+    if ((kept === null)) {
+      return xaMacMkProgn(curbody);
+    } else {
+      return cons(sym("let*"), cons(kept, curbody));
+    }
+  } else {
+    const b = head(rbnds);
+    const env = head(renvs);
+    const vname = al_str(xaMacBndVar(b));
+    const rhs = nth(1n, b);
+    const typed = pairp(head(b));
+    const shad = nth(0n, env);
+    const rhsTenv = nth(1n, env);
+    const rhsSfenv = nth(2n, env);
+    const usedP = al_bool(fvs.has(vname));
+    const sc = ((kept === null) ? curbody : [cons(sym("let*"), cons(kept, curbody))]);
+    const sra = (
+      (al_truthy(typed) || (xaO2SraRhsSpec(rhs, shad, rhsTenv, mset, ctxinfo) === null))
+        ? null
+        : xaO2TrySra(vname, rhs, sc, rbnds, kept, mset, globs, shad, shad, rhsTenv, ctxinfo)
+    );
+    const rw = (
+      ((!(sra === null)) || al_truthy(typed) || (xaO2SliceCallP(rhs) === null))
+        ? null
+        : xaO2TrySinkSlice(vname, rhs, sc, mset, globs, shad, shad)
+    );
+    const cpOk = (
+      (sra === null)
+        ? (
+          (rw === null)
+            ? (
+              (typed === null)
+                ? (
+                  (xaO2UniqSymP(rhs, ctxinfo) === null)
+                    ? (
+                      (xaSbHasP(vname, mset) === null)
+                        ? xaO2CopyPropRhsP(rhs, vname, mset, globs, xaSbHasP("t", shad), shad)
+                        : null
+                    )
+                    : null
+                )
+                : null
+            )
+            : null
+        )
+        : null
+    );
+    const cp = (
+      (al_truthy(cpOk) && al_truthy(usedP))
+        ? xaO2TryCopyPropLetstar(vname, rhs, sc, mset, globs, xaSbHasP("t", shad), shad)
+        : null
+    );
+    const ck = (
+      ((!(sra === null)) || (!(rw === null)) || al_truthy(cpOk) || al_truthy(typed))
+        ? null
+        : xaO2CseFlatKey(rhs)
+    );
+    const cse = (
+      ((!(ck === null)) && cex.has(ck))
+        ? xaO2TryCseIn(vname, rhs, sc, rbnds, 0n, true, shad, rhsTenv, mset, globs, ctxinfo)
+        : null
+    );
+    if ((!(cp === null))) {
+      const f1 = (
+        (al_truthy(xaO2SpecialHeadP(vname)) || al_truthy(xaO2NoncallHeadP(vname)))
+          ? fvs
+          : mapDel(fvs, vname)
+      ); // !unique
+      const yn = xaO2CopyPropSymName(rhs);
+      const f2 = ((yn === null) ? f1 : mapPut(f1, yn, true)); // !unique
+      return xaO2SimplifyLetstarFastLoop(tail(rbnds), tail(renvs), tail(cp), null, f2, ((tail(rbnds) === null) ? cex : xaO2CexScan(tail(cp), cex, new Map(), null)), mset, globs, ctxinfo);
+    } else if (((!(sra === null)) || (!(rw === null)) || (!(cse === null)))) {
+      const nb = ((!(sra === null)) ? tail(sra) : ((!(rw === null)) ? rw : ((kept === null) ? cse : tail(tail(head(cse))))));
+      const nk = ((!(sra === null)) ? reverse(head(sra)) : ((!(rw === null)) ? null : ((kept === null) ? [b] : cons(b, head(tail(head(cse)))))));
+      const ns = ((nk === null) ? nb : [cons(sym("let*"), cons(nk, nb))]);
+      return xaO2SimplifyLetstarFastLoop(tail(rbnds), tail(renvs), nb, nk, xaO2FvAdd(xaPushExprsWith(null, null, ns), new Map()), xaO2CexScan(ns, new Map(), new Map(), null), mset, globs, ctxinfo);
+    } else if ((al_truthy(cpOk) && (!al_truthy(usedP)))) {
+      return xaO2SimplifyLetstarFastLoop(tail(rbnds), tail(renvs), curbody, kept, fvs, cex, mset, globs, ctxinfo);
+    } else if (((typed === null) &&
+      (!al_truthy(usedP)) &&
+      (xaSbHasP(vname, mset) === null) &&
+      al_truthy(xaO2TfPureInP(rhs, shad, rhsTenv, rhsSfenv, mset, ctxinfo)))) {
+      return xaO2SimplifyLetstarFastLoop(tail(rbnds), tail(renvs), curbody, kept, fvs, cex, mset, globs, ctxinfo);
+    } else {
+      return xaO2SimplifyLetstarFastLoop(tail(rbnds), tail(renvs), curbody, cons(b, kept), xaO2FvAdd([cons(rhs, null)], mapDel(fvs, vname)), ((!(ck === null)) ? mapPut(cex, ck, true) : xaO2CexScan([rhs], cex, new Map(), null)), mset, globs, ctxinfo);
+    }
+  }
+}
+
+/**
+ * Fast `-O2` optimizer for large `let*` blocks (`>= 5` bindings): runs single-pass top-down versioned copy-prop/CSE
+ * then incremental bottom-up SRA, slice-sinking, fallback copy-prop/CSE, and DCE.
+ */
+// local
+function xaO2SimplifyLetstarFast(rbnds, renvs, curbody, mset, globs, ctxinfo) {
+  const td = xaO2LetstarTdCse(rbnds, renvs, curbody, mset, globs, ctxinfo);
+  const rb1 = head(td);
+  const cb1 = tail(td);
+  return xaO2SimplifyLetstarFastLoop(rb1, renvs, cb1, null, xaO2FvAdd(xaPushExprsWith(null, null, cb1), new Map()), xaO2CexScan(cb1, new Map(), new Map(), null), mset, globs, ctxinfo);
+}
+
 /** Dispatches `-O2` binding-level simplification for `let` vs `let*`, reusing precomputed reversed `let*` env snapshots. */
 function xaO2SimplifyLetWith(hd, bnds, rbnds, renvs, body, mset, globs, shad, otenv, osf, ctxinfo) {
   if (al_equal(al_str(hd), "let*")) {
-    return xaO2SimplifyLetstarLoop(rbnds, renvs, body, null, mset, globs, ctxinfo);
+    if ((pairp(rbnds) &&
+      pairp(tail(rbnds)) &&
+      pairp(tail(tail(rbnds))) &&
+      pairp(tail(tail(tail(rbnds)))) &&
+      pairp(tail(tail(tail(tail(rbnds))))))) {
+      return xaO2SimplifyLetstarFast(rbnds, renvs, body, mset, globs, ctxinfo);
+    } else {
+      return xaO2SimplifyLetstarLoop(rbnds, renvs, body, null, mset, globs, ctxinfo);
+    }
   } else {
     const bshad = xaSymSetAddList(xaCapLetNames(bnds, null), shad);
     return xaO2SimplifyLetLoop(bnds, bnds, 0n, body, mset, globs, shad, bshad, otenv, osf, ctxinfo, null);

@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 173 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 175 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_o2_sra_used_loop/2, xa_o2_sra_used_init/3, xa_o2_sra_fresh_sym/5, xa_o2_sra_mk_syms/8, xa_o2_rw_infer_typ/4, xa_o2_sra_all_typ_p/5, xa_o2_sra_tag_const_p/1, xa_o2_sra_rhs_spec/5, xa_o2_sra_valid_read_p/7, xa_o2_sra_push_cond_chk/5, xa_o2_sra_push_case_chk/5, xa_o2_sra_letstar_chk/6, xa_o2_sra_check_loop/5, xa_o2_sra_repl_val/5, xa_o2_sra_rw_list/9, xa_o2_sra_rw_clauses/9, xa_o2_sra_rw_letstar/10, xa_o2_sra_rw_eval/9, xa_o2_sra_rw_cont/7, xa_o2_try_sra/11, xa_o2_rw_strict_fixnum_p/6, xa_o2_rw_elem_types_loop/5, xa_o2_rw_vec_elem_types/5, xa_o2_rw_bind_let_cvenv/8, xa_o2_rw_bind_let_tenv/5, xa_o2_rw_bind_let_sfenv/8, xa_o2_simplify_let_loop/12, xa_o2_simplify_letstar_loop/7, xa_o2_simplify_let_with/11, xa_o2_rw_list/9, xa_o2_rw_clauses/9, xa_o2_rw_let/10, xa_o2_rw_cond/10, xa_o2_rw_eval/9, xa_o2_rw_cont/5, xa_o2_ctor_param_idx/3, xa_o2_ctor_subst_eval/4, xa_o2_ctor_subst_list/4, xa_o2_ctor_subst_cont/4, xa_o2_quoted_sym_p/1, xa_o2_var_call1_p/3, xa_o2_vec_ref0_p/2, xa_o2_ctor_direct_elems_p/3, xa_o2_ctor_arg_match_p/8, xa_o2_ctor_args_ok_p/8, xa_o2_ctor_all_syms_unshad_p/2, xa_o2_ctor_syms_unshad_tenv_p/3, xa_o2_ctor_no_param_collide_p/2, xa_o2_ctor_body_hygienic_p/5, xa_o2_pred_tail_match_p/3, xa_o2_adt_acc_body_p/3, xa_o2_pred_body_p/3, xa_o2_ctor_local_immut_sym_p/3, xa_o2_ctor_ret_ok_p/9, xa_o2_ctor_field_proven_p/11, xa_o2_try_expand_ctor_call/7, xa_o2_rw_fixpt_pseed/10, xa_o2_rw_defuns_loop_mres/14, xa_o2_is_cdr_of_p/2, xa_o2_f64abi_bind_params/4, xa_o2_f64abi_st_raw_f64_nf/2, xa_o2_f64abi_raw_acc_fn_info/4, xa_o2_f64abi_expr_typ/6, xa_o2_f64abi_fixexpr_p/7, xa_o2_f64abi_gpr_arg_ok_p/8, xa_o2_f64abi_all_f64_loop/8, xa_o2_f64abi_nonraw_vec_p/3, xa_o2_f64abi_is_f64_expr_p/8, xa_o2_f64abi_gpr_bi_p/10, xa_o2_f64abi_push_all/6, xa_o2_f64abi_push_seq/6, xa_o2_f64abi_push_andor/5, xa_o2_f64abi_push_cond/7, xa_o2_f64abi_bind_let/11, xa_o2_f64abi_bind_letstar/9, xa_o2_f64abi_push_call_args/9, xa_o2_f64abi_step_call_f64/11, xa_o2_f64abi_step_call_gpr/12, xa_o2_f64abi_body_loop/8, xa_o2_f64abi_fn_ok_p/6, xa_o2_f64abi_seed/5, xa_o2_f64abi_fixpt_step/9, xa_o2_f64abi_fixpt/6, xa_o2_attach_f64abi/1, xa_cond_is_default_p/2, xa_case_is_def_head_p/1, xa_o2_mv_push_cond/5, xa_o2_mv_push_case/6, xa_o2_single_ret_opaque_p/1, xa_o2_single_ret_call_target/6, xa_o2_single_ret_call/5, xa_o2_single_ret_push/4, xa_o2_single_ret_loop/3, xa_o2_function_single_ret_p/4, xa_air_r1_drop_nth/4, xa_air_opt_r1_dedup_phi_fn/1, xa_air_opt_r1_unbox_lh_fn/1, xa_air_r1_ua_safe_blks/6, xa_air_opt_r1_ult_add_fn/1, xa_air_opt_r1_sink_br_fn/1, xa_air_opt_r1_untag_use_fn/1, xa_air_opt_r1_load2_win_fn/1]).
 
@@ -1113,10 +1113,218 @@ xa_o2_simplify_letstar_loop(Rbnds, Renvs, Curbody, Kept, Mset, Globs, Ctxinfo) -
             end
     end.
 
+%% Bottom-up `-O2` loop for large `let*` blocks maintaining incremental `!map` free-var and flat-CSE sets
+%% (O(1) free-var delta on fallback copy-prop; full index rebuild only on structural SRA, slice, or fallback CSE rewrites).
+% local
+% !unique: Fvs: !map, Cex: !map
+% -spec xa_o2_simplify_letstar_fast_loop(any(), any(), any(), any(), map(), map(), any(), any(), any()) -> any().
+xa_o2_simplify_letstar_fast_loop(Rbnds, Renvs, Curbody, Kept, Fvs, Cex, Mset, Globs, Ctxinfo) ->
+    case (Rbnds =:= nil orelse Rbnds =:= []) of
+        true ->
+            case (Kept =:= nil orelse Kept =:= []) of
+                true -> xa_mac_mk_progn(Curbody);
+                false -> ['let*' | al_cons(Kept, Curbody)]
+            end;
+        false ->
+            B = al_car(Rbnds),
+            Env = al_car(Renvs),
+            Vname = al_str(xa_mac_bnd_var(B)),
+            Rhs = al_nth(1, B),
+            Typed = al_pairp(al_car(B)),
+            Shad = al_nth(0, Env),
+            RhsTenv = al_nth(1, Env),
+            RhsSfenv = al_nth(2, Env),
+            UsedP = maps:is_key(Vname, Fvs),
+            Sc = case (Kept =:= nil orelse Kept =:= []) of
+                true -> Curbody;
+                false -> [['let*' | al_cons(Kept, Curbody)]]
+            end,
+            Sra = case (al_truthy(Typed) orelse al_null(xa_o2_sra_rhs_spec(Rhs, Shad, RhsTenv, Mset, Ctxinfo))) of
+                true -> nil;
+                false -> xa_o2_try_sra(Vname, Rhs, Sc, Rbnds, Kept, Mset, Globs, Shad, Shad, RhsTenv, Ctxinfo)
+            end,
+            Rw = case ((not (Sra =:= nil orelse Sra =:= [])) orelse
+                al_truthy(Typed) orelse
+                al_null(xa_o2_slice_call_p(Rhs))) of
+                true -> nil;
+                false -> xa_o2_try_sink_slice(Vname, Rhs, Sc, Mset, Globs, Shad, Shad)
+            end,
+            CpOk = case (Sra =:= nil orelse Sra =:= []) of
+                true ->
+                    case (Rw =:= nil orelse Rw =:= []) of
+                        true ->
+                            case (Typed =:= nil orelse Typed =:= []) of
+                                true ->
+                                    case al_null(xa_o2_uniq_sym_p(Rhs, Ctxinfo)) of
+                                        true ->
+                                            case al_null(xa_sb_has_p(Vname, Mset)) of
+                                                true ->
+                                                    xa_o2_copy_prop_rhs_p(Rhs, Vname, Mset, Globs, xa_sb_has_p("t", Shad), Shad);
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end,
+            Cp = case (al_truthy(CpOk) andalso al_truthy(UsedP)) of
+                true -> xa_o2_try_copy_prop_letstar(Vname, Rhs, Sc, Mset, Globs, xa_sb_has_p("t", Shad), Shad);
+                false -> nil
+            end,
+            Ck = case ((not (Sra =:= nil orelse Sra =:= [])) orelse
+                (not (Rw =:= nil orelse Rw =:= [])) orelse
+                al_truthy(CpOk) orelse
+                al_truthy(Typed)) of
+                true -> nil;
+                false -> xa_o2_cse_flat_key(Rhs)
+            end,
+            Cse = case ((not (Ck =:= nil orelse Ck =:= [])) andalso maps:is_key(Ck, Cex)) of
+                true -> xa_o2_try_cse_in(Vname, Rhs, Sc, Rbnds, 0, true, Shad, RhsTenv, Mset, Globs, Ctxinfo);
+                false -> nil
+            end,
+            case (not (Cp =:= nil orelse Cp =:= [])) of
+                true -> F1 = case (al_truthy(xa_o2_special_head_p(Vname)) orelse al_truthy(xa_o2_noncall_head_p(Vname))) of
+                    true -> Fvs;
+                    false -> maps:remove(Vname, Fvs)
+                end,
+                Yn = xa_o2_copy_prop_sym_name(Rhs),
+                F2 = case (Yn =:= nil orelse Yn =:= []) of
+                    true -> F1;
+                    false -> al_put(F1, Yn, true)
+                end,
+                xa_o2_simplify_letstar_fast_loop(
+                    al_cdr(Rbnds),
+                    al_cdr(Renvs),
+                    al_cdr(Cp),
+                    nil,
+                    F2,
+                    case al_null(al_cdr(Rbnds)) of
+                        true -> Cex;
+                        false -> xa_o2_cex_scan(al_cdr(Cp), Cex, #{}, nil)
+                    end,
+                    Mset,
+                    Globs,
+                    Ctxinfo
+                );
+                false -> case ((not (Sra =:= nil orelse Sra =:= [])) orelse
+                    (not (Rw =:= nil orelse Rw =:= [])) orelse
+                    (not (Cse =:= nil orelse Cse =:= []))) of
+                    true -> Nb = case (not (Sra =:= nil orelse Sra =:= [])) of
+                        true -> al_cdr(Sra);
+                        false -> case (not (Rw =:= nil orelse Rw =:= [])) of
+                            true -> Rw;
+                            false -> case (Kept =:= nil orelse Kept =:= []) of
+                                true -> Cse;
+                                false -> al_cdr(al_cdr(al_car(Cse)))
+                            end
+                        end
+                    end,
+                    Nk = case (not (Sra =:= nil orelse Sra =:= [])) of
+                        true -> lists:reverse(al_car(Sra));
+                        false -> case (not (Rw =:= nil orelse Rw =:= [])) of
+                            true -> nil;
+                            false -> case (Kept =:= nil orelse Kept =:= []) of
+                                true -> [B];
+                                false -> al_cons(B, al_car(al_cdr(al_car(Cse))))
+                            end
+                        end
+                    end,
+                    Ns = case (Nk =:= nil orelse Nk =:= []) of
+                        true -> Nb;
+                        false -> [['let*' | al_cons(Nk, Nb)]]
+                    end,
+                    xa_o2_simplify_letstar_fast_loop(
+                        al_cdr(Rbnds),
+                        al_cdr(Renvs),
+                        Nb,
+                        Nk,
+                        xa_o2_fv_add(xa_push_exprs_with(nil, nil, Ns), #{}),
+                        xa_o2_cex_scan(Ns, #{}, #{}, nil),
+                        Mset,
+                        Globs,
+                        Ctxinfo
+                    );
+                    false -> case (al_truthy(CpOk) andalso (not al_truthy(UsedP))) of
+                        true -> xa_o2_simplify_letstar_fast_loop(
+                            al_cdr(Rbnds),
+                            al_cdr(Renvs),
+                            Curbody,
+                            Kept,
+                            Fvs,
+                            Cex,
+                            Mset,
+                            Globs,
+                            Ctxinfo
+                        );
+                        false -> case ((Typed =:= nil orelse Typed =:= []) andalso
+                            (not al_truthy(UsedP)) andalso
+                            al_null(xa_sb_has_p(Vname, Mset)) andalso
+                            al_truthy(xa_o2_tf_pure_in_p(Rhs, Shad, RhsTenv, RhsSfenv, Mset, Ctxinfo))) of
+                            true -> xa_o2_simplify_letstar_fast_loop(
+                                al_cdr(Rbnds),
+                                al_cdr(Renvs),
+                                Curbody,
+                                Kept,
+                                Fvs,
+                                Cex,
+                                Mset,
+                                Globs,
+                                Ctxinfo
+                            );
+                            false -> xa_o2_simplify_letstar_fast_loop(
+                                al_cdr(Rbnds),
+                                al_cdr(Renvs),
+                                Curbody,
+                                al_cons(B, Kept),
+                                xa_o2_fv_add([[Rhs]], maps:remove(Vname, Fvs)),
+                                case (not (Ck =:= nil orelse Ck =:= [])) of
+                                    true -> al_put(Cex, Ck, true);
+                                    false -> xa_o2_cex_scan([Rhs], Cex, #{}, nil)
+                                end,
+                                Mset,
+                                Globs,
+                                Ctxinfo
+                            )
+                        end
+                    end
+                end
+            end
+    end.
+
+%% Fast `-O2` optimizer for large `let*` blocks (`>= 5` bindings): runs single-pass top-down versioned copy-prop/CSE
+%% then incremental bottom-up SRA, slice-sinking, fallback copy-prop/CSE, and DCE.
+% local
+xa_o2_simplify_letstar_fast(Rbnds, Renvs, Curbody, Mset, Globs, Ctxinfo) ->
+    Td = xa_o2_letstar_td_cse(Rbnds, Renvs, Curbody, Mset, Globs, Ctxinfo),
+    Rb1 = al_car(Td),
+    Cb1 = al_cdr(Td),
+    xa_o2_simplify_letstar_fast_loop(
+        Rb1,
+        Renvs,
+        Cb1,
+        nil,
+        xa_o2_fv_add(xa_push_exprs_with(nil, nil, Cb1), #{}),
+        xa_o2_cex_scan(Cb1, #{}, #{}, nil),
+        Mset,
+        Globs,
+        Ctxinfo
+    ).
+
 %% Dispatches `-O2` binding-level simplification for `let` vs `let*`, reusing precomputed reversed `let*` env snapshots.
 xa_o2_simplify_let_with(Hd, Bnds, Rbnds, Renvs, Body, Mset, Globs, Shad, Otenv, Osf, Ctxinfo) ->
     case (al_str(Hd) =:= "let*") of
-        true -> xa_o2_simplify_letstar_loop(Rbnds, Renvs, Body, nil, Mset, Globs, Ctxinfo);
+        true ->
+            case ((is_list(Rbnds) andalso Rbnds =/= []) andalso
+                al_pairp(al_cdr(Rbnds)) andalso
+                al_pairp(al_cdr(al_cdr(Rbnds))) andalso
+                al_pairp(al_cdr(al_cdr(al_cdr(Rbnds)))) andalso
+                al_pairp(al_cdr(al_cdr(al_cdr(al_cdr(Rbnds)))))) of
+                true -> xa_o2_simplify_letstar_fast(Rbnds, Renvs, Body, Mset, Globs, Ctxinfo);
+                false -> xa_o2_simplify_letstar_loop(Rbnds, Renvs, Body, nil, Mset, Globs, Ctxinfo)
+            end;
         false ->
             Bshad = xa_sym_set_add_list(xa_cap_let_names(Bnds, nil), Shad),
             xa_o2_simplify_let_loop(Bnds, Bnds, 0, Body, Mset, Globs, Shad, Bshad, Otenv, Osf, Ctxinfo, nil)

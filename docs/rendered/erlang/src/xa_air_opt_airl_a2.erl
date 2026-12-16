@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 207 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 215 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_air_opt_l_const_alloc_size/1, xa_air_opt_l_coalesce_barrier_p/1, xa_air_opt_l_strip_batch_attrs/1, xa_air_opt_l_clear_batch_inst/1, xa_air_opt_l_mark_batch_insts/5, xa_air_opt_l_flush_batch/4, xa_air_opt_l_flush_members/2, xa_air_opt_l_scan_coalesce/7, xa_air_opt_l_has_batch_attr_p/3, xa_air_opt_l_coalesce_blk/1, xa_air_opt_l_coalesce_blks/5, xa_air_opt_l_passthru_target/1, xa_air_opt_l_build_pt_cbr_maps/6, xa_air_opt_l_pt_cbr_scan/7, xa_air_opt_l_cbr_want_names/3, xa_air_opt_l_cbr_single_slots_p/3, xa_air_opt_l_cbr_collect_ex/5, xa_air_opt_l_pt_cbr_maps/2, xa_air_opt_l_scan_pred_selects/6, xa_air_opt_l_resolve_blkref/4, xa_air_opt_l_thread_op/2, xa_air_opt_l_thread_ops/4, xa_air_opt_l_thread_br_arm/5, xa_air_opt_l_thread_cbr_term/4, xa_air_opt_l_thread_term/4, xa_air_opt_l_thread_insts/6, xa_air_opt_l_thread_blks_opt/8, xa_air_opt_l_jump_thread_core_opt/2, xa_air_opt_l_jump_thread_core/1, xa_air_opt_l_cfg_dce/1, xa_air_opt_l_sbpos_rt_gated_p/1, xa_air_opt_l_sbpos_rt_pure_p/1, xa_air_opt_l_sbpos_safe_op_p/1, xa_air_opt_l_sbpos_tc_sb_p/3, xa_air_opt_l_sbpos_var_imm/2, xa_air_opt_l_sbpos_gt0_var/2, xa_air_opt_l_sbpos_nth_var_name/2, xa_air_opt_l_sbpos_maybe_put/2, xa_air_opt_l_sbpos_rt_nz_args/4, xa_air_opt_l_sbpos_rt_fix_ret_p/1, xa_air_opt_l_sbpos_op_is_fix_p/3, xa_air_opt_l_sbpos_def_adds_fix_p/3, xa_air_opt_l_sbpos_init_fix_v_params/2, xa_air_opt_l_sbpos_prescan_rpo/9, xa_air_opt_l_sbpos_map_inter/2, xa_air_opt_l_sbpos_map_eq_p/2, xa_air_opt_l_sbpos_meet/2, xa_air_opt_l_sbpos_state_eq_p/2, xa_air_opt_l_sbpos_xfer_insts/11, xa_air_opt_l_sbpos_del_params/2, xa_air_opt_l_sbpos_bind_params_loop/4, xa_air_opt_l_sbpos_with_edge_params/3, xa_air_opt_l_sbpos_clear_edge_params/2, xa_air_opt_l_sbpos_br_arm_state/6, xa_air_opt_l_sbpos_meet_sw_edges/7, xa_air_opt_l_sbpos_meet_pred_edges/7, xa_air_opt_l_sbpos_meet_preds/8, xa_air_opt_l_sbpos_bot_init/1, xa_air_opt_l_sbpos_fixpoint/10, xa_air_opt_l_sbpos_pos_proven_p/6, xa_air_opt_l_sbpos_rw_insts/13, xa_air_opt_l_sbpos_rw_rpo/6, xa_air_opt_l_append_blks/5, xa_air_opt_l_sbpos_ops_use2_p/3, xa_air_opt_l_sbpos_ssa_clash_p/7, xa_air_opt_l_sbpos_used_other_p/6, xa_air_opt_l_sbpos_is_sbtrap_blk_p/2, xa_air_opt_l_sbpos_pred_sb_mix/8, xa_air_opt_l_sbpos_mk_pre_params/5, xa_air_opt_l_sbpos_redir_preds/8, xa_air_opt_l_sb_pos_core/5, xa_air_opt_l_sc_build_mut_set/3, xa_air_opt_l_sc_imm_ok_p/6, xa_word_l_fold_storex_add/5, xa_air_opt_kb_low_step/2, xa_air_opt_kb_align_lo/2, xa_air_opt_kb_align_hi/2, xa_air_opt_dp_fast_sub/9, xa_air_ipa2_scan_data/2, xa_air_ipa_plist_mod/2, xa_air_ipa_lr_rng_join/3, xa_air_ipa_lr_rng_ok_p/2, xa_air_ipa_lr_val_rng/2, xa_air_ipa_lr_edge_rm/4, xa_air_ipa_lr_load_entry/8, xa_air_ipa_lr_load_bp/8, xa_air_ipa_lr_merge_call/11, xa_air_ipa_lr_merge_site/9, xa_air_ipa_lr_pris/2, xa_air_ipa_lr_round/18, xa_air_ipa_lr_narrow/11, xa_air_ipa_lr_drop_rng/2, xa_air_ipa_lr_stamp_ps/7, xa_air_ipa_lr_stamp_blks/11, xa_air_ipa_len_range_l_mod/2, xa_air_ipa_svnm_x64_rt_map/0, xa_air_ipa_svnm_x64_clean/3, xa_air_ipa_svnm_x64_clean_map/1, xa_air_ipa_svnm_promote_x64/1, xa_air_opt_l_sc_sr_cascade/8, xa_air_r2u64_tq_blks/5, xa_air_r2u64_gd_bad/8, xa_air_r2u64_eqb/9, xa_air_r2u64_ucnt_ops/2, xa_air_r2u64_ucnt_blks/5, xa_air_r2u64_gvc/4, xa_air_r2u64_gplan/11]).
 
@@ -1175,11 +1175,58 @@ xa_air_opt_l_sbpos_nth_var_name(Args, K) ->
         false -> nil
     end.
 
+%% Empty delete-safe LCA persistent-log boolean set `(vec map log depth)`.
+% local
+xa_air_opt_l_sbpos_set_empty() ->
+    al_vec([#{}, nil, 0]).
+
+%% Tests membership of `k` in either a plain map or a persistent-log set.
+% local
+xa_air_opt_l_sbpos_set_has_p(Ps, K) ->
+    maps:is_key(K, case is_map(Ps) of
+    true -> Ps;
+    false -> al_at(Ps, 0)
+end).
+
+%% Adds `k -> t` to a plain map or persistent-log set, preserving identity when already present.
+% local
+xa_air_opt_l_sbpos_set_put(Ps, K) ->
+    case is_map(Ps) of
+        true -> al_put(Ps, K, true);
+        false ->
+            M = al_at(Ps, 0),
+            case maps:is_key(K, M) of
+                true -> Ps;
+                false ->
+                    Nm = al_put(M, K, true),
+                    al_vec([Nm, al_vec([K, Nm, al_at(Ps, 1)]), al_wrap((al_at(Ps, 2) + 1))])
+            end
+    end.
+
+%% Removes `k` from a persistent-log set (or plain map), recording a log step for delete-safe LCA meets.
+% local
+xa_air_opt_l_sbpos_set_del(Ps, K) ->
+    case is_map(Ps) of
+        true ->
+            case maps:is_key(K, Ps) of
+                true -> maps:remove(K, Ps);
+                false -> Ps
+            end;
+        false ->
+            M = al_at(Ps, 0),
+            case (not maps:is_key(K, M)) of
+                true -> Ps;
+                false ->
+                    Nm = maps:remove(K, M),
+                    al_vec([Nm, al_vec([K, Nm, al_at(Ps, 1)]), al_wrap((al_at(Ps, 2) + 1))])
+            end
+    end.
+
 %% Puts `v` into `m` when `v` is non-nil; returns `m` unchanged otherwise.
 xa_air_opt_l_sbpos_maybe_put(M, V) ->
     case (V =:= nil orelse V =:= []) of
         true -> M;
-        false -> al_put(M, V, true)
+        false -> xa_air_opt_l_sbpos_set_put(M, V)
     end.
 
 %% Records proven (val.bits p) > 0 on canonical user-space platforms (< 2^63); never populate with weaker !=0 facts pointer arguments guaranteed on normal return from verified FFI runtime calls.
@@ -1198,45 +1245,37 @@ xa_air_opt_l_sbpos_rt_nz_args(Rtn, Args, ZeroM, NzM) ->
             (Rtn =:= "rt_ffi_skip_json_ws") orelse
             (Rtn =:= "rt_ffi_span_eq") orelse
             (Rtn =:= "rt_ffi_memset")) of
-            true -> al_put(NzM, P1, true);
+            true -> xa_air_opt_l_sbpos_set_put(NzM, P1);
             false -> case (Rtn =:= "rt_ffi_memcpy") of
-                true -> M1 = al_put(NzM, P1, true),
-                A2 = case al_pairp(al_cdr(al_cdr(Args))) of
-                    true -> al_nth(2, Args);
-                    false -> nil
-                end,
-                case ((not (A2 =:= nil orelse A2 =:= [])) andalso (xa_air_v_op_tag(A2) =:= var)) of
-                    true -> al_put(M1, xa_air_v_op_arg1(A2), true);
-                    false -> M1
-                end;
+                true -> xa_air_opt_l_sbpos_maybe_put(
+                    xa_air_opt_l_sbpos_set_put(NzM, P1),
+                    xa_air_opt_l_sbpos_nth_var_name(Args, 2)
+                );
                 false -> case ((Rtn =:= "rt_ffi_copy_at") orelse
                     (Rtn =:= "rt_ffi_memeq") orelse
                     (Rtn =:= "rt_ffi_write_zigzag_from") orelse
                     (Rtn =:= "rt_ffi_write_zigzag_array")) of
-                    true -> M1_1 = al_put(NzM, P1, true),
-                    A3 = case (al_pairp(al_cdr(al_cdr(Args))) andalso al_pairp(al_cdr(al_cdr(al_cdr(Args))))) of
-                        true -> al_nth(3, Args);
-                        false -> nil
-                    end,
-                    case ((not (A3 =:= nil orelse A3 =:= [])) andalso (xa_air_v_op_tag(A3) =:= var)) of
-                        true -> al_put(M1_1, xa_air_v_op_arg1(A3), true);
-                        false -> M1_1
-                    end;
+                    true -> xa_air_opt_l_sbpos_maybe_put(
+                        xa_air_opt_l_sbpos_set_put(NzM, P1),
+                        xa_air_opt_l_sbpos_nth_var_name(Args, 3)
+                    );
                     false -> case ((Rtn =:= "rt_ffi_scan_copy_json_str") orelse
                         (Rtn =:= "rt_ffi_parse_i64_to") orelse
                         (Rtn =:= "rt_ffi_parse_f64_to") orelse
                         (Rtn =:= "rt_ffi_read_leb128_to") orelse
                         (Rtn =:= "rt_ffi_read_zigzag_to") orelse
                         (Rtn =:= "rt_ffi_read_zigzag_array")) of
-                        true -> M1_2 = al_put(NzM, P1, true),
-                        xa_air_opt_l_sbpos_maybe_put(M1_2, xa_air_opt_l_sbpos_nth_var_name(Args, 4));
+                        true -> xa_air_opt_l_sbpos_maybe_put(
+                            xa_air_opt_l_sbpos_set_put(NzM, P1),
+                            xa_air_opt_l_sbpos_nth_var_name(Args, 4)
+                        );
                         false -> case (is_list(Rtn) andalso
                             al_truthy(string_eq_at(Rtn, 0, "rt_ffi_")) andalso
                             al_truthy(xa_set_has(
                                 Rtn,
                                 " rt_ffi_read_u8 rt_ffi_write_u8 rt_ffi_read_i64 rt_ffi_read_i64_fx rt_ffi_write_i64 rt_ffi_read_i32 rt_ffi_read_u32 rt_ffi_write_i32 rt_ffi_read_u32_be rt_ffi_write_u32_be rt_ffi_read_u64_be rt_ffi_write_u64_be rt_ffi_read_f64 rt_ffi_write_f64 rt_ffi_read_f32 rt_ffi_write_f32 rt_ffi_write_leb128 rt_ffi_write_zigzag rt_ffi_write_bytes rt_ffi_write_i64_dec rt_ffi_crc32 rt_ffi_crc32c rt_ffi_xxh64 rt_ffi_find_byte rt_ffi_write_i32_vec rt_ffi_ptr_add "
                             ))) of
-                            true -> al_put(NzM, P1, true);
+                            true -> xa_air_opt_l_sbpos_set_put(NzM, P1);
                             false -> NzM
                         end
                     end
@@ -1263,7 +1302,11 @@ xa_air_opt_l_sbpos_rt_fix_ret_p(Rtn) ->
 %% True when operand `opnd` is a proven fixnum SSA variable under `fix-v` (raw `'imm-i` immediates are never
 %% treated as tagged `val` fixnums, preventing any unboxed-immediate confusion on `l.select` or block edges).
 xa_air_opt_l_sbpos_op_is_fix_p(Opnd, Ptype, FixV) ->
-    ((xa_air_v_op_tag(Opnd) =:= var) andalso maps:is_key(xa_air_v_op_arg1(Opnd), FixV)).
+    case (xa_air_v_op_tag(Opnd) =:= var) of
+        true ->
+            xa_air_opt_l_sbpos_set_has_p(FixV, xa_air_v_op_arg1(Opnd));
+        false -> nil
+    end.
 
 %% True for instruction forms that introduce a fresh provably-fix-tagged value: `l.fix.word`, any
 %% instruction whose refinement facts already carry the "fix" bit, fixnum `h.const` / copy / refine / select,
@@ -1303,9 +1346,15 @@ xa_air_opt_l_sbpos_def_adds_fix_p(Op, Ins, FixV) ->
                 end;
                 false -> case ((Op =:= "h.refine") orelse (Op =:= "h.copy") orelse (Op =:= "l.copy")) of
                     true -> Args_1 = xa_air_inst_args(Ins),
-                    ((is_list(Args_1) andalso Args_1 =/= []) andalso
-                        (xa_air_v_op_tag(al_car(Args_1)) =:= var) andalso
-                        maps:is_key(xa_air_v_op_arg1(al_car(Args_1)), FixV));
+                    case (is_list(Args_1) andalso Args_1 =/= []) of
+                        true ->
+                            case (xa_air_v_op_tag(al_car(Args_1)) =:= var) of
+                                true ->
+                                    xa_air_opt_l_sbpos_set_has_p(FixV, xa_air_v_op_arg1(al_car(Args_1)));
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
                     false -> case (Op =:= "l.select") of
                         true -> Dsts_1 = xa_air_inst_dsts(Ins),
                         Args_2 = xa_air_inst_args(Ins),
@@ -1374,7 +1423,7 @@ xa_air_opt_l_sbpos_init_fix_v_params(Params, Acc) ->
             xa_air_opt_l_sbpos_init_fix_v_params(
                 al_cdr(Params),
                 case al_truthy(xa_air_v_has_fact_p(xa_air_v_param_facts(P), "fix")) of
-                    true -> al_put(Acc, xa_air_v_param_name(P), true);
+                    true -> xa_air_opt_l_sbpos_set_put(Acc, xa_air_v_param_name(P));
                     false -> Acc
                 end
             )
@@ -1549,40 +1598,133 @@ xa_air_opt_l_sbpos_prescan_u(Rpo, Blocks, Insts, I, Ni, HasCand, HasSb, ZeroM, V
 xa_air_opt_l_sbpos_prescan_rpo(Rpo, Blocks, HasCand, ZeroM, VbM, A7M, FixM, NfixM, Gt0M) ->
     xa_air_opt_l_sbpos_prescan_u(Rpo, Blocks, nil, 0, 0, HasCand, nil, #{}, #{}, #{}, #{}, #{}, #{}).
 
-%% Intersects keys of `ks` against `other`, accumulating matching entries into `acc`.
-%% Unordered `map-fold` intersection of two boolean fact maps (order-independent, zero `map-keys` sort).
+%% Applies `k1s` delta keys since LCA onto `acc`, keeping `k` iff present in both `m1` and `m2`.
+% local
+xa_air_opt_l_sbpos_inter_k1(Ks, M1, M2, Acc) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> Acc;
+        false ->
+            K = al_car(Ks),
+            xa_air_opt_l_sbpos_inter_k1(
+                al_cdr(Ks),
+                M1,
+                M2,
+                case (maps:is_key(K, M1) andalso maps:is_key(K, M2)) of
+                    true -> xa_air_opt_l_sbpos_set_put(Acc, K);
+                    false -> xa_air_opt_l_sbpos_set_del(Acc, K)
+                end
+            )
+    end.
+
+%% Applies `k2s` delta deletions since LCA onto `acc` for keys absent in `m2`.
+% local
+xa_air_opt_l_sbpos_inter_k2(Ks, M2, Acc) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> Acc;
+        false ->
+            xa_air_opt_l_sbpos_inter_k2(
+                al_cdr(Ks),
+                M2,
+                case maps:is_key(al_car(Ks), M2) of
+                    true -> Acc;
+                    false -> xa_air_opt_l_sbpos_set_del(Acc, al_car(Ks))
+                end
+            )
+    end.
+
+%% Unordered `map-fold` intersection fallback when LCA step cap is exceeded.
 % local
 xa_air_opt_l_sbpos_map_inter_fold(M1, Other) ->
     al_map_fold(fun(Acc, K, _V) -> case maps:is_key(K, Other) of
-        true -> al_put(Acc, K, true);
+        true -> xa_air_opt_l_sbpos_set_put(Acc, K);
         false -> Acc
-    end end, #{}, M1).
+    end end, xa_air_opt_l_sbpos_set_empty(), M1).
 
-%% Computes the key intersection of two boolean fact maps (every value is `t`): an operand contained in the other is
-%% the result as is; otherwise the smaller map's keys are folded.
-xa_air_opt_l_sbpos_map_inter(M1, M2) ->
-    N1 = al_len(M1),
-    N2 = al_len(M2),
-    case (M1 =:= M2) of
-        true -> M1;
-        false -> case ((N1 =:= 0) orelse (N2 =:= 0)) of
-            true -> #{};
-            false -> case (N1 =< N2) of
-                true -> case al_truthy(xa_air_v_set_keys_sub_p(M1, M2)) of
-                    true -> M1;
-                    false -> xa_air_opt_l_sbpos_map_inter_fold(M1, M2)
-                end;
-                false -> case al_truthy(xa_air_v_set_keys_sub_p(M2, M1)) of
-                    true -> M2;
-                    false -> xa_air_opt_l_sbpos_map_inter_fold(M2, M1)
+%% Computes the key intersection of two persistent-log boolean fact sets in O(delta) via LCA walk.
+xa_air_opt_l_sbpos_map_inter(Ps1, Ps2) ->
+    case (Ps1 =:= Ps2) of
+        true -> Ps1;
+        false ->
+            M1 = al_at(Ps1, 0),
+            M2 = al_at(Ps2, 0),
+            N1 = al_len(M1),
+            N2 = al_len(M2),
+            case ((N1 =:= 0) orelse (N2 =:= 0)) of
+                true -> xa_air_opt_l_sbpos_set_empty();
+                false -> case (M1 =:= M2) of
+                    true -> Ps1;
+                    false -> Lca = xa_air_opt_lca_walk(al_at(Ps1, 1), al_at(Ps1, 2), al_at(Ps2, 1), al_at(Ps2, 2), nil, nil, 0),
+                    case al_truthy(al_nth(0, Lca)) of
+                        true -> Blog = al_nth(1, Lca),
+                        Bd = al_nth(2, Lca),
+                        K1s = al_nth(3, Lca),
+                        K2s = al_nth(4, Lca),
+                        Base = case ((K1s =:= nil orelse K1s =:= []) andalso (Blog =:= al_at(Ps1, 1))) of
+                            true -> Ps1;
+                            false -> case ((K2s =:= nil orelse K2s =:= []) andalso (Blog =:= al_at(Ps2, 1))) of
+                                true -> Ps2;
+                                false -> case (Blog =:= nil orelse Blog =:= []) of
+                                    true -> xa_air_opt_l_sbpos_set_empty();
+                                    false -> al_vec([al_at(Blog, 1), Blog, Bd])
+                                end
+                            end
+                        end,
+                        xa_air_opt_l_sbpos_inter_k2(K2s, M2, xa_air_opt_l_sbpos_inter_k1(K1s, M1, M2, Base));
+                        false -> case (N1 =< N2) of
+                            true -> case al_truthy(xa_air_v_set_keys_sub_p(M1, M2)) of
+                                true -> Ps1;
+                                false -> xa_air_opt_l_sbpos_map_inter_fold(M1, M2)
+                            end;
+                            false -> case al_truthy(xa_air_v_set_keys_sub_p(M2, M1)) of
+                                true -> Ps2;
+                                false -> xa_air_opt_l_sbpos_map_inter_fold(M2, M1)
+                            end
+                        end
+                    end
                 end
             end
+    end.
+
+%% True when every key in `ks` has identical membership in maps `m1` and `m2`.
+% local
+xa_air_opt_l_sbpos_eq_ks_p(Ks, M1, M2) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> true;
+        false -> case (not (maps:is_key(al_car(Ks), M1) =:= maps:is_key(al_car(Ks), M2))) of
+            true -> nil;
+            false -> xa_air_opt_l_sbpos_eq_ks_p(al_cdr(Ks), M1, M2)
         end
     end.
 
-%% True when two boolean fact maps contain the exact same key set.
-xa_air_opt_l_sbpos_map_eq_p(M1, M2) ->
-    case (al_len(M1) =:= al_len(M2)) of true -> xa_air_v_set_keys_sub_p(M1, M2); false -> nil end.
+%% True when two persistent-log boolean fact sets contain the exact same key set (O(delta) via LCA).
+xa_air_opt_l_sbpos_map_eq_p(Ps1, Ps2) ->
+    case (Ps1 =:= Ps2) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            begin
+                M1 = al_at(Ps1, 0),
+                M2 = al_at(Ps2, 0),
+                case (M1 =:= M2) of
+                    true -> true;
+                    false -> case (not (al_len(M1) =:= al_len(M2))) of
+                        true -> nil;
+                        false -> case (al_len(M1) =:= 0) of
+                            true -> true;
+                            false -> Lca = xa_air_opt_lca_walk(al_at(Ps1, 1), al_at(Ps1, 2), al_at(Ps2, 1), al_at(Ps2, 2), nil, nil, 0),
+                            case al_truthy(al_nth(0, Lca)) of
+                                true ->
+                                    case al_truthy(xa_air_opt_l_sbpos_eq_ks_p(al_nth(3, Lca), M1, M2)) of
+                                        true ->
+                                            xa_air_opt_l_sbpos_eq_ks_p(al_nth(4, Lca), M1, M2);
+                                        false -> nil
+                                    end;
+                                false -> xa_air_v_set_keys_sub_p(M1, M2)
+                            end
+                        end
+                    end
+                end
+            end
+    end.
 
 %% Lattice meet of two dataflow states (`'top` is the identity element).
 xa_air_opt_l_sbpos_meet(S1, S2) ->
@@ -1646,7 +1788,7 @@ xa_air_opt_l_sbpos_xfer_insts(Insts, I, N, Sb, PosM, PosV, NzV, FixV, SbLoads, S
             Attrs = xa_air_inst_attrs(Ins),
             FixV_1 = case ((not (D0 =:= nil orelse D0 =:= [])) andalso
                 al_truthy(xa_air_opt_l_sbpos_def_adds_fix_p(Op, Ins, FixV))) of
-                true -> al_put(FixV, D0, true);
+                true -> xa_air_opt_l_sbpos_set_put(FixV, D0);
                 false -> FixV
             end,
             case ((not (D0 =:= nil orelse D0 =:= [])) andalso
@@ -1770,13 +1912,9 @@ xa_air_opt_l_sbpos_del_params(Params, FixV) ->
     case (Params =:= nil orelse Params =:= []) of
         true -> FixV;
         false ->
-            Pn = xa_air_v_param_name(al_car(Params)),
             xa_air_opt_l_sbpos_del_params(
                 al_cdr(Params),
-                case maps:is_key(Pn, FixV) of
-                    true -> maps:remove(Pn, FixV);
-                    false -> FixV
-                end
+                xa_air_opt_l_sbpos_set_del(FixV, xa_air_v_param_name(al_car(Params)))
             )
     end.
 
@@ -1795,11 +1933,8 @@ xa_air_opt_l_sbpos_bind_params_loop(Params, Eargs, OldFix, CurFix) ->
                     xa_air_opt_l_sbpos_op_is_fix_p(al_car(Eargs), Pt, OldFix)
             end,
             Nf = case al_truthy(Ok) of
-                true -> al_put(CurFix, Pn, true);
-                false -> case maps:is_key(Pn, CurFix) of
-                    true -> maps:remove(Pn, CurFix);
-                    false -> CurFix
-                end
+                true -> xa_air_opt_l_sbpos_set_put(CurFix, Pn);
+                false -> xa_air_opt_l_sbpos_set_del(CurFix, Pn)
             end,
             xa_air_opt_l_sbpos_bind_params_loop(al_cdr(Params), al_cdr(Eargs), OldFix, Nf)
     end.
@@ -1864,20 +1999,20 @@ xa_air_opt_l_sbpos_br_arm_state(OutPair, COp, IsTrueP, Bt, Bf, Info) ->
                     end,
                     Pos1 = case (Gv =:= nil orelse Gv =:= []) of
                         true -> PosM;
-                        false -> al_put(PosM, Gv, true)
+                        false -> xa_air_opt_l_sbpos_set_put(PosM, Gv)
                     end,
                     Pv1 = case (Gp =:= nil orelse Gp =:= []) of
                         true -> PosV;
-                        false -> al_put(PosV, Gp, true)
+                        false -> xa_air_opt_l_sbpos_set_put(PosV, Gp)
                     end,
                     Nz1 = case (Gp =:= nil orelse Gp =:= []) of
                         true -> NzV;
-                        false -> al_put(NzV, Gp, true)
+                        false -> xa_air_opt_l_sbpos_set_put(NzV, Gp)
                     end,
                     Fp = maps:get(Cn, FixM, nil),
                     Fx1 = case (Fp =:= nil orelse Fp =:= []) of
                         true -> FixV;
-                        false -> al_put(FixV, Fp, true)
+                        false -> xa_air_opt_l_sbpos_set_put(FixV, Fp)
                     end,
                     [Sb, Pos1, Pv1, Nz1, Fx1]
             end
@@ -2027,7 +2162,8 @@ xa_air_opt_l_sbpos_meet_preds(Ps, DstB, Bparams, Blocks, OutM, Blkidx, Info, Acc
 %% Entry/handler/unreachable fallback: carries the per-fn `init-fix-v` seeded from (facts fix) params so
 %% immutable parameter facts hold on every reachable block including handlers.
 xa_air_opt_l_sbpos_bot_init(InitFixV) ->
-    [nil, #{}, #{}, #{}, InitFixV].
+    E = xa_air_opt_l_sbpos_set_empty(),
+    [nil, E, E, E, InitFixV].
 
 %% Fast transfer over one block when `has-sb == nil` and `gt0-m` is empty: only tracks `fix-v` additions (zero map allocs).
 % local
@@ -2055,14 +2191,25 @@ xa_air_opt_l_sbpos_xfer_fix_only(Insts, I, N, FixV) ->
                         al_wrap((I + 1)),
                         N,
                         case al_truthy(xa_air_opt_l_sbpos_def_adds_fix_p(Op, Ins, FixV)) of
-                            true -> al_put(FixV, D0, true);
+                            true -> xa_air_opt_l_sbpos_set_put(FixV, D0);
                             false -> FixV
                         end
                     )
             end
     end.
 
-%% Fused `!map` (`in-m`) bounded optimistic fixpoint solver (up to `max-iter` RPO sweeps).
+%% True when any predecessor in `ps` has no computed exit state in `out-m` yet (backedge/cycle on first sweep).
+% local
+xa_air_opt_l_sbpos_preds_miss_p(Ps, OutM) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> nil;
+        false -> case al_null(maps:get(al_car(Ps), OutM, nil)) of
+            true -> true;
+            false -> xa_air_opt_l_sbpos_preds_miss_p(al_cdr(Ps), OutM)
+        end
+    end.
+
+%% Fused `!map` (`in-m`) bounded optimistic fixpoint solver (up to `max-iter` RPO sweeps; 1 sweep on acyclic CFGs).
 % local
 % !unique: InM: !map
 % -spec xa_air_opt_l_sbpos_fix_u(any(), any(), any(), any(), any(), any(), any(), any(), any(), map(), any(), any()) -> any().
@@ -2094,13 +2241,28 @@ xa_air_opt_l_sbpos_fix_u(Iter, MaxIter, FullRpo, Rpo, Blocks, Preds, Blkidx, Inf
             true -> nil;
             false -> xa_air_blk_params(al_at(Blocks, B))
         end,
-        StIn0 = case ((B =:= 0) orelse (Ps =:= handler) orelse (Ps =:= nil orelse Ps =:= [])) of
+        IsRoot = ((B =:= 0) orelse (Ps =:= handler) orelse (Ps =:= nil orelse Ps =:= [])),
+        Miss0 = case (Iter =:= 0) of
+            true ->
+                case (not al_truthy(Chg)) of
+                    true ->
+                        case (not al_truthy(IsRoot)) of
+                            true ->
+                                xa_air_opt_l_sbpos_preds_miss_p(Ps, OutM);
+                            false -> nil
+                        end;
+                    false -> nil
+                end;
+            false -> nil
+        end,
+        StIn0 = case al_truthy(IsRoot) of
             true -> InitBot;
-            false -> M = xa_air_opt_l_sbpos_meet_preds(Ps, B, Bparams, Blocks, OutM, Blkidx, Info, top),
-            case (M =:= top) of
-                true -> InitBot;
-                false -> M
-            end
+            false ->
+                M = xa_air_opt_l_sbpos_meet_preds(Ps, B, Bparams, Blocks, OutM, Blkidx, Info, top),
+                case (M =:= top) of
+                    true -> InitBot;
+                    false -> M
+                end
         end,
         StIn = case (Bparams =:= nil orelse Bparams =:= []) of
             true -> StIn0;
@@ -2162,7 +2324,14 @@ end, #{});
                 true -> al_put(OutM, B, OutPair);
                 false -> OutM
             end,
-            case Chg of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> Bchg end
+            case Chg of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    case (Iter =:= 0) of
+                        true -> Miss0;
+                        false -> Bchg
+                    end
+            end
         )
     end.
 
@@ -2458,10 +2627,10 @@ xa_air_opt_l_sbpos_rw_rpo(Rpo, Blocks, InM, Info, FoldedB1, BlksM) ->
                 0,
                 al_len(Insts),
                 al_nth(0, St),
-                al_nth(1, St),
-                al_nth(2, St),
-                al_nth(3, St),
-                al_nth(4, St),
+                al_at(al_nth(1, St), 0),
+                al_at(al_nth(2, St), 0),
+                al_at(al_nth(3, St), 0),
+                al_at(al_nth(4, St), 0),
                 #{},
                 Info,
                 FoldedB1,
@@ -2982,7 +3151,10 @@ xa_air_opt_l_sb_pos_core(Blocks, Blkidx, RrOpt, HasHnd, HasHcase) ->
                     case (Preds =:= nil orelse Preds =:= []) of
                         true -> [Blocks];
                         false ->
-                            InitFixV = xa_air_opt_l_sbpos_init_fix_v_params(xa_air_blk_params(al_at(Blocks, 0)), #{}),
+                            InitFixV = xa_air_opt_l_sbpos_init_fix_v_params(
+                                xa_air_blk_params(al_at(Blocks, 0)),
+                                xa_air_opt_l_sbpos_set_empty()
+                            ),
                             InitBot = xa_air_opt_l_sbpos_bot_init(InitFixV),
                             Fxp = xa_air_opt_l_sbpos_fixpoint(0, 12, Rpo, Blocks, Preds, Blkidx, Info, InitBot, #{}, #{}),
                             case (Fxp =:= nil orelse Fxp =:= []) of

@@ -584,9 +584,23 @@
       (let ((a (nth k args)))
         (if (and (not (null a)) (eq (xa-air-v-op-tag a) 'var)) (xa-air-v-op-arg1 a) nil))
       nil)))
+;; Empty delete-safe LCA persistent-log boolean set `(vec map log depth)`.
+(def- xa-air-opt-l-sbpos-set-empty () (vec (map) nil 0))
+;; Tests membership of `k` in either a plain map or a persistent-log set.
+(def- xa-air-opt-l-sbpos-set-has-p (ps k) (has (if (mapp ps) ps (vec-ref ps 0)) k))
+;; Adds `k -> t` to a plain map or persistent-log set, preserving identity when already present.
+(def- xa-air-opt-l-sbpos-set-put (ps k)
+  (if (mapp ps) (put ps k t)
+    (let ((m (vec-ref ps 0)))
+      (if (has m k) ps (let ((nm (put m k t))) (vec nm (vec k nm (vec-ref ps 1)) (fx+ (vec-ref ps 2) 1)))))))
+;; Removes `k` from a persistent-log set (or plain map), recording a log step for delete-safe LCA meets.
+(def- xa-air-opt-l-sbpos-set-del (ps k)
+  (if (mapp ps) (if (has ps k) (del ps k) ps)
+    (let ((m (vec-ref ps 0)))
+      (if (not (has m k)) ps (let ((nm (del m k))) (vec nm (vec k nm (vec-ref ps 1)) (fx+ (vec-ref ps 2) 1)))))))
 ;; Puts `v` into `m` when `v` is non-nil; returns `m` unchanged otherwise.
 (def xa-air-opt-l-sbpos-maybe-put (m v)
-  (if (null v) m (put m v t)))
+  (if (null v) m (xa-air-opt-l-sbpos-set-put m v)))
 ;; Records proven (val.bits p) > 0 on canonical user-space platforms (< 2^63); never populate with weaker !=0 facts pointer arguments guaranteed on normal return from verified FFI runtime calls.
 (def xa-air-opt-l-sbpos-rt-nz-args (rtn args zero-m nz-m)
   (let* ((a1 (if (pairp (cdr args)) (nth 1 args) nil))
@@ -595,29 +609,20 @@
       ((null p1) nz-m)
       ((or (equal rtn "rt_ffi_find_json_special") (equal rtn "rt_ffi_skip_json_ws")
            (equal rtn "rt_ffi_span_eq") (equal rtn "rt_ffi_memset"))
-       (put nz-m p1 t))
+       (xa-air-opt-l-sbpos-set-put nz-m p1))
       ((equal rtn "rt_ffi_memcpy")
-       (let* ((m1 (put nz-m p1 t))
-              (a2 (if (pairp (cdr (cdr args))) (nth 2 args) nil)))
-         (if (and (not (null a2)) (eq (xa-air-v-op-tag a2) 'var))
-           (put m1 (xa-air-v-op-arg1 a2) t)
-           m1)))
+       (xa-air-opt-l-sbpos-maybe-put (xa-air-opt-l-sbpos-set-put nz-m p1) (xa-air-opt-l-sbpos-nth-var-name args 2)))
       ((or (equal rtn "rt_ffi_copy_at") (equal rtn "rt_ffi_memeq") (equal rtn "rt_ffi_write_zigzag_from") (equal rtn "rt_ffi_write_zigzag_array"))
-       (let* ((m1 (put nz-m p1 t))
-              (a3 (if (and (pairp (cdr (cdr args))) (pairp (cdr (cdr (cdr args))))) (nth 3 args) nil)))
-         (if (and (not (null a3)) (eq (xa-air-v-op-tag a3) 'var))
-           (put m1 (xa-air-v-op-arg1 a3) t)
-           m1)))
+       (xa-air-opt-l-sbpos-maybe-put (xa-air-opt-l-sbpos-set-put nz-m p1) (xa-air-opt-l-sbpos-nth-var-name args 3)))
       ;; `rt_ffi_scan_copy_json_str` / `rt_ffi_parse_i64_to` / `rt_ffi_parse_f64_to` / `rt_ffi_read_leb128_to` / `rt_ffi_read_zigzag_to` / `rt_ffi_read_zigzag_array`: the first (`a1`) and fourth
       ;; (`a4`, slot 3) user args are verified non-null pointer slots on normal return; propagate as nz facts.
       ((or (equal rtn "rt_ffi_scan_copy_json_str") (equal rtn "rt_ffi_parse_i64_to")
            (equal rtn "rt_ffi_parse_f64_to") (equal rtn "rt_ffi_read_leb128_to")
            (equal rtn "rt_ffi_read_zigzag_to") (equal rtn "rt_ffi_read_zigzag_array"))
-       (let ((m1 (put nz-m p1 t)))
-         (xa-air-opt-l-sbpos-maybe-put m1 (xa-air-opt-l-sbpos-nth-var-name args 4))))
+       (xa-air-opt-l-sbpos-maybe-put (xa-air-opt-l-sbpos-set-put nz-m p1) (xa-air-opt-l-sbpos-nth-var-name args 4)))
       ((and (stringp rtn) (string-eq-at rtn 0 "rt_ffi_")
             (xa-set-has rtn " rt_ffi_read_u8 rt_ffi_write_u8 rt_ffi_read_i64 rt_ffi_read_i64_fx rt_ffi_write_i64 rt_ffi_read_i32 rt_ffi_read_u32 rt_ffi_write_i32 rt_ffi_read_u32_be rt_ffi_write_u32_be rt_ffi_read_u64_be rt_ffi_write_u64_be rt_ffi_read_f64 rt_ffi_write_f64 rt_ffi_read_f32 rt_ffi_write_f32 rt_ffi_write_leb128 rt_ffi_write_zigzag rt_ffi_write_bytes rt_ffi_write_i64_dec rt_ffi_crc32 rt_ffi_crc32c rt_ffi_xxh64 rt_ffi_find_byte rt_ffi_write_i32_vec rt_ffi_ptr_add "))
-       (put nz-m p1 t))
+       (xa-air-opt-l-sbpos-set-put nz-m p1))
       (t nz-m))))
 ;; True when a `call.rt` target is verified to return a tagged fixnum on every normal-return path.
 (def xa-air-opt-l-sbpos-rt-fix-ret-p (rtn)
@@ -627,7 +632,7 @@
 ;; treated as tagged `val` fixnums, preventing any unboxed-immediate confusion on `l.select` or block edges).
 (def xa-air-opt-l-sbpos-op-is-fix-p (opnd ptype fix-v)
   (and (eq (xa-air-v-op-tag opnd) 'var)
-       (has fix-v (xa-air-v-op-arg1 opnd))))
+       (xa-air-opt-l-sbpos-set-has-p fix-v (xa-air-v-op-arg1 opnd))))
 ;; True for instruction forms that introduce a fresh provably-fix-tagged value: `l.fix.word`, any
 ;; instruction whose refinement facts already carry the "fix" bit, fixnum `h.const` / copy / refine / select,
 ;; or single-dst `call.rt` to a runtime routine proven to always return a tagged fixnum on normal return.
@@ -645,7 +650,7 @@
     ((or (equal op "h.refine") (equal op "h.copy") (equal op "l.copy"))
      (let ((args (xa-air-inst-args ins)))
        (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'var)
-            (has fix-v (xa-air-v-op-arg1 (car args))))))
+            (xa-air-opt-l-sbpos-set-has-p fix-v (xa-air-v-op-arg1 (car args))))))
     ((equal op "l.select")
      (let ((dsts (xa-air-inst-dsts ins))
            (args (xa-air-inst-args ins)))
@@ -669,7 +674,7 @@
     (let ((p (car params)))
       (xa-air-opt-l-sbpos-init-fix-v-params (cdr params)
         (if (xa-air-v-has-fact-p (xa-air-v-param-facts p) "fix")
-          (put acc (xa-air-v-param-name p) t)
+          (xa-air-opt-l-sbpos-set-put acc (xa-air-v-param-name p))
           acc)))))
 ;; Unified in-place `!map` prescan over reachable blocks in RPO order, tracking `has-cand` and `has-sb` (`l.tc.load sandbox`).
 (def- xa-air-opt-l-sbpos-prescan-u (rpo (blocks vec) insts (i i64) (ni i64) has-cand has-sb
@@ -716,24 +721,63 @@
 ;; Prescans all reachable blocks in RPO order using in-place `!map`s so every SSA def is seen before its uses.
 (def xa-air-opt-l-sbpos-prescan-rpo (rpo blocks has-cand zero-m vb-m a7-m fix-m nfix-m gt0-m)
   (xa-air-opt-l-sbpos-prescan-u rpo blocks nil 0 0 has-cand nil (map) (map) (map) (map) (map) (map)))
-;; Intersects keys of `ks` against `other`, accumulating matching entries into `acc`.
-;; Unordered `map-fold` intersection of two boolean fact maps (order-independent, zero `map-keys` sort).
+;; Applies `k1s` delta keys since LCA onto `acc`, keeping `k` iff present in both `m1` and `m2`.
+(def- xa-air-opt-l-sbpos-inter-k1 (ks m1 m2 acc)
+  (if (null ks) acc
+    (let ((k (car ks)))
+      (xa-air-opt-l-sbpos-inter-k1 (cdr ks) m1 m2
+        (if (and (has m1 k) (has m2 k)) (xa-air-opt-l-sbpos-set-put acc k) (xa-air-opt-l-sbpos-set-del acc k))))))
+;; Applies `k2s` delta deletions since LCA onto `acc` for keys absent in `m2`.
+(def- xa-air-opt-l-sbpos-inter-k2 (ks m2 acc)
+  (if (null ks) acc
+    (xa-air-opt-l-sbpos-inter-k2 (cdr ks) m2 (if (has m2 (car ks)) acc (xa-air-opt-l-sbpos-set-del acc (car ks))))))
+;; Unordered `map-fold` intersection fallback when LCA step cap is exceeded.
 (def- xa-air-opt-l-sbpos-map-inter-fold (m1 other)
-  (map-fold (lambda (acc k _v) (if (has other k) (put acc k t) acc)) (map) m1))
-;; Computes the key intersection of two boolean fact maps (every value is `t`): an operand contained in the other is
-;; the result as is; otherwise the smaller map's keys are folded.
-(def xa-air-opt-l-sbpos-map-inter (m1 m2)
-  (let ((n1 (map-len m1))
-        (n2 (map-len m2)))
-    (cond
-      ((eq m1 m2) m1)
-      ((or (fx= n1 0) (fx= n2 0)) (map))
-      ((fx<= n1 n2) (if (xa-air-v-set-keys-sub-p m1 m2) m1 (xa-air-opt-l-sbpos-map-inter-fold m1 m2)))
-      ((xa-air-v-set-keys-sub-p m2 m1) m2)
-      (t (xa-air-opt-l-sbpos-map-inter-fold m2 m1)))))
-;; True when two boolean fact maps contain the exact same key set.
-(def xa-air-opt-l-sbpos-map-eq-p (m1 m2)
-  (and (fx= (map-len m1) (map-len m2)) (xa-air-v-set-keys-sub-p m1 m2)))
+  (map-fold (lambda (acc k _v) (if (has other k) (xa-air-opt-l-sbpos-set-put acc k) acc))
+    (xa-air-opt-l-sbpos-set-empty) m1))
+;; Computes the key intersection of two persistent-log boolean fact sets in O(delta) via LCA walk.
+(def xa-air-opt-l-sbpos-map-inter (ps1 ps2)
+  (if (eq ps1 ps2)
+    ps1
+    (let* ((m1 (vec-ref ps1 0))
+           (m2 (vec-ref ps2 0))
+           (n1 (map-len m1))
+           (n2 (map-len m2)))
+      (cond
+        ((or (fx= n1 0) (fx= n2 0)) (xa-air-opt-l-sbpos-set-empty))
+        ((eq m1 m2) ps1)
+        (t
+         (let ((lca (xa-air-opt-lca-walk (vec-ref ps1 1) (vec-ref ps1 2) (vec-ref ps2 1) (vec-ref ps2 2) nil nil 0)))
+           (cond
+             ((nth 0 lca)
+              (let* ((blog (nth 1 lca)) (bd (nth 2 lca)) (k1s (nth 3 lca)) (k2s (nth 4 lca))
+                     (base (cond ((and (null k1s) (eq blog (vec-ref ps1 1))) ps1)
+                                 ((and (null k2s) (eq blog (vec-ref ps2 1))) ps2)
+                                 ((null blog) (xa-air-opt-l-sbpos-set-empty))
+                                 (t (vec (vec-ref blog 1) blog bd)))))
+                (xa-air-opt-l-sbpos-inter-k2 k2s m2 (xa-air-opt-l-sbpos-inter-k1 k1s m1 m2 base))))
+             ((fx<= n1 n2) (if (xa-air-v-set-keys-sub-p m1 m2) ps1 (xa-air-opt-l-sbpos-map-inter-fold m1 m2)))
+             ((xa-air-v-set-keys-sub-p m2 m1) ps2)
+             (t (xa-air-opt-l-sbpos-map-inter-fold m2 m1)))))))))
+;; True when every key in `ks` has identical membership in maps `m1` and `m2`.
+(def- xa-air-opt-l-sbpos-eq-ks-p (ks m1 m2)
+  (cond
+    ((null ks) t)
+    ((not (eq (has m1 (car ks)) (has m2 (car ks)))) nil)
+    (t (xa-air-opt-l-sbpos-eq-ks-p (cdr ks) m1 m2))))
+;; True when two persistent-log boolean fact sets contain the exact same key set (O(delta) via LCA).
+(def xa-air-opt-l-sbpos-map-eq-p (ps1 ps2)
+  (or (eq ps1 ps2)
+      (let ((m1 (vec-ref ps1 0)) (m2 (vec-ref ps2 0)))
+        (cond
+          ((eq m1 m2) t)
+          ((not (fx= (map-len m1) (map-len m2))) nil)
+          ((fx= (map-len m1) 0) t)
+          (t
+           (let ((lca (xa-air-opt-lca-walk (vec-ref ps1 1) (vec-ref ps1 2) (vec-ref ps2 1) (vec-ref ps2 2) nil nil 0)))
+             (if (nth 0 lca)
+               (and (xa-air-opt-l-sbpos-eq-ks-p (nth 3 lca) m1 m2) (xa-air-opt-l-sbpos-eq-ks-p (nth 4 lca) m1 m2))
+               (xa-air-v-set-keys-sub-p m1 m2))))))))
 ;; Lattice meet of two dataflow states (`'top` is the identity element).
 (def xa-air-opt-l-sbpos-meet (s1 s2)
   (cond
@@ -768,7 +812,7 @@
            (args (xa-air-inst-args ins))
            (attrs (xa-air-inst-attrs ins))
            (fix-v (if (and (not (null d0)) (xa-air-opt-l-sbpos-def-adds-fix-p op ins fix-v))
-                    (put fix-v d0 t) fix-v)))
+                    (xa-air-opt-l-sbpos-set-put fix-v d0) fix-v)))
       (cond
         ((and (not (null d0)) (equal op "call.rt") (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym))
          (let* ((rtn (str (xa-air-v-op-arg1 (car args))))
@@ -795,8 +839,7 @@
 (def xa-air-opt-l-sbpos-del-params (params fix-v)
   (if (null params)
     fix-v
-    (let ((pn (xa-air-v-param-name (car params))))
-      (xa-air-opt-l-sbpos-del-params (cdr params) (if (has fix-v pn) (del fix-v pn) fix-v)))))
+    (xa-air-opt-l-sbpos-del-params (cdr params) (xa-air-opt-l-sbpos-set-del fix-v (xa-air-v-param-name (car params))))))
 ;; Simultaneously binds `params` from incoming `eargs` against snapshot `old-fix`, setting proven-fix params and
 ;; clearing non-fix params so backedges cannot retain stale loop-header facts from prior fixpoint iterations.
 (def xa-air-opt-l-sbpos-bind-params-loop (params eargs old-fix cur-fix)
@@ -807,11 +850,7 @@
            (pt (xa-air-v-param-type p))
            (ok (or (xa-air-v-has-fact-p (xa-air-v-param-facts p) "fix")
                    (xa-air-opt-l-sbpos-op-is-fix-p (car eargs) pt old-fix)))
-           (nf
-             (cond
-               (ok (put cur-fix pn t))
-               ((has cur-fix pn) (del cur-fix pn))
-               (t cur-fix))))
+           (nf (if ok (xa-air-opt-l-sbpos-set-put cur-fix pn) (xa-air-opt-l-sbpos-set-del cur-fix pn))))
       (xa-air-opt-l-sbpos-bind-params-loop (cdr params) (cdr eargs) old-fix nf))))
 ;; Applies incoming edge argument list `eargs` to target block parameters `bparams` on state `st`.
 (def xa-air-opt-l-sbpos-with-edge-params (st bparams eargs)
@@ -846,11 +885,11 @@
           (if (has sb-eq2s cn) (list t pos-m pos-v nz-v fix-v) st)
           (let* ((gv (get gt0-m cn))
                  (gp (if (null gv) nil (get vb-m gv)))
-                 (pos1 (if (null gv) pos-m (put pos-m gv t)))
-                 (pv1 (if (null gp) pos-v (put pos-v gp t)))
-                 (nz1 (if (null gp) nz-v (put nz-v gp t)))
+                 (pos1 (if (null gv) pos-m (xa-air-opt-l-sbpos-set-put pos-m gv)))
+                 (pv1 (if (null gp) pos-v (xa-air-opt-l-sbpos-set-put pos-v gp)))
+                 (nz1 (if (null gp) nz-v (xa-air-opt-l-sbpos-set-put nz-v gp)))
                  (fp (get fix-m cn))
-                 (fx1 (if (null fp) fix-v (put fix-v fp t))))
+                 (fx1 (if (null fp) fix-v (xa-air-opt-l-sbpos-set-put fix-v fp))))
             (list sb pos1 pv1 nz1 fx1)))))))
 ;; Meets all `switch` outgoing arms targeting `dst-b` (with their edge argument lists) into `acc`, returning `(cons acc hit-p)`.
 (def xa-air-opt-l-sbpos-meet-sw-edges (sargs st blkidx dst-b bparams acc hit-p)
@@ -917,7 +956,8 @@
 ;; Entry/handler/unreachable fallback: carries the per-fn `init-fix-v` seeded from (facts fix) params so
 ;; immutable parameter facts hold on every reachable block including handlers.
 (def xa-air-opt-l-sbpos-bot-init (init-fix-v)
-  (list nil (map) (map) (map) init-fix-v))
+  (let ((e (xa-air-opt-l-sbpos-set-empty)))
+    (list nil e e e init-fix-v)))
 ;; Fast transfer over one block when `has-sb == nil` and `gt0-m` is empty: only tracks `fix-v` additions (zero map allocs).
 (def- xa-air-opt-l-sbpos-xfer-fix-only (insts (i i64) (n i64) fix-v)
   (if (fx>= i n)
@@ -930,8 +970,14 @@
         (let* ((op0 (xa-air-inst-op ins))
                (op (if (stringp op0) op0 (str op0))))
           (xa-air-opt-l-sbpos-xfer-fix-only insts (fx+ i 1) n
-            (if (xa-air-opt-l-sbpos-def-adds-fix-p op ins fix-v) (put fix-v d0 t) fix-v)))))))
-;; Fused `!map` (`in-m`) bounded optimistic fixpoint solver (up to `max-iter` RPO sweeps).
+            (if (xa-air-opt-l-sbpos-def-adds-fix-p op ins fix-v) (xa-air-opt-l-sbpos-set-put fix-v d0) fix-v)))))))
+;; True when any predecessor in `ps` has no computed exit state in `out-m` yet (backedge/cycle on first sweep).
+(def- xa-air-opt-l-sbpos-preds-miss-p (ps out-m)
+  (cond
+    ((null ps) nil)
+    ((null (get out-m (car ps))) t)
+    (t (xa-air-opt-l-sbpos-preds-miss-p (cdr ps) out-m))))
+;; Fused `!map` (`in-m`) bounded optimistic fixpoint solver (up to `max-iter` RPO sweeps; 1 sweep on acyclic CFGs).
 (def- xa-air-opt-l-sbpos-fix-u (iter max-iter full-rpo rpo blocks preds blkidx info init-bot (in-m !map) out-m chg)
   (cond
     ((null rpo)
@@ -943,11 +989,12 @@
      (let* ((b (car rpo))
             (ps (get preds b))
             (bparams (if (fx= b 0) nil (xa-air-blk-params (vec-ref blocks b))))
-            (st-in0 (cond
-                      ((or (fx= b 0) (eq ps 'handler) (null ps)) init-bot)
-                      (t
-                       (let ((m (xa-air-opt-l-sbpos-meet-preds ps b bparams blocks out-m blkidx info 'top)))
-                         (if (eq m 'top) init-bot m)))))
+            (is-root (or (fx= b 0) (eq ps 'handler) (null ps)))
+            (miss0 (and (fx= iter 0) (not chg) (not is-root) (xa-air-opt-l-sbpos-preds-miss-p ps out-m)))
+            (st-in0 (if is-root
+                      init-bot
+                      (let ((m (xa-air-opt-l-sbpos-meet-preds ps b bparams blocks out-m blkidx info 'top)))
+                        (if (eq m 'top) init-bot m))))
             (st-in (if (null bparams)
                      st-in0
                      (list (nth 0 st-in0) (nth 1 st-in0) (nth 2 st-in0) (nth 3 st-in0)
@@ -967,7 +1014,7 @@
        (xa-air-opt-l-sbpos-fix-u iter max-iter full-rpo (cdr rpo) blocks preds blkidx info init-bot
          (if bchg (put in-m b st-in) in-m)
          (if bchg (put out-m b out-pair) out-m)
-         (or chg bchg))))))
+         (or chg (if (fx= iter 0) miss0 bchg)))))))
 ;; Bounded optimistic fixpoint solver (up to `max-iter` RPO sweeps); returns `(cons in-m out-m)` or nil.
 (def xa-air-opt-l-sbpos-fixpoint (iter max-iter rpo blocks preds blkidx info init-bot in-m out-m)
   (if (fx>= iter max-iter)
@@ -1060,7 +1107,8 @@
            (st (get in-m b))
            (insts (xa-air-blk-insts blk))
            (rr (xa-air-opt-l-sbpos-rw-insts insts 0 (vec-len insts)
-                 (nth 0 st) (nth 1 st) (nth 2 st) (nth 3 st) (nth 4 st)
+                 (nth 0 st) (vec-ref (nth 1 st) 0) (vec-ref (nth 2 st) 0)
+                 (vec-ref (nth 3 st) 0) (vec-ref (nth 4 st) 0)
                  (map) info folded-b1 nil nil))
            (ninsts (nth 0 rr))
            (fb1 (nth 1 rr))
@@ -1325,7 +1373,7 @@
             (if (null preds)
               (cons blocks nil)
               (let* ((init-fix-v (xa-air-opt-l-sbpos-init-fix-v-params
-                                   (xa-air-blk-params (vec-ref blocks 0)) (map)))
+                                   (xa-air-blk-params (vec-ref blocks 0)) (xa-air-opt-l-sbpos-set-empty)))
                      (init-bot (xa-air-opt-l-sbpos-bot-init init-fix-v))
                      (fxp (xa-air-opt-l-sbpos-fixpoint 0 12 rpo blocks preds blkidx info init-bot (map) (map))))
                 (if (null fxp)

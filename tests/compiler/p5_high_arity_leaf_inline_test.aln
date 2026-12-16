@@ -248,6 +248,10 @@
          (ir-f151 "(((0 \"f\") (142 5 -8 77) (151 5 -8 0) (2 11 5 -8) (71 512 11) (21)) -64)")
          (ir-f72 "(((0 \"f\") (142 5 -8 77) (72 5 -8 0) (2 11 5 -8) (71 512 11) (21)) -64)")
          (ir-f7l "(((0 \"f\") (142 5 -8 77) (2 11 5 -8) (71 512 11) (7 2) (0 2) (1 0 11) (21)) -64)")
+         ;; 5. Unaligned overlap invalidation (`unal` sticky across non-small stores) + positive forwarding control.
+         (ir-fua1 "(((0 \"f\") (142 5 -25 36) (142 5 -32 1) (2 11 5 -25) (71 512 11) (4 11 0) (21)) -64)")
+         (ir-fua2 "(((0 \"f\") (142 5 -31 188) (142 5 -20 5000000000) (3 5 -32 15) (2 11 5 -31) (71 512 11) (4 11 0) (21)) -64)")
+         (ir-fok "(((0 \"f\") (142 5 -16 7) (2 11 5 -16) (71 512 11) (4 11 0) (21)) -64)")
          (r1 (run-cmd (list comp "--call" "xa-be-x64-tc-ovf-leaf-fwd" "--args" ir-and)))
          (r2 (run-cmd (list comp "--call" "xa-be-x64-tc-ovf-leaf-fwd" "--args" ir-ror)))
          (r3 (run-cmd (list comp "--call" "xa-be-x64-tc-ovf-leaf-fwd" "--args" ir-pause)))
@@ -256,6 +260,9 @@
          (r6 (run-cmd (list comp "--call" "xa-be-x64-fwd-imm-ovf-stores" "--args" ir-f151)))
          (r7 (run-cmd (list comp "--call" "xa-be-x64-fwd-imm-ovf-stores" "--args" ir-f72)))
          (r8 (run-cmd (list comp "--call" "xa-be-x64-fwd-imm-ovf-stores" "--args" ir-f7l)))
+         (r9 (run-cmd (list comp "--call" "xa-be-x64-fwd-imm-ovf-stores" "--args" ir-fua1)))
+         (r10 (run-cmd (list comp "--call" "xa-be-x64-fwd-imm-ovf-stores" "--args" ir-fua2)))
+         (r11 (run-cmd (list comp "--call" "xa-be-x64-fwd-imm-ovf-stores" "--args" ir-fok)))
          (e1 (chk "tc-ovf-leaf-fwd preserves spill after op 31 (and) and op 137 (ror)"
                (and (fx= (car r1) 0) (has-sub-p (cdr r1) "(3 5 -8 0)") (has-sub-p (cdr r1) "(2 0 5 -8)")
                     (fx= (car r2) 0) (has-sub-p (cdr r2) "(3 5 -8 0)") (has-sub-p (cdr r2) "(2 0 5 -8)"))
@@ -271,11 +278,34 @@
                (and (fx= (car r6) 0) (not (has-sub-p (cdr r6) "(150 512 77)"))
                     (fx= (car r7) 0) (not (has-sub-p (cdr r7) "(150 512 77)"))
                     (fx= (car r8) 0) (not (has-sub-p (cdr r8) "(150 512 77)")))
-               (cat (cdr r6) (cat (cdr r7) (cdr r8))))))
-    (fx+ e1 (fx+ e2 (fx+ e3 e4)))))
+               (cat (cdr r6) (cat (cdr r7) (cdr r8)))))
+         (e5 (chk "fwd-imm-ovf-stores invalidates unaligned overlapping slots across stores and forwards aligned control"
+               (and (fx= (car r9) 0) (not (has-sub-p (cdr r9) "(150 512 36)"))
+                    (fx= (car r10) 0) (not (has-sub-p (cdr r10) "(150 512 188)"))
+                    (fx= (car r11) 0) (has-sub-p (cdr r11) "(150 512 7)"))
+               (cat (cdr r9) (cat (cdr r10) (cdr r11))))))
+    (fx+ e1 (fx+ e2 (fx+ e3 (fx+ e4 e5))))))
+
+;; Verify `-O2` AIR for `s5-ffi-barrier` preserves post-barrier `s5-rd-ext` reads after `rt_ffi_write_u8`.
+(def- run-s5-ffi-barrier-air-check ((td str) (comp str)) -> i64 (!io !fs-ro !exec !try)
+  (let* ((dpath (cat td "/s5_ffi_mir.sexp"))
+         (dr (run-cmd (list comp "--call" "xa-dump-air-mir-o2-to"
+                            "--aln-file-arg" "tests/regress/o2_compile_cliffs_parity.aln"
+                            "--arg" dpath)))
+         (txt (if (fx= (car dr) 0) (read-file dpath) ""))
+         (m2 (string-find txt "(air-module " 10))
+         (f0 (if (fx>= m2 0) (string-find txt "  (func s5-ffi-barrier " m2) -1))
+         (f1 (if (fx>= f0 0) (string-find txt "  (func " (fx+ f0 8)) -1))
+         (fbody (if (and (fx>= f0 0) (fx> f1 f0)) (sub txt f0 f1) ""))
+         (p-wr (string-find fbody "(call.rt (sym rt_ffi_write_u8)" 0))
+         (p-pre (string-find fbody "(call (sym s5-rd-ext)" 0))
+         (post-cnt (if (fx>= p-wr 0) (count-sub (sub fbody p-wr (len fbody)) "(call (sym s5-rd-ext)") 0)))
+    (chk "s5-ffi-barrier preserves post-barrier s5-rd-ext reads in optimized -O2 AIR"
+      (and (fx= (car dr) 0) (fx>= p-wr 0) (fx>= p-pre 0) (fx< p-pre p-wr) (fx>= post-cnt 2))
+      (cat "rc=" (cat (str (car dr)) (cat " p-wr=" (cat (str p-wr) (cat " post-cnt=" (str post-cnt)))))))))
 
 ;; Run loop-header entry-block IPA soundness regressions and `fxand` overflow-arg spill regression at -O1/-O2/GC64K.
-(def- run-loop-header-checks ((td str) (alien str) (comp str)) -> i64 (!io !fs !exec !try)
+(def- run-loop-header-checks ((td str) (alien str) (comp str)) -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((s1 (cat td "/p5_lh1.aln"))
          (s2 (cat td "/p5_lh2.aln"))
          (s3 (cat td "/p5_ovf_and.aln"))
@@ -307,8 +337,9 @@
                     (has-sub-p (cdr r3a) "1160 1172 1202")
                     (equal (cdr r3a) (cdr r3b)) (equal (cdr r3b) (cdr r3g)))
                (cat "o1=" (cat (cdr r3a) (cat " o2=" (cdr r3b))))))
-         (e4 (run-x64-ovf-ir-checks comp)))
-    (fx+ e1 (fx+ e2 (fx+ e3 e4)))))
+         (e4 (run-x64-ovf-ir-checks comp))
+         (e5 (run-s5-ffi-barrier-air-check td comp)))
+    (fx+ e1 (fx+ e2 (fx+ e3 (fx+ e4 e5))))))
 
 ;; Run disassembly and `llvm-dwarfdump --verify` checks on built artifacts.
 (def- run-disasm-dwarf-checks ((o-and str) (b-o2g str) (b-dis str) (objdump any) (dwarfdump any)) -> i64 (!io !exec !try)

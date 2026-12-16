@@ -1886,6 +1886,34 @@
     (and fn (fx= (xa-air-opt-st-count-op fn "l.eq") 1)
          (car (xa-air-verify-mod-opts (cdr r) t)))))
 
+;; S261 regression: second-path `xa-air-opt-l-sbpos-map-eq-p` check and delete/reinsert `xa-air-opt-l-sbpos-map-inter` meets.
+(def- xa-air-opt-st-s261-plog-eq-inter-p ()
+  (let* ((e0 (nth 1 (xa-air-opt-l-sbpos-bot-init nil)))
+         (base (xa-air-opt-l-sbpos-maybe-put (xa-air-opt-l-sbpos-maybe-put e0 "a") "b"))
+         ;; Same cardinality (`2`), empty first-path delta (`k1s = nil`), differing keys only on second path (`k2s = (c a)`).
+         (p-swap (xa-air-opt-l-sbpos-maybe-put (xa-air-opt-l-sbpos-del-params '(("a" val)) base) "c"))
+         ;; Equal key set via add+delete roundtrip on distinct persistent-log path.
+         (p-rt (xa-air-opt-l-sbpos-del-params '(("c" val)) (xa-air-opt-l-sbpos-maybe-put base "c")))
+         ;; Second-path-only deletion meet (`k1s = nil`, `k2s = (a)`).
+         (p-del2 (xa-air-opt-l-sbpos-del-params '(("a" val)) base))
+         (i-del2 (vec-ref (xa-air-opt-l-sbpos-map-inter base p-del2) 0))
+         ;; Delete + reinsert on path 1 vs add + delete on path 2: `{a, b}` inter `{a, c}` == `{a}`.
+         (p-dr1 (xa-air-opt-l-sbpos-maybe-put (xa-air-opt-l-sbpos-del-params '(("a" val)) base) "a"))
+         (p-dr2 (xa-air-opt-l-sbpos-del-params '(("b" val)) (xa-air-opt-l-sbpos-maybe-put base "c")))
+         (i-dr (vec-ref (xa-air-opt-l-sbpos-map-inter p-dr1 p-dr2) 0))
+         ;; Path 1 deletes `a` and adds `d`; path 2 deletes+reinserts `b` and adds `d`: `{b, d}` inter `{a, b, d}` == `{b, d}`.
+         (p-both1 (xa-air-opt-l-sbpos-maybe-put (xa-air-opt-l-sbpos-del-params '(("a" val)) base) "d"))
+         (p-both2 (xa-air-opt-l-sbpos-maybe-put
+                    (xa-air-opt-l-sbpos-maybe-put (xa-air-opt-l-sbpos-del-params '(("b" val)) base) "b") "d"))
+         (i-both (vec-ref (xa-air-opt-l-sbpos-map-inter p-both1 p-both2) 0)))
+    (and (not (xa-air-opt-l-sbpos-map-eq-p base p-swap))
+         (not (xa-air-opt-l-sbpos-map-eq-p p-swap base))
+         (xa-air-opt-l-sbpos-map-eq-p base p-rt)
+         (xa-air-opt-l-sbpos-map-eq-p p-rt base)
+         (fx= (map-len i-del2) 1) (has i-del2 "b") (not (has i-del2 "a"))
+         (fx= (map-len i-dr) 1) (has i-dr "a") (not (has i-dr "b")) (not (has i-dr "c"))
+         (fx= (map-len i-both) 2) (has i-both "b") (has i-both "d") (not (has i-both "a")))))
+
 ;; Collect optimizer regressions for correctly classified runtime returns, FFI guards, and multi-value calls.
 (def- xa-air-opt-st-ffi-mv-checks ()
   (list (xa-air-opt-st-check (xa-air-opt-st-ffi-facts-p) "ffi-rt-facts")
@@ -1932,7 +1960,8 @@
         (xa-air-opt-st-check (xa-air-opt-st-w10b-bad-backedge-p) "w10b-bad-backedge-kept")
         (xa-air-opt-st-check (xa-air-opt-st-w10b-swap-params-p) "w10b-swap-params-kept")
         (xa-air-opt-st-check (null (xa-air-wproof-selftest)) "w13c-wproof")
-        (xa-air-opt-st-check (xa-word-loop-post-selftest) "word-loop-post-sound")))
+        (xa-air-opt-st-check (xa-word-loop-post-selftest) "word-loop-post-sound")
+        (xa-air-opt-st-check (xa-air-opt-st-s261-plog-eq-inter-p) "s261-plog-eq-inter")))
 
 ;; Run the AIR-H, AIR-L, and H-to-L optimizer regressions and report the count or failed labels.
 (def xa-air-opt-selftest ()
