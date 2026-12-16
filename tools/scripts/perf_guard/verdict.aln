@@ -9,7 +9,7 @@
           build-rows make-row verdict-at gate1-limit ratchet-value
           load-baseline-map baseline-mode-of
           check-budget-diff check-budget-diff-files check-workloads check-workloads-complete check-orphans strict-check
-          ratchet maybe-ratchet)
+          ratchet ratchet-filtered maybe-ratchet)
 
   (import sh :as sh)
   (import str :as s)
@@ -630,6 +630,7 @@
            (n (len samples))
            (once-ids (if (and (mapp opts) (has opts "once-wall-ids")) (get opts "once-wall-ids") nil))
            (warn-ids (if (and (mapp opts) (has opts "warn-only-wall-ids")) (get opts "warn-only-wall-ids") nil))
+           (no-rat-ids (if (and (mapp opts) (has opts "no-ratchet-ids")) (get opts "no-ratchet-ids") nil))
            (perf-ok (and (mapp opts) (not (null (get opts "perf-ok")))))
            (quiet-ok (and (mapp opts) (not (null (get opts "quiet-ok")))))
            (base-m (if (and (mapp opts) (mapp (get opts "baseline"))) (get opts "baseline") nil))
@@ -657,7 +658,8 @@
                            (g1-warn-only (min-i64 g2-lim (limit-of bv 1000)))
                            ((fx>= g1 0) (min-i64 g2-lim g1))
                            (t g2-lim)))
-                (vf (cond (g1-hit "FAIL") (g1-warn-only "WARN") (t v2))))
+                (vf0 (cond (g1-hit "FAIL") (g1-warn-only "WARN") (t v2)))
+                (vf (if (and (equal vf0 "IMPROVED") (member-str id no-rat-ids)) "PASS" vf0)))
            (vec id c v bud eff-lim vf (delta-bp v bud) n)))
         ((and (fx>= g1 0) (fx> v g1))
          (vec id c v -1 g1 "FAIL" (delta-bp v bv) n))
@@ -1130,22 +1132,31 @@
       ((fx< value (tighten-below old floor-bp)) value)
       (t old)))
 
-  ;; Applies --ratchet in memory to budgets b for host hid; returns #(b-updated change-notes).
-  (def ratchet ((b any) (hid str) (rows (list any)) (reps i64) (quiet-ok bool)) -> (vec any)
+  ;; Applies --ratchet in memory to budgets b for host hid, skipping any ids in no-ratchet-ids
+  ;; (e.g. mem.stage2_self.max_rss_kb when reps disagree by > 5%); returns #(b-updated change-notes).
+  (def ratchet-filtered ((b any) (hid str) (rows (list any)) (reps i64) (quiet-ok bool)
+                         (no-ratchet-ids (list str))) -> (vec any)
     (let* ((prof0 (profile-metrics b hid))
-           (r (ratchet-loop b rows (js/jget-map b "sizes" (make-map)) (if (mapp prof0) prof0 (make-map)) reps quiet-ok nil))
+           (r (ratchet-loop b rows (js/jget-map b "sizes" (make-map)) (if (mapp prof0) prof0 (make-map))
+                            reps quiet-ok no-ratchet-ids nil))
            (b2 (put (put b "sizes" (at r 0)) "profiles"
                     (list-to-vec (set-profile (vec-to-list (js/jget-vec b "profiles" (vec))) hid (at r 1) nil)))))
       (vec b2 (reverse (at r 2)))))
 
+  ;; Backward-compatible wrapper of ratchet-filtered with empty no-ratchet-ids.
+  (def ratchet ((b any) (hid str) (rows (list any)) (reps i64) (quiet-ok bool)) -> (vec any)
+    (ratchet-filtered b hid rows reps quiet-ok nil))
+
   ;; Row loop of ratchet: never budgets info/INFO rows, pins invariants to 0, needs n >= 3 samples on
-  ;; quiet cores to tighten noisy wall/cycles/branch_misses (and to seed wall), and n >= 3 samples
-  ;; (independent of quiet-ok) to seed or tighten compiler rss; deterministic runtime mem ratchets at n = 1.
-  (def- ratchet-loop ((b any) (rows (list any)) (sizes any) (prof any) (reps i64) (quiet-ok bool) (ch (list str))) -> (vec any)
+  ;; quiet cores to tighten noisy wall/cycles/branch_misses (and to seed wall), n >= 3 samples
+  ;; (independent of quiet-ok) to seed or tighten compiler rss, and skips any id in no-ratchet-ids
+  ;; (e.g. stage2_self RSS whose reps spread > 5%); deterministic runtime mem ratchets at n = 1.
+  (def- ratchet-loop ((b any) (rows (list any)) (sizes any) (prof any) (reps i64) (quiet-ok bool)
+                      (no-ratchet-ids (list str)) (ch (list str))) -> (vec any)
     (cond
       ((null rows) (vec sizes prof ch))
       ((or (equal (at (car rows) 1) "info") (equal (at (car rows) 5) "INFO"))
-       (ratchet-loop b (cdr rows) sizes prof reps quiet-ok ch))
+       (ratchet-loop b (cdr rows) sizes prof reps quiet-ok no-ratchet-ids ch))
       (t (let* ((r (car rows))
                 (id (at r 0))
                 (c (at r 1))
@@ -1153,7 +1164,8 @@
                 (cur (if (host-metric-p id) (get prof id) (get sizes id)))
                 (old (if (fixnump cur) cur nil))
                 (noisy-c (or (equal c "cycles") (equal c "branch_misses")))
-                (skip (or (and (equal c "wall") (or (fx< n 3) (not quiet-ok)))
+                (skip (or (member-str id no-ratchet-ids)
+                          (and (equal c "wall") (or (fx< n 3) (not quiet-ok)))
                           (and (equal c "rss") (fx< n 3))
                           (and noisy-c (fixnump old) (or (fx< n 3) (not quiet-ok)))))
                 (nv (cond ((equal c "invariant") 0)
@@ -1166,7 +1178,7 @@
            (ratchet-loop b (cdr rows)
                          (if (or (host-metric-p id) (not (fixnump nv))) sizes (put sizes id nv))
                          (if (and (host-metric-p id) (fixnump nv)) (put prof id nv) prof)
-                         reps quiet-ok (if (equal note "") ch (cons note ch)))))))
+                         reps quiet-ok no-ratchet-ids (if (equal note "") ch (cons note ch)))))))
 
   ;; Replaces or appends the profile object for host hid.
   (def- set-profile ((ps (list any)) (hid str) (metrics any) (acc (list any))) -> (list any)
@@ -1206,7 +1218,8 @@
   (def maybe-ratchet ((enabled bool) (budgets-path str) (hid str) (reps i64) (rc i64)
                       (errs (list str)) (rows (list any))
                       (known-size-ids (list str)) (known-host-ids (list str))
-                      (perf-ok bool) (quiet-ok bool) (warn-ids (list str))) -> i64 (!io !fs-ro !fs !exec !try)
+                      (perf-ok bool) (quiet-ok bool) (warn-ids (list str))
+                      (no-ratchet-ids (list str))) -> i64 (!io !fs-ro !fs !exec !try)
     (cond
       ((not enabled) 0)
       ((or (not (fx= rc 0)) (pairp errs))
@@ -1215,16 +1228,20 @@
        (progn (print "[RATCHET] ERROR: --ratchet needs flock(1), sha256sum and cut; budgets unchanged") 2))
       (t (let ((tr (xa-try (lambda () -> i64
                              (ratchet-cas budgets-path hid reps rows known-size-ids known-host-ids
-                                          perf-ok quiet-ok warn-ids 5)))))
+                                          perf-ok quiet-ok warn-ids no-ratchet-ids 5)))))
            (if (eq (at tr 0) 'ok)
-             (at tr 1)
+             (let ((r (at tr 1)))
+               (if (and (fx= r 0) (member-str "mem.stage2_self.max_rss_kb" no-ratchet-ids))
+                 (progn (print "[RATCHET] skipped mem.stage2_self.max_rss_kb: reps spread > 5%") 0)
+                 r))
              (progn (print (cat "[RATCHET] ERROR: " (str (at tr 1)))) 2))))))
 
   ;; One compare-and-swap attempt of maybe-ratchet (retries up to tries times on concurrent update).
   ;; Re-verifies measured rows against the freshly-read snapshot b0 so concurrent tightening cannot be bypassed.
   (def- ratchet-cas ((budgets-path str) (hid str) (reps i64) (rows (list any))
                      (known-size-ids (list str)) (known-host-ids (list str))
-                     (perf-ok bool) (quiet-ok bool) (warn-ids (list str)) (tries i64)) -> i64 (!io !fs-ro !fs !exec !try)
+                     (perf-ok bool) (quiet-ok bool) (warn-ids (list str))
+                     (no-ratchet-ids (list str)) (tries i64)) -> i64 (!io !fs-ro !fs !exec !try)
     (let* ((path (sh/abs-path budgets-path))
            (exists (sh/exists-p path))
            (regular (sh/file-p path))
@@ -1238,7 +1255,7 @@
         ((has b0 "error") (progn (print (cat "[RATCHET] ERROR: " (get b0 "error"))) 2))
         ((and regular (not (rows-still-pass-p b0 (profile-metrics b0 hid) rows perf-ok quiet-ok warn-ids)))
          (progn (print "[RATCHET] ERROR: concurrent budget tightening invalidated run verdict; aborting write") 2))
-        (t (let ((rr (ratchet b0 hid rows reps quiet-ok)))
+        (t (let ((rr (ratchet-filtered b0 hid rows reps quiet-ok no-ratchet-ids)))
              (if (null (at rr 1))
                (progn (print "[RATCHET] no budget changes") 0)
                (let ((rc (swap-budgets path (emit-budgets (at rr 0))
@@ -1246,7 +1263,7 @@
                  (cond
                    ((fx= rc 0) (progn (print-ratchet-notes (at rr 1)) (print (cat "[RATCHET] wrote " path)) 0))
                    ((fx= rc 3) (ratchet-cas budgets-path hid reps rows known-size-ids known-host-ids
-                                            perf-ok quiet-ok warn-ids (fx- tries 1)))
+                                            perf-ok quiet-ok warn-ids no-ratchet-ids (fx- tries 1)))
                    (t (progn (print (cat "[RATCHET] ERROR: could not replace " path " (rc " (str rc) ")")) 2))))))))))
 
   ;; Atomically replaces path under a directory flock only when its SHA-256 matches expect.
