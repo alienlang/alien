@@ -514,11 +514,48 @@
         ((res/Err e) (fx= (up/multiparterr-status e) 413))
         (_ nil)))))
 
+;; Feeds body in fixed-size 1-byte chunks and returns 0 on Ok or the HTTP error status on Err.
+(def- feed-byte-by-byte-status ((cfg up/MultipartCfg) (bnd str) (body str) (i i64) (st up/MultipartStream)) -> i64
+  (if (fx>= i (len body))
+    (match (up/multipart-stream-finish st) ((res/Ok _) 0) ((res/Err e) (up/multiparterr-status e)))
+    (match (up/multipart-stream-feed st (sub body i (fx+ i 1)))
+      ((res/Err e) (up/multiparterr-status e))
+      ((res/Ok st1) (feed-byte-by-byte-status cfg bnd body (fx+ i 1) st1)))))
+
+;; Streams body 1 byte at a time under default limits with boundary "B", returning 0 on Ok or the error status.
+(def- stream-1b-status ((body str)) -> i64
+  (let ((cfg (up/multipart-default-cfg)))
+    (match (up/multipart-stream-new cfg "B")
+      ((res/Err e) (up/multiparterr-status e))
+      ((res/Ok st0) (feed-byte-by-byte-status cfg "B" body 0 st0)))))
+
+;; 12. Strict RFC 2046 close-delimiter tail validation (single-shot and 1-byte split streaming).
+(def- test-close-delimiter-tail () -> bool
+  (let ((part "Content-Disposition: form-data; name=\"a\"\r\n\r\nhi")
+        (pad256 (rep-str " " 256 ""))
+        (pad257 (rep-str " " 257 "")))
+    (and
+      (chk "close-garbage-400" (body-400 (cat "--B\r\n" part "\r\n--B--GARBAGE")))
+      (chk "close-triple-dash-400" (body-400 (cat "--B\r\n" part "\r\n--B---")))
+      (chk "close-pad-then-junk-400" (body-400 (cat "--B\r\n" part "\r\n--B--  foo")))
+      (chk "close-bare-cr-eof-400" (body-400 (cat "--B\r\n" part "\r\n--B--\r")))
+      (chk "close-bare-cr-x-400" (body-400 (cat "--B\r\n" part "\r\n--B--\rX")))
+      (chk "close-bare-lf-400" (body-400 (cat "--B\r\n" part "\r\n--B--\n")))
+      (chk "close-pad-over-256-400" (body-400 (cat "--B\r\n" part "\r\n--B--" pad257 "\r\n")))
+      (chk "close-preamble-garbage-400" (body-400 "--B--GARBAGE"))
+      (chk "close-pad-256-ok" (one-hi-p (cat "--B\r\n" part "\r\n--B--" pad256 "\r\n")))
+      (chk "close-pad-eof-ok" (one-hi-p (cat "--B\r\n" part "\r\n--B-- \t ")))
+      (chk "close-1b-garbage-400" (fx= (stream-1b-status (cat "--B\r\n" part "\r\n--B--GARBAGE")) 400))
+      (chk "close-1b-bare-cr-eof-400" (fx= (stream-1b-status (cat "--B\r\n" part "\r\n--B--\r")) 400))
+      (chk "close-1b-bare-cr-x-400" (fx= (stream-1b-status (cat "--B\r\n" part "\r\n--B--\rX")) 400))
+      (chk "close-1b-pad-eof-ok" (fx= (stream-1b-status (cat "--B\r\n" part "\r\n--B--  ")) 0))
+      (chk "close-1b-epilogue-ok" (fx= (stream-1b-status (cat "--B\r\n" part "\r\n--B--  \r\nepilogue")) 0)))))
+
 ;; Run all web.upload tests.
 (def main () -> i64
   (if (and (test-extract-boundary) (test-sanitize-filename)
            (test-streaming-parity) (test-limits-and-errors) (test-quoted-semicolons) (test-param-smuggling)
            (test-w4-header-ctl) (test-w4-framing) (test-w4-sanitize-fuzz) (test-linear-cursor-multipart)
-           (test-forged-64m-part-cap))
+           (test-forged-64m-part-cap) (test-close-delimiter-tail))
     0
     1))

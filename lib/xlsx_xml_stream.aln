@@ -63,6 +63,24 @@
              (fxor 128 (fxand (fxshr cp 6) 63)))
            (fxor 128 (fxand cp 63))))))
 
+  ;; Encoded UTF-8 byte width (1..4) of a validated Unicode scalar value.
+  (def- utf8-cp-len ((cp i64)) -> i64
+    (cond ((fx< cp 128) 1) ((fx< cp 2048) 2) ((fx< cp 65536) 3) (t 4)))
+
+  ;; True iff non-ASCII Unicode scalar cp satisfies XML 1.0 Fifth Edition NameStartChar.
+  (def- non-ascii-name-start? ((cp i64)) -> bool
+    (or (and (fx>= cp 192) (fx<= cp 214)) (and (fx>= cp 216) (fx<= cp 246))
+        (and (fx>= cp 248) (fx<= cp 767)) (and (fx>= cp 880) (fx<= cp 893))
+        (and (fx>= cp 895) (fx<= cp 8191)) (and (fx>= cp 8204) (fx<= cp 8205))
+        (and (fx>= cp 8304) (fx<= cp 8591)) (and (fx>= cp 11264) (fx<= cp 12271))
+        (and (fx>= cp 12289) (fx<= cp 55295)) (and (fx>= cp 63744) (fx<= cp 64975))
+        (and (fx>= cp 65008) (fx<= cp 65533)) (and (fx>= cp 65536) (fx<= cp 983039))))
+
+  ;; True iff non-ASCII Unicode scalar cp satisfies XML 1.0 Fifth Edition NameChar.
+  (def- non-ascii-name-char? ((cp i64)) -> bool
+    (or (non-ascii-name-start? cp) (fx= cp 183)
+        (and (fx>= cp 768) (fx<= cp 879)) (and (fx>= cp 8255) (fx<= cp 8256))))
+
   ;; True iff byte b can start an ASCII XML Name (A-Z, a-z, '_', ':').
   (def- ascii-name-start? ((b i64)) -> bool
     (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122)) (fx= b 95) (fx= b 58)))
@@ -78,7 +96,7 @@
         ((fx< b 0) i)
         ((fx< b 128) (if (ascii-name-char? b) (scan-name-tail s (fx+ i 1) n) i))
         (t (bind (cp sz) (read-scalar s i n b)
-             (if (and (fx> sz 0) (xml-char? cp) (not (ws? cp))) (scan-name-tail s (fx+ i sz) n) i))))))
+             (if (and (fx> sz 0) (non-ascii-name-char? cp)) (scan-name-tail s (fx+ i sz) n) i))))))
 
   ;; Scan an XML Name requiring a valid start character.
   (def- scan-name ((s str) (i i64) (n i64)) -> i64
@@ -87,7 +105,7 @@
         ((fx< b 0) i)
         ((fx< b 128) (if (ascii-name-start? b) (scan-name-tail s (fx+ i 1) n) i))
         (t (bind (cp sz) (read-scalar s i n b)
-             (if (and (fx> sz 0) (xml-char? cp)) (scan-name-tail s (fx+ i sz) n) i))))))
+             (if (and (fx> sz 0) (non-ascii-name-start? cp)) (scan-name-tail s (fx+ i sz) n) i))))))
 
   ;; Search seven lanes at a time without crossing the attribute or value boundary.
   (def- find-byte-words ((s str) (i i64) (end i64) (target i64) (lanes i64)) -> i64
@@ -177,21 +195,26 @@
          (r/Ok (strbuf-to-str (strbuf-push-slice! out s i end)))))
       (t (let* ((b (byte s stop))
                 (pre-len (fx- stop i)))
-           (if (fx> (fx+ (strbuf-len out) (fx+ pre-len 4)) cap)
-             (r/Err "xlsx: decoded text exceeds limit")
-             (let (((out1 !strbuf) (strbuf-push-slice! out s i stop)))
-               (cond
-                 ((fx= b 38)
-                  (bind (cp nxt ok) (decode-entity s (fx+ stop 1) end)
-                    (if (not ok) (r/Err "xlsx: invalid or unknown XML entity")
-                      (decode-text-loop s nxt end (scan-plain-text s nxt end is-attr) is-attr cap (push-utf8 out1 cp)))))
-                 ((fx= b 13)
-                  (let ((nxt (if (and (fx< (fx+ stop 1) end) (fx= (byte s (fx+ stop 1)) 10)) (fx+ stop 2) (fx+ stop 1))))
-                    (decode-text-loop s nxt end (scan-plain-text s nxt end is-attr) is-attr cap
-                                      (strbuf-push-byte! out1 (if is-attr 32 10)))))
-                 (t (let ((nxt (fx+ stop 1)))
-                      (decode-text-loop s nxt end (scan-plain-text s nxt end is-attr) is-attr cap
-                                        (strbuf-push-byte! out1 32)))))))))))
+           (cond
+             ((fx= b 38)
+              (bind (cp nxt ok) (decode-entity s (fx+ stop 1) end)
+                (cond
+                  ((not ok) (r/Err "xlsx: invalid or unknown XML entity"))
+                  ((fx> (fx+ (strbuf-len out) (fx+ pre-len (utf8-cp-len cp))) cap)
+                   (r/Err "xlsx: decoded text exceeds limit"))
+                  (t (let (((out1 !strbuf) (strbuf-push-slice! out s i stop)))
+                       (decode-text-loop s nxt end (scan-plain-text s nxt end is-attr) is-attr cap (push-utf8 out1 cp)))))))
+             ((fx> (fx+ (strbuf-len out) (fx+ pre-len 1)) cap)
+              (r/Err "xlsx: decoded text exceeds limit"))
+             ((fx= b 13)
+              (let (((out1 !strbuf) (strbuf-push-slice! out s i stop))
+                    (nxt (if (and (fx< (fx+ stop 1) end) (fx= (byte s (fx+ stop 1)) 10)) (fx+ stop 2) (fx+ stop 1))))
+                (decode-text-loop s nxt end (scan-plain-text s nxt end is-attr) is-attr cap
+                                  (strbuf-push-byte! out1 (if is-attr 32 10)))))
+             (t (let (((out1 !strbuf) (strbuf-push-slice! out s i stop))
+                      (nxt (fx+ stop 1)))
+                  (decode-text-loop s nxt end (scan-plain-text s nxt end is-attr) is-attr cap
+                                    (strbuf-push-byte! out1 32)))))))))
 
   ;; Decode XML text or attribute slice s[start .. end) with zero-alloc strbuf bypass when plain, enforcing cap first.
   (def- decode-xml-slice ((s str) (start i64) (end i64) (is-attr bool) (cap i64)) -> (r/Result str str)
@@ -206,6 +229,15 @@
         (t (let* ((raw-len (fx- end start))
                   (init-cap (cond ((fx< cap 0) 16) ((fx< raw-len cap) (fx+ raw-len 16)) (t (fx+ cap 16)))))
              (decode-text-loop s start end stop is-attr cap (strbuf-new init-cap)))))))
+
+  ;; Return s[vs .. ve) zero-alloc when plain, or entity-decoded/whitespace-normalized copy when needed.
+  (def- decode-attr-span ((s str) (vs i64) (ve i64)) -> (values bool str str i64 i64)
+    (let ((stop (scan-plain-text s vs ve t)))
+      (if (fx= stop ve)
+        (values t "" s vs ve)
+        (match (decode-xml-slice s vs ve t 256)
+          ((r/Err e) (values nil e "" 0 0))
+          ((r/Ok dec) (values t "" dec 0 (len dec)))))))
 
   ;; Validate inter-tag XML character data s[i .. end) without allocating: rejects invalid UTF-8/Char, bad entities, and ']]>'.
   (def- validate-chardata ((s str) (i i64) (end i64)) -> (r/Result bool str)
@@ -361,11 +393,64 @@
         ((fx= (byte s j) 60) (r/Ok j))
         (t (r/Err "xlsx: expected XML root element")))))
 
+  ;; Skip a validated CDATA section starting at '<![CDATA[', returning offset after ']]>'.
+  (def- skip-cdata ((s str) (i i64)) -> (r/Result i64 str)
+    (let ((ce (string-find s "]]>" (fx+ i 9))))
+      (cond
+        ((fx< ce 0) (r/Err "xlsx: unterminated CDATA"))
+        ((not (validate-raw-chars s (fx+ i 9) ce)) (r/Err "xlsx: invalid UTF-8 or XML character"))
+        (t (r/Ok (fx+ ce 3))))))
+
+  ;; Match XMLDecl pseudo-attribute name, '=', and opening quote, returning offset after quote or -1.
+  (def- decl-open ((s str) (i i64) (n i64) (word str)) -> i64
+    (if (not (string-eq-at s i word)) -1
+      (let ((eqp (skip-ws s (fx+ i (len word)) n)))
+        (if (not (fx= (peek s eqp n) 61)) -1
+          (let* ((qp (skip-ws s (fx+ eqp 1) n)) (q (peek s qp n)))
+            (if (or (fx= q 34) (fx= q 39)) (fx+ qp 1) -1))))))
+
+  ;; Match closing quote matching s[start - 1] at end, returning end + 1 or -1.
+  (def- decl-close ((s str) (start i64) (end i64) (n i64)) -> i64
+    (if (fx= (peek s end n) (byte s (fx- start 1))) (fx+ end 1) -1))
+
+  ;; Match one quoted XMLDecl pseudo-attribute value (case-insensitive when ci? is true), returning end + 1 or -1.
+  (def- decl-val-end ((s str) (i i64) (n i64) (word str) (val str) (ci? bool)) -> i64
+    (let ((st (decl-open s i n word)))
+      (if (fx< st 0) -1
+        (let* ((vl (len val)) (end (decl-close s st (fx+ st vl) n)))
+          (if (and (fx>= end 0)
+                   (if ci? (t/xlsx-ci-equal? (sub s st (fx+ st vl)) val) (string-eq-at s st val)))
+            end -1)))))
+
+  ;; Validate XML 1.0 Section 2.8 XMLDecl starting at i ("<?xml" + S): version 1.x, optional UTF-8 encoding, optional standalone.
+  (def- validate-xml-decl ((s str) (i i64) (n i64)) -> (r/Result i64 str)
+    (let ((vst (decl-open s (skip-ws s (fx+ i 5) n) n "version")))
+      (if (or (fx< vst 0) (not (string-eq-at s vst "1.")) (not (_cu/digit? (peek s (fx+ vst 2) n))))
+        (r/Err "xlsx: invalid XML declaration")
+        (let ((v (decl-close s vst (scan-f-digits s (fx+ vst 3) n) n)))
+          (if (fx< v 0)
+            (r/Err "xlsx: invalid XML declaration")
+            (let* ((p (skip-ws s v n))
+                   (e (if (and (fx> p v) (string-eq-at s p "encoding"))
+                        (decl-val-end s p n "encoding" "utf-8" t) v)))
+              (if (fx< e 0)
+                (r/Err "xlsx: invalid XML declaration")
+                (let* ((q (skip-ws s e n))
+                       (a (if (and (fx> q e) (string-eq-at s q "standalone"))
+                            (let ((yes (decl-val-end s q n "standalone" "yes" nil)))
+                              (if (fx< yes 0) (decl-val-end s q n "standalone" "no" nil) yes)) e)))
+                  (if (fx< a 0)
+                    (r/Err "xlsx: invalid XML declaration")
+                    (let ((end (skip-ws s a n)))
+                      (if (string-eq-at s end "?>")
+                        (r/Ok (fx+ end 2))
+                        (r/Err "xlsx: invalid XML declaration"))))))))))))
+
   ;; Validate optional UTF-8 BOM and XML declaration, returning the root element '<' offset.
   (def- skip-xml-prolog ((s str) (n i64)) -> (r/Result i64 str)
     (let ((i0 (if (and (fx>= n 3) (fx= (byte s 0) 239) (fx= (byte s 1) 187) (fx= (byte s 2) 191)) 3 0)))
       (if (and (string-eq-at s i0 "<?xml") (ws? (peek s (fx+ i0 5) n)))
-        (match (skip-pi s i0 n t)
+        (match (validate-xml-decl s i0 n)
           ((r/Err e) (r/Err e))
           ((r/Ok nxt) (skip-prolog-misc s nxt n)))
         (skip-prolog-misc s i0 n))))
@@ -523,6 +608,8 @@
             ((r/Ok nxt) (r/Ok (vec parts tot nxt)))))
          ((string-eq-at s lt "<!--")
           (match (skip-comment s lt n) ((r/Err e) (r/Err e)) ((r/Ok nxt) (read-r-run s nxt n ts te depth cap parts tot))))
+         ((string-eq-at s lt "<![CDATA[")
+          (match (skip-cdata s lt) ((r/Err e) (r/Err e)) ((r/Ok nxt) (read-r-run s nxt n ts te depth cap parts tot))))
          ((string-eq-at s lt "<?")
           (match (skip-pi s lt n nil) ((r/Err e) (r/Err e)) ((r/Ok nxt) (read-r-run s nxt n ts te depth cap parts tot))))
          ((string-eq-at s lt "<!") (r/Err (check-bang-err s lt)))
@@ -560,6 +647,8 @@
                (r/Ok (cons joined nxt))))))
          ((string-eq-at s lt "<!--")
           (match (skip-comment s lt n) ((r/Err e) (r/Err e)) ((r/Ok nxt) (read-si-body s nxt n ts te depth cap parts tot))))
+         ((string-eq-at s lt "<![CDATA[")
+          (match (skip-cdata s lt) ((r/Err e) (r/Err e)) ((r/Ok nxt) (read-si-body s nxt n ts te depth cap parts tot))))
          ((string-eq-at s lt "<?")
           (match (skip-pi s lt n nil) ((r/Err e) (r/Err e)) ((r/Ok nxt) (read-si-body s nxt n ts te depth cap parts tot))))
          ((string-eq-at s lt "<!") (r/Err (check-bang-err s lt)))
@@ -598,6 +687,8 @@
             ((r/Ok nxt) (r/Ok (cons (apply vec (reverse acc)) nxt)))))
          ((string-eq-at s lt "<!--")
           (match (skip-comment s lt n) ((r/Err e) (r/Err e)) ((r/Ok nxt) (read-sst-loop s nxt n ts te max-ss cap cnt acc))))
+         ((string-eq-at s lt "<![CDATA[")
+          (match (skip-cdata s lt) ((r/Err e) (r/Err e)) ((r/Ok nxt) (read-sst-loop s nxt n ts te max-ss cap cnt acc))))
          ((string-eq-at s lt "<?")
           (match (skip-pi s lt n nil) ((r/Err e) (r/Err e)) ((r/Ok nxt) (read-sst-loop s nxt n ts te max-ss cap cnt acc))))
          ((string-eq-at s lt "<!") (r/Err (check-bang-err s lt)))
@@ -703,17 +794,23 @@
                                ((r/Ok _)
                                 (cond
                                   ((slice-eq? s j ne "r")
-                                   (bind (rr cc ok) (t/xlsx-parse-ref-slice s vs ve)
-                                     (if (not ok) (r/Err "xlsx: invalid cell reference in <c>")
-                                       (read-cell-attrs s (fx+ ve 1) n rr cc t ct sty seen1 (fx+ cnt 1)))))
+                                   (bind (dok derr ds da db) (decode-attr-span s vs ve)
+                                     (if (not dok) (r/Err derr)
+                                       (bind (rr cc ok) (t/xlsx-parse-ref-slice ds da db)
+                                         (if (not ok) (r/Err "xlsx: invalid cell reference in <c>")
+                                           (read-cell-attrs s (fx+ ve 1) n rr cc t ct sty seen1 (fx+ cnt 1)))))))
                                   ((slice-eq? s j ne "t")
-                                   (let ((tc (decode-ctype s vs ve)))
-                                     (if (fx< tc 0) (r/Err "xlsx: unknown cell type attribute")
-                                       (read-cell-attrs s (fx+ ve 1) n row col has-r tc sty seen1 (fx+ cnt 1)))))
+                                   (bind (dok derr ds da db) (decode-attr-span s vs ve)
+                                     (if (not dok) (r/Err derr)
+                                       (let ((tc (decode-ctype ds da db)))
+                                         (if (fx< tc 0) (r/Err "xlsx: unknown cell type attribute")
+                                           (read-cell-attrs s (fx+ ve 1) n row col has-r tc sty seen1 (fx+ cnt 1)))))))
                                   ((slice-eq? s j ne "s")
-                                   (bind (sv ok) (t/xlsx-parse-i64-slice s vs ve)
-                                     (if (or (not ok) (fx< sv 0)) (r/Err "xlsx: invalid style index in <c>")
-                                       (read-cell-attrs s (fx+ ve 1) n row col has-r ct sv seen1 (fx+ cnt 1)))))
+                                   (bind (dok derr ds da db) (decode-attr-span s vs ve)
+                                     (if (not dok) (r/Err derr)
+                                       (bind (sv ok) (t/xlsx-parse-i64-slice ds da db)
+                                         (if (or (not ok) (fx< sv 0)) (r/Err "xlsx: invalid style index in <c>")
+                                           (read-cell-attrs s (fx+ ve 1) n row col has-r ct sv seen1 (fx+ cnt 1)))))))
                                   (t (read-cell-attrs s (fx+ ve 1) n row col has-r ct sty seen1 (fx+ cnt 1))))))))))))))))))))
 
   ;; Scan <row> attributes directly for optional positive row number r="N", validating uniqueness, UTF-8, entities, and '<' absence.
@@ -747,10 +844,12 @@
                                ((r/Err e) (r/Err e))
                                ((r/Ok _)
                                 (if (slice-eq? s j ne "r")
-                                  (bind (rv ok) (t/xlsx-parse-i64-slice s vs ve)
-                                    (if (or (not ok) (fx< rv 1) (fx> rv 1048576))
-                                      (r/Err "xlsx: invalid row index in <row>")
-                                      (read-row-attrs s (fx+ ve 1) n rv t seen1 (fx+ cnt 1))))
+                                  (bind (dok derr ds da db) (decode-attr-span s vs ve)
+                                    (if (not dok) (r/Err derr)
+                                      (bind (rv ok) (t/xlsx-parse-i64-slice ds da db)
+                                        (if (or (not ok) (fx< rv 1) (fx> rv 1048576))
+                                          (r/Err "xlsx: invalid row index in <row>")
+                                          (read-row-attrs s (fx+ ve 1) n rv t seen1 (fx+ cnt 1))))))
                                   (read-row-attrs s (fx+ ve 1) n rnum has-r seen1 (fx+ cnt 1)))))))))))))))))))
 
   ;; True iff style index sty refers to a date/time cellXf in styles.
@@ -861,10 +960,14 @@
                                  ((r/Ok _)
                                   (cond
                                     ((slice-eq? s j ne "t")
-                                     (read-f-attrs s (fx+ ve 1) n (slice-eq? s vs ve "shared") si seen1 (fx+ cnt 1)))
+                                     (bind (dok derr ds da db) (decode-attr-span s vs ve)
+                                       (if (not dok) (r/Err derr)
+                                         (read-f-attrs s (fx+ ve 1) n (slice-eq? ds da db "shared") si seen1 (fx+ cnt 1)))))
                                     ((slice-eq? s j ne "si")
-                                     (bind (sv ok) (t/xlsx-parse-i64-slice s vs ve)
-                                       (read-f-attrs s (fx+ ve 1) n is-sh (if (and ok (fx>= sv 0)) sv -1) seen1 (fx+ cnt 1))))
+                                     (bind (dok derr ds da db) (decode-attr-span s vs ve)
+                                       (if (not dok) (r/Err derr)
+                                         (bind (sv ok) (t/xlsx-parse-i64-slice ds da db)
+                                           (read-f-attrs s (fx+ ve 1) n is-sh (if (and ok (fx>= sv 0)) sv -1) seen1 (fx+ cnt 1))))))
                                     (t (read-f-attrs s (fx+ ve 1) n is-sh si seen1 (fx+ cnt 1))))))))))))))))))))
 
   ;; True iff byte b can be part of an identifier/sheet/function token around a cell reference.
@@ -962,6 +1065,9 @@
          ((string-eq-at s lt "<!--")
           (match (skip-comment s lt n) ((r/Err e) (r/Err e))
             ((r/Ok nxt) (read-cell-body s nxt n ts te cap has-v v-raw v-str vs ve has-is is-txt form f-sh f-si))))
+         ((string-eq-at s lt "<![CDATA[")
+          (match (skip-cdata s lt) ((r/Err e) (r/Err e))
+            ((r/Ok nxt) (read-cell-body s nxt n ts te cap has-v v-raw v-str vs ve has-is is-txt form f-sh f-si))))
          ((string-eq-at s lt "<?")
           (match (skip-pi s lt n nil) ((r/Err e) (r/Err e))
             ((r/Ok nxt) (read-cell-body s nxt n ts te cap has-v v-raw v-str vs ve has-is is-txt form f-sh f-si))))
@@ -1045,6 +1151,9 @@
          ((string-eq-at s lt "<!--")
           (match (skip-comment s lt n) ((r/Err e) (r/Err e))
             ((r/Ok nxt) (read-row-cells s nxt n ts te cur-row prev-col sst styles date1904 lim acc))))
+         ((string-eq-at s lt "<![CDATA[")
+          (match (skip-cdata s lt) ((r/Err e) (r/Err e))
+            ((r/Ok nxt) (read-row-cells s nxt n ts te cur-row prev-col sst styles date1904 lim acc))))
          ((string-eq-at s lt "<?")
           (match (skip-pi s lt n nil) ((r/Err e) (r/Err e))
             ((r/Ok nxt) (read-row-cells s nxt n ts te cur-row prev-col sst styles date1904 lim acc))))
@@ -1123,6 +1232,9 @@
          ((string-eq-at s lt "<!--")
           (match (skip-comment s lt n) ((r/Err e) (r/Err e))
             ((r/Ok nxt) (read-sheet-data s nxt n ts te sst styles date1904 lim acc))))
+         ((string-eq-at s lt "<![CDATA[")
+          (match (skip-cdata s lt) ((r/Err e) (r/Err e))
+            ((r/Ok nxt) (read-sheet-data s nxt n ts te sst styles date1904 lim acc))))
          ((string-eq-at s lt "<?")
           (match (skip-pi s lt n nil) ((r/Err e) (r/Err e))
             ((r/Ok nxt) (read-sheet-data s nxt n ts te sst styles date1904 lim acc))))
@@ -1190,7 +1302,9 @@
                                ((r/Err e) (r/Err e))
                                ((r/Ok _)
                                 (if (slice-eq? s j ne "ref")
-                                  (read-merge-attrs s (fx+ ve 1) n (sub s vs ve) t seen1 (fx+ cnt 1))
+                                  (bind (dok derr ds da db) (decode-attr-span s vs ve)
+                                    (if (not dok) (r/Err derr)
+                                      (read-merge-attrs s (fx+ ve 1) n (sub ds da db) t seen1 (fx+ cnt 1))))
                                   (read-merge-attrs s (fx+ ve 1) n ref has-ref seen1 (fx+ cnt 1)))))))))))))))))))
 
   ;; Stream <mergeCell ref="..."/> children inside <mergeCells>, prepending in O(1) and enforcing a sheet-wide 65,536 cap.
@@ -1207,6 +1321,8 @@
             ((r/Ok nxt) (r/Ok (vec acc cnt nxt)))))
          ((string-eq-at s lt "<!--")
           (match (skip-comment s lt n) ((r/Err e) (r/Err e)) ((r/Ok nxt) (read-merge-cells s nxt n ts te lim cnt acc))))
+         ((string-eq-at s lt "<![CDATA[")
+          (match (skip-cdata s lt) ((r/Err e) (r/Err e)) ((r/Ok nxt) (read-merge-cells s nxt n ts te lim cnt acc))))
          ((string-eq-at s lt "<?")
           (match (skip-pi s lt n nil) ((r/Err e) (r/Err e)) ((r/Ok nxt) (read-merge-cells s nxt n ts te lim cnt acc))))
          ((string-eq-at s lt "<!") (r/Err (check-bang-err s lt)))
@@ -1263,6 +1379,9 @@
             ((r/Ok nxt) (r/Ok (vec acc (reverse merges-rev) nxt)))))
          ((string-eq-at s lt "<!--")
           (match (skip-comment s lt n) ((r/Err e) (r/Err e))
+            ((r/Ok nxt) (read-worksheet-body s nxt n ts te sst styles date1904 lim acc merges-rev merge-cnt))))
+         ((string-eq-at s lt "<![CDATA[")
+          (match (skip-cdata s lt) ((r/Err e) (r/Err e))
             ((r/Ok nxt) (read-worksheet-body s nxt n ts te sst styles date1904 lim acc merges-rev merge-cnt))))
          ((string-eq-at s lt "<?")
           (match (skip-pi s lt n nil) ((r/Err e) (r/Err e))
