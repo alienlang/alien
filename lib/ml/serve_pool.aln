@@ -478,32 +478,109 @@
                      (t (f64->int ns-f)))))
         (cons (if (fx< ns-i 1) 1 ns-i) s1))))
 
-  ;; Prepends elements of xs onto acc in reversed order.
-  (def- rev-prep-i64 ((xs (list i64)) (acc (list i64))) -> (list i64)
-    (if (null xs) acc (rev-prep-i64 (cdr xs) (cons (car xs) acc))))
-
-  ;; Merges two ascending i64 lists.
-  (def- merge-asc ((a (list i64)) (b (list i64)) (acc (list i64))) -> (list i64)
+  ;; Returns median of three i64 values for Quickselect pivot selection.
+  (def- med3-i64 ((a i64) (b i64) (c i64)) -> i64
     (cond
-      ((null a) (rev-prep-i64 acc b))
-      ((null b) (rev-prep-i64 acc a))
-      ((fx<= (car a) (car b)) (merge-asc (cdr a) b (cons (car a) acc)))
-      (t (merge-asc a (cdr b) (cons (car b) acc)))))
+      ((fx<= a b) (cond ((fx<= b c) b) ((fx<= a c) c) (t a)))
+      ((fx<= a c) a)
+      ((fx<= b c) c)
+      (t b)))
 
-  ;; Splits xs into alternating halves for O(N log N) merge sort.
-  (def- split-halves ((xs (list i64)) (a (list i64)) (b (list i64))) -> (pair (list i64) (list i64))
-    (if (null xs) (cons a b) (split-halves (cdr xs) b (cons (car xs) a))))
+  ;; Shifts elements > key right inside v[lo..j] for small-slice insertion sort.
+  (def- qsel-ins-inner ((v !i64-vec) (lo i64) (j i64) (key i64)) -> !i64-vec
+    (if (fx< j lo)
+      (i64-vec-set v lo key)
+      (let ((vj (i64-vec-ref v j)))
+        (if (fx> vj key)
+          (qsel-ins-inner (i64-vec-set v (fx+ j 1) vj) lo (fx- j 1) key)
+          (i64-vec-set v (fx+ j 1) key)))))
 
-  ;; Sorts a list of i64 values in ascending order.
-  (def- sort-asc ((xs (list i64))) -> (list i64)
-    (if (or (null xs) (null (cdr xs)))
-      xs
-      (let ((h (split-halves xs nil nil)))
-        (merge-asc (sort-asc (car h)) (sort-asc (cdr h)) nil))))
+  ;; Sorts small slice v[lo..hi] ascending in place via insertion sort.
+  (def- qsel-ins ((v !i64-vec) (lo i64) (hi i64) (i i64)) -> !i64-vec
+    (if (fx> i hi)
+      v
+      (let ((key (i64-vec-ref v i))
+            (prev (i64-vec-ref v (fx- i 1))))
+        (if (fx< key prev)
+          (qsel-ins (qsel-ins-inner (i64-vec-set v i prev) lo (fx- i 2) key) lo hi (fx+ i 1))
+          (qsel-ins v lo hi (fx+ i 1))))))
 
-  ;; Returns element at 0-based index idx in a non-empty i64 list.
-  (def- nth-i64 ((xs (list i64)) (idx i64)) -> i64
-    (if (fx<= idx 0) (car xs) (nth-i64 (cdr xs) (fx- idx 1))))
+  ;; Sifts val down from relative index root in max-heap v[lo..lo+sz) for O(n log n) heapsort fallback.
+  (def- qsel-sift-max ((v !i64-vec) (lo i64) (root i64) (sz i64) (val i64)) -> !i64-vec
+    (let ((l (fx+ (fxshl root 1) 1)))
+      (if (fx>= l sz)
+        (i64-vec-set v (fx+ lo root) val)
+        (let* ((r (fx+ l 1))
+               (lv (i64-vec-ref v (fx+ lo l)))
+               (use-r (and (fx< r sz) (fx> (i64-vec-ref v (fx+ lo r)) lv)))
+               (bi (if use-r r l))
+               (bv (if use-r (i64-vec-ref v (fx+ lo r)) lv)))
+          (if (fx> bv val)
+            (qsel-sift-max (i64-vec-set v (fx+ lo root) bv) lo bi sz val)
+            (i64-vec-set v (fx+ lo root) val))))))
+
+  ;; Builds a max-heap over v[lo..lo+sz) in place.
+  (def- qsel-heap-build ((v !i64-vec) (lo i64) (i i64) (sz i64)) -> !i64-vec
+    (if (fx< i 0)
+      v
+      (let ((val (i64-vec-ref v (fx+ lo i))))
+        (qsel-heap-build (qsel-sift-max v lo i sz val) lo (fx- i 1) sz))))
+
+  ;; Drains max-heap v[lo..lo+end) into ascending sorted order in place.
+  (def- qsel-heap-drain ((v !i64-vec) (lo i64) (end i64)) -> !i64-vec
+    (if (fx<= end 1)
+      v
+      (let* ((last (fx- end 1))
+             (top (i64-vec-ref v lo))
+             (lv (i64-vec-ref v (fx+ lo last))))
+        (qsel-heap-drain (qsel-sift-max (i64-vec-set v (fx+ lo last) top) lo 0 last lv) lo last))))
+
+  ;; In-place O(n log n) heapsort fallback for adversarial Introselect depth exhaustion.
+  (def- qsel-heapsort ((v !i64-vec) (lo i64) (hi i64)) -> !i64-vec
+    (let ((sz (fx+ (fx- hi lo) 1)))
+      (qsel-heap-drain (qsel-heap-build v lo (fx- (fxshr sz 1) 1) sz) lo sz)))
+
+  ;; 3-way Dutch-National-Flag Introselect partitioning v[lo..hi] around target in O(n) average, O(n log n) worst.
+  (def- qsel-go ((v !i64-vec) (lo i64) (hi i64) (target i64) (depth i64)
+                 (lt i64) (i i64) (gt i64) (piv i64)) -> !i64-vec
+    (cond
+      ((fx< i 0)
+       (cond
+         ((fx>= lo hi) v)
+         ((fx<= (fx- hi lo) 16) (qsel-ins v lo hi (fx+ lo 1)))
+         ((fx<= depth 0) (qsel-heapsort v lo hi))
+         (t (let ((p (med3-i64 (i64-vec-ref v lo)
+                               (i64-vec-ref v (fx+ lo (fxshr (fx- hi lo) 1)))
+                               (i64-vec-ref v hi))))
+              (qsel-go v lo hi target depth lo lo hi p)))))
+      ((fx> i gt)
+       (cond
+         ((fx< target lt) (qsel-go v lo (fx- lt 1) target (fx- depth 1) 0 -1 0 0))
+         ((fx> target gt) (qsel-go v (fx+ gt 1) hi target (fx- depth 1) 0 -1 0 0))
+         (t v)))
+      (t
+       (let ((x (i64-vec-ref v i)))
+         (cond
+           ((fx< x piv)
+            (if (fx= i lt)
+              (qsel-go v lo hi target depth (fx+ lt 1) (fx+ i 1) gt piv)
+              (let ((vl (i64-vec-ref v lt)))
+                (qsel-go (i64-vec-set (i64-vec-set v lt x) i vl) lo hi target depth (fx+ lt 1) (fx+ i 1) gt piv))))
+           ((fx> x piv)
+            (let ((vg (i64-vec-ref v gt)))
+              (qsel-go (i64-vec-set (i64-vec-set v gt x) i vg) lo hi target depth lt i (fx- gt 1) piv)))
+           (t (qsel-go v lo hi target depth lt (fx+ i 1) gt piv)))))))
+
+  ;; Copies lats into v[0..n-1] and stores max(lats) in slot v[n] in one linear pass.
+  (def- fill-lats-with-max ((xs (list i64)) (v !i64-vec) (i i64) (n i64) (mx i64)) -> !i64-vec
+    (if (null xs)
+      (i64-vec-set v n mx)
+      (let ((x (car xs)))
+        (fill-lats-with-max (cdr xs) (i64-vec-set v i x) (fx+ i 1) n (if (fx> x mx) x mx)))))
+
+  ;; Computes 2 * floor(log2(n)) + 4 depth budget for Introselect.
+  (def- qsel-depth ((n i64) (acc i64)) -> i64
+    (if (fx<= n 1) (fx+ (fxshl acc 1) 4) (qsel-depth (fxshr n 1) (fx+ acc 1))))
 
   ;; Nearest-rank index for permille (e.g. 500 = p50, 900 = p90, 990 = p99, 999 = p999), overflow-safe.
   (def- permille-idx ((n i64) (pm i64)) -> i64
@@ -516,15 +593,25 @@
         ((fx>= raw n) (fx- n 1))
         (t raw))))
 
-  ;; Computes exact nearest-rank #(p50 p90 p99 p999 max) from a list of microsecond latencies.
+  ;; Computes exact nearest-rank #(p50 p90 p99 p999 max) from a list of microsecond latencies in O(n).
   (def compute-lat-quantiles ((lats (list i64))) -> (tuple i64 i64 i64 i64 i64)
     (if (null lats)
       (vec 0 0 0 0 0)
-      (let* ((sorted (sort-asc lats))
-             (n (len sorted))
-             (p50 (nth-i64 sorted (permille-idx n 500)))
-             (p90 (nth-i64 sorted (permille-idx n 900)))
-             (p99 (nth-i64 sorted (permille-idx n 990)))
-             (p999 (nth-i64 sorted (permille-idx n 999)))
-             (mx (nth-i64 sorted (fx- n 1))))
+      (let* ((n (len lats))
+             (n1 (fx- n 1))
+             (dmax (qsel-depth n 0))
+             ((v0 !i64-vec) (fill-lats-with-max (cdr lats) (i64-vec-set (i64-vec-make (fx+ n 1) 0) 0 (car lats)) 1 n (car lats)))
+             (mx (i64-vec-ref v0 n))
+             (i50 (permille-idx n 500))
+             (i90 (permille-idx n 900))
+             (i99 (permille-idx n 990))
+             (i999 (permille-idx n 999))
+             ((v1 !i64-vec) (if (fx= i50 n1) v0 (qsel-go v0 0 n1 i50 dmax 0 -1 0 0)))
+             (p50 (if (fx= i50 n1) mx (i64-vec-ref v1 i50)))
+             ((v2 !i64-vec) (if (or (fx= i90 i50) (fx= i90 n1)) v1 (qsel-go v1 i50 n1 i90 dmax 0 -1 0 0)))
+             (p90 (cond ((fx= i90 i50) p50) ((fx= i90 n1) mx) (t (i64-vec-ref v2 i90))))
+             ((v3 !i64-vec) (if (or (fx= i99 i90) (fx= i99 n1)) v2 (qsel-go v2 i90 n1 i99 dmax 0 -1 0 0)))
+             (p99 (cond ((fx= i99 i90) p90) ((fx= i99 n1) mx) (t (i64-vec-ref v3 i99))))
+             (v4 (if (or (fx= i999 i99) (fx= i999 n1)) v3 (qsel-go v3 i99 n1 i999 dmax 0 -1 0 0)))
+             (p999 (cond ((fx= i999 i99) p99) ((fx= i999 n1) mx) (t (i64-vec-ref v4 i999)))))
         (vec p50 p90 p99 p999 mx)))))

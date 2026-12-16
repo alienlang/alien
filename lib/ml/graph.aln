@@ -610,70 +610,138 @@
   (def topk-indices ((tk (pair ten/Tensor ten/Tensor))) -> ten/Tensor
     (cdr tk))
 
-  ;; Returns t iff (va . ia) precedes (vb . ib) under TOPK_F32 total order (NaN first, descending, ties by index).
-  (def- topk-before-p ((a (pair f64 i64)) (b (pair f64 i64))) -> bool
-    (let* ((va (car a))
-           (vb (car b))
-           (na (num/f64-nan-p va))
-           (nb (num/f64-nan-p vb)))
+  ;; True iff (va, ia) ranks strictly after (vb, ib) under TOPK_F32 total order (NaN first, descending, ties by index).
+  (def- topk-worse-p ((va f64) (ia f64) (vb f64) (ib f64)) -> bool
+    (let ((na (not (f64= va va)))
+          (nb (not (f64= vb vb))))
       (cond
-        ((and na nb) (fx< (cdr a) (cdr b)))
-        (na t)
-        (nb nil)
-        ((f64> va vb) t)
-        ((f64< va vb) nil)
-        (t (fx< (cdr a) (cdr b))))))
+        ((and na nb) (f64> ia ib))
+        (na nil)
+        (nb t)
+        ((f64< va vb) t)
+        ((f64> va vb) nil)
+        (t (f64> ia ib)))))
 
-  ;; Merges two sorted lists of (val . idx) pairs under topk-before-p.
-  (def- topk-merge-sorted ((xs (list (pair f64 i64))) (ys (list (pair f64 i64)))
-                           (acc (list (pair f64 i64)))) -> (list (pair f64 i64))
-    (cond
-      ((null xs) (append (reverse acc) ys))
-      ((null ys) (append (reverse acc) xs))
-      ((topk-before-p (car xs) (car ys))
-       (topk-merge-sorted (cdr xs) ys (cons (car xs) acc)))
-      (t
-       (topk-merge-sorted xs (cdr ys) (cons (car ys) acc)))))
+  ;; Hole-sifts (vv, vi) downward from pos in interleaved 2*sz worst-at-root !f64-vec heap hp.
+  (def- topk-sift-down ((hp !f64-vec) (pos i64) (sz i64) (vv f64) (vi f64)) -> !f64-vec
+    (let ((l (fx+ (fxshl pos 1) 1)))
+      (if (fx>= l sz)
+        (let ((p2 (fxshl pos 1)))
+          (f64-vec-set (f64-vec-set hp p2 vv) (fx+ p2 1) vi))
+        (let* ((r (fx+ l 1))
+               (l2 (fxshl l 1))
+               (lv (f64-vec-ref hp l2))
+               (li (f64-vec-ref hp (fx+ l2 1)))
+               (use-r (and (fx< r sz)
+                           (let ((r2 (fxshl r 1)))
+                             (topk-worse-p (f64-vec-ref hp r2) (f64-vec-ref hp (fx+ r2 1)) lv li))))
+               (wi (if use-r r l))
+               (w2 (fxshl wi 1))
+               (wv (if use-r (f64-vec-ref hp w2) lv))
+               (widx (if use-r (f64-vec-ref hp (fx+ w2 1)) li)))
+          (if (topk-worse-p wv widx vv vi)
+            (let* ((p2 (fxshl pos 1))
+                   ((hp1 !f64-vec) (f64-vec-set (f64-vec-set hp p2 wv) (fx+ p2 1) widx)))
+              (topk-sift-down hp1 wi sz vv vi))
+            (let ((p2 (fxshl pos 1)))
+              (f64-vec-set (f64-vec-set hp p2 vv) (fx+ p2 1) vi)))))))
 
-  ;; Splits a list of (val . idx) pairs into two halves for bottom-up mergesort.
-  (def- topk-split-list ((xs (list (pair f64 i64))) (a (list (pair f64 i64)))
-                         (b (list (pair f64 i64)))) -> (pair (list (pair f64 i64)) (list (pair f64 i64)))
-    (if (null xs)
-      (cons a b)
-      (topk-split-list (cdr xs) b (cons (car xs) a))))
+  ;; Builds worst-at-root binary heap in place over hp[0..2*k) in O(k).
+  (def- topk-heapify ((hp !f64-vec) (i i64) (k i64)) -> !f64-vec
+    (if (fx< i 0)
+      hp
+      (let* ((i2 (fxshl i 1))
+             (vv (f64-vec-ref hp i2))
+             (vi (f64-vec-ref hp (fx+ i2 1))))
+        (topk-heapify (topk-sift-down hp i k vv vi) (fx- i 1) k))))
 
-  ;; Sorts a list of (val . idx) pairs in exact TOPK_F32 order.
-  (def- topk-sort-pairs ((xs (list (pair f64 i64)))) -> (list (pair f64 i64))
-    (if (or (null xs) (null (cdr xs)))
-      xs
-      (let ((sp (topk-split-list xs '() '())))
-        (topk-merge-sorted (topk-sort-pairs (car sp)) (topk-sort-pairs (cdr sp)) '()))))
+  ;; Sorts worst-at-root heap hp[0..2*end) in place into exact best-to-worst TOPK_F32 order.
+  (def- topk-extract-sorted ((hp !f64-vec) (end i64)) -> !f64-vec
+    (if (fx<= end 1)
+      hp
+      (let* ((last (fx- end 1))
+             (l2 (fxshl last 1))
+             (tv (f64-vec-ref hp 0))
+             (ti (f64-vec-ref hp 1))
+             (lv (f64-vec-ref hp l2))
+             (li (f64-vec-ref hp (fx+ l2 1)))
+             ((hp1 !f64-vec) (f64-vec-set (f64-vec-set hp l2 tv) (fx+ l2 1) ti)))
+        (topk-extract-sorted (topk-sift-down hp1 0 last lv li) last))))
 
-  ;; Reads one row of length n from f64 list xs starting at index 0 into (val . idx) pairs, returning (pairs . rest).
-  (def- topk-take-row ((xs (list f64)) (i i64) (n i64)
-                       (acc (list (pair f64 i64)))) -> (pair (list (pair f64 i64)) (list f64))
-    (if (fx>= i n)
-      (cons (reverse acc) xs)
-      (topk-take-row (cdr xs) (fx+ i 1) n (cons (cons (car xs) i) acc))))
-
-  ;; Appends the first k sorted pairs' values and indices onto reversed accumulators.
-  (def- topk-collect-k ((ps (list (pair f64 i64))) (k i64) (vs-rev (list f64))
+  ;; Appends sorted top-k pairs from borrowed hp[0..2*k) onto reversed accumulators.
+  (def- topk-emit-heap ((hp &f64-vec) (i i64) (k i64) (vs-rev (list f64))
                         (is-rev (list i64))) -> (pair (list f64) (list i64))
-    (if (or (fx<= k 0) (null ps))
+    (if (fx>= i k)
       (cons vs-rev is-rev)
-      (topk-collect-k (cdr ps) (fx- k 1) (cons (car (car ps)) vs-rev) (cons (cdr (car ps)) is-rev))))
+      (let ((i2 (fxshl i 1)))
+        (topk-emit-heap hp (fx+ i 1) k
+                        (cons (f64-vec-ref hp i2) vs-rev)
+                        (cons (f64->int (f64-vec-ref hp (fx+ i2 1))) is-rev)))))
 
-  ;; Evaluates all b rows of length n, returning (vals-list . idxs-list).
-  (def- topk-eval-rows ((xs (list f64)) (b i64) (n i64) (k i64) (vs-rev (list f64))
-                        (is-rev (list i64))) -> (pair (list f64) (list i64))
-    (if (fx<= b 0)
+  ;; Single-pass O(n) k=1 scan over contiguous pvec row pv[base..base+n).
+  (def- topk1-pvec-row ((pv any) (base i64) (i i64) (n i64) (bv f64) (bi i64)) -> (pair f64 i64)
+    (if (fx>= i n)
+      (cons bv bi)
+      (let ((v (pvec-ref pv (fx+ base i))))
+        (if (and (f64= bv bv) (or (not (f64= v v)) (f64> v bv)))
+          (topk1-pvec-row pv base (fx+ i 1) n v i)
+          (topk1-pvec-row pv base (fx+ i 1) n bv bi)))))
+
+  ;; Fills hp[0..2*k) from contiguous pvec row pv[base..base+k).
+  (def- topk-fill-pvec ((pv any) (base i64) (i i64) (k i64) (hp !f64-vec)) -> !f64-vec
+    (if (fx>= i k)
+      hp
+      (let ((i2 (fxshl i 1)))
+        (topk-fill-pvec pv base (fx+ i 1) k
+                        (f64-vec-set (f64-vec-set hp i2 (pvec-ref pv (fx+ base i))) (fx+ i2 1) (f64 i))))))
+
+  ;; Scans contiguous pvec row pv[base+k..base+n) updating size-k min-heap hp only on candidates beating root.
+  (def- topk-scan-pvec ((pv any) (base i64) (i i64) (n i64) (k i64) (hp !f64-vec)) -> !f64-vec
+    (if (fx>= i n)
+      hp
+      (let ((v (pvec-ref pv (fx+ base i)))
+            (r0 (f64-vec-ref hp 0)))
+        (if (and (f64= r0 r0) (or (not (f64= v v)) (f64> v r0)))
+          (topk-scan-pvec pv base (fx+ i 1) n k (topk-sift-down hp 0 k v (f64 i)))
+          (topk-scan-pvec pv base (fx+ i 1) n k hp)))))
+
+  ;; Evaluates all b rows of length n directly from contiguous pvec pv using reusable size-k heap hp.
+  (def- topk-eval-pvec-rows ((pv any) (row i64) (b i64) (n i64) (k i64) (hp !f64-vec)
+                             (vs-rev (list f64)) (is-rev (list i64))) -> (pair (list f64) (list i64))
+    (if (fx>= row b)
       (cons (reverse vs-rev) (reverse is-rev))
-      (let* ((tr (topk-take-row xs 0 n '()))
-             (sorted (topk-sort-pairs (car tr)))
-             (col (topk-collect-k sorted k vs-rev is-rev)))
-        (topk-eval-rows (cdr tr) (fx- b 1) n k (car col) (cdr col)))))
+      (let ((base (fx* row n)))
+        (if (fx= k 1)
+          (let ((r1 (topk1-pvec-row pv base 1 n (pvec-ref pv base) 0)))
+            (topk-eval-pvec-rows pv (fx+ row 1) b n k hp (cons (car r1) vs-rev) (cons (cdr r1) is-rev)))
+          (let* (((hp1 !f64-vec) (topk-heapify (topk-fill-pvec pv base 0 k hp) (fx- (fxshr k 1) 1) k))
+                 ((hp2 !f64-vec) (topk-scan-pvec pv base k n k hp1))
+                 ((hp3 !f64-vec) (topk-extract-sorted hp2 k))
+                 (col (topk-emit-heap hp3 0 k vs-rev is-rev)))
+            (topk-eval-pvec-rows pv (fx+ row 1) b n k hp3 (car col) (cdr col)))))))
 
-  ;; Pure eager evaluator for Top-K matching TOPK_F32 ordering, tie-breaking, and NaN precedence.
+  ;; Evaluates all b rows of length n from non-contiguous fallback list xs reusing one size-k heap hp (zero COW).
+  (def- topk-eval-list-go ((xs (list f64)) (row i64) (b i64) (i i64) (n i64) (k i64) (hp !f64-vec)
+                           (vs-rev (list f64)) (is-rev (list i64))) -> (pair (list f64) (list i64))
+    (cond
+      ((fx>= row b) (cons (reverse vs-rev) (reverse is-rev)))
+      ((fx>= i n)
+       (let* (((hp1 !f64-vec) (topk-extract-sorted hp k))
+              (col (topk-emit-heap hp1 0 k vs-rev is-rev)))
+         (topk-eval-list-go xs (fx+ row 1) b 0 n k hp1 (car col) (cdr col))))
+      ((fx< i k)
+       (let* ((i2 (fxshl i 1))
+              ((hp1 !f64-vec) (f64-vec-set (f64-vec-set hp i2 (car xs)) (fx+ i2 1) (f64 i)))
+              ((hp2 !f64-vec) (if (fx= (fx+ i 1) k) (topk-heapify hp1 (fx- (fxshr k 1) 1) k) hp1)))
+         (topk-eval-list-go (cdr xs) row b (fx+ i 1) n k hp2 vs-rev is-rev)))
+      (t
+       (let ((v (car xs))
+             (r0 (f64-vec-ref hp 0)))
+         (if (and (f64= r0 r0) (or (not (f64= v v)) (f64> v r0)))
+           (topk-eval-list-go (cdr xs) row b (fx+ i 1) n k (topk-sift-down hp 0 k v (f64 i)) vs-rev is-rev)
+           (topk-eval-list-go (cdr xs) row b (fx+ i 1) n k hp vs-rev is-rev))))))
+
+  ;; Pure eager evaluator for Top-K matching TOPK_F32 ordering, tie-breaking, and NaN precedence in O(n log k).
   ;; Values round-trip through f64 lists, so raw f32 NaN sign/payload bits are not preserved bit-for-bit.
   (def topk-eval-pure ((scores ten/Tensor) (k i64)) -> (pair ten/Tensor ten/Tensor)
     (let* ((ev (ten/ml-eval-pure scores))
@@ -688,10 +756,22 @@
                 (out-sh (replace-last-dim sh k)))
            (if (or (fx< k 0) (fx> k n) (fx> n 2147483647))
              (error "topk-eval-pure: requires 0 <= k <= last_dim < 2^31")
-             (let* ((b (if (fx= n 0) 0 (fx/ (ten/tensor-numel ev) n)))
-                    (raw (ten/tensor-to-list ev))
-                    (res (topk-eval-rows raw b n k '() '())))
-               (cons (ten/tensor-from-f32-list out-sh (car res))
-                     (ten/tensor-from-i64-list out-sh (cdr res))))))))))
+             (let ((b (if (fx= n 0) 0 (fx/ (ten/tensor-numel ev) n))))
+               (if (or (fx= k 0) (fx= b 0))
+                 (cons (ten/tensor-from-f32-list out-sh '())
+                       (ten/tensor-from-i64-list out-sh '()))
+                 (let* ((st (ten/tensor-storage ev))
+                        (pv (if (and (ten/tensor-is-pure-p ev)
+                                     (ten/tensor-contiguous-p ev)
+                                     (fx= (ten/tensor-offset ev) 0)
+                                     (pairp st) (eq (car st) 'pure-buf))
+                              (car (cdr st))
+                              nil))
+                        ((hp !f64-vec) (f64-vec-make (fxshl k 1) 0.0))
+                        (res (if (and (not (null pv)) (fx= (pvec-len pv) (ten/tensor-numel ev)))
+                               (topk-eval-pvec-rows pv 0 b n k hp '() '())
+                               (topk-eval-list-go (ten/tensor-to-list ev) 0 b 0 n k hp '() '()))))
+                   (cons (ten/tensor-from-f32-list out-sh (car res))
+                         (ten/tensor-from-i64-list out-sh (cdr res))))))))))))
 
   )

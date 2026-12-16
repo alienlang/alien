@@ -145,88 +145,98 @@
            (apply-blend-loop models weights bias out0 0 n nm))))))
 
   ;; ---------------------------------------------------------------------------
-  ;; Dense Gaussian elimination with partial pivoting for small (K+1)x(K+1) systems
+  ;; Dense Gaussian elimination with partial pivoting for (K+1)x(K+1) systems
+  ;; Packed flat !f64-vec layout: A in [0..dim*dim), b in [dim*dim..dim*dim+dim),
+  ;; ok flag (1.0/0.0) in slot dim*dim+dim (zero COW copies, O(D^3)).
   ;; ---------------------------------------------------------------------------
 
-  (def- find-pivot ((a f64-vec) (dim i64) (col i64) (r i64)
+  ;; Finds the row in [r, dim) with maximum |A[row, col]| for partial pivoting.
+  (def- find-pivot ((ab &f64-vec) (dim i64) (col i64) (r i64)
                     (best-r i64) (best-v f64)) -> (pair i64 f64)
     (if (fx>= r dim)
       (cons best-r best-v)
-      (let ((v (num/f64-abs (f64-vec-ref a (fx+ (fx* r dim) col)))))
+      (let ((v (num/f64-abs (f64-vec-ref ab (fx+ (fx* r dim) col)))))
         (if (f64> v best-v)
-          (find-pivot a dim col (fx+ r 1) r v)
-          (find-pivot a dim col (fx+ r 1) best-r best-v)))))
+          (find-pivot ab dim col (fx+ r 1) r v)
+          (find-pivot ab dim col (fx+ r 1) best-r best-v)))))
 
-  (def- swap-row-loop ((a f64-vec) (dim i64) (r1 i64) (r2 i64) (c i64)) -> f64-vec
+  ;; Swaps entries [c, dim) of rows r1 and r2 of A in place inside ab.
+  (def- swap-row-loop ((ab !f64-vec) (dim i64) (r1 i64) (r2 i64) (c i64)) -> !f64-vec
     (if (fx>= c dim)
-      a
+      ab
       (let* ((i1 (fx+ (fx* r1 dim) c))
              (i2 (fx+ (fx* r2 dim) c))
-             (t1 (f64-vec-ref a i1))
-             (t2 (f64-vec-ref a i2))
-             (a1 (f64-vec-set a i1 t2)))
-        (swap-row-loop (f64-vec-set a1 i2 t1) dim r1 r2 (fx+ c 1)))))
+             (t1 (f64-vec-ref ab i1))
+             (t2 (f64-vec-ref ab i2))
+             ((ab1 !f64-vec) (f64-vec-set ab i1 t2)))
+        (swap-row-loop (f64-vec-set ab1 i2 t1) dim r1 r2 (fx+ c 1)))))
 
-  (def- elim-col-inner ((a f64-vec) (dim i64) (piv i64) (r i64) (fac f64) (c i64)) -> f64-vec
+  ;; Subtracts fac * A[piv, c..dim-1] from A[r, c..dim-1] in place inside ab.
+  (def- elim-col-inner ((ab !f64-vec) (dim i64) (piv i64) (r i64) (fac f64) (c i64)) -> !f64-vec
     (if (fx>= c dim)
-      a
+      ab
       (let* ((ir (fx+ (fx* r dim) c))
              (ip (fx+ (fx* piv dim) c))
-             (nv (f64- (f64-vec-ref a ir) (f64* fac (f64-vec-ref a ip)))))
-        (elim-col-inner (f64-vec-set a ir nv) dim piv r fac (fx+ c 1)))))
+             (nv (f64- (f64-vec-ref ab ir) (f64* fac (f64-vec-ref ab ip)))))
+        (elim-col-inner (f64-vec-set ab ir nv) dim piv r fac (fx+ c 1)))))
 
-  (def- elim-rows ((a f64-vec) (b f64-vec) (dim i64) (piv i64) (r i64)) -> vec
+  ;; Eliminates column piv across rows [r, dim) of both A and b in place inside ab.
+  (def- elim-rows ((ab !f64-vec) (dim i64) (b-off i64) (piv i64) (r i64)) -> !f64-vec
     (if (fx>= r dim)
-      (vec a b)
-      (let* ((pv (f64-vec-ref a (fx+ (fx* piv dim) piv)))
-             (rv (f64-vec-ref a (fx+ (fx* r dim) piv)))
+      ab
+      (let* ((pv (f64-vec-ref ab (fx+ (fx* piv dim) piv)))
+             (rv (f64-vec-ref ab (fx+ (fx* r dim) piv)))
              (fac (f64/ rv pv))
-             (a2 (elim-col-inner a dim piv r fac piv))
-             (b2 (f64-vec-set b r (f64- (f64-vec-ref b r) (f64* fac (f64-vec-ref b piv))))))
-        (elim-rows a2 b2 dim piv (fx+ r 1)))))
+             ((ab1 !f64-vec) (elim-col-inner ab dim piv r fac piv))
+             (br (f64- (f64-vec-ref ab1 (fx+ b-off r)) (f64* fac (f64-vec-ref ab1 (fx+ b-off piv))))))
+        (elim-rows (f64-vec-set ab1 (fx+ b-off r) br) dim b-off piv (fx+ r 1)))))
 
-  (def- gauss-forward ((a f64-vec) (b f64-vec) (dim i64) (col i64)) -> vec
+  ;; Performs in-place Gaussian forward elimination with partial pivoting, writing ok flag (1.0/0.0) at b-off+dim.
+  (def- gauss-forward ((ab !f64-vec) (dim i64) (b-off i64) (col i64)) -> !f64-vec
     (if (fx>= col dim)
-      (vec 1 a b)
-      (let* ((pv (find-pivot a dim col col col -1.0))
+      (f64-vec-set ab (fx+ b-off dim) 1.0)
+      (let* ((pv (find-pivot ab dim col col col -1.0))
              (pr (car pv))
              (pmag (cdr pv)))
         (if (num/f64-le pmag 1e-15)
-          (vec 0 a b)
-          (let* ((a1 (if (fx= pr col) a (swap-row-loop a dim col pr col)))
-                 (b1 (if (fx= pr col)
-                       b
-                       (let* ((v1 (f64-vec-ref b col))
-                              (v2 (f64-vec-ref b pr))
-                              (bt (f64-vec-set b col v2)))
-                         (f64-vec-set bt pr v1))))
-                 (st (elim-rows a1 b1 dim col (fx+ col 1))))
-            (gauss-forward (at st 0) (at st 1) dim (fx+ col 1)))))))
+          (f64-vec-set ab (fx+ b-off dim) 0.0)
+          (let* (((ab1 !f64-vec) (if (fx= pr col) ab (swap-row-loop ab dim col pr col)))
+                 ((ab2 !f64-vec) (if (fx= pr col)
+                                   ab1
+                                   (let* ((i1 (fx+ b-off col))
+                                          (i2 (fx+ b-off pr))
+                                          (v1 (f64-vec-ref ab1 i1))
+                                          (v2 (f64-vec-ref ab1 i2))
+                                          ((abt !f64-vec) (f64-vec-set ab1 i1 v2)))
+                                     (f64-vec-set abt i2 v1))))
+                 ((ab3 !f64-vec) (elim-rows ab2 dim b-off col (fx+ col 1))))
+            (gauss-forward ab3 dim b-off (fx+ col 1)))))))
 
-  (def- backsub-dot ((a f64-vec) (x f64-vec) (dim i64) (r i64) (c i64) (acc f64)) -> f64
+  ;; Computes upper-triangular dot product sum_{c=r+1..dim-1} A[r, c] * x[c].
+  (def- backsub-dot ((ab f64-vec) (x &f64-vec) (dim i64) (r i64) (c i64) (acc f64)) -> f64
     (if (fx>= c dim)
       acc
-      (backsub-dot a x dim r (fx+ c 1)
-        (f64+ acc (f64* (f64-vec-ref a (fx+ (fx* r dim) c)) (f64-vec-ref x c))))))
+      (backsub-dot ab x dim r (fx+ c 1)
+        (f64+ acc (f64* (f64-vec-ref ab (fx+ (fx* r dim) c)) (f64-vec-ref x c))))))
 
-  (def- backsub-loop ((a f64-vec) (b f64-vec) (x f64-vec) (dim i64) (r i64)) -> f64-vec
+  ;; Performs in-place back-substitution on upper-triangular [A | b] stored in ab.
+  (def- backsub-loop ((ab f64-vec) (b-off i64) (x !f64-vec) (dim i64) (r i64)) -> f64-vec
     (if (fx< r 0)
       x
-      (let* ((s (backsub-dot a x dim r (fx+ r 1) 0.0))
-             (diag (f64-vec-ref a (fx+ (fx* r dim) r)))
-             (xr (f64/ (f64- (f64-vec-ref b r) s) diag)))
-        (backsub-loop a b (f64-vec-set x r xr) dim (fx- r 1)))))
+      (let* ((s (backsub-dot ab x dim r (fx+ r 1) 0.0))
+             (diag (f64-vec-ref ab (fx+ (fx* r dim) r)))
+             (xr (f64/ (f64- (f64-vec-ref ab (fx+ b-off r)) s) diag)))
+        (backsub-loop ab b-off (f64-vec-set x r xr) dim (fx- r 1)))))
 
-  ;; Solves dim x dim linear system A x = rhs. Returns (pair ok-i64 x-f64-vec).
-  (def- solve-linear ((a f64-vec) (rhs f64-vec) (dim i64)) -> (pair i64 f64-vec)
-    (let* ((fwd (gauss-forward a rhs dim 0))
-           (ok (at fwd 0))
-           (a2 (at fwd 1))
-           (b2 (at fwd 2))
-           (x0 (f64-vec-make dim 0.0)))
-      (if (fx= ok 0)
+  ;; Solves dim x dim linear system packed in ab ([A | rhs | ok]). Returns (pair ok-i64 x-f64-vec).
+  (def- solve-linear ((ab !f64-vec) (dim i64)) -> (pair i64 f64-vec)
+    (let* ((b-off (fx* dim dim))
+           (ab2 (gauss-forward ab dim b-off 0))
+           (ok (f64-vec-ref ab2 (fx+ b-off dim)))
+           ((x0 !f64-vec) (f64-vec-make dim 0.0)))
+      (if (f64= ok 0.0)
         (cons 0 x0)
-        (cons 1 (backsub-loop a2 b2 x0 dim (fx- dim 1))))))
+        (cons 1 (backsub-loop ab2 b-off x0 dim (fx- dim 1))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Convex non-negative logit blending via active-set projected damped Newton
@@ -261,37 +271,42 @@
       1.0
       (clamp-logit-local (f64-vec-ref (at models j) row))))
 
-  (def- accum-grad-row ((models vec) (row i64) (g !f64-vec) (nm i64) (dim i64)
+  ;; Accumulates weighted residual gradient for row into gh[g-off..g-off+dim) in place.
+  (def- accum-grad-row ((models vec) (row i64) (gh !f64-vec) (g-off i64) (nm i64) (dim i64)
                         (wr f64) (j i64)) -> !f64-vec
     (if (fx>= j dim)
-      g
-      (let ((zj (row-z-at models row j nm)))
+      gh
+      (let* ((zj (row-z-at models row j nm))
+             (idx (fx+ g-off j)))
         (accum-grad-row models row
-          (f64-vec-set g j (f64+ (f64-vec-ref g j) (f64* wr zj)))
-          nm dim wr (fx+ j 1)))))
+          (f64-vec-set gh idx (f64+ (f64-vec-ref gh idx) (f64* wr zj)))
+          g-off nm dim wr (fx+ j 1)))))
 
-  (def- accum-hess-inner ((models vec) (row i64) (h !f64-vec) (nm i64) (dim i64)
+  ;; Accumulates upper-triangle Hessian entries for row j, columns k..dim-1 in place.
+  (def- accum-hess-inner ((models vec) (row i64) (gh !f64-vec) (nm i64) (dim i64)
                           (j i64) (k i64) (dzj f64)) -> !f64-vec
     (if (fx>= k dim)
-      h
+      gh
       (let* ((idx (fx+ (fx* j dim) k))
              (zk (row-z-at models row k nm))
-             (nv (f64+ (f64-vec-ref h idx) (f64* dzj zk))))
-        (accum-hess-inner models row (f64-vec-set h idx nv) nm dim j (fx+ k 1) dzj))))
+             (nv (f64+ (f64-vec-ref gh idx) (f64* dzj zk))))
+        (accum-hess-inner models row (f64-vec-set gh idx nv) nm dim j (fx+ k 1) dzj))))
 
-  (def- accum-hess-row ((models vec) (row i64) (h !f64-vec) (nm i64) (dim i64)
+  ;; Accumulates upper-triangle Hessian outer product for row across j..dim-1 in place.
+  (def- accum-hess-row ((models vec) (row i64) (gh !f64-vec) (nm i64) (dim i64)
                         (wd f64) (j i64)) -> !f64-vec
     (if (fx>= j dim)
-      h
+      gh
       (let* ((zj (row-z-at models row j nm))
-             ((h2 !f64-vec) (accum-hess-inner models row h nm dim j j (f64* wd zj))))
-        (accum-hess-row models row h2 nm dim wd (fx+ j 1)))))
+             ((gh2 !f64-vec) (accum-hess-inner models row gh nm dim j j (f64* wd zj))))
+        (accum-hess-row models row gh2 nm dim wd (fx+ j 1)))))
 
+  ;; Accumulates loss, gradient, and upper-triangle Hessian into packed !f64-vec gh ([H | g | loss]).
   (def- blend-gh-rows ((models vec) (labels f64-vec) (weights f64-vec) (p f64-vec)
-                       (g !f64-vec) (h !f64-vec)
-                       (nm i64) (dim i64) (i i64) (n i64) (inv-w f64) (loss f64)) -> vec
+                       (gh !f64-vec) (g-off i64)
+                       (nm i64) (dim i64) (i i64) (n i64) (inv-w f64) (loss f64)) -> !f64-vec
     (if (fx>= i n)
-      (vec loss g h)
+      (f64-vec-set gh (fx+ g-off dim) loss)
       (let* ((w (f64-vec-ref weights i))
              (y (f64-vec-ref labels i))
              (u (ev/clamp-logit (f64+ (blend-row-sum models p i 0 nm 0.0) (f64-vec-ref p nm))))
@@ -299,94 +314,97 @@
              (wn (f64* w inv-w))
              (wr (f64* wn (f64- prob y)))
              (wd (f64* wn (f64* prob (f64- 1.0 prob))))
-             ((g2 !f64-vec) (accum-grad-row models i g nm dim wr 0))
-             ((h2 !f64-vec) (accum-hess-row models i h nm dim wd 0)))
-        (blend-gh-rows models labels weights p g2 h2 nm dim (fx+ i 1) n inv-w
+             ((gh1 !f64-vec) (accum-grad-row models i gh g-off nm dim wr 0))
+             ((gh2 !f64-vec) (accum-hess-row models i gh1 nm dim wd 0)))
+        (blend-gh-rows models labels weights p gh2 g-off nm dim (fx+ i 1) n inv-w
           (f64+ loss (f64* wn (ev/bce-logit-term u y)))))))
 
-  (def- reg-grad ((g f64-vec) (p f64-vec) (nm i64) (l2 f64) (j i64)) -> f64-vec
+  ;; Adds L2 shrinkage gradient toward 1/nm into gh[g-off..g-off+nm) in place.
+  (def- reg-grad ((gh !f64-vec) (g-off i64) (p f64-vec) (nm i64) (l2 f64) (j i64)) -> !f64-vec
     (if (fx>= j nm)
-      g
+      gh
       (let* ((inv-k (f64/ 1.0 (f64 nm)))
-             (nv (f64+ (f64-vec-ref g j) (f64* l2 (f64- (f64-vec-ref p j) inv-k)))))
-        (reg-grad (f64-vec-set g j nv) p nm l2 (fx+ j 1)))))
+             (idx (fx+ g-off j))
+             (nv (f64+ (f64-vec-ref gh idx) (f64* l2 (f64- (f64-vec-ref p j) inv-k)))))
+        (reg-grad (f64-vec-set gh idx nv) g-off p nm l2 (fx+ j 1)))))
 
-  (def- sym-reg-hess ((h f64-vec) (nm i64) (dim i64) (l2 f64) (j i64) (k i64)) -> f64-vec
+  ;; Symmetrizes lower triangle and adds diagonal regularization to H in gh[0..dim*dim) in place.
+  (def- sym-reg-hess ((gh !f64-vec) (nm i64) (dim i64) (l2 f64) (j i64) (k i64)) -> !f64-vec
     (cond
-      ((fx>= j dim) h)
-      ((fx>= k dim) (sym-reg-hess h nm dim l2 (fx+ j 1) 0))
+      ((fx>= j dim) gh)
+      ((fx>= k dim) (sym-reg-hess gh nm dim l2 (fx+ j 1) 0))
       ((fx= j k)
        (let* ((reg-d (if (fx< j nm) (f64+ l2 1e-8) 1e-8))
               (idx (fx+ (fx* j dim) j)))
-         (sym-reg-hess (f64-vec-set h idx (f64+ (f64-vec-ref h idx) reg-d)) nm dim l2 j (fx+ k 1))))
+         (sym-reg-hess (f64-vec-set gh idx (f64+ (f64-vec-ref gh idx) reg-d)) nm dim l2 j (fx+ k 1))))
       ((fx> j k)
        (let* ((ij (fx+ (fx* j dim) k))
               (ji (fx+ (fx* k dim) j)))
-         (sym-reg-hess (f64-vec-set h ij (f64-vec-ref h ji)) nm dim l2 j (fx+ k 1))))
-      (t (sym-reg-hess h nm dim l2 j (fx+ k 1)))))
+         (sym-reg-hess (f64-vec-set gh ij (f64-vec-ref gh ji)) nm dim l2 j (fx+ k 1))))
+      (t (sym-reg-hess gh nm dim l2 j (fx+ k 1)))))
 
-  (def- collect-free-vars ((p f64-vec) (g f64-vec) (nm i64) (dim i64)
+  ;; Collects non-binding variable indices and max projected gradient magnitude from gh[g-off..).
+  (def- collect-free-vars ((p f64-vec) (gh f64-vec) (g-off i64) (nm i64) (dim i64)
                            (free !i64-vec) (j i64) (cnt i64) (max-pg f64)) -> vec
     (if (fx>= j dim)
       (vec free cnt max-pg)
       (let* ((pj (f64-vec-ref p j))
-             (gj (f64-vec-ref g j))
+             (gj (f64-vec-ref gh (fx+ g-off j)))
              (lo (if (fx< j nm) 0.0 -20.0))
              (at-lo (and (num/f64-le pj (f64+ lo 1e-12)) (f64> gj 0.0)))
              (at-hi (and (num/f64-ge pj 19.999999999999) (f64< gj 0.0)))
              (binding (or at-lo at-hi)))
         (if binding
-          (collect-free-vars p g nm dim free (fx+ j 1) cnt max-pg)
+          (collect-free-vars p gh g-off nm dim free (fx+ j 1) cnt max-pg)
           (let ((ag (num/f64-abs gj)))
-            (collect-free-vars p g nm dim (i64-vec-set free cnt j) (fx+ j 1) (fx+ cnt 1)
+            (collect-free-vars p gh g-off nm dim (i64-vec-set free cnt j) (fx+ j 1) (fx+ cnt 1)
               (if (or (not (num/f64-finite-p ag)) (f64> ag max-pg)) ag max-pg)))))))
 
-  (def- build-subsys-row ((h f64-vec) (free i64-vec) (dim i64) (m i64)
-                          (a !f64-vec) (r i64) (c i64)) -> !f64-vec
+  ;; Copies one row of the reduced free-variable Hessian into packed ab[0..m*m).
+  (def- build-subsys-row ((gh f64-vec) (free i64-vec) (dim i64) (m i64)
+                          (ab !f64-vec) (r i64) (c i64)) -> !f64-vec
     (if (fx>= c m)
-      a
+      ab
       (let ((fr (i64-vec-ref free r))
             (fc (i64-vec-ref free c)))
-        (build-subsys-row h free dim m
-          (f64-vec-set a (fx+ (fx* r m) c) (f64-vec-ref h (fx+ (fx* fr dim) fc)))
+        (build-subsys-row gh free dim m
+          (f64-vec-set ab (fx+ (fx* r m) c) (f64-vec-ref gh (fx+ (fx* fr dim) fc)))
           r (fx+ c 1)))))
 
-  (def- build-subsys-a ((h f64-vec) (free i64-vec) (dim i64) (m i64)
-                        (a !f64-vec) (r i64)) -> f64-vec
+  ;; Builds packed reduced system [A | rhs | 0] into ab for free variables 0..m-1 in place.
+  (def- build-subsys-ab ((gh f64-vec) (g-off i64) (free i64-vec) (dim i64) (m i64)
+                         (b-off i64) (ab !f64-vec) (r i64)) -> !f64-vec
     (if (fx>= r m)
-      a
-      (let (((a2 !f64-vec) (build-subsys-row h free dim m a r 0)))
-        (build-subsys-a h free dim m a2 (fx+ r 1)))))
+      ab
+      (let* ((fr (i64-vec-ref free r))
+             ((ab1 !f64-vec) (build-subsys-row gh free dim m ab r 0))
+             ((ab2 !f64-vec) (f64-vec-set ab1 (fx+ b-off r) (f64* -1.0 (f64-vec-ref gh (fx+ g-off fr))))))
+        (build-subsys-ab gh g-off free dim m b-off ab2 (fx+ r 1)))))
 
-  (def- build-subsys-rhs ((g f64-vec) (free i64-vec) (m i64)
-                          (rhs !f64-vec) (r i64)) -> f64-vec
-    (if (fx>= r m)
-      rhs
-      (let ((fr (i64-vec-ref free r)))
-        (build-subsys-rhs g free m
-          (f64-vec-set rhs r (f64* -1.0 (f64-vec-ref g fr)))
-          (fx+ r 1)))))
-
+  ;; Scatters reduced free-variable Newton step into full dim-length direction vector.
   (def- scatter-dir ((free i64-vec) (df f64-vec) (d !f64-vec) (r i64) (m i64)) -> f64-vec
     (if (fx>= r m)
       d
       (scatter-dir free df (f64-vec-set d (i64-vec-ref free r) (f64-vec-ref df r)) (fx+ r 1) m)))
 
-  (def- fallback-diag-dir ((free i64-vec) (g f64-vec) (h f64-vec) (dim i64)
+  ;; Computes diagonal-preconditioned negative gradient fallback direction from packed gh.
+  (def- fallback-diag-dir ((free i64-vec) (gh f64-vec) (g-off i64) (dim i64)
                            (d !f64-vec) (r i64) (m i64)) -> f64-vec
     (if (fx>= r m)
       d
       (let* ((fr (i64-vec-ref free r))
-             (diag (f64-vec-ref h (fx+ (fx* fr dim) fr)))
+             (diag (f64-vec-ref gh (fx+ (fx* fr dim) fr)))
              (den (if (f64> diag 1e-6) diag 1e-6)))
-        (fallback-diag-dir free g h dim
-          (f64-vec-set d fr (f64/ (f64* -1.0 (f64-vec-ref g fr)) den))
+        (fallback-diag-dir free gh g-off dim
+          (f64-vec-set d fr (f64/ (f64* -1.0 (f64-vec-ref gh (fx+ g-off fr))) den))
           (fx+ r 1) m))))
 
-  (def- dot-f64 ((a f64-vec) (b f64-vec) (i i64) (n i64) (acc f64)) -> f64
+  ;; Computes dot product of slice a[a-off..a-off+n) with b[0..n).
+  (def- dot-f64-off ((a f64-vec) (a-off i64) (b f64-vec) (i i64) (n i64) (acc f64)) -> f64
     (if (fx>= i n)
       acc
-      (dot-f64 a b (fx+ i 1) n (f64+ acc (f64* (f64-vec-ref a i) (f64-vec-ref b i))))))
+      (dot-f64-off a a-off b (fx+ i 1) n
+        (f64+ acc (f64* (f64-vec-ref a (fx+ a-off i)) (f64-vec-ref b i))))))
 
   (def- step-project ((p f64-vec) (d f64-vec) (step f64) (nm i64) (dim i64)
                       (out !f64-vec) (j i64)) -> f64-vec
@@ -417,36 +435,36 @@
           (blend-linesearch models labels weights p d nm dim n wsum l2
             base-f (f64* step 0.5) (fx- tries 1))))))
 
+  ;; Runs active-set damped Newton iterations for fit-nonneg-logit-blend with zero COW copies.
   (def- blend-newton-loop ((models vec) (labels f64-vec) (weights f64-vec)
                            (p f64-vec) (nm i64) (dim i64) (n i64)
                            (wsum f64) (l2 f64) (it i64) (max-it i64)) -> (pair f64-vec i64)
     (if (fx>= it max-it)
       (cons p it)
-      (let* (((g0 !f64-vec) (f64-vec-make dim 0.0))
-             ((h0 !f64-vec) (f64-vec-make (fx* dim dim) 0.0))
-             (gh1 (blend-gh-rows models labels weights p g0 h0 nm dim 0 n (f64/ 1.0 wsum) 0.0))
-             (base-f (f64+ (at gh1 0) (blend-reg-penalty p nm l2 0 0.0)))
-             (g (reg-grad (at gh1 1) p nm l2 0))
-             (h (sym-reg-hess (at gh1 2) nm dim l2 0 0))
+      (let* ((g-off (fx* dim dim))
+             ((gh0 !f64-vec) (f64-vec-make (fx+ (fx+ g-off dim) 1) 0.0))
+             ((gh1 !f64-vec) (blend-gh-rows models labels weights p gh0 g-off nm dim 0 n (f64/ 1.0 wsum) 0.0))
+             ((gh2 !f64-vec) (reg-grad gh1 g-off p nm l2 0))
+             (gh (sym-reg-hess gh2 nm dim l2 0 0))
+             (base-f (f64+ (f64-vec-ref gh (fx+ g-off dim)) (blend-reg-penalty p nm l2 0 0.0)))
              ((fr0 !i64-vec) (i64-vec-make dim 0))
-             (fv (collect-free-vars p g nm dim fr0 0 0 0.0))
+             (fv (collect-free-vars p gh g-off nm dim fr0 0 0 0.0))
              (free (at fv 0))
              (m (at fv 1))
              (max-pg (at fv 2)))
         (if (or (fx<= m 0) (f64< max-pg 1e-9))
           (cons p it)
-          (let* (((a0 !f64-vec) (f64-vec-make (fx* m m) 0.0))
-                 ((r0 !f64-vec) (f64-vec-make m 0.0))
-                 (sub-a (build-subsys-a h free dim m a0 0))
-                 (sub-r (build-subsys-rhs g free m r0 0))
-                 (sol (solve-linear sub-a sub-r m))
+          (let* ((b-off (fx* m m))
+                 ((ab0 !f64-vec) (f64-vec-make (fx+ (fx+ b-off m) 1) 0.0))
+                 ((ab1 !f64-vec) (build-subsys-ab gh g-off free dim m b-off ab0 0))
+                 (sol (solve-linear ab1 m))
                  ((d0 !f64-vec) (f64-vec-make dim 0.0))
                  (d1 (if (fx= (car sol) 1)
                        (scatter-dir free (cdr sol) d0 0 m)
-                       (fallback-diag-dir free g h dim d0 0 m)))
-                 (dd (dot-f64 g d1 0 dim 0.0))
+                       (fallback-diag-dir free gh g-off dim d0 0 m)))
+                 (dd (dot-f64-off gh g-off d1 0 dim 0.0))
                  ((d0b !f64-vec) (f64-vec-make dim 0.0))
-                 (d (if (f64< dd 0.0) d1 (fallback-diag-dir free g h dim d0b 0 m)))
+                 (d (if (f64< dd 0.0) d1 (fallback-diag-dir free gh g-off dim d0b 0 m)))
                  (p2 (blend-linesearch models labels weights p d nm dim n wsum l2 base-f 1.0 20))
                  (step-chg (max-abs-diff p p2 0 dim 0.0)))
             (if (f64< step-chg 1e-11)
@@ -976,8 +994,9 @@
        (gather-i64-not-fold src folds f (i64-vec-set dst j (i64-vec-ref src i))
          (fx+ i 1) n (fx+ j 1)))))
 
+  ;; Gathers training model vectors for all rows not in held-out fold f into unique !vec out.
   (def- gather-models-not-fold ((models vec) (folds i64-vec) (f i64) (ntr i64)
-                                (k i64) (nm i64) (out vec)) -> vec
+                                (k i64) (nm i64) (out !vec)) -> vec
     (if (fx>= k nm)
       out
       (let* (((buf !f64-vec) (f64-vec-make ntr 0.0))
@@ -1165,7 +1184,7 @@
         (clamp-models-loop models (vec-set dst k cm) (fx+ k 1) nm n))))
 
   ;; Unnormalized greedy candidate BCE loss matching origin/main arithmetic when sum(w) <= 1e300.
-  (def- greedy-cand-loss ((cur-sum f64-vec) (cand f64-vec) (labels f64-vec)
+  (def- greedy-cand-loss ((cur-sum &f64-vec) (cand f64-vec) (labels f64-vec)
                           (weights f64-vec) (inv-s f64) (i i64) (n i64) (acc f64)) -> f64
     (if (fx>= i n)
       acc
@@ -1176,7 +1195,7 @@
           (f64+ acc (f64* w (ev/bce-logit-term u y)))))))
 
   ;; Overflow-safe per-row normalized greedy candidate BCE loss used when sum(w) > 1e300.
-  (def- greedy-cand-loss-n ((cur-sum f64-vec) (cand f64-vec) (labels f64-vec)
+  (def- greedy-cand-loss-n ((cur-sum &f64-vec) (cand f64-vec) (labels f64-vec)
                             (weights f64-vec) (inv-w f64) (inv-s f64) (i i64) (n i64) (acc f64)) -> f64
     (if (fx>= i n)
       acc
@@ -1186,7 +1205,8 @@
         (greedy-cand-loss-n cur-sum cand labels weights inv-w inv-s (fx+ i 1) n
           (f64+ acc (f64* wn (ev/bce-logit-term u y)))))))
 
-  (def- greedy-pick-best ((models vec) (cur-sum f64-vec) (labels f64-vec) (weights f64-vec)
+  ;; Selects the model index minimizing greedy ensemble BCE loss for the current step.
+  (def- greedy-pick-best ((models vec) (cur-sum &f64-vec) (labels f64-vec) (weights f64-vec)
                           (inv-w f64) (inv-s f64) (k i64) (nm i64) (n i64)
                           (best-k i64) (best-loss f64)) -> i64
     (if (fx>= k nm)
@@ -1198,21 +1218,22 @@
           (greedy-pick-best models cur-sum labels weights inv-w inv-s (fx+ k 1) nm n k l)
           (greedy-pick-best models cur-sum labels weights inv-w inv-s (fx+ k 1) nm n best-k best-loss)))))
 
-  (def- add-f64-into ((a f64-vec) (b f64-vec) (out !f64-vec) (i i64) (n i64)) -> f64-vec
+  ;; Adds b[i..n) into unique accumulator out[i..n) in place.
+  (def- add-f64-inplace ((out !f64-vec) (b f64-vec) (i i64) (n i64)) -> !f64-vec
     (if (fx>= i n)
       out
-      (add-f64-into a b (f64-vec-set out i (f64+ (f64-vec-ref a i) (f64-vec-ref b i)))
-        (fx+ i 1) n)))
+      (add-f64-inplace (f64-vec-set out i (f64+ (f64-vec-ref out i) (f64-vec-ref b i)))
+        b (fx+ i 1) n)))
 
+  ;; Runs forward greedy ensemble selection steps updating cur-sum and counts in place.
   (def- greedy-step-loop ((models vec) (labels f64-vec) (weights f64-vec) (inv-w f64)
-                          (cur-sum f64-vec) (counts !f64-vec) (step i64)
+                          (cur-sum !f64-vec) (counts !f64-vec) (step i64)
                           (max-steps i64) (nm i64) (n i64)) -> f64-vec
     (if (fx> step max-steps)
       counts
       (let* ((inv-s (f64/ 1.0 (f64 step)))
              (bk (greedy-pick-best models cur-sum labels weights inv-w inv-s 0 nm n -1 0.0))
-             ((nb !f64-vec) (f64-vec-make n 0.0))
-             (cs2 (add-f64-into cur-sum (at models bk) nb 0 n))
+             ((cs2 !f64-vec) (add-f64-inplace cur-sum (at models bk) 0 n))
              ((ct2 !f64-vec) (f64-vec-set counts bk (f64+ (f64-vec-ref counts bk) 1.0))))
         (greedy-step-loop models labels weights inv-w cs2 ct2 (fx+ step 1) max-steps nm n))))
 
@@ -1244,7 +1265,7 @@
                (steps (if (fx< n-steps 1) 40 n-steps))
                ((w0 !f64-vec) (f64-vec-make nm (f64/ 1.0 (f64 nm))))
                (pre-ne (ev/weighted-ne-from-logits (apply-logit-blend models w0 0.0) labels weights))
-               (cs0 (f64-vec-make n 0.0))
+               ((cs0 !f64-vec) (f64-vec-make n 0.0))
                ((cnt0 !f64-vec) (f64-vec-make nm 0.0))
                (counts (greedy-step-loop g-models labels weights inv-w cs0 cnt0 1 steps nm n))
                ((wn0 !f64-vec) (f64-vec-make nm 0.0))

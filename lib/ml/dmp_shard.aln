@@ -670,9 +670,9 @@
                             (sort-shards-canon (cdr halves))
                             '()))))
 
-  ;; Scans ranks 0..w-1 to choose the best feasible rank for shard s (lowest rank breaks ties).
+  ;; Scans ranks 0..w-1 to choose the best feasible rank for shard s (lowest rank breaks ties), borrowing rh and rc.
   (def- pick-best-rank-loop ((s EmbShard) (r i64) (w i64) (bud i64) (tot-h i64) (tot-c f64)
-                             (hw f64) (cw f64) (rh i64-vec) (rc f64-vec) (used (map i64 bool))
+                             (hw f64) (cw f64) (rh &i64-vec) (rc &f64-vec) (used (map i64 bool))
                              (best-r i64) (best-fresh bool) (best-cost f64)) -> i64
     (if (fx>= r w)
       best-r
@@ -699,9 +699,9 @@
               (pick-best-rank-loop s (fx+ r 1) w bud tot-h tot-c hw cw rh rc used
                                    best-r best-fresh best-cost)))))))
 
-  ;; Greedily assigns sorted candidate shards across W ranks, returning (ok . state) or (err . msg).
+  ;; Greedily assigns sorted candidate shards across W ranks updating rh, rc, rn, rd in place (zero COW).
   (def- assign-shards-loop ((xs (list EmbShard)) (w i64) (bud i64) (orig-tot-h i64)
-                            (tot-h i64) (tot-c f64) (hw f64) (cw f64) (rh i64-vec) (rc f64-vec)
+                            (tot-h i64) (tot-c f64) (hw f64) (cw f64) (rh !i64-vec) (rc !f64-vec)
                             (rn !i64-vec) (rd !i64-vec) (used (map i64 bool))
                             (placed (list EmbShard))) -> (pair sym any)
     (if (null xs)
@@ -726,27 +726,125 @@
                  (old-c (f64-vec-ref rc r))
                  (old-n (i64-vec-ref rn r))
                  (old-d (i64-vec-ref rd r))
-                 (rh1 (i64-vec-set rh r (fx+ old-h (embshard-hbm-bytes s))))
-                 (rc1 (f64-vec-set rc r (f64+ old-c (embshard-compute-cost s))))
+                 ((rh1 !i64-vec) (i64-vec-set rh r (fx+ old-h (embshard-hbm-bytes s))))
+                 ((rc1 !f64-vec) (f64-vec-set rc r (f64+ old-c (embshard-compute-cost s))))
                  ((rn1 !i64-vec) (i64-vec-set rn r (fx+ old-n 1)))
                  ((rd1 !i64-vec) (i64-vec-set rd r (fx+ old-d (embshard-col-dim s))))
                  (used1 (put used (fx+ (fx* (embshard-table-idx s) w) r) t)))
             (assign-shards-loop (cdr xs) w bud orig-tot-h tot-h tot-c hw cw rh1 rc1 rn1 rd1 used1
                                 (cons ps placed)))))))
 
-  ;; ---------------------------------------------------------------------------
-  ;; Vector builders, rank loads, and AllToAll split matrix construction
-  ;; ---------------------------------------------------------------------------
+  ;; True iff every candidate shard in xs is table-wise (enabling O(S log W) min-heap rank placement).
+  (def- all-table-wise-p ((xs (list EmbShard))) -> bool
+    (cond
+      ((null xs) t)
+      ((eq (embshard-mode (car xs)) 'table-wise) (all-table-wise-p (cdr xs)))
+      (t nil)))
 
-  ;; Builds a list of n copies of f64 value v.
-  (def- repeat-f64-loop ((n i64) (v f64) (acc (list f64))) -> (list f64)
-    (if (fx<= n 0)
-      acc
-      (repeat-f64-loop (fx- n 1) v (cons v acc))))
+  ;; Initializes interleaved 2*w min-heap hp[2*r]=0.0, hp[2*r+1]=(f64 r) in valid (cost, rank) order.
+  (def- rank-heap-init ((hp !f64-vec) (r i64) (w i64)) -> !f64-vec
+    (if (fx>= r w) hp
+      (rank-heap-init (f64-vec-set hp (fx+ (fxshl r 1) 1) (f64 r)) (fx+ r 1) w)))
 
-  ;; Allocates an n-lane f64-vec filled with v using f64-vec-from-list.
-  (def- make-f64-zeros ((n i64)) -> f64-vec
-    (f64-vec-from-list (repeat-f64-loop n 0.0 '())))
+  ;; True iff rank entry (ca, ra) precedes (cb, rb) under ascending (cost, rank) order.
+  (def- rank-heap-lt ((ca f64) (ra f64) (cb f64) (rb f64)) -> bool
+    (or (f64< ca cb) (and (f64= ca cb) (f64< ra rb))))
+
+  ;; Sifts updated (cost, rf) down from pos in 2*w interleaved !f64-vec min-heap hp.
+  (def- rank-heap-down ((hp !f64-vec) (pos i64) (w i64) (cost f64) (rf f64)) -> !f64-vec
+    (let ((l (fx+ (fxshl pos 1) 1)))
+      (if (fx>= l w)
+        (let ((p2 (fxshl pos 1)))
+          (f64-vec-set (f64-vec-set hp p2 cost) (fx+ p2 1) rf))
+        (let* ((r (fx+ l 1))
+               (l2 (fxshl l 1))
+               (lc (f64-vec-ref hp l2))
+               (lr (f64-vec-ref hp (fx+ l2 1)))
+               (use-r (and (fx< r w)
+                           (let ((r2 (fxshl r 1)))
+                             (rank-heap-lt (f64-vec-ref hp r2) (f64-vec-ref hp (fx+ r2 1)) lc lr))))
+               (bi (if use-r r l))
+               (b2 (fxshl bi 1))
+               (bc (if use-r (f64-vec-ref hp b2) lc))
+               (br (if use-r (f64-vec-ref hp (fx+ b2 1)) lr)))
+          (if (rank-heap-lt bc br cost rf)
+            (let* ((p2 (fxshl pos 1))
+                   ((hp1 !f64-vec) (f64-vec-set (f64-vec-set hp p2 bc) (fx+ p2 1) br)))
+              (rank-heap-down hp1 bi w cost rf))
+            (let ((p2 (fxshl pos 1)))
+              (f64-vec-set (f64-vec-set hp p2 cost) (fx+ p2 1) rf)))))))
+
+  ;; Exact pick-best-rank-loop post-placement cost of shard s on rank r (+Inf when hbm leaves the safe range).
+  (def- post-cost ((s EmbShard) (r i64) (tot-h i64) (tot-c f64) (hw f64) (cw f64) (rh &i64-vec) (rc &f64-vec)) -> f64
+    (let ((sh-h (embshard-hbm-bytes s)) (cur-h (i64-vec-ref rh r)))
+      (if (fx> sh-h (fx- (max-safe-i64) cur-h))
+        (f64/ 1.0 0.0)
+        (combined-norm-cost (fx+ cur-h sh-h) (f64+ (f64-vec-ref rc r) (embshard-compute-cost s)) tot-h tot-c hw cw))))
+
+  ;; Walks the heap subtree at slot i whose costs lie within thr of the root (depth <= log2 W) and returns the slot
+  ;; pick-best-rank-loop would choose among best and the visited slots; ranks in the root's exact (h, c) state skip.
+  (def- heap-near-dfs ((s EmbShard) (hp &f64-vec) (i i64) (w i64) (thr f64) (tot-h i64) (tot-c f64) (hw f64) (cw f64)
+                       (rh &i64-vec) (rc &f64-vec) (h0 i64) (c0 f64) (best i64)) -> i64
+    (if (or (fx>= i w) (f64> (f64-vec-ref hp (fxshl i 1)) thr))
+      best
+      (let* ((r (f64->int (f64-vec-ref hp (fx+ (fxshl i 1) 1))))
+             (b1 (if (and (fx= (i64-vec-ref rh r) h0) (f64= (f64-vec-ref rc r) c0))
+                   best
+                   (let* ((br (f64->int (f64-vec-ref hp (fx+ (fxshl best 1) 1))))
+                          (p (post-cost s r tot-h tot-c hw cw rh rc))
+                          (bp (post-cost s br tot-h tot-c hw cw rh rc)))
+                     (if (or (f64< p bp) (and (f64= p bp) (fx< r br))) i best))))
+             (l (fx+ (fxshl i 1) 1))
+             (b2 (heap-near-dfs s hp l w thr tot-h tot-c hw cw rh rc h0 c0 b1)))
+        (heap-near-dfs s hp (fx+ l 1) w thr tot-h tot-c hw cw rh rc h0 c0 b2))))
+
+  ;; Heap slot of the exact pick-best-rank-loop choice: the root unless a root child lies within 1e-13 * (hw + cw)
+  ;; of the root cost, where rounding can reorder post-placement costs (then the near subtree is checked exactly).
+  (def- heap-pick-slot ((s EmbShard) (hp &f64-vec) (w i64) (tot-h i64) (tot-c f64) (hw f64) (cw f64)
+                        (rh &i64-vec) (rc &f64-vec)) -> i64
+    (let* ((thr (f64+ (f64-vec-ref hp 0) (f64* 1.0e-13 (f64+ hw cw))))
+           (near (or (and (fx> w 1) (not (f64> (f64-vec-ref hp 2) thr)))
+                     (and (fx> w 2) (not (f64> (f64-vec-ref hp 4) thr))))))
+      (if (not near)
+        0
+        (let* ((r0 (f64->int (f64-vec-ref hp 1)))
+               (h0 (i64-vec-ref rh r0))
+               (c0 (f64-vec-ref rc r0))
+               (b1 (heap-near-dfs s hp 1 w thr tot-h tot-c hw cw rh rc h0 c0 0)))
+          (heap-near-dfs s hp 2 w thr tot-h tot-c hw cw rh rc h0 c0 b1)))))
+
+  ;; O(S log W) min-heap greedy placement for unconstrained (bud <= 0) table-wise shards.
+  (def- assign-shards-heap ((xs (list EmbShard)) (w i64) (tot-h i64) (tot-c f64) (hw f64) (cw f64)
+                            (hp !f64-vec) (rh !i64-vec) (rc !f64-vec) (rn !i64-vec) (rd !i64-vec)
+                            (placed (list EmbShard))) -> (pair sym any)
+    (if (null xs)
+      (cons 'ok (list placed rh rc rn rd))
+      (let* ((s (car xs))
+             (slot (heap-pick-slot s hp w tot-h tot-c hw cw rh rc))
+             (rf (f64-vec-ref hp (fx+ (fxshl slot 1) 1)))
+             (r (f64->int rf))
+             (sh-h (embshard-hbm-bytes s))
+             (old-h (i64-vec-ref rh r)))
+        (if (fx> sh-h (fx- (max-safe-i64) old-h))
+          (cons 'err (cat "greedy placement failed to satisfy hbm-budget-bytes for table "
+                          (embshard-table-name s)))
+          (let* ((new-h (fx+ old-h sh-h))
+                 (new-c (f64+ (f64-vec-ref rc r) (embshard-compute-cost s)))
+                 (new-cost (combined-norm-cost new-h new-c tot-h tot-c hw cw))
+                 (ps (make-embshard (embshard-table-idx s) (embshard-table-name s) r
+                                    (embshard-mode s) (embshard-col-offset s)
+                                    (embshard-col-dim s) (embshard-num-embeddings s)
+                                    (embshard-elem-bytes s) sh-h (embshard-compute-cost s)))
+                 ((rh1 !i64-vec) (i64-vec-set rh r new-h))
+                 ((rc1 !f64-vec) (f64-vec-set rc r new-c))
+                 ((rn1 !i64-vec) (i64-vec-set rn r (fx+ (i64-vec-ref rn r) 1)))
+                 ((rd1 !i64-vec) (i64-vec-set rd r (fx+ (i64-vec-ref rd r) (embshard-col-dim s))))
+                 ((hp1 !f64-vec) (rank-heap-down hp slot w new-cost rf)))
+            (assign-shards-heap (cdr xs) w tot-h tot-c hw cw hp1 rh1 rc1 rn1 rd1 (cons ps placed)))))))
+
+  ;; Allocates an n-lane unique !f64-vec filled with 0.0.
+  (def- make-f64-zeros ((n i64)) -> !f64-vec
+    (f64-vec-make n 0.0))
 
   ;; Converts a non-empty list of EmbShard into a (vec EmbShard).
   (def- list->shard-vec ((xs (list EmbShard))) -> (vec EmbShard)
@@ -791,19 +889,16 @@
       row
       (fill-recv-row (fx+ p 1) w lb rd (i64-vec-set row p (fx* lb (i64-vec-ref rd p))))))
 
-  ;; Collects recv-splits rows where recv[r][p] = local-batch * D_p for each r in 0..w-1.
-  (def- collect-recv-splits ((r i64) (w i64) (lb i64) (rd i64-vec)
-                             (acc (list i64-vec))) -> (list i64-vec)
-    (if (fx>= r w)
-      (reverse acc)
-      (let* (((row0 !i64-vec) (i64-vec-make w 0))
-             (row (fill-recv-row 0 w lb rd row0)))
-        (collect-recv-splits (fx+ r 1) w lb rd (cons row acc)))))
+  ;; Builds W copies of the shared immutable recv row [local-batch * D_0, ..., local-batch * D_{W-1}].
+  (def- repeat-row ((n i64) (row i64-vec) (acc (list i64-vec))) -> (list i64-vec)
+    (if (fx<= n 0) acc (repeat-row (fx- n 1) row (cons row acc))))
 
   ;; Builds the deterministic forward AllToAllPlan from per-rank total column dimensions.
   (def- build-alltoall-plan ((w i64) (lb i64) (rd i64-vec) (tot-dim i64)) -> AllToAllPlan
     (let* ((sends (apply vec (collect-send-splits 0 w lb rd '())))
-           (recvs (apply vec (collect-recv-splits 0 w lb rd '())))
+           ((rrow0 !i64-vec) (i64-vec-make w 0))
+           (rrow (fill-recv-row 0 w lb rd rrow0))
+           (recvs (apply vec (repeat-row w rrow '())))
            (tot-comm (fx* w (fx* lb tot-dim))))
       (make-alltoallplan w lb sends recvs tot-comm)))
 
@@ -835,12 +930,15 @@
                        (hw (dmpplancfg-hbm-weight cfg))
                        (cw (dmpplancfg-compute-weight cfg))
                        (sorted (sort-shards-cost cands tot-h tot-c hw cw))
-                       (rh0 (i64-vec-make w 0))
-                       (rc0 (make-f64-zeros w))
+                       ((rh0 !i64-vec) (i64-vec-make w 0))
+                       ((rc0 !f64-vec) (make-f64-zeros w))
                        ((rn0 !i64-vec) (i64-vec-make w 0))
                        ((rd0 !i64-vec) (i64-vec-make w 0))
-                       (ar (assign-shards-loop sorted w (dmpplancfg-hbm-budget-bytes cfg)
-                                               tot-hbm-in tot-h tot-c hw cw rh0 rc0 rn0 rd0 (map) '())))
+                       (bud (dmpplancfg-hbm-budget-bytes cfg))
+                       (ar (if (and (fx<= bud 0) (all-table-wise-p sorted))
+                             (let (((hp0 !f64-vec) (rank-heap-init (f64-vec-make (fxshl w 1) 0.0) 0 w)))
+                               (assign-shards-heap sorted w tot-h tot-c hw cw hp0 rh0 rc0 rn0 rd0 '()))
+                             (assign-shards-loop sorted w bud tot-hbm-in tot-h tot-c hw cw rh0 rc0 rn0 rd0 (map) '()))))
                   (if (eq (car ar) 'err)
                     ar
                     (let* ((st (cdr ar))
@@ -895,10 +993,10 @@
   ;; Independent from-scratch DMP plan verifier
   ;; ---------------------------------------------------------------------------
 
-  ;; Checks one shard against its table spec, alignment/mode rules, and accumulates rank/table state.
+  ;; Checks one shard against its table spec, alignment/mode rules, and accumulates rank/table state in place.
   (def- verify-shards-loop ((shards (vec EmbShard)) (i i64) (ns i64)
                             (tables (vec EmbTableSpec)) (nt i64) (cfg DmpPlanCfg)
-                            (rh !i64-vec) (rc f64-vec) (rn !i64-vec) (rd !i64-vec)
+                            (rh !i64-vec) (rc !f64-vec) (rn !i64-vec) (rd !i64-vec)
                             (by-tbl (map i64 (list EmbShard)))) -> (pair sym any)
     (if (fx>= i ns)
       (cons 'ok (list rh rc rn rd by-tbl))
@@ -959,7 +1057,7 @@
                        (old-n (i64-vec-ref rn rk))
                        (old-d (i64-vec-ref rd rk))
                        ((rh1 !i64-vec) (i64-vec-set rh rk (fx+ old-h (int (cdr hr)))))
-                       (rc1 (f64-vec-set rc rk (f64+ old-c exp-c)))
+                       ((rc1 !f64-vec) (f64-vec-set rc rk (f64+ old-c exp-c)))
                        ((rn1 !i64-vec) (i64-vec-set rn rk (fx+ old-n 1)))
                        ((rd1 !i64-vec) (i64-vec-set rd rk (fx+ old-d cd)))
                        (prev (map-get-or by-tbl ti '())))
@@ -1038,9 +1136,11 @@
           ((and (fx> bud 0) (fx> eh bud)) (cons 'err "rank hbm-bytes exceeds hbm-budget-bytes"))
           (t (verify-rank-loads-loop rls (fx+ r 1) w bud rh rc rn rd))))))
 
-  ;; Returns t iff x (fixnum or BigInt from i64-vec-ref) is an integer in [0, max-safe-i64].
+  ;; Returns t iff x (fixnum or BigInt from i64-vec-ref) is an integer in [0, max-safe-i64] without generic boxing.
   (def- safe-nonneg-split-p ((x any)) -> bool
-    (and (numberp x) (not (f64p x)) (>= x 0) (<= x (max-safe-i64))))
+    (if (fixnump x)
+      (let ((v (fx+ x 0))) (and (fx>= v 0) (fx<= v (max-safe-i64))))
+      nil))
 
   ;; Verifies row p of send-splits against recv-splits symmetry, exact value lb * D_p, and row sum.
   (def- verify-a2a-row ((p i64) (r i64) (w i64) (exp-pr i64) (srow i64-vec)
@@ -1051,22 +1151,28 @@
              (rrow (at recvs r))
              (rval (i64-vec-ref rrow p)))
         (cond
+          ((and (fixnump sval) (fixnump rval) (fx= sval exp-pr) (fx= rval exp-pr))
+           (if (fx> exp-pr (fx- (max-safe-i64) sum-acc))
+             (cons 'err "alltoall row sum overflow")
+             (verify-a2a-row p (fx+ r 1) w exp-pr srow recvs (fx+ sum-acc exp-pr))))
           ((or (not (safe-nonneg-split-p sval)) (not (safe-nonneg-split-p rval)))
            (cons 'err "alltoall split out of safe non-negative integer range"))
           ((not (fx= (int sval) (int rval))) (cons 'err "alltoall send/recv symmetry violation"))
-          ((not (fx= (int sval) exp-pr)) (cons 'err "alltoall split does not match local-batch * rank-col-dim"))
-          ((fx> (int sval) (fx- (max-safe-i64) sum-acc)) (cons 'err "alltoall row sum overflow"))
-          (t (verify-a2a-row p (fx+ r 1) w exp-pr srow recvs (fx+ sum-acc (int sval))))))))
+          (t (cons 'err "alltoall split does not match local-batch * rank-col-dim"))))))
 
   ;; Overflow-checked non-negative sum of an i64-vec so malformed BigInt/huge splits return err instead of trapping.
   (def- checked-i64-vec-sum-res ((v i64-vec) (i i64) (n i64) (acc i64)) -> (pair sym any)
     (if (fx>= i n)
       (cons 'ok acc)
       (let ((x (i64-vec-ref v i)))
-        (cond
-          ((not (safe-nonneg-split-p x)) (cons 'err "alltoall recv split out of safe non-negative integer range"))
-          ((fx> (int x) (fx- (max-safe-i64) acc)) (cons 'err "alltoall recv row sum overflow"))
-          (t (checked-i64-vec-sum-res v (fx+ i 1) n (fx+ acc (int x))))))))
+        (if (not (fixnump x))
+          (cons 'err "alltoall recv split out of safe non-negative integer range")
+          (let ((vx (fx+ x 0)))
+            (cond
+              ((or (fx< vx 0) (fx> vx (max-safe-i64)))
+               (cons 'err "alltoall recv split out of safe non-negative integer range"))
+              ((fx> vx (fx- (max-safe-i64) acc)) (cons 'err "alltoall recv row sum overflow"))
+              (t (checked-i64-vec-sum-res v (fx+ i 1) n (fx+ acc vx)))))))))
 
   ;; Verifies all W rows of send-splits and recv-splits for shapes, symmetry, and conservation.
   (def- verify-a2a-rows-loop ((p i64) (w i64) (lb i64) (rd i64-vec) (tot-dim i64)
@@ -1150,7 +1256,7 @@
             ((fx<= (len shards) 0) (cons 'err "plan shards must be non-empty"))
             (t
              (let* (((rh0 !i64-vec) (i64-vec-make w 0))
-                    (rc0 (make-f64-zeros w))
+                    ((rc0 !f64-vec) (make-f64-zeros w))
                     ((rn0 !i64-vec) (i64-vec-make w 0))
                     ((rd0 !i64-vec) (i64-vec-make w 0))
                     (sr (verify-shards-loop shards 0 (len shards) tables (len tables) cfg
