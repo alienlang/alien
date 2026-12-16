@@ -329,10 +329,16 @@
   (let ((s (if (null ty) "" (str ty))))
     (cond ((equal s "b1") 1) ((equal s "i8") 8) ((equal s "i16") 16) ((equal s "i32") 32) (t 0))))
 
-;; `(l.zext (type i64) x)` is in [0, 2^w - 1] and `(l.sext (type i64) x)` in [-2^(w-1), 2^(w-1) - 1] for the
-;; width w of x's type.
+;; `(l.zext (type i64) x)` (or 1-arg `(l.zext x)`) is in `[0, 2^w - 1]` and `(l.sext ... x)` in `[-2^(w-1), 2^(w-1) - 1]`.
 (def xa-air-opt-kb-ext (zext-p args valtbl)
-  (let ((w (xa-air-opt-kb-width (xa-air-v-op-type (nth 1 args) valtbl)))) (cond ((fx= w 0) nil)
+  (let* ((has-ty (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-type)))
+         (src
+           (cond
+             (has-ty (if (pairp (cdr args)) (nth 1 args) nil))
+             ((pairp args) (car args))
+             (t nil)))
+         (w (if (null src) 0 (xa-air-opt-kb-width (xa-air-v-op-type src valtbl)))))
+    (cond ((fx= w 0) nil)
       (zext-p (xa-air-opt-kb-mk nil 0 (- (xa-air-opt-kb-pow2 w) 1) 0 (- (xa-air-opt-kb-pow2 w) 1)))
       (t (xa-air-opt-kb-mk nil 0 -1 (- 0 (xa-air-opt-kb-pow2 (fx- w 1))) (- (xa-air-opt-kb-pow2 (fx- w 1)) 1))))))
 

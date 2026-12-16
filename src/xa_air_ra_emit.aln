@@ -745,35 +745,36 @@
     ((and (equal (nth 0 (car ents)) loc) (eq (nth 2 (car ents)) rk)) t)
     (t (xa-air-ra-chk-plan-has-p (cdr ents) loc rk))))
 
-;; Checks the vregs live across one checker-visited instruction (independent of the interval builder): across a call
-;; or safepoint they need a location legal there (R1/R2 rules with both crossing flags set); across a cold safepoint a
-;; caller-saved register must be saved by the plan (never a SIMD value); and no clobbered register may hold them.
-(def xa-air-ra-chk-precise-vids (vids defs sp-p call-p csp-p clobs ents loc-map vrep-m target counted-p ipos errs)
-  (if (null vids)
+;; Checks the vregs live across one checker-visited instruction via unordered `map-fold` (zero `map-keys` sort):
+;; across a call or safepoint they need a location legal there (R1/R2 rules with both crossing flags set); across a
+;; cold safepoint a caller-saved register must be saved by the plan (never a SIMD value); and no clobbered register
+;; may hold them.
+(def xa-air-ra-chk-precise-vids (live defs sp-p call-p csp-p clobs ents loc-map vrep-m target counted-p ipos errs)
+  (if (or (null live) (fx= (map-len live) 0))
     errs
-    (let* ((vid (car vids))
-           (loc (get loc-map vid))
-           (rk (xa-air-ra-rep-kind (get vrep-m vid)))
-           (csave-p (and csp-p (stringp loc)
-                         (or (xa-air-ra-tgt-is-scratch-p target loc) (xa-air-ra-tgt-is-fp-p target loc))))
-           (errs1 (cond
-                    ((or (null loc) (has defs vid)) errs)
-                    ((and (or sp-p call-p (and csp-p (not csave-p)))
-                          (not (xa-air-ra-chk-loc-allowed-p rk (or sp-p csp-p) call-p counted-p loc target)))
-                     (cons (cat "live-across violation on vreg "
-                             (cat (str vid) (cat " loc=" (cat (format-sexp loc) (cat " at pos " (str ipos))))))
-                           errs))
-                    ((and (stringp loc) (xa-air-ra-in-list-p loc clobs))
-                     (cons (cat "live-across clobber of vreg "
-                             (cat (str vid) (cat " reg=" (cat loc (cat " at pos " (str ipos))))))
-                           errs))
-                    ((and csave-p (or (eq rk 'simd) (not (xa-air-ra-chk-plan-has-p ents loc rk))))
-                     (cons (cat "cold-safepoint save missing for vreg "
-                             (cat (str vid) (cat " reg=" (cat loc (cat " at pos " (str ipos))))))
-                           errs))
-                    (t errs))))
-      (xa-air-ra-chk-precise-vids (cdr vids) defs sp-p call-p csp-p clobs ents loc-map vrep-m target counted-p ipos
-        errs1))))
+    (map-fold
+      (lambda (es vid _v)
+        (let* ((loc (get loc-map vid))
+               (rk (xa-air-ra-rep-kind (get vrep-m vid)))
+               (csave-p (and csp-p (stringp loc)
+                             (or (xa-air-ra-tgt-is-scratch-p target loc) (xa-air-ra-tgt-is-fp-p target loc)))))
+          (cond
+            ((or (null loc) (has defs vid)) es)
+            ((and (or sp-p call-p (and csp-p (not csave-p)))
+                  (not (xa-air-ra-chk-loc-allowed-p rk (or sp-p csp-p) call-p counted-p loc target)))
+             (cons (cat "live-across violation on vreg "
+                     (cat (str vid) (cat " loc=" (cat (format-sexp loc) (cat " at pos " (str ipos))))))
+                   es))
+            ((and (stringp loc) (xa-air-ra-in-list-p loc clobs))
+             (cons (cat "live-across clobber of vreg "
+                     (cat (str vid) (cat " reg=" (cat loc (cat " at pos " (str ipos))))))
+                   es))
+            ((and csave-p (or (eq rk 'simd) (not (xa-air-ra-chk-plan-has-p ents loc rk))))
+             (cons (cat "cold-safepoint save missing for vreg "
+                     (cat (str vid) (cat " reg=" (cat loc (cat " at pos " (str ipos))))))
+                   es))
+            (t es))))
+      errs live)))
 
 ;; Removes the vregs of `opnds` from the live set map.
 (def xa-air-ra-chk-live-kill (opnds live)
@@ -975,16 +976,19 @@
       (xa-air-ra-chk-param-interf (cdr params) live occ loc-map ccm (if (null loc) seen (put seen loc t)) bstart errs1))))
 
 ;; Reports locations holding two live vregs (pure copies of one value) across a call, safepoint, cold safepoint or
-;; clobbering instruction, where save plans, scrubs and GC root updates assume one vreg per location.
-(def xa-air-ra-chk-coloc (vids live occ loc-map ipos errs)
-  (if (null vids)
+;; clobbering instruction via unordered `map-fold` (zero `map-keys` sort), where save plans, scrubs and GC root
+;; updates assume one vreg per location.
+(def xa-air-ra-chk-coloc (live live-after occ loc-map ipos errs)
+  (if (or (null live) (fx= (map-len live) 0))
     errs
-    (let ((loc (get loc-map (car vids))))
-      (xa-air-ra-chk-coloc (cdr vids) live occ loc-map ipos
-        (if (and (not (null loc)) (fx> (xa-air-ra-chk-live-count (get occ loc) live 0) 1))
-          (cons (cat "interference: co-located copies live across pos " (cat (str ipos) (cat " in " (format-sexp loc))))
-                errs)
-          errs)))))
+    (map-fold
+      (lambda (es vid _v)
+        (let ((loc (get loc-map vid)))
+          (if (and (not (null loc)) (fx> (xa-air-ra-chk-live-count (get occ loc) live-after 0) 1))
+            (cons (cat "interference: co-located copies live across pos " (cat (str ipos) (cat " in " (format-sexp loc))))
+                  es)
+            es)))
+      errs live)))
 
 ;; Checks one cold safepoint's save entries `((reg save-loc rk) ...)`: each register saved once and holding exactly one
 ;; vreg live across the instruction (live after, not defined by it), of kind `rk`, so no save slot gets a stale value.
@@ -1006,14 +1010,16 @@
           errs
           (cons (cat "cold-safepoint plan: " (cat bad (cat " (" (cat (str reg) (cat ") at pos " (str ipos)))))) errs))))))
 
-;; Locations of the `val` vregs among `vids` that are not defined by the instruction (live across an arena exit).
-(def xa-air-ra-chk-ae-live-locs (vids dset loc-map vrep-m m)
-  (if (null vids)
-    m
-    (let* ((v (car vids))
-           (loc (get loc-map v)))
-      (xa-air-ra-chk-ae-live-locs (cdr vids) dset loc-map vrep-m
-        (if (and (not (null loc)) (not (has dset v)) (eq (xa-air-ra-rep-kind (get vrep-m v)) 'val)) (put m loc t) m)))))
+;; Collects live `val` locations directly from `live` map via O(K) unordered `map-fold` (zero `map-keys` sort).
+(def xa-air-ra-chk-ae-live-locs-map (live dset loc-map vrep-m)
+  (if (or (null live) (fx= (map-len live) 0))
+    (map)
+    (map-fold
+      (lambda (m v _val)
+        (let ((loc (get loc-map v)))
+          (if (and (not (null loc)) (not (has dset v)) (eq (xa-air-ra-rep-kind (get vrep-m v)) 'val))
+            (put m loc t) m)))
+      (map) live)))
 
 ;; Backward per-instruction liveness over one block from its live-out set, checking every vreg live across each
 ;; non-tail call, safepoint, cold safepoint or clobbering instruction (calls and default safepoints clobber every
@@ -1036,15 +1042,16 @@
            (defs (vec-ref mi 2))
            (uses (vec-ref mi 1))
            (dset (xa-air-ra-opnds-add-defs defs (map)))
+           (live1 (xa-air-ra-chk-live-kill defs live))
            (special-p (or (not (null clobs)) sp-p call-p csp-p (not (fx= (fxand fl 32) 0))))
            (coloc-p (or sp-p csp-p (not (fx= (fxand fl 32) 0))))
            (errs1a (if (not special-p)
                      errs
-                     (xa-air-ra-chk-precise-vids (map-keys live) dset
+                     (xa-air-ra-chk-precise-vids live dset
                        sp-p call-p csp-p clobs (if csp-p (get plan-m ipos) nil) loc-map vrep-m target counted-p ipos errs)))
            (errs1 (if (not coloc-p)
                     errs1a
-                    (xa-air-ra-chk-coloc (map-keys live) (xa-air-ra-chk-live-kill defs live) occ loc-map ipos errs1a)))
+                    (xa-air-ra-chk-coloc live live1 occ loc-map ipos errs1a)))
            (errs2 (->> errs1
                     (xa-air-ra-chk-def-interf defs dset live occ loc-map ccm (map) ipos)
                     (xa-air-ra-chk-early-interf defs uses loc-map ipos)))
@@ -1055,8 +1062,7 @@
                       (if (not (null abn-ctx))
                         (xa-air-ra-ae-exact-live-locs (nth 0 abn-ctx) (nth 1 abn-ctx) i (nth 2 abn-ctx) (nth 3 abn-ctx)
                           loc-map vrep-m)
-                        (xa-air-ra-chk-ae-live-locs (map-keys live) dset loc-map vrep-m (map))))))
-           (live1 (xa-air-ra-chk-live-kill defs live))
+                        (xa-air-ra-chk-ae-live-locs-map live dset loc-map vrep-m)))))
            (live2 (xa-air-ra-opnds-add-defs uses live1))
            (og (xa-air-ra-chk-occ-gen (xa-air-ra-liv-opnds-vids uses nil) live2 (xa-air-ra-chk-occ-kill defs occ loc-map)
                  loc-map ccm ipos errs3)))

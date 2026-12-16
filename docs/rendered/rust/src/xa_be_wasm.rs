@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 249 fns, 0 structs | 1 effectful]
+// [Alien pure view (rust) | 252 fns, 0 structs | 1 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1488,18 +1488,18 @@ pub fn xa_be_wasm_filter_vals(names: Val, valtbl: Val, acc: Val) -> Val {
     }
 }
 
-/// Remove a list of names from a set map.
+/// Remove a list of names from a set map, short-circuiting empty maps in O(1).
 pub fn xa_be_wasm_set_del_list(names: Val, m: Val) -> Val {
-    if names.is_none() {
+    if (names.is_none() || (m.len() == 0)) {
         m
     } else {
         xa_be_wasm_set_del_list(tail(names), map_del(m, head(names)))
     }
 }
 
-/// Union of set maps b into a.
+/// Union of set maps `a` and `b` in O(min(|a|, |b|)), returning immediately on empty or `eq` sets.
 pub fn xa_be_wasm_set_union(a: Val, b: Val) -> Val {
-    xa_obj_x64_str_set(map_keys(b), a)
+    xa_be_wasm_set_union_fast(a, b)
 }
 
 /// Names of an instruction's destinations.
@@ -1618,9 +1618,9 @@ pub fn xa_be_wasm_live_sweep(infos: Val, livein: Val, i: Val, changed: Val) -> V
     } else {
         let inf = infos.get(i);
         let out = xa_be_wasm_live_out(nth(0, inf), livein, HashMap::new());
-        let in_ = xa_be_wasm_set_union(nth(1, inf), xa_be_wasm_set_del_list(map_keys(nth(2, inf)), out));
+        let in_ = xa_be_wasm_set_union(nth(1, inf), xa_be_wasm_set_diff(out, nth(2, inf)));
         let old = xa_be_wasm_set_of(livein, i);
-        let same = (map_keys(in_).len() == map_keys(old).len());
+        let same = (in_.len() == old.len());
         if al_truthy(&(same)) {
             xa_be_wasm_live_sweep(infos, livein, al_wrap((i - 1)), changed)
         } else {
@@ -1938,7 +1938,7 @@ pub fn xa_be_wasm_ssync_meet(ps: Val, outs: Val, found: Val, acc: Val) -> Val {
     } else if (!al_truthy(&(found))) {
         xa_be_wasm_ssync_meet(tail(ps), outs, true, head(outs.get(head(ps))))
     } else {
-        xa_be_wasm_ssync_meet(tail(ps), outs, true, xa_be_wasm_ssync_inter(map_keys(acc), head(outs.get(head(ps))), HashMap::new()))
+        xa_be_wasm_ssync_meet(tail(ps), outs, true, xa_be_wasm_ssync_meet_pair(acc, head(outs.get(head(ps)))))
     }
 }
 
@@ -4592,6 +4592,74 @@ pub fn xa_be_wasm_globals(memlim: Val, ffi_base: Val, ffi_limit: Val, mc: Val) -
         )
     } else {
         g1
+    }
+}
+
+/// Set difference `out \ kill` in O(min(|out|, |kill|)) via unordered `map-fold`, short-circuiting empty maps in O(1).
+// local
+fn xa_be_wasm_set_diff(out: Val, kill: Val) -> Val {
+    let no = out.len();
+    let nk = kill.len();
+    if ((no == 0) || (nk == 0)) {
+        out
+    } else if (no <= nk) {
+        al_map_fold((|acc, k, _v| {
+            if kill.contains_key(k) {
+                acc
+            } else {
+                map_put(acc, k, true)
+            }
+        }), HashMap::new(), out)
+    } else {
+        al_map_fold((|acc, k, _v| {
+            map_del(acc, k)
+        }), out, kill)
+    }
+}
+
+/// Union of set maps `a` and `b` in O(min(|a|, |b|)) via unordered `map-fold`, returning immediately on empty or `eq` sets.
+// local
+fn xa_be_wasm_set_union_fast(a: Val, b: Val) -> Val {
+    if al_eq(a, b) {
+        a
+    } else if (a.len() == 0) {
+        b
+    } else if (b.len() == 0) {
+        a
+    } else if (a.len() < b.len()) {
+        al_map_fold((|acc, k, _v| {
+            map_put(acc, k, true)
+        }), b, a)
+    } else {
+        al_map_fold((|acc, k, _v| {
+            map_put(acc, k, true)
+        }), a, b)
+    }
+}
+
+/// Intersect two sync sets `acc` and `p` in O(min(|acc|, |p|)) via unordered `map-fold`, short-circuiting `eq` or empty maps in O(1).
+// local
+fn xa_be_wasm_ssync_meet_pair(acc: Val, p: Val) -> Val {
+    if (al_eq(acc, p) || (acc.len() == 0)) {
+        acc
+    } else if (p.len() == 0) {
+        p
+    } else if (acc.len() <= p.len()) {
+        al_map_fold((|m, k, _v| {
+            if p.get(k).is_none() {
+                m
+            } else {
+                map_put(m, k, true)
+            }
+        }), HashMap::new(), acc)
+    } else {
+        al_map_fold((|m, k, _v| {
+            if acc.get(k).is_none() {
+                m
+            } else {
+                map_put(m, k, true)
+            }
+        }), HashMap::new(), p)
     }
 }
 

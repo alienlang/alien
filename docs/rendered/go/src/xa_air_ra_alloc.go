@@ -3644,7 +3644,7 @@ func xaAirRaAeExactLiveLocs(blks any, bid any, iAe any, liveIn any, cstkIn any, 
 	lo1 := xaAirRaAeAddEcs(alVecRef(blk, 6), psM, lo0)
 	liveAfter := xaAirRaAeBwdScan(minsts, alWrap((n - 1)), i0, lo1)
 	dset := func() any { if ((iAe >= 0) && (iAe < n)) { return xaAirRaOpndsAddDefs(alVecRef(alVecRef(minsts, iAe), 2), map[any]any{}) }; return map[any]any{} }()
-	return xaAirRaChkAeLiveLocs(mapKeys(liveAfter), dset, locMap, vrepM, map[any]any{})
+	return xaAirRaChkAeLiveLocsMap(liveAfter, dset, locMap, vrepM)
 }
 
 // True when any `h.arena.exit` in `ae-list` resides in a block carrying abnormal catch edges (slot 9 present).

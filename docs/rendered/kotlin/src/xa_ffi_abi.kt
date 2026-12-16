@@ -3882,6 +3882,7 @@ private fun xaFfiCstrVerifyOne(fn: Any?, bsMask: Any?, strMask: Any?, fixMask: A
     if (sm == "fail" ||
         bsm == "fail" ||
         fmLocal == "fail" ||
+        (nth(8L, st)) == null ||
         !((xaBeX64LeafAllFixP(nth(5L, st), sm)) != null)) {
         return "fail"
     } else {

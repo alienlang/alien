@@ -1301,7 +1301,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
         (al_is_null(facts) ||
           (!(al_truthy(xa_air_opt_tags_has_p(facts, "unique")) ||
             al_truthy(xa_air_opt_tags_has_p(facts, "young"))))) &&
-        (!al_truthy(xa_air_opt_gvn_special_attrs_p(attrs)))) {
+        (al_is_null(attrs) || (!al_truthy(xa_air_opt_gvn_special_attrs_p(attrs))))) {
         if (al_truthy(sb_load)) {
           return xa_air_opt_gvn_sandbox_key(iargs, attrs);
         } else if (al_is_null(vctx1) || (al_len(al_nth(int64_t{0}, vctx1)) == int64_t{0})) {
@@ -1313,19 +1313,33 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
         return nullptr;
       }
     }();
-    const auto key = al_if((al_truthy(cold) && al_truthy(xa_air_opt_gvn_arith_key_p(key0))), [&]() { return nullptr; }, [&]() { return key0; });
+    const auto key = al_if((al_truthy(cold) && (!al_is_null(key0)) && al_truthy(xa_air_opt_gvn_arith_key_p(key0))), [&]() { return nullptr; }, [&]() { return key0; });
     const auto sub_chg = al_or(chg, [&]() -> AlVal { return (!(al_eq(orig, ins))); });
     if (al_is_null(key)) {
+      const auto is_aexit = al_equal(op, "h.arena.exit");
+      const auto is_st = ((!al_truthy(hi)) &&
+        al_is_null(attrs) &&
+        (al_equal(op, "l.store") || al_equal(op, "l.storex")));
+      const auto lb1_ne = (al_len(lb1) > int64_t{0});
+      const auto bar_p = al_and(
+        al_or(av_nonempty, [&]() -> AlVal { return lb1_ne; }),
+        [&]() -> AlVal {
+          return al_and(
+            (!al_truthy(is_aexit)),
+            [&]() -> AlVal {
+              return al_and((!al_truthy(is_st)), [&]() -> AlVal { return xa_air_opt_gvn_barrier_p(op, attrs); });
+            }
+          );
+        }
+      );
       const auto next = [&]() -> AlVal {
         if (!al_truthy(av_nonempty)) {
           return av;
-        } else if (al_equal(op, "h.arena.exit")) {
+        } else if (al_truthy(is_aexit)) {
           return xa_air_opt_gvn_av_empty();
-        } else if ((!al_truthy(hi)) &&
-          al_is_null(attrs) &&
-          (al_equal(op, "l.store") || al_equal(op, "l.storex"))) {
+        } else if (al_truthy(is_st)) {
           return xa_air_opt_gvn_filter_store(av, op, xa_air_inst_args(ins), valtbl);
-        } else if (al_truthy(xa_air_opt_gvn_barrier_p(op, attrs))) {
+        } else if (al_truthy(bar_p)) {
           return xa_air_opt_gvn_on_barrier(op, attrs, av, vctx1, valtbl);
         } else {
           return av;
@@ -1353,7 +1367,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
         hi,
         valtbl,
         vctx1,
-        xa_air_opt_gvn_lb1_next(op, attrs, lb1)
+        al_if((al_truthy(lb1_ne) && (al_truthy(is_aexit) || al_truthy(is_st) || al_truthy(bar_p))), [&]() { return AlMap{}; }, [&]() { return lb1; })
       );
     } else {
       const auto dst = al_head(dsts);

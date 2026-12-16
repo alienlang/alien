@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 229 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 231 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3348,23 +3348,31 @@ func xaTrmpIfaceInhMethods(ms any, tlow any, comp any, pimpl any, ctx any) any {
 	}
 }
 
-// Appends `(name helper)` for each defaulted method name the method list lacks.
-func xaTrmpInhLoop(dfs any, ms any, tlow any, comp any, acc any) any {
+// Collects `(name helper)` for each defaulted method the method list lacks in reverse, appending once in O(N).
+// local
+func xaTrmpInhLoopRev(dfs any, ms any, tlow any, comp any, addRev any) any {
 	if (pairp(dfs) == nil) {
-		return acc
+		return addRev
 	} else if alTruthy(xaTrmpMsHasP(xaTrBaseName(alHead(dfs)), ms)) {
-		return xaTrmpInhLoop(alTail(dfs), ms, tlow, comp, acc)
+		return xaTrmpInhLoopRev(alTail(dfs), ms, tlow, comp, addRev)
 	} else {
-		return xaTrmpInhLoop(
+		return xaTrmpInhLoopRev(
 			alTail(dfs),
 			ms,
 			tlow,
 			comp,
-			xaAppendFast(
-				acc,
-				[]any{[]any{xaTrBaseName(alHead(dfs)), xaTrImplNameC(tlow, comp, xaTrBaseName(alHead(dfs)))}},
-			),
+			alCons([]any{xaTrBaseName(alHead(dfs)), xaTrImplNameC(tlow, comp, xaTrBaseName(alHead(dfs)))}, addRev),
 		)
+	}
+}
+
+// Appends `(name helper)` for each defaulted method name the method list lacks in O(N).
+func xaTrmpInhLoop(dfs any, ms any, tlow any, comp any, acc any) any {
+	addRev := xaTrmpInhLoopRev(dfs, ms, tlow, comp, nil)
+	if (addRev == nil) {
+		return acc
+	} else {
+		return xaAppendFast(acc, reverse(addRev))
 	}
 }
 
@@ -3386,10 +3394,11 @@ func xaTrmpIfaceAddInherited(forms any, defs any) any {
 	return xaTrmpInhDefs(forms, forms, defs)
 }
 
-// Walk of `xa-trmp-iface-add-inherited`.
-func xaTrmpInhDefs(fs any, forms any, acc any) any {
+// Linear O(N) collector for `xa-trmp-inh-defs` accumulating inherited stubs in reverse before one append.
+// local
+func xaTrmpInhDefsRev(fs any, forms any, addRev any) any {
 	if (pairp(fs) == nil) {
-		return acc
+		return addRev
 	} else {
 		f := alHead(fs)
 		ok := alAnd(
@@ -3400,11 +3409,21 @@ func xaTrmpInhDefs(fs any, forms any, acc any) any {
 		)
 		h := func() any { if alTruthy(ok) { return xaTrmpImplHdr(f) }; return nil }()
 		tf := func() any { if (alTruthy(h) && symbolp(alHead(h))) { return xaTrmpFindTraitForm(stringDowncase(alStr(alHead(h))), forms) }; return nil }()
-		return xaTrmpInhDefs(
+		return xaTrmpInhDefsRev(
 			alTail(fs),
 			forms,
-			func() any { if (tf == nil) { return acc }; return xaAppendFast(acc, xaTrmpInhStubs(f, h, tf)) }(),
+			func() any { if (tf == nil) { return addRev }; return xaRevPrepend(xaTrmpInhStubs(f, h, tf), addRev) }(),
 		)
+	}
+}
+
+// Walk of `xa-trmp-iface-add-inherited` (O(N), zero quadratic copying of `acc`).
+func xaTrmpInhDefs(fs any, forms any, acc any) any {
+	addRev := xaTrmpInhDefsRev(fs, forms, nil)
+	if (addRev == nil) {
+		return acc
+	} else {
+		return xaAppendFast(acc, reverse(addRev))
 	}
 }
 

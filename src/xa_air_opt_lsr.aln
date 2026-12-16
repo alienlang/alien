@@ -165,12 +165,12 @@
            (u2 (if (null tm) (car ud) (xa-air-opt-loop-lsr-ops-uses (xa-air-term-args tm) (cdr ud) (car ud)))))
       (xa-air-opt-loop-lsr-ud-map (cdr rbids) blocks (put acc b (cons u2 (cdr ud)))))))
 
-;; Unions `lin[s] \ defs` for every successor `s` in `ss` into `acc`.
+;; Unions `lin[s] \ defs` for every successor `s` in `ss` into `acc` via unordered `map-fold` (zero `map-keys` sort).
 (def- xa-air-opt-loop-lsr-succs-in (ss lin defs acc)
   (if (null ss) acc
     (let ((li (get lin (car ss))))
       (xa-air-opt-loop-lsr-succs-in (cdr ss) lin defs
-        (if (null li) acc (xa-air-opt-licm-lv-union (map-keys li) li defs acc))))))
+        (if (null li) acc (xa-air-opt-licm-lv-fold-diff li defs acc))))))
 
 ;; One backward CFG liveness pass over `rbids`: `lin[b] = uses[b] U ((U_{s in succs[b]} lin[s]) \ defs[b])`.
 (def- xa-air-opt-loop-lsr-live-pass (rbids ud-m succ-m lin chg)

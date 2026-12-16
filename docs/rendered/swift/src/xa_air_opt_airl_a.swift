@@ -903,9 +903,6 @@ func xaAirOptLSrInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ valtbl: Any?, _ 
         let dsts = xaAirInstDsts(ins)
         let iop = xaAirInstOp(ins)
         let iargs = xaAirInstArgs(ins)
-        let ifacts = xaAirInstFacts(ins)
-        let isrc = xaAirInstSrc(ins)
-        let iattrs = xaAirInstAttrs(ins)
         let d0 = (pairp(dsts) ? xaAirVDstName(dsts.0) : nil)
         let fit61M = nth(0, ext)
         let allocM = nth(1, ext)
@@ -929,9 +926,9 @@ func xaAirOptLSrInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ valtbl: Any?, _ 
                 chg,
                 iop,
                 iargs,
-                ifacts,
-                isrc,
-                iattrs,
+                xaAirInstFacts(ins),
+                xaAirInstSrc(ins),
+                xaAirInstAttrs(ins),
                 ins,
                 subChg,
                 fit61M,
@@ -948,17 +945,20 @@ func xaAirOptLSrInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ valtbl: Any?, _ 
             let count0 = ((c0 == 108 && c2 == 115 && (opstr == "l.shl" || opstr == "l.shr" || opstr == "l.sar")) ? nth(1, args0) : nil)
             let count1 = (count0 == nil ? nil : xaAirOptLUnmaskShiftCount(count0, valtbl, blocks))
             let args = (count0 == count1 ? args0 : [args0.0, xaAirOptSubstOp(count1, subst)])
-            let facts = ifacts
-            let attrs = iattrs
             let subChg_2 = (subChg != nil || !(args == args0))
-            let ins_2 = (args == args0 ? ins : xaAirMkInst(dsts, op, args, facts, isrc, attrs))
+            let ins_2 = (args == args0 ? ins : xaAirMkInst(dsts, op, args, xaAirInstFacts(ins), xaAirInstSrc(ins), xaAirInstAttrs(ins)))
             let fstore1 = ((fstoreM != nil && xaAirOptLSrKillsMemP(ins_2) != nil) ? nil : fstoreM)
             let ext1 = (fstore1 == fstoreM ? ext : [fit61M, allocM, fstore1])
-            let accKeep = xaAirOptLSrAcc(insts, i, ins_2, acc, chg, subChg_2)
+            let accKeep = ({
+                if chg != nil {
+                    return (ins_2, acc)
+                } else if subChg_2 != nil {
+                    return (ins_2, xaAirOptGvnPrefix(insts, 0, i, nil))
+                } else {
+                    return nil
+                }
+            }())
             let nchgKeep = (chg != nil || subChg_2 != nil)
-            let dty0 = (c0 == 108 ? xaAirVParamType(dsts.0) : "")
-            let dty = (stringp(dty0) ? dty0 : String(dty0))
-            let isI64 = dty == "i64"
             if c0 == 104 {
                 return xaAirOptLSrHigh(
                     insts,
@@ -984,9 +984,9 @@ func xaAirOptLSrInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ valtbl: Any?, _ 
                     opstr,
                     c2,
                     args,
-                    facts,
-                    isrc,
-                    attrs,
+                    xaAirInstFacts(ins_2),
+                    xaAirInstSrc(ins_2),
+                    xaAirInstAttrs(ins_2),
                     ins_2,
                     subChg_2,
                     fit61M,
@@ -1039,508 +1039,516 @@ func xaAirOptLSrInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ valtbl: Any?, _ 
                     accKeep,
                     nchgKeep
                 )
-            } else if (c2 == 118 && opstr == "l.val.bits" && pairp(args)) {
-                return xaAirOptLSrValBits(
-                    insts,
-                    i,
-                    n,
-                    valtbl,
-                    blocks,
-                    tag0M,
-                    ci64M,
-                    cb1M,
-                    notB1M,
-                    defM,
-                    subst,
-                    ext1,
-                    tmpId,
-                    acc,
-                    chg,
-                    accKeep,
-                    nchgKeep,
-                    d0,
-                    dsts,
-                    args,
-                    facts,
-                    isrc,
-                    attrs,
-                    ins_2,
-                    fit61M,
-                    allocM,
-                    fstore1
-                )
-            } else if (c2 == 102 && opstr == "l.fix.word" && pairp(args)) {
-                return xaAirOptLSrFixWord(
-                    insts,
-                    i,
-                    n,
-                    valtbl,
-                    blocks,
-                    tag0M,
-                    ci64M,
-                    cb1M,
-                    notB1M,
-                    defM,
-                    subst,
-                    ext1,
-                    tmpId,
-                    acc,
-                    chg,
-                    accKeep,
-                    nchgKeep,
-                    d0,
-                    dsts,
-                    op,
-                    args,
-                    facts,
-                    isrc,
-                    attrs,
-                    ins_2,
-                    subChg_2,
-                    fit61M
-                )
-            } else if (c2 == 98 && opstr == "l.bitcast" && pairp(args) && pairp(args.1)) {
-                return xaAirOptLSrBitcast(
-                    insts,
-                    i,
-                    n,
-                    valtbl,
-                    blocks,
-                    tag0M,
-                    ci64M,
-                    cb1M,
-                    notB1M,
-                    defM,
-                    subst,
-                    ext1,
-                    tmpId,
-                    acc,
-                    chg,
-                    accKeep,
-                    nchgKeep,
-                    d0,
-                    dsts,
-                    dty,
-                    args,
-                    facts,
-                    isrc,
-                    attrs,
-                    ins_2,
-                    fit61M,
-                    allocM,
-                    fstore1
-                )
-            } else if (c2 == 97 && opstr == "l.alloc") {
-                return xaAirOptLSrInsts(
-                    insts,
-                    i + 1,
-                    n,
-                    valtbl,
-                    blocks,
-                    tag0M,
-                    ci64M,
-                    cb1M,
-                    notB1M,
-                    defM,
-                    subst,
-                    [fit61M, (allocM == nil ? [:] : allocM).merging([d0: true]) { _, new in new }, fstore1],
-                    tmpId,
-                    accKeep,
-                    nchgKeep
-                )
-            } else if (c2 == 116 &&
-                opstr == "l.tag" &&
-                pairp(args) &&
-                pairp(args.1) &&
-                xaAirVOpTag(nth(1, args)) == "imm-i") {
-                return xaAirOptLSrInsts(
-                    insts,
-                    i + 1,
-                    n,
-                    valtbl,
-                    blocks,
-                    tag0M,
-                    ci64M,
-                    cb1M,
-                    notB1M,
-                    defM.merging([d0: ["tag", nth(0, args), xaAirVOpArg1(nth(1, args))]]) { _, new in new },
-                    subst,
-                    ext1,
-                    tmpId,
-                    accKeep,
-                    nchgKeep
-                )
-            } else if (c2 == 108 && opstr == "l.load" && fstore1 != nil && dty == "f64" && pairp(args)) {
-                return xaAirOptLSrF64Load(
-                    insts,
-                    i,
-                    n,
-                    valtbl,
-                    blocks,
-                    tag0M,
-                    ci64M,
-                    cb1M,
-                    notB1M,
-                    defM,
-                    subst,
-                    ext1,
-                    tmpId,
-                    acc,
-                    chg,
-                    accKeep,
-                    nchgKeep,
-                    d0,
-                    args,
-                    ins_2,
-                    fit61M,
-                    fstore1
-                )
-            } else if (c2 == 108 &&
-                isI64 != nil &&
-                opstr == "l.load" &&
-                pairp(cddr(args)) &&
-                (xaAirOptLSrLenLoadFit61P(args, valtbl)) != nil) {
-                return xaAirOptLSrInsts(
-                    insts,
-                    i + 1,
-                    n,
-                    valtbl,
-                    blocks,
-                    tag0M,
-                    ci64M,
-                    cb1M,
-                    notB1M,
-                    defM,
-                    subst,
-                    [fit61M.merging([d0: true]) { _, new in new }, allocM, fstore1],
-                    tmpId,
-                    accKeep,
-                    nchgKeep
-                )
-            } else if (c2 == 108 && opstr == "l.loadx" && pairp(args)) {
-                let lxf0 = xaAirOptLFoldLoadxInst(dsts, args, facts, isrc, attrs, ci64M)
-                let lxf = (lxf0 == nil ? xaWordLFoldLoadxAdd(dsts, args, facts, isrc, attrs, defM) : lxf0)
-                return xaAirOptLSrInsts(
-                    insts,
-                    i + 1,
-                    n,
-                    valtbl,
-                    blocks,
-                    tag0M,
-                    ci64M,
-                    cb1M,
-                    notB1M,
-                    defM,
-                    subst,
-                    ext1,
-                    tmpId,
-                    (lxf == nil ? accKeep : xaAirOptLSrAcc(insts, i, lxf, acc, chg, true)),
-                    (nchgKeep != nil || lxf != nil)
-                )
-            } else if (c2 == 117 &&
-                isI64 != nil &&
-                (opstr == "l.udiv" || opstr == "l.urem" || opstr == "l.umulh") &&
-                pairp(args) &&
-                pairp(args.1) &&
-                (xaAirVTypeIsP(xaAirVOpType(nth(0, args), valtbl), "i64")) != nil) {
-                return xaAirOptLSrUnsignedDivrem(
-                    insts,
-                    i,
-                    n,
-                    valtbl,
-                    blocks,
-                    tag0M,
-                    ci64M,
-                    cb1M,
-                    notB1M,
-                    defM,
-                    subst,
-                    ext1,
-                    tmpId,
-                    acc,
-                    chg,
-                    accKeep,
-                    nchgKeep,
-                    d0,
-                    dsts,
-                    opstr,
-                    args,
-                    facts,
-                    isrc,
-                    attrs,
-                    fit61M,
-                    allocM,
-                    fstore1
-                )
-            } else if (c2 == 115 &&
-                isI64 != nil &&
-                (opstr == "l.sdiv" || opstr == "l.srem") &&
-                pairp(args) &&
-                pairp(args.1) &&
-                (xaAirVTypeIsP(xaAirVOpType(nth(0, args), valtbl), "i64")) != nil) {
-                return xaAirOptLSrSignedDivrem(
-                    insts,
-                    i,
-                    n,
-                    valtbl,
-                    blocks,
-                    tag0M,
-                    ci64M,
-                    cb1M,
-                    notB1M,
-                    defM,
-                    subst,
-                    ext1,
-                    tmpId,
-                    acc,
-                    chg,
-                    accKeep,
-                    nchgKeep,
-                    d0,
-                    dsts,
-                    opstr,
-                    args,
-                    facts,
-                    isrc,
-                    attrs,
-                    fit61M,
-                    allocM,
-                    fstore1
-                )
-            } else if (isI64 != nil && pairp(args) && pairp(args.1) && xaAirOptLBinOpP(opstr) != nil) {
-                return xaAirOptLSrBinop(
-                    insts,
-                    i,
-                    n,
-                    valtbl,
-                    blocks,
-                    tag0M,
-                    ci64M,
-                    cb1M,
-                    notB1M,
-                    defM,
-                    subst,
-                    ext1,
-                    tmpId,
-                    acc,
-                    chg,
-                    accKeep,
-                    nchgKeep,
-                    d0,
-                    dsts,
-                    opstr,
-                    args,
-                    facts,
-                    isrc,
-                    attrs,
-                    ins_2,
-                    fit61M,
-                    allocM,
-                    fstore1
-                )
-            } else if (olen == 9 &&
-                (c2 == 97 || c2 == 115 || c2 == 109) &&
-                (opstr == "l.add.ovf" || opstr == "l.sub.ovf" || opstr == "l.mul.ovf") &&
-                pairp(args) &&
-                pairp(args.1)) {
-                return xaAirOptLSrOverflow(
-                    insts,
-                    i,
-                    n,
-                    valtbl,
-                    blocks,
-                    tag0M,
-                    ci64M,
-                    cb1M,
-                    notB1M,
-                    defM,
-                    subst,
-                    ext1,
-                    tmpId,
-                    acc,
-                    chg,
-                    accKeep,
-                    nchgKeep,
-                    opstr,
-                    args,
-                    d0,
-                    dsts,
-                    ins_2,
-                    fit61M,
-                    allocM,
-                    fstore1
-                )
-            } else if (pairp(args) && pairp(args.1) && xaAirOptLCmpOpP(opstr) != nil) {
-                return xaAirOptLSrCompare(
-                    insts,
-                    i,
-                    n,
-                    valtbl,
-                    blocks,
-                    tag0M,
-                    ci64M,
-                    cb1M,
-                    notB1M,
-                    defM,
-                    subst,
-                    ext1,
-                    tmpId,
-                    acc,
-                    chg,
-                    accKeep,
-                    nchgKeep,
-                    d0,
-                    dsts,
-                    opstr,
-                    args,
-                    isrc,
-                    attrs,
-                    ins_2,
-                    fit61M
-                )
-            } else if (c2 == 115 && opstr == "l.select" && pairp(args) && pairp(args.1) && pairp(cddr(args))) {
-                return xaAirOptLSrSelect(
-                    insts,
-                    i,
-                    n,
-                    valtbl,
-                    blocks,
-                    tag0M,
-                    ci64M,
-                    cb1M,
-                    notB1M,
-                    defM,
-                    subst,
-                    ext1,
-                    tmpId,
-                    acc,
-                    chg,
-                    accKeep,
-                    nchgKeep,
-                    d0,
-                    dsts,
-                    args,
-                    ins_2,
-                    fit61M,
-                    allocM,
-                    fstore1
-                )
-            } else if (c2 == 122 && isI64 != nil && opstr == "l.zext" && pairp(args)) {
-                return xaAirOptLSrZext(
-                    insts,
-                    i,
-                    n,
-                    valtbl,
-                    blocks,
-                    tag0M,
-                    ci64M,
-                    cb1M,
-                    notB1M,
-                    defM,
-                    subst,
-                    ext1,
-                    tmpId,
-                    acc,
-                    chg,
-                    accKeep,
-                    nchgKeep,
-                    d0,
-                    dsts,
-                    args,
-                    facts,
-                    isrc,
-                    attrs,
-                    fit61M,
-                    allocM,
-                    fstore1
-                )
-            } else if (c2 == 115 && isI64 != nil && opstr == "l.sext" && pairp(args)) {
-                return xaAirOptLSrSext(
-                    insts,
-                    i,
-                    n,
-                    valtbl,
-                    blocks,
-                    tag0M,
-                    ci64M,
-                    cb1M,
-                    notB1M,
-                    defM,
-                    subst,
-                    ext1,
-                    tmpId,
-                    accKeep,
-                    nchgKeep,
-                    d0,
-                    args,
-                    fit61M,
-                    allocM,
-                    fstore1
-                )
-            } else if (c2 == 116 &&
-                opstr == "l.trunc" &&
-                pairp(args) &&
-                pairp(args.1) &&
-                xaAirVOpTag(nth(1, args)) == "var" &&
-                (defM.index(forKey: xaAirVOpArg1(nth(1, args))) != nil) &&
-                ({
-                    let zd = defM[xaAirVOpArg1(nth(1, args))]
-                    return (pairp(zd) && zd.0 == "zext-narrow" && nth(1, zd) == String(xaAirVParamType(dsts.0)))
-                }())) {
-                let orig_2 = nth(2, defM[xaAirVOpArg1(nth(1, args))])
-                return xaAirOptLSrInsts(
-                    insts,
-                    i + 1,
-                    n,
-                    valtbl,
-                    blocks,
-                    tag0M,
-                    ci64M,
-                    cb1M,
-                    notB1M,
-                    defM,
-                    subst.merging([d0: orig_2]) { _, new in new },
-                    ext1,
-                    tmpId,
-                    (chg != nil ? acc : xaAirOptGvnPrefix(insts, 0, i, nil)),
-                    true
-                )
-            } else if (olen == 5 && isI64 != nil && pairp(args) && (opstr == "l.ctz" || opstr == "l.not")) {
-                return xaAirOptLSrInsts(
-                    insts,
-                    i + 1,
-                    n,
-                    valtbl,
-                    blocks,
-                    tag0M,
-                    ci64M,
-                    cb1M,
-                    notB1M,
-                    defM.merging([d0: [(c2 == 99 ? "ctz" : "not"), nth(0, args)]]) { _, new in new },
-                    subst,
-                    ext1,
-                    tmpId,
-                    accKeep,
-                    nchgKeep
-                )
             } else {
-                return xaAirOptLSrInsts(
-                    insts,
-                    i + 1,
-                    n,
-                    valtbl,
-                    blocks,
-                    tag0M,
-                    ci64M,
-                    cb1M,
-                    notB1M,
-                    defM,
-                    subst,
-                    ext1,
-                    tmpId,
-                    accKeep,
-                    nchgKeep
-                )
+                let dty0 = xaAirVParamType(dsts.0)
+                let dty = (stringp(dty0) ? dty0 : String(dty0))
+                let isI64 = dty == "i64"
+                if (c2 == 118 && opstr == "l.val.bits" && pairp(args)) {
+                    return xaAirOptLSrValBits(
+                        insts,
+                        i,
+                        n,
+                        valtbl,
+                        blocks,
+                        tag0M,
+                        ci64M,
+                        cb1M,
+                        notB1M,
+                        defM,
+                        subst,
+                        ext1,
+                        tmpId,
+                        acc,
+                        chg,
+                        accKeep,
+                        nchgKeep,
+                        d0,
+                        dsts,
+                        args,
+                        xaAirInstFacts(ins_2),
+                        xaAirInstSrc(ins_2),
+                        xaAirInstAttrs(ins_2),
+                        ins_2,
+                        fit61M,
+                        allocM,
+                        fstore1
+                    )
+                } else if (c2 == 102 && opstr == "l.fix.word" && pairp(args)) {
+                    return xaAirOptLSrFixWord(
+                        insts,
+                        i,
+                        n,
+                        valtbl,
+                        blocks,
+                        tag0M,
+                        ci64M,
+                        cb1M,
+                        notB1M,
+                        defM,
+                        subst,
+                        ext1,
+                        tmpId,
+                        acc,
+                        chg,
+                        accKeep,
+                        nchgKeep,
+                        d0,
+                        dsts,
+                        op,
+                        args,
+                        xaAirInstFacts(ins_2),
+                        xaAirInstSrc(ins_2),
+                        xaAirInstAttrs(ins_2),
+                        ins_2,
+                        subChg_2,
+                        fit61M
+                    )
+                } else if (c2 == 98 && opstr == "l.bitcast" && pairp(args) && pairp(args.1)) {
+                    return xaAirOptLSrBitcast(
+                        insts,
+                        i,
+                        n,
+                        valtbl,
+                        blocks,
+                        tag0M,
+                        ci64M,
+                        cb1M,
+                        notB1M,
+                        defM,
+                        subst,
+                        ext1,
+                        tmpId,
+                        acc,
+                        chg,
+                        accKeep,
+                        nchgKeep,
+                        d0,
+                        dsts,
+                        dty,
+                        args,
+                        xaAirInstFacts(ins_2),
+                        xaAirInstSrc(ins_2),
+                        xaAirInstAttrs(ins_2),
+                        ins_2,
+                        fit61M,
+                        allocM,
+                        fstore1
+                    )
+                } else if (c2 == 97 && opstr == "l.alloc") {
+                    return xaAirOptLSrInsts(
+                        insts,
+                        i + 1,
+                        n,
+                        valtbl,
+                        blocks,
+                        tag0M,
+                        ci64M,
+                        cb1M,
+                        notB1M,
+                        defM,
+                        subst,
+                        [fit61M, (allocM == nil ? [:] : allocM).merging([d0: true]) { _, new in new }, fstore1],
+                        tmpId,
+                        accKeep,
+                        nchgKeep
+                    )
+                } else if (c2 == 116 &&
+                    opstr == "l.tag" &&
+                    pairp(args) &&
+                    pairp(args.1) &&
+                    xaAirVOpTag(nth(1, args)) == "imm-i") {
+                    return xaAirOptLSrInsts(
+                        insts,
+                        i + 1,
+                        n,
+                        valtbl,
+                        blocks,
+                        tag0M,
+                        ci64M,
+                        cb1M,
+                        notB1M,
+                        defM.merging([d0: ["tag", nth(0, args), xaAirVOpArg1(nth(1, args))]]) { _, new in new },
+                        subst,
+                        ext1,
+                        tmpId,
+                        accKeep,
+                        nchgKeep
+                    )
+                } else if (c2 == 108 && opstr == "l.load" && fstore1 != nil && dty == "f64" && pairp(args)) {
+                    return xaAirOptLSrF64Load(
+                        insts,
+                        i,
+                        n,
+                        valtbl,
+                        blocks,
+                        tag0M,
+                        ci64M,
+                        cb1M,
+                        notB1M,
+                        defM,
+                        subst,
+                        ext1,
+                        tmpId,
+                        acc,
+                        chg,
+                        accKeep,
+                        nchgKeep,
+                        d0,
+                        args,
+                        ins_2,
+                        fit61M,
+                        fstore1
+                    )
+                } else if (c2 == 108 &&
+                    isI64 != nil &&
+                    opstr == "l.load" &&
+                    pairp(cddr(args)) &&
+                    (xaAirOptLSrLenLoadFit61P(args, valtbl)) != nil) {
+                    return xaAirOptLSrInsts(
+                        insts,
+                        i + 1,
+                        n,
+                        valtbl,
+                        blocks,
+                        tag0M,
+                        ci64M,
+                        cb1M,
+                        notB1M,
+                        defM,
+                        subst,
+                        [fit61M.merging([d0: true]) { _, new in new }, allocM, fstore1],
+                        tmpId,
+                        accKeep,
+                        nchgKeep
+                    )
+                } else if (c2 == 108 && opstr == "l.loadx" && pairp(args)) {
+                    let facts = xaAirInstFacts(ins_2)
+                    let isrc = xaAirInstSrc(ins_2)
+                    let attrs = xaAirInstAttrs(ins_2)
+                    let lxf0 = xaAirOptLFoldLoadxInst(dsts, args, facts, isrc, attrs, ci64M)
+                    let lxf = (lxf0 == nil ? xaWordLFoldLoadxAdd(dsts, args, facts, isrc, attrs, defM) : lxf0)
+                    return xaAirOptLSrInsts(
+                        insts,
+                        i + 1,
+                        n,
+                        valtbl,
+                        blocks,
+                        tag0M,
+                        ci64M,
+                        cb1M,
+                        notB1M,
+                        defM,
+                        subst,
+                        ext1,
+                        tmpId,
+                        (lxf == nil ? accKeep : xaAirOptLSrAcc(insts, i, lxf, acc, chg, true)),
+                        (nchgKeep != nil || lxf != nil)
+                    )
+                } else if (c2 == 117 &&
+                    isI64 != nil &&
+                    (opstr == "l.udiv" || opstr == "l.urem" || opstr == "l.umulh") &&
+                    pairp(args) &&
+                    pairp(args.1) &&
+                    (xaAirVTypeIsP(xaAirVOpType(nth(0, args), valtbl), "i64")) != nil) {
+                    return xaAirOptLSrUnsignedDivrem(
+                        insts,
+                        i,
+                        n,
+                        valtbl,
+                        blocks,
+                        tag0M,
+                        ci64M,
+                        cb1M,
+                        notB1M,
+                        defM,
+                        subst,
+                        ext1,
+                        tmpId,
+                        acc,
+                        chg,
+                        accKeep,
+                        nchgKeep,
+                        d0,
+                        dsts,
+                        opstr,
+                        args,
+                        xaAirInstFacts(ins_2),
+                        xaAirInstSrc(ins_2),
+                        xaAirInstAttrs(ins_2),
+                        fit61M,
+                        allocM,
+                        fstore1
+                    )
+                } else if (c2 == 115 &&
+                    isI64 != nil &&
+                    (opstr == "l.sdiv" || opstr == "l.srem") &&
+                    pairp(args) &&
+                    pairp(args.1) &&
+                    (xaAirVTypeIsP(xaAirVOpType(nth(0, args), valtbl), "i64")) != nil) {
+                    return xaAirOptLSrSignedDivrem(
+                        insts,
+                        i,
+                        n,
+                        valtbl,
+                        blocks,
+                        tag0M,
+                        ci64M,
+                        cb1M,
+                        notB1M,
+                        defM,
+                        subst,
+                        ext1,
+                        tmpId,
+                        acc,
+                        chg,
+                        accKeep,
+                        nchgKeep,
+                        d0,
+                        dsts,
+                        opstr,
+                        args,
+                        xaAirInstFacts(ins_2),
+                        xaAirInstSrc(ins_2),
+                        xaAirInstAttrs(ins_2),
+                        fit61M,
+                        allocM,
+                        fstore1
+                    )
+                } else if (isI64 != nil && pairp(args) && pairp(args.1) && xaAirOptLBinOpP(opstr) != nil) {
+                    return xaAirOptLSrBinop(
+                        insts,
+                        i,
+                        n,
+                        valtbl,
+                        blocks,
+                        tag0M,
+                        ci64M,
+                        cb1M,
+                        notB1M,
+                        defM,
+                        subst,
+                        ext1,
+                        tmpId,
+                        acc,
+                        chg,
+                        accKeep,
+                        nchgKeep,
+                        d0,
+                        dsts,
+                        opstr,
+                        args,
+                        xaAirInstFacts(ins_2),
+                        xaAirInstSrc(ins_2),
+                        xaAirInstAttrs(ins_2),
+                        ins_2,
+                        fit61M,
+                        allocM,
+                        fstore1
+                    )
+                } else if (olen == 9 &&
+                    (c2 == 97 || c2 == 115 || c2 == 109) &&
+                    (opstr == "l.add.ovf" || opstr == "l.sub.ovf" || opstr == "l.mul.ovf") &&
+                    pairp(args) &&
+                    pairp(args.1)) {
+                    return xaAirOptLSrOverflow(
+                        insts,
+                        i,
+                        n,
+                        valtbl,
+                        blocks,
+                        tag0M,
+                        ci64M,
+                        cb1M,
+                        notB1M,
+                        defM,
+                        subst,
+                        ext1,
+                        tmpId,
+                        acc,
+                        chg,
+                        accKeep,
+                        nchgKeep,
+                        opstr,
+                        args,
+                        d0,
+                        dsts,
+                        ins_2,
+                        fit61M,
+                        allocM,
+                        fstore1
+                    )
+                } else if (pairp(args) && pairp(args.1) && xaAirOptLCmpOpP(opstr) != nil) {
+                    return xaAirOptLSrCompare(
+                        insts,
+                        i,
+                        n,
+                        valtbl,
+                        blocks,
+                        tag0M,
+                        ci64M,
+                        cb1M,
+                        notB1M,
+                        defM,
+                        subst,
+                        ext1,
+                        tmpId,
+                        acc,
+                        chg,
+                        accKeep,
+                        nchgKeep,
+                        d0,
+                        dsts,
+                        opstr,
+                        args,
+                        xaAirInstSrc(ins_2),
+                        xaAirInstAttrs(ins_2),
+                        ins_2,
+                        fit61M
+                    )
+                } else if (c2 == 115 && opstr == "l.select" && pairp(args) && pairp(args.1) && pairp(cddr(args))) {
+                    return xaAirOptLSrSelect(
+                        insts,
+                        i,
+                        n,
+                        valtbl,
+                        blocks,
+                        tag0M,
+                        ci64M,
+                        cb1M,
+                        notB1M,
+                        defM,
+                        subst,
+                        ext1,
+                        tmpId,
+                        acc,
+                        chg,
+                        accKeep,
+                        nchgKeep,
+                        d0,
+                        dsts,
+                        args,
+                        ins_2,
+                        fit61M,
+                        allocM,
+                        fstore1
+                    )
+                } else if (c2 == 122 && isI64 != nil && opstr == "l.zext" && pairp(args)) {
+                    return xaAirOptLSrZext(
+                        insts,
+                        i,
+                        n,
+                        valtbl,
+                        blocks,
+                        tag0M,
+                        ci64M,
+                        cb1M,
+                        notB1M,
+                        defM,
+                        subst,
+                        ext1,
+                        tmpId,
+                        acc,
+                        chg,
+                        accKeep,
+                        nchgKeep,
+                        d0,
+                        dsts,
+                        args,
+                        xaAirInstFacts(ins_2),
+                        xaAirInstSrc(ins_2),
+                        xaAirInstAttrs(ins_2),
+                        fit61M,
+                        allocM,
+                        fstore1
+                    )
+                } else if (c2 == 115 && isI64 != nil && opstr == "l.sext" && pairp(args)) {
+                    return xaAirOptLSrSext(
+                        insts,
+                        i,
+                        n,
+                        valtbl,
+                        blocks,
+                        tag0M,
+                        ci64M,
+                        cb1M,
+                        notB1M,
+                        defM,
+                        subst,
+                        ext1,
+                        tmpId,
+                        accKeep,
+                        nchgKeep,
+                        d0,
+                        args,
+                        fit61M,
+                        allocM,
+                        fstore1
+                    )
+                } else if (c2 == 116 &&
+                    opstr == "l.trunc" &&
+                    pairp(args) &&
+                    pairp(args.1) &&
+                    xaAirVOpTag(nth(1, args)) == "var" &&
+                    (defM.index(forKey: xaAirVOpArg1(nth(1, args))) != nil) &&
+                    ({
+                        let zd = defM[xaAirVOpArg1(nth(1, args))]
+                        return (pairp(zd) && zd.0 == "zext-narrow" && nth(1, zd) == dty)
+                    }())) {
+                    let orig_2 = nth(2, defM[xaAirVOpArg1(nth(1, args))])
+                    return xaAirOptLSrInsts(
+                        insts,
+                        i + 1,
+                        n,
+                        valtbl,
+                        blocks,
+                        tag0M,
+                        ci64M,
+                        cb1M,
+                        notB1M,
+                        defM,
+                        subst.merging([d0: orig_2]) { _, new in new },
+                        ext1,
+                        tmpId,
+                        (chg != nil ? acc : xaAirOptGvnPrefix(insts, 0, i, nil)),
+                        true
+                    )
+                } else if (olen == 5 && isI64 != nil && pairp(args) && (opstr == "l.ctz" || opstr == "l.not")) {
+                    return xaAirOptLSrInsts(
+                        insts,
+                        i + 1,
+                        n,
+                        valtbl,
+                        blocks,
+                        tag0M,
+                        ci64M,
+                        cb1M,
+                        notB1M,
+                        defM.merging([d0: [(c2 == 99 ? "ctz" : "not"), nth(0, args)]]) { _, new in new },
+                        subst,
+                        ext1,
+                        tmpId,
+                        accKeep,
+                        nchgKeep
+                    )
+                } else {
+                    return xaAirOptLSrInsts(
+                        insts,
+                        i + 1,
+                        n,
+                        valtbl,
+                        blocks,
+                        tag0M,
+                        ci64M,
+                        cb1M,
+                        notB1M,
+                        defM,
+                        subst,
+                        ext1,
+                        tmpId,
+                        accKeep,
+                        nchgKeep
+                    )
+                }
             }
         }
     }

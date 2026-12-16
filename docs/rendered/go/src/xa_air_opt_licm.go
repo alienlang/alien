@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 249 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 250 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -150,6 +150,13 @@ func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
 func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
+func alMapFold[A any, K comparable, V any](fn func(A, K, V) A, init A, m map[K]V) A {
+	acc := init
+	for k, v := range m {
+		acc = fn(acc, k, v)
+	}
+	return acc
+}
 func alPut(m any, k, v any) any {
 	if mp, ok := m.(map[any]any); ok {
 		out := make(map[any]any, len(mp)+1)
@@ -2085,14 +2092,18 @@ func xaAirOptLicmLvExits(es any, bm any, blocks any, blkidx any, body any, msub 
 	}
 }
 
-// Adds every key of `src` to the set `dst` unless `minus` holds it.
-func xaAirOptLicmLvUnion(ks any, src any, minus any, dst any) any {
-	if (ks == nil) {
+// Unions every key of `src` not in `minus` into `dst` via expected-O(|src|) unordered `map-fold` (zero `map-keys` sort).
+func xaAirOptLicmLvFoldDiff(src any, minus any, dst any) any {
+	if ((src == nil) || (alLen(src) == 0)) {
 		return dst
-	} else if (alHas(minus, alHead(ks)) || alHas(dst, alHead(ks))) {
-		return xaAirOptLicmLvUnion(alTail(ks), src, minus, dst)
 	} else {
-		return xaAirOptLicmLvUnion(alTail(ks), src, minus, alPut(dst, alHead(ks), true))
+		return alMapFold(func(d any, k any, _v any) any {
+			if (alHas(minus, k) || alHas(d, k)) {
+				return d
+			} else {
+				return alPut(d, k, true)
+			}
+		}, dst, src)
 	}
 }
 
@@ -2105,7 +2116,7 @@ func xaAirOptLicmLvOut(succs any, exits any, sums any, lin any, acc any) any {
 			exits,
 			sums,
 			lin,
-			func() any { if (li == nil) { return acc }; return xaAirOptLicmLvUnion(mapKeys(li), li, map[any]any{}, acc) }(),
+			func() any { if (li == nil) { return acc }; return xaAirOptLicmLvFoldDiff(li, map[any]any{}, acc) }(),
 		)
 	} else if (!(exits == nil)) {
 		eu := alGet(sums, alWrap((-1 - alHead(exits))))
@@ -2114,7 +2125,7 @@ func xaAirOptLicmLvOut(succs any, exits any, sums any, lin any, acc any) any {
 			alTail(exits),
 			sums,
 			lin,
-			func() any { if (eu == nil) { return acc }; return xaAirOptLicmLvUnion(mapKeys(eu), eu, map[any]any{}, acc) }(),
+			func() any { if (eu == nil) { return acc }; return xaAirOptLicmLvFoldDiff(eu, map[any]any{}, acc) }(),
 		)
 	} else {
 		return acc
@@ -2131,12 +2142,7 @@ func xaAirOptLicmLvPass(rbids any, sums any, lin any, chg any) any {
 		s := alGet(sums, b)
 		old := alGet(lin, b)
 		out := xaAirOptLicmLvOut(alVecRef(s, 2), alVecRef(s, 3), sums, lin, map[any]any{})
-		li := xaAirOptLicmLvUnion(
-			mapKeys(out),
-			out,
-			alVecRef(s, 1),
-			xaAirOptLicmLvUnion(mapKeys(alVecRef(s, 0)), alVecRef(s, 0), map[any]any{}, map[any]any{}),
-		)
+		li := xaAirOptLicmLvFoldDiff(out, alVecRef(s, 1), alVecRef(s, 0))
 		grew := ((old == nil) || (!(alLen(li) == alLen(old))))
 		return xaAirOptLicmLvPass(
 			alTail(rbids),
@@ -2252,6 +2258,29 @@ func xaAirOptLicmPkBack(insts any, i int64, hs any, msub any, valtbl any, pk any
 	}
 }
 
+// Adds every live-out key of map `out` directly into pressure counters `pk` via unordered `map-fold` (zero `map-keys` sort).
+// local
+func xaAirOptLicmPkAddMap(out any, valtbl any, pk any) any {
+	if ((out == nil) || (alLen(out) == 0)) {
+		return pk
+	} else {
+		return alMapFold(func(cur any, v any, _val any) any {
+			if alHas(alVecRef(cur, 0), v) {
+				return cur
+			} else {
+				c := xaAirOptLicmRclass(xaAirOptLicmTypeOf(v, valtbl))
+				return []any{
+					alPut(alVecRef(cur, 0), v, true),
+					func() any { if alEq(c, alSym("gp")) { return alWrap((alVecRef(cur, 1) + 1)) }; return alVecRef(cur, 1) }(),
+					func() any { if alEq(c, alSym("fp")) { return alWrap((alVecRef(cur, 2) + 1)) }; return alVecRef(cur, 2) }(),
+					alVecRef(cur, 3),
+					alVecRef(cur, 4),
+				}
+			}
+		}, pk, out)
+	}
+}
+
 // Peak GP/FP live counts `(gp . fp)` over the non-cold body blocks, from each block's live-out set backwards.
 func xaAirOptLicmPkBlks(bids any, bm any, blocks any, sums any, lin any, hs any, msub any, valtbl any, gpk int64, fpk int64) any {
 	if (bids == nil) {
@@ -2266,9 +2295,8 @@ func xaAirOptLicmPkBlks(bids any, bm any, blocks any, sums any, lin any, hs any,
 			out := xaAirOptLicmLvOut(alVecRef(s, 2), alVecRef(s, 3), sums, lin, map[any]any{})
 			term := xaAirBlkTerm(blk)
 			pk0 := xaAirOptLicmPkMark(
-				xaAirOptLicmPkAdd(
-					mapKeys(out),
-					map[any]any{},
+				xaAirOptLicmPkAddMap(
+					out,
 					valtbl,
 					xaAirOptLicmPkAdd(
 						func() any { if (term == nil) { return nil }; return xaAirOptLicmTermVars(xaAirTermArgs(term), nil) }(),

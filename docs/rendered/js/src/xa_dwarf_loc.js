@@ -2376,7 +2376,7 @@ function xaDwlClipOuter(done, nm, innerS, innerE, acc) {
  */
 function xaDwlResolveShadows(raws, seen, done) {
   if ((raws === null)) {
-    return done;
+    return reverse(done);
   } else {
     const it = head(raws);
     const nm = al_at(it, 0n);
@@ -2392,9 +2392,9 @@ function xaDwlResolveShadows(raws, seen, done) {
         al_at(it, 6n),
         true
       ];
-      return xaDwlResolveShadows(tail(raws), seen, append(done1, [nit]));
+      return xaDwlResolveShadows(tail(raws), seen, cons(nit, done1));
     } else {
-      return xaDwlResolveShadows(tail(raws), mapPut(seen, nm, true), append(done, [it]));
+      return xaDwlResolveShadows(tail(raws), mapPut(seen, nm, true), cons(it, done));
     }
   }
 }

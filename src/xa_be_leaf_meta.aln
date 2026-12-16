@@ -231,13 +231,23 @@
   (and (stringp b) (fx>= (string-length b) 4)
        (or (equal (substring b 0 4) (xa-dwc-bytes (list 70 76 69 127))) (equal (substring b 0 4) "(ali"))))
 
-;; Manifest text of bundle b: `(alien-leaf-manifest 1 (locals ...) (globals ...) (exts ...) (trelocs ...))`, each
-;; symbol `("name" sec off kind)` and each relocation `(off kind skind "name" addend)`.
+;; Manifest text of bundle b: `(alien-leaf-manifest 1 (locals ...) (globals ...) (exts ...) (trelocs ...) [(pad-ends ...)])`,
+;; each symbol `("name" sec off kind)`, each relocation `(off kind skind "name" addend)`, and each compiler-proven
+;; dead inter-function `(align16-pad)` entry `(entry_off pad_bytes)` sorted by `entry_off` (omitted when empty).
 (def xa-obj-leaf-manifest (b)
-  (bytes-concat
-    (list "(alien-leaf-manifest 1\n (locals" (xa-obj-leaf-mf-syms (xa-obj-b-locals b) nil) ")\n (globals"
-          (xa-obj-leaf-mf-syms (xa-obj-b-globals b) nil) ")\n (exts" (xa-obj-leaf-mf-strs (xa-obj-b-exts b) nil) ")\n (trelocs"
-          (xa-obj-leaf-mf-rels (xa-obj-b-trelocs b) nil) "))\n")))
+  (let ((pe (xa-obj-b-pad-ends b)))
+    (bytes-concat
+      (list "(alien-leaf-manifest 1\n (locals" (xa-obj-leaf-mf-syms (xa-obj-b-locals b) nil) ")\n (globals"
+            (xa-obj-leaf-mf-syms (xa-obj-b-globals b) nil) ")\n (exts" (xa-obj-leaf-mf-strs (xa-obj-b-exts b) nil) ")\n (trelocs"
+            (xa-obj-leaf-mf-rels (xa-obj-b-trelocs b) nil) ")"
+            (if (or (null pe) (fx= (map-len pe) 0))
+              ""
+              (cat "\n (pad-ends" (xa-obj-leaf-mf-pads (xa-macho-sort-ints-asc (map-keys pe)) pe nil) ")"))
+            ")\n"))))
+(def xa-obj-leaf-mf-pads (ks pe acc)
+  (if (null ks)
+    (bytes-concat (reverse acc))
+    (xa-obj-leaf-mf-pads (cdr ks) pe (cons (cat "\n  (" (str (car ks)) " " (str (get pe (car ks))) ")") acc))))
 (def xa-obj-leaf-mf-q (s) (cat "\"" (str s) "\""))
 (def xa-obj-leaf-mf-syms (ss acc)
   (if (null ss)

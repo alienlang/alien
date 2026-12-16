@@ -4392,7 +4392,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   const auto lo1 = xa_air_ra_ae_add_ecs(al_at_c<6>(blk), ps_m, lo0);
   const auto live_after = xa_air_ra_ae_bwd_scan(minsts, al_fx_sub(n, int64_t{1}), i0, lo1);
   const auto dset = al_if(((i_ae >= int64_t{0}) && (i_ae < n)), [&]() { return xa_air_ra_opnds_add_defs(al_at_c<2>(al_vec_ref(minsts, i_ae)), AlMap{}); }, [&]() { return AlMap{}; });
-  return xa_air_ra_chk_ae_live_locs(al_map_keys(live_after), dset, loc_map, vrep_m, AlMap{});
+  return xa_air_ra_chk_ae_live_locs_map(live_after, dset, loc_map, vrep_m);
 }
 
 /// True when any `h.arena.exit` in `ae-list` resides in a block carrying abnormal catch edges (slot 9 present).

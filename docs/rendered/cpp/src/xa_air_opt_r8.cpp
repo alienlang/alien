@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 211 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 213 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -398,6 +398,11 @@ template <typename T> inline bool al_is_f64(const T& x) {
   else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_f64(*x);
   else { (void)x; return false; }
 }
+template <typename T> inline bool al_is_map(const T& x) {
+  if constexpr (requires { typename std::decay_t<T>::mapped_type; }) { (void)x; return true; }
+  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_map(*x);
+  else { (void)x; return false; }
+}
 template <typename T> inline int64_t al_int(const T& x) {
   using D = std::decay_t<T>;
   if constexpr (std::is_integral_v<D> && !std::is_same_v<D, bool>) return static_cast<int64_t>(x);
@@ -570,12 +575,12 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 [[nodiscard]] AlVal xa_r8ml_scz_ok_p(auto al, auto vi, auto cz);
 [[nodiscard]] AlVal xa_r8ml_scz_zspan(std::vector<AlVal> zis, int64_t i, int64_t n, auto dst, int64_t mn, int64_t mx);
 [[nodiscard]] AlVal xa_r8ml_scz_apply(auto fn, std::vector<AlVal> blocks, int64_t al_i, int64_t vi_i, int64_t cz_i);
-[[nodiscard]] AlVal xa_r8ml_scz_merge_vi(std::vector<AlVal> vis, int64_t i, int64_t nv2, std::vector<AlVal> zis, int64_t j, int64_t nz, auto ld_h, auto st_h, auto rmap, auto acc);
+[[nodiscard]] AlVal xa_r8ml_scz_merge_vi(std::vector<AlVal> vis, int64_t i, int64_t nv2, std::vector<AlVal> zis, int64_t j, int64_t nz, auto ld_h, auto st_h, auto rmap, auto vt, auto taken, auto acc);
 [[nodiscard]] AlVal xa_r8ml_blk_defs_dead_p(std::vector<AlVal> insts, int64_t i, int64_t n, std::vector<AlVal> blocks, int64_t nb, auto skip);
 [[nodiscard]] AlVal xa_r8cp_subst_insts(std::vector<AlVal> insts, int64_t i, int64_t n, auto sm, auto acc);
 [[nodiscard]] AlVal xa_r8se_uses_insts(std::vector<AlVal> insts, int64_t i, int64_t n, auto vn, int64_t c);
 [[nodiscard]] AlVal xa_r8se_rw_insts(std::vector<AlVal> insts, int64_t i, int64_t n, auto sm, auto acc);
-[[nodiscard]] AlVal xa_r8se_splice_all(auto ubs, std::vector<AlVal> blocks, auto i0, auto i1, auto sn, auto an, int64_t tag);
+[[nodiscard]] AlVal xa_r8se_splice_all(auto ubs, std::vector<AlVal> blocks, auto i0, auto i1, auto sn, auto an, int64_t tag, auto vt, auto taken);
 [[nodiscard]] AlVal xa_r8ic_prune(auto xs, auto drop_m, int64_t oid, auto acc);
 [[nodiscard]] AlVal xa_air_rt_s_find_bar(auto s, int64_t i, int64_t n);
 [[nodiscard]] AlVal xa_air_rt_s_sum_inb_scan(auto atoms, auto a, auto b, auto n, auto w, auto fs);
@@ -5418,6 +5423,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       ld_h,
       st_h,
       AlMap{},
+      xa_air_fn_valtbl(fn),
+      AlMap{},
       nullptr
     );
     [[maybe_unused]] const auto _x_th_1 = xa_air_mk_blk(
@@ -5434,9 +5441,37 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
+/// Allocate a fresh SSA name `(cat pfx (str tag))` absent from `vt` and `taken`; returns `(list nm next-tag taken1)`.
+// local
+[[nodiscard]] AlVal xa_r8_fresh_var(std::string pfx, int64_t tag, auto vt, auto taken) {
+  const auto cand = al_cat(pfx, al_str(tag));
+  if ((al_is_map(vt) && al_has(vt, cand)) || al_has(taken, cand)) {
+    return xa_r8_fresh_var(pfx, al_fx_add(tag, int64_t{1}), vt, taken);
+  } else {
+    return al_list(cand, al_fx_add(tag, int64_t{1}), al_put(taken, cand, true));
+  }
+}
+
+/// Pick the smallest `tag >= tag0` whose `mlc<tag>_` and `mlz<tag>_` prefixes are absent from `vt` and `bidx`.
+// local
+[[nodiscard]] int64_t xa_r8ml_pick_tag(int64_t tag, auto vt, auto bidx) {
+  const auto s = al_str(tag);
+  const auto pc = al_cat("mlc", al_cat(s, "_"));
+  const auto pz = al_cat("mlz", al_cat(s, "_"));
+  if (((!al_is_map(vt)) ||
+      (al_truthy(xa_air_opt_bw_pfx_free_m(vt, pc)) && al_truthy(xa_air_opt_bw_pfx_free_m(vt, pz)))) &&
+    ((!al_is_map(bidx)) ||
+      (al_truthy(xa_air_opt_bw_pfx_free_m(bidx, pc)) &&
+        al_truthy(xa_air_opt_bw_pfx_free_m(bidx, pz))))) {
+    return tag;
+  } else {
+    return xa_r8ml_pick_tag(al_fx_add(tag, int64_t{1}), vt, bidx);
+  }
+}
+
 /// Splice `vis[0..nv2)`, then freshly-named copy of `zis[0..nz)`, then `ld-h`, `st-h` into one instruction vector.
 // local
-[[nodiscard]] AlVal xa_r8ml_scz_merge_vi(std::vector<AlVal> vis, int64_t i, int64_t nv2, std::vector<AlVal> zis, int64_t j, int64_t nz, auto ld_h, auto st_h, auto rmap, auto acc) {
+[[nodiscard]] AlVal xa_r8ml_scz_merge_vi(std::vector<AlVal> vis, int64_t i, int64_t nv2, std::vector<AlVal> zis, int64_t j, int64_t nz, auto ld_h, auto st_h, auto rmap, auto vt, auto taken, auto acc) {
   if (i < nv2) {
     return xa_r8ml_scz_merge_vi(
       vis,
@@ -5448,6 +5483,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       ld_h,
       st_h,
       rmap,
+      vt,
+      taken,
       al_cons(al_vec_ref(vis, i), acc)
     );
   } else if (j < nz) {
@@ -5455,7 +5492,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     const auto ds = xa_air_inst_dsts(zi);
     if (al_is_pair(ds) && al_is_null(al_tail(ds))) {
       const auto old = xa_air_v_dst_name(al_head(ds));
-      const auto nw = al_cat("scz_", old);
+      const auto fr = xa_r8_fresh_var(al_cat("scz_", al_cat(old, "_")), int64_t{0}, vt, taken);
+      const auto nw = al_nth(int64_t{0}, fr);
       const auto nzi = xa_air_mk_inst(
         al_list(al_list(nw, xa_air_v_param_type(al_head(ds)))),
         xa_air_inst_op(zi),
@@ -5474,6 +5512,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         ld_h,
         st_h,
         al_put(rmap, old, al_list(al_sym("var"), nw)),
+        vt,
+        al_nth(int64_t{2}, fr),
         al_cons(nzi, acc)
       );
     } else {
@@ -5487,6 +5527,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         ld_h,
         st_h,
         rmap,
+        vt,
+        taken,
         al_cons(zi, acc)
       );
     }
@@ -5508,7 +5550,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     const auto blocks = xa_air_fn_blocks(fn);
     const auto nb = al_len(blocks);
     const auto sc = xa_r8ml_scan_blks(blocks, int64_t{0}, nb, AlMap{}, AlMap{});
-    const auto nf = xa_r8ml_scan_round(fn, int64_t{0}, tag, al_head(sc), al_tail(sc));
+    const auto tag1 = xa_r8ml_pick_tag(tag, xa_air_fn_valtbl(fn), xa_air_fn_blkidx(fn));
+    const auto nf = xa_r8ml_scan_round(fn, int64_t{0}, tag1, al_head(sc), al_tail(sc));
     if (al_is_null(nf)) {
       if (al_truthy(chg)) {
         return xa_air_opt_l_fn_core(xa_air_opt_dce_fn(xa_r8ml_sched_copy_zero(fn)));
@@ -5516,7 +5559,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         return fn;
       }
     } else {
-      return xa_r8ml_rounds(nf, al_fx_add(tag, int64_t{1}), al_fx_sub(rem, int64_t{1}), true);
+      return xa_r8ml_rounds(nf, al_fx_add(tag1, int64_t{1}), al_fx_sub(rem, int64_t{1}), true);
     }
   }
 }
@@ -6532,13 +6575,17 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Prepend freshly-renamed copies of `(i-shr i-and)` into exclusive single-pred child `ub`, rewrite uses, and mark `cold`.
+/// Returns `(list blocks1 next-tag taken1)` with SSA names proven absent from `vt` and `taken`.
 // local
-[[nodiscard]] AlVal xa_r8se_splice_into(std::vector<AlVal> blocks, int64_t ub, auto i_shr, auto i_and, auto shr_nm, auto and_nm, auto tag) {
+[[nodiscard]] AlVal xa_r8se_splice_into(std::vector<AlVal> blocks, int64_t ub, auto i_shr, auto i_and, auto shr_nm, auto and_nm, int64_t tag, auto vt, auto taken) {
   const auto blk = al_vec_ref(blocks, ub);
   const auto iv = xa_air_blk_insts(blk);
   const auto tm = xa_air_blk_term(blk);
-  const auto ns = al_cat(shr_nm, al_cat("_sk", al_str(tag)));
-  const auto na = al_cat(and_nm, al_cat("_sk", al_str(tag)));
+  const auto fs = xa_r8_fresh_var(al_cat(shr_nm, "_sk"), tag, vt, taken);
+  const auto ns = al_nth(int64_t{0}, fs);
+  const auto fa = xa_r8_fresh_var(al_cat(and_nm, "_sk"), tag, vt, al_nth(int64_t{2}, fs));
+  const auto na = al_nth(int64_t{0}, fa);
+  const auto nt = al_if((al_nth(int64_t{1}, fs) > al_nth(int64_t{1}, fa)), [&]() { return al_nth(int64_t{1}, fs); }, [&]() { return al_nth(int64_t{1}, fa); });
   const auto i1 = xa_air_mk_inst(
     al_list(al_list(ns, "i64")),
     "l.shr",
@@ -6560,14 +6607,18 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   const auto ntm = al_if(al_is_null(tm), [&]() { return nullptr; }, [&]() { return xa_air_opt_subst_term(tm, sm); });
   const auto at = xa_air_blk_attrs(blk);
   const auto nat = al_if(al_truthy(xa_air_v_has_attr_p(at, "cold")), [&]() { return at; }, [&]() { return al_cons("cold", at); });
-  return al_vec_set(blocks, ub, xa_air_mk_blk(
-    xa_air_blk_id(blk),
-    xa_air_blk_name(blk),
-    xa_air_blk_params(blk),
-    niv,
-    ntm,
-    nat
-  ));
+  return al_list(
+    al_vec_set(blocks, ub, xa_air_mk_blk(
+      xa_air_blk_id(blk),
+      xa_air_blk_name(blk),
+      xa_air_blk_params(blk),
+      niv,
+      ntm,
+      nat
+    )),
+    nt,
+    al_nth(int64_t{2}, fa)
+  );
 }
 
 /// Substitute `sm` across `insts[i..n)` onto reversed prefix `acc`.
@@ -6586,12 +6637,13 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// True when every block in `ubs` is a single-pred non-loop block distinct from `src-b` (and not a loop-header).
+/// True when every block in `ubs` is a non-entry single-pred non-loop block distinct from `src-b`.
 // local
 [[nodiscard]] AlVal xa_r8se_ubs_ok_p(auto ubs, int64_t src_b, std::vector<AlVal> blocks, auto pc_m) {
   if (al_is_null(ubs)) {
     return true;
-  } else if ((al_head(ubs) == src_b) ||
+  } else if ((al_head(ubs) <= int64_t{0}) ||
+    (al_head(ubs) == src_b) ||
     al_truthy([&]() -> AlVal {
       const auto b = al_vec_ref(blocks, al_head(ubs));
       return al_or(
@@ -6660,15 +6712,15 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
             xa_air_blk_term(blk),
             xa_air_blk_attrs(blk)
           ));
-          const auto b1 = xa_r8se_splice_all(ubs, b0, i0, i1, sn, an, tag);
-          const auto nfn = xa_air_opt_rebuild_fn(fn, b1);
+          const auto sr = xa_r8se_splice_all(ubs, b0, i0, i1, sn, an, tag, xa_air_fn_valtbl(fn), AlMap{});
+          const auto nfn = xa_air_opt_rebuild_fn(fn, al_nth(int64_t{0}, sr));
           return xa_r8se_scan(
             nfn,
             xa_air_fn_blocks(nfn),
             al_fx_add(b, int64_t{1}),
             nb,
             pc_m,
-            al_fx_add(tag, int64_t{2})
+            al_nth(int64_t{1}, sr)
           );
         }
       }
@@ -6676,20 +6728,23 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Splice `(i0, i1)` into each target block in `ubs`.
+/// Splice `(i0, i1)` into each target block in `ubs`; returns `(list blocks1 next-tag taken1)`.
 // local
-[[nodiscard]] AlVal xa_r8se_splice_all(auto ubs, std::vector<AlVal> blocks, auto i0, auto i1, auto sn, auto an, int64_t tag) {
+[[nodiscard]] AlVal xa_r8se_splice_all(auto ubs, std::vector<AlVal> blocks, auto i0, auto i1, auto sn, auto an, int64_t tag, auto vt, auto taken) {
   if (al_is_null(ubs)) {
-    return blocks;
+    return al_list(blocks, tag, taken);
   } else {
+    const auto r = xa_r8se_splice_into(blocks, al_head(ubs), i0, i1, sn, an, tag, vt, taken);
     return xa_r8se_splice_all(
       al_tail(ubs),
-      xa_r8se_splice_into(blocks, al_head(ubs), i0, i1, sn, an, tag),
+      al_nth(int64_t{0}, r),
       i0,
       i1,
       sn,
       an,
-      al_fx_add(tag, int64_t{1})
+      al_nth(int64_t{1}, r),
+      vt,
+      al_nth(int64_t{2}, r)
     );
   }
 }
@@ -6974,7 +7029,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Scan blocks rewriting `(br cmp (blk-ref B_inc nil) (blk-ref B_join args-f))` into branchless `l.zext` + `l.add`.
 // local
-[[nodiscard]] AlVal xa_r8ic_scan(auto blocks, int64_t i, int64_t n, auto bidx, auto pc_m, auto drop_m, int64_t tag, auto acc, auto chg) {
+[[nodiscard]] AlVal xa_r8ic_scan(auto blocks, int64_t i, int64_t n, auto bidx, auto pc_m, auto vt, auto drop_m, int64_t tag, auto taken, auto acc, auto chg) {
   if (i >= n) {
     if (al_truthy(chg)) {
       return al_cons(xa_r8ic_prune(al_reverse(acc), drop_m, int64_t{0}, nullptr), true);
@@ -6992,8 +7047,10 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         n,
         bidx,
         pc_m,
+        vt,
         drop_m,
         tag,
+        taken,
         al_cons(blk, acc),
         chg
       );
@@ -7014,7 +7071,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
           return int64_t{-1};
         }
       }();
-      const auto m = al_if((tid >= int64_t{0}), [&]() { return xa_r8ic_match_arm(al_vec_ref(blocks, tid), fref); }, [&]() { return nullptr; });
+      const auto m = al_if((tid > int64_t{0}), [&]() { return xa_r8ic_match_arm(al_vec_ref(blocks, tid), fref); }, [&]() { return nullptr; });
       if (al_is_null(m)) {
         return xa_r8ic_scan(
           blocks,
@@ -7022,8 +7079,10 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
           n,
           bidx,
           pc_m,
+          vt,
           drop_m,
           tag,
+          taken,
           al_cons(blk, acc),
           chg
         );
@@ -7031,11 +7090,12 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         const auto v1 = al_nth(int64_t{0}, m);
         const auto v_op = al_nth(int64_t{1}, m);
         const auto args_t = al_nth(int64_t{2}, m);
-        const auto vz = al_cat("_r8ic_", al_str(tag));
+        const auto fr = xa_r8_fresh_var("_r8ic_", tag, vt, taken);
+        const auto vz = al_nth(int64_t{0}, fr);
         const auto i_z = xa_air_mk_inst(
           al_list(al_list(vz, "i64")),
           "l.zext",
-          al_list(c_op),
+          al_list(al_list(al_sym("imm-type"), "i64"), c_op),
           nullptr,
           nullptr,
           nullptr
@@ -7070,8 +7130,10 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
           n,
           bidx,
           pc_m,
+          vt,
           al_put(drop_m, tnm, true),
-          al_fx_add(tag, int64_t{1}),
+          al_nth(int64_t{1}, fr),
+          al_nth(int64_t{2}, fr),
           al_cons(nblk, acc),
           true
         );
@@ -7121,7 +7183,19 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     return fn;
   } else {
     const auto pc_m = al_tail(xa_r8ml_scan_blks(blocks, int64_t{0}, nb, AlMap{}, AlMap{}));
-    const auto r = xa_r8ic_scan(blocks, int64_t{0}, nb, bidx, pc_m, AlMap{}, int64_t{0}, nullptr, nullptr);
+    const auto r = xa_r8ic_scan(
+      blocks,
+      int64_t{0},
+      nb,
+      bidx,
+      pc_m,
+      xa_air_fn_valtbl(fn),
+      AlMap{},
+      int64_t{0},
+      AlMap{},
+      nullptr,
+      nullptr
+    );
     if (al_truthy(al_tail(r))) {
       return xa_air_opt_rebuild_fn(fn, al_head(r));
     } else {

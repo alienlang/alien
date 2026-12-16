@@ -1016,7 +1016,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Unions `lin[s] \ defs` for every successor `s` in `ss` into `acc`.
+/// Unions `lin[s] \ defs` for every successor `s` in `ss` into `acc` via unordered `map-fold` (zero `map-keys` sort).
 // local
 [[nodiscard]] AlVal xa_air_opt_loop_lsr_succs_in(auto ss, auto lin, auto defs, auto acc) {
   if (al_is_null(ss)) {
@@ -1027,7 +1027,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       al_tail(ss),
       lin,
       defs,
-      al_if(al_is_null(li), [&]() { return acc; }, [&]() { return xa_air_opt_licm_lv_union(al_map_keys(li), li, defs, acc); })
+      al_if(al_is_null(li), [&]() { return acc; }, [&]() { return xa_air_opt_licm_lv_fold_diff(li, defs, acc); })
     );
   }
 }

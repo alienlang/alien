@@ -1542,7 +1542,7 @@
              (na4 (xa-air-mk-inst (xa-air-inst-dsts a4) "l.ule" (list (nth 0 (xa-air-inst-args a4)) (list 'imm-i new-span)) nil nil nil))
              (nal (xa-air-mk-blk (xa-air-blk-id al) (xa-air-blk-name al) (xa-air-blk-params al)
                     (vec-set (vec-set ais 3 na3) 4 na4) (xa-air-blk-term al) (xa-air-blk-attrs al)))
-             (nvis (xa-r8ml-scz-merge-vi vis 0 (fx- nv 2) zis 0 nz ld-h st-h (map) nil)))
+             (nvis (xa-r8ml-scz-merge-vi vis 0 (fx- nv 2) zis 0 nz ld-h st-h (map) (xa-air-fn-valtbl fn) (map) nil)))
         (->>
           (xa-air-mk-blk (xa-air-blk-id vi) (xa-air-blk-name vi) (xa-air-blk-params vi)
             nvis (xa-air-blk-term cz) (xa-air-blk-attrs vi))
@@ -1550,20 +1550,38 @@
           (xa-air-opt-rebuild-fn fn)
           xa-air-opt-l-fn-core)))))
 
+;; Allocate a fresh SSA name `(cat pfx (str tag))` absent from `vt` and `taken`; returns `(list nm next-tag taken1)`.
+(def- xa-r8-fresh-var ((pfx str) (tag i64) vt taken)
+  (let ((cand (cat pfx (str tag))))
+    (if (or (and (mapp vt) (has vt cand)) (has taken cand))
+      (xa-r8-fresh-var pfx (fx+ tag 1) vt taken)
+      (list cand (fx+ tag 1) (put taken cand t)))))
+
+;; Pick the smallest `tag >= tag0` whose `mlc<tag>_` and `mlz<tag>_` prefixes are absent from `vt` and `bidx`.
+(def- xa-r8ml-pick-tag ((tag i64) vt bidx) -> i64
+  (let* ((s (str tag))
+         (pc (cat "mlc" (cat s "_")))
+         (pz (cat "mlz" (cat s "_"))))
+    (if (and (or (not (mapp vt)) (and (xa-air-opt-bw-pfx-free-m vt pc) (xa-air-opt-bw-pfx-free-m vt pz)))
+             (or (not (mapp bidx)) (and (xa-air-opt-bw-pfx-free-m bidx pc) (xa-air-opt-bw-pfx-free-m bidx pz))))
+      tag
+      (xa-r8ml-pick-tag (fx+ tag 1) vt bidx))))
+
 ;; Splice `vis[0..nv2)`, then freshly-named copy of `zis[0..nz)`, then `ld-h`, `st-h` into one instruction vector.
-(def- xa-r8ml-scz-merge-vi ((vis vec) (i i64) (nv2 i64) (zis vec) (j i64) (nz i64) ld-h st-h rmap acc)
+(def- xa-r8ml-scz-merge-vi ((vis vec) (i i64) (nv2 i64) (zis vec) (j i64) (nz i64) ld-h st-h rmap vt taken acc)
   (cond
-    ((fx< i nv2) (xa-r8ml-scz-merge-vi vis (fx+ i 1) nv2 zis j nz ld-h st-h rmap (cons (vec-ref vis i) acc)))
+    ((fx< i nv2) (xa-r8ml-scz-merge-vi vis (fx+ i 1) nv2 zis j nz ld-h st-h rmap vt taken (cons (vec-ref vis i) acc)))
     ((fx< j nz)
      (let* ((zi (xa-air-opt-subst-inst (vec-ref zis j) rmap))
             (ds (xa-air-inst-dsts zi)))
        (if (and (pairp ds) (null (cdr ds)))
          (let* ((old (xa-air-v-dst-name (car ds)))
-                (nw (cat "scz_" old))
+                (fr (xa-r8-fresh-var (cat "scz_" (cat old "_")) 0 vt taken))
+                (nw (nth 0 fr))
                 (nzi (xa-air-mk-inst (list (list nw (xa-air-v-param-type (car ds))))
                        (xa-air-inst-op zi) (xa-air-inst-args zi) (xa-air-inst-facts zi) (xa-air-inst-src zi) (xa-air-inst-attrs zi))))
-           (xa-r8ml-scz-merge-vi vis i nv2 zis (fx+ j 1) nz ld-h st-h (put rmap old (list 'var nw)) (cons nzi acc)))
-         (xa-r8ml-scz-merge-vi vis i nv2 zis (fx+ j 1) nz ld-h st-h rmap (cons zi acc)))))
+           (xa-r8ml-scz-merge-vi vis i nv2 zis (fx+ j 1) nz ld-h st-h (put rmap old (list 'var nw)) vt (nth 2 fr) (cons nzi acc)))
+         (xa-r8ml-scz-merge-vi vis i nv2 zis (fx+ j 1) nz ld-h st-h rmap vt taken (cons zi acc)))))
     (t (xa-air-list-to-vec (reverse (cons st-h (cons ld-h acc)))))))
 
 ;; Iterate `xa-r8ml-scan-round` up to `rem` times (scheduling copy+zero before `fn-core` merges block names).
@@ -1572,10 +1590,11 @@
     (if chg (xa-air-opt-l-fn-core (xa-air-opt-dce-fn (xa-r8ml-sched-copy-zero fn))) fn)
     (let* ((blocks (xa-air-fn-blocks fn)) (nb (vec-len blocks))
            (sc (xa-r8ml-scan-blks blocks 0 nb (map) (map)))
-           (nf (xa-r8ml-scan-round fn 0 tag (car sc) (cdr sc))))
+           (tag1 (xa-r8ml-pick-tag tag (xa-air-fn-valtbl fn) (xa-air-fn-blkidx fn)))
+           (nf (xa-r8ml-scan-round fn 0 tag1 (car sc) (cdr sc))))
       (if (null nf)
         (if chg (xa-air-opt-l-fn-core (xa-air-opt-dce-fn (xa-r8ml-sched-copy-zero fn))) fn)
-        (xa-r8ml-rounds nf (fx+ tag 1) (fx- rem 1) t)))))
+        (xa-r8ml-rounds nf (fx+ tag1 1) (fx- rem 1) t)))))
 
 ;; True when no instruction result in `insts[i..n)` is referenced outside `skip` blocks.
 (def- xa-r8ml-blk-defs-dead-p ((insts vec) (i i64) (n i64) (blocks vec) (nb i64) skip)
@@ -1928,9 +1947,14 @@
     (xa-r8se-uses-insts insts (fx+ i 1) n vn (xa-r8se-cnt-ops (xa-air-inst-args (vec-ref insts i)) vn c))))
 
 ;; Prepend freshly-renamed copies of `(i-shr i-and)` into exclusive single-pred child `ub`, rewrite uses, and mark `cold`.
-(def- xa-r8se-splice-into ((blocks vec) (ub i64) i-shr i-and shr-nm and-nm tag)
+;; Returns `(list blocks1 next-tag taken1)` with SSA names proven absent from `vt` and `taken`.
+(def- xa-r8se-splice-into ((blocks vec) (ub i64) i-shr i-and shr-nm and-nm (tag i64) vt taken)
   (let* ((blk (vec-ref blocks ub)) (iv (xa-air-blk-insts blk)) (tm (xa-air-blk-term blk))
-         (ns (cat shr-nm (cat "_sk" (str tag)))) (na (cat and-nm (cat "_sk" (str tag))))
+         (fs (xa-r8-fresh-var (cat shr-nm "_sk") tag vt taken))
+         (ns (nth 0 fs))
+         (fa (xa-r8-fresh-var (cat and-nm "_sk") tag vt (nth 2 fs)))
+         (na (nth 0 fa))
+         (nt (if (fx> (nth 1 fs) (nth 1 fa)) (nth 1 fs) (nth 1 fa)))
          (i1 (xa-air-mk-inst (list (list ns "i64")) "l.shr" (xa-air-inst-args i-shr) nil nil nil))
          (i2 (xa-air-mk-inst (list (list na "i64")) "l.and"
                (list (list 'var ns) (nth 1 (xa-air-inst-args i-and))) nil nil nil))
@@ -1939,19 +1963,20 @@
          (ntm (if (null tm) nil (xa-air-opt-subst-term tm sm)))
          (at (xa-air-blk-attrs blk))
          (nat (if (xa-air-v-has-attr-p at "cold") at (cons "cold" at))))
-    (vec-set blocks ub
-      (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk) niv ntm nat))))
+    (list (vec-set blocks ub
+            (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk) niv ntm nat))
+      nt (nth 2 fa))))
 
 ;; Substitute `sm` across `insts[i..n)` onto reversed prefix `acc`.
 (def- xa-r8se-rw-insts ((insts vec) (i i64) (n i64) sm acc)
   (if (fx>= i n) (xa-air-list-to-vec (reverse acc))
     (xa-r8se-rw-insts insts (fx+ i 1) n sm (cons (xa-air-opt-subst-inst (vec-ref insts i) sm) acc))))
 
-;; True when every block in `ubs` is a single-pred non-loop block distinct from `src-b` (and not a loop-header).
+;; True when every block in `ubs` is a non-entry single-pred non-loop block distinct from `src-b`.
 (def- xa-r8se-ubs-ok-p (ubs (src-b i64) (blocks vec) pc-m)
   (cond
     ((null ubs) t)
-    ((or (fx= (car ubs) src-b)
+    ((or (fx<= (car ubs) 0) (fx= (car ubs) src-b)
          (let ((b (vec-ref blocks (car ubs))))
            (or (xa-r8ml-lh-p b) (not (fx= (xa-r8ml-pc pc-m (xa-air-blk-name b)) 1)))))
      nil)
@@ -1986,14 +2011,15 @@
                 (let* ((niv (xa-r8se-rw-insts iv 2 ni (map) nil))
                        (b0 (vec-set blocks b (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk)
                                                niv (xa-air-blk-term blk) (xa-air-blk-attrs blk))))
-                       (b1 (xa-r8se-splice-all ubs b0 i0 i1 sn an tag))
-                       (nfn (xa-air-opt-rebuild-fn fn b1)))
-                  (xa-r8se-scan nfn (xa-air-fn-blocks nfn) (fx+ b 1) nb pc-m (fx+ tag 2)))))))))))
+                       (sr (xa-r8se-splice-all ubs b0 i0 i1 sn an tag (xa-air-fn-valtbl fn) (map)))
+                       (nfn (xa-air-opt-rebuild-fn fn (nth 0 sr))))
+                  (xa-r8se-scan nfn (xa-air-fn-blocks nfn) (fx+ b 1) nb pc-m (nth 1 sr)))))))))))
 
-;; Splice `(i0, i1)` into each target block in `ubs`.
-(def- xa-r8se-splice-all (ubs (blocks vec) i0 i1 sn an (tag i64))
-  (if (null ubs) blocks
-    (xa-r8se-splice-all (cdr ubs) (xa-r8se-splice-into blocks (car ubs) i0 i1 sn an tag) i0 i1 sn an (fx+ tag 1))))
+;; Splice `(i0, i1)` into each target block in `ubs`; returns `(list blocks1 next-tag taken1)`.
+(def- xa-r8se-splice-all (ubs (blocks vec) i0 i1 sn an (tag i64) vt taken)
+  (if (null ubs) (list blocks tag taken)
+    (let ((r (xa-r8se-splice-into blocks (car ubs) i0 i1 sn an tag vt taken)))
+      (xa-r8se-splice-all (cdr ubs) (nth 0 r) i0 i1 sn an (nth 1 r) vt (nth 2 r)))))
 
 ;; General-purpose pass sinking unused leading bitfield extracts out of branch headers into exclusive cold children.
 (def xa-air-opt-r8-sink-extract-fn (fn)
@@ -2126,31 +2152,32 @@
           nil)))))
 
 ;; Scan blocks rewriting `(br cmp (blk-ref B_inc nil) (blk-ref B_join args-f))` into branchless `l.zext` + `l.add`.
-(def- xa-r8ic-scan (blocks (i i64) (n i64) bidx pc-m drop-m (tag i64) acc chg)
+(def- xa-r8ic-scan (blocks (i i64) (n i64) bidx pc-m vt drop-m (tag i64) taken acc chg)
   (if (fx>= i n)
     (if chg (cons (xa-r8ic-prune (reverse acc) drop-m 0 nil) t) (cons blocks nil))
     (let* ((blk (vec-ref blocks i)) (bn (xa-air-blk-name blk)) (tm (xa-air-blk-term blk)))
       (if (or (has drop-m bn) (null tm) (not (equal (str (xa-air-term-op tm)) "br")))
-        (xa-r8ic-scan blocks (fx+ i 1) n bidx pc-m drop-m tag (cons blk acc) chg)
+        (xa-r8ic-scan blocks (fx+ i 1) n bidx pc-m vt drop-m tag taken (cons blk acc) chg)
         (let* ((tas (xa-air-term-args tm))
                (c-op (nth 0 tas)) (tref (nth 1 tas)) (fref (nth 2 tas))
                (tnm (xa-air-v-op-arg1 tref))
                (tid (if (and (null (xa-air-v-op-arg2 tref)) (has pc-m tnm) (fx= (get pc-m tnm) 1)
                              (not (equal tnm bn)) (has bidx tnm))
                       (get bidx tnm) -1))
-               (m (if (fx>= tid 0) (xa-r8ic-match-arm (vec-ref blocks tid) fref) nil)))
+               (m (if (fx> tid 0) (xa-r8ic-match-arm (vec-ref blocks tid) fref) nil)))
           (if (null m)
-            (xa-r8ic-scan blocks (fx+ i 1) n bidx pc-m drop-m tag (cons blk acc) chg)
+            (xa-r8ic-scan blocks (fx+ i 1) n bidx pc-m vt drop-m tag taken (cons blk acc) chg)
             (let* ((v1 (nth 0 m)) (v-op (nth 1 m)) (args-t (nth 2 m))
-                   (vz (cat "_r8ic_" (str tag)))
-                   (i-z (xa-air-mk-inst (list (list vz "i64")) "l.zext" (list c-op) nil nil nil))
+                   (fr (xa-r8-fresh-var "_r8ic_" tag vt taken))
+                   (vz (nth 0 fr))
+                   (i-z (xa-air-mk-inst (list (list vz "i64")) "l.zext" (list (list 'imm-type "i64") c-op) nil nil nil))
                    (i-a (xa-air-mk-inst (list (list v1 "i64")) "l.add" (list v-op (list 'var vz)) nil nil nil))
                    (iv (xa-air-blk-insts blk))
                    (niv (xa-air-opt-licm-vec-append iv 0 (vec-len iv) (list i-z i-a) nil))
                    (ntm (xa-air-mk-term "jump" (list (list 'blk-ref (xa-air-v-op-arg1 fref) args-t))
                           (xa-air-term-src tm) (xa-air-term-attrs tm)))
                    (nblk (xa-air-mk-blk (xa-air-blk-id blk) bn (xa-air-blk-params blk) niv ntm (xa-air-blk-attrs blk))))
-              (xa-r8ic-scan blocks (fx+ i 1) n bidx pc-m (put drop-m tnm t) (fx+ tag 1) (cons nblk acc) t))))))))
+              (xa-r8ic-scan blocks (fx+ i 1) n bidx pc-m vt (put drop-m tnm t) (nth 1 fr) (nth 2 fr) (cons nblk acc) t))))))))
 
 ;; Drop eliminated `B_inc` blocks in `drop-m` and renumber block IDs sequentially.
 (def- xa-r8ic-prune (xs drop-m (oid i64) acc)
@@ -2169,7 +2196,7 @@
             (xa-air-v-has-attr-p at "isr") (xa-air-opt-has-handler-p blocks 0 nb))
       fn
       (let* ((pc-m (cdr (xa-r8ml-scan-blks blocks 0 nb (map) (map))))
-             (r (xa-r8ic-scan blocks 0 nb bidx pc-m (map) 0 nil nil)))
+             (r (xa-r8ic-scan blocks 0 nb bidx pc-m (xa-air-fn-valtbl fn) (map) 0 (map) nil nil)))
         (if (cdr r) (xa-air-opt-rebuild-fn fn (car r)) fn)))))
 
 ;;; ---- Canonical sum-atom & loop-invariant helpers for Typed Alien-S DBM BCE ----

@@ -3858,6 +3858,7 @@ func xaFfiCstrVerifyOne(fn any, bsMask any, strMask any, fixMask any, fnLblMap a
 	if (alEq(sm, alSym("fail")) ||
 		alEq(bsm, alSym("fail")) ||
 		alEq(fmLocal, alSym("fail")) ||
+		(nth(8, st) == nil) ||
 		(!(alTruthy(xaBeX64LeafAllFixP(nth(5, st), sm))))) {
 		return alSym("fail")
 	} else {

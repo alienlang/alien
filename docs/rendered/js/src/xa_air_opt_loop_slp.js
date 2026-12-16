@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 208 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 211 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2227,32 +2227,49 @@ function xaAirOptLvMsGpairs(gs, rest, ps) {
   }
 }
 
-/** Value trees of every lane group of `gs`, appended in group order. */
-function xaAirOptLvMsTrees(gs, acc) {
+/** Value trees of every lane group of `gs`, collected in O(N) via `xa-rev-prepend` + `reverse`. */
+// local
+function xaAirOptLvMsTreesRev(gs, revAcc) {
   if ((gs === null)) {
-    return acc;
+    return reverse(revAcc);
   } else {
-    return xaAirOptLvMsTrees(tail(gs), append(acc, al_vec_ref(head(gs), 4n)));
+    return xaAirOptLvMsTreesRev(tail(gs), xaRevPrepend(al_vec_ref(head(gs), 4n), revAcc));
   }
 }
 
-/**
- * Lane groups `gs` with field 7 set: true when a single-latch group's vector no later group's value trees load, so
- * its stores may follow its own values at once (other vectors are proven distinct); two-latch groups store last.
- */
-function xaAirOptLvMsEarly(gs, mode, acc) {
-  if ((gs === null)) {
-    return reverse(acc);
+function xaAirOptLvMsTrees(gs, acc) {
+  const ts = xaAirOptLvMsTreesRev(gs, null);
+  if ((acc === null)) {
+    return ts;
   } else {
-    const gr = head(gs);
-    const ok = (
-      al_eq(mode, sym("s")) &&
-      al_bool((!(al_truthy(xaAirOptLvMmtRefP(
-        head(xaAirOptLvVtLeaves(xaAirOptLvMsTrees(tail(gs), null), null, null)),
-        al_vec_ref(gr, 2n)
-      )))))
+    return xaAppendFast(acc, ts);
+  }
+}
+
+/** Adds `(nth 1 leaf)` for every load leaf in `lds` to set `m`. */
+// local
+function xaAirOptLvMsLdsPut(lds, m) {
+  if ((lds === null)) {
+    return m;
+  } else {
+    return xaAirOptLvMsLdsPut(tail(lds), mapPut(m, nth(1n, head(lds)), true));
+  }
+}
+
+/** Backward suffix walk for `xa-air-opt-lv-ms-early`: O(G) total tree visits instead of O(G^2). */
+// local
+function xaAirOptLvMsEarlyRev(rgs, mode, later, acc) {
+  if ((rgs === null)) {
+    return acc;
+  } else {
+    const gr = head(rgs);
+    const ok = (al_eq(mode, sym("s")) && al_bool((!(later.has(al_vec_ref(gr, 2n))))));
+    const later1 = (
+      (al_eq(mode, sym("s")) && (!(tail(rgs) === null)))
+        ? xaAirOptLvMsLdsPut(head(xaAirOptLvVtLeaves(al_vec_ref(gr, 4n), null, null)), later)
+        : later
     );
-    return xaAirOptLvMsEarly(tail(gs), mode, cons(
+    return xaAirOptLvMsEarlyRev(tail(rgs), mode, later1, cons(
       [
         al_vec_ref(gr, 0n),
         al_vec_ref(gr, 1n),
@@ -2265,6 +2282,19 @@ function xaAirOptLvMsEarly(gs, mode, acc) {
       ],
       acc
     ));
+  }
+}
+
+/**
+ * Lane groups `gs` with field 7 set: true when a single-latch group's vector no later group's value trees load, so
+ * its stores may follow its own values at once (other vectors are proven distinct); two-latch groups store last.
+ */
+function xaAirOptLvMsEarly(gs, mode, acc) {
+  const res = xaAirOptLvMsEarlyRev(reverse(gs), mode, new Map(), null);
+  if ((acc === null)) {
+    return res;
+  } else {
+    return xaAppendFast(reverse(acc), res);
   }
 }
 

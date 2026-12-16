@@ -785,7 +785,7 @@ private fun xaAirOptGvnInsts(insts: List<Any?>, i: Long, n: Long, av: Any?, cold
             if (one != null &&
                 (facts == null ||
                     !((xaAirOptTagsHasP(facts, "unique")) != null || (xaAirOptTagsHasP(facts, "young")) != null)) &&
-                !(xaAirOptGvnSpecialAttrsP(attrs) != null)) {
+                (attrs == null || !(xaAirOptGvnSpecialAttrsP(attrs) != null))) {
                 when {
                     sbLoad != null -> {
                         xaAirOptGvnSandboxKey(iargs, attrs)
@@ -801,21 +801,28 @@ private fun xaAirOptGvnInsts(insts: List<Any?>, i: Long, n: Long, av: Any?, cold
                 null
             }
         }
-        val key = if (cold != null && xaAirOptGvnArithKeyP(key0) != null) null else key0
+        val key = if (cold != null && key0 != null && xaAirOptGvnArithKeyP(key0) != null) null else key0
         val subChg = (chg != null || !(orig == ins))
         if (key == null) {
+            val isAexit = op == "h.arena.exit"
+            val isSt = (!(hi != null) && attrs == null && (op == "l.store" || op == "l.storex"))
+            val lb1Ne = lb1.size > 0L
+            val barP = ((avNonempty != null || lb1Ne != null) &&
+                !(isAexit != null) &&
+                !(isSt != null) &&
+                (xaAirOptGvnBarrierP(op, attrs)) != null)
             val next = run {
                 when {
                     !(avNonempty != null) -> {
                         av
                     }
-                    op == "h.arena.exit" -> {
+                    isAexit != null -> {
                         xaAirOptGvnAvEmpty()
                     }
-                    (!(hi != null) && attrs == null && (op == "l.store" || op == "l.storex")) -> {
+                    isSt != null -> {
                         xaAirOptGvnFilterStore(av, op, xaAirInstArgs(ins), valtbl)
                     }
-                    (xaAirOptGvnBarrierP(op, attrs)) != null -> {
+                    barP != null -> {
                         xaAirOptGvnOnBarrier(op, attrs, av, vctx1, valtbl)
                     }
                     else -> {
@@ -849,7 +856,7 @@ private fun xaAirOptGvnInsts(insts: List<Any?>, i: Long, n: Long, av: Any?, cold
                 hi,
                 valtbl,
                 vctx1,
-                xaAirOptGvnLb1Next(op, attrs, lb1)
+                if (lb1Ne != null && (isAexit != null || isSt != null || barP != null)) emptyMap() else lb1
             )
         } else {
             val dst = dsts.first

@@ -717,21 +717,37 @@ fn xa_air_opt_gvn_insts(insts: Vec<Val>, i: i64, n: i64, av: Val, cold: Val, sub
                 (facts.is_none() ||
                     (!(al_truthy(&(xa_air_opt_tags_has_p(facts, "unique"))) ||
                         al_truthy(&(xa_air_opt_tags_has_p(facts, "young")))))) &&
-                (!al_truthy(&(xa_air_opt_gvn_special_attrs_p(attrs))))) {
+                (attrs.is_none() || (!al_truthy(&(xa_air_opt_gvn_special_attrs_p(attrs)))))) {
             (if al_truthy(&(sb_load)) { xa_air_opt_gvn_sandbox_key(iargs, attrs) } else { (if (vctx1.is_none() || ((nth(0, vctx1)).len() == 0)) { xa_air_opt_gvn_key(op, iargs, attrs, hi, valtbl) } else { xa_air_opt_gvn_key_ref(op, iargs, attrs, hi, valtbl, nth(0, vctx1)) }) })
         } else {
             None
         };
-        let key = if (al_truthy(&(cold)) && al_truthy(&(xa_air_opt_gvn_arith_key_p(key0)))) {
+        let key = if (al_truthy(&(cold)) && (!key0.is_none()) && al_truthy(&(xa_air_opt_gvn_arith_key_p(key0)))) {
             None
         } else {
             key0
         };
         let sub_chg = (if al_truthy(&(chg)) { chg } else { (!(al_eq(orig, ins))) });
         if key.is_none() {
-            let next = (if (!al_truthy(&(av_nonempty))) { av } else { (if (op == "h.arena.exit") { xa_air_opt_gvn_av_empty() } else { (if ((!al_truthy(&(hi))) && attrs.is_none() && ((op == "l.store") || (op == "l.storex"))) { xa_air_opt_gvn_filter_store(av, op, xa_air_inst_args(ins), valtbl) } else { (if al_truthy(&(xa_air_opt_gvn_barrier_p(op, attrs))) { xa_air_opt_gvn_on_barrier(op, attrs, av, vctx1, valtbl) } else { av }) }) }) });
+            let is_aexit = (op == "h.arena.exit");
+            let is_st = ((!al_truthy(&(hi))) && (attrs.is_none() && ((op == "l.store") || (op == "l.storex"))));
+            let lb1_ne = (lb1.len() > 0);
+            let bar_p = if al_truthy(&((if al_truthy(&(av_nonempty)) { av_nonempty } else { lb1_ne }))) {
+                if (!al_truthy(&(is_aexit))) {
+                    (if (!al_truthy(&(is_st))) { xa_air_opt_gvn_barrier_p(op, attrs) } else { None })
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let next = (if (!al_truthy(&(av_nonempty))) { av } else { (if al_truthy(&(is_aexit)) { xa_air_opt_gvn_av_empty() } else { (if al_truthy(&(is_st)) { xa_air_opt_gvn_filter_store(av, op, xa_air_inst_args(ins), valtbl) } else { (if al_truthy(&(bar_p)) { xa_air_opt_gvn_on_barrier(op, attrs, av, vctx1, valtbl) } else { av }) }) }) });
             let nacc = (if al_truthy(&(chg)) { cons(ins, acc) } else { (if al_truthy(&(sub_chg)) { cons(ins, xa_air_opt_gvn_prefix(insts, 0, i, None)) } else { None }) });
-            xa_air_opt_gvn_insts(insts, al_wrap((i + 1)), n, next, cold, subst, tests, nacc, sub_chg, hi, valtbl, vctx1, xa_air_opt_gvn_lb1_next(op, attrs, lb1))
+            xa_air_opt_gvn_insts(insts, al_wrap((i + 1)), n, next, cold, subst, tests, nacc, sub_chg, hi, valtbl, vctx1, if (al_truthy(&(lb1_ne)) && (al_truthy(&(is_aexit)) || al_truthy(&(is_st)) || al_truthy(&(bar_p)))) {
+                HashMap::new()
+            } else {
+                lb1
+            })
         } else {
             let dst = head(dsts);
             let name = xa_air_v_dst_name(dst);

@@ -2301,6 +2301,7 @@
          (fm-local (if (eq bsm 'fail) 'fail
                      (xa-be-x64-leaf-fm-fix fr (xa-be-x64-leaf-fm-init fr (map)) (fx+ (xa-list-len fr) 1)))))
     (if (or (eq sm 'fail) (eq bsm 'fail) (eq fm-local 'fail)
+            (null (nth 8 st))
             (not (xa-be-x64-leaf-all-fix-p (nth 5 st) sm)))
       'fail
       (let* ((bblks (nth 11 st))

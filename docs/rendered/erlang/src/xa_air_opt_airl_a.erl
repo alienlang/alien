@@ -1025,9 +1025,6 @@ xa_air_opt_l_sr_insts(Insts, I, N, Valtbl, Blocks, Tag0M, Ci64M, Cb1M, NotB1M, D
             Dsts = xa_air_inst_dsts(Ins),
             Iop = xa_air_inst_op(Ins),
             Iargs = xa_air_inst_args(Ins),
-            Ifacts = xa_air_inst_facts(Ins),
-            Isrc = xa_air_inst_src(Ins),
-            Iattrs = xa_air_inst_attrs(Ins),
             D0 = case (is_list(Dsts) andalso Dsts =/= []) of
                 true -> xa_air_v_dst_name(al_car(Dsts));
                 false -> nil
@@ -1055,9 +1052,9 @@ xa_air_opt_l_sr_insts(Insts, I, N, Valtbl, Blocks, Tag0M, Ci64M, Cb1M, NotB1M, D
                         Chg,
                         Iop,
                         Iargs,
-                        Ifacts,
-                        Isrc,
-                        Iattrs,
+                        xa_air_inst_facts(Ins),
+                        xa_air_inst_src(Ins),
+                        xa_air_inst_attrs(Ins),
                         Ins,
                         SubChg,
                         Fit61M,
@@ -1094,8 +1091,6 @@ xa_air_opt_l_sr_insts(Insts, I, N, Valtbl, Blocks, Tag0M, Ci64M, Cb1M, NotB1M, D
                         true -> Args0;
                         false -> [al_car(Args0), xa_air_opt_subst_op(Count1, Subst)]
                     end,
-                    Facts = Ifacts,
-                    Attrs = Iattrs,
                     SubChg_1 = case SubChg of
                         AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
                         _ ->
@@ -1103,7 +1098,7 @@ xa_air_opt_l_sr_insts(Insts, I, N, Valtbl, Blocks, Tag0M, Ci64M, Cb1M, NotB1M, D
                     end,
                     Ins_1 = case (Args =:= Args0) of
                         true -> Ins;
-                        false -> xa_air_mk_inst(Dsts, Op, Args, Facts, Isrc, Attrs)
+                        false -> xa_air_mk_inst(Dsts, Op, Args, xa_air_inst_facts(Ins), xa_air_inst_src(Ins), xa_air_inst_attrs(Ins))
                     end,
                     Fstore1 = case ((not (FstoreM =:= nil orelse FstoreM =:= [])) andalso
                         al_truthy(xa_air_opt_l_sr_kills_mem_p(Ins_1))) of
@@ -1114,17 +1109,14 @@ xa_air_opt_l_sr_insts(Insts, I, N, Valtbl, Blocks, Tag0M, Ci64M, Cb1M, NotB1M, D
                         true -> Ext;
                         false -> [Fit61M, AllocM, Fstore1]
                     end,
-                    AccKeep = xa_air_opt_l_sr_acc(Insts, I, Ins_1, Acc, Chg, SubChg_1),
+                    AccKeep = case al_truthy(Chg) of
+                        true -> al_cons(Ins_1, Acc);
+                        false -> case al_truthy(SubChg_1) of
+                            true -> al_cons(Ins_1, xa_air_opt_gvn_prefix(Insts, 0, I, nil));
+                            false -> nil
+                        end
+                    end,
                     NchgKeep = case Chg of AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2; _ -> SubChg_1 end,
-                    Dty0 = case (C0 =:= 108) of
-                        true -> xa_air_v_param_type(al_car(Dsts));
-                        false -> ""
-                    end,
-                    Dty = case is_list(Dty0) of
-                        true -> Dty0;
-                        false -> al_str(Dty0)
-                    end,
-                    IsI64 = (Dty =:= "i64"),
                     case (C0 =:= 104) of
                         true -> xa_air_opt_l_sr_high(
                             Insts,
@@ -1150,9 +1142,9 @@ xa_air_opt_l_sr_insts(Insts, I, N, Valtbl, Blocks, Tag0M, Ci64M, Cb1M, NotB1M, D
                             Opstr,
                             C2,
                             Args,
-                            Facts,
-                            Isrc,
-                            Attrs,
+                            xa_air_inst_facts(Ins_1),
+                            xa_air_inst_src(Ins_1),
+                            xa_air_inst_attrs(Ins_1),
                             Ins_1,
                             SubChg_1,
                             Fit61M,
@@ -1209,7 +1201,13 @@ xa_air_opt_l_sr_insts(Insts, I, N, Valtbl, Blocks, Tag0M, Ci64M, Cb1M, NotB1M, D
                                     AccKeep,
                                     NchgKeep
                                 );
-                                false -> case ((C2 =:= 118) andalso (Opstr =:= "l.val.bits") andalso (is_list(Args) andalso Args =/= [])) of
+                                false -> Dty0 = xa_air_v_param_type(al_car(Dsts)),
+                                Dty = case is_list(Dty0) of
+                                    true -> Dty0;
+                                    false -> al_str(Dty0)
+                                end,
+                                IsI64 = (Dty =:= "i64"),
+                                case ((C2 =:= 118) andalso (Opstr =:= "l.val.bits") andalso (is_list(Args) andalso Args =/= [])) of
                                     true -> xa_air_opt_l_sr_val_bits(
                                         Insts,
                                         I,
@@ -1231,9 +1229,9 @@ xa_air_opt_l_sr_insts(Insts, I, N, Valtbl, Blocks, Tag0M, Ci64M, Cb1M, NotB1M, D
                                         D0,
                                         Dsts,
                                         Args,
-                                        Facts,
-                                        Isrc,
-                                        Attrs,
+                                        xa_air_inst_facts(Ins_1),
+                                        xa_air_inst_src(Ins_1),
+                                        xa_air_inst_attrs(Ins_1),
                                         Ins_1,
                                         Fit61M,
                                         AllocM,
@@ -1262,9 +1260,9 @@ xa_air_opt_l_sr_insts(Insts, I, N, Valtbl, Blocks, Tag0M, Ci64M, Cb1M, NotB1M, D
                                             Dsts,
                                             Op,
                                             Args,
-                                            Facts,
-                                            Isrc,
-                                            Attrs,
+                                            xa_air_inst_facts(Ins_1),
+                                            xa_air_inst_src(Ins_1),
+                                            xa_air_inst_attrs(Ins_1),
                                             Ins_1,
                                             SubChg_1,
                                             Fit61M
@@ -1295,9 +1293,9 @@ xa_air_opt_l_sr_insts(Insts, I, N, Valtbl, Blocks, Tag0M, Ci64M, Cb1M, NotB1M, D
                                                 Dsts,
                                                 Dty,
                                                 Args,
-                                                Facts,
-                                                Isrc,
-                                                Attrs,
+                                                xa_air_inst_facts(Ins_1),
+                                                xa_air_inst_src(Ins_1),
+                                                xa_air_inst_attrs(Ins_1),
                                                 Ins_1,
                                                 Fit61M,
                                                 AllocM,
@@ -1402,7 +1400,10 @@ xa_air_opt_l_sr_insts(Insts, I, N, Valtbl, Blocks, Tag0M, Ci64M, Cb1M, NotB1M, D
                                                                 NchgKeep
                                                             );
                                                             false -> case ((C2 =:= 108) andalso (Opstr =:= "l.loadx") andalso (is_list(Args) andalso Args =/= [])) of
-                                                                true -> Lxf0 = xa_air_opt_l_fold_loadx_inst(Dsts, Args, Facts, Isrc, Attrs, Ci64M),
+                                                                true -> Facts = xa_air_inst_facts(Ins_1),
+                                                                Isrc = xa_air_inst_src(Ins_1),
+                                                                Attrs = xa_air_inst_attrs(Ins_1),
+                                                                Lxf0 = xa_air_opt_l_fold_loadx_inst(Dsts, Args, Facts, Isrc, Attrs, Ci64M),
                                                                 Lxf = case (Lxf0 =:= nil orelse Lxf0 =:= []) of
                                                                     true -> xa_word_l_fold_loadx_add(Dsts, Args, Facts, Isrc, Attrs, DefM);
                                                                     false -> Lxf0
@@ -1459,9 +1460,9 @@ xa_air_opt_l_sr_insts(Insts, I, N, Valtbl, Blocks, Tag0M, Ci64M, Cb1M, NotB1M, D
                                                                         Dsts,
                                                                         Opstr,
                                                                         Args,
-                                                                        Facts,
-                                                                        Isrc,
-                                                                        Attrs,
+                                                                        xa_air_inst_facts(Ins_1),
+                                                                        xa_air_inst_src(Ins_1),
+                                                                        xa_air_inst_attrs(Ins_1),
                                                                         Fit61M,
                                                                         AllocM,
                                                                         Fstore1
@@ -1494,9 +1495,9 @@ xa_air_opt_l_sr_insts(Insts, I, N, Valtbl, Blocks, Tag0M, Ci64M, Cb1M, NotB1M, D
                                                                             Dsts,
                                                                             Opstr,
                                                                             Args,
-                                                                            Facts,
-                                                                            Isrc,
-                                                                            Attrs,
+                                                                            xa_air_inst_facts(Ins_1),
+                                                                            xa_air_inst_src(Ins_1),
+                                                                            xa_air_inst_attrs(Ins_1),
                                                                             Fit61M,
                                                                             AllocM,
                                                                             Fstore1
@@ -1527,9 +1528,9 @@ xa_air_opt_l_sr_insts(Insts, I, N, Valtbl, Blocks, Tag0M, Ci64M, Cb1M, NotB1M, D
                                                                                 Dsts,
                                                                                 Opstr,
                                                                                 Args,
-                                                                                Facts,
-                                                                                Isrc,
-                                                                                Attrs,
+                                                                                xa_air_inst_facts(Ins_1),
+                                                                                xa_air_inst_src(Ins_1),
+                                                                                xa_air_inst_attrs(Ins_1),
                                                                                 Ins_1,
                                                                                 Fit61M,
                                                                                 AllocM,
@@ -1592,8 +1593,8 @@ xa_air_opt_l_sr_insts(Insts, I, N, Valtbl, Blocks, Tag0M, Ci64M, Cb1M, NotB1M, D
                                                                                         Dsts,
                                                                                         Opstr,
                                                                                         Args,
-                                                                                        Isrc,
-                                                                                        Attrs,
+                                                                                        xa_air_inst_src(Ins_1),
+                                                                                        xa_air_inst_attrs(Ins_1),
                                                                                         Ins_1,
                                                                                         Fit61M
                                                                                     );
@@ -1653,9 +1654,9 @@ xa_air_opt_l_sr_insts(Insts, I, N, Valtbl, Blocks, Tag0M, Ci64M, Cb1M, NotB1M, D
                                                                                                 D0,
                                                                                                 Dsts,
                                                                                                 Args,
-                                                                                                Facts,
-                                                                                                Isrc,
-                                                                                                Attrs,
+                                                                                                xa_air_inst_facts(Ins_1),
+                                                                                                xa_air_inst_src(Ins_1),
+                                                                                                xa_air_inst_attrs(Ins_1),
                                                                                                 Fit61M,
                                                                                                 AllocM,
                                                                                                 Fstore1
@@ -1696,7 +1697,7 @@ xa_air_opt_l_sr_insts(Insts, I, N, Valtbl, Blocks, Tag0M, Ci64M, Cb1M, NotB1M, D
                                                                                                         Zd = maps:get(xa_air_v_op_arg1(al_nth(1, Args)), DefM, nil),
                                                                                                         ((is_list(Zd) andalso Zd =/= []) andalso
                                                                                                             (al_car(Zd) =:= 'zext-narrow') andalso
-                                                                                                            (al_nth(1, Zd) =:= al_str(xa_air_v_param_type(al_car(Dsts)))))
+                                                                                                            (al_nth(1, Zd) =:= Dty))
                                                                                                     end)) of
                                                                                                     true -> Orig_1 = al_nth(2, maps:get(xa_air_v_op_arg1(al_nth(1, Args)), DefM, nil)),
                                                                                                     xa_air_opt_l_sr_insts(
