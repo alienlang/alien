@@ -8,17 +8,13 @@
   ;; Narrows an erased reader value only after validating its representation.
   (def- (narrow a b) ((x a)) -> b (let ((y (if (eq 0 1) 0 x))) y))
 
-  ;; Inline finite test; calling the exported b/finite? would box its f64 argument for every particle (inline).
+  ;; Inline finite test; calling the exported b/finite? would box its f64 argument for every particle.
   (defmacro fin? (x) `(let ((x# ,x)) (f64= (f64- x# x#) 0.0)))
 
-  ;; Inline non-strict comparison that is false on NaN, mirroring b/ge? without a boxed call (inline).
+  ;; Inline non-strict comparison that is false on NaN, mirroring b/ge? without a boxed call.
   (defmacro ge? (x y) `(let ((x# ,x) (y# ,y)) (or (f64> x# y#) (f64= x# y#))))
 
-  ;; True when every lane of v[i..n) is finite; an unboxed local copy of b/finite-vector?.
-  (def- fin-vec? ((v f64-vec) (i i64) (n i64)) -> bool
-    (cond ((fx>= i n) t) ((fin? (f64-vec-ref v i)) (fin-vec? v (fx+ i 1) n)) (t nil)))
-
-  ;; Narrow an already-bounded u64 shift result (< 2^60) to i64 without boxing.
+  ;; Narrow an already-bounded u64 result (< 2^60) to i64 without boxing.
   (defmacro u64-fix (x) `(let ((u# ,x)) (if (fixnump u#) (fx+ u# 0) 0)))
 
   ;; Inline Stafford-13 finalizer producing the exact top 60 bits of SplitMix64 state (h, l) via native u64 ALU.
@@ -29,37 +25,45 @@
             (z3# (u64-xor z2# (u64-shr z2# 31))))
        (u64-fix (u64-shr z3# 4))))
 
+  ;; Inline Stafford-13 finalizer on an already-unpacked raw u64 word.
+  (defmacro sm-mix60-u64 (z)
+    `(let* ((z1# (u64* (u64-xor ,z (u64-shr ,z 30)) 13787848793156543929))
+            (z2# (u64* (u64-xor z1# (u64-shr z1# 27)) 10723151780598845931)))
+       (u64-fix (u64-shr (u64-xor z2# (u64-shr z2# 31)) 4))))
+
   ;; Inline reflected half-open uniform (1 - u, u in [0, 1)) from 60 output bits (exact multiply by 2^-53).
   (defmacro bits-unif-m (b) `(f64- 1.0 (f64* (f64 (fxshr ,b 7)) 1.1102230246251565e-16)))
 
-  ;; One SplitMix64 step of the high half from (h, lo), where lo = l + 2135587861 is the unmasked low sum.
-  (defmacro step-hi (h lo) `(fxand (fx+ (fx+ ,h 2654435769) (fxshr ,lo 32)) 4294967295))
+  ;; True when every lane of v[i..n) is finite (4x unrolled branchless check per block).
+  (def- fin-vec? ((v &f64-vec) (i i64) (n i64)) -> bool
+    (cond
+      ((fx<= (fx+ i 4) n)
+       (let* ((a0 (f64-vec-ref v i)) (a1 (f64-vec-ref v (fx+ i 1)))
+              (a2 (f64-vec-ref v (fx+ i 2))) (a3 (f64-vec-ref v (fx+ i 3))))
+         (if (f64= (f64+ (f64+ (f64- a0 a0) (f64- a1 a1)) (f64+ (f64- a2 a2) (f64- a3 a3))) 0.0)
+           (fin-vec? v (fx+ i 4) n) nil)))
+      ((fx< i n) (if (fin? (f64-vec-ref v i)) (fin-vec? v (fx+ i 1) n) nil))
+      (t t)))
 
-  ;; Same reflected uniform as b/rng-uniform, rebuilt from the fixnum b/rng-bits60 without cross-module f64 boxing.
-  (def- unif ((s b/BayesRng)) -> f64 (f64- 1.0 (f64* (f64 (fxshr (b/rng-bits60 s) 7)) 1.1102230246251565e-16)))
+  ;; Same reflected uniform as b/rng-uniform, rebuilt from the fixnum b/rng-bits60 without cross-module boxing.
+  (def- unif ((s b/BayesRng)) -> f64 (bits-unif-m (b/rng-bits60 s)))
 
   ;; Caps adaptive stages and the number of invariant kernel steps per particle.
   (struct SmcOptions (max-stages int) (moves int) (ess-fraction f64) (scale f64))
   ;; Reports row-major particles, log evidence, temperature path (including zero), and stage ESS.
   (type SmcFit (tuple f64-vec f64 f64-vec f64-vec))
   (type Density (fn (f64-vec) f64))
-  ;; Caches the two densities separately so scheduling never reevaluates a model.
+  ;; Caches the two densities separately for HMC trajectory endpoints.
   (struct Particle (x f64-vec) (prior f64) (ll f64))
-  (type Initialize (fn (f64-vec) (r/Result Particle str)))
-  (type Advance (fn (Particle f64 b/BayesRng) (r/Result (pair Particle b/BayesRng) str)))
-  (type Kernel (fn (i64 f64) Advance))
-  ;; Carries a fixed kernel and its model independently of its current temperature.
-  (struct Model (initialize Initialize) (n i64) (moves i64) (advance Advance))
   ;; Preserves both valid gradients and the original, separately cached log densities.
   (type HmcEval (pair Particle (pair f64-vec f64-vec)))
   ;; Caches the tempered gradient for the next half-kick.
   (struct Phase (particle Particle) (p f64-vec) (grad f64-vec))
-  ;; Stores a feasible temperature and the first two moments of the centered weights.
-  (struct Weights (beta f64) (sum f64) (square f64))
   ;; Holds immutable scheduling bounds for the stage loop.
   (struct Schedule (cap i64) (count i64) (floor f64))
-  ;; The random-walk kernel's densities and proposal scale, run without per-move closures when on is true.
-  (struct Walk (prior Density) (like Density) (scale f64) (on bool))
+  ;; Holds immutable SMC parameters for both RW (hmc-steps = 0) and HMC (hmc-steps > 0) flat-bank execution.
+  (struct SmcCfg (prior Density) (like Density) (gprior b/GaussianTarget) (glike b/GaussianTarget)
+                 (hmc-steps i64) (scale f64) (moves i64) (n i64) (sch Schedule))
 
   ;; Validates a bounded tuning policy without evaluating the model.
   (def- fields? ((stages int) (moves int) (ess f64) (scale f64)) -> bool
@@ -87,261 +91,198 @@
            (b/fits? (fx/ cells n) cap work)
            (b/fits? (fx* (fx/ cells n) cap) (fx+ 45 (fx* n (fx+ 3 (fx* cost moves)))) work))))
 
-  ;; Copies one contiguous particle row out of the flat caller-owned bank.
-  (def- from-row! ((v f64-vec) (at0 i64) (j i64) (n i64) (out !f64-vec)) -> f64-vec
+  ;; Copies one contiguous slice src[at0..at0+n) into out[dst0..dst0+n) (out param-0 __pwf + AVX2).
+  (def- copy-row! ((out !f64-vec) (src &f64-vec) (dst0 i64) (at0 i64) (j i64) (n i64)) -> !f64-vec
     (if (fx>= j n) out
-      (from-row! v at0 (fx+ j 1) n (f64-vec-set out j (f64-vec-ref v (fx+ at0 j))))))
+      (copy-row! (f64-vec-set out (fx+ dst0 j) (f64-vec-ref src (fx+ at0 j))) src dst0 at0 (fx+ j 1) n)))
+
+  ;; Copies a contiguous prefix src[0..n) into a fresh f64-vec (out param-0 __pwf + AVX2).
+  (def- slice-copy! ((out !f64-vec) (src &f64-vec) (j i64) (n i64)) -> f64-vec
+    (if (fx>= j n) out
+      (slice-copy! (f64-vec-set out j (f64-vec-ref src j)) src (fx+ j 1) n)))
 
   ;; Distinguishes a legitimate zero likelihood from NaN or positive infinity.
   (def- log-mass? ((x f64)) -> bool (or (fin? x) (f64= x (f64/ -1.0 0.0))))
 
-  ;; Evaluates the initial bank drawn by the caller from the normalized prior.
-  (def- prior-bank! ((model Model) (flat f64-vec) (i i64) (k i64) (out (!vec Particle))) -> (r/Result (vec Particle) str)
-    (if (fx= i k) (r/Ok out)
-      (let* ((n (model-n model)) (q (from-row! flat (fx* i n) 0 n (f64-vec-make n 0.0))))
-        (match (funcall (model-initialize model) q)
-          ((r/Err msg) (r/Err msg))
-          ((r/Ok x) (prior-bank! model flat (fx+ i 1) k (put out i x)))))))
-
-  ;; Checks the initial densities used by the gradient-free kernel.
-  (def- rw-initialize ((prior Density) (like Density)) -> Initialize
-    (lambda ((q f64-vec)) -> (r/Result Particle str)
-      (let ((p (funcall prior q)) (ll (funcall like q)))
-        (if (and (fin? p) (log-mass? ll)) (r/Ok (make-Particle q p ll))
-          (r/Err "smc: invalid prior draw or log likelihood")))))
-
-  ;; Copies every particle's cached log likelihood into flat lanes once per stage, so each tempering pass reads
-  ;; one vector instead of k particle records.
-  (def- lls! ((xs (vec Particle)) (i i64) (k i64) (out !f64-vec)) -> f64-vec
-    (if (fx>= i k) out (lls! xs (fx+ i 1) k (f64-vec-set out i (particle-ll (at xs i))))))
-
-  ;; Finds the centering constant for the next importance update.
-  (def- max-ll ((lls f64-vec) (i i64) (k i64) (hi f64)) -> f64
+  ;; Finds the centering constant for the next importance update (AVX2 max reduction).
+  (def- max-ll ((lls &f64-vec) (i i64) (k i64) (hi f64)) -> f64
     (if (fx>= i k) hi
       (let ((v (f64-vec-ref lls i))) (max-ll lls (fx+ i 1) k (if (f64> v hi) v hi)))))
+
+  ;; Precomputes centered diffs[i] = lls[i] - peak once per stage (out param-0 __pwf + AVX2).
+  (def- fill-diffs! ((diffs !f64-vec) (lls &f64-vec) (peak f64) (i i64) (k i64)) -> !f64-vec
+    (if (fx>= i k) diffs
+      (fill-diffs! (f64-vec-set diffs i (f64- (f64-vec-ref lls i) peak)) lls peak (fx+ i 1) k)))
+
+  ;; True when every finite ll[i] yields a finite ll[i] - peak (avoids per-particle fallback branch in moments).
+  (def- diffs-safe? ((lls &f64-vec) (diffs &f64-vec) (i i64) (k i64)) -> bool
+    (cond
+      ((fx>= i k) t)
+      ((or (fin? (f64-vec-ref diffs i)) (not (fin? (f64-vec-ref lls i)))) (diffs-safe? lls diffs (fx+ i 1) k))
+      (t nil)))
 
   ;; Computes exp(delta*(ell-peak)) for lane j, scaling first if subtracting finite extremes overflowed.
   (defmacro weight-m (lls j peak delta)
     `(let* ((ll# (f64-vec-ref ,lls ,j)) (diff# (f64- ll# ,peak)))
        (m/exp (if (fin? diff#) (f64* ,delta diff#) (f64- (f64* ,delta ll#) (f64* ,delta ,peak))))))
 
-  ;; Accumulates the two centered weight moments used by ESS and the log-evidence increment.
-  (def- moments ((lls f64-vec) (i i64) (k i64) (peak f64) (delta f64) (beta f64) (s f64) (ss f64)) -> Weights
-    (if (fx>= i k) (make-Weights beta s ss)
+  ;; Accumulates centered weights and derivatives (S1, S2, T1, T2) over safe diffs for Newton-bisection.
+  (def- moments-deriv ((diffs &f64-vec) (i i64) (k i64) (delta f64)
+                       (s1 f64) (s2 f64) (t1 f64) (t2 f64)) -> (values f64 f64 f64 f64)
+    (if (fx>= i k) (values s1 s2 t1 t2)
+      (let* ((d (f64-vec-ref diffs i)) (arg (f64* delta d)))
+        (if (f64< arg -746.0)
+          (moments-deriv diffs (fx+ i 1) k delta s1 s2 t1 t2)
+          (let* ((w (m/exp arg)) (w2 (f64* w w)))
+            (moments-deriv diffs (fx+ i 1) k delta
+              (f64+ s1 w) (f64+ s2 w2) (f64+ t1 (f64* d w)) (f64+ t2 (f64* d w2))))))))
+
+  ;; Fills final resampling weights wts[0..k) and writes (S1, S2) into wts[k..k+1] (param-0 __pwf).
+  (def- fill-wts-fast! ((wts !f64-vec) (diffs &f64-vec) (delta f64) (i i64) (k i64)
+                        (s1 f64) (s2 f64)) -> !f64-vec
+    (if (fx>= i k) (f64-vec-set (f64-vec-set wts k s1) (fx+ k 1) s2)
+      (let* ((arg (f64* delta (f64-vec-ref diffs i)))
+             (w (if (f64< arg -746.0) 0.0 (m/exp arg))))
+        (fill-wts-fast! (f64-vec-set wts i w) diffs delta (fx+ i 1) k (f64+ s1 w) (f64+ s2 (f64* w w))))))
+
+  ;; Overflow-safe weight fill wts[0..k) and writes (S1, S2) into wts[k..k+1] (param-0 __pwf).
+  (def- fill-wts-safe! ((wts !f64-vec) (lls &f64-vec) (peak f64) (delta f64) (i i64) (k i64)
+                        (s1 f64) (s2 f64)) -> !f64-vec
+    (if (fx>= i k) (f64-vec-set (f64-vec-set wts k s1) (fx+ k 1) s2)
       (let ((w (weight-m lls i peak delta)))
-        (moments lls (fx+ i 1) k peak delta beta (f64+ s w) (f64+ ss (f64* w w))))))
+        (fill-wts-safe! (f64-vec-set wts i w) lls peak delta (fx+ i 1) k (f64+ s1 w) (f64+ s2 (f64* w w))))))
 
-  ;; Uses the scale-invariant particle ESS formula.
-  (def- ess ((w Weights)) -> f64
-    (f64/ (f64* (weights-sum w) (weights-sum w)) (weights-square w)))
+  ;; Accumulates the two centered weight moments for the overflow-safe bisection fallback.
+  (def- moments-safe ((lls &f64-vec) (i i64) (k i64) (peak f64) (delta f64) (s f64) (ss f64)) -> (values f64 f64)
+    (if (fx>= i k) (values s ss)
+      (let ((w (weight-m lls i peak delta)))
+        (moments-safe lls (fx+ i 1) k peak delta (f64+ s w) (f64+ ss (f64* w w))))))
 
-  ;; Bisects in beta, retaining only a feasible positive step when the full step falls short.
-  (def- bisect ((lls f64-vec) (k i64) (peak f64) (beta f64) (floor f64)
-                 (lo Weights) (hi f64) (left i64)) -> Weights
-    (let* ((lb (weights-beta lo)) (mid (f64* 0.5 (f64+ lb hi))))
-      (if (or (fx= left 0) (f64= mid lb) (f64= mid hi)) lo
-        (let ((w (moments lls 0 k peak (f64- mid beta) mid 0.0 0.0)))
-          (if (ge? (ess w) floor) (bisect lls k peak beta floor w hi (fx- left 1))
-            (bisect lls k peak beta floor lo mid (fx- left 1)))))))
+  ;; Safeguarded Newton-bisection solving ESS(b) = floor over [lo, hi] to 2^-40 accuracy in ~6 evaluations.
+  (def- solve-newton ((diffs &f64-vec) (k i64) (beta f64) (floor f64)
+                      (lo f64) (hi f64) (cur f64) (left i64)) -> f64
+    (if (or (fx<= left 0) (not (f64> (f64- hi lo) 9.094947017729282e-13)) (f64= cur lo) (f64= cur hi))
+      lo
+      (bind ((s1 f64) (s2 f64) (t1 f64) (t2 f64)) (moments-deriv diffs 0 k (f64- cur beta) 0.0 0.0 0.0 0.0)
+        (let* ((ok (ge? (f64/ (f64* s1 s1) s2) floor))
+               (nlo (if ok cur lo)) (nhi (if ok hi cur)))
+          (if (not (f64> (f64- nhi nlo) 9.094947017729282e-13)) nlo
+            (let* ((fv (f64- (f64* s1 s1) (f64* floor s2)))
+                   (df (f64* 2.0 (f64- (f64* s1 t1) (f64* floor t2))))
+                   (step (if (and (fin? df) (f64< df 0.0)) (f64/ fv df) (f64/ 0.0 0.0)))
+                   (cand (f64- cur step))
+                   (mid (f64* 0.5 (f64+ nlo nhi)))
+                   (tol 9.094947017729282e-13)
+                   (nxt (cond
+                          ((not (and (fin? cand) (f64> cand nlo) (f64< cand nhi))) mid)
+                          ((and ok (f64< (f64- cand nlo) tol))
+                           (let ((p (f64+ nlo tol))) (if (f64< p nhi) p mid)))
+                          ((and (not ok) (f64< (f64- nhi cand) tol))
+                           (let ((p (f64- nhi tol))) (if (f64> p nlo) p mid)))
+                          (t cand))))
+              (solve-newton diffs k beta floor nlo nhi nxt (fx- left 1))))))))
 
-  ;; Closes at exactly beta=1 whenever the weight ESS permits it.
-  (def- choose ((lls f64-vec) (k i64) (peak f64) (beta f64) (floor f64)) -> Weights
-    (let ((full (moments lls 0 k peak (f64- 1.0 beta) 1.0 0.0 0.0)))
-      (if (ge? (ess full) floor) full
-        (bisect lls k peak beta floor (make-Weights beta (f64 k) (f64 k)) 1.0 40))))
+  ;; Overflow-safe bisection fallback when extreme finite ll - peak overflowed.
+  (def- solve-bisect ((lls &f64-vec) (k i64) (peak f64) (beta f64) (floor f64)
+                      (lo f64) (hi f64) (left i64)) -> f64
+    (let ((mid (f64* 0.5 (f64+ lo hi))))
+      (if (or (fx<= left 0) (f64= mid lo) (f64= mid hi)) lo
+        (bind ((s1 f64) (s2 f64)) (moments-safe lls 0 k peak (f64- mid beta) 0.0 0.0)
+          (if (ge? (f64/ (f64* s1 s1) s2) floor)
+            (solve-bisect lls k peak beta floor mid hi (fx- left 1))
+            (solve-bisect lls k peak beta floor lo mid (fx- left 1)))))))
 
-  ;; Traverses the systematic resampling CDF once, sharing immutable rows until mutation.
-  (def- resample! ((xs (vec Particle)) (lls f64-vec) (k i64) (peak f64) (delta f64) (spacing f64) (sum f64) (u f64)
-                    (i i64) (j i64) (cdf f64) (out (!vec Particle))) -> (vec Particle)
+  ;; Chooses next beta <= 1.0 meeting ESS >= floor and populates wts[0..k), wts[k]=S1, wts[k+1]=S2, wts[k+2]=next.
+  (def- choose-wts! ((wts !f64-vec) (diffs &f64-vec) (lls &f64-vec) (safe bool)
+                     (k i64) (peak f64) (beta f64) (floor f64)) -> !f64-vec
+    (let* (((w1 !f64-vec) (if safe (fill-wts-fast! wts diffs (f64- 1.0 beta) 0 k 0.0 0.0)
+                            (fill-wts-safe! wts lls peak (f64- 1.0 beta) 0 k 0.0 0.0)))
+           (s1 (f64-vec-ref w1 k)) (s2 (f64-vec-ref w1 (fx+ k 1))))
+      (if (ge? (f64/ (f64* s1 s1) s2) floor)
+        (f64-vec-set w1 (fx+ k 2) 1.0)
+        (let ((b1 (if safe (solve-newton diffs k beta floor beta 1.0 (f64* 0.5 (f64+ beta 1.0)) 40)
+                    (solve-bisect lls k peak beta floor beta 1.0 40))))
+          (if (not (f64> (f64- b1 beta) 0.0))
+            (f64-vec-set (f64-vec-set (f64-vec-set w1 k (f64 k)) (fx+ k 1) (f64 k)) (fx+ k 2) beta)
+            (let (((w2 !f64-vec) (if safe (fill-wts-fast! w1 diffs (f64- b1 beta) 0 k 0.0 0.0)
+                                  (fill-wts-safe! w1 lls peak (f64- b1 beta) 0 k 0.0 0.0))))
+              (f64-vec-set w2 (fx+ k 2) b1)))))))
+
+  ;; Computes systematic resampling ancestor indices idx[0..k) in one O(k) __pwf pass over cached weights wts.
+  (def- resample-idx! ((idx !i32-vec) (wts &f64-vec) (k i64) (spacing f64) (sum f64) (u f64)
+                       (i i64) (j i64) (cdf f64)) -> !i32-vec
     (cond
-      ((fx>= i k) out)
+      ((fx>= i k) idx)
       ((and (fx< (fx+ j 1) k) (f64< cdf sum) (ge? (f64* (f64+ (f64 i) u) spacing) cdf))
-       (resample! xs lls k peak delta spacing sum u i (fx+ j 1) (f64+ cdf (weight-m lls (fx+ j 1) peak delta)) out))
-      (t
-       (resample! xs lls k peak delta spacing sum u (fx+ i 1) j cdf (put out i (at xs j))))))
+       (let ((j1 (fx+ j 1)))
+         (resample-idx! idx wts k spacing sum u i j1 (f64+ cdf (f64-vec-ref wts j1)))))
+      (t (resample-idx! (i32-vec-set idx i j) wts k spacing sum u (fx+ i 1) j cdf))))
 
-  ;; Uses symmetric Gaussian random-walk proposals with fixed scale at each beta (two RNG words per lane).
-  (def- propose ((x f64-vec) (scale f64) (s b/BayesRng)) -> (pair f64-vec b/BayesRng) (b/rng-normal-axpy x scale s))
+  ;; Gathers scalar lanes dst[i] = src[idx[i]] (param-0 __pwf, zero bounds check inside loop).
+  (def- gather-f64! ((dst !f64-vec) (src &f64-vec) (idx &i32-vec) (i i64) (k i64)) -> !f64-vec
+    (if (fx>= i k) dst
+      (gather-f64! (f64-vec-set dst i (f64-vec-ref src (i32-vec-ref idx i))) src idx (fx+ i 1) k)))
+
+  ;; Gathers arbitrary-dimension particle rows dst[i*n..] = src[idx[i]*n..] (param-0 __pwf).
+  (def- gather-rows! ((dst !f64-vec) (src &f64-vec) (idx &i32-vec) (i i64) (k i64) (n i64)) -> !f64-vec
+    (if (fx>= i k) dst
+      (gather-rows! (copy-row! dst src (fx* i n) (fx* (i32-vec-ref idx i) n) 0 n) src idx (fx+ i 1) k n)))
 
   ;; Computes the finite-model log density change with an overflow-safe likelihood scaling fallback.
-  (def- density-ratio ((x Particle) (p f64) (ll f64) (beta f64)) -> f64
-    (let* ((d (f64- ll (particle-ll x)))
-           (dl (if (fin? d) (f64* beta d) (f64- (f64* beta ll) (f64* beta (particle-ll x))))))
-      (f64+ (f64- p (particle-prior x)) dl)))
+  (def- density-ratio-f ((old-p f64) (old-ll f64) (p f64) (ll f64) (beta f64)) -> f64
+    (let* ((d (f64- ll old-ll))
+           (dl (if (fin? d) (f64* beta d) (f64- (f64* beta ll) (f64* beta old-ll)))))
+      (f64+ (f64- p old-p) dl)))
 
-  ;; Applies a log-space Hastings decision with an optional kinetic energy correction (skips log(u) when ratio > 0).
-  (def- metropolis ((prior Density) (like Density) (x Particle) (q f64-vec) (beta f64)
-                     (ke f64) (s b/BayesRng)) -> (r/Result Particle str)
-    (if (not (fin-vec? q 0 (f64-vec-len q))) (r/Ok x)
+  ;; Advances SplitMix64 state (h, l) by steps words via native u64 multiply-add.
+  (def- advance-u64 ((h i64) (l i64) (steps i64)) -> (values i64 i64)
+    (let ((z (u64+ (u64-or (u64-shl h 32) l) (u64* (u64 steps) 11400714819323198485))))
+      (values (u64-fix (u64-shr z 32)) (u64-fix (u64-and z 4294967295)))))
+
+  ;; Evaluates one RW-MH move returning (rc new-p new-ll) without allocating Particle or Result.
+  (def- rw-decide ((prior Density) (like Density) (q f64-vec) (n i64)
+                   (cp f64) (cl f64) (beta f64) (h i64) (l i64)) -> (values i64 f64 f64)
+    (if (not (fin-vec? q 0 n)) (values 0 cp cl)
       (let ((p (funcall prior q)))
         (cond
-          ((not (log-mass? p)) (r/Err "smc: nonfinite proposal log prior"))
-          ((not (fin? p)) (r/Ok x))
+          ((not (log-mass? p)) (values 1 cp cl))
+          ((not (fin? p)) (values 0 cp cl))
           (t (let ((ll (funcall like q)))
                (cond
-                 ((not (log-mass? ll)) (r/Err "smc: nonfinite proposal log likelihood"))
-                 ((not (fin? ll)) (r/Ok x))
-                 (t (let ((ratio (f64+ (density-ratio x p ll beta) ke)))
+                 ((not (log-mass? ll)) (values 2 cp cl))
+                 ((not (fin? ll)) (values 0 cp cl))
+                 (t (let ((ratio (density-ratio-f cp cl p ll beta)))
                       (cond
-                        ((or (f64> ratio 0.0) (f64> ratio (m/log (unif s)))) (r/Ok (make-Particle q p ll)))
-                        ((f64= ratio ratio) (r/Ok x))
-                        (t (r/Err "smc: indeterminate Metropolis ratio"))))))))))))
+                        ((or (f64> ratio 0.0)
+                             (f64> ratio (b/fast-log-unit (bits-unif-m (sm-mix60-m h l)))))
+                         (values 4 p ll))
+                        ((f64= ratio ratio) (values 0 cp cl))
+                        (t (values 3 cp cl))))))))))))
 
-  ;; Creates a symmetric Gaussian random-walk update with one accept word per move.
-  (def- rw-kernel ((prior Density) (like Density)) -> Kernel
-    (lambda ((n i64) (scale f64)) -> Advance
-      (lambda ((x Particle) (beta f64) (s b/BayesRng)) -> (r/Result (pair Particle b/BayesRng) str)
-        (let ((q (propose (particle-x x) scale s)))
-          (match (metropolis prior like x (car q) beta 0.0 (cdr q))
-            ((r/Err msg) (r/Err msg))
-            ((r/Ok y) (r/Ok (cons y (b/rng-next (cdr q))))))))))
+  ;; Applies left RW-MH moves to one particle keeping its latest accepted vector in register (zero Particle allocs).
+  (def- rw-moves-one ((prior Density) (like Density) (scale f64) (beta f64)
+                      (src &f64-vec) (src-off i64) (has-cur bool) (cur f64-vec)
+                      (cp f64) (cl f64) (h i64) (l i64) (n i64) (left i64))
+      -> (values i64 bool f64-vec f64 f64 i64 i64)
+    (if (fx<= left 0) (values 0 has-cur cur cp cl h l)
+      (let ((q (if has-cur
+                 (b/normal-axpy-at! (f64-vec-make n 0.0) cur 0 scale h l)
+                 (b/normal-axpy-at! (f64-vec-make n 0.0) src src-off scale h l))))
+        (bind ((h2 i64) (l2 i64)) (advance-u64 h l (fx+ (fxshl n 1) 1))
+          (bind ((rc i64) (np f64) (nl f64)) (rw-decide prior like q n cp cl beta h2 l2)
+            (cond
+              ((fx= rc 4) (rw-moves-one prior like scale beta src src-off t q np nl h2 l2 n (fx- left 1)))
+              ((fx= rc 0) (rw-moves-one prior like scale beta src src-off has-cur cur cp cl h2 l2 n (fx- left 1)))
+              (t (values rc has-cur cur cp cl h2 l2))))))))
 
-  ;; Fills proposal q[j] = x[j] + scale * z_j and fuses finiteness check (returns empty f64-vec if any lane nonfinite).
-  (def- walk! ((x f64-vec) (scale f64) (h i64) (l i64) (j i64) (n i64) (zchk f64) (out !f64-vec)) -> f64-vec
-    (if (fx>= j n) (if (f64= zchk 0.0) out (f64-vec-make 0 0.0))
-      (let* ((lo1 (fx+ l 2135587861)) (h1 (step-hi h lo1)) (l1 (fxand lo1 4294967295))
-             (lo2 (fx+ l1 2135587861)) (h2 (step-hi h1 lo2)) (l2 (fxand lo2 4294967295))
-             (z (f64* (f64sqrt (f64* -2.0 (m/log (bits-unif-m (sm-mix60-m h1 l1)))))
-                  (m/cos (f64* 6.283185307179586 (bits-unif-m (sm-mix60-m h2 l2))))))
-             (qi (f64+ (f64-vec-ref x j) (f64* scale z))))
-        (walk! x scale h2 l2 (fx+ j 1) n (f64+ zchk (f64- qi qi)) (f64-vec-set out j qi)))))
+  ;; Maps an unboxed RW-MH error code back to the exact contract error message.
+  (def- rw-err-msg ((rc i64)) -> str
+    (case rc
+      (1 "smc: nonfinite proposal log prior")
+      (2 "smc: nonfinite proposal log likelihood")
+      (else "smc: indeterminate Metropolis ratio")))
 
-  ;; Advances SplitMix64 state (h, l) by steps words (0 <= steps <= 2^26, so no product leaves the fixnum range) as
-  ;; one exact 64-bit add of steps * gamma, without allocating a PropRng.
-  (def- skip ((h i64) (l i64) (steps i64)) -> (values i64 i64)
-    (let ((lo (fx+ l (fx* steps 2135587861))))
-      (values (fxand (fx+ (fx+ h (fx* steps 2654435769)) (fxshr lo 32)) 4294967295) (fxand lo 4294967295))))
-
-  ;; The Metropolis decision of rw-kernel for proposal q (short-circuits ratio > 0 to skip ~50% of m/log calls).
-  (def- walk-decide ((w Walk) (x Particle) (q f64-vec) (beta f64) (h i64) (l i64)) -> (r/Result Particle str)
-    (if (fx= (f64-vec-len q) 0) (r/Ok x)
-      (let ((p (funcall (walk-prior w) q)))
-        (cond
-          ((not (log-mass? p)) (r/Err "smc: nonfinite proposal log prior"))
-          ((not (fin? p)) (r/Ok x))
-          (t (let ((ll (funcall (walk-like w) q)))
-               (cond
-                 ((not (log-mass? ll)) (r/Err "smc: nonfinite proposal log likelihood"))
-                 ((not (fin? ll)) (r/Ok x))
-                 (t (let ((ratio (f64+ (density-ratio x p ll beta) 0.0)))
-                      (cond
-                        ((or (f64> ratio 0.0) (f64> ratio (m/log (bits-unif-m (sm-mix60-m h l)))))
-                         (r/Ok (make-Particle q p ll)))
-                        ((f64= ratio ratio) (r/Ok x))
-                        (t (r/Err "smc: indeterminate Metropolis ratio"))))))))))))
-
-  ;; Inline SplitMix64 normal draw macro from raw u64 state words z1, z2 (zero loop overhead, single mix eval).
-  (defmacro sm-norm-u64 (z1 z2)
-    `(let* ((a1# (u64* (u64-xor ,z1 (u64-shr ,z1 30)) 13787848793156543929))
-            (a2# (u64* (u64-xor a1# (u64-shr a1# 27)) 10723151780598845931))
-            (b1# (u64-fix (u64-shr (u64-xor a2# (u64-shr a2# 31)) 4)))
-            (c1# (u64* (u64-xor ,z2 (u64-shr ,z2 30)) 13787848793156543929))
-            (c2# (u64* (u64-xor c1# (u64-shr c1# 27)) 10723151780598845931))
-            (b2# (u64-fix (u64-shr (u64-xor c2# (u64-shr c2# 31)) 4))))
-       (f64* (f64sqrt (f64* -2.0 (m/log (bits-unif-m b1#)))) (m/cos (f64* 6.283185307179586 (bits-unif-m b2#))))))
-
-  ;; PWF-eligible 4-lane vector writer (zero rt_fbip_f64_vec_set in walk4!).
-  (def- fill4! ((out !f64-vec) (a0 f64) (a1 f64) (a2 f64) (a3 f64)) -> !f64-vec
-    (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set out 0 a0) 1 a1) 2 a2) 3 a3))
-
-  ;; Fast 4D Gaussian random-walk proposal keeping SplitMix64 state in one raw u64 register across all 8 words.
-  (def- walk4! ((x f64-vec) (scale f64) (h i64) (l i64)) -> (values f64-vec i64 i64)
-    (let* ((z0 (u64-or (u64-shl h 32) l))
-           (z1 (u64+ z0 11400714819323198485)) (z2 (u64+ z1 11400714819323198485))
-           (z3 (u64+ z2 11400714819323198485)) (z4 (u64+ z3 11400714819323198485))
-           (z5 (u64+ z4 11400714819323198485)) (z6 (u64+ z5 11400714819323198485))
-           (z7 (u64+ z6 11400714819323198485)) (z8 (u64+ z7 11400714819323198485))
-           (z9 (u64+ z8 11400714819323198485))
-           (q0 (f64+ (f64-vec-ref x 0) (f64* scale (sm-norm-u64 z1 z2))))
-           (q1 (f64+ (f64-vec-ref x 1) (f64* scale (sm-norm-u64 z3 z4))))
-           (q2 (f64+ (f64-vec-ref x 2) (f64* scale (sm-norm-u64 z5 z6))))
-           (q3 (f64+ (f64-vec-ref x 3) (f64* scale (sm-norm-u64 z7 z8))))
-           (h2 (u64-fix (u64-shr z9 32))) (l2 (u64-fix (u64-and z9 4294967295))))
-      (if (f64= (f64+ (f64+ (f64- q0 q0) (f64- q1 q1)) (f64+ (f64- q2 q2) (f64- q3 q3))) 0.0)
-        (values (fill4! (f64-vec-make 4 0.0) q0 q1 q2 q3) h2 l2)
-        (values (f64-vec-make 0 0.0) h2 l2))))
-
-  ;; Applies left random-walk moves to x, each consuming 2n proposal words plus one accept word whatever the
-  ;; outcome; returns the particle (or the first error) and the advanced state.
-  (def- walk-moves ((w Walk) (x Particle) (beta f64) (h i64) (l i64) (left i64)) -> (values (r/Result Particle str) i64 i64)
-    (if (fx<= left 0) (values (r/Ok x) h l)
-      (let* ((v (particle-x x)) (n (f64-vec-len v)))
-        (if (fx= n 4)
-          (bind ((q f64-vec) (h2 i64) (l2 i64)) (walk4! v (walk-scale w) h l)
-            (match (walk-decide w x q beta h2 l2)
-              ((r/Err msg) (values (r/Err msg) h2 l2))
-              ((r/Ok y) (walk-moves w y beta h2 l2 (fx- left 1)))))
-          (let ((q (walk! v (walk-scale w) h l 0 n 0.0 (f64-vec-make n 0.0))))
-            (bind ((h1 i64) (l1 i64)) (skip h l (fx* 2 n))
-              (let* ((lo2 (fx+ l1 2135587861)) (h2 (step-hi h1 lo2)) (l2 (fxand lo2 4294967295)))
-                (match (walk-decide w x q beta h2 l2)
-                  ((r/Err msg) (values (r/Err msg) h2 l2))
-                  ((r/Ok y) (walk-moves w y beta h2 l2 (fx- left 1)))))))))))
-
-  ;; Rejuvenates all rows in order with the direct random-walk kernel, threading one unboxed state.
-  (def- mutate-walk! ((w Walk) (moves i64) (xs (vec Particle)) (beta f64) (h i64) (l i64) (i i64) (k i64)
-                      (out (!vec Particle))) -> (r/Result (pair (vec Particle) b/BayesRng) str)
-    (if (fx>= i k) (r/Ok (cons out (b/make-bayesrng h l)))
-      (bind ((res (r/Result Particle str)) (h1 i64) (l1 i64)) (walk-moves w (at xs i) beta h l moves)
-        (match res
-          ((r/Err msg) (r/Err msg))
-          ((r/Ok y) (mutate-walk! w moves xs beta h1 l1 (fx+ i 1) k (put out i y)))))))
-
-  ;; Applies a bounded number of invariant kernel transitions to one resampled particle.
-  (def- rejuvenate ((advance Advance) (x Particle) (beta f64) (s b/BayesRng) (left i64)) -> (r/Result (pair Particle b/BayesRng) str)
-    (if (fx= left 0) (r/Ok (cons x s))
-      (match (funcall advance x beta s)
-        ((r/Err msg) (r/Err msg))
-        ((r/Ok y) (rejuvenate advance (car y) beta (cdr y) (fx- left 1))))))
-
-  ;; Rejuvenates all rows in order, with no effectful or shared random state.
-  (def- mutate! ((model Model) (xs (vec Particle)) (beta f64) (s b/BayesRng) (i i64) (k i64)
-                  (out (!vec Particle))) -> (r/Result (pair (vec Particle) b/BayesRng) str)
-    (if (fx= i k) (r/Ok (cons out s))
-      (match (rejuvenate (model-advance model) (at xs i) beta s (model-moves model))
-        ((r/Err msg) (r/Err msg))
-        ((r/Ok r) (mutate! model xs beta (cdr r) (fx+ i 1) k (put out i (car r)))))))
-
-  ;; Materializes final particles in the same flat layout as the prior bank.
-  (def- pack! ((xs (vec Particle)) (i i64) (k i64) (n i64) (out !f64-vec)) -> f64-vec
-    (if (fx= i k) out
-      (pack! xs (fx+ i 1) k n (b/store! (particle-x (at xs i)) (fx* i n) out))))
-
-  ;; Rejuvenates every resampled row, with the direct random-walk path when the walk is on.
-  (def- mutate-all ((model Model) (w Walk) (ps (vec Particle)) (beta f64) (s b/BayesRng) (k i64))
-    -> (r/Result (pair (vec Particle) b/BayesRng) str)
-    (if (walk-on w)
-      (mutate-walk! w (model-moves model) ps beta (b/bayesrng-hi s) (b/bayesrng-lo s) 0 k (vec-make k (at ps 0)))
-      (mutate! model ps beta s 0 k (vec-make k (at ps 0)))))
-
-  ;; Advances beta, updating log Z with the centered log mean and keeping the pre-resample ESS.
-  (def- stages! ((model Model) (w Walk) (xs (vec Particle)) (sch Schedule) (s b/BayesRng) (i i64)
-                  (beta f64) (logz f64) (path !f64-vec) (hist !f64-vec)) -> (r/Result SmcFit str)
-    (let ((k (schedule-count sch)) (n (model-n model)))
-      (cond
-        ((f64= beta 1.0)
-         (let (((out SmcFit) (vec (pack! xs 0 k n (f64-vec-make (fx* k n) 0.0)) logz
-                               (from-row! path 0 0 (fx+ i 1) (f64-vec-make (fx+ i 1) 0.0))
-                               (from-row! hist 0 0 i (f64-vec-make i 0.0)))))
-           (r/Ok out)))
-        ((fx= i (schedule-cap sch)) (r/Err "smc: beta=1 not reached within max-stages"))
-        (t (let* ((lls (lls! xs 0 k (f64-vec-make k 0.0))) (peak (max-ll lls 0 k (f64/ -1.0 0.0))))
-             (if (not (fin? peak)) (r/Err "smc: all particles have zero likelihood")
-               (let* ((wt (choose lls k peak beta (schedule-floor sch))) (next (weights-beta wt))
-                      (delta (f64- next beta)) (space (f64/ (weights-sum wt) (f64 k)))
-                      (z (f64+ logz (f64+ (f64* delta peak) (m/log space)))))
-                 (cond
-                   ((not (f64> delta 0.0)) (r/Err "smc: no positive temperature increment meets minimum ESS"))
-                   ((not (fin? z)) (r/Err "smc: log evidence overflow"))
-                   (t (let ((ps (resample! xs lls k peak delta space (weights-sum wt) (b/rng-unit-f64 s) 0 0
-                                  (weight-m lls 0 peak delta) (vec-make k (at xs 0)))))
-                        (match (mutate-all model w ps next (b/rng-next s) k)
-                          ((r/Err msg) (r/Err msg))
-                          ((r/Ok moved)
-                           (stages! model w (car moved) sch (cdr moved) (fx+ i 1) next z
-                             (f64-vec-set path (fx+ i 1) next) (f64-vec-set hist i (ess wt)))))))))))))))
-
-  ;; Validates each callback independently, before its gradient can be scaled or masked by the other one.
+  ;; Validates each HMC callback independently before its gradient can be scaled or masked by the other one.
   (def- checked-gradient? ((y (pair f64 f64-vec)) (n i64)) -> bool
     (and (log-mass? (car y)) (fx= n (len (cdr y))) (fin-vec? (cdr y) 0 n)))
 
@@ -355,16 +296,6 @@
              (if (checked-gradient? ll n)
                (r/Ok (r/Some (cons (make-Particle q (car p) (car ll)) (cons (cdr p) (cdr ll)))))
                (r/Err "smc: invalid HMC likelihood density or gradient")))))))
-
-  ;; Validates both initial gradients even when no rejuvenation moves are requested.
-  (def- hmc-initialize ((prior b/GaussianTarget) (like b/GaussianTarget)) -> Initialize
-    (lambda ((q f64-vec)) -> (r/Result Particle str)
-      (match (inspect prior like q)
-        ((r/Err msg) (r/Err msg))
-        ((r/Ok ans)
-         (match ans
-           ((r/None) (r/Err "smc: HMC prior draw has zero prior mass"))
-           ((r/Some x) (r/Ok (car x))))))))
 
   ;; Computes the tempered phase; zero target mass or arithmetic overflow rejects the trajectory.
   (def- phase-at ((prior b/GaussianTarget) (like b/GaussianTarget) (q f64-vec) (p f64-vec) (beta f64))
@@ -408,15 +339,16 @@
     (let ((ke (f64- (kinetic p 0 n 0.0) (kinetic (phase-p y) 0 n 0.0))))
       (if (not (fin? ke)) (r/Ok x)
         (let* ((proposal (phase-particle y))
-               (ratio (f64+ (density-ratio x (particle-prior proposal) (particle-ll proposal) beta) ke)))
-          (cond ((f64> ratio (m/log (unif s))) (r/Ok proposal))
+               (ratio (f64+ (density-ratio-f (particle-prior x) (particle-ll x)
+                              (particle-prior proposal) (particle-ll proposal) beta) ke)))
+          (cond ((or (f64> ratio 0.0) (f64> ratio (b/fast-log-unit (unif s)))) (r/Ok proposal))
                 ((f64= ratio ratio) (r/Ok x))
                 (t (r/Err "smc: indeterminate Hamiltonian Metropolis ratio")))))))
 
   ;; Consumes one momentum refresh and one accept word, even for an ordinary trajectory rejection.
   (def- hmc-move ((prior b/GaussianTarget) (like b/GaussianTarget) (x Particle) (beta f64)
                     (s b/BayesRng) (zero f64-vec) (eps f64) (steps i64)) -> (r/Result (pair Particle b/BayesRng) str)
-    (let* ((n (len zero)) (start (propose zero 1.0 s))
+    (let* ((n (len zero)) (start (b/rng-normal-axpy zero 1.0 s))
            (p (car start)) (rnd (cdr start)) (next (b/rng-next rnd)))
       (match (phase-at prior like (particle-x x) p beta)
         ((r/Err msg) (r/Err msg))
@@ -433,44 +365,145 @@
                   (match (hmc-accept x y p n beta rnd)
                     ((r/Err msg) (r/Err msg)) ((r/Ok accepted) (r/Ok (cons accepted next))))))))))))))
 
-  ;; Allocates the momentum template only after preflighting the whole SMC workload.
-  (def- hmc-kernel ((prior b/GaussianTarget) (like b/GaussianTarget) (steps i64)) -> Kernel
-    (lambda ((n i64) (scale f64)) -> Advance
-      (let ((zero (f64-vec-make n 0.0)))
-        (lambda ((x Particle) (beta f64) (s b/BayesRng)) -> (r/Result (pair Particle b/BayesRng) str)
-          (hmc-move prior like x beta s zero scale steps)))))
+  ;; Applies left HMC moves to one particle returning updated state without allocating a per-stage Particle vector.
+  (def- hmc-moves-one ((prior b/GaussianTarget) (like b/GaussianTarget) (zero f64-vec) (eps f64) (steps i64)
+                       (x Particle) (beta f64) (s b/BayesRng) (left i64)) -> (r/Result (pair Particle b/BayesRng) str)
+    (if (fx<= left 0) (r/Ok (cons x s))
+      (match (hmc-move prior like x beta s zero eps steps)
+        ((r/Err msg) (r/Err msg))
+        ((r/Ok y) (hmc-moves-one prior like zero eps steps (car y) beta (cdr y) (fx- left 1))))))
 
-  ;; Preflights geometry and worst-case work before constructing any particle or transition buffer.
-  (def- (run a c) ((initialize Initialize) (bank f64-vec) (dim int) (opts a) (seed int)
-                    (limits c) (kernel Kernel) (cost i64) (walk Walk)) -> (r/Result SmcFit str)
+  ;; Single self-tail-recursive flat SMC driver for both RW (hmc-steps=0) and HMC (hmc-steps>0) (O(1) Wasm32 stack!).
+  ;; phase: -2 = init prior bank [0..k), -1 = stage tempering & resample, >= 0 = rejuvenate particle pidx.
+  (def- smc-loop! ((cfg SmcCfg) (phase i64) (pidx i64) (stage i64) (beta f64) (logz f64)
+                   (h i64) (l i64) (xq !f64-vec) (xp !f64-vec) (xl !f64-vec)
+                   (yq !f64-vec) (yp !f64-vec) (yl !f64-vec)
+                   (wts !f64-vec) (diffs !f64-vec) (idx !i32-vec)
+                   (path !f64-vec) (hist !f64-vec) (dummy f64-vec)) -> (r/Result SmcFit str)
+    (let* ((sch (smccfg-sch cfg)) (k (schedule-count sch)) (n (smccfg-n cfg)) (hst (smccfg-hmc-steps cfg)))
+      (cond
+        ((fx= phase -2)
+         (if (fx>= pidx k)
+           (smc-loop! cfg -1 0 0 0.0 0.0 h l xq xp xl yq yp yl wts diffs idx path hist dummy)
+           (let ((q (copy-row! (f64-vec-make n 0.0) xq 0 (fx* pidx n) 0 n)))
+             (if (fx= hst 0)
+               (let ((p (funcall (smccfg-prior cfg) q)) (ll (funcall (smccfg-like cfg) q)))
+                 (if (and (fin? p) (log-mass? ll))
+                   (smc-loop! cfg -2 (fx+ pidx 1) 0 0.0 0.0 h l xq (f64-vec-set xp pidx p) (f64-vec-set xl pidx ll)
+                     yq yp yl wts diffs idx path hist dummy)
+                   (r/Err "smc: invalid prior draw or log likelihood")))
+               (match (inspect (smccfg-gprior cfg) (smccfg-glike cfg) q)
+                 ((r/Err msg) (r/Err msg))
+                 ((r/Ok ans)
+                  (match ans
+                    ((r/None) (r/Err "smc: HMC prior draw has zero prior mass"))
+                    ((r/Some ev)
+                     (let ((pt (car ev)))
+                       (smc-loop! cfg -2 (fx+ pidx 1) 0 0.0 0.0 h l xq
+                         (f64-vec-set xp pidx (particle-prior pt)) (f64-vec-set xl pidx (particle-ll pt))
+                         yq yp yl wts diffs idx path hist dummy))))))))))
+        ((fx= phase -1)
+         (cond
+           ((f64= beta 1.0)
+            (let (((out SmcFit) (vec xq logz
+                                  (slice-copy! (f64-vec-make (fx+ stage 1) 0.0) path 0 (fx+ stage 1))
+                                  (slice-copy! (f64-vec-make stage 0.0) hist 0 stage))))
+              (r/Ok out)))
+           ((fx= stage (schedule-cap sch)) (r/Err "smc: beta=1 not reached within max-stages"))
+           (t (let ((peak (max-ll xl 0 k (f64/ -1.0 0.0))))
+                (if (not (fin? peak)) (r/Err "smc: all particles have zero likelihood")
+                  (let* (((d1 !f64-vec) (fill-diffs! diffs xl peak 0 k))
+                         (safe (diffs-safe? xl d1 0 k))
+                         ((w1 !f64-vec) (choose-wts! wts d1 xl safe k peak beta (schedule-floor sch)))
+                         (s1 (f64-vec-ref w1 k)) (s2 (f64-vec-ref w1 (fx+ k 1))) (next (f64-vec-ref w1 (fx+ k 2)))
+                         (delta (f64- next beta)) (space (f64/ s1 (f64 k)))
+                         (z (f64+ logz (f64+ (f64* delta peak) (m/log space)))))
+                    (cond
+                      ((not (f64> delta 0.0)) (r/Err "smc: no positive temperature increment meets minimum ESS"))
+                      ((not (fin? z)) (r/Err "smc: log evidence overflow"))
+                      (t (bind ((h1 i64) (l1 i64)) (advance-u64 h l 1)
+                           (let* ((u (f64* (f64 (fxshr (sm-mix60-m h1 l1) 7)) 1.1102230246251565e-16))
+                                  ((ix1 !i32-vec) (resample-idx! idx w1 k space s1 u 0 0 (f64-vec-ref w1 0)))
+                                  ((yq1 !f64-vec) (gather-rows! yq xq ix1 0 k n))
+                                  ((yp1 !f64-vec) (gather-f64! yp xp ix1 0 k))
+                                  ((yl1 !f64-vec) (gather-f64! yl xl ix1 0 k))
+                                  ((p1 !f64-vec) (f64-vec-set path (fx+ stage 1) next))
+                                  ((h1v !f64-vec) (f64-vec-set hist stage (f64/ (f64* s1 s1) s2))))
+                             (smc-loop! cfg 0 0 (fx+ stage 1) next z h1 l1 xq xp xl yq1 yp1 yl1
+                               w1 d1 ix1 p1 h1v dummy)))))))))))
+        ((fx>= pidx k)
+         (smc-loop! cfg -1 0 stage beta logz h l yq yp yl xq xp xl wts diffs idx path hist dummy))
+        ((fx= hst 0)
+         (let ((off (fx* pidx n)) (cp (f64-vec-ref yp pidx)) (cl (f64-vec-ref yl pidx)))
+           (bind ((rc i64) (chg bool) (cur f64-vec) (np f64) (nl f64) (h1 i64) (l1 i64))
+             (rw-moves-one (smccfg-prior cfg) (smccfg-like cfg) (smccfg-scale cfg) beta yq off nil dummy cp cl h l n
+               (smccfg-moves cfg))
+             (cond
+               ((fx> rc 0) (r/Err (rw-err-msg rc)))
+               (chg
+                (let (((yq1 !f64-vec) (copy-row! yq cur off 0 0 n))
+                      ((yp1 !f64-vec) (f64-vec-set yp pidx np))
+                      ((yl1 !f64-vec) (f64-vec-set yl pidx nl)))
+                  (smc-loop! cfg 0 (fx+ pidx 1) stage beta logz h1 l1 xq xp xl yq1 yp1 yl1
+                    wts diffs idx path hist dummy)))
+               (t (smc-loop! cfg 0 (fx+ pidx 1) stage beta logz h1 l1 xq xp xl yq yp yl
+                    wts diffs idx path hist dummy))))))
+        (t
+         (let* ((off (fx* pidx n))
+                (q0 (copy-row! (f64-vec-make n 0.0) yq 0 off 0 n))
+                (p0 (make-Particle q0 (f64-vec-ref yp pidx) (f64-vec-ref yl pidx))))
+           (match (hmc-moves-one (smccfg-gprior cfg) (smccfg-glike cfg) dummy (smccfg-scale cfg) hst
+                    p0 beta (b/make-bayesrng h l) (smccfg-moves cfg))
+             ((r/Err msg) (r/Err msg))
+             ((r/Ok mv)
+              (let* ((pt (car mv)) (sr (cdr mv))
+                     ((yq1 !f64-vec) (copy-row! yq (particle-x pt) off 0 0 n))
+                     ((yp1 !f64-vec) (f64-vec-set yp pidx (particle-prior pt)))
+                     ((yl1 !f64-vec) (f64-vec-set yl pidx (particle-ll pt))))
+                (smc-loop! cfg 0 (fx+ pidx 1) stage beta logz (b/bayesrng-hi sr) (b/bayesrng-lo sr)
+                  xq xp xl yq1 yp1 yl1 wts diffs idx path hist dummy)))))))))
+
+  ;; Dummy scalar density placeholder when running HMC mode.
+  (def- zero-density ((q f64-vec)) -> f64 0.0)
+
+  ;; Dummy gradient target placeholder when running RW mode.
+  (def- zero-target ((q f64-vec)) -> (pair f64 f64-vec) (cons 0.0 q))
+
+  ;; Launches the unified flat-bank SMC loop after preflight checks.
+  (def- launch-smc ((cfg SmcCfg) (bank f64-vec) (size i64) (k i64) (cap i64) (seed i64)
+                    (dummy f64-vec)) -> (r/Result SmcFit str)
+    (let* ((s0 (b/rng-from-seed seed))
+           ((xq0 !f64-vec) (copy-row! (f64-vec-make size 0.0) bank 0 0 0 size)))
+      (smc-loop! cfg -2 0 0 0.0 0.0 (b/bayesrng-hi s0) (b/bayesrng-lo s0)
+        xq0 (f64-vec-make k 0.0) (f64-vec-make k 0.0)
+        (f64-vec-make size 0.0) (f64-vec-make k 0.0) (f64-vec-make k 0.0)
+        (f64-vec-make (fx+ k 3) 0.0) (f64-vec-make k 0.0) (i32-vec-make k 0)
+        (f64-vec-make (fx+ cap 1) 0.0) (f64-vec-make cap 0.0) dummy)))
+
+  ;; Starts from caller-generated IID samples of a normalized prior and uses flat double-buffered RW-MH.
+  (def (bayes-smc a c) ((prior Density) (log-likelihood Density) (bank f64-vec) (dim int) (opts a) (seed int)
+                         (limits c)) -> (r/Result SmcFit str)
     (if (not (and (fixnump seed) (b/in-range? dim 1 33554432) (options? opts) (b/limits? limits)))
       (r/Err "smc: invalid options, limits, seed or dimension")
       (let* (((o SmcOptions) (narrow opts)) (n (b/as-fix dim)) (size (len bank))
              (cap (b/as-fix (smcoptions-max-stages o))) (moves (b/as-fix (smcoptions-moves o))))
-        (if (not (and (bounds? size n cap moves cost (narrow limits)) (fin-vec? bank 0 size)))
+        (if (not (and (bounds? size n cap moves 1 (narrow limits)) (fin-vec? bank 0 size)))
           (r/Err "smc: invalid prior-bank shape or work exceeds limit")
-          (let* ((k (fx/ size n)) (model (make-Model initialize n moves (funcall kernel n (smcoptions-scale o))))
+          (let* ((k (fx/ size n))
                  (sch (make-Schedule cap k (f64* (f64 k) (smcoptions-ess-fraction o))))
-                 (empty (make-Particle (f64-vec-make 0 0.0) 0.0 0.0)))
-            (match (prior-bank! model bank 0 k (vec-make k empty))
-              ((r/Err msg) (r/Err msg))
-              ((r/Ok xs) (stages! model (make-Walk (walk-prior walk) (walk-like walk) (smcoptions-scale o) (walk-on walk))
-                           xs sch (b/rng-from-seed (b/as-fix seed)) 0 0.0 0.0
-                           (f64-vec-make (fx+ cap 1) 0.0) (f64-vec-make cap 0.0)))))))))
+                 (cfg (make-SmcCfg prior log-likelihood zero-target zero-target 0 (smcoptions-scale o) moves n sch)))
+            (launch-smc cfg bank size k cap (b/as-fix seed) (f64-vec-make 0 0.0)))))))
 
-  ;; Placeholder density for the HMC path, which never runs the direct random-walk kernel.
-  (def- unit-density ((q f64-vec)) -> f64 (f64* 0.0 (f64 (len q))))
-
-  ;; Starts from caller-generated IID samples of a normalized prior and uses random-walk MH.
-  (def (bayes-smc a c) ((prior Density) (log-likelihood Density) (bank f64-vec) (dim int) (opts a) (seed int)
-                         (limits c)) -> (r/Result SmcFit str)
-    (run (rw-initialize prior log-likelihood) bank dim opts seed limits (rw-kernel prior log-likelihood) 1
-      (make-Walk prior log-likelihood 0.0 t)))
-
-  ;; Uses fixed-length HMC rejuvenation; interprets the proposal scale as a leapfrog step size.
+  ;; Uses fixed-length HMC rejuvenation on the same flat double-buffered banks; scale is the leapfrog step size.
   (def (bayes-smc-hmc a c) ((prior b/GaussianTarget) (log-likelihood b/GaussianTarget) (bank f64-vec) (dim int)
                              (opts a) (steps int) (seed int) (limits c)) -> (r/Result SmcFit str)
-    (if (not (b/in-range? steps 1 64)) (r/Err "smc: invalid HMC trajectory length")
-      (let ((n (b/as-fix steps)))
-        (run (hmc-initialize prior log-likelihood) bank dim opts seed limits (hmc-kernel prior log-likelihood n)
-          (fx+ 1 (fx* 2 n)) (make-Walk unit-density unit-density 0.0 nil))))))
+    (if (not (and (b/in-range? steps 1 64) (fixnump seed) (b/in-range? dim 1 33554432) (options? opts) (b/limits? limits)))
+      (r/Err "smc: invalid options, limits, seed or dimension")
+      (let* (((o SmcOptions) (narrow opts)) (n (b/as-fix dim)) (size (len bank)) (st (b/as-fix steps))
+             (cap (b/as-fix (smcoptions-max-stages o))) (moves (b/as-fix (smcoptions-moves o))))
+        (if (not (and (bounds? size n cap moves (fx+ 1 (fx* 2 st)) (narrow limits)) (fin-vec? bank 0 size)))
+          (r/Err "smc: invalid prior-bank shape or work exceeds limit")
+          (let* ((k (fx/ size n))
+                 (sch (make-Schedule cap k (f64* (f64 k) (smcoptions-ess-fraction o))))
+                 (cfg (make-SmcCfg zero-density zero-density prior log-likelihood st (smcoptions-scale o) moves n sch)))
+            (launch-smc cfg bank size k cap (b/as-fix seed) (f64-vec-make n 0.0))))))))

@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 244 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 243 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -3553,21 +3553,6 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Fast O(nb) zero-allocation pre-check: true iff `blocks[i..nb-1]` contains at least one `br` terminator.
-// local
-[[nodiscard]] bool xa_air_brs_has_br_p(auto blocks, int64_t i, int64_t nb) {
-  if (i >= nb) {
-    return false;
-  } else {
-    const auto tm = xa_air_blk_term(al_vec_ref(blocks, i));
-    if ((!al_is_null(tm)) && al_equal(xa_air_opt_licm_opstr(xa_air_term_op(tm)), "br")) {
-      return true;
-    } else {
-      return xa_air_brs_has_br_p(blocks, al_fx_add(i, int64_t{1}), nb);
-    }
-  }
-}
-
 /// Bounded fixpoint driver collapsing cascading same-target and 1-const-diamond branches to `l.select` + `jump`.
 // local
 [[nodiscard]] AlVal xa_air_opt_br_select_loop(auto fn, int64_t rem, auto any_chg) {
@@ -3575,7 +3560,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   const auto nb = al_len(blocks);
   if ((rem <= int64_t{0}) ||
     (nb < int64_t{2}) ||
-    (!(xa_air_brs_has_br_p(blocks, int64_t{0}, nb)))) {
+    (!(al_truthy(xa_air_brs_has_cand_p(blocks, xa_air_fn_blkidx(fn), int64_t{0}, nb))))) {
     return al_cons(any_chg, fn);
   } else {
     const auto bmap = xa_air_brs_blk_map(blocks, int64_t{0}, nb, AlMap{});

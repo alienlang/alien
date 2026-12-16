@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 244 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 243 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1805,11 +1805,7 @@ function xaAirPtwLocalXfer(insts, i, n, st) {
       const fk = xaAirPwfRtKind(xaAirVCalleeName(args));
       const v = ((pairp(args) && pairp(tail(args))) ? xaAirPwfVar(nth(1n, args)) : null);
       const ve = ((v === null) ? null : (st.get(v) ?? null));
-      const st1 = (
-        ((!(v === null)) && al_eq(xaAirPtwVk(ve), fk) && (!(dst === null)))
-          ? mapPut((al_eq(fk, sym("strbuf")) ? new Map() : st), dst, ve)
-          : (al_eq(fk, sym("strbuf")) ? new Map() : xaAirPtwKillDsts(xaAirInstDsts(ins), st))
-      );
+      const st1 = (((!(v === null)) && al_eq(xaAirPtwVk(ve), fk) && (!(dst === null))) ? mapPut((al_eq(fk, sym("strbuf")) ? new Map() : st), dst, ve) : (al_eq(fk, sym("strbuf")) ? new Map() : xaAirPtwKillDsts(xaAirInstDsts(ins), st)));
       return xaAirPtwLocalXfer(insts, al_wrap((i + 1n)), n, st1);
     } else {
       return xaAirPtwLocalXfer(insts, al_wrap((i + 1n)), n, xaAirPtwKillDsts(xaAirInstDsts(ins), st));
@@ -2411,29 +2407,15 @@ function xaAirBrsRewriteBlks(blocks, i, nb, bmap, usesM, k, taken, acc, changed)
   }
 }
 
-/** Fast O(nb) zero-allocation pre-check: true iff `blocks[i..nb-1]` contains at least one `br` terminator. */
-// local
-/** @param {bigint} i @param {bigint} nb @returns {boolean} */
-function xaAirBrsHasBrP(blocks, i, nb) {
-  if ((i >= nb)) {
-    return null;
-  } else {
-    const tm = xaAirBlkTerm(al_vec_ref(blocks, i));
-    if (((!(tm === null)) && al_equal(xaAirOptLicmOpstr(xaAirTermOp(tm)), "br"))) {
-      return true;
-    } else {
-      return xaAirBrsHasBrP(blocks, al_wrap((i + 1n)), nb);
-    }
-  }
-}
-
 /** Bounded fixpoint driver collapsing cascading same-target and 1-const-diamond branches to `l.select` + `jump`. */
 // local
 /** @param {bigint} rem */
 function xaAirOptBrSelectLoop(fn, rem, anyChg) {
   const blocks = xaAirFnBlocks(fn);
   const nb = al_len(blocks);
-  if (((rem <= 0n) || (nb < 2n) || (!(al_truthy(xaAirBrsHasBrP(blocks, 0n, nb)))))) {
+  if (((rem <= 0n) ||
+    (nb < 2n) ||
+    (!(al_truthy(xaAirBrsHasCandP(blocks, xaAirFnBlkidx(fn), 0n, nb)))))) {
     return cons(anyChg, fn);
   } else {
     const bmap = xaAirBrsBlkMap(blocks, 0n, nb, new Map());

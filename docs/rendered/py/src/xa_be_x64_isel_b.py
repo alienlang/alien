@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 101 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 103 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -499,6 +499,45 @@ def xa_be_x64_scrub_lh_fill(lhs, ivs, loc_map, vmap, nonimm_m, k_roots: int, n_g
         )
         return xa_be_x64_scrub_lh_fill(tail(lhs), ivs, loc_map, vmap, nonimm_m, k_roots, n_gc, acc1)
 
+# True iff any interval in `ivs` written inside `(lo, hi]` targets a physical `(gc-slot k)` with `k in [k-roots, n-gc)`
+# that is NOT in `live-m`. Used to skip `xa-be-x64-imm-vid-map` when no loop header can possibly have a dead written GC slot.
+# local
+def xa_be_x64_any_dead_gc_wr_p(ivs, lo: int, hi: int, loc_map, live_m, k_roots: int, n_gc: int) -> bool:
+    if (ivs is None):
+        return None
+    else:
+        iv = head(ivs)
+        s = iv[2]
+        if ((s > lo) and (s <= hi)):
+            loc = loc_map.get(iv[0])
+            if (al_truthy(xa_air_ra_gc_slot_p(loc)) and
+                al_truthy((
+                    lambda k:
+                        (al_bool((k >= k_roots)) and (al_bool((k < n_gc)) and al_bool((not (k in live_m)))))
+                )(nth(1, loc)))):
+                return True
+            else:
+                return xa_be_x64_any_dead_gc_wr_p(tail(ivs), lo, hi, loc_map, live_m, k_roots, n_gc)
+        else:
+            return xa_be_x64_any_dead_gc_wr_p(tail(ivs), lo, hi, loc_map, live_m, k_roots, n_gc)
+
+# True iff at least one qualifying loop header in `lhs` has a dead written GC slot candidate before immediate filtering.
+# local
+def xa_be_x64_scrub_lhs_need_imm_p(lhs, ivs, loc_map, vmap, k_roots: int, n_gc: int) -> bool:
+    if (lhs is None):
+        return None
+    else:
+        ent = head(lhs)
+        t_pos = nth(1, ent)
+        loop_end = nth(2, ent)
+        dblk = nth(3, ent)
+        live0 = xa_be_x64_live_gc_at_ivs(ivs, t_pos, loc_map, {})
+        live1 = xa_be_x64_live_gc_bparams(xa_air_blk_params(dblk), vmap, loc_map, live0)
+        if al_truthy(xa_be_x64_any_dead_gc_wr_p(ivs, t_pos, loop_end, loc_map, live1, k_roots, n_gc)):
+            return True
+        else:
+            return xa_be_x64_scrub_lhs_need_imm_p(tail(lhs), ivs, loc_map, vmap, k_roots, n_gc)
+
 # Precompute `dst-bid -> slocs` once per function (computing `imm-m` & `nonimm-m` at most once instead of per edge).
 def xa_be_x64_backedge_scrub_map(air_fn, ctx):
     fr = al_at(ctx, 4)
@@ -525,9 +564,12 @@ def xa_be_x64_backedge_scrub_map(air_fn, ctx):
                 ivs = xa_air_ra_ivinfo_ivs(ivinfo)
                 loc_map = al_at(ctx, 2)
                 vmap = al_at(ctx, 3)
-                imm_m = xa_be_x64_imm_vid_map(air_fn, vmap)
-                nonimm_m = xa_be_x64_nonimm_gc_slots(ivs, loc_map, imm_m, {})
-                return xa_be_x64_scrub_lh_fill(lhs, ivs, loc_map, vmap, nonimm_m, k_roots, n_gc, {})
+                if (not al_truthy(xa_be_x64_scrub_lhs_need_imm_p(lhs, ivs, loc_map, vmap, k_roots, n_gc))):
+                    return {}
+                else:
+                    imm_m = xa_be_x64_imm_vid_map(air_fn, vmap)
+                    nonimm_m = xa_be_x64_nonimm_gc_slots(ivs, loc_map, imm_m, {})
+                    return xa_be_x64_scrub_lh_fill(lhs, ivs, loc_map, vmap, nonimm_m, k_roots, n_gc, {})
 
 # Return dead `(gc-slot k)` locations (excluding callee-saved root slots) to scrub on an edge into a `"loop-header"` block,
 # ONLY when full RA ran (`mode != 'fast`) and `[t-pos, loop-end)` has a GC safepoint and writes to a GC slot that may hold a heap pointer.
