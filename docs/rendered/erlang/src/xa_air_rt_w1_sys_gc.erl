@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 29 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 33 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_rt_w1s_gc_copy_slot/6, xa_air_rt_w1s_gc_major_sbin_pair/0, xa_air_rt_w1s_gc_major_sbin_generic/0, xa_air_rt_w1s_gc_wrap_major_fast/3, xa_air_rt_w1s_gc_arena_routines/0, xa_air_rt_w1s_nursery_routines/0]).
+-export([xa_air_rt_w1s_gc_copy_slot/6, xa_air_rt_w1s_gc_major_sbin_pair/0, xa_air_rt_w1s_gc_major_sbin_generic/0, xa_air_rt_w1s_gc_wrap_major_fast/3, xa_air_rt_subst/3, xa_air_rt_gc_form/3, xa_air_rt_w1s_gc_arena_routines/0, xa_air_rt_w1s_nursery_routines/0]).
 
 %% Shared inline Cheney copy-or-forward AST form for a moving heap pointer `op` (header `chdr`, tag `tg`) stored
 %% into `[dst-base + dst-off]`. When `maj-p` is non-nil, >= 256 KiB LOS-eligible leaves pause inside the `>= 40` arm.
@@ -638,7 +638,8 @@ xa_air_rt_w1s_gc_arena_routines_part_01() ->
                 [
                     [orig_depth, i64, ['tc-load', 'arena-depth']],
                     [depth, i64, orig_depth],
-                    [arr, i64, ['+', ['tc-load', base], 63424]],
+                    [tc, i64, ['tc-load', base]],
+                    [arr, i64, ['+', tc, 63424]],
                     [new_abase, i64, 0]
                 ],
                 [
@@ -665,6 +666,11 @@ xa_air_rt_w1s_gc_arena_routines_part_01() ->
                         ]
                     ]
                 ],
+                [
+                    'if',
+                    ['<', depth, orig_depth],
+                    ['call-void', "rt_w1s_sync_arenas", ['+', arr, [shl, depth, 5]], 0]
+                ],
                 ['tc-store', 'arena-depth', depth],
                 ['tc-store', 'arena-base', new_abase],
                 [
@@ -676,227 +682,529 @@ xa_air_rt_w1s_gc_arena_routines_part_01() ->
         ]
     ].
 
-%% Part 2 of the xa-air-rt-w1s-gc-arena-routines Alien-S routine bundle: 7 routines.
+%% Tree substitution helper: splices dynamically-built peak-tracking forms into quoted routine lists
+%% at placeholder `'_` (zero extra symbols or static xa_qs_cells .bss in build/alien-compiler).
+xa_air_rt_subst(Sym, Val, X) ->
+    case (X =:= Sym) of
+        true -> Val;
+        false -> case (is_list(X) andalso X =/= []) of
+            true -> xa_air_rt_subst_l(Sym, Val, X, nil);
+            false -> X
+        end
+    end.
+
 % local
-xa_air_rt_w1s_gc_arena_routines_part_02() ->
-    [
-        [
+xa_air_rt_subst_l(Sym, Val, Xs, Acc) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> lists:reverse(Acc);
+        false -> xa_air_rt_subst_l(Sym, Val, al_cdr(Xs), al_cons(xa_air_rt_subst(Sym, Val, al_car(Xs)), Acc))
+    end.
+
+%% Second dynamic AST builder (keeps both helpers well below the 150-LOC fn cap; zero static xa_qs_cells).
+% local
+xa_air_rt_gc_form_b(K) ->
+    case (K =:= 0) of
+        true -> [
             routine,
-            "rt_arena_unwind_to_depth",
-            [[target_depth, i64], [mark_dirty, i64]],
+            "rt_w1s_arena_exit_dirty",
+            [[v, val]],
             '->',
-            nil,
+            [val],
             [attrs, noguard],
             [
-                'let',
-                [[depth, i64, ['tc-load', 'arena-depth']]],
-                ['if', ['u<=', depth, target_depth], [ret]],
+                'let*',
                 [
-                    'let*',
-                    [
-                        [tc, i64, ['tc-load', base]],
-                        [arr, i64, ['+', tc, 63424]],
-                        [dirty, i64, mark_dirty],
-                        [k, i64, target_depth]
-                    ],
-                    [
-                        while,
-                        ['<', k, depth],
-                        [
-                            'let',
-                            [[fl, i64, [load, i64, ['i64->ptr', ['+', arr, [shl, k, 5]]], 16]]],
-                            ['if', ['!=', ['and', fl, 3], 0], ['set!', dirty, 1]]
-                        ],
-                        ['set!', k, ['+', k, 1]]
-                    ],
-                    ['tc-store', 'arena-depth', target_depth],
-                    ['if', ['==', target_depth, 0], [progn, ['tc-store', 'arena-base', 0], [ret]]],
+                    [d, i64, ['tc-load', 'arena-depth']],
+                    [tc, i64, ['tc-load', base]],
+                    [nd, i64, ['-', d, 1]],
+                    [e, i64, ['+', ['+', tc, 63424], [shl, nd, 5]]]
+                ],
+                ['call-void', "rt_w1s_sync_arenas", e, 0],
+                ['tc-store', 'arena-depth', nd],
+                [
+                    'if',
+                    ['>', nd, 0],
                     [
                         'let',
-                        [[ent, i64, ['+', arr, [shl, ['-', target_depth, 1], 5]]]],
-                        ['tc-store', 'arena-base', [load, i64, ['i64->ptr', ent], 0]],
-                        ['tc-store', 'arena-epoch', [loadx, i64, ['i64->ptr', ['+', tc, 72192]], target_depth, 8, 0]],
-                        [
-                            'if',
-                            ['!=', dirty, 0],
-                            [store, i64, ['i64->ptr', ent], 16, ['or', [load, i64, ['i64->ptr', ent], 16], 1]]
-                        ]
+                        [[o, i64, ['-', e, 32]]],
+                        ['tc-store', 'arena-base', [load, i64, ['i64->ptr', o], 0]],
+                        ['tc-store', 'arena-epoch', [loadx, i64, ['i64->ptr', ['+', tc, 72192]], nd, 8, 0]],
+                        [store, i64, ['i64->ptr', o], 16, ['or', [load, i64, ['i64->ptr', o], 16], 1]],
+                        [ret, v]
                     ]
-                ]
+                ],
+                ['tc-store', 'arena-base', 0],
+                [
+                    'if',
+                    [
+                        'or',
+                        ['and', ['!=', ['tc-load', sandbox], 2], ['!=', [load, i64, ['i64->ptr', ['+', tc, 73768]], 0], 0]],
+                        [
+                            'and',
+                            ['!=', [load, i64, ['i64->ptr', ['+', tc, 122888]], 0], 0],
+                            ['!=', ['and', [load, i64, ['i64->ptr', ['+', tc, 122992]], 0], 4611686018427387904], 0]
+                        ]
+                    ],
+                    [tailcall, "rt_w1s_arena_shrink_ret", v]
+                ],
+                [ret, v]
             ]
-        ],
-        [
-            routine,
-            "rt_w1s_sync_arenas",
-            [[tc, i64], [base_hp, i64]],
-            '->',
-            nil,
-            [attrs, noguard],
-            [
-                'let',
-                [[depth, i64, ['tc-load', 'arena-depth']]],
-                ['if', ['==', depth, 0], [ret]],
-                ['tc-store', 'arena-base', base_hp],
+        ];
+        false -> case (K =:= 1) of
+            true -> [
+                routine,
+                "rt_w1s_sbin_sweep",
+                [[tc, i64]],
+                '->',
+                [i64],
+                [attrs, noguard],
                 [
                     'let',
-                    [[ent, i64, ['+', tc, 63424]], [i, i64, 0]],
-                    [
-                        while,
-                        ['<', i, depth],
-                        [store, i64, ['i64->ptr', ent], 0, base_hp],
-                        ['set!', ent, ['+', ent, 32]],
-                        ['set!', i, ['+', i, 1]]
-                    ]
-                ]
-            ]
-        ],
-        [
-            routine,
-            "rt_w1s_rlim_ge2",
-            [[need, i64]],
-            '->',
-            [i64],
-            [attrs, noguard],
-            [
-                'let',
-                [[rl, ptr, [alloca, 16]], [res, i64, 9]],
-                [
-                    while,
-                    ['!=', res, 0],
+                    [[tb, i64, [load, i64, ['i64->ptr', ['+', tc, 69648]], 0]], [lv, i64, 0]],
                     [
                         'if',
-                        ['or', ['!=', [sys, prlimit64, 0, res, 0, ['ptr->i64', rl]], 0], ['u<', [load, i64, rl, 0], need]],
-                        [ret, 0]
-                    ],
-                    ['set!', res, ['if', ['==', res, 9], 2, 0]]
-                ],
-                [ret, 1]
-            ]
-        ],
-        [
-            routine,
-            "rt_w1s_thp_hint",
-            [[base, i64], [sz, i64], [skip, i64]],
-            '->',
-            nil,
-            [attrs, noguard],
-            [
-                impl,
-                [
-                    'linux-kernel',
-                    [
-                        'let',
-                        [[tcb, i64, ['tc-load', base]]],
+                        ['!=', tb, 0],
                         [
-                            'if',
+                            'let',
+                            [[ln, i64, [load, i64, ['i64->ptr', tb], 8]], [ep, i64, ['+', tb, 16]], [i, i64, 0], [w, i64, 0]],
                             [
-                                'and',
-                                ['u>', sz, skip],
-                                ['!=', ['tc-load', sandbox], 2],
-                                ['==', [load, i64, ['i64->ptr', ['+', tcb, 122888]], 0], 0],
-                                ['==', [load, i64, ['i64->ptr', ['+', tcb, 123000]], 0], 0],
-                                ['==', [load, i64, ['i64->ptr', ['sym-addr', "rt_opt_sbworker"]], 0], 0]
+                                while,
+                                ['<', i, ln],
+                                [
+                                    'let',
+                                    [[mk, i64, [loadx, i64, ['i64->ptr', ep], i, 8, 0]]],
+                                    [
+                                        'if',
+                                        ['!=', ['and', mk, 1], 0],
+                                        [
+                                            'let',
+                                            [[m, i64, ['and', mk, -2]]],
+                                            [storex, i64, ['i64->ptr', ep], w, 8, 0, m],
+                                            ['set!', lv, ['+', lv, [load, i64, ['i64->ptr', m], 0]]],
+                                            ['set!', w, ['+', w, 1]]
+                                        ],
+                                        ['call-void', "rt_w1s_slab_drop_tc", tc, mk]
+                                    ]
+                                ],
+                                ['set!', i, ['+', i, 1]]
                             ],
-                            ['sys-void', madvise, ['+', base, skip], ['-', sz, skip], 14]
-                        ]
-                    ]
-                ],
-                [portable, [ret]]
-            ]
-        ],
-        [
-            routine,
-            "rt_w1s_thp_hint_heap",
-            [[base, i64], [sz, i64]],
-            '->',
-            nil,
-            [attrs, noguard],
-            [
-                tailcall,
-                "rt_w1s_thp_hint",
-                base,
-                sz,
-                ['if', ['and', ['u>=', sz, 16777216], ['!=', ['tc-load', 'non-main'], 0]], 0, 2097152]
-            ]
-        ],
-        [
-            routine,
-            "rt_w1s_map_nursery",
-            [[sz, i64]],
-            '->',
-            [i64],
-            [attrs, noguard],
-            [
-                'if',
-                [
-                    'and',
-                    ['>', sz, 0],
-                    ['u<=', sz, 1073741824],
-                    ['==', [load, i64, ['i64->ptr', ['sym-addr', "rt_opt_sbworker"]], 0], 0]
-                ],
-                [
-                    'let',
-                    [[rsz, i64, [shl, sz, 2]]],
-                    [
-                        'if',
-                        ['!=', [call, "rt_w1s_rlim_ge2", [shl, rsz, 4]], 0],
-                        [
-                            'let',
-                            [[m, i64, [sys, mmap, 0, rsz, 3, 16418, -1, 0]]],
                             [
                                 'if',
-                                ['>', m, 0],
+                                ['==', w, 0],
+                                [
+                                    'let',
+                                    [[tb2, i64, [call, "rt_w1s_sbin_bytes", [load, i64, ['i64->ptr', tb], 0]]]],
+                                    [store, i64, ['i64->ptr', ['+', tc, 69648]], 0, 0],
+                                    [
+                                        impl,
+                                        [apple, ['call-void', "rt_pal_munmap_raw", tb, tb2]],
+                                        [portable, ['sys-void', munmap, tb, tb2]]
+                                    ]
+                                ],
                                 [
                                     progn,
-                                    ['call-void', "rt_w1s_thp_hint", m, rsz, 2097152],
-                                    [store, i64, ['i64->ptr', ['sym-addr', "rt_nur_rsv_base"]], 0, m],
-                                    [store, i64, ['i64->ptr', ['sym-addr', "rt_nur_rsv_end"]], 0, ['+', m, rsz]],
-                                    [ret, m]
+                                    [store, i64, ['i64->ptr', tb], 8, w],
+                                    ['if', ['!=', w, ln], ['call-void', "rt_w1s_sbin_reindex", tb, w]]
+                                ]
+                            ],
+                            [store, i64, ['i64->ptr', ['+', tc, 69704]], 0, 0],
+                            [store, i64, ['i64->ptr', ['+', tc, 69712]], 0, 0]
+                        ]
+                    ],
+                    [store, i64, ['i64->ptr', ['+', tc, 69992]], 0, lv],
+                    [ret, lv]
+                ]
+            ];
+            false -> case (K =:= 2) of
+                true -> [
+                    routine,
+                    "rt_arena_exit_mv",
+                    nil,
+                    '->',
+                    nil,
+                    [attrs, noguard],
+                    [
+                        'let',
+                        [[d, i64, ['tc-load', 'arena-depth']]],
+                        ['if', ['==', d, 0], [ret]],
+                        [
+                            'let*',
+                            [
+                                [tc, i64, ['tc-load', base]],
+                                [nd, i64, ['-', d, 1]],
+                                [a, i64, ['+', tc, 63424]],
+                                [nb, i64, ['if', ['==', nd, 0], 0, [load, i64, ['i64->ptr', ['+', a, [shl, ['-', nd, 1], 5]]], 0]]]
+                            ],
+                            ['call-void', "rt_w1s_sync_arenas", ['+', a, [shl, nd, 5]], 0],
+                            ['tc-store', 'arena-depth', nd],
+                            ['tc-store', 'arena-base', nb],
+                            [
+                                'if',
+                                ['>', nd, 0],
+                                [
+                                    'let',
+                                    [[o, i64, ['+', a, [shl, ['-', nd, 1], 5]]]],
+                                    ['tc-store', 'arena-epoch', [loadx, i64, ['i64->ptr', ['+', tc, 72192]], nd, 8, 0]],
+                                    [store, i64, ['i64->ptr', o], 16, ['or', [load, i64, ['i64->ptr', o], 16], 1]],
+                                    [ret]
+                                ],
+                                [tailcall, "rt_w1s_nursery_shrink"]
+                            ]
+                        ]
+                    ]
+                ];
+                false -> [
+                    routine,
+                    "rt_arena_unwind_to_depth",
+                    [[td, i64], [md, i64]],
+                    '->',
+                    nil,
+                    [attrs, noguard],
+                    [
+                        'let',
+                        [[d, i64, ['tc-load', 'arena-depth']]],
+                        ['if', ['u<=', d, td], [ret]],
+                        [
+                            'let*',
+                            [[tc, i64, ['tc-load', base]], [a, i64, ['+', tc, 63424]], [dr, i64, md], [k, i64, td]],
+                            ['call-void', "rt_w1s_sync_arenas", ['+', a, [shl, td, 5]], 0],
+                            [
+                                while,
+                                ['<', k, d],
+                                [
+                                    'let',
+                                    [[f, i64, [load, i64, ['i64->ptr', ['+', a, [shl, k, 5]]], 16]]],
+                                    ['if', ['!=', ['and', f, 3], 0], ['set!', dr, 1]]
+                                ],
+                                ['set!', k, ['+', k, 1]]
+                            ],
+                            ['tc-store', 'arena-depth', td],
+                            ['if', ['==', td, 0], [progn, ['tc-store', 'arena-base', 0], [ret]]],
+                            [
+                                'let',
+                                [[e, i64, ['+', a, [shl, ['-', td, 1], 5]]]],
+                                ['tc-store', 'arena-base', [load, i64, ['i64->ptr', e], 0]],
+                                ['tc-store', 'arena-epoch', [loadx, i64, ['i64->ptr', ['+', tc, 72192]], td, 8, 0]],
+                                [
+                                    'if',
+                                    ['!=', dr, 0],
+                                    [store, i64, ['i64->ptr', e], 16, ['or', [load, i64, ['i64->ptr', e], 16], 1]]
                                 ]
                             ]
                         ]
                     ]
                 ]
-            ],
-            [ret, [sys, mmap, 0, sz, 3, 34, -1, 0]]
-        ],
+            end
+        end
+    end.
+
+%% Single dynamic AST builder for Wave 2 GC/LOS/arena peak-tracking forms using TC Page 17 offsets
+%% (69968=peak-live, 69976=peak-los, 69984=peak-arena, 69992=los-live; zero static xa_qs_cells .bss).
+xa_air_rt_gc_form(K, A, B) ->
+    case (K =:= 0) of
+        true -> [
+            'let',
+            [[x, i64, ['-', cur_hp, saved_hp]], [p, ptr, ['i64->ptr', ['+', tc, 69984]]]],
+            ['if', ['u>', x, [load, i64, p, 0]], [store, i64, p, 0, x]]
+        ];
+        false -> case (K =:= 1) of
+            true -> [
+                'let*',
+                [
+                    [p, ptr, ['i64->ptr', ['+', tc, 69968]]],
+                    [mbytes, i64, [load, i64, ['i64->ptr', m], 0]],
+                    [x, i64, ['+', [load, i64, p, 24], mbytes]],
+                    [y, i64, ['+', [load, i64, ['i64->ptr', ['+', tc, 168]], 0], x]]
+                ],
+                [
+                    store,
+                    i64,
+                    ['i64->ptr', ['+', tc, 69704]],
+                    0,
+                    ['+', [load, i64, ['i64->ptr', ['+', tc, 69704]], 0], A]
+                ],
+                [store, i64, p, 24, x],
+                ['if', ['u>', x, [load, i64, p, 8]], [store, i64, p, 8, x]],
+                ['if', ['u>', y, [load, i64, p, 0]], [store, i64, p, 0, y]],
+                [
+                    store,
+                    i64,
+                    ['i64->ptr', ['+', tc, 69712]],
+                    0,
+                    ['+', [load, i64, ['i64->ptr', ['+', tc, 69712]], 0], 1]
+                ]
+            ];
+            false -> case (K =:= 2) of
+                true -> case al_truthy(B) of
+                    true ->
+                        [
+                            'let*',
+                            [[p, ptr, ['i64->ptr', ['+', tc, 69968]]], [x, i64, A], [y, i64, ['+', x, [load, i64, p, 24]]]],
+                            ['tc-store', 'gc-bytes-live', x],
+                            ['if', ['u>', y, [load, i64, p, 0]], [store, i64, p, 0, y]]
+                        ];
+                    false ->
+                        [
+                            'let',
+                            [[p, ptr, ['i64->ptr', ['+', tc, 69968]]], [x, i64, A]],
+                            ['tc-store', 'gc-bytes-live', x],
+                            ['if', ['u>', x, [load, i64, p, 0]], [store, i64, p, 0, x]]
+                        ]
+                end;
+                false -> case (K =:= 3) of
+                    true -> [
+                        [
+                            'let',
+                            [[p, ptr, ['i64->ptr', ['+', tc, 69968]]]],
+                            ['if', ['u>', live_t, [load, i64, p, 0]], [store, i64, p, 0, live_t]],
+                            ['if', ['u>', live_los, [load, i64, p, 8]], [store, i64, p, 8, live_los]]
+                        ]
+                    ];
+                    false -> case (K =:= 4) of
+                        true -> [
+                            progn,
+                            [store, i64, sb, 2936, ['tc-load', 'gc-bytes-live']],
+                            [store, i64, sb, 2944, [load, i64, ['i64->ptr', ['+', tc, 69992]], 0]]
+                        ];
+                        false -> case (K =:= 5) of
+                            true -> [progn, [store, i64, ['i64->ptr', ['+', tc, 69992]], 0, 0], ['tc-store', 'gc-bytes-live', 0]];
+                            false -> case (K =:= 6) of
+                                true -> [
+                                    progn,
+                                    ['tc-store', 'gc-bytes-live', [load, i64, sb, 2936]],
+                                    [store, i64, ['i64->ptr', ['+', tc, 69992]], 0, [load, i64, sb, 2944]]
+                                ];
+                                false -> case (K =:= 7) of
+                                    true -> [
+                                        routine,
+                                        "rt_w1s_sync_arenas",
+                                        [[tc, i64], [b, i64]],
+                                        '->',
+                                        nil,
+                                        [attrs, noguard],
+                                        [
+                                            'if',
+                                            ['==', b, 0],
+                                            [
+                                                'let',
+                                                [[s, i64, [load, i64, ['i64->ptr', tc], 0]], [c, i64, ['hp-get']]],
+                                                [
+                                                    'if',
+                                                    [
+                                                        'and',
+                                                        ['u>=', s, ['tc-load', 'nursery-start']],
+                                                        ['u<=', c, ['tc-load', 'nursery-end']],
+                                                        ['u>', c, s]
+                                                    ],
+                                                    [
+                                                        'let',
+                                                        [[x, i64, ['-', c, s]], [p, ptr, ['i64->ptr', ['+', ['tc-load', base], 69984]]]],
+                                                        ['if', ['u>', x, [load, i64, p, 0]], [store, i64, p, 0, x]]
+                                                    ]
+                                                ]
+                                            ],
+                                            [
+                                                'let',
+                                                [[d, i64, ['tc-load', 'arena-depth']]],
+                                                [
+                                                    'if',
+                                                    ['!=', d, 0],
+                                                    [
+                                                        progn,
+                                                        ['tc-store', 'arena-base', b],
+                                                        [
+                                                            'let',
+                                                            [[e, i64, ['+', tc, 63424]], [i, i64, 0]],
+                                                            [
+                                                                while,
+                                                                ['<', i, d],
+                                                                [store, i64, ['i64->ptr', e], 0, b],
+                                                                ['set!', e, ['+', e, 32]],
+                                                                ['set!', i, ['+', i, 1]]
+                                                            ]
+                                                        ]
+                                                    ]
+                                                ]
+                                            ]
+                                        ]
+                                    ];
+                                    false -> case (K =:= 8) of
+                                        true -> xa_air_rt_gc_form_b(0);
+                                        false -> case (K =:= 10) of
+                                            true -> xa_air_rt_gc_form_b(1);
+                                            false -> case (K =:= 11) of
+                                                true -> xa_air_rt_gc_form_b(2);
+                                                false -> case (K =:= 12) of
+                                                    true -> xa_air_rt_gc_form_b(3);
+                                                    false -> [
+                                                        'if',
+                                                        ['>', ['tc-load', 'arena-depth'], 0],
+                                                        ['call-void', "rt_w1s_sync_arenas", ['+', tc, 63424], 0]
+                                                    ]
+                                                end
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Part 2 of the xa-air-rt-w1s-gc-arena-routines Alien-S routine bundle: 7 routines.
+% local
+xa_air_rt_w1s_gc_arena_routines_part_02() ->
+    [xa_air_rt_gc_form(7, nil, nil) | al_cons(xa_air_rt_gc_form(12, nil, nil), [
+    [
+        routine,
+        "rt_w1s_rlim_ge2",
+        [[need, i64]],
+        '->',
+        [i64],
+        [attrs, noguard],
         [
-            routine,
-            "rt_w1s_init_heap",
-            [[sz, i64]],
-            '->',
-            [i64],
-            [attrs, noguard],
+            'let',
+            [[rl, ptr, [alloca, 16]], [res, i64, 9]],
             [
-                'let',
-                [[sbuf, ptr, [alloca, 8]]],
-                [store, i64, sbuf, 0, -7046029254386353131],
+                while,
+                ['!=', res, 0],
+                [
+                    'if',
+                    ['or', ['!=', [sys, prlimit64, 0, res, 0, ['ptr->i64', rl]], 0], ['u<', [load, i64, rl, 0], need]],
+                    [ret, 0]
+                ],
+                ['set!', res, ['if', ['==', res, 9], 2, 0]]
+            ],
+            [ret, 1]
+        ]
+    ],
+    [
+        routine,
+        "rt_w1s_thp_hint",
+        [[base, i64], [sz, i64], [skip, i64]],
+        '->',
+        nil,
+        [attrs, noguard],
+        [
+            impl,
+            [
+                'linux-kernel',
                 [
                     'let',
-                    [[got, i64, [sys, getrandom, ['ptr->i64', sbuf], 8, 0]]],
+                    [[tcb, i64, ['tc-load', base]]],
                     [
-                        store,
-                        i64,
-                        ['i64->ptr', ['sym-addr', "rt_hash_seed"]],
-                        0,
-                        ['if', ['==', got, 8], [load, i64, sbuf, 0], -7046029254386353131]
+                        'if',
+                        [
+                            'and',
+                            ['u>', sz, skip],
+                            ['!=', ['tc-load', sandbox], 2],
+                            ['==', [load, i64, ['i64->ptr', ['+', tcb, 122888]], 0], 0],
+                            ['==', [load, i64, ['i64->ptr', ['+', tcb, 123000]], 0], 0],
+                            ['==', [load, i64, ['i64->ptr', ['sym-addr', "rt_opt_sbworker"]], 0], 0]
+                        ],
+                        ['sys-void', madvise, ['+', base, skip], ['-', sz, skip], 14]
                     ]
                 ]
             ],
+            [portable, [ret]]
+        ]
+    ],
+    [
+        routine,
+        "rt_w1s_thp_hint_heap",
+        [[base, i64], [sz, i64]],
+        '->',
+        nil,
+        [attrs, noguard],
+        [
+            tailcall,
+            "rt_w1s_thp_hint",
+            base,
+            sz,
+            ['if', ['and', ['u>=', sz, 16777216], ['!=', ['tc-load', 'non-main'], 0]], 0, 2097152]
+        ]
+    ],
+    [
+        routine,
+        "rt_w1s_map_nursery",
+        [[sz, i64]],
+        '->',
+        [i64],
+        [attrs, noguard],
+        [
+            'if',
+            [
+                'and',
+                ['>', sz, 0],
+                ['u<=', sz, 1073741824],
+                ['==', [load, i64, ['i64->ptr', ['sym-addr', "rt_opt_sbworker"]], 0], 0]
+            ],
             [
                 'let',
-                [[tab, i64, [sys, mmap, 0, 135168, 3, 34, -1, 0]]],
-                ['if', ['<=', tab, 0], [ret, tab]],
-                [store, i64, ['i64->ptr', ['sym-addr', "rt_sym_buckets"]], 0, tab],
+                [[rsz, i64, [shl, sz, 2]]],
                 [
-                    'let',
-                    [[nb, i64, [call, "rt_w1s_map_nursery", sz]]],
-                    ['if', ['>', nb, 0], ['call-void', "rt_w1s_prefault_init", nb, sz]],
-                    [ret, nb]
+                    'if',
+                    ['!=', [call, "rt_w1s_rlim_ge2", [shl, rsz, 4]], 0],
+                    [
+                        'let',
+                        [[m, i64, [sys, mmap, 0, rsz, 3, 16418, -1, 0]]],
+                        [
+                            'if',
+                            ['>', m, 0],
+                            [
+                                progn,
+                                ['call-void', "rt_w1s_thp_hint", m, rsz, 2097152],
+                                [store, i64, ['i64->ptr', ['sym-addr', "rt_nur_rsv_base"]], 0, m],
+                                [store, i64, ['i64->ptr', ['sym-addr', "rt_nur_rsv_end"]], 0, ['+', m, rsz]],
+                                [ret, m]
+                            ]
+                        ]
+                    ]
                 ]
             ]
+        ],
+        [ret, [sys, mmap, 0, sz, 3, 34, -1, 0]]
+    ],
+    [
+        routine,
+        "rt_w1s_init_heap",
+        [[sz, i64]],
+        '->',
+        [i64],
+        [attrs, noguard],
+        [
+            'let',
+            [[sbuf, ptr, [alloca, 8]]],
+            [store, i64, sbuf, 0, -7046029254386353131],
+            [
+                'let',
+                [[got, i64, [sys, getrandom, ['ptr->i64', sbuf], 8, 0]]],
+                [
+                    store,
+                    i64,
+                    ['i64->ptr', ['sym-addr', "rt_hash_seed"]],
+                    0,
+                    ['if', ['==', got, 8], [load, i64, sbuf, 0], -7046029254386353131]
+                ]
+            ]
+        ],
+        [
+            'let',
+            [[tab, i64, [sys, mmap, 0, 135168, 3, 34, -1, 0]]],
+            ['if', ['<=', tab, 0], [ret, tab]],
+            [store, i64, ['i64->ptr', ['sym-addr', "rt_sym_buckets"]], 0, tab],
+            [
+                'let',
+                [[nb, i64, [call, "rt_w1s_map_nursery", sz]]],
+                ['if', ['>', nb, 0], ['call-void', "rt_w1s_prefault_init", nb, sz]],
+                [ret, nb]
+            ]
         ]
-    ].
+    ]
+])].
 
 %% Part 3 of the xa-air-rt-w1s-gc-arena-routines Alien-S routine bundle: 6 routines.
 % local
@@ -1661,215 +1969,384 @@ xa_air_rt_w1s_gc_arena_routines_part_05() ->
 %% Part 6 of the xa-air-rt-w1s-gc-arena-routines Alien-S routine bundle: 5 routines.
 % local
 xa_air_rt_w1s_gc_arena_routines_part_06() ->
+    al_cons(xa_air_rt_gc_form(11, nil, nil), [
     [
+        routine,
+        "rt_w1s_evac_unfwd",
+        [[w, i64], [a_s, i64], [asz, i64]],
+        '->',
+        nil,
+        [attrs, noguard],
         [
-            routine,
-            "rt_w1s_evac_unfwd",
-            [[w, i64], [a_s, i64], [asz, i64]],
-            '->',
-            nil,
-            [attrs, noguard],
+            'let',
+            [[tg, i64, ['and', w, 7]]],
+            ['if', ['u>=', ['-', tg, 1], 6], [ret]],
             [
                 'let',
-                [[tg, i64, ['and', w, 7]]],
-                ['if', ['u>=', ['-', tg, 1], 6], [ret]],
+                [[obj, i64, ['-', w, tg]]],
+                ['if', ['u>=', ['-', obj, a_s], asz], [ret]],
                 [
                     'let',
-                    [[obj, i64, ['-', w, tg]]],
-                    ['if', ['u>=', ['-', obj, a_s], asz], [ret]],
-                    [
-                        'let',
-                        [[h, i64, [load, i64, ['i64->ptr', obj], 0]]],
-                        ['if', ['==', ['and', h, 1], 0], [ret]],
-                        [store, i64, ['i64->ptr', obj], 0, [load, i64, ['i64->ptr', ['-', h, 1]], 0]],
-                        [store, i64, ['i64->ptr', ['-', h, 1]], 0, obj]
-                    ]
+                    [[h, i64, [load, i64, ['i64->ptr', obj], 0]]],
+                    ['if', ['==', ['and', h, 1], 0], [ret]],
+                    [store, i64, ['i64->ptr', obj], 0, [load, i64, ['i64->ptr', ['-', h, 1]], 0]],
+                    [store, i64, ['i64->ptr', ['-', h, 1]], 0, obj]
                 ]
             ]
-        ],
+        ]
+    ],
+    [
+        routine,
+        "rt_w1s_arena_evac_abort",
+        [[v_i, i64], [ob0, i64], [to_p, i64], [a_s, i64], [asz, i64]],
+        '->',
+        nil,
+        [attrs, noguard, noreturn],
+        ['call-void', "rt_w1s_evac_unfwd", v_i, a_s, asz],
         [
-            routine,
-            "rt_w1s_arena_evac_abort",
-            [[v_i, i64], [ob0, i64], [to_p, i64], [a_s, i64], [asz, i64]],
-            '->',
-            nil,
-            [attrs, noguard, noreturn],
-            ['call-void', "rt_w1s_evac_unfwd", v_i, a_s, asz],
+            'let',
+            [[scan, i64, ob0]],
             [
-                'let',
-                [[scan, i64, ob0]],
+                while,
+                ['u<', scan, to_p],
                 [
-                    while,
-                    ['u<', scan, to_p],
+                    'let',
+                    [[o, i64, [load, i64, ['i64->ptr', scan], 0]]],
+                    ['if', ['u>=', ['-', o, a_s], asz], [break]],
                     [
                         'let',
-                        [[o, i64, [load, i64, ['i64->ptr', scan], 0]]],
-                        ['if', ['u>=', ['-', o, a_s], asz], [break]],
+                        [[hdr, i64, [load, i64, ['i64->ptr', o], 0]]],
                         [
-                            'let',
-                            [[hdr, i64, [load, i64, ['i64->ptr', o], 0]]],
+                            'let-mv',
+                            [[sb, i64], [se, i64]],
+                            [call, "rt_w1s_evac_slots", o, hdr],
                             [
-                                'let-mv',
-                                [[sb, i64], [se, i64]],
-                                [call, "rt_w1s_evac_slots", o, hdr],
+                                'let',
+                                [[sp, i64, sb]],
                                 [
-                                    'let',
-                                    [[sp, i64, sb]],
-                                    [
-                                        while,
-                                        ['u<', sp, se],
-                                        ['call-void', "rt_w1s_evac_unfwd", [load, i64, ['i64->ptr', sp], 0], a_s, asz],
-                                        ['set!', sp, ['+', sp, 8]]
-                                    ]
-                                ]
-                            ],
-                            ['set!', scan, ['+', scan, [shr, hdr, 8]]]
-                        ]
-                    ]
-                ]
-            ],
-            [
-                'let',
-                [[cnt, i64, ['tc-load', 'remset-count']], [rbuf, i64, ['tc-load', 'remset-buf']]],
-                [
-                    while,
-                    [
-                        'and',
-                        ['>', cnt, 0],
-                        ['u<', ['-', [loadx, i64, ['i64->ptr', rbuf], ['-', cnt, 1], 8, 0], ob0], ['-', to_p, ob0]]
-                    ],
-                    ['set!', cnt, ['-', cnt, 1]]
-                ],
-                ['tc-store', 'remset-count', cnt]
-            ],
-            ['if', ['u>', to_p, ob0], [memset, ['i64->ptr', ob0], [trunc, i8, 0], ['-', to_p, ob0]]],
-            ['tc-store', 'old-bump', ob0],
-            [tailcall, "rt_gc_oom"]
-        ],
-        [
-            routine,
-            "rt_w1s_remset_ptr_obj_p",
-            [[from, i64]],
-            '->',
-            [i64],
-            [attrs, noguard],
-            [
-                'let',
-                [
-                    [rcnt, i64, ['tc-load', 'remset-count']],
-                    [rbuf, i64, ['tc-load', 'remset-buf']],
-                    [ri, i64, from],
-                    [wi, i64, from],
-                    [found, i64, 0]
-                ],
-                ['if', ['or', ['==', rbuf, 0], ['>=', from, rcnt]], [ret, 0]],
-                [
-                    while,
-                    ['<', ri, rcnt],
-                    [
-                        'let',
-                        [[e, i64, [loadx, i64, ['i64->ptr', rbuf], ri, 8, 0]], [keep, i64, 1]],
-                        [
-                            'if',
-                            ['!=', ['and', e, 1], 0],
-                            [
-                                'let*',
-                                [[hdr, i64, [load, i64, ['i64->ptr', ['-', e, 1]], 0]], [sub, i64, ['and', hdr, 248]]],
-                                [
-                                    'if',
-                                    ['==', ['and', hdr, 1], 0],
-                                    [
-                                        'if',
-                                        [
-                                            'or',
-                                            ['==', sub, 8],
-                                            ['==', sub, 24],
-                                            ['==', sub, 32],
-                                            ['==', sub, 40],
-                                            ['==', sub, 64],
-                                            ['==', sub, 104],
-                                            ['==', sub, 120],
-                                            ['==', sub, 152],
-                                            ['==', sub, 168],
-                                            ['==', sub, 176],
-                                            ['==', sub, 200],
-                                            ['==', sub, 232]
-                                        ],
-                                        ['set!', found, 1],
-                                        ['set!', keep, 0]
-                                    ]
+                                    while,
+                                    ['u<', sp, se],
+                                    ['call-void', "rt_w1s_evac_unfwd", [load, i64, ['i64->ptr', sp], 0], a_s, asz],
+                                    ['set!', sp, ['+', sp, 8]]
                                 ]
                             ]
                         ],
-                        [
-                            'if',
-                            ['!=', keep, 0],
-                            [progn, [storex, i64, ['i64->ptr', rbuf], wi, 8, 0, e], ['set!', wi, ['+', wi, 1]]]
-                        ]
-                    ],
-                    ['set!', ri, ['+', ri, 1]]
-                ],
-                ['tc-store', 'remset-count', wi],
-                [ret, found]
+                        ['set!', scan, ['+', scan, [shr, hdr, 8]]]
+                    ]
+                ]
             ]
         ],
         [
-            routine,
-            "rt_arena_exit_mv",
-            nil,
-            '->',
-            nil,
-            [attrs, noguard],
+            'let',
+            [[cnt, i64, ['tc-load', 'remset-count']], [rbuf, i64, ['tc-load', 'remset-buf']]],
             [
-                'let',
-                [[depth, i64, ['tc-load', 'arena-depth']]],
-                ['if', ['==', depth, 0], [ret]],
+                while,
                 [
-                    'let*',
+                    'and',
+                    ['>', cnt, 0],
+                    ['u<', ['-', [loadx, i64, ['i64->ptr', rbuf], ['-', cnt, 1], 8, 0], ob0], ['-', to_p, ob0]]
+                ],
+                ['set!', cnt, ['-', cnt, 1]]
+            ],
+            ['tc-store', 'remset-count', cnt]
+        ],
+        ['if', ['u>', to_p, ob0], [memset, ['i64->ptr', ob0], [trunc, i8, 0], ['-', to_p, ob0]]],
+        ['tc-store', 'old-bump', ob0],
+        [tailcall, "rt_gc_oom"]
+    ],
+    [
+        routine,
+        "rt_w1s_remset_ptr_obj_p",
+        [[from, i64]],
+        '->',
+        [i64],
+        [attrs, noguard],
+        [
+            'let',
+            [
+                [rcnt, i64, ['tc-load', 'remset-count']],
+                [rbuf, i64, ['tc-load', 'remset-buf']],
+                [ri, i64, from],
+                [wi, i64, from],
+                [found, i64, 0]
+            ],
+            ['if', ['or', ['==', rbuf, 0], ['>=', from, rcnt]], [ret, 0]],
+            [
+                while,
+                ['<', ri, rcnt],
+                [
+                    'let',
+                    [[e, i64, [loadx, i64, ['i64->ptr', rbuf], ri, 8, 0]], [keep, i64, 1]],
                     [
-                        [tc, i64, ['tc-load', base]],
-                        [new_depth, i64, ['-', depth, 1]],
-                        [arr, i64, ['+', tc, 63424]],
+                        'if',
+                        ['!=', ['and', e, 1], 0],
                         [
-                            new_abase,
-                            i64,
+                            'let*',
+                            [[hdr, i64, [load, i64, ['i64->ptr', ['-', e, 1]], 0]], [sub, i64, ['and', hdr, 248]]],
                             [
                                 'if',
-                                ['==', new_depth, 0],
-                                0,
-                                [load, i64, ['i64->ptr', ['+', arr, [shl, ['-', new_depth, 1], 5]]], 0]
+                                ['==', ['and', hdr, 1], 0],
+                                [
+                                    'if',
+                                    [
+                                        'or',
+                                        ['==', sub, 8],
+                                        ['==', sub, 24],
+                                        ['==', sub, 32],
+                                        ['==', sub, 40],
+                                        ['==', sub, 64],
+                                        ['==', sub, 104],
+                                        ['==', sub, 120],
+                                        ['==', sub, 152],
+                                        ['==', sub, 168],
+                                        ['==', sub, 176],
+                                        ['==', sub, 200],
+                                        ['==', sub, 232]
+                                    ],
+                                    ['set!', found, 1],
+                                    ['set!', keep, 0]
+                                ]
                             ]
                         ]
                     ],
-                    ['tc-store', 'arena-depth', new_depth],
-                    ['tc-store', 'arena-base', new_abase],
+                    [
+                        'if',
+                        ['!=', keep, 0],
+                        [progn, [storex, i64, ['i64->ptr', rbuf], wi, 8, 0, e], ['set!', wi, ['+', wi, 1]]]
+                    ]
+                ],
+                ['set!', ri, ['+', ri, 1]]
+            ],
+            ['tc-store', 'remset-count', wi],
+            [ret, found]
+        ]
+    ],
+    [
+        routine,
+        "rt_w1s_arena_reset_ret",
+        [[v, val], [tc, i64], [saved_hp, i64]],
+        '->',
+        [val],
+        ['call-void', "rt_w1s_arena_do_reset", tc, saved_hp],
+        [
+            'if',
+            [
+                'and',
+                ['==', ['tc-load', 'arena-depth'], 0],
+                ['!=', [load, i64, ['i64->ptr', ['+', tc, 122888]], 0], 0],
+                ['!=', ['and', [load, i64, ['i64->ptr', ['+', tc, 122992]], 0], 4611686018427387904], 0]
+            ],
+            [tailcall, "rt_w1s_arena_shrink_ret", v]
+        ],
+        [ret, v]
+    ]
+]).
+
+%% Part 7 of the xa-air-rt-w1s-gc-arena-routines Alien-S routine bundle: 4 routines.
+% local
+xa_air_rt_w1s_gc_arena_routines_part_07() ->
+    al_cons(xa_air_rt_gc_form(8, nil, nil), [
+    [
+        routine,
+        "rt_w1s_arena_exit_evac",
+        [[v, val], [saved_hp, i64], [cur_hp, i64], [new_depth, i64]],
+        '->',
+        [val],
+        [
+            'let*',
+            [
+                [tc, i64, ['tc-load', base]],
+                [arr, i64, ['+', tc, 63424]],
+                [max_need, i64, ['-', cur_hp, saved_hp]],
+                [mcap, i64, [call, "rt_w1s_max_heap_cap"]],
+                [os, i64, ['tc-load', 'old-start']]
+            ],
+            [
+                'if',
+                ['==', os, 0],
+                [
+                    'let*',
+                    [[alt_s, i64, ['tc-load', 'old-alt-start']], [alt_e, i64, ['tc-load', 'old-alt-end']]],
+                    [impl, [apple, [store, i64, ['i64->ptr', ['+', tc, 73792]], 0, 0]]],
+                    [
+                        'if',
+                        ['!=', ['and', alt_s, 1], 0],
+                        ['call-void', "rt_w1s_ring_leave", 0, 0],
+                        [
+                            'if',
+                            ['and', ['!=', alt_s, 0], ['u>', alt_e, alt_s]],
+                            [
+                                progn,
+                                ['sys-void', munmap, alt_s, ['-', alt_e, alt_s]],
+                                ['tc-store', 'old-alt-start', 0],
+                                ['tc-store', 'old-alt-end', 0]
+                            ]
+                        ]
+                    ],
+                    [
+                        'let*',
+                        [
+                            [init_need, i64, ['if', ['and', ['>', mcap, 0], ['u>', max_need, mcap]], mcap, max_need]],
+                            [isz, i64, [call, "rt_w1s_old_init_sz", init_need, ['tc-load', 'nursery-size']]]
+                        ],
+                        ['if', ['==', [call, "rt_w1s_old_try_init", isz], 0], [progn, ['call-void', "rt_gc_oom"], [ret, v]]]
+                    ]
+                ]
+            ],
+            [
+                'let*',
+                [
+                    [os2, i64, ['tc-load', 'old-start']],
+                    [oe2, i64, ['tc-load', 'old-end']],
+                    [lim_oe, i64, ['if', ['and', ['>', mcap, 0], ['u>', ['-', oe2, os2], mcap]], ['+', os2, mcap], oe2]]
+                ],
+                [
+                    'if',
+                    ['u>', ['+', ['tc-load', 'old-bump'], max_need], lim_oe],
+                    [
+                        'let',
+                        [[kept, val, v]],
+                        [
+                            'if',
+                            ['==', ['tc-load', sandbox], 2],
+                            [
+                                'let',
+                                [[sbhp, i64, [load, i64, ['i64->ptr', ['+', tc, 408]], 0]]],
+                                [
+                                    'if',
+                                    ['u>', cur_hp, sbhp],
+                                    [
+                                        'let',
+                                        [[recl, i64, ['-', cur_hp, sbhp]], [mlft, i64, [load, i64, ['i64->ptr', ['+', tc, 336]], 0]]],
+                                        [
+                                            'if',
+                                            ['u>', recl, mlft],
+                                            [
+                                                progn,
+                                                [store, i64, ['i64->ptr', ['+', tc, 336]], 0, 0],
+                                                ['call-void', "rt_w1s_fatal_sb_mem"],
+                                                [ret, kept]
+                                            ]
+                                        ],
+                                        [store, i64, ['i64->ptr', ['+', tc, 336]], 0, ['-', mlft, recl]],
+                                        [store, i64, ['i64->ptr', ['+', tc, 408]], 0, cur_hp]
+                                    ]
+                                ],
+                                [
+                                    'let',
+                                    [[orig_hl, i64, [load, i64, ['i64->ptr', ['+', tc, 368]], 0]]],
+                                    ['if', ['!=', orig_hl, 0], ['hl-set', orig_hl]]
+                                ]
+                            ]
+                        ],
+                        ['tc-store', 'is-major', 1],
+                        ['call-void', "rt_gc_entry"],
+                        [
+                            'if',
+                            ['==', ['tc-load', sandbox], 2],
+                            [
+                                'let*',
+                                [
+                                    [nhp, i64, ['hp-get']],
+                                    [nhl, i64, ['hl-get']],
+                                    [mlft2, i64, [load, i64, ['i64->ptr', ['+', tc, 336]], 0]],
+                                    [avail2, i64, ['if', ['u>=', nhl, nhp], ['-', nhl, nhp], 0]]
+                                ],
+                                [store, i64, ['i64->ptr', ['+', tc, 368]], 0, nhl],
+                                [store, i64, ['i64->ptr', ['+', tc, 408]], 0, nhp],
+                                [store, i64, ['i64->ptr', ['+', tc, 416]], 0, nhp],
+                                ['if', ['u<', mlft2, avail2], ['hl-set', ['+', nhp, mlft2]]]
+                            ]
+                        ],
+                        [ret, kept]
+                    ]
+                ],
+                [
+                    'let',
+                    [[evac_v, i64, [call, "rt_w1s_arena_evac_val", ['val->i64', v], saved_hp, cur_hp]]],
                     [
                         'if',
                         ['>', new_depth, 0],
                         [
                             'let',
                             [[outer, i64, ['+', arr, [shl, ['-', new_depth, 1], 5]]]],
-                            ['tc-store', 'arena-epoch', [loadx, i64, ['i64->ptr', ['+', tc, 72192]], new_depth, 8, 0]],
-                            [store, i64, ['i64->ptr', outer], 16, ['or', [load, i64, ['i64->ptr', outer], 16], 1]],
-                            [ret]
+                            [store, i64, ['i64->ptr', outer], 16, ['or', [load, i64, ['i64->ptr', outer], 16], 1]]
                         ],
-                        [tailcall, "rt_w1s_nursery_shrink"]
-                    ]
+                        [
+                            'if',
+                            [
+                                'and',
+                                ['!=', [load, i64, ['i64->ptr', ['+', tc, 122888]], 0], 0],
+                                ['!=', ['and', [load, i64, ['i64->ptr', ['+', tc, 122992]], 0], 4611686018427387904], 0]
+                            ],
+                            [tailcall, "rt_w1s_arena_shrink_ret", ['i64->val', evac_v]]
+                        ]
+                    ],
+                    [ret, ['i64->val', evac_v]]
                 ]
             ]
-        ],
+        ]
+    ],
+    [
+        routine,
+        "rt_w1s_arena_exit_remchk",
+        [[v, val]],
+        '->',
+        [val],
         [
-            routine,
-            "rt_w1s_arena_reset_ret",
-            [[v, val], [tc, i64], [saved_hp, i64]],
-            '->',
-            [val],
+            'let*',
+            [
+                [depth, i64, ['tc-load', 'arena-depth']],
+                [tc, i64, ['tc-load', base]],
+                [new_depth, i64, ['-', depth, 1]],
+                [arr, i64, ['+', tc, 63424]],
+                [ent, i64, ['+', arr, [shl, new_depth, 5]]],
+                [saved_hp, i64, [load, i64, ['i64->ptr', ent], 0]],
+                [saved_ep, i64, [load, i64, ['i64->ptr', ent], 8]],
+                [cur_hp, i64, ['hp-get']]
+            ],
+            [
+                'if',
+                ['!=', [call, "rt_w1s_remset_ptr_obj_p", [shr, saved_ep, 32]], 0],
+                [progn, ['call-void', "rt_arena_exit_mv"], [ret, v]]
+            ],
+            [
+                'let',
+                [
+                    [
+                        new_abase,
+                        i64,
+                        [
+                            'if',
+                            ['==', new_depth, 0],
+                            0,
+                            [load, i64, ['i64->ptr', ['+', arr, [shl, ['-', new_depth, 1], 5]]], 0]
+                        ]
+                    ]
+                ],
+                ['tc-store', 'arena-depth', new_depth],
+                ['tc-store', 'arena-base', new_abase],
+                [
+                    'if',
+                    ['>', new_depth, 0],
+                    ['tc-store', 'arena-epoch', [loadx, i64, ['i64->ptr', ['+', tc, 72192]], new_depth, 8, 0]]
+                ]
+            ],
+            [
+                'let*',
+                [[vw, i64, ['val->i64', v]], [tg, i64, ['and', vw, 7]]],
+                [
+                    'if',
+                    ['and', ['u<', ['-', tg, 1], 6], ['u<', ['-', ['-', vw, tg], saved_hp], ['-', cur_hp, saved_hp]]],
+                    [tailcall, "rt_w1s_arena_exit_evac", v, saved_hp, cur_hp, new_depth]
+                ]
+            ],
             ['call-void', "rt_w1s_arena_do_reset", tc, saved_hp],
             [
                 'if',
                 [
                     'and',
-                    ['==', ['tc-load', 'arena-depth'], 0],
+                    ['==', new_depth, 0],
                     ['!=', [load, i64, ['i64->ptr', ['+', tc, 122888]], 0], 0],
                     ['!=', ['and', [load, i64, ['i64->ptr', ['+', tc, 122992]], 0], 4611686018427387904], 0]
                 ],
@@ -1877,606 +2354,290 @@ xa_air_rt_w1s_gc_arena_routines_part_06() ->
             ],
             [ret, v]
         ]
-    ].
-
-%% Part 7 of the xa-air-rt-w1s-gc-arena-routines Alien-S routine bundle: 4 routines.
-% local
-xa_air_rt_w1s_gc_arena_routines_part_07() ->
+    ],
     [
+        routine,
+        "rt_w1s_arena_shrink_ret",
+        [[v, val]],
+        '->',
+        [val],
+        ['call-void', "rt_w1s_nursery_shrink"],
         [
-            routine,
-            "rt_w1s_arena_exit_evac",
-            [[v, val], [saved_hp, i64], [cur_hp, i64], [new_depth, i64]],
-            '->',
-            [val],
+            'let',
+            [[tc, i64, ['tc-load', base]]],
             [
-                'let*',
+                'if',
                 [
-                    [tc, i64, ['tc-load', base]],
-                    [arr, i64, ['+', tc, 63424]],
-                    [max_need, i64, ['-', cur_hp, saved_hp]],
-                    [mcap, i64, [call, "rt_w1s_max_heap_cap"]],
-                    [os, i64, ['tc-load', 'old-start']]
+                    'and',
+                    ['!=', [load, i64, ['i64->ptr', ['+', tc, 122888]], 0], 0],
+                    ['!=', ['and', [load, i64, ['i64->ptr', ['+', tc, 122992]], 0], 4611686018427387904], 0],
+                    ['==', [load, i64, ['i64->ptr', ['+', tc, 122904]], 0], 0],
+                    ['or', ['==', ['tc-load', sandbox], 0], ['==', ['tc-load', sandbox], 3]]
                 ],
                 [
-                    'if',
-                    ['==', os, 0],
-                    [
-                        'let*',
-                        [[alt_s, i64, ['tc-load', 'old-alt-start']], [alt_e, i64, ['tc-load', 'old-alt-end']]],
-                        [impl, [apple, [store, i64, ['i64->ptr', ['+', tc, 73792]], 0, 0]]],
-                        [
-                            'if',
-                            ['!=', ['and', alt_s, 1], 0],
-                            ['call-void', "rt_w1s_ring_leave", 0, 0],
-                            [
-                                'if',
-                                ['and', ['!=', alt_s, 0], ['u>', alt_e, alt_s]],
-                                [
-                                    progn,
-                                    ['sys-void', munmap, alt_s, ['-', alt_e, alt_s]],
-                                    ['tc-store', 'old-alt-start', 0],
-                                    ['tc-store', 'old-alt-end', 0]
-                                ]
-                            ]
-                        ],
-                        [
-                            'let*',
-                            [
-                                [init_need, i64, ['if', ['and', ['>', mcap, 0], ['u>', max_need, mcap]], mcap, max_need]],
-                                [isz, i64, [call, "rt_w1s_old_init_sz", init_need, ['tc-load', 'nursery-size']]]
-                            ],
-                            ['if', ['==', [call, "rt_w1s_old_try_init", isz], 0], [progn, ['call-void', "rt_gc_oom"], [ret, v]]]
-                        ]
-                    ]
-                ],
-                [
-                    'let*',
-                    [
-                        [os2, i64, ['tc-load', 'old-start']],
-                        [oe2, i64, ['tc-load', 'old-end']],
-                        [lim_oe, i64, ['if', ['and', ['>', mcap, 0], ['u>', ['-', oe2, os2], mcap]], ['+', os2, mcap], oe2]]
-                    ],
-                    [
-                        'if',
-                        ['u>', ['+', ['tc-load', 'old-bump'], max_need], lim_oe],
-                        [
-                            'let',
-                            [[kept, val, v]],
-                            [
-                                'if',
-                                ['==', ['tc-load', sandbox], 2],
-                                [
-                                    'let',
-                                    [[sbhp, i64, [load, i64, ['i64->ptr', ['+', tc, 408]], 0]]],
-                                    [
-                                        'if',
-                                        ['u>', cur_hp, sbhp],
-                                        [
-                                            'let',
-                                            [[recl, i64, ['-', cur_hp, sbhp]], [mlft, i64, [load, i64, ['i64->ptr', ['+', tc, 336]], 0]]],
-                                            [
-                                                'if',
-                                                ['u>', recl, mlft],
-                                                [
-                                                    progn,
-                                                    [store, i64, ['i64->ptr', ['+', tc, 336]], 0, 0],
-                                                    ['call-void', "rt_w1s_fatal_sb_mem"],
-                                                    [ret, kept]
-                                                ]
-                                            ],
-                                            [store, i64, ['i64->ptr', ['+', tc, 336]], 0, ['-', mlft, recl]],
-                                            [store, i64, ['i64->ptr', ['+', tc, 408]], 0, cur_hp]
-                                        ]
-                                    ],
-                                    [
-                                        'let',
-                                        [[orig_hl, i64, [load, i64, ['i64->ptr', ['+', tc, 368]], 0]]],
-                                        ['if', ['!=', orig_hl, 0], ['hl-set', orig_hl]]
-                                    ]
-                                ]
-                            ],
-                            ['tc-store', 'is-major', 1],
-                            ['call-void', "rt_gc_entry"],
-                            [
-                                'if',
-                                ['==', ['tc-load', sandbox], 2],
-                                [
-                                    'let*',
-                                    [
-                                        [nhp, i64, ['hp-get']],
-                                        [nhl, i64, ['hl-get']],
-                                        [mlft2, i64, [load, i64, ['i64->ptr', ['+', tc, 336]], 0]],
-                                        [avail2, i64, ['if', ['u>=', nhl, nhp], ['-', nhl, nhp], 0]]
-                                    ],
-                                    [store, i64, ['i64->ptr', ['+', tc, 368]], 0, nhl],
-                                    [store, i64, ['i64->ptr', ['+', tc, 408]], 0, nhp],
-                                    [store, i64, ['i64->ptr', ['+', tc, 416]], 0, nhp],
-                                    ['if', ['u<', mlft2, avail2], ['hl-set', ['+', nhp, mlft2]]]
-                                ]
-                            ],
-                            [ret, kept]
-                        ]
-                    ],
-                    [
-                        'let',
-                        [[evac_v, i64, [call, "rt_w1s_arena_evac_val", ['val->i64', v], saved_hp, cur_hp]]],
-                        [
-                            'if',
-                            ['>', new_depth, 0],
-                            [
-                                'let',
-                                [[outer, i64, ['+', arr, [shl, ['-', new_depth, 1], 5]]]],
-                                [store, i64, ['i64->ptr', outer], 16, ['or', [load, i64, ['i64->ptr', outer], 16], 1]]
-                            ],
-                            [
-                                'if',
-                                [
-                                    'and',
-                                    ['!=', [load, i64, ['i64->ptr', ['+', tc, 122888]], 0], 0],
-                                    ['!=', ['and', [load, i64, ['i64->ptr', ['+', tc, 122992]], 0], 4611686018427387904], 0]
-                                ],
-                                [tailcall, "rt_w1s_arena_shrink_ret", ['i64->val', evac_v]]
-                            ]
-                        ],
-                        [ret, ['i64->val', evac_v]]
-                    ]
+                    progn,
+                    [store, i64, ['i64->ptr', ['+', tc, 123000]], 0, -1],
+                    ['call-void', "rt_gc_entry"],
+                    [store, i64, ['i64->ptr', ['+', tc, 123000]], 0, 0]
                 ]
             ]
         ],
-        [
-            routine,
-            "rt_w1s_arena_exit_remchk",
-            [[v, val]],
-            '->',
-            [val],
-            [
-                'let*',
-                [
-                    [depth, i64, ['tc-load', 'arena-depth']],
-                    [tc, i64, ['tc-load', base]],
-                    [new_depth, i64, ['-', depth, 1]],
-                    [arr, i64, ['+', tc, 63424]],
-                    [ent, i64, ['+', arr, [shl, new_depth, 5]]],
-                    [saved_hp, i64, [load, i64, ['i64->ptr', ent], 0]],
-                    [saved_ep, i64, [load, i64, ['i64->ptr', ent], 8]],
-                    [cur_hp, i64, ['hp-get']]
-                ],
-                [
-                    'if',
-                    ['!=', [call, "rt_w1s_remset_ptr_obj_p", [shr, saved_ep, 32]], 0],
-                    [progn, ['call-void', "rt_arena_exit_mv"], [ret, v]]
-                ],
-                [
-                    'let',
-                    [
-                        [
-                            new_abase,
-                            i64,
-                            [
-                                'if',
-                                ['==', new_depth, 0],
-                                0,
-                                [load, i64, ['i64->ptr', ['+', arr, [shl, ['-', new_depth, 1], 5]]], 0]
-                            ]
-                        ]
-                    ],
-                    ['tc-store', 'arena-depth', new_depth],
-                    ['tc-store', 'arena-base', new_abase],
-                    [
-                        'if',
-                        ['>', new_depth, 0],
-                        ['tc-store', 'arena-epoch', [loadx, i64, ['i64->ptr', ['+', tc, 72192]], new_depth, 8, 0]]
-                    ]
-                ],
-                [
-                    'let*',
-                    [[vw, i64, ['val->i64', v]], [tg, i64, ['and', vw, 7]]],
-                    [
-                        'if',
-                        ['and', ['u<', ['-', tg, 1], 6], ['u<', ['-', ['-', vw, tg], saved_hp], ['-', cur_hp, saved_hp]]],
-                        [tailcall, "rt_w1s_arena_exit_evac", v, saved_hp, cur_hp, new_depth]
-                    ]
-                ],
-                ['call-void', "rt_w1s_arena_do_reset", tc, saved_hp],
-                [
-                    'if',
-                    [
-                        'and',
-                        ['==', new_depth, 0],
-                        ['!=', [load, i64, ['i64->ptr', ['+', tc, 122888]], 0], 0],
-                        ['!=', ['and', [load, i64, ['i64->ptr', ['+', tc, 122992]], 0], 4611686018427387904], 0]
-                    ],
-                    [tailcall, "rt_w1s_arena_shrink_ret", v]
-                ],
-                [ret, v]
-            ]
-        ],
-        [
-            routine,
-            "rt_w1s_arena_exit_dirty",
-            [[v, val]],
-            '->',
-            [val],
-            [attrs, noguard],
-            [
-                'let*',
-                [
-                    [depth, i64, ['tc-load', 'arena-depth']],
-                    [tc, i64, ['tc-load', base]],
-                    [new_depth, i64, ['-', depth, 1]],
-                    [ent, i64, ['+', ['+', tc, 63424], [shl, new_depth, 5]]]
-                ],
-                ['tc-store', 'arena-depth', new_depth],
-                [
-                    'if',
-                    ['>', new_depth, 0],
-                    [
-                        'let',
-                        [[outer, i64, ['-', ent, 32]]],
-                        ['tc-store', 'arena-base', [load, i64, ['i64->ptr', outer], 0]],
-                        ['tc-store', 'arena-epoch', [loadx, i64, ['i64->ptr', ['+', tc, 72192]], new_depth, 8, 0]],
-                        [store, i64, ['i64->ptr', outer], 16, ['or', [load, i64, ['i64->ptr', outer], 16], 1]],
-                        [ret, v]
-                    ]
-                ],
-                ['tc-store', 'arena-base', 0],
-                [
-                    'if',
-                    [
-                        'or',
-                        ['and', ['!=', ['tc-load', sandbox], 2], ['!=', [load, i64, ['i64->ptr', ['+', tc, 73768]], 0], 0]],
-                        [
-                            'and',
-                            ['!=', [load, i64, ['i64->ptr', ['+', tc, 122888]], 0], 0],
-                            ['!=', ['and', [load, i64, ['i64->ptr', ['+', tc, 122992]], 0], 4611686018427387904], 0]
-                        ]
-                    ],
-                    [tailcall, "rt_w1s_arena_shrink_ret", v]
-                ],
-                [ret, v]
-            ]
-        ],
-        [
-            routine,
-            "rt_w1s_arena_shrink_ret",
-            [[v, val]],
-            '->',
-            [val],
-            ['call-void', "rt_w1s_nursery_shrink"],
-            [
-                'let',
-                [[tc, i64, ['tc-load', base]]],
-                [
-                    'if',
-                    [
-                        'and',
-                        ['!=', [load, i64, ['i64->ptr', ['+', tc, 122888]], 0], 0],
-                        ['!=', ['and', [load, i64, ['i64->ptr', ['+', tc, 122992]], 0], 4611686018427387904], 0],
-                        ['==', [load, i64, ['i64->ptr', ['+', tc, 122904]], 0], 0],
-                        ['or', ['==', ['tc-load', sandbox], 0], ['==', ['tc-load', sandbox], 3]]
-                    ],
-                    [
-                        progn,
-                        [store, i64, ['i64->ptr', ['+', tc, 123000]], 0, -1],
-                        ['call-void', "rt_gc_entry"],
-                        [store, i64, ['i64->ptr', ['+', tc, 123000]], 0, 0]
-                    ]
-                ]
-            ],
-            [ret, v]
-        ]
-    ].
+        [ret, v]
+    ]
+]).
 
 %% Part 8 of the xa-air-rt-w1s-gc-arena-routines Alien-S routine bundle: 4 routines.
 % local
 xa_air_rt_w1s_gc_arena_routines_part_08() ->
-    [
+    xa_air_rt_subst(
+        '_',
+        xa_air_rt_gc_form(0, nil, nil),
         [
-            routine,
-            "rt_arena_exit",
-            [[v, val]],
-            '->',
-            [val],
-            [attrs, noguard],
             [
-                'let',
-                [[depth, i64, ['tc-load', 'arena-depth']]],
-                ['if', ['!=', depth, 1], [tailcall, "rt_w1s_arena_exit_nest", v]],
+                routine,
+                "rt_arena_exit",
+                [[v, val]],
+                '->',
+                [val],
+                [attrs, noguard],
                 [
-                    'let*',
+                    'let',
+                    [[depth, i64, ['tc-load', 'arena-depth']]],
+                    ['if', ['!=', depth, 1], [tailcall, "rt_w1s_arena_exit_nest", v]],
                     [
-                        [tc, i64, ['tc-load', base]],
-                        [ent, i64, ['+', tc, 63424]],
-                        [flags, i64, [load, i64, ['i64->ptr', ent], 16]]
-                    ],
-                    ['if', ['!=', ['and', flags, 1], 0], [tailcall, "rt_w1s_arena_exit_dirty", v]],
-                    [
-                        'if',
+                        'let*',
                         [
-                            '!=',
-                            ['and', [load, i64, ['i64->ptr', ent], 8], 4294967295],
-                            ['and', ['+', ['tc-load', 'gc-minor-cnt'], ['tc-load', 'gc-major-cnt']], 4294967295]
+                            [tc, i64, ['tc-load', base]],
+                            [ent, i64, ['+', tc, 63424]],
+                            [flags, i64, [load, i64, ['i64->ptr', ent], 16]]
                         ],
-                        [tailcall, "rt_w1s_arena_exit_dirty", v]
-                    ],
-                    [
-                        'let',
-                        [[saved_hp, i64, [load, i64, ['i64->ptr', ent], 0]], [cur_hp, i64, ['hp-get']]],
-                        ['if', ['u<=', cur_hp, saved_hp], [tailcall, "rt_w1s_arena_exit_dirty", v]],
-                        ['tc-store', 'mv-roots', 0, [nil]],
-                        ['tc-store', 'mv-roots', 1, [nil]],
-                        ['tc-store', 'mv-roots', 2, [nil]],
-                        ['tc-store', 'mv-roots', 3, [nil]],
-                        ['if', ['!=', ['and', flags, 2], 0], [tailcall, "rt_w1s_arena_exit_remchk", v]],
-                        ['let', [[z, i64, ['-', depth, 1]]], ['tc-store', 'arena-depth', z], ['tc-store', 'arena-base', z]],
-                        [
-                            'let*',
-                            [[vw, i64, ['val->i64', v]], [tg, i64, ['and', vw, 7]]],
-                            [
-                                'if',
-                                ['and', ['u<', ['-', tg, 1], 6], ['u<', ['-', ['-', vw, tg], saved_hp], ['-', cur_hp, saved_hp]]],
-                                [tailcall, "rt_w1s_arena_exit_evac", v, saved_hp, cur_hp, 0]
-                            ]
-                        ],
-                        [
-                            'if',
-                            ['or', ['!=', [load, i64, ['i64->ptr', ['+', tc, 69720]], 0], 0], ['==', ['tc-load', sandbox], 2]],
-                            [tailcall, "rt_w1s_arena_reset_ret", v, tc, saved_hp]
-                        ],
-                        ['hp-set', saved_hp],
+                        ['if', ['!=', ['and', flags, 1], 0], [tailcall, "rt_w1s_arena_exit_dirty", v]],
                         [
                             'if',
                             [
-                                'or',
-                                ['!=', [load, i64, ['i64->ptr', ['+', tc, 73768]], 0], 0],
+                                '!=',
+                                ['and', [load, i64, ['i64->ptr', ent], 8], 4294967295],
+                                ['and', ['+', ['tc-load', 'gc-minor-cnt'], ['tc-load', 'gc-major-cnt']], 4294967295]
+                            ],
+                            [tailcall, "rt_w1s_arena_exit_dirty", v]
+                        ],
+                        [
+                            'let',
+                            [[saved_hp, i64, [load, i64, ['i64->ptr', ent], 0]], [cur_hp, i64, ['hp-get']]],
+                            ['if', ['u<=', cur_hp, saved_hp], [tailcall, "rt_w1s_arena_exit_dirty", v]],
+                            '_',
+                            ['tc-store', 'mv-roots', 0, [nil]],
+                            ['tc-store', 'mv-roots', 1, [nil]],
+                            ['tc-store', 'mv-roots', 2, [nil]],
+                            ['tc-store', 'mv-roots', 3, [nil]],
+                            ['if', ['!=', ['and', flags, 2], 0], [tailcall, "rt_w1s_arena_exit_remchk", v]],
+                            ['let', [[z, i64, ['-', depth, 1]]], ['tc-store', 'arena-depth', z], ['tc-store', 'arena-base', z]],
+                            [
+                                'let*',
+                                [[vw, i64, ['val->i64', v]], [tg, i64, ['and', vw, 7]]],
                                 [
-                                    'and',
-                                    ['!=', [load, i64, ['i64->ptr', ['+', tc, 122888]], 0], 0],
-                                    ['!=', ['and', [load, i64, ['i64->ptr', ['+', tc, 122992]], 0], 4611686018427387904], 0]
+                                    'if',
+                                    ['and', ['u<', ['-', tg, 1], 6], ['u<', ['-', ['-', vw, tg], saved_hp], ['-', cur_hp, saved_hp]]],
+                                    [tailcall, "rt_w1s_arena_exit_evac", v, saved_hp, cur_hp, 0]
                                 ]
                             ],
-                            [tailcall, "rt_w1s_arena_shrink_ret", v]
-                        ],
-                        [ret, v]
-                    ]
-                ]
-            ]
-        ],
-        [
-            routine,
-            "rt_w1s_arena_exit_nest",
-            [[v, val]],
-            '->',
-            [val],
-            [attrs, noguard],
-            [
-                'let',
-                [[depth, i64, ['tc-load', 'arena-depth']]],
-                ['if', ['==', depth, 0], [ret, v]],
-                [
-                    'let*',
-                    [
-                        [tc, i64, ['tc-load', base]],
-                        [new_depth, i64, ['-', depth, 1]],
-                        [ent, i64, ['+', ['+', tc, 63424], [shl, new_depth, 5]]],
-                        [flags, i64, [load, i64, ['i64->ptr', ent], 16]]
-                    ],
-                    ['if', ['!=', ['and', flags, 1], 0], [tailcall, "rt_w1s_arena_exit_dirty", v]],
-                    [
-                        'if',
-                        [
-                            '!=',
-                            ['and', [load, i64, ['i64->ptr', ent], 8], 4294967295],
-                            ['and', ['+', ['tc-load', 'gc-minor-cnt'], ['tc-load', 'gc-major-cnt']], 4294967295]
-                        ],
-                        [tailcall, "rt_w1s_arena_exit_dirty", v]
-                    ],
-                    [
-                        'let',
-                        [[saved_hp, i64, [load, i64, ['i64->ptr', ent], 0]], [cur_hp, i64, ['hp-get']]],
-                        ['if', ['u<=', cur_hp, saved_hp], [tailcall, "rt_w1s_arena_exit_dirty", v]],
-                        ['tc-store', 'mv-roots', 0, [nil]],
-                        ['tc-store', 'mv-roots', 1, [nil]],
-                        ['tc-store', 'mv-roots', 2, [nil]],
-                        ['tc-store', 'mv-roots', 3, [nil]],
-                        ['if', ['!=', ['and', flags, 2], 0], [tailcall, "rt_w1s_arena_exit_remchk", v]],
-                        ['tc-store', 'arena-depth', new_depth],
-                        ['tc-store', 'arena-base', [load, i64, ['i64->ptr', ['-', ent, 32]], 0]],
-                        ['tc-store', 'arena-epoch', [loadx, i64, ['i64->ptr', ['+', tc, 72192]], new_depth, 8, 0]],
-                        [
-                            'let*',
-                            [[vw, i64, ['val->i64', v]], [tg, i64, ['and', vw, 7]]],
                             [
                                 'if',
-                                ['and', ['u<', ['-', tg, 1], 6], ['u<', ['-', ['-', vw, tg], saved_hp], ['-', cur_hp, saved_hp]]],
-                                [tailcall, "rt_w1s_arena_exit_evac", v, saved_hp, cur_hp, new_depth]
-                            ]
+                                ['or', ['!=', [load, i64, ['i64->ptr', ['+', tc, 69720]], 0], 0], ['==', ['tc-load', sandbox], 2]],
+                                [tailcall, "rt_w1s_arena_reset_ret", v, tc, saved_hp]
+                            ],
+                            ['hp-set', saved_hp],
+                            [
+                                'if',
+                                [
+                                    'or',
+                                    ['!=', [load, i64, ['i64->ptr', ['+', tc, 73768]], 0], 0],
+                                    [
+                                        'and',
+                                        ['!=', [load, i64, ['i64->ptr', ['+', tc, 122888]], 0], 0],
+                                        ['!=', ['and', [load, i64, ['i64->ptr', ['+', tc, 122992]], 0], 4611686018427387904], 0]
+                                    ]
+                                ],
+                                [tailcall, "rt_w1s_arena_shrink_ret", v]
+                            ],
+                            [ret, v]
+                        ]
+                    ]
+                ]
+            ],
+            [
+                routine,
+                "rt_w1s_arena_exit_nest",
+                [[v, val]],
+                '->',
+                [val],
+                [attrs, noguard],
+                [
+                    'let',
+                    [[depth, i64, ['tc-load', 'arena-depth']]],
+                    ['if', ['==', depth, 0], [ret, v]],
+                    [
+                        'let*',
+                        [
+                            [tc, i64, ['tc-load', base]],
+                            [new_depth, i64, ['-', depth, 1]],
+                            [ent, i64, ['+', ['+', tc, 63424], [shl, new_depth, 5]]],
+                            [flags, i64, [load, i64, ['i64->ptr', ent], 16]]
                         ],
+                        ['if', ['!=', ['and', flags, 1], 0], [tailcall, "rt_w1s_arena_exit_dirty", v]],
                         [
                             'if',
-                            ['or', ['!=', [load, i64, ['i64->ptr', ['+', tc, 69720]], 0], 0], ['==', ['tc-load', sandbox], 2]],
-                            [tailcall, "rt_w1s_arena_reset_ret", v, tc, saved_hp]
+                            [
+                                '!=',
+                                ['and', [load, i64, ['i64->ptr', ent], 8], 4294967295],
+                                ['and', ['+', ['tc-load', 'gc-minor-cnt'], ['tc-load', 'gc-major-cnt']], 4294967295]
+                            ],
+                            [tailcall, "rt_w1s_arena_exit_dirty", v]
                         ],
-                        ['hp-set', saved_hp],
-                        [ret, v]
+                        [
+                            'let',
+                            [[saved_hp, i64, [load, i64, ['i64->ptr', ent], 0]], [cur_hp, i64, ['hp-get']]],
+                            ['if', ['u<=', cur_hp, saved_hp], [tailcall, "rt_w1s_arena_exit_dirty", v]],
+                            ['call-void', "rt_w1s_sync_arenas", ['+', tc, 63424], 0],
+                            ['tc-store', 'mv-roots', 0, [nil]],
+                            ['tc-store', 'mv-roots', 1, [nil]],
+                            ['tc-store', 'mv-roots', 2, [nil]],
+                            ['tc-store', 'mv-roots', 3, [nil]],
+                            ['if', ['!=', ['and', flags, 2], 0], [tailcall, "rt_w1s_arena_exit_remchk", v]],
+                            ['tc-store', 'arena-depth', new_depth],
+                            ['tc-store', 'arena-base', [load, i64, ['i64->ptr', ['-', ent, 32]], 0]],
+                            ['tc-store', 'arena-epoch', [loadx, i64, ['i64->ptr', ['+', tc, 72192]], new_depth, 8, 0]],
+                            [
+                                'let*',
+                                [[vw, i64, ['val->i64', v]], [tg, i64, ['and', vw, 7]]],
+                                [
+                                    'if',
+                                    ['and', ['u<', ['-', tg, 1], 6], ['u<', ['-', ['-', vw, tg], saved_hp], ['-', cur_hp, saved_hp]]],
+                                    [tailcall, "rt_w1s_arena_exit_evac", v, saved_hp, cur_hp, new_depth]
+                                ]
+                            ],
+                            [
+                                'if',
+                                ['or', ['!=', [load, i64, ['i64->ptr', ['+', tc, 69720]], 0], 0], ['==', ['tc-load', sandbox], 2]],
+                                [tailcall, "rt_w1s_arena_reset_ret", v, tc, saved_hp]
+                            ],
+                            ['hp-set', saved_hp],
+                            [ret, v]
+                        ]
                     ]
                 ]
             ]
         ]
-    ].
+    ).
 
 %% Per-TC hold table: [capacity, length], dense [mapping | mark] words, then 2*capacity buckets.
 %% Buckets are dense indices plus one, never addresses or owning references. Capacity is a power of two.
 % local
 xa_air_rt_w1s_sbin_routines() ->
+    al_cons(xa_air_rt_gc_form(10, nil, nil), [
     [
+        routine,
+        "rt_w1s_sbin_bytes",
+        [[cap, i64]],
+        '->',
+        [i64],
+        [attrs, noguard, 'no-tc'],
         [
-            routine,
-            "rt_w1s_sbin_bytes",
-            [[cap, i64]],
-            '->',
-            [i64],
-            [attrs, noguard, 'no-tc'],
-            [
-                'let',
-                [[pgmask, i64, ['if', ['==', ['arch-id'], 1], 16383, 4095]]],
-                [ret, ['and', ['+', ['+', 16, ['*', cap, 24]], pgmask], ['xor', pgmask, -1]]]
-            ]
-        ],
+            'let',
+            [[pgmask, i64, ['if', ['==', ['arch-id'], 1], 16383, 4095]]],
+            [ret, ['and', ['+', ['+', 16, ['*', cap, 24]], pgmask], ['xor', pgmask, -1]]]
+        ]
+    ],
+    [
+        routine,
+        "rt_w1s_sbin_slot",
+        [[tab, i64], [m, i64]],
+        '->',
+        [i64],
+        [attrs, noguard, 'no-tc'],
         [
-            routine,
-            "rt_w1s_sbin_slot",
-            [[tab, i64], [m, i64]],
-            '->',
-            [i64],
-            [attrs, noguard, 'no-tc'],
+            'let*',
             [
-                'let*',
+                [cap, i64, [load, i64, ['i64->ptr', tab], 0]],
+                [ep, ptr, ['i64->ptr', ['+', tab, 16]]],
+                [buckets, i64, ['+', ['+', tab, 16], [shl, cap, 3]]],
+                [mask, i64, ['-', [shl, cap, 1], 1]],
+                [i, i64, ['and', [shr, ['*', [shr, m, 12], -7046029254386353131], 32], mask]]
+            ],
+            [
+                while,
+                ['==', 1, 1],
                 [
-                    [cap, i64, [load, i64, ['i64->ptr', tab], 0]],
-                    [ep, ptr, ['i64->ptr', ['+', tab, 16]]],
-                    [buckets, i64, ['+', ['+', tab, 16], [shl, cap, 3]]],
-                    [mask, i64, ['-', [shl, cap, 1], 1]],
-                    [i, i64, ['and', [shr, ['*', [shr, m, 12], -7046029254386353131], 32], mask]]
-                ],
-                [
-                    while,
-                    ['==', 1, 1],
+                    'let*',
+                    [[slot, i64, ['+', buckets, [shl, i, 3]]], [entry, i64, [load, i64, ['i64->ptr', slot], 0]]],
                     [
-                        'let*',
-                        [[slot, i64, ['+', buckets, [shl, i, 3]]], [entry, i64, [load, i64, ['i64->ptr', slot], 0]]],
-                        [
-                            'if',
-                            ['or', ['==', entry, 0], ['==', ['and', [loadx, i64, ep, ['-', entry, 1], 8, 0], -2], m]],
-                            [ret, slot]
-                        ]
-                    ],
-                    ['set!', i, ['and', ['+', i, 1], mask]]
-                ],
-                [ret, 0]
-            ]
-        ],
-        [
-            routine,
-            "rt_w1s_sbin_reindex",
-            [[tab, i64], [len, i64]],
-            '->',
-            nil,
-            [attrs, noguard, 'no-tc'],
-            [
-                'let*',
-                [[cap, i64, [load, i64, ['i64->ptr', tab], 0]], [ep, i64, ['+', tab, 16]], [i, i64, 0]],
-                [memset, ['i64->ptr', ['+', ep, [shl, cap, 3]]], [trunc, i8, 0], [shl, cap, 4]],
-                [
-                    while,
-                    ['<', i, len],
-                    [
-                        'let*',
-                        [
-                            [m, i64, ['and', [loadx, i64, ['i64->ptr', ep], i, 8, 0], -2]],
-                            [slot, i64, [call, "rt_w1s_sbin_slot", tab, m]]
-                        ],
-                        [store, i64, ['i64->ptr', slot], 0, ['+', i, 1]]
-                    ],
-                    ['set!', i, ['+', i, 1]]
-                ]
-            ]
-        ],
-        [
-            routine,
-            "rt_w1s_sbin_mark_in",
-            [[tab, i64], [m, i64]],
-            '->',
-            nil,
-            [attrs, noguard, 'no-tc'],
-            [
-                'let*',
-                [[slot, i64, [call, "rt_w1s_sbin_slot", tab, m]], [entry, i64, [load, i64, ['i64->ptr', slot], 0]]],
-                [
-                    'if',
-                    ['!=', entry, 0],
-                    [storex, i64, ['i64->ptr', ['+', tab, 16]], ['-', entry, 1], 8, 0, ['or', m, 1]]
-                ]
-            ]
-        ],
-        [
-            routine,
-            "rt_w1s_sbin_mark",
-            [[m, i64]],
-            '->',
-            nil,
-            [attrs, noguard],
-            [
-                'let',
-                [[tab, i64, [load, i64, ['i64->ptr', ['+', ['tc-load', base], 69648]], 0]]],
-                ['if', ['!=', tab, 0], ['call-void', "rt_w1s_sbin_mark_in", tab, m]]
-            ]
-        ],
-        [
-            routine,
-            "rt_w1s_sbin_sweep",
-            [[tc, i64]],
-            '->',
-            [i64],
-            [attrs, noguard],
-            [
-                'let',
-                [[tab, i64, [load, i64, ['i64->ptr', ['+', tc, 69648]], 0]], [live_los, i64, 0]],
-                [
-                    'if',
-                    ['!=', tab, 0],
-                    [
-                        'let',
-                        [[len, i64, [load, i64, ['i64->ptr', tab], 8]], [ep, i64, ['+', tab, 16]], [i, i64, 0], [w, i64, 0]],
-                        [
-                            while,
-                            ['<', i, len],
-                            [
-                                'let',
-                                [[marked, i64, [loadx, i64, ['i64->ptr', ep], i, 8, 0]]],
-                                [
-                                    'if',
-                                    ['!=', ['and', marked, 1], 0],
-                                    [
-                                        'let',
-                                        [[m, i64, ['and', marked, -2]]],
-                                        [storex, i64, ['i64->ptr', ep], w, 8, 0, m],
-                                        ['set!', live_los, ['+', live_los, [load, i64, ['i64->ptr', m], 0]]],
-                                        ['set!', w, ['+', w, 1]]
-                                    ],
-                                    ['call-void', "rt_w1s_slab_drop_tc", tc, marked]
-                                ]
-                            ],
-                            ['set!', i, ['+', i, 1]]
-                        ],
-                        [
-                            'if',
-                            ['==', w, 0],
-                            [
-                                'let',
-                                [[tbytes, i64, [call, "rt_w1s_sbin_bytes", [load, i64, ['i64->ptr', tab], 0]]]],
-                                [store, i64, ['i64->ptr', ['+', tc, 69648]], 0, 0],
-                                [
-                                    impl,
-                                    [apple, ['call-void', "rt_pal_munmap_raw", tab, tbytes]],
-                                    [portable, ['sys-void', munmap, tab, tbytes]]
-                                ]
-                            ],
-                            [
-                                progn,
-                                [store, i64, ['i64->ptr', tab], 8, w],
-                                ['if', ['!=', w, len], ['call-void', "rt_w1s_sbin_reindex", tab, w]]
-                            ]
-                        ],
-                        [store, i64, ['i64->ptr', ['+', tc, 69704]], 0, 0],
-                        [store, i64, ['i64->ptr', ['+', tc, 69712]], 0, 0]
+                        'if',
+                        ['or', ['==', entry, 0], ['==', ['and', [loadx, i64, ep, ['-', entry, 1], 8, 0], -2], m]],
+                        [ret, slot]
                     ]
                 ],
-                [ret, live_los]
+                ['set!', i, ['and', ['+', i, 1], mask]]
+            ],
+            [ret, 0]
+        ]
+    ],
+    [
+        routine,
+        "rt_w1s_sbin_reindex",
+        [[tab, i64], [len, i64]],
+        '->',
+        nil,
+        [attrs, noguard, 'no-tc'],
+        [
+            'let*',
+            [[cap, i64, [load, i64, ['i64->ptr', tab], 0]], [ep, i64, ['+', tab, 16]], [i, i64, 0]],
+            [memset, ['i64->ptr', ['+', ep, [shl, cap, 3]]], [trunc, i8, 0], [shl, cap, 4]],
+            [
+                while,
+                ['<', i, len],
+                [
+                    'let*',
+                    [
+                        [m, i64, ['and', [loadx, i64, ['i64->ptr', ep], i, 8, 0], -2]],
+                        [slot, i64, [call, "rt_w1s_sbin_slot", tab, m]]
+                    ],
+                    [store, i64, ['i64->ptr', slot], 0, ['+', i, 1]]
+                ],
+                ['set!', i, ['+', i, 1]]
             ]
         ]
-    ].
+    ],
+    [
+        routine,
+        "rt_w1s_sbin_mark_in",
+        [[tab, i64], [m, i64]],
+        '->',
+        nil,
+        [attrs, noguard, 'no-tc'],
+        [
+            'let*',
+            [[slot, i64, [call, "rt_w1s_sbin_slot", tab, m]], [entry, i64, [load, i64, ['i64->ptr', slot], 0]]],
+            [
+                'if',
+                ['!=', entry, 0],
+                [storex, i64, ['i64->ptr', ['+', tab, 16]], ['-', entry, 1], 8, 0, ['or', m, 1]]
+            ]
+        ]
+    ],
+    [
+        routine,
+        "rt_w1s_sbin_mark",
+        [[m, i64]],
+        '->',
+        nil,
+        [attrs, noguard],
+        [
+            'let',
+            [[tab, i64, [load, i64, ['i64->ptr', ['+', ['tc-load', base], 69648]], 0]]],
+            ['if', ['!=', tab, 0], ['call-void', "rt_w1s_sbin_mark_in", tab, m]]
+        ]
+    ]
+]).
 
 %% Bounded process-wide large-slab reuse pool: unified lock/pop/push/drain, guarded TC drop, bucketing, worker alloc.
 %% Layout of rt_slab_pool (536 B used, 544 B 16B-aligned in .bss): [0]=lock, [8]=cnt (0..32), [16]=total_bytes (<= 33816576), [24+16*i]={addr, bytes}.
@@ -2768,7 +2929,7 @@ xa_air_rt_w1s_slab_pool() ->
 %% without copying, minor GC skips them, actor spawn/send shares them zero-copy, and actor/lib teardown frees them.
 % local
 xa_air_rt_w1s_los_routines() ->
-    [
+    xa_air_rt_subst('_', xa_air_rt_gc_form(1, totb, nil), [
         [
             routine,
             "rt_w1s_los_map_bytes",
@@ -2834,27 +2995,7 @@ xa_air_rt_w1s_los_routines() ->
                     [storex, i64, ['i64->ptr', ['+', tab, 16]], len, 8, 0, ['if', ['!=', is_maj, 0], ['or', m, 1], m]],
                     [store, i64, ['i64->ptr', slot], 0, ['+', len, 1]],
                     [store, i64, ['i64->ptr', tab], 8, ['+', len, 1]],
-                    [
-                        'if',
-                        ['==', is_maj, 0],
-                        [
-                            progn,
-                            [
-                                store,
-                                i64,
-                                ['i64->ptr', ['+', tc, 69704]],
-                                0,
-                                ['+', [load, i64, ['i64->ptr', ['+', tc, 69704]], 0], totb]
-                            ],
-                            [
-                                store,
-                                i64,
-                                ['i64->ptr', ['+', tc, 69712]],
-                                0,
-                                ['+', [load, i64, ['i64->ptr', ['+', tc, 69712]], 0], 1]
-                            ]
-                        ]
-                    ],
+                    ['if', ['==', is_maj, 0], '_'],
                     [ret, 1]
                 ]
             ]
@@ -3016,7 +3157,7 @@ xa_air_rt_w1s_los_routines() ->
                 ]
             ]
         ]
-    ].
+    ]).
 
 %% ACR-aware initial old-gen sizing and soft-end cap for rt_old_alloc so pooled 64 KiB..2 MiB ACR actor slabs stay in
 %% their bucket instead of mapping 1 MiB up front or filling past 2 MiB and thrashing raw unpooled mmap/munmap pairs.
@@ -4222,4 +4363,10 @@ al_truthy(_) -> true.
 
 al_cons(H, nil) -> [H];
 al_cons(H, T) -> [H | T].
+
+al_car([H | _]) -> H;
+al_car(_) -> nil.
+
+al_cdr([_ | T]) -> T;
+al_cdr(_) -> nil.
 

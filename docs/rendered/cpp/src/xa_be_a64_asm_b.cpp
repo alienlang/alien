@@ -6252,56 +6252,15 @@ template <typename C> inline auto al_reverse(const C& xs) {
 /// Return exact GPR argument bitmask (`0`, `1`, `3`, or `7`) for fixed-arity runtime helpers, or `-1` if unknown.
 // local
 [[nodiscard]] AlVal xa_be_a64_peep_rt_arity_mask(auto lbl) {
-  if (!(al_is_str(lbl) &&
+  if (al_is_str(lbl) &&
     (al_len(lbl) >= int64_t{7}) &&
     (al_at_c<0>(lbl) == int64_t{114}) &&
     (al_at_c<1>(lbl) == int64_t{116}) &&
-    (al_at_c<2>(lbl) == int64_t{95}))) {
-    return int64_t{-1};
-  } else if (al_equal(lbl, "rt_f64_box")) {
-    return int64_t{0};
-  } else if (al_equal(lbl, "rt_alloc") ||
-    al_equal(lbl, "rt_w1d_vec_writable") ||
-    al_equal(lbl, "rt_w1d_in_nursery") ||
-    al_equal(lbl, "rt_f64_unbox") ||
-    al_equal(lbl, "rt_f64_from_i64_u") ||
-    al_equal(lbl, "rt_b_string_length") ||
-    al_equal(lbl, "rt_b_vec_len") ||
-    al_equal(lbl, "rt_b_i64_vec_len") ||
-    al_equal(lbl, "rt_b_f64_vec_len") ||
-    al_equal(lbl, "rt_b_f32_vec_len") ||
-    al_equal(lbl, "rt_b_i32_vec_len") ||
-    al_equal(lbl, "rt_b_u8_vec_len")) {
-    return int64_t{1};
-  } else if (al_equal(lbl, "rt_rem_slot") ||
-    al_equal(lbl, "rt_add2") ||
-    al_equal(lbl, "rt_sub2") ||
-    al_equal(lbl, "rt_mul2") ||
-    al_equal(lbl, "rt_div2") ||
-    al_equal(lbl, "rt_mod2") ||
-    al_equal(lbl, "rt_equal_bool") ||
-    al_equal(lbl, "rt_b_char_code_at") ||
-    al_equal(lbl, "rt_str_append2") ||
-    al_equal(lbl, "rt_b_string_ref") ||
-    al_equal(lbl, "rt_b_vec_ref") ||
-    al_equal(lbl, "rt_b_i64_vec_ref") ||
-    al_equal(lbl, "rt_b_f64_vec_ref") ||
-    al_equal(lbl, "rt_b_f32_vec_ref") ||
-    al_equal(lbl, "rt_b_i32_vec_ref") ||
-    al_equal(lbl, "rt_b_u8_vec_ref")) {
-    return int64_t{3};
-  } else if (al_equal(lbl, "rt_b_vec_set") ||
-    al_equal(lbl, "rt_b_i64_vec_set") ||
-    al_equal(lbl, "rt_fbip_i64_vec_set") ||
-    al_equal(lbl, "rt_b_f64_vec_set") ||
-    al_equal(lbl, "rt_fbip_f64_vec_set") ||
-    al_equal(lbl, "rt_b_f32_vec_set") ||
-    al_equal(lbl, "rt_fbip_f32_vec_set") ||
-    al_equal(lbl, "rt_b_i32_vec_set") ||
-    al_equal(lbl, "rt_fbip_i32_vec_set") ||
-    al_equal(lbl, "rt_b_u8_vec_set") ||
-    al_equal(lbl, "rt_fbip_u8_vec_set")) {
-    return int64_t{7};
+    (al_at_c<2>(lbl) == int64_t{95})) {
+    return xa_kv_uint(
+      lbl,
+      " rt_f64_box:0 rt_alloc:1 rt_w1d_vec_writable:1 rt_w1d_in_nursery:1 rt_f64_unbox:1 rt_f64_from_i64_u:1 rt_b_string_length:1 rt_b_vec_len:1 rt_b_i64_vec_len:1 rt_b_f64_vec_len:1 rt_b_f32_vec_len:1 rt_b_i32_vec_len:1 rt_b_u8_vec_len:1 rt_rem_slot:3 rt_add2:3 rt_sub2:3 rt_mul2:3 rt_div2:3 rt_mod2:3 rt_equal_bool:3 rt_b_char_code_at:3 rt_str_append2:3 rt_b_string_ref:3 rt_b_vec_ref:3 rt_b_i64_vec_ref:3 rt_b_f64_vec_ref:3 rt_b_f32_vec_ref:3 rt_b_i32_vec_ref:3 rt_b_u8_vec_ref:3 rt_b_vec_set:7 rt_b_i64_vec_set:7 rt_fbip_i64_vec_set:7 rt_b_f64_vec_set:7 rt_fbip_f64_vec_set:7 rt_b_f32_vec_set:7 rt_fbip_f32_vec_set:7 rt_b_i32_vec_set:7 rt_fbip_i32_vec_set:7 rt_b_u8_vec_set:7 rt_fbip_u8_vec_set:7 "
+    );
   } else {
     return int64_t{-1};
   }

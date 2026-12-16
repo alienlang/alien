@@ -1817,7 +1817,7 @@ private fun xaAirRtCoreGcPart1(): Any? {
 
 // Core allocator and copying-GC routines rt_gc_run through rt_gc_grow_for (part 2 of 2 of xa-air-rt-core-gc-routines).
 private fun xaAirRtCoreGcPart2(): Any? {
-    return listOf(listOf("routine", "rt_gc_run", null, "->", null, listOf("attrs", "noguard"), listOf(
+    return xaAirRtSubst("_", xaAirRtGcForm(2L, listOf("-", "new_hp", "to_s"), null), listOf(listOf("routine", "rt_gc_run", null, "->", null, listOf("attrs", "noguard"), listOf(
         "impl",
         listOf(
             "apple",
@@ -2012,7 +2012,7 @@ private fun xaAirRtCoreGcPart2(): Any? {
                 listOf("tc-store", "old-alt-start", "from_s"),
                 listOf("tc-store", "old-alt-end", "from_e"),
                 listOf("tc-store", "gc-minor-cnt", listOf("+", listOf("tc-load", "gc-minor-cnt"), 1L)),
-                listOf("tc-store", "gc-bytes-live", listOf("-", "new_hp", "to_s")),
+                "_",
                 listOf("hp-set", "new_hp"),
                 listOf("hl-set", "to_e")
             )
@@ -2119,7 +2119,7 @@ private fun xaAirRtCoreGcPart2(): Any? {
                 )
             )
         )
-    ))
+    )))
 }
 
 // Returns M4a core noguard copying-GC routines (rt_alloc, rt_alloc_slow, copy, scan, sweep, run, grow_for).

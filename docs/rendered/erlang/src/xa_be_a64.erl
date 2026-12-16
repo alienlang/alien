@@ -189,56 +189,15 @@ xa_be_a64_vec_to_list(V) ->
 
 %% Map AArch64 (and x86-alias) condition code strings or 4-bit integers to ARMv8 cond nibble 0..15.
 xa_be_a64_cc_code(Cc) ->
-    case ((Cc =:= "eq") orelse (Cc =:= "e")) of
-        true -> 0;
-        false -> case (Cc =:= "ne") of
-            true -> 1;
-            false -> case ((Cc =:= "cs") orelse (Cc =:= "hs") orelse (Cc =:= "ae")) of
-                true -> 2;
-                false -> case ((Cc =:= "cc") orelse (Cc =:= "lo") orelse (Cc =:= "b")) of
-                    true -> 3;
-                    false -> case ((Cc =:= "mi") orelse (Cc =:= "s")) of
-                        true -> 4;
-                        false -> case ((Cc =:= "pl") orelse (Cc =:= "ns")) of
-                            true -> 5;
-                            false -> case ((Cc =:= "vs") orelse (Cc =:= "o")) of
-                                true -> 6;
-                                false -> case ((Cc =:= "vc") orelse (Cc =:= "no")) of
-                                    true -> 7;
-                                    false -> case ((Cc =:= "hi") orelse (Cc =:= "a")) of
-                                        true -> 8;
-                                        false -> case ((Cc =:= "ls") orelse (Cc =:= "be")) of
-                                            true -> 9;
-                                            false -> case (Cc =:= "ge") of
-                                                true -> 10;
-                                                false -> case ((Cc =:= "lt") orelse (Cc =:= "l")) of
-                                                    true -> 11;
-                                                    false -> case ((Cc =:= "gt") orelse (Cc =:= "g")) of
-                                                        true -> 12;
-                                                        false -> case (Cc =:= "le") of
-                                                            true -> 13;
-                                                            false -> case (Cc =:= "al") of
-                                                                true -> 14;
-                                                                false -> case (Cc =:= "nv") of
-                                                                    true -> 15;
-                                                                    false -> case is_number(Cc) of
-                                                                        true -> (Cc band 15);
-                                                                        false -> error(("Unknown AArch64 cond: " ++ al_str(Cc)))
-                                                                    end
-                                                                end
-                                                            end
-                                                        end
-                                                    end
-                                                end
-                                            end
-                                        end
-                                    end
-                                end
-                            end
-                        end
-                    end
-                end
-            end
+    N = xa_kv_uint(
+        Cc,
+        " eq:0 e:0 ne:1 cs:2 hs:2 ae:2 cc:3 lo:3 b:3 mi:4 s:4 pl:5 ns:5 vs:6 o:6 vc:7 no:7 hi:8 a:8 ls:9 be:9 ge:10 lt:11 l:11 gt:12 g:12 le:13 al:14 nv:15 "
+    ),
+    case (N >= 0) of
+        true -> N;
+        false -> case is_number(Cc) of
+            true -> (Cc band 15);
+            false -> error(("Unknown AArch64 cond: " ++ al_str(Cc)))
         end
     end.
 

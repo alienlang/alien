@@ -408,20 +408,22 @@ template <typename H, typename T> inline auto al_cons(H&& h, const T& t) {
   [[maybe_unused]] const auto _x_th_1 = sexp(sexp(al_sym("ret")));
   [[maybe_unused]] const auto _x_th_2 = xa_acr_a64_clear_pairs(int64_t{1}, int64_t{8}, _x_th_1);
   [[maybe_unused]] const auto _x_th_3 = al_cons(sexp(al_sym("add-i12"), int64_t{1}, int64_t{0}, int64_t{30}), _x_th_2);
-  [[maybe_unused]] const auto _x_th_4 = al_cons(sexp(al_sym("str-x"), int64_t{31}, int64_t{1}, int64_t{160}), _x_th_3);
-  [[maybe_unused]] const auto _x_th_5 = xa_acr_a64_clear_pairs(int64_t{1}, int64_t{10}, _x_th_4);
-  [[maybe_unused]] const auto _x_th_6 = al_cons(sexp(al_sym("add-i12"), int64_t{1}, int64_t{0}, int64_t{17}), _x_th_5);
-  [[maybe_unused]] const auto _x_th_7 = xa_acr_a64_clear_pairs(int64_t{1}, int64_t{4}, _x_th_6);
-  [[maybe_unused]] const auto _x_th_8 = al_cons(sexp(al_sym("add-i"), int64_t{1}, int64_t{1}, int64_t{4032}), _x_th_7);
-  [[maybe_unused]] const auto _x_th_9 = al_cons(sexp(al_sym("add-i12"), int64_t{1}, int64_t{0}, int64_t{15}), _x_th_8);
-  [[maybe_unused]] const auto _x_th_10 = xa_acr_a64_clear_pairs(int64_t{1}, int64_t{2}, _x_th_9);
-  [[maybe_unused]] const auto _x_th_11 = al_cons(sexp(al_sym("add-i"), int64_t{1}, int64_t{1}, int64_t{1952}), _x_th_10);
-  [[maybe_unused]] const auto _x_th_12 = al_cons(sexp(al_sym("add-i12"), int64_t{1}, int64_t{0}, int64_t{15}), _x_th_11);
-  [[maybe_unused]] const auto _x_th_13 = xa_acr_a64_clear_pairs(int64_t{0}, int64_t{32}, _x_th_12);
-  [[maybe_unused]] const auto _x_th_14 = al_cons(sexp(al_sym("lbl"), "rt_acr_clear_tc"), _x_th_13);
-  [[maybe_unused]] const auto _x_th_15 = al_cons(sexp(al_sym("ret")), _x_th_14);
-  [[maybe_unused]] const auto _x_th_16 = xa_acr_a64_clear_pairs(int64_t{0}, int64_t{16}, _x_th_15);
-  return al_cons(sexp(al_sym("lbl"), "rt_acr_clear_desc"), _x_th_16);
+  [[maybe_unused]] const auto _x_th_4 = al_cons(sexp(al_sym("stp-off"), int64_t{31}, int64_t{31}, int64_t{1}, int64_t{44}), _x_th_3);
+  [[maybe_unused]] const auto _x_th_5 = al_cons(sexp(al_sym("stp-off"), int64_t{31}, int64_t{31}, int64_t{1}, int64_t{42}), _x_th_4);
+  [[maybe_unused]] const auto _x_th_6 = al_cons(sexp(al_sym("str-x"), int64_t{31}, int64_t{1}, int64_t{160}), _x_th_5);
+  [[maybe_unused]] const auto _x_th_7 = xa_acr_a64_clear_pairs(int64_t{1}, int64_t{10}, _x_th_6);
+  [[maybe_unused]] const auto _x_th_8 = al_cons(sexp(al_sym("add-i12"), int64_t{1}, int64_t{0}, int64_t{17}), _x_th_7);
+  [[maybe_unused]] const auto _x_th_9 = xa_acr_a64_clear_pairs(int64_t{1}, int64_t{4}, _x_th_8);
+  [[maybe_unused]] const auto _x_th_10 = al_cons(sexp(al_sym("add-i"), int64_t{1}, int64_t{1}, int64_t{4032}), _x_th_9);
+  [[maybe_unused]] const auto _x_th_11 = al_cons(sexp(al_sym("add-i12"), int64_t{1}, int64_t{0}, int64_t{15}), _x_th_10);
+  [[maybe_unused]] const auto _x_th_12 = xa_acr_a64_clear_pairs(int64_t{1}, int64_t{2}, _x_th_11);
+  [[maybe_unused]] const auto _x_th_13 = al_cons(sexp(al_sym("add-i"), int64_t{1}, int64_t{1}, int64_t{1952}), _x_th_12);
+  [[maybe_unused]] const auto _x_th_14 = al_cons(sexp(al_sym("add-i12"), int64_t{1}, int64_t{0}, int64_t{15}), _x_th_13);
+  [[maybe_unused]] const auto _x_th_15 = xa_acr_a64_clear_pairs(int64_t{0}, int64_t{32}, _x_th_14);
+  [[maybe_unused]] const auto _x_th_16 = al_cons(sexp(al_sym("lbl"), "rt_acr_clear_tc"), _x_th_15);
+  [[maybe_unused]] const auto _x_th_17 = al_cons(sexp(al_sym("ret")), _x_th_16);
+  [[maybe_unused]] const auto _x_th_18 = xa_acr_a64_clear_pairs(int64_t{0}, int64_t{16}, _x_th_17);
+  return al_cons(sexp(al_sym("lbl"), "rt_acr_clear_desc"), _x_th_18);
 }
 
 /// Combine switch, polling, descriptor lifetime, and memory syscall stubs for the native backend.

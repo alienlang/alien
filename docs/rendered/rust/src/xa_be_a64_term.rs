@@ -397,57 +397,14 @@ pub fn xa_be_a64_retguard_code(attrs: Val) -> Val {
     if a.is_none() {
         None
     } else {
-        let k = tail(a);
-        if (k == "any") {
-            0
-        } else if (k == "fix") {
-            1
-        } else if (k == "f64") {
-            2
-        } else if ((k == "string") || (k == "str")) {
-            3
-        } else if ((k == "symbol") || (k == "sym")) {
-            4
-        } else if (k == "pair") {
-            5
-        } else if (k == "list") {
-            6
-        } else if (k == "vec") {
-            7
-        } else if (k == "map") {
-            8
-        } else if ((k == "closure") || (k == "clo") || (k == "fn")) {
-            9
-        } else if (k == "slice") {
-            10
-        } else if (k == "pid") {
-            11
-        } else if (k == "i64-vec") {
-            12
-        } else if (k == "f64-vec") {
-            13
-        } else if (k == "f32-vec") {
-            14
-        } else if (k == "i32-vec") {
-            15
-        } else if (k == "u8-vec") {
-            16
-        } else if (k == "number") {
-            17
-        } else if (k == "bigint") {
-            18
-        } else if (k == "future") {
-            19
-        } else if (k == "raw-f64-struct") {
-            20
-        } else if (k == "raw-i64-struct") {
-            21
-        } else if (k == "ext-bytes") {
-            22
-        } else if (k == "mut-bytes") {
-            23
-        } else {
+        let n = xa_kv_uint(
+            tail(a),
+            " any:0 fix:1 f64:2 string:3 str:3 symbol:4 sym:4 pair:5 list:6 vec:7 map:8 closure:9 clo:9 fn:9 slice:10 pid:11 i64-vec:12 f64-vec:13 f32-vec:14 i32-vec:15 u8-vec:16 number:17 bigint:18 future:19 raw-f64-struct:20 raw-i64-struct:21 ext-bytes:22 mut-bytes:23 "
+        );
+        if (n < 0) {
             None
+        } else {
+            n
         }
     }
 }
@@ -3115,79 +3072,7 @@ pub fn xa_be_a64_chk_gpr30_p(r: Val) -> Val {
 
 /// Validate that a condition code string is a legal ARMv8 condition mnemonic.
 pub fn xa_be_a64_chk_cc_p(cc: Val) -> Val {
-    (
-        stringp(cc) &&
-        (
-            (cc == "eq") ||
-            (
-                (cc == "e") ||
-                (
-                    (cc == "ne") ||
-                    (
-                        (cc == "cs") ||
-                        (
-                            (cc == "hs") ||
-                            (
-                                (cc == "ae") ||
-                                (
-                                    (cc == "cc") ||
-                                    (
-                                        (cc == "lo") ||
-                                        (
-                                            (cc == "b") ||
-                                            (
-                                                (cc == "mi") ||
-                                                (
-                                                    (cc == "s") ||
-                                                    (
-                                                        (cc == "pl") ||
-                                                        (
-                                                            (cc == "ns") ||
-                                                            (
-                                                                (cc == "vs") ||
-                                                                (
-                                                                    (cc == "o") ||
-                                                                    (
-                                                                        (cc == "vc") ||
-                                                                        (
-                                                                            (cc == "no") ||
-                                                                            (
-                                                                                (cc == "hi") ||
-                                                                                (
-                                                                                    (cc == "a") ||
-                                                                                    (
-                                                                                        (cc == "ls") ||
-                                                                                        (
-                                                                                            (cc == "be") ||
-                                                                                            (
-                                                                                                (cc == "ge") ||
-                                                                                                (
-                                                                                                    (cc == "lt") ||
-                                                                                                    ((cc == "l") || ((cc == "gt") || ((cc == "g") || ((cc == "le") || (cc == "al")))))
-                                                                                                )
-                                                                                            )
-                                                                                        )
-                                                                                    )
-                                                                                )
-                                                                            )
-                                                                        )
-                                                                    )
-                                                                )
-                                                            )
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            )
-        )
-    )
+    xa_set_has(cc, " eq e ne cs hs ae cc lo b mi s pl ns vs o vc no hi a ls be ge lt l gt g le al ")
 }
 
 /// Validate one emitted AArch64 IR instruction's mnemonic, register ranges, immediate widths,

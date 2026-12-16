@@ -1723,7 +1723,8 @@ def xa_air_rt_w2p_pool_part_07():
                     [
                         sym("progn"),
                         [sym("store"), sym("i64"), sym("sc"), 56, 0],
-                        [sym("store"), sym("i64"), sym("sc"), 64, 0]
+                        [sym("store"), sym("i64"), sym("sc"), 64, 0],
+                        [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 69992]], 0, 0]
                     ]
                 ],
                 [
@@ -1753,6 +1754,7 @@ def xa_air_rt_w2p_pool_part_07():
                 [sym("hp-set"), sym("ns")],
                 [sym("hl-set"), sym("ne")],
                 [sym("tc-store"), sym("old-bump"), sym("os")],
+                [sym("tc-store"), sym("gc-bytes-live"), 0],
                 [sym("tc-store"), sym("remset-count"), 0],
                 [sym("tc-store"), sym("arena-depth"), 0],
                 [sym("tc-store"), sym("arena-base"), 0],
@@ -1771,7 +1773,7 @@ def xa_air_rt_w2p_pool_part_07():
 # Part 8 of the work-steal pool routine bundle assembled by xa-air-rt-w2p-pool-routines: rt_w2p_pool_enter_steal (1 routine).
 # local
 def xa_air_rt_w2p_pool_part_08():
-    return [[sym("routine"), "rt_w2p_pool_enter_steal", [[sym("save_buf"), sym("i64")], [sym("is_nest"), sym("i64")]], sym("->"), None, [sym("attrs"), sym("noguard")], [sym("let"), [[sym("sc"), sym("i64"), 0], [sym("tc"), sym("i64"), [sym("tc-load"), sym("base")]]], [
+    return xa_air_rt_subst(sym("_z"), xa_air_rt_gc_form(5, None, None), xa_air_rt_subst(sym("_"), xa_air_rt_gc_form(4, None, None), [[sym("routine"), "rt_w2p_pool_enter_steal", [[sym("save_buf"), sym("i64")], [sym("is_nest"), sym("i64")]], sym("->"), None, [sym("attrs"), sym("noguard")], [sym("let"), [[sym("sc"), sym("i64"), 0], [sym("tc"), sym("i64"), [sym("tc-load"), sym("base")]]], [
         sym("if"),
         [sym("=="), sym("is_nest"), 0],
         [
@@ -1958,6 +1960,7 @@ def xa_air_rt_w2p_pool_part_08():
             2904,
             [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 73768]], 0]
         ],
+        sym("_"),
         [
             sym("impl"),
             [
@@ -2041,6 +2044,7 @@ def xa_air_rt_w2p_pool_part_08():
             [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 69696]], 0, 0],
             [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 69704]], 0, 0],
             [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 69712]], 0, 0],
+            sym("_z"),
             [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 69720]], 0, 0],
             [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 69752]], 0, 0],
             [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 69760]], 0, 0],
@@ -2067,12 +2071,12 @@ def xa_air_rt_w2p_pool_part_08():
             [sym("tc-store"), sym("mv-roots"), 3, [None]],
             [sym("tc-store"), sym("root-stash"), [None]]
         ]
-    ]]]]
+    ]]]]))
 
 # Part 9 of the work-steal pool routine bundle assembled by xa-air-rt-w2p-pool-routines: rt_w2p_pool_exit_steal .. rt_w2p_pool_dec_out (3 routines).
 # local
 def xa_air_rt_w2p_pool_part_09():
-    return [[sym("routine"), "rt_w2p_pool_exit_steal", [[sym("save_buf"), sym("i64")]], sym("->"), None, [sym("attrs"), sym("noguard")], [
+    return xa_air_rt_subst(sym("_"), xa_air_rt_gc_form(6, None, None), [[sym("routine"), "rt_w2p_pool_exit_steal", [[sym("save_buf"), sym("i64")]], sym("->"), None, [sym("attrs"), sym("noguard")], [
         sym("let*"),
         [
             [sym("sb"), sym("ptr"), [sym("i64->ptr"), sym("save_buf")]],
@@ -2087,7 +2091,8 @@ def xa_air_rt_w2p_pool_part_09():
             [
                 sym("progn"),
                 [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 69704]], 0, 0],
-                [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 69712]], 0, 0]
+                [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 69712]], 0, 0],
+                [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 69992]], 0, 0]
             ]
         ],
         [
@@ -2281,6 +2286,7 @@ def xa_air_rt_w2p_pool_part_09():
             0,
             [sym("load"), sym("i64"), sym("sb"), 2904]
         ],
+        sym("_"),
         [
             sym("impl"),
             [
@@ -2350,7 +2356,7 @@ def xa_air_rt_w2p_pool_part_09():
             [sym("if"), [sym("=="), sym("keep"), 0], [sym("call-void"), "rt_w2p_msg_free", sym("msg")]],
             [sym("ret"), sym("v")]
         ]
-    ]]
+    ]])
 
 # Part 10 of the work-steal pool routine bundle assembled by xa-air-rt-w2p-pool-routines: rt_w2p_pool_check_traps .. rt_w2p_is_ok_sym (5 routines).
 # local

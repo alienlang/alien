@@ -1540,7 +1540,7 @@ private func xaAirRtCoreGcPart1() -> Any? {
 
 /// Core allocator and copying-GC routines rt_gc_run through rt_gc_grow_for (part 2 of 2 of xa-air-rt-core-gc-routines).
 private func xaAirRtCoreGcPart2() -> Any? {
-    return [[
+    return xaAirRtSubst("_", xaAirRtGcForm(2, ["-", "new_hp", "to_s"], nil), [[
         "routine",
         "rt_gc_run",
         nil,
@@ -1737,7 +1737,7 @@ private func xaAirRtCoreGcPart2() -> Any? {
                     ["tc-store", "old-alt-start", "from_s"],
                     ["tc-store", "old-alt-end", "from_e"],
                     ["tc-store", "gc-minor-cnt", ["+", ["tc-load", "gc-minor-cnt"], 1]],
-                    ["tc-store", "gc-bytes-live", ["-", "new_hp", "to_s"]],
+                    "_",
                     ["hp-set", "new_hp"],
                     ["hl-set", "to_e"]
                 ]
@@ -1828,7 +1828,7 @@ private func xaAirRtCoreGcPart2() -> Any? {
                 ]
             ]
         ]
-    ]]
+    ]])
 }
 
 /// Returns M4a core noguard copying-GC routines (rt_alloc, rt_alloc_slow, copy, scan, sweep, run, grow_for).

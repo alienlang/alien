@@ -154,25 +154,11 @@
 
 ;; Map AArch64 (and x86-alias) condition code strings or 4-bit integers to ARMv8 cond nibble 0..15.
 (def xa-be-a64-cc-code (cc)
-  (cond
-    ((or (equal cc "eq") (equal cc "e")) 0)
-    ((equal cc "ne") 1)
-    ((or (equal cc "cs") (equal cc "hs") (equal cc "ae")) 2)
-    ((or (equal cc "cc") (equal cc "lo") (equal cc "b")) 3)
-    ((or (equal cc "mi") (equal cc "s")) 4)
-    ((or (equal cc "pl") (equal cc "ns")) 5)
-    ((or (equal cc "vs") (equal cc "o")) 6)
-    ((or (equal cc "vc") (equal cc "no")) 7)
-    ((or (equal cc "hi") (equal cc "a")) 8)
-    ((or (equal cc "ls") (equal cc "be")) 9)
-    ((equal cc "ge") 10)
-    ((or (equal cc "lt") (equal cc "l")) 11)
-    ((or (equal cc "gt") (equal cc "g")) 12)
-    ((equal cc "le") 13)
-    ((equal cc "al") 14)
-    ((equal cc "nv") 15)
-    ((numberp cc) (fxand cc 15))
-    (t (error (cat "Unknown AArch64 cond: " (str cc))))))
+  (let ((n (xa-kv-uint cc " eq:0 e:0 ne:1 cs:2 hs:2 ae:2 cc:3 lo:3 b:3 mi:4 s:4 pl:5 ns:5 vs:6 o:6 vc:7 no:7 hi:8 a:8 ls:9 be:9 ge:10 lt:11 l:11 gt:12 g:12 le:13 al:14 nv:15 ")))
+    (cond
+      ((fx>= n 0) n)
+      ((numberp cc) (fxand cc 15))
+      (t (error (cat "Unknown AArch64 cond: " (str cc)))))))
 
 ;; Return the inverted ARMv8 condition mnemonic (used for fallthrough branches and far-branch widening).
 (def xa-be-a64-invert-cc (cc)

@@ -585,57 +585,14 @@ func xaBeA64RetguardCode(attrs any) any {
 	if (a == nil) {
 		return nil
 	} else {
-		k := alTail(a)
-		if alEqual(k, "any") {
-			return 0
-		} else if alEqual(k, "fix") {
-			return 1
-		} else if alEqual(k, "f64") {
-			return 2
-		} else if (alEqual(k, "string") || alEqual(k, "str")) {
-			return 3
-		} else if (alEqual(k, "symbol") || alEqual(k, "sym")) {
-			return 4
-		} else if alEqual(k, "pair") {
-			return 5
-		} else if alEqual(k, "list") {
-			return 6
-		} else if alEqual(k, "vec") {
-			return 7
-		} else if alEqual(k, "map") {
-			return 8
-		} else if (alEqual(k, "closure") || alEqual(k, "clo") || alEqual(k, "fn")) {
-			return 9
-		} else if alEqual(k, "slice") {
-			return 10
-		} else if alEqual(k, "pid") {
-			return 11
-		} else if alEqual(k, "i64-vec") {
-			return 12
-		} else if alEqual(k, "f64-vec") {
-			return 13
-		} else if alEqual(k, "f32-vec") {
-			return 14
-		} else if alEqual(k, "i32-vec") {
-			return 15
-		} else if alEqual(k, "u8-vec") {
-			return 16
-		} else if alEqual(k, "number") {
-			return 17
-		} else if alEqual(k, "bigint") {
-			return 18
-		} else if alEqual(k, "future") {
-			return 19
-		} else if alEqual(k, "raw-f64-struct") {
-			return 20
-		} else if alEqual(k, "raw-i64-struct") {
-			return 21
-		} else if alEqual(k, "ext-bytes") {
-			return 22
-		} else if alEqual(k, "mut-bytes") {
-			return 23
-		} else {
+		n := xaKvUint(
+			alTail(a),
+			" any:0 fix:1 f64:2 string:3 str:3 symbol:4 sym:4 pair:5 list:6 vec:7 map:8 closure:9 clo:9 fn:9 slice:10 pid:11 i64-vec:12 f64-vec:13 f32-vec:14 i32-vec:15 u8-vec:16 number:17 bigint:18 future:19 raw-f64-struct:20 raw-i64-struct:21 ext-bytes:22 mut-bytes:23 ",
+		)
+		if (n < 0) {
 			return nil
+		} else {
+			return n
 		}
 	}
 }
@@ -3400,35 +3357,7 @@ func xaBeA64ChkGpr30P(r any) any {
 
 // Validate that a condition code string is a legal ARMv8 condition mnemonic.
 func xaBeA64ChkCcP(cc any) any {
-	return (stringp(cc) &&
-		(alEqual(cc, "eq") ||
-			alEqual(cc, "e") ||
-			alEqual(cc, "ne") ||
-			alEqual(cc, "cs") ||
-			alEqual(cc, "hs") ||
-			alEqual(cc, "ae") ||
-			alEqual(cc, "cc") ||
-			alEqual(cc, "lo") ||
-			alEqual(cc, "b") ||
-			alEqual(cc, "mi") ||
-			alEqual(cc, "s") ||
-			alEqual(cc, "pl") ||
-			alEqual(cc, "ns") ||
-			alEqual(cc, "vs") ||
-			alEqual(cc, "o") ||
-			alEqual(cc, "vc") ||
-			alEqual(cc, "no") ||
-			alEqual(cc, "hi") ||
-			alEqual(cc, "a") ||
-			alEqual(cc, "ls") ||
-			alEqual(cc, "be") ||
-			alEqual(cc, "ge") ||
-			alEqual(cc, "lt") ||
-			alEqual(cc, "l") ||
-			alEqual(cc, "gt") ||
-			alEqual(cc, "g") ||
-			alEqual(cc, "le") ||
-			alEqual(cc, "al")))
+	return xaSetHas(cc, " eq e ne cs hs ae cc lo b mi s pl ns vs o vc no hi a ls be ge lt l gt g le al ")
 }
 
 // Validate one emitted AArch64 IR instruction's mnemonic, register ranges, immediate widths,

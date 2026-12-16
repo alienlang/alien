@@ -2615,65 +2615,84 @@ fun xaAirM4bRtDataScalars(acc: Any?): Any? {
 
 // Pack byte-addressed CLI C strings without inter-string padding; tagged diagnostics still self-align.
 fun xaAirM4bRtDataCstrs(acc: Any?): Any? {
-    val __th_1 = acc
-    val __th_2 = xaRtDataPackedCstr("m4b_str_t_raw", "t", __th_1)
-    val __th_3 = xaRtDataPackedCstr("m4b_str_ok_raw", "ok", __th_2)
-    val __th_4 = xaRtDataPackedCstr("m4b_str_err_raw", "err", __th_3)
-    val __th_5 = xaRtDataPackedCstr("m4b_cstr_xa_cli_main", "xa-cli-main", __th_4)
-    val __th_6 = xaRtDataPackedCstr(
-        "m4b_msg_init_oom",
-        "Out of memory: cannot map the GC heap (try a smaller --gc-size)\n",
-        __th_5
+    return xaAsm(
+        run {
+            val __th_1 = acc
+            val __th_2 = xaRtDataPackedCstr("m4b_str_t_raw", "t", __th_1)
+            val __th_3 = xaRtDataPackedCstr("m4b_str_ok_raw", "ok", __th_2)
+            val __th_4 = xaRtDataPackedCstr("m4b_str_err_raw", "err", __th_3)
+            val __th_5 = xaRtDataPackedCstr("m4b_cstr_xa_cli_main", "xa-cli-main", __th_4)
+            val __th_6 = xaRtDataPackedCstr(
+                "m4b_msg_init_oom",
+                "Out of memory: cannot map the GC heap (try a smaller --gc-size)\n",
+                __th_5
+            )
+            val __th_7 = xaRtDataPackedCstr("m4b_fl_dashdash", "--", __th_6)
+            val __th_8 = xaRtDataPackedCstr("m4b_fl_gcsize", "--gc-size", __th_7)
+            val __th_9 = xaRtDataPackedCstr("m4b_fl_gcthresh", "--gc-thresh", __th_8)
+            val __th_10 = xaRtDataPackedCstr("m4b_fl_gcs", "-s", __th_9)
+            val __th_11 = xaRtDataPackedCstr("m4b_fl_sbworker", "--sandbox-worker", __th_10)
+            val __th_12 = xaRtDataPackedCstr("m4b_fl_call", "--call", __th_11)
+            val __th_13 = xaRtDataPackedCstr("m4b_fl_arg", "--arg", __th_12)
+            val __th_14 = xaRtDataPackedCstr("m4b_fl_intarg", "--int-arg", __th_13)
+            val __th_15 = xaRtDataPackedCstr("m4b_fl_args", "--args", __th_14)
+            val __th_16 = xaRtDataPackedCstr("m4b_fl_filearg", "--file-arg", __th_15)
+            val __th_17 = xaRtDataPackedCstr("m4b_fl_filearg2", "--file-arg2", __th_16)
+            val __th_18 = xaRtDataPackedCstr("m4b_fl_alnfilearg", "--aln-file-arg", __th_17)
+            val __th_19 = xaRtDataPackedCstr("m4b_fl_alnmanifest", "--aln-manifest", __th_18)
+            val __th_20 = xaRtDataPackedCstr("m4b_fl_out", "--out", __th_19)
+            val __th_21 = xaRtDataPackedCstr("m4b_fl_outelf", "--out-elf", __th_20)
+            val __th_22 = xaRtDataPackedCstr("m4b_fl_outelfhex", "--out-elf-hex", __th_21)
+            val __th_23 = xaRtDataPackedCstr("m4b_fl_jitaln", "--jit-aln", __th_22)
+            val __th_24 = xaRtDataPackedCstr("m4b_fl_bench", "--bench", __th_23)
+            val __th_25 = xaRtDataPackedCstr("m4b_fl_gcstats", "--gc-stats", __th_24)
+            val __th_26 = xaRtDataPackedCstr("m4b_fl_raw", "--raw", __th_25)
+            val __th_27 = xaRtDataPackedCstr("m4b_fl_fmtprog", "--format-program", __th_26)
+            val __th_28 = xaRtDataPackedCstr("m4b_fl_profile", "--profile", __th_27)
+            val __th_29 = xaRtDataPackedCstr("m4b_fl_profjson", "--profile-json", __th_28)
+            val __th_30 = xaRtDataPackedCstr("m4b_fl_compd", "--compile-daemon", __th_29)
+            val __th_31 = xaRtDataPackedCstr("m4b_fl_rinit", "--repl-init", __th_30)
+            val __th_32 = xaRtDataPackedCstr("m4b_fl_rstep", "--repl-step", __th_31)
+            val __th_33 = xaRtDataPackedCstr("m4b_fl_rreply", "--repl-reply", __th_32)
+            val __th_34 = xaRtDataPackedCstr("m4b_fl_tsep", "--turn-sep", __th_33)
+            val __th_35 = xaRtDataPackedCstr("m4b_fl_sfile", "--script-file", __th_34)
+            val __th_36 = xaRtDataPackedCstr("m4b_env_no_shani", "ALIEN_NO_SHA_NI=", __th_35)
+            val __th_37 = xaRtDataPackedCstr("m4b_env_force_no_fma3", "ALIEN_FORCE_NO_FMA3=1", __th_36)
+            val __th_38 = xaRtDataPackedCstr("m4b_env_force_no_f16c", "ALIEN_FORCE_NO_F16C=1", __th_37)
+            val __th_39 = xaRtDataPackedCstr("m4b_env_no_avx2", "ALIEN_NO_AVX2=1", __th_38)
+            val __th_40 = xaRtDataPackedCstr("m4b_env_no_sse41", "ALIEN_NO_SSE41=1", __th_39)
+            val __th_41 = xaRtDataPackedCstr("m4b_env_no_avx512", "ALIEN_NO_AVX512=1", __th_40)
+            val __th_42 = xaAirM4bDataTstr("m4b_msg_bad_try", "xa-try expects a 0-arg function\n", __th_41)
+            val __th_43 = xaAirM4bDataTstr("m4b_msg_sb_try", "xa-try is not available inside a sandbox", __th_42)
+            val __th_44 = xaAirM4bDataTstr("m4b_msg_bad_ret", "return-val outside catch-return\n", __th_43)
+            val __th_45 = xaAirM4bDataTstr("m4b_msg_bad_call", "Unknown exported function\n", __th_44)
+            val __th_46 = xaAirM4bDataTstr("m4b_msg_bad_cli", "Invalid CLI option\n", __th_45)
+            val __th_47 = xaAirM4bDataTstr("m4b_msg_nl", "\n", __th_46)
+            val __th_48 = xaAirM4bDataTstr("m4b_msg_dot", ".", __th_47)
+            xaAirM4bDataTstr("m4b_msg_bench_pfx", "BENCH_MS=", __th_48)
+        },
+        label("m4b_msg_gc_all"),
+        ascii("GC_COLLECTIONS="),
+        zeroBytes(1L),
+        ascii(" PEAK_LIVE="),
+        zeroBytes(1L),
+        ascii(" ALLOC_BYTES="),
+        zeroBytes(1L),
+        ascii(" MINOR="),
+        zeroBytes(1L),
+        ascii(" MAJOR="),
+        zeroBytes(1L),
+        ascii(" WEAK_SWEPT="),
+        zeroBytes(1L),
+        ascii(" TRUE_PEAK_LIVE="),
+        zeroBytes(1L),
+        ascii(" PEAK_LOS="),
+        zeroBytes(1L),
+        ascii(" ARENA_PEAK="),
+        zeroBytes(1L),
+        ascii("\n"),
+        align8()
     )
-    val __th_7 = xaRtDataPackedCstr("m4b_fl_dashdash", "--", __th_6)
-    val __th_8 = xaRtDataPackedCstr("m4b_fl_gcsize", "--gc-size", __th_7)
-    val __th_9 = xaRtDataPackedCstr("m4b_fl_gcthresh", "--gc-thresh", __th_8)
-    val __th_10 = xaRtDataPackedCstr("m4b_fl_gcs", "-s", __th_9)
-    val __th_11 = xaRtDataPackedCstr("m4b_fl_sbworker", "--sandbox-worker", __th_10)
-    val __th_12 = xaRtDataPackedCstr("m4b_fl_call", "--call", __th_11)
-    val __th_13 = xaRtDataPackedCstr("m4b_fl_arg", "--arg", __th_12)
-    val __th_14 = xaRtDataPackedCstr("m4b_fl_intarg", "--int-arg", __th_13)
-    val __th_15 = xaRtDataPackedCstr("m4b_fl_args", "--args", __th_14)
-    val __th_16 = xaRtDataPackedCstr("m4b_fl_filearg", "--file-arg", __th_15)
-    val __th_17 = xaRtDataPackedCstr("m4b_fl_filearg2", "--file-arg2", __th_16)
-    val __th_18 = xaRtDataPackedCstr("m4b_fl_alnfilearg", "--aln-file-arg", __th_17)
-    val __th_19 = xaRtDataPackedCstr("m4b_fl_alnmanifest", "--aln-manifest", __th_18)
-    val __th_20 = xaRtDataPackedCstr("m4b_fl_out", "--out", __th_19)
-    val __th_21 = xaRtDataPackedCstr("m4b_fl_outelf", "--out-elf", __th_20)
-    val __th_22 = xaRtDataPackedCstr("m4b_fl_outelfhex", "--out-elf-hex", __th_21)
-    val __th_23 = xaRtDataPackedCstr("m4b_fl_jitaln", "--jit-aln", __th_22)
-    val __th_24 = xaRtDataPackedCstr("m4b_fl_bench", "--bench", __th_23)
-    val __th_25 = xaRtDataPackedCstr("m4b_fl_gcstats", "--gc-stats", __th_24)
-    val __th_26 = xaRtDataPackedCstr("m4b_fl_raw", "--raw", __th_25)
-    val __th_27 = xaRtDataPackedCstr("m4b_fl_fmtprog", "--format-program", __th_26)
-    val __th_28 = xaRtDataPackedCstr("m4b_fl_profile", "--profile", __th_27)
-    val __th_29 = xaRtDataPackedCstr("m4b_fl_profjson", "--profile-json", __th_28)
-    val __th_30 = xaRtDataPackedCstr("m4b_fl_compd", "--compile-daemon", __th_29)
-    val __th_31 = xaRtDataPackedCstr("m4b_fl_rinit", "--repl-init", __th_30)
-    val __th_32 = xaRtDataPackedCstr("m4b_fl_rstep", "--repl-step", __th_31)
-    val __th_33 = xaRtDataPackedCstr("m4b_fl_rreply", "--repl-reply", __th_32)
-    val __th_34 = xaRtDataPackedCstr("m4b_fl_tsep", "--turn-sep", __th_33)
-    val __th_35 = xaRtDataPackedCstr("m4b_fl_sfile", "--script-file", __th_34)
-    val __th_36 = xaRtDataPackedCstr("m4b_env_no_shani", "ALIEN_NO_SHA_NI=", __th_35)
-    val __th_37 = xaRtDataPackedCstr("m4b_env_force_no_fma3", "ALIEN_FORCE_NO_FMA3=1", __th_36)
-    val __th_38 = xaRtDataPackedCstr("m4b_env_force_no_f16c", "ALIEN_FORCE_NO_F16C=1", __th_37)
-    val __th_39 = xaRtDataPackedCstr("m4b_env_no_avx2", "ALIEN_NO_AVX2=1", __th_38)
-    val __th_40 = xaRtDataPackedCstr("m4b_env_no_sse41", "ALIEN_NO_SSE41=1", __th_39)
-    val __th_41 = xaRtDataPackedCstr("m4b_env_no_avx512", "ALIEN_NO_AVX512=1", __th_40)
-    val __th_42 = xaAirM4bDataTstr("m4b_msg_bad_try", "xa-try expects a 0-arg function\n", __th_41)
-    val __th_43 = xaAirM4bDataTstr("m4b_msg_sb_try", "xa-try is not available inside a sandbox", __th_42)
-    val __th_44 = xaAirM4bDataTstr("m4b_msg_bad_ret", "return-val outside catch-return\n", __th_43)
-    val __th_45 = xaAirM4bDataTstr("m4b_msg_bad_call", "Unknown exported function\n", __th_44)
-    val __th_46 = xaAirM4bDataTstr("m4b_msg_bad_cli", "Invalid CLI option\n", __th_45)
-    val __th_47 = xaAirM4bDataTstr("m4b_msg_nl", "\n", __th_46)
-    val __th_48 = xaAirM4bDataTstr("m4b_msg_dot", ".", __th_47)
-    val __th_49 = xaAirM4bDataTstr("m4b_msg_bench_pfx", "BENCH_MS=", __th_48)
-    val __th_50 = xaAirM4bDataTstr("m4b_msg_gc_pfx", "GC_COLLECTIONS=", __th_49)
-    val __th_51 = xaAirM4bDataTstr("m4b_msg_gc_peak", " PEAK_LIVE=", __th_50)
-    val __th_52 = xaAirM4bDataTstr("m4b_msg_gc_alloc", " ALLOC_BYTES=", __th_51)
-    val __th_53 = xaAirM4bDataTstr("m4b_msg_gc_minor", " MINOR=", __th_52)
-    val __th_54 = xaAirM4bDataTstr("m4b_msg_gc_major", " MAJOR=", __th_53)
-    return xaAirM4bDataTstr("m4b_msg_gc_wswept", " WEAK_SWEPT=", __th_54)
 }
 
 // Reserve adjacent, independently addressable, file-backed feature flag words.

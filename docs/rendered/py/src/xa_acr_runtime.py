@@ -811,6 +811,7 @@ def xa_acr_x64_clear_ir():
             xa_acr_x64_zero_qwords(63392, 4),
             xa_acr_x64_zero_qwords(65472, 8),
             xa_acr_x64_zero_qwords(69632, 21),
+            xa_acr_x64_zero_qwords(69968, 4),
             xa_acr_x64_zero_qwords(122880, 16),
             ret()
         )
