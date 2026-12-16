@@ -779,12 +779,32 @@
           (and (equal (match (sz/html-sanitize inp) ((res/Ok s) s) ((res/Err _) "")) want)
                (equal (match (sz/html-sanitize-opts inp fast) ((res/Ok s) s) ((res/Err _) "")) want)))))))
 
+;; Verifies :nth-child / :nth-last-child `of S` accepts non-whitespace token boundaries and rejects ident continuations.
+(def- nth-of-boundary-regress ((fails (list str))) -> (list str) !try
+  (let ((doc (doc-of (h/html-parse "<!DOCTYPE html><body><ul><li class=\"foo\" id=\"x\" data-k=\"1\">1</li><li>2</li><li class=\"foo\">3</li></ul></body>"))))
+    (->> fails
+      (probe "nth-child of without ASCII whitespace parses and matches (.class, #id, [attr], comment)"
+        (lambda () -> bool
+          (and (fx= (length (ids (css/css-query-all doc "li:nth-child(2n+1 of.foo)"))) 1)
+               (fx= (length (ids (css/css-query-all doc "li:nth-child(2n+1 of#x)"))) 1)
+               (fx= (length (ids (css/css-query-all doc "li:nth-child(2n+1 of[data-k])"))) 1)
+               (fx= (length (ids (css/css-query-all doc "li:nth-child(2n+1 of/*c*/.foo)"))) 1)
+               (fx= (length (ids (css/css-query-all doc "li:nth-child(2n+1 of*)"))) 2)
+               (fx= (length (ids (css/css-query-all doc "li:nth-last-child(odd of.foo)"))) 1))))
+      (probe "nth-child rejects ident/escape continuations after of and dimension token 1of"
+        (lambda () -> bool
+          (and (is-err? (cp/css-parse-selector "li:nth-child(2n+1 offoo)"))
+               (is-err? (cp/css-parse-selector "li:nth-child(2n+1 of-foo)"))
+               (is-err? (cp/css-parse-selector "li:nth-child(2n+1 of\\20 .foo)"))
+               (is-err? (cp/css-parse-selector "li:nth-child(2n+1of.foo)"))
+               (is-err? (cp/css-parse-selector "li:nth-child(2n+1 of)"))))))))
+
 ;; Runs every finding's checks and reports the failures by id.
 (def main () -> str !try
   (let ((fails (reverse (->> nil (h1) (h2) (h3) (h4) (m1) (m2) (m3) (m4) (r361) (m5) (stack-safety)
                              (custom-tag-scans) (fastpath-regress) (long-run-regress)
                              (fp-parser-regress) (ent-utf8-regress) (stream-san-regress) (swing113-review-regress)
                              (mxss-swar-boundary-regress) (swing144-review-regress)
-                             (fastpath-ent-utf8-stack-regress)))))
+                             (fastpath-ent-utf8-stack-regress) (nth-of-boundary-regress)))))
     (if (null fails) "REGRESS_OK H1-H4 M1-M4 ALL_TESTS_PASSED"
       (error (cat "REGRESSIONS FAILED (" (str (length fails)) "): " (string-join fails "; "))))))
