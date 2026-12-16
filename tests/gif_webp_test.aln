@@ -2546,23 +2546,265 @@
                  (t (fxor 123 (fxor (fxshl 234 8) (fxor (fxshl 45 16) (fxshl 64 24))))))))
       (m2j-fill-da0-src! (fx+ i 1) n (u8-vec-set-u32 out (fxshl i 2) px)))))
 
-;; Builds a canvas background mixing da==0 (transparent), da==100 (semi), and da==255 (opaque) pixels.
+;; Builds a canvas background mixing da==0 (pixels 0..11), da==100 (12..23), and da==255 (24..35) so every
+;; source pattern m in 0..11 is tested against all three destination alpha regimes (including da==0 on pixels 4..7).
 (def- m2j-fill-da0-bg! ((i i64) (n i64) (out !u8-vec)) -> !u8-vec
   (if (fx>= i n)
     out
-    (let* ((k (fxmod (fxshr i 2) 3))
+    (let* ((k (fxmod (fx/ i 12) 3))
            (px (cond
                  ((fx= k 0) 0)
                  ((fx= k 1) (fxor 40 (fxor (fxshl 80 8) (fxor (fxshl 120 16) (fxshl 100 24)))))
                  (t (fxor 10 (fxor (fxshl 20 8) (fxor (fxshl 30 16) (fxshl 255 24))))))))
       (m2j-fill-da0-bg! (fx+ i 1) n (u8-vec-set-u32 out (fxshl i 2) px)))))
 
-;; Verifies Wave M2J da==0 SWAR bit-exactness, blend-spans!/blend-semi-loop! transitions, full-width blend, and next-full-overwrite?.
+;; Fills alternating alpha pixels (mode 0: sa=3/sa=255; mode 1: sa=0/sa=128) to stress blend-spans! O(1)-stack transitions.
+(def- m2j-fill-alt! ((i i64) (n i64) (mode i64) (out !u8-vec)) -> u8-vec
+  (if (fx>= i n)
+    out
+    (let ((px (cond
+                ((fx= mode 0)
+                 (if (fx= (fxand i 1) 0)
+                   (fxor 255 (fxor (fxshl 200 8) (fxor (fxshl 100 16) (fxshl 3 24))))
+                   (fxor 50 (fxor (fxshl 150 8) (fxor (fxshl 250 16) (fxshl 255 24))))))
+                (t
+                 (if (fx= (fxand i 1) 0)
+                   0
+                   (fxor 200 (fxor (fxshl 100 8) (fxor (fxshl 50 16) (fxshl 128 24)))))))))
+      (m2j-fill-alt! (fx+ i 1) n mode (u8-vec-set-u32 out (fxshl i 2) px)))))
+
+;; Verifies full-width blend=0 alternating sa=3/sa=255 and sa=0/sa=128 animations match reference pixel-for-pixel.
+(def- m2j-check-alt-blend0 ((w i64) (h i64)) -> bool
+  (let* ((n (fx* w h))
+         (bg (m2j-fill-da0-bg! 0 n (u8-vec-make (fxshl n 2) 0)))
+         (a0 (m2j-fill-alt! 0 n 0 (u8-vec-make (fxshl n 2) 0)))
+         (a1 (m2j-fill-alt! 0 n 1 (u8-vec-make (fxshl n 2) 0)))
+         (wb (m2h-riff (cat (m2h-vp8x 18 w h) (m2h-anim 0 0)
+                            (m2h-anmf 0 0 w h 20 1 0 (m2h-chunk "VP8L" (m2h-enc-vp8l-body w h bg nil)))
+                            (m2h-anmf 0 0 w h 20 0 0 (m2h-chunk "VP8L" (m2h-enc-vp8l-body w h a0 nil)))
+                            (m2h-anmf 0 0 w h 20 0 0 (m2h-chunk "VP8L" (m2h-enc-vp8l-body w h a1 nil)))))))
+    (match (wa/webp-decode-anim wb (wa/webp-anim-default-limits))
+      ((res/Err _) nil)
+      ((res/Ok an)
+       (let* ((frs (wa/webpanimation-frames an))
+              (f1 (img/image-bytes (wa/webpframe-image (nth 1 frs))))
+              (f2 (img/image-bytes (wa/webpframe-image (nth 2 frs)))))
+         (and (fx= (len frs) 3)
+              (m2h-check-blend-parity? f1 bg a0 w 0 0 w 0 n)
+              (m2h-check-blend-parity? f2 f1 a1 w 0 0 w 0 n)))))))
+
+;; Verifies next-full-overwrite? followed by dispose=1 + partial blend=0 clears canvas properly before partial compositing.
+(def- m2j-check-next-ow-disp1 () -> bool
+  (let* ((cw 32) (ch 16) (cpx (fx* cw ch))
+         (c0 (fxor 80 (fxor (fxshl 90 8) (fxor (fxshl 100 16) (fxshl 255 24)))))
+         (c1 (fxor 180 (fxor (fxshl 60 8) (fxor (fxshl 40 16) (fxshl 255 24)))))
+         (c2 (fxor 255 (fxor (fxshl 128 8) (fxor (fxshl 64 16) (fxshl 7 24)))))
+         (f0b (m2h-fill-solid! 0 cpx c0 (u8-vec-make (fxshl cpx 2) 0)))
+         (f1b (m2h-fill-solid! 0 cpx c1 (u8-vec-make (fxshl cpx 2) 0)))
+         (f2b (m2h-fill-solid! 0 192 c2 (u8-vec-make 768 0)))
+         ;; Frame 0 full overwrite (next-full-overwrite?=t from Frame 1), Frame 1 full overwrite with dispose=1,
+         ;; Frame 2 partial (4,4,24,8) blend=0 over disposed transparent canvas (da==0 -> 0x073f7ffe, outside=0).
+         (wb (m2h-riff (cat (m2h-vp8x 18 cw ch) (m2h-anim 0 0)
+                            (m2h-anmf 0 0 cw ch 20 1 0 (m2h-chunk "VP8L" (m2h-enc-vp8l-body cw ch f0b nil)))
+                            (m2h-anmf 0 0 cw ch 20 1 1 (m2h-chunk "VP8L" (m2h-enc-vp8l-body cw ch f1b nil)))
+                            (m2h-anmf 4 4 24 8 20 0 0 (m2h-chunk "VP8L" (m2h-enc-vp8l-body 24 8 f2b nil)))))))
+    (match (wa/webp-decode-anim wb (wa/webp-anim-default-limits))
+      ((res/Err _) nil)
+      ((res/Ok an)
+       (let* ((frs (wa/webpanimation-frames an))
+              (d0 (img/image-bytes (wa/webpframe-image (nth 0 frs))))
+              (d1 (img/image-bytes (wa/webpframe-image (nth 1 frs))))
+              (d2 (img/image-bytes (wa/webpframe-image (nth 2 frs)))))
+         (and (fx= (len frs) 3)
+              (fx= (u8-vec-u32-at d0 0) c0)
+              (fx= (u8-vec-u32-at d1 0) c1)
+              (fx= (u8-vec-u32-at d2 0) 0)
+              (fx= (u8-vec-u32-at d2 (fxshl (fx+ (fx* 4 cw) 4) 2)) c2)
+              (fx= (u8-vec-u32-at d2 (fxshl (fx+ (fx* 11 cw) 27) 2)) c2)
+              (fx= (u8-vec-u32-at d2 (fxshl (fx+ (fx* 12 cw) 4) 2)) 0)))))))
+
+;; Writes a fixed-8/9-bit green + 8-bit R/B/A VP8L subimage header (same grammar as vp8l-raw-subimage).
+;; Advances bit offset by 457 when main is true, else 456.
+(def- m2j-raw-sub-hdr! ((out !u8-vec) (p i64) (main bool)) -> !u8-vec
+  (let* ((p0 (if main (fx+ p 2) (fx+ p 1)))
+         ((s0 !u8-vec) (put-bits (put-bits out p0 18 5) (fx+ p0 38) 9 6))
+         ((s1 !u8-vec) (put-bits (put-bits (put-bits (put-bits (put-bits (put-bits s0 (fx+ p0 277) 255 8)
+                                 (fx+ p0 285) 255 8) (fx+ p0 293) 255 8) (fx+ p0 301) 255 8)
+                                 (fx+ p0 309) 255 8) (fx+ p0 317) 255 8))
+         (p1 (fx+ p0 325))
+         ((s2 !u8-vec) (put-bits (put-bits s1 p1 16 5) (fx+ p1 38) 1 3))
+         ((s3 !u8-vec) (put-bits (put-bits s2 (fx+ p1 42) 16 5) (fx+ p1 80) 1 3))
+         ((s4 !u8-vec) (put-bits (put-bits s3 (fx+ p1 84) 16 5) (fx+ p1 122) 1 3)))
+    (put-bits s4 (fx+ p1 126) 1 4)))
+
+;; Bit width of one packed ARGB word under the fixed 8/9-bit green + 8-bit R/B/A codes (32 if g<232, else 33).
+(def- m2j-px-bits ((v i64)) -> i64
+  (if (fx< (fxand (fxshr v 8) 255) 232) 32 33))
+
+;; Writes one packed ARGB word under the fixed 8/9-bit green + 8-bit R/B/A codes into out at bit p.
+(def- m2j-put-px! ((out !u8-vec) (p i64) (v i64)) -> !u8-vec
+  (let* ((a (fxand (fxshr v 24) 255)) (r (fxand (fxshr v 16) 255))
+         (g (fxand (fxshr v 8) 255)) (b (fxand v 255))
+         (gn (if (fx< g 232) 8 9)) (gc (if (fx< g 232) (revb g 8 0) (revb (fx+ g 232) 9 0)))
+         ((s1 !u8-vec) (put-bits out p gc gn))
+         ((s2 !u8-vec) (put-bits s1 (fx+ p gn) (revb r 8 0) 8))
+         ((s3 !u8-vec) (put-bits s2 (fx+ (fx+ p gn) 8) (revb b 8 0) 8)))
+    (put-bits s3 (fx+ (fx+ p gn) 16) (revb a 8 0) 8)))
+
+;; Writes n bundled shift=1 pixels (packed 2 nibbles per green byte, including out-of-range nibbles >= pal-n).
+(def- m2j-write-s1-pxs ((out !u8-vec) (p i64) (i i64) (n i64)) -> (pair u8-vec i64)
+  (if (fx>= i n)
+    (cons out p)
+    (let* ((lo (fxmod (fx* i 3) 9))
+           (hi (fxmod (fx+ (fx* i 5) 2) 9))
+           (g (fxor lo (fxshl hi 4)))
+           (v (fxor 4278190080 (fxshl g 8))))
+      (m2j-write-s1-pxs (m2j-put-px! out p v) (fx+ p (m2j-px-bits v)) (fx+ i 1) n))))
+
+;; Checks decoded shift=1 ALPH plane (pal-n=5: greens [11,33,55,77,99], out-of-range 5..15 -> 0) for all (x, y).
+(def- m2j-s1-alph-ok? ((a u8-vec) (b u8-vec) (w i64) (h i64) (pw i64) (i i64)) -> bool
+  (if (fx>= i (fx* w h))
+    t
+    (let* ((y (fx/ i w)) (x (fx- i (fx* y w)))
+           (pi (fx+ (fx* y pw) (fxshr x 1)))
+           (nib (if (fx= (fxand x 1) 0) (fxmod (fx* pi 3) 9) (fxmod (fx+ (fx* pi 5) 2) 9)))
+           (want (cond ((fx= nib 0) 11) ((fx= nib 1) 33) ((fx= nib 2) 55) ((fx= nib 3) 77) ((fx= nib 4) 99) (t 0))))
+      (and (fx= (u8-vec-ref a i) want)
+           (fx= (u8-vec-ref b i) want)
+           (m2j-s1-alph-ok? a b w h pw (fx+ i 1))))))
+
+;; Builds a VP8L ALPH payload with shift=1 (5-entry palette, out-of-range nibbles) for (w, h) and verifies
+;; both r5-ok=1 and r5-ok=0 plus decode-transforms-u8-hw negative pack-inplace safety (Sol M1).
+(def- m2j-check-alph-s1-dim ((w i64) (h i64)) -> bool
+  (let* ((pw (fxshr (fx+ w 1) 1))
+         (np (fx* pw h))
+         (cap (fx+ 256 (fx* np 6)))
+         ;; Transform: has=1, kind=3 (palette), pal_n-1 = 4 (5 colors: delta-encoded greens 11,22,22,22,22 -> 11,33,55,77,99).
+         ((b0 !u8-vec) (put-bits (put-bits (u8-vec-make cap 0) 0 7 3) 3 4 8))
+         ((b1 !u8-vec) (m2j-raw-sub-hdr! b0 11 nil))
+         (q0 (fx+ 11 456))
+         ((b2 !u8-vec) (m2j-put-px! b1 q0 (fxor 4278190080 (fxshl 11 8))))
+         ((b3 !u8-vec) (m2j-put-px! b2 (fx+ q0 32) (fxshl 22 8)))
+         ((b4 !u8-vec) (m2j-put-px! b3 (fx+ q0 64) (fxshl 22 8)))
+         ((b5 !u8-vec) (m2j-put-px! b4 (fx+ q0 96) (fxshl 22 8)))
+         ((b6 !u8-vec) (m2j-put-px! b5 (fx+ q0 128) (fxshl 22 8)))
+         ;; End transforms (0 bit) then main packed subimage of pw*h pixels.
+         (qm (fx+ q0 161))
+         ((b7 !u8-vec) (m2j-raw-sub-hdr! b6 qm t))
+         (done (m2j-write-s1-pxs b7 (fx+ qm 457) 0 np))
+         (nbytes (fxshr (fx+ (cdr done) 7) 3))
+         (raw (bytes-from-tvec (car done) 0 nbytes))
+         (bi (wh/make-bitinput raw (fxshl nbytes 3))))
+    (match (wt/decode-alph-u8-hw bi 0 w h 0 4096 1048576 8388608 100000000 1)
+      ((res/Err _) nil)
+      ((res/Ok r1)
+       (match (wt/decode-alph-u8-hw bi 0 w h 0 4096 1048576 8388608 100000000 0)
+         ((res/Err _) nil)
+         ((res/Ok r0)
+          ;; Sol M1: negative pack-inplace passed to decode-transforms-u8-hw must NOT return a 16-entry palette to pack-rgba-u8!
+          (match (wt/decode-transforms-u8-hw bi 0 w h 4096 1048576 8388608 100000000 1 -1)
+            ((res/Err _) nil)
+            ((res/Ok rg)
+             (let ((rgba (match (car rg)
+                           ((wt/RgbaU8 rdu) (wt/vp8l-pack-rgba-u8 rdu (fx* w h)))
+                           ((wt/RgbaI32 rd) (wt/vp8l-pack-rgba rd (fx* w h))))))
+               (and (fx= (u8-vec-len rgba) (fxshl (fx* w h) 2))
+                    (fx= (u8-vec-ref rgba 1) (u8-vec-ref (car r1) 0))
+                    (m2j-s1-alph-ok? (car r1) (car r0) w h pw 0)))))))))))
+
+;; Writes n literal ARGB pixels with varying R/G/B channels for 256-palette and CrossColor/Predictor ALPH tests.
+(def- m2j-write-seq-pxs ((out !u8-vec) (p i64) (i i64) (n i64) (modg i64)) -> (pair u8-vec i64)
+  (if (fx>= i n)
+    (cons out p)
+    (let* ((g (if (fx> modg 0) (fxmod i modg) (fxand (fx+ (fx* i 7) 13) 255)))
+           (r (fxand (fx+ (fx* i 3) 5) 255))
+           (b (fxand (fx+ (fx* i 11) 19) 255))
+           (v (fxor 4278190080 (fxor (fxshl r 16) (fxor (fxshl g 8) b)))))
+      (m2j-write-seq-pxs (m2j-put-px! out p v) (fx+ p (m2j-px-bits v)) (fx+ i 1) n modg))))
+
+;; Writes k delta-encoded palette entries (green=5 for i=0, delta=9 for i>=1, all g<232 so 32 bits each).
+(def- m2j-write-pal-deltas! ((out !u8-vec) (p i64) (i i64) (k i64)) -> !u8-vec
+  (if (fx>= i k)
+    out
+    (let ((v (if (fx= i 0) (fxor 4278190080 (fxshl 5 8)) (fxshl 9 8))))
+      (m2j-write-pal-deltas! (m2j-put-px! out p v) (fx+ p 32) (fx+ i 1) k))))
+
+;; Verifies deferred 256-entry palette (shift=0), deferred CrossColor alone, and CrossColor + Predictor on 32x32 ALPH (r5-ok 1 vs 0).
+(def- m2j-check-alph-pal256-and-cc () -> bool
+  (let* ((w 32)
+         (h 32)
+         (n 1024)
+         (cap 6000)
+         ;; 1) 256-entry palette (pal_n=20 -> shift=0): greens[j] = (5 + 9*j) & 255.
+         ((b0 !u8-vec) (put-bits (put-bits (u8-vec-make cap 0) 0 7 3) 3 19 8))
+         ((b1 !u8-vec) (m2j-raw-sub-hdr! b0 11 nil))
+         ((b2 !u8-vec) (m2j-write-pal-deltas! b1 (fx+ 11 456) 0 20))
+         (pm1 (fx+ (fx+ 11 456) (fx+ (fx* 20 32) 1)))
+         ((b3 !u8-vec) (m2j-raw-sub-hdr! b2 pm1 t))
+         (d1 (m2j-write-seq-pxs b3 (fx+ pm1 457) 0 n 25))
+         (n1 (fxshr (fx+ (cdr d1) 7) 3))
+         (bi1 (wh/make-bitinput (bytes-from-tvec (car d1) 0 n1) (fxshl n1 3)))
+         ;; 2) CrossColor (kind=1, size_bits=3 -> 32x32 tile -> 1x1 coeff: g2b=253>=232 so 33 bits) alone.
+         (cc-px (fxor 4278190080 (fxor (fxshl 255 16) (fxor (fxshl 253 8) 225))))
+         ((c0 !u8-vec) (put-bits (u8-vec-make cap 0) 0 (fxor 3 (fxshl 3 3)) 6))
+         ((c1 !u8-vec) (m2j-raw-sub-hdr! c0 6 nil))
+         ((c2 !u8-vec) (m2j-put-px! c1 (fx+ 6 456) cc-px))
+         (pm2 (fx+ (fx+ 6 456) (fx+ (m2j-px-bits cc-px) 1)))
+         ((c3 !u8-vec) (m2j-raw-sub-hdr! c2 pm2 t))
+         (d2 (m2j-write-seq-pxs c3 (fx+ pm2 457) 0 n 0))
+         (n2 (fxshr (fx+ (cdr d2) 7) 3))
+         (bi2 (wh/make-bitinput (bytes-from-tvec (car d2) 0 n2) (fxshl n2 3)))
+         ;; 3) Predictor (kind=0, Select mode 11, 1x1 -> 32 bits) + CrossColor (kind=1, 1x1 -> 33 bits).
+         ((e0 !u8-vec) (put-bits (u8-vec-make cap 0) 0 (fxor 1 (fxshl 3 3)) 6))
+         ((e1 !u8-vec) (m2j-raw-sub-hdr! e0 6 nil))
+         ((e2 !u8-vec) (m2j-put-px! e1 (fx+ 6 456) (fxor 4278190080 (fxshl 11 8))))
+         (pe1 (fx+ (fx+ 6 456) 32))
+         ((e3 !u8-vec) (put-bits e2 pe1 (fxor 3 (fxshl 3 3)) 6))
+         ((e4 !u8-vec) (m2j-raw-sub-hdr! e3 (fx+ pe1 6) nil))
+         ((e5 !u8-vec) (m2j-put-px! e4 (fx+ pe1 462) cc-px))
+         (pm3 (fx+ (fx+ pe1 462) (fx+ (m2j-px-bits cc-px) 1)))
+         ((e6 !u8-vec) (m2j-raw-sub-hdr! e5 pm3 t))
+         (d3 (m2j-write-seq-pxs e6 (fx+ pm3 457) 0 n 0))
+         (n3 (fxshr (fx+ (cdr d3) 7) 3))
+         (bi3 (wh/make-bitinput (bytes-from-tvec (car d3) 0 n3) (fxshl n3 3)))
+         (ok-pair (lambda ((bi wh/BitInput) (filt i64))
+                    (match (wt/decode-alph-u8-hw bi 0 w h filt 4096 1048576 8388608 100000000 1)
+                      ((res/Err _) nil)
+                      ((res/Ok r1)
+                       (match (wt/decode-alph-u8-hw bi 0 w h filt 4096 1048576 8388608 100000000 0)
+                         ((res/Err _) nil)
+                         ((res/Ok r0) (equal (c/u8-string (car r1)) (c/u8-string (car r0))))))))))
+    (and (funcall ok-pair bi1 0)
+         (funcall ok-pair bi1 3)
+         (funcall ok-pair bi2 0)
+         (funcall ok-pair bi2 1)
+         (funcall ok-pair bi3 0)
+         (funcall ok-pair bi3 2))))
+
+;; Verifies exported alph-unfilter! argument guards (w<=0, h<=0, filt outside 1..3, short buffer) return buf unchanged.
+(def- m2j-check-alph-unfilter-guards () -> bool
+  (let* ((orig (u8-vec-copy-str (u8-vec-make 4 0) 0 (bytes-u32 67305985)))
+         (s0 (c/u8-string orig))
+         (r1 (wt/alph-unfilter! (u8-vec-copy-str (u8-vec-make 4 0) 0 s0) 0 2 1 0))
+         (r2 (wt/alph-unfilter! (u8-vec-copy-str (u8-vec-make 4 0) 0 s0) 2 0 1 0))
+         (r3 (wt/alph-unfilter! (u8-vec-copy-str (u8-vec-make 4 0) 0 s0) 2 2 0 0))
+         (r4 (wt/alph-unfilter! (u8-vec-copy-str (u8-vec-make 4 0) 0 s0) 2 2 4 0))
+         (r5 (wt/alph-unfilter! (u8-vec-copy-str (u8-vec-make 4 0) 0 s0) 2 2 -1 0))
+         (r6 (wt/alph-unfilter! (u8-vec-copy-str (u8-vec-make 4 0) 0 s0) 4 4 3 0)))
+    (and (equal (c/u8-string r1) s0)
+         (equal (c/u8-string r2) s0)
+         (equal (c/u8-string r3) s0)
+         (equal (c/u8-string r4) s0)
+         (equal (c/u8-string r5) s0)
+         (equal (c/u8-string r6) s0))))
+
+;; Verifies Wave M2J da==0 SWAR bit-exactness, blend-spans!/blend-semi-n! transitions, full-width blend,
+;; next-full-overwrite?, ALPH deferred transforms/odd widths, Sol M1 API boundary, and Opus L3 guards.
 (def- vp8l-m2j-anim-regressions () -> bool
   (let* ((cw 48) (ch 16) (cpx (fx* cw ch))
          (bg (m2j-fill-da0-bg! 0 cpx (u8-vec-make (fxshl cpx 2) 0)))
          (src-full (m2j-fill-da0-src! 0 cpx (u8-vec-make (fxshl cpx 2) 0)))
-         ;; Narrow row (w=12 < 16 -> blend-row!) and medium odd-width subframe (w=33 >= 16 -> blend-spans!/blend-semi-loop!).
+         ;; Narrow row (w=12 < 16 -> blend-row!) and medium odd-width subframe (w=33 >= 16 -> blend-spans!/blend-semi-n!).
          (src12 (m2j-fill-da0-src! 0 96 (u8-vec-make 384 0)))
          (src33 (m2j-fill-da0-src! 0 330 (u8-vec-make 1320 0)))
          (ow-px (fxor 99 (fxor (fxshl 111 8) (fxor (fxshl 222 16) (fxshl 255 24)))))
@@ -2572,9 +2814,6 @@
          (k-12 (m2h-chunk "VP8L" (m2h-enc-vp8l-body 12 8 src12 t)))
          (k-33 (m2h-chunk "VP8L" (m2h-enc-vp8l-body 33 10 src33 t)))
          (k-ow (m2h-chunk "VP8L" (m2h-enc-vp8l-body cw ch ow-full t)))
-         ;; Frame 0: bg (disp=0, blend=1); Frame 1: full-width contiguous blend=0 (fx=0, fw=cw);
-         ;; Frame 2: full overwrite (triggers next-full-overwrite? lookahead on frame 1!);
-         ;; Frame 3: partial bg at (0,0) disp=0 blend=1; Frame 4: narrow 12x8 blend=0; Frame 5: odd 33x10 blend=0.
          (wb (m2h-riff (cat (m2h-vp8x 18 cw ch) (m2h-anim 0 0)
                             (m2h-anmf 0 0 cw ch 20 1 0 k-bg)
                             (m2h-anmf 0 0 cw ch 20 0 0 k-full)
@@ -2591,27 +2830,37 @@
               (f2 (img/image-bytes (wa/webpframe-image (nth 2 frs))))
               (f4 (img/image-bytes (wa/webpframe-image (nth 4 frs))))
               (f5 (img/image-bytes (wa/webpframe-image (nth 5 frs))))
-              ;; Verify exact libwebp BlendPixelNonPremult da==0 rounding on pixel 4 (sa=3, 255->254),
-              ;; pixel 5 (sa=7, 255/128/64->254/127/63), pixel 6 (sa=1 -> exact 255), pixel 7 (sa=17, 0->0, 255->254, 1->0).
+              ;; Pixels 4..7 land on da==0 background: assert exact literal libwebp BlendPixelNonPremult RGBA words!
               (p4 (u8-vec-u32-at f1 (fxshl 4 2)))
               (p5 (u8-vec-u32-at f1 (fxshl 5 2)))
               (p6 (u8-vec-u32-at f1 (fxshl 6 2)))
               (p7 (u8-vec-u32-at f1 (fxshl 7 2))))
          (and (fx= (len frs) 6)
               (fx= (u8-vec-u32-at f0 0) 0)
+              (fx= (u8-vec-u32-at bg (fxshl 4 2)) 0)
+              (fx= (u8-vec-u32-at bg (fxshl 7 2)) 0)
               (m2h-check-blend-parity? f1 bg src-full cw 0 0 cw 0 cpx)
               (fx= (u8-vec-u32-at f2 0) ow-px)
               (fx= (u8-vec-u32-at f2 (fxshl (fx- cpx 1) 2)) ow-px)
-              ;; Frame 1 must remain intact after Frame 2 overwrote the canvas via next-full-overwrite?.
-              (fx= p4 (m2h-ref-blend (u8-vec-u32-at bg (fxshl 4 2)) (u8-vec-u32-at src-full (fxshl 4 2))))
-              (fx= p5 (m2h-ref-blend (u8-vec-u32-at bg (fxshl 5 2)) (u8-vec-u32-at src-full (fxshl 5 2))))
-              (fx= p6 (m2h-ref-blend (u8-vec-u32-at bg (fxshl 6 2)) (u8-vec-u32-at src-full (fxshl 6 2))))
-              (fx= p7 (m2h-ref-blend (u8-vec-u32-at bg (fxshl 7 2)) (u8-vec-u32-at src-full (fxshl 7 2))))
-              ;; Narrow blend-row! (12x8 at 2,2) and odd-width blend-spans!/blend-semi-loop! (33x10 at 4,4) match ref.
+              ;; Literal da==0 SWAR verification: p4=(254,254,254,3), p5=(254,127,63,7), p6=(255,255,255,1), p7=(0,254,0,17).
+              (fx= p4 67043070)
+              (fx= p5 121602046)
+              (fx= p6 33554431)
+              (fx= p7 285277696)
               (fx= (u8-vec-u32-at f4 (fxshl (fx+ (fx* 2 cw) 6) 2))
                    (m2h-ref-blend (u8-vec-u32-at bg (fxshl (fx+ (fx* 2 cw) 6) 2)) (u8-vec-u32-at src12 (fxshl 4 2))))
               (fx= (u8-vec-u32-at f5 (fxshl (fx+ (fx* 4 cw) 36) 2))
-                   (m2h-ref-blend (u8-vec-u32-at f4 (fxshl (fx+ (fx* 4 cw) 36) 2)) (u8-vec-u32-at src33 (fxshl 32 2))))))))))
+                   (m2h-ref-blend (u8-vec-u32-at f4 (fxshl (fx+ (fx* 4 cw) 36) 2)) (u8-vec-u32-at src33 (fxshl 32 2))))
+              (m2j-check-alt-blend0 64 16)
+              (m2j-check-alt-blend0 96 96)
+              (m2j-check-next-ow-disp1)
+              (m2j-check-alph-s1-dim 1 1024)
+              (m2j-check-alph-s1-dim 3 342)
+              (m2j-check-alph-s1-dim 5 205)
+              (m2j-check-alph-s1-dim 7 147)
+              (m2j-check-alph-s1-dim 65 16)
+              (m2j-check-alph-pal256-and-cc)
+              (m2j-check-alph-unfilter-guards)))))))
 
 ;; Runs all self-contained cases with a deterministic encoder-byte digest for target parity.
 (def main () -> str
