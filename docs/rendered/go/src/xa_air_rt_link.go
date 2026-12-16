@@ -392,7 +392,7 @@ func xaAirRtFullMergedFormsForOpt(target any, lazyP any) any {
 			func() any { if alTruthy(lazyP) { return xaAirRtW2pRoutinesLazy() }; return xaAirRtW2pRoutines() }(),
 			func() any { if alTruthy(lazyP) { return xaAirRtPalRoutinesLazy() }; return xaAirRtPalRoutines() }(),
 			xaAirRtPalFfiBmi2Nonx64Stubs(),
-			xaAirRtPalWinRoutines(),
+			func() any { if alTruthy(lazyP) { return xaAirRtPalWinRoutinesLazy() }; return xaAirRtPalWinRoutines() }(),
 		}
 		dlist := xaAirRtFlattenData(dataList, nil)
 		routines := xaAirRtMergeRoutineGroups(routineLists, nil)

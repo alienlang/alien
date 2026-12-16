@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 26 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 28 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_rt_w1d_cmp_bytes_routine/0, xa_air_rt_w1d_eq_bytes_raw_routine/0, xa_air_rt_w1d_with_arch_arms/3, xa_air_rt_w1d_eq_bytes_raw_portable/0, xa_air_rt_w1d_hamt_a_routines/0, xa_air_rt_w1d_ext_bytes_f32_beam_api/0]).
+-export([xa_air_rt_w1d_cmp_bytes_routine/0, xa_air_rt_w1d_eq_bytes_raw_routine/0, xa_air_rt_w1d_with_arch_arms/3, xa_air_rt_w1d_eq_bytes_raw_portable/0, xa_air_rt_w1d_hamt_a_routines/0, xa_air_rt_w1d_hamt_a_routines_lazy/0, xa_air_rt_w1d_ext_bytes_f32_beam_api/0]).
 
 %% Builds the x86-64 (SSE2 + optional AVX2 dispatch) or AArch64 (NEON 16B) body for `rt_w1d_cmp_bytes`.
 % local
@@ -257,9 +257,7 @@ xa_air_rt_w1d_hamt_part_01() ->
             routine,
             "rt_w1d_hash_hnode",
             [[hn, val], [d, i64]],
-            '->',
-            [i64],
-            [attrs, noguard],
+            i64,
             [
                 'if',
                 ['==', ['tc-load', sandbox], 2],
@@ -323,10 +321,8 @@ xa_air_rt_w1d_hamt_part_01() ->
         [
             routine,
             "rt_w1d_hash_bytes_sb",
-            [[base, i64], [slen, i64]],
-            '->',
-            [i64],
-            [attrs, noguard],
+            [['$x7', base, slen]],
+            i64,
             [
                 'if',
                 ['==', [call, "rt_w1d_sb_try_charge", ['tc-load', base], ['+', [shr, slen, 6], 1]], 0],
@@ -337,10 +333,8 @@ xa_air_rt_w1d_hamt_part_01() ->
         [
             routine,
             "rt_w1d_hash_bytes_raw",
-            [[base, i64], [slen, i64]],
-            '->',
-            [i64],
-            [attrs, noguard],
+            [['$x7', base, slen]],
+            i64,
             [
                 'let*',
                 [
@@ -433,10 +427,8 @@ xa_air_rt_w1d_hamt_part_01() ->
         [
             routine,
             "rt_w1d_hash_bytes",
-            [[base, i64], [slen, i64]],
-            '->',
-            [i64],
-            [attrs, noguard],
+            [['$x7', base, slen]],
+            i64,
             ['if', ['==', ['tc-load', sandbox], 2], [tailcall, "rt_w1d_hash_bytes_sb", base, slen]],
             [tailcall, "rt_w1d_hash_bytes_raw", base, slen]
         ],
@@ -444,9 +436,7 @@ xa_air_rt_w1d_hamt_part_01() ->
             routine,
             "rt_w1d_mix_i64",
             [[v, i64]],
-            '->',
-            [i64],
-            [attrs, noguard],
+            i64,
             [
                 'let*',
                 [
@@ -462,18 +452,14 @@ xa_air_rt_w1d_hamt_part_01() ->
             routine,
             "rt_w1d_hash_seed",
             nil,
-            '->',
-            [i64],
-            [attrs, noguard],
+            i64,
             [ret, [load, i64, ['i64->ptr', ['sym-addr', "rt_hash_seed"]], 0]]
         ],
         [
             routine,
             "rt_w1d_hash_take",
             [[n, i64]],
-            '->',
-            [i64],
-            [attrs, noguard],
+            i64,
             [
                 'let*',
                 [[tc, i64, ['tc-load', base]], [b, i64, [load, i64, ['i64->ptr', tc], 63416]]],
@@ -485,10 +471,8 @@ xa_air_rt_w1d_hamt_part_01() ->
         [
             routine,
             "rt_w1d_hash_cost",
-            [[w, i64], [d, i64]],
-            '->',
-            [i64],
-            [attrs, noguard],
+            [['$x7', w, d]],
+            i64,
             [
                 'let',
                 [[tg, i64, ['and', w, 7]]],
@@ -3894,7 +3878,7 @@ xa_air_rt_w1d_hamt_part_16() ->
     [[
         routine,
         "rt_w1d_hnode_put",
-        [[hn, val], [h_rem, i64], [depth, i64], [k, val], [v, val]],
+        [[hn, val], ['$x7', h_rem, depth], [k, val], [v, val]],
         '->',
         [val, i64],
         [
@@ -4095,10 +4079,8 @@ xa_air_rt_w1d_hamt_part_16() ->
     ], [
         routine,
         "rt_w1d_map_put_root_split_do",
-        [[m, val], [k, val], [v, val], [slot_idx, i64], [i01, i64]],
-        '->',
-        [val],
-        [attrs, noguard],
+        [[m, val], [k, val], [v, val], ['$x7', slot_idx, i01]],
+        val,
         [
             'let*',
             [
@@ -4177,9 +4159,9 @@ xa_air_rt_w1d_hamt_part_16() ->
         ]
     ]].
 
-%% Returns the first half of the Group B persistent HAMT map routine bundle, in template order;
-%% xa-air-rt-w1d-map-routines (xa_air_rt_w1_data_hamt_b.aln) appends the second half.
-xa_air_rt_w1d_hamt_a_routines() ->
+%% Internal helper assembling first half of HAMT map routines with caller-supplied part-01 and part-16 (eager or lazy).
+% local
+xa_air_rt_w1d_hamt_a_with(P01, P16) ->
     Fg = xa_air_rt_w1d_hamt_a_frags(),
     Fk = al_car(Fg),
     Fv = [al_cdr(Fg)],
@@ -4189,7 +4171,7 @@ xa_air_rt_w1d_hamt_a_routines() ->
     P03 = al_car(xa_air_rt_sub_rows(xa_air_rt_w1d_hamt_part_03(), Fk, Fv, nil)),
     xa_air_rt_w1d_concat(
         [
-            xa_air_rt_w1d_hamt_part_01(),
+            P01,
             [xa_air_rt_w1d_hash_d_form(), xa_air_rt_w1d_hash_d_pack_form()],
             xa_air_rt_w1d_hamt_a_expand(
                 [
@@ -4205,8 +4187,22 @@ xa_air_rt_w1d_hamt_a_routines() ->
                 Tmpls,
                 nil
             ),
-            xa_air_rt_w1d_hamt_part_16()
+            P16
         ]
+    ).
+
+%% Returns the first half of the Group B persistent HAMT map routine bundle (eagerly expanded).
+xa_air_rt_w1d_hamt_a_routines() ->
+    xa_air_rt_w1d_hamt_a_with(
+        xa_air_rt_w1n_expand_list(xa_air_rt_w1d_hamt_part_01(), nil, xa_air_rt_w1n_stmpl(), nil),
+        xa_air_rt_w1n_expand_list(xa_air_rt_w1d_hamt_part_16(), nil, xa_air_rt_w1n_stmpl(), nil)
+    ).
+
+%% Lazy first half of the Group B persistent HAMT map routine bundle keeping part-01 and part-16 compact until reachable.
+xa_air_rt_w1d_hamt_a_routines_lazy() ->
+    xa_air_rt_w1d_hamt_a_with(
+        xa_air_rt_w1n_lazy_list(xa_air_rt_w1d_hamt_part_01(), w2p, nil, nil),
+        xa_air_rt_w1n_lazy_list(xa_air_rt_w1d_hamt_part_16(), w2p, nil, nil)
     ).
 
 %% Pure 4-arg `(ext-bytes-f32-beam-search q eb meta s)` copying & FBIP in-place builtin entrypoints.

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 26 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 28 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -434,9 +434,7 @@ def xa_air_rt_w1d_hamt_part_01():
             sym("routine"),
             "rt_w1d_hash_hnode",
             [[sym("hn"), sym("val")], [sym("d"), sym("i64")]],
-            sym("->"),
-            [sym("i64")],
-            [sym("attrs"), sym("noguard")],
+            sym("i64"),
             [
                 sym("if"),
                 [sym("=="), [sym("tc-load"), sym("sandbox")], 2],
@@ -539,10 +537,8 @@ def xa_air_rt_w1d_hamt_part_01():
         [
             sym("routine"),
             "rt_w1d_hash_bytes_sb",
-            [[sym("base"), sym("i64")], [sym("slen"), sym("i64")]],
-            sym("->"),
-            [sym("i64")],
-            [sym("attrs"), sym("noguard")],
+            [[sym("$x7"), sym("base"), sym("slen")]],
+            sym("i64"),
             [
                 sym("if"),
                 [
@@ -562,10 +558,8 @@ def xa_air_rt_w1d_hamt_part_01():
         [
             sym("routine"),
             "rt_w1d_hash_bytes_raw",
-            [[sym("base"), sym("i64")], [sym("slen"), sym("i64")]],
-            sym("->"),
-            [sym("i64")],
-            [sym("attrs"), sym("noguard")],
+            [[sym("$x7"), sym("base"), sym("slen")]],
+            sym("i64"),
             [
                 sym("let*"),
                 [
@@ -700,10 +694,8 @@ def xa_air_rt_w1d_hamt_part_01():
         [
             sym("routine"),
             "rt_w1d_hash_bytes",
-            [[sym("base"), sym("i64")], [sym("slen"), sym("i64")]],
-            sym("->"),
-            [sym("i64")],
-            [sym("attrs"), sym("noguard")],
+            [[sym("$x7"), sym("base"), sym("slen")]],
+            sym("i64"),
             [
                 sym("if"),
                 [sym("=="), [sym("tc-load"), sym("sandbox")], 2],
@@ -715,9 +707,7 @@ def xa_air_rt_w1d_hamt_part_01():
             sym("routine"),
             "rt_w1d_mix_i64",
             [[sym("v"), sym("i64")]],
-            sym("->"),
-            [sym("i64")],
-            [sym("attrs"), sym("noguard")],
+            sym("i64"),
             [
                 sym("let*"),
                 [
@@ -745,18 +735,14 @@ def xa_air_rt_w1d_hamt_part_01():
             sym("routine"),
             "rt_w1d_hash_seed",
             None,
-            sym("->"),
-            [sym("i64")],
-            [sym("attrs"), sym("noguard")],
+            sym("i64"),
             [sym("ret"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_hash_seed"]], 0]]
         ],
         [
             sym("routine"),
             "rt_w1d_hash_take",
             [[sym("n"), sym("i64")]],
-            sym("->"),
-            [sym("i64")],
-            [sym("attrs"), sym("noguard")],
+            sym("i64"),
             [
                 sym("let*"),
                 [
@@ -775,10 +761,8 @@ def xa_air_rt_w1d_hamt_part_01():
         [
             sym("routine"),
             "rt_w1d_hash_cost",
-            [[sym("w"), sym("i64")], [sym("d"), sym("i64")]],
-            sym("->"),
-            [sym("i64")],
-            [sym("attrs"), sym("noguard")],
+            [[sym("$x7"), sym("w"), sym("d")]],
+            sym("i64"),
             [
                 sym("let"),
                 [[sym("tg"), sym("i64"), [sym("and"), sym("w"), 7]]],
@@ -6088,8 +6072,7 @@ def xa_air_rt_w1d_hamt_part_12():
 def xa_air_rt_w1d_hamt_part_16():
     return [[sym("routine"), "rt_w1d_hnode_put", [
         [sym("hn"), sym("val")],
-        [sym("h_rem"), sym("i64")],
-        [sym("depth"), sym("i64")],
+        [sym("$x7"), sym("h_rem"), sym("depth")],
         [sym("k"), sym("val")],
         [sym("v"), sym("val")]
     ], sym("->"), [sym("val"), sym("i64")], [sym("let"), [
@@ -6472,12 +6455,9 @@ def xa_air_rt_w1d_hamt_part_16():
             [sym("m"), sym("val")],
             [sym("k"), sym("val")],
             [sym("v"), sym("val")],
-            [sym("slot_idx"), sym("i64")],
-            [sym("i01"), sym("i64")]
+            [sym("$x7"), sym("slot_idx"), sym("i01")]
         ],
-        sym("->"),
-        [sym("val")],
-        [sym("attrs"), sym("noguard")],
+        sym("val"),
         [
             sym("let*"),
             [
@@ -6649,9 +6629,9 @@ def xa_air_rt_w1d_hamt_part_16():
         ]
     ]]
 
-# Returns the first half of the Group B persistent HAMT map routine bundle, in template order;
-# xa-air-rt-w1d-map-routines (xa_air_rt_w1_data_hamt_b.aln) appends the second half.
-def xa_air_rt_w1d_hamt_a_routines():
+# Internal helper assembling first half of HAMT map routines with caller-supplied part-01 and part-16 (eager or lazy).
+# local
+def xa_air_rt_w1d_hamt_a_with(p01, p16):
     fg = xa_air_rt_w1d_hamt_a_frags()
     fk = head(fg)
     fv = [tail(fg)]
@@ -6661,7 +6641,7 @@ def xa_air_rt_w1d_hamt_a_routines():
     p03 = head(xa_air_rt_sub_rows(xa_air_rt_w1d_hamt_part_03(), fk, fv, None))
     return xa_air_rt_w1d_concat(
         [
-            xa_air_rt_w1d_hamt_part_01(),
+            p01,
             [xa_air_rt_w1d_hash_d_form(), xa_air_rt_w1d_hash_d_pack_form()],
             xa_air_rt_w1d_hamt_a_expand([
                 xa_air_rt_w1d_hamt_part_02(),
@@ -6672,9 +6652,17 @@ def xa_air_rt_w1d_hamt_a_routines():
                 xa_air_rt_w1d_hamt_part_11(),
                 xa_air_rt_w1d_hamt_part_12()
             ], None, tmpls, None),
-            xa_air_rt_w1d_hamt_part_16()
+            p16
         ]
     )
+
+# Returns the first half of the Group B persistent HAMT map routine bundle (eagerly expanded).
+def xa_air_rt_w1d_hamt_a_routines():
+    return xa_air_rt_w1d_hamt_a_with(xa_air_rt_w1n_expand_list(xa_air_rt_w1d_hamt_part_01(), None, xa_air_rt_w1n_stmpl(), None), xa_air_rt_w1n_expand_list(xa_air_rt_w1d_hamt_part_16(), None, xa_air_rt_w1n_stmpl(), None))
+
+# Lazy first half of the Group B persistent HAMT map routine bundle keeping part-01 and part-16 compact until reachable.
+def xa_air_rt_w1d_hamt_a_routines_lazy():
+    return xa_air_rt_w1d_hamt_a_with(xa_air_rt_w1n_lazy_list(xa_air_rt_w1d_hamt_part_01(), sym("w2p"), None, None), xa_air_rt_w1n_lazy_list(xa_air_rt_w1d_hamt_part_16(), sym("w2p"), None, None))
 
 # Pure 4-arg `(ext-bytes-f32-beam-search q eb meta s)` copying & FBIP in-place builtin entrypoints.
 def xa_air_rt_w1d_ext_bytes_f32_beam_api():
