@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 98 fns, 0 structs | 3 effectful]
+// [Alien pure view (go) | 99 fns, 0 structs | 3 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1024,17 +1024,33 @@ func xavA64R703FxvGcEscDump(fname string) []any {
 // local
 func xavA64R703RawmvDump(fname string, nonfixP bool) []any {
 	cnm := alCat(fname, "_cal")
-	cins := []any{
-		[]any{alSym("lbl"), cnm},
-		[]any{alSym("cbnz"), 1, ".Lb1"},
-		[]any{alSym("movz"), 0, 8, 0},
-		[]any{alSym("movz"), 1, 16, 0},
-		[]any{alSym("ret")},
-		[]any{alSym("lbl"), ".Lb1"},
-		[]any{alSym("movz"), 0, 8, 0},
-		func() any { if alTruthy(nonfixP) { return []any{alSym("mov-rr"), 1, 0} }; return []any{alSym("movz"), 1, 24, 0} }(),
-		[]any{alSym("ret")},
-	}
+	cins := func() any {
+		if alTruthy(nonfixP) {
+			return []any{
+				[]any{alSym("lbl"), cnm},
+				[]any{alSym("cbnz"), 1, ".Lb1"},
+				[]any{alSym("movz"), 0, 8, 0},
+				[]any{alSym("movz"), 1, 16, 0},
+				[]any{alSym("ret")},
+				[]any{alSym("lbl"), ".Lb1"},
+				[]any{alSym("mov-rr"), 1, 0},
+				[]any{alSym("movz"), 0, 8, 0},
+				[]any{alSym("ret")},
+			}
+		} else {
+			return []any{
+				[]any{alSym("lbl"), cnm},
+				[]any{alSym("cbnz"), 1, ".Lb1"},
+				[]any{alSym("movz"), 0, 8, 0},
+				[]any{alSym("movz"), 1, 16, 0},
+				[]any{alSym("ret")},
+				[]any{alSym("lbl"), ".Lb1"},
+				[]any{alSym("movz"), 0, 8, 0},
+				[]any{alSym("movz"), 1, 24, 0},
+				[]any{alSym("ret")},
+			}
+		}
+	}()
 	minss := []any{
 		[]any{alSym("lbl"), fname},
 		[]any{alSym("stp-pre"), 29, 30, 31, -2},
@@ -1211,9 +1227,18 @@ func xavA64R703RawmvDump(fname string, nonfixP bool) []any {
 								[]any{1, 0, alSym("main"), 2, 3},
 								[]any{1, 1, alSym("main"), 3, 4},
 								[]any{1, 2, alSym("main"), 4, 5},
-								[]any{2, 0, alSym("main"), 5, 7},
 							},
-							func() any { if alTruthy(nonfixP) { return []any{[]any{2, 1, alSym("main"), 7, 9}} }; return []any{[]any{2, 1, alSym("main"), 7, 8}, []any{2, 2, alSym("main"), 8, 9}} }(),
+							func() any {
+								if alTruthy(nonfixP) {
+									return []any{[]any{2, 0, alSym("main"), 5, 8}, []any{2, 1, alSym("main"), 8, 9}}
+								} else {
+									return []any{
+										[]any{2, 0, alSym("main"), 5, 7},
+										[]any{2, 1, alSym("main"), 7, 8},
+										[]any{2, 2, alSym("main"), 8, 9},
+									}
+								}
+							}(),
 						),
 						func() any {
 							if alTruthy(nonfixP) {
@@ -1223,7 +1248,7 @@ func xavA64R703RawmvDump(fname string, nonfixP bool) []any {
 									[]any{"c", []any{[]any{alSym("main"), -2, 0}}, "x1"},
 									[]any{"a", []any{[]any{alSym("main"), 2, 0}}, "x0"},
 									[]any{"b", []any{[]any{alSym("main"), 3, 0}}, "x1"},
-									[]any{"a2", []any{[]any{alSym("main"), 6, 0}}, "x0"},
+									[]any{"a2", []any{[]any{alSym("main"), 7, 0}}, "x0"},
 								}
 							} else {
 								return []any{
@@ -2399,36 +2424,70 @@ func xavA64R14PhiDump(prefix string, mode AlSym) []any {
 			}
 		}
 	}()
+	hIns := func() any {
+		if alEq(mode, alSym("entry")) {
+			return []any{
+				[]any{alSym("lbl"), hnm},
+				[]any{alSym("cbnz"), 1, ".L1"},
+				[]any{alSym("movz"), 0, 0, 0},
+				[]any{alSym("b"), hnm},
+				[]any{alSym("lbl"), ".L1"},
+				[]any{alSym("ret")},
+			}
+		} else if alEq(mode, alSym("ok")) {
+			return []any{
+				[]any{alSym("lbl"), hnm},
+				[]any{alSym("cbnz"), 2, ".L1"},
+				[]any{alSym("movz"), 0, 16, 0},
+				[]any{alSym("lbl"), ".L1"},
+				[]any{alSym("ret")},
+			}
+		} else {
+			return []any{
+				[]any{alSym("lbl"), hnm},
+				[]any{alSym("cbnz"), 2, ".L1"},
+				[]any{alSym("mov-rr"), 0, 1},
+				[]any{alSym("lbl"), ".L1"},
+				[]any{alSym("ret")},
+			}
+		}
+	}()
+	cPre := func() any { if alEq(mode, alSym("ok")) { return []any{[]any{alSym("movz"), 0, 8, 0}, []any{alSym("movz"), 1, 16, 0}} }; return nil }()
 	return []any{
 		alSym("xa-air-a64-mir-dump"),
 		"a64-r14-phi",
 		nil,
 		[]any{alSym("air-module"), alSym("m"), hAir, cAir},
 		[]any{
-			[]any{hnm, 0, 16, true, []any{[]any{alSym("lbl"), hnm}, []any{alSym("ret")}}, nil},
+			[]any{hnm, 0, 16, true, hIns, nil},
 			[]any{
 				cnm,
 				2,
 				32,
 				true,
-				[]any{
-					[]any{alSym("lbl"), cnm},
-					[]any{alSym("stp-pre"), 29, 30, 31, -2},
-					[]any{alSym("mov-rr"), 29, 31},
-					[]any{alSym("sub-i"), 31, 31, 32},
-					[]any{alSym("movz"), 16, 2, 0},
-					[]any{alSym("stp-off"), 19, 16, 29, -2},
-					[]any{alSym("movz"), 16, 7, 0},
-					[]any{alSym("stur-x"), 16, 29, -24},
-					[]any{alSym("bl"), hnm},
-					[]any{alSym("add-i"), 1, 0, 8},
-					[]any{alSym("stur-x"), 1, 29, -24},
-					[]any{alSym("bl"), "rt_b_cons"},
-					[]any{alSym("ldur-x"), 19, 29, -16},
-					[]any{alSym("mov-rr"), 31, 29},
-					[]any{alSym("ldp-post"), 29, 30, 31, 2},
-					[]any{alSym("ret")},
-				},
+				append(
+					[]any{
+						[]any{alSym("lbl"), cnm},
+						[]any{alSym("stp-pre"), 29, 30, 31, -2},
+						[]any{alSym("mov-rr"), 29, 31},
+						[]any{alSym("sub-i"), 31, 31, 32},
+						[]any{alSym("movz"), 16, 2, 0},
+						[]any{alSym("stp-off"), 19, 16, 29, -2},
+						[]any{alSym("movz"), 16, 7, 0},
+						[]any{alSym("stur-x"), 16, 29, -24},
+					},
+					cPre,
+					[]any{
+						[]any{alSym("bl"), hnm},
+						[]any{alSym("add-i"), 1, 0, 8},
+						[]any{alSym("stur-x"), 1, 29, -24},
+						[]any{alSym("bl"), "rt_b_cons"},
+						[]any{alSym("ldur-x"), 19, 29, -16},
+						[]any{alSym("mov-rr"), 31, 29},
+						[]any{alSym("ldp-post"), 29, 30, 31, 2},
+						[]any{alSym("ret")},
+					},
+				),
 				nil,
 			},
 		},
@@ -5658,7 +5717,7 @@ func xavA64NegR703Cases() []any {
 			"a64-csp-neg-c0-gcok-tag0-param",
 			nil,
 			xavA64CspC0GcokDump("xfn_r5ub_n3"),
-			"x24 read after a safepoint left it stale",
+			"val tp live across a cold safepoint is in no root register or GC slot",
 		},
 		[]any{
 			"a64-csp-neg-andbm-gap-src-clob",
@@ -10675,6 +10734,42 @@ func xavA64CspNegTstbmSlotCases() []any {
 	}
 }
 
+// Negative A-CSP fixture pinning `xav-a64-csp-tmap-join` against cross-join copy-ID collision (double-diamond):
+// Diamond 1 links `x23 == x24` under canonical id `cid = 201000323`; Diamond 2 keeps `x24 = cid` while merging
+// `(x23, x25)` from `(cid, x2)` (`min_k = 323` -> same `cid`). Guarding `x24` must never mark `x23` as `tag0`.
+// local
+func xavA64CspNegTmapCidCases() []any {
+	return []any{
+		[]any{
+			"a64-csp-neg-tmap-join-cid-collision",
+			nil,
+			xavA64CspR1574Dump(
+				"xfn_tmcol_n1",
+				[]any{
+					[]any{alSym("cbnz"), 3, ".Ld1b"},
+					[]any{alSym("mov-rr"), 23, 0},
+					[]any{alSym("mov-rr"), 24, 0},
+					[]any{alSym("b"), ".Lj1"},
+					[]any{alSym("lbl"), ".Ld1b"},
+					[]any{alSym("mov-rr"), 23, 1},
+					[]any{alSym("mov-rr"), 24, 1},
+					[]any{alSym("lbl"), ".Lj1"},
+					[]any{alSym("cbnz"), 4, ".Ld2b"},
+					[]any{alSym("mov-rr"), 25, 23},
+					[]any{alSym("b"), ".Lj2"},
+					[]any{alSym("lbl"), ".Ld2b"},
+					[]any{alSym("mov-rr"), 23, 2},
+					[]any{alSym("mov-rr"), 25, 2},
+					[]any{alSym("lbl"), ".Lj2"},
+					[]any{alSym("and-bm"), 11, 24, 0, 2},
+					[]any{alSym("cbnz"), 11, ".Ldone"},
+				},
+			),
+			"x23 read after a safepoint left it stale",
+		},
+	}
+}
+
 // All machine-only csp-v1, P9-2 R1-R4 GC-root, and L2-Opus AIR-bound negative fixtures.
 // local
 func xavA64NegCspCases() []any {
@@ -10710,7 +10805,10 @@ func xavA64NegCspCases() []any {
 																xavA64CspNegVdupQCases(),
 																append(
 																	xavA64CspNegFxCmpCases(),
-																	append(xavA64CspNegTstbmSlotCases(), append(xavA64NegWrapCases(), xavA64NegX27PinCases())),
+																	append(
+																		xavA64CspNegTstbmSlotCases(),
+																		append(xavA64CspNegTmapCidCases(), append(xavA64NegWrapCases(), xavA64NegX27PinCases())),
+																	),
 																),
 															),
 														),

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 147 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 146 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -4403,11 +4403,11 @@ export function xavCfmMerge(a: unknown, b: unknown): unknown {
   } else if ((al_eq(a, sym("all")) || al_eq(b, sym("all")))) {
     return sym("all");
   } else if ((b === null)) {
-    return xavCfmDropG(a, mapKeys(a), a);
+    return xavCfmDropG(a);
   } else if ((a === null)) {
-    return xavCfmDropG(b, mapKeys(b), b);
+    return xavCfmDropG(b);
   } else {
-    const res = xavCfmMergeLoop(mapKeys(a), a, b, xavCfmMergeLoop(mapKeys(b), b, a, a));
+    const res = xavCfmMergeFold(a, b, xavCfmMergeFold(b, a, a));
     if ((al_len(res) === 0n)) {
       return null;
     } else {
@@ -4417,41 +4417,44 @@ export function xavCfmMerge(a: unknown, b: unknown): unknown {
 }
 
 /**
- * Fold the words of keys `ks` of map `b` into `acc` (xav-cfm-merge against the other side `o`): F/S bits unite and
+ * Fold the words of map `b` into `acc0` (xav-cfm-merge against the other side `o`): F/S bits unite and
  * the guarded-closure bit 4 survives only where both sides carry it.
  */
 // local
-function xavCfmMergeLoop(ks: readonly unknown[], b: unknown, o: unknown, acc: unknown): unknown {
-  if ((ks === null)) {
-    return acc;
-  } else {
-    const k = head(ks);
+function xavCfmMergeFold(b: unknown, o: unknown, acc0: unknown): unknown {
+  return al_map_fold(((acc: any, k: bigint, vb: bigint) => {
     const old = al_map_get_or(acc, k, 0n);
-    const vb = (b.get(k) ?? null);
     const v = (((old | vb) & 3n) | ((vb & al_map_get_or(o, k, 0n)) & 4n));
-    return xavCfmMergeLoop(tail(ks), b, o, ((v === old) ? acc : ((v === 0n) ? mapDel(acc, k) : mapPut(acc, k, v))));
-  }
-}
-
-/**
- * Map `m` without the guarded-closure bit 4 on keys `ks` (a merge with a side that marks nothing), `m0` itself when
- * none carried it.
- */
-// local
-function xavCfmDropG(m0: unknown, ks: readonly unknown[], m: unknown): unknown {
-  if ((ks === null)) {
-    if ((al_len(m) === 0n)) {
-      return null;
+    if ((v === old)) {
+      return acc;
+    } else if ((v === 0n)) {
+      return mapDel(acc, k);
     } else {
-      return m;
+      return mapPut(acc, k, v);
     }
+  }), acc0, b);
+}
+
+/** Map `m` without the guarded-closure bit 4 (a merge with a side that marks nothing), `m` itself when none carried it. */
+// local
+function xavCfmDropG(m: unknown): unknown {
+  const res = al_map_fold(((acc: any, k: bigint, v: bigint) => {
+    if (((v & 4n) === 0n)) {
+      return acc;
+    } else if ((v === 4n)) {
+      return mapDel(acc, k);
+    } else {
+      return mapPut(acc, k, (v & 3n));
+    }
+  }), m, m);
+  if ((al_len(res) === 0n)) {
+    return null;
   } else {
-    const v = (m.get(head(ks)) ?? null);
-    return xavCfmDropG(m0, tail(ks), (((v & 4n) === 0n) ? m : ((v === 4n) ? mapDel(m, head(ks)) : mapPut(m, head(ks), (v & 3n)))));
+    return res;
   }
 }
 
-/** True when the memory maps `a` and `b` mark the same words with the same bits. */
+/** True when the memory maps `a` and `b` mark the same words with the same bits (zero `map-keys` sort). */
 export function xavCfmEqP(a: unknown, b: unknown): boolean {
   if (al_eq(a, b)) {
     return true;
@@ -4460,19 +4463,9 @@ export function xavCfmEqP(a: unknown, b: unknown): boolean {
   } else if ((!(al_len(a) === al_len(b)))) {
     return null;
   } else {
-    return xavCfmEqLoop(mapKeys(a), a, b);
-  }
-}
-
-/** True when every key of `ks` maps to the same bits in `a` and `b`. */
-// local
-function xavCfmEqLoop(ks: readonly unknown[], a: unknown, b: unknown): boolean {
-  if ((ks === null)) {
-    return true;
-  } else if ((!((a.get(head(ks)) ?? null) === al_map_get_or(b, head(ks), -1n)))) {
-    return null;
-  } else {
-    return xavCfmEqLoop(tail(ks), a, b);
+    return al_map_fold(((ok: boolean, k: bigint, va: bigint): boolean => {
+      return (al_truthy(ok) ? (al_bool(b.has(k)) && al_bool((va === (b.get(k) ?? null)))) : null);
+    }), true, a);
   }
 }
 
@@ -5038,7 +5031,7 @@ function xavCfmCallDropG(m: unknown, framed: boolean, nslots: bigint): unknown {
   if (((m === null) || al_eq(m, sym("all")))) {
     return m;
   } else if (((!al_truthy(framed)) || (nslots <= 0n))) {
-    return xavCfmDropG(m, mapKeys(m), m);
+    return xavCfmDropG(m);
   } else {
     const lo = al_wrap((-8n * al_wrap((nslots + 2n))));
     const res = al_map_fold(((acc: any, k: bigint, v: bigint) => {

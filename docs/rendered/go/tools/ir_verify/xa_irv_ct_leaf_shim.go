@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 67 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 73 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -172,6 +172,13 @@ func alMapGetOr(m any, k any, d any) any {
 	}
 	return d
 }
+func alMapFold[A any, K comparable, V any](fn func(A, K, V) A, init A, m map[K]V) A {
+	acc := init
+	for k, v := range m {
+		acc = fn(acc, k, v)
+	}
+	return acc
+}
 func alPut(m any, k, v any) any {
 	if mp, ok := m.(map[any]any); ok {
 		out := make(map[any]any, len(mp)+1)
@@ -188,6 +195,28 @@ func alDel(m any, k any) map[any]any {
 	out := make(map[any]any, len(mp))
 	for mk, mv := range mp { if mk != k { out[mk] = mv } }
 	return out
+}
+func alNarrow[T any](x any) T {
+	var zero T
+	if x == nil { return zero }
+	if v, ok := x.(T); ok { return v }
+	switch any(zero).(type) {
+	case int64:
+		if n, ok := x.(int); ok { return any(int64(n)).(T) }
+		if p, ok := x.(*int64); ok && p != nil { return any(*p).(T) }
+	case *int64:
+		switch n := x.(type) {
+		case int64: return any(&n).(T)
+		case int: v := int64(n); return any(&v).(T)
+		}
+	case *string:
+		if s, ok := x.(string); ok { return any(&s).(T) }
+	case *bool:
+		if b, ok := x.(bool); ok { return any(&b).(T) }
+	case *float64:
+		if f, ok := x.(float64); ok { return any(&f).(T) }
+	}
+	return x.(T)
 }
 
 // Table of all 38 zero-copy C-ABI crypto exports: (c-sym fast-rt alien-export nargs).
@@ -404,15 +433,36 @@ func xclShimOps() any {
 	}
 }
 
-// Look up an entry in `xcl-shim-ops` by base C symbol name, or nil.
+// Build single-source-of-truth HAMT map `base-c-sym -> op-row` directly from `xcl-shim-ops` (O(1) per lookup, zero duplication).
+func xclShimOpsMap() map[any]any {
+	return xavListFold(
+		func(m map[any]any, row any) map[any]any {
+			return alNarrow[map[any]any](alPut(m, alHead(row), row))
+		},
+		map[any]any{},
+		xclShimOps(),
+	)
+}
+
+// Linear fallback lookup for an entry in `xcl-shim-ops` by base C symbol name.
 // local
-func xclShimOpFind(tbl any, base string) any {
-	if (tbl == nil) {
+func xclShimOpFindIn(rows any, base string) any {
+	if (rows == nil) {
 		return nil
-	} else if alEqual(caar(tbl), base) {
-		return alHead(tbl)
+	} else if alEqual(caar(rows), base) {
+		return alHead(rows)
 	} else {
-		return xclShimOpFind(alTail(tbl), base)
+		return xclShimOpFindIn(alTail(rows), base)
+	}
+}
+
+// Resolve `base` against precomputed `xcl-shim-ops-map` `smap` (O(1)) or directly from `xcl-shim-ops` (single source of truth).
+// local
+func xclShimOpLookup(base string, smap any) any {
+	if mapp(smap) {
+		return alGet(smap, base)
+	} else {
+		return xclShimOpFindIn(xclShimOps(), base)
 	}
 }
 
@@ -688,7 +738,7 @@ func xclShimTcHelperTrack(stPre any, stPost any, ins any, sym string) any {
 		} else {
 			return stPost
 		}
-	} else if (alTruthy(member(16, dsts)) || alTruthy(member(16, zd))) {
+	} else if (alTruthy(xclIntInP(16, dsts)) || alTruthy(xclIntInP(16, zd))) {
 		return xclSet(stPost, 88, -1)
 	} else {
 		return stPost
@@ -937,7 +987,7 @@ func xclShimP8Track(stPre any, stPost any, ins any, sub any) any {
 		} else {
 			return stPost
 		}
-	} else if (alTruthy(member(16, dsts)) || alTruthy(member(16, zd))) {
+	} else if (alTruthy(xclIntInP(16, dsts)) || alTruthy(xclIntInP(16, zd))) {
 		return xclSet(stPost, 88, -1)
 	} else {
 		return stPost
@@ -958,8 +1008,8 @@ func xclShimHasCallKindP(im any, i int64, n int64, wantCk any) bool {
 	}
 }
 
-// Resolve shim policy (vec pk 0 op-row) for a C-ABI shim or AArch64 TC/outlined trampoline helper, or nil.
-func xclShimPolicy(arch string, name string) any {
+// Resolve shim policy (vec pk 0 op-row) using optional precomputed `smap` (`xcl-shim-ops-map`), or nil.
+func xclShimPolicyWith(arch string, name string, smap any) any {
 	if (alEqual(arch, "aarch64") &&
 		(alEqual(name, "__xa_a64_tramp_tc_save") || alEqual(name, "__xa_a64_tramp_tc_rest"))) {
 		return []any{7, 0, nil}
@@ -972,27 +1022,32 @@ func xclShimPolicy(arch string, name string) any {
 	} else if (alEqual(arch, "aarch64") && alEqual(name, "__xa_a64_tramp_catch_r")) {
 		return []any{8, 0, alSym("catch-r")}
 	} else if ((alLen(name) > 11) && alEqual(alSub(name, 0, 11), "xa_lf_fast_")) {
-		row := xclShimOpFind(xclShimOps(), alSub(name, 11, alLen(name)))
+		row := xclShimOpLookup(alSub(name, 11, alLen(name)), smap)
 		if (row == nil) {
 			return nil
 		} else {
 			return []any{5, 0, row}
 		}
 	} else if ((alLen(name) > 11) && alEqual(alSub(name, 0, 11), "xa_lf_slow_")) {
-		row := xclShimOpFind(xclShimOps(), alSub(name, 11, alLen(name)))
+		row := xclShimOpLookup(alSub(name, 11, alLen(name)), smap)
 		if (row == nil) {
 			return nil
 		} else {
 			return []any{6, 0, row}
 		}
 	} else {
-		row := xclShimOpFind(xclShimOps(), name)
+		row := xclShimOpLookup(name, smap)
 		if (row == nil) {
 			return nil
 		} else {
 			return []any{4, 0, row}
 		}
 	}
+}
+
+// Resolve shim policy (vec pk 0 op-row) for a C-ABI shim or AArch64 TC/outlined trampoline helper, or nil.
+func xclShimPolicy(arch string, name string) any {
+	return xclShimPolicyWith(arch, name, nil)
 }
 
 // List of all C-ABI shim symbol names (plus AArch64 TC and outlined trampoline helpers) for default `--ct-leaf` discovery.
@@ -1052,26 +1107,8 @@ func xclGlobalWithCi(ci int64) int64 {
 // Build a section-scoped reverse map `(addr -> sym-name | 'dup)` over executable symbols in section `want-shndx`
 // (or all executable sections when `want-shndx < 0` on linked ELFs). Collisions record `'dup` fail-closed.
 func xclAddrSymMapSec(syms any, wantShndx int64) any {
-	return xclAddrSymLoop(mapKeys(syms), syms, wantShndx, map[any]any{})
-}
-
-// Backwards-compatible wrapper over `xcl-addr-sym-map-sec` without section filtering.
-func xclAddrSymMap(syms any) any {
-	return xclAddrSymMapSec(syms, -1)
-}
-
-// Fold helper for `xcl-addr-sym-map-sec`.
-// local
-func xclAddrSymLoop(ks any, syms any, wantShndx int64, acc any) any {
-	if (ks == nil) {
-		return acc
-	} else {
-		nm := alHead(ks)
-		e := alGet(syms, nm)
-		ok := (vecp(e) && ((wantShndx < 0) || ((alLen(e) > 3) && (alAt(e, 3) == wantShndx))))
-		if (!alTruthy(ok)) {
-			return xclAddrSymLoop(alTail(ks), syms, wantShndx, acc)
-		} else {
+	return alMapFold(func(acc any, nm any, e any) any {
+		if (vecp(e) && ((wantShndx < 0) || ((alLen(e) > 3) && (alAt(e, 3) == wantShndx)))) {
 			a := alAt(e, 1)
 			prev := alGet(acc, a)
 			nv := func() any {
@@ -1083,9 +1120,16 @@ func xclAddrSymLoop(ks any, syms any, wantShndx int64, acc any) any {
 					return alSym("dup")
 				}
 			}()
-			return xclAddrSymLoop(alTail(ks), syms, wantShndx, alPut(acc, a, nv))
+			return alPut(acc, a, nv)
+		} else {
+			return acc
 		}
-	}
+	}, map[any]any{}, syms)
+}
+
+// Backwards-compatible wrapper over `xcl-addr-sym-map-sec` without section filtering.
+func xclAddrSymMap(syms any) any {
+	return xclAddrSymMapSec(syms, -1)
 }
 
 // Find section index matching `name` in ELF section header string table with strict bounds checking, or -1.
@@ -1237,20 +1281,34 @@ func xclElfRelaLoop(s string, roff int64, rn int64, soff int64, sn int64, i int6
 	}
 }
 
-// Find the instruction index containing byte offset `rel-off` (`0 <= rel-off < size`), or -1.
+// Binary search `im[lo..hi]` (strictly sorted by byte offset `ins[11]`) for instruction containing `rel-off`, or -1.
 // local
-func xclFindInsAtOff(im any, n int64, relOff int64, i int64) int64 {
-	if (i >= n) {
+func xclFindInsBsearch(im any, lo int64, hi int64, relOff int64) int64 {
+	if (lo > hi) {
 		return -1
 	} else {
-		ins := alGet(im, i)
+		mid := alShr(alWrap((lo + hi)), 1)
+		ins := alGet(im, mid)
 		ioff := alAt(ins, 11)
 		ilen := alAt(ins, 0)
-		if ((relOff >= ioff) && (relOff < alWrap((ioff + ilen)))) {
-			return i
+		if (relOff < ioff) {
+			return xclFindInsBsearch(im, lo, alWrap((mid - 1)), relOff)
+		} else if (relOff >= alWrap((ioff + ilen))) {
+			return xclFindInsBsearch(im, alWrap((mid + 1)), hi, relOff)
 		} else {
-			return xclFindInsAtOff(im, n, relOff, alWrap((i + 1)))
+			return mid
 		}
+	}
+}
+
+// Find the instruction index containing byte offset `rel-off` (`0 <= rel-off < size`) in O(1) exact / O(log N) interior, or -1.
+// local
+func xclFindInsAtOff(im any, om any, n int64, relOff int64) int64 {
+	exact := alGet(om, relOff)
+	if alTruthy(fixnump(exact)) {
+		return exact
+	} else {
+		return xclFindInsBsearch(im, 0, alWrap((n - 1)), relOff)
 	}
 }
 
@@ -1291,6 +1349,7 @@ func xclShimCheckRelas(relInfo any, symShndx int64, im any, om any, n int64, add
 					arch,
 					pk,
 					asym,
+					map[any]any{},
 					map[any]any{},
 					nil,
 					nil,
@@ -1364,7 +1423,7 @@ func xclShimRelaFieldOkP(a64 bool, rt int64, stTy int64, stSh int64, textIdx int
 
 // Fold `SHT_RELA` records whose patch span `[roff, roff+pwid)` overlaps `[addr, end)`, validating each relocation.
 // local
-func xclShimRelaLoop(relas any, textIdx int64, im any, om any, n int64, addr int64, end int64, arch string, pk int64, asym any, cm any, leaders any, errs any) any {
+func xclShimRelaLoop(relas any, textIdx int64, im any, om any, n int64, addr int64, end int64, arch string, pk int64, asym any, cm any, lset any, leaders any, errs any) any {
 	if (relas == nil) {
 		return []any{cm, leaders, reverse(errs)}
 	} else {
@@ -1390,11 +1449,27 @@ func xclShimRelaLoop(relas any, textIdx int64, im any, om any, n int64, addr int
 				pk,
 				asym,
 				cm,
+				lset,
 				leaders,
 				alCons(": malformed SHT_RELA entry (out-of-range offset/sym/addend)", errs),
 			)
 		} else if ((pwid <= 0) || (roff >= end) || (rend <= addr)) {
-			return xclShimRelaLoop(alTail(relas), textIdx, im, om, n, addr, end, arch, pk, asym, cm, leaders, errs)
+			return xclShimRelaLoop(
+				alTail(relas),
+				textIdx,
+				im,
+				om,
+				n,
+				addr,
+				end,
+				arch,
+				pk,
+				asym,
+				cm,
+				lset,
+				leaders,
+				errs,
+			)
 		} else if ((roff < addr) || (rend > end)) {
 			return xclShimRelaLoop(
 				alTail(relas),
@@ -1408,12 +1483,13 @@ func xclShimRelaLoop(relas any, textIdx int64, im any, om any, n int64, addr int
 				pk,
 				asym,
 				cm,
+				lset,
 				leaders,
 				alCons(alCat(": SHT_RELA patch span [0x", xclHex(roff), "..0x", xclHex(rend), ") partially overlaps audited symbol boundary"), errs),
 			)
 		} else {
 			relOff := alWrap((roff - addr))
-			ii := xclFindInsAtOff(im, n, relOff, 0)
+			ii := xclFindInsAtOff(im, om, n, relOff)
 			ins := func() any { if (ii >= 0) { return alGet(im, ii) }; return nil }()
 			op := func() any { if (ins == nil) { return -1 }; return alAt(ins, 1) }()
 			a64 := alEqual(arch, "aarch64")
@@ -1431,6 +1507,7 @@ func xclShimRelaLoop(relas any, textIdx int64, im any, om any, n int64, addr int
 					pk,
 					asym,
 					cm,
+					lset,
 					leaders,
 					alCons(alCat("+0x", xclHex(relOff), ": forbidden or unmodeled SHT_RELA relocation (type ", alStr(rt), ", sym-type ", alStr(stTy), ") on op ", alStr(op)), errs),
 				)
@@ -1452,10 +1529,12 @@ func xclShimRelaLoop(relas any, textIdx int64, im any, om any, n int64, addr int
 						pk,
 						asym,
 						cm,
+						lset,
 						leaders,
 						alCons(alCat("+0x", xclHex(relOff), ": .text relocation forbidden outside slow shim"), errs),
 					)
 				} else if (alTruthy(inFn) && (!(ti == nil))) {
+					seenP := alHas(lset, ti)
 					return xclShimRelaLoop(
 						alTail(relas),
 						textIdx,
@@ -1468,11 +1547,27 @@ func xclShimRelaLoop(relas any, textIdx int64, im any, om any, n int64, addr int
 						pk,
 						asym,
 						alPut(cm, ii, ti),
-						func() any { if alTruthy(member(ti, leaders)) { return leaders }; return alCons(ti, leaders) }(),
+						func() any { if alTruthy(seenP) { return lset }; return alPut(lset, ti, true) }(),
+						func() any { if alTruthy(seenP) { return leaders }; return alCons(ti, leaders) }(),
 						errs,
 					)
 				} else if alEqual(tnm, "rt_bad_ret") {
-					return xclShimRelaLoop(alTail(relas), textIdx, im, om, n, addr, end, arch, pk, asym, cm, leaders, errs)
+					return xclShimRelaLoop(
+						alTail(relas),
+						textIdx,
+						im,
+						om,
+						n,
+						addr,
+						end,
+						arch,
+						pk,
+						asym,
+						cm,
+						lset,
+						leaders,
+						errs,
+					)
 				} else {
 					return xclShimRelaLoop(
 						alTail(relas),
@@ -1486,12 +1581,28 @@ func xclShimRelaLoop(relas any, textIdx int64, im any, om any, n int64, addr int
 						pk,
 						asym,
 						cm,
+						lset,
 						leaders,
 						alCons(alCat("+0x", xclHex(relOff), ": unallowlisted .text relocation target 0x", xclHex(tgt)), errs),
 					)
 				}
 			} else {
-				return xclShimRelaLoop(alTail(relas), textIdx, im, om, n, addr, end, arch, pk, asym, cm, leaders, errs)
+				return xclShimRelaLoop(
+					alTail(relas),
+					textIdx,
+					im,
+					om,
+					n,
+					addr,
+					end,
+					arch,
+					pk,
+					asym,
+					cm,
+					lset,
+					leaders,
+					errs,
+				)
 			}
 		}
 	}
@@ -1612,22 +1723,50 @@ func xclShimCallKind(arch string, pol any, tnm any) any {
 	}
 }
 
+// Fast integer membership in short register-key list `xs` (zero generic `equal` dispatch).
+func xclIntInP(x int64, xs any) bool {
+	if (xs == nil) {
+		return nil
+	} else if (alHead(xs) == x) {
+		return true
+	} else {
+		return xclIntInP(x, alTail(xs))
+	}
+}
+
+// True when any element of `xs` equals `a` or `b`.
+// local
+func xclIntIn2P(a int64, b int64, xs any) bool {
+	if (xs == nil) {
+		return nil
+	} else if ((alHead(xs) == a) || (alHead(xs) == b)) {
+		return true
+	} else {
+		return xclIntIn2P(a, b, alTail(xs))
+	}
+}
+
 // Check TC-free register discipline on `pk in {4, 5}`: forbid ALL reads, writes, or memory references of
-// `r15` (x86-64) or `x28`/`x18` (AArch64). Invoked centrally in `xcl-walk` for every instruction.
+// `r15` (x86-64) or `x28`/`x18` (AArch64) with zero temporary list allocation.
 func xclShimTcRegErr(arch string, pk int64, ins any) any {
 	if (!((pk == 4) || (pk == 5))) {
 		return nil
 	} else {
 		mem := alAt(ins, 4)
-		mregs := func() any { if (mem == nil) { return nil }; return xclMregs(mem) }()
-		all := xavAppendFast(alAt(ins, 2), xavAppendFast(alAt(ins, 3), mregs))
+		ds := alAt(ins, 2)
+		ss := alAt(ins, 3)
 		if alEqual(arch, "aarch64") {
-			if (alTruthy(member(28, all)) || alTruthy(member(18, all))) {
+			if (alTruthy(xclIntIn2P(28, 18, ds)) ||
+				alTruthy(xclIntIn2P(28, 18, ss)) ||
+				((!(mem == nil)) &&
+					((alAt(mem, 0) == 28) || (alAt(mem, 0) == 18) || (alAt(mem, 1) == 28) || (alAt(mem, 1) == 18)))) {
 				return "TC-free shim must not read or write x28/x18"
 			} else {
 				return nil
 			}
-		} else if alTruthy(member(15, all)) {
+		} else if (alTruthy(xclIntInP(15, ds)) ||
+			alTruthy(xclIntInP(15, ss)) ||
+			((!(mem == nil)) && ((alAt(mem, 0) == 15) || (alAt(mem, 1) == 15)))) {
 			return "TC-free shim must not read or write r15"
 		} else {
 			return nil
@@ -1636,36 +1775,56 @@ func xclShimTcRegErr(arch string, pk int64, ins any) any {
 }
 
 // Check register-preservation write-set contract on `pk == 7` (`x16/x17/flags`) and `pk == 8` `'entry`
-// (`x9..x12/x16/x17/flags`, matching caller `'tramp-entry` clobber summary).
+// (`x9..x12/x16/x17/flags`, matching caller `'tramp-entry` clobber summary) with zero list allocation.
 func xclShimTcHelperErr(pol any, ins any) any {
 	pk := alAt(pol, 0)
 	sub := func() any { if (alLen(pol) > 2) { return alAt(pol, 2) }; return nil }()
-	ds := xavAppendFast(
-		alAt(ins, 2),
-		func() any { if (alAt(ins, 8) == nil) { return nil }; return alAt(ins, 8) }(),
-	)
+	ds := alAt(ins, 2)
+	zd := func() any { if (alAt(ins, 8) == nil) { return nil }; return alAt(ins, 8) }()
 	if (pk == 7) {
-		return xclShimDstsIn(ds, []any{16, 17, 80}, "TC save/restore helper must only write x16/x17/flags")
+		if (alTruthy(xclShimDstsP7Ok(ds)) && alTruthy(xclShimDstsP7Ok(zd))) {
+			return nil
+		} else {
+			return "TC save/restore helper must only write x16/x17/flags"
+		}
 	} else if ((pk == 8) && alEq(sub, alSym("entry"))) {
-		return xclShimDstsIn(
-			ds,
-			[]any{9, 10, 11, 12, 16, 17, 80},
-			"outlined tramp entry helper must only write x9..x12/x16/x17/flags",
-		)
+		if (alTruthy(xclShimDstsP8eOk(ds)) && alTruthy(xclShimDstsP8eOk(zd))) {
+			return nil
+		} else {
+			return "outlined tramp entry helper must only write x9..x12/x16/x17/flags"
+		}
 	} else {
 		return nil
 	}
 }
 
-// Check every destination key in `ds` lies in `allowed`, else return `msg`.
+// True when every destination key in `ds` is in `{16, 17, 80}`.
 // local
-func xclShimDstsIn(ds any, allowed any, msg string) any {
+func xclShimDstsP7Ok(ds any) bool {
 	if (ds == nil) {
-		return nil
-	} else if alTruthy(member(alHead(ds), allowed)) {
-		return xclShimDstsIn(alTail(ds), allowed, msg)
+		return true
+	} else if alTruthy(func() any {
+		k := alHead(ds)
+		return ((k == 16) || (k == 17) || (k == 80))
+	}()) {
+		return xclShimDstsP7Ok(alTail(ds))
 	} else {
-		return msg
+		return nil
+	}
+}
+
+// True when every destination key in `ds` is in `{9, 10, 11, 12, 16, 17, 80}`.
+// local
+func xclShimDstsP8eOk(ds any) bool {
+	if (ds == nil) {
+		return true
+	} else if alTruthy(func() any {
+		k := alHead(ds)
+		return (((k >= 9) && (k <= 12)) || (k == 16) || (k == 17) || (k == 80))
+	}()) {
+		return xclShimDstsP8eOk(alTail(ds))
+	} else {
+		return nil
 	}
 }
 
@@ -1734,23 +1893,21 @@ func xclShimCallClob(a64 bool) any {
 // local
 func xclShimKillBelowSp(st any, spOk bool, spOff int64) any {
 	cm := alAt(st, 1)
-	cm1 := xavListFold(
-		func(acc any, c int64) any {
-			if ((c >= 0) && ((!alTruthy(spOk)) || (xclCoff(c) < spOff))) {
-				return alDel(acc, c)
-			} else if ((c == -3) &&
-				alTruthy(func() any {
-					v := alGet(acc, -3)
-					return ((!alTruthy(spOk)) || ((xclK(v) == 5) && (xclSplo(v) < spOff)))
-				}())) {
-				return alDel(acc, -3)
-			} else {
-				return acc
-			}
-		},
-		cm,
-		mapKeys(cm),
-	)
+	cm1 := func() any {
+		if (alLen(cm) == 0) {
+			return cm
+		} else {
+			return alMapFold(func(acc any, c int64, v int64) any {
+				if ((c >= 0) && ((!alTruthy(spOk)) || (xclCoff(c) < spOff))) {
+					return alDel(acc, c)
+				} else if ((c == -3) && ((!alTruthy(spOk)) || ((xclK(v) == 5) && (xclSplo(v) < spOff)))) {
+					return alDel(acc, -3)
+				} else {
+					return acc
+				}
+			}, cm, cm)
+		}
+	}()
 	return []any{alAt(st, 0), cm1}
 }
 
@@ -1831,18 +1988,17 @@ func xclShimTrampExitOk(st any, lo int64) bool {
 			},
 			[]any{16, 24, 80, 96, 128},
 		)) &&
-		alTruthy(xavListAllP(
-			func(c int64) bool {
-				if (((c >= xclCkey(lo)) && (c <= xclCkey(alWrap((lo + 119))))) ||
-					((c >= xclCkey(alWrap((lo + 128)))) && (c <= xclCkey(alWrap((lo + 135)))))) {
-					v := alGet(alAt(st, 1), c)
-					return ((!(v == 2)) && (!(v == 15)) && (!alTruthy(xclVerdictP(v))))
-				} else {
-					return true
-				}
-			},
-			mapKeys(alAt(st, 1)),
-		)))
+		alTruthy(alMapFold(func(ok bool, c int64, v int64) bool {
+			return (alTruthy(ok) &&
+				alTruthy(func() any {
+					if (((c >= xclCkey(lo)) && (c <= xclCkey(alWrap((lo + 119))))) ||
+						((c >= xclCkey(alWrap((lo + 128)))) && (c <= xclCkey(alWrap((lo + 135)))))) {
+						return ((!(v == 2)) && (!(v == 15)) && (!alTruthy(xclVerdictP(v))))
+					} else {
+						return true
+					}
+				}()))
+		}, true, alAt(st, 1))))
 }
 
 // Execute an allowlisted direct `call`/`bl` (`op == 18`) inside a fast or slow shim: returns `(cons st1 errs)`.
@@ -1862,7 +2018,7 @@ func xclShimStepCall(st any, ins any, cx any) any {
 		(spOff == xclSphi(sp)) &&
 		(spOff <= 0) &&
 		((spOff & 15) == func() any { if alTruthy(a64) { return 0 }; return 8 }()))
-	cs := xclSecKeysC(st, mapKeys(alAt(st, 1)), nil)
+	cs := xclSecCells(st)
 	vecKs := xclSecKeys(st, alAt(alGet(cx, "av"), 2), nil)
 	gprKs := xclSecKeys(
 		st,
@@ -2160,18 +2316,15 @@ func xclShimPropCatch(cx any, i int64, ins any, stPost any) any {
 	ci := xclRv(stPost, 86)
 	ci2 := xclRv(stPost, 88)
 	if (!((pk == 6) &&
-		alTruthy(member(
-			ck,
-			[]any{
-				alSym("ffi-box"),
-				alSym("ffi-unbox"),
-				alSym("export"),
-				alSym("export-open"),
-				alSym("cleanup-err"),
-				alSym("cleanup-arena"),
-				alSym("cleanup-unw"),
-			},
-		)) &&
+		alTruthy(func() any {
+			__xar_case_k := ck
+			switch __xar_case_k {
+			case alSym("ffi-box"), alSym("ffi-unbox"), alSym("export"), alSym("export-open"), alSym("cleanup-err"), alSym("cleanup-arena"), alSym("cleanup-unw"):
+				return true
+			default:
+				return nil
+			}
+		}()) &&
 		(ci >= 0))) {
 		return cx
 	} else {
@@ -2212,7 +2365,7 @@ func xclShimStepSyscall(st any, i int64, cx any) any {
 		alEqual(alAt(i1, 2), []any{7}) &&
 		(alAt(i1, 9) == 4097) &&
 		(xclRv(st, 6) == 43))
-	cs := xclSecKeysC(st, mapKeys(alAt(st, 1)), nil)
+	cs := xclSecCells(st)
 	vs := xclSecKeys(st, alAt(alGet(cx, "av"), 2), nil)
 	gs := xclSecKeys(st, xclRange(0, 16, []any{80}), nil)
 	st1 := xclSet(

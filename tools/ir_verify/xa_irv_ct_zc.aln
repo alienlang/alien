@@ -85,10 +85,16 @@
                  (t st)))))
          (cons t (map)) (map-keys ovr))))
 
+;; Build O(1) lookup set of secret parameter indices from `idxs`.
+(def- xct-idx-set ((idxs list)) -> xct-amap
+  (xav-list-fold (lambda ((m xct-amap) (j i64)) -> xct-amap (put m j t)) (map) idxs))
+
 ;; Validate every explicit `('span kind cap)` and `('fspan kind sz)` declaration against parameter `kinds`, `idxs`, and `ovr`.
 ;; Returns an explicit spec error string on any out-of-range, duplicate, secret, or non-boxed/non-fixnum binding, or nil.
 (def xct-span-bind-err ((name str) (kinds xai-str-list) (idxs list) (ovr xct-amap)) -> (? str)
-  (let ((n (xav-list-len kinds)))
+  (let* ((kv (if (pairp kinds) (apply vec kinds) (vec)))
+         (n (vec-len kv))
+         (iset (xct-idx-set idxs)))
     (car (xav-list-fold
            (lambda ((st (pair (? str) xct-amap)) (i i64)) -> (pair (? str) xct-amap)
              (if (not (null (car st))) st
@@ -96,7 +102,7 @@
                  (cond
                    ((and (pairp oi) (eq (car oi) 'fspan))
                     (let* ((sz (nth 2 oi))
-                           (ki (if (and (fx>= i 0) (fx< i n)) (nth i kinds) ""))
+                           (ki (if (and (fx>= i 0) (fx< i n)) (at kv i) ""))
                            (err (cond
                                   ((or (fx< i 0) (fx>= i n))
                                    (cat name ": invalid borrowed-span pointer index " (str i) " out of range (arity " (str n) ")"))
@@ -108,8 +114,8 @@
                       (if (null err) st (cons err (cdr st)))))
                    ((and (pairp oi) (eq (car oi) 'span))
                     (let* ((cap (nth 2 oi))
-                           (ki (if (and (fx>= i 0) (fx< i n)) (nth i kinds) ""))
-                           (kc (if (and (fx>= cap 0) (fx< cap n)) (nth cap kinds) ""))
+                           (ki (if (and (fx>= i 0) (fx< i n)) (at kv i) ""))
+                           (kc (if (and (fx>= cap 0) (fx< cap n)) (at kv cap) ""))
                            (err (cond
                                   ((or (fx< i 0) (fx>= i n))
                                    (cat name ": invalid borrowed-span pointer index " (str i) " out of range (arity " (str n) ")"))
@@ -119,7 +125,7 @@
                                    (cat name ": invalid borrowed-span self-capacity on parameter " (str i)))
                                   ((has (cdr st) cap)
                                    (cat name ": duplicate borrowed-span capacity parameter " (str cap)))
-                                  ((or (has ovr cap) (xav-list-any-p (lambda ((j i64)) -> bool (fx= j cap)) idxs))
+                                  ((or (has ovr cap) (has iset cap))
                                    (cat name ": invalid borrowed-span capacity parameter " (str cap) " is secret or overridden"))
                                   ((not (or (equal ki "fix") (equal ki "val")))
                                    (cat name ": invalid borrowed-span pointer parameter " (str i) " (expected boxed fix/val, got " ki ")"))
@@ -166,77 +172,398 @@
                            cls))))
 
 ;; Build `(vec ptr-ok cap->pid fspan-ok)` maps from explicit `('span kind cap)` and `('fspan kind sz)` preconditions.
-(def- xct-span-bind-maps ((kinds xai-str-list) (idxs list) (ovr xct-amap))
-  (let ((n (xav-list-len kinds)))
-    (xav-list-fold
-      (lambda (st (i i64))
-        (let ((oi (get ovr i)))
+(def- xct-span-bind-maps ((kinds xai-str-list) (iset xct-amap) (ovr xct-amap))
+  (let* ((kv (if (pairp kinds) (apply vec kinds) (vec)))
+         (n (vec-len kv)))
+    (map-fold
+      (lambda (st (i i64) oi)
+        (cond
+          ((and (pairp oi) (eq (car oi) 'span))
+           (let* ((cap (nth 2 oi))
+                  (ki (if (and (fx>= i 0) (fx< i n)) (at kv i) ""))
+                  (kc (if (and (fx>= cap 0) (fx< cap n)) (at kv cap) ""))
+                  (ok (and (or (equal ki "fix") (equal ki "val")) (equal kc "fix")
+                           (not (has ovr cap)) (not (has iset cap)))))
+             (if ok (vec (put (at st 0) i t) (put (at st 1) cap (cat "arg" (str i))) (at st 2)) st)))
+          ((and (pairp oi) (eq (car oi) 'fspan))
+           (let* ((sz (nth 2 oi))
+                  (ki (if (and (fx>= i 0) (fx< i n)) (at kv i) "")))
+             (if (and (or (equal ki "fix") (equal ki "val")) (fixnump sz) (fx> sz 0) (fx<= sz 1073741824))
+               (vec (at st 0) (at st 1) (put (at st 2) i sz))
+               st)))
+          (t st)))
+      (vec (map) (map) (map)) ovr)))
+
+;; Extract concrete AIR parameter fact kind ("fix", or K from `(kind K)`), or "" when absent.
+(def- xct-param-fact-kind (fs) -> str
+  (cond
+    ((not (pairp fs)) "")
+    ((xct-facts-has-p fs "fix") "fix")
+    (t (xav-list-fold
+         (lambda ((acc str) f) -> str
+           (if (and (fx= (len acc) 0) (pairp f) (equal (xav-air-id (car f)) "kind") (pairp (cdr f)))
+             (let ((k (xav-air-id (nth 1 f)))) (if (stringp k) k ""))
+             acc))
+         "" fs))))
+
+;; Extract integer immediate `K` from AIR operand `(i K)`, or -1 when absent.
+(def- xct-imm-i-val (op) -> i64
+  (if (and (pairp op) (equal (xav-air-id (car op)) "i") (pairp (cdr op)) (fixnump (nth 1 op))) (nth 1 op) -1))
+
+;; Extract `(var-name . imm-K)` from binary `(op a (i K))` or `(op (i K) a)` operand list, or nil.
+(def- xct-bin-var-imm (args)
+  (if (not (and (pairp args) (pairp (cdr args)) (null (cddr args))))
+    nil
+    (let ((a (nth 0 args)) (b (nth 1 args)))
+      (cond
+        ((and (symbolp a) (fx>= (xct-imm-i-val b) 0)) (cons (str a) (xct-imm-i-val b)))
+        ((and (symbolp b) (fx>= (xct-imm-i-val a) 0)) (cons (str b) (xct-imm-i-val a)))
+        (t nil)))))
+
+;; Match an entry-dominator tag/header trap condition `cond-nm` against SSA `defs` and param aliases `pals`:
+;; returns `(list param-name tag-or--1 hdr-or--1)` or nil.
+(def- xct-match-guard-cond ((cond-nm str) (want-op str) (defs xct-amap) (pals xct-amap))
+  (let ((ci (get defs cond-nm)))
+    (if (not (and (pairp ci) (equal (nth 1 ci) want-op)))
+      nil
+      (let ((vi (xct-bin-var-imm (nth 2 ci))))
+        (if (null vi)
+          nil
+          (let ((ai (get defs (car vi))) (k (cdr vi)))
+            (if (not (and (pairp ai) (equal (nth 1 ai) "l.and")))
+              nil
+              (let ((mi (xct-bin-var-imm (nth 2 ai))))
+                (cond
+                  ((null mi) nil)
+                  ((and (fx= (cdr mi) 7) (fx>= k 0) (fx<= k 7))
+                   (let ((bi (get defs (car mi))))
+                     (if (and (pairp bi) (equal (nth 1 bi) "l.val.bits") (pairp (nth 2 bi)) (symbolp (car (nth 2 bi))))
+                       (let ((pn (get pals (str (car (nth 2 bi)))))) (if (stringp pn) (list pn k -1) nil))
+                       nil)))
+                  ((and (fx= (cdr mi) 248) (fx>= k 0) (fx<= k 255))
+                   (let ((li (get defs (car mi))))
+                     (if (and (pairp li) (equal (nth 1 li) "l.load") (fx>= (xav-list-len (nth 2 li)) 3)
+                              (symbolp (nth 1 (nth 2 li))) (equal (nth 2 (nth 2 li)) '(i -5)))
+                       (let ((pn (get pals (str (nth 1 (nth 2 li)))))) (if (stringp pn) (list pn 5 k) nil))
+                       nil)))
+                  (t nil))))))))))
+
+;; True when block `bname` in `bmap` terminates unconditionally in `(trap ...)` or `(unreachable)` (noreturn error block).
+(def- xct-guard-trap-blk-p ((bmap xai-cfg-map) (bname str)) -> bool
+  (let ((b (get bmap bname)))
+    (and (not (null b)) (pairp (at b 3))
+         (or (equal (nth 1 (at b 3)) "trap") (equal (nth 1 (at b 3)) "unreachable")))))
+
+;; Block target name of a `br`/`jump` arm operand (`blk` or `(blk args...)`).
+(def- xct-guard-arm-name (x) -> str
+  (let ((s (xav-air-id (if (pairp x) (car x) x)))) (if (stringp s) s "")))
+
+;; Block argument list carried by a `br`/`jump` arm operand (`(blk args...)` -> `args`, bare `blk` -> `nil`).
+(def- xct-guard-arm-args (x) -> list (if (pairp x) (cdr x) nil))
+
+;; Bind parallel target block arguments `jargs` onto block `tnm` parameters in `pals` (clearing overwritten non-aliases).
+(def- xct-guard-edge-pals ((bmap xai-cfg-map) (tnm str) (jargs list) (pals xct-amap)) -> xct-amap
+  (let ((tb (get bmap tnm)))
+    (if (and (not (null tb)) (fx= (xav-list-len (at tb 1)) (xav-list-len jargs)))
+      (xct-guard-bind-jargs (at tb 1) jargs pals pals)
+      pals)))
+
+;; Walk straight-line entry-dominator trap guards in parsed AIR-L function `pf` (O(|blocks|) bounded by `vis`, no arbitrary cap).
+(def- xct-entry-guards-walk ((bmap xai-cfg-map) (bnm str) (defs xct-amap) (pals xct-amap) (vis xct-amap) (eg xct-amap)) -> xct-amap
+  (let ((b (if (has vis bnm) nil (get bmap bnm))))
+    (if (null b)
+      eg
+      (let* ((vis1 (put vis bnm t))
+             (dp (xav-list-fold
+                   (lambda (st ins)
+                     (let* ((ds (nth 0 ins)) (op (nth 1 ins)) (as (nth 2 ins))
+                            (dn (if (and (pairp ds) (pairp (car ds))) (car (car ds)) nil))
+                            (d1 (if (stringp dn) (put (car st) dn ins) (car st)))
+                            (p1 (if (and (stringp dn) (pairp as) (symbolp (car as))
+                                         (or (equal op "h.refine") (equal op "l.copy") (equal op "h.copy") (equal op "l.mov")))
+                                  (let ((pn (get (cdr st) (str (car as)))))
+                                    (if (stringp pn) (put (cdr st) dn pn) (cdr st)))
+                                  (cdr st))))
+                       (cons d1 p1)))
+                   (cons defs pals) (at b 2)))
+             (d1 (car dp)) (p1 (cdr dp)) (tm (at b 3)) (top (nth 1 tm)) (tas (nth 2 tm)))
+        (cond
+          ((and (equal top "jump") (pairp tas))
+           (let* ((tnm (xct-guard-arm-name (car tas)))
+                  (jargs (if (pairp (car tas)) (cdr (car tas)) (cdr tas))))
+             (xct-entry-guards-walk bmap tnm d1 (xct-guard-edge-pals bmap tnm jargs p1) vis1 eg)))
+          ((and (equal top "br") (fx>= (xav-list-len tas) 3) (symbolp (nth 0 tas)))
+           (let* ((cn (str (nth 0 tas)))
+                  (t-arm (nth 1 tas)) (f-arm (nth 2 tas))
+                  (t-nm (xct-guard-arm-name t-arm)) (f-nm (xct-guard-arm-name f-arm))
+                  (t-tr (xct-guard-trap-blk-p bmap t-nm)) (f-tr (xct-guard-trap-blk-p bmap f-nm)))
+             (cond
+               ((and f-tr (not t-tr))
+                (let ((g (xct-match-guard-cond cn "l.eq" d1 p1)))
+                  (xct-entry-guards-walk bmap t-nm d1 (xct-guard-edge-pals bmap t-nm (xct-guard-arm-args t-arm) p1) vis1 (xct-guard-rec eg g))))
+               ((and t-tr (not f-tr))
+                (let ((g (xct-match-guard-cond cn "l.ne" d1 p1)))
+                  (xct-entry-guards-walk bmap f-nm d1 (xct-guard-edge-pals bmap f-nm (xct-guard-arm-args f-arm) p1) vis1 (xct-guard-rec eg g))))
+               (t eg))))
+          (t eg))))))
+
+;; Parallel bind of edge arguments `jargs` onto target block parameter aliases in `acc`, reading original aliases from `p0`.
+(def xct-guard-bind-jargs ((bps list) (jargs list) (p0 xct-amap) (acc xct-amap)) -> xct-amap
+  (if (or (null bps) (null jargs))
+    acc
+    (let* ((bp (car bps))
+           (a (car jargs))
+           (anm (if (symbolp a) (str a) nil)))
+      (xct-guard-bind-jargs (cdr bps) (cdr jargs) p0
+        (if (and (stringp anm) (has p0 anm)) (put acc bp (get p0 anm)) (del acc bp))))))
+
+;; Record matched guard `(param-name tag hdr)` into `eg` map `param-name -> (tag . hdr)`.
+(def- xct-guard-rec ((eg xct-amap) g) -> xct-amap
+  (if (null g)
+    eg
+    (let* ((pn (nth 0 g)) (tg (nth 1 g)) (hd (nth 2 g))
+           (old (get-or eg pn (cons -1 -1))))
+      (put eg pn (cons (if (fx>= tg 0) tg (car old)) (if (fx>= hd 0) hd (cdr old)))))))
+
+;; Extract parameter identifier from either a typed formal `(name ty ...)` or bare symbol `name`.
+(def- xct-formal-name (fp) -> (? str)
+  (let ((nm (if (pairp fp) (xav-air-id (car fp)) (xav-air-id fp)))) (if (stringp nm) nm nil)))
+
+;; Pass 1 of entry parameter seeding: map every function formal `fn-p[i] -> fn-p[i]` (handling bare-symbol formals).
+(def- xct-guard-seed-fps ((fps list) (acc xct-amap)) -> xct-amap
+  (if (null fps)
+    acc
+    (let ((fnm (xct-formal-name (car fps))))
+      (xct-guard-seed-fps (cdr fps) (if (stringp fnm) (put acc fnm fnm) acc)))))
+
+;; Pass 2 of entry parameter seeding: overlay positional entry-block aliases `blk-p[i] -> fn-p[i]` without swapped-name clobber.
+(def- xct-guard-seed-eps ((fps list) (eps list) (acc xct-amap)) -> xct-amap
+  (if (or (null fps) (null eps))
+    acc
+    (let* ((fnm (xct-formal-name (car fps)))
+           (ep (car eps))
+           (enm (if (stringp ep) ep (xct-formal-name ep))))
+      (xct-guard-seed-eps (cdr fps) (cdr eps) (if (and (stringp fnm) (stringp enm)) (put acc enm fnm) acc)))))
+
+;; Collect straight-line entry-dominator type guards (`param-name -> (tag . hdr)`) of AIR-L function form `f`.
+(def xct-entry-guards (f) -> xct-amap
+  (let ((pf (xct-parse-func f)))
+    (if (or (stringp pf) (null (at pf 2)))
+      (map)
+      (let* ((eb (car (at pf 2)))
+             (fps (nth 2 f))
+             (pals (xct-guard-seed-eps fps (at eb 1) (xct-guard-seed-fps fps (map)))))
+        (xct-entry-guards-walk (at pf 3) (at eb 0) (map) pals (map) (map))))))
+
+;; Human-readable label of an override spec entry `oi`.
+(def- xct-spec-label (oi) -> str
+  (cond
+    ((equal oi "str") "s (str)")
+    ((equal oi "i64vec") "v (i64-vec)")
+    ((equal oi "i64fix") "n (i64-vec fixnum)")
+    ((equal oi "fix") "x (fixnum)")
+    ((equal oi "rawbuf-s") "p (rawbuf)")
+    ((equal oi "rawbuf-p") "P (rawbuf)")
+    ((and (pairp oi) (eq (car oi) 'span)) (cat (if (equal (nth 1 oi) "rawbuf-s") "p=" "P=") (str (nth 2 oi))))
+    ((and (pairp oi) (eq (car oi) 'fspan)) (cat (if (equal (nth 1 oi) "rawbuf-s") "p@" "P@") (str (nth 2 oi))))
+    ((and (pairp oi) (eq (car oi) 'c)) "c[...] (C struct)")
+    ((and (pairp oi) (eq (car oi) t)) "r[...] (raw struct)")
+    ((pairp oi) "[...] (boxed struct)")
+    (t (str oi))))
+
+;; Validate one override entry `oi` on parameter `#i` (`pnm`, AIR type `pty`, fact `fkind`, entry guard `(gtag . ghdr)`).
+(def- xct-spec-one-err ((name str) (i i64) (pnm str) (pty str) (fkind str) (gtag i64) (ghdr i64) oi) -> (? str)
+  (let* ((pfx (cat name ": incompatible --ct-check spec '" (xct-spec-label oi) "' on parameter #" (str i) " (" pnm "): "))
+         (raw-ptr-p (or (equal pty "ptr") (equal pty "i64")))
+         (val-p (equal pty "val"))
+         (tvec-fact-p (or (equal fkind "i64-vec") (equal fkind "i32-vec") (equal fkind "u8-vec")))
+         (tvec-hdr-p (or (fx= ghdr 136) (fx= ghdr 184) (fx= ghdr 248))))
+    (cond
+      ((equal oi "str")
+       (cond ((not val-p) (cat pfx "unboxed " pty " parameter cannot hold a tagged string"))
+             ((and (fx> (len fkind) 0) (not (equal fkind "string"))) (cat pfx "AIR parameter fact is " fkind ", not string"))
+             ((and (fx>= gtag 0) (not (fx= gtag 2))) (cat pfx "entry guard requires tag " (str gtag) ", not string (tag 2)"))
+             (t nil)))
+      ((or (equal oi "i64vec") (equal oi "i64fix"))
+       (cond ((not val-p) (cat pfx "unboxed " pty " parameter cannot hold a tagged typed vector"))
+             ((and (fx> (len fkind) 0) (not tvec-fact-p)) (cat pfx "AIR parameter fact is " fkind ", not i64-vec/i32-vec/u8-vec"))
+             ((and (fx>= gtag 0) (not (fx= gtag 5))) (cat pfx "entry guard requires tag " (str gtag) ", not typed vector (tag 5)"))
+             ((and (fx>= ghdr 0) (not tvec-hdr-p)) (cat pfx "entry guard requires header " (str ghdr) ", not i64-vec/i32-vec/u8-vec"))
+             (t nil)))
+      ((equal oi "fix")
+       (cond ((not val-p) (cat pfx "unboxed " pty " parameter cannot use tagged fixnum suffix x (omit suffix for raw scalar)"))
+             ((and (fx> (len fkind) 0) (not (equal fkind "fix"))) (cat pfx "AIR parameter fact is " fkind ", not fix"))
+             ((and (fx>= gtag 0) (not (fx= gtag 0))) (cat pfx "entry guard requires tag " (str gtag) ", not fixnum (tag 0)"))
+             (t nil)))
+      ((or (equal oi "rawbuf-s") (equal oi "rawbuf-p")
+           (and (pairp oi) (or (eq (car oi) 'c) (eq (car oi) 'span) (eq (car oi) 'fspan))))
+       (cond ((and (not val-p) (not raw-ptr-p)) (cat pfx "unboxed " pty " parameter cannot hold a raw buffer/C-struct pointer"))
+             ((and val-p (fx> (len fkind) 0) (not (equal fkind "fix"))) (cat pfx "AIR parameter fact is " fkind ", not fix"))
+             ((and val-p (fx>= gtag 0) (not (fx= gtag 0))) (cat pfx "entry guard requires tag " (str gtag) ", not fixnum (tag 0)"))
+             (t nil)))
+      ((and (pairp oi) (eq (car oi) t))
+       (cond ((not val-p) (cat pfx "unboxed " pty " parameter cannot hold a raw Alien struct"))
+             ((and (fx> (len fkind) 0) (not (or (equal fkind "raw-i64-struct") (equal fkind "vec"))))
+              (cat pfx "AIR parameter fact is " fkind ", not raw-i64-struct/vec"))
+             ((and (fx>= gtag 0) (not (fx= gtag 5))) (cat pfx "entry guard requires tag " (str gtag) ", not raw struct (tag 5)"))
+             ((and (fx>= ghdr 0) (not (fx= ghdr 152))) (cat pfx "entry guard requires header " (str ghdr) ", not raw-i64-struct (152)"))
+             (t nil)))
+      ((pairp oi)
+       (cond ((not val-p) (cat pfx "unboxed " pty " parameter cannot hold a boxed Alien struct"))
+             ((and (fx> (len fkind) 0) (not (equal fkind "vec"))) (cat pfx "AIR parameter fact is " fkind ", not vec (boxed struct)"))
+             ((and (fx>= gtag 0) (not (fx= gtag 5))) (cat pfx "entry guard requires tag " (str gtag) ", not boxed struct (tag 5)"))
+             ((and (fx>= ghdr 0) (not (fx= ghdr 104))) (cat pfx "entry guard requires header " (str ghdr) ", not boxed struct (104)"))
+             (t nil)))
+      (t nil))))
+
+;; Fail-closed validation of all explicit parameter kind overrides `ovr` against AIR-L function form `f`
+;; (checking unboxed AIR parameter types, AIR `(fix)`/`(kind K)` facts, and straight-line entry-dominator trap guards).
+;; Iterates `ovr` in sorted parameter-index order so diagnostics are independent of HAMT hash layout.
+(def xct-spec-compat-err ((name str) f (ovr xct-amap)) -> (? str)
+  (if (or (null f) (fx= (map-len ovr) 0))
+    nil
+    (let* ((ps (nth 2 f))
+           (pv (if (pairp ps) (apply vec ps) (vec)))
+           (n (vec-len pv))
+           (eg (xct-entry-guards f)))
+      (xav-list-fold
+        (lambda ((err (? str)) (i i64)) -> (? str)
           (cond
-            ((and (pairp oi) (eq (car oi) 'span))
-             (let* ((cap (nth 2 oi))
-                    (ki (if (and (fx>= i 0) (fx< i n)) (nth i kinds) ""))
-                    (kc (if (and (fx>= cap 0) (fx< cap n)) (nth cap kinds) ""))
-                    (ok (and (or (equal ki "fix") (equal ki "val")) (equal kc "fix")
-                             (not (has ovr cap))
-                             (not (xav-list-any-p (lambda ((j i64)) -> bool (fx= j cap)) idxs)))))
-               (if ok (vec (put (at st 0) i t) (put (at st 1) cap (cat "arg" (str i))) (at st 2)) st)))
-            ((and (pairp oi) (eq (car oi) 'fspan))
-             (let* ((sz (nth 2 oi))
-                    (ki (if (and (fx>= i 0) (fx< i n)) (nth i kinds) "")))
-               (if (and (or (equal ki "fix") (equal ki "val")) (fixnump sz) (fx> sz 0) (fx<= sz 1073741824))
-                 (vec (at st 0) (at st 1) (put (at st 2) i sz))
-                 st)))
-            (t st))))
-      (vec (map) (map) (map)) (map-keys ovr))))
+            ((not (null err)) err)
+            ((or (fx< i 0) (fx>= i n))
+             (cat name ": secret parameter index " (str i) " out of range (arity " (str n) ")"))
+            (t
+             (let* ((p (at pv i))
+                    (pnm0 (xct-formal-name p))
+                    (pnm (if (stringp pnm0) pnm0 (cat "#" (str i))))
+                    (pty (if (and (pairp p) (pairp (cdr p))) (xav-air-type-str (nth 1 p)) "val"))
+                    (fs (if (and (pairp p) (pairp (cdr p)) (pairp (cddr p))) (nth 2 p) nil))
+                    (fkind (xct-param-fact-kind fs))
+                    (g (get-or eg pnm (cons -1 -1))))
+               (xct-spec-one-err name i pnm pty fkind (car g) (cdr g) (get ovr i))))))
+        nil (map-keys ovr)))))
 
 ;; Build entry argument values, stamping `"p:arg<i>"`/`"c:arg<i>"` ONLY for explicit `p=<cap>`/`P=<cap>` preconditions
 ;; and `"ctx:arg<i>:<sz>"` ONLY for validated boxed `p@<sz>`/`P@<sz>` fixed-capacity context preconditions.
+;; Records `"kspec" t` whenever any explicit kind override is active so trap-only non-returning runs fail closed.
 (def xct-entry-args-zc ((c xai-cfg-map) (kinds xai-str-list) (i i64) (idxs list) (ovr xct-amap) prev-id (acc list))
-  (let ((bm (if (null prev-id) (xct-span-bind-maps kinds idxs ovr) prev-id)))
-    (xct-entry-args-zc-loop c kinds i idxs ovr (at bm 0) (at bm 1) (at bm 2) acc)))
+  (let* ((iset (xct-idx-set idxs))
+         (bm (if (null prev-id) (xct-span-bind-maps kinds iset ovr) prev-id))
+         (c0 (if (fx> (map-len ovr) 0) (put c "kspec" t) c)))
+    (xct-entry-args-zc-loop c0 kinds i iset ovr (at bm 0) (at bm 1) (at bm 2) acc)))
 
-;; Tail loop of `xct-entry-args-zc` applying validated explicit `(pok, c2p, fpok)` borrowed-span bindings.
-(def- xct-entry-args-zc-loop ((c xai-cfg-map) (kinds xai-str-list) (i i64) (idxs list) (ovr xct-amap) (pok xct-amap) (c2p xct-amap) (fpok xct-amap) (acc list))
+;; Tail loop of `xct-entry-args-zc` applying validated explicit `(pok, c2p, fpok)` borrowed-span bindings in O(P).
+;; Guards tagged `"fix"` override against unboxed `"raw"` parameters (defense in depth: never stamp `kz=7` on raw scalars).
+(def- xct-entry-args-zc-loop ((c xai-cfg-map) (kinds xai-str-list) (i i64) (iset xct-amap) (ovr xct-amap) (pok xct-amap) (c2p xct-amap) (fpok xct-amap) (acc list))
   (if (null kinds)
     (values c (reverse acc))
     (let* ((ki (car kinds))
            (oi (get ovr i))
            (span-p (and (pairp oi) (eq (car oi) 'span)))
            (fspan-p (and (pairp oi) (eq (car oi) 'fspan)))
-           (k (cond ((or span-p fspan-p) (nth 1 oi)) ((null oi) ki) (t oi)))
-           (sec (xav-list-any-p (lambda (j) -> bool (fx= j i)) idxs)))
+           (k (cond ((or span-p fspan-p) (nth 1 oi))
+                    ((null oi) ki)
+                    ((and (equal oi "fix") (equal ki "raw")) "raw")
+                    (t oi)))
+           (sec (has iset i)))
       (bind (c2 av0) (xct-entry-arg c k i sec)
         (let ((av (cond
                     ((and span-p (has pok i)) (put av0 13 (cat "p:arg" (str i))))
                     ((and fspan-p (has fpok i)) (put av0 13 (cat "ctx:arg" (str i) ":" (str (get fpok i)))))
                     ((has c2p i) (put av0 13 (cat "c:" (get c2p i))))
                     (t av0))))
-          (xct-entry-args-zc-loop c2 (cdr kinds) (fx+ i 1) idxs ovr pok c2p fpok (cons av acc)))))))
+          (xct-entry-args-zc-loop c2 (cdr kinds) (fx+ i 1) iset ovr pok c2p fpok (cons av acc)))))))
 
-;; Return the set of functions in call graph `adj` (`fn -> (list callee)`) lying on any directed cycle (`u ->+ u`).
+;; Pop one SCC rooted at `u` from Tarjan stack `tstk`, clearing `onstk` (`arr[2*n + x]`) in place, then tail-resuming `xct-tarjan-run`.
+(def- xct-tarjan-pop ((u i64) (i i64) (n i64) (nbrs vec) (nmv vec) (self i64-vec) (rest list) (arr !i64-vec)
+                      (tmr i64) (tstk list) (rec xct-amap) (comp list) (cnt i64)) -> xct-amap
+  (let* ((x (car tstk))
+         (ts1 (cdr tstk))
+         ((a1 !i64-vec) (i64-vec-set arr (fx+ (fx* 2 n) x) 0))
+         (c1 (cons x comp))
+         (n1 (fx+ cnt 1)))
+    (if (fx= x u)
+      (let ((rec1 (if (or (fx> n1 1) (fx= (at self u) 1))
+                    (xav-list-fold (lambda ((m xct-amap) (id i64)) -> xct-amap (put m (at nmv id) t)) rec c1)
+                    rec)))
+        (xct-tarjan-run i n nbrs nmv self rest a1 tmr ts1 rec1))
+      (xct-tarjan-pop u i n nbrs nmv self rest a1 tmr ts1 rec c1 n1))))
+
+;; Iterative Tarjan SCC over explicit DFS stack `cstk` using one affine `!i64-vec` (`[0..n)=disc`, `[n..2n)=low`, `[2n..3n)=onstk`), strict O(F + E).
+(def- xct-tarjan-run ((i i64) (n i64) (nbrs vec) (nmv vec) (self i64-vec) (cstk list) (arr !i64-vec)
+                      (tmr i64) (tstk list) (rec xct-amap)) -> xct-amap
+  (cond
+    ((null cstk)
+     (cond
+       ((fx>= i n) rec)
+       ((fx>= (at arr i) 0) (xct-tarjan-run (fx+ i 1) n nbrs nmv self nil arr tmr tstk rec))
+       (t (let* (((a1 !i64-vec) (i64-vec-set arr i tmr))
+                 ((a2 !i64-vec) (i64-vec-set a1 (fx+ n i) tmr))
+                 ((a3 !i64-vec) (i64-vec-set a2 (fx+ (fx* 2 n) i) 1)))
+            (xct-tarjan-run (fx+ i 1) n nbrs nmv self (list (cons i (at nbrs i))) a3 (fx+ tmr 1) (cons i tstk) rec)))))
+    (t
+     (let* ((top (car cstk)) (u (car top)) (rem (cdr top)) (rest (cdr cstk)))
+       (if (pairp rem)
+         (let* ((w (car rem))
+                (cstk1 (cons (cons u (cdr rem)) rest))
+                (dw (at arr w)))
+           (cond
+             ((fx< dw 0)
+              (let* (((a1 !i64-vec) (i64-vec-set arr w tmr))
+                     ((a2 !i64-vec) (i64-vec-set a1 (fx+ n w) tmr))
+                     ((a3 !i64-vec) (i64-vec-set a2 (fx+ (fx* 2 n) w) 1)))
+                (xct-tarjan-run i n nbrs nmv self (cons (cons w (at nbrs w)) cstk1) a3 (fx+ tmr 1) (cons w tstk) rec)))
+             ((fx= (at arr (fx+ (fx* 2 n) w)) 1)
+              (let ((lu (at arr (fx+ n u))))
+                (xct-tarjan-run i n nbrs nmv self cstk1 (if (fx< dw lu) (i64-vec-set arr (fx+ n u) dw) arr) tmr tstk rec)))
+             (t (xct-tarjan-run i n nbrs nmv self cstk1 arr tmr tstk rec))))
+         (let* ((lu (at arr (fx+ n u)))
+                (du (at arr u))
+                ((a1 !i64-vec) (if (pairp rest)
+                                 (let* ((p (car (car rest))) (lp (at arr (fx+ n p))))
+                                   (if (fx< lu lp) (i64-vec-set arr (fx+ n p) lu) arr))
+                                 arr)))
+           (if (fx= lu du)
+             (xct-tarjan-pop u i n nbrs nmv self rest a1 tmr tstk rec nil 0)
+             (xct-tarjan-run i n nbrs nmv self rest a1 tmr tstk rec))))))))
+
+;; Build dense integer adjacency vector and self-loop flags from call graph `adj` (`fn -> callee-set-map`) in O(F + E).
+(def- xct-cg-build-dense ((i i64) (n i64) (nmv vec) (id-m xct-amap) (adj xct-amap) (nbrs (!vec any)) (self !i64-vec))
+  -> (values vec i64-vec)
+  (if (fx>= i n)
+    (values nbrs self)
+    (let* ((cs (get adj (at nmv i)))
+           (st (if (mapp cs)
+                 (map-fold
+                   (lambda (acc (c str) _v)
+                     (if (has id-m c)
+                       (let ((ci (get id-m c)))
+                         (if (fx= ci i) (cons (car acc) t) (cons (cons ci (car acc)) (cdr acc))))
+                       acc))
+                   (cons nil nil) cs)
+                 (cons nil nil))))
+      (xct-cg-build-dense (fx+ i 1) n nmv id-m adj (vec-set nbrs i (car st)) (if (cdr st) (i64-vec-set self i 1) self)))))
+
+;; Return the set of functions in call graph `adj` (`fn -> callee-set-map`) lying on any directed cycle (`u ->+ u`) in O(F + E).
 (def- xct-cg-rec-fns ((adj xct-amap)) -> xct-amap
-  (xav-list-fold (lambda ((acc xct-amap) (u str)) -> xct-amap
-                   (if (xct-cg-reaches-p adj u (get adj u) (map)) (put acc u t) acc))
-                 (map) (map-keys adj)))
+  (let ((n (map-len adj)))
+    (if (fx= n 0)
+      (map)
+      (let* ((st (map-fold (lambda (acc (u str) _cs)
+                             (let ((k (at acc 0))) (vec (fx+ k 1) (put (at acc 1) u k) (cons u (at acc 2)))))
+                           (vec 0 (map) nil) adj))
+             (id-m (at st 1))
+             (nmv (apply vec (reverse (at st 2)))))
+        (bind (nbrs self) (xct-cg-build-dense 0 n nmv id-m adj (vec-make n nil) (i64-vec-make n 0))
+          (xct-tarjan-run 0 n nbrs nmv self nil (i64-vec-make (fx* 3 n) -1) 0 nil (map)))))))
 
-;; True when `want` is reachable from worklist `wl` in call graph `adj` (BFS/DFS with visited map `vis`).
-(def- xct-cg-reaches-p ((adj xct-amap) (want str) (wl list) (vis xct-amap)) -> bool
-  (if (null wl)
-    nil
-    (let ((v (car wl)))
-      (cond
-        ((equal v want) t)
-        ((has vis v) (xct-cg-reaches-p adj want (cdr wl) vis))
-        (t (xct-cg-reaches-p adj want (xav-append-fast (get-or adj v nil) (cdr wl)) (put vis v t)))))))
-
-;; Precompute all statically recursive AIR-L functions (direct or mutual cycles) in `fns` before memoized rounds.
+;; Precompute all statically recursive AIR-L functions (direct or mutual cycles) in `fns` in O(F + E).
 (def xct-precompute-rec-fns ((fns xai-cfg-map) (rt-mode bool)) -> xct-amap
-  (let ((adj (xav-list-fold
-               (lambda ((acc xct-amap) (fn str)) -> xct-amap
-                 (let* ((f (get fns fn))
-                        (bs (if (and (pairp f) (fx>= (xav-list-len f) 4)) (cdr (cdr (cdr f))) nil)))
-                   (put acc fn (map-keys (xct-air-cg-blks bs fns rt-mode (map))))))
-               (map) (map-keys fns))))
+  (let ((adj (map-fold
+               (lambda ((acc xct-amap) (fn str) f) -> xct-amap
+                 (let ((bs (if (and (pairp f) (fx>= (xav-list-len f) 4)) (cdr (cdr (cdr f))) nil)))
+                   (put acc fn (xct-air-cg-blks bs fns rt-mode (map)))))
+               (map) fns)))
     (xct-cg-rec-fns adj)))
 
 ;; Collect direct module-callee names from AIR-L blocks `bs` into deduplicated set `seen`.
@@ -264,14 +591,13 @@
                  (seen2 (if (and (stringp tgt) (has fns tgt)) (put seen tgt t) seen)))
             (xct-air-cg-forms (cdr forms) fns rt-mode seen2)))))))
 
-;; Precompute all statically recursive MIR functions (direct or mutual call/tail-branch cycles) in `mfns`.
+;; Precompute all statically recursive MIR functions (direct or mutual call/tail-branch cycles) in `mfns` in O(F + E).
 (def xcb-precompute-rec-fns ((mfns xai-cfg-map) (a64-p bool)) -> xct-amap
-  (let ((adj (xav-list-fold
-               (lambda ((acc xct-amap) (lbl str)) -> xct-amap
-                 (let* ((ent (get mfns lbl))
-                        (insts (if (and (pairp ent) (fx>= (xav-list-len ent) 5)) (nth 4 ent) nil)))
-                   (put acc lbl (map-keys (xcb-mir-cg-insts insts mfns a64-p (map))))))
-               (map) (map-keys mfns))))
+  (let ((adj (map-fold
+               (lambda ((acc xct-amap) (lbl str) ent) -> xct-amap
+                 (let ((insts (if (and (pairp ent) (fx>= (xav-list-len ent) 5)) (nth 4 ent) nil)))
+                   (put acc lbl (xcb-mir-cg-insts insts mfns a64-p (map)))))
+               (map) mfns)))
     (xct-cg-rec-fns adj)))
 
 ;; Collect direct module-function call and tail-transfer targets from MIR instruction list `insts` into `seen`.
@@ -341,17 +667,72 @@
       ((equal (get mnames l) by-air) 1)
       (t 0))))
 
-;; Resolve the unique highest-priority MIR label matching AIR name `by-air`: `(values lbl err)`, rejecting ties.
-(def xcb-resolve-mir-lbl ((mfns xai-cfg-map) (mnames xai-cfg-map) (labels list) (by-air str) (all-in-fns bool))
-  (xcb-resolve-mir-lbl-loop mfns mnames labels by-air all-in-fns 0 nil nil))
+;; Return the byte index of the last `/` in `fn` in `O(L)` time, or `-1` when `fn` contains no `/`.
+(def- xct-air-last-slash ((fn str) (pos i64) (last i64)) -> i64
+  (let ((k (string-find fn "/" pos)))
+    (if (fx< k 0) last (xct-air-last-slash fn (fx+ k 1) k))))
 
-;; Pick the unique MIR label for `want`/`by-air`: an AIR request (`by-air` non-nil) requires a priority >= 1 match
-;; from `xcb-resolve-mir-lbl` (never falling back to a priority-0 raw MIR label under an AIR signature; if `want`
-;; carries an explicit conflicting/unresolved `(air-fn ...)` tag, surface its exact tag error with `lbl = nil`).
-(def xcb-pick-mir-lbl ((fns xai-cfg-map) (mfns xai-cfg-map) (mnames xai-cfg-map) (labels list) by-air (want str) (exact-p bool) (all-in-fns bool))
+;; Index the bare leaf name after the last `/` of `fn` into `smap` (`leaf -> list of matching full names`) in `O(L)`.
+(def- xct-air-idx-one ((fn str) (smap xct-amap)) -> xct-amap
+  (let ((k (xct-air-last-slash fn 0 -1)))
+    (if (fx< k 0)
+      smap
+      (let ((leaf (sub fn (fx+ k 1) (len fn))))
+        (put smap leaf (cons fn (get-or smap leaf nil)))))))
+
+;; Build O(1) bare-leaf lookup index `leaf -> list of matching full names` across AIR-L function list `names` in `O(sum L)`.
+(def xct-build-air-idx ((names list)) -> xct-amap
+  (xav-list-fold (lambda ((m xct-amap) (fn str)) -> xct-amap (xct-air-idx-one fn m)) (map) names))
+
+;; Resolve requested AIR-L function `want` in O(1) for exact and bare-leaf names via `fns` + `aidx`, falling back to
+;; `xct-resolve-name-ex` only when `want` itself contains `/` (or `aidx` is nil).
+(def xct-resolve-name-idx ((fns xai-cfg-map) (names list) aidx (want str) (exact-p bool))
+  (cond
+    ((has fns want) (values want nil))
+    (exact-p (values nil (cat "function not found: " want)))
+    ((and (mapp aidx) (fx< (string-find want "/" 0) 0))
+     (let ((hits (get-or aidx want nil)))
+       (cond
+         ((null hits) (values nil (cat "function not found: " want)))
+         ((null (cdr hits)) (values (car hits) nil))
+         (t (values nil (cat "ambiguous function name " want ": " (str hits)))))))
+    (t (xct-resolve-name-ex names want nil))))
+
+;; Build O(1) MIR label resolution index `by-air -> (vec prio lbl tied)` once per dump in O(F).
+(def xcb-build-mir-idx ((mfns xai-cfg-map) (mnames xai-cfg-map) (labels list) (all-in-fns bool)) -> xct-amap
+  (xav-list-fold
+    (lambda ((acc xct-amap) (l str)) -> xct-amap
+      (let* ((tag (xcb-mir-air-tag (get mfns l)))
+             (mn (if (stringp tag) tag (get mnames l)))
+             (p (cond
+                  ((stringp tag) 3)
+                  ((and (stringp mn) (xcb-exact-lbl-ok-p l all-in-fns) (equal l mn)) 2)
+                  ((stringp mn) 1)
+                  (t 0))))
+        (if (or (fx= p 0) (not (stringp mn)))
+          acc
+          (let ((old (get acc mn)))
+            (cond
+              ((or (null old) (fx> p (at old 0))) (put acc mn (vec p l nil)))
+              ((fx= p (at old 0)) (put acc mn (vec p (at old 1) t)))
+              (t acc))))))
+    (map) labels))
+
+;; Resolve the unique highest-priority MIR label matching AIR name `by-air` using precomputed `midx` (O(1)) or fallback scan.
+(def xcb-resolve-mir-lbl ((mfns xai-cfg-map) (mnames xai-cfg-map) (labels list) midx (by-air str) (all-in-fns bool))
+  (if (mapp midx)
+    (let ((e (get midx by-air)))
+      (cond
+        ((null e) (values nil nil))
+        ((at e 2) (values nil (cat "ambiguous MIR binding for AIR function " by-air)))
+        (t (values (at e 1) nil))))
+    (xcb-resolve-mir-lbl-loop mfns mnames labels by-air all-in-fns 0 nil nil)))
+
+;; Pick the unique MIR label for `want`/`by-air` in O(1) via precomputed `midx` (`nil` falls back to scan).
+(def xcb-pick-mir-lbl ((fns xai-cfg-map) (mfns xai-cfg-map) (mnames xai-cfg-map) (labels list) midx by-air (want str) (exact-p bool) (all-in-fns bool))
   (cond
     ((not (null by-air))
-     (bind (rl re) (xcb-resolve-mir-lbl mfns mnames labels by-air all-in-fns)
+     (bind (rl re) (xcb-resolve-mir-lbl mfns mnames labels midx by-air all-in-fns)
        (cond
          ((not (null re)) (values nil re))
          ((not (null rl)) (values rl nil))
@@ -515,25 +896,124 @@
                   (t nil))))
          (xcb-alloca-chk-ids alsz ids exact-off bnd-hi w nil nil))))))
 
+;; Exact set equality for `rs`, `ln`, or definite-init maps (`nil`, `'bot`, or `map -> t`) without `map-keys`.
+(def xct-set-eq-p (a b) -> bool
+  (cond
+    ((eq a b) t)
+    ((or (null a) (null b) (eq a 'bot) (eq b 'bot)) nil)
+    ((not (fx= (map-len a) (map-len b))) nil)
+    (t (map-fold (lambda ((ok bool) k _v) -> bool (and ok (has b k))) t a))))
+
+;; Exact structural equality of two abstract values (direct O(1)/O(|rs|+|ln|) zero-alloc check).
+(def xct-same-p (a b) -> bool
+  (cond
+    ((eq a b) t)
+    ((or (null a) (null b)) nil)
+    (t (and (eq (not (null (xct-s a))) (not (null (xct-s b))))
+            (fx= (xct-kz a) (xct-kz b))
+            (fx= (xct-ko a) (xct-ko b))
+            (eq (not (null (xct-hz a))) (not (null (xct-hz b))))
+            (eq (not (null (xct-fx a))) (not (null (xct-fx b))))
+            (eq (not (null (xct-nn a))) (not (null (xct-nn b))))
+            (eq (not (null (xct-sm a))) (not (null (xct-sm b))))
+            (equal (xct-so a) (xct-so b))
+            (equal (xct-po a) (xct-po b))
+            (equal (xct-lb a) (xct-lb b))
+            (equal (xct-uub a) (xct-uub b))
+            (equal (xct-zct a) (xct-zct b))
+            (xct-set-eq-p (xct-rs a) (xct-rs b))
+            (xct-set-eq-p (xct-ln a) (xct-ln b))))))
+
+;; Push `,xct-ser(v)` for each abstract argument `v` in `avs` into `!strbuf` `sb` in O(N).
+(def- xct-ser-list-push ((avs list) (sb !strbuf)) -> str
+  (if (null avs)
+    (strbuf-to-str sb)
+    (xct-ser-list-push (cdr avs) (strbuf-push-str! (strbuf-push-byte! sb 44) (xct-ser (car avs))))))
+
+;; Serialize an argument list into a context key suffix in O(N) via affine `!strbuf`.
+(def xct-ser-list ((avs list)) -> str
+  (if (null avs) "" (xct-ser-list-push avs (strbuf-new 128))))
+
+;; Exact structural equality of two Level B register/slot maps (zero serialization, zero `map-keys` sort).
+(def xcb-map-eq-p ((a xct-amap) (b xct-amap)) -> bool
+  (cond
+    ((eq a b) t)
+    ((not (fx= (map-len a) (map-len b))) nil)
+    (t (map-fold
+         (lambda ((ok bool) k va) -> bool
+           (and ok (has b k)
+                (if (or (equal k "di") (equal k "diz"))
+                  (xct-set-eq-p va (get b k))
+                  (xct-same-p va (get b k)))))
+         t a))))
+
+;; Exact structural equality of two Level B machine states (matching `xcb-ser` semantics with zero allocation).
+(def xcb-st-eq-p (a b) -> bool
+  (cond
+    ((eq a b) t)
+    ((or (null a) (null b)) nil)
+    (t (let ((fa (at a 1)) (fb (at b 1)))
+         (and (equal (at fa 0) (at fb 0))
+              (equal (at fa 1) (at fb 1))
+              (xcb-map-eq-p (at a 0) (at b 0))
+              (xcb-map-eq-p (at a 2) (at b 2)))))))
+
+;; Exact structural equality of two GPR equality maps (zero serialization, zero `map-keys` sort).
+(def xcb-eq-map-eq-p ((a xct-amap) (b xct-amap)) -> bool
+  (cond
+    ((eq a b) t)
+    ((not (fx= (map-len a) (map-len b))) nil)
+    (t (map-fold (lambda ((ok bool) k va) -> bool (and ok (has b k) (equal va (get b k)))) t a))))
+
+;; Prepend region IDs of `v` onto `acc` via `map-fold` (no `map-keys` sort, no `append`).
+(def xct-add-base-ids (v (acc list)) -> list
+  (let ((rs (xct-rs v)))
+    (if (null rs)
+      (cons "unk" acc)
+      (map-fold (lambda ((a list) (id str) _v) -> list (cons id a)) acc rs))))
+
+;; Pre-index one parsed dump once across all specs in `xcb-run-dump-opts` (O(M + S) instead of O(S * M)).
+;; Returns `#(okd lmod mir derr arch okv verr okf fns lnames errf rec-a okl lerr mlbls mfns mnames labels exact-ok rec-b aidx midx n-lnames n-labels)`.
+(def xcb-prep-dump (form (level str) (rt-mode bool)) -> vec
+  (bind (okd lmod mir derr arch) (xcb-split-dump form)
+    (bind (okv verr _nfv) (if (and okd (not (null lmod))) (xav-air-verify-mod-ex lmod nil rt-mode) (values t "OK" 0))
+      (if (or (not okd) (not okv))
+        (vec okd lmod mir derr arch okv verr nil (map) nil nil (map) nil nil (map) (map) (map) nil nil (map) nil nil 0 0)
+        (bind (okf fns lnames errf) (if (null lmod) (values nil (map) nil nil) (xct-index-funcs (if (pairp lmod) (cdr lmod) nil) (map) nil))
+          (let ((rec-a (if (and okf (not (equal level "b"))) (xct-precompute-rec-fns fns rt-mode) (map)))
+                (aidx (if okf (xct-build-air-idx lnames) nil))
+                (n-ln (if okf (xav-list-len lnames) 0)))
+            (if (or (null mir) (equal level "a"))
+              (vec okd lmod mir derr arch okv verr okf fns lnames errf rec-a t nil (map) (map) (map) nil nil (map) aidx nil n-ln 0)
+              (bind (okl lerr mlbls) (xcb-admit-mir-labels-opts mir arch rt-mode)
+                (if (null okl)
+                  (vec okd lmod mir derr arch okv verr okf fns lnames errf rec-a nil lerr mlbls (map) (map) nil nil (map) aidx nil n-ln 0)
+                  (let* ((pos-ln (if (and okf (xcb-mir-pos-order-ok-p mir lnames fns)) lnames nil))
+                         (exact-ok (if (not (null pos-ln)) (xcb-mir-all-untagged-in-fns-p mir fns) (not (xcb-mir-has-untagged-gen-p mir)))))
+                    (bind (mfns mnames labels) (xcb-index-mir mir (if okf fns (map)) pos-ln exact-ok (map) (map) nil)
+                      (vec okd lmod mir derr arch okv verr okf fns lnames errf rec-a t nil mlbls
+                           mfns mnames labels exact-ok (xcb-precompute-rec-fns mfns (equal arch "a64"))
+                           aidx (xcb-build-mir-idx mfns mnames labels exact-ok) n-ln (xav-list-len labels)))))))))))))
+
 ;; Intersect two definite-init key maps (nil = unreached bottom; empty map = no definitely initialized slots).
 (def xct-di-inter (a b)
   (cond
     ((null a) b)
     ((null b) a)
-    (t (xav-list-fold (lambda ((acc xct-amap) (k str)) -> xct-amap (if (has b k) (put acc k t) acc)) (map) (map-keys a)))))
+    ((eq a b) a)
+    ((or (fx= (map-len a) 0) (fx= (map-len b) 0)) (map))
+    (t (map-fold (lambda ((acc xct-amap) (k str) _v) -> xct-amap (if (has b k) (put acc k t) acc)) (map) a))))
 
 ;; Union definite-init keys from `src` into `dst` (handles nil/non-map `dst` or `src`).
 (def xct-di-union (dst src) -> xct-amap
   (let ((d (if (mapp dst) dst (map))))
-    (if (not (mapp src)) d (xav-list-fold (lambda ((acc xct-amap) (k str)) -> xct-amap (put acc k t)) d (map-keys src)))))
+    (if (not (mapp src)) d (map-fold (lambda ((acc xct-amap) (k str) _v) -> xct-amap (put acc k t)) d src))))
 
 ;; Extract only `"di:..."` definite-init facts from Level A `facts` map `fm` (returns empty map if `fm` is nil/non-map).
 (def xct-di-only (fm) -> xct-amap
   (if (not (mapp fm))
     (map)
-    (xav-list-fold (lambda ((acc xct-amap) (k str)) -> xct-amap
-                     (if (xav-str-starts-with-p k "di:") (put acc k t) acc))
-                   (map) (map-keys fm))))
+    (map-fold (lambda ((acc xct-amap) (k str) _v) -> xct-amap (if (xav-str-starts-with-p k "di:") (put acc k t) acc)) (map) fm)))
 
 ;; Tighten exclusive unsigned upper bound (slot 12) on `v` from any `"u:<U>:<name>"` fact in `ks` (intersecting, never widening).
 (def xct-refine-u-facts ((ks xai-str-list) (n str) (vn str) v)
@@ -663,8 +1143,24 @@
       (xav-list-fold (lambda (acc (id str)) (xct-join acc (get (get (get c "fld") id) objrel))) nil ids)
       nil)))
 
-;; Join two object positions: equal values stay unchanged, negative lowers widen to nil, distinct exact integers widen
-;; to `(lo)`, and non-negative finite intervals `<= 4096` merge to `(lo . hi)` so streaming loops converge in 1 step.
+;; Largest ladder boundary `<= n` from `{0, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096}` for non-negative `n`.
+(def- xct-po-floor-lad ((n i64)) -> i64
+  (cond
+    ((fx>= n 4096) 4096) ((fx>= n 2048) 2048) ((fx>= n 1024) 1024)
+    ((fx>= n 512) 512) ((fx>= n 256) 256) ((fx>= n 128) 128)
+    ((fx>= n 64) 64) ((fx>= n 32) 32) ((fx>= n 16) 16)
+    ((fx>= n 8) 8) (t 0)))
+
+;; Smallest ladder boundary `>= n` from `{0, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096}`, or `-1` when `n > 4096`.
+(def- xct-po-ceil-lad ((n i64)) -> i64
+  (cond
+    ((fx<= n 0) 0) ((fx<= n 8) 8) ((fx<= n 16) 16)
+    ((fx<= n 32) 32) ((fx<= n 64) 64) ((fx<= n 128) 128)
+    ((fx<= n 256) 256) ((fx<= n 512) 512) ((fx<= n 1024) 1024)
+    ((fx<= n 2048) 2048) ((fx<= n 4096) 4096) (t -1)))
+
+;; Join two object positions as a commutative, associative, idempotent semilattice over intervals `[lo, hi]`
+;; (`lo < 0` widens to `nil`, non-negative finite intervals with `hi <= 4096` merge to `(lo . hi)`, else `(list lo)`).
 (def xct-po-join (a b)
   (cond
     ((or (null a) (null b)) nil)
@@ -675,11 +1171,57 @@
            (ub (xct-po-ub b)))
        (cond
          ((fx< lo 0) nil)
-         ((and (numberp a) (numberp b)) (list lo))
          ((and (numberp ua) (numberp ub))
           (let ((hi (if (fx> ua ub) ua ub)))
             (if (fx<= hi 4096) (cons lo hi) (list lo))))
          (t (list lo)))))))
+
+;; Cousot-Cousot widening of object position `old` -> `nw` along `{0, 8, 16, ..., 4096}`: untouched when an endpoint
+;; did not expand, snapping strictly-shrinking `lo` down and strictly-growing `hi` up so loops converge in `<= 12` steps.
+(def xct-po-widen (old nw)
+  (cond
+    ((or (null old) (null nw) (equal old nw)) nw)
+    (t
+     (let ((lo0 (xct-po-lb old))
+           (lo1 (xct-po-lb nw))
+           (hi0 (xct-po-ub old))
+           (hi1 (xct-po-ub nw)))
+       (if (fx< lo1 0)
+         nil
+         (let ((lo (if (fx< lo1 lo0) (xct-po-floor-lad lo1) lo1)))
+           (cond
+             ((and (numberp hi0) (numberp hi1))
+              (cond
+                ((fx> hi1 hi0)
+                 (let ((ch (xct-po-ceil-lad hi1))) (if (fx>= ch 0) (cons lo ch) (list lo))))
+                ((and (not (pairp nw)) (fx= lo lo1)) nw)
+                (t (cons lo hi1))))
+             (t (list lo)))))))))
+
+;; Widen only the object-position slot of joined abstract value `nv` against prior `old` (no-op when `po` is unchanged).
+(def xct-av-widen-po (old nv)
+  (if (or (null old) (null nv))
+    nv
+    (let ((p0 (xct-po old)) (p1 (xct-po nv)))
+      (if (equal p0 p1) nv (xct-with-po nv (xct-po-widen p0 p1))))))
+
+;; Pointwise widen object positions across Level B register/slot map `nm` against prior `om`.
+(def xcb-widen-po-map ((om xct-amap) (nm xct-amap)) -> xct-amap
+  (map-fold
+    (lambda ((acc xct-amap) k nv) -> xct-amap
+      (if (or (equal k "di") (equal k "diz") (not (has om k)))
+        acc
+        (let ((ov (get om k)))
+          (if (or (null ov) (null nv) (equal (xct-po ov) (xct-po nv)))
+            acc
+            (put acc k (xct-av-widen-po ov nv))))))
+    nm nm))
+
+;; Pointwise widen object positions on a Level B machine state `nst` against prior `old` on repeated loop-header merges.
+(def xcb-widen-po-st (old nst)
+  (if (or (null old) (null nst))
+    nst
+    (vec (xcb-widen-po-map (at old 0) (at nst 0)) (at nst 1) (xcb-widen-po-map (at old 2) (at nst 2)) (at nst 3))))
 
 ;; Add two fixnums, returning nil if either operand or the sum leaves [-2^58, 2^58] so object positions stay below 2^63.
 (def xct-po-sum ((a i64) (b i64))
@@ -731,12 +1273,19 @@
            (t nil))))
       (t nil))))
 
+;; Push `;k` for each sorted key `k` of `ks` into `!strbuf` `sb` in O(N).
+(def- xct-di-ser-push ((ks list) (sb !strbuf)) -> str
+  (if (null ks)
+    (strbuf-to-str sb)
+    (xct-di-ser-push (cdr ks) (strbuf-push-str! (strbuf-push-byte! sb 59) (car ks)))))
+
 ;; Canonical string serialization of a definite-init key map (`nil` = unreached, `'bot` = r0!=0 bottom).
 (def xct-di-ser (m) -> str
   (cond
     ((null m) "_")
     ((eq m 'bot) "!")
-    (t (xav-list-fold (lambda ((acc str) (k str)) -> str (cat acc ";" k)) "" (map-keys m)))))
+    ((fx= (map-len m) 0) "")
+    (t (xct-di-ser-push (map-keys m) (strbuf-new (fx* 16 (map-len m)))))))
 
 ;; Level B helper: read the definite-init map stored under `"di"` in `st`'s register map.
 (def xcb-di (st) -> xct-amap
@@ -968,11 +1517,11 @@
   (let ((rs (xct-rs v))
         (alsz (get c "alsz")))
     (and (not (null v)) (not (xct-s v)) (null (xct-so v)) (not (null rs)) (equal (xct-po v) 0)
-         (xav-list-all-p (lambda ((id str)) -> bool
-                           (and (not (equal id "unk")) (not (equal id "tcb"))
-                                (or (null alsz) (not (has alsz id)))
-                                (equal (at (xct-rg-get c id) 3) "rawbuf")))
-                         (map-keys rs)))))
+         (map-fold (lambda ((ok bool) (id str) _v) -> bool
+                     (and ok (not (equal id "unk")) (not (equal id "tcb"))
+                          (or (null alsz) (not (has alsz id)))
+                          (equal (at (xct-rg-get c id) 3) "rawbuf")))
+           t rs))))
 
 ;; True when `(pv, cv)` is an exact unmodified entry borrowed-span pair (`"p:arg<i>"` + fixnum `"c:arg<i>"` on single
 ;; `"rawbuf"` region `arg<i>` at `po == 0`), proving `rt_ffi_val_to_{u64,i64}` decode a caller-owned disjoint span.
@@ -985,7 +1534,7 @@
          (stringp pz) (stringp cz) (xav-str-starts-with-p pz "p:") (xav-str-starts-with-p cz "c:")
          (let ((id (sub pz 2 (len pz))))
            (and (equal (sub cz 2 (len cz)) id)
-                (fx= (xav-list-len (map-keys rs)) 1) (has rs id))))))
+                (fx= (map-len rs) 1) (has rs id))))))
 
 ;; Fixed byte capacity written by a context `_init` or `_wipe` `rt_ffi_zc_*` wrapper, or 0 (fail closed).
 (def- xcb-zc-ffi-ctx-need ((name str)) -> i64
@@ -1009,7 +1558,7 @@
                        (nd (fx- e (fx+ k 1))))
                   (and (fx= e (len pz)) (fx> nd 0) (fx<= nd 10)
                        (fx>= (xct-digits-val pz (fx+ k 1) e 0) need)
-                       (fx= (xav-list-len (map-keys rs)) 1) (has rs id))))))))
+                       (fx= (map-len rs) 1) (has rs id))))))))
 
 ;; Exact output destination argument index list for each of the 38 `rt_ffi_zc_*` wrappers (matching `xcb-zc-ffi-disjoint-p`).
 (def- xcb-zc-ffi-out-idxs ((name str)) -> (list i64)
@@ -1910,12 +2459,17 @@
        (let ((na (xct-zc-ffi-arity name))) (if (fx> na nreg) (fx- na nreg) 0)))
       (t 0))))
 
-;; Load `k` extra arguments from TCB `[512 + 8*i]` (`i = 0..k-1`), appending them onto `acc`: `(values c args)`.
-(def xcb-rt-load-extra ((c xai-cfg-map) st (i i64) (k i64) (where str) (acc list))
+;; Accumulate `k` extra arguments from TCB `[512 + 8*i]` (`i = 0..k-1`) in reverse, then append onto `base`.
+(def- xcb-rt-load-extra-rev ((c xai-cfg-map) st (i i64) (k i64) (where str) (rev list))
   (if (fx>= i k)
-    (values c (xav-append-fast acc nil))
+    (values c (reverse rev))
     (bind (c1 v) (xcb-tc-path-load c st (fx+ 512 (fx* 8 i)) where)
-      (xcb-rt-load-extra c1 st (fx+ i 1) k where (xav-append-fast acc (list v))))))
+      (xcb-rt-load-extra-rev c1 st (fx+ i 1) k where (cons v rev)))))
+
+;; Load `k` extra arguments from TCB `[512 + 8*i]` (`i = 0..k-1`), appending them onto `acc` in O(k): `(values c args)`.
+(def xcb-rt-load-extra ((c xai-cfg-map) st (i i64) (k i64) (where str) (acc list))
+  (bind (c1 ex) (xcb-rt-load-extra-rev c st i k where nil)
+    (values c1 (xav-append-fast acc ex))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Level B: `--ct-rt` `l.alloca` stack-subregion partition & x86-64 string/fence ops

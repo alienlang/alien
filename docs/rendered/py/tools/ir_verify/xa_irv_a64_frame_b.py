@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 147 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 129 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2881,188 +2881,6 @@ def xav_a64_gc_air_pfix_loop(ps, g: int, gm: int, em: int) -> tuple[int, int]:
             nem = ((em | xav_bit(al_wrap((g - 8)))) if (al_truthy(is_fx) and (g >= 8) and (g < 60)) else em)
             return xav_a64_gc_air_pfix_loop(tail(ps), al_wrap((g + 1)), ngm, nem)
 
-# Collect MIR labels of sibling functions whose verified AIR-L calls carry `(facts fix)` (already checked by AIR verifier).
-# local
-def xav_a64_gc_scan_fixcalls_insts(insts, acc: XaiStrSet) -> XaiStrSet:
-    if (not pairp(insts)):
-        return acc
-    else:
-        it = head(insts)
-        acc1 = (
-            (
-                lambda rhs:
-                    (
-                        lambda rop:
-                            (
-                                lambda callee:
-                                    (
-                                        map_put(acc, callee, True)
-                                        if (stringp(callee) and al_truthy(xav_a64_gc_inst_has_fix_fact_p(tail(tail(tail(it))))))
-                                        else acc
-                                    )
-                            )((
-                                    xav_air_id(nth(1, nth(1, rhs)))
-                                    if ((al_equal(rop, "call") or al_equal(rop, "call.u")) and
-                                        pairp(tail(rhs)) and
-                                        pairp(nth(1, rhs)) and
-                                        al_equal(xav_air_id(head(nth(1, rhs))), "sym"))
-                                    else None
-                                ))
-                    )((xav_air_id(head(rhs)) if pairp(rhs) else ""))
-            )(nth(2, it))
-            if (pairp(it) and al_equal(xav_air_id(head(it)), "=") and (xav_list_len(it) >= 4))
-            else acc
-        )
-        return xav_a64_gc_scan_fixcalls_insts(tail(insts), acc1)
-
-# True when trailing clauses of an AIR `(= ...)` form include `(facts ... fix ...)`.
-# local
-def xav_a64_gc_inst_has_fix_fact_p(clauses) -> bool:
-    if (not pairp(clauses)):
-        return None
-    elif (pairp(head(clauses)) and
-        al_equal(xav_air_id(head(head(clauses))), "facts") and
-        al_truthy(xav_a64_gc_facts_fix_p(tail(head(clauses))))):
-        return True
-    else:
-        return xav_a64_gc_inst_has_fix_fact_p(tail(clauses))
-
-# Scan all blocks of AIR-L functions `afns` for verified `(facts fix)` direct call targets.
-# local
-def xav_a64_gc_scan_fixcalls_blks(blks, acc: XaiStrSet) -> XaiStrSet:
-    if (not pairp(blks)):
-        return acc
-    else:
-        b = head(blks)
-        return xav_a64_gc_scan_fixcalls_blks(tail(blks), (
-            xav_a64_gc_scan_fixcalls_insts(tail(tail(tail(b))), acc)
-            if (pairp(b) and al_equal(xav_air_id(head(b)), "block") and (xav_list_len(b) >= 4))
-            else acc
-        ))
-
-# Collect local SSA names in `afn` proven to be tagged fixnums (`(fix)` params, `h.const (i ...)`, `l.fix.word`, `(facts ... fix)`).
-# local
-def xav_a64_gc_fn_fix_vars_params(ps, acc: XaiStrSet) -> XaiStrSet:
-    if (not pairp(ps)):
-        return acc
-    else:
-        p = head(ps)
-        nm = (xav_air_id(head(p)) if pairp(p) else None)
-        fs = (nth(2, p) if (pairp(p) and (xav_list_len(p) >= 3)) else None)
-        return xav_a64_gc_fn_fix_vars_params(tail(ps), (map_put(acc, nm, True) if (stringp(nm) and al_truthy(xav_a64_gc_facts_fix_p(fs))) else acc))
-
-# Scan instructions of one block to add proven-fixnum SSA destinations into `acc` (consulting GFP `cand` for calls).
-# local
-def xav_a64_gc_fn_fix_vars_insts(insts, cand: XaiStrIntMap, acc: XaiStrSet) -> XaiStrSet:
-    if (not pairp(insts)):
-        return acc
-    else:
-        it = head(insts)
-        acc1 = (
-            (
-                lambda dst:
-                    (
-                        lambda rhs:
-                            (
-                                lambda rop:
-                                    (
-                                        lambda cm:
-                                            (
-                                                (xav_a64_gc_mv_call_fix(dst, 0, cm, acc) if (cm > 0) else acc)
-                                                if (pairp(dst) and pairp(head(dst)))
-                                                else (
-                                                    lambda dnm:
-                                                        (
-                                                            lambda is_fx:
-                                                                (map_put(acc, dnm, True) if (stringp(dnm) and al_truthy(is_fx)) else acc)
-                                                        )((
-                                                                True
-                                                                if (not al_num_eq((cm & 1), 0))
-                                                                else (
-                                                                    True
-                                                                    if al_equal(rop, "l.fix.word")
-                                                                    else (
-                                                                        True
-                                                                        if (al_equal(rop, "h.const") and
-                                                                            pairp(tail(rhs)) and
-                                                                            pairp(nth(1, rhs)) and
-                                                                            al_equal(xav_air_id(head(nth(1, rhs))), "i"))
-                                                                        else al_or(
-                                                                            (
-                                                                                (
-                                                                                    (lambda sn: (stringp(sn) and al_bool((sn in acc))))(xav_air_id(nth(1, rhs)))
-                                                                                    if pairp(tail(rhs))
-                                                                                    else None
-                                                                                )
-                                                                                if (al_equal(rop, "h.refine") or al_equal(rop, "l.copy") or al_equal(rop, "h.copy"))
-                                                                                else None
-                                                                            ),
-                                                                            lambda: al_or(
-                                                                                xav_a64_gc_lsel_fix_p(dst, rhs, acc),
-                                                                                lambda: xav_a64_gc_inst_has_fix_fact_p(tail(tail(tail(it))))
-                                                                            )
-                                                                        )
-                                                                    )
-                                                                )
-                                                            ))
-                                                )((xav_air_id(head(dst)) if pairp(dst) else None))
-                                            )
-                                    )((
-                                            al_map_get_or(cand, xav_air_id(nth(1, nth(1, rhs))), 0)
-                                            if ((al_equal(rop, "call") or al_equal(rop, "call.u")) and
-                                                pairp(tail(rhs)) and
-                                                pairp(nth(1, rhs)) and
-                                                al_equal(xav_air_id(head(nth(1, rhs))), "sym"))
-                                            else 0
-                                        ))
-                            )((xav_air_id(head(rhs)) if pairp(rhs) else ""))
-                    )(nth(2, it))
-            )(nth(1, it))
-            if (pairp(it) and al_equal(xav_air_id(head(it)), "=") and (xav_list_len(it) >= 3))
-            else acc
-        )
-        return xav_a64_gc_fn_fix_vars_insts(tail(insts), cand, acc1)
-
-# Scan all blocks of `afn` for proven-fixnum SSA names (entry/block params and instructions, one pass).
-# local
-def xav_a64_gc_fn_fix_vars_blks_raw(blks, cand: XaiStrIntMap, acc: XaiStrSet) -> XaiStrSet:
-    if (not pairp(blks)):
-        return acc
-    else:
-        b = head(blks)
-        if (pairp(b) and al_equal(xav_air_id(head(b)), "block") and (xav_list_len(b) >= 4)):
-            a1 = xav_a64_gc_fn_fix_vars_params(nth(2, b), acc)
-            return xav_a64_gc_fn_fix_vars_blks_raw(tail(blks), cand, xav_a64_gc_fn_fix_vars_insts(tail(tail(tail(b))), cand, a1))
-        else:
-            return xav_a64_gc_fn_fix_vars_blks_raw(tail(blks), cand, acc)
-
-# Iterate instruction + non-entry non-handler block-parameter fixnum closure to fixpoint (bounded by `rem` rounds).
-# local
-def xav_a64_gc_fn_fix_vars_fp(blks, cand: XaiStrIntMap, jmap: dict[Any, Any], bad: XaiStrSet, acc: XaiStrSet, rem: int) -> XaiStrSet:
-    if (rem <= 0):
-        return acc
-    else:
-        a1 = xav_a64_gc_fn_fix_vars_blks_raw(blks, cand, acc)
-        a2, _chg = xav_a64_gc_bparam_fix_sweep(blks, jmap, bad, a1, None)
-        if al_num_eq(al_len(a2), al_len(acc)):
-            return a2
-        else:
-            return xav_a64_gc_fn_fix_vars_fp(blks, cand, jmap, bad, a2, al_wrap((rem - 1)))
-
-# Scan all blocks of `afn` for proven-fixnum SSA names, closing over entry guards, copies, direct calls, and phis.
-# local
-def xav_a64_gc_fn_fix_vars_blks(blks, cand: XaiStrIntMap, acc: XaiStrSet) -> XaiStrSet:
-    a1 = xav_a64_gc_fn_fix_vars_blks_raw(blks, cand, xav_a64_gc_entry_fix_guards(blks, acc))
-    if (not al_truthy(xav_a64_gc_any_nonentry_bparams_p(blks, None))):
-        a2 = xav_a64_gc_fn_fix_vars_blks_raw(blks, cand, a1)
-        if al_num_eq(al_len(a2), al_len(a1)):
-            return a2
-        else:
-            return xav_a64_gc_fn_fix_vars_fp(blks, cand, {}, {}, a2, 6)
-    else:
-        jmap, bad = xav_a64_gc_collect_bparam_cfg(blks, None, {}, {})
-        return xav_a64_gc_fn_fix_vars_fp(blks, cand, jmap, bad, a1, 8)
-
 # Return the last element of non-empty list `xs`, or nil.
 # local
 def xav_a64_gc_last_elem(xs) -> Any:
@@ -3073,120 +2891,16 @@ def xav_a64_gc_last_elem(xs) -> Any:
     else:
         return xav_a64_gc_last_elem(tail(xs))
 
-# Return `t` when every parameter/return type in AIR-L return-type list `rtys` is `"val"` (so return index == GPR `x0..x7`).
+# True when attribute list `xs` contains `want` as an atom or headed clause `(want ...)`.
 # local
-def xav_a64_gc_all_val_rtys_p(rtys) -> bool:
-    if (not pairp(rtys)):
-        return True
-    elif al_equal(xav_air_id(head(rtys)), "val"):
-        return xav_a64_gc_all_val_rtys_p(tail(rtys))
-    else:
+def xav_a64_gc_attrs_has_p(xs, want: str) -> bool:
+    if (not pairp(xs)):
         return None
-
-# Compute 8-bit proven-fixnum bitmask (`x0..x7`) of `ret`/`ret.u` operands `args` given proven-fixnum SSA set `fvars`.
-# local
-def xav_a64_gc_ret_args_fix_mask(args, i: int, fvars: XaiStrSet, acc: int) -> int:
-    if ((not pairp(args)) or (i >= 8)):
-        return acc
-    else:
-        arg = head(args)
-        is_fx = (
-            True
-            if (pairp(arg) and al_equal(xav_air_id(head(arg)), "i"))
-            else (lambda vn: (stringp(vn) and al_bool((vn in fvars))))(xav_air_id(arg))
-        )
-        return xav_a64_gc_ret_args_fix_mask(tail(args), al_wrap((i + 1)), fvars, ((acc | xav_bit(i)) if al_truthy(is_fx) else acc))
-
-# Intersect 8-bit proven-fixnum return bitmask (`x0..x7`) across every `ret`/`tailcall` terminator in `blks`.
-# local
-def xav_a64_gc_fn_rets_fix_mask(blks, fvars: XaiStrSet, cand: XaiStrIntMap, acc: int) -> int:
-    if ((not pairp(blks)) or al_num_eq(acc, 0)):
-        return acc
-    else:
-        b = head(blks)
-        if (not (pairp(b) and al_equal(xav_air_id(head(b)), "block") and (xav_list_len(b) >= 4))):
-            return xav_a64_gc_fn_rets_fix_mask(tail(blks), fvars, cand, acc)
-        else:
-            tm = xav_a64_gc_last_elem(tail(tail(tail(b))))
-            top = (xav_air_id(head(tm)) if pairp(tm) else "")
-            if (al_equal(top, "ret") or al_equal(top, "ret.u")):
-                return xav_a64_gc_fn_rets_fix_mask(tail(blks), fvars, cand, (acc & xav_a64_gc_ret_args_fix_mask(tail(tm), 0, fvars, 0)))
-            elif (al_equal(top, "tailcall") or al_equal(top, "tailcall.u")):
-                tc = (
-                    xav_air_id(nth(1, nth(1, tm)))
-                    if (pairp(tail(tm)) and pairp(nth(1, tm)) and al_equal(xav_air_id(head(nth(1, tm))), "sym"))
-                    else ""
-                )
-                return xav_a64_gc_fn_rets_fix_mask(tail(blks), fvars, cand, (acc & al_map_get_or(cand, tc, 0)))
-            elif (al_equal(top, "tailcall.rt") or al_equal(top, "tailcall.clo")):
-                return 0
-            else:
-                return xav_a64_gc_fn_rets_fix_mask(tail(blks), fvars, cand, acc)
-
-# True when block list `blks` contains at least one `(block ...)` form (excluding body-less `extern` declarations).
-# local
-def xav_a64_gc_has_blk_p(blks) -> bool:
-    if (not pairp(blks)):
-        return None
-    elif (pairp(head(blks)) and
-        al_equal(xav_air_id(head(head(blks))), "block") and
-        (xav_list_len(head(blks)) >= 4)):
+    elif (al_equal(xav_air_id(head(xs)), want) or
+        (pairp(head(xs)) and al_equal(xav_air_id(head(head(xs))), want))):
         return True
     else:
-        return xav_a64_gc_has_blk_p(tail(blks))
-
-# Collect all defined AIR-L functions (with >= 1 block) having `val` or all-`val` MV return signature mapped to `255` for GFP.
-# local
-def xav_a64_gc_air_fn_masks(afns, acc: XaiStrIntMap) -> XaiStrIntMap:
-    if (not pairp(afns)):
-        return acc
-    else:
-        f = head(afns)
-        fnm = (xav_air_id(nth(1, f)) if (pairp(f) and (xav_list_len(f) >= 6)) else None)
-        rtys = (nth(4, f) if (pairp(f) and (xav_list_len(f) >= 6)) else None)
-        ok = (
-            xav_a64_gc_has_blk_p(tail(tail(tail(tail(f)))))
-            if al_truthy((
-                True
-                if al_equal(xav_air_id(rtys), "val")
-                else (xav_a64_gc_all_val_rtys_p(rtys) if pairp(rtys) else None)
-            ))
-            else None
-        )
-        return xav_a64_gc_air_fn_masks(tail(afns), (map_put(acc, fnm, 255) if (stringp(fnm) and al_truthy(ok)) else acc))
-
-# Insert target block names from `(bname . args)` pairs `refs` into `hset`.
-# local
-def xav_a64_gc_add_ref_names(refs: list[Any], hset: XaiStrSet) -> XaiStrSet:
-    if (refs is None):
-        return hset
-    else:
-        return xav_a64_gc_add_ref_names(tail(refs), map_put(hset, head(head(refs)), True))
-
-# Record `(blk bname ...)` instruction operands in `insts` into `hset` so unwind/handler targets stay excluded.
-# local
-def xav_a64_gc_blk_opnds_set(insts, hset: XaiStrSet) -> XaiStrSet:
-    if (not pairp(insts)):
-        return hset
-    else:
-        it = head(insts)
-        rhs = (
-            nth(2, it)
-            if (pairp(it) and al_equal(xav_air_id(head(it)), "=") and (xav_list_len(it) >= 3))
-            else it
-        )
-        refs = (xav_air_collect_blk_opnds_loop(tail(rhs), None) if pairp(rhs) else None)
-        return xav_a64_gc_blk_opnds_set(tail(insts), xav_a64_gc_add_ref_names(refs, hset))
-
-# Append `(bname . args)` terminator edges `refs` into `jmap` (`bname -> list of arg-lists`).
-# local
-def xav_a64_gc_add_edges(refs: list[Any], jmap: dict[Any, Any]) -> dict[Any, Any]:
-    if (refs is None):
-        return jmap
-    else:
-        r = head(refs)
-        bn = head(r)
-        return xav_a64_gc_add_edges(tail(refs), map_put(jmap, bn, cons(tail(r), al_map_get_or(jmap, bn, None))))
+        return xav_a64_gc_attrs_has_p(tail(xs), want)
 
 # Extract outgoing `(bname . args)` edges from raw AIR-L terminator `tm` (`jump`, `br`, `switch`).
 # local
@@ -3224,192 +2938,49 @@ def xav_a64_gc_bparam_term_edges(tm) -> list[Any]:
         else:
             return None
 
-# Collect `(values jmap bad-blks)` across `blks`: incoming `jump`/`br`/`switch` edge-arg lists plus entry/handler set.
+# Return `t` when every parameter/return type in AIR-L return-type list `rtys` is `"val"` (so return index == GPR `x0..x7`).
 # local
-def xav_a64_gc_collect_bparam_cfg(blks, seen_entry: bool, jmap: dict[Any, Any], bad: XaiStrSet) -> tuple[dict[Any, Any], XaiStrSet]:
-    if (not pairp(blks)):
-        return (jmap, bad)
-    else:
-        b = head(blks)
-        if (not (pairp(b) and al_equal(xav_air_id(head(b)), "block") and (xav_list_len(b) >= 4))):
-            return xav_a64_gc_collect_bparam_cfg(tail(blks), seen_entry, jmap, bad)
-        else:
-            bn = xav_air_id(nth(1, b))
-            body = tail(tail(tail(b)))
-            tm = xav_a64_gc_last_elem(body)
-            j1 = xav_a64_gc_add_edges(xav_a64_gc_bparam_term_edges(tm), jmap)
-            __th_1 = (
-                map_put(bad, bn, True)
-                if (stringp(bn) and ((not al_truthy(seen_entry)) or al_truthy(xav_a64_gc_blk_handler_p(b))))
-                else bad
-            )
-            __th_2 = xav_a64_gc_blk_opnds_set(body, __th_1)
-            return xav_a64_gc_collect_bparam_cfg(tail(blks), True, j1, __th_2)
-
-# True when every incoming edge in `edges` supplies a proven-fixnum operand (`(i ...)` or in `fvars`) at slot `idx`.
-# local
-def xav_a64_gc_edges_all_fix_p(edges, idx: int, fvars: XaiStrSet) -> bool:
-    if (not pairp(edges)):
+def xav_a64_gc_all_val_rtys_p(rtys) -> bool:
+    if (not pairp(rtys)):
         return True
+    elif al_equal(xav_air_id(head(rtys)), "val"):
+        return xav_a64_gc_all_val_rtys_p(tail(rtys))
     else:
-        args = head(edges)
-        if (pairp(args) and (xav_list_len(args) > idx)):
-            arg = nth(idx, args)
-            ok = (
-                True
-                if (pairp(arg) and al_equal(xav_air_id(head(arg)), "i"))
-                else (lambda vn: (stringp(vn) and al_bool((vn in fvars))))(xav_air_id(arg))
-            )
-            if al_truthy(ok):
-                return xav_a64_gc_edges_all_fix_p(tail(edges), idx, fvars)
-            else:
-                return None
-        else:
-            return None
-
-# Add `val` block parameters of `ps` whose incoming edges in `edges` all pass proven-fixnum values into `fvars`.
-# local
-def xav_a64_gc_bparam_fix_ps(ps, idx: int, edges, fvars: XaiStrSet, chg: bool) -> tuple[XaiStrSet, bool]:
-    if (not pairp(ps)):
-        return (fvars, chg)
-    else:
-        p = head(ps)
-        nm = (xav_air_id(head(p)) if pairp(p) else None)
-        ty = (xav_air_id(nth(1, p)) if (pairp(p) and pairp(tail(p))) else None)
-        add = (
-            (
-                (xav_a64_gc_edges_all_fix_p(edges, idx, fvars) if (not (nm in fvars)) else None)
-                if al_equal(ty, "val")
-                else None
-            )
-            if stringp(nm)
-            else None
-        )
-        return xav_a64_gc_bparam_fix_ps(tail(ps), al_wrap((idx + 1)), edges, (map_put(fvars, nm, True) if al_truthy(add) else fvars), (chg if al_truthy(chg) else add))
-
-# True when AIR-L block `b` carries a `(attrs ... handler ...)` or `(attrs ... (handler ...) ...)` clause.
-# local
-def xav_a64_gc_blk_handler_p(b) -> bool:
-    body = (tail(tail(tail(b))) if (pairp(b) and (xav_list_len(b) >= 4)) else None)
-    return (
-        (
-            (
-                xav_a64_gc_attrs_has_p(tail(head(body)), "handler")
-                if al_equal(xav_air_id(head(head(body))), "attrs")
-                else None
-            )
-            if pairp(head(body))
-            else None
-        )
-        if pairp(body)
-        else None
-    )
-
-# True when attribute list `xs` contains `want` as an atom or headed clause `(want ...)`.
-# local
-def xav_a64_gc_attrs_has_p(xs, want: str) -> bool:
-    if (not pairp(xs)):
         return None
-    elif (al_equal(xav_air_id(head(xs)), want) or
-        (pairp(head(xs)) and al_equal(xav_air_id(head(head(xs))), want))):
-        return True
-    else:
-        return xav_a64_gc_attrs_has_p(tail(xs), want)
 
-# One monotone sweep promoting parameterized non-entry non-handler block params in `blks` whose edges are all fixnum.
+# True when block list `blks` contains at least one `(block ...)` form (excluding body-less `extern` declarations).
 # local
-def xav_a64_gc_bparam_fix_sweep(blks, jmap: dict[Any, Any], bad: XaiStrSet, fvars: XaiStrSet, chg: bool) -> tuple[XaiStrSet, bool]:
-    if (not pairp(blks)):
-        return (fvars, chg)
-    else:
-        b = head(blks)
-        if (pairp(b) and
-            al_equal(xav_air_id(head(b)), "block") and
-            (xav_list_len(b) >= 4) and
-            pairp(nth(2, b))):
-            bn = xav_air_id(nth(1, b))
-            edges = (al_map_get_or(jmap, bn, None) if (stringp(bn) and (not (bn in bad))) else None)
-            if pairp(edges):
-                fv1, c1 = xav_a64_gc_bparam_fix_ps(nth(2, b), 0, edges, fvars, chg)
-                return xav_a64_gc_bparam_fix_sweep(tail(blks), jmap, bad, fv1, c1)
-            else:
-                return xav_a64_gc_bparam_fix_sweep(tail(blks), jmap, bad, fvars, chg)
-        else:
-            return xav_a64_gc_bparam_fix_sweep(tail(blks), jmap, bad, fvars, chg)
-
-# True when any non-entry block in `blks` declares at least one block parameter.
-# local
-def xav_a64_gc_any_nonentry_bparams_p(blks, seen_entry: bool) -> bool:
+def xav_a64_gc_has_blk_p(blks) -> bool:
     if (not pairp(blks)):
         return None
     elif (pairp(head(blks)) and
         al_equal(xav_air_id(head(head(blks))), "block") and
         (xav_list_len(head(blks)) >= 4)):
-        if (al_truthy(seen_entry) and pairp(nth(2, head(blks)))):
-            return True
-        else:
-            return xav_a64_gc_any_nonentry_bparams_p(tail(blks), True)
+        return True
     else:
-        return xav_a64_gc_any_nonentry_bparams_p(tail(blks), seen_entry)
+        return xav_a64_gc_has_blk_p(tail(blks))
 
-# One greatest-fixpoint pruning pass over `afns`, narrowing each function's 8-bit `x0..x7` fixnum return mask.
+# Collect all defined AIR-L functions (with >= 1 block) having `val` or all-`val` MV return signature mapped to their
+# optimistic return-summary mask (`1537` for single-`val`: `pfix` bit 0 + `nil|fix` bit 9 + `pred0-fix` bit 10;
+# `(1 << nret) - 1` for multi-value) for MIR-GFP narrowing.
 # local
-def xav_a64_gc_gfp_fixret_pass(afns, cand: XaiStrIntMap, acc: XaiStrIntMap, chg: bool) -> tuple[XaiStrIntMap, bool]:
-    if (not pairp(afns)):
-        return (acc, chg)
-    else:
-        f = head(afns)
-        if (pairp(f) and (xav_list_len(f) >= 5)):
-            fnm = xav_air_id(nth(1, f))
-            old = (al_map_get_or(cand, fnm, 0) if stringp(fnm) else 0)
-            if (old > 0):
-                blks = tail(tail(tail(tail(f))))
-                fvars = xav_a64_gc_fn_fix_vars_blks(blks, cand, xav_a64_gc_fn_fix_vars_params(nth(2, f), {}))
-                nm = (old & xav_a64_gc_fn_rets_fix_mask(blks, fvars, cand, old))
-                return xav_a64_gc_gfp_fixret_pass(tail(afns), cand, (map_put(acc, fnm, nm) if (nm > 0) else acc), (chg if al_truthy(chg) else al_bool((not al_num_eq(nm, old)))))
-            else:
-                return xav_a64_gc_gfp_fixret_pass(tail(afns), cand, acc, chg)
-        else:
-            return xav_a64_gc_gfp_fixret_pass(tail(afns), cand, acc, chg)
-
-# Iterate greatest-fixpoint pruning to convergence (closing mutual tailcall cycles across single & multi-value returns).
-# local
-def xav_a64_gc_gfp_fixret_loop(afns, cand: XaiStrIntMap, rem: int) -> XaiStrIntMap:
-    if ((rem <= 0) or al_num_eq(al_len(cand), 0)):
-        if (rem <= 0):
-            return {}
-        else:
-            return cand
-    else:
-        nxt, chg = xav_a64_gc_gfp_fixret_pass(afns, cand, {}, None)
-        if (not al_truthy(chg)):
-            return nxt
-        else:
-            return xav_a64_gc_gfp_fixret_loop(afns, nxt, al_wrap((rem - 1)))
-
-# Merge verified `(facts fix)` direct call targets (bit 0 = `x0`) into 8-bit fixnum return mask map `acc`.
-# local
-def xav_a64_gc_merge_fixcalls(ks: list[Any], acc: XaiStrIntMap) -> XaiStrIntMap:
-    if (ks is None):
-        return acc
-    else:
-        k = head(ks)
-        return xav_a64_gc_merge_fixcalls(tail(ks), map_put(acc, k, (al_map_get_or(acc, k, 0) | 1)))
-
-# Collect verified `(facts fix)` direct call targets across `afns`.
-# local
-def xav_a64_gc_scan_fixcalls_fns(afns, acc: XaiStrSet) -> XaiStrSet:
+def xav_a64_gc_air_fn_masks(afns, acc: XaiStrIntMap) -> XaiStrIntMap:
     if (not pairp(afns)):
         return acc
     else:
         f = head(afns)
-        return xav_a64_gc_scan_fixcalls_fns(tail(afns), (
-            xav_a64_gc_scan_fixcalls_blks(tail(tail(tail(tail(f)))), acc)
-            if (pairp(f) and (xav_list_len(f) >= 5))
-            else acc
-        ))
+        fnm = (xav_air_id(nth(1, f)) if (pairp(f) and (xav_list_len(f) >= 6)) else None)
+        rtys = (nth(4, f) if (pairp(f) and (xav_list_len(f) >= 6)) else None)
+        nret = (1 if al_equal(xav_air_id(rtys), "val") else ((lambda k: (8 if (k > 8) else k))(xav_list_len(rtys)) if (pairp(rtys) and al_truthy(xav_a64_gc_all_val_rtys_p(rtys))) else 0))
+        ok = (xav_a64_gc_has_blk_p(tail(tail(tail(tail(f))))) if (nret > 0) else None)
+        m0 = (
+            1537
+            if al_num_eq(nret, 1)
+            else (al_wrap((xav_bit(nret) - 1)) | al_wrap((al_wrap((xav_bit(nret) - 2)) << 11)))
+        )
+        return xav_a64_gc_air_fn_masks(tail(afns), (map_put(acc, fnm, m0) if (stringp(fnm) and al_truthy(ok)) else acc))
 
-# Map verified AIR-L 8-bit fixnum-return masks in `air-fix` onto MIR labels of `fents`.
+# Map verified AIR-L optimistic return masks in `air-fix` onto MIR labels of `fents`.
 # local
 def xav_a64_gc_map_fixret_mir(fents: list[Any], air_fix: XaiStrIntMap, acc: XaiStrIntMap) -> XaiStrIntMap:
     if (fents is None):
@@ -3422,31 +2993,19 @@ def xav_a64_gc_map_fixret_mir(fents: list[Any], air_fix: XaiStrIntMap, acc: XaiS
         m = (air_fix.get(anm) if (stringp(anm) and (anm in air_fix)) else (air_fix.get(mnm) if (stringp(mnm) and (mnm in air_fix)) else 0))
         return xav_a64_gc_map_fixret_mir(tail(fents), air_fix, (map_put(acc, mnm, m) if ((m > 0) and stringp(mnm)) else acc))
 
-# Compute pure GFP `air-fn-name -> 8-bit x0..x7 fixnum return mask` over all return paths of verified AIR-L `lmod`.
-def xav_a64_gc_air_gfp_fixret(lmod) -> XaiStrIntMap:
+# Seed optimistic `mir-name -> return-summary mask` over `mir-fns` from verified AIR-L return signatures
+# (every surviving bit is subsequently proven strictly in MIR by `xav-a64-gc-mir-gfp-loop`).
+def xav_a64_gc_seed_fixret(mir_fns: list[Any], lmod) -> XaiStrIntMap:
     if (not pairp(lmod)):
         return {}
     else:
-        afns = xav_t2_lmod_funcs(lmod)
-        c0 = xav_a64_gc_air_fn_masks(afns, {})
-        return xav_a64_gc_gfp_fixret_loop(afns, c0, al_wrap((al_wrap((al_len(c0) * 8)) + 4)))
-
-# Build map `mir-name -> 8-bit x0..x7 fixnum return mask` over `mir-fns` from verified AIR-L module `lmod`.
-# local
-def xav_a64_gc_local_fixret(mir_fns: list[Any], lmod) -> XaiStrIntMap:
-    if (not pairp(lmod)):
-        return {}
-    else:
-        afns = xav_t2_lmod_funcs(lmod)
-        gfp = xav_a64_gc_air_gfp_fixret(lmod)
-        af = xav_a64_gc_merge_fixcalls(map_keys(xav_a64_gc_scan_fixcalls_fns(afns, {})), gfp)
-        if al_num_eq(al_len(af), 0):
+        c0 = xav_a64_gc_air_fn_masks(xav_t2_lmod_funcs(lmod), {})
+        if al_num_eq(al_len(c0), 0):
             return {}
         else:
-            return xav_a64_gc_map_fixret_mir(mir_fns, af, {})
+            return xav_a64_gc_map_fixret_mir(mir_fns, c0, {})
 
 # Compute `(values gpr-pfix extra-pfix)` for `fent` from verified AIR-L module `lmod` (`0, 0` without AIR-L).
-# local
 def xav_a64_gc_entry_pfix(fent: list[Any], lmod) -> tuple[int, int]:
     if (not pairp(lmod)):
         return (0, 0)
@@ -3461,10 +3020,12 @@ def xav_a64_gc_entry_pfix(fent: list[Any], lmod) -> tuple[int, int]:
 
 # Initial entry state: x0..x7 (params), x9 (env, nfx), x19..x22 (caller GC roots) are tagged; all other GPRs raw.
 # `cinv` encodes tag-test provenance: `-2` none, `-1` NZCV flags (`tst-bm`/`cmp-i 0`), `0..30` GPR holding `(rn & 7)`.
-# `epfix` carries verified AIR-L `(fix)` parameter facts for `x0..x7`; `expfix` is stored in `orrm` key `128`.
-# local
-def xav_a64_gc_entry_st(epfix: int, expfix: int) -> list[Any]:
-    return xav_a64_gc_mk(0, None, 0, -1, 2139618560, xav_bit(9), xav_bit(27), 0, {}, {}, 0, {}, 0, -2, epfix, ({} if al_num_eq(expfix, 0) else map_put({}, 128, expfix)))
+# `epfix` carries MIR-verified `(fix)` parameter facts for `x0..x7`; `expfix` goes in `orrm` `128`/`133`; `clom` in `959`; `135` tracks entry `x0`.
+def xav_a64_gc_entry_st(epfix: int, expfix: int, clom: int) -> list[Any]:
+    om0 = map_put(({} if al_num_eq(expfix, 0) else map_put(map_put({}, 128, expfix), 133, expfix)), 135, 1)
+    om1 = (om0 if al_num_eq(clom, 0) else map_put(om0, 959, clom))
+    om2 = (om1 if al_num_eq((epfix & 1), 0) else map_put(om1, 136, 1))
+    return xav_a64_gc_mk(0, None, 0, -1, 2139618560, xav_bit(9), xav_bit(27), 0, {}, {}, 0, {}, 0, -2, epfix, om2)
 
 # True when GPR `r` (0..31) is proven fixnum (`(w & 7) == 0`) in `pfix` (`xzr` 31 is 0 = fixnum).
 # local
@@ -3563,7 +3124,6 @@ def xav_a64_gc_scan_nogc(imap: list[Any], i: int, n: int, known: XaiStrSet, sn: 
             return xav_a64_gc_scan_nogc(imap, al_wrap((i + 1)), n, known, sn, gc, cs)
 
 # Collect known function name set from AArch64 `mir-fns`.
-# local
 def xav_a64_gc_known_set(fents: list[Any], acc: XaiStrSet) -> XaiStrSet:
     if (fents is None):
         return acc
@@ -3614,7 +3174,6 @@ def xav_a64_gc_comp(ks: list[Any], gcs: XaiStrSet, acc: XaiStrSet) -> XaiStrSet:
         return xav_a64_gc_comp(tail(ks), gcs, (acc if (head(ks) in gcs) else map_put(acc, head(ks), True)))
 
 # Inter-procedural local `nogc` function set over `mir-fns`.
-# local
 def xav_a64_gc_local_nogc(fents: list[Any], cfgm: dict[Any, Any], sn: XaiStrSet) -> XaiStrSet:
     known = xav_a64_gc_known_set(fents, {})
     wl, rev = xav_a64_gc_seed_nogc(fents, cfgm, known, sn, None, {})
@@ -3636,7 +3195,7 @@ def xav_a64_gc_set_span(w: int, hi: int, k: int, sl: XaiIntIntMap) -> XaiIntIntM
     else:
         return xav_a64_gc_set_span(al_wrap((w + 8)), hi, k, map_put(sl, w, k))
 
-# Check whether every counted GC slot in `[-8*(hn+1), -16]` holds `1` (`tagged`), `3` (`pfix`), or `4` (`fixvec`), returning bad offset or `0`.
+# Check whether every counted GC slot in `[-8*(hn+1), -16]` holds `1` (`tagged`), `3` (`pfix`), `4` (`fixvec`), or `5` (`nil|fix`), returning bad offset or `0`.
 # local
 def xav_a64_gc_bad_slot(w: int, lo: int, sl: XaiIntIntMap) -> int:
     if (w < lo):
@@ -3645,7 +3204,10 @@ def xav_a64_gc_bad_slot(w: int, lo: int, sl: XaiIntIntMap) -> int:
         lambda k:
             (
                 al_bool((not al_num_eq(k, 1))) and
-                (al_bool((not al_num_eq(k, 3))) and al_bool((not al_num_eq(k, 4))))
+                (
+                    al_bool((not al_num_eq(k, 3))) and
+                    (al_bool((not al_num_eq(k, 4))) and al_bool((not al_num_eq(k, 5))))
+                )
             )
     )(al_map_get_or(sl, w, 0))):
         return w
@@ -3676,7 +3238,7 @@ def xav_a64_gc_bad_rootreg(r: int, rr: int) -> int:
     else:
         return xav_a64_gc_bad_rootreg(al_wrap((r + 1)), rr)
 
-# Merge two `slot-st` entries (`0`=uninit, `1`=tagged, `2`=raw, `3`=pfix, `4`=fixvec): raw > uninit > tagged > pfix/fixvec.
+# Merge two `slot-st` entries (`0`=uninit, `1`=tagged, `2`=raw, `3`=pfix, `4`=fixvec, `5`=nil|fix): raw > uninit > tagged > nil|fix > pfix/fixvec.
 # local
 def xav_a64_gc_slot_join(a: int, b: int) -> int:
     if (al_num_eq(a, 2) or al_num_eq(b, 2)):
@@ -3687,26 +3249,76 @@ def xav_a64_gc_slot_join(a: int, b: int) -> int:
         return 3
     elif (al_num_eq(a, 4) and al_num_eq(b, 4)):
         return 4
+    elif ((al_num_eq(a, 3) or al_num_eq(a, 5)) and (al_num_eq(b, 3) or al_num_eq(b, 5))):
+        return 5
     else:
         return 1
 
-# Merge two `slot-st` maps across all keys in `ks`.
+# Merge two `slot-st` maps without `map-keys` allocation/sorting.
 # local
-def xav_a64_gc_smap_join(ks: list[Any], a: XaiIntIntMap, b: XaiIntIntMap, acc: XaiIntIntMap) -> XaiIntIntMap:
-    if (ks is None):
-        return acc
+def xav_a64_gc_smap_join(a: XaiIntIntMap, b: XaiIntIntMap) -> XaiIntIntMap:
+    if al_eq(a, b):
+        return a
     else:
-        k = head(ks)
-        return xav_a64_gc_smap_join(tail(ks), a, b, map_put(acc, k, xav_a64_gc_slot_join(al_map_get_or(a, k, 0), al_map_get_or(b, k, 0))))
+        s0 = al_map_fold((lambda acc, k, va: map_put(acc, k, xav_a64_gc_slot_join(va, al_map_get_or(b, k, 0)))), {}, a)
+        return al_map_fold((lambda acc, k, vb: (acc if (k in a) else map_put(acc, k, xav_a64_gc_slot_join(0, vb)))), s0, b)
 
 # Intersect two exact-constant or `cs-slot` maps (keep only keys equal on both paths).
 # local
-def xav_a64_gc_imap_inter(ks: list[Any], a: XaiIntIntMap, b: XaiIntIntMap, acc: XaiIntIntMap) -> XaiIntIntMap:
-    if (ks is None):
-        return acc
+def xav_a64_gc_imap_inter(a: XaiIntIntMap, b: XaiIntIntMap) -> XaiIntIntMap:
+    if al_eq(a, b):
+        return a
+    elif (al_num_eq(al_len(a), 0) or al_num_eq(al_len(b), 0)):
+        return {}
     else:
-        k = head(ks)
-        return xav_a64_gc_imap_inter(tail(ks), a, b, (map_put(acc, k, a.get(k)) if ((k in b) and al_num_eq(a.get(k), b.get(k))) else acc))
+        return al_map_fold((lambda acc, k, va: (map_put(acc, k, va) if ((k in b) and al_num_eq(va, b.get(k))) else acc)), {}, a)
+
+# Helper: merge `om[600+r] == 5` (`nil|fix`) when one side has `5` and the other has `pfix` bit `r`, and `om[137]` (`pred0-fix` return invariant).
+# local
+def xav_a64_gc_merge_nf(r: int, a: list[Any], b: list[Any], om: XaiIntIntMap) -> XaiIntIntMap:
+    if (r >= 31):
+        oa = al_at(a, 15)
+        ob = al_at(b, 15)
+        pa = (
+            al_bool(al_num_eq(al_map_get_or(oa, 136, 0), 1)) or
+            (
+                al_bool(al_num_eq(al_map_get_or(oa, 137, 0), 1)) or
+                al_bool(al_num_eq(al_map_get_or(al_at(a, 9), 0, -1), 7))
+            )
+        )
+        pb = (
+            al_bool(al_num_eq(al_map_get_or(ob, 136, 0), 1)) or
+            (
+                al_bool(al_num_eq(al_map_get_or(ob, 137, 0), 1)) or
+                al_bool(al_num_eq(al_map_get_or(al_at(b, 9), 0, -1), 7))
+            )
+        )
+        if (al_truthy(pa) and al_truthy(pb)):
+            return map_put(om, 137, 1)
+        else:
+            return om
+    else:
+        k = al_wrap((600 + r))
+        na = (
+            True
+            if al_num_eq(al_map_get_or(al_at(a, 15), k, 0), 5)
+            else xav_a64_gc_reg_pfix_p(r, al_at(a, 14))
+        )
+        nb = (
+            True
+            if al_num_eq(al_map_get_or(al_at(b, 15), k, 0), 5)
+            else xav_a64_gc_reg_pfix_p(r, al_at(b, 14))
+        )
+        both_pf = (
+            xav_a64_gc_reg_pfix_p(r, al_at(b, 14))
+            if al_truthy(xav_a64_gc_reg_pfix_p(r, al_at(a, 14)))
+            else None
+        )
+        return xav_a64_gc_merge_nf(al_wrap((r + 1)), a, b, (
+            map_put(om, k, 5)
+            if (al_truthy(na) and al_truthy(nb) and (not al_truthy(both_pf)) and (not (k in om)))
+            else om
+        ))
 
 # Merge two AArch64 GC-root states at a CFG join.
 # local
@@ -3714,11 +3326,10 @@ def xav_a64_gc_merge(a: list[Any], b: list[Any]) -> list[Any]:
     ha = al_at(a, 3)
     hb = al_at(b, 3)
     hn = (ha if al_num_eq(ha, hb) else ((ha if (ha < hb) else hb) if ((ha >= 0) and (hb >= 0)) else -1))
-    sa = al_at(a, 8)
-    sb = al_at(b, 8)
-    s0 = xav_a64_gc_smap_join(map_keys(sa), sa, sb, {})
-    sl = xav_a64_gc_smap_join(map_keys(sb), sa, sb, s0)
-    return xav_a64_gc_mk(al_at(a, 0), (al_at(b, 1) if al_truthy(al_at(a, 1)) else None), al_at(a, 2), hn, (al_at(a, 4) | al_at(b, 4)), (al_at(a, 5) | al_at(b, 5)), (al_at(a, 6) & al_at(b, 6)), (al_at(a, 7) & al_at(b, 7)), sl, xav_a64_gc_imap_inter(map_keys(al_at(a, 9)), al_at(a, 9), al_at(b, 9), {}), (al_at(a, 10) | al_at(b, 10)), xav_a64_gc_imap_inter(map_keys(al_at(a, 11)), al_at(a, 11), al_at(b, 11), {}), (
+    sl = xav_a64_gc_smap_join(al_at(a, 8), al_at(b, 8))
+    __th_1 = xav_a64_gc_om_inter(al_at(a, 15), al_at(b, 15))
+    __th_2 = xav_a64_gc_merge_nf(0, a, b, __th_1)
+    return xav_a64_gc_mk(al_at(a, 0), (al_at(b, 1) if al_truthy(al_at(a, 1)) else None), al_at(a, 2), hn, (al_at(a, 4) | al_at(b, 4)), (al_at(a, 5) | al_at(b, 5)), (al_at(a, 6) & al_at(b, 6)), (al_at(a, 7) & al_at(b, 7)), sl, xav_a64_gc_imap_inter(al_at(a, 9), al_at(b, 9)), (al_at(a, 10) | al_at(b, 10)), xav_a64_gc_imap_inter(al_at(a, 11), al_at(b, 11)), (
         al_at(a, 12)
         if (al_num_eq(al_at(a, 12), al_at(b, 12)) and al_num_eq(al_at(a, 13), al_at(b, 13)))
         else 0
@@ -3726,17 +3337,19 @@ def xav_a64_gc_merge(a: list[Any], b: list[Any]) -> list[Any]:
         al_at(a, 13)
         if (al_num_eq(al_at(a, 12), al_at(b, 12)) and al_num_eq(al_at(a, 13), al_at(b, 13)))
         else -2
-    ), (al_at(a, 14) & al_at(b, 14)), xav_a64_gc_om_inter(map_keys(al_at(a, 15)), al_at(a, 15), al_at(b, 15), {}))
+    ), (al_at(a, 14) & al_at(b, 14)), __th_2)
 
-# Equality test for two `xai-int-int-map` maps on `ks`.
+# Equality test for two `xai-int-int-map` maps without `map-keys` allocation/sorting.
 # local
-def xav_a64_gc_imap_eq_p(ks: list[Any], a: XaiIntIntMap, b: XaiIntIntMap) -> bool:
-    if (ks is None):
+def xav_a64_gc_imap_eq_p(a: XaiIntIntMap, b: XaiIntIntMap) -> bool:
+    if al_eq(a, b):
         return True
-    elif ((head(ks) in b) and al_num_eq(a.get(head(ks)), b.get(head(ks)))):
-        return xav_a64_gc_imap_eq_p(tail(ks), a, b)
-    else:
+    elif (not al_num_eq(al_len(a), al_len(b))):
         return None
+    elif al_num_eq(al_len(a), 0):
+        return True
+    else:
+        return al_map_fold((lambda ok, k, va: ((al_bool((k in b)) and al_bool(al_num_eq(va, b.get(k)))) if al_truthy(ok) else None)), True, a)
 
 # Exact equality of two AArch64 GC-root abstract states.
 # local
@@ -3756,30 +3369,14 @@ def xav_a64_gc_st_eq_p(a: list[Any], b: list[Any]) -> bool:
                                                     (
                                                         (
                                                             (
-                                                                (
-                                                                    (
-                                                                        (
-                                                                            (
-                                                                                xav_a64_gc_imap_eq_p(map_keys(al_at(a, 15)), al_at(a, 15), al_at(b, 15))
-                                                                                if al_num_eq(al_len(al_at(a, 15)), al_len(al_at(b, 15)))
-                                                                                else None
-                                                                            )
-                                                                            if al_truthy(xav_a64_gc_imap_eq_p(map_keys(al_at(a, 11)), al_at(a, 11), al_at(b, 11)))
-                                                                            else None
-                                                                        )
-                                                                        if al_num_eq(al_len(al_at(a, 11)), al_len(al_at(b, 11)))
-                                                                        else None
-                                                                    )
-                                                                    if al_truthy(xav_a64_gc_imap_eq_p(map_keys(al_at(a, 9)), al_at(a, 9), al_at(b, 9)))
-                                                                    else None
-                                                                )
-                                                                if al_num_eq(al_len(al_at(a, 9)), al_len(al_at(b, 9)))
+                                                                xav_a64_gc_imap_eq_p(al_at(a, 15), al_at(b, 15))
+                                                                if al_truthy(xav_a64_gc_imap_eq_p(al_at(a, 11), al_at(b, 11)))
                                                                 else None
                                                             )
-                                                            if al_truthy(xav_a64_gc_imap_eq_p(map_keys(al_at(a, 8)), al_at(a, 8), al_at(b, 8)))
+                                                            if al_truthy(xav_a64_gc_imap_eq_p(al_at(a, 9), al_at(b, 9)))
                                                             else None
                                                         )
-                                                        if al_num_eq(al_len(al_at(a, 8)), al_len(al_at(b, 8)))
+                                                        if al_truthy(xav_a64_gc_imap_eq_p(al_at(a, 8), al_at(b, 8)))
                                                         else None
                                                     )
                                                     if al_num_eq(al_at(a, 14), al_at(b, 14))
@@ -3847,13 +3444,11 @@ def xav_a64_gc_rec_csroot(rs: int, w: int, cd: int, csl: XaiIntIntMap) -> XaiInt
 
 # Invalidate any `cs-slot` entry whose saved offset overlaps `[lo, hi)`.
 # local
-def xav_a64_gc_inval_cs(ks: list[Any], csl: XaiIntIntMap, lo: int, hi: int) -> XaiIntIntMap:
-    if (ks is None):
+def xav_a64_gc_inval_cs(csl: XaiIntIntMap, lo: int, hi: int) -> XaiIntIntMap:
+    if al_num_eq(al_len(csl), 0):
         return csl
     else:
-        r = head(ks)
-        w = csl.get(r)
-        return xav_a64_gc_inval_cs(tail(ks), (map_del(csl, r) if ((w < hi) and (al_wrap((w + 8)) > lo)) else csl), lo, hi)
+        return al_map_fold((lambda acc, r, w: (map_del(acc, r) if ((w < hi) and (al_wrap((w + 8)) > lo)) else acc)), csl, csl)
 
 # Compute post-call `xav-a64-gc-mk` state after checking R1/R4 at a `bl`/`blr` instruction `ins`.
 # local
@@ -3916,8 +3511,26 @@ def xav_a64_gc_step_call(ins: list[Any], st: list[Any], meta_ngc: int, sn: XaiSt
         nfx1 = (al_at(st, 5) & (262143 ^ -1))
         pfix0 = (al_at(st, 14) & (262143 ^ -1))
         fxv_ret = (al_equal(tgt, "rt_b_vec_ref") and al_bool(al_num_eq(al_map_get_or(al_at(st, 15), 600, 0), 1)))
+        u60_ret = (
+            (
+                al_equal(tgt, "rt_w1d_u64_to_val") or
+                (
+                    al_equal(tgt, "rt_u64_to_val") or
+                    (al_equal(tgt, "rt_w1d_i64_to_val") or al_equal(tgt, "rt_i64_to_val"))
+                )
+            ) and
+            al_bool((not al_num_eq((al_map_get_or(al_at(st, 15), 134, 0) & 1), 0)))
+        )
+        lfm = (al_map_get_or(lf, tgt, 0) if stringp(tgt) else 0)
         fmask = (
-            ((1 if (al_truthy(fxv_ret) or al_truthy(xav_a64_gc_rt_fix_ret_p(tgt))) else 0) | (al_map_get_or(lf, tgt, 0) & 255))
+            ((
+                1
+                if (al_truthy(fxv_ret) or
+                    al_truthy(u60_ret) or
+                    al_truthy(xav_a64_gc_rt_fix_ret_p(tgt)) or
+                    (al_equal(tgt, "rt_arena_exit") and al_truthy(xav_a64_gc_reg_pfix_p(0, al_at(st, 14)))))
+                else 0
+            ) | (lfm & 255))
             if stringp(tgt)
             else 0
         )
@@ -3927,10 +3540,30 @@ def xav_a64_gc_step_call(ins: list[Any], st: list[Any], meta_ngc: int, sn: XaiSt
             if al_truthy(is_gc)
             else (al_at(st, 6) & (262143 ^ -1))
         )
-        mvp = (fmask & 254)
-        om0 = xav_a64_gc_om_call_keep(map_keys(al_at(st, 15)), al_at(st, 15), {})
+        mvp = ((lfm >> 11) & 254)
+        om_pre = al_at(st, 15)
+        om0 = xav_a64_gc_om_call_keep(om_pre)
         om1 = (map_put(om0, 129, mvp) if (mvp > 0) else om0)
-        return (True, xav_a64_gc_mk(al_at(st, 0), fr, al_at(st, 2), hn, rr1, nfx1, am1, 0, sl, {}, cd, csl, 0, -2, pfix1, om1), "")
+        om2 = (
+            map_put(om1, 600, 5)
+            if (al_num_eq((fmask & 1), 0) and (not al_num_eq((lfm & 512), 0)))
+            else om1
+        )
+        om3 = (
+            (
+                lambda sl0:
+                    (
+                        lambda cs0:
+                            (
+                                lambda oa:
+                                    (map_put(oa, 862, cs0) if (not al_num_eq(cs0, 0)) else oa)
+                            )((map_put(om2, 861, sl0) if (sl0 < 0) else om2))
+                    )((xav_a64_gc_expand_copies(om_pre, 1, 1) & 66584576))
+            )(al_map_get_or(om_pre, 512, 0))
+            if (not al_num_eq((lfm & 1024), 0))
+            else om2
+        )
+        return (True, xav_a64_gc_mk(al_at(st, 0), fr, al_at(st, 2), hn, rr1, nfx1, am1, 0, sl, {}, cd, csl, 0, -2, pfix1, om3), "")
 
 # Step a stack store instruction `ins` (via register `base`) on `x29`-relative span `[lo, hi)`, checking R2/R3/R4 and updating `hdr-n`/`slot-st`/`cs-slot`.
 # local
@@ -3971,16 +3604,22 @@ def xav_a64_gc_step_stk_store(ins: list[Any], st: list[Any], base: int, lo: int,
         return (None, st, (fn_name + "@" + str(idx) + ": R3/R4 violation: non-64-bit/FP write corrupts GC frame header [x29-8]"))
     elif (al_truthy(is_q) or al_truthy(is_fp) or al_truthy(is_narrow) or al_truthy(unaligned)):
         sl1 = xav_a64_gc_set_span(xav_align_down_8(lo), hi, (1 if ((not al_truthy(unaligned)) and al_truthy(vn_ok)) else 2), sl)
-        csl1 = xav_a64_gc_inval_cs(map_keys(csl), csl, lo, hi)
-        om1 = xav_a64_gc_orrm_kill_stk(map_keys(al_at(st, 15)), al_at(st, 15), lo, hi)
+        csl1 = xav_a64_gc_inval_cs(csl, lo, hi)
+        om1 = xav_a64_gc_orrm_kill_stk(al_at(st, 15), lo, hi)
         return (True, xav_a64_gc_mk(al_at(st, 0), al_at(st, 1), al_at(st, 2), hn, rr, al_at(st, 5), al_at(st, 6), al_at(st, 7), sl1, cs, cd, csl1, al_at(st, 12), al_at(st, 13), al_at(st, 14), om1), "")
     elif al_eq(op, sym("stp-off")):
         r0 = xav_i1(ins)
         r1 = xav_i2(ins)
         pf = al_at(st, 14)
         om_in = al_at(st, 15)
-        k0 = (3 if al_truthy(xav_a64_gc_reg_pfix_p(r0, pf)) else (4 if ((r0 >= 0) and (r0 < 31) and al_num_eq(al_map_get_or(om_in, al_wrap((600 + r0)), 0), 1)) else (1 if al_truthy(xav_a64_gc_reg_tag_p(r0, rr)) else 2)))
-        k1 = (3 if al_truthy(xav_a64_gc_reg_pfix_p(r1, pf)) else (4 if ((r1 >= 0) and (r1 < 31) and al_num_eq(al_map_get_or(om_in, al_wrap((600 + r1)), 0), 1)) else (1 if al_truthy(xav_a64_gc_reg_tag_p(r1, rr)) else 2)))
+        k0 = (3 if al_truthy(xav_a64_gc_reg_pfix_p(r0, pf)) else (4 if ((r0 >= 0) and (r0 < 31) and al_num_eq(al_map_get_or(om_in, al_wrap((600 + r0)), 0), 1)) else (5 if ((r0 >= 0) and
+            (r0 < 31) and
+            (al_num_eq(al_map_get_or(om_in, al_wrap((600 + r0)), 0), 5) or
+                al_num_eq(al_map_get_or(cs, r0, -1), 7))) else (1 if al_truthy(xav_a64_gc_reg_tag_p(r0, rr)) else 2))))
+        k1 = (3 if al_truthy(xav_a64_gc_reg_pfix_p(r1, pf)) else (4 if ((r1 >= 0) and (r1 < 31) and al_num_eq(al_map_get_or(om_in, al_wrap((600 + r1)), 0), 1)) else (5 if ((r1 >= 0) and
+            (r1 < 31) and
+            (al_num_eq(al_map_get_or(om_in, al_wrap((600 + r1)), 0), 5) or
+                al_num_eq(al_map_get_or(cs, r1, -1), 7))) else (1 if al_truthy(xav_a64_gc_reg_tag_p(r1, rr)) else 2))))
         hdr_at1 = (
             al_bool(al_num_eq(al_wrap((lo + 8)), -8)) and
             (al_bool(al_num_eq(base, 29)) or al_bool((hn >= 0)))
@@ -3998,7 +3637,7 @@ def xav_a64_gc_step_stk_store(ins: list[Any], st: list[Any], base: int, lo: int,
         if al_truthy(bad_hdr):
             return (None, st, (fn_name + "@" + str(idx) + ": R3/R4 violation: non-constant or invalid GC frame header store to [x29-8]"))
         else:
-            csl0 = xav_a64_gc_inval_cs(map_keys(csl), csl, lo, hi)
+            csl0 = xav_a64_gc_inval_cs(csl, lo, hi)
             csl1 = xav_a64_gc_rec_csroot(r0, lo, cd, csl0)
             csl2 = (
                 csl1
@@ -4012,7 +3651,7 @@ def xav_a64_gc_step_stk_store(ins: list[Any], st: list[Any], base: int, lo: int,
             )
             sl1 = map_put(sl0, lo, k0)
             sl2 = (sl1 if (al_truthy(hdr_at1) and (nhn >= 0)) else map_put(sl1, al_wrap((lo + 8)), k1))
-            om0 = xav_a64_gc_orrm_kill_stk(map_keys(al_at(st, 15)), al_at(st, 15), lo, hi)
+            om0 = xav_a64_gc_orrm_kill_stk(al_at(st, 15), lo, hi)
             om1 = (
                 map_put(om0, al_wrap((r0 + 512)), lo)
                 if ((r0 >= 0) and (r0 < 31) and (lo <= -16) and (not al_num_eq(r0, r1)))
@@ -4031,7 +3670,10 @@ def xav_a64_gc_step_stk_store(ins: list[Any], st: list[Any], base: int, lo: int,
         rs = xav_i1(ins)
         pf = al_at(st, 14)
         om_in = al_at(st, 15)
-        ks = (3 if al_truthy(xav_a64_gc_reg_pfix_p(rs, pf)) else (4 if ((rs >= 0) and (rs < 31) and al_num_eq(al_map_get_or(om_in, al_wrap((600 + rs)), 0), 1)) else (1 if al_truthy(xav_a64_gc_reg_tag_p(rs, rr)) else 2)))
+        ks = (3 if al_truthy(xav_a64_gc_reg_pfix_p(rs, pf)) else (4 if ((rs >= 0) and (rs < 31) and al_num_eq(al_map_get_or(om_in, al_wrap((600 + rs)), 0), 1)) else (5 if ((rs >= 0) and
+            (rs < 31) and
+            (al_num_eq(al_map_get_or(om_in, al_wrap((600 + rs)), 0), 5) or
+                al_num_eq(al_map_get_or(cs, rs, -1), 7))) else (1 if al_truthy(xav_a64_gc_reg_tag_p(rs, rr)) else 2))))
         is_hdr = (al_bool(al_num_eq(lo, -8)) and (al_bool(al_num_eq(base, 29)) or al_bool((hn >= 0))))
         hconst = ((0 if al_num_eq(rs, 31) else (cs.get(rs) if (rs in cs) else -2)) if al_truthy(is_hdr) else -1)
         bad_hdr = (
@@ -4046,7 +3688,7 @@ def xav_a64_gc_step_stk_store(ins: list[Any], st: list[Any], base: int, lo: int,
         if al_truthy(bad_hdr):
             return (None, st, (fn_name + "@" + str(idx) + ": R3/R4 violation: non-constant or invalid GC frame header store to [x29-8]"))
         else:
-            csl0 = xav_a64_gc_inval_cs(map_keys(csl), csl, lo, hi)
+            csl0 = xav_a64_gc_inval_cs(csl, lo, hi)
             csl1 = (csl0 if (al_truthy(is_hdr) and (nhn >= 0)) else xav_a64_gc_rec_csroot(rs, lo, cd, csl0))
             sl0 = (
                 xav_a64_gc_init_slots(-16, al_wrap((-8 * al_wrap((nhn + 1)))), sl)
@@ -4054,49 +3696,69 @@ def xav_a64_gc_step_stk_store(ins: list[Any], st: list[Any], base: int, lo: int,
                 else sl
             )
             sl1 = (sl0 if (al_truthy(is_hdr) and (nhn >= 0)) else map_put(sl0, lo, ks))
-            om0 = xav_a64_gc_orrm_kill_stk(map_keys(al_at(st, 15)), al_at(st, 15), lo, hi)
-            om1 = (
+            om0 = xav_a64_gc_orrm_kill_stk(al_at(st, 15), lo, hi)
+            om1a = (
                 map_put(om0, al_wrap((rs + 512)), lo)
                 if ((not (al_truthy(is_hdr) and (nhn >= 0))) and (rs >= 0) and (rs < 31) and (lo <= -16))
                 else om0
+            )
+            om1b = (
+                map_put(om1a, 145, lo)
+                if (al_num_eq(al_map_get_or(om1a, 144, 0), 1) and
+                    (lo <= -16) and
+                    al_num_eq((lo & 7), 0) and
+                    al_num_eq(rs, al_map_get_or(om1a, 143, -1)))
+                else om1a
+            )
+            om1 = (
+                map_put(om1b, 146, lo)
+                if (al_num_eq(al_map_get_or(om1b, 144, 0), 1) and
+                    (lo <= -16) and
+                    al_num_eq((lo & 7), 0) and
+                    al_num_eq(rs, al_map_get_or(om1b, 142, -1)))
+                else om1b
             )
             return (True, xav_a64_gc_mk(al_at(st, 0), al_at(st, 1), al_at(st, 2), nhn, rr, al_at(st, 5), al_at(st, 6), al_at(st, 7), sl1, cs, cd, csl1, al_at(st, 12), al_at(st, 13), al_at(st, 14), om1), "")
 
 # Invalidate all stack-slot copy aliases (`om[512+r]`) and slot tag-tests (`om[800+r]`, `om[850]`, `om[900+r]`).
 # local
-def xav_a64_gc_orrm_kill_all_stk(ks: list[Any], om: XaiIntIntMap) -> XaiIntIntMap:
-    if (ks is None):
+def xav_a64_gc_orrm_kill_all_stk(om: XaiIntIntMap) -> XaiIntIntMap:
+    if al_num_eq(al_len(om), 0):
         return om
     else:
-        k = head(ks)
-        return xav_a64_gc_orrm_kill_all_stk(tail(ks), (
-            map_del(om, k)
+        return al_map_fold((lambda acc, k, _v: (
+            map_del(acc, k)
             if (((k >= 512) and (k < 543)) or
                 ((k >= 800) and (k < 831)) or
                 al_num_eq(k, 850) or
+                al_num_eq(k, 861) or
+                al_num_eq(k, 863) or
+                al_num_eq(k, 145) or
+                al_num_eq(k, 146) or
                 ((k >= 900) and (k < 931)))
-            else om
-        ))
+            else acc
+        )), om, om)
 
 # Invalidate any stack-slot copy alias (`om[512+r]`) or slot tag-test (`om[800+r]`, `om[850]`, `om[900+r]`) overlapping `[lo, hi)`.
 # local
-def xav_a64_gc_orrm_kill_stk(ks: list[Any], om: XaiIntIntMap, lo: int, hi: int) -> XaiIntIntMap:
-    if (ks is None):
+def xav_a64_gc_orrm_kill_stk(om: XaiIntIntMap, lo: int, hi: int) -> XaiIntIntMap:
+    if al_num_eq(al_len(om), 0):
         return om
     else:
-        k = head(ks)
-        w = om.get(k)
-        hit = (
-            (
-                (al_bool((k >= 512)) and al_bool((k < 543))) or
-                (
-                    (al_bool((k >= 800)) and al_bool((k < 831))) or
-                    (al_bool(al_num_eq(k, 850)) or (al_bool((k >= 900)) and al_bool((k < 931))))
-                )
-            ) and
-            (al_bool((w < hi)) and al_bool((al_wrap((w + 8)) > lo)))
-        )
-        return xav_a64_gc_orrm_kill_stk(tail(ks), (map_del(om, k) if al_truthy(hit) else om), lo, hi)
+        return al_map_fold((lambda acc, k, w: (
+            map_del(acc, k)
+            if ((((k >= 512) and (k < 543)) or
+                    ((k >= 800) and (k < 831)) or
+                    al_num_eq(k, 850) or
+                    al_num_eq(k, 861) or
+                    al_num_eq(k, 863) or
+                    al_num_eq(k, 145) or
+                    al_num_eq(k, 146) or
+                    ((k >= 900) and (k < 931))) and
+                (w < hi) and
+                (al_wrap((w + 8)) > lo))
+            else acc
+        )), om, om)
 
 # Apply a GPR write of destination `rd` with `(is-tag is-nfx is-pfix is-alloc cval cfxm cinv)` to `st`.
 # When `cfxm == 0` and `cinv == -2` (no new tag-test produced), preserve an existing GPR-held tag-test (`st[13] >= 0`)
@@ -4120,7 +3782,7 @@ def xav_a64_gc_upd_gpr(st: list[Any], rd: int, is_tag: bool, is_nfx: bool, is_pf
             if ((rd >= 19) and (rd <= 22))
             else al_at(st, 10)
         )
-        om = xav_a64_gc_orrm_kill(map_keys(al_at(st, 15)), al_at(st, 15), xav_bit(rd))
+        om = xav_a64_gc_orrm_kill(al_at(st, 15), xav_bit(rd))
         keep_gpr_ci = (
             al_bool(al_num_eq(cfxm, 0)) and
             (
@@ -4154,7 +3816,10 @@ def xav_a64_gc_step_ldx(ins: list[Any], st0: list[Any]) -> list[Any]:
         tag_p = ((
             True
             if (w >= 16)
-            else (al_bool(al_num_eq(sk, 1)) or (al_bool(al_num_eq(sk, 3)) or al_bool(al_num_eq(sk, 4))))
+            else (
+                al_bool(al_num_eq(sk, 1)) or
+                (al_bool(al_num_eq(sk, 3)) or (al_bool(al_num_eq(sk, 4)) or al_bool(al_num_eq(sk, 5))))
+            )
         ) if al_truthy(is_fp) else ((
             (al_bool((off >= 232)) and al_bool((off < 264))) or
             (al_bool((off >= 512)) and al_bool((off < 8704)))
@@ -4169,25 +3834,51 @@ def xav_a64_gc_step_ldx(ins: list[Any], st0: list[Any]) -> list[Any]:
                     (base >= 0) and
                     (base < 31) and
                     al_num_eq(al_map_get_or(om, al_wrap((600 + base)), 0), 3))
-                else (
+                else al_or(
                     (
                         (
                             (
                                 (
-                                    lambda ek, em:
-                                        (al_bool((ek < 52)) and al_bool((not al_num_eq((em & xav_bit(ek)), 0))))
-                                )((al_wrap((off - 512)) >> 3), al_map_get_or(om, 128, 0))
-                                if al_num_eq((off & 7), 0)
+                                    (
+                                        (
+                                            lambda ck, cm:
+                                                (al_bool((ck < 52)) and al_bool((not al_num_eq((cm & xav_bit(ck)), 0))))
+                                        )((al_wrap((off - 36)) >> 3), al_map_get_or(om, al_wrap((950 + base)), 0))
+                                        if al_num_eq((al_wrap((off - 36)) & 7), 0)
+                                        else None
+                                    )
+                                    if (off >= 36)
+                                    else None
+                                )
+                                if (base < 31)
                                 else None
                             )
-                            if (off < 928)
+                            if (base >= 0)
                             else None
                         )
-                        if (off >= 512)
+                        if (not al_truthy(is_fp))
+                        else None
+                    ),
+                    lambda: (
+                        (
+                            (
+                                (
+                                    (
+                                        lambda ek, em:
+                                            (al_bool((ek < 52)) and al_bool((not al_num_eq((em & xav_bit(ek)), 0))))
+                                    )((al_wrap((off - 512)) >> 3), al_map_get_or(om, 128, 0))
+                                    if al_num_eq((off & 7), 0)
+                                    else None
+                                )
+                                if (off < 928)
+                                else None
+                            )
+                            if (off >= 512)
+                            else None
+                        )
+                        if al_num_eq(base, 28)
                         else None
                     )
-                    if al_num_eq(base, 28)
-                    else None
                 )
             )
         )
@@ -4202,7 +3893,7 @@ def xav_a64_gc_step_ldx(ins: list[Any], st0: list[Any]) -> list[Any]:
             )
         )
         s1 = xav_a64_gc_upd_gpr(st0, rd, tag_p, None, pf_p, None, None, (al_at(st0, 12) if al_truthy(keep_ci) else 0), (al_at(st0, 13) if al_truthy(keep_ci) else -2))
-        s2 = (map_put(s1, 15, map_put(al_at(s1, 15), al_wrap((600 + rd)), 1)) if (al_truthy(is_fp) and (w < 16) and al_num_eq(sk, 4) and (rd >= 0) and (rd < 31)) else (map_put(s1, 15, map_put(al_at(s1, 15), al_wrap((600 + rd)), al_wrap((10 + base)))) if ((not al_truthy(is_fp)) and
+        s2 = (map_put(s1, 15, map_put(al_at(s1, 15), al_wrap((600 + rd)), 1)) if (al_truthy(is_fp) and (w < 16) and al_num_eq(sk, 4) and (rd >= 0) and (rd < 31)) else (map_put(s1, 15, map_put(al_at(s1, 15), al_wrap((600 + rd)), 5)) if (al_truthy(is_fp) and (w < 16) and al_num_eq(sk, 5) and (rd >= 0) and (rd < 31)) else (map_put(s1, 15, map_put(al_at(s1, 15), al_wrap((600 + rd)), al_wrap((10 + base)))) if ((not al_truthy(is_fp)) and
             (not al_num_eq(base, 28)) and
             al_num_eq(off, 3) and
             (base >= 0) and
@@ -4210,9 +3901,22 @@ def xav_a64_gc_step_ldx(ins: list[Any], st0: list[Any]) -> list[Any]:
             al_num_eq(al_map_get_or(om, al_wrap((600 + base)), 0), 1) and
             (rd >= 0) and
             (rd < 31) and
-            (not al_num_eq(rd, base))) else s1))
+            (not al_num_eq(rd, base))) else s1)))
         if (al_truthy(is_fp) and (w <= -16) and al_num_eq((w & 7), 0) and (rd >= 0) and (rd < 31)):
-            return map_put(s2, 15, map_put(al_at(s2, 15), al_wrap((rd + 512)), w))
+            m0 = map_put(al_at(s2, 15), al_wrap((rd + 512)), w)
+            m1 = (
+                map_put(m0, 143, rd)
+                if (al_num_eq(al_map_get_or(m0, 144, 0), 1) and al_num_eq(w, al_map_get_or(m0, 145, 0)))
+                else m0
+            )
+            m2 = (
+                map_put(m1, 142, rd)
+                if (al_num_eq(al_map_get_or(m1, 144, 0), 1) and al_num_eq(w, al_map_get_or(m1, 146, 0)))
+                else m1
+            )
+            return map_put(s2, 15, m2)
+        elif (al_truthy(al_at(st0, 1)) and al_truthy(is_fp) and al_num_eq(w, 0) and (rd >= 0) and (rd < 31)):
+            return map_put(s2, 15, map_put(al_at(s2, 15), 152, rd))
         else:
             return s2
 
@@ -4319,13 +4023,27 @@ def xav_a64_gc_step_gpr_alu(ins: list[Any], st0: list[Any]) -> list[Any]:
         else:
             is_pf = (xav_a64_gc_reg_pfix_p(r2, pfix) if al_truthy(xav_a64_gc_reg_pfix_p(r1, pfix)) else None)
             inm0 = (((xav_bit(r1) | al_map_get_or(om, r1, 0)) if ((r1 >= 0) and (r1 < 31)) else 0) | ((xav_bit(r2) | al_map_get_or(om, r2, 0)) if ((r2 >= 0) and (r2 < 31)) else 0))
-            inm1 = (0 if al_num_eq(inm0, 0) else xav_a64_gc_expand_copies(map_keys(om), om, inm0, inm0))
+            inm1 = (0 if al_num_eq(inm0, 0) else xav_a64_gc_expand_copies(om, inm0, inm0))
             inm = ((inm1 & (xav_bit(rd) ^ -1)) if ((rd >= 0) and (rd < 31)) else inm1)
+            t1 = (al_map_get_or(om, al_wrap((700 + r1)), 0) if ((r1 >= 0) and (r1 < 31)) else 0)
+            t2 = (al_map_get_or(om, al_wrap((700 + r2)), 0) if ((r2 >= 0) and (r2 < 31)) else 0)
+            tm0 = ((t1 | t2) if ((not al_num_eq(t1, 0)) and (not al_num_eq(t2, 0))) else 0)
+            tm = ((tm0 & (xav_bit(rd) ^ -1)) if ((rd >= 0) and (rd < 31)) else tm0)
             s1 = xav_a64_gc_upd_gpr(st0, rd, is_pf, None, is_pf, None, None, 0, -2)
-            if ((rd >= 0) and (rd < 31) and (not al_num_eq(inm, 0))):
-                return map_put(s1, 15, map_put(al_at(s1, 15), rd, inm))
-            else:
+            om1 = (
+                map_put(al_at(s1, 15), rd, inm)
+                if ((rd >= 0) and (rd < 31) and (not al_num_eq(inm, 0)))
+                else al_at(s1, 15)
+            )
+            om2 = (
+                map_put(om1, al_wrap((700 + rd)), tm)
+                if ((rd >= 0) and (rd < 31) and (not al_num_eq(tm, 0)))
+                else om1
+            )
+            if al_eq(om2, al_at(s1, 15)):
                 return s1
+            else:
+                return map_put(s1, 15, om2)
     elif (al_eq(op, sym("orr-bm")) or
         al_eq(op, sym("eor-bm")) or
         al_eq(op, sym("orr-bm0")) or
@@ -4380,7 +4098,7 @@ def xav_a64_gc_step_gpr_alu(ins: list[Any], st0: list[Any]) -> list[Any]:
                 else s1
             )
             if (al_eq(op, sym("adds-r")) or al_eq(op, sym("subs-r"))):
-                return map_put(s2, 15, map_del(map_del(map_del(al_at(s2, 15), 131), 640), 850))
+                return map_put(s2, 15, xav_a64_gc_kill_nzcv_om(al_at(s2, 15)))
             else:
                 return s2
     elif al_eq(op, sym("ldr-rx")):
@@ -4420,7 +4138,10 @@ def xav_a64_gc_step_gpr_alu(ins: list[Any], st0: list[Any]) -> list[Any]:
                 (
                     True
                     if (w0 >= 16)
-                    else (al_bool(al_num_eq(sk0, 1)) or (al_bool(al_num_eq(sk0, 3)) or al_bool(al_num_eq(sk0, 4))))
+                    else (
+                        al_bool(al_num_eq(sk0, 1)) or
+                        (al_bool(al_num_eq(sk0, 3)) or (al_bool(al_num_eq(sk0, 4)) or al_bool(al_num_eq(sk0, 5))))
+                    )
                 )
                 if al_truthy(is_fp)
                 else True
@@ -4429,7 +4150,10 @@ def xav_a64_gc_step_gpr_alu(ins: list[Any], st0: list[Any]) -> list[Any]:
                 (
                     True
                     if (w1 >= 16)
-                    else (al_bool(al_num_eq(sk1, 1)) or (al_bool(al_num_eq(sk1, 3)) or al_bool(al_num_eq(sk1, 4))))
+                    else (
+                        al_bool(al_num_eq(sk1, 1)) or
+                        (al_bool(al_num_eq(sk1, 3)) or (al_bool(al_num_eq(sk1, 4)) or al_bool(al_num_eq(sk1, 5))))
+                    )
                 )
                 if al_truthy(is_fp)
                 else True
@@ -4438,21 +4162,18 @@ def xav_a64_gc_step_gpr_alu(ins: list[Any], st0: list[Any]) -> list[Any]:
             p1 = ((al_bool((w1 < 16)) and al_bool(al_num_eq(sk1, 3))) if al_truthy(is_fp) else None)
             s1 = xav_a64_gc_upd_gpr(xav_a64_gc_upd_gpr(st0, r0, t0, None, p0, None, None, 0, -2), r1, t1, None, p1, None, None, 0, -2)
             om0 = al_at(s1, 15)
-            om0a = (
-                map_put(om0, al_wrap((600 + r0)), 1)
-                if (al_truthy(is_fp) and
-                    (w0 < 16) and
-                    al_num_eq(sk0, 4) and
-                    (r0 >= 0) and
-                    (r0 < 31) and
-                    (not al_num_eq(r0, r1)))
-                else om0
-            )
-            om0b = (
-                map_put(om0a, al_wrap((600 + r1)), 1)
-                if (al_truthy(is_fp) and (w1 < 16) and al_num_eq(sk1, 4) and (r1 >= 0) and (r1 < 31))
-                else om0a
-            )
+            om0a = (map_put(om0, al_wrap((600 + r0)), 1) if (al_truthy(is_fp) and
+                (w0 < 16) and
+                al_num_eq(sk0, 4) and
+                (r0 >= 0) and
+                (r0 < 31) and
+                (not al_num_eq(r0, r1))) else (map_put(om0, al_wrap((600 + r0)), 5) if (al_truthy(is_fp) and
+                (w0 < 16) and
+                al_num_eq(sk0, 5) and
+                (r0 >= 0) and
+                (r0 < 31) and
+                (not al_num_eq(r0, r1))) else om0))
+            om0b = (map_put(om0a, al_wrap((600 + r1)), 1) if (al_truthy(is_fp) and (w1 < 16) and al_num_eq(sk1, 4) and (r1 >= 0) and (r1 < 31)) else (map_put(om0a, al_wrap((600 + r1)), 5) if (al_truthy(is_fp) and (w1 < 16) and al_num_eq(sk1, 5) and (r1 >= 0) and (r1 < 31)) else om0a))
             om1 = (
                 map_put(om0b, al_wrap((r0 + 512)), w0)
                 if (al_truthy(is_fp) and
@@ -4483,18 +4204,28 @@ def xav_a64_gc_step_gpr_alu(ins: list[Any], st0: list[Any]) -> list[Any]:
             return map_put(s1, 15, om3)
     else:
         wm = (xav_a64_gpr_write_mask(ins) & 1073741823)
+        clob_f = xav_a64_csp_clob_flags_p(op)
+        cinv0 = al_at(st0, 13)
+        cfxm0 = al_at(st0, 12)
         if al_num_eq(wm, 0):
-            if ((al_at(st0, 13) < 0) and (not al_num_eq(al_at(st0, 12), 0))):
-                return xav_a64_gc_mk(al_at(st0, 0), al_at(st0, 1), al_at(st0, 2), al_at(st0, 3), rr, nfx, am, al_at(st0, 7), al_at(st0, 8), cs, al_at(st0, 10), al_at(st0, 11), 0, -2, pfix, map_del(om, 850))
+            if (al_truthy(clob_f) or ((cinv0 < 0) and (not al_num_eq(cfxm0, 0)))):
+                return xav_a64_gc_mk(al_at(st0, 0), al_at(st0, 1), al_at(st0, 2), al_at(st0, 3), rr, nfx, am, al_at(st0, 7), al_at(st0, 8), cs, al_at(st0, 10), al_at(st0, 11), (cfxm0 if (cinv0 >= 0) else 0), (cinv0 if (cinv0 >= 0) else -2), pfix, (xav_a64_gc_kill_nzcv_om(om) if al_truthy(clob_f) else map_del(om, 850)))
             else:
                 return st0
         else:
-            cinv0 = al_at(st0, 13)
-            cfxm0 = al_at(st0, 12)
             keep_gpr_ci = (al_bool((cinv0 >= 0)) and al_bool(al_num_eq((wm & (xav_bit(cinv0) | cfxm0)), 0)))
             ncfxm = (cfxm0 if al_truthy(keep_gpr_ci) else 0)
             ncinv = (cinv0 if al_truthy(keep_gpr_ci) else -2)
-            return xav_a64_gc_mk(al_at(st0, 0), al_at(st0, 1), al_at(st0, 2), al_at(st0, 3), (rr | wm), (nfx & (wm ^ -1)), (am & (wm ^ -1)), al_at(st0, 7), al_at(st0, 8), xav_a64_gc_del_mask(map_keys(cs), cs, wm), (al_at(st0, 10) | ((wm >> 19) & 15)), al_at(st0, 11), ncfxm, ncinv, (pfix & (wm ^ -1)), map_del(xav_a64_gc_orrm_kill(map_keys(om), om, wm), 850))
+            om1 = xav_a64_gc_orrm_kill(om, wm)
+            return xav_a64_gc_mk(al_at(st0, 0), al_at(st0, 1), al_at(st0, 2), al_at(st0, 3), (rr | wm), (nfx & (wm ^ -1)), (am & (wm ^ -1)), al_at(st0, 7), al_at(st0, 8), xav_a64_gc_del_mask(cs, wm), (al_at(st0, 10) | ((wm >> 19) & 15)), al_at(st0, 11), ncfxm, ncinv, (pfix & (wm ^ -1)), (xav_a64_gc_kill_nzcv_om(om1) if al_truthy(clob_f) else map_del(om1, 850)))
+
+# Delete all NZCV-derived proof keys (`131`, `138`, `140`, `147`, `148`, `640`, `850`, `863`) from `om` on any flag-writing op.
+# local
+def xav_a64_gc_kill_nzcv_om(om: XaiIntIntMap) -> XaiIntIntMap:
+    if al_num_eq(al_len(om), 0):
+        return om
+    else:
+        return map_del(map_del(map_del(map_del(map_del(map_del(map_del(map_del(om, 131), 138), 140), 147), 148), 640), 850), 863)
 
 # Step `csinc`/`csinv` for AArch64 R1-R4 GC-root verification: proves a GC-safe tagged result only when `r2` holds an
 # exact tracked 48-bit constant whose transformed value (`v2 + 1` or `~v2`) passes `xav-a64-gc-const-tag-p` alongside tagged `r1`.
@@ -4523,6 +4254,224 @@ def xav_a64_gc_step_csop(op: str, ins: list[Any], st0: list[Any]) -> list[Any]:
             else None
         )
         return xav_a64_gc_upd_gpr(st0, rd, is_tag, is_nfx, is_pf, None, None, 0, -2)
+
+# Step `(csel rd r1 r2 cc)` for AArch64 GC-root R1-R4 verification (MV receive, NZCV tag-guard polarity, `nil|fix`, and `pred0-fix`).
+# local
+def xav_a64_gc_step_csel(ins: list[Any], st0: list[Any]) -> list[Any]:
+    rd = xav_i1(ins)
+    r1 = xav_i2(ins)
+    r2 = xav_i3(ins)
+    cc = xav_i4(ins)
+    if (not (al_truthy(fixnump(rd)) and al_truthy(fixnump(r1)) and al_truthy(fixnump(r2)))):
+        return st0
+    else:
+        rr = al_at(st0, 4)
+        nfx = al_at(st0, 5)
+        am = al_at(st0, 6)
+        cs = al_at(st0, 9)
+        pfix = al_at(st0, 14)
+        om = al_at(st0, 15)
+        mv_keep = (
+            (
+                (
+                    (
+                        (
+                            (
+                                al_or(
+                                    xav_a64_gc_reg_pfix_p(r2, pfix),
+                                    lambda: (
+                                        (
+                                            (
+                                                lambda c2:
+                                                    (al_bool(al_num_eq(c2, 7)) or al_bool(al_num_eq(c2, 15)))
+                                            )(al_map_get_or(cs, r2, -1))
+                                            if (r2 < 31)
+                                            else None
+                                        )
+                                        if (r2 >= 0)
+                                        else None
+                                    )
+                                )
+                                if al_truthy(xav_a64_gc_reg_pfix_p(r1, pfix))
+                                else None
+                            )
+                            if (not al_num_eq((al_map_get_or(om, 129, 0) & xav_bit(r1)), 0))
+                            else None
+                        )
+                        if al_num_eq(al_map_get_or(om, 131, -1), r1)
+                        else None
+                    )
+                    if (r1 <= 7)
+                    else None
+                )
+                if (r1 >= 1)
+                else None
+            )
+            if al_equal(cc, "gt")
+            else None
+        )
+        fxm = (
+            (xav_a64_gc_expand_copies(om, al_at(st0, 12), al_at(st0, 12)) & ((am | 2080374784) ^ -1))
+            if ((al_num_eq(al_at(st0, 13), -1) or al_num_eq(al_at(st0, 13), -3)) and
+                (not al_num_eq(al_at(st0, 12), 0)))
+            else 0
+        )
+        eq_p = (al_equal(cc, "eq") or al_equal(cc, "e"))
+        ne_p = al_equal(cc, "ne")
+        r1_fx = al_or(
+            (
+                (
+                    al_bool((r1 >= 0)) and
+                    (al_bool((r1 < 26)) and al_bool((not al_num_eq((fxm & xav_bit(r1)), 0))))
+                )
+                if al_truthy(al_or(
+                    (eq_p if al_num_eq(al_at(st0, 13), -1) else None),
+                    lambda: (ne_p if al_num_eq(al_at(st0, 13), -3) else None)
+                ))
+                else None
+            ),
+            lambda: (
+                (
+                    al_bool((r1 >= 0)) and
+                    (al_bool((r1 < 31)) and al_bool(al_num_eq(al_map_get_or(om, 147, -1), r1)))
+                )
+                if al_truthy(ne_p)
+                else None
+            )
+        )
+        r2_fx = (
+            (
+                al_bool((r2 >= 0)) and
+                (al_bool((r2 < 26)) and al_bool((not al_num_eq((fxm & xav_bit(r2)), 0))))
+            )
+            if al_truthy(al_or(
+                (ne_p if al_num_eq(al_at(st0, 13), -1) else None),
+                lambda: (eq_p if al_num_eq(al_at(st0, 13), -3) else None)
+            ))
+            else None
+        )
+        is_pf = (
+            mv_keep
+            if al_truthy(mv_keep)
+            else (
+                (r2_fx if al_truthy(r2_fx) else xav_a64_gc_reg_pfix_p(r2, pfix))
+                if al_truthy((r1_fx if al_truthy(r1_fx) else xav_a64_gc_reg_pfix_p(r1, pfix)))
+                else None
+            )
+        )
+        is_tag = (
+            mv_keep
+            if al_truthy(mv_keep)
+            else (
+                (r2_fx if al_truthy(r2_fx) else xav_a64_gc_reg_tag_p(r2, rr))
+                if al_truthy((r1_fx if al_truthy(r1_fx) else xav_a64_gc_reg_tag_p(r1, rr)))
+                else None
+            )
+        )
+        is_nfx = (
+            (
+                al_or(xav_a64_gc_reg_nfx_p(r1, nfx), lambda: xav_a64_gc_reg_nfx_p(r2, nfx))
+                if (not al_truthy(is_pf))
+                else None
+            )
+            if (not al_truthy(mv_keep))
+            else None
+        )
+        nf1 = (
+            r1_fx
+            if al_truthy(r1_fx)
+            else al_or(
+                xav_a64_gc_reg_pfix_p(r1, pfix),
+                lambda: (
+                    al_bool((r1 >= 0)) and
+                    (
+                        al_bool((r1 < 31)) and
+                        (
+                            al_bool(al_num_eq(al_map_get_or(cs, r1, -1), 7)) or
+                            al_bool(al_num_eq(al_map_get_or(om, al_wrap((600 + r1)), 0), 5))
+                        )
+                    )
+                )
+            )
+        )
+        nf2 = (
+            r2_fx
+            if al_truthy(r2_fx)
+            else al_or(
+                xav_a64_gc_reg_pfix_p(r2, pfix),
+                lambda: (
+                    al_bool((r2 >= 0)) and
+                    (
+                        al_bool((r2 < 31)) and
+                        (
+                            al_bool(al_num_eq(al_map_get_or(cs, r2, -1), 7)) or
+                            al_bool(al_num_eq(al_map_get_or(om, al_wrap((600 + r2)), 0), 5))
+                        )
+                    )
+                )
+            )
+        )
+        s1 = xav_a64_gc_upd_gpr(st0, rd, is_tag, is_nfx, is_pf, None, None, 0, -2)
+        pr_csel = (
+            (
+                al_or(
+                    (
+                        (
+                            al_bool((r2 >= 0)) and
+                            (al_bool((r2 < 31)) and al_bool(al_num_eq(al_map_get_or(cs, r2, -1), 7)))
+                        )
+                        if al_truthy(eq_p)
+                        else None
+                    ),
+                    lambda: (
+                        (
+                            al_bool((r1 >= 0)) and
+                            (al_bool((r1 < 31)) and al_bool(al_num_eq(al_map_get_or(cs, r1, -1), 7)))
+                        )
+                        if al_truthy(ne_p)
+                        else None
+                    )
+                )
+                if al_num_eq(al_map_get_or(om, 140, 0), 1)
+                else None
+            )
+            if al_num_eq(rd, 0)
+            else None
+        )
+        om1a = (
+            map_put(al_at(s1, 15), al_wrap((600 + rd)), 5)
+            if ((not al_truthy(is_pf)) and al_truthy(nf1) and al_truthy(nf2) and (rd >= 0) and (rd < 31))
+            else al_at(s1, 15)
+        )
+        om1b = (map_put(om1a, 137, 1) if al_truthy(pr_csel) else om1a)
+        om1 = (
+            map_put(map_put(map_put(map_del(map_del(map_del(om1b, 144), 145), 146), 141, rd), 142, om.get(148)), 143, r1)
+            if ((not al_truthy(is_pf)) and
+                al_truthy(ne_p) and
+                (148 in om) and
+                al_truthy(xav_a64_gc_reg_pfix_p(r2, pfix)) and
+                (rd >= 0) and
+                (rd < 31) and
+                (r1 >= 0) and
+                (r1 < 31) and
+                (not al_num_eq(rd, r1)) and
+                (not al_num_eq(rd, om.get(148))))
+            else om1b
+        )
+        om2a = xav_a64_gc_csel_om(om, om1, rd, r1, r2, pfix)
+        u60 = al_map_get_or(om, 134, 0)
+        om2 = (
+            map_put(om2a, 134, (al_map_get_or(om2a, 134, 0) | xav_bit(rd)))
+            if ((rd >= 0) and
+                (rd < 31) and
+                (al_num_eq(r1, 31) or ((r1 >= 0) and (r1 < 31) and (not al_num_eq((u60 & xav_bit(r1)), 0)))) and
+                (al_num_eq(r2, 31) or ((r2 >= 0) and (r2 < 31) and (not al_num_eq((u60 & xav_bit(r2)), 0)))))
+            else om2a
+        )
+        if al_eq(om2, al_at(s1, 15)):
+            return s1
+        else:
+            return map_put(s1, 15, om2)
 
 # Step constant/move/select/immediate GPR updates for AArch64 R1-R4 value-kind verification.
 # local
@@ -4556,7 +4505,19 @@ def xav_a64_gc_step_gpr(ins: list[Any], st0: list[Any]) -> list[Any]:
                 al_bool((not al_num_eq(rd, al_at(st0, 13)))) and
                 al_bool(al_num_eq((al_at(st0, 12) & xav_bit(rd)), 0))
             )
-            return xav_a64_gc_upd_gpr(st0, rd, tag_p, (al_bool((not al_truthy(fx0))) if al_truthy(tag_p) else None), fx0, None, v, (al_at(st0, 12) if al_truthy(keep_ci) else 0), (al_at(st0, 13) if al_truthy(keep_ci) else -2))
+            s1 = xav_a64_gc_upd_gpr(st0, rd, tag_p, (al_bool((not al_truthy(fx0))) if al_truthy(tag_p) else None), fx0, None, v, (al_at(st0, 12) if al_truthy(keep_ci) else 0), (al_at(st0, 13) if al_truthy(keep_ci) else -2))
+            s2 = (
+                map_put(s1, 15, map_put(al_at(s1, 15), 134, (al_map_get_or(al_at(s1, 15), 134, 0) | xav_bit(rd))))
+                if (al_eq(op, sym("movz")) and
+                    (rd >= 0) and
+                    (rd < 31) and
+                    ((sh < 3) or (al_num_eq(sh, 3) and (imm < 4096))))
+                else s1
+            )
+            if (al_eq(op, sym("movz")) and al_num_eq(imm, 7) and al_num_eq(sh, 0) and (rd >= 0) and (rd < 31)):
+                return map_put(s2, 15, map_put(al_at(s2, 15), al_wrap((600 + rd)), 5))
+            else:
+                return s2
     elif al_eq(op, sym("movk")):
         rd = xav_i1(ins)
         imm = xav_i2(ins)
@@ -4598,10 +4559,32 @@ def xav_a64_gc_step_gpr(ins: list[Any], st0: list[Any]) -> list[Any]:
                 al_bool((rs >= 0)) and
                 (al_bool((rs < 31)) and al_bool((not al_num_eq((am & xav_bit(rs)), 0))))
             ), (0 if al_num_eq(rs, 31) else (cs.get(rs) if (rs in cs) else None)), ncfxm, ncinv)
-            s2 = (
+            s2a = (
                 map_put(s1, 15, map_put(al_at(s1, 15), al_wrap((600 + rd)), (al_at(s1, 15)).get(al_wrap((600 + rs)))))
                 if ((rd >= 0) and (rd < 31) and (rs >= 0) and (rs < 31) and (al_wrap((600 + rs)) in al_at(s1, 15)))
                 else s1
+            )
+            s2b = (
+                map_put(s2a, 15, map_put(al_at(s2a, 15), al_wrap((950 + rd)), om.get(al_wrap((950 + rs)))))
+                if ((rd >= 0) and (rd < 31) and (rs >= 0) and (rs < 31) and (al_wrap((950 + rs)) in om))
+                else s2a
+            )
+            s2c = (
+                map_put(s2b, 15, map_put(al_at(s2b, 15), 135, (al_map_get_or(al_at(s2b, 15), 135, 0) | xav_bit(rd))))
+                if ((rd >= 0) and
+                    (rd < 31) and
+                    (rs >= 0) and
+                    (rs < 31) and
+                    (not al_num_eq((al_map_get_or(om, 135, 0) & xav_bit(rs)), 0)))
+                else s2b
+            )
+            s2 = (
+                map_put(s2c, 15, map_put(al_at(s2c, 15), 134, (al_map_get_or(al_at(s2c, 15), 134, 0) | xav_bit(rd))))
+                if ((rd >= 0) and
+                    (rd < 31) and
+                    (al_num_eq(rs, 31) or
+                        ((rs >= 0) and (rs < 31) and (not al_num_eq((al_map_get_or(om, 134, 0) & xav_bit(rs)), 0)))))
+                else s2c
             )
             is_fp, boff = (
     xav_a64_gc_fp_base(rs, st0)
@@ -4615,81 +4598,7 @@ def xav_a64_gc_step_gpr(ins: list[Any], st0: list[Any]) -> list[Any]:
             else:
                 return s2
     elif al_eq(op, sym("csel")):
-        rd = xav_i1(ins)
-        r1 = xav_i2(ins)
-        r2 = xav_i3(ins)
-        cc = xav_i4(ins)
-        if (not (al_truthy(fixnump(rd)) and al_truthy(fixnump(r1)) and al_truthy(fixnump(r2)))):
-            return st0
-        else:
-            mv_keep = (
-                (
-                    (
-                        (
-                            (
-                                (xav_a64_gc_reg_tag_p(r2, rr) if al_truthy(xav_a64_gc_reg_pfix_p(r1, pfix)) else None)
-                                if (not al_num_eq((al_map_get_or(om, 129, 0) & xav_bit(r1)), 0))
-                                else None
-                            )
-                            if al_num_eq(al_map_get_or(om, 131, -1), r1)
-                            else None
-                        )
-                        if (r1 <= 7)
-                        else None
-                    )
-                    if (r1 >= 1)
-                    else None
-                )
-                if al_equal(cc, "gt")
-                else None
-            )
-            fxm = (
-                (xav_a64_gc_expand_copies(map_keys(om), om, al_at(st0, 12), al_at(st0, 12)) & ((am | 2080374784) ^ -1))
-                if (al_num_eq(al_at(st0, 13), -1) and (not al_num_eq(al_at(st0, 12), 0)))
-                else 0
-            )
-            r1_fx = (
-                (al_equal(cc, "eq") or al_equal(cc, "e")) and
-                (
-                    al_bool((r1 >= 0)) and
-                    (al_bool((r1 < 26)) and al_bool((not al_num_eq((fxm & xav_bit(r1)), 0))))
-                )
-            )
-            r2_fx = (
-                al_equal(cc, "ne") and
-                (
-                    al_bool((r2 >= 0)) and
-                    (al_bool((r2 < 26)) and al_bool((not al_num_eq((fxm & xav_bit(r2)), 0))))
-                )
-            )
-            is_pf = (
-                mv_keep
-                if al_truthy(mv_keep)
-                else (
-                    (r2_fx if al_truthy(r2_fx) else xav_a64_gc_reg_pfix_p(r2, pfix))
-                    if al_truthy((r1_fx if al_truthy(r1_fx) else xav_a64_gc_reg_pfix_p(r1, pfix)))
-                    else None
-                )
-            )
-            is_tag = (
-                mv_keep
-                if al_truthy(mv_keep)
-                else (
-                    (r2_fx if al_truthy(r2_fx) else xav_a64_gc_reg_tag_p(r2, rr))
-                    if al_truthy((r1_fx if al_truthy(r1_fx) else xav_a64_gc_reg_tag_p(r1, rr)))
-                    else None
-                )
-            )
-            is_nfx = (
-                (
-                    al_or(xav_a64_gc_reg_nfx_p(r1, nfx), lambda: xav_a64_gc_reg_nfx_p(r2, nfx))
-                    if (not al_truthy(is_pf))
-                    else None
-                )
-                if (not al_truthy(mv_keep))
-                else None
-            )
-            return xav_a64_gc_upd_gpr(st0, rd, is_tag, is_nfx, is_pf, None, None, 0, -2)
+        return xav_a64_gc_step_csel(ins, st0)
     elif al_eq(op, sym("csneg")):
         rd = xav_i1(ins)
         r1 = xav_i2(ins)
@@ -4704,12 +4613,16 @@ def xav_a64_gc_step_gpr(ins: list[Any], st0: list[Any]) -> list[Any]:
         if (not al_truthy(fixnump(rd))):
             return st0
         else:
-            return xav_a64_gc_cset_om(
+            s1 = xav_a64_gc_cset_om(
                 st0,
                 xav_a64_gc_upd_gpr(st0, rd, None, None, None, None, None, 0, -2),
                 rd,
                 xav_i2(ins)
             )
+            if ((rd >= 0) and (rd < 31)):
+                return map_put(s1, 15, map_put(al_at(s1, 15), 134, (al_map_get_or(al_at(s1, 15), 134, 0) | xav_bit(rd))))
+            else:
+                return s1
     elif (al_eq(op, sym("csinc")) or al_eq(op, sym("csinv"))):
         return xav_a64_gc_step_csop(op, ins, st0)
     elif al_eq(op, sym("adr-ldr-x")):
@@ -4746,21 +4659,21 @@ def xav_a64_gc_step_gpr(ins: list[Any], st0: list[Any]) -> list[Any]:
                 lambda: (xav_a64_gc_reg_pfix_p(rn, pfix) if al_eq(op, sym("and-bm0")) else None)
             )
             fm = (
-                xav_a64_gc_andbm_t7_mask(
-                    rd,
-                    rn,
-                    om,
-                    (
-                        xav_a64_gc_expand_copies(map_keys(om), om, xav_bit(rn), xav_bit(rn))
-                        if al_num_eq(rd, rn)
-                        else 0
-                    )
-                )
+                xav_a64_gc_andbm_t7_mask(rd, rn, om, xav_a64_gc_expand_copies(om, xav_bit(rn), xav_bit(rn)))
                 if (al_truthy(is_t7) and (rn >= 0) and (rn < 31))
                 else 0
             )
             s1 = xav_a64_gc_upd_gpr(st0, rd, is_fx, None, is_fx, None, None, fm, (rd if (not al_num_eq(fm, 0)) else -2))
-            return xav_a64_gc_andbm_slot_om(s1, om, is_t7, rd, rn, fm)
+            s2 = xav_a64_gc_andbm_slot_om(s1, om, is_t7, rd, rn, fm)
+            if (al_truthy(is_t7) and
+                (rd >= 0) and
+                (rd < 31) and
+                (rn >= 0) and
+                (rn < 31) and
+                (not al_num_eq((al_map_get_or(om, 135, 0) & xav_bit(rn)), 0))):
+                return map_put(s2, 15, map_put(al_at(s2, 15), 139, (al_map_get_or(al_at(s2, 15), 139, 0) | xav_bit(rd))))
+            else:
+                return s2
     elif al_eq(op, sym("ubfm")):
         rd = xav_i1(ins)
         rn = xav_i2(ins)
@@ -4820,7 +4733,7 @@ def xav_a64_gc_step_gpr(ins: list[Any], st0: list[Any]) -> list[Any]:
             s1 = (
                 lambda s0:
                     (
-                        map_put(s0, 15, map_del(map_del(map_del(al_at(s0, 15), 131), 640), 850))
+                        map_put(s0, 15, xav_a64_gc_kill_nzcv_om(al_at(s0, 15)))
                         if (al_eq(op, sym("adds-i")) or
                             al_eq(op, sym("subs-i")) or
                             al_eq(op, sym("adds-i12")) or
@@ -4918,8 +4831,27 @@ def xav_a64_gc_mv_flag_om(ins: list[Any], om: XaiIntIntMap) -> XaiIntIntMap:
     else:
         return om
 
-# Step one non-branch AArch64 instruction for R1-R4 GC-root value-kind tracking.
+# Update conditional-`csel` NZCV keys `147`/`148` across any flag-setting instruction `ins` (clearing on non-`cmp-i r 0`).
 # local
+def xav_a64_gc_cmp0_om(ins: list[Any], om: XaiIntIntMap) -> XaiIntIntMap:
+    o0 = map_del(map_del(om, 147), 148)
+    if (al_eq(head(ins), sym("cmp-i")) and
+        al_truthy(fixnump(xav_i1(ins))) and
+        (xav_i1(ins) >= 0) and
+        (xav_i1(ins) < 31) and
+        al_equal(xav_i2(ins), 0)):
+        r = xav_i1(ins)
+        o1 = map_put(o0, 148, r)
+        if (al_num_eq(al_map_get_or(o0, 144, 0), 1) and
+            al_num_eq(al_map_get_or(o0, 142, -1), r) and
+            (143 in o0)):
+            return map_put(o1, 147, o0.get(143))
+        else:
+            return o1
+    else:
+        return o0
+
+# Step one non-branch AArch64 instruction for R1-R4 GC-root value-kind tracking.
 def xav_a64_gc_step_inst(ins: list[Any], st: list[Any], meta_ngc: int, sn: XaiStrSet, ln: XaiStrSet, lf: XaiStrIntMap, fn_name: str, idx: int) -> tuple[bool, list[Any], str]:
     op = head(ins)
     rr = al_at(st, 4)
@@ -4952,9 +4884,15 @@ def xav_a64_gc_step_inst(ins: list[Any], st: list[Any], meta_ngc: int, sn: XaiSt
         al_equal(xav_i1(ins), 29) and
         al_equal(xav_i2(ins), 30) and
         al_equal(xav_i3(ins), 31)):
-        return (True, xav_a64_gc_mk(al_wrap((al_at(st0, 0) + al_wrap((8 * xav_i4(ins))))), None, 0, -1, rr, nfx, am, vn, {}, cs, 0, {}, 0, -2, pf, om), "")
+        wm = (xav_bit(29) | xav_bit(30))
+        nwm = (wm ^ -1)
+        om1 = map_del(map_del(xav_a64_gc_orrm_kill(om, wm), 129), 131)
+        return (True, xav_a64_gc_mk(al_wrap((al_at(st0, 0) + al_wrap((8 * xav_i4(ins))))), None, 0, -1, (rr | wm), (nfx & nwm), (am & nwm), vn, {}, map_del(map_del(cs, 29), 30), 0, {}, 0, -2, (pf & nwm), om1), "")
     elif (al_eq(op, sym("mov-rr")) and al_equal(xav_i1(ins), 29) and al_equal(xav_i2(ins), 31)):
-        return (True, xav_a64_gc_mk(al_at(st0, 0), True, al_at(st0, 0), -1, rr, nfx, am, vn, al_at(st0, 8), cs, al_at(st0, 10), al_at(st0, 11), 0, -2, pf, xav_a64_gc_orrm_kill_all_stk(map_keys(om), om)), "")
+        wm = xav_bit(29)
+        nwm = (wm ^ -1)
+        om1 = map_del(map_del(xav_a64_gc_orrm_kill(xav_a64_gc_orrm_kill_all_stk(om), wm), 129), 131)
+        return (True, xav_a64_gc_mk(al_at(st0, 0), True, al_at(st0, 0), -1, (rr | wm), (nfx & nwm), (am & nwm), vn, al_at(st0, 8), map_del(cs, 29), al_at(st0, 10), al_at(st0, 11), 0, -2, (pf & nwm), om1), "")
     elif (al_eq(op, sym("mov-rr")) and al_equal(xav_i1(ins), 31) and al_equal(xav_i2(ins), 29)):
         return (True, xav_a64_gc_mk(al_at(st0, 2), al_at(st0, 1), al_at(st0, 2), al_at(st0, 3), rr, nfx, am, vn, al_at(st0, 8), cs, al_at(st0, 10), al_at(st0, 11), 0, -2, pf, om), "")
     elif (al_eq(op, sym("sub-i")) and al_equal(xav_i1(ins), 31) and al_equal(xav_i2(ins), 31)):
@@ -4977,8 +4915,39 @@ def xav_a64_gc_step_inst(ins: list[Any], st: list[Any], meta_ngc: int, sn: XaiSt
         al_equal(xav_i3(ins), 2)):
         rn = xav_i1(ins)
         fm = ((xav_bit(rn) | al_map_get_or(om, rn, 0)) if ((rn >= 0) and (rn < 31)) else 0)
-        om1 = xav_a64_gc_tstbm_slot_om(map_del(map_del(om, 131), 640), rn)
+        om0 = xav_a64_gc_cmp0_om(ins, xav_a64_gc_tstbm_slot_om(
+            map_del(map_del(map_del(map_del(map_del(om, 131), 640), 138), 140), 863),
+            rn
+        ))
+        om1 = (
+            map_put(om0, 140, 1)
+            if ((rn >= 0) and (rn < 31) and (not al_num_eq((al_map_get_or(om, 135, 0) & xav_bit(rn)), 0)))
+            else om0
+        )
         return (True, xav_a64_gc_mk(al_at(st0, 0), al_at(st0, 1), al_at(st0, 2), al_at(st0, 3), rr, nfx, am, vn, al_at(st0, 8), cs, al_at(st0, 10), al_at(st0, 11), fm, -1, pf, om1), "")
+    elif (al_eq(op, sym("cmp-i")) and
+        al_truthy(fixnump(xav_i1(ins))) and
+        al_equal(xav_i2(ins), 7) and
+        al_truthy((
+            lambda r:
+                (
+                    al_bool((r >= 0)) and
+                    (
+                        al_bool((r < 31)) and
+                        (
+                            al_bool(al_num_eq(al_map_get_or(om, al_wrap((600 + r)), 0), 5)) or
+                            (al_bool(al_num_eq(r, 0)) and (al_bool((861 in om)) or al_bool((862 in om))))
+                        )
+                    )
+                )
+        )(xav_i1(ins)))):
+        r = xav_i1(ins)
+        nf_p = al_bool(al_num_eq(al_map_get_or(om, al_wrap((600 + r)), 0), 5))
+        fm = ((xav_bit(r) if al_truthy(nf_p) else 0) | (al_map_get_or(om, 862, 0) if al_num_eq(r, 0) else 0))
+        om0 = xav_a64_gc_cmp0_om(ins, map_del(map_del(map_del(map_del(map_del(om, 131), 640), 850), 863), 140))
+        om1a = (map_put(om0, 863, om.get(861)) if (al_num_eq(r, 0) and (861 in om)) else om0)
+        om1 = (map_put(om1a, 138, 1) if al_num_eq(r, 0) else map_del(om1a, 138))
+        return (True, xav_a64_gc_mk(al_at(st0, 0), al_at(st0, 1), al_at(st0, 2), al_at(st0, 3), rr, nfx, am, vn, al_at(st0, 8), cs, al_at(st0, 10), al_at(st0, 11), fm, -3, pf, om1), "")
     elif (al_eq(op, sym("cmp-i")) and
         al_truthy(fixnump(xav_i1(ins))) and
         al_equal(xav_i2(ins), 0) and
@@ -4986,30 +4955,61 @@ def xav_a64_gc_step_inst(ins: list[Any], st: list[Any], meta_ngc: int, sn: XaiSt
             lambda r:
                 (
                     (al_bool((not al_num_eq(al_at(st0, 12), 0))) and al_bool(al_num_eq(r, al_at(st0, 13)))) or
-                    (al_bool((r >= 0)) and (al_bool((r < 31)) and al_bool((al_wrap((700 + r)) in om))))
+                    (
+                        al_bool((r >= 0)) and
+                        (
+                            al_bool((r < 31)) and
+                            (
+                                al_bool((al_wrap((700 + r)) in om)) or
+                                (
+                                    al_bool((al_wrap((750 + r)) in om)) or
+                                    al_bool((not al_num_eq((al_map_get_or(om, 139, 0) & xav_bit(r)), 0)))
+                                )
+                            )
+                        )
+                    )
                 )
         )(xav_i1(ins)))):
         r = xav_i1(ins)
-        fm = (
-            al_at(st0, 12)
-            if ((not al_num_eq(al_at(st0, 12), 0)) and al_num_eq(r, al_at(st0, 13)))
-            else om.get(al_wrap((700 + r)))
+        eq_m = (al_at(st0, 12) if ((not al_num_eq(al_at(st0, 12), 0)) and al_num_eq(r, al_at(st0, 13))) else (om.get(al_wrap((700 + r))) if ((r >= 0) and (r < 31) and (al_wrap((700 + r)) in om)) else 0))
+        ne_m = (
+            om.get(al_wrap((750 + r)))
+            if (al_num_eq(eq_m, 0) and (r >= 0) and (r < 31) and (al_wrap((750 + r)) in om))
+            else 0
         )
-        om1 = xav_a64_gc_cmp_slot_om(map_del(map_del(om, 131), 640), op, r, 0)
-        return (True, xav_a64_gc_mk(al_at(st0, 0), al_at(st0, 1), al_at(st0, 2), al_at(st0, 3), rr, nfx, am, vn, al_at(st0, 8), cs, al_at(st0, 10), al_at(st0, 11), fm, -1, pf, om1), "")
-    elif ((al_eq(op, sym("cmp-i")) or al_eq(op, sym("cmn-i"))) and
-        al_truthy(fixnump(xav_i1(ins))) and
-        al_truthy(fixnump(xav_i2(ins))) and
-        (xav_i1(ins) >= 0) and
-        (xav_i1(ins) < 26) and
-        al_num_eq((xav_i2(ins) & 7), 0)):
-        om1 = xav_a64_gc_cmp_slot_om(
-            xav_a64_gc_fxv_flag_om(ins, xav_a64_gc_mv_flag_om(ins, om), pf),
+        fm = (eq_m if (not al_num_eq(eq_m, 0)) else ne_m)
+        ci2 = (-1 if (not al_num_eq(eq_m, 0)) else (-3 if (not al_num_eq(ne_m, 0)) else -2))
+        p0 = (
+            al_bool((r >= 0)) and
+            (al_bool((r < 31)) and al_bool((not al_num_eq((al_map_get_or(om, 139, 0) & xav_bit(r)), 0))))
+        )
+        om0 = xav_a64_gc_cmp0_om(ins, xav_a64_gc_cmp_slot_om(
+            map_del(map_del(map_del(map_del(map_del(om, 131), 640), 138), 140), 863),
+            op,
+            r,
+            0
+        ))
+        om1 = (map_put(om0, 140, 1) if al_truthy(p0) else om0)
+        return (True, xav_a64_gc_mk(al_at(st0, 0), al_at(st0, 1), al_at(st0, 2), al_at(st0, 3), rr, nfx, am, vn, al_at(st0, 8), cs, al_at(st0, 10), al_at(st0, 11), fm, ci2, pf, om1), "")
+    elif (not al_num_eq(xav_a64_gc_cmp_fxm(op, ins, pf), 0)):
+        om1 = xav_a64_gc_cmp0_om(ins, xav_a64_gc_cmp_slot_om(
+            xav_a64_gc_fxv_flag_om(
+                ins,
+                xav_a64_gc_mv_flag_om(ins, (
+                    lambda o0:
+                        (
+                            map_put(o0, 138, 1)
+                            if (al_eq(op, sym("cmp-i")) and al_equal(xav_i1(ins), 0) and al_equal(xav_i2(ins), 7))
+                            else o0
+                        )
+                )(map_del(map_del(map_del(om, 863), 138), 140))),
+                pf
+            ),
             op,
             xav_i1(ins),
             xav_i2(ins)
-        )
-        return (True, xav_a64_gc_mk(al_at(st0, 0), al_at(st0, 1), al_at(st0, 2), al_at(st0, 3), rr, nfx, am, vn, al_at(st0, 8), cs, al_at(st0, 10), al_at(st0, 11), xav_bit(xav_i1(ins)), -1, pf, om1), "")
+        ))
+        return (True, xav_a64_gc_mk(al_at(st0, 0), al_at(st0, 1), al_at(st0, 2), al_at(st0, 3), rr, nfx, am, vn, al_at(st0, 8), cs, al_at(st0, 10), al_at(st0, 11), xav_a64_gc_cmp_fxm(op, ins, pf), -1, pf, om1), "")
     elif (al_eq(op, sym("ccmp-i")) and
         (not al_num_eq(al_at(st0, 12), 0)) and
         al_truthy(fixnump(xav_i3(ins))) and
@@ -5026,8 +5026,24 @@ def xav_a64_gc_step_inst(ins: list[Any], st: list[Any], meta_ngc: int, sn: XaiSt
                     )
                 )
         )(al_at(st0, 13), xav_i4(ins)))):
-        om1 = map_del(map_del(xav_a64_gc_mv_flag_om(ins, om), 640), 850)
-        return (True, xav_a64_gc_mk(al_at(st0, 0), al_at(st0, 1), al_at(st0, 2), al_at(st0, 3), rr, nfx, am, vn, al_at(st0, 8), cs, al_at(st0, 10), al_at(st0, 11), al_at(st0, 12), al_wrap((-4 - xav_i3(ins))), pf, om1), "")
+        om1 = xav_a64_gc_cmp0_om(ins, map_del(map_del(map_del(map_del(map_del(xav_a64_gc_mv_flag_om(ins, om), 640), 850), 138), 140), 863))
+        r = xav_i1(ins)
+        z_and = (
+            (
+                (
+                    (al_bool((r >= 0)) and (al_bool((r < 31)) and al_bool((al_wrap((700 + r)) in om))))
+                    if al_truthy(fixnump(r))
+                    else None
+                )
+                if al_num_eq(xav_i3(ins), 0)
+                else None
+            )
+            if al_equal(xav_i2(ins), 0)
+            else None
+        )
+        cfx2 = ((al_at(st0, 12) | om.get(al_wrap((700 + r)))) if al_truthy(z_and) else al_at(st0, 12))
+        ci2 = (-1 if al_truthy(z_and) else al_wrap((-4 - xav_i3(ins))))
+        return (True, xav_a64_gc_mk(al_at(st0, 0), al_at(st0, 1), al_at(st0, 2), al_at(st0, 3), rr, nfx, am, vn, al_at(st0, 8), cs, al_at(st0, 10), al_at(st0, 11), cfx2, ci2, pf, om1), "")
     elif (al_eq(op, sym("ccmp-i")) and
         al_truthy(fixnump(xav_i1(ins))) and
         al_equal(xav_i2(ins), 0) and
@@ -5036,15 +5052,26 @@ def xav_a64_gc_step_inst(ins: list[Any], st: list[Any], meta_ngc: int, sn: XaiSt
         (xav_i1(ins) >= 0) and
         (xav_i1(ins) < 31) and
         (al_wrap((700 + xav_i1(ins))) in om)):
-        om1 = map_del(map_del(xav_a64_gc_mv_flag_om(ins, om), 640), 850)
+        om1 = xav_a64_gc_cmp0_om(ins, map_del(map_del(map_del(map_del(map_del(xav_a64_gc_mv_flag_om(ins, om), 640), 850), 138), 140), 863))
         return (True, xav_a64_gc_mk(al_at(st0, 0), al_at(st0, 1), al_at(st0, 2), al_at(st0, 3), rr, nfx, am, vn, al_at(st0, 8), cs, al_at(st0, 10), al_at(st0, 11), om.get(al_wrap((700 + xav_i1(ins)))), -1, pf, om1), "")
     elif al_truthy((lambda __xar_k: (True if al_equal(__xar_k, sym("cmp-i")) or al_equal(__xar_k, sym("cmp-i12")) or al_equal(__xar_k, sym("cmp-r")) or al_equal(__xar_k, sym("cmp-sp")) or al_equal(__xar_k, sym("cmp-r-asr63")) or al_equal(__xar_k, sym("cmp-r-lsl")) or al_equal(__xar_k, sym("cmp-r-lsr")) or al_equal(__xar_k, sym("cmp-r-asr")) or al_equal(__xar_k, sym("cmn-i")) or al_equal(__xar_k, sym("cmn-i12")) or al_equal(__xar_k, sym("ccmp-i")) or al_equal(__xar_k, sym("tst-bm")) or al_equal(__xar_k, sym("tst-bm0")) or al_equal(__xar_k, sym("tst-r")) or al_equal(__xar_k, sym("tst-r-lsl")) or al_equal(__xar_k, sym("tst-r-lsr")) or al_equal(__xar_k, sym("tst-r-asr")) or al_equal(__xar_k, sym("fcmp-d")) or al_equal(__xar_k, sym("fcmp-s")) or al_equal(__xar_k, sym("fcmp-dd")) else None))(op)):
-        om1 = xav_a64_gc_cmp_slot_om(
-            xav_a64_gc_fxv_flag_om(ins, xav_a64_gc_mv_flag_om(ins, om), pf),
+        om1 = xav_a64_gc_cmp0_om(ins, xav_a64_gc_cmp_slot_om(
+            xav_a64_gc_fxv_flag_om(
+                ins,
+                xav_a64_gc_mv_flag_om(ins, (
+                    lambda o0:
+                        (
+                            map_put(o0, 138, 1)
+                            if (al_eq(op, sym("cmp-i")) and al_equal(xav_i1(ins), 0) and al_equal(xav_i2(ins), 7))
+                            else o0
+                        )
+                )(map_del(map_del(map_del(om, 863), 138), 140))),
+                pf
+            ),
             op,
             xav_i1(ins),
             xav_i2(ins)
-        )
+        ))
         return (True, xav_a64_gc_mk(al_at(st0, 0), al_at(st0, 1), al_at(st0, 2), al_at(st0, 3), rr, nfx, am, vn, al_at(st0, 8), cs, al_at(st0, 10), al_at(st0, 11), (al_at(st0, 12) if (al_at(st0, 13) >= 0) else 0), (al_at(st0, 13) if (al_at(st0, 13) >= 0) else -2), pf, om1), "")
     elif al_truthy(xav_a64_gc_store_p(ins)):
         _is_st, base, lo, hi = xav_a64_store_span(ins)
@@ -5052,16 +5079,39 @@ def xav_a64_gc_step_inst(ins: list[Any], st: list[Any], meta_ngc: int, sn: XaiSt
         if al_truthy(is_fp):
             return xav_a64_gc_step_stk_store(ins, st0, base, al_wrap((boff + lo)), al_wrap((boff + hi)), fn_name, idx)
         else:
-            om1 = (om if al_num_eq(base, 28) else xav_a64_gc_orrm_kill_all_stk(map_keys(om), om))
-            om2 = (
-                map_del(om1, 128)
-                if (al_num_eq(base, 28) and (lo < 928) and (hi > 512) and (128 in om1))
-                else om1
-            )
-            om3 = (
+            om1 = (om if al_num_eq(base, 28) else xav_a64_gc_orrm_kill_all_stk(om))
+            om2 = xav_a64_gc_om_tc_store(ins, base, lo, hi, al_at(st0, 14), om1)
+            om3a = (
                 map_del(om2, 129)
                 if (al_num_eq(base, 28) and (lo < 232) and (hi > 216) and (129 in om2))
                 else om2
+            )
+            om3b = (
+                (
+                    map_put(om3a, 150, cs.get(xav_i1(ins)))
+                    if ((al_eq(op, sym("str-x")) or al_eq(op, sym("stur-x"))) and
+                        al_num_eq(lo, 216) and
+                        al_truthy(fixnump(xav_i1(ins))) and
+                        (xav_i1(ins) in cs) and
+                        (cs.get(xav_i1(ins)) >= 2) and
+                        (cs.get(xav_i1(ins)) <= 8))
+                    else map_del(om3a, 150)
+                )
+                if (al_num_eq(base, 28) and (lo < 224) and (hi > 216))
+                else om3a
+            )
+            om3 = (
+                (
+                    map_put(om3b, 151, 1)
+                    if ((al_eq(op, sym("str-x")) or al_eq(op, sym("stur-x"))) and
+                        al_num_eq(lo, 224) and
+                        al_truthy(fixnump(xav_i1(ins))) and
+                        (((not al_truthy(al_at(st0, 1))) and al_num_eq(xav_i1(ins), 29)) or
+                            (al_truthy(al_at(st0, 1)) and al_num_eq(al_map_get_or(om3b, 152, -1), xav_i1(ins)))))
+                    else map_del(om3b, 151)
+                )
+                if (al_num_eq(base, 28) and (lo < 232) and (hi > 224))
+                else om3b
             )
             return (True, map_put(st0, 15, om3), "")
     elif (al_eq(op, sym("adr-ldr-x")) and
@@ -5078,14 +5128,13 @@ def xav_a64_gc_step_inst(ins: list[Any], st: list[Any], meta_ngc: int, sn: XaiSt
     else:
         return (True, xav_a64_gc_step_gpr(ins, st0), "")
 
-# Delete all keys in `ks` whose bit is set in `wm` from constant map `cs`.
+# Delete all keys whose bit is set in `wm` from constant map `cs`.
 # local
-def xav_a64_gc_del_mask(ks: list[Any], cs: XaiIntIntMap, wm: int) -> XaiIntIntMap:
-    if (ks is None):
+def xav_a64_gc_del_mask(cs: XaiIntIntMap, wm: int) -> XaiIntIntMap:
+    if (al_num_eq(al_len(cs), 0) or al_num_eq(wm, 0)):
         return cs
     else:
-        k = head(ks)
-        return xav_a64_gc_del_mask(tail(ks), (map_del(cs, k) if ((k >= 0) and (k < 31) and (not al_num_eq((wm & xav_bit(k)), 0))) else cs), wm)
+        return al_map_fold((lambda acc, k, _v: (map_del(acc, k) if ((k >= 0) and (k < 31) and (not al_num_eq((wm & xav_bit(k)), 0))) else acc)), cs, cs)
 
 # Step instructions `[i, lim)` of one basic block for R1-R4 GC-root verification.
 # local
@@ -5110,6 +5159,10 @@ def xav_a64_gc_step_blk(imap: list[Any], i: int, lim: int, st: list[Any], meta_n
             ok, nst, msg = xav_a64_gc_step_inst(ins, st, meta_ngc, sn, ln, lf, fn_name, i)
             if (not al_truthy(ok)):
                 return (None, nst, msg, None)
+            elif (al_eq(op, sym("bl")) and
+                stringp(xav_i1(ins)) and
+                (not al_num_eq((al_map_get_or(lf, xav_i1(ins), 0) & 2048), 0))):
+                return (True, nst, "", True)
             else:
                 return xav_a64_gc_step_blk(imap, al_wrap((i + 1)), lim, nst, meta_ngc, sn, ln, lf, fn_name)
 
@@ -5123,47 +5176,72 @@ def xav_a64_gc_refine_zero(st: list[Any], r: int) -> list[Any]:
 
 # Expand fixnum-proven bitmask `rm` across live exact register copies (`om[256+rd] == rs` implies `reg[rd] == reg[rs]`).
 # local
-def xav_a64_gc_expand_copies(ks: list[Any], om: XaiIntIntMap, rm: int, acc: int) -> int:
-    if (ks is None):
-        return acc
+def xav_a64_gc_expand_copies(om: XaiIntIntMap, rm: int, acc0: int) -> int:
+    if (al_num_eq(al_len(om), 0) or al_num_eq(rm, 0)):
+        return acc0
     else:
-        k = head(ks)
-        if ((k >= 256) and (k < 287)):
-            rd = al_wrap((k - 256))
-            rs = om.get(k)
-            bd = xav_bit(rd)
-            bs = xav_bit(rs)
-            hit = (al_bool((not al_num_eq((rm & bd), 0))) or al_bool((not al_num_eq((rm & bs), 0))))
-            return xav_a64_gc_expand_copies(tail(ks), om, rm, ((acc | (bd | bs)) if al_truthy(hit) else acc))
-        else:
-            return xav_a64_gc_expand_copies(tail(ks), om, rm, acc)
+        return al_map_fold((lambda acc, k, rs: (
+            (
+                lambda bd:
+                    (
+                        lambda bs:
+                            ((acc | (bd | bs)) if ((not al_num_eq((rm & bd), 0)) or (not al_num_eq((rm & bs), 0))) else acc)
+                    )(xav_bit(rs))
+            )(xav_bit(al_wrap((k - 256))))
+            if ((k >= 256) and (k < 287))
+            else acc
+        )), acc0, om)
 
 # Upgrade tagged stack slots aliased to a newly proven-fixnum register (`om[512+r] == off`) to slot kind `3` (`pfix`).
 # local
-def xav_a64_gc_refine_fx_slots(ks: list[Any], om: XaiIntIntMap, okm: int, sl: XaiIntIntMap) -> XaiIntIntMap:
-    if (ks is None):
-        return sl
+def xav_a64_gc_refine_fx_slots(om: XaiIntIntMap, okm: int, sl0: XaiIntIntMap) -> XaiIntIntMap:
+    if (al_num_eq(al_len(om), 0) or al_num_eq(okm, 0)):
+        return sl0
     else:
-        k = head(ks)
-        if ((k >= 512) and (k < 543) and (not al_num_eq((okm & xav_bit(al_wrap((k - 512)))), 0))):
-            w = om.get(k)
-            sk = al_map_get_or(sl, w, 2)
-            return xav_a64_gc_refine_fx_slots(tail(ks), om, okm, (map_put(sl, w, 3) if al_num_eq(sk, 1) else sl))
-        else:
-            return xav_a64_gc_refine_fx_slots(tail(ks), om, okm, sl)
+        return al_map_fold((lambda sl, k, w: (
+            (
+                lambda sk:
+                    (map_put(sl, w, 3) if (al_num_eq(sk, 1) or al_num_eq(sk, 5)) else sl)
+            )(al_map_get_or(sl, w, 2))
+            if ((k >= 512) and (k < 543) and (not al_num_eq((okm & xav_bit(al_wrap((k - 512)))), 0)))
+            else sl
+        )), sl0, om)
 
-# Refine `st` on a fixnum-guard edge (every GPR in bitmask `rm`, its live reg copies, and aliased tagged stack slots).
-# local
+# Refine `st` on a fixnum-guard edge (every GPR in bitmask `rm`, its live reg copies, and aliased tagged stack slots),
+# also setting `om[136] = 1` when an entry-`x0` copy (`om[135]`) is refined.
 def xav_a64_gc_refine_fx(st: list[Any], rm: int) -> list[Any]:
     om = al_at(st, 15)
-    ks = map_keys(om)
-    rm1 = xav_a64_gc_expand_copies(ks, om, rm, rm)
-    rm2 = xav_a64_gc_expand_copies(ks, om, rm1, rm1)
+    rm1 = xav_a64_gc_expand_copies(om, rm, rm)
+    rm2 = xav_a64_gc_expand_copies(om, rm1, rm1)
     okm = (rm2 & ((al_at(st, 6) | 2080374784) ^ -1))
     if al_num_eq(okm, 0):
         return st
     else:
-        return xav_a64_gc_mk(al_at(st, 0), al_at(st, 1), al_at(st, 2), al_at(st, 3), (al_at(st, 4) & (okm ^ -1)), (al_at(st, 5) & (okm ^ -1)), al_at(st, 6), al_at(st, 7), xav_a64_gc_refine_fx_slots(ks, om, okm, al_at(st, 8)), al_at(st, 9), al_at(st, 10), al_at(st, 11), (al_at(st, 12) if (al_at(st, 13) >= 0) else 0), (al_at(st, 13) if (al_at(st, 13) >= 0) else -2), (al_at(st, 14) | okm), om)
+        om1a = (map_put(om, 136, 1) if (not al_num_eq((okm & al_map_get_or(om, 135, 0)), 0)) else om)
+        c141 = al_map_get_or(om1a, 141, -1)
+        om1 = (
+            map_put(map_del(om1a, 141), 144, 1)
+            if ((c141 >= 0) and
+                (c141 < 31) and
+                (not al_num_eq((okm & xav_bit(c141)), 0)) and
+                (142 in om1a) and
+                (143 in om1a))
+            else om1a
+        )
+        return xav_a64_gc_mk(al_at(st, 0), al_at(st, 1), al_at(st, 2), al_at(st, 3), (al_at(st, 4) & (okm ^ -1)), (al_at(st, 5) & (okm ^ -1)), al_at(st, 6), al_at(st, 7), xav_a64_gc_refine_fx_slots(om, okm, al_at(st, 8)), al_at(st, 9), al_at(st, 10), al_at(st, 11), (al_at(st, 12) if (al_at(st, 13) >= 0) else 0), (al_at(st, 13) if (al_at(st, 13) >= 0) else -2), (al_at(st, 14) | okm), om1)
+
+# Refine `pred0-fix` frame slot `om[863]` (when `< 0` and tagged) to `sk = 3` (`pfix`) on a proven non-nil predicate edge.
+# local
+def xav_a64_gc_refine_pred_slot(st: list[Any]) -> list[Any]:
+    w = al_map_get_or(al_at(st, 15), 863, 0)
+    if (w < 0):
+        sk = al_map_get_or(al_at(st, 8), w, 2)
+        if (al_num_eq(sk, 1) or al_num_eq(sk, 5)):
+            return map_put(st, 8, map_put(al_at(st, 8), w, 3))
+        else:
+            return st
+    else:
+        return st
 
 # Enqueue successor edge `(tgt-blk . edge-st)` into worklist `(wl . in-map)`.
 # local
@@ -5179,7 +5257,6 @@ def xav_a64_gc_push(bi: int, st: list[Any], wl: list[Any], in_m: dict[Any, Any])
             return (cons(bi, wl), map_put(in_m, bi, mrg))
 
 # Look up jump table `tlbl` in `jtbls` (`((jtbl-lbl . targets) ...)`), returning its target list or nil.
-# local
 def xav_a64_gc_find_jtbl(jtbls: list[Any], tlbl: str) -> list[Any]:
     if (jtbls is None):
         return None
@@ -5215,7 +5292,6 @@ def xav_a64_gc_push_lbls(lbls: list[Any], st: list[Any], l2b: XaiStrIntMap, wl: 
             return xav_a64_gc_push_lbls(tail(lbls), st, l2b, wl, in_m)
 
 # Refine `st1` on a `cbz`-taken / `cbnz`-fallthrough edge for register `br` (zero + GPR/stack-slot tag-test).
-# local
 def xav_a64_gc_refine_cbz(st1: list[Any], br, cfxm: int, cinv: int) -> list[Any]:
     if (not al_truthy(fixnump(br))):
         return st1
@@ -5228,13 +5304,12 @@ def xav_a64_gc_refine_cbz(st1: list[Any], br, cfxm: int, cinv: int) -> list[Any]
         else:
             return s1
 
-# Worklist CFG fixpoint for AArch64 GC-root value-kind R1-R4 verification on one function.
-# local
-def xav_a64_gc_wl(wl: list[Any], in_m: dict[Any, Any], bmap: list[Any], imap: list[Any], l2b: XaiStrIntMap, jtbls: list[Any], meta_ngc: int, sn: XaiStrSet, ln: XaiStrSet, lf: XaiStrIntMap, fn_name: str, steps: int, lim: int) -> tuple[bool, str]:
+# Worklist CFG fixpoint for AArch64 GC-root value-kind R1-R4 verification on one function, returning `(values ok msg in-m)`.
+def xav_a64_gc_wl(wl: list[Any], in_m: dict[Any, Any], bmap: list[Any], imap: list[Any], l2b: XaiStrIntMap, jtbls: list[Any], meta_ngc: int, sn: XaiStrSet, ln: XaiStrSet, lf: XaiStrIntMap, fn_name: str, steps: int, lim: int) -> tuple[bool, str, dict[Any, Any]]:
     if (wl is None):
-        return (True, "OK")
+        return (True, "OK", in_m)
     elif (steps >= lim):
-        return (None, (fn_name + ": AArch64 R1-R4 GC-root verifier worklist limit exceeded"))
+        return (None, (fn_name + ": AArch64 R1-R4 GC-root verifier worklist limit exceeded"), {})
     else:
         bi = head(wl)
         rest = tail(wl)
@@ -5249,7 +5324,7 @@ def xav_a64_gc_wl(wl: list[Any], in_m: dict[Any, Any], bmap: list[Any], imap: li
         body_end = (last_i if al_truthy(is_term) else e)
         ok, st1, msg, dead = xav_a64_gc_step_blk(imap, s, body_end, st, meta_ngc, sn, ln, lf, fn_name)
         if (not al_truthy(ok)):
-            return (None, msg)
+            return (None, msg, {})
         elif al_truthy(dead):
             return xav_a64_gc_wl(rest, in_m, bmap, imap, l2b, jtbls, meta_ngc, sn, ln, lf, fn_name, al_wrap((steps + 1)), lim)
         elif (not al_truthy(is_term)):
@@ -5276,7 +5351,7 @@ def xav_a64_gc_wl(wl: list[Any], in_m: dict[Any, Any], bmap: list[Any], imap: li
                 w1, m1 = xav_a64_gc_push(ti, st1, rest, in_m)
                 return xav_a64_gc_wl(w1, m1, bmap, imap, l2b, jtbls, meta_ngc, sn, ln, lf, fn_name, al_wrap((steps + 1)), lim)
             elif al_truthy(xav_a64_gc_err_val_bad_p(btgt, st1)):
-                return (None, (fn_name + "@" + str(last_i) + ": R1 violation: raw/forged value in x0 at tail call " + btgt))
+                return (None, (fn_name + "@" + str(last_i) + ": R1 violation: raw/forged value in x0 at tail call " + btgt), {})
             else:
                 return xav_a64_gc_wl(rest, in_m, bmap, imap, l2b, jtbls, meta_ngc, sn, ln, lf, fn_name, al_wrap((steps + 1)), lim)
         else:
@@ -5292,16 +5367,16 @@ def xav_a64_gc_wl(wl: list[Any], in_m: dict[Any, Any], bmap: list[Any], imap: li
                 if (al_eq(top, sym("bcond")) and (cinv <= -4) and (cinv >= -19) and (not al_num_eq(cfxm, 0)))
                 else -1
             )
-            st_t = xav_a64_gc_bcond_slot_pfix(
+            st_t0 = xav_a64_gc_bcond_slot_pfix(
                 xav_a64_gc_fxv_bcond(
                     (xav_a64_gc_refine_fx(st1, cfxm) if (al_eq(top, sym("bcond")) and
                         al_truthy(eq_p) and
                         al_num_eq(cinv, -1) and
-                        (not al_num_eq(cfxm, 0))) else (xav_a64_gc_refine_fx(st1, cfxm) if al_num_eq(cc_ev, 0) else (xav_a64_gc_refine_cbz(st1, xav_i1(last_ins), cfxm, cinv) if al_eq(top, sym("cbz")) else (xav_a64_gc_refine_fx(st1, (al_at(st1, 15)).get(al_wrap((750 + xav_i1(last_ins))))) if (al_eq(top, sym("cbnz")) and
+                        (not al_num_eq(cfxm, 0))) else (xav_a64_gc_refine_pred_slot((xav_a64_gc_refine_fx(st1, cfxm) if (not al_num_eq(cfxm, 0)) else st1)) if (al_eq(top, sym("bcond")) and al_truthy(ne_p) and al_num_eq(cinv, -3)) else (xav_a64_gc_refine_fx(st1, cfxm) if al_num_eq(cc_ev, 0) else (xav_a64_gc_refine_cbz(st1, xav_i1(last_ins), cfxm, cinv) if al_eq(top, sym("cbz")) else (xav_a64_gc_refine_fx(st1, (al_at(st1, 15)).get(al_wrap((750 + xav_i1(last_ins))))) if (al_eq(top, sym("cbnz")) and
                         al_truthy(fixnump(xav_i1(last_ins))) and
                         (xav_i1(last_ins) >= 0) and
                         (xav_i1(last_ins) < 31) and
-                        (al_wrap((750 + xav_i1(last_ins))) in al_at(st1, 15))) else st1)))),
+                        (al_wrap((750 + xav_i1(last_ins))) in al_at(st1, 15))) else st1))))),
                     cc,
                     True
                 ),
@@ -5310,16 +5385,23 @@ def xav_a64_gc_wl(wl: list[Any], in_m: dict[Any, Any], bmap: list[Any], imap: li
                 xav_i1(last_ins),
                 True
             )
-            st_f = xav_a64_gc_bcond_slot_pfix(
+            st_t = (
+                map_put(st_t0, 9, map_put(al_at(st_t0, 9), 0, 7))
+                if (al_eq(top, sym("bcond")) and
+                    al_truthy(eq_p) and
+                    al_num_eq(al_map_get_or(al_at(st1, 15), 138, 0), 1))
+                else st_t0
+            )
+            st_f0 = xav_a64_gc_bcond_slot_pfix(
                 xav_a64_gc_fxv_bcond(
                     (xav_a64_gc_refine_fx(st1, cfxm) if (al_eq(top, sym("bcond")) and
                         al_truthy(ne_p) and
                         al_num_eq(cinv, -1) and
-                        (not al_num_eq(cfxm, 0))) else (xav_a64_gc_refine_fx(st1, cfxm) if al_num_eq(cc_ev, 1) else (xav_a64_gc_refine_cbz(st1, xav_i1(last_ins), cfxm, cinv) if al_eq(top, sym("cbnz")) else (xav_a64_gc_refine_fx(st1, (al_at(st1, 15)).get(al_wrap((750 + xav_i1(last_ins))))) if (al_eq(top, sym("cbz")) and
+                        (not al_num_eq(cfxm, 0))) else (xav_a64_gc_refine_pred_slot((xav_a64_gc_refine_fx(st1, cfxm) if (not al_num_eq(cfxm, 0)) else st1)) if (al_eq(top, sym("bcond")) and al_truthy(eq_p) and al_num_eq(cinv, -3)) else (xav_a64_gc_refine_fx(st1, cfxm) if al_num_eq(cc_ev, 1) else (xav_a64_gc_refine_cbz(st1, xav_i1(last_ins), cfxm, cinv) if al_eq(top, sym("cbnz")) else (xav_a64_gc_refine_fx(st1, (al_at(st1, 15)).get(al_wrap((750 + xav_i1(last_ins))))) if (al_eq(top, sym("cbz")) and
                         al_truthy(fixnump(xav_i1(last_ins))) and
                         (xav_i1(last_ins) >= 0) and
                         (xav_i1(last_ins) < 31) and
-                        (al_wrap((750 + xav_i1(last_ins))) in al_at(st1, 15))) else st1)))),
+                        (al_wrap((750 + xav_i1(last_ins))) in al_at(st1, 15))) else st1))))),
                     cc,
                     None
                 ),
@@ -5328,8 +5410,15 @@ def xav_a64_gc_wl(wl: list[Any], in_m: dict[Any, Any], bmap: list[Any], imap: li
                 xav_i1(last_ins),
                 None
             )
+            st_f = (
+                map_put(st_f0, 9, map_put(al_at(st_f0, 9), 0, 7))
+                if (al_eq(top, sym("bcond")) and
+                    al_truthy(ne_p) and
+                    al_num_eq(al_map_get_or(al_at(st1, 15), 138, 0), 1))
+                else st_f0
+            )
             if ((ti < 0) and al_truthy(xav_a64_gc_err_val_bad_p(tgt, st_t))):
-                return (None, (fn_name + "@" + str(last_i) + ": R1 violation: raw/forged value in x0 at branch " + tgt))
+                return (None, (fn_name + "@" + str(last_i) + ": R1 violation: raw/forged value in x0 at branch " + tgt), {})
             else:
                 w1, m1 = (xav_a64_gc_push(ti, st_t, rest, in_m) if (ti >= 0) else (rest, in_m))
                 w2, m2 = (
@@ -5339,9 +5428,9 @@ def xav_a64_gc_wl(wl: list[Any], in_m: dict[Any, Any], bmap: list[Any], imap: li
 )
                 return xav_a64_gc_wl(w2, m2, bmap, imap, l2b, jtbls, meta_ngc, sn, ln, lf, fn_name, al_wrap((steps + 1)), lim)
 
-# Verify R1-R4 GC-root value-kind invariants on one AArch64 MIR function entry `fent`.
+# Verify R1-R4 GC-root value-kind invariants on one AArch64 MIR function entry `fent` under MIR-verified `(ap, lf, cf)`.
 # local
-def xav_a64_gc_verify_fn(fent: list[Any], lmod, cfg, sn: XaiStrSet, ln: XaiStrSet, lf: XaiStrIntMap) -> tuple[bool, str]:
+def xav_a64_gc_verify_fn(fent: list[Any], cfg, sn: XaiStrSet, ln: XaiStrSet, lf: XaiStrIntMap, ap: dict[Any, Any], cf: XaiStrIntMap) -> tuple[bool, str]:
     fn_name = nth(0, fent)
     meta_ngc = nth(1, fent)
     insts = nth(4, fent)
@@ -5351,26 +5440,35 @@ def xav_a64_gc_verify_fn(fent: list[Any], lmod, cfg, sn: XaiStrSet, ln: XaiStrSe
     bmap = (nth(1, cfg) if pairp(cfg) else vec(*(nth(0, ix))))
     l2b = (nth(3, cfg) if pairp(cfg) else nth(1, ix))
     nb = al_len(bmap)
-    epfix, expfix = xav_a64_gc_entry_pfix(fent, lmod)
-    return xav_a64_gc_wl([0], map_put({}, 0, xav_a64_gc_entry_st(epfix, expfix)), bmap, imap, l2b, jtbls, meta_ngc, sn, ln, lf, fn_name, 0, al_wrap((256 + al_wrap((nb * 32)))))
+    ape = al_map_get_or(ap, fn_name, None)
+    epfix = (head(ape) if pairp(ape) else 0)
+    expfix = (tail(ape) if pairp(ape) else 0)
+    clom = al_map_get_or(cf, fn_name, 0)
+    ok, msg, _im = xav_a64_gc_wl([0], map_put({}, 0, xav_a64_gc_entry_st(epfix, expfix, clom)), bmap, imap, l2b, jtbls, meta_ngc, sn, ln, lf, fn_name, 0, al_wrap((256 + al_wrap((nb * 32)))))
+    return (ok, msg)
+
+# Verify R1-R4 GC-root value-kind invariants across all AArch64 MIR functions using precomputed MIR-verified `(ap, rp, cf)`.
+def xav_a64_gc_r14_verify_mod_fix(mir_fns: list[Any], lmod, cfgm: dict[Any, Any], strict_noalloc: XaiStrSet, ap: dict[Any, Any], rp: XaiStrIntMap, cf: XaiStrIntMap) -> tuple[bool, str]:
+    ln = xav_a64_gc_local_nogc(mir_fns, cfgm, strict_noalloc)
+    lf = xav_a64_gc_add_fixvecs(mir_fns, lmod, rp)
+    return xav_a64_gc_verify_mod_loop(mir_fns, cfgm, strict_noalloc, ln, lf, ap, cf)
 
 # Verify R1-R4 GC-root value-kind invariants across all AArch64 MIR functions in `mir-fns`.
 def xav_a64_gc_r14_verify_mod(mir_fns: list[Any], lmod, cfgm: dict[Any, Any], strict_noalloc: XaiStrSet) -> tuple[bool, str]:
-    ln = xav_a64_gc_local_nogc(mir_fns, cfgm, strict_noalloc)
-    lf = xav_a64_gc_add_fixvecs(mir_fns, lmod, xav_a64_gc_local_fixret(mir_fns, lmod))
-    return xav_a64_gc_verify_mod_loop(mir_fns, lmod, cfgm, strict_noalloc, ln, lf)
+    ap, rp, cf = xav_a64_gc_mir_fix_mod(mir_fns, lmod, cfgm, strict_noalloc)
+    return xav_a64_gc_r14_verify_mod_fix(mir_fns, lmod, cfgm, strict_noalloc, ap, rp, cf)
 
 # Loop verifying every function in `fents` under `xav-a64-gc-verify-fn`.
 # local
-def xav_a64_gc_verify_mod_loop(fents: list[Any], lmod, cfgm: dict[Any, Any], sn: XaiStrSet, ln: XaiStrSet, lf: XaiStrIntMap) -> tuple[bool, str]:
+def xav_a64_gc_verify_mod_loop(fents: list[Any], cfgm: dict[Any, Any], sn: XaiStrSet, ln: XaiStrSet, lf: XaiStrIntMap, ap: dict[Any, Any], cf: XaiStrIntMap) -> tuple[bool, str]:
     if (fents is None):
         return (True, "OK")
     else:
         fe = head(fents)
         nm = (nth(0, fe) if (pairp(fe) and stringp(nth(0, fe))) else "")
-        ok, msg = xav_a64_gc_verify_fn(fe, lmod, al_map_get_or(cfgm, nm, None), sn, ln, lf)
+        ok, msg = xav_a64_gc_verify_fn(fe, al_map_get_or(cfgm, nm, None), sn, ln, lf, ap, cf)
         if (not al_truthy(ok)):
             return (None, msg)
         else:
-            return xav_a64_gc_verify_mod_loop(tail(fents), lmod, cfgm, sn, ln, lf)
+            return xav_a64_gc_verify_mod_loop(tail(fents), cfgm, sn, ln, lf, ap, cf)
 

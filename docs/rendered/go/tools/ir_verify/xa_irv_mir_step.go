@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 111 fns, 0 structs | 3 effectful]
+// [Alien pure view (go) | 110 fns, 0 structs | 3 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -161,6 +161,13 @@ func alMapGetOr(m any, k any, d any) any {
 		return v
 	}
 	return d
+}
+func alMapFold[A any, K comparable, V any](fn func(A, K, V) A, init A, m map[K]V) A {
+	acc := init
+	for k, v := range m {
+		acc = fn(acc, k, v)
+	}
+	return acc
 }
 func alPut(m any, k, v any) any {
 	if mp, ok := m.(map[any]any); ok {
@@ -3269,17 +3276,6 @@ func xavAmirCatchRetTailP(imap XaiInstVec, idx int64, end int64) bool {
 		alEqual(alAt(imap, alWrap((idx + 10))), []any{60, 11}))
 }
 
-// Delete the `'fx` entries among keys `ks` of overflow map `ov`.
-func xavRslotsDropFxLoop(ks XaiIntList, ov XaiRslotsOv) XaiRslotsOv {
-	if (ks == nil) {
-		return ov
-	} else if alEq(alGet(ov, alHead(ks)), alSym("fx")) {
-		return xavRslotsDropFxLoop(alTail(ks), alDel(ov, alHead(ks)))
-	} else {
-		return xavRslotsDropFxLoop(alTail(ks), ov)
-	}
-}
-
 // Raw-slot map without its `'fx` proofs (they become clean, i.e. tagged), for the registration edge of a handler.
 func xavRslotsDropFx(rslots XaiRslotsMap) XaiRslotsMap {
 	if alEq(rslots, 0) {
@@ -3292,7 +3288,19 @@ func xavRslotsDropFx(rslots XaiRslotsMap) XaiRslotsMap {
 		ov := alTail(alTail(rslots))
 		nw0 := xavRsWordDropFx(w0, w0, 0)
 		nw1 := xavRsWordDropFx(w1, w1, 0)
-		nov := func() any { if (alLen(ov) == 0) { return ov }; return xavRslotsDropFxLoop(mapKeys(ov), ov) }()
+		nov := func() any {
+			if (alLen(ov) == 0) {
+				return ov
+			} else {
+				return alMapFold(func(acc XaiRslotsOv, k int64, v any) XaiRslotsOv {
+					if alEq(v, alSym("fx")) {
+						return alNarrow[XaiRslotsOv](alDel(acc, k))
+					} else {
+						return acc
+					}
+				}, ov, ov)
+			}
+		}()
 		if ((nw1 == 0) && (alLen(nov) == 0)) {
 			return nw0
 		} else {

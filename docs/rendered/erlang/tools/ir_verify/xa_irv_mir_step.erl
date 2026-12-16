@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 111 fns, 0 structs | 3 effectful]
+% [Alien pure view (erlang) | 110 fns, 0 structs | 3 effectful]
 -module(alien_mod).
--export([xav_amir_mk_stf/20, xav_amir_st_fin/7, xav_amir_xidx_taint_p/5, xav_amir_step_inst/14, xav_vk_fx_mask_loop/3, xav_fx_vk_mask/2, xav_fx_vk_mask_loop/3, xav_vk_clobber_mask_loop/3, xav_amir_mv_cmov_ok_p/4, xav_amir_fallthrough_mv_marker_p/5, xav_amir_fallthrough_catch_ptr_p/3, xav_amir_catch_arena_unwind_p/3, xav_amir_catch_ret_tail_p/3, xav_rslots_drop_fx_loop/2, xav_rslots_drop_fx/1, xav_amir_lrip_ent/2, xav_amir_lrip_kill/3, xav_amir_lrip_step/3, xav_amir_lrip_prev/3, xav_amir_exec_blk/20, xav_amir_prop_edges/5, xav_amir_jtbl_find_mov/5, xav_amir_resolve_jtbl_tgts/7, xav_amir_build_jtbl_map/5, xav_amir_check_unclaimed_jtbl_lbls/3, xav_amir_check_unreached_jtbls/3, xav_amir_block_succs/9, xav_amir_make_edges_fx/11, xav_amir_cempty_blk/6, xav_amir_cbound_blk/6, xav_fpm_put_facts/2, xav_amir_mark_facts/4, xav_amir_wl_loop/19, xav_amir_has_guard_p/2, xav_amir_verify_fn/4, xav_amir_dup_jtbl_names/3, xav_amir_dup_jtbl_fns/2, xav_amir_collect_entries/2, xav_amir_verify_fns_loop/6, xav_amir_jtbl_strs_ok_p/1, xav_amir_jtbls_shape_err/2, xav_amir_dump_pre/1, xav_verify_air_form_rt/2, xav_verify_air_forms_rt/3, xav_verify_air_file_rt/2, xav_verify_lisp_air_o2_rt/5, xav_verify_lisp_air_rt/6, xav_amir_compute_fxret/2]).
+-export([xav_amir_mk_stf/20, xav_amir_st_fin/7, xav_amir_xidx_taint_p/5, xav_amir_step_inst/14, xav_vk_fx_mask_loop/3, xav_fx_vk_mask/2, xav_fx_vk_mask_loop/3, xav_vk_clobber_mask_loop/3, xav_amir_mv_cmov_ok_p/4, xav_amir_fallthrough_mv_marker_p/5, xav_amir_fallthrough_catch_ptr_p/3, xav_amir_catch_arena_unwind_p/3, xav_amir_catch_ret_tail_p/3, xav_rslots_drop_fx/1, xav_amir_lrip_ent/2, xav_amir_lrip_kill/3, xav_amir_lrip_step/3, xav_amir_lrip_prev/3, xav_amir_exec_blk/20, xav_amir_prop_edges/5, xav_amir_jtbl_find_mov/5, xav_amir_resolve_jtbl_tgts/7, xav_amir_build_jtbl_map/5, xav_amir_check_unclaimed_jtbl_lbls/3, xav_amir_check_unreached_jtbls/3, xav_amir_block_succs/9, xav_amir_make_edges_fx/11, xav_amir_cempty_blk/6, xav_amir_cbound_blk/6, xav_fpm_put_facts/2, xav_amir_mark_facts/4, xav_amir_wl_loop/19, xav_amir_has_guard_p/2, xav_amir_verify_fn/4, xav_amir_dup_jtbl_names/3, xav_amir_dup_jtbl_fns/2, xav_amir_collect_entries/2, xav_amir_verify_fns_loop/6, xav_amir_jtbl_strs_ok_p/1, xav_amir_jtbls_shape_err/2, xav_amir_dump_pre/1, xav_verify_air_form_rt/2, xav_verify_air_forms_rt/3, xav_verify_air_file_rt/2, xav_verify_lisp_air_o2_rt/5, xav_verify_lisp_air_rt/6, xav_amir_compute_fxret/2]).
 
 %% Inline fast-path macro for `xav-amir-step-fpm-fast`: uses precomputed `bare` (`xav-fpm-bare-p fpm`) to avoid
 %% redundant `fpm` probes and 10-arg calls on ~85% of instructions.
@@ -3534,17 +3534,6 @@ xav_amir_catch_ret_tail_p(Imap, Idx, End) ->
         false -> nil
     end.
 
-%% Delete the `'fx` entries among keys `ks` of overflow map `ov`.
-% -spec xav_rslots_drop_fx_loop(xai_int_list(), xai_rslots_ov()) -> xai_rslots_ov().
-xav_rslots_drop_fx_loop(Ks, Ov) ->
-    case (Ks =:= nil orelse Ks =:= []) of
-        true -> Ov;
-        false -> case (maps:get(al_car(Ks), Ov, nil) =:= fx) of
-            true -> xav_rslots_drop_fx_loop(al_cdr(Ks), maps:remove(al_car(Ks), Ov));
-            false -> xav_rslots_drop_fx_loop(al_cdr(Ks), Ov)
-        end
-    end.
-
 %% Raw-slot map without its `'fx` proofs (they become clean, i.e. tagged), for the registration edge of a handler.
 % -spec xav_rslots_drop_fx(xai_rslots_map()) -> xai_rslots_map().
 xav_rslots_drop_fx(Rslots) ->
@@ -3559,7 +3548,11 @@ xav_rslots_drop_fx(Rslots) ->
             Nw1 = xav_rs_word_drop_fx(W1, W1, 0),
             Nov = case (al_len(Ov) =:= 0) of
                 true -> Ov;
-                false -> xav_rslots_drop_fx_loop(maps:keys(Ov), Ov)
+                false ->
+                    al_map_fold(fun(Acc, K, V) -> case (V =:= fx) of
+        true -> maps:remove(K, Acc);
+        false -> Acc
+    end end, Ov, Ov)
             end,
             case ((Nw1 =:= 0) andalso (al_len(Nov) =:= 0)) of
                 true -> Nw0;
@@ -6502,6 +6495,10 @@ al_map_get_or(M, K, D) when is_map(M) ->
         error -> D
     end;
 al_map_get_or(_, _, _) -> erlang:error(badarg).
+
+al_map_fold(Fn, Init, M) when is_function(Fn, 3), is_map(M) ->
+    maps:fold(fun(K, V, Acc) -> Fn(Acc, K, V) end, Init, M);
+al_map_fold(_, _, _) -> erlang:error(badarg).
 
 al_try_parse_lisp(S) when is_list(S) -> alien_rt:try_parse_lisp(S);
 al_try_parse_lisp(_) -> erlang:error(badarg).

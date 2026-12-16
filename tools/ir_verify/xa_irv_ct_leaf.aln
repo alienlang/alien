@@ -118,18 +118,24 @@
 ;; State with every (key . value) of args written.
 (def xcl-set-args (st args) (if (null args) st (xcl-set-args (xcl-set st (car (car args)) (cdr (car args))) (cdr args))))
 
-;; Pointwise join (widening when w) of frame cells over keys ks.
+;; Pointwise join (widening when w) of frame cell maps `a` and `b` without `map-keys` sorting.
 ;; Enforce lattice: public < absent (unwritten -> secret on read) < 2 (secret-written -> must wipe on ret).
-(def xcl-cjoin-keys (ks acc a b (w bool))
-  (if (null ks) acc
-    (let* ((c (car ks)) (ha (has a c)) (hb (has b c)))
-      (cond
-        ((and ha hb)
-         (let ((x (get a c)) (y (get b c)))
-           (xcl-cjoin-keys (cdr ks) (put acc c (if w (xcl-widen x y) (xcl-join x y))) a b w)))
-        ((or (and ha (fx= (get a c) 2)) (and hb (fx= (get b c) 2)))
-         (xcl-cjoin-keys (cdr ks) (put acc c 2) a b w))
-        (t (xcl-cjoin-keys (cdr ks) acc a b w))))))
+(def- xcl-cjoin-maps (a b (w bool))
+  (if (eq a b)
+    a
+    (let ((s1 (map-fold
+                (lambda (acc (c i64) (x i64))
+                  (cond
+                    ((has b c)
+                     (let ((y (get b c)))
+                       (put acc c (cond ((fx= x y) x) (w (xcl-widen x y)) (t (xcl-join x y))))))
+                    ((fx= x 2) (put acc c 2))
+                    (t acc)))
+                (map) a)))
+      (map-fold
+        (lambda (acc (c i64) (y i64))
+          (if (or (has a c) (not (fx= y 2))) acc (put acc c 2)))
+        s1 b))))
 
 ;; Pointwise join of register keys i..80 into the i64-vec acc.
 (def xcl-rjoin (acc ra rb (i i64) (w bool))
@@ -156,22 +162,20 @@
          (r5 (i64-vec-set r4 87 (fxand pa pb)))
          (la (i64-vec-ref ra 88)) (lb (i64-vec-ref rb 88))
          (r6 (i64-vec-set r5 88 (if (fx= la lb) la -1)))
-         (cs (xcl-cjoin-keys (map-keys (at b 1)) (xcl-cjoin-keys (map-keys (at a 1)) (map) (at a 1) (at b 1) w)
-               (at a 1) (at b 1) w)))
+         (cs (xcl-cjoin-maps (at a 1) (at b 1) w)))
     (vec r6 cs)))
 
 ;; True when register vectors agree on keys i..88.
 (def xcl-req (ra rb (i i64)) -> bool
   (cond ((fx> i 88) t) ((fx= (i64-vec-ref ra i) (i64-vec-ref rb i)) (xcl-req ra rb (fx+ i 1))) (t nil)))
 
-;; True when every cell of map a has the same value in b (-1 sentinel keeps absent distinct from public 1).
-(def xcl-ceq (ks a b) -> bool
-  (cond ((null ks) t) ((fx= (get-or a (car ks) -1) (get-or b (car ks) -1)) (xcl-ceq (cdr ks) a b)) (t nil)))
-
-;; State equality.
+;; State equality without `map-keys` allocation/sorting.
 (def xcl-seq (a b) -> bool
-  (and (xcl-req (at a 0) (at b 0) 0) (xcl-ceq (map-keys (at a 1)) (at a 1) (at b 1))
-       (xcl-ceq (map-keys (at b 1)) (at b 1) (at a 1))))
+  (let ((ma (at a 1)) (mb (at b 1)))
+    (and (xcl-req (at a 0) (at b 0) 0)
+         (or (eq ma mb)
+             (and (fx= (map-len ma) (map-len mb))
+                  (map-fold (lambda ((ok bool) (k i64) (va i64)) -> bool (and ok (has mb k) (fx= va (get mb k)))) t ma))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Memory model
@@ -311,11 +315,9 @@
 ;; Join v into every frame cell from the stack pointer value sp up to the entry stack pointer and every recorded cell.
 (def xcl-smear (st (sp i64) (v i64))
   (let* ((lo (if (fx= (xcl-k sp) 5) (xcl-splo sp) 0))
-         (st1 (xcl-cstore st (xcl-ckey lo) (fx- (xcl-ckey 0) 1) lo 0 v nil)))
-    (xcl-smear-keys st1 (map-keys (at st1 1)) v)))
-
-;; Join v into every cell of ks.
-(def xcl-smear-keys (st ks (v i64)) (if (null ks) st (xcl-smear-keys (xcl-cput st (car ks) (xcl-join (xcl-cget st (car ks)) v)) (cdr ks) v)))
+         (st1 (xcl-cstore st (xcl-ckey lo) (fx- (xcl-ckey 0) 1) lo 0 v nil))
+         (cm (at st1 1)))
+    (vec (at st1 0) (map-fold (lambda (acc (c i64) (cv i64)) (put acc c (xcl-join cv v))) cm cm))))
 
 ;; Store v of width w at address class ea: (pair state error-or-nil).
 (def xcl-store (st ea (w i64) (v i64) (sp i64))
@@ -467,7 +469,7 @@
   (let ((c (at ins 10)))
     (cond
       ((not (null c)) (xcl-set (xcl-set (xcl-set st 81 (at c 0)) 82 (at c 1)) 83 (at c 2)))
-      ((member fk (at ins 2)) (xcl-set st 81 -1))
+      ((xcl-int-in-p fk (at ins 2)) (xcl-set st 81 -1))
       (t st))))
 
 ;; Finish an instruction: write v to its destinations, zero its zero-destinations, store to memory when it writes
@@ -813,10 +815,10 @@
       ((fx= kv 15) (cons (xcl-err cx i "conditional branch on call-clobbered/undefined register or flags") nil))
       ((xcl-verdict-p kv) (cons (xcl-err cx i "conditional branch on secret verdict") nil))
       ((not (fx= kv 2)) (cons cx nil))
-      ((and (not (null prev)) (at prev 7) (member key (at prev 2)) (fx> (at (get cx "pol") 1) 0)
-         (if (equal (get cx "arch") "aarch64")
-           (and (member (at ins 9) '(10 11)) (not (has (get cx "lead") i)))
-           (and (member (at ins 9) '(5 6)) (not (has (get cx "lead") i))))
+      ((and (not (null prev)) (at prev 7) (xcl-int-in-p key (at prev 2)) (fx> (at (get cx "pol") 1) 0)
+         (let ((cls (at ins 9)))
+           (and (not (has (get cx "lead") i))
+                (if (equal (get cx "arch") "aarch64") (or (fx= cls 10) (fx= cls 11)) (or (fx= cls 5) (fx= cls 6)))))
          (xcl-cc-verdict cx i ins st key))
        (cons (put cx "vd" (put (get cx "vd") i t)) t))
       (t (cons (xcl-err cx i "conditional branch on secret data") nil)))))
@@ -915,7 +917,7 @@
          (lim (if (equal (get cx "arch") "aarch64") 31 16))
          (gs (xcl-sec-keys st (xcl-range 0 lim (list 80)) nil))
          (vs (xcl-sec-keys st (at av 2) nil))
-         (cs (xcl-sec-keys-c st (map-keys (at st 1)) nil))
+         (cs (xcl-sec-cells st))
          (cx1 (if (null gs) cx0 (xcl-err-k cx0 i "trap-gpr" "secret left in GPR or flags at trap")))
          (cx2 (if (null vs) cx1 (xcl-err-k cx1 i "trap-vec" "secret left in vector register at trap"))))
     (if (null cs) cx2 (xcl-err-k cx2 i "trap-stk" "secret left on stack at trap"))))
@@ -940,11 +942,11 @@
                         (t cx0)))
                 cx0))
          (cx1 (xcl-shim-cs-check (xcl-ret-ecc cx1 i st) i st))
-         (vs (xcl-sec-keys st (append (get cx "wipe-gprs") (at av 2)) nil))
+         (vs (xcl-sec-keys st (at av 2) (xcl-sec-keys st (get cx "wipe-gprs") nil)))
          (cx2 (if (null vs) cx1
                 (xcl-err-k cx1 i "vec" (cat "missing zeroization: secret left in "
                                  (string-join (xcl-mapl (lambda (k) (xcl-kname cx k)) vs) ",") " at ret"))))
-         (cs (xcl-sec-keys-c st (map-keys (at st 1)) nil)))
+         (cs (xcl-sec-cells st)))
     (if (null cs) cx2
       (xcl-err-k cx2 i "stack" (cat "missing zeroization: " (str (xav-list-len cs)) " stack cells hold secret data at ret ("
                        (xcl-cell-span cs) ")")))))
@@ -989,9 +991,9 @@
        (xcl-err cx1 i "outlined trampoline helper returned without performing required TC/save/cleanup work"))
       (t cx1))))
 
-;; Secret frame cells among ks.
-(def xcl-sec-keys-c (st ks acc)
-  (if (null ks) acc (xcl-sec-keys-c st (cdr ks) (if (fx= (xcl-cget st (car ks)) 2) (cons (car ks) acc) acc))))
+;; Secret frame cells in `st`'s cell map via `map-fold` (zero `map-keys` sort).
+(def xcl-sec-cells (st)
+  (map-fold (lambda (acc (c i64) (v i64)) (if (fx= v 2) (cons c acc) acc)) nil (at st 1)))
 
 ;; "entry_sp-0x..+0x.." span of cells cs.
 (def xcl-cell-span (cs) -> str
@@ -1123,10 +1125,16 @@
     "rt_p384_mont_mul_hw" "rt_p384_mont_sq_hw" "rt_p384_add_hw" "rt_p384_sub_hw" "rt_p384_lookup_hw"
     "rt_mont_mul_hw" "rt_mont_sqr_hw" "rt_mont_gather_hw" "rt_mont_rmodn_hw"))
 
-;; Policy of a known leaf: (vec kind max-verdicts [strict-cc or GPR wipe list]), or nil for unknown symbols. Kind 0 is a
-;; probe (public inputs only), 1 is a context pointer in the first argument, 2 is pointer arguments, and 3 is
-;; pointer arguments with the ECC register and flag scrub.
-(def xcl-policy ((arch str) (name str))
+;; Build single-source-of-truth HAMT set directly from `xcl-x64-ecc-leaves` (O(1) membership, zero duplication).
+(def xcl-x64-ecc-map () -> xai-str-set
+  (xav-list-fold (lambda ((m xai-str-set) (s str)) -> xai-str-set (put m s t)) (map) (xcl-x64-ecc-leaves)))
+
+;; True when `name` is in `xcl-x64-ecc-leaves` (O(1) via precomputed `emap` when non-nil, else single-source list scan).
+(def- xcl-x64-ecc-leaf-p ((name str) emap) -> bool
+  (if (mapp emap) (has emap name) (not (null (member name (xcl-x64-ecc-leaves))))))
+
+;; Policy of a known leaf using precomputed single-source maps `(emap, smap)` when non-nil, or nil for unknown symbols.
+(def xcl-policy-with ((arch str) (name str) emap smap)
   (let ((tbl (if (equal arch "aarch64")
                '(("rt_aead_hw_probe" 0 0) ("rt_sha512_hw_probe" 0 0) ("rt_pqc_hw_probe" 0 0)
                  ("rt_aead_aes128_ecb_hw" 1 0 (1 2 3 4 9 14))
@@ -1152,9 +1160,15 @@
                  ("rt_pqmul_avx2" 2 2) ("rt_sha256_blocks_shani" 2 0) ("rt_sha1_blocks_shani" 2 0)))))
     (cond
       ((and (equal arch "x86-64") (or (equal name "rt_ecc_hw_probe") (equal name "rt_modexp_hw_probe"))) (vec 0 0))
-      ((and (equal arch "x86-64") (member name (xcl-x64-ecc-leaves))) (vec 3 0))
+      ((and (equal arch "x86-64") (xcl-x64-ecc-leaf-p name emap)) (vec 3 0))
       (t (let ((p (xcl-policy-find tbl name)))
-           (if (null p) (xcl-shim-policy arch name) p))))))
+           (if (null p) (xcl-shim-policy-with arch name smap) p))))))
+
+;; Policy of a known leaf: (vec kind max-verdicts [strict-cc or GPR wipe list]), or nil for unknown symbols. Kind 0 is a
+;; probe (public inputs only), 1 is a context pointer in the first argument, 2 is pointer arguments, and 3 is
+;; pointer arguments with the ECC register and flag scrub.
+(def xcl-policy ((arch str) (name str))
+  (xcl-policy-with arch name nil nil))
 
 ;; Linear lookup in a policy table.
 (def xcl-policy-find (tbl (name str))
@@ -1294,7 +1308,7 @@
               (if (not (fx= (fxand exm 1) 0))
                 nil
                 (cat sym ": no reachable valid return exit (infinite loop or trap-only leaf)")))))
-         (nv (xav-list-len (map-keys (get cx "vd"))))
+         (nv (map-len (get cx "vd")))
          (errs0 (xcl-mapl (lambda (e) (cat sym e)) (xav-append-fast (reverse r-errs) (xcl-mapl (lambda (k) (get (get cx "eset") k)) (reverse (get cx "errs"))))))
          (errs (if (null exit-err) errs0 (cons exit-err errs0)))
          (errs2 (cond ((fx= n 0) (cons (cat sym ": empty leaf") errs))
@@ -1713,9 +1727,10 @@
   (let ((wq (if (fx= (fxand rex 8) 0) 4 8))
         (rb (fx= (fxand rex 4) (fxshl (fxand rex 1) 2))))
     (cond
-      ((and (fx= pf 1) (member b '(239)) (xcl-same-rr code q end) rb)
+      ((and (fx= pf 1) (fx= b 239) (xcl-same-rr code q end) rb)
        (xcl-pub (fx+ (fx- q p0) 2) (list (fx+ 16 (fxor (fxand (fxshr (at code (fx+ q 1)) 3) 7) (if (fx= (fxand rex 4) 0) 0 8)))) 0 "pxor"))
-      ((and (fx= pf 1) (member b '(212 219 223 235 239 254 250 251 108 109 98 106 97 105 244 118 102)))
+      ((and (fx= pf 1)
+            (case b ((212 219 223 235 239 254 250 251 108 109 98 106 97 105 244 118 102) t) (else nil)))
        (xcl-xop code p0 q end rex 0 16 0 "sse" nil nil nil))
       ((and (or (fx= pf 1) (fx= pf 4)) (fx= b 111)) (xcl-xop code p0 q end rex 1 16 0 "movdqu" nil nil nil))
       ((and (or (fx= pf 1) (fx= pf 4)) (fx= b 127)) (xcl-xop code p0 q end rex 2 16 0 "movdqu" nil nil nil))
@@ -1744,7 +1759,8 @@
     (let ((b (at code q)))
       (cond
         ((and (fx= b 246) (or (fx= pf 1) (fx= pf 4))) (xcl-x86-adx code p0 q end pf rex))
-        ((and (fx= pf 1) (member b '(0 220 221 222 223 4 11 28 29 30))) (xcl-xop code p0 q end rex 0 16 0 "sse38" nil nil nil))
+        ((and (fx= pf 1) (case b ((0 220 221 222 223 4 11 28 29 30) t) (else nil)))
+         (xcl-xop code p0 q end rex 0 16 0 "sse38" nil nil nil))
         ((and (fx= pf 1) (fx= b 219)) (xcl-xop code p0 q end rex 1 16 0 "aesimc" nil nil nil))
         ((and (fx= pf 1) (fx= b 23)) (xcl-xop code p0 q end rex 3 16 0 "ptest" nil nil nil))
         ((and (fx= pf 0) (or (fx= b 200) (fx= b 201) (fx= b 202))) (xcl-xop code p0 q end rex 0 16 0 "sha1" nil nil nil))
@@ -1757,7 +1773,7 @@
   (if (fx>= q end) (xcl-bad 0 "truncated")
     (let ((b (at code q)))
       (cond
-        ((and (fx= pf 1) (member b '(15 68 14))) (xcl-xop code p0 q end rex 0 16 1 "sse3a" nil nil nil))
+        ((and (fx= pf 1) (case b ((15 68 14) t) (else nil))) (xcl-xop code p0 q end rex 0 16 1 "sse3a" nil nil nil))
         ((and (fx= pf 1) (fx= b 223)) (xcl-xop code p0 q end rex 1 16 1 "aeskeygenassist" nil nil nil))
         ((and (fx= pf 0) (fx= b 204)) (xcl-xop code p0 q end rex 0 16 1 "sha1rnds4" nil nil nil))
         (t (xcl-bad (fx+ (fx- q p0) 1) (cat "unknown opcode 0x0f 0x3a 0x" (xcl-hex b))))))))
@@ -1782,16 +1798,18 @@
 (def xcl-vex-form ((mm i64) (pp i64) (o i64)) -> i64
   (cond
     ((and (fx= mm 1) (fx= pp 1))
-     (cond ((member o '(212 219 223 235 239 254 250 251 108 109 98 106 97 105 244 118 102 252 213 214)) (if (fx= o 214) 4 1))
-           ((or (fx= o 111) (fx= o 112)) 2) ((member o '(113 114 115)) 3) ((fx= o 127) 4) ((fx= o 110) 9) ((fx= o 126) 10) (t 0)))
+     (case o
+       ((212 219 223 235 239 254 250 251 108 109 98 106 97 105 244 118 102 252 213) 1)
+       ((214 127) 4) ((111 112) 2) ((113 114 115) 3) (110 9) (126 10) (else 0)))
     ((and (fx= mm 1) (fx= pp 2)) (cond ((or (fx= o 111) (fx= o 126)) 2) ((fx= o 127) 4) (t 0)))
     ((and (fx= mm 1) (fx= pp 0)) (cond ((fx= o 87) 1) ((or (fx= o 16) (fx= o 40)) 2) ((or (fx= o 17) (fx= o 41)) 4) (t 0)))
     ((and (fx= mm 2) (fx= pp 1))
-     (cond ((member o '(0 220 221 222 223 40 64 54 69 70 71 11 43 57 59 61 63 62 4 28 29 30)) 1)
-           ((member o '(88 89 90 37 24 25 32 33 35 36)) 2) ((fx= o 23) 5) (t 0)))
+     (case o
+       ((0 220 221 222 223 40 64 54 69 70 71 11 43 57 59 61 63 62 4 28 29 30) 1)
+       ((88 89 90 37 24 25 32 33 35 36) 2) (23 5) (else 0)))
     ((and (fx= mm 2) (fx= pp 0) (fx= o 242)) 7)
     ((and (fx= mm 2) (fx= pp 3) (fx= o 246)) 8)
-    ((and (fx= mm 3) (fx= pp 1)) (cond ((member o '(15 68 70 56 2 14 0 1)) (if (fx<= o 1) 2 1)) ((fx= o 57) 4) (t 0)))
+    ((and (fx= mm 3) (fx= pp 1)) (case o ((0 1) 2) ((15 68 70 56 2 14) 1) (57 4) (else 0)))
     ((and (fx= mm 3) (fx= pp 3) (fx= o 240)) 6)
     (t 0)))
 
@@ -1846,22 +1864,30 @@
   (let ((fv (fxshl 16 ll)) (w1 (not (fx= w 0))))
     (cond
       ((and (fx= mm 1) (fx= pp 1))
-       (cond ((member o '(239 254 212 219 235 223 108 109 98 106 244 250 251)) (cons 1 fv))
-             ((or (fx= o 111) (fx= o 112)) (cons 2 fv)) ((member o '(113 114 115)) (cons 3 fv)) ((fx= o 127) (cons 4 fv))
-             ((and (fx= o 214) (fx= ll 0) w1) (cons 4 8))
-             ((and (fx= o 110) (fx= ll 0)) (cons 9 (if w1 8 4)))
-             ((and (fx= o 126) (fx= ll 0)) (cons 10 (if w1 8 4)))
-             (t (cons 0 0))))
+       (case o
+         ((239 254 212 219 235 223 108 109 98 106 244 250 251) (cons 1 fv))
+         ((111 112) (cons 2 fv))
+         ((113 114 115) (cons 3 fv))
+         (127 (cons 4 fv))
+         (214 (if (and (fx= ll 0) w1) (cons 4 8) (cons 0 0)))
+         (110 (if (fx= ll 0) (cons 9 (if w1 8 4)) (cons 0 0)))
+         (126 (if (fx= ll 0) (cons 10 (if w1 8 4)) (cons 0 0)))
+         (else (cons 0 0))))
       ((and (fx= mm 1) (fx= pp 2))
        (cond ((fx= o 111) (cons 2 fv)) ((and (fx= o 126) (fx= ll 0) w1) (cons 2 8)) ((fx= o 127) (cons 4 fv)) (t (cons 0 0))))
       ((and (fx= mm 2) (fx= pp 1))
-       (cond ((member o '(0 220 221 222 223 64 180 181)) (cons 1 fv))
-             ((and (fx= o 88) (not w1)) (cons 2 4)) ((and (fx= o 89) w1) (cons 2 8))
-             ((and (fx= o 90) (fx> ll 0)) (cons 2 16)) (t (cons 0 0))))
+       (case o
+         ((0 220 221 222 223 64 180 181) (cons 1 fv))
+         (88 (if (not w1) (cons 2 4) (cons 0 0)))
+         (89 (if w1 (cons 2 8) (cons 0 0)))
+         (90 (if (fx> ll 0) (cons 2 16) (cons 0 0)))
+         (else (cons 0 0))))
       ((and (fx= mm 3) (fx= pp 1))
-       (cond ((member o '(68 37 67 3 15)) (cons 1 fv)) ((and (fx= o 0) (fx> ll 0) w1) (cons 2 fv))
-             ((fx= o 56) (cons 1 16)) ((fx= o 58) (cons 1 32))
-             ((fx= o 57) (cons 4 16)) ((fx= o 59) (cons 4 32)) (t (cons 0 0))))
+       (case o
+         ((68 37 67 3 15) (cons 1 fv))
+         (0 (if (and (fx> ll 0) w1) (cons 2 fv) (cons 0 0)))
+         (56 (cons 1 16)) (58 (cons 1 32)) (57 (cons 4 16)) (59 (cons 4 32))
+         (else (cons 0 0))))
       (t (cons 0 0)))))
 
 ;; EVEX instruction at opcode byte q: extend ModRM.reg by EVEX.R' and a register rm by EVEX.X (rejecting EVEX.X == 0
@@ -2006,47 +2032,47 @@
     (at r 0)))
 
 ;; Verify every required AArch64 TC/outlined trampoline helper in `hs` against its policy (`pk 7` or `pk 8`,
-;; transitively) before trusting its summary.
-(def- xcl-check-tc-helpers ((s str) (arch str) syms relas (et-rel bool) (sym str) hs acc)
+;; transitively) before trusting its summary. Reuses `asym-all` on non-`ET_REL` ELFs.
+(def- xcl-check-tc-helpers ((s str) (arch str) syms relas (et-rel bool) (sym str) hs acc emap smap asym-all)
   (if (null hs)
     (reverse acc)
-    (let* ((hnm (car hs)) (he (get syms hnm)) (hpol (xcl-policy arch hnm)))
+    (let* ((hnm (car hs)) (he (get syms hnm)) (hpol (xcl-policy-with arch hnm emap smap)))
       (cond
         ((or (null he) (not (vecp he)) (null hpol))
          (xcl-check-tc-helpers s arch syms relas et-rel sym (cdr hs)
-           (cons (cat sym ": required helper " hnm " missing or invalid in ELF (cannot trust summary)") acc)))
+           (cons (cat sym ": required helper " hnm " missing or invalid in ELF (cannot trust summary)") acc) emap smap asym-all))
         (t
          (let* ((hsh (if (fx> (len he) 3) (at he 3) -1))
-                (hasym (xcl-addr-sym-map-sec syms (if et-rel hsh -1)))
+                (hasym (if et-rel (xcl-addr-sym-map-sec syms hsh) asym-all))
                 (hr (xcl-audit-ex s (at he 0) (at he 2) (at he 1) arch hnm hpol hasym relas hsh))
                 (sub (if (and (at hr 0) (fx> (len hr) 4) (pairp (at hr 4)))
-                       (xcl-check-tc-helpers s arch syms relas et-rel hnm (at hr 4) nil)
+                       (xcl-check-tc-helpers s arch syms relas et-rel hnm (at hr 4) nil emap smap asym-all)
                        nil))
                 (acc1 (if (at hr 0)
                         (if (null sub) acc (cons (cat sym ": nested helper of " hnm " failed verification (fail closed)") acc))
                         (cons (cat sym ": called helper " hnm " failed helper verification (fail closed)") acc))))
-           (xcl-check-tc-helpers s arch syms relas et-rel sym (cdr hs) acc1)))))))
+           (xcl-check-tc-helpers s arch syms relas et-rel sym (cdr hs) acc1 emap smap asym-all)))))))
 
 ;; Audit each name of names found in syms; missing names fail when required.
-(def xcl-run-syms ((s str) (arch str) syms relas (et-rel bool) names (req bool) (ok bool) (cnt i64)) -> (pair bool i64) !io
+(def xcl-run-syms ((s str) (arch str) syms relas (et-rel bool) names (req bool) (ok bool) (cnt i64) emap smap asym-all) -> (pair bool i64) !io
   (if (null names) (cons ok cnt)
     (let* ((nm (car names)) (e (get syms (car names))))
       (cond
-        ((null e) (if req (progn (print (cat "CT-LEAF FAIL " arch " " nm ": symbol not found")) (xcl-run-syms s arch syms relas et-rel (cdr names) req nil cnt))
-                    (xcl-run-syms s arch syms relas et-rel (cdr names) req ok cnt)))
+        ((null e) (if req (progn (print (cat "CT-LEAF FAIL " arch " " nm ": symbol not found")) (xcl-run-syms s arch syms relas et-rel (cdr names) req nil cnt emap smap asym-all))
+                    (xcl-run-syms s arch syms relas et-rel (cdr names) req ok cnt emap smap asym-all)))
         ((eq e 'dup) (progn (print (cat "CT-LEAF FAIL " arch " " nm ": duplicate executable symbol definitions"))
-                       (xcl-run-syms s arch syms relas et-rel (cdr names) req nil (fx+ cnt 1))))
+                       (xcl-run-syms s arch syms relas et-rel (cdr names) req nil (fx+ cnt 1) emap smap asym-all)))
         ((eq e 'bad) (progn (print (cat "CT-LEAF FAIL " arch " " nm ": symbol failed executable PT_LOAD/section validation"))
-                       (xcl-run-syms s arch syms relas et-rel (cdr names) req nil (fx+ cnt 1))))
-        (t (let* ((pol (let ((p (xcl-policy arch nm))) (if (null p) (vec 2 0) p)))
+                       (xcl-run-syms s arch syms relas et-rel (cdr names) req nil (fx+ cnt 1) emap smap asym-all)))
+        (t (let* ((pol (let ((p (xcl-policy-with arch nm emap smap))) (if (null p) (vec 2 0) p)))
                   (shndx (if (fx> (len e) 3) (at e 3) -1))
-                  (asym (xcl-addr-sym-map-sec syms (if et-rel shndx -1)))
+                  (asym (if et-rel (xcl-addr-sym-map-sec syms shndx) asym-all))
                   (r0 (xcl-audit-ex s (at e 0) (at e 2) (at e 1) arch nm pol asym relas shndx))
                   (herrs (if (and (fx> (len r0) 4) (pairp (at r0 4)))
-                           (xcl-check-tc-helpers s arch syms relas et-rel nm (at r0 4) nil)
+                           (xcl-check-tc-helpers s arch syms relas et-rel nm (at r0 4) nil emap smap asym-all)
                            nil))
                   (r (if (null herrs) r0 (vec nil (xav-append-fast (at r0 1) herrs) (at r0 2) (at r0 3)))))
-             (xcl-run-syms s arch syms relas et-rel (cdr names) req (and (xcl-report arch nm r (at e 2)) ok) (fx+ cnt 1))))))))
+             (xcl-run-syms s arch syms relas et-rel (cdr names) req (and (xcl-report arch nm r (at e 2)) ok) (fx+ cnt 1) emap smap asym-all)))))))
 
 ;; --ct-leaf <elf>: audit every known leaf present (and every --leaf name, which must be present). True on success.
 (def xcl-run-elf ((path str) want) -> bool (!io !fs-ro !try)
@@ -2057,8 +2083,11 @@
         (if (stringp pe) (progn (print (cat "CT-LEAF FAIL " path ": " pe)) nil)
           (let* ((arch (at pe 0)) (syms (at pe 1)) (relas (at pe 2))
                  (et-rel (and (vecp relas) (fx= (at relas 0) 1)))
-                 (r (if (null want) (xcl-run-syms s arch syms relas et-rel (xcl-known-leaves arch) nil t 0)
-                      (xcl-run-syms s arch syms relas et-rel want t t 0))))
+                 (emap (xcl-x64-ecc-map))
+                 (smap (xcl-shim-ops-map))
+                 (asym-all (if et-rel nil (xcl-addr-sym-map-sec syms -1)))
+                 (r (if (null want) (xcl-run-syms s arch syms relas et-rel (xcl-known-leaves arch) nil t 0 emap smap asym-all)
+                      (xcl-run-syms s arch syms relas et-rel want t t 0 emap smap asym-all))))
             (print (cat "CT-LEAF SUMMARY " arch " " path ": " (str (cdr r)) " leaves audited, " (if (car r) "all pass" "FAIL")))
             (and (car r) (fx> (cdr r) 0))))))))
 

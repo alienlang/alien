@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 179 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 177 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1606,30 +1606,35 @@ fn xav_fpx_rm_meet(ra: i64, rb: i64, r: i64, acc: i64) -> i64 {
 }
 
 /// Intersect two `[rbp+disp] -> flag-id` spill-slot maps at a CFG merge point.
-// local
-fn xav_fpx_sm_meet(a: HashMap<Val, Val>, b: HashMap<Val, Val>, ks: Vec<Val>, acc: HashMap<Val, Val>) -> HashMap<Val, Val> {
-    if ks.is_none() {
-        acc
+pub fn xav_fpx_sm_meet(a: HashMap<Val, Val>, b: HashMap<Val, Val>) -> HashMap<Val, Val> {
+    if al_eq(a, b) {
+        a
+    } else if ((a.len() == 0) || (b.len() == 0)) {
+        HashMap::new()
     } else {
-        let k = head(ks);
-        let va = a.get(k);
-        let vb = b.get(k);
-        xav_fpx_sm_meet(a, b, tail(ks), (if ((!va.is_none()) && (va == vb)) { map_put(acc, k, va) } else { acc }))
+        al_map_fold((|acc: HashMap<Val, Val>, k, va| -> HashMap<Val, Val> {
+            if ((!va.is_none()) && b.contains_key(k) && (va == b.get(k))) {
+                map_put(acc, k, va)
+            } else {
+                acc
+            }
+        }), HashMap::new(), a)
     }
 }
 
 /// Drop every 8-byte spill slot in `sm` overlapping `[wdisp, wdisp + 8)`.
 // local
-fn xav_fpx_sm_kill(sm: HashMap<Val, Val>, ks: Vec<Val>, wdisp: i64, acc: HashMap<Val, Val>) -> HashMap<Val, Val> {
-    if ks.is_none() {
-        acc
+fn xav_fpx_sm_kill(sm: HashMap<Val, Val>, wdisp: i64) -> HashMap<Val, Val> {
+    if (sm.len() == 0) {
+        sm
     } else {
-        let d = head(ks);
-        xav_fpx_sm_kill(sm, tail(ks), wdisp, if ((d < al_wrap((wdisp + 8))) && (al_wrap((d + 8)) > wdisp)) {
-            acc
-        } else {
-            map_put(acc, d, sm.get(d))
-        })
+        al_map_fold((|acc: HashMap<Val, Val>, d: i64, _v| -> HashMap<Val, Val> {
+            if ((d < al_wrap((wdisp + 8))) && (al_wrap((d + 8)) > wdisp)) {
+                map_del(acc, d)
+            } else {
+                acc
+            }
+        }), sm, sm)
     }
 }
 
@@ -1690,7 +1695,7 @@ fn xav_amir_fpx_step(st: Vec<Val>, ins: Vec<Val>) -> Vec<Val> {
             let s = xav_i3(ins);
             if ((b == 5) && al_truthy(&(fixnump(disp)))) {
                 let v = xav_fpx_rm_get(rm, s);
-                let sm0 = (if (sm.len() == 0) { sm } else { xav_fpx_sm_kill(sm, map_keys(sm), disp, HashMap::new()) });
+                let sm0 = (if (sm.len() == 0) { sm } else { xav_fpx_sm_kill(sm, disp) });
                 vec![gm, rm, (if (v > 0) { map_put(sm0, disp, v) } else { sm0 }), cc]
             } else {
                 vec![gm, rm, HashMap::new(), cc]
@@ -1737,11 +1742,7 @@ fn xav_amir_fpx_prop(dst: i64, st: Vec<Val>, states: Vec<Val>, wl: Vec<Val>) -> 
         } else {
             let gm = (al_at(cur, 0) & al_at(st, 0));
             let rm = xav_fpx_rm_meet(al_at(cur, 1), al_at(st, 1), 0, 0);
-            let sm = if (((al_at(cur, 2)).len() == 0) || ((al_at(st, 2)).len() == 0)) {
-                HashMap::new()
-            } else {
-                xav_fpx_sm_meet(al_at(cur, 2), al_at(st, 2), map_keys(al_at(cur, 2)), HashMap::new())
-            };
+            let sm = xav_fpx_sm_meet(al_at(cur, 2), al_at(st, 2));
             let cc = (if (al_at(cur, 3) == al_at(st, 3)) { al_at(cur, 3) } else { 0 });
             let jn = vec![gm, rm, sm, cc];
             if (jn == cur) {
@@ -3153,32 +3154,6 @@ pub fn xav_amir_taint_store_range(lo: i64, hi: i64, rslots: XaiRslotsMap) -> Xai
     }
 }
 
-/// Check whether any tainted stack offset in overflow map `ov` falls inside the active GC root-slot range.
-pub fn xav_amir_rslots_has_gc_loop(ks: XaiIntList, ov: XaiRslotsOv, framed: bool, has_pushi: bool, nslots: i64) -> bool {
-    if ks.is_none() {
-        None
-    } else if al_truthy(&({
-        let v = ov.get(head(ks));
-        if (!(al_eq(v, sym("nfx")))) {
-            if (!(al_eq(v, sym("nfx-nil")))) {
-                if (!(al_eq(v, sym("fx")))) {
-                    xav_amir_is_gc_slot_p(framed, has_pushi, nslots, head(ks))
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        }
-    })) {
-        true
-    } else {
-        xav_amir_rslots_has_gc_loop(tail(ks), ov, framed, has_pushi, nslots)
-    }
-}
-
 /// Fast-path check for whether any active GC root slot is currently tainted with raw/uninitialized data at a safepoint.
 pub fn xav_amir_rslots_has_gc_p(rslots: XaiRslotsMap, framed: bool, has_pushi: bool, nslots: i64) -> bool {
     if ((!al_truthy(&(framed))) || (!al_truthy(&(has_pushi))) || (nslots <= 0) || al_eq(rslots, 0)) {
@@ -3197,7 +3172,25 @@ pub fn xav_amir_rslots_has_gc_p(rslots: XaiRslotsMap, framed: bool, has_pushi: b
                 || {
                     let ov = tail(tail(rslots));
                     if (ov.len() > 0) {
-                        xav_amir_rslots_has_gc_loop(map_keys(ov), ov, framed, has_pushi, nslots)
+                        al_map_fold((|hit: bool, k: i64, v| -> bool {
+                            if al_truthy(&(hit)) {
+                                hit
+                            } else {
+                                if (!(al_eq(v, sym("nfx")))) {
+                                    if (!(al_eq(v, sym("nfx-nil")))) {
+                                        if (!(al_eq(v, sym("fx")))) {
+                                            xav_amir_is_gc_slot_p(framed, has_pushi, nslots, k)
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            }
+                        }), None, ov)
                     } else {
                         None
                     }
@@ -3586,27 +3579,7 @@ pub fn xav_amir_uninit_gc_read_p(rslots: Val, lo: Val, w: Val, n: Val) -> Val {
     }
 }
 
-/// AIR GC-root window check at a GC call on overflow map `ov`.
-pub fn xav_amir_rslots_bad_loop(ks: Val, ov: XaiRslotsOv, framed: Val, has_pushi: Val, lo: Val, hi: Val) -> Val {
-    if ks.is_none() {
-        None
-    } else if al_truthy(&({
-        let v = ov.get(head(ks));
-        if (al_eq(v, sym("nfx")) || al_eq(v, sym("nfx-nil")) || al_eq(v, sym("fx"))) {
-            None
-        } else if al_eq(v, sym("uninit")) {
-            xav_amir_is_gc_slot_p(framed, has_pushi, lo, head(ks))
-        } else {
-            xav_amir_is_gc_slot_p(framed, has_pushi, hi, head(ks))
-        }
-    })) {
-        true
-    } else {
-        xav_amir_rslots_bad_loop(tail(ks), ov, framed, has_pushi, lo, hi)
-    }
-}
-
-/// True when an AIR GC call would scan a bad slot (see xav-amir-rslots-bad-loop); HI below LO counts as LO.
+/// True when an AIR GC call would scan a bad slot; HI below LO counts as LO.
 pub fn xav_amir_rslots_bad_p(rslots: Val, framed: Val, has_pushi: Val, lo: Val, hi: Val) -> Val {
     let h = (if (hi > lo) { hi } else { lo });
     if ((!al_truthy(&(framed))) || (!al_truthy(&(has_pushi))) || (h <= 0) || al_eq(rslots, 0)) {
@@ -3621,7 +3594,13 @@ pub fn xav_amir_rslots_bad_p(rslots: Val, framed: Val, has_pushi: Val, lo: Val, 
                 || {
                     let ov = tail(tail(rslots));
                     if (ov.len() > 0) {
-                        xav_amir_rslots_bad_loop(map_keys(ov), ov, framed, has_pushi, lo, h)
+                        al_map_fold((|hit: bool, k: i64, v| -> bool {
+                            if al_truthy(&(hit)) {
+                                hit
+                            } else {
+                                (if (al_eq(v, sym("nfx")) || al_eq(v, sym("nfx-nil")) || al_eq(v, sym("fx"))) { None } else { (if al_eq(v, sym("uninit")) { xav_amir_is_gc_slot_p(framed, has_pushi, lo, k) } else { xav_amir_is_gc_slot_p(framed, has_pushi, h, k) }) })
+                            }
+                        }), None, ov)
                     } else {
                         None
                     }

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 196 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 194 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -53,6 +53,13 @@ function al_vec_ref(v, i) { // negative i counts from the end; out of range is a
 function al_map_get_or(m, k, d) { // preserves nil values when key is present
   if (!(m instanceof Map)) throw new TypeError("map-get-or: expected map");
   return m.has(k) ? m.get(k) : d;
+}
+function al_map_fold(fn, init, m) { // unordered fold calling fn(acc, k, v) for each entry
+  if (typeof fn !== "function") throw new TypeError("map-fold: expected function");
+  if (!(m instanceof Map)) throw new TypeError("map-fold: expected map");
+  let acc = init;
+  for (const [k, v] of m.entries()) acc = fn(acc, k, v);
+  return acc;
 }
 function al_int(x) { // int: integers unchanged, f64 truncated toward zero, strings parsed leniently (leading space/tab/CR/LF skipped; "12abc" -> 12, "abc" -> 0)
   if (typeof x === "bigint") return x;
@@ -1308,87 +1315,87 @@ function xavT2CalleeSavedKeyP(arch, k) {
  */
 // local
 /** @param {string} arch */
-function xavT2KeepCallTokens(arch, ks, tmap, acc) {
-  if ((!pairp(ks))) {
-    return acc;
-  } else {
-    const k = head(ks);
-    return xavT2KeepCallTokens(arch, tail(ks), tmap, (
-      (stringp(k) &&
-        (((al_len(k) >= 2n) && al_truthy(stringEqAt(k, 0n, "m:"))) ||
-          al_truthy(xavT2CcKeyP(k)) ||
-          al_truthy(xavT2UsKeyP(k)) ||
-          al_equal(k, "sp") ||
-          al_equal(k, "f64clean") ||
-          al_truthy(xavT2CalleeSavedKeyP(arch, k))))
-        ? mapPut(acc, k, (tmap.get(k) ?? null))
-        : acc
-    ));
-  }
+function xavT2KeepCallTokens(arch, tmap) {
+  return al_map_fold(((acc, k, v) => {
+    if ((stringp(k) &&
+      (((al_len(k) >= 2n) && al_truthy(stringEqAt(k, 0n, "m:"))) ||
+        al_truthy(xavT2CcKeyP(k)) ||
+        al_truthy(xavT2UsKeyP(k)) ||
+        al_equal(k, "sp") ||
+        al_equal(k, "f64clean") ||
+        al_truthy(xavT2CalleeSavedKeyP(arch, k))))) {
+      return mapPut(acc, k, v);
+    } else {
+      return acc;
+    }
+  }), new Map(), tmap);
 }
 
 /** Remove every `<pfx><DISP>` key in `tmap` whose 8-byte interval `[DISP, DISP+8)` overlaps `[lo, hi)`. */
 // local
 /** @param {string} pfx @param {bigint} plen @param {bigint} lo @param {bigint} hi */
-function xavT2DropPfxOverlap(ks, pfx, plen, lo, hi, tmap) {
-  if ((!pairp(ks))) {
+function xavT2DropPfxOverlap(pfx, plen, lo, hi, tmap) {
+  if ((al_len(tmap) === 0n)) {
     return tmap;
   } else {
-    const k = head(ks);
-    if ((stringp(k) && (al_len(k) > plen) && al_truthy(stringEqAt(k, 0n, pfx)))) {
-      const d = al_int(al_sub(k, plen, al_len(k)));
-      if (((d < hi) && (lo < al_wrap((d + 8n))))) {
-        return xavT2DropPfxOverlap(tail(ks), pfx, plen, lo, hi, mapDel(tmap, k));
+    return al_map_fold(((acc, k, _v) => {
+      if ((stringp(k) && (al_len(k) > plen) && al_truthy(stringEqAt(k, 0n, pfx)))) {
+        const d = al_int(al_sub(k, plen, al_len(k)));
+        if (((d < hi) && (lo < al_wrap((d + 8n))))) {
+          return mapDel(acc, k);
+        } else {
+          return acc;
+        }
       } else {
-        return xavT2DropPfxOverlap(tail(ks), pfx, plen, lo, hi, tmap);
+        return acc;
       }
-    } else {
-      return xavT2DropPfxOverlap(tail(ks), pfx, plen, lo, hi, tmap);
-    }
+    }), tmap, tmap);
   }
 }
 
 /** Remove every `"m:DISP"` key in `tmap` whose 8-byte interval `[DISP, DISP+8)` overlaps `[lo, hi)`. */
 // local
 /** @param {bigint} lo @param {bigint} hi */
-function xavT2DropMemOverlap(ks, lo, hi, tmap) {
-  return xavT2DropPfxOverlap(ks, "m:", 2n, lo, hi, tmap);
+function xavT2DropMemOverlap(lo, hi, tmap) {
+  return xavT2DropPfxOverlap("m:", 2n, lo, hi, tmap);
 }
 
 /** Remove every `"tc:OFF"` key in `tmap` whose 8-byte interval `[OFF, OFF+8)` overlaps `[lo, hi)`. */
 // local
 /** @param {bigint} lo @param {bigint} hi */
-function xavT2DropTcOverlap(ks, lo, hi, tmap) {
-  return xavT2DropPfxOverlap(ks, "tc:", 3n, lo, hi, tmap);
+function xavT2DropTcOverlap(lo, hi, tmap) {
+  return xavT2DropPfxOverlap("tc:", 3n, lo, hi, tmap);
 }
 
 /** Remove all `"m:*"` keys from `tmap` when an aliased or unknown-base store may clobber frame spill slots. */
 // local
-function xavT2DropAllMem(ks, tmap) {
-  if ((!pairp(ks))) {
+function xavT2DropAllMem(tmap) {
+  if ((al_len(tmap) === 0n)) {
     return tmap;
   } else {
-    const k = head(ks);
-    if ((stringp(k) && (al_len(k) > 2n) && al_truthy(stringEqAt(k, 0n, "m:")))) {
-      return xavT2DropAllMem(tail(ks), mapDel(tmap, k));
-    } else {
-      return xavT2DropAllMem(tail(ks), tmap);
-    }
+    return al_map_fold(((acc, k, _v) => {
+      if ((stringp(k) && (al_len(k) > 2n) && al_truthy(stringEqAt(k, 0n, "m:")))) {
+        return mapDel(acc, k);
+      } else {
+        return acc;
+      }
+    }), tmap, tmap);
   }
 }
 
 /** Remove all `"tc:*"` keys from `tmap` when a TC-derived store may clobber TC extra-arg slots. */
 // local
-function xavT2DropAllTc(ks, tmap) {
-  if ((!pairp(ks))) {
+function xavT2DropAllTc(tmap) {
+  if ((al_len(tmap) === 0n)) {
     return tmap;
   } else {
-    const k = head(ks);
-    if ((stringp(k) && (al_len(k) > 3n) && al_truthy(stringEqAt(k, 0n, "tc:")))) {
-      return xavT2DropAllTc(tail(ks), mapDel(tmap, k));
-    } else {
-      return xavT2DropAllTc(tail(ks), tmap);
-    }
+    return al_map_fold(((acc, k, _v) => {
+      if ((stringp(k) && (al_len(k) > 3n) && al_truthy(stringEqAt(k, 0n, "tc:")))) {
+        return mapDel(acc, k);
+      } else {
+        return acc;
+      }
+    }), tmap, tmap);
   }
 }
 
@@ -1397,22 +1404,19 @@ function xavT2DropAllTc(ks, tmap) {
  * (`"cc:*"`/`"rcc:*"`); drop all registers, `"tc:*"`, and `"hclean"` (callee may have mutated the heap before unwinding).
  */
 // local
-function xavT2CatchKeepTokens(ks, tmap, acc) {
-  if ((!pairp(ks))) {
-    return acc;
-  } else {
-    const k = head(ks);
-    return xavT2CatchKeepTokens(tail(ks), tmap, (
-      (stringp(k) &&
-        (((al_len(k) >= 2n) && al_truthy(stringEqAt(k, 0n, "m:"))) ||
-          al_truthy(xavT2CcKeyP(k)) ||
-          al_truthy(xavT2UsKeyP(k)) ||
-          al_equal(k, "sp") ||
-          al_equal(k, "f64clean")))
-        ? mapPut(acc, k, (tmap.get(k) ?? null))
-        : acc
-    ));
-  }
+function xavT2CatchKeepTokens(tmap) {
+  return al_map_fold(((acc, k, v) => {
+    if ((stringp(k) &&
+      (((al_len(k) >= 2n) && al_truthy(stringEqAt(k, 0n, "m:"))) ||
+        al_truthy(xavT2CcKeyP(k)) ||
+        al_truthy(xavT2UsKeyP(k)) ||
+        al_equal(k, "sp") ||
+        al_equal(k, "f64clean")))) {
+      return mapPut(acc, k, v);
+    } else {
+      return acc;
+    }
+  }), new Map(), tmap);
 }
 
 /** Stringify a label operand safely (handles symbols, strings, and numeric local labels without crashing `cat`). */
@@ -1629,7 +1633,7 @@ function xavT2StepCallTok(arch, tgt, lblToAir, idx, tmap) {
     al_equal(tgt, "rt_x64_wr_slow"))) {
     return mapPut(mapDel(tmap, "g:11"), "g:10", ("inst:" + al_str(idx)));
   } else {
-    const t1 = xavT2KeepCallTokens(arch, mapKeys(tmap), tmap, new Map());
+    const t1 = xavT2KeepCallTokens(arch, tmap);
     if ((!stringp(tgt))) {
       return t1;
     } else if (((!lblToAir.has(tgt)) && al_equal(tgt, "rt_f64_unbox"))) {
@@ -1670,7 +1674,7 @@ function xavT2StepCallTok(arch, tgt, lblToAir, idx, tmap) {
         return mapPut(mapPut(mapPut(t1u, ck, al_wrap((k + 1n))), "f:0", ctok), "g:0", ctok);
       } else if ((al_truthy(isAir) && al_equal(nu, me))) {
         const ctok = ("call:" + cname + "#0");
-        const t1b = xavT2DropTokSub(mapKeys(t1u), ctok, t1u);
+        const t1b = xavT2DropTokSub(ctok, t1u);
         return mapPut(mapPut(mapPut(t1b, ck, "?"), "f:0", ctok), "g:0", ctok);
       } else {
         const itok = ("inst:" + al_str(idx));
@@ -1889,14 +1893,15 @@ function xavT2AirBindBparams(pnames, k, jlists, airToks) {
 
 /** Propagate unanimous incoming `(jump ...)` tokens into all AIR-L block parameters. */
 // local
-function xavT2AirPropBparams(bks, bparams, jmap, airToks) {
-  if ((!pairp(bks))) {
-    return airToks;
-  } else {
-    const b = head(bks);
+function xavT2AirPropBparams(bparams, jmap, airToks) {
+  return al_map_fold(((acc, b, pns) => {
     const jlists = al_map_get_or(jmap, b, null);
-    return xavT2AirPropBparams(tail(bks), bparams, jmap, (pairp(jlists) ? xavT2AirBindBparams((bparams.get(b) ?? null), 0n, jlists, airToks) : airToks));
-  }
+    if (pairp(jlists)) {
+      return xavT2AirBindBparams(pns, 0n, jlists, acc);
+    } else {
+      return acc;
+    }
+  }), airToks, bparams);
 }
 
 /** Extract successor block names from an AIR-L block terminator (`jump`, `br`, `switch`). */
@@ -2033,29 +2038,22 @@ function xavT2AirF64Params(ps, f64v) {
   }
 }
 
-/** Poison any callee key in `m2` that is absent from `m1`. */
-// local
-function xavT2AirCcntMeet2(ks, m1, acc) {
-  if ((!pairp(ks))) {
-    return acc;
-  } else {
-    const k = head(ks);
-    return xavT2AirCcntMeet2(tail(ks), m1, (m1.has(k) ? acc : mapPut(acc, k, "?")));
-  }
-}
-
 /** Meet two AIR per-callee call-ordinal maps: keep equal counters, poison any disagreeing or one-sided callee to `"?"`. */
 // local
-function xavT2AirCcntMeet(ks, m1, m2, acc) {
-  if ((!pairp(ks))) {
-    return xavT2AirCcntMeet2(mapKeys(m2), m1, acc);
+function xavT2AirCcntMeet(m1, m2) {
+  if (al_eq(m1, m2)) {
+    return m1;
   } else {
-    const k = head(ks);
-    return xavT2AirCcntMeet(tail(ks), m1, m2, (
-      (m2.has(k) && al_equal((m1.get(k) ?? null), (m2.get(k) ?? null)))
-        ? mapPut(acc, k, (m1.get(k) ?? null))
-        : mapPut(acc, k, "?")
-    ));
+    const a1 = al_map_fold(((acc, k, v1) => {
+      return mapPut(acc, k, ((m2.has(k) && al_equal(v1, (m2.get(k) ?? null))) ? v1 : "?"));
+    }), new Map(), m1);
+    return al_map_fold(((acc, k, _v2) => {
+      if (m1.has(k)) {
+        return acc;
+      } else {
+        return mapPut(acc, k, "?");
+      }
+    }), a1, m2);
   }
 }
 
@@ -2114,7 +2112,7 @@ function xavT2AirCcntStepBody(forms, cc, act, cedges) {
       al_equal(op, "call.clo") ||
       al_equal(op, "call.ind") ||
       al_equal(op, "call.rt"))) {
-      const ce1 = ((al_len(act) > 0n) ? xavT2PushCatchEdges(mapKeys(act), cc, act, cedges) : cedges);
+      const ce1 = ((al_len(act) > 0n) ? xavT2PushCatchEdges(cc, act, cedges) : cedges);
       const cname = (
         ((al_equal(op, "call") || al_equal(op, "call.dir") || al_equal(op, "l.call.dir")) && (n >= 2n))
           ? xavT2AirCallName(nth(1n, rhs))
@@ -2143,22 +2141,15 @@ function xavT2AirCcntMeetSuccs(succs, outCc, outAct, inM, actM, wl) {
   } else {
     const s = head(succs);
     const oldA = al_map_get_or(actM, s, new Map());
-    const newA = ((al_len(outAct) === 0n) ? oldA : xavT2SetUnion(mapKeys(outAct), outAct, oldA));
+    const newA = ((al_len(outAct) === 0n) ? oldA : xavT2SetUnion(outAct, oldA));
     const aChg = al_bool((!(al_len(newA) === al_len(oldA))));
     const actM1 = (al_truthy(aChg) ? mapPut(actM, s, newA) : actM);
     if ((!inM.has(s))) {
       return xavT2AirCcntMeetSuccs(tail(succs), outCc, outAct, mapPut(inM, s, outCc), actM1, cons(s, wl));
     } else {
       const old = (inM.get(s) ?? null);
-      const m = xavT2AirCcntMeet(mapKeys(old), old, outCc, new Map());
-      const chg = (
-        al_truthy(aChg)
-          ? aChg
-          : (
-            al_bool((!(al_len(m) === al_len(old)))) ||
-            al_bool((!(al_truthy(xavT2TmapEqP(mapKeys(m), m, old)))))
-          )
-      );
+      const m = xavT2AirCcntMeet(old, outCc);
+      const chg = (al_truthy(aChg) ? aChg : al_bool((!(al_truthy(xavT2TmapEqP(m, old))))));
       return xavT2AirCcntMeetSuccs(tail(succs), outCc, outAct, (al_truthy(chg) ? mapPut(inM, s, m) : inM), actM1, (al_truthy(chg) ? cons(s, wl) : wl));
     }
   }
@@ -2220,7 +2211,7 @@ function xavT2AirTokFix(blks, entry, bmap, bparams, jmap, hdirty, inCcnt, inUs, 
   const r = xavT2AirTokBlks(blks, hdirty, inCcnt, inPc, inUs, acc, f64v);
   const acc1 = nth(0n, r);
   const f64v1 = nth(1n, r);
-  const acc2 = xavT2AirPropBparams(mapKeys(bparams), bparams, jmap, acc1);
+  const acc2 = xavT2AirPropBparams(bparams, jmap, acc1);
   if (((steps <= 1n) || ((al_len(acc2) === al_len(acc)) && (al_len(f64v1) === al_len(f64v))))) {
     return acc2;
   } else {
@@ -2789,7 +2780,7 @@ function xavT2X64StepAddsub(op, dst, imm, idx, tmap) {
       return tmap;
     }
   } else if ((dst === 5n)) {
-    return xavT2DropAllMem(mapKeys(tmap), mapDel(mapPut(tmap, "g:5", ("inst:" + al_str(idx))), "sp"));
+    return xavT2DropAllMem(mapDel(mapPut(tmap, "g:5", ("inst:" + al_str(idx))), "sp"));
   } else {
     const dk = ("g:" + al_str(dst));
     const cur = al_map_get_or(tmap, dk, null);
@@ -2816,10 +2807,10 @@ function xavT2StepStoreX64(ins, idx, mkind, base, disp, width, tmap) {
   const op = head(ins);
   const boff = ((mkind === 7n) ? null : xavT2X64BaseFpOff(base, tmap));
   const bt = ((mkind === 7n) ? null : al_map_get_or(tmap, ("g:" + al_str(base)), null));
-  const t1 = (al_equal(bt, "tc:catch") ? xavT2DropAllTc(mapKeys(tmap), tmap) : (al_truthy(fixnump(boff)) ? (() => {
+  const t1 = (al_equal(bt, "tc:catch") ? xavT2DropAllTc(tmap) : (al_truthy(fixnump(boff)) ? (() => {
     const lo = al_wrap((boff + disp));
     const hi = al_wrap((lo + ((width > 0n) ? width : 8n)));
-    const td = xavT2DropMemOverlap(mapKeys(tmap), lo, hi, tmap);
+    const td = xavT2DropMemOverlap(lo, hi, tmap);
     if ((al_equal(op, 3n) &&
       (width === 8n) &&
       (xavListLen(ins) >= 4n) &&
@@ -2842,7 +2833,7 @@ function xavT2StepStoreX64(ins, idx, mkind, base, disp, width, tmap) {
     } else {
       return td;
     }
-  })() : (((!(mkind === 7n)) && ((base === 4n) || (base === 5n))) ? xavT2DropAllMem(mapKeys(tmap), tmap) : (((!(mkind === 7n)) && al_truthy(xavT2HeapBaseTokP(bt))) ? (() => {
+  })() : (((!(mkind === 7n)) && ((base === 4n) || (base === 5n))) ? xavT2DropAllMem(tmap) : (((!(mkind === 7n)) && al_truthy(xavT2HeapBaseTokP(bt))) ? (() => {
     const t0 = xavT2DropHclean(tmap);
     const ov = (al_bool((width <= 0n)) || (al_bool((disp < 11n)) && al_bool((3n < al_wrap((disp + width))))));
     if ((al_truthy(ov) && (!al_truthy(xavT2FreshAllocTokP(bt))))) {
@@ -2850,7 +2841,7 @@ function xavT2StepStoreX64(ins, idx, mkind, base, disp, width, tmap) {
     } else {
       return t0;
     }
-  })() : xavT2DropAllMem(mapKeys(tmap), mapDel(xavT2DropHclean(tmap), "f64clean"))))));
+  })() : xavT2DropAllMem(mapDel(xavT2DropHclean(tmap), "f64clean"))))));
   if ((mkind === 4n)) {
     return xavT2StepTokX64Default(ins, idx, t1);
   } else {
@@ -2877,7 +2868,7 @@ function xavT2StepTokX64(ins, idx, rmap, proSp, lblToAir, tmap) {
     } else if (((al_equal(op, 71n) || al_equal(op, 150n)) &&
       (xavListLen(ins) >= 3n) &&
       al_truthy(fixnump(nth(1n, ins))))) {
-      return xavT2DropTcOverlap(mapKeys(tmap), nth(1n, ins), al_wrap((nth(1n, ins) + 8n)), tmap);
+      return xavT2DropTcOverlap(nth(1n, ins), al_wrap((nth(1n, ins) + 8n)), tmap);
     } else if (al_equal(ins, [1n, 5n, 4n])) {
       return mapPut(mapPut(tmap, "sp", "fp:0"), "g:5", "fp:0");
     } else if ((al_equal(op, 1n) &&
@@ -2891,7 +2882,7 @@ function xavT2StepTokX64(ins, idx, rmap, proSp, lblToAir, tmap) {
         return mapDel(tmap, "sp");
       }
     } else if ((al_equal(op, 1n) && (xavListLen(ins) >= 3n) && al_equal(nth(1n, ins), 5n))) {
-      return xavT2DropAllMem(mapKeys(tmap), mapDel(mapPut(tmap, "g:5", ("inst:" + al_str(idx))), "sp"));
+      return xavT2DropAllMem(mapDel(mapPut(tmap, "g:5", ("inst:" + al_str(idx))), "sp"));
     } else if (((al_equal(op, 12n) || al_equal(op, 11n)) &&
       (xavListLen(ins) >= 3n) &&
       al_truthy(fixnump(nth(1n, ins))) &&
@@ -2901,17 +2892,17 @@ function xavT2StepTokX64(ins, idx, rmap, proSp, lblToAir, tmap) {
       const so = (tmap.has("sp") ? xavT2ParseFpOff((tmap.get("sp") ?? null)) : null);
       if (al_truthy(fixnump(so))) {
         const ns = al_wrap((so - 8n));
-        return mapPut(xavT2DropMemOverlap(mapKeys(tmap), ns, so, tmap), "sp", ("fp:" + al_str(ns)));
+        return mapPut(xavT2DropMemOverlap(ns, so, tmap), "sp", ("fp:" + al_str(ns)));
       } else {
-        return xavT2DropAllMem(mapKeys(tmap), tmap);
+        return xavT2DropAllMem(tmap);
       }
     } else if ((al_equal(op, 19n) && (xavListLen(ins) >= 2n) && al_truthy(fixnump(nth(1n, ins))))) {
       const dst = nth(1n, ins);
       const so = (tmap.has("sp") ? xavT2ParseFpOff((tmap.get("sp") ?? null)) : null);
-      const t1 = ((dst === 5n) ? xavT2DropAllMem(mapKeys(tmap), mapDel(tmap, "sp")) : (al_truthy(fixnump(so)) ? mapPut(tmap, "sp", ("fp:" + al_str(al_wrap((so + 8n))))) : tmap));
+      const t1 = ((dst === 5n) ? xavT2DropAllMem(mapDel(tmap, "sp")) : (al_truthy(fixnump(so)) ? mapPut(tmap, "sp", ("fp:" + al_str(al_wrap((so + 8n))))) : tmap));
       return mapPut(t1, ("g:" + al_str(dst)), ("inst:" + al_str(idx)));
     } else if ((al_equal(op, 54n) || al_equal(op, 55n) || al_equal(op, 243n) || al_equal(op, 244n))) {
-      return xavT2StepTokX64Default(ins, idx, xavT2DropAllMem(mapKeys(tmap), mapDel(xavT2DropHclean(tmap), "f64clean")));
+      return xavT2StepTokX64Default(ins, idx, xavT2DropAllMem(mapDel(xavT2DropHclean(tmap), "f64clean")));
     } else if ((al_equal(op, 4n) &&
       (xavListLen(ins) >= 3n) &&
       al_truthy(fixnump(nth(1n, ins))) &&
@@ -3321,13 +3312,13 @@ function xavT2StepStoreA64(ins, idx, base, lo, hi, tmap) {
   const boff = xavT2A64BaseFpOff(base, tmap);
   const bt = al_map_get_or(tmap, ("g:" + al_str(base)), null);
   if (al_eq(boff, sym("tc"))) {
-    return xavT2DropTcOverlap(mapKeys(tmap), lo, hi, tmap);
+    return xavT2DropTcOverlap(lo, hi, tmap);
   } else if (al_equal(bt, "tc:catch")) {
-    return xavT2DropAllTc(mapKeys(tmap), tmap);
+    return xavT2DropAllTc(tmap);
   } else if (al_truthy(fixnump(boff))) {
     const elo = al_wrap((boff + lo));
     const ehi = al_wrap((boff + hi));
-    const td = xavT2DropMemOverlap(mapKeys(tmap), elo, ehi, tmap);
+    const td = xavT2DropMemOverlap(elo, ehi, tmap);
     if (((al_eq(op, sym("str-x")) ||
         al_eq(op, sym("str-d")) ||
         al_eq(op, sym("stur-x")) ||
@@ -3348,7 +3339,7 @@ function xavT2StepStoreA64(ins, idx, base, lo, hi, tmap) {
       return td;
     }
   } else if (((base === 29n) || (base === 31n))) {
-    return xavT2DropAllMem(mapKeys(tmap), tmap);
+    return xavT2DropAllMem(tmap);
   } else if (((!(base === 28n)) && al_truthy(xavT2HeapBaseTokP(bt)))) {
     const t0 = xavT2DropHclean(tmap);
     if (((lo < 11n) && (3n < hi) && (!al_truthy(xavT2FreshAllocTokP(bt))))) {
@@ -3357,7 +3348,7 @@ function xavT2StepStoreA64(ins, idx, base, lo, hi, tmap) {
       return t0;
     }
   } else {
-    return xavT2DropAllMem(mapKeys(tmap), mapDel(xavT2DropHclean(tmap), "f64clean"));
+    return xavT2DropAllMem(mapDel(xavT2DropHclean(tmap), "f64clean"));
   }
 }
 
@@ -3371,7 +3362,7 @@ function xavT2A64StepAddsubI(op, dst, src, imm, idx, tmap) {
   const delta = (al_eq(op, sym("sub-i")) ? al_wrap((0n - imm)) : imm);
   const boff = xavT2A64BaseFpOff(src, tmap);
   if ((dst === 29n)) {
-    return xavT2DropAllMem(mapKeys(tmap), mapDel(mapPut(tmap, "g:29", ("inst:" + al_str(idx))), "sp"));
+    return xavT2DropAllMem(mapDel(mapPut(tmap, "g:29", ("inst:" + al_str(idx))), "sp"));
   } else if (al_truthy(fixnump(boff))) {
     const tok = ("fp:" + al_str(al_wrap((boff + delta))));
     if ((dst === 31n)) {
@@ -3393,7 +3384,7 @@ function xavT2A64StepAddsubI(op, dst, src, imm, idx, tmap) {
 /** @param {bigint} dst @param {bigint} s1 @param {bigint} s2 @param {bigint} idx */
 function xavT2A64StepAddsubR(op, dst, s1, s2, idx, tmap) {
   if ((dst === 29n)) {
-    return xavT2DropAllMem(mapKeys(tmap), mapDel(mapPut(tmap, "g:29", ("inst:" + al_str(idx))), "sp"));
+    return xavT2DropAllMem(mapDel(mapPut(tmap, "g:29", ("inst:" + al_str(idx))), "sp"));
   } else if ((dst === 31n)) {
     return tmap;
   } else {
@@ -3622,7 +3613,7 @@ function xavT2StepTokA64(ins, idx, rmap, proSp, lblToAir, tmap) {
           (!(b === 28n)) &&
           al_truthy(xavT2HeapBaseTokP(bt)))
           ? mapDel(xavT2DropHclean(tmap), "f64clean")
-          : xavT2DropAllMem(mapKeys(tmap), mapDel(xavT2DropHclean(tmap), "f64clean"))
+          : xavT2DropAllMem(mapDel(xavT2DropHclean(tmap), "f64clean"))
       );
       return xavT2StepTokA64Default(ins, idx, t1);
     } else {
@@ -3650,53 +3641,64 @@ function xavT2CcKeyP(k) {
   );
 }
 
-/** Poison any `"cc:C"` key present in `m2` that is absent from `m1`. */
-// local
-function xavT2TmapMeetCc2(ks, m1, acc) {
-  if ((!pairp(ks))) {
-    return acc;
-  } else {
-    const k = head(ks);
-    return xavT2TmapMeetCc2(tail(ks), m1, ((al_truthy(xavT2CcKeyP(k)) && (!m1.has(k))) ? mapPut(acc, k, "?") : acc));
-  }
-}
-
 /**
  * Meet two token maps `m1` and `m2`: keep equal `(k . v)`, join 2-way `(phi A B)` base tokens on value keys (minting
  * `"pc:<phi>"` when neither side carried `phi` dirty), join `"us:*"` single-site call maps, and poison `"cc:C"` to `"?"`.
  */
 // local
-function xavT2TmapMeet(ks, m1, m2, acc) {
-  if ((!pairp(ks))) {
-    return xavT2TmapMeetUs2(mapKeys(m2), m1, m2, xavT2TmapMeetCc2(mapKeys(m2), m1, acc));
+function xavT2TmapMeet(m1, m2) {
+  if (al_eq(m1, m2)) {
+    return m1;
   } else {
-    const k = head(ks);
-    return xavT2TmapMeet(tail(ks), m1, m2, ((m2.has(k) && al_equal((m1.get(k) ?? null), (m2.get(k) ?? null))) ? mapPut(acc, k, (m1.get(k) ?? null)) : (al_truthy(xavT2UsKeyP(k)) ? mapPut(acc, k, (m2.has(k) ? "!" : (m1.get(k) ?? null))) : ((m2.has(k) && al_truthy(xavT2ValKeyP(k))) ? (() => {
-      const j = xavT2PhiMeet((m1.get(k) ?? null), (m2.get(k) ?? null));
-      if (stringp(j)) {
-        const a1 = mapPut(acc, k, j);
-        if ((al_truthy(xavStrStartsWithP(j, "(phi ")) && al_truthy(xavT2PhiCanMintP(m1, m2, j)))) {
-          return mapPut(a1, ("pc:" + j), "1");
+    const a1 = al_map_fold(((acc, k, v1) => {
+      if ((m2.has(k) && al_equal(v1, (m2.get(k) ?? null)))) {
+        return mapPut(acc, k, v1);
+      } else if (al_truthy(xavT2UsKeyP(k))) {
+        return mapPut(acc, k, (m2.has(k) ? "!" : v1));
+      } else if ((m2.has(k) && al_truthy(xavT2ValKeyP(k)))) {
+        const j = xavT2PhiMeet(v1, (m2.get(k) ?? null));
+        if (stringp(j)) {
+          const b1 = mapPut(acc, k, j);
+          if ((al_truthy(xavStrStartsWithP(j, "(phi ")) && al_truthy(xavT2PhiCanMintP(m1, m2, j)))) {
+            return mapPut(b1, ("pc:" + j), "1");
+          } else {
+            return b1;
+          }
         } else {
-          return a1;
+          return acc;
         }
+      } else if (al_truthy(xavT2CcKeyP(k))) {
+        return mapPut(acc, k, "?");
       } else {
         return acc;
       }
-    })() : (al_truthy(xavT2CcKeyP(k)) ? mapPut(acc, k, "?") : acc)))));
+    }), new Map(), m1);
+    return al_map_fold(((acc, k, v2) => {
+      if (m1.has(k)) {
+        return acc;
+      } else if (al_truthy(xavT2CcKeyP(k))) {
+        return mapPut(acc, k, "?");
+      } else if (al_truthy(xavT2UsKeyP(k))) {
+        return mapPut(acc, k, v2);
+      } else {
+        return acc;
+      }
+    }), a1, m2);
   }
 }
 
 /** True when token maps `m1` and `m2` have identical keys and equal values. */
 // local
 /** @returns {boolean} */
-function xavT2TmapEqP(ks, m1, m2) {
-  if ((!pairp(ks))) {
+function xavT2TmapEqP(m1, m2) {
+  if (al_eq(m1, m2)) {
     return true;
-  } else if ((m2.has(head(ks)) && al_equal((m1.get(head(ks)) ?? null), (m2.get(head(ks)) ?? null)))) {
-    return xavT2TmapEqP(tail(ks), m1, m2);
-  } else {
+  } else if ((!(al_len(m1) === al_len(m2)))) {
     return null;
+  } else {
+    return al_map_fold(((ok, k, v1) => {
+      return (al_truthy(ok) ? (al_bool(m2.has(k)) && al_equal(v1, (m2.get(k) ?? null))) : null);
+    }), true, m1);
   }
 }
 
@@ -3890,26 +3892,24 @@ function xavT2InstCallP(arch, ins) {
   );
 }
 
-/** Append `(hb ct outer-act)` catch-unwind edges for every active handler block `hb` in `hks`. */
+/** Append `(hb ct outer-act)` catch-unwind edges for every active handler block `hb` in `act1`. */
 // local
-function xavT2PushCatchEdges(hks, ct, act1, acc) {
-  if ((!pairp(hks))) {
-    return acc;
-  } else {
-    const hb = head(hks);
-    return xavT2PushCatchEdges(tail(hks), ct, act1, cons([hb, ct, mapDel(act1, hb)], acc));
-  }
+function xavT2PushCatchEdges(ct, act1, acc) {
+  return al_map_fold(((a, hb, _v) => {
+    return cons([hb, ct, mapDel(act1, hb)], a);
+  }), acc, act1);
 }
 
 /** Union keys of `m1` into `m2`. */
 // local
-function xavT2SetUnion(ks, m1, m2) {
-  if ((!pairp(ks))) {
-    return m2;
-  } else {
-    const k = head(ks);
-    return xavT2SetUnion(tail(ks), m1, (m2.has(k) ? m2 : mapPut(m2, k, true)));
-  }
+function xavT2SetUnion(m1, m2) {
+  return al_map_fold(((acc, k, _v) => {
+    if (acc.has(k)) {
+      return acc;
+    } else {
+      return mapPut(acc, k, true);
+    }
+  }), m2, m1);
 }
 
 /**
@@ -3926,7 +3926,7 @@ function xavT2StepBlk(arch, imap, i, end, l2b, cdefs, rmap, proSp, lblToAir, wan
     const ins = al_vec_ref(imap, i);
     const hb = (al_truthy(snapP) ? -1n : xavT2InstAddrBlk(arch, ins, l2b));
     const act1 = ((hb >= 0n) ? mapPut(act, hb, true) : act);
-    const cedges1 = (al_truthy(snapP) ? cedges : ((hb >= 0n) ? cons([hb, xavT2CatchKeepTokens(mapKeys(tmap), tmap, new Map()), mapDel(act1, hb)], cedges) : (((al_len(act1) > 0n) && al_truthy(xavT2InstCallP(arch, ins))) ? xavT2PushCatchEdges(mapKeys(act1), xavT2CatchKeepTokens(mapKeys(tmap), tmap, new Map()), act1, cedges) : cedges)));
+    const cedges1 = (al_truthy(snapP) ? cedges : ((hb >= 0n) ? cons([hb, xavT2CatchKeepTokens(tmap), mapDel(act1, hb)], cedges) : (((al_len(act1) > 0n) && al_truthy(xavT2InstCallP(arch, ins))) ? xavT2PushCatchEdges(xavT2CatchKeepTokens(tmap), act1, cedges) : cedges)));
     const t1 = (cdefs.has(i) ? xavT2ApplyCdefs(arch, ins, (cdefs.get(i) ?? null), tmap) : (al_equal(arch, "a64") ? xavT2StepTokA64(ins, i, rmap, proSp, lblToAir, tmap) : xavT2StepTokX64(ins, i, rmap, proSp, lblToAir, tmap)));
     return xavT2StepBlk(arch, imap, al_wrap((i + 1n)), end, l2b, cdefs, rmap, proSp, lblToAir, wantIdxs, snapP, t1, snaps1, act1, cedges1);
   }
@@ -3943,15 +3943,15 @@ function xavT2TokMeetSuccs(succs, outT, outAct, inM, actM, wl) {
   } else {
     const s = head(succs);
     const oldA = al_map_get_or(actM, s, new Map());
-    const newA = ((al_len(outAct) === 0n) ? oldA : xavT2SetUnion(mapKeys(outAct), outAct, oldA));
+    const newA = ((al_len(outAct) === 0n) ? oldA : xavT2SetUnion(outAct, oldA));
     const aChg = al_bool((!(al_len(newA) === al_len(oldA))));
     const actM1 = (al_truthy(aChg) ? mapPut(actM, s, newA) : actM);
     if ((!inM.has(s))) {
       return xavT2TokMeetSuccs(tail(succs), outT, outAct, mapPut(inM, s, outT), actM1, cons(s, wl));
     } else {
       const old = (inM.get(s) ?? null);
-      const j = xavT2TmapMeet(mapKeys(old), old, outT, new Map());
-      const tChg = al_bool((!((al_len(j) === al_len(old)) && al_truthy(xavT2TmapEqP(mapKeys(j), j, old)))));
+      const j = xavT2TmapMeet(old, outT);
+      const tChg = al_bool((!(al_truthy(xavT2TmapEqP(j, old)))));
       if ((al_truthy(tChg) || al_truthy(aChg))) {
         return xavT2TokMeetSuccs(tail(succs), outT, outAct, (al_truthy(tChg) ? mapPut(inM, s, j) : inM), actM1, cons(s, wl));
       } else {
@@ -4603,12 +4603,17 @@ function xavT2X64EntryGprMask(preps, gi, acc) {
 
 /** Intersect two frame-slot sets (`disp -> t`). */
 // local
-function xavT2SetInter(ks, a, b, acc) {
-  if ((!pairp(ks))) {
-    return acc;
+function xavT2SetInter(a, b) {
+  if (((al_len(a) === 0n) || (al_len(b) === 0n))) {
+    return new Map();
   } else {
-    const k = head(ks);
-    return xavT2SetInter(tail(ks), a, b, (b.has(k) ? mapPut(acc, k, true) : acc));
+    return al_map_fold(((acc, k, _v) => {
+      if (b.has(k)) {
+        return mapPut(acc, k, true);
+      } else {
+        return acc;
+      }
+    }), new Map(), a);
   }
 }
 
@@ -4749,7 +4754,7 @@ function xavT2CfgMeetSuccs(succs, outDefs, outSlots, inM, wl) {
       const od = head(old);
       const os = tail(old);
       const nd = (od & outDefs);
-      const ns = xavT2SetInter(mapKeys(os), os, outSlots, new Map());
+      const ns = xavT2SetInter(os, outSlots);
       if (((nd === od) && (al_len(ns) === al_len(os)))) {
         return xavT2CfgMeetSuccs(tail(succs), outDefs, outSlots, inM, wl);
       } else {
@@ -4908,15 +4913,14 @@ function xavT2MvminCfgFix(meta, cand, mvmin, icache, rtP, steps) {
 
 /** Merge verified `raw-mv` counts from `cand` into `mvmin` (taking max per function). */
 // local
-function xavT2MergeMvmin(ks, cand, mvmin) {
-  if ((!pairp(ks))) {
-    return mvmin;
-  } else {
-    const k = head(ks);
-    const nv = (cand.get(k) ?? null);
-    const cur = al_map_get_or(mvmin, k, 0n);
-    return xavT2MergeMvmin(tail(ks), cand, ((nv > cur) ? mapPut(mvmin, k, nv) : mvmin));
-  }
+function xavT2MergeMvmin(cand, mvmin) {
+  return al_map_fold(((acc, k, nv) => {
+    if ((nv > al_map_get_or(acc, k, 0n))) {
+      return mapPut(acc, k, nv);
+    } else {
+      return acc;
+    }
+  }), mvmin, cand);
 }
 
 /**
@@ -5051,7 +5055,7 @@ function xavT2SeedRawMvMvmin(fents, lmod, mvmin, icache) {
     } else {
       const rtP = cons(xavRtRaxOnlySet(), xavRtCcaPreserveSet());
       const cand1 = xavT2MvminCfgFix(meta, cand0, mvmin, icache, rtP, al_wrap((2n + al_len(cand0))));
-      const m1 = xavT2MergeMvmin(mapKeys(cand1), cand1, mvmin);
+      const m1 = xavT2MergeMvmin(cand1, mvmin);
       const fset = xavT2FnNameSet(fents, new Map());
       const edges = xavT2CollectTailEdges(fents, fset, icache, null);
       if ((edges === null)) {

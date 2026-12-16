@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 140 fns, 0 structs | 4 effectful]
+// [Alien pure view (ts) | 139 fns, 0 structs | 4 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -51,6 +51,13 @@ function al_sub(s: any, i: any, j: any): any { // sub: byte-string slice. APPROX
 function al_map_get_or(m: any, k: any, d: any): any { // preserves nil values when key is present
   if (!(m instanceof Map)) throw new TypeError("map-get-or: expected map");
   return m.has(k) ? m.get(k) : d;
+}
+function al_map_fold(fn: any, init: any, m: any): any { // unordered fold calling fn(acc, k, v) for each entry
+  if (typeof fn !== "function") throw new TypeError("map-fold: expected function");
+  if (!(m instanceof Map)) throw new TypeError("map-fold: expected map");
+  let acc = init;
+  for (const [k, v] of m.entries()) acc = fn(acc, k, v);
+  return acc;
 }
 const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
@@ -2916,35 +2923,41 @@ function xavFpCheckItemInsts(insts: readonly unknown[], o2i: ReadonlyMap<unknown
 // local
 function xavFpMeetState(a: readonly unknown[], b: readonly unknown[]): readonly unknown[] {
   const gm = (al_at(a, 0n) & al_at(b, 0n));
-  const rm = xavFpxSmMeet(al_at(a, 1n), al_at(b, 1n), mapKeys(al_at(a, 1n)), new Map());
-  const sm = xavFpxSmMeet(al_at(a, 2n), al_at(b, 2n), mapKeys(al_at(a, 2n)), new Map());
+  const rm = xavFpxSmMeet(al_at(a, 1n), al_at(b, 1n));
+  const sm = xavFpxSmMeet(al_at(a, 2n), al_at(b, 2n));
   const cc = (al_equal(al_at(a, 3n), al_at(b, 3n)) ? al_at(a, 3n) : 0n);
   return [gm, rm, sm, cc];
 }
 
 /** Remove every 8-byte spill slot `[d, d+8)` in `sm` that overlaps byte range `[wdisp, wdisp + wsz)`. */
 // local
-function xavFpKillOverlapSlots(sm: ReadonlyMap<unknown, unknown>, ks: readonly unknown[], wdisp: bigint, wsz: bigint, acc: ReadonlyMap<unknown, unknown>): ReadonlyMap<unknown, unknown> {
-  if ((ks === null)) {
-    return acc;
+function xavFpKillOverlapSlots(sm: ReadonlyMap<unknown, unknown>, wdisp: bigint, wsz: bigint): ReadonlyMap<unknown, unknown> {
+  if ((al_len(sm) === 0n)) {
+    return sm;
   } else {
-    const d = head(ks);
-    return xavFpKillOverlapSlots(sm, tail(ks), wdisp, wsz, (
-      ((d < al_wrap((wdisp + wsz))) && (al_wrap((d + 8n)) > wdisp))
-        ? acc
-        : mapPut(acc, d, (sm.get(d) ?? null))
-    ));
+    return al_map_fold(((acc: ReadonlyMap<unknown, unknown>, d: bigint, _v: any): ReadonlyMap<unknown, unknown> => {
+      if (((d < al_wrap((wdisp + wsz))) && (al_wrap((d + 8n)) > wdisp))) {
+        return mapDel(acc, d);
+      } else {
+        return acc;
+      }
+    }), sm, sm);
   }
 }
 
 /** Retain only strictly caller-frame 8-byte `rbp`-negative spill slots (`disp <= -8`) from `sm`. */
 // local
-function xavFpKeepNegSlots(sm: ReadonlyMap<unknown, unknown>, ks: readonly unknown[], acc: ReadonlyMap<unknown, unknown>): ReadonlyMap<unknown, unknown> {
-  if ((ks === null)) {
-    return acc;
+function xavFpKeepNegSlots(sm: ReadonlyMap<unknown, unknown>): ReadonlyMap<unknown, unknown> {
+  if ((al_len(sm) === 0n)) {
+    return sm;
   } else {
-    const d = head(ks);
-    return xavFpKeepNegSlots(sm, tail(ks), ((d <= -8n) ? mapPut(acc, d, (sm.get(d) ?? null)) : acc));
+    return al_map_fold(((acc: ReadonlyMap<unknown, unknown>, d: bigint, v: any): ReadonlyMap<unknown, unknown> => {
+      if ((d <= -8n)) {
+        return mapPut(acc, d, v);
+      } else {
+        return acc;
+      }
+    }), new Map(), sm);
   }
 }
 
@@ -2992,7 +3005,7 @@ function xavFpStepState(st: readonly unknown[], ins: readonly unknown[], gFma: b
       const disp = nth(1n, rop);
       const src = nth(2n, rop);
       const v = (rm.get(src) ?? null);
-      const sm1 = xavFpKillOverlapSlots(sm, mapKeys(sm), disp, 8n, new Map());
+      const sm1 = xavFpKillOverlapSlots(sm, disp, 8n);
       return [gm, rm, ((v === null) ? sm1 : mapPut(sm1, disp, v)), cc];
     } else if (al_eq(tag, sym("reload"))) {
       const dst = nth(1n, rop);
@@ -3019,7 +3032,7 @@ function xavFpStepState(st: readonly unknown[], ins: readonly unknown[], gFma: b
       const sm1 = (((r === 5n) || (r === 4n)) ? new Map() : sm);
       return [gm, mapDel(rm, r), sm1, cc];
     } else if (al_eq(tag, sym("kill-slot"))) {
-      const sm1 = xavFpKillOverlapSlots(sm, mapKeys(sm), nth(1n, rop), nth(2n, rop), new Map());
+      const sm1 = xavFpKillOverlapSlots(sm, nth(1n, rop), nth(2n, rop));
       return [gm, rm, sm1, (al_truthy(nth(3n, rop)) ? cc : 0n)];
     } else if (al_eq(tag, sym("pop-r"))) {
       return [gm, mapDel(rm, nth(1n, rop)), new Map(), cc];
@@ -3031,7 +3044,7 @@ function xavFpStepState(st: readonly unknown[], ins: readonly unknown[], gFma: b
       return [gm, rm, sm, 0n];
     } else if (al_eq(tag, sym("direct-call"))) {
       if (callOkM.has(nth(1n, rop))) {
-        return [gm, new Map(), xavFpKeepNegSlots(sm, mapKeys(sm), new Map()), 0n];
+        return [gm, new Map(), xavFpKeepNegSlots(sm), 0n];
       } else {
         return [gm, new Map(), new Map(), 0n];
       }
@@ -3604,21 +3617,6 @@ function xavFpImmsHaveCodeP(imms: readonly unknown[], vbase: bigint, textEnd: bi
   }
 }
 
-/** Merge (union) code-pointer register set `m1` into `m0`, returning `(changed . union-map)`. */
-// local
-function xavFpCptrUnion(ks: readonly unknown[], m0: ReadonlyMap<unknown, unknown>, changed: boolean): [boolean, ReadonlyMap<unknown, unknown>] {
-  if ((ks === null)) {
-    return cons(changed, m0);
-  } else {
-    const k = head(ks);
-    if (m0.has(k)) {
-      return xavFpCptrUnion(tail(ks), m0, changed);
-    } else {
-      return xavFpCptrUnion(tail(ks), mapPut(m0, k, true), true);
-    }
-  }
-}
-
 /** Propagate code-pointer register set `cm` to successor instruction index `dst`. */
 // local
 function xavFpCptrProp(dst: bigint, cm: ReadonlyMap<unknown, unknown>, csts: readonly unknown[], wl: readonly unknown[]): [readonly unknown[], readonly unknown[]] {
@@ -3629,9 +3627,15 @@ function xavFpCptrProp(dst: bigint, cm: ReadonlyMap<unknown, unknown>, csts: rea
     if ((cur === null)) {
       return cons(vecSet(csts, dst, cm), cons(dst, wl));
     } else {
-      const u = xavFpCptrUnion(mapKeys(cm), cur, null);
-      if (al_truthy(u[0])) {
-        return cons(vecSet(csts, dst, u[1]), cons(dst, wl));
+      const u = al_map_fold(((st: [boolean, ReadonlyMap<unknown, unknown>], k: any, _v: any): [boolean, ReadonlyMap<unknown, unknown>] => {
+        if (st[1].has(k)) {
+          return st;
+        } else {
+          return cons(true, mapPut(st[1], k, true));
+        }
+      }), cons(null, cur), cm);
+      if (al_truthy(head(u))) {
+        return cons(vecSet(csts, dst, tail(u)), cons(dst, wl));
       } else {
         return cons(csts, wl);
       }
@@ -3677,12 +3681,17 @@ function xavFpRtIcallOkP(nm: string): boolean {
 
 /** Keep only negative memory/stack-slot taint keys (`< 0`) from `cm` across `kill-all`. */
 // local
-function xavFpCptrKeepMem(ks: readonly unknown[], cm: ReadonlyMap<unknown, unknown>, acc: ReadonlyMap<unknown, unknown>): ReadonlyMap<unknown, unknown> {
-  if ((ks === null)) {
-    return acc;
+function xavFpCptrKeepMem(cm: ReadonlyMap<unknown, unknown>): ReadonlyMap<unknown, unknown> {
+  if ((al_len(cm) === 0n)) {
+    return cm;
   } else {
-    const k = head(ks);
-    return xavFpCptrKeepMem(tail(ks), cm, ((k < 0n) ? mapPut(acc, k, true) : acc));
+    return al_map_fold(((acc: ReadonlyMap<unknown, unknown>, k: bigint, _v: any): ReadonlyMap<unknown, unknown> => {
+      if ((k < 0n)) {
+        return mapPut(acc, k, true);
+      } else {
+        return acc;
+      }
+    }), new Map(), cm);
   }
 }
 
@@ -3762,7 +3771,7 @@ function xavFpCptrStep(nm: string, kdItem: unknown, ins: readonly unknown[], cm:
   } else if ((al_eq(tag, sym("xchg")) && (al_len(cm) > 0n))) {
     return cons((nm + "@" + al_str(pc) + ": code-pointer laundered via xchg"), cm);
   } else if ((al_eq(tag, sym("kill-all")) || al_eq(tag, sym("direct-call")))) {
-    return cons("", xavFpCptrKeepMem(mapKeys(cm), cm, new Map()));
+    return cons("", xavFpCptrKeepMem(cm));
   } else {
     return cons("", cm);
   }

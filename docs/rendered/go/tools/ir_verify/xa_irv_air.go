@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 173 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 175 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -82,6 +82,7 @@ func alAt(v any, i int64) any {
 		return nil
 	}
 }
+func alVecRef(v any, i int64) any { return alAt(v, i) }
 func alLen(v any) int64 {
 	switch x := v.(type) {
 	case string:
@@ -936,90 +937,74 @@ func xavAirAddPreds(sids XaiIntList, fromB int64, predsM XaiIntListMap) XaiIntLi
 	}
 }
 
-// `small` minus the keys absent from the other dominator set `big`, reusing unchanged trie nodes: an unordered
-// zero-allocation traversal (map-fold), since a set intersection does not depend on the visiting order.
+// Populate `rnum[b] = idx` in place on `!i64-vec` for each reachable block in `rpo` (unreachable blocks stay `-1`).
 // local
-func xavAirInterSet(small XaiIntSet, big XaiIntSet) XaiIntSet {
-	return alMapFold(func(acc XaiIntSet, k int64, _v any) XaiIntSet {
-		if alHas(big, k) {
-			return acc
-		} else {
-			return alNarrow[XaiIntSet](alDel(acc, k))
-		}
-	}, small, small)
-}
-
-// Intersect the smaller dominator set with the larger one without rebuilding it.
-func xavAirMapInter(a XaiIntSet, b XaiIntSet) XaiIntSet {
-	if alEq(a, b) {
-		return a
-	} else if (alLen(a) <= alLen(b)) {
-		return xavAirInterSet(a, b)
+// !unique: rnum: !i64-vec
+func xavAirRpoNumFill(rpo XaiIntList, idx int64, rnum []int64) []int64 {
+	if (rpo == nil) {
+		return rnum
 	} else {
-		return xavAirInterSet(b, a)
+		return xavAirRpoNumFill(alTail(rpo), alWrap((idx + 1)), i64VecSet(rnum, alHead(rpo), idx))
 	}
 }
 
-// Initialize dominator sets for iterative dataflow: `{0}` for the entry block and the full reachable block set for all other blocks.
-func xavAirInitDomLoop(rblks XaiIntList, allReach XaiIntSet, domM XaiDomMap) XaiDomMap {
-	if (rblks == nil) {
-		return domM
+// Cooper-Harvey-Kennedy immediate-dominator intersection of two processed reachable blocks `b1` and `b2`.
+// Borrows `idom` read-only (`&i64-vec`); terminates because `rnum[idom[x]] < rnum[x]` for every non-entry block `x`.
+// local
+// &borrow: idom: &i64-vec
+func xavAirChkInter(b1 int64, b2 int64, idom []int64, rnum []int64) int64 {
+	if (b1 == b2) {
+		return b1
+	} else if (alVecRef(rnum, b1) > alVecRef(rnum, b2)) {
+		return xavAirChkInter(alVecRef(idom, b1), b2, idom, rnum)
 	} else {
-		b := alHead(rblks)
-		return xavAirInitDomLoop(
-			alTail(rblks),
-			allReach,
-			alPut(domM, b, func() any { if (b == 0) { return alPut(map[any]any{}, 0, true) }; return allReach }()),
-		)
+		return xavAirChkInter(b1, alVecRef(idom, b2), idom, rnum)
 	}
 }
 
-// Intersect the current dominator sets of all reachable predecessors of a block during dominator analysis.
-func xavAirInterPreds(preds XaiIntList, reach XaiIntSet, domM XaiDomMap, acc any) any {
+// Compute the new immediate dominator of a reachable non-entry block across its already-processed predecessors.
+// local
+// &borrow: idom: &i64-vec
+func xavAirChkPreds(preds XaiIntList, idom []int64, rnum []int64, acc int64) int64 {
 	if (preds == nil) {
 		return acc
 	} else {
 		p := alHead(preds)
-		if (!(alHas(reach, p))) {
-			return xavAirInterPreds(alTail(preds), reach, domM, acc)
+		if (alVecRef(idom, p) < 0) {
+			return xavAirChkPreds(alTail(preds), idom, rnum, acc)
 		} else {
-			dp := alGet(domM, p)
-			return xavAirInterPreds(
+			return xavAirChkPreds(
 				alTail(preds),
-				reach,
-				domM,
-				func() any { if (acc == nil) { return dp }; return xavAirMapInter(acc, dp) }(),
+				idom,
+				rnum,
+				func() any { if (acc < 0) { return p }; return xavAirChkInter(p, acc, idom, rnum) }(),
 			)
 		}
 	}
 }
 
-// Run one iterative dominator update pass over reachable blocks in RPO order and report whether any block's dominator set shrank.
-func xavAirDomPass(rblks XaiIntList, reach XaiIntSet, predsM XaiIntListMap, domM XaiDomMap, changed bool) (any, any) {
+// Run one Cooper-Harvey-Kennedy pass in place on `!i64-vec` `idom` (slot `nb` stores the changed flag `0`/`1`).
+// local
+// !unique: idom: !i64-vec, -> !i64-vec
+func xavAirChkPass(rblks XaiIntList, predsM XaiIntListMap, idom []int64, rnum []int64, nb int64) []int64 {
 	if (rblks == nil) {
-		return domM, changed
+		return idom
 	} else {
 		b := alHead(rblks)
-		if (b == 0) {
-			return xavAirDomPass(alTail(rblks), reach, predsM, domM, changed)
+		nid := xavAirChkPreds(alMapGetOr(predsM, b, nil), idom, rnum, -1)
+		old := alVecRef(idom, b)
+		if ((nid < 0) || (nid == old)) {
+			return xavAirChkPass(alTail(rblks), predsM, idom, rnum, nb)
 		} else {
-			inter := xavAirInterPreds(alMapGetOr(predsM, b, nil), reach, domM, nil)
-			nd := alPut(func() any { if (inter == nil) { return map[any]any{} }; return inter }(), b, true)
-			od := alGet(domM, b)
-			if alTruthy(xavSetEqP(od, nd)) {
-				return xavAirDomPass(alTail(rblks), reach, predsM, domM, changed)
-			} else {
-				return xavAirDomPass(alTail(rblks), reach, predsM, alPut(domM, b, nd), true)
-			}
+			return xavAirChkPass(alTail(rblks), predsM, i64VecSet(i64VecSet(idom, b, nid), nb, 1), rnum, nb)
 		}
 	}
 }
 
 // Iterative DFS to compute Reverse Postorder (RPO) over reachable blocks from entry 0.
-// Stack frame: (cons bid succs-rem). Returns (values rpo-list reach-map).
-func xavAirRpoLoop(stk []XaiRpoFrame, succsM XaiIntListMap, vis XaiIntSet, po XaiIntList) (any, any) {
+func xavAirRpoLoop(stk []XaiRpoFrame, succsM XaiIntListMap, vis XaiIntSet, po XaiIntList) XaiIntList {
 	if (stk == nil) {
-		return po, vis
+		return po
 	} else {
 		top := alHead(stk)
 		b := alHead(top)
@@ -1043,16 +1028,77 @@ func xavAirRpoLoop(stk []XaiRpoFrame, succsM XaiIntListMap, vis XaiIntSet, po Xa
 	}
 }
 
-// Iterate `xav-air-dom-pass` until the AIR CFG dominator sets converge or fail closed if the iteration bound is exhausted.
-func xavAirDomFixpt(rpo XaiIntList, reach XaiIntSet, predsM XaiIntListMap, domM XaiDomMap, iters int64, fnName string) (any, any, any) {
-	if (iters <= 0) {
-		return nil, domM, alCat(fnName, ": AIR dominator fixed-point did not converge")
+// Build dominator-tree child lists `ch[idom[b]]` in place on `(!vec any)` for every non-entry reachable block `b`.
+// local
+// !unique: ch: (!vec any)
+// &borrow: idom: &i64-vec
+func xavAirDomChildren(rblks XaiIntList, idom []int64, ch []any) []any {
+	if (rblks == nil) {
+		return ch
 	} else {
-		dm2, ch := xavAirDomPass(rpo, reach, predsM, domM, nil)
-		if (ch == nil) {
-			return true, dm2, nil
+		b := alHead(rblks)
+		p := alVecRef(idom, b)
+		return xavAirDomChildren(
+			alTail(rblks),
+			idom,
+			func() any { if (p >= 0) { return alPut(ch, p, alCons(b, alAt(ch, p))) }; return ch }(),
+		)
+	}
+}
+
+// Iterative Euler-tour DFS over the dominator tree rooted at 0, filling `!i64-vec` `(tin, tout)` in place for O(1) dominance queries.
+// local
+// !unique: tin: !i64-vec, tout: !i64-vec
+func xavAirDomEuler(ch []any, stk []any, tin []int64, tout []int64, timer int64) ([]int64, []int64) {
+	if (stk == nil) {
+		return tin, tout
+	} else {
+		top := alHead(stk)
+		u := alHead(top)
+		rem := alTail(top)
+		if (rem == nil) {
+			return xavAirDomEuler(ch, alTail(stk), tin, i64VecSet(tout, u, timer), alWrap((timer + 1)))
 		} else {
-			return xavAirDomFixpt(rpo, reach, predsM, dm2, alWrap((iters - 1)), fnName)
+			c := alHead(rem)
+			return xavAirDomEuler(
+				ch,
+				alCons(alCons(c, alAt(ch, c)), alCons(alCons(u, alTail(rem)), alTail(stk))),
+				i64VecSet(tin, c, timer),
+				tout,
+				alWrap((timer + 1)),
+			)
+		}
+	}
+}
+
+// Iterate Cooper-Harvey-Kennedy immediate-dominator passes to convergence and build Euler-tour `(tin, tout)` vectors.
+func xavAirDomFixpt(rpo XaiIntList, nb int64, predsM XaiIntListMap, iters int64, fnName string) any {
+	rnum := xavAirRpoNumFill(rpo, 0, i64VecMake(nb, -1))
+	var idom0 []int64 = i64VecSet(i64VecMake(alWrap((nb + 1)), -1), 0, 0) // !unique
+	rest := func() any { if pairp(rpo) { return alTail(rpo) }; return nil }()
+	return xavAirChkFixptLoop(rest, nb, predsM, idom0, rnum, iters, fnName)
+}
+
+// Tail loop driving in-place Cooper-Harvey-Kennedy passes until `idom` stabilizes, then emitting `(values ok tin tout err)`.
+// local
+// !unique: idom: !i64-vec
+func xavAirChkFixptLoop(rest XaiIntList, nb int64, predsM XaiIntListMap, idom []int64, rnum []int64, iters int64, fnName string) (any, any, any, any) {
+	if (iters <= 0) {
+		return nil, nil, nil, alCat(fnName, ": AIR dominator fixed-point did not converge")
+	} else {
+		var idom2 []int64 = xavAirChkPass(rest, predsM, i64VecSet(idom, nb, 0), rnum, nb) // !unique
+		if (alVecRef(idom2, nb) == 0) {
+			ch := xavAirDomChildren(rest, idom2, vecMake(nb, nil))
+			tin, tout := xavAirDomEuler(
+	ch,
+	[]any{alCons(0, alAt(ch, 0))},
+	i64VecSet(i64VecMake(nb, -1), 0, 0),
+	i64VecMake(nb, -1),
+	1,
+)
+			return true, tin, tout, nil
+		} else {
+			return xavAirChkFixptLoop(rest, nb, predsM, idom2, rnum, alWrap((iters - 1)), fnName)
 		}
 	}
 }
@@ -1123,8 +1169,8 @@ func xavAirCollectAllDefs(blks []any, fnParamsM XaiStrSet, defBlk XaiStrIntMap, 
 	}
 }
 
-// Check strict dominance of every SSA variable use in reachable blocks
-func xavAirCheckUsesList(vars XaiStrList, bid int64, pos int64, domB XaiIntSet, defBlk XaiStrIntMap, defPos XaiStrIntMap, fnName string, bname string) any {
+// Check strict dominance of every SSA variable use in reachable blocks via O(1) Euler-tour `(tin, tout)` intervals.
+func xavAirCheckUsesList(vars XaiStrList, bid int64, pos int64, tb int64, ob int64, tin []int64, tout []int64, defBlk XaiStrIntMap, defPos XaiStrIntMap, fnName string, bname string) any {
 	if (vars == nil) {
 		return nil
 	} else {
@@ -1135,9 +1181,13 @@ func xavAirCheckUsesList(vars XaiStrList, bid int64, pos int64, domB XaiIntSet, 
 			db := alGet(defBlk, v)
 			dp := alGet(defPos, v)
 			if ((db == bid) && (dp < pos)) {
-				return xavAirCheckUsesList(alTail(vars), bid, pos, domB, defBlk, defPos, fnName, bname)
-			} else if ((!(db == bid)) && alHas(domB, db)) {
-				return xavAirCheckUsesList(alTail(vars), bid, pos, domB, defBlk, defPos, fnName, bname)
+				return xavAirCheckUsesList(alTail(vars), bid, pos, tb, ob, tin, tout, defBlk, defPos, fnName, bname)
+			} else if ((!(db == bid)) &&
+				alTruthy(func() any {
+					td := alVecRef(tin, db)
+					return ((td >= 0) && (td <= tb) && (ob <= alVecRef(tout, db)))
+				}())) {
+				return xavAirCheckUsesList(alTail(vars), bid, pos, tb, ob, tin, tout, defBlk, defPos, fnName, bname)
 			} else {
 				return alCat(fnName, "/", bname, ": non-dominating SSA use of '", v, "' (defined in blk#", alStr(db), ")")
 			}
@@ -1146,13 +1196,13 @@ func xavAirCheckUsesList(vars XaiStrList, bid int64, pos int64, domB XaiIntSet, 
 }
 
 // Verify that every SSA variable used by each instruction in a block is strictly dominated by its definition.
-func xavAirCheckBlkDomInsts(insts []any, bid int64, idx int64, domB XaiIntSet, defBlk XaiStrIntMap, defPos XaiStrIntMap, fnName string, bname string) any {
+func xavAirCheckBlkDomInsts(insts []any, bid int64, idx int64, tb int64, ob int64, tin []int64, tout []int64, defBlk XaiStrIntMap, defPos XaiStrIntMap, fnName string, bname string) any {
 	if (insts == nil) {
 		return nil
 	} else {
 		ins := alHead(insts)
 		uvs := func() any { if alEqual(nth(1, ins), "l.fence") { return nil }; return xavAirOpndsVarsLoop(nth(2, ins), nil) }()
-		e1 := xavAirCheckUsesList(uvs, bid, idx, domB, defBlk, defPos, fnName, bname)
+		e1 := xavAirCheckUsesList(uvs, bid, idx, tb, ob, tin, tout, defBlk, defPos, fnName, bname)
 		if (!(e1 == nil)) {
 			return e1
 		} else {
@@ -1160,7 +1210,10 @@ func xavAirCheckBlkDomInsts(insts []any, bid int64, idx int64, domB XaiIntSet, d
 				alTail(insts),
 				bid,
 				alWrap((idx + 1)),
-				domB,
+				tb,
+				ob,
+				tin,
+				tout,
 				defBlk,
 				defPos,
 				fnName,
@@ -1171,29 +1224,30 @@ func xavAirCheckBlkDomInsts(insts []any, bid int64, idx int64, domB XaiIntSet, d
 }
 
 // Verify strict SSA dominance for all instruction and terminator uses across every reachable block in an AIR function.
-func xavAirCheckAllDom(blks []any, reach XaiIntSet, domM XaiDomMap, defBlk XaiStrIntMap, defPos XaiStrIntMap, fnName string) any {
+func xavAirCheckAllDom(blks []any, tin []int64, tout []int64, defBlk XaiStrIntMap, defPos XaiStrIntMap, fnName string) any {
 	if (blks == nil) {
 		return nil
 	} else {
 		blk := alHead(blks)
 		bid := nth(0, blk)
-		bname := nth(1, blk)
-		insts := nth(3, blk)
-		term := nth(4, blk)
-		if (!(alHas(reach, bid))) {
-			return xavAirCheckAllDom(alTail(blks), reach, domM, defBlk, defPos, fnName)
+		tb := alVecRef(tin, bid)
+		if (tb < 0) {
+			return xavAirCheckAllDom(alTail(blks), tin, tout, defBlk, defPos, fnName)
 		} else {
-			domB := alGet(domM, bid)
-			e1 := xavAirCheckBlkDomInsts(insts, bid, 0, domB, defBlk, defPos, fnName, bname)
+			ob := alVecRef(tout, bid)
+			bname := nth(1, blk)
+			insts := nth(3, blk)
+			term := nth(4, blk)
+			e1 := xavAirCheckBlkDomInsts(insts, bid, 0, tb, ob, tin, tout, defBlk, defPos, fnName, bname)
 			if (!(e1 == nil)) {
 				return e1
 			} else {
 				_, _, tvs, _ := xavAirTermInfo(term)
-				e2 := xavAirCheckUsesList(tvs, bid, 1000000, domB, defBlk, defPos, fnName, bname)
+				e2 := xavAirCheckUsesList(tvs, bid, 1000000, tb, ob, tin, tout, defBlk, defPos, fnName, bname)
 				if (!(e2 == nil)) {
 					return e2
 				} else {
-					return xavAirCheckAllDom(alTail(blks), reach, domM, defBlk, defPos, fnName)
+					return xavAirCheckAllDom(alTail(blks), tin, tout, defBlk, defPos, fnName)
 				}
 			}
 		}
@@ -4794,19 +4848,19 @@ func xavAirVerifyFnForm(fform any, fnEffMap XaiStrSet, menv []any) (any, any) {
 						if (okD == nil) {
 							return nil, errD
 						} else {
-							rpo, reach := xavAirRpoLoop(
-	[]any{alCons(0, alMapGetOr(succsM, 0, nil))},
-	succsM,
-	alPut(map[any]any{}, 0, true),
-	nil,
-)
-							dom0 := xavAirInitDomLoop(rpo, reach, map[any]any{})
+							rpo := xavAirRpoLoop(
+								[]any{alCons(0, alMapGetOr(succsM, 0, nil))},
+								succsM,
+								alPut(map[any]any{}, 0, true),
+								nil,
+							)
+							nb := xavListLen(blks)
 							maxIt := alWrap((alWrap((4 * xavListLen(rpo))) + 64))
-							okDom, domM, domConvErr := xavAirDomFixpt(rpo, reach, predsM, dom0, maxIt, fnName)
+							okDom, tin, tout, domConvErr := xavAirDomFixpt(rpo, nb, predsM, maxIt, fnName)
 							if (okDom == nil) {
 								return nil, domConvErr
 							} else {
-								domErr := xavAirCheckAllDom(blks, reach, domM, defBlk, defPos, fnName)
+								domErr := xavAirCheckAllDom(blks, tin, tout, defBlk, defPos, fnName)
 								frets := xavAirResultTys(nth(4, fform), nil)
 								fnAttrs := func() any { if (pairp(body0) && pairp(alHead(body0)) && alEqual(xavAirId(alHead(alHead(body0))), "attrs")) { return alTail(alHead(body0)) }; return nil }()
 								vrP := xavAirListHasIdP(fnAttrs, "var-results")

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 98 fns, 0 structs | 3 effectful]
+// [Alien pure view (ts) | 99 fns, 0 structs | 3 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -757,17 +757,31 @@ function xavA64R703FxvGcEscDump(fname: string): readonly unknown[] {
 // local
 function xavA64R703RawmvDump(fname: string, nonfixP: boolean): readonly unknown[] {
   const cnm = (fname + "_cal");
-  const cins = [
-    [sym("lbl"), cnm],
-    [sym("cbnz"), 1n, ".Lb1"],
-    [sym("movz"), 0n, 8n, 0n],
-    [sym("movz"), 1n, 16n, 0n],
-    [sym("ret")],
-    [sym("lbl"), ".Lb1"],
-    [sym("movz"), 0n, 8n, 0n],
-    (al_truthy(nonfixP) ? [sym("mov-rr"), 1n, 0n] : [sym("movz"), 1n, 24n, 0n]),
-    [sym("ret")]
-  ];
+  const cins = (
+    al_truthy(nonfixP)
+      ? [
+        [sym("lbl"), cnm],
+        [sym("cbnz"), 1n, ".Lb1"],
+        [sym("movz"), 0n, 8n, 0n],
+        [sym("movz"), 1n, 16n, 0n],
+        [sym("ret")],
+        [sym("lbl"), ".Lb1"],
+        [sym("mov-rr"), 1n, 0n],
+        [sym("movz"), 0n, 8n, 0n],
+        [sym("ret")]
+      ]
+      : [
+        [sym("lbl"), cnm],
+        [sym("cbnz"), 1n, ".Lb1"],
+        [sym("movz"), 0n, 8n, 0n],
+        [sym("movz"), 1n, 16n, 0n],
+        [sym("ret")],
+        [sym("lbl"), ".Lb1"],
+        [sym("movz"), 0n, 8n, 0n],
+        [sym("movz"), 1n, 24n, 0n],
+        [sym("ret")]
+      ]
+  );
   const minss = [
     [sym("lbl"), fname],
     [sym("stp-pre"), 29n, 30n, 31n, -2n],
@@ -903,13 +917,12 @@ function xavA64R703RawmvDump(fname: string, nonfixP: boolean): readonly unknown[
                 [0n, 0n, sym("main"), 1n, 2n],
                 [1n, 0n, sym("main"), 2n, 3n],
                 [1n, 1n, sym("main"), 3n, 4n],
-                [1n, 2n, sym("main"), 4n, 5n],
-                [2n, 0n, sym("main"), 5n, 7n]
+                [1n, 2n, sym("main"), 4n, 5n]
               ],
               (
                 al_truthy(nonfixP)
-                  ? [[2n, 1n, sym("main"), 7n, 9n]]
-                  : [[2n, 1n, sym("main"), 7n, 8n], [2n, 2n, sym("main"), 8n, 9n]]
+                  ? [[2n, 0n, sym("main"), 5n, 8n], [2n, 1n, sym("main"), 8n, 9n]]
+                  : [[2n, 0n, sym("main"), 5n, 7n], [2n, 1n, sym("main"), 7n, 8n], [2n, 2n, sym("main"), 8n, 9n]]
               )
             ),
             (
@@ -920,7 +933,7 @@ function xavA64R703RawmvDump(fname: string, nonfixP: boolean): readonly unknown[
                   ["c", [[sym("main"), -2n, 0n]], "x1"],
                   ["a", [[sym("main"), 2n, 0n]], "x0"],
                   ["b", [[sym("main"), 3n, 0n]], "x1"],
-                  ["a2", [[sym("main"), 6n, 0n]], "x0"]
+                  ["a2", [[sym("main"), 7n, 0n]], "x0"]
                 ]
                 : [
                   sym("def"),
@@ -1915,36 +1928,62 @@ function xavA64R14PhiDump(prefix: string, mode: string): readonly unknown[] {
       [sym("ret"), sym("r")]
     ]
   ]));
+  const hIns = (al_eq(mode, sym("entry")) ? [
+    [sym("lbl"), hnm],
+    [sym("cbnz"), 1n, ".L1"],
+    [sym("movz"), 0n, 0n, 0n],
+    [sym("b"), hnm],
+    [sym("lbl"), ".L1"],
+    [sym("ret")]
+  ] : (al_eq(mode, sym("ok")) ? [
+    [sym("lbl"), hnm],
+    [sym("cbnz"), 2n, ".L1"],
+    [sym("movz"), 0n, 16n, 0n],
+    [sym("lbl"), ".L1"],
+    [sym("ret")]
+  ] : [
+    [sym("lbl"), hnm],
+    [sym("cbnz"), 2n, ".L1"],
+    [sym("mov-rr"), 0n, 1n],
+    [sym("lbl"), ".L1"],
+    [sym("ret")]
+  ]));
+  const cPre = (al_eq(mode, sym("ok")) ? [[sym("movz"), 0n, 8n, 0n], [sym("movz"), 1n, 16n, 0n]] : null);
   return [
     sym("xa-air-a64-mir-dump"),
     "a64-r14-phi",
     null,
     [sym("air-module"), sym("m"), hAir, cAir],
     [
-      [hnm, 0n, 16n, true, [[sym("lbl"), hnm], [sym("ret")]], null],
+      [hnm, 0n, 16n, true, hIns, null],
       [
         cnm,
         2n,
         32n,
         true,
-        [
-          [sym("lbl"), cnm],
-          [sym("stp-pre"), 29n, 30n, 31n, -2n],
-          [sym("mov-rr"), 29n, 31n],
-          [sym("sub-i"), 31n, 31n, 32n],
-          [sym("movz"), 16n, 2n, 0n],
-          [sym("stp-off"), 19n, 16n, 29n, -2n],
-          [sym("movz"), 16n, 7n, 0n],
-          [sym("stur-x"), 16n, 29n, -24n],
-          [sym("bl"), hnm],
-          [sym("add-i"), 1n, 0n, 8n],
-          [sym("stur-x"), 1n, 29n, -24n],
-          [sym("bl"), "rt_b_cons"],
-          [sym("ldur-x"), 19n, 29n, -16n],
-          [sym("mov-rr"), 31n, 29n],
-          [sym("ldp-post"), 29n, 30n, 31n, 2n],
-          [sym("ret")]
-        ],
+        append(
+          [
+            [sym("lbl"), cnm],
+            [sym("stp-pre"), 29n, 30n, 31n, -2n],
+            [sym("mov-rr"), 29n, 31n],
+            [sym("sub-i"), 31n, 31n, 32n],
+            [sym("movz"), 16n, 2n, 0n],
+            [sym("stp-off"), 19n, 16n, 29n, -2n],
+            [sym("movz"), 16n, 7n, 0n],
+            [sym("stur-x"), 16n, 29n, -24n]
+          ],
+          cPre,
+          [
+            [sym("bl"), hnm],
+            [sym("add-i"), 1n, 0n, 8n],
+            [sym("stur-x"), 1n, 29n, -24n],
+            [sym("bl"), "rt_b_cons"],
+            [sym("ldur-x"), 19n, 29n, -16n],
+            [sym("mov-rr"), 31n, 29n],
+            [sym("ldp-post"), 29n, 30n, 31n, 2n],
+            [sym("ret")]
+          ]
+        ),
         null
       ]
     ]
@@ -4515,7 +4554,7 @@ function xavA64NegR703Cases(): readonly unknown[] {
       "a64-csp-neg-c0-gcok-tag0-param",
       null,
       xavA64CspC0GcokDump("xfn_r5ub_n3"),
-      "x24 read after a safepoint left it stale"
+      "val tp live across a cold safepoint is in no root register or GC slot"
     ],
     [
       "a64-csp-neg-andbm-gap-src-clob",
@@ -8679,6 +8718,44 @@ function xavA64CspNegTstbmSlotCases(): readonly unknown[] {
   ];
 }
 
+/**
+ * Negative A-CSP fixture pinning `xav-a64-csp-tmap-join` against cross-join copy-ID collision (double-diamond):
+ * Diamond 1 links `x23 == x24` under canonical id `cid = 201000323`; Diamond 2 keeps `x24 = cid` while merging
+ * `(x23, x25)` from `(cid, x2)` (`min_k = 323` -> same `cid`). Guarding `x24` must never mark `x23` as `tag0`.
+ */
+// local
+function xavA64CspNegTmapCidCases(): readonly unknown[] {
+  return [
+    [
+      "a64-csp-neg-tmap-join-cid-collision",
+      null,
+      xavA64CspR1574Dump(
+        "xfn_tmcol_n1",
+        [
+          [sym("cbnz"), 3n, ".Ld1b"],
+          [sym("mov-rr"), 23n, 0n],
+          [sym("mov-rr"), 24n, 0n],
+          [sym("b"), ".Lj1"],
+          [sym("lbl"), ".Ld1b"],
+          [sym("mov-rr"), 23n, 1n],
+          [sym("mov-rr"), 24n, 1n],
+          [sym("lbl"), ".Lj1"],
+          [sym("cbnz"), 4n, ".Ld2b"],
+          [sym("mov-rr"), 25n, 23n],
+          [sym("b"), ".Lj2"],
+          [sym("lbl"), ".Ld2b"],
+          [sym("mov-rr"), 23n, 2n],
+          [sym("mov-rr"), 25n, 2n],
+          [sym("lbl"), ".Lj2"],
+          [sym("and-bm"), 11n, 24n, 0n, 2n],
+          [sym("cbnz"), 11n, ".Ldone"]
+        ]
+      ),
+      "x23 read after a safepoint left it stale"
+    ]
+  ];
+}
+
 /** All machine-only csp-v1, P9-2 R1-R4 GC-root, and L2-Opus AIR-bound negative fixtures. */
 // local
 function xavA64NegCspCases(): readonly unknown[] {
@@ -8714,7 +8791,10 @@ function xavA64NegCspCases(): readonly unknown[] {
                                 xavA64CspNegVdupQCases(),
                                 append(
                                   xavA64CspNegFxCmpCases(),
-                                  append(xavA64CspNegTstbmSlotCases(), append(xavA64NegWrapCases(), xavA64NegX27PinCases()))
+                                  append(
+                                    xavA64CspNegTstbmSlotCases(),
+                                    append(xavA64CspNegTmapCidCases(), append(xavA64NegWrapCases(), xavA64NegX27PinCases()))
+                                  )
                                 )
                               )
                             )

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 173 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 175 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -43,6 +43,11 @@ function al_len(v: any): any { // len: nil -> 0n, strings are byte strings (UTF-
 function al_sub(s: any, i: any, j: any): any { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
   if (typeof s !== "string") return s.slice(al_idx(i), al_idx(j));
   return new TextDecoder().decode(al_bytes(s).slice(al_idx(i), al_idx(j)));
+}
+function al_vec_ref(v: any, i: any): any { // negative i counts from the end; out of range is an error
+  const k = i < 0 ? v.length + al_idx(i) : al_idx(i);
+  if (k < 0 || k >= v.length) throw new Error("Index out of bounds");
+  return (v instanceof Uint8Array || v instanceof Int32Array) ? BigInt(v[k]) : v[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
 function al_map_get_or(m: any, k: any, d: any): any { // preserves nil values when key is present
   if (!(m instanceof Map)) throw new TypeError("map-get-or: expected map");
@@ -778,85 +783,69 @@ export function xavAirAddPreds(sids: XaiIntList, fromB: bigint, predsM: XaiIntLi
   }
 }
 
+/** Populate `rnum[b] = idx` in place on `!i64-vec` for each reachable block in `rpo` (unreachable blocks stay `-1`). */
+// local
+/** @unique rnum: !i64-vec */
+function xavAirRpoNumFill(rpo: XaiIntList, idx: bigint, rnum: bigint[]): bigint[] {
+  if ((rpo === null)) {
+    return rnum;
+  } else {
+    return xavAirRpoNumFill(tail(rpo), al_wrap((idx + 1n)), i64VecSet(rnum, head(rpo), idx));
+  }
+}
+
 /**
- * `small` minus the keys absent from the other dominator set `big`, reusing unchanged trie nodes: an unordered
- * zero-allocation traversal (map-fold), since a set intersection does not depend on the visiting order.
+ * Cooper-Harvey-Kennedy immediate-dominator intersection of two processed reachable blocks `b1` and `b2`.
+ * Borrows `idom` read-only (`&i64-vec`); terminates because `rnum[idom[x]] < rnum[x]` for every non-entry block `x`.
  */
 // local
-function xavAirInterSet(small: XaiIntSet, big: XaiIntSet): XaiIntSet {
-  return al_map_fold(((acc: XaiIntSet, k: bigint, _v: any): XaiIntSet => {
-    if (big.has(k)) {
-      return acc;
-    } else {
-      return mapDel(acc, k);
-    }
-  }), small, small);
-}
-
-/** Intersect the smaller dominator set with the larger one without rebuilding it. */
-export function xavAirMapInter(a: XaiIntSet, b: XaiIntSet): XaiIntSet {
-  if (al_eq(a, b)) {
-    return a;
-  } else if ((al_len(a) <= al_len(b))) {
-    return xavAirInterSet(a, b);
+function xavAirChkInter(b1: bigint, b2: bigint, idom: readonly bigint[], rnum: bigint[]): bigint {
+  if ((b1 === b2)) {
+    return b1;
+  } else if ((al_vec_ref(rnum, b1) > al_vec_ref(rnum, b2))) {
+    return xavAirChkInter(al_vec_ref(idom, b1), b2, idom, rnum);
   } else {
-    return xavAirInterSet(b, a);
+    return xavAirChkInter(b1, al_vec_ref(idom, b2), idom, rnum);
   }
 }
 
-/** Initialize dominator sets for iterative dataflow: `{0}` for the entry block and the full reachable block set for all other blocks. */
-export function xavAirInitDomLoop(rblks: XaiIntList, allReach: XaiIntSet, domM: XaiDomMap): XaiDomMap {
-  if ((rblks === null)) {
-    return domM;
-  } else {
-    const b = head(rblks);
-    return xavAirInitDomLoop(tail(rblks), allReach, mapPut(domM, b, ((b === 0n) ? mapPut(new Map(), 0n, true) : allReach)));
-  }
-}
-
-/** Intersect the current dominator sets of all reachable predecessors of a block during dominator analysis. */
-export function xavAirInterPreds(preds: XaiIntList, reach: XaiIntSet, domM: XaiDomMap, acc: unknown): unknown {
+/** Compute the new immediate dominator of a reachable non-entry block across its already-processed predecessors. */
+// local
+function xavAirChkPreds(preds: XaiIntList, idom: readonly bigint[], rnum: bigint[], acc: bigint): bigint {
   if ((preds === null)) {
     return acc;
   } else {
     const p = head(preds);
-    if ((!reach.has(p))) {
-      return xavAirInterPreds(tail(preds), reach, domM, acc);
+    if ((al_vec_ref(idom, p) < 0n)) {
+      return xavAirChkPreds(tail(preds), idom, rnum, acc);
     } else {
-      const dp = (domM.get(p) ?? null);
-      return xavAirInterPreds(tail(preds), reach, domM, ((acc === null) ? dp : xavAirMapInter(acc, dp)));
+      return xavAirChkPreds(tail(preds), idom, rnum, ((acc < 0n) ? p : xavAirChkInter(p, acc, idom, rnum)));
     }
   }
 }
 
-/** Run one iterative dominator update pass over reachable blocks in RPO order and report whether any block's dominator set shrank. */
-export function xavAirDomPass(rblks: XaiIntList, reach: XaiIntSet, predsM: XaiIntListMap, domM: XaiDomMap, changed: boolean): unknown {
+/** Run one Cooper-Harvey-Kennedy pass in place on `!i64-vec` `idom` (slot `nb` stores the changed flag `0`/`1`). */
+// local
+/** @unique idom: !i64-vec, -> !i64-vec */
+function xavAirChkPass(rblks: XaiIntList, predsM: XaiIntListMap, idom: bigint[], rnum: bigint[], nb: bigint): bigint[] {
   if ((rblks === null)) {
-    return [domM, changed];
+    return idom;
   } else {
     const b = head(rblks);
-    if ((b === 0n)) {
-      return xavAirDomPass(tail(rblks), reach, predsM, domM, changed);
+    const nid = xavAirChkPreds(al_map_get_or(predsM, b, null), idom, rnum, -1n);
+    const old = al_vec_ref(idom, b);
+    if (((nid < 0n) || (nid === old))) {
+      return xavAirChkPass(tail(rblks), predsM, idom, rnum, nb);
     } else {
-      const inter = xavAirInterPreds(al_map_get_or(predsM, b, null), reach, domM, null);
-      const nd = mapPut(((inter === null) ? new Map() : inter), b, true);
-      const od = (domM.get(b) ?? null);
-      if (al_truthy(xavSetEqP(od, nd))) {
-        return xavAirDomPass(tail(rblks), reach, predsM, domM, changed);
-      } else {
-        return xavAirDomPass(tail(rblks), reach, predsM, mapPut(domM, b, nd), true);
-      }
+      return xavAirChkPass(tail(rblks), predsM, i64VecSet(i64VecSet(idom, b, nid), nb, 1n), rnum, nb);
     }
   }
 }
 
-/**
- * Iterative DFS to compute Reverse Postorder (RPO) over reachable blocks from entry 0.
- * Stack frame: (cons bid succs-rem). Returns (values rpo-list reach-map).
- */
-export function xavAirRpoLoop(stk: readonly XaiRpoFrame[], succsM: XaiIntListMap, vis: XaiIntSet, po: XaiIntList): unknown {
+/** Iterative DFS to compute Reverse Postorder (RPO) over reachable blocks from entry 0. */
+export function xavAirRpoLoop(stk: readonly XaiRpoFrame[], succsM: XaiIntListMap, vis: XaiIntSet, po: XaiIntList): XaiIntList {
   if ((stk === null)) {
-    return [po, vis];
+    return po;
   } else {
     const top = head(stk);
     const b = head(top);
@@ -875,16 +864,60 @@ export function xavAirRpoLoop(stk: readonly XaiRpoFrame[], succsM: XaiIntListMap
   }
 }
 
-/** Iterate `xav-air-dom-pass` until the AIR CFG dominator sets converge or fail closed if the iteration bound is exhausted. */
-export function xavAirDomFixpt(rpo: XaiIntList, reach: XaiIntSet, predsM: XaiIntListMap, domM: XaiDomMap, iters: bigint, fnName: string): unknown {
-  if ((iters <= 0n)) {
-    return [null, domM, (fnName + ": AIR dominator fixed-point did not converge")];
+/** Build dominator-tree child lists `ch[idom[b]]` in place on `(!vec any)` for every non-entry reachable block `b`. */
+// local
+/** @unique ch: (!vec any) */
+function xavAirDomChildren(rblks: XaiIntList, idom: readonly bigint[], ch: readonly unknown[]): readonly unknown[] {
+  if ((rblks === null)) {
+    return ch;
   } else {
-    const [dm2, ch] = xavAirDomPass(rpo, reach, predsM, domM, null);
-    if ((ch === null)) {
-      return [true, dm2, null];
+    const b = head(rblks);
+    const p = al_vec_ref(idom, b);
+    return xavAirDomChildren(tail(rblks), idom, ((p >= 0n) ? mapPut(ch, p, cons(b, al_at(ch, p))) : ch));
+  }
+}
+
+/** Iterative Euler-tour DFS over the dominator tree rooted at 0, filling `!i64-vec` `(tin, tout)` in place for O(1) dominance queries. */
+// local
+/** @unique tin: !i64-vec, tout: !i64-vec */
+function xavAirDomEuler(ch: readonly unknown[], stk: readonly unknown[], tin: bigint[], tout: bigint[], timer: bigint): [bigint[], bigint[]] {
+  if ((stk === null)) {
+    return [tin, tout];
+  } else {
+    const top = head(stk);
+    const u = head(top);
+    const rem = tail(top);
+    if ((rem === null)) {
+      return xavAirDomEuler(ch, tail(stk), tin, i64VecSet(tout, u, timer), al_wrap((timer + 1n)));
     } else {
-      return xavAirDomFixpt(rpo, reach, predsM, dm2, al_wrap((iters - 1n)), fnName);
+      const c = head(rem);
+      return xavAirDomEuler(ch, cons(cons(c, al_at(ch, c)), cons(cons(u, tail(rem)), tail(stk))), i64VecSet(tin, c, timer), tout, al_wrap((timer + 1n)));
+    }
+  }
+}
+
+/** Iterate Cooper-Harvey-Kennedy immediate-dominator passes to convergence and build Euler-tour `(tin, tout)` vectors. */
+export function xavAirDomFixpt(rpo: XaiIntList, nb: bigint, predsM: XaiIntListMap, iters: bigint, fnName: string): unknown {
+  const rnum = xavAirRpoNumFill(rpo, 0n, new Array(al_idx(nb)).fill(-1n));
+  const idom0: bigint[] = i64VecSet(new Array(al_idx(al_wrap((nb + 1n)))).fill(-1n), 0n, 0n); // !unique
+  const rest = (pairp(rpo) ? tail(rpo) : null);
+  return xavAirChkFixptLoop(rest, nb, predsM, idom0, rnum, iters, fnName);
+}
+
+/** Tail loop driving in-place Cooper-Harvey-Kennedy passes until `idom` stabilizes, then emitting `(values ok tin tout err)`. */
+// local
+/** @unique idom: !i64-vec */
+function xavAirChkFixptLoop(rest: XaiIntList, nb: bigint, predsM: XaiIntListMap, idom: bigint[], rnum: bigint[], iters: bigint, fnName: string): unknown {
+  if ((iters <= 0n)) {
+    return [null, null, null, (fnName + ": AIR dominator fixed-point did not converge")];
+  } else {
+    const idom2: bigint[] = xavAirChkPass(rest, predsM, i64VecSet(idom, nb, 0n), rnum, nb); // !unique
+    if ((al_vec_ref(idom2, nb) === 0n)) {
+      const ch = xavAirDomChildren(rest, idom2, new Array(al_idx(nb)).fill(null));
+      const [tin, tout] = xavAirDomEuler(ch, [cons(0n, al_at(ch, 0n))], i64VecSet(new Array(al_idx(nb)).fill(-1n), 0n, 0n), new Array(al_idx(nb)).fill(-1n), 1n);
+      return [true, tin, tout, null];
+    } else {
+      return xavAirChkFixptLoop(rest, nb, predsM, idom2, rnum, al_wrap((iters - 1n)), fnName);
     }
   }
 }
@@ -948,8 +981,8 @@ export function xavAirCollectAllDefs(blks: readonly unknown[], fnParamsM: XaiStr
   }
 }
 
-/** Check strict dominance of every SSA variable use in reachable blocks */
-export function xavAirCheckUsesList(vars: XaiStrList, bid: bigint, pos: bigint, domB: XaiIntSet, defBlk: XaiStrIntMap, defPos: XaiStrIntMap, fnName: string, bname: string): unknown {
+/** Check strict dominance of every SSA variable use in reachable blocks via O(1) Euler-tour `(tin, tout)` intervals. */
+export function xavAirCheckUsesList(vars: XaiStrList, bid: bigint, pos: bigint, tb: bigint, ob: bigint, tin: bigint[], tout: bigint[], defBlk: XaiStrIntMap, defPos: XaiStrIntMap, fnName: string, bname: string): unknown {
   if ((vars === null)) {
     return null;
   } else {
@@ -960,9 +993,13 @@ export function xavAirCheckUsesList(vars: XaiStrList, bid: bigint, pos: bigint, 
       const db = (defBlk.get(v) ?? null);
       const dp = (defPos.get(v) ?? null);
       if (((db === bid) && (dp < pos))) {
-        return xavAirCheckUsesList(tail(vars), bid, pos, domB, defBlk, defPos, fnName, bname);
-      } else if (((!(db === bid)) && domB.has(db))) {
-        return xavAirCheckUsesList(tail(vars), bid, pos, domB, defBlk, defPos, fnName, bname);
+        return xavAirCheckUsesList(tail(vars), bid, pos, tb, ob, tin, tout, defBlk, defPos, fnName, bname);
+      } else if (((!(db === bid)) &&
+        al_truthy((() => {
+          const td = al_vec_ref(tin, db);
+          return (al_bool((td >= 0n)) && (al_bool((td <= tb)) && al_bool((ob <= al_vec_ref(tout, db)))));
+        })()))) {
+        return xavAirCheckUsesList(tail(vars), bid, pos, tb, ob, tin, tout, defBlk, defPos, fnName, bname);
       } else {
         return (fnName + "/" + bname + ": non-dominating SSA use of '" + v + "' (defined in blk#" + al_str(db) + ")");
       }
@@ -971,45 +1008,46 @@ export function xavAirCheckUsesList(vars: XaiStrList, bid: bigint, pos: bigint, 
 }
 
 /** Verify that every SSA variable used by each instruction in a block is strictly dominated by its definition. */
-export function xavAirCheckBlkDomInsts(insts: readonly unknown[], bid: bigint, idx: bigint, domB: XaiIntSet, defBlk: XaiStrIntMap, defPos: XaiStrIntMap, fnName: string, bname: string): unknown {
+export function xavAirCheckBlkDomInsts(insts: readonly unknown[], bid: bigint, idx: bigint, tb: bigint, ob: bigint, tin: bigint[], tout: bigint[], defBlk: XaiStrIntMap, defPos: XaiStrIntMap, fnName: string, bname: string): unknown {
   if ((insts === null)) {
     return null;
   } else {
     const ins = head(insts);
     const uvs = (al_equal(nth(1n, ins), "l.fence") ? null : xavAirOpndsVarsLoop(nth(2n, ins), null));
-    const e1 = xavAirCheckUsesList(uvs, bid, idx, domB, defBlk, defPos, fnName, bname);
+    const e1 = xavAirCheckUsesList(uvs, bid, idx, tb, ob, tin, tout, defBlk, defPos, fnName, bname);
     if ((!(e1 === null))) {
       return e1;
     } else {
-      return xavAirCheckBlkDomInsts(tail(insts), bid, al_wrap((idx + 1n)), domB, defBlk, defPos, fnName, bname);
+      return xavAirCheckBlkDomInsts(tail(insts), bid, al_wrap((idx + 1n)), tb, ob, tin, tout, defBlk, defPos, fnName, bname);
     }
   }
 }
 
 /** Verify strict SSA dominance for all instruction and terminator uses across every reachable block in an AIR function. */
-export function xavAirCheckAllDom(blks: readonly unknown[], reach: XaiIntSet, domM: XaiDomMap, defBlk: XaiStrIntMap, defPos: XaiStrIntMap, fnName: string): unknown {
+export function xavAirCheckAllDom(blks: readonly unknown[], tin: bigint[], tout: bigint[], defBlk: XaiStrIntMap, defPos: XaiStrIntMap, fnName: string): unknown {
   if ((blks === null)) {
     return null;
   } else {
     const blk = head(blks);
     const bid = nth(0n, blk);
-    const bname = nth(1n, blk);
-    const insts = nth(3n, blk);
-    const term = nth(4n, blk);
-    if ((!reach.has(bid))) {
-      return xavAirCheckAllDom(tail(blks), reach, domM, defBlk, defPos, fnName);
+    const tb = al_vec_ref(tin, bid);
+    if ((tb < 0n)) {
+      return xavAirCheckAllDom(tail(blks), tin, tout, defBlk, defPos, fnName);
     } else {
-      const domB = (domM.get(bid) ?? null);
-      const e1 = xavAirCheckBlkDomInsts(insts, bid, 0n, domB, defBlk, defPos, fnName, bname);
+      const ob = al_vec_ref(tout, bid);
+      const bname = nth(1n, blk);
+      const insts = nth(3n, blk);
+      const term = nth(4n, blk);
+      const e1 = xavAirCheckBlkDomInsts(insts, bid, 0n, tb, ob, tin, tout, defBlk, defPos, fnName, bname);
       if ((!(e1 === null))) {
         return e1;
       } else {
         const [_ok, _tgts, tvs, _et] = xavAirTermInfo(term);
-        const e2 = xavAirCheckUsesList(tvs, bid, 1000000n, domB, defBlk, defPos, fnName, bname);
+        const e2 = xavAirCheckUsesList(tvs, bid, 1000000n, tb, ob, tin, tout, defBlk, defPos, fnName, bname);
         if ((!(e2 === null))) {
           return e2;
         } else {
-          return xavAirCheckAllDom(tail(blks), reach, domM, defBlk, defPos, fnName);
+          return xavAirCheckAllDom(tail(blks), tin, tout, defBlk, defPos, fnName);
         }
       }
     }
@@ -4757,14 +4795,14 @@ export function xavAirVerifyFnForm(fform: unknown, fnEffMap: XaiStrSet, menv: re
             if ((okD === null)) {
               return [null, errD];
             } else {
-              const [rpo, reach] = xavAirRpoLoop([cons(0n, al_map_get_or(succsM, 0n, null))], succsM, mapPut(new Map(), 0n, true), null);
-              const dom0 = xavAirInitDomLoop(rpo, reach, new Map());
+              const rpo = xavAirRpoLoop([cons(0n, al_map_get_or(succsM, 0n, null))], succsM, mapPut(new Map(), 0n, true), null);
+              const nb = xavListLen(blks);
               const maxIt = al_wrap((al_wrap((4n * xavListLen(rpo))) + 64n));
-              const [okDom, domM, domConvErr] = xavAirDomFixpt(rpo, reach, predsM, dom0, maxIt, fnName);
+              const [okDom, tin, tout, domConvErr] = xavAirDomFixpt(rpo, nb, predsM, maxIt, fnName);
               if ((okDom === null)) {
                 return [null, domConvErr];
               } else {
-                const domErr = xavAirCheckAllDom(blks, reach, domM, defBlk, defPos, fnName);
+                const domErr = xavAirCheckAllDom(blks, tin, tout, defBlk, defPos, fnName);
                 const frets = xavAirResultTys(nth(4n, fform), null);
                 const fnAttrs = (
                   (pairp(body0) && pairp(head(body0)) && al_equal(xavAirId(head(head(body0))), "attrs"))

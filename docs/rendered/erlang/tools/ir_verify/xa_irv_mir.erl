@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 179 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 177 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xav_mir_dump_root_info/1, xav_mir_ev_elem_p/1, xav_mir_dump_strip_ev/1, xav_mir_dump_strip_ev_fns/1, xav_mir_dump_ev_err/2, xav_mir_dump_root_of/2, xav_mir_dump_len_ok_p/2, xav_mir_dump_form_ev_err/2, xav_amir_check_unpriv_d4a_fns/1, xav_amir_check_inst_bounds/8, xav_amir_check_bounds_loop/8, xav_amir_fpx_guard_err/3, xav_amir_rw_masks/1, xav_amir_mem_info/1, xav_amir_mk_st/14, xav_cd_pack/3, xav_cd_join/2, xav_amir_hdr_has_p/2, xav_amir_fx_has_p/2, xav_amir_untag_has_p/2, xav_amir_dec_has_p/2, xav_amir_fx_cand_p/3, xav_amir_dec_prod_p/5, xav_amir_step_dec/5, xav_amir_pack_aux/3, xav_amir_tag_ptr_base_p/5, xav_amir_step_aux/5, xav_amir_fx_slot_load/6, xav_amir_cs_saved_bit/1, xav_amir_cs_dirty_bit/1, xav_amir_nhr_exp_off/2, xav_amir_nhr_saved_p/2, xav_amir_nhr_dirty_p/1, xav_amir_nhr_reg_dirty_p/2, xav_amir_nhr_reg_partial_p/2, xav_amir_nhr_unsaved_decl_p/1, xav_amir_rt_nhr_safe_p/2, xav_amir_ipra_noreturn_p/1, xav_amir_nhr_fatal_trap_p/1, xav_amir_jtbl_meta_local_p/3, xav_amir_compute_nhr_set/3, xav_amir_dump_no_tc_p/1, xav_amir_nhr_teardown_fpm/1, xav_amir_is_gc_slot_p/4, xav_amir_taint_gc_range/4, xav_amir_taint_store_range/3, xav_amir_rslots_has_gc_loop/5, xav_amir_rslots_has_gc_p/4, xav_amir_soffs_get/2, xav_amir_soffs_put/3, xav_amir_soffs_del/2, xav_amir_soffs_count/1, xav_amir_soffs_overlap_p/3, xav_amir_soffs_r1213_overlap_p/3, xav_amir_soffs_popped_p/2, xav_amir_soffs_eq_p/2, xav_amir_st_eq_p/2, xav_amir_st_merge/4, xav_amir_uninit_below_window/5, xav_amir_uninit_gc_read_p/4, xav_amir_rslots_bad_loop/6, xav_amir_rslots_bad_p/5, xav_amir_count_store/4, xav_tc_value_off_p/1, xav_amir_raw_load_p/4, xav_rt_fx_ret_p/1, xav_amir_load_dst/1, xav_amir_update_vkind/17, xav_amir_escape_src/1, xav_amir_escape_allowed_p/4, xav_amir_escape_err/4, xav_amir_tc_escape_err/2, xav_tc_writable_p/3, xav_amir_tc_write_err/6, xav_amir_cslot_write_err/5, xav_amir_cslot_install_err/1, xav_amir_cslot_fill_step/5, xav_amir_cstack_step/3, xav_amir_hlbl_p/3, xav_amir_gs_store_err/1, xav_amir_implicit_mem_err/2, xav_amir_tcb_mv_write_p/4, xav_amir_pair_fpm/3, xav_fpm_call_clobber/3, xav_amir_deliver_ok_p/2, xav_amir_deliver_err/2, xav_amir_setcc_zext_p/2, xav_amir_bsx_cmove_p/2, xav_amir_handler_st/3, xav_amir_throw_edge/8, xav_amir_handler_dlv_cfi/4, xav_amir_root_word_store_err/4]).
+-export([xav_mir_dump_root_info/1, xav_mir_ev_elem_p/1, xav_mir_dump_strip_ev/1, xav_mir_dump_strip_ev_fns/1, xav_mir_dump_ev_err/2, xav_mir_dump_root_of/2, xav_mir_dump_len_ok_p/2, xav_mir_dump_form_ev_err/2, xav_amir_check_unpriv_d4a_fns/1, xav_amir_check_inst_bounds/8, xav_amir_check_bounds_loop/8, xav_fpx_sm_meet/2, xav_amir_fpx_guard_err/3, xav_amir_rw_masks/1, xav_amir_mem_info/1, xav_amir_mk_st/14, xav_cd_pack/3, xav_cd_join/2, xav_amir_hdr_has_p/2, xav_amir_fx_has_p/2, xav_amir_untag_has_p/2, xav_amir_dec_has_p/2, xav_amir_fx_cand_p/3, xav_amir_dec_prod_p/5, xav_amir_step_dec/5, xav_amir_pack_aux/3, xav_amir_tag_ptr_base_p/5, xav_amir_step_aux/5, xav_amir_fx_slot_load/6, xav_amir_cs_saved_bit/1, xav_amir_cs_dirty_bit/1, xav_amir_nhr_exp_off/2, xav_amir_nhr_saved_p/2, xav_amir_nhr_dirty_p/1, xav_amir_nhr_reg_dirty_p/2, xav_amir_nhr_reg_partial_p/2, xav_amir_nhr_unsaved_decl_p/1, xav_amir_rt_nhr_safe_p/2, xav_amir_ipra_noreturn_p/1, xav_amir_nhr_fatal_trap_p/1, xav_amir_jtbl_meta_local_p/3, xav_amir_compute_nhr_set/3, xav_amir_dump_no_tc_p/1, xav_amir_nhr_teardown_fpm/1, xav_amir_is_gc_slot_p/4, xav_amir_taint_gc_range/4, xav_amir_taint_store_range/3, xav_amir_rslots_has_gc_p/4, xav_amir_soffs_get/2, xav_amir_soffs_put/3, xav_amir_soffs_del/2, xav_amir_soffs_count/1, xav_amir_soffs_overlap_p/3, xav_amir_soffs_r1213_overlap_p/3, xav_amir_soffs_popped_p/2, xav_amir_soffs_eq_p/2, xav_amir_st_eq_p/2, xav_amir_st_merge/4, xav_amir_uninit_below_window/5, xav_amir_uninit_gc_read_p/4, xav_amir_rslots_bad_p/5, xav_amir_count_store/4, xav_tc_value_off_p/1, xav_amir_raw_load_p/4, xav_rt_fx_ret_p/1, xav_amir_load_dst/1, xav_amir_update_vkind/17, xav_amir_escape_src/1, xav_amir_escape_allowed_p/4, xav_amir_escape_err/4, xav_amir_tc_escape_err/2, xav_tc_writable_p/3, xav_amir_tc_write_err/6, xav_amir_cslot_write_err/5, xav_amir_cslot_install_err/1, xav_amir_cslot_fill_step/5, xav_amir_cstack_step/3, xav_amir_hlbl_p/3, xav_amir_gs_store_err/1, xav_amir_implicit_mem_err/2, xav_amir_tcb_mv_write_p/4, xav_amir_pair_fpm/3, xav_fpm_call_clobber/3, xav_amir_deliver_ok_p/2, xav_amir_deliver_err/2, xav_amir_setcc_zext_p/2, xav_amir_bsx_cmove_p/2, xav_amir_handler_st/3, xav_amir_throw_edge/8, xav_amir_handler_dlv_cfi/4, xav_amir_root_word_store_err/4]).
 
 %% `(arch version)` of a MIR dump root: the `-v1` roots `xa-air-mir-dump` / `xa-air-a64-mir-dump` and their versioned
 %% `-v2` successors (whose entries carry a mandatory 7th evidence element), nil for any other head.
@@ -1421,43 +1421,32 @@ xav_fpx_rm_meet(Ra, Rb, R, Acc) ->
     end.
 
 %% Intersect two `[rbp+disp] -> flag-id` spill-slot maps at a CFG merge point.
-% local
-% -spec xav_fpx_sm_meet(map(), map(), list(), map()) -> map().
-xav_fpx_sm_meet(A, B, Ks, Acc) ->
-    case (Ks =:= nil orelse Ks =:= []) of
-        true -> Acc;
-        false ->
-            K = al_car(Ks),
-            Va = maps:get(K, A, nil),
-            Vb = maps:get(K, B, nil),
-            xav_fpx_sm_meet(
-                A,
-                B,
-                al_cdr(Ks),
-                case ((not (Va =:= nil orelse Va =:= [])) andalso (Va =:= Vb)) of
-                    true -> al_put(Acc, K, Va);
-                    false -> Acc
-                end
-            )
+% -spec xav_fpx_sm_meet(map(), map()) -> map().
+xav_fpx_sm_meet(A, B) ->
+    case (A =:= B) of
+        true -> A;
+        false -> case ((al_len(A) =:= 0) orelse (al_len(B) =:= 0)) of
+            true -> #{};
+            false -> al_map_fold(fun(Acc, K, Va) -> case ((not (Va =:= nil orelse Va =:= [])) andalso
+        maps:is_key(K, B) andalso
+        (Va =:= maps:get(K, B, nil))) of
+        true -> al_put(Acc, K, Va);
+        false -> Acc
+    end end, #{}, A)
+        end
     end.
 
 %% Drop every 8-byte spill slot in `sm` overlapping `[wdisp, wdisp + 8)`.
 % local
-% -spec xav_fpx_sm_kill(map(), list(), integer(), map()) -> map().
-xav_fpx_sm_kill(Sm, Ks, Wdisp, Acc) ->
-    case (Ks =:= nil orelse Ks =:= []) of
-        true -> Acc;
+% -spec xav_fpx_sm_kill(map(), integer()) -> map().
+xav_fpx_sm_kill(Sm, Wdisp) ->
+    case (al_len(Sm) =:= 0) of
+        true -> Sm;
         false ->
-            D = al_car(Ks),
-            xav_fpx_sm_kill(
-                Sm,
-                al_cdr(Ks),
-                Wdisp,
-                case ((D < al_wrap((Wdisp + 8))) andalso (al_wrap((D + 8)) > Wdisp)) of
-                    true -> Acc;
-                    false -> al_put(Acc, D, maps:get(D, Sm, nil))
-                end
-            )
+            al_map_fold(fun(Acc, D, _V) -> case ((D < al_wrap((Wdisp + 8))) andalso (al_wrap((D + 8)) > Wdisp)) of
+        true -> maps:remove(D, Acc);
+        false -> Acc
+    end end, Sm, Sm)
     end.
 
 %% True when MIR opcode `op` never modifies EFLAGS on x86-64.
@@ -1524,7 +1513,7 @@ xav_amir_fpx_step(St, Ins) ->
                 V = xav_fpx_rm_get(Rm, S_1),
                 Sm0 = case (al_len(Sm) =:= 0) of
                     true -> Sm;
-                    false -> xav_fpx_sm_kill(Sm, maps:keys(Sm), Disp, #{})
+                    false -> xav_fpx_sm_kill(Sm, Disp)
                 end,
                 al_vec([
                     Gm,
@@ -1596,10 +1585,7 @@ xav_amir_fpx_prop(Dst, St, States, Wl) ->
                 false ->
                     Gm = (al_at(Cur, 0) band al_at(St, 0)),
                     Rm = xav_fpx_rm_meet(al_at(Cur, 1), al_at(St, 1), 0, 0),
-                    Sm = case ((al_len(al_at(Cur, 2)) =:= 0) orelse (al_len(al_at(St, 2)) =:= 0)) of
-                        true -> #{};
-                        false -> xav_fpx_sm_meet(al_at(Cur, 2), al_at(St, 2), maps:keys(al_at(Cur, 2)), #{})
-                    end,
+                    Sm = xav_fpx_sm_meet(al_at(Cur, 2), al_at(St, 2)),
                     Cc = case (al_at(Cur, 3) =:= al_at(St, 3)) of
                         true -> al_at(Cur, 3);
                         false -> 0
@@ -3113,32 +3099,6 @@ xav_amir_taint_store_range(Lo, Hi, Rslots) ->
         false -> xav_taint_store_loop(xav_align_down_8(Lo), xav_align_down_8(al_wrap((Ahi - 1))), Lo, Hi, Rslots)
     end.
 
-%% Check whether any tainted stack offset in overflow map `ov` falls inside the active GC root-slot range.
-% -spec xav_amir_rslots_has_gc_loop(xai_int_list(), xai_rslots_ov(), boolean(), boolean(), integer()) -> boolean().
-xav_amir_rslots_has_gc_loop(Ks, Ov, Framed, HasPushi, Nslots) ->
-    case (Ks =:= nil orelse Ks =:= []) of
-        true -> nil;
-        false -> case al_truthy(begin
-            V = maps:get(al_car(Ks), Ov, nil),
-            case (not (V =:= nfx)) of
-                true ->
-                    case (not (V =:= 'nfx-nil')) of
-                        true ->
-                            case (not (V =:= fx)) of
-                                true ->
-                                    xav_amir_is_gc_slot_p(Framed, HasPushi, Nslots, al_car(Ks));
-                                false -> nil
-                            end;
-                        false -> nil
-                    end;
-                false -> nil
-            end
-        end) of
-            true -> true;
-            false -> xav_amir_rslots_has_gc_loop(al_cdr(Ks), Ov, Framed, HasPushi, Nslots)
-        end
-    end.
-
 %% Fast-path check for whether any active GC root slot is currently tainted with raw/uninitialized data at a safepoint.
 % -spec xav_amir_rslots_has_gc_p(xai_rslots_map(), boolean(), boolean(), integer()) -> boolean().
 xav_amir_rslots_has_gc_p(Rslots, Framed, HasPushi, Nslots) ->
@@ -3163,7 +3123,23 @@ xav_amir_rslots_has_gc_p(Rslots, Framed, HasPushi, Nslots) ->
                                 Ov = al_cdr(al_cdr(Rslots)),
                                 case (al_len(Ov) > 0) of
                                     true ->
-                                        xav_amir_rslots_has_gc_loop(maps:keys(Ov), Ov, Framed, HasPushi, Nslots);
+                                        al_map_fold(fun(Hit, K, V) -> case Hit of
+        AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+        _ ->
+            case (not (V =:= nfx)) of
+                true ->
+                    case (not (V =:= 'nfx-nil')) of
+                        true ->
+                            case (not (V =:= fx)) of
+                                true ->
+                                    xav_amir_is_gc_slot_p(Framed, HasPushi, Nslots, K);
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end
+    end end, nil, Ov);
                                     false -> nil
                                 end
                             end
@@ -3593,27 +3569,7 @@ xav_amir_uninit_gc_read_p(Rslots, Lo, W, N) ->
             end
     end.
 
-%% AIR GC-root window check at a GC call on overflow map `ov`.
-% -spec xav_amir_rslots_bad_loop(any(), xai_rslots_ov(), any(), any(), any(), any()) -> any().
-xav_amir_rslots_bad_loop(Ks, Ov, Framed, HasPushi, Lo, Hi) ->
-    case (Ks =:= nil orelse Ks =:= []) of
-        true -> nil;
-        false -> case al_truthy(begin
-            V = maps:get(al_car(Ks), Ov, nil),
-            case ((V =:= nfx) orelse (V =:= 'nfx-nil') orelse (V =:= fx)) of
-                true -> nil;
-                false -> case (V =:= uninit) of
-                    true -> xav_amir_is_gc_slot_p(Framed, HasPushi, Lo, al_car(Ks));
-                    false -> xav_amir_is_gc_slot_p(Framed, HasPushi, Hi, al_car(Ks))
-                end
-            end
-        end) of
-            true -> true;
-            false -> xav_amir_rslots_bad_loop(al_cdr(Ks), Ov, Framed, HasPushi, Lo, Hi)
-        end
-    end.
-
-%% True when an AIR GC call would scan a bad slot (see xav-amir-rslots-bad-loop); HI below LO counts as LO.
+%% True when an AIR GC call would scan a bad slot; HI below LO counts as LO.
 xav_amir_rslots_bad_p(Rslots, Framed, HasPushi, Lo, Hi) ->
     H = case (Hi > Lo) of
         true -> Hi;
@@ -3637,7 +3593,17 @@ xav_amir_rslots_bad_p(Rslots, Framed, HasPushi, Lo, Hi) ->
                                 Ov = al_cdr(al_cdr(Rslots)),
                                 case (al_len(Ov) > 0) of
                                     true ->
-                                        xav_amir_rslots_bad_loop(maps:keys(Ov), Ov, Framed, HasPushi, Lo, H);
+                                        al_map_fold(fun(Hit, K, V) -> case Hit of
+        AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+        _ ->
+            case ((V =:= nfx) orelse (V =:= 'nfx-nil') orelse (V =:= fx)) of
+                true -> nil;
+                false -> case (V =:= uninit) of
+                    true -> xav_amir_is_gc_slot_p(Framed, HasPushi, Lo, K);
+                    false -> xav_amir_is_gc_slot_p(Framed, HasPushi, H, K)
+                end
+            end
+    end end, nil, Ov);
                                     false -> nil
                                 end
                             end
@@ -5841,6 +5807,10 @@ al_map_get_or(M, K, D) when is_map(M) ->
         error -> D
     end;
 al_map_get_or(_, _, _) -> erlang:error(badarg).
+
+al_map_fold(Fn, Init, M) when is_function(Fn, 3), is_map(M) ->
+    maps:fold(fun(K, V, Acc) -> Fn(Acc, K, V) end, Init, M);
+al_map_fold(_, _, _) -> erlang:error(badarg).
 
 al_put(M, K, V) when is_map(M) -> maps:put(K, V, M);
 al_put({al_vec, L}, I, V) ->

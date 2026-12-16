@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 179 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 177 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -44,6 +44,13 @@ function al_len(v) { // len: nil -> 0n, strings are byte strings (UTF-8 byte cou
 function al_map_get_or(m, k, d) { // preserves nil values when key is present
   if (!(m instanceof Map)) throw new TypeError("map-get-or: expected map");
   return m.has(k) ? m.get(k) : d;
+}
+function al_map_fold(fn, init, m) { // unordered fold calling fn(acc, k, v) for each entry
+  if (typeof fn !== "function") throw new TypeError("map-fold: expected function");
+  if (!(m instanceof Map)) throw new TypeError("map-fold: expected map");
+  let acc = init;
+  for (const [k, v] of m.entries()) acc = fn(acc, k, v);
+  return acc;
 }
 function al_mod(a, b) { // integer floored modulo: result has the sign of b
   if (typeof a !== "bigint" || typeof b !== "bigint") throw new TypeError("mod expects integer operands");
@@ -1956,32 +1963,37 @@ function xavFpxRmMeet(ra, rb, r, acc) {
 }
 
 /** Intersect two `[rbp+disp] -> flag-id` spill-slot maps at a CFG merge point. */
-// local
-/** @param {ReadonlyMap<unknown, unknown>} a @param {ReadonlyMap<unknown, unknown>} b @param {readonly unknown[]} ks @param {ReadonlyMap<unknown, unknown>} acc @returns {ReadonlyMap<unknown, unknown>} */
-function xavFpxSmMeet(a, b, ks, acc) {
-  if ((ks === null)) {
-    return acc;
+/** @param {ReadonlyMap<unknown, unknown>} a @param {ReadonlyMap<unknown, unknown>} b @returns {ReadonlyMap<unknown, unknown>} */
+function xavFpxSmMeet(a, b) {
+  if (al_eq(a, b)) {
+    return a;
+  } else if (((al_len(a) === 0n) || (al_len(b) === 0n))) {
+    return new Map();
   } else {
-    const k = head(ks);
-    const va = (a.get(k) ?? null);
-    const vb = (b.get(k) ?? null);
-    return xavFpxSmMeet(a, b, tail(ks), (((!(va === null)) && al_equal(va, vb)) ? mapPut(acc, k, va) : acc));
+    return al_map_fold(((acc, k, va) => {
+      if (((!(va === null)) && b.has(k) && al_equal(va, (b.get(k) ?? null)))) {
+        return mapPut(acc, k, va);
+      } else {
+        return acc;
+      }
+    }), new Map(), a);
   }
 }
 
 /** Drop every 8-byte spill slot in `sm` overlapping `[wdisp, wdisp + 8)`. */
 // local
-/** @param {ReadonlyMap<unknown, unknown>} sm @param {readonly unknown[]} ks @param {bigint} wdisp @param {ReadonlyMap<unknown, unknown>} acc @returns {ReadonlyMap<unknown, unknown>} */
-function xavFpxSmKill(sm, ks, wdisp, acc) {
-  if ((ks === null)) {
-    return acc;
+/** @param {ReadonlyMap<unknown, unknown>} sm @param {bigint} wdisp @returns {ReadonlyMap<unknown, unknown>} */
+function xavFpxSmKill(sm, wdisp) {
+  if ((al_len(sm) === 0n)) {
+    return sm;
   } else {
-    const d = head(ks);
-    return xavFpxSmKill(sm, tail(ks), wdisp, (
-      ((d < al_wrap((wdisp + 8n))) && (al_wrap((d + 8n)) > wdisp))
-        ? acc
-        : mapPut(acc, d, (sm.get(d) ?? null))
-    ));
+    return al_map_fold(((acc, d, _v) => {
+      if (((d < al_wrap((wdisp + 8n))) && (al_wrap((d + 8n)) > wdisp))) {
+        return mapDel(acc, d);
+      } else {
+        return acc;
+      }
+    }), sm, sm);
   }
 }
 
@@ -2164,7 +2176,7 @@ function xavAmirFpxStep(st, ins) {
       const s = xavI3(ins);
       if (((b === 5n) && al_truthy(fixnump(disp)))) {
         const v = xavFpxRmGet(rm, s);
-        const sm0 = ((al_len(sm) === 0n) ? sm : xavFpxSmKill(sm, mapKeys(sm), disp, new Map()));
+        const sm0 = ((al_len(sm) === 0n) ? sm : xavFpxSmKill(sm, disp));
         return [gm, rm, ((v > 0n) ? mapPut(sm0, disp, v) : sm0), cc];
       } else {
         return [gm, rm, new Map(), cc];
@@ -2218,11 +2230,7 @@ function xavAmirFpxProp(dst, st, states, wl) {
     } else {
       const gm = (al_at(cur, 0n) & al_at(st, 0n));
       const rm = xavFpxRmMeet(al_at(cur, 1n), al_at(st, 1n), 0n, 0n);
-      const sm = (
-        ((al_len(al_at(cur, 2n)) === 0n) || (al_len(al_at(st, 2n)) === 0n))
-          ? new Map()
-          : xavFpxSmMeet(al_at(cur, 2n), al_at(st, 2n), mapKeys(al_at(cur, 2n)), new Map())
-      );
+      const sm = xavFpxSmMeet(al_at(cur, 2n), al_at(st, 2n));
       const cc = ((al_at(cur, 3n) === al_at(st, 3n)) ? al_at(cur, 3n) : 0n);
       const jn = [gm, rm, sm, cc];
       if (al_equal(jn, cur)) {
@@ -3880,29 +3888,6 @@ function xavAmirTaintStoreRange(lo, hi, rslots) {
   }
 }
 
-/** Check whether any tainted stack offset in overflow map `ov` falls inside the active GC root-slot range. */
-/** @param {XaiIntList} ks @param {XaiRslotsOv} ov @param {boolean} framed @param {boolean} hasPushi @param {bigint} nslots @returns {boolean} */
-function xavAmirRslotsHasGcLoop(ks, ov, framed, hasPushi, nslots) {
-  if ((ks === null)) {
-    return null;
-  } else if (al_truthy((() => {
-    const v = (ov.get(head(ks)) ?? null);
-    return (
-      (!(al_eq(v, sym("nfx"))))
-        ? (
-          (!(al_eq(v, sym("nfx-nil"))))
-            ? ((!(al_eq(v, sym("fx")))) ? xavAmirIsGcSlotP(framed, hasPushi, nslots, head(ks)) : null)
-            : null
-        )
-        : null
-    );
-  })())) {
-    return true;
-  } else {
-    return xavAmirRslotsHasGcLoop(tail(ks), ov, framed, hasPushi, nslots);
-  }
-}
-
 /** Fast-path check for whether any active GC root slot is currently tainted with raw/uninitialized data at a safepoint. */
 /** @param {XaiRslotsMap} rslots @param {boolean} framed @param {boolean} hasPushi @param {bigint} nslots @returns {boolean} */
 function xavAmirRslotsHasGcP(rslots, framed, hasPushi, nslots) {
@@ -3917,7 +3902,25 @@ function xavAmirRslotsHasGcP(rslots, framed, hasPushi, nslots) {
         ((nslots > 19n) ? xavRsWordBadP(head(tail(rslots)), 19n, 19n, nslots, nslots) : null),
         () => (() => {
           const ov = tail(tail(rslots));
-          return ((al_len(ov) > 0n) ? xavAmirRslotsHasGcLoop(mapKeys(ov), ov, framed, hasPushi, nslots) : null);
+          return (
+            (al_len(ov) > 0n)
+              ? al_map_fold(((hit, k, v) => {
+                return (
+                  al_truthy(hit)
+                    ? hit
+                    : (
+                      (!(al_eq(v, sym("nfx"))))
+                        ? (
+                          (!(al_eq(v, sym("nfx-nil"))))
+                            ? ((!(al_eq(v, sym("fx")))) ? xavAmirIsGcSlotP(framed, hasPushi, nslots, k) : null)
+                            : null
+                        )
+                        : null
+                    )
+                );
+              }), null, ov)
+              : null
+          );
         })()
       )
     );
@@ -4336,28 +4339,7 @@ function xavAmirUninitGcReadP(rslots, lo, w, n) {
   }
 }
 
-/** AIR GC-root window check at a GC call on overflow map `ov`. */
-/** @param {XaiRslotsOv} ov */
-function xavAmirRslotsBadLoop(ks, ov, framed, hasPushi, lo, hi) {
-  if ((ks === null)) {
-    return null;
-  } else if (al_truthy((() => {
-    const v = (ov.get(head(ks)) ?? null);
-    if ((al_eq(v, sym("nfx")) || al_eq(v, sym("nfx-nil")) || al_eq(v, sym("fx")))) {
-      return null;
-    } else if (al_eq(v, sym("uninit"))) {
-      return xavAmirIsGcSlotP(framed, hasPushi, lo, head(ks));
-    } else {
-      return xavAmirIsGcSlotP(framed, hasPushi, hi, head(ks));
-    }
-  })())) {
-    return true;
-  } else {
-    return xavAmirRslotsBadLoop(tail(ks), ov, framed, hasPushi, lo, hi);
-  }
-}
-
-/** True when an AIR GC call would scan a bad slot (see xav-amir-rslots-bad-loop); HI below LO counts as LO. */
+/** True when an AIR GC call would scan a bad slot; HI below LO counts as LO. */
 function xavAmirRslotsBadP(rslots, framed, hasPushi, lo, hi) {
   const h = ((hi > lo) ? hi : lo);
   if (((!al_truthy(framed)) || (!al_truthy(hasPushi)) || (h <= 0n) || al_eq(rslots, 0n))) {
@@ -4371,7 +4353,17 @@ function xavAmirRslotsBadP(rslots, framed, hasPushi, lo, hi) {
         ((h > 19n) ? xavRsWordBadP(head(tail(rslots)), 19n, 19n, lo, h) : null),
         () => (() => {
           const ov = tail(tail(rslots));
-          return ((al_len(ov) > 0n) ? xavAmirRslotsBadLoop(mapKeys(ov), ov, framed, hasPushi, lo, h) : null);
+          return (
+            (al_len(ov) > 0n)
+              ? al_map_fold(((hit, k, v) => {
+                return (
+                  al_truthy(hit)
+                    ? hit
+                    : ((al_eq(v, sym("nfx")) || al_eq(v, sym("nfx-nil")) || al_eq(v, sym("fx"))) ? null : (al_eq(v, sym("uninit")) ? xavAmirIsGcSlotP(framed, hasPushi, lo, k) : xavAmirIsGcSlotP(framed, hasPushi, h, k)))
+                );
+              }), null, ov)
+              : null
+          );
         })()
       )
     );

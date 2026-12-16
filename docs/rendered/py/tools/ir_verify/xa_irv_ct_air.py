@@ -193,7 +193,7 @@ def xct_ln_join(a, b):
     if ((a is None) or (b is None)):
         return None
     else:
-        u = xav_list_fold((lambda acc, k: map_put(acc, k, True)), a, map_keys(b))
+        u = al_map_fold((lambda acc, k, _v: map_put(acc, k, True)), a, b)
         if (al_len(u) > 8):
             return None
         else:
@@ -452,10 +452,6 @@ def xct_ser(v) -> str:
         return "_"
     else:
         return (("S" if al_truthy(xct_s(v)) else "P") + str(xct_kz(v)) + "/" + str(xct_ko(v)) + ("h" if al_truthy(xct_hz(v)) else "") + ("f" if al_truthy(xct_fx(v)) else "") + xct_rs_ser(xct_rs(v)) + ("" if (xct_so(v) is None) else ("@" + str(xct_so(v)))) + ("n" if al_truthy(xct_nn(v)) else "") + ("" if (xct_po(v) is None) else ("p" + str(xct_po(v)))) + ("" if (xct_ln(v) is None) else ("l" + str(map_keys(xct_ln(v))))) + ("q" if al_truthy(xct_sm(v)) else "") + ("" if (xct_lb(v) is None) else ("b" + str(xct_lb(v)))) + ("" if (xct_uub(v) is None) else ("u" + str(xct_uub(v)))) + ("" if (xct_zct(v) is None) else ("z" + str(xct_zct(v)))))
-
-# True when two abstract values are identical.
-def xct_same_p(a, b) -> bool:
-    return al_equal(xct_ser(a), xct_ser(b))
 
 # Bitwise and: drops pointer provenance by adding "unk" whenever either operand carries a region set or stack offset.
 def xct_and(a, b):
@@ -921,13 +917,14 @@ def xct_meta_load_p(c: XaiCfgMap, base, objrel, w: int) -> bool:
             (
                 (
                     (
-                        xav_list_all_p(
-                            (lambda id: (
+                        al_map_fold((lambda ok, id, _v: (
+                            (
                                 lambda k:
                                     (al_bool((objrel < xct_meta_end(k))) if al_truthy(xct_meta_kind_p(k)) else None)
-                            )(al_at(xct_rg_get(c, id), 3))),
-                            map_keys(xct_rs(base))
-                        )
+                            )(al_at(xct_rg_get(c, id), 3))
+                            if al_truthy(ok)
+                            else None
+                        )), True, xct_rs(base))
                         if (not (xct_rs(base) is None))
                         else None
                     )
@@ -951,12 +948,9 @@ def xct_meta_av(v, objrel):
     else:
         return xct_with_nn((map_put(map_put(v, 4, True), 10, True) if (numberp(objrel) and (objrel >= 8)) else v))
 
-# Region ids of a base value; a non-pointer base is unattributed.
+# Region ids of a base value; a non-pointer base is unattributed (no `map-keys` sort).
 def xct_base_ids(base) -> XaiStrList:
-    if (xct_rs(base) is None):
-        return ["unk"]
-    else:
-        return map_keys(xct_rs(base))
+    return xct_add_base_ids(base, None)
 
 # Read through base: returns (values s fx). Unattributed regions read as secret. A region-wide read of an inline
 # bump object ("hp@...") also reads the shared "hp" region, which absorbs stores made through the heap pointer.
@@ -1057,7 +1051,10 @@ def xct_rg_join_loop(c: XaiCfgMap, ids: XaiStrList, objrel, s, fx) -> XaiCfgMap:
                         if al_truthy(cu0.get("unkdhdr"))
                         else map_put(map_put(cu0, "unkdhdr", True), "sver", al_wrap((al_map_get_or(cu0, "sver", 0) + 1)))
                     ))
-        )(xct_rg_write_all(c1, map_keys(c1.get("store")), s, fx)) if al_equal(id, "unk") else (xct_rg_put(c1, id, s, None, True, al_at(r, 3)) if al_num_eq(k, 0) else (xct_rg_put(c1, id, None, s, fx, al_at(r, 3)) if al_num_eq(k, 1) else xct_rg_put(c1, id, s, s, fx, al_at(r, 3)))))
+        )(al_map_fold((lambda acc, sid, _r: (
+                lambda sr:
+                    xct_rg_put(xct_fld_kill(acc, sid), sid, s, s, fx, al_at(sr, 3))
+            )(xct_rg_get(acc, sid))), c1, c1.get("store"))) if al_equal(id, "unk") else (xct_rg_put(c1, id, s, None, True, al_at(r, 3)) if al_num_eq(k, 0) else (xct_rg_put(c1, id, None, s, fx, al_at(r, 3)) if al_num_eq(k, 1) else xct_rg_put(c1, id, s, s, fx, al_at(r, 3)))))
         c3 = (
             xct_mark_dhdr(c2, id)
             if ((not al_equal(id, "unk")) and al_truthy(xct_hdr_touch_p(objrel)))
@@ -1067,15 +1064,11 @@ def xct_rg_join_loop(c: XaiCfgMap, ids: XaiStrList, objrel, s, fx) -> XaiCfgMap:
 
 # Join a store through the heap pointer into every inline bump object region, dropping their field slots.
 def xct_hp_join_all(c: XaiCfgMap, s, fx) -> XaiCfgMap:
-    return xav_list_fold(
-        (lambda acc, id: (
-            xct_rg_put(xct_fld_kill(acc, id), id, s, s, fx, "obj")
-            if al_truthy(xav_str_starts_with_p(id, "hp@"))
-            else acc
-        )),
-        c,
-        map_keys(c.get("store"))
-    )
+    return al_map_fold((lambda acc, id, _r: (
+        xct_rg_put(xct_fld_kill(acc, id), id, s, s, fx, "obj")
+        if al_truthy(xav_str_starts_with_p(id, "hp@"))
+        else acc
+    )), c, c.get("store"))
 
 # A store through an unattributed pointer may alias every region: join into all of them and drop all field slots.
 def xct_rg_write_all(c: XaiCfgMap, ids: XaiStrList, s, fx) -> XaiCfgMap:
@@ -1258,13 +1251,14 @@ def xct_reach_secret_p(c: XaiCfgMap, v) -> bool:
     elif (xct_rs(v) is None):
         return None
     else:
-        return xav_list_any_p(
-            (lambda id: (
+        return al_map_fold((lambda hit, id, _v: (
+            hit
+            if al_truthy(hit)
+            else (
                 lambda r:
                     (al_bool((not (al_at(r, 0) is None))) or al_bool((not (al_at(r, 1) is None))))
-            )(xct_rg_get(c, id))),
-            map_keys(xct_rs(v))
-        )
+            )(xct_rg_get(c, id))
+        )), None, xct_rs(v))
 
 # Abstract tag value for a pointer to a region kind (string tag 2, i64-vec tag 5), unknown otherwise.
 def xct_kind_tag(kind: str) -> int:
@@ -1303,7 +1297,7 @@ def xct_hp_reg_p(v) -> bool:
         al_bool((not al_truthy(xct_s(v)))) and
         (
             al_bool((not (xct_rs(v) is None))) and
-            (al_bool(("hp" in xct_rs(v))) and al_bool(al_num_eq(al_len(map_keys(xct_rs(v))), 1)))
+            (al_bool(("hp" in xct_rs(v))) and al_bool(al_num_eq(al_len(xct_rs(v)), 1)))
         )
     )
 
@@ -1816,7 +1810,7 @@ def xct_need_fixnum(c: XaiCfgMap, v, name: str, where: str) -> XaiCfgMap:
 # True when every region v may point into has a proven O(1) raw-buffer layout (str, i64vec or sbuf).
 def xct_base_meta_p(c: XaiCfgMap, v) -> bool:
     return (
-        xav_list_all_p((lambda id: xct_meta_kind_p(al_at(xct_rg_get(c, id), 3))), map_keys(xct_rs(v)))
+        al_map_fold((lambda ok, id, _v: (xct_meta_kind_p(al_at(xct_rg_get(c, id), 3)) if al_truthy(ok) else None)), True, xct_rs(v))
         if (not (xct_rs(v) is None))
         else None
     )
@@ -1824,7 +1818,7 @@ def xct_base_meta_p(c: XaiCfgMap, v) -> bool:
 # True when every region v may point into is proven to be an i64-vec.
 def xct_base_i64vec_p(c: XaiCfgMap, v) -> bool:
     return (
-        xav_list_all_p((lambda id: al_equal(al_at(xct_rg_get(c, id), 3), "i64vec")), map_keys(xct_rs(v)))
+        al_map_fold((lambda ok, id, _v: (al_equal(al_at(xct_rg_get(c, id), 3), "i64vec") if al_truthy(ok) else None)), True, xct_rs(v))
         if (not (xct_rs(v) is None))
         else None
     )
@@ -2069,7 +2063,7 @@ def xct_rt_strcopy(c: XaiCfgMap, name: str, args: list[Any], site: str, where: s
         if al_truthy(cat_p)
         else xct_need_pub(xct_need_pub(c1, xct_arg(args, 1), ("start passed to " + name), where), xct_arg(args, 2), ("end passed to " + name), where)
     )
-    ids = xav_list_fold((lambda acc, v: append(xct_base_ids(v), acc)), None, srcs)
+    ids = xav_list_fold((lambda acc, v: xct_add_base_ids(v, acc)), None, srcs)
     ln = (
         xct_ln_sums(xct_ln(xct_arg(args, 0)), xct_ln(xct_arg(args, 1)))
         if al_truthy(cat_p)
@@ -2097,11 +2091,7 @@ def xct_ln_sums(a, b):
     if ((a is None) or (b is None)):
         return None
     else:
-        return xav_list_fold(
-            (lambda acc, x: xct_ln_join(acc, xav_list_fold((lambda m, y: map_put(m, al_wrap((x + y)), True)), {}, map_keys(b)))),
-            {},
-            map_keys(a)
-        )
+        return al_map_fold((lambda acc, x, _vx: xct_ln_join(acc, al_map_fold((lambda m, y, _vy: map_put(m, al_wrap((x + y)), True)), {}, b))), {}, a)
 
 # Length set of (sub s start end) for the length set ln of s and known non-negative fixnum bounds: the runtime clamps
 # both bounds to the length, so each result is max(0, min(end, n) - min(start, n)); nil when anything is unknown.
@@ -2115,14 +2105,10 @@ def xct_sub_lens(ln, a1, a2):
     else:
         s = (xct_ko(a1) >> 3)
         e = (xct_ko(a2) >> 3)
-        return xav_list_fold(
-            (lambda m, n: (
-                lambda d:
-                    map_put(m, (d if (d > 0) else 0), True)
-            )(al_wrap(((e if (e < n) else n) - (s if (s < n) else n))))),
-            {},
-            map_keys(ln)
-        )
+        return al_map_fold((lambda m, n, _v: (
+            lambda d:
+                map_put(m, (d if (d > 0) else 0), True)
+        )(al_wrap(((e if (e < n) else n) - (s if (s < n) else n))))), {}, ln)
 
 # CT summary of `i64-vec-ntt` (`rt_b_` copy, `rt_fbip_` in place): the vector pointer, mode, offset and count must be
 # public (the runtime's loop bounds, indices and twiddles depend on nothing else); every output lane depends on every
@@ -2155,8 +2141,9 @@ def xct_rt_pqmul(c: XaiCfgMap, name: str, args: list[Any], site: str, where: str
     c1 = xct_need_pub(xct_need_pub(c, a0, ("object pointer passed to " + name), where), a1, ("operand pointer passed to " + name), where)
     c2 = xct_need_pub(xct_need_pub(c1, a2, ("operand pointer passed to " + name), where), xct_arg(args, 3), ("spec passed to " + name), where)
     s, fx = xct_rg_read_loop(c2, xct_base_ids(a0), 16, None, True)
-    so, ofx = xct_rg_read_loop(c2, append(xct_base_ids(a1), xct_base_ids(a2)), 16, None, True)
-    ms = xct_rg_meta_sec_p(c2, append(xct_base_ids(a0), append(xct_base_ids(a1), xct_base_ids(a2))), None)
+    o_ids = xct_add_base_ids(a1, xct_base_ids(a2))
+    so, ofx = xct_rg_read_loop(c2, o_ids, 16, None, True)
+    ms = xct_rg_meta_sec_p(c2, xct_add_base_ids(a0, o_ids), None)
     c3 = (
         xct_viol(c2, (where + ": secret vector length or metadata passed to " + name))
         if al_truthy(ms)
@@ -2180,7 +2167,7 @@ def xct_rt_ecc(c: XaiCfgMap, name: str, args: list[Any], site: str, where: str):
     san = (al_bool((not al_num_eq((xct_ko(a3) & 32768), 0))) if al_truthy(xct_known_p(a3)) else None)
     c1 = xct_need_pub(xct_need_pub(c, a0, ("object pointer passed to " + name), where), a1, ("program pointer passed to " + name), where)
     c2 = xct_need_pub(xct_need_pub(c1, xct_arg(args, 2), ("range passed to " + name), where), a3, ("range passed to " + name), where)
-    ms, mfx = xct_rg_read_loop(c2, append(xct_base_ids(a0), xct_base_ids(a1)), 8, None, True)
+    ms, mfx = xct_rg_read_loop(c2, xct_add_base_ids(a0, xct_base_ids(a1)), 8, None, True)
     ps, pfx = xct_rg_read_loop(c2, xct_base_ids(a1), 16, None, True)
     s, fx = xct_rg_read_loop(c2, xct_base_ids(a0), 16, None, True)
     c3 = (
@@ -2289,13 +2276,8 @@ def xct_rt_blake2b(c: XaiCfgMap, name: str, args: list[Any], site: str, where: s
         if (not al_truthy(p5))
         else xct_need_pub(xct_need_pub(c1, a3, ("salt pointer passed to " + name), where), a4, ("personal pointer passed to " + name), where)
     )
-    ids0 = xct_base_ids(a0)
-    ids2 = xct_base_ids(a2)
-    ids = (
-        append(ids0, append(ids2, append(xct_base_ids(a3), xct_base_ids(a4))))
-        if al_truthy(p5)
-        else append(ids0, ids2)
-    )
+    ids0 = xct_add_base_ids(a0, xct_base_ids(a2))
+    ids = (xct_add_base_ids(a3, xct_add_base_ids(a4, ids0)) if al_truthy(p5) else ids0)
     ln = (
         map_put({}, (xct_ko(a1) >> 3), True)
         if (al_truthy(xct_known_p(a1)) and
@@ -2324,9 +2306,9 @@ def xct_rt_aead(c: XaiCfgMap, kind: str, name: str, args: list[Any], site: str, 
     a3 = (None if (al_truthy(ecb) or al_truthy(cbc) or al_truthy(ctr)) else xct_arg(args, 3))
     c1 = xct_need_pub(xct_need_pub(c, a0, ("key pointer passed to " + name), where), a1, (("block" if al_truthy(ecb) else "nonce/iv") + " pointer passed to " + name), where)
     c2 = (c1 if al_truthy(ecb) else (xct_need_pub(c1, a2, ("data pointer passed to " + name), where) if (al_truthy(cbc) or al_truthy(ctr)) else xct_need_pub(xct_need_pub(c1, a2, ("aad pointer passed to " + name), where), a3, (("ciphertext" if al_truthy(opn) else "plaintext") + " pointer passed to " + name), where)))
-    ids0 = append(xct_base_ids(a0), xct_base_ids(a1))
-    ids = (ids0 if al_truthy(ecb) else (append(ids0, xct_base_ids(a2)) if (al_truthy(cbc) or al_truthy(ctr)) else append(ids0, append(xct_base_ids(a2), xct_base_ids(a3)))))
-    ln = (map_put({}, 16, True) if (al_truthy(ecb) or al_truthy(cbc)) else (xct_ln(a2) if al_truthy(ctr) else (xav_list_fold((lambda m, n: map_put(m, al_wrap((n + 16)), True)), {}, map_keys(xct_ln(a3))) if ((not al_truthy(opn)) and (not (xct_ln(a3) is None))) else None)))
+    ids0 = xct_add_base_ids(a0, xct_base_ids(a1))
+    ids = (ids0 if al_truthy(ecb) else (xct_add_base_ids(a2, ids0) if (al_truthy(cbc) or al_truthy(ctr)) else xct_add_base_ids(a2, xct_add_base_ids(a3, ids0))))
+    ln = (map_put({}, 16, True) if (al_truthy(ecb) or al_truthy(cbc)) else (xct_ln(a2) if al_truthy(ctr) else (al_map_fold((lambda m, n, _v: map_put(m, al_wrap((n + 16)), True)), {}, xct_ln(a3)) if ((not al_truthy(opn)) and (not (xct_ln(a3) is None))) else None)))
     ms, mfx = xct_rg_read_meta(c2, ids)
     cs, cfx = xct_rg_read_loop(c2, ids, 16, None, True)
     c3 = xct_rg_put((xct_viol(c2, (where + ": secret string length passed to " + name)) if al_truthy(ms) else c2), site, None, cs, None, "str")
@@ -2358,9 +2340,8 @@ def xct_rt_argon2_fill(c: XaiCfgMap, name: str, args: list[Any], site: str, wher
     c1 = xct_need_pub(xct_need_pub(xct_need_pub(c, a0, ("dst pointer passed to " + name), where), a1, ("dst offset passed to " + name), where), a2, ("prev pointer passed to " + name), where)
     c2 = xct_need_pub(xct_need_pub(xct_need_pub(xct_need_pub(c1, a3, ("prev offset passed to " + name), where), a4, ("ref pointer passed to " + name), where), a5, ("ref offset passed to " + name), where), a6, ("xor flag passed to " + name), where)
     dids = xct_base_ids(a0)
-    pids = (None if al_truthy(xct_exact_nil_p(a2)) else xct_base_ids(a2))
-    rids = (None if al_truthy(xct_exact_nil_p(a4)) else xct_base_ids(a4))
-    ids = append(dids, append(pids, rids))
+    ids1 = (dids if al_truthy(xct_exact_nil_p(a2)) else xct_add_base_ids(a2, dids))
+    ids = (ids1 if al_truthy(xct_exact_nil_p(a4)) else xct_add_base_ids(a4, ids1))
     fb = xav_str_starts_with_p(name, "rt_fbip_")
     s, fx = xct_rg_read_loop(c2, ids, 16, None, True)
     ms = xct_rg_meta_sec_p(c2, ids, None)
@@ -2392,7 +2373,7 @@ def xct_rt_sslot_aead_into(c: XaiCfgMap, opn: bool, name: str, args: list[Any], 
     c1 = xct_need_pub(xct_need_pub(xct_need_pub(c, a0, ("dst pointer passed to " + name), where), a1, ("alg passed to " + name), where), a2, ("secret-slot handle passed to " + name), where)
     c2 = xct_need_pub(xct_need_pub(xct_need_pub(xct_need_pub(c1, a3, ("nonce pointer passed to " + name), where), a4, ("aad pointer passed to " + name), where), a5, ("src pointer passed to " + name), where), a6, ("src-len passed to " + name), where)
     dids = xct_base_ids(a0)
-    ids = append(dids, append(xct_base_ids(a3), append(xct_base_ids(a4), xct_base_ids(a5))))
+    ids = xct_add_base_ids(a3, xct_add_base_ids(a4, xct_add_base_ids(a5, dids)))
     fb = xav_str_starts_with_p(name, "rt_fbip_")
     ms = xct_rg_meta_sec_p(c2, ids, None)
     c3 = (
@@ -2433,8 +2414,7 @@ def xct_rt_sslot_quic(c: XaiCfgMap, opn: bool, name: str, args: list[Any], site:
         else xct_need_pub(xct_need_pub(xct_need_pub(xct_need_pub(xct_need_pub(c1, a3, ("pn passed to " + name), where), a4, ("pn-off passed to " + name), where), a5, ("pn-len passed to " + name), where), a6, ("pt pointer passed to " + name), where), a7, ("pt-len passed to " + name), where)
     )
     dids = xct_base_ids(a0)
-    sids = xct_base_ids((a5 if al_truthy(opn) else a6))
-    ids = append(dids, sids)
+    ids = xct_add_base_ids((a5 if al_truthy(opn) else a6), dids)
     fb = xav_str_starts_with_p(name, "rt_fbip_")
     ms = xct_rg_meta_sec_p(c2, ids, None)
     c3 = (
@@ -2504,7 +2484,7 @@ def xct_rt_modexp(c: XaiCfgMap, name: str, args: list[Any], site: str, where: st
     a1 = xct_arg(args, 1)
     a2 = xct_arg(args, 2)
     c1 = xct_need_pub(xct_need_pub(xct_need_pub(c, a0, ("base pointer passed to " + name), where), a1, ("exponent pointer passed to " + name), where), a2, ("modulus pointer passed to " + name), where)
-    ids = append(xct_base_ids(a0), append(xct_base_ids(a1), xct_base_ids(a2)))
+    ids = xct_add_base_ids(a0, xct_add_base_ids(a1, xct_base_ids(a2)))
     ms, mfx = xct_rg_read_meta(c1, ids)
     cs, cfx = xct_rg_read_loop(c1, ids, 16, None, True)
     return (xct_rg_put((xct_viol(c1, (where + ": secret string length passed to " + name)) if al_truthy(ms) else c1), site, None, cs, None, "str"), xct_with_ln(xct_ptr_av(site, "str"), xct_ln(a2)))
@@ -2567,7 +2547,7 @@ def xct_parse_spec(spec: str):
     if (k < 1):
         return (None, None, None, None, ("invalid --ct-check spec (expected <fn>:<i,j,...>): " + spec))
     else:
-        r = xct_parse_idx_list(al_sub(spec, al_wrap((k + 1)), al_len(spec)), 0, 0, None, None, {})
+        r = xct_parse_idx_list(al_sub(spec, al_wrap((k + 1)), al_len(spec)), 0, 0, None, None, {}, {})
         if (al_eq(r, sym("bad")) or (not al_truthy(xct_span_ovr_ok_p(head(r), tail(r))))):
             return (None, None, None, None, ("invalid secret parameter index list in --ct-check spec: " + spec))
         else:
@@ -2599,12 +2579,11 @@ def xct_suffix_kind(b: int):
     else:
         return None
 
-# Parse a comma-separated list of decimal indices with optional kind suffixes (empty allowed); returns
-# (indices . overrides) or 'bad. Rejects any repeated declaration involving an explicit borrowed span.
-def xct_parse_idx_list(s: str, i: int, acc: int, have: bool, out: list[Any], ovr: XctAmap):
-    in_out = (lambda k: xav_list_any_p((lambda j: al_bool(al_num_eq(j, k))), out))
+# Parse a comma-separated list of decimal indices with optional kind suffixes (empty allowed) in O(|s|): returns
+# (indices . overrides) or 'bad. Rejects any duplicate parameter index (O(1) `seen` map), unknown suffix, or malformed span/struct.
+def xct_parse_idx_list(s: str, i: int, acc: int, have: bool, out: list[Any], seen: XctAmap, ovr: XctAmap):
     if (i >= al_len(s)):
-        if (al_truthy(have) and al_truthy(xct_span_entry_p(ovr.get(acc))) and al_truthy(in_out(acc))):
+        if (al_truthy(have) and (acc in seen)):
             return sym("bad")
         elif al_truthy(have):
             return cons(reverse(cons(acc, out)), ovr)
@@ -2613,35 +2592,35 @@ def xct_parse_idx_list(s: str, i: int, acc: int, have: bool, out: list[Any], ovr
         else:
             return sym("bad")
     elif al_num_eq(al_at(s, i), 44):
-        if (al_truthy(have) and
-            (not (al_truthy(xct_span_entry_p(ovr.get(acc))) and al_truthy(in_out(acc))))):
-            return xct_parse_idx_list(s, al_wrap((i + 1)), 0, None, cons(acc, out), ovr)
+        if (al_truthy(have) and (not (acc in seen))):
+            return xct_parse_idx_list(s, al_wrap((i + 1)), 0, None, cons(acc, out), map_put(seen, acc, True), ovr)
         else:
             return sym("bad")
     elif ((al_at(s, i) >= 48) and (al_at(s, i) <= 57) and (acc < 100000)):
-        return xct_parse_idx_list(s, al_wrap((i + 1)), al_wrap((al_wrap((acc * 10)) + al_wrap((al_at(s, i) - 48)))), True, out, ovr)
+        return xct_parse_idx_list(s, al_wrap((i + 1)), al_wrap((al_wrap((acc * 10)) + al_wrap((al_at(s, i) - 48)))), True, out, seen, ovr)
     elif (al_truthy(have) and
         (not (xct_suffix_kind(al_at(s, i)) is None)) and
         (al_num_eq(al_wrap((i + 1)), al_len(s)) or al_num_eq(al_at(s, al_wrap((i + 1))), 44))):
-        if al_truthy(xct_span_entry_p(ovr.get(acc))):
+        if ((acc in ovr) or (acc in seen)):
             return sym("bad")
         else:
-            return xct_parse_idx_list(s, al_wrap((i + 1)), acc, have, out, map_put(ovr, acc, xct_suffix_kind(al_at(s, i))))
+            return xct_parse_idx_list(s, al_wrap((i + 1)), acc, have, out, seen, map_put(ovr, acc, xct_suffix_kind(al_at(s, i))))
     elif (al_truthy(have) and
         (al_num_eq(al_at(s, i), 112) or al_num_eq(al_at(s, i), 80)) and
         (al_wrap((i + 1)) < al_len(s)) and
         (al_num_eq(al_at(s, al_wrap((i + 1))), 61) or al_num_eq(al_at(s, al_wrap((i + 1))), 64))):
         r = xct_parse_span_cap(s, i, acc)
-        if (pairp(r) and (not (acc in ovr)) and (not al_truthy(in_out(acc)))):
-            return xct_parse_idx_list(s, tail(r), acc, have, out, map_put(ovr, acc, head(r)))
+        if (pairp(r) and (not (acc in ovr)) and (not (acc in seen))):
+            return xct_parse_idx_list(s, tail(r), acc, have, out, seen, map_put(ovr, acc, head(r)))
         else:
             return sym("bad")
     elif (al_truthy(have) and al_truthy(xct_struct_open_p(s, i))):
         r = xct_parse_struct(s, i)
         if (pairp(r) and
-            (not al_truthy(xct_span_entry_p(ovr.get(acc)))) and
+            (not (acc in ovr)) and
+            (not (acc in seen)) and
             (al_num_eq(tail(r), al_len(s)) or al_num_eq(al_at(s, tail(r)), 44))):
-            return xct_parse_idx_list(s, tail(r), acc, have, out, map_put(ovr, acc, head(r)))
+            return xct_parse_idx_list(s, tail(r), acc, have, out, seen, map_put(ovr, acc, head(r)))
         else:
             return sym("bad")
     else:
@@ -2937,14 +2916,16 @@ def xct_parse_blocks_loop(bs: list[Any], acc: list[Any], bm: XaiCfgMap, name: st
 # once, and no name contains "@" or ":" (reserved for synthesized "root@+k" identities and map key prefixes).
 # Returns the first error string, or nil.
 def xct_ssa_err(blocks: list[Any]):
-    return xct_ssa_names_err(xav_list_fold(
-        (lambda acc, b: xav_list_fold(
-            (lambda l, ins: append(xct_cars(nth(0, ins), None), l)),
-            append(al_at(b, 1), acc),
-            al_at(b, 2)
-        )),
-        None,
-        blocks
+    return xct_ssa_names_err(reverse(
+        xav_list_fold(
+            (lambda acc, b: xav_list_fold(
+                (lambda l, ins: xct_cars_push(nth(0, ins), l)),
+                xav_list_fold((lambda l, p: cons(p, l)), acc, al_at(b, 1)),
+                al_at(b, 2)
+            )),
+            None,
+            blocks
+        )
     ), {})
 
 # First duplicate or reserved-character name of names (seen holds the names already defined), or nil.
@@ -3090,7 +3071,12 @@ def xct_vn_local_p(c: XaiCfgMap, x) -> bool:
 # Join av into SSA value name, flagging a change.
 def xct_def(c: XaiCfgMap, name: str, av) -> XaiCfgMap:
     old = c.get("vals").get(name)
-    nv = xct_join(old, av)
+    nv0 = xct_join(old, av)
+    nv = (
+        xct_av_widen_po(old, nv0)
+        if ((not (old is None)) and (al_map_get_or(c, "pass", 0) >= 6))
+        else nv0
+    )
     if ((not (old is None)) and al_truthy(xct_same_p(old, nv))):
         return c
     else:
@@ -3125,12 +3111,16 @@ def xct_all_p(avs: list[Any]) -> bool:
 def xct_opnds(c: XaiCfgMap, xs: list[Any]) -> list[Any]:
     return reverse(xav_list_fold((lambda acc, x: cons(xct_opnd(c, x), acc)), None, xs))
 
-# The cars of a list of pairs, in order.
-def xct_cars(xs: list[Any], acc: list[Any]) -> list[Any]:
+# Push the first element of each pair in `xs` onto `acc` without reversing `acc` (O(|xs|), avoids Theta(I^2) in folds).
+def xct_cars_push(xs: list[Any], acc: list[Any]) -> list[Any]:
     if (xs is None):
-        return reverse(acc)
+        return acc
     else:
-        return xct_cars(tail(xs), cons(head(head(xs)), acc))
+        return xct_cars_push(tail(xs), cons(head(head(xs)), acc))
+
+# The cars of a list of pairs, in order (O(|xs|)).
+def xct_cars(xs: list[Any], acc: list[Any]) -> list[Any]:
+    return reverse(xct_cars_push(xs, acc))
 
 # Last element of a list (nil when empty).
 def xct_last(xs):
@@ -4092,7 +4082,7 @@ def xct_do_call(c: XaiCfgMap, op: str, args: list[Any], dst: str):
         elif al_truthy(xav_list_any_p((lambda v: xct_reach_secret_p(c2, v)), avs)):
             return (xct_viol(c2, (where + ": call to non-CT-summarized function " + name + " with secret input")), r)
         else:
-            return (xav_list_fold((lambda acc, id: xct_fld_kill(acc, id)), c2, map_keys(c2.get("fld"))), r)
+            return (al_map_fold((lambda acc, id, _v: xct_fld_kill(acc, id)), c2, c2.get("fld")), r)
 
 # Bind block parameters of bname to the edge arguments and mark the block reached (skipped while an argument is
 # not yet computed). A branch fact about a target parameter (a loop header testing its own parameter) describes the
@@ -4134,19 +4124,15 @@ def xct_param_nn(c: XaiCfgMap, ps: list[Any], args: list[Any], avs: list[Any], a
 # the edge's extra facts into target bname: the target's entry facts are the intersection over all incoming edges
 # (absent = not yet reached).
 def xct_edge_facts(c: XaiCfgMap, bname: str, extra: list[Any], ps: XctAmap) -> XaiCfgMap:
-    kept = xav_list_fold(
-        (lambda acc, k: (acc if al_truthy(xct_fact_redef_p(ps, k)) else map_put(acc, k, True))),
-        {},
-        map_keys(c.get("facts"))
-    )
+    kept = al_map_fold((lambda acc, k, _v: (acc if al_truthy(xct_fact_redef_p(ps, k)) else map_put(acc, k, True))), {}, c.get("facts"))
     out = xav_list_fold((lambda acc, n: map_put(acc, n, True)), kept, extra)
     old = c.get("bfacts").get(bname)
     nf = (
         out
         if (old is None)
-        else xav_list_fold((lambda acc, k: (map_put(acc, k, True) if (k in out) else acc)), {}, map_keys(old))
+        else al_map_fold((lambda acc, k, _v: (map_put(acc, k, True) if (k in out) else acc)), {}, old)
     )
-    if ((not (old is None)) and al_num_eq(xav_list_len(map_keys(old)), xav_list_len(map_keys(nf)))):
+    if ((not (old is None)) and al_num_eq(al_len(old), al_len(nf))):
         return c
     else:
         return map_put(map_put(c, "bfacts", map_put(c.get("bfacts"), bname, nf)), "chg", True)
@@ -4358,8 +4344,8 @@ def xct_add_ret(c: XaiCfgMap, r) -> XaiCfgMap:
             (
                 al_bool((not al_truthy(xct_same_p(old, nv)))) or
                 (
-                    al_bool((not al_equal(xct_di_ser(old_di), xct_di_ser(ndi)))) or
-                    al_bool((not al_equal(xct_di_ser(old_dz), xct_di_ser(ndz))))
+                    al_bool((not al_truthy(xct_set_eq_p(old_di, ndi)))) or
+                    al_bool((not al_truthy(xct_set_eq_p(old_dz, ndz))))
                 )
             )
         )
@@ -4423,11 +4409,7 @@ def xct_run_block(c: XaiCfgMap, b) -> XaiCfgMap:
         al_at(b, 2)
     )
     inf = al_map_get_or(c.get("bfacts"), al_at(b, 0), {})
-    facts = xav_list_fold(
-        (lambda acc, k: (acc if al_truthy(xct_fact_redef_p(defs, k)) else map_put(acc, k, True))),
-        {},
-        map_keys(inf)
-    )
+    facts = al_map_fold((lambda acc, k, _v: (acc if al_truthy(xct_fact_redef_p(defs, k)) else map_put(acc, k, True))), {}, inf)
     c1 = map_put(map_put(map_put(map_put(c, "blk", al_at(b, 0)), "bdefs", defs), "facts", facts), "cdefs", {})
     return xct_eval_term(xav_list_fold((lambda acc, ins: xct_eval_inst(acc, ins)), c1, al_at(b, 2)), al_at(b, 3))
 
@@ -4446,7 +4428,7 @@ def xct_pass(c: XaiCfgMap) -> XaiCfgMap:
 
 # Iterate passes to the monotone fixpoint (bounded; failing to converge is a violation).
 def xct_fix_loop(c: XaiCfgMap, n: int) -> XaiCfgMap:
-    c1 = xct_pass(c)
+    c1 = xct_pass(map_put(c, "pass", n))
     if (not al_truthy(c1.get("chg"))):
         return c1
     elif (n > 400):
@@ -4472,7 +4454,8 @@ def xct_frame_keys() -> XaiStrList:
         "bfacts",
         "facts",
         "bdefs",
-        "cdefs"
+        "cdefs",
+        "pass"
     ]
 
 # Copy the frame keys from src into dst.
@@ -4519,10 +4502,6 @@ def xct_widen(v):
     r = xct_mk(xct_s(v), (xct_kz(v) & 7), (xct_ko(v) & 7), xct_hz(v), xct_fx(v), xct_rs(v), xct_so(v))
     return xct_with_po((xct_with_nn(r) if al_truthy(xct_nn(v)) else r), (p if (numberp(p) and (p >= 0) and (p < 8)) else None))
 
-# Serialize an argument list into a context key suffix.
-def xct_ser_list(avs: list[Any]) -> str:
-    return xav_list_fold((lambda acc, v: (acc + "," + xct_ser(v))), "", avs)
-
 # Interprocedural call of module function name: per-round memoized by context and incoming definite-init facts.
 def xct_call_fn(c: XaiCfgMap, name: str, avs0: list[Any], dst: str):
     c0 = xct_rec_mark(c, name)
@@ -4550,11 +4529,13 @@ def xct_call_fn(c: XaiCfgMap, name: str, avs0: list[Any], dst: str):
                     (al_bool((old is None)) and al_bool((sum_2 is None)))
                     if ((old is None) or (sum_2 is None))
                     else (
-                        al_equal(xct_ser(nth(0, old)), xct_ser(nth(0, sum_2))) and
                         (
-                            al_equal(xct_di_ser(nth(1, old)), xct_di_ser(nth(1, sum_2))) and
-                            al_equal(xct_di_ser(nth(2, old)), xct_di_ser(nth(2, sum_2)))
+                            xct_set_eq_p(nth(2, old), nth(2, sum_2))
+                            if al_truthy(xct_set_eq_p(nth(1, old), nth(1, sum_2)))
+                            else None
                         )
+                        if al_truthy(xct_same_p(nth(0, old), nth(0, sum_2)))
+                        else None
                     )
                 )
                 if (key in c2.get("memo"))
@@ -4579,42 +4560,55 @@ def xct_rounds(c: XaiCfgMap, name: str, avs: list[Any], n: int) -> XaiCfgMap:
     else:
         return xct_rounds(c2, name, avs, al_wrap((n + 1)))
 
-# A struct parameter spec whose field list does not match the struct layout makes the struct's own shape checks
-# trap on every path, so an entry that never returns under such a spec fails closed instead of passing vacuously.
+# A parameter kind/struct spec that disagrees with the function's entry guards makes every path trap, so an entry
+# that never returns under any explicit spec fails closed instead of passing vacuously.
 def xct_noret_check(c: XaiCfgMap, who: str, r) -> XaiCfgMap:
     if (al_truthy(c.get("sspec")) and (r is None)):
         return map_put(c, "viol", cons(
             (who + ": never returns under the struct parameter spec (field list does not match the struct layout?) (fail closed)"),
             c.get("viol")
         ))
+    elif (al_truthy(c.get("kspec")) and (r is None)):
+        return map_put(c, "viol", cons(
+            (who + ": never returns under the parameter kind spec (spec letter does not match the parameter's runtime type guard?) (fail closed)"),
+            c.get("viol")
+        ))
     else:
         return c
+
+# Level A entry point using pre-indexed `(fns, names, aidx, rec-fns)` from `xcb-prep-dump` (O(1) name lookup).
+def xct_check_air_pre(fns: XaiCfgMap, names: list[Any], aidx, rec_fns: XctAmap, want0, idxs: list[Any], ovr: XctAmap, declass: list[Any], rt_mode: bool):
+    exact_p = pairp(want0)
+    want = (tail(want0) if pairp(want0) else want0)
+    name, rerr = xct_resolve_name_idx(fns, names, aidx, want, exact_p)
+    if (name is None):
+        return (None, rerr, None, None)
+    else:
+        f = fns.get(name)
+        kinds = reverse(xav_list_fold((lambda acc, p: cons(xct_param_kind(p), acc)), None, nth(2, f)))
+        arity = xav_list_len(kinds)
+        bad = xav_list_any_p((lambda i: (al_bool((i < 0)) or al_bool((i >= arity)))), idxs)
+        serr = xct_span_bind_err(name, kinds, idxs, ovr)
+        kerr = (None if (al_truthy(bad) or (not (serr is None))) else xct_spec_compat_err(name, f, ovr))
+        if al_truthy(bad):
+            return (None, (name + ": secret parameter index out of range (arity " + str(arity) + ")"), None, name)
+        elif (not (serr is None)):
+            return (None, serr, None, name)
+        elif (not (kerr is None)):
+            return (None, kerr, None, name)
+        else:
+            c0, avs = xct_entry_args_loop(map_put(map_put(map_put(map_put(xct_new_ctx(declass), "rt-mode", rt_mode), "fns", fns), "pfs", {}), "rec-fns", rec_fns), kinds, 0, idxs, ovr, None)
+            viols = reverse((xct_rounds(c0, name, avs, 0)).get("viol"))
+            return (al_bool((viols is None)), ("OK" if (viols is None) else head(viols)), viols, name)
 
 # Level A entry point with explicit `rt-mode` (opt-in privileged runtime checking): check function want0 (`str` or
 # `(exact . str)`) of AIR-L module lmod; returns `(values ok-p message violations resolved-name)`.
 def xct_check_air_opts(lmod, want0, idxs: list[Any], ovr: XctAmap, declass: list[Any], rt_mode: bool):
-    exact_p = pairp(want0)
-    want = (tail(want0) if pairp(want0) else want0)
     ok, fns, names, err = xct_index_funcs((tail(lmod) if pairp(lmod) else None), {}, None)
     if (ok is None):
         return (None, err, None, None)
     else:
-        name, rerr = xct_resolve_name_ex(names, want, exact_p)
-        if (name is None):
-            return (None, rerr, None, None)
-        else:
-            f = fns.get(name)
-            kinds = reverse(xav_list_fold((lambda acc, p: cons(xct_param_kind(p), acc)), None, nth(2, f)))
-            bad = xav_list_any_p((lambda i: al_bool((i >= xav_list_len(kinds)))), idxs)
-            serr = xct_span_bind_err(name, kinds, idxs, ovr)
-            if al_truthy(bad):
-                return (None, (name + ": secret parameter index out of range (arity " + str(xav_list_len(kinds)) + ")"), None, name)
-            elif (not (serr is None)):
-                return (None, serr, None, name)
-            else:
-                c0, avs = xct_entry_args_loop(map_put(map_put(map_put(map_put(xct_new_ctx(declass), "rt-mode", rt_mode), "fns", fns), "pfs", {}), "rec-fns", xct_precompute_rec_fns(fns, rt_mode)), kinds, 0, idxs, ovr, None)
-                viols = reverse((xct_rounds(c0, name, avs, 0)).get("viol"))
-                return (al_bool((viols is None)), ("OK" if (viols is None) else head(viols)), viols, name)
+        return xct_check_air_pre(fns, names, xct_build_air_idx(names), xct_precompute_rec_fns(fns, rt_mode), want0, idxs, ovr, declass, rt_mode)
 
 # Level A entry point: check function want0 (`str` or `(exact . str)`) of AIR-L module lmod with secret parameter indices idxs.
 # Returns (values ok-p message violations resolved-name).

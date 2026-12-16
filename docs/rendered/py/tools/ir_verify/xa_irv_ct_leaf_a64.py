@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 22 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 23 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -950,14 +950,14 @@ def xcl_errs_has(errs, needle: str) -> bool:
     else:
         return xcl_errs_has(tail(errs), needle)
 
-# Run the units: (pair ok-p "<passed>/<total>" or the failing unit).
-def xcl_selftest_loop(cases, n: int):
+# Run the units using precomputed single-source `(emap, smap)`: (pair ok-p "<passed>/<total>" or the failing unit).
+def xcl_selftest_loop(cases, n: int, emap, smap):
     if (cases is None):
         return cons(True, (str(n) + "/" + str(n)))
     else:
         c = head(cases)
         code = xcl_unhex(nth(1, c), 0, None)
-        pol = (xcl_policy(nth(0, c), nth(4, c)) if (xav_list_len(c) > 4) else [2, 0])
+        pol = (xcl_policy_with(nth(0, c), nth(4, c), emap, smap) if (xav_list_len(c) > 4) else [2, 0])
         r = xcl_audit(code, 0, al_len(code), 4194304, nth(0, c), "unit", pol)
         ok = (
             al_at(r, 0)
@@ -965,9 +965,223 @@ def xcl_selftest_loop(cases, n: int):
             else (xcl_errs_has(al_at(r, 1), nth(3, c)) if (not al_truthy(al_at(r, 0))) else None)
         )
         if al_truthy(ok):
-            return xcl_selftest_loop(tail(cases), al_wrap((n + 1)))
+            return xcl_selftest_loop(tail(cases), al_wrap((n + 1)), emap, smap)
         else:
             return cons(None, (nth(0, c) + " " + nth(1, c)))
+
+# Unit regression checks for `xcl-find-ins-at-off` binary search (exact, interior, boundary, and out-of-range offsets)
+# and single-source map coverage for `xcl-shim-ops` and `xcl-x64-ecc-leaves`.
+# local
+def xcl_bsearch_and_maps_ok_p(emap, smap) -> bool:
+    i0 = vec_set(xcl_ins(4, 0, None, None, None, 0, "a"), 11, 0)
+    i1 = vec_set(xcl_ins(6, 0, None, None, None, 0, "b"), 11, 4)
+    i2 = vec_set(xcl_ins(5, 0, None, None, None, 0, "c"), 11, 10)
+    im = map_put(map_put(map_put({}, 0, i0), 1, i1), 2, i2)
+    om = map_put(map_put(map_put({}, 0, 0), 4, 1), 10, 2)
+    bs_ok = (
+        al_bool(al_num_eq(xcl_find_ins_at_off(im, om, 3, 0), 0)) and
+        (
+            al_bool(al_num_eq(xcl_find_ins_at_off(im, om, 3, 3), 0)) and
+            (
+                al_bool(al_num_eq(xcl_find_ins_at_off(im, om, 3, 4), 1)) and
+                (
+                    al_bool(al_num_eq(xcl_find_ins_at_off(im, om, 3, 7), 1)) and
+                    (
+                        al_bool(al_num_eq(xcl_find_ins_at_off(im, om, 3, 9), 1)) and
+                        (
+                            al_bool(al_num_eq(xcl_find_ins_at_off(im, om, 3, 10), 2)) and
+                            (
+                                al_bool(al_num_eq(xcl_find_ins_at_off(im, om, 3, 14), 2)) and
+                                (
+                                    al_bool(al_num_eq(xcl_find_ins_at_off(im, om, 3, -1), -1)) and
+                                    (
+                                        al_bool(al_num_eq(xcl_find_ins_at_off(im, om, 3, 15), -1)) and
+                                        al_bool(al_num_eq(xcl_find_ins_at_off({}, {}, 0, 0), -1))
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+    e_ok = (
+        xav_list_fold(
+            (lambda ok, s: (al_equal(xcl_policy_with("x86-64", s, emap, smap), [3, 0]) if al_truthy(ok) else None)),
+            True,
+            xcl_x64_ecc_leaves()
+        )
+        if al_num_eq(al_len(emap), xav_list_len(xcl_x64_ecc_leaves()))
+        else None
+    )
+    s_ok = (
+        xav_list_fold(
+            (lambda ok, row: (
+                al_equal(xcl_shim_policy_with("x86-64", head(row), smap), [4, 0, row])
+                if al_truthy(ok)
+                else None
+            )),
+            True,
+            xcl_shim_ops()
+        )
+        if al_num_eq(al_len(smap), xav_list_len(xcl_shim_ops()))
+        else None
+    )
+    iv = cons(16, 24)
+    po_ok = (
+        al_equal(xct_po_join(xct_po_join(0, 8), iv), cons(0, 24)) and
+        (
+            al_equal(xct_po_join(0, xct_po_join(8, iv)), cons(0, 24)) and
+            (
+                al_equal(xct_po_join(iv, xct_po_join(0, 8)), cons(0, 24)) and
+                (
+                    al_equal(xct_po_join(xct_po_join(iv, 8), 0), cons(0, 24)) and
+                    (
+                        al_equal(xct_po_join(8, xct_po_join(iv, 0)), cons(0, 24)) and
+                        (
+                            al_equal(xct_po_join(xct_po_join(0, iv), 8), cons(0, 24)) and
+                            (
+                                al_equal(xct_po_join(xct_po_join(9, 10), [12]), [9]) and
+                                (
+                                    al_equal(xct_po_join(9, xct_po_join(10, [12])), [9]) and
+                                    (
+                                        al_equal(xct_po_join(xct_po_join(0, 5000), 10), [0]) and
+                                        (
+                                            al_equal(xct_po_join(0, xct_po_join(5000, 10)), [0]) and
+                                            (
+                                                al_equal(xct_po_widen(cons(0, 5), cons(0, 6)), cons(0, 8)) and
+                                                (
+                                                    al_equal(xct_po_widen(cons(0, 8), cons(0, 9)), cons(0, 16)) and
+                                                    (
+                                                        al_equal(xct_po_widen(cons(0, 4096), cons(0, 4097)), [0]) and
+                                                        al_equal(xct_po_widen(cons(16, 4096), cons(15, 4096)), cons(8, 4096))
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+    rs1 = map_put({}, "r1", True)
+    av5 = xct_with_po(xct_mk(None, 0, 0, None, None, rs1, None), cons(0, 5))
+    av6 = xct_with_po(xct_mk(None, 0, 0, None, None, rs1, None), 6)
+    ca5 = xct_def(map_put(map_put({}, "vals", map_put({}, "p", av5)), "pass", 5), "p", av6)
+    ca6 = xct_def(map_put(map_put({}, "vals", map_put({}, "p", av5)), "pass", 6), "p", av6)
+    va5 = ca5.get("vals").get("p")
+    va6 = ca6.get("vals").get("p")
+    sb5 = [map_put({}, 7, av5), [None, None, None], {}, {}]
+    sb6 = [map_put({}, 7, av6), [None, None, None], {}, {}]
+    cb0 = map_put(map_put(map_put(map_put(map_put(map_put({}, "arch", "x64"), "spreg", 4), "states", map_put({}, 1, sb5)), "leq", map_put({}, 1, {})), "work", None), "lcnt", map_put({}, 1, 5))
+    cb5 = xcb_propagate(cb0, 1, sb6)
+    cb6 = xcb_propagate(map_put(cb0, "lcnt", map_put({}, 1, 6)), 1, sb6)
+    vb5 = (al_at(cb5.get("states").get(1), 0)).get(7)
+    vb6 = (al_at(cb6.get("states").get(1), 0)).get(7)
+    wd_ok = (
+        al_equal(xct_po(va5), cons(0, 6)) and
+        (
+            al_equal(xct_rs(va5), rs1) and
+            (
+                al_equal(xct_po(va6), cons(0, 8)) and
+                (
+                    al_equal(xct_rs(va6), rs1) and
+                    (
+                        al_equal(xct_po(vb5), cons(0, 6)) and
+                        (
+                            al_equal(xct_rs(vb5), rs1) and
+                            (al_equal(xct_po(vb6), cons(0, 8)) and al_equal(xct_rs(vb6), rs1))
+                        )
+                    )
+                )
+            )
+        )
+    )
+    eg_sw = xct_entry_guards(
+        [
+            sym("func"),
+            sym("g_sw_entry"),
+            [[sym("a"), sym("val")], [sym("b"), sym("val")]],
+            sym("->"),
+            [sym("val")],
+            [
+                sym("block"),
+                sym("entry"),
+                [[sym("b"), sym("val")], [sym("a"), sym("val")]],
+                [sym("="), [sym("b0"), sym("i64")], [sym("l.val.bits"), sym("b")]],
+                [sym("="), [sym("t0"), sym("i64")], [sym("l.and"), sym("b0"), [sym("i"), 7]]],
+                [sym("="), [sym("c0"), sym("b1")], [sym("l.ne"), sym("t0"), [sym("i"), 2]]],
+                [sym("br"), sym("c0"), [sym("bad")], [sym("ok")]]
+            ],
+            [sym("block"), sym("bad"), None, [sym("trap"), [sym("sym"), sym("type")]]],
+            [
+                sym("block"),
+                sym("ok"),
+                None,
+                [sym("="), [sym("z"), sym("val")], [sym("h.const"), [sym("i"), 0]]],
+                [sym("ret"), sym("z")]
+            ]
+        ]
+    )
+    eg_bare = xct_entry_guards(
+        [
+            sym("func"),
+            sym("g_bare"),
+            [sym("a"), sym("b")],
+            sym("->"),
+            [sym("val")],
+            [
+                sym("block"),
+                sym("entry"),
+                [sym("b"), sym("a")],
+                [sym("="), [sym("b0"), sym("i64")], [sym("l.val.bits"), sym("b")]],
+                [sym("="), [sym("t0"), sym("i64")], [sym("l.and"), sym("b0"), [sym("i"), 7]]],
+                [sym("="), [sym("c0"), sym("b1")], [sym("l.ne"), sym("t0"), [sym("i"), 2]]],
+                [sym("br"), sym("c0"), [sym("bad")], [sym("ok")]]
+            ],
+            [sym("block"), sym("bad"), None, [sym("trap"), [sym("sym"), sym("type")]]],
+            [
+                sym("block"),
+                sym("ok"),
+                None,
+                [sym("="), [sym("z"), sym("val")], [sym("h.const"), [sym("i"), 0]]],
+                [sym("ret"), sym("z")]
+            ]
+        ]
+    )
+    p0 = map_put(map_put({}, "a", "pa"), "b", "pb")
+    p_par = xct_guard_bind_jargs(["a", "b"], [sym("b"), sym("a")], p0, p0)
+    eg_ok = (
+        al_equal(eg_sw.get("a"), cons(2, -1)) and
+        (
+            al_bool((not ("b" in eg_sw))) and
+            (
+                al_equal(eg_bare.get("a"), cons(2, -1)) and
+                (
+                    al_bool((not ("b" in eg_bare))) and
+                    (al_equal(p_par.get("a"), "pb") and al_equal(p_par.get("b"), "pa"))
+                )
+            )
+        )
+    )
+    return (
+        (
+            (
+                ((eg_ok if al_truthy(wd_ok) else None) if al_truthy(po_ok) else None)
+                if al_truthy(s_ok)
+                else None
+            )
+            if al_truthy(e_ok)
+            else None
+        )
+        if al_truthy(bs_ok)
+        else None
+    )
 
 # Pure regression checks for `'tc-save` token invalidation (LOW 1) and exact `CATCH_REC` offsets (LOW 2).
 # local
@@ -1010,6 +1224,8 @@ def xcl_shim_r3_selftest_ok_p() -> bool:
 
 # Leaf auditor and CT jump-table overflow regression self-test entry used by `alien-ir-verify --self-test`.
 def xcl_selftest():
+    emap = xcl_x64_ecc_map()
+    smap = xcl_shim_ops_map()
     jtbl_ok = (
         al_equal(xcb_digits("1152921504606846975", 0, 0), 1152921504606846975) and
         (
@@ -1026,6 +1242,8 @@ def xcl_selftest():
         return cons(None, "xcb 61-bit checked stack-coordinate regression")
     elif (not al_truthy(xcl_shim_r3_selftest_ok_p())):
         return cons(None, "xcl shim R3 tc-save token / CATCH_REC offset regression")
+    elif (not al_truthy(xcl_bsearch_and_maps_ok_p(emap, smap))):
+        return cons(None, "xcl bsearch / single-source map coverage regression")
     else:
-        return xcl_selftest_loop(xcl_unit_cases(), 0)
+        return xcl_selftest_loop(xcl_unit_cases(), 0, emap, smap)
 

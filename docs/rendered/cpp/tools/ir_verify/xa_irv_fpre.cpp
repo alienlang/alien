@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 140 fns, 0 structs | 4 effectful]
+// [Alien pure view (cpp) | 139 fns, 0 structs | 4 effectful]
 
 #include <any>
 #include <cstddef>
@@ -515,6 +515,16 @@ template <typename M> inline auto al_map_keys(const M& m) {
     for (const auto& kv : m) out.push_back(kv.first);
     return out;
   } else { (void)m; return std::vector<AlVal>{}; }
+}
+template <typename F, typename A, typename M> inline auto al_map_fold(F&& fn, A acc, const M& m) {
+  using DM = std::decay_t<M>;
+  if constexpr (requires { typename DM::key_type; typename DM::mapped_type; }) {
+    for (const auto& kv : m) acc = fn(acc, kv.first, kv.second);
+    return acc;
+  } else if constexpr (std::is_same_v<DM, AlVal>) {
+    if (const auto* mp = m.template try_as<std::unordered_map<AlVal, AlVal>>()) return al_map_fold(std::forward<F>(fn), std::move(acc), *mp);
+    throw std::runtime_error("Expected map");
+  } else { (void)fn; (void)acc; (void)m; throw std::runtime_error("Expected map"); }
 }
 template <typename C> inline auto al_reverse(const C& xs) {
   using D = std::decay_t<C>;
@@ -4113,41 +4123,41 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
 // local
 [[nodiscard]] std::vector<AlVal> xav_fp_meet_state(std::vector<AlVal> a, std::vector<AlVal> b) {
   const auto gm = (al_at_c<0>(a) & al_at_c<0>(b));
-  const auto rm = xav_fpx_sm_meet(al_at_c<1>(a), al_at_c<1>(b), al_map_keys(al_at_c<1>(a)), AlMap{});
-  const auto sm = xav_fpx_sm_meet(al_at_c<2>(a), al_at_c<2>(b), al_map_keys(al_at_c<2>(a)), AlMap{});
+  const auto rm = xav_fpx_sm_meet(al_at_c<1>(a), al_at_c<1>(b));
+  const auto sm = xav_fpx_sm_meet(al_at_c<2>(a), al_at_c<2>(b));
   const auto cc = al_if(al_equal(al_at_c<3>(a), al_at_c<3>(b)), [&]() { return al_at_c<3>(a); }, [&]() { return int64_t{0}; });
   return std::vector<AlVal>{gm, rm, sm, cc};
 }
 
 /// Remove every 8-byte spill slot `[d, d+8)` in `sm` that overlaps byte range `[wdisp, wdisp + wsz)`.
 // local
-[[nodiscard]] AlMap xav_fp_kill_overlap_slots(AlMap sm, std::vector<AlVal> ks, int64_t wdisp, int64_t wsz, AlMap acc) {
-  if (al_list_empty(ks)) {
-    return acc;
+[[nodiscard]] AlMap xav_fp_kill_overlap_slots(AlMap sm, int64_t wdisp, int64_t wsz) {
+  if (al_len(sm) == int64_t{0}) {
+    return sm;
   } else {
-    const auto d = al_head(ks);
-    return xav_fp_kill_overlap_slots(
-      sm,
-      al_tail(ks),
-      wdisp,
-      wsz,
-      al_if(((d < al_fx_add(wdisp, wsz)) && (al_fx_add(d, int64_t{8}) > wdisp)), [&]() { return acc; }, [&]() { return al_put(acc, d, al_get(sm, d)); })
-    );
+    return al_map_fold([=](AlMap acc, int64_t d, [[maybe_unused]] auto _v) -> AlMap {
+      if ((d < al_fx_add(wdisp, wsz)) && (al_fx_add(d, int64_t{8}) > wdisp)) {
+        return al_del(acc, d);
+      } else {
+        return acc;
+      }
+    }, sm, sm);
   }
 }
 
 /// Retain only strictly caller-frame 8-byte `rbp`-negative spill slots (`disp <= -8`) from `sm`.
 // local
-[[nodiscard]] AlMap xav_fp_keep_neg_slots(AlMap sm, std::vector<AlVal> ks, AlMap acc) {
-  if (al_list_empty(ks)) {
-    return acc;
+[[nodiscard]] AlMap xav_fp_keep_neg_slots(AlMap sm) {
+  if (al_len(sm) == int64_t{0}) {
+    return sm;
   } else {
-    const auto d = al_head(ks);
-    return xav_fp_keep_neg_slots(
-      sm,
-      al_tail(ks),
-      al_if((d <= int64_t{-8}), [&]() { return al_put(acc, d, al_get(sm, d)); }, [&]() { return acc; })
-    );
+    return al_map_fold([=](AlMap acc, int64_t d, auto v) -> AlMap {
+      if (d <= int64_t{-8}) {
+        return al_put(acc, d, v);
+      } else {
+        return acc;
+      }
+    }, AlMap{}, sm);
   }
 }
 
@@ -4220,7 +4230,7 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
       const auto disp = al_nth(int64_t{1}, rop);
       const auto src = al_nth(int64_t{2}, rop);
       const auto v = al_get(rm, src);
-      const auto sm1 = xav_fp_kill_overlap_slots(sm, al_map_keys(sm), disp, int64_t{8}, {});
+      const auto sm1 = xav_fp_kill_overlap_slots(sm, disp, int64_t{8});
       return std::vector<AlVal>{
         gm,
         rm,
@@ -4274,13 +4284,7 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
       const auto sm1 = al_if(((r == int64_t{5}) || (r == int64_t{4})), [&]() { return AlMap{}; }, [&]() { return sm; });
       return std::vector<AlVal>{gm, al_del(rm, r), sm1, cc};
     } else if (al_eq(tag, al_sym("kill-slot"))) {
-      const auto sm1 = xav_fp_kill_overlap_slots(
-        sm,
-        al_map_keys(sm),
-        al_nth(int64_t{1}, rop),
-        al_nth(int64_t{2}, rop),
-        {}
-      );
+      const auto sm1 = xav_fp_kill_overlap_slots(sm, al_nth(int64_t{1}, rop), al_nth(int64_t{2}, rop));
       return std::vector<AlVal>{
         gm,
         rm,
@@ -4304,12 +4308,7 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
       return std::vector<AlVal>{gm, rm, sm, int64_t{0}};
     } else if (al_eq(tag, al_sym("direct-call"))) {
       if (al_has(call_ok_m, al_nth(int64_t{1}, rop))) {
-        return std::vector<AlVal>{
-          gm,
-          AlMap{},
-          xav_fp_keep_neg_slots(sm, al_map_keys(sm), {}),
-          int64_t{0},
-        };
+        return std::vector<AlVal>{gm, AlMap{}, xav_fp_keep_neg_slots(sm), int64_t{0}};
       } else {
         return std::vector<AlVal>{gm, AlMap{}, AlMap{}, int64_t{0}};
       }
@@ -5009,21 +5008,6 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
   }
 }
 
-/// Merge (union) code-pointer register set `m1` into `m0`, returning `(changed . union-map)`.
-// local
-[[nodiscard]] std::pair<bool, AlMap> xav_fp_cptr_union(std::vector<AlVal> ks, AlMap m0, bool changed) {
-  if (al_list_empty(ks)) {
-    return std::pair<bool, AlMap>{changed, m0};
-  } else {
-    const auto k = al_head(ks);
-    if (al_has(m0, k)) {
-      return xav_fp_cptr_union(al_tail(ks), m0, changed);
-    } else {
-      return xav_fp_cptr_union(al_tail(ks), al_put(m0, k, true), true);
-    }
-  }
-}
-
 /// Propagate code-pointer register set `cm` to successor instruction index `dst`.
 // local
 [[nodiscard]] std::pair<std::vector<AlVal>, std::vector<AlVal>> xav_fp_cptr_prop(int64_t dst, AlMap cm, std::vector<AlVal> csts, std::vector<AlVal> wl) {
@@ -5034,7 +5018,13 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
     if (al_is_null(cur)) {
       return std::pair<std::vector<AlVal>, std::vector<AlVal>>{al_vec_set(csts, dst, cm), al_cons(dst, wl)};
     } else {
-      const auto u = xav_fp_cptr_union(al_map_keys(cm), cur, false);
+      const auto u = al_map_fold([=](std::pair<bool, AlMap> st, auto k, [[maybe_unused]] auto _v) -> std::pair<bool, AlMap> {
+        if (al_has(al_tail(st), k)) {
+          return st;
+        } else {
+          return std::pair<bool, AlMap>{true, al_put(al_tail(st), k, true)};
+        }
+      }, al_cons(nullptr, cur), cm);
       if (al_truthy(al_head(u))) {
         return std::pair<std::vector<AlVal>, std::vector<AlVal>>{al_vec_set(csts, dst, al_tail(u)), al_cons(dst, wl)};
       } else {
@@ -5063,16 +5053,17 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
 
 /// Keep only negative memory/stack-slot taint keys (`< 0`) from `cm` across `kill-all`.
 // local
-[[nodiscard]] AlMap xav_fp_cptr_keep_mem(std::vector<AlVal> ks, AlMap cm, AlMap acc) {
-  if (al_list_empty(ks)) {
-    return acc;
+[[nodiscard]] AlMap xav_fp_cptr_keep_mem(AlMap cm) {
+  if (al_len(cm) == int64_t{0}) {
+    return cm;
   } else {
-    const auto k = al_head(ks);
-    return xav_fp_cptr_keep_mem(
-      al_tail(ks),
-      cm,
-      al_if((k < int64_t{0}), [&]() { return al_put(acc, k, true); }, [&]() { return acc; })
-    );
+    return al_map_fold([=](AlMap acc, int64_t k, [[maybe_unused]] auto _v) -> AlMap {
+      if (k < int64_t{0}) {
+        return al_put(acc, k, true);
+      } else {
+        return acc;
+      }
+    }, AlMap{}, cm);
   }
 }
 
@@ -5154,7 +5145,7 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
   } else if (al_eq(tag, al_sym("xchg")) && (al_len(cm) > int64_t{0})) {
     return std::pair<std::string, AlMap>{al_cat(nm, "@", al_str(pc), ": code-pointer laundered via xchg"), cm};
   } else if (al_eq(tag, al_sym("kill-all")) || al_eq(tag, al_sym("direct-call"))) {
-    return std::pair<std::string, AlMap>{"", xav_fp_cptr_keep_mem(al_map_keys(cm), cm, {})};
+    return std::pair<std::string, AlMap>{"", xav_fp_cptr_keep_mem(cm)};
   } else {
     return std::pair<std::string, AlMap>{"", cm};
   }
