@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 108 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 111 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -1457,7 +1457,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
-/// Upgrade a 6-element `cfg` vector to an 8-element vector carrying `cmpbr-m` and `user-fn-p` (`xfn_*` entry) once at `peep-run-r6` entry.
+/// Upgrade a 6- or 7-element `cfg` vector to a 9-element vector carrying `cmpbr-m`, `user-fn-p` (`xfn_*` entry),
+/// and `stk16-allow` (`0` when absent or blocked) once at `peep-run-r6` entry.
 /// Only `xfn_*` functions run strictly after `_start` and `xa_init_program` finish initializing `rt_val_t`/`rt_val_empty_str`/`xsym_*`/`xbig_*`.
 // local
 [[nodiscard]] AlVal xa_be_a64_peep_cfg_upgrade(auto xs, auto cfg) {
@@ -1477,6 +1478,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
       );
     }
   );
+  const auto stk16_allow = al_if((al_len(cfg) > int64_t{6}), [&]() { return al_at_c<6>(cfg); }, [&]() { return int64_t{0}; });
   return std::vector<AlVal>{
     al_at_c<0>(cfg),
     al_at_c<1>(cfg),
@@ -1486,6 +1488,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
     al_at_c<5>(cfg),
     xa_be_a64_peep_build_cmpbr(xs, al_at_c<3>(cfg), AlMap{}),
     user_fn_p,
+    stk16_allow,
   };
 }
 
@@ -1580,6 +1583,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
       al_at_c<5>(cfg),
       al_at_c<6>(cfg),
       al_at_c<7>(cfg),
+      al_at_c<8>(cfg),
     };
   }
 }
@@ -2470,7 +2474,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 [[nodiscard]] AlVal xa_be_a64_peep_run_r6(auto xs, auto cfg, auto safe_slot_min, auto fpd_env, auto fpd, auto copy_m, auto and_m, auto slot_m0, auto qslot_m0, auto ext_m, auto kt, auto cmp_sig, auto mvclr_p, auto edge_m, auto acc) {
   if (al_is_null(xs)) {
     return al_reverse(acc);
-  } else if (al_is_null(acc) && (al_len(cfg) == int64_t{6})) {
+  } else if (al_is_null(acc) && (al_len(cfg) <= int64_t{7})) {
     return xa_be_a64_peep_run_r6(
       xs,
       xa_be_a64_peep_cfg_upgrade(xs, cfg),
@@ -4393,6 +4397,130 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
+/// True when `ins` is a straight-line in-place `x16` tag-conversion op emitted between a caller-stack load
+/// `[x29, #>=16]` and its private spill store `(stur-x 16 29 off)`.
+// local
+[[nodiscard]] AlVal xa_be_a64_peep_stk_x16_conv_p(auto ins) {
+  const auto op = al_head(ins);
+  return (((al_eq(op, al_sym("ubfm")) || al_eq(op, al_sym("sbfm"))) &&
+      al_equal(al_nth(int64_t{1}, ins), int64_t{16}) &&
+      al_equal(al_nth(int64_t{2}, ins), int64_t{16})) ||
+    al_equal(ins, sexp(al_sym("tst-bm"), int64_t{16}, int64_t{0}, int64_t{7})) ||
+    al_equal(ins, sexp(al_sym("cmp-i"), int64_t{16}, int64_t{0})) ||
+    al_equal(ins, sexp(al_sym("cset"), int64_t{16}, "ne")));
+}
+
+/// True when `x16` holds a positive caller-stack load `[x29, #>=16]` (possibly followed by straight-line `x16`
+/// tag-conversion ops and `nop` markers) immediately before `(stur-x 16 29 off)`. Suppressing `(off . 16)`
+/// from `slot-m` keeps `x16` dead after the spill store for Wave 4A-3 verification and prevents deleting
+/// `(stur-x 16 29 off)` when `xa-be-leaf-remap-stk-desc-body-ex` (`xa-be-leaf-promo-walk`) rejects promotion.
+// local
+[[nodiscard]] AlVal xa_be_a64_peep_stk_x16_p(auto xs, auto steps) {
+  if (al_is_null(xs) || (steps <= int64_t{0})) {
+    return nullptr;
+  } else {
+    const auto x = al_head(xs);
+    const auto op = al_head(x);
+    if (al_eq(op, al_sym("nop"))) {
+      return xa_be_a64_peep_stk_x16_p(al_tail(xs), steps);
+    } else if ((al_eq(op, al_sym("ldr-x")) ||
+        al_eq(op, al_sym("ldrsw-x")) ||
+        al_eq(op, al_sym("ldr-w")) ||
+        al_eq(op, al_sym("ldr-b"))) &&
+      al_equal(al_nth(int64_t{1}, x), int64_t{16}) &&
+      al_equal(al_nth(int64_t{2}, x), int64_t{29}) &&
+      al_is_int(al_nth(int64_t{3}, x)) &&
+      (al_nth(int64_t{3}, x) >= int64_t{16})) {
+      return true;
+    } else if (al_truthy(xa_be_a64_peep_stk_x16_conv_p(x))) {
+      return xa_be_a64_peep_stk_x16_p(al_tail(xs), al_fx_sub(steps, int64_t{1}));
+    } else {
+      return nullptr;
+    }
+  }
+}
+
+/// Single-pass O(n) scan returning the unique negative `[x29, #off]` caller-stack `x16` spill slot with zero
+/// subsequent private stack stores, negative-x29 address-takes, or calls (`0` when none or blocked).
+[[nodiscard]] AlVal xa_be_a64_peep_stk16_allow_off(auto xs, auto st, auto allow) {
+  if (al_is_null(xs)) {
+    return allow;
+  } else {
+    const auto ins = al_head(xs);
+    const auto op = al_head(ins);
+    const auto st1 = [&]() -> AlVal {
+      if (al_eq(op, al_sym("nop"))) {
+        return st;
+      } else if ((al_eq(op, al_sym("ldr-x")) ||
+          al_eq(op, al_sym("ldrsw-x")) ||
+          al_eq(op, al_sym("ldr-w")) ||
+          al_eq(op, al_sym("ldr-b"))) &&
+        al_equal(al_nth(int64_t{1}, ins), int64_t{16}) &&
+        al_equal(al_nth(int64_t{2}, ins), int64_t{29}) &&
+        al_is_int(al_nth(int64_t{3}, ins)) &&
+        (al_nth(int64_t{3}, ins) >= int64_t{16})) {
+        return int64_t{4};
+      } else if ((st > int64_t{0}) &&
+        al_eq(op, al_sym("stur-x")) &&
+        al_equal(al_nth(int64_t{1}, ins), int64_t{16}) &&
+        al_equal(al_nth(int64_t{2}, ins), int64_t{29}) &&
+        al_is_int(al_nth(int64_t{3}, ins)) &&
+        (al_nth(int64_t{3}, ins) < int64_t{0})) {
+        return int64_t{-1};
+      } else if ((st > int64_t{1}) && al_truthy(xa_be_a64_peep_stk_x16_conv_p(ins))) {
+        return al_fx_sub(st, int64_t{1});
+      } else {
+        return int64_t{0};
+      }
+    }();
+    const auto allow1 = [&]() -> AlVal {
+      if (st1 == int64_t{-1}) {
+        const auto off = al_nth(int64_t{3}, ins);
+        if (allow == off) {
+          return int64_t{0};
+        } else {
+          return off;
+        }
+      } else if (allow == int64_t{0}) {
+        return int64_t{0};
+      } else if (al_eq(op, al_sym("bl")) ||
+        al_eq(op, al_sym("blr")) ||
+        al_eq(op, al_sym("br")) ||
+        ((al_eq(op, al_sym("stur-x")) ||
+            al_eq(op, al_sym("stur-w")) ||
+            al_eq(op, al_sym("stur-h")) ||
+            al_eq(op, al_sym("stur-b")) ||
+            al_eq(op, al_sym("stur-d")) ||
+            al_eq(op, al_sym("stur-s")) ||
+            al_eq(op, al_sym("stur-q"))) &&
+          al_equal(al_nth(int64_t{2}, ins), int64_t{29}) &&
+          al_is_int(al_nth(int64_t{3}, ins)) &&
+          (al_nth(int64_t{3}, ins) < int64_t{0})) ||
+        ((al_eq(op, al_sym("str-x")) ||
+            al_eq(op, al_sym("str-w")) ||
+            al_eq(op, al_sym("str-h")) ||
+            al_eq(op, al_sym("str-b")) ||
+            al_eq(op, al_sym("str-d")) ||
+            al_eq(op, al_sym("str-s")) ||
+            al_eq(op, al_sym("str-q"))) &&
+          (al_equal(al_nth(int64_t{2}, ins), int64_t{29}) ||
+            al_equal(al_nth(int64_t{2}, ins), int64_t{31}))) ||
+        ((al_eq(op, al_sym("stp-off")) || al_eq(op, al_sym("stp-pre")) || al_eq(op, al_sym("stp-d"))) &&
+          (al_equal(al_nth(int64_t{3}, ins), int64_t{29}) ||
+            al_equal(al_nth(int64_t{3}, ins), int64_t{31}))) ||
+        (al_eq(op, al_sym("sub-i")) &&
+          al_equal(al_nth(int64_t{2}, ins), int64_t{29}) &&
+          al_is_int(al_nth(int64_t{3}, ins)) &&
+          (al_nth(int64_t{3}, ins) > int64_t{0}))) {
+        return int64_t{0};
+      } else {
+        return allow;
+      }
+    }();
+    return xa_be_a64_peep_stk16_allow_off(al_tail(xs), st1, allow1);
+  }
+}
+
 /// Dispatch group 5 of `xa-be-a64-peep-run-r6` covering the `and-bm and-bm0` through `cmp-sp cmp-r-asr63 ccmp-i fcmp-d fcmp-s` arms, split out to
 /// respect the function size cap; unmatched keys fall through to `xa-be-a64-peep-run-r6-g6`.
 // local
@@ -4836,7 +4964,18 @@ template <typename C> inline auto al_reverse(const C& xs) {
         );
       } else {
         const auto sm0 = al_if(al_is_null(slot_m), [&]() { return nullptr; }, [&]() { return xa_be_a64_peep_al_del_slot_overlap(off, int64_t{8}, slot_m, nullptr); });
-        const auto sm1 = al_if(((rt < int64_t{31}) && (!(rt == int64_t{29}))), [&]() { return al_cons(al_cons(off, rt), sm0); }, [&]() { return sm0; });
+        const auto stk16_block = al_and(
+          (rt == int64_t{16}),
+          [&]() -> AlVal {
+            return al_and(
+              xa_be_a64_peep_stk_x16_p(acc, int64_t{4}),
+              [&]() -> AlVal {
+                return (!((al_len(cfg) > int64_t{8}) && (off == al_at_c<8>(cfg))));
+              }
+            );
+          }
+        );
+        const auto sm1 = al_if(((rt < int64_t{31}) && (!(rt == int64_t{29})) && (!al_truthy(stk16_block))), [&]() { return al_cons(al_cons(off, rt), sm0); }, [&]() { return sm0; });
         return xa_be_a64_peep_run_r6(
           r1,
           cfg,

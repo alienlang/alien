@@ -327,6 +327,11 @@ template <typename T> inline bool al_is_f64(const T& x) {
   else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_f64(*x);
   else { (void)x; return false; }
 }
+template <typename T> inline bool al_is_map(const T& x) {
+  if constexpr (requires { typename std::decay_t<T>::mapped_type; }) { (void)x; return true; }
+  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_map(*x);
+  else { (void)x; return false; }
+}
 template <typename T> inline int64_t al_int(const T& x) {
   using D = std::decay_t<T>;
   if constexpr (std::is_integral_v<D> && !std::is_same_v<D, bool>) return static_cast<int64_t>(x);
@@ -3644,11 +3649,12 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   const auto sz_p = xa_air_v_has_attr_p(xa_air_fn_attrs(air_l_fn), "opt-size");
   const auto leaf_cabi_p = (!al_is_null(xa_be_leaf_ctx_of(data_map)));
   const auto mv_ret_p = (xa_be_x64_ret_gpr_count(xa_air_fn_rets(air_l_fn), int64_t{0}) >= int64_t{2});
+  const auto no_stk11_p = (al_is_map(data_map) && al_has(data_map, al_sym("xa-leaf-no-stk11-fwd")));
   const auto ir_peep = [&]() -> AlVal {
     if (al_truthy(isr_p)) {
       return ir_raw;
     } else {
-      return xa_be_x64_peephole_sv_ex(
+      return xa_be_x64_peephole_sv_ex2(
         ir_raw,
         fr,
         has_sw,
@@ -3658,7 +3664,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         cold_first,
         call_ar_m,
         sv_m,
-        mv_ret_p
+        mv_ret_p,
+        no_stk11_p
       );
     }
   }();

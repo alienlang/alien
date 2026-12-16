@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 160 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 161 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -344,6 +344,11 @@ def xa_be_x64_dead_mv_clear(ir, fr, sv_m):
 # seeding, forward-edge/cold-stub merges, 17-bit GPR+flag liveness with module `sv-m`, stub hoisting, runtime tail calls,
 # dead MV-marker clear, scalar XMM peepholes and dead slot-store removal.
 def xa_be_x64_peephole_sv_ex(ir_list, fr, has_jtbl_p, has_fp_get_p, cmod_in, cmod_out, cold_first, call_arity_m, sv_m, mv_ret_p):
+    return xa_be_x64_peephole_sv_ex2(ir_list, fr, has_jtbl_p, has_fp_get_p, cmod_in, cmod_out, cold_first, call_arity_m, sv_m, mv_ret_p, None)
+
+# Extended entry of `xa-be-x64-peephole-sv-ex`: when `no-stk11-p` is true, suppresses all caller-stack `r11` spill
+# forwarding unconditionally (used by leaf C-ABI retry when `xa-be-leaf-remap-stk-desc-body-ex` rejects promotion).
+def xa_be_x64_peephole_sv_ex2(ir_list, fr, has_jtbl_p, has_fp_get_p, cmod_in, cmod_out, cold_first, call_arity_m, sv_m, mv_ret_p, no_stk11_p):
     if (ir_list is None):
         return ir_list
     else:
@@ -358,7 +363,7 @@ def xa_be_x64_peephole_sv_ex(ir_list, fr, has_jtbl_p, has_fp_get_p, cmod_in, cmo
         )
         li = xa_be_x64_peep_label_info_r2(ir_list, ref0, {}, {}, ref0, {}, None)
         ref_m = cons(nth(0, li), nth(1, li))
-        cfg_m = [nth(2, li), nth(3, li), ref0, sv_m, has_jtbl_p]
+        cfg_m = [nth(2, li), nth(3, li), ref0, sv_m, has_jtbl_p, (0 if al_truthy(no_stk11_p) else nth(4, li))]
         safe_slot_min = (0 if al_truthy(has_fp_get_p) else (xa_be_x64_fr_tmp3(fr) if (xa_be_x64_fr_alloca_base(fr) < 0) else -1000000000))
         ir0 = xa_be_x64_fwd_const_slots(ir_list, head(ref_m), fr, safe_slot_min, has_fp_get_p)
         p1 = xa_be_x64_peep_run_ex(

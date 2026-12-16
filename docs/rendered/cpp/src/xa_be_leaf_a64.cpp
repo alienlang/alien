@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 103 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 105 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -506,9 +506,11 @@ inline std::string al_string_downcase(std::string s) {
 [[nodiscard]] AlVal xa_be_a64_leaf_div_scan(auto code, auto preds, auto i, auto wits, auto zin, auto ra_s, auto done);
 [[nodiscard]] AlVal xa_be_a64_leaf_final_scan(auto code, auto i, auto lbls, auto d, auto epi_n, auto slow);
 [[nodiscard]] AlVal xa_be_a64_leaf_param_homes_loop(auto params, auto cls_list, auto tags, auto loc_map, auto vmap, auto live_m, auto fr, auto acc);
+[[nodiscard]] AlVal xa_be_a64_leaf_u_compile_plan_ex(auto lfn, auto flbl, auto c_sym, auto ra_tgt, auto plan, auto no_stk16_p);
 [[nodiscard]] AlVal xa_be_a64_leaf_u_try_fin(auto d, auto flbl, auto idx, auto td, auto r);
 [[nodiscard]] AlVal xa_be_a64_leaf_u_try_td_opt(auto d, auto flbl, auto idx, auto td, auto untag_p);
 [[nodiscard]] AlVal xa_be_a64_leaf_u_try_td_opt_u(auto d, auto flbl, auto idx, auto td, auto untag_p, auto pu);
+[[nodiscard]] AlVal xa_be_a64_leaf_u_try_stage(auto lfn, auto flbl, auto c_sym, auto ra_tgt, auto plan, auto fixr, auto ngpr, auto nfpr, auto rty, auto cs_p, auto mem_p, auto spill_p, auto wits, auto ps, auto tags, auto stk_cls);
 [[nodiscard]] AlVal xa_be_a64_leaf_u_assemble(auto c_sym, auto ps, auto r, auto tags, auto stk_cls);
 
 /// Allowed GPR mask: x0..x17 always, x19..x27 when cs-p; never x18 (platform), x28 (TC), x29/x30, sp.
@@ -4381,6 +4383,12 @@ inline std::string al_string_downcase(std::string s) {
 
 /// Compile lfn for AArch64 under clone context of c-sym with optional `"leaf-c-abi"` plan (or `(list 'plan-ro p ro-names ro)`).
 [[nodiscard]] AlVal xa_be_a64_leaf_u_compile_plan(auto lfn, auto flbl, auto c_sym, auto ra_tgt, auto plan) {
+  return xa_be_a64_leaf_u_compile_plan_ex(lfn, flbl, c_sym, ra_tgt, plan, nullptr);
+}
+
+/// Extended entry of `xa-be-a64-leaf-u-compile-plan` supporting `no-stk16-p` to suppress caller-stack `x16` spill
+/// forwarding when `xa-be-a64-leaf-u-assemble` rejects scratch promotion.
+[[nodiscard]] AlVal xa_be_a64_leaf_u_compile_plan_ex(auto lfn, auto flbl, auto c_sym, auto ra_tgt, auto plan, auto no_stk16_p) {
   const auto rp = (al_is_pair(plan) && al_eq(al_head(plan), al_sym("plan-ro")));
   const auto p0 = al_if(al_truthy(rp), [&]() { return al_nth(int64_t{1}, plan); }, [&]() { return plan; });
   const auto rns = al_if(al_truthy(rp), [&]() { return al_nth(int64_t{2}, plan); }, [&]() { return nullptr; });
@@ -4401,7 +4409,8 @@ inline std::string al_string_downcase(std::string s) {
       return xa_be_leaf_ctx_data_map(c_sym, p0);
     }
   }();
-  const auto dm = xa_be_leaf_ro_add_dm(dm0, rns, ro);
+  const auto dm1 = xa_be_leaf_ro_add_dm(dm0, rns, ro);
+  const auto dm = al_if(al_truthy(no_stk16_p), [&]() { return al_put(dm1, al_sym("xa-leaf-no-stk16-fwd"), true); }, [&]() { return dm1; });
   const auto cr = xa_be_a64_compile_fn_with_tgt_sv_nhr(
     xa_be_leaf_nojt_fn(lfn, true),
     fm,
@@ -4644,10 +4653,13 @@ inline std::string al_string_downcase(std::string s) {
       const auto rc = al_if(al_truthy(has_stk_p), [&]() { return xa_be_leaf_cls_reg_counts(cls_list, int64_t{0}, int64_t{0}); }, [&]() { return xa_be_leaf_count_regs(ps, int64_t{0}, int64_t{0}); });
       const auto rty = xa_be_leaf_clone_ret_ty(lfn);
       const auto mem_p = xa_be_leaf_mem_mode(lfn, tags, ro_names);
-      const auto r0 = xa_be_a64_leaf_u_clone_checked_ex(
-        xa_be_a64_leaf_u_compile_plan(lfn, flbl, c_sym, xa_be_a64_leaf_ra_tgt(), plan),
+      const auto stk_cls = al_if(al_truthy(has_stk_p), [&]() { return cls_list; }, [&]() { return nullptr; });
+      const auto a0 = xa_be_a64_leaf_u_try_stage(
+        lfn,
         flbl,
         c_sym,
+        xa_be_a64_leaf_ra_tgt(),
+        plan,
         fixr,
         al_head(rc),
         al_tail(rc),
@@ -4655,14 +4667,19 @@ inline std::string al_string_downcase(std::string s) {
         nullptr,
         mem_p,
         nullptr,
-        wits
+        wits,
+        ps,
+        tags,
+        stk_cls
       );
-      const auto r1 = [&]() -> AlVal {
-        if (al_is_null(r0)) {
-          return xa_be_a64_leaf_u_clone_checked_ex(
-            xa_be_a64_leaf_u_compile_plan(lfn, flbl, c_sym, xa_be_a64_leaf_ra_tgt_cs(), fplan),
+      const auto a1 = [&]() -> AlVal {
+        if (al_is_null(a0)) {
+          return xa_be_a64_leaf_u_try_stage(
+            lfn,
             flbl,
             c_sym,
+            xa_be_a64_leaf_ra_tgt_cs(),
+            fplan,
             fixr,
             al_head(rc),
             al_tail(rc),
@@ -4670,44 +4687,84 @@ inline std::string al_string_downcase(std::string s) {
             true,
             mem_p,
             true,
-            wits
+            wits,
+            ps,
+            tags,
+            stk_cls
           );
         } else {
-          return r0;
+          return a0;
         }
       }();
-      const auto r = [&]() -> AlVal {
-        if (al_is_null(r1)) {
-          return xa_be_a64_leaf_u_clone_checked_ex(
-            xa_be_a64_leaf_u_compile_plan(lfn, flbl, c_sym, xa_be_a64_leaf_ra_tgt(), fplan),
-            flbl,
-            c_sym,
-            fixr,
-            al_head(rc),
-            al_tail(rc),
-            rty,
-            nullptr,
-            mem_p,
-            true,
-            wits
-          );
-        } else {
-          return r1;
-        }
-      }();
-      if (al_is_null(r)) {
-        return nullptr;
-      } else {
-        return xa_be_a64_leaf_u_assemble(
+      if (al_is_null(a1)) {
+        return xa_be_a64_leaf_u_try_stage(
+          lfn,
+          flbl,
           c_sym,
+          xa_be_a64_leaf_ra_tgt(),
+          fplan,
+          fixr,
+          al_head(rc),
+          al_tail(rc),
+          rty,
+          nullptr,
+          mem_p,
+          true,
+          wits,
           ps,
-          r,
           tags,
-          al_if(al_truthy(has_stk_p), [&]() { return cls_list; }, [&]() { return nullptr; })
+          stk_cls
         );
+      } else {
+        return a1;
       }
     }
   }(), xa_be_leaf_u_retry(u));
+}
+
+/// Run one AArch64 leaf RA stage (`r0`/`r1`/`r2`) through exact `xa-be-a64-leaf-u-assemble` acceptance; on a spilling
+/// caller-stack stage whose first attempt fails assembly (e.g. `xa-be-leaf-promo-walk` rejected `x16` promotion),
+/// retry that stage with caller-stack `x16` spill forwarding suppressed (`no-stk16-p = t`).
+// local
+[[nodiscard]] AlVal xa_be_a64_leaf_u_try_stage(auto lfn, auto flbl, auto c_sym, auto ra_tgt, auto plan, auto fixr, auto ngpr, auto nfpr, auto rty, auto cs_p, auto mem_p, auto spill_p, auto wits, auto ps, auto tags, auto stk_cls) {
+  const auto r0 = xa_be_a64_leaf_u_clone_checked_ex(
+    xa_be_a64_leaf_u_compile_plan_ex(lfn, flbl, c_sym, ra_tgt, plan, nullptr),
+    flbl,
+    c_sym,
+    fixr,
+    ngpr,
+    nfpr,
+    rty,
+    cs_p,
+    mem_p,
+    spill_p,
+    wits
+  );
+  const auto a0 = al_if(al_is_null(r0), [&]() { return nullptr; }, [&]() { return xa_be_a64_leaf_u_assemble(c_sym, ps, r0, tags, stk_cls); });
+  if (!al_is_null(a0)) {
+    return a0;
+  } else if ((!al_is_null(stk_cls)) && al_truthy(spill_p)) {
+    const auto r1 = xa_be_a64_leaf_u_clone_checked_ex(
+      xa_be_a64_leaf_u_compile_plan_ex(lfn, flbl, c_sym, ra_tgt, plan, true),
+      flbl,
+      c_sym,
+      fixr,
+      ngpr,
+      nfpr,
+      rty,
+      cs_p,
+      mem_p,
+      spill_p,
+      wits
+    );
+    if (al_is_null(r1)) {
+      return nullptr;
+    } else {
+      return xa_be_a64_leaf_u_assemble(c_sym, ps, r1, tags, stk_cls);
+    }
+  } else {
+    return nullptr;
+  }
 }
 
 /// Build the AArch64 descriptor, remap negative spills, verify caller-stack prefix rules, and check the final stream.

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 103 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 105 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2425,6 +2425,12 @@ pub fn xa_be_a64_leaf_ra_tgt_cs() -> Val {
 
 /// Compile lfn for AArch64 under clone context of c-sym with optional `"leaf-c-abi"` plan (or `(list 'plan-ro p ro-names ro)`).
 pub fn xa_be_a64_leaf_u_compile_plan(lfn: Val, flbl: Val, c_sym: Val, ra_tgt: Val, plan: Val) -> Val {
+    xa_be_a64_leaf_u_compile_plan_ex(lfn, flbl, c_sym, ra_tgt, plan, None)
+}
+
+/// Extended entry of `xa-be-a64-leaf-u-compile-plan` supporting `no-stk16-p` to suppress caller-stack `x16` spill
+/// forwarding when `xa-be-a64-leaf-u-assemble` rejects scratch promotion.
+pub fn xa_be_a64_leaf_u_compile_plan_ex(lfn: Val, flbl: Val, c_sym: Val, ra_tgt: Val, plan: Val, no_stk16_p: Val) -> Val {
     let rp = (pairp(plan) && al_eq(head(plan), sym("plan-ro")));
     let p0 = (if al_truthy(&(rp)) { nth(1, plan) } else { plan });
     let rns = (if al_truthy(&(rp)) { nth(2, plan) } else { None });
@@ -2436,7 +2442,8 @@ pub fn xa_be_a64_leaf_u_compile_plan(lfn: Val, flbl: Val, c_sym: Val, ra_tgt: Va
     } else {
         xa_be_leaf_ctx_data_map(c_sym, p0)
     };
-    let dm = xa_be_leaf_ro_add_dm(dm0, rns, ro);
+    let dm1 = xa_be_leaf_ro_add_dm(dm0, rns, ro);
+    let dm = (if al_truthy(&(no_stk16_p)) { map_put(dm1, sym("xa-leaf-no-stk16-fwd"), true) } else { dm1 });
     let cr = xa_be_a64_compile_fn_with_tgt_sv_nhr(
         xa_be_leaf_nojt_fn(lfn, true),
         fm,
@@ -2628,26 +2635,43 @@ pub fn xa_be_a64_leaf_u_try_td_opt_u(d: Val, flbl: Val, idx: Val, td: Val, untag
                 };
                 let rty = xa_be_leaf_clone_ret_ty(lfn);
                 let mem_p = xa_be_leaf_mem_mode(lfn, tags, ro_names);
-                let r0 = xa_be_a64_leaf_u_clone_checked_ex(xa_be_a64_leaf_u_compile_plan(lfn, flbl, c_sym, xa_be_a64_leaf_ra_tgt(), plan), flbl, c_sym, fixr, head(rc), tail(rc), rty, None, mem_p, None, wits);
-                let r1 = if r0.is_none() {
-                    xa_be_a64_leaf_u_clone_checked_ex(xa_be_a64_leaf_u_compile_plan(lfn, flbl, c_sym, xa_be_a64_leaf_ra_tgt_cs(), fplan), flbl, c_sym, fixr, head(rc), tail(rc), rty, true, mem_p, true, wits)
+                let stk_cls = (if al_truthy(&(has_stk_p)) { cls_list } else { None });
+                let a0 = xa_be_a64_leaf_u_try_stage(lfn, flbl, c_sym, xa_be_a64_leaf_ra_tgt(), plan, fixr, head(rc), tail(rc), rty, None, mem_p, None, wits, ps, tags, stk_cls);
+                let a1 = if a0.is_none() {
+                    xa_be_a64_leaf_u_try_stage(lfn, flbl, c_sym, xa_be_a64_leaf_ra_tgt_cs(), fplan, fixr, head(rc), tail(rc), rty, true, mem_p, true, wits, ps, tags, stk_cls)
                 } else {
-                    r0
+                    a0
                 };
-                let r = if r1.is_none() {
-                    xa_be_a64_leaf_u_clone_checked_ex(xa_be_a64_leaf_u_compile_plan(lfn, flbl, c_sym, xa_be_a64_leaf_ra_tgt(), fplan), flbl, c_sym, fixr, head(rc), tail(rc), rty, None, mem_p, true, wits)
+                if a1.is_none() {
+                    xa_be_a64_leaf_u_try_stage(lfn, flbl, c_sym, xa_be_a64_leaf_ra_tgt(), fplan, fixr, head(rc), tail(rc), rty, None, mem_p, true, wits, ps, tags, stk_cls)
                 } else {
-                    r1
-                };
-                if r.is_none() {
-                    None
-                } else {
-                    xa_be_a64_leaf_u_assemble(c_sym, ps, r, tags, (if al_truthy(&(has_stk_p)) { cls_list } else { None }))
+                    a1
                 }
             }
         },
         xa_be_leaf_u_retry(u)
     )
+}
+
+/// Run one AArch64 leaf RA stage (`r0`/`r1`/`r2`) through exact `xa-be-a64-leaf-u-assemble` acceptance; on a spilling
+/// caller-stack stage whose first attempt fails assembly (e.g. `xa-be-leaf-promo-walk` rejected `x16` promotion),
+/// retry that stage with caller-stack `x16` spill forwarding suppressed (`no-stk16-p = t`).
+// local
+fn xa_be_a64_leaf_u_try_stage(lfn: Val, flbl: Val, c_sym: Val, ra_tgt: Val, plan: Val, fixr: Val, ngpr: Val, nfpr: Val, rty: Val, cs_p: Val, mem_p: Val, spill_p: Val, wits: Val, ps: Val, tags: Val, stk_cls: Val) -> Val {
+    let r0 = xa_be_a64_leaf_u_clone_checked_ex(xa_be_a64_leaf_u_compile_plan_ex(lfn, flbl, c_sym, ra_tgt, plan, None), flbl, c_sym, fixr, ngpr, nfpr, rty, cs_p, mem_p, spill_p, wits);
+    let a0 = (if r0.is_none() { None } else { xa_be_a64_leaf_u_assemble(c_sym, ps, r0, tags, stk_cls) });
+    if (!a0.is_none()) {
+        a0
+    } else if ((!stk_cls.is_none()) && al_truthy(&(spill_p))) {
+        let r1 = xa_be_a64_leaf_u_clone_checked_ex(xa_be_a64_leaf_u_compile_plan_ex(lfn, flbl, c_sym, ra_tgt, plan, true), flbl, c_sym, fixr, ngpr, nfpr, rty, cs_p, mem_p, spill_p, wits);
+        if r1.is_none() {
+            None
+        } else {
+            xa_be_a64_leaf_u_assemble(c_sym, ps, r1, tags, stk_cls)
+        }
+    } else {
+        None
+    }
 }
 
 /// Build the AArch64 descriptor, remap negative spills, verify caller-stack prefix rules, and check the final stream.

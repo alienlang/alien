@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 135 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 136 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -490,6 +490,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 [[nodiscard]] AlVal xa_be_a64_peep_pref_no_touch_p(auto rev_pref, auto rbit, auto bl_use, auto trap_live, auto call_use_m);
 [[nodiscard]] AlVal xa_be_a64_peep_bwd_fuse2_g2(auto ins, auto ins1, auto d_dead1, auto rest, auto flag_m, auto ft_fdead, auto op, auto op1, auto d);
 [[nodiscard]] AlVal xa_be_a64_peep_bwd_fuse2_g3(auto ins, auto ins1, auto d_dead1, auto op, auto op1, auto d);
+[[nodiscard]] AlVal xa_be_a64_peephole_core_sv_bp2(auto ir_list, auto safe_slot_min, auto has_jtbl_p, auto call_use_m, auto sv_m, auto raw_mv_p, auto bp_lbls, auto no_stk16_p);
 [[nodiscard]] AlVal xa_be_a64_par_merge_packed_parts(auto code_chunks, auto data_forms, auto bss_size, auto jit_note_p, auto rt_bss_size, auto rt_bss_labels);
 
 /// Read a block's 29-bit live-in mask from either a dense `i64-vec` or sparse map (`0` when unset/oob).
@@ -4422,6 +4423,21 @@ template <typename C> inline auto al_reverse(const C& xs) {
 /// unreachable-block stripping, global 29-bit liveness DCE/retarget/fusion/movz-sinking, and CFG `[x28+224]` MV-clear DSE.
 /// When `raw-mv-p` is true, suppresses single-GPR `ret1-m` folds and preserves `x1..x7` at every `(ret)`.
 [[nodiscard]] AlVal xa_be_a64_peephole_core_sv_bp(auto ir_list, auto safe_slot_min, auto has_jtbl_p, auto call_use_m, auto sv_m, auto raw_mv_p, auto bp_lbls) {
+  return xa_be_a64_peephole_core_sv_bp2(
+    ir_list,
+    safe_slot_min,
+    has_jtbl_p,
+    call_use_m,
+    sv_m,
+    raw_mv_p,
+    bp_lbls,
+    nullptr
+  );
+}
+
+/// Extended entry of `xa-be-a64-peephole-core-sv-bp`: when `no-stk16-p` is true, suppresses all caller-stack `x16`
+/// spill forwarding unconditionally (used by leaf C-ABI retry when `xa-be-leaf-remap-stk-desc-body-ex` rejects promotion).
+[[nodiscard]] AlVal xa_be_a64_peephole_core_sv_bp2(auto ir_list, auto safe_slot_min, auto has_jtbl_p, auto call_use_m, auto sv_m, auto raw_mv_p, auto bp_lbls, auto no_stk16_p) {
   if (al_is_null(ir_list)) {
     return ir_list;
   } else {
@@ -4430,6 +4446,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
     const auto info = xa_be_a64_peep_label_info_ex(ir1, AlMap{}, AlMap{}, AlMap{}, AlMap{}, AlMap{});
     const auto ir1s = xa_be_a64_peep_strip_unref_lbls(ir1, al_nth(int64_t{0}, info));
     const auto x16_ok = (!(al_truthy(xa_be_a64_peep_x16_ue_p(ir1s, nullptr))));
+    const auto stk16_allow = al_if(al_truthy(no_stk16_p), [&]() { return int64_t{0}; }, [&]() { return xa_be_a64_peep_stk16_allow_off(ir1s, int64_t{0}, int64_t{0}); });
     const auto cfg = std::vector<AlVal>{
       al_nth(int64_t{0}, info),
       al_nth(int64_t{1}, info),
@@ -4437,6 +4454,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
       al_nth(int64_t{3}, info),
       sv_m,
       x16_ok,
+      stk16_allow,
     };
     const auto ir2 = xa_be_a64_peep_run_r6(
       ir1s,
