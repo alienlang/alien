@@ -143,6 +143,42 @@
          (reg (ok (icp/pcloud-icp-point p p (icp/pcloud-identity) 2500 100.0 'none 1.0 0.0 l))))
     (and (fx= (len q1) 2) (fx= (len qb) 32) (= (at reg 1) 2500))))
 
+;; Checks that pcloud-estimate-normals matches pcloud-ransac-plane on one anisotropic tilted surface.
+(def- check-aniso-plane ((pts f64-vec) (axis i64) (l kd/PcloudLimits)) -> bool
+  (let* ((nv (ok (fit/pcloud-estimate-normals pts 4 (f64-vec-make 0 0.0) l)))
+         (pl (at (ok (fit/pcloud-ransac-plane pts 1.0e-12 20 42 l)) 0))
+         (d0 (f64- (at nv 0) (at pl 0)))
+         (d1 (f64- (at nv 1) (at pl 1)))
+         (d2 (f64- (at nv 2) (at pl 2)))
+         (tilt (at nv axis)))
+    (and (f64< (if (f64< d0 0.0) (f64- 0.0 d0) d0) 1.0e-12)
+         (f64< (if (f64< d1 0.0) (f64- 0.0 d1) d1) 1.0e-12)
+         (f64< (if (f64< d2 0.0) (f64- 0.0 d2) d2) 1.0e-12)
+         (f64< tilt -9.9e-5))))
+
+;; Verifies scale-relative 3x3 Jacobi across all 3 off-diagonal pairs (1,2), (0,2), (0,1),
+;; the inner/outer 1e-17 skip thresholds, and degenerate rank-1 sub-1e-150 rejection.
+(def- check-anisotropic-normals ((l kd/PcloudLimits)) -> bool
+  (let* ((p12 (f64-vec-from-list (list -1.0 0.0 0.0 1.0 0.0 0.0 0.0 -2.0e-7 -2.0e-11 0.0 2.0e-7 2.0e-11)))
+         (p02 (f64-vec-from-list (list 0.0 -1.0 0.0 0.0 1.0 0.0 -2.0e-7 0.0 -2.0e-11 2.0e-7 0.0 2.0e-11)))
+         (p01 (f64-vec-from-list (list 0.0 0.0 -1.0 0.0 0.0 1.0 -2.0e-7 -2.0e-11 0.0 2.0e-7 2.0e-11 0.0)))
+         (p-in (f64-vec-from-list (list -1.0 0.0 0.0 1.0 0.0 0.0 0.0 -2.0e-7 -1.0e-23 0.0 2.0e-7 1.0e-23)))
+         (nv-in (ok (fit/pcloud-estimate-normals p-in 4 (f64-vec-make 0 0.0) l)))
+         (ny-in (at nv-in 1))
+         (p-out (f64-vec-from-list (list 1.0 0.0 1.2e-17 -1.0 0.0 -1.2e-17 0.0 1.0 0.0 0.0 -1.0 0.0
+                                         0.0 0.0 0.7071067811865476 0.0 0.0 -0.7071067811865476)))
+         (nv-out (ok (fit/pcloud-estimate-normals p-out 6 (f64-vec-make 0 0.0) l)))
+         (nx-out (at nv-out 0))
+         (deg1 (f64-vec-from-list (list -1.0 0.0 0.0 1.0 0.0 0.0 0.0 -1.0e-150 -1.0e-150 0.0 1.0e-150 1.0e-150)))
+         (deg2 (f64-vec-from-list (list -1.0 0.0 0.0 1.0 0.0 0.0 0.0 -1.0e-78 -1.000000001e-78 0.0 1.0e-78 1.000000001e-78))))
+    (and (check-aniso-plane p12 1 l)
+         (check-aniso-plane p02 0 l)
+         (check-aniso-plane p01 0 l)
+         (f64< ny-in -4.0e-17) (f64> ny-in -6.0e-17)
+         (f64< nx-out -2.0e-17) (f64> nx-out -3.0e-17)
+         (r/err-p (fit/pcloud-estimate-normals deg1 4 (f64-vec-make 0 0.0) l))
+         (r/err-p (fit/pcloud-estimate-normals deg2 4 (f64-vec-make 0 0.0) l)))))
+
 ;; Validates both safe failures and finite Ok values in the seeded corpus, plus O(1)-stack KD-tree and ICP loops.
 (def main () -> str
   (let* ((l (kd/pcloud-default-limits))
@@ -151,7 +187,8 @@
          (_ (match (kd/pcloud-kdtree-build rev-pts l)
               ((r/Ok _) t)
               ((r/Err e) (error (cat "reversed 5000-point kdtree build failed: " e)))))
-         (_ (if (check-wasm-stack-safety l p) t (error "pcloud O(1)-stack regression failed"))))
+         (_ (if (check-wasm-stack-safety l p) t (error "pcloud O(1)-stack regression failed")))
+         (_ (if (check-anisotropic-normals l) t (error "pcloud anisotropic normals regression failed"))))
     (fuzz 0 232 (make-fixture l (ok (kd/pcloud-limits 64 100)) p (xyz 1.0 2.0 3.0)
       (f64-vec-make 12 1.0) (f64-vec-make 0 0.0) (ok (kd/pcloud-kdtree-build p l)) (icp/pcloud-identity)
       (f64/ 0.0 0.0) (f64/ 1.0 0.0) (f64-vec-make 66 0.0)))))

@@ -134,9 +134,25 @@
       (f64+ pv (f64* (f64+ c face) (fi-exp (f64- 0.0 (f64* (f64 n) lg)))))
       (price-loop c face lg (fx+ k 1) n (f64+ pv (f64* c (fi-exp (f64- 0.0 (f64* (f64 k) lg))))))))
 
+  ;; Per-period coupon payment face * coupon / ff without intermediate face * coupon overflow on large face or coupon.
+  (def- coupon-amt ((face f64) (coupon f64) (ff f64)) -> f64
+    (cond
+      ((f64> face 1.0e150) (f64* (f64/ face ff) coupon))
+      ((f64> coupon 1.0e150) (f64* face (f64/ coupon ff)))
+      (t (f64/ (f64* face coupon) ff))))
+
+  ;; Cancellation-free exp(x) - 1 for |x| < 1e-2 (8-term Horner series, < 1 ULP), exact fi-exp(x) - 1 elsewhere.
+  (def- fi-expm1 ((x f64)) -> f64
+    (if (f64< (fabs-m x) 1.0e-2)
+      (f64* x (f64+ 1.0 (f64* x (f64+ 0.5 (f64* x (f64+ 0.16666666666666666
+                (f64* x (f64+ 0.041666666666666664 (f64* x (f64+ 0.008333333333333333
+                  (f64* x (f64+ 0.001388888888888889 (f64* x (f64+ 0.0001984126984126984
+                    (f64* x 2.48015873015873e-05)))))))))))))))
+      (f64- (fi-exp x) 1.0)))
+
   ;; Raw price at a per-period log growth lg = ln(1 + ytm/freq) with zero heap allocations.
   (def- price-at ((face f64) (coupon f64) (lg f64) (n i64) (freq i64)) -> f64
-    (price-loop (f64/ (f64* face coupon) (f64 freq)) face lg 1 n 0.0))
+    (price-loop (coupon-amt face coupon (f64 freq)) face lg 1 n 0.0))
 
   ;; Moment sums over periods 1..n-1 plus maturity n with hoisted inv-f = 1/freq and unboxed fi-exp (bit-exact).
   (def- flows ((c f64) (face f64) (lg f64) (freq f64) (inv-f f64) (k i64) (n i64) (pv f64) (t1 f64) (t2 f64)) -> Flows
@@ -175,7 +191,7 @@
         ((not (and (fin-m ytm) (f64> ytm (f64 (fx- 0 freq))))) (res/Err "bond: yield must be finite and > -freq"))
         (t (let* ((ff (f64 freq))
                   (g (f64+ 1.0 (f64/ ytm ff)))
-                  (m (flows (f64/ (f64* face coupon) ff) face (qm/log1p (f64/ ytm ff)) ff (f64/ 1.0 ff) 1 n 0.0 0.0 0.0))
+                  (m (flows (coupon-amt face coupon ff) face (qm/log1p (f64/ ytm ff)) ff (f64/ 1.0 ff) 1 n 0.0 0.0 0.0))
                   (p (flows-pv m))
                   (mac (f64/ (flows-t1 m) p))
                   (out (make-bondmetrics p mac (f64/ mac g) (f64/ (flows-t2 m) (f64* p (f64* g g))))))
@@ -206,8 +222,8 @@
         ((not (and (f64< price (price-at face coupon -30.0 n freq)) (f64> price (price-at face coupon 30.0 n freq))))
          (res/Err "bond-ytm: price outside the yield bracket"))
         (t (let* ((ff (f64 freq))
-                  (lg (ytm-loop (f64-vec-make 2 0.0) (f64/ (f64* face coupon) ff) face price n ff (qm/log1p (f64/ coupon ff)) -30.0 30.0 0))
-                  (y (f64* ff (f64- (fi-exp lg) 1.0))))
+                  (lg (ytm-loop (f64-vec-make 2 0.0) (coupon-amt face coupon ff) face price n ff (qm/log1p (f64/ coupon ff)) -30.0 30.0 0))
+                  (y (f64* ff (fi-expm1 lg))))
              (if (fin-m y) (res/Ok y) (res/Err "bond-ytm: no convergence")))))))
 
   ;; ---------------------------------------------------------------------------------------------------------------

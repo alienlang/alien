@@ -59,6 +59,83 @@
   (let ((h (ad/ad-hessian f p (ad/ad-limits))))
     (cat (bit (lane? h 0 h00 tol)) (bit (and (lane? h 1 h01 tol) (lane? h 2 h01 tol))) (bit (lane? h 3 h11 tol)))))
 
+;; Quotient (scale * x0) / (scale * x1) through hyper-div or generic hyper-binary 'div.
+(def- hyp-scaled-div ((scale f64) (generic bool)) -> ad/HyperFn
+  (lambda ((v (vec ad/HyperDual))) -> ad/HyperDual
+    (let ((a (ad/hyper-scale scale (at v 0))) (b (ad/hyper-scale scale (at v 1))))
+      (if generic (ad/hyper-binary 'div a b) (ad/hyper-div a b)))))
+
+;; Checks a HyperDual against exact finite expected lanes within relative tolerance tol.
+(def- hyp-eq? ((h ad/HyperDual) (v f64) (d1 f64) (d2 f64) (d12 f64) (tol f64)) -> bool
+  (and (near? (ad/hyperdual-v h) v tol) (near? (ad/hyperdual-d1 h) d1 tol)
+       (near? (ad/hyperdual-d2 h) d2 tol) (near? (ad/hyperdual-d12 h) d12 tol)))
+
+;; True iff a HyperDual is the invalid quiet-NaN sentinel (NaN primal and zero derivative lanes).
+(def- hyp-invalid? ((h ad/HyperDual)) -> bool
+  (let ((v (ad/hyperdual-v h)))
+    (and (not (f64= v v)) (f64= (ad/hyperdual-d1 h) 0.0)
+         (f64= (ad/hyperdual-d2 h) 0.0) (f64= (ad/hyperdual-d12 h) 0.0))))
+
+;; Pins hyper-div zero-denominator, nonfinite-lane, extreme-yv x12/y12, and qr-m 0*Inf / overflow recovery paths.
+(def- check-hyper-div-edges () -> bool
+  (let* ((nan (f64/ 0.0 0.0))
+         (a (f64* 1024.0 4.9406564584124654e-324))
+         (z0 (ad/hyper-div (ad/make-hyperdual 1.0 1.0 1.0 0.0) (ad/make-hyperdual 0.0 1.0 1.0 0.0)))
+         (z1 (ad/hyper-binary 'div (ad/make-hyperdual 1.0 1.0 1.0 0.0) (ad/make-hyperdual 0.0 1.0 1.0 0.0)))
+         (nf1 (ad/hyper-div (ad/make-hyperdual 1.0 nan 0.0 0.0) (ad/make-hyperdual 1.0 0.0 0.0 0.0)))
+         (nf2 (ad/hyper-div (ad/make-hyperdual 1.0 0.0 0.0 nan) (ad/make-hyperdual 1.0 0.0 0.0 0.0)))
+         (nf3 (ad/hyper-div (ad/make-hyperdual 1.0 0.0 0.0 0.0) (ad/make-hyperdual 1.0 0.0 0.0 nan)))
+         (lo (ad/hyper-div (ad/make-hyperdual a (f64* 2.0 a) (f64* 3.0 a) (f64* 5.0 a))
+                           (ad/make-hyperdual a a (f64* 2.0 a) (f64* 4.0 a))))
+         (lo-g (ad/hyper-binary 'div (ad/make-hyperdual a (f64* 2.0 a) (f64* 3.0 a) (f64* 5.0 a))
+                                     (ad/make-hyperdual a a (f64* 2.0 a) (f64* 4.0 a))))
+         (hi (ad/hyper-div (ad/make-hyperdual -5.0e307 -1.0e308 -1.5e308 -1.25e308)
+                           (ad/make-hyperdual -1.0e308 -5.0e307 -1.0e308 -1.5e308)))
+         (nm (ad/hyper-div (ad/make-hyperdual 2.0 4.0 6.0 10.0) (ad/make-hyperdual 2.0 2.0 4.0 8.0)))
+         (zr1 (ad/hyper-div (ad/make-hyperdual 0.0 0.0 0.0 0.0) (ad/make-hyperdual 1.0e-310 1.0 1.0 0.0)))
+         (zr2 (ad/hyper-div (ad/make-hyperdual 0.0 0.0 0.0 0.0) (ad/make-hyperdual 1.0e-310 0.0 0.0 1.0)))
+         (zr3 (ad/hyper-div (ad/make-hyperdual 0.0 0.0 1.0e-310 0.0) (ad/make-hyperdual 1.0e-310 0.0 1.0 0.0)))
+         (zr4 (ad/hyper-div (ad/make-hyperdual 0.0 1.0e-310 0.0 0.0) (ad/make-hyperdual 1.0e-310 1.0 0.0 0.0)))
+         (ov1 (ad/hyper-div (ad/make-hyperdual 1.0e-320 0.0 0.0 0.0) (ad/make-hyperdual 1.0e-310 1.0 1.0 0.0)))
+         (ov2 (ad/hyper-div (ad/make-hyperdual 1.0e-320 0.0 0.0 0.0) (ad/make-hyperdual 1.0e-310 0.0 0.0 1.0)))
+         (ov3 (ad/hyper-div (ad/make-hyperdual 0.0 1.0e-320 0.0 0.0) (ad/make-hyperdual 1.0e-310 0.0 1.0 0.0)))
+         (ov4 (ad/hyper-div (ad/make-hyperdual 0.0 0.0 1.0e-320 0.0) (ad/make-hyperdual 1.0e-310 1.0 0.0 0.0)))
+         (want -9.99988867182689e299))
+    (and (hyp-invalid? z0) (hyp-invalid? z1) (hyp-invalid? nf1) (hyp-invalid? nf2) (hyp-invalid? nf3)
+         (hyp-eq? lo 1.0 1.0 1.0 -2.0 0.0) (hyp-eq? lo-g 1.0 1.0 1.0 -2.0 0.0)
+         (hyp-eq? hi 0.5 0.75 1.0 -0.75 0.0) (hyp-eq? nm 1.0 1.0 1.0 -2.0 0.0)
+         (hyp-eq? zr1 0.0 0.0 0.0 0.0 0.0) (hyp-eq? zr2 0.0 0.0 0.0 0.0 0.0)
+         (hyp-eq? zr3 0.0 0.0 1.0 0.0 0.0) (hyp-eq? zr4 0.0 1.0 0.0 0.0 0.0)
+         (near? (ad/hyperdual-d1 ov1) want 1.0e-12) (near? (ad/hyperdual-d2 ov1) want 1.0e-12)
+         (near? (ad/hyperdual-d12 ov2) want 1.0e-12)
+         (near? (ad/hyperdual-d12 ov3) want 1.0e-12)
+         (near? (ad/hyperdual-d12 ov4) want 1.0e-12))))
+
+;; Pins hyper-div underflowing-r (exact Repro 1 & 2, normal-input subnormal-r mutant) and extreme-scale intermediate recovery.
+(def- check-hyper-div-underflow-edges () -> bool
+  (let* ((rp1 (ad/hyper-div (ad/make-hyperdual 1.0e300 0.0 0.0 0.0) (ad/make-hyperdual 1.0e10 1.0e-320 0.0 0.0)))
+         (rp2 (ad/hyper-div (ad/make-hyperdual 7.0412e252 0.0 0.0 0.0) (ad/make-hyperdual 486.62 0.0 0.0 -6.86e-321)))
+         (sr (ad/hyper-div (ad/make-hyperdual 1.0e290 0.0 0.0 0.0) (ad/make-hyperdual 1.0e150 1.0e-165 0.0 0.0)))
+         (qu (ad/hyper-div (ad/make-hyperdual 1.0e-300 0.0 0.0 0.0) (ad/make-hyperdual 1.0e30 1.0e200 0.0 0.0)))
+         (qo (ad/hyper-div (ad/make-hyperdual 1.0e300 0.0 0.0 0.0) (ad/make-hyperdual 1.0e-20 1.0e-200 0.0 0.0)))
+         (q1o (ad/hyper-div (ad/make-hyperdual 0.0 1.0e300 0.0 0.0) (ad/make-hyperdual 1.0e-20 0.0 1.0e-200 0.0)))
+         (q2u (ad/hyper-div (ad/make-hyperdual 0.0 0.0 1.0e-250 0.0) (ad/make-hyperdual 1.0e100 1.0e250 0.0 0.0)))
+         (qru (ad/hyper-div (ad/make-hyperdual 1.0e-200 0.0 0.0 0.0) (ad/make-hyperdual 1.0 1.0e-200 1.0e250 0.0)))
+         (ayo (ad/hyper-div (ad/make-hyperdual 1.0e308 1.0e308 0.0 0.0) (ad/make-hyperdual 1.0e308 2.0 0.0 0.0))))
+    (and (near? (ad/hyperdual-v rp1) 1.0e290 1.0e-15)
+         (near? (ad/hyperdual-d1 rp1) -9.99988867182683e-41 1.0e-15)
+         (f64= (ad/hyperdual-d2 rp1) 0.0) (f64= (ad/hyperdual-d12 rp1) 0.0)
+         (near? (ad/hyperdual-v rp2) 1.4469606674612633e250 1.0e-15)
+         (f64= (ad/hyperdual-d1 rp2) 0.0) (f64= (ad/hyperdual-d2 rp2) 0.0)
+         (near? (ad/hyperdual-d12 rp2) 2.0391111270939722e-73 5.0e-16)
+         (near? (ad/hyperdual-d1 sr) -1.0e-175 1.0e-15)
+         (f64= (ad/hyperdual-v qu) 0.0) (near? (ad/hyperdual-d1 qu) -1.0e-160 1.0e-15)
+         (near? (ad/hyperdual-d1 qo) -1.0e140 1.0e-15)
+         (near? (ad/hyperdual-d12 q1o) -1.0e140 1.0e-15)
+         (f64= (ad/hyperdual-d2 q2u) 0.0) (near? (ad/hyperdual-d12 q2u) -1.0e-200 1.0e-15)
+         (f64= (ad/hyperdual-d1 qru) 0.0) (near? (ad/hyperdual-d12 qru) 2.0e-150 1.0e-15)
+         (hyp-eq? ayo 1.0 1.0 0.0 0.0 1.0e-15))))
+
 ;; References computed with 80-digit decimal arithmetic from the exact binary64 inputs.
 (def main () -> str
   (let* ((s 4.9406564584124654e-324) (c 0.7071067811865476)
@@ -76,7 +153,12 @@
                     (let ((d1 (ad/dual-div (ad/make-dual 1.0e-315 1.0e-315) (ad/make-dual 1.0e-315 0.0)))
                           (d2 (ad/dual-div (ad/make-dual 1.0e-315 1.0) (ad/make-dual 1.0e-315 1.0))))
                       (cat (bit (and (near? (ad/dual-val d1) 1.0 1.0e-15) (near? (ad/dual-dot d1) 1.0 1.0e-15)))
-                           (bit (and (near? (ad/dual-val d2) 1.0 1.0e-15) (f64= (ad/dual-dot d2) 0.0))))))))
-    (if (equal bits "11111111111111111111111111")
+                           (bit (and (near? (ad/dual-val d2) 1.0 1.0e-15) (f64= (ad/dual-dot d2) 0.0)))))
+                    (hess3 (hyp-scaled-div 1.0e200 nil) (pt 1.0 1.0) 0.0 -1.0 2.0 1.0e-15)
+                    (hess3 (hyp-scaled-div 1.0e-200 nil) (pt 1.0 1.0) 0.0 -1.0 2.0 1.0e-15)
+                    (hess3 (hyp-scaled-div 1.0e-320 t) (pt 1.0 1.0) 0.0 -1.0 2.0 1.0e-15)
+                    (bit (check-hyper-div-edges))
+                    (bit (check-hyper-div-underflow-edges)))))
+    (if (equal bits "1111111111111111111111111111111111111")
       (cat "AUTODIFF_SUBNORMAL_OK checks=26 ALL_TESTS_PASSED")
       (cat "AUTODIFF_SUBNORMAL_FAIL " bits))))
