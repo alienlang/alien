@@ -379,7 +379,7 @@
                                                 (fx= (u8-vec-len y63) 3072)
                                                 (fx= (u8-vec-len u63) 768)
                                                 (fx= (u8-vec-len v63) 768)
-                                                (fx= (u8-vec-sum y63 0 3072 0) 370240)
+                                                (fx= (u8-vec-sum y63 0 3072 0) 370194)
                                                 (fx= (u8-vec-sum u63 0 768 0) 105491)
                                                 (fx= (u8-vec-sum v63 0 768 0) 95513)
                                                 (not (u8-vec-eq ey63 y63 0 3072)))))))))
@@ -777,20 +777,115 @@
                    (chk (and (fx<= (len bs) 1200) (fx<= sse (fx* (fx* 256 128) 6)))))))))))
     (fx+ f-drift (fx+ f-i4 f-str))))
 
+;; Parses VP8 Partition 0 header (lf-level, sharpness) pair, or (-1 . -1) on error.
+(def- webp-hdr-lf-pair ((bs str)) -> (pair i64 i64)
+  (let* ((vsz (read-u32le bs 16))
+         (norm (tbl/vp8-norm-shift)))
+    (match (bd/bool-init bs 30 (fx+ 20 vsz))
+      ((res/Err _) (cons -1 -1))
+      ((res/Ok dec0)
+       (let* ((r0 (bd/bool-get-value dec0 4 norm))
+              (r1 (bd/bool-get-value (cdr r0) 6 norm))
+              (r2 (bd/bool-get-value (cdr r1) 3 norm)))
+         (cons (car r1) (car r2)))))))
+
+;; Builds a smooth 128x128 RGB8 gradient (low AC energy, smooth transitions) for adaptive LPF testing.
+(def- make-smooth-grad-loop! ((w i64) (h i64) (x i64) (y i64) (buf !u8-vec)) -> u8-vec
+  (cond
+    ((fx>= y h) buf)
+    ((fx>= x w) (make-smooth-grad-loop! w h 0 (fx+ y 1) buf))
+    (t (let* ((off (fx* (fx+ (fx* y w) x) 3))
+              (r (fx+ 60 (fxshr (fx+ x y) 1)))
+              (g (fx+ 80 (fxshr x 1)))
+              (b (fx+ 100 (fxshr y 1)))
+              ((b1 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set buf off r) (fx+ off 1) g) (fx+ off 2) b)))
+         (make-smooth-grad-loop! w h (fx+ x 1) y b1)))))
+
+;; Builds a bimodal 128x128 RGB8 UI/text frame (flat white background + crisp 1-2px dark strokes).
+(def- make-bimodal-ui-loop! ((w i64) (h i64) (x i64) (y i64) (buf !u8-vec)) -> u8-vec
+  (cond
+    ((fx>= y h) buf)
+    ((fx>= x w) (make-bimodal-ui-loop! w h 0 (fx+ y 1) buf))
+    (t (let* ((off (fx* (fx+ (fx* y w) x) 3))
+              (in-box (and (fx>= y 32) (fx< y 96) (fx>= x 16) (fx< x 112)))
+              (stroke (and in-box (or (fx= (fxand y 7) 1) (and (fx= (fxand x 5) 1) (fx< (fxand y 7) 5)))))
+              (v (if stroke 24 248))
+              ((b1 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set buf off v) (fx+ off 1) v) (fx+ off 2) v)))
+         (make-bimodal-ui-loop! w h (fx+ x 1) y b1)))))
+
+;; Builds a dense high-detail 128x128 RGB8 textured frame (high AC density, zero skipped MBs).
+(def- make-dense-tex-loop! ((w i64) (h i64) (x i64) (y i64) (buf !u8-vec)) -> u8-vec
+  (cond
+    ((fx>= y h) buf)
+    ((fx>= x w) (make-dense-tex-loop! w h 0 (fx+ y 1) buf))
+    (t (let* ((off (fx* (fx+ (fx* y w) x) 3))
+              (h1 (fxand (fx* (fx+ (fx* x 37) (fx* y 73)) 131) 255))
+              (r (fxand (fx+ (fx* (fxand (fx+ x y) 3) 40) (fxshr h1 1)) 255))
+              (g (fxand (fx+ (fx* (fxand (fx- x y) 3) 45) (fxshr h1 2)) 255))
+              (b (fxand (fx+ (fx* (fxand x 3) 35) (fxshr h1 1)) 255))
+              ((b1 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set buf off r) (fx+ off 1) g) (fx+ off 2) b)))
+         (make-dense-tex-loop! w h (fx+ x 1) y b1)))))
+
+;; Verifies genuine content-adaptive (lf-level, sharpness) at the same q=75 across smooth, bimodal UI, and dense texture frames.
+(def- test-adaptive-lpf-content () -> i64
+  (let* ((sm-im (match (img/image-make 128 128 3 8 (make-smooth-grad-loop! 128 128 0 0 (u8-vec-make (fx* 16384 3) 0)))
+                  ((res/Ok im) im) ((res/Err e) (error e))))
+         (ui-im (match (img/image-make 128 128 3 8 (make-bimodal-ui-loop! 128 128 0 0 (u8-vec-make (fx* 16384 3) 0)))
+                  ((res/Ok im) im) ((res/Err e) (error e))))
+         (dn-im (match (img/image-make 128 128 3 8 (make-dense-tex-loop! 128 128 0 0 (u8-vec-make (fx* 16384 3) 0)))
+                  ((res/Ok im) im) ((res/Err e) (error e))))
+         (f-drift (fx+ (check-prefilter-zero-drift sm-im 75)
+                       (fx+ (check-prefilter-zero-drift ui-im 75)
+                            (check-prefilter-zero-drift dn-im 75))))
+         (f-adapt
+           (match (enc/webp-encode-vp8 sm-im 75)
+             ((res/Err _) 1)
+             ((res/Ok bs-sm)
+              (match (enc/webp-encode-vp8 ui-im 75)
+                ((res/Err _) 1)
+                ((res/Ok bs-ui)
+                 (match (enc/webp-encode-vp8 dn-im 75)
+                   ((res/Err _) 1)
+                   ((res/Ok bs-dn)
+                    (let* ((p-sm (webp-hdr-lf-pair bs-sm))
+                           (p-ui (webp-hdr-lf-pair bs-ui))
+                           (p-dn (webp-hdr-lf-pair bs-dn))
+                           (f-dec (fx+ (match (webp/webp-decode bs-sm) ((res/Ok _) 0) ((res/Err _) 1))
+                                       (fx+ (match (webp/webp-decode bs-ui) ((res/Ok _) 0) ((res/Err _) 1))
+                                            (match (webp/webp-decode bs-dn) ((res/Ok _) 0) ((res/Err _) 1)))))
+                           ;; Explicit sharpness override must be preserved verbatim even with auto filter-strength=-1.
+                           (o-sh (enc/vp8encopts-with-sharpness (enc/vp8-enc-default-opts) 5))
+                           (f-sh (match (enc/webp-encode-vp8-opts sm-im o-sh)
+                                   ((res/Ok bs-e) (chk (fx= (cdr (webp-hdr-lf-pair bs-e)) 5)))
+                                   ((res/Err _) 1))))
+                      (fx+ (fx+ f-dec f-sh)
+                           (chk (and (fx> (car p-sm) (car p-ui))
+                                     (fx= (cdr p-sm) 0)
+                                     (fx= (cdr p-ui) 3)
+                                     (fx>= (cdr p-dn) 1)
+                                     (not (fx= (car p-dn) (car p-ui)))))))))))))))
+    (fx+ f-drift f-adapt)))
+
 ;; Verifies adaptive/explicit loop-filter header levels, u8-vec ch=1/3/4 entrypoints, wide-strip cdst>65535, and negative guards.
 (def- test-lpf-and-u8-entrypoints () -> i64
   (let* ((im (make-synth-rgb 65 49))
          (gim (make-gray-ramp 65 49))
-         ;; Adaptive loop-filter header levels: q=100/95 -> 0, q=75 -> 14, q=50 -> 28; explicit 0 -> 0, 37 -> 37.
+         ;; Adaptive loop-filter header levels: q=100/95 -> 0, q=50 > q=75 > 0; explicit 0 -> 0, 37 -> 37.
          (f-lf
            (fx+ (match (enc/webp-encode-vp8 im 100) ((res/Ok bs) (chk (fx= (webp-hdr-lf-level bs) 0))) ((res/Err _) 1))
                 (fx+ (match (enc/webp-encode-vp8 im 95) ((res/Ok bs) (chk (fx= (webp-hdr-lf-level bs) 0))) ((res/Err _) 1))
-                     (fx+ (match (enc/webp-encode-vp8 im 75) ((res/Ok bs) (chk (fx= (webp-hdr-lf-level bs) 14))) ((res/Err _) 1))
-                          (fx+ (match (enc/webp-encode-vp8 im 50) ((res/Ok bs) (chk (fx= (webp-hdr-lf-level bs) 28))) ((res/Err _) 1))
-                               (fx+ (match (enc/webp-encode-vp8-opts im (enc/vp8encopts-with-filter-strength (enc/vp8-enc-default-opts) 0))
-                                      ((res/Ok bs) (chk (fx= (webp-hdr-lf-level bs) 0))) ((res/Err _) 1))
-                                    (match (enc/webp-encode-vp8-opts im (enc/vp8encopts-with-filter-strength (enc/vp8-enc-default-opts) 37))
-                                      ((res/Ok bs) (chk (fx= (webp-hdr-lf-level bs) 37))) ((res/Err _) 1))))))))
+                     (fx+ (match (enc/webp-encode-vp8 im 75)
+                            ((res/Err _) 1)
+                            ((res/Ok bs75)
+                             (match (enc/webp-encode-vp8 im 50)
+                               ((res/Err _) 1)
+                               ((res/Ok bs50)
+                                (let ((l75 (webp-hdr-lf-level bs75)) (l50 (webp-hdr-lf-level bs50)))
+                                  (chk (and (fx> l75 0) (fx<= l75 63) (fx> l50 l75) (fx<= l50 63))))))))
+                          (fx+ (match (enc/webp-encode-vp8-opts im (enc/vp8encopts-with-filter-strength (enc/vp8-enc-default-opts) 0))
+                                 ((res/Ok bs) (chk (fx= (webp-hdr-lf-level bs) 0))) ((res/Err _) 1))
+                               (match (enc/webp-encode-vp8-opts im (enc/vp8encopts-with-filter-strength (enc/vp8-enc-default-opts) 37))
+                                 ((res/Ok bs) (chk (fx= (webp-hdr-lf-level bs) 37))) ((res/Err _) 1)))))))
          ;; u8-vec ch=1, ch=3, ch=4 bit-exact parity with Image entrypoints (odd width 65x49).
          (rgb (img/image-bytes im))
          (rgba (rgb-to-rgba-var! rgb 0 (fx* 65 49) (u8-vec-make (fx* (fx* 65 49) 4) 0)))
@@ -916,7 +1011,9 @@
          (f4 (test-prefilter-drift-oracle))
          (f5 (fx+ (test-formats-and-cat) (test-adaptive-skip-and-odd-widths)))
          (f6 (fx+ (test-caps-and-negatives) (test-vp8-enc-entry-guards)))
-         (f7 (fx+ (test-i4x4-and-stripes) (fx+ (test-lpf-and-u8-entrypoints) (test-skip-i4-and-p0-guard))))
+         (f7 (fx+ (test-i4x4-and-stripes)
+                  (fx+ (test-adaptive-lpf-content)
+                       (fx+ (test-lpf-and-u8-entrypoints) (test-skip-i4-and-p0-guard)))))
          (tot (fx+ (fx+ f1 f2) (fx+ (fx+ f3 f4) (fx+ f5 (fx+ f6 f7))))))
     (if (fx= tot 0)
       "MEDIA_WEBP_VP8_ENC_OK"
