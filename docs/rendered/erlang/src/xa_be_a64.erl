@@ -167,9 +167,12 @@ xa_be_a64_fn_lbl(Fname, FnLblMap) ->
         true -> nil;
         false -> maps:get(Fname, FnLblMap, nil)
     end,
-    case (H =:= nil orelse H =:= []) of
-        true -> ("xfn_" ++ Fname);
-        false -> al_nth(0, H)
+    case (not (H =:= nil orelse H =:= [])) of
+        true -> al_nth(0, H);
+        false -> case (is_list(Fname) andalso (al_len(Fname) >= 4) andalso al_truthy(string_eq_at(Fname, 0, "xfn_"))) of
+            true -> Fname;
+            false -> ("xfn_" ++ Fname)
+        end
     end.
 
 %% Tail-recursively copy elements of a vector into a list.

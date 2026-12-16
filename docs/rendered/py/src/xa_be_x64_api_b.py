@@ -604,16 +604,19 @@ def xa_be_x64_ipra_ins_mask(ins, own, lbl_m):
         return 0
     elif al_equal(__xar_case_k, 18) or al_equal(__xar_case_k, 19) or al_equal(__xar_case_k, 57):
         return al_wrap((1 << (nth(1, ins) & 63)))
+    elif al_equal(__xar_case_k, 81) or al_equal(__xar_case_k, 151) or al_equal(__xar_case_k, 210) or al_equal(__xar_case_k, 211):
+        return (65536 | xa_be_x64_lv_straight_rw_mask(ins))
+    elif al_equal(__xar_case_k, 168):
+        return 65536
     elif al_equal(__xar_case_k, 79) or al_equal(__xar_case_k, 92):
         return -1
     else:
         return xa_be_x64_ccw_ins_gpr_mask(ins)
 
-# Union of the instruction masks of `ir` restricted to the caller-saved GPRs (callee-saved ones are restored by
-# every function's own frame), or -1 as soon as one instruction is unknown.
+# Union of the instruction masks of `ir` restricted to caller-saved GPRs + bit 16 (XMM clobber flag), or -1 if unknown.
 def xa_be_x64_ipra_ir_mask(ir, own, lbl_m, acc):
     if (ir is None):
-        return (acc & 4039)
+        return (acc & 69575)
     else:
         m = xa_be_x64_ipra_ins_mask(head(ir), own, lbl_m)
         if (m < 0):
@@ -691,17 +694,47 @@ def xa_be_x64_ipra_apply_insts(insts, j, n, minsts, ipra_m, valtbl):
         mi = al_vec_ref(minsts, j)
         mask = xa_be_x64_ipra_site_mask(xa_air_v_inst_at(insts, j), mi, ipra_m, valtbl)
         return xa_be_x64_ipra_apply_insts(insts, al_wrap((j + 1)), n, (
-            vec_set(
-                minsts,
-                j,
-                xa_air_ra_mk_minst(
-                    mi[0],
-                    mi[1],
-                    mi[2],
-                    cons("flags", xa_be_x64_ipra_mask_names([0, 1, 2, 6, 7, 8, 9, 10], mask, None)),
-                    0
-                )
-            )
+            (
+                lambda gprs:
+                    vec_set(
+                        minsts,
+                        j,
+                        xa_air_ra_mk_minst(
+                            mi[0],
+                            mi[1],
+                            mi[2],
+                            cons(
+                                "flags",
+                                (
+                                    gprs
+                                    if al_num_eq((mask & 65536), 0)
+                                    else xa_append_fast(
+                                        gprs,
+                                        [
+                                            "xmm0",
+                                            "xmm1",
+                                            "xmm2",
+                                            "xmm3",
+                                            "xmm4",
+                                            "xmm5",
+                                            "xmm6",
+                                            "xmm7",
+                                            "xmm8",
+                                            "xmm9",
+                                            "xmm10",
+                                            "xmm11",
+                                            "xmm12",
+                                            "xmm13",
+                                            "xmm14",
+                                            "xmm15"
+                                        ]
+                                    )
+                                )
+                            ),
+                            0
+                        )
+                    )
+            )(xa_be_x64_ipra_mask_names([0, 1, 2, 6, 7, 8, 9, 10], mask, None))
             if (mask >= 0)
             else minsts
         ), ipra_m, valtbl)
@@ -2889,7 +2922,7 @@ def xa_be_x64_compile_fn_legalized_b(air_l_fn0, fn_lbl_map, data_map, cmod, fast
             use_cnt_m = xa_be_x64_count_fn_uses(blks, nblks, vmap, al_len(xa_air_ra_mfn_vregs(mfn)))
             bjoin_m = xa_be_x64_map_or_nil(xa_be_x64_build_bool_joins(blks, 0, nblks, use_cnt_m, {}))
             emit_ord0 = xa_be_x64_partition_cold_order_ex(xa_air_ra_res_order(ra_res), blks, bjoin_m, None, None)
-            emit_ord = xa_be_x64_r3_latch_fallthrough(emit_ord0, blks, air_l_fn)
+            emit_ord = xa_be_x64_r3_latch_fallthrough(xa_be_x64_order_shallow_dag(emit_ord0, blks, air_l_fn), blks, air_l_fn)
             leaf_plan = xa_be_leaf_c_abi_plan(data_map)
             xcands = (
                 [5, 4, 3, 2, 1, 0]

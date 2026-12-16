@@ -289,7 +289,7 @@ def xa_inst_size(ins, pos):
             return 7
         else:
             return 6
-    elif al_equal(__xar_case_k, 163):
+    elif al_equal(__xar_case_k, 56) or al_equal(__xar_case_k, 163):
         if ((nth(1, ins) >= 8) or (nth(2, ins) >= 8)):
             return 3
         else:
@@ -299,7 +299,7 @@ def xa_inst_size(ins, pos):
             return 3
         else:
             return 2
-    elif al_equal(__xar_case_k, 1) or al_equal(__xar_case_k, 22) or al_equal(__xar_case_k, 23) or al_equal(__xar_case_k, 24) or al_equal(__xar_case_k, 25) or al_equal(__xar_case_k, 26) or al_equal(__xar_case_k, 27) or al_equal(__xar_case_k, 28) or al_equal(__xar_case_k, 29) or al_equal(__xar_case_k, 30) or al_equal(__xar_case_k, 55) or al_equal(__xar_case_k, 56) or al_equal(__xar_case_k, 57) or al_equal(__xar_case_k, 58) or al_equal(__xar_case_k, 61) or al_equal(__xar_case_k, 62) or al_equal(__xar_case_k, 63) or al_equal(__xar_case_k, 64) or al_equal(__xar_case_k, 65) or al_equal(__xar_case_k, 66) or al_equal(__xar_case_k, 67) or al_equal(__xar_case_k, 182) or al_equal(__xar_case_k, 244):
+    elif al_equal(__xar_case_k, 1) or al_equal(__xar_case_k, 22) or al_equal(__xar_case_k, 23) or al_equal(__xar_case_k, 24) or al_equal(__xar_case_k, 25) or al_equal(__xar_case_k, 26) or al_equal(__xar_case_k, 27) or al_equal(__xar_case_k, 28) or al_equal(__xar_case_k, 29) or al_equal(__xar_case_k, 30) or al_equal(__xar_case_k, 55) or al_equal(__xar_case_k, 57) or al_equal(__xar_case_k, 58) or al_equal(__xar_case_k, 61) or al_equal(__xar_case_k, 62) or al_equal(__xar_case_k, 63) or al_equal(__xar_case_k, 64) or al_equal(__xar_case_k, 65) or al_equal(__xar_case_k, 66) or al_equal(__xar_case_k, 67) or al_equal(__xar_case_k, 182) or al_equal(__xar_case_k, 244):
         return 3
     else:
         return xa_x64_mir_unknown_err(head(ins))
@@ -1134,11 +1134,15 @@ def xa_enc_jcc_dst(cc, lbl, dst, vaddr, acc):
 def xa_enc_jcc_raw(cc, lbl, vaddr, lbls, acc):
     return xa_enc_jcc_dst(cc, lbl, xa_lookup_label(lbl, lbls), vaddr, acc)
 
-# Encode a 32-bit zero-extending mov r32, r32 (REX 0x89 ModRM).
+# Encode a 32-bit zero-extending mov r32, r32 (optional REX 0x89 ModRM; omits REX when both regs < 8).
 def xa_enc_movrr32_raw(dst, src, acc):
-    rex = xa_rex(0, xa_reg_hi(src), 0, xa_reg_hi(dst))
+    r = xa_reg_hi(src)
+    b = xa_reg_hi(dst)
     mrm = xa_modrm(3, xa_reg_lo(src), xa_reg_lo(dst))
-    return cons(xa_pk3(rex, 137, mrm), acc)
+    if al_num_eq((r | b), 0):
+        return cons(xa_pk2(137, mrm), acc)
+    else:
+        return cons(xa_pk3(xa_rex(0, r, 0, b), 137, mrm), acc)
 
 # Emit a 32-bit XOR with only the REX bits needed to address extended registers.
 def xa_enc_xorrr32_raw(dst, src, acc):

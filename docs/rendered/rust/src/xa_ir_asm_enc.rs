@@ -365,7 +365,7 @@ pub fn xa_inst_size(ins: Val, pos: Val) -> Val {
                 6
             }
         }
-        163 => {
+        56 | 163 => {
             if ((nth(1, ins) >= 8) || (nth(2, ins) >= 8)) {
                 3
             } else {
@@ -379,7 +379,7 @@ pub fn xa_inst_size(ins: Val, pos: Val) -> Val {
                 2
             }
         }
-        1 | 22 | 23 | 24 | 25 | 26 | 27 | 28 | 29 | 30 | 55 | 56 | 57 | 58 | 61 | 62 | 63 | 64 | 65 | 66 | 67 | 182 | 244 => {
+        1 | 22 | 23 | 24 | 25 | 26 | 27 | 28 | 29 | 30 | 55 | 57 | 58 | 61 | 62 | 63 | 64 | 65 | 66 | 67 | 182 | 244 => {
             3
         }
         _ => {
@@ -1797,11 +1797,16 @@ pub fn xa_enc_jcc_raw(cc: Val, lbl: Val, vaddr: Val, lbls: Val, acc: Val) -> Val
     xa_enc_jcc_dst(cc, lbl, xa_lookup_label(lbl, lbls), vaddr, acc)
 }
 
-/// Encode a 32-bit zero-extending mov r32, r32 (REX 0x89 ModRM).
+/// Encode a 32-bit zero-extending mov r32, r32 (optional REX 0x89 ModRM; omits REX when both regs < 8).
 pub fn xa_enc_movrr32_raw(dst: Val, src: Val, acc: Val) -> Val {
-    let rex = xa_rex(0, xa_reg_hi(src), 0, xa_reg_hi(dst));
+    let r = xa_reg_hi(src);
+    let b = xa_reg_hi(dst);
     let mrm = xa_modrm(3, xa_reg_lo(src), xa_reg_lo(dst));
-    cons(xa_pk3(rex, 137, mrm), acc)
+    if ((r | b) == 0) {
+        cons(xa_pk2(137, mrm), acc)
+    } else {
+        cons(xa_pk3(xa_rex(0, r, 0, b), 137, mrm), acc)
+    }
 }
 
 /// Emit a 32-bit XOR with only the REX bits needed to address extended registers.

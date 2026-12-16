@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 247 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 246 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -360,9 +360,9 @@ pub fn xa_air_rt_s_elim_mmio_align(fs: Val, len_nm: Val) -> Val {
     xa_air_rt_s_elim_ones(fs, vec![concat("xa-s-al4-", len_nm), concat("xa-s-al8-", len_nm)])
 }
 
-/// Forgets atom x (and any derived `xa-s-sar-*-<x>` and MMIO-alignment atoms when x is a slice length), keeping implied facts.
+/// Forgets atom x (and any derived `xa-s-sum|*`, `xa-s-sar-*`, and MMIO-alignment atoms), keeping implied facts.
 pub fn xa_air_rt_s_elim(fs: Val, x: Val) -> Val {
-    let fs1 = xa_air_rt_s_elim_one(fs, x);
+    let fs1 = xa_air_rt_s_elim_one(xa_air_rt_s_elim_sums(fs, x), x);
     if ((x.len() >= 9) &&
         ((&x[0..9] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "xa-s-len-")) {
         xa_air_rt_s_elim_mmio_align(xa_air_rt_s_elim_ones(fs1, xa_air_rt_s_sar_atoms_for(xa_air_rt_s_atoms(fs1, None), x, None)), x)
@@ -812,15 +812,12 @@ pub fn xa_air_rt_s_rel_p(a: Val, env: Val) -> Val {
             true
         } else {
             if ((a.len() >= 9) &&
-                    ((&a[0..9] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "xa-s-len-")) {
+                    (((&a[0..9] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "xa-s-len-") ||
+                        ((&a[0..9] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "xa-s-sar-") ||
+                        ((&a[0..9] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "xa-s-sum|"))) {
                 true
             } else {
-                if ((a.len() >= 9) &&
-                        ((&a[0..9] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "xa-s-sar-")) {
-                    true
-                } else {
-                    xa_sb_has_p(a, rel)
-                }
+                xa_sb_has_p(a, rel)
             }
         }
     }
@@ -923,7 +920,7 @@ pub fn xa_air_rt_s_lin_atom(x: Val, env: Val) -> Val {
             None
         }
     } else {
-        None
+        xa_air_rt_s_lin_sum_atom(x, env)
     }
 }
 
@@ -1021,32 +1018,28 @@ pub fn xa_air_rt_s_cmp_facts_lin(op: Val, a: Val, b: Val, pol: Val, env: Val, fs
     let la = xa_air_rt_s_rel_lin(a, env, fs_2);
     let lb = xa_air_rt_s_rel_lin(b, env, fs_2);
     let z = cons(xa_air_rt_s_zero(), 0);
-    if al_eq(op, sym("<")) {
-        if al_truthy(&(pol)) {
+    xa_air_rt_s_post_cmp_sums(
+        la,
+        lb,
+        (if al_eq(op, sym("<")) { if al_truthy(&(pol)) {
             xa_air_rt_s_fact_lin(fs_2, la, lb, -1)
         } else {
             xa_air_rt_s_fact_lin(fs_2, lb, la, 0)
-        }
-    } else if al_eq(op, sym("<=")) {
-        if al_truthy(&(pol)) {
+        } } else { (if al_eq(op, sym("<=")) { if al_truthy(&(pol)) {
             xa_air_rt_s_fact_lin(fs_2, la, lb, 0)
         } else {
             xa_air_rt_s_fact_lin(fs_2, lb, la, -1)
-        }
-    } else if ((al_eq(op, sym("=")) && al_truthy(&(pol))) || (al_eq(op, sym("!=")) && (!al_truthy(&(pol))))) {
-        xa_air_rt_s_fact_lin(xa_air_rt_s_fact_lin(fs_2, la, lb, 0), lb, la, 0)
-    } else if (al_eq(op, sym("u<")) || al_eq(op, sym("u<="))) {
-        let strict = (if al_eq(op, sym("u<")) { -1 } else { 0 });
-        if (al_truthy(&(pol)) && al_truthy(&(xa_air_rt_s_nonneg_p(fs_2, lb)))) {
-            xa_air_rt_s_fact_lin(xa_air_rt_s_fact_lin(fs_2, z, la, 0), la, lb, strict)
-        } else if ((!al_truthy(&(pol))) && al_truthy(&(xa_air_rt_s_nonneg_p(fs_2, la)))) {
-            xa_air_rt_s_fact_lin(xa_air_rt_s_fact_lin(fs_2, z, lb, 0), lb, la, (-1 - strict))
-        } else {
-            fs_2
-        }
-    } else {
-        fs_2
-    }
+        } } else { (if ((al_eq(op, sym("=")) && al_truthy(&(pol))) || (al_eq(op, sym("!=")) && (!al_truthy(&(pol))))) { xa_air_rt_s_fact_lin(xa_air_rt_s_fact_lin(fs_2, la, lb, 0), lb, la, 0) } else { (if (al_eq(op, sym("u<")) || al_eq(op, sym("u<="))) { {
+            let strict = (if al_eq(op, sym("u<")) { -1 } else { 0 });
+            if (al_truthy(&(pol)) && al_truthy(&(xa_air_rt_s_nonneg_p(fs_2, lb)))) {
+                xa_air_rt_s_fact_lin(xa_air_rt_s_fact_lin(fs_2, z, la, 0), la, lb, strict)
+            } else if ((!al_truthy(&(pol))) && al_truthy(&(xa_air_rt_s_nonneg_p(fs_2, la)))) {
+                xa_air_rt_s_fact_lin(xa_air_rt_s_fact_lin(fs_2, z, lb, 0), lb, la, (-1 - strict))
+            } else {
+                fs_2
+            }
+        } } else { fs_2 }) }) }) })
+    )
 }
 
 /// Adds the facts implied by bool condition c evaluating to pol (and/or/not follow short-circuit order).
@@ -1386,7 +1379,11 @@ pub fn xa_air_rt_s_assign(fs: Val, x: Val, e: Val, env: Val) -> Val {
         let l = xa_air_rt_s_rel_lin(e, env, fs);
         let sbs = (if l.is_none() { xa_air_rt_s_sar_bounds(fs, e, env) } else { None });
         let next = xa_air_rt_s_sar_add_bounds(xa_air_rt_s_assign_lin(fs, x, l), x, sbs);
-        let hi = (if l.is_none() { xa_air_rt_s_unsigned_upper(e, env, fs) } else { None });
+        let hi = if (l.is_none() || al_truthy(&(xa_air_rt_s_sum_atom_p(head(l))))) {
+            xa_air_rt_s_unsigned_upper(e, env, fs)
+        } else {
+            None
+        };
         if hi.is_none() {
             next
         } else {
@@ -1397,10 +1394,10 @@ pub fn xa_air_rt_s_assign(fs: Val, x: Val, e: Val, env: Val) -> Val {
 
 /// Facts after local x takes the value lin l = (atom . k) (or an unknown value when l is nil).
 pub fn xa_air_rt_s_assign_lin(fs: Val, x: Val, l: Val) -> Val {
-    if l.is_none() {
+    if (l.is_none() || al_truthy(&(xa_air_rt_s_sum_has_p(head(l), x)))) {
         xa_air_rt_s_elim(fs, x)
     } else if (head(l) == x) {
-        xa_air_rt_s_shift(fs, x, tail(l), None)
+        xa_air_rt_s_shift(xa_air_rt_s_elim_sums(fs, x), x, tail(l), None)
     } else {
         let fs1 = xa_air_rt_s_elim(fs, x);
         xa_air_rt_s_fact_add(xa_air_rt_s_fact_add(fs1, x, head(l), tail(l)), head(l), x, (0 - tail(l)))
@@ -1414,7 +1411,8 @@ pub fn xa_air_rt_s_check_mode(idx: Val, sl: Val, w: Val, env: Val, fs: Val) -> V
     let lo = xa_air_rt_s_nonneg_p(fs, l);
     let hi = (if (!l.is_none()) { xa_air_rt_s_prove(fs, head(l), n, (0 - (tail(l) + w))) } else { None });
     if ((al_truthy(&(lo)) && al_truthy(&(hi))) ||
-        al_truthy(&(xa_air_rt_s_scaled_inbounds_p(idx, n, w, env, fs)))) {
+        al_truthy(&(xa_air_rt_s_scaled_inbounds_p(idx, n, w, env, fs))) ||
+        al_truthy(&(xa_air_rt_s_sum_inbounds_p(idx, n, w, env, fs)))) {
         sym("none")
     } else if al_truthy(&(hi)) {
         sym("neg")
@@ -1436,17 +1434,16 @@ pub fn xa_air_rt_s_small_top_p(fs: Val, l: Val, w: Val) -> Val {
     ((!u.is_none()) && ((u + (tail(l) + w)) <= 4611686018427387904))
 }
 
-/// Keeps the facts of cands that still follow from fs.
+/// Keeps the facts of cands that still follow from fs, weakening failing strict bounds (k < 0) to 0 when provable.
 pub fn xa_air_rt_s_provable(fs: Val, cands: Val, acc: Val) -> Val {
     if cands.is_none() {
         reverse(acc)
     } else {
         let c = head(cands);
-        xa_air_rt_s_provable(fs, tail(cands), if al_truthy(&(xa_air_rt_s_prove(fs, nth(0, c), nth(1, c), nth(2, c)))) {
-            cons(c, acc)
-        } else {
-            acc
-        })
+        let a = nth(0, c);
+        let b = nth(1, c);
+        let k = nth(2, c);
+        xa_air_rt_s_provable(fs, tail(cands), (if al_truthy(&(xa_air_rt_s_prove(fs, a, b, k))) { cons(c, acc) } else { (if ((k < 0) && al_truthy(&(xa_air_rt_s_prove(fs, a, b, 0)))) { cons(vec![a, b, 0], acc) } else { acc }) }))
     }
 }
 
@@ -2192,7 +2189,22 @@ pub fn xa_air_rt_s_stmts(xs: Val, env: Val, fs: Val, brk: Val, acc: Val, exits: 
     } else {
         let ys = xa_air_rt_s_bl_ret_pair(xs, env);
         let r = xa_air_rt_s_stmt(head(ys), env, fs, brk);
-        xa_air_rt_s_stmts(tail(ys), env, (if al_truthy(&(nth(2, r))) { fs } else { nth(1, r) }), nth(3, r), cons(nth(0, r), acc), (if al_truthy(&(exits)) { exits } else { nth(2, r) }))
+        if ((!(al_truthy(&(nth(2, r))))) &&
+            pairp(head(ys)) &&
+            al_eq(head(head(ys)), sym("while")) &&
+            pairp(tail(ys)) &&
+            pairp(head(tail(ys))) &&
+            al_eq(head(head(tail(ys))), sym("if"))) {
+            let r2 = xa_air_rt_s_stmt(head(tail(ys)), env, nth(1, r), nth(3, r));
+            let fs2 = if al_truthy(&(nth(2, r2))) {
+                nth(1, r)
+            } else {
+                xa_air_rt_s_while_nonzero_trip(head(ys), head(tail(ys)), fs, nth(1, r2))
+            };
+            xa_air_rt_s_stmts(tail(tail(ys)), env, fs2, nth(3, r2), cons(nth(0, r2), cons(nth(0, r), acc)), (if al_truthy(&(exits)) { exits } else { nth(2, r2) }))
+        } else {
+            xa_air_rt_s_stmts(tail(ys), env, (if al_truthy(&(nth(2, r))) { fs } else { nth(1, r) }), nth(3, r), cons(nth(0, r), acc), (if al_truthy(&(exits)) { exits } else { nth(2, r) }))
+        }
     }
 }
 
@@ -2264,8 +2276,7 @@ fn xa_air_rt_s_match_add_cmp(c: Val, env: Val, assigned: Val) -> Val {
 }
 
 /// Rewrites `(<=|< (+ i K) bound)` to `(<=|< i (- bound K))` when `fs` proves neither `i + K` nor `bound - K` wraps.
-// local
-fn xa_air_rt_s_rewrite_add_cmp(c: Val, env: Val, fs: Val, assigned: Val) -> Val {
+pub fn xa_air_rt_s_rewrite_add_cmp(c: Val, env: Val, fs: Val, assigned: Val) -> Val {
     let m = xa_air_rt_s_match_add_cmp(c, env, assigned);
     if ((!m.is_none()) &&
         al_truthy(&(xa_air_rt_s_room_p(fs, symbol_to_string(nth(0, m)), nth(1, m)))) &&
@@ -2273,25 +2284,6 @@ fn xa_air_rt_s_rewrite_add_cmp(c: Val, env: Val, fs: Val, assigned: Val) -> Val 
         vec![head(c), nth(0, m), vec![sym("-"), nth(2, m), nth(1, m)]]
     } else {
         c
-    }
-}
-
-/// Expands a while loop: candidate invariants that fail at the end of the body are dropped and the body re-expanded.
-pub fn xa_air_rt_s_while_fix(x: Val, env: Val, base: Val, cands: Val, brk: Val, assigned: Val) -> Val {
-    let head_2 = xa_air_rt_s_fact_add_all(base, cands);
-    let c0 = xa_air_rt_s_rewrite_add_cmp(xa_air_rt_s_fold_and(nth(1, x), env, head_2), env, head_2, assigned);
-    let c = xa_air_rt_s_expr(c0, sym("bool"), env, head_2);
-    let r = xa_air_rt_s_stmts(tail(tail(x)), env, xa_air_rt_s_cond_facts(nth(1, x), true, env, head_2), None, None, None);
-    let kept = (if al_truthy(&(nth(2, r))) { cands } else { xa_air_rt_s_provable(nth(1, r), cands, None) });
-    if (xa_list_len(kept) < xa_list_len(cands)) {
-        xa_air_rt_s_while_fix(x, env, base, kept, brk, assigned)
-    } else {
-        vec![
-            cons(sym("while"), cons(c, nth(0, r))),
-            xa_air_rt_s_join_all(nth(3, r), xa_air_rt_s_cond_facts(nth(1, x), None, env, head_2)),
-            None,
-            brk
-        ]
     }
 }
 
@@ -3800,7 +3792,14 @@ fn xa_air_rt_s_u2_build(i_sym: Val, k: Val, b_form: Val, b_atom: Val, brk_step: 
     );
     let x_u2 = cons(sym("while"), cons(vec![sym("<="), i_sym, vec![sym("-"), b_form, k2]], u2_body));
     let fs_u2 = xa_air_rt_s_fact_add(fs, xa_air_rt_s_zero(), b_atom, (0 - k2));
-    let r_u2 = xa_air_rt_s_while_fix(x_u2, env2, xa_air_rt_s_elim_all(fs_u2, assigned), xa_air_rt_s_loop_cands(assigned, fs_u2, assigned, None), None, assigned);
+    let r_u2 = xa_air_rt_s_while_fix(
+        x_u2,
+        env2,
+        xa_air_rt_s_elim_all(fs_u2, assigned),
+        xa_air_rt_s_loop_cands(assigned, fs_u2, assigned, None),
+        None,
+        assigned
+    );
     if (!(xa_air_rt_s_guard_count(vec![head(r_u2)], 0) == 0)) {
         None
     } else {
@@ -4067,7 +4066,14 @@ fn xa_air_rt_s_try_zero_slow_iv(x: Val, env: Val, fs: Val, ivs: Val, r2: Val, de
 /// Tries one versioning fact set `fs-cand` for loop `x`; returns `(list r-cand guard-count)`.
 // local
 fn xa_air_rt_s_try_ver(x: Val, env2: Val, fs_cand: Val, assigned: Val, brk: Val) -> Val {
-    let rc = xa_air_rt_s_while_fix(x, env2, xa_air_rt_s_elim_all(fs_cand, assigned), xa_air_rt_s_loop_cands(assigned, fs_cand, assigned, None), brk, assigned);
+    let rc = xa_air_rt_s_while_fix(
+        x,
+        env2,
+        xa_air_rt_s_elim_all(fs_cand, assigned),
+        xa_air_rt_s_loop_cands(assigned, fs_cand, assigned, None),
+        brk,
+        assigned
+    );
     vec![rc, xa_air_rt_s_guard_count(vec![head(rc)], 0)]
 }
 
@@ -4211,7 +4217,14 @@ pub fn xa_air_rt_s_while(x: Val, env: Val, fs: Val, brk: Val) -> Val {
         let d0 = xa_sb_get_val("xa-s-depth", env);
         let depth = (if d0.is_none() { 0 } else { d0 });
         let env2 = xa_sb_put("xa-s-depth", al_wrap((depth + 1)), xa_sb_put("xa-s-nover", true, env));
-        let r1 = xa_air_rt_s_while_fix(x, env2, xa_air_rt_s_elim_all(fs, assigned), xa_air_rt_s_loop_cands(assigned, fs, assigned, None), brk, assigned);
+        let r1 = xa_air_rt_s_while_fix(
+            x,
+            env2,
+            xa_air_rt_s_elim_all(fs, assigned),
+            xa_air_rt_s_loop_cands(assigned, fs, assigned, None),
+            brk,
+            assigned
+        );
         let g1 = xa_air_rt_s_guard_count(vec![head(r1)], 0);
         let u2g0 = if (g1 == 0) {
             xa_air_rt_s_try_unroll_2x_g0(x, env, env2, fs, assigned, depth, r1)
@@ -4240,12 +4253,18 @@ pub fn xa_air_rt_s_while(x: Val, env: Val, fs: Val, brk: Val) -> Val {
             if (lens.is_none() && ivs.is_none()) {
                 vec![
                     xa_air_rt_s_hoist_and_invert(head(r1), nth(1, x), env, fs, assigned, depth),
-                    nth(1, r1),
+                    xa_air_rt_s_sum3_after_while(nth(1, x), tail(tail(x)), assigned, fs, nth(1, r1)),
                     nth(2, r1),
                     nth(3, r1)
                 ]
             } else {
-                xa_air_rt_s_while_version(x, env, env2, fs, assigned, depth, brk, r1, g1, lens, ivs)
+                let vr = xa_air_rt_s_while_version(x, env, env2, fs, assigned, depth, brk, r1, g1, lens, ivs);
+                vec![
+                    nth(0, vr),
+                    xa_air_rt_s_sum3_after_while(nth(1, x), tail(tail(x)), assigned, fs, nth(1, vr)),
+                    nth(2, vr),
+                    nth(3, vr)
+                ]
             }
         }
     }

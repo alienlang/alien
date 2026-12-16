@@ -350,14 +350,14 @@ def xa_air_opt_l_cmp_result_p(op, valtbl):
 
 # Bypass an SSA count mask at the shift use. AIR reduces every shift count modulo 64,
 # including shifts of narrow integers. Normal DCE handles an otherwise unused mask.
+# Also strips `(l.add/l.sub y (i K))` when `(K mod 64) == 0`, since shift counts wrap modulo 64.
 def xa_air_opt_l_unmask_shift_count(op, valtbl, blocks):
     if (not al_eq(xa_air_v_op_tag(op), sym("var"))):
         return op
     else:
         ent = xa_air_v_val_entry(xa_air_v_op_arg1(op), valtbl)
-        if (not al_equal(str(nth(5, ent)), "l.and")):
-            return op
-        else:
+        dop = str(nth(5, ent))
+        if al_equal(dop, "l.and"):
             blk = xa_air_v_blk_at(blocks, nth(3, ent))
             ins = xa_air_v_inst_at(xa_air_blk_insts(blk), nth(4, ent))
             args = xa_air_inst_args(ins)
@@ -369,6 +369,27 @@ def xa_air_opt_l_unmask_shift_count(op, valtbl, blocks):
                 return a
             else:
                 return op
+        elif (al_equal(dop, "l.add") or al_equal(dop, "l.sub")):
+            blk = xa_air_v_blk_at(blocks, nth(3, ent))
+            ins = xa_air_v_inst_at(xa_air_blk_insts(blk), nth(4, ent))
+            args = xa_air_inst_args(ins)
+            a = nth(0, args)
+            b = nth(1, args)
+            if (al_eq(xa_air_v_op_tag(b), sym("imm-i")) and
+                numberp(xa_air_v_op_arg1(b)) and
+                (not f64p(xa_air_v_op_arg1(b))) and
+                al_num_eq((xa_air_v_op_arg1(b) % 64), 0)):
+                return a
+            elif (al_equal(dop, "l.add") and
+                al_eq(xa_air_v_op_tag(a), sym("imm-i")) and
+                numberp(xa_air_v_op_arg1(a)) and
+                (not f64p(xa_air_v_op_arg1(a))) and
+                al_num_eq((xa_air_v_op_arg1(a) % 64), 0)):
+                return b
+            else:
+                return op
+        else:
+            return op
 
 # Remove a nearby block from the remaining layout, rebuilding only the short prefix scanned.
 def xa_air_opt_remove_nearby_block(ord, bid, budget, prefix):
@@ -1160,6 +1181,24 @@ def xa_air_opt_l_sr_insts(insts: list[Any], i: int, n: int, valtbl, blocks, tag0
                 return xa_air_opt_l_sr_zext(insts, i, n, valtbl, blocks, tag0_m, ci64_m, cb1_m, not_b1_m, def_m, subst, ext1, tmp_id, acc, chg, acc_keep, nchg_keep, d0, dsts, args, facts, isrc, attrs, fit61_m, alloc_m, fstore1)
             elif (al_num_eq(c2, 115) and al_truthy(is_i64) and al_equal(opstr, "l.sext") and pairp(args)):
                 return xa_air_opt_l_sr_sext(insts, i, n, valtbl, blocks, tag0_m, ci64_m, cb1_m, not_b1_m, def_m, subst, ext1, tmp_id, acc_keep, nchg_keep, d0, args, fit61_m, alloc_m, fstore1)
+            elif (al_num_eq(c2, 116) and
+                al_equal(opstr, "l.trunc") and
+                pairp(args) and
+                pairp(tail(args)) and
+                al_eq(xa_air_v_op_tag(nth(1, args)), sym("var")) and
+                (xa_air_v_op_arg1(nth(1, args)) in def_m) and
+                al_truthy((
+                    lambda zd:
+                        (
+                            pairp(zd) and
+                            (
+                                al_eq(head(zd), sym("zext-narrow")) and
+                                al_equal(nth(1, zd), str(xa_air_v_param_type(head(dsts))))
+                            )
+                        )
+                )(def_m.get(xa_air_v_op_arg1(nth(1, args)))))):
+                orig_2 = nth(2, def_m.get(xa_air_v_op_arg1(nth(1, args))))
+                return xa_air_opt_l_sr_insts(insts, al_wrap((i + 1)), n, valtbl, blocks, tag0_m, ci64_m, cb1_m, not_b1_m, def_m, map_put(subst, d0, orig_2), ext1, tmp_id, (acc if al_truthy(chg) else xa_air_opt_gvn_prefix(insts, 0, i, None)), True)
             elif (al_num_eq(olen, 5) and
                 al_truthy(is_i64) and
                 pairp(args) and
@@ -1965,11 +2004,8 @@ def xa_air_opt_l_sr_zext(insts: list[Any], i: int, n: int, valtbl, blocks, tag0_
         sty = (None if (s_op is None) else str(xa_air_v_op_type(s_op, valtbl)))
         is_small = (al_equal(sty, "b1") or (al_equal(sty, "i8") or (al_equal(sty, "i16") or al_equal(sty, "i32"))))
         nfit = (map_put(fit61_m, d0, True) if al_truthy(is_small) else fit61_m)
-        ndef = (
-            map_put(def_m, d0, [sym("zext-b1"), s_op])
-            if (al_equal(sty, "b1") and al_eq(xa_air_v_op_tag(s_op), sym("var")))
-            else def_m
-        )
+        ndef = (map_put(def_m, d0, [sym("zext-b1"), s_op]) if (al_equal(sty, "b1") and al_eq(xa_air_v_op_tag(s_op), sym("var"))) else (map_put(def_m, d0, [sym("zext-narrow"), sty, s_op]) if ((al_equal(sty, "i8") or al_equal(sty, "i16") or al_equal(sty, "i32")) and
+            al_eq(xa_air_v_op_tag(s_op), sym("var"))) else def_m))
         next = (ext1 if al_eq(nfit, fit61_m) else [nfit, alloc_m, fstore1])
         return xa_air_opt_l_sr_insts(insts, al_wrap((i + 1)), n, valtbl, blocks, tag0_m, ci64_m, cb1_m, not_b1_m, ndef, subst, next, tmp_id, acc_keep, nchg_keep)
     else:

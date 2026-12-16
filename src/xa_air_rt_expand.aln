@@ -246,9 +246,9 @@
 (def xa-air-rt-s-elim-mmio-align (fs len-nm)
   (xa-air-rt-s-elim-ones fs (list (cat "xa-s-al4-" len-nm) (cat "xa-s-al8-" len-nm))))
 
-;; Forgets atom x (and any derived `xa-s-sar-*-<x>` and MMIO-alignment atoms when x is a slice length), keeping implied facts.
+;; Forgets atom x (and any derived `xa-s-sum|*`, `xa-s-sar-*`, and MMIO-alignment atoms), keeping implied facts.
 (def xa-air-rt-s-elim (fs x)
-  (let ((fs1 (xa-air-rt-s-elim-one fs x)))
+  (let ((fs1 (xa-air-rt-s-elim-one (xa-air-rt-s-elim-sums fs x) x)))
     (if (and (fx>= (len x) 9) (equal (substring x 0 9) "xa-s-len-"))
       (xa-air-rt-s-elim-mmio-align
         (xa-air-rt-s-elim-ones fs1 (xa-air-rt-s-sar-atoms-for (xa-air-rt-s-atoms fs1 nil) x nil))
@@ -507,8 +507,7 @@
   (let ((rel (xa-sb-get-val "xa-s-rel" env)))
     (or (null rel)
         (equal a (xa-air-rt-s-zero))
-        (and (fx>= (len a) 9) (equal (substring a 0 9) "xa-s-len-"))
-        (and (fx>= (len a) 9) (equal (substring a 0 9) "xa-s-sar-"))
+        (and (fx>= (len a) 9) (or (equal (substring a 0 9) "xa-s-len-") (equal (substring a 0 9) "xa-s-sar-") (equal (substring a 0 9) "xa-s-sum|")))
         (xa-sb-has-p a rel))))
 
 ;; Returns k when x is an integer literal usable as a bounds-fact constant (|k| < 2^31), else nil.
@@ -563,7 +562,7 @@
          (if (and (not (null sh)) (>= sh 1) (<= sh 30) (not (null e)) (pairp (cdr e)))
            (cons (xa-air-rt-s-sar-atom sh (symbol-to-string (nth 1 (cdr e)))) 0)
            nil)))
-      (t nil))))
+      (t (xa-air-rt-s-lin-sum-atom x env)))))
 
 ;; Peels `(+ e k)`, `(+ k e)` and `(- e k)` layers off x, pushing each constant (outermost last) onto ks.
 ;; Returns (innermost-term . constants innermost-first).
@@ -623,22 +622,23 @@
          (la (xa-air-rt-s-rel-lin a env fs))
          (lb (xa-air-rt-s-rel-lin b env fs))
          (z (cons (xa-air-rt-s-zero) 0)))
-    (cond
-      ((eq op '<) (if pol (xa-air-rt-s-fact-lin fs la lb -1) (xa-air-rt-s-fact-lin fs lb la 0)))
-      ((eq op '<=) (if pol (xa-air-rt-s-fact-lin fs la lb 0) (xa-air-rt-s-fact-lin fs lb la -1)))
-      ((or (and (eq op '=) pol) (and (eq op '!=) (not pol)))
-       (xa-air-rt-s-fact-lin (xa-air-rt-s-fact-lin fs la lb 0) lb la 0))
-      ((or (eq op 'u<) (eq op 'u<=))
-       (let ((strict (if (eq op 'u<) -1 0)))
-         (cond
-           ;; a u< b with b >= 0 means 0 <= a < b: a negative a reads as at least 2^63 unsigned.
-           ((and pol (xa-air-rt-s-nonneg-p fs lb))
-            (xa-air-rt-s-fact-lin (xa-air-rt-s-fact-lin fs z la 0) la lb strict))
-           ;; not (a u< b) <=> b u<= a; with a >= 0 that means 0 <= b <= a (and 0 <= b < a for not (a u<= b)).
-           ((and (not pol) (xa-air-rt-s-nonneg-p fs la))
-            (xa-air-rt-s-fact-lin (xa-air-rt-s-fact-lin fs z lb 0) lb la (- -1 strict)))
-           (t fs))))
-      (t fs))))
+    (xa-air-rt-s-post-cmp-sums la lb
+      (cond
+        ((eq op '<) (if pol (xa-air-rt-s-fact-lin fs la lb -1) (xa-air-rt-s-fact-lin fs lb la 0)))
+        ((eq op '<=) (if pol (xa-air-rt-s-fact-lin fs la lb 0) (xa-air-rt-s-fact-lin fs lb la -1)))
+        ((or (and (eq op '=) pol) (and (eq op '!=) (not pol)))
+         (xa-air-rt-s-fact-lin (xa-air-rt-s-fact-lin fs la lb 0) lb la 0))
+        ((or (eq op 'u<) (eq op 'u<=))
+         (let ((strict (if (eq op 'u<) -1 0)))
+           (cond
+             ;; a u< b with b >= 0 means 0 <= a < b: a negative a reads as at least 2^63 unsigned.
+             ((and pol (xa-air-rt-s-nonneg-p fs lb))
+              (xa-air-rt-s-fact-lin (xa-air-rt-s-fact-lin fs z la 0) la lb strict))
+             ;; not (a u< b) <=> b u<= a; with a >= 0 that means 0 <= b <= a (and 0 <= b < a for not (a u<= b)).
+             ((and (not pol) (xa-air-rt-s-nonneg-p fs la))
+              (xa-air-rt-s-fact-lin (xa-air-rt-s-fact-lin fs z lb 0) lb la (- -1 strict)))
+             (t fs))))
+        (t fs)))))
 
 ;; Adds the facts implied by bool condition c evaluating to pol (and/or/not follow short-circuit order).
 (def xa-air-rt-s-cond-facts (c pol env fs)
@@ -838,7 +838,7 @@
     (t (let* ((l (xa-air-rt-s-rel-lin e env fs))
               (sbs (if (null l) (xa-air-rt-s-sar-bounds fs e env) nil))
               (next (xa-air-rt-s-sar-add-bounds (xa-air-rt-s-assign-lin fs x l) x sbs))
-              (hi (if (null l) (xa-air-rt-s-unsigned-upper e env fs) nil)))
+              (hi (if (or (null l) (xa-air-rt-s-sum-atom-p (car l))) (xa-air-rt-s-unsigned-upper e env fs) nil)))
          (if (null hi) next
            (xa-air-rt-s-fact-add (xa-air-rt-s-fact-add next (xa-air-rt-s-zero) x 0)
              x (xa-air-rt-s-zero) hi))))))
@@ -846,8 +846,8 @@
 ;; Facts after local x takes the value lin l = (atom . k) (or an unknown value when l is nil).
 (def xa-air-rt-s-assign-lin (fs x l)
   (cond
-    ((null l) (xa-air-rt-s-elim fs x))
-    ((equal (car l) x) (xa-air-rt-s-shift fs x (cdr l) nil))
+    ((or (null l) (xa-air-rt-s-sum-has-p (car l) x)) (xa-air-rt-s-elim fs x))
+    ((equal (car l) x) (xa-air-rt-s-shift (xa-air-rt-s-elim-sums fs x) x (cdr l) nil))
     (t (let ((fs1 (xa-air-rt-s-elim fs x)))
          (xa-air-rt-s-fact-add (xa-air-rt-s-fact-add fs1 x (car l) (cdr l)) (car l) x (- 0 (cdr l)))))))
 
@@ -857,7 +857,7 @@
          (n (symbol-to-string (nth 1 sl)))
          (lo (xa-air-rt-s-nonneg-p fs l))
          (hi (and (not (null l)) (xa-air-rt-s-prove fs (car l) n (- 0 (+ (cdr l) w))))))
-    (cond ((or (and lo hi) (xa-air-rt-s-scaled-inbounds-p idx n w env fs)) 'none) (hi 'neg)
+    (cond ((or (and lo hi) (xa-air-rt-s-scaled-inbounds-p idx n w env fs) (xa-air-rt-s-sum-inbounds-p idx n w env fs)) 'none) (hi 'neg)
           ((and (> w 1) (xa-air-rt-s-prove fs (xa-air-rt-s-zero) n (- 0 w))) 'range)
           ((and lo (> w 1) (xa-air-rt-s-small-top-p fs l w)) 'bounded)
           (lo 'end) (t 'both))))
@@ -868,12 +868,15 @@
   (let ((u (xa-air-rt-s-bound fs (car l) (xa-air-rt-s-zero))))
     (and (not (null u)) (<= (+ u (+ (cdr l) w)) 4611686018427387904))))
 
-;; Keeps the facts of cands that still follow from fs.
+;; Keeps the facts of cands that still follow from fs, weakening failing strict bounds (k < 0) to 0 when provable.
 (def xa-air-rt-s-provable (fs cands acc)
   (if (null cands) (reverse acc)
-    (let ((c (car cands)))
+    (let* ((c (car cands)) (a (nth 0 c)) (b (nth 1 c)) (k (nth 2 c)))
       (xa-air-rt-s-provable fs (cdr cands)
-        (if (xa-air-rt-s-prove fs (nth 0 c) (nth 1 c) (nth 2 c)) (cons c acc) acc)))))
+        (cond
+          ((xa-air-rt-s-prove fs a b k) (cons c acc))
+          ((and (< k 0) (xa-air-rt-s-prove fs a b 0)) (cons (list a b 0) acc))
+          (t acc))))))
 
 ;; Adds candidate invariants relating assigned local x to every atom y the loop leaves unchanged.
 (def xa-air-rt-s-cands-ys (ys x dfw dbw assigned acc)
@@ -1340,8 +1343,14 @@
     (list (reverse acc) fs exits brk)
     (let* ((ys (xa-air-rt-s-bl-ret-pair xs env))
            (r (xa-air-rt-s-stmt (car ys) env fs brk)))
-      (xa-air-rt-s-stmts (cdr ys) env (if (nth 2 r) fs (nth 1 r)) (nth 3 r)
-        (cons (nth 0 r) acc) (or exits (nth 2 r))))))
+      (if (and (not (nth 2 r)) (pairp (car ys)) (eq (car (car ys)) 'while) (pairp (cdr ys))
+               (pairp (cadr ys)) (eq (car (cadr ys)) 'if))
+        (let* ((r2 (xa-air-rt-s-stmt (cadr ys) env (nth 1 r) (nth 3 r)))
+               (fs2 (if (nth 2 r2) (nth 1 r) (xa-air-rt-s-while-nonzero-trip (car ys) (cadr ys) fs (nth 1 r2)))))
+          (xa-air-rt-s-stmts (cddr ys) env fs2 (nth 3 r2)
+            (cons (nth 0 r2) (cons (nth 0 r) acc)) (or exits (nth 2 r2))))
+        (xa-air-rt-s-stmts (cdr ys) env (if (nth 2 r) fs (nth 1 r)) (nth 3 r)
+          (cons (nth 0 r) acc) (or exits (nth 2 r)))))))
 
 ;; Expands a let/let* body and leaves its scope: facts about the bound names are forgotten (also at breaks inside).
 (def xa-air-rt-s-scope (head b body brk)
@@ -1389,27 +1398,13 @@
           (if (null bat) nil (list (car ik) (cdr ik) rhs bat)))))))
 
 ;; Rewrites `(<=|< (+ i K) bound)` to `(<=|< i (- bound K))` when `fs` proves neither `i + K` nor `bound - K` wraps.
-(def- xa-air-rt-s-rewrite-add-cmp (c env fs assigned)
+(def xa-air-rt-s-rewrite-add-cmp (c env fs assigned)
   (let ((m (xa-air-rt-s-match-add-cmp c env assigned)))
     (if (and (not (null m))
              (xa-air-rt-s-room-p fs (symbol-to-string (nth 0 m)) (nth 1 m))
              (xa-air-rt-s-room-p fs (nth 3 m) (- 0 (nth 1 m))))
       (list (car c) (nth 0 m) (list '- (nth 2 m) (nth 1 m)))
       c)))
-
-;; Expands a while loop: candidate invariants that fail at the end of the body are dropped and the body re-expanded.
-(def xa-air-rt-s-while-fix (x env base cands brk assigned)
-  (let* ((head (xa-air-rt-s-fact-add-all base cands))
-         (c0 (xa-air-rt-s-rewrite-add-cmp (xa-air-rt-s-fold-and (nth 1 x) env head) env head assigned))
-         (c (xa-air-rt-s-expr c0 'bool env head))
-         (r (xa-air-rt-s-stmts (cdr (cdr x)) env (xa-air-rt-s-cond-facts (nth 1 x) t env head) nil nil nil))
-         (kept (if (nth 2 r) cands (xa-air-rt-s-provable (nth 1 r) cands nil))))
-    (if (fx< (xa-list-len kept) (xa-list-len cands))
-      (xa-air-rt-s-while-fix x env base kept brk assigned)
-      (list (cons 'while (cons c (nth 0 r)))
-            (xa-air-rt-s-join-all (nth 3 r) (xa-air-rt-s-cond-facts (nth 1 x) nil env head))
-            nil
-            brk))))
 
 ;; Expands a checked aligned 64-bit atomic slice op (`atomic-load-acq-u64`, `atomic-store-rel-u64!`,
 ;; `atomic-cas-u64!`, `atomic-xadd-u64!`), reusing BCE bounds mode and proven 8-byte alignment facts from `fs`.
@@ -2407,8 +2402,10 @@
                  (lens (if (null lens0) nil (xa-air-rt-s-add-cond-bound (nth 1 x) env fs assigned lens0)))
                  (ivs (if can-ver (xa-air-rt-s-mono-ivs assigned (cdr (cdr x)) env fs nil) nil)))
             (if (and (null lens) (null ivs))
-              (list (xa-air-rt-s-hoist-and-invert (car r1) (nth 1 x) env fs assigned depth) (nth 1 r1) (nth 2 r1) (nth 3 r1))
-              (xa-air-rt-s-while-version x env env2 fs assigned depth brk r1 g1 lens ivs))))))))
+              (list (xa-air-rt-s-hoist-and-invert (car r1) (nth 1 x) env fs assigned depth)
+                    (xa-air-rt-s-sum3-after-while (nth 1 x) (cdr (cdr x)) assigned fs (nth 1 r1)) (nth 2 r1) (nth 3 r1))
+              (let ((vr (xa-air-rt-s-while-version x env env2 fs assigned depth brk r1 g1 lens ivs)))
+                (list (nth 0 vr) (xa-air-rt-s-sum3-after-while (nth 1 x) (cdr (cdr x)) assigned fs (nth 1 vr)) (nth 2 vr) (nth 3 vr))))))))))
 
 ;;; ---- Struct layouts & typed leaf calls (module-level expansion) ----
 

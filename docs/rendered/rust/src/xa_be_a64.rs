@@ -186,10 +186,12 @@ pub fn xa_be_a64_norm_qval(x: Val) -> Val {
 /// Resolve an AIR function name to its AArch64 code label, defaulting to "xfn_<name>".
 pub fn xa_be_a64_fn_lbl(fname: Val, fn_lbl_map: Val) -> Val {
     let h = (if fn_lbl_map.is_none() { None } else { fn_lbl_map.get(fname) });
-    if h.is_none() {
-        concat("xfn_", fname)
-    } else {
+    if (!h.is_none()) {
         nth(0, h)
+    } else if (stringp(fname) && (fname.len() >= 4) && al_truthy(&(string_eq_at(fname, 0, "xfn_")))) {
+        fname
+    } else {
+        concat("xfn_", fname)
     }
 }
 

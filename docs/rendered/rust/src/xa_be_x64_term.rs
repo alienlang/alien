@@ -1122,8 +1122,24 @@ pub fn xa_be_x64_emit_cc_br(cc: Val, bid: Val, tbref0: Val, fbref0: Val, next_bi
         xa_be_x64_edge_has_const_p(xa_air_v_op_arg2(fbref)),
         || (pairp(fmovs) || pairp(xa_be_x64_backedge_scrub_locs(fbref, air_fn, ctx)))
     );
-    let t_lh = (if (tbid == bid) { true } else { xa_be_x64_blk_lh_p(air_fn, tbid) });
-    let f_lh = (if (fbid == bid) { true } else { xa_be_x64_blk_lh_p(air_fn, fbid) });
+    let t_lh = if (tbid == bid) {
+        true
+    } else {
+        if al_truthy(&(xa_be_x64_blk_lh_p(air_fn, tbid))) {
+            (!(al_truthy(&(xa_air_v_has_attr_p(xa_air_blk_attrs(xa_air_v_blk_at(xa_air_fn_blocks(air_fn), tbid)), "cold")))))
+        } else {
+            None
+        }
+    };
+    let f_lh = if (fbid == bid) {
+        true
+    } else {
+        if al_truthy(&(xa_be_x64_blk_lh_p(air_fn, fbid))) {
+            (!(al_truthy(&(xa_air_v_has_attr_p(xa_air_blk_attrs(xa_air_v_blk_at(xa_air_fn_blocks(air_fn), fbid)), "cold")))))
+        } else {
+            None
+        }
+    };
     let inv_cc = xa_be_x64_invert_cc(cc);
     if ((!al_truthy(&(tec_p))) && (!al_truthy(&(fec_p)))) {
         if ((!next_bid.is_none()) && (fbid == next_bid)) {
@@ -1726,7 +1742,18 @@ pub fn xa_be_x64_fusible_br_kind(insts: Val, ni: Val, term: Val, use_cnt_m: Val,
                     3
                 } else if (al_truthy(&(xa_be_x64_cmp_op_p(lop))) || (lop == "l.fcmp")) {
                     if (pairp(ldsts) && tail(ldsts).is_none() && (xa_air_v_dst_name(head(ldsts)) == cname)) {
-                        if ((ni >= 2) &&
+                        if ((ni >= 3) &&
+                            (!((xa_be_x64_bt_test_info(
+                                xa_air_v_inst_at(insts, al_wrap((ni - 3))),
+                                xa_air_v_inst_at(insts, al_wrap((ni - 2))),
+                                last_ins,
+                                use_cnt_m,
+                                al_at(ctx, 2),
+                                al_at(ctx, 3),
+                                al_at(ctx, 4)
+                            )).is_none()))) {
+                            4
+                        } else if ((ni >= 2) &&
                             (!((xa_be_x64_and_test_info(xa_air_v_inst_at(insts, al_wrap((ni - 2))), last_ins, use_cnt_m, al_at(ctx, 2), al_at(ctx, 3), al_at(ctx, 4))).is_none()))) {
                             2
                         } else {
@@ -3428,9 +3455,19 @@ pub fn xa_be_x64_lower_blks_loop(ord: Val, air_fn: Val, ctx: Val, st: Val) -> Va
         let term = xa_be_x64_norm_term_bjoin(orig_term, al_at(ctx, 9));
         let from_bjoin_p = (!(al_eq(term, orig_term)));
         let fkind = xa_be_x64_fusible_br_kind(insts, ni, term, al_at(ctx, 8), air_fn, ctx, from_bjoin_p);
-        let emit_n = (if ((fkind == 2) || (fkind == 3)) { al_wrap((ni - 2)) } else { (if (fkind == 1) { al_wrap((ni - 1)) } else { ni }) });
+        let emit_n = (if (fkind == 4) { al_wrap((ni - 3)) } else { (if ((fkind == 2) || (fkind == 3)) { al_wrap((ni - 2)) } else { (if (fkind == 1) { al_wrap((ni - 1)) } else { ni }) }) });
         let st2 = xa_be_x64_lower_blk_insts(insts, 0, emit_n, bstart, air_fn, ctx, st1);
-        let st3 = (if (fkind == 3) { xa_be_x64_lower_fused_wr_br(bid, xa_air_v_inst_at(insts, al_wrap((ni - 2))), xa_air_v_inst_at(insts, al_wrap((ni - 1))), term, next_bid, air_fn, ctx, st2) } else { (if (fkind == 2) { xa_be_x64_lower_fused_and_br(bid, xa_air_v_inst_at(insts, al_wrap((ni - 2))), xa_air_v_inst_at(insts, al_wrap((ni - 1))), term, next_bid, air_fn, ctx, st2) } else { (if (fkind == 1) { xa_be_x64_lower_fused_br(bid, xa_air_v_inst_at(insts, al_wrap((ni - 1))), term, next_bid, air_fn, ctx, st2) } else { xa_be_x64_lower_term(bid, term, next_bid, air_fn, ctx, st2) }) }) });
+        let st3 = (if (fkind == 4) { xa_be_x64_lower_fused_bt_br(
+            bid,
+            xa_air_v_inst_at(insts, al_wrap((ni - 3))),
+            xa_air_v_inst_at(insts, al_wrap((ni - 2))),
+            xa_air_v_inst_at(insts, al_wrap((ni - 1))),
+            term,
+            next_bid,
+            air_fn,
+            ctx,
+            st2
+        ) } else { (if (fkind == 3) { xa_be_x64_lower_fused_wr_br(bid, xa_air_v_inst_at(insts, al_wrap((ni - 2))), xa_air_v_inst_at(insts, al_wrap((ni - 1))), term, next_bid, air_fn, ctx, st2) } else { (if (fkind == 2) { xa_be_x64_lower_fused_and_br(bid, xa_air_v_inst_at(insts, al_wrap((ni - 2))), xa_air_v_inst_at(insts, al_wrap((ni - 1))), term, next_bid, air_fn, ctx, st2) } else { (if (fkind == 1) { xa_be_x64_lower_fused_br(bid, xa_air_v_inst_at(insts, al_wrap((ni - 1))), term, next_bid, air_fn, ctx, st2) } else { xa_be_x64_lower_term(bid, term, next_bid, air_fn, ctx, st2) }) }) }) });
         xa_be_x64_lower_blks_loop(tail(ord), air_fn, ctx, st3)
     }
 }
@@ -4703,6 +4740,29 @@ fn xa_be_x64_up_walk(xs: Val, smin: Val, ks: Val, sm: Val, acc: Val) -> Val {
             } else {
                 xa_be_x64_up_walk(r1, smin, ks, (if sm.is_none() { None } else { xa_be_x64_peep_al_del_slot_reg(d, sm, None) }), cons(vec![1, d, sr], acc))
             }
+        } else if ((smin < 0) &&
+            (op == 3) &&
+            (nth(1, ins) == 5) &&
+            (nth(2, ins) < -8) &&
+            (nth(2, ins) >= smin) &&
+            (!(nth(3, ins) == 4)) &&
+            (!(nth(3, ins) == 5)) &&
+            pairp(r1) &&
+            (head(head(r1)) == 2) &&
+            (nth(1, head(r1)) == nth(3, ins)) &&
+            (nth(2, head(r1)) == 5) &&
+            (!(nth(3, head(r1)) == nth(2, ins))) &&
+            pairp(tail(r1)) &&
+            (head(head(tail(r1))) == 2) &&
+            (nth(2, head(tail(r1))) == 5) &&
+            (nth(3, head(tail(r1))) == nth(2, ins)) &&
+            (!(nth(1, head(tail(r1))) == 4)) &&
+            (!(nth(1, head(tail(r1))) == 5)) &&
+            (!(nth(1, head(tail(r1))) == nth(3, ins)))) {
+            let m1 = vec![1, nth(1, head(tail(r1))), nth(3, ins)];
+            let ks1 = xa_be_x64_up_next_ks(head(r1), 2, smin, xa_be_x64_up_next_ks(m1, 1, smin, xa_be_x64_up_next_ks(ins, 3, smin, ks, acc), acc), acc);
+            let sm1 = xa_be_x64_up_next_sm(head(r1), 2, smin, xa_be_x64_up_next_sm(m1, 1, smin, xa_be_x64_up_next_sm(ins, 3, smin, sm)));
+            xa_be_x64_up_walk(tail(tail(r1)), smin, ks1, sm1, cons(head(r1), cons(m1, cons(ins, acc))))
         } else if ((op == 1) &&
             (!(nth(1, ins) == 4)) &&
             (!(nth(1, ins) == 5)) &&

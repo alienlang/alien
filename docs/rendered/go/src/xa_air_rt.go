@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 150 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 151 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -4469,6 +4469,32 @@ func xaAirRtFlattenData(xs any, acc any) any {
 			return xaAirRtFlattenData(alTail(xs), xaRevPrepend(x, acc))
 		} else {
 			panic("xa-air-rt: invalid data-list item")
+		}
+	}
+}
+
+// Expands a while loop: candidate invariants that fail at the end of the body are dropped and the body re-expanded.
+func xaAirRtSWhileFix(x any, env any, base any, cands any, brk any, assigned any) any {
+	head := xaAirRtSFactAddAll(base, cands)
+	c0 := xaAirRtSRewriteAddCmp(xaAirRtSFoldAnd(nth(1, x), env, head), env, head, assigned)
+	c := xaAirRtSExpr(c0, alSym("bool"), env, head)
+	r := xaAirRtSStmts(
+		alTail(alTail(x)),
+		env,
+		xaAirRtSCondFacts(nth(1, x), true, env, head),
+		nil,
+		nil,
+		nil,
+	)
+	kept := func() any { if alTruthy(nth(2, r)) { return cands }; return xaAirRtSProvable(nth(1, r), cands, nil) }()
+	if (!(alEqual(kept, cands))) {
+		return xaAirRtSWhileFix(x, env, base, kept, brk, assigned)
+	} else {
+		return []any{
+			alCons(alSym("while"), alCons(c, nth(0, r))),
+			xaAirRtSJoinAll(nth(3, r), xaAirRtSCondFacts(nth(1, x), nil, env, head)),
+			nil,
+			brk,
 		}
 	}
 }

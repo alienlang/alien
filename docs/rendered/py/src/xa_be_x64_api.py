@@ -2145,7 +2145,21 @@ def xa_be_x64_emit_fn_body_sv_td(air_l_fn, ra_res, loc_map, vmap, fr, fn_lbl_map
                                     lambda sr0:
                                         (
                                             lambda sr:
-                                                xa_be_x64_pp_r2_pass_ex4(ir_clean0, sr, (no_eh if (not al_truthy(has_sw)) else None), o2_reloc)
+                                                (
+                                                    lambda ir_pp:
+                                                        (
+                                                            xa_be_x64_align_backedge_loops(xa_be_x64_tail_merge_mov_tramp(xa_be_x64_strip_dead_push_pop(ir_pp)))
+                                                            if (al_truthy(noguard_p) and
+                                                                (not al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(air_l_fn), "opt-size"))))
+                                                            else ir_pp
+                                                        )
+                                                )(xa_be_x64_pp_r2_pass_ex5(
+                                                        ir_clean0,
+                                                        sr,
+                                                        (no_eh if (not al_truthy(has_sw)) else None),
+                                                        o2_reloc,
+                                                        (xa_be_x64_fn_has_vol_p(blks, 0, xa_air_v_nblks(blks)) if al_truthy(noguard_p) else None)
+                                                    ))
                                         )((
                                                 sym("sr1")
                                                 if (al_truthy(sr0) and

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 150 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 151 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -3253,6 +3253,32 @@ pub fn xa_air_rt_flatten_data(xs: Val, acc: Val) -> Val {
         } else {
             panic!("{}", "xa-air-rt: invalid data-list item");
         }
+    }
+}
+
+/// Expands a while loop: candidate invariants that fail at the end of the body are dropped and the body re-expanded.
+pub fn xa_air_rt_s_while_fix(x: Val, env: Val, base: Val, cands: Val, brk: Val, assigned: Val) -> Val {
+    let head_2 = xa_air_rt_s_fact_add_all(base, cands);
+    let c0 = xa_air_rt_s_rewrite_add_cmp(xa_air_rt_s_fold_and(nth(1, x), env, head_2), env, head_2, assigned);
+    let c = xa_air_rt_s_expr(c0, sym("bool"), env, head_2);
+    let r = xa_air_rt_s_stmts(
+        tail(tail(x)),
+        env,
+        xa_air_rt_s_cond_facts(nth(1, x), true, env, head_2),
+        None,
+        None,
+        None
+    );
+    let kept = (if al_truthy(&(nth(2, r))) { cands } else { xa_air_rt_s_provable(nth(1, r), cands, None) });
+    if (!(kept == cands)) {
+        xa_air_rt_s_while_fix(x, env, base, kept, brk, assigned)
+    } else {
+        vec![
+            cons(sym("while"), cons(c, nth(0, r))),
+            xa_air_rt_s_join_all(nth(3, r), xa_air_rt_s_cond_facts(nth(1, x), None, env, head_2)),
+            None,
+            brk
+        ]
     }
 }
 

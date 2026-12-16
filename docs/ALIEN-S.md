@@ -178,6 +178,7 @@ Typed Alien-S closes the gap with `gcc -O3` without disabling safety checks by c
 
 - The expander tracks exact mathematical-integer constraints `a - b <= c` over scalar locals, slice lengths (`xa-s-len-NAME`), and `0` (`xa-s-zero`) across `if`, `and`/`or`/`not`, `let`/`let*`, `set!`, and validated inductive `while` steps.
 - Recognized idioms include `(sizeof S)`, `(offsetof S f)`, non-wrapping index arithmetic, and `sar`-scaled table entry counts such as `(>= slot (sar (len table) 5))` for 32-byte struct or page-table indexing.
+- **Canonical sum atoms, 3-variable exact sum invariants, and Zero-Trip Witness (`src/xa_air_opt_r8.aln`):** Tracks wrapping 64-bit sums of pipe-free locals (`xa-s-sum|a|b`) with the exact signed non-overflow theorem (`0 <= a`, `0 <= b`, `0 <= a +_64 b` implies `a + b <= INT64_MAX`), verifies exact mod-2^64 `a + b == c` loop invariants (`xa-air-rt-s-sum3-after-while`) with loop-invariant bounds, single-increment inner scans, and strict `let`-shadowing/scope checks, and uses post-loop zero-trip returns (`xa-air-rt-s-while-nonzero-trip`) to establish `1 <= bnd` and entry lower bounds.
 - A successful checked access establishes bounds facts for subsequent accesses on the same slice; any unproven lower or upper check stays emitted, and sub-64-bit `put*!` value checks are retained unless storing an in-range literal.
 
 ### Loop Versioning, Inversion, Unrolling, Hoisting, and Branchless Conditions
@@ -192,7 +193,8 @@ Typed Alien-S closes the gap with `gcc -O3` without disabling safety checks by c
 
 - **Address-base reuse:** Checked struct accesses with a variable `base-off` compute `ptr + base` once and fold each constant field offset directly into the ModRM/SIB or `ldur`/`stur` memory operand along dominating guard chains.
 - **No-heap-regs (`r12`/`r13`) propagation:** On x86-64, [`xa-be-x64-leaf-call-p`](../src/xa_be_x64_api_b.aln) treats `call-leaf` edges as call-graph leaves so callers of NHR leaves also unlock pinned GC heap registers `r12` and `r13` (and AArch64 unlocks `x26`/`x27`).
-- **Intra-module IPRA clobber masks:** Leaves compiled earlier in the same module record the exact caller-saved registers their final code writes ([`xa-be-x64-ipra-ir-mask`](../src/xa_be_x64_api_b.aln)), so later callers preserve all untouched caller-saved registers across `call-leaf` without spilling (any unaudited op or FP/SIMD write falls back conservatively to the full caller-saved set).
+- **Intra-module IPRA clobber masks:** Leaves compiled earlier in the same module record the exact caller-saved GPRs and XMM clobber bit (bit 16) their final code writes ([`xa-be-x64-ipra-ir-mask`](../src/xa_be_x64_api_b.aln)), so later callers preserve all untouched caller-saved registers across `call-leaf` without spilling (any unaudited op or untracked XMM write falls back conservatively to the full caller-saved set).
+- **Compact `noguard` leaf codegen & layout (`src/xa_be_x64_isel_c.aln`, `src/xa_be_x64_peep.aln`):** 64-bit `bt` bit-test branch fusion (`bt-rr` + `jb`/`jae`), REX-free 32-bit `mov` encoding for low GPRs, volatile-safe R2 store-to-load forwarding, bitfield/byte-store/ALU peepholes, shallow-DAG block ordering (`nb >= 80`), dead callee-saved `push`/`pop` stripping, single-`mov` trampoline tail-merging, compact loop-latch tail-duplication, and 16-byte backedge loop alignment.
 - **32-byte hot-leaf alignment (`align32`):** Module-internal leaves align on 32-byte boundaries (and Ring-0 KVM handlers align on 64-byte cache lines) to avoid front-end decode starvation.
 
 ---

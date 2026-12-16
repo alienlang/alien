@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 231 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 232 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_air_opt_bw_cx/1, xa_air_opt_bw_blk/2, xa_air_opt_bw_rid/2, xa_air_opt_bw_cold_p/2, xa_air_opt_bw_lk/2, xa_air_opt_bw_lin/4, xa_air_opt_bw_tag0_fw_p/2, xa_air_opt_bw_nonptr_p/2, xa_air_opt_bw_vec_p/3, xa_air_opt_bw_unref/3, xa_air_opt_bw_imm_is_p/2, xa_air_opt_bw_subtag_test_p/3, xa_air_opt_bw_kind_dom_p/4, xa_air_opt_bw_lset_p/1, xa_air_opt_bw_lroot/4, xa_air_opt_bw_peel/3, xa_air_opt_bw_plroot/4, xa_air_opt_bw_peel_all/3, xa_air_opt_bw_pidx/3, xa_air_opt_bw_in_args/5, xa_air_opt_bw_edge_args/4, xa_air_opt_bw_any_nil_p/1, xa_air_opt_bw_lroot_all/5, xa_air_opt_bw_str_p/2, xa_air_opt_bw_str_count/2, xa_air_opt_bw_count/3, xa_air_opt_bw_bound/3, xa_air_opt_bw_form/3, xa_air_opt_bw_site/2, xa_air_opt_bw_key/1, xa_air_opt_bw_skey/1, xa_air_opt_bw_kpart/1, xa_air_opt_bw_kroot/1, xa_air_opt_bw_cold_preds_p/3, xa_air_opt_bw_jump_to/2, xa_air_opt_bw_bare_p/2, xa_air_opt_bw_join/5, xa_air_opt_bw_next/3, xa_air_opt_bw_spine/6, xa_air_opt_bw_sites/3, xa_air_opt_bw_avail_p/3, xa_air_opt_bw_root_avail_p/3, xa_air_opt_bw_elig_p/3, xa_air_opt_bw_groups/5, xa_air_opt_bw_group_list/3, xa_air_opt_bw_top/2, xa_air_opt_bw_hconds/3, xa_air_opt_bw_smap/3, xa_air_opt_bw_members/2, xa_air_opt_bw_sconds/5, xa_air_opt_bw_conds/3, xa_air_opt_bw_gain/3, xa_air_opt_bw_pick/4, xa_air_opt_bw_foreign_sign_p/2, xa_air_opt_bw_range_fact/1, xa_air_opt_bw_rok/2, xa_air_opt_bw_rng/3, xa_air_opt_bw_bits_rng/2, xa_air_opt_bw_rng2/5, xa_air_opt_bw_nonneg_p/4, xa_air_opt_bw_succs/2, xa_air_opt_bw_walk/7, xa_air_opt_bw_absorb/5, xa_air_opt_bw_plain_insts_p/2, xa_air_opt_bw_cold_only_p/1, xa_air_opt_bw_region_ok_p/2, xa_air_opt_bw_idoms_clear_p/4, xa_air_opt_bw_after/7, xa_air_opt_bw_defs/3, xa_air_opt_bw_def_insts/3, xa_air_opt_bw_op_uses/3, xa_air_opt_bw_ops_uses/3, xa_air_opt_bw_fact_uses/3, xa_air_opt_bw_insts_uses/4, xa_air_opt_bw_blk_uses/2, xa_air_opt_bw_param_uses/3, xa_air_opt_bw_liveouts/8, xa_air_opt_bw_f64_crowded_p/4, xa_air_opt_bw_doms/3, xa_air_opt_bw_f64_in/4, xa_air_opt_bw_f64_insts/5, xa_air_opt_bw_f64_ops/4, xa_air_opt_bw_f64_op/4, xa_air_opt_bw_nf64/3, xa_air_opt_bw_add_new/4, xa_air_opt_bw_last/3, xa_air_opt_bw_gkey_in_p/2, xa_air_opt_bw_mem_set/3, xa_air_opt_bw_plan/2, xa_air_opt_bw_from/2, xa_air_opt_bw_try_ms/9, xa_air_opt_bw_head_group/2, xa_air_opt_bw_other_groups/3, xa_air_opt_bw_plan_region/7, xa_air_opt_bw_blk_names_of/3, xa_air_opt_bw_zcheck_blks/3, xa_air_opt_bw_zuses_ok/3, xa_air_opt_bw_ninsts/3, xa_air_opt_bw_mems_in_p/3, xa_air_opt_bw_find/4, xa_air_opt_bw_pfx_free_m/2, xa_air_opt_bw_pick_pfx/3, xa_air_opt_bw_ren_op/3, xa_air_opt_bw_ren_ops/4, xa_air_opt_bw_ren_facts/3, xa_air_opt_bw_ren_defs/3, xa_air_opt_bw_ren_insts/5, xa_air_opt_bw_ren_targs/6, xa_air_opt_bw_ren_term/5, xa_air_opt_bw_g_add/4, xa_air_opt_bw_g_bound/5, xa_air_opt_bw_g_insts/4, xa_air_opt_bw_g_blocks/8, xa_air_opt_bw_clone_blk/6, xa_air_opt_bw_cold_blk/3, xa_air_opt_bw_out_blk/2, xa_air_opt_bw_ren_maps/5, xa_air_opt_bw_pfx_vars/3, xa_air_opt_bw_merge_facts/4, xa_air_opt_bw_merge_params/6, xa_air_opt_bw_var_ops/3, xa_air_opt_bw_hot_set/5, xa_air_opt_bw_clones/9, xa_air_opt_bw_assemble/13, xa_air_opt_bw_blk_names/2, xa_air_opt_bw_apply/5, xa_air_opt_bw_rounds/6, xa_air_opt_bw_tidy/1, xa_air_opt_bw_ult_def_p/3, xa_air_opt_bw_has_checks_p/3, xa_air_opt_bw_fn/1, xa_air_opt_su_add_defs/4, xa_air_opt_su_no_abn_insts_p/3, xa_air_opt_l_unroll_scan_fn/1, xa_air_opt_kd_attr_true_p/2, xa_air_opt_kd_add_ref_aliases/3, xa_air_opt_kd_all_nil_p/1, xa_air_opt_kd_fn_seeded/2, xa_air_opt_kd_fn/1, xa_air_opt_l_mul_k_shape/1, xa_air_opt_l_match_mul_k/7, xa_air_opt_l_sr_mul_k/21, xa_air_opt_lh_loop_safe_p/2, xa_air_opt_lh_pick_best/5, xa_air_opt_l_hoist_imm64_fn/1, xa_air_opt_lv_hoist_bc/5, xa_air_opt_lv_hoist_fit/9, xa_air_opt_lv_i32_meta/3, xa_air_opt_lv_sv_small_div_any/6, xa_air_opt_lv_i32_fold_add/3]).
 
@@ -5517,7 +5517,32 @@ xa_air_opt_lh_op_ok_p(Op, AllowAnd) ->
             end
     end.
 
-%% Weight non-imm32 `i64` immediates in `insts[i..n)` for loop preheader hoisting (multiply > ALU > `l.and`).
+%% Extract the hoistable non-imm32 `i64` constant `(pos . val)` of `ins` (`pos` = 0 for `l.shr` mask, 1 otherwise), or nil.
+% local
+xa_air_opt_lh_imm_info(Op, Args, AllowAnd) ->
+    case (not ((is_list(Args) andalso Args =/= []) andalso al_pairp(al_cdr(Args)))) of
+        true -> nil;
+        false ->
+            case ((Op =:= "l.shr") andalso (xa_air_v_op_tag(al_nth(0, Args)) =:= 'imm-i')) of
+                true -> C = xa_air_v_op_arg1(al_nth(0, Args)),
+                case (is_number(C) andalso (not is_float(C)) andalso (not al_truthy(xa_air_opt_kb_imm32_p(C)))) of
+                    true -> al_cons(0, C);
+                    false -> nil
+                end;
+                false -> case (al_truthy(xa_air_opt_lh_op_ok_p(Op, AllowAnd)) andalso
+                    (not ((Op =:= "l.add") andalso (al_nth(1, Args) =:= ['imm-i', 0]))) andalso
+                    (xa_air_v_op_tag(al_nth(1, Args)) =:= 'imm-i')) of
+                    true -> C_1 = xa_air_v_op_arg1(al_nth(1, Args)),
+                    case (is_number(C_1) andalso (not is_float(C_1)) andalso (not al_truthy(xa_air_opt_kb_imm32_p(C_1)))) of
+                        true -> al_cons(1, C_1);
+                        false -> nil
+                    end;
+                    false -> nil
+                end
+            end
+    end.
+
+%% Weight non-imm32 `i64` immediates in `insts[i..n)` for loop preheader hoisting (multiply > shift-mask > ALU > `l.and`).
 % local
 % -spec xa_air_opt_lh_count_insts(list(), integer(), integer(), any(), any(), any()) -> any().
 xa_air_opt_lh_count_insts(Insts, I, N, AllowAnd, CntM, Ks) ->
@@ -5527,43 +5552,40 @@ xa_air_opt_lh_count_insts(Insts, I, N, AllowAnd, CntM, Ks) ->
             Ins = al_at(Insts, I),
             Op = al_str(xa_air_inst_op(Ins)),
             Dsts = xa_air_inst_dsts(Ins),
-            Args = xa_air_inst_args(Ins),
-            case (al_truthy(xa_air_opt_lh_op_ok_p(Op, AllowAnd)) andalso
-                (is_list(Dsts) andalso Dsts =/= []) andalso
-                (al_str(xa_air_v_param_type(al_car(Dsts))) =:= "i64") andalso
-                (is_list(Args) andalso Args =/= []) andalso
-                al_pairp(al_cdr(Args)) andalso
-                (not ((Op =:= "l.add") andalso (al_nth(1, Args) =:= ['imm-i', 0]))) andalso
-                (xa_air_v_op_tag(al_nth(1, Args)) =:= 'imm-i')) of
+            Info = case ((is_list(Dsts) andalso Dsts =/= []) andalso
+                (al_str(xa_air_v_param_type(al_car(Dsts))) =:= "i64")) of
+                true -> xa_air_opt_lh_imm_info(Op, xa_air_inst_args(Ins), AllowAnd);
+                false -> nil
+            end,
+            case (not (Info =:= nil orelse Info =:= [])) of
                 true ->
-                    C = xa_air_v_op_arg1(al_nth(1, Args)),
-                    case (is_number(C) andalso (not is_float(C)) andalso (not al_truthy(xa_air_opt_kb_imm32_p(C)))) of
-                        true ->
-                            W = case ((Op =:= "l.umulh") orelse (Op =:= "l.mulh") orelse (Op =:= "l.mul")) of
-                                true -> 12;
-                                false -> case (Op =:= "l.and") of
-                                    true -> 1;
-                                    false -> 4
-                                end
-                            end,
-                            Prev = case maps:is_key(C, CntM) of
-                                true -> maps:get(C, CntM, nil);
-                                false -> 0
-                            end,
-                            Nks = case (Prev =:= 0) of
-                                true -> al_cons(C, Ks);
-                                false -> Ks
-                            end,
-                            xa_air_opt_lh_count_insts(
-                                Insts,
-                                al_wrap((I + 1)),
-                                N,
-                                AllowAnd,
-                                al_put(CntM, C, al_wrap((Prev + W))),
-                                Nks
-                            );
-                        false -> xa_air_opt_lh_count_insts(Insts, al_wrap((I + 1)), N, AllowAnd, CntM, Ks)
-                    end;
+                    C = al_cdr(Info),
+                    W = case ((Op =:= "l.umulh") orelse (Op =:= "l.mulh") orelse (Op =:= "l.mul")) of
+                        true -> 12;
+                        false -> case (Op =:= "l.shr") of
+                            true -> 8;
+                            false -> case (Op =:= "l.and") of
+                                true -> 1;
+                                false -> 4
+                            end
+                        end
+                    end,
+                    Prev = case maps:is_key(C, CntM) of
+                        true -> maps:get(C, CntM, nil);
+                        false -> 0
+                    end,
+                    Nks = case (Prev =:= 0) of
+                        true -> al_cons(C, Ks);
+                        false -> Ks
+                    end,
+                    xa_air_opt_lh_count_insts(
+                        Insts,
+                        al_wrap((I + 1)),
+                        N,
+                        AllowAnd,
+                        al_put(CntM, C, al_wrap((Prev + W))),
+                        Nks
+                    );
                 false -> xa_air_opt_lh_count_insts(Insts, al_wrap((I + 1)), N, AllowAnd, CntM, Ks)
             end
     end.
@@ -5632,21 +5654,19 @@ xa_air_opt_lh_rw_insts(Insts, I, N, AllowAnd, Km, Acc, Chg) ->
             Op = al_str(xa_air_inst_op(Ins)),
             Dsts = xa_air_inst_dsts(Ins),
             Args = xa_air_inst_args(Ins),
-            Hit = case al_truthy(xa_air_opt_lh_op_ok_p(Op, AllowAnd)) of
-                true ->
-                    ((is_list(Dsts) andalso Dsts =/= []) andalso
-                        (al_str(xa_air_v_param_type(al_car(Dsts))) =:= "i64") andalso
-                        (is_list(Args) andalso Args =/= []) andalso
-                        al_pairp(al_cdr(Args)) andalso
-                        (not ((Op =:= "l.add") andalso (al_nth(1, Args) =:= ['imm-i', 0]))) andalso
-                        (xa_air_v_op_tag(al_nth(1, Args)) =:= 'imm-i') andalso
-                        maps:is_key(xa_air_v_op_arg1(al_nth(1, Args)), Km));
+            Info = case ((is_list(Dsts) andalso Dsts =/= []) andalso
+                (al_str(xa_air_v_param_type(al_car(Dsts))) =:= "i64")) of
+                true -> xa_air_opt_lh_imm_info(Op, Args, AllowAnd);
                 false -> nil
             end,
+            Hit = ((not (Info =:= nil orelse Info =:= [])) andalso maps:is_key(al_cdr(Info), Km)),
             case al_truthy(Hit) of
                 true ->
-                    Vn = maps:get(xa_air_v_op_arg1(al_nth(1, Args)), Km, nil),
-                    Nargs = [al_nth(0, Args) | al_cons([var, Vn], al_cdr(al_cdr(Args)))],
+                    Vn = maps:get(al_cdr(Info), Km, nil),
+                    Nargs = case (al_car(Info) =:= 0) of
+                        true -> al_cons([var, Vn], al_cdr(Args));
+                        false -> [al_nth(0, Args) | al_cons([var, Vn], al_cdr(al_cdr(Args)))]
+                    end,
                     Nins = xa_air_mk_inst(
                         xa_air_inst_dsts(Ins),
                         xa_air_inst_op(Ins),
@@ -5693,26 +5713,7 @@ xa_air_opt_lh_insts_cand_p(Insts, I, N, AllowAnd) ->
                 true -> Op0;
                 false -> al_str(Op0)
             end,
-            case (al_truthy(xa_air_opt_lh_op_ok_p(Op, AllowAnd)) andalso
-                al_truthy(begin
-                    Args = xa_air_inst_args(Ins),
-                    case (is_list(Args) andalso Args =/= []) of
-                        true ->
-                            case al_pairp(al_cdr(Args)) of
-                                true ->
-                                    case (xa_air_v_op_tag(al_nth(1, Args)) =:= 'imm-i') of
-                                        true ->
-                                            begin
-                                                C = xa_air_v_op_arg1(al_nth(1, Args)),
-                                                (is_number(C) andalso (not is_float(C)) andalso (not al_truthy(xa_air_opt_kb_imm32_p(C))))
-                                            end;
-                                        false -> nil
-                                    end;
-                                false -> nil
-                            end;
-                        false -> nil
-                    end
-                end)) of
+            case (not al_null(xa_air_opt_lh_imm_info(Op, xa_air_inst_args(Ins), AllowAnd))) of
                 true -> true;
                 false -> xa_air_opt_lh_insts_cand_p(Insts, al_wrap((I + 1)), N, AllowAnd)
             end
@@ -5764,7 +5765,22 @@ xa_air_opt_l_hoist_imm64_fn(Fn) ->
                     Rn = xa_air_opt_build_rpo_num(Rpo, 0, #{}),
                     Bm0 = xa_air_opt_licm_bm_init(Blocks, 0, Nb, #{}),
                     Hdrs = xa_air_opt_licm_headers(Rpo, Hm, nil),
-                    Res = xa_air_opt_lh_loops(Hdrs, Hm, PredsM, Rn, Rpo, Blocks, Blkidx, Valtbl, AllowAnd, Bm0, nil, 0, nil),
+                    Res = xa_air_opt_lh_loops(
+                        Hdrs,
+                        Hm,
+                        PredsM,
+                        Rn,
+                        Rpo,
+                        Blocks,
+                        Blkidx,
+                        Valtbl,
+                        AllowAnd,
+                        Bm0,
+                        nil,
+                        #{},
+                        0,
+                        nil
+                    ),
                     case (not al_truthy(al_nth(3, Res))) of
                         true -> Fn;
                         false ->
@@ -5778,10 +5794,11 @@ xa_air_opt_l_hoist_imm64_fn(Fn) ->
             end
     end.
 
-%% Hoist up to 4 weighted non-imm32 constants per call-free natural loop into its preheader.
+%% Hoist up to 4 weighted non-imm32 constants per call-free natural loop into its preheader, reusing constants
+%% already hoisted into the same preheader block `pre` (`pre-km`).
 % local
-% -spec xa_air_opt_lh_loops(any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), integer(), any()) -> any().
-xa_air_opt_lh_loops(Hdrs, Hm, PredsM, Rn, Rpo, Blocks, Blkidx, Valtbl, AllowAnd, Bm, EntryIns, Id, Chg) ->
+% -spec xa_air_opt_lh_loops(any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), integer(), any()) -> any().
+xa_air_opt_lh_loops(Hdrs, Hm, PredsM, Rn, Rpo, Blocks, Blkidx, Valtbl, AllowAnd, Bm, EntryIns, PreKm, Id, Chg) ->
     case (Hdrs =:= nil orelse Hdrs =:= []) of
         true -> [Bm, EntryIns, Id, Chg];
         false ->
@@ -5805,15 +5822,21 @@ xa_air_opt_lh_loops(Hdrs, Hm, PredsM, Rn, Rpo, Blocks, Blkidx, Valtbl, AllowAnd,
                         AllowAnd,
                         Bm,
                         EntryIns,
+                        PreKm,
                         Id,
                         Chg
                     );
                 false ->
                     Cr = xa_air_opt_lh_count_blks(Bids, Bm, AllowAnd, #{}, nil),
-                    Pr = xa_air_opt_lh_pick_n(al_cdr(Cr), al_car(Cr), Valtbl, 4, Id, #{}, nil),
+                    BaseKm = case maps:is_key(Pre, PreKm) of
+                        true -> maps:get(Pre, PreKm, nil);
+                        false -> #{}
+                    end,
+                    Pr = xa_air_opt_lh_pick_n(al_cdr(Cr), al_car(Cr), Valtbl, 4, Id, BaseKm, nil),
                     Km = al_nth(0, Pr),
                     Pins = al_nth(1, Pr),
-                    case (Pins =:= nil orelse Pins =:= []) of
+                    Reused = ((Pins =:= nil orelse Pins =:= []) andalso (not (al_len(BaseKm) =:= 0))),
+                    case ((Pins =:= nil orelse Pins =:= []) andalso (not al_truthy(Reused))) of
                         true ->
                             xa_air_opt_lh_loops(
                                 al_cdr(Hdrs),
@@ -5827,14 +5850,32 @@ xa_air_opt_lh_loops(Hdrs, Hm, PredsM, Rn, Rpo, Blocks, Blkidx, Valtbl, AllowAnd,
                                 AllowAnd,
                                 Bm,
                                 EntryIns,
+                                PreKm,
                                 al_nth(2, Pr),
                                 Chg
                             );
                         false ->
                             Bm1 = xa_air_opt_lh_rw_blks(Bids, Bm, AllowAnd, Km),
-                            case (Pre =:= entry) of
-                                true ->
-                                    xa_air_opt_lh_loops(
+                            Pkm1 = al_put(PreKm, Pre, Km),
+                            case (Pins =:= nil orelse Pins =:= []) of
+                                true -> xa_air_opt_lh_loops(
+                                    al_cdr(Hdrs),
+                                    Hm,
+                                    PredsM,
+                                    Rn,
+                                    Rpo,
+                                    Blocks,
+                                    Blkidx,
+                                    Valtbl,
+                                    AllowAnd,
+                                    Bm1,
+                                    EntryIns,
+                                    Pkm1,
+                                    al_nth(2, Pr),
+                                    true
+                                );
+                                false -> case (Pre =:= entry) of
+                                    true -> xa_air_opt_lh_loops(
                                         al_cdr(Hdrs),
                                         Hm,
                                         PredsM,
@@ -5846,11 +5887,11 @@ xa_air_opt_lh_loops(Hdrs, Hm, PredsM, Rn, Rpo, Blocks, Blkidx, Valtbl, AllowAnd,
                                         AllowAnd,
                                         Bm1,
                                         xa_append_fast(EntryIns, Pins),
+                                        Pkm1,
                                         al_nth(2, Pr),
                                         true
                                     );
-                                false ->
-                                    Pv = maps:get(Pre, Bm1, nil),
+                                    false -> Pv = maps:get(Pre, Bm1, nil),
                                     Npv = xa_air_opt_licm_vec_append(Pv, 0, al_len(Pv), Pins, nil),
                                     xa_air_opt_lh_loops(
                                         al_cdr(Hdrs),
@@ -5864,9 +5905,11 @@ xa_air_opt_lh_loops(Hdrs, Hm, PredsM, Rn, Rpo, Blocks, Blkidx, Valtbl, AllowAnd,
                                         AllowAnd,
                                         al_put(Bm1, Pre, Npv),
                                         EntryIns,
+                                        Pkm1,
                                         al_nth(2, Pr),
                                         true
                                     )
+                                end
                             end
                     end
             end
