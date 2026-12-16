@@ -40,7 +40,9 @@ to_core_ctx(Ctx) ->
         os_net_tls_native:tlscryptoctx_cipher_suite_id(Ctx),
         os_net_tls_native:tlscryptoctx_wiped(Ctx),
         os_net_tls_native:tlscryptoctx_slot_handle(Ctx),
-        os_net_tls_native:tlscryptoctx_hs_state(Ctx)
+        os_net_tls_native:tlscryptoctx_hs_state(Ctx),
+        os_net_tls_native:tlscryptoctx_hs_frag_pieces(Ctx),
+        os_net_tls_native:tlscryptoctx_hs_frag_len(Ctx)
     ).
 
 %% Project core SansIoCoreCtx back into TlsCryptoCtx.
@@ -56,7 +58,9 @@ from_core_ctx(C) ->
         acr_tls_sansio_core:sansiocorectx_suite_id(C),
         acr_tls_sansio_core:sansiocorectx_wiped(C),
         acr_tls_sansio_core:sansiocorectx_slot_handle(C),
-        acr_tls_sansio_core:sansiocorectx_hs_state(C)
+        acr_tls_sansio_core:sansiocorectx_hs_state(C),
+        acr_tls_sansio_core:sansiocorectx_hs_frag_pieces(C),
+        acr_tls_sansio_core:sansiocorectx_hs_frag_len(C)
     ).
 
 %% Project core SansIoPeerInfo into os_net_tls_native TlsPeerFacts.

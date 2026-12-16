@@ -114,18 +114,25 @@ enum AcrTlsCrypto {
         return x & 4294967295
     }
 
-    /// Build n zero bytes eight at a time; private so its recursion skips the exported entry checks.
-    private static func zeroBytesRun(_ n: Int64) -> String {
-        if n <= 8 {
-            return sub(bytesU64(0), 0, n)
+    /// Fill n zero bytes into an exact-sized affine strbuf (CT-clean, zero bytes-u64 or sub calls).
+    // !unique: sb: !strbuf
+    private static func zeroBytesLoop(_ n: Int64, _ sb: Strbuf) -> String {
+        if n <= 0 {
+            return strbufToStr(sb)
+        } else if n >= 4 {
+            return zeroBytesLoop(n - 4, strbufPushU32Bang(sb, 0))
         } else {
-            return bytesU64(0) + zeroBytesRun(n - 8)
+            return zeroBytesLoop(n - 1, strbufPushByteBang(sb, 0))
         }
     }
 
-    /// Build the few zero padding bytes needed by HKDF, SHA-512 and AEAD.
+    /// Build the zero padding bytes needed by HKDF, SHA-512 and AEAD.
     static func zeroBytes(_ n: Int64) -> String {
-        return zeroBytesRun(n)
+        if n <= 0 {
+            return ""
+        } else {
+            return zeroBytesLoop(n, strbufNew(n))
+        }
     }
 
     /// AEAD key length of a supported TLS 1.3 suite: 16 for TLS_AES_128_GCM_SHA256 (0x1301), else 32
@@ -208,22 +215,36 @@ enum AcrTlsCrypto {
         return hmacSha256(salt, ikm)
     }
 
-    /// Derive HKDF blocks with a one-byte counter that terminates before it can wrap.
-    private static func hkdfExpandLoop(_ hl: Int64, _ prk: String, _ info: String, _ n: Int64, _ i: Int64, _ prev: String, _ acc: String) -> String {
-        if Int64(acc.count) >= n {
-            return sub(acc, 0, n)
+    /// Derive HKDF blocks with a one-byte counter into an exact-sized affine strbuf (zero 1-byte sub interning).
+    // !unique: sb: !strbuf
+    private static func hkdfExpandLoop(_ hl: Int64, _ bsz: Int64, _ prk: String, _ info: String, _ n: Int64, _ done: Int64, _ i: Int64, _ prev: String, _ sb: Strbuf) -> String {
+        if done >= n {
+            return strbufToStr(sb)
         } else {
-            let block = tlsHmac(hl, prk, prev + info + bytesByte(i))
-            return hkdfExpandLoop(hl, prk, info, n, i + 1, block, acc + block)
+            let mb: Strbuf = strbufNew((Int64(prev.count) + Int64(info.count)) + 1) // !unique
+            let mb_2: Strbuf = strbufPushStrBang(mb, prev) // !unique
+            let mb_3: Strbuf = strbufPushStrBang(mb_2, info) // !unique
+            let mb_4: Strbuf = strbufPushByteBang(mb_3, i) // !unique
+            let block = tlsHmac(hl, prk, strbufToStr(mb_4))
+            let rem = n - done
+            if rem >= bsz {
+                let sb1: Strbuf = strbufPushStrBang(sb, block) // !unique
+                return hkdfExpandLoop(hl, bsz, prk, info, n, done + bsz, i + 1, block, sb1)
+            } else {
+                let sb1: Strbuf = strbufPushSliceBang(sb, block, 0, rem) // !unique
+                return strbufToStr(sb1)
+            }
         }
     }
 
-    /// Expand up to 255 hash blocks as required by RFC 5869.
+    /// Expand up to 255 hash blocks as required by RFC 5869 (SHA-256 hl=32 or SHA-384 hl=48).
     private static func hkdfExpandH(_ hl: Int64, _ prk: String, _ info: String, _ length: Int64) -> String {
-        if (length < 0 || length > (255 * hl)) {
+        if !(hl == 32 || hl == 48) {
+            fatalError("Invalid HKDF hash length")
+        } else if (length < 0 || length > (255 * hl)) {
             fatalError("Invalid HKDF output length")
         } else {
-            return hkdfExpandLoop(hl, prk, info, length, 1, "", "")
+            return hkdfExpandLoop(hl, hl, prk, info, length, 0, 1, "", strbufNew(length))
         }
     }
 
@@ -234,20 +255,26 @@ enum AcrTlsCrypto {
 
     /// Apply the TLS 1.3 namespace using the bounded HkdfLabel encoding, with the hl-byte hash.
     static func hkdfExpandLabelH(_ hl: Int64, _ secret: String, _ label: String, _ context: String, _ length: Int64) -> String {
-        let tlsLabel = "tls13 " + label
-        if (label == "" ||
-            Int64(tlsLabel.count) > 255 ||
-            Int64(context.count) > 255 ||
-            length < 0 ||
-            length > (255 * hl)) {
-            fatalError("Invalid TLS HKDF label or length")
+        if !(hl == 32 || hl == 48) {
+            fatalError("Invalid HKDF hash length")
         } else {
-            return hkdfExpandH(
-                hl,
-                secret,
-                bytesU16Be(length) + bytesByte(Int64(tlsLabel.count)) + tlsLabel + bytesByte(Int64(context.count)) + context,
-                length
-            )
+            let tlsLabel = "tls13 " + label
+            if (label == "" ||
+                Int64(tlsLabel.count) > 255 ||
+                Int64(context.count) > 255 ||
+                length < 0 ||
+                length > (255 * hl)) {
+                fatalError("Invalid TLS HKDF label or length")
+            } else {
+                let ib: Strbuf = strbufNew(4 + (Int64(tlsLabel.count) + Int64(context.count))) // !unique
+                let ib_2: Strbuf = strbufPushByteBang(ib, (length >> 8) & 255) // !unique
+                let ib_3: Strbuf = strbufPushByteBang(ib_2, length & 255) // !unique
+                let ib_4: Strbuf = strbufPushByteBang(ib_3, Int64(tlsLabel.count)) // !unique
+                let ib_5: Strbuf = strbufPushStrBang(ib_4, tlsLabel) // !unique
+                let ib_6: Strbuf = strbufPushByteBang(ib_5, Int64(context.count)) // !unique
+                let ib_7: Strbuf = strbufPushStrBang(ib_6, context) // !unique
+                return hkdfExpandH(hl, secret, strbufToStr(ib_7), length)
+            }
         }
     }
 

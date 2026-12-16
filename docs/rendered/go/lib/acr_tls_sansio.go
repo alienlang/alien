@@ -95,6 +95,8 @@ func toCoreCtx(ctx tls.Tlscryptoctx) core.Sansiocorectx {
 		tls.tlscryptoctxWiped(ctx),
 		tls.tlscryptoctxSlotHandle(ctx),
 		tls.tlscryptoctxHsState(ctx),
+		tls.tlscryptoctxHsFragPieces(ctx),
+		tls.tlscryptoctxHsFragLen(ctx),
 	)
 }
 
@@ -111,6 +113,8 @@ func fromCoreCtx(c core.Sansiocorectx) tls.Tlscryptoctx {
 		core.sansiocorectxWiped(c),
 		core.sansiocorectxSlotHandle(c),
 		core.sansiocorectxHsState(c),
+		core.sansiocorectxHsFragPieces(c),
+		core.sansiocorectxHsFragLen(c),
 	)
 }
 

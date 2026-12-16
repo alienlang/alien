@@ -154,17 +154,23 @@ def acr_tls_crypto__le32_decimal(input: str) -> str:
 def acr_tls_crypto__u32(x: int) -> int:
     return (x & 4294967295)
 
-# Build n zero bytes eight at a time; private so its recursion skips the exported entry checks.
+# Fill n zero bytes into an exact-sized affine strbuf (CT-clean, zero bytes-u64 or sub calls).
 # local
-def acr_tls_crypto__zero_bytes_run(n: int) -> str:
-    if (n <= 8):
-        return al_sub(bytes_u64(0), 0, n)
+# !unique: sb: !strbuf
+def acr_tls_crypto__zero_bytes_loop(n: int, sb: Strbuf) -> str:
+    if (n <= 0):
+        return strbuf_to_str(sb)
+    elif (n >= 4):
+        return acr_tls_crypto__zero_bytes_loop(al_wrap((n - 4)), strbuf_push_u32_bang(sb, 0))
     else:
-        return (bytes_u64(0) + acr_tls_crypto__zero_bytes_run(al_wrap((n - 8))))
+        return acr_tls_crypto__zero_bytes_loop(al_wrap((n - 1)), strbuf_push_byte_bang(sb, 0))
 
-# Build the few zero padding bytes needed by HKDF, SHA-512 and AEAD.
+# Build the zero padding bytes needed by HKDF, SHA-512 and AEAD.
 def acr_tls_crypto__zero_bytes(n: int) -> str:
-    return acr_tls_crypto__zero_bytes_run(n)
+    if (n <= 0):
+        return ""
+    else:
+        return acr_tls_crypto__zero_bytes_loop(n, strbuf_new(n))
 
 # AEAD key length of a supported TLS 1.3 suite: 16 for TLS_AES_128_GCM_SHA256 (0x1301), else 32
 # (TLS_AES_256_GCM_SHA384 0x1302 and TLS_CHACHA20_POLY1305_SHA256 0x1303).
@@ -230,22 +236,35 @@ def acr_tls_crypto__hkdf_extract_h(hl: int, salt: str, ikm: str) -> str:
 def acr_tls_crypto__hkdf_extract_impl(salt: str, ikm: str) -> str:
     return hmac_sha256(salt, ikm)
 
-# Derive HKDF blocks with a one-byte counter that terminates before it can wrap.
+# Derive HKDF blocks with a one-byte counter into an exact-sized affine strbuf (zero 1-byte sub interning).
 # local
-def acr_tls_crypto__hkdf_expand_loop(hl: int, prk: str, info: str, n: int, i: int, prev: str, acc: str) -> str:
-    if (al_len(acc) >= n):
-        return al_sub(acc, 0, n)
+# !unique: sb: !strbuf
+def acr_tls_crypto__hkdf_expand_loop(hl: int, bsz: int, prk: str, info: str, n: int, done: int, i: int, prev: str, sb: Strbuf) -> str:
+    if (done >= n):
+        return strbuf_to_str(sb)
     else:
-        block = acr_tls_crypto__tls_hmac(hl, prk, (prev + info + bytes_byte(i)))
-        return acr_tls_crypto__hkdf_expand_loop(hl, prk, info, n, al_wrap((i + 1)), block, (acc + block))
+        mb: Strbuf = strbuf_new(al_wrap((al_wrap((al_len(prev) + al_len(info))) + 1)))  # !unique
+        mb_2: Strbuf = strbuf_push_str_bang(mb, prev)  # !unique
+        mb_3: Strbuf = strbuf_push_str_bang(mb_2, info)  # !unique
+        mb_4: Strbuf = strbuf_push_byte_bang(mb_3, i)  # !unique
+        block = acr_tls_crypto__tls_hmac(hl, prk, strbuf_to_str(mb_4))
+        rem = al_wrap((n - done))
+        if (rem >= bsz):
+            sb1: Strbuf = strbuf_push_str_bang(sb, block)  # !unique
+            return acr_tls_crypto__hkdf_expand_loop(hl, bsz, prk, info, n, al_wrap((done + bsz)), al_wrap((i + 1)), block, sb1)
+        else:
+            sb1: Strbuf = strbuf_push_slice_bang(sb, block, 0, rem)  # !unique
+            return strbuf_to_str(sb1)
 
-# Expand up to 255 hash blocks as required by RFC 5869.
+# Expand up to 255 hash blocks as required by RFC 5869 (SHA-256 hl=32 or SHA-384 hl=48).
 # local
 def acr_tls_crypto__hkdf_expand_h(hl: int, prk: str, info: str, length: int) -> str:
-    if ((length < 0) or (length > al_wrap((255 * hl)))):
+    if (not (al_num_eq(hl, 32) or al_num_eq(hl, 48))):
+        raise RuntimeError("Invalid HKDF hash length")
+    elif ((length < 0) or (length > al_wrap((255 * hl)))):
         raise RuntimeError("Invalid HKDF output length")
     else:
-        return acr_tls_crypto__hkdf_expand_loop(hl, prk, info, length, 1, "", "")
+        return acr_tls_crypto__hkdf_expand_loop(hl, hl, prk, info, length, 0, 1, "", strbuf_new(length))
 
 # Expand up to 255 SHA-256 blocks as required by RFC 5869.
 def acr_tls_crypto__hkdf_expand_impl(prk: str, info: str, length: int) -> str:
@@ -253,15 +272,25 @@ def acr_tls_crypto__hkdf_expand_impl(prk: str, info: str, length: int) -> str:
 
 # Apply the TLS 1.3 namespace using the bounded HkdfLabel encoding, with the hl-byte hash.
 def acr_tls_crypto__hkdf_expand_label_h(hl: int, secret: str, label: str, context: str, length: int) -> str:
-    tls_label = ("tls13 " + label)
-    if (al_equal(label, "") or
-        (al_len(tls_label) > 255) or
-        (al_len(context) > 255) or
-        (length < 0) or
-        (length > al_wrap((255 * hl)))):
-        raise RuntimeError("Invalid TLS HKDF label or length")
+    if (not (al_num_eq(hl, 32) or al_num_eq(hl, 48))):
+        raise RuntimeError("Invalid HKDF hash length")
     else:
-        return acr_tls_crypto__hkdf_expand_h(hl, secret, (acr_tls_crypto__bytes_u16_be(length) + bytes_byte(al_len(tls_label)) + tls_label + bytes_byte(al_len(context)) + context), length)
+        tls_label = ("tls13 " + label)
+        if (al_equal(label, "") or
+            (al_len(tls_label) > 255) or
+            (al_len(context) > 255) or
+            (length < 0) or
+            (length > al_wrap((255 * hl)))):
+            raise RuntimeError("Invalid TLS HKDF label or length")
+        else:
+            ib: Strbuf = strbuf_new(al_wrap((4 + al_wrap((al_len(tls_label) + al_len(context))))))  # !unique
+            ib_2: Strbuf = strbuf_push_byte_bang(ib, ((length >> 8) & 255))  # !unique
+            ib_3: Strbuf = strbuf_push_byte_bang(ib_2, (length & 255))  # !unique
+            ib_4: Strbuf = strbuf_push_byte_bang(ib_3, al_len(tls_label))  # !unique
+            ib_5: Strbuf = strbuf_push_str_bang(ib_4, tls_label)  # !unique
+            ib_6: Strbuf = strbuf_push_byte_bang(ib_5, al_len(context))  # !unique
+            ib_7: Strbuf = strbuf_push_str_bang(ib_6, context)  # !unique
+            return acr_tls_crypto__hkdf_expand_h(hl, secret, strbuf_to_str(ib_7), length)
 
 # Apply the TLS 1.3 namespace using the bounded HkdfLabel encoding (SHA-256).
 def acr_tls_crypto__hkdf_expand_label_impl(secret: str, label: str, context: str, length: int) -> str:

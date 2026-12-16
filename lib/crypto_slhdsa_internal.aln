@@ -395,7 +395,7 @@
         (wots-sort-chains msg n csum wlen (fx- s 1) o2))))
 
   ;; Pre-populate output vector with sig_i for every chain (handles s_i == 0 chains with zero hashing).
-  (def- wots-vfy-init-out ((sig str) (n i64) (i i64) (wlen i64) (out (vec str))) -> (vec str)
+  (def- wots-vfy-init-out ((sig str) (n i64) (i i64) (wlen i64) (out (!vec str))) -> (!vec str)
     (if (fx>= i wlen)
       out
       (let ((off (fx* i n)))
@@ -409,7 +409,7 @@
 
   ;; Bucket-sorted 4-lane AVX2 SHAKE WOTS+ verification loop (skips 0-step chains, batches equal/adjacent lengths).
   (def- wots-vfy-shake4-sorted ((lc LayerCtx) (cfg WotsSignCfg) (order i64-vec) (nz i64)
-                                (pos i64) (out (vec str))) -> (vec str)
+                                (pos i64) (out (!vec str))) -> (vec str)
     (if (fx>= pos nz)
       out
       (let* ((pr (layerctx-pr lc))
@@ -427,10 +427,10 @@
              (sched (pack-chain4-sched n (pack4-nib d0 d1 d2 d3) (pack4-nib s0 s1 s2 s3) (max4 s0 s1 s2 s3)))
              (pfxs (make-wots-shake4-pfxs lc kp (pack4 c0 c1 c2 c3)))
              (res (wots-chain4-var pfxs sched vs vs 0))
-             (o1 (put out c0 (h/quadstr-q0 res)))
-             (o2 (if (fx> rem 1) (put o1 c1 (h/quadstr-q1 res)) o1))
-             (o3 (if (fx> rem 2) (put o2 c2 (h/quadstr-q2 res)) o2))
-             (o4 (if (fx> rem 3) (put o3 c3 (h/quadstr-q3 res)) o3)))
+             ((o1 (!vec str)) (put out c0 (h/quadstr-q0 res)))
+             ((o2 (!vec str)) (if (fx> rem 1) (put o1 c1 (h/quadstr-q1 res)) o1))
+             ((o3 (!vec str)) (if (fx> rem 2) (put o2 c2 (h/quadstr-q2 res)) o2))
+             ((o4 (!vec str)) (if (fx> rem 3) (put o3 c3 (h/quadstr-q3 res)) o3)))
         (wots-vfy-shake4-sorted lc cfg order nz (fx+ pos 4) o4))))
 
   ;; FIPS 205 Algorithm 8 (wots_pkFromSig): reconstruct n-byte WOTS+ public key from signature.
@@ -444,7 +444,7 @@
            (csum (wots-csum-loop mpad 0 n 0))
            (cfg (make-wotssigncfg mpad csum kp))
            (parts (if is-shake
-                    (let* ((out0 (wots-vfy-init-out sig n 0 wlen (vec-make wlen "")))
+                    (let* (((out0 (!vec str)) (wots-vfy-init-out sig n 0 wlen (vec-make wlen "")))
                            (order (wots-sort-chains mpad n csum wlen 15 (i64-vec-make (fx+ wlen 1) 0)))
                            (nz (i64-vec-ref order wlen))
                            (out1 (wots-vfy-shake4-sorted lc cfg order nz 0 out0)))
@@ -662,34 +662,46 @@
   (def- const-fors-a ((a i64)) -> i64
     (cond ((fx= a 6) 6) ((fx= a 8) 8) ((fx= a 9) 9) ((fx= a 12) 12) (t 14)))
 
-  ;; Loop over all k FORS trees, collecting per-tree (sk || auth) signature parts and roots (<= 6 params).
-  (def- fors-sign-loop ((lc LayerCtx) (md str) (sk-seed str) (idx-leaf i64) (i i64) (acc StrPair)) -> StrPair
+  ;; Public FORS signing loop config (padded message digest + leaf index; keeps fors-sign-loop arity <= 6).
+  (struct ForsSignCfg (md str) (idx-leaf i64))
+
+  ;; Loop over all k FORS trees, writing per-tree (sk || auth) and roots into pre-sized affine strbufs (<= 6 params).
+  (def- fors-sign-loop ((lc LayerCtx) (cfg ForsSignCfg) (sk-seed str) (i i64)
+                        (sig-sb !strbuf) (root-sb !strbuf)) -> StrPair
     (let* ((pr (layerctx-pr lc))
            (k (h/slhparams-k pr)))
       (if (fx>= i k)
-        acc
+        (make-strpair (strbuf-to-str sig-sb) (strbuf-to-str root-sb))
         (let* ((n (h/slhparams-n pr))
                (a (const-fors-a (h/slhparams-a pr)))
                (total (fxshl 1 a))
                (base (fxshl i a))
-               (target (fors-index-at md a i))
+               (idx-leaf (forssigncfg-idx-leaf cfg))
+               (target (fors-index-at (forssigncfg-md cfg) a i))
                (tc (make-treectx lc (h/ADRS-FORS-TREE) idx-leaf base target a))
                (st0 (empty-th-buf a n))
                (st (if (h/slhparams-is-shake pr)
                      (fors-tree-shake4 tc sk-seed 0 total st0)
                      (fors-tree-scalar tc sk-seed 0 total st0)))
-               (rev-sk (slot-get st (fx+ (fxshl a 1) 1) n))
-               (root (slot-get st a n))
-               (auth-bytes (auth-collect st a n))
-               (tree-sig (cat rev-sk auth-bytes)))
-          (fors-sign-loop lc md sk-seed idx-leaf (fx+ i 1)
-            (make-strpair (cat (strpair-a acc) tree-sig) (cat (strpair-b acc) root)))))))
+               (sk-off (slot-off (fx+ (fxshl a 1) 1) n))
+               (auth-off (slot-off (fx+ a 1) n))
+               (root-off (slot-off a n))
+               ((sig-sb1 !strbuf) (copy-u32-loop! st sk-off (fx+ sk-off n) sig-sb))
+               ((sig-sb2 !strbuf) (copy-u32-loop! st auth-off sk-off sig-sb1))
+               ((root-sb1 !strbuf) (copy-u32-loop! st root-off (fx+ root-off n) root-sb)))
+          (fors-sign-loop lc cfg sk-seed (fx+ i 1) sig-sb2 root-sb1)))))
 
   ;; CT Kernel 2: FIPS 205 Algorithm 16 (fors_sign) + PK_FORS in one pass -> (SIG_FORS . PK_FORS).
   (def slhdsa-fors-sign ((pr h/SlhParams) (md str) (sk-seed str) (pk-pad str)
                          (thi i64) (tlo i64) (idx-leaf i64)) -> (pair str str)
-    (let* ((lc (make-layerctx pr pk-pad 0 thi tlo))
-           (res (fors-sign-loop lc (cat md "000000") sk-seed idx-leaf 0 (make-strpair "" "")))
+    (let* ((n (h/slhparams-n pr))
+           (a (const-fors-a (h/slhparams-a pr)))
+           (k (h/slhparams-k pr))
+           (lc (make-layerctx pr pk-pad 0 thi tlo))
+           (cfg (make-forssigncfg (cat md "000000") idx-leaf))
+           (sig-cap (slot-off (fx+ k (fors-bit-pos a k)) n))
+           (root-cap (slot-off k n))
+           (res (fors-sign-loop lc cfg sk-seed 0 (strbuf-new sig-cap) (strbuf-new root-cap)))
            (roots-adrs (lc-adrs lc (h/ADRS-FORS-ROOTS) idx-leaf 0 0))
            (pk-fors (h/slh-t-l pr pk-pad roots-adrs (strpair-b res))))
       (cons (strpair-a res) pk-fors)))
@@ -814,19 +826,20 @@
   ;; 6. Hypertree (FIPS 205 Section 7, Algorithms 12-13)
   ;; ---------------------------------------------------------------------------
 
-  ;; FIPS 205 Algorithm 12 (ht_sign): sign layer 0..d-1 threading root_j into layer j+1 via forward binary cat.
+  ;; FIPS 205 Algorithm 12 (ht_sign): sign layer 0..d-1 threading root_j into layer j+1 into a pre-sized strbuf.
   (def- ht-sign-loop ((pr h/SlhParams) (msg-node str) (sk-seed str) (pk-pad str)
                       (ti h/TreeIdx) (idx-leaf i64) (layer i64) (d i64)
-                      (acc str)) -> str
+                      (sb !strbuf)) -> str
     (if (fx>= layer d)
-      acc
+      (strbuf-to-str sb)
       (let* ((res (slhdsa-xmss-sign-layer pr msg-node sk-seed pk-pad layer (h/treeidx-hi ti) (h/treeidx-lo ti) idx-leaf))
              (sig-j (car res))
              (root-j (cdr res))
              (hp (h/slhparams-hp pr))
              (next-leaf (h/tree-idx-step-leaf ti hp))
-             (next-ti (h/tree-idx-step-next ti hp)))
-        (ht-sign-loop pr root-j sk-seed pk-pad next-ti next-leaf (fx+ layer 1) d (cat acc sig-j)))))
+             (next-ti (h/tree-idx-step-next ti hp))
+             ((sb1 !strbuf) (strbuf-push-str! sb sig-j)))
+        (ht-sign-loop pr root-j sk-seed pk-pad next-ti next-leaf (fx+ layer 1) d sb1))))
 
   ;; FIPS 205 Algorithm 13 (ht_verify): reconstruct top-layer root from SIG_HT and PK_FORS.
   (def- ht-verify-loop ((pr h/SlhParams) (node str) (sig-ht str) (pk-pad str)
@@ -879,7 +892,9 @@
                 (ti (h/digest-split-tree pr digest))
                 (idx-leaf (h/digest-split-leaf pr digest))
                 (fors-res (slhdsa-fors-sign pr md sk-seed pk-pad (h/treeidx-hi ti) (h/treeidx-lo ti) idx-leaf))
-                (sig-ht (ht-sign-loop pr (cdr fors-res) sk-seed pk-pad ti idx-leaf 0 (h/slhparams-d pr) "")))
+                (d (h/slhparams-d pr))
+                (xmss-bytes (fx* (fx+ (h/slhparams-wots-len pr) (h/slhparams-hp pr)) n))
+                (sig-ht (ht-sign-loop pr (cdr fors-res) sk-seed pk-pad ti idx-leaf 0 d (strbuf-new (fx* d xmss-bytes)))))
            (res/Ok (cat r (cat (car fors-res) sig-ht))))))))
 
   ;; Unwrapped verification kernel over pre-extracted PK parts and cached pk-pad; compares root with ct/ct-eq.

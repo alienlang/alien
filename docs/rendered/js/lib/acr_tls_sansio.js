@@ -71,7 +71,9 @@ function acr_tls_sansio__toCoreCtx(ctx) {
     tls.tlscryptoctxCipherSuiteId(ctx),
     tls.tlscryptoctxWiped(ctx),
     tls.tlscryptoctxSlotHandle(ctx),
-    tls.tlscryptoctxHsState(ctx)
+    tls.tlscryptoctxHsState(ctx),
+    tls.tlscryptoctxHsFragPieces(ctx),
+    tls.tlscryptoctxHsFragLen(ctx)
   );
 }
 
@@ -88,7 +90,9 @@ function acr_tls_sansio__fromCoreCtx(c) {
     core.sansiocorectxSuiteId(c),
     core.sansiocorectxWiped(c),
     core.sansiocorectxSlotHandle(c),
-    core.sansiocorectxHsState(c)
+    core.sansiocorectxHsState(c),
+    core.sansiocorectxHsFragPieces(c),
+    core.sansiocorectxHsFragLen(c)
   );
 }
 
