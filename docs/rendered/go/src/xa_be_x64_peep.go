@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 139 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 141 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -4927,7 +4927,10 @@ func xaBeX64PpSt32Disps(xs any, m any) any {
 // `base != 5` (`%rbp`), preserving Wave 4A-3 C-stack `raw-i32` `(135 t 5 disp) + (145 32 d t)` load pairs.
 // local
 func xaBeX64PpTryMovsxdRm32(ins any, r1 any, ltM any, st32M any, noMvRetP any) any {
-	if ((!pairp(r1)) || (nth(2, ins) == 5) || ((!(st32M == nil)) && alHas(st32M, nth(3, ins)))) {
+	if ((!pairp(r1)) ||
+		(nth(2, ins) == 5) ||
+		alEq(st32M, alSym("has-vol")) ||
+		((!(st32M == nil)) && alHas(st32M, nth(3, ins)))) {
 		return nil
 	} else {
 		nx := alHead(r1)
@@ -5147,8 +5150,8 @@ func xaBeX64PpTrySt32Fwd(ins any, op int64, r1 any, ltM any, noMvRetP any) any {
 //        and `t` & flags are dead after `cmovcc` -> `cmp; (140 cc' d); (141 d)` (`setcc` + `movzx`, freeing `t`!).
 //   (30) Same-address 32-bit store-to-load forwarding across `(43)->(42|120)` and `(136)->(135|261)`.
 // local
-func xaBeX64PpTryR2526(ins any, op int64, r1 any, ltM any, lposM any, curI int64, noMvRetP any) any {
-	if ((op == 43) || (op == 136)) {
+func xaBeX64PpTryR2526(ins any, op int64, r1 any, ltM any, st32M any, lposM any, curI int64, noMvRetP any) any {
+	if (((op == 43) || (op == 136)) && (!(st32M == nil)) && (!(alEq(st32M, alSym("has-vol"))))) {
 		return xaBeX64PpTrySt32Fwd(ins, op, r1, ltM, noMvRetP)
 	} else if ((op == 1) && pairp(r1) && (alHead(alHead(r1)) == 31)) {
 		return xaBeX64PpTryBtMask(ins, r1, ltM, noMvRetP)
@@ -5373,7 +5376,7 @@ func xaBeX64PpTryR2526(ins any, op int64, r1 any, ltM any, lposM any, curI int64
 
 func xaBeX64PpTryR2Ex3(ins any, r1 any, ltM any, refM any, st32M any, lposM any, curI int64, noMvRetP any) any {
 	op := alHead(ins)
-	m25 := xaBeX64PpTryR2526(ins, op, r1, ltM, lposM, curI, noMvRetP)
+	m25 := xaBeX64PpTryR2526(ins, op, r1, ltM, st32M, lposM, curI, noMvRetP)
 	if (!(m25 == nil)) {
 		return m25
 	} else if (((op == 5) || (op == 6)) &&
@@ -5716,6 +5719,81 @@ func xaBeX64PpTryR2Ex3(ins any, r1 any, ltM any, refM any, st32M any, lposM any,
 		alEqual(alHead(r1), []any{141, nth(2, ins)})) {
 		return xaBeX64PpTrySetccGapCmov(nth(1, ins), nth(2, ins), alTail(r1), nil, 0, ltM, noMvRetP)
 	} else {
+		return xaBeX64PpTryR2Extra(ins, op, r1, ltM, noMvRetP)
+	}
+}
+
+// Secondary R2 peephole rules (25..29): bitfield extract `mov32; shr`, low-byte `movzx`, dead byte-store copy/mask,
+// and commutative ALU + dead-dst copy folding.
+// local
+func xaBeX64PpTryR2Extra(ins any, op int64, r1 any, ltM any, noMvRetP any) any {
+	if ((op == 1) &&
+		(!(nth(1, ins) == 4)) &&
+		(!(nth(1, ins) == 5)) &&
+		(!(nth(2, ins) == 4)) &&
+		(!(nth(2, ins) == 5)) &&
+		pairp(r1) &&
+		(alHead(alHead(r1)) == 35) &&
+		(nth(1, alHead(r1)) == nth(1, ins)) &&
+		pairp(alTail(r1)) &&
+		(alHead(alHead(alTail(r1))) == 31) &&
+		(nth(1, alHead(alTail(r1))) == nth(1, ins)) &&
+		numberp(nth(2, alHead(r1))) &&
+		(nth(2, alHead(r1)) >= 1) &&
+		(nth(2, alHead(r1)) <= 31) &&
+		numberp(nth(2, alHead(alTail(r1)))) &&
+		alEqual(nth(2, alHead(alTail(r1))), alWrap((alWrap(alShl(1, alWrap((32 - nth(2, alHead(r1)))))) - 1))) &&
+		alTruthy(xaBeX64PpR2FlagsDeadLtP(alTail(alTail(r1)), ltM, 96))) {
+		return alCons([]any{[]any{35, nth(1, ins), nth(2, alHead(r1))}, []any{56, nth(1, ins), nth(2, ins)}}, alTail(alTail(r1)))
+	} else if ((op == 35) &&
+		(!(nth(1, ins) == 4)) &&
+		(!(nth(1, ins) == 5)) &&
+		pairp(r1) &&
+		(alHead(alHead(r1)) == 31) &&
+		(nth(1, alHead(r1)) == nth(1, ins)) &&
+		numberp(nth(2, ins)) &&
+		(nth(2, ins) >= 1) &&
+		(nth(2, ins) <= 31) &&
+		numberp(nth(2, alHead(r1))) &&
+		alEqual(nth(2, alHead(r1)), alWrap((alWrap(alShl(1, alWrap((32 - nth(2, ins))))) - 1))) &&
+		alTruthy(xaBeX64PpR2FlagsDeadLtP(alTail(r1), ltM, 96))) {
+		return alCons([]any{[]any{35, nth(1, ins), nth(2, ins)}, []any{56, nth(1, ins), nth(1, ins)}}, alTail(r1))
+	} else if ((op == 31) &&
+		alEqual(nth(2, ins), 255) &&
+		(!(nth(1, ins) == 4)) &&
+		(!(nth(1, ins) == 5)) &&
+		alTruthy(xaBeX64PpR2FlagsDeadLtP(r1, ltM, 96))) {
+		return alCons([]any{[]any{141, nth(1, ins)}}, r1)
+	} else if ((op == 141) &&
+		pairp(r1) &&
+		(alHead(alHead(r1)) == 39) &&
+		(nth(3, alHead(r1)) == nth(1, ins)) &&
+		(!(nth(1, alHead(r1)) == nth(1, ins))) &&
+		alTruthy(xaBeX64PpR2DeadSrP(nth(1, ins), alTail(r1), ltM, noMvRetP, 64))) {
+		return alCons([]any{alHead(r1)}, alTail(r1))
+	} else if (((op == 23) || (op == 25) || (op == 26) || (op == 27)) &&
+		pairp(r1) &&
+		(alHead(alHead(r1)) == 1) &&
+		(nth(1, alHead(r1)) == nth(2, ins)) &&
+		(nth(2, alHead(r1)) == nth(1, ins)) &&
+		(!(nth(1, ins) == nth(2, ins))) &&
+		(!(nth(1, ins) == 4)) &&
+		(!(nth(1, ins) == 5)) &&
+		(!(nth(2, ins) == 4)) &&
+		(!(nth(2, ins) == 5)) &&
+		alTruthy(xaBeX64PpR2DeadSrP(nth(1, ins), alTail(r1), ltM, noMvRetP, 64))) {
+		return alCons([]any{[]any{op, nth(2, ins), nth(1, ins)}}, alTail(r1))
+	} else if ((op == 1) &&
+		pairp(r1) &&
+		(alHead(alHead(r1)) == 141) &&
+		(nth(1, alHead(r1)) == nth(1, ins)) &&
+		pairp(alTail(r1)) &&
+		(alHead(alHead(alTail(r1))) == 39) &&
+		(nth(3, alHead(alTail(r1))) == nth(1, ins)) &&
+		(!(nth(1, alHead(alTail(r1))) == nth(1, ins))) &&
+		alTruthy(xaBeX64PpR2DeadSrP(nth(1, ins), alTail(alTail(r1)), ltM, noMvRetP, 64))) {
+		return alCons([]any{[]any{39, nth(1, alHead(alTail(r1))), nth(2, alHead(alTail(r1))), nth(2, ins)}}, alTail(alTail(r1)))
+	} else {
 		return nil
 	}
 }
@@ -5994,6 +6072,16 @@ func xaBeX64PpR2DeadWl(r int64, xs any, wl any, seen any, ltM any, singleRetP an
 						alWrap((fuel - 1)),
 					)
 				}
+			}
+		} else if ((op == 9) &&
+			(r == 0) &&
+			stringp(nth(1, ins)) &&
+			(alLen(nth(1, ins)) >= 4) &&
+			alTruthy(stringEqAt(nth(1, ins), 0, "xfn_"))) {
+			if (wl == nil) {
+				return true
+			} else {
+				return xaBeX64PpR2DeadWl(r, alHead(wl), alTail(wl), seen, ltM, singleRetP, alWrap((fuel - 1)))
 			}
 		} else if ((op == 5) || (op == 6) || (op == 9)) {
 			return nil
@@ -6890,13 +6978,14 @@ func xaBeX64LvFoldBtMask(ins any, rem any, out any, outLives any, lblToBid any, 
 	}
 }
 
-func xaBeX64PpR2PassEx4(ir any, noMvRetP any, unrefOkP any, hbLblOkP any) any {
+// Run R2 x86-64 MIR peephole passes (with `has-vol-p` disabling 32-bit store-to-load forwarding in MMIO functions).
+func xaBeX64PpR2PassEx5(ir any, noMvRetP any, unrefOkP any, hbLblOkP any, hasVolP any) any {
 	if ((ir == nil) || alTruthy(xaBeX64LvHasLcallP(ir, nil, nil))) {
 		return ir
 	} else {
 		lt1 := xaBeX64PpLblTails(ir, map[any]any{})
 		rf1 := func() any { if ((!alTruthy(unrefOkP)) || alTruthy(xaBeX64PpHasIndirectLblP(ir))) { return nil }; return xaBeX64PpRefLbls(ir, map[any]any{}) }()
-		st1 := xaBeX64PpSt32Disps(ir, map[any]any{})
+		st1 := func() any { if alTruthy(hasVolP) { return alSym("has-vol") }; return xaBeX64PpSt32Disps(ir, map[any]any{}) }()
 		pm1 := xaBeX64PpLblPos(ir, 0, map[any]any{})
 		lp1 := alCons(pm1, xaBeX64PpBkHdrs(ir, 0, pm1, map[any]any{}))
 		r1 := xaBeX64PpR2LoopEx3(ir, lt1, rf1, st1, lp1, 0, noMvRetP, nil, nil)
@@ -6906,7 +6995,7 @@ func xaBeX64PpR2PassEx4(ir any, noMvRetP any, unrefOkP any, hbLblOkP any) any {
 			} else {
 				ir1 := alHead(r1)
 				rf2 := func() any { if ((!alTruthy(unrefOkP)) || alTruthy(xaBeX64PpHasIndirectLblP(ir1))) { return nil }; return xaBeX64PpRefLbls(ir1, map[any]any{}) }()
-				st2 := xaBeX64PpSt32Disps(ir1, map[any]any{})
+				st2 := func() any { if alTruthy(hasVolP) { return alSym("has-vol") }; return xaBeX64PpSt32Disps(ir1, map[any]any{}) }()
 				pm2 := xaBeX64PpLblPos(ir1, 0, map[any]any{})
 				lp2 := alCons(pm2, xaBeX64PpBkHdrs(ir1, 0, pm2, map[any]any{}))
 				r2 := xaBeX64PpR2LoopEx3(
@@ -6931,6 +7020,11 @@ func xaBeX64PpR2PassEx4(ir any, noMvRetP any, unrefOkP any, hbLblOkP any) any {
 		irHc := xaBeX64PpHoistCmovConsts(irHb, noMvRetP)
 		return xaBeX64PpHoistBtMaskEx(irHc, noMvRetP, hbLblOkP)
 	}
+}
+
+// Backwards-compatible wrapper for `xa-be-x64-pp-r2-pass-ex5` with `has-vol-p = nil`.
+func xaBeX64PpR2PassEx4(ir any, noMvRetP any, unrefOkP any, hbLblOkP any) any {
+	return xaBeX64PpR2PassEx5(ir, noMvRetP, unrefOkP, hbLblOkP, nil)
 }
 
 // Match `[0..2 non-flag mov-rr/mov-ri] + (76 "ne"|"e" dst src)` after `(140 cc c) (141 c) (28 c c)` when post-cmov

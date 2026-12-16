@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 150 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 151 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2875,4 +2875,28 @@ def xa_air_rt_flatten_data(xs, acc):
             return xa_air_rt_flatten_data(tail(xs), xa_rev_prepend(x, acc))
         else:
             raise RuntimeError("xa-air-rt: invalid data-list item")
+
+# Expands a while loop: candidate invariants that fail at the end of the body are dropped and the body re-expanded.
+def xa_air_rt_s_while_fix(x, env, base, cands, brk, assigned):
+    head_2 = xa_air_rt_s_fact_add_all(base, cands)
+    c0 = xa_air_rt_s_rewrite_add_cmp(xa_air_rt_s_fold_and(nth(1, x), env, head_2), env, head_2, assigned)
+    c = xa_air_rt_s_expr(c0, sym("bool"), env, head_2)
+    r = xa_air_rt_s_stmts(
+        tail(tail(x)),
+        env,
+        xa_air_rt_s_cond_facts(nth(1, x), True, env, head_2),
+        None,
+        None,
+        None
+    )
+    kept = (cands if al_truthy(nth(2, r)) else xa_air_rt_s_provable(nth(1, r), cands, None))
+    if (not al_equal(kept, cands)):
+        return xa_air_rt_s_while_fix(x, env, base, kept, brk, assigned)
+    else:
+        return [
+            cons(sym("while"), cons(c, nth(0, r))),
+            xa_air_rt_s_join_all(nth(3, r), xa_air_rt_s_cond_facts(nth(1, x), None, env, head_2)),
+            None,
+            brk
+        ]
 

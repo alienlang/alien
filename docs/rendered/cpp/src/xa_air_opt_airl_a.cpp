@@ -899,14 +899,14 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Bypass an SSA count mask at the shift use. AIR reduces every shift count modulo 64,
 /// including shifts of narrow integers. Normal DCE handles an otherwise unused mask.
+/// Also strips `(l.add/l.sub y (i K))` when `(K mod 64) == 0`, since shift counts wrap modulo 64.
 [[nodiscard]] AlVal xa_air_opt_l_unmask_shift_count(auto op, auto valtbl, auto blocks) {
   if (!(al_eq(xa_air_v_op_tag(op), al_sym("var")))) {
     return op;
   } else {
     const auto ent = xa_air_v_val_entry(xa_air_v_op_arg1(op), valtbl);
-    if (!(al_equal(al_str(al_nth(int64_t{5}, ent)), "l.and"))) {
-      return op;
-    } else {
+    const auto dop = al_str(al_nth(int64_t{5}, ent));
+    if (al_equal(dop, "l.and")) {
       const auto blk = xa_air_v_blk_at(blocks, al_nth(int64_t{3}, ent));
       const auto ins = xa_air_v_inst_at(xa_air_blk_insts(blk), al_nth(int64_t{4}, ent));
       const auto args = xa_air_inst_args(ins);
@@ -919,6 +919,28 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       } else {
         return op;
       }
+    } else if (al_equal(dop, "l.add") || al_equal(dop, "l.sub")) {
+      const auto blk = xa_air_v_blk_at(blocks, al_nth(int64_t{3}, ent));
+      const auto ins = xa_air_v_inst_at(xa_air_blk_insts(blk), al_nth(int64_t{4}, ent));
+      const auto args = xa_air_inst_args(ins);
+      const auto a = al_nth(int64_t{0}, args);
+      const auto b = al_nth(int64_t{1}, args);
+      if (al_eq(xa_air_v_op_tag(b), al_sym("imm-i")) &&
+        al_is_int(xa_air_v_op_arg1(b)) &&
+        (!al_is_f64(xa_air_v_op_arg1(b))) &&
+        (al_mod(xa_air_v_op_arg1(b), int64_t{64}) == int64_t{0})) {
+        return a;
+      } else if (al_equal(dop, "l.add") &&
+        al_eq(xa_air_v_op_tag(a), al_sym("imm-i")) &&
+        al_is_int(xa_air_v_op_arg1(a)) &&
+        (!al_is_f64(xa_air_v_op_arg1(a))) &&
+        (al_mod(xa_air_v_op_arg1(a), int64_t{64}) == int64_t{0})) {
+        return b;
+      } else {
+        return op;
+      }
+    } else {
+      return op;
     }
   }
 }
@@ -2254,6 +2276,36 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
           fit61_m,
           alloc_m,
           fstore1
+        );
+      } else if ((c2 == int64_t{116}) &&
+        al_equal(opstr, "l.trunc") &&
+        al_is_pair(args) &&
+        al_is_pair(al_tail(args)) &&
+        al_eq(xa_air_v_op_tag(al_nth(int64_t{1}, args)), al_sym("var")) &&
+        al_has(def_m, xa_air_v_op_arg1(al_nth(int64_t{1}, args))) &&
+        al_truthy([&]() -> AlVal {
+          const auto zd = al_get(def_m, xa_air_v_op_arg1(al_nth(int64_t{1}, args)));
+          return (al_is_pair(zd) &&
+            al_eq(al_head(zd), al_sym("zext-narrow")) &&
+            al_equal(al_nth(int64_t{1}, zd), al_str(xa_air_v_param_type(al_head(dsts)))));
+        }())) {
+        const auto orig_2 = al_nth(int64_t{2}, al_get(def_m, xa_air_v_op_arg1(al_nth(int64_t{1}, args))));
+        return xa_air_opt_l_sr_insts(
+          insts,
+          al_fx_add(i, int64_t{1}),
+          n,
+          valtbl,
+          blocks,
+          tag0_m,
+          ci64_m,
+          cb1_m,
+          not_b1_m,
+          def_m,
+          al_put(subst, d0, orig_2),
+          ext1,
+          tmp_id,
+          al_if(al_truthy(chg), [&]() { return acc; }, [&]() { return xa_air_opt_gvn_prefix(insts, int64_t{0}, i, nullptr); }),
+          true
         );
       } else if ((olen == int64_t{5}) &&
         al_truthy(is_i64) &&
@@ -4502,7 +4554,16 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     const auto sty = al_if(al_is_null(s_op), [&]() { return nullptr; }, [&]() { return al_str(xa_air_v_op_type(s_op, valtbl)); });
     const auto is_small = (al_equal(sty, "b1") || al_equal(sty, "i8") || al_equal(sty, "i16") || al_equal(sty, "i32"));
     const auto nfit = al_if(al_truthy(is_small), [&]() { return al_put(fit61_m, d0, true); }, [&]() { return fit61_m; });
-    const auto ndef = al_if((al_equal(sty, "b1") && al_eq(xa_air_v_op_tag(s_op), al_sym("var"))), [&]() { return al_put(def_m, d0, al_list(al_sym("zext-b1"), s_op)); }, [&]() { return def_m; });
+    const auto ndef = [&]() -> AlVal {
+      if (al_equal(sty, "b1") && al_eq(xa_air_v_op_tag(s_op), al_sym("var"))) {
+        return al_put(def_m, d0, al_list(al_sym("zext-b1"), s_op));
+      } else if ((al_equal(sty, "i8") || al_equal(sty, "i16") || al_equal(sty, "i32")) &&
+        al_eq(xa_air_v_op_tag(s_op), al_sym("var"))) {
+        return al_put(def_m, d0, al_list(al_sym("zext-narrow"), sty, s_op));
+      } else {
+        return def_m;
+      }
+    }();
     const auto next = al_if(al_eq(nfit, fit61_m), [&]() { return ext1; }, [&]() { return al_list(nfit, alloc_m, fstore1); });
     return xa_air_opt_l_sr_insts(
       insts,

@@ -858,6 +858,10 @@ func xaBeX64IpraInsMask(ins any, own any, lblM any) any {
 		return 0
 	case 18, 19, 57:
 		return alWrap(alShl(1, nth(1, ins)))
+	case 81, 151, 210, 211:
+		return (65536 | xaBeX64LvStraightRwMask(ins))
+	case 168:
+		return 65536
 	case 79, 92:
 		return -1
 	default:
@@ -865,11 +869,10 @@ func xaBeX64IpraInsMask(ins any, own any, lblM any) any {
 	}
 }
 
-// Union of the instruction masks of `ir` restricted to the caller-saved GPRs (callee-saved ones are restored by
-// every function's own frame), or -1 as soon as one instruction is unknown.
+// Union of the instruction masks of `ir` restricted to caller-saved GPRs + bit 16 (XMM clobber flag), or -1 if unknown.
 func xaBeX64IpraIrMask(ir any, own any, lblM any, acc any) any {
 	if (ir == nil) {
-		return (acc & 4039)
+		return (acc & 69575)
 	} else {
 		m := xaBeX64IpraInsMask(alHead(ir), own, lblM)
 		if (m < 0) {
@@ -975,6 +978,7 @@ func xaBeX64IpraApplyInsts(insts any, j any, n any, minsts any, ipraM any, valtb
 			n,
 			func() any {
 				if (mask >= 0) {
+					gprs := xaBeX64IpraMaskNames([]any{0, 1, 2, 6, 7, 8, 9, 10}, mask, nil)
 					return vecSet(
 						minsts,
 						j,
@@ -982,7 +986,33 @@ func xaBeX64IpraApplyInsts(insts any, j any, n any, minsts any, ipraM any, valtb
 							alVecRef(mi, 0),
 							alVecRef(mi, 1),
 							alVecRef(mi, 2),
-							alCons("flags", xaBeX64IpraMaskNames([]any{0, 1, 2, 6, 7, 8, 9, 10}, mask, nil)),
+							alCons("flags", func() any {
+								if ((mask & 65536) == 0) {
+									return gprs
+								} else {
+									return xaAppendFast(
+										gprs,
+										[]any{
+											"xmm0",
+											"xmm1",
+											"xmm2",
+											"xmm3",
+											"xmm4",
+											"xmm5",
+											"xmm6",
+											"xmm7",
+											"xmm8",
+											"xmm9",
+											"xmm10",
+											"xmm11",
+											"xmm12",
+											"xmm13",
+											"xmm14",
+											"xmm15",
+										},
+									)
+								}
+							}()),
 							0,
 						),
 					)
@@ -3657,7 +3687,7 @@ func xaBeX64CompileFnLegalizedB(airLFn0 any, fnLblMap any, dataMap any, cmod any
 			useCntM := xaBeX64CountFnUses(blks, nblks, vmap, alLen(xaAirRaMfnVregs(mfn)))
 			bjoinM := xaBeX64MapOrNil(xaBeX64BuildBoolJoins(blks, 0, nblks, useCntM, map[any]any{}))
 			emitOrd0 := xaBeX64PartitionColdOrderEx(xaAirRaResOrder(raRes), blks, bjoinM, nil, nil)
-			emitOrd := xaBeX64R3LatchFallthrough(emitOrd0, blks, airLFn)
+			emitOrd := xaBeX64R3LatchFallthrough(xaBeX64OrderShallowDag(emitOrd0, blks, airLFn), blks, airLFn)
 			leafPlan := xaBeLeafCAbiPlan(dataMap)
 			xcands := func() any { if ((!(td == nil)) && alTruthy(xaTgtWin64AbiP(td)) && (!(xaBeLeafCtxOf(dataMap) == nil))) { return []any{5, 4, 3, 2, 1, 0} }; return nil }()
 			fmode0 := func() any { if (!(leafPlan == nil)) { return alSym("force-frame") }; return alSym("try-frameless") }()

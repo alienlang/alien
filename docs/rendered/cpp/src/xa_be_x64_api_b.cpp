@@ -1311,6 +1311,17 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       {
         return al_shl(int64_t{1}, al_nth(int64_t{1}, ins));
       }
+      case int64_t{81}:
+      case int64_t{151}:
+      case int64_t{210}:
+      case int64_t{211}:
+      {
+        return (int64_t{65536} | xa_be_x64_lv_straight_rw_mask(ins));
+      }
+      case int64_t{168}:
+      {
+        return int64_t{65536};
+      }
       case int64_t{79}:
       case int64_t{92}:
       {
@@ -1322,11 +1333,10 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   return xa_be_x64_ccw_ins_gpr_mask(ins);
 }
 
-/// Union of the instruction masks of `ir` restricted to the caller-saved GPRs (callee-saved ones are restored by
-/// every function's own frame), or -1 as soon as one instruction is unknown.
+/// Union of the instruction masks of `ir` restricted to caller-saved GPRs + bit 16 (XMM clobber flag), or -1 if unknown.
 [[nodiscard]] AlVal xa_be_x64_ipra_ir_mask(auto ir, auto own, auto lbl_m, auto acc) {
   if (al_is_null(ir)) {
-    return (acc & int64_t{4039});
+    return (acc & int64_t{69575});
   } else {
     const auto m = xa_be_x64_ipra_ins_mask(al_head(ir), own, lbl_m);
     if (m < int64_t{0}) {
@@ -1457,24 +1467,51 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       n,
       [&]() -> AlVal {
         if (mask >= int64_t{0}) {
+          const auto gprs = xa_be_x64_ipra_mask_names(
+            sexp(
+              int64_t{0},
+              int64_t{1},
+              int64_t{2},
+              int64_t{6},
+              int64_t{7},
+              int64_t{8},
+              int64_t{9},
+              int64_t{10}
+            ),
+            mask,
+            nullptr
+          );
           return al_vec_set(minsts, j, xa_air_ra_mk_minst(
             al_at_c<0>(mi),
             al_at_c<1>(mi),
             al_at_c<2>(mi),
-            al_cons("flags", xa_be_x64_ipra_mask_names(
-              sexp(
-                int64_t{0},
-                int64_t{1},
-                int64_t{2},
-                int64_t{6},
-                int64_t{7},
-                int64_t{8},
-                int64_t{9},
-                int64_t{10}
-              ),
-              mask,
-              nullptr
-            )),
+            al_cons("flags", [&]() -> AlVal {
+              if ((mask & int64_t{65536}) == int64_t{0}) {
+                return gprs;
+              } else {
+                return xa_append_fast(
+                  gprs,
+                  sexp(
+                    "xmm0",
+                    "xmm1",
+                    "xmm2",
+                    "xmm3",
+                    "xmm4",
+                    "xmm5",
+                    "xmm6",
+                    "xmm7",
+                    "xmm8",
+                    "xmm9",
+                    "xmm10",
+                    "xmm11",
+                    "xmm12",
+                    "xmm13",
+                    "xmm14",
+                    "xmm15"
+                  )
+                );
+              }
+            }()),
             int64_t{0}
           ));
         } else {
@@ -4491,7 +4528,11 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         nullptr,
         nullptr
       );
-      const auto emit_ord = xa_be_x64_r3_latch_fallthrough(emit_ord0, blks, air_l_fn);
+      const auto emit_ord = xa_be_x64_r3_latch_fallthrough(
+        xa_be_x64_order_shallow_dag(emit_ord0, blks, air_l_fn),
+        blks,
+        air_l_fn
+      );
       const auto leaf_plan = xa_be_leaf_c_abi_plan(data_map);
       const auto xcands = [&]() -> AlVal {
         if ((!al_is_null(td)) &&

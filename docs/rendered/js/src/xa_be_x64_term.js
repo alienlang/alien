@@ -1196,8 +1196,24 @@ function xaBeX64EmitCcBr(cc, bid, tbref0, fbref0, nextBid, airFn, ctx, st) {
     xaBeX64EdgeHasConstP(xaAirVOpArg2(fbref)),
     () => (pairp(fmovs) || pairp(xaBeX64BackedgeScrubLocs(fbref, airFn, ctx)))
   );
-  const tLh = ((tbid === bid) ? true : xaBeX64BlkLhP(airFn, tbid));
-  const fLh = ((fbid === bid) ? true : xaBeX64BlkLhP(airFn, fbid));
+  const tLh = (
+    (tbid === bid)
+      ? true
+      : (
+        al_truthy(xaBeX64BlkLhP(airFn, tbid))
+          ? al_bool((!(al_truthy(xaAirVHasAttrP(xaAirBlkAttrs(xaAirVBlkAt(xaAirFnBlocks(airFn), tbid)), "cold")))))
+          : null
+      )
+  );
+  const fLh = (
+    (fbid === bid)
+      ? true
+      : (
+        al_truthy(xaBeX64BlkLhP(airFn, fbid))
+          ? al_bool((!(al_truthy(xaAirVHasAttrP(xaAirBlkAttrs(xaAirVBlkAt(xaAirFnBlocks(airFn), fbid)), "cold")))))
+          : null
+      )
+  );
   const invCc = xaBeX64InvertCc(cc);
   if (((!al_truthy(tecP)) && (!al_truthy(fecP)))) {
     if (((!(nextBid === null)) && (fbid === nextBid))) {
@@ -1802,7 +1818,18 @@ function xaBeX64FusibleBrKind(insts, ni, term, useCntM, airFn, ctx, fromBjoinP) 
           return 3n;
         } else if ((al_truthy(xaBeX64CmpOpP(lop)) || al_equal(lop, "l.fcmp"))) {
           if ((pairp(ldsts) && (tail(ldsts) === null) && al_equal(xaAirVDstName(head(ldsts)), cname))) {
-            if (((ni >= 2n) &&
+            if (((ni >= 3n) &&
+              (!(xaBeX64BtTestInfo(
+                xaAirVInstAt(insts, al_wrap((ni - 3n))),
+                xaAirVInstAt(insts, al_wrap((ni - 2n))),
+                lastIns,
+                useCntM,
+                al_at(ctx, 2n),
+                al_at(ctx, 3n),
+                al_at(ctx, 4n)
+              ) === null)))) {
+              return 4n;
+            } else if (((ni >= 2n) &&
               (!(xaBeX64AndTestInfo(xaAirVInstAt(insts, al_wrap((ni - 2n))), lastIns, useCntM, al_at(ctx, 2n), al_at(ctx, 3n), al_at(ctx, 4n)) === null)))) {
               return 2n;
             } else {
@@ -3468,9 +3495,19 @@ function xaBeX64LowerBlksLoop(ord, airFn, ctx, st) {
     const term = xaBeX64NormTermBjoin(origTerm, al_at(ctx, 9n));
     const fromBjoinP = al_bool((!(al_eq(term, origTerm))));
     const fkind = xaBeX64FusibleBrKind(insts, ni, term, al_at(ctx, 8n), airFn, ctx, fromBjoinP);
-    const emitN = (((fkind === 2n) || (fkind === 3n)) ? al_wrap((ni - 2n)) : ((fkind === 1n) ? al_wrap((ni - 1n)) : ni));
+    const emitN = ((fkind === 4n) ? al_wrap((ni - 3n)) : (((fkind === 2n) || (fkind === 3n)) ? al_wrap((ni - 2n)) : ((fkind === 1n) ? al_wrap((ni - 1n)) : ni)));
     const st2 = xaBeX64LowerBlkInsts(insts, 0n, emitN, bstart, airFn, ctx, st1);
-    const st3 = ((fkind === 3n) ? xaBeX64LowerFusedWrBr(bid, xaAirVInstAt(insts, al_wrap((ni - 2n))), xaAirVInstAt(insts, al_wrap((ni - 1n))), term, nextBid, airFn, ctx, st2) : ((fkind === 2n) ? xaBeX64LowerFusedAndBr(bid, xaAirVInstAt(insts, al_wrap((ni - 2n))), xaAirVInstAt(insts, al_wrap((ni - 1n))), term, nextBid, airFn, ctx, st2) : ((fkind === 1n) ? xaBeX64LowerFusedBr(bid, xaAirVInstAt(insts, al_wrap((ni - 1n))), term, nextBid, airFn, ctx, st2) : xaBeX64LowerTerm(bid, term, nextBid, airFn, ctx, st2))));
+    const st3 = ((fkind === 4n) ? xaBeX64LowerFusedBtBr(
+      bid,
+      xaAirVInstAt(insts, al_wrap((ni - 3n))),
+      xaAirVInstAt(insts, al_wrap((ni - 2n))),
+      xaAirVInstAt(insts, al_wrap((ni - 1n))),
+      term,
+      nextBid,
+      airFn,
+      ctx,
+      st2
+    ) : ((fkind === 3n) ? xaBeX64LowerFusedWrBr(bid, xaAirVInstAt(insts, al_wrap((ni - 2n))), xaAirVInstAt(insts, al_wrap((ni - 1n))), term, nextBid, airFn, ctx, st2) : ((fkind === 2n) ? xaBeX64LowerFusedAndBr(bid, xaAirVInstAt(insts, al_wrap((ni - 2n))), xaAirVInstAt(insts, al_wrap((ni - 1n))), term, nextBid, airFn, ctx, st2) : ((fkind === 1n) ? xaBeX64LowerFusedBr(bid, xaAirVInstAt(insts, al_wrap((ni - 1n))), term, nextBid, airFn, ctx, st2) : xaBeX64LowerTerm(bid, term, nextBid, airFn, ctx, st2)))));
     return xaBeX64LowerBlksLoop(tail(ord), airFn, ctx, st3);
   }
 }
@@ -5154,6 +5191,29 @@ function xaBeX64UpWalk(xs, smin, ks, sm, acc) {
       } else {
         return xaBeX64UpWalk(r1, smin, ks, ((sm === null) ? null : xaBeX64PeepAlDelSlotReg(d, sm, null)), cons([1n, d, sr], acc));
       }
+    } else if (((smin < 0n) &&
+      (op === 3n) &&
+      (nth(1n, ins) === 5n) &&
+      (nth(2n, ins) < -8n) &&
+      (nth(2n, ins) >= smin) &&
+      (!(nth(3n, ins) === 4n)) &&
+      (!(nth(3n, ins) === 5n)) &&
+      pairp(r1) &&
+      (head(head(r1)) === 2n) &&
+      (nth(1n, head(r1)) === nth(3n, ins)) &&
+      (nth(2n, head(r1)) === 5n) &&
+      (!(nth(3n, head(r1)) === nth(2n, ins))) &&
+      pairp(tail(r1)) &&
+      (head(head(tail(r1))) === 2n) &&
+      (nth(2n, head(tail(r1))) === 5n) &&
+      (nth(3n, head(tail(r1))) === nth(2n, ins)) &&
+      (!(nth(1n, head(tail(r1))) === 4n)) &&
+      (!(nth(1n, head(tail(r1))) === 5n)) &&
+      (!(nth(1n, head(tail(r1))) === nth(3n, ins))))) {
+      const m1 = [1n, nth(1n, head(tail(r1))), nth(3n, ins)];
+      const ks1 = xaBeX64UpNextKs(head(r1), 2n, smin, xaBeX64UpNextKs(m1, 1n, smin, xaBeX64UpNextKs(ins, 3n, smin, ks, acc), acc), acc);
+      const sm1 = xaBeX64UpNextSm(head(r1), 2n, smin, xaBeX64UpNextSm(m1, 1n, smin, xaBeX64UpNextSm(ins, 3n, smin, sm)));
+      return xaBeX64UpWalk(tail(tail(r1)), smin, ks1, sm1, cons(head(r1), cons(m1, cons(ins, acc))));
     } else if (((op === 1n) &&
       (!(nth(1n, ins) === 4n)) &&
       (!(nth(1n, ins) === 5n)) &&

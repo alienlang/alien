@@ -740,6 +740,17 @@ function xaBeX64IpraInsMask(ins, own, lblM) {
     {
       return al_wrap((1n << (nth(1n, ins) & 63n)));
     }
+    case 81n:
+    case 151n:
+    case 210n:
+    case 211n:
+    {
+      return (65536n | xaBeX64LvStraightRwMask(ins));
+    }
+    case 168n:
+    {
+      return 65536n;
+    }
     case 79n:
     case 92n:
     {
@@ -752,13 +763,10 @@ function xaBeX64IpraInsMask(ins, own, lblM) {
   }
 }
 
-/**
- * Union of the instruction masks of `ir` restricted to the caller-saved GPRs (callee-saved ones are restored by
- * every function's own frame), or -1 as soon as one instruction is unknown.
- */
+/** Union of the instruction masks of `ir` restricted to caller-saved GPRs + bit 16 (XMM clobber flag), or -1 if unknown. */
 function xaBeX64IpraIrMask(ir, own, lblM, acc) {
   if ((ir === null)) {
-    return (acc & 4039n);
+    return (acc & 69575n);
   } else {
     const m = xaBeX64IpraInsMask(head(ir), own, lblM);
     if ((m < 0n)) {
@@ -870,17 +878,47 @@ function xaBeX64IpraApplyInsts(insts, j, n, minsts, ipraM, valtbl) {
     const mask = xaBeX64IpraSiteMask(xaAirVInstAt(insts, j), mi, ipraM, valtbl);
     return xaBeX64IpraApplyInsts(insts, al_wrap((j + 1n)), n, (
       (mask >= 0n)
-        ? vecSet(
-          minsts,
-          j,
-          xaAirRaMkMinst(
-            al_vec_ref(mi, 0n),
-            al_vec_ref(mi, 1n),
-            al_vec_ref(mi, 2n),
-            cons("flags", xaBeX64IpraMaskNames([0n, 1n, 2n, 6n, 7n, 8n, 9n, 10n], mask, null)),
-            0n
-          )
-        )
+        ? (() => {
+          const gprs = xaBeX64IpraMaskNames([0n, 1n, 2n, 6n, 7n, 8n, 9n, 10n], mask, null);
+          return vecSet(
+            minsts,
+            j,
+            xaAirRaMkMinst(
+              al_vec_ref(mi, 0n),
+              al_vec_ref(mi, 1n),
+              al_vec_ref(mi, 2n),
+              cons(
+                "flags",
+                (
+                  ((mask & 65536n) === 0n)
+                    ? gprs
+                    : xaAppendFast(
+                      gprs,
+                      [
+                        "xmm0",
+                        "xmm1",
+                        "xmm2",
+                        "xmm3",
+                        "xmm4",
+                        "xmm5",
+                        "xmm6",
+                        "xmm7",
+                        "xmm8",
+                        "xmm9",
+                        "xmm10",
+                        "xmm11",
+                        "xmm12",
+                        "xmm13",
+                        "xmm14",
+                        "xmm15"
+                      ]
+                    )
+                )
+              ),
+              0n
+            )
+          );
+        })()
         : minsts
     ), ipraM, valtbl);
   }
@@ -3382,7 +3420,7 @@ function xaBeX64CompileFnLegalizedB(airLFn0, fnLblMap, dataMap, cmod, fastRaP, c
       const useCntM = xaBeX64CountFnUses(blks, nblks, vmap, al_len(xaAirRaMfnVregs(mfn)));
       const bjoinM = xaBeX64MapOrNil(xaBeX64BuildBoolJoins(blks, 0n, nblks, useCntM, new Map()));
       const emitOrd0 = xaBeX64PartitionColdOrderEx(xaAirRaResOrder(raRes), blks, bjoinM, null, null);
-      const emitOrd = xaBeX64R3LatchFallthrough(emitOrd0, blks, airLFn);
+      const emitOrd = xaBeX64R3LatchFallthrough(xaBeX64OrderShallowDag(emitOrd0, blks, airLFn), blks, airLFn);
       const leafPlan = xaBeLeafCAbiPlan(dataMap);
       const xcands = (
         ((!(td === null)) && al_truthy(xaTgtWin64AbiP(td)) && (!(xaBeLeafCtxOf(dataMap) === null)))

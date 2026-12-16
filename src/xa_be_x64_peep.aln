@@ -1770,7 +1770,7 @@
 ;; when `disp` is not written by a 32-bit store in the function (avoids store-to-load forwarding replay stalls) and
 ;; `base != 5` (`%rbp`), preserving Wave 4A-3 C-stack `raw-i32` `(135 t 5 disp) + (145 32 d t)` load pairs.
 (def- xa-be-x64-pp-try-movsxd-rm32 (ins r1 lt-m st32-m no-mv-ret-p)
-  (if (or (not (pairp r1)) (fx= (nth 2 ins) 5) (and (not (null st32-m)) (has st32-m (nth 3 ins)))) nil
+  (if (or (not (pairp r1)) (fx= (nth 2 ins) 5) (eq st32-m 'has-vol) (and (not (null st32-m)) (has st32-m (nth 3 ins)))) nil
     (let ((nx (car r1)) (t0 (nth 1 ins)))
       (if (and (fx= (car nx) 145) (fx= (nth 1 nx) 32) (fx= (nth 3 nx) t0)
                (not (fx= t0 4)) (not (fx= t0 5)) (not (fx= (nth 2 nx) 4)) (not (fx= (nth 2 nx) 5))
@@ -1877,9 +1877,9 @@
 ;;   (27) Fold `(4 d k1); cmp(10|22|28 a b); (4 t k2); (76 cc d t)` where `{k1,k2}=={0,1}`, `cmp` does not touch `d`,
 ;;        and `t` & flags are dead after `cmovcc` -> `cmp; (140 cc' d); (141 d)` (`setcc` + `movzx`, freeing `t`!).
 ;;   (30) Same-address 32-bit store-to-load forwarding across `(43)->(42|120)` and `(136)->(135|261)`.
-(def- xa-be-x64-pp-try-r25-26 (ins (op i64) r1 lt-m lpos-m (cur-i i64) no-mv-ret-p)
+(def- xa-be-x64-pp-try-r25-26 (ins (op i64) r1 lt-m st32-m lpos-m (cur-i i64) no-mv-ret-p)
   (cond
-    ((or (fx= op 43) (fx= op 136))
+    ((and (or (fx= op 43) (fx= op 136)) (not (null st32-m)) (not (eq st32-m 'has-vol)))
      (xa-be-x64-pp-try-st32-fwd ins op r1 lt-m no-mv-ret-p))
     ((and (fx= op 1) (pairp r1) (fx= (car (car r1)) 31))
      (xa-be-x64-pp-try-bt-mask ins r1 lt-m no-mv-ret-p))
@@ -1936,7 +1936,7 @@
     (t nil)))
 
 (def xa-be-x64-pp-try-r2-ex3 (ins r1 lt-m ref-m st32-m lpos-m (cur-i i64) no-mv-ret-p)
-  (let* ((op (car ins)) (m25 (xa-be-x64-pp-try-r25-26 ins op r1 lt-m lpos-m cur-i no-mv-ret-p)))
+  (let* ((op (car ins)) (m25 (xa-be-x64-pp-try-r25-26 ins op r1 lt-m st32-m lpos-m cur-i no-mv-ret-p)))
     (cond
       ((not (null m25)) m25)
       ((and (or (fx= op 5) (fx= op 6)) (xa-be-x64-invertible-cc-p (nth 1 ins))
@@ -2083,7 +2083,52 @@
       ((and (fx= op 140) (xa-be-x64-invertible-cc-p (nth 1 ins))
             (pairp r1) (equal (car r1) (list 141 (nth 2 ins))))
        (xa-be-x64-pp-try-setcc-gap-cmov (nth 1 ins) (nth 2 ins) (cdr r1) nil 0 lt-m no-mv-ret-p))
-      (t nil))))
+      (t (xa-be-x64-pp-try-r2-extra ins op r1 lt-m no-mv-ret-p)))))
+
+;; Secondary R2 peephole rules (25..29): bitfield extract `mov32; shr`, low-byte `movzx`, dead byte-store copy/mask,
+;; and commutative ALU + dead-dst copy folding.
+(def- xa-be-x64-pp-try-r2-extra (ins (op i64) r1 lt-m no-mv-ret-p)
+  (cond
+    ;; (25) Bitfield extract: `(1 d s) (35 d K) (31 d MASK)` -> `(56 d s) (35 d K)` (and `(35 d K) (31 d MASK)` ->
+    ;;      `(56 d d) (35 d K)`) when `1 <= K <= 31`, `MASK == 2^(32-K) - 1`, and flags are dead after `and`.
+    ((and (fx= op 1) (not (fx= (nth 1 ins) 4)) (not (fx= (nth 1 ins) 5))
+          (not (fx= (nth 2 ins) 4)) (not (fx= (nth 2 ins) 5))
+          (pairp r1) (fx= (car (car r1)) 35) (fx= (nth 1 (car r1)) (nth 1 ins))
+          (pairp (cdr r1)) (fx= (car (cadr r1)) 31) (fx= (nth 1 (cadr r1)) (nth 1 ins))
+          (numberp (nth 2 (car r1))) (fx>= (nth 2 (car r1)) 1) (fx<= (nth 2 (car r1)) 31)
+          (numberp (nth 2 (cadr r1))) (equal (nth 2 (cadr r1)) (fx- (fxshl 1 (fx- 32 (nth 2 (car r1)))) 1))
+          (xa-be-x64-pp-r2-flags-dead-lt-p (cddr r1) lt-m 96))
+     (cons (list (list 35 (nth 1 ins) (nth 2 (car r1))) (list 56 (nth 1 ins) (nth 2 ins))) (cddr r1)))
+    ((and (fx= op 35) (not (fx= (nth 1 ins) 4)) (not (fx= (nth 1 ins) 5))
+          (pairp r1) (fx= (car (car r1)) 31) (fx= (nth 1 (car r1)) (nth 1 ins))
+          (numberp (nth 2 ins)) (fx>= (nth 2 ins) 1) (fx<= (nth 2 ins) 31)
+          (numberp (nth 2 (car r1))) (equal (nth 2 (car r1)) (fx- (fxshl 1 (fx- 32 (nth 2 ins))) 1))
+          (xa-be-x64-pp-r2-flags-dead-lt-p (cdr r1) lt-m 96))
+     (cons (list (list 35 (nth 1 ins) (nth 2 ins)) (list 56 (nth 1 ins) (nth 1 ins))) (cdr r1)))
+    ;; (26) Low-byte mask `(31 d 255)` -> `(141 d)` (`movzx d32, d8`, 3-4B vs 7B) when flags are dead.
+    ((and (fx= op 31) (equal (nth 2 ins) 255) (not (fx= (nth 1 ins) 4)) (not (fx= (nth 1 ins) 5))
+          (xa-be-x64-pp-r2-flags-dead-lt-p r1 lt-m 96))
+     (cons (list (list 141 (nth 1 ins))) r1))
+    ;; (27) Drop redundant `(141 d)` (`movzx d32, d8`) immediately before byte store `(39 base disp d)` when `d` is dead.
+    ((and (fx= op 141) (pairp r1) (fx= (car (car r1)) 39)
+          (fx= (nth 3 (car r1)) (nth 1 ins)) (not (fx= (nth 1 (car r1)) (nth 1 ins)))
+          (xa-be-x64-pp-r2-dead-sr-p (nth 1 ins) (cdr r1) lt-m no-mv-ret-p 64))
+     (cons (list (car r1)) (cdr r1)))
+    ;; (28) Commutative ALU + dead-dst copy: `(23|25|26|27 a b) (1 b a)` with `a` dead -> `(23|25|26|27 b a)`.
+    ((and (or (fx= op 23) (fx= op 25) (fx= op 26) (fx= op 27)) (pairp r1)
+          (fx= (car (car r1)) 1) (fx= (nth 1 (car r1)) (nth 2 ins)) (fx= (nth 2 (car r1)) (nth 1 ins))
+          (not (fx= (nth 1 ins) (nth 2 ins)))
+          (not (fx= (nth 1 ins) 4)) (not (fx= (nth 1 ins) 5))
+          (not (fx= (nth 2 ins) 4)) (not (fx= (nth 2 ins) 5))
+          (xa-be-x64-pp-r2-dead-sr-p (nth 1 ins) (cdr r1) lt-m no-mv-ret-p 64))
+     (cons (list (list op (nth 2 ins) (nth 1 ins))) (cdr r1)))
+    ;; (29) Dead byte-store copy+mask: `(1 d s) (141 d) (39 base disp d)` with `d` dead -> `(39 base disp s)`.
+    ((and (fx= op 1) (pairp r1) (fx= (car (car r1)) 141) (fx= (nth 1 (car r1)) (nth 1 ins))
+          (pairp (cdr r1)) (fx= (car (cadr r1)) 39) (fx= (nth 3 (cadr r1)) (nth 1 ins))
+          (not (fx= (nth 1 (cadr r1)) (nth 1 ins)))
+          (xa-be-x64-pp-r2-dead-sr-p (nth 1 ins) (cddr r1) lt-m no-mv-ret-p 64))
+     (cons (list (list 39 (nth 1 (cadr r1)) (nth 2 (cadr r1)) (nth 2 ins))) (cddr r1)))
+    (t nil)))
 
 ;; `(140 cc c) (141 c)`, then up to 8 flag-free instructions that neither read nor write c (`xa-be-x64-pp-scg-ok-p`),
 ;; then `(28 c c)` feeding a `cmov e|ne` (`xa-be-x64-pp-try-setcc-cmov`): the test re-derives the setcc condition from
@@ -2209,6 +2254,8 @@
               (xa-be-x64-pp-r2-dead-wl r (cdr xs) wl seen lt-m single-ret-p (fx- fuel 1))
               (let ((t1 (get lt-m lbl)))
                 (if (null t1) nil (xa-be-x64-pp-r2-dead-wl r (cdr xs) (cons t1 wl) (put seen lbl t) lt-m single-ret-p (fx- fuel 1)))))))
+         ((and (fx= op 9) (fx= r 0) (stringp (nth 1 ins)) (fx>= (len (nth 1 ins)) 4) (string-eq-at (nth 1 ins) 0 "xfn_"))
+          (if (null wl) t (xa-be-x64-pp-r2-dead-wl r (car wl) (cdr wl) seen lt-m single-ret-p (fx- fuel 1))))
          ((or (fx= op 5) (fx= op 6) (fx= op 9)) nil)
          (t (let ((m (xa-be-x64-ccw-ins-gpr-mask ins)))
               (if (and (fx>= m 0) (fx= (fxand m (fxshl 1 r)) 0))
@@ -2641,23 +2688,28 @@
                           (lmv (xa-be-x64-lv-step imv lbt lbl-to-bid live-in-m call-arity-m ret-mask)))
                      (list rem lmv (cons imv (cons ibt (cons jnew tail-o))) (cons lbt (cons lj (cons l-jcc tail-l)))))))))))))))
 
-(def xa-be-x64-pp-r2-pass-ex4 (ir no-mv-ret-p unref-ok-p hb-lbl-ok-p)
+;; Run R2 x86-64 MIR peephole passes (with `has-vol-p` disabling 32-bit store-to-load forwarding in MMIO functions).
+(def xa-be-x64-pp-r2-pass-ex5 (ir no-mv-ret-p unref-ok-p hb-lbl-ok-p has-vol-p)
   (if (or (null ir) (xa-be-x64-lv-has-lcall-p ir nil nil)) ir
     (let* ((lt1 (xa-be-x64-pp-lbl-tails ir (map)))
            (rf1 (if (or (not unref-ok-p) (xa-be-x64-pp-has-indirect-lbl-p ir)) nil (xa-be-x64-pp-ref-lbls ir (map))))
-           (st1 (xa-be-x64-pp-st32-disps ir (map))) (pm1 (xa-be-x64-pp-lbl-pos ir 0 (map)))
+           (st1 (if has-vol-p 'has-vol (xa-be-x64-pp-st32-disps ir (map)))) (pm1 (xa-be-x64-pp-lbl-pos ir 0 (map)))
            (lp1 (cons pm1 (xa-be-x64-pp-bk-hdrs ir 0 pm1 (map))))
            (r1 (xa-be-x64-pp-r2-loop-ex3 ir lt1 rf1 st1 lp1 0 no-mv-ret-p nil nil))
            (ir-mid (if (not (cdr r1)) ir
                      (let* ((ir1 (car r1))
                             (rf2 (if (or (not unref-ok-p) (xa-be-x64-pp-has-indirect-lbl-p ir1)) nil (xa-be-x64-pp-ref-lbls ir1 (map))))
-                            (st2 (xa-be-x64-pp-st32-disps ir1 (map))) (pm2 (xa-be-x64-pp-lbl-pos ir1 0 (map)))
+                            (st2 (if has-vol-p 'has-vol (xa-be-x64-pp-st32-disps ir1 (map)))) (pm2 (xa-be-x64-pp-lbl-pos ir1 0 (map)))
                             (lp2 (cons pm2 (xa-be-x64-pp-bk-hdrs ir1 0 pm2 (map))))
                             (r2 (xa-be-x64-pp-r2-loop-ex3 ir1 (xa-be-x64-pp-lbl-tails ir1 (map)) rf2 st2 lp2 0 no-mv-ret-p nil nil)))
                        (if (cdr r2) (car r2) ir1))))
            (ir-hb (xa-be-x64-pp-r2-hdr-bounce-loop ir-mid no-mv-ret-p hb-lbl-ok-p (map) 4))
            (ir-hc (xa-be-x64-pp-hoist-cmov-consts ir-hb no-mv-ret-p)))
       (xa-be-x64-pp-hoist-bt-mask-ex ir-hc no-mv-ret-p hb-lbl-ok-p))))
+
+;; Backwards-compatible wrapper for `xa-be-x64-pp-r2-pass-ex5` with `has-vol-p = nil`.
+(def xa-be-x64-pp-r2-pass-ex4 (ir no-mv-ret-p unref-ok-p hb-lbl-ok-p)
+  (xa-be-x64-pp-r2-pass-ex5 ir no-mv-ret-p unref-ok-p hb-lbl-ok-p nil))
 
 ;; Match `[0..2 non-flag mov-rr/mov-ri] + (76 "ne"|"e" dst src)` after `(140 cc c) (141 c) (28 c c)` when post-cmov
 ;; flags are dead; returns `(cons rev-emitted rest)` or nil.

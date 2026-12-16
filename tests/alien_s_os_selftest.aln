@@ -1370,14 +1370,334 @@
          (m0 (xa-os-s-lower-and-verify rs "x86-64"))
          (opt (xa-air-opt-l-mod m0))
          (m (if (xa-air-err-p opt) (error (cdr opt)) (cdr opt)))
-         (n-u4 (xa-air-opt-loop-st-n m "os_scan_u4_le" "l.load"))
-         (n-gt (xa-air-opt-loop-st-n m "os_scan_u4_gt" "l.load"))
-         (n-u2 (xa-air-opt-loop-st-n m "os_scan_u2_fb" "l.load")))
+         (n-u4 (fx+ (xa-air-opt-loop-st-n m "os_scan_u4_le" "l.load") (xa-air-opt-loop-st-n m "os_scan_u4_le" "l.loadx")))
+         (n-gt (fx+ (xa-air-opt-loop-st-n m "os_scan_u4_gt" "l.load") (xa-air-opt-loop-st-n m "os_scan_u4_gt" "l.loadx")))
+         (n-u2 (fx+ (xa-air-opt-loop-st-n m "os_scan_u2_fb" "l.load") (xa-air-opt-loop-st-n m "os_scan_u2_fb" "l.loadx"))))
     (cond
       ((not (fx= n-u4 10)) (error (cat "Alien-S scan-unroll: expected 10 loads in os_scan_u4_le, got " (str n-u4))))
       ((not (fx= n-gt 5)) (error (cat "Alien-S scan-unroll: expected 5 loads in os_scan_u4_gt, got " (str n-gt))))
       ((not (fx= n-u2 3)) (error (cat "Alien-S scan-unroll: expected 3 loads in os_scan_u2_fb, got " (str n-u2))))
       (t t))))
+
+;; Regression probe module covering S2 DBM sum3+zero-trip BCE, copy+zero SIMD memloop, constprop cloning,
+;; bitfield extract R2 lowering, and 64-bit `bt` branch fusion on x86-64 and AArch64.
+(def xa-os-s-s2-opt-probe-src ()
+  '(
+    ;; Positive sum3 + zero-trip witness BCE: post-loop accesses at lstart must emit zero traps.
+    (def s2_opt_sum3_ok ((w (slice u8)) (off i64) (n i64)) -> i64
+      (if (or (< n 1) (> n 253) (< off 0)) (return 0))
+      (let ((end i64 (+ off n)))
+        (if (> end (len w)) (return 0))
+        (let ((p i64 off) (lbl i64 0) (lstart i64 off) (dots i64 0))
+          (while (< p end)
+            (let ((c i64 (at w p)))
+              (if (u<= (- c 97) 25)
+                (let ((st i64 p))
+                  (set! p (+ p 1))
+                  (while (and (< p end) (u<= (- (at w p) 97) 25)) (set! p (+ p 1)))
+                  (set! lbl (+ lbl (- p st))))
+                (progn
+                  (if (= c 46)
+                    (progn (set! lbl 0) (set! lstart (+ p 1)) (set! dots (+ dots 1)))
+                    (set! lbl (+ lbl 1)))
+                  (set! p (+ p 1))))))
+          (if (or (= dots 0) (= lbl 0)) (return 0))
+          (if (and (>= lbl 2) (= (at w lstart) 48) (= (at w (+ lstart 1)) 120)) (return 0))
+          (return 1))))
+
+    ;; Negative soundness test (C1): loop-variant bound `lim` must NOT trigger ZTW (`1 <= lim`) or drop bounds check.
+    (def s2_opt_c1_ztw_bnd_bad ((w (slice u8)) (lim0 i64)) -> i64
+      (let ((i i64 0) (lim i64 lim0))
+        (while (< i lim) (set! i (+ i 1)) (set! lim (- lim 100)))
+        (if (= i 0) (return 11))
+        (if (> lim (len w)) (return 12))
+        (return (at w (- lim 1)))))
+
+    ;; Negative soundness test (CRITICAL-1): multi-increment inner while overshoots `end`; sum3 must NOT drop trap.
+    (def s2_opt_c1m_inner_2inc_bad ((w (slice u8)) (off i64) (n i64)) -> i64
+      (if (or (< n 1) (> n 253) (< off 0)) (return 0))
+      (let ((end i64 (+ off n)))
+        (if (> end (len w)) (return 0))
+        (let ((p i64 off) (lbl i64 0) (lstart i64 off) (dots i64 0))
+          (while (< p end)
+            (if (= (at w p) 46)
+              (progn (set! lbl 0) (set! lstart (+ p 1)) (set! p (+ p 1)))
+              (let ((st i64 p))
+                (while (< p end) (set! p (+ p 1)) (set! p (+ p 1)))
+                (set! lbl (+ lbl (- p st)))))
+            (set! dots (+ dots 1)))
+          (if (or (= dots 0) (= lbl 0)) (return 0))
+          (if (>= lbl 4) (return (at w (+ lstart 3))))
+          (return 0))))
+
+    ;; Negative soundness test (C2, non-vacuous): `p += 1` after an inner while pushes `p` past `end`.
+    (def s2_opt_c2_inner_inc_bad ((w (slice u8)) (off i64) (n i64)) -> i64
+      (if (or (< n 1) (> n 253) (< off 0) (> off 1000)) (return 0))
+      (let ((end i64 (+ off n)))
+        (if (> end (len w)) (return 0))
+        (let ((p i64 off) (lbl i64 0) (lstart i64 off) (dots i64 0))
+          (while (< p end)
+            (if (= n 200)
+              (progn (set! lbl 0) (set! lstart (+ p 1)) (set! p (+ p 1)))
+              (let ((st i64 p))
+                (while (< p end) (set! p (+ p 1)))
+                (set! lbl (+ lbl (- p st)))
+                (set! p (+ p 1))
+                (set! lbl (+ lbl 1))))
+            (set! dots (+ dots 1)))
+          (if (or (= dots 0) (= lbl 0)) (return 0))
+          (if (>= lbl 3) (return (at w (+ lstart 2))))
+          (return 0))))
+
+    ;; Negative soundness test (CRITICAL-2): `let`-shadowed `end` bound inside while must NOT match outer `end`.
+    (def s2_opt_c2s_bnd_shadow_bad ((w (slice u8)) (off i64) (n i64)) -> i64
+      (if (or (< n 1) (> n 253) (< off 0)) (return 0))
+      (let ((end i64 (+ off n)))
+        (if (> end (len w)) (return 0))
+        (let ((p i64 off) (lbl i64 0) (lstart i64 off) (dots i64 0))
+          (while (< p end)
+            (if (= (at w p) 46)
+              (progn (set! lbl 0) (set! lstart (+ p 1)) (set! p (+ p 1)))
+              (let ((st i64 p))
+                (let ((end i64 10))
+                  (while (< p end) (set! p (+ p 1))))
+                (set! lbl (+ lbl (- p st)))))
+            (set! dots (+ dots 1)))
+          (if (or (= dots 0) (= lbl 0)) (return 0))
+          (if (>= lbl 10) (return (at w (+ lstart 9))))
+          (return 0))))
+
+    ;; Negative soundness test (H3, non-vacuous): snapshot `st` bound in inner `let` must NOT escape its `let` scope.
+    (def s2_opt_h3_snap_escape_bad ((w (slice u8)) (off i64) (n i64) (st i64)) -> i64
+      (if (or (< n 1) (> n 253) (< off 0)) (return 0))
+      (let ((end i64 (+ off n)))
+        (if (> end (len w)) (return 0))
+        (let ((p i64 off) (lbl i64 0) (lstart i64 off) (dots i64 0))
+          (while (< p end)
+            (if (= (at w p) 46)
+              (progn (set! lbl 0) (set! lstart (+ p 1)) (set! p (+ p 1)))
+              (progn
+                (let ((st i64 p)) (set! p (+ p 1)))
+                (set! lbl (+ lbl (- p st)))))
+            (set! dots (+ dots 1)))
+          (if (or (= dots 0) (= lbl 0)) (return 0))
+          (if (>= lbl 2) (return (at w (+ lstart 1))))
+          (return 0))))
+
+    ;; Negative soundness test (H4): sum-atom `xa-s-sum|x|y` with loop-modified `x` must NOT be treated as loop-invariant.
+    (def s2_opt_h4_sum_mut_bad ((w (slice u8)) (x0 i64) (y i64) (bnd i64)) -> i64
+      (if (or (< x0 0) (< y 0) (> bnd (len w))) (return 0))
+      (let ((x i64 x0) (i i64 (+ x0 y)) (k i64 0))
+        (if (< i 0) (return 0))
+        (while (< i bnd) (set! x (+ x 1000)) (set! i (+ i 1)) (set! k (+ k 1)))
+        (if (= k 0) (return 0))
+        (return (at w (+ x y)))))
+
+    ;; Negative soundness test (MEDIUM-1): identifier containing `|` must NOT forge/bypass sum-atom invalidation.
+    (def s2_opt_m1_pipe_ident_bad ((w (slice u8)) (|a\|b| i64) (c i64)) -> i64
+      (if (or (< |a\|b| 0) (< c 0) (< (+ |a\|b| c) 0) (>= (+ |a\|b| c) (len w))) (return 0))
+      (set! |a\|b| 10)
+      (return (at w (+ |a\|b| c))))))
+
+;; Second half of S2 optimization probe leaves (BigInt returns, SIMD copy+zero, constprop, bitfield/bt).
+(def- xa-os-s-s2-opt-probe-src-b ()
+  '(;; Functional regression (MEDIUM-2): loopy function returning duplicate BigInt INT64_MAX/INT64_MIN constants.
+    (def s2_opt_m2_bigint_ret ((x i64)) -> i64
+      (let ((i i64 0) (acc i64 0))
+        (while (< i x)
+          (if (= i 100) (return 9223372036854775807))
+          (if (= i 101) (return -9223372036854775808))
+          (set! acc (+ acc 1))
+          (set! i (+ i 1)))
+        (if (= x 0) (return 9223372036854775807))
+        (if (= x 1) (return -9223372036854775808))
+        (return acc)))
+
+    ;; Canonical 8B+1B copy + 8B+1B zero-fill leaf specialized by constprop when called with constant plen=33.
+    (def s2_opt_copy_zero ((src (slice u8)) (plen i64) (dst (slice u8 mut))) -> i64
+      (if (or (< plen 0) (> plen (len src)) (< (len dst) 60) (> plen 60)) (return -1))
+      (let ((i i64 0))
+        (while (<= (+ i 8) plen)
+          (put-u64! dst i (load-u64 src i))
+          (set! i (+ i 8)))
+        (while (< i plen)
+          (put! dst i (at src i))
+          (set! i (+ i 1)))
+        (while (<= (+ i 8) 60)
+          (put-u64! dst i 0)
+          (set! i (+ i 8)))
+        (while (< i 60)
+          (put! dst i 0)
+          (set! i (+ i 1)))
+        (return 60)))
+
+    ;; Caller passing constant plen=33 so constprop emits a specialized clone for s2_opt_copy_zero.
+    (def s2_opt_copy_zero_c33 ((src (slice u8)) (dst (slice u8 mut))) -> i64
+      (return (call-leaf s2_opt_copy_zero src 33 dst)))
+
+    ;; Bitfield extract `(shr w0 16) & 0xffff` + 64-bit bit-test `(bit-and (shr mask (- c 64)) 1)` probe.
+    (def s2_opt_bf_bt ((w0 i64) (c i64)) -> i64
+      (let ((w1 i64 (bit-and (shr w0 16) 65535)))
+        (if (= w1 3512) (return 0))
+        (if (and (>= c 64) (<= c 126))
+          (if (= (bit-and (shr 5188146764422578175 (- c 64)) 1) 0) (return 0)))
+        (return 1)))))
+
+;; True when any instruction in `ir` matches opcode `op-id`.
+(def- xa-os-s-s2o-ir-has-op-p (ir (op-id i64))
+  (cond ((null ir) nil) ((and (pairp (car ir)) (fx= (car (car ir)) op-id)) t) (t (xa-os-s-s2o-ir-has-op-p (cdr ir) op-id))))
+
+;; True when any function in `fns` has a name containing `sub`.
+(def- xa-os-s-s2o-has-fn-substr-p (fns sub)
+  (cond ((null fns) nil)
+        ((fx>= (string-find (str (xa-air-fn-name (car fns))) sub 0) 0) t)
+        (t (xa-os-s-s2o-has-fn-substr-p (cdr fns) sub))))
+
+;; Find AIR-L function named `nm` in `fns`.
+(def- xa-os-s-s2o-find-air-fn (fns nm)
+  (cond ((null fns) nil) ((equal (str (xa-air-fn-name (car fns))) nm) (car fns)) (t (xa-os-s-s2o-find-air-fn (cdr fns) nm))))
+
+;; Assert that AIR-L function `nm` in `fns` retains at least 1 `trap bounds` check (soundness regression guard).
+(def- xa-os-s-s2o-assert-has-trap (fns nm)
+  (let* ((f (xa-os-s-s2o-find-air-fn fns nm))
+         (blks (xa-air-fn-blocks f))
+         (nt (xa-os-s-count-traps blks 0 (vec-len blks) 0)))
+    (if (fx= nt 0) (error (cat "s2-opt soundness failure: trap eliminated in " nm)) t)))
+
+;; Live E2E driver leaves for S2 opt passes: `mode=0` verifies functional parity (returns 42), `mode=1..7` trigger OOB traps (99).
+(def- xa-os-s-s2-opt-e2e-src ()
+  '((def s2_opt_e2e_ok ((src (slice u8 mut)) (dst (slice u8 mut))) -> i64
+      (if (or (< (len src) 64) (< (len dst) 64)) (return 1))
+      (let ((i i64 0))
+        (while (< i 40) (put! src i (+ i 1)) (put! dst i 99) (set! i (+ i 1))))
+      (if (!= (call-leaf s2_opt_copy_zero src 20 dst) 60) (return 2))
+      (if (or (!= (at dst 0) 1) (!= (at dst 19) 20) (!= (at dst 20) 0) (!= (at dst 59) 0)) (return 3))
+      (if (!= (call-leaf s2_opt_copy_zero_c33 src dst) 60) (return 4))
+      (if (or (!= (at dst 0) 1) (!= (at dst 32) 33) (!= (at dst 33) 0) (!= (at dst 59) 0)) (return 5))
+      (put! src 0 97) (put! src 1 98) (put! src 2 46) (put! src 3 99) (put! src 4 100)
+      (if (!= (call-leaf s2_opt_sum3_ok src 0 5) 1) (return 6))
+      (put! src 3 48) (put! src 4 120)
+      (if (!= (call-leaf s2_opt_sum3_ok src 0 5) 0) (return 7))
+      (if (or (!= (call-leaf s2_opt_bf_bt (shl 3512 16) 65) 0)
+              (!= (call-leaf s2_opt_bf_bt 0 65) 1)
+              (!= (call-leaf s2_opt_bf_bt 0 91) 0))
+        (return 8))
+      (if (or (!= (call-leaf s2_opt_m2_bigint_ret 0) 9223372036854775807)
+              (!= (call-leaf s2_opt_m2_bigint_ret 1) -9223372036854775808)
+              (!= (call-leaf s2_opt_m2_bigint_ret 5) 5))
+        (return 9))
+      (return 42))
+    (def s2_opt_e2e_dispatch ((w (slice u8 mut)) (dst (slice u8 mut)) (mode i64)) -> i64
+      (if (= mode 0) (return (call-leaf s2_opt_e2e_ok w dst)))
+      (if (= mode 1) (return (call-leaf s2_opt_c1_ztw_bnd_bad w 5)))
+      (if (= mode 2) (return (call-leaf s2_opt_c1m_inner_2inc_bad w 0 3)))
+      (if (= mode 3) (return (call-leaf s2_opt_c2_inner_inc_bad w 0 2)))
+      (if (= mode 4) (return (call-leaf s2_opt_c2s_bnd_shadow_bad w 0 2)))
+      (if (= mode 5) (return (call-leaf s2_opt_h3_snap_escape_bad w 1 1 0)))
+      (if (= mode 6) (return (call-leaf s2_opt_m1_pipe_ident_bad w 0 1)))
+      (if (= mode 7) (return (call-leaf s2_opt_h4_sum_mut_bad w 0 1 4)))
+      (return 1))))
+
+;; Emit native x86-64 / AArch64 ELF exercising S2 opt pass parity (`mode=0` -> 42) and OOB trap probes (`mode=1..7` -> 99).
+(def xa-os-s-emit-s2-opt-probe (target mode out) !fs-rw
+  (let* ((rs (xa-air-rt-s-expand-mod (append (xa-os-s-s2-opt-probe-src) (append (xa-os-s-s2-opt-probe-src-b) (xa-os-s-s2-opt-e2e-src)))))
+         (m0 (xa-os-s-lower-and-verify rs target))
+         (opt (xa-air-opt-l-mod m0))
+         (_ok (if (xa-air-err-p opt) (error (cat "s2-opt e2e opt failed: " (str (cdr opt)))) t))
+         (m (cdr opt))
+         (labels (xa-os-s-build-labels rs (map)))
+         (wlen (cond ((fx= mode 0) 64) ((fx= mode 2) 3) ((or (fx= mode 3) (fx= mode 4) (fx= mode 5)) 2) (t 4)))
+         (data (list (list 0 "s2_wbuf") (list 49 64) (list 50) (list 0 "s2_dbuf") (list 49 64) (list 50) (list 0 "test_tc") (list 49 512)))
+         (entry-x64 (reverse (xa-asm nil
+                               (label "_start")
+                               (lea-rip 7 "s2_wbuf") (mov-ri 6 wlen)
+                               (lea-rip 2 "s2_dbuf") (mov-ri 1 64) (mov-ri 8 mode)
+                               (call "s2_opt_e2e_dispatch")
+                               (mov-rr 7 0) (mov-ri 0 60) (syscall))))
+         (entry-a64 (list '(lbl "_start") '(adr-lbl 28 "test_tc") '(adr-lbl 0 "s2_wbuf")
+                      (list 'movz 1 wlen 0) '(adr-lbl 2 "s2_dbuf") '(movz 3 64 0) (list 'movz 4 mode 0)
+                      '(bl "s2_opt_e2e_dispatch") '(movz 8 93 0) '(svc 0))))
+    (xa-os-s-emit-elf target m labels entry-x64 entry-a64 data out)))
+
+;; Check HIGH-1 (`xa-be-x64-tail-merge-mov-tramp` preserves `op 75` pause fallthrough and self-loops) and MEDIUM-3
+;; (`xa-air-opt-r8-sink-extract-fn` survives unreachable blocks with 0 predecessors).
+(def- xa-os-s-s2o-check-h1-m3 ()
+  (let* ((ir-pause '((75) (0 10) (1 0 6) (7 20) (1 0 6) (0 20) (21)))
+         (ir-self '((7 99) (0 10) (1 0 6) (7 10) (1 0 6) (0 10) (21)))
+         (ir-merge '((7 99) (0 10) (1 0 6) (7 20) (1 0 6) (0 20) (21)))
+         (ir-want '((7 99) (0 10) (1 0 6) (0 20) (21)))
+         (_h1a (if (not (equal (xa-be-x64-tail-merge-mov-tramp ir-pause) ir-pause))
+                 (error "s2-opt HIGH-1 failure: op 75 (pause) must not drop following stub") t))
+         (_h1b (if (not (equal (xa-be-x64-tail-merge-mov-tramp ir-self) ir-self))
+                 (error "s2-opt HIGH-1 failure: self-looping stub must not be dropped") t))
+         (_h1c (if (not (equal (xa-be-x64-tail-merge-mov-tramp ir-merge) ir-want))
+                 (error "s2-opt HIGH-1 failure: valid jmp trampoline should tail-merge") t))
+         ;; Build a 4-block noguard AIR-L function where block 3 (unreachable, 0 preds) references leading shr+and.
+         (b0 (xa-air-mk-blk 0 "b0" '(("x" "i64"))
+               (vec (xa-air-mk-inst '(("s0" "i64")) "l.shr" '((var "x") (imm-i 8)) nil nil nil)
+                    (xa-air-mk-inst '(("a0" "i64")) "l.and" '((var "s0") (imm-i 255)) nil nil nil)
+                    (xa-air-mk-inst '(("c0" "b1")) "l.eq" '((var "x") (imm-i 0)) nil nil nil))
+               (xa-air-mk-term "br" '((var "c0") (blk-ref "b1" nil) (blk-ref "b2" nil)) nil nil) nil))
+         (b1 (xa-air-mk-blk 1 "b1" nil (vec) (xa-air-mk-term "ret" '((imm-i 1)) nil nil) nil))
+         (b2 (xa-air-mk-blk 2 "b2" nil (vec) (xa-air-mk-term "ret" '((imm-i 2)) nil nil) nil))
+         (b3 (xa-air-mk-blk 3 "b3" nil (vec) (xa-air-mk-term "ret" '((var "a0")) nil nil) nil))
+         (f0 (xa-air-opt-rebuild-fn
+               (xa-air-mk-fn "s2o_unreach_m3" '(("x" "i64")) '("i64") 0 0 (vec b0 b1 b2 b3) nil nil nil '("noguard" "no-tc"))
+               (vec b0 b1 b2 b3)))
+         (f1 (xa-air-opt-r8-sink-extract-fn f0)))
+    (if (null f1) (error "s2-opt MEDIUM-3 failure: sink-extract returned nil") t)))
+
+;; Verifies S2 optimization passes (sum3+zero-trip BCE, C1/C2/H1/H3/H4/H5/M1/M2/M3 soundness, SIMD, constprop, bt).
+(def xa-os-s-check-s2-opt-passes ()
+  (let* ((_h1m3 (xa-os-s-s2o-check-h1-m3))
+         (rs (xa-air-rt-s-expand-mod (append (xa-os-s-s2-opt-probe-src) (xa-os-s-s2-opt-probe-src-b))))
+         (labels (xa-os-s-build-labels rs (map)))
+         (ox (xa-air-opt-l-mod (xa-os-s-lower-and-verify rs "x86-64")))
+         (oa (xa-air-opt-l-mod (xa-os-s-lower-and-verify rs "aarch64")))
+         (ofs (xa-air-opt-l-mod (xa-air-rt-lower-mod "freestanding" rs "x86-64"))))
+    (if (xa-air-err-p ox) (error (cat "s2-opt x64 opt failed: " (str (cdr ox)))))
+    (if (xa-air-err-p oa) (error (cat "s2-opt a64 opt failed: " (str (cdr oa)))))
+    (if (xa-air-err-p ofs) (error (cat "s2-opt freestanding opt failed: " (str (cdr ofs)))))
+    (let* ((mx (cdr ox)) (ma (cdr oa)) (mfs (cdr ofs))
+           (vx (xa-air-verify-mod-opts mx t)) (va (xa-air-verify-mod-opts ma t))
+           (vfs (xa-air-verify-mod-opts mfs t)))
+      (if (not (car vx)) (error (cat "s2-opt x64 AIR verify failed: " (str (cdr vx)))))
+      (if (not (car va)) (error (cat "s2-opt a64 AIR verify failed: " (str (cdr va)))))
+      (if (not (car vfs)) (error (cat "s2-opt freestanding AIR verify failed: " (str (cdr vfs)))))
+      (if (xa-os-s-s2o-has-fn-substr-p (xa-air-mod-funcs mfs) "__cp")
+        (error "s2-opt H5 failure: freestanding module must not synthesize __cp clones"))
+      (let* ((fns (xa-air-mod-funcs mx))
+             (f-ok (xa-os-s-s2o-find-air-fn fns "s2_opt_sum3_ok"))
+             (t-ok (xa-os-s-count-traps (xa-air-fn-blocks f-ok) 0 (vec-len (xa-air-fn-blocks f-ok)) 0))
+             (_c1 (xa-os-s-s2o-assert-has-trap fns "s2_opt_c1_ztw_bnd_bad"))
+             (_c1m (xa-os-s-s2o-assert-has-trap fns "s2_opt_c1m_inner_2inc_bad"))
+             (_c2 (xa-os-s-s2o-assert-has-trap fns "s2_opt_c2_inner_inc_bad"))
+             (_c2s (xa-os-s-s2o-assert-has-trap fns "s2_opt_c2s_bnd_shadow_bad"))
+             (_h3 (xa-os-s-s2o-assert-has-trap fns "s2_opt_h3_snap_escape_bad"))
+             (_h4 (xa-os-s-s2o-assert-has-trap fns "s2_opt_h4_sum_mut_bad"))
+             (_m1 (xa-os-s-s2o-assert-has-trap fns "s2_opt_m1_pipe_ident_bad"))
+             (n-vld (xa-air-opt-loop-st-n mx "s2_opt_copy_zero" "v.load"))
+             (n-vst (xa-air-opt-loop-st-n mx "s2_opt_copy_zero" "v.store"))
+             (cx (xa-be-x64-compile-mod-opts mx labels (xa-cmod-new) nil t))
+             (ca (xa-be-a64-compile-mod-opts ma labels (xa-cmod-new) nil t)))
+        (if (not (fx= t-ok 0)) (error (cat "s2-opt sum3_ok expected 0 traps, got " (str t-ok))))
+        (if (or (fx< n-vld 1) (fx< n-vst 1))
+          (error (cat "s2-opt copy_zero expected SIMD v.load/v.store, got " (str n-vld) "/" (str n-vst))))
+        (if (not (xa-os-s-s2o-has-fn-substr-p fns "__cp"))
+          (error "s2-opt constprop expected __cp specialized clone for s2_opt_copy_zero"))
+        (if (xa-air-err-p cx) (error (cat "s2-opt x64 compile failed: " (str (cdr cx)))))
+        (if (xa-air-err-p ca) (error (cat "s2-opt a64 compile failed: " (str (cdr ca)))))
+        (let* ((irs (nth 0 (cdr cx)))
+               (ir-bf (xa-os-s-s2o-find-x64-ir irs "s2_opt_bf_bt")))
+          (if (not (xa-os-s-s2o-ir-has-op-p ir-bf 56)) (error "s2-opt expected mov-rr32 (56) bitfield extract"))
+          (if (not (xa-os-s-s2o-ir-has-op-p ir-bf 263)) (error "s2-opt expected bt-rr (263) bit-test branch")))
+        t))))
+
+;; Find x86-64 IR list whose entry label equals `nm`.
+(def- xa-os-s-s2o-find-x64-ir (irs nm)
+  (cond ((null irs) nil)
+        ((and (pairp (car irs)) (equal (car (car irs)) (list 0 nm))) (car irs))
+        (t (xa-os-s-s2o-find-x64-ir (cdr irs) nm))))
 
 ;; Runs all S1 static negative tests, BCE checks, shaker checks, and AArch64 + x86-64 AIR/MIR checks.
 (def xa-os-s-check-static () !try
@@ -1387,6 +1707,7 @@
   (xa-os-s-check-align32 0)
   (xa-os-s-check-w7-6c)
   (xa-os-s-check-scan-unroll)
+  (xa-os-s-check-s2-opt-passes)
   (xa-os-s-assert-reject "direct-cycle"
     '((def rec ((x i64)) -> i64 (return (call-leaf rec x)))) "recursive call-leaf cycle")
   (xa-os-s-assert-reject "mutual-cycle"

@@ -188,10 +188,12 @@ def xa_be_a64_norm_qval(x):
 # Resolve an AIR function name to its AArch64 code label, defaulting to "xfn_<name>".
 def xa_be_a64_fn_lbl(fname, fn_lbl_map):
     h = (None if (fn_lbl_map is None) else fn_lbl_map.get(fname))
-    if (h is None):
-        return ("xfn_" + fname)
-    else:
+    if (not (h is None)):
         return nth(0, h)
+    elif (stringp(fname) and (al_len(fname) >= 4) and al_truthy(string_eq_at(fname, 0, "xfn_"))):
+        return fname
+    else:
+        return ("xfn_" + fname)
 
 # Tail-recursively copy elements of a vector into a list.
 def xa_be_a64_vec_to_list_loop[A](v: list[A], i: int, n: int, acc: list[A]) -> list[A]:

@@ -652,6 +652,7 @@ export function xaInstSize(ins: unknown, pos: unknown): unknown {
         return 6n;
       }
     }
+    case 56n:
     case 163n:
     {
       if (((nth(1n, ins) >= 8n) || (nth(2n, ins) >= 8n))) {
@@ -679,7 +680,6 @@ export function xaInstSize(ins: unknown, pos: unknown): unknown {
     case 29n:
     case 30n:
     case 55n:
-    case 56n:
     case 57n:
     case 58n:
     case 61n:
@@ -2522,11 +2522,16 @@ export function xaEncJccRaw(cc: unknown, lbl: unknown, vaddr: unknown, lbls: unk
   return xaEncJccDst(cc, lbl, xaLookupLabel(lbl, lbls), vaddr, acc);
 }
 
-/** Encode a 32-bit zero-extending mov r32, r32 (REX 0x89 ModRM). */
+/** Encode a 32-bit zero-extending mov r32, r32 (optional REX 0x89 ModRM; omits REX when both regs < 8). */
 export function xaEncMovrr32Raw(dst: unknown, src: unknown, acc: unknown): unknown {
-  const rex = xaRex(0n, xaRegHi(src), 0n, xaRegHi(dst));
+  const r = xaRegHi(src);
+  const b = xaRegHi(dst);
   const mrm = xaModrm(3n, xaRegLo(src), xaRegLo(dst));
-  return cons(xaPk3(rex, 137n, mrm), acc);
+  if (((r | b) === 0n)) {
+    return cons(xaPk2(137n, mrm), acc);
+  } else {
+    return cons(xaPk3(xaRex(0n, r, 0n, b), 137n, mrm), acc);
+  }
 }
 
 /** Emit a 32-bit XOR with only the REX bits needed to address extended registers. */

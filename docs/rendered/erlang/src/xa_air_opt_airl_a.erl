@@ -371,26 +371,48 @@ xa_air_opt_l_cmp_result_p(Op, Valtbl) ->
 
 %% Bypass an SSA count mask at the shift use. AIR reduces every shift count modulo 64,
 %% including shifts of narrow integers. Normal DCE handles an otherwise unused mask.
+%% Also strips `(l.add/l.sub y (i K))` when `(K mod 64) == 0`, since shift counts wrap modulo 64.
 xa_air_opt_l_unmask_shift_count(Op, Valtbl, Blocks) ->
     case (not (xa_air_v_op_tag(Op) =:= var)) of
         true -> Op;
         false ->
             Ent = xa_air_v_val_entry(xa_air_v_op_arg1(Op), Valtbl),
-            case (not (al_str(al_nth(5, Ent)) =:= "l.and")) of
-                true -> Op;
-                false ->
-                    Blk = xa_air_v_blk_at(Blocks, al_nth(3, Ent)),
-                    Ins = xa_air_v_inst_at(xa_air_blk_insts(Blk), al_nth(4, Ent)),
-                    Args = xa_air_inst_args(Ins),
-                    A = al_nth(0, Args),
-                    B = al_nth(1, Args),
-                    case (A =:= ['imm-i', 63]) of
-                        true -> B;
-                        false -> case (B =:= ['imm-i', 63]) of
-                            true -> A;
+            Dop = al_str(al_nth(5, Ent)),
+            case (Dop =:= "l.and") of
+                true -> Blk = xa_air_v_blk_at(Blocks, al_nth(3, Ent)),
+                Ins = xa_air_v_inst_at(xa_air_blk_insts(Blk), al_nth(4, Ent)),
+                Args = xa_air_inst_args(Ins),
+                A = al_nth(0, Args),
+                B = al_nth(1, Args),
+                case (A =:= ['imm-i', 63]) of
+                    true -> B;
+                    false -> case (B =:= ['imm-i', 63]) of
+                        true -> A;
+                        false -> Op
+                    end
+                end;
+                false -> case ((Dop =:= "l.add") orelse (Dop =:= "l.sub")) of
+                    true -> Blk_1 = xa_air_v_blk_at(Blocks, al_nth(3, Ent)),
+                    Ins_1 = xa_air_v_inst_at(xa_air_blk_insts(Blk_1), al_nth(4, Ent)),
+                    Args_1 = xa_air_inst_args(Ins_1),
+                    A_1 = al_nth(0, Args_1),
+                    B_1 = al_nth(1, Args_1),
+                    case ((xa_air_v_op_tag(B_1) =:= 'imm-i') andalso
+                        is_number(xa_air_v_op_arg1(B_1)) andalso
+                        (not is_float(xa_air_v_op_arg1(B_1))) andalso
+                        (al_mod(xa_air_v_op_arg1(B_1), 64) == 0)) of
+                        true -> A_1;
+                        false -> case ((Dop =:= "l.add") andalso
+                            (xa_air_v_op_tag(A_1) =:= 'imm-i') andalso
+                            is_number(xa_air_v_op_arg1(A_1)) andalso
+                            (not is_float(xa_air_v_op_arg1(A_1))) andalso
+                            (al_mod(xa_air_v_op_arg1(A_1), 64) == 0)) of
+                            true -> B_1;
                             false -> Op
                         end
-                    end
+                    end;
+                    false -> Op
+                end
             end
     end.
 
@@ -1598,34 +1620,20 @@ xa_air_opt_l_sr_insts(Insts, I, N, Valtbl, Blocks, Tag0M, Ci64M, Cb1M, NotB1M, D
                                                                                             AllocM,
                                                                                             Fstore1
                                                                                         );
-                                                                                        false -> case ((Olen =:= 5) andalso
-                                                                                            al_truthy(IsI64) andalso
+                                                                                        false -> case ((C2 =:= 116) andalso
+                                                                                            (Opstr =:= "l.trunc") andalso
                                                                                             (is_list(Args) andalso Args =/= []) andalso
-                                                                                            ((Opstr =:= "l.ctz") orelse (Opstr =:= "l.not"))) of
-                                                                                            true -> xa_air_opt_l_sr_insts(
-                                                                                                Insts,
-                                                                                                al_wrap((I + 1)),
-                                                                                                N,
-                                                                                                Valtbl,
-                                                                                                Blocks,
-                                                                                                Tag0M,
-                                                                                                Ci64M,
-                                                                                                Cb1M,
-                                                                                                NotB1M,
-                                                                                                al_put(DefM, D0, [
-                                                                                                    case (C2 =:= 99) of
-                                                                                                        true -> ctz;
-                                                                                                        false -> 'not'
-                                                                                                    end,
-                                                                                                    al_nth(0, Args)
-                                                                                                ]),
-                                                                                                Subst,
-                                                                                                Ext1,
-                                                                                                TmpId,
-                                                                                                AccKeep,
-                                                                                                NchgKeep
-                                                                                            );
-                                                                                            false -> xa_air_opt_l_sr_insts(
+                                                                                            al_pairp(al_cdr(Args)) andalso
+                                                                                            (xa_air_v_op_tag(al_nth(1, Args)) =:= var) andalso
+                                                                                            maps:is_key(xa_air_v_op_arg1(al_nth(1, Args)), DefM) andalso
+                                                                                            al_truthy(begin
+                                                                                                Zd = maps:get(xa_air_v_op_arg1(al_nth(1, Args)), DefM, nil),
+                                                                                                ((is_list(Zd) andalso Zd =/= []) andalso
+                                                                                                    (al_car(Zd) =:= 'zext-narrow') andalso
+                                                                                                    (al_nth(1, Zd) =:= al_str(xa_air_v_param_type(al_car(Dsts)))))
+                                                                                            end)) of
+                                                                                            true -> Orig_1 = al_nth(2, maps:get(xa_air_v_op_arg1(al_nth(1, Args)), DefM, nil)),
+                                                                                            xa_air_opt_l_sr_insts(
                                                                                                 Insts,
                                                                                                 al_wrap((I + 1)),
                                                                                                 N,
@@ -1636,12 +1644,60 @@ xa_air_opt_l_sr_insts(Insts, I, N, Valtbl, Blocks, Tag0M, Ci64M, Cb1M, NotB1M, D
                                                                                                 Cb1M,
                                                                                                 NotB1M,
                                                                                                 DefM,
-                                                                                                Subst,
+                                                                                                al_put(Subst, D0, Orig_1),
                                                                                                 Ext1,
                                                                                                 TmpId,
-                                                                                                AccKeep,
-                                                                                                NchgKeep
-                                                                                            )
+                                                                                                case al_truthy(Chg) of
+                                                                                                    true -> Acc;
+                                                                                                    false -> xa_air_opt_gvn_prefix(Insts, 0, I, nil)
+                                                                                                end,
+                                                                                                true
+                                                                                            );
+                                                                                            false -> case ((Olen =:= 5) andalso
+                                                                                                al_truthy(IsI64) andalso
+                                                                                                (is_list(Args) andalso Args =/= []) andalso
+                                                                                                ((Opstr =:= "l.ctz") orelse (Opstr =:= "l.not"))) of
+                                                                                                true -> xa_air_opt_l_sr_insts(
+                                                                                                    Insts,
+                                                                                                    al_wrap((I + 1)),
+                                                                                                    N,
+                                                                                                    Valtbl,
+                                                                                                    Blocks,
+                                                                                                    Tag0M,
+                                                                                                    Ci64M,
+                                                                                                    Cb1M,
+                                                                                                    NotB1M,
+                                                                                                    al_put(DefM, D0, [
+                                                                                                        case (C2 =:= 99) of
+                                                                                                            true -> ctz;
+                                                                                                            false -> 'not'
+                                                                                                        end,
+                                                                                                        al_nth(0, Args)
+                                                                                                    ]),
+                                                                                                    Subst,
+                                                                                                    Ext1,
+                                                                                                    TmpId,
+                                                                                                    AccKeep,
+                                                                                                    NchgKeep
+                                                                                                );
+                                                                                                false -> xa_air_opt_l_sr_insts(
+                                                                                                    Insts,
+                                                                                                    al_wrap((I + 1)),
+                                                                                                    N,
+                                                                                                    Valtbl,
+                                                                                                    Blocks,
+                                                                                                    Tag0M,
+                                                                                                    Ci64M,
+                                                                                                    Cb1M,
+                                                                                                    NotB1M,
+                                                                                                    DefM,
+                                                                                                    Subst,
+                                                                                                    Ext1,
+                                                                                                    TmpId,
+                                                                                                    AccKeep,
+                                                                                                    NchgKeep
+                                                                                                )
+                                                                                            end
                                                                                         end
                                                                                     end
                                                                                 end
@@ -3798,7 +3854,11 @@ xa_air_opt_l_sr_zext(Insts, I, N, Valtbl, Blocks, Tag0M, Ci64M, Cb1M, NotB1M, De
             end,
             Ndef = case ((Sty =:= "b1") andalso (xa_air_v_op_tag(SOp) =:= var)) of
                 true -> al_put(DefM, D0, ['zext-b1', SOp]);
-                false -> DefM
+                false -> case (((Sty =:= "i8") orelse (Sty =:= "i16") orelse (Sty =:= "i32")) andalso
+                    (xa_air_v_op_tag(SOp) =:= var)) of
+                    true -> al_put(DefM, D0, ['zext-narrow', Sty, SOp]);
+                    false -> DefM
+                end
             end,
             Next = case (Nfit =:= Fit61M) of
                 true -> Ext1;

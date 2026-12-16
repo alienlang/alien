@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 247 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 246 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_rt_s_form_p/2, xa_air_rt_s_name/1, xa_air_rt_s_binding/2, xa_air_rt_s_slice/2, xa_air_rt_s_mut_slice/2, xa_air_rt_s_params/4, xa_air_rt_s_zero/0, xa_air_rt_s_small_p/1, xa_air_rt_s_fact_add/4, xa_air_rt_s_fact_add_loop/6, xa_air_rt_s_fact_add_all/2, xa_air_rt_s_relax/3, xa_air_rt_s_dists_loop/3, xa_air_rt_s_dists/2, xa_air_rt_s_bound/3, xa_air_rt_s_direct_p/4, xa_air_rt_s_prove/4, xa_air_rt_s_rev/2, xa_air_rt_s_atoms/2, xa_air_rt_s_src_edges/3, xa_air_rt_s_feasible_p/1, xa_air_rt_s_split/5, xa_air_rt_s_elim_pair/3, xa_air_rt_s_elim_ins/3, xa_air_rt_s_digits_p/3, xa_air_rt_s_sar_of_len_p/2, xa_air_rt_s_sar_atoms_for/3, xa_air_rt_s_elim_one/2, xa_air_rt_s_elim_ones/2, xa_air_rt_s_elim_mmio_align/2, xa_air_rt_s_elim/2, xa_air_rt_s_elim_all/2, xa_air_rt_s_shift/4, xa_air_rt_s_max/2, xa_air_rt_s_join_dst/5, xa_air_rt_s_join_src/5, xa_air_rt_s_common/3, xa_air_rt_s_join/2, xa_air_rt_s_join_all/2, xa_air_rt_s_mentions_p/2, xa_air_rt_s_assigned/2, xa_air_rt_s_room_p/3, xa_air_rt_s_room_keys/5, xa_air_rt_s_syms/2, xa_air_rt_s_flow_syms/2, xa_air_rt_s_value_syms/2, xa_air_rt_s_rel_add/3, xa_air_rt_s_rel_any_p/2, xa_air_rt_s_rel_flow/4, xa_air_rt_s_rel_binds/3, xa_air_rt_s_rel_pass/3, xa_air_rt_s_rel_fix/2, xa_air_rt_s_relevant/2, xa_air_rt_s_slice_syms/2, xa_air_rt_s_rel_map/2, xa_air_rt_s_rel_p/2, xa_air_rt_s_small_lit/1, xa_air_rt_s_const_form/2, xa_air_rt_s_small_lit_env/2, xa_air_rt_s_sar_atom/2, xa_air_rt_s_lin_atom/2, xa_air_rt_s_lin_peel/3, xa_air_rt_s_lin_sum/4, xa_air_rt_s_lin/3, xa_air_rt_s_fact_lin/4, xa_air_rt_s_rel_lin/3, xa_air_rt_s_nonneg_p/2, xa_air_rt_s_cmp_facts/6, xa_air_rt_s_cmp_facts_lin/6, xa_air_rt_s_cond_facts/4, xa_air_rt_s_conj_facts/4, xa_air_rt_s_assign_if/4, xa_air_rt_s_upper/3, xa_air_rt_s_mask_upper/3, xa_air_rt_s_upper_atom/3, xa_air_rt_s_upper_merge/3, xa_air_rt_s_upper_loop/4, xa_air_rt_s_unsigned_upper/3, xa_air_rt_s_pow2_shift/1, xa_air_rt_s_scale_expr/2, xa_air_rt_s_sar_margin/4, xa_air_rt_s_sar_bounds_loop/7, xa_air_rt_s_sar_add_bounds/3, xa_air_rt_s_sar_bounds/3, xa_air_rt_s_disp_safe_p/3, xa_air_rt_s_scaled_inbounds_p/5, xa_air_rt_s_assign/4, xa_air_rt_s_assign_lin/3, xa_air_rt_s_check_mode/5, xa_air_rt_s_small_top_p/3, xa_air_rt_s_provable/3, xa_air_rt_s_cands_ys/6, xa_air_rt_s_loop_cands/4, xa_air_rt_s_brk_elim/4, xa_air_rt_s_expr/4, xa_air_rt_s_bool_args/5, xa_air_rt_s_expr_type/3, xa_air_rt_s_unop_p/1, xa_air_rt_s_binop_p/1, xa_air_rt_s_binop_target/1, xa_air_rt_s_shift_p/1, xa_air_rt_s_shift_expr/3, xa_air_rt_s_if_value/3, xa_air_rt_s_eq_root/8, xa_air_rt_s_split_base_off/5, xa_air_rt_s_mem_sym/1, xa_air_rt_s_vmax/1, xa_air_rt_s_val_atom_in_range_p/4, xa_air_rt_s_val_range_loop/3, xa_air_rt_s_val_in_range_p/5, xa_air_rt_s_emit_elided_load/7, xa_air_rt_s_emit_elided_store/9, xa_air_rt_s_add_mmio_align/4, xa_air_rt_s_mmio_aligned_p/4, xa_air_rt_s_read_span/2, xa_air_rt_s_after_access/6, xa_air_rt_s_after_read_loop/4, xa_air_rt_s_after_read/4, xa_air_rt_s_bindings/5, xa_air_rt_s_let_bindings/8, xa_air_rt_s_sym_names/2, xa_air_rt_s_stmts/6, xa_air_rt_s_scope/4, xa_air_rt_s_arm/4, xa_air_rt_s_while_fix/6, xa_air_rt_s_atomic_form/3, xa_air_rt_s_mmio_form/4, xa_air_rt_s_stmt/4, xa_air_rt_s_i64_lit_p/1, xa_air_rt_s_bl_atom_p/2, xa_air_rt_s_bl_term_p/2, xa_air_rt_s_bl_cond_loop/3, xa_air_rt_s_bl_cond_p/2, xa_air_rt_s_neg_cmp/1, xa_air_rt_s_bl_bits/4, xa_air_rt_s_bl_fold/3, xa_air_rt_s_bl_bits_args/5, xa_air_rt_s_bl_if/5, xa_air_rt_s_bl_ret_pair/2, xa_air_rt_s_proven_p/3, xa_air_rt_s_fold_and/3, xa_air_rt_s_fold_and_loop/4, xa_air_rt_s_guard_count/2, xa_air_rt_s_loop_lens/4, xa_air_rt_s_nonneg_lens/2, xa_air_rt_s_lens_test/1, xa_air_rt_s_inv_atom_p/2, xa_air_rt_s_inv_p/2, xa_air_rt_s_inv_term/4, xa_air_rt_s_inv_args/5, xa_air_rt_s_hoist_while/3, xa_air_rt_s_split_last/2, xa_air_rt_s_while/4, xa_air_rt_s_lookup_struct/2, xa_air_rt_s_lookup_field/3, xa_air_rt_s_field_width/1, xa_air_rt_s_align_up/2, xa_air_rt_s_parse_fields/5, xa_air_rt_s_parse_struct/2, xa_air_rt_s_pfx_p/2, xa_air_rt_s_mod_fn_name/1, xa_air_rt_s_param_kinds/3, xa_air_rt_s_call_args/6, xa_air_rt_s_parse_def_attrs/1, xa_air_rt_s_check_def_attrs/2, xa_air_rt_s_expand_call_leaf/4, xa_air_rt_s_io_op_p/1, xa_air_rt_s_push_inits/2, xa_air_rt_s_collect_deps/3, xa_air_rt_s_sync_callee_p/2, xa_air_rt_s_dag_dfs/3, xa_air_rt_s_push_visits/2, xa_air_rt_s_check_dag/3, xa_air_rt_s_scan_mod/6, xa_air_rt_s_expand_in/4, xa_air_rt_s_expand/1, xa_air_rt_s_expand_defs/5, xa_air_rt_s_expand_mod/1, xa_air_rt_s_fold_cond/3, xa_air_rt_s_fold_or_loop/4, xa_air_rt_s_emit_if_fused/4, xa_air_rt_s_has_continue_p/1, xa_air_rt_s_sym_eq_p/3, xa_air_rt_s_try_invert_versioned/6, xa_air_rt_s_emit_versioned/6, xa_air_rt_s_isa_expr_p/1, xa_air_rt_s_isa_stmt_p/1, xa_air_rt_s_isa_mv_p/1, xa_air_rt_s_expand_isa_expr/3, xa_air_rt_s_expand_isa_stmt/3, xa_air_rt_s_expand_let_mv/4]).
+-export([xa_air_rt_s_form_p/2, xa_air_rt_s_name/1, xa_air_rt_s_binding/2, xa_air_rt_s_slice/2, xa_air_rt_s_mut_slice/2, xa_air_rt_s_params/4, xa_air_rt_s_zero/0, xa_air_rt_s_small_p/1, xa_air_rt_s_fact_add/4, xa_air_rt_s_fact_add_loop/6, xa_air_rt_s_fact_add_all/2, xa_air_rt_s_relax/3, xa_air_rt_s_dists_loop/3, xa_air_rt_s_dists/2, xa_air_rt_s_bound/3, xa_air_rt_s_direct_p/4, xa_air_rt_s_prove/4, xa_air_rt_s_rev/2, xa_air_rt_s_atoms/2, xa_air_rt_s_src_edges/3, xa_air_rt_s_feasible_p/1, xa_air_rt_s_split/5, xa_air_rt_s_elim_pair/3, xa_air_rt_s_elim_ins/3, xa_air_rt_s_digits_p/3, xa_air_rt_s_sar_of_len_p/2, xa_air_rt_s_sar_atoms_for/3, xa_air_rt_s_elim_one/2, xa_air_rt_s_elim_ones/2, xa_air_rt_s_elim_mmio_align/2, xa_air_rt_s_elim/2, xa_air_rt_s_elim_all/2, xa_air_rt_s_shift/4, xa_air_rt_s_max/2, xa_air_rt_s_join_dst/5, xa_air_rt_s_join_src/5, xa_air_rt_s_common/3, xa_air_rt_s_join/2, xa_air_rt_s_join_all/2, xa_air_rt_s_mentions_p/2, xa_air_rt_s_assigned/2, xa_air_rt_s_room_p/3, xa_air_rt_s_room_keys/5, xa_air_rt_s_syms/2, xa_air_rt_s_flow_syms/2, xa_air_rt_s_value_syms/2, xa_air_rt_s_rel_add/3, xa_air_rt_s_rel_any_p/2, xa_air_rt_s_rel_flow/4, xa_air_rt_s_rel_binds/3, xa_air_rt_s_rel_pass/3, xa_air_rt_s_rel_fix/2, xa_air_rt_s_relevant/2, xa_air_rt_s_slice_syms/2, xa_air_rt_s_rel_map/2, xa_air_rt_s_rel_p/2, xa_air_rt_s_small_lit/1, xa_air_rt_s_const_form/2, xa_air_rt_s_small_lit_env/2, xa_air_rt_s_sar_atom/2, xa_air_rt_s_lin_atom/2, xa_air_rt_s_lin_peel/3, xa_air_rt_s_lin_sum/4, xa_air_rt_s_lin/3, xa_air_rt_s_fact_lin/4, xa_air_rt_s_rel_lin/3, xa_air_rt_s_nonneg_p/2, xa_air_rt_s_cmp_facts/6, xa_air_rt_s_cmp_facts_lin/6, xa_air_rt_s_cond_facts/4, xa_air_rt_s_conj_facts/4, xa_air_rt_s_assign_if/4, xa_air_rt_s_upper/3, xa_air_rt_s_mask_upper/3, xa_air_rt_s_upper_atom/3, xa_air_rt_s_upper_merge/3, xa_air_rt_s_upper_loop/4, xa_air_rt_s_unsigned_upper/3, xa_air_rt_s_pow2_shift/1, xa_air_rt_s_scale_expr/2, xa_air_rt_s_sar_margin/4, xa_air_rt_s_sar_bounds_loop/7, xa_air_rt_s_sar_add_bounds/3, xa_air_rt_s_sar_bounds/3, xa_air_rt_s_disp_safe_p/3, xa_air_rt_s_scaled_inbounds_p/5, xa_air_rt_s_assign/4, xa_air_rt_s_assign_lin/3, xa_air_rt_s_check_mode/5, xa_air_rt_s_small_top_p/3, xa_air_rt_s_provable/3, xa_air_rt_s_cands_ys/6, xa_air_rt_s_loop_cands/4, xa_air_rt_s_brk_elim/4, xa_air_rt_s_expr/4, xa_air_rt_s_bool_args/5, xa_air_rt_s_expr_type/3, xa_air_rt_s_unop_p/1, xa_air_rt_s_binop_p/1, xa_air_rt_s_binop_target/1, xa_air_rt_s_shift_p/1, xa_air_rt_s_shift_expr/3, xa_air_rt_s_if_value/3, xa_air_rt_s_eq_root/8, xa_air_rt_s_split_base_off/5, xa_air_rt_s_mem_sym/1, xa_air_rt_s_vmax/1, xa_air_rt_s_val_atom_in_range_p/4, xa_air_rt_s_val_range_loop/3, xa_air_rt_s_val_in_range_p/5, xa_air_rt_s_emit_elided_load/7, xa_air_rt_s_emit_elided_store/9, xa_air_rt_s_add_mmio_align/4, xa_air_rt_s_mmio_aligned_p/4, xa_air_rt_s_read_span/2, xa_air_rt_s_after_access/6, xa_air_rt_s_after_read_loop/4, xa_air_rt_s_after_read/4, xa_air_rt_s_bindings/5, xa_air_rt_s_let_bindings/8, xa_air_rt_s_sym_names/2, xa_air_rt_s_stmts/6, xa_air_rt_s_scope/4, xa_air_rt_s_arm/4, xa_air_rt_s_rewrite_add_cmp/4, xa_air_rt_s_atomic_form/3, xa_air_rt_s_mmio_form/4, xa_air_rt_s_stmt/4, xa_air_rt_s_i64_lit_p/1, xa_air_rt_s_bl_atom_p/2, xa_air_rt_s_bl_term_p/2, xa_air_rt_s_bl_cond_loop/3, xa_air_rt_s_bl_cond_p/2, xa_air_rt_s_neg_cmp/1, xa_air_rt_s_bl_bits/4, xa_air_rt_s_bl_fold/3, xa_air_rt_s_bl_bits_args/5, xa_air_rt_s_bl_if/5, xa_air_rt_s_bl_ret_pair/2, xa_air_rt_s_proven_p/3, xa_air_rt_s_fold_and/3, xa_air_rt_s_fold_and_loop/4, xa_air_rt_s_guard_count/2, xa_air_rt_s_loop_lens/4, xa_air_rt_s_nonneg_lens/2, xa_air_rt_s_lens_test/1, xa_air_rt_s_inv_atom_p/2, xa_air_rt_s_inv_p/2, xa_air_rt_s_inv_term/4, xa_air_rt_s_inv_args/5, xa_air_rt_s_hoist_while/3, xa_air_rt_s_split_last/2, xa_air_rt_s_while/4, xa_air_rt_s_lookup_struct/2, xa_air_rt_s_lookup_field/3, xa_air_rt_s_field_width/1, xa_air_rt_s_align_up/2, xa_air_rt_s_parse_fields/5, xa_air_rt_s_parse_struct/2, xa_air_rt_s_pfx_p/2, xa_air_rt_s_mod_fn_name/1, xa_air_rt_s_param_kinds/3, xa_air_rt_s_call_args/6, xa_air_rt_s_parse_def_attrs/1, xa_air_rt_s_check_def_attrs/2, xa_air_rt_s_expand_call_leaf/4, xa_air_rt_s_io_op_p/1, xa_air_rt_s_push_inits/2, xa_air_rt_s_collect_deps/3, xa_air_rt_s_sync_callee_p/2, xa_air_rt_s_dag_dfs/3, xa_air_rt_s_push_visits/2, xa_air_rt_s_check_dag/3, xa_air_rt_s_scan_mod/6, xa_air_rt_s_expand_in/4, xa_air_rt_s_expand/1, xa_air_rt_s_expand_defs/5, xa_air_rt_s_expand_mod/1, xa_air_rt_s_fold_cond/3, xa_air_rt_s_fold_or_loop/4, xa_air_rt_s_emit_if_fused/4, xa_air_rt_s_has_continue_p/1, xa_air_rt_s_sym_eq_p/3, xa_air_rt_s_try_invert_versioned/6, xa_air_rt_s_emit_versioned/6, xa_air_rt_s_isa_expr_p/1, xa_air_rt_s_isa_stmt_p/1, xa_air_rt_s_isa_mv_p/1, xa_air_rt_s_expand_isa_expr/3, xa_air_rt_s_expand_isa_stmt/3, xa_air_rt_s_expand_let_mv/4]).
 
 %% Returns true if form x is a proper list of exact length n.
 xa_air_rt_s_form_p(X, N) ->
@@ -347,9 +347,9 @@ xa_air_rt_s_elim_ones(Fs, Xs) ->
 xa_air_rt_s_elim_mmio_align(Fs, LenNm) ->
     xa_air_rt_s_elim_ones(Fs, [("xa-s-al4-" ++ LenNm), ("xa-s-al8-" ++ LenNm)]).
 
-%% Forgets atom x (and any derived `xa-s-sar-*-<x>` and MMIO-alignment atoms when x is a slice length), keeping implied facts.
+%% Forgets atom x (and any derived `xa-s-sum|*`, `xa-s-sar-*`, and MMIO-alignment atoms), keeping implied facts.
 xa_air_rt_s_elim(Fs, X) ->
-    Fs1 = xa_air_rt_s_elim_one(Fs, X),
+    Fs1 = xa_air_rt_s_elim_one(xa_air_rt_s_elim_sums(Fs, X), X),
     case ((al_len(X) >= 9) andalso (al_sub(X, 0, 9) =:= "xa-s-len-")) of
         true ->
             xa_air_rt_s_elim_mmio_align(
@@ -837,14 +837,13 @@ xa_air_rt_s_rel_p(A, Env) ->
             case (A =:= xa_air_rt_s_zero()) of
                 AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
                 _ ->
-                    case ((al_len(A) >= 9) andalso (al_sub(A, 0, 9) =:= "xa-s-len-")) of
+                    case ((al_len(A) >= 9) andalso
+                        ((al_sub(A, 0, 9) =:= "xa-s-len-") orelse
+                            (al_sub(A, 0, 9) =:= "xa-s-sar-") orelse
+                            (al_sub(A, 0, 9) =:= "xa-s-sum|"))) of
                         AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
                         _ ->
-                            case ((al_len(A) >= 9) andalso (al_sub(A, 0, 9) =:= "xa-s-sar-")) of
-                                AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
-                                _ ->
-                                    xa_sb_has_p(A, Rel)
-                            end
+                            xa_sb_has_p(A, Rel)
                     end
             end
     end.
@@ -946,7 +945,7 @@ xa_air_rt_s_lin_atom(X, Env) ->
                         true -> al_cons(xa_air_rt_s_sar_atom(Sh, al_str(al_nth(1, al_cdr(E_2)))), 0);
                         false -> nil
                     end;
-                    false -> nil
+                    false -> xa_air_rt_s_lin_sum_atom(X, Env)
                 end
             end
         end
@@ -1045,35 +1044,39 @@ xa_air_rt_s_cmp_facts_lin(Op, A, B, Pol, Env, Fs) ->
     La = xa_air_rt_s_rel_lin(A, Env, Fs_1),
     Lb = xa_air_rt_s_rel_lin(B, Env, Fs_1),
     Z = al_cons(xa_air_rt_s_zero(), 0),
-    case (Op =:= '<') of
-        true -> case al_truthy(Pol) of
-            true -> xa_air_rt_s_fact_lin(Fs_1, La, Lb, -1);
-            false -> xa_air_rt_s_fact_lin(Fs_1, Lb, La, 0)
-        end;
-        false -> case (Op =:= '<=') of
+    xa_air_rt_s_post_cmp_sums(
+        La,
+        Lb,
+        case (Op =:= '<') of
             true -> case al_truthy(Pol) of
-                true -> xa_air_rt_s_fact_lin(Fs_1, La, Lb, 0);
-                false -> xa_air_rt_s_fact_lin(Fs_1, Lb, La, -1)
+                true -> xa_air_rt_s_fact_lin(Fs_1, La, Lb, -1);
+                false -> xa_air_rt_s_fact_lin(Fs_1, Lb, La, 0)
             end;
-            false -> case (((Op =:= '=') andalso al_truthy(Pol)) orelse ((Op =:= '!=') andalso (not al_truthy(Pol)))) of
-                true -> xa_air_rt_s_fact_lin(xa_air_rt_s_fact_lin(Fs_1, La, Lb, 0), Lb, La, 0);
-                false -> case ((Op =:= 'u<') orelse (Op =:= 'u<=')) of
-                    true -> Strict = case (Op =:= 'u<') of
-                        true -> -1;
-                        false -> 0
-                    end,
-                    case (al_truthy(Pol) andalso al_truthy(xa_air_rt_s_nonneg_p(Fs_1, Lb))) of
-                        true -> xa_air_rt_s_fact_lin(xa_air_rt_s_fact_lin(Fs_1, Z, La, 0), La, Lb, Strict);
-                        false -> case ((not al_truthy(Pol)) andalso al_truthy(xa_air_rt_s_nonneg_p(Fs_1, La))) of
-                            true -> xa_air_rt_s_fact_lin(xa_air_rt_s_fact_lin(Fs_1, Z, Lb, 0), Lb, La, (-1 - Strict));
-                            false -> Fs_1
-                        end
-                    end;
-                    false -> Fs_1
+            false -> case (Op =:= '<=') of
+                true -> case al_truthy(Pol) of
+                    true -> xa_air_rt_s_fact_lin(Fs_1, La, Lb, 0);
+                    false -> xa_air_rt_s_fact_lin(Fs_1, Lb, La, -1)
+                end;
+                false -> case (((Op =:= '=') andalso al_truthy(Pol)) orelse ((Op =:= '!=') andalso (not al_truthy(Pol)))) of
+                    true -> xa_air_rt_s_fact_lin(xa_air_rt_s_fact_lin(Fs_1, La, Lb, 0), Lb, La, 0);
+                    false -> case ((Op =:= 'u<') orelse (Op =:= 'u<=')) of
+                        true -> Strict = case (Op =:= 'u<') of
+                            true -> -1;
+                            false -> 0
+                        end,
+                        case (al_truthy(Pol) andalso al_truthy(xa_air_rt_s_nonneg_p(Fs_1, Lb))) of
+                            true -> xa_air_rt_s_fact_lin(xa_air_rt_s_fact_lin(Fs_1, Z, La, 0), La, Lb, Strict);
+                            false -> case ((not al_truthy(Pol)) andalso al_truthy(xa_air_rt_s_nonneg_p(Fs_1, La))) of
+                                true -> xa_air_rt_s_fact_lin(xa_air_rt_s_fact_lin(Fs_1, Z, Lb, 0), Lb, La, (-1 - Strict));
+                                false -> Fs_1
+                            end
+                        end;
+                        false -> Fs_1
+                    end
                 end
             end
         end
-    end.
+    ).
 
 %% Adds the facts implied by bool condition c evaluating to pol (and/or/not follow short-circuit order).
 xa_air_rt_s_cond_facts(C, Pol, Env, Fs) ->
@@ -1432,7 +1435,7 @@ xa_air_rt_s_assign(Fs, X, E, Env) ->
                 false -> nil
             end,
             Next = xa_air_rt_s_sar_add_bounds(xa_air_rt_s_assign_lin(Fs, X, L), X, Sbs),
-            Hi = case (L =:= nil orelse L =:= []) of
+            Hi = case ((L =:= nil orelse L =:= []) orelse al_truthy(xa_air_rt_s_sum_atom_p(al_car(L)))) of
                 true -> xa_air_rt_s_unsigned_upper(E, Env, Fs);
                 false -> nil
             end,
@@ -1451,10 +1454,10 @@ xa_air_rt_s_assign(Fs, X, E, Env) ->
 
 %% Facts after local x takes the value lin l = (atom . k) (or an unknown value when l is nil).
 xa_air_rt_s_assign_lin(Fs, X, L) ->
-    case (L =:= nil orelse L =:= []) of
+    case ((L =:= nil orelse L =:= []) orelse al_truthy(xa_air_rt_s_sum_has_p(al_car(L), X))) of
         true -> xa_air_rt_s_elim(Fs, X);
         false -> case (al_car(L) =:= X) of
-            true -> xa_air_rt_s_shift(Fs, X, al_cdr(L), nil);
+            true -> xa_air_rt_s_shift(xa_air_rt_s_elim_sums(Fs, X), X, al_cdr(L), nil);
             false -> Fs1 = xa_air_rt_s_elim(Fs, X),
             xa_air_rt_s_fact_add(
                 xa_air_rt_s_fact_add(Fs1, X, al_car(L), al_cdr(L)),
@@ -1476,7 +1479,8 @@ xa_air_rt_s_check_mode(Idx, Sl, W, Env, Fs) ->
         false -> nil
     end,
     case ((al_truthy(Lo) andalso al_truthy(Hi)) orelse
-        al_truthy(xa_air_rt_s_scaled_inbounds_p(Idx, N, W, Env, Fs))) of
+        al_truthy(xa_air_rt_s_scaled_inbounds_p(Idx, N, W, Env, Fs)) orelse
+        al_truthy(xa_air_rt_s_sum_inbounds_p(Idx, N, W, Env, Fs))) of
         true -> none;
         false -> case al_truthy(Hi) of
             true -> neg;
@@ -1499,18 +1503,24 @@ xa_air_rt_s_small_top_p(Fs, L, W) ->
     U = xa_air_rt_s_bound(Fs, al_car(L), xa_air_rt_s_zero()),
     ((not (U =:= nil orelse U =:= [])) andalso ((U + (al_cdr(L) + W)) =< 4611686018427387904)).
 
-%% Keeps the facts of cands that still follow from fs.
+%% Keeps the facts of cands that still follow from fs, weakening failing strict bounds (k < 0) to 0 when provable.
 xa_air_rt_s_provable(Fs, Cands, Acc) ->
     case (Cands =:= nil orelse Cands =:= []) of
         true -> lists:reverse(Acc);
         false ->
             C = al_car(Cands),
+            A = al_nth(0, C),
+            B = al_nth(1, C),
+            K = al_nth(2, C),
             xa_air_rt_s_provable(
                 Fs,
                 al_cdr(Cands),
-                case al_truthy(xa_air_rt_s_prove(Fs, al_nth(0, C), al_nth(1, C), al_nth(2, C))) of
+                case al_truthy(xa_air_rt_s_prove(Fs, A, B, K)) of
                     true -> al_cons(C, Acc);
-                    false -> Acc
+                    false -> case ((K < 0) andalso al_truthy(xa_air_rt_s_prove(Fs, A, B, 0))) of
+                        true -> al_cons([A, B, 0], Acc);
+                        false -> Acc
+                    end
                 end
             )
     end.
@@ -2345,17 +2355,39 @@ xa_air_rt_s_stmts(Xs, Env, Fs, Brk, Acc, Exits) ->
         false ->
             Ys = xa_air_rt_s_bl_ret_pair(Xs, Env),
             R = xa_air_rt_s_stmt(al_car(Ys), Env, Fs, Brk),
-            xa_air_rt_s_stmts(
-                al_cdr(Ys),
-                Env,
-                case al_truthy(al_nth(2, R)) of
-                    true -> Fs;
-                    false -> al_nth(1, R)
-                end,
-                al_nth(3, R),
-                al_cons(al_nth(0, R), Acc),
-                case Exits of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> al_nth(2, R) end
-            )
+            case ((not al_truthy(al_nth(2, R))) andalso
+                al_pairp(al_car(Ys)) andalso
+                (al_car(al_car(Ys)) =:= while) andalso
+                al_pairp(al_cdr(Ys)) andalso
+                al_pairp(al_car(al_cdr(Ys))) andalso
+                (al_car(al_car(al_cdr(Ys))) =:= 'if')) of
+                true ->
+                    R2 = xa_air_rt_s_stmt(al_car(al_cdr(Ys)), Env, al_nth(1, R), al_nth(3, R)),
+                    Fs2 = case al_truthy(al_nth(2, R2)) of
+                        true -> al_nth(1, R);
+                        false -> xa_air_rt_s_while_nonzero_trip(al_car(Ys), al_car(al_cdr(Ys)), Fs, al_nth(1, R2))
+                    end,
+                    xa_air_rt_s_stmts(
+                        al_cdr(al_cdr(Ys)),
+                        Env,
+                        Fs2,
+                        al_nth(3, R2),
+                        [al_nth(0, R2) | al_cons(al_nth(0, R), Acc)],
+                        case Exits of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> al_nth(2, R2) end
+                    );
+                false ->
+                    xa_air_rt_s_stmts(
+                        al_cdr(Ys),
+                        Env,
+                        case al_truthy(al_nth(2, R)) of
+                            true -> Fs;
+                            false -> al_nth(1, R)
+                        end,
+                        al_nth(3, R),
+                        al_cons(al_nth(0, R), Acc),
+                        case Exits of AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2; _ -> al_nth(2, R) end
+                    )
+            end
     end.
 
 %% Expands a let/let* body and leaves its scope: facts about the bound names are forgotten (also at breaks inside).
@@ -2431,7 +2463,6 @@ xa_air_rt_s_match_add_cmp(C, Env, Assigned) ->
     end.
 
 %% Rewrites `(<=|< (+ i K) bound)` to `(<=|< i (- bound K))` when `fs` proves neither `i + K` nor `bound - K` wraps.
-% local
 xa_air_rt_s_rewrite_add_cmp(C, Env, Fs, Assigned) ->
     M = xa_air_rt_s_match_add_cmp(C, Env, Assigned),
     case ((not (M =:= nil orelse M =:= [])) andalso
@@ -2439,34 +2470,6 @@ xa_air_rt_s_rewrite_add_cmp(C, Env, Fs, Assigned) ->
         al_truthy(xa_air_rt_s_room_p(Fs, al_nth(3, M), (0 - al_nth(1, M))))) of
         true -> [al_car(C), al_nth(0, M), ['-', al_nth(2, M), al_nth(1, M)]];
         false -> C
-    end.
-
-%% Expands a while loop: candidate invariants that fail at the end of the body are dropped and the body re-expanded.
-xa_air_rt_s_while_fix(X, Env, Base, Cands, Brk, Assigned) ->
-    Head = xa_air_rt_s_fact_add_all(Base, Cands),
-    C0 = xa_air_rt_s_rewrite_add_cmp(xa_air_rt_s_fold_and(al_nth(1, X), Env, Head), Env, Head, Assigned),
-    C = xa_air_rt_s_expr(C0, bool, Env, Head),
-    R = xa_air_rt_s_stmts(
-        al_cdr(al_cdr(X)),
-        Env,
-        xa_air_rt_s_cond_facts(al_nth(1, X), true, Env, Head),
-        nil,
-        nil,
-        nil
-    ),
-    Kept = case al_truthy(al_nth(2, R)) of
-        true -> Cands;
-        false -> xa_air_rt_s_provable(al_nth(1, R), Cands, nil)
-    end,
-    case (xa_list_len(Kept) < xa_list_len(Cands)) of
-        true -> xa_air_rt_s_while_fix(X, Env, Base, Kept, Brk, Assigned);
-        false ->
-            [
-                [while | al_cons(C, al_nth(0, R))],
-                xa_air_rt_s_join_all(al_nth(3, R), xa_air_rt_s_cond_facts(al_nth(1, X), nil, Env, Head)),
-                nil,
-                Brk
-            ]
     end.
 
 %% Expands a checked aligned 64-bit atomic slice op (`atomic-load-acq-u64`, `atomic-store-rel-u64!`,
@@ -4550,11 +4553,18 @@ xa_air_rt_s_while(X, Env, Fs, Brk) ->
                         true ->
                             [
                                 xa_air_rt_s_hoist_and_invert(al_car(R1), al_nth(1, X), Env, Fs, Assigned, Depth),
-                                al_nth(1, R1),
+                                xa_air_rt_s_sum3_after_while(al_nth(1, X), al_cdr(al_cdr(X)), Assigned, Fs, al_nth(1, R1)),
                                 al_nth(2, R1),
                                 al_nth(3, R1)
                             ];
-                        false -> xa_air_rt_s_while_version(X, Env, Env2, Fs, Assigned, Depth, Brk, R1, G1, Lens, Ivs)
+                        false ->
+                            Vr = xa_air_rt_s_while_version(X, Env, Env2, Fs, Assigned, Depth, Brk, R1, G1, Lens, Ivs),
+                            [
+                                al_nth(0, Vr),
+                                xa_air_rt_s_sum3_after_while(al_nth(1, X), al_cdr(al_cdr(X)), Assigned, Fs, al_nth(1, Vr)),
+                                al_nth(2, Vr),
+                                al_nth(3, Vr)
+                            ]
                     end
             end
     end.

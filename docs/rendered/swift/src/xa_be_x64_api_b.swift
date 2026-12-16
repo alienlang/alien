@@ -627,6 +627,10 @@ func xaBeX64IpraInsMask(_ ins: Any?, _ own: Any?, _ lblM: Any?) -> Any? {
         return 0
     case 18, 19, 57:
         return 1 << nth(1, ins)
+    case 81, 151, 210, 211:
+        return 65536 | xaBeX64LvStraightRwMask(ins)
+    case 168:
+        return 65536
     case 79, 92:
         return -1
     default:
@@ -634,11 +638,10 @@ func xaBeX64IpraInsMask(_ ins: Any?, _ own: Any?, _ lblM: Any?) -> Any? {
     }
 }
 
-/// Union of the instruction masks of `ir` restricted to the caller-saved GPRs (callee-saved ones are restored by
-/// every function's own frame), or -1 as soon as one instruction is unknown.
+/// Union of the instruction masks of `ir` restricted to caller-saved GPRs + bit 16 (XMM clobber flag), or -1 if unknown.
 func xaBeX64IpraIrMask(_ ir: Any?, _ own: Any?, _ lblM: Any?, _ acc: Any?) -> Any? {
     if ir == nil {
-        return acc & 4039
+        return acc & 69575
     } else {
         let m = xaBeX64IpraInsMask(ir.0, own, lblM)
         if m < 0 {
@@ -743,6 +746,7 @@ func xaBeX64IpraApplyInsts(_ insts: Any?, _ j: Any?, _ n: Any?, _ minsts: Any?, 
             n,
             ({
                 if mask >= 0 {
+                    let gprs = xaBeX64IpraMaskNames([0, 1, 2, 6, 7, 8, 9, 10], mask, nil)
                     return vecSet(
                         minsts,
                         j,
@@ -750,7 +754,33 @@ func xaBeX64IpraApplyInsts(_ insts: Any?, _ j: Any?, _ n: Any?, _ minsts: Any?, 
                             mi[0],
                             mi[1],
                             mi[2],
-                            ("flags", xaBeX64IpraMaskNames([0, 1, 2, 6, 7, 8, 9, 10], mask, nil)),
+                            ("flags", ({
+                                if (mask & 65536) == 0 {
+                                    return gprs
+                                } else {
+                                    return xaAppendFast(
+                                        gprs,
+                                        [
+                                            "xmm0",
+                                            "xmm1",
+                                            "xmm2",
+                                            "xmm3",
+                                            "xmm4",
+                                            "xmm5",
+                                            "xmm6",
+                                            "xmm7",
+                                            "xmm8",
+                                            "xmm9",
+                                            "xmm10",
+                                            "xmm11",
+                                            "xmm12",
+                                            "xmm13",
+                                            "xmm14",
+                                            "xmm15"
+                                        ]
+                                    )
+                                }
+                            }())),
                             0
                         )
                     )
@@ -3027,7 +3057,7 @@ private func xaBeX64CompileFnLegalizedB(_ airLFn0: Any?, _ fnLblMap: Any?, _ dat
             let useCntM = xaBeX64CountFnUses(blks, nblks, vmap, Int64(xaAirRaMfnVregs(mfn).count))
             let bjoinM = xaBeX64MapOrNil(xaBeX64BuildBoolJoins(blks, 0, nblks, useCntM, [:]))
             let emitOrd0 = xaBeX64PartitionColdOrderEx(xaAirRaResOrder(raRes), blks, bjoinM, nil, nil)
-            let emitOrd = xaBeX64R3LatchFallthrough(emitOrd0, blks, airLFn)
+            let emitOrd = xaBeX64R3LatchFallthrough(xaBeX64OrderShallowDag(emitOrd0, blks, airLFn), blks, airLFn)
             let leafPlan = xaBeLeafCAbiPlan(dataMap)
             let xcands = ((td != nil && xaTgtWin64AbiP(td) != nil && xaBeLeafCtxOf(dataMap) != nil) ? [5, 4, 3, 2, 1, 0] : nil)
             let fmode0 = (leafPlan != nil ? "force-frame" : "try-frameless")

@@ -224,10 +224,12 @@ func xaBeX64NormQval(_ x: Any?) -> Any? {
 /// Resolve an AIR function name to its x86-64 code label, defaulting to "xfn_<name>".
 func xaBeX64FnLbl(_ fname: Any?, _ fnLblMap: Any?) -> Any? {
     let h = (fnLblMap == nil ? nil : fnLblMap[fname])
-    if h == nil {
-        return "xfn_" + fname
-    } else {
+    if h != nil {
         return nth(0, h)
+    } else if (stringp(fname) && Int64(fname.count) >= 4 && (stringEqAt(fname, 0, "xfn_")) != nil) {
+        return fname
+    } else {
+        return "xfn_" + fname
     }
 }
 
@@ -302,157 +304,17 @@ private func xaBeX64FfiNogcP(_ nm: Any?) -> Any? {
 func xaBeX64RtNogcP(_ rtName: String) -> Bool {
     if Int64(rtName.count) < 6 {
         return nil
-    } else if (rtName == "rt_w1d_in_nursery" ||
-        rtName == "rt_w1d_vec_writable" ||
-        rtName == "rt_w1d_hash_seed" ||
-        rtName == "rt_err_i32_rng" ||
-        rtName == "rt_err_u8_rng") {
-        return true
     } else if xaBeX64FpxSoftNogcP(rtName) != nil {
         return true
     } else if xaWordRtNogcP(rtName) != nil {
         return true
-    } else if (charCodeAt(rtName, 3) == 98 && charCodeAt(rtName, 4) == 95) {
-        switch charCodeAt(rtName, 5) {
-        case 98:
-            return (rtName == "rt_b_bytes_byte" ||
-                rtName == "rt_b_bytes_u32_at" ||
-                rtName == "rt_b_bytes_find_byte" ||
-                rtName == "rt_b_bytes_find_non_ascii" ||
-                rtName == "rt_b_bytes_skip_ws" ||
-                rtName == "rt_b_bytes_find_html_special" ||
-                rtName == "rt_b_bytes_find_byte_in" ||
-                rtName == "rt_b_bytes_scan_atom" ||
-                rtName == "rt_b_bytes_find_json_special" ||
-                rtName == "rt_b_bytes_skip_json_ws")
-        case 99:
-            return (rtName == "rt_b_char_code" || rtName == "rt_b_char_code_at")
-        case 101:
-            return (rtName == "rt_b_eq" || rtName == "rt_b_equal")
-        case 102:
-            return (rtName == "rt_b_fx_add" ||
-                rtName == "rt_b_fx_sub" ||
-                rtName == "rt_b_fx_mul" ||
-                rtName == "rt_b_fx_div" ||
-                rtName == "rt_b_fx_mod" ||
-                rtName == "rt_b_fx_lt" ||
-                rtName == "rt_b_fx_gt" ||
-                rtName == "rt_b_fx_le" ||
-                rtName == "rt_b_fx_ge" ||
-                rtName == "rt_b_fx_eq" ||
-                rtName == "rt_b_fxand" ||
-                rtName == "rt_b_fxor" ||
-                rtName == "rt_b_fxxor" ||
-                rtName == "rt_b_fxshl" ||
-                rtName == "rt_b_fxshr" ||
-                rtName == "rt_b_fx_sub_v" ||
-                rtName == "rt_b_functionp" ||
-                rtName == "rt_b_futurep" ||
-                rtName == "rt_b_f64p" ||
-                rtName == "rt_b_f64_vecp" ||
-                rtName == "rt_b_f32_vecp" ||
-                rtName == "rt_b_f64_vec_len" ||
-                rtName == "rt_b_f32_vec_len" ||
-                rtName == "rt_b_f64_lt" ||
-                rtName == "rt_b_f64_gt" ||
-                rtName == "rt_b_f64_eq" ||
-                rtName == "rt_b_f64_vec_sum_u" ||
-                rtName == "rt_b_f64_vec_dot_u")
-        case 103:
-            return (rtName == "rt_b_gt" || rtName == "rt_b_ge")
-        case 105:
-            return (rtName == "rt_b_i64_vecp" ||
-                rtName == "rt_b_i32_vecp" ||
-                rtName == "rt_b_i64_vec_len" ||
-                rtName == "rt_b_i32_vec_len" ||
-                rtName == "rt_b_i32_vec_ref")
-        case 108:
-            return (rtName == "rt_b_len" || rtName == "rt_b_length" || rtName == "rt_b_lt" || rtName == "rt_b_le")
-        case 109:
-            return (rtName == "rt_b_map_get" ||
-                rtName == "rt_b_map_has" ||
-                rtName == "rt_b_map_len" ||
-                rtName == "rt_b_mapp" ||
-                rtName == "rt_b_map_get_raw" ||
-                rtName == "rt_b_map_has_raw" ||
-                rtName == "rt_b_map_get_sym_raw" ||
-                rtName == "rt_b_map_has_sym_raw" ||
-                rtName == "rt_b_map_get_id_sub" ||
-                rtName == "rt_b_map_get_str_sub")
-        case 110:
-            return (rtName == "rt_b_null" ||
-                rtName == "rt_b_not" ||
-                rtName == "rt_b_numberp" ||
-                rtName == "rt_b_num_eq" ||
-                rtName == "rt_b_nth")
-        case 112:
-            return (rtName == "rt_b_pairp" || rtName == "rt_b_pidp")
-        case 114:
-            return (rtName == "rt_b_recv_stash_take" ||
-                rtName == "rt_b_recv_stash_put" ||
-                rtName == "rt_b_recv_deadline")
-        case 115:
-            return (rtName == "rt_b_symbolp" ||
-                rtName == "rt_b_stringp" ||
-                rtName == "rt_b_slicep" ||
-                rtName == "rt_b_string_length" ||
-                rtName == "rt_b_slice_len" ||
-                rtName == "rt_b_string_eq_at" ||
-                rtName == "rt_b_string_find" ||
-                rtName == "rt_b_slice_ref" ||
-                rtName == "rt_b_slice_eq" ||
-                rtName == "rt_b_shm_ring_attach" ||
-                rtName == "rt_b_shm_ring_close")
-        case 117:
-            return (rtName == "rt_b_u8_vecp" ||
-                rtName == "rt_b_u8_vec_len" ||
-                rtName == "rt_b_u8_vec_ref" ||
-                rtName == "rt_b_u8_vec_find" ||
-                rtName == "rt_b_u8_vec_sum" ||
-                rtName == "rt_b_unix_close")
-        case 118:
-            return (rtName == "rt_b_vecp" || rtName == "rt_b_vec_len")
-        default:
-            return nil
-        }
+    } else if (charCodeAt(rtName, 3) == 102 && xaBeX64FfiNogcP(rtName) != nil) {
+        return true
     } else {
-        switch charCodeAt(rtName, 3) {
-        case 97:
-            return (rtName == "rt_arena_enter" ||
-                rtName == "rt_arena_exit_mv" ||
-                rtName == "rt_arena_unwind_to" ||
-                rtName == "rt_arena_unwind_to_depth")
-        case 98:
-            return rtName == "rt_big_cmp_abs"
-        case 99:
-            return (rtName == "rt_cmp" || rtName == "rt_cmp_i" || rtName == "rt_crc32c_hw")
-        case 101:
-            return (rtName == "rt_equal_bool" || rtName == "rt_el_core")
-        case 102:
-            return (rtName == "rt_f64_unbox" ||
-                rtName == "rt_f64_from_i64_u" ||
-                rtName == "rt_f64_both" ||
-                rtName == "rt_fatal_str" ||
-                xaBeX64FfiNogcP(rtName) != nil)
-        case 109:
-            return rtName == "rt_map_get_str_range"
-        case 114:
-            return (rtName == "rt_rem_slot" || rtName == "rt_ryu_ent_mv")
-        case 115:
-            return (rtName == "rt_slice_chk" ||
-                rtName == "rt_str_range_eq" ||
-                rtName == "rt_sha256_blocks_shani" ||
-                rtName == "rt_sha1_blocks_shani")
-        case 118:
-            return (rtName == "rt_val_to_i64" || rtName == "rt_val_to_raw_i64")
-        case 120:
-            return (rtName == "rt_x64_detect_avx2_fma" ||
-                rtName == "rt_x64_detect_avx512vl_dq" ||
-                rtName == "rt_x64_detect_sse41" ||
-                rtName == "rt_x64_detect_sha_ni")
-        default:
-            return nil
-        }
+        return xaSetHas(
+            rtName,
+            " rt_w1d_in_nursery rt_w1d_vec_writable rt_w1d_hash_seed rt_err_i32_rng rt_err_u8_rng rt_b_bytes_byte rt_b_bytes_u32_at rt_b_bytes_find_byte rt_b_bytes_find_non_ascii rt_b_bytes_skip_ws rt_b_bytes_find_html_special rt_b_bytes_find_byte_in rt_b_bytes_scan_atom rt_b_bytes_find_json_special rt_b_bytes_skip_json_ws rt_b_char_code rt_b_char_code_at rt_b_eq rt_b_equal rt_b_fx_add rt_b_fx_sub rt_b_fx_mul rt_b_fx_div rt_b_fx_mod rt_b_fx_lt rt_b_fx_gt rt_b_fx_le rt_b_fx_ge rt_b_fx_eq rt_b_fxand rt_b_fxor rt_b_fxxor rt_b_fxshl rt_b_fxshr rt_b_fx_sub_v rt_b_functionp rt_b_futurep rt_b_f64p rt_b_f64_vecp rt_b_f32_vecp rt_b_f64_vec_len rt_b_f32_vec_len rt_b_f64_lt rt_b_f64_gt rt_b_f64_eq rt_b_f64_vec_sum_u rt_b_f64_vec_dot_u rt_b_gt rt_b_ge rt_b_i64_vecp rt_b_i32_vecp rt_b_i64_vec_len rt_b_i32_vec_len rt_b_i32_vec_ref rt_b_len rt_b_length rt_b_lt rt_b_le rt_b_map_get rt_b_map_has rt_b_map_len rt_b_mapp rt_b_map_get_raw rt_b_map_has_raw rt_b_map_get_sym_raw rt_b_map_has_sym_raw rt_b_map_get_id_sub rt_b_map_get_str_sub rt_b_null rt_b_not rt_b_numberp rt_b_num_eq rt_b_nth rt_b_pairp rt_b_pidp rt_b_recv_stash_take rt_b_recv_stash_put rt_b_recv_deadline rt_b_symbolp rt_b_stringp rt_b_slicep rt_b_string_length rt_b_slice_len rt_b_string_eq_at rt_b_string_find rt_b_slice_ref rt_b_slice_eq rt_b_shm_ring_attach rt_b_shm_ring_close rt_b_u8_vecp rt_b_u8_vec_len rt_b_u8_vec_ref rt_b_u8_vec_find rt_b_u8_vec_sum rt_b_unix_close rt_b_vecp rt_b_vec_len rt_arena_enter rt_arena_exit_mv rt_arena_unwind_to rt_arena_unwind_to_depth rt_big_cmp_abs rt_cmp rt_cmp_i rt_crc32c_hw rt_equal_bool rt_el_core rt_f64_unbox rt_f64_from_i64_u rt_f64_both rt_fatal_str rt_map_get_str_range rt_rem_slot rt_ryu_ent_mv rt_slice_chk rt_str_range_eq rt_sha256_blocks_shani rt_sha1_blocks_shani rt_val_to_i64 rt_val_to_raw_i64 rt_x64_detect_avx2_fma rt_x64_detect_avx512vl_dq rt_x64_detect_sse41 rt_x64_detect_sha_ni "
+        )
     }
 }
 

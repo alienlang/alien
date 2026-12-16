@@ -1414,8 +1414,28 @@ func xaBeX64EmitCcBr(cc any, bid any, tbref0 any, fbref0 any, nextBid any, airFn
 			return (pairp(fmovs) || pairp(xaBeX64BackedgeScrubLocs(fbref, airFn, ctx)))
 		},
 	)
-	tLh := alOr((tbid == bid), func() any { return xaBeX64BlkLhP(airFn, tbid) })
-	fLh := alOr((fbid == bid), func() any { return xaBeX64BlkLhP(airFn, fbid) })
+	tLh := alOr(
+		(tbid == bid),
+		func() any {
+			return alAnd(
+				xaBeX64BlkLhP(airFn, tbid),
+				func() any {
+					return (!(alTruthy(xaAirVHasAttrP(xaAirBlkAttrs(xaAirVBlkAt(xaAirFnBlocks(airFn), tbid)), "cold"))))
+				},
+			)
+		},
+	)
+	fLh := alOr(
+		(fbid == bid),
+		func() any {
+			return alAnd(
+				xaBeX64BlkLhP(airFn, fbid),
+				func() any {
+					return (!(alTruthy(xaAirVHasAttrP(xaAirBlkAttrs(xaAirVBlkAt(xaAirFnBlocks(airFn), fbid)), "cold"))))
+				},
+			)
+		},
+	)
 	invCc := xaBeX64InvertCc(cc)
 	if ((!alTruthy(tecP)) && (!alTruthy(fecP))) {
 		if ((!(nextBid == nil)) && (fbid == nextBid)) {
@@ -2065,7 +2085,18 @@ func xaBeX64FusibleBrKind(insts any, ni any, term any, useCntM any, airFn any, c
 					return 3
 				} else if (alTruthy(xaBeX64CmpOpP(lop)) || alEqual(lop, "l.fcmp")) {
 					if (pairp(ldsts) && (alTail(ldsts) == nil) && alEqual(xaAirVDstName(alHead(ldsts)), cname)) {
-						if ((ni >= 2) &&
+						if ((ni >= 3) &&
+							(!(xaBeX64BtTestInfo(
+								xaAirVInstAt(insts, alWrap((ni - 3))),
+								xaAirVInstAt(insts, alWrap((ni - 2))),
+								lastIns,
+								useCntM,
+								alAt(ctx, 2),
+								alAt(ctx, 3),
+								alAt(ctx, 4),
+							) == nil))) {
+							return 4
+						} else if ((ni >= 2) &&
 							(!(xaBeX64AndTestInfo(
 								xaAirVInstAt(insts, alWrap((ni - 2))),
 								lastIns,
@@ -3746,7 +3777,9 @@ func xaBeX64LowerBlksLoop(ord any, airFn any, ctx any, st any) any {
 		fromBjoinP := (!(alEq(term, origTerm)))
 		fkind := xaBeX64FusibleBrKind(insts, ni, term, alAt(ctx, 8), airFn, ctx, fromBjoinP)
 		emitN := func() any {
-			if ((fkind == 2) || (fkind == 3)) {
+			if (fkind == 4) {
+				return alWrap((ni - 3))
+			} else if ((fkind == 2) || (fkind == 3)) {
 				return alWrap((ni - 2))
 			} else if (fkind == 1) {
 				return alWrap((ni - 1))
@@ -3756,7 +3789,19 @@ func xaBeX64LowerBlksLoop(ord any, airFn any, ctx any, st any) any {
 		}()
 		st2 := xaBeX64LowerBlkInsts(insts, 0, emitN, bstart, airFn, ctx, st1)
 		st3 := func() any {
-			if (fkind == 3) {
+			if (fkind == 4) {
+				return xaBeX64LowerFusedBtBr(
+					bid,
+					xaAirVInstAt(insts, alWrap((ni - 3))),
+					xaAirVInstAt(insts, alWrap((ni - 2))),
+					xaAirVInstAt(insts, alWrap((ni - 1))),
+					term,
+					nextBid,
+					airFn,
+					ctx,
+					st2,
+				)
+			} else if (fkind == 3) {
 				return xaBeX64LowerFusedWrBr(
 					bid,
 					xaAirVInstAt(insts, alWrap((ni - 2))),
@@ -5073,6 +5118,46 @@ func xaBeX64UpWalk(xs any, smin any, ks any, sm any, acc any) any {
 					alCons([]any{1, d, sr}, acc),
 				)
 			}
+		} else if ((smin < 0) &&
+			(op == 3) &&
+			(nth(1, ins) == 5) &&
+			(nth(2, ins) < -8) &&
+			(nth(2, ins) >= smin) &&
+			(!(nth(3, ins) == 4)) &&
+			(!(nth(3, ins) == 5)) &&
+			pairp(r1) &&
+			(alHead(alHead(r1)) == 2) &&
+			(nth(1, alHead(r1)) == nth(3, ins)) &&
+			(nth(2, alHead(r1)) == 5) &&
+			(!(nth(3, alHead(r1)) == nth(2, ins))) &&
+			pairp(alTail(r1)) &&
+			(alHead(alHead(alTail(r1))) == 2) &&
+			(nth(2, alHead(alTail(r1))) == 5) &&
+			(nth(3, alHead(alTail(r1))) == nth(2, ins)) &&
+			(!(nth(1, alHead(alTail(r1))) == 4)) &&
+			(!(nth(1, alHead(alTail(r1))) == 5)) &&
+			(!(nth(1, alHead(alTail(r1))) == nth(3, ins)))) {
+			m1 := []any{1, nth(1, alHead(alTail(r1))), nth(3, ins)}
+			ks1 := xaBeX64UpNextKs(
+				alHead(r1),
+				2,
+				smin,
+				xaBeX64UpNextKs(m1, 1, smin, xaBeX64UpNextKs(ins, 3, smin, ks, acc), acc),
+				acc,
+			)
+			sm1 := xaBeX64UpNextSm(
+				alHead(r1),
+				2,
+				smin,
+				xaBeX64UpNextSm(m1, 1, smin, xaBeX64UpNextSm(ins, 3, smin, sm)),
+			)
+			return xaBeX64UpWalk(
+				alTail(alTail(r1)),
+				smin,
+				ks1,
+				sm1,
+				alCons(alHead(r1), alCons(m1, alCons(ins, acc))),
+			)
 		} else if ((op == 1) &&
 			(!(nth(1, ins) == 4)) &&
 			(!(nth(1, ins) == 5)) &&

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 44 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 70 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -160,6 +160,7 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
 
 // Whether an AIR type is a vector wider than 16 bytes (a 256-bit AVX value).
 func xaBeX64WideTyP(ty any) any {
@@ -2716,5 +2717,630 @@ func xaBeX64St512Seq(start int64, cnt int64, acc any) any {
 	} else {
 		return xaBeX64St512Seq(alWrap((start + 1)), alWrap((cnt - 1)), alCons(start, acc))
 	}
+}
+
+// Match 3-instruction 64-bit bit-test `(l.shr M idx) + (l.and _ 1) + (l.eq/ne _ 0)` or
+// `(l.shl 1 idx) + (l.and M _) + (l.eq/ne _ 0)` into `(list cc mask-op idx-op)` for `bt r64, r64`, or nil.
+func xaBeX64BtTestInfo(prev2 any, prev1 any, lastIns any, useCntM any, locMap any, vmap any, fr any) any {
+	lop := alStr(xaAirInstOp(lastIns))
+	p1op := alStr(xaAirInstOp(prev1))
+	p2op := alStr(xaAirInstOp(prev2))
+	if (!((alEqual(lop, "l.eq") || alEqual(lop, "l.ne")) &&
+		alEqual(p1op, "l.and") &&
+		(alEqual(p2op, "l.shr") || alEqual(p2op, "l.shl")) &&
+		(!(fr == nil)))) {
+		return nil
+	} else {
+		la := xaAirInstArgs(lastIns)
+		tname := func() any {
+			if (alEq(xaAirVOpTag(nth(0, la)), alSym("var")) && alEqual(nth(1, la), []any{alSym("imm-i"), 0})) {
+				return xaAirVOpArg1(nth(0, la))
+			} else if (alEq(xaAirVOpTag(nth(1, la)), alSym("var")) && alEqual(nth(0, la), []any{alSym("imm-i"), 0})) {
+				return xaAirVOpArg1(nth(1, la))
+			} else {
+				return nil
+			}
+		}()
+		p1d := xaAirInstDsts(prev1)
+		p2d := xaAirInstDsts(prev2)
+		if ((tname == nil) ||
+			(!(alEqual(xaBeX64UseCnt(useCntM, tname), 1))) ||
+			(!(pairp(p1d) &&
+				(alTail(p1d) == nil) &&
+				alEqual(xaAirVDstName(alHead(p1d)), tname) &&
+				alTruthy(xaBeX64W64P(alStr(xaAirVParamType(alHead(p1d))))))) ||
+			(!(pairp(p2d) &&
+				(alTail(p2d) == nil) &&
+				alTruthy(xaBeX64W64P(alStr(xaAirVParamType(alHead(p2d)))))))) {
+			return nil
+		} else {
+			sn := xaAirVDstName(alHead(p2d))
+			p1a := xaAirInstArgs(prev1)
+			p2a := xaAirInstArgs(prev2)
+			mi := func() any {
+				if (!(alEqual(xaBeX64UseCnt(useCntM, sn), 1))) {
+					return nil
+				} else {
+					if (alEqual(p2op, "l.shr") &&
+						((alEq(xaAirVOpTag(nth(0, p1a)), alSym("var")) &&
+								alEqual(xaAirVOpArg1(nth(0, p1a)), sn) &&
+								alEqual(nth(1, p1a), []any{alSym("imm-i"), 1})) ||
+							(alEq(xaAirVOpTag(nth(1, p1a)), alSym("var")) &&
+								alEqual(xaAirVOpArg1(nth(1, p1a)), sn) &&
+								alEqual(nth(0, p1a), []any{alSym("imm-i"), 1})))) {
+						return alCons(nth(0, p2a), nth(1, p2a))
+					} else if (alEqual(p2op, "l.shl") &&
+						alEqual(nth(0, p2a), []any{alSym("imm-i"), 1}) &&
+						alEq(xaAirVOpTag(nth(0, p1a)), alSym("var")) &&
+						alEqual(xaAirVOpArg1(nth(0, p1a)), sn)) {
+						return alCons(nth(1, p1a), nth(1, p2a))
+					} else if (alEqual(p2op, "l.shl") &&
+						alEqual(nth(0, p2a), []any{alSym("imm-i"), 1}) &&
+						alEq(xaAirVOpTag(nth(1, p1a)), alSym("var")) &&
+						alEqual(xaAirVOpArg1(nth(1, p1a)), sn)) {
+						return alCons(nth(0, p1a), nth(1, p2a))
+					} else {
+						return nil
+					}
+				}
+			}()
+			if ((mi == nil) || (!(alEq(xaAirVOpTag(alTail(mi)), alSym("var"))))) {
+				return nil
+			} else {
+				mop := alHead(mi)
+				iop := alTail(mi)
+				mg := func() any { if alEq(xaAirVOpTag(mop), alSym("var")) { return xaBeX64OpGprId(xaBeX64VregLoc(xaAirVOpArg1(mop), locMap, vmap, fr)) }; return -1 }()
+				ig := xaBeX64OpGprId(xaBeX64VregLoc(xaAirVOpArg1(iop), locMap, vmap, fr))
+				mok := ((mg >= 0) && (!(mg == 4)) && (!(mg == 5)) && (!(mg == 11)))
+				iok := ((ig >= 0) && (!(ig == 4)) && (!(ig == 5)) && (!(ig == 11)))
+				if (alTruthy(mok) || alTruthy(iok)) {
+					return []any{
+						func() any { if alEqual(lop, "l.eq") { return "ae" }; return "b" }(),
+						mop,
+						iop,
+						func() any { if alTruthy(mok) { return mg }; return -1 }(),
+						func() any { if alTruthy(iok) { return ig }; return -1 }(),
+					}
+				} else {
+					return nil
+				}
+			}
+		}
+	}
+}
+
+// Scan final x86-64 IR for dead callee-saved `push`/`pop` pairs in call-free, `rsp`/`rbp`-free compact leaves.
+// Returns `(cons push-mask used-body-mask)` or nil when the function has calls, frame setup, or `rsp` references.
+// local
+func xaBeX64DeadPpScan(xs any, pmask any, umask any) any {
+	if (xs == nil) {
+		return alCons(pmask, umask)
+	} else {
+		ins := alHead(xs)
+		op := alHead(ins)
+		if ((op == 9) || (op == 59) || (op == 20) || (op == 53) || (op == 60)) {
+			return nil
+		} else if ((op == 18) && (nth(1, ins) == 5)) {
+			return nil
+		} else if ((op == 18) || (op == 19)) {
+			r := nth(1, ins)
+			if ((r == 3) || ((r >= 12) && (r <= 15))) {
+				return xaBeX64DeadPpScan(
+					alTail(xs),
+					func() any { if (op == 18) { return (pmask | alWrap(alShl(1, r))) }; return pmask }(),
+					umask,
+				)
+			} else {
+				return nil
+			}
+		} else {
+			rm := xaBeX64DeadPpRegs(ins)
+			if ((rm < 0) || (!((rm & 16) == 0))) {
+				return nil
+			} else {
+				return xaBeX64DeadPpScan(alTail(xs), pmask, (umask | rm))
+			}
+		}
+	}
+}
+
+// Conservative bitmask of all GPRs (0..15) touched by non-push/pop instruction `ins` (`-1` if unsafe/unknown).
+// Delegates to audited `xa-be-x64-lv-straight-rw-mask` plus pure control-flow, XMM-only, and CL-shift opcodes.
+// local
+func xaBeX64DeadPpRegs(ins any) any {
+	op := alHead(ins)
+	sm := xaBeX64LvStraightRwMask(ins)
+	if (sm >= 0) {
+		return sm
+	} else {
+		__xar_case_k := op
+		switch __xar_case_k {
+		case 0, 5, 6, 7, 21, 50, 51, 75, 105, 186, 191, 267:
+			return 0
+		case 17:
+			if (pairp(alTail(alTail(ins))) && numberp(nth(2, ins))) {
+				return alWrap(alShl(1, nth(2, ins)))
+			} else {
+				return -1
+			}
+		case 57, 58, 67:
+			if (pairp(alTail(ins)) && numberp(nth(1, ins))) {
+				return (2 | alWrap(alShl(1, nth(1, ins))))
+			} else {
+				return -1
+			}
+		case 82, 83, 85, 86, 87, 88, 89, 90, 91, 94, 99, 100, 101, 102, 108, 109, 110, 112, 113, 116, 117, 118, 119, 123, 124, 125, 129, 130, 131, 133, 152, 153, 154, 155, 156, 157, 161, 162, 164, 165, 166, 167, 168, 169, 170, 172, 173, 174, 175, 176, 179, 180, 181, 184, 185, 192, 193, 194, 195, 198, 199, 200, 201, 202, 203, 204, 205, 206, 212, 213, 214, 215, 216, 249, 250, 251, 252, 253, 254, 255, 256, 257, 258, 264, 265:
+			return 0
+		default:
+			return -1
+		}
+	}
+}
+
+// Filter out `(18 r)` and `(19 r)` instructions whose register bit is set in `dead-mask`.
+// local
+func xaBeX64DeadPpDrop(xs any, deadMask any, acc any) any {
+	if (xs == nil) {
+		return reverse(acc)
+	} else {
+		ins := alHead(xs)
+		op := alHead(ins)
+		if (((op == 18) || (op == 19)) && (!((deadMask & alWrap(alShl(1, nth(1, ins)))) == 0))) {
+			return xaBeX64DeadPpDrop(alTail(xs), deadMask, acc)
+		} else {
+			return xaBeX64DeadPpDrop(alTail(xs), deadMask, alCons(ins, acc))
+		}
+	}
+}
+
+// Scan IR recording positions of all local labels `(0 L)` and collecting targets of compact conditional backward jumps (`<= 32` insts).
+// local
+func xaBeX64BkTgtScan(xs any, pos int64, lpos any, bkM any) any {
+	if (xs == nil) {
+		return bkM
+	} else {
+		ins := alHead(xs)
+		op := alHead(ins)
+		if (op == 0) {
+			return xaBeX64BkTgtScan(alTail(xs), alWrap((pos + 1)), alPut(lpos, nth(1, ins), pos), bkM)
+		} else if ((op == 5) || (op == 6)) {
+			tgt := nth(2, ins)
+			tp := func() any { if alHas(lpos, tgt) { return alGet(lpos, tgt) }; return -1 }()
+			return xaBeX64BkTgtScan(
+				alTail(xs),
+				alWrap((pos + 1)),
+				lpos,
+				func() any { if ((tp >= 0) && (alWrap((pos - tp)) <= 32)) { return alPut(bkM, tgt, true) }; return bkM }(),
+			)
+		} else {
+			return xaBeX64BkTgtScan(alTail(xs), alWrap((pos + 1)), lpos, bkM)
+		}
+	}
+}
+
+// Collect single-mov trampoline stubs `(0 L_stub) (1 d s) (7|8 L_join)` preceded by a non-fallthrough terminator
+// (`7|8|21`, never `75` `pause` which falls through) and not self-looping (`L_stub != L_join`).
+// local
+func xaBeX64TmScan(xs any, prevTerm any, m any) any {
+	if ((xs == nil) || (alTail(xs) == nil) || (alTail(alTail(xs)) == nil)) {
+		return m
+	} else if (alTruthy(prevTerm) &&
+		(alHead(nth(0, xs)) == 0) &&
+		numberp(nth(1, nth(0, xs))) &&
+		(alHead(nth(1, xs)) == 1) &&
+		((alHead(nth(2, xs)) == 7) || (alHead(nth(2, xs)) == 8)) &&
+		numberp(nth(1, nth(2, xs))) &&
+		(!(alEqual(nth(1, nth(0, xs)), nth(1, nth(2, xs))))) &&
+		(!(alHas(m, nth(1, nth(2, xs)))))) {
+		return xaBeX64TmScan(
+			alTail(alTail(alTail(xs))),
+			true,
+			alPut(m, nth(1, nth(2, xs)), []any{nth(1, nth(0, xs)), nth(1, nth(1, xs)), nth(2, nth(1, xs))}),
+		)
+	} else {
+		op := alHead(alHead(xs))
+		return xaBeX64TmScan(alTail(xs), ((op == 7) || (op == 8) || (op == 21)), m)
+	}
+}
+
+// Find all `(L_stub -> t)` entries in `tm-m` whose target `L_join` is immediately preceded by identical `(1 d s)`,
+// and hoist `(0 L_stub)` right before that `(1 d s)` while dropping the dead stub `(0 L_stub) (1 d s) (7|8 L_join)`.
+// local
+func xaBeX64TmFindHits(xs any, tmM any, hits any) any {
+	if ((xs == nil) || (alTail(xs) == nil)) {
+		return hits
+	} else if ((alHead(nth(0, xs)) == 1) && (alHead(nth(1, xs)) == 0) && alHas(tmM, nth(1, nth(1, xs)))) {
+		e := alGet(tmM, nth(1, nth(1, xs)))
+		if ((nth(1, nth(0, xs)) == nth(1, e)) && (nth(2, nth(0, xs)) == nth(2, e))) {
+			return xaBeX64TmFindHits(alTail(xs), tmM, alPut(hits, nth(1, nth(1, xs)), nth(0, e)))
+		} else {
+			return xaBeX64TmFindHits(alTail(xs), tmM, hits)
+		}
+	} else {
+		return xaBeX64TmFindHits(alTail(xs), tmM, hits)
+	}
+}
+
+// Rewrite IR applying `hits` (`{L_join -> L_stub}`): hoist `(0 L_stub)` before `(1 d s) (0 L_join)` and drop the stub.
+// local
+func xaBeX64TmApply(xs any, hits any, dropM any, acc any) any {
+	if (xs == nil) {
+		return reverse(acc)
+	} else if ((alHead(alHead(xs)) == 0) &&
+		alHas(dropM, nth(1, alHead(xs))) &&
+		pairp(alTail(xs)) &&
+		pairp(alTail(alTail(xs)))) {
+		return xaBeX64TmApply(alTail(alTail(alTail(xs))), hits, dropM, acc)
+	} else if ((alHead(alHead(xs)) == 1) &&
+		pairp(alTail(xs)) &&
+		(alHead(alHead(alTail(xs))) == 0) &&
+		alHas(hits, nth(1, alHead(alTail(xs))))) {
+		return xaBeX64TmApply(
+			alTail(xs),
+			hits,
+			dropM,
+			alCons(alHead(xs), alCons([]any{0, alGet(hits, nth(1, alHead(alTail(xs))))}, acc)),
+		)
+	} else {
+		return xaBeX64TmApply(alTail(xs), hits, dropM, alCons(alHead(xs), acc))
+	}
+}
+
+// Invert `{L_join -> L_stub}` into `{L_stub -> t}` set for stub dropping.
+// local
+func xaBeX64TmDropSet(ks any, hits any, m any) any {
+	if (ks == nil) {
+		return m
+	} else {
+		return xaBeX64TmDropSet(alTail(ks), hits, alPut(m, alGet(hits, alHead(ks)), true))
+	}
+}
+
+// Tail-merge single-copy trampolines `(0 L_stub) (1 d s) (7 L_join)` into identical `(1 d s) (0 L_join)` fallthroughs.
+func xaBeX64TailMergeMovTramp(ir any) any {
+	tmM := xaBeX64TmScan(ir, nil, map[any]any{})
+	if (alLen(tmM) == 0) {
+		return ir
+	} else {
+		hits := xaBeX64TmFindHits(ir, tmM, map[any]any{})
+		if (alLen(hits) == 0) {
+			return ir
+		} else {
+			return xaBeX64TmApply(ir, hits, xaBeX64TmDropSet(mapKeys(hits), hits, map[any]any{}), nil)
+		}
+	}
+}
+
+// Insert `(51)` (`align16`) right before any unaligned compact backward-jump target label in `bk-m`.
+// local
+func xaBeX64AlignBkLoop(xs any, bkM any, prevAl any, acc any, chg any) any {
+	if (xs == nil) {
+		if alTruthy(chg) {
+			return reverse(acc)
+		} else {
+			return nil
+		}
+	} else {
+		ins := alHead(xs)
+		op := alHead(ins)
+		isAl := ((op == 50) || (op == 51) || (op == 191) || (op == 267))
+		if ((op == 0) && (!alTruthy(prevAl)) && alHas(bkM, nth(1, ins))) {
+			return xaBeX64AlignBkLoop(alTail(xs), bkM, true, alCons(ins, alCons([]any{51}, acc)), true)
+		} else {
+			return xaBeX64AlignBkLoop(alTail(xs), bkM, isAl, alCons(ins, acc), chg)
+		}
+	}
+}
+
+// Extract a compact loop-latch body (`<= 6` non-call insts ending in `(5|6 cc L1) (7|8 L2)`) from `xs`, skipping
+// intermediate local labels `(0 L)` (never copied into duplicated sites), or nil.
+// local
+func xaBeX64TdlBody(xs any, cnt int64, acc any) any {
+	if ((xs == nil) || (cnt > 6)) {
+		return nil
+	} else {
+		ins := alHead(xs)
+		op := alHead(ins)
+		if ((op == 0) && numberp(nth(1, ins))) {
+			return xaBeX64TdlBody(alTail(xs), cnt, acc)
+		} else if ((op == 0) ||
+			(op == 20) ||
+			(op == 50) ||
+			(op == 51) ||
+			(op == 191) ||
+			(op == 267) ||
+			(op == 75) ||
+			(op == 21)) {
+			return nil
+		} else if ((op == 5) || (op == 6)) {
+			if (pairp(alTail(xs)) && ((alHead(alHead(alTail(xs))) == 7) || (alHead(alHead(alTail(xs))) == 8))) {
+				return reverse(alCons(alHead(alTail(xs)), alCons(ins, acc)))
+			} else {
+				return nil
+			}
+		} else if ((op == 7) || (op == 8)) {
+			return nil
+		} else {
+			return xaBeX64TdlBody(alTail(xs), alWrap((cnt + 1)), alCons(ins, acc))
+		}
+	}
+}
+
+// Collect map `{L_latch -> body-list}` for compact loop latches whose backedge targets an earlier label in `lpos`.
+// local
+func xaBeX64TdlScan(xs any, pos int64, lpos any, m any) any {
+	if (xs == nil) {
+		return m
+	} else {
+		ins := alHead(xs)
+		op := alHead(ins)
+		if ((op == 0) && numberp(nth(1, ins))) {
+			lbl := nth(1, ins)
+			lpos1 := alPut(lpos, lbl, pos)
+			bd := xaBeX64TdlBody(alTail(xs), 0, nil)
+			ok := alAnd(
+				(!(bd == nil)),
+				func() any {
+					return func() any {
+						rev := reverse(bd)
+						jcc := alHead(alTail(rev))
+						tgt := nth(2, jcc)
+						return (alHas(lpos1, tgt) && (alGet(lpos1, tgt) <= pos))
+					}()
+				},
+			)
+			return xaBeX64TdlScan(
+				alTail(xs),
+				alWrap((pos + 1)),
+				lpos1,
+				func() any { if alTruthy(ok) { return alPut(m, lbl, bd) }; return m }(),
+			)
+		} else {
+			return xaBeX64TdlScan(alTail(xs), alWrap((pos + 1)), lpos, m)
+		}
+	}
+}
+
+// Count unconditional jumps `(7|8 L)` targeting each latch in `tdl-m`.
+// local
+func xaBeX64TdlJcnt(xs any, tdlM any, cm any) any {
+	if (xs == nil) {
+		return cm
+	} else {
+		ins := alHead(xs)
+		op := alHead(ins)
+		if (((op == 7) || (op == 8)) && alHas(tdlM, nth(1, ins))) {
+			l := nth(1, ins)
+			return xaBeX64TdlJcnt(
+				alTail(xs),
+				tdlM,
+				alPut(cm, l, alWrap((func() any { if alHas(cm, l) { return alGet(cm, l) }; return 0 }() + 1))),
+			)
+		} else {
+			return xaBeX64TdlJcnt(alTail(xs), tdlM, cm)
+		}
+	}
+}
+
+// Replace `(7|8 L)` with the compact latch body whenever `L` has `<= 4` unconditional jump sites.
+// local
+func xaBeX64TdlApply(xs any, tdlM any, cm any, acc any, chg any) any {
+	if (xs == nil) {
+		if alTruthy(chg) {
+			return reverse(acc)
+		} else {
+			return nil
+		}
+	} else {
+		ins := alHead(xs)
+		op := alHead(ins)
+		if (((op == 7) || (op == 8)) && alHas(tdlM, nth(1, ins)) && (alGet(cm, nth(1, ins)) <= 4)) {
+			return xaBeX64TdlApply(alTail(xs), tdlM, cm, xaRevPrepend(alGet(tdlM, nth(1, ins)), acc), true)
+		} else {
+			return xaBeX64TdlApply(alTail(xs), tdlM, cm, alCons(ins, acc), chg)
+		}
+	}
+}
+
+// Tail-duplicate compact loop latches (`<= 6` insts) into unconditional `jmp L_latch` sites (`<= 4` copies per latch).
+// local
+func xaBeX64TailDupLatch(ir any) any {
+	tdlM := xaBeX64TdlScan(ir, 0, map[any]any{}, map[any]any{})
+	if (alLen(tdlM) == 0) {
+		return ir
+	} else {
+		cm := xaBeX64TdlJcnt(ir, tdlM, map[any]any{})
+		out := xaBeX64TdlApply(ir, tdlM, cm, nil, nil)
+		if (out == nil) {
+			return ir
+		} else {
+			return out
+		}
+	}
+}
+
+// Align compact conditional backward-jump loop headers (`<= 32` insts) to 16B and tail-dup compact latches in noguard leaves.
+func xaBeX64AlignBackedgeLoops(ir0 any) any {
+	ir := xaBeX64TailDupLatch(ir0)
+	bkM := xaBeX64BkTgtScan(ir, 0, map[any]any{}, map[any]any{})
+	if (alLen(bkM) == 0) {
+		return ir
+	} else {
+		out := xaBeX64AlignBkLoop(ir, bkM, true, nil, nil)
+		if (out == nil) {
+			return ir
+		} else {
+			return out
+		}
+	}
+}
+
+// True when no block in `blks[i..n)` is a `loop-header`, `handler`, or ends in `switch`.
+// local
+func xaBeX64DagOkP(blks any, i int64, n int64) any {
+	if (i >= n) {
+		return true
+	} else {
+		b := xaAirVBlkAt(blks, i)
+		at := xaAirBlkAttrs(b)
+		tm := xaAirBlkTerm(b)
+		if (alTruthy(xaAirVHasAttrP(at, "loop-header")) ||
+			alTruthy(xaAirVHasAttrP(at, "handler")) ||
+			((!(tm == nil)) && alEqual(alStr(xaAirTermOp(tm)), "switch"))) {
+			return nil
+		} else {
+			return xaBeX64DagOkP(blks, alWrap((i + 1)), n)
+		}
+	}
+}
+
+// Push immediate CFG successor block IDs of `targs` onto BFS queue `q` with distance `d1`.
+// local
+func xaBeX64BfsPush(targs any, bidx any, d1 int64, distM any, q any) any {
+	if (targs == nil) {
+		return alCons(distM, q)
+	} else {
+		a := alHead(targs)
+		if (pairp(a) && alEq(xaAirVOpTag(a), alSym("blk-ref"))) {
+			sid := alGet(bidx, xaAirVOpArg1(a))
+			if ((!(sid == nil)) && (!(alHas(distM, sid)))) {
+				return xaBeX64BfsPush(alTail(targs), bidx, d1, alPut(distM, sid, d1), alCons(sid, q))
+			} else {
+				return xaBeX64BfsPush(alTail(targs), bidx, d1, distM, q)
+			}
+		} else {
+			return xaBeX64BfsPush(alTail(targs), bidx, d1, distM, q)
+		}
+	}
+}
+
+// Compute shortest hop distance from entry block 0 for every reachable block in `blks` (two-stack BFS queue).
+// local
+func xaBeX64BfsDist(blks any, bidx any, front any, back any, distM any) any {
+	if (front == nil) {
+		if (back == nil) {
+			return distM
+		} else {
+			return xaBeX64BfsDist(blks, bidx, reverse(back), nil, distM)
+		}
+	} else {
+		bid := alHead(front)
+		d := alGet(distM, bid)
+		tm := xaAirBlkTerm(xaAirVBlkAt(blks, bid))
+		r := func() any { if (tm == nil) { return alCons(distM, back) }; return xaBeX64BfsPush(xaAirTermArgs(tm), bidx, alWrap((d + 1)), distM, back) }()
+		return xaBeX64BfsDist(blks, bidx, alTail(front), alTail(r), alHead(r))
+	}
+}
+
+// Partition `ord` into shallow (`dist <= 4`), deep (`dist > 4`), and cold blocks for large loop-free classifiers.
+// local
+func xaBeX64DagPart(ord any, blks any, distM any, sh any, dp any, cd any) any {
+	if (ord == nil) {
+		return xaAppendFast(reverse(sh), xaAppendFast(reverse(dp), reverse(cd)))
+	} else {
+		bid := alHead(ord)
+		b := xaAirVBlkAt(blks, bid)
+		d := func() any { if alHas(distM, bid) { return alGet(distM, bid) }; return 99 }()
+		if alTruthy(xaAirVHasAttrP(xaAirBlkAttrs(b), "cold")) {
+			return xaBeX64DagPart(alTail(ord), blks, distM, sh, dp, alCons(bid, cd))
+		} else if (d <= 4) {
+			return xaBeX64DagPart(alTail(ord), blks, distM, alCons(bid, sh), dp, cd)
+		} else {
+			return xaBeX64DagPart(alTail(ord), blks, distM, sh, alCons(bid, dp), cd)
+		}
+	}
+}
+
+// Reorder large loop-free `noguard` DAGs (`nb >= 80`) so shallow fast-path blocks (`dist <= 4`) sit contiguously near entry.
+func xaBeX64OrderShallowDag(ord any, blks any, airFn any) any {
+	nb := xaAirVNblks(blks)
+	if ((nb < 80) ||
+		(xaAirFnBlkidx(airFn) == nil) ||
+		(!(alTruthy(xaAirVHasAttrP(xaAirFnAttrs(airFn), "noguard")))) ||
+		(!(alTruthy(xaBeX64DagOkP(blks, 0, nb))))) {
+		return ord
+	} else {
+		dm := xaBeX64BfsDist(blks, xaAirFnBlkidx(airFn), []any{0}, nil, alPut(map[any]any{}, 0, 0))
+		return xaBeX64DagPart(ord, blks, dm, nil, nil, nil)
+	}
+}
+
+// True when any instruction in `insts[i..n)` is a volatile memory op (`l.load.vol`, `l.store.vol`, or `"volatile"` attr).
+// local
+func xaBeX64BlkHasVolP(insts any, i int64, n int64) any {
+	if (i >= n) {
+		return nil
+	} else {
+		ins := xaAirVInstAt(insts, i)
+		op := alStr(xaAirInstOp(ins))
+		if (alEqual(op, "l.load.vol") ||
+			alEqual(op, "l.store.vol") ||
+			alTruthy(xaAirVHasAttrP(xaAirInstAttrs(ins), "volatile"))) {
+			return true
+		} else {
+			return xaBeX64BlkHasVolP(insts, alWrap((i + 1)), n)
+		}
+	}
+}
+
+// True when any block in `blks[i..n)` contains a volatile MMIO load or store (disables MIR store-to-load forwarding).
+func xaBeX64FnHasVolP(blks any, i int64, n int64) any {
+	if (i >= n) {
+		return nil
+	} else {
+		insts := xaAirBlkInsts(xaAirVBlkAt(blks, i))
+		if alTruthy(xaBeX64BlkHasVolP(insts, 0, xaAirVNinsts(insts))) {
+			return true
+		} else {
+			return xaBeX64FnHasVolP(blks, alWrap((i + 1)), n)
+		}
+	}
+}
+
+// Strip dead callee-saved `push`/`pop` pairs left behind after post-compact peephole optimization in call-free leaves.
+func xaBeX64StripDeadPushPop(ir any) any {
+	sc := xaBeX64DeadPpScan(ir, 0, 0)
+	if (sc == nil) {
+		return ir
+	} else {
+		dead := (alHead(sc) & (alTail(sc) ^ -1))
+		if (dead == 0) {
+			return ir
+		} else {
+			return xaBeX64DeadPpDrop(ir, dead, nil)
+		}
+	}
+}
+
+// Lower a fused 3-instruction 64-bit bit-test + `br` directly into x86-64 `bt r64, r64` + `jb`/`jae`.
+func xaBeX64LowerFusedBtBr(bid any, prev2 any, prev1 any, lastIns any, term any, nextBid any, airFn any, ctx any, st any) any {
+	targs := xaAirTermArgs(term)
+	cname := xaAirVOpArg1(alHead(targs))
+	tbref := xaBeX64BrefSubst(cname, 1, nth(1, targs))
+	fbref := xaBeX64BrefSubst(cname, 0, nth(2, targs))
+	dataMap := alAt(ctx, 1)
+	locMap := alAt(ctx, 2)
+	vmap := alAt(ctx, 3)
+	fr := alAt(ctx, 4)
+	info := xaBeX64BtTestInfo(prev2, prev1, lastIns, alAt(ctx, 8), locMap, vmap, fr)
+	cc := nth(0, info)
+	mop := nth(1, info)
+	iop := nth(2, info)
+	mg := nth(3, info)
+	ig := nth(4, info)
+	st1 := func() any {
+		if ((mg >= 0) && (ig >= 0)) {
+			return xaBeX64Emit([]any{263, mg, ig}, st)
+		} else if (mg >= 0) {
+			__th_1 := st
+			__th_2 := xaBeX64LoadOpGpr(iop, 11, locMap, vmap, fr, nil, dataMap, __th_1)
+			return xaBeX64Emit([]any{263, mg, 11}, __th_2)
+		} else {
+			__th_1 := st
+			__th_2 := xaBeX64LoadOpGpr(mop, 11, locMap, vmap, fr, nil, dataMap, __th_1)
+			return xaBeX64Emit([]any{263, 11, ig}, __th_2)
+		}
+	}()
+	return xaBeX64EmitCcBr(cc, bid, tbref, fbref, nextBid, airFn, ctx, st1)
 }
 

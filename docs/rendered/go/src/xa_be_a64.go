@@ -341,10 +341,12 @@ func xaBeA64NormQval(x any) any {
 // Resolve an AIR function name to its AArch64 code label, defaulting to "xfn_<name>".
 func xaBeA64FnLbl(fname any, fnLblMap any) any {
 	h := func() any { if (fnLblMap == nil) { return nil }; return alGet(fnLblMap, fname) }()
-	if (h == nil) {
-		return alCat("xfn_", fname)
-	} else {
+	if (!(h == nil)) {
 		return nth(0, h)
+	} else if (stringp(fname) && (alLen(fname) >= 4) && alTruthy(stringEqAt(fname, 0, "xfn_"))) {
+		return fname
+	} else {
+		return alCat("xfn_", fname)
 	}
 }
 

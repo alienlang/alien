@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 150 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 151 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3337,6 +3337,32 @@ export function xaAirRtFlattenData(xs: unknown, acc: unknown): unknown {
     } else {
       throw new Error("xa-air-rt: invalid data-list item");
     }
+  }
+}
+
+/** Expands a while loop: candidate invariants that fail at the end of the body are dropped and the body re-expanded. */
+export function xaAirRtSWhileFix(x: unknown, env: unknown, base: unknown, cands: unknown, brk: unknown, assigned: unknown): unknown {
+  const head_2 = xaAirRtSFactAddAll(base, cands);
+  const c0 = xaAirRtSRewriteAddCmp(xaAirRtSFoldAnd(nth(1n, x), env, head_2), env, head_2, assigned);
+  const c = xaAirRtSExpr(c0, sym("bool"), env, head_2);
+  const r = xaAirRtSStmts(
+    tail(tail(x)),
+    env,
+    xaAirRtSCondFacts(nth(1n, x), true, env, head_2),
+    null,
+    null,
+    null
+  );
+  const kept = (al_truthy(nth(2n, r)) ? cands : xaAirRtSProvable(nth(1n, r), cands, null));
+  if ((!(al_equal(kept, cands)))) {
+    return xaAirRtSWhileFix(x, env, base, kept, brk, assigned);
+  } else {
+    return [
+      cons(sym("while"), cons(c, nth(0n, r))),
+      xaAirRtSJoinAll(nth(3n, r), xaAirRtSCondFacts(nth(1n, x), null, env, head_2)),
+      null,
+      brk
+    ];
   }
 }
 

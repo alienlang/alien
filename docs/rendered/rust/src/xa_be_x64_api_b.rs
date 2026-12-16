@@ -638,6 +638,12 @@ pub fn xa_be_x64_ipra_ins_mask(ins: Val, own: Val, lbl_m: Val) -> Val {
         18 | 19 | 57 => {
             al_wrap((1 << (nth(1, ins) & 63)))
         }
+        81 | 151 | 210 | 211 => {
+            (65536 | xa_be_x64_lv_straight_rw_mask(ins))
+        }
+        168 => {
+            65536
+        }
         79 | 92 => {
             -1
         }
@@ -647,11 +653,10 @@ pub fn xa_be_x64_ipra_ins_mask(ins: Val, own: Val, lbl_m: Val) -> Val {
     }
 }
 
-/// Union of the instruction masks of `ir` restricted to the caller-saved GPRs (callee-saved ones are restored by
-/// every function's own frame), or -1 as soon as one instruction is unknown.
+/// Union of the instruction masks of `ir` restricted to caller-saved GPRs + bit 16 (XMM clobber flag), or -1 if unknown.
 pub fn xa_be_x64_ipra_ir_mask(ir: Val, own: Val, lbl_m: Val, acc: Val) -> Val {
     if ir.is_none() {
-        (acc & 4039)
+        (acc & 69575)
     } else {
         let m = xa_be_x64_ipra_ins_mask(head(ir), own, lbl_m);
         if (m < 0) {
@@ -749,17 +754,47 @@ pub fn xa_be_x64_ipra_apply_insts(insts: Val, j: Val, n: Val, minsts: Val, ipra_
         let mi = al_vec_ref(minsts, j);
         let mask = xa_be_x64_ipra_site_mask(xa_air_v_inst_at(insts, j), mi, ipra_m, valtbl);
         xa_be_x64_ipra_apply_insts(insts, al_wrap((j + 1)), n, if (mask >= 0) {
-            vec_set(
-                minsts,
-                j,
-                xa_air_ra_mk_minst(
-                    mi[0],
-                    mi[1],
-                    mi[2],
-                    cons("flags", xa_be_x64_ipra_mask_names(vec![0, 1, 2, 6, 7, 8, 9, 10], mask, None)),
-                    0
+            {
+                let gprs = xa_be_x64_ipra_mask_names(vec![0, 1, 2, 6, 7, 8, 9, 10], mask, None);
+                vec_set(
+                    minsts,
+                    j,
+                    xa_air_ra_mk_minst(
+                        mi[0],
+                        mi[1],
+                        mi[2],
+                        cons(
+                            "flags",
+                            if ((mask & 65536) == 0) {
+                                gprs
+                            } else {
+                                xa_append_fast(
+                                    gprs,
+                                    vec![
+                                        "xmm0",
+                                        "xmm1",
+                                        "xmm2",
+                                        "xmm3",
+                                        "xmm4",
+                                        "xmm5",
+                                        "xmm6",
+                                        "xmm7",
+                                        "xmm8",
+                                        "xmm9",
+                                        "xmm10",
+                                        "xmm11",
+                                        "xmm12",
+                                        "xmm13",
+                                        "xmm14",
+                                        "xmm15"
+                                    ]
+                                )
+                            }
+                        ),
+                        0
+                    )
                 )
-            )
+            }
         } else {
             minsts
         }, ipra_m, valtbl)
@@ -3168,7 +3203,7 @@ fn xa_be_x64_compile_fn_legalized_b(air_l_fn0: Val, fn_lbl_map: Val, data_map: V
             let use_cnt_m = xa_be_x64_count_fn_uses(blks, nblks, vmap, xa_air_ra_mfn_vregs(mfn).len());
             let bjoin_m = xa_be_x64_map_or_nil(xa_be_x64_build_bool_joins(blks, 0, nblks, use_cnt_m, HashMap::new()));
             let emit_ord0 = xa_be_x64_partition_cold_order_ex(xa_air_ra_res_order(ra_res), blks, bjoin_m, None, None);
-            let emit_ord = xa_be_x64_r3_latch_fallthrough(emit_ord0, blks, air_l_fn);
+            let emit_ord = xa_be_x64_r3_latch_fallthrough(xa_be_x64_order_shallow_dag(emit_ord0, blks, air_l_fn), blks, air_l_fn);
             let leaf_plan = xa_be_leaf_c_abi_plan(data_map);
             let xcands = if ((!td.is_none()) &&
                     al_truthy(&(xa_tgt_win64_abi_p(td))) &&

@@ -2727,7 +2727,18 @@ function xaBeX64EmitFnBodySvTd(airLFn, raRes, locMap, vmap, fr, fnLblMap, dataMa
             ? sym("sr1")
             : sr0
         );
-        return xaBeX64PpR2PassEx4(irClean0, sr, ((!al_truthy(hasSw)) ? noEh : null), o2Reloc);
+        const irPp = xaBeX64PpR2PassEx5(
+          irClean0,
+          sr,
+          ((!al_truthy(hasSw)) ? noEh : null),
+          o2Reloc,
+          (al_truthy(noguardP) ? xaBeX64FnHasVolP(blks, 0n, xaAirVNblks(blks)) : null)
+        );
+        if ((al_truthy(noguardP) && (!(al_truthy(xaAirVHasAttrP(xaAirFnAttrs(airLFn), "opt-size")))))) {
+          return xaBeX64AlignBackedgeLoops(xaBeX64TailMergeMovTramp(xaBeX64StripDeadPushPop(irPp)));
+        } else {
+          return irPp;
+        }
       })()
   );
   return xaDwsX64FinishFn(
