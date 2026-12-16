@@ -326,10 +326,11 @@ func xaBeA64LeafFpXfer(_ ins: Any?, _ s: Any?, _ amask: Any?, _ mo: Any?) -> Any
                     return xaBeA64LeafXfer(ins, s, 4, nil, nil, nil, "g", nil, 0, amask)
                 } else if (tg == "raw-bool" && op == "ldr-b") {
                     return xaBeA64LeafXfer(ins, s, 4, nil, nil, nil, "g", nil, 0, amask)
-                } else if ((member(
-                        tg,
-                        ["raw-u64-mod", "tagged-61-signed", "tagged-60-unsigned", "tagged-56-ptr", "raw-ptr56"]
-                    )) != nil &&
+                } else if ((tg == "raw-u64-mod" ||
+                        tg == "tagged-61-signed" ||
+                        tg == "tagged-60-unsigned" ||
+                        tg == "tagged-56-ptr" ||
+                        tg == "raw-ptr56") &&
                     op == "ldr-x") {
                     return xaBeA64LeafXfer(ins, s, 4, nil, nil, nil, "g", nil, 0, amask)
                 } else {
@@ -507,7 +508,7 @@ func xaBeA64LeafUWalk(_ code: Any?, _ labels: Any?, _ wl: Any?, _ seen: Any?, _ 
             let op = ins.0
             let bp = xaBeA64LeafBranchPos(op)
             let lbl = (bp != nil ? nth(bp, ins) : nil)
-            let bailP = (bp != nil && lbl == bail)
+            let bailP = (bp != nil && (xaBeLeafBailAnyP(lbl, bail)) != nil)
             let next = xaBeA64LeafUMins(ins, s, amask, memP)
             let target = ((bp != nil && !(bailP != nil)) ? labels[lbl] : nil)
             let seen1 = seen.merging([pc: s]) { _, new in new }
@@ -555,8 +556,8 @@ func xaBeA64LeafUEmit(_ code: Any?, _ i: Any?, _ labels: Any?, _ seen: Any?, _ p
         let l = ({
             if pos == nil {
                 return nil
-            } else if raw == bail {
-                return bail
+            } else if (xaBeLeafBailAnyP(raw, bail)) != nil {
+                return raw
             } else {
                 return xaBeA64LeafLabel(pfx, labels[raw])
             }
@@ -605,104 +606,15 @@ func xaBeA64LeafGw(_ ins: Any?) -> Any? {
     let op = ins.0
     if op == "ldp-off" {
         return [nth(1, ins), nth(2, ins)]
-    } else if (xaBeX64LeafInP(
-        op,
-        [
-            "movz",
-            "movn",
-            "movk",
-            "mov-rr",
-            "neg-r",
-            "mvn-r",
-            "clz",
-            "rbit",
-            "rev",
-            "rev32",
-            "add-i",
-            "sub-i",
-            "add-i12",
-            "sub-i12",
-            "ror-i32",
-            "ror-i64",
-            "ubfm",
-            "sbfm",
-            "and-bm",
-            "orr-bm",
-            "eor-bm",
-            "and-bm0",
-            "orr-bm0",
-            "eor-bm0",
-            "add-r",
-            "sub-r",
-            "and-r",
-            "bic-r",
-            "orr-r",
-            "orn-r",
-            "eor-r",
-            "mul",
-            "smulh",
-            "umulh",
-            "lslv",
-            "lsrv",
-            "asrv",
-            "rorv",
-            "rorv32",
-            "sdiv",
-            "udiv",
-            "madd",
-            "msub",
-            "add-r-lsl",
-            "add-r-lsr",
-            "add-r-asr",
-            "sub-r-lsl",
-            "sub-r-lsr",
-            "sub-r-asr",
-            "and-r-lsl",
-            "and-r-lsr",
-            "and-r-asr",
-            "orr-r-lsl",
-            "orr-r-lsr",
-            "orr-r-asr",
-            "eor-r-lsl",
-            "eor-r-lsr",
-            "eor-r-asr",
-            "adds-r",
-            "subs-r",
-            "adds-i",
-            "subs-i",
-            "adds-i12",
-            "subs-i12",
-            "csel",
-            "csinc",
-            "csinv",
-            "csneg",
-            "cset",
-            "adr-ldr-x",
-            "adr-lbl-add",
-            "fmov-xd",
-            "ldr-x",
-            "ldr-w",
-            "ldrsw-x",
-            "ldr-h",
-            "ldrsh-x",
-            "ldr-b",
-            "ldrsb-x",
-            "ldur-x",
-            "ldur-w",
-            "ldursw-x",
-            "ldur-h",
-            "ldursh-x",
-            "ldur-b",
-            "ldursb-x",
-            "ldr-rx",
-            "ldr-rw",
-            "ldr-rh",
-            "ldr-rb",
-            "ldrsw-rx",
-            "ldrsh-rx",
-            "ldrsb-rx"
-        ]
-    )) != nil {
+    } else if (symbolp(op) &&
+        ({
+            switch op {
+            case "movz", "movn", "movk", "mov-rr", "neg-r", "mvn-r", "clz", "rbit", "rev", "rev32", "add-i", "sub-i", "add-i12", "sub-i12", "ror-i32", "ror-i64", "ubfm", "sbfm", "and-bm", "orr-bm", "eor-bm", "and-bm0", "orr-bm0", "eor-bm0", "add-r", "sub-r", "and-r", "bic-r", "orr-r", "orn-r", "eor-r", "mul", "smulh", "umulh", "lslv", "lsrv", "asrv", "rorv", "rorv32", "sdiv", "udiv", "madd", "msub", "add-r-lsl", "add-r-lsr", "add-r-asr", "sub-r-lsl", "sub-r-lsr", "sub-r-asr", "and-r-lsl", "and-r-lsr", "and-r-asr", "orr-r-lsl", "orr-r-lsr", "orr-r-asr", "eor-r-lsl", "eor-r-lsr", "eor-r-asr", "adds-r", "subs-r", "adds-i", "subs-i", "adds-i12", "subs-i12", "csel", "csinc", "csinv", "csneg", "cset", "adr-ldr-x", "adr-lbl-add", "fmov-xd", "ldr-x", "ldr-w", "ldrsw-x", "ldr-h", "ldrsh-x", "ldr-b", "ldrsb-x", "ldur-x", "ldur-w", "ldursw-x", "ldur-h", "ldursh-x", "ldur-b", "ldursb-x", "ldr-rx", "ldr-rw", "ldr-rh", "ldr-rb", "ldrsw-rx", "ldrsh-rx", "ldrsb-rx":
+                return true
+            default:
+                return nil
+            }
+        }()) != nil) {
         return [nth(1, ins)]
     } else {
         return nil
@@ -921,10 +833,11 @@ func xaBeA64LeafUsesFpOffP(_ xs: Any?, _ off: Any?) -> Any? {
 
 /// AArch64 MIR clone of a unified leaf body with optional RA spill unframing, Wave 4A-3 `stk-desc` (or `#(stk-ro homes ro-lbls)`).
 func xaBeA64LeafCloneUEx(_ ir: Any?, _ flbl: Any?, _ cSym: Any?, _ fixr: Any?, _ ngpr: Any?, _ nfpr: Any?, _ retTy: Any?, _ csP: Any?, _ memP: Any?, _ spillP: Any?, _ stkDesc0: Any?) -> Any? {
-    let srp = (vecp(stkDesc0) && Int64(stkDesc0.count) == 3 && stkDesc0[0] == "stk-ro")
+    let srp = (vecp(stkDesc0) && Int64(stkDesc0.count) >= 3 && stkDesc0[0] == "stk-ro")
     let stkDesc = (srp != nil ? stkDesc0[1] : stkDesc0)
     let roLbls = (srp != nil ? stkDesc0[2] : nil)
-    let bail = xaBeLeafBailLbl(cSym)
+    let roErrP = (srp != nil && Int64(stkDesc0.count) >= 4 && stkDesc0[3] != nil)
+    let bail = xaBeLeafBailPair(cSym, roErrP)
     let stkP = pairp(stkDesc)
     let roP = (mapp(roLbls) && Int64(roLbls.count) > 0)
     let rest0 = ((pairp(ir) && ir.0 == ["lbl", flbl]) ? xaBeA64LeafStripDbg(ir.1, nil) : "fail")
@@ -948,7 +861,14 @@ func xaBeA64LeafCloneUEx(_ ir: Any?, _ flbl: Any?, _ cSym: Any?, _ fixr: Any?, _
             body,
             0,
             [:],
-            ([:].merging([String(flbl): true]) { _, new in new }).merging([bail: true]) { _, new in new }
+            ({
+                let r0 = [:].merging([String(flbl): true]) { _, new in new }
+                if pairp(bail) {
+                    return (r0.merging([bail.0: true]) { _, new in new }).merging([bail.1: true]) { _, new in new }
+                } else {
+                    return r0.merging([bail: true]) { _, new in new }
+                }
+            }())
         )
         let code = xaAirListToVec(body)
         let amask = xaBeA64LeafGmask(csP)
@@ -1008,7 +928,7 @@ func xaBeA64LeafCloneUEx(_ ir: Any?, _ flbl: Any?, _ cSym: Any?, _ fixr: Any?, _
 func xaBeA64LeafBailRefs(_ xs: Any?, _ bail: Any?, _ n: Any?) -> Any? {
     if xs == nil {
         return n
-    } else if xaBeLeafMirBrLbl(xs.0, "aarch64") == bail {
+    } else if (xaBeLeafBailAnyP(xaBeLeafMirBrLbl(xs.0, "aarch64"), bail)) != nil {
         return xaBeA64LeafBailRefs(xs.1, bail, n + 1)
     } else {
         return xaBeA64LeafBailRefs(xs.1, bail, n)
@@ -1018,80 +938,15 @@ func xaBeA64LeafBailRefs(_ xs: Any?, _ bail: Any?, _ n: Any?) -> Any? {
 /// True when AArch64 MIR ins may write GPR r (unknown opcodes write everything).
 func xaBeA64LeafWritesP(_ ins: Any?, _ r: Any?) -> Any? {
     let op = ins.0
-    if (xaBeX64LeafInP(
-        op,
-        [
-            "lbl",
-            "nop",
-            "ret",
-            "b",
-            "bcond",
-            "cbz",
-            "cbnz",
-            "tbz",
-            "tbnz",
-            "cmp-i",
-            "cmn-i",
-            "cmp-i12",
-            "cmn-i12",
-            "tst-bm",
-            "tst-bm0",
-            "cmp-r",
-            "cmp-r-asr63",
-            "tst-r",
-            "cmp-r-lsl",
-            "cmp-r-lsr",
-            "cmp-r-asr",
-            "tst-r-lsl",
-            "tst-r-lsr",
-            "tst-r-asr",
-            "ccmp-i",
-            "fcmp-d",
-            "str-x",
-            "str-w",
-            "str-h",
-            "str-b",
-            "stur-x",
-            "stur-w",
-            "stur-h",
-            "stur-b",
-            "str-d",
-            "str-s",
-            "stur-d",
-            "stur-s",
-            "str-rx",
-            "str-rw",
-            "str-rh",
-            "str-rb",
-            "str-rd",
-            "str-rs",
-            "stp-off",
-            "fadd-d",
-            "fsub-d",
-            "fmul-d",
-            "fdiv-d",
-            "fsqrt-d",
-            "frintm-d",
-            "frintp-d",
-            "frintz-d",
-            "fmov-dd",
-            "fcvt-ds",
-            "fcvt-sd",
-            "fmadd-d",
-            "fmsub-d",
-            "fmov-dx",
-            "scvtf-dx",
-            "fcsel-d",
-            "v-movi0",
-            "fmov-di",
-            "ldr-d",
-            "ldr-s",
-            "ldur-d",
-            "ldur-s",
-            "ldr-rd",
-            "ldr-rs"
-        ]
-    )) != nil {
+    if (symbolp(op) &&
+        ({
+            switch op {
+            case "lbl", "nop", "ret", "b", "bcond", "cbz", "cbnz", "tbz", "tbnz", "cmp-i", "cmn-i", "cmp-i12", "cmn-i12", "tst-bm", "tst-bm0", "cmp-r", "cmp-r-asr63", "tst-r", "cmp-r-lsl", "cmp-r-lsr", "cmp-r-asr", "tst-r-lsl", "tst-r-lsr", "tst-r-asr", "ccmp-i", "fcmp-d", "str-x", "str-w", "str-h", "str-b", "stur-x", "stur-w", "stur-h", "stur-b", "str-d", "str-s", "stur-d", "stur-s", "str-rx", "str-rw", "str-rh", "str-rb", "str-rd", "str-rs", "stp-off", "fadd-d", "fsub-d", "fmul-d", "fdiv-d", "fsqrt-d", "frintm-d", "frintp-d", "frintz-d", "fmov-dd", "fcvt-ds", "fcvt-sd", "fmadd-d", "fmsub-d", "fmov-dx", "scvtf-dx", "fcsel-d", "v-movi0", "fmov-di", "ldr-d", "ldr-s", "ldur-d", "ldur-s", "ldr-rd", "ldr-rs":
+                return true
+            default:
+                return nil
+            }
+        }()) != nil) {
         return nil
     } else if pairp(xaBeA64LeafGw(ins)) {
         return xaBeX64LeafInP(r, xaBeA64LeafGw(ins))
@@ -2233,7 +2088,11 @@ func xaBeA64LeafFixRegsCls(_ clsList: Any?, _ tags: Any?, _ acc: Any?) -> Any? {
             tags.1,
             ({
                 if (nth(1, e) == "gpr" &&
-                    (member(tg, ["tagged-61-signed", "tagged-60-unsigned", "tagged-56-ptr", "raw-i32", "raw-u32"])) != nil) {
+                    (tg == "tagged-61-signed" ||
+                        tg == "tagged-60-unsigned" ||
+                        tg == "tagged-56-ptr" ||
+                        tg == "raw-i32" ||
+                        tg == "raw-u32")) {
                     return (nth(2, e), acc)
                 } else {
                     return acc
@@ -2397,8 +2256,10 @@ func xaBeA64LeafUCompilePlan(_ lfn: Any?, _ flbl: Any?, _ cSym: Any?, _ raTgt: A
     let p0 = (rp != nil ? nth(1, plan) : plan)
     let rns = (rp != nil ? nth(2, plan) : nil)
     let ro = (rp != nil ? nth(3, plan) : nil)
+    let rbl = ((rp != nil && xaListLen(plan) > 4) ? nth(4, plan) : nil)
     let fm = [:].merging([xaAirFnName(lfn): [flbl, ""]]) { _, new in new }
-    let dm = xaBeLeafRoAddDm(xaBeLeafCtxDataMap(cSym, p0), rns, ro)
+    let dm0 = (pairp(rbl) ? [:].merging(["xa-leaf-clone-ctx": ["leaf-ctx", cSym, xaBeLeafBailLbl(cSym), p0, ".Lleaf_bail_ro_" + cSym, rbl]]) { _, new in new } : xaBeLeafCtxDataMap(cSym, p0))
+    let dm = xaBeLeafRoAddDm(dm0, rns, ro)
     let cr = xaBeA64CompileFnWithTgtSvNhr(
         xaBeLeafNojtFn(lfn, true),
         fm,
@@ -2425,7 +2286,7 @@ func xaBeA64LeafUCompilePlan(_ lfn: Any?, _ flbl: Any?, _ cSym: Any?, _ raTgt: A
 
 /// Clone + independent MIR checks: division witness proof FIRST (proving zero divide-by-zero), then prefix
 /// classification for Tier 2 (verified non-trapping sdiv/udiv stay replayable in PRE).
-/// Returns `#(body tier used-cs spill h stk-desc div-ok ra-s)` with every division identity tag stripped, or nil.
+/// Returns `#(body tier used-cs spill h stk-desc div-ok ra-s mem-p ro-err-p)` with every division identity tag stripped, or nil.
 func xaBeA64LeafUCloneCheckedEx(_ irH: Any?, _ flbl: Any?, _ cSym: Any?, _ fixr: Any?, _ ngpr: Any?, _ nfpr: Any?, _ retTy: Any?, _ csP: Any?, _ memP: Any?, _ spillP: Any?, _ wits: Any?) -> Any? {
     let r3p = (pairp(irH) && irH.0 == "ir-ro")
     let ir = ({
@@ -2447,7 +2308,9 @@ func xaBeA64LeafUCloneCheckedEx(_ irH: Any?, _ flbl: Any?, _ cSym: Any?, _ fixr:
         }
     }())
     let roLbls = (r3p != nil ? nth(3, irH) : nil)
-    let sd = (roLbls != nil ? ["stk-ro", homes, roLbls] : homes)
+    let roErrP = xaBeLeafWitsRoErrBlks(wits) != nil
+    let sd = ((roLbls != nil || roErrP != nil) ? ["stk-ro", homes, roLbls, roErrP] : homes)
+    let bail = xaBeLeafBailPair(cSym, roErrP)
     let r = (ir == nil ? nil : xaBeA64LeafCloneUEx(ir, flbl, cSym, fixr, ngpr, nfpr, retTy, csP, memP, spillP, sd))
     let raS = ((r != nil && Int64(r.count) > 5) ? r[5] : 0)
     let divOk = (r != nil && (xaBeA64LeafDivOkSP(r[0], wits, fixr, raS)) != nil)
@@ -2456,17 +2319,20 @@ func xaBeA64LeafUCloneCheckedEx(_ irH: Any?, _ flbl: Any?, _ cSym: Any?, _ fixr:
     if (divOk != nil &&
         (pairp(homes) ||
             r[1] == 1 ||
-            (xaBeLeafPrefixOkEx2P(
+            (xaBeLeafPrefixOkEx3P(
                 xaAirListToVec(r[0]),
                 "aarch64",
-                xaBeLeafBailLbl(cSym),
+                bail,
                 nil,
                 pflo,
                 pfhi,
                 nil,
-                true
+                true,
+                memP,
+                raS,
+                roErrP
             )) != nil)) {
-        return [xaBeLeafStripDivTags(r[0], nil), r[1], r[2], r[3], r[4], homes, true, raS]
+        return [xaBeLeafStripDivTags(r[0], nil), r[1], r[2], r[3], r[4], homes, true, raS, memP, roErrP]
     } else {
         return nil
     }
@@ -2547,13 +2413,14 @@ func xaBeA64LeafUTryTdOptU(_ d: Any?, _ flbl: Any?, _ idx: Any?, _ td: Any?, _ u
             let mdata = xaBeLeafIdxModData(idx)
             let ro = xaBeLeafMdRo(mdata)
             let roNames = xaBeLeafFnRoLbls(lfn, mdata)
+            let roErrLbls = xaBeLeafRoErrMirLbls(lfn, xaBeLeafWitsRoErrBlks(wits))
             let fplan0 = ["leaf-c-abi", clsList, tags, (td == nil ? xaTgtLookup("aarch64-linux") : td)]
-            let fplan = (pairp(roNames) ? ["plan-ro", fplan0, roNames, ro] : fplan0)
+            let fplan = ((pairp(roNames) || pairp(roErrLbls)) ? ["plan-ro", fplan0, roNames, ro, roErrLbls] : fplan0)
             let plan = ({
                 if hasStkP != nil {
                     return fplan
-                } else if pairp(roNames) {
-                    return ["plan-ro", nil, roNames, ro]
+                } else if (pairp(roNames) || pairp(roErrLbls)) {
+                    return ["plan-ro", nil, roNames, ro, roErrLbls]
                 } else {
                     return nil
                 }
@@ -2641,51 +2508,48 @@ func xaBeA64LeafUAssemble(_ cSym: Any?, _ ps: Any?, _ r: Any?, _ tags: Any?, _ s
     let delta = h - (csBytes + (8 * ns))
     let body0 = r[0]
     let body1 = ((spill > 0 && n <= 4080) ? xaBeA64LeafRemapSpills(body0, delta, raS, n, nil) : body0)
-    let stkDesc = ({
-        if hasStkP != nil {
-            return xaBeLeafRemapStkDescBodyEx(
-                r[5],
-                delta,
-                body0,
-                "aarch64",
-                16,
-                (rawP != nil ? xaBeLeafBailLbl(cSym) : nil)
-            )
-        } else {
-            return nil
-        }
-    }())
     let flo = 0 - n
     let fhi = 0 - (csBytes + (8 * ns))
     let divOk = (Int64(r.count) > 6 && r[6] != nil)
+    let memM = (Int64(r.count) > 8 ? r[8] : nil)
+    let roErrP = (Int64(r.count) > 9 && r[9] != nil)
+    let bail = xaBeLeafBailPair(cSym, roErrP)
+    let stkDesc = (hasStkP != nil ? xaBeLeafRemapStkDescBodyEx(r[5], delta, body0, "aarch64", 16, (rawP != nil ? bail : nil)) : nil)
     let stkOk = ({
         if hasStkP != nil {
             return (xaBeLeafDescFramedP(desc) != nil &&
                 (xaBeLeafStkDescMatchesClsP(stkDesc, stkCls, tags)) != nil &&
-                (xaBeLeafPrefixOkEx2P(
+                (xaBeLeafPrefixOkEx3P(
                     xaAirListToVec(body1),
                     "aarch64",
-                    (rawP != nil ? xaBeLeafBailLbl(cSym) : nil),
+                    (rawP != nil ? bail : nil),
                     stkDesc,
                     flo,
                     fhi,
                     nil,
-                    divOk
+                    divOk,
+                    memM,
+                    n,
+                    roErrP
                 )) != nil)
         } else {
             return (!(rawP != nil && n > 256) ||
-                (xaBeLeafPrefixOkEx2P(
+                (xaBeLeafPrefixOkEx3P(
                     xaAirListToVec(body1),
                     "aarch64",
-                    xaBeLeafBailLbl(cSym),
+                    bail,
                     nil,
                     flo,
                     fhi,
                     nil,
-                    divOk
+                    divOk,
+                    memM,
+                    n,
+                    roErrP
                 )) != nil)
         }
     }())
+    let body2 = ((stkOk != nil && roErrP != nil) ? xaBeLeafMergeRoBail(body1, "aarch64", xaBeLeafBailLbl(cSym), ".Lleaf_bail_ro_" + cSym, nil) : body1)
     let pack = ({
         if !(rawP != nil) {
             return nil
@@ -2695,7 +2559,7 @@ func xaBeA64LeafUAssemble(_ cSym: Any?, _ ps: Any?, _ r: Any?, _ tags: Any?, _ s
             return reverse(xaBeA64LeafTagArgs(eps, 0, nil))
         }
     }())
-    let fast = (n <= 4080 ? xaBeA64LeafFastBody(cSym, body1, desc, tier, pack) : nil)
+    let fast = (n <= 4080 ? xaBeA64LeafFastBody(cSym, body2, desc, tier, pack) : nil)
     if (n <= 4080 &&
         stkOk != nil &&
         (xaBeLeafDescOkP(desc, tier)) != nil &&

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 267 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 268 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1100,10 +1100,16 @@ func xaBeLeafIvCmpEval(op any, x any, y any) any {
 
 // True when op is an integer compare the domain refines.
 func xaBeLeafIvCmpOpP(op any) any {
-	return xaBeX64LeafInP(
-		op,
-		[]any{"l.eq", "l.ne", "l.lt", "l.le", "l.gt", "l.ge", "l.ult", "l.ule", "l.ugt", "l.uge"},
-	)
+	return (alEqual(op, "l.eq") ||
+		alEqual(op, "l.ne") ||
+		alEqual(op, "l.lt") ||
+		alEqual(op, "l.le") ||
+		alEqual(op, "l.gt") ||
+		alEqual(op, "l.ge") ||
+		alEqual(op, "l.ult") ||
+		alEqual(op, "l.ule") ||
+		alEqual(op, "l.ugt") ||
+		alEqual(op, "l.uge"))
 }
 
 // Collect `(slot name args)` for every block reference of terminator `tm` (slot 0 jump, 1/2 br true/false, 3.. switch).
@@ -2023,6 +2029,71 @@ func xaBeLeafIvRoLoad(st any, env any, cfg any, op any, dty any, as any) any {
 	}
 }
 
+// Exact round-trip identity `(l.sext|l.zext i64 (l.trunc i8|i16|i32 x)) == x` when `x`'s proven interval fits width `w`.
+func xaBeLeafIvTruncIdP(st any, env any, cfg any, se any, x any) any {
+	sn := func() any { if (pairp(se) && alEq(alHead(se), alSym("var"))) { return nth(1, se) }; return nil }()
+	xn := func() any { if (pairp(x) && alEq(alHead(x), alSym("var"))) { return nth(1, x) }; return nil }()
+	si := func() any { if (alTruthy(sn) && alTruthy(xn)) { return xaBeLeafIvDef(cfg, sn) }; return nil }()
+	sop := func() any { if alTruthy(si) { return alStr(xaAirInstOp(si)) }; return "" }()
+	sas := func() any { if alTruthy(si) { return xaAirInstArgs(si) }; return nil }()
+	tn := func() any {
+		if ((alEqual(sop, "l.sext") || alEqual(sop, "l.zext")) &&
+			(xaListLen(sas) == 2) &&
+			pairp(nth(0, sas)) &&
+			alEq(alHead(nth(0, sas)), alSym("imm-type")) &&
+			alEqual(alStr(nth(1, nth(0, sas))), "i64") &&
+			pairp(nth(1, sas)) &&
+			alEq(alHead(nth(1, sas)), alSym("var"))) {
+			return nth(1, nth(1, sas))
+		} else {
+			return nil
+		}
+	}()
+	ti := func() any { if alTruthy(tn) { return xaBeLeafIvDef(cfg, tn) }; return nil }()
+	tas := func() any { if (alTruthy(ti) && alEqual(alStr(xaAirInstOp(ti)), "l.trunc")) { return xaAirInstArgs(ti) }; return nil }()
+	wty := func() any {
+		if ((xaListLen(tas) == 2) &&
+			pairp(nth(0, tas)) &&
+			alEq(alHead(nth(0, tas)), alSym("imm-type")) &&
+			pairp(nth(1, tas)) &&
+			alEq(alHead(nth(1, tas)), alSym("var")) &&
+			alEqual(nth(1, nth(1, tas)), xn)) {
+			return alStr(nth(1, nth(0, tas)))
+		} else {
+			return ""
+		}
+	}()
+	av := func() any { if (alLen(wty) > 0) { return xaBeLeafIvOpvEnv(st, env, x) }; return nil }()
+	return alAnd(
+		vecp(av),
+		func() any {
+			return func() any {
+				if alEqual(sop, "l.sext") {
+					if alEqual(wty, "i8") {
+						return ((xaBeLeafIvLo(av) >= -128) && (xaBeLeafIvHi(av) <= 127))
+					} else if alEqual(wty, "i16") {
+						return ((xaBeLeafIvLo(av) >= -32768) && (xaBeLeafIvHi(av) <= 32767))
+					} else if alEqual(wty, "i32") {
+						return ((xaBeLeafIvLo(av) >= -2147483648) && (xaBeLeafIvHi(av) <= 2147483647))
+					} else {
+						return nil
+					}
+				} else {
+					if alEqual(wty, "i8") {
+						return (xaBeLeafIvUhi(av) <= 255)
+					} else if alEqual(wty, "i16") {
+						return (xaBeLeafIvUhi(av) <= 65535)
+					} else if alEqual(wty, "i32") {
+						return (xaBeLeafIvUhi(av) <= 4294967295)
+					} else {
+						return nil
+					}
+				}
+			}()
+		},
+	)
+}
+
 // Abstract result of one instruction under env: a list of `('av key AV)` / `('bc name const)` facts.
 func xaBeLeafIvInstEval(st any, env any, ins any) any {
 	cfg := alGet(st, "cfg")
@@ -2074,11 +2145,26 @@ func xaBeLeafIvInstEval(st any, env any, ins any) any {
 		if (alTruthy(xaBeLeafIvCmpOpP(op)) &&
 			alEqual(xaBeLeafIvOty(cfg, oa), "i64") &&
 			alEqual(xaBeLeafIvOty(cfg, ob), "i64")) {
+			c0 := xaBeLeafIvCmpEval(op, xaBeLeafIvOpvEnv(st, env, oa), xaBeLeafIvOpvEnv(st, env, ob))
 			return []any{
 				[]any{
 					alSym("bc"),
 					d0,
-					xaBeLeafIvCmpEval(op, xaBeLeafIvOpvEnv(st, env, oa), xaBeLeafIvOpvEnv(st, env, ob)),
+					func() any {
+						if alTruthy(c0) {
+							return c0
+						} else if ((alEqual(op, "l.eq") || alEqual(op, "l.ne")) &&
+							(alTruthy(xaBeLeafIvTruncIdP(st, env, cfg, oa, ob)) ||
+								alTruthy(xaBeLeafIvTruncIdP(st, env, cfg, ob, oa)))) {
+							if alEqual(op, "l.eq") {
+								return alSym("true")
+							} else {
+								return alSym("false")
+							}
+						} else {
+							return nil
+						}
+					}(),
 				},
 			}
 		} else {
@@ -2096,13 +2182,19 @@ func xaBeLeafIvInstEval(st any, env any, ins any) any {
 				alSym("av"),
 				d0,
 				func() any {
-					if alEqual(sym, "rt_ffi_find_byte") {
+					if (alEqual(sym, "rt_ffi_find_byte") ||
+						alEqual(sym, "rt_ffi_read_leb128_to") ||
+						alEqual(sym, "rt_ffi_read_zigzag_to") ||
+						alEqual(sym, "rt_ffi_write_leb128") ||
+						alEqual(sym, "rt_ffi_write_zigzag")) {
 						return xaBeLeafIvSv(true, -8, 2147483648, true)
 					} else if alEqual(sym, "rt_ffi_crc32c") {
 						return xaBeLeafIvSv(true, 0, 34359738360, true)
 					} else if (alEqual(sym, "rt_ffi_memset") ||
 						alEqual(sym, "rt_ffi_memcpy") ||
-						alEqual(sym, "rt_ffi_copy_at")) {
+						alEqual(sym, "rt_ffi_copy_at") ||
+						alEqual(sym, "rt_ffi_skip_json_ws") ||
+						alEqual(sym, "rt_ffi_find_json_special")) {
 						return xaBeLeafIvSv(true, 0, 2147483648, true)
 					} else {
 						return xaBeLeafIvTop()
@@ -4145,15 +4237,11 @@ func xaBeLeafIvMatchLoop(cfg any, idom any, h any, backs any, ents any) any {
 	ci := func() any { if alTruthy(cv) { return xaBeLeafIvDef(cfg, cv) }; return nil }()
 	op0 := func() any { if alTruthy(ci) { return alStr(xaAirInstOp(ci)) }; return "" }()
 	as := func() any { if alTruthy(ci) { return xaAirInstArgs(ci) }; return nil }()
-	ordP := alAnd(
-		xaBeX64LeafInP(op0, []any{"l.lt", "l.le", "l.gt", "l.ge"}),
-		func() any {
-			return (pairp(as) &&
-				pairp(alTail(as)) &&
-				alEqual(xaBeLeafIvOty(cfg, alHead(as)), "i64") &&
-				alEqual(xaBeLeafIvOty(cfg, nth(1, as)), "i64"))
-		},
-	)
+	ordP := ((alEqual(op0, "l.lt") || alEqual(op0, "l.le") || alEqual(op0, "l.gt") || alEqual(op0, "l.ge")) &&
+		pairp(as) &&
+		pairp(alTail(as)) &&
+		alEqual(xaBeLeafIvOty(cfg, alHead(as)), "i64") &&
+		alEqual(xaBeLeafIvOty(cfg, nth(1, as)), "i64"))
 	m0 := func() any { if alTruthy(ordP) { return xaBeLeafIvHdrPhi(cfg, ps, pass, alHead(as)) }; return nil }()
 	m1 := func() any { if (alTruthy(ordP) && (m0 == nil)) { return xaBeLeafIvHdrPhi(cfg, ps, pass, nth(1, as)) }; return nil }()
 	flip := ((m0 == nil) && (!(m1 == nil)))

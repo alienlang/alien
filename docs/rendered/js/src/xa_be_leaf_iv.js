@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 267 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 268 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -861,9 +861,27 @@ function xaBeLeafIvCmpEval(op, x, y) {
 
 /** True when op is an integer compare the domain refines. */
 function xaBeLeafIvCmpOpP(op) {
-  return xaBeX64LeafInP(
-    op,
-    ["l.eq", "l.ne", "l.lt", "l.le", "l.gt", "l.ge", "l.ult", "l.ule", "l.ugt", "l.uge"]
+  return (
+    al_equal(op, "l.eq") ||
+    (
+      al_equal(op, "l.ne") ||
+      (
+        al_equal(op, "l.lt") ||
+        (
+          al_equal(op, "l.le") ||
+          (
+            al_equal(op, "l.gt") ||
+            (
+              al_equal(op, "l.ge") ||
+              (
+                al_equal(op, "l.ult") ||
+                (al_equal(op, "l.ule") || (al_equal(op, "l.ugt") || al_equal(op, "l.uge")))
+              )
+            )
+          )
+        )
+      )
+    )
   );
 }
 
@@ -1703,6 +1721,48 @@ function xaBeLeafIvRoLoad(st, env, cfg, op, dty, as) {
   }
 }
 
+/** Exact round-trip identity `(l.sext|l.zext i64 (l.trunc i8|i16|i32 x)) == x` when `x`'s proven interval fits width `w`. */
+function xaBeLeafIvTruncIdP(st, env, cfg, se, x) {
+  const sn = ((pairp(se) && al_eq(head(se), sym("var"))) ? nth(1n, se) : null);
+  const xn = ((pairp(x) && al_eq(head(x), sym("var"))) ? nth(1n, x) : null);
+  const si = ((al_truthy(sn) && al_truthy(xn)) ? xaBeLeafIvDef(cfg, sn) : null);
+  const sop = (al_truthy(si) ? al_str(xaAirInstOp(si)) : "");
+  const sas = (al_truthy(si) ? xaAirInstArgs(si) : null);
+  const tn = (
+    ((al_equal(sop, "l.sext") || al_equal(sop, "l.zext")) &&
+      (xaListLen(sas) === 2n) &&
+      pairp(nth(0n, sas)) &&
+      al_eq(head(nth(0n, sas)), sym("imm-type")) &&
+      al_equal(al_str(nth(1n, nth(0n, sas))), "i64") &&
+      pairp(nth(1n, sas)) &&
+      al_eq(head(nth(1n, sas)), sym("var")))
+      ? nth(1n, nth(1n, sas))
+      : null
+  );
+  const ti = (al_truthy(tn) ? xaBeLeafIvDef(cfg, tn) : null);
+  const tas = ((al_truthy(ti) && al_equal(al_str(xaAirInstOp(ti)), "l.trunc")) ? xaAirInstArgs(ti) : null);
+  const wty = (
+    ((xaListLen(tas) === 2n) &&
+      pairp(nth(0n, tas)) &&
+      al_eq(head(nth(0n, tas)), sym("imm-type")) &&
+      pairp(nth(1n, tas)) &&
+      al_eq(head(nth(1n, tas)), sym("var")) &&
+      al_equal(nth(1n, nth(1n, tas)), xn))
+      ? al_str(nth(1n, nth(0n, tas)))
+      : ""
+  );
+  const av = ((al_len(wty) > 0n) ? xaBeLeafIvOpvEnv(st, env, x) : null);
+  return (
+    vecp(av)
+      ? (
+        al_equal(sop, "l.sext")
+          ? (al_equal(wty, "i8") ? (al_bool((xaBeLeafIvLo(av) >= -128n)) && al_bool((xaBeLeafIvHi(av) <= 127n))) : (al_equal(wty, "i16") ? (al_bool((xaBeLeafIvLo(av) >= -32768n)) && al_bool((xaBeLeafIvHi(av) <= 32767n))) : (al_equal(wty, "i32") ? (al_bool((xaBeLeafIvLo(av) >= -2147483648n)) && al_bool((xaBeLeafIvHi(av) <= 2147483647n))) : null)))
+          : (al_equal(wty, "i8") ? al_bool((xaBeLeafIvUhi(av) <= 255n)) : (al_equal(wty, "i16") ? al_bool((xaBeLeafIvUhi(av) <= 65535n)) : (al_equal(wty, "i32") ? al_bool((xaBeLeafIvUhi(av) <= 4294967295n)) : null)))
+      )
+      : null
+  );
+}
+
 /** Abstract result of one instruction under env: a list of `('av key AV)` / `('bc name const)` facts. */
 function xaBeLeafIvInstEval(st, env, ins) {
   const cfg = (st.get("cfg") ?? null);
@@ -1748,7 +1808,16 @@ function xaBeLeafIvInstEval(st, env, ins) {
     if ((al_truthy(xaBeLeafIvCmpOpP(op)) &&
       al_equal(xaBeLeafIvOty(cfg, oa), "i64") &&
       al_equal(xaBeLeafIvOty(cfg, ob), "i64"))) {
-      return [[sym("bc"), d0, xaBeLeafIvCmpEval(op, xaBeLeafIvOpvEnv(st, env, oa), xaBeLeafIvOpvEnv(st, env, ob))]];
+      const c0 = xaBeLeafIvCmpEval(op, xaBeLeafIvOpvEnv(st, env, oa), xaBeLeafIvOpvEnv(st, env, ob));
+      return [
+        [
+          sym("bc"),
+          d0,
+          (al_truthy(c0) ? c0 : (((al_equal(op, "l.eq") || al_equal(op, "l.ne")) &&
+            (al_truthy(xaBeLeafIvTruncIdP(st, env, cfg, oa, ob)) ||
+              al_truthy(xaBeLeafIvTruncIdP(st, env, cfg, ob, oa)))) ? (al_equal(op, "l.eq") ? sym("true") : sym("false")) : null))
+        ]
+      ];
     } else {
       return [[sym("bc"), d0, null]];
     }
@@ -1763,9 +1832,15 @@ function xaBeLeafIvInstEval(st, env, ins) {
       [
         sym("av"),
         d0,
-        (al_equal(sym_2, "rt_ffi_find_byte") ? xaBeLeafIvSv(true, -8n, 2147483648n, true) : (al_equal(sym_2, "rt_ffi_crc32c") ? xaBeLeafIvSv(true, 0n, 34359738360n, true) : ((al_equal(sym_2, "rt_ffi_memset") ||
+        ((al_equal(sym_2, "rt_ffi_find_byte") ||
+          al_equal(sym_2, "rt_ffi_read_leb128_to") ||
+          al_equal(sym_2, "rt_ffi_read_zigzag_to") ||
+          al_equal(sym_2, "rt_ffi_write_leb128") ||
+          al_equal(sym_2, "rt_ffi_write_zigzag")) ? xaBeLeafIvSv(true, -8n, 2147483648n, true) : (al_equal(sym_2, "rt_ffi_crc32c") ? xaBeLeafIvSv(true, 0n, 34359738360n, true) : ((al_equal(sym_2, "rt_ffi_memset") ||
           al_equal(sym_2, "rt_ffi_memcpy") ||
-          al_equal(sym_2, "rt_ffi_copy_at")) ? xaBeLeafIvSv(true, 0n, 2147483648n, true) : xaBeLeafIvTop())))
+          al_equal(sym_2, "rt_ffi_copy_at") ||
+          al_equal(sym_2, "rt_ffi_skip_json_ws") ||
+          al_equal(sym_2, "rt_ffi_find_json_special")) ? xaBeLeafIvSv(true, 0n, 2147483648n, true) : xaBeLeafIvTop())))
       ]
     ];
   } else if ((al_equal(op, "l.select") && (!(al_equal(dty, "i64") || al_equal(dty, "val"))))) {
@@ -3576,18 +3651,20 @@ function xaBeLeafIvMatchLoop(cfg, idom, h, backs, ents) {
   const op0 = (al_truthy(ci) ? al_str(xaAirInstOp(ci)) : "");
   const as = (al_truthy(ci) ? xaAirInstArgs(ci) : null);
   const ordP = (
-    al_truthy(xaBeX64LeafInP(op0, ["l.lt", "l.le", "l.gt", "l.ge"]))
-      ? (
-        pairp(as) &&
+    (
+      al_equal(op0, "l.lt") ||
+      (al_equal(op0, "l.le") || (al_equal(op0, "l.gt") || al_equal(op0, "l.ge")))
+    ) &&
+    (
+      pairp(as) &&
+      (
+        pairp(tail(as)) &&
         (
-          pairp(tail(as)) &&
-          (
-            al_equal(xaBeLeafIvOty(cfg, head(as)), "i64") &&
-            al_equal(xaBeLeafIvOty(cfg, nth(1n, as)), "i64")
-          )
+          al_equal(xaBeLeafIvOty(cfg, head(as)), "i64") &&
+          al_equal(xaBeLeafIvOty(cfg, nth(1n, as)), "i64")
         )
       )
-      : null
+    )
   );
   const m0 = (al_truthy(ordP) ? xaBeLeafIvHdrPhi(cfg, ps, pass, head(as)) : null);
   const m1 = ((al_truthy(ordP) && (m0 === null)) ? xaBeLeafIvHdrPhi(cfg, ps, pass, nth(1n, as)) : null);

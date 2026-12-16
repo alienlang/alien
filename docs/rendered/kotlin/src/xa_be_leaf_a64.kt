@@ -403,10 +403,11 @@ fun xaBeA64LeafFpXfer(ins: Any?, s: Any?, amask: Any?, mo: Any?): Any? {
                             (tg == "raw-bool" && op == "ldr-b") -> {
                                 return xaBeA64LeafXfer(ins, s, 4L, null, null, null, "g", null, 0L, amask)
                             }
-                            ((member(
-                                    tg,
-                                    listOf("raw-u64-mod", "tagged-61-signed", "tagged-60-unsigned", "tagged-56-ptr", "raw-ptr56")
-                                )) != null &&
+                            ((tg == "raw-u64-mod" ||
+                                    tg == "tagged-61-signed" ||
+                                    tg == "tagged-60-unsigned" ||
+                                    tg == "tagged-56-ptr" ||
+                                    tg == "raw-ptr56") &&
                                 op == "ldr-x") -> {
                                 return xaBeA64LeafXfer(ins, s, 4L, null, null, null, "g", null, 0L, amask)
                             }
@@ -619,7 +620,7 @@ fun xaBeA64LeafUWalk(code: Any?, labels: Any?, wl: Any?, seen: Any?, retTy: Any?
                 val op = ins.first
                 val bp = xaBeA64LeafBranchPos(op)
                 val lbl = if (bp != null) nth(bp, ins) else null
-                val bailP = (bp != null && lbl == bail)
+                val bailP = (bp != null && (xaBeLeafBailAnyP(lbl, bail)) != null)
                 val next = xaBeA64LeafUMins(ins, s, amask, memP)
                 val target = if (bp != null && !(bailP != null)) labels[lbl] else null
                 val seen1 = (seen + (pc to s))
@@ -674,8 +675,8 @@ fun xaBeA64LeafUEmit(code: Any?, i: Any?, labels: Any?, seen: Any?, pfx: Any?, b
                 pos == null -> {
                     null
                 }
-                raw == bail -> {
-                    bail
+                (xaBeLeafBailAnyP(raw, bail)) != null -> {
+                    raw
                 }
                 else -> {
                     xaBeA64LeafLabel(pfx, labels[raw])
@@ -739,25 +740,17 @@ fun xaBeA64LeafGw(ins: Any?): Any? {
         op == "ldp-off" -> {
             return listOf(nth(1L, ins), nth(2L, ins))
         }
-        (xaBeX64LeafInP(
-            op,
-            listOf(
-                "movz", "movn", "movk", "mov-rr", "neg-r", "mvn-r", "clz", "rbit", "rev",
-                "rev32", "add-i", "sub-i", "add-i12", "sub-i12", "ror-i32", "ror-i64",
-                "ubfm", "sbfm", "and-bm", "orr-bm", "eor-bm", "and-bm0", "orr-bm0",
-                "eor-bm0", "add-r", "sub-r", "and-r", "bic-r", "orr-r", "orn-r", "eor-r",
-                "mul", "smulh", "umulh", "lslv", "lsrv", "asrv", "rorv", "rorv32", "sdiv",
-                "udiv", "madd", "msub", "add-r-lsl", "add-r-lsr", "add-r-asr", "sub-r-lsl",
-                "sub-r-lsr", "sub-r-asr", "and-r-lsl", "and-r-lsr", "and-r-asr",
-                "orr-r-lsl", "orr-r-lsr", "orr-r-asr", "eor-r-lsl", "eor-r-lsr",
-                "eor-r-asr", "adds-r", "subs-r", "adds-i", "subs-i", "adds-i12", "subs-i12",
-                "csel", "csinc", "csinv", "csneg", "cset", "adr-ldr-x", "adr-lbl-add",
-                "fmov-xd", "ldr-x", "ldr-w", "ldrsw-x", "ldr-h", "ldrsh-x", "ldr-b",
-                "ldrsb-x", "ldur-x", "ldur-w", "ldursw-x", "ldur-h", "ldursh-x", "ldur-b",
-                "ldursb-x", "ldr-rx", "ldr-rw", "ldr-rh", "ldr-rb", "ldrsw-rx", "ldrsh-rx",
-                "ldrsb-rx"
-            )
-        )) != null -> {
+        (symbolp(op) &&
+            (run {
+                when (op) {
+                    "movz", "movn", "movk", "mov-rr", "neg-r", "mvn-r", "clz", "rbit", "rev", "rev32", "add-i", "sub-i", "add-i12", "sub-i12", "ror-i32", "ror-i64", "ubfm", "sbfm", "and-bm", "orr-bm", "eor-bm", "and-bm0", "orr-bm0", "eor-bm0", "add-r", "sub-r", "and-r", "bic-r", "orr-r", "orn-r", "eor-r", "mul", "smulh", "umulh", "lslv", "lsrv", "asrv", "rorv", "rorv32", "sdiv", "udiv", "madd", "msub", "add-r-lsl", "add-r-lsr", "add-r-asr", "sub-r-lsl", "sub-r-lsr", "sub-r-asr", "and-r-lsl", "and-r-lsr", "and-r-asr", "orr-r-lsl", "orr-r-lsr", "orr-r-asr", "eor-r-lsl", "eor-r-lsr", "eor-r-asr", "adds-r", "subs-r", "adds-i", "subs-i", "adds-i12", "subs-i12", "csel", "csinc", "csinv", "csneg", "cset", "adr-ldr-x", "adr-lbl-add", "fmov-xd", "ldr-x", "ldr-w", "ldrsw-x", "ldr-h", "ldrsh-x", "ldr-b", "ldrsb-x", "ldur-x", "ldur-w", "ldursw-x", "ldur-h", "ldursh-x", "ldur-b", "ldursb-x", "ldr-rx", "ldr-rw", "ldr-rh", "ldr-rb", "ldrsw-rx", "ldrsh-rx", "ldrsb-rx" -> {
+                        true
+                    }
+                    else -> {
+                        null
+                    }
+                }
+            }) != null) -> {
             return listOf(nth(1L, ins))
         }
         else -> {
@@ -1013,10 +1006,11 @@ fun xaBeA64LeafUsesFpOffP(xs: Any?, off: Any?): Any? {
 
 // AArch64 MIR clone of a unified leaf body with optional RA spill unframing, Wave 4A-3 `stk-desc` (or `#(stk-ro homes ro-lbls)`).
 fun xaBeA64LeafCloneUEx(ir: Any?, flbl: Any?, cSym: Any?, fixr: Any?, ngpr: Any?, nfpr: Any?, retTy: Any?, csP: Any?, memP: Any?, spillP: Any?, stkDesc0: Any?): Any? {
-    val srp = (vecp(stkDesc0) && stkDesc0.size == 3L && stkDesc0[0] == "stk-ro")
+    val srp = (vecp(stkDesc0) && stkDesc0.size >= 3L && stkDesc0[0] == "stk-ro")
     val stkDesc = if (srp != null) stkDesc0[1] else stkDesc0
     val roLbls = if (srp != null) stkDesc0[2] else null
-    val bail = xaBeLeafBailLbl(cSym)
+    val roErrP = (srp != null && stkDesc0.size >= 4L && stkDesc0[3] != null)
+    val bail = xaBeLeafBailPair(cSym, roErrP)
     val stkP = pairp(stkDesc)
     val roP = (mapp(roLbls) && roLbls.size > 0L)
     val rest0 = if (pairp(ir) && ir.first == listOf("lbl", flbl)) xaBeA64LeafStripDbg(ir.second, null) else "fail"
@@ -1044,7 +1038,14 @@ fun xaBeA64LeafCloneUEx(ir: Any?, flbl: Any?, cSym: Any?, fixr: Any?, ngpr: Any?
             body,
             0L,
             emptyMap(),
-            ((emptyMap() + (flbl.toString() to true)) + (bail to true))
+            run {
+                val r0 = (emptyMap() + (flbl.toString() to true))
+                if (pairp(bail)) {
+                    ((r0 + (bail.first to true)) + (bail.second to true))
+                } else {
+                    (r0 + (bail to true))
+                }
+            }
         )
         val code = xaAirListToVec(body)
         val amask = xaBeA64LeafGmask(csP)
@@ -1118,7 +1119,7 @@ fun xaBeA64LeafBailRefs(xs: Any?, bail: Any?, n: Any?): Any? {
         xs == null -> {
             return n
         }
-        xaBeLeafMirBrLbl(xs.first, "aarch64") == bail -> {
+        (xaBeLeafBailAnyP(xaBeLeafMirBrLbl(xs.first, "aarch64"), bail)) != null -> {
             return xaBeA64LeafBailRefs(xs.second, bail, n + 1L)
         }
         else -> {
@@ -1131,21 +1132,17 @@ fun xaBeA64LeafBailRefs(xs: Any?, bail: Any?, n: Any?): Any? {
 fun xaBeA64LeafWritesP(ins: Any?, r: Any?): Any? {
     val op = ins.first
     when {
-        (xaBeX64LeafInP(
-            op,
-            listOf(
-                "lbl", "nop", "ret", "b", "bcond", "cbz", "cbnz", "tbz", "tbnz", "cmp-i",
-                "cmn-i", "cmp-i12", "cmn-i12", "tst-bm", "tst-bm0", "cmp-r", "cmp-r-asr63",
-                "tst-r", "cmp-r-lsl", "cmp-r-lsr", "cmp-r-asr", "tst-r-lsl", "tst-r-lsr",
-                "tst-r-asr", "ccmp-i", "fcmp-d", "str-x", "str-w", "str-h", "str-b",
-                "stur-x", "stur-w", "stur-h", "stur-b", "str-d", "str-s", "stur-d",
-                "stur-s", "str-rx", "str-rw", "str-rh", "str-rb", "str-rd", "str-rs",
-                "stp-off", "fadd-d", "fsub-d", "fmul-d", "fdiv-d", "fsqrt-d", "frintm-d",
-                "frintp-d", "frintz-d", "fmov-dd", "fcvt-ds", "fcvt-sd", "fmadd-d",
-                "fmsub-d", "fmov-dx", "scvtf-dx", "fcsel-d", "v-movi0", "fmov-di", "ldr-d",
-                "ldr-s", "ldur-d", "ldur-s", "ldr-rd", "ldr-rs"
-            )
-        )) != null -> {
+        (symbolp(op) &&
+            (run {
+                when (op) {
+                    "lbl", "nop", "ret", "b", "bcond", "cbz", "cbnz", "tbz", "tbnz", "cmp-i", "cmn-i", "cmp-i12", "cmn-i12", "tst-bm", "tst-bm0", "cmp-r", "cmp-r-asr63", "tst-r", "cmp-r-lsl", "cmp-r-lsr", "cmp-r-asr", "tst-r-lsl", "tst-r-lsr", "tst-r-asr", "ccmp-i", "fcmp-d", "str-x", "str-w", "str-h", "str-b", "stur-x", "stur-w", "stur-h", "stur-b", "str-d", "str-s", "stur-d", "stur-s", "str-rx", "str-rw", "str-rh", "str-rb", "str-rd", "str-rs", "stp-off", "fadd-d", "fsub-d", "fmul-d", "fdiv-d", "fsqrt-d", "frintm-d", "frintp-d", "frintz-d", "fmov-dd", "fcvt-ds", "fcvt-sd", "fmadd-d", "fmsub-d", "fmov-dx", "scvtf-dx", "fcsel-d", "v-movi0", "fmov-di", "ldr-d", "ldr-s", "ldur-d", "ldur-s", "ldr-rd", "ldr-rs" -> {
+                        true
+                    }
+                    else -> {
+                        null
+                    }
+                }
+            }) != null) -> {
             return null
         }
         pairp(xaBeA64LeafGw(ins)) -> {
@@ -2501,10 +2498,11 @@ fun xaBeA64LeafFixRegsCls(clsList: Any?, tags: Any?, acc: Any?): Any? {
             tags.second,
             run {
                 if (nth(1L, e) == "gpr" &&
-                    (member(
-                        tg,
-                        listOf("tagged-61-signed", "tagged-60-unsigned", "tagged-56-ptr", "raw-i32", "raw-u32")
-                    )) != null) {
+                    (tg == "tagged-61-signed" ||
+                        tg == "tagged-60-unsigned" ||
+                        tg == "tagged-56-ptr" ||
+                        tg == "raw-i32" ||
+                        tg == "raw-u32")) {
                     Pair(nth(2L, e), acc)
                 } else {
                     acc
@@ -2645,8 +2643,10 @@ fun xaBeA64LeafUCompilePlan(lfn: Any?, flbl: Any?, cSym: Any?, raTgt: Any?, plan
     val p0 = if (rp != null) nth(1L, plan) else plan
     val rns = if (rp != null) nth(2L, plan) else null
     val ro = if (rp != null) nth(3L, plan) else null
+    val rbl = if (rp != null && xaListLen(plan) > 4L) nth(4L, plan) else null
     val fm = (emptyMap() + (xaAirFnName(lfn) to listOf(flbl, "")))
-    val dm = xaBeLeafRoAddDm(xaBeLeafCtxDataMap(cSym, p0), rns, ro)
+    val dm0 = if (pairp(rbl)) (emptyMap() + ("xa-leaf-clone-ctx" to listOf("leaf-ctx", cSym, xaBeLeafBailLbl(cSym), p0, ".Lleaf_bail_ro_" + cSym, rbl))) else xaBeLeafCtxDataMap(cSym, p0)
+    val dm = xaBeLeafRoAddDm(dm0, rns, ro)
     val cr = xaBeA64CompileFnWithTgtSvNhr(
         xaBeLeafNojtFn(lfn, true),
         fm,
@@ -2673,7 +2673,7 @@ fun xaBeA64LeafUCompilePlan(lfn: Any?, flbl: Any?, cSym: Any?, raTgt: Any?, plan
 
 // Clone + independent MIR checks: division witness proof FIRST (proving zero divide-by-zero), then prefix
 // classification for Tier 2 (verified non-trapping sdiv/udiv stay replayable in PRE).
-// Returns `#(body tier used-cs spill h stk-desc div-ok ra-s)` with every division identity tag stripped, or nil.
+// Returns `#(body tier used-cs spill h stk-desc div-ok ra-s mem-p ro-err-p)` with every division identity tag stripped, or nil.
 fun xaBeA64LeafUCloneCheckedEx(irH: Any?, flbl: Any?, cSym: Any?, fixr: Any?, ngpr: Any?, nfpr: Any?, retTy: Any?, csP: Any?, memP: Any?, spillP: Any?, wits: Any?): Any? {
     val r3p = (pairp(irH) && irH.first == "ir-ro")
     val ir = run {
@@ -2703,7 +2703,9 @@ fun xaBeA64LeafUCloneCheckedEx(irH: Any?, flbl: Any?, cSym: Any?, fixr: Any?, ng
         }
     }
     val roLbls = if (r3p != null) nth(3L, irH) else null
-    val sd = if (roLbls != null) listOf("stk-ro", homes, roLbls) else homes
+    val roErrP = xaBeLeafWitsRoErrBlks(wits) != null
+    val sd = if (roLbls != null || roErrP != null) listOf("stk-ro", homes, roLbls, roErrP) else homes
+    val bail = xaBeLeafBailPair(cSym, roErrP)
     val r = if (ir == null) null else xaBeA64LeafCloneUEx(ir, flbl, cSym, fixr, ngpr, nfpr, retTy, csP, memP, spillP, sd)
     val raS = if (r != null && r.size > 5L) r[5] else 0L
     val divOk = (r != null && (xaBeA64LeafDivOkSP(r[0], wits, fixr, raS)) != null)
@@ -2712,17 +2714,20 @@ fun xaBeA64LeafUCloneCheckedEx(irH: Any?, flbl: Any?, cSym: Any?, fixr: Any?, ng
     if (divOk != null &&
         (pairp(homes) ||
             r[1] == 1L ||
-            (xaBeLeafPrefixOkEx2P(
+            (xaBeLeafPrefixOkEx3P(
                 xaAirListToVec(r[0]),
                 "aarch64",
-                xaBeLeafBailLbl(cSym),
+                bail,
                 null,
                 pflo,
                 pfhi,
                 null,
-                true
+                true,
+                memP,
+                raS,
+                roErrP
             )) != null)) {
-        return listOf(xaBeLeafStripDivTags(r[0], null), r[1], r[2], r[3], r[4], homes, true, raS)
+        return listOf(xaBeLeafStripDivTags(r[0], null), r[1], r[2], r[3], r[4], homes, true, raS, memP, roErrP)
     } else {
         return null
     }
@@ -2813,15 +2818,16 @@ fun xaBeA64LeafUTryTdOptU(d: Any?, flbl: Any?, idx: Any?, td: Any?, untagP: Any?
             val mdata = xaBeLeafIdxModData(idx)
             val ro = xaBeLeafMdRo(mdata)
             val roNames = xaBeLeafFnRoLbls(lfn, mdata)
+            val roErrLbls = xaBeLeafRoErrMirLbls(lfn, xaBeLeafWitsRoErrBlks(wits))
             val fplan0 = listOf("leaf-c-abi", clsList, tags, if (td == null) xaTgtLookup("aarch64-linux") else td)
-            val fplan = if (pairp(roNames)) listOf("plan-ro", fplan0, roNames, ro) else fplan0
+            val fplan = if (pairp(roNames) || pairp(roErrLbls)) listOf("plan-ro", fplan0, roNames, ro, roErrLbls) else fplan0
             val plan = run {
                 when {
                     hasStkP != null -> {
                         fplan
                     }
-                    pairp(roNames) -> {
-                        listOf("plan-ro", null, roNames, ro)
+                    (pairp(roNames) || pairp(roErrLbls)) -> {
+                        listOf("plan-ro", null, roNames, ro, roErrLbls)
                     }
                     else -> {
                         null
@@ -2911,51 +2917,48 @@ fun xaBeA64LeafUAssemble(cSym: Any?, ps: Any?, r: Any?, tags: Any?, stkCls: Any?
     val delta = h - (csBytes + (8L * ns))
     val body0 = r[0]
     val body1 = if (spill > 0L && n <= 4080L) xaBeA64LeafRemapSpills(body0, delta, raS, n, null) else body0
-    val stkDesc = run {
-        if (hasStkP != null) {
-            xaBeLeafRemapStkDescBodyEx(
-                r[5],
-                delta,
-                body0,
-                "aarch64",
-                16L,
-                if (rawP != null) xaBeLeafBailLbl(cSym) else null
-            )
-        } else {
-            null
-        }
-    }
     val flo = 0L - n
     val fhi = 0L - (csBytes + (8L * ns))
     val divOk = (r.size > 6L && r[6] != null)
+    val memM = if (r.size > 8L) r[8] else null
+    val roErrP = (r.size > 9L && r[9] != null)
+    val bail = xaBeLeafBailPair(cSym, roErrP)
+    val stkDesc = if (hasStkP != null) xaBeLeafRemapStkDescBodyEx(r[5], delta, body0, "aarch64", 16L, if (rawP != null) bail else null) else null
     val stkOk = run {
         if (hasStkP != null) {
             (xaBeLeafDescFramedP(desc) != null &&
                 (xaBeLeafStkDescMatchesClsP(stkDesc, stkCls, tags)) != null &&
-                (xaBeLeafPrefixOkEx2P(
+                (xaBeLeafPrefixOkEx3P(
                     xaAirListToVec(body1),
                     "aarch64",
-                    if (rawP != null) xaBeLeafBailLbl(cSym) else null,
+                    if (rawP != null) bail else null,
                     stkDesc,
                     flo,
                     fhi,
                     null,
-                    divOk
+                    divOk,
+                    memM,
+                    n,
+                    roErrP
                 )) != null)
         } else {
             (!(rawP != null && n > 256L) ||
-                (xaBeLeafPrefixOkEx2P(
+                (xaBeLeafPrefixOkEx3P(
                     xaAirListToVec(body1),
                     "aarch64",
-                    xaBeLeafBailLbl(cSym),
+                    bail,
                     null,
                     flo,
                     fhi,
                     null,
-                    divOk
+                    divOk,
+                    memM,
+                    n,
+                    roErrP
                 )) != null)
         }
     }
+    val body2 = if (stkOk != null && roErrP != null) xaBeLeafMergeRoBail(body1, "aarch64", xaBeLeafBailLbl(cSym), ".Lleaf_bail_ro_" + cSym, null) else body1
     val pack = run {
         when {
             !(rawP != null) -> {
@@ -2969,7 +2972,7 @@ fun xaBeA64LeafUAssemble(cSym: Any?, ps: Any?, r: Any?, tags: Any?, stkCls: Any?
             }
         }
     }
-    val fast = if (n <= 4080L) xaBeA64LeafFastBody(cSym, body1, desc, tier, pack) else null
+    val fast = if (n <= 4080L) xaBeA64LeafFastBody(cSym, body2, desc, tier, pack) else null
     if (n <= 4080L &&
         stkOk != null &&
         (xaBeLeafDescOkP(desc, tier)) != null &&
