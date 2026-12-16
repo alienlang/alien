@@ -139,139 +139,102 @@
 ;; `rt_w1d_hash_hnode` .. `rt_w1d_hash_cost` (7 routines), verbatim in template order.
 (def- xa-air-rt-w1d-hamt-part-01 ()
   '(
-    ;; Commutative-friendly hash accumulator over hnode trie/collision nodes. Inside a Tier-1 sandbox each node charges
-    ;; 1 + its slot count without unwinding (rt_w1d_sb_try_charge; rt_val_hash traps once the walk has stopped). Each
-    ;; node also takes 1 + its slot count hash budget units (rt_w1d_hash_take); when they do not fit it contributes 0
-    ;; and the enclosing map keeps only its count.
-    (routine "rt_w1d_hash_hnode" ((hn val) (d i64)) -> (i64)
-      (attrs noguard)
+    (routine "rt_w1d_hash_hnode" ((hn val) (d i64))
+      i64
       (if (== (tc-load sandbox) 2)
-        (if (== (call "rt_w1d_sb_try_charge" (tc-load base)
-                  (+ (shr (- (shr (load i64 (i64->ptr (- (val->i64 hn) 5)) 0) 8) 16) 3) 1))
-                0)
+        (if
+          (==
+            (call "rt_w1d_sb_try_charge" (tc-load base)
+              (+ (shr (- (shr (load i64 (i64->ptr (- (val->i64 hn) 5)) 0) 8) 16) 3) 1))
+            0)
           (ret 0)))
-      (let* ((op ptr (i64->ptr (- (val->i64 hn) 5)))
-             (hdr i64 (load i64 op 0))
-             (nslots i64 (shr (- (shr hdr 8) 16) 3))
-             (acc i64 0)
-             (i i64 0))
-        (if (== (call "rt_w1d_hash_take" (+ nslots 1)) 0)
-          (ret 0))
+      (let*
+        ((op ptr (i64->ptr (- (val->i64 hn) 5))) (hdr i64 (load i64 op 0))
+          (nslots i64 (shr (- (shr hdr 8) 16) 3))
+          (acc i64 0)
+          (i i64 0))
+        (if (== (call "rt_w1d_hash_take" (+ nslots 1)) 0) (ret 0))
         (while (< i nslots)
-          (let* ((el val (loadx val (i64->ptr (- (val->i64 hn) 5)) i 8 16))
-                 (ew i64 (val->i64 el)))
+          (let*
+            ((el val (loadx val (i64->ptr (- (val->i64 hn) 5)) i 8 16)) (ew i64 (val->i64 el)))
             (if (== (and ew 7) 1)
-              (let* ((ep ptr (i64->ptr (- ew 1)))
-                     (ek val (load val ep 8))
-                     (ev val (load val ep 16))
-                     (hk i64 (call "rt_w1d_hash_d" ek d))
-                     (hv i64 (call "rt_w1d_hash_d" ev d))
-                     (p i64 (* (xor (* hk 1099511628211) hv) 1099511628211)))
+              (let*
+                ((ep ptr (i64->ptr (- ew 1))) (ek val (load val ep 8))
+                  (ev val (load val ep 16))
+                  (hk i64 (call "rt_w1d_hash_d" ek d))
+                  (hv i64 (call "rt_w1d_hash_d" ev d))
+                  (p i64 (* (xor (* hk 1099511628211) hv) 1099511628211)))
                 (set! acc (+ acc p)))
               (set! acc (+ acc (call "rt_w1d_hash_hnode" el d)))))
           (set! i (+ i 1)))
         (ret acc)))
-
-    ;; Sandbox-mode wrapper for rt_w1d_hash_bytes so the hot unsandboxed hasher stays 100% frameless.
-    (routine "rt_w1d_hash_bytes_sb" ((base i64) (slen i64)) -> (i64)
-      (attrs noguard)
-      (if (== (call "rt_w1d_sb_try_charge" (tc-load base) (+ (shr slen 6) 1)) 0)
-        (ret 0))
+    (routine "rt_w1d_hash_bytes_sb" (($x7 base slen))
+      i64
+      (if (== (call "rt_w1d_sb_try_charge" (tc-load base) (+ (shr slen 6) 1)) 0) (ret 0))
       (tailcall "rt_w1d_hash_bytes_raw" base slen))
-
-    ;; Frameless keyed 128-bit wymix byte-range hasher (wyhash architecture, no sandbox check).
-    ;; Trailing 16B tail derives from (p + rem) so base/slen die before the loop and peak live regs <= 8.
-    (routine "rt_w1d_hash_bytes_raw" ((base i64) (slen i64)) -> (i64)
-      (attrs noguard)
-      (let* ((seed i64 (load i64 (i64->ptr (sym-addr "rt_hash_seed")) 0))
-             (sn i64 (* (xor seed slen) -1800455987208640293))
-             (bp ptr (i64->ptr base)))
+    (routine "rt_w1d_hash_bytes_raw" (($x7 base slen))
+      i64
+      (let*
+        ((seed i64 (load i64 (i64->ptr (sym-addr "rt_hash_seed")) 0))
+          (sn i64 (* (xor seed slen) -1800455987208640293))
+          (bp ptr (i64->ptr base)))
         (if (u<= slen 16)
           (progn
             (if (>= slen 8)
-              (let* ((a i64 (xor (load i64 bp 0) seed))
-                     (b i64 (xor (load i64 bp (- slen 8)) sn)))
+              (let*
+                ((a i64 (xor (load i64 bp 0) seed)) (b i64 (xor (load i64 bp (- slen 8)) sn)))
                 (ret (xor (* a b) (umulh a b)))))
             (if (>= slen 4)
-              (let* ((a i64 (xor (zext i64 (load i32 bp 0)) seed))
-                     (b i64 (xor (zext i64 (load i32 bp (- slen 4))) sn)))
+              (let*
+                ((a i64 (xor (zext i64 (load i32 bp 0)) seed)) (b i64 (xor (zext i64 (load i32 bp (- slen 4))) sn)))
                 (ret (xor (* a b) (umulh a b)))))
             (if (> slen 0)
-              (let* ((w i64 (or (zext i64 (load i8 bp 0))
-                                (or (shl (zext i64 (load i8 bp (shr slen 1))) 8)
-                                    (shl (zext i64 (load i8 bp (- slen 1))) 16))))
-                     (a i64 (xor w seed)))
+              (let*
+                ((w i64 (or (zext i64 (load i8 bp 0)) (or (shl (zext i64 (load i8 bp (shr slen 1))) 8) (shl (zext i64 (load i8 bp (- slen 1))) 16))))
+                  (a i64 (xor w seed)))
                 (ret (xor (* a sn) (umulh a sn)))))
             (ret (xor (* seed sn) (umulh seed sn)))))
-        (let ((h i64 sn)
-              (p ptr bp)
-              (rem i64 slen))
+        (let ((h i64 sn) (p ptr bp) (rem i64 slen))
           (while (> rem 16)
-            (let* ((a i64 (xor (load i64 p 0) seed))
-                   (b i64 (xor (load i64 p 8) h)))
+            (let*
+              ((a i64 (xor (load i64 p 0) seed)) (b i64 (xor (load i64 p 8) h)))
               (set! h (xor (* a b) (umulh a b)))
               (set! p (ptr+ p 16))
               (set! rem (- rem 16))))
-          (let* ((ep ptr (ptr+ p rem))
-                 (a i64 (xor (load i64 ep -16) h))
-                 (b i64 (xor (load i64 ep -8) sn)))
+          (let*
+            ((ep ptr (ptr+ p rem)) (a i64 (xor (load i64 ep -16) h)) (b i64 (xor (load i64 ep -8) sn)))
             (ret (xor (* a b) (umulh a b)))))))
-
-    ;; Keyed 128-bit wymix byte-range hasher: frameless unsandboxed fast path, sandboxed tailcall.
-    (routine "rt_w1d_hash_bytes" ((base i64) (slen i64)) -> (i64)
-      (attrs noguard)
-      (if (== (tc-load sandbox) 2)
-        (tailcall "rt_w1d_hash_bytes_sb" base slen))
+    (routine "rt_w1d_hash_bytes" (($x7 base slen))
+      i64
+      (if (== (tc-load sandbox) 2) (tailcall "rt_w1d_hash_bytes_sb" base slen))
       (tailcall "rt_w1d_hash_bytes_raw" base slen))
-
-    ;; Bijective keyed splitmix64 mixer (0 dead SAC pairs, max SAC dev ~0.030, zero seed-independent HAMT collisions).
-    (routine "rt_w1d_mix_i64" ((v i64)) -> (i64)
-      (attrs noguard)
-      (let* ((seed i64 (load i64 (i64->ptr (sym-addr "rt_hash_seed")) 0))
-             (x i64 (xor v seed))
-             (y i64 (* (xor x (shr x 30)) -4658895280553007687))
-             (z i64 (* (xor y (shr y 27)) -7723592293110705685)))
+    (routine "rt_w1d_mix_i64" ((v i64))
+      i64
+      (let*
+        ((seed i64 (load i64 (i64->ptr (sym-addr "rt_hash_seed")) 0)) (x i64 (xor v seed))
+          (y i64 (* (xor x (shr x 30)) -4658895280553007687))
+          (z i64 (* (xor y (shr y 27)) -7723592293110705685)))
         (ret (xor z (shr z 31)))))
-
-    ;; Process-wide random hash seed (inlined to one RIP-relative load on x86-64).
-    (routine "rt_w1d_hash_seed" () -> (i64)
-      (attrs noguard)
-      (ret (load i64 (i64->ptr (sym-addr "rt_hash_seed")) 0)))
-
-    ;; Structural-hash work budget (TC+63416): rt_val_hash resets it to 262144 units and every
-    ;; pair/vec/struct/map/hnode node (1 + hashed slots) and string/slice/BigInt payload over 512 bytes takes units, so
-    ;; shared DAG keys ((get m (dag 8 7)), 32^8 paths) stop after bounded work. Returns 1 after taking n units, else 0
-    ;; and leaves a sticky -1 (callers then hash to the depth-limit constant).
-    (routine "rt_w1d_hash_take" ((n i64)) -> (i64)
-      (attrs noguard)
-      (let* ((tc i64 (tc-load base))
-             (b i64 (load i64 (i64->ptr tc) 63416)))
-        (if (< b n)
-          (progn
-            (store i64 (i64->ptr tc) 63416 -1)
-            (ret 0)))
+    (routine "rt_w1d_hash_seed" () i64 (ret (load i64 (i64->ptr (sym-addr "rt_hash_seed")) 0)))
+    (routine "rt_w1d_hash_take" ((n i64))
+      i64
+      (let*
+        ((tc i64 (tc-load base)) (b i64 (load i64 (i64->ptr tc) 63416)))
+        (if (< b n) (progn (store i64 (i64->ptr tc) 63416 -1) (ret 0)))
         (store i64 (i64->ptr tc) 63416 (- b n))
         (ret 1)))
-
-    ;; Tier-1 sandbox fuel for one rt_w1d_hash_d node (before any of its ptrs is derived): 1 per pair, limbs/64 + 1 per
-    ;; BigInt and 1 + the hashed slot count (at most 32) per vector or boxed struct; strings, slices and maps charge in
-    ;; rt_w1d_hash_bytes / rt_w1d_hash_hnode. Nodes past the depth cap hash to a constant and cost nothing.
-    (routine "rt_w1d_hash_cost" ((w i64) (d i64)) -> (i64)
-      (attrs noguard)
+    (routine "rt_w1d_hash_cost" (($x7 w d))
+      i64
       (let ((tg i64 (and w 7)))
         (if (== tg 1) (ret (if (<= d 0) 0 1)))
         (if (== tg 6) (ret (+ (shr (load i64 (i64->ptr (- w 6)) 16) 6) 1)))
         (if (and (== tg 5) (> d 0))
-          (let* ((hdr i64 (load i64 (i64->ptr (- w 5)) 0))
-                 (sub i64 (and hdr 248)))
-            (if (== sub 104)
-              (let ((n i64 (load i64 (i64->ptr (- w 5)) 8)))
-                (ret (+ (if (< n 32) n 32) 1))))
+          (let*
+            ((hdr i64 (load i64 (i64->ptr (- w 5)) 0)) (sub i64 (and hdr 248)))
+            (if (== sub 104) (let ((n i64 (load i64 (i64->ptr (- w 5)) 8))) (ret (+ (if (< n 32) n 32) 1))))
             (if (or (== sub 120) (== sub 152))
-              (let ((n i64 (shr (- (shr hdr 8) 8) 3)))
-                (ret (+ (if (< n 32) n 32) 1))))))
-        (ret 0)))
-   ))
+              (let ((n i64 (shr (- (shr hdr 8) 8) 3))) (ret (+ (if (< n 32) n 32) 1))))))
+        (ret 0)))))
 
 ;; Piece 1 of the oversized `rt_w1d_hash_d` routine form: consecutive child forms of one
 ;; nested list, verbatim, spliced back in order by xa-air-rt-w1d-hash-d-form.
@@ -1549,124 +1512,122 @@
 ;; `rt_w1d_hnode_put` .. `rt_w1d_map_put_root_split_do` (2 routines), verbatim in template order.
 (def- xa-air-rt-w1d-hamt-part-16 ()
   '(
-    (routine "rt_w1d_hnode_put" ((hn val) (h_rem i64) (depth i64) (k val) (v val)) -> (val i64)
-      (let ((bm i64 (load i64 (i64->ptr (- (val->i64 hn) 5)) 8)))
+    (routine "rt_w1d_hnode_put"
+      ((hn val) ($x7 h_rem depth) (k val) (v val))
+      ->
+      (val i64)
+      (let
+        ((bm i64 (load i64 (i64->ptr (- (val->i64 hn) 5)) 8)))
         (if (!= (shr bm 32) 0)
-          (let* ((hdr i64 (load i64 (i64->ptr (- (val->i64 hn) 5)) 0))
-                 (ns i64 (shr (- (shr hdr 8) 16) 3))
-                 (i i64 0))
+          (let*
+            ((hdr i64 (load i64 (i64->ptr (- (val->i64 hn) 5)) 0)) (ns i64 (shr (- (shr hdr 8) 16) 3)) (i i64 0))
             (while (< i ns)
-              (let* ((pr val (loadx val (i64->ptr (- (val->i64 hn) 5)) i 8 16))
-                     (pk val (load val (i64->ptr (- (val->i64 pr) 1)) 8)))
+              (let*
+                ((pr val (loadx val (i64->ptr (- (val->i64 hn) 5)) i 8 16))
+                  (pk val (load val (i64->ptr (- (val->i64 pr) 1)) 8)))
                 (if (!= (call "rt_w1d_key_eq" pk k) 0)
-                  (let ((pv val (load val (i64->ptr (- (val->i64 pr) 1)) 16)))
-                    (if (== (val->i64 pv) (val->i64 v))
-                      (ret hn 0))
-                    (let ((nhn val (call "rt_w1d_hnode_replace_kv" hn i k v)))
-                      (ret nhn 0)))))
+                  (let
+                    ((pv val (load val (i64->ptr (- (val->i64 pr) 1)) 16)))
+                    (if (== (val->i64 pv) (val->i64 v)) (ret hn 0))
+                    (let ((nhn val (call "rt_w1d_hnode_replace_kv" hn i k v))) (ret nhn 0)))))
               (set! i (+ i 1)))
-            (let ((nhn val (call "rt_w1d_hnode_insert_kv" hn ns 4294967296 k v)))
-              (ret nhn 1))))
-        (let* ((bit i64 (zext i64 (loadx i32 (i64->ptr (val->i64 (data "rt_d_bit32"))) (and h_rem 31) 4 0)))
-               (slot_idx i64 (popcnt (and bm (- bit 1)))))
+            (let ((nhn val (call "rt_w1d_hnode_insert_kv" hn ns 4294967296 k v))) (ret nhn 1))))
+        (let*
+          ((bit i64 (zext i64 (loadx i32 (i64->ptr (val->i64 (data "rt_d_bit32"))) (and h_rem 31) 4 0)))
+            (slot_idx i64 (popcnt (and bm (- bit 1)))))
           (if (== (and bm bit) 0)
-            (let ((nhn val (call "rt_w1d_hnode_insert_kv" hn slot_idx (or bm bit) k v)))
-              (ret nhn 1)))
-          (let* ((el val (loadx val (i64->ptr (- (val->i64 hn) 5)) slot_idx 8 16))
-                 (ew i64 (val->i64 el)))
+            (let ((nhn val (call "rt_w1d_hnode_insert_kv" hn slot_idx (or bm bit) k v))) (ret nhn 1)))
+          (let*
+            ((el val (loadx val (i64->ptr (- (val->i64 hn) 5)) slot_idx 8 16)) (ew i64 (val->i64 el)))
             (if (!= (and ew 4) 0)
-              (let-mv ((nc val) (added i64)) (call "rt_w1d_hnode_put" el (shr h_rem 5) (+ depth 5) k v)
-                (if (== (val->i64 nc) (val->i64 el))
-                  (ret hn 0))
-                (let ((nhn val (call "rt_w1d_hnode_replace" hn slot_idx nc)))
-                  (ret nhn added))))
-            (let* ((pk val (load val (i64->ptr ew) 7))
-                   (pkw i64 (val->i64 pk))
-                   (kw i64 (val->i64 k))
-                   (ktg i64 (and kw 7))
-                   (matched i64 0)
-                   (h_old i64 0)
-                   (have_h i64 0))
+              (let-mv ((nc val) (added i64))
+                (call "rt_w1d_hnode_put" el (shr h_rem 5) (+ depth 5) k v)
+                (if (== (val->i64 nc) (val->i64 el)) (ret hn 0))
+                (let ((nhn val (call "rt_w1d_hnode_replace" hn slot_idx nc))) (ret nhn added))))
+            (let*
+              ((pk val (load val (i64->ptr ew) 7)) (pkw i64 (val->i64 pk))
+                (kw i64 (val->i64 k))
+                (ktg i64 (and kw 7))
+                (matched i64 0)
+                (h_old i64 0)
+                (have_h i64 0))
               (if (or (== ktg 3) (== ktg 0) (== ktg 7))
                 (if (== pkw kw) (set! matched 1))
-                (if (and (== ktg 2) (!= (tc-load sandbox) 2))
+                (if
+                  (and (== ktg 2) (!= (tc-load sandbox) 2))
                   (if (== pkw kw)
                     (set! matched 1)
                     (if (== (and pkw 7) 2)
                       (let ((kl i64 (load i64 (i64->ptr kw) 6)))
                         (if (== (load i64 (i64->ptr pkw) 6) kl)
-                          (set! matched (call "rt_w1d_eq_bytes_raw" (+ pkw 14) kl (+ kw 14) kl))))))
+                        (set! matched (call "rt_w1d_eq_bytes_raw" (+ pkw 14) kl (+ kw 14) kl))))))
                   (set! matched (call "rt_w1d_key_eq_rem" pk k 1025 -1))))
               (if (== matched 1)
-                (let ((pv val (load val (i64->ptr (val->i64 el)) 15)))
-                  (if (== (val->i64 pv) (val->i64 v))
-                    (ret hn 0))
-                  (let ((nhn val (call "rt_w1d_hnode_replace_kv" hn slot_idx k v)))
-                    (ret nhn 0))))
+                (let
+                  ((pv val (load val (i64->ptr (val->i64 el)) 15)))
+                  (if (== (val->i64 pv) (val->i64 v)) (ret hn 0))
+                  (let ((nhn val (call "rt_w1d_hnode_replace_kv" hn slot_idx k v))) (ret nhn 0))))
               (if (== matched 2)
-                (progn
-                  (set! h_old (call "rt_val_hash" pk))
+                (progn (set! h_old (call "rt_val_hash" pk))
                   (set! have_h 1)
-                  (if (== (if (< depth 64) (shr h_old depth) 0) h_rem)
-                    (call-void "rt_err_depth"))))
-              (let* ((npr val (call "rt_b_cons" k v))
-                     (pk2 val (load val (i64->ptr (val->i64 el)) 7))
-                     (pk2w i64 (val->i64 pk2))
-                     (pk2t i64 (and pk2w 7))
-                     (h0 i64 0))
+                  (if (== (if (< depth 64) (shr h_old depth) 0) h_rem) (call-void "rt_err_depth"))))
+              (let*
+                ((npr val (call "rt_b_cons" k v))
+                  (pk2 val (load val (i64->ptr (val->i64 el)) 7))
+                  (pk2w i64 (val->i64 pk2))
+                  (pk2t i64 (and pk2w 7))
+                  (h0 i64 0))
                 (if (!= have_h 0)
                   (set! h0 h_old)
                   (if (== pk2t 3)
                     (set! h0 (load i64 (i64->ptr pk2w) 13))
                     (if (or (== pk2t 0) (== pk2t 7))
-                      (let* ((seed i64 (load i64 (i64->ptr (sym-addr "rt_hash_seed")) 0))
-                             (x i64 (xor pk2w seed))
-                             (y i64 (* (xor x (shr x 30)) -4658895280553007687))
-                             (z i64 (* (xor y (shr y 27)) -7723592293110705685)))
+                      (let*
+                        ((seed i64 (load i64 (i64->ptr (sym-addr "rt_hash_seed")) 0)) (x i64 (xor pk2w seed))
+                        (y i64 (* (xor x (shr x 30)) -4658895280553007687))
+                        (z i64 (* (xor y (shr y 27)) -7723592293110705685)))
                         (set! h0 (xor z (shr z 31))))
-                      (if (and (== pk2t 2) (!= (tc-load sandbox) 2))
+                      (if
+                        (and (== pk2t 2) (!= (tc-load sandbox) 2))
                         (set! h0 (call "rt_w1d_hash_bytes_raw" (+ pk2w 14) (load i64 (i64->ptr pk2w) 6)))
                         (set! h0 (call "rt_val_hash" pk2))))))
-                (let* ((ndepth i64 (+ depth 5))
-                       (h0_next i64 (if (< ndepth 64) (shr h0 ndepth) 0))
-                       (sub val (call "rt_w1d_hnode_merge2" el npr h0_next (shr h_rem 5) ndepth))
-                       (nhn val (call "rt_w1d_hnode_replace" hn slot_idx sub)))
+                (let*
+                  ((ndepth i64 (+ depth 5))
+                    (h0_next i64 (if (< ndepth 64) (shr h0 ndepth) 0))
+                    (sub val (call "rt_w1d_hnode_merge2" el npr h0_next (shr h_rem 5) ndepth))
+                    (nhn val (call "rt_w1d_hnode_replace" hn slot_idx sub)))
                   (ret nhn 1))))))))
-
-    ;; Frameless depth-0 leaf split: allocates pair, 2-slot child hnode, new root, and map in a single nursery bump
-    ;; (pair < child < new_root < new_map so R2-10 holds) when caller proved pk != k and depth-1 5-bit indices differ.
-    (routine "rt_w1d_map_put_root_split_do" ((m val) (k val) (v val) (slot_idx i64) (i01 i64)) -> (val)
-      (attrs noguard)
-      (let* ((rw i64 (val->i64 (load val (i64->ptr (val->i64 m)) 11)))
-             (totb i64 (shr (load i64 (i64->ptr rw) -5) 8)))
-        (if (u> (+ (hp-get) (+ totb 80)) (hl-get))
-          (tailcall "rt_w1d_map_put_slow" m k v))
-        (let* ((cur i64 (hp-get))
-               (pp ptr (i64->ptr cur)))
+    (routine "rt_w1d_map_put_root_split_do"
+      ((m val) (k val) (v val) ($x7 slot_idx i01))
+      val
+      (let*
+        ((rw i64 (val->i64 (load val (i64->ptr (val->i64 m)) 11))) (totb i64 (shr (load i64 (i64->ptr rw) -5) 8)))
+        (if (u> (+ (hp-get) (+ totb 80)) (hl-get)) (tailcall "rt_w1d_map_put_slow" m k v))
+        (let*
+          ((cur i64 (hp-get)) (pp ptr (i64->ptr cur)))
           (hp-set (+ cur (+ totb 80)))
           (store i64 pp 0 6152)
           (store val pp 8 k)
           (store val pp 16 v)
-          (let* ((i0 i64 (and i01 31))
-                 (i1 i64 (shr i01 8))
-                 (bt ptr (i64->ptr (val->i64 (data "rt_d_bit32"))))
-                 (cbm i64 (or (zext i64 (loadx i32 bt i0 4 0)) (zext i64 (loadx i32 bt i1 4 0))))
-                 (r_src i64 (- (val->i64 (load val (i64->ptr (val->i64 m)) 11)) 5))
-                 (old_el val (loadx val (i64->ptr r_src) slot_idx 8 16))
-                 (new_pr val (i64->val (+ cur 1))))
+          (let*
+            ((i0 i64 (and i01 31)) (i1 i64 (shr i01 8))
+              (bt ptr (i64->ptr (val->i64 (data "rt_d_bit32"))))
+              (cbm i64 (or (zext i64 (loadx i32 bt i0 4 0)) (zext i64 (loadx i32 bt i1 4 0))))
+              (r_src i64 (- (val->i64 (load val (i64->ptr (val->i64 m)) 11)) 5))
+              (old_el val (loadx val (i64->ptr r_src) slot_idx 8 16))
+              (new_pr val (i64->val (+ cur 1))))
             (store i64 pp 24 8424)
             (store i64 pp 32 cbm)
             (if (< i0 i1)
               (progn (store val pp 40 old_el) (store val pp 48 new_pr))
               (progn (store val pp 40 new_pr) (store val pp 48 old_el)))
-            (let* ((rt_p i64 (+ cur 56))
-                   (mp_new i64 (+ rt_p totb))
-                   (np ptr (i64->ptr mp_new)))
+            (let*
+              ((rt_p i64 (+ cur 56)) (mp_new i64 (+ rt_p totb)) (np ptr (i64->ptr mp_new)))
               (store i64 np 0 6312)
               (store i64 np 8 (+ (load i64 (i64->ptr (val->i64 m)) 3) 1))
               (store val np 16 (i64->val (+ rt_p 5)))
-              (let ((cd ptr (i64->ptr rt_p))
-                    (cs ptr (i64->ptr r_src)))
+              (let
+                ((cd ptr (i64->ptr rt_p)) (cs ptr (i64->ptr r_src)))
                 (if (> totb 32)
                   (let ((end32 i64 (- mp_new 32)))
                     (vstore (vec i8 16) (i64->ptr end32) 0 (vload (vec i8 16) cs (- totb 32)))
@@ -1680,12 +1641,10 @@
                     (vstore (vec i8 16) cd 0 (vload (vec i8 16) cs 0))
                     (vstore (vec i8 16) cd (- totb 16) (vload (vec i8 16) cs (- totb 16))))))
               (storex val (i64->ptr rt_p) slot_idx 8 16 (i64->val (+ cur 29)))
-              (ret (i64->val (+ mp_new 5))))))))
-   ))
+              (ret (i64->val (+ mp_new 5))))))))))
 
-;; Returns the first half of the Group B persistent HAMT map routine bundle, in template order;
-;; xa-air-rt-w1d-map-routines (xa_air_rt_w1_data_hamt_b.aln) appends the second half.
-(def xa-air-rt-w1d-hamt-a-routines ()
+;; Internal helper assembling first half of HAMT map routines with caller-supplied part-01 and part-16 (eager or lazy).
+(def- xa-air-rt-w1d-hamt-a-with (p01 p16)
   (let* ((fg (xa-air-rt-w1d-hamt-a-frags))
          (fk (car fg))
          (fv (list (cdr fg)))
@@ -1696,7 +1655,7 @@
          (p03 (car (xa-air-rt-sub-rows (xa-air-rt-w1d-hamt-part-03) fk fv nil))))
     (xa-air-rt-w1d-concat
       (list
-        (xa-air-rt-w1d-hamt-part-01)
+        p01
         (list (xa-air-rt-w1d-hash-d-form) (xa-air-rt-w1d-hash-d-pack-form))
         (xa-air-rt-w1d-hamt-a-expand
           (list
@@ -1708,7 +1667,19 @@
             (xa-air-rt-w1d-hamt-part-11)
             (xa-air-rt-w1d-hamt-part-12))
           nil tmpls nil)
-        (xa-air-rt-w1d-hamt-part-16)))))
+        p16))))
+
+;; Returns the first half of the Group B persistent HAMT map routine bundle (eagerly expanded).
+(def xa-air-rt-w1d-hamt-a-routines ()
+  (xa-air-rt-w1d-hamt-a-with
+    (xa-air-rt-w1n-expand-list (xa-air-rt-w1d-hamt-part-01) nil (xa-air-rt-w1n-stmpl) nil)
+    (xa-air-rt-w1n-expand-list (xa-air-rt-w1d-hamt-part-16) nil (xa-air-rt-w1n-stmpl) nil)))
+
+;; Lazy first half of the Group B persistent HAMT map routine bundle keeping part-01 and part-16 compact until reachable.
+(def xa-air-rt-w1d-hamt-a-routines-lazy ()
+  (xa-air-rt-w1d-hamt-a-with
+    (xa-air-rt-w1n-lazy-list (xa-air-rt-w1d-hamt-part-01) 'w2p nil nil)
+    (xa-air-rt-w1n-lazy-list (xa-air-rt-w1d-hamt-part-16) 'w2p nil nil)))
 
 ;; Pure 4-arg `(ext-bytes-f32-beam-search q eb meta s)` copying & FBIP in-place builtin entrypoints.
 (def xa-air-rt-w1d-ext-bytes-f32-beam-api ()

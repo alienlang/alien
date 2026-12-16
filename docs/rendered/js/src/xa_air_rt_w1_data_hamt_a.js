@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 26 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 28 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -445,9 +445,7 @@ function xaAirRtW1dHamtPart01() {
       sym("routine"),
       "rt_w1d_hash_hnode",
       [[sym("hn"), sym("val")], [sym("d"), sym("i64")]],
-      sym("->"),
-      [sym("i64")],
-      [sym("attrs"), sym("noguard")],
+      sym("i64"),
       [
         sym("if"),
         [sym("=="), [sym("tc-load"), sym("sandbox")], 2n],
@@ -550,10 +548,8 @@ function xaAirRtW1dHamtPart01() {
     [
       sym("routine"),
       "rt_w1d_hash_bytes_sb",
-      [[sym("base"), sym("i64")], [sym("slen"), sym("i64")]],
-      sym("->"),
-      [sym("i64")],
-      [sym("attrs"), sym("noguard")],
+      [[sym("$x7"), sym("base"), sym("slen")]],
+      sym("i64"),
       [
         sym("if"),
         [
@@ -573,10 +569,8 @@ function xaAirRtW1dHamtPart01() {
     [
       sym("routine"),
       "rt_w1d_hash_bytes_raw",
-      [[sym("base"), sym("i64")], [sym("slen"), sym("i64")]],
-      sym("->"),
-      [sym("i64")],
-      [sym("attrs"), sym("noguard")],
+      [[sym("$x7"), sym("base"), sym("slen")]],
+      sym("i64"),
       [
         sym("let*"),
         [
@@ -711,10 +705,8 @@ function xaAirRtW1dHamtPart01() {
     [
       sym("routine"),
       "rt_w1d_hash_bytes",
-      [[sym("base"), sym("i64")], [sym("slen"), sym("i64")]],
-      sym("->"),
-      [sym("i64")],
-      [sym("attrs"), sym("noguard")],
+      [[sym("$x7"), sym("base"), sym("slen")]],
+      sym("i64"),
       [
         sym("if"),
         [sym("=="), [sym("tc-load"), sym("sandbox")], 2n],
@@ -726,9 +718,7 @@ function xaAirRtW1dHamtPart01() {
       sym("routine"),
       "rt_w1d_mix_i64",
       [[sym("v"), sym("i64")]],
-      sym("->"),
-      [sym("i64")],
-      [sym("attrs"), sym("noguard")],
+      sym("i64"),
       [
         sym("let*"),
         [
@@ -756,18 +746,14 @@ function xaAirRtW1dHamtPart01() {
       sym("routine"),
       "rt_w1d_hash_seed",
       null,
-      sym("->"),
-      [sym("i64")],
-      [sym("attrs"), sym("noguard")],
+      sym("i64"),
       [sym("ret"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_hash_seed"]], 0n]]
     ],
     [
       sym("routine"),
       "rt_w1d_hash_take",
       [[sym("n"), sym("i64")]],
-      sym("->"),
-      [sym("i64")],
-      [sym("attrs"), sym("noguard")],
+      sym("i64"),
       [
         sym("let*"),
         [
@@ -790,10 +776,8 @@ function xaAirRtW1dHamtPart01() {
     [
       sym("routine"),
       "rt_w1d_hash_cost",
-      [[sym("w"), sym("i64")], [sym("d"), sym("i64")]],
-      sym("->"),
-      [sym("i64")],
-      [sym("attrs"), sym("noguard")],
+      [[sym("$x7"), sym("w"), sym("d")]],
+      sym("i64"),
       [
         sym("let"),
         [[sym("tg"), sym("i64"), [sym("and"), sym("w"), 7n]]],
@@ -6302,8 +6286,7 @@ function xaAirRtW1dHamtPart12() {
 function xaAirRtW1dHamtPart16() {
   return [[sym("routine"), "rt_w1d_hnode_put", [
     [sym("hn"), sym("val")],
-    [sym("h_rem"), sym("i64")],
-    [sym("depth"), sym("i64")],
+    [sym("$x7"), sym("h_rem"), sym("depth")],
     [sym("k"), sym("val")],
     [sym("v"), sym("val")]
   ], sym("->"), [sym("val"), sym("i64")], [sym("let"), [
@@ -6691,12 +6674,9 @@ function xaAirRtW1dHamtPart16() {
       [sym("m"), sym("val")],
       [sym("k"), sym("val")],
       [sym("v"), sym("val")],
-      [sym("slot_idx"), sym("i64")],
-      [sym("i01"), sym("i64")]
+      [sym("$x7"), sym("slot_idx"), sym("i01")]
     ],
-    sym("->"),
-    [sym("val")],
-    [sym("attrs"), sym("noguard")],
+    sym("val"),
     [
       sym("let*"),
       [
@@ -6869,11 +6849,9 @@ function xaAirRtW1dHamtPart16() {
   ]];
 }
 
-/**
- * Returns the first half of the Group B persistent HAMT map routine bundle, in template order;
- * xa-air-rt-w1d-map-routines (xa_air_rt_w1_data_hamt_b.aln) appends the second half.
- */
-function xaAirRtW1dHamtARoutines() {
+/** Internal helper assembling first half of HAMT map routines with caller-supplied part-01 and part-16 (eager or lazy). */
+// local
+function xaAirRtW1dHamtAWith(p01, p16) {
   const fg = xaAirRtW1dHamtAFrags();
   const fk = head(fg);
   const fv = [tail(fg)];
@@ -6883,7 +6861,7 @@ function xaAirRtW1dHamtARoutines() {
   const p03 = head(xaAirRtSubRows(xaAirRtW1dHamtPart03(), fk, fv, null));
   return xaAirRtW1dConcat(
     [
-      xaAirRtW1dHamtPart01(),
+      p01,
       [xaAirRtW1dHashDForm(), xaAirRtW1dHashDPackForm()],
       xaAirRtW1dHamtAExpand([
         xaAirRtW1dHamtPart02(),
@@ -6894,9 +6872,19 @@ function xaAirRtW1dHamtARoutines() {
         xaAirRtW1dHamtPart11(),
         xaAirRtW1dHamtPart12()
       ], null, tmpls, null),
-      xaAirRtW1dHamtPart16()
+      p16
     ]
   );
+}
+
+/** Returns the first half of the Group B persistent HAMT map routine bundle (eagerly expanded). */
+function xaAirRtW1dHamtARoutines() {
+  return xaAirRtW1dHamtAWith(xaAirRtW1nExpandList(xaAirRtW1dHamtPart01(), null, xaAirRtW1nStmpl(), null), xaAirRtW1nExpandList(xaAirRtW1dHamtPart16(), null, xaAirRtW1nStmpl(), null));
+}
+
+/** Lazy first half of the Group B persistent HAMT map routine bundle keeping part-01 and part-16 compact until reachable. */
+function xaAirRtW1dHamtARoutinesLazy() {
+  return xaAirRtW1dHamtAWith(xaAirRtW1nLazyList(xaAirRtW1dHamtPart01(), sym("w2p"), null, null), xaAirRtW1nLazyList(xaAirRtW1dHamtPart16(), sym("w2p"), null, null));
 }
 
 /** Pure 4-arg `(ext-bytes-f32-beam-search q eb meta s)` copying & FBIP in-place builtin entrypoints. */

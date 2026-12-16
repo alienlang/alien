@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 26 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 28 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -909,9 +909,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
       al_sym("routine"),
       "rt_w1d_hash_hnode",
       sexp(sexp(al_sym("hn"), al_sym("val")), sexp(al_sym("d"), al_sym("i64"))),
-      al_sym("->"),
-      sexp(al_sym("i64")),
-      sexp(al_sym("attrs"), al_sym("noguard")),
+      al_sym("i64"),
       sexp(
         al_sym("if"),
         sexp(al_sym("=="), sexp(al_sym("tc-load"), al_sym("sandbox")), int64_t{2}),
@@ -1084,10 +1082,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
     sexp(
       al_sym("routine"),
       "rt_w1d_hash_bytes_sb",
-      sexp(sexp(al_sym("base"), al_sym("i64")), sexp(al_sym("slen"), al_sym("i64"))),
-      al_sym("->"),
-      sexp(al_sym("i64")),
-      sexp(al_sym("attrs"), al_sym("noguard")),
+      sexp(sexp(al_sym("$x7"), al_sym("base"), al_sym("slen"))),
+      al_sym("i64"),
       sexp(
         al_sym("if"),
         sexp(
@@ -1107,10 +1103,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
     sexp(
       al_sym("routine"),
       "rt_w1d_hash_bytes_raw",
-      sexp(sexp(al_sym("base"), al_sym("i64")), sexp(al_sym("slen"), al_sym("i64"))),
-      al_sym("->"),
-      sexp(al_sym("i64")),
-      sexp(al_sym("attrs"), al_sym("noguard")),
+      sexp(sexp(al_sym("$x7"), al_sym("base"), al_sym("slen"))),
+      al_sym("i64"),
       sexp(
         al_sym("let*"),
         sexp(
@@ -1382,10 +1376,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
     sexp(
       al_sym("routine"),
       "rt_w1d_hash_bytes",
-      sexp(sexp(al_sym("base"), al_sym("i64")), sexp(al_sym("slen"), al_sym("i64"))),
-      al_sym("->"),
-      sexp(al_sym("i64")),
-      sexp(al_sym("attrs"), al_sym("noguard")),
+      sexp(sexp(al_sym("$x7"), al_sym("base"), al_sym("slen"))),
+      al_sym("i64"),
       sexp(
         al_sym("if"),
         sexp(al_sym("=="), sexp(al_sym("tc-load"), al_sym("sandbox")), int64_t{2}),
@@ -1397,9 +1389,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
       al_sym("routine"),
       "rt_w1d_mix_i64",
       sexp(sexp(al_sym("v"), al_sym("i64"))),
-      al_sym("->"),
-      sexp(al_sym("i64")),
-      sexp(al_sym("attrs"), al_sym("noguard")),
+      al_sym("i64"),
       sexp(
         al_sym("let*"),
         sexp(
@@ -1443,9 +1433,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
       al_sym("routine"),
       "rt_w1d_hash_seed",
       nullptr,
-      al_sym("->"),
-      sexp(al_sym("i64")),
-      sexp(al_sym("attrs"), al_sym("noguard")),
+      al_sym("i64"),
       sexp(
         al_sym("ret"),
         sexp(
@@ -1460,9 +1448,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
       al_sym("routine"),
       "rt_w1d_hash_take",
       sexp(sexp(al_sym("n"), al_sym("i64"))),
-      al_sym("->"),
-      sexp(al_sym("i64")),
-      sexp(al_sym("attrs"), al_sym("noguard")),
+      al_sym("i64"),
       sexp(
         al_sym("let*"),
         sexp(
@@ -1506,10 +1492,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
     sexp(
       al_sym("routine"),
       "rt_w1d_hash_cost",
-      sexp(sexp(al_sym("w"), al_sym("i64")), sexp(al_sym("d"), al_sym("i64"))),
-      al_sym("->"),
-      sexp(al_sym("i64")),
-      sexp(al_sym("attrs"), al_sym("noguard")),
+      sexp(sexp(al_sym("$x7"), al_sym("w"), al_sym("d"))),
+      al_sym("i64"),
       sexp(
         al_sym("let"),
         sexp(sexp(al_sym("tg"), al_sym("i64"), sexp(al_sym("and"), al_sym("w"), int64_t{7}))),
@@ -10504,8 +10488,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 [[nodiscard]] AlVal xa_air_rt_w1d_hamt_part_16() {
   return sexp(sexp(al_sym("routine"), "rt_w1d_hnode_put", sexp(
     sexp(al_sym("hn"), al_sym("val")),
-    sexp(al_sym("h_rem"), al_sym("i64")),
-    sexp(al_sym("depth"), al_sym("i64")),
+    sexp(al_sym("$x7"), al_sym("h_rem"), al_sym("depth")),
     sexp(al_sym("k"), al_sym("val")),
     sexp(al_sym("v"), al_sym("val"))
   ), al_sym("->"), sexp(al_sym("val"), al_sym("i64")), sexp(al_sym("let"), sexp(
@@ -11084,9 +11067,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
     sexp(al_sym("m"), al_sym("val")),
     sexp(al_sym("k"), al_sym("val")),
     sexp(al_sym("v"), al_sym("val")),
-    sexp(al_sym("slot_idx"), al_sym("i64")),
-    sexp(al_sym("i01"), al_sym("i64"))
-  ), al_sym("->"), sexp(al_sym("val")), sexp(al_sym("attrs"), al_sym("noguard")), sexp(
+    sexp(al_sym("$x7"), al_sym("slot_idx"), al_sym("i01"))
+  ), al_sym("val"), sexp(
     al_sym("let*"),
     sexp(
       sexp(
@@ -11362,9 +11344,9 @@ template <typename C> inline auto al_reverse(const C& xs) {
   )));
 }
 
-/// Returns the first half of the Group B persistent HAMT map routine bundle, in template order;
-/// xa-air-rt-w1d-map-routines (xa_air_rt_w1_data_hamt_b.aln) appends the second half.
-[[nodiscard]] AlVal xa_air_rt_w1d_hamt_a_routines() {
+/// Internal helper assembling first half of HAMT map routines with caller-supplied part-01 and part-16 (eager or lazy).
+// local
+[[nodiscard]] AlVal xa_air_rt_w1d_hamt_a_with(auto p01, auto p16) {
   const auto fg = xa_air_rt_w1d_hamt_a_frags();
   const auto fk = al_head(fg);
   const auto fv = al_list(al_tail(fg));
@@ -11374,7 +11356,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
   const auto p03 = al_head(xa_air_rt_sub_rows(xa_air_rt_w1d_hamt_part_03(), fk, fv, nullptr));
   return xa_air_rt_w1d_concat(
     al_list(
-      xa_air_rt_w1d_hamt_part_01(),
+      p01,
       al_list(xa_air_rt_w1d_hash_d_form(), xa_air_rt_w1d_hash_d_pack_form()),
       xa_air_rt_w1d_hamt_a_expand(
         al_list(
@@ -11390,8 +11372,34 @@ template <typename C> inline auto al_reverse(const C& xs) {
         tmpls,
         nullptr
       ),
-      xa_air_rt_w1d_hamt_part_16()
+      p16
     )
+  );
+}
+
+/// Returns the first half of the Group B persistent HAMT map routine bundle (eagerly expanded).
+[[nodiscard]] AlVal xa_air_rt_w1d_hamt_a_routines() {
+  return xa_air_rt_w1d_hamt_a_with(
+    xa_air_rt_w1n_expand_list(
+      xa_air_rt_w1d_hamt_part_01(),
+      nullptr,
+      xa_air_rt_w1n_stmpl(),
+      nullptr
+    ),
+    xa_air_rt_w1n_expand_list(
+      xa_air_rt_w1d_hamt_part_16(),
+      nullptr,
+      xa_air_rt_w1n_stmpl(),
+      nullptr
+    )
+  );
+}
+
+/// Lazy first half of the Group B persistent HAMT map routine bundle keeping part-01 and part-16 compact until reachable.
+[[nodiscard]] AlVal xa_air_rt_w1d_hamt_a_routines_lazy() {
+  return xa_air_rt_w1d_hamt_a_with(
+    xa_air_rt_w1n_lazy_list(xa_air_rt_w1d_hamt_part_01(), al_sym("w2p"), nullptr, nullptr),
+    xa_air_rt_w1n_lazy_list(xa_air_rt_w1d_hamt_part_16(), al_sym("w2p"), nullptr, nullptr)
   );
 }
 

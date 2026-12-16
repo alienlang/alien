@@ -158,7 +158,7 @@
                                  (if lazy-p (xa-air-rt-w2p-routines-lazy) (xa-air-rt-w2p-routines))
                                  (if lazy-p (xa-air-rt-pal-routines-lazy) (xa-air-rt-pal-routines))
                                  (xa-air-rt-pal-ffi-bmi2-nonx64-stubs)
-                                 (xa-air-rt-pal-win-routines)))
+                                 (if lazy-p (xa-air-rt-pal-win-routines-lazy) (xa-air-rt-pal-win-routines))))
             (dlist (xa-air-rt-flatten-data data-list nil))
             (routines (xa-air-rt-merge-routine-groups routine-lists nil)))
        (xa-append-fast dlist routines)))

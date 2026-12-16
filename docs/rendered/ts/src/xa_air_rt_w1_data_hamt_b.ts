@@ -8786,12 +8786,12 @@ function xaAirRtW1dMapTailRaw(): unknown {
   );
 }
 
-/** Internal helper assembling HAMT map routines with caller-supplied tail (eager or lazy). */
+/** Internal helper assembling HAMT map routines with caller-supplied hamt-a and tail (eager or lazy). */
 // local
-function xaAirRtW1dMapRoutinesWith(tailRs: unknown): unknown {
+function xaAirRtW1dMapRoutinesWith(hamtARs: unknown, tailRs: unknown): unknown {
   return xaAirRtW1dConcat(
     [
-      xaAirRtW1dHamtARoutines(),
+      hamtARs,
       xaAirRtW1dHamtExpand([
         xaAirRtW1dHamtP17(),
         xaAirRtW1dHamtP18(),
@@ -8807,11 +8807,11 @@ function xaAirRtW1dMapRoutinesWith(tailRs: unknown): unknown {
 
 /** Returns Wave 1 Data persistent 32-way HAMT map routines (eagerly expanded). */
 export function xaAirRtW1dMapRoutines(): unknown {
-  return xaAirRtW1dMapRoutinesWith(xaAirRtW1nExpandList(xaAirRtW1dMapTailRaw(), null, xaAirRtW1nStmpl(), null));
+  return xaAirRtW1dMapRoutinesWith(xaAirRtW1dHamtARoutines(), xaAirRtW1nExpandList(xaAirRtW1dMapTailRaw(), null, xaAirRtW1nStmpl(), null));
 }
 
-/** Lazy HAMT map routines keeping compacted tail bodies unexpanded until reachable. */
+/** Lazy HAMT map routines keeping compacted hamt-a and tail bodies unexpanded until reachable. */
 export function xaAirRtW1dMapRoutinesLazy(): unknown {
-  return xaAirRtW1dMapRoutinesWith(xaAirRtW1nLazyList(xaAirRtW1dMapTailRaw(), sym("w2p"), null, null));
+  return xaAirRtW1dMapRoutinesWith(xaAirRtW1dHamtARoutinesLazy(), xaAirRtW1nLazyList(xaAirRtW1dMapTailRaw(), sym("w2p"), null, null));
 }
 
