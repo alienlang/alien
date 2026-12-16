@@ -102,26 +102,28 @@ xa_acr_reactor_node_hs_routines() ->
             nil,
             [attrs, noguard],
             [
-                'let*',
-                [[tc, i64, ['tc-load', base]], [act, i64, [load, i64, ['i64->ptr', ['+', tc, 122888]], 0]]],
+                '$x8',
+                [tc, ['tc-load', base], act, [load, i64, ['i64->ptr', ['+', tc, 122888]], 0]],
                 [
                     'if',
                     ['==', act, 0],
                     [
                         'let',
                         [[ts, ptr, [alloca, 16]]],
-                        [store, i64, ts, 0, 0],
-                        [store, i64, ts, 8, 50000],
+                        ['$x3', ts, 0, 0, 8, 50000],
                         ['sys-void', nanosleep, ['ptr->i64', ts], 0],
                         [ret]
                     ]
                 ],
                 [
-                    'let*',
+                    '$x8',
                     [
-                        [w, i64, [load, i64, ['i64->ptr', ['+', tc, 122896]], 0]],
-                        [sched_rsp, i64, [load, i64, ['i64->ptr', w], 40]],
-                        [sched_tc, i64, [load, i64, ['i64->ptr', w], 48]]
+                        w,
+                        [load, i64, ['i64->ptr', ['+', tc, 122896]], 0],
+                        sched_rsp,
+                        [load, i64, ['i64->ptr', w], 40],
+                        sched_tc,
+                        [load, i64, ['i64->ptr', w], 48]
                     ],
                     [store, i64, ['i64->ptr', ['+', tc, 122928]], 0, 2],
                     [store, i64, ['i64->ptr', ['+', tc, 122936]], 0, wake_ns],
@@ -133,19 +135,17 @@ xa_acr_reactor_node_hs_routines() ->
         [
             routine,
             "rt_acr_node_lock_peer",
-            [[peer, i64], [dl_ns, i64]],
-            '->',
-            [i64],
-            [attrs, noguard],
+            [['$x7', peer, dl_ns]],
+            i64,
             [
-                'let',
-                [[lk, i64, ['+', peer, 16]]],
+                '$x9',
+                [lk, ['+', peer, 16]],
                 [
                     while,
                     ['==', 1, 1],
                     [
-                        'if',
-                        ['==', ['load-acq', i64, ['i64->ptr', lk], 0], 0],
+                        '$x13',
+                        ['load-acq', i64, ['i64->ptr', lk], 0],
                         ['let-mv', [[old, i64], [ok, b1]], [cas, i64, ['i64->ptr', lk], 0, 0, 1], ['if', ok, [ret, 0]]]
                     ],
                     [
@@ -161,17 +161,15 @@ xa_acr_reactor_node_hs_routines() ->
         [
             routine,
             "rt_acr_node_wait_dl",
-            [[fd, i64], [events, i64], [dl_ns, i64]],
-            '->',
-            [i64],
-            [attrs, noguard],
+            [['$x7', fd, events, dl_ns]],
+            i64,
             [
                 'let',
                 [[now, i64, [call, "rt_acr_now_ns"]]],
                 ['if', ['or', ['<', now, 0], ['>=', now, dl_ns]], [ret, 0]],
                 [
-                    'let',
-                    [[wms, i64, [sdiv, ['+', ['-', dl_ns, now], 999999], 1000000]]],
+                    '$x9',
+                    [wms, [sdiv, ['+', ['-', dl_ns, now], 999999], 1000000]],
                     [tailcall, "rt_acr_reactor_wait_fd", fd, events, ['if', ['<', wms, 1], 1, wms]]
                 ]
             ]
@@ -179,39 +177,41 @@ xa_acr_reactor_node_hs_routines() ->
         [
             routine,
             "rt_acr_node_xfer",
-            [[fd, i64], [buf, i64], [n, i64], [is_write, i64], [dl_ns, i64]],
+            [['$x7', fd, buf, n, is_write, dl_ns]],
             '->',
             [i64, i64],
             [attrs, noguard],
             [
-                'let',
-                [[off, i64, 0], [rc, i64, 0]],
+                '$x9',
+                [off, 0, rc, 0],
                 [
                     while,
                     ['<', off, n],
                     [
                         'if',
                         ['!=', is_write, 0],
-                        ['set!', rc, [sys, sendto, fd, ['+', buf, off], ['-', n, off], 16448, 0, 0]],
-                        ['set!', rc, [sys, recvfrom, fd, ['+', buf, off], ['-', n, off], 64, 0, 0]]
+                        [
+                            '$x10',
+                            rc,
+                            [sys, sendto, fd, ['+', buf, off], ['-', n, off], 16448, 0, 0],
+                            rc,
+                            [sys, recvfrom, fd, ['+', buf, off], ['-', n, off], 64, 0, 0]
+                        ]
                     ],
                     [
                         'if',
                         ['>', rc, 0],
                         ['set!', off, ['+', off, rc]],
                         [
-                            'if',
+                            '$x11',
                             ['!=', rc, -4],
+                            ['if', ['==', rc, 0], [ret, off, 0]],
+                            ['if', ['!=', rc, -11], [ret, off, rc]],
                             [
-                                progn,
-                                ['if', ['==', rc, 0], [ret, off, 0]],
-                                ['if', ['!=', rc, -11], [ret, off, rc]],
-                                [
-                                    'let',
-                                    [[wr, i64, [call, "rt_acr_node_wait_dl", fd, ['if', ['!=', is_write, 0], 4, 1], dl_ns]]],
-                                    ['if', ['==', wr, 0], [ret, off, -11]],
-                                    ['if', ['<', wr, 0], [ret, off, wr]]
-                                ]
+                                '$x9',
+                                [wr, [call, "rt_acr_node_wait_dl", fd, ['if', ['!=', is_write, 0], 4, 1], dl_ns]],
+                                ['$x13', wr, [ret, off, -11]],
+                                ['if', ['<', wr, 0], [ret, off, wr]]
                             ]
                         ]
                     ]
@@ -223,9 +223,7 @@ xa_acr_reactor_node_hs_routines() ->
             routine,
             "rt_acr_node_client_hs",
             [[fd, i64]],
-            '->',
-            [i64],
-            [attrs, noguard],
+            i64,
             [
                 'let-mv',
                 [[ck_p, i64], [ck_l, i64]],
@@ -233,15 +231,22 @@ xa_acr_reactor_node_hs_routines() ->
                 ['if', ['==', ck_p, 0], [ret, 0]]
             ],
             [
-                'let*',
+                '$x8',
                 [
-                    [sbuf, i64, ['ptr->i64', [alloca, 40]]],
-                    [ns_p, i64, ['+', sbuf, 8]],
-                    [cbuf, i64, ['ptr->i64', [alloca, 64]]],
-                    [cmac_p, i64, ['+', cbuf, 32]],
-                    [smac_rx, i64, ['ptr->i64', [alloca, 32]]],
-                    [smac_exp, i64, ['ptr->i64', [alloca, 32]]],
-                    [now1, i64, [call, "rt_acr_now_ns"]]
+                    sbuf,
+                    ['ptr->i64', [alloca, 40]],
+                    ns_p,
+                    ['+', sbuf, 8],
+                    cbuf,
+                    ['ptr->i64', [alloca, 64]],
+                    cmac_p,
+                    ['+', cbuf, 32],
+                    smac_rx,
+                    ['ptr->i64', [alloca, 32]],
+                    smac_exp,
+                    ['ptr->i64', [alloca, 32]],
+                    now1,
+                    [call, "rt_acr_now_ns"]
                 ],
                 ['if', ['<', now1, 0], [ret, 5]],
                 [
@@ -249,30 +254,23 @@ xa_acr_reactor_node_hs_routines() ->
                     [[g1, i64], [s1, i64]],
                     [call, "rt_acr_node_xfer", fd, sbuf, 40, 0, ['+', now1, 5000000000]],
                     [
-                        'if',
+                        '$x11',
                         ['!=', s1, 1],
-                        [
-                            progn,
-                            ['if', ['>', g1, 0], [ret, 4]],
-                            ['if', ['==', s1, 0], [ret, 2]],
-                            ['if', ['==', s1, -11], [ret, 3]],
-                            [ret, 5]
-                        ]
+                        ['if', ['>', g1, 0], [ret, 4]],
+                        ['$x13', s1, [ret, 2]],
+                        ['if', ['==', s1, -11], [ret, 3]],
+                        [ret, 5]
                     ]
                 ],
                 [
-                    'if',
-                    [
-                        '!=',
-                        [load, i64, ['i64->ptr', sbuf], 0],
-                        [load, i64, ['i64->ptr', ['val->i64', [data, "acr_d_node_magic"]]], 0]
-                    ],
-                    [ret, 0]
+                    '$x14',
+                    ['!=', [load, i64, ['i64->ptr', sbuf], 0], ['$x6', ['val->i64', [data, "acr_d_node_magic"]], 0]],
+                    0
                 ],
                 ['if', ['!=', [sys, getrandom, cbuf, 32, 0], 32], [ret, 0]],
                 [
-                    'if',
-                    ['==', [call, "rt_w2p_mac", ['val->i64', [data, "acr_d_node_lbl_c"]], ns_p, cbuf, cmac_p], 0],
+                    '$x13',
+                    [call, "rt_w2p_mac", ['val->i64', [data, "acr_d_node_lbl_c"]], ns_p, cbuf, cmac_p],
                     [ret, 0]
                 ],
                 [
@@ -287,19 +285,19 @@ xa_acr_reactor_node_hs_routines() ->
                     ]
                 ],
                 [
-                    'let',
-                    [[now3, i64, [call, "rt_acr_now_ns"]]],
+                    '$x9',
+                    [now3, [call, "rt_acr_now_ns"]],
                     ['if', ['<', now3, 0], [ret, 5]],
                     [
                         'let-mv',
                         [[g3, i64], [s3, i64]],
                         [call, "rt_acr_node_xfer", fd, smac_rx, 32, 0, ['+', now3, 5000000000]],
-                        ['if', ['!=', s3, 1], [ret, ['if', ['>', g3, 0], 2, 0]]]
+                        ['$x14', ['!=', s3, 1], ['if', ['>', g3, 0], 2, 0]]
                     ]
                 ],
                 [
-                    'if',
-                    ['==', [call, "rt_w2p_mac", ['val->i64', [data, "acr_d_node_lbl_s"]], cbuf, ns_p, smac_exp], 0],
+                    '$x13',
+                    [call, "rt_w2p_mac", ['val->i64', [data, "acr_d_node_lbl_s"]], cbuf, ns_p, smac_exp],
                     [ret, 0]
                 ],
                 ['if', ['==', [call, "rt_w2p_ct_eq", smac_exp, smac_rx, 32], 0], [ret, 0]],
@@ -315,10 +313,8 @@ xa_acr_reactor_node_dial_routines() ->
         [
             routine,
             "rt_acr_node_dial",
-            [[fd, i64], [ip, i64], [pi, i64]],
-            '->',
-            [i64],
-            [attrs, noguard],
+            [['$x7', fd, ip, pi]],
+            i64,
             [
                 'let',
                 [[one, ptr, [alloca, 8]], [sa, ptr, [alloca, 16]]],
@@ -330,11 +326,11 @@ xa_acr_reactor_node_dial_routines() ->
                 [store, i8, sa, 3, [trunc, i8, pi]],
                 [store, i32, sa, 4, [trunc, i32, ip]],
                 [
-                    'let',
-                    [[rc, i64, [sys, connect, fd, ['ptr->i64', sa], 16]]],
+                    '$x9',
+                    [rc, [sys, connect, fd, ['ptr->i64', sa], 16]],
                     [
-                        'if',
-                        ['!=', rc, 0],
+                        '$x12',
+                        rc,
                         [
                             progn,
                             ['if', ['and', ['!=', rc, -115], ['!=', rc, -114], ['!=', rc, -4]], [ret, 6]],
@@ -342,7 +338,7 @@ xa_acr_reactor_node_dial_routines() ->
                                 'let',
                                 [[now, i64, [call, "rt_acr_now_ns"]]],
                                 ['if', ['<', now, 0], [ret, 6]],
-                                ['if', ['==', [call, "rt_acr_connect_wait", fd, 10000, ['+', now, 10000000000]], 0], [ret, 6]]
+                                ['$x13', [call, "rt_acr_connect_wait", fd, 10000, ['+', now, 10000000000]], [ret, 6]]
                             ]
                         ]
                     ]
@@ -354,16 +350,18 @@ xa_acr_reactor_node_dial_routines() ->
             routine,
             "rt_acr_node_peer_get",
             [[ni, i64]],
-            '->',
-            [i64],
-            [attrs, noguard],
+            i64,
             [
-                'let*',
+                '$x8',
                 [
-                    [plk, i64, ['sym-addr', "rt_peer_lock"]],
-                    [bkt, i64, ['and', ni, 255]],
-                    [bkts_i, i64, ['sym-addr', "rt_peer_buckets"]],
-                    [peer, i64, 0]
+                    plk,
+                    ['sym-addr', "rt_peer_lock"],
+                    bkt,
+                    ['and', ni, 255],
+                    bkts_i,
+                    ['sym-addr', "rt_peer_buckets"],
+                    peer,
+                    0
                 ],
                 ['call-void', "rt_spin_lock", plk],
                 ['call-void', "rt_w2p_tc_lock_set", 64],
@@ -377,22 +375,21 @@ xa_acr_reactor_node_dial_routines() ->
                         ['set!', cur, [load, i64, ['i64->ptr', cur], 24]]
                     ],
                     [
-                        'if',
-                        ['!=', cur, 0],
+                        '$x12',
+                        cur,
                         ['set!', peer, cur],
                         [
-                            'let',
-                            [[new_p, i64, [call, "rt_perm_alloc_try", 48]]],
+                            '$x9',
+                            [new_p, [call, "rt_perm_alloc_try", 48]],
                             [
-                                'if',
-                                ['!=', new_p, 0],
+                                '$x12',
+                                new_p,
                                 [
                                     'let',
                                     [[np, ptr, ['i64->ptr', new_p]]],
                                     [store, i64, np, 0, ni],
                                     ['store-rel', i64, np, 8, -1],
-                                    [store, i64, np, 16, 0],
-                                    [store, i64, np, 24, [loadx, i64, ['i64->ptr', bkts_i], bkt, 8, 0]],
+                                    ['$x3', np, 16, 0, 24, [loadx, i64, ['i64->ptr', bkts_i], bkt, 8, 0]],
                                     ['store-rel', i64, np, 32, 0],
                                     [store, i64, np, 40, 0],
                                     [storex, i64, ['i64->ptr', bkts_i], bkt, 8, 0, new_p],
@@ -410,7 +407,7 @@ xa_acr_reactor_node_dial_routines() ->
         [
             routine,
             "rt_acr_node_drop_fd_locked",
-            [[peer, i64], [fd, i64]],
+            [['$x7', peer, fd]],
             '->',
             nil,
             [attrs, noguard],
@@ -427,21 +424,27 @@ xa_acr_reactor_node_send_routines() ->
         [
             routine,
             "rt_acr_node_write_frame",
-            [[peer, i64], [hdr, i64], [enc, i64], [plen, i64]],
-            '->',
-            [i64],
-            [attrs, noguard],
+            [['$x7', peer, hdr, enc, plen]],
+            i64,
             [
-                'let',
+                '$x9',
                 [
-                    [mh, i64, ['ptr->i64', [alloca, 56]]],
-                    [iov, i64, ['ptr->i64', [alloca, 32]]],
-                    [lk, i64, ['+', peer, 16]],
-                    [total, i64, ['+', plen, 12]],
-                    [dl, i64, 0],
-                    [off, i64, 0],
-                    [got, i64, 0],
-                    [fd, i64, -1]
+                    mh,
+                    ['ptr->i64', [alloca, 56]],
+                    iov,
+                    ['ptr->i64', [alloca, 32]],
+                    lk,
+                    ['+', peer, 16],
+                    total,
+                    ['+', plen, 12],
+                    dl,
+                    0,
+                    off,
+                    0,
+                    got,
+                    0,
+                    fd,
+                    -1
                 ],
                 [memset, ['i64->ptr', mh], [trunc, i8, 0], 56],
                 [store, i64, ['i64->ptr', mh], 16, iov],
@@ -449,8 +452,8 @@ xa_acr_reactor_node_send_routines() ->
                     while,
                     ['==', got, 0],
                     [
-                        'if',
-                        ['==', ['load-acq', i64, ['i64->ptr', lk], 0], 0],
+                        '$x13',
+                        ['load-acq', i64, ['i64->ptr', lk], 0],
                         [
                             'let-mv',
                             [[old, i64], [ok, b1]],
@@ -459,20 +462,20 @@ xa_acr_reactor_node_send_routines() ->
                         ]
                     ],
                     [
-                        'if',
-                        ['==', got, 0],
+                        '$x13',
+                        got,
                         [
                             'let',
                             [[now, i64, [call, "rt_acr_now_ns"]]],
                             ['if', ['<', now, 0], [ret, 1]],
-                            ['if', ['==', dl, 0], ['set!', dl, ['+', now, 999999999]]],
+                            ['$x15', ['==', dl, 0], dl, ['+', now, 999999999]],
                             ['if', ['>=', now, dl], [ret, 1]],
                             ['call-void', "rt_acr_node_backoff", ['+', now, 50000]]
                         ]
                     ]
                 ],
                 ['set!', fd, ['load-acq', i64, ['i64->ptr', peer], 8]],
-                ['if', ['<', fd, 0], [progn, ['call-void', "rt_spin_unlock", lk], [ret, 1]]],
+                ['$x11', ['<', fd, 0], ['call-void', "rt_spin_unlock", lk], [ret, 1]],
                 [
                     while,
                     ['==', 1, 1],
@@ -481,63 +484,50 @@ xa_acr_reactor_node_send_routines() ->
                         ['<', off, 12],
                         [
                             progn,
-                            [store, i64, ['i64->ptr', iov], 0, ['+', hdr, off]],
-                            [store, i64, ['i64->ptr', iov], 8, ['-', 12, off]],
-                            [store, i64, ['i64->ptr', iov], 16, ['+', enc, 24]],
-                            [store, i64, ['i64->ptr', iov], 24, plen],
+                            ['$x3', ['i64->ptr', iov], 0, ['+', hdr, off], 8, ['-', 12, off], 16, ['+', enc, 24], 24, plen],
                             [store, i64, ['i64->ptr', mh], 24, ['if', ['>', plen, 0], 2, 1]]
                         ],
                         [
                             progn,
-                            [store, i64, ['i64->ptr', iov], 0, ['+', ['+', enc, 12], off]],
-                            [store, i64, ['i64->ptr', iov], 8, ['-', total, off]],
+                            ['$x3', ['i64->ptr', iov], 0, ['$x40', enc, 12, off], 8, ['-', total, off]],
                             [store, i64, ['i64->ptr', mh], 24, 1]
                         ]
                     ],
                     [
-                        'let',
-                        [[rc, i64, [call, "rt_acr_sys_sendmsg", fd, mh, 16448]]],
+                        '$x9',
+                        [rc, [call, "rt_acr_sys_sendmsg", fd, mh, 16448]],
                         [
                             'if',
                             ['>', rc, 0],
                             [
                                 progn,
                                 ['set!', off, ['+', off, rc]],
-                                ['if', ['>=', off, total], [progn, ['call-void', "rt_spin_unlock", lk], [ret, 0]]]
+                                ['$x11', ['>=', off, total], ['call-void', "rt_spin_unlock", lk], [ret, 0]]
                             ],
                             [
-                                'if',
+                                '$x11',
                                 ['!=', rc, -4],
                                 [
-                                    progn,
+                                    '$x11',
+                                    ['==', rc, -11],
                                     [
-                                        'if',
-                                        ['==', rc, -11],
+                                        '$x13',
+                                        dl,
                                         [
-                                            progn,
-                                            [
-                                                'if',
-                                                ['==', dl, 0],
-                                                [
-                                                    'let',
-                                                    [[now0, i64, [call, "rt_acr_now_ns"]]],
-                                                    ['set!', dl, ['if', ['<', now0, 0], 1, ['+', now0, 999999999]]]
-                                                ]
-                                            ],
-                                            ['if', ['>', [call, "rt_acr_node_wait_dl", fd, 4, dl], 0], [continue]]
+                                            '$x9',
+                                            [now0, [call, "rt_acr_now_ns"]],
+                                            ['set!', dl, ['if', ['<', now0, 0], 1, ['+', now0, 999999999]]]
                                         ]
                                     ],
-                                    [
-                                        'let',
-                                        [
-                                            [pnid, i64, [load, i64, ['i64->ptr', peer], 0]],
-                                            [cgen, i64, ['load-acq', i64, ['i64->ptr', peer], 32]]
-                                        ],
-                                        ['call-void', "rt_acr_node_drop_fd_locked", peer, fd],
-                                        ['call-void', "rt_spin_unlock", lk],
-                                        ['call-void', "rt_acr_rmon_flush_node_gen", pnid, cgen],
-                                        [ret, 1]
-                                    ]
+                                    ['if', ['>', [call, "rt_acr_node_wait_dl", fd, 4, dl], 0], [continue]]
+                                ],
+                                [
+                                    '$x9',
+                                    [pnid, [load, i64, ['i64->ptr', peer], 0], cgen, ['load-acq', i64, ['i64->ptr', peer], 32]],
+                                    ['call-void', "rt_acr_node_drop_fd_locked", peer, fd],
+                                    ['call-void', "rt_spin_unlock", lk],
+                                    ['call-void', "rt_acr_rmon_flush_node_gen", pnid, cgen],
+                                    [ret, 1]
                                 ]
                             ]
                         ]
@@ -549,35 +539,40 @@ xa_acr_reactor_node_send_routines() ->
         [
             routine,
             "rt_acr_node_send_remote",
-            [[raw_pid, i64], [dst_node, i64], [msg, val]],
+            [['$x7', raw_pid, dst_node], [msg, val]],
             '->',
             [val],
             [
                 'let',
                 [[peer, i64, [call, "rt_w2p_peer_lookup", dst_node]]],
                 [
-                    'if',
+                    '$x11',
                     ['==', peer, 0],
-                    [progn, ['call-void', "rt_fatal_str", [data, "acr_d_node_msg_no_peer"]], [ret, [nil]]]
+                    ['call-void', "rt_fatal_str", [data, "acr_d_node_msg_no_peer"]],
+                    [ret, [nil]]
                 ],
                 ['call-void', "rt_acr_reactor_ensure"],
                 [
-                    'let*',
+                    '$x8',
                     [
-                        [enc, i64, [call, "rt_wire_encode", msg, 1]],
-                        [plen, i64, ['and', [load, i64, ['i64->ptr', enc], 16], 4294967295]],
-                        [hdr, i64, ['ptr->i64', [alloca, 16]]]
+                        enc,
+                        [call, "rt_wire_encode", msg, 1],
+                        plen,
+                        ['and', [load, i64, ['i64->ptr', enc], 16], 4294967295],
+                        hdr,
+                        ['ptr->i64', [alloca, 16]]
                     ],
                     [store, i32, ['i64->ptr', hdr], 0, [trunc, i32, plen]],
                     [store, i64, ['i64->ptr', hdr], 4, raw_pid],
                     [
-                        'let',
-                        [[st, i64, [call, "rt_acr_node_write_frame", peer, hdr, enc, plen]]],
+                        '$x9',
+                        [st, [call, "rt_acr_node_write_frame", peer, hdr, enc, plen]],
                         ['call-void', "rt_w2p_msg_free", enc],
                         [
-                            'if',
+                            '$x11',
                             ['!=', st, 0],
-                            [progn, ['call-void', "rt_fatal_str", [data, "acr_d_node_msg_send_err"]], [ret, [nil]]]
+                            ['call-void', "rt_fatal_str", [data, "acr_d_node_msg_send_err"]],
+                            [ret, [nil]]
                         ],
                         [ret, msg]
                     ]
@@ -593,74 +588,60 @@ xa_acr_reactor_node_ctrl_io_routines() ->
         [
             routine,
             "rt_acr_node_send_mon_req",
-            [[raw_pid, i64], [dst_node, i64], [peer, i64], [my_node, i64], [my_lid, i64], [ref, i64]],
-            '->',
-            [i64],
-            [attrs, noguard],
+            [['$x7', raw_pid, dst_node, peer, my_node, my_lid, ref]],
+            i64,
             [
-                'let',
-                [[now0, i64, [call, "rt_acr_now_ns"]]],
+                '$x9',
+                [now0, [call, "rt_acr_now_ns"]],
                 ['if', ['<', now0, 0], [ret, 0]],
                 [
-                    'let',
-                    [[dl, i64, ['+', now0, 999999999]], [lk, i64, ['+', peer, 16]]],
-                    ['if', ['!=', [call, "rt_acr_node_lock_peer", peer, dl], 0], [ret, 0]],
+                    '$x9',
+                    [dl, ['+', now0, 999999999], lk, ['+', peer, 16]],
+                    ['$x12', [call, "rt_acr_node_lock_peer", peer, dl], [ret, 0]],
                     [
-                        'let',
+                        '$x9',
+                        [fd, ['load-acq', i64, ['i64->ptr', peer], 8], cgen, ['load-acq', i64, ['i64->ptr', peer], 32]],
+                        ['$x11', ['or', ['<', fd, 0], ['<=', cgen, 0]], ['call-void', "rt_spin_unlock", lk], [ret, 0]],
                         [
-                            [fd, i64, ['load-acq', i64, ['i64->ptr', peer], 8]],
-                            [cgen, i64, ['load-acq', i64, ['i64->ptr', peer], 32]]
-                        ],
-                        [
-                            'if',
-                            ['or', ['<', fd, 0], ['<=', cgen, 0]],
-                            [progn, ['call-void', "rt_spin_unlock", lk], [ret, 0]]
-                        ],
-                        [
-                            'if',
-                            ['==', [call, "rt_acr_rmon_add", ref, my_node, my_lid, raw_pid, dst_node, cgen], 0],
+                            '$x13',
+                            [call, "rt_acr_rmon_add", ref, my_node, my_lid, raw_pid, dst_node, cgen],
                             [progn, ['call-void', "rt_spin_unlock", lk], [ret, -1]]
                         ],
                         [
-                            'let',
+                            '$x9',
                             [
-                                [cbuf, i64, ['ptr->i64', [alloca, 48]]],
-                                [mh, i64, ['ptr->i64', [alloca, 56]]],
-                                [iov, i64, ['ptr->i64', [alloca, 16]]],
-                                [off, i64, 0]
+                                cbuf,
+                                ['ptr->i64', [alloca, 48]],
+                                mh,
+                                ['ptr->i64', [alloca, 56]],
+                                iov,
+                                ['ptr->i64', [alloca, 16]],
+                                off,
+                                0
                             ],
                             [store, i32, ['i64->ptr', cbuf], 0, [trunc, i32, 2147483649]],
-                            [store, i64, ['i64->ptr', cbuf], 4, raw_pid],
-                            [store, i64, ['i64->ptr', cbuf], 12, my_node],
-                            [store, i64, ['i64->ptr', cbuf], 20, my_lid],
-                            [store, i64, ['i64->ptr', cbuf], 28, ref],
-                            [store, i64, ['i64->ptr', cbuf], 36, 0],
+                            ['$x3', ['i64->ptr', cbuf], 4, raw_pid, 12, my_node, 20, my_lid, 28, ref, 36, 0],
                             [memset, ['i64->ptr', mh], [trunc, i8, 0], 56],
-                            [store, i64, ['i64->ptr', mh], 16, iov],
-                            [store, i64, ['i64->ptr', mh], 24, 1],
+                            ['$x3', ['i64->ptr', mh], 16, iov, 24, 1],
                             [
                                 while,
                                 ['<', off, 44],
-                                [store, i64, ['i64->ptr', iov], 0, ['+', cbuf, off]],
-                                [store, i64, ['i64->ptr', iov], 8, ['-', 44, off]],
+                                ['$x3', ['i64->ptr', iov], 0, ['+', cbuf, off], 8, ['-', 44, off]],
                                 [
-                                    'let',
-                                    [[rc, i64, [call, "rt_acr_sys_sendmsg", fd, mh, 16448]]],
+                                    '$x9',
+                                    [rc, [call, "rt_acr_sys_sendmsg", fd, mh, 16448]],
                                     [
                                         'if',
                                         ['>', rc, 0],
                                         ['set!', off, ['+', off, rc]],
                                         [
-                                            'if',
+                                            '$x11',
                                             ['!=', rc, -4],
-                                            [
-                                                progn,
-                                                ['if', ['==', rc, -11], ['if', ['>', [call, "rt_acr_node_wait_dl", fd, 4, dl], 0], [continue]]],
-                                                ['call-void', "rt_acr_node_drop_fd_locked", peer, fd],
-                                                ['call-void', "rt_spin_unlock", lk],
-                                                ['call-void', "rt_acr_rmon_flush_node_gen", dst_node, cgen],
-                                                [ret, 2]
-                                            ]
+                                            ['if', ['==', rc, -11], ['if', ['>', [call, "rt_acr_node_wait_dl", fd, 4, dl], 0], [continue]]],
+                                            ['call-void', "rt_acr_node_drop_fd_locked", peer, fd],
+                                            ['call-void', "rt_spin_unlock", lk],
+                                            ['call-void', "rt_acr_rmon_flush_node_gen", dst_node, cgen],
+                                            [ret, 2]
                                         ]
                                     ]
                                 ]
@@ -675,56 +656,54 @@ xa_acr_reactor_node_ctrl_io_routines() ->
         [
             routine,
             "rt_acr_node_read_exact_dl",
-            [[fd, i64], [buf, i64], [n, i64], [timeout_ns, i64]],
-            '->',
-            [i64],
-            [attrs, noguard],
+            [['$x7', fd, buf, n, timeout_ns]],
+            i64,
             [
-                'let',
-                [[now0, i64, [call, "rt_acr_now_ns"]]],
+                '$x9',
+                [now0, [call, "rt_acr_now_ns"]],
                 ['if', ['<', now0, 0], [ret, 0]],
                 [
-                    'let',
+                    '$x9',
                     [
-                        [dl, i64, ['+', now0, timeout_ns]],
-                        [off, i64, 0],
-                        [pfd_i, i64, ['ptr->i64', [alloca, 8]]],
-                        [ts_i, i64, ['ptr->i64', [alloca, 16]]]
+                        dl,
+                        ['+', now0, timeout_ns],
+                        off,
+                        0,
+                        pfd_i,
+                        ['ptr->i64', [alloca, 8]],
+                        ts_i,
+                        ['ptr->i64', [alloca, 16]]
                     ],
                     [
                         while,
                         ['<', off, n],
                         [
-                            'let',
-                            [[rc, i64, [sys, recvfrom, fd, ['+', buf, off], ['-', n, off], 64, 0, 0]]],
+                            '$x9',
+                            [rc, [sys, recvfrom, fd, ['+', buf, off], ['-', n, off], 64, 0, 0]],
                             [
                                 'if',
                                 ['>', rc, 0],
                                 ['set!', off, ['+', off, rc]],
                                 [
-                                    'if',
+                                    '$x11',
                                     ['!=', rc, -4],
+                                    ['if', ['or', ['==', rc, 0], ['!=', rc, -11]], [ret, 0]],
                                     [
-                                        progn,
-                                        ['if', ['or', ['==', rc, 0], ['!=', rc, -11]], [ret, 0]],
+                                        'let',
+                                        [[now, i64, [call, "rt_acr_now_ns"]]],
+                                        ['if', ['or', ['<', now, 0], ['>=', now, dl]], [ret, 0]],
                                         [
-                                            'let',
-                                            [[now, i64, [call, "rt_acr_now_ns"]]],
-                                            ['if', ['or', ['<', now, 0], ['>=', now, dl]], [ret, 0]],
+                                            '$x9',
+                                            ['rem', ['-', dl, now]],
+                                            ['$x3', ['i64->ptr', ts_i], 0, [udiv, 'rem', 1000000000], 8, [urem, 'rem', 1000000000]],
+                                            [store, i32, ['i64->ptr', pfd_i], 0, [trunc, i32, fd]],
+                                            [store, i16, ['i64->ptr', pfd_i], 4, [trunc, i16, 1]],
+                                            [store, i16, ['i64->ptr', pfd_i], 6, [trunc, i16, 0]],
                                             [
-                                                'let',
-                                                [['rem', i64, ['-', dl, now]]],
-                                                [store, i64, ['i64->ptr', ts_i], 0, [udiv, 'rem', 1000000000]],
-                                                [store, i64, ['i64->ptr', ts_i], 8, [urem, 'rem', 1000000000]],
-                                                [store, i32, ['i64->ptr', pfd_i], 0, [trunc, i32, fd]],
-                                                [store, i16, ['i64->ptr', pfd_i], 4, [trunc, i16, 1]],
-                                                [store, i16, ['i64->ptr', pfd_i], 6, [trunc, i16, 0]],
-                                                [
-                                                    'let',
-                                                    [[prc, i64, [sys, ppoll, pfd_i, 1, ts_i, 0, 8]]],
-                                                    ['if', ['==', prc, -4], [continue]],
-                                                    ['if', ['<=', prc, 0], [ret, 0]]
-                                                ]
+                                                '$x9',
+                                                [prc, [sys, ppoll, pfd_i, 1, ts_i, 0, 8]],
+                                                ['if', ['==', prc, -4], [continue]],
+                                                ['if', ['<=', prc, 0], [ret, 0]]
                                             ]
                                         ]
                                     ]
@@ -739,52 +718,46 @@ xa_acr_reactor_node_ctrl_io_routines() ->
         [
             routine,
             "rt_acr_ctrl_write_exact",
-            [[fd, i64], [buf, i64], [n, i64], [dl_ns, i64]],
-            '->',
-            [i64],
-            [attrs, noguard],
+            [['$x7', fd, buf, n, dl_ns]],
+            i64,
             [
-                'let',
-                [[off, i64, 0], [pfd_i, i64, ['ptr->i64', [alloca, 8]]], [ts_i, i64, ['ptr->i64', [alloca, 16]]]],
+                '$x9',
+                [off, 0, pfd_i, ['ptr->i64', [alloca, 8]], ts_i, ['ptr->i64', [alloca, 16]]],
                 [
                     while,
                     ['<', off, n],
                     [
-                        'let',
-                        [[rc, i64, [sys, sendto, fd, ['+', buf, off], ['-', n, off], 16448, 0, 0]]],
+                        '$x9',
+                        [rc, [sys, sendto, fd, ['+', buf, off], ['-', n, off], 16448, 0, 0]],
                         [
                             'if',
                             ['>', rc, 0],
                             ['set!', off, ['+', off, rc]],
                             [
-                                'if',
+                                '$x11',
                                 ['!=', rc, -4],
+                                ['if', ['!=', rc, -11], [ret, -1]],
                                 [
-                                    progn,
-                                    ['if', ['!=', rc, -11], [ret, -1]],
+                                    'let',
+                                    [[now, i64, [call, "rt_acr_now_ns"]]],
+                                    ['$x14', ['or', ['<', now, 0], ['>=', now, dl_ns]], ['if', ['>', off, 0], -1, 0]],
                                     [
                                         'let',
-                                        [[now, i64, [call, "rt_acr_now_ns"]]],
-                                        ['if', ['or', ['<', now, 0], ['>=', now, dl_ns]], [ret, ['if', ['>', off, 0], -1, 0]]],
+                                        [['rem', i64, ['-', dl_ns, now]]],
+                                        ['$x3', ['i64->ptr', ts_i], 0, [udiv, 'rem', 1000000000], 8, [urem, 'rem', 1000000000]],
+                                        [store, i32, ['i64->ptr', pfd_i], 0, [trunc, i32, fd]],
+                                        [store, i16, ['i64->ptr', pfd_i], 4, [trunc, i16, 4]],
+                                        [store, i16, ['i64->ptr', pfd_i], 6, [trunc, i16, 0]],
                                         [
-                                            'let',
-                                            [['rem', i64, ['-', dl_ns, now]]],
-                                            [store, i64, ['i64->ptr', ts_i], 0, [udiv, 'rem', 1000000000]],
-                                            [store, i64, ['i64->ptr', ts_i], 8, [urem, 'rem', 1000000000]],
-                                            [store, i32, ['i64->ptr', pfd_i], 0, [trunc, i32, fd]],
-                                            [store, i16, ['i64->ptr', pfd_i], 4, [trunc, i16, 4]],
-                                            [store, i16, ['i64->ptr', pfd_i], 6, [trunc, i16, 0]],
+                                            '$x9',
+                                            [prc, [sys, ppoll, pfd_i, 1, ts_i, 0, 8]],
+                                            ['if', ['==', prc, -4], [continue]],
+                                            ['$x14', ['==', prc, 0], ['if', ['>', off, 0], -1, 0]],
+                                            ['if', ['<', prc, 0], [ret, -1]],
                                             [
-                                                'let',
-                                                [[prc, i64, [sys, ppoll, pfd_i, 1, ts_i, 0, 8]]],
-                                                ['if', ['==', prc, -4], [continue]],
-                                                ['if', ['==', prc, 0], [ret, ['if', ['>', off, 0], -1, 0]]],
-                                                ['if', ['<', prc, 0], [ret, -1]],
-                                                [
-                                                    'let',
-                                                    [[rev, i64, ['and', [zext, i64, [load, i16, ['i64->ptr', pfd_i], 6]], 65535]]],
-                                                    ['if', ['!=', ['and', rev, 56], 0], [ret, -1]]
-                                                ]
+                                                '$x9',
+                                                [rev, ['and', [zext, i64, [load, i16, ['i64->ptr', pfd_i], 6]], 65535]],
+                                                ['if', ['!=', ['and', rev, 56], 0], [ret, -1]]
                                             ]
                                         ]
                                     ]
@@ -800,16 +773,10 @@ xa_acr_reactor_node_ctrl_io_routines() ->
             routine,
             "rt_acr_ctrl_alloc",
             nil,
-            '->',
-            [i64],
-            [attrs, noguard],
+            i64,
             [
-                'let',
-                [
-                    [lk, i64, ['sym-addr', "acr_ctrl_fl_lock"]],
-                    [fl, i64, ['sym-addr', "acr_ctrl_fl_head"]],
-                    [n, i64, 0]
-                ],
+                '$x9',
+                [lk, ['sym-addr', "acr_ctrl_fl_lock"], fl, ['sym-addr', "acr_ctrl_fl_head"], n, 0],
                 ['call-void', "rt_spin_lock", lk],
                 ['set!', n, [load, i64, ['i64->ptr', fl], 0]],
                 ['if', ['!=', n, 0], [store, i64, ['i64->ptr', fl], 0, [load, i64, ['i64->ptr', n], 0]]],
@@ -831,10 +798,10 @@ xa_acr_reactor_node_ctrl_worker_routines() ->
             '->',
             nil,
             [attrs, noguard],
-            ['if', ['==', job, 0], [ret]],
+            ['$x13', job, [ret]],
             [
-                'let',
-                [[lk, i64, ['sym-addr', "acr_ctrl_fl_lock"]], [fl, i64, ['sym-addr', "acr_ctrl_fl_head"]]],
+                '$x9',
+                [lk, ['sym-addr', "acr_ctrl_fl_lock"], fl, ['sym-addr', "acr_ctrl_fl_head"]],
                 ['call-void', "rt_spin_lock", lk],
                 [store, i64, ['i64->ptr', job], 0, [load, i64, ['i64->ptr', fl], 0]],
                 [store, i64, ['i64->ptr', fl], 0, job],
@@ -849,40 +816,46 @@ xa_acr_reactor_node_ctrl_worker_routines() ->
             nil,
             [attrs, noguard],
             [
-                'let',
+                '$x9',
                 [
-                    [qlk, i64, ['sym-addr', "acr_ctrl_q_lock"]],
-                    [qhd, i64, ['sym-addr', "acr_ctrl_q_head"]],
-                    [qtl, i64, ['sym-addr', "acr_ctrl_q_tail"]],
-                    [qft, i64, ['sym-addr', "acr_ctrl_q_futex"]],
-                    [qln, i64, ['sym-addr', "acr_ctrl_q_len"]],
-                    [fbuf, i64, ['ptr->i64', [alloca, 48]]]
+                    qlk,
+                    ['sym-addr', "acr_ctrl_q_lock"],
+                    qhd,
+                    ['sym-addr', "acr_ctrl_q_head"],
+                    qtl,
+                    ['sym-addr', "acr_ctrl_q_tail"],
+                    qft,
+                    ['sym-addr', "acr_ctrl_q_futex"],
+                    qln,
+                    ['sym-addr', "acr_ctrl_q_len"],
+                    fbuf,
+                    ['ptr->i64', [alloca, 48]]
                 ],
                 [
                     while,
                     ['==', 1, 1],
                     [
-                        'let',
-                        [[job, i64, 0], [seq, i64, 0]],
+                        '$x9',
+                        [job, 0, seq, 0],
                         ['call-void', "rt_spin_lock", qlk],
-                        ['set!', job, [load, i64, ['i64->ptr', qhd], 0]],
+                        ['set!', job, ['$x6', qhd, 0]],
                         [
-                            'if',
-                            ['!=', job, 0],
+                            '$x12',
+                            job,
                             [
-                                'let',
-                                [[nxt, i64, [load, i64, ['i64->ptr', job], 0]]],
+                                '$x9',
+                                [nxt, ['$x6', job, 0]],
                                 [store, i64, ['i64->ptr', job], 0, 0],
                                 [store, i64, ['i64->ptr', qhd], 0, nxt],
                                 ['if', ['==', nxt, 0], [store, i64, ['i64->ptr', qtl], 0, 0]],
                                 [xadd, i64, ['i64->ptr', qln], 0, -1]
                             ],
-                            ['set!', seq, [load, i64, ['i64->ptr', qft], 0]]
+                            ['set!', seq, ['$x6', qft, 0]]
                         ],
                         ['call-void', "rt_spin_unlock", qlk],
                         [
-                            'if',
-                            ['==', job, 0],
+                            '$x13',
+                            job,
                             [
                                 progn,
                                 [
@@ -900,13 +873,23 @@ xa_acr_reactor_node_ctrl_worker_routines() ->
                             'let*',
                             [
                                 [jp, ptr, ['i64->ptr', job]],
-                                [kind, i64, [load, i64, jp, 8]],
-                                [a0, i64, [load, i64, jp, 16]],
-                                [a1, i64, [load, i64, jp, 24]],
-                                [a2, i64, [load, i64, jp, 32]],
-                                [a3, i64, [load, i64, jp, 40]],
-                                [a4, i64, [load, i64, jp, 48]],
-                                [a5, i64, [load, i64, jp, 56]]
+                                [
+                                    '$x2',
+                                    kind,
+                                    [load, i64, jp, 8],
+                                    a0,
+                                    [load, i64, jp, 16],
+                                    a1,
+                                    [load, i64, jp, 24],
+                                    a2,
+                                    [load, i64, jp, 32],
+                                    a3,
+                                    [load, i64, jp, 40],
+                                    a4,
+                                    [load, i64, jp, 48],
+                                    a5,
+                                    [load, i64, jp, 56]
+                                ]
                             ],
                             ['call-void', "rt_acr_ctrl_free", job],
                             [
@@ -919,18 +902,14 @@ xa_acr_reactor_node_ctrl_worker_routines() ->
                                         'if',
                                         ['and', ['!=', a0, 0], ['>=', now, 0]],
                                         [
-                                            'let',
-                                            [[dl, i64, ['+', now, 250000000]]],
+                                            '$x9',
+                                            [dl, ['+', now, 250000000]],
                                             [store, i32, ['i64->ptr', fbuf], 0, [trunc, i32, 2147483650]],
-                                            [store, i64, ['i64->ptr', fbuf], 4, a1],
-                                            [store, i64, ['i64->ptr', fbuf], 12, a2],
-                                            [store, i64, ['i64->ptr', fbuf], 20, a3],
-                                            [store, i64, ['i64->ptr', fbuf], 28, a4],
-                                            [store, i64, ['i64->ptr', fbuf], 36, 0],
+                                            ['$x3', ['i64->ptr', fbuf], 4, a1, 12, a2, 20, a3, 28, a4, 36, 0],
                                             ['call-void', "rt_spin_lock", a0],
                                             [
-                                                'let',
-                                                [[cfd, i64, ['load-acq', i64, ['i64->ptr', a0], 8]]],
+                                                '$x9',
+                                                [cfd, ['load-acq', i64, ['i64->ptr', a0], 8]],
                                                 [
                                                     'if',
                                                     ['>=', cfd, 0],
@@ -944,15 +923,15 @@ xa_acr_reactor_node_ctrl_worker_routines() ->
                                             ['call-void', "rt_spin_unlock", a0]
                                         ]
                                     ],
-                                    ['if', ['!=', a0, 0], ['call-void', "rt_acr_conn_release", a0]]
+                                    ['$x12', a0, ['call-void', "rt_acr_conn_release", a0]]
                                 ]
                             ],
                             [
                                 'if',
                                 ['==', kind, 2],
                                 [
-                                    'let',
-                                    [[peer, i64, [call, "rt_w2p_peer_lookup", a0]], [now, i64, [call, "rt_acr_now_ns"]]],
+                                    '$x9',
+                                    [peer, [call, "rt_w2p_peer_lookup", a0], now, [call, "rt_acr_now_ns"]],
                                     [
                                         'if',
                                         [
@@ -963,35 +942,35 @@ xa_acr_reactor_node_ctrl_worker_routines() ->
                                             ['>=', ['load-acq', i64, ['i64->ptr', peer], 8], 0]
                                         ],
                                         [
-                                            'let',
-                                            [[dl, i64, ['+', now, 250000000]]],
+                                            '$x9',
+                                            [dl, ['+', now, 250000000]],
                                             [store, i32, ['i64->ptr', fbuf], 0, [trunc, i32, 2147483651]],
-                                            [store, i64, ['i64->ptr', fbuf], 4, a1],
-                                            [store, i64, ['i64->ptr', fbuf], 12, a4],
-                                            [store, i64, ['i64->ptr', fbuf], 20, a2],
-                                            [store, i64, ['i64->ptr', fbuf], 28, a3],
-                                            [store, i64, ['i64->ptr', fbuf], 36, 0],
+                                            ['$x3', ['i64->ptr', fbuf], 4, a1, 12, a4, 20, a2, 28, a3, 36, 0],
                                             [
-                                                'if',
-                                                ['==', [call, "rt_acr_node_lock_peer", peer, dl], 0],
+                                                '$x13',
+                                                [call, "rt_acr_node_lock_peer", peer, dl],
                                                 [
-                                                    'let',
+                                                    '$x9',
                                                     [
-                                                        [pfd, i64, ['load-acq', i64, ['i64->ptr', peer], 8]],
-                                                        [pgen, i64, ['load-acq', i64, ['i64->ptr', peer], 32]],
-                                                        [dropped, i64, 0]
+                                                        pfd,
+                                                        ['load-acq', i64, ['i64->ptr', peer], 8],
+                                                        pgen,
+                                                        ['load-acq', i64, ['i64->ptr', peer], 32],
+                                                        dropped,
+                                                        0
                                                     ],
                                                     [
                                                         'if',
                                                         ['and', ['>=', pfd, 0], ['==', pgen, a5]],
                                                         [
-                                                            'if',
+                                                            '$x11',
                                                             ['<', [call, "rt_acr_ctrl_write_exact", pfd, fbuf, 44, dl], 0],
-                                                            [progn, ['call-void', "rt_acr_node_drop_fd_locked", peer, pfd], ['set!', dropped, 1]]
+                                                            ['call-void', "rt_acr_node_drop_fd_locked", peer, pfd],
+                                                            ['set!', dropped, 1]
                                                         ]
                                                     ],
                                                     ['call-void', "rt_spin_unlock", ['+', peer, 16]],
-                                                    ['if', ['!=', dropped, 0], ['call-void', "rt_acr_rmon_flush_node_gen", a0, a5]]
+                                                    ['$x12', dropped, ['call-void', "rt_acr_rmon_flush_node_gen", a0, a5]]
                                                 ]
                                             ]
                                         ]
@@ -1018,8 +997,8 @@ xa_acr_reactor_node_ctrl_submit_routines() ->
             [attrs, noguard],
             ['if', ['!=', ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_ctrl_inited"]], 0], 0], [ret]],
             [
-                'let',
-                [[lk, i64, ['sym-addr', "acr_ctrl_init_lock"]]],
+                '$x9',
+                [lk, ['sym-addr', "acr_ctrl_init_lock"]],
                 ['call-void', "rt_spin_lock", lk],
                 [
                     'if',
@@ -1031,32 +1010,30 @@ xa_acr_reactor_node_ctrl_submit_routines() ->
                     [
                         apple,
                         [
-                            'let',
-                            [
-                                [tc, i64, [call, "rt_w2p_alloc_thread_tc", 0, 3, 0, 0, 0, 0, 0]],
-                                [tid_out, i64, ['ptr->i64', [alloca, 8]]]
-                            ],
+                            '$x9',
+                            [tc, [call, "rt_w2p_alloc_thread_tc", 0, 3, 0, 0, 0, 0, 0], tid_out, ['ptr->i64', [alloca, 8]]],
                             ['if', ['==', tc, 0], [progn, ['call-void', "rt_spin_unlock", lk], [ret]]],
                             [
-                                'if',
+                                '$x11',
                                 ['<', [call, "rt_pal_thread_spawn_tc", ['sym-addr', "rt_acr_ctrl_worker_entry"], 0, tc, tid_out], 0],
-                                [progn, ['sys-void', munmap, tc, 131072], ['call-void', "rt_spin_unlock", lk], [ret]]
+                                ['sys-void', munmap, tc, 131072],
+                                ['call-void', "rt_spin_unlock", lk],
+                                [ret]
                             ]
                         ]
                     ],
                     [
                         android,
                         [
-                            'let',
-                            [
-                                [tc, i64, [call, "rt_w2p_alloc_thread_tc", 0, 3, 0, 0, 0, 0, 0]],
-                                [tid_out, i64, ['ptr->i64', [alloca, 8]]]
-                            ],
+                            '$x9',
+                            [tc, [call, "rt_w2p_alloc_thread_tc", 0, 3, 0, 0, 0, 0, 0], tid_out, ['ptr->i64', [alloca, 8]]],
                             ['if', ['==', tc, 0], [progn, ['call-void', "rt_spin_unlock", lk], [ret]]],
                             [
-                                'if',
+                                '$x11',
                                 ['<', [call, "rt_pal_thread_spawn_tc", ['sym-addr', "rt_acr_ctrl_worker_entry"], 0, tc, tid_out], 0],
-                                [progn, ['sys-void', munmap, tc, 131072], ['call-void', "rt_spin_unlock", lk], [ret]]
+                                ['sys-void', munmap, tc, 131072],
+                                ['call-void', "rt_spin_unlock", lk],
+                                [ret]
                             ]
                         ]
                     ],
@@ -1075,29 +1052,25 @@ xa_acr_reactor_node_ctrl_submit_routines() ->
                                 'let',
                                 [[tc, i64, [call, "rt_w2p_alloc_thread_tc", 0, 3, 0, ['+', stk, 65536], 0, 0, 0]]],
                                 [
-                                    'if',
+                                    '$x11',
                                     ['==', tc, 0],
-                                    [progn, ['sys-void', munmap, stk, 524288], ['call-void', "rt_spin_unlock", lk], [ret]]
+                                    ['sys-void', munmap, stk, 524288],
+                                    ['call-void', "rt_spin_unlock", lk],
+                                    [ret]
                                 ],
                                 [
-                                    'let',
+                                    '$x9',
                                     [
-                                        [
-                                            tid,
-                                            i64,
-                                            [call, "rt_clone_thread", ['sym-addr', "rt_acr_ctrl_worker_entry"], 0, ['+', stk, 524272], tc]
-                                        ]
+                                        tid,
+                                        [call, "rt_clone_thread", ['sym-addr', "rt_acr_ctrl_worker_entry"], 0, ['+', stk, 524272], tc]
                                     ],
                                     [
-                                        'if',
+                                        '$x11',
                                         ['<', tid, 0],
-                                        [
-                                            progn,
-                                            ['sys-void', munmap, tc, 131072],
-                                            ['sys-void', munmap, stk, 524288],
-                                            ['call-void', "rt_spin_unlock", lk],
-                                            [ret]
-                                        ]
+                                        ['sys-void', munmap, tc, 131072],
+                                        ['sys-void', munmap, stk, 524288],
+                                        ['call-void', "rt_spin_unlock", lk],
+                                        [ret]
                                     ]
                                 ]
                             ]
@@ -1112,31 +1085,30 @@ xa_acr_reactor_node_ctrl_submit_routines() ->
             routine,
             "rt_acr_ctrl_submit",
             [[job, i64]],
-            '->',
-            [i64],
-            [attrs, noguard],
-            ['if', ['==', job, 0], [ret, 0]],
+            i64,
+            ['$x13', job, [ret, 0]],
             ['call-void', "rt_acr_ctrl_ensure"],
-            ['if', ['==', ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_ctrl_inited"]], 0], 0], [ret, 0]],
+            ['$x13', ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_ctrl_inited"]], 0], [ret, 0]],
             [
-                'let',
+                '$x9',
                 [
-                    [qlk, i64, ['sym-addr', "acr_ctrl_q_lock"]],
-                    [qhd, i64, ['sym-addr', "acr_ctrl_q_head"]],
-                    [qtl, i64, ['sym-addr', "acr_ctrl_q_tail"]],
-                    [qft, i64, ['sym-addr', "acr_ctrl_q_futex"]],
-                    [qln, i64, ['sym-addr', "acr_ctrl_q_len"]]
+                    qlk,
+                    ['sym-addr', "acr_ctrl_q_lock"],
+                    qhd,
+                    ['sym-addr', "acr_ctrl_q_head"],
+                    qtl,
+                    ['sym-addr', "acr_ctrl_q_tail"],
+                    qft,
+                    ['sym-addr', "acr_ctrl_q_futex"],
+                    qln,
+                    ['sym-addr', "acr_ctrl_q_len"]
                 ],
                 [store, i64, ['i64->ptr', job], 0, 0],
                 ['call-void', "rt_spin_lock", qlk],
+                ['$x11', ['>=', ['$x6', qln, 0], 16384], ['call-void', "rt_spin_unlock", qlk], [ret, 0]],
                 [
-                    'if',
-                    ['>=', [load, i64, ['i64->ptr', qln], 0], 16384],
-                    [progn, ['call-void', "rt_spin_unlock", qlk], [ret, 0]]
-                ],
-                [
-                    'let',
-                    [[tl, i64, [load, i64, ['i64->ptr', qtl], 0]]],
+                    '$x9',
+                    [tl, ['$x6', qtl, 0]],
                     [
                         'if',
                         ['==', tl, 0],
@@ -1154,35 +1126,25 @@ xa_acr_reactor_node_ctrl_submit_routines() ->
         [
             routine,
             "rt_acr_node_send_down_async",
-            [[conn, i64], [remote_pid, i64], [watcher_lid, i64], [ref, i64], [reason_code, i64]],
+            [['$x7', conn, remote_pid, watcher_lid, ref, reason_code]],
             '->',
             nil,
             [attrs, noguard],
             [
-                'let',
-                [[job, i64, [call, "rt_acr_ctrl_alloc"]]],
-                [
-                    'if',
-                    ['==', job, 0],
-                    [progn, ['if', ['!=', conn, 0], ['call-void', "rt_acr_conn_release", conn]], [ret]]
-                ],
+                '$x9',
+                [job, [call, "rt_acr_ctrl_alloc"]],
+                ['$x13', job, [progn, ['$x12', conn, ['call-void', "rt_acr_conn_release", conn]], [ret]]],
                 [
                     'let',
                     [[jp, ptr, ['i64->ptr', job]]],
-                    [store, i64, jp, 8, 1],
-                    [store, i64, jp, 16, conn],
-                    [store, i64, jp, 24, remote_pid],
-                    [store, i64, jp, 32, watcher_lid],
-                    [store, i64, jp, 40, ref],
-                    [store, i64, jp, 48, reason_code],
-                    [store, i64, jp, 56, 0],
+                    ['$x3', jp, 8, 1, 16, conn, 24, remote_pid, 32, watcher_lid, 40, ref, 48, reason_code, 56, 0],
                     [
-                        'if',
-                        ['==', [call, "rt_acr_ctrl_submit", job], 0],
+                        '$x13',
+                        [call, "rt_acr_ctrl_submit", job],
                         [
                             progn,
                             ['call-void', "rt_acr_ctrl_free", job],
-                            ['if', ['!=', conn, 0], ['call-void', "rt_acr_conn_release", conn]]
+                            ['$x12', conn, ['call-void', "rt_acr_conn_release", conn]]
                         ]
                     ]
                 ]
@@ -1191,32 +1153,36 @@ xa_acr_reactor_node_ctrl_submit_routines() ->
         [
             routine,
             "rt_acr_node_send_demon_async",
-            [
-                [raw_pid, i64],
-                [dst_node, i64],
-                [watcher_node, i64],
-                [watcher_lid, i64],
-                [ref, i64],
-                [conn_gen, i64]
-            ],
+            [['$x7', raw_pid, dst_node, watcher_node, watcher_lid, ref, conn_gen]],
             '->',
             nil,
             [attrs, noguard],
             [
-                'let',
-                [[job, i64, [call, "rt_acr_ctrl_alloc"]]],
-                ['if', ['==', job, 0], [ret]],
+                '$x9',
+                [job, [call, "rt_acr_ctrl_alloc"]],
+                ['$x13', job, [ret]],
                 [
                     'let',
                     [[jp, ptr, ['i64->ptr', job]]],
-                    [store, i64, jp, 8, 2],
-                    [store, i64, jp, 16, dst_node],
-                    [store, i64, jp, 24, raw_pid],
-                    [store, i64, jp, 32, watcher_lid],
-                    [store, i64, jp, 40, ref],
-                    [store, i64, jp, 48, watcher_node],
-                    [store, i64, jp, 56, conn_gen],
-                    ['if', ['==', [call, "rt_acr_ctrl_submit", job], 0], ['call-void', "rt_acr_ctrl_free", job]]
+                    [
+                        '$x3',
+                        jp,
+                        8,
+                        2,
+                        16,
+                        dst_node,
+                        24,
+                        raw_pid,
+                        32,
+                        watcher_lid,
+                        40,
+                        ref,
+                        48,
+                        watcher_node,
+                        56,
+                        conn_gen
+                    ],
+                    ['$x13', [call, "rt_acr_ctrl_submit", job], ['call-void', "rt_acr_ctrl_free", job]]
                 ]
             ]
         ]
@@ -1229,35 +1195,28 @@ xa_acr_reactor_node_watch_routines() ->
         [
             routine,
             "rt_acr_peer_watch_read_hdr",
-            [[fd, i64], [buf, i64], [peer, i64], [my_gen, i64]],
-            '->',
-            [i64],
-            [attrs, noguard],
+            [['$x7', fd, buf, peer, my_gen]],
+            i64,
             [
-                'let',
-                [
-                    [off, i64, 0],
-                    [dl, i64, 0],
-                    [pfd_i, i64, ['ptr->i64', [alloca, 8]]],
-                    [ts_i, i64, ['ptr->i64', [alloca, 16]]]
-                ],
+                '$x9',
+                [off, 0, dl, 0, pfd_i, ['ptr->i64', [alloca, 8]], ts_i, ['ptr->i64', [alloca, 16]]],
                 [
                     while,
                     ['<', off, 12],
                     [
-                        'let',
-                        [[rc, i64, [sys, recvfrom, fd, ['+', buf, off], ['-', 12, off], 64, 0, 0]]],
+                        '$x9',
+                        [rc, [sys, recvfrom, fd, ['+', buf, off], ['-', 12, off], 64, 0, 0]],
                         [
                             'if',
                             ['>', rc, 0],
                             [
                                 progn,
                                 [
-                                    'if',
-                                    ['==', off, 0],
+                                    '$x13',
+                                    off,
                                     [
-                                        'let',
-                                        [[now0, i64, [call, "rt_acr_now_ns"]]],
+                                        '$x9',
+                                        [now0, [call, "rt_acr_now_ns"]],
                                         ['if', ['<', now0, 0], [ret, 0]],
                                         ['set!', dl, ['+', now0, 5000000000]]
                                     ]
@@ -1265,51 +1224,47 @@ xa_acr_reactor_node_watch_routines() ->
                                 ['set!', off, ['+', off, rc]]
                             ],
                             [
-                                'if',
+                                '$x11',
                                 ['!=', rc, -4],
+                                ['if', ['or', ['==', rc, 0], ['!=', rc, -11]], [ret, 0]],
                                 [
-                                    progn,
-                                    ['if', ['or', ['==', rc, 0], ['!=', rc, -11]], [ret, 0]],
-                                    [
-                                        'if',
-                                        ['==', off, 0],
-                                        [progn, [store, i64, ['i64->ptr', ts_i], 0, 5], [store, i64, ['i64->ptr', ts_i], 8, 0]],
-                                        [
-                                            'let',
-                                            [[now, i64, [call, "rt_acr_now_ns"]]],
-                                            ['if', ['or', ['<', now, 0], ['>=', now, dl]], [ret, 0]],
-                                            [
-                                                'let',
-                                                [['rem', i64, ['-', dl, now]]],
-                                                [store, i64, ['i64->ptr', ts_i], 0, [udiv, 'rem', 1000000000]],
-                                                [store, i64, ['i64->ptr', ts_i], 8, [urem, 'rem', 1000000000]]
-                                            ]
-                                        ]
-                                    ],
-                                    [store, i32, ['i64->ptr', pfd_i], 0, [trunc, i32, fd]],
-                                    [store, i16, ['i64->ptr', pfd_i], 4, [trunc, i16, 1]],
-                                    [store, i16, ['i64->ptr', pfd_i], 6, [trunc, i16, 0]],
+                                    '$x13',
+                                    off,
+                                    [progn, ['$x3', ['i64->ptr', ts_i], 0, 5, 8, 0]],
                                     [
                                         'let',
-                                        [[prc, i64, [sys, ppoll, pfd_i, 1, ts_i, 0, 8]]],
-                                        ['if', ['==', prc, -4], [continue]],
-                                        ['if', ['<', prc, 0], [ret, 0]],
+                                        [[now, i64, [call, "rt_acr_now_ns"]]],
+                                        ['if', ['or', ['<', now, 0], ['>=', now, dl]], [ret, 0]],
+                                        [
+                                            '$x9',
+                                            ['rem', ['-', dl, now]],
+                                            ['$x3', ['i64->ptr', ts_i], 0, [udiv, 'rem', 1000000000], 8, [urem, 'rem', 1000000000]]
+                                        ]
+                                    ]
+                                ],
+                                [store, i32, ['i64->ptr', pfd_i], 0, [trunc, i32, fd]],
+                                [store, i16, ['i64->ptr', pfd_i], 4, [trunc, i16, 1]],
+                                [store, i16, ['i64->ptr', pfd_i], 6, [trunc, i16, 0]],
+                                [
+                                    '$x9',
+                                    [prc, [sys, ppoll, pfd_i, 1, ts_i, 0, 8]],
+                                    ['if', ['==', prc, -4], [continue]],
+                                    ['if', ['<', prc, 0], [ret, 0]],
+                                    [
+                                        'if',
+                                        ['==', prc, 0],
                                         [
                                             'if',
-                                            ['==', prc, 0],
+                                            ['!=', off, 0],
+                                            [ret, 0],
                                             [
                                                 'if',
-                                                ['!=', off, 0],
-                                                [ret, 0],
                                                 [
-                                                    'if',
-                                                    [
-                                                        'or',
-                                                        ['!=', ['load-acq', i64, ['i64->ptr', peer], 8], fd],
-                                                        ['!=', ['load-acq', i64, ['i64->ptr', peer], 32], my_gen]
-                                                    ],
-                                                    [ret, 0]
-                                                ]
+                                                    'or',
+                                                    ['!=', ['load-acq', i64, ['i64->ptr', peer], 8], fd],
+                                                    ['!=', ['load-acq', i64, ['i64->ptr', peer], 32], my_gen]
+                                                ],
+                                                [ret, 0]
                                             ]
                                         ]
                                     ]
@@ -1330,40 +1285,41 @@ xa_acr_reactor_node_watch_routines() ->
             [attrs, noguard],
             [impl, ['acr-lib', ['call-void', "rt_acr_lib_thr_forget"]]],
             [
-                'let*',
+                '$x8',
                 [
-                    [my_fd, i64, [load, i64, ['i64->ptr', ctx], 0]],
-                    [peer, i64, [load, i64, ['i64->ptr', ctx], 8]],
-                    [peer_nid, i64, [load, i64, ['i64->ptr', ctx], 24]],
-                    [my_gen, i64, [load, i64, ['i64->ptr', ctx], 32]],
-                    [hdr_i, i64, ['ptr->i64', [alloca, 16]]],
-                    [body_i, i64, ['ptr->i64', [alloca, 32]]]
+                    my_fd,
+                    [load, i64, ['i64->ptr', ctx], 0],
+                    peer,
+                    [load, i64, ['i64->ptr', ctx], 8],
+                    peer_nid,
+                    [load, i64, ['i64->ptr', ctx], 24],
+                    my_gen,
+                    [load, i64, ['i64->ptr', ctx], 32],
+                    hdr_i,
+                    ['ptr->i64', [alloca, 16]],
+                    body_i,
+                    ['ptr->i64', [alloca, 32]]
                 ],
                 ['call-void', "rt_acr_conn_release", ctx],
                 [
                     while,
                     ['==', 1, 1],
-                    ['if', ['==', [call, "rt_acr_peer_watch_read_hdr", my_fd, hdr_i, peer, my_gen], 0], [break]],
+                    ['$x13', [call, "rt_acr_peer_watch_read_hdr", my_fd, hdr_i, peer, my_gen], [break]],
                     [
                         'let*',
                         [
                             [hp, ptr, ['i64->ptr', hdr_i]],
-                            [tag, i64, [zext, i64, [load, i32, hp, 0]]],
-                            [rpid, i64, [load, i64, hp, 4]]
+                            ['$x2', tag, [zext, i64, [load, i32, hp, 0]], rpid, [load, i64, hp, 4]]
                         ],
                         [
                             'if',
                             ['==', tag, 2147483650],
                             [
                                 progn,
-                                ['if', ['==', [call, "rt_acr_node_read_exact_dl", my_fd, body_i, 32, 5000000000], 0], [break]],
+                                ['$x13', [call, "rt_acr_node_read_exact_dl", my_fd, body_i, 32, 5000000000], [break]],
                                 [
                                     'let*',
-                                    [
-                                        [bp, ptr, ['i64->ptr', body_i]],
-                                        [ref, i64, [load, i64, bp, 8]],
-                                        [reason, i64, [load, i64, bp, 16]]
-                                    ],
+                                    [[bp, ptr, ['i64->ptr', body_i]], ['$x2', ref, [load, i64, bp, 8], reason, [load, i64, bp, 16]]],
                                     ['call-void', "rt_acr_rmon_handle_down", peer_nid, my_gen, ref, rpid, reason]
                                 ]
                             ],
@@ -1379,8 +1335,8 @@ xa_acr_reactor_node_watch_routines() ->
                         ['==', ['load-acq', i64, ['i64->ptr', peer], 32], my_gen]
                     ],
                     [
-                        'let',
-                        [[locked, i64, 0]],
+                        '$x9',
+                        [locked, 0],
                         [
                             while,
                             ['==', locked, 0],
@@ -1388,8 +1344,8 @@ xa_acr_reactor_node_watch_routines() ->
                                 'let',
                                 [[now, i64, [call, "rt_acr_now_ns"]]],
                                 [
-                                    'if',
-                                    ['==', [call, "rt_acr_node_lock_peer", peer, ['if', ['<', now, 0], 1, ['+', now, 1000000000]]], 0],
+                                    '$x13',
+                                    [call, "rt_acr_node_lock_peer", peer, ['if', ['<', now, 0], 1, ['+', now, 1000000000]]],
                                     ['set!', locked, 1],
                                     [
                                         'if',
@@ -1404,22 +1360,19 @@ xa_acr_reactor_node_watch_routines() ->
                             ]
                         ],
                         [
-                            'if',
-                            ['!=', locked, 0],
+                            '$x12',
+                            locked,
                             [
                                 progn,
                                 [
-                                    'if',
+                                    '$x11',
                                     [
                                         'and',
                                         ['==', ['load-acq', i64, ['i64->ptr', peer], 8], my_fd],
                                         ['==', ['load-acq', i64, ['i64->ptr', peer], 32], my_gen]
                                     ],
-                                    [
-                                        progn,
-                                        ['call-void', "rt_acr_reactor_del_fd", my_fd, 0],
-                                        ['store-rel', i64, ['i64->ptr', peer], 8, -1]
-                                    ]
+                                    ['call-void', "rt_acr_reactor_del_fd", my_fd, 0],
+                                    ['store-rel', i64, ['i64->ptr', peer], 8, -1]
                                 ],
                                 ['call-void', "rt_spin_unlock", ['+', peer, 16]]
                             ]
@@ -1429,12 +1382,16 @@ xa_acr_reactor_node_watch_routines() ->
                 ['sys-void', close, my_fd],
                 ['call-void', "rt_acr_rmon_flush_node_gen", peer_nid, my_gen],
                 [
-                    'let*',
+                    '$x8',
                     [
-                        [tc, i64, ['tc-load', base]],
-                        [sb, i64, [load, i64, ['i64->ptr', tc], 584]],
-                        [ssz, i64, [load, i64, ['i64->ptr', tc], 592]],
-                        [tid, i64, [sys, gettid]]
+                        tc,
+                        ['tc-load', base],
+                        sb,
+                        [load, i64, ['i64->ptr', tc], 584],
+                        ssz,
+                        [load, i64, ['i64->ptr', tc], 592],
+                        tid,
+                        [sys, gettid]
                     ],
                     [
                         impl,
@@ -1451,13 +1408,11 @@ xa_acr_reactor_node_watch_routines() ->
         [
             routine,
             "rt_acr_node_read_hdr",
-            [[fd, i64], [buf, i64]],
-            '->',
-            [i64],
-            [attrs, noguard],
+            [['$x7', fd, buf]],
+            i64,
             [
-                'let',
-                [[off, i64, 0], [rc, i64, 0]],
+                '$x9',
+                [off, 0, rc, 0],
                 [
                     while,
                     ['<', off, 12],
@@ -1586,11 +1541,10 @@ xa_acr_reactor_node_accept_routines() ->
             [attrs, noguard],
             [impl, ['acr-lib', ['call-void', "rt_acr_lib_thr_forget"]]],
             [
-                'let',
-                [[one_i, i64, ['ptr->i64', [alloca, 4]]], [ts_i, i64, ['ptr->i64', [alloca, 16]]]],
+                '$x9',
+                [one_i, ['ptr->i64', [alloca, 4]], ts_i, ['ptr->i64', [alloca, 16]]],
                 [store, i32, ['i64->ptr', one_i], 0, [trunc, i32, 1]],
-                [store, i64, ['i64->ptr', ts_i], 0, 0],
-                [store, i64, ['i64->ptr', ts_i], 8, 50000000],
+                ['$x3', ['i64->ptr', ts_i], 0, 0, 8, 50000000],
                 [
                     while,
                     ['==', 1, 1],
@@ -1616,14 +1570,10 @@ xa_acr_reactor_node_accept_routines() ->
                             [
                                 apple,
                                 [
-                                    'let',
-                                    [
-                                        [tc, i64, [call, "rt_w2p_alloc_thread_tc", 0, 3, 0, 0, 0, 0, 0]],
-                                        [tid_out, i64, ['ptr->i64', [alloca, 8]]]
-                                    ],
+                                    '$x9',
+                                    [tc, [call, "rt_w2p_alloc_thread_tc", 0, 3, 0, 0, 0, 0, 0], tid_out, ['ptr->i64', [alloca, 8]]],
                                     ['if', ['==', tc, 0], [progn, [call, "rt_w2p_hs_rel", cfd], ['sys-void', close, cfd], [continue]]],
-                                    [store, i64, ['i64->ptr', tc], 584, 0],
-                                    [store, i64, ['i64->ptr', tc], 592, 0],
+                                    ['$x3', ['i64->ptr', tc], 584, 0, 592, 0],
                                     [
                                         'if',
                                         ['<', [call, "rt_pal_thread_spawn_tc", ['sym-addr', "rt_acr_node_conn_loop"], cfd, tc, tid_out], 0],
@@ -1634,14 +1584,10 @@ xa_acr_reactor_node_accept_routines() ->
                             [
                                 android,
                                 [
-                                    'let',
-                                    [
-                                        [tc, i64, [call, "rt_w2p_alloc_thread_tc", 0, 3, 0, 0, 0, 0, 0]],
-                                        [tid_out, i64, ['ptr->i64', [alloca, 8]]]
-                                    ],
+                                    '$x9',
+                                    [tc, [call, "rt_w2p_alloc_thread_tc", 0, 3, 0, 0, 0, 0, 0], tid_out, ['ptr->i64', [alloca, 8]]],
                                     ['if', ['==', tc, 0], [progn, [call, "rt_w2p_hs_rel", cfd], ['sys-void', close, cfd], [continue]]],
-                                    [store, i64, ['i64->ptr', tc], 584, 0],
-                                    [store, i64, ['i64->ptr', tc], 592, 0],
+                                    ['$x3', ['i64->ptr', tc], 584, 0, 592, 0],
                                     [
                                         'if',
                                         ['<', [call, "rt_pal_thread_spawn_tc", ['sym-addr', "rt_acr_node_conn_loop"], cfd, tc, tid_out], 0],
@@ -1674,16 +1620,12 @@ xa_acr_reactor_node_accept_routines() ->
                                                 [continue]
                                             ]
                                         ],
-                                        [store, i64, ['i64->ptr', tc], 584, stk],
-                                        [store, i64, ['i64->ptr', tc], 592, 2097152],
+                                        ['$x3', ['i64->ptr', tc], 584, stk, 592, 2097152],
                                         [
-                                            'let',
+                                            '$x9',
                                             [
-                                                [
-                                                    tid,
-                                                    i64,
-                                                    [call, "rt_clone_thread", ['sym-addr', "rt_acr_node_conn_loop"], cfd, ['+', stk, 2097136], tc]
-                                                ]
+                                                tid,
+                                                [call, "rt_clone_thread", ['sym-addr', "rt_acr_node_conn_loop"], cfd, ['+', stk, 2097136], tc]
                                             ],
                                             [
                                                 'if',
@@ -2013,19 +1955,24 @@ xa_acr_reactor_node_connect_routines() ->
 
 %% Return Alien-S v2 routines for ACR distributed node-listen, node-connect and remote send primitives.
 xa_acr_reactor_node_routines() ->
-    xa_acr_reactor_concat(
-        [
-            xa_acr_reactor_node_hs_routines(),
-            xa_acr_reactor_node_dial_routines(),
-            xa_acr_reactor_node_send_routines(),
-            xa_acr_reactor_node_ctrl_io_routines(),
-            xa_acr_reactor_node_ctrl_worker_routines(),
-            xa_acr_reactor_node_ctrl_submit_routines(),
-            xa_acr_reactor_node_watch_routines(),
-            xa_acr_reactor_node_conn_routines(),
-            xa_acr_reactor_node_accept_routines(),
-            xa_acr_reactor_node_listen_routines(),
-            xa_acr_reactor_node_connect_routines()
-        ]
+    xa_air_rt_w1n_expand_list(
+        xa_acr_reactor_concat(
+            [
+                xa_acr_reactor_node_hs_routines(),
+                xa_acr_reactor_node_dial_routines(),
+                xa_acr_reactor_node_send_routines(),
+                xa_acr_reactor_node_ctrl_io_routines(),
+                xa_acr_reactor_node_ctrl_worker_routines(),
+                xa_acr_reactor_node_ctrl_submit_routines(),
+                xa_acr_reactor_node_watch_routines(),
+                xa_acr_reactor_node_conn_routines(),
+                xa_acr_reactor_node_accept_routines(),
+                xa_acr_reactor_node_listen_routines(),
+                xa_acr_reactor_node_connect_routines()
+            ]
+        ),
+        nil,
+        xa_air_rt_w1n_stmpl(),
+        nil
     ).
 
