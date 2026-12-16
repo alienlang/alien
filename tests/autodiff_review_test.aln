@@ -1095,6 +1095,61 @@
                                    8.98846567431158e+307 1.7976931348623157e+308 1.0e22 1048575.9999999999)
            lim))))
 
+;; Verifies hyper-u-sq matches hyper-sq and hyper-u-mul bit-for-bit without spurious (u+u)*v overflow or (+Inf)*0 NaN.
+(def- hyper-u-sq-case-ok? ((a f64) (u f64) (v f64) (w f64)) -> bool
+  (let ((ref (ad/hyper-sq (ad/make-hyperdual a u v w))))
+    (bind ((hv f64) (h1 f64) (h2 f64) (h12 f64)) (ad/hyper-u-sq a u v w)
+      (bind ((mv f64) (m1 f64) (m2 f64) (m12 f64)) (ad/hyper-u-mul a u v w a u v w)
+        (and (u64= (f64->bits hv) (f64->bits (ad/hyperdual-v ref)))
+             (u64= (f64->bits h1) (f64->bits (ad/hyperdual-d1 ref)))
+             (u64= (f64->bits h2) (f64->bits (ad/hyperdual-d2 ref)))
+             (u64= (f64->bits h12) (f64->bits (ad/hyperdual-d12 ref)))
+             (u64= (f64->bits h12) (f64->bits m12)))))))
+
+;; Guards hyper-u-sq overflow parity and ad-hessian-u on finite large-tangent off-diagonal seeds.
+(def- hyper-u-sq-overflow-parity-check () -> bool
+  (let* ((x (f64-vec-set (f64-vec-make 2 1.0) 1 2.0))
+         (lim (ad/ad-limits))
+         (hu (ad/ad-hessian-u
+               (lambda ((xv f64-vec) (i i64) (j i64)) -> (values f64 f64 f64 f64)
+                 (let ((d0 (f64- (f64-vec-ref xv 0) 1.0))
+                       (d1 (f64- (f64-vec-ref xv 1) 2.0))
+                       (u0 (if (fx= i 0) 1.0 0.0)) (v0 (if (fx= j 0) 1.0 0.0))
+                       (u1 (if (fx= i 1) 1.0 0.0)) (v1 (if (fx= j 1) 1.0 0.0)))
+                   (if (and (fx= i 0) (fx= j 0))
+                     (values 0.0625 0.0 0.0 0.0)
+                     (ad/hyper-u-sq (f64+ 0.25 (f64+ (f64* 1e308 d0) (f64* 1e-10 d1)))
+                       (f64+ (f64* 1e308 u0) (f64* 1e-10 u1))
+                       (f64+ (f64* 1e308 v0) (f64* 1e-10 v1)) 0.0))))
+               x lim)))
+    (and (hyper-u-sq-case-ok? 0.25 1e308 0.0 0.0)
+         (hyper-u-sq-case-ok? 0.25 1e308 1e-10 0.0)
+         (hyper-u-sq-case-ok? 1e-10 1e308 0.0 1e308)
+         (hyper-u-sq-case-ok? 1e-308 1e-10 1e-10 0.0)
+         (match hu
+           ((res/Ok h)
+            (let ((exp12 (f64+ (f64* 1e308 1e-10) (f64* 1e308 1e-10))))
+              (and (u64= (f64->bits (f64-vec-ref h 1)) (f64->bits exp12))
+                   (u64= (f64->bits (f64-vec-ref h 2)) (f64->bits exp12)))))
+           ((res/Err _) nil)))))
+
+;; Guards hyper-u-sin macro hygiene against caller variables named _v, _a, _b, _ab on fast (|x|<pi/4) and cold (|x|>=pi/4) paths.
+(def- hyper-u-sin-hygiene-check () -> bool
+  (let ((_v 2.0) (_a 3.0) (_b 5.0) (_ab 7.0))
+    (bind ((sv0 f64) (sa0 f64) (sb0 f64) (sab0 f64)) (ad/hyper-u-sin 0.5 _v _a _b)
+      (bind ((sv1 f64) (sa1 f64) (sb1 f64) (sab1 f64)) (ad/hyper-u-sin 1.5 _a _b _v)
+        (let ((r0 (ad/hyper-sin (ad/make-hyperdual 0.5 2.0 3.0 5.0)))
+              (r1 (ad/hyper-sin (ad/make-hyperdual 1.5 3.0 5.0 2.0))))
+          (and (f64< (abs-f (f64- sv0 (ad/hyperdual-v r0))) 1e-15)
+               (f64< (abs-f (f64- sa0 (ad/hyperdual-d1 r0))) 1e-15)
+               (f64< (abs-f (f64- sb0 (ad/hyperdual-d2 r0))) 1e-15)
+               (f64< (abs-f (f64- sab0 (ad/hyperdual-d12 r0))) 1e-15)
+               (f64< (abs-f (f64- sv1 (ad/hyperdual-v r1))) 1e-15)
+               (f64< (abs-f (f64- sa1 (ad/hyperdual-d1 r1))) 1e-15)
+               (f64< (abs-f (f64- sb1 (ad/hyperdual-d2 r1))) 1e-15)
+               (f64< (abs-f (f64- sab1 (ad/hyperdual-d12 r1))) 1e-15)))))))
+
+;; Runs all autodiff review checks and returns AUTODIFF_REVIEW_OK on full pass.
 (def main () -> str
   (let ((r (report)))
     (if (and (equal r "pow=111111111 active-pow=111 leaf=111111111111 active-adj=11 box=1111111 h1=111 m4=1111 m5=1")
@@ -1105,7 +1160,8 @@
              (jet4-name-capture-check) (tbuf-lookahead2-and-u64-fin-check) (tbuf-negzero-adj-check)
              (nlsq-swing221-parity-check) (tbuf-macro-err-semantics-check)
              (nlsq-pred-gram-normal-guards-check) (tbuf-sin-full-range-check)
-             (tbuf-sin-math-pure-parity-check))
+             (tbuf-sin-math-pure-parity-check) (hyper-u-sq-overflow-parity-check)
+             (hyper-u-sin-hygiene-check))
       "AUTODIFF_REVIEW_OK"
       (error (cat r " sc=" (bit (sincos-check)) " hlp=" (bit (helpers-check))
                   " tb=" (bit (tbuf-check)) " fad=" (bit (fast-ad-check))
@@ -1117,4 +1173,5 @@
                   " j4nc=" (bit (jet4-name-capture-check)) " tla2=" (bit (tbuf-lookahead2-and-u64-fin-check))
                   " tnz=" (bit (tbuf-negzero-adj-check)) " tme=" (bit (tbuf-macro-err-semantics-check))
                   " npg=" (bit (nlsq-pred-gram-normal-guards-check)) " tsfr=" (bit (tbuf-sin-full-range-check))
-                  " tsmp=" (bit (tbuf-sin-math-pure-parity-check)))))))
+                  " tsmp=" (bit (tbuf-sin-math-pure-parity-check)) " husq=" (bit (hyper-u-sq-overflow-parity-check))
+                  " hush=" (bit (hyper-u-sin-hygiene-check)))))))
