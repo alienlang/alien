@@ -4008,9 +4008,9 @@ def xav_a64_tcf_has_sa_p(tcf: XaiIntIntMap) -> bool:
         else None
     )
 
-# Format diagnostic when static-label-tainted input mask `hit` (bits 0..7 GPR, bit 8 FP, bit 9 TC) enters `who`.
+# Format diagnostic when static-label-tainted input mask `hit` (bits 0..7 GPR, 8 FP, 9 TC, 19..27 CS GPR) enters `who`.
 def xav_a64_sa_sink_msg(hit: int, who: str, fn_name: str, idx: int) -> str:
-    return (fn_name + "@" + str(idx) + ": forbidden static code/data label address passed in " + (("x" + str(xav_a64_first_bit((hit & 255), 0))) if (not al_num_eq((hit & 255), 0)) else ("fp" if (not al_num_eq((hit & 256), 0)) else "tc")) + " to " + who + " (stores through parameter)")
+    return (fn_name + "@" + str(idx) + ": forbidden static code/data label address passed in " + (("x" + str(xav_a64_first_bit((hit & 255), 0))) if (not al_num_eq((hit & 255), 0)) else (("x" + str(xav_a64_first_bit((hit & 267911168), 0))) if (not al_num_eq((hit & 267911168), 0)) else ("fp" if (not al_num_eq((hit & 256), 0)) else "tc"))) + " to " + who + " (stores through parameter)")
 
 # Clear clean-overwrite bit 16 on every key in `tcf` when a callee sets sentinel `-16` (`tc-out`).
 def xav_a64_tcf_clr_ovr(tcf: XaiIntIntMap) -> XaiIntIntMap:
@@ -4143,7 +4143,7 @@ def xav_a64_p_set_mask(wm: int, v: int, p0: int, p1: int, p2: int, p3: int, p4: 
         q0, q1, q2, q3, q4, q5 = xav_a64_p_set(r, v, p0, p1, p2, p3, p4, p5)
         return xav_a64_p_set_mask((wm & al_wrap((wm - 1))), v, q0, q1, q2, q3, q4, q5)
 
-# Read 12-bit provenance of FP register `d` (0..31) from `(fp0, fp1, fph)`.
+# Read 12-bit provenance of FP register `d` (0..31) from `(fp0, fp1, fph)` (fph[32..47] tracks `d8..d15`).
 def xav_a64_fp_get(d: int, fp0: int, fp1: int, fph: int) -> int:
     if ((d < 0) or (d >= 32)):
         return 0
@@ -4152,7 +4152,7 @@ def xav_a64_fp_get(d: int, fp0: int, fp1: int, fph: int) -> int:
     elif (d < 8):
         return ((fp1 >> (al_wrap((al_wrap((d - 5)) * 12)) & 63)) & 4095)
     elif (d < 16):
-        return ((fp1 >> 48) & 4095)
+        return ((0 if al_num_eq((fph & xav_bit(al_wrap((d + 24)))), 0) else ((fp1 >> 48) & 4095)) | (0 if al_num_eq((fph & xav_bit(al_wrap((d + 32)))), 0) else 256))
     else:
         return ((0 if al_num_eq((fph & xav_bit(al_wrap((d - 16)))), 0) else ((fp1 >> 36) & 4095)) | (0 if al_num_eq((fph & xav_bit(d)), 0) else 256))
 
@@ -4173,13 +4173,17 @@ def xav_a64_fp_set(d: int, v: int, fp0: int, fp1: int, fph: int) -> tuple[int, i
     elif (d < 8):
         return (fp0, xav_a64_p_put_w(fp1, al_wrap((d - 5)), v), fph)
     elif (d < 16):
-        return (fp0, (fp1 | al_wrap(((v & 4095) << 48))), fph)
+        gb = xav_bit(al_wrap((d + 24)))
+        h0 = (fph & (xav_bit(al_wrap((d + 32))) ^ 281474976710655))
+        if al_num_eq(v, 0):
+            return (fp0, fp1, (h0 & (gb ^ 281474976710655)))
+        else:
+            return (fp0, (fp1 | al_wrap(((v & 4095) << 48))), (h0 | gb))
     else:
         gb = xav_bit(al_wrap((d - 16)))
-        ib = xav_bit(d)
-        h0 = (fph & (ib ^ 4294967295))
+        h0 = (fph & (xav_bit(d) ^ 281474976710655))
         if al_num_eq(v, 0):
-            return (fp0, fp1, (h0 & (gb ^ 4294967295)))
+            return (fp0, fp1, (h0 & (gb ^ 281474976710655)))
         else:
             return (fp0, (fp1 | al_wrap(((v & 4095) << 36))), (h0 | gb))
 
@@ -4192,9 +4196,9 @@ def xav_a64_fp_set_mask(dm: int, v: int, fp0: int, fp1: int, fph: int) -> tuple[
         q0, q1, qh = xav_a64_fp_set(d, v, fp0, fp1, fph)
         return xav_a64_fp_set_mask((dm & al_wrap((dm - 1))), v, q0, q1, qh)
 
-# Union of all caller-saved FP provenances (`d0..d7` and active `d16..d31`) for passing `fp-in` into a callee.
+# Union of all FP provenances (`d0..d7`, `d8..d15`, and `d16..d31`) for passing `fp-in` into a callee.
 def xav_a64_fp_caller_union(fp0: int, fp1: int, fph: int) -> int:
-    return ((fp0 & 4095) | (((fp0 >> 12) & 4095) | (((fp0 >> 24) & 4095) | (((fp0 >> 36) & 4095) | (((fp0 >> 48) & 4095) | ((fp1 & 4095) | (((fp1 >> 12) & 4095) | (((fp1 >> 24) & 4095) | ((0 if al_num_eq((fph & 65535), 0) else ((fp1 >> 36) & 4095)) | (0 if al_num_eq((fph >> 16), 0) else 256))))))))))
+    return ((fp0 & 4095) | (((fp0 >> 12) & 4095) | (((fp0 >> 24) & 4095) | (((fp0 >> 36) & 4095) | (((fp0 >> 48) & 4095) | ((fp1 & 4095) | (((fp1 >> 12) & 4095) | (((fp1 >> 24) & 4095) | ((0 if al_num_eq((fph & 65535), 0) else ((fp1 >> 36) & 4095)) | ((0 if al_num_eq(((fph >> 32) & 255), 0) else ((fp1 >> 48) & 4095)) | (0 if al_num_eq((((fph >> 16) & 65535) | ((fph >> 40) & 255)), 0) else 256)))))))))))
 
 # Apply a 10-bit callee input dependency mask `dep` to caller's current `(p0, p1, afp, atc)` -> 12-bit provenance.
 def xav_a64_sa_apply_dep(dep: int, p0: int, p1: int, afp: int, atc: int) -> int:

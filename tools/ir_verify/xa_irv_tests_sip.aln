@@ -2412,7 +2412,11 @@
                                          (str-x 16 28 224) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
                 (list "xfn_jws" 0 32 t ltm-sink)))
         "forbidden static code/data label address passed in x0 to xfn_jws (stores through parameter)"))
-      (append (xav-a64-neg-r536-cases ltm-sink) (xav-a64-neg-r672-sip-cases)))))
+      (append (xav-a64-neg-r536-cases ltm-sink)
+        (append (xav-a64-neg-r672-sip-cases)
+          (append (xav-a64-neg-sa-oc-cases)
+            (append (xav-a64-neg-sa-oc-bcs-cases)
+              (append (xav-a64-neg-sa-oc-xzr-cs-cases) (xav-a64-neg-sa-oc-mut-cases)))))))))
 
 ;; Negative AArch64 fixtures (R536): pin `393` join disagreement, `.Ltm` x0/x1 rewrites, Err1/Ok/Err2 order, and `390`.
 (def xav-a64-neg-r536-cases ((ltm-sink list)) -> list
@@ -2853,7 +2857,7 @@
         "stores through parameter"))
     (xav-a64-bce-neg-cases)))
 
-;; Positive AArch64 fixtures (R191h/R191i/R191j): add-i bound tightening, `movk hw=1` controls, `-O2` `.Ltm` MV epilogue, BCE & `7000+off`.
+;; Positive AArch64 fixtures: add-i bound tightening, `movk hw=1` controls, `-O2` `.Ltm` MV epilogue, BCE, `7000+off`, and `sa-oc`.
 (def xav-a64-r191h-pos-cases () -> list
   (append
     (list
@@ -2990,4 +2994,4 @@
                                          (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
               (list "xfn_ucs_g" 0 32 t '((lbl "xfn_ucs_g") (cmp-i 0 100) (bcond "cs" ".Lge")
                                          (movz 5 7 0) (stur-x 5 0 0) (lbl ".Lge") (movz 0 7 0) (ret)))))))
-    (xav-a64-bce-pos-cases)))
+    (append (xav-a64-bce-pos-cases) (xav-a64-pos-sa-oc-cases))))

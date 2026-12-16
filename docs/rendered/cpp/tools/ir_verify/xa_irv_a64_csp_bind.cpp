@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 191 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 187 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -574,7 +574,6 @@ template <typename C> inline auto al_reverse(const C& xs) {
 [[nodiscard]] bool xav_a64_sa_no_x0_wr_p(std::vector<AlVal> imap, int64_t i, int64_t e);
 [[nodiscard]] bool xav_a64_fp_store_op_p(auto op);
 [[nodiscard]] AlVal xav_a64_spoff_del(auto so, int64_t r);
-[[nodiscard]] int64_t xav_a64_sa_tsink_mask(int64_t tr);
 
 /// Key of AIR position `(bid, idx)`.
 // local
@@ -5045,7 +5044,18 @@ template <typename C> inline auto al_reverse(const C& xs) {
   if ((fp0 == int64_t{0}) && (fp1 == int64_t{0}) && (fph == int64_t{0})) {
     const auto gn18 = al_if(((tco & int64_t{1024}) == int64_t{0}), [&]() { return gn8; }, [&]() { return (gn8 | int64_t{1099511627776LL}); });
     const auto meta1 = al_if(((tco & int64_t{1023}) == int64_t{0}), [&]() { return meta0; }, [&]() { return (meta0 | al_shl((tco & int64_t{1023}), int64_t{10})); });
-    return std::vector<AlVal>{gn18, g08, g18, f00, f10, meta1, ek1, tcr0};
+    return std::vector<AlVal>{
+      gn18,
+      g08,
+      g18,
+      f00,
+      f10,
+      meta1,
+      ek1,
+      tcr0,
+      al_at_c<8>(acc),
+      al_at_c<9>(acc),
+    };
   } else {
     const auto [gn9, f01, f11] = xav_a64_sa_acc_fp(int64_t{0}, (fp0 & int64_t{4095}), gn8, f00, f10);
     const auto [gn10, f02, f12] = xav_a64_sa_acc_fp(int64_t{1}, (al_shr(fp0, int64_t{12}) & int64_t{4095}), gn9, f01, f11);
@@ -5086,20 +5096,31 @@ template <typename C> inline auto al_reverse(const C& xs) {
       f17
     );
     const auto fg = (fph & int64_t{65535});
-    const auto fi = al_shr(fph, int64_t{16});
+    const auto fi = (al_shr(fph, int64_t{16}) & int64_t{65535});
     const auto up = (al_shr(fp1, int64_t{36}) & int64_t{4095});
     const auto gn17 = al_if(((!(fg == int64_t{0})) && (!((up & int64_t{1024}) == int64_t{0}))), [&]() { return (gn16 | al_shl(fg, int64_t{24})); }, [&]() { return gn16; });
     const auto gn18 = al_if(((tco & int64_t{1024}) == int64_t{0}), [&]() { return gn17; }, [&]() { return (gn17 | int64_t{1099511627776LL}); });
     const auto fhi_pt = (al_if((fg == int64_t{0}), [&]() { return int64_t{0}; }, [&]() { return (up & int64_t{1023}); }) | ((fi == int64_t{0}) ? int64_t{0} : int64_t{256}));
     const auto fhi_m = (al_if(((up & int64_t{1023}) == int64_t{0}), [&]() { return int64_t{0}; }, [&]() { return fg; }) | fi);
     const auto meta1 = (meta0 | (al_shl((tco & int64_t{1023}), int64_t{10}) | (al_shl(fhi_pt, int64_t{20}) | al_shl(fhi_m, int64_t{30}))));
-    return std::vector<AlVal>{gn18, g08, g18, f08, f18, meta1, ek1, tcr0};
+    return std::vector<AlVal>{
+      gn18,
+      g08,
+      g18,
+      f08,
+      f18,
+      meta1,
+      ek1,
+      tcr0,
+      al_at_c<8>(acc),
+      al_at_c<9>(acc),
+    };
   }
 }
 
 /// Resolve summary `(values is-user sv rt-pm)` for direct target `tgt` (handling `rt_tail_guard`, `rt_*`, and arity-scoped
-/// `clo-gen`/`clo-stin`).
-[[nodiscard]] std::tuple<bool, AlVal, int64_t> xav_a64_sa_resolve_tgt(auto tgt, AlMap sums, int64_t clo_gen, int64_t clo_stin, XaiIntIntMap clo_astin, auto imap, int64_t idx) {
+/// `clo-gen`/`clo-stin`/`clo-cs`).
+[[nodiscard]] std::tuple<bool, std::optional<std::vector<AlVal>>, int64_t> xav_a64_sa_resolve_tgt(auto tgt, AlMap sums, int64_t clo_gen, int64_t clo_stin, XaiIntIntMap clo_astin, int64_t clo_cs, auto imap, int64_t idx) {
   const auto ar = [&]() -> AlVal {
     if (al_is_vec(imap) && al_equal(tgt, "rt_call_clo")) {
       const auto k = xav_a64_sa_find_movz(
@@ -5145,6 +5166,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
     cs,
     int64_t{-281474976710657LL},
     (((cs & int64_t{512}) == int64_t{0}) ? int64_t{0} : int64_t{8589934591LL}),
+    int64_t{561850441793536LL},
+    clo_cs,
   };
   if (!al_is_str(tgt)) {
     return std::make_tuple(false, ind_sv, int64_t{0});
@@ -5159,18 +5182,18 @@ template <typename C> inline auto al_reverse(const C& xs) {
         if (al_equal(tg, "rt_call_clo") || al_equal(tg, "rt_b_funcall") || al_equal(tg, "rt_b_apply")) {
           return std::make_tuple(false, ind_sv, int64_t{0});
         } else {
-          return std::make_tuple(false, nullptr, xav_a64_rt_sa_pass_mask(tg));
+          return std::make_tuple(false, std::nullopt, xav_a64_rt_sa_pass_mask(tg));
         }
       } else {
-        return std::make_tuple(true, al_map_get_or(sums, tg, nullptr), int64_t{0});
+        return std::make_tuple(true, al_narrow<std::optional<std::vector<AlVal>>>(al_map_get_or(sums, tg, nullptr)), int64_t{0});
       }
     } else {
       return std::make_tuple(false, ind_sv, int64_t{0});
     }
   } else if (al_truthy(xav_str_starts_with_p(tgt, "rt_"))) {
-    return std::make_tuple(false, nullptr, xav_a64_rt_sa_pass_mask(tgt));
+    return std::make_tuple(false, std::nullopt, xav_a64_rt_sa_pass_mask(tgt));
   } else {
-    return std::make_tuple(true, al_map_get_or(sums, tgt, nullptr), int64_t{0});
+    return std::make_tuple(true, al_narrow<std::optional<std::vector<AlVal>>>(al_map_get_or(sums, tgt, nullptr)), int64_t{0});
   }
 }
 
@@ -6198,62 +6221,15 @@ template <typename C> inline auto al_reverse(const C& xs) {
   return std::make_tuple(so1, spm1, tcm1);
 }
 
-/// Update `tcm[30..58]` across `(ldp-off/ldp-post r1 r2 b imm)`, clearing overwritten `r1`/`r2` bits and restoring `380`.
-[[nodiscard]] int64_t xav_a64_sa_ldp_tcm(AlSym op, int64_t r1, int64_t r2, int64_t b, int64_t off, auto sp_off, int64_t tcm0) {
-  const auto t1 = xav_a64_tcm_set_nt5(xav_a64_tcm_set_nt5(tcm0, r1, false), r2, false);
-  if (al_eq(op, al_sym("ldp-off")) &&
-    al_equal(b, int64_t{29}) &&
-    (!al_is_null(sp_off)) &&
-    al_has(sp_off, int64_t{380})) {
-    if (al_get(sp_off, int64_t{380}) == off) {
-      return xav_a64_tcm_set_nt5(t1, r1, true);
-    } else if (al_get(sp_off, int64_t{380}) == al_fx_add(off, int64_t{8})) {
-      return xav_a64_tcm_set_nt5(t1, r2, true);
-    } else {
-      return t1;
-    }
-  } else {
-    return t1;
-  }
-}
-
-/// Scan backward from `j` down to `s` (stopping at any label, call, or write to `x1`) to find a spill `(stur-x 1 29 off)`
-/// matching `off < 0` so a `:ok`/`:err` MV-discriminant clearing `x1` also clears its spilled frame copy.
-[[nodiscard]] int64_t xav_a64_sa_find_x1_spill(std::vector<AlVal> imap, int64_t s, int64_t j) {
-  if (j < s) {
-    return int64_t{0};
-  } else {
-    const auto ins = al_at(imap, j);
-    const auto op = al_head(ins);
-    if ((al_eq(op, al_sym("stur-x")) || al_eq(op, al_sym("str-x"))) &&
-      al_equal(xav_i1(ins), int64_t{1}) &&
-      al_equal(xav_i2(ins), int64_t{29}) &&
-      al_truthy(fixnump(xav_i3(ins))) &&
-      (xav_i3(ins) < int64_t{0})) {
-      return xav_i3(ins);
-    } else if (al_eq(op, al_sym("lbl")) ||
-      al_eq(op, al_sym("bl")) ||
-      al_eq(op, al_sym("blr")) ||
-      al_eq(op, al_sym("b")) ||
-      al_eq(op, al_sym("br")) ||
-      al_eq(op, al_sym("ret"))) {
-      return int64_t{0};
-    } else if (!((xav_a64_gpr_write_mask(ins) & int64_t{2}) == int64_t{0})) {
-      return int64_t{0};
-    } else {
-      return xav_a64_sa_find_x1_spill(imap, s, al_fx_sub(j, int64_t{1}));
-    }
-  }
-}
-
 /// Apply callee summary `sv` (returns, FP, TC-out, store sinks) to caller's provenance state, or runtime field-reader mask
 /// `rt-pm`; when `staged-p` holds (`rt_call_clo`, `rt_b_funcall`, `rt_b_apply`), GPR args come from `sp-staged`.
 [[nodiscard]] std::tuple<int64_t, int64_t, int64_t, int64_t, int64_t, AlVal, int64_t, int64_t> xav_a64_sa_call_effect(auto sv, int64_t rt_pm, int64_t p0, int64_t p1, int64_t fp0, int64_t fp1, int64_t fph, auto tc, bool staged_p, int64_t sp_staged, int64_t tc_probe) {
   const auto d815 = (fp1 & int64_t{1152640029630136320LL});
+  const auto fph815 = (fph & int64_t{281470681743360LL});
   if (!(rt_pm == int64_t{0})) {
-    return std::make_tuple(xav_a64_sa_apply_dep(rt_pm, p0, p1, int64_t{0}, int64_t{0}), int64_t{0}, int64_t{0}, d815, int64_t{0}, tc, int64_t{0}, int64_t{0});
+    return std::make_tuple(xav_a64_sa_apply_dep(rt_pm, p0, p1, int64_t{0}, int64_t{0}), int64_t{0}, int64_t{0}, d815, fph815, tc, int64_t{0}, int64_t{0});
   } else if (al_is_null(sv)) {
-    return std::make_tuple(int64_t{0}, int64_t{0}, int64_t{0}, d815, int64_t{0}, tc, int64_t{0}, int64_t{0});
+    return std::make_tuple(int64_t{0}, int64_t{0}, int64_t{0}, d815, fph815, tc, int64_t{0}, int64_t{0});
   } else {
     const auto afp = xav_a64_fp_caller_union(fp0, fp1, fph);
     const auto tr_raw = al_if((al_len(sv) >= int64_t{8}), [&]() { return al_at_c<7>(sv); }, [&]() { return int64_t{8589934591LL}; });
@@ -6296,7 +6272,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
     const auto fhi_m = (al_shr(meta, int64_t{30}) & int64_t{65535});
     const auto fhi_p = xav_a64_sa_apply_dep((al_shr(meta, int64_t{20}) & int64_t{1023}), p0, p1, afp, atc);
     const auto fhi_v = (((fhi_g == int64_t{0}) ? int64_t{0} : int64_t{1024}) | fhi_p);
-    const auto nfph = (fhi_g | al_if((fhi_p == int64_t{0}), [&]() { return int64_t{0}; }, [&]() { return fhi_m; }));
+    const auto nfph = (fph815 | (fhi_g | al_if((fhi_p == int64_t{0}), [&]() { return int64_t{0}; }, [&]() { return fhi_m; })));
     const auto nfp1 = (d5 | (al_shl(d6, int64_t{12}) | (al_shl(d7, int64_t{24}) | (al_shl(fhi_v, int64_t{36}) | d815))));
     const auto tcv = ((((gen & int64_t{1099511627776LL}) == int64_t{0}) ? int64_t{0} : int64_t{1024}) | xav_a64_sa_apply_dep((al_shr(meta, int64_t{10}) & int64_t{1023}), p0, p1, afp, atc));
     const auto ntc = xav_a64_sa_tc_or_unk(tc, tcv);
@@ -6379,16 +6355,28 @@ template <typename C> inline auto al_reverse(const C& xs) {
         return s3;
       }
     }();
-    if (al_len(s4) == int64_t{0}) {
+    const auto s5 = [&]() -> AlVal {
+      if (al_has(s4, int64_t{395})) {
+        const auto sh = (al_get(s4, int64_t{395}) & (xav_bit(r) ^ int64_t{8589934591LL}));
+        if (sh == int64_t{0}) {
+          return al_del(s4, int64_t{395});
+        } else {
+          return al_put(s4, int64_t{395}, sh);
+        }
+      } else {
+        return s4;
+      }
+    }();
+    if (al_len(s5) == int64_t{0}) {
       return nullptr;
     } else {
-      return s4;
+      return s5;
     }
   }
 }
 
-/// Drop `sp-off` alias keys (`100..200`) and spilled-marker keys (`3000..3999`, encoding `4000+off`) whose `x29` word
-/// overlaps `[lo, hi)` (or every such key when `drop-all` is set for an unknown-offset frame alias).
+/// Drop `sp-off` alias keys (`100..209`), spilled-marker keys (`3000..3999`), spilled-bound keys (`6000..6999`),
+/// and fully overwritten shifted-slot keys (`7000..7999`, never cleared on `drop-all` or partial overlap).
 [[nodiscard]] AlVal xav_a64_spoff_inval_slot(auto so, int64_t lo, int64_t hi, bool drop_all) {
   if (al_is_null(so)) {
     return nullptr;
@@ -6401,6 +6389,12 @@ template <typename C> inline auto al_reverse(const C& xs) {
       } else if ((k >= int64_t{6000}) &&
         (k < int64_t{7000}) &&
         (drop_all || ((al_fx_sub(k, int64_t{7000}) < hi) && (al_fx_sub(k, int64_t{6992}) > lo)))) {
+        return al_del(m, k);
+      } else if ((!drop_all) &&
+        (k >= int64_t{7000}) &&
+        (k < int64_t{8000}) &&
+        (lo <= al_fx_sub(k, int64_t{8000})) &&
+        (hi >= al_fx_sub(k, int64_t{7992}))) {
         return al_del(m, k);
       } else if ((k >= int64_t{100}) &&
         (k < int64_t{210}) &&
@@ -6429,90 +6423,73 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
-/// Join two `sp-off` maps: exact agreement on offsets/markers and `max` on `500..529` unsigned upper bounds.
+/// Join two `sp-off` maps: exact agreement on offsets/markers, `max` on `500..529`/`6000..6999` bounds,
+/// bit-OR on `395`, and union on `7000..7999` shifted frame slots.
 [[nodiscard]] AlVal xav_a64_spoff_join(auto a, auto b) {
   if (al_eq(a, b)) {
     return a;
-  } else if (al_is_null(a) || al_is_null(b)) {
-    return nullptr;
   } else {
-    const auto m = al_map_fold([=](AlMap acc, int64_t k, int64_t v) -> AlMap {
-      if (!(al_has(b, k))) {
-        return acc;
+    const auto sh = (al_if(al_is_null(a), [&]() { return int64_t{0}; }, [&]() { return al_map_get_or(a, int64_t{395}, int64_t{0}); }) | al_if(al_is_null(b), [&]() { return int64_t{0}; }, [&]() { return al_map_get_or(b, int64_t{395}, int64_t{0}); }));
+    const auto m0 = [&]() -> AlVal {
+      if (al_is_null(a) || al_is_null(b)) {
+        return AlMap{};
       } else {
-        const auto vb = al_get(b, k);
-        if (vb == v) {
-          return al_put(acc, k, v);
-        } else if ((k >= int64_t{500}) &&
-          (k < int64_t{530}) &&
-          (v < int64_t{2147483648LL}) &&
-          (vb < int64_t{2147483648LL})) {
-          return al_put(acc, k, al_if((v > vb), [&]() { return v; }, [&]() { return vb; }));
-        } else if ((k >= int64_t{6000}) &&
-          (k < int64_t{7000}) &&
-          (v < int64_t{2147483648LL}) &&
-          (vb < int64_t{2147483648LL})) {
-          return al_put(acc, k, al_if((v > vb), [&]() { return v; }, [&]() { return vb; }));
-        } else {
-          return acc;
-        }
+        return al_map_fold([=](AlMap acc, int64_t k, int64_t v) -> AlMap {
+          if ((k == int64_t{395}) || ((k >= int64_t{7000}) && (k < int64_t{8000})) || (!(al_has(b, k)))) {
+            return acc;
+          } else {
+            const auto vb = al_get(b, k);
+            if (vb == v) {
+              return al_put(acc, k, v);
+            } else if ((k >= int64_t{500}) &&
+              (k < int64_t{530}) &&
+              (v < int64_t{2147483648LL}) &&
+              (vb < int64_t{2147483648LL})) {
+              return al_put(acc, k, al_if((v > vb), [&]() { return v; }, [&]() { return vb; }));
+            } else if ((k >= int64_t{6000}) &&
+              (k < int64_t{7000}) &&
+              (v < int64_t{2147483648LL}) &&
+              (vb < int64_t{2147483648LL})) {
+              return al_put(acc, k, al_if((v > vb), [&]() { return v; }, [&]() { return vb; }));
+            } else {
+              return acc;
+            }
+          }
+        }, AlMap{}, a);
       }
-    }, AlMap{}, a);
+    }();
+    const auto m1 = [&]() -> AlVal {
+      if (al_is_null(a) || ((sh & int64_t{4294967296LL}) == int64_t{0})) {
+        return m0;
+      } else {
+        return al_map_fold([=](AlMap acc, int64_t k, int64_t v) -> AlMap {
+          if ((k >= int64_t{7000}) && (k < int64_t{8000})) {
+            return al_put(acc, k, v);
+          } else {
+            return acc;
+          }
+        }, m0, a);
+      }
+    }();
+    const auto m2 = [&]() -> AlVal {
+      if (al_is_null(b) || ((sh & int64_t{4294967296LL}) == int64_t{0})) {
+        return m1;
+      } else {
+        return al_map_fold([=](AlMap acc, int64_t k, int64_t v) -> AlMap {
+          if ((k >= int64_t{7000}) && (k < int64_t{8000})) {
+            return al_put(acc, k, v);
+          } else {
+            return acc;
+          }
+        }, m1, b);
+      }
+    }();
+    const auto m = al_if((sh == int64_t{0}), [&]() { return m2; }, [&]() { return al_put(m2, int64_t{395}, sh); });
     if (al_len(m) == int64_t{0}) {
       return nullptr;
     } else {
       return m;
     }
-  }
-}
-
-/// Extract the effective TC store-sink mask from summary slot `tr` (using probed `tsink[0..7]` when bit 41 is set,
-/// probed `tsink[8..15]` when bit 50 is set, preserving high slot count `hi-n` in bits 51..58, and falling back otherwise).
-[[nodiscard]] int64_t xav_a64_sa_tsink_mask(int64_t tr) {
-  const auto lo = al_if((!((tr & int64_t{2199023255552LL}) == int64_t{0})), [&]() { return (al_shr(tr, int64_t{33}) & int64_t{255}); }, [&]() { return (tr & int64_t{255}); });
-  const auto hi = al_if((!((tr & int64_t{1125899906842624LL}) == int64_t{0})), [&]() { return al_shl((al_shr(tr, int64_t{42}) & int64_t{255}), int64_t{8}); }, [&]() { return (tr & int64_t{65280}); });
-  const auto hn = al_shl((al_shr(tr, int64_t{51}) & int64_t{255}), int64_t{51});
-  return (lo | (hi | (hn | (tr & int64_t{8589869056LL}))));
-}
-
-/// Update `sp-off` across generic `stp-off` frame-slot spills for `380` (`may-t5 == 0` slot), only recording `380` when
-/// the spilled register actually carries `gen` (bit 10) AND `nt5` in `tcm`.
-[[nodiscard]] AlVal xav_a64_sa_generic_spoff(AlSym op, std::vector<AlVal> ins, auto sp_off, int64_t tcm, int64_t p0, int64_t p1, int64_t p2, int64_t p3, int64_t p4, int64_t p5) {
-  if (al_eq(op, al_sym("stp-off")) &&
-    al_equal(xav_i3(ins), int64_t{29}) &&
-    al_truthy(fixnump(xav_i4(ins))) &&
-    (xav_i4(ins) < int64_t{0})) {
-    const auto o1 = al_fx_mul(int64_t{8}, xav_i4(ins));
-    const auto o2 = al_fx_add(o1, int64_t{8});
-    const auto r1 = xav_i1(ins);
-    const auto r2 = xav_i2(ins);
-    const auto k2 = al_and(
-      fixnump(r2),
-      [&]() -> AlVal {
-        return (xav_a64_tcm_nt5_p(tcm, r2) &&
-          (!((xav_a64_p_get(r2, p0, p1, p2, p3, p4, p5) & int64_t{1024}) == int64_t{0})));
-      }
-    );
-    const auto k1 = al_and(
-      fixnump(r1),
-      [&]() -> AlVal {
-        return (xav_a64_tcm_nt5_p(tcm, r1) &&
-          (!((xav_a64_p_get(r1, p0, p1, p2, p3, p4, p5) & int64_t{1024}) == int64_t{0})));
-      }
-    );
-    if (al_truthy(k2)) {
-      return al_put(al_if(al_is_null(sp_off), [&]() { return AlMap{}; }, [&]() { return sp_off; }), int64_t{380}, o2);
-    } else if (al_truthy(k1)) {
-      return al_put(al_if(al_is_null(sp_off), [&]() { return AlMap{}; }, [&]() { return sp_off; }), int64_t{380}, o1);
-    } else if ((!al_is_null(sp_off)) &&
-      al_has(sp_off, int64_t{380}) &&
-      ((al_get(sp_off, int64_t{380}) == o1) || (al_get(sp_off, int64_t{380}) == o2))) {
-      return al_del(sp_off, int64_t{380});
-    } else {
-      return sp_off;
-    }
-  } else {
-    return sp_off;
   }
 }
 

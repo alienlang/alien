@@ -5561,9 +5561,12 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
-/// True when `v` is a spillable closure, `xba_dfk_*`, or bounded `xstr_*` marker for `4000+off` frame slots.
+/// True when `v` is a spillable closure, `xba_dfk_*`, or bounded/unshifted `xstr_*` marker for `4000+off` frame slots.
 [[nodiscard]] bool xav_a64_ro_mark_p(int64_t v) {
   return ((v == int64_t{-281474976710667LL}) ||
+    (v == int64_t{-281474976710668LL}) ||
+    (v == int64_t{-281474976710669LL}) ||
+    (v == int64_t{-281474976720000LL}) ||
     xav_a64_sclo_mark_p(v) ||
     (xav_a64_xstr_base_len(v) > int64_t{0}) ||
     (xav_a64_xstr_pay_rem(v) > int64_t{0}));
@@ -6911,7 +6914,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
   return (u3 | ((f1 & int64_t{255}) | ((al_shr(f1, int64_t{10}) & int64_t{255}) | ((al_shr(f1, int64_t{20}) & int64_t{255}) | (al_shr(f1, int64_t{30}) & int64_t{255})))));
 }
 
-/// Exact equality of two 8-element function summaries.
+/// Exact equality of two 10-element function summaries.
 [[nodiscard]] bool xav_a64_sa_sum_eq_p(std::vector<AlVal> a, std::vector<AlVal> b) {
   return ((al_at_c<0>(a) == al_at_c<0>(b)) &&
     (al_at_c<1>(a) == al_at_c<1>(b)) &&
@@ -6920,10 +6923,12 @@ template <typename C> inline auto al_reverse(const C& xs) {
     (al_at_c<4>(a) == al_at_c<4>(b)) &&
     (al_at_c<5>(a) == al_at_c<5>(b)) &&
     (al_at_c<6>(a) == al_at_c<6>(b)) &&
-    (al_at_c<7>(a) == al_at_c<7>(b)));
+    (al_at_c<7>(a) == al_at_c<7>(b)) &&
+    (al_at_c<8>(a) == al_at_c<8>(b)) &&
+    (al_at_c<9>(a) == al_at_c<9>(b)));
 }
 
-/// True when an 8-element function summary is completely empty (all provenance & TC-read words zero).
+/// True when a 10-element function summary is completely empty (all provenance, TC-read, oc & cs words zero).
 [[nodiscard]] bool xav_a64_sa_sum_zero_p(std::vector<AlVal> s) {
   return ((al_at_c<0>(s) == int64_t{0}) &&
     (al_at_c<1>(s) == int64_t{0}) &&
@@ -6931,7 +6936,9 @@ template <typename C> inline auto al_reverse(const C& xs) {
     (al_at_c<3>(s) == int64_t{0}) &&
     (al_at_c<4>(s) == int64_t{0}) &&
     (al_at_c<5>(s) == int64_t{0}) &&
-    (al_at_c<7>(s) == int64_t{0}));
+    (al_at_c<7>(s) == int64_t{0}) &&
+    (al_at_c<8>(s) == int64_t{0}) &&
+    (al_at_c<9>(s) == int64_t{0}));
 }
 
 /// Enqueue callers `cs` not yet in `fpfns` onto FIFO tail `qb`.

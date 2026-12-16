@@ -4518,11 +4518,13 @@ func xavA64TcfHasSaP(_ tcf: XaiIntIntMap) -> Bool {
             }; let mf_init = nil; let mf_map = tcf; return mf_map.reduce(mf_init) { mf_acc, mf_kv in mf_fn(mf_acc, mf_kv.key, mf_kv.value) } }()) != nil))
 }
 
-/// Format diagnostic when static-label-tainted input mask `hit` (bits 0..7 GPR, bit 8 FP, bit 9 TC) enters `who`.
+/// Format diagnostic when static-label-tainted input mask `hit` (bits 0..7 GPR, 8 FP, 9 TC, 19..27 CS GPR) enters `who`.
 func xavA64SaSinkMsg(_ hit: Int64, _ who: String, _ fnName: String, _ idx: Int64) -> String {
     return fnName + "@" + String(idx) + ": forbidden static code/data label address passed in " + ({
         if !((hit & 255) == 0) {
             return "x" + String(xavA64FirstBit(hit & 255, 0))
+        } else if !((hit & 267911168) == 0) {
+            return "x" + String(xavA64FirstBit(hit & 267911168, 0))
         } else if !((hit & 256) == 0) {
             return "fp"
         } else {
@@ -4703,7 +4705,7 @@ func xavA64PSetMask(_ wm: Int64, _ v: Int64, _ p0: Int64, _ p1: Int64, _ p2: Int
     }
 }
 
-/// Read 12-bit provenance of FP register `d` (0..31) from `(fp0, fp1, fph)`.
+/// Read 12-bit provenance of FP register `d` (0..31) from `(fp0, fp1, fph)` (fph[32..47] tracks `d8..d15`).
 func xavA64FpGet(_ d: Int64, _ fp0: Int64, _ fp1: Int64, _ fph: Int64) -> Int64 {
     if (d < 0 || d >= 32) {
         return 0
@@ -4712,7 +4714,7 @@ func xavA64FpGet(_ d: Int64, _ fp0: Int64, _ fp1: Int64, _ fph: Int64) -> Int64 
     } else if d < 8 {
         return (fp1 >> ((d - 5) * 12)) & 4095
     } else if d < 16 {
-        return (fp1 >> 48) & 4095
+        return (((fph & xavBit(d + 24)) == 0 ? 0 : (fp1 >> 48) & 4095)) | (((fph & xavBit(d + 32)) == 0 ? 0 : 256))
     } else {
         return (((fph & xavBit(d - 16)) == 0 ? 0 : (fp1 >> 36) & 4095)) | (((fph & xavBit(d)) == 0 ? 0 : 256))
     }
@@ -4737,13 +4739,18 @@ func xavA64FpSet(_ d: Int64, _ v: Int64, _ fp0: Int64, _ fp1: Int64, _ fph: Int6
     } else if d < 8 {
         return (fp0, xavA64PPutW(fp1, d - 5, v), fph)
     } else if d < 16 {
-        return (fp0, fp1 | ((v & 4095) << 48), fph)
+        let gb = xavBit(d + 24)
+        let h0 = fph & (xavBit(d + 32) ^ 281474976710655)
+        if v == 0 {
+            return (fp0, fp1, h0 & (gb ^ 281474976710655))
+        } else {
+            return (fp0, fp1 | ((v & 4095) << 48), h0 | gb)
+        }
     } else {
         let gb = xavBit(d - 16)
-        let ib = xavBit(d)
-        let h0 = fph & (ib ^ 4294967295)
+        let h0 = fph & (xavBit(d) ^ 281474976710655)
         if v == 0 {
-            return (fp0, fp1, h0 & (gb ^ 4294967295))
+            return (fp0, fp1, h0 & (gb ^ 281474976710655))
         } else {
             return (fp0, fp1 | ((v & 4095) << 36), h0 | gb)
         }
@@ -4761,9 +4768,9 @@ func xavA64FpSetMask(_ dm: Int64, _ v: Int64, _ fp0: Int64, _ fp1: Int64, _ fph:
     }
 }
 
-/// Union of all caller-saved FP provenances (`d0..d7` and active `d16..d31`) for passing `fp-in` into a callee.
+/// Union of all FP provenances (`d0..d7`, `d8..d15`, and `d16..d31`) for passing `fp-in` into a callee.
 func xavA64FpCallerUnion(_ fp0: Int64, _ fp1: Int64, _ fph: Int64) -> Int64 {
-    return (fp0 & 4095) | (((fp0 >> 12) & 4095) | (((fp0 >> 24) & 4095) | (((fp0 >> 36) & 4095) | (((fp0 >> 48) & 4095) | ((fp1 & 4095) | (((fp1 >> 12) & 4095) | (((fp1 >> 24) & 4095) | ((((fph & 65535) == 0 ? 0 : (fp1 >> 36) & 4095)) | (((fph >> 16) == 0 ? 0 : 256))))))))))
+    return (fp0 & 4095) | (((fp0 >> 12) & 4095) | (((fp0 >> 24) & 4095) | (((fp0 >> 36) & 4095) | (((fp0 >> 48) & 4095) | ((fp1 & 4095) | (((fp1 >> 12) & 4095) | (((fp1 >> 24) & 4095) | ((((fph & 65535) == 0 ? 0 : (fp1 >> 36) & 4095)) | (((((fph >> 32) & 255) == 0 ? 0 : (fp1 >> 48) & 4095)) | (((((fph >> 16) & 65535) | ((fph >> 40) & 255)) == 0 ? 0 : 256)))))))))))
 }
 
 /// Apply a 10-bit callee input dependency mask `dep` to caller's current `(p0, p1, afp, atc)` -> 12-bit provenance.

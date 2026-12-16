@@ -5009,12 +5009,15 @@ fun xavA64TcfHasSaP(tcf: XaiIntIntMap): Boolean {
             (run { val mf_fn = { acc: Boolean, k: Long, v: Long -> (acc || (k >= 0L && !((v and 2L) == 0L))) }; val mf_init = null; val mf_map = tcf; mf_map.entries.fold(mf_init) { mf_acc, mf_kv -> mf_fn(mf_acc, mf_kv.key, mf_kv.value) } }) != null))
 }
 
-// Format diagnostic when static-label-tainted input mask `hit` (bits 0..7 GPR, bit 8 FP, bit 9 TC) enters `who`.
+// Format diagnostic when static-label-tainted input mask `hit` (bits 0..7 GPR, 8 FP, 9 TC, 19..27 CS GPR) enters `who`.
 fun xavA64SaSinkMsg(hit: Long, who: String, fnName: String, idx: Long): String {
     return fnName + "@" + idx.toString() + ": forbidden static code/data label address passed in " + run {
         when {
             !((hit and 255L) == 0L) -> {
                 "x" + (xavA64FirstBit(hit and 255L, 0L)).toString()
+            }
+            !((hit and 267911168L) == 0L) -> {
+                "x" + (xavA64FirstBit(hit and 267911168L, 0L)).toString()
             }
             !((hit and 256L) == 0L) -> {
                 "fp"
@@ -5221,7 +5224,7 @@ fun xavA64PSetMask(wm: Long, v: Long, p0: Long, p1: Long, p2: Long, p3: Long, p4
     }
 }
 
-// Read 12-bit provenance of FP register `d` (0..31) from `(fp0, fp1, fph)`.
+// Read 12-bit provenance of FP register `d` (0..31) from `(fp0, fp1, fph)` (fph[32..47] tracks `d8..d15`).
 fun xavA64FpGet(d: Long, fp0: Long, fp1: Long, fph: Long): Long {
     when {
         (d < 0L || d >= 32L) -> {
@@ -5234,7 +5237,7 @@ fun xavA64FpGet(d: Long, fp0: Long, fp1: Long, fph: Long): Long {
             return (fp1 shr ((d - 5L) * 12L)) and 4095L
         }
         d < 16L -> {
-            return (fp1 shr 48L) and 4095L
+            return (if ((fph and xavBit(d + 24L)) == 0L) 0L else (fp1 shr 48L) and 4095L) or (if ((fph and xavBit(d + 32L)) == 0L) 0L else 256L)
         }
         else -> {
             return (if ((fph and xavBit(d - 16L)) == 0L) 0L else (fp1 shr 36L) and 4095L) or (if ((fph and xavBit(d)) == 0L) 0L else 256L)
@@ -5265,14 +5268,19 @@ fun xavA64FpSet(d: Long, v: Long, fp0: Long, fp1: Long, fph: Long): Triple<Long,
             return Triple(fp0, xavA64PPutW(fp1, d - 5L, v), fph)
         }
         d < 16L -> {
-            return Triple(fp0, fp1 or ((v and 4095L) shl 48L), fph)
+            val gb = xavBit(d + 24L)
+            val h0 = fph and (xavBit(d + 32L) xor 281474976710655L)
+            if (v == 0L) {
+                return Triple(fp0, fp1, h0 and (gb xor 281474976710655L))
+            } else {
+                return Triple(fp0, fp1 or ((v and 4095L) shl 48L), h0 or gb)
+            }
         }
         else -> {
             val gb = xavBit(d - 16L)
-            val ib = xavBit(d)
-            val h0 = fph and (ib xor 4294967295L)
+            val h0 = fph and (xavBit(d) xor 281474976710655L)
             if (v == 0L) {
-                return Triple(fp0, fp1, h0 and (gb xor 4294967295L))
+                return Triple(fp0, fp1, h0 and (gb xor 281474976710655L))
             } else {
                 return Triple(fp0, fp1 or ((v and 4095L) shl 36L), h0 or gb)
             }
@@ -5291,9 +5299,9 @@ fun xavA64FpSetMask(dm: Long, v: Long, fp0: Long, fp1: Long, fph: Long): Triple<
     }
 }
 
-// Union of all caller-saved FP provenances (`d0..d7` and active `d16..d31`) for passing `fp-in` into a callee.
+// Union of all FP provenances (`d0..d7`, `d8..d15`, and `d16..d31`) for passing `fp-in` into a callee.
 fun xavA64FpCallerUnion(fp0: Long, fp1: Long, fph: Long): Long {
-    return (fp0 and 4095L) or (((fp0 shr 12L) and 4095L) or (((fp0 shr 24L) and 4095L) or (((fp0 shr 36L) and 4095L) or (((fp0 shr 48L) and 4095L) or ((fp1 and 4095L) or (((fp1 shr 12L) and 4095L) or (((fp1 shr 24L) and 4095L) or ((if ((fph and 65535L) == 0L) 0L else (fp1 shr 36L) and 4095L) or (if ((fph shr 16L) == 0L) 0L else 256L)))))))))
+    return (fp0 and 4095L) or (((fp0 shr 12L) and 4095L) or (((fp0 shr 24L) and 4095L) or (((fp0 shr 36L) and 4095L) or (((fp0 shr 48L) and 4095L) or ((fp1 and 4095L) or (((fp1 shr 12L) and 4095L) or (((fp1 shr 24L) and 4095L) or ((if ((fph and 65535L) == 0L) 0L else (fp1 shr 36L) and 4095L) or ((if (((fph shr 32L) and 255L) == 0L) 0L else (fp1 shr 48L) and 4095L) or (if ((((fph shr 16L) and 65535L) or ((fph shr 40L) and 255L)) == 0L) 0L else 256L))))))))))
 }
 
 // Apply a 10-bit callee input dependency mask `dep` to caller's current `(p0, p1, afp, atc)` -> 12-bit provenance.

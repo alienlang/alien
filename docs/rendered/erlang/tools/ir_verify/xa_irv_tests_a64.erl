@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 30 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 38 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xav_a64_pos_r1074_cases/0, xav_a64_neg_r1074_cases/0]).
+-export([xav_a64_pos_r1074_cases/0, xav_a64_neg_r1074_cases/0, xav_a64_v2_sa_oc_dump_ngc/6, xav_a64_v2_sa_oc_dump/5, xav_a64_neg_sa_oc_xzr_cs_cases/0, xav_a64_neg_sa_oc_mut_cases/0, xav_a64_pos_sa_oc_cases/0, xav_a64_neg_sa_oc_cases/0, xav_a64_neg_sa_oc_bcs_cases/0]).
 
 %% Build a 5-element AArch64 MIR dump fixture (no jump-table metadata).
 % local
@@ -4291,7 +4291,1705 @@ xav_a64_neg_r1074_cases() ->
         ]
     ].
 
+%% Find index of the first `bl` instruction in `insts` (or `0` if absent).
+% local
+% -spec xav_a64_find_bl_idx(list(), integer()) -> integer().
+xav_a64_find_bl_idx(Insts, I) ->
+    case (not (is_list(Insts) andalso Insts =/= [])) of
+        true -> 0;
+        false -> case (al_pairp(al_car(Insts)) andalso (al_car(al_car(Insts)) =:= bl)) of
+            true -> I;
+            false -> xav_a64_find_bl_idx(al_cdr(Insts), al_wrap((I + 1)))
+        end
+    end.
+
+%% Build a 2- or 3-function `-v2` AIR-backed AArch64 dump for `sa` object-cleansing & `bcs` CFG soundness pins
+%% with caller counted GC slot count `c-ngc`.
+% -spec xav_a64_v2_sa_oc_dump_ngc(string(), integer(), list(), integer(), list(), list()) -> list().
+xav_a64_v2_sa_oc_dump_ngc(Sval, CNgc, CInsts, CBl, GInsts, WInsts) ->
+    Cn = xav_list_len(CInsts),
+    Gn = xav_list_len(GInsts),
+    HasW = (is_list(WInsts) andalso WInsts =/= []),
+    Wn = case al_truthy(HasW) of
+        true -> xav_list_len(WInsts);
+        false -> 0
+    end,
+    GBl = case al_truthy(HasW) of
+        true -> xav_a64_find_bl_idx(GInsts, 0);
+        false -> 0
+    end,
+    Afns = ([
+    [data, str_0, string],
+    [
+        func,
+        xfn_oc_c,
+        [[a, val], [b, val]],
+        '->',
+        [val],
+        [attrs],
+        [
+            block,
+            b0,
+            [[a, val], [b, val]],
+            ['=', [v0, val], ['h.const', [data, str_0]]],
+            ['=', [v1, val], [call, [sym, xfn_oc_g], v0, b]],
+            [ret, v1]
+        ]
+    ],
+    [
+        func,
+        xfn_oc_g,
+        [[a, val], [b, val]],
+        '->',
+        [val],
+        [attrs],
+        case al_truthy(HasW) of
+            true -> [block, b0, [[a, val], [b, val]], ['=', [v1, val], [call, [sym, xfn_oc_w], a, b]], [ret, v1]];
+            false -> [block, b0, [[a, val], [b, val]], [ret, a]]
+        end
+    ]
+] ++ case al_truthy(HasW) of
+    true ->
+        [
+            [
+                func,
+                xfn_oc_w,
+                [[a, val], [b, val]],
+                '->',
+                [val],
+                [attrs],
+                [block, b0, [[a, val], [b, val]], [ret, a]]
+            ]
+        ];
+    false -> nil
+end),
+    Lmod = ['air-module' | [m | al_cons([data, str_0, string, Sval], al_cdr(Afns))]],
+    T2 = [
+        'tier2-v1',
+        [sig, [params, val, val], [rets, val], legacy],
+        [layout, [0, val, gpr, 0], [1, val, gpr, 1]],
+        0,
+        0,
+        ['entry-copy', 0, 0],
+        [calls]
+    ],
+    FeC = [
+        "xfn_oc_c",
+        CNgc,
+        32,
+        true,
+        CInsts,
+        nil,
+        [
+            ev,
+            1,
+            [
+                'csp-v1',
+                CNgc,
+                case (CNgc > 0) of
+                    true -> 5;
+                    false -> -1
+                end,
+                [
+                    imap,
+                    [fn, xfn_oc_c],
+                    [0, 0, main, 0, CBl],
+                    [0, 1, main, CBl, al_wrap((Cn - 1))],
+                    [0, 2, main, al_wrap((Cn - 1)), Cn]
+                ],
+                [def],
+                [use],
+                [calls, [CBl, [air, 0, 1, main], 0]]
+            ],
+            T2
+        ]
+    ],
+    FeG = [
+        "xfn_oc_g",
+        0,
+        32,
+        true,
+        GInsts,
+        nil,
+        [
+            ev,
+            1,
+            [
+                'csp-v1',
+                0,
+                -1,
+                case al_truthy(HasW) of
+                    true -> [imap, [fn, xfn_oc_g], [0, 0, main, 0, al_wrap((Gn - 1))], [0, 1, main, al_wrap((Gn - 1)), Gn]];
+                    false -> [imap, [fn, xfn_oc_g], [0, 0, main, 0, Gn]]
+                end,
+                [def],
+                [use],
+                case al_truthy(HasW) of
+                    true -> [calls, [GBl, [air, 0, 0, main], 0]];
+                    false -> [calls]
+                end
+            ],
+            T2
+        ]
+    ],
+    FeW = case al_truthy(HasW) of
+        true ->
+            [
+                [
+                    "xfn_oc_w",
+                    0,
+                    32,
+                    true,
+                    WInsts,
+                    nil,
+                    [ev, 1, ['csp-v1', 0, -1, [imap, [fn, xfn_oc_w], [0, 0, main, 0, Wn]], [def], [use], [calls]], T2]
+                ]
+            ];
+        false -> nil
+    end,
+    ['xa-air-a64-mir-dump-v2', "a64-test", nil, Lmod, [FeC | al_cons(FeG, FeW)]].
+
+%% Build a 2- or 3-function `-v2` AIR-backed AArch64 dump (`c-ngc = 0`) for `sa` object-cleansing & `bcs` pins.
+% -spec xav_a64_v2_sa_oc_dump(string(), list(), integer(), list(), list()) -> list().
+xav_a64_v2_sa_oc_dump(Sval, CInsts, CBl, GInsts, WInsts) ->
+    xav_a64_v2_sa_oc_dump_ngc(Sval, 0, CInsts, CBl, GInsts, WInsts).
+
+%% Negative AArch64 fixtures sealing `XZR` (reg 31) vs `SP` misclassification in `sa-step-alu2` and callee-saved
+%% `x19`/`d8` static-pointer smuggling across `bl` (direct, `off == 6` cleansing, shifted string, and transitive).
+% -spec xav_a64_neg_sa_oc_xzr_cs_cases() -> list().
+xav_a64_neg_sa_oc_xzr_cs_cases() ->
+    CStr = [
+        [lbl, "xfn_oc_c"],
+        ['stp-pre', 29, 30, 31, -2],
+        ['mov-rr', 29, 31],
+        ['adr-lbl-add', 0, "xstr_0", 2],
+        [bl, "xfn_oc_g"],
+        [movz, 5, 7, 0],
+        ['str-x', 5, 0, 0],
+        [movz, 0, 7, 0],
+        ['mov-rr', 31, 29],
+        ['ldp-post', 29, 30, 31, 2],
+        [ret]
+    ],
+    CX19CloSt = [
+        [lbl, "xfn_oc_c"],
+        ['stp-pre', 29, 30, 31, -2],
+        ['mov-rr', 29, 31],
+        ['sub-i', 31, 31, 16],
+        [movz, 16, 1, 0],
+        ['stp-off', 19, 16, 29, -2],
+        ['adr-lbl-add', 0, "xstr_0", 2],
+        ['adr-lbl-add', 19, "xclo_oc_g", 4],
+        [bl, "xfn_oc_g"],
+        ['ldur-x', 19, 29, -16],
+        [movz, 0, 7, 0],
+        ['mov-rr', 31, 29],
+        ['ldp-post', 29, 30, 31, 2],
+        [ret]
+    ],
+    CX19CloRt = [
+        [lbl, "xfn_oc_c"],
+        ['stp-pre', 29, 30, 31, -2],
+        ['mov-rr', 29, 31],
+        ['sub-i', 31, 31, 16],
+        [movz, 16, 1, 0],
+        ['stp-off', 19, 16, 29, -2],
+        ['adr-lbl-add', 0, "xstr_0", 2],
+        ['adr-lbl-add', 19, "xclo_oc_g", 4],
+        [bl, "xfn_oc_g"],
+        ['ldur-x', 19, 29, -16],
+        [movz, 5, 7, 0],
+        ['str-x', 5, 0, 0],
+        [movz, 0, 7, 0],
+        ['mov-rr', 31, 29],
+        ['ldp-post', 29, 30, 31, 2],
+        [ret]
+    ],
+    CX19ShRt = [
+        [lbl, "xfn_oc_c"],
+        ['stp-pre', 29, 30, 31, -2],
+        ['mov-rr', 29, 31],
+        ['sub-i', 31, 31, 16],
+        [movz, 16, 1, 0],
+        ['stp-off', 19, 16, 29, -2],
+        ['adr-lbl-add', 19, "xstr_0", 2],
+        ['add-i', 19, 19, 16],
+        [bl, "xfn_oc_g"],
+        ['ldur-x', 19, 29, -16],
+        [movz, 5, 7, 0],
+        ['str-x', 5, 0, 0],
+        [movz, 0, 7, 0],
+        ['mov-rr', 31, 29],
+        ['ldp-post', 29, 30, 31, 2],
+        [ret]
+    ],
+    CD8CloSt = [
+        [lbl, "xfn_oc_c"],
+        ['stp-pre', 29, 30, 31, -2],
+        ['mov-rr', 29, 31],
+        ['sub-i', 31, 31, 16],
+        ['stur-d', 8, 29, -16],
+        ['adr-lbl-add', 0, "xstr_0", 2],
+        ['adr-lbl-add', 2, "xclo_oc_g", 4],
+        ['fmov-dx', 8, 2],
+        [bl, "xfn_oc_g"],
+        ['ldur-d', 8, 29, -16],
+        [movz, 0, 7, 0],
+        ['mov-rr', 31, 29],
+        ['ldp-post', 29, 30, 31, 2],
+        [ret]
+    ],
+    CD8CloRt = [
+        [lbl, "xfn_oc_c"],
+        ['stp-pre', 29, 30, 31, -2],
+        ['mov-rr', 29, 31],
+        ['sub-i', 31, 31, 16],
+        ['stur-d', 8, 29, -16],
+        ['adr-lbl-add', 0, "xstr_0", 2],
+        ['adr-lbl-add', 2, "xclo_oc_g", 4],
+        ['fmov-dx', 8, 2],
+        [bl, "xfn_oc_g"],
+        ['ldur-d', 8, 29, -16],
+        [movz, 5, 7, 0],
+        ['str-x', 5, 0, 0],
+        [movz, 0, 7, 0],
+        ['mov-rr', 31, 29],
+        ['ldp-post', 29, 30, 31, 2],
+        [ret]
+    ],
+    [
+        [
+            "a64-neg-sa-oc-xzr-orr-shift",
+            true,
+            xav_a64_v2_sa_oc_dump(
+                "hello",
+                CStr,
+                4,
+                [[lbl, "xfn_oc_g"], ['add-i', 1, 0, 16], ['orr-r', 0, 31, 1], ['ldur-x', 0, 0, 6], [ret]],
+                nil
+            ),
+            "forbidden store through static code/data label address x0"
+        ],
+        [
+            "a64-neg-sa-oc-xzr-csel-shift",
+            true,
+            xav_a64_v2_sa_oc_dump(
+                "hello",
+                CStr,
+                4,
+                [
+                    [lbl, "xfn_oc_g"],
+                    ['add-i', 1, 0, 16],
+                    ['cmp-i', 1, 0],
+                    [csel, 0, 1, 31, "eq"],
+                    ['ldur-x', 0, 0, 6],
+                    [ret]
+                ],
+                nil
+            ),
+            "forbidden store through static code/data label address x0"
+        ],
+        [
+            "a64-neg-sa-oc-xzr-orr-clo-off6",
+            true,
+            xav_a64_v2_sa_oc_dump(
+                "hello",
+                [
+                    [lbl, "xfn_oc_c"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    ['adr-lbl-add', 0, "xstr_0", 2],
+                    ['adr-lbl-add', 0, "xclo_oc_g", 4],
+                    [bl, "xfn_oc_g"],
+                    [movz, 0, 7, 0],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ],
+                5,
+                [
+                    [lbl, "xfn_oc_g"],
+                    ['orr-r', 1, 31, 0],
+                    ['ldur-x', 2, 1, 6],
+                    [movz, 5, 7, 0],
+                    ['str-x', 5, 2, 0],
+                    [movz, 0, 7, 0],
+                    [ret]
+                ],
+                nil
+            ),
+            "forbidden static code/data label address passed in x0 to xfn_oc_g (stores through parameter)"
+        ],
+        [
+            "a64-neg-sa-oc-xzr-orr-load14",
+            true,
+            xav_a64_v2_sa_oc_dump(
+                "hello",
+                CStr,
+                4,
+                [[lbl, "xfn_oc_g"], ['orr-r', 1, 31, 0], ['ldur-x', 0, 1, 14], [ret]],
+                nil
+            ),
+            "forbidden store through static code/data label address x0"
+        ],
+        [
+            "a64-neg-sa-oc-x19-clo-off6-store",
+            true,
+            xav_a64_v2_sa_oc_dump_ngc(
+                "hello",
+                1,
+                CX19CloSt,
+                8,
+                [
+                    [lbl, "xfn_oc_g"],
+                    ['ldur-x', 1, 19, 6],
+                    [movz, 5, 7, 0],
+                    ['str-x', 5, 1, 0],
+                    [movz, 0, 7, 0],
+                    [ret]
+                ],
+                nil
+            ),
+            "forbidden static code/data label address passed in x19 to xfn_oc_g (stores through parameter)"
+        ],
+        [
+            "a64-neg-sa-oc-x19-clo-off6-ret",
+            true,
+            xav_a64_v2_sa_oc_dump_ngc(
+                "hello",
+                1,
+                CX19CloRt,
+                8,
+                [[lbl, "xfn_oc_g"], ['ldur-x', 0, 19, 6], [ret]],
+                nil
+            ),
+            "forbidden store through static code/data label address x0"
+        ],
+        [
+            "a64-neg-sa-oc-x19-shift-str-off6",
+            true,
+            xav_a64_v2_sa_oc_dump_ngc(
+                "hello",
+                1,
+                CX19ShRt,
+                8,
+                [[lbl, "xfn_oc_g"], ['ldur-x', 0, 19, 6], [ret]],
+                nil
+            ),
+            "forbidden store through static code/data label address x0"
+        ],
+        [
+            "a64-neg-sa-oc-x19-plain-store",
+            true,
+            xav_a64_v2_sa_oc_dump_ngc(
+                "hello",
+                1,
+                [
+                    [lbl, "xfn_oc_c"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    ['sub-i', 31, 31, 16],
+                    [movz, 16, 1, 0],
+                    ['stp-off', 19, 16, 29, -2],
+                    ['adr-lbl-add', 19, "xstr_0", 2],
+                    [bl, "xfn_oc_g"],
+                    ['ldur-x', 19, 29, -16],
+                    [movz, 0, 7, 0],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ],
+                7,
+                [[lbl, "xfn_oc_g"], [movz, 5, 7, 0], ['str-x', 5, 19, 0], [movz, 0, 7, 0], [ret]],
+                nil
+            ),
+            "forbidden static code/data label address passed in x19 to xfn_oc_g (stores through parameter)"
+        ],
+        [
+            "a64-neg-sa-oc-x19-transitive-ret",
+            true,
+            xav_a64_v2_sa_oc_dump_ngc(
+                "hello",
+                1,
+                CX19ShRt,
+                8,
+                [
+                    [lbl, "xfn_oc_g"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    [bl, "xfn_oc_w"],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ],
+                [[lbl, "xfn_oc_w"], ['ldur-x', 0, 19, 6], [ret]]
+            ),
+            "forbidden store through static code/data label address x0"
+        ],
+        [
+            "a64-neg-sa-oc-d8-clo-off6-store",
+            true,
+            xav_a64_v2_sa_oc_dump(
+                "hello",
+                CD8CloSt,
+                8,
+                [
+                    [lbl, "xfn_oc_g"],
+                    ['fmov-xd', 1, 8],
+                    ['ldur-x', 2, 1, 6],
+                    [movz, 5, 7, 0],
+                    ['str-x', 5, 2, 0],
+                    [movz, 0, 7, 0],
+                    [ret]
+                ],
+                nil
+            ),
+            "forbidden static code/data label address passed in fp to xfn_oc_g (stores through parameter)"
+        ],
+        [
+            "a64-neg-sa-oc-d8-clo-off6-ret",
+            true,
+            xav_a64_v2_sa_oc_dump(
+                "hello",
+                CD8CloRt,
+                8,
+                [[lbl, "xfn_oc_g"], ['fmov-xd', 1, 8], ['ldur-x', 0, 1, 6], [ret]],
+                nil
+            ),
+            "forbidden store through static code/data label address x0"
+        ],
+        [
+            "a64-neg-sa-oc-d8-shift-str-off6",
+            true,
+            xav_a64_v2_sa_oc_dump(
+                "hello",
+                [
+                    [lbl, "xfn_oc_c"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    ['sub-i', 31, 31, 16],
+                    ['stur-d', 8, 29, -16],
+                    ['adr-lbl-add', 2, "xstr_0", 2],
+                    ['add-i', 2, 2, 16],
+                    ['fmov-dx', 8, 2],
+                    [bl, "xfn_oc_g"],
+                    ['ldur-d', 8, 29, -16],
+                    [movz, 5, 7, 0],
+                    ['str-x', 5, 0, 0],
+                    [movz, 0, 7, 0],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ],
+                8,
+                [[lbl, "xfn_oc_g"], ['fmov-xd', 1, 8], ['ldur-x', 0, 1, 6], [ret]],
+                nil
+            ),
+            "forbidden store through static code/data label address x0"
+        ]
+    ].
+
+%% Negative AArch64 mutant-kill fixtures pinning per-slot shift spills, FP-store spills, TC shift roundtrips,
+%% `bcs` frame-alias and post-`cmp` slot overwrites, `alu1-sp-p` XZR handling, and FP/TC `oc-ret` return lanes.
+% -spec xav_a64_neg_sa_oc_mut_cases() -> list().
+xav_a64_neg_sa_oc_mut_cases() ->
+    CStr = [
+        [lbl, "xfn_oc_c"],
+        ['stp-pre', 29, 30, 31, -2],
+        ['mov-rr', 29, 31],
+        ['adr-lbl-add', 0, "xstr_0", 2],
+        [bl, "xfn_oc_g"],
+        [movz, 5, 7, 0],
+        ['str-x', 5, 0, 0],
+        [movz, 0, 7, 0],
+        ['mov-rr', 31, 29],
+        ['ldp-post', 29, 30, 31, 2],
+        [ret]
+    ],
+    CStrWr = [
+        [lbl, "xfn_oc_c"],
+        ['stp-pre', 29, 30, 31, -2],
+        ['mov-rr', 29, 31],
+        ['adr-lbl-add', 0, "xstr_0", 2],
+        [bl, "xfn_oc_g"],
+        [movz, 0, 7, 0],
+        ['mov-rr', 31, 29],
+        ['ldp-post', 29, 30, 31, 2],
+        [ret]
+    ],
+    [
+        [
+            "a64-neg-sa-oc-shift-spill-reload",
+            true,
+            xav_a64_v2_sa_oc_dump(
+                "hello",
+                CStr,
+                4,
+                [
+                    [lbl, "xfn_oc_g"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    ['sub-i', 31, 31, 32],
+                    [cbz, 1, ".Lm"],
+                    ['add-i', 2, 0, 16],
+                    ['stur-x', 2, 29, -16],
+                    [b, ".Lm2"],
+                    [lbl, ".Lm"],
+                    ['stur-x', 0, 29, -16],
+                    [lbl, ".Lm2"],
+                    ['ldur-x', 1, 29, -16],
+                    ['ldur-x', 0, 1, 6],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ],
+                nil
+            ),
+            "forbidden store through static code/data label address x0"
+        ],
+        [
+            "a64-neg-sa-oc-fp-stur-d-shift",
+            true,
+            xav_a64_v2_sa_oc_dump(
+                "hello",
+                CStrWr,
+                4,
+                [
+                    [lbl, "xfn_oc_g"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    ['sub-i', 31, 31, 32],
+                    ['add-i', 1, 0, 16],
+                    ['fmov-dx', 3, 1],
+                    ['stur-d', 3, 29, -16],
+                    ['ldur-x', 4, 29, -16],
+                    ['ldur-x', 2, 4, 6],
+                    [movz, 5, 7, 0],
+                    ['str-x', 5, 2, 0],
+                    [movz, 0, 7, 0],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ],
+                nil
+            ),
+            "forbidden static code/data label address passed in x0 to xfn_oc_g (stores through parameter)"
+        ],
+        [
+            "a64-neg-sa-oc-fp-stp-d-off-shift",
+            true,
+            xav_a64_v2_sa_oc_dump(
+                "hello",
+                CStrWr,
+                4,
+                [
+                    [lbl, "xfn_oc_g"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    ['sub-i', 31, 31, 64],
+                    ['add-i', 1, 0, 16],
+                    ['fmov-dx', 3, 1],
+                    [movz, 1, 0, 0],
+                    ['stp-d-off', 6, 3, 29, -4],
+                    ['ldur-x', 4, 29, -24],
+                    ['ldur-x', 2, 4, 6],
+                    [movz, 5, 7, 0],
+                    ['str-x', 5, 2, 0],
+                    [movz, 0, 7, 0],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ],
+                nil
+            ),
+            "forbidden static code/data label address passed in x0 to xfn_oc_g (stores through parameter)"
+        ],
+        [
+            "a64-neg-sa-oc-fp-str-d-tc-shift",
+            true,
+            xav_a64_v2_sa_oc_dump(
+                "hello",
+                CStr,
+                4,
+                [
+                    [lbl, "xfn_oc_g"],
+                    ['add-i', 1, 0, 16],
+                    ['fmov-dx', 3, 1],
+                    [movz, 1, 0, 0],
+                    ['str-d', 3, 28, 512],
+                    ['ldr-x', 4, 28, 512],
+                    ['ldur-x', 0, 4, 6],
+                    [ret]
+                ],
+                nil
+            ),
+            "forbidden store through static code/data label address x0"
+        ],
+        [
+            "a64-neg-sa-oc-fp-stp-q-off-shift",
+            true,
+            xav_a64_v2_sa_oc_dump(
+                "hello",
+                CStr,
+                4,
+                [
+                    [lbl, "xfn_oc_g"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    ['sub-i', 31, 31, 64],
+                    ['add-i', 1, 0, 16],
+                    ['fmov-dx', 3, 1],
+                    [movz, 1, 0, 0],
+                    ['stp-q-off', 6, 3, 29, -3],
+                    ['ldur-x', 4, 29, -32],
+                    ['ldur-x', 0, 4, 6],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ],
+                nil
+            ),
+            "forbidden store through static code/data label address x0"
+        ],
+        [
+            "a64-neg-sa-oc-alu1-xzr-orr-bm",
+            true,
+            xav_a64_v2_sa_oc_dump(
+                "hello",
+                CStrWr,
+                4,
+                [
+                    [lbl, "xfn_oc_g"],
+                    ['orr-bm', 2, 31, 0, 0],
+                    ['add-r', 1, 0, 2],
+                    [movz, 5, 7, 0],
+                    ['str-x', 5, 1, 0],
+                    [movz, 0, 7, 0],
+                    [ret]
+                ],
+                nil
+            ),
+            "forbidden static code/data label address passed in x0 to xfn_oc_g (stores through parameter)"
+        ],
+        [
+            "a64-neg-sa-oc-shift-tc-roundtrip",
+            true,
+            xav_a64_v2_sa_oc_dump(
+                "hello",
+                CStr,
+                4,
+                [
+                    [lbl, "xfn_oc_g"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    [bl, "xfn_oc_w"],
+                    ['ldr-x', 1, 28, 232],
+                    ['ldur-x', 0, 1, 6],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ],
+                [[lbl, "xfn_oc_w"], ['add-i', 1, 0, 16], ['str-x', 1, 28, 232], [movz, 0, 7, 0], [ret]]
+            ),
+            "forbidden store through static code/data label address x0"
+        ],
+        [
+            "a64-neg-sa-oc-bcs-frame-alias-clob-len",
+            true,
+            xav_a64_v2_sa_oc_dump(
+                "hello",
+                CStr,
+                4,
+                [
+                    [lbl, "xfn_oc_g"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    ['sub-i', 31, 31, 32],
+                    ['ldur-x', 2, 0, 6],
+                    ['stur-x', 2, 29, -16],
+                    ['sub-i', 5, 29, 16],
+                    [movz, 6, 65535, 0],
+                    ['str-x', 6, 5, 0],
+                    ['add-i', 3, 0, 14],
+                    ['ldur-x', 2, 29, -16],
+                    ['cmp-r', 1, 2],
+                    [bcond, "cs", ".Le"],
+                    ['ldr-rb', 0, 3, 1, 0],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret],
+                    [lbl, ".Le"],
+                    [movz, 0, 7, 0],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ],
+                nil
+            ),
+            "forbidden store through static code/data label address x0"
+        ],
+        [
+            "a64-neg-sa-oc-bcs-rlen-slot-written-after-cmp",
+            true,
+            xav_a64_v2_sa_oc_dump(
+                "hello",
+                CStr,
+                4,
+                [
+                    [lbl, "xfn_oc_g"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    ['sub-i', 31, 31, 32],
+                    [movz, 6, 65535, 0],
+                    ['stur-x', 6, 29, -16],
+                    ['ldur-x', 2, 29, -16],
+                    ['add-i', 3, 0, 14],
+                    ['cmp-r', 1, 2],
+                    [bcond, "cs", ".Le"],
+                    ['ldur-x', 5, 0, 6],
+                    ['stur-x', 5, 29, -16],
+                    ['ldr-rb', 0, 3, 1, 0],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret],
+                    [lbl, ".Le"],
+                    [movz, 0, 7, 0],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ],
+                nil
+            ),
+            "forbidden store through static code/data label address x0"
+        ],
+        [
+            "a64-neg-sa-oc-off6-fp-ret",
+            true,
+            xav_a64_v2_sa_oc_dump(
+                "hello",
+                [
+                    [lbl, "xfn_oc_c"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    ['adr-lbl-add', 0, "xstr_0", 2],
+                    ['adr-lbl-add', 0, "xclo_oc_g", 4],
+                    [bl, "xfn_oc_g"],
+                    ['fmov-xd', 1, 0],
+                    [movz, 5, 7, 0],
+                    ['str-x', 5, 1, 0],
+                    [movz, 0, 7, 0],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ],
+                5,
+                [[lbl, "xfn_oc_g"], ['ldur-x', 1, 0, 6], ['fmov-dx', 0, 1], [movz, 0, 7, 0], [ret]],
+                nil
+            ),
+            "forbidden store through static code/data label address x1"
+        ],
+        [
+            "a64-neg-sa-oc-off6-tc-ret",
+            true,
+            xav_a64_v2_sa_oc_dump(
+                "hello",
+                [
+                    [lbl, "xfn_oc_c"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    ['adr-lbl-add', 0, "xstr_0", 2],
+                    ['adr-lbl-add', 0, "xclo_oc_g", 4],
+                    [bl, "xfn_oc_g"],
+                    ['ldr-x', 1, 28, 232],
+                    [movz, 5, 7, 0],
+                    ['str-x', 5, 1, 0],
+                    [movz, 0, 7, 0],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ],
+                5,
+                [[lbl, "xfn_oc_g"], ['ldur-x', 1, 0, 6], ['str-x', 1, 28, 232], [movz, 0, 7, 0], [ret]],
+                nil
+            ),
+            "forbidden store through static code/data label address x1"
+        ],
+        [
+            "a64-neg-sa-oc-bcs-rstr-clob-before-base",
+            true,
+            xav_a64_v2_sa_oc_dump(
+                "hello",
+                CStr,
+                4,
+                [
+                    [lbl, "xfn_oc_g"],
+                    ['add-i', 4, 1, 0],
+                    ['ldur-x', 2, 1, 6],
+                    ['add-i', 1, 0, 0],
+                    ['add-i', 1, 1, 14],
+                    ['cmp-r', 4, 2],
+                    [bcond, "cs", ".Le"],
+                    ['ldr-rb', 0, 1, 4, 0],
+                    [ret],
+                    [lbl, ".Le"],
+                    [movz, 0, 7, 0],
+                    [ret]
+                ],
+                nil
+            ),
+            "forbidden store through static code/data label address x0"
+        ]
+    ].
+
+%% Positive AArch64 fixtures for `sa` object-cleansing (`xstr_* + 2`, CFG merges, and `cbor`/`os_wm` local-check controls).
+% -spec xav_a64_pos_sa_oc_cases() -> list().
+xav_a64_pos_sa_oc_cases() ->
+    [
+        [
+            "a64-pos-sa-oc-off6-verified-xstr",
+            true,
+            xav_a64_v2_sa_oc_dump(
+                "hello",
+                [
+                    [lbl, "xfn_oc_c"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    ['adr-lbl-add', 0, "xstr_0", 2],
+                    [bl, "xfn_oc_g"],
+                    [movz, 5, 7, 0],
+                    ['str-x', 5, 0, 0],
+                    [movz, 0, 7, 0],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ],
+                4,
+                [[lbl, "xfn_oc_g"], ['ldur-x', 0, 0, 6], [ret]],
+                nil
+            )
+        ],
+        [
+            "a64-pos-sa-oc-bcs-valid-inbounds",
+            true,
+            xav_a64_v2_sa_oc_dump(
+                "hello",
+                [
+                    [lbl, "xfn_oc_c"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    ['adr-lbl-add', 0, "xstr_0", 2],
+                    [bl, "xfn_oc_g"],
+                    [movz, 5, 7, 0],
+                    ['str-x', 5, 0, 0],
+                    [movz, 0, 7, 0],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ],
+                4,
+                [
+                    [lbl, "xfn_oc_g"],
+                    ['ldur-x', 2, 0, 6],
+                    ['add-i', 3, 0, 14],
+                    ['cmp-r', 1, 2],
+                    [bcond, "cs", ".Le"],
+                    ['ldr-rb', 0, 3, 1, 0],
+                    [ret],
+                    [lbl, ".Le"],
+                    [movz, 0, 7, 0],
+                    [ret]
+                ],
+                nil
+            )
+        ],
+        [
+            "a64-pos-sa-oc-empty-xstr",
+            true,
+            xav_a64_v2_sa_oc_dump(
+                "",
+                [
+                    [lbl, "xfn_oc_c"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    ['adr-lbl-add', 0, "xstr_0", 2],
+                    [bl, "xfn_oc_g"],
+                    [movz, 5, 7, 0],
+                    ['str-x', 5, 0, 0],
+                    [movz, 0, 7, 0],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ],
+                4,
+                [[lbl, "xfn_oc_g"], ['ldur-x', 0, 0, 6], [ret]],
+                nil
+            )
+        ],
+        [
+            "a64-pos-sa-oc-merge-xstr-clean",
+            true,
+            xav_a64_v2_sa_oc_dump(
+                "hello",
+                [
+                    [lbl, "xfn_oc_c"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    [cbz, 1, ".Lm"],
+                    ['adr-lbl-add', 0, "xstr_0", 2],
+                    [lbl, ".Lm"],
+                    [bl, "xfn_oc_g"],
+                    [movz, 5, 7, 0],
+                    ['str-x', 5, 0, 0],
+                    [movz, 0, 7, 0],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ],
+                6,
+                [[lbl, "xfn_oc_g"], ['ldur-x', 0, 0, 6], [ret]],
+                nil
+            )
+        ],
+        [
+            "a64-pos-sa-oc-local-len-unrelated-wr",
+            true,
+            xav_a64_v2_sa_oc_dump(
+                "hello",
+                [
+                    [lbl, "xfn_oc_c"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    ['adr-lbl-add', 0, "xclo_oc_g", 4],
+                    [bl, "xfn_oc_g"],
+                    [movz, 0, 7, 0],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ],
+                4,
+                [
+                    [lbl, "xfn_oc_g"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    ['ldur-x', 2, 0, 6],
+                    ['cmp-i', 2, 0],
+                    [movz, 5, 7, 0],
+                    ['str-x', 5, 1, 0],
+                    [movz, 0, 7, 0],
+                    [bl, "xfn_oc_w"],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ],
+                [[lbl, "xfn_oc_w"], [movz, 0, 7, 0], [ret]]
+            )
+        ],
+        [
+            "a64-pos-sa-oc-x19-d8-save-restore",
+            true,
+            xav_a64_v2_sa_oc_dump_ngc(
+                "hello",
+                1,
+                [
+                    [lbl, "xfn_oc_c"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    ['sub-i', 31, 31, 16],
+                    [movz, 16, 1, 0],
+                    ['stp-off', 19, 16, 29, -2],
+                    ['adr-lbl-add', 19, "xstr_0", 2],
+                    [bl, "xfn_oc_g"],
+                    ['ldur-x', 19, 29, -16],
+                    [movz, 5, 7, 0],
+                    ['str-x', 5, 0, 0],
+                    [movz, 0, 7, 0],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ],
+                7,
+                [
+                    [lbl, "xfn_oc_g"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    ['sub-i', 31, 31, 32],
+                    ['stur-x', 19, 29, -16],
+                    ['stur-d', 8, 29, -24],
+                    [movz, 19, 7, 0],
+                    ['fmov-dd', 8, 0],
+                    ['fadd-d', 0, 8, 0],
+                    ['ldur-x', 19, 29, -16],
+                    ['ldur-d', 8, 29, -24],
+                    [movz, 0, 7, 0],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ],
+                nil
+            )
+        ]
+    ].
+
+%% Negative AArch64 fixtures sealing `off == 6`/`off == 3` object-cleansing bypasses and `bcs` CFG spoofing.
+% -spec xav_a64_neg_sa_oc_cases() -> list().
+xav_a64_neg_sa_oc_cases() ->
+    CClo = [
+        [lbl, "xfn_oc_c"],
+        ['stp-pre', 29, 30, 31, -2],
+        ['mov-rr', 29, 31],
+        ['adr-lbl-add', 0, "xstr_0", 2],
+        ['adr-lbl-add', 0, "xclo_oc_g", 4],
+        [bl, "xfn_oc_g"],
+        [movz, 5, 7, 0],
+        ['str-x', 5, 0, 0],
+        [movz, 0, 7, 0],
+        ['mov-rr', 31, 29],
+        ['ldp-post', 29, 30, 31, 2],
+        [ret]
+    ],
+    CStr = [
+        [lbl, "xfn_oc_c"],
+        ['stp-pre', 29, 30, 31, -2],
+        ['mov-rr', 29, 31],
+        ['adr-lbl-add', 0, "xstr_0", 2],
+        [bl, "xfn_oc_g"],
+        [movz, 5, 7, 0],
+        ['str-x', 5, 0, 0],
+        [movz, 0, 7, 0],
+        ['mov-rr', 31, 29],
+        ['ldp-post', 29, 30, 31, 2],
+        [ret]
+    ],
+    [
+        [
+            "a64-neg-sa-oc-off6-clo-arg",
+            true,
+            xav_a64_v2_sa_oc_dump("hello", CClo, 5, [[lbl, "xfn_oc_g"], ['ldur-x', 0, 0, 6], [ret]], nil),
+            "forbidden store through static code/data label address x0"
+        ],
+        [
+            "a64-neg-sa-oc-off6-callee-store",
+            true,
+            xav_a64_v2_sa_oc_dump(
+                "hello",
+                [
+                    [lbl, "xfn_oc_c"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    ['adr-lbl-add', 0, "xstr_0", 2],
+                    ['adr-lbl-add', 0, "xclo_oc_g", 4],
+                    [bl, "xfn_oc_g"],
+                    [movz, 0, 7, 0],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ],
+                5,
+                [
+                    [lbl, "xfn_oc_g"],
+                    ['ldur-x', 1, 0, 6],
+                    [movz, 5, 7, 0],
+                    ['str-x', 5, 1, 0],
+                    [movz, 0, 7, 0],
+                    [ret]
+                ],
+                nil
+            ),
+            "forbidden static code/data label address passed in x0 to xfn_oc_g (stores through parameter)"
+        ],
+        [
+            "a64-neg-sa-oc-off6-callee-call-store",
+            true,
+            xav_a64_v2_sa_oc_dump(
+                "hello",
+                [
+                    [lbl, "xfn_oc_c"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    ['adr-lbl-add', 0, "xstr_0", 2],
+                    ['adr-lbl-add', 0, "xclo_oc_g", 4],
+                    [bl, "xfn_oc_g"],
+                    [movz, 0, 7, 0],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ],
+                5,
+                [
+                    [lbl, "xfn_oc_g"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    ['ldur-x', 0, 0, 6],
+                    [bl, "xfn_oc_w"],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ],
+                [[lbl, "xfn_oc_w"], [movz, 5, 7, 0], ['str-x', 5, 0, 0], [movz, 0, 7, 0], [ret]]
+            ),
+            "forbidden static code/data label address passed in x0 to xfn_oc_g (stores through parameter)"
+        ],
+        [
+            "a64-neg-sa-oc-bcs-clo-arg",
+            true,
+            xav_a64_v2_sa_oc_dump(
+                "hello",
+                CClo,
+                5,
+                [
+                    [lbl, "xfn_oc_g"],
+                    ['ldur-x', 2, 0, 6],
+                    ['add-i', 3, 0, 14],
+                    ['cmp-r', 1, 2],
+                    [bcond, "cs", ".Le"],
+                    ['add-i', 4, 1, 7],
+                    ['cmp-r', 4, 2],
+                    [bcond, "cs", ".Le"],
+                    ['ldr-rx', 0, 3, 1, 0],
+                    [ret],
+                    [lbl, ".Le"],
+                    [movz, 0, 7, 0],
+                    [ret]
+                ],
+                nil
+            ),
+            "forbidden store through static code/data label address x0"
+        ],
+        [
+            "a64-neg-sa-oc-bcs-dead-len",
+            true,
+            xav_a64_v2_sa_oc_dump(
+                "hello",
+                CStr,
+                4,
+                [
+                    [lbl, "xfn_oc_g"],
+                    ['and-bm', 6, 0, 0, 2],
+                    ['cmp-i', 6, 2],
+                    [bcond, "ne", ".Le"],
+                    [movz, 2, 65535, 0],
+                    [b, ".Lgo"],
+                    [lbl, ".Ldead"],
+                    ['ldur-x', 2, 0, 6],
+                    [lbl, ".Lgo"],
+                    ['add-i', 3, 0, 14],
+                    ['cmp-r', 1, 2],
+                    [bcond, "cs", ".Le"],
+                    ['add-i', 4, 1, 7],
+                    ['cmp-r', 4, 2],
+                    [bcond, "cs", ".Le"],
+                    ['ldr-rx', 0, 3, 1, 0],
+                    [ret],
+                    [lbl, ".Le"],
+                    [movz, 0, 7, 0],
+                    [ret]
+                ],
+                nil
+            ),
+            "forbidden store through static code/data label address x0"
+        ],
+        [
+            "a64-neg-sa-oc-bcs-dead-base",
+            true,
+            xav_a64_v2_sa_oc_dump(
+                "hello",
+                CStr,
+                4,
+                [
+                    [lbl, "xfn_oc_g"],
+                    ['and-bm', 6, 0, 0, 2],
+                    ['cmp-i', 6, 2],
+                    [bcond, "ne", ".Le"],
+                    ['ldur-x', 2, 0, 6],
+                    ['adr-lbl-add', 3, "xclo_oc_g", 4],
+                    [b, ".Lgo"],
+                    [lbl, ".Ldead"],
+                    ['add-i', 3, 0, 14],
+                    [lbl, ".Lgo"],
+                    ['cmp-r', 1, 2],
+                    [bcond, "cs", ".Le"],
+                    ['add-i', 4, 1, 7],
+                    ['cmp-r', 4, 2],
+                    [bcond, "cs", ".Le"],
+                    ['ldr-rx', 0, 3, 1, 0],
+                    [ret],
+                    [lbl, ".Le"],
+                    [movz, 0, 7, 0],
+                    [ret]
+                ],
+                nil
+            ),
+            "forbidden store through static code/data label address x0"
+        ],
+        [
+            "a64-neg-sa-oc-bcs-br-to-load",
+            true,
+            xav_a64_v2_sa_oc_dump(
+                "hello",
+                CStr,
+                4,
+                [
+                    [lbl, "xfn_oc_g"],
+                    ['and-bm', 6, 0, 0, 2],
+                    ['cmp-i', 6, 2],
+                    [bcond, "ne", ".Le"],
+                    ['ldur-x', 2, 0, 6],
+                    ['add-i', 3, 0, 14],
+                    ['cmp-r', 1, 2],
+                    [bcond, "cs", ".Lld"],
+                    [lbl, ".Lld"],
+                    ['ldr-rb', 0, 3, 1, 0],
+                    [ret],
+                    [lbl, ".Le"],
+                    [movz, 0, 7, 0],
+                    [ret]
+                ],
+                nil
+            ),
+            "forbidden store through static code/data label address x0"
+        ],
+        [
+            "a64-neg-sa-oc-bcs-rstr-overwrite",
+            true,
+            xav_a64_v2_sa_oc_dump(
+                "hello",
+                CStr,
+                4,
+                [
+                    [lbl, "xfn_oc_g"],
+                    ['ldur-x', 2, 1, 6],
+                    ['mov-rr', 1, 0],
+                    ['add-i', 3, 1, 14],
+                    [movz, 4, 100, 0],
+                    ['cmp-r', 4, 2],
+                    [bcond, "cs", ".Le"],
+                    ['ldr-rb', 0, 3, 4, 0],
+                    [ret],
+                    [lbl, ".Le"],
+                    [movz, 0, 7, 0],
+                    [ret]
+                ],
+                nil
+            ),
+            "forbidden store through static code/data label address x0"
+        ],
+        [
+            "a64-neg-sa-oc-bcs-loop-clob-len",
+            true,
+            xav_a64_v2_sa_oc_dump(
+                "hello",
+                CStr,
+                4,
+                [
+                    [lbl, "xfn_oc_g"],
+                    ['ldur-x', 2, 0, 6],
+                    ['add-i', 3, 0, 14],
+                    [lbl, ".Llp"],
+                    ['cmp-r', 1, 2],
+                    [bcond, "cs", ".Le"],
+                    ['ldr-rb', 5, 3, 1, 0],
+                    [movz, 2, 65535, 0],
+                    [cbnz, 5, ".Llp"],
+                    ['mov-rr', 0, 5],
+                    [ret],
+                    [lbl, ".Le"],
+                    [movz, 0, 7, 0],
+                    [ret]
+                ],
+                nil
+            ),
+            "forbidden store through static code/data label address x0"
+        ],
+        [
+            "a64-neg-sa-oc-shifted-tag2-arg",
+            true,
+            xav_a64_v2_sa_oc_dump(
+                "hello",
+                [
+                    [lbl, "xfn_oc_c"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    ['adr-lbl-add', 0, "xstr_0", 2],
+                    ['add-i', 0, 0, 16],
+                    [bl, "xfn_oc_g"],
+                    [movz, 5, 7, 0],
+                    ['str-x', 5, 0, 0],
+                    [movz, 0, 7, 0],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ],
+                5,
+                [
+                    [lbl, "xfn_oc_g"],
+                    ['and-bm', 1, 0, 0, 2],
+                    ['cmp-i', 1, 2],
+                    [bcond, "ne", ".Le"],
+                    ['ldur-x', 0, 0, 6],
+                    [ret],
+                    [lbl, ".Le"],
+                    [movz, 0, 7, 0],
+                    [ret]
+                ],
+                nil
+            ),
+            "forbidden store through static code/data label address x0"
+        ],
+        [
+            "a64-neg-sa-oc-shifted-tag5-arg",
+            true,
+            xav_a64_v2_sa_oc_dump(
+                "8hello",
+                [
+                    [lbl, "xfn_oc_c"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    ['adr-lbl-add', 0, "xstr_0", 2],
+                    ['add-i', 0, 0, 19],
+                    [bl, "xfn_oc_g"],
+                    [movz, 0, 7, 0],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ],
+                5,
+                [
+                    [lbl, "xfn_oc_g"],
+                    ['and-bm', 1, 0, 0, 2],
+                    ['cmp-i', 1, 5],
+                    [bcond, "ne", ".Le"],
+                    ['ldur-x', 1, 0, -5],
+                    ['and-bm', 1, 1, 61, 4],
+                    ['cmp-i', 1, 56],
+                    [bcond, "ne", ".Le"],
+                    ['ldur-x', 2, 0, 3],
+                    [movz, 5, 7, 0],
+                    ['stur-x', 5, 2, 3],
+                    [lbl, ".Le"],
+                    [movz, 0, 7, 0],
+                    [ret]
+                ],
+                nil
+            ),
+            "forbidden static code/data label address passed in x0 to xfn_oc_g (stores through parameter)"
+        ],
+        [
+            "a64-neg-sa-oc-callee-shift-madd",
+            true,
+            xav_a64_v2_sa_oc_dump(
+                "hello",
+                CStr,
+                4,
+                [
+                    [lbl, "xfn_oc_g"],
+                    [movz, 2, 1, 0],
+                    [movz, 3, 16, 0],
+                    [madd, 0, 0, 2, 3],
+                    ['ldur-x', 0, 0, 6],
+                    [ret]
+                ],
+                nil
+            ),
+            "forbidden store through static code/data label address x0"
+        ],
+        [
+            "a64-neg-sa-oc-local-gen-clo",
+            true,
+            xav_a64_v2_sa_oc_dump(
+                "hello",
+                CStr,
+                4,
+                [[lbl, "xfn_oc_g"], ['adr-lbl-add', 1, "xclo_oc_g", 4], ['ldur-x', 0, 1, 6], [ret]],
+                nil
+            ),
+            "forbidden store through static code/data label address x0"
+        ]
+    ].
+
+%% Negative AArch64 fixtures sealing transitive callee shift laundering, `bcs` rlen/rstr/cond-branch bypasses,
+%% `xclo` clean-merge promotion, 1-src ALU shift, and sole-predecessor late-length spoofing.
+% -spec xav_a64_neg_sa_oc_bcs_cases() -> list().
+xav_a64_neg_sa_oc_bcs_cases() ->
+    CStr = [
+        [lbl, "xfn_oc_c"],
+        ['stp-pre', 29, 30, 31, -2],
+        ['mov-rr', 29, 31],
+        ['adr-lbl-add', 0, "xstr_0", 2],
+        [bl, "xfn_oc_g"],
+        [movz, 5, 7, 0],
+        ['str-x', 5, 0, 0],
+        [movz, 0, 7, 0],
+        ['mov-rr', 31, 29],
+        ['ldp-post', 29, 30, 31, 2],
+        [ret]
+    ],
+    [
+        [
+            "a64-neg-sa-oc-callee-ret-shift-addi",
+            true,
+            xav_a64_v2_sa_oc_dump(
+                "hello",
+                CStr,
+                4,
+                [
+                    [lbl, "xfn_oc_g"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    [bl, "xfn_oc_w"],
+                    ['ldur-x', 0, 0, 6],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ],
+                [[lbl, "xfn_oc_w"], ['add-i', 0, 0, 16], [ret]]
+            ),
+            "forbidden store through static code/data label address x0"
+        ],
+        [
+            "a64-neg-sa-oc-callee-ret-shift-ubfm-store",
+            true,
+            xav_a64_v2_sa_oc_dump(
+                "hello",
+                [
+                    [lbl, "xfn_oc_c"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    ['adr-lbl-add', 0, "xstr_0", 2],
+                    [bl, "xfn_oc_g"],
+                    [movz, 0, 7, 0],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ],
+                4,
+                [
+                    [lbl, "xfn_oc_g"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    [bl, "xfn_oc_w"],
+                    ['ldur-x', 1, 0, 6],
+                    [movz, 5, 7, 0],
+                    ['str-x', 5, 1, 0],
+                    [movz, 0, 7, 0],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ],
+                [[lbl, "xfn_oc_w"], [ubfm, 0, 0, 1, 63], [ret]]
+            ),
+            "forbidden static code/data label address passed in x0 to xfn_oc_g (stores through parameter)"
+        ],
+        [
+            "a64-neg-sa-oc-shift-through-id-callee",
+            true,
+            xav_a64_v2_sa_oc_dump(
+                "hello",
+                CStr,
+                4,
+                [
+                    [lbl, "xfn_oc_g"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    ['add-i', 0, 0, 16],
+                    [bl, "xfn_oc_w"],
+                    ['ldur-x', 0, 0, 6],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ],
+                [[lbl, "xfn_oc_w"], [ret]]
+            ),
+            "forbidden store through static code/data label address x0"
+        ],
+        [
+            "a64-neg-sa-oc-callee-ret-heap-load",
+            true,
+            xav_a64_v2_sa_oc_dump(
+                "hello",
+                CStr,
+                4,
+                [
+                    [lbl, "xfn_oc_g"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    [bl, "xfn_oc_w"],
+                    ['ldur-x', 0, 0, 6],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ],
+                [[lbl, "xfn_oc_w"], ['ldur-x', 0, 0, 16], [ret]]
+            ),
+            "forbidden store through static code/data label address x0"
+        ],
+        [
+            "a64-neg-sa-oc-bcs-rlen-reloaded-after-cmp",
+            true,
+            xav_a64_v2_sa_oc_dump(
+                "hello",
+                CStr,
+                4,
+                [
+                    [lbl, "xfn_oc_g"],
+                    ['ldur-x', 2, 0, 6],
+                    ['add-i', 3, 0, 14],
+                    [movz, 2, 65535, 0],
+                    ['cmp-r', 1, 2],
+                    [bcond, "cs", ".Le"],
+                    ['add-i', 4, 1, 7],
+                    ['cmp-r', 4, 2],
+                    [bcond, "cs", ".Le"],
+                    ['ldur-x', 2, 0, 6],
+                    ['ldr-rx', 0, 3, 1, 0],
+                    [ret],
+                    [lbl, ".Le"],
+                    [movz, 0, 7, 0],
+                    [ret]
+                ],
+                nil
+            ),
+            "forbidden store through static code/data label address x0"
+        ],
+        [
+            "a64-neg-sa-oc-bcs-rstr-swap-after-base",
+            true,
+            xav_a64_v2_sa_oc_dump(
+                "hello",
+                CStr,
+                4,
+                [
+                    [lbl, "xfn_oc_g"],
+                    ['add-i', 4, 1, 0],
+                    ['add-i', 3, 0, 14],
+                    ['mov-rr', 0, 1],
+                    ['ldur-x', 2, 0, 6],
+                    ['cmp-r', 4, 2],
+                    [bcond, "cs", ".Le"],
+                    ['add-i', 5, 4, 7],
+                    ['cmp-r', 5, 2],
+                    [bcond, "cs", ".Le"],
+                    ['ldr-rx', 0, 3, 4, 0],
+                    [ret],
+                    [lbl, ".Le"],
+                    [movz, 0, 7, 0],
+                    [ret]
+                ],
+                nil
+            ),
+            "forbidden store through static code/data label address x0"
+        ],
+        [
+            "a64-neg-sa-oc-bcs-cbz-skip-entry",
+            true,
+            xav_a64_v2_sa_oc_dump(
+                "hello",
+                CStr,
+                4,
+                [
+                    [lbl, "xfn_oc_g"],
+                    ['add-i', 4, 1, 0],
+                    ['mov-rr', 6, 0],
+                    ['mov-rr', 3, 0],
+                    [movz, 2, 65535, 0],
+                    [cbz, 1, ".Lx"],
+                    ['ldur-x', 2, 6, 6],
+                    ['add-i', 3, 6, 14],
+                    [b, ".Le"],
+                    [lbl, ".Lx"],
+                    ['cmp-r', 4, 2],
+                    [bcond, "cs", ".Le"],
+                    ['add-i', 5, 4, 7],
+                    ['cmp-r', 5, 2],
+                    [bcond, "cs", ".Le"],
+                    ['ldr-rx', 0, 3, 4, 0],
+                    [ret],
+                    [lbl, ".Le"],
+                    [movz, 0, 7, 0],
+                    [ret]
+                ],
+                nil
+            ),
+            "forbidden store through static code/data label address x0"
+        ],
+        [
+            "a64-neg-sa-oc-merge-clo-clean-off6",
+            true,
+            xav_a64_v2_sa_oc_dump(
+                "hello",
+                [
+                    [lbl, "xfn_oc_c"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    ['adr-lbl-add', 2, "xstr_0", 2],
+                    [cbz, 1, ".Lm"],
+                    ['adr-lbl-add', 0, "xclo_oc_g", 4],
+                    [lbl, ".Lm"],
+                    [bl, "xfn_oc_g"],
+                    [movz, 5, 7, 0],
+                    ['str-x', 5, 0, 0],
+                    [movz, 0, 7, 0],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ],
+                7,
+                [[lbl, "xfn_oc_g"], ['ldur-x', 0, 0, 6], [ret]],
+                nil
+            ),
+            "forbidden store through static code/data label address x0"
+        ],
+        [
+            "a64-neg-sa-oc-callee-shift-addi",
+            true,
+            xav_a64_v2_sa_oc_dump(
+                "hello",
+                CStr,
+                4,
+                [[lbl, "xfn_oc_g"], ['add-i', 0, 0, 16], ['ldur-x', 0, 0, 6], [ret]],
+                nil
+            ),
+            "forbidden store through static code/data label address x0"
+        ],
+        [
+            "a64-neg-sa-oc-bcs-sole-br-late-len",
+            true,
+            xav_a64_v2_sa_oc_dump(
+                "hello",
+                CStr,
+                4,
+                [
+                    [lbl, "xfn_oc_g"],
+                    ['mov-rr', 6, 0],
+                    [movz, 2, 65535, 0],
+                    ['add-i', 3, 6, 14],
+                    ['cmp-r', 1, 2],
+                    [bcond, "cs", ".Le"],
+                    [b, ".Lld"],
+                    [lbl, ".Lld"],
+                    ['ldur-x', 2, 6, 6],
+                    ['add-i', 4, 1, 3],
+                    ['cmp-r', 4, 2],
+                    [bcond, "cs", ".Le"],
+                    ['ldr-rw', 0, 3, 1, 0],
+                    [ret],
+                    [lbl, ".Le"],
+                    [movz, 0, 7, 0],
+                    [ret]
+                ],
+                nil
+            ),
+            "forbidden store through static code/data label address x0"
+        ]
+    ].
+
 %% Alien semantics helpers
+
+al_truthy(nil) -> false;
+al_truthy(false) -> false;
+al_truthy(_) -> true.
+
+al_wrap(X) when is_integer(X) ->
+    ((X + (1 bsl 60)) band ((1 bsl 61) - 1)) - (1 bsl 60).
 
 al_cons(H, nil) -> [H];
 al_cons(H, T) -> [H | T].
@@ -4301,4 +5999,7 @@ al_car(_) -> nil.
 
 al_cdr([_ | T]) -> T;
 al_cdr(_) -> nil.
+
+al_pairp([_ | _]) -> true;
+al_pairp(_) -> false.
 

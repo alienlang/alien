@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 205 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 215 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -4537,4 +4537,255 @@ def xav_a64_csp_entry_fix_filt(af: list[Any], eqv: dict[Any, Any], bid: int, fue
                 return m
         else:
             return m
+
+# True when `ins` names a callee-saved/high GPR in `19..27` or calls a target whose `sv[9]` (`cs`) summary is non-zero.
+# local
+def xav_a64_sa_ins_cs_p(ins: list[Any], sums: dict[Any, Any], clo_cs: int) -> bool:
+    op = head(ins)
+    a1 = xav_i1(ins)
+    a2 = xav_i2(ins)
+    a3 = xav_i3(ins)
+    if ((al_truthy(fixnump(a1)) and (a1 >= 19) and (a1 <= 27)) or
+        (al_truthy(fixnump(a2)) and (a2 >= 19) and (a2 <= 27)) or
+        (al_truthy(fixnump(a3)) and (a3 >= 19) and (a3 <= 27))):
+        return True
+    elif al_truthy((lambda __xar_k: (True if al_equal(__xar_k, sym("blr")) or al_equal(__xar_k, sym("br")) else None))(op)):
+        return al_bool((not al_num_eq(clo_cs, 0)))
+    elif al_truthy((lambda __xar_k: (True if al_equal(__xar_k, sym("bl")) or al_equal(__xar_k, sym("b")) or al_equal(__xar_k, sym("b-far")) or al_equal(__xar_k, sym("bcond")) or al_equal(__xar_k, sym("bcond-far")) or al_equal(__xar_k, sym("cbz")) or al_equal(__xar_k, sym("cbz-far")) or al_equal(__xar_k, sym("cbnz")) or al_equal(__xar_k, sym("cbnz-far")) or al_equal(__xar_k, sym("tbz")) or al_equal(__xar_k, sym("tbz-far")) or al_equal(__xar_k, sym("tbnz")) or al_equal(__xar_k, sym("tbnz-far")) else None))(op)):
+        tg = (lambda __xar_k: (a1 if al_equal(__xar_k, sym("bl")) or al_equal(__xar_k, sym("b")) or al_equal(__xar_k, sym("b-far")) else (a3 if al_equal(__xar_k, sym("tbz")) or al_equal(__xar_k, sym("tbz-far")) or al_equal(__xar_k, sym("tbnz")) or al_equal(__xar_k, sym("tbnz-far")) else a2)))(op)
+        if (not stringp(tg)):
+            return None
+        elif (al_equal(tg, "rt_call_clo") or
+            al_equal(tg, "rt_b_funcall") or
+            al_equal(tg, "rt_b_apply") or
+            al_equal(tg, "rt_tail_guard")):
+            return al_bool((not al_num_eq(clo_cs, 0)))
+        else:
+            sv = al_map_get_or(sums, tg, None)
+            return (vecp(sv) and (al_bool((al_len(sv) >= 10)) and al_bool((not al_num_eq(al_at(sv, 9), 0)))))
+    else:
+        return None
+
+# True when any instruction in `imap[i..n)` may read `x19..x27` or invoke a callee with non-zero `sv[9]` (`cs`) summary.
+def xav_a64_sa_may_use_cs_p(imap: list[Any], i: int, n: int, sums: dict[Any, Any], clo_cs: int) -> bool:
+    if (i >= n):
+        return None
+    elif al_truthy(xav_a64_sa_ins_cs_p(al_at(imap, i), sums, clo_cs)):
+        return True
+    else:
+        return xav_a64_sa_may_use_cs_p(imap, al_wrap((i + 1)), n, sums, clo_cs)
+
+# Pack 57-bit `sv[9]` callee-saved GPR (`x19..x27`, bits `0..8`) summary from normal `res-cs` and `no-oc` probe `rno-cs`.
+def xav_a64_sa_pack_cs(res_cs: list[Any], rno_cs: list[Any]) -> int:
+    ret_g = (xav_a64_sa_sum_p10_union(al_at(res_cs, 1), al_at(res_cs, 2)) & 511)
+    ret_f = ((xav_a64_sa_sum_p10_union(al_at(res_cs, 3), al_at(res_cs, 4)) | ((al_at(res_cs, 5) >> 20) & 1023)) & 511)
+    ret_tc = ((al_at(res_cs, 5) >> 10) & 511)
+    cs_ret = (ret_g | (ret_f | ret_tc))
+    cs_stin = (al_at(res_cs, 5) & 511)
+    oc0 = al_at(res_cs, 8)
+    oc_s0 = (oc0 & 511)
+    oc_v0 = ((oc0 >> 10) & 511)
+    oc_all = (oc_s0 | oc_v0)
+    oc_wr = (0 if al_num_eq(oc_all, 0) else ((al_at(rno_cs, 5) & 511) & oc_all))
+    rg_no = (
+        0
+        if al_num_eq(oc_all, 0)
+        else (xav_a64_sa_sum_p10_union(al_at(rno_cs, 1), al_at(rno_cs, 2)) & 511)
+    )
+    rf_no = (
+        0
+        if al_num_eq(oc_all, 0)
+        else ((xav_a64_sa_sum_p10_union(al_at(rno_cs, 3), al_at(rno_cs, 4)) | ((al_at(rno_cs, 5) >> 20) & 1023)) & 511)
+    )
+    rtc_no = (0 if al_num_eq(oc_all, 0) else ((al_at(rno_cs, 5) >> 10) & 511))
+    oc_ret = (0 if al_num_eq(oc_all, 0) else ((rg_no | (rf_no | rtc_no)) & oc_all))
+    keep = (oc_wr | oc_ret)
+    oc_s = (oc_s0 & keep)
+    oc_v = (oc_v0 & keep)
+    rfp = (0 if al_num_eq((ret_f | (rf_no & oc_all)), 0) else 18014398509481984)
+    rtc = (0 if al_num_eq((ret_tc | (rtc_no & oc_all)), 0) else 36028797018963968)
+    rsh = (
+        72057594037927936
+        if ((not al_num_eq(cs_ret, 0)) and (not al_num_eq(((oc0 >> 40) & 511), 0)))
+        else 0
+    )
+    return (cs_ret | (al_wrap((cs_stin << 9)) | (al_wrap((oc_s << 18)) | (al_wrap((oc_v << 27)) | (al_wrap((oc_wr << 36)) | (al_wrap((oc_ret << 45)) | (rfp | (rtc | rsh))))))))
+
+# Fold callee `sv[9]` across caller's `x19..x27` (`k = 0..8`), returning `(values bwr bret ns nv out-sh mv-hit)`.
+# local
+def xav_a64_sa_call_cs_loop(k: int, cs9: int, p3: int, p4: int, p5: int, sp_off: XaiIntIntMap | None, no_oc: bool, bwr: int, bret: int, ns: int, nv: int, osh: int, mvh: bool) -> tuple[int, int, int, int, int, bool]:
+    if (k >= 9):
+        return (bwr, bret, ns, nv, osh, mvh)
+    else:
+        r = al_wrap((19 + k))
+        kb = xav_bit(k)
+        pr = xav_a64_p_get(r, 0, 0, 0, p3, p4, p5)
+        if al_num_eq(pr, 0):
+            return xav_a64_sa_call_cs_loop(al_wrap((k + 1)), cs9, p3, p4, p5, sp_off, no_oc, bwr, bret, ns, nv, osh, mvh)
+        else:
+            in_ret = al_bool((not al_num_eq((cs9 & kb), 0)))
+            in_st = al_bool((not al_num_eq(((cs9 >> 9) & kb), 0)))
+            in_s = al_bool((not al_num_eq(((cs9 >> 18) & kb), 0)))
+            in_v = al_bool((not al_num_eq(((cs9 >> 27) & kb), 0)))
+            in_owr = al_bool((not al_num_eq(((cs9 >> 36) & kb), 0)))
+            in_oret = al_bool((not al_num_eq(((cs9 >> 45) & kb), 0)))
+            p10 = (pr & 1023)
+            mv_p = al_bool((not al_num_eq((pr & 2048), 0)))
+            gen_p = al_bool((not al_num_eq((pr & 1024), 0)))
+            ck = (0 if (sp_off is None) else al_map_get_or(sp_off, al_wrap((300 + r)), 0))
+            rsh_in = xav_a64_sa_reg_shifted_p(sp_off, r)
+            gen_bad = (
+                al_or(
+                    (al_bool((not al_truthy(xav_a64_sa_str_base_mark_p(ck)))) if al_truthy(in_s) else None),
+                    lambda: (al_bool((not al_truthy(xav_a64_sa_vec_base_mark_p(ck)))) if al_truthy(in_v) else None)
+                )
+                if al_truthy(gen_p)
+                else None
+            )
+            sh_p = ((no_oc if al_truthy(no_oc) else rsh_in) if (not al_num_eq(p10, 0)) else None)
+            bk = ((1024 if al_truthy(gen_bad) else 0) | (p10 if al_truthy(sh_p) else 0))
+            bwr1 = (bwr | (((p10 | (512 if al_truthy(mv_p) else 0)) if al_truthy(in_st) else 0) | ((bk & 1023) if ((al_truthy(in_s) or al_truthy(in_v)) and al_truthy(in_owr)) else 0)))
+            bret1 = (bret | ((pr if al_truthy(in_ret) else 0) | (bk if ((al_truthy(in_s) or al_truthy(in_v)) and al_truthy(in_oret)) else 0)))
+            ns1 = (
+                (ns | p10)
+                if ((not al_truthy(no_oc)) and
+                    al_truthy(in_s) and
+                    (al_truthy(in_owr) or al_truthy(in_oret)) and
+                    (not al_truthy(sh_p)))
+                else ns
+            )
+            nv1 = (
+                (nv | p10)
+                if ((not al_truthy(no_oc)) and
+                    al_truthy(in_v) and
+                    (al_truthy(in_owr) or al_truthy(in_oret)) and
+                    (not al_truthy(sh_p)))
+                else nv
+            )
+            osh1 = (
+                (osh | (255 | (0 if al_num_eq((cs9 & 36028797018963968), 0) else 256)))
+                if (al_truthy(in_ret) and (al_truthy(rsh_in) or (not al_num_eq((cs9 & 72057594037927936), 0))))
+                else osh
+            )
+            mvh1 = (mvh if al_truthy(mvh) else (mv_p if al_truthy(in_st) else None))
+            return xav_a64_sa_call_cs_loop(al_wrap((k + 1)), cs9, p3, p4, p5, sp_off, no_oc, bwr1, bret1, ns1, nv1, osh1, mvh1)
+
+# Propagate callee `sv[9]` (`x19..x27` implicit-arg contract) in summary pass, returning `(values np0 np1 nfp0 nfp1 ntc acc osh)`.
+def xav_a64_sa_call_cs(sv: list[Any] | None, p3: int, p4: int, p5: int, sp_off: XaiIntIntMap | None, np0: int, np1: int, nfp0: int, nfp1: int, ntc: tuple[XaiIntIntMap, int] | None, no_oc: bool, acc: list[Any]) -> tuple[int, int, int, int, tuple[XaiIntIntMap, int] | None, list[Any], int]:
+    if ((sv is None) or
+        (al_len(sv) < 10) or
+        al_num_eq(al_at(sv, 9), 0) or
+        (al_num_eq(p3, 0) and al_num_eq(p4, 0) and al_num_eq(p5, 0))):
+        return (np0, np1, nfp0, nfp1, ntc, acc, 0)
+    else:
+        cs9 = al_at(sv, 9)
+        bwr, bret, ns, nv, osh, mvh = xav_a64_sa_call_cs_loop(0, cs9, p3, p4, p5, sp_off, no_oc, 0, 0, 0, 0, 0, None)
+        p5w = (
+            0
+            if al_num_eq(bret, 0)
+            else (bret | (al_wrap((bret << 12)) | (al_wrap((bret << 24)) | (al_wrap((bret << 36)) | al_wrap((bret << 48))))))
+        )
+        p3w = (0 if al_num_eq(bret, 0) else (bret | (al_wrap((bret << 12)) | al_wrap((bret << 24)))))
+        t0 = (np0 if al_num_eq(bret, 0) else (np0 | p5w))
+        t1 = (np1 if al_num_eq(bret, 0) else (np1 | p3w))
+        tfp0 = (
+            (nfp0 | p5w)
+            if ((not al_num_eq(bret, 0)) and (not al_num_eq((cs9 & 18014398509481984), 0)))
+            else nfp0
+        )
+        tfp1 = (
+            (nfp1 | p3w)
+            if ((not al_num_eq(bret, 0)) and (not al_num_eq((cs9 & 18014398509481984), 0)))
+            else nfp1
+        )
+        ttc = (
+            xav_a64_sa_tc_or_unk(ntc, bret)
+            if ((not al_num_eq(bret, 0)) and (not al_num_eq((cs9 & 36028797018963968), 0)))
+            else ntc
+        )
+        acc0 = (acc if al_num_eq(bwr, 0) else map_put(acc, 5, (al_at(acc, 5) | bwr)))
+        acc0b = (map_put(acc0, 7, (al_at(acc0, 7) | 4294967296)) if al_truthy(mvh) else acc0)
+        noc = (0 if al_truthy(no_oc) else (ns | al_wrap((nv << 10))))
+        acc1 = (acc0b if al_num_eq(noc, 0) else map_put(acc0b, 8, (al_at(acc0b, 8) | noc)))
+        return (t0, t1, tfp0, tfp1, ttc, acc1, osh)
+
+# Loop over `x19..x27` (`k = 0..8`) returning 9-bit mask of tainted registers violating `oc-s`/`oc-v` in `consts`.
+# local
+def xav_a64_sa_cs_oc_bad_loop(k: int, sa_cs: int, oc_s: int, oc_v: int, consts: XaiIntIntMap, bad: int) -> int:
+    if (k >= 9):
+        return bad
+    else:
+        kb = xav_bit(k)
+        if al_num_eq((sa_cs & kb), 0):
+            return xav_a64_sa_cs_oc_bad_loop(al_wrap((k + 1)), sa_cs, oc_s, oc_v, consts, bad)
+        else:
+            ck = al_map_get_or(consts, al_wrap((19 + k)), 0)
+            fail = (
+                (
+                    al_bool((not al_num_eq((oc_s & kb), 0))) and
+                    al_bool((not al_truthy(xav_a64_sa_str_base_mark_p(ck))))
+                ) or
+                (
+                    al_bool((not al_num_eq((oc_v & kb), 0))) and
+                    al_bool((not al_truthy(xav_a64_sa_vec_base_mark_p(ck))))
+                )
+            )
+            return xav_a64_sa_cs_oc_bad_loop(al_wrap((k + 1)), sa_cs, oc_s, oc_v, consts, ((bad | kb) if al_truthy(fail) else bad))
+
+# Return bits `19..27` of `x19..x27` violating direct store-sink (`cs-stin`) or `cs-oc-wr` of `cs9` in main pass `st`.
+def xav_a64_sa_cs_bad_store_word(cs9: int, st: list[Any]) -> int:
+    if al_num_eq(cs9, 0):
+        return 0
+    else:
+        sa_raw = al_at(st, 25)
+        sa_cs = ((((sa_raw & 1073741823) | (sa_raw >> 30)) >> 19) & 511)
+        if al_num_eq(sa_cs, 0):
+            return 0
+        else:
+            h0 = (sa_cs & ((cs9 >> 9) & 511))
+            oc_wr = ((cs9 >> 36) & 511)
+            h1 = (
+                0
+                if al_num_eq(oc_wr, 0)
+                else (xav_a64_sa_cs_oc_bad_loop(0, sa_cs, ((cs9 >> 18) & 511), ((cs9 >> 27) & 511), al_at(st, 13), 0) & oc_wr)
+            )
+            return al_wrap(((h0 | h1) << 19))
+
+# Wrapper around `xav-a64-sa-cs-bad-store-word` extracting `sv[9]` from nullable summary `sv`.
+def xav_a64_sa_cs_bad_store(sv: list[Any] | None, st: list[Any]) -> int:
+    if (vecp(sv) and (al_len(sv) >= 10)):
+        return xav_a64_sa_cs_bad_store_word(al_at(sv, 9), st)
+    else:
+        return 0
+
+# Override `xav-a64-call-sa-pack` result `pack` when caller's tainted `x19..x27` hits `cs-ret` or violates `cs-oc-ret` in `cs9`.
+def xav_a64_sa_cs_pack_word(cs9: int, st: list[Any], pack: int) -> int:
+    if al_num_eq(cs9, 0):
+        return pack
+    else:
+        sa_raw = al_at(st, 25)
+        sa_cs = ((((sa_raw & 1073741823) | (sa_raw >> 30)) >> 19) & 511)
+        if al_num_eq(sa_cs, 0):
+            return pack
+        else:
+            h0 = (sa_cs & (cs9 & 511))
+            oc_ret = ((cs9 >> 45) & 511)
+            h1 = (
+                0
+                if ((not al_num_eq(h0, 0)) or al_num_eq(oc_ret, 0))
+                else (xav_a64_sa_cs_oc_bad_loop(0, sa_cs, ((cs9 >> 18) & 511), ((cs9 >> 27) & 511), al_at(st, 13), 0) & oc_ret)
+            )
+            if al_num_eq((h0 | h1), 0):
+                return pack
+            else:
+                fp_b = (0 if al_num_eq((cs9 & 18014398509481984), 0) else al_wrap((4294902015 << 8)))
+                tc_b = (0 if al_num_eq((cs9 & 36028797018963968), 0) else 1099511627776)
+                return ((pack & 1152914907537080319) | (255 | (fp_b | tc_b)))
+
+# Wrapper around `xav-a64-sa-cs-pack-word` extracting `sv[9]` from nullable summary `sv`.
+def xav_a64_sa_cs_pack(sv: list[Any] | None, st: list[Any], pack: int) -> int:
+    if (vecp(sv) and (al_len(sv) >= 10)):
+        return xav_a64_sa_cs_pack_word(al_at(sv, 9), st, pack)
+    else:
+        return pack
 

@@ -2668,12 +2668,18 @@ function xavA64StMerge(a: readonly unknown[], b: readonly unknown[], fnName: str
     const csSaves = (al_eq(al_at(a, 5n), al_at(b, 5n)) ? al_at(a, 5n) : (((al_len(al_at(a, 5n)) === 0n) || (al_len(al_at(b, 5n)) === 0n)) ? new Map() : xavA64MapEqInterLoop(mapKeys(al_at(a, 5n)), al_at(a, 5n), al_at(b, 5n), new Map())));
     const hpPre = xavA64HpPreMerge(al_at(a, 8n), al_at(b, 8n));
     const consts0 = (al_eq(al_at(a, 13n), al_at(b, 13n)) ? al_at(a, 13n) : (((al_len(al_at(a, 13n)) === 0n) || (al_len(al_at(b, 13n)) === 0n)) ? new Map() : xavA64MapEqInterLoop(mapKeys(al_at(a, 13n)), al_at(a, 13n), al_at(b, 13n), new Map())));
-    const consts = xavA64MergeDiscConsts(
-      consts0,
+    const consts = xavA64MergeOcConsts(
+      xavA64MergeDiscConsts(
+        consts0,
+        al_at(a, 13n),
+        al_at(b, 13n),
+        al_at(a, 23n),
+        al_at(b, 23n),
+        al_at(a, 25n),
+        al_at(b, 25n)
+      ),
       al_at(a, 13n),
       al_at(b, 13n),
-      al_at(a, 23n),
-      al_at(b, 23n),
       al_at(a, 25n),
       al_at(b, 25n)
     );
@@ -3913,18 +3919,13 @@ function xavA64StepConsts(ins: readonly unknown[], consts: XaiIntIntMap, wmask: 
     stringp(xavI2(ins)) &&
     al_truthy(xavAmirUserNsP(xavI2(ins), "xba_dfk_")))) {
     return mapPut(c0, xavI1(ins), -281474976710667n);
-  } else if ((al_truthy(roP) &&
-    al_eq(op, sym("adr-lbl-add")) &&
+  } else if ((al_eq(op, sym("adr-lbl-add")) &&
     (xavI1(ins) < 31n) &&
     al_equal(xavI3(ins), 2n) &&
     stringp(xavI2(ins)) &&
     al_truthy(xavAmirUserNsP(xavI2(ins), "xstr_")))) {
     const bl = al_map_get_or(xlens, xavI2(ins), -1n);
-    if (((bl > 0n) && (bl <= 16777215n))) {
-      return mapPut(c0, xavI1(ins), al_wrap((-281474976720000n - bl)));
-    } else {
-      return xavA64DelMaskLoop(c0, wmask, 0n);
-    }
+    return mapPut(c0, xavI1(ins), (((bl >= 0n) && (bl <= 16777215n)) ? al_wrap((-281474976720000n - bl)) : -281474976710668n));
   } else if (((al_eq(op, sym("add-i")) || al_eq(op, sym("add-i12"))) &&
     (xavI1(ins) < 31n) &&
     (xavI2(ins) < 31n) &&
