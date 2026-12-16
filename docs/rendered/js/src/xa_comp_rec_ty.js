@@ -1807,8 +1807,8 @@ function xaAirPtwLocalXfer(insts, i, n, st) {
       const ve = ((v === null) ? null : (st.get(v) ?? null));
       const st1 = (
         ((!(v === null)) && al_eq(xaAirPtwVk(ve), fk) && (!(dst === null)))
-          ? mapPut(st, dst, ve)
-          : xaAirPtwKillDsts(xaAirInstDsts(ins), st)
+          ? mapPut((al_eq(fk, sym("strbuf")) ? new Map() : st), dst, ve)
+          : (al_eq(fk, sym("strbuf")) ? new Map() : xaAirPtwKillDsts(xaAirInstDsts(ins), st))
       );
       return xaAirPtwLocalXfer(insts, al_wrap((i + 1n)), n, st1);
     } else {

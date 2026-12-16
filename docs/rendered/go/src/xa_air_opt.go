@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 198 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 203 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -4555,21 +4555,115 @@ func xaAirPwfRoRtOkP(rtn any) any {
 							return alOr(
 								stringEqAt(rtn, 0, "rt_w1d_err_"),
 								func() any {
-									return (alEqual(rtn, "rt_sb_stack_err") ||
-										alEqual(rtn, "rt_b_u8_vec_ref") ||
-										alEqual(rtn, "rt_b_i32_vec_ref") ||
-										alEqual(rtn, "rt_b_u8_vec_u16_at") ||
-										alEqual(rtn, "rt_b_u8_vec_u32_at") ||
-										alEqual(rtn, "rt_b_u8_vec_u56_at") ||
-										alEqual(rtn, "rt_b_u8_vec_len") ||
-										alEqual(rtn, "rt_b_i32_vec_len") ||
-										alEqual(rtn, "rt_b_i64_vec_len") ||
-										alEqual(rtn, "rt_b_f64_vec_len") ||
-										alEqual(rtn, "rt_b_f32_vec_len"))
+									return alOr(
+										alEqual(rtn, "rt_sb_stack_err"),
+										func() any {
+											return xaSetHas(
+												rtn,
+												" rt_w1d_val_to_low_u64 rt_b_u8_vec_ref rt_b_i32_vec_ref rt_b_char_code_at rt_b_u8_vec_u16_at rt_b_u8_vec_u32_at rt_b_u8_vec_u56_at rt_b_bytes_u16_at rt_b_bytes_u32_at rt_b_bytes_u56_at rt_b_bytes_u16be_at rt_b_bytes_u32be_at rt_b_u8_vec_len rt_b_i32_vec_len rt_b_i64_vec_len rt_b_f64_vec_len rt_b_f32_vec_len rt_b_strbuf_len rt_b_string_length rt_b_vec_len rt_b_car rt_b_cdr ",
+											)
+										},
+									)
 								},
 							)
 						},
 					)
+				},
+			)
+		},
+	)
+}
+
+// True when `insts[i..n)` contains an `l.mul` (high-latency multiply or multi-LEA chain).
+// local
+func xaAirOptLIcHasMulP(insts any, i any, n any) any {
+	if (i >= n) {
+		return nil
+	} else if alTruthy(func() any {
+		o := xaAirInstOp(alVecRef(insts, i))
+		return alEqual(func() any { if stringp(o) { return o }; return alStr(o) }(), "l.mul")
+	}()) {
+		return true
+	} else {
+		return xaAirOptLIcHasMulP(insts, alWrap((i + 1)), n)
+	}
+}
+
+// True when `op` is an ordered comparison (threshold/monotonic guard rather than equality).
+// local
+func xaAirOptLIcOrdCmpP(op any) any {
+	return xaSetHas(op, " l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge ")
+}
+
+// Find the single-destination instruction in `insts[i..n)` defining SSA name `nm`, else nil.
+// local
+func xaAirOptLIcFindDef(insts any, i any, n any, nm any) any {
+	if (i >= n) {
+		return nil
+	} else {
+		ins := alVecRef(insts, i)
+		ds := xaAirInstDsts(ins)
+		if (pairp(ds) && (alTail(ds) == nil) && alEqual(xaAirVDstName(alHead(ds)), nm)) {
+			return ins
+		} else {
+			return xaAirOptLIcFindDef(insts, alWrap((i + 1)), n, nm)
+		}
+	}
+}
+
+// True when any `(var v)` in `bypass-args` is tested by `cmp-args` and consumed inside `arm-insts`.
+// local
+func xaAirOptLIcSelfGuardP(bypassArgs any, cmpArgs any, armInsts any, na any) any {
+	if (bypassArgs == nil) {
+		return nil
+	} else if (alEq(xaAirVOpTag(alHead(bypassArgs)), alSym("var")) &&
+		alTruthy(func() any {
+			vn := xaAirVOpArg1(alHead(bypassArgs))
+			return alAnd(
+				xaAirW13bFlatOpsHasVarP(cmpArgs, vn),
+				func() any {
+					return xaAirOptLIcVecUsesP(armInsts, 0, na, vn)
+				},
+			)
+		}())) {
+		return true
+	} else {
+		return xaAirOptLIcSelfGuardP(alTail(bypassArgs), cmpArgs, armInsts, na)
+	}
+}
+
+// Refuse triangle if-conversion on a threshold-guarded multiplicative recurrence (`if (v <= MAX) v = f_mul(v, ...)`)
+// where `cmov` adds a cycle to the serial loop-carried critical path and speculatively runs the multiply.
+func xaAirOptLIcMulGuardP(blk any, armInsts any, cName any, bypassArgs any) any {
+	na := alLen(armInsts)
+	return alAnd(
+		(na > 0),
+		func() any {
+			return alAnd(
+				xaAirOptLIcHasMulP(armInsts, 0, na),
+				func() any {
+					return func() any {
+						pi := xaAirBlkInsts(blk)
+						ci := xaAirOptLIcFindDef(pi, 0, alLen(pi), cName)
+						co := func() any {
+							if (ci == nil) {
+								return ""
+							} else {
+								o := xaAirInstOp(ci)
+								if stringp(o) {
+									return o
+								} else {
+									return alStr(o)
+								}
+							}
+						}()
+						return alAnd(
+							xaAirOptLIcOrdCmpP(co),
+							func() any {
+								return xaAirOptLIcSelfGuardP(bypassArgs, xaAirInstArgs(ci), armInsts, na)
+							},
+						)
+					}()
 				},
 			)
 		},

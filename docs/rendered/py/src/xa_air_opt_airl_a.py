@@ -2215,7 +2215,8 @@ def xa_air_pwf_ptw_elig_p(fn):
         else None
     )
 
-# Scan AIR-H instructions `i..n-1` for packed-vector FBIP writes and direct call or closure-capture targets.
+# Scan AIR-H instructions `i..n-1` for packed-vector/strbuf FBIP writes and direct call or closure-capture targets.
+# Encodes `fb` as `-1` once any packed-vector FBIP op is seen, else the count of `strbuf` FBIP ops (seeded at `>= 3`).
 # local
 def xa_air_pwf_ptw_scan_insts(insts, i, n, fb, cs):
     if (i >= n):
@@ -2226,18 +2227,15 @@ def xa_air_pwf_ptw_scan_insts(insts, i, n, fb, cs):
         args = xa_air_inst_args(ins)
         if al_equal(op, "call.rt"):
             k = xa_air_pwf_rt_kind(xa_air_v_callee_name(args))
-            return xa_air_pwf_ptw_scan_insts(insts, al_wrap((i + 1)), n, (
-                fb
-                if al_truthy(fb)
-                else (al_bool((not (k is None))) and al_bool((not al_eq(k, sym("strbuf")))))
-            ), cs)
+            fb1 = (fb if (fb < 0) else (fb if (k is None) else (al_wrap((fb + 1)) if al_eq(k, sym("strbuf")) else -1)))
+            return xa_air_pwf_ptw_scan_insts(insts, al_wrap((i + 1)), n, fb1, cs)
         elif (al_truthy(xa_air_v_call_op_p(op)) or al_equal(op, "h.clo.new")):
             cn = xa_air_v_callee_name(args)
             return xa_air_pwf_ptw_scan_insts(insts, al_wrap((i + 1)), n, fb, (cons(cn, cs) if stringp(cn) else cs))
         else:
             return xa_air_pwf_ptw_scan_insts(insts, al_wrap((i + 1)), n, fb, cs)
 
-# Scan AIR-H blocks `b..nb-1` for packed-vector FBIP writes and direct/tailcall/closure targets.
+# Scan AIR-H blocks `b..nb-1` for packed-vector/strbuf FBIP writes and direct/tailcall/closure targets.
 # local
 def xa_air_pwf_ptw_scan_blks(blks, b, nb, fb, cs):
     if (b >= nb):
@@ -2277,8 +2275,14 @@ def xa_air_pwf_ptw_scan_all(fns, all_m, rev, seeds):
             return xa_air_pwf_ptw_scan_all(tail(fns), am, rev, seeds)
         else:
             bs = xa_air_fn_blocks(fn)
-            sr = xa_air_pwf_ptw_scan_blks(bs, 0, al_len(bs), None, None)
-            return xa_air_pwf_ptw_scan_all(tail(fns), am, xa_air_pwf_ptw_add_rev(tail(sr), nm, rev), (cons(nm, seeds) if al_truthy(head(sr)) else seeds))
+            sr = xa_air_pwf_ptw_scan_blks(bs, 0, al_len(bs), 0, None)
+            fb = head(sr)
+            is_seed = (
+                True
+                if (fb < 0)
+                else (True if (fb >= 6) else (xa_air_ptw_has_loop_p(bs, 0, al_len(bs)) if (fb >= 3) else None))
+            )
+            return xa_air_pwf_ptw_scan_all(tail(fns), am, xa_air_pwf_ptw_add_rev(tail(sr), nm, rev), (cons(nm, seeds) if al_truthy(is_seed) else seeds))
 
 # Reverse-call BFS from packed-vector FBIP seeds, excluding names whose `<name>__pwf` collides with `all-m` or `flm0`.
 # local
@@ -2312,13 +2316,7 @@ def xa_air_pwf_pu_pvec_p(pu):
         return None
     else:
         x = head(pu)
-        if (stringp(x) and
-            (al_equal(x, "i64-vec") or
-                al_equal(x, "f64-vec") or
-                al_equal(x, "i32-vec") or
-                al_equal(x, "f32-vec") or
-                al_equal(x, "u8-vec") or
-                al_equal(x, "!any"))):
+        if (stringp(x) and al_truthy(xa_set_has(x, " i64-vec f64-vec i32-vec f32-vec u8-vec !any "))):
             return True
         else:
             return xa_air_pwf_pu_pvec_p(tail(pu))
@@ -2379,7 +2377,7 @@ def xa_air_pwf_ptw_chained(fns, twm, acc):
             )
             return xa_air_pwf_ptw_chained(tail(fns), twm, (map_put(acc, twn, True) if al_truthy(keep_st) else acc))
         else:
-            sr = xa_air_pwf_ptw_scan_blks(bs, 0, nb, None, None)
+            sr = xa_air_pwf_ptw_scan_blks(bs, 0, nb, 0, None)
             return xa_air_pwf_ptw_chained(tail(fns), twm, xa_air_pwf_ptw_mark_cs(tail(sr), nm, twm, acc))
 
 # Keep wrapped originals for twins in `keep` (restoring unwrapped `prem` fns for dropped standalone twins) and tag

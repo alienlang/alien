@@ -531,6 +531,14 @@
     ((mapp sk) (xa-air-ptw-kmap-uniform (map-keys sk) sk nil))
     (t nil)))
 
+;; True when any entry of `kmap` over keys `ks` has kind `'strbuf`.
+(def- xa-air-ptw-kmap-has-sb-p (ks kmap)
+  (cond ((null ks) nil) ((eq (get kmap (car ks)) 'strbuf) t) (t (xa-air-ptw-kmap-has-sb-p (cdr ks) kmap))))
+
+;; True when PTW kind descriptor `sk` includes `'strbuf` (whose cold push slow path may reallocate and trigger GC).
+(def xa-air-ptw-sk-has-sb-p (sk)
+  (cond ((eq sk 'strbuf) t) ((mapp sk) (xa-air-ptw-kmap-has-sb-p (map-keys sk) sk)) (t nil)))
+
 ;; True when at least two entries of `plist` require the same container kind `want-k` (requiring disjoint provenance roots).
 (def xa-air-ptw-kind-dup-p (plist sk want-k seen)
   (cond
@@ -1299,7 +1307,9 @@
          (xa-air-opt-loop-wbce-ptw-insts-p insts (fx+ i 1) n cold-p uses))
         ((and (equal op "call.rt")
               (let ((rtn (xa-air-v-callee-name args)))
-                (or (xa-air-ptw-trap-rt-p rtn) (xa-air-ptw-fbip-rt-p rtn) (xa-air-ptw-ro-rt-p rtn))))
+                (or (xa-air-ptw-trap-rt-p rtn)
+                    (and (xa-air-ptw-fbip-rt-p rtn) (not (eq (xa-air-pwf-rt-kind rtn) 'strbuf)))
+                    (xa-air-ptw-ro-rt-p rtn))))
          (xa-air-opt-loop-wbce-ptw-insts-p insts (fx+ i 1) n cold-p uses))
         ((and cold-p (not (null (xa-air-ptw-match-fbox-at insts i n uses))))
          (xa-air-opt-loop-wbce-ptw-insts-p insts (fx+ i 4) n cold-p uses))
@@ -1412,11 +1422,13 @@
            (xa-air-ptw-root-prov-insts insts (fx+ i 1) n cold-ok
              (if (null mv) (xa-air-pwf-kill st dst) (put st dst mv)) env uses valtbl)))
         ((and (equal op "call.rt") (xa-air-ptw-fbip-rt-p (xa-air-v-callee-name args)))
-         (let* ((v (if (and (pairp args) (pairp (cdr args))) (xa-air-pwf-var (nth 1 args)) nil))
+         (let* ((fk (xa-air-pwf-rt-kind (xa-air-v-callee-name args)))
+                (v (if (and (pairp args) (pairp (cdr args))) (xa-air-pwf-var (nth 1 args)) nil))
                 (ve (if (null v) nil (get st v)))
-                (exp-ok (and cold-ok (not (null (xa-air-ptw-match-fbip1-at insts i valtbl))))))
+                (exp-ok (and cold-ok (not (null (xa-air-ptw-match-fbip1-at insts i valtbl)))))
+                (base-st (if (eq fk 'strbuf) (map) st)))
            (if (null ve) (map)
-             (xa-air-ptw-root-prov-insts insts (fx+ i 1) n exp-ok (if (null dst) st (put st dst ve))
+             (xa-air-ptw-root-prov-insts insts (fx+ i 1) n exp-ok (if (null dst) base-st (put base-st dst ve))
                env uses valtbl))))
         ((or (xa-air-pwf-safe-inst-p ins) (xa-air-ptw-ovf-alu-p op)
              (and (equal op "call.rt") (or (xa-air-ptw-trap-rt-p (xa-air-v-callee-name args))
@@ -1432,7 +1444,8 @@
               (let* ((rk (get retp cn)) (cpl (vec-ref cr 1))
                      (c0 (if (and (not (null rk)) (pairp cpl) (null (cdr cpl))) (nth (car (car cpl)) (cdr args)) nil))
                      (cv (if (null c0) nil (xa-air-pwf-var c0))) (ve (if (null cv) nil (get st cv)))
-                     (st1 (cond ((null dst) st) ((not (null ve)) (put st dst ve)) (t (xa-air-pwf-kill st dst)))))
+                     (base-st (if (xa-air-ptw-sk-has-sb-p (vec-ref cr 3)) (map) st))
+                     (st1 (cond ((null dst) base-st) ((not (null ve)) (put base-st dst ve)) (t (xa-air-pwf-kill base-st dst)))))
                 (xa-air-ptw-root-prov-insts insts (fx+ i 1) n nil st1 env uses valtbl)))
              ((has ro-fns cn)
               (xa-air-ptw-root-prov-insts insts (fx+ i 1) n nil (xa-air-ptw-kill-dsts (xa-air-inst-dsts ins) st)
@@ -1511,7 +1524,8 @@
                 (ve (if (null v) nil (get st v)))
                 (ok (and (not (null v)) (eq (xa-air-ptw-vk ve) fk)))
                 (exp-ok (and cold-ok ok (not (null (xa-air-ptw-match-fbip1-at insts i valtbl)))))
-                (st1 (if ok (if (null dst) st (put st dst ve)) (map))))
+                (base-st (if (eq fk 'strbuf) (map) st))
+                (st1 (if ok (if (null dst) base-st (put base-st dst ve)) (map))))
            (xa-air-ptw-root-xfer insts (fx+ i 1) n exp-ok st1 env uses valtbl rw-p nrt (if rw-p (cons ins acc) acc))))
         ((or (xa-air-pwf-safe-inst-p ins) (xa-air-ptw-ovf-alu-p op)
              (and (equal op "call.rt") (or (xa-air-ptw-trap-rt-p (xa-air-v-callee-name args))
@@ -1525,10 +1539,11 @@
            (cond
              (ok
               (let* ((rk (get retp cn))
+                     (base-st (if (xa-air-ptw-sk-has-sb-p (vec-ref cr 3)) (map) st))
                      (st1 (cond ((has ext-tc cn) (map))
-                                ((null dst) st)
-                                ((null rk) (xa-air-pwf-kill st dst))
-                                (t (put st dst (cons rk nil)))))
+                                ((null dst) base-st)
+                                ((null rk) (xa-air-pwf-kill base-st dst))
+                                (t (put base-st dst (cons rk nil)))))
                      (nins (if rw-p (xa-air-mk-inst (xa-air-inst-dsts ins) (xa-air-inst-op ins)
                                       (cons (list 'imm-sym (cat cn "__pwf")) (cdr args))
                                       (xa-air-inst-facts ins) (xa-air-inst-src ins) (xa-air-inst-attrs ins)) ins)))
@@ -1609,6 +1624,10 @@
       (if (and (not (null hit)) (eq (nth 0 (nth 1 hit)) 'fbox)) t
         (xa-air-ptw-root-unexp-fbox-p blocks (fx+ b 1) nb nent uses valtbl)))))
 
+;; True when any site in `sites` has kind `'strbuf`.
+(def- xa-air-ptw-sites-has-sb-p (sites)
+  (cond ((null sites) nil) ((eq (nth 5 (car sites)) 'strbuf) t) (t (xa-air-ptw-sites-has-sb-p (cdr sites)))))
+
 ;; Analyze one non-`twins` function as a root (exit-allocating) PTW candidate; returns `(rec psites exits nent)` or nil.
 (def- xa-air-ptw-root-analyze (fn all-names env)
   (let* ((twins (nth 0 env)) (nm (xa-air-fn-name fn)) (nl (len nm)) (at (xa-air-fn-attrs fn))
@@ -1633,6 +1652,7 @@
                  (defs (xa-air-pwf-defs blocks 0 nb nil 0 (map))) (uses (xa-air-pwf-uses blocks 0 nb (map)))
                  (sites (xa-air-pwf-sites blocks 0 nb preds defs uses blkidx nil)))
             (if (or (not (xa-air-ptw-sites-kind-ok-p sites))
+                    (and (xa-air-ptw-sites-has-sb-p sites) (fx< (xa-list-len sites) 4))
                     (and (fx< (xa-list-len sites) 2) (not (xa-air-ptw-root-has-twin-call-p blocks 0 nb twins))))
               nil
               (let* ((rr (xa-air-opt-blks-rpo blocks blkidx)) (rpo (car rr))
@@ -1648,7 +1668,8 @@
                          (vp (if (null est) nil (xa-air-ptw-root-vfp rpo blocks preds est (map) nil env uses vt 16))))
                     (if (null vp) nil
                       (let ((psites (xa-air-ptw-root-proven-sites sites (car vp) nil)))
-                        (if (and (fx< (xa-list-len psites) 2) (fx< (cdr vp) 1)) nil
+                        (if (or (and (fx< (xa-list-len psites) 2) (fx< (cdr vp) 1))
+                                (and (xa-air-ptw-sk-has-sb-p km0) (fx< (xa-list-len psites) 4))) nil
                           (let ((nent (xa-air-ptw-name-entries blocks 0 nb preds (car vp) est (map) (map)))
                                 (rec (vec fn pl vps km0 psites nil blkidx rr preds (map) pm)))
                             (list rec psites (car vp) nent)))))))))))))))
@@ -1683,12 +1704,12 @@
       (let ((tfn2 (xa-air-opt-l-fn-core (xa-air-opt-rebuild-fn tfn1 b2))))
         (xa-air-opt-l-cfg-dce (xa-air-opt-bw-fn (xa-air-opt-licm-fn (xa-air-opt-l-fn-core (xa-air-opt-l-cfg-dce tfn2)))))))))
 
-;; Collect root (exit-allocating) PTW candidates across `fns` not already in `twins` (`env = (twins ro-fns retp ext-tc)`).
-(def xa-air-ptw-root-collect (fns all-names env acc)
+;; Collect root (exit-allocating) PTW candidates across `fns` not already in `twins` or `skip-m` (`env = (twins ro-fns retp ext-tc)`).
+(def xa-air-ptw-root-collect (fns all-names env skip-m acc)
   (if (null fns) acc
     (let* ((fn (car fns)) (nm (xa-air-fn-name fn))
-           (ri (if (has (nth 0 env) nm) nil (xa-air-ptw-root-analyze fn all-names env))))
-      (xa-air-ptw-root-collect (cdr fns) all-names env (if (null ri) acc (put acc nm ri))))))
+           (ri (if (or (has (nth 0 env) nm) (has skip-m nm)) nil (xa-air-ptw-root-analyze fn all-names env))))
+      (xa-air-ptw-root-collect (cdr fns) all-names env skip-m (if (null ri) acc (put acc nm ri))))))
 
 ;; Apply root PTW wrappers + twins across `fns`, appending newly built root twins onto `extra` (fail-closed if twin returns nil).
 (def xa-air-ptw-root-apply (fns roots env acc extra)
@@ -1730,6 +1751,7 @@
          (equal nm "rt_b_i32_vec_set") (equal nm "rt_fbip_i32_vec_set") (equal nm "rt_w1d_i32v_copy")) 184)
     ((or (equal nm "rt_b_u8_vec_make") (equal nm "rt_b_u8_vec_from_list")
          (equal nm "rt_b_u8_vec_set") (equal nm "rt_fbip_u8_vec_set") (equal nm "rt_w1d_u8v_copy")) 248)
+    ((xa-set-has nm " rt_b_strbuf_new rt_b_strbuf_clear rt_b_strbuf_push_byte rt_b_strbuf_push_u16 rt_b_strbuf_push_u32 rt_b_strbuf_push_u56 rt_b_strbuf_push_u64 rt_b_strbuf_push_f32 rt_b_strbuf_push_f64 rt_b_strbuf_push_i64 ") 208)
     (t 0)))
 
 ;; Subtag preserved by an identity-on-noop or copy runtime helper `nm` when arg 0 is already proven writable (`-1` = any subtag).
@@ -1738,6 +1760,7 @@
     ((equal nm "rt_tvec_copy_wasm") -1)
     ((or (equal nm "rt_b_u8_vec_copy") (equal nm "rt_fbip_u8_vec_copy")
          (equal nm "rt_b_u8_vec_fill") (equal nm "rt_fbip_u8_vec_fill")) 248)
+    ((xa-set-has nm " rt_fbip_strbuf_clear rt_fbip_strbuf_push_byte rt_fbip_strbuf_push_u16 rt_fbip_strbuf_push_u32 rt_fbip_strbuf_push_u56 rt_fbip_strbuf_push_u64 rt_fbip_strbuf_push_f32 rt_fbip_strbuf_push_f64 rt_fbip_strbuf_push_i64 rt_fbip_strbuf_push_str rt_fbip_strbuf_push_slice rt_fbip_strbuf_push_backref rt_b_strbuf_push_str rt_b_strbuf_push_slice rt_b_strbuf_push_backref ") 208)
     (t 0)))
 
 ;; True when `nm` can enter an arena, sandbox, multicore/actor/future pool, freeze/LOS-share, or JIT/eval context.
@@ -1866,7 +1889,7 @@
                    (t4a (xa-air-term-args t4))
                    (pwf-pidx (if (and pnm (pairp t4a)) (xa-air-ptw-cw-arg-var-idx (cdr t4a) pnm 0) -1)))
               (if (and (fx>= pidx 0) (fx>= pwf-pidx 0)
-                       (or (fx= sub 56) (fx= sub 88) (fx= sub 136) (fx= sub 184) (fx= sub 248))
+                       (or (fx= sub 56) (fx= sub 88) (fx= sub 136) (fx= sub 184) (fx= sub 248) (fx= sub 208))
                        (fx>= (xa-list-len t3a) 2) (eq (car (nth 1 t3a)) 'blk-ref)
                        (equal (str (nth 1 (nth 1 t3a))) "ptw_go")
                        (pairp t4a) (eq (xa-air-v-op-tag (car t4a)) 'imm-sym)

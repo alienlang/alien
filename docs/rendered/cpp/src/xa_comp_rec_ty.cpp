@@ -2635,7 +2635,15 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       const auto fk = xa_air_pwf_rt_kind(xa_air_v_callee_name(args));
       const auto v = al_if((al_is_pair(args) && al_is_pair(al_tail(args))), [&]() { return xa_air_pwf_var(al_nth(int64_t{1}, args)); }, [&]() { return nullptr; });
       const auto ve = al_if(al_is_null(v), [&]() { return nullptr; }, [&]() { return al_get(st, v); });
-      const auto st1 = al_if(((!al_is_null(v)) && al_eq(xa_air_ptw_vk(ve), fk) && (!al_is_null(dst))), [&]() { return al_put(st, dst, ve); }, [&]() { return xa_air_ptw_kill_dsts(xa_air_inst_dsts(ins), st); });
+      const auto st1 = [&]() -> AlVal {
+        if ((!al_is_null(v)) && al_eq(xa_air_ptw_vk(ve), fk) && (!al_is_null(dst))) {
+          return al_put(al_if(al_eq(fk, al_sym("strbuf")), [&]() { return AlMap{}; }, [&]() { return st; }), dst, ve);
+        } else if (al_eq(fk, al_sym("strbuf"))) {
+          return AlMap{};
+        } else {
+          return xa_air_ptw_kill_dsts(xa_air_inst_dsts(ins), st);
+        }
+      }();
       return xa_air_ptw_local_xfer(insts, al_fx_add(i, int64_t{1}), n, st1);
     } else {
       return xa_air_ptw_local_xfer(

@@ -3689,11 +3689,11 @@ def xa_air_pwf_ptw_par_prep(hfuncs, data_kinds, mod_data, flm0):
             )
             mid = xa_air_ptw_mod_pass_safe(pre, mod_data)
             if al_eq(mid, pre):
-                return [hfuncs, None, None]
+                return [tail(pt), xa_air_ipa_svnm_promote_x64(pre), None]
             else:
                 keep = xa_air_pwf_ptw_chained(mid, xa_air_pwf_ptw_twin_set(mid, all_m, {}), {})
                 if al_num_eq(al_len(keep), 0):
-                    return [hfuncs, None, None]
+                    return [tail(pt), xa_air_ipa_svnm_promote_x64(pre), None]
                 else:
                     mk = xa_air_pwf_ptw_filter_mark(mid, all_m, keep, xa_air_wproof_fn_map_add(pre, {}), None, None)
                     lfns1 = xa_air_ipa_svnm_promote_x64(head(mk))

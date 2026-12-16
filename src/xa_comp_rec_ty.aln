@@ -1089,8 +1089,8 @@
          (let* ((fk (xa-air-pwf-rt-kind (xa-air-v-callee-name args)))
                 (v (if (and (pairp args) (pairp (cdr args))) (xa-air-pwf-var (nth 1 args)) nil))
                 (ve (if (null v) nil (get st v)))
-                (st1 (if (and (not (null v)) (eq (xa-air-ptw-vk ve) fk) (not (null dst))) (put st dst ve)
-                       (xa-air-ptw-kill-dsts (xa-air-inst-dsts ins) st))))
+                (st1 (if (and (not (null v)) (eq (xa-air-ptw-vk ve) fk) (not (null dst))) (put (if (eq fk 'strbuf) (map) st) dst ve)
+                       (if (eq fk 'strbuf) (map) (xa-air-ptw-kill-dsts (xa-air-inst-dsts ins) st)))))
            (xa-air-ptw-local-xfer insts (fx+ i 1) n st1)))
         (t (xa-air-ptw-local-xfer insts (fx+ i 1) n (xa-air-ptw-kill-dsts (xa-air-inst-dsts ins) st)))))))
 

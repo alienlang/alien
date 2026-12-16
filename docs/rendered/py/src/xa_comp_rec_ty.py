@@ -1513,9 +1513,9 @@ def xa_air_ptw_local_xfer(insts, i, n, st):
             v = (xa_air_pwf_var(nth(1, args)) if (pairp(args) and pairp(tail(args))) else None)
             ve = (None if (v is None) else st.get(v))
             st1 = (
-                map_put(st, dst, ve)
+                map_put(({} if al_eq(fk, sym("strbuf")) else st), dst, ve)
                 if ((not (v is None)) and al_eq(xa_air_ptw_vk(ve), fk) and (not (dst is None)))
-                else xa_air_ptw_kill_dsts(xa_air_inst_dsts(ins), st)
+                else ({} if al_eq(fk, sym("strbuf")) else xa_air_ptw_kill_dsts(xa_air_inst_dsts(ins), st))
             )
             return xa_air_ptw_local_xfer(insts, al_wrap((i + 1)), n, st1)
         else:

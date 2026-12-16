@@ -3509,7 +3509,8 @@ private fun xaAirPwfPtwEligP(fn: Any?): Any? {
         xaAirPwfPtwValParamP(xaAirBlkParams(bs[0])) != null)
 }
 
-// Scan AIR-H instructions `i..n-1` for packed-vector FBIP writes and direct call or closure-capture targets.
+// Scan AIR-H instructions `i..n-1` for packed-vector/strbuf FBIP writes and direct call or closure-capture targets.
+// Encodes `fb` as `-1` once any packed-vector FBIP op is seen, else the count of `strbuf` FBIP ops (seeded at `>= 3`).
 private fun xaAirPwfPtwScanInsts(insts: Any?, i: Any?, n: Any?, fb: Any?, cs: Any?): Any? {
     if (i >= n) {
         return Pair(fb, cs)
@@ -3520,7 +3521,23 @@ private fun xaAirPwfPtwScanInsts(insts: Any?, i: Any?, n: Any?, fb: Any?, cs: An
         when {
             op == "call.rt" -> {
                 val k = xaAirPwfRtKind(xaAirVCalleeName(args))
-                return xaAirPwfPtwScanInsts(insts, i + 1L, n, (fb != null || (k != null && !(k == "strbuf"))), cs)
+                val fb1 = run {
+                    when {
+                        fb < 0L -> {
+                            fb
+                        }
+                        k == null -> {
+                            fb
+                        }
+                        k == "strbuf" -> {
+                            fb + 1L
+                        }
+                        else -> {
+                            -1L
+                        }
+                    }
+                }
+                return xaAirPwfPtwScanInsts(insts, i + 1L, n, fb1, cs)
             }
             (xaAirVCallOpP(op) != null || op == "h.clo.new") -> {
                 val cn = xaAirVCalleeName(args)
@@ -3533,7 +3550,7 @@ private fun xaAirPwfPtwScanInsts(insts: Any?, i: Any?, n: Any?, fb: Any?, cs: An
     }
 }
 
-// Scan AIR-H blocks `b..nb-1` for packed-vector FBIP writes and direct/tailcall/closure targets.
+// Scan AIR-H blocks `b..nb-1` for packed-vector/strbuf FBIP writes and direct/tailcall/closure targets.
 private fun xaAirPwfPtwScanBlks(blks: Any?, b: Any?, nb: Any?, fb: Any?, cs: Any?): Any? {
     if (b >= nb) {
         return Pair(fb, cs)
@@ -3580,12 +3597,14 @@ private fun xaAirPwfPtwScanAll(fns: Any?, allM: Any?, rev: Any?, seeds: Any?): A
             return xaAirPwfPtwScanAll(fns.second, am, rev, seeds)
         } else {
             val bs = xaAirFnBlocks(fn)
-            val sr = xaAirPwfPtwScanBlks(bs, 0L, bs.size, null, null)
+            val sr = xaAirPwfPtwScanBlks(bs, 0L, bs.size, 0L, null)
+            val fb = sr.first
+            val isSeed = (fb < 0L || fb >= 6L || (fb >= 3L && (xaAirPtwHasLoopP(bs, 0L, bs.size)) != null))
             return xaAirPwfPtwScanAll(
                 fns.second,
                 am,
                 xaAirPwfPtwAddRev(sr.second, nm, rev),
-                if (sr.first != null) Pair(nm, seeds) else seeds
+                if (isSeed != null) Pair(nm, seeds) else seeds
             )
         }
     }
@@ -3626,13 +3645,7 @@ private fun xaAirPwfPuPvecP(pu: Any?): Any? {
         return null
     } else {
         val x = pu.first
-        if (stringp(x) &&
-            (x == "i64-vec" ||
-                x == "f64-vec" ||
-                x == "i32-vec" ||
-                x == "f32-vec" ||
-                x == "u8-vec" ||
-                x == "!any")) {
+        if (stringp(x) && (xaSetHas(x, " i64-vec f64-vec i32-vec f32-vec u8-vec !any ")) != null) {
             return true
         } else {
             return xaAirPwfPuPvecP(pu.second)
@@ -3698,7 +3711,7 @@ private fun xaAirPwfPtwChained(fns: Any?, twm: Any?, acc: Any?): Any? {
                 (xaAirFnBlkidx(fn).containsKey("ptw_tg_1") || nb >= 60L))
             return xaAirPwfPtwChained(fns.second, twm, if (keepSt != null) (acc + (twn to true)) else acc)
         } else {
-            val sr = xaAirPwfPtwScanBlks(bs, 0L, nb, null, null)
+            val sr = xaAirPwfPtwScanBlks(bs, 0L, nb, 0L, null)
             return xaAirPwfPtwChained(fns.second, twm, xaAirPwfPtwMarkCs(sr.second, nm, twm, acc))
         }
     }

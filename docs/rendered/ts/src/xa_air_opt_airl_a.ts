@@ -2282,7 +2282,10 @@ function xaAirPwfPtwEligP(fn: unknown): unknown {
   );
 }
 
-/** Scan AIR-H instructions `i..n-1` for packed-vector FBIP writes and direct call or closure-capture targets. */
+/**
+ * Scan AIR-H instructions `i..n-1` for packed-vector/strbuf FBIP writes and direct call or closure-capture targets.
+ * Encodes `fb` as `-1` once any packed-vector FBIP op is seen, else the count of `strbuf` FBIP ops (seeded at `>= 3`).
+ */
 // local
 function xaAirPwfPtwScanInsts(insts: unknown, i: unknown, n: unknown, fb: unknown, cs: unknown): unknown {
   if ((i >= n)) {
@@ -2293,7 +2296,8 @@ function xaAirPwfPtwScanInsts(insts: unknown, i: unknown, n: unknown, fb: unknow
     const args = xaAirInstArgs(ins);
     if (al_equal(op, "call.rt")) {
       const k = xaAirPwfRtKind(xaAirVCalleeName(args));
-      return xaAirPwfPtwScanInsts(insts, al_wrap((i + 1n)), n, (al_truthy(fb) ? fb : (al_bool((!(k === null))) && al_bool((!(al_eq(k, sym("strbuf"))))))), cs);
+      const fb1 = ((fb < 0n) ? fb : ((k === null) ? fb : (al_eq(k, sym("strbuf")) ? al_wrap((fb + 1n)) : -1n)));
+      return xaAirPwfPtwScanInsts(insts, al_wrap((i + 1n)), n, fb1, cs);
     } else if ((al_truthy(xaAirVCallOpP(op)) || al_equal(op, "h.clo.new"))) {
       const cn = xaAirVCalleeName(args);
       return xaAirPwfPtwScanInsts(insts, al_wrap((i + 1n)), n, fb, (stringp(cn) ? cons(cn, cs) : cs));
@@ -2303,7 +2307,7 @@ function xaAirPwfPtwScanInsts(insts: unknown, i: unknown, n: unknown, fb: unknow
   }
 }
 
-/** Scan AIR-H blocks `b..nb-1` for packed-vector FBIP writes and direct/tailcall/closure targets. */
+/** Scan AIR-H blocks `b..nb-1` for packed-vector/strbuf FBIP writes and direct/tailcall/closure targets. */
 // local
 function xaAirPwfPtwScanBlks(blks: unknown, b: unknown, nb: unknown, fb: unknown, cs: unknown): unknown {
   if ((b >= nb)) {
@@ -2347,8 +2351,14 @@ function xaAirPwfPtwScanAll(fns: unknown, allM: unknown, rev: unknown, seeds: un
       return xaAirPwfPtwScanAll(tail(fns), am, rev, seeds);
     } else {
       const bs = xaAirFnBlocks(fn);
-      const sr = xaAirPwfPtwScanBlks(bs, 0n, al_len(bs), null, null);
-      return xaAirPwfPtwScanAll(tail(fns), am, xaAirPwfPtwAddRev(tail(sr), nm, rev), (al_truthy(head(sr)) ? cons(nm, seeds) : seeds));
+      const sr = xaAirPwfPtwScanBlks(bs, 0n, al_len(bs), 0n, null);
+      const fb = head(sr);
+      const isSeed = (
+        (fb < 0n)
+          ? true
+          : ((fb >= 6n) ? true : ((fb >= 3n) ? xaAirPtwHasLoopP(bs, 0n, al_len(bs)) : null))
+      );
+      return xaAirPwfPtwScanAll(tail(fns), am, xaAirPwfPtwAddRev(tail(sr), nm, rev), (al_truthy(isSeed) ? cons(nm, seeds) : seeds));
     }
   }
 }
@@ -2391,13 +2401,7 @@ function xaAirPwfPuPvecP(pu: unknown): unknown {
     return null;
   } else {
     const x = head(pu);
-    if ((stringp(x) &&
-      (al_equal(x, "i64-vec") ||
-        al_equal(x, "f64-vec") ||
-        al_equal(x, "i32-vec") ||
-        al_equal(x, "f32-vec") ||
-        al_equal(x, "u8-vec") ||
-        al_equal(x, "!any")))) {
+    if ((stringp(x) && al_truthy(xaSetHas(x, " i64-vec f64-vec i32-vec f32-vec u8-vec !any ")))) {
       return true;
     } else {
       return xaAirPwfPuPvecP(tail(pu));
@@ -2466,7 +2470,7 @@ function xaAirPwfPtwChained(fns: unknown, twm: unknown, acc: unknown): unknown {
       );
       return xaAirPwfPtwChained(tail(fns), twm, (al_truthy(keepSt) ? mapPut(acc, twn, true) : acc));
     } else {
-      const sr = xaAirPwfPtwScanBlks(bs, 0n, nb, null, null);
+      const sr = xaAirPwfPtwScanBlks(bs, 0n, nb, 0n, null);
       return xaAirPwfPtwChained(tail(fns), twm, xaAirPwfPtwMarkCs(tail(sr), nm, twm, acc));
     }
   }

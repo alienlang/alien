@@ -1934,8 +1934,16 @@ xa_air_ptw_local_xfer(Insts, I, N, St) ->
                         St1_2 = case ((not (V_1 =:= nil orelse V_1 =:= [])) andalso
                             (xa_air_ptw_vk(Ve) =:= Fk) andalso
                             (not (Dst =:= nil orelse Dst =:= []))) of
-                            true -> al_put(St, Dst, Ve);
-                            false -> xa_air_ptw_kill_dsts(xa_air_inst_dsts(Ins), St)
+                            true ->
+                                al_put(case (Fk =:= strbuf) of
+    true -> #{};
+    false -> St
+end, Dst, Ve);
+                            false ->
+                                case (Fk =:= strbuf) of
+                                    true -> #{};
+                                    false -> xa_air_ptw_kill_dsts(xa_air_inst_dsts(Ins), St)
+                                end
                         end,
                         xa_air_ptw_local_xfer(Insts, al_wrap((I + 1)), N, St1_2);
                         false -> xa_air_ptw_local_xfer(Insts, al_wrap((I + 1)), N, xa_air_ptw_kill_dsts(xa_air_inst_dsts(Ins), St))
