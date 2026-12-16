@@ -3788,36 +3788,45 @@ xav_amir_raw_load_p(Ins, St, RcFrame, Aux1) ->
 %% so AIR MIR sets `aux.fx` on `rax` after calling them (allowing `imul` by an odd immediate to stay tagged).
 % -spec xav_rt_fx_ret_p(any()) -> boolean().
 xav_rt_fx_ret_p(Tgt) ->
-    case (not (is_list(Tgt) andalso (al_len(Tgt) >= 8) andalso al_truthy(string_eq_at(Tgt, 0, "rt_b_")))) of
+    case (not (is_list(Tgt) andalso (al_len(Tgt) >= 8))) of
         true -> nil;
-        false ->
-            case al_at(Tgt, 5) of
-                99 -> (Tgt =:= "rt_b_char_code_at");
-                102 -> ((Tgt =:= "rt_b_f64_vec_len") orelse
-                    (Tgt =:= "rt_b_f32_vec_len") orelse
-                    (Tgt =:= "rt_b_fx_add") orelse
-                    (Tgt =:= "rt_b_fx_sub") orelse
-                    (Tgt =:= "rt_b_fx_mul") orelse
-                    (Tgt =:= "rt_b_fx_div") orelse
-                    (Tgt =:= "rt_b_fx_mod") orelse
-                    (Tgt =:= "rt_b_fxand") orelse
-                    (Tgt =:= "rt_b_fxor") orelse
-                    (Tgt =:= "rt_b_fxxor") orelse
-                    (Tgt =:= "rt_b_fxshl") orelse
-                    (Tgt =:= "rt_b_fxshr"));
-                105 -> ((Tgt =:= "rt_b_i64_vec_len") orelse
-                    (Tgt =:= "rt_b_i32_vec_len") orelse
-                    (Tgt =:= "rt_b_i32_vec_ref"));
-                108 -> ((Tgt =:= "rt_b_len") orelse (Tgt =:= "rt_b_length"));
-                109 -> (Tgt =:= "rt_b_map_len");
-                112 -> (Tgt =:= "rt_b_pvec_len");
-                115 -> ((Tgt =:= "rt_b_string_length") orelse
-                    (Tgt =:= "rt_b_slice_len") orelse
-                    (Tgt =:= "rt_b_slice_ref"));
-                117 -> ((Tgt =:= "rt_b_u8_vec_len") orelse (Tgt =:= "rt_b_u8_vec_ref"));
-                118 -> (Tgt =:= "rt_b_vec_len");
-                _ -> nil
+        false -> case al_truthy(string_eq_at(Tgt, 0, "rt_ffi_")) of
+            true -> ((Tgt =:= "rt_ffi_read_i64_fx") orelse
+                (Tgt =:= "rt_ffi_read_u8") orelse
+                (Tgt =:= "rt_ffi_read_i32") orelse
+                (Tgt =:= "rt_ffi_read_u32") orelse
+                (Tgt =:= "rt_ffi_read_u32_be"));
+            false -> case (not al_truthy(string_eq_at(Tgt, 0, "rt_b_"))) of
+                true -> nil;
+                false -> case al_at(Tgt, 5) of
+                    99 -> (Tgt =:= "rt_b_char_code_at");
+                    102 -> ((Tgt =:= "rt_b_f64_vec_len") orelse
+                        (Tgt =:= "rt_b_f32_vec_len") orelse
+                        (Tgt =:= "rt_b_fx_add") orelse
+                        (Tgt =:= "rt_b_fx_sub") orelse
+                        (Tgt =:= "rt_b_fx_mul") orelse
+                        (Tgt =:= "rt_b_fx_div") orelse
+                        (Tgt =:= "rt_b_fx_mod") orelse
+                        (Tgt =:= "rt_b_fxand") orelse
+                        (Tgt =:= "rt_b_fxor") orelse
+                        (Tgt =:= "rt_b_fxxor") orelse
+                        (Tgt =:= "rt_b_fxshl") orelse
+                        (Tgt =:= "rt_b_fxshr"));
+                    105 -> ((Tgt =:= "rt_b_i64_vec_len") orelse
+                        (Tgt =:= "rt_b_i32_vec_len") orelse
+                        (Tgt =:= "rt_b_i32_vec_ref"));
+                    108 -> ((Tgt =:= "rt_b_len") orelse (Tgt =:= "rt_b_length"));
+                    109 -> (Tgt =:= "rt_b_map_len");
+                    112 -> (Tgt =:= "rt_b_pvec_len");
+                    115 -> ((Tgt =:= "rt_b_string_length") orelse
+                        (Tgt =:= "rt_b_slice_len") orelse
+                        (Tgt =:= "rt_b_slice_ref"));
+                    117 -> ((Tgt =:= "rt_b_u8_vec_len") orelse (Tgt =:= "rt_b_u8_vec_ref"));
+                    118 -> (Tgt =:= "rt_b_vec_len");
+                    _ -> nil
+                end
             end
+        end
     end.
 
 %% Destination register of an xav-amir-raw-load-p load: cmpxchg (74) leaves the old value in rax.

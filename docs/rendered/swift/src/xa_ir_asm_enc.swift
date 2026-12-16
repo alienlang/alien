@@ -2453,7 +2453,7 @@ func xaPass1Loop(_ insts: Any?, _ pos: Any?, _ vbase: Any?, _ tbl: Any?) -> Any?
         let op = ins.0
         switch op {
         case 0:
-            return xaPass1Loop(rest, pos, vbase, xaLblPut(ins.1.0, vbase + pos, tbl))
+            return xaPass1Loop(rest, pos, vbase, xaLblPutStrict(ins.1.0, vbase + pos, tbl))
         case 46, 47:
             return xaPass1Loop(rest, pos + 8, vbase, tbl)
         case 48:
@@ -2640,7 +2640,13 @@ private func xaPass1AlignLoop(_ insts: Any?, _ pos: Any?, _ vbase: Any?, _ acnt:
         let ins = insts.0
         let op = ins.0
         if op == 0 {
-            return xaPass1AlignLoop(insts.1, pos, vbase, acnt, xaLblPut(nth(1, ins), (vbase + pos, acnt), tbl))
+            return xaPass1AlignLoop(
+                insts.1,
+                pos,
+                vbase,
+                acnt,
+                xaLblPutStrict(nth(1, ins), (vbase + pos, acnt), tbl)
+            )
         } else {
             let sz = xaInstSize(ins, pos)
             if (op == 51 || op == 50) {
@@ -2687,7 +2693,7 @@ private func xaRelaxPass1Loop(_ insts: Any?, _ oldp: Any?, _ newp: Any?, _ vbase
                 vbase,
                 acnt,
                 tbla,
-                xaLblPut(nth(1, ins), vbase + newp, tbl1),
+                xaLblPutStrict(nth(1, ins), vbase + newp, tbl1),
                 (ins, acc)
             )
         } else if op == 51 {
@@ -3117,21 +3123,9 @@ func xaApplyEvtsNobr(_ fevts: Any?, _ vbase: Any?, _ usemap: Any?, _ gtbl: Any?,
             let pos = (pairp(pa) ? pa.0 : pa >> 20)
             let addr = vbase + pos
             if numberp(lbl) {
-                return xaApplyEvtsNobr(
-                    fevts.1,
-                    vbase,
-                    usemap,
-                    gtbl,
-                    (usemap != nil ? ltbl.merging([lbl: addr]) { _, new in new } : ((lbl, addr), ltbl))
-                )
+                return xaApplyEvtsNobr(fevts.1, vbase, usemap, gtbl, xaLblLocalPutStrict(lbl, addr, usemap, ltbl))
             } else {
-                return xaApplyEvtsNobr(
-                    fevts.1,
-                    vbase,
-                    usemap,
-                    (gtbl == nil ? [:] : gtbl).merging([lbl: addr]) { _, new in new },
-                    ltbl
-                )
+                return xaApplyEvtsNobr(fevts.1, vbase, usemap, xaLblPutStrict(lbl, addr, gtbl), ltbl)
             }
         } else {
             return xaApplyEvtsNobr(fevts.1, vbase, usemap, gtbl, ltbl)
@@ -3170,20 +3164,11 @@ func xaRelaxFnEvents(_ evts: Any?, _ newp: Any?, _ vbase: Any?, _ tbla: Any?, _ 
                         tbla,
                         usemap,
                         gtbl,
-                        (usemap != nil ? ltbl.merging([lbl: addr]) { _, new in new } : ((lbl, addr), ltbl)),
+                        xaLblLocalPutStrict(lbl, addr, usemap, ltbl),
                         brflags
                     )
                 } else {
-                    return xaRelaxFnEvents(
-                        rest,
-                        p0,
-                        vbase,
-                        tbla,
-                        usemap,
-                        (gtbl == nil ? [:] : gtbl).merging([lbl: addr]) { _, new in new },
-                        ltbl,
-                        brflags
-                    )
+                    return xaRelaxFnEvents(rest, p0, vbase, tbla, usemap, xaLblPutStrict(lbl, addr, gtbl), ltbl, brflags)
                 }
             case 5:
                 let oldp = (pairp(pa) ? pa.0 : pa >> 20)

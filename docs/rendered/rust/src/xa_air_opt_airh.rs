@@ -515,15 +515,18 @@ fn xa_air_opt_h_facts_check_source(xvar: Val, kf: Val, carcdr_m: Val, fm: Val) -
     }
 }
 
-/// Infers an opcode's result fact, including fixnum add/sub when the range evidence rules out overflow.
+/// Infers an opcode's result fact, including `(kind f64)` on generic arithmetic over two proven `f64` operands
+/// and fixnum add/sub when range evidence rules out overflow.
 // local
-fn xa_air_opt_h_facts_result(single_dst: Val, opstr: Val, args: Val, cint_m: Val, shr1_m: Val) -> Val {
+fn xa_air_opt_h_facts_result(single_dst: Val, opstr: Val, args: Val, cint_m: Val, shr1_m: Val, fm: Val) -> Val {
     let pf0 = (if al_truthy(&(single_dst)) { xa_air_opt_h_def_proven_fact(opstr, args) } else { None });
-    if (pf0.is_none() &&
-        al_truthy(&(single_dst)) &&
-        ((opstr == "h.add") || (opstr == "h.sub")) &&
-        pairp(args) &&
-        pairp(tail(args))) {
+    if ((!pf0.is_none()) || (!al_truthy(&(single_dst))) || (!pairp(args)) || (!pairp(tail(args)))) {
+        pf0
+    } else if ((!xa_air_h2l_gen_f64_lop(opstr).is_none()) &&
+        al_truthy(&(xa_air_opt_h_facts_satisfy_p(xa_air_opt_h_op_facts(nth(0, args), fm), "f64"))) &&
+        al_truthy(&(xa_air_opt_h_facts_satisfy_p(xa_air_opt_h_op_facts(nth(1, args), fm), "f64")))) {
+        vec!["kind", "f64"]
+    } else if ((opstr == "h.add") || (opstr == "h.sub")) {
         let a0 = nth(0, args);
         let a1 = nth(1, args);
         if ((al_truthy(&(xa_air_opt_h_op_small_const_p(a0, cint_m))) &&
@@ -535,7 +538,7 @@ fn xa_air_opt_h_facts_result(single_dst: Val, opstr: Val, args: Val, cint_m: Val
             None
         }
     } else {
-        pf0
+        None
     }
 }
 
@@ -726,7 +729,7 @@ fn xa_air_opt_h_facts_insts(insts: Vec<Val>, i: i64, n: i64, fm: Val, chk_m: Val
             }
         } else {
             let single_dst = (pairp(dsts) && tail(dsts).is_none());
-            let pf = xa_air_opt_h_facts_result(single_dst, opstr, args, cint_m, shr1_m);
+            let pf = xa_air_opt_h_facts_result(single_dst, opstr, args, cint_m, shr1_m, fm);
             let nfacts = (if pf.is_none() { facts0 } else { xa_air_opt_facts_add(facts0, pf) });
             let er = xa_air_opt_h_enrich_consumer(opstr, args, attrs, fm);
             let nattrs = (if er.is_none() { attrs } else { head(er) });

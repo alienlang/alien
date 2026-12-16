@@ -2269,6 +2269,12 @@ export function xaAirH2lInstKind(op: unknown, args: unknown, facts: unknown, kin
     return "vec";
   } else if (al_equal(op, "h.f64.box")) {
     return "f64";
+  } else if (((!(xaAirH2lGenF64Lop(op) === null)) &&
+    pairp(args) &&
+    pairp(tail(args)) &&
+    al_truthy(xaAirH2lOpIsKindP(nth(0n, args), kindMap, "f64")) &&
+    al_truthy(xaAirH2lOpIsKindP(nth(1n, args), kindMap, "f64")))) {
+    return "f64";
   } else if ((al_equal(op, "h.map.put") || al_equal(op, "h.map.put.reuse"))) {
     return "map";
   } else if (((al_truthy(stringEqAt(op, 0n, "h.fx.")) &&
@@ -2520,11 +2526,12 @@ export function xaAirH2lEmitIs(kind: unknown, xOp: unknown, dstOpt: unknown, st:
         xaAirH2lEmitDst(dstOpt, "b1", "l.eq", [[sym("imm-i"), 0n], [sym("imm-i"), 1n]], null, st)
       );
     }
-  } else if ((al_eq(head(spec), sym("number")) &&
-    (al_equal(known, "fix") ||
-      al_equal(known, "bigint") ||
-      al_equal(known, "f64") ||
-      al_equal(known, "number")))) {
+  } else if ((al_equal(known, kind) ||
+    (al_eq(head(spec), sym("number")) &&
+      (al_equal(known, "fix") ||
+        al_equal(known, "bigint") ||
+        al_equal(known, "f64") ||
+        al_equal(known, "number"))))) {
     if ((dstOpt === null)) {
       return xaAirH2lEmitFresh("b1", "l.eq", [[sym("imm-i"), 0n], [sym("imm-i"), 0n]], st);
     } else {

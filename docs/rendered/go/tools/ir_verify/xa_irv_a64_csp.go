@@ -1331,6 +1331,11 @@ func xavA64CspRtNogcNames() []any {
 		"rt_ffi_write_i64",
 		"rt_ffi_write_f64",
 		"rt_ffi_write_f32",
+		"rt_ffi_read_f64_u",
+		"rt_ffi_read_f32_u",
+		"rt_ffi_write_f64_u",
+		"rt_ffi_write_f32_u",
+		"rt_ffi_err_int_ovf",
 		"rt_ffi_read_u32_be",
 		"rt_ffi_write_u32_be",
 		"rt_ffi_write_u64_be",
@@ -4500,7 +4505,12 @@ func xavA64GcRtFixRetP(tgt string) bool {
 		alEqual(tgt, "rt_b_fx_sub_v") ||
 		alEqual(tgt, "rt_b_fx_mul") ||
 		alEqual(tgt, "rt_b_fx_div") ||
-		alEqual(tgt, "rt_b_fx_mod"))
+		alEqual(tgt, "rt_b_fx_mod") ||
+		alEqual(tgt, "rt_ffi_read_i64_fx") ||
+		alEqual(tgt, "rt_ffi_read_u8") ||
+		alEqual(tgt, "rt_ffi_read_i32") ||
+		alEqual(tgt, "rt_ffi_read_u32") ||
+		alEqual(tgt, "rt_ffi_read_u32_be"))
 }
 
 // Mark multi-value `call`/`call.u` destinations `dsts[i]` whose lane `i < 8` is set in callee fixnum mask `cm`.

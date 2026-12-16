@@ -16,7 +16,11 @@
 (def xa-be-leaf-rw-r3-cold-call (ref cb)
   (let ((ci (if (and cb (xa-be-leaf-rw-cold-p cb)) (xa-be-leaf-rb-insts cb) nil)))
     (cond
-      ((and (pairp ci) (null (cdr ci)) (fx= (xa-list-len (xa-air-inst-args (car ci))) 3)) (car ci))
+      ((and (pairp ci) (null (cdr ci))
+            (or (fx= (xa-list-len (xa-air-inst-args (car ci))) 3)
+                (and (fx= (xa-list-len (xa-air-inst-args (car ci))) 2)
+                     (equal (xa-be-leaf-rw-rt-sym (car ci)) "rt_i64_to_val"))))
+       (car ci))
       ((and (pairp ci) (pairp (cdr ci)) (null (cdr (cdr ci))))
        (let* ((c0 (car ci)) (call (nth 1 ci)) (ds (xa-air-inst-dsts c0))
               (cn (if (and (pairp ds) (null (cdr ds))) (xa-air-v-dst-name (car ds)) nil))
@@ -60,7 +64,7 @@
          (sym (if call (xa-be-leaf-rw-rt-sym call) ""))
          (crs (if cn (xa-be-leaf-rw-refs-to ref cn) nil))
          (ln (if (and (pairp crs) (null (cdr crs)) (fx= (nth 1 (car crs)) 2)) (nth 0 (car crs)) nil)))
-    (if (and ln call (or (equal sym "rt_ffi_read_i64") (equal sym "rt_ffi_read_u64_be"))
+    (if (and ln call (or (equal sym "rt_ffi_read_i64") (equal sym "rt_ffi_read_u64_be") (equal sym "rt_i64_to_val"))
              (xa-be-leaf-rw-single-entry-p ref on ln 1) (xa-be-leaf-rw-single-entry-p ref cn ln 2)
              (equal (xa-be-leaf-rw-jump-tgt (xa-be-leaf-rb-term cb) (xa-be-leaf-rw-d0 call)) jn))
       (xa-be-leaf-rw-r3-match-load ref jn ln on cn sym call)
@@ -68,7 +72,8 @@
 
 ;; Match the load block ln, the exact pure `ffok_` arm on, the fits test and the load/address/endian flow.
 (def xa-be-leaf-rw-r3-match-load (ref jn ln on cn sym call)
-  (let* ((signed-p (equal sym "rt_ffi_read_i64"))
+  (let* ((box-p (equal sym "rt_i64_to_val"))
+         (signed-p (or box-p (equal sym "rt_ffi_read_i64")))
          (lb (xa-be-leaf-rw-blk ref ln))
          (lta (xa-air-term-args (xa-be-leaf-rb-term lb)))
          (fits (if (equal (xa-be-leaf-rw-top lb) "br") (xa-be-leaf-rw-vname (car lta)) nil))
@@ -84,11 +89,14 @@
          (ld (cond ((null w) nil)
                    (signed-p w)
                    (t (let ((bs (xa-be-leaf-rw-dop ref w "l.bswap"))) (if bs (xa-be-leaf-rw-vname (xa-be-leaf-rw-arg bs 0)) nil)))))
+         (box-ok (or (not box-p) (and w (xa-be-leaf-rw-var-p (xa-be-leaf-rw-arg call 1) w))))
          (u64-arm-ok (or signed-p (and x (xa-be-leaf-rw-var-p (xa-be-leaf-rw-arg (car oi) 0) w)))))
-    (if (and x w ld u64-arm-ok (xa-be-leaf-rw-jump-tgt (xa-be-leaf-rb-term ob) x)
+    (if (and x w ld box-ok u64-arm-ok (xa-be-leaf-rw-jump-tgt (xa-be-leaf-rb-term ob) x)
              (equal (xa-be-leaf-rw-jump-tgt (xa-be-leaf-rb-term ob) x) jn)
              (null (nth 2 (nth 1 lta))) (null (nth 2 (nth 2 lta))))
-      (list ln on cn sym w ld fits (xa-be-leaf-rw-arg call 1) (xa-be-leaf-rw-arg call 2))
+      (list ln on cn (if box-p "rt_ffi_read_i64" sym) w ld fits
+            (if box-p 'raw-box (xa-be-leaf-rw-arg call 1))
+            (if box-p nil (xa-be-leaf-rw-arg call 2)))
       nil)))
 
 ;; The `ffok_` arm body is EXACTLY `(= x (l.fix.word h))` (i64) or `(= h' (l.shl w 3)) (= x (l.fix.word h'))` (u64-be);
@@ -186,10 +194,15 @@
              (and (= d8 0)
                   (xa-be-leaf-rw-sum-guard-p ref an lbn (nth 0 ad) (nth 1 ad) (if (null (nth 1 ad)) (* 8 cn) nil)))))))
 
-;; Nontrapping-read proof (N1)-(N3) at the load block (N0 is Invariant I1).
+;; Nontrapping-read proof (N1)-(N3) at the load block (N0 is Invariant I1). When the cold arm is a pure
+;; `rt_i64_to_val(w)` boxing of the already-loaded word (`'raw-box`), no memory re-read occurs and verifying the
+;; FFI load provenance is sufficient.
 (def xa-be-leaf-rw-r3-safe-p (ref an m)
-  (let* ((ld (nth 5 m)) (lbn (car (xa-be-leaf-rw-def ref ld))))
-    (xa-be-leaf-rw-addr-safe-p ref an lbn (xa-be-leaf-rw-load-addr ref ld) (nth 7 m) (nth 8 m))))
+  (let* ((ld (nth 5 m)) (ad (xa-be-leaf-rw-load-addr ref ld)))
+    (if (eq (nth 7 m) 'raw-box)
+      (not (null ad))
+      (let ((lbn (car (xa-be-leaf-rw-def ref ld))))
+        (xa-be-leaf-rw-addr-safe-p ref an lbn ad (nth 7 m) (nth 8 m))))))
 
 ;; True when some `(= s (l.add a b))` with a congruent to the base word and b congruent to the offset word (or the
 ;; immediate 8n), defined in a block that DOMINATES the load block, has `S(s) lo > 0` at the load block (a surviving

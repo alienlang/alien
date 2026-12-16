@@ -2474,20 +2474,23 @@ pub fn xa_be_leaf_rw_r8e_blk_ok_p(ref_: Val, b: Val) -> Val {
                                                             (
                                                                 (rs == "rt_ffi_trap_msg") ||
                                                                 (
-                                                                    (rs == "rt_ffi_sb_cap_val") ||
+                                                                    (rs == "rt_ffi_err_int_ovf") ||
                                                                     (
-                                                                        (rs == "rt_ffi_sb_cap_i64") ||
+                                                                        (rs == "rt_ffi_sb_cap_val") ||
                                                                         (
-                                                                            (rs == "rt_w1d_err_not_num_val") ||
+                                                                            (rs == "rt_ffi_sb_cap_i64") ||
                                                                             (
-                                                                                (rs == "rt_w1d_err_vsz_val") ||
+                                                                                (rs == "rt_w1d_err_not_num_val") ||
                                                                                 (
-                                                                                    (rs == "rt_w1d_err_not_i32v_val") ||
+                                                                                    (rs == "rt_w1d_err_vsz_val") ||
                                                                                     (
-                                                                                        (rs == "rt_w1d_err_not_i64v_val") ||
+                                                                                        (rs == "rt_w1d_err_not_i32v_val") ||
                                                                                         (
-                                                                                            (rs == "rt_w1d_err_not_u8v_val") ||
-                                                                                            ((rs == "rt_w1d_err_not_f64v_val") || (rs == "rt_w1d_err_i32_rng_val"))
+                                                                                            (rs == "rt_w1d_err_not_i64v_val") ||
+                                                                                            (
+                                                                                                (rs == "rt_w1d_err_not_u8v_val") ||
+                                                                                                ((rs == "rt_w1d_err_not_f64v_val") || (rs == "rt_w1d_err_i32_rng_val"))
+                                                                                            )
                                                                                         )
                                                                                     )
                                                                                 )
@@ -2577,18 +2580,30 @@ pub fn xa_be_leaf_rw_scalar_ffi_fb_p(rs: Val) -> Val {
                                                 (
                                                     (rs == "rt_ffi_read_f64") ||
                                                     (
-                                                        (rs == "rt_ffi_write_u8") ||
+                                                        (rs == "rt_ffi_read_f32_u") ||
                                                         (
-                                                            (rs == "rt_ffi_write_u16") ||
+                                                            (rs == "rt_ffi_read_f64_u") ||
                                                             (
-                                                                (rs == "rt_ffi_write_i32") ||
+                                                                (rs == "rt_ffi_write_u8") ||
                                                                 (
-                                                                    (rs == "rt_ffi_write_u32_be") ||
+                                                                    (rs == "rt_ffi_write_u16") ||
                                                                     (
-                                                                        (rs == "rt_ffi_write_i64") ||
+                                                                        (rs == "rt_ffi_write_i32") ||
                                                                         (
-                                                                            (rs == "rt_ffi_write_u64_be") ||
-                                                                            ((rs == "rt_ffi_write_f32") || ((rs == "rt_ffi_write_f64") || (rs == "rt_ffi_ptr_add")))
+                                                                            (rs == "rt_ffi_write_u32_be") ||
+                                                                            (
+                                                                                (rs == "rt_ffi_write_i64") ||
+                                                                                (
+                                                                                    (rs == "rt_ffi_write_u64_be") ||
+                                                                                    (
+                                                                                        (rs == "rt_ffi_write_f32") ||
+                                                                                        (
+                                                                                            (rs == "rt_ffi_write_f64") ||
+                                                                                            ((rs == "rt_ffi_write_f32_u") || ((rs == "rt_ffi_write_f64_u") || (rs == "rt_ffi_ptr_add")))
+                                                                                        )
+                                                                                    )
+                                                                                )
+                                                                            )
                                                                         )
                                                                     )
                                                                 )
@@ -2958,31 +2973,23 @@ pub fn xa_be_leaf_rw_r17_eis(p: Val, env: Val, ss: Val, acc: Val) -> Val {
                 }
             };
             let eas0 = xa_be_leaf_rw_r17_eas(p, env, (if al_truthy(&(mop)) { tail(tail(s)) } else { tail(tail(tail(s))) }), None);
-            let eas = if (al_truthy(&({
-                        let __xar_case_k = so;
-                        if __xar_case_k == sym("ld8") || __xar_case_k == sym("ld32") || __xar_case_k == sym("ld64") {
-                            true
-                        } else {
-                            None
-                        }
-                    })) &&
-                    (xa_list_len(eas0) == 2)) {
-                xa_append_fast(eas0, vec![vec![sym("imm-i"), 1], vec![sym("imm-i"), 0]])
-            } else {
-                if (al_truthy(&({
-                            let __xar_case_k = so;
-                            if __xar_case_k == sym("st8") || __xar_case_k == sym("st64") {
-                                true
-                            } else {
-                                None
-                            }
-                        })) &&
-                        (xa_list_len(eas0) == 3)) {
-                    vec![nth(0, eas0), nth(1, eas0), vec![sym("imm-i"), 1], vec![sym("imm-i"), 0], nth(2, eas0)]
-                } else {
-                    eas0
-                }
-            };
+            let eas = (if (al_truthy(&({
+                    let __xar_case_k = so;
+                    if __xar_case_k == sym("ld8") || __xar_case_k == sym("ld32") || __xar_case_k == sym("ld64") {
+                        true
+                    } else {
+                        None
+                    }
+                })) &&
+                (xa_list_len(eas0) == 2)) { xa_append_fast(eas0, vec![vec![sym("imm-i"), 1], vec![sym("imm-i"), 0]]) } else { (if (al_truthy(&({
+                    let __xar_case_k = so;
+                    if __xar_case_k == sym("st8") || __xar_case_k == sym("st64") {
+                        true
+                    } else {
+                        None
+                    }
+                })) &&
+                (xa_list_len(eas0) == 3)) { vec![nth(0, eas0), nth(1, eas0), vec![sym("imm-i"), 1], vec![sym("imm-i"), 0], nth(2, eas0)] } else { eas0 }) });
             let as_ = {
                 let __xar_case_k = so;
                 if __xar_case_k == sym("z64") || __xar_case_k == sym("ld64") || __xar_case_k == sym("st64") || __xar_case_k == sym("st64m") {

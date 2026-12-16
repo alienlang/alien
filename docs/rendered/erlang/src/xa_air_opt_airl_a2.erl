@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 215 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 212 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_opt_l_const_alloc_size/1, xa_air_opt_l_coalesce_barrier_p/1, xa_air_opt_l_strip_batch_attrs/1, xa_air_opt_l_clear_batch_inst/1, xa_air_opt_l_mark_batch_insts/5, xa_air_opt_l_flush_batch/4, xa_air_opt_l_flush_members/2, xa_air_opt_l_scan_coalesce/7, xa_air_opt_l_has_batch_attr_p/3, xa_air_opt_l_coalesce_blk/1, xa_air_opt_l_coalesce_blks/5, xa_air_opt_l_passthru_target/1, xa_air_opt_l_build_pt_cbr_maps/6, xa_air_opt_l_pt_cbr_scan/7, xa_air_opt_l_cbr_want_names/3, xa_air_opt_l_cbr_single_slots_p/3, xa_air_opt_l_cbr_collect_ex/5, xa_air_opt_l_pt_cbr_maps/2, xa_air_opt_l_scan_pred_selects/6, xa_air_opt_l_resolve_blkref/4, xa_air_opt_l_thread_op/2, xa_air_opt_l_thread_ops/4, xa_air_opt_l_thread_br_arm/5, xa_air_opt_l_thread_cbr_term/4, xa_air_opt_l_thread_term/4, xa_air_opt_l_thread_insts/6, xa_air_opt_l_thread_blks_opt/8, xa_air_opt_l_jump_thread_core_opt/2, xa_air_opt_l_jump_thread_core/1, xa_air_opt_l_cfg_dce/1, xa_air_opt_l_sbpos_rt_gated_p/1, xa_air_opt_l_sbpos_rt_pure_p/1, xa_air_opt_l_sbpos_safe_op_p/1, xa_air_opt_l_sbpos_tc_sb_p/3, xa_air_opt_l_sbpos_var_imm/2, xa_air_opt_l_sbpos_gt0_var/2, xa_air_opt_l_sbpos_nth_var_name/2, xa_air_opt_l_sbpos_maybe_put/2, xa_air_opt_l_sbpos_rt_nz_args/4, xa_air_opt_l_sbpos_rt_fix_ret_p/1, xa_air_opt_l_sbpos_op_is_fix_p/3, xa_air_opt_l_sbpos_def_adds_fix_p/3, xa_air_opt_l_sbpos_init_fix_v_params/2, xa_air_opt_l_sbpos_prescan_rpo/9, xa_air_opt_l_sbpos_map_inter/2, xa_air_opt_l_sbpos_map_eq_p/2, xa_air_opt_l_sbpos_meet/2, xa_air_opt_l_sbpos_state_eq_p/2, xa_air_opt_l_sbpos_xfer_insts/11, xa_air_opt_l_sbpos_del_params/2, xa_air_opt_l_sbpos_bind_params_loop/4, xa_air_opt_l_sbpos_with_edge_params/3, xa_air_opt_l_sbpos_clear_edge_params/2, xa_air_opt_l_sbpos_br_arm_state/6, xa_air_opt_l_sbpos_meet_sw_edges/7, xa_air_opt_l_sbpos_meet_pred_edges/7, xa_air_opt_l_sbpos_meet_preds/8, xa_air_opt_l_sbpos_bot_init/1, xa_air_opt_l_sbpos_fixpoint/10, xa_air_opt_l_sbpos_pos_proven_p/6, xa_air_opt_l_sbpos_rw_insts/13, xa_air_opt_l_sbpos_rw_rpo/6, xa_air_opt_l_append_blks/5, xa_air_opt_l_sbpos_ops_use2_p/3, xa_air_opt_l_sbpos_ssa_clash_p/7, xa_air_opt_l_sbpos_used_other_p/6, xa_air_opt_l_sbpos_is_sbtrap_blk_p/2, xa_air_opt_l_sbpos_pred_sb_mix/8, xa_air_opt_l_sbpos_mk_pre_params/5, xa_air_opt_l_sbpos_redir_preds/8, xa_air_opt_l_sb_pos_core/5, xa_air_opt_l_sc_build_mut_set/3, xa_air_opt_l_sc_imm_ok_p/6, xa_word_l_fold_storex_add/5, xa_air_opt_kb_low_step/2, xa_air_opt_kb_align_lo/2, xa_air_opt_kb_align_hi/2, xa_air_opt_dp_fast_sub/9, xa_air_ipa2_scan_data/2, xa_air_ipa_plist_mod/2, xa_air_ipa_lr_rng_join/3, xa_air_ipa_lr_rng_ok_p/2, xa_air_ipa_lr_val_rng/2, xa_air_ipa_lr_edge_rm/4, xa_air_ipa_lr_load_entry/8, xa_air_ipa_lr_load_bp/8, xa_air_ipa_lr_merge_call/11, xa_air_ipa_lr_merge_site/9, xa_air_ipa_lr_pris/2, xa_air_ipa_lr_round/18, xa_air_ipa_lr_narrow/11, xa_air_ipa_lr_drop_rng/2, xa_air_ipa_lr_stamp_ps/7, xa_air_ipa_lr_stamp_blks/11, xa_air_ipa_len_range_l_mod/2, xa_air_ipa_svnm_x64_rt_map/0, xa_air_ipa_svnm_x64_clean/3, xa_air_ipa_svnm_x64_clean_map/1, xa_air_ipa_svnm_promote_x64/1, xa_air_opt_l_sc_sr_cascade/8, xa_air_r2u64_tq_blks/5, xa_air_r2u64_gd_bad/8, xa_air_r2u64_eqb/9, xa_air_r2u64_ucnt_ops/2, xa_air_r2u64_ucnt_blks/5, xa_air_r2u64_gvc/4, xa_air_r2u64_gplan/11]).
+-export([xa_air_opt_l_const_alloc_size/1, xa_air_opt_l_coalesce_barrier_p/1, xa_air_opt_l_strip_batch_attrs/1, xa_air_opt_l_clear_batch_inst/1, xa_air_opt_l_mark_batch_insts/5, xa_air_opt_l_flush_batch/4, xa_air_opt_l_flush_members/2, xa_air_opt_l_scan_coalesce/7, xa_air_opt_l_has_batch_attr_p/3, xa_air_opt_l_coalesce_blk/1, xa_air_opt_l_coalesce_blks/5, xa_air_opt_l_passthru_target/1, xa_air_opt_l_build_pt_cbr_maps/6, xa_air_opt_l_pt_cbr_scan/7, xa_air_opt_l_cbr_want_names/3, xa_air_opt_l_cbr_single_slots_p/3, xa_air_opt_l_cbr_collect_ex/5, xa_air_opt_l_pt_cbr_maps/2, xa_air_opt_l_scan_pred_selects/6, xa_air_opt_l_resolve_blkref/4, xa_air_opt_l_thread_op/2, xa_air_opt_l_thread_ops/4, xa_air_opt_l_thread_br_arm/5, xa_air_opt_l_thread_cbr_term/4, xa_air_opt_l_thread_term/4, xa_air_opt_l_thread_insts/6, xa_air_opt_l_thread_blks_opt/8, xa_air_opt_l_jump_thread_core_opt/2, xa_air_opt_l_jump_thread_core/1, xa_air_opt_l_cfg_dce/1, xa_air_opt_l_sbpos_rt_gated_p/1, xa_air_opt_l_sbpos_rt_pure_p/1, xa_air_opt_l_sbpos_safe_op_p/1, xa_air_opt_l_sbpos_tc_sb_p/3, xa_air_opt_l_sbpos_var_imm/2, xa_air_opt_l_sbpos_gt0_var/2, xa_air_opt_l_sbpos_nth_var_name/2, xa_air_opt_l_sbpos_set_empty/0, xa_air_opt_l_sbpos_set_has_p/2, xa_air_opt_l_sbpos_set_put/2, xa_air_opt_l_sbpos_set_del/2, xa_air_opt_l_sbpos_maybe_put/2, xa_air_opt_l_sbpos_rt_nz_args/4, xa_air_opt_l_sbpos_rt_fix_ret_p/1, xa_air_opt_l_sbpos_op_is_fix_p/3, xa_air_opt_l_sbpos_def_adds_fix_p/3, xa_air_opt_l_sbpos_init_fix_v_params/2, xa_air_opt_l_sbpos_prescan_rpo/9, xa_air_opt_l_sbpos_map_inter/2, xa_air_opt_l_sbpos_map_eq_p/2, xa_air_opt_l_sbpos_meet/2, xa_air_opt_l_sbpos_state_eq_p/2, xa_air_opt_l_sbpos_clear_edge_params/2, xa_air_opt_l_sbpos_xfer_insts/13, xa_air_opt_l_sbpos_del_params/2, xa_air_opt_l_sbpos_meet_sw_edges/7, xa_air_opt_l_sbpos_meet_pred_edges/7, xa_air_opt_l_sbpos_meet_preds/8, xa_air_opt_l_sbpos_bot_init/1, xa_air_opt_l_sbpos_fixpoint/10, xa_air_opt_l_sbpos_pos_proven_p/6, xa_air_opt_l_sbpos_rw_insts/14, xa_air_opt_l_sbpos_rw_rpo/6, xa_air_opt_l_append_blks/5, xa_air_opt_l_sbpos_ops_use2_p/3, xa_air_opt_l_sbpos_ssa_clash_p/7, xa_air_opt_l_sbpos_used_other_p/6, xa_air_opt_l_sbpos_is_sbtrap_blk_p/2, xa_air_opt_l_sbpos_pred_sb_mix/8, xa_air_opt_l_sbpos_mk_pre_params/5, xa_air_opt_l_sbpos_redir_preds/8, xa_air_opt_l_sb_pos_core/5, xa_air_opt_l_sc_build_mut_set/3, xa_air_opt_l_sc_imm_ok_p/6, xa_word_l_fold_storex_add/5, xa_air_opt_kb_low_step/2, xa_air_opt_kb_align_lo/2, xa_air_opt_kb_align_hi/2, xa_air_opt_dp_fast_sub/9, xa_air_ipa2_scan_data/2, xa_air_ipa_plist_mod/2, xa_air_ipa_lr_rng_join/3, xa_air_ipa_lr_rng_ok_p/2, xa_air_ipa_lr_val_rng/2, xa_air_ipa_lr_edge_rm/4, xa_air_ipa_lr_load_entry/8, xa_air_ipa_lr_load_bp/8, xa_air_ipa_lr_merge_call/11, xa_air_ipa_lr_merge_site/9, xa_air_ipa_lr_pris/2, xa_air_ipa_lr_round/18, xa_air_ipa_lr_narrow/11, xa_air_ipa_lr_drop_rng/2, xa_air_ipa_lr_stamp_ps/7, xa_air_ipa_lr_stamp_blks/11, xa_air_ipa_len_range_l_mod/2, xa_air_ipa_svnm_x64_rt_map/0, xa_air_ipa_svnm_x64_clean/3, xa_air_ipa_svnm_x64_clean_map/1, xa_air_ipa_svnm_promote_x64/1, xa_air_opt_l_sc_sr_cascade/8, xa_air_r2u64_tq_blks/5, xa_air_r2u64_gd_bad/8, xa_air_r2u64_eqb/9, xa_air_r2u64_ucnt_ops/2, xa_air_r2u64_ucnt_blks/5, xa_air_r2u64_gvc/4, xa_air_r2u64_gplan/11]).
 
 %% src/xa_air_opt_airl_a2.aln -- AIR-L Allocation Coalescing and Jump Threading (companion shard of src/xa_air_opt_airl_a.aln)
 %% Allocation Coalescing (straight-line barrier-free runs, total <= YOUNG_MAX=32768)
@@ -964,7 +964,7 @@ xa_air_opt_l_sbpos_rt_gated_p(Rtn) ->
                 true ->
                     xa_set_has(
                         Rtn,
-                        " rt_ffi_find_json_special rt_ffi_skip_json_ws rt_ffi_span_eq rt_ffi_memeq rt_ffi_copy_at rt_ffi_memcpy rt_ffi_memset rt_ffi_read_u8 rt_ffi_write_u8 rt_ffi_read_i64 rt_ffi_read_i64_fx rt_ffi_write_i64 rt_ffi_read_i32 rt_ffi_read_u32 rt_ffi_write_i32 rt_ffi_read_u16 rt_ffi_write_u16 rt_ffi_read_u64 rt_ffi_read_u32_be rt_ffi_write_u32_be rt_ffi_read_u64_be rt_ffi_write_u64_be rt_ffi_read_f64 rt_ffi_write_f64 rt_ffi_read_f32 rt_ffi_write_f32 rt_ffi_f64_dot_ptr_u rt_ffi_parse_f64_to rt_ffi_scan_copy_json_str rt_ffi_parse_i64_to rt_ffi_read_leb128_to rt_ffi_read_zigzag_to rt_ffi_read_zigzag_array rt_ffi_write_leb128 rt_ffi_write_zigzag rt_ffi_write_zigzag_from rt_ffi_write_zigzag_array rt_ffi_write_bytes rt_ffi_write_i64_dec rt_ffi_crc32 rt_ffi_crc32c rt_ffi_xxh64 rt_ffi_find_byte rt_ffi_write_i32_vec "
+                        " rt_ffi_find_json_special rt_ffi_skip_json_ws rt_ffi_span_eq rt_ffi_memeq rt_ffi_copy_at rt_ffi_memcpy rt_ffi_memset rt_ffi_read_u8 rt_ffi_write_u8 rt_ffi_read_i64 rt_ffi_read_i64_fx rt_ffi_write_i64 rt_ffi_read_i32 rt_ffi_read_u32 rt_ffi_write_i32 rt_ffi_read_u16 rt_ffi_write_u16 rt_ffi_read_u64 rt_ffi_read_u32_be rt_ffi_write_u32_be rt_ffi_read_u64_be rt_ffi_write_u64_be rt_ffi_read_f64 rt_ffi_write_f64 rt_ffi_read_f32 rt_ffi_write_f32 rt_ffi_read_f64_u rt_ffi_write_f64_u rt_ffi_read_f32_u rt_ffi_write_f32_u rt_ffi_f64_dot_ptr_u rt_ffi_parse_f64_to rt_ffi_scan_copy_json_str rt_ffi_parse_i64_to rt_ffi_read_leb128_to rt_ffi_read_zigzag_to rt_ffi_read_zigzag_array rt_ffi_write_leb128 rt_ffi_write_zigzag rt_ffi_write_zigzag_from rt_ffi_write_zigzag_array rt_ffi_write_bytes rt_ffi_write_i64_dec rt_ffi_crc32 rt_ffi_crc32c rt_ffi_xxh64 rt_ffi_find_byte rt_ffi_write_i32_vec "
                     );
                 false -> nil
             end;
@@ -980,7 +980,7 @@ xa_air_opt_l_sbpos_rt_pure_p(Rtn) ->
                 true ->
                     xa_set_has(
                         Rtn,
-                        " rt_b_bytes_find_json_special rt_b_bytes_skip_json_ws rt_b_bytes_find_byte rt_b_bytes_find_byte_in rt_b_bytes_find_html_special rt_b_bytes_u32_at rt_b_string_eq_at rt_b_str_eq rt_b_char_code_at rt_add2 rt_sub2 rt_mul2 rt_add2_fold rt_sub2_fold rt_mul2_fold rt_b_lt rt_b_le rt_b_gt rt_b_ge rt_b_eq rt_f64_unbox "
+                        " rt_b_bytes_find_json_special rt_b_bytes_skip_json_ws rt_b_bytes_find_byte rt_b_bytes_find_byte_in rt_b_bytes_find_html_special rt_b_bytes_u32_at rt_b_string_eq_at rt_b_str_eq rt_b_char_code_at rt_add2 rt_sub2 rt_mul2 rt_add2_fold rt_sub2_fold rt_mul2_fold rt_b_lt rt_b_le rt_b_gt rt_b_ge rt_b_eq rt_f64_unbox rt_i64_to_val "
                     );
                 false -> nil
             end
@@ -1002,7 +1002,7 @@ xa_air_opt_l_sbpos_safe_op_p(Op) ->
                 false -> case (not (C0 =:= 108)) of
                     true -> nil;
                     false -> case (C2 =:= 97) of
-                        true -> ((Op =:= "l.add") orelse (Op =:= "l.add.ovf") orelse (Op =:= "l.and"));
+                        true -> ((Op =:= "l.add") orelse (Op =:= "l.add.ovf") orelse (Op =:= "l.and") orelse (Op =:= "l.alloc"));
                         false -> case (C2 =:= 98) of
                             true -> ((Op =:= "l.bits.f64") orelse (Op =:= "l.bitcast") orelse (Op =:= "l.bswap"));
                             false -> case (C2 =:= 99) of
@@ -1176,12 +1176,10 @@ xa_air_opt_l_sbpos_nth_var_name(Args, K) ->
     end.
 
 %% Empty delete-safe LCA persistent-log boolean set `(vec map log depth)`.
-% local
 xa_air_opt_l_sbpos_set_empty() ->
     al_vec([#{}, nil, 0]).
 
 %% Tests membership of `k` in either a plain map or a persistent-log set.
-% local
 xa_air_opt_l_sbpos_set_has_p(Ps, K) ->
     maps:is_key(K, case is_map(Ps) of
     true -> Ps;
@@ -1189,7 +1187,6 @@ xa_air_opt_l_sbpos_set_has_p(Ps, K) ->
 end).
 
 %% Adds `k -> t` to a plain map or persistent-log set, preserving identity when already present.
-% local
 xa_air_opt_l_sbpos_set_put(Ps, K) ->
     case is_map(Ps) of
         true -> al_put(Ps, K, true);
@@ -1204,7 +1201,6 @@ xa_air_opt_l_sbpos_set_put(Ps, K) ->
     end.
 
 %% Removes `k` from a persistent-log set (or plain map), recording a log step for delete-safe LCA meets.
-% local
 xa_air_opt_l_sbpos_set_del(Ps, K) ->
     case is_map(Ps) of
         true ->
@@ -1273,7 +1269,7 @@ xa_air_opt_l_sbpos_rt_nz_args(Rtn, Args, ZeroM, NzM) ->
                             al_truthy(string_eq_at(Rtn, 0, "rt_ffi_")) andalso
                             al_truthy(xa_set_has(
                                 Rtn,
-                                " rt_ffi_read_u8 rt_ffi_write_u8 rt_ffi_read_i64 rt_ffi_read_i64_fx rt_ffi_write_i64 rt_ffi_read_i32 rt_ffi_read_u32 rt_ffi_write_i32 rt_ffi_read_u16 rt_ffi_write_u16 rt_ffi_read_u64 rt_ffi_read_u32_be rt_ffi_write_u32_be rt_ffi_read_u64_be rt_ffi_write_u64_be rt_ffi_read_f64 rt_ffi_write_f64 rt_ffi_read_f32 rt_ffi_write_f32 rt_ffi_write_leb128 rt_ffi_write_zigzag rt_ffi_write_bytes rt_ffi_write_i64_dec rt_ffi_crc32 rt_ffi_crc32c rt_ffi_xxh64 rt_ffi_find_byte rt_ffi_write_i32_vec rt_ffi_ptr_add "
+                                " rt_ffi_read_u8 rt_ffi_write_u8 rt_ffi_read_i64 rt_ffi_read_i64_fx rt_ffi_write_i64 rt_ffi_read_i32 rt_ffi_read_u32 rt_ffi_write_i32 rt_ffi_read_u16 rt_ffi_write_u16 rt_ffi_read_u64 rt_ffi_read_u32_be rt_ffi_write_u32_be rt_ffi_read_u64_be rt_ffi_write_u64_be rt_ffi_read_f64 rt_ffi_write_f64 rt_ffi_read_f32 rt_ffi_write_f32 rt_ffi_read_f64_u rt_ffi_write_f64_u rt_ffi_read_f32_u rt_ffi_write_f32_u rt_ffi_write_leb128 rt_ffi_write_zigzag rt_ffi_write_bytes rt_ffi_write_i64_dec rt_ffi_crc32 rt_ffi_crc32c rt_ffi_xxh64 rt_ffi_find_byte rt_ffi_write_i32_vec rt_ffi_ptr_add "
                             ))) of
                             true -> xa_air_opt_l_sbpos_set_put(NzM, P1);
                             false -> NzM
@@ -1431,9 +1427,9 @@ xa_air_opt_l_sbpos_init_fix_v_params(Params, Acc) ->
 
 %% Unified in-place `!map` prescan over reachable blocks in RPO order, tracking `has-cand` and `has-sb` (`l.tc.load sandbox`).
 % local
-% !unique: ZeroM: !map, VbM: !map, A7M: !map, FixM: !map, NfixM: !map, Gt0M: !map
-% -spec xa_air_opt_l_sbpos_prescan_u(any(), list(), any(), integer(), integer(), any(), any(), map(), map(), map(), map(), map(), map()) -> any().
-xa_air_opt_l_sbpos_prescan_u(Rpo, Blocks, Insts, I, Ni, HasCand, HasSb, ZeroM, VbM, A7M, FixM, NfixM, Gt0M) ->
+% !unique: ZeroM: !map, VbM: !map, A7M: !map, FixM: !map, NfixM: !map, Gt0M: !map, BgM: !map
+% -spec xa_air_opt_l_sbpos_prescan_u(any(), list(), any(), integer(), integer(), any(), any(), map(), map(), map(), map(), map(), map(), map()) -> any().
+xa_air_opt_l_sbpos_prescan_u(Rpo, Blocks, Insts, I, Ni, HasCand, HasSb, ZeroM, VbM, A7M, FixM, NfixM, Gt0M, BgM) ->
     case (I < Ni) of
         true -> Ins = al_at(Insts, I),
         Op0 = xa_air_inst_op(Ins),
@@ -1473,7 +1469,8 @@ xa_air_opt_l_sbpos_prescan_u(Rpo, Blocks, Insts, I, Ni, HasCand, HasSb, ZeroM, V
                 A7M,
                 FixM,
                 NfixM,
-                Gt0M
+                Gt0M,
+                BgM
             );
             false -> case (not (C0 =:= 108)) of
                 true -> xa_air_opt_l_sbpos_prescan_u(
@@ -1489,7 +1486,8 @@ xa_air_opt_l_sbpos_prescan_u(Rpo, Blocks, Insts, I, Ni, HasCand, HasSb, ZeroM, V
                     A7M,
                     FixM,
                     NfixM,
-                    Gt0M
+                    Gt0M,
+                    BgM
                 );
                 false -> case al_at(Op, 2) of
                     118 -> Dsts_1 = case ((Olen =:= 10) andalso (Op =:= "l.val.bits")) of
@@ -1519,7 +1517,8 @@ xa_air_opt_l_sbpos_prescan_u(Rpo, Blocks, Insts, I, Ni, HasCand, HasSb, ZeroM, V
                         A7M,
                         FixM,
                         NfixM,
-                        Gt0M
+                        Gt0M,
+                        BgM
                     );
                     97 -> Dsts_2 = case ((Olen =:= 5) andalso (al_len(VbM) > 0) andalso (Op =:= "l.and")) of
                         true -> xa_air_inst_dsts(Ins);
@@ -1549,19 +1548,32 @@ xa_air_opt_l_sbpos_prescan_u(Rpo, Blocks, Insts, I, Ni, HasCand, HasSb, ZeroM, V
                         end,
                         FixM,
                         NfixM,
-                        Gt0M
+                        Gt0M,
+                        BgM
                     );
                     101 -> Dsts_3 = case ((Olen =:= 4) andalso (al_len(A7M) > 0) andalso (Op =:= "l.eq")) of
                         true -> xa_air_inst_dsts(Ins);
                         false -> nil
                     end,
-                    Ev = case ((is_list(Dsts_3) andalso Dsts_3 =/= []) andalso al_null(al_cdr(Dsts_3))) of
-                        true -> xa_air_opt_l_sbpos_var_imm(xa_air_inst_args(Ins), 0);
+                    Args_2 = case ((is_list(Dsts_3) andalso Dsts_3 =/= []) andalso al_null(al_cdr(Dsts_3))) of
+                        true -> xa_air_inst_args(Ins);
                         false -> nil
+                    end,
+                    Ev = case (Args_2 =:= nil orelse Args_2 =:= []) of
+                        true -> nil;
+                        false -> xa_air_opt_l_sbpos_var_imm(Args_2, 0)
                     end,
                     Fv = case (Ev =:= nil orelse Ev =:= []) of
                         true -> nil;
                         false -> maps:get(Ev, A7M, nil)
+                    end,
+                    E6 = case ((not (Args_2 =:= nil orelse Args_2 =:= [])) andalso (Ev =:= nil orelse Ev =:= [])) of
+                        true -> xa_air_opt_l_sbpos_var_imm(Args_2, 6);
+                        false -> nil
+                    end,
+                    Bv = case (E6 =:= nil orelse E6 =:= []) of
+                        true -> nil;
+                        false -> maps:get(E6, A7M, nil)
                     end,
                     xa_air_opt_l_sbpos_prescan_u(
                         Rpo,
@@ -1572,7 +1584,7 @@ xa_air_opt_l_sbpos_prescan_u(Rpo, Blocks, Insts, I, Ni, HasCand, HasSb, ZeroM, V
                         case HasCand of
                             AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
                             _ ->
-                                (not (Fv =:= nil orelse Fv =:= []))
+                                ((not (Fv =:= nil orelse Fv =:= [])) orelse (not (Bv =:= nil orelse Bv =:= [])))
                         end,
                         HasSb,
                         ZeroM,
@@ -1583,7 +1595,11 @@ xa_air_opt_l_sbpos_prescan_u(Rpo, Blocks, Insts, I, Ni, HasCand, HasSb, ZeroM, V
                             false -> al_put(FixM, xa_air_v_dst_name(al_car(Dsts_3)), Fv)
                         end,
                         NfixM,
-                        Gt0M
+                        Gt0M,
+                        case (Bv =:= nil orelse Bv =:= []) of
+                            true -> BgM;
+                            false -> al_put(BgM, xa_air_v_dst_name(al_car(Dsts_3)), Bv)
+                        end
                     );
                     110 -> Dsts_4 = case ((Olen =:= 4) andalso (al_len(A7M) > 0) andalso (Op =:= "l.ne")) of
                         true -> xa_air_inst_dsts(Ins);
@@ -1617,7 +1633,8 @@ xa_air_opt_l_sbpos_prescan_u(Rpo, Blocks, Insts, I, Ni, HasCand, HasSb, ZeroM, V
                             true -> NfixM;
                             false -> al_put(NfixM, xa_air_v_dst_name(al_car(Dsts_4)), Nfv)
                         end,
-                        Gt0M
+                        Gt0M,
+                        BgM
                     );
                     AlCase_1 when AlCase_1 =:= 103; AlCase_1 =:= 108 -> Dsts_5 = case (Olen =:= 4) of
                         true -> xa_air_inst_dsts(Ins);
@@ -1647,7 +1664,8 @@ xa_air_opt_l_sbpos_prescan_u(Rpo, Blocks, Insts, I, Ni, HasCand, HasSb, ZeroM, V
                         case (Gv =:= nil orelse Gv =:= []) of
                             true -> Gt0M;
                             false -> al_put(Gt0M, xa_air_v_dst_name(al_car(Dsts_5)), Gv)
-                        end
+                        end,
+                        BgM
                     );
                     116 -> Sh = case (Olen =:= 9) of
                         true ->
@@ -1667,7 +1685,8 @@ xa_air_opt_l_sbpos_prescan_u(Rpo, Blocks, Insts, I, Ni, HasCand, HasSb, ZeroM, V
                         A7M,
                         FixM,
                         NfixM,
-                        Gt0M
+                        Gt0M,
+                        BgM
                     );
                     _ -> xa_air_opt_l_sbpos_prescan_u(
                         Rpo,
@@ -1682,13 +1701,14 @@ xa_air_opt_l_sbpos_prescan_u(Rpo, Blocks, Insts, I, Ni, HasCand, HasSb, ZeroM, V
                         A7M,
                         FixM,
                         NfixM,
-                        Gt0M
+                        Gt0M,
+                        BgM
                     )
                 end
             end
         end;
         false -> case (Rpo =:= nil orelse Rpo =:= []) of
-            true -> [HasCand, ZeroM, VbM, FixM, NfixM, Gt0M, HasSb];
+            true -> [HasCand, ZeroM, VbM, FixM, NfixM, Gt0M, HasSb, BgM];
             false -> Nis = xa_air_blk_insts(al_at(Blocks, al_car(Rpo))),
             xa_air_opt_l_sbpos_prescan_u(
                 al_cdr(Rpo),
@@ -1703,14 +1723,30 @@ xa_air_opt_l_sbpos_prescan_u(Rpo, Blocks, Insts, I, Ni, HasCand, HasSb, ZeroM, V
                 A7M,
                 FixM,
                 NfixM,
-                Gt0M
+                Gt0M,
+                BgM
             )
         end
     end.
 
 %% Prescans all reachable blocks in RPO order using in-place `!map`s so every SSA def is seen before its uses.
 xa_air_opt_l_sbpos_prescan_rpo(Rpo, Blocks, HasCand, ZeroM, VbM, A7M, FixM, NfixM, Gt0M) ->
-    xa_air_opt_l_sbpos_prescan_u(Rpo, Blocks, nil, 0, 0, HasCand, nil, #{}, #{}, #{}, #{}, #{}, #{}).
+    xa_air_opt_l_sbpos_prescan_u(
+        Rpo,
+        Blocks,
+        nil,
+        0,
+        0,
+        HasCand,
+        nil,
+        #{},
+        #{},
+        #{},
+        #{},
+        #{},
+        #{},
+        #{}
+    ).
 
 %% Applies `k1s` delta keys since LCA onto `acc`, keeping `k` iff present in both `m1` and `m2`.
 % local
@@ -1840,7 +1876,7 @@ xa_air_opt_l_sbpos_map_eq_p(Ps1, Ps2) ->
             end
     end.
 
-%% Lattice meet of two dataflow states (`'top` is the identity element).
+%% Lattice meet of two 7-slot sbpos dataflow states `(sb pos-m pos-v nz-v fix-v int-v bg-v)` (`'top` is identity).
 xa_air_opt_l_sbpos_meet(S1, S2) ->
     case ((S1 =:= top) orelse (S1 =:= S2)) of
         true -> S2;
@@ -1851,12 +1887,14 @@ xa_air_opt_l_sbpos_meet(S1, S2) ->
                 xa_air_opt_l_sbpos_map_inter(al_nth(1, S1), al_nth(1, S2)),
                 xa_air_opt_l_sbpos_map_inter(al_nth(2, S1), al_nth(2, S2)),
                 xa_air_opt_l_sbpos_map_inter(al_nth(3, S1), al_nth(3, S2)),
-                xa_air_opt_l_sbpos_map_inter(al_nth(4, S1), al_nth(4, S2))
+                xa_air_opt_l_sbpos_map_inter(al_nth(4, S1), al_nth(4, S2)),
+                xa_air_opt_l_sbpos_map_inter(al_nth(5, S1), al_nth(5, S2)),
+                xa_air_opt_l_sbpos_map_inter(al_nth(6, S1), al_nth(6, S2))
             ]
         end
     end.
 
-%% Exact structural equality on two concrete dataflow states (for fixpoint convergence).
+%% Exact structural equality on two concrete 7-slot sbpos dataflow states (for fixpoint convergence).
 xa_air_opt_l_sbpos_state_eq_p(S1, S2) ->
     case (S1 =:= S2) of
         true -> true;
@@ -1870,7 +1908,15 @@ xa_air_opt_l_sbpos_state_eq_p(S1, S2) ->
                                 true ->
                                     case al_truthy(xa_air_opt_l_sbpos_map_eq_p(al_nth(3, S1), al_nth(3, S2))) of
                                         true ->
-                                            xa_air_opt_l_sbpos_map_eq_p(al_nth(4, S1), al_nth(4, S2));
+                                            case al_truthy(xa_air_opt_l_sbpos_map_eq_p(al_nth(4, S1), al_nth(4, S2))) of
+                                                true ->
+                                                    case al_truthy(xa_air_opt_l_sbpos_map_eq_p(al_nth(5, S1), al_nth(5, S2))) of
+                                                        true ->
+                                                            xa_air_opt_l_sbpos_map_eq_p(al_nth(6, S1), al_nth(6, S2));
+                                                        false -> nil
+                                                    end;
+                                                false -> nil
+                                            end;
                                         false -> nil
                                     end;
                                 false -> nil
@@ -1882,10 +1928,26 @@ xa_air_opt_l_sbpos_state_eq_p(S1, S2) ->
         end
     end.
 
-%% Transfers `(sb-not2 pos-m pos-v nz-v fix-v)` plus intra-block `sb-loads`/`sb-eq2s` across one block's instructions.
-xa_air_opt_l_sbpos_xfer_insts(Insts, I, N, Sb, PosM, PosV, NzV, FixV, SbLoads, SbEq2s, ZeroM) ->
+%% Conservatively clears all `bparams` from `st`'s `fix-v`/`int-v`/`bg-v` when no matching edge-argument list exists.
+xa_air_opt_l_sbpos_clear_edge_params(St, Bparams) ->
+    case (Bparams =:= nil orelse Bparams =:= []) of
+        true -> St;
+        false ->
+            [
+                al_nth(0, St),
+                al_nth(1, St),
+                al_nth(2, St),
+                al_nth(3, St),
+                xa_air_opt_l_sbpos_del_params(Bparams, al_nth(4, St)),
+                xa_air_opt_l_sbpos_del_params(Bparams, al_nth(5, St)),
+                xa_air_opt_l_sbpos_del_params(Bparams, al_nth(6, St))
+            ]
+    end.
+
+%% Transfers `(sb-not2 pos-m pos-v nz-v fix-v int-v bg-v)` plus intra-block `sb-loads`/`sb-eq2s` across one block.
+xa_air_opt_l_sbpos_xfer_insts(Insts, I, N, Sb, PosM, PosV, NzV, FixV, IntV, BgV, SbLoads, SbEq2s, ZeroM) ->
     case (I >= N) of
-        true -> al_cons([Sb, PosM, PosV, NzV, FixV], SbEq2s);
+        true -> al_cons([Sb, PosM, PosV, NzV, FixV, IntV, BgV], SbEq2s);
         false ->
             Ins = al_at(Insts, I),
             Op0 = xa_air_inst_op(Ins),
@@ -1900,10 +1962,18 @@ xa_air_opt_l_sbpos_xfer_insts(Insts, I, N, Sb, PosM, PosV, NzV, FixV, SbLoads, S
             end,
             Args = xa_air_inst_args(Ins),
             Attrs = xa_air_inst_attrs(Ins),
-            FixV_1 = case ((not (D0 =:= nil orelse D0 =:= [])) andalso
-                al_truthy(xa_air_opt_l_sbpos_def_adds_fix_p(Op, Ins, FixV))) of
+            AddFx = case (not (D0 =:= nil orelse D0 =:= [])) of
+                true ->
+                    xa_air_opt_l_sbpos_def_adds_fix_p(Op, Ins, FixV);
+                false -> nil
+            end,
+            FixV_1 = case al_truthy(AddFx) of
                 true -> xa_air_opt_l_sbpos_set_put(FixV, D0);
                 false -> FixV
+            end,
+            IntV_1 = case al_truthy(AddFx) of
+                true -> xa_air_opt_l_sbpos_set_put(IntV, D0);
+                false -> IntV
             end,
             case ((not (D0 =:= nil orelse D0 =:= [])) andalso
                 (Op =:= "call.rt") andalso
@@ -1921,6 +1991,8 @@ xa_air_opt_l_sbpos_xfer_insts(Insts, I, N, Sb, PosM, PosV, NzV, FixV, SbLoads, S
                         PosV,
                         Nz1,
                         FixV_1,
+                        IntV_1,
+                        BgV,
                         SbLoads,
                         SbEq2s,
                         ZeroM
@@ -1935,6 +2007,8 @@ xa_air_opt_l_sbpos_xfer_insts(Insts, I, N, Sb, PosM, PosV, NzV, FixV, SbLoads, S
                             PosV,
                             Nz1,
                             FixV_1,
+                            IntV_1,
+                            BgV,
                             SbLoads,
                             SbEq2s,
                             ZeroM
@@ -1948,6 +2022,8 @@ xa_air_opt_l_sbpos_xfer_insts(Insts, I, N, Sb, PosM, PosV, NzV, FixV, SbLoads, S
                             PosV,
                             Nz1,
                             FixV_1,
+                            IntV_1,
+                            BgV,
                             #{},
                             #{},
                             ZeroM
@@ -1965,6 +2041,8 @@ xa_air_opt_l_sbpos_xfer_insts(Insts, I, N, Sb, PosM, PosV, NzV, FixV, SbLoads, S
                         PosV,
                         NzV,
                         FixV_1,
+                        IntV_1,
+                        BgV,
                         al_put(SbLoads, D0, true),
                         SbEq2s,
                         ZeroM
@@ -1984,6 +2062,8 @@ xa_air_opt_l_sbpos_xfer_insts(Insts, I, N, Sb, PosM, PosV, NzV, FixV, SbLoads, S
                             PosV,
                             NzV,
                             FixV_1,
+                            IntV_1,
+                            BgV,
                             SbLoads,
                             Eq1,
                             ZeroM
@@ -1998,6 +2078,8 @@ xa_air_opt_l_sbpos_xfer_insts(Insts, I, N, Sb, PosM, PosV, NzV, FixV, SbLoads, S
                                 PosV,
                                 NzV,
                                 FixV_1,
+                                IntV_1,
+                                BgV,
                                 SbLoads,
                                 SbEq2s,
                                 ZeroM
@@ -2011,6 +2093,8 @@ xa_air_opt_l_sbpos_xfer_insts(Insts, I, N, Sb, PosM, PosV, NzV, FixV, SbLoads, S
                                 PosV,
                                 NzV,
                                 FixV_1,
+                                IntV_1,
+                                BgV,
                                 #{},
                                 #{},
                                 ZeroM
@@ -2030,106 +2114,6 @@ xa_air_opt_l_sbpos_del_params(Params, FixV) ->
                 al_cdr(Params),
                 xa_air_opt_l_sbpos_set_del(FixV, xa_air_v_param_name(al_car(Params)))
             )
-    end.
-
-%% Simultaneously binds `params` from incoming `eargs` against snapshot `old-fix`, setting proven-fix params and
-%% clearing non-fix params so backedges cannot retain stale loop-header facts from prior fixpoint iterations.
-xa_air_opt_l_sbpos_bind_params_loop(Params, Eargs, OldFix, CurFix) ->
-    case (Params =:= nil orelse Params =:= []) of
-        true -> CurFix;
-        false ->
-            P = al_car(Params),
-            Pn = xa_air_v_param_name(P),
-            Pt = xa_air_v_param_type(P),
-            Ok = case xa_air_v_has_fact_p(xa_air_v_param_facts(P), "fix") of
-                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-                _ ->
-                    xa_air_opt_l_sbpos_op_is_fix_p(al_car(Eargs), Pt, OldFix)
-            end,
-            Nf = case al_truthy(Ok) of
-                true -> xa_air_opt_l_sbpos_set_put(CurFix, Pn);
-                false -> xa_air_opt_l_sbpos_set_del(CurFix, Pn)
-            end,
-            xa_air_opt_l_sbpos_bind_params_loop(al_cdr(Params), al_cdr(Eargs), OldFix, Nf)
-    end.
-
-%% Applies incoming edge argument list `eargs` to target block parameters `bparams` on state `st`.
-xa_air_opt_l_sbpos_with_edge_params(St, Bparams, Eargs) ->
-    case (Bparams =:= nil orelse Bparams =:= []) of
-        true -> St;
-        false ->
-            OldFx = al_nth(4, St),
-            NewFx = case (xa_list_len(Bparams) =:= xa_list_len(Eargs)) of
-                true -> xa_air_opt_l_sbpos_bind_params_loop(Bparams, Eargs, OldFx, OldFx);
-                false -> xa_air_opt_l_sbpos_del_params(Bparams, OldFx)
-            end,
-            [al_nth(0, St), al_nth(1, St), al_nth(2, St), al_nth(3, St), NewFx]
-    end.
-
-%% Conservatively clears all `bparams` from `st`'s `fix-v` when no matching edge-argument list is available.
-xa_air_opt_l_sbpos_clear_edge_params(St, Bparams) ->
-    case (Bparams =:= nil orelse Bparams =:= []) of
-        true -> St;
-        false ->
-            [
-                al_nth(0, St),
-                al_nth(1, St),
-                al_nth(2, St),
-                al_nth(3, St),
-                xa_air_opt_l_sbpos_del_params(Bparams, al_nth(4, St))
-            ]
-    end.
-
-%% Refines a `br` predecessor's exit state for its true (`is-true-p=t`) or false arm when `bt != bf`.
-xa_air_opt_l_sbpos_br_arm_state(OutPair, COp, IsTrueP, Bt, Bf, Info) ->
-    St = al_car(OutPair),
-    SbEq2s = al_cdr(OutPair),
-    case ((not (xa_air_v_op_tag(COp) =:= var)) orelse
-        (Bt =:= nil orelse Bt =:= []) orelse
-        (Bf =:= nil orelse Bf =:= []) orelse
-        (Bt =:= Bf)) of
-        true -> St;
-        false ->
-            Cn = xa_air_v_op_arg1(COp),
-            Sb = al_nth(0, St),
-            PosM = al_nth(1, St),
-            PosV = al_nth(2, St),
-            NzV = al_nth(3, St),
-            FixV = al_nth(4, St),
-            VbM = al_nth(2, Info),
-            FixM = al_nth(3, Info),
-            Gt0M = al_nth(5, Info),
-            case (not al_truthy(IsTrueP)) of
-                true ->
-                    case maps:is_key(Cn, SbEq2s) of
-                        true -> [true, PosM, PosV, NzV, FixV];
-                        false -> St
-                    end;
-                false ->
-                    Gv = maps:get(Cn, Gt0M, nil),
-                    Gp = case (Gv =:= nil orelse Gv =:= []) of
-                        true -> nil;
-                        false -> maps:get(Gv, VbM, nil)
-                    end,
-                    Pos1 = case (Gv =:= nil orelse Gv =:= []) of
-                        true -> PosM;
-                        false -> xa_air_opt_l_sbpos_set_put(PosM, Gv)
-                    end,
-                    Pv1 = case (Gp =:= nil orelse Gp =:= []) of
-                        true -> PosV;
-                        false -> xa_air_opt_l_sbpos_set_put(PosV, Gp)
-                    end,
-                    Nz1 = case (Gp =:= nil orelse Gp =:= []) of
-                        true -> NzV;
-                        false -> xa_air_opt_l_sbpos_set_put(NzV, Gp)
-                    end,
-                    Fp = maps:get(Cn, FixM, nil),
-                    Fx1 = case (Fp =:= nil orelse Fp =:= []) of
-                        true -> FixV;
-                        false -> xa_air_opt_l_sbpos_set_put(FixV, Fp)
-                    end,
-                    [Sb, Pos1, Pv1, Nz1, Fx1]
-            end
     end.
 
 %% Meets all `switch` outgoing arms targeting `dst-b` (with their edge argument lists) into `acc`, returning `(cons acc hit-p)`.
@@ -2277,7 +2261,7 @@ xa_air_opt_l_sbpos_meet_preds(Ps, DstB, Bparams, Blocks, OutM, Blkidx, Info, Acc
 %% immutable parameter facts hold on every reachable block including handlers.
 xa_air_opt_l_sbpos_bot_init(InitFixV) ->
     E = xa_air_opt_l_sbpos_set_empty(),
-    [nil, E, E, E, InitFixV].
+    [nil, E, E, E, InitFixV, InitFixV, E].
 
 %% Fast transfer over one block when `has-sb == nil` and `gt0-m` is empty: only tracks `fix-v` additions (zero map allocs).
 % local
@@ -2386,14 +2370,18 @@ xa_air_opt_l_sbpos_fix_u(Iter, MaxIter, FullRpo, Rpo, Blocks, Preds, Blkidx, Inf
                     al_nth(1, StIn0),
                     al_nth(2, StIn0),
                     al_nth(3, StIn0),
-                    xa_air_opt_l_sbpos_init_fix_v_params(Bparams, al_nth(4, StIn0))
+                    xa_air_opt_l_sbpos_init_fix_v_params(Bparams, al_nth(4, StIn0)),
+                    xa_air_opt_l_sbpos_init_fix_v_params(Bparams, al_nth(5, StIn0)),
+                    al_nth(6, StIn0)
                 ]
         end,
         PrevIn = maps:get(B, InM, nil),
         Bchg = ((PrevIn =:= nil orelse PrevIn =:= []) orelse
             (not al_truthy(xa_air_opt_l_sbpos_state_eq_p(PrevIn, StIn)))),
         Insts = xa_air_blk_insts(al_at(Blocks, B)),
-        FixOnly = ((not al_truthy(al_nth(6, Info))) andalso (al_len(al_nth(5, Info)) =:= 0)),
+        FixOnly = ((not al_truthy(al_nth(6, Info))) andalso
+            (al_len(al_nth(5, Info)) =:= 0) andalso
+            (al_len(al_nth(7, Info)) =:= 0)),
         OutPair = case (al_truthy(Bchg) orelse al_null(maps:get(B, OutM, nil))) of
             true ->
                 case al_truthy(FixOnly) of
@@ -2401,7 +2389,7 @@ xa_air_opt_l_sbpos_fix_u(Iter, MaxIter, FullRpo, Rpo, Blocks, Preds, Blkidx, Inf
                         Fx1 = xa_air_opt_l_sbpos_xfer_fix_only(Insts, 0, al_len(Insts), al_nth(4, StIn)),
                         al_cons(case (Fx1 =:= al_nth(4, StIn)) of
     true -> StIn;
-    false -> [nil, al_nth(1, StIn), al_nth(2, StIn), al_nth(3, StIn), Fx1]
+    false -> [nil, al_nth(1, StIn), al_nth(2, StIn), al_nth(3, StIn), Fx1, Fx1, al_nth(6, StIn)]
 end, #{});
                     false ->
                         xa_air_opt_l_sbpos_xfer_insts(
@@ -2413,6 +2401,8 @@ end, #{});
                             al_nth(2, StIn),
                             al_nth(3, StIn),
                             al_nth(4, StIn),
+                            al_nth(5, StIn),
+                            al_nth(6, StIn),
                             #{},
                             #{},
                             al_nth(1, Info)
@@ -2486,7 +2476,7 @@ xa_air_opt_l_sbpos_pos_proven_p(V, PosM, PosV, NzV, FixV, VbM) ->
     end.
 
 %% Rewrites one block's instructions using the converged entry state, folding proven `sandbox == 2` and `v > 0` tests.
-xa_air_opt_l_sbpos_rw_insts(Insts, I, N, Sb, PosM, PosV, NzV, FixV, SbLoads, Info, FoldedB1, Acc, Chg) ->
+xa_air_opt_l_sbpos_rw_insts(Insts, I, N, Sb, PosM, PosV, NzV, FixV, BgV, SbLoads, Info, FoldedB1, Acc, Chg) ->
     case (I >= N) of
         true ->
             [
@@ -2539,6 +2529,7 @@ xa_air_opt_l_sbpos_rw_insts(Insts, I, N, Sb, PosM, PosV, NzV, FixV, SbLoads, Inf
                     PosV,
                     NzV,
                     FixV_1,
+                    BgV,
                     SbLoads,
                     Info,
                     al_put(FoldedB1, D0, '$alien:sym:false'),
@@ -2568,6 +2559,7 @@ xa_air_opt_l_sbpos_rw_insts(Insts, I, N, Sb, PosM, PosV, NzV, FixV, SbLoads, Inf
                         PosV,
                         NzV,
                         FixV_1,
+                        BgV,
                         SbLoads,
                         Info,
                         al_put(FoldedB1, D0, '$alien:sym:true'),
@@ -2594,6 +2586,7 @@ xa_air_opt_l_sbpos_rw_insts(Insts, I, N, Sb, PosM, PosV, NzV, FixV, SbLoads, Inf
                             PosV,
                             NzV,
                             FixV_1,
+                            BgV,
                             SbLoads,
                             Info,
                             al_put(FoldedB1, D0, '$alien:sym:true'),
@@ -2620,6 +2613,7 @@ xa_air_opt_l_sbpos_rw_insts(Insts, I, N, Sb, PosM, PosV, NzV, FixV, SbLoads, Inf
                                 PosV,
                                 NzV,
                                 FixV_1,
+                                BgV,
                                 SbLoads,
                                 Info,
                                 al_put(FoldedB1, D0, '$alien:sym:false'),
@@ -2627,52 +2621,64 @@ xa_air_opt_l_sbpos_rw_insts(Insts, I, N, Sb, PosM, PosV, NzV, FixV, SbLoads, Inf
                                 true
                             );
                             false -> case ((not (D0 =:= nil orelse D0 =:= [])) andalso
-                                (Op =:= "call.rt") andalso
-                                (is_list(Args) andalso Args =/= []) andalso
-                                (xa_air_v_op_tag(al_car(Args)) =:= 'imm-sym')) of
-                                true -> Rtn = al_str(xa_air_v_op_arg1(al_car(Args))),
-                                Nz1 = xa_air_opt_l_sbpos_rt_nz_args(Rtn, Args, ZeroM, NzV),
-                                Sb1 = case al_truthy(xa_air_opt_l_sbpos_rt_gated_p(Rtn)) of
-                                    true -> true;
-                                    false -> case al_truthy(xa_air_opt_l_sbpos_rt_pure_p(Rtn)) of
-                                        true -> Sb;
-                                        false -> nil
-                                    end
+                                al_truthy(begin
+                                    Bv = maps:get(D0, al_nth(7, Info), nil),
+                                    ((not (Bv =:= nil orelse Bv =:= [])) andalso
+                                        (maps:is_key(Bv, BgV) orelse maps:is_key(Bv, FixV_1)))
+                                end)) of
+                                true -> IsBg = maps:is_key(maps:get(D0, al_nth(7, Info), nil), BgV),
+                                Acc0_4 = case al_truthy(Chg) of
+                                    true -> Acc;
+                                    false -> xa_air_opt_gvn_prefix(Insts, 0, I, nil)
                                 end,
-                                Sl1 = case al_truthy(xa_air_opt_l_sbpos_rt_pure_p(Rtn)) of
-                                    true -> SbLoads;
-                                    false -> #{}
-                                end,
+                                Nins_4 = xa_air_opt_l_b1_fold_inst(Dsts, xa_air_inst_src(Ins), Attrs, IsBg),
                                 xa_air_opt_l_sbpos_rw_insts(
                                     Insts,
                                     al_wrap((I + 1)),
                                     N,
-                                    Sb1,
+                                    Sb,
                                     PosM,
                                     PosV,
-                                    Nz1,
+                                    NzV,
                                     FixV_1,
-                                    Sl1,
+                                    BgV,
+                                    SbLoads,
                                     Info,
-                                    FoldedB1,
-                                    case al_truthy(Chg) of
-                                        true -> al_cons(Ins, Acc);
-                                        false -> Acc
-                                    end,
-                                    Chg
+                                    al_put(FoldedB1, D0, case al_truthy(IsBg) of
+                                        true -> '$alien:sym:true';
+                                        false -> '$alien:sym:false'
+                                    end),
+                                    al_cons(Nins_4, Acc0_4),
+                                    true
                                 );
                                 false -> case ((not (D0 =:= nil orelse D0 =:= [])) andalso
-                                    al_truthy(xa_air_opt_l_sbpos_tc_sb_p(Op, Args, Attrs))) of
-                                    true -> xa_air_opt_l_sbpos_rw_insts(
+                                    (Op =:= "call.rt") andalso
+                                    (is_list(Args) andalso Args =/= []) andalso
+                                    (xa_air_v_op_tag(al_car(Args)) =:= 'imm-sym')) of
+                                    true -> Rtn = al_str(xa_air_v_op_arg1(al_car(Args))),
+                                    Nz1 = xa_air_opt_l_sbpos_rt_nz_args(Rtn, Args, ZeroM, NzV),
+                                    Sb1 = case al_truthy(xa_air_opt_l_sbpos_rt_gated_p(Rtn)) of
+                                        true -> true;
+                                        false -> case al_truthy(xa_air_opt_l_sbpos_rt_pure_p(Rtn)) of
+                                            true -> Sb;
+                                            false -> nil
+                                        end
+                                    end,
+                                    Sl1 = case al_truthy(xa_air_opt_l_sbpos_rt_pure_p(Rtn)) of
+                                        true -> SbLoads;
+                                        false -> #{}
+                                    end,
+                                    xa_air_opt_l_sbpos_rw_insts(
                                         Insts,
                                         al_wrap((I + 1)),
                                         N,
-                                        Sb,
+                                        Sb1,
                                         PosM,
                                         PosV,
-                                        NzV,
+                                        Nz1,
                                         FixV_1,
-                                        al_put(SbLoads, D0, true),
+                                        BgV,
+                                        Sl1,
                                         Info,
                                         FoldedB1,
                                         case al_truthy(Chg) of
@@ -2681,7 +2687,8 @@ xa_air_opt_l_sbpos_rw_insts(Insts, I, N, Sb, PosM, PosV, NzV, FixV, SbLoads, Inf
                                         end,
                                         Chg
                                     );
-                                    false -> case al_truthy(xa_air_opt_l_sbpos_safe_op_p(Op)) of
+                                    false -> case ((not (D0 =:= nil orelse D0 =:= [])) andalso
+                                        al_truthy(xa_air_opt_l_sbpos_tc_sb_p(Op, Args, Attrs))) of
                                         true -> xa_air_opt_l_sbpos_rw_insts(
                                             Insts,
                                             al_wrap((I + 1)),
@@ -2691,7 +2698,8 @@ xa_air_opt_l_sbpos_rw_insts(Insts, I, N, Sb, PosM, PosV, NzV, FixV, SbLoads, Inf
                                             PosV,
                                             NzV,
                                             FixV_1,
-                                            SbLoads,
+                                            BgV,
+                                            al_put(SbLoads, D0, true),
                                             Info,
                                             FoldedB1,
                                             case al_truthy(Chg) of
@@ -2700,24 +2708,46 @@ xa_air_opt_l_sbpos_rw_insts(Insts, I, N, Sb, PosM, PosV, NzV, FixV, SbLoads, Inf
                                             end,
                                             Chg
                                         );
-                                        false -> xa_air_opt_l_sbpos_rw_insts(
-                                            Insts,
-                                            al_wrap((I + 1)),
-                                            N,
-                                            nil,
-                                            PosM,
-                                            PosV,
-                                            NzV,
-                                            FixV_1,
-                                            #{},
-                                            Info,
-                                            FoldedB1,
-                                            case al_truthy(Chg) of
-                                                true -> al_cons(Ins, Acc);
-                                                false -> Acc
-                                            end,
-                                            Chg
-                                        )
+                                        false -> case al_truthy(xa_air_opt_l_sbpos_safe_op_p(Op)) of
+                                            true -> xa_air_opt_l_sbpos_rw_insts(
+                                                Insts,
+                                                al_wrap((I + 1)),
+                                                N,
+                                                Sb,
+                                                PosM,
+                                                PosV,
+                                                NzV,
+                                                FixV_1,
+                                                BgV,
+                                                SbLoads,
+                                                Info,
+                                                FoldedB1,
+                                                case al_truthy(Chg) of
+                                                    true -> al_cons(Ins, Acc);
+                                                    false -> Acc
+                                                end,
+                                                Chg
+                                            );
+                                            false -> xa_air_opt_l_sbpos_rw_insts(
+                                                Insts,
+                                                al_wrap((I + 1)),
+                                                N,
+                                                nil,
+                                                PosM,
+                                                PosV,
+                                                NzV,
+                                                FixV_1,
+                                                BgV,
+                                                #{},
+                                                Info,
+                                                FoldedB1,
+                                                case al_truthy(Chg) of
+                                                    true -> al_cons(Ins, Acc);
+                                                    false -> Acc
+                                                end,
+                                                Chg
+                                            )
+                                        end
                                     end
                                 end
                             end
@@ -2745,6 +2775,7 @@ xa_air_opt_l_sbpos_rw_rpo(Rpo, Blocks, InM, Info, FoldedB1, BlksM) ->
                 al_at(al_nth(2, St), 0),
                 al_at(al_nth(3, St), 0),
                 al_at(al_nth(4, St), 0),
+                al_at(al_nth(6, St), 0),
                 #{},
                 Info,
                 FoldedB1,

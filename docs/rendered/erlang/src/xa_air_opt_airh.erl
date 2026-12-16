@@ -525,29 +525,36 @@ xa_air_opt_h_facts_check_source(Xvar, Kf, CarcdrM, Fm) ->
         false -> Fm
     end.
 
-%% Infers an opcode's result fact, including fixnum add/sub when the range evidence rules out overflow.
+%% Infers an opcode's result fact, including `(kind f64)` on generic arithmetic over two proven `f64` operands
+%% and fixnum add/sub when range evidence rules out overflow.
 % local
-xa_air_opt_h_facts_result(SingleDst, Opstr, Args, CintM, Shr1M) ->
+xa_air_opt_h_facts_result(SingleDst, Opstr, Args, CintM, Shr1M, Fm) ->
     Pf0 = case al_truthy(SingleDst) of
         true -> xa_air_opt_h_def_proven_fact(Opstr, Args);
         false -> nil
     end,
-    case ((Pf0 =:= nil orelse Pf0 =:= []) andalso
-        al_truthy(SingleDst) andalso
-        ((Opstr =:= "h.add") orelse (Opstr =:= "h.sub")) andalso
-        (is_list(Args) andalso Args =/= []) andalso
-        al_pairp(al_cdr(Args))) of
-        true ->
-            A0 = al_nth(0, Args),
-            A1 = al_nth(1, Args),
-            case ((al_truthy(xa_air_opt_h_op_small_const_p(A0, CintM)) andalso
-                    al_truthy(xa_air_opt_h_op_shr1_p(A1, Shr1M))) orelse
-                (al_truthy(xa_air_opt_h_op_small_const_p(A1, CintM)) andalso
-                    al_truthy(xa_air_opt_h_op_shr1_p(A0, Shr1M)))) of
-                true -> "fix";
+    case ((not (Pf0 =:= nil orelse Pf0 =:= [])) orelse
+        (not al_truthy(SingleDst)) orelse
+        (not (is_list(Args) andalso Args =/= [])) orelse
+        (not al_pairp(al_cdr(Args)))) of
+        true -> Pf0;
+        false -> case ((not al_null(xa_air_h2l_gen_f64_lop(Opstr))) andalso
+            al_truthy(xa_air_opt_h_facts_satisfy_p(xa_air_opt_h_op_facts(al_nth(0, Args), Fm), "f64")) andalso
+            al_truthy(xa_air_opt_h_facts_satisfy_p(xa_air_opt_h_op_facts(al_nth(1, Args), Fm), "f64"))) of
+            true -> ["kind", "f64"];
+            false -> case ((Opstr =:= "h.add") orelse (Opstr =:= "h.sub")) of
+                true -> A0 = al_nth(0, Args),
+                A1 = al_nth(1, Args),
+                case ((al_truthy(xa_air_opt_h_op_small_const_p(A0, CintM)) andalso
+                        al_truthy(xa_air_opt_h_op_shr1_p(A1, Shr1M))) orelse
+                    (al_truthy(xa_air_opt_h_op_small_const_p(A1, CintM)) andalso
+                        al_truthy(xa_air_opt_h_op_shr1_p(A0, Shr1M)))) of
+                    true -> "fix";
+                    false -> nil
+                end;
                 false -> nil
-            end;
-        false -> Pf0
+            end
+        end
     end.
 
 %% Extends the fact map with result and successful-consumer evidence, then copies source facts through h.refine.
@@ -864,7 +871,7 @@ xa_air_opt_h_facts_insts(Insts, I, N, Fm, ChkM, CondM, CarcdrM, CintM, Shr1M, Su
                             )
                     end;
                     false -> SingleDst = ((is_list(Dsts) andalso Dsts =/= []) andalso al_null(al_cdr(Dsts))),
-                    Pf = xa_air_opt_h_facts_result(SingleDst, Opstr, Args, CintM, Shr1M),
+                    Pf = xa_air_opt_h_facts_result(SingleDst, Opstr, Args, CintM, Shr1M, Fm),
                     Nfacts_2 = case (Pf =:= nil orelse Pf =:= []) of
                         true -> Facts0;
                         false -> xa_air_opt_facts_add(Facts0, Pf)

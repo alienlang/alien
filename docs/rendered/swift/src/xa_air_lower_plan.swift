@@ -843,33 +843,7 @@ func xaAirLEmitFfiScalar(_ rtName: Any?, _ vnames: Any?, _ st: Any?) -> Any? {
         let stf = xaAirLCloseBlk(xaAirMkTerm("jump", [["blk-ref", bJoin, [["var", fwr.0]]]], nil, nil), fwr.1)
         return xaAirLEmitFfiColdJoin(rtName, vnames, bCold, bJoin, stf)
     } else if (rtName == "rt_ffi_read_i64" || rtName == "rt_ffi_read_i64_fx") {
-        let gr = xaAirLEmitFfiAddrGuard(wp, base, offv, nil, bCold, st0)
-        let bo = xaAirLEmitFfiBaseOff(nth(1, gr), nth(2, gr), nth(3, gr))
-        let raw = xaAirLEmit1(
-            "ffv",
-            "i64",
-            "l.loadx",
-            [["imm-type", "i64"], ["var", nth(0, bo)], ["var", nth(1, bo)], ["imm-i", 1], ["imm-i", 0]],
-            nth(2, bo)
-        )
-        let sh = xaAirLEmit1("ffh", "i64", "l.shl", [["var", raw.0], ["imm-i", 3]], raw.1)
-        let chk = xaAirLEmit1("ffk", "i64", "l.sar", [["var", sh.0], ["imm-i", 3]], sh.1)
-        let fits = xaAirLEmit1("ffq", "b1", "l.eq", [["var", chk.0], ["var", raw.0]], chk.1)
-        let bok = xaAirLFreshBlk("ffok_", fits.1)
-        let st1 = xaAirLCloseBlk(
-            xaAirMkTerm("br", [["var", fits.0], ["blk-ref", bok.0, nil], ["blk-ref", bCold, nil]], nil, nil),
-            bok.1
-        )
-        let fwr = xaAirLEmit1Attrs(
-            "ffx",
-            "val",
-            "l.fix.word",
-            [["var", sh.0]],
-            [["tag0", true]],
-            xaAirLOpenBlk(bok.0, nil, nil, st1)
-        )
-        let stf = xaAirLCloseBlk(xaAirMkTerm("jump", [["blk-ref", bJoin, [["var", fwr.0]]]], nil, nil), fwr.1)
-        return xaAirLEmitFfiColdJoin(rtName, vnames, bCold, bJoin, stf)
+        return xaAirLEmitFfiI64Read(rtName, wp, base, offv, vnames, bCold, bJoin, st0)
     } else if rtName == "rt_ffi_write_i64" {
         let gr = xaAirLEmitFfiAddrGuard(wp, base, offv, nil, bCold, st0)
         let vr = xaAirLEmitFfiValGuard(nth(2, vnames), nil, bCold, nth(3, gr))

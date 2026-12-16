@@ -730,7 +730,9 @@ fn xa_be_a64_rt_fixed_arity_1_g2(rt_name: Val) -> Val {
                 (rt_name == "rt_b_i32_vec_make") ||
                 (rt_name == "rt_b_i64_vec_make") ||
                 (rt_name == "rt_ffi_handle_set") ||
-                (rt_name == "rt_ffi_handle_put")) {
+                (rt_name == "rt_ffi_handle_put") ||
+                (rt_name == "rt_ffi_read_f64_u") ||
+                (rt_name == "rt_ffi_read_f32_u")) {
                 2
             } else if ((rt_name == "rt_b_f64_vec_axpy") ||
                 (rt_name == "rt_b_node_connect") ||
@@ -741,7 +743,9 @@ fn xa_be_a64_rt_fixed_arity_1_g2(rt_name: Val) -> Val {
             }
         }
         18 => {
-            if ((rt_name == "rt_b_print_err_str") ||
+            if (rt_name == "rt_ffi_err_int_ovf") {
+                0
+            } else if ((rt_name == "rt_b_print_err_str") ||
                 (rt_name == "rt_b_recv_deadline") ||
                 (rt_name == "rt_b_recv_mbox_raw") ||
                 (rt_name == "rt_b_string_length") ||
@@ -754,7 +758,9 @@ fn xa_be_a64_rt_fixed_arity_1_g2(rt_name: Val) -> Val {
                 (rt_name == "rt_b_f32_vec_scale") ||
                 (rt_name == "rt_b_f64_vec_scale") ||
                 (rt_name == "rt_b_write_elf_raw") ||
-                (rt_name == "rt_b_f64_vec_dot_u")) {
+                (rt_name == "rt_b_f64_vec_dot_u") ||
+                (rt_name == "rt_ffi_write_f64_u") ||
+                (rt_name == "rt_ffi_write_f32_u")) {
                 2
             } else if (rt_name == "rt_b_shm_ring_call") {
                 3

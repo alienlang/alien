@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 242 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 245 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -730,25 +730,26 @@ func xaAirLRccAttachDirect(names any, pm any, rset any, fnSigs any) any {
 	}
 }
 
-// True when dual entries may be built: not for an `.xao` unit (other units call its names directly), `--lib`,
+// True when dual entries may be built: not for an `.xao` unit (other units call its names directly),
 // the sandbox (its step budget counts calls), `--profile` (counters are kept per name) or `--check-contracts`.
+// `--lib` and `--lib --lib-prefix` compile one closed unit with local `xfn_*` workers while preserving boxed wrappers.
 func xaAirLDualOnP(cmod any) any {
 	op := xaCmodXcmobjpfx(cmod)
-	lp := xaCmodLibPrefix(cmod)
 	return (((op == nil) || alEqual(alLen(op), 0)) &&
-		((lp == nil) || alEqual(alLen(lp), 0)) &&
 		(xaCmodXcmprof(cmod) == nil) &&
 		(!alTruthy(xaCmodSandboxP(cmod))) &&
 		(!alTruthy(xaCmodContractsP(cmod))))
 }
 
-// True when W13-B closed-world `raw-mv` / `raw-f64-v2` promotion is enabled for `cmod`: off for `.xao`, `--lib`,
+// True when W13-B closed-world `raw-mv` / `raw-f64-v2` promotion is enabled for `cmod`: off for `.xao`, `--lib-prefix`,
 // JIT host builds, `--trace`, `--no-typecheck`, `--profile*`, `--check-contracts` and sandboxed builds.
 func xaAirW13bModeOnP(cmod any) any {
+	lp := xaCmodLibPrefix(cmod)
 	return alAnd(
 		xaAirLDualOnP(cmod),
 		func() any {
-			return ((xaCmodTraceFn(cmod) == nil) &&
+			return (((lp == nil) || alEqual(alLen(lp), 0)) &&
+				(xaCmodTraceFn(cmod) == nil) &&
 				(!alTruthy(xaCmodNoTypecheckP(cmod))) &&
 				(!alTruthy(xaAirM4bPreJitP(cmod))))
 		},
@@ -1444,10 +1445,80 @@ func xaAirLDualSyms(names any, acc any) any {
 // classes, so a cycle of definitions with fresh leaves stays fresh. When the fuel runs out every definition counts.
 // local
 func xaAirLDualSharedSet(defs any) any {
-	dn := xaAirLDualDefSet(defs, map[any]any{})
+	dn0 := xaAirLDualDefSet(defs, map[any]any{})
+	dn := xaAirLDualMarkSafeDefs(defs, dn0, map[any]any{}, dn0)
 	lk := xaAirLDualLeakMap(defs, dn, map[any]any{})
 	cls := xaAirLDualClassFix(defs, dn, lk, map[any]any{}, alWrap((alWrap((2 * xaListLen(defs))) + 4)))
 	return xaAirLDualFilter(mapKeys(cls), cls, true, map[any]any{})
+}
+
+// Collect parameter indices of `names` as a hash set (`idx -> t`) whose every occurrence in `body` is a direct unboxed
+// `f64` builtin operand (`occ == safe`, zero escapes, zero tail returns), in a single O(|names| + |body|) pass.
+// local
+func xaAirLDualPureF64Params(names any, body any, dn0 any) any {
+	tmap := xaAirLDualNameSet(names, map[any]any{})
+	if (alLen(tmap) == 0) {
+		return nil
+	} else {
+		cs := xaAirLDualCountAll(body, tmap, dn0, map[any]any{}, map[any]any{}, map[any]any{}, map[any]any{})
+		m := xaAirLDualPureF64Pick(names, alHead(cs), alTail(cs), 0, map[any]any{})
+		if (alLen(m) > 0) {
+			return m
+		} else {
+			return nil
+		}
+	}
+}
+
+// Pick indices `i` of `names` with `occ[pn] > 0` and `occ[pn] == safe[pn]` into hash map `acc`.
+// local
+func xaAirLDualPureF64Pick(names any, occ any, safe any, i any, acc any) any {
+	if (!pairp(names)) {
+		return acc
+	} else {
+		pn := alHead(names)
+		o := func() any { if stringp(pn) { return xaAirLDualCntGet(occ, pn) }; return 0 }()
+		s := func() any { if stringp(pn) { return xaAirLDualCntGet(safe, pn) }; return 0 }()
+		return xaAirLDualPureF64Pick(
+			alTail(names),
+			occ,
+			safe,
+			alWrap((i + 1)),
+			func() any { if ((o > 0) && (o == s)) { return alPut(acc, i, true) }; return acc }(),
+		)
+	}
+}
+
+// Enrich `dn` (`name -> t`) with `name -> safe-param-index-map` for unique pure/`!ffi` non-shadowed definitions that
+// consume those parameters strictly via direct unboxed `f64` builtins (so calls like `(fin? x)` never escape `x`).
+// local
+func xaAirLDualMarkSafeDefs(defs any, dn0 any, seen any, acc any) any {
+	if (defs == nil) {
+		return acc
+	} else {
+		d := alHead(defs)
+		nm := nth(0, d)
+		if (!stringp(nm)) {
+			return xaAirLDualMarkSafeDefs(alTail(defs), dn0, seen, acc)
+		} else if alTruthy(xaSbHasP(nm, seen)) {
+			return xaAirLDualMarkSafeDefs(alTail(defs), dn0, seen, xaSbPut(nm, true, acc))
+		} else if ((alEqual(nth(3, d), 0) || alEqual(nth(3, d), xaAirCapBit("ffi"))) &&
+			(!alTruthy(xaAirLDualShadowP(d)))) {
+			ps := xaAirLDualPureF64Params(
+				nth(9, d),
+				func() any { if pairp(nth(4, d)) { return nth(4, d) }; return nil }(),
+				dn0,
+			)
+			return xaAirLDualMarkSafeDefs(
+				alTail(defs),
+				dn0,
+				xaSbPut(nm, true, seen),
+				func() any { if mapp(ps) { return xaSbPut(nm, ps, acc) }; return acc }(),
+			)
+		} else {
+			return xaAirLDualMarkSafeDefs(alTail(defs), dn0, xaSbPut(nm, true, seen), acc)
+		}
+	}
 }
 
 // The definitions of `defs` whose classes those of the definitions named `ks` can depend on: those and, transitively,
@@ -1574,7 +1645,8 @@ func xaAirLDualClassRound(defs any, dn any, lk any, cls any, changed any) any {
 		new_2 := func() any {
 			if ((!stringp(nm)) || alEq(old, alSym("all"))) {
 				return old
-			} else if ((!(alEqual(nth(3, d), 0))) || alTruthy(xaAirLDualShadowP(d))) {
+			} else if ((!(alEqual(nth(3, d), 0) || alEqual(nth(3, d), xaAirCapBit("ffi")))) ||
+				alTruthy(xaAirLDualShadowP(d))) {
 				return alSym("all")
 			} else {
 				return xaAirLDualUnleaked(xaAirLDualClassP(xaAirLDualTailItems(d), dn, cls, old), xaSbGetVal(nm, lk))
@@ -1646,34 +1718,48 @@ func xaAirLDualLeakMap(defs any, dn any, acc any) any {
 	}
 }
 
-// Indices from `i` of the names of `names` with another use in the forms `body` (xa-air-l-dual-leak-map), onto `acc`.
+// Indices from `i` of the names of `names` with another use in the forms `body` (xa-air-l-dual-leak-map), onto `acc`,
+// computing `occ`, `safe`, `tailc`, and `tailargs` for all parameters in O(|names| + |body|).
 // local
 func xaAirLDualLeaky(names any, body any, dn any, i any, acc any) any {
+	tmap := xaAirLDualNameSet(names, map[any]any{})
+	if (alLen(tmap) == 0) {
+		return acc
+	} else {
+		rb := xaAirLDualCollectBinders(body, map[any]any{})
+		cs := xaAirLDualCountAll(body, tmap, dn, tmap, rb, map[any]any{}, map[any]any{})
+		tl := xaAirLDualPushLast(body, nil)
+		tc := xaAirLDualCountTailc(tl, tmap, map[any]any{})
+		ta := xaAirLDualCountTailargs(tl, tmap, dn, map[any]any{})
+		return xaAirLDualLeakyPick(names, alHead(cs), alTail(cs), tc, ta, i, acc)
+	}
+}
+
+// Collect indices from `i` where `occ[nm] != safe[nm] + tailc[nm] + tailargs[nm]`.
+// local
+func xaAirLDualLeakyPick(names any, occ any, safe any, tc any, ta any, i any, acc any) any {
 	if (!pairp(names)) {
 		return acc
 	} else {
-		return xaAirLDualLeaky(
+		nm := alHead(names)
+		leak := (stringp(nm) &&
+			(!(xaAirLDualCntGet(occ, nm) == alWrap((xaAirLDualCntGet(safe, nm) + alWrap((xaAirLDualCntGet(tc, nm) + xaAirLDualCntGet(ta, nm))))))))
+		return xaAirLDualLeakyPick(
 			alTail(names),
-			body,
-			dn,
+			occ,
+			safe,
+			tc,
+			ta,
 			alWrap((i + 1)),
-			func() any {
-				if (stringp(alHead(names)) &&
-					(!(xaAirLDualOcc(body, alHead(names), 0) == alWrap((xaAirLDualSafe(body, alHead(names), dn, 0) + alWrap((xaAirLDualTailc(xaAirLDualPushLast(body, nil), alHead(names), 0) + xaAirLDualTailargs(xaAirLDualPushLast(body, nil), alHead(names), dn, 0)))))))) {
-					return alCons(i, acc)
-				} else {
-					return acc
-				}
-			}(),
+			func() any { if alTruthy(leak) { return alCons(i, acc) }; return acc }(),
 		)
 	}
 }
 
-// Arguments that are the symbol named `n` of the calls of definitions of `dn` in the tail positions of worklist `stk`
-// that end the function (not a `cond` test or an `and`/`or` operand before the last), onto `acc`: such a call hands
-// the argument back only as its callee's class says.
+// Single-pass O(|tail|) counter for arguments in `targets` of calls to definitions of `dn` in the tail positions of
+// worklist `stk` that end the function (not a `cond` test or an `and`/`or` operand before the last), onto map `acc`.
 // local
-func xaAirLDualTailargs(stk any, n any, dn any, acc any) any {
+func xaAirLDualCountTailargs(stk any, targets any, dn any, acc any) any {
 	if (stk == nil) {
 		return acc
 	} else {
@@ -1682,46 +1768,46 @@ func xaAirLDualTailargs(stk any, n any, dn any, acc any) any {
 		h := func() any { if (pairp(e) && symbolp(alHead(e)) && (!(alHead(e) == nil))) { return alStr(alHead(e)) }; return "" }()
 		args := func() any { if pairp(e) { return alTail(e) }; return nil }()
 		if (!pairp(e)) {
-			return xaAirLDualTailargs(rem, n, dn, acc)
+			return xaAirLDualCountTailargs(rem, targets, dn, acc)
 		} else if alEqual(h, "if") {
-			return xaAirLDualTailargs(
+			return xaAirLDualCountTailargs(
 				xaAirLRccPushAll(func() any { if pairp(args) { return alTail(args) }; return nil }(), rem),
-				n,
+				targets,
 				dn,
 				acc,
 			)
 		} else if alEqual(h, "cond") {
-			return xaAirLDualTailargs(xaAirLDualBodyLasts(args, rem), n, dn, acc)
+			return xaAirLDualCountTailargs(xaAirLDualBodyLasts(args, rem), targets, dn, acc)
 		} else if alEqual(h, "case") {
-			return xaAirLDualTailargs(
+			return xaAirLDualCountTailargs(
 				xaAirLDualBodyLasts(func() any { if pairp(args) { return alTail(args) }; return nil }(), rem),
-				n,
+				targets,
 				dn,
 				acc,
 			)
 		} else if (alEqual(h, "progn") || alEqual(h, "and") || alEqual(h, "or")) {
-			return xaAirLDualTailargs(xaAirLDualPushLast(args, rem), n, dn, acc)
+			return xaAirLDualCountTailargs(xaAirLDualPushLast(args, rem), targets, dn, acc)
 		} else if (alEqual(h, "when") || alEqual(h, "unless") || alEqual(h, "let") || alEqual(h, "let*")) {
-			return xaAirLDualTailargs(
+			return xaAirLDualCountTailargs(
 				xaAirLDualPushLast(func() any { if pairp(args) { return alTail(args) }; return nil }(), rem),
-				n,
+				targets,
 				dn,
 				acc,
 			)
 		} else if (alEqual(h, "mv-let") || alEqual(h, "bind")) {
-			return xaAirLDualTailargs(
+			return xaAirLDualCountTailargs(
 				xaAirLDualPushLast(
 					func() any { if (pairp(args) && pairp(alTail(args))) { return alTail(alTail(args)) }; return nil }(),
 					rem,
 				),
-				n,
+				targets,
 				dn,
 				acc,
 			)
 		} else if alTruthy(xaSbHasP(h, dn)) {
-			return xaAirLDualTailargs(rem, n, dn, xaAirLDualOccArgs(args, n, acc))
+			return xaAirLDualCountTailargs(rem, targets, dn, xaAirLDualCountAllArgs(args, targets, acc))
 		} else {
-			return xaAirLDualTailargs(rem, n, dn, acc)
+			return xaAirLDualCountTailargs(rem, targets, dn, acc)
 		}
 	}
 }
@@ -1894,6 +1980,8 @@ func xaAirLDualFreshOpP(bn any) any {
 			alEqual(bn, "f64*") ||
 			alEqual(bn, "f64/") ||
 			alEqual(bn, "f64sqrt") ||
+			alEqual(bn, "f64-fma") ||
+			alEqual(bn, "f32-fma") ||
 			alEqual(bn, "f64-floor") ||
 			alEqual(bn, "f64-ceil") ||
 			alEqual(bn, "f64-trunc") ||
@@ -2028,31 +2116,77 @@ func xaAirLDualLetBinds(bs any, body any, star any, bd0 any, bd any, dn any) any
 	if (!pairp(bs)) {
 		return bd
 	} else {
-		b := alHead(bs)
-		n := xaAirLDualBinderName(b)
-		v := func() any {
-			if (stringp(n) &&
-				pairp(b) &&
-				pairp(alTail(b)) &&
-				(alTail(alTail(b)) == nil) &&
-				alTruthy(xaAirLDualClearP(n, xaAppendFast(alTail(bs), body), body, dn))) {
-				return alCons(alSym("let"), alCons(nth(1, b), func() any { if alTruthy(star) { return bd }; return bd0 }()))
-			} else {
-				return true
-			}
-		}()
-		return xaAirLDualLetBinds(
+		tmap := xaAirLDualLetTmap(bs, map[any]any{})
+		rb := xaAirLDualCollectBinders(xaAppendFast(bs, body), tmap)
+		cs0 := xaAirLDualCountAll(body, tmap, dn, bd, rb, map[any]any{}, map[any]any{})
+		tc0 := xaAirLDualCountTailc(xaAirLDualPushLast(body, nil), tmap, map[any]any{})
+		clrs := xaAirLDualLetClearRev(reverse(bs), tmap, dn, bd, rb, alHead(cs0), alTail(cs0), tc0, nil)
+		return xaAirLDualLetBindApply(bs, clrs, star, bd0, bd)
+	}
+}
+
+// Hash set of binder names introduced by `let`/`let*` bindings `bs`.
+// local
+func xaAirLDualLetTmap(bs any, acc any) any {
+	if (!pairp(bs)) {
+		return acc
+	} else {
+		n := xaAirLDualBinderName(alHead(bs))
+		return xaAirLDualLetTmap(
 			alTail(bs),
-			body,
-			star,
-			bd0,
-			func() any { if stringp(n) { return xaSbPut(n, v, bd) }; return bd }(),
-			dn,
+			func() any { if stringp(n) { return xaSbPut(n, true, acc) }; return acc }(),
 		)
 	}
 }
 
-// Name a binder (`name`, `(name init)` or `((name type) init)`) introduces, or nil.
+// Walk reversed `let`/`let*` bindings right-to-left in one O(|bs| + |body|) pass, returning per-binder clear flags.
+// local
+func xaAirLDualLetClearRev(rbs any, tmap any, dn any, bd any, rb any, occ any, safe any, tc any, acc any) any {
+	if (!pairp(rbs)) {
+		return acc
+	} else {
+		b := alHead(rbs)
+		n := xaAirLDualBinderName(b)
+		clr := (stringp(n) &&
+			pairp(b) &&
+			pairp(alTail(b)) &&
+			(alTail(alTail(b)) == nil) &&
+			(xaAirLDualCntGet(occ, n) == alWrap((xaAirLDualCntGet(safe, n) + xaAirLDualCntGet(tc, n)))))
+		cs1 := xaAirLDualCountAll([]any{b}, tmap, dn, bd, rb, occ, safe)
+		return xaAirLDualLetClearRev(
+			alTail(rbs),
+			tmap,
+			dn,
+			bd,
+			rb,
+			alHead(cs1),
+			alTail(cs1),
+			tc,
+			alCons(clr, acc),
+		)
+	}
+}
+
+// Apply precomputed per-binder clear flags onto `bd` in original left-to-right binding order.
+// local
+func xaAirLDualLetBindApply(bs any, clrs any, star any, bd0 any, bd any) any {
+	if (!pairp(bs)) {
+		return bd
+	} else {
+		b := alHead(bs)
+		n := xaAirLDualBinderName(b)
+		v := func() any { if alTruthy(alHead(clrs)) { return alCons(alSym("let"), alCons(nth(1, b), func() any { if alTruthy(star) { return bd }; return bd0 }())) }; return true }()
+		return xaAirLDualLetBindApply(
+			alTail(bs),
+			alTail(clrs),
+			star,
+			bd0,
+			func() any { if stringp(n) { return xaSbPut(n, v, bd) }; return bd }(),
+		)
+	}
+}
+
+// Name a binder (`name`, `(name init)` or `((name type) init)` ) introduces, or nil.
 func xaAirLDualBinderName(b any) any {
 	if stringp(b) {
 		return b
@@ -2065,68 +2199,61 @@ func xaAirLDualBinderName(b any) any {
 	}
 }
 
-// True when every occurrence of the variable named `n` in the forms `scope` (the later binders and the body) is a
-// tail result of `body` or a direct operand of an unboxed f64 builtin, so its object can leave only as the result. Any
-// other use, a rebinding included, counts against it.
+// Single-pass O(|stk|) counter for all symbol names in `targets`, returning `(occ-map . safe-map)` where `safe-map`
+// counts direct unboxed `f64` builtin operands and non-escaping `dn` helper arguments (using O(1) shadow/rebind maps).
 // local
-func xaAirLDualClearP(n any, scope any, body any, dn any) any {
-	return (xaAirLDualOcc(scope, n, 0) == alWrap((xaAirLDualSafe(scope, n, dn, 0) + xaAirLDualTailc(xaAirLDualPushLast(body, nil), n, 0))))
-}
-
-// Occurrences of the symbol named `n` anywhere in the forms of worklist `stk`, onto `acc`.
-// local
-func xaAirLDualOcc(stk any, n any, acc any) any {
+func xaAirLDualCountAll(stk any, targets any, dn any, bd any, rb any, occ any, safe any) any {
 	if (stk == nil) {
-		return acc
-	} else if pairp(alHead(stk)) {
-		return xaAirLDualOcc(xaAirLRccPushAll(alHead(stk), alTail(stk)), n, acc)
-	} else if alTruthy(xaAirLDualSymIsP(alHead(stk), n)) {
-		return xaAirLDualOcc(alTail(stk), n, alWrap((acc + 1)))
-	} else {
-		return xaAirLDualOcc(alTail(stk), n, acc)
-	}
-}
-
-// Occurrences of the symbol named `n` in the forms of worklist `stk` as a direct operand of an f64 builtin that the
-// unboxed convention consumes unboxed (xa-air-l-rcc-f64-op-class) and that neither keeps nor returns it.
-// local
-func xaAirLDualSafe(stk any, n any, dn any, acc any) any {
-	if (stk == nil) {
-		return acc
+		return alCons(occ, safe)
 	} else if (!pairp(alHead(stk))) {
-		return xaAirLDualSafe(alTail(stk), n, dn, acc)
+		s := alHead(stk)
+		nm := func() any { if (symbolp(s) && (!(s == nil))) { return alStr(s) }; return nil }()
+		return xaAirLDualCountAll(
+			alTail(stk),
+			targets,
+			dn,
+			bd,
+			rb,
+			func() any { if (stringp(nm) && alTruthy(xaSbHasP(nm, targets))) { return xaAirLDualCntInc(occ, nm) }; return occ }(),
+			safe,
+		)
 	} else {
 		e := alHead(stk)
 		hd := func() any { if (symbolp(alHead(e)) && (!(alHead(e) == nil))) { return alStr(alHead(e)) }; return nil }()
-		k := func() any { if (stringp(hd) && (!(alTruthy(xaSbHasP(hd, dn)))) && (xaAirLRccF64OpClass(xaBiName(hd), nil) > 0)) { return xaAirLDualOccArgs(alTail(e), n, 0) }; return 0 }()
-		return xaAirLDualSafe(xaAirLRccPushAll(e, alTail(stk)), n, dn, alWrap((acc + k)))
+		dv := func() any { if stringp(hd) { return xaSbGetVal(hd, dn) }; return nil }()
+		bn := func() any { if (stringp(hd) && (dv == nil)) { return xaBiName(hd) }; return nil }()
+		nsafe := func() any {
+			if (mapp(dv) && (!(alTruthy(xaSbHasP(hd, bd)))) && (!(alTruthy(xaSbHasP(hd, rb))))) {
+				return xaAirLDualCountSafeArgs(alTail(e), targets, dv, 0, safe)
+			} else if (bn == nil) {
+				return safe
+			} else if (xaAirLRccF64OpClass(bn, nil) > 0) {
+				return xaAirLDualCountAllArgs(alTail(e), targets, safe)
+			} else if ((alEqual(bn, "ffi-write-f64") ||
+					alEqual(bn, "ffi-write-f32") ||
+					alEqual(bn, "f64-vec-set") ||
+					alEqual(bn, "f32-vec-set")) &&
+				(xaListLen(e) == 4) &&
+				symbolp(nth(3, e)) &&
+				(!(nth(3, e) == nil))) {
+				an := alStr(nth(3, e))
+				if alTruthy(xaSbHasP(an, targets)) {
+					return xaAirLDualCntInc(safe, an)
+				} else {
+					return safe
+				}
+			} else {
+				return safe
+			}
+		}()
+		return xaAirLDualCountAll(xaAirLRccPushAll(e, alTail(stk)), targets, dn, bd, rb, occ, nsafe)
 	}
 }
 
-// Elements of `xs` that are the symbol named `n`, onto `acc`.
+// Single-pass O(|tail|) counter for tail results of worklist `stk` matching symbols in `targets`, onto map `acc`
+// (exact tail positions of xa-air-l-dual-tails, including `cond`/`case` test-only clauses, `and`/`or` operands, and `->>`).
 // local
-func xaAirLDualOccArgs(xs any, n any, acc any) any {
-	if (!pairp(xs)) {
-		return acc
-	} else {
-		return xaAirLDualOccArgs(
-			alTail(xs),
-			n,
-			func() any { if alTruthy(xaAirLDualSymIsP(alHead(xs), n)) { return alWrap((acc + 1)) }; return acc }(),
-		)
-	}
-}
-
-// True when `x` is the symbol named `n`.
-// local
-func xaAirLDualSymIsP(x any, n any) any {
-	return (symbolp(x) && (!(x == nil)) && alEqual(alStr(x), n))
-}
-
-// Tail results of the forms of worklist `stk` that are the symbol named `n`, onto `acc` (the tail positions of
-// xa-air-l-dual-tails).
-// local
-func xaAirLDualTailc(stk any, n any, acc any) any {
+func xaAirLDualCountTailc(stk any, targets any, acc any) any {
 	if (stk == nil) {
 		return acc
 	} else {
@@ -2135,48 +2262,49 @@ func xaAirLDualTailc(stk any, n any, acc any) any {
 		h := func() any { if (pairp(e) && symbolp(alHead(e)) && (!(alHead(e) == nil))) { return alStr(alHead(e)) }; return "" }()
 		args := func() any { if pairp(e) { return alTail(e) }; return nil }()
 		if (!pairp(e)) {
-			return xaAirLDualTailc(
+			nm := func() any { if (symbolp(e) && (!(e == nil))) { return alStr(e) }; return nil }()
+			return xaAirLDualCountTailc(
 				rem,
-				n,
-				func() any { if alTruthy(xaAirLDualSymIsP(e, n)) { return alWrap((acc + 1)) }; return acc }(),
+				targets,
+				func() any { if (stringp(nm) && alTruthy(xaSbHasP(nm, targets))) { return xaAirLDualCntInc(acc, nm) }; return acc }(),
 			)
 		} else if alEqual(h, "if") {
-			return xaAirLDualTailc(
+			return xaAirLDualCountTailc(
 				xaAirLRccPushAll(func() any { if pairp(args) { return alTail(args) }; return nil }(), rem),
-				n,
+				targets,
 				acc,
 			)
 		} else if alEqual(h, "cond") {
-			return xaAirLDualTailc(xaAirLDualClauseLasts(args, rem), n, acc)
+			return xaAirLDualCountTailc(xaAirLDualClauseLasts(args, rem), targets, acc)
 		} else if alEqual(h, "case") {
-			return xaAirLDualTailc(
+			return xaAirLDualCountTailc(
 				xaAirLDualClauseLasts(func() any { if pairp(args) { return alTail(args) }; return nil }(), rem),
-				n,
+				targets,
 				acc,
 			)
 		} else if alEqual(h, "progn") {
-			return xaAirLDualTailc(xaAirLDualPushLast(args, rem), n, acc)
+			return xaAirLDualCountTailc(xaAirLDualPushLast(args, rem), targets, acc)
 		} else if (alEqual(h, "when") || alEqual(h, "unless") || alEqual(h, "let") || alEqual(h, "let*")) {
-			return xaAirLDualTailc(
+			return xaAirLDualCountTailc(
 				xaAirLDualPushLast(func() any { if pairp(args) { return alTail(args) }; return nil }(), rem),
-				n,
+				targets,
 				acc,
 			)
 		} else if (alEqual(h, "mv-let") || alEqual(h, "bind")) {
-			return xaAirLDualTailc(
+			return xaAirLDualCountTailc(
 				xaAirLDualPushLast(
 					func() any { if (pairp(args) && pairp(alTail(args))) { return alTail(alTail(args)) }; return nil }(),
 					rem,
 				),
-				n,
+				targets,
 				acc,
 			)
 		} else if (alEqual(h, "and") || alEqual(h, "or")) {
-			return xaAirLDualTailc(xaAirLRccPushAll(args, rem), n, acc)
+			return xaAirLDualCountTailc(xaAirLRccPushAll(args, rem), targets, acc)
 		} else if (alEqual(h, "->>") && pairp(args) && (alTail(args) == nil)) {
-			return xaAirLDualTailc(alCons(alHead(args), rem), n, acc)
+			return xaAirLDualCountTailc(alCons(alHead(args), rem), targets, acc)
 		} else {
-			return xaAirLDualTailc(rem, n, acc)
+			return xaAirLDualCountTailc(rem, targets, acc)
 		}
 	}
 }

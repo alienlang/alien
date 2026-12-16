@@ -1935,80 +1935,197 @@ pub fn xa_air_rt_pal_ffi_expand(forms: Val) -> Val {
     }
 }
 
-/// Build scalar FFI read/write routines from a quoted spec table `((r|w name sz fast slow) ...)`.
+/// Build scalar FFI read/write routines from a quoted spec table `((r|w|ru|wu name sz fast slow) ...)`.
 // local
 fn xa_air_rt_pal_ffi_scalar_list(specs: Val, acc: Val) -> Val {
     if specs.is_none() {
         reverse(acc)
     } else {
         let sp = head(specs);
-        let tmpl = if al_eq(head(sp), sym("r")) {
+        let kd = head(sp);
+        let tmpl = (if al_eq(kd, sym("r")) { vec![
+            sym("routine"),
+            sym("__nm__"),
+            vec![vec![sym("pv"), sym("val")], vec![sym("offv"), sym("val")]],
+            sym("->"),
+            vec![sym("val")],
+            vec![sym("attrs"), sym("noguard")],
+            sym("__sb__"),
             vec![
-                sym("routine"),
-                sym("__nm__"),
-                vec![vec![sym("pv"), sym("val")], vec![sym("offv"), sym("val")]],
-                sym("->"),
-                vec![sym("val")],
-                vec![sym("attrs"), sym("noguard")],
-                sym("__sb__"),
+                sym("let"),
                 vec![
-                    sym("let"),
-                    vec![
-                        vec![sym("wp"), sym("i64"), vec![sym("val->i64"), sym("pv")]],
-                        vec![sym("wo"), sym("i64"), vec![sym("val->i64"), sym("offv")]]
-                    ],
-                    vec![
-                        sym("if"),
-                        vec![
-                            sym("and"),
-                            vec![sym("=="), vec![sym("and"), vec![sym("or"), sym("wp"), sym("wo")], 7], 0],
-                            vec![sym(">"), sym("wp"), 0]
-                        ],
-                        vec![
-                            sym("let"),
-                            vec![vec![sym("sum"), sym("i64"), vec![sym("+"), sym("wp"), sym("wo")]]],
-                            vec![
-                                sym("if"),
-                                vec![
-                                    sym("and"),
-                                    vec![sym(">"), sym("sum"), 0],
-                                    vec![
-                                        sym("if"),
-                                        vec![sym(">="), sym("wo"), 0],
-                                        vec![sym(">="), sym("sum"), sym("wp")],
-                                        vec![sym("<="), sym("sum"), sym("wp")]
-                                    ]
-                                ],
-                                sym("__fast__")
-                            ]
-                        ]
-                    ]
+                    vec![sym("wp"), sym("i64"), vec![sym("val->i64"), sym("pv")]],
+                    vec![sym("wo"), sym("i64"), vec![sym("val->i64"), sym("offv")]]
                 ],
                 vec![
-                    sym("let*"),
+                    sym("if"),
                     vec![
-                        vec![sym("p"), sym("i64"), vec![sym("call"), "rt_ffi_val_to_u64", sym("pv")]],
-                        vec![sym("off"), sym("i64"), vec![sym("call"), "rt_ffi_val_to_i64", sym("offv")]],
-                        vec![sym("addr"), sym("i64"), vec![sym("call"), "rt_ffi_ptr_add_raw", sym("p"), sym("off")]]
+                        sym("and"),
+                        vec![sym("=="), vec![sym("and"), vec![sym("or"), sym("wp"), sym("wo")], 7], 0],
+                        vec![sym(">"), sym("wp"), 0]
                     ],
-                    vec![sym("if"), vec![sym("=="), sym("addr"), 0], sym("__nul__")],
-                    vec![sym("call"), "rt_ffi_ptr_add_raw", sym("addr"), sym("__sz__")],
-                    sym("__slow__")
+                    vec![
+                        sym("let"),
+                        vec![vec![sym("sum"), sym("i64"), vec![sym("+"), sym("wp"), sym("wo")]]],
+                        vec![
+                            sym("if"),
+                            vec![
+                                sym("and"),
+                                vec![sym(">"), sym("sum"), 0],
+                                vec![
+                                    sym("if"),
+                                    vec![sym(">="), sym("wo"), 0],
+                                    vec![sym(">="), sym("sum"), sym("wp")],
+                                    vec![sym("<="), sym("sum"), sym("wp")]
+                                ]
+                            ],
+                            sym("__fast__")
+                        ]
+                    ]
                 ]
-            ]
-        } else {
+            ],
             vec![
-                sym("routine"),
-                sym("__nm__"),
-                vec![vec![sym("pv"), sym("val")], vec![sym("offv"), sym("val")], vec![sym("v"), sym("val")]],
-                sym("->"),
-                vec![sym("val")],
-                vec![sym("attrs"), sym("noguard")],
-                sym("__sb__"),
-                sym("__fast__"),
+                sym("let*"),
+                vec![
+                    vec![sym("p"), sym("i64"), vec![sym("call"), "rt_ffi_val_to_u64", sym("pv")]],
+                    vec![sym("off"), sym("i64"), vec![sym("call"), "rt_ffi_val_to_i64", sym("offv")]],
+                    vec![sym("addr"), sym("i64"), vec![sym("call"), "rt_ffi_ptr_add_raw", sym("p"), sym("off")]]
+                ],
+                vec![sym("if"), vec![sym("=="), sym("addr"), 0], sym("__nul__")],
+                vec![sym("call"), "rt_ffi_ptr_add_raw", sym("addr"), sym("__sz__")],
                 sym("__slow__")
             ]
-        };
+        ] } else { (if al_eq(kd, sym("ru")) { vec![
+            sym("routine"),
+            sym("__nm__"),
+            vec![vec![sym("pv"), sym("val")], vec![sym("offv"), sym("val")]],
+            sym("->"),
+            vec![sym("f64")],
+            vec![sym("attrs"), sym("noguard")],
+            vec![
+                sym("if"),
+                vec![sym("=="), vec![sym("tc-load"), sym("sandbox")], 2],
+                vec![
+                    sym("progn"),
+                    vec![sym("call-void"), "rt_ffi_sb_cap_val"],
+                    vec![sym("ret"), vec![sym("f"), 0.0]]
+                ]
+            ],
+            vec![
+                sym("let"),
+                vec![
+                    vec![sym("wp"), sym("i64"), vec![sym("val->i64"), sym("pv")]],
+                    vec![sym("wo"), sym("i64"), vec![sym("val->i64"), sym("offv")]]
+                ],
+                vec![
+                    sym("if"),
+                    vec![
+                        sym("and"),
+                        vec![sym("=="), vec![sym("and"), vec![sym("or"), sym("wp"), sym("wo")], 7], 0],
+                        vec![sym(">"), sym("wp"), 0]
+                    ],
+                    vec![
+                        sym("let"),
+                        vec![vec![sym("sum"), sym("i64"), vec![sym("+"), sym("wp"), sym("wo")]]],
+                        vec![
+                            sym("if"),
+                            vec![
+                                sym("and"),
+                                vec![sym(">"), sym("sum"), 0],
+                                vec![
+                                    sym("if"),
+                                    vec![sym(">="), sym("wo"), 0],
+                                    vec![sym(">="), sym("sum"), sym("wp")],
+                                    vec![sym("<="), sym("sum"), sym("wp")]
+                                ]
+                            ],
+                            sym("__fast__")
+                        ]
+                    ]
+                ]
+            ],
+            vec![
+                sym("let*"),
+                vec![
+                    vec![sym("p"), sym("i64"), vec![sym("call"), "rt_ffi_val_to_u64", sym("pv")]],
+                    vec![sym("off"), sym("i64"), vec![sym("call"), "rt_ffi_val_to_i64", sym("offv")]],
+                    vec![sym("addr"), sym("i64"), vec![sym("call"), "rt_ffi_ptr_add_raw", sym("p"), sym("off")]]
+                ],
+                vec![
+                    sym("if"),
+                    vec![sym("=="), sym("addr"), 0],
+                    vec![
+                        sym("progn"),
+                        vec![sym("call-void"), "rt_ffi_trap_msg", vec![sym("data"), "rt_d_ffi_null_ptr"]],
+                        vec![sym("ret"), vec![sym("f"), 0.0]]
+                    ]
+                ],
+                vec![sym("call"), "rt_ffi_ptr_add_raw", sym("addr"), sym("__sz__")],
+                sym("__slow__")
+            ]
+        ] } else { (if al_eq(kd, sym("wu")) { vec![
+            sym("routine"),
+            sym("__nm__"),
+            vec![vec![sym("pv"), sym("val")], vec![sym("offv"), sym("val")], vec![sym("x"), sym("f64")]],
+            sym("->"),
+            vec![sym("val")],
+            vec![sym("attrs"), sym("noguard")],
+            sym("__sb__"),
+            vec![
+                sym("let"),
+                vec![
+                    vec![sym("wp"), sym("i64"), vec![sym("val->i64"), sym("pv")]],
+                    vec![sym("wo"), sym("i64"), vec![sym("val->i64"), sym("offv")]]
+                ],
+                vec![
+                    sym("if"),
+                    vec![
+                        sym("and"),
+                        vec![sym("=="), vec![sym("and"), vec![sym("or"), sym("wp"), sym("wo")], 7], 0],
+                        vec![sym(">"), sym("wp"), 0]
+                    ],
+                    vec![
+                        sym("let"),
+                        vec![vec![sym("sum"), sym("i64"), vec![sym("+"), sym("wp"), sym("wo")]]],
+                        vec![
+                            sym("if"),
+                            vec![
+                                sym("and"),
+                                vec![sym(">"), sym("sum"), 0],
+                                vec![
+                                    sym("if"),
+                                    vec![sym(">="), sym("wo"), 0],
+                                    vec![sym(">="), sym("sum"), sym("wp")],
+                                    vec![sym("<="), sym("sum"), sym("wp")]
+                                ]
+                            ],
+                            sym("__fast__")
+                        ]
+                    ]
+                ]
+            ],
+            vec![
+                sym("let*"),
+                vec![
+                    vec![sym("p"), sym("i64"), vec![sym("call"), "rt_ffi_val_to_u64", sym("pv")]],
+                    vec![sym("off"), sym("i64"), vec![sym("call"), "rt_ffi_val_to_i64", sym("offv")]],
+                    vec![sym("addr"), sym("i64"), vec![sym("call"), "rt_ffi_ptr_add_raw", sym("p"), sym("off")]]
+                ],
+                vec![sym("if"), vec![sym("=="), sym("addr"), 0], sym("__nul__")],
+                vec![sym("call"), "rt_ffi_ptr_add_raw", sym("addr"), sym("__sz__")],
+                sym("__slow__")
+            ]
+        ] } else { vec![
+            sym("routine"),
+            sym("__nm__"),
+            vec![vec![sym("pv"), sym("val")], vec![sym("offv"), sym("val")], vec![sym("v"), sym("val")]],
+            sym("->"),
+            vec![sym("val")],
+            vec![sym("attrs"), sym("noguard")],
+            sym("__sb__"),
+            sym("__fast__"),
+            sym("__slow__")
+        ] }) }) });
         let r = xa_air_rt_pal_ffi_sub(tmpl, vec![
             cons(sym("__nm__"), nth(1, sp)),
             cons(sym("__sz__"), nth(2, sp)),
@@ -2276,18 +2393,28 @@ fn xa_air_rt_pal_ffi_wide_scalars() -> Val {
             ]
         ],
         vec![
-            sym("r"),
-            "rt_ffi_read_f64",
+            sym("ru"),
+            "rt_ffi_read_f64_u",
             8,
             vec![
-                sym("tailcall"),
-                "rt_f64_box",
+                sym("ret"),
                 vec![sym("load"), sym("f64"), vec![sym("i64->ptr"), vec![sym("sar"), sym("sum"), 3]], 0]
             ],
+            vec![sym("ret"), vec![sym("load"), sym("f64"), vec![sym("i64->ptr"), sym("addr")], 0]]
+        ],
+        vec![
+            sym("wu"),
+            "rt_ffi_write_f64_u",
+            8,
             vec![
-                sym("let"),
-                vec![vec![sym("x"), sym("f64"), vec![sym("load"), sym("f64"), vec![sym("i64->ptr"), sym("addr")], 0]]],
-                vec![sym("tailcall"), "rt_f64_box", sym("x")]
+                sym("progn"),
+                vec![sym("store"), sym("f64"), vec![sym("i64->ptr"), vec![sym("sar"), sym("sum"), 3]], 0, sym("x")],
+                vec![sym("ret"), vec![None]]
+            ],
+            vec![
+                sym("progn"),
+                vec![sym("store"), sym("f64"), vec![sym("i64->ptr"), sym("addr")], 0, sym("x")],
+                vec![sym("ret"), vec![None]]
             ]
         ],
         vec![
@@ -2650,7 +2777,27 @@ fn xa_air_rt_pal_ffi_wide_scalars() -> Val {
                 vec![sym("ret"), vec![None]]
             ]
         ]
-    ], None)
+    ], vec![
+        vec![
+            sym("routine"),
+            "rt_ffi_read_f64",
+            vec![vec![sym("pv"), sym("val")], vec![sym("offv"), sym("val")]],
+            sym("->"),
+            vec![sym("val")],
+            vec![sym("attrs"), sym("noguard")],
+            vec![sym("tailcall"), "rt_f64_box", vec![sym("call"), "rt_ffi_read_f64_u", sym("pv"), sym("offv")]]
+        ],
+        vec![
+            sym("routine"),
+            "rt_ffi_err_int_ovf",
+            None,
+            sym("->"),
+            vec![sym("val")],
+            vec![sym("attrs"), sym("noguard")],
+            vec![sym("call-void"), "rt_ffi_trap_msg", vec![sym("data"), "rt_d_ffi_int_ovf"]],
+            vec![sym("ret"), vec![None]]
+        ]
+    ])
 }
 
 /// Secret key storage outside the moving GC heap: a page-aligned anonymous mapping excluded from core dumps and
@@ -9629,21 +9776,46 @@ fn xa_air_rt_pal_ffi_write_i64_dec_routines() -> Val {
 fn xa_air_rt_pal_ffi_be_f32_routines() -> Val {
     xa_air_rt_pal_ffi_scalar_list(vec![
         vec![
-            sym("r"),
-            "rt_ffi_read_f32",
+            sym("ru"),
+            "rt_ffi_read_f32_u",
             4,
             vec![
-                sym("tailcall"),
-                "rt_f64_box",
+                sym("ret"),
                 vec![
                     sym("f32->f64"),
                     vec![sym("load"), sym("f32"), vec![sym("i64->ptr"), vec![sym("sar"), sym("sum"), 3]], 0]
                 ]
             ],
             vec![
-                sym("tailcall"),
-                "rt_f64_box",
+                sym("ret"),
                 vec![sym("f32->f64"), vec![sym("load"), sym("f32"), vec![sym("i64->ptr"), sym("addr")], 0]]
+            ]
+        ],
+        vec![
+            sym("wu"),
+            "rt_ffi_write_f32_u",
+            4,
+            vec![
+                sym("progn"),
+                vec![
+                    sym("store"),
+                    sym("f32"),
+                    vec![sym("i64->ptr"), vec![sym("sar"), sym("sum"), 3]],
+                    0,
+                    vec![sym("f64->f32"), sym("x")]
+                ],
+                vec![sym("ret"), vec![None]]
+            ],
+            vec![
+                sym("progn"),
+                vec![
+                    sym("store"),
+                    sym("f32"),
+                    vec![sym("i64->ptr"), sym("addr")],
+                    0,
+                    vec![sym("f64->f32"), sym("x")]
+                ],
+                vec![sym("ret"), vec![None]]
             ]
         ],
         vec![
@@ -9927,7 +10099,17 @@ fn xa_air_rt_pal_ffi_be_f32_routines() -> Val {
                 vec![sym("ret"), vec![None]]
             ]
         ]
-    ], None)
+    ], vec![
+        vec![
+            sym("routine"),
+            "rt_ffi_read_f32",
+            vec![vec![sym("pv"), sym("val")], vec![sym("offv"), sym("val")]],
+            sym("->"),
+            vec![sym("val")],
+            vec![sym("attrs"), sym("noguard")],
+            vec![sym("tailcall"), "rt_f64_box", vec![sym("call"), "rt_ffi_read_f32_u", sym("pv"), sym("offv")]]
+        ]
+    ])
 }
 
 /// Scan routines for foreign-memory JSON parsing, copy-at, memeq, and LEB128/ZigZag codecs.

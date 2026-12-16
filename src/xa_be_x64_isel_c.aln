@@ -268,10 +268,14 @@
        (cond
          ((and (equal dty "f64") (fx>= (xa-be-x64-op-xmm-id d0-xloc) 0)
                (or (eq (xa-air-v-op-tag src-op) 'imm-i) (eq (xa-air-v-op-tag src-op) 'imm-f)))
-          ;; +0.0 uses dependency-breaking pxor; non-zero f64 constants share deduplicated RIP-relative pool entries.
+          ;; +0.0 uses dependency-breaking pxor; leaf clones materialize non-zero bits via r11+movq (zero pool data),
+          ;; while ordinary functions share deduplicated RIP-relative pool entries.
           (let* ((a1 (xa-air-v-op-arg1 src-op))
-                 (bits (if (eq (xa-air-v-op-tag src-op) 'imm-f) (xa-be-a64-imm-f-bits a1) a1)))
-            (xa-be-x64-emit-f64-bits-xmm bits (xa-be-x64-op-xmm-id d0-xloc) st)))
+                 (bits (if (eq (xa-air-v-op-tag src-op) 'imm-f) (xa-be-a64-imm-f-bits a1) a1))
+                 (dx (xa-be-x64-op-xmm-id d0-xloc)))
+            (if (and (not (equal bits 0)) (mapp data-map) (has data-map 'xa-leaf-clone-ctx))
+              (->> st (xa-be-x64-emit (list 4 11 bits)) (xa-be-x64-emit (list 79 dx 11)))
+              (xa-be-x64-emit-f64-bits-xmm bits dx st))))
          ((and (equal dty "f32") (eq (xa-air-v-op-tag src-op) 'imm-f))
           (let* ((dx (xa-be-x64-op-xmm-id d0-xloc))
                  (tx (if (fx>= dx 0) dx (xa-be-x64-pick-xmm-temp fr nil)))
@@ -1362,20 +1366,20 @@
           (let* ((sn (xa-air-v-dst-name (car p2d)))
                  (p1a (xa-air-inst-args prev1))
                  (p2a (xa-air-inst-args prev2))
-                 (mi (if (not (equal (xa-be-x64-use-cnt use-cnt-m sn) 1))
-                       nil
-                       (cond
-                         ((and (equal p2op "l.shr")
-                               (or (and (eq (xa-air-v-op-tag (nth 0 p1a)) 'var) (equal (xa-air-v-op-arg1 (nth 0 p1a)) sn) (equal (nth 1 p1a) '(imm-i 1)))
-                                   (and (eq (xa-air-v-op-tag (nth 1 p1a)) 'var) (equal (xa-air-v-op-arg1 (nth 1 p1a)) sn) (equal (nth 0 p1a) '(imm-i 1)))))
-                          (cons (nth 0 p2a) (nth 1 p2a)))
-                         ((and (equal p2op "l.shl") (equal (nth 0 p2a) '(imm-i 1))
-                               (eq (xa-air-v-op-tag (nth 0 p1a)) 'var) (equal (xa-air-v-op-arg1 (nth 0 p1a)) sn))
-                          (cons (nth 1 p1a) (nth 1 p2a)))
-                         ((and (equal p2op "l.shl") (equal (nth 0 p2a) '(imm-i 1))
-                               (eq (xa-air-v-op-tag (nth 1 p1a)) 'var) (equal (xa-air-v-op-arg1 (nth 1 p1a)) sn))
-                          (cons (nth 0 p1a) (nth 1 p2a)))
-                         (t nil)))))
+                 (mi
+                   (cond
+                     ((not (equal (xa-be-x64-use-cnt use-cnt-m sn) 1)) nil)
+                     ((and (equal p2op "l.shr")
+                           (or (and (eq (xa-air-v-op-tag (nth 0 p1a)) 'var) (equal (xa-air-v-op-arg1 (nth 0 p1a)) sn) (equal (nth 1 p1a) '(imm-i 1)))
+                               (and (eq (xa-air-v-op-tag (nth 1 p1a)) 'var) (equal (xa-air-v-op-arg1 (nth 1 p1a)) sn) (equal (nth 0 p1a) '(imm-i 1)))))
+                      (cons (nth 0 p2a) (nth 1 p2a)))
+                     ((and (equal p2op "l.shl") (equal (nth 0 p2a) '(imm-i 1))
+                           (eq (xa-air-v-op-tag (nth 0 p1a)) 'var) (equal (xa-air-v-op-arg1 (nth 0 p1a)) sn))
+                      (cons (nth 1 p1a) (nth 1 p2a)))
+                     ((and (equal p2op "l.shl") (equal (nth 0 p2a) '(imm-i 1))
+                           (eq (xa-air-v-op-tag (nth 1 p1a)) 'var) (equal (xa-air-v-op-arg1 (nth 1 p1a)) sn))
+                      (cons (nth 0 p1a) (nth 1 p2a)))
+                     (t nil))))
             (if (or (null mi) (not (eq (xa-air-v-op-tag (cdr mi)) 'var)))
               nil
               (let* ((mop (car mi)) (iop (cdr mi))

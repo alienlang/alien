@@ -845,48 +845,60 @@ template <typename C> inline auto al_reverse(const C& xs) {
       al_equal(op, "l.alloc"),
       [&]() -> AlVal {
         return al_or(
-          (al_equal(rs, "rt_b_u8_vec_make") ||
-            al_equal(rs, "rt_b_i32_vec_make") ||
-            al_equal(rs, "rt_b_i64_vec_make") ||
-            al_equal(rs, "rt_b_f64_vec_make")),
+          al_equal(rs, "rt_b_u8_vec_make"),
           [&]() -> AlVal {
             return al_or(
-              xa_be_leaf_rw_r17_sym_p(rs),
+              al_equal(rs, "rt_b_i32_vec_make"),
               [&]() -> AlVal {
-                return al_and(
-                  has_bigs,
+                return al_or(
+                  al_equal(rs, "rt_b_i64_vec_make"),
                   [&]() -> AlVal {
                     return al_or(
-                      al_and(
-                        al_is_pair(a0),
-                        [&]() -> AlVal {
-                          return al_and(
-                            al_eq(al_head(a0), al_sym("imm-data")),
-                            [&]() -> AlVal {
-                              return [&]() -> AlVal {
-                                const auto bv = al_get(al_get(ref, "bigs"), al_str(al_nth(int64_t{1}, a0)));
-                                return (al_is_int(bv) &&
-                                  (bv >= int64_t{-9223372036854775807LL-1}) &&
-                                  (bv <= al_big_int("18446744073709551615")));
-                              }();
-                            }
-                          );
-                        }
-                      ),
+                      al_equal(rs, "rt_b_f64_vec_make"),
                       [&]() -> AlVal {
-                        return al_and(
-                          (al_equal(rs, "rt_div2") ||
-                            al_equal(rs, "rt_sub2") ||
-                            al_equal(rs, "rt_mul2") ||
-                            al_equal(rs, "rt_add2")),
+                        return al_or(
+                          xa_be_leaf_rw_r17_sym_p(rs),
                           [&]() -> AlVal {
                             return al_and(
-                              (xa_list_len(xa_air_inst_args(i)) == int64_t{3}),
+                              has_bigs,
                               [&]() -> AlVal {
                                 return al_or(
-                                  xa_be_leaf_rw_r5u64a_big(ref, xa_be_leaf_rw_vname(xa_be_leaf_rw_arg(i, int64_t{1}))),
+                                  al_and(
+                                    al_is_pair(a0),
+                                    [&]() -> AlVal {
+                                      return al_and(
+                                        al_eq(al_head(a0), al_sym("imm-data")),
+                                        [&]() -> AlVal {
+                                          return [&]() -> AlVal {
+                                            const auto bv = al_get(al_get(ref, "bigs"), al_str(al_nth(int64_t{1}, a0)));
+                                            return (al_is_int(bv) &&
+                                              (bv >= int64_t{-9223372036854775807LL-1}) &&
+                                              (bv <= al_big_int("18446744073709551615")));
+                                          }();
+                                        }
+                                      );
+                                    }
+                                  ),
                                   [&]() -> AlVal {
-                                    return xa_be_leaf_rw_r5u64a_big(ref, xa_be_leaf_rw_vname(xa_be_leaf_rw_arg(i, int64_t{2})));
+                                    return al_and(
+                                      (al_equal(rs, "rt_div2") ||
+                                        al_equal(rs, "rt_sub2") ||
+                                        al_equal(rs, "rt_mul2") ||
+                                        al_equal(rs, "rt_add2")),
+                                      [&]() -> AlVal {
+                                        return al_and(
+                                          (xa_list_len(xa_air_inst_args(i)) == int64_t{3}),
+                                          [&]() -> AlVal {
+                                            return al_or(
+                                              xa_be_leaf_rw_r5u64a_big(ref, xa_be_leaf_rw_vname(xa_be_leaf_rw_arg(i, int64_t{1}))),
+                                              [&]() -> AlVal {
+                                                return xa_be_leaf_rw_r5u64a_big(ref, xa_be_leaf_rw_vname(xa_be_leaf_rw_arg(i, int64_t{2})));
+                                              }
+                                            );
+                                          }
+                                        );
+                                      }
+                                    );
                                   }
                                 );
                               }
@@ -1032,7 +1044,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
   if (!(al_truthy(xa_be_leaf_ub_has_rtsym_p(
     ref,
     al_get(ref, "order"),
-    sexp("rt_ffi_read_i64", "rt_ffi_read_u64_be")
+    sexp("rt_ffi_read_i64", "rt_ffi_read_u64_be", "rt_i64_to_val")
   )))) {
     return nullptr;
   } else {
@@ -1813,7 +1825,15 @@ template <typename C> inline auto al_reverse(const C& xs) {
     )
   );
   const auto s8 = al_if((al_truthy(has_sa) && al_truthy(al_nth(int64_t{2}, s7))), [&]() { return s7; }, [&]() { return xa_be_leaf_ub_bail_step(s7, r); });
-  return s8;
+  if (((r == int64_t{1}) || al_truthy(al_nth(int64_t{2}, s8))) &&
+    al_is_pair(xa_be_leaf_rw_pending_f64(
+      al_nth(int64_t{0}, s8),
+      al_get(al_nth(int64_t{0}, s8), "params")
+    ))) {
+    return xa_be_leaf_ub_try(s8, al_list(r, al_sym("r11f")));
+  } else {
+    return s8;
+  }
 }
 
 /// Candidate jump blocks whose target has incoming pred-count == 1 (bottom-up over block order).

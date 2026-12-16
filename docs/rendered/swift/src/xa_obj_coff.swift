@@ -1564,7 +1564,7 @@ func xaBeX64LeafPureDefP(_ ins: Any?, _ r: Any?) -> Any? {
         return nil
     } else if (xaBeX64LeafInP(op, [4, 16, 80])) != nil {
         return true
-    } else if (xaBeX64LeafInP(op, [1, 2, 14, 38, 56, 77, 135, 143, 245])) != nil {
+    } else if (xaBeX64LeafInP(op, [1, 2, 14, 38, 56, 77, 135, 143, 245, 261])) != nil {
         return !(nth(2, ins) == r)
     } else if (xaBeX64LeafInP(op, [40, 42, 44, 120, 148, 187, 246, 247])) != nil {
         return (!(nth(2, ins) == r) && !(nth(3, ins) == r))

@@ -220,10 +220,10 @@ int main(void) {
     (void)xa_lf_slow_w4e_aligned_tier1(0, 0, 0, 0);
     i64 pos = 77, neg = -77;
     CHECK(w4e_u64_rd_neg(&pos, 3) == 77 && w4e_u64_rd_neg(0, 9) == 9);
-    CHECK(w4e_u64_rd_neg(&neg, 3) == 0 && alien_last_error() != 0);
+    CHECK(w4e_u64_rd_neg(&neg, 3) == ~0ul && alien_last_error() != 0);
     (void)xa_lf_slow_w4e_aligned_tier1(0, 0, 0, 0);
     CHECK(w4e_u64_rd_s(&pos) == 77 && alien_last_error() == 0 && w4e_u64_rd_s(0) == 0);
-    CHECK(w4e_u64_rd_s(&neg) == 0 && alien_last_error() != 0);
+    CHECK(w4e_u64_rd_s(&neg) == ~0ul && alien_last_error() != 0);
     (void)xa_lf_slow_w4e_aligned_tier1(0, 0, 0, 0);
   }
 

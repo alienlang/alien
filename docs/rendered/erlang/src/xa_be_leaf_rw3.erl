@@ -19,7 +19,9 @@ xa_be_leaf_rw_r3_cold_call(Ref, Cb) ->
     end,
     case ((is_list(Ci) andalso Ci =/= []) andalso
         al_null(al_cdr(Ci)) andalso
-        (xa_list_len(xa_air_inst_args(al_car(Ci))) =:= 3)) of
+        ((xa_list_len(xa_air_inst_args(al_car(Ci))) =:= 3) orelse
+            ((xa_list_len(xa_air_inst_args(al_car(Ci))) =:= 2) andalso
+                (xa_be_leaf_rw_rt_sym(al_car(Ci)) =:= "rt_i64_to_val")))) of
         true -> al_car(Ci);
         false -> case ((is_list(Ci) andalso Ci =/= []) andalso
             al_pairp(al_cdr(Ci)) andalso
@@ -152,7 +154,9 @@ end);
     end,
     case (al_truthy(Ln) andalso
         al_truthy(Call) andalso
-        ((Sym =:= "rt_ffi_read_i64") orelse (Sym =:= "rt_ffi_read_u64_be")) andalso
+        ((Sym =:= "rt_ffi_read_i64") orelse
+            (Sym =:= "rt_ffi_read_u64_be") orelse
+            (Sym =:= "rt_i64_to_val")) andalso
         al_truthy(xa_be_leaf_rw_single_entry_p(Ref, On, Ln, 1)) andalso
         al_truthy(xa_be_leaf_rw_single_entry_p(Ref, Cn, Ln, 2)) andalso
         (xa_be_leaf_rw_jump_tgt(xa_be_leaf_rb_term(Cb), xa_be_leaf_rw_d0(Call)) =:= Jn)) of
@@ -162,7 +166,12 @@ end);
 
 %% Match the load block ln, the exact pure `ffok_` arm on, the fits test and the load/address/endian flow.
 xa_be_leaf_rw_r3_match_load(Ref, Jn, Ln, On, Cn, Sym, Call) ->
-    SignedP = (Sym =:= "rt_ffi_read_i64"),
+    BoxP = (Sym =:= "rt_i64_to_val"),
+    SignedP = case BoxP of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            (Sym =:= "rt_ffi_read_i64")
+    end,
     Lb = xa_be_leaf_rw_blk(Ref, Ln),
     Lta = xa_air_term_args(xa_be_leaf_rb_term(Lb)),
     Fits = case (xa_be_leaf_rw_top(Lb) =:= "br") of
@@ -198,8 +207,17 @@ xa_be_leaf_rw_r3_match_load(Ref, Jn, Ln, On, Cn, Sym, Call) ->
             end
         end
     end,
+    BoxOk = case (not al_truthy(BoxP)) of
+        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+        _ ->
+            case al_truthy(W) of
+                true ->
+                    xa_be_leaf_rw_var_p(xa_be_leaf_rw_arg(Call, 1), W);
+                false -> nil
+            end
+    end,
     U64ArmOk = case SignedP of
-        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
         _ ->
             case al_truthy(X) of
                 true ->
@@ -210,12 +228,33 @@ xa_be_leaf_rw_r3_match_load(Ref, Jn, Ln, On, Cn, Sym, Call) ->
     case (al_truthy(X) andalso
         al_truthy(W) andalso
         al_truthy(Ld) andalso
+        al_truthy(BoxOk) andalso
         al_truthy(U64ArmOk) andalso
         al_truthy(xa_be_leaf_rw_jump_tgt(xa_be_leaf_rb_term(Ob), X)) andalso
         (xa_be_leaf_rw_jump_tgt(xa_be_leaf_rb_term(Ob), X) =:= Jn) andalso
         al_null(al_nth(2, al_nth(1, Lta))) andalso
         al_null(al_nth(2, al_nth(2, Lta)))) of
-        true -> [Ln, On, Cn, Sym, W, Ld, Fits, xa_be_leaf_rw_arg(Call, 1), xa_be_leaf_rw_arg(Call, 2)];
+        true ->
+            [
+                Ln,
+                On,
+                Cn,
+                case al_truthy(BoxP) of
+                    true -> "rt_ffi_read_i64";
+                    false -> Sym
+                end,
+                W,
+                Ld,
+                Fits,
+                case al_truthy(BoxP) of
+                    true -> 'raw-box';
+                    false -> xa_be_leaf_rw_arg(Call, 1)
+                end,
+                case al_truthy(BoxP) of
+                    true -> nil;
+                    false -> xa_be_leaf_rw_arg(Call, 2)
+                end
+            ];
         false -> nil
     end.
 
@@ -478,18 +517,18 @@ xa_be_leaf_rw_addr_safe_p(Ref, An, Lbn, Ad, Pv, Ov) ->
         false -> nil
     end.
 
-%% Nontrapping-read proof (N1)-(N3) at the load block (N0 is Invariant I1).
+%% Nontrapping-read proof (N1)-(N3) at the load block (N0 is Invariant I1). When the cold arm is a pure
+%% `rt_i64_to_val(w)` boxing of the already-loaded word (`'raw-box`), no memory re-read occurs and verifying the
+%% FFI load provenance is sufficient.
 xa_be_leaf_rw_r3_safe_p(Ref, An, M) ->
     Ld = al_nth(5, M),
-    Lbn = al_car(xa_be_leaf_rw_def(Ref, Ld)),
-    xa_be_leaf_rw_addr_safe_p(
-        Ref,
-        An,
-        Lbn,
-        xa_be_leaf_rw_load_addr(Ref, Ld),
-        al_nth(7, M),
-        al_nth(8, M)
-    ).
+    Ad = xa_be_leaf_rw_load_addr(Ref, Ld),
+    case (al_nth(7, M) =:= 'raw-box') of
+        true -> (not (Ad =:= nil orelse Ad =:= []));
+        false ->
+            Lbn = al_car(xa_be_leaf_rw_def(Ref, Ld)),
+            xa_be_leaf_rw_addr_safe_p(Ref, An, Lbn, Ad, al_nth(7, M), al_nth(8, M))
+    end.
 
 %% True when some `(= s (l.add a b))` with a congruent to the base word and b congruent to the offset word (or the
 %% immediate 8n), defined in a block that DOMINATES the load block, has `S(s) lo > 0` at the load block (a surviving

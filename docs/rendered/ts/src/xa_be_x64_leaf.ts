@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 232 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 233 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -4528,26 +4528,51 @@ export function xaX64MediaLeafIr(fname: unknown): unknown {
   }
 }
 
-/** Shift every numeric local label (0=label, 5=jcc, 7=jmp) in a media leaf IR by `base` so labels stay unique across chunks. */
+/** Validate numeric local label `n` lies inside `[0, lim)` for `x64-hw-leaf` `fname` and shift by `base`. */
 // local
-function xaMdRebaseLbls(ir: unknown, base: unknown, acc: unknown): unknown {
+function xaMdRebaseNum(n: unknown, base: unknown, lim: unknown, fname: unknown): unknown {
+  if (((n < 0n) || (n >= lim))) {
+    throw new Error(("xa-x64-compile-media-leaf: label " + (al_str(n) + (" out of reserved range in " + fname))));
+  } else {
+    return al_wrap((base + n));
+  }
+}
+
+/**
+ * Shift every numeric local label (0=label, 5=jcc, 6=jcc-s, 7=jmp, 8=jmp-s, 9=call) in a media leaf IR by `base`,
+ * rejecting out-of-range numeric labels (`[0, lim)`) and duplicate label definitions inside the leaf.
+ */
+export function xaMdRebaseLbls(ir: unknown, base: unknown, lim: unknown, fname: unknown, seen: unknown, acc: unknown): unknown {
   if ((ir === null)) {
     return reverse(acc);
   } else {
     const ins = head(ir);
     const op = head(ins);
-    const ni = ((((op === 0n) || (op === 7n)) && numberp(nth(1n, ins))) ? [op, al_wrap((base + nth(1n, ins)))] : (((op === 5n) && numberp(nth(2n, ins))) ? [op, nth(1n, ins), al_wrap((base + nth(2n, ins)))] : ins));
-    return xaMdRebaseLbls(tail(ir), base, cons(ni, acc));
+    const seen1 = (
+      (op === 0n)
+        ? (() => {
+          const lbl = nth(1n, ins);
+          if (((!(seen === null)) && seen.has(lbl))) {
+            throw new Error(("xa-x64-compile-media-leaf: duplicate label " + (al_str(lbl) + (" in " + fname))));
+          } else {
+            return mapPut(((seen === null) ? new Map() : seen), lbl, true);
+          }
+        })()
+        : seen
+    );
+    const ni = ((((op === 0n) || (op === 7n) || (op === 8n) || (op === 9n)) && numberp(nth(1n, ins))) ? [op, xaMdRebaseNum(nth(1n, ins), base, lim, fname)] : ((((op === 5n) || (op === 6n)) && numberp(nth(2n, ins))) ? [op, nth(1n, ins), xaMdRebaseNum(nth(2n, ins), base, lim, fname)] : ins));
+    return xaMdRebaseLbls(tail(ir), base, lim, fname, seen1, cons(ni, acc));
   }
 }
 
 /** Compile one `x64-hw-leaf` media routine, reserving 2048 unique numeric labels in `cmod` so XAO and .o bundles never collide. */
 export function xaX64CompileMediaLeaf(fname: unknown, cmod: unknown): unknown {
-  const bl = xaBeX64ReserveBlkLbls(2048n, cmod);
+  const lim = 2048n;
+  const bl = xaBeX64ReserveBlkLbls(lim, cmod);
   const base = head(bl);
   const cmod2 = tail(bl);
   const cmod3 = (al_equal(fname, "rt_r5_vp8_lpf_hw") ? xaR5xVp8P4ShufData(cmod2) : cmod2);
-  const ir = xaMdRebaseLbls(xaX64MediaLeafIr(fname), base, null);
+  const ir = xaMdRebaseLbls(xaX64MediaLeafIr(fname), base, lim, fname, new Map(), null);
   return xaAirOk([ir, cmod3, [0n, 0n, 0n, sym("fast"), [null, 0n, true, 0n]]]);
 }
 

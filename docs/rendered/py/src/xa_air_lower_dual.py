@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 242 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 245 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -444,34 +444,35 @@ def xa_air_l_rcc_attach_direct(names, pm, rset, fn_sigs):
                 fn_sigs
             ))
 
-# True when dual entries may be built: not for an `.xao` unit (other units call its names directly), `--lib`,
+# True when dual entries may be built: not for an `.xao` unit (other units call its names directly),
 # the sandbox (its step budget counts calls), `--profile` (counters are kept per name) or `--check-contracts`.
+# `--lib` and `--lib --lib-prefix` compile one closed unit with local `xfn_*` workers while preserving boxed wrappers.
 def xa_air_l_dual_on_p(cmod):
     op = xa_cmod_xcmobjpfx(cmod)
-    lp = xa_cmod_lib_prefix(cmod)
     return (
         (al_bool((op is None)) or al_equal(al_len(op), 0)) and
         (
-            (al_bool((lp is None)) or al_equal(al_len(lp), 0)) and
+            al_bool((xa_cmod_xcmprof(cmod) is None)) and
             (
-                al_bool((xa_cmod_xcmprof(cmod) is None)) and
-                (
-                    al_bool((not al_truthy(xa_cmod_sandbox_p(cmod)))) and
-                    al_bool((not al_truthy(xa_cmod_contracts_p(cmod))))
-                )
+                al_bool((not al_truthy(xa_cmod_sandbox_p(cmod)))) and
+                al_bool((not al_truthy(xa_cmod_contracts_p(cmod))))
             )
         )
     )
 
-# True when W13-B closed-world `raw-mv` / `raw-f64-v2` promotion is enabled for `cmod`: off for `.xao`, `--lib`,
+# True when W13-B closed-world `raw-mv` / `raw-f64-v2` promotion is enabled for `cmod`: off for `.xao`, `--lib-prefix`,
 # JIT host builds, `--trace`, `--no-typecheck`, `--profile*`, `--check-contracts` and sandboxed builds.
 def xa_air_w13b_mode_on_p(cmod):
+    lp = xa_cmod_lib_prefix(cmod)
     return (
         (
-            al_bool((xa_cmod_trace_fn(cmod) is None)) and
+            (al_bool((lp is None)) or al_equal(al_len(lp), 0)) and
             (
-                al_bool((not al_truthy(xa_cmod_no_typecheck_p(cmod)))) and
-                al_bool((not al_truthy(xa_air_m4b_pre_jit_p(cmod))))
+                al_bool((xa_cmod_trace_fn(cmod) is None)) and
+                (
+                    al_bool((not al_truthy(xa_cmod_no_typecheck_p(cmod)))) and
+                    al_bool((not al_truthy(xa_air_m4b_pre_jit_p(cmod))))
+                )
             )
         )
         if al_truthy(xa_air_l_dual_on_p(cmod))
@@ -1009,10 +1010,57 @@ def xa_air_l_dual_syms(names, acc):
 # classes, so a cycle of definitions with fresh leaves stays fresh. When the fuel runs out every definition counts.
 # local
 def xa_air_l_dual_shared_set(defs):
-    dn = xa_air_l_dual_def_set(defs, {})
+    dn0 = xa_air_l_dual_def_set(defs, {})
+    dn = xa_air_l_dual_mark_safe_defs(defs, dn0, {}, dn0)
     lk = xa_air_l_dual_leak_map(defs, dn, {})
     cls = xa_air_l_dual_class_fix(defs, dn, lk, {}, al_wrap((al_wrap((2 * xa_list_len(defs))) + 4)))
     return xa_air_l_dual_filter(map_keys(cls), cls, True, {})
+
+# Collect parameter indices of `names` as a hash set (`idx -> t`) whose every occurrence in `body` is a direct unboxed
+# `f64` builtin operand (`occ == safe`, zero escapes, zero tail returns), in a single O(|names| + |body|) pass.
+# local
+def xa_air_l_dual_pure_f64_params(names, body, dn0):
+    tmap = xa_air_l_dual_name_set(names, {})
+    if al_num_eq(al_len(tmap), 0):
+        return None
+    else:
+        cs = xa_air_l_dual_count_all(body, tmap, dn0, {}, {}, {}, {})
+        m = xa_air_l_dual_pure_f64_pick(names, head(cs), tail(cs), 0, {})
+        if (al_len(m) > 0):
+            return m
+        else:
+            return None
+
+# Pick indices `i` of `names` with `occ[pn] > 0` and `occ[pn] == safe[pn]` into hash map `acc`.
+# local
+def xa_air_l_dual_pure_f64_pick(names, occ, safe, i, acc):
+    if (not pairp(names)):
+        return acc
+    else:
+        pn = head(names)
+        o = (xa_air_l_dual_cnt_get(occ, pn) if stringp(pn) else 0)
+        s = (xa_air_l_dual_cnt_get(safe, pn) if stringp(pn) else 0)
+        return xa_air_l_dual_pure_f64_pick(tail(names), occ, safe, al_wrap((i + 1)), (map_put(acc, i, True) if ((o > 0) and al_num_eq(o, s)) else acc))
+
+# Enrich `dn` (`name -> t`) with `name -> safe-param-index-map` for unique pure/`!ffi` non-shadowed definitions that
+# consume those parameters strictly via direct unboxed `f64` builtins (so calls like `(fin? x)` never escape `x`).
+# local
+def xa_air_l_dual_mark_safe_defs(defs, dn0, seen, acc):
+    if (defs is None):
+        return acc
+    else:
+        d = head(defs)
+        nm = nth(0, d)
+        if (not stringp(nm)):
+            return xa_air_l_dual_mark_safe_defs(tail(defs), dn0, seen, acc)
+        elif al_truthy(xa_sb_has_p(nm, seen)):
+            return xa_air_l_dual_mark_safe_defs(tail(defs), dn0, seen, xa_sb_put(nm, True, acc))
+        elif ((al_equal(nth(3, d), 0) or al_equal(nth(3, d), xa_air_cap_bit("ffi"))) and
+            (not al_truthy(xa_air_l_dual_shadow_p(d)))):
+            ps = xa_air_l_dual_pure_f64_params(nth(9, d), (nth(4, d) if pairp(nth(4, d)) else None), dn0)
+            return xa_air_l_dual_mark_safe_defs(tail(defs), dn0, xa_sb_put(nm, True, seen), (xa_sb_put(nm, ps, acc) if mapp(ps) else acc))
+        else:
+            return xa_air_l_dual_mark_safe_defs(tail(defs), dn0, xa_sb_put(nm, True, seen), acc)
 
 # The definitions of `defs` whose classes those of the definitions named `ks` can depend on: those and, transitively,
 # every definition whose name occurs in their bodies.
@@ -1108,7 +1156,8 @@ def xa_air_l_dual_class_round(defs, dn, lk, cls, changed):
         d = head(defs)
         nm = nth(0, d)
         old = (xa_sb_get_val(nm, cls) if stringp(nm) else None)
-        new = (old if ((not stringp(nm)) or al_eq(old, sym("all"))) else (sym("all") if ((not al_equal(nth(3, d), 0)) or al_truthy(xa_air_l_dual_shadow_p(d))) else xa_air_l_dual_unleaked(xa_air_l_dual_class_p(xa_air_l_dual_tail_items(d), dn, cls, old), xa_sb_get_val(nm, lk))))
+        new = (old if ((not stringp(nm)) or al_eq(old, sym("all"))) else (sym("all") if ((not (al_equal(nth(3, d), 0) or al_equal(nth(3, d), xa_air_cap_bit("ffi")))) or
+            al_truthy(xa_air_l_dual_shadow_p(d))) else xa_air_l_dual_unleaked(xa_air_l_dual_class_p(xa_air_l_dual_tail_items(d), dn, cls, old), xa_sb_get_val(nm, lk))))
         grew = al_bool((not al_equal(new, old)))
         return xa_air_l_dual_class_round(tail(defs), dn, lk, (xa_sb_put(nm, new, cls) if al_truthy(grew) else cls), (changed if al_truthy(changed) else grew))
 
@@ -1149,24 +1198,38 @@ def xa_air_l_dual_leak_map(defs, dn, acc):
             else acc
         ))
 
-# Indices from `i` of the names of `names` with another use in the forms `body` (xa-air-l-dual-leak-map), onto `acc`.
+# Indices from `i` of the names of `names` with another use in the forms `body` (xa-air-l-dual-leak-map), onto `acc`,
+# computing `occ`, `safe`, `tailc`, and `tailargs` for all parameters in O(|names| + |body|).
 # local
 def xa_air_l_dual_leaky(names, body, dn, i, acc):
+    tmap = xa_air_l_dual_name_set(names, {})
+    if al_num_eq(al_len(tmap), 0):
+        return acc
+    else:
+        rb = xa_air_l_dual_collect_binders(body, {})
+        cs = xa_air_l_dual_count_all(body, tmap, dn, tmap, rb, {}, {})
+        tl = xa_air_l_dual_push_last(body, None)
+        tc = xa_air_l_dual_count_tailc(tl, tmap, {})
+        ta = xa_air_l_dual_count_tailargs(tl, tmap, dn, {})
+        return xa_air_l_dual_leaky_pick(names, head(cs), tail(cs), tc, ta, i, acc)
+
+# Collect indices from `i` where `occ[nm] != safe[nm] + tailc[nm] + tailargs[nm]`.
+# local
+def xa_air_l_dual_leaky_pick(names, occ, safe, tc, ta, i, acc):
     if (not pairp(names)):
         return acc
     else:
-        return xa_air_l_dual_leaky(tail(names), body, dn, al_wrap((i + 1)), (
-            cons(i, acc)
-            if (stringp(head(names)) and
-                (not al_num_eq(xa_air_l_dual_occ(body, head(names), 0), al_wrap((xa_air_l_dual_safe(body, head(names), dn, 0) + al_wrap((xa_air_l_dual_tailc(xa_air_l_dual_push_last(body, None), head(names), 0) + xa_air_l_dual_tailargs(xa_air_l_dual_push_last(body, None), head(names), dn, 0))))))))
-            else acc
-        ))
+        nm = head(names)
+        leak = (
+            stringp(nm) and
+            al_bool((not al_num_eq(xa_air_l_dual_cnt_get(occ, nm), al_wrap((xa_air_l_dual_cnt_get(safe, nm) + al_wrap((xa_air_l_dual_cnt_get(tc, nm) + xa_air_l_dual_cnt_get(ta, nm))))))))
+        )
+        return xa_air_l_dual_leaky_pick(tail(names), occ, safe, tc, ta, al_wrap((i + 1)), (cons(i, acc) if al_truthy(leak) else acc))
 
-# Arguments that are the symbol named `n` of the calls of definitions of `dn` in the tail positions of worklist `stk`
-# that end the function (not a `cond` test or an `and`/`or` operand before the last), onto `acc`: such a call hands
-# the argument back only as its callee's class says.
+# Single-pass O(|tail|) counter for arguments in `targets` of calls to definitions of `dn` in the tail positions of
+# worklist `stk` that end the function (not a `cond` test or an `and`/`or` operand before the last), onto map `acc`.
 # local
-def xa_air_l_dual_tailargs(stk, n, dn, acc):
+def xa_air_l_dual_count_tailargs(stk, targets, dn, acc):
     if (stk is None):
         return acc
     else:
@@ -1179,23 +1242,23 @@ def xa_air_l_dual_tailargs(stk, n, dn, acc):
         )
         args = (tail(e) if pairp(e) else None)
         if (not pairp(e)):
-            return xa_air_l_dual_tailargs(rem, n, dn, acc)
+            return xa_air_l_dual_count_tailargs(rem, targets, dn, acc)
         elif al_equal(h, "if"):
-            return xa_air_l_dual_tailargs(xa_air_l_rcc_push_all((tail(args) if pairp(args) else None), rem), n, dn, acc)
+            return xa_air_l_dual_count_tailargs(xa_air_l_rcc_push_all((tail(args) if pairp(args) else None), rem), targets, dn, acc)
         elif al_equal(h, "cond"):
-            return xa_air_l_dual_tailargs(xa_air_l_dual_body_lasts(args, rem), n, dn, acc)
+            return xa_air_l_dual_count_tailargs(xa_air_l_dual_body_lasts(args, rem), targets, dn, acc)
         elif al_equal(h, "case"):
-            return xa_air_l_dual_tailargs(xa_air_l_dual_body_lasts((tail(args) if pairp(args) else None), rem), n, dn, acc)
+            return xa_air_l_dual_count_tailargs(xa_air_l_dual_body_lasts((tail(args) if pairp(args) else None), rem), targets, dn, acc)
         elif (al_equal(h, "progn") or al_equal(h, "and") or al_equal(h, "or")):
-            return xa_air_l_dual_tailargs(xa_air_l_dual_push_last(args, rem), n, dn, acc)
+            return xa_air_l_dual_count_tailargs(xa_air_l_dual_push_last(args, rem), targets, dn, acc)
         elif (al_equal(h, "when") or al_equal(h, "unless") or al_equal(h, "let") or al_equal(h, "let*")):
-            return xa_air_l_dual_tailargs(xa_air_l_dual_push_last((tail(args) if pairp(args) else None), rem), n, dn, acc)
+            return xa_air_l_dual_count_tailargs(xa_air_l_dual_push_last((tail(args) if pairp(args) else None), rem), targets, dn, acc)
         elif (al_equal(h, "mv-let") or al_equal(h, "bind")):
-            return xa_air_l_dual_tailargs(xa_air_l_dual_push_last((tail(tail(args)) if (pairp(args) and pairp(tail(args))) else None), rem), n, dn, acc)
+            return xa_air_l_dual_count_tailargs(xa_air_l_dual_push_last((tail(tail(args)) if (pairp(args) and pairp(tail(args))) else None), rem), targets, dn, acc)
         elif al_truthy(xa_sb_has_p(h, dn)):
-            return xa_air_l_dual_tailargs(rem, n, dn, xa_air_l_dual_occ_args(args, n, acc))
+            return xa_air_l_dual_count_tailargs(rem, targets, dn, xa_air_l_dual_count_all_args(args, targets, acc))
         else:
-            return xa_air_l_dual_tailargs(rem, n, dn, acc)
+            return xa_air_l_dual_count_tailargs(rem, targets, dn, acc)
 
 # Worklist `stk` plus the last form of each clause of `cls` that has a body (a test-only `cond` clause has none).
 # local
@@ -1342,38 +1405,44 @@ def xa_air_l_dual_fresh_op_p(bn):
                         (
                             al_equal(bn, "f64sqrt") or
                             (
-                                al_equal(bn, "f64-floor") or
+                                al_equal(bn, "f64-fma") or
                                 (
-                                    al_equal(bn, "f64-ceil") or
+                                    al_equal(bn, "f32-fma") or
                                     (
-                                        al_equal(bn, "f64-trunc") or
+                                        al_equal(bn, "f64-floor") or
                                         (
-                                            al_equal(bn, "f64-vec-ref") or
+                                            al_equal(bn, "f64-ceil") or
                                             (
-                                                al_equal(bn, "f32-vec-ref") or
+                                                al_equal(bn, "f64-trunc") or
                                                 (
-                                                    al_equal(bn, "f64-vec-dot") or
+                                                    al_equal(bn, "f64-vec-ref") or
                                                     (
-                                                        al_equal(bn, "f32-vec-dot") or
+                                                        al_equal(bn, "f32-vec-ref") or
                                                         (
-                                                            al_equal(bn, "f32-vec-dot-at") or
+                                                            al_equal(bn, "f64-vec-dot") or
                                                             (
-                                                                al_equal(bn, "f64-vec-sum") or
+                                                                al_equal(bn, "f32-vec-dot") or
                                                                 (
-                                                                    al_equal(bn, "f32-vec-sum") or
+                                                                    al_equal(bn, "f32-vec-dot-at") or
                                                                     (
-                                                                        al_equal(bn, "ext-bytes-f32-dot-at") or
+                                                                        al_equal(bn, "f64-vec-sum") or
                                                                         (
-                                                                            al_equal(bn, "ext-bytes-f32-l2-at") or
+                                                                            al_equal(bn, "f32-vec-sum") or
                                                                             (
-                                                                                al_equal(bn, "__xa_raw_f64_ref") or
+                                                                                al_equal(bn, "ext-bytes-f32-dot-at") or
                                                                                 (
-                                                                                    al_equal(bn, "bits->f64") or
+                                                                                    al_equal(bn, "ext-bytes-f32-l2-at") or
                                                                                     (
-                                                                                        al_equal(bn, "bytes-f64-at") or
+                                                                                        al_equal(bn, "__xa_raw_f64_ref") or
                                                                                         (
-                                                                                            al_equal(bn, "ffi-read-f64") or
-                                                                                            (al_equal(bn, "ffi-read-f32") or (al_equal(bn, "ffi-f64-dot-ptr") or al_equal(bn, "error")))
+                                                                                            al_equal(bn, "bits->f64") or
+                                                                                            (
+                                                                                                al_equal(bn, "bytes-f64-at") or
+                                                                                                (
+                                                                                                    al_equal(bn, "ffi-read-f64") or
+                                                                                                    (al_equal(bn, "ffi-read-f32") or (al_equal(bn, "ffi-f64-dot-ptr") or al_equal(bn, "error")))
+                                                                                                )
+                                                                                            )
                                                                                         )
                                                                                     )
                                                                                 )
@@ -1490,20 +1559,62 @@ def xa_air_l_dual_let_binds(bs, body, star, bd0, bd, dn):
     if (not pairp(bs)):
         return bd
     else:
+        tmap = xa_air_l_dual_let_tmap(bs, {})
+        rb = xa_air_l_dual_collect_binders(xa_append_fast(bs, body), tmap)
+        cs0 = xa_air_l_dual_count_all(body, tmap, dn, bd, rb, {}, {})
+        tc0 = xa_air_l_dual_count_tailc(xa_air_l_dual_push_last(body, None), tmap, {})
+        clrs = xa_air_l_dual_let_clear_rev(reverse(bs), tmap, dn, bd, rb, head(cs0), tail(cs0), tc0, None)
+        return xa_air_l_dual_let_bind_apply(bs, clrs, star, bd0, bd)
+
+# Hash set of binder names introduced by `let`/`let*` bindings `bs`.
+# local
+def xa_air_l_dual_let_tmap(bs, acc):
+    if (not pairp(bs)):
+        return acc
+    else:
+        n = xa_air_l_dual_binder_name(head(bs))
+        return xa_air_l_dual_let_tmap(tail(bs), (xa_sb_put(n, True, acc) if stringp(n) else acc))
+
+# Walk reversed `let`/`let*` bindings right-to-left in one O(|bs| + |body|) pass, returning per-binder clear flags.
+# local
+def xa_air_l_dual_let_clear_rev(rbs, tmap, dn, bd, rb, occ, safe, tc, acc):
+    if (not pairp(rbs)):
+        return acc
+    else:
+        b = head(rbs)
+        n = xa_air_l_dual_binder_name(b)
+        clr = (
+            stringp(n) and
+            (
+                pairp(b) and
+                (
+                    pairp(tail(b)) and
+                    (
+                        al_bool((tail(tail(b)) is None)) and
+                        al_bool(al_num_eq(xa_air_l_dual_cnt_get(occ, n), al_wrap((xa_air_l_dual_cnt_get(safe, n) + xa_air_l_dual_cnt_get(tc, n)))))
+                    )
+                )
+            )
+        )
+        cs1 = xa_air_l_dual_count_all([b], tmap, dn, bd, rb, occ, safe)
+        return xa_air_l_dual_let_clear_rev(tail(rbs), tmap, dn, bd, rb, head(cs1), tail(cs1), tc, cons(clr, acc))
+
+# Apply precomputed per-binder clear flags onto `bd` in original left-to-right binding order.
+# local
+def xa_air_l_dual_let_bind_apply(bs, clrs, star, bd0, bd):
+    if (not pairp(bs)):
+        return bd
+    else:
         b = head(bs)
         n = xa_air_l_dual_binder_name(b)
         v = (
             cons(sym("let"), cons(nth(1, b), (bd if al_truthy(star) else bd0)))
-            if (stringp(n) and
-                pairp(b) and
-                pairp(tail(b)) and
-                (tail(tail(b)) is None) and
-                al_truthy(xa_air_l_dual_clear_p(n, xa_append_fast(tail(bs), body), body, dn)))
+            if al_truthy(head(clrs))
             else True
         )
-        return xa_air_l_dual_let_binds(tail(bs), body, star, bd0, (xa_sb_put(n, v, bd) if stringp(n) else bd), dn)
+        return xa_air_l_dual_let_bind_apply(tail(bs), tail(clrs), star, bd0, (xa_sb_put(n, v, bd) if stringp(n) else bd))
 
-# Name a binder (`name`, `(name init)` or `((name type) init)`) introduces, or nil.
+# Name a binder (`name`, `(name init)` or `((name type) init)` ) introduces, or nil.
 def xa_air_l_dual_binder_name(b):
     if stringp(b):
         return b
@@ -1514,62 +1625,41 @@ def xa_air_l_dual_binder_name(b):
     else:
         return None
 
-# True when every occurrence of the variable named `n` in the forms `scope` (the later binders and the body) is a
-# tail result of `body` or a direct operand of an unboxed f64 builtin, so its object can leave only as the result. Any
-# other use, a rebinding included, counts against it.
+# Single-pass O(|stk|) counter for all symbol names in `targets`, returning `(occ-map . safe-map)` where `safe-map`
+# counts direct unboxed `f64` builtin operands and non-escaping `dn` helper arguments (using O(1) shadow/rebind maps).
 # local
-def xa_air_l_dual_clear_p(n, scope, body, dn):
-    return al_bool(al_num_eq(xa_air_l_dual_occ(scope, n, 0), al_wrap((xa_air_l_dual_safe(scope, n, dn, 0) + xa_air_l_dual_tailc(xa_air_l_dual_push_last(body, None), n, 0)))))
-
-# Occurrences of the symbol named `n` anywhere in the forms of worklist `stk`, onto `acc`.
-# local
-def xa_air_l_dual_occ(stk, n, acc):
+def xa_air_l_dual_count_all(stk, targets, dn, bd, rb, occ, safe):
     if (stk is None):
-        return acc
-    elif pairp(head(stk)):
-        return xa_air_l_dual_occ(xa_air_l_rcc_push_all(head(stk), tail(stk)), n, acc)
-    elif al_truthy(xa_air_l_dual_sym_is_p(head(stk), n)):
-        return xa_air_l_dual_occ(tail(stk), n, al_wrap((acc + 1)))
-    else:
-        return xa_air_l_dual_occ(tail(stk), n, acc)
-
-# Occurrences of the symbol named `n` in the forms of worklist `stk` as a direct operand of an f64 builtin that the
-# unboxed convention consumes unboxed (xa-air-l-rcc-f64-op-class) and that neither keeps nor returns it.
-# local
-def xa_air_l_dual_safe(stk, n, dn, acc):
-    if (stk is None):
-        return acc
+        return cons(occ, safe)
     elif (not pairp(head(stk))):
-        return xa_air_l_dual_safe(tail(stk), n, dn, acc)
+        s = head(stk)
+        nm = (symbol_to_string(s) if (symbolp(s) and (not (s is None))) else None)
+        return xa_air_l_dual_count_all(tail(stk), targets, dn, bd, rb, (
+            xa_air_l_dual_cnt_inc(occ, nm)
+            if (stringp(nm) and al_truthy(xa_sb_has_p(nm, targets)))
+            else occ
+        ), safe)
     else:
         e = head(stk)
         hd = (symbol_to_string(head(e)) if (symbolp(head(e)) and (not (head(e) is None))) else None)
-        k = (
-            xa_air_l_dual_occ_args(tail(e), n, 0)
-            if (stringp(hd) and
-                (not al_truthy(xa_sb_has_p(hd, dn))) and
-                (xa_air_l_rcc_f64_op_class(xa_bi_name(hd), None) > 0))
-            else 0
-        )
-        return xa_air_l_dual_safe(xa_air_l_rcc_push_all(e, tail(stk)), n, dn, al_wrap((acc + k)))
+        dv = (xa_sb_get_val(hd, dn) if stringp(hd) else None)
+        bn = (xa_bi_name(hd) if (stringp(hd) and (dv is None)) else None)
+        nsafe = (xa_air_l_dual_count_safe_args(tail(e), targets, dv, 0, safe) if (mapp(dv) and (not al_truthy(xa_sb_has_p(hd, bd))) and (not al_truthy(xa_sb_has_p(hd, rb)))) else (safe if (bn is None) else (xa_air_l_dual_count_all_args(tail(e), targets, safe) if (xa_air_l_rcc_f64_op_class(bn, None) > 0) else ((
+            lambda an:
+                (xa_air_l_dual_cnt_inc(safe, an) if al_truthy(xa_sb_has_p(an, targets)) else safe)
+        )(symbol_to_string(nth(3, e))) if ((al_equal(bn, "ffi-write-f64") or
+                al_equal(bn, "ffi-write-f32") or
+                al_equal(bn, "f64-vec-set") or
+                al_equal(bn, "f32-vec-set")) and
+            al_num_eq(xa_list_len(e), 4) and
+            symbolp(nth(3, e)) and
+            (not (nth(3, e) is None))) else safe))))
+        return xa_air_l_dual_count_all(xa_air_l_rcc_push_all(e, tail(stk)), targets, dn, bd, rb, occ, nsafe)
 
-# Elements of `xs` that are the symbol named `n`, onto `acc`.
+# Single-pass O(|tail|) counter for tail results of worklist `stk` matching symbols in `targets`, onto map `acc`
+# (exact tail positions of xa-air-l-dual-tails, including `cond`/`case` test-only clauses, `and`/`or` operands, and `->>`).
 # local
-def xa_air_l_dual_occ_args(xs, n, acc):
-    if (not pairp(xs)):
-        return acc
-    else:
-        return xa_air_l_dual_occ_args(tail(xs), n, (al_wrap((acc + 1)) if al_truthy(xa_air_l_dual_sym_is_p(head(xs), n)) else acc))
-
-# True when `x` is the symbol named `n`.
-# local
-def xa_air_l_dual_sym_is_p(x, n):
-    return (symbolp(x) and (al_bool((not (x is None))) and al_equal(symbol_to_string(x), n)))
-
-# Tail results of the forms of worklist `stk` that are the symbol named `n`, onto `acc` (the tail positions of
-# xa-air-l-dual-tails).
-# local
-def xa_air_l_dual_tailc(stk, n, acc):
+def xa_air_l_dual_count_tailc(stk, targets, acc):
     if (stk is None):
         return acc
     else:
@@ -1582,25 +1672,30 @@ def xa_air_l_dual_tailc(stk, n, acc):
         )
         args = (tail(e) if pairp(e) else None)
         if (not pairp(e)):
-            return xa_air_l_dual_tailc(rem, n, (al_wrap((acc + 1)) if al_truthy(xa_air_l_dual_sym_is_p(e, n)) else acc))
+            nm = (symbol_to_string(e) if (symbolp(e) and (not (e is None))) else None)
+            return xa_air_l_dual_count_tailc(rem, targets, (
+                xa_air_l_dual_cnt_inc(acc, nm)
+                if (stringp(nm) and al_truthy(xa_sb_has_p(nm, targets)))
+                else acc
+            ))
         elif al_equal(h, "if"):
-            return xa_air_l_dual_tailc(xa_air_l_rcc_push_all((tail(args) if pairp(args) else None), rem), n, acc)
+            return xa_air_l_dual_count_tailc(xa_air_l_rcc_push_all((tail(args) if pairp(args) else None), rem), targets, acc)
         elif al_equal(h, "cond"):
-            return xa_air_l_dual_tailc(xa_air_l_dual_clause_lasts(args, rem), n, acc)
+            return xa_air_l_dual_count_tailc(xa_air_l_dual_clause_lasts(args, rem), targets, acc)
         elif al_equal(h, "case"):
-            return xa_air_l_dual_tailc(xa_air_l_dual_clause_lasts((tail(args) if pairp(args) else None), rem), n, acc)
+            return xa_air_l_dual_count_tailc(xa_air_l_dual_clause_lasts((tail(args) if pairp(args) else None), rem), targets, acc)
         elif al_equal(h, "progn"):
-            return xa_air_l_dual_tailc(xa_air_l_dual_push_last(args, rem), n, acc)
+            return xa_air_l_dual_count_tailc(xa_air_l_dual_push_last(args, rem), targets, acc)
         elif (al_equal(h, "when") or al_equal(h, "unless") or al_equal(h, "let") or al_equal(h, "let*")):
-            return xa_air_l_dual_tailc(xa_air_l_dual_push_last((tail(args) if pairp(args) else None), rem), n, acc)
+            return xa_air_l_dual_count_tailc(xa_air_l_dual_push_last((tail(args) if pairp(args) else None), rem), targets, acc)
         elif (al_equal(h, "mv-let") or al_equal(h, "bind")):
-            return xa_air_l_dual_tailc(xa_air_l_dual_push_last((tail(tail(args)) if (pairp(args) and pairp(tail(args))) else None), rem), n, acc)
+            return xa_air_l_dual_count_tailc(xa_air_l_dual_push_last((tail(tail(args)) if (pairp(args) and pairp(tail(args))) else None), rem), targets, acc)
         elif (al_equal(h, "and") or al_equal(h, "or")):
-            return xa_air_l_dual_tailc(xa_air_l_rcc_push_all(args, rem), n, acc)
+            return xa_air_l_dual_count_tailc(xa_air_l_rcc_push_all(args, rem), targets, acc)
         elif (al_equal(h, "->>") and pairp(args) and (tail(args) is None)):
-            return xa_air_l_dual_tailc(cons(head(args), rem), n, acc)
+            return xa_air_l_dual_count_tailc(cons(head(args), rem), targets, acc)
         else:
-            return xa_air_l_dual_tailc(rem, n, acc)
+            return xa_air_l_dual_count_tailc(rem, targets, acc)
 
 # Worklist `stk` plus the last form of each clause of `cls` (its test when it has no body).
 # local

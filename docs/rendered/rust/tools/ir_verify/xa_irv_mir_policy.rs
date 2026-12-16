@@ -947,7 +947,7 @@ fn xav_amir_rt_ffi_allow_p(lbl: String) -> bool {
                 )
             }
             101 => {
-                (lbl == "rt_ffi_ext_bytes_wrap")
+                ((lbl == "rt_ffi_err_int_ovf") || (lbl == "rt_ffi_ext_bytes_wrap"))
             }
             102 => {
                 (
@@ -1010,40 +1010,46 @@ fn xav_amir_rt_ffi_allow_p(lbl: String) -> bool {
                             (
                                 (lbl == "rt_ffi_read_f32") ||
                                 (
-                                    (lbl == "rt_ffi_read_f64") ||
+                                    (lbl == "rt_ffi_read_f32_u") ||
                                     (
-                                        (lbl == "rt_ffi_read_f64_vec") ||
+                                        (lbl == "rt_ffi_read_f64") ||
                                         (
-                                            (lbl == "rt_ffi_read_f64_vec_into") ||
+                                            (lbl == "rt_ffi_read_f64_u") ||
                                             (
-                                                (lbl == "rt_ffi_read_i32") ||
+                                                (lbl == "rt_ffi_read_f64_vec") ||
                                                 (
-                                                    (lbl == "rt_ffi_read_i32_vec") ||
+                                                    (lbl == "rt_ffi_read_f64_vec_into") ||
                                                     (
-                                                        (lbl == "rt_ffi_read_i32_vec_into") ||
+                                                        (lbl == "rt_ffi_read_i32") ||
                                                         (
-                                                            (lbl == "rt_ffi_read_i64") ||
+                                                            (lbl == "rt_ffi_read_i32_vec") ||
                                                             (
-                                                                (lbl == "rt_ffi_read_i64_fx") ||
+                                                                (lbl == "rt_ffi_read_i32_vec_into") ||
                                                                 (
-                                                                    (lbl == "rt_ffi_read_i64_vec") ||
+                                                                    (lbl == "rt_ffi_read_i64") ||
                                                                     (
-                                                                        (lbl == "rt_ffi_read_leb128_to") ||
+                                                                        (lbl == "rt_ffi_read_i64_fx") ||
                                                                         (
-                                                                            (lbl == "rt_ffi_read_str") ||
+                                                                            (lbl == "rt_ffi_read_i64_vec") ||
                                                                             (
-                                                                                (lbl == "rt_ffi_read_u16") ||
+                                                                                (lbl == "rt_ffi_read_leb128_to") ||
                                                                                 (
-                                                                                    (lbl == "rt_ffi_read_u32") ||
+                                                                                    (lbl == "rt_ffi_read_str") ||
                                                                                     (
-                                                                                        (lbl == "rt_ffi_read_u32_be") ||
+                                                                                        (lbl == "rt_ffi_read_u16") ||
                                                                                         (
-                                                                                            (lbl == "rt_ffi_read_u64") ||
+                                                                                            (lbl == "rt_ffi_read_u32") ||
                                                                                             (
-                                                                                                (lbl == "rt_ffi_read_u64_be") ||
+                                                                                                (lbl == "rt_ffi_read_u32_be") ||
                                                                                                 (
-                                                                                                    (lbl == "rt_ffi_read_u8") ||
-                                                                                                    ((lbl == "rt_ffi_read_zigzag_array") || (lbl == "rt_ffi_read_zigzag_to"))
+                                                                                                    (lbl == "rt_ffi_read_u64") ||
+                                                                                                    (
+                                                                                                        (lbl == "rt_ffi_read_u64_be") ||
+                                                                                                        (
+                                                                                                            (lbl == "rt_ffi_read_u8") ||
+                                                                                                            ((lbl == "rt_ffi_read_zigzag_array") || (lbl == "rt_ffi_read_zigzag_to"))
+                                                                                                        )
+                                                                                                    )
                                                                                                 )
                                                                                             )
                                                                                         )
@@ -1111,32 +1117,38 @@ fn xav_amir_rt_ffi_allow_p(lbl: String) -> bool {
                     (
                         (lbl == "rt_ffi_write_f32") ||
                         (
-                            (lbl == "rt_ffi_write_f64") ||
+                            (lbl == "rt_ffi_write_f32_u") ||
                             (
-                                (lbl == "rt_ffi_write_f64_vec") ||
+                                (lbl == "rt_ffi_write_f64") ||
                                 (
-                                    (lbl == "rt_ffi_write_i32") ||
+                                    (lbl == "rt_ffi_write_f64_u") ||
                                     (
-                                        (lbl == "rt_ffi_write_i32_vec") ||
+                                        (lbl == "rt_ffi_write_f64_vec") ||
                                         (
-                                            (lbl == "rt_ffi_write_i64") ||
+                                            (lbl == "rt_ffi_write_i32") ||
                                             (
-                                                (lbl == "rt_ffi_write_i64_dec") ||
+                                                (lbl == "rt_ffi_write_i32_vec") ||
                                                 (
-                                                    (lbl == "rt_ffi_write_i64_vec") ||
+                                                    (lbl == "rt_ffi_write_i64") ||
                                                     (
-                                                        (lbl == "rt_ffi_write_leb128") ||
+                                                        (lbl == "rt_ffi_write_i64_dec") ||
                                                         (
-                                                            (lbl == "rt_ffi_write_u16") ||
+                                                            (lbl == "rt_ffi_write_i64_vec") ||
                                                             (
-                                                                (lbl == "rt_ffi_write_u32_be") ||
+                                                                (lbl == "rt_ffi_write_leb128") ||
                                                                 (
-                                                                    (lbl == "rt_ffi_write_u64_be") ||
+                                                                    (lbl == "rt_ffi_write_u16") ||
                                                                     (
-                                                                        (lbl == "rt_ffi_write_u8") ||
+                                                                        (lbl == "rt_ffi_write_u32_be") ||
                                                                         (
-                                                                            (lbl == "rt_ffi_write_zigzag") ||
-                                                                            ((lbl == "rt_ffi_write_zigzag_array") || (lbl == "rt_ffi_write_zigzag_from"))
+                                                                            (lbl == "rt_ffi_write_u64_be") ||
+                                                                            (
+                                                                                (lbl == "rt_ffi_write_u8") ||
+                                                                                (
+                                                                                    (lbl == "rt_ffi_write_zigzag") ||
+                                                                                    ((lbl == "rt_ffi_write_zigzag_array") || (lbl == "rt_ffi_write_zigzag_from"))
+                                                                                )
+                                                                            )
                                                                         )
                                                                     )
                                                                 )
@@ -2282,7 +2294,9 @@ fn xav_amir_rt_arity_ffi(nm: String) -> i64 {
                 }
             }
             101 => {
-                if (nm == "rt_ffi_ext_bytes_wrap") {
+                if (nm == "rt_ffi_err_int_ovf") {
+                    0
+                } else if (nm == "rt_ffi_ext_bytes_wrap") {
                     1
                 } else {
                     -1
@@ -2361,7 +2375,9 @@ fn xav_amir_rt_arity_ffi(nm: String) -> i64 {
                 if ((nm == "rt_ffi_read_bytes") ||
                     (nm == "rt_ffi_read_cstr") ||
                     (nm == "rt_ffi_read_f32") ||
+                    (nm == "rt_ffi_read_f32_u") ||
                     (nm == "rt_ffi_read_f64") ||
+                    (nm == "rt_ffi_read_f64_u") ||
                     (nm == "rt_ffi_read_f64_vec") ||
                     (nm == "rt_ffi_read_i32") ||
                     (nm == "rt_ffi_read_i32_vec") ||
@@ -2427,7 +2443,9 @@ fn xav_amir_rt_arity_ffi(nm: String) -> i64 {
                 }
             }
             119 => {
-                if ((nm == "rt_ffi_write_bytes") ||
+                if ((nm == "rt_ffi_write_f32_u") || (nm == "rt_ffi_write_f64_u")) {
+                    2
+                } else if ((nm == "rt_ffi_write_bytes") ||
                     (nm == "rt_ffi_write_f32") ||
                     (nm == "rt_ffi_write_f64") ||
                     (nm == "rt_ffi_write_f64_vec") ||

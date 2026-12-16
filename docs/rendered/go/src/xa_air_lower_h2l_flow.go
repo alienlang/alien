@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 229 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 227 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -181,64 +181,6 @@ func xaAirH2lReserveParams(ps any, used any) any {
 			func() any { if alHas(used, name) { return used }; return xaSbPut(name, true, used) }(),
 		)
 	}
-}
-
-// Shortlist box producers before edge kind propagation. An immediate runtime callee cannot change under SSA substitution.
-func xaAirH2lF64SiteP(op any, args any) any {
-	return alOr(
-		alEqual(op, "h.f64.box"),
-		func() any {
-			return alAnd(
-				alEqual(op, "call.rt"),
-				func() any {
-					return alAnd(
-						pairp(args),
-						func() any {
-							return alAnd(
-								alEq(xaAirVOpTag(alHead(args)), alSym("imm-sym")),
-								func() any {
-									return func() any {
-										callee := alStr(xaAirVOpArg1(alHead(args)))
-										return alOr(
-											alEqual(callee, "rt_b_at"),
-											func() any {
-												return alOr(
-													alEqual(callee, "rt_b_f32_vec_ref"),
-													func() any {
-														return alOr(
-															stringEqAt(callee, 0, "rt_b_f64"),
-															func() any {
-																return alOr(
-																	alEqual(callee, "rt_b_bits_to_f64"),
-																	func() any {
-																		return alOr(
-																			alEqual(callee, "rt_ffi_read_f64"),
-																			func() any {
-																				return alOr(
-																					alEqual(callee, "rt_ffi_read_f32"),
-																					func() any {
-																						return alOr(alEqual(callee, "rt_ffi_f64_dot_ptr"), func() any { return xaWordRtF64P(callee) })
-																					},
-																				)
-																			},
-																		)
-																	},
-																)
-															},
-														)
-													},
-												)
-											},
-										)
-									}()
-								},
-							)
-						},
-					)
-				},
-			)
-		},
-	)
 }
 
 // Propagate known kinds (fixnum immediates or typed variables) from a single predecessor's branch
@@ -648,7 +590,13 @@ func xaAirH2lPropMultiPred(blocks any, nb any, sc any, kindMap any) any {
 		return kindMap
 	} else {
 		pk := xaAirH2lMpFix(cands, kindMap, cset, map[any]any{}, alWrap((alWrap((4 * alLen(cset))) + 4)))
-		return xaAirH2lMpMerge(mapKeys(pk), pk, kindMap)
+		pks := mapKeys(pk)
+		km1 := xaAirH2lMpMerge(pks, pk, kindMap)
+		if ((!(alEq(km1, kindMap))) && alTruthy(xaAirH2lMpHasF64P(pks, pk))) {
+			return xaAirH2lPropGenF64Blks(blocks, 0, nb, km1)
+		} else {
+			return km1
+		}
 	}
 }
 
@@ -664,6 +612,18 @@ func xaAirH2lIsF64ConsumerOpP(op any, args any, dsts any, attrs any, valtbl any)
 		alEqual(xaAirVOpType(nth(0, args), valtbl), "val") &&
 		alEqual(xaAirVParamType(alHead(dsts)), "f64")) {
 		return alSym("unbox")
+	} else if ((xaListLen(args) == 2) &&
+		pairp(dsts) &&
+		(alTail(dsts) == nil) &&
+		alEqual(xaAirVOpType(nth(0, args), valtbl), "val") &&
+		alEqual(xaAirVOpType(nth(1, args), valtbl), "val") &&
+		(((!(xaAirH2lGenF64Lop(op) == nil)) &&
+				alTruthy(func() any {
+					d0ty := xaAirVParamType(alHead(dsts))
+					return ((d0ty == nil) || alEqual(d0ty, "val"))
+				}())) ||
+			((!(xaAirH2lGenF64Cpred(op) == nil)) && alEqual(xaAirVParamType(alHead(dsts)), "b1")))) {
+		return alSym("gbin")
 	} else if (alEqual(op, "call.rt") &&
 		pairp(dsts) &&
 		(alTail(dsts) == nil) &&
@@ -736,6 +696,27 @@ func xaAirH2lIsF64BoxCandP(op any, args any, origArgs any, dsts any, attrs any, 
 			((d0ty == nil) || alEqual(d0ty, "val")) &&
 			alEq(xaAirVOpTag(nth(0, args)), alSym("var"))) {
 			return true
+		} else if ((!(xaAirH2lGenF64Lop(op) == nil)) &&
+			(xaListLen(args) == 2) &&
+			((d0ty == nil) || alEqual(d0ty, "val")) &&
+			alEqual(xaAirVOpType(nth(0, args), valtbl), "val") &&
+			alEqual(xaAirVOpType(nth(1, args), valtbl), "val")) {
+			return alAnd(
+				alOr(
+					xaAirH2lOpIsKindP(nth(0, origArgs), kmap, "f64"),
+					func() any {
+						return xaAirH2lOpIsKindP(nth(0, args), kmap, "f64")
+					},
+				),
+				func() any {
+					return alOr(
+						xaAirH2lOpIsKindP(nth(1, origArgs), kmap, "f64"),
+						func() any {
+							return xaAirH2lOpIsKindP(nth(1, args), kmap, "f64")
+						},
+					)
+				},
+			)
 		} else if (alEqual(op, "call.rt") &&
 			((d0ty == nil) || alEqual(d0ty, "val")) &&
 			pairp(args) &&
@@ -797,25 +778,6 @@ func xaAirH2lIsF64BoxCandP(op any, args any, origArgs any, dsts any, attrs any, 
 		} else {
 			return nil
 		}
-	}
-}
-
-// Boxes of raw f64 parameters may unbox from their dominating parameter in every block.
-// local
-func xaAirH2lPboxAdd(op any, dst any, args any, valtbl any, pbox any) any {
-	if (alEqual(op, "h.f64.box") &&
-		pairp(args) &&
-		(alTail(args) == nil) &&
-		alEq(xaAirVOpTag(alHead(args)), alSym("var"))) {
-		name := xaAirVOpArg1(alHead(args))
-		ve := xaAirVValEntry(name, valtbl)
-		if ((!(ve == nil)) && alEqual(alStr(nth(1, ve)), "f64") && alEqual(alStr(nth(5, ve)), "param")) {
-			return alPut(pbox, dst, name)
-		} else {
-			return pbox
-		}
-	} else {
-		return pbox
 	}
 }
 
@@ -1015,6 +977,31 @@ func xaAirH2lScanF64UsesInsts(insts any, i any, n any, b any, valtbl any, subst 
 					b,
 					nth(1, args),
 					nth(1, origArgs),
+					true,
+					defBlk,
+					kmap,
+					pbox,
+					mb1,
+				)
+			} else if alEq(ckind, alSym("gbin")) {
+				mb1 := xaAirH2lMarkF64Arg(
+					nth(0, args),
+					nth(0, origArgs),
+					b,
+					nth(1, args),
+					nth(1, origArgs),
+					true,
+					defBlk,
+					kmap,
+					pbox,
+					mustBox,
+				)
+				return xaAirH2lMarkF64Arg(
+					nth(1, args),
+					nth(1, origArgs),
+					b,
+					nth(0, args),
+					nth(0, origArgs),
 					true,
 					defBlk,
 					kmap,
@@ -1445,6 +1432,11 @@ func xaAirH2lFpScanInsts(insts any, i any, n any, subst any, valtbl any, cands a
 			if (alEqual(op, "h.check") &&
 				alTruthy(xaAirH2lCheckKnownP(xaAirVOpArg1(nth(0, args)), nth(1, args), kmap))) {
 				return alSym("skip")
+			} else if (alEqual(op, "call.rt") &&
+				pairp(xaAirInstDsts(ins)) &&
+				(xaAirVGetAttr(xaAirInstAttrs(ins), "cap") == nil) &&
+				alTruthy(xaAirH2lFmaInlineP(xaAirVCalleeName(args), args, origArgs, kmap))) {
+				return alSym("skip")
 			} else if (!(alEqual(op, "h.refine"))) {
 				return xaAirH2lIsF64ConsumerOpP(op, args, xaAirInstDsts(ins), xaAirInstAttrs(ins), valtbl)
 			} else if alTruthy(xaAirH2lRefineNarrowsP(origArgs, kmap)) {
@@ -1461,6 +1453,8 @@ func xaAirH2lFpScanInsts(insts any, i any, n any, subst any, valtbl any, cands a
 				return bad
 			} else if alEq(ck, alSym("f64-set")) {
 				return xaAirH2lFpBadOps([]any{nth(1, args), nth(2, args)}, cands, bad)
+			} else if alEq(ck, alSym("f64-push")) {
+				return xaAirH2lFpBadOps([]any{nth(1, args)}, cands, bad)
 			} else if (alEq(ck, alSym("f64-sc1")) || alEq(ck, alSym("f64-sc2"))) {
 				return xaAirH2lFpBadOps(xaAirH2lF64vScRest(ck, args), cands, bad)
 			} else if alEq(ck, alSym("bin")) {
@@ -1471,6 +1465,15 @@ func xaAirH2lFpScanInsts(insts any, i any, n any, subst any, valtbl any, cands a
 					cands,
 					kmap,
 					xaAirH2lFpBinOpnd(nth(1, args), nth(2, args), nth(2, origArgs), cands, kmap, bad),
+				)
+			} else if alEq(ck, alSym("gbin")) {
+				return xaAirH2lFpBinOpnd(
+					nth(1, args),
+					nth(0, args),
+					nth(0, origArgs),
+					cands,
+					kmap,
+					xaAirH2lFpBinOpnd(nth(0, args), nth(1, args), nth(1, origArgs), cands, kmap, bad),
 				)
 			} else {
 				return xaAirH2lFpBadOps(args, cands, bad)

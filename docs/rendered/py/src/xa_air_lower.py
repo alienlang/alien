@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 245 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 255 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -4039,4 +4039,205 @@ def xa_air_l_const_trap_kind(s):
         return "match_fail"
     else:
         return None
+
+# Map generic AIR-H arithmetic ops (`h.add`/`h.sub`/`h.mul`/`h.div`) to raw AIR-L `f64` opcodes when both operands
+# are proven `f64` (runtime `rt_{add,sub,mul,div}2` and `rt_*2_fold` all dispatch two `f64`s straight to `f64` ops).
+def xa_air_h2l_gen_f64_lop(op):
+    if al_equal(op, "h.add"):
+        return "l.fadd"
+    elif al_equal(op, "h.sub"):
+        return "l.fsub"
+    elif al_equal(op, "h.mul"):
+        return "l.fmul"
+    elif al_equal(op, "h.div"):
+        return "l.fdiv"
+    else:
+        return None
+
+# Map generic AIR-H comparison ops (`h.lt`/`h.gt`/`h.num.eq`) to ordered IEEE-754 `l.fcmp` predicates when both
+# operands are proven `f64` (never `h.le`/`h.ge`, whose `rt_cmp_i` intentionally rejects `f64`).
+def xa_air_h2l_gen_f64_cpred(op):
+    if al_equal(op, "h.lt"):
+        return "olt"
+    elif al_equal(op, "h.gt"):
+        return "ogt"
+    elif al_equal(op, "h.num.eq"):
+        return "oeq"
+    else:
+        return None
+
+# Lower a generic comparison (`h.lt`/`h.gt`/`h.num.eq`) on two proven-`f64` operands directly to `(l.fcmp pred fa fb)`.
+def xa_air_h2l_emit_gen_f64_cmp(cpred, a_op, b_op, dst, st):
+    src = xa_air_h2l_st_src(st)
+    ar = xa_air_h2l_unbox_f64_chk(a_op, True, None, src, st)
+    br = xa_air_h2l_unbox_f64_chk(b_op, True, None, src, tail(ar))
+    return xa_air_h2l_emit_dst(
+        dst,
+        "b1",
+        "l.fcmp",
+        [[sym("imm-sym"), cpred], [sym("var"), head(ar)], [sym("var"), head(br)]],
+        None,
+        tail(br)
+    )
+
+# Shortlist box producers before edge kind propagation. An immediate runtime callee cannot change under SSA substitution.
+def xa_air_h2l_f64_site_p(op, args):
+    return (
+        True
+        if al_equal(op, "h.f64.box")
+        else (
+            True
+            if (not (xa_air_h2l_gen_f64_lop(op) is None))
+            else (
+                (
+                    (
+                        (
+                            lambda callee:
+                                (
+                                    True
+                                    if al_equal(callee, "rt_b_at")
+                                    else (
+                                        True
+                                        if al_equal(callee, "rt_b_f32_vec_ref")
+                                        else al_or(
+                                            string_eq_at(callee, 0, "rt_b_f64"),
+                                            lambda: (
+                                                True
+                                                if al_equal(callee, "rt_b_bits_to_f64")
+                                                else (
+                                                    True
+                                                    if al_equal(callee, "rt_ffi_read_f64")
+                                                    else (
+                                                        True
+                                                        if al_equal(callee, "rt_ffi_read_f32")
+                                                        else (True if al_equal(callee, "rt_ffi_f64_dot_ptr") else xa_word_rt_f64_p(callee))
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                        )(str(xa_air_v_op_arg1(head(args))))
+                        if al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym"))
+                        else None
+                    )
+                    if pairp(args)
+                    else None
+                )
+                if al_equal(op, "call.rt")
+                else None
+            )
+        )
+    )
+
+# Boxes of raw f64 parameters may unbox from their dominating parameter in every block.
+def xa_air_h2l_pbox_add(op, dst, args, valtbl, pbox):
+    if (al_equal(op, "h.f64.box") and
+        pairp(args) and
+        (tail(args) is None) and
+        al_eq(xa_air_v_op_tag(head(args)), sym("var"))):
+        name = xa_air_v_op_arg1(head(args))
+        ve = xa_air_v_val_entry(name, valtbl)
+        if ((not (ve is None)) and al_equal(str(nth(1, ve)), "f64") and al_equal(str(nth(5, ve)), "param")):
+            return map_put(pbox, dst, name)
+        else:
+            return pbox
+    else:
+        return pbox
+
+# Map generic binary arithmetic AIR-H ops (`h.add`/`h.sub`/`h.mul`/`h.div`) to their exact `f64` runtime fallback name.
+def xa_air_h2l_gen_f64_rt(op):
+    if al_equal(op, "h.add"):
+        return "rt_b_f64_add"
+    elif al_equal(op, "h.sub"):
+        return "rt_b_f64_sub"
+    elif al_equal(op, "h.mul"):
+        return "rt_b_f64_mul"
+    elif al_equal(op, "h.div"):
+        return "rt_b_f64_div"
+    else:
+        return "rt_b_f64_add"
+
+# True when any key in `ks` maps to `"f64"` in multi-predecessor inferred map `pk`.
+def xa_air_h2l_mp_has_f64_p(ks, pk):
+    if (ks is None):
+        return None
+    elif al_equal(xa_sb_get_val(head(ks), pk), "f64"):
+        return True
+    else:
+        return xa_air_h2l_mp_has_f64_p(tail(ks), pk)
+
+# Propagate `"f64"` kinds through generic `h.add`/`h.sub`/`h.mul`/`h.div` after multi-predecessor block-param inference
+# adds new `"f64"` join/loop params (one linear forward pass over `blocks[b..nb)`).
+def xa_air_h2l_prop_gen_f64_blks(blocks, b, nb, kmap):
+    if (b >= nb):
+        return kmap
+    else:
+        insts = xa_air_blk_insts(al_vec_ref(blocks, b))
+        return xa_air_h2l_prop_gen_f64_blks(blocks, al_wrap((b + 1)), nb, xa_air_h2l_prop_gen_f64_is(insts, 0, al_len(insts), kmap))
+
+# Scan instructions `insts[i..n)` of one block, adding `"f64"` to `kmap` for generic binary ops on two `"f64"` operands.
+# local
+def xa_air_h2l_prop_gen_f64_is(insts, i, n, kmap):
+    if (i >= n):
+        return kmap
+    else:
+        ins = al_vec_ref(insts, i)
+        op = str(xa_air_inst_op(ins))
+        dsts = xa_air_inst_dsts(ins)
+        args = xa_air_inst_args(ins)
+        nk = (
+            xa_sb_put(nth(0, head(dsts)), "f64", kmap)
+            if (pairp(dsts) and
+                (tail(dsts) is None) and
+                (not (xa_air_h2l_gen_f64_lop(op) is None)) and
+                pairp(args) and
+                pairp(tail(args)) and
+                (xa_sb_get_val(nth(0, head(dsts)), kmap) is None) and
+                al_truthy(xa_air_h2l_op_is_kind_p(nth(0, args), kmap, "f64")) and
+                al_truthy(xa_air_h2l_op_is_kind_p(nth(1, args), kmap, "f64")))
+            else kmap
+        )
+        return xa_air_h2l_prop_gen_f64_is(insts, al_wrap((i + 1)), n, nk)
+
+# Lower `rt_ffi_read_i64` / `rt_ffi_read_i64_fx` inline with a dedicated post-load overflow block (`rt_i64_to_val` for
+# BigInt boxing on `ffi-read-i64`; terminal `rt_ffi_err_int_ovf` trap on `ffi-read-i64-fx`), keeping `b-cold` strictly
+# pre-load so loop versioning drops it and C-ABI leaf compilation qualifies both reads.
+def xa_air_l_emit_ffi_i64_read(rt_name, wp, base, offv, vnames, b_cold, b_join, st0):
+    fx_p = al_equal(rt_name, "rt_ffi_read_i64_fx")
+    gr = xa_air_l_emit_ffi_addr_guard(wp, base, offv, None, b_cold, st0)
+    bo = xa_air_l_emit_ffi_base_off(nth(1, gr), nth(2, gr), nth(3, gr))
+    raw = xa_air_l_emit1("ffv", "i64", "l.loadx", [
+        [sym("imm-type"), "i64"],
+        [sym("var"), nth(0, bo)],
+        [sym("var"), nth(1, bo)],
+        [sym("imm-i"), 1],
+        [sym("imm-i"), 0]
+    ], nth(2, bo))
+    sh = xa_air_l_emit1("ffh", "i64", "l.shl", [[sym("var"), head(raw)], [sym("imm-i"), 3]], tail(raw))
+    chk = xa_air_l_emit1("ffk", "i64", "l.sar", [[sym("var"), head(sh)], [sym("imm-i"), 3]], tail(sh))
+    fits = xa_air_l_emit1("ffq", "b1", "l.eq", [[sym("var"), head(chk)], [sym("var"), head(raw)]], tail(chk))
+    bok = xa_air_l_fresh_blk("ffok_", tail(fits))
+    bov = xa_air_l_fresh_blk(("ffov_" if al_truthy(fx_p) else "ffbg_"), tail(bok))
+    st1 = xa_air_l_close_blk(xa_air_mk_term(
+        "br",
+        [[sym("var"), head(fits)], [sym("blk-ref"), head(bok), None], [sym("blk-ref"), head(bov), None]],
+        None,
+        None
+    ), tail(bov))
+    fwr = xa_air_l_emit1_attrs("ffx", "val", "l.fix.word", [[sym("var"), head(sh)]], [["tag0", True]], xa_air_l_open_blk(head(bok), None, None, st1))
+    st2 = xa_air_l_close_blk(xa_air_mk_term("jump", [[sym("blk-ref"), b_join, [[sym("var"), head(fwr)]]]], None, None), tail(fwr))
+    st3 = xa_air_l_open_blk(head(bov), None, ["cold"], st2)
+    stf = (
+        (
+            lambda tr:
+                xa_air_l_close_blk(xa_air_mk_term("trap", [[sym("imm-sym"), "type"]], None, None), tail(tr))
+        )(xa_air_l_emit1_attrs("ffo", "val", "call.rt", [[sym("imm-sym"), "rt_ffi_err_int_ovf"]], [["cap", "ffi"]], st3))
+        if al_truthy(fx_p)
+        else (
+            lambda br:
+                xa_air_l_close_blk(xa_air_mk_term("jump", [[sym("blk-ref"), b_join, [[sym("var"), head(br)]]]], None, None), tail(br))
+        )(xa_air_l_emit1("ffb", "val", "call.rt", [[sym("imm-sym"), "rt_i64_to_val"], [sym("var"), head(raw)]], st3))
+    )
+    return xa_air_l_emit_ffi_cold_join(rt_name, vnames, b_cold, b_join, stf)
 

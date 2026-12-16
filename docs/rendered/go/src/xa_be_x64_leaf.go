@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 232 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 233 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -5072,34 +5072,57 @@ func xaX64MediaLeafIr(fname any) any {
 	}
 }
 
-// Shift every numeric local label (0=label, 5=jcc, 7=jmp) in a media leaf IR by `base` so labels stay unique across chunks.
+// Validate numeric local label `n` lies inside `[0, lim)` for `x64-hw-leaf` `fname` and shift by `base`.
 // local
-func xaMdRebaseLbls(ir any, base any, acc any) any {
+func xaMdRebaseNum(n any, base any, lim any, fname any) any {
+	if ((n < 0) || (n >= lim)) {
+		panic(alCat("xa-x64-compile-media-leaf: label ", alCat(alStr(n), alCat(" out of reserved range in ", fname))))
+	} else {
+		return alWrap((base + n))
+	}
+}
+
+// Shift every numeric local label (0=label, 5=jcc, 6=jcc-s, 7=jmp, 8=jmp-s, 9=call) in a media leaf IR by `base`,
+// rejecting out-of-range numeric labels (`[0, lim)`) and duplicate label definitions inside the leaf.
+func xaMdRebaseLbls(ir any, base any, lim any, fname any, seen any, acc any) any {
 	if (ir == nil) {
 		return reverse(acc)
 	} else {
 		ins := alHead(ir)
 		op := alHead(ins)
+		seen1 := func() any {
+			if (op == 0) {
+				lbl := nth(1, ins)
+				if ((!(seen == nil)) && alHas(seen, lbl)) {
+					panic(alCat("xa-x64-compile-media-leaf: duplicate label ", alCat(alStr(lbl), alCat(" in ", fname))))
+				} else {
+					return alPut(func() any { if (seen == nil) { return map[any]any{} }; return seen }(), lbl, true)
+				}
+			} else {
+				return seen
+			}
+		}()
 		ni := func() any {
-			if (((op == 0) || (op == 7)) && numberp(nth(1, ins))) {
-				return []any{op, alWrap((base + nth(1, ins)))}
-			} else if ((op == 5) && numberp(nth(2, ins))) {
-				return []any{op, nth(1, ins), alWrap((base + nth(2, ins)))}
+			if (((op == 0) || (op == 7) || (op == 8) || (op == 9)) && numberp(nth(1, ins))) {
+				return []any{op, xaMdRebaseNum(nth(1, ins), base, lim, fname)}
+			} else if (((op == 5) || (op == 6)) && numberp(nth(2, ins))) {
+				return []any{op, nth(1, ins), xaMdRebaseNum(nth(2, ins), base, lim, fname)}
 			} else {
 				return ins
 			}
 		}()
-		return xaMdRebaseLbls(alTail(ir), base, alCons(ni, acc))
+		return xaMdRebaseLbls(alTail(ir), base, lim, fname, seen1, alCons(ni, acc))
 	}
 }
 
 // Compile one `x64-hw-leaf` media routine, reserving 2048 unique numeric labels in `cmod` so XAO and .o bundles never collide.
 func xaX64CompileMediaLeaf(fname any, cmod any) any {
-	bl := xaBeX64ReserveBlkLbls(2048, cmod)
+	lim := 2048
+	bl := xaBeX64ReserveBlkLbls(lim, cmod)
 	base := alHead(bl)
 	cmod2 := alTail(bl)
 	cmod3 := func() any { if alEqual(fname, "rt_r5_vp8_lpf_hw") { return xaR5xVp8P4ShufData(cmod2) }; return cmod2 }()
-	ir := xaMdRebaseLbls(xaX64MediaLeafIr(fname), base, nil)
+	ir := xaMdRebaseLbls(xaX64MediaLeafIr(fname), base, lim, fname, map[any]any{}, nil)
 	return xaAirOk([]any{ir, cmod3, []any{0, 0, 0, alSym("fast"), []any{nil, 0, true, 0}}})
 }
 

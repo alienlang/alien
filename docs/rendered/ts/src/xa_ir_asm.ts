@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 224 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 226 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1028,6 +1028,30 @@ export function xaSbHasP(s: unknown, sb: unknown): unknown {
 /** Record a label's address/entry in the assembler label map, lazily creating the map if nil. */
 export function xaLblPut(lbl: unknown, v: unknown, ltbl: unknown): unknown {
   return mapPut(((ltbl === null) ? new Map() : ltbl), lbl, v);
+}
+
+/** Insert `lbl -> v` into map `ltbl`, failing closed on duplicate label definitions instead of silently overwriting. */
+export function xaLblPutStrict(lbl: unknown, v: unknown, ltbl: unknown): unknown {
+  if (((!(ltbl === null)) && ltbl.has(lbl))) {
+    throw new Error(("xa-asm: duplicate label definition: " + al_str(lbl)));
+  } else {
+    return mapPut(((ltbl === null) ? new Map() : ltbl), lbl, v);
+  }
+}
+
+/** Insert local numeric label `lbl -> v` into a map (`usemap`) or short alist (`<=8` labels), rejecting duplicates. */
+export function xaLblLocalPutStrict(lbl: unknown, v: unknown, usemap: unknown, ltbl: unknown): unknown {
+  if (al_truthy(usemap)) {
+    if (ltbl.has(lbl)) {
+      throw new Error(("xa-asm: duplicate label definition: " + al_str(lbl)));
+    } else {
+      return mapPut(ltbl, lbl, v);
+    }
+  } else if ((!(assoc(lbl, ltbl) === null))) {
+    throw new Error(("xa-asm: duplicate label definition: " + al_str(lbl)));
+  } else {
+    return cons(cons(lbl, v), ltbl);
+  }
 }
 
 /** Map x86-64 GPR number 0..15 to its 64-bit Intel/GAS register name (rax..r15). */

@@ -2203,7 +2203,7 @@ xa_pass1_loop(Insts, Pos, Vbase, Tbl) ->
             Rest = al_cdr(Insts),
             Op = al_car(Ins),
             case Op of
-                0 -> xa_pass1_loop(Rest, Pos, Vbase, xa_lbl_put(al_car(al_cdr(Ins)), al_wrap((Vbase + Pos)), Tbl));
+                0 -> xa_pass1_loop(Rest, Pos, Vbase, xa_lbl_put_strict(al_car(al_cdr(Ins)), al_wrap((Vbase + Pos)), Tbl));
                 AlCase_1 when AlCase_1 =:= 46; AlCase_1 =:= 47 -> xa_pass1_loop(Rest, al_wrap((Pos + 8)), Vbase, Tbl);
                 48 -> xa_pass1_loop(Rest, al_wrap((Pos + al_len(al_car(al_cdr(Ins))))), Vbase, Tbl);
                 49 -> xa_pass1_loop(Rest, al_wrap((Pos + al_car(al_cdr(Ins)))), Vbase, Tbl);
@@ -2401,7 +2401,7 @@ xa_pass1_align_loop(Insts, Pos, Vbase, Acnt, Tbl) ->
                         Pos,
                         Vbase,
                         Acnt,
-                        xa_lbl_put(al_nth(1, Ins), al_cons(al_wrap((Vbase + Pos)), Acnt), Tbl)
+                        xa_lbl_put_strict(al_nth(1, Ins), al_cons(al_wrap((Vbase + Pos)), Acnt), Tbl)
                     );
                 false ->
                     Sz = xa_inst_size(Ins, Pos),
@@ -2460,7 +2460,7 @@ xa_relax_pass1_loop(Insts, Oldp, Newp, Vbase, Acnt, Tbla, Tbl1, Acc) ->
                     Vbase,
                     Acnt,
                     Tbla,
-                    xa_lbl_put(al_nth(1, Ins), al_wrap((Vbase + Newp)), Tbl1),
+                    xa_lbl_put_strict(al_nth(1, Ins), al_wrap((Vbase + Newp)), Tbl1),
                     al_cons(Ins, Acc)
                 );
                 false -> case (Op =:= 51) of
@@ -2954,22 +2954,9 @@ xa_apply_evts_nobr(Fevts, Vbase, Usemap, Gtbl, Ltbl) ->
                                 Vbase,
                                 Usemap,
                                 Gtbl,
-                                case al_truthy(Usemap) of
-                                    true -> al_put(Ltbl, Lbl, Addr);
-                                    false -> al_cons(al_cons(Lbl, Addr), Ltbl)
-                                end
+                                xa_lbl_local_put_strict(Lbl, Addr, Usemap, Ltbl)
                             );
-                        false ->
-                            xa_apply_evts_nobr(
-                                al_cdr(Fevts),
-                                Vbase,
-                                Usemap,
-                                al_put(case (Gtbl =:= nil orelse Gtbl =:= []) of
-                                    true -> #{};
-                                    false -> Gtbl
-                                end, Lbl, Addr),
-                                Ltbl
-                            )
+                        false -> xa_apply_evts_nobr(al_cdr(Fevts), Vbase, Usemap, xa_lbl_put_strict(Lbl, Addr, Gtbl), Ltbl)
                     end;
                 false -> xa_apply_evts_nobr(al_cdr(Fevts), Vbase, Usemap, Gtbl, Ltbl)
             end
@@ -3006,26 +2993,10 @@ xa_relax_fn_events(Evts, Newp, Vbase, Tbla, Usemap, Gtbl, Ltbl, Brflags) ->
                                     Tbla,
                                     Usemap,
                                     Gtbl,
-                                    case al_truthy(Usemap) of
-                                        true -> al_put(Ltbl, Lbl, Addr);
-                                        false -> al_cons(al_cons(Lbl, Addr), Ltbl)
-                                    end,
+                                    xa_lbl_local_put_strict(Lbl, Addr, Usemap, Ltbl),
                                     Brflags
                                 );
-                            false ->
-                                xa_relax_fn_events(
-                                    Rest,
-                                    P0,
-                                    Vbase,
-                                    Tbla,
-                                    Usemap,
-                                    al_put(case (Gtbl =:= nil orelse Gtbl =:= []) of
-                                        true -> #{};
-                                        false -> Gtbl
-                                    end, Lbl, Addr),
-                                    Ltbl,
-                                    Brflags
-                                )
+                            false -> xa_relax_fn_events(Rest, P0, Vbase, Tbla, Usemap, xa_lbl_put_strict(Lbl, Addr, Gtbl), Ltbl, Brflags)
                         end;
                         5 -> Oldp = case (is_list(Pa) andalso Pa =/= []) of
                             true -> al_car(Pa);

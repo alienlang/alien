@@ -1650,11 +1650,12 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// True when pure copy `iv` may take its source's register (occupancy `occ`): it crosses no call, safepoint, or cold
-/// safepoint (explicit arithmetic clobbers are excluded by `cm` at the caller) and conflicts only with its copy class.
+/// True when pure copy `iv` may take its source's register (`occ`): crosses no call, safepoint, `'csp`, or list `xp`
+/// (explicit arithmetic clobbers are excluded by `cm` at the caller) and conflicts only with its copy class.
 // local
 [[nodiscard]] AlVal xa_air_ra_lx_copy_fits_p(auto occ, auto iv, auto rs, auto s) {
   const auto r = xa_air_ra_iv_croot(iv);
+  const auto xp = xa_air_ra_iv_xp(iv);
   return al_and(
     (!al_is_null(r)),
     [&]() -> AlVal {
@@ -1662,9 +1663,14 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         al_is_null(al_at_c<4>(iv)),
         [&]() -> AlVal {
           return al_and(
-            (!(al_eq(xa_air_ra_iv_xp(iv), al_sym("csp")))),
+            (!(al_eq(xp, al_sym("csp")))),
             [&]() -> AlVal {
-              return xa_air_ra_lx_fits_class_p(occ, rs, s, r);
+              return al_and(
+                (!al_is_pair(xp)),
+                [&]() -> AlVal {
+                  return xa_air_ra_lx_fits_class_p(occ, rs, s, r);
+                }
+              );
             }
           );
         }
@@ -1951,14 +1957,21 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Copy-class spill-bank key `(cls . bank)` for non-SIMD spilled intervals that may safely share one stack slot
-/// (unconditionally skips intervals crossing any safepoint or `'csp` to satisfy `xa-air-ra-chk-coloc` in both GC
-/// and `nogc` functions, and separates `'gc`/`'raw` banks when `allow-gc-p` is set).
+/// (unconditionally skips intervals crossing any safepoint, `'csp`, or non-compact position list to satisfy
+/// `xa-air-ra-chk-coloc` in both GC and `nogc` functions, skips arena-born GC intervals so they never inherit
+/// a non-arena copy's hole-reused slot, and separates `'gc`/`'raw` banks when `allow-gc-p` is set).
 // local
 [[nodiscard]] AlVal xa_air_ra_spill_cc_key(auto iv, auto allow_gc_p) {
   const auto rk = xa_air_ra_rep_kind(al_at_c<1>(iv));
+  const auto xp = xa_air_ra_iv_xp(iv);
   if (al_eq(rk, al_sym("simd")) || (al_len(iv) < int64_t{6})) {
     return nullptr;
-  } else if (al_truthy(al_at_c<4>(iv)) || al_eq(xa_air_ra_iv_xp(iv), al_sym("csp"))) {
+  } else if (al_truthy(al_at_c<4>(iv)) || al_eq(xp, al_sym("csp")) || al_is_pair(xp)) {
+    return nullptr;
+  } else if (al_truthy(allow_gc_p) &&
+    al_eq(rk, al_sym("val")) &&
+    (al_len(iv) > int64_t{8}) &&
+    (!al_is_null(al_at_c<8>(iv)))) {
     return nullptr;
   } else {
     return al_cons(xa_air_ra_iv_class(iv), ((al_truthy(allow_gc_p) && al_eq(rk, al_sym("val"))) ? al_sym("gc") : al_sym("raw")));

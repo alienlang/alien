@@ -4083,6 +4083,11 @@ func xaAirFfiNogcP(_ nm: Any?) -> Any? {
         nm == "rt_ffi_write_i64" ||
         nm == "rt_ffi_write_f64" ||
         nm == "rt_ffi_write_f32" ||
+        nm == "rt_ffi_read_f64_u" ||
+        nm == "rt_ffi_read_f32_u" ||
+        nm == "rt_ffi_write_f64_u" ||
+        nm == "rt_ffi_write_f32_u" ||
+        nm == "rt_ffi_err_int_ovf" ||
         nm == "rt_ffi_read_u32_be" ||
         nm == "rt_ffi_write_u32_be" ||
         nm == "rt_ffi_write_u64_be" ||

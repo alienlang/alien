@@ -828,16 +828,17 @@ def xa_air_ra_lx_fits_class_p(occ, rs, s, cls):
     else:
         return xa_air_ra_lx_fits_class_p(tail(occ), rs, s, cls)
 
-# True when pure copy `iv` may take its source's register (occupancy `occ`): it crosses no call, safepoint, or cold
-# safepoint (explicit arithmetic clobbers are excluded by `cm` at the caller) and conflicts only with its copy class.
+# True when pure copy `iv` may take its source's register (`occ`): crosses no call, safepoint, `'csp`, or list `xp`
+# (explicit arithmetic clobbers are excluded by `cm` at the caller) and conflicts only with its copy class.
 # local
 def xa_air_ra_lx_copy_fits_p(occ, iv, rs, s):
     r = xa_air_ra_iv_croot(iv)
+    xp = xa_air_ra_iv_xp(iv)
     return (
         (
             (
-                xa_air_ra_lx_fits_class_p(occ, rs, s, r)
-                if (not al_eq(xa_air_ra_iv_xp(iv), sym("csp")))
+                (xa_air_ra_lx_fits_class_p(occ, rs, s, r) if (not pairp(xp)) else None)
+                if (not al_eq(xp, sym("csp")))
                 else None
             )
             if (iv[4] is None)
@@ -1058,14 +1059,18 @@ def xa_air_ra_sb_alloc(bk, iv, rs, s: int, e: int, gc_p, locs, hole_ok):
             return xa_air_ra_sb_commit(bk2, (hs if (hs >= 0) else nx), iv, rs, s, e, arid_p)
 
 # Copy-class spill-bank key `(cls . bank)` for non-SIMD spilled intervals that may safely share one stack slot
-# (unconditionally skips intervals crossing any safepoint or `'csp` to satisfy `xa-air-ra-chk-coloc` in both GC
-# and `nogc` functions, and separates `'gc`/`'raw` banks when `allow-gc-p` is set).
+# (unconditionally skips intervals crossing any safepoint, `'csp`, or non-compact position list to satisfy
+# `xa-air-ra-chk-coloc` in both GC and `nogc` functions, skips arena-born GC intervals so they never inherit
+# a non-arena copy's hole-reused slot, and separates `'gc`/`'raw` banks when `allow-gc-p` is set).
 # local
 def xa_air_ra_spill_cc_key(iv, allow_gc_p):
     rk = xa_air_ra_rep_kind(iv[1])
+    xp = xa_air_ra_iv_xp(iv)
     if (al_eq(rk, sym("simd")) or (al_len(iv) < 6)):
         return None
-    elif (al_truthy(iv[4]) or al_eq(xa_air_ra_iv_xp(iv), sym("csp"))):
+    elif (al_truthy(iv[4]) or al_eq(xp, sym("csp")) or pairp(xp)):
+        return None
+    elif (al_truthy(allow_gc_p) and al_eq(rk, sym("val")) and (al_len(iv) > 8) and (not (iv[8] is None))):
         return None
     else:
         return cons(

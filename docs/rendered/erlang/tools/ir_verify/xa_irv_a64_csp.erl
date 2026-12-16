@@ -1193,6 +1193,11 @@ xav_a64_csp_rt_nogc_names() ->
         "rt_ffi_write_i64",
         "rt_ffi_write_f64",
         "rt_ffi_write_f32",
+        "rt_ffi_read_f64_u",
+        "rt_ffi_read_f32_u",
+        "rt_ffi_write_f64_u",
+        "rt_ffi_write_f32_u",
+        "rt_ffi_err_int_ovf",
         "rt_ffi_read_u32_be",
         "rt_ffi_write_u32_be",
         "rt_ffi_write_u64_be",
@@ -4379,7 +4384,12 @@ xav_a64_gc_rt_fix_ret_p(Tgt) ->
         (Tgt =:= "rt_b_fx_sub_v") orelse
         (Tgt =:= "rt_b_fx_mul") orelse
         (Tgt =:= "rt_b_fx_div") orelse
-        (Tgt =:= "rt_b_fx_mod")).
+        (Tgt =:= "rt_b_fx_mod") orelse
+        (Tgt =:= "rt_ffi_read_i64_fx") orelse
+        (Tgt =:= "rt_ffi_read_u8") orelse
+        (Tgt =:= "rt_ffi_read_i32") orelse
+        (Tgt =:= "rt_ffi_read_u32") orelse
+        (Tgt =:= "rt_ffi_read_u32_be")).
 
 %% Mark multi-value `call`/`call.u` destinations `dsts[i]` whose lane `i < 8` is set in callee fixnum mask `cm`.
 % -spec xav_a64_gc_mv_call_fix(any(), integer(), integer(), xai_str_set()) -> xai_str_set().

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 194 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 197 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -5943,6 +5943,94 @@ func xaAirOptLSlFixGuard(blk any, blks any, blkidx any) any {
 			}
 		} else {
 			return nil
+		}
+	}
+}
+
+// Simultaneously bind block params `params` from incoming `eargs` for a single boolean fact set `old-s` (optionally
+// also seeding `(facts fix)` params when `fix-fact-p` is true), clearing unmatched params so backedges stay sound.
+func xaAirOptLSbposBindSetLoop(params any, eargs any, oldS any, curS any, fixFactP any) any {
+	if (params == nil) {
+		return curS
+	} else {
+		p := alHead(params)
+		pn := xaAirVParamName(p)
+		pt := xaAirVParamType(p)
+		ok := alOr(
+			alAnd(fixFactP, func() any { return xaAirVHasFactP(xaAirVParamFacts(p), "fix") }),
+			func() any {
+				return xaAirOptLSbposOpIsFixP(alHead(eargs), pt, oldS)
+			},
+		)
+		ns := func() any { if alTruthy(ok) { return xaAirOptLSbposSetPut(curS, pn) }; return xaAirOptLSbposSetDel(curS, pn) }()
+		return xaAirOptLSbposBindSetLoop(alTail(params), alTail(eargs), oldS, ns, fixFactP)
+	}
+}
+
+// Applies incoming edge argument list `eargs` to target block parameters `bparams` on 7-slot state `st`.
+func xaAirOptLSbposWithEdgeParams(st any, bparams any, eargs any) any {
+	if (bparams == nil) {
+		return st
+	} else {
+		same := (xaListLen(bparams) == xaListLen(eargs))
+		o4 := nth(4, st)
+		o5 := nth(5, st)
+		o6 := nth(6, st)
+		n4 := func() any { if alTruthy(same) { return xaAirOptLSbposBindSetLoop(bparams, eargs, o4, o4, true) }; return xaAirOptLSbposDelParams(bparams, o4) }()
+		n5 := func() any { if alTruthy(same) { return xaAirOptLSbposBindSetLoop(bparams, eargs, o5, o5, true) }; return xaAirOptLSbposDelParams(bparams, o5) }()
+		n6 := func() any { if alTruthy(same) { return xaAirOptLSbposBindSetLoop(bparams, eargs, o6, o6, nil) }; return xaAirOptLSbposDelParams(bparams, o6) }()
+		return []any{nth(0, st), nth(1, st), nth(2, st), nth(3, st), n4, n5, n6}
+	}
+}
+
+// Refines a `br` predecessor's exit state for its true (`is-true-p=t`) or false arm when `bt != bf`, propagating
+// `sandbox != 2`, positive pointer facts, `fix`, `int` (`fix || bigint`), and deduced `bigint` (`int && !fix`).
+func xaAirOptLSbposBrArmState(outPair any, cOp any, isTrueP any, bt any, bf any, info any) any {
+	st := alHead(outPair)
+	sbEq2s := alTail(outPair)
+	if ((!(alEq(xaAirVOpTag(cOp), alSym("var")))) || (bt == nil) || (bf == nil) || (bt == bf)) {
+		return st
+	} else {
+		cn := xaAirVOpArg1(cOp)
+		sb := nth(0, st)
+		posM := nth(1, st)
+		posV := nth(2, st)
+		nzV := nth(3, st)
+		fixV := nth(4, st)
+		intV := nth(5, st)
+		bgV := nth(6, st)
+		vbM := nth(2, info)
+		fixM := nth(3, info)
+		nfixM := nth(4, info)
+		gt0M := nth(5, info)
+		bgM := nth(7, info)
+		if (!alTruthy(isTrueP)) {
+			sb1 := func() any { if alHas(sbEq2s, cn) { return true }; return sb }()
+			fp := alGet(fixM, cn)
+			nfp := alGet(nfixM, cn)
+			fx1 := func() any { if (nfp == nil) { return fixV }; return xaAirOptLSbposSetPut(fixV, nfp) }()
+			in1 := func() any { if (nfp == nil) { return intV }; return xaAirOptLSbposSetPut(intV, nfp) }()
+			bg1 := func() any { if ((!(fp == nil)) && alTruthy(xaAirOptLSbposSetHasP(intV, fp))) { return xaAirOptLSbposSetPut(bgV, fp) }; return bgV }()
+			if (alEq(sb1, sb) && alEq(fx1, fixV) && alEq(in1, intV) && alEq(bg1, bgV)) {
+				return st
+			} else {
+				return []any{sb1, posM, posV, nzV, fx1, in1, bg1}
+			}
+		} else {
+			gv := alGet(gt0M, cn)
+			gp := func() any { if (gv == nil) { return nil }; return alGet(vbM, gv) }()
+			pos1 := func() any { if (gv == nil) { return posM }; return xaAirOptLSbposSetPut(posM, gv) }()
+			pv1 := func() any { if (gp == nil) { return posV }; return xaAirOptLSbposSetPut(posV, gp) }()
+			nz1 := func() any { if (gp == nil) { return nzV }; return xaAirOptLSbposSetPut(nzV, gp) }()
+			fp := alGet(fixM, cn)
+			bp := alGet(bgM, cn)
+			nfp := alGet(nfixM, cn)
+			fx1 := func() any { if (fp == nil) { return fixV }; return xaAirOptLSbposSetPut(fixV, fp) }()
+			in0 := func() any { if (fp == nil) { return intV }; return xaAirOptLSbposSetPut(intV, fp) }()
+			in1 := func() any { if (bp == nil) { return in0 }; return xaAirOptLSbposSetPut(in0, bp) }()
+			bg0 := func() any { if (bp == nil) { return bgV }; return xaAirOptLSbposSetPut(bgV, bp) }()
+			bg1 := func() any { if ((!(nfp == nil)) && alTruthy(xaAirOptLSbposSetHasP(intV, nfp))) { return xaAirOptLSbposSetPut(bg0, nfp) }; return bg0 }()
+			return []any{sb, pos1, pv1, nz1, fx1, in1, bg1}
 		}
 	}
 }

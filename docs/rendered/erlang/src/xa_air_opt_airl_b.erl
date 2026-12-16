@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 194 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 197 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_opt_gvn_nonbarrier_fast_p/1, xa_air_opt_gvn_barrier_p/2, xa_air_opt_gvn_special_attrs_p/1, xa_air_opt_tags_has_p/2, xa_air_opt_gvn_arith_key/2, xa_air_opt_gvn_key/5, xa_air_opt_gvn_prefix/4, xa_air_opt_gvn_key_mem_p/1, xa_air_opt_gvn_filter_pure/1, xa_air_opt_gvn_av_empty/0, xa_air_opt_gvn_safe_p/2, xa_air_opt_gvn_av_safe/1, xa_air_opt_gvn_av_put/3, xa_air_opt_gvn_av_inter/2, xa_air_opt_gvn_sandbox_key/2, xa_air_opt_gvn_in_edge/2, xa_air_opt_gvn_in/3, xa_air_opt_gvn_branch/3, xa_air_opt_gvn_term/3, xa_air_opt_gvn_preds_opt/5, xa_air_opt_gvn_opt_aux/7, xa_air_opt_jt_low3/1, xa_air_opt_jt_imm_info/2, xa_air_opt_jt_and_info/2, xa_air_opt_jt_eval_op/6, xa_air_opt_jt_params_put/3, xa_air_opt_jt_isect/5, xa_air_opt_jt_idom/5, xa_air_opt_jt_dom_p/4, xa_air_opt_jt_dom_ok_p/5, xa_air_opt_h_pre_after_jt/4, xa_air_opt_gvn_jt/7, xa_air_opt_l_sc_facts_compat_p/2, xa_air_opt_l_sc_protected_fact_p/1, xa_air_opt_l_sc_check_param/4, xa_air_opt_l_sc_starts_pinned_p/1, xa_air_opt_l_simp_cfg_core/7, xa_air_opt_l_fd_jump/2, xa_air_opt_l_fd_incnt_ops/3, xa_air_opt_l_fd_count_want/5, xa_air_opt_l_fd_subst_ops/3, xa_air_opt_l_fd_plain_blk_p/1, xa_air_opt_l_fuse_diamonds_core/4, xa_air_opt_l_kgf_def/3, xa_air_opt_l_kgf_op/1, xa_air_opt_l_kgf_var_imm/1, xa_air_opt_l_fn_pre/1, xa_air_opt_l_fn/1, xa_air_opt_l_fn_core/1, xa_air_opt_l_fns_loop/2, xa_air_opt_l_mod/1, xa_air_opt_l_fold_loadx_inst/6, xa_air_opt_l_sr_void_inst/25, xa_air_brs_has_cand_p/4, xa_air_opt_l_sl_fix_guard/3]).
+-export([xa_air_opt_gvn_nonbarrier_fast_p/1, xa_air_opt_gvn_barrier_p/2, xa_air_opt_gvn_special_attrs_p/1, xa_air_opt_tags_has_p/2, xa_air_opt_gvn_arith_key/2, xa_air_opt_gvn_key/5, xa_air_opt_gvn_prefix/4, xa_air_opt_gvn_key_mem_p/1, xa_air_opt_gvn_filter_pure/1, xa_air_opt_gvn_av_empty/0, xa_air_opt_gvn_safe_p/2, xa_air_opt_gvn_av_safe/1, xa_air_opt_gvn_av_put/3, xa_air_opt_gvn_av_inter/2, xa_air_opt_gvn_sandbox_key/2, xa_air_opt_gvn_in_edge/2, xa_air_opt_gvn_in/3, xa_air_opt_gvn_branch/3, xa_air_opt_gvn_term/3, xa_air_opt_gvn_preds_opt/5, xa_air_opt_gvn_opt_aux/7, xa_air_opt_jt_low3/1, xa_air_opt_jt_imm_info/2, xa_air_opt_jt_and_info/2, xa_air_opt_jt_eval_op/6, xa_air_opt_jt_params_put/3, xa_air_opt_jt_isect/5, xa_air_opt_jt_idom/5, xa_air_opt_jt_dom_p/4, xa_air_opt_jt_dom_ok_p/5, xa_air_opt_h_pre_after_jt/4, xa_air_opt_gvn_jt/7, xa_air_opt_l_sc_facts_compat_p/2, xa_air_opt_l_sc_protected_fact_p/1, xa_air_opt_l_sc_check_param/4, xa_air_opt_l_sc_starts_pinned_p/1, xa_air_opt_l_simp_cfg_core/7, xa_air_opt_l_fd_jump/2, xa_air_opt_l_fd_incnt_ops/3, xa_air_opt_l_fd_count_want/5, xa_air_opt_l_fd_subst_ops/3, xa_air_opt_l_fd_plain_blk_p/1, xa_air_opt_l_fuse_diamonds_core/4, xa_air_opt_l_kgf_def/3, xa_air_opt_l_kgf_op/1, xa_air_opt_l_kgf_var_imm/1, xa_air_opt_l_fn_pre/1, xa_air_opt_l_fn/1, xa_air_opt_l_fn_core/1, xa_air_opt_l_fns_loop/2, xa_air_opt_l_mod/1, xa_air_opt_l_fold_loadx_inst/6, xa_air_opt_l_sr_void_inst/25, xa_air_brs_has_cand_p/4, xa_air_opt_l_sl_fix_guard/3, xa_air_opt_l_sbpos_bind_set_loop/5, xa_air_opt_l_sbpos_with_edge_params/3, xa_air_opt_l_sbpos_br_arm_state/6]).
 
 %% Fast-path predicate for common pure/read-only AIR-H and AIR-L ops that never act as GVN memory/GC barriers
 %% when carrying no attribute overrides, dispatching by 1st and 3rd character to avoid xa-air-op-info scans.
@@ -6294,6 +6294,149 @@ xa_air_opt_l_sl_fix_guard(Blk, Blks, Blkidx) ->
                         false -> nil
                     end;
                 false -> nil
+            end
+    end.
+
+%% Simultaneously bind block params `params` from incoming `eargs` for a single boolean fact set `old-s` (optionally
+%% also seeding `(facts fix)` params when `fix-fact-p` is true), clearing unmatched params so backedges stay sound.
+xa_air_opt_l_sbpos_bind_set_loop(Params, Eargs, OldS, CurS, FixFactP) ->
+    case (Params =:= nil orelse Params =:= []) of
+        true -> CurS;
+        false ->
+            P = al_car(Params),
+            Pn = xa_air_v_param_name(P),
+            Pt = xa_air_v_param_type(P),
+            Ok = case case al_truthy(FixFactP) of
+                true ->
+                    xa_air_v_has_fact_p(xa_air_v_param_facts(P), "fix");
+                false -> nil
+            end of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    xa_air_opt_l_sbpos_op_is_fix_p(al_car(Eargs), Pt, OldS)
+            end,
+            Ns = case al_truthy(Ok) of
+                true -> xa_air_opt_l_sbpos_set_put(CurS, Pn);
+                false -> xa_air_opt_l_sbpos_set_del(CurS, Pn)
+            end,
+            xa_air_opt_l_sbpos_bind_set_loop(al_cdr(Params), al_cdr(Eargs), OldS, Ns, FixFactP)
+    end.
+
+%% Applies incoming edge argument list `eargs` to target block parameters `bparams` on 7-slot state `st`.
+xa_air_opt_l_sbpos_with_edge_params(St, Bparams, Eargs) ->
+    case (Bparams =:= nil orelse Bparams =:= []) of
+        true -> St;
+        false ->
+            Same = (xa_list_len(Bparams) =:= xa_list_len(Eargs)),
+            O4 = al_nth(4, St),
+            O5 = al_nth(5, St),
+            O6 = al_nth(6, St),
+            N4 = case al_truthy(Same) of
+                true -> xa_air_opt_l_sbpos_bind_set_loop(Bparams, Eargs, O4, O4, true);
+                false -> xa_air_opt_l_sbpos_del_params(Bparams, O4)
+            end,
+            N5 = case al_truthy(Same) of
+                true -> xa_air_opt_l_sbpos_bind_set_loop(Bparams, Eargs, O5, O5, true);
+                false -> xa_air_opt_l_sbpos_del_params(Bparams, O5)
+            end,
+            N6 = case al_truthy(Same) of
+                true -> xa_air_opt_l_sbpos_bind_set_loop(Bparams, Eargs, O6, O6, nil);
+                false -> xa_air_opt_l_sbpos_del_params(Bparams, O6)
+            end,
+            [al_nth(0, St), al_nth(1, St), al_nth(2, St), al_nth(3, St), N4, N5, N6]
+    end.
+
+%% Refines a `br` predecessor's exit state for its true (`is-true-p=t`) or false arm when `bt != bf`, propagating
+%% `sandbox != 2`, positive pointer facts, `fix`, `int` (`fix || bigint`), and deduced `bigint` (`int && !fix`).
+xa_air_opt_l_sbpos_br_arm_state(OutPair, COp, IsTrueP, Bt, Bf, Info) ->
+    St = al_car(OutPair),
+    SbEq2s = al_cdr(OutPair),
+    case ((not (xa_air_v_op_tag(COp) =:= var)) orelse
+        (Bt =:= nil orelse Bt =:= []) orelse
+        (Bf =:= nil orelse Bf =:= []) orelse
+        (Bt =:= Bf)) of
+        true -> St;
+        false ->
+            Cn = xa_air_v_op_arg1(COp),
+            Sb = al_nth(0, St),
+            PosM = al_nth(1, St),
+            PosV = al_nth(2, St),
+            NzV = al_nth(3, St),
+            FixV = al_nth(4, St),
+            IntV = al_nth(5, St),
+            BgV = al_nth(6, St),
+            VbM = al_nth(2, Info),
+            FixM = al_nth(3, Info),
+            NfixM = al_nth(4, Info),
+            Gt0M = al_nth(5, Info),
+            BgM = al_nth(7, Info),
+            case (not al_truthy(IsTrueP)) of
+                true ->
+                    Sb1 = case maps:is_key(Cn, SbEq2s) of
+                        true -> true;
+                        false -> Sb
+                    end,
+                    Fp = maps:get(Cn, FixM, nil),
+                    Nfp = maps:get(Cn, NfixM, nil),
+                    Fx1 = case (Nfp =:= nil orelse Nfp =:= []) of
+                        true -> FixV;
+                        false -> xa_air_opt_l_sbpos_set_put(FixV, Nfp)
+                    end,
+                    In1 = case (Nfp =:= nil orelse Nfp =:= []) of
+                        true -> IntV;
+                        false -> xa_air_opt_l_sbpos_set_put(IntV, Nfp)
+                    end,
+                    Bg1 = case ((not (Fp =:= nil orelse Fp =:= [])) andalso al_truthy(xa_air_opt_l_sbpos_set_has_p(IntV, Fp))) of
+                        true -> xa_air_opt_l_sbpos_set_put(BgV, Fp);
+                        false -> BgV
+                    end,
+                    case ((Sb1 =:= Sb) andalso (Fx1 =:= FixV) andalso (In1 =:= IntV) andalso (Bg1 =:= BgV)) of
+                        true -> St;
+                        false -> [Sb1, PosM, PosV, NzV, Fx1, In1, Bg1]
+                    end;
+                false ->
+                    Gv = maps:get(Cn, Gt0M, nil),
+                    Gp = case (Gv =:= nil orelse Gv =:= []) of
+                        true -> nil;
+                        false -> maps:get(Gv, VbM, nil)
+                    end,
+                    Pos1 = case (Gv =:= nil orelse Gv =:= []) of
+                        true -> PosM;
+                        false -> xa_air_opt_l_sbpos_set_put(PosM, Gv)
+                    end,
+                    Pv1 = case (Gp =:= nil orelse Gp =:= []) of
+                        true -> PosV;
+                        false -> xa_air_opt_l_sbpos_set_put(PosV, Gp)
+                    end,
+                    Nz1 = case (Gp =:= nil orelse Gp =:= []) of
+                        true -> NzV;
+                        false -> xa_air_opt_l_sbpos_set_put(NzV, Gp)
+                    end,
+                    Fp_1 = maps:get(Cn, FixM, nil),
+                    Bp = maps:get(Cn, BgM, nil),
+                    Nfp_1 = maps:get(Cn, NfixM, nil),
+                    Fx1_1 = case (Fp_1 =:= nil orelse Fp_1 =:= []) of
+                        true -> FixV;
+                        false -> xa_air_opt_l_sbpos_set_put(FixV, Fp_1)
+                    end,
+                    In0 = case (Fp_1 =:= nil orelse Fp_1 =:= []) of
+                        true -> IntV;
+                        false -> xa_air_opt_l_sbpos_set_put(IntV, Fp_1)
+                    end,
+                    In1_1 = case (Bp =:= nil orelse Bp =:= []) of
+                        true -> In0;
+                        false -> xa_air_opt_l_sbpos_set_put(In0, Bp)
+                    end,
+                    Bg0 = case (Bp =:= nil orelse Bp =:= []) of
+                        true -> BgV;
+                        false -> xa_air_opt_l_sbpos_set_put(BgV, Bp)
+                    end,
+                    Bg1_1 = case ((not (Nfp_1 =:= nil orelse Nfp_1 =:= [])) andalso
+                        al_truthy(xa_air_opt_l_sbpos_set_has_p(IntV, Nfp_1))) of
+                        true -> xa_air_opt_l_sbpos_set_put(Bg0, Nfp_1);
+                        false -> Bg0
+                    end,
+                    [Sb, Pos1, Pv1, Nz1, Fx1_1, In1_1, Bg1_1]
             end
     end.
 

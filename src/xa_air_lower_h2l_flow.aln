@@ -8,16 +8,6 @@
     (let ((name (car (car ps))))
       (xa-air-h2l-reserve-params (cdr ps) (if (has used name) used (xa-sb-put name t used))))))
 
-;; Shortlist box producers before edge kind propagation. An immediate runtime callee cannot change under SSA substitution.
-(def xa-air-h2l-f64-site-p (op args)
-  (or (equal op "h.f64.box")
-      (and (equal op "call.rt") (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym)
-           (let ((callee (str (xa-air-v-op-arg1 (car args)))))
-             (or (equal callee "rt_b_at") (equal callee "rt_b_f32_vec_ref") (string-eq-at callee 0 "rt_b_f64")
-                 (equal callee "rt_b_bits_to_f64")
-                 (equal callee "rt_ffi_read_f64") (equal callee "rt_ffi_read_f32") (equal callee "rt_ffi_f64_dot_ptr")
-                 (xa-word-rt-f64-p callee))))))
-
 ;; Propagate known kinds (fixnum immediates or typed variables) from a single predecessor's branch
 ;; arguments to target block parameters.
 (def- xa-air-h2l-prop-param-kinds (params args kind-map)
@@ -241,8 +231,12 @@
          (cset (xa-air-h2l-mp-cset cands kind-map (map))))
     (if (fx= (map-len cset) 0)
       kind-map
-      (let ((pk (xa-air-h2l-mp-fix cands kind-map cset (map) (fx+ (fx* 4 (map-len cset)) 4))))
-        (xa-air-h2l-mp-merge (map-keys pk) pk kind-map)))))
+      (let* ((pk (xa-air-h2l-mp-fix cands kind-map cset (map) (fx+ (fx* 4 (map-len cset)) 4)))
+             (pks (map-keys pk))
+             (km1 (xa-air-h2l-mp-merge pks pk kind-map)))
+        (if (and (not (eq km1 kind-map)) (xa-air-h2l-mp-has-f64-p pks pk))
+          (xa-air-h2l-prop-gen-f64-blks blocks 0 nb km1)
+          km1)))))
 
 ;; Classify an instruction as an inline unboxed-f64 consumer (`'unbox`, `'sqrt` (one f64 operand: `f64sqrt`,
 ;; `f64->bits`, `f64->int` or `int`), `'f64-to-str`, `'f64-set`, `'f64-push` (an inline float append), `'bin` or the
@@ -254,6 +248,14 @@
           (equal (xa-air-v-op-type (nth 0 args) valtbl) "val")
           (equal (xa-air-v-param-type (car dsts)) "f64"))
      'unbox)
+    ((and (fx= (xa-list-len args) 2) (pairp dsts) (null (cdr dsts))
+          (equal (xa-air-v-op-type (nth 0 args) valtbl) "val")
+          (equal (xa-air-v-op-type (nth 1 args) valtbl) "val")
+          (or (and (not (null (xa-air-h2l-gen-f64-lop op)))
+                   (let ((d0ty (xa-air-v-param-type (car dsts)))) (or (null d0ty) (equal d0ty "val"))))
+              (and (not (null (xa-air-h2l-gen-f64-cpred op)))
+                   (equal (xa-air-v-param-type (car dsts)) "b1"))))
+     'gbin)
     ((and (equal op "call.rt") (pairp dsts) (null (cdr dsts))
           (let ((d0ty (xa-air-v-param-type (car dsts))))
             (or (null d0ty) (equal d0ty "val")))
@@ -312,6 +314,14 @@
               (or (null d0ty) (equal d0ty "val"))
               (eq (xa-air-v-op-tag (nth 0 args)) 'var))
          t)
+        ((and (not (null (xa-air-h2l-gen-f64-lop op))) (fx= (xa-list-len args) 2)
+              (or (null d0ty) (equal d0ty "val"))
+              (equal (xa-air-v-op-type (nth 0 args) valtbl) "val")
+              (equal (xa-air-v-op-type (nth 1 args) valtbl) "val"))
+         (and (or (xa-air-h2l-op-is-kind-p (nth 0 orig-args) kmap "f64")
+                  (xa-air-h2l-op-is-kind-p (nth 0 args) kmap "f64"))
+              (or (xa-air-h2l-op-is-kind-p (nth 1 orig-args) kmap "f64")
+                  (xa-air-h2l-op-is-kind-p (nth 1 args) kmap "f64"))))
         ((and (equal op "call.rt") (or (null d0ty) (equal d0ty "val"))
               (pairp args) (eq (xa-air-v-op-tag (nth 0 args)) 'imm-sym))
          (let ((cname (str (xa-air-v-op-arg1 (nth 0 args))))
@@ -343,16 +353,6 @@
              ((xa-air-h2l-word-b2f-p cname args valtbl) t)
              (t nil))))
         (t nil)))))
-
-;; Boxes of raw f64 parameters may unbox from their dominating parameter in every block.
-(def- xa-air-h2l-pbox-add (op dst args valtbl pbox)
-  (if (and (equal op "h.f64.box") (pairp args) (null (cdr args)) (eq (xa-air-v-op-tag (car args)) 'var))
-    (let* ((name (xa-air-v-op-arg1 (car args)))
-           (ve (xa-air-v-val-entry name valtbl)))
-      (if (and (not (null ve)) (equal (str (nth 1 ve)) "f64") (equal (str (nth 5 ve)) "param"))
-        (put pbox dst name)
-        pbox))
-    pbox))
 
 ;; Confirm post-propagation box-elision candidates and collect raw parameter boxes from the same shortlist.
 (def- xa-air-h2l-f64-sites (sites valtbl blocks subst kmap def-blk cands pbox)
@@ -455,6 +455,11 @@
                              (nth 2 args) (nth 2 orig-args) t def-blk kmap pbox must-box)))
                   (xa-air-h2l-mark-f64-arg (nth 2 args) (nth 2 orig-args) b
                     (nth 1 args) (nth 1 orig-args) t def-blk kmap pbox mb1)))
+               ((eq ckind 'gbin)
+                (let ((mb1 (xa-air-h2l-mark-f64-arg (nth 0 args) (nth 0 orig-args) b
+                             (nth 1 args) (nth 1 orig-args) t def-blk kmap pbox must-box)))
+                  (xa-air-h2l-mark-f64-arg (nth 1 args) (nth 1 orig-args) b
+                    (nth 0 args) (nth 0 orig-args) t def-blk kmap pbox mb1)))
                (t
                 (xa-air-h2l-mark-vars-stk orig-args subst must-box)))))
       (xa-air-h2l-scan-f64-uses-insts insts (fx+ i 1) n b valtbl subst def-blk kmap pbox nmb))))
@@ -681,6 +686,10 @@
                  ;; A check the kind map proves emits nothing (`xa-air-h2l-check-known-p`), so it is no use either.
                  ((and (equal op "h.check") (xa-air-h2l-check-known-p (xa-air-v-op-arg1 (nth 0 args)) (nth 1 args) kmap))
                   'skip)
+                 ((and (equal op "call.rt") (pairp (xa-air-inst-dsts ins))
+                       (null (xa-air-v-get-attr (xa-air-inst-attrs ins) "cap"))
+                       (xa-air-h2l-fma-inline-p (xa-air-v-callee-name args) args orig-args kmap))
+                  'skip)
                  ((not (equal op "h.refine"))
                   (xa-air-h2l-is-f64-consumer-op-p op args (xa-air-inst-dsts ins) (xa-air-inst-attrs ins) valtbl))
                  ((xa-air-h2l-refine-narrows-p orig-args kmap) nil)
@@ -689,10 +698,14 @@
                    ((or (eq ck 'skip) (eq ck 'unbox) (eq ck 'sqrt) (eq ck 'f64-to-str)) bad)
                    ;; A packed setter stores its lane value from `f64-unbox-map` (its cold path re-boxes it).
                    ((eq ck 'f64-set) (xa-air-h2l-fp-bad-ops (list (nth 1 args) (nth 2 args)) cands bad))
+                   ((eq ck 'f64-push) (xa-air-h2l-fp-bad-ops (list (nth 1 args)) cands bad))
                    ((or (eq ck 'f64-sc1) (eq ck 'f64-sc2)) (xa-air-h2l-fp-bad-ops (xa-air-h2l-f64v-sc-rest ck args) cands bad))
                    ((eq ck 'bin)
                     (xa-air-h2l-fp-bin-opnd (nth 2 args) (nth 1 args) (nth 1 orig-args) cands kmap
                       (xa-air-h2l-fp-bin-opnd (nth 1 args) (nth 2 args) (nth 2 orig-args) cands kmap bad)))
+                   ((eq ck 'gbin)
+                    (xa-air-h2l-fp-bin-opnd (nth 1 args) (nth 0 args) (nth 0 orig-args) cands kmap
+                      (xa-air-h2l-fp-bin-opnd (nth 0 args) (nth 1 args) (nth 1 orig-args) cands kmap bad)))
                    (t (xa-air-h2l-fp-bad-ops args cands bad)))))
       (xa-air-h2l-fp-scan-insts insts (fx+ i 1) n subst valtbl cands kmap nbad))))
 

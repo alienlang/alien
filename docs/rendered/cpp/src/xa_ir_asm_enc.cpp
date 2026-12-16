@@ -5095,7 +5095,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
             rest,
             pos,
             vbase,
-            xa_lbl_put(al_head(al_tail(ins)), al_fx_add(vbase, pos), tbl)
+            xa_lbl_put_strict(al_head(al_tail(ins)), al_fx_add(vbase, pos), tbl)
           );
         }
         case int64_t{46}:
@@ -5344,7 +5344,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         pos,
         vbase,
         acnt,
-        xa_lbl_put(al_nth(int64_t{1}, ins), al_cons(al_fx_add(vbase, pos), acnt), tbl)
+        xa_lbl_put_strict(al_nth(int64_t{1}, ins), al_cons(al_fx_add(vbase, pos), acnt), tbl)
       );
     } else {
       const auto sz = xa_inst_size(ins, pos);
@@ -5411,7 +5411,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         vbase,
         acnt,
         tbla,
-        xa_lbl_put(al_nth(int64_t{1}, ins), al_fx_add(vbase, newp), tbl1),
+        xa_lbl_put_strict(al_nth(int64_t{1}, ins), al_fx_add(vbase, newp), tbl1),
         al_cons(ins, acc)
       );
     } else if (op == int64_t{51}) {
@@ -5999,14 +5999,14 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
           vbase,
           usemap,
           gtbl,
-          al_if(al_truthy(usemap), [&]() { return al_put(ltbl, lbl, addr); }, [&]() { return al_cons(al_cons(lbl, addr), ltbl); })
+          xa_lbl_local_put_strict(lbl, addr, usemap, ltbl)
         );
       } else {
         return xa_apply_evts_nobr(
           al_tail(fevts),
           vbase,
           usemap,
-          al_put(al_if(al_is_null(gtbl), [&]() { return AlMap{}; }, [&]() { return gtbl; }), lbl, addr),
+          xa_lbl_put_strict(lbl, addr, gtbl),
           ltbl
         );
       }
@@ -6050,7 +6050,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
                 tbla,
                 usemap,
                 gtbl,
-                al_if(al_truthy(usemap), [&]() { return al_put(ltbl, lbl, addr); }, [&]() { return al_cons(al_cons(lbl, addr), ltbl); }),
+                xa_lbl_local_put_strict(lbl, addr, usemap, ltbl),
                 brflags
               );
             } else {
@@ -6060,7 +6060,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
                 vbase,
                 tbla,
                 usemap,
-                al_put(al_if(al_is_null(gtbl), [&]() { return AlMap{}; }, [&]() { return gtbl; }), lbl, addr),
+                xa_lbl_put_strict(lbl, addr, gtbl),
                 ltbl,
                 brflags
               );

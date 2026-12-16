@@ -1035,17 +1035,18 @@ function xaAirRaLxFitsClassP(occ: unknown, rs: unknown, s: unknown, cls: unknown
 }
 
 /**
- * True when pure copy `iv` may take its source's register (occupancy `occ`): it crosses no call, safepoint, or cold
- * safepoint (explicit arithmetic clobbers are excluded by `cm` at the caller) and conflicts only with its copy class.
+ * True when pure copy `iv` may take its source's register (`occ`): crosses no call, safepoint, `'csp`, or list `xp`
+ * (explicit arithmetic clobbers are excluded by `cm` at the caller) and conflicts only with its copy class.
  */
 // local
 function xaAirRaLxCopyFitsP(occ: unknown, iv: unknown, rs: unknown, s: unknown): unknown {
   const r = xaAirRaIvCroot(iv);
+  const xp = xaAirRaIvXp(iv);
   return (
     (!(r === null))
       ? (
         (al_vec_ref(iv, 4n) === null)
-          ? ((!(al_eq(xaAirRaIvXp(iv), sym("csp")))) ? xaAirRaLxFitsClassP(occ, rs, s, r) : null)
+          ? ((!(al_eq(xp, sym("csp")))) ? ((!pairp(xp)) ? xaAirRaLxFitsClassP(occ, rs, s, r) : null) : null)
           : null
       )
       : null
@@ -1304,15 +1305,22 @@ function xaAirRaSbAlloc(bk: unknown, iv: unknown, rs: unknown, s: bigint, e: big
 
 /**
  * Copy-class spill-bank key `(cls . bank)` for non-SIMD spilled intervals that may safely share one stack slot
- * (unconditionally skips intervals crossing any safepoint or `'csp` to satisfy `xa-air-ra-chk-coloc` in both GC
- * and `nogc` functions, and separates `'gc`/`'raw` banks when `allow-gc-p` is set).
+ * (unconditionally skips intervals crossing any safepoint, `'csp`, or non-compact position list to satisfy
+ * `xa-air-ra-chk-coloc` in both GC and `nogc` functions, skips arena-born GC intervals so they never inherit
+ * a non-arena copy's hole-reused slot, and separates `'gc`/`'raw` banks when `allow-gc-p` is set).
  */
 // local
 function xaAirRaSpillCcKey(iv: unknown, allowGcP: unknown): unknown {
   const rk = xaAirRaRepKind(al_vec_ref(iv, 1n));
+  const xp = xaAirRaIvXp(iv);
   if ((al_eq(rk, sym("simd")) || (al_len(iv) < 6n))) {
     return null;
-  } else if ((al_truthy(al_vec_ref(iv, 4n)) || al_eq(xaAirRaIvXp(iv), sym("csp")))) {
+  } else if ((al_truthy(al_vec_ref(iv, 4n)) || al_eq(xp, sym("csp")) || pairp(xp))) {
+    return null;
+  } else if ((al_truthy(allowGcP) &&
+    al_eq(rk, sym("val")) &&
+    (al_len(iv) > 8n) &&
+    (!(al_vec_ref(iv, 8n) === null)))) {
     return null;
   } else {
     return cons(xaAirRaIvClass(iv), ((al_truthy(allowGcP) && al_eq(rk, sym("val"))) ? sym("gc") : sym("raw")));

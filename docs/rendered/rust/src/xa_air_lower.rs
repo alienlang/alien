@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 245 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 255 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -4740,5 +4740,240 @@ pub fn xa_air_l_const_trap_kind(s: Val) -> Val {
     } else {
         None
     }
+}
+
+/// Map generic AIR-H arithmetic ops (`h.add`/`h.sub`/`h.mul`/`h.div`) to raw AIR-L `f64` opcodes when both operands
+/// are proven `f64` (runtime `rt_{add,sub,mul,div}2` and `rt_*2_fold` all dispatch two `f64`s straight to `f64` ops).
+pub fn xa_air_h2l_gen_f64_lop(op: Val) -> Val {
+    if (op == "h.add") {
+        "l.fadd"
+    } else if (op == "h.sub") {
+        "l.fsub"
+    } else if (op == "h.mul") {
+        "l.fmul"
+    } else if (op == "h.div") {
+        "l.fdiv"
+    } else {
+        None
+    }
+}
+
+/// Map generic AIR-H comparison ops (`h.lt`/`h.gt`/`h.num.eq`) to ordered IEEE-754 `l.fcmp` predicates when both
+/// operands are proven `f64` (never `h.le`/`h.ge`, whose `rt_cmp_i` intentionally rejects `f64`).
+pub fn xa_air_h2l_gen_f64_cpred(op: Val) -> Val {
+    if (op == "h.lt") {
+        "olt"
+    } else if (op == "h.gt") {
+        "ogt"
+    } else if (op == "h.num.eq") {
+        "oeq"
+    } else {
+        None
+    }
+}
+
+/// Lower a generic comparison (`h.lt`/`h.gt`/`h.num.eq`) on two proven-`f64` operands directly to `(l.fcmp pred fa fb)`.
+pub fn xa_air_h2l_emit_gen_f64_cmp(cpred: Val, a_op: Val, b_op: Val, dst: Val, st: Val) -> Val {
+    let src = xa_air_h2l_st_src(st);
+    let ar = xa_air_h2l_unbox_f64_chk(a_op, true, None, src, st);
+    let br = xa_air_h2l_unbox_f64_chk(b_op, true, None, src, tail(ar));
+    xa_air_h2l_emit_dst(
+        dst,
+        "b1",
+        "l.fcmp",
+        vec![vec![sym("imm-sym"), cpred], vec![sym("var"), head(ar)], vec![sym("var"), head(br)]],
+        None,
+        tail(br)
+    )
+}
+
+/// Shortlist box producers before edge kind propagation. An immediate runtime callee cannot change under SSA substitution.
+pub fn xa_air_h2l_f64_site_p(op: Val, args: Val) -> Val {
+    if (op == "h.f64.box") {
+        true
+    } else {
+        if (!xa_air_h2l_gen_f64_lop(op).is_none()) {
+            true
+        } else {
+            if (op == "call.rt") {
+                if pairp(args) {
+                    if al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym")) {
+                        {
+                            let callee = xa_air_v_op_arg1(head(args)).to_string();
+                            if (callee == "rt_b_at") {
+                                true
+                            } else {
+                                if (callee == "rt_b_f32_vec_ref") {
+                                    true
+                                } else {
+                                    al_or(
+                                        string_eq_at(callee, 0, "rt_b_f64"),
+                                        || if (callee == "rt_b_bits_to_f64") {
+                                            true
+                                        } else {
+                                            if (callee == "rt_ffi_read_f64") {
+                                                true
+                                            } else {
+                                                if (callee == "rt_ffi_read_f32") {
+                                                    true
+                                                } else {
+                                                    (if (callee == "rt_ffi_f64_dot_ptr") { true } else { xa_word_rt_f64_p(callee) })
+                                                }
+                                            }
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Boxes of raw f64 parameters may unbox from their dominating parameter in every block.
+pub fn xa_air_h2l_pbox_add(op: Val, dst: Val, args: Val, valtbl: Val, pbox: Val) -> Val {
+    if ((op == "h.f64.box") &&
+        pairp(args) &&
+        tail(args).is_none() &&
+        al_eq(xa_air_v_op_tag(head(args)), sym("var"))) {
+        let name = xa_air_v_op_arg1(head(args));
+        let ve = xa_air_v_val_entry(name, valtbl);
+        if ((!ve.is_none()) &&
+            ((nth(1, ve)).to_string() == "f64") &&
+            ((nth(5, ve)).to_string() == "param")) {
+            map_put(pbox, dst, name)
+        } else {
+            pbox
+        }
+    } else {
+        pbox
+    }
+}
+
+/// Map generic binary arithmetic AIR-H ops (`h.add`/`h.sub`/`h.mul`/`h.div`) to their exact `f64` runtime fallback name.
+pub fn xa_air_h2l_gen_f64_rt(op: Val) -> Val {
+    if (op == "h.add") {
+        "rt_b_f64_add"
+    } else if (op == "h.sub") {
+        "rt_b_f64_sub"
+    } else if (op == "h.mul") {
+        "rt_b_f64_mul"
+    } else if (op == "h.div") {
+        "rt_b_f64_div"
+    } else {
+        "rt_b_f64_add"
+    }
+}
+
+/// True when any key in `ks` maps to `"f64"` in multi-predecessor inferred map `pk`.
+pub fn xa_air_h2l_mp_has_f64_p(ks: Val, pk: Val) -> Val {
+    if ks.is_none() {
+        None
+    } else if (xa_sb_get_val(head(ks), pk) == "f64") {
+        true
+    } else {
+        xa_air_h2l_mp_has_f64_p(tail(ks), pk)
+    }
+}
+
+/// Propagate `"f64"` kinds through generic `h.add`/`h.sub`/`h.mul`/`h.div` after multi-predecessor block-param inference
+/// adds new `"f64"` join/loop params (one linear forward pass over `blocks[b..nb)`).
+pub fn xa_air_h2l_prop_gen_f64_blks(blocks: Val, b: Val, nb: Val, kmap: Val) -> Val {
+    if (b >= nb) {
+        kmap
+    } else {
+        let insts = xa_air_blk_insts(al_vec_ref(blocks, b));
+        xa_air_h2l_prop_gen_f64_blks(blocks, al_wrap((b + 1)), nb, xa_air_h2l_prop_gen_f64_is(insts, 0, insts.len(), kmap))
+    }
+}
+
+/// Scan instructions `insts[i..n)` of one block, adding `"f64"` to `kmap` for generic binary ops on two `"f64"` operands.
+// local
+fn xa_air_h2l_prop_gen_f64_is(insts: Val, i: Val, n: Val, kmap: Val) -> Val {
+    if (i >= n) {
+        kmap
+    } else {
+        let ins = al_vec_ref(insts, i);
+        let op = xa_air_inst_op(ins).to_string();
+        let dsts = xa_air_inst_dsts(ins);
+        let args = xa_air_inst_args(ins);
+        let nk = if (pairp(dsts) &&
+                tail(dsts).is_none() &&
+                (!xa_air_h2l_gen_f64_lop(op).is_none()) &&
+                pairp(args) &&
+                pairp(tail(args)) &&
+                (xa_sb_get_val(nth(0, head(dsts)), kmap)).is_none() &&
+                al_truthy(&(xa_air_h2l_op_is_kind_p(nth(0, args), kmap, "f64"))) &&
+                al_truthy(&(xa_air_h2l_op_is_kind_p(nth(1, args), kmap, "f64")))) {
+            xa_sb_put(nth(0, head(dsts)), "f64", kmap)
+        } else {
+            kmap
+        };
+        xa_air_h2l_prop_gen_f64_is(insts, al_wrap((i + 1)), n, nk)
+    }
+}
+
+/// Lower `rt_ffi_read_i64` / `rt_ffi_read_i64_fx` inline with a dedicated post-load overflow block (`rt_i64_to_val` for
+/// BigInt boxing on `ffi-read-i64`; terminal `rt_ffi_err_int_ovf` trap on `ffi-read-i64-fx`), keeping `b-cold` strictly
+/// pre-load so loop versioning drops it and C-ABI leaf compilation qualifies both reads.
+pub fn xa_air_l_emit_ffi_i64_read(rt_name: Val, wp: Val, base: Val, offv: Val, vnames: Val, b_cold: Val, b_join: Val, st0: Val) -> Val {
+    let fx_p = (rt_name == "rt_ffi_read_i64_fx");
+    let gr = xa_air_l_emit_ffi_addr_guard(wp, base, offv, None, b_cold, st0);
+    let bo = xa_air_l_emit_ffi_base_off(nth(1, gr), nth(2, gr), nth(3, gr));
+    let raw = xa_air_l_emit1("ffv", "i64", "l.loadx", vec![
+        vec![sym("imm-type"), "i64"],
+        vec![sym("var"), nth(0, bo)],
+        vec![sym("var"), nth(1, bo)],
+        vec![sym("imm-i"), 1],
+        vec![sym("imm-i"), 0]
+    ], nth(2, bo));
+    let sh = xa_air_l_emit1("ffh", "i64", "l.shl", vec![vec![sym("var"), head(raw)], vec![sym("imm-i"), 3]], tail(raw));
+    let chk = xa_air_l_emit1("ffk", "i64", "l.sar", vec![vec![sym("var"), head(sh)], vec![sym("imm-i"), 3]], tail(sh));
+    let fits = xa_air_l_emit1("ffq", "b1", "l.eq", vec![vec![sym("var"), head(chk)], vec![sym("var"), head(raw)]], tail(chk));
+    let bok = xa_air_l_fresh_blk("ffok_", tail(fits));
+    let bov = xa_air_l_fresh_blk((if al_truthy(&(fx_p)) { "ffov_" } else { "ffbg_" }), tail(bok));
+    let st1 = xa_air_l_close_blk(xa_air_mk_term(
+        "br",
+        vec![
+            vec![sym("var"), head(fits)],
+            vec![sym("blk-ref"), head(bok), None],
+            vec![sym("blk-ref"), head(bov), None]
+        ],
+        None,
+        None
+    ), tail(bov));
+    let fwr = xa_air_l_emit1_attrs("ffx", "val", "l.fix.word", vec![vec![sym("var"), head(sh)]], vec![vec!["tag0", true]], xa_air_l_open_blk(head(bok), None, None, st1));
+    let st2 = xa_air_l_close_blk(xa_air_mk_term(
+        "jump",
+        vec![vec![sym("blk-ref"), b_join, vec![vec![sym("var"), head(fwr)]]]],
+        None,
+        None
+    ), tail(fwr));
+    let st3 = xa_air_l_open_blk(head(bov), None, vec!["cold"], st2);
+    let stf = if al_truthy(&(fx_p)) {
+        {
+            let tr = xa_air_l_emit1_attrs("ffo", "val", "call.rt", vec![vec![sym("imm-sym"), "rt_ffi_err_int_ovf"]], vec![vec!["cap", "ffi"]], st3);
+            xa_air_l_close_blk(xa_air_mk_term("trap", vec![vec![sym("imm-sym"), "type"]], None, None), tail(tr))
+        }
+    } else {
+        {
+            let br = xa_air_l_emit1("ffb", "val", "call.rt", vec![vec![sym("imm-sym"), "rt_i64_to_val"], vec![sym("var"), head(raw)]], st3);
+            xa_air_l_close_blk(xa_air_mk_term(
+                "jump",
+                vec![vec![sym("blk-ref"), b_join, vec![vec![sym("var"), head(br)]]]],
+                None,
+                None
+            ), tail(br))
+        }
+    };
+    xa_air_l_emit_ffi_cold_join(rt_name, vnames, b_cold, b_join, stf)
 }
 

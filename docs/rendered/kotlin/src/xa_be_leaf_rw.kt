@@ -2788,6 +2788,7 @@ fun xaBeLeafRwR8eBlkOkP(ref: Any?, b: Any?): Any? {
                         rs == "rt_prim_oob" ||
                         rs == "rt_prim_oob_val" ||
                         rs == "rt_ffi_trap_msg" ||
+                        rs == "rt_ffi_err_int_ovf" ||
                         rs == "rt_ffi_sb_cap_val" ||
                         rs == "rt_ffi_sb_cap_i64" ||
                         rs == "rt_w1d_err_not_num_val" ||
@@ -2853,6 +2854,8 @@ fun xaBeLeafRwScalarFfiFbP(rs: Any?): Any? {
             rs == "rt_ffi_read_u64_be" ||
             rs == "rt_ffi_read_f32" ||
             rs == "rt_ffi_read_f64" ||
+            rs == "rt_ffi_read_f32_u" ||
+            rs == "rt_ffi_read_f64_u" ||
             rs == "rt_ffi_write_u8" ||
             rs == "rt_ffi_write_u16" ||
             rs == "rt_ffi_write_i32" ||
@@ -2861,6 +2864,8 @@ fun xaBeLeafRwScalarFfiFbP(rs: Any?): Any? {
             rs == "rt_ffi_write_u64_be" ||
             rs == "rt_ffi_write_f32" ||
             rs == "rt_ffi_write_f64" ||
+            rs == "rt_ffi_write_f32_u" ||
+            rs == "rt_ffi_write_f64_u" ||
             rs == "rt_ffi_ptr_add"))
 }
 
@@ -3279,32 +3284,36 @@ fun xaBeLeafRwR17Eis(p: Any?, env: Any?, ss: Any?, acc: Any?): Any? {
             }
             val eas0 = xaBeLeafRwR17Eas(p, env, if (mop != null) s.second.second else s.second.second.second, null)
             val eas = run {
-                if ((run {
-                        when (so) {
-                            "ld8", "ld32", "ld64" -> {
-                                true
+                when {
+                    ((run {
+                            when (so) {
+                                "ld8", "ld32", "ld64" -> {
+                                    true
+                                }
+                                else -> {
+                                    null
+                                }
                             }
-                            else -> {
-                                null
+                        }) != null &&
+                        xaListLen(eas0) == 2L) -> {
+                        xaAppendFast(eas0, listOf(listOf("imm-i", 1L), listOf("imm-i", 0L)))
+                    }
+                    ((run {
+                            when (so) {
+                                "st8", "st64" -> {
+                                    true
+                                }
+                                else -> {
+                                    null
+                                }
                             }
-                        }
-                    }) != null &&
-                    xaListLen(eas0) == 2L) {
-                    xaAppendFast(eas0, listOf(listOf("imm-i", 1L), listOf("imm-i", 0L)))
-                } else if ((run {
-                        when (so) {
-                            "st8", "st64" -> {
-                                true
-                            }
-                            else -> {
-                                null
-                            }
-                        }
-                    }) != null &&
-                    xaListLen(eas0) == 3L) {
-                    listOf(nth(0L, eas0), nth(1L, eas0), listOf("imm-i", 1L), listOf("imm-i", 0L), nth(2L, eas0))
-                } else {
-                    eas0
+                        }) != null &&
+                        xaListLen(eas0) == 3L) -> {
+                        listOf(nth(0L, eas0), nth(1L, eas0), listOf("imm-i", 1L), listOf("imm-i", 0L), nth(2L, eas0))
+                    }
+                    else -> {
+                        eas0
+                    }
                 }
             }
             val `as` = run {

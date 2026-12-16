@@ -152,7 +152,7 @@
 
   (def lcc-want-pc ()
     (list (list "rd_u8" 2) (list "wr_i32" 2) (list "rd_big" 0) (list "padd" 2) (list "rd_off" 2)
-          (list "rd_i64" 1) (list "rd_u64be" 1) (list "rd_u64be_i" 0) (list "rd_i64fx" 0) (list "wr_u8" 2) (list "u64_mix" 1) (list "mix_i" 1)
+          (list "rd_i64" 1) (list "rd_u64be" 1) (list "rd_u64be_i" 0) (list "rd_i64fx" 2) (list "wr_u8" 2) (list "u64_mix" 1) (list "mix_i" 1)
           (list "div_scalar" 2) (list "udiv" 2) (list "div_g" 1) (list "udiv_mem" 0) (list "add_ovf" 2)
           (list "wr_rd" 0) (list "rd_wr" 0) (list "hot_rt" 0) (list "bool_id" 1) (list "press" 1) (list "f64_wide" 1)
           (list "p2_ne_neg1_branch" 2) (list "p5_boom" 1) (list "u64_inc" 2) (list "u64_inc_g" 1)))

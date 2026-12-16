@@ -69,7 +69,11 @@ function xaBeLeafRwAv(an, bn, o) {
  */
 function xaBeLeafRwR3ColdCall(ref, cb) {
   const ci = ((al_truthy(cb) && al_truthy(xaBeLeafRwColdP(cb))) ? xaBeLeafRbInsts(cb) : null);
-  if ((pairp(ci) && (tail(ci) === null) && (xaListLen(xaAirInstArgs(head(ci))) === 3n))) {
+  if ((pairp(ci) &&
+    (tail(ci) === null) &&
+    ((xaListLen(xaAirInstArgs(head(ci))) === 3n) ||
+      ((xaListLen(xaAirInstArgs(head(ci))) === 2n) &&
+        al_equal(xaBeLeafRwRtSym(head(ci)), "rt_i64_to_val"))))) {
     return head(ci);
   } else if ((pairp(ci) && pairp(tail(ci)) && (tail(tail(ci)) === null))) {
     const c0 = head(ci);
@@ -162,7 +166,9 @@ function xaBeLeafRwR3Match(ref, jn) {
   );
   if ((al_truthy(ln) &&
     al_truthy(call) &&
-    (al_equal(sym_2, "rt_ffi_read_i64") || al_equal(sym_2, "rt_ffi_read_u64_be")) &&
+    (al_equal(sym_2, "rt_ffi_read_i64") ||
+      al_equal(sym_2, "rt_ffi_read_u64_be") ||
+      al_equal(sym_2, "rt_i64_to_val")) &&
     al_truthy(xaBeLeafRwSingleEntryP(ref, on, ln, 1n)) &&
     al_truthy(xaBeLeafRwSingleEntryP(ref, cn, ln, 2n)) &&
     al_equal(xaBeLeafRwJumpTgt(xaBeLeafRbTerm(cb), xaBeLeafRwD0(call)), jn))) {
@@ -174,7 +180,8 @@ function xaBeLeafRwR3Match(ref, jn) {
 
 /** Match the load block ln, the exact pure `ffok_` arm on, the fits test and the load/address/endian flow. */
 function xaBeLeafRwR3MatchLoad(ref, jn, ln, on, cn, sym_2, call) {
-  const signedP = al_equal(sym_2, "rt_ffi_read_i64");
+  const boxP = al_equal(sym_2, "rt_i64_to_val");
+  const signedP = (al_truthy(boxP) ? boxP : al_equal(sym_2, "rt_ffi_read_i64"));
   const lb = xaBeLeafRwBlk(ref, ln);
   const lta = xaAirTermArgs(xaBeLeafRbTerm(lb));
   const fits = (al_equal(xaBeLeafRwTop(lb), "br") ? xaBeLeafRwVname(head(lta)) : null);
@@ -192,6 +199,7 @@ function xaBeLeafRwR3MatchLoad(ref, jn, ln, on, cn, sym_2, call) {
       return null;
     }
   })()));
+  const boxOk = ((!al_truthy(boxP)) ? true : (al_truthy(w) ? xaBeLeafRwVarP(xaBeLeafRwArg(call, 1n), w) : null));
   const u64ArmOk = (
     al_truthy(signedP)
       ? signedP
@@ -200,12 +208,23 @@ function xaBeLeafRwR3MatchLoad(ref, jn, ln, on, cn, sym_2, call) {
   if ((al_truthy(x) &&
     al_truthy(w) &&
     al_truthy(ld) &&
+    al_truthy(boxOk) &&
     al_truthy(u64ArmOk) &&
     al_truthy(xaBeLeafRwJumpTgt(xaBeLeafRbTerm(ob), x)) &&
     al_equal(xaBeLeafRwJumpTgt(xaBeLeafRbTerm(ob), x), jn) &&
     (nth(2n, nth(1n, lta)) === null) &&
     (nth(2n, nth(2n, lta)) === null))) {
-    return [ln, on, cn, sym_2, w, ld, fits, xaBeLeafRwArg(call, 1n), xaBeLeafRwArg(call, 2n)];
+    return [
+      ln,
+      on,
+      cn,
+      (al_truthy(boxP) ? "rt_ffi_read_i64" : sym_2),
+      w,
+      ld,
+      fits,
+      (al_truthy(boxP) ? sym("raw-box") : xaBeLeafRwArg(call, 1n)),
+      (al_truthy(boxP) ? null : xaBeLeafRwArg(call, 2n))
+    ];
   } else {
     return null;
   }
@@ -438,11 +457,20 @@ function xaBeLeafRwAddrSafeP(ref, an, lbn, ad, pv, ov) {
   );
 }
 
-/** Nontrapping-read proof (N1)-(N3) at the load block (N0 is Invariant I1). */
+/**
+ * Nontrapping-read proof (N1)-(N3) at the load block (N0 is Invariant I1). When the cold arm is a pure
+ * `rt_i64_to_val(w)` boxing of the already-loaded word (`'raw-box`), no memory re-read occurs and verifying the
+ * FFI load provenance is sufficient.
+ */
 function xaBeLeafRwR3SafeP(ref, an, m) {
   const ld = nth(5n, m);
-  const lbn = head(xaBeLeafRwDef(ref, ld));
-  return xaBeLeafRwAddrSafeP(ref, an, lbn, xaBeLeafRwLoadAddr(ref, ld), nth(7n, m), nth(8n, m));
+  const ad = xaBeLeafRwLoadAddr(ref, ld);
+  if (al_eq(nth(7n, m), sym("raw-box"))) {
+    return al_bool((!(ad === null)));
+  } else {
+    const lbn = head(xaBeLeafRwDef(ref, ld));
+    return xaBeLeafRwAddrSafeP(ref, an, lbn, ad, nth(7n, m), nth(8n, m));
+  }
 }
 
 /**

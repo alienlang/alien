@@ -332,13 +332,13 @@ int main(int argc, char **argv) {
   CHECK(rdphi(NULL, 7) == 7 && rdphi(NULL, (1ULL << 60) - 1) == (1ULL << 60) - 1);
   CHECK(__atomic_load_n(&g_tlsget_calls, __ATOMIC_RELAXED) == c2);
   for (unsigned i = 0; i < sizeof vs / sizeof vs[0]; i++) CHECK(rd(&vs[i]) == (uint64_t)vs[i] && lasterr() == NULL);
-  CHECK(rd(NULL) == 0 && lasterr() != NULL);
+  CHECK(rd(NULL) == ~0ULL && lasterr() != NULL);
   CHECK(rdphi(NULL, 1ULL << 60) == 1ULL << 60 && rdphi(NULL, ~0ULL) == ~0ULL && lasterr() == NULL);
   int64_t pos = 77, neg = -77;
   CHECK(rdneg(&pos, 3) == 77 && lasterr() == NULL && rdneg(NULL, 9) == 9);
-  CHECK(rdneg(&neg, 3) == 0 && lasterr() != NULL);
+  CHECK(rdneg(&neg, 3) == ~0ULL && lasterr() != NULL);
   CHECK(rdneg(&pos, 3) == 77 && lasterr() == NULL);
-  CHECK(rds(&neg) == 0 && lasterr() != NULL);
+  CHECK(rds(&neg) == ~0ULL && lasterr() != NULL);
   CHECK(rds(&pos) == 77 && lasterr() == NULL && rds(NULL) == 0);
 
   /* Rotated loop carriers: Tier-1 fast paths with zero TlsGetValue calls, exact against the C reference. */

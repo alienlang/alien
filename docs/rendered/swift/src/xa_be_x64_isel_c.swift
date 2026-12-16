@@ -707,7 +707,14 @@ func xaBeX64LowerInstOpLb(_ ins: Any?, _ ipos: Any?, _ airFn: Any?, _ ctx: Any?,
             (xaAirVOpTag(srcOp) == "imm-i" || xaAirVOpTag(srcOp) == "imm-f")) {
             let a1 = xaAirVOpArg1(srcOp)
             let bits = (xaAirVOpTag(srcOp) == "imm-f" ? xaBeA64ImmFBits(a1) : a1)
-            return xaBeX64EmitF64BitsXmm(bits, xaBeX64OpXmmId(d0Xloc), st)
+            let dx = xaBeX64OpXmmId(d0Xloc)
+            if (!(bits == 0) && mapp(dataMap) && (dataMap.index(forKey: "xa-leaf-clone-ctx") != nil)) {
+                let __th_1 = st
+                let __th_2 = xaBeX64Emit([4, 11, bits], __th_1)
+                return xaBeX64Emit([79, dx, 11], __th_2)
+            } else {
+                return xaBeX64EmitF64BitsXmm(bits, dx, st)
+            }
         } else if (dty == "f32" && xaAirVOpTag(srcOp) == "imm-f") {
             let dx = xaBeX64OpXmmId(d0Xloc)
             let tx = (dx >= 0 ? dx : xaBeX64PickXmmTemp(fr, nil))
@@ -2480,28 +2487,26 @@ func xaBeX64BtTestInfo(_ prev2: Any?, _ prev1: Any?, _ lastIns: Any?, _ useCntM:
             let mi = ({
                 if !(xaBeX64UseCnt(useCntM, sn) == 1) {
                     return nil
+                } else if (p2op == "l.shr" &&
+                    ((xaAirVOpTag(nth(0, p1a)) == "var" &&
+                            xaAirVOpArg1(nth(0, p1a)) == sn &&
+                            nth(1, p1a) == ["imm-i", 1]) ||
+                        (xaAirVOpTag(nth(1, p1a)) == "var" &&
+                            xaAirVOpArg1(nth(1, p1a)) == sn &&
+                            nth(0, p1a) == ["imm-i", 1]))) {
+                    return (nth(0, p2a), nth(1, p2a))
+                } else if (p2op == "l.shl" &&
+                    nth(0, p2a) == ["imm-i", 1] &&
+                    xaAirVOpTag(nth(0, p1a)) == "var" &&
+                    xaAirVOpArg1(nth(0, p1a)) == sn) {
+                    return (nth(1, p1a), nth(1, p2a))
+                } else if (p2op == "l.shl" &&
+                    nth(0, p2a) == ["imm-i", 1] &&
+                    xaAirVOpTag(nth(1, p1a)) == "var" &&
+                    xaAirVOpArg1(nth(1, p1a)) == sn) {
+                    return (nth(0, p1a), nth(1, p2a))
                 } else {
-                    if (p2op == "l.shr" &&
-                        ((xaAirVOpTag(nth(0, p1a)) == "var" &&
-                                xaAirVOpArg1(nth(0, p1a)) == sn &&
-                                nth(1, p1a) == ["imm-i", 1]) ||
-                            (xaAirVOpTag(nth(1, p1a)) == "var" &&
-                                xaAirVOpArg1(nth(1, p1a)) == sn &&
-                                nth(0, p1a) == ["imm-i", 1]))) {
-                        return (nth(0, p2a), nth(1, p2a))
-                    } else if (p2op == "l.shl" &&
-                        nth(0, p2a) == ["imm-i", 1] &&
-                        xaAirVOpTag(nth(0, p1a)) == "var" &&
-                        xaAirVOpArg1(nth(0, p1a)) == sn) {
-                        return (nth(1, p1a), nth(1, p2a))
-                    } else if (p2op == "l.shl" &&
-                        nth(0, p2a) == ["imm-i", 1] &&
-                        xaAirVOpTag(nth(1, p1a)) == "var" &&
-                        xaAirVOpArg1(nth(1, p1a)) == sn) {
-                        return (nth(0, p1a), nth(1, p2a))
-                    } else {
-                        return nil
-                    }
+                    return nil
                 }
             }())
             if (mi == nil || !(xaAirVOpTag(mi.1) == "var")) {

@@ -206,10 +206,10 @@ func xaBeLeafUbDeferIsP(_ ref: Any?, _ `is`: Any?, _ hasBigs: Any?) -> Any? {
         let rs = xaBeLeafRwRtSym(i)
         let a0 = (op == "h.const" ? xaBeLeafRwArg(i, 0) : nil)
         return (op == "l.alloc" ||
-            (rs == "rt_b_u8_vec_make" ||
-                rs == "rt_b_i32_vec_make" ||
-                rs == "rt_b_i64_vec_make" ||
-                rs == "rt_b_f64_vec_make") ||
+            rs == "rt_b_u8_vec_make" ||
+            rs == "rt_b_i32_vec_make" ||
+            rs == "rt_b_i64_vec_make" ||
+            rs == "rt_b_f64_vec_make" ||
             xaBeLeafRwR17SymP(rs) != nil ||
             (hasBigs != nil &&
                 ((pairp(a0) &&
@@ -310,7 +310,11 @@ func xaBeLeafUbIsRtsymP(_ `is`: Any?, _ syms: Any?) -> Any? {
 }
 
 func xaBeLeafUbR3Cands(_ ref: Any?) -> Any? {
-    if !((xaBeLeafUbHasRtsymP(ref, ref["order"], ["rt_ffi_read_i64", "rt_ffi_read_u64_be"])) != nil) {
+    if !((xaBeLeafUbHasRtsymP(
+        ref,
+        ref["order"],
+        ["rt_ffi_read_i64", "rt_ffi_read_u64_be", "rt_i64_to_val"]
+    )) != nil) {
         return nil
     } else {
         return xaBeLeafUbR3CandsAcc(ref, ref["order"], xaBeLeafRwPredCounts(ref), nil)
@@ -790,7 +794,12 @@ func xaBeLeafUbRound(_ s: Any?, _ r: Any?) -> Any? {
     let s6 = xaBeLeafUbDce(s5, r, 128)
     let s7 = xaBeLeafUbTryDps(s6, r, xaBeLeafUbDeadParams(nth(0, s6), ((nth(0, s6))["order"]).1, nil))
     let s8 = ((hasSa != nil && (nth(2, s7)) != nil) ? s7 : xaBeLeafUbBailStep(s7, r))
-    return s8
+    if ((r == 1 || (nth(2, s8)) != nil) &&
+        pairp(xaBeLeafRwPendingF64(nth(0, s8), (nth(0, s8))["params"]))) {
+        return xaBeLeafUbTry(s8, [r, "r11f"])
+    } else {
+        return s8
+    }
 }
 
 /// Candidate jump blocks whose target has incoming pred-count == 1 (bottom-up over block order).

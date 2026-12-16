@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 229 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 227 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -65,53 +65,6 @@ function xaAirH2lReserveParams(ps, used) {
     const name = head(head(ps));
     return xaAirH2lReserveParams(tail(ps), (used.has(name) ? used : xaSbPut(name, true, used)));
   }
-}
-
-/** Shortlist box producers before edge kind propagation. An immediate runtime callee cannot change under SSA substitution. */
-function xaAirH2lF64SiteP(op, args) {
-  return (
-    al_equal(op, "h.f64.box")
-      ? true
-      : (
-        al_equal(op, "call.rt")
-          ? (
-            pairp(args)
-              ? (
-                al_eq(xaAirVOpTag(head(args)), sym("imm-sym"))
-                  ? (() => {
-                    const callee = al_str(xaAirVOpArg1(head(args)));
-                    return (
-                      al_equal(callee, "rt_b_at")
-                        ? true
-                        : (
-                          al_equal(callee, "rt_b_f32_vec_ref")
-                            ? true
-                            : al_or(
-                              stringEqAt(callee, 0n, "rt_b_f64"),
-                              () => (
-                                al_equal(callee, "rt_b_bits_to_f64")
-                                  ? true
-                                  : (
-                                    al_equal(callee, "rt_ffi_read_f64")
-                                      ? true
-                                      : (
-                                        al_equal(callee, "rt_ffi_read_f32")
-                                          ? true
-                                          : (al_equal(callee, "rt_ffi_f64_dot_ptr") ? true : xaWordRtF64P(callee))
-                                      )
-                                  )
-                              )
-                            )
-                        )
-                    );
-                  })()
-                  : null
-              )
-              : null
-          )
-          : null
-      )
-  );
 }
 
 /**
@@ -485,7 +438,13 @@ function xaAirH2lPropMultiPred(blocks, nb, sc, kindMap) {
     return kindMap;
   } else {
     const pk = xaAirH2lMpFix(cands, kindMap, cset, new Map(), al_wrap((al_wrap((4n * al_len(cset))) + 4n)));
-    return xaAirH2lMpMerge(mapKeys(pk), pk, kindMap);
+    const pks = mapKeys(pk);
+    const km1 = xaAirH2lMpMerge(pks, pk, kindMap);
+    if (((!(al_eq(km1, kindMap))) && al_truthy(xaAirH2lMpHasF64P(pks, pk)))) {
+      return xaAirH2lPropGenF64Blks(blocks, 0n, nb, km1);
+    } else {
+      return km1;
+    }
   }
 }
 
@@ -503,6 +462,18 @@ function xaAirH2lIsF64ConsumerOpP(op, args, dsts, attrs, valtbl) {
     al_equal(xaAirVOpType(nth(0n, args), valtbl), "val") &&
     al_equal(xaAirVParamType(head(dsts)), "f64"))) {
     return sym("unbox");
+  } else if (((xaListLen(args) === 2n) &&
+    pairp(dsts) &&
+    (tail(dsts) === null) &&
+    al_equal(xaAirVOpType(nth(0n, args), valtbl), "val") &&
+    al_equal(xaAirVOpType(nth(1n, args), valtbl), "val") &&
+    (((!(xaAirH2lGenF64Lop(op) === null)) &&
+        al_truthy((() => {
+          const d0ty = xaAirVParamType(head(dsts));
+          return (al_bool((d0ty === null)) || al_equal(d0ty, "val"));
+        })())) ||
+      ((!(xaAirH2lGenF64Cpred(op) === null)) && al_equal(xaAirVParamType(head(dsts)), "b1"))))) {
+    return sym("gbin");
   } else if ((al_equal(op, "call.rt") &&
     pairp(dsts) &&
     (tail(dsts) === null) &&
@@ -577,6 +548,22 @@ function xaAirH2lIsF64BoxCandP(op, args, origArgs, dsts, attrs, valtbl, blocks, 
       ((d0ty === null) || al_equal(d0ty, "val")) &&
       al_eq(xaAirVOpTag(nth(0n, args)), sym("var")))) {
       return true;
+    } else if (((!(xaAirH2lGenF64Lop(op) === null)) &&
+      (xaListLen(args) === 2n) &&
+      ((d0ty === null) || al_equal(d0ty, "val")) &&
+      al_equal(xaAirVOpType(nth(0n, args), valtbl), "val") &&
+      al_equal(xaAirVOpType(nth(1n, args), valtbl), "val"))) {
+      return (
+        al_truthy(al_or(
+          xaAirH2lOpIsKindP(nth(0n, origArgs), kmap, "f64"),
+          () => xaAirH2lOpIsKindP(nth(0n, args), kmap, "f64")
+        ))
+          ? al_or(
+            xaAirH2lOpIsKindP(nth(1n, origArgs), kmap, "f64"),
+            () => xaAirH2lOpIsKindP(nth(1n, args), kmap, "f64")
+          )
+          : null
+      );
     } else if ((al_equal(op, "call.rt") &&
       ((d0ty === null) || al_equal(d0ty, "val")) &&
       pairp(args) &&
@@ -631,27 +618,6 @@ function xaAirH2lIsF64BoxCandP(op, args, origArgs, dsts, attrs, valtbl, blocks, 
     } else {
       return null;
     }
-  }
-}
-
-/** Boxes of raw f64 parameters may unbox from their dominating parameter in every block. */
-// local
-function xaAirH2lPboxAdd(op, dst, args, valtbl, pbox) {
-  if ((al_equal(op, "h.f64.box") &&
-    pairp(args) &&
-    (tail(args) === null) &&
-    al_eq(xaAirVOpTag(head(args)), sym("var")))) {
-    const name = xaAirVOpArg1(head(args));
-    const ve = xaAirVValEntry(name, valtbl);
-    if (((!(ve === null)) &&
-      al_equal(al_str(nth(1n, ve)), "f64") &&
-      al_equal(al_str(nth(5n, ve)), "param"))) {
-      return mapPut(pbox, dst, name);
-    } else {
-      return pbox;
-    }
-  } else {
-    return pbox;
   }
 }
 
@@ -763,7 +729,10 @@ function xaAirH2lScanF64UsesInsts(insts, i, n, b, valtbl, subst, defBlk, kmap, p
     })() : (al_eq(ckind, sym("fma")) ? xaAirH2lMarkFmaArgs(tail(args), tail(origArgs), b, defBlk, kmap, pbox, mustBox) : (al_eq(ckind, sym("bin")) ? (() => {
       const mb1 = xaAirH2lMarkF64Arg(nth(1n, args), nth(1n, origArgs), b, nth(2n, args), nth(2n, origArgs), true, defBlk, kmap, pbox, mustBox);
       return xaAirH2lMarkF64Arg(nth(2n, args), nth(2n, origArgs), b, nth(1n, args), nth(1n, origArgs), true, defBlk, kmap, pbox, mb1);
-    })() : xaAirH2lMarkVarsStk(origArgs, subst, mustBox))))))))));
+    })() : (al_eq(ckind, sym("gbin")) ? (() => {
+      const mb1 = xaAirH2lMarkF64Arg(nth(0n, args), nth(0n, origArgs), b, nth(1n, args), nth(1n, origArgs), true, defBlk, kmap, pbox, mustBox);
+      return xaAirH2lMarkF64Arg(nth(1n, args), nth(1n, origArgs), b, nth(0n, args), nth(0n, origArgs), true, defBlk, kmap, pbox, mb1);
+    })() : xaAirH2lMarkVarsStk(origArgs, subst, mustBox)))))))))));
     return xaAirH2lScanF64UsesInsts(insts, al_wrap((i + 1n)), n, b, valtbl, subst, defBlk, kmap, pbox, nmb);
   }
 }
@@ -1098,11 +1067,14 @@ function xaAirH2lFpScanInsts(insts, i, n, subst, valtbl, cands, kmap, bad) {
     const origArgs = xaAirInstArgs(ins);
     const args = xaAirH2lSubstOps(origArgs, subst);
     const ck = ((al_equal(op, "h.check") &&
-      al_truthy(xaAirH2lCheckKnownP(xaAirVOpArg1(nth(0n, args)), nth(1n, args), kmap))) ? sym("skip") : ((!(al_equal(op, "h.refine"))) ? xaAirH2lIsF64ConsumerOpP(op, args, xaAirInstDsts(ins), xaAirInstAttrs(ins), valtbl) : (al_truthy(xaAirH2lRefineNarrowsP(origArgs, kmap)) ? null : sym("skip"))));
+      al_truthy(xaAirH2lCheckKnownP(xaAirVOpArg1(nth(0n, args)), nth(1n, args), kmap))) ? sym("skip") : ((al_equal(op, "call.rt") &&
+      pairp(xaAirInstDsts(ins)) &&
+      (xaAirVGetAttr(xaAirInstAttrs(ins), "cap") === null) &&
+      al_truthy(xaAirH2lFmaInlineP(xaAirVCalleeName(args), args, origArgs, kmap))) ? sym("skip") : ((!(al_equal(op, "h.refine"))) ? xaAirH2lIsF64ConsumerOpP(op, args, xaAirInstDsts(ins), xaAirInstAttrs(ins), valtbl) : (al_truthy(xaAirH2lRefineNarrowsP(origArgs, kmap)) ? null : sym("skip")))));
     const nbad = ((al_eq(ck, sym("skip")) ||
       al_eq(ck, sym("unbox")) ||
       al_eq(ck, sym("sqrt")) ||
-      al_eq(ck, sym("f64-to-str"))) ? bad : (al_eq(ck, sym("f64-set")) ? xaAirH2lFpBadOps([nth(1n, args), nth(2n, args)], cands, bad) : ((al_eq(ck, sym("f64-sc1")) || al_eq(ck, sym("f64-sc2"))) ? xaAirH2lFpBadOps(xaAirH2lF64vScRest(ck, args), cands, bad) : (al_eq(ck, sym("bin")) ? xaAirH2lFpBinOpnd(nth(2n, args), nth(1n, args), nth(1n, origArgs), cands, kmap, xaAirH2lFpBinOpnd(nth(1n, args), nth(2n, args), nth(2n, origArgs), cands, kmap, bad)) : xaAirH2lFpBadOps(args, cands, bad)))));
+      al_eq(ck, sym("f64-to-str"))) ? bad : (al_eq(ck, sym("f64-set")) ? xaAirH2lFpBadOps([nth(1n, args), nth(2n, args)], cands, bad) : (al_eq(ck, sym("f64-push")) ? xaAirH2lFpBadOps([nth(1n, args)], cands, bad) : ((al_eq(ck, sym("f64-sc1")) || al_eq(ck, sym("f64-sc2"))) ? xaAirH2lFpBadOps(xaAirH2lF64vScRest(ck, args), cands, bad) : (al_eq(ck, sym("bin")) ? xaAirH2lFpBinOpnd(nth(2n, args), nth(1n, args), nth(1n, origArgs), cands, kmap, xaAirH2lFpBinOpnd(nth(1n, args), nth(2n, args), nth(2n, origArgs), cands, kmap, bad)) : (al_eq(ck, sym("gbin")) ? xaAirH2lFpBinOpnd(nth(1n, args), nth(0n, args), nth(0n, origArgs), cands, kmap, xaAirH2lFpBinOpnd(nth(0n, args), nth(1n, args), nth(1n, origArgs), cands, kmap, bad)) : xaAirH2lFpBadOps(args, cands, bad)))))));
     return xaAirH2lFpScanInsts(insts, al_wrap((i + 1n)), n, subst, valtbl, cands, kmap, nbad);
   }
 }
