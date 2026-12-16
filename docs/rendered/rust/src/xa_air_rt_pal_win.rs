@@ -1737,6 +1737,7 @@ fn xa_air_rt_pal_win_process_and_threads() -> Val {
                     vec![sym("hi"), sym("ptr"), vec![sym("alloca"), 8]]
                 ],
                 vec![sym("store"), sym("i64"), sym("lo"), 0, 0],
+                vec![sym("store"), sym("i64"), sym("hi"), 0, 0],
                 vec![
                     sym("call-ext-raw-void"),
                     "GetCurrentThreadStackLimits",
@@ -1746,13 +1747,30 @@ fn xa_air_rt_pal_win_process_and_threads() -> Val {
                 ],
                 vec![
                     sym("let"),
-                    vec![vec![sym("v"), sym("i64"), vec![sym("load"), sym("i64"), sym("lo"), 0]]],
+                    vec![
+                        vec![sym("v"), sym("i64"), vec![sym("load"), sym("i64"), sym("lo"), 0]],
+                        vec![sym("h"), sym("i64"), vec![sym("load"), sym("i64"), sym("hi"), 0]]
+                    ],
+                    vec![sym("if"), vec![sym("=="), sym("v"), 0], vec![sym("ret"), 0]],
                     vec![
                         sym("if"),
-                        vec![sym("=="), sym("v"), 0],
-                        vec![sym("ret"), 0],
-                        vec![sym("ret"), vec![sym("+"), sym("v"), 65536]]
-                    ]
+                        vec![sym("u>"), sym("h"), sym("v")],
+                        vec![
+                            sym("let"),
+                            vec![vec![sym("sz"), sym("i64"), vec![sym("-"), sym("h"), sym("v")]]],
+                            vec![
+                                sym("if"),
+                                vec![sym("u>="), sym("sz"), 131072],
+                                vec![sym("ret"), vec![sym("+"), sym("v"), 65536]]
+                            ],
+                            vec![
+                                sym("if"),
+                                vec![sym("u>="), sym("sz"), 16384],
+                                vec![sym("ret"), vec![sym("+"), sym("v"), vec![sym("shr"), sym("sz"), 1]]]
+                            ]
+                        ]
+                    ],
+                    vec![sym("ret"), vec![sym("-"), vec![sym("fp-get")], 524288]]
                 ]
             ]
         ],
@@ -1766,10 +1784,12 @@ fn xa_air_rt_pal_win_process_and_threads() -> Val {
             vec![
                 sym("let"),
                 vec![
+                    vec![sym("fp"), sym("i64"), vec![sym("fp-get")]],
                     vec![sym("lo"), sym("ptr"), vec![sym("alloca"), 8]],
                     vec![sym("hi"), sym("ptr"), vec![sym("alloca"), 8]]
                 ],
                 vec![sym("store"), sym("i64"), sym("lo"), 0, 0],
+                vec![sym("store"), sym("i64"), sym("hi"), 0, 0],
                 vec![
                     sym("call-ext-raw-void"),
                     "GetCurrentThreadStackLimits",
@@ -1779,13 +1799,44 @@ fn xa_air_rt_pal_win_process_and_threads() -> Val {
                 ],
                 vec![
                     sym("let"),
-                    vec![vec![sym("v"), sym("i64"), vec![sym("load"), sym("i64"), sym("lo"), 0]]],
+                    vec![
+                        vec![sym("v"), sym("i64"), vec![sym("load"), sym("i64"), sym("lo"), 0]],
+                        vec![sym("h"), sym("i64"), vec![sym("load"), sym("i64"), sym("hi"), 0]]
+                    ],
+                    vec![sym("if"), vec![sym("=="), sym("v"), 0], vec![sym("ret"), 0]],
                     vec![
                         sym("if"),
-                        vec![sym("=="), sym("v"), 0],
-                        vec![sym("ret"), 0],
-                        vec![sym("ret"), vec![sym("+"), sym("v"), 65536]]
-                    ]
+                        vec![sym("u>"), sym("h"), sym("v")],
+                        vec![
+                            sym("let*"),
+                            vec![
+                                vec![sym("sz"), sym("i64"), vec![sym("-"), sym("h"), sym("v")]],
+                                vec![
+                                    sym("top"),
+                                    sym("i64"),
+                                    vec![sym("if"), vec![sym("u<="), sym("h"), -4097], vec![sym("+"), sym("h"), 4096], -1]
+                                ]
+                            ],
+                            vec![
+                                sym("if"),
+                                vec![sym("and"), vec![sym("u>"), sym("fp"), sym("v")], vec![sym("u<"), sym("fp"), sym("top")]],
+                                vec![
+                                    sym("progn"),
+                                    vec![
+                                        sym("if"),
+                                        vec![sym("u>="), sym("sz"), 131072],
+                                        vec![sym("ret"), vec![sym("+"), sym("v"), 65536]]
+                                    ],
+                                    vec![
+                                        sym("if"),
+                                        vec![sym("u>="), sym("sz"), 16384],
+                                        vec![sym("ret"), vec![sym("+"), sym("v"), vec![sym("shr"), sym("sz"), 1]]]
+                                    ]
+                                ]
+                            ]
+                        ]
+                    ],
+                    vec![sym("ret"), -1]
                 ]
             ]
         ],

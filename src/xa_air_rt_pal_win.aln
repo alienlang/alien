@@ -499,25 +499,45 @@
       (call-ext-raw-void "SwitchToThread" 0)
       (ret))
 
-    ;; Return the current thread's low stack guard address via GetCurrentThreadStackLimits + 64 KiB margin.
+    ;; Return the current thread's low stack guard address via GetCurrentThreadStackLimits (64 KiB margin for >= 128 KiB
+    ;; stacks, half of a 16..128 KiB stack, or safe fallback when bounds are unavailable).
     (routine "rt_pal_stack_limit" () -> (i64)
       (attrs noguard)
       (let ((lo ptr (alloca 8))
             (hi ptr (alloca 8)))
         (store i64 lo 0 0)
+        (store i64 hi 0 0)
         (call-ext-raw-void "GetCurrentThreadStackLimits" 0 (ptr->i64 lo) (ptr->i64 hi))
-        (let ((v i64 (load i64 lo 0)))
-          (if (== v 0) (ret 0) (ret (+ v 65536))))))
+        (let ((v i64 (load i64 lo 0))
+              (h i64 (load i64 hi 0)))
+          (if (== v 0) (ret 0))
+          (if (u> h v)
+            (let ((sz i64 (- h v)))
+              (if (u>= sz 131072) (ret (+ v 65536)))
+              (if (u>= sz 16384) (ret (+ v (shr sz 1))))))
+          (ret (- (fp-get) 524288)))))
 
-    ;; No-TC variant of rt_pal_stack_limit (also used by the Win64 standalone C main for TC[504]).
+    ;; No-TC variant of rt_pal_stack_limit (also used by the Win64 standalone C main for TC[504]). Fails closed (-1)
+    ;; when bounds are inverted, < 16 KiB, or fp lies outside the reported stack.
     (routine "rt_pal_stack_limit_raw" () -> (i64)
       (attrs noguard no-tc)
-      (let ((lo ptr (alloca 8))
+      (let ((fp i64 (fp-get))
+            (lo ptr (alloca 8))
             (hi ptr (alloca 8)))
         (store i64 lo 0 0)
+        (store i64 hi 0 0)
         (call-ext-raw-void "GetCurrentThreadStackLimits" 0 (ptr->i64 lo) (ptr->i64 hi))
-        (let ((v i64 (load i64 lo 0)))
-          (if (== v 0) (ret 0) (ret (+ v 65536))))))
+        (let ((v i64 (load i64 lo 0))
+              (h i64 (load i64 hi 0)))
+          (if (== v 0) (ret 0))
+          (if (u> h v)
+            (let* ((sz i64 (- h v))
+                   (top i64 (if (u<= h -4097) (+ h 4096) -1)))
+              (if (and (u> fp v) (u< fp top))
+                (progn
+                  (if (u>= sz 131072) (ret (+ v 65536)))
+                  (if (u>= sz 16384) (ret (+ v (shr sz 1))))))))
+          (ret -1))))
 
     ;; Runtime threads (pool workers, actors, node readers) start an Alien-ABI entry with the thread context pinned in
     ;; r15, which needs a C-ABI CreateThread start trampoline that the Win64 x64 backend does not emit yet. Handing

@@ -1179,11 +1179,23 @@ private func xaAirRtPalWinProcessAndThreads() -> Any? {
                 "let",
                 [["lo", "ptr", ["alloca", 8]], ["hi", "ptr", ["alloca", 8]]],
                 ["store", "i64", "lo", 0, 0],
+                ["store", "i64", "hi", 0, 0],
                 ["call-ext-raw-void", "GetCurrentThreadStackLimits", 0, ["ptr->i64", "lo"], ["ptr->i64", "hi"]],
                 [
                     "let",
-                    [["v", "i64", ["load", "i64", "lo", 0]]],
-                    ["if", ["==", "v", 0], ["ret", 0], ["ret", ["+", "v", 65536]]]
+                    [["v", "i64", ["load", "i64", "lo", 0]], ["h", "i64", ["load", "i64", "hi", 0]]],
+                    ["if", ["==", "v", 0], ["ret", 0]],
+                    [
+                        "if",
+                        ["u>", "h", "v"],
+                        [
+                            "let",
+                            [["sz", "i64", ["-", "h", "v"]]],
+                            ["if", ["u>=", "sz", 131072], ["ret", ["+", "v", 65536]]],
+                            ["if", ["u>=", "sz", 16384], ["ret", ["+", "v", ["shr", "sz", 1]]]]
+                        ]
+                    ],
+                    ["ret", ["-", ["fp-get"], 524288]]
                 ]
             ]
         ],
@@ -1196,13 +1208,35 @@ private func xaAirRtPalWinProcessAndThreads() -> Any? {
             ["attrs", "noguard", "no-tc"],
             [
                 "let",
-                [["lo", "ptr", ["alloca", 8]], ["hi", "ptr", ["alloca", 8]]],
+                [["fp", "i64", ["fp-get"]], ["lo", "ptr", ["alloca", 8]], ["hi", "ptr", ["alloca", 8]]],
                 ["store", "i64", "lo", 0, 0],
+                ["store", "i64", "hi", 0, 0],
                 ["call-ext-raw-void", "GetCurrentThreadStackLimits", 0, ["ptr->i64", "lo"], ["ptr->i64", "hi"]],
                 [
                     "let",
-                    [["v", "i64", ["load", "i64", "lo", 0]]],
-                    ["if", ["==", "v", 0], ["ret", 0], ["ret", ["+", "v", 65536]]]
+                    [["v", "i64", ["load", "i64", "lo", 0]], ["h", "i64", ["load", "i64", "hi", 0]]],
+                    ["if", ["==", "v", 0], ["ret", 0]],
+                    [
+                        "if",
+                        ["u>", "h", "v"],
+                        [
+                            "let*",
+                            [
+                                ["sz", "i64", ["-", "h", "v"]],
+                                ["top", "i64", ["if", ["u<=", "h", -4097], ["+", "h", 4096], -1]]
+                            ],
+                            [
+                                "if",
+                                ["and", ["u>", "fp", "v"], ["u<", "fp", "top"]],
+                                [
+                                    "progn",
+                                    ["if", ["u>=", "sz", 131072], ["ret", ["+", "v", 65536]]],
+                                    ["if", ["u>=", "sz", 16384], ["ret", ["+", "v", ["shr", "sz", 1]]]]
+                                ]
+                            ]
+                        ]
+                    ],
+                    ["ret", -1]
                 ]
             ]
         ],

@@ -1540,6 +1540,7 @@ def xa_air_rt_pal_win_process_and_threads():
                 sym("let"),
                 [[sym("lo"), sym("ptr"), [sym("alloca"), 8]], [sym("hi"), sym("ptr"), [sym("alloca"), 8]]],
                 [sym("store"), sym("i64"), sym("lo"), 0, 0],
+                [sym("store"), sym("i64"), sym("hi"), 0, 0],
                 [
                     sym("call-ext-raw-void"),
                     "GetCurrentThreadStackLimits",
@@ -1549,8 +1550,26 @@ def xa_air_rt_pal_win_process_and_threads():
                 ],
                 [
                     sym("let"),
-                    [[sym("v"), sym("i64"), [sym("load"), sym("i64"), sym("lo"), 0]]],
-                    [sym("if"), [sym("=="), sym("v"), 0], [sym("ret"), 0], [sym("ret"), [sym("+"), sym("v"), 65536]]]
+                    [
+                        [sym("v"), sym("i64"), [sym("load"), sym("i64"), sym("lo"), 0]],
+                        [sym("h"), sym("i64"), [sym("load"), sym("i64"), sym("hi"), 0]]
+                    ],
+                    [sym("if"), [sym("=="), sym("v"), 0], [sym("ret"), 0]],
+                    [
+                        sym("if"),
+                        [sym("u>"), sym("h"), sym("v")],
+                        [
+                            sym("let"),
+                            [[sym("sz"), sym("i64"), [sym("-"), sym("h"), sym("v")]]],
+                            [sym("if"), [sym("u>="), sym("sz"), 131072], [sym("ret"), [sym("+"), sym("v"), 65536]]],
+                            [
+                                sym("if"),
+                                [sym("u>="), sym("sz"), 16384],
+                                [sym("ret"), [sym("+"), sym("v"), [sym("shr"), sym("sz"), 1]]]
+                            ]
+                        ]
+                    ],
+                    [sym("ret"), [sym("-"), [sym("fp-get")], 524288]]
                 ]
             ]
         ],
@@ -1563,8 +1582,13 @@ def xa_air_rt_pal_win_process_and_threads():
             [sym("attrs"), sym("noguard"), sym("no-tc")],
             [
                 sym("let"),
-                [[sym("lo"), sym("ptr"), [sym("alloca"), 8]], [sym("hi"), sym("ptr"), [sym("alloca"), 8]]],
+                [
+                    [sym("fp"), sym("i64"), [sym("fp-get")]],
+                    [sym("lo"), sym("ptr"), [sym("alloca"), 8]],
+                    [sym("hi"), sym("ptr"), [sym("alloca"), 8]]
+                ],
                 [sym("store"), sym("i64"), sym("lo"), 0, 0],
+                [sym("store"), sym("i64"), sym("hi"), 0, 0],
                 [
                     sym("call-ext-raw-void"),
                     "GetCurrentThreadStackLimits",
@@ -1574,8 +1598,36 @@ def xa_air_rt_pal_win_process_and_threads():
                 ],
                 [
                     sym("let"),
-                    [[sym("v"), sym("i64"), [sym("load"), sym("i64"), sym("lo"), 0]]],
-                    [sym("if"), [sym("=="), sym("v"), 0], [sym("ret"), 0], [sym("ret"), [sym("+"), sym("v"), 65536]]]
+                    [
+                        [sym("v"), sym("i64"), [sym("load"), sym("i64"), sym("lo"), 0]],
+                        [sym("h"), sym("i64"), [sym("load"), sym("i64"), sym("hi"), 0]]
+                    ],
+                    [sym("if"), [sym("=="), sym("v"), 0], [sym("ret"), 0]],
+                    [
+                        sym("if"),
+                        [sym("u>"), sym("h"), sym("v")],
+                        [
+                            sym("let*"),
+                            [
+                                [sym("sz"), sym("i64"), [sym("-"), sym("h"), sym("v")]],
+                                [sym("top"), sym("i64"), [sym("if"), [sym("u<="), sym("h"), -4097], [sym("+"), sym("h"), 4096], -1]]
+                            ],
+                            [
+                                sym("if"),
+                                [sym("and"), [sym("u>"), sym("fp"), sym("v")], [sym("u<"), sym("fp"), sym("top")]],
+                                [
+                                    sym("progn"),
+                                    [sym("if"), [sym("u>="), sym("sz"), 131072], [sym("ret"), [sym("+"), sym("v"), 65536]]],
+                                    [
+                                        sym("if"),
+                                        [sym("u>="), sym("sz"), 16384],
+                                        [sym("ret"), [sym("+"), sym("v"), [sym("shr"), sym("sz"), 1]]]
+                                    ]
+                                ]
+                            ]
+                        ]
+                    ],
+                    [sym("ret"), -1]
                 ]
             ]
         ],

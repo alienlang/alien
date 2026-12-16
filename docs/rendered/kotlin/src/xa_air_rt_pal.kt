@@ -2115,7 +2115,7 @@ private fun xaAirRtPalSyncNetStackAndYield(): Any? {
                     ),
                     listOf(
                         "if",
-                        listOf("and", listOf("u>", "top", "sz"), listOf("u>=", "sz", 32768L)),
+                        listOf("and", listOf("u>", "top", "sz"), listOf("u>=", "sz", 16384L)),
                         listOf("ret", listOf("+", listOf("-", "top", "sz"), listOf("shr", "sz", 1L)))
                     ),
                     listOf("ret", listOf("-", listOf("fp-get"), 524288L))
@@ -2178,7 +2178,7 @@ private fun xaAirRtPalSyncNetStackAndYield(): Any? {
                                 listOf("if", listOf("u>=", "sz", 131072L), listOf("ret", listOf("+", "base", 65536L))),
                                 listOf(
                                     "if",
-                                    listOf("u>=", "sz", 32768L),
+                                    listOf("u>=", "sz", 16384L),
                                     listOf("ret", listOf("+", "base", listOf("shr", "sz", 1L)))
                                 )
                             )
@@ -2226,7 +2226,7 @@ private fun xaAirRtPalSyncNetStackAndYield(): Any? {
                                     listOf(listOf("slim", "i64", listOf("and", listOf("load", "i64", "rlim", 0L), -4096L))),
                                     listOf(
                                         "if",
-                                        listOf("and", listOf("u>=", "slim", 32768L), listOf("u<=", "slim", 67108864L)),
+                                        listOf("and", listOf("u>=", "slim", 16384L), listOf("u<=", "slim", 67108864L)),
                                         listOf(
                                             "let",
                                             listOf(
@@ -2323,7 +2323,7 @@ private fun xaAirRtPalSyncNetStackAndYield(): Any? {
                                                     listOf("if", listOf("u>=", "sz", 131072L), listOf("ret", listOf("+", "base", 65536L))),
                                                     listOf(
                                                         "if",
-                                                        listOf("u>=", "sz", 32768L),
+                                                        listOf("u>=", "sz", 16384L),
                                                         listOf("ret", listOf("+", "base", listOf("shr", "sz", 1L)))
                                                     )
                                                 )

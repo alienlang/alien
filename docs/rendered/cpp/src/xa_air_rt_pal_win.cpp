@@ -2716,6 +2716,7 @@ template <typename... Args> inline AlVal sexp(Args&&...) { return {}; }
           sexp(al_sym("hi"), al_sym("ptr"), sexp(al_sym("alloca"), int64_t{8}))
         ),
         sexp(al_sym("store"), al_sym("i64"), al_sym("lo"), int64_t{0}, int64_t{0}),
+        sexp(al_sym("store"), al_sym("i64"), al_sym("hi"), int64_t{0}, int64_t{0}),
         sexp(
           al_sym("call-ext-raw-void"),
           "GetCurrentThreadStackLimits",
@@ -2730,14 +2731,40 @@ template <typename... Args> inline AlVal sexp(Args&&...) { return {}; }
               al_sym("v"),
               al_sym("i64"),
               sexp(al_sym("load"), al_sym("i64"), al_sym("lo"), int64_t{0})
+            ),
+            sexp(
+              al_sym("h"),
+              al_sym("i64"),
+              sexp(al_sym("load"), al_sym("i64"), al_sym("hi"), int64_t{0})
             )
           ),
           sexp(
             al_sym("if"),
             sexp(al_sym("=="), al_sym("v"), int64_t{0}),
-            sexp(al_sym("ret"), int64_t{0}),
-            sexp(al_sym("ret"), sexp(al_sym("+"), al_sym("v"), int64_t{65536}))
-          )
+            sexp(al_sym("ret"), int64_t{0})
+          ),
+          sexp(
+            al_sym("if"),
+            sexp(al_sym("u>"), al_sym("h"), al_sym("v")),
+            sexp(
+              al_sym("let"),
+              sexp(sexp(al_sym("sz"), al_sym("i64"), sexp(al_sym("-"), al_sym("h"), al_sym("v")))),
+              sexp(
+                al_sym("if"),
+                sexp(al_sym("u>="), al_sym("sz"), int64_t{131072}),
+                sexp(al_sym("ret"), sexp(al_sym("+"), al_sym("v"), int64_t{65536}))
+              ),
+              sexp(
+                al_sym("if"),
+                sexp(al_sym("u>="), al_sym("sz"), int64_t{16384}),
+                sexp(
+                  al_sym("ret"),
+                  sexp(al_sym("+"), al_sym("v"), sexp(al_sym("shr"), al_sym("sz"), int64_t{1}))
+                )
+              )
+            )
+          ),
+          sexp(al_sym("ret"), sexp(al_sym("-"), sexp(al_sym("fp-get")), int64_t{524288}))
         )
       )
     ),
@@ -2751,10 +2778,12 @@ template <typename... Args> inline AlVal sexp(Args&&...) { return {}; }
       sexp(
         al_sym("let"),
         sexp(
+          sexp(al_sym("fp"), al_sym("i64"), sexp(al_sym("fp-get"))),
           sexp(al_sym("lo"), al_sym("ptr"), sexp(al_sym("alloca"), int64_t{8})),
           sexp(al_sym("hi"), al_sym("ptr"), sexp(al_sym("alloca"), int64_t{8}))
         ),
         sexp(al_sym("store"), al_sym("i64"), al_sym("lo"), int64_t{0}, int64_t{0}),
+        sexp(al_sym("store"), al_sym("i64"), al_sym("hi"), int64_t{0}, int64_t{0}),
         sexp(
           al_sym("call-ext-raw-void"),
           "GetCurrentThreadStackLimits",
@@ -2769,14 +2798,63 @@ template <typename... Args> inline AlVal sexp(Args&&...) { return {}; }
               al_sym("v"),
               al_sym("i64"),
               sexp(al_sym("load"), al_sym("i64"), al_sym("lo"), int64_t{0})
+            ),
+            sexp(
+              al_sym("h"),
+              al_sym("i64"),
+              sexp(al_sym("load"), al_sym("i64"), al_sym("hi"), int64_t{0})
             )
           ),
           sexp(
             al_sym("if"),
             sexp(al_sym("=="), al_sym("v"), int64_t{0}),
-            sexp(al_sym("ret"), int64_t{0}),
-            sexp(al_sym("ret"), sexp(al_sym("+"), al_sym("v"), int64_t{65536}))
-          )
+            sexp(al_sym("ret"), int64_t{0})
+          ),
+          sexp(
+            al_sym("if"),
+            sexp(al_sym("u>"), al_sym("h"), al_sym("v")),
+            sexp(
+              al_sym("let*"),
+              sexp(
+                sexp(al_sym("sz"), al_sym("i64"), sexp(al_sym("-"), al_sym("h"), al_sym("v"))),
+                sexp(
+                  al_sym("top"),
+                  al_sym("i64"),
+                  sexp(
+                    al_sym("if"),
+                    sexp(al_sym("u<="), al_sym("h"), int64_t{-4097}),
+                    sexp(al_sym("+"), al_sym("h"), int64_t{4096}),
+                    int64_t{-1}
+                  )
+                )
+              ),
+              sexp(
+                al_sym("if"),
+                sexp(
+                  al_sym("and"),
+                  sexp(al_sym("u>"), al_sym("fp"), al_sym("v")),
+                  sexp(al_sym("u<"), al_sym("fp"), al_sym("top"))
+                ),
+                sexp(
+                  al_sym("progn"),
+                  sexp(
+                    al_sym("if"),
+                    sexp(al_sym("u>="), al_sym("sz"), int64_t{131072}),
+                    sexp(al_sym("ret"), sexp(al_sym("+"), al_sym("v"), int64_t{65536}))
+                  ),
+                  sexp(
+                    al_sym("if"),
+                    sexp(al_sym("u>="), al_sym("sz"), int64_t{16384}),
+                    sexp(
+                      al_sym("ret"),
+                      sexp(al_sym("+"), al_sym("v"), sexp(al_sym("shr"), al_sym("sz"), int64_t{1}))
+                    )
+                  )
+                )
+              )
+            )
+          ),
+          sexp(al_sym("ret"), int64_t{-1})
         )
       )
     ),

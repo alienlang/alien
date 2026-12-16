@@ -1484,6 +1484,7 @@ private fun xaAirRtPalWinProcessAndThreads(): Any? {
                 "let",
                 listOf(listOf("lo", "ptr", listOf("alloca", 8L)), listOf("hi", "ptr", listOf("alloca", 8L))),
                 listOf("store", "i64", "lo", 0L, 0L),
+                listOf("store", "i64", "hi", 0L, 0L),
                 listOf(
                     "call-ext-raw-void",
                     "GetCurrentThreadStackLimits",
@@ -1493,8 +1494,26 @@ private fun xaAirRtPalWinProcessAndThreads(): Any? {
                 ),
                 listOf(
                     "let",
-                    listOf(listOf("v", "i64", listOf("load", "i64", "lo", 0L))),
-                    listOf("if", listOf("==", "v", 0L), listOf("ret", 0L), listOf("ret", listOf("+", "v", 65536L)))
+                    listOf(
+                        listOf("v", "i64", listOf("load", "i64", "lo", 0L)),
+                        listOf("h", "i64", listOf("load", "i64", "hi", 0L))
+                    ),
+                    listOf("if", listOf("==", "v", 0L), listOf("ret", 0L)),
+                    listOf(
+                        "if",
+                        listOf("u>", "h", "v"),
+                        listOf(
+                            "let",
+                            listOf(listOf("sz", "i64", listOf("-", "h", "v"))),
+                            listOf("if", listOf("u>=", "sz", 131072L), listOf("ret", listOf("+", "v", 65536L))),
+                            listOf(
+                                "if",
+                                listOf("u>=", "sz", 16384L),
+                                listOf("ret", listOf("+", "v", listOf("shr", "sz", 1L)))
+                            )
+                        )
+                    ),
+                    listOf("ret", listOf("-", listOf("fp-get"), 524288L))
                 )
             )
         ),
@@ -1507,8 +1526,13 @@ private fun xaAirRtPalWinProcessAndThreads(): Any? {
             listOf("attrs", "noguard", "no-tc"),
             listOf(
                 "let",
-                listOf(listOf("lo", "ptr", listOf("alloca", 8L)), listOf("hi", "ptr", listOf("alloca", 8L))),
+                listOf(
+                    listOf("fp", "i64", listOf("fp-get")),
+                    listOf("lo", "ptr", listOf("alloca", 8L)),
+                    listOf("hi", "ptr", listOf("alloca", 8L))
+                ),
                 listOf("store", "i64", "lo", 0L, 0L),
+                listOf("store", "i64", "hi", 0L, 0L),
                 listOf(
                     "call-ext-raw-void",
                     "GetCurrentThreadStackLimits",
@@ -1518,8 +1542,36 @@ private fun xaAirRtPalWinProcessAndThreads(): Any? {
                 ),
                 listOf(
                     "let",
-                    listOf(listOf("v", "i64", listOf("load", "i64", "lo", 0L))),
-                    listOf("if", listOf("==", "v", 0L), listOf("ret", 0L), listOf("ret", listOf("+", "v", 65536L)))
+                    listOf(
+                        listOf("v", "i64", listOf("load", "i64", "lo", 0L)),
+                        listOf("h", "i64", listOf("load", "i64", "hi", 0L))
+                    ),
+                    listOf("if", listOf("==", "v", 0L), listOf("ret", 0L)),
+                    listOf(
+                        "if",
+                        listOf("u>", "h", "v"),
+                        listOf(
+                            "let*",
+                            listOf(
+                                listOf("sz", "i64", listOf("-", "h", "v")),
+                                listOf("top", "i64", listOf("if", listOf("u<=", "h", -4097L), listOf("+", "h", 4096L), -1L))
+                            ),
+                            listOf(
+                                "if",
+                                listOf("and", listOf("u>", "fp", "v"), listOf("u<", "fp", "top")),
+                                listOf(
+                                    "progn",
+                                    listOf("if", listOf("u>=", "sz", 131072L), listOf("ret", listOf("+", "v", 65536L))),
+                                    listOf(
+                                        "if",
+                                        listOf("u>=", "sz", 16384L),
+                                        listOf("ret", listOf("+", "v", listOf("shr", "sz", 1L)))
+                                    )
+                                )
+                            )
+                        )
+                    ),
+                    listOf("ret", -1L)
                 )
             )
         ),
