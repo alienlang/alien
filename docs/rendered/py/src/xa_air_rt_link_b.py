@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 65 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 66 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -482,7 +482,11 @@ def xa_air_rt_compact_elf_alts_ext(u_refs, u_all, extra_roots, daemon_p, cmod, c
         if al_truthy(par_p)
         else (try_p if al_truthy(try_p) else xa_air_rt_refs_use_clo_p(u_both))
     )
-    arena_p = (par_p if al_truthy(par_p) else xa_air_rt_refs_use_arena_p(u_both))
+    arena_p = (
+        par_p
+        if al_truthy(par_p)
+        else al_or(xa_air_rt_refs_use_arena_p(u_both), lambda: xa_air_rt_refs_use_arena_p(extra_roots))
+    )
     cli_args_p = al_or(
         xa_air_rt_in_list_p("rt_b_cli_args", u_both),
         lambda: xa_air_rt_in_list_p("rt_clo_cli_args", u_both)
@@ -536,19 +540,7 @@ def xa_air_rt_compact_elf_alts_ext(u_refs, u_all, extra_roots, daemon_p, cmod, c
             al_truthy(xa_air_rt_in_list_p("rt_err_i64_val", extra_roots)))
         else cons(cons("rt_err_i64_msg", "rt_err_type"), a3c)
     )
-    a3c2 = (
-        a3c1
-        if al_truthy(arena_p)
-        else xa_append_fast(
-            [
-                cons("rt_arena_unwind_to", "rt_pal_futex_table_destroy"),
-                cons("rt_arena_unwind_to_depth", "rt_pal_futex_table_destroy"),
-                cons("rt_w1s_sync_arenas", "rt_pal_futex_table_destroy"),
-                cons("rt_w1s_arena_grow", "rt_pal_futex_table_init")
-            ],
-            a3c1
-        )
-    )
+    a3c2 = (a3c1 if al_truthy(arena_p) else xa_append_fast(xa_air_rt_no_arena_elf_alts(), a3c1))
     a3d = (a3c2 if al_truthy(try_p) else cons(cons("rt_fatal_str", "rt_fatal_str_plain"), a3c2))
     ubits = xa_air_rt_diet_scan_bits(u_both, 0)
     no_consts = (
@@ -1786,7 +1778,9 @@ def xa_air_rt_merge_routine_groups_indexed(groups):
     return xa_air_rt_emit_routine_groups(tail(indexed), head(indexed), None)
 
 # Compute raw runtime reachability, also recording references to non-routine labels for static-data liveness.
-def xa_air_rt_raw_worklist_indexed(wl, visited, alias_m, body_m, target, bclo_tbl, index):
+# Tail worklist helper threading the lazy-expansion table cache across indexed raw routines.
+# local
+def xa_air_rt_raw_worklist_indexed_loop(wl, visited, alias_m, body_m, target, bclo_tbl, index, cache):
     if (wl is None):
         return visited
     else:
@@ -1795,24 +1789,28 @@ def xa_air_rt_raw_worklist_indexed(wl, visited, alias_m, body_m, target, bclo_tb
         canon = (xa_sb_get_val(sym_2, alias_m) if stringp(sym_2) else None)
         key = (sym_2 if (canon is None) else canon)
         if ((not stringp(key)) or al_truthy(xa_sb_has_p(key, visited))):
-            return xa_air_rt_raw_worklist_indexed(rest, visited, alias_m, body_m, target, bclo_tbl, index)
+            return xa_air_rt_raw_worklist_indexed_loop(rest, visited, alias_m, body_m, target, bclo_tbl, index, cache)
         else:
             visited1 = xa_sb_put(key, True, visited)
             deps = (None if (canon is None) else xa_air_m4b_tmpl_deps(index, canon, rest))
-            next = ((
-                lambda clo:
-                    (xa_air_rt_tramp_deps(key, rest) if (clo is None) else cons(head(clo), rest))
-            )((
+            if (canon is None):
+                clo = (
                     xa_sb_get_val(key, bclo_tbl)
                     if ((al_len(key) >= 7) and al_equal(al_sub(key, 0, 7), "rt_clo_"))
                     else None
-                )) if (canon is None) else (tail(deps) if al_truthy(deps) else xa_air_rt_raw_scan_body(
-                xa_air_rt_w1n_expand_lazy_body(xa_sb_get_val(canon, body_m)),
-                target,
-                bclo_tbl,
-                rest
-            )))
-            return xa_air_rt_raw_worklist_indexed(next, visited1, alias_m, body_m, target, bclo_tbl, index)
+                )
+                next = (xa_air_rt_tramp_deps(key, rest) if (clo is None) else cons(head(clo), rest))
+                return xa_air_rt_raw_worklist_indexed_loop(next, visited1, alias_m, body_m, target, bclo_tbl, index, cache)
+            elif al_truthy(deps):
+                return xa_air_rt_raw_worklist_indexed_loop(tail(deps), visited1, alias_m, body_m, target, bclo_tbl, index, cache)
+            else:
+                bc = xa_air_rt_w1n_expand_lazy_body_cached(xa_sb_get_val(canon, body_m), cache)
+                next = xa_air_rt_raw_scan_body(head(bc), target, bclo_tbl, rest)
+                return xa_air_rt_raw_worklist_indexed_loop(next, visited1, alias_m, body_m, target, bclo_tbl, index, tail(bc))
+
+# Indexed variant of `xa-air-rt-raw-worklist`: uses template deps when available and scans raw bodies otherwise.
+def xa_air_rt_raw_worklist_indexed(wl, visited, alias_m, body_m, target, bclo_tbl, index):
+    return xa_air_rt_raw_worklist_indexed_loop(wl, visited, alias_m, body_m, target, bclo_tbl, index, None)
 
 # Filter portable data by label; only data referenced by a kept routine needs eager interning in a static ELF.
 def xa_air_rt_raw_live_data(data, visited, acc):
@@ -1889,12 +1887,12 @@ def xa_air_rt_bclo_refs_from_lists(fn_lists, data_lists):
     r1 = xa_air_rt_merge_fn_bclo_lists(data_lists, head(r0), tail(r0))
     return reverse(tail(r1))
 
-# Map routine names (a template-selected runtime carries names) back to their merged raw forms; forms pass through.
+# Map routine names (a template-selected runtime carries names) back to their merged lazy forms; forms pass through.
 def xa_air_rt_named_forms(rforms):
     if ((rforms is None) or (not stringp(head(rforms)))):
         return rforms
     else:
-        return xa_air_rt_names_to_forms(rforms, xa_air_rt_index_forms_by_name(xa_air_rt_full_merged_forms(), {}), None)
+        return xa_air_rt_names_to_forms(rforms, xa_air_rt_index_forms_by_name(xa_air_rt_full_merged_forms_lazy(), {}), None)
 
 # Index the merged raw routine forms by routine name.
 def xa_air_rt_index_forms_by_name(forms, m):

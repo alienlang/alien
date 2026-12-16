@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 65 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 66 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -463,7 +463,11 @@ pub fn xa_air_rt_compact_elf_alts_ext(u_refs: Val, u_all: Val, extra_roots: Val,
     } else {
         (if al_truthy(&(try_p)) { try_p } else { xa_air_rt_refs_use_clo_p(u_both) })
     };
-    let arena_p = (if al_truthy(&(par_p)) { par_p } else { xa_air_rt_refs_use_arena_p(u_both) });
+    let arena_p = if al_truthy(&(par_p)) {
+        par_p
+    } else {
+        al_or(xa_air_rt_refs_use_arena_p(u_both), || xa_air_rt_refs_use_arena_p(extra_roots))
+    };
     let cli_args_p = al_or(
         xa_air_rt_in_list_p("rt_b_cli_args", u_both),
         || xa_air_rt_in_list_p("rt_clo_cli_args", u_both)
@@ -517,19 +521,7 @@ pub fn xa_air_rt_compact_elf_alts_ext(u_refs: Val, u_all: Val, extra_roots: Val,
     } else {
         cons(cons("rt_err_i64_msg", "rt_err_type"), a3c)
     };
-    let a3c2 = if al_truthy(&(arena_p)) {
-        a3c1
-    } else {
-        xa_append_fast(
-            vec![
-                cons("rt_arena_unwind_to", "rt_pal_futex_table_destroy"),
-                cons("rt_arena_unwind_to_depth", "rt_pal_futex_table_destroy"),
-                cons("rt_w1s_sync_arenas", "rt_pal_futex_table_destroy"),
-                cons("rt_w1s_arena_grow", "rt_pal_futex_table_init")
-            ],
-            a3c1
-        )
-    };
+    let a3c2 = (if al_truthy(&(arena_p)) { a3c1 } else { xa_append_fast(xa_air_rt_no_arena_elf_alts(), a3c1) });
     let a3d = if al_truthy(&(try_p)) {
         a3c2
     } else {
@@ -1867,7 +1859,9 @@ pub fn xa_air_rt_merge_routine_groups_indexed(groups: Val) -> Val {
 }
 
 /// Compute raw runtime reachability, also recording references to non-routine labels for static-data liveness.
-pub fn xa_air_rt_raw_worklist_indexed(wl: Val, visited: Val, alias_m: Val, body_m: Val, target: Val, bclo_tbl: Val, index: Val) -> Val {
+/// Tail worklist helper threading the lazy-expansion table cache across indexed raw routines.
+// local
+fn xa_air_rt_raw_worklist_indexed_loop(wl: Val, visited: Val, alias_m: Val, body_m: Val, target: Val, bclo_tbl: Val, index: Val, cache: Val) -> Val {
     if wl.is_none() {
         visited
     } else {
@@ -1876,31 +1870,33 @@ pub fn xa_air_rt_raw_worklist_indexed(wl: Val, visited: Val, alias_m: Val, body_
         let canon = (if stringp(sym_2) { xa_sb_get_val(sym_2, alias_m) } else { None });
         let key = (if canon.is_none() { sym_2 } else { canon });
         if ((!stringp(key)) || al_truthy(&(xa_sb_has_p(key, visited)))) {
-            xa_air_rt_raw_worklist_indexed(rest, visited, alias_m, body_m, target, bclo_tbl, index)
+            xa_air_rt_raw_worklist_indexed_loop(rest, visited, alias_m, body_m, target, bclo_tbl, index, cache)
         } else {
             let visited1 = xa_sb_put(key, true, visited);
             let deps = (if canon.is_none() { None } else { xa_air_m4b_tmpl_deps(index, canon, rest) });
-            let next = (if canon.is_none() { {
+            if canon.is_none() {
                 let clo = if ((key.len() >= 7) &&
                         ((&key[0..7] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "rt_clo_")) {
                     xa_sb_get_val(key, bclo_tbl)
                 } else {
                     None
                 };
-                if clo.is_none() {
-                    xa_air_rt_tramp_deps(key, rest)
-                } else {
-                    cons(head(clo), rest)
-                }
-            } } else { (if al_truthy(&(deps)) { tail(deps) } else { xa_air_rt_raw_scan_body(
-                xa_air_rt_w1n_expand_lazy_body(xa_sb_get_val(canon, body_m)),
-                target,
-                bclo_tbl,
-                rest
-            ) }) });
-            xa_air_rt_raw_worklist_indexed(next, visited1, alias_m, body_m, target, bclo_tbl, index)
+                let next = (if clo.is_none() { xa_air_rt_tramp_deps(key, rest) } else { cons(head(clo), rest) });
+                xa_air_rt_raw_worklist_indexed_loop(next, visited1, alias_m, body_m, target, bclo_tbl, index, cache)
+            } else if al_truthy(&(deps)) {
+                xa_air_rt_raw_worklist_indexed_loop(tail(deps), visited1, alias_m, body_m, target, bclo_tbl, index, cache)
+            } else {
+                let bc = xa_air_rt_w1n_expand_lazy_body_cached(xa_sb_get_val(canon, body_m), cache);
+                let next = xa_air_rt_raw_scan_body(head(bc), target, bclo_tbl, rest);
+                xa_air_rt_raw_worklist_indexed_loop(next, visited1, alias_m, body_m, target, bclo_tbl, index, tail(bc))
+            }
         }
     }
+}
+
+/// Indexed variant of `xa-air-rt-raw-worklist`: uses template deps when available and scans raw bodies otherwise.
+pub fn xa_air_rt_raw_worklist_indexed(wl: Val, visited: Val, alias_m: Val, body_m: Val, target: Val, bclo_tbl: Val, index: Val) -> Val {
+    xa_air_rt_raw_worklist_indexed_loop(wl, visited, alias_m, body_m, target, bclo_tbl, index, None)
 }
 
 /// Filter portable data by label; only data referenced by a kept routine needs eager interning in a static ELF.
@@ -1995,12 +1991,12 @@ pub fn xa_air_rt_bclo_refs_from_lists(fn_lists: Val, data_lists: Val) -> Val {
     reverse(tail(r1))
 }
 
-/// Map routine names (a template-selected runtime carries names) back to their merged raw forms; forms pass through.
+/// Map routine names (a template-selected runtime carries names) back to their merged lazy forms; forms pass through.
 pub fn xa_air_rt_named_forms(rforms: Val) -> Val {
     if (rforms.is_none() || (!stringp(head(rforms)))) {
         rforms
     } else {
-        xa_air_rt_names_to_forms(rforms, xa_air_rt_index_forms_by_name(xa_air_rt_full_merged_forms(), HashMap::new()), None)
+        xa_air_rt_names_to_forms(rforms, xa_air_rt_index_forms_by_name(xa_air_rt_full_merged_forms_lazy(), HashMap::new()), None)
     }
 }
 
