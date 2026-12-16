@@ -1797,14 +1797,10 @@ function xatR2TcOverlapCheck(root) {
   const airS = (al_truthy(xatStatExists(airP)) ? readFile(airP) : "");
   if ((al_len(airS) === 0n)) {
     return null;
-  } else if ((!(al_truthy(xatContains(airS, "\"ext-bytes-owner-id\"")) &&
-    al_truthy(xatContains(airS, "(73728 nil)")) &&
-    al_truthy(xatContains(airS, "\"ext-bytes-tab-ptr\"")) &&
-    al_truthy(xatContains(airS, "(73736 nil)")) &&
-    al_truthy(xatContains(airS, "\"ext-bytes-tab-cap\"")) &&
-    al_truthy(xatContains(airS, "(73744 nil)")) &&
-    al_truthy(xatContains(airS, "\"ext-bytes-live-cnt\"")) &&
-    al_truthy(xatContains(airS, "(73752 nil)"))))) {
+  } else if ((!(al_truthy(xatContains(airS, "ext-bytes-owner-id:73728 ")) &&
+    al_truthy(xatContains(airS, "ext-bytes-tab-ptr:73736 ")) &&
+    al_truthy(xatContains(airS, "ext-bytes-tab-cap:73744 ")) &&
+    al_truthy(xatContains(airS, "ext-bytes-live-cnt:73752 "))))) {
     return "src/xa_air.aln: missing ext-bytes TC+73728..73759 named slot definitions";
   } else {
     return xatR2Kind64Loop(root, [

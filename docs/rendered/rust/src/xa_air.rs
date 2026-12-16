@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 292 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 293 fns, 0 structs | 0 effectful]
 // effects: pmap=3
 // Alien `int` is an exact integer; this Rust view spells it i128 (AlienInt): int arithmetic is checked and
 // panics past the i128 range, and an integer literal outside it is a compile error.
@@ -1313,140 +1313,36 @@ pub fn xa_air_kind_info(name: Val) -> Val {
 }
 
 /// Returns (list off scanned-p) or nil
-pub fn xa_air_tc_slot_info_lo(name: Val) -> Val {
-    if (name == "arena-base") {
-        vec![65488, None]
-    } else if (name == "arena-depth") {
-        vec![65496, None]
-    } else if (name == "arena-epoch") {
-        vec![70112, None]
-    } else if (name == "arena-epoch-gen") {
-        vec![70120, None]
-    } else if (name == "arena-epochs") {
-        vec![72192, None]
-    } else if (name == "arena-stack") {
-        vec![63424, None]
-    } else if (name == "base") {
-        vec![0, None]
-    } else if (name == "caps-mask") {
-        vec![496, None]
-    } else if (name == "catch-records") {
-        vec![8704, None]
-    } else if (name == "catch-top") {
-        vec![208, None]
-    } else if (name == "efw") {
-        vec![66560, None]
-    } else if (name == "equal-depth") {
-        vec![440, None]
-    } else if (name == "errbuf") {
-        vec![65536, None]
-    } else if (name == "extra-argc") {
-        vec![200, None]
-    } else if (name == "extra-args") {
-        vec![512, true]
-    } else if (name == "ext-bytes-live-cnt") {
-        vec![73752, None]
-    } else if (name == "ext-bytes-owner-id") {
-        vec![73728, None]
-    } else if (name == "ext-bytes-tab-cap") {
-        vec![73744, None]
-    } else if (name == "ext-bytes-tab-ptr") {
-        vec![73736, None]
-    } else if (name == "ffi-cleanup-top") {
-        vec![70064, None]
-    } else if (name == "ffi-depth") {
-        vec![70040, None]
-    } else if (name == "ffi-host-gs") {
-        vec![70032, None]
-    } else if (name == "ffi-last-err") {
-        vec![70048, None]
-    } else if (name == "ffi-saved-fp") {
-        vec![70056, None]
-    } else if (name == "ffi-saved-hl") {
-        vec![70024, None]
-    } else if (name == "ffi-saved-hp") {
-        vec![70016, None]
-    } else if (name == "ffi-tramp-prev") {
-        vec![70072, None]
-    } else if (name == "fmt-depth") {
-        vec![448, None]
-    } else if (name == "gc-bytes-alloc") {
-        vec![160, None]
-    } else if (name == "gc-bytes-live") {
-        vec![168, None]
-    } else if (name == "gc-major-cnt") {
-        vec![152, None]
-    } else if (name == "gc-minor-cnt") {
-        vec![144, None]
-    } else {
+// local
+fn xa_air_tc_slot_decode(code: i64) -> Val {
+    if (code < 0) {
         None
+    } else {
+        vec![(code & -2), (if ((code & 1) == 1) { true } else { None })]
     }
+}
+
+pub fn xa_air_tc_slot_info_lo(name: Val) -> Val {
+    xa_air_tc_slot_decode(xa_kv_uint(
+        name,
+        " arena-base:65488 arena-depth:65496 arena-epoch:70112 arena-epoch-gen:70120 arena-epochs:72192 arena-stack:63424 base:0 caps-mask:496 catch-records:8704 catch-top:208 efw:66560 equal-depth:440 errbuf:65536 extra-argc:200 extra-args:513 ext-bytes-live-cnt:73752 ext-bytes-owner-id:73728 ext-bytes-tab-cap:73744 ext-bytes-tab-ptr:73736 ffi-cleanup-top:70064 ffi-depth:70040 ffi-host-gs:70032 ffi-last-err:70048 ffi-saved-fp:70056 ffi-saved-hl:70024 ffi-saved-hp:70016 ffi-tramp-prev:70072 fmt-depth:448 gc-bytes-alloc:160 gc-bytes-live:168 gc-major-cnt:152 gc-minor-cnt:144 "
+    ))
 }
 
 /// Middle lookup partition (is-major..old-start) mapping TC slot names to (offset scanned-p).
 pub fn xa_air_tc_slot_info_mid(name: Val) -> Val {
-    if (name == "is-major") {
-        vec![96, None]
-    } else if (name == "jit-chain") {
-        vec![400, true]
-    } else if (name == "jit-roots") {
-        vec![280, true]
-    } else if (name == "mv-count") {
-        vec![216, None]
-    } else if (name == "mv-marker") {
-        vec![224, None]
-    } else if (name == "mv-roots") {
-        vec![232, true]
-    } else if (name == "non-main") {
-        vec![272, None]
-    } else if (name == "nursery-end") {
-        vec![24, None]
-    } else if (name == "nursery-size") {
-        vec![32, None]
-    } else if (name == "nursery-start") {
-        vec![16, None]
-    } else if (name == "old-alt-end") {
-        vec![72, None]
-    } else if (name == "old-alt-start") {
-        vec![64, None]
-    } else if (name == "old-bump") {
-        vec![56, None]
-    } else if (name == "old-end") {
-        vec![48, None]
-    } else if (name == "old-start") {
-        vec![40, None]
-    } else {
-        None
-    }
+    xa_air_tc_slot_decode(xa_kv_uint(
+        name,
+        " is-major:96 jit-chain:401 jit-roots:281 mv-count:216 mv-marker:224 mv-roots:233 non-main:272 nursery-end:24 nursery-size:32 nursery-start:16 old-alt-end:72 old-alt-start:64 old-bump:56 old-end:48 old-start:40 "
+    ))
 }
 
 /// Upper lookup partition (remset-buf..weak-sym-head) mapping TC slot names to (offset scanned-p).
 pub fn xa_air_tc_slot_info_hi(name: Val) -> Val {
-    if (name == "remset-buf") {
-        vec![120, None]
-    } else if (name == "remset-cap") {
-        vec![136, None]
-    } else if (name == "remset-count") {
-        vec![128, None]
-    } else if (name == "root-stash") {
-        vec![65480, true]
-    } else if (name == "sandbox") {
-        vec![320, None]
-    } else if (name == "sb-stack-limit") {
-        vec![65472, None]
-    } else if (name == "semi-size") {
-        vec![80, None]
-    } else if (name == "stack-limit") {
-        vec![504, None]
-    } else if (name == "thread-kind") {
-        vec![8, None]
-    } else if (name == "weak-sym-dirty") {
-        vec![112, None]
-    } else if (name == "weak-sym-head") {
-        vec![104, None]
-    } else {
-        None
-    }
+    xa_air_tc_slot_decode(xa_kv_uint(
+        name,
+        " remset-buf:120 remset-cap:136 remset-count:128 root-stash:65481 sandbox:320 sb-stack-limit:65472 semi-size:80 stack-limit:504 thread-kind:8 weak-sym-dirty:112 weak-sym-head:104 "
+    ))
 }
 
 /// Dispatches thread-context (TC) slot metadata lookup by first character across three partitions.

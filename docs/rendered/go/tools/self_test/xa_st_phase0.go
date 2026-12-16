@@ -2028,14 +2028,10 @@ func xatR2TcOverlapCheck(root any) any {
 	airS := func() any { if alTruthy(xatStatExists(airP)) { return readFile(airP) }; return "" }()
 	if (alLen(airS) == 0) {
 		return nil
-	} else if (!(alTruthy(xatContains(airS, "\"ext-bytes-owner-id\"")) &&
-		alTruthy(xatContains(airS, "(73728 nil)")) &&
-		alTruthy(xatContains(airS, "\"ext-bytes-tab-ptr\"")) &&
-		alTruthy(xatContains(airS, "(73736 nil)")) &&
-		alTruthy(xatContains(airS, "\"ext-bytes-tab-cap\"")) &&
-		alTruthy(xatContains(airS, "(73744 nil)")) &&
-		alTruthy(xatContains(airS, "\"ext-bytes-live-cnt\"")) &&
-		alTruthy(xatContains(airS, "(73752 nil)")))) {
+	} else if (!(alTruthy(xatContains(airS, "ext-bytes-owner-id:73728 ")) &&
+		alTruthy(xatContains(airS, "ext-bytes-tab-ptr:73736 ")) &&
+		alTruthy(xatContains(airS, "ext-bytes-tab-cap:73744 ")) &&
+		alTruthy(xatContains(airS, "ext-bytes-live-cnt:73752 ")))) {
 		return "src/xa_air.aln: missing ext-bytes TC+73728..73759 named slot definitions"
 	} else {
 		return xatR2Kind64Loop(
