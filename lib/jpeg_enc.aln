@@ -1541,9 +1541,9 @@
                                                  36 (fx+ (i32-vec-ref ft 5) 2048))))
               (append-tok-hist! ft 16 ntoks (u8-vec-u32-at tb2 0) tb2)))))))
 
-  ;; Projects total opt token size on early rows: bails (err=3) if >64 MiB, else pre-grows once at row 1.
+  ;; Projects total opt token size on rows 1, 4, 16 and every 32 MCU rows: bails (err=3) if >64 MiB, pre-grows once at row 1.
   (def- opt-tb-budget! ((tb !u8-vec) (my1 i64) (mrows i64)) -> !u8-vec
-    (if (not (and (fx< my1 mrows) (or (fx= my1 1) (fx= my1 4) (fx= my1 16))))
+    (if (not (and (fx< my1 mrows) (or (fx= my1 1) (fx= my1 4) (fx= my1 16) (fx= (fxand my1 31) 0))))
       tb
       (let* ((pos (u8-vec-u32-at tb 0)) (cap (u8-vec-u32-at tb 4))
              (est (fx+ 4160 (fx/ (fx* (fx- pos 4160) mrows) my1)))

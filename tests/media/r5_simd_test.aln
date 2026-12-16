@@ -1860,7 +1860,9 @@
 ;; Verifies M2D NEON VP8 intra predictors (16x16/8x8 DC/TM/V/H + 4x4 B_DC/B_TM border & interior) and 16-bit sqdmulh VP8 fancy YUV8.
 (def- test-m2d-vp8-pred-yuv-parity () -> str (!io)
   (let* ((r0 (run-m2d-pred-row 0 0 0))
-         (hw-on (fx= (u8-vec-u32-at r0 2360) 1))
+         (st (u8-vec-u32-at r0 2360))
+         (_st (chk (not (fx= st 2)) "m2d vp8 pred hw dispatch failed (st=2)"))
+         (hw-on (fx= st 1))
          (p-i16 (cat (u8->str r0) (cat (u8->str (run-m2d-pred-row 0 0 1))
                  (cat (u8->str (run-m2d-pred-row 0 1 0)) (cat (u8->str (run-m2d-pred-row 0 1 1))
                  (cat (u8->str (run-m2d-pred-row 0 2 0)) (cat (u8->str (run-m2d-pred-row 0 2 1))
