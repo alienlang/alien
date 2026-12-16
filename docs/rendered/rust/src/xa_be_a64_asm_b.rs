@@ -1416,12 +1416,15 @@ fn xa_be_a64_peep_trap_bl_ok_p(lbl: Val) -> Val {
                     || (
                         (lbl == "rt_b_error") ||
                         (
-                            (lbl == "rt_fatal_str") ||
+                            (lbl == "rt_b_error_str") ||
                             (
-                                (lbl == "rt_fx_ovf") ||
+                                (lbl == "rt_fatal_str") ||
                                 (
-                                    (lbl == "rt_type_err") ||
-                                    ((lbl == "rt_bad_ret") || ((lbl == "rt_error") || (lbl == "rt_unwind_return")))
+                                    (lbl == "rt_fx_ovf") ||
+                                    (
+                                        (lbl == "rt_type_err") ||
+                                        ((lbl == "rt_bad_ret") || ((lbl == "rt_error") || (lbl == "rt_unwind_return")))
+                                    )
                                 )
                             )
                         )

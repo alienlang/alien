@@ -4332,10 +4332,48 @@ fn xa_air_rt_core_vec_io_part_3() -> Val {
     ]
 }
 
-/// Core vector, formatting and printing routines rt_b_error through rt_prof_write_u00xx (part 4 of 5 of xa-air-rt-core-vec-io-routines).
+/// Core vector, formatting and printing routines rt_b_error_str through rt_prof_write_u00xx (part 4 of 5 of xa-air-rt-core-vec-io-routines).
 // local
 fn xa_air_rt_core_vec_io_part_4() -> Val {
     vec![
+        vec![
+            sym("routine"),
+            "rt_b_error_str",
+            vec![vec![sym("msg"), sym("val")]],
+            sym("->"),
+            None,
+            vec![sym("attrs"), sym("noguard"), sym("noreturn")],
+            vec![
+                sym("if"),
+                vec![sym("!="), vec![sym("and"), vec![sym("val->i64"), sym("msg")], 7], 2],
+                vec![sym("set!"), sym("msg"), vec![sym("data"), "rt_d_msg_error"]]
+            ],
+            vec![
+                sym("if"),
+                vec![
+                    sym("or"),
+                    vec![sym("!="), vec![sym("tc-load"), sym("sandbox")], 0],
+                    vec![
+                        sym("!="),
+                        vec![
+                            sym("load"),
+                            sym("i64"),
+                            vec![sym("i64->ptr"), vec![sym("+"), vec![sym("tc-load"), sym("base")], 63392]],
+                            0
+                        ],
+                        0
+                    ]
+                ],
+                vec![sym("tailcall"), "rt_fatal_str", sym("msg")]
+            ],
+            vec![sym("call-void"), "rt_restore_heap_regs"],
+            vec![sym("call-void"), "rt_write_cstr", 2, vec![sym("data"), "rt_d_err_pfx"]],
+            vec![sym("call-void"), "rt_write_cstr", 2, sym("msg")],
+            vec![sym("call-void"), "rt_write_cstr", 2, vec![sym("data"), "rt_d_nl"]],
+            vec![sym("call-void"), "rt_print_backtrace"],
+            vec![sym("sys-void"), sym("exit_group"), 1],
+            vec![sym("ret")]
+        ],
         vec![
             sym("routine"),
             "rt_b_error",

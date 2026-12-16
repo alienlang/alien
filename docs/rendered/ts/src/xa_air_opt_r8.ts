@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 213 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 212 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -5693,73 +5693,6 @@ export function xaAirDtUnsafeP(blks: unknown, bi: bigint, nb: bigint): unknown {
       return true;
     } else {
       return xaAirDtUnsafeP(blks, al_wrap((bi + 1n)), nb);
-    }
-  }
-}
-
-/** Canonical signature key for a pure cold trap block `b` (0-param trap/unreachable/const-user-err, or 1-val-param i64 trap). */
-// local
-function xaAirDtBlkKey(b: unknown): unknown {
-  const ps = xaAirBlkParams(b);
-  const is = xaAirBlkInsts(b);
-  const ni = (vecp(is) ? al_len(is) : 0n);
-  const tm = xaAirBlkTerm(b);
-  if ((tm === null)) {
-    return null;
-  } else {
-    const top = al_str(xaAirTermOp(tm));
-    const ta = xaAirTermArgs(tm);
-    if ((ps === null)) {
-      if (((ni === 0n) && al_equal(top, "unreachable"))) {
-        return "unr";
-      } else if (((ni === 0n) &&
-        al_equal(top, "trap") &&
-        (xaListLen(ta) === 1n) &&
-        al_eq(xaAirVOpTag(head(ta)), sym("imm-sym")))) {
-        return ("t0:" + al_str(xaAirVOpArg1(head(ta))));
-      } else if (((ni === 0n) &&
-        al_equal(top, "trap") &&
-        (xaListLen(ta) === 2n) &&
-        al_eq(xaAirVOpTag(head(ta)), sym("imm-sym")) &&
-        al_equal(al_str(xaAirVOpArg1(head(ta))), "user") &&
-        al_eq(xaAirVOpTag(nth(1n, ta)), sym("imm-data")))) {
-        return ("u1:" + al_str(xaAirVOpArg1(nth(1n, ta))));
-      } else if (((ni === 1n) &&
-        al_equal(top, "trap") &&
-        (xaListLen(ta) === 2n) &&
-        al_eq(xaAirVOpTag(head(ta)), sym("imm-sym")) &&
-        al_equal(al_str(xaAirVOpArg1(head(ta))), "user") &&
-        al_eq(xaAirVOpTag(nth(1n, ta)), sym("var")))) {
-        const i0 = al_vec_ref(is, 0n);
-        const ds = xaAirInstDsts(i0);
-        const ia = xaAirInstArgs(i0);
-        if ((al_equal(al_str(xaAirInstOp(i0)), "h.const") &&
-          pairp(ds) &&
-          (tail(ds) === null) &&
-          al_equal(nth(0n, head(ds)), xaAirVOpArg1(nth(1n, ta))) &&
-          (xaListLen(ia) === 1n) &&
-          al_eq(xaAirVOpTag(head(ia)), sym("imm-data")))) {
-          return ("u1:" + al_str(xaAirVOpArg1(head(ia))));
-        } else {
-          return null;
-        }
-      } else {
-        return null;
-      }
-    } else if ((pairp(ps) &&
-      (tail(ps) === null) &&
-      al_equal(al_str(nth(1n, head(ps))), "val") &&
-      (xaAirVParamFacts(head(ps)) === null) &&
-      (ni === 0n) &&
-      al_equal(top, "trap") &&
-      (xaListLen(ta) === 2n) &&
-      al_eq(xaAirVOpTag(head(ta)), sym("imm-sym")) &&
-      al_equal(al_str(xaAirVOpArg1(head(ta))), "i64") &&
-      al_eq(xaAirVOpTag(nth(1n, ta)), sym("var")) &&
-      al_equal(xaAirVOpArg1(nth(1n, ta)), nth(0n, head(ps))))) {
-      return "i64p";
-    } else {
-      return null;
     }
   }
 }

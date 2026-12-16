@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 241 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 242 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -4898,6 +4898,47 @@ function xaAirR2uRounds(fn, rem) {
         return xaAirR2uRounds(r, al_wrap((rem - 1n)));
       }
     }
+  }
+}
+
+/**
+ * Specialize a 1-arg string `trap "user"` directly to `call.rt rt_b_error_str` + `unreachable`,
+ * avoiding argv stack staging, GC-slot scrubbing, and pulling `rt_b_error` / `rt_b_format_sexp`.
+ */
+function xaAirH2lMaybeErrorStrTerm(origTerm, nterm, valtbl, blocks, st2) {
+  const op0 = ((nterm === null) ? null : xaAirTermOp(nterm));
+  const top = ((op0 === null) ? "" : al_str(op0));
+  const targs = ((nterm === null) ? null : xaAirTermArgs(nterm));
+  if (((al_truthy(xaAirH2lStSzP(st2)) || al_truthy(xaAirH2lStO2P(st2))) &&
+    (!al_truthy(xaAirH2lStWasmP(st2))) &&
+    al_equal(top, "trap") &&
+    pairp(targs) &&
+    pairp(tail(targs)) &&
+    (tail(tail(targs)) === null) &&
+    al_eq(xaAirVOpTag(head(targs)), sym("imm-sym")) &&
+    al_equal(al_str(xaAirVOpArg1(head(targs))), "user") &&
+    al_truthy((() => {
+      const kmap = xaAirH2lStKmap(st2);
+      const otargs = ((origTerm === null) ? null : xaAirTermArgs(origTerm));
+      const k0 = (
+        (pairp(otargs) && pairp(tail(otargs)))
+          ? xaAirH2lOpKnownKind(nth(1n, otargs), kmap, valtbl, blocks)
+          : null
+      );
+      const k1 = xaAirH2lOpKnownKind(nth(1n, targs), kmap, valtbl, blocks);
+      return (
+        (stringp(k0) && al_equal(xaAirH2lNormKind(k0), "string")) ||
+        (stringp(k1) && al_equal(xaAirH2lNormKind(k1), "string"))
+      );
+    })()))) {
+    const src = xaAirTermSrc(nterm);
+    const st3 = xaAirH2lEmitInst(
+      xaAirMkInst(null, "call.rt", [[sym("imm-sym"), "rt_b_error_str"], nth(1n, targs)], null, src, null),
+      st2
+    );
+    return cons(xaAirMkTerm("unreachable", null, src, null), st3);
+  } else {
+    return cons(nterm, st2);
   }
 }
 

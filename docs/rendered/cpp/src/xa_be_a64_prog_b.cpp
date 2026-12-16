@@ -3877,10 +3877,18 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         frame_sz,
         _x_th_4
       );
-    } else if (al_equal(fty, "c-bytes") || al_equal(fty, "c-mut-bytes")) {
+    } else if (al_equal(fty, "c-bytes") || al_equal(fty, "c-bytes-view") || al_equal(fty, "c-mut-bytes")) {
       const auto p_off = xa_be_a64_tramp_sub_src_off(al_nth(int64_t{2}, e), base, frame_sz);
       const auto l_off = xa_be_a64_tramp_sub_src_off(al_nth(int64_t{3}, e), base, frame_sz);
-      const auto rt_fn = (al_equal(fty, "c-mut-bytes") ? "rt_ffi_cmutbytes_to_val" : "rt_ffi_cbytes_to_val");
+      const auto rt_fn = [&]() -> AlVal {
+        if (al_equal(fty, "c-mut-bytes")) {
+          return "rt_ffi_cmutbytes_to_val";
+        } else if (al_equal(fty, "c-bytes-view")) {
+          return "rt_ffi_cbytes_view_to_val";
+        } else {
+          return "rt_ffi_cbytes_to_val";
+        }
+      }();
       [[maybe_unused]] const auto _x_th_1 = acc;
       [[maybe_unused]] const auto _x_th_2 = xa_be_a64_emit_load_off_onto(
         al_sym("x"),

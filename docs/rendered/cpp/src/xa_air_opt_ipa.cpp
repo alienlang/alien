@@ -5670,7 +5670,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       al_equal(lbl, "rt_sandbox_fuel_err") ||
       al_equal(lbl, "rt_gc_oom") ||
       al_equal(lbl, "rt_fatal_str") ||
-      al_equal(lbl, "rt_b_error")));
+      al_equal(lbl, "rt_b_error") ||
+      al_equal(lbl, "rt_b_error_str")));
 }
 
 /// Fail-closed allowlist: returns nil only when `ins` either leaves `rbp` (reg 5) untouched or accesses it via

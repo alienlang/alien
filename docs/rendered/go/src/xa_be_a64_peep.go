@@ -307,6 +307,7 @@ func xaBeA64RtNhrP(callee any) any {
 						(!(alEqual(callee, "rt_b_recv_stash_put"))) &&
 						(!(alEqual(callee, "rt_ffi_memset"))) &&
 						(!(alEqual(callee, "rt_fatal_str"))) &&
+						(!(alEqual(callee, "rt_b_error_str"))) &&
 						(!(alEqual(callee, "rt_w1d_in_nursery"))) &&
 						(!(alEqual(callee, "rt_w1d_vec_writable"))) &&
 						(!(alEqual(callee, "rt_w1d_hash_seed"))) &&

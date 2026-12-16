@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 241 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 242 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -4275,4 +4275,54 @@ def xa_air_r2u_rounds(fn, rem: int):
                 return fn
             else:
                 return xa_air_r2u_rounds(r, al_wrap((rem - 1)))
+
+# Specialize a 1-arg string `trap "user"` directly to `call.rt rt_b_error_str` + `unreachable`,
+# avoiding argv stack staging, GC-slot scrubbing, and pulling `rt_b_error` / `rt_b_format_sexp`.
+def xa_air_h2l_maybe_error_str_term(orig_term, nterm, valtbl, blocks, st2):
+    op0 = (None if (nterm is None) else xa_air_term_op(nterm))
+    top = ("" if (op0 is None) else str(op0))
+    targs = (None if (nterm is None) else xa_air_term_args(nterm))
+    if ((al_truthy(xa_air_h2l_st_sz_p(st2)) or al_truthy(xa_air_h2l_st_o2_p(st2))) and
+        (not al_truthy(xa_air_h2l_st_wasm_p(st2))) and
+        al_equal(top, "trap") and
+        pairp(targs) and
+        pairp(tail(targs)) and
+        (tail(tail(targs)) is None) and
+        al_eq(xa_air_v_op_tag(head(targs)), sym("imm-sym")) and
+        al_equal(str(xa_air_v_op_arg1(head(targs))), "user") and
+        al_truthy((
+            lambda kmap:
+                (
+                    lambda otargs:
+                        (
+                            lambda k0:
+                                (
+                                    lambda k1:
+                                        (
+                                            (stringp(k0) and al_equal(xa_air_h2l_norm_kind(k0), "string")) or
+                                            (stringp(k1) and al_equal(xa_air_h2l_norm_kind(k1), "string"))
+                                        )
+                                )(xa_air_h2l_op_known_kind(nth(1, targs), kmap, valtbl, blocks))
+                        )((
+                                xa_air_h2l_op_known_kind(nth(1, otargs), kmap, valtbl, blocks)
+                                if (pairp(otargs) and pairp(tail(otargs)))
+                                else None
+                            ))
+                )((None if (orig_term is None) else xa_air_term_args(orig_term)))
+        )(xa_air_h2l_st_kmap(st2)))):
+        src = xa_air_term_src(nterm)
+        st3 = xa_air_h2l_emit_inst(
+            xa_air_mk_inst(
+                None,
+                "call.rt",
+                [[sym("imm-sym"), "rt_b_error_str"], nth(1, targs)],
+                None,
+                src,
+                None
+            ),
+            st2
+        )
+        return cons(xa_air_mk_term("unreachable", None, src, None), st3)
+    else:
+        return cons(nterm, st2)
 

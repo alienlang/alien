@@ -1,0 +1,138 @@
+#!/usr/bin/env alien-run
+;;; Regression test: zero-copy read-only `c-bytes-view` at the `--lib` C-ABI boundary
+;;; across x86-64 Linux, AArch64 Linux, x86-64 Windows MSVC, and Wasm32 (live C + Node).
+
+(import sh :as sh)
+
+(def- must-run ((argv (list str)) (label str)) -> str (!io !exec !fs)
+  (let* ((r (sh/exec-cmd argv ""))
+         (rc (vec-ref r 0))
+         (out (vec-ref r 1))
+         (err (vec-ref r 2)))
+    (if (not (= rc 0))
+      (error (cat label (cat " failed (rc=" (cat (str rc) (cat "): " (cat out err))))))
+      out)))
+
+(def- assert-true ((cond-val bool) (msg str)) -> nil
+  (if (not cond-val) (error (cat "ASSERT FAILED: " msg)) nil))
+
+(def- resolve-cmd ((name str)) -> str (!io !exec)
+  (let* ((r (sh/exec-cmd (list "/bin/sh" "-c" (cat "command -v " (cat name " 2>/dev/null"))) ""))
+         (out (vec-ref r 1)))
+    (if (and (= (vec-ref r 0) 0) (> (string-length out) 1))
+      (substring out 0 (- (string-length out) 1))
+      "")))
+
+(def- run-suite ((tmp str)) -> nil (!io !exec !fs)
+  (let* ((src (cat tmp "/cbv_lib.aln"))
+         (hdr (cat tmp "/cbv_lib.h"))
+         (ox64 (cat tmp "/cbv_x64.o"))
+         (oa64 (cat tmp "/cbv_a64.o"))
+         (owin (cat tmp "/cbv_win.obj"))
+         (ow32 (cat tmp "/cbv_w32.wasm"))
+         (csrc (cat tmp "/cbv_main.c"))
+         (cbin (cat tmp "/cbv_main"))
+         (_ws (write-file src
+                (string-join
+                  (list
+                    "(def bv-sum ((v mut-bytes)) -> int"
+                    "  (let ((n (mut-bytes-len v)))"
+                    "    (if (fx= n 0) 0"
+                    "      (+ (mut-bytes-u8-at v 0)"
+                    "        (+ (mut-bytes-u16-at v 2)"
+                    "          (+ (mut-bytes-u32-at v 4) (mut-bytes-i64-at v 8)))))))"
+                    "(def bv-copy ((src mut-bytes) (dst mut-bytes)) -> i64"
+                    "  (mut-bytes-copy-from! dst 0 src 0 (mut-bytes-len src))"
+                    "  (mut-bytes-len src))"
+                    "(def bv-try-write ((v mut-bytes)) -> i64"
+                    "  (mut-bytes-set-u8! v 0 99)"
+                    "  0)"
+                    "(def bv-stash ((v mut-bytes)) -> i64 !ffi"
+                    "  (ffi-handle-new v))"
+                    "(def bv-use-stashed ((h int)) -> i64 !ffi"
+                    "  (mut-bytes-len (ffi-handle-get h)))"
+                    "(export-c \"bv_sum\" bv-sum ((v c-bytes-view)) -> i64)"
+                    "(export-c \"bv_copy\" bv-copy ((src c-bytes-view) (dst c-mut-bytes)) -> i64)"
+                    "(export-c \"bv_try_write\" bv-try-write ((v c-bytes-view)) -> i64)"
+                    "(export-c \"bv_stash\" bv-stash ((v c-bytes-view)) -> i64)"
+                    "(export-c \"bv_use_stashed\" bv-use-stashed ((h i64)) -> i64)")
+                  "\n")))
+         (_bx (must-run (list "./build/alien" "-O2" "--lib" "--strict-c-abi" "--strict-types" "--caps" "ffi"
+                              "--verify-ir" "--emit-header" hdr "--file" src "--out-obj" ox64) "x64 compile"))
+         (htxt (read-file hdr))
+         (_ch (assert-true (>= (string-find htxt "const uint8_t *v, size_t v_len" 0) 0)
+                           "header emits const uint8_t * for c-bytes-view"))
+         (_ba (must-run (list "./build/alien" "-O2" "--lib" "--strict-c-abi" "--strict-types" "--caps" "ffi"
+                              "--verify-ir" "--target" "aarch64-linux" "--file" src "--out-obj" oa64) "a64 compile"))
+         (_bw (must-run (list "./build/alien" "-O2" "--lib" "--strict-c-abi" "--strict-types" "--caps" "ffi"
+                              "--verify-ir" "--target" "x86-64-pc-windows-msvc" "--file" src "--out-obj" owin) "win64 compile"))
+         (_bm (must-run (list "./build/alien" "-O2" "--lib" "--strict-c-abi" "--strict-types" "--caps" "ffi"
+                              "--verify-ir" "--target" "wasm32" "--wasm-no-eh" "--file" src "--out-obj" ow32) "wasm32 compile"))
+         (gcc-bin (resolve-cmd "gcc"))
+         (_crun (if (> (string-length gcc-bin) 0)
+                  (let* ((_wc (write-file csrc
+                                (string-join
+                                  (list
+                                    "#include <stdint.h>"
+                                    "#include <stddef.h>"
+                                    "#include <string.h>"
+                                    "#include \"cbv_lib.h\""
+                                    "int main(void) {"
+                                    "  const uint8_t in[16] = { 7, 0, 0x34, 0x12, 0x78, 0x56, 0x34, 0x12, 10, 0, 0, 0, 0, 0, 0, 0 };"
+                                    "  uint8_t out[16]; memset(out, 0, sizeof(out));"
+                                    "  if (bv_sum(NULL, 0) != 0) return 1;"
+                                    "  if (bv_sum(NULL, 4) != -1) return 2;"
+                                    "  int64_t expected = 7 + 0x1234 + 0x12345678 + 10;"
+                                    "  if (bv_sum(in, 16) != expected) return 3;"
+                                    "  if (bv_copy(in, 16, out, 16) != 16) return 4;"
+                                    "  if (memcmp(in, out, 16) != 0) return 5;"
+                                    "  if (bv_try_write(in, 16) != -1) return 6;"
+                                    "  if (in[0] != 7) return 7;"
+                                    "  const char *e1 = alien_last_error();"
+                                    "  if (!e1 || !strstr(e1, \"read-only\")) return 8;"
+                                    "  int64_t h = bv_stash(in, 16);"
+                                    "  if (h <= 0) return 9;"
+                                    "  if (bv_use_stashed(h) != -1) return 10;"
+                                    "  const char *e2 = alien_last_error();"
+                                    "  if (!e2 || !strstr(e2, \"revoked\")) return 11;"
+                                    "  return 0;"
+                                    "}")
+                                  "\n")))
+                         (_cc (must-run (list gcc-bin "-O2" (cat "-I" tmp) csrc ox64 "-lpthread" "-lm" "-o" cbin) "gcc link"))
+                         (_rn (must-run (list cbin) "run c harness")))
+                    "ok")
+                  (progn (print "[SKIP] gcc unavailable; skipping live x86-64 C-ABI c-bytes-view check") "skip")))
+         (node-bin (resolve-cmd "node"))
+         (_wrun (if (> (string-length node-bin) 0)
+                  (let* ((js (cat tmp "/run_cbv.mjs"))
+                         (_wj (write-file js
+                                (string-join
+                                  (list
+                                    "import fs from 'fs';"
+                                    (cat "const bytes = fs.readFileSync(" (cat (format-sexp ow32) ");"))
+                                    "const { instance } = await WebAssembly.instantiate(bytes, {});"
+                                    "const p = instance.exports.alien_wasm_alloc(16);"
+                                    "const u8 = new Uint8Array(instance.exports.memory.buffer, p, 16);"
+                                    "u8.set([7, 0, 0x34, 0x12, 0x78, 0x56, 0x34, 0x12, 10, 0, 0, 0, 0, 0, 0, 0]);"
+                                    "const exp = BigInt(7 + 0x1234 + 0x12345678 + 10);"
+                                    "if (instance.exports.bv_sum(p, 16) !== exp) process.exit(1);"
+                                    "for (let i = 0; i < 65; i++) {"
+                                    "  let trapped = false;"
+                                    "  try { instance.exports.bv_try_write(p, 16); } catch (e) { trapped = true; }"
+                                    "  if (!trapped || u8[0] !== 7) process.exit(2);"
+                                    "  if (instance.exports.bv_sum(p, 16) !== exp) process.exit(3);"
+                                    "}")
+                                  "\n")))
+                         (_rn (must-run (list node-bin "--experimental-wasm-return_call" js) "run wasm32 cbv")))
+                    "ok")
+                  (progn (print "[SKIP] node unavailable; skipping live wasm32 c-bytes-view check") "skip"))))
+    nil))
+
+(def xa-cli-main () (!io !exec !fs !try)
+  (let* ((tmp-raw (must-run (list "mktemp" "-d" "/tmp/alien_cbv_XXXXXX") "mktemp"))
+         (tmp (substring tmp-raw 0 (- (string-length tmp-raw) 1)))
+         (res (xa-try (lambda () (run-suite tmp))))
+         (_rm (must-run (list "rm" "-rf" tmp) "rm tmp")))
+    (if (eq (vec-ref res 0) 'err) (error (str (vec-ref res 1))) nil)
+    (print "PASS: c_bytes_view_test")
+    0))

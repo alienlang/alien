@@ -828,7 +828,7 @@ func xaBeA64RtFixedArity1G2(rtName any) any {
 			return -1
 		}
 	case 25:
-		if alEqual(rtName, "rt_b_bytes_find_non_ascii") {
+		if (alEqual(rtName, "rt_b_bytes_find_non_ascii") || alEqual(rtName, "rt_ffi_cbytes_view_to_val")) {
 			return 2
 		} else {
 			return -1

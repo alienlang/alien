@@ -2209,7 +2209,11 @@ pub fn xa_be_x64_lower_term(bid: Val, term: Val, next_bid: Val, air_fn: Val, ctx
         } else if (opstr == "trap") {
             xa_be_x64_lower_term_trap(bid, args, air_fn, loc_map, vmap, fr, data_map, st)
         } else if (opstr == "unreachable") {
-            xa_be_x64_emit_trap_call("rt_err_type", fr, st)
+            if (pairp(head(st)) && (head(head(st)) == vec![9, "rt_b_error_str"])) {
+                xa_be_x64_emit(vec![75], st)
+            } else {
+                xa_be_x64_emit_trap_call("rt_err_type", fr, st)
+            }
         } else {
             panic!("{}", concat("Unknown AIR terminator: ", opstr));
         }

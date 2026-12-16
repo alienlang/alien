@@ -1347,6 +1347,7 @@ private func xaBeA64PeepTrapBlOkP(_ lbl: Any?) -> Any? {
         (xaBeA64PeepNoreturnTrapP(lbl) != nil ||
             (xaBeA64StrPfxP(lbl, "rt_err_")) != nil ||
             lbl == "rt_b_error" ||
+            lbl == "rt_b_error_str" ||
             lbl == "rt_fatal_str" ||
             lbl == "rt_fx_ovf" ||
             lbl == "rt_type_err" ||

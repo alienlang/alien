@@ -2547,7 +2547,11 @@ func xaBeX64LowerTerm(bid any, term any, nextBid any, airFn any, ctx any, st any
 		} else if alEqual(opstr, "trap") {
 			return xaBeX64LowerTermTrap(bid, args, airFn, locMap, vmap, fr, dataMap, st)
 		} else if alEqual(opstr, "unreachable") {
-			return xaBeX64EmitTrapCall("rt_err_type", fr, st)
+			if (pairp(alHead(st)) && alEqual(alHead(alHead(st)), []any{9, "rt_b_error_str"})) {
+				return xaBeX64Emit([]any{75}, st)
+			} else {
+				return xaBeX64EmitTrapCall("rt_err_type", fr, st)
+			}
 		} else {
 			panic(alCat("Unknown AIR terminator: ", opstr))
 		}

@@ -1363,7 +1363,10 @@ export function xavA64TrapLblP(lbl: unknown): boolean {
                                   al_equal(lbl, "rt_bad_ret") ||
                                   (
                                     al_equal(lbl, "rt_error") ||
-                                    (al_equal(lbl, "rt_b_error") || al_equal(lbl, "rt_unwind_return"))
+                                    (
+                                      al_equal(lbl, "rt_b_error") ||
+                                      (al_equal(lbl, "rt_b_error_str") || al_equal(lbl, "rt_unwind_return"))
+                                    )
                                   )
                                 )
                               )

@@ -1280,14 +1280,17 @@ def xa_be_a64_peep_trap_bl_ok_p(lbl):
                     lambda: (
                         al_equal(lbl, "rt_b_error") or
                         (
-                            al_equal(lbl, "rt_fatal_str") or
+                            al_equal(lbl, "rt_b_error_str") or
                             (
-                                al_equal(lbl, "rt_fx_ovf") or
+                                al_equal(lbl, "rt_fatal_str") or
                                 (
-                                    al_equal(lbl, "rt_type_err") or
+                                    al_equal(lbl, "rt_fx_ovf") or
                                     (
-                                        al_equal(lbl, "rt_bad_ret") or
-                                        (al_equal(lbl, "rt_error") or al_equal(lbl, "rt_unwind_return"))
+                                        al_equal(lbl, "rt_type_err") or
+                                        (
+                                            al_equal(lbl, "rt_bad_ret") or
+                                            (al_equal(lbl, "rt_error") or al_equal(lbl, "rt_unwind_return"))
+                                        )
                                     )
                                 )
                             )

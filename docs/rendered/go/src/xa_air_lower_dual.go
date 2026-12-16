@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 241 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 242 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -5696,6 +5696,46 @@ func xaAirR2uRounds(fn any, rem int64) any {
 				return xaAirR2uRounds(r, alWrap((rem - 1)))
 			}
 		}
+	}
+}
+
+// Specialize a 1-arg string `trap "user"` directly to `call.rt rt_b_error_str` + `unreachable`,
+// avoiding argv stack staging, GC-slot scrubbing, and pulling `rt_b_error` / `rt_b_format_sexp`.
+func xaAirH2lMaybeErrorStrTerm(origTerm any, nterm any, valtbl any, blocks any, st2 any) any {
+	op0 := func() any { if (nterm == nil) { return nil }; return xaAirTermOp(nterm) }()
+	top := func() any { if (op0 == nil) { return "" }; return alStr(op0) }()
+	targs := func() any { if (nterm == nil) { return nil }; return xaAirTermArgs(nterm) }()
+	if ((alTruthy(xaAirH2lStSzP(st2)) || alTruthy(xaAirH2lStO2P(st2))) &&
+		(!alTruthy(xaAirH2lStWasmP(st2))) &&
+		alEqual(top, "trap") &&
+		pairp(targs) &&
+		pairp(alTail(targs)) &&
+		(alTail(alTail(targs)) == nil) &&
+		alEq(xaAirVOpTag(alHead(targs)), alSym("imm-sym")) &&
+		alEqual(alStr(xaAirVOpArg1(alHead(targs))), "user") &&
+		alTruthy(func() any {
+			kmap := xaAirH2lStKmap(st2)
+			otargs := func() any { if (origTerm == nil) { return nil }; return xaAirTermArgs(origTerm) }()
+			k0 := func() any { if (pairp(otargs) && pairp(alTail(otargs))) { return xaAirH2lOpKnownKind(nth(1, otargs), kmap, valtbl, blocks) }; return nil }()
+			k1 := xaAirH2lOpKnownKind(nth(1, targs), kmap, valtbl, blocks)
+			return ((stringp(k0) && alEqual(xaAirH2lNormKind(k0), "string")) ||
+				(stringp(k1) && alEqual(xaAirH2lNormKind(k1), "string")))
+		}())) {
+		src := xaAirTermSrc(nterm)
+		st3 := xaAirH2lEmitInst(
+			xaAirMkInst(
+				nil,
+				"call.rt",
+				[]any{[]any{alSym("imm-sym"), "rt_b_error_str"}, nth(1, targs)},
+				nil,
+				src,
+				nil,
+			),
+			st2,
+		)
+		return alCons(xaAirMkTerm("unreachable", nil, src, nil), st3)
+	} else {
+		return alCons(nterm, st2)
 	}
 }
 

@@ -375,6 +375,7 @@ func xaFfiAtomicParamTypeValidP(ty any) any {
 			alEqual(ty, "c-ptr") ||
 			alEqual(ty, "c-str") ||
 			alEqual(ty, "c-bytes") ||
+			alEqual(ty, "c-bytes-view") ||
 			alEqual(ty, "c-mut-bytes")))
 }
 
@@ -426,7 +427,7 @@ func xaFfiTypeToAlienNorm(ty any) any {
 		return "bool"
 	} else if (alEqual(ty, "c-str") || alEqual(ty, "c-bytes")) {
 		return "str"
-	} else if alEqual(ty, "c-mut-bytes") {
+	} else if (alEqual(ty, "c-mut-bytes") || alEqual(ty, "c-bytes-view")) {
 		return "mut-bytes"
 	} else {
 		return 0
@@ -469,7 +470,7 @@ func xaFfiAlienTypeCompatP(ffiTy any, normTy any, rawTy any, isRetP any) any {
 		return alEqual(normTy, "bool")
 	} else if (alEqual(ffiTy, "c-str") || alEqual(ffiTy, "c-bytes")) {
 		return alEqual(normTy, "str")
-	} else if alEqual(ffiTy, "c-mut-bytes") {
+	} else if (alEqual(ffiTy, "c-mut-bytes") || alEqual(ffiTy, "c-bytes-view")) {
 		return alEqual(normTy, "mut-bytes")
 	} else {
 		return nil
@@ -495,7 +496,10 @@ func xaFfiParseCFnType(raw any, ctx any) any {
 		} else {
 			ps := xaFfiParseParamsLoopOpts(rawPs, nil, nil, alCat(ctx, " c-fn"), nil, true)
 			rty := xaFfiTypeTok(rawRet)
-			if (alEqual(rty, "c-str") || alEqual(rty, "c-bytes") || alEqual(rty, "c-mut-bytes")) {
+			if (alEqual(rty, "c-str") ||
+				alEqual(rty, "c-bytes") ||
+				alEqual(rty, "c-bytes-view") ||
+				alEqual(rty, "c-mut-bytes")) {
 				panic(alCat("FFI error in ", alCat(ctx, alCat(": ", alCat(rty, " is param-only and disallowed as c-fn return type")))))
 			} else if (xaFfiRetTypeValidP(rty) == nil) {
 				panic(alCat("FFI error in ", alCat(ctx, alCat(": invalid c-fn return type ", alStr(rawRet)))))
@@ -539,7 +543,7 @@ func xaFfiParseParamsLoopOpts(ps any, seen any, acc any, ctx any, allowCfn any, 
 				ty := xaFfiTypeTok(rawTy)
 				if alEqual(ty, "void") {
 					panic(alCat("FFI error in ", alCat(ctx, ": void is only allowed as a return type")))
-				} else if ((alEqual(ty, "c-bytes") || alEqual(ty, "c-mut-bytes")) &&
+				} else if ((alEqual(ty, "c-bytes") || alEqual(ty, "c-bytes-view") || alEqual(ty, "c-mut-bytes")) &&
 					(alTruthy(allowCfn) || alTruthy(inCfn))) {
 					panic(alCat("FFI error in ", alCat(ctx, alCat(": ", alCat(ty, " is only supported in export-c parameters in v1")))))
 				} else if (xaFfiAtomicParamTypeValidP(ty) == nil) {
@@ -605,7 +609,10 @@ func xaFfiParseExtern(form any) any {
 			ctx := alCat("extern-c ", alStr(anameSym))
 			params := xaFfiParseParamsLoopOpts(rawPs, nil, nil, ctx, true, nil)
 			rty := xaFfiTypeTok(rawRet)
-			if (alEqual(rty, "c-str") || alEqual(rty, "c-bytes") || alEqual(rty, "c-mut-bytes")) {
+			if (alEqual(rty, "c-str") ||
+				alEqual(rty, "c-bytes") ||
+				alEqual(rty, "c-bytes-view") ||
+				alEqual(rty, "c-mut-bytes")) {
 				panic(alCat("FFI error in ", alCat(ctx, alCat(": ", alCat(rty, " is param-only and disallowed as return type in v1")))))
 			} else if (xaFfiRetTypeValidP(rty) == nil) {
 				panic(alCat("FFI error in ", alCat(ctx, alCat(": invalid FFI return type ", alStr(rawRet)))))
@@ -701,7 +708,10 @@ func xaFfiParseExportOpts(form any, strictP any) any {
 			ctx := alCat("export-c ", cSym)
 			params := xaFfiParseParamsLoopOpts(rawPs, nil, nil, ctx, nil, nil)
 			rty := xaFfiTypeTok(rawRet)
-			if (alEqual(rty, "c-str") || alEqual(rty, "c-bytes") || alEqual(rty, "c-mut-bytes")) {
+			if (alEqual(rty, "c-str") ||
+				alEqual(rty, "c-bytes") ||
+				alEqual(rty, "c-bytes-view") ||
+				alEqual(rty, "c-mut-bytes")) {
 				panic(alCat("FFI error in ", alCat(ctx, alCat(": ", alCat(rty, " is param-only and disallowed as return type in v1")))))
 			} else if (xaFfiRetTypeValidP(rty) == nil) {
 				panic(alCat("FFI error in ", alCat(ctx, alCat(": invalid FFI return type ", alStr(rawRet)))))
@@ -745,7 +755,10 @@ func xaFfiParseCallback(form any) any {
 			ctx := alCat("ffi-callback ", alStr(afnSym))
 			params := xaFfiParseParamsLoopOpts(rawPs, nil, nil, ctx, nil, true)
 			rty := xaFfiTypeTok(rawRet)
-			if (alEqual(rty, "c-str") || alEqual(rty, "c-bytes") || alEqual(rty, "c-mut-bytes")) {
+			if (alEqual(rty, "c-str") ||
+				alEqual(rty, "c-bytes") ||
+				alEqual(rty, "c-bytes-view") ||
+				alEqual(rty, "c-mut-bytes")) {
 				panic(alCat("FFI error in ", alCat(ctx, alCat(": ", alCat(rty, " is param-only and disallowed as return type in v1")))))
 			} else if (xaFfiRetTypeValidP(rty) == nil) {
 				panic(alCat("FFI error in ", alCat(ctx, alCat(": invalid FFI return type ", alStr(rawRet)))))
@@ -2080,7 +2093,7 @@ func xaFfiTypeToC99(ty any) any {
 		return "void *"
 	} else if alEqual(ty, "c-str") {
 		return "const char *"
-	} else if alEqual(ty, "c-bytes") {
+	} else if (alEqual(ty, "c-bytes") || alEqual(ty, "c-bytes-view")) {
 		return "const uint8_t *"
 	} else if alEqual(ty, "c-mut-bytes") {
 		return "uint8_t *"
@@ -2262,7 +2275,9 @@ func xaFfiC99ParamsLoopCb(ps any, idx any, seen any, cbMap any, acc any) any {
 		pnm0 := func() any { if alHas(cbSet, pnmRaw) { return alCat("p_", pnmRaw) }; return pnmRaw }()
 		pnm := xaFfiC99DedupParam(pnm0, idx, seen)
 		nseen0 := alPut(seen, pnm, true)
-		isCb := (alEqual(alTail(p), "c-bytes") || alEqual(alTail(p), "c-mut-bytes"))
+		isCb := (alEqual(alTail(p), "c-bytes") ||
+			alEqual(alTail(p), "c-bytes-view") ||
+			alEqual(alTail(p), "c-mut-bytes"))
 		lnm0 := func() any { if alTruthy(isCb) { return alCat(pnm, "_len") }; return "" }()
 		lnm := func() any {
 			if alTruthy(isCb) {
@@ -2651,7 +2666,7 @@ func xaFfiClassifyWin64At(ps any, idx any, pos any, acc any) any {
 	} else {
 		ty := xaFfiParamTyOf(alHead(ps))
 		sz := xaFfiTypeSize(ty)
-		if (alEqual(ty, "c-bytes") || alEqual(ty, "c-mut-bytes")) {
+		if (alEqual(ty, "c-bytes") || alEqual(ty, "c-bytes-view") || alEqual(ty, "c-mut-bytes")) {
 			pCls := func() any { if (pos < 4) { return "gpr" }; return "stack" }()
 			pSlot := func() any { if (pos < 4) { return pos }; return alWrap((32 + alWrap((alWrap((pos - 4)) * 8)))) }()
 			p1 := alWrap((pos + 1))
@@ -2689,7 +2704,7 @@ func xaFfiClassifyIndep8Loop(ps any, idx any, gpr any, fpr any, stkOff any, maxG
 		ty := xaFfiParamTyOf(alHead(ps))
 		sz := xaFfiTypeSize(ty)
 		isFpr := xaFfiTypeIsFprP(ty)
-		if (alEqual(ty, "c-bytes") || alEqual(ty, "c-mut-bytes")) {
+		if (alEqual(ty, "c-bytes") || alEqual(ty, "c-bytes-view") || alEqual(ty, "c-mut-bytes")) {
 			pCls := func() any { if (gpr < maxGpr) { return "gpr" }; return "stack" }()
 			pSlot := func() any { if (gpr < maxGpr) { return gpr }; return stkOff }()
 			g1 := func() any { if (gpr < maxGpr) { return alWrap((gpr + 1)) }; return gpr }()
@@ -2750,7 +2765,7 @@ func xaFfiClassifyAppleA64Loop(ps any, idx any, gpr any, fpr any, stkOff any, nf
 		sz := xaFfiTypeSize(ty)
 		isFpr := xaFfiTypeIsFprP(ty)
 		isVar := ((nfixed > 0) && (idx >= nfixed))
-		if (alEqual(ty, "c-bytes") || alEqual(ty, "c-mut-bytes")) {
+		if (alEqual(ty, "c-bytes") || alEqual(ty, "c-bytes-view") || alEqual(ty, "c-mut-bytes")) {
 			pCls := func() any { if (gpr < 8) { return "gpr" }; return "stack" }()
 			pOff := func() any { if (gpr < 8) { return gpr }; return xaFfiAlignUp(stkOff, 8) }()
 			g1 := func() any { if (gpr < 8) { return alWrap((gpr + 1)) }; return gpr }()

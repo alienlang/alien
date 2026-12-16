@@ -646,6 +646,7 @@ xav_a64_trap_lbl_p(Lbl) ->
                                         (Lbl =:= "rt_bad_ret") orelse
                                         (Lbl =:= "rt_error") orelse
                                         (Lbl =:= "rt_b_error") orelse
+                                        (Lbl =:= "rt_b_error_str") orelse
                                         (Lbl =:= "rt_unwind_return"))
                             end
                     end;

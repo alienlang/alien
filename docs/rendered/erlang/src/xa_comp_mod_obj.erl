@@ -227,6 +227,7 @@ xa_obj_rt_extra_roots_opts(LibP, HasFfiP, ExactFfiP, BcloFlbls) ->
             "rt_ffi_cstr_to_val",
             "rt_ffi_cbytes_to_val",
             "rt_ffi_cmutbytes_to_val",
+            "rt_ffi_cbytes_view_to_val",
             "rt_ffi_val_to_cstr_buf",
             "rt_ffi_cleanup_unwind",
             "rt_ffi_cleanup_pop_one",

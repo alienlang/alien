@@ -1716,7 +1716,7 @@ def xa_air_h2l_fp_mat_vt(ps, subst, valtbl):
 def xa_air_h2l_blks_loop_term(blocks, b, nb, valtbl, bvt, fp, up, seed, insts, term, st1, st):
     st2 = xa_air_h2l_vs_leave(b, xa_air_h2l_insts_loop(insts, 0, al_len(insts), bvt, blocks, st1))
     sub2 = xa_air_h2l_st_subst(st2)
-    nterm = (None if (term is None) else (term if al_num_eq(al_len(sub2), 0) else (
+    nterm0 = (None if (term is None) else (term if al_num_eq(al_len(sub2), 0) else (
         lambda targs:
             (
                 lambda ntargs:
@@ -1727,8 +1727,9 @@ def xa_air_h2l_blks_loop_term(blocks, b, nb, valtbl, bvt, fp, up, seed, insts, t
                     )
             )(xa_air_h2l_subst_ops(targs, sub2))
     )(xa_air_term_args(term))))
+    err_pr = xa_air_h2l_maybe_error_str_term(term, nterm0, bvt, blocks, st2)
     return xa_air_h2l_blks_loop(blocks, al_wrap((b + 1)), nb, valtbl, fp, up, seed, xa_air_h2l_st_set_subst(
-        xa_word_u64_close_both(nterm, fp, up, valtbl, blocks, st2),
+        xa_word_u64_close_both(head(err_pr), fp, up, valtbl, blocks, tail(err_pr)),
         xa_air_h2l_st_subst(st)
     ))
 
@@ -3901,7 +3902,8 @@ def xa_air_h2l_fn_core(fn, fn_base, data_map):
         xa_air_v_has_attr_p(fattrs, "opt-size"),
         lambda: xa_air_v_has_attr_p(fattrs, "wasm-compact")
     )
-    o2_p = (sym("size-wasm") if (al_truthy(sz_p) and al_truthy(xa_air_v_has_attr_p(fattrs, "tgt-wasm"))) else (sym("size") if al_truthy(sz_p) else (True if al_truthy(xa_air_v_has_attr_p(fattrs, "loop-opt")) else None)))
+    wasm_p = xa_air_v_has_attr_p(fattrs, "tgt-wasm")
+    o2_p = (sym("size-wasm") if (al_truthy(sz_p) and al_truthy(wasm_p)) else (sym("size") if al_truthy(sz_p) else (sym("o2-wasm") if (al_truthy(wasm_p) and al_truthy(xa_air_v_has_attr_p(fattrs, "loop-opt"))) else (True if al_truthy(xa_air_v_has_attr_p(fattrs, "loop-opt")) else None))))
     uvals0 = (xa_air_h2l_reserve_params(fparams, valtbl) if al_truthy(nth(6, sr)) else None)
     st0a = xa_air_h2l_st_set_o2(
         xa_air_h2l_st_set_elidebox(

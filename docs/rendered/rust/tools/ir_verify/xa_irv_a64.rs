@@ -923,7 +923,10 @@ pub fn xav_a64_trap_lbl_p(lbl: Val) -> bool {
                                                         (lbl == "rt_fatal_str") ||
                                                         (
                                                             (lbl == "rt_bad_ret") ||
-                                                            ((lbl == "rt_error") || ((lbl == "rt_b_error") || (lbl == "rt_unwind_return")))
+                                                            (
+                                                                (lbl == "rt_error") ||
+                                                                ((lbl == "rt_b_error") || ((lbl == "rt_b_error_str") || (lbl == "rt_unwind_return")))
+                                                            )
                                                         )
                                                     )
                                                 )

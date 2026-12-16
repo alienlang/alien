@@ -2444,10 +2444,22 @@ fun xaBeA64TrampMarshalArgsCls(params: Any?, clsList: Any?, base: Any?, frameSz:
                 val __th_4 = xaBeA64EmitStoreOffOnto("x", 0L, 29L, slotOff, 17L, __th_3)
                 return xaBeA64TrampMarshalArgsCls(params.second, clsList.second, base, frameSz, __th_4)
             }
-            (fty == "c-bytes" || fty == "c-mut-bytes") -> {
+            (fty == "c-bytes" || fty == "c-bytes-view" || fty == "c-mut-bytes") -> {
                 val pOff = xaBeA64TrampSubSrcOff(nth(2L, e), base, frameSz)
                 val lOff = xaBeA64TrampSubSrcOff(nth(3L, e), base, frameSz)
-                val rtFn = if (fty == "c-mut-bytes") "rt_ffi_cmutbytes_to_val" else "rt_ffi_cbytes_to_val"
+                val rtFn = run {
+                    when {
+                        fty == "c-mut-bytes" -> {
+                            "rt_ffi_cmutbytes_to_val"
+                        }
+                        fty == "c-bytes-view" -> {
+                            "rt_ffi_cbytes_view_to_val"
+                        }
+                        else -> {
+                            "rt_ffi_cbytes_to_val"
+                        }
+                    }
+                }
                 val __th_1 = acc
                 val __th_2 = xaBeA64EmitLoadOffOnto("x", 0L, 31L, pOff, 17L, __th_1)
                 val __th_3 = xaBeA64EmitLoadOffOnto("x", 1L, 31L, lOff, 17L, __th_2)

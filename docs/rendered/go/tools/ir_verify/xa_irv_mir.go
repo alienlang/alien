@@ -2376,6 +2376,7 @@ func xavAmirIpraNoreturnP(tgt string) bool {
 		alEqual(tgt, "rt_gc_oom") ||
 		alEqual(tgt, "rt_fatal") ||
 		alEqual(tgt, "rt_fatal_str") ||
+		alEqual(tgt, "rt_b_error_str") ||
 		alEqual(tgt, "rt_err_pair") ||
 		alEqual(tgt, "rt_err_pair_val") ||
 		alEqual(tgt, "rt_err_not_num") ||
@@ -2929,6 +2930,7 @@ func xavAmirInstsNoTcP(insts []any) bool {
 			(stringp(tgt) &&
 				(alEqual(tgt, "rt_unwind_return") ||
 					alEqual(tgt, "rt_b_error") ||
+					alEqual(tgt, "rt_b_error_str") ||
 					alEqual(tgt, "rt_b_error_sb") ||
 					alTruthy(stringEqAt(tgt, 0, "rt_sb_")) ||
 					alTruthy(stringEqAt(tgt, 0, "rt_sandbox_")) ||

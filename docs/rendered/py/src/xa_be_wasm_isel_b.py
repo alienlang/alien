@@ -113,7 +113,10 @@ def xa_be_wasm_nf_fatal_rt_p(nm):
             al_equal(nm, "rt_err_not_num") or
             (
                 al_equal(nm, "rt_err_type") or
-                (al_equal(nm, "rt_err_pair") or al_equal(nm, "rt_wasm_error_str"))
+                (
+                    al_equal(nm, "rt_err_pair") or
+                    (al_equal(nm, "rt_wasm_error_str") or al_equal(nm, "rt_b_error_str"))
+                )
             )
         )
     )
@@ -4499,8 +4502,8 @@ def xa_be_wasm_exp_params_at(ps, si, li, fx, mc, acc):
         return acc
     else:
         ty = str(tail(head(ps)))
-        if (al_equal(ty, "c-bytes") or al_equal(ty, "c-mut-bytes")):
-            rfn = ("rt_ffi_cmutbytes_to_val" if al_equal(ty, "c-mut-bytes") else "rt_ffi_cbytes_to_val")
+        if (al_equal(ty, "c-bytes") or al_equal(ty, "c-bytes-view") or al_equal(ty, "c-mut-bytes")):
+            rfn = ("rt_ffi_cmutbytes_to_val" if al_equal(ty, "c-mut-bytes") else ("rt_ffi_cbytes_view_to_val" if al_equal(ty, "c-bytes-view") else "rt_ffi_cbytes_to_val"))
             push = xa_be_wasm_asm(None, lget(li), op(173), lget(al_wrap((li + 1))), op(173), call_fn(rfn, mc))
             return xa_be_wasm_exp_params_at(tail(ps), al_wrap((si + 1)), al_wrap((li + 2)), fx, mc, xa_be_wasm_slot_put(si, push, fx, acc))
         else:
@@ -4516,7 +4519,7 @@ def xa_be_wasm_ffi_pvts(ps, acc):
         return reverse(acc)
     else:
         ty = str(tail(head(ps)))
-        if (al_equal(ty, "c-bytes") or al_equal(ty, "c-mut-bytes")):
+        if (al_equal(ty, "c-bytes") or al_equal(ty, "c-bytes-view") or al_equal(ty, "c-mut-bytes")):
             return xa_be_wasm_ffi_pvts(tail(ps), cons(127, cons(127, acc)))
         else:
             return xa_be_wasm_ffi_pvts(tail(ps), cons(xa_be_wasm_ffi_vt(ty), acc))

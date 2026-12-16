@@ -138,6 +138,7 @@ xa_be_a64_rt_nhr_p(Callee) ->
                         (not (Callee =:= "rt_b_recv_stash_put")) andalso
                         (not (Callee =:= "rt_ffi_memset")) andalso
                         (not (Callee =:= "rt_fatal_str")) andalso
+                        (not (Callee =:= "rt_b_error_str")) andalso
                         (not (Callee =:= "rt_w1d_in_nursery")) andalso
                         (not (Callee =:= "rt_w1d_vec_writable")) andalso
                         (not (Callee =:= "rt_w1d_hash_seed")) andalso
