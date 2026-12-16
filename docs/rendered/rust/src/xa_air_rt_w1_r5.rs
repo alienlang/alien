@@ -5688,11 +5688,11 @@ fn xa_air_rt_w1r5_jpeg_enc_row_ext_routine() -> Val {
                         sym("while"),
                         vec![sym("<"), sym("k"), 2048],
                         vec![
-                            sym("if"),
+                            sym("let*"),
                             vec![
-                                sym("u>"),
                                 vec![
-                                    sym("shr"),
+                                    sym("w"),
+                                    sym("i64"),
                                     vec![
                                         sym("zext"),
                                         sym("i64"),
@@ -5702,12 +5702,19 @@ fn xa_air_rt_w1r5_jpeg_enc_row_ext_routine() -> Val {
                                             vec![sym("i64->ptr"), sym("pp")],
                                             vec![sym("+"), 6144, vec![sym("shl"), sym("k"), 2]]
                                         ]
-                                    ],
-                                    16
+                                    ]
                                 ],
-                                10
+                                vec![sym("nb"), sym("i64"), vec![sym("shr"), sym("w"), 16]]
                             ],
-                            vec![sym("set!"), sym("ok"), 0]
+                            vec![
+                                sym("if"),
+                                vec![
+                                    sym("or"),
+                                    vec![sym("u>"), sym("nb"), 10],
+                                    vec![sym("!="), vec![sym("shr"), vec![sym("and"), sym("w"), 65535], sym("nb")], 0]
+                                ],
+                                vec![sym("set!"), sym("ok"), 0]
+                            ]
                         ],
                         vec![sym("set!"), sym("k"), vec![sym("+"), sym("k"), 1]]
                     ],
@@ -5716,22 +5723,39 @@ fn xa_air_rt_w1r5_jpeg_enc_row_ext_routine() -> Val {
                         sym("while"),
                         vec![sym("<"), sym("k"), 512],
                         vec![
-                            sym("if"),
+                            sym("let*"),
                             vec![
-                                sym("u>"),
+                                vec![sym("off"), sym("i64"), vec![sym("+"), 14336, vec![sym("shl"), sym("k"), 3]]],
                                 vec![
-                                    sym("zext"),
+                                    sym("c"),
                                     sym("i64"),
                                     vec![
-                                        sym("load"),
-                                        sym("i32"),
-                                        vec![sym("i64->ptr"), sym("pp")],
-                                        vec![sym("+"), 14340, vec![sym("shl"), sym("k"), 3]]
+                                        sym("zext"),
+                                        sym("i64"),
+                                        vec![sym("load"), sym("i32"), vec![sym("i64->ptr"), sym("pp")], sym("off")]
                                     ]
                                 ],
-                                26
+                                vec![
+                                    sym("tl"),
+                                    sym("i64"),
+                                    vec![
+                                        sym("zext"),
+                                        sym("i64"),
+                                        vec![sym("load"), sym("i32"), vec![sym("i64->ptr"), sym("pp")], vec![sym("+"), sym("off"), 4]]
+                                    ]
+                                ],
+                                vec![sym("nb"), sym("i64"), vec![sym("and"), sym("k"), 15]]
                             ],
-                            vec![sym("set!"), sym("ok"), 0]
+                            vec![
+                                sym("if"),
+                                vec![
+                                    sym("or"),
+                                    vec![sym("u>"), sym("tl"), 26],
+                                    vec![sym("and"), vec![sym("<="), sym("nb"), 10], vec![sym("<"), sym("tl"), sym("nb")]],
+                                    vec![sym("!="), vec![sym("shr"), sym("c"), sym("tl")], 0]
+                                ],
+                                vec![sym("set!"), sym("ok"), 0]
+                            ]
                         ],
                         vec![sym("set!"), sym("k"), vec![sym("+"), sym("k"), 1]]
                     ],
@@ -5740,22 +5764,39 @@ fn xa_air_rt_w1r5_jpeg_enc_row_ext_routine() -> Val {
                         sym("while"),
                         vec![sym("<"), sym("k"), 32],
                         vec![
-                            sym("if"),
+                            sym("let*"),
                             vec![
-                                sym("u>"),
+                                vec![sym("off"), sym("i64"), vec![sym("+"), 1792, vec![sym("shl"), sym("k"), 3]]],
                                 vec![
-                                    sym("zext"),
+                                    sym("c"),
                                     sym("i64"),
                                     vec![
-                                        sym("load"),
-                                        sym("i32"),
-                                        vec![sym("i64->ptr"), sym("pp")],
-                                        vec![sym("+"), 1796, vec![sym("shl"), sym("k"), 3]]
+                                        sym("zext"),
+                                        sym("i64"),
+                                        vec![sym("load"), sym("i32"), vec![sym("i64->ptr"), sym("pp")], sym("off")]
                                     ]
                                 ],
-                                27
+                                vec![
+                                    sym("tl"),
+                                    sym("i64"),
+                                    vec![
+                                        sym("zext"),
+                                        sym("i64"),
+                                        vec![sym("load"), sym("i32"), vec![sym("i64->ptr"), sym("pp")], vec![sym("+"), sym("off"), 4]]
+                                    ]
+                                ],
+                                vec![sym("cat"), sym("i64"), vec![sym("and"), sym("k"), 15]]
                             ],
-                            vec![sym("set!"), sym("ok"), 0]
+                            vec![
+                                sym("if"),
+                                vec![
+                                    sym("or"),
+                                    vec![sym("u>"), sym("tl"), 27],
+                                    vec![sym("and"), vec![sym("<="), sym("cat"), 11], vec![sym("<"), sym("tl"), sym("cat")]],
+                                    vec![sym("!="), vec![sym("shr"), sym("c"), sym("tl")], 0]
+                                ],
+                                vec![sym("set!"), sym("ok"), 0]
+                            ]
                         ],
                         vec![sym("set!"), sym("k"), vec![sym("+"), sym("k"), 1]]
                     ]

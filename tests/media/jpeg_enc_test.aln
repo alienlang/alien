@@ -1493,6 +1493,67 @@
           (if (fx>= no-byte 0) (m1g-chk-no-byte o14 64 p14 no-byte tag) 0)))
       0)))
 
+;; Clones a valid baseline 18432B flt=15 encoder table for targeted single-entry hostile-etab mutation checks.
+(def- m1g-clone-base-etab () -> !u8-vec
+  (let* ((zz (fdct/zz-to-nat-vec))
+         (qp (fdct/build-qpack (i64-vec-make 64 4) zz))
+         (base (fdct/build-r5-enc-tab-u8 qp qp 3 zz (u8-vec-make 4096 0))))
+    (u8-vec-copy (u8-vec-make 18432 0) 0 base 0 18432)))
+
+;; Asserts that rt_w1r5_jpeg_enc_row_ext accepts (want-done=1) or rejects (want-done=0) etab on both mode 1 and mode 14.
+(def- m1g-chk-etab-gate ((etab u8-vec) (want-done i64) (tag str)) -> i64
+  (let* ((raw (u8-vec-make 384 128))
+         (o1 (u8-vec-png-unfilter-row 15 1 (m1g-mk-d0 0 0 0) 16 raw 0 etab 0 1))
+         (o14 (u8-vec-png-unfilter-row 15 14 (m1g-mk-d0 0 0 0) 16 raw 0 etab 0 1))
+         (d1 (u8-vec-u32-at o1 56))
+         (d14 (u8-vec-u32-at o14 56)))
+    (chk (and (fx= d1 want-done) (fx= d14 want-done))
+         (cat tag " want-done=" (str want-done) " got=(" (str d1) "," (str d14) ")"))
+    (if (fx= want-done 1)
+      (let* ((p1 (u8-vec-u32-at o1 0))
+             (p14 (u8-vec-u32-at o14 0)))
+        (chk (and (fx= p1 p14) (equal (bytes-from-tvec o1 64 (fx- p1 64)) (bytes-from-tvec o14 64 (fx- p14 64))))
+             (cat tag " mode1 == mode14")))
+      0)
+    0))
+
+;; Verifies dirty-tab pack-r5-enc-extra! zeroing and fail-closed flt=15 etab width/code validation across x86-64 & AArch64.
+(def- test-m1g-etab-hygiene () -> i64
+  (let* ((dirty (fdct/pack-r5-enc-extra! (u8-vec-make 4096 0) (u8-vec-make 18432 170)))
+         (zz (fdct/zz-to-nat-vec))
+         (qp (fdct/build-qpack (i64-vec-make 64 4) zz))
+         (clean (fdct/build-r5-enc-tab-u8 qp qp 3 zz (u8-vec-make 4096 0)))
+         ;; Reuse a dirty 18432B buffer (0xAA in nb_val) after copying only header/qms/zz/htab [0..6144).
+         (reused (fdct/pack-r5-enc-extra! (u8-vec-make 4096 0)
+                                          (u8-vec-copy (u8-vec-make 18432 170) 0 clean 0 6144))))
+    (chk (fx= (u8-vec-u32-at dirty 10240) 0) "pack-r5-enc-extra! must zero nb_val c=0")
+    (chk (fx= (u8-vec-u32-at dirty 6144) 0) "pack-r5-enc-extra! must zero nb_val c=-1024")
+    (m1g-chk-etab-gate reused 1 "m1g reused dirty etab accepted"))
+  ;; nb_val: val must fit in nb bits (val >> nb == 0).
+  (m1g-chk-etab-gate (u8-vec-set-u32 (m1g-clone-base-etab) 10240 1) 0 "m1g nb_val nb=0 val=1 rejected")
+  (m1g-chk-etab-gate (u8-vec-set-u32 (m1g-clone-base-etab) 10244 (fxor (fxshl 10 16) 1024)) 0 "m1g nb_val nb=10 val=1024 rejected")
+  (m1g-chk-etab-gate (u8-vec-set-u32 (m1g-clone-base-etab) 10244 (fxor (fxshl 10 16) 1023)) 1 "m1g nb_val nb=10 val=1023 accepted")
+  ;; ehuf_ac64: code >> tl == 0 and tl >= nb for nb <= 10 (unused nb > 10 may have tl=0, code=0).
+  (m1g-chk-etab-gate (u8-vec-set-u32 (u8-vec-set-u32 (m1g-clone-base-etab) 14336 1) 14340 0) 0 "m1g ac64 nb=0 tl=0 c=1 rejected")
+  (m1g-chk-etab-gate (u8-vec-set-u32 (u8-vec-set-u32 (m1g-clone-base-etab) 14336 256) 14340 8) 0 "m1g ac64 nb=0 tl=8 c=256 rejected")
+  (m1g-chk-etab-gate (u8-vec-set-u32 (u8-vec-set-u32 (m1g-clone-base-etab) 14344 0) 14348 0) 0 "m1g ac64 nb=1 tl=0 c=0 rejected")
+  (m1g-chk-etab-gate (u8-vec-set-u32 (u8-vec-set-u32 (m1g-clone-base-etab) 14416 0) 14420 9) 0 "m1g ac64 nb=10 tl=9 c=0 rejected")
+  (m1g-chk-etab-gate (u8-vec-set-u32 (u8-vec-set-u32 (m1g-clone-base-etab) 14424 0) 14428 0) 1 "m1g ac64 nb=11 tl=0 c=0 accepted")
+  (m1g-chk-etab-gate (u8-vec-set-u32 (u8-vec-set-u32 (m1g-clone-base-etab) 14336 0) 14340 0) 1 "m1g ac64 nb=0 tl=0 c=0 accepted")
+  ;; ehuf_dc64: code >> tl == 0 and tl >= cat for cat <= 11 (unused cat > 11 may have tl=0, code=0).
+  (m1g-chk-etab-gate (u8-vec-set-u32 (u8-vec-set-u32 (m1g-clone-base-etab) 1792 254) 1796 0) 0 "m1g dc64 cat=0 tl=0 c=254 rejected")
+  (m1g-chk-etab-gate (u8-vec-set-u32 (u8-vec-set-u32 (m1g-clone-base-etab) 1792 256) 1796 1) 0 "m1g dc64 cat=0 tl=1 c=256 rejected")
+  (m1g-chk-etab-gate (u8-vec-set-u32 (u8-vec-set-u32 (m1g-clone-base-etab) 1872 0) 1876 0) 0 "m1g dc64 cat=10 tl=0 c=0 rejected")
+  (m1g-chk-etab-gate (u8-vec-set-u32 (u8-vec-set-u32 (m1g-clone-base-etab) 1880 0) 1884 10) 0 "m1g dc64 cat=11 tl=10 c=0 rejected")
+  (m1g-chk-etab-gate (u8-vec-set-u32 (u8-vec-set-u32 (m1g-clone-base-etab) 1888 0) 1892 0) 1 "m1g dc64 cat=12 tl=0 c=0 accepted")
+  (m1g-chk-etab-gate (u8-vec-set-u32 (u8-vec-set-u32 (m1g-clone-base-etab) 1792 0) 1796 0) 1 "m1g dc64 cat=0 tl=0 c=0 accepted")
+  (m1g-chk-etab-gate (u8-vec-set-u32 (u8-vec-set-u32 (m1g-clone-base-etab) 16384 1) 16388 0) 0 "m1g ac64 C nb=0 tl=0 c=1 rejected")
+  (m1g-chk-etab-gate (u8-vec-set-u32 (m1g-clone-base-etab) 18428 27) 0 "m1g ac64 C sym=255 tl=27 rejected")
+  (m1g-chk-etab-gate (u8-vec-set-u32 (u8-vec-set-u32 (m1g-clone-base-etab) 1920 254) 1924 0) 0 "m1g dc64 C cat=0 tl=0 c=254 rejected")
+  (m1g-chk-etab-gate (u8-vec-set-u32 (m1g-clone-base-etab) 2044 28) 0 "m1g dc64 C cat=15 tl=28 rejected")
+  (m1g-chk-etab-gate (u8-vec-set-u32 (m1g-clone-base-etab) 10244 (fxor (fxshl 10 16) 32768)) 0 "m1g nb_val nb=10 val=32768 rejected")
+  0)
+
 ;; Verifies Wave M1G 256-bit FDCT, MSB 2x branchless Huffman, Q100 |DC|=1024 slow-range, and mode 14 partial-bottom fast encode.
 (def- test-m1g-fast-enc-regressions () -> i64
   ;; Mode 14 partial-bottom strips (h % 16 in {1, 2, 5, 7, 8}) + odd/aligned widths + Q1..Q100 stress.
@@ -1509,6 +1570,7 @@
   ;; Hostile etab flt=15 mode=14 Lr5j_dummy regressions: r13=-22 (bc=86) stale-byte leak & r13=0 (bc=64) shl-mod-64 no-op.
   (m1g-chk-dummy-trigger 127 7 204 204 1 27 1 26 "m1g dummy r13=-22")
   (m1g-chk-dummy-trigger 0 0 204 255 174762 18 1398101 22 "m1g dummy r13=0")
+  (test-m1g-etab-hygiene)
   ;; Tight max-output-bytes on mode 14 bottom-half row must fail cleanly with Err.
   (let* ((n (fx* (fx* 64 24) 3))
          (pix (m1g-fill-stress (u8-vec-make n 0) 0 n 64 3))
