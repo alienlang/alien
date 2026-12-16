@@ -481,8 +481,8 @@
         (let ((cfd (net/acr-tcp-accept-opt lfd 250)))
           (if (null cfd)
             (alnr-acc-loop lfd am1 cap cfg)
-            (let ((am2 (if (fx>= (len (map-keys am1)) cap) (alnr-drain-downs am1) am1)))
-              (if (fx>= (len (map-keys am2)) cap)
+            (let ((am2 (if (fx>= (len am1) cap) (alnr-drain-downs am1) am1)))
+              (if (fx>= (len am2) cap)
                 (progn
                   (net/acr-tcp-close cfd)
                   (alnr-acc-loop lfd am2 cap cfg))

@@ -453,7 +453,7 @@
                 (st0 (syncbrkst-with-grants st gs0))
                 (gid (syncattachgrant-id g))
                 (ok (and (not (has gs0 gid))
-                         (fx< (len (map-keys gs0)) 1024)
+                         (fx< (len gs0) 1024)
                          (not (revoked-p st0 (syncattachgrant-uid g) (syncattachgrant-auth-epoch g)
                                 (syncattachgrant-principal-key g)))
                          (fx< now (syncattachgrant-auth-exp-unix g))
@@ -493,8 +493,8 @@
            (safe-reply reply (SBRepInfo ref
                          (make-syncbrokerinfo (syncchanst-gen c) (syncchanst-seq c)
                            (syncchanst-oldest c) (syncchanst-newest c)
-                           (len (map-keys (syncchanst-subs c))) (syncbrkst-total st)
-                           (len (map-keys (syncbrkst-grants st))))))
+                           (len (syncchanst-subs c)) (syncbrkst-total st)
+                           (len (syncbrkst-grants st)))))
            (broker-loop st))))))
 
   ;; ---------------------------------------------------------------------------

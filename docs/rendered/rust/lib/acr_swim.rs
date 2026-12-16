@@ -528,7 +528,7 @@ pub mod acr_swim {
         let m2 = map_put(swimstate_members(st), my_id, self_mb);
         let st2 = with_inc_members(st, new_inc, m2);
         let refute_rumor = make_swimrumor(my_id, swimstate_me(st), sym("alive"), new_inc);
-        let rng2 = gossip_to_peers(st2, vec![refute_rumor], state_crdt_wire(st2), al_wrap((1 + map_keys(m2).len())));
+        let rng2 = gossip_to_peers(st2, vec![refute_rumor], state_crdt_wire(st2), al_wrap((1 + m2.len())));
         with_rng(st2, rng2)
     }
 
@@ -710,7 +710,7 @@ pub mod acr_swim {
     fn retire_dead(st: SwimState, now: i64) -> SwimState {
         let m = swimstate_members(st);
         let m2 = cap_dead(drop_expired_dead(map_keys(m), m, swimstate_id(st), now, swim_dead_retention_ns(swimstate_cfg(st))));
-        if (map_keys(m2).len() == map_keys(m).len()) {
+        if (m2.len() == m.len()) {
             st
         } else {
             with_members(st, m2)

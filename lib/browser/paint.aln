@@ -82,19 +82,37 @@
   (def bitmapasset-h ((v BitmapAsset)) -> i64 (bt/bitmapasset-h v))
   (def bitmapasset-rgba ((v BitmapAsset)) -> u8-vec (bt/bitmapasset-rgba v))
 
-  ;; Owner-namespaced full-SHA-256 bounded FIFO glyph cache.
-  (struct GlyphCache
+  ;; Internal Okasaki two-list FIFO queue representation backing GlyphCache for O(1) amortized enqueue and eviction.
+  (struct GlyphCacheRec
     (entries (map str str))
-    (order (list str))
+    (front (list str))
+    (back (list str))
     (bytes i64)
     (max-entries i64)
     (max-bytes i64))
 
+  ;; Owner-namespaced full-SHA-256 bounded FIFO glyph cache.
+  (type GlyphCache GlyphCacheRec)
+
+  ;; Construct a GlyphCache preserving the legacy 5-argument constructor contract.
+  (def make-glyphcache ((entries (map str str)) (order (list str)) (bytes i64)
+                        (max-entries i64) (max-bytes i64)) -> GlyphCache
+    (make-glyphcacherec entries order nil bytes max-entries max-bytes))
+
+  ;; True when v is a GlyphCache.
+  (def (glyphcache-p a) ((v a)) -> bool (glyphcacherec-p v))
+
+  ;; Return the cached glyph bitmap map keyed by owner-namespaced SHA-256 key.
+  (def glyphcache-entries ((gc GlyphCache)) -> (map str str) (glyphcacherec-entries gc))
+
+  ;; Return total cached glyph bitmap payload bytes currently retained.
+  (def glyphcache-bytes ((gc GlyphCache)) -> i64 (glyphcacherec-bytes gc))
+
   ;; Construct empty bounded FIFO glyph cache from BrowserLimits.
   (def glyph-cache-new ((limits lim/BrowserLimits)) -> GlyphCache
     (let ((l (lim/browser-clamp-limits limits)))
-      (make-glyphcache (map) nil 0 (lim/browserlimits-max-glyph-cache-entries l)
-                       (lim/browserlimits-max-glyph-cache-bytes l))))
+      (make-glyphcacherec (map) nil nil 0 (lim/browserlimits-max-glyph-cache-entries l)
+                          (lim/browserlimits-max-glyph-cache-bytes l))))
 
   ;; Build full-SHA-256 owner-namespaced cache key (prevents cross-origin cache collisions & probes).
   (def- glyph-key ((owner-dom str) (owner-gen i64) (font-sha256 str) (cp i64) (size-q4 i64)) -> str
@@ -102,35 +120,41 @@
 
   ;; Look up cached glyph payload bytes, or nil on miss.
   (def glyph-cache-lookup ((gc GlyphCache) (owner-dom str) (owner-gen i64) (font-sha256 str) (cp i64) (size-q4 i64)) -> (? str)
-    (get-or (glyphcache-entries gc) (glyph-key owner-dom owner-gen font-sha256 cp size-q4) nil))
+    (get-or (glyphcacherec-entries gc) (glyph-key owner-dom owner-gen font-sha256 cp size-q4) nil))
 
-  ;; Evict oldest FIFO entries until cache fits within max-entries and max-bytes.
-  (def- glyph-evict-loop ((entries (map str str)) (order (list str)) (bytes i64)
-                          (need-bytes i64) (max-e i64) (max-b i64)) -> (tuple (map str str) (list str) i64)
-    (if (or (null order)
-            (and (fx< (len (map-keys entries)) max-e) (fx<= (fx+ bytes need-bytes) max-b)))
-      (vec entries order bytes)
-      (let* ((oldest (car order))
-             (old-v (get-or entries oldest ""))
-             (new-e (del entries oldest))
-             (new-b (if (fx>= bytes (len old-v)) (fx- bytes (len old-v)) 0)))
-        (glyph-evict-loop new-e (cdr order) new-b need-bytes max-e max-b))))
+  ;; Evict oldest FIFO entries from the two-list queue until cache fits within max-entries and max-bytes.
+  (def- glyph-evict-loop ((entries (map str str)) (front (list str)) (back (list str)) (bytes i64)
+                          (need-bytes i64) (max-e i64) (max-b i64)) -> (tuple (map str str) (list str) (list str) i64)
+    (cond
+      ((and (fx< (len entries) max-e) (fx<= (fx+ bytes need-bytes) max-b))
+       (vec entries front back bytes))
+      ((null front)
+       (if (null back)
+         (vec entries nil nil bytes)
+         (glyph-evict-loop entries (reverse back) nil bytes need-bytes max-e max-b)))
+      (t
+       (let* ((oldest (car front))
+              (old-v (get-or entries oldest ""))
+              (new-e (del entries oldest))
+              (new-b (if (fx>= bytes (len old-v)) (fx- bytes (len old-v)) 0)))
+         (glyph-evict-loop new-e (cdr front) back new-b need-bytes max-e max-b)))))
 
-  ;; Insert a glyph bitmap into the owner-namespaced FIFO glyph cache.
+  ;; Insert a glyph bitmap into the owner-namespaced FIFO glyph cache in O(1) amortized time.
   (def glyph-cache-insert ((gc GlyphCache) (owner-dom str) (owner-gen i64) (font-sha256 str)
                            (cp i64) (size-q4 i64) (bitmap str)) -> GlyphCache
     (let* ((k (glyph-key owner-dom owner-gen font-sha256 cp size-q4))
            (bn (len bitmap)))
       (cond
-        ((fx> bn (glyphcache-max-bytes gc)) gc)
-        ((has (glyphcache-entries gc) k) gc)
+        ((fx> bn (glyphcacherec-max-bytes gc)) gc)
+        ((has (glyphcacherec-entries gc) k) gc)
         (t
-         (let* ((ev (glyph-evict-loop (glyphcache-entries gc) (glyphcache-order gc) (glyphcache-bytes gc)
-                                      bn (glyphcache-max-entries gc) (glyphcache-max-bytes gc)))
+         (let* ((ev (glyph-evict-loop (glyphcacherec-entries gc) (glyphcacherec-front gc) (glyphcacherec-back gc)
+                                      (glyphcacherec-bytes gc) bn (glyphcacherec-max-entries gc)
+                                      (glyphcacherec-max-bytes gc)))
                 (e1 (put (at ev 0) k bitmap))
-                (o1 (append (at ev 1) (list k)))
-                (b1 (fx+ (at ev 2) bn)))
-           (make-glyphcache e1 o1 b1 (glyphcache-max-entries gc) (glyphcache-max-bytes gc)))))))
+                (b1 (fx+ (at ev 3) bn)))
+           (make-glyphcacherec e1 (at ev 1) (cons k (at ev 2)) b1
+                               (glyphcacherec-max-entries gc) (glyphcacherec-max-bytes gc)))))))
 
   ;; Re-export pure visual effects from browser.paint_fx.
   (def paint-alpha-rect! ((buf !u8-vec) (w i64) (h i64) (clip r/ClipRect)

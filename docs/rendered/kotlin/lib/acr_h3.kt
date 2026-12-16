@@ -2744,7 +2744,7 @@ object AcrH3 {
     // being answered so uploads already in flight can complete during the drain.
     // !caps: (!io !actors)
     private fun connDrain(c: Q.Quicconn, active: Map<Any? /* pid<H3WkCmd> */, Long>, deadline: Long, bud: H3Budget): Boolean {
-        if (mapKeys(active).size == 0L || sysTimeNs() >= deadline) {
+        if (active.size == 0L || sysTimeNs() >= deadline) {
             return Q.quicClose(c, 256L, "server shutdown")
         } else {
             val __msg = alRecvTimeout(50L) // recv-match

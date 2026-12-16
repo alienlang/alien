@@ -407,9 +407,15 @@
   (def- inner ((lines (list str))) -> (list str)
     (if (or (null lines) (null (cdr lines))) nil (reverse (cdr (reverse (cdr lines))))))
 
+  ;; Append lines separated by trailing newlines into sb.
+  (def- join-lines-sb ((lines (list str)) (sb !strbuf)) -> str
+    (if (null lines)
+      (strbuf-to-str sb)
+      (join-lines-sb (cdr lines) (strbuf-push-byte! (strbuf-push-str! sb (car lines)) 10))))
+
   ;; Join code lines with newlines.
-  (def- join-code ((lines (list str)) (acc str)) -> str
-    (if (null lines) acc (join-code (cdr lines) (cat acc (car lines) "\n"))))
+  (def- join-code ((lines (list str))) -> str
+    (join-lines-sb lines (strbuf-new 1024)))
 
   ;; Violations of the certificate source rules for one model or kernel section, or nil. The rules look only at
   ;; code (comments removed, every block comment closed): the first code line is `namespace AdspCertificates`
@@ -420,10 +426,10 @@
   ;; and the theorem and contract scans see exactly the declarations Lean elaborates.
   (def cert-source-violations ((text str)) -> (list str)
     (let* ((lines (code-lines text))
-           (code (join-code lines ""))
+           (code (join-code lines))
            (code-toks (code-tokens code))
            (ne (nonblank lines nil))
-           (inner-toks (code-tokens (join-code (inner ne) "")))
+           (inner-toks (code-tokens (join-code (inner ne))))
            (ns (cat "namespace " (cert-namespace)))
            (en (cat "end " (cert-namespace)))
            (v-depth (if (fx= (final-depth (split-lines text) 0) 0) nil (list "an unterminated block comment")))
@@ -457,12 +463,20 @@
     (or (starts-with line "def ") (starts-with line "structure ") (starts-with line "inductive ")
         (starts-with line "theorem ")))
 
-  ;; Collapse every run of blanks and newlines in text to one space, from position i.
-  (def- squash-from ((text str) (i i64) (gap bool) (acc str)) -> str
-    (cond ((fx>= i (len text)) acc)
-          ((or (blank-byte-p (byte text i)) (fx= (byte text i) 10)) (squash-from text (fx+ i 1) t acc))
-          (t (squash-from text (fx+ i 1) nil
-                          (cat acc (if (and gap (fx> (len acc) 0)) " " "") (sub text i (fx+ i 1)))))))
+  ;; Collapse every run of blanks and newlines in text[i..n) to one space in sb.
+  (def- squash-from ((text str) (i i64) (n i64) (gap bool) (has-out bool) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let ((b (byte text i)))
+        (if (or (blank-byte-p b) (fx= b 10))
+          (squash-from text (fx+ i 1) n t has-out sb)
+          (let (((sb1 !strbuf) (if (and gap has-out) (strbuf-push-byte! sb 32) sb)))
+            (squash-from text (fx+ i 1) n nil t (strbuf-push-byte! sb1 b)))))))
+
+  ;; Normalize runs of blanks and newlines in text to single spaces.
+  (def- squash-text ((text str)) -> str
+    (let ((n (len text)))
+      (squash-from text 0 n nil nil (strbuf-new n))))
 
   ;; Scan for the theorem body-introducing `:=` at bracket depth 0, skipping Lean char literals (`')'`, `'('`, etc.)
   ;; and matching inner `let`/`have` `:=` bindings after `:` so statements with char literals or `let x :=` never truncate.
@@ -505,58 +519,63 @@
   ;; Scan code lines for contract entries. mode is 0 outside a declaration, 1 inside a theorem statement, 2 inside
   ;; a definition, and 3 inside a proof. A theorem statement ends at its first `:=` at bracket depth 0 (or at the
   ;; next top-level code line); a definition runs to the next top-level code line.
-  (def- spec-scan ((lines (list str)) (mode i64) (cur str) (acc (list str))) -> (list str)
+  (def- spec-scan ((lines (list str)) (mode i64) (cur str) (cur-ls (list str)) (acc (list str))) -> (list str)
     (cond
-      ((null lines) (reverse (if (fx= mode 2) (cons (squash-from cur 0 nil "") acc) acc)))
+      ((null lines)
+       (reverse (if (fx= mode 2) (cons (squash-text (join-lines-sb (reverse cur-ls) (strbuf-new 256))) acc) acc)))
       ((and (fx= mode 1) (fx> (len (car lines)) 0) (not (blank-byte-p (byte (car lines) 0))))
-       (spec-scan lines 0 "" (cons (squash-from cur 0 nil "") acc)))
+       (spec-scan lines 0 "" nil (cons (squash-text cur) acc)))
       ((fx= mode 1)
        (let* ((c (cat cur "\n" (car lines)))
               (k (assign-at-depth0 c 0 0)))
          (if (fx>= k 0)
-           (spec-scan (cdr lines) 3 "" (cons (squash-from (sub c 0 k) 0 nil "") acc))
-           (spec-scan (cdr lines) 1 c acc))))
+           (spec-scan (cdr lines) 3 "" nil (cons (squash-text (sub c 0 k)) acc))
+           (spec-scan (cdr lines) 1 c nil acc))))
       ((fx= mode 2)
        (if (and (fx> (len (car lines)) 0) (not (blank-byte-p (byte (car lines) 0))))
-         (spec-scan lines 0 "" (cons (squash-from cur 0 nil "") acc))
-         (spec-scan (cdr lines) 2 (cat cur "\n" (car lines)) acc)))
+         (spec-scan lines 0 "" nil (cons (squash-text (join-lines-sb (reverse cur-ls) (strbuf-new 256))) acc))
+         (spec-scan (cdr lines) 2 "" (cons (car lines) cur-ls) acc)))
       ((spec-start-p (car lines))
        (if (starts-with (car lines) "theorem ")
          (let ((k (assign-at-depth0 (car lines) 0 0)))
            (if (fx>= k 0)
-             (spec-scan (cdr lines) 3 "" (cons (squash-from (sub (car lines) 0 k) 0 nil "") acc))
-             (spec-scan (cdr lines) 1 (car lines) acc)))
-         (spec-scan (cdr lines) 2 (car lines) acc)))
-      (t (spec-scan (cdr lines) mode cur acc))))
-
-  ;; Join entries, one per line.
-  (def- join-lines ((xs (list str)) (acc str)) -> str
-    (if (null xs) acc (join-lines (cdr xs) (cat acc (car xs) "\n"))))
+             (spec-scan (cdr lines) 3 "" nil (cons (squash-text (sub (car lines) 0 k)) acc))
+             (spec-scan (cdr lines) 1 (car lines) nil acc)))
+         (spec-scan (cdr lines) 2 "" (list (car lines)) acc)))
+      (t (spec-scan (cdr lines) mode cur cur-ls acc))))
 
   ;; The statement contract of a certificate source: every definition's code and every theorem statement, in
   ;; order, one per line with whitespace collapsed and comments removed. Proofs are not part of it, so any change
   ;; to what the model claims, or to the definitions its claims use, changes the contract.
   (def cert-spec ((text str)) -> str
-    (join-lines (spec-scan (code-lines text) 0 "" nil) ""))
+    (join-lines-sb (spec-scan (code-lines text) 0 "" nil nil) (strbuf-new 4096)))
 
-  ;; Render one `#print axioms` line per name.
-  (def- axioms-lines ((names (list str)) (acc str)) -> str
+  ;; Append one `#print axioms` line per name into sb.
+  (def- axioms-lines ((names (list str)) (ns str) (sb !strbuf)) -> str
     (if (null names)
-      acc
-      (axioms-lines (cdr names) (cat acc "#print axioms " (cert-namespace) "." (car names) "\n"))))
+      (strbuf-to-str sb)
+      (let* (((sb1 !strbuf) (strbuf-push-str! sb "#print axioms "))
+             ((sb2 !strbuf) (strbuf-push-str! sb1 ns))
+             ((sb3 !strbuf) (strbuf-push-byte! sb2 46))
+             ((sb4 !strbuf) (strbuf-push-str! sb3 (car names)))
+             ((sb5 !strbuf) (strbuf-push-byte! sb4 10)))
+        (axioms-lines (cdr names) ns sb5))))
 
   ;; The axiom audit block: a comment line, then one `#print axioms` line per theorem in order.
   (def cert-axioms-block ((names (list str))) -> str
-    (axioms-lines names "-- Axiom audit: one report for every theorem above.\n"))
+    (axioms-lines names (cert-namespace)
+                  (strbuf-push-str! (strbuf-new 2048) "-- Axiom audit: one report for every theorem above.\n")))
 
-  ;; Join the kernel sections, each preceded by a blank line.
-  (def- join-sections ((sections (list str)) (acc str)) -> str
-    (if (null sections) acc (join-sections (cdr sections) (cat acc "\n" (car sections)))))
+  ;; Append kernel sections, each preceded by a blank line, into sb.
+  (def- join-sections ((sections (list str)) (sb !strbuf)) -> str
+    (if (null sections)
+      (strbuf-to-str sb)
+      (join-sections (cdr sections) (strbuf-push-str! (strbuf-push-byte! sb 10) (car sections)))))
 
   ;; The certificate file: the banner, the model, every kernel section in order, then the axiom audit block for
   ;; all of their theorems.
   (def cert-render ((model str) (sections (list str))) -> str
-    (let* ((body (cat (cert-banner) "\n" model (join-sections sections "")))
+    (let* ((body (cat (cert-banner) "\n" model (join-sections sections (strbuf-new 4096))))
            (names (cert-theorem-names body)))
       (cat body "\n" (cert-axioms-block names))))
 
@@ -693,10 +712,10 @@
                 (v-mid (if (equal mid extracted) nil
                          (list "extracted VOICE_ALLOC region differs from fresh alien-lean output")))
                 (blines (code-lines body))
-                (bcode (join-code blines ""))
+                (bcode (join-code blines))
                 (bcode-toks (code-tokens bcode))
                 (bne (nonblank blines nil))
-                (binner-toks (code-tokens (join-code (inner bne) "")))
+                (binner-toks (code-tokens (join-code (inner bne))))
                 (v-bdepth (if (fx= (final-depth (split-lines body) 0) 0) nil
                             (list "unterminated block comment in proof body")))
                 (v-bns (if (and (not (null bne)) (equal (car bne) "namespace AdspHelpers")

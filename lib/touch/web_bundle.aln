@@ -169,9 +169,9 @@
           (expect-id
            (if (or (= c 32) (= c 9))
              (collect-decl-idents s0 (fx+ i 1) depth 0 t acc)
-             (let ((id (wlex/first-ident (sub s0 i (len s0)) 0)))
-               (if (> (len id) 0)
-                 (collect-decl-idents s0 (fx+ i (len id)) depth 0 nil (cons id acc))
+             (let ((j (wlex/scan-ident-end s0 i (len s0))))
+               (if (> j i)
+                 (collect-decl-idents s0 j depth 0 nil (cons (sub s0 i j) acc))
                  (collect-decl-idents s0 (fx+ i 1) depth 0 nil acc)))))
           ((and (= c 47) (< (fx+ i 1) (len s0)) (= (byte s0 (fx+ i 1)) 47))
            (reverse acc))
@@ -408,7 +408,7 @@
   ;; method/getter/setter definition, user shorthand property ({nm}), or inside a template literal as unsafe.
   ;; Scans raw user module bodies (excluding generated IIFE const{...}=_x / return{...} wrappers) so
   ;; user-authored `{ helper }` shorthands are always preserved even when `helper` is exported.
-  (def- scan-unsafe-mangle ((src str) (i i64) (cands (map str bool))
+  (def- scan-unsafe-mangle ((src str) (i i64) (cands (map str bool)) (ckeys (list str))
                             (bad (map str bool)) (prev-c i64) (prev-kw str) (ctrl-depth i64)
                             (after-ctrl bool) (tern i64) (dstack (list (pair i64 i64)))) -> (map str bool)
     (let ((n (len src)))
@@ -416,21 +416,21 @@
         (let ((c (byte src i)))
           (cond
             ((or (= c 34) (= c 39))
-             (scan-unsafe-mangle src (wlex/scan-quoted-end src (fx+ i 1) c) cands bad c "" ctrl-depth nil tern dstack))
+             (scan-unsafe-mangle src (wlex/scan-quoted-end src (fx+ i 1) c) cands ckeys bad c "" ctrl-depth nil tern dstack))
             ((= c 96)
              (let* ((j (wlex/scan-template-end src (fx+ i 1) 0))
                     (tmpl (sub src i j))
-                    (bad2 (mark-words-in-str tmpl (map-keys cands) bad)))
-               (scan-unsafe-mangle src j cands bad2 c "" ctrl-depth nil tern dstack)))
+                    (bad2 (mark-words-in-str tmpl ckeys bad)))
+               (scan-unsafe-mangle src j cands ckeys bad2 c "" ctrl-depth nil tern dstack)))
             ((and (= c 47) (< (fx+ i 1) n) (= (byte src (fx+ i 1)) 47))
-             (scan-unsafe-mangle src (wlex/skip-line-cmt src (fx+ i 2)) cands bad prev-c prev-kw ctrl-depth after-ctrl tern dstack))
+             (scan-unsafe-mangle src (wlex/skip-line-cmt src (fx+ i 2)) cands ckeys bad prev-c prev-kw ctrl-depth after-ctrl tern dstack))
             ((and (= c 47) (< (fx+ i 1) n) (= (byte src (fx+ i 1)) 42))
-             (scan-unsafe-mangle src (wlex/skip-blk-cmt src (fx+ i 2)) cands bad prev-c prev-kw ctrl-depth after-ctrl tern dstack))
+             (scan-unsafe-mangle src (wlex/skip-blk-cmt src (fx+ i 2)) cands ckeys bad prev-c prev-kw ctrl-depth after-ctrl tern dstack))
             ((and (= c 47) (wlex/can-start-regex? prev-c prev-kw after-ctrl))
-             (scan-unsafe-mangle src (wlex/scan-regex-end src (fx+ i 1) nil) cands bad 1 "" ctrl-depth nil tern dstack))
+             (scan-unsafe-mangle src (wlex/scan-regex-end src (fx+ i 1) nil) cands ckeys bad 1 "" ctrl-depth nil tern dstack))
             ((wlex/ident-byte? c)
-             (let* ((id (wlex/first-ident (sub src i n) 0))
-                    (j (fx+ i (len id)))
+             (let* ((j (wlex/scan-ident-end src i n))
+                    (id (sub src i j))
                     (dot-before (and (> i 0) (= (byte src (fx- i 1)) 46)))
                     (am-dot (and dot-before (>= i 3) (= (byte src (fx- i 3)) 65) (= (byte src (fx- i 2)) 77)
                                  (or (= i 3) (and (not (wlex/ident-byte? (byte src (fx- i 4)))) (not (= (byte src (fx- i 4)) 46))))))
@@ -444,34 +444,34 @@
                                          (method-def-after? src nxt-ns))))
                     (bad-dot (and dot-before (not am-dot)))
                     (bad2 (if (and (has cands id) (or bad-dot bad-key bad-short bad-method)) (put bad id t) bad)))
-               (scan-unsafe-mangle src j cands bad2 (byte id (fx- (len id) 1)) id ctrl-depth nil tern dstack)))
+               (scan-unsafe-mangle src j cands ckeys bad2 (byte src (fx- j 1)) id ctrl-depth nil tern dstack)))
             ((or (= c 32) (= c 9) (= c 10) (= c 13))
-             (scan-unsafe-mangle src (fx+ i 1) cands bad prev-c prev-kw ctrl-depth after-ctrl tern dstack))
+             (scan-unsafe-mangle src (fx+ i 1) cands ckeys bad prev-c prev-kw ctrl-depth after-ctrl tern dstack))
             ((= c 63)
              (let ((nxt (if (< (fx+ i 1) n) (byte src (fx+ i 1)) 0))
                    (nxt2 (if (< (fx+ i 2) n) (byte src (fx+ i 2)) 0)))
                (cond
-                 ((= nxt 63) (scan-unsafe-mangle src (fx+ i 2) cands bad 63 "" ctrl-depth nil tern dstack))
-                 ((and (= nxt 46) (not (wlex/digit-byte? nxt2))) (scan-unsafe-mangle src (fx+ i 2) cands bad 46 "" ctrl-depth nil tern dstack))
-                 (t (scan-unsafe-mangle src (fx+ i 1) cands bad 63 "" ctrl-depth nil (fx+ tern 1) dstack)))))
+                 ((= nxt 63) (scan-unsafe-mangle src (fx+ i 2) cands ckeys bad 63 "" ctrl-depth nil tern dstack))
+                 ((and (= nxt 46) (not (wlex/digit-byte? nxt2))) (scan-unsafe-mangle src (fx+ i 2) cands ckeys bad 46 "" ctrl-depth nil tern dstack))
+                 (t (scan-unsafe-mangle src (fx+ i 1) cands ckeys bad 63 "" ctrl-depth nil (fx+ tern 1) dstack)))))
             ((= c 58)
-             (scan-unsafe-mangle src (fx+ i 1) cands bad c "" ctrl-depth nil (if (> tern 0) (fx- tern 1) 0) dstack))
+             (scan-unsafe-mangle src (fx+ i 1) cands ckeys bad c "" ctrl-depth nil (if (> tern 0) (fx- tern 1) 0) dstack))
             ((= c 40)
              (let ((nd (cond ((> ctrl-depth 0) (fx+ ctrl-depth 1)) ((wlex/ctrl-paren-kw? prev-kw) 1) (t 0))))
-               (scan-unsafe-mangle src (fx+ i 1) cands bad c "" nd nil 0 (cons (cons 40 tern) dstack))))
+               (scan-unsafe-mangle src (fx+ i 1) cands ckeys bad c "" nd nil 0 (cons (cons 40 tern) dstack))))
             ((= c 41)
              (let ((nd (if (> ctrl-depth 0) (fx- ctrl-depth 1) 0))
                    (ac (= ctrl-depth 1))
                    (nt (if (null dstack) 0 (cdr (car dstack))))
                    (rds (if (null dstack) nil (cdr dstack))))
-               (scan-unsafe-mangle src (fx+ i 1) cands bad c "" nd ac nt rds)))
+               (scan-unsafe-mangle src (fx+ i 1) cands ckeys bad c "" nd ac nt rds)))
             ((or (= c 91) (= c 123))
-             (scan-unsafe-mangle src (fx+ i 1) cands bad c "" ctrl-depth nil 0 (cons (cons c tern) dstack)))
+             (scan-unsafe-mangle src (fx+ i 1) cands ckeys bad c "" ctrl-depth nil 0 (cons (cons c tern) dstack)))
             ((or (= c 93) (= c 125))
              (let ((nt (if (null dstack) 0 (cdr (car dstack))))
                    (rds (if (null dstack) nil (cdr dstack))))
-               (scan-unsafe-mangle src (fx+ i 1) cands bad c "" ctrl-depth nil nt rds)))
-            (t (scan-unsafe-mangle src (fx+ i 1) cands bad c "" ctrl-depth nil tern dstack)))))))
+               (scan-unsafe-mangle src (fx+ i 1) cands ckeys bad c "" ctrl-depth nil nt rds)))
+            (t (scan-unsafe-mangle src (fx+ i 1) cands ckeys bad c "" ctrl-depth nil tern dstack)))))))
 
   (def- mark-words-in-str ((s0 str) (names (list str)) (bad (map str bool))) -> (map str bool)
     (if (null names) bad
@@ -525,8 +525,8 @@
              (let ((j (wlex/scan-regex-end src (fx+ i 1) nil)))
                (rename-idents-lex src j rmap 1 "" ctrl-depth nil (strbuf-push-slice! sb src i j))))
             ((wlex/ident-byte? c)
-             (let* ((id (wlex/first-ident (sub src i n) 0))
-                    (j (fx+ i (len id)))
+             (let* ((j (wlex/scan-ident-end src i n))
+                    (id (sub src i j))
                     (out (if (has rmap id) (get rmap id) id)))
                (rename-idents-lex src j rmap (byte out (fx- (len out) 1)) out ctrl-depth nil (strbuf-push-str! sb out))))
             ((or (= c 32) (= c 9) (= c 10) (= c 13))
@@ -548,10 +548,12 @@
           (strip-es-import-lines (cdr lines) nxt-t acc)
           (strip-es-import-lines (cdr lines) nxt-t (cons raw acc))))))
 
+  ;; Mangle safe internal slim-bundle exports to short 2-char aliases while preserving public and unsafe names.
   (def- mangle-slim-internal ((js str) (user-bodies str) (cands (list str))) -> str
     (if (null cands) js
       (let* ((cset (list-to-set cands (map)))
-             (bad (scan-unsafe-mangle user-bodies 0 cset (map) 0 "" 0 nil 0 nil))
+             (ckeys (map-keys cset))
+             (bad (scan-unsafe-mangle user-bodies 0 cset ckeys (map) 0 "" 0 nil 0 nil))
              (rmap (build-mangle-map (reverse cands) bad js 0 (map))))
         (if (= (len rmap) 0) js (rename-idents-lex js 0 rmap 0 "" 0 nil (strbuf-new (len js)))))))
 
@@ -864,10 +866,11 @@
         ((>= (fx+ i 3) n) acc)
         ((and (= (byte src i) 65) (= (byte src (fx+ i 1)) 77) (= (byte src (fx+ i 2)) 46)
               (or (= i 0) (let ((p (byte src (fx- i 1)))) (and (not (wlex/ident-byte? p)) (not (= p 46))))))
-         (let ((nm (wlex/first-ident (sub src (fx+ i 3) n) 0)))
-           (if (> (len nm) 0)
-             (collect-am-refs-str src (fx+ (fx+ i 3) (len nm)) (put acc nm t))
-             (collect-am-refs-str src (fx+ i 3) acc))))
+         (let* ((s3 (fx+ i 3))
+                (j (wlex/scan-ident-end src s3 n)))
+           (if (> j s3)
+             (collect-am-refs-str src j (put acc (sub src s3 j) t))
+             (collect-am-refs-str src s3 acc))))
         (t (collect-am-refs-str src (fx+ i 1) acc)))))
 
   ;; Check whether a consumer module uses AM dynamically (AM[ / AM?. / bare AM) or shadows AM as a parameter/local.
@@ -903,10 +906,10 @@
         (cond
           ((or (= c 32) (= c 44)) (plain-named-imports? s (fx+ i 1) n))
           ((wlex/ident-byte? c)
-           (let ((id (wlex/first-ident (sub s i n) 0)))
-             (if (or (= (len id) 0) (equal id "as"))
+           (let ((j (wlex/scan-ident-end s i n)))
+             (if (or (<= j i) (and (fx= (fx- j i) 2) (string-eq-at s i "as")))
                nil
-               (plain-named-imports? s (fx+ i (len id)) n))))
+               (plain-named-imports? s j n))))
           (t nil)))))
 
   ;; True iff a line referencing ./am_web_codec.mjs is strictly `import {<plain idents>} from "./am_web_codec.mjs";`.
@@ -1138,18 +1141,26 @@
           (if (< rp 0) t
             (param-str-shadows-const? (sub hdr (fx+ lp 1) rp) 0 consts))))))
 
+  ;; True when src[i..j) matches one of the four JS binding keywords (const/let/var/function) with zero allocation.
+  (def- binding-kw-at? ((src str) (i i64) (j i64)) -> bool
+    (let ((w (fx- j i)))
+      (cond
+        ((fx= w 3) (or (string-eq-at src i "let") (string-eq-at src i "var")))
+        ((fx= w 5) (string-eq-at src i "const"))
+        ((fx= w 8) (string-eq-at src i "function"))
+        (t nil))))
+
   ;; Check whether a function body declares any local (const/let/var/function) matching a protocol constant.
   (def- body-decl-shadows-const? ((src str) (i i64) (consts (map str str))) -> bool
     (let ((n (len src)))
       (if (>= i n) nil
         (let ((c (byte src i)))
           (if (wlex/ident-byte? c)
-            (let* ((id (wlex/first-ident (sub src i n) 0))
-                   (j (fx+ i (len id))))
-              (if (binding-kw? id)
+            (let ((j (wlex/scan-ident-end src i n)))
+              (if (binding-kw-at? src i j)
                 (let* ((k (wlex/skip-hws src j))
-                       (nm (if (< k n) (wlex/first-ident (sub src k n) 0) "")))
-                  (if (and (> (len nm) 0) (has consts nm))
+                       (kj (if (< k n) (wlex/scan-ident-end src k n) k)))
+                  (if (and (> kj k) (has consts (sub src k kj)))
                     t
                     (body-decl-shadows-const? src k consts)))
                 (body-decl-shadows-const? src j consts)))
@@ -1391,8 +1402,9 @@
             ;; Reject any control/non-ASCII whitespace or byte (e.g. \v, \f, U+00A0, U+2028/2029) fail-closed.
             ((or (< c 32) (>= c 127)) -1)
             ((wlex/ident-byte? c)
-             (let ((id (wlex/first-ident (sub src i n) 0)))
-               (find-js-block-close src (fx+ i (len id)) depth (byte id (fx- (len id) 1)) id ctrl-depth nil nil)))
+             (let* ((j (wlex/scan-ident-end src i n))
+                    (id (sub src i j)))
+               (find-js-block-close src j depth (byte src (fx- j 1)) id ctrl-depth nil nil)))
             ((= c 40)
              (let ((nd (cond ((> ctrl-depth 0) (fx+ ctrl-depth 1))
                              ((wlex/ctrl-paren-kw? prev-kw) 1)

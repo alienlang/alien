@@ -2372,7 +2372,7 @@ def acr_h3__untrack(active: dict[Pid[AcrH3__H3WkCmd], int], p: Pid[AcrH3__H3WkCm
 # local
 # !caps: (!io !actors)
 def acr_h3__conn_drain(c: q.Quicconn, active: dict[Pid[AcrH3__H3WkCmd], int], deadline: int, bud: AcrH3__H3Budget) -> bool:
-    if (al_num_eq(al_len(map_keys(active)), 0) or (sys_time_ns() >= deadline)):
+    if (al_num_eq(al_len(active), 0) or (sys_time_ns() >= deadline)):
         return q.quic_close(c, 256, "server shutdown")
     else:
         __xar_msg = recv_timeout(50)  # recv-match

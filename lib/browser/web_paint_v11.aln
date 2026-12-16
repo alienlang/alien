@@ -930,32 +930,33 @@
                (format-focus-ctl-json act (funcall gid c) kd (funcall gnm c) (funcall gvl c)
                                       (funcall gx c) (funcall gy c) (funcall gw c) (funcall gh c) idx n))))))))
 
-  ;; Find the box index matching control rect (cx, cy, cw, ch) among control boxes (kind 3 or 4), or -1.
-  (def- (find-box-for-ctl b) ((bs (vec b)) (i i64) (n i64) (cx i64) (cy i64) (cw i64) (ch i64)
-                              (gk (fn (b) i64)) (gx (fn (b) i64)) (gy (fn (b) i64)) (gw (fn (b) i64)) (gh (fn (b) i64))) -> i64
-    (if (fx>= i n)
-      -1
+  ;; Pre-index control boxes (kind 3 or 4) from back to front so duplicate rects keep the exact smallest index.
+  (def- (index-ctl-boxes b) ((bs (vec b)) (i i64) (gk (fn (b) i64)) (gx (fn (b) i64)) (gy (fn (b) i64))
+                             (gw (fn (b) i64)) (gh (fn (b) i64))
+                             (acc (!map (tuple i64 i64 i64 i64) i64))) -> (map (tuple i64 i64 i64 i64) i64)
+    (if (fx< i 0)
+      acc
       (let* ((bx (at bs i)) (k (funcall gk bx)))
-        (if (and (or (fx= k 3) (fx= k 4)) (fx= (funcall gx bx) cx) (fx= (funcall gy bx) cy)
-                 (fx= (funcall gw bx) cw) (fx= (funcall gh bx) ch))
-          i
-          (find-box-for-ctl bs (fx+ i 1) n cx cy cw ch gk gx gy gw gh)))))
+        (if (or (fx= k 3) (fx= k 4))
+          (index-ctl-boxes bs (fx- i 1) gk gx gy gw gh
+            (put acc (vec (funcall gx bx) (funcall gy bx) (funcall gw bx) (funcall gh bx)) i))
+          (index-ctl-boxes bs (fx- i 1) gk gx gy gw gh acc)))))
 
   ;; Filter controls to those whose box and center are visible through enclosing `PaintClip` regions (and opacity > 0).
-  (def- (filter-vis-ctls-go c b) ((cs (vec c)) (i i64) (n i64) (bs (vec b)) (clips (vec w12/PaintClip))
+  (def- (filter-vis-ctls-go c b) ((cs (vec c)) (i i64) (n i64) (bs (vec b))
+                                  (box-idx (map (tuple i64 i64 i64 i64) i64)) (clips (vec w12/PaintClip))
                                   (gx (fn (c) i64)) (gy (fn (c) i64)) (gw (fn (c) i64)) (gh (fn (c) i64))
-                                  (bk (fn (b) i64)) (bx (fn (b) i64)) (by (fn (b) i64)) (bw (fn (b) i64)) (bh (fn (b) i64))
                                   (bop (fn (b) i64)) (acc (list c))) -> (vec c)
     (if (fx>= i n)
       (apply vec (reverse acc))
       (let* ((ct (at cs i)) (cx (funcall gx ct)) (cy (funcall gy ct)) (cw (funcall gw ct)) (ch (funcall gh ct))
-             (bi (find-box-for-ctl bs 0 (len bs) cx cy cw ch bk bx by bw bh))
+             (bi (get-or box-idx (vec cx cy cw ch) -1))
              (vis (if (fx< bi 0)
                     t
                     (and (fx> (funcall bop (at bs bi)) 0)
                          (w12/clip-rect-visible? clips bi cx cy cw ch)
                          (w12/clip-point-visible? clips bi (fx+ cx (fx/ cw 2)) (fx+ cy (fx/ ch 2)))))))
-        (filter-vis-ctls-go cs (fx+ i 1) n bs clips gx gy gw gh bk bx by bw bh bop (if vis (cons ct acc) acc)))))
+        (filter-vis-ctls-go cs (fx+ i 1) n bs box-idx clips gx gy gw gh bop (if vis (cons ct acc) acc)))))
 
   ;; Clip-aware keyboard focus helper: skips controls hidden by `PaintClip` regions or zero opacity before focusing.
   (def (focus-next-ctl-clipped-json c b) ((cs (vec c)) (bs (vec b)) (clips (vec w12/PaintClip)) (cur-ctl str) (key str)
@@ -963,7 +964,11 @@
                                           (gx (fn (c) i64)) (gy (fn (c) i64)) (gw (fn (c) i64)) (gh (fn (c) i64))
                                           (bk (fn (b) i64)) (bx (fn (b) i64)) (by (fn (b) i64)) (bw (fn (b) i64)) (bh (fn (b) i64))
                                           (bop (fn (b) i64))) -> str
-    (let ((vis-cs (filter-vis-ctls-go cs 0 (len cs) bs clips gx gy gw gh bk bx by bw bh bop nil)))
+    (let* ((nc (len cs))
+           (vis-cs (if (fx= nc 0)
+                     (vec)
+                     (let ((box-idx (index-ctl-boxes bs (fx- (len bs) 1) bk bx by bw bh (map))))
+                       (filter-vis-ctls-go cs 0 nc bs box-idx clips gx gy gw gh bop nil)))))
       (focus-next-ctl-json vis-cs cur-ctl key gid gkd gnm gvl gx gy gw gh)))
 
   ;; Find a control matching `did` by id, or -1 if absent.
@@ -1034,7 +1039,7 @@
 
   ;; Pre-plan per-frame V15 FX/raster/shadow budget across boxes `bs` using per-box `scroll-fn` (handles fixed/sticky/doc)!
   (def- (plan-fx-go b) ((bs (vec b)) (i i64) (n i64) (q i64) (scroll-fn (fn (i64) i64)) (w i64) (h i64) (bd w15/FrameBudget) (sh-cnt i64)
-                        (out (vec bool)) (gk (fn (b) i64)) (gx (fn (b) i64)) (gy (fn (b) i64))
+                        (out (!vec bool)) (gk (fn (b) i64)) (gx (fn (b) i64)) (gy (fn (b) i64))
                         (gw (fn (b) i64)) (gh (fn (b) i64)) (gt (fn (b) str))) -> (vec bool)
     (if (fx>= i n) out
       (let* ((bx (at bs i)) (k (funcall gk bx)))

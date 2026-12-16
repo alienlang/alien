@@ -238,7 +238,7 @@
     (match (dom-create-tag-allowed? raw-tag)
       ((res/Err e) (res/Err e))
       ((res/Ok tg)
-       (let ((cnt (len (map-keys dom))))
+       (let ((cnt (len dom)))
          (if (fx>= cnt (lim/browserlimits-max-nodes lims))
            (res/Err "ERR_LIMIT: DOM node count exceeds max_nodes")
            (let ((nid (fresh-synth-id dom next-id (fx+ cnt 2))))
@@ -683,7 +683,7 @@
   ;; Metered `document.querySelector(All)` on RealmCore: returns `(Ok (ids . new-core))` or `(Err msg)`.
   (def core-dom-query ((c RealmCore) (sel str) (all? bool) (lims lim/BrowserLimits))
       -> (res/Result (pair (list str) RealmCore) str)
-    (let ((dom-n (len (map-keys (realmcore-dom c)))))
+    (let ((dom-n (len (realmcore-dom c))))
       (match (core-charge c (fx+ 1 dom-n) 0 lims)
         ((res/Err e) (res/Err e))
         ((res/Ok c1)
@@ -701,13 +701,13 @@
   (def (vec-to-list-p a) ((xs (vec a)) (i i64) (n i64) (acc (list a))) -> (list a)
     (if (fx>= i n) (reverse acc) (vec-to-list-p xs (fx+ i 1) n (cons (at xs i) acc))))
 
-  ;; Concatenate a list of vectors of `a` into a single list in order.
-  (def- flatten-vecs-p ((vs (list (vec a))) (acc (list a))) -> (list a)
-    (if (null vs) acc (flatten-vecs-p (cdr vs) (append acc (vec-to-list-p (car vs) 0 (len (car vs)) nil)))))
+  ;; Accumulate elements of a list of vectors in reverse order onto `acc`, then reverse once in O(N).
+  (def- (flatten-vecs-p a) ((vs (list (vec a))) (acc (list a))) -> (list a)
+    (if (null vs) (reverse acc) (flatten-vecs-p (cdr vs) (prepend-vec-p (car vs) 0 acc))))
 
   ;; Concatenate base vector `xs` with extra vectors `extras` into one flat vector.
   (def (concat-vecs-p a) ((xs (vec a)) (extras (list (vec a)))) -> (vec a)
-    (apply vec (flatten-vecs-p extras (vec-to-list-p xs 0 (len xs) nil))))
+    (apply vec (flatten-vecs-p extras (prepend-vec-p xs 0 nil))))
 
   ;; Build decimal index strings "0".."n-1".
   (def- idx-str-go ((i i64) (acc (list str))) -> (list str)

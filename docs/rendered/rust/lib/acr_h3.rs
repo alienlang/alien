@@ -2643,7 +2643,7 @@ pub mod acr_h3 {
     // local
     // !caps: (!io !actors)
     fn conn_drain(c: q::Quicconn, active: HashMap<Pid<H3WkCmd>, i64>, deadline: i64, bud: H3Budget) -> bool {
-        if ((map_keys(active).len() == 0) || (sys_time_ns() >= deadline)) {
+        if ((active.len() == 0) || (sys_time_ns() >= deadline)) {
             q::quic_close(c, 256, "server shutdown")
         } else {
             let __xar_msg = recv_timeout(50); // recv-match
