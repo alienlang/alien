@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 190 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 192 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -4440,6 +4440,90 @@ fn xa_air_opt_gvn_neg_l_key(key: Val) -> Val {
         concat("l.ule:", (&key[6..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
     } else {
         None
+    }
+}
+
+/// Fast O(1) zero-allocation check: if `bref` (`(blk-ref tgt args)`) can be bypassed through a 0-param non-handler
+/// 0-inst or 1-const `(jump J ...)` block in `blocks`/`blkidx`, return `J`; otherwise return `nil`.
+// local
+fn xa_air_brs_arm_hop(bref: Val, bnm: Val, blocks: Val, blkidx: Val) -> Val {
+    let tgt = nth(1, bref);
+    let args = nth(2, bref);
+    let bid = (if (args.is_none() && (!(tgt == bnm))) { blkidx.get(tgt) } else { None });
+    if bid.is_none() {
+        None
+    } else {
+        let b = al_vec_ref(blocks, bid);
+        let tm = xa_air_blk_term(b);
+        let tas = (if tm.is_none() { None } else { xa_air_term_args(tm) });
+        if (xa_air_blk_params(b).is_none() &&
+            (!(al_truthy(&(xa_air_opt_tags_has_p(xa_air_blk_attrs(b), "handler"))))) &&
+            (!tm.is_none()) &&
+            (xa_air_opt_licm_opstr(xa_air_term_op(tm)) == "jump") &&
+            pairp(tas) &&
+            tail(tas).is_none() &&
+            pairp(head(tas)) &&
+            al_eq(head(head(tas)), sym("blk-ref")) &&
+            (!(nth(1, head(tas)) == tgt)) &&
+            (!(nth(1, head(tas)) == bnm))) {
+            let ni = xa_air_v_ninsts(xa_air_blk_insts(b));
+            if ((ni == 0) ||
+                ((ni == 1) &&
+                    (xa_air_opt_licm_opstr(xa_air_inst_op(xa_air_v_inst_at(xa_air_blk_insts(b), 0))) == "h.const"))) {
+                nth(1, head(tas))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+}
+
+/// Fast O(nb) zero-allocation pre-check: true iff `blocks[i..nb-1]` contains at least one `br` whose two arms can
+/// possibly resolve to the same join block (same-target `br` or 0/1-inst-const diamond). Sound superset of
+/// `xa-air-brs-rewrite-blks`.
+pub fn xa_air_brs_has_cand_p(blocks: Val, blkidx: Val, i: i64, nb: i64) -> bool {
+    if (i >= nb) {
+        None
+    } else {
+        let blk = al_vec_ref(blocks, i);
+        let tm = xa_air_blk_term(blk);
+        let targs = (if tm.is_none() { None } else { xa_air_term_args(tm) });
+        let hit = if ((!tm.is_none()) &&
+                (xa_air_opt_licm_opstr(xa_air_term_op(tm)) == "br") &&
+                (xa_list_len(targs) == 3) &&
+                al_truthy(&(xa_air_opt_licm_var_p(nth(0, targs)))) &&
+                pairp(nth(1, targs)) &&
+                al_eq(head(nth(1, targs)), sym("blk-ref")) &&
+                pairp(nth(2, targs)) &&
+                al_eq(head(nth(2, targs)), sym("blk-ref"))) {
+            {
+                let bnm = xa_air_blk_name(blk);
+                let t1 = nth(1, nth(1, targs));
+                let t2 = nth(1, nth(2, targs));
+                if ((t1 == t2) && (!(t1 == bnm))) {
+                    true
+                } else {
+                    let j1 = xa_air_brs_arm_hop(nth(1, targs), bnm, blocks, blkidx);
+                    let j2 = xa_air_brs_arm_hop(nth(2, targs), bnm, blocks, blkidx);
+                    (
+                        ((!j1.is_none()) && ((j1 == t2) && (!(j1 == bnm)))) ||
+                        (
+                            ((!j2.is_none()) && ((t1 == j2) && (!(j2 == bnm)))) ||
+                            ((!j1.is_none()) && ((!j2.is_none()) && ((j1 == j2) && (!(j1 == bnm)))))
+                        )
+                    )
+                }
+            }
+        } else {
+            None
+        };
+        if al_truthy(&(hit)) {
+            true
+        } else {
+            xa_air_brs_has_cand_p(blocks, blkidx, al_wrap((i + 1)), nb)
+        }
     }
 }
 

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 244 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 243 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2037,7 +2037,15 @@ func xaAirPtwLocalXfer(insts any, i any, n any, st any) any {
 			fk := xaAirPwfRtKind(xaAirVCalleeName(args))
 			v := func() any { if (pairp(args) && pairp(alTail(args))) { return xaAirPwfVar(nth(1, args)) }; return nil }()
 			ve := func() any { if (v == nil) { return nil }; return alGet(st, v) }()
-			st1 := func() any { if ((!(v == nil)) && alEq(xaAirPtwVk(ve), fk) && (!(dst == nil))) { return alPut(func() any { if alEq(fk, alSym("strbuf")) { return map[any]any{} }; return st }(), dst, ve) }; return func() any { if alEq(fk, alSym("strbuf")) { return map[any]any{} }; return xaAirPtwKillDsts(xaAirInstDsts(ins), st) }() }()
+			st1 := func() any {
+				if ((!(v == nil)) && alEq(xaAirPtwVk(ve), fk) && (!(dst == nil))) {
+					return alPut(func() any { if alEq(fk, alSym("strbuf")) { return map[any]any{} }; return st }(), dst, ve)
+				} else if alEq(fk, alSym("strbuf")) {
+					return map[any]any{}
+				} else {
+					return xaAirPtwKillDsts(xaAirInstDsts(ins), st)
+				}
+			}()
 			return xaAirPtwLocalXfer(insts, alWrap((i + 1)), n, st1)
 		} else {
 			return xaAirPtwLocalXfer(insts, alWrap((i + 1)), n, xaAirPtwKillDsts(xaAirInstDsts(ins), st))
@@ -2812,27 +2820,12 @@ func xaAirBrsRewriteBlks(blocks any, i int64, nb int64, bmap any, usesM any, k i
 	}
 }
 
-// Fast O(nb) zero-allocation pre-check: true iff `blocks[i..nb-1]` contains at least one `br` terminator.
-// local
-func xaAirBrsHasBrP(blocks any, i int64, nb int64) bool {
-	if (i >= nb) {
-		return nil
-	} else {
-		tm := xaAirBlkTerm(alVecRef(blocks, i))
-		if ((!(tm == nil)) && alEqual(xaAirOptLicmOpstr(xaAirTermOp(tm)), "br")) {
-			return true
-		} else {
-			return xaAirBrsHasBrP(blocks, alWrap((i + 1)), nb)
-		}
-	}
-}
-
 // Bounded fixpoint driver collapsing cascading same-target and 1-const-diamond branches to `l.select` + `jump`.
 // local
 func xaAirOptBrSelectLoop(fn any, rem int64, anyChg any) any {
 	blocks := xaAirFnBlocks(fn)
 	nb := alLen(blocks)
-	if ((rem <= 0) || (nb < 2) || (!(alTruthy(xaAirBrsHasBrP(blocks, 0, nb))))) {
+	if ((rem <= 0) || (nb < 2) || (!(alTruthy(xaAirBrsHasCandP(blocks, xaAirFnBlkidx(fn), 0, nb))))) {
 		return alCons(anyChg, fn)
 	} else {
 		bmap := xaAirBrsBlkMap(blocks, 0, nb, map[any]any{})
