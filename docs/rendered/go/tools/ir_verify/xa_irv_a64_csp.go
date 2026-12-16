@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 222 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 224 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -4976,7 +4976,19 @@ func xavA64BcsSwPro(imap []any, ecut int64, n int64, idx int64, lmap XaiStrIntMa
 		} else {
 			tg := xavA64BcsBrTgt(ins)
 			ti := func() any { if (tg == nil) { return -1 }; return alMapGetOr(lmap, tg, -1) }()
-			if ((ti < 1) || (tg == nil) || (!(xavA64BcsSoleBr(imap, 0, n, tg, -1, l2b, indBlks) == ecut))) {
+			if ((ti < 2) ||
+				(alWrap((ti - 1)) <= ecut) ||
+				(tg == nil) ||
+				(!(alTruthy(func() any {
+					__xar_case_k := alHead(alAt(imap, alWrap((ti - 2))))
+					switch __xar_case_k {
+					case alSym("b"), alSym("b-far"), alSym("ret"), alSym("br"), alSym("brk"):
+						return true
+					default:
+						return nil
+					}
+				}()))) ||
+				(!(xavA64BcsSoleBr(imap, 0, n, tg, -1, l2b, indBlks) == ecut))) {
 				return nil, -1, -1, -1
 			} else {
 				te := xavA64BcsSwEnd(imap, ti, n, idx, lmap, reach)
@@ -5504,9 +5516,18 @@ func xavA64BcsNegIdxMerge(imap []any, k int64, l2b XaiStrIntMap, indBlks AlPair)
 				return -1, -1, -1, -1, -1
 			} else {
 				si := xavA64BcsFindLbl(imap, 0, n, sk)
-				if ((si >= 0) &&
+				if ((si >= 1) &&
 					(si < pj) &&
 					(alWrap((pj - si)) <= 8) &&
+					alTruthy(func() any {
+						__xar_case_k := alHead(alAt(imap, alWrap((si - 1))))
+						switch __xar_case_k {
+						case alSym("b"), alSym("b-far"), alSym("ret"), alSym("br"), alSym("brk"):
+							return true
+						default:
+							return nil
+						}
+					}()) &&
 					(xavA64BcsSoleBr(imap, 0, n, sk, -1, l2b, indBlks) == bi) &&
 					alTruthy(xavA64BcsStraightP(imap, alWrap((si + 1)), pj))) {
 					return didx, rlen, si, pj, ck
@@ -6344,6 +6365,44 @@ func xavA64SaStrPayLdK(op AlSym, ins []any, imap []any, i int64, spOff any, xlen
 	}
 }
 
+// Intersect `sp` and `lm` across both exclusive shrink-wrapped prologue copies `[sw-ti..sw-te)` and `[ecut+1..sw-fe)`.
+// local
+func xavA64BcsSwMerge(imap []any, ecut int64, swTi int64, swTe int64, swFe int64, fm int64, sp0 XaiIntIntMap, lm0 XaiIntIntMap) (XaiIntIntMap, XaiIntIntMap) {
+	spA, lmA := xavA64BcsScanLen(imap, swTi, swTe, sp0, lm0, true, fm)
+	spB, lmB := xavA64BcsScanLen(imap, alWrap((ecut + 1)), swFe, sp0, lm0, true, fm)
+	return xavA64BcsMapInter(mapKeys(spA), spA, spB, map[any]any{}), xavA64BcsMapInter(mapKeys(lmA), lmA, lmB, map[any]any{})
+}
+
+// True when function entry label `ek` (`imap[0]`) can be re-entered by any local branch or indirect jump in `imap[k..n)`.
+// local
+func xavA64BcsEntryReenteredP(imap []any, k int64, n int64, ek string, hasBr bool, l2b XaiStrIntMap, indBlks AlPair) bool {
+	if ((k == 1) && alTruthy(hasBr) && alTruthy(xavA64BcsIndHitP(imap, ek, l2b, indBlks))) {
+		return true
+	} else if (k >= n) {
+		return nil
+	} else {
+		ins := alAt(imap, k)
+		op := alHead(ins)
+		tg := xavA64BcsBrTgt(ins)
+		if (((!(tg == nil)) && alEqual(tg, ek)) ||
+			(alTruthy(hasBr) &&
+				alTruthy(func() any {
+					__xar_case_k := op
+					switch __xar_case_k {
+					case alSym("adr-lbl"), alSym("adr-lbl-add"):
+						return true
+					default:
+						return nil
+					}
+				}()) &&
+				alEqual(xavLblKey(xavI2(ins)), ek))) {
+			return true
+		} else {
+			return xavA64BcsEntryReenteredP(imap, alWrap((k + 1)), n, ek, hasBr, l2b, indBlks)
+		}
+	}
+}
+
 // Build `(values ok lm lm-ent sp-ent)` for `xav-a64-sa-bc-str-read-p`, proving `base-src` holds the tracked entry string `sp0`
 // right at `base-at` (intersecting both copies when `sw-ok` marks a dual shrink-wrapped prologue, or advancing across an
 // acyclic forward-only post-entry specialization diamond `(lbl pd-m)` that strictly dominates `idx`).
@@ -6357,7 +6416,8 @@ func xavA64BcsBuildLm(imap []any, n int64, idx int64, ecut int64, bstart int64, 
 		if (!(alHas(spB, baseSrc))) {
 			return nil, map[any]any{}, map[any]any{}, map[any]any{}
 		} else {
-			sp1, lm0 := xavA64BcsScanLen(imap, baseAt, elim, spB, lmB, true, fm)
+			sp1a, lm0a := xavA64BcsScanLen(imap, baseAt, elim, spB, lmB, true, fm)
+			sp1, lm0 := func() any { if alTruthy(swOk) { return xavA64BcsSwMerge(imap, ecut, swTi, swTe, swFe, fm, sp1a, lm0a) }; return alValues(sp1a, lm0a) }()
 			lm1 := func() any { if (idx < ecut) { return lm0 }; return xavA64BcsKillAfter(imap, k0, n, es, reach, swTi, swTe, fm, lm0) }()
 			sp2 := func() any { if (idx < ecut) { return sp1 }; return xavA64BcsKillAfter(imap, k0, n, es, reach, swTi, swTe, fm, sp1) }()
 			if (bstart >= ecut) {
@@ -6379,9 +6439,7 @@ func xavA64BcsBuildLm(imap []any, n int64, idx int64, ecut int64, bstart int64, 
 }()
 		sp1, lm0 := func() any {
 	if alTruthy(swOk) {
-		spA, lmA := xavA64BcsScanLen(imap, swTi, swTe, spP, lmP, true, fm)
-		spB2, lmB2 := xavA64BcsScanLen(imap, alWrap((ecut + 1)), swFe, spP, lmP, true, fm)
-		return alValues(xavA64BcsMapInter(mapKeys(spA), spA, spB2, map[any]any{}), xavA64BcsMapInter(mapKeys(lmA), lmA, lmB2, map[any]any{}))
+		return xavA64BcsSwMerge(imap, ecut, swTi, swTe, swFe, fm, spP, lmP)
 	} else if (pdM > 0) {
 		spM := xavA64BcsKillAfter(imap, ecut, pdM, xavA64BcsBlkStart(imap, ecut), nil, -1, -1, fm, spP)
 		lmM := xavA64BcsKillAfter(imap, ecut, pdM, xavA64BcsBlkStart(imap, ecut), nil, -1, -1, fm, lmP)
@@ -6432,42 +6490,48 @@ func xavA64SaBcStrReadP(imap []any, idx int64, base int64, didx int64, w int64, 
 		return nil
 	} else {
 		n := alLen(imap)
-		bstart := xavA64BcsBlkStart(imap, idx)
-		fm := xavA64BcsFaMask(imap, n, 2684354560, 8)
-		lmap, reach := xavA64BcsReachInfo(imap, n, bstart)
-		ecut := xavA64BcsEntryCut(imap, 1, n, lmap, reach)
-		swOk, swTi, swTe, swFe := xavA64BcsSwPro(imap, ecut, n, idx, lmap, reach, l2b, indBlks)
-		jb, rstr, off := xavA64BcsFindBase(imap, idx, ecut, bstart, reach, base, w, l2b, indBlks)
-		if ((jb < 1) ||
-			((!(rstr == base)) && alTruthy(xavA64SaRegShiftedP(spOff, rstr))) ||
-			((!((vbase & 1024) == 0)) &&
-				alTruthy(func() any {
-					bb := func() any { if (spOff == nil) { return 0 }; return alMapGetOr(spOff, alWrap((300 + base)), 0) }()
-					br := func() any { if (spOff == nil) { return 0 }; return alMapGetOr(spOff, alWrap((300 + rstr)), 0) }()
-					return (!((xavA64XstrPayRem(bb) > 0) || ((!(rstr == base)) && alTruthy(xavA64SaStrBaseMarkP(br)))))
-				}()))) {
+		e0 := alAt(imap, 0)
+		ek := func() any { if alEq(alHead(e0), alSym("lbl")) { return xavLblKey(xavI1(e0)) }; return nil }()
+		if (stringp(ek) &&
+			alTruthy(xavA64BcsEntryReenteredP(imap, 1, n, ek, xavA64BcsHasBrP(imap, 0, n), l2b, indBlks))) {
 			return nil
 		} else {
-			req := func() any { if (off == 13) { return 6 }; return alWrap((w - 1)) }()
-			slim := func() any {
-				s0 := func() any { if (alWrap((jb - 8)) > 1) { return alWrap((jb - 8)) }; return 1 }()
-				if (s0 > bstart) {
-					return s0
-				} else {
-					return bstart
-				}
-			}()
-			baseAt, ssl := xavA64BcsFindSsl(imap, alWrap((jb - 1)), slim, jb, rstr)
-			baseSrc := func() any { if (ssl < 0) { return alWrap((1000 - ssl)) }; return rstr }()
-			elim := func() any { if (ecut < idx) { return ecut }; return idx }()
-			olim := func() any { if (baseAt < elim) { return baseAt }; return elim }()
-			oreg := xavA64BcsResolveOreg(imap, olim, ecut, rstr, ssl, fm, swOk, swTi, swTe, swFe)
-			rstrOk := ((oreg >= 0) || ((ssl == 0) && (rstr < 8)))
-			if (!alTruthy(rstrOk)) {
+			bstart := xavA64BcsBlkStart(imap, idx)
+			fm := xavA64BcsFaMask(imap, n, 2684354560, 8)
+			lmap, reach := xavA64BcsReachInfo(imap, n, bstart)
+			ecut := xavA64BcsEntryCut(imap, 1, n, lmap, reach)
+			swOk, swTi, swTe, swFe := xavA64BcsSwPro(imap, ecut, n, idx, lmap, reach, l2b, indBlks)
+			jb, rstr, off := xavA64BcsFindBase(imap, idx, ecut, bstart, reach, base, w, l2b, indBlks)
+			if ((jb < 1) ||
+				((!(rstr == base)) && alTruthy(xavA64SaRegShiftedP(spOff, rstr))) ||
+				((!((vbase & 1024) == 0)) &&
+					alTruthy(func() any {
+						bb := func() any { if (spOff == nil) { return 0 }; return alMapGetOr(spOff, alWrap((300 + base)), 0) }()
+						br := func() any { if (spOff == nil) { return 0 }; return alMapGetOr(spOff, alWrap((300 + rstr)), 0) }()
+						return (!((xavA64XstrPayRem(bb) > 0) || ((!(rstr == base)) && alTruthy(xavA64SaStrBaseMarkP(br)))))
+					}()))) {
 				return nil
 			} else {
-				sp0 := func() any { if (oreg >= 0) { return alPut(map[any]any{}, oreg, 1) }; return alPut(map[any]any{}, rstr, 1) }()
-				lmOk, lm, lmEnt, spEnt := xavA64BcsBuildLm(
+				req := func() any { if (off == 13) { return 6 }; return alWrap((w - 1)) }()
+				slim := func() any {
+					s0 := func() any { if (alWrap((jb - 8)) > 1) { return alWrap((jb - 8)) }; return 1 }()
+					if (s0 > bstart) {
+						return s0
+					} else {
+						return bstart
+					}
+				}()
+				baseAt, ssl := xavA64BcsFindSsl(imap, alWrap((jb - 1)), slim, jb, rstr)
+				baseSrc := func() any { if (ssl < 0) { return alWrap((1000 - ssl)) }; return rstr }()
+				elim := func() any { if (ecut < idx) { return ecut }; return idx }()
+				olim := func() any { if (baseAt < elim) { return baseAt }; return elim }()
+				oreg := xavA64BcsResolveOreg(imap, olim, ecut, rstr, ssl, fm, swOk, swTi, swTe, swFe)
+				rstrOk := ((oreg >= 0) || ((ssl == 0) && (rstr < 8)))
+				if (!alTruthy(rstrOk)) {
+					return nil
+				} else {
+					sp0 := func() any { if (oreg >= 0) { return alPut(map[any]any{}, oreg, 1) }; return alPut(map[any]any{}, rstr, 1) }()
+					lmOk, lm, lmEnt, spEnt := xavA64BcsBuildLm(
 	imap,
 	n,
 	idx,
@@ -6487,38 +6551,39 @@ func xavA64SaBcStrReadP(imap []any, idx int64, base int64, didx int64, w int64, 
 	l2b,
 	indBlks,
 )
-				if ((!alTruthy(lmOk)) || ((alLen(lm) == 0) && (alLen(spEnt) == 0))) {
-					return nil
-				} else {
-					return (alTruthy(func() any {
-							lim := func() any { if (alWrap((idx - 16)) > 0) { return alWrap((idx - 16)) }; return 0 }()
-							rfix := xavA64BcsFixSrc(
-								imap,
-								alWrap((idx - 1)),
-								func() any { if (alWrap((idx - 16)) > bstart) { return alWrap((idx - 16)) }; return bstart }(),
-								didx,
-							)
-							return xavA64BcsFindChk(
-								imap,
-								alWrap((idx - 1)),
-								lim,
-								idx,
-								ecut,
-								didx,
-								rfix,
-								req,
-								fm,
-								lm,
-								lmEnt,
-								spEnt,
-								nil,
-								-1,
-								true,
-								l2b,
-								indBlks,
-							)
-						}()) ||
-						((req == 0) && alTruthy(xavA64BcsBceLoopP(imap, idx, jb, didx, rstr, oreg, ssl, l2b, indBlks))))
+					if ((!alTruthy(lmOk)) || ((alLen(lm) == 0) && (alLen(spEnt) == 0))) {
+						return nil
+					} else {
+						return (alTruthy(func() any {
+								lim := func() any { if (alWrap((idx - 16)) > 0) { return alWrap((idx - 16)) }; return 0 }()
+								rfix := xavA64BcsFixSrc(
+									imap,
+									alWrap((idx - 1)),
+									func() any { if (alWrap((idx - 16)) > bstart) { return alWrap((idx - 16)) }; return bstart }(),
+									didx,
+								)
+								return xavA64BcsFindChk(
+									imap,
+									alWrap((idx - 1)),
+									lim,
+									idx,
+									ecut,
+									didx,
+									rfix,
+									req,
+									fm,
+									lm,
+									lmEnt,
+									spEnt,
+									nil,
+									-1,
+									true,
+									l2b,
+									indBlks,
+								)
+							}()) ||
+							((req == 0) && alTruthy(xavA64BcsBceLoopP(imap, idx, jb, didx, rstr, oreg, ssl, l2b, indBlks))))
+					}
 				}
 			}
 		}

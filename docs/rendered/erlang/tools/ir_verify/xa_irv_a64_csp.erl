@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 222 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 224 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xav_a64_csp_noreturn_p/1, xav_a64_csp_pro_p/4, xav_a64_csp_pro_end/5, xav_a64_csp_frame/1, xav_a64_csp_fix_vecs_safe/5, xav_a64_csp_fix_vecs_gc/2, xav_a64_csp_prep/3, xav_a64_csp_prep_form/4, xav_a64_csp_strict_tbls/1, xav_a64_csp_raw_lmod/1, xav_a64_csp_legacy_tbls/1, xav_a64_csp_legacy_p/1, xav_a64_csp_air_fn/1, xav_a64_csp_live_across/4, xav_a64_csp_air_sp/2, xav_a64_csp_eligible_p/4, xav_a64_csp_ftok/1, xav_a64_gc_rt_fix_ret_p/1, xav_a64_gc_mv_call_fix/4, xav_a64_gc_andbm_t7_mask/4, xav_a64_gc_orrm_kill/3, xav_a64_gc_om_inter/4, xav_a64_gc_om_call_keep/3, xav_a64_gc_cset_om/4, xav_a64_gc_refine_slot_pfix/2, xav_a64_gc_bcond_slot_pfix/5, xav_a64_gc_andbm_slot_om/6, xav_a64_gc_cmp_slot_om/4, xav_a64_gc_tstbm_slot_om/2, xav_a64_sa_str_pay_ld_k/10, xav_a64_sa_bc_str_read_p/9, xav_a64_gc_bm0_fix_p/2, xav_a64_gc_fxv_addr_p/3, xav_a64_gc_fxv_flag_om/3, xav_a64_gc_fxv_bcond/3, xav_a64_nzcv_cc_eval/2]).
 
@@ -4804,8 +4804,13 @@ xav_a64_bcs_sw_pro(Imap, Ecut, N, Idx, Lmap, Reach, L2b, IndBlks) ->
                         true -> -1;
                         false -> al_map_get_or(Lmap, Tg, -1)
                     end,
-                    case ((Ti < 1) orelse
+                    case ((Ti < 2) orelse
+                        (al_wrap((Ti - 1)) =< Ecut) orelse
                         (Tg =:= nil orelse Tg =:= []) orelse
+                        (not al_truthy(case al_car(al_at(Imap, al_wrap((Ti - 2)))) of
+                            AlCase_2 when AlCase_2 =:= b; AlCase_2 =:= 'b-far'; AlCase_2 =:= ret; AlCase_2 =:= br; AlCase_2 =:= brk -> true;
+                            _ -> nil
+                        end)) orelse
                         (not (xav_a64_bcs_sole_br(Imap, 0, N, Tg, -1, L2b, IndBlks) =:= Ecut))) of
                         true -> {values, nil, -1, -1, -1};
                         false ->
@@ -5366,9 +5371,13 @@ xav_a64_bcs_neg_idx_merge(Imap, K, L2b, IndBlks) ->
                         true -> {values, -1, -1, -1, -1, -1};
                         false ->
                             Si = xav_a64_bcs_find_lbl(Imap, 0, N, Sk),
-                            case ((Si >= 0) andalso
+                            case ((Si >= 1) andalso
                                 (Si < Pj) andalso
                                 (al_wrap((Pj - Si)) =< 8) andalso
+                                al_truthy(case al_car(al_at(Imap, al_wrap((Si - 1)))) of
+                                    AlCase_1 when AlCase_1 =:= b; AlCase_1 =:= 'b-far'; AlCase_1 =:= ret; AlCase_1 =:= br; AlCase_1 =:= brk -> true;
+                                    _ -> nil
+                                end) andalso
                                 (xav_a64_bcs_sole_br(Imap, 0, N, Sk, -1, L2b, IndBlks) =:= Bi) andalso
                                 al_truthy(xav_a64_bcs_straight_p(Imap, al_wrap((Si + 1)), Pj))) of
                                 true -> {values, Didx, Rlen, Si, Pj, Ck};
@@ -6256,6 +6265,40 @@ xav_a64_sa_str_pay_ld_k(Op, Ins, Imap, I, SpOff, Xlens, Vbase, NoOc, L2b, IndBlk
         end
     end.
 
+%% Intersect `sp` and `lm` across both exclusive shrink-wrapped prologue copies `[sw-ti..sw-te)` and `[ecut+1..sw-fe)`.
+% local
+% -spec xav_a64_bcs_sw_merge(list(), integer(), integer(), integer(), integer(), integer(), xai_int_int_map(), xai_int_int_map()) -> {xai_int_int_map(), xai_int_int_map()}.
+xav_a64_bcs_sw_merge(Imap, Ecut, SwTi, SwTe, SwFe, Fm, Sp0, Lm0) ->
+    {values, SpA, LmA} = xav_a64_bcs_scan_len(Imap, SwTi, SwTe, Sp0, Lm0, true, Fm),
+    {values, SpB, LmB} = xav_a64_bcs_scan_len(Imap, al_wrap((Ecut + 1)), SwFe, Sp0, Lm0, true, Fm),
+    {values, xav_a64_bcs_map_inter(maps:keys(SpA), SpA, SpB, #{}), xav_a64_bcs_map_inter(maps:keys(LmA), LmA, LmB, #{})}.
+
+%% True when function entry label `ek` (`imap[0]`) can be re-entered by any local branch or indirect jump in `imap[k..n)`.
+% local
+% -spec xav_a64_bcs_entry_reentered_p(list(), integer(), integer(), string(), boolean(), xai_str_int_map(), {any(), any()}) -> boolean().
+xav_a64_bcs_entry_reentered_p(Imap, K, N, Ek, HasBr, L2b, IndBlks) ->
+    case ((K =:= 1) andalso
+        al_truthy(HasBr) andalso
+        al_truthy(xav_a64_bcs_ind_hit_p(Imap, Ek, L2b, IndBlks))) of
+        true -> true;
+        false -> case (K >= N) of
+            true -> nil;
+            false -> Ins = al_at(Imap, K),
+            Op = al_car(Ins),
+            Tg = xav_a64_bcs_br_tgt(Ins),
+            case (((not (Tg =:= nil orelse Tg =:= [])) andalso (Tg =:= Ek)) orelse
+                (al_truthy(HasBr) andalso
+                    al_truthy(case Op of
+                        AlCase_1 when AlCase_1 =:= 'adr-lbl'; AlCase_1 =:= 'adr-lbl-add' -> true;
+                        _ -> nil
+                    end) andalso
+                    (xav_lbl_key(xav_i2(Ins)) =:= Ek))) of
+                true -> true;
+                false -> xav_a64_bcs_entry_reentered_p(Imap, al_wrap((K + 1)), N, Ek, HasBr, L2b, IndBlks)
+            end
+        end
+    end.
+
 %% Build `(values ok lm lm-ent sp-ent)` for `xav-a64-sa-bc-str-read-p`, proving `base-src` holds the tracked entry string `sp0`
 %% right at `base-at` (intersecting both copies when `sw-ok` marks a dual shrink-wrapped prologue, or advancing across an
 %% acyclic forward-only post-entry specialization diamond `(lbl pd-m)` that strictly dominates `idx`).
@@ -6277,7 +6320,11 @@ xav_a64_bcs_build_lm(Imap, N, Idx, Ecut, Bstart, Jb, BaseAt, BaseSrc, Lmap, Reac
             case (not maps:is_key(BaseSrc, SpB)) of
                 true -> {values, nil, #{}, #{}, #{}};
                 false ->
-                    {values, Sp1, Lm0} = xav_a64_bcs_scan_len(Imap, BaseAt, Elim, SpB, LmB, true, Fm),
+                    {values, Sp1a, Lm0a} = xav_a64_bcs_scan_len(Imap, BaseAt, Elim, SpB, LmB, true, Fm),
+                    {values, Sp1, Lm0} = case al_truthy(SwOk) of
+                        true -> xav_a64_bcs_sw_merge(Imap, Ecut, SwTi, SwTe, SwFe, Fm, Sp1a, Lm0a);
+                        false -> {values, Sp1a, Lm0a}
+                    end,
                     Lm1 = case (Idx < Ecut) of
                         true -> Lm0;
                         false -> xav_a64_bcs_kill_after(Imap, K0, N, Es, Reach, SwTi, SwTe, Fm, Lm0)
@@ -6317,9 +6364,7 @@ xav_a64_bcs_build_lm(Imap, N, Idx, Ecut, Bstart, Jb, BaseAt, BaseSrc, Lmap, Reac
                     )
             end,
             {values, Sp1_1, Lm0_1} = case al_truthy(SwOk) of
-                true -> {values, SpA, LmA} = xav_a64_bcs_scan_len(Imap, SwTi, SwTe, SpP, LmP, true, Fm),
-                {values, SpB2, LmB2} = xav_a64_bcs_scan_len(Imap, al_wrap((Ecut + 1)), SwFe, SpP, LmP, true, Fm),
-                {values, xav_a64_bcs_map_inter(maps:keys(SpA), SpA, SpB2, #{}), xav_a64_bcs_map_inter(maps:keys(LmA), LmA, LmB2, #{})};
+                true -> xav_a64_bcs_sw_merge(Imap, Ecut, SwTi, SwTe, SwFe, Fm, SpP, LmP);
                 false -> case (PdM > 0) of
                     true -> SpM = xav_a64_bcs_kill_after(Imap, Ecut, PdM, xav_a64_bcs_blk_start(Imap, Ecut), nil, -1, -1, Fm, SpP),
                     LmM = xav_a64_bcs_kill_after(Imap, Ecut, PdM, xav_a64_bcs_blk_start(Imap, Ecut), nil, -1, -1, Fm, LmP),
@@ -6379,128 +6424,138 @@ xav_a64_sa_bc_str_read_p(Imap, Idx, Base, Didx, W, SpOff, Vbase, L2b, IndBlks) -
         true -> nil;
         false ->
             N = al_len(Imap),
-            Bstart = xav_a64_bcs_blk_start(Imap, Idx),
-            Fm = xav_a64_bcs_fa_mask(Imap, N, 2684354560, 8),
-            {values, Lmap, Reach} = xav_a64_bcs_reach_info(Imap, N, Bstart),
-            Ecut = xav_a64_bcs_entry_cut(Imap, 1, N, Lmap, Reach),
-            {values, SwOk, SwTi, SwTe, SwFe} = xav_a64_bcs_sw_pro(Imap, Ecut, N, Idx, Lmap, Reach, L2b, IndBlks),
-            {values, Jb, Rstr, Off} = xav_a64_bcs_find_base(Imap, Idx, Ecut, Bstart, Reach, Base, W, L2b, IndBlks),
-            case ((Jb < 1) orelse
-                ((not (Rstr =:= Base)) andalso al_truthy(xav_a64_sa_reg_shifted_p(SpOff, Rstr))) orelse
-                ((not ((Vbase band 1024) =:= 0)) andalso
-                    al_truthy(begin
-                        Bb = case (SpOff =:= nil orelse SpOff =:= []) of
-                            true -> 0;
-                            false -> al_map_get_or(SpOff, al_wrap((300 + Base)), 0)
-                        end,
-                        Br = case (SpOff =:= nil orelse SpOff =:= []) of
-                            true -> 0;
-                            false -> al_map_get_or(SpOff, al_wrap((300 + Rstr)), 0)
-                        end,
-                        (not ((xav_a64_xstr_pay_rem(Bb) > 0) orelse
-                        ((not (Rstr =:= Base)) andalso al_truthy(xav_a64_sa_str_base_mark_p(Br)))))
-                    end))) of
+            E0 = al_at(Imap, 0),
+            Ek = case (al_car(E0) =:= lbl) of
+                true -> xav_lbl_key(xav_i1(E0));
+                false -> nil
+            end,
+            case (is_list(Ek) andalso
+                al_truthy(xav_a64_bcs_entry_reentered_p(Imap, 1, N, Ek, xav_a64_bcs_has_br_p(Imap, 0, N), L2b, IndBlks))) of
                 true -> nil;
                 false ->
-                    Req = case (Off =:= 13) of
-                        true -> 6;
-                        false -> al_wrap((W - 1))
-                    end,
-                    Slim = begin
-                        S0 = case (al_wrap((Jb - 8)) > 1) of
-                            true -> al_wrap((Jb - 8));
-                            false -> 1
-                        end,
-                        case (S0 > Bstart) of
-                            true -> S0;
-                            false -> Bstart
-                        end
-                    end,
-                    {values, BaseAt, Ssl} = xav_a64_bcs_find_ssl(Imap, al_wrap((Jb - 1)), Slim, Jb, Rstr),
-                    BaseSrc = case (Ssl < 0) of
-                        true -> al_wrap((1000 - Ssl));
-                        false -> Rstr
-                    end,
-                    Elim = case (Ecut < Idx) of
-                        true -> Ecut;
-                        false -> Idx
-                    end,
-                    Olim = case (BaseAt < Elim) of
-                        true -> BaseAt;
-                        false -> Elim
-                    end,
-                    Oreg = xav_a64_bcs_resolve_oreg(Imap, Olim, Ecut, Rstr, Ssl, Fm, SwOk, SwTi, SwTe, SwFe),
-                    RstrOk = ((Oreg >= 0) orelse ((Ssl =:= 0) andalso (Rstr < 8))),
-                    case (not al_truthy(RstrOk)) of
+                    Bstart = xav_a64_bcs_blk_start(Imap, Idx),
+                    Fm = xav_a64_bcs_fa_mask(Imap, N, 2684354560, 8),
+                    {values, Lmap, Reach} = xav_a64_bcs_reach_info(Imap, N, Bstart),
+                    Ecut = xav_a64_bcs_entry_cut(Imap, 1, N, Lmap, Reach),
+                    {values, SwOk, SwTi, SwTe, SwFe} = xav_a64_bcs_sw_pro(Imap, Ecut, N, Idx, Lmap, Reach, L2b, IndBlks),
+                    {values, Jb, Rstr, Off} = xav_a64_bcs_find_base(Imap, Idx, Ecut, Bstart, Reach, Base, W, L2b, IndBlks),
+                    case ((Jb < 1) orelse
+                        ((not (Rstr =:= Base)) andalso al_truthy(xav_a64_sa_reg_shifted_p(SpOff, Rstr))) orelse
+                        ((not ((Vbase band 1024) =:= 0)) andalso
+                            al_truthy(begin
+                                Bb = case (SpOff =:= nil orelse SpOff =:= []) of
+                                    true -> 0;
+                                    false -> al_map_get_or(SpOff, al_wrap((300 + Base)), 0)
+                                end,
+                                Br = case (SpOff =:= nil orelse SpOff =:= []) of
+                                    true -> 0;
+                                    false -> al_map_get_or(SpOff, al_wrap((300 + Rstr)), 0)
+                                end,
+                                (not ((xav_a64_xstr_pay_rem(Bb) > 0) orelse
+                                ((not (Rstr =:= Base)) andalso al_truthy(xav_a64_sa_str_base_mark_p(Br)))))
+                            end))) of
                         true -> nil;
                         false ->
-                            Sp0 = case (Oreg >= 0) of
-                                true -> al_put(#{}, Oreg, 1);
-                                false -> al_put(#{}, Rstr, 1)
+                            Req = case (Off =:= 13) of
+                                true -> 6;
+                                false -> al_wrap((W - 1))
                             end,
-                            {values, LmOk, Lm, LmEnt, SpEnt} = xav_a64_bcs_build_lm(
-                                Imap,
-                                N,
-                                Idx,
-                                Ecut,
-                                Bstart,
-                                Jb,
-                                BaseAt,
-                                BaseSrc,
-                                Lmap,
-                                Reach,
-                                SwOk,
-                                SwTi,
-                                SwTe,
-                                SwFe,
-                                Fm,
-                                Sp0,
-                                L2b,
-                                IndBlks
-                            ),
-                            case ((not al_truthy(LmOk)) orelse ((al_len(Lm) =:= 0) andalso (al_len(SpEnt) =:= 0))) of
+                            Slim = begin
+                                S0 = case (al_wrap((Jb - 8)) > 1) of
+                                    true -> al_wrap((Jb - 8));
+                                    false -> 1
+                                end,
+                                case (S0 > Bstart) of
+                                    true -> S0;
+                                    false -> Bstart
+                                end
+                            end,
+                            {values, BaseAt, Ssl} = xav_a64_bcs_find_ssl(Imap, al_wrap((Jb - 1)), Slim, Jb, Rstr),
+                            BaseSrc = case (Ssl < 0) of
+                                true -> al_wrap((1000 - Ssl));
+                                false -> Rstr
+                            end,
+                            Elim = case (Ecut < Idx) of
+                                true -> Ecut;
+                                false -> Idx
+                            end,
+                            Olim = case (BaseAt < Elim) of
+                                true -> BaseAt;
+                                false -> Elim
+                            end,
+                            Oreg = xav_a64_bcs_resolve_oreg(Imap, Olim, Ecut, Rstr, Ssl, Fm, SwOk, SwTi, SwTe, SwFe),
+                            RstrOk = ((Oreg >= 0) orelse ((Ssl =:= 0) andalso (Rstr < 8))),
+                            case (not al_truthy(RstrOk)) of
                                 true -> nil;
                                 false ->
-                                    case begin
-                                        Lim = case (al_wrap((Idx - 16)) > 0) of
-                                            true -> al_wrap((Idx - 16));
-                                            false -> 0
-                                        end,
-                                        Rfix = xav_a64_bcs_fix_src(
-                                            Imap,
-                                            al_wrap((Idx - 1)),
-                                            case (al_wrap((Idx - 16)) > Bstart) of
-                                                true -> al_wrap((Idx - 16));
-                                                false -> Bstart
-                                            end,
-                                            Didx
-                                        ),
-                                        xav_a64_bcs_find_chk(
-                                            Imap,
-                                            al_wrap((Idx - 1)),
-                                            Lim,
-                                            Idx,
-                                            Ecut,
-                                            Didx,
-                                            Rfix,
-                                            Req,
-                                            Fm,
-                                            Lm,
-                                            LmEnt,
-                                            SpEnt,
-                                            nil,
-                                            -1,
-                                            true,
-                                            L2b,
-                                            IndBlks
-                                        )
-                                    end of
-                                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-                                        _ ->
-                                            case (Req =:= 0) of
-                                                true ->
-                                                    xav_a64_bcs_bce_loop_p(Imap, Idx, Jb, Didx, Rstr, Oreg, Ssl, L2b, IndBlks);
-                                                false -> nil
+                                    Sp0 = case (Oreg >= 0) of
+                                        true -> al_put(#{}, Oreg, 1);
+                                        false -> al_put(#{}, Rstr, 1)
+                                    end,
+                                    {values, LmOk, Lm, LmEnt, SpEnt} = xav_a64_bcs_build_lm(
+                                        Imap,
+                                        N,
+                                        Idx,
+                                        Ecut,
+                                        Bstart,
+                                        Jb,
+                                        BaseAt,
+                                        BaseSrc,
+                                        Lmap,
+                                        Reach,
+                                        SwOk,
+                                        SwTi,
+                                        SwTe,
+                                        SwFe,
+                                        Fm,
+                                        Sp0,
+                                        L2b,
+                                        IndBlks
+                                    ),
+                                    case ((not al_truthy(LmOk)) orelse ((al_len(Lm) =:= 0) andalso (al_len(SpEnt) =:= 0))) of
+                                        true -> nil;
+                                        false ->
+                                            case begin
+                                                Lim = case (al_wrap((Idx - 16)) > 0) of
+                                                    true -> al_wrap((Idx - 16));
+                                                    false -> 0
+                                                end,
+                                                Rfix = xav_a64_bcs_fix_src(
+                                                    Imap,
+                                                    al_wrap((Idx - 1)),
+                                                    case (al_wrap((Idx - 16)) > Bstart) of
+                                                        true -> al_wrap((Idx - 16));
+                                                        false -> Bstart
+                                                    end,
+                                                    Didx
+                                                ),
+                                                xav_a64_bcs_find_chk(
+                                                    Imap,
+                                                    al_wrap((Idx - 1)),
+                                                    Lim,
+                                                    Idx,
+                                                    Ecut,
+                                                    Didx,
+                                                    Rfix,
+                                                    Req,
+                                                    Fm,
+                                                    Lm,
+                                                    LmEnt,
+                                                    SpEnt,
+                                                    nil,
+                                                    -1,
+                                                    true,
+                                                    L2b,
+                                                    IndBlks
+                                                )
+                                            end of
+                                                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                                                _ ->
+                                                    case (Req =:= 0) of
+                                                        true ->
+                                                            xav_a64_bcs_bce_loop_p(Imap, Idx, Jb, Didx, Rstr, Oreg, Ssl, L2b, IndBlks);
+                                                        false -> nil
+                                                    end
                                             end
                                     end
                             end
