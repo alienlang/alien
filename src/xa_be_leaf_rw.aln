@@ -1091,8 +1091,10 @@
                        (xa-append-fast (xa-be-leaf-rb-insts pb1) (xa-be-leaf-rb-insts tb1))
                        (xa-be-leaf-rb-term tb1) (xa-be-leaf-rb-attrs pb1)))
                  ;; Delete `tgt` from indexes BEFORE inserting merged `mb` so `tb1`'s defs migrate cleanly to `pn`.
-                 (r2 (put (xa-be-leaf-rw-put-blk (xa-be-leaf-rw-del-blk r1 tgt) mb) "order" (xa-be-leaf-rw-list-rm (get r1 "order") tgt))))
-            (xa-be-leaf-rw-dirty (xa-be-leaf-rw-log r2 (list 'R10m pn tgt)))))))))
+                 (r2 (put (xa-be-leaf-rw-put-blk (xa-be-leaf-rw-del-blk r1 tgt) mb) "order" (xa-be-leaf-rw-list-rm (get r1 "order") tgt)))
+                 (ex (get r1 "r8ncro-excl"))
+                 (r3 (if (and (mapp ex) (get ex tgt)) (put r2 "r8ncro-excl" (put (put ex tgt nil) pn t)) r2)))
+            (xa-be-leaf-rw-dirty (xa-be-leaf-rw-log r3 (list 'R10m pn tgt)))))))))
 
 ;; True when every operand in os is a `(var nm)`.
 (def xa-be-leaf-rw-all-vars-p (os)
@@ -1294,6 +1296,83 @@
               'fail
               (xa-be-leaf-rw-dirty (put r2 "ro-err-blks" (put (get r2 "ro-err-blks") bn t))))))))))
 
+;; True when runtime symbol `rs` is a scalar FFI read/write/ptr-add fallback (must be proved by R1/R3/R3w or
+;; remain strict `R8` under Theorem 2 Test #5, never outlined by `R8ncro`).
+(def xa-be-leaf-rw-scalar-ffi-fb-p (rs)
+  (and (fx> (len rs) 11)
+       (or (equal rs "rt_ffi_read_u8") (equal rs "rt_ffi_read_i32") (equal rs "rt_ffi_read_u32")
+           (equal rs "rt_ffi_read_u32_be") (equal rs "rt_ffi_read_i64") (equal rs "rt_ffi_read_i64_fx")
+           (equal rs "rt_ffi_read_u64_be") (equal rs "rt_ffi_read_f32") (equal rs "rt_ffi_read_f64")
+           (equal rs "rt_ffi_write_u8") (equal rs "rt_ffi_write_i32") (equal rs "rt_ffi_write_u32_be")
+           (equal rs "rt_ffi_write_i64") (equal rs "rt_ffi_write_u64_be")
+           (equal rs "rt_ffi_write_f32") (equal rs "rt_ffi_write_f64") (equal rs "rt_ffi_ptr_add"))))
+;; True when decoded runtime callee name `rs` is `rt_div_zero` or a scalar FFI fallback.
+(def xa-be-leaf-rw-excl-rt-p (rs) (and (stringp rs) (or (equal rs "rt_div_zero") (xa-be-leaf-rw-scalar-ffi-fb-p rs))))
+;; True when instruction list `is` contains a scalar FFI fallback call or `rt_div_zero` (any `xa-air-v-callee-name` encoding).
+(def xa-be-leaf-rw-has-excl-call-p (is)
+  (cond ((null is) nil)
+        ((and (equal (xa-be-leaf-rw-op (car is)) "call.rt")
+              (xa-be-leaf-rw-excl-rt-p (xa-air-v-callee-name (xa-air-inst-args (car is))))) t)
+        (t (xa-be-leaf-rw-has-excl-call-p (cdr is)))))
+;; True when terminator `tm` is an `R8ncro`-excluded `"div0"` trap or `tailcall.rt` targeting `rt_div_zero`/scalar FFI.
+(def xa-be-leaf-rw-excl-term-p (tm)
+  (or (equal (xa-be-leaf-rw-trap-kind tm) "div0")
+      (and (equal (str (xa-air-term-op tm)) "tailcall.rt")
+           (xa-be-leaf-rw-excl-rt-p (xa-air-v-callee-name (xa-air-term-args tm))))))
+;; True when block `b` carries an `R8ncro`-excluded `div0` trap, `rt_div_zero`, or scalar FFI fallback call/tailcall.
+(def xa-be-leaf-rw-r8ncro-excl-blk-p (b)
+  (and b (or (xa-be-leaf-rw-excl-term-p (xa-be-leaf-rb-term b))
+             (xa-be-leaf-rw-has-excl-call-p (xa-be-leaf-rb-insts b)))))
+;; Collect into `acc` (`bn -> t`) every block in `order` carrying an `R8ncro`-excluded `div0`/scalar-FFI site.
+(def xa-be-leaf-rw-excl-blks (ref order acc)
+  (if (null order)
+    acc
+    (let* ((bn (car order)) (b (xa-be-leaf-rw-blk ref bn)))
+      (xa-be-leaf-rw-excl-blks ref (cdr order) (if (xa-be-leaf-rw-r8ncro-excl-blk-p b) (put acc bn t) acc)))))
+;; Propagate `"r8ncro-excl"` across a block split (`bn` -> prefix `bn` + continuation `cn` in `R9g`/`R5aloop`/`R17`).
+(def xa-be-leaf-rw-excl-split (ref bn cn)
+  (let ((ex (get ref "r8ncro-excl")))
+    (if (not (and (mapp ex) (get ex bn)))
+      ref
+      (let* ((bk (xa-be-leaf-rw-r8ncro-excl-blk-p (xa-be-leaf-rw-blk ref bn)))
+             (ck (xa-be-leaf-rw-r8ncro-excl-blk-p (xa-be-leaf-rw-blk ref cn))))
+        (put ref "r8ncro-excl" (put (put ex bn (if bk t nil)) cn (if (or ck (not bk)) t nil)))))))
+;; True when any active block name in `ex` (`bn -> t`) has been deleted from `ref`.
+(def xa-be-leaf-rw-excl-missing-p (ref ex)
+  (if (not (mapp ex)) nil (xa-be-leaf-rw-excl-missing-ks ref ex (map-keys ex))))
+(def xa-be-leaf-rw-excl-missing-ks (ref ex ks)
+  (cond ((null ks) nil)
+        ((and (get ex (car ks)) (null (xa-be-leaf-rw-blk ref (car ks)))) t)
+        (t (xa-be-leaf-rw-excl-missing-ks ref ex (cdr ks)))))
+
+;; (R8ncro) Read-only general cold-arm bailout: rewrites a non-entry block `bn` with `wr-touched[bn] == false`
+;; (only pure ALU, constant-offset private stack scratch, and read-only GPR integer loads may precede `bn`; zero
+;; foreign stores, `l.memcpy`, FP ops, `l.popcnt`, unwitnessed divisions, or calls) to `(trap "leaf_bail")` and
+;; records `bn` in `"ro-err-blks"` for per-exit AIR and dual-label MIR 3-state lattice verification. Unconditionally
+;; refuses any block (or pruned dominated subgraph) containing `"div0"`, `rt_div_zero`, or a scalar FFI fallback,
+;; and unions all live excluded block names into `"r8ncro-excl"` so downstream replay/shared-prefix steps reject
+;; any transitive pruning of excluded blocks across resumed rounds.
+(def xa-be-leaf-rw-r8nc-ro (ref bn)
+  (let* ((ord (get ref "order"))
+         (b (if (and (pairp ord) (not (equal bn (car ord)))) (xa-be-leaf-rw-blk ref bn) nil))
+         (tm (if b (xa-be-leaf-rb-term b) nil)))
+    (if (or (null b) (xa-be-leaf-rw-bail-term-p tm) (xa-be-leaf-rw-r8ncro-excl-blk-p b))
+      'fail
+      (let* ((rt (xa-be-leaf-rw-touched-core ref t))
+             (ref1 (car rt)) (wt (cdr rt)))
+        (if (has wt bn)
+          'fail
+          (let* ((ex0 (get ref1 "r8ncro-excl"))
+                 (ex1 (xa-be-leaf-rw-excl-blks ref1 (get ref1 "order") (if (mapp ex0) ex0 (map))))
+                 (r2 (xa-be-leaf-rw-prune
+                       (xa-be-leaf-rw-log
+                         (xa-be-leaf-rw-put-blk ref1
+                           (xa-be-leaf-rb-mk bn (xa-be-leaf-rb-params b) nil (xa-be-leaf-rw-bail-term) (xa-be-leaf-rb-attrs b)))
+                         (list 'R8 bn)))))
+            (if (or (not (xa-be-leaf-rw-has-ret-p r2)) (xa-be-leaf-rw-excl-missing-p r2 ex1))
+              'fail
+              (xa-be-leaf-rw-dirty (put (put r2 "ro-err-blks" (put (get r2 "ro-err-blks") bn t)) "r8ncro-excl" ex1)))))))))
+
 ;;; ============================================================================
 ;;; 6. R17 Checked Borrowed-Slice FFI Call Expansion
 ;;;    (`rt_ffi_crc32c`, `rt_ffi_find_byte`, `rt_ffi_memeq`, `rt_ffi_memset`, `rt_ffi_memcpy`, `rt_ffi_copy_at`)
@@ -1405,7 +1484,7 @@
   (let* ((r1 (xa-be-leaf-rw-put-blk ref (xa-be-leaf-rb-mk bn (xa-be-leaf-rb-params b) (xa-append-fast pre pre-is) pre-tm (xa-be-leaf-rb-attrs b))))
          (pb (xa-be-leaf-rw-r17-put-bs r1 new-blks nil nil))
          (r3 (xa-be-leaf-rw-put-blk (nth 0 pb) (xa-be-leaf-rb-mk jn (list (list dn jty nil)) post (xa-be-leaf-rb-term b) nil)))
-         (r4 (put r3 "order" (xa-be-leaf-rw-splice (get r3 "order") bn (xa-append-fast (cons bn (nth 1 pb)) (list jn))))))
+         (r4 (xa-be-leaf-rw-excl-split (put r3 "order" (xa-be-leaf-rw-splice (get r3 "order") bn (xa-append-fast (cons bn (nth 1 pb)) (list jn)))) bn jn)))
     (xa-be-leaf-rw-dirty (xa-be-leaf-rw-log r4 (list 'R17 bn jn dn (xa-be-leaf-rw-r17-is-effs pre-is nil) (nth 2 pb) bail)))))
 (def xa-be-leaf-rw-r17-put-bs (ref bs nms effs)
   (if (null bs) (list ref (reverse nms) (reverse effs))
