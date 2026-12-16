@@ -409,13 +409,14 @@ xa_be_wasm_resolve_body(Rev, Amap, Thunks, Out) ->
 xa_be_wasm_intrinsic_sigs(M) ->
     _Th1 = M,
     _Th2 = xa_sb_put("rt_wasm_memory_size", ["i64"], _Th1),
-    _Th3 = xa_sb_put("rt_wasm_memory_grow", ["i64"], _Th2),
-    _Th4 = xa_sb_put("rt_wasm_host_write", ["i64"], _Th3),
-    _Th5 = xa_sb_put("rt_wasm_host_read", ["i64"], _Th4),
-    _Th6 = xa_sb_put("rt_wasm_host_exit", nil, _Th5),
-    _Th7 = xa_sb_put("rt_wasm_clock_ns", ["i64"], _Th6),
-    _Th8 = xa_sb_put("rt_wasm_wall_ns", ["i64"], _Th7),
-    xa_sb_put("rt_wasm_stack_trap", nil, _Th8).
+    _Th3 = xa_sb_put("rt_wasm_shadow_avail", ["i64"], _Th2),
+    _Th4 = xa_sb_put("rt_wasm_memory_grow", ["i64"], _Th3),
+    _Th5 = xa_sb_put("rt_wasm_host_write", ["i64"], _Th4),
+    _Th6 = xa_sb_put("rt_wasm_host_read", ["i64"], _Th5),
+    _Th7 = xa_sb_put("rt_wasm_host_exit", nil, _Th6),
+    _Th8 = xa_sb_put("rt_wasm_clock_ns", ["i64"], _Th7),
+    _Th9 = xa_sb_put("rt_wasm_wall_ns", ["i64"], _Th8),
+    xa_sb_put("rt_wasm_stack_trap", nil, _Th9).
 
 %% Wasm emulation of the Linux syscalls the portable runtime issues, plus fail-closed reporting helpers.
 xa_be_wasm_rt_sys_routines() ->
@@ -1852,7 +1853,7 @@ xa_be_wasm_compact_specs() ->
 xa_be_wasm_stub_specs() ->
     xa_append_fast(
         xa_be_wasm_compact_specs(),
-        xa_be_wasm_parse_stubs_str("rt_gc_entry:-:- rt_call_clo:v6p:v rt_call_clo_vec:vv:v rt_sha256_blocks_shani:666:- rt_crc32c_hw:666:6 rt_wasm_memory_size:-:6 rt_wasm_memory_grow:6:6 rt_wasm_host_write:666:6 rt_wasm_host_read:666:6 rt_wasm_host_exit:6:- rt_wasm_clock_ns:6:6 rt_wasm_wall_ns:-:6 rt_sb_longjmp:6:- rt_jit_invoke_tramp:6666666:v rt_clone_thread:6666:6 rt_lib_run_init_on_tc:6:6 rt_wasm_oob_trap:-:- rt_wasm_stack_trap:-:- rt_wasm_reset_state:-:- rt_wasm_restore_state:666666:- rt_wasm_host_return:-:- rt_wasm_sync_memlim:-:- rt_wasm_leaf_cold:3:- ")
+        xa_be_wasm_parse_stubs_str("rt_gc_entry:-:- rt_call_clo:v6p:v rt_call_clo_vec:vv:v rt_sha256_blocks_shani:666:- rt_crc32c_hw:666:6 rt_wasm_memory_size:-:6 rt_wasm_memory_grow:6:6 rt_wasm_host_write:666:6 rt_wasm_host_read:666:6 rt_wasm_host_exit:6:- rt_wasm_clock_ns:6:6 rt_wasm_wall_ns:-:6 rt_sb_longjmp:6:- rt_jit_invoke_tramp:6666666:v rt_clone_thread:6666:6 rt_lib_run_init_on_tc:6:6 rt_wasm_oob_trap:-:- rt_wasm_stack_trap:-:- rt_wasm_reset_state:-:- rt_wasm_restore_state:666666:- rt_wasm_host_return:-:- rt_wasm_sync_memlim:-:- rt_wasm_leaf_cold:3:- rt_wasm_shadow_avail:-:6 ")
     ).
 
 %% Append bytes [lsrc, lsrc+ln) into a capped linear-memory buffer whose i32 length lives at len-addr, optionally NUL-terminating.
@@ -1993,7 +1994,16 @@ xa_be_wasm_stub_body(Nm, Mc) ->
                 nil,
                 [msize(), op(173), i64(16), op(134), i64(4096), op(125), ltee(0), gget(xa_be_wasm_g_memlim()), op(82), nil, lget(0), gset(xa_be_wasm_g_memlim()), xa_be_wasm_sync_lims([1, 2, 4, 8, 16]), end_()]
             )
-        ]), ("rt_wasm_leaf_cold")([nil, xa_be_wasm_leaf_cold_body(Mc)]), else_(xa_be_wasm_compact_stub_body(Nm, Mc))]
+        ]), ("rt_wasm_leaf_cold")([nil, xa_be_wasm_leaf_cold_body(Mc)]), ("rt_wasm_shadow_avail")(begin
+            Soft = xa_be_wasm_shadow_soft_mc(Mc),
+            [
+                [126],
+                xa_be_wasm_asm(
+                    nil,
+                    [gget(xa_be_wasm_g_ssp()), ltee(0), i64(Soft), op(125), i64(0), lget(0), i64(Soft), op(86), select()]
+                )
+            ]
+        end), else_(xa_be_wasm_compact_stub_body(Nm, Mc))]
     ).
 
 %% Body of an outlined bounds-checked address check `(addr: i64) -> i32` for width nb (1/2/4/8/16).

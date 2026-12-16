@@ -333,6 +333,7 @@
 (def xa-be-wasm-intrinsic-sigs (m)
   (->> m
     (xa-sb-put "rt_wasm_memory_size" (list "i64"))
+    (xa-sb-put "rt_wasm_shadow_avail" (list "i64"))
     (xa-sb-put "rt_wasm_memory_grow" (list "i64"))
     (xa-sb-put "rt_wasm_host_write" (list "i64"))
     (xa-sb-put "rt_wasm_host_read" (list "i64"))
@@ -1162,7 +1163,7 @@
 ;; Hand-written wasm stub specs: (name air-param-types air-rets wasm-params wasm-results).
 (def xa-be-wasm-stub-specs ()
   (xa-append-fast (xa-be-wasm-compact-specs)
-    (xa-be-wasm-parse-stubs-str "rt_gc_entry:-:- rt_call_clo:v6p:v rt_call_clo_vec:vv:v rt_sha256_blocks_shani:666:- rt_crc32c_hw:666:6 rt_wasm_memory_size:-:6 rt_wasm_memory_grow:6:6 rt_wasm_host_write:666:6 rt_wasm_host_read:666:6 rt_wasm_host_exit:6:- rt_wasm_clock_ns:6:6 rt_wasm_wall_ns:-:6 rt_sb_longjmp:6:- rt_jit_invoke_tramp:6666666:v rt_clone_thread:6666:6 rt_lib_run_init_on_tc:6:6 rt_wasm_oob_trap:-:- rt_wasm_stack_trap:-:- rt_wasm_reset_state:-:- rt_wasm_restore_state:666666:- rt_wasm_host_return:-:- rt_wasm_sync_memlim:-:- rt_wasm_leaf_cold:3:- ")))
+    (xa-be-wasm-parse-stubs-str "rt_gc_entry:-:- rt_call_clo:v6p:v rt_call_clo_vec:vv:v rt_sha256_blocks_shani:666:- rt_crc32c_hw:666:6 rt_wasm_memory_size:-:6 rt_wasm_memory_grow:6:6 rt_wasm_host_write:666:6 rt_wasm_host_read:666:6 rt_wasm_host_exit:6:- rt_wasm_clock_ns:6:6 rt_wasm_wall_ns:-:6 rt_sb_longjmp:6:- rt_jit_invoke_tramp:6666666:v rt_clone_thread:6666:6 rt_lib_run_init_on_tc:6:6 rt_wasm_oob_trap:-:- rt_wasm_stack_trap:-:- rt_wasm_reset_state:-:- rt_wasm_restore_state:666666:- rt_wasm_host_return:-:- rt_wasm_sync_memlim:-:- rt_wasm_leaf_cold:3:- rt_wasm_shadow_avail:-:6 ")))
 
 ;; Append bytes [lsrc, lsrc+ln) into a capped linear-memory buffer whose i32 length lives at len-addr, optionally NUL-terminating.
 (def xa-be-wasm-buf-append (buf cap len-addr lsrc ln lt nul-term-p acc)
@@ -1318,6 +1319,15 @@
            (gget (xa-be-wasm-g-memlim)) (op 82)
            (if 64) (lget 0) (gset (xa-be-wasm-g-memlim)) (xa-be-wasm-sync-lims (list 1 2 4 8 16)) (end))))
       ("rt_wasm_leaf_cold" (list nil (xa-be-wasm-leaf-cold-body mc)))
+      ("rt_wasm_shadow_avail"
+       (let ((soft (xa-be-wasm-shadow-soft-mc mc)))
+         (list (list 126)
+           (xa-be-wasm-asm nil
+             (gget (xa-be-wasm-g-ssp)) (ltee 0)
+             (i64 soft) (op 125)
+             (i64 0)
+             (lget 0) (i64 soft) (op 86)
+             (select)))))
       (else (xa-be-wasm-compact-stub-body nm mc)))))
 
 ;; Body of an outlined bounds-checked address check `(addr: i64) -> i32` for width nb (1/2/4/8/16).

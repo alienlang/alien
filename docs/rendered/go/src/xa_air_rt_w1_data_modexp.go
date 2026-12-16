@@ -1243,6 +1243,48 @@ func xaAirRtW1dModexpEntryRoutines() any {
 	return []any{
 		[]any{
 			alSym("routine"),
+			"rt_w1d_crypto_stk_chk",
+			[]any{[]any{alSym("need"), alSym("i64")}},
+			alSym("->"),
+			nil,
+			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{
+				alSym("impl"),
+				[]any{
+					alSym("wasm32"),
+					[]any{
+						alSym("if"),
+						[]any{alSym("u<="), []any{alSym("call"), "rt_wasm_shadow_avail"}, alSym("need")},
+						[]any{alSym("call-void"), "rt_sb_stack_err"},
+					},
+				},
+				[]any{
+					alSym("portable"),
+					[]any{
+						alSym("let"),
+						[]any{
+							[]any{alSym("slim"), alSym("i64"), []any{alSym("tc-load"), alSym("stack-limit")}},
+							[]any{alSym("fp"), alSym("i64"), []any{alSym("fp-get")}},
+						},
+						[]any{
+							alSym("if"),
+							[]any{
+								alSym("and"),
+								[]any{alSym("!="), alSym("slim"), 0},
+								[]any{
+									alSym("or"),
+									[]any{alSym("u<="), alSym("fp"), alSym("slim")},
+									[]any{alSym("u<="), []any{alSym("-"), alSym("fp"), alSym("slim")}, alSym("need")},
+								},
+							},
+							[]any{alSym("call-void"), "rt_sb_stack_err"},
+						},
+					},
+				},
+			},
+		},
+		[]any{
+			alSym("routine"),
 			"rt_w1d_modexp_raw",
 			[]any{
 				[]any{alSym("ob"), alSym("i64")},
@@ -1252,7 +1294,6 @@ func xaAirRtW1dModexpEntryRoutines() any {
 			},
 			alSym("->"),
 			nil,
-			[]any{alSym("attrs"), alSym("noguard")},
 			[]any{
 				alSym("let*"),
 				[]any{
@@ -1519,7 +1560,7 @@ func xaAirRtW1dModexpEntryRoutines() any {
 			nil,
 			alSym("->"),
 			nil,
-			[]any{alSym("attrs"), alSym("noguard"), alSym("noinline")},
+			[]any{alSym("attrs"), alSym("noinline")},
 			[]any{
 				alSym("let"),
 				[]any{[]any{alSym("buf"), alSym("ptr"), []any{alSym("alloca"), 14336}}},
@@ -1667,6 +1708,7 @@ func xaAirRtW1dModexpEntryRoutines() any {
 							},
 						},
 					},
+					[]any{alSym("call-void"), "rt_w1d_crypto_stk_chk", 18432},
 					[]any{
 						alSym("if"),
 						[]any{alSym("=="), []any{alSym("tc-load"), alSym("sandbox")}, 2},
@@ -3721,7 +3763,7 @@ func xaAirRtW1dP384MulpOps() any {
 			nil,
 			alSym("->"),
 			nil,
-			[]any{alSym("attrs"), alSym("noguard"), alSym("noinline")},
+			[]any{alSym("attrs"), alSym("noinline")},
 			[]any{
 				alSym("let"),
 				[]any{[]any{alSym("buf"), alSym("ptr"), []any{alSym("alloca"), 7168}}},
@@ -4711,6 +4753,11 @@ func xaAirRtW1dEccVmRun() any {
 							[]any{alSym("call-void"), "rt_fatal_str", []any{alSym("data"), "rt_d_ecc_bad"}},
 							[]any{alSym("ret"), 0},
 						},
+					},
+					[]any{
+						alSym("if"),
+						[]any{alSym("<"), alSym("u_lo"), alSym("r_hi")},
+						[]any{alSym("call-void"), "rt_w1d_crypto_stk_chk", 9216},
 					},
 				},
 				[]any{alSym("ret"), 1},
