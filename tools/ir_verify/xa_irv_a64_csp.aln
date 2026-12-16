@@ -606,9 +606,258 @@
                 (map) cands)))
     (if (fx= (map-len next) (map-len cands)) cands (xav-a64-csp-nhr-fix next))))
 
-;; Prepared module of a dump for the csp shard: `(vec 'csp-prep lmod fns nhr legacy-p labels nogc)` with `fns` the parsed
-;; AIR function models by name, `nhr` the no-heap-regs function set, `labels` AIR name -> entry label from the entries'
-;; `(imap (fn NAME))` claims. A nil `lmod` prepares an AIR-free dump.
+;; True when every element of constant vector `v` in `[i, n)` is a tagged fixnum (no heap pointers).
+(def- xav-a64-csp-vec-all-fix-p ((v vec) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (fixnump (at v i))) nil)
+    (t (xav-a64-csp-vec-all-fix-p v (fx+ i 1) n))))
+
+;; Map `data-name -> elem-count` for unique all-fixnum `(data NAME vec #(...))` literals, blacklisting any duplicate `data` name.
+(def- xav-a64-csp-fix-vecs-raw (items) -> map
+  (car (xav-list-fold
+         (lambda ((st pair) it) -> pair
+           (if (and (pairp it) (equal (xav-a64-csp-head it) "data") (fx>= (xav-list-len it) 2))
+             (let* ((nm (xav-a64-csp-atom (nth 1 it)))
+                    (m (car st))
+                    (seen (cdr st)))
+               (cond
+                 ((has seen nm) (cons (if (has m nm) (del m nm) m) seen))
+                 ((and (fx= (xav-list-len it) 4) (equal (xav-a64-csp-atom (nth 2 it)) "vec")
+                       (vecp (nth 3 it)) (xav-a64-csp-vec-all-fix-p (nth 3 it) 0 (vec-len (nth 3 it))))
+                  (cons (put m nm (vec-len (nth 3 it))) (put seen nm t)))
+                 (t (cons m (put seen nm t)))))
+             st))
+         (cons (map) (map)) (if (and (pairp items) (fx>= (xav-list-len items) 0)) items nil))))
+
+;; Return the candidate data name when `af` is a 0-param, 1-block pure getter `(= (v0 val) (h.const (data dn))) (ret v0)`.
+(def- xav-a64-csp-fv-getter-dn ((af vec) (cands map)) -> str
+  (let ((nm (at af 0)))
+    (if (or (not (fx= (xav-list-len (at af 4)) 0)) (not (fx= (at af 6) 1))
+            (member nm '("main" "__main" "__init" "xa-cli-main")))
+      ""
+      (let* ((b (at (at af 10) 0)) (is (at b 3)) (tm (at b 4)))
+        (if (and (pairp is) (null (cdr is)) (pairp tm) (equal (nth 1 tm) "ret")
+                 (fx= (xav-list-len (nth 2 tm)) 1) (symbolp (nth 0 (nth 2 tm))))
+          (let* ((pi (car is)) (ds (nth 0 pi)) (args (nth 2 pi)))
+            (if (and (equal (nth 1 pi) "h.const") (pairp ds) (null (cdr ds)) (pairp (car ds))
+                     (equal (car (car ds)) (str (nth 0 (nth 2 tm)))) (fx= (xav-list-len args) 1)
+                     (pairp (car args)) (equal (xav-a64-csp-head (car args)) "data") (fx= (xav-list-len (car args)) 2))
+              (let ((dn (xav-a64-csp-atom (nth 1 (car args))))) (if (has cands dn) dn ""))
+              ""))
+          "")))))
+
+;; Collect any atom in nested form `x` whose string form is a key of `keys` into `acc`.
+(def- xav-a64-csp-fv-collect-keys (x (keys map) (acc map)) -> map
+  (cond
+    ((pairp x) (xav-a64-csp-fv-collect-keys (cdr x) keys (xav-a64-csp-fv-collect-keys (car x) keys acc)))
+    ((or (symbolp x) (stringp x))
+     (let ((s (xav-a64-csp-atom x))) (if (has keys s) (put acc s t) acc)))
+    (t acc)))
+
+;; Find dead pure 0-arg fixvec getters in `fns` that have zero callers or address references in AIR `fns` and MIR `mir-fns`.
+(def- xav-a64-csp-fv-dead-getters ((fns map) (labels map) (mir-fns list) (cands map)) -> map
+  (let ((gt (map-fold (lambda ((m map) (k str) af) -> map
+                        (let ((dn (xav-a64-csp-fv-getter-dn af cands))) (if (equal dn "") m (put m k dn))))
+              (map) fns)))
+    (if (fx= (map-len gt) 0)
+      (map)
+      (let* ((l2g (map-fold (lambda ((m map) (k str) _dn) -> map
+                              (let ((lb (get-or labels k ""))) (if (equal lb "") m (put m lb k))))
+                    (map) gt))
+             (r1 (map-fold (lambda ((acc map) (k str) af) -> map
+                             (if (has gt k) acc
+                               (xav-list-fold
+                                 (lambda ((m2 map) b) -> map
+                                   (xav-a64-csp-fv-collect-keys (nth 2 (at b 4)) gt
+                                     (xav-list-fold (lambda ((m3 map) pi) -> map (xav-a64-csp-fv-collect-keys (nth 2 pi) gt m3))
+                                       m2 (at b 3))))
+                                 acc (at af 1))))
+                   (map) fns))
+             (r2 (xav-list-fold
+                   (lambda ((acc map) fe) -> map
+                     (if (or (not (pairp fe)) (fx< (xav-list-len fe) 5) (has l2g (str (nth 0 fe))))
+                       acc
+                       (let* ((a1 (xav-list-fold
+                                    (lambda ((m2 map) ins) -> map
+                                      (if (and (pairp ins) (not (eq (car ins) 'lbl)))
+                                        (xav-a64-csp-fv-collect-keys (cdr ins) l2g m2) m2))
+                                    acc (nth 4 fe)))
+                              (jts (if (fx>= (xav-list-len fe) 6) (nth 5 fe) nil)))
+                         (xav-a64-csp-fv-collect-keys jts l2g a1))))
+                   r1 mir-fns)))
+        (map-fold (lambda ((m map) (k str) dn) -> map
+                    (let ((lb (get-or labels k "")))
+                      (if (or (has r1 k) (and (not (equal lb "")) (has r2 lb))) m (put m k dn))))
+          (map) gt)))))
+
+;; Merge candidate data name `dn` into `fvars[v]`, returning `(cons fvars' bad')` (marking conflicts in `bad`).
+(def- xav-a64-csp-fv-bind-var ((v str) (dn str) (fvars map) (bad map)) -> pair
+  (cond
+    ((not (has fvars v)) (cons (put fvars v dn) bad))
+    ((equal (get fvars v) dn) (cons fvars bad))
+    (t (cons fvars (put (put bad dn t) (get fvars v) t)))))
+
+;; True when nested form `x` contains symbol/string atom matching `v`.
+(def- xav-a64-csp-fv-form-uses-var (x (v str)) -> bool
+  (cond
+    ((pairp x) (or (xav-a64-csp-fv-form-uses-var (car x) v) (xav-a64-csp-fv-form-uses-var (cdr x) v)))
+    ((or (symbolp x) (stringp x)) (equal (xav-a64-csp-atom x) v))
+    (t nil)))
+
+;; Seed `fvars` (var -> dn) and immediate `bad` disqualifications for one AIR function `af` against `cands`.
+(def- xav-a64-csp-fv-seed-fn ((af vec) (cands map)) -> pair
+  (xav-list-fold
+    (lambda ((st pair) b) -> pair
+      (let* ((st1 (xav-list-fold
+                    (lambda ((s pair) pi) -> pair
+                      (let* ((ds (nth 0 pi)) (op (nth 1 pi)) (args (nth 2 pi))
+                             (hits (xav-a64-csp-fv-collect-keys args cands (map))))
+                        (if (fx= (map-len hits) 0)
+                          s
+                          (let ((s1 (if (and (or (equal op "h.const") (equal op "l.const-sym") (equal op "l.global"))
+                                             (pairp ds) (null (cdr ds)) (pairp (car ds)) (fx= (map-len hits) 1))
+                                      (xav-a64-csp-fv-bind-var (car (car ds)) (car (map-keys hits)) (car s) (cdr s))
+                                      (cons (car s) (map-fold (lambda ((m map) (k str) _v) -> map (put m k t)) (cdr s) hits)))))
+                            s1))))
+                    st (at b 3)))
+             (thits (xav-a64-csp-fv-collect-keys (nth 2 (at b 4)) cands (map))))
+        (if (fx= (map-len thits) 0)
+          st1
+          (cons (car st1) (map-fold (lambda ((m map) (k str) _v) -> map (put m k t)) (cdr st1) thits)))))
+    (cons (map) (map)) (at af 1)))
+
+;; Propagate `fvars` across copies/refines/selects and block-parameter edges in `af` up to `rem` iterations.
+(def- xav-a64-csp-fv-prop-edges ((ps list) (es list) (fvars map) (bad map)) -> pair
+  (if (or (null ps) (null es))
+    (cons fvars bad)
+    (let* ((a (car es))
+           (an (if (symbolp a) (str a) ""))
+           (st1 (if (and (not (equal an "")) (has fvars an))
+                  (xav-a64-csp-fv-bind-var (car (car ps)) (get fvars an) fvars bad)
+                  (cons fvars bad))))
+      (xav-a64-csp-fv-prop-edges (cdr ps) (cdr es) (car st1) (cdr st1)))))
+
+;; One propagation sweep over `af`'s blocks for `xav-a64-csp-fv-prop-fn`.
+(def- xav-a64-csp-fv-prop-step ((af vec) (fvars map) (bad map) (strict-esc bool)) -> pair
+  (let ((bvec (at af 10)) (succs (at af 7)))
+    (xav-list-fold
+      (lambda ((st pair) b) -> pair
+        (let ((st1 (xav-list-fold
+                     (lambda ((s pair) pi) -> pair
+                       (let* ((ds (nth 0 pi)) (op (nth 1 pi)) (us (xav-a64-csp-uses pi nil))
+                              (prop-op (or (member op '("h.check" "h.refine" "l.copy" "h.copy" "l.mov" "l.select"))
+                                           (and (not strict-esc)
+                                                (member op '("l.cast" "l.val.bits" "l.fix.word" "l.int.to.ptr" "l.ptr.to.int"
+                                                             "l.add" "l.sub" "l.or" "l.and"))))))
+                         (if (and prop-op (pairp ds) (null (cdr ds)) (pairp (car ds)))
+                           (xav-list-fold
+                             (lambda ((s2 pair) (u str)) -> pair
+                               (if (has (car s2) u)
+                                 (xav-a64-csp-fv-bind-var (car (car ds)) (get (car s2) u) (car s2) (cdr s2)) s2))
+                             s us)
+                           s)))
+                     st (at b 3))))
+          (xav-list-fold
+            (lambda ((s pair) e) -> pair
+              (xav-a64-csp-fv-prop-edges (at (at bvec (car e)) 2) (cdr e) (car s) (cdr s)))
+            st1 (at succs (at b 0)))))
+      (cons fvars bad) (at af 1))))
+
+;; Repeat `xav-a64-csp-fv-prop-step` until `fvars` stabilizes (at most `rem` sweeps); fail closed by marking all `cands` bad on exhaustion.
+(def- xav-a64-csp-fv-prop-fn ((af vec) (fvars map) (bad map) (cands map) (strict-esc bool) (rem i64)) -> pair
+  (if (fx<= rem 0)
+    (cons fvars (map-fold (lambda ((m map) (k str) _v) -> map (put m k t)) bad cands))
+    (let ((nx (xav-a64-csp-fv-prop-step af fvars bad strict-esc)))
+      (if (and (fx= (map-len (car nx)) (map-len fvars)) (fx= (map-len (cdr nx)) (map-len bad)))
+        nx
+        (xav-a64-csp-fv-prop-fn af (car nx) (cdr nx) cands strict-esc (fx- rem 1))))))
+
+;; True when using fixvec variable `v` in AIR instruction `pi = (dsts op args clauses)` is provably read-only / non-escaping.
+(def- xav-a64-csp-fv-use-ok-p ((pi list) (v str) (strict-esc bool)) -> bool
+  (let ((op (nth 1 pi)) (args (nth 2 pi)))
+    (cond
+      ((and (equal op "l.load") (fx= (xav-list-len args) 3) (symbolp (nth 1 args)) (equal (str (nth 1 args)) v)
+            (not (xav-a64-csp-fv-form-uses-var (nth 0 args) v)) (not (xav-a64-csp-fv-form-uses-var (nth 2 args) v)))
+       t)
+      ((and (equal op "l.loadx") (fx= (xav-list-len args) 5) (symbolp (nth 1 args)) (equal (str (nth 1 args)) v)
+            (not (xav-a64-csp-fv-form-uses-var (nth 2 args) v)))
+       t)
+      ((and (equal op "call.rt") (equal (xav-a64-csp-callee args) "rt_b_vec_ref") (fx= (xav-list-len args) 3)
+            (symbolp (nth 1 args)) (equal (str (nth 1 args)) v) (not (xav-a64-csp-fv-form-uses-var (nth 2 args) v)))
+       t)
+      ((member op '("h.check" "h.refine" "l.copy" "h.copy" "l.mov")) t)
+      ((and (equal op "l.select") (fx= (xav-list-len args) 3) (not (xav-a64-csp-fv-form-uses-var (nth 0 args) v))) t)
+      ((and (not strict-esc)
+            (or (and (equal op "call.rt") (equal (xav-a64-csp-callee args) "rt_b_cons"))
+                (member op '("l.cast" "l.val.bits" "l.fix.word" "l.int.to.ptr" "l.ptr.to.int" "l.add" "l.sub" "l.or" "l.and"))))
+       t)
+      (t nil))))
+
+;; Whole-module AIR immutability filter: remove any `cands` entry ever stored through or escaping in any AIR function.
+(def- xav-a64-csp-fv-air-filter ((fns map) (cands map) (dead-getters map) (strict-esc bool)) -> map
+  (if (fx= (map-len cands) 0)
+    cands
+    (let ((bad (map-fold
+                 (lambda ((bmap map) (fnm str) af) -> map
+                   (if (has dead-getters fnm)
+                     bmap
+                     (let ((s0 (xav-a64-csp-fv-seed-fn af cands)))
+                       (if (and (fx= (map-len (car s0)) 0) (fx= (map-len (cdr s0)) 0))
+                         bmap
+                         (let* ((sp (xav-a64-csp-fv-prop-fn af (car s0) (cdr s0) cands strict-esc 16))
+                                (fvars (car sp))
+                                (b1 (map-fold (lambda ((m map) (k str) _v) -> map (put m k t)) bmap (cdr sp))))
+                           (xav-list-fold
+                             (lambda ((bm map) blk) -> map
+                               (let* ((bm1 (xav-list-fold
+                                             (lambda ((m2 map) pi) -> map
+                                               (xav-list-fold
+                                                 (lambda ((m3 map) (u str)) -> map
+                                                   (if (and (has fvars u) (not (xav-a64-csp-fv-use-ok-p pi u strict-esc)))
+                                                     (put m3 (get fvars u) t) m3))
+                                                 m2 (xav-a64-csp-uses pi nil)))
+                                             bm (at blk 3)))
+                                      (tm (at blk 4))
+                                      (top (if (pairp tm) (nth 1 tm) "")))
+                                 (if (or (equal top "jump") (and (not strict-esc) (equal top "ret")))
+                                   bm1
+                                   (xav-list-fold
+                                     (lambda ((m2 map) (u str)) -> map (if (has fvars u) (put m2 (get fvars u) t) m2))
+                                     bm1 (xav-a64-csp-uses tm t)))))
+                             b1 (at af 1)))))))
+                 (map) fns)))
+      (if (fx= (map-len bad) 0)
+        cands
+        (map-fold (lambda ((m map) (k str) v) -> map (if (has bad k) m (put m k v))) (map) cands)))))
+
+;; Verified immutable all-fixnum `(data NAME vec #(...))` map for `items` (`strict-esc`: require AIR uses be strictly
+;; `l.load`/`l.loadx`/`rt_b_vec_ref` only; always rejects duplicate `(data ...)` names and any AIR/MIR mutation or MIR leak).
+(def xav-a64-csp-fix-vecs-safe (items (fns map) (labels map) (mir-fns list) (strict-esc bool)) -> map
+  (let ((c0 (xav-a64-csp-fix-vecs-raw items)))
+    (if (fx= (map-len c0) 0)
+      c0
+      (let* ((dg (xav-a64-csp-fv-dead-getters fns labels mir-fns c0))
+             (c1 (xav-a64-csp-fv-air-filter fns c0 dg strict-esc)))
+        (xav-a64-csp-fv-mir-filter mir-fns fns labels c1 dg items strict-esc)))))
+
+;; Shared helper for `xav-a64-gc-add-fixvecs`: verified-immutable `data -> len` map from raw `lmod` + `mir-fns`.
+(def xav-a64-csp-fix-vecs-gc (lmod (mir-fns list)) -> map
+  (let* ((items (if (and (pairp lmod) (pairp (cdr lmod))) (cdr (cdr lmod)) nil))
+         (c0 (xav-a64-csp-fix-vecs-raw items)))
+    (if (fx= (map-len c0) 0)
+      c0
+      (let ((fns (xav-list-fold
+                   (lambda ((m map) it) -> map
+                     (if (and (pairp it) (equal (xav-a64-csp-head it) "func") (fx>= (xav-list-len it) 6))
+                       (let ((af (xav-a64-csp-air-fn it))) (if (vecp af) (put m (at af 0) af) m))
+                       m))
+                   (map) (if (fx>= (xav-list-len items) 0) items nil))))
+        (xav-a64-csp-fix-vecs-safe items fns (xav-a64-csp-labels mir-fns (map)) mir-fns t)))))
+
+;; Prepared module of a dump for the csp shard: `(vec 'csp-prep lmod fns nhr legacy-p labels nogc air-fix fix-vecs)` with
+;; `fns` the parsed AIR function models by name, `nhr` the no-heap-regs function set, `labels` AIR name -> entry label,
+;; and `fix-vecs` the verified-immutable all-fixnum static `(data NAME vec #(...))` map. A nil `lmod` prepares an AIR-free dump.
 (def xav-a64-csp-prep (lmod mir-fns (rt-tbls list)) -> vec
   (let* ((nogc (xav-list-fold (lambda ((m map) s) -> map (put m s t)) (map) (xav-a64-csp-rt-nogc-names)))
          (items (if (and (pairp lmod) (pairp (cdr lmod))) (cdr (cdr lmod)) nil))
@@ -619,11 +868,12 @@
                       (if (vecp af) (put m (at af 0) af) m))
                     m))
                 (map) (if (fx>= (xav-list-len items) 0) items nil)))
+         (labels (xav-a64-csp-labels mir-fns (map)))
          (cands (map-fold (lambda ((m map) (k str) af) -> map
                             (let ((d (xav-a64-csp-nhr-fn-deps af nogc))) (if (null d) m (put m k d))))
                   (map) fns)))
-    (vec 'csp-prep lmod fns (xav-a64-csp-nhr-fix cands) (xav-a64-csp-legacy-p rt-tbls) (xav-a64-csp-labels mir-fns (map))
-         nogc (xav-a64-gc-air-gfp-fixret lmod))))
+    (vec 'csp-prep lmod fns (xav-a64-csp-nhr-fix cands) (xav-a64-csp-legacy-p rt-tbls) labels
+         nogc (xav-a64-gc-air-gfp-fixret lmod) (xav-a64-csp-fix-vecs-safe items fns labels mir-fns t))))
 
 ;; Like xav-a64-csp-prep, recording whether `form` uses a historical `-v1` root under `--legacy-dump`.
 (def xav-a64-csp-prep-form (form lmod mir-fns (rt-tbls list)) -> vec
@@ -1808,20 +2058,37 @@
         ((not (fx= (fxand (xav-a64-gpr-write-mask ins) (xav-bit didx)) 0)) -1)
         (t (xav-a64-bcs-fix-src imap (fx- j 1) lim didx))))))
 
-;; Find sole branch targeting `lbl` in `imap[k..n)` (`-1` if none, `-2` if multiple).
-(def- xav-a64-bcs-sole-br ((imap vec) (k i64) (n i64) (lbl any) (found i64)) -> i64
-  (if (fx>= k n)
-    found
-    (let* ((ins (at imap k)) (op (car ins))
-           (tg (case op ((b b-far) (xav-i1 ins)) ((bcond bcond-far cbz cbnz) (xav-i2 ins)) ((tbz tbnz) (xav-i3 ins)) (else nil))))
-      (if (and (not (null tg)) (equal tg lbl))
-        (if (fx>= found 0) -2 (xav-a64-bcs-sole-br imap (fx+ k 1) n lbl k))
-        (xav-a64-bcs-sole-br imap (fx+ k 1) n lbl found)))))
+;; True when `imap[i..n)` contains any indirect branch `br`.
+(def- xav-a64-bcs-has-br-p ((imap vec) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) nil)
+    ((eq (car (at imap i)) 'br) t)
+    (t (xav-a64-bcs-has-br-p imap (fx+ i 1) n))))
+
+;; True when normalized label `lbl-k` may be entered indirectly via any jump-table slot, `adr-lbl`/`adr-lbl-add`, or an unmatched `br`.
+(def- xav-a64-bcs-ind-hit-p ((imap vec) (lbl-k str) (l2b xai-str-int-map) (ind-blks pair)) -> bool
+  (let ((bi (get-or l2b lbl-k -1)))
+    (or (fx< bi 0)
+        (not (null (member bi (car ind-blks))))
+        (not (null (member bi (cdr ind-blks))))
+        (and (null (cdr ind-blks)) (xav-a64-bcs-has-br-p imap 0 (vec-len imap))))))
+
+;; Find sole branch targeting normalized label `lbl-k` in `imap[k..n)` (`-1` if none, `-2` if multiple or indirectly targeted).
+(def- xav-a64-bcs-sole-br ((imap vec) (k i64) (n i64) (lbl-k str) (found i64) (l2b xai-str-int-map) (ind-blks pair)) -> i64
+  (cond
+    ((and (fx= k 0) (xav-a64-bcs-ind-hit-p imap lbl-k l2b ind-blks)) -2)
+    ((fx>= k n) found)
+    (t
+     (let* ((ins (at imap k)) (op (car ins))
+            (tg (case op ((b b-far) (xav-i1 ins)) ((bcond bcond-far cbz cbnz) (xav-i2 ins)) ((tbz tbnz) (xav-i3 ins)) (else nil))))
+       (if (and (not (null tg)) (equal (str (xav-lbl-key tg)) lbl-k))
+         (if (fx>= found 0) -2 (xav-a64-bcs-sole-br imap (fx+ k 1) n lbl-k k l2b ind-blks))
+         (xav-a64-bcs-sole-br imap (fx+ k 1) n lbl-k found l2b ind-blks))))))
 
 ;; Scan backward `j..lim` for `(cmp-r didx rlen); (bcond "cs" _)` (and optional `+M` high-byte check) proving
 ;; `0 <= didx` and `didx + req < len(rstr)`. `has-lo` tracks `didx < len`, `max-m` tracks proved margin `>= req`.
 (def- xav-a64-bcs-find-chk ((imap vec) (j i64) (lim i64) (didx i64) (rfix i64) (req i64) (lm xai-int-int-map)
-                            (has-lo bool) (max-m i64) (allow-lbl bool)) -> bool
+                            (has-lo bool) (max-m i64) (allow-lbl bool) (l2b xai-str-int-map) (ind-blks pair)) -> bool
   (cond
     ((and has-lo (fx>= max-m req)) t)
     ((fx< j lim) nil)
@@ -1835,12 +2102,12 @@
                        (fx- j 3) (fx- j 2))))
             (cond
               ((and (fx>= sl 0) (equal r1 didx))
-               (xav-a64-bcs-find-chk imap (fx- j 2) lim didx rfix req lm t (if (fx> sl max-m) sl max-m) allow-lbl))
+               (xav-a64-bcs-find-chk imap (fx- j 2) lim didx rfix req lm t (if (fx> sl max-m) sl max-m) allow-lbl l2b ind-blks))
               ((and (fx>= sl 0) (fx>= ak 0) (eq (car (at imap ak)) 'add-i)
                     (equal (xav-i1 (at imap ak)) r1) (equal (xav-i2 (at imap ak)) didx)
                     (fixnump (xav-i3 (at imap ak))) (fx> (xav-i3 (at imap ak)) 0))
                (let ((m1 (fx+ sl (xav-i3 (at imap ak)))))
-                 (xav-a64-bcs-find-chk imap (fx- ak 1) lim didx rfix req lm has-lo (if (fx> m1 max-m) m1 max-m) allow-lbl)))
+                 (xav-a64-bcs-find-chk imap (fx- ak 1) lim didx rfix req lm has-lo (if (fx> m1 max-m) m1 max-m) allow-lbl l2b ind-blks)))
               ((and (fx>= sl 0) (fx>= rfix 0) (fx>= j 3) (eq (car (at imap (fx- j 2))) 'sbfm)
                     (equal (xav-i1 (at imap (fx- j 2))) r1) (equal (xav-i3 (at imap (fx- j 2))) 3)
                     (equal (xav-i4 (at imap (fx- j 2))) 63) (eq (car (at imap (fx- j 3))) 'add-i)
@@ -1848,22 +2115,26 @@
                     (equal (xav-i2 (at imap (fx- j 3))) rfix) (fixnump (xav-i3 (at imap (fx- j 3))))
                     (fx> (xav-i3 (at imap (fx- j 3))) 0) (fx= (fxand (xav-i3 (at imap (fx- j 3))) 7) 0))
                (let ((m1 (fx+ sl (fxshr (xav-i3 (at imap (fx- j 3))) 3))))
-                 (xav-a64-bcs-find-chk imap (fx- j 4) lim didx rfix req lm has-lo (if (fx> m1 max-m) m1 max-m) allow-lbl)))
-              (t (xav-a64-bcs-find-chk imap (fx- j 1) lim didx rfix req lm has-lo max-m allow-lbl)))))
+                 (xav-a64-bcs-find-chk imap (fx- j 4) lim didx rfix req lm has-lo (if (fx> m1 max-m) m1 max-m) allow-lbl l2b ind-blks)))
+              (t (xav-a64-bcs-find-chk imap (fx- j 1) lim didx rfix req lm has-lo max-m allow-lbl l2b ind-blks)))))
          ((and (eq op 'lbl) allow-lbl (fx= req 0))
-          (xav-a64-bcs-find-chk imap (fx- j 1) lim didx rfix req lm has-lo max-m nil))
+          (xav-a64-bcs-find-chk imap (fx- j 1) lim didx rfix req lm has-lo max-m nil l2b ind-blks))
          ((and (eq op 'lbl) allow-lbl (not has-lo) (fx>= max-m req) (fx> j 0)
                (case (car (at imap (fx- j 1))) ((b b-far ret br brk) t) (else nil)))
-          (let ((pj (xav-a64-bcs-sole-br imap 0 (vec-len imap) (xav-i1 ins) -1)))
+          (let ((pj (xav-a64-bcs-sole-br imap 0 (vec-len imap) (str (xav-lbl-key (xav-i1 ins))) -1 l2b ind-blks)))
             (and (fx> pj 0)
-                 (xav-a64-bcs-find-chk imap (fx- pj 1) (if (fx> (fx- pj 12) 0) (fx- pj 12) 0) didx -1 0 lm nil -1 nil))))
+                 (xav-a64-bcs-find-chk imap (fx- pj 1) (if (fx> (fx- pj 12) 0) (fx- pj 12) 0) didx -1 0 lm nil -1 nil l2b ind-blks))))
          ((case op ((lbl bl blr b b-far ret br brk) t) (else nil)) nil)
          ((not (fx= (fxand (xav-a64-gpr-write-mask ins) (xav-bit didx)) 0))
-          (if (and (fx= req 0) (eq op 'add-i) (equal (xav-i1 ins) didx) (fixnump (xav-i2 ins))
-                   (fixnump (xav-i3 ins)) (fx>= (xav-i3 ins) 1) (fx<= (xav-i3 ins) 8))
-            (xav-a64-bcs-find-chk imap (fx- j 1) lim (xav-i2 ins) -1 (xav-i3 ins) lm nil -1 nil)
-            nil))
-         (t (xav-a64-bcs-find-chk imap (fx- j 1) lim didx rfix req lm has-lo max-m allow-lbl)))))))
+          (cond
+            ((and (fx= req 0) (eq op 'mov-rr) (equal (xav-i1 ins) didx) (fixnump (xav-i2 ins))
+                  (fx>= (xav-i2 ins) 0) (fx< (xav-i2 ins) 28))
+             (xav-a64-bcs-find-chk imap (fx- j 1) lim (xav-i2 ins) -1 0 lm has-lo max-m allow-lbl l2b ind-blks))
+            ((and (fx= req 0) (eq op 'add-i) (equal (xav-i1 ins) didx) (fixnump (xav-i2 ins))
+                  (fixnump (xav-i3 ins)) (fx>= (xav-i3 ins) 1) (fx<= (xav-i3 ins) 8))
+             (xav-a64-bcs-find-chk imap (fx- j 1) lim (xav-i2 ins) -1 (xav-i3 ins) lm nil -1 nil l2b ind-blks))
+            (t nil)))
+         (t (xav-a64-bcs-find-chk imap (fx- j 1) lim didx rfix req lm has-lo max-m allow-lbl l2b ind-blks)))))))
 
 ;; Find `(add-i base rstr 13/14)` in `imap[j..lim)` without intervening write to `base` or call, returning `(values pos rstr off)`.
 (def- xav-a64-bcs-find-base ((imap vec) (j i64) (lim i64) (base i64) (w i64)) -> (values i64 i64 i64)
@@ -2051,15 +2322,335 @@
     (t om)))
 
 ;; True when `ins` at `imap[i]` is either an `ro` string load or a verified-AIR-L in-bounds tag-2 string payload read.
-(def xav-a64-sa-str-pay-ld-p ((op sym) (ins list) (imap vec) (i i64) sp-off (xlens xai-str-int-map)) -> bool
+(def xav-a64-sa-str-pay-ld-p ((op sym) (ins list) (imap vec) (i i64) sp-off (xlens xai-str-int-map)
+                              (l2b xai-str-int-map) (ind-blks pair)) -> bool
   (and (or (eq op 'ldr-rb) (eq op 'ldr-rx) (eq op 'ldr-rw) (eq op 'ldr-rh))
        (or (xav-a64-ro-sa-load-ok-p ins sp-off)
            (and (fx> (map-len xlens) 0) (equal (xav-i4 ins) 0)
-                (xav-a64-sa-bc-str-read-p imap i (xav-i2 ins) (xav-i3 ins) (xav-a64-load-width op))))))
+                (xav-a64-sa-bc-str-read-p imap i (xav-i2 ins) (xav-i3 ins) (xav-a64-load-width op) l2b ind-blks)))))
+
+;; Find the single `(lbl Lbody)` immediately above `idx` (within 6 insts, no call/branch/write to `didx`), returning `(values pos lbl)` or `(values -1 nil)`.
+(def- xav-a64-bcs-find-lbl ((imap vec) (j i64) (lim i64) (didx i64))
+  (if (fx< j lim)
+    (values -1 nil)
+    (let* ((ins (at imap j)) (op (car ins)))
+      (cond
+        ((eq op 'lbl) (values j (xav-i1 ins)))
+        ((case op ((bl blr b b-far bcond bcond-far cbz cbnz tbz tbnz ret br brk) t) (else nil)) (values -1 nil))
+        ((not (fx= (fxand (xav-a64-gpr-write-mask ins) (xav-bit didx)) 0)) (values -1 nil))
+        (t (xav-a64-bcs-find-lbl imap (fx- j 1) lim didx))))))
+
+;; True when any instruction in `imap[i..n)` reads `x29` or `sp` (`x31`) as a value operand outside prologue/epilogue
+;; (`stp-pre 29 30 31 _`, `mov-rr 29 31`, `mov-rr 31 29`, `add-i/sub-i 31 31 _`), flag-only compares, or dead trap args.
+(def- xav-a64-bcs-frame-esc-p ((imap vec) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    nil
+    (let* ((ins (at imap i)) (op (car ins)) (vrm (xav-a64-gpr-val-read-mask ins)))
+      (if (fx= (fxand vrm 2684354560) 0)
+        (xav-a64-bcs-frame-esc-p imap (fx+ i 1) n)
+        (let ((safe
+                (or (and (eq op 'stp-pre) (equal (xav-i1 ins) 29) (equal (xav-i2 ins) 30) (equal (xav-i3 ins) 31)
+                         (fx< (fx+ i 1) n) (equal (at imap (fx+ i 1)) '(mov-rr 29 31)))
+                    (equal ins '(mov-rr 29 31))
+                    (equal ins '(mov-rr 31 29))
+                    (and (case op ((add-i sub-i add-i12 sub-i12) t) (else nil)) (equal (xav-i1 ins) 31) (equal (xav-i2 ins) 31))
+                    (case op ((cmp-r cmp-sp cmp-i cmp-i12 cmn-i cmn-i12 ccmp-i
+                               tst-r tst-r-lsl tst-r-lsr tst-r-asr tst-bm tst-bm0) t) (else nil))
+                    (and (eq op 'mov-rr) (equal (xav-i2 ins) 31) (fx< (fx+ i 1) n)
+                         (eq (car (at imap (fx+ i 1))) 'bl) (xav-a64-trap-lbl-p (xav-i1 (at imap (fx+ i 1))))))))
+          (if safe (xav-a64-bcs-frame-esc-p imap (fx+ i 1) n) t))))))
+
+;; True when `ins` may overwrite frame slot `[x29 + off .. x29 + off + 8)` (via `x29` write/overlap or any `sp`-based store).
+(def- xav-a64-bcs-slot-clob-p ((ins list) (off i64)) -> bool
+  (if (not (fx= (fxand (xav-a64-gpr-write-mask ins) 536870912) 0))
+    t
+    (let ((db (xav-a64-dyn-store-base ins)))
+      (if (fx>= db 0)
+        (or (fx= db 29) (fx= db 31))
+        (bind (is-st base lo hi) (xav-a64-store-span ins)
+          (and is-st (or (fx= base 31) (and (fx= base 29) (fx< lo (fx+ off 8)) (fx> hi off)))))))))
+
+;; True when `ins` neither performs an indirect branch/call nor overwrites `rstr` (or `[x29 + ssl]` when `ssl < 0`).
+(def- xav-a64-bcs-bce-rstr-ok-p ((ins list) (rstr i64) (ssl i64)) -> bool
+  (let ((op (car ins)))
+    (and (not (eq op 'br)) (not (eq op 'blr))
+         (if (fx< ssl 0)
+           (not (xav-a64-bcs-slot-clob-p ins ssl))
+           (fx= (fxand (xav-a64-gpr-write-mask ins) (xav-bit rstr)) 0)))))
+
+;; True when every branch in `imap[i..n)` targeting `lbl` originates within one `(lo . hi)` interval in `ranges`.
+(def- xav-a64-bcs-bce-in-ranges-p ((p i64) (ranges list)) -> bool
+  (cond
+    ((null ranges) nil)
+    ((and (fx>= p (car (car ranges))) (fx< p (cdr (car ranges)))) t)
+    (t (xav-a64-bcs-bce-in-ranges-p p (cdr ranges)))))
+
+;; Scan `imap[i..n)` ensuring every branch targeting `lbl` comes from an interval in `ranges` (zero direct/indirect side-entry).
+(def- xav-a64-bcs-bce-lbl-closed-p ((imap vec) (i i64) (n i64) lbl (ranges list) (l2b xai-str-int-map) (ind-blks pair)) -> bool
+  (cond
+    ((and (fx= i 0) (xav-a64-bcs-ind-hit-p imap (str (xav-lbl-key lbl)) l2b ind-blks)) nil)
+    ((fx>= i n) t)
+    (t
+     (let* ((ins (at imap i))
+            (op (car ins))
+            (tg (case op ((b b-far) (xav-i1 ins)) ((bcond bcond-far cbz cbnz) (xav-i2 ins)) ((tbz tbnz) (xav-i3 ins)) (else nil))))
+       (if (and (not (null tg)) (equal tg lbl) (not (xav-a64-bcs-bce-in-ranges-p i ranges)))
+         nil
+         (xav-a64-bcs-bce-lbl-closed-p imap (fx+ i 1) n lbl ranges l2b ind-blks))))))
+
+;; Scan straight-line backward `imap[j..lim)` from `(ldur-x rl oreg 6)` for exact `(mov-rr rstr oreg)` with no label,
+;; call, branch, or intervening write to `rstr` or `oreg`.
+(def- xav-a64-bcs-bce-mov-oreg-p ((imap vec) (j i64) (lim i64) (rstr i64) (oreg i64)) -> bool
+  (if (fx< j lim)
+    nil
+    (let* ((ins (at imap j)) (op (car ins)))
+      (cond
+        ((equal ins (list 'mov-rr rstr oreg)) t)
+        ((case op ((lbl bl blr b b-far bcond bcond-far cbz cbnz tbz tbnz ret br brk) t) (else nil)) nil)
+        ((not (fx= (fxand (xav-a64-gpr-write-mask ins) (fxor (xav-bit rstr) (xav-bit oreg))) 0)) nil)
+        (t (xav-a64-bcs-bce-mov-oreg-p imap (fx- j 1) lim rstr oreg))))))
+
+;; Scan straight-line backward `imap[j..lim)` from `(ldur-x/ldp-off iv-t 29 off)` for an unchanged save of `iv-t` to
+;; `[x29 + off]`, returning the save index or `-1`.
+(def- xav-a64-bcs-bce-find-save ((imap vec) (j i64) (lim i64) (iv-t i64) (off i64) (rstr i64) (ssl i64)) -> i64
+  (if (fx< j lim)
+    -1
+    (let* ((ins (at imap j)) (op (car ins)))
+      (cond
+        ((not (xav-a64-bcs-bce-rstr-ok-p ins rstr ssl)) -1)
+        ((and (or (eq op 'stur-x) (eq op 'str-x)) (equal (xav-i2 ins) 29) (equal (xav-i3 ins) off))
+         (if (equal (xav-i1 ins) iv-t) j -1))
+        ((and (eq op 'stp-off) (equal (xav-i3 ins) 29) (fixnump (xav-i4 ins)))
+         (let ((o0 (fx* 8 (xav-i4 ins))))
+           (cond
+             ((fx= o0 off) (if (equal (xav-i1 ins) iv-t) j -1))
+             ((fx= (fx+ o0 8) off) (if (equal (xav-i2 ins) iv-t) j -1))
+             (t (xav-a64-bcs-bce-find-save imap (fx- j 1) lim iv-t off rstr ssl)))))
+        ((xav-a64-bcs-slot-clob-p ins off) -1)
+        ((case op ((lbl b b-far bcond bcond-far cbz cbnz tbz tbnz ret br brk) t) (else nil)) -1)
+        (t (xav-a64-bcs-bce-find-save imap (fx- j 1) lim iv-t off rstr ssl))))))
+
+;; Scan backward `imap[j..lim)` from a cold backedge's `(add-i iv-t iv-t 8)` to its starting `(lbl Lc)`, ensuring no
+;; fallthrough into `Lc`, no `rstr`/`ssl` write, no `br`/`blr`, and no `iv-t` write except verified spill-across-call.
+(def- xav-a64-bcs-bce-cold-prefix ((imap vec) (j i64) (lim i64) (iv-t i64) (rstr i64) (ssl i64) (fesc bool)) -> i64
+  (if (fx< j lim)
+    -1
+    (let* ((ins (at imap j)) (op (car ins)))
+      (cond
+        ((eq op 'lbl)
+         (if (and (fx>= j 1) (case (car (at imap (fx- j 1))) ((b b-far ret br brk) t) (else nil))) j -1))
+        ((case op ((b b-far ret br brk blr) t) (else nil)) -1)
+        ((not (xav-a64-bcs-bce-rstr-ok-p ins rstr ssl)) -1)
+        ((fx= (fxand (xav-a64-gpr-write-mask ins) (xav-bit iv-t)) 0)
+         (xav-a64-bcs-bce-cold-prefix imap (fx- j 1) lim iv-t rstr ssl fesc))
+        ((and (not fesc) (eq op 'ldur-x) (equal (xav-i1 ins) iv-t) (equal (xav-i2 ins) 29) (fixnump (xav-i3 ins)) (fx< (xav-i3 ins) 0))
+         (let ((sv (xav-a64-bcs-bce-find-save imap (fx- j 1) lim iv-t (xav-i3 ins) rstr ssl)))
+           (if (fx< sv 0) -1 (xav-a64-bcs-bce-cold-prefix imap (fx- sv 1) lim iv-t rstr ssl fesc))))
+        ((and (not fesc) (eq op 'ldp-off) (equal (xav-i3 ins) 29) (fixnump (xav-i4 ins)) (fx< (xav-i4 ins) 0)
+              (or (equal (xav-i1 ins) iv-t) (equal (xav-i2 ins) iv-t)) (not (equal (xav-i1 ins) (xav-i2 ins))))
+         (let* ((o0 (fx* 8 (xav-i4 ins)))
+                (off (if (equal (xav-i1 ins) iv-t) o0 (fx+ o0 8)))
+                (sv (xav-a64-bcs-bce-find-save imap (fx- j 1) lim iv-t off rstr ssl)))
+           (if (fx< sv 0) -1 (xav-a64-bcs-bce-cold-prefix imap (fx- sv 1) lim iv-t rstr ssl fesc))))
+        (t -1)))))
+
+;; Scan straight-line backward `imap[j..lim)` from `(ldur-x iv-t 29 off)` for `(add-i iv-t iv-t 8) (stur-x iv-t 29 off)`
+;; with no `rstr`/`ssl` write or conflicting store to `[x29 + off]`, returning the `add-i` index or `-1`.
+(def- xav-a64-bcs-bce-slot-step ((imap vec) (j i64) (lim i64) (iv-t i64) (off i64) (rstr i64) (ssl i64)) -> i64
+  (if (fx< j lim)
+    -1
+    (let* ((ins (at imap j)) (op (car ins)))
+      (cond
+        ((not (xav-a64-bcs-bce-rstr-ok-p ins rstr ssl)) -1)
+        ((and (or (eq op 'stur-x) (eq op 'str-x)) (equal (xav-i2 ins) 29) (equal (xav-i3 ins) off))
+         (if (and (equal (xav-i1 ins) iv-t) (fx>= j 1) (equal (at imap (fx- j 1)) (list 'add-i iv-t iv-t 8)))
+           (fx- j 1) -1))
+        ((xav-a64-bcs-slot-clob-p ins off) -1)
+        ((case op ((lbl b b-far bcond bcond-far cbz cbnz tbz tbnz ret br brk) t) (else nil)) -1)
+        (t (xav-a64-bcs-bce-slot-step imap (fx- j 1) lim iv-t off rstr ssl))))))
+
+;; Scan backward `imap[j..lim)` from a BCE preheader `(b lhdr)` for an exact straight-line `(ldur-x rl r 6) (cmp-i rl k2)
+;; (bcond "le" _)` (`k <= k2 < 4096`) length guard on `rstr`, straight-line copied `oreg`, or `[x29+ssl]` with `rstr` unwritten.
+(def- xav-a64-bcs-bce-guard-scan ((imap vec) (j i64) (lim i64) (k i64) (rstr i64) (oreg i64) (ssl i64)) -> bool
+  (if (fx< j lim)
+    nil
+    (let* ((ins (at imap j)) (op (car ins)))
+      (cond
+        ((not (xav-a64-bcs-bce-rstr-ok-p ins rstr ssl)) nil)
+        ((and (eq op 'bcond) (equal (xav-i1 ins) "le") (fx>= j 2))
+         (let ((c1 (at imap (fx- j 1))) (c2 (at imap (fx- j 2))))
+           (and (eq (car c1) 'cmp-i) (fixnump (xav-i2 c1)) (fx>= (xav-i2 c1) k) (fx< (xav-i2 c1) 4096)
+                (eq (car c2) 'ldur-x) (equal (xav-i1 c2) (xav-i1 c1)) (equal (xav-i3 c2) 6)
+                (or (fx< ssl 0) (not (equal (xav-i1 c2) rstr)))
+                (if (fx< ssl 0)
+                  (and (fx>= j 3) (equal (at imap (fx- j 3)) (list 'ldur-x (xav-i2 c2) 29 ssl)))
+                  (or (equal (xav-i2 c2) rstr)
+                      (and (fx>= oreg 0) (equal (xav-i2 c2) oreg)
+                           (xav-a64-bcs-bce-mov-oreg-p imap (fx- j 3) (if (fx> (fx- j 12) 0) (fx- j 12) 0) rstr oreg)))))))
+        ((case op ((lbl bl blr b b-far bcond bcond-far cbz cbnz tbz tbnz ret br brk) t) (else nil)) nil)
+        (t (xav-a64-bcs-bce-guard-scan imap (fx- j 1) lim k rstr oreg ssl))))))
+
+;; True when `imap[0..jb)` has a preheader `(movz didx 0 0) ... (b lhdr)` guarded by `(ldur-x rl r 6) (cmp-i rl k2) (bcond "le" _)`.
+(def- xav-a64-bcs-bce-pre-p ((imap vec) (jb i64) (didx i64) (k i64) (rstr i64) (oreg i64) (ssl i64)) -> bool
+  (let* ((n (vec-len imap))
+         (has-z0 (and (fx>= jb 1)
+                      (or (equal (at imap (fx- jb 1)) (list 'movz didx 0 0))
+                          (and (fx>= jb 2) (equal (at imap (fx- jb 2)) (list 'movz didx 0 0))
+                               (let ((m1 (at imap (fx- jb 1))))
+                                 (and (fx= (fxand (xav-a64-gpr-write-mask m1) (xav-bit didx)) 0)
+                                      (xav-a64-bcs-bce-rstr-ok-p m1 rstr ssl)
+                                      (not (case (car m1) ((lbl bl blr b b-far bcond bcond-far cbz cbnz tbz tbnz ret br brk) t) (else nil))))))))))
+    (if (or (not has-z0) (fx>= jb n))
+      nil
+      (xav-a64-bcs-bce-guard-scan imap (fx- jb 1) (if (fx> (fx- jb 8) 0) (fx- jb 8) 0) k rstr oreg ssl))))
+
+;; Scan straight-line backward `imap[j..lim)` from a `bl` (stopping on any label, branch, or write to `iv-t`/`rstr`/`ssl`)
+;; for `(add-i iv-t iv-t 8)`, returning its index or `-1`.
+(def- xav-a64-bcs-bce-cs-step ((imap vec) (j i64) (lim i64) (iv-t i64) (rstr i64) (ssl i64)) -> i64
+  (if (fx< j lim)
+    -1
+    (let* ((ins (at imap j)) (op (car ins)))
+      (cond
+        ((equal ins (list 'add-i iv-t iv-t 8)) j)
+        ((not (xav-a64-bcs-bce-rstr-ok-p ins rstr ssl)) -1)
+        ((case op ((lbl b b-far bcond bcond-far cbz cbnz tbz tbnz ret br brk) t) (else nil)) -1)
+        ((not (fx= (fxand (xav-a64-gpr-write-mask ins) (xav-bit iv-t)) 0)) -1)
+        (t (xav-a64-bcs-bce-cs-step imap (fx- j 1) lim iv-t rstr ssl))))))
+
+;; Verify a cold backedge `(b lhdr)` at `imap[k]` computes `didx = (iv_t + 8) >> 3` from an untouched `iv_t` and `rstr`,
+;; returning `(values c-start step-pos)` for its cold block or `(values -1 -1)`.
+(def- xav-a64-bcs-bce-back-span ((imap vec) (k i64) (didx i64) (iv-t i64) (rstr i64) (ssl i64) (fesc bool)) -> (values i64 i64)
+  (let ((sp (cond
+              ((and (fx>= k 2) (equal (at imap (fx- k 1)) (list 'sbfm didx iv-t 3 63))) (fx- k 2))
+              ((and (fx>= k 3) (equal (at imap (fx- k 1)) (list 'mov-rr didx iv-t))
+                    (equal (at imap (fx- k 2)) (list 'sbfm iv-t iv-t 3 63))) (fx- k 3))
+              ((and (fx>= k 4) (equal (at imap (fx- k 1)) (list 'mov-rr didx iv-t))
+                    (equal (at imap (fx- k 3)) (list 'sbfm iv-t iv-t 3 63))
+                    (let ((m2 (at imap (fx- k 2))))
+                      (and (fx= (fxand (xav-a64-gpr-write-mask m2) (xav-bit iv-t)) 0)
+                           (xav-a64-bcs-bce-rstr-ok-p m2 rstr ssl)
+                           (not (case (car m2) ((lbl bl blr b b-far bcond bcond-far cbz cbnz tbz tbnz ret br brk) t) (else nil))))))
+               (fx- k 4))
+              (t -1))))
+    (if (fx< sp 0)
+      (values -1 -1)
+      (let* ((p (at imap sp))
+             (st-pos (cond
+                       ((equal p (list 'add-i iv-t iv-t 8)) sp)
+                       ((and (fx>= iv-t 19) (fx<= iv-t 25) (eq (car p) 'bl) (xav-a64-bcs-bce-rstr-ok-p p rstr ssl))
+                        (xav-a64-bcs-bce-cs-step imap (fx- sp 1) (if (fx> (fx- sp 24) 0) (fx- sp 24) 0) iv-t rstr ssl))
+                       ((and (not fesc) (eq (car p) 'ldur-x) (equal (xav-i1 p) iv-t) (equal (xav-i2 p) 29)
+                             (fixnump (xav-i3 p)) (fx< (xav-i3 p) 0))
+                        (xav-a64-bcs-bce-slot-step imap (fx- sp 1) (if (fx> (fx- sp 24) 0) (fx- sp 24) 0) iv-t (xav-i3 p) rstr ssl))
+                       (t -1))))
+        (if (fx< st-pos 0)
+          (values -1 -1)
+          (let ((cs (xav-a64-bcs-bce-cold-prefix imap (fx- st-pos 1) (if (fx> (fx- st-pos 120) 0) (fx- st-pos 120) 0) iv-t rstr ssl fesc)))
+            (if (fx< cs 0) (values -1 -1) (values cs st-pos))))))))
+
+;; Scan the inline loop body `imap[p..end)` (`lb-pos + 2 .. bj - 4`): reject any write to `iv-t` (unless exact inline
+;; `(add-i iv-t iv-t 8) (sbfm didx iv-t 3 63) (b lhdr)`), any write to `rstr`/`ssl` (except `jb - 1` reload when `ssl < 0`),
+;; any `br`/`blr`, and any internal label targeted from outside `[lb-pos .. bj]` or any jump table.
+(def- xav-a64-bcs-bce-body-ok-p ((imap vec) (p i64) (end i64) (lb-pos i64) (bj i64) (jb i64) lhdr (didx i64)
+                                 (iv-t i64) (rstr i64) (ssl i64) (l2b xai-str-int-map) (ind-blks pair)) -> bool
+  (if (fx>= p end)
+    t
+    (let* ((ins (at imap p)) (op (car ins)))
+      (cond
+        ((or (eq op 'br) (eq op 'blr)) nil)
+        ((and (eq op 'lbl)
+              (not (xav-a64-bcs-bce-lbl-closed-p imap 0 (vec-len imap) (xav-i1 ins) (list (cons lb-pos bj)) l2b ind-blks)))
+         nil)
+        ((and (not (and (fx< ssl 0) (fx= p (fx- jb 1)))) (not (xav-a64-bcs-bce-rstr-ok-p ins rstr ssl))) nil)
+        ((not (fx= (fxand (xav-a64-gpr-write-mask ins) (xav-bit iv-t)) 0))
+         (if (and (fx< (fx+ p 2) end) (equal ins (list 'add-i iv-t iv-t 8))
+                  (equal (at imap (fx+ p 1)) (list 'sbfm didx iv-t 3 63))
+                  (equal (at imap (fx+ p 2)) (list 'b lhdr)))
+           (xav-a64-bcs-bce-body-ok-p imap (fx+ p 3) end lb-pos bj jb lhdr didx iv-t rstr ssl l2b ind-blks)
+           nil))
+        (t (xav-a64-bcs-bce-body-ok-p imap (fx+ p 1) end lb-pos bj jb lhdr didx iv-t rstr ssl l2b ind-blks))))))
+
+;; Verify every jump into `lhdr` at `lh-pos` initializes `didx = 0` via a BCE preheader or comes from a verified cold
+;; backedge block, and ensure every cold block is entered solely from inside the loop body or another cold block pre-step.
+(def- xav-a64-bcs-bce-edges-ok-p ((imap vec) (k i64) (n i64) lhdr (lh-pos i64) (lb-pos i64) (bj i64) (didx i64) (lim-k i64)
+                                  (rstr i64) (oreg i64) (ssl i64) (iv-t i64) (has-pre bool) (cspans list)
+                                  (l2b xai-str-int-map) (ind-blks pair) (fesc bool)) -> bool
+  (if (fx>= k n)
+    (and has-pre
+         (let ((allowed (cons (cons (fx+ lb-pos 2) (fx- bj 4)) cspans)))
+           (xav-list-fold
+             (lambda ((ok bool) sp) -> bool
+               (and ok (xav-a64-bcs-bce-lbl-closed-p imap 0 n (xav-i1 (at imap (car sp))) allowed l2b ind-blks)))
+             t cspans)))
+    (let* ((ins (at imap k))
+           (op (car ins))
+           (tg (case op ((b b-far) (xav-i1 ins)) ((bcond bcond-far cbz cbnz) (xav-i2 ins)) ((tbz tbnz) (xav-i3 ins)) (else nil))))
+      (cond
+        ((or (null tg) (not (equal tg lhdr)))
+         (xav-a64-bcs-bce-edges-ok-p imap (fx+ k 1) n lhdr lh-pos lb-pos bj didx lim-k rstr oreg ssl iv-t has-pre cspans l2b ind-blks fesc))
+        ((and (eq op 'b) (fx< k lh-pos) (xav-a64-bcs-bce-pre-p imap k didx lim-k rstr oreg ssl))
+         (xav-a64-bcs-bce-edges-ok-p imap (fx+ k 1) n lhdr lh-pos lb-pos bj didx lim-k rstr oreg ssl iv-t t cspans l2b ind-blks fesc))
+        ((and (eq op 'b) (fx>= k (fx+ lb-pos 2)) (fx< k (fx- bj 4)) (fx>= k 2)
+              (equal (at imap (fx- k 1)) (list 'sbfm didx iv-t 3 63))
+              (equal (at imap (fx- k 2)) (list 'add-i iv-t iv-t 8)))
+         (xav-a64-bcs-bce-edges-ok-p imap (fx+ k 1) n lhdr lh-pos lb-pos bj didx lim-k rstr oreg ssl iv-t has-pre cspans l2b ind-blks fesc))
+        ((eq op 'b)
+         (bind (cs stp) (xav-a64-bcs-bce-back-span imap k didx iv-t rstr ssl fesc)
+           (if (fx< cs 0)
+             nil
+             (xav-a64-bcs-bce-edges-ok-p imap (fx+ k 1) n lhdr lh-pos lb-pos bj didx lim-k rstr oreg ssl iv-t has-pre
+               (cons (cons cs stp) cspans) l2b ind-blks fesc))))
+        (t nil)))))
+
+;; True when `ldr-rb` at `imap[idx]` lies in a `-O2` loop-versioned BCE fast loop (`0 <= didx <= K < len(rstr)`)
+;; entered solely via `(lbl lhdr) (cmp-i didx K) (bcond "le" lbody)` with `+1` tagged IV `iv_t = didx << 3`,
+;; `(add-i base rstr 14)` inside the loop body, untouched `rstr`/`iv_t`, and zero direct or jump-table side-entry.
+(def- xav-a64-bcs-bce-loop-p ((imap vec) (idx i64) (jb i64) (didx i64) (rstr i64) (oreg i64) (ssl i64)
+                              (l2b xai-str-int-map) (ind-blks pair)) -> bool
+  (bind (lb-pos lbody) (xav-a64-bcs-find-lbl imap (fx- idx 1) (if (fx> (fx- idx 6) 0) (fx- idx 6) 0) didx)
+    (let ((fesc (xav-a64-bcs-frame-esc-p imap 0 (vec-len imap))))
+      (if (or (and (fx< ssl 0) fesc) (fx< lb-pos 2) (fx<= jb lb-pos) (fx>= jb idx) (fx>= (fx+ lb-pos 1) (vec-len imap))
+              (fx= rstr 18) (fx= rstr didx)
+              (not (case (car (at imap (fx- lb-pos 1))) ((b b-far ret br brk) t) (else nil))))
+        nil
+        (let* ((u (at imap (fx+ lb-pos 1)))
+               (iv-t (if (and (eq (car u) 'ubfm) (equal (xav-i2 u) didx) (equal (xav-i3 u) 61) (equal (xav-i4 u) 60)
+                              (fixnump (xav-i1 u)) (fx>= (xav-i1 u) 0) (fx< (xav-i1 u) 28)
+                              (not (equal (xav-i1 u) 18)) (not (equal (xav-i1 u) didx)) (not (equal (xav-i1 u) rstr)))
+                       (xav-i1 u) -1))
+               (bj (if (fx>= iv-t 0) (xav-a64-bcs-sole-br imap 0 (vec-len imap) (str (xav-lbl-key lbody)) -1 l2b ind-blks) -1)))
+          (if (or (fx< bj 4) (fx<= bj idx) (fx< (fx- bj 4) (fx+ lb-pos 2)))
+            nil
+            (let ((bi (at imap bj)) (ci (at imap (fx- bj 1))) (li (at imap (fx- bj 2))) (fi (at imap (fx- bj 3))))
+              (and (eq (car bi) 'bcond) (equal (xav-i1 bi) "le")
+                   (eq (car ci) 'cmp-i) (equal (xav-i1 ci) didx) (fixnump (xav-i2 ci))
+                   (fx>= (xav-i2 ci) 0) (fx< (xav-i2 ci) 4096)
+                   (eq (car li) 'lbl)
+                   (not (xav-a64-bcs-ind-hit-p imap (str (xav-lbl-key (xav-i1 li))) l2b ind-blks))
+                   (equal fi (list 'sbfm didx iv-t 3 63))
+                   (equal (at imap (fx- bj 4)) (list 'add-i iv-t iv-t 8))
+                   (xav-a64-bcs-bce-body-ok-p imap (fx+ lb-pos 2) (fx- bj 4) lb-pos bj jb (xav-i1 li) didx iv-t rstr ssl l2b ind-blks)
+                   (xav-a64-bcs-bce-edges-ok-p imap 0 (vec-len imap) (xav-i1 li) (fx- bj 2) lb-pos bj didx (xav-i2 ci)
+                     rstr oreg ssl iv-t nil nil l2b ind-blks fesc)))))))))
+
+;; Scan backward `imap[j..lim)` (stopping on any write to `rstr`, label, call, or unconditional transfer) for a direct
+;; `(ldur-x rlen rstr 6)` string-length load into `lm`, so straight-line checks past index 100 are also recognized.
+(def- xav-a64-bcs-local-len ((imap vec) (j i64) (lim i64) (rstr i64) (lm xai-int-int-map)) -> xai-int-int-map
+  (if (fx< j lim)
+    lm
+    (let* ((ins (at imap j)) (op (car ins)))
+      (cond
+        ((and (eq op 'ldur-x) (equal (xav-i2 ins) rstr) (equal (xav-i3 ins) 6)
+              (fixnump (xav-i1 ins)) (fx>= (xav-i1 ins) 0) (fx< (xav-i1 ins) 28) (not (equal (xav-i1 ins) rstr)))
+         (put lm (xav-i1 ins) 0))
+        ((case op ((lbl bl blr b b-far ret br brk) t) (else nil)) lm)
+        ((not (fx= (fxand (xav-a64-gpr-write-mask ins) (xav-bit rstr)) 0)) lm)
+        (t (xav-a64-bcs-local-len imap (fx- j 1) lim rstr lm))))))
 
 ;; True when `(ldr-r{b,h,w,x} d base didx 0)` at `imap[idx]` is a proven in-bounds read of a tag-2 string's UTF-8 payload
 ;; (`base = rstr + 14` with `didx + w - 1 < [rstr + 6]`, or `base = rstr + 13` with `w == 8` and `didx + 6 < [rstr + 6]`).
-(def xav-a64-sa-bc-str-read-p ((imap vec) (idx i64) (base i64) (didx i64) (w i64)) -> bool
+(def xav-a64-sa-bc-str-read-p ((imap vec) (idx i64) (base i64) (didx i64) (w i64)
+                               (l2b xai-str-int-map) (ind-blks pair)) -> bool
   (if (or (fx< idx 3) (fx< base 0) (fx>= base 28) (fx< didx 0) (fx>= didx 30) (fx= base didx))
     nil
     (bind (jb rstr off) (xav-a64-bcs-find-base imap (fx- idx 1) (if (fx> (fx- idx 80) 0) (fx- idx 80) 0) base w)
@@ -2073,12 +2664,13 @@
                (oreg (xav-a64-bcs-orig-reg imap 0 (if (fx< 40 idx) 40 idx) rstr ssl))
                (sp0a (if (fx< ssl 0) (put (map) (fx- 1000 ssl) 1) (put (map) rstr 1)))
                (sp0 (if (fx>= oreg 0) (put sp0a oreg 1) sp0a))
-               (lm (xav-a64-bcs-scan-len imap 0 (if (fx< 100 idx) 100 idx) sp0 (map))))
-          (if (fx= (map-len lm) 0)
-            nil
-            (let ((lim (if (fx> (fx- idx 16) 0) (fx- idx 16) 0))
-                  (rfix (xav-a64-bcs-fix-src imap (fx- idx 1) (if (fx> (fx- idx 16) 0) (fx- idx 16) 0) didx)))
-              (xav-a64-bcs-find-chk imap (fx- idx 1) lim didx rfix req lm nil -1 t))))))))
+               (lm0 (xav-a64-bcs-scan-len imap 0 (if (fx< 256 idx) 256 idx) sp0 (map)))
+               (lm (xav-a64-bcs-local-len imap (fx- jb 1) (if (fx> (fx- jb 12) 0) (fx- jb 12) 0) rstr lm0)))
+          (or (and (fx> (map-len lm) 0)
+                   (let ((lim (if (fx> (fx- idx 16) 0) (fx- idx 16) 0))
+                         (rfix (xav-a64-bcs-fix-src imap (fx- idx 1) (if (fx> (fx- idx 16) 0) (fx- idx 16) 0) didx)))
+                     (xav-a64-bcs-find-chk imap (fx- idx 1) lim didx rfix req lm nil -1 t l2b ind-blks)))
+              (and (fx= req 0) (xav-a64-bcs-bce-loop-p imap idx jb didx rstr oreg ssl l2b ind-blks))))))))
 
 ;; True when an `N=0` AArch64 logical bitmask immediate `(immr, imms)` clears all low 3 bits `(w & 7) == 0`.
 (def xav-a64-gc-bm0-fix-p ((immr i64) (imms i64)) -> bool

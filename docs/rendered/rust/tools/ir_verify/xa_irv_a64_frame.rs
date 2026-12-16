@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 99 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 101 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2858,6 +2858,58 @@ pub fn xav_a64_gc_entry_fix_guards(blks: Val, acc: XaiStrSet) -> XaiStrSet {
         } else {
             acc
         }
+    }
+}
+
+/// Save spilled `500+r` unsigned upper bounds into `7000+off` (`6000..6999`) across `x29` frame stores (`-1000 <= off < 0`).
+pub fn xav_a64_sa_spoff_ub_store(op: Symbol, ins: Vec<Val>, so_in: Val, so_out: Val) -> Val {
+    if so_in.is_none() {
+        so_out
+    } else if ((al_eq(op, sym("stur-x")) || al_eq(op, sym("str-x"))) &&
+        (xav_i2(ins) == 29) &&
+        (xav_i3(ins) < 0) &&
+        (xav_i3(ins) >= -1000) &&
+        al_truthy(&(fixnump(xav_i1(ins)))) &&
+        so_in.contains_key(al_wrap((500 + xav_i1(ins))))) {
+        map_put((if so_out.is_none() { HashMap::new() } else { so_out }), al_wrap((7000 + xav_i3(ins))), so_in.get(al_wrap((500 + xav_i1(ins)))))
+    } else if (al_eq(op, sym("stp-off")) &&
+        (xav_i3(ins) == 29) &&
+        al_truthy(&(fixnump(xav_i4(ins)))) &&
+        (xav_i4(ins) < 0) &&
+        (xav_i4(ins) >= -125)) {
+        let o1 = al_wrap((8 * xav_i4(ins)));
+        let o2 = al_wrap((o1 + 8));
+        let r1 = xav_i1(ins);
+        let r2 = xav_i2(ins);
+        let s1 = if (al_truthy(&(fixnump(r1))) && so_in.contains_key(al_wrap((500 + r1)))) {
+            map_put((if so_out.is_none() { HashMap::new() } else { so_out }), al_wrap((7000 + o1)), so_in.get(al_wrap((500 + r1))))
+        } else {
+            so_out
+        };
+        if (al_truthy(&(fixnump(r2))) && so_in.contains_key(al_wrap((500 + r2)))) {
+            map_put((if s1.is_none() { HashMap::new() } else { s1 }), al_wrap((7000 + o2)), so_in.get(al_wrap((500 + r2))))
+        } else {
+            s1
+        }
+    } else {
+        so_out
+    }
+}
+
+/// Record raw 1-byte unsigned load marker `550+d -> 1` (`0..255`, preserved only across `mov-rr`, cleared on any other op).
+pub fn xav_a64_sa_step_u8idx(op: Symbol, ins: Vec<Val>, so_in: Val, so_out: Val) -> Val {
+    let d = xav_i1(ins);
+    if (!(al_truthy(&(fixnump(d))) && (d >= 0) && (d < 30))) {
+        so_out
+    } else if (al_eq(op, sym("ldr-b")) || al_eq(op, sym("ldur-b")) || al_eq(op, sym("ldr-rb"))) {
+        map_put((if so_out.is_none() { HashMap::new() } else { so_out }), al_wrap((550 + d)), 1)
+    } else if (al_eq(op, sym("mov-rr")) &&
+        (!so_in.is_none()) &&
+        al_truthy(&(fixnump(xav_i2(ins)))) &&
+        so_in.contains_key(al_wrap((550 + xav_i2(ins))))) {
+        map_put((if so_out.is_none() { HashMap::new() } else { so_out }), al_wrap((550 + d)), 1)
+    } else {
+        so_out
     }
 }
 

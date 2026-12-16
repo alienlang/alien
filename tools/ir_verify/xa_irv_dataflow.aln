@@ -2371,6 +2371,8 @@
          (cond
            ((and (fx= imms 63) (fx>= immr 33)) (fxshl 1 (fx- 64 immr)))
            ((and (fx>= imms immr) (fx<= (fx- imms immr) 30)) (fxshl 1 (fx+ (fx- imms immr) 1)))
+           ((and (fx> immr 0) (fx< immr 64) (fx>= imms 0) (fx< imms immr) (fx<= (fx+ (fx- 64 immr) (fx+ imms 1)) 31))
+            (fx+ (fxshl (fx- (fxshl 1 (fx+ imms 1)) 1) (fx- 64 immr)) 1))
            ((and (fx> sub 0) (fx= immr (fx+ imms 1)) (fx>= immr 34) (fx<= immr 63))
             (let* ((sh (fx- 64 immr)) (mx (fx- sub 1)))
               (if (fx<= mx (fxshr 2147483646 sh)) (fxor 2147483648 (fx+ (fxshl mx sh) 1)) 0)))
@@ -2594,34 +2596,20 @@
         (map)
         (xav-a64-xstr-lens-loop mir-fns ro-set dmap fmap (map))))))
 
-;; True when every element of vector `v[i..n)` is a fixnum (`fixnump`).
-(def- xav-a64-fixvec-elems-ok-p ((v vec) (i i64) (n i64)) -> bool
-  (cond
-    ((fx>= i n) t)
-    ((not (fixnump (at v i))) nil)
-    (t (xav-a64-fixvec-elems-ok-p v (fx+ i 1) n))))
-
-;; Collect `(values fixvec-data-names air-fn-map)` from verified AIR-L module items `xs`.
-(def- xav-a64-lmod-fixvecs (xs (fv xai-str-set) (fmap map)) -> (values xai-str-set map)
+;; Collect `air-fn-map` from verified AIR-L module items `xs`.
+(def- xav-a64-lmod-fmap (xs (fmap map)) -> map
   (if (not (pairp xs))
-    (values fv fmap)
+    fmap
     (let ((it (car xs)))
-      (if (pairp it)
-        (let ((tag (xav-air-id (car it))))
-          (cond
-            ((and (equal tag "data") (fx>= (xav-list-len it) 4) (equal (xav-air-id (nth 2 it)) "vec")
-                  (vecp (nth 3 it)) (xav-a64-fixvec-elems-ok-p (nth 3 it) 0 (vec-len (nth 3 it))))
-             (xav-a64-lmod-fixvecs (cdr xs) (put fv (xav-air-id (nth 1 it)) t) fmap))
-            ((and (equal tag "func") (fx>= (xav-list-len it) 5))
-             (xav-a64-lmod-fixvecs (cdr xs) fv (put fmap (xav-air-id (nth 1 it)) it)))
-            (t (xav-a64-lmod-fixvecs (cdr xs) fv fmap))))
-        (xav-a64-lmod-fixvecs (cdr xs) fv fmap)))))
+      (xav-a64-lmod-fmap (cdr xs)
+        (if (and (pairp it) (equal (xav-air-id (car it)) "func") (fx>= (xav-list-len it) 5))
+          (put fmap (xav-air-id (nth 1 it)) it) fmap)))))
 
-;; True when `insts` contains any `(adr-ldr-x _ "xq_*")` literal load.
+;; True when `insts` contains any `(adr-ldr-x/adr-lbl/adr-lbl-add _ "xq_*")` literal reference.
 (def- xav-a64-insts-has-xq-p ((insts list)) -> bool
   (cond
     ((null insts) nil)
-    ((and (pairp (car insts)) (eq (car (car insts)) 'adr-ldr-x)
+    ((and (pairp (car insts)) (or (eq (car (car insts)) 'adr-ldr-x) (eq (car (car insts)) 'adr-lbl) (eq (car (car insts)) 'adr-lbl-add))
           (stringp (xav-i2 (car insts))) (xav-amir-user-ns-p (xav-i2 (car insts)) "xq_"))
      t)
     (t (xav-a64-insts-has-xq-p (cdr insts)))))
@@ -2668,14 +2656,15 @@
             (xav-a64-fxv-loop (cdr fents) fv fmap
               (xav-a64-scan-fxv-fn (nth 4 fe) 0 (cdr (cdr im)) (xav-a64-air-fn-bvecs afn) fv acc))))))))
 
-;; Merge verified all-fixnum quote vector labels (bit 8 = `256`) into `lf` from `lmod` + `-v2` `imap` (no-op without `lmod`).
+;; Merge verified-immutable all-fixnum quote vector labels (bit 8 = `256`) into `lf` from `lmod` + `-v2` `imap`.
 (def xav-a64-gc-add-fixvecs ((mir-fns list) lmod (lf xai-str-int-map)) -> xai-str-int-map
   (if (or (null lmod) (not (pairp lmod)) (not (pairp (cdr lmod))))
     lf
-    (bind (fv fmap) (xav-a64-lmod-fixvecs (cdr (cdr lmod)) (map) (map))
-      (if (fx= (map-len fv) 0)
+    (let ((safe (xav-a64-csp-fix-vecs-gc lmod mir-fns)))
+      (if (fx= (map-len safe) 0)
         lf
-        (let ((found (xav-a64-fxv-loop mir-fns fv fmap (map))))
+        (let* ((fv1 (map-fold (lambda ((m xai-str-set) (k str) _v) -> xai-str-set (put m k t)) (map) safe))
+               (found (xav-a64-fxv-loop mir-fns fv1 (xav-a64-lmod-fmap (cdr (cdr lmod)) (map)) (map))))
           (map-fold (lambda ((m xai-str-int-map) (k str) (v i64)) -> xai-str-int-map
                       (if (fx= v 256) (put m k (fxor (get-or m k 0) 256)) m))
             lf found))))))

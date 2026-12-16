@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 186 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 185 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -4164,6 +4164,12 @@ func xavA64UbndAluVal(op AlSym, ins []any, sub0 int64) int64 {
 			return alWrap(alShl(1, alWrap((64 - immr))))
 		} else if ((imms >= immr) && (alWrap((imms - immr)) <= 30)) {
 			return alWrap(alShl(1, alWrap((alWrap((imms - immr)) + 1))))
+		} else if ((immr > 0) &&
+			(immr < 64) &&
+			(imms >= 0) &&
+			(imms < immr) &&
+			(alWrap((alWrap((64 - immr)) + alWrap((imms + 1)))) <= 31)) {
+			return alWrap((alWrap(alShl(alWrap((alWrap(alShl(1, alWrap((imms + 1)))) - 1)), alWrap((64 - immr)))) + 1))
 		} else if ((sub > 0) && (immr == alWrap((imms + 1))) && (immr >= 34) && (immr <= 63)) {
 			sh := alWrap((64 - immr))
 			mx := alWrap((sub - 1))
@@ -4601,51 +4607,29 @@ func xavA64BuildXstrLens(mirFns []any, lmod any, roSet XaiStrSet) XaiStrIntMap {
 	}
 }
 
-// True when every element of vector `v[i..n)` is a fixnum (`fixnump`).
+// Collect `air-fn-map` from verified AIR-L module items `xs`.
 // local
-func xavA64FixvecElemsOkP(v []any, i int64, n int64) bool {
-	if (i >= n) {
-		return true
-	} else if (!(alTruthy(fixnump(alAt(v, i))))) {
-		return nil
-	} else {
-		return xavA64FixvecElemsOkP(v, alWrap((i + 1)), n)
-	}
-}
-
-// Collect `(values fixvec-data-names air-fn-map)` from verified AIR-L module items `xs`.
-// local
-func xavA64LmodFixvecs(xs any, fv XaiStrSet, fmap map[any]any) (XaiStrSet, map[any]any) {
+func xavA64LmodFmap(xs any, fmap map[any]any) map[any]any {
 	if (!pairp(xs)) {
-		return fv, fmap
+		return fmap
 	} else {
 		it := alHead(xs)
-		if pairp(it) {
-			tag := xavAirId(alHead(it))
-			if (alEqual(tag, "data") &&
-				(xavListLen(it) >= 4) &&
-				alEqual(xavAirId(nth(2, it)), "vec") &&
-				vecp(nth(3, it)) &&
-				alTruthy(xavA64FixvecElemsOkP(nth(3, it), 0, alLen(nth(3, it))))) {
-				return xavA64LmodFixvecs(alTail(xs), alPut(fv, xavAirId(nth(1, it)), true), fmap)
-			} else if (alEqual(tag, "func") && (xavListLen(it) >= 5)) {
-				return xavA64LmodFixvecs(alTail(xs), fv, alPut(fmap, xavAirId(nth(1, it)), it))
-			} else {
-				return xavA64LmodFixvecs(alTail(xs), fv, fmap)
-			}
-		} else {
-			return xavA64LmodFixvecs(alTail(xs), fv, fmap)
-		}
+		return xavA64LmodFmap(
+			alTail(xs),
+			func() any { if (pairp(it) && alEqual(xavAirId(alHead(it)), "func") && (xavListLen(it) >= 5)) { return alPut(fmap, xavAirId(nth(1, it)), it) }; return fmap }(),
+		)
 	}
 }
 
-// True when `insts` contains any `(adr-ldr-x _ "xq_*")` literal load.
+// True when `insts` contains any `(adr-ldr-x/adr-lbl/adr-lbl-add _ "xq_*")` literal reference.
 // local
 func xavA64InstsHasXqP(insts []any) bool {
 	if (insts == nil) {
 		return nil
 	} else if (pairp(alHead(insts)) &&
-		alEq(alHead(alHead(insts)), alSym("adr-ldr-x")) &&
+		(alEq(alHead(alHead(insts)), alSym("adr-ldr-x")) ||
+			alEq(alHead(alHead(insts)), alSym("adr-lbl")) ||
+			alEq(alHead(alHead(insts)), alSym("adr-lbl-add"))) &&
 		stringp(xavI2(alHead(insts))) &&
 		alTruthy(xavAmirUserNsP(xavI2(alHead(insts)), "xq_"))) {
 		return true
@@ -4778,16 +4762,19 @@ func xavA64FxvLoop(fents []any, fv XaiStrSet, fmap map[any]any, acc XaiStrIntMap
 	}
 }
 
-// Merge verified all-fixnum quote vector labels (bit 8 = `256`) into `lf` from `lmod` + `-v2` `imap` (no-op without `lmod`).
+// Merge verified-immutable all-fixnum quote vector labels (bit 8 = `256`) into `lf` from `lmod` + `-v2` `imap`.
 func xavA64GcAddFixvecs(mirFns []any, lmod any, lf XaiStrIntMap) XaiStrIntMap {
 	if ((lmod == nil) || (!pairp(lmod)) || (!pairp(alTail(lmod)))) {
 		return lf
 	} else {
-		fv, fmap := xavA64LmodFixvecs(alTail(alTail(lmod)), map[any]any{}, map[any]any{})
-		if (alLen(fv) == 0) {
+		safe := xavA64CspFixVecsGc(lmod, mirFns)
+		if (alLen(safe) == 0) {
 			return lf
 		} else {
-			found := xavA64FxvLoop(mirFns, fv, fmap, map[any]any{})
+			fv1 := alMapFold(func(m XaiStrSet, k string, _v any) XaiStrSet {
+				return alNarrow[XaiStrSet](alPut(m, k, true))
+			}, map[any]any{}, safe)
+			found := xavA64FxvLoop(mirFns, fv1, xavA64LmodFmap(alTail(alTail(lmod)), map[any]any{}), map[any]any{})
 			return alMapFold(func(m XaiStrIntMap, k string, v int64) XaiStrIntMap {
 				if (v == 256) {
 					return alNarrow[XaiStrIntMap](alPut(m, k, (alMapGetOr(m, k, 0) | 256)))

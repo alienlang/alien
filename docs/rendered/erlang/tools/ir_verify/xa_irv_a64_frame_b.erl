@@ -893,26 +893,30 @@ xav_a64_sa_step_store(Ins, Imap, Idx, P0, P1, P2, P3, P4, P5, Fp0, Fp1, Fph, Spm
     case (Dbase >= 0) of
         true ->
             Didx = xav_a64_dyn_index(Ins),
-            StB = case ((Dbase =:= 31) orelse
+            IsSp = ((Dbase =:= 31) orelse
                 (Dbase =:= 29) orelse
-                (Dbase =:= 28) orelse
-                (not (((Spm bor Tcm) band xav_a64_reg_bit(Dbase, nil)) =:= 0))) of
+                (not ((Spm band xav_a64_reg_bit(Dbase, nil)) =:= 0))),
+            IsTc = ((Dbase =:= 28) orelse (not ((Tcm band xav_a64_reg_bit(Dbase, nil)) =:= 0))),
+            StB = case (al_truthy(IsSp) orelse al_truthy(IsTc)) of
                 true -> 0;
                 false -> xav_a64_p_get(Dbase, P0, P1, P2, P3, P4, P5)
             end,
-            StI = case ((Didx >= 0) andalso (Didx < 30)) of
+            StI0 = case ((Didx >= 0) andalso (Didx < 30)) of
                 true -> xav_a64_p_get(Didx, P0, P1, P2, P3, P4, P5);
                 false -> 0
+            end,
+            StI = case ((not al_truthy(IsSp)) andalso
+                (not al_truthy(IsTc)) andalso
+                (not (SpOff =:= nil orelse SpOff =:= [])) andalso
+                maps:is_key(al_wrap((550 + Didx)), SpOff)) of
+                true -> (StI0 band 1024);
+                false -> StI0
             end,
             StM = (StB bor StI),
             Dp = case al_truthy(xav_a64_fp_store_op_p(Op)) of
                 true -> xav_a64_fp_get(xav_i1(Ins), Fp0, Fp1, Fph);
                 false -> xav_a64_p_get(xav_i1(Ins), P0, P1, P2, P3, P4, P5)
             end,
-            IsSp = ((Dbase =:= 31) orelse
-                (Dbase =:= 29) orelse
-                (not ((Spm band xav_a64_reg_bit(Dbase, nil)) =:= 0))),
-            IsTc = ((Dbase =:= 28) orelse (not ((Tcm band xav_a64_reg_bit(Dbase, nil)) =:= 0))),
             {values, SpSa, case al_truthy(IsSp) of
     true -> (SpUnk bor Dp);
     false -> SpUnk
@@ -1096,7 +1100,13 @@ end bor (case al_truthy(TcP) of
 end bor (case al_truthy(XstrB) of
     true -> 0;
     false -> xav_a64_p_get(B, P0, P1, P2, P3, P4, P5)
-end bor xav_a64_p_get(Di, P0, P1, P2, P3, P4, P5)))), case al_truthy(TcP) of
+end bor begin
+    Dp0 = xav_a64_p_get(Di, P0, P1, P2, P3, P4, P5),
+    case ((not (SpOff =:= nil orelse SpOff =:= [])) andalso maps:is_key(al_wrap((550 + Di)), SpOff)) of
+        true -> (Dp0 band 1024);
+        false -> Dp0
+    end
+end))), case al_truthy(TcP) of
     true -> 4294967296;
     false -> 0
 end};
@@ -2272,10 +2282,15 @@ xav_a64_sa_blk_step(Fctx, S, I, E, P0, P1, P2, P3, P4, P5, Fp0, Fp1, Fph, Spm, T
                     true -> al_put(So1a, 393, D);
                     false -> So1a
                 end,
-                So1b = case ((Op =:= 'mov-rr') andalso (D =:= 1)) of
-                    true -> xav_a64_sa_alu1_spoff(Op, Imap, I, D, Sr, So1r);
-                    false -> So1r
-                end,
+                So1b = xav_a64_sa_step_u8idx(
+                    Op,
+                    Ins,
+                    SpOff,
+                    case ((Op =:= 'mov-rr') andalso (D =:= 1)) of
+                        true -> xav_a64_sa_alu1_spoff(Op, Imap, I, D, Sr, So1r);
+                        false -> So1r
+                    end
+                ),
                 So1 = case al_truthy(IsRo) of
                     true -> xav_a64_sa_step_ro_ubnd(Op, Ins, Imap, I, SpOff, So1b);
                     false -> So1b
@@ -2414,10 +2429,15 @@ xav_a64_sa_blk_step(Fctx, S, I, E, P0, P1, P2, P3, P4, P5, Fp0, Fp1, Fph, Spm, T
                             false -> X0k
                         end,
                         {values, So1a_1, Spm1, Tcm1} = xav_a64_sa_ld_spoff(Op, Ins, D_1, Off, SpOff, Spm1a, Tcm1a, HasWr),
-                        So1_1 = case al_truthy(IsRo) of
-                            true -> xav_a64_sa_step_ro_ubnd(Op, Ins, Imap, I, SpOff, So1a_1);
-                            false -> So1a_1
-                        end,
+                        So1_1 = xav_a64_sa_step_u8idx(
+                            Op,
+                            Ins,
+                            SpOff,
+                            case al_truthy(IsRo) of
+                                true -> xav_a64_sa_step_ro_ubnd(Op, Ins, Imap, I, SpOff, So1a_1);
+                                false -> So1a_1
+                            end
+                        ),
                         {values, V0, Tr} = xav_a64_sa_loadw(
                             xav_i2(Ins),
                             Off,
@@ -2557,7 +2577,12 @@ end),
                     true -> Acc0;
                     false -> al_put(Acc0, 7, (al_at(Acc0, 7) bor 4294967296))
                 end,
-                So1_2 = xav_a64_sa_spoff_store(Op, Ins, SpRel, SpOff, Spm, Tcm, P0, P1, P2, P3, P4, P5),
+                So1_2 = xav_a64_sa_spoff_ub_store(
+                    Op,
+                    Ins,
+                    SpOff,
+                    xav_a64_sa_spoff_store(Op, Ins, SpRel, SpOff, Spm, Tcm, P0, P1, P2, P3, P4, P5)
+                ),
                 xav_a64_sa_blk_step(
                     Fctx,
                     S,
@@ -3080,7 +3105,7 @@ end, 390, al_wrap((xav_i2(Ins) bsl (al_wrap((xav_i3(Ins) * 16)) band 63))));
                     SpRel,
                     SpOff,
                     al_at(Fctx, 6),
-                    xav_a64_sa_str_pay_ld_p(Op, Ins, Imap, I, SpOff, al_at(Fctx, 8))
+                    xav_a64_sa_str_pay_ld_p(Op, Ins, Imap, I, SpOff, al_at(Fctx, 8), al_at(Fctx, 1), al_at(Fctx, 10))
                 ),
                 StM_1 = ((St1_1 band 1023) bor case ((St1_1 band 2048) =:= 0) of
     true -> 0;
@@ -3098,10 +3123,15 @@ end),
                     true -> Acc0_1;
                     false -> al_put(Acc0_1, 7, xav_a64_sa_tr_or(al_at(Acc0_1, 7), TrM))
                 end,
-                So1_7 = case al_truthy(IsRo) of
-                    true -> xav_a64_sa_step_ro_ubnd(Op, Ins, Imap, I, SpOff, al_at(Nv, 15));
-                    false -> al_at(Nv, 15)
-                end,
+                So1_7 = xav_a64_sa_step_u8idx(
+                    Op,
+                    Ins,
+                    SpOff,
+                    case al_truthy(IsRo) of
+                        true -> xav_a64_sa_step_ro_ubnd(Op, Ins, Imap, I, SpOff, al_at(Nv, 15));
+                        false -> al_at(Nv, 15)
+                    end
+                ),
                 Xk1_5 = case ((xav_a64_gpr_write_mask(Ins) band 1) =:= 0) of
                     true -> X0k;
                     false -> -281474976710657
@@ -3684,7 +3714,10 @@ xav_a64_sa_solve(Inq, InM, Cfg, Fctx, Acc, Fuel) ->
                                 end,
                                 F2b = case (al_truthy(IsBc) andalso al_truthy(HasGen) andalso (Bcc =:= "ne")) of
                                     true -> xav_a64_sa_eq_small_clear(F2a, Imap, al_car(Br), al_wrap((al_cdr(Br) - 1)), true);
-                                    false -> F2a
+                                    false -> case (al_truthy(IsBc) andalso al_truthy(member(Bcc, ["cs", "hs", "ae", "hi", "a"]))) of
+                                        true -> xav_a64_sa_ult_small_clear(F2a, Imap, al_car(Br), al_wrap((al_cdr(Br) - 1)));
+                                        false -> F2a
+                                    end
                                 end,
                                 F2 = case (al_truthy(IsBc) andalso al_truthy(HasGen) andalso (Bcc =:= "ne")) of
                                     true -> xav_a64_sa_mark_nt5(F2b, Imap, al_car(Br), al_wrap((al_cdr(Br) - 1)), true);
@@ -3729,7 +3762,10 @@ xav_a64_sa_solve(Inq, InM, Cfg, Fctx, Acc, Fuel) ->
                             end,
                             StTk2 = case (al_truthy(IsBc) andalso al_truthy(HasGen) andalso (Bcc =:= "eq")) of
                                 true -> xav_a64_sa_eq_small_clear(StTk1, Imap, al_car(Br), al_wrap((al_cdr(Br) - 1)), true);
-                                false -> StTk1
+                                false -> case (al_truthy(IsBc) andalso al_truthy(member(Bcc, ["cc", "lo", "b", "ls", "be"]))) of
+                                    true -> xav_a64_sa_ult_small_clear(StTk1, Imap, al_car(Br), al_wrap((al_cdr(Br) - 1)));
+                                    false -> StTk1
+                                end
                             end,
                             StTk3 = case (al_truthy(IsBc) andalso al_truthy(HasGen) andalso (Bcc =:= "eq")) of
                                 true -> xav_a64_sa_mark_nt5(StTk2, Imap, al_car(Br), al_wrap((al_cdr(Br) - 1)), true);
@@ -3785,7 +3821,19 @@ xav_a64_sa_eval_fn(Cfg, Sums, CloGen, CloStin, CloAstin, RetM, HasFp, Xlens, FnF
                 false -> 0
             end,
             Spm0 = xav_a64_spm_pack(536870912, 0, 31, 0, 31),
-            Fctx = al_vec([al_nth(0, Cfg), al_nth(3, Cfg), Sums, CloGen, RetM, CloStin, 0, CloAstin, Xlens, FnFl]),
+            Fctx = al_vec([
+                al_nth(0, Cfg),
+                al_nth(3, Cfg),
+                Sums,
+                CloGen,
+                RetM,
+                CloStin,
+                0,
+                CloAstin,
+                Xlens,
+                FnFl,
+                al_cons(al_nth(4, Cfg), al_at(al_nth(5, Cfg), 0))
+            ]),
             Acc0 = al_vec([0, 0, 0, 0, 0, 0, -281474976710658, 0]),
             Tcm0 = 576460751498117120,
             Res = case (al_nth(2, Cfg) =:= 1) of
@@ -3838,7 +3886,19 @@ xav_a64_sa_eval_fn(Cfg, Sums, CloGen, CloStin, CloAstin, RetM, HasFp, Xlens, FnF
                         (((al_at(Res, 1) bor (al_at(Res, 2) bor (al_at(Res, 3) bor al_at(Res, 4)))) band 550293209600) =:= 0)) of
                         true -> (Thi bor ((Tr0 band 8589934336) bor 2199023255552));
                         false ->
-                            Fctx2 = al_vec([al_nth(0, Cfg), al_nth(3, Cfg), Sums, CloGen, RetM, CloStin, 1, CloAstin, Xlens, FnFl]),
+                            Fctx2 = al_vec([
+                                al_nth(0, Cfg),
+                                al_nth(3, Cfg),
+                                Sums,
+                                CloGen,
+                                RetM,
+                                CloStin,
+                                1,
+                                CloAstin,
+                                Xlens,
+                                FnFl,
+                                al_cons(al_nth(4, Cfg), al_at(al_nth(5, Cfg), 0))
+                            ]),
                             Acc2 = al_vec([0, 0, 0, 0, 0, 0, -281474976710658, 0]),
                             Pr = case (al_nth(2, Cfg) =:= 1) of
                                 true ->
@@ -3891,7 +3951,19 @@ xav_a64_sa_eval_fn(Cfg, Sums, CloGen, CloStin, CloAstin, RetM, HasFp, Xlens, FnF
                     case ((al_at(Res, 5) band 512) =:= 0) of
                         true -> (Tr1 bor 1125899906842624);
                         false ->
-                            Fctx3 = al_vec([al_nth(0, Cfg), al_nth(3, Cfg), Sums, CloGen, RetM, CloStin, 2, CloAstin, Xlens, FnFl]),
+                            Fctx3 = al_vec([
+                                al_nth(0, Cfg),
+                                al_nth(3, Cfg),
+                                Sums,
+                                CloGen,
+                                RetM,
+                                CloStin,
+                                2,
+                                CloAstin,
+                                Xlens,
+                                FnFl,
+                                al_cons(al_nth(4, Cfg), al_at(al_nth(5, Cfg), 0))
+                            ]),
                             Acc3 = al_vec([0, 0, 0, 0, 0, 0, -281474976710658, 0]),
                             Prh = case (al_nth(2, Cfg) =:= 1) of
                                 true ->

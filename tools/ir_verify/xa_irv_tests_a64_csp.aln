@@ -202,7 +202,7 @@
                   '(movz 16 2 0) '(stp-off 19 16 29 -2) '(movz 16 7 0) '(stur-x 16 29 -24)
                   '(adr-ldr-x 0 "xq_r703"))
                 tail
-                '((lbl ".Lskip") (ldur-x 19 29 -16) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))))
+                '((lbl ".Lskip") (movz 0 7 0) (ldur-x 19 29 -16) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))))
          (ni (xav-list-len ins))
          (ci (xav-list-len (append (list 0 0 0 0 0 0 0 0 0) tail))))
     (list 'xa-air-a64-mir-dump-v2 "a64-r703fxv" nil
@@ -211,18 +211,36 @@
         (list 'func (string-to-symbol fname) '((a val) (b val)) '-> '(val) '(attrs)
           '(block entry ((a val) (b val))
             (= (q val) (h.const (data v_r703)))
-            (= (r val) (call.rt (sym rt_b_cons) q b))
+            (= (e val) (l.load (type val) q (i 11)))
+            (= (r val) (call.rt (sym rt_b_cons) e b))
             (ret r))))
       (list (list fname 2 48 t ins nil
               (list 'ev 1
                 (list 'csp-v1 2 7
-                  (list 'imap (list 'fn fname) (list 0 0 'main 8 9) (list 0 1 'main 9 ci) (list 0 2 'main ci ni))
+                  (list 'imap (list 'fn fname) (list 0 0 'main 8 9) (list 0 1 'main 9 (fx- ci 1)) (list 0 2 'main (fx- ci 1) ci) (list 0 3 'main ci ni))
                   (list 'def '("a" ((main -2 0)) "x0") '("b" ((main -2 0)) "x1") '("q" ((main 8 0)) "x0") (list "r" (list (list 'main (fx- ci 1) 0)) "x0"))
                   '(use)
-                  (list 'calls (list (fx- ci 1) '(air 0 1 main) 1)))
+                  (list 'calls (list (fx- ci 1) '(air 0 2 main) 1)))
                 (list 'air-fn fname)
                 '(tier2-v1 (sig (params val val) (rets val) legacy)
                   (layout (0 val gpr 0) (1 val gpr 1)) 0 0 (entry-copy 0 0) (calls))))))))
+
+;; Build a GC-path twin of `xav-a64-r703-fxv-dump` adding a 1-arg companion function that returns `v_r703`,
+;; pinning `strict-esc = t` in `xav-a64-csp-fix-vecs-gc`.
+(def- xav-a64-r703-fxv-gc-esc-dump ((fname str)) -> list
+  (let* ((base (xav-a64-r703-fxv-dump fname
+                 '((ldur-x 2 0 3) (movz 16 0 0) (cmp-r-lsl 16 2 3) (bcond "cs" ".Lskip")
+                   (add-r 16 0 16) (ldur-x 0 16 11) (add-i 19 0 8) (bl "rt_b_cons"))))
+         (lmod (nth 3 base))
+         (mirs (nth 4 base))
+         (esc-air '(func fv_gc_esc ((x val)) -> (val) (attrs)
+                     (block entry ((x val)) (= (v0 val) (h.const (data v_r703))) (ret v0))))
+         (esc-mir (list "xfn_r703_esc" 0 0 nil '((lbl "xfn_r703_esc") (adr-ldr-x 0 "xq_r703") (ret)) nil
+                    '(ev 1 (csp-v1 0 -1 (imap (fn "fv_gc_esc") (0 0 main 1 2) (0 1 main 2 3))
+                             (def ("x" ((main -2 0)) "x0") ("v0" ((main 1 0)) "x0")) (use) (calls))
+                       (air-fn "fv_gc_esc")
+                       (tier2-v1 (sig (params val) (rets val) legacy) (layout (0 val gpr 0)) 0 0 (entry-copy 0 0) (calls))))))
+    (list (nth 0 base) (nth 1 base) (nth 2 base) (append lmod (list esc-air)) (append mirs (list esc-mir)))))
 
 ;; Build an AIR-bound 2-fn `-v2` dump testing GFP `raw-mv` fixnum return propagation into A-CSP (`x23` across safepoint).
 (def- xav-a64-r703-rawmv-dump ((fname str) (nonfix-p bool)) -> list
@@ -1519,19 +1537,546 @@
               '(tier2-v1 (sig (params val val) (rets val) legacy)
                 (layout (0 val gpr 0) (1 val gpr 1)) 0 0 (entry-copy 0 0) (calls)))))))
 
-;; Positive A-CSP fixtures for R1074 (slot-scoped constant edge-rename and empty-range `tj`-clamped watches).
+;; Build an A-CSP dump exercising direct constant `(l.load (type val) fv (i off))` on a 4-element all-fixnum vector,
+;; keeping `ev` live as a `val` in raw slot `-32` across a cold safepoint (legal only when `l.load` proves `ev` is `tag0`).
+(def- xav-a64-csp-fixvec-ld-dump ((fname str) (off i64)) -> list
+  (list 'xa-air-a64-mir-dump-v2 "a64-fixvec-ld" nil
+    (list 'air-module 'm
+      (list 'data 'vec_fv 'vec (vec 1 2 3 4))
+      (list 'func (string-to-symbol fname) '((a val)) '-> '(val) '(attrs)
+        (list 'block 'entry '((a val))
+          '(= (fv val) (h.const (data vec_fv)) (facts (kind vec)))
+          (list '= '(ev val) (list 'l.load '(type val) 'fv (list 'i off)))
+          '(jump bcold))
+        '(block bcold () (attrs cold)
+          (= (r val) (call.rt (sym rt_b_cons) a a))
+          (ret ev))))
+    (list (list fname 2 48 t
+            (list (list 'lbl fname) '(stp-pre 29 30 31 -2) '(mov-rr 29 31) '(sub-i 31 31 48)
+              '(movz 16 2 0) '(stp-off 19 16 29 -2) '(movz 16 7 0) '(stur-x 16 29 -24)
+              '(mov-rr 19 0) '(adr-ldr-x 2 "xq_fv") (list 'ldur-x 0 2 off)
+              '(stur-x 0 29 -32) '(mov-rr 0 19) '(mov-rr 1 19) '(bl "rt_b_cons")
+              '(ldur-x 0 29 -32) '(ldur-x 19 29 -16) '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret))
+            nil
+            (list 'ev 1
+              (list 'csp-v1 2 7
+                (list 'imap (list 'fn fname) '(0 0 main 8 10) '(0 1 main 10 11) '(0 2 main 11 11)
+                      '(1 0 main 11 15) '(1 1 main 15 20))
+                '(def ("a" ((main -2 0)) "x19") ("fv" ((main 9 0)) "x2") ("ev" ((main 10 0)) "x0") ("r" ((main 14 0)) "x0"))
+                '(use) '(calls (14 (air 1 0 main) 1)) '(site 14 (plan ("x0" raw -32))))
+              (list 'air-fn fname)
+              '(tier2-v1 (sig (params val) (rets val) legacy)
+                (layout (0 val gpr 0)) 0 0 (entry-copy 0 0) (calls)))))))
+
+;; Build a 20-block backward AIR chain (`entry -> c19 -> ... -> c0` ending in `l.store`) exhausting the 16-sweep fixvec budget.
+(def- xav-a64-csp-fv-chain20-blks ((k i64) (acc list)) -> list
+  (if (fx< k 0)
+    acc
+    (let ((nm (string-to-symbol (cat "c" (str k))))
+          (pn (string-to-symbol (cat "p" (str k)))))
+      (xav-a64-csp-fv-chain20-blks (fx- k 1)
+        (cons (if (fx= k 0)
+                (list 'block nm (list (list pn 'val)) (list 'l.store '(type val) pn '(i 11) 'a) '(ret a))
+                (list 'block nm (list (list pn 'val)) (list 'jump (string-to-symbol (cat "c" (str (fx- k 1)))) pn)))
+              acc)))))
+
+;; Return `(values extra-air extra-mir)` companion functions for `xav-a64-csp-fixvec-dump` (FPR v16..v31, sp-reload, ret-escape pins).
+(def- xav-a64-csp-fv-extras-c ((mode sym)) -> (values list list)
+  (cond
+    ((eq mode 'mir-v16-bl-leak)
+     (values
+       (list '(func fv_v16_1 ((x val)) -> (val) (attrs)
+                (block entry ((x val)) (= (fv val) (h.const (data vec_fv)) (facts (kind vec)))
+                  (= (r val) (call (sym fv_v16_2) x)) (ret r)))
+             '(func fv_v16_2 ((x val)) -> (val) (attrs) (block entry ((x val)) (ret x))))
+       (list (list "xfn_fv_v16_1" 0 32 t
+               '((lbl "xfn_fv_v16_1") (stp-pre 29 30 31 -2) (mov-rr 29 31)
+                 (adr-ldr-x 16 "xq_fv") (fmov-dx 16 16) (movz 16 7 0)
+                 (bl "xfn_fv_v16_2") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))
+               nil
+               '(ev 1 (csp-v1 0 -1 (imap (fn "fv_v16_1") (0 0 main 3 4) (0 1 main 4 7) (0 2 main 7 10))
+                        (def ("x" ((main -2 0)) "x0") ("fv" ((main 3 0)) "x16") ("r" ((main 6 0)) "x0"))
+                        (use) (calls (6 (air 0 1 main) 0)))
+                  (air-fn "fv_v16_1")
+                  (tier2-v1 (sig (params val) (rets val) legacy) (layout (0 val gpr 0)) 0 0 (entry-copy 0 0) (calls))))
+             (list "xfn_fv_v16_2" 0 0 nil
+               '((lbl "xfn_fv_v16_2") (fmov-xd 16 16) (stur-x 0 16 11) (movz 0 7 0) (ret))
+               nil
+               '(ev 1 (csp-v1 0 -1 (imap (fn "fv_v16_2") (0 0 main 1 5))
+                        (def ("x" ((main -2 0)) "x0")) (use) (calls))
+                  (air-fn "fv_v16_2")
+                  (tier2-v1 (sig (params val) (rets val) legacy) (layout (0 val gpr 0)) 0 0 (entry-copy 0 0) (calls)))))))
+    ((eq mode 'mir-v20-tailb-leak)
+     (values
+       (list '(func fv_v20_1 ((x val)) -> (val) (attrs)
+                (block entry ((x val)) (= (fv val) (h.const (data vec_fv)) (facts (kind vec)))
+                  (tailcall (sym fv_v20_2) x)))
+             '(func fv_v20_2 ((x val)) -> (val) (attrs) (block entry ((x val)) (ret x))))
+       (list (list "xfn_fv_v20_1" 0 0 nil
+               '((lbl "xfn_fv_v20_1") (adr-ldr-x 16 "xq_fv") (fmov-dx 20 16) (movz 16 7 0) (b "xfn_fv_v20_2"))
+               nil
+               '(ev 1 (csp-v1 0 -1 (imap (fn "fv_v20_1") (0 0 main 1 2) (0 1 main 2 5))
+                        (def ("x" ((main -2 0)) "x0") ("fv" ((main 1 0)) "x16")) (use) (calls))
+                  (air-fn "fv_v20_1")
+                  (tier2-v1 (sig (params val) (rets val) legacy) (layout (0 val gpr 0)) 0 0 (entry-copy 0 0) (calls))))
+             (list "xfn_fv_v20_2" 0 0 nil
+               '((lbl "xfn_fv_v20_2") (fmov-xd 16 20) (stur-x 0 16 11) (movz 0 7 0) (ret))
+               nil
+               '(ev 1 (csp-v1 0 -1 (imap (fn "fv_v20_2") (0 0 main 1 5))
+                        (def ("x" ((main -2 0)) "x0")) (use) (calls))
+                  (air-fn "fv_v20_2")
+                  (tier2-v1 (sig (params val) (rets val) legacy) (layout (0 val gpr 0)) 0 0 (entry-copy 0 0) (calls)))))))
+    ((eq mode 'mir-postcall-sp-leak)
+     (values
+       (list '(func fv_sp_post1 ((x val)) -> (val) (attrs)
+                (block entry ((x val)) (= (fv val) (h.const (data vec_fv)) (facts (kind vec)))
+                  (= (r0 val) (call (sym fv_sp_nop) x)) (= (r val) (call.rt (sym rt_b_cons) r0 r0)) (ret r)))
+             '(func fv_sp_nop ((x val)) -> (val) (attrs) (block entry ((x val)) (ret x))))
+       (list (list "xfn_fv_sp_post1" 0 32 t
+               '((lbl "xfn_fv_sp_post1") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)
+                 (adr-ldr-x 16 "xq_fv") (stur-x 16 29 -32) (movz 16 7 0) (bl "xfn_fv_sp_nop")
+                 (ldur-x 0 31 0) (mov-rr 1 0) (bl "rt_b_cons") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))
+               nil
+               '(ev 1 (csp-v1 0 -1 (imap (fn "fv_sp_post1") (0 0 main 4 5) (0 1 main 5 8) (0 2 main 8 11) (0 3 main 11 14))
+                        (def ("x" ((main -2 0)) "x0") ("fv" ((main 4 0)) "x16") ("r0" ((main 7 0)) "x0") ("r" ((main 10 0)) "x0"))
+                        (use) (calls (7 (air 0 1 main) 0) (10 (air 0 2 main) 1)))
+                  (air-fn "fv_sp_post1")
+                  (tier2-v1 (sig (params val) (rets val) legacy) (layout (0 val gpr 0)) 0 0 (entry-copy 0 0) (calls))))
+             (list "xfn_fv_sp_nop" 0 0 nil
+               '((lbl "xfn_fv_sp_nop") (ret))
+               nil
+               '(ev 1 (csp-v1 0 -1 (imap (fn "fv_sp_nop") (0 0 main 1 2))
+                        (def ("x" ((main -2 0)) "x0")) (use) (calls))
+                  (air-fn "fv_sp_nop")
+                  (tier2-v1 (sig (params val) (rets val) legacy) (layout (0 val gpr 0)) 0 0 (entry-copy 0 0) (calls)))))))
+    ((eq mode 'mir-ret-escape)
+     (values
+       (list '(func fv_ret_g ((x val)) -> (val) (attrs)
+                (block entry ((x val)) (= (fv val) (h.const (data vec_fv)) (facts (kind vec))) (ret x)))
+             '(func fv_ret_c ((x val)) -> (val) (attrs)
+                (block entry ((x val)) (= (r val) (call (sym fv_ret_g) x)) (ret r))))
+       (list (list "xfn_fv_ret_g" 0 0 nil
+               '((lbl "xfn_fv_ret_g") (adr-ldr-x 0 "xq_fv") (ret))
+               nil
+               '(ev 1 (csp-v1 0 -1 (imap (fn "fv_ret_g") (0 0 main 1 2) (0 1 main 2 3))
+                        (def ("x" ((main -2 0)) "x0") ("fv" ((main 1 0)) "x0")) (use) (calls))
+                  (air-fn "fv_ret_g")
+                  (tier2-v1 (sig (params val) (rets val) legacy) (layout (0 val gpr 0)) 0 0 (entry-copy 0 0) (calls))))
+             (list "xfn_fv_ret_c" 0 32 t
+               '((lbl "xfn_fv_ret_c") (stp-pre 29 30 31 -2) (mov-rr 29 31)
+                 (bl "xfn_fv_ret_g") (stur-x 0 0 11) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))
+               nil
+               '(ev 1 (csp-v1 0 -1 (imap (fn "fv_ret_c") (0 0 main 3 4) (0 1 main 4 8))
+                        (def ("x" ((main -2 0)) "x0") ("r" ((main 3 0)) "x0")) (use) (calls (3 (air 0 0 main) 0)))
+                  (air-fn "fv_ret_c")
+                  (tier2-v1 (sig (params val) (rets val) legacy) (layout (0 val gpr 0)) 0 0 (entry-copy 0 0) (calls)))))))
+    (t (values nil nil))))
+
+;; Return `(values extra-air extra-mir)` companion functions for `xav-a64-csp-fixvec-dump` (HIGH-1 & MED-1 pins).
+(def- xav-a64-csp-fv-extras-b ((mode sym)) -> (values list list)
+  (cond
+    ((eq mode 'mir-nonx29-store)
+     (values
+       (list '(func fv_nonx29 ((x val)) -> (val) (attrs)
+                (block entry ((x val)) (= (fv val) (h.const (data vec_fv)) (facts (kind vec))) (ret x))))
+       (list (list "xfn_fv_nonx29" 0 32 t
+               '((lbl "xfn_fv_nonx29") (stp-pre 29 30 31 -2) (mov-rr 29 31)
+                 (adr-ldr-x 16 "xq_fv") (stur-x 16 0 11) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))
+               nil
+               '(ev 1 (csp-v1 0 -1 (imap (fn "fv_nonx29") (0 0 main 3 4) (0 1 main 4 8))
+                        (def ("x" ((main -2 0)) "x0") ("fv" ((main 3 0)) "x16")) (use) (calls))
+                  (air-fn "fv_nonx29")
+                  (tier2-v1 (sig (params val) (rets val) legacy) (layout (0 val gpr 0)) 0 0 (entry-copy 0 0) (calls)))))))
+    ((eq mode 'mir-cs-x19-leak)
+     (values
+       (list '(func fv_cs1 ((x val)) -> (val) (attrs)
+                (block entry ((x val)) (= (fv val) (h.const (data vec_fv)) (facts (kind vec)))
+                  (= (r val) (call (sym fv_cs2) x)) (ret r)))
+             '(func fv_cs2 ((x val)) -> (val) (attrs) (block entry ((x val)) (ret x))))
+       (list (list "xfn_fv_cs1" 2 32 t
+               '((lbl "xfn_fv_cs1") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)
+                 (movz 16 2 0) (stp-off 19 16 29 -2) (movz 16 7 0) (stur-x 16 29 -24)
+                 (adr-ldr-x 19 "xq_fv") (bl "xfn_fv_cs2")
+                 (ldur-x 19 29 -16) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))
+               nil
+               '(ev 1 (csp-v1 2 7 (imap (fn "fv_cs1") (0 0 main 8 9) (0 1 main 9 10) (0 2 main 10 14))
+                        (def ("x" ((main -2 0)) "x0") ("fv" ((main 8 0)) "x19") ("r" ((main 9 0)) "x0"))
+                        (use) (calls (9 (air 0 1 main) 0)))
+                  (air-fn "fv_cs1")
+                  (tier2-v1 (sig (params val) (rets val) legacy) (layout (0 val gpr 0)) 0 0 (entry-copy 0 0) (calls))))
+             (list "xfn_fv_cs2" 0 0 nil
+               '((lbl "xfn_fv_cs2") (stur-x 0 19 11) (movz 0 7 0) (ret))
+               nil
+               '(ev 1 (csp-v1 0 -1 (imap (fn "fv_cs2") (0 0 main 1 4))
+                        (def ("x" ((main -2 0)) "x0")) (use) (calls))
+                  (air-fn "fv_cs2")
+                  (tier2-v1 (sig (params val) (rets val) legacy) (layout (0 val gpr 0)) 0 0 (entry-copy 0 0) (calls)))))))
+    ((eq mode 'mir-cs-v8-leak)
+     (values
+       (list '(func fv_v8_1 ((x val)) -> (val) (attrs)
+                (block entry ((x val)) (= (fv val) (h.const (data vec_fv)) (facts (kind vec)))
+                  (= (r val) (call (sym fv_v8_2) x)) (ret r)))
+             '(func fv_v8_2 ((x val)) -> (val) (attrs) (block entry ((x val)) (ret x))))
+       (list (list "xfn_fv_v8_1" 0 32 t
+               '((lbl "xfn_fv_v8_1") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)
+                 (stur-d 8 29 -16) (adr-ldr-x 16 "xq_fv") (fmov-dx 8 16) (movz 16 7 0)
+                 (bl "xfn_fv_v8_2") (ldur-d 8 29 -16) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))
+               nil
+               '(ev 1 (csp-v1 0 -1 (imap (fn "fv_v8_1") (0 0 main 5 6) (0 1 main 6 9) (0 2 main 9 13))
+                        (def ("x" ((main -2 0)) "x0") ("fv" ((main 5 0)) "x16") ("r" ((main 8 0)) "x0"))
+                        (use) (calls (8 (air 0 1 main) 0)))
+                  (air-fn "fv_v8_1")
+                  (tier2-v1 (sig (params val) (rets val) legacy) (layout (0 val gpr 0)) 0 0 (entry-copy 0 0) (calls))))
+             (list "xfn_fv_v8_2" 0 0 nil
+               '((lbl "xfn_fv_v8_2") (fmov-xd 16 8) (stur-x 0 16 11) (movz 0 7 0) (ret))
+               nil
+               '(ev 1 (csp-v1 0 -1 (imap (fn "fv_v8_2") (0 0 main 1 5))
+                        (def ("x" ((main -2 0)) "x0")) (use) (calls))
+                  (air-fn "fv_v8_2")
+                  (tier2-v1 (sig (params val) (rets val) legacy) (layout (0 val gpr 0)) 0 0 (entry-copy 0 0) (calls)))))))
+    ((eq mode 'mir-fp-src-taint)
+     (values
+       (list '(func fv_fpsrc ((x val)) -> (val) (attrs)
+                (block entry ((x val)) (= (fv val) (h.const (data vec_fv)) (facts (kind vec))) (ret x))))
+       (list (list "xfn_fv_fpsrc" 0 32 t
+               '((lbl "xfn_fv_fpsrc") (stp-pre 29 30 31 -2) (mov-rr 29 31)
+                 (adr-ldr-x 2 "xq_fv") (fmov-dx 0 2) (movz 2 7 0) (fmov-xd 6 0) (fmov-dx 0 2) (stur-x 6 0 11)
+                 (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))
+               nil
+               '(ev 1 (csp-v1 0 -1 (imap (fn "fv_fpsrc") (0 0 main 3 4) (0 1 main 4 12))
+                        (def ("x" ((main -2 0)) "x0") ("fv" ((main 3 0)) "x2")) (use) (calls))
+                  (air-fn "fv_fpsrc")
+                  (tier2-v1 (sig (params val) (rets val) legacy) (layout (0 val gpr 0)) 0 0 (entry-copy 0 0) (calls)))))))
+    ((eq mode 'mir-x29-hi-pos)
+     (values
+       (list '(func fv_x29hi ((x val)) -> (val) (attrs)
+                (block entry ((x val)) (= (fv val) (h.const (data vec_fv)) (facts (kind vec))) (ret x))))
+       (list (list "xfn_fv_x29hi" 0 32 t
+               '((lbl "xfn_fv_x29hi") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)
+                 (adr-ldr-x 16 "xq_fv") (stp-off 16 16 29 -1) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))
+               nil
+               '(ev 1 (csp-v1 0 -1 (imap (fn "fv_x29hi") (0 0 main 4 5) (0 1 main 5 9))
+                        (def ("x" ((main -2 0)) "x0") ("fv" ((main 4 0)) "x16")) (use) (calls))
+                  (air-fn "fv_x29hi")
+                  (tier2-v1 (sig (params val) (rets val) legacy) (layout (0 val gpr 0)) 0 0 (entry-copy 0 0) (calls)))))))
+    ((eq mode 'air-chain20)
+     (values
+       (list (append '(func fv_chain20 ((a val)) -> (val) (attrs)
+                        (block entry ((a val)) (= (fv val) (h.const (data vec_fv)) (facts (kind vec))) (jump c19 fv)))
+                     (xav-a64-csp-fv-chain20-blks 19 nil)))
+       nil))
+    (t (xav-a64-csp-fv-extras-c mode))))
+
+;; Return `(values extra-air extra-mir)` companion functions for `xav-a64-csp-fixvec-dump` under `mode`.
+(def- xav-a64-csp-fv-extras ((mode sym)) -> (values list list)
+  (cond
+    ((eq mode 'ok-dead-get)
+     (values
+       (list '(func fv_dead_get () -> (val) (attrs)
+                (block entry () (= (v0 val) (h.const (data vec_fv)) (facts (kind vec))) (ret v0))))
+       (list (list "xfn_fv_dget" 0 0 nil '((lbl "xfn_fv_dget") (adr-ldr-x 0 "xq_fv") (ret)) nil
+               '(ev 1 (csp-v1 0 -1 (imap (fn "fv_dead_get") (0 0 main 1 2) (0 1 main 2 3))
+                        (def ("v0" ((main 1 0)) "x0")) (use) (calls))
+                  (air-fn "fv_dead_get")
+                  (tier2-v1 (sig (params) (rets val) legacy) (layout) 0 0 (entry-copy 0 0) (calls)))))))
+    ((eq mode 'mir-leak)
+     (values
+       (list '(func fv_leaker ((x val)) -> (val) (attrs)
+                (block entry ((x val)) (= (fv val) (h.const (data vec_fv)) (facts (kind vec)))
+                  (= (r val) (call.rt (sym rt_b_cons) x x)) (ret r))))
+       (list (list "xfn_fv_leak" 0 32 t
+               '((lbl "xfn_fv_leak") (stp-pre 29 30 31 -2) (mov-rr 29 31)
+                 (adr-ldr-x 0 "xq_fv") (mov-rr 1 0) (bl "rt_b_cons")
+                 (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))
+               nil
+               '(ev 1 (csp-v1 0 -1 (imap (fn "fv_leaker") (0 0 main 3 4) (0 1 main 4 6) (0 2 main 6 9))
+                        (def ("x" ((main -2 0)) "x0") ("fv" ((main 3 0)) "x0") ("r" ((main 5 0)) "x0"))
+                        (use) (calls (5 (air 0 1 main) 1)))
+                  (air-fn "fv_leaker")
+                  (tier2-v1 (sig (params val) (rets val) legacy) (layout (0 val gpr 0)) 0 0 (entry-copy 0 0) (calls)))))))
+    ((eq mode 'mir-sturd-sp-leak)
+     (values
+       (list '(func fv_spleak ((x val)) -> (val) (attrs)
+                (block entry ((x val)) (= (fv val) (h.const (data vec_fv)) (facts (kind vec))) (ret x))))
+       (list (list "xfn_fv_spleak" 0 32 t
+               '((lbl "xfn_fv_spleak") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16)
+                 (adr-ldr-x 2 "xq_fv") (fmov-dx 0 2) (stur-d 0 31 0) (movz 0 7 0) (fmov-dx 0 0)
+                 (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))
+               nil
+               '(ev 1 (csp-v1 0 -1 (imap (fn "fv_spleak") (0 0 main 4 5) (0 1 main 5 12))
+                        (def ("x" ((main -2 0)) "x0") ("fv" ((main 4 0)) "x2")) (use) (calls))
+                  (air-fn "fv_spleak")
+                  (tier2-v1 (sig (params val) (rets val) legacy) (layout (0 val gpr 0)) 0 0 (entry-copy 0 0) (calls)))))))
+    ((eq mode 'mir-jtbl-leak2)
+     (values
+       (list '(func fv_jtleak ((x val)) -> (val) (attrs)
+                (block entry ((x val)) (= (fv val) (h.const (data vec_fv)) (facts (kind vec)))
+                  (= (r val) (call.rt (sym rt_b_cons) x x)) (ret r))))
+       (list (list "xfn_fv_jtleak" 0 32 t
+               '((lbl "xfn_fv_jtleak") (stp-pre 29 30 31 -2) (mov-rr 29 31)
+                 (adr-ldr-x 2 "xq_fv") (and-bm 6 0 0 0) (adr-lbl 7 "xjtbl_fvl") (ldr-rx 7 7 6 1) (br 7)
+                 (lbl ".Ljl0") (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)
+                 (lbl ".Ljl1") (mov-rr 0 2) (mov-rr 1 2) (bl "rt_b_cons")
+                 (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))
+               '(("xjtbl_fvl" ".Ljl0" ".Ljl1"))
+               '(ev 1 (csp-v1 0 -1 (imap (fn "fv_jtleak") (0 0 main 3 4) (0 1 main 4 17) (0 2 main 17 20))
+                        (def ("x" ((main -2 0)) "x0") ("fv" ((main 3 0)) "x2") ("r" ((main 16 0)) "x0"))
+                        (use) (calls (16 (air 0 1 main) 1)))
+                  (air-fn "fv_jtleak")
+                  (tier2-v1 (sig (params val) (rets val) legacy) (layout (0 val gpr 0)) 0 0 (entry-copy 0 0) (calls)))))))
+    (t (xav-a64-csp-fv-extras-b mode))))
+
+;; Return the entry-block AIR body of `xav-a64-csp-fixvec-dump` for `mode`.
+(def- xav-a64-csp-fv-entry-body ((mode sym)) -> list
+  (cond
+    ((eq mode 'ok-sc8)
+     '((= (fv val) (h.const (data vec_fv)) (facts (kind vec)))
+       (= (i0 i64) (l.add k (i 0))) (= (i1 i64) (l.shl k (i 3)))
+       (= (ln i64) (l.load (type i64) fv (i 3))) (= (c b1) (l.ult i0 ln)) (br c bfast bcold)))
+    ((eq mode 'air-lstore)
+     '((= (fv val) (h.const (data vec_fv)) (facts (kind vec))) (l.store (type val) fv (i 11) a)
+       (= (i0 i64) (l.shl k (i 3))) (= (i1 i64) (l.add i0 (i 8)))
+       (= (ln i64) (l.load (type i64) fv (i 3))) (= (lb i64) (l.shl ln (i 3)))
+       (= (c b1) (l.ult i1 lb)) (br c bfast bcold)))
+    ((eq mode 'air-escape)
+     '((= (fv val) (h.const (data vec_fv)) (facts (kind vec))) (= (esc val) (call.rt (sym rt_b_cons) fv a))
+       (= (i0 i64) (l.shl k (i 3))) (= (i1 i64) (l.add i0 (i 8)))
+       (= (ln i64) (l.load (type i64) fv (i 3))) (= (lb i64) (l.shl ln (i 3)))
+       (= (c b1) (l.ult i1 lb)) (br c bfast bcold)))
+    ((eq mode 'diff-vec)
+     '((= (fv val) (h.const (data vec_fv)) (facts (kind vec))) (= (fv2 val) (h.const (data vec_fv2)) (facts (kind vec)))
+       (= (i0 i64) (l.shl k (i 3))) (= (i1 i64) (l.add i0 (i 8)))
+       (= (ln i64) (l.load (type i64) fv2 (i 3))) (= (lb i64) (l.shl ln (i 3)))
+       (= (c b1) (l.ult i1 lb)) (br c bfast bcold)))
+    ((eq mode 'nonfix-idx)
+     '((= (fv val) (h.const (data vec_fv)) (facts (kind vec)))
+       (= (i0 i64) (l.add k (i 1))) (= (i1 i64) (l.add i0 (i 8)))
+       (= (ln i64) (l.load (type i64) fv (i 3))) (= (lb i64) (l.shl ln (i 3)))
+       (= (c b1) (l.ult i1 lb)) (br c bfast bcold)))
+    ((eq mode 'unalign-x)
+     '((= (fv val) (h.const (data vec_fv)) (facts (kind vec)))
+       (= (i0 i64) (l.shl k (i 3))) (= (i1 i64) (l.add i0 (i 4)))
+       (= (ln i64) (l.load (type i64) fv (i 3))) (= (lb i64) (l.shl ln (i 3)))
+       (= (c b1) (l.ult i1 lb)) (br c bfast bcold)))
+    ((eq mode 'two-pred)
+     '((= (fv val) (h.const (data vec_fv)) (facts (kind vec)))
+       (= (i0 i64) (l.shl k (i 3))) (= (i1 i64) (l.add i0 (i 8)))
+       (= (ln i64) (l.load (type i64) fv (i 3))) (= (lb i64) (l.shl ln (i 3)))
+       (= (c b1) (l.ult i1 lb)) (br c bfast b2)))
+    (t
+     '((= (fv val) (h.const (data vec_fv)) (facts (kind vec)))
+       (= (i0 i64) (l.shl k (i 3))) (= (i1 i64) (l.add i0 (i 8)))
+       (= (ln i64) (l.load (type i64) fv (i 3))) (= (lb i64) (l.shl ln (i 3)))
+       (= (c b1) (l.ult i1 lb)) (br c bfast bcold)))))
+
+;; Build an A-CSP dump exercising an immutable `(data fv vec ...)` diamond (`l.ult`-guarded `l.loadx` + cold
+;; `rt_b_vec_ref` joined into `(v val (fix))`, unboxed via `l.val.bits` and spilled raw across a cold safepoint).
+(def- xav-a64-csp-fixvec-dump ((fname str) (mode sym)) -> list
+  (bind (extra-air extra-mir) (xav-a64-csp-fv-extras mode)
+    (let* ((dv (if (eq mode 'mix) (vec 1 "heap" 3 4) (vec 1 2 3 4)))
+           (lo (cond ((eq mode 'bad-off) 27) ((eq mode 'ok-sc8) 11) ((eq mode 'unalign-x) 15) (t 19)))
+           (sc (if (eq mode 'ok-sc8) 8 1))
+           (datas (cond
+                    ((eq mode 'dup-data) (list '(data vec_fv string "evil") (list 'data 'vec_fv 'vec dv)))
+                    ((eq mode 'diff-vec) (list (list 'data 'vec_fv 'vec dv) (list 'data 'vec_fv2 'vec (vec 1 2 3 4 5 6))))
+                    (t (list (list 'data 'vec_fv 'vec dv)))))
+           (mid-blks (if (eq mode 'two-pred) (list (list 'block 'b2 '() '(br c bfast bcold))) nil))
+           (air-fn (append (list 'func (string-to-symbol fname) '((a val) (k i64)) '-> '(val) '(attrs)
+                             (append '(block entry ((a val) (k i64))) (xav-a64-csp-fv-entry-body mode)))
+                           mid-blks
+                           (list
+                             (list 'block 'bfast '()
+                               (list '= '(e0 val) (list 'l.loadx '(type val) 'fv 'i0 (list 'i sc) (list 'i lo)))
+                               '(jump mrg e0))
+                             '(block bcold () (attrs cold)
+                                (= (kf val) (l.fix.word i1) (attr tag0 t))
+                                (= (e1 val) (call.rt (sym rt_b_vec_ref) fv kf))
+                                (jump mrg e1))
+                             '(block mrg ((ev val (fix))) (attrs cold)
+                                (= (eb i64) (l.val.bits ev))
+                                (= (r val) (call.rt (sym rt_b_cons) a a))
+                                (= (sh i64) (l.shl eb (i 3)))
+                                (= (res val) (l.fix.word sh) (attr tag0 t))
+                                (ret res)))))
+           (mir-pre (list (list 'lbl fname) '(stp-pre 29 30 31 -2) '(mov-rr 29 31) '(sub-i 31 31 48)
+                      '(movz 16 2 0) '(stp-off 19 16 29 -2) '(movz 16 7 0) '(stur-x 16 29 -24)
+                      '(mov-rr 19 0) '(adr-ldr-x 2 "xq_fv")))
+           (mir-mid (cond
+                      ((eq mode 'mir-sturx)
+                       '((stur-x 19 2 11) (ubfm 4 1 61 60) (add-i 3 4 8) (ldur-x 5 2 3) (cmp-r-lsl 3 5 3) (bcond "cs" ".Lcold")))
+                      ((eq mode 'mir-fmov-sturx)
+                       '((fmov-dx 0 2) (fmov-xd 6 0) (stur-x 19 6 11) (ubfm 4 1 61 60) (add-i 3 4 8) (ldur-x 5 2 3) (cmp-r-lsl 3 5 3) (bcond "cs" ".Lcold")))
+                      ((eq mode 'mir-ubfm)
+                       '((ubfm 6 2 0 63) (stur-x 19 6 11) (ubfm 4 1 61 60) (add-i 3 4 8) (ldur-x 5 2 3) (cmp-r-lsl 3 5 3) (bcond "cs" ".Lcold")))
+                      ((eq mode 'mir-eorbm)
+                       '((eor-bm 6 2 0 0) (eor-bm 6 6 0 0) (stur-x 19 6 11) (ubfm 4 1 61 60) (add-i 3 4 8) (ldur-x 5 2 3) (cmp-r-lsl 3 5 3) (bcond "cs" ".Lcold")))
+                      ((eq mode 'mir-mul)
+                       '((movz 7 1 0) (mul 6 2 7) (stur-x 19 6 11) (ubfm 4 1 61 60) (add-i 3 4 8) (ldur-x 5 2 3) (cmp-r-lsl 3 5 3) (bcond "cs" ".Lcold")))
+                      ((eq mode 'mir-vumovs)
+                       '((fmov-dx 0 2) (v-umov-s 6 0 0) (stur-x 19 6 11) (ubfm 4 1 61 60) (add-i 3 4 8) (ldur-x 5 2 3) (cmp-r-lsl 3 5 3) (bcond "cs" ".Lcold")))
+                      ((eq mode 'mir-sturd-sp)
+                       '((fmov-dx 0 2) (stur-d 0 31 0) (ldur-x 6 31 0) (stur-x 19 6 11) (ubfm 4 1 61 60) (add-i 3 4 8) (ldur-x 5 2 3) (cmp-r-lsl 3 5 3) (bcond "cs" ".Lcold")))
+                      ((eq mode 'mir-jtbl-slot2)
+                       '((and-bm 6 1 0 0) (adr-lbl 7 "xjtbl_fv") (ldr-rx 7 7 6 1) (br 7)
+                         (lbl ".Ljt0") (b ".Ljt_ok") (lbl ".Ljt1") (stur-x 19 2 11) (lbl ".Ljt_ok")
+                         (ubfm 4 1 61 60) (add-i 3 4 8) (ldur-x 5 2 3) (cmp-r-lsl 3 5 3) (bcond "cs" ".Lcold")))
+                      ((eq mode 'ok-sc8)
+                       '((mov-rr 4 1) (ubfm 3 1 61 60) (ldur-x 5 2 3) (cmp-r 4 5) (bcond "cs" ".Lcold")))
+                      (t
+                       '((ubfm 4 1 61 60) (add-i 3 4 8) (ldur-x 5 2 3) (cmp-r-lsl 3 5 3) (bcond "cs" ".Lcold")))))
+           (jtbls (if (eq mode 'mir-jtbl-slot2) '(("xjtbl_fv" ".Ljt0" ".Ljt1")) nil))
+           (mir-post (list (list 'add-i 16 2 lo) (list 'ldr-rx 0 16 4 (if (eq mode 'ok-sc8) 1 0)) '(b ".Lmrg")
+                       '(lbl ".Lcold") '(mov-rr 0 2) '(mov-rr 1 3) '(bl "rt_b_vec_ref")
+                       '(lbl ".Lmrg") '(stur-x 0 29 -32) '(mov-rr 0 19) '(mov-rr 1 19) '(bl "rt_b_cons")
+                       '(ldur-x 0 29 -32) '(ubfm 0 0 61 60) '(ldur-x 19 29 -16) '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret)))
+           (insts (append mir-pre (append mir-mid mir-post)))
+           (d (fx- (xav-list-len mir-mid) 5))
+           (c1 (fx+ 21 d))
+           (c2 (fx+ 26 d))
+           (eb-i (cond ((or (eq mode 'air-lstore) (eq mode 'air-escape) (eq mode 'diff-vec)) 1) (t 0)))
+           (b0 (if (eq mode 'two-pred) 2 1))
+           (im (if (eq mode 'ok-sc8)
+                 (list 'imap (list 'fn fname) '(0 0 main 8 10) '(0 1 main 10 11) '(0 2 main 11 12) '(0 3 main 12 13)
+                       '(0 4 main 13 14) '(0 5 main 14 15) '(1 0 main 15 17) '(1 1 main 17 18)
+                       '(2 0 main 18 19) '(2 1 main 19 22) '(2 2 main 22 22) '(3 0 main 22 23) '(3 1 main 23 28)
+                       '(3 2 main 28 29) '(3 3 main 29 29) '(3 4 main 29 33))
+                 (append
+                   (list 'imap (list 'fn fname) (list 0 0 'main 8 (fx+ 10 d)))
+                   (if (fx= eb-i 1) (list (list 0 1 'main (fx+ 10 d) (fx+ 10 d))) nil)
+                   (list (list 0 (fx+ 1 eb-i) 'main (fx+ 10 d) (fx+ 11 d)) (list 0 (fx+ 2 eb-i) 'main (fx+ 11 d) (fx+ 12 d))
+                         (list 0 (fx+ 3 eb-i) 'main (fx+ 12 d) (fx+ 13 d)) (list 0 (fx+ 4 eb-i) 'main (fx+ 13 d) (fx+ 13 d))
+                         (list 0 (fx+ 5 eb-i) 'main (fx+ 13 d) (fx+ 14 d)) (list 0 (fx+ 6 eb-i) 'main (fx+ 14 d) (fx+ 15 d)))
+                   (if (eq mode 'two-pred) (list (list 1 0 'main (fx+ 15 d) (fx+ 15 d))) nil)
+                   (list (list b0 0 'main (fx+ 15 d) (fx+ 17 d)) (list b0 1 'main (fx+ 17 d) (fx+ 18 d))
+                         (list (fx+ b0 1) 0 'main (fx+ 18 d) (fx+ 19 d)) (list (fx+ b0 1) 1 'main (fx+ 19 d) (fx+ 22 d))
+                         (list (fx+ b0 1) 2 'main (fx+ 22 d) (fx+ 22 d)) (list (fx+ b0 2) 0 'main (fx+ 22 d) (fx+ 23 d))
+                         (list (fx+ b0 2) 1 'main (fx+ 23 d) (fx+ 28 d)) (list (fx+ b0 2) 2 'main (fx+ 28 d) (fx+ 29 d))
+                         (list (fx+ b0 2) 3 'main (fx+ 29 d) (fx+ 29 d)) (list (fx+ b0 2) 4 'main (fx+ 29 d) (fx+ 33 d))))))
+           (main-mir
+             (list fname 2 48 t insts jtbls
+               (list 'ev 1
+                 (list 'csp-v1 2 7 im
+                   (list 'def '("a" ((main -2 0)) "x19") '("k" ((main -2 0)) "x1") '("fv" ((main 9 0)) "x2")
+                         (list "i0" (list (list 'main (fx+ 10 d) 0)) "x4") (list "i1" (list (list 'main (fx+ 11 d) 0)) "x3")
+                         (list "ln" (list (list 'main (fx+ 12 d) 0)) "x5") (list "e0" (list (list 'main (fx+ 16 d) 0)) "x0")
+                         '("kf" ((main -1 0)) "=i1") (list "e1" (list (list 'main c1 0)) "x0")
+                         '("ev" ((main -2 0)) "x0") '("eb" ((main -1 0)) "=ev")
+                         (list "r" (list (list 'main c2 0)) "x0") (list "sh" (list (list 'main (fx+ 28 d) 0)) "x0")
+                         '("res" ((main -1 0)) "=sh"))
+                   '(use)
+                   (list 'calls (list c1 (list 'air (fx+ b0 1) 1 'main) 1) (list c2 (list 'air (fx+ b0 2) 1 'main) 1))
+                   (list 'site c1 '(plan)) (list 'site c2 '(plan ("x0" raw -32))))
+                 (list 'air-fn fname)
+                 '(tier2-v1 (sig (params val i64) (rets val) legacy)
+                   (layout (0 val gpr 0) (1 i64 gpr 1)) 0 0 (entry-copy 0 0) (calls))))))
+      (list 'xa-air-a64-mir-dump-v2 "a64-fixvec" nil
+        (append (list 'air-module 'm) (append datas (append extra-air (list air-fn))))
+        (if (eq mode 'mir-x29-hi-pos) (cons main-mir extra-mir) (append extra-mir (list main-mir)))))))
+
+;; Positive A-CSP fixtures (slot-scoped constant edge-rename, empty-range `tj`-clamped watches, and immutable fixvec loads).
 (def- xav-a64-csp-pos-r1074-cases () -> list
   (list
     (list "a64-csp-pos-r1074-const-ren-scoped" nil (xav-a64-csp-r1074-const-ren-dump "xfn_r1074crp" nil))
-    (list "a64-csp-pos-r1074-empty-use-tj-clamp" nil (xav-a64-csp-r1074-tj-clamp-dump "xfn_r1074tjp" nil))))
+    (list "a64-csp-pos-r1074-empty-use-tj-clamp" nil (xav-a64-csp-r1074-tj-clamp-dump "xfn_r1074tjp" nil))
+    (list "a64-csp-pos-fixvec-diamond" nil (xav-a64-csp-fixvec-dump "xfn_fvp1" 'ok))
+    (list "a64-csp-pos-fixvec-loadx-sc8" nil (xav-a64-csp-fixvec-dump "xfn_fvp2" 'ok-sc8))
+    (list "a64-csp-pos-fixvec-dead-getter" nil (xav-a64-csp-fixvec-dump "xfn_fvp3" 'ok-dead-get))
+    (list "a64-csp-pos-fixvec-load-elem0" nil (xav-a64-csp-fixvec-ld-dump "xfn_fvp4" 11))
+    (list "a64-csp-pos-fixvec-load-elem3" nil (xav-a64-csp-fixvec-ld-dump "xfn_fvp5" 35))))
 
-;; Negative A-CSP fixtures for R1074 (val-in-raw-slot still stale and clobbered value before `tj`-clamped watch).
+;; Negative A-CSP fixtures (val-in-raw-slot, clobbered `tj`-clamped watch, and fixvec mutability/guard/alignment pins).
 (def- xav-a64-csp-neg-r1074-cases () -> list
   (list
     (list "a64-csp-neg-r1074-const-ren-val-stale" nil (xav-a64-csp-r1074-const-val-neg "xfn_r1074crn")
       "val x live across a cold safepoint is in no root register or GC slot")
     (list "a64-csp-neg-r1074-empty-use-clob-tj" nil (xav-a64-csp-r1074-tj-clamp-dump "xfn_r1074tjn" t)
-      "no longer held anywhere")))
+      "no longer held anywhere")
+    (list "a64-csp-neg-fixvec-mixed-data" nil (xav-a64-csp-fixvec-dump "xfn_fvn1" 'mix)
+      "x0 read after a safepoint left it stale")
+    (list "a64-csp-neg-fixvec-unguarded-loadx" nil (xav-a64-csp-fixvec-dump "xfn_fvn2" 'bad-off)
+      "x0 read after a safepoint left it stale")
+    (list "a64-csp-neg-fixvec-air-lstore" nil (xav-a64-csp-fixvec-dump "xfn_fvn3" 'air-lstore)
+      "x0 read after a safepoint left it stale")
+    (list "a64-csp-neg-fixvec-air-escape" nil (xav-a64-csp-fixvec-dump "xfn_fvn4" 'air-escape)
+      "x0 read after a safepoint left it stale")
+    (list "a64-csp-neg-fixvec-mir-sturx" nil (xav-a64-csp-fixvec-dump "xfn_fvn5" 'mir-sturx)
+      "forbidden store through immutable static quote pointer x2")
+    (list "a64-csp-neg-fixvec-mir-fmov-sturx" nil (xav-a64-csp-fixvec-dump "xfn_fvn6" 'mir-fmov-sturx)
+      "forbidden store through immutable static quote pointer x6")
+    (list "a64-csp-neg-fixvec-mir-ubfm" nil (xav-a64-csp-fixvec-dump "xfn_fvn16" 'mir-ubfm)
+      "forbidden store through immutable static quote pointer x6")
+    (list "a64-csp-neg-fixvec-mir-eorbm" nil (xav-a64-csp-fixvec-dump "xfn_fvn17" 'mir-eorbm)
+      "forbidden store through immutable static quote pointer x6")
+    (list "a64-csp-neg-fixvec-mir-mul" nil (xav-a64-csp-fixvec-dump "xfn_fvn18" 'mir-mul)
+      "forbidden store through immutable static quote pointer x6")
+    (list "a64-csp-neg-fixvec-mir-vumovs" nil (xav-a64-csp-fixvec-dump "xfn_fvn19" 'mir-vumovs)
+      "forbidden store through immutable static quote pointer x6")
+    (list "a64-csp-neg-fixvec-mir-sturd-sp" nil (xav-a64-csp-fixvec-dump "xfn_fvn20" 'mir-sturd-sp)
+      "forbidden store through immutable static quote pointer x6")
+    (list "a64-csp-neg-fixvec-mir-sturd-sp-leak" nil (xav-a64-csp-fixvec-dump "xfn_fvn21" 'mir-sturd-sp-leak)
+      "x0 read after a safepoint left it stale")
+    (list "a64-csp-neg-fixvec-jtbl-slot2" nil (xav-a64-csp-fixvec-dump "xfn_fvn22" 'mir-jtbl-slot2)
+      "forbidden store through immutable static quote pointer x2")
+    (list "a64-csp-neg-fixvec-mir-jtbl-leak-slot2" nil (xav-a64-csp-fixvec-dump "xfn_fvn23" 'mir-jtbl-leak2)
+      "x0 read after a safepoint left it stale")
+    (list "a64-csp-neg-fixvec-mir-leak-call" nil (xav-a64-csp-fixvec-dump "xfn_fvn7" 'mir-leak)
+      "x0 read after a safepoint left it stale")
+    (list "a64-csp-neg-fixvec-dup-data" nil (xav-a64-csp-fixvec-dump "xfn_fvn8" 'dup-data)
+      "x0 read after a safepoint left it stale")
+    (list "a64-csp-neg-fixvec-diff-vec-guard" nil (xav-a64-csp-fixvec-dump "xfn_fvn9" 'diff-vec)
+      "x0 read after a safepoint left it stale")
+    (list "a64-csp-neg-fixvec-two-pred-guard" nil (xav-a64-csp-fixvec-dump "xfn_fvn10" 'two-pred)
+      "x0 read after a safepoint left it stale")
+    (list "a64-csp-neg-fixvec-loadx-unaligned" nil (xav-a64-csp-fixvec-dump "xfn_fvn11" 'unalign-x)
+      "x0 read after a safepoint left it stale")
+    (list "a64-csp-neg-fixvec-loadx-nonfix-idx" nil (xav-a64-csp-fixvec-dump "xfn_fvn12" 'nonfix-idx)
+      "x0 read after a safepoint left it stale")
+    (list "a64-csp-neg-fixvec-load-oob" nil (xav-a64-csp-fixvec-ld-dump "xfn_fvn13" 43)
+      "val ev live across a cold safepoint is in no root register or GC slot")
+    (list "a64-csp-neg-fixvec-load-unaligned" nil (xav-a64-csp-fixvec-ld-dump "xfn_fvn14" 15)
+      "val ev live across a cold safepoint is in no root register or GC slot")
+    (list "a64-csp-neg-fixvec-mir-nonx29-store" nil (xav-a64-csp-fixvec-dump "xfn_fvn24" 'mir-nonx29-store)
+      "x0 read after a safepoint left it stale")
+    (list "a64-csp-neg-fixvec-mir-cs-x19-leak" nil (xav-a64-csp-fixvec-dump "xfn_fvn25" 'mir-cs-x19-leak)
+      "x0 read after a safepoint left it stale")
+    (list "a64-csp-neg-fixvec-mir-cs-v8-leak" nil (xav-a64-csp-fixvec-dump "xfn_fvn26" 'mir-cs-v8-leak)
+      "x0 read after a safepoint left it stale")
+    (list "a64-csp-neg-fixvec-mir-fp-src-taint" nil (xav-a64-csp-fixvec-dump "xfn_fvn27" 'mir-fp-src-taint)
+      "x0 read after a safepoint left it stale")
+    (list "a64-csp-neg-fixvec-mir-x29-hi-pos" nil (xav-a64-csp-fixvec-dump "xfn_fvn28" 'mir-x29-hi-pos)
+      "x0 read after a safepoint left it stale")
+    (list "a64-csp-neg-fixvec-air-chain20-exhaust" nil (xav-a64-csp-fixvec-dump "xfn_fvn29" 'air-chain20)
+      "x0 read after a safepoint left it stale")
+    (list "a64-csp-neg-fixvec-gc-strict-esc" nil (xav-a64-r703-fxv-gc-esc-dump "xfn_fvn30")
+      "R1 violation: raw unboxed value in callee-saved GC root reg x19")
+    (list "a64-csp-neg-fixvec-mir-v16-bl-leak" nil (xav-a64-csp-fixvec-dump "xfn_fvn31" 'mir-v16-bl-leak)
+      "x0 read after a safepoint left it stale")
+    (list "a64-csp-neg-fixvec-mir-v20-tailb-leak" nil (xav-a64-csp-fixvec-dump "xfn_fvn32" 'mir-v20-tailb-leak)
+      "x0 read after a safepoint left it stale")
+    (list "a64-csp-neg-fixvec-mir-postcall-sp-leak" nil (xav-a64-csp-fixvec-dump "xfn_fvn33" 'mir-postcall-sp-leak)
+      "x0 read after a safepoint left it stale")
+    (list "a64-csp-neg-fixvec-mir-ret-escape" nil (xav-a64-csp-fixvec-dump "xfn_fvn34" 'mir-ret-escape)
+      "x0 read after a safepoint left it stale")
+    (list "a64-csp-neg-xq-x29-sp-reload" nil
+      (xav-a64-csp-t-dump "xfn_xq_29sp" 0
+        '((lbl "xfn_xq_29sp") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)
+          (adr-ldr-x 16 "xq_s") (stur-x 16 29 -32) (movz 16 7 0) (ldur-x 10 31 0)
+          (stur-x 0 10 11) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+      "forbidden store through immutable static quote pointer x10")
+    (list "a64-csp-neg-xq-postcall-sp-reload" nil
+      (xav-a64-csp-t-dump "xfn_xq_pcsp" 0
+        '((lbl "xfn_xq_pcsp") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)
+          (adr-ldr-x 16 "xq_s") (stur-x 16 29 -32) (movz 16 7 0) (movz 0 7 0) (movz 1 7 0)
+          (bl "rt_b_cons") (ldur-x 10 31 0) (stur-x 0 10 11) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+      "forbidden store through immutable static quote pointer x10")
+    (list "a64-csp-neg-xq-sp-store-x29-reload" nil
+      (xav-a64-csp-t-dump "xfn_xq_sp29" 0
+        '((lbl "xfn_xq_sp29") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)
+          (adr-ldr-x 16 "xq_s") (stur-x 16 31 0) (movz 16 7 0) (ldur-x 10 29 -32)
+          (stur-x 0 10 11) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+      "forbidden store through immutable static quote pointer x10")
+    (list "a64-csp-neg-fixvec-load-hdr" nil (xav-a64-csp-fixvec-ld-dump "xfn_fvn15" 3)
+      "val ev live across a cold safepoint is in no root register or GC slot")))
 
 ;; Build an A-CSP dump testing `l.select` tag0 propagation and `f0` preservation across a loop phi merge: `w0`/`w1`/`w2`
 ;; are `(fix)` params (`w0` in `x19`), `brc` selects `w1`/`w2` (or an unproven heap `val` when `bad-p`), and a loop
@@ -2260,6 +2805,22 @@
        "(def main () -> i64 (let ((v (i64-vec-make 64 7))) (fx+ (check-lanes-a v 2) (check-lanes-b v 2))))\n"
        "(main)\n"))
 
+;; Kernel exercising a real `case` jump table (`xjtbl_*`) combined with a quoted `#(...)` fixnum vector under [A-CSP].
+(def- xav-a64-csp-jtbl-fixvec-src () -> str
+  (cat "(def- lut () '#(11 23 37 53 71 89 101 127))\n"
+       "(def dispatch ((k i64) (i i64)) -> i64\n"
+       "  (let ((v (lut)))\n"
+       "    (case k\n"
+       "      (0 (fx+ (vec-ref v i) 1))\n"
+       "      (1 (fx+ (vec-ref v (fxand (fx+ i 1) 7)) 2))\n"
+       "      (2 (fx+ (vec-ref v (fxand (fx+ i 2) 7)) 3))\n"
+       "      (3 (fx+ (vec-ref v (fxand (fx+ i 3) 7)) 5))\n"
+       "      (4 (fx+ (vec-ref v (fxand (fx+ i 4) 7)) 7))\n"
+       "      (5 (fx+ (vec-ref v (fxand (fx+ i 5) 7)) 11))\n"
+       "      (else (vec-ref v (fxand i 7))))))\n"
+       "(def main () -> i64 (fx+ (dispatch 0 1) (dispatch 4 2)))\n"
+       "(main)\n"))
+
 ;; Real-dump csp fixtures: `(pos negs strict-negs)` built from compiled `-v2` dumps, or a diagnostic string.
 (def xav-a64-csp-real-cases ((comp str) (td str)) -> any (!fs !exec !try)
   (let ((fa (xav-a64-csp-real-dump comp td "a64_csp_real" (xav-a64-csp-real-src) nil))
@@ -2268,7 +2829,8 @@
         (fd (xav-a64-csp-real-dump comp td "a64_csp_r5ub_shift" (xav-a64-csp-r5ub-shift-src) t))
         (fe (xav-a64-csp-real-dump comp td "a64_csp_fused_sel" (xav-a64-csp-fused-sel-chain-src) t))
         (ff (xav-a64-csp-real-dump comp td "a64_csp_simd_vmov" (xav-a64-csp-simd-vmov-src) t))
-        (fg (xav-a64-csp-real-dump comp td "a64_csp_sw_lanes" (xav-a64-csp-sw-lanes-src) t)))
+        (fg (xav-a64-csp-real-dump comp td "a64_csp_sw_lanes" (xav-a64-csp-sw-lanes-src) t))
+        (fh (xav-a64-csp-real-dump comp td "a64_csp_jtbl_fv" (xav-a64-csp-jtbl-fixvec-src) t)))
     (cond
       ((stringp fa) fa)
       ((stringp fb) fb)
@@ -2277,6 +2839,7 @@
       ((stringp fe) fe)
       ((stringp ff) ff)
       ((stringp fg) fg)
+      ((stringp fh) fh)
       (t
        (let ((pick (xav-a64-csp-pick-site (nth 4 fa) 0))
              (pfar (xav-a64-csp-pick-far (nth 4 fb) 0)))
@@ -2291,7 +2854,8 @@
                     (cons (list "a64-csp-real-r5ub-shift-o2" nil fd)
                       (cons (list "a64-csp-real-fused-sel-chain-o2" nil fe)
                         (cons (list "a64-csp-real-simd-vmov-o2" nil ff)
-                          (cons (list "a64-csp-real-sw-lanes-o2" nil fg) (nth 0 far)))))))
+                          (cons (list "a64-csp-real-sw-lanes-o2" nil fg)
+                            (cons (list "a64-csp-real-jtbl-fixvec-o2" nil fh) (nth 0 far))))))))
                 (append (xav-a64-csp-site-muts fa pick)
                   (append (xav-a64-csp-capture-mut fa pick) (append (xav-a64-csp-bind-muts fa (nth 0 pick)) (nth 1 far))))
                 (list (list "a64-csp-real-neg-v1-root"

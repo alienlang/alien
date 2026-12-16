@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 99 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 101 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -3499,6 +3499,54 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
     } else {
       return acc;
     }
+  }
+}
+
+/// Save spilled `500+r` unsigned upper bounds into `7000+off` (`6000..6999`) across `x29` frame stores (`-1000 <= off < 0`).
+[[nodiscard]] AlVal xav_a64_sa_spoff_ub_store(AlSym op, std::vector<AlVal> ins, auto so_in, auto so_out) {
+  if (al_is_null(so_in)) {
+    return so_out;
+  } else if ((al_eq(op, al_sym("stur-x")) || al_eq(op, al_sym("str-x"))) &&
+    al_equal(xav_i2(ins), int64_t{29}) &&
+    (xav_i3(ins) < int64_t{0}) &&
+    (xav_i3(ins) >= int64_t{-1000}) &&
+    al_truthy(fixnump(xav_i1(ins))) &&
+    al_has(so_in, al_fx_add(int64_t{500}, xav_i1(ins)))) {
+    return al_put(al_if(al_is_null(so_out), [&]() { return AlMap{}; }, [&]() { return so_out; }), al_fx_add(int64_t{7000}, xav_i3(ins)), al_get(so_in, al_fx_add(int64_t{500}, xav_i1(ins))));
+  } else if (al_eq(op, al_sym("stp-off")) &&
+    al_equal(xav_i3(ins), int64_t{29}) &&
+    al_truthy(fixnump(xav_i4(ins))) &&
+    (xav_i4(ins) < int64_t{0}) &&
+    (xav_i4(ins) >= int64_t{-125})) {
+    const auto o1 = al_fx_mul(int64_t{8}, xav_i4(ins));
+    const auto o2 = al_fx_add(o1, int64_t{8});
+    const auto r1 = xav_i1(ins);
+    const auto r2 = xav_i2(ins);
+    const auto s1 = al_if((al_truthy(fixnump(r1)) && al_has(so_in, al_fx_add(int64_t{500}, r1))), [&]() { return al_put(al_if(al_is_null(so_out), [&]() { return AlMap{}; }, [&]() { return so_out; }), al_fx_add(int64_t{7000}, o1), al_get(so_in, al_fx_add(int64_t{500}, r1))); }, [&]() { return so_out; });
+    if (al_truthy(fixnump(r2)) && al_has(so_in, al_fx_add(int64_t{500}, r2))) {
+      return al_put(al_if(al_is_null(s1), [&]() { return AlMap{}; }, [&]() { return s1; }), al_fx_add(int64_t{7000}, o2), al_get(so_in, al_fx_add(int64_t{500}, r2)));
+    } else {
+      return s1;
+    }
+  } else {
+    return so_out;
+  }
+}
+
+/// Record raw 1-byte unsigned load marker `550+d -> 1` (`0..255`, preserved only across `mov-rr`, cleared on any other op).
+[[nodiscard]] AlVal xav_a64_sa_step_u8idx(AlSym op, std::vector<AlVal> ins, auto so_in, auto so_out) {
+  const auto d = xav_i1(ins);
+  if (!(al_truthy(fixnump(d)) && (d >= int64_t{0}) && (d < int64_t{30}))) {
+    return so_out;
+  } else if (al_eq(op, al_sym("ldr-b")) || al_eq(op, al_sym("ldur-b")) || al_eq(op, al_sym("ldr-rb"))) {
+    return al_put(al_if(al_is_null(so_out), [&]() { return AlMap{}; }, [&]() { return so_out; }), al_fx_add(int64_t{550}, d), int64_t{1});
+  } else if (al_eq(op, al_sym("mov-rr")) &&
+    (!al_is_null(so_in)) &&
+    al_truthy(fixnump(xav_i2(ins))) &&
+    al_has(so_in, al_fx_add(int64_t{550}, xav_i2(ins)))) {
+    return al_put(al_if(al_is_null(so_out), [&]() { return AlMap{}; }, [&]() { return so_out; }), al_fx_add(int64_t{550}, d), int64_t{1});
+  } else {
+    return so_out;
   }
 }
 

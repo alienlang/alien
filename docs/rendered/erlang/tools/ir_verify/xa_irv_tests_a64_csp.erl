@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 86 fns, 0 structs | 3 effectful]
+% [Alien pure view (erlang) | 95 fns, 0 structs | 3 effectful]
 -module(alien_mod).
 -export([xav_a64_csp_t_ev/1, xav_a64_csp_real_cases/2]).
 
@@ -617,7 +617,14 @@ xav_a64_r703_fxv_dump(Fname, Tail) ->
             ['adr-ldr-x', 0, "xq_r703"]
         ],
         Tail,
-        [[lbl, ".Lskip"], ['ldur-x', 19, 29, -16], ['mov-rr', 31, 29], ['ldp-post', 29, 30, 31, 2], [ret]]
+        [
+            [lbl, ".Lskip"],
+            [movz, 0, 7, 0],
+            ['ldur-x', 19, 29, -16],
+            ['mov-rr', 31, 29],
+            ['ldp-post', 29, 30, 31, 2],
+            [ret]
+        ]
     ),
     Ni = xav_list_len(Ins),
     Ci = xav_list_len(([0, 0, 0, 0, 0, 0, 0, 0, 0] ++ Tail)),
@@ -641,7 +648,8 @@ xav_a64_r703_fxv_dump(Fname, Tail) ->
                     entry,
                     [[a, val], [b, val]],
                     ['=', [q, val], ['h.const', [data, v_r703]]],
-                    ['=', [r, val], ['call.rt', [sym, rt_b_cons], q, b]],
+                    ['=', [e, val], ['l.load', [type, val], q, [i, 11]]],
+                    ['=', [r, val], ['call.rt', [sym, rt_b_cons], e, b]],
                     [ret, r]
                 ]
             ]
@@ -661,7 +669,14 @@ xav_a64_r703_fxv_dump(Fname, Tail) ->
                         'csp-v1',
                         2,
                         7,
-                        [imap, [fn, Fname], [0, 0, main, 8, 9], [0, 1, main, 9, Ci], [0, 2, main, Ci, Ni]],
+                        [
+                            imap,
+                            [fn, Fname],
+                            [0, 0, main, 8, 9],
+                            [0, 1, main, 9, al_wrap((Ci - 1))],
+                            [0, 2, main, al_wrap((Ci - 1)), Ci],
+                            [0, 3, main, Ci, Ni]
+                        ],
                         [
                             def,
                             ["a", [[main, -2, 0]], "x0"],
@@ -670,7 +685,7 @@ xav_a64_r703_fxv_dump(Fname, Tail) ->
                             ["r", [[main, al_wrap((Ci - 1)), 0]], "x0"]
                         ],
                         [use],
-                        [calls, [al_wrap((Ci - 1)), [air, 0, 1, main], 1]]
+                        [calls, [al_wrap((Ci - 1)), [air, 0, 2, main], 1]]
                     ],
                     ['air-fn', Fname],
                     [
@@ -686,6 +701,68 @@ xav_a64_r703_fxv_dump(Fname, Tail) ->
             ]
         ]
     ].
+
+%% Build a GC-path twin of `xav-a64-r703-fxv-dump` adding a 1-arg companion function that returns `v_r703`,
+%% pinning `strict-esc = t` in `xav-a64-csp-fix-vecs-gc`.
+% local
+% -spec xav_a64_r703_fxv_gc_esc_dump(string()) -> list().
+xav_a64_r703_fxv_gc_esc_dump(Fname) ->
+    Base = xav_a64_r703_fxv_dump(
+        Fname,
+        [
+            ['ldur-x', 2, 0, 3],
+            [movz, 16, 0, 0],
+            ['cmp-r-lsl', 16, 2, 3],
+            [bcond, "cs", ".Lskip"],
+            ['add-r', 16, 0, 16],
+            ['ldur-x', 0, 16, 11],
+            ['add-i', 19, 0, 8],
+            [bl, "rt_b_cons"]
+        ]
+    ),
+    Lmod = al_nth(3, Base),
+    Mirs = al_nth(4, Base),
+    EscAir = [
+        func,
+        fv_gc_esc,
+        [[x, val]],
+        '->',
+        [val],
+        [attrs],
+        [block, entry, [[x, val]], ['=', [v0, val], ['h.const', [data, v_r703]]], [ret, v0]]
+    ],
+    EscMir = [
+        "xfn_r703_esc",
+        0,
+        0,
+        nil,
+        [[lbl, "xfn_r703_esc"], ['adr-ldr-x', 0, "xq_r703"], [ret]],
+        nil,
+        [
+            ev,
+            1,
+            [
+                'csp-v1',
+                0,
+                -1,
+                [imap, [fn, "fv_gc_esc"], [0, 0, main, 1, 2], [0, 1, main, 2, 3]],
+                [def, ["x", [[main, -2, 0]], "x0"], ["v0", [[main, 1, 0]], "x0"]],
+                [use],
+                [calls]
+            ],
+            ['air-fn', "fv_gc_esc"],
+            [
+                'tier2-v1',
+                [sig, [params, val], [rets, val], legacy],
+                [layout, [0, val, gpr, 0]],
+                0,
+                0,
+                ['entry-copy', 0, 0],
+                [calls]
+            ]
+        ]
+    ],
+    [al_nth(0, Base), al_nth(1, Base), al_nth(2, Base), (Lmod ++ [EscAir]), (Mirs ++ [EscMir])].
 
 %% Build an AIR-bound 2-fn `-v2` dump testing GFP `raw-mv` fixnum return propagation into A-CSP (`x23` across safepoint).
 % local
@@ -5097,16 +5174,1650 @@ xav_a64_csp_r1074_const_val_neg(Fname) ->
         ]
     ].
 
-%% Positive A-CSP fixtures for R1074 (slot-scoped constant edge-rename and empty-range `tj`-clamped watches).
+%% Build an A-CSP dump exercising direct constant `(l.load (type val) fv (i off))` on a 4-element all-fixnum vector,
+%% keeping `ev` live as a `val` in raw slot `-32` across a cold safepoint (legal only when `l.load` proves `ev` is `tag0`).
+% local
+% -spec xav_a64_csp_fixvec_ld_dump(string(), integer()) -> list().
+xav_a64_csp_fixvec_ld_dump(Fname, Off) ->
+    [
+        'xa-air-a64-mir-dump-v2',
+        "a64-fixvec-ld",
+        nil,
+        [
+            'air-module',
+            m,
+            [data, vec_fv, vec, al_vec([1, 2, 3, 4])],
+            [
+                func,
+                al_sym(Fname),
+                [[a, val]],
+                '->',
+                [val],
+                [attrs],
+                [
+                    block,
+                    entry,
+                    [[a, val]],
+                    ['=', [fv, val], ['h.const', [data, vec_fv]], [facts, [kind, vec]]],
+                    ['=', [ev, val], ['l.load', [type, val], fv, [i, Off]]],
+                    [jump, bcold]
+                ],
+                [block, bcold, nil, [attrs, cold], ['=', [r, val], ['call.rt', [sym, rt_b_cons], a, a]], [ret, ev]]
+            ]
+        ],
+        [
+            [
+                Fname,
+                2,
+                48,
+                true,
+                [
+                    [lbl, Fname],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    ['sub-i', 31, 31, 48],
+                    [movz, 16, 2, 0],
+                    ['stp-off', 19, 16, 29, -2],
+                    [movz, 16, 7, 0],
+                    ['stur-x', 16, 29, -24],
+                    ['mov-rr', 19, 0],
+                    ['adr-ldr-x', 2, "xq_fv"],
+                    ['ldur-x', 0, 2, Off],
+                    ['stur-x', 0, 29, -32],
+                    ['mov-rr', 0, 19],
+                    ['mov-rr', 1, 19],
+                    [bl, "rt_b_cons"],
+                    ['ldur-x', 0, 29, -32],
+                    ['ldur-x', 19, 29, -16],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ],
+                nil,
+                [
+                    ev,
+                    1,
+                    [
+                        'csp-v1',
+                        2,
+                        7,
+                        [
+                            imap,
+                            [fn, Fname],
+                            [0, 0, main, 8, 10],
+                            [0, 1, main, 10, 11],
+                            [0, 2, main, 11, 11],
+                            [1, 0, main, 11, 15],
+                            [1, 1, main, 15, 20]
+                        ],
+                        [
+                            def,
+                            ["a", [[main, -2, 0]], "x19"],
+                            ["fv", [[main, 9, 0]], "x2"],
+                            ["ev", [[main, 10, 0]], "x0"],
+                            ["r", [[main, 14, 0]], "x0"]
+                        ],
+                        [use],
+                        [calls, [14, [air, 1, 0, main], 1]],
+                        [site, 14, [plan, ["x0", raw, -32]]]
+                    ],
+                    ['air-fn', Fname],
+                    [
+                        'tier2-v1',
+                        [sig, [params, val], [rets, val], legacy],
+                        [layout, [0, val, gpr, 0]],
+                        0,
+                        0,
+                        ['entry-copy', 0, 0],
+                        [calls]
+                    ]
+                ]
+            ]
+        ]
+    ].
+
+%% Build a 20-block backward AIR chain (`entry -> c19 -> ... -> c0` ending in `l.store`) exhausting the 16-sweep fixvec budget.
+% local
+% -spec xav_a64_csp_fv_chain20_blks(integer(), list()) -> list().
+xav_a64_csp_fv_chain20_blks(K, Acc) ->
+    case (K < 0) of
+        true -> Acc;
+        false ->
+            Nm = al_sym(("c" ++ al_str(K))),
+            Pn = al_sym(("p" ++ al_str(K))),
+            xav_a64_csp_fv_chain20_blks(
+                al_wrap((K - 1)),
+                al_cons(case (K =:= 0) of
+                    true -> [block, Nm, [[Pn, val]], ['l.store', [type, val], Pn, [i, 11], a], [ret, a]];
+                    false -> [block, Nm, [[Pn, val]], [jump, al_sym(("c" ++ al_str(al_wrap((K - 1))))), Pn]]
+                end, Acc)
+            )
+    end.
+
+%% Return `(values extra-air extra-mir)` companion functions for `xav-a64-csp-fixvec-dump` (FPR v16..v31, sp-reload, ret-escape pins).
+% local
+% -spec xav_a64_csp_fv_extras_c(atom()) -> {list(), list()}.
+xav_a64_csp_fv_extras_c(Mode) ->
+    case (Mode =:= 'mir-v16-bl-leak') of
+        true -> {values, [
+    [
+        func,
+        fv_v16_1,
+        [[x, val]],
+        '->',
+        [val],
+        [attrs],
+        [
+            block,
+            entry,
+            [[x, val]],
+            ['=', [fv, val], ['h.const', [data, vec_fv]], [facts, [kind, vec]]],
+            ['=', [r, val], [call, [sym, fv_v16_2], x]],
+            [ret, r]
+        ]
+    ],
+    [func, fv_v16_2, [[x, val]], '->', [val], [attrs], [block, entry, [[x, val]], [ret, x]]]
+], [
+    [
+        "xfn_fv_v16_1",
+        0,
+        32,
+        true,
+        [
+            [lbl, "xfn_fv_v16_1"],
+            ['stp-pre', 29, 30, 31, -2],
+            ['mov-rr', 29, 31],
+            ['adr-ldr-x', 16, "xq_fv"],
+            ['fmov-dx', 16, 16],
+            [movz, 16, 7, 0],
+            [bl, "xfn_fv_v16_2"],
+            ['mov-rr', 31, 29],
+            ['ldp-post', 29, 30, 31, 2],
+            [ret]
+        ],
+        nil,
+        [
+            ev,
+            1,
+            [
+                'csp-v1',
+                0,
+                -1,
+                [imap, [fn, "fv_v16_1"], [0, 0, main, 3, 4], [0, 1, main, 4, 7], [0, 2, main, 7, 10]],
+                [def, ["x", [[main, -2, 0]], "x0"], ["fv", [[main, 3, 0]], "x16"], ["r", [[main, 6, 0]], "x0"]],
+                [use],
+                [calls, [6, [air, 0, 1, main], 0]]
+            ],
+            ['air-fn', "fv_v16_1"],
+            [
+                'tier2-v1',
+                [sig, [params, val], [rets, val], legacy],
+                [layout, [0, val, gpr, 0]],
+                0,
+                0,
+                ['entry-copy', 0, 0],
+                [calls]
+            ]
+        ]
+    ],
+    [
+        "xfn_fv_v16_2",
+        0,
+        0,
+        nil,
+        [[lbl, "xfn_fv_v16_2"], ['fmov-xd', 16, 16], ['stur-x', 0, 16, 11], [movz, 0, 7, 0], [ret]],
+        nil,
+        [
+            ev,
+            1,
+            [
+                'csp-v1',
+                0,
+                -1,
+                [imap, [fn, "fv_v16_2"], [0, 0, main, 1, 5]],
+                [def, ["x", [[main, -2, 0]], "x0"]],
+                [use],
+                [calls]
+            ],
+            ['air-fn', "fv_v16_2"],
+            [
+                'tier2-v1',
+                [sig, [params, val], [rets, val], legacy],
+                [layout, [0, val, gpr, 0]],
+                0,
+                0,
+                ['entry-copy', 0, 0],
+                [calls]
+            ]
+        ]
+    ]
+]};
+        false -> case (Mode =:= 'mir-v20-tailb-leak') of
+            true -> {values, [
+    [
+        func,
+        fv_v20_1,
+        [[x, val]],
+        '->',
+        [val],
+        [attrs],
+        [
+            block,
+            entry,
+            [[x, val]],
+            ['=', [fv, val], ['h.const', [data, vec_fv]], [facts, [kind, vec]]],
+            [tailcall, [sym, fv_v20_2], x]
+        ]
+    ],
+    [func, fv_v20_2, [[x, val]], '->', [val], [attrs], [block, entry, [[x, val]], [ret, x]]]
+], [
+    [
+        "xfn_fv_v20_1",
+        0,
+        0,
+        nil,
+        [
+            [lbl, "xfn_fv_v20_1"],
+            ['adr-ldr-x', 16, "xq_fv"],
+            ['fmov-dx', 20, 16],
+            [movz, 16, 7, 0],
+            [b, "xfn_fv_v20_2"]
+        ],
+        nil,
+        [
+            ev,
+            1,
+            [
+                'csp-v1',
+                0,
+                -1,
+                [imap, [fn, "fv_v20_1"], [0, 0, main, 1, 2], [0, 1, main, 2, 5]],
+                [def, ["x", [[main, -2, 0]], "x0"], ["fv", [[main, 1, 0]], "x16"]],
+                [use],
+                [calls]
+            ],
+            ['air-fn', "fv_v20_1"],
+            [
+                'tier2-v1',
+                [sig, [params, val], [rets, val], legacy],
+                [layout, [0, val, gpr, 0]],
+                0,
+                0,
+                ['entry-copy', 0, 0],
+                [calls]
+            ]
+        ]
+    ],
+    [
+        "xfn_fv_v20_2",
+        0,
+        0,
+        nil,
+        [[lbl, "xfn_fv_v20_2"], ['fmov-xd', 16, 20], ['stur-x', 0, 16, 11], [movz, 0, 7, 0], [ret]],
+        nil,
+        [
+            ev,
+            1,
+            [
+                'csp-v1',
+                0,
+                -1,
+                [imap, [fn, "fv_v20_2"], [0, 0, main, 1, 5]],
+                [def, ["x", [[main, -2, 0]], "x0"]],
+                [use],
+                [calls]
+            ],
+            ['air-fn', "fv_v20_2"],
+            [
+                'tier2-v1',
+                [sig, [params, val], [rets, val], legacy],
+                [layout, [0, val, gpr, 0]],
+                0,
+                0,
+                ['entry-copy', 0, 0],
+                [calls]
+            ]
+        ]
+    ]
+]};
+            false -> case (Mode =:= 'mir-postcall-sp-leak') of
+                true -> {values, [
+    [
+        func,
+        fv_sp_post1,
+        [[x, val]],
+        '->',
+        [val],
+        [attrs],
+        [
+            block,
+            entry,
+            [[x, val]],
+            ['=', [fv, val], ['h.const', [data, vec_fv]], [facts, [kind, vec]]],
+            ['=', [r0, val], [call, [sym, fv_sp_nop], x]],
+            ['=', [r, val], ['call.rt', [sym, rt_b_cons], r0, r0]],
+            [ret, r]
+        ]
+    ],
+    [func, fv_sp_nop, [[x, val]], '->', [val], [attrs], [block, entry, [[x, val]], [ret, x]]]
+], [
+    [
+        "xfn_fv_sp_post1",
+        0,
+        32,
+        true,
+        [
+            [lbl, "xfn_fv_sp_post1"],
+            ['stp-pre', 29, 30, 31, -2],
+            ['mov-rr', 29, 31],
+            ['sub-i', 31, 31, 32],
+            ['adr-ldr-x', 16, "xq_fv"],
+            ['stur-x', 16, 29, -32],
+            [movz, 16, 7, 0],
+            [bl, "xfn_fv_sp_nop"],
+            ['ldur-x', 0, 31, 0],
+            ['mov-rr', 1, 0],
+            [bl, "rt_b_cons"],
+            ['mov-rr', 31, 29],
+            ['ldp-post', 29, 30, 31, 2],
+            [ret]
+        ],
+        nil,
+        [
+            ev,
+            1,
+            [
+                'csp-v1',
+                0,
+                -1,
+                [
+                    imap,
+                    [fn, "fv_sp_post1"],
+                    [0, 0, main, 4, 5],
+                    [0, 1, main, 5, 8],
+                    [0, 2, main, 8, 11],
+                    [0, 3, main, 11, 14]
+                ],
+                [
+                    def,
+                    ["x", [[main, -2, 0]], "x0"],
+                    ["fv", [[main, 4, 0]], "x16"],
+                    ["r0", [[main, 7, 0]], "x0"],
+                    ["r", [[main, 10, 0]], "x0"]
+                ],
+                [use],
+                [calls, [7, [air, 0, 1, main], 0], [10, [air, 0, 2, main], 1]]
+            ],
+            ['air-fn', "fv_sp_post1"],
+            [
+                'tier2-v1',
+                [sig, [params, val], [rets, val], legacy],
+                [layout, [0, val, gpr, 0]],
+                0,
+                0,
+                ['entry-copy', 0, 0],
+                [calls]
+            ]
+        ]
+    ],
+    [
+        "xfn_fv_sp_nop",
+        0,
+        0,
+        nil,
+        [[lbl, "xfn_fv_sp_nop"], [ret]],
+        nil,
+        [
+            ev,
+            1,
+            [
+                'csp-v1',
+                0,
+                -1,
+                [imap, [fn, "fv_sp_nop"], [0, 0, main, 1, 2]],
+                [def, ["x", [[main, -2, 0]], "x0"]],
+                [use],
+                [calls]
+            ],
+            ['air-fn', "fv_sp_nop"],
+            [
+                'tier2-v1',
+                [sig, [params, val], [rets, val], legacy],
+                [layout, [0, val, gpr, 0]],
+                0,
+                0,
+                ['entry-copy', 0, 0],
+                [calls]
+            ]
+        ]
+    ]
+]};
+                false -> case (Mode =:= 'mir-ret-escape') of
+                    true -> {values, [
+    [
+        func,
+        fv_ret_g,
+        [[x, val]],
+        '->',
+        [val],
+        [attrs],
+        [
+            block,
+            entry,
+            [[x, val]],
+            ['=', [fv, val], ['h.const', [data, vec_fv]], [facts, [kind, vec]]],
+            [ret, x]
+        ]
+    ],
+    [
+        func,
+        fv_ret_c,
+        [[x, val]],
+        '->',
+        [val],
+        [attrs],
+        [block, entry, [[x, val]], ['=', [r, val], [call, [sym, fv_ret_g], x]], [ret, r]]
+    ]
+], [
+    [
+        "xfn_fv_ret_g",
+        0,
+        0,
+        nil,
+        [[lbl, "xfn_fv_ret_g"], ['adr-ldr-x', 0, "xq_fv"], [ret]],
+        nil,
+        [
+            ev,
+            1,
+            [
+                'csp-v1',
+                0,
+                -1,
+                [imap, [fn, "fv_ret_g"], [0, 0, main, 1, 2], [0, 1, main, 2, 3]],
+                [def, ["x", [[main, -2, 0]], "x0"], ["fv", [[main, 1, 0]], "x0"]],
+                [use],
+                [calls]
+            ],
+            ['air-fn', "fv_ret_g"],
+            [
+                'tier2-v1',
+                [sig, [params, val], [rets, val], legacy],
+                [layout, [0, val, gpr, 0]],
+                0,
+                0,
+                ['entry-copy', 0, 0],
+                [calls]
+            ]
+        ]
+    ],
+    [
+        "xfn_fv_ret_c",
+        0,
+        32,
+        true,
+        [
+            [lbl, "xfn_fv_ret_c"],
+            ['stp-pre', 29, 30, 31, -2],
+            ['mov-rr', 29, 31],
+            [bl, "xfn_fv_ret_g"],
+            ['stur-x', 0, 0, 11],
+            ['mov-rr', 31, 29],
+            ['ldp-post', 29, 30, 31, 2],
+            [ret]
+        ],
+        nil,
+        [
+            ev,
+            1,
+            [
+                'csp-v1',
+                0,
+                -1,
+                [imap, [fn, "fv_ret_c"], [0, 0, main, 3, 4], [0, 1, main, 4, 8]],
+                [def, ["x", [[main, -2, 0]], "x0"], ["r", [[main, 3, 0]], "x0"]],
+                [use],
+                [calls, [3, [air, 0, 0, main], 0]]
+            ],
+            ['air-fn', "fv_ret_c"],
+            [
+                'tier2-v1',
+                [sig, [params, val], [rets, val], legacy],
+                [layout, [0, val, gpr, 0]],
+                0,
+                0,
+                ['entry-copy', 0, 0],
+                [calls]
+            ]
+        ]
+    ]
+]};
+                    false -> {values, nil, nil}
+                end
+            end
+        end
+    end.
+
+%% Return `(values extra-air extra-mir)` companion functions for `xav-a64-csp-fixvec-dump` (HIGH-1 & MED-1 pins).
+% local
+% -spec xav_a64_csp_fv_extras_b(atom()) -> {list(), list()}.
+xav_a64_csp_fv_extras_b(Mode) ->
+    case (Mode =:= 'mir-nonx29-store') of
+        true -> {values, [
+    [
+        func,
+        fv_nonx29,
+        [[x, val]],
+        '->',
+        [val],
+        [attrs],
+        [
+            block,
+            entry,
+            [[x, val]],
+            ['=', [fv, val], ['h.const', [data, vec_fv]], [facts, [kind, vec]]],
+            [ret, x]
+        ]
+    ]
+], [
+    [
+        "xfn_fv_nonx29",
+        0,
+        32,
+        true,
+        [
+            [lbl, "xfn_fv_nonx29"],
+            ['stp-pre', 29, 30, 31, -2],
+            ['mov-rr', 29, 31],
+            ['adr-ldr-x', 16, "xq_fv"],
+            ['stur-x', 16, 0, 11],
+            ['mov-rr', 31, 29],
+            ['ldp-post', 29, 30, 31, 2],
+            [ret]
+        ],
+        nil,
+        [
+            ev,
+            1,
+            [
+                'csp-v1',
+                0,
+                -1,
+                [imap, [fn, "fv_nonx29"], [0, 0, main, 3, 4], [0, 1, main, 4, 8]],
+                [def, ["x", [[main, -2, 0]], "x0"], ["fv", [[main, 3, 0]], "x16"]],
+                [use],
+                [calls]
+            ],
+            ['air-fn', "fv_nonx29"],
+            [
+                'tier2-v1',
+                [sig, [params, val], [rets, val], legacy],
+                [layout, [0, val, gpr, 0]],
+                0,
+                0,
+                ['entry-copy', 0, 0],
+                [calls]
+            ]
+        ]
+    ]
+]};
+        false -> case (Mode =:= 'mir-cs-x19-leak') of
+            true -> {values, [
+    [
+        func,
+        fv_cs1,
+        [[x, val]],
+        '->',
+        [val],
+        [attrs],
+        [
+            block,
+            entry,
+            [[x, val]],
+            ['=', [fv, val], ['h.const', [data, vec_fv]], [facts, [kind, vec]]],
+            ['=', [r, val], [call, [sym, fv_cs2], x]],
+            [ret, r]
+        ]
+    ],
+    [func, fv_cs2, [[x, val]], '->', [val], [attrs], [block, entry, [[x, val]], [ret, x]]]
+], [
+    [
+        "xfn_fv_cs1",
+        2,
+        32,
+        true,
+        [
+            [lbl, "xfn_fv_cs1"],
+            ['stp-pre', 29, 30, 31, -2],
+            ['mov-rr', 29, 31],
+            ['sub-i', 31, 31, 32],
+            [movz, 16, 2, 0],
+            ['stp-off', 19, 16, 29, -2],
+            [movz, 16, 7, 0],
+            ['stur-x', 16, 29, -24],
+            ['adr-ldr-x', 19, "xq_fv"],
+            [bl, "xfn_fv_cs2"],
+            ['ldur-x', 19, 29, -16],
+            ['mov-rr', 31, 29],
+            ['ldp-post', 29, 30, 31, 2],
+            [ret]
+        ],
+        nil,
+        [
+            ev,
+            1,
+            [
+                'csp-v1',
+                2,
+                7,
+                [imap, [fn, "fv_cs1"], [0, 0, main, 8, 9], [0, 1, main, 9, 10], [0, 2, main, 10, 14]],
+                [def, ["x", [[main, -2, 0]], "x0"], ["fv", [[main, 8, 0]], "x19"], ["r", [[main, 9, 0]], "x0"]],
+                [use],
+                [calls, [9, [air, 0, 1, main], 0]]
+            ],
+            ['air-fn', "fv_cs1"],
+            [
+                'tier2-v1',
+                [sig, [params, val], [rets, val], legacy],
+                [layout, [0, val, gpr, 0]],
+                0,
+                0,
+                ['entry-copy', 0, 0],
+                [calls]
+            ]
+        ]
+    ],
+    [
+        "xfn_fv_cs2",
+        0,
+        0,
+        nil,
+        [[lbl, "xfn_fv_cs2"], ['stur-x', 0, 19, 11], [movz, 0, 7, 0], [ret]],
+        nil,
+        [
+            ev,
+            1,
+            [
+                'csp-v1',
+                0,
+                -1,
+                [imap, [fn, "fv_cs2"], [0, 0, main, 1, 4]],
+                [def, ["x", [[main, -2, 0]], "x0"]],
+                [use],
+                [calls]
+            ],
+            ['air-fn', "fv_cs2"],
+            [
+                'tier2-v1',
+                [sig, [params, val], [rets, val], legacy],
+                [layout, [0, val, gpr, 0]],
+                0,
+                0,
+                ['entry-copy', 0, 0],
+                [calls]
+            ]
+        ]
+    ]
+]};
+            false -> case (Mode =:= 'mir-cs-v8-leak') of
+                true -> {values, [
+    [
+        func,
+        fv_v8_1,
+        [[x, val]],
+        '->',
+        [val],
+        [attrs],
+        [
+            block,
+            entry,
+            [[x, val]],
+            ['=', [fv, val], ['h.const', [data, vec_fv]], [facts, [kind, vec]]],
+            ['=', [r, val], [call, [sym, fv_v8_2], x]],
+            [ret, r]
+        ]
+    ],
+    [func, fv_v8_2, [[x, val]], '->', [val], [attrs], [block, entry, [[x, val]], [ret, x]]]
+], [
+    [
+        "xfn_fv_v8_1",
+        0,
+        32,
+        true,
+        [
+            [lbl, "xfn_fv_v8_1"],
+            ['stp-pre', 29, 30, 31, -2],
+            ['mov-rr', 29, 31],
+            ['sub-i', 31, 31, 32],
+            ['stur-d', 8, 29, -16],
+            ['adr-ldr-x', 16, "xq_fv"],
+            ['fmov-dx', 8, 16],
+            [movz, 16, 7, 0],
+            [bl, "xfn_fv_v8_2"],
+            ['ldur-d', 8, 29, -16],
+            ['mov-rr', 31, 29],
+            ['ldp-post', 29, 30, 31, 2],
+            [ret]
+        ],
+        nil,
+        [
+            ev,
+            1,
+            [
+                'csp-v1',
+                0,
+                -1,
+                [imap, [fn, "fv_v8_1"], [0, 0, main, 5, 6], [0, 1, main, 6, 9], [0, 2, main, 9, 13]],
+                [def, ["x", [[main, -2, 0]], "x0"], ["fv", [[main, 5, 0]], "x16"], ["r", [[main, 8, 0]], "x0"]],
+                [use],
+                [calls, [8, [air, 0, 1, main], 0]]
+            ],
+            ['air-fn', "fv_v8_1"],
+            [
+                'tier2-v1',
+                [sig, [params, val], [rets, val], legacy],
+                [layout, [0, val, gpr, 0]],
+                0,
+                0,
+                ['entry-copy', 0, 0],
+                [calls]
+            ]
+        ]
+    ],
+    [
+        "xfn_fv_v8_2",
+        0,
+        0,
+        nil,
+        [[lbl, "xfn_fv_v8_2"], ['fmov-xd', 16, 8], ['stur-x', 0, 16, 11], [movz, 0, 7, 0], [ret]],
+        nil,
+        [
+            ev,
+            1,
+            [
+                'csp-v1',
+                0,
+                -1,
+                [imap, [fn, "fv_v8_2"], [0, 0, main, 1, 5]],
+                [def, ["x", [[main, -2, 0]], "x0"]],
+                [use],
+                [calls]
+            ],
+            ['air-fn', "fv_v8_2"],
+            [
+                'tier2-v1',
+                [sig, [params, val], [rets, val], legacy],
+                [layout, [0, val, gpr, 0]],
+                0,
+                0,
+                ['entry-copy', 0, 0],
+                [calls]
+            ]
+        ]
+    ]
+]};
+                false -> case (Mode =:= 'mir-fp-src-taint') of
+                    true -> {values, [
+    [
+        func,
+        fv_fpsrc,
+        [[x, val]],
+        '->',
+        [val],
+        [attrs],
+        [
+            block,
+            entry,
+            [[x, val]],
+            ['=', [fv, val], ['h.const', [data, vec_fv]], [facts, [kind, vec]]],
+            [ret, x]
+        ]
+    ]
+], [
+    [
+        "xfn_fv_fpsrc",
+        0,
+        32,
+        true,
+        [
+            [lbl, "xfn_fv_fpsrc"],
+            ['stp-pre', 29, 30, 31, -2],
+            ['mov-rr', 29, 31],
+            ['adr-ldr-x', 2, "xq_fv"],
+            ['fmov-dx', 0, 2],
+            [movz, 2, 7, 0],
+            ['fmov-xd', 6, 0],
+            ['fmov-dx', 0, 2],
+            ['stur-x', 6, 0, 11],
+            ['mov-rr', 31, 29],
+            ['ldp-post', 29, 30, 31, 2],
+            [ret]
+        ],
+        nil,
+        [
+            ev,
+            1,
+            [
+                'csp-v1',
+                0,
+                -1,
+                [imap, [fn, "fv_fpsrc"], [0, 0, main, 3, 4], [0, 1, main, 4, 12]],
+                [def, ["x", [[main, -2, 0]], "x0"], ["fv", [[main, 3, 0]], "x2"]],
+                [use],
+                [calls]
+            ],
+            ['air-fn', "fv_fpsrc"],
+            [
+                'tier2-v1',
+                [sig, [params, val], [rets, val], legacy],
+                [layout, [0, val, gpr, 0]],
+                0,
+                0,
+                ['entry-copy', 0, 0],
+                [calls]
+            ]
+        ]
+    ]
+]};
+                    false -> case (Mode =:= 'mir-x29-hi-pos') of
+                        true -> {values, [
+    [
+        func,
+        fv_x29hi,
+        [[x, val]],
+        '->',
+        [val],
+        [attrs],
+        [
+            block,
+            entry,
+            [[x, val]],
+            ['=', [fv, val], ['h.const', [data, vec_fv]], [facts, [kind, vec]]],
+            [ret, x]
+        ]
+    ]
+], [
+    [
+        "xfn_fv_x29hi",
+        0,
+        32,
+        true,
+        [
+            [lbl, "xfn_fv_x29hi"],
+            ['stp-pre', 29, 30, 31, -2],
+            ['mov-rr', 29, 31],
+            ['sub-i', 31, 31, 32],
+            ['adr-ldr-x', 16, "xq_fv"],
+            ['stp-off', 16, 16, 29, -1],
+            ['mov-rr', 31, 29],
+            ['ldp-post', 29, 30, 31, 2],
+            [ret]
+        ],
+        nil,
+        [
+            ev,
+            1,
+            [
+                'csp-v1',
+                0,
+                -1,
+                [imap, [fn, "fv_x29hi"], [0, 0, main, 4, 5], [0, 1, main, 5, 9]],
+                [def, ["x", [[main, -2, 0]], "x0"], ["fv", [[main, 4, 0]], "x16"]],
+                [use],
+                [calls]
+            ],
+            ['air-fn', "fv_x29hi"],
+            [
+                'tier2-v1',
+                [sig, [params, val], [rets, val], legacy],
+                [layout, [0, val, gpr, 0]],
+                0,
+                0,
+                ['entry-copy', 0, 0],
+                [calls]
+            ]
+        ]
+    ]
+]};
+                        false -> case (Mode =:= 'air-chain20') of
+                            true -> {values, [
+    ([
+        func,
+        fv_chain20,
+        [[a, val]],
+        '->',
+        [val],
+        [attrs],
+        [
+            block,
+            entry,
+            [[a, val]],
+            ['=', [fv, val], ['h.const', [data, vec_fv]], [facts, [kind, vec]]],
+            [jump, c19, fv]
+        ]
+    ] ++ xav_a64_csp_fv_chain20_blks(19, nil))
+], nil};
+                            false -> xav_a64_csp_fv_extras_c(Mode)
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Return `(values extra-air extra-mir)` companion functions for `xav-a64-csp-fixvec-dump` under `mode`.
+% local
+% -spec xav_a64_csp_fv_extras(atom()) -> {list(), list()}.
+xav_a64_csp_fv_extras(Mode) ->
+    case (Mode =:= 'ok-dead-get') of
+        true -> {values, [
+    [
+        func,
+        fv_dead_get,
+        nil,
+        '->',
+        [val],
+        [attrs],
+        [block, entry, nil, ['=', [v0, val], ['h.const', [data, vec_fv]], [facts, [kind, vec]]], [ret, v0]]
+    ]
+], [
+    [
+        "xfn_fv_dget",
+        0,
+        0,
+        nil,
+        [[lbl, "xfn_fv_dget"], ['adr-ldr-x', 0, "xq_fv"], [ret]],
+        nil,
+        [
+            ev,
+            1,
+            [
+                'csp-v1',
+                0,
+                -1,
+                [imap, [fn, "fv_dead_get"], [0, 0, main, 1, 2], [0, 1, main, 2, 3]],
+                [def, ["v0", [[main, 1, 0]], "x0"]],
+                [use],
+                [calls]
+            ],
+            ['air-fn', "fv_dead_get"],
+            ['tier2-v1', [sig, [params], [rets, val], legacy], [layout], 0, 0, ['entry-copy', 0, 0], [calls]]
+        ]
+    ]
+]};
+        false -> case (Mode =:= 'mir-leak') of
+            true -> {values, [
+    [
+        func,
+        fv_leaker,
+        [[x, val]],
+        '->',
+        [val],
+        [attrs],
+        [
+            block,
+            entry,
+            [[x, val]],
+            ['=', [fv, val], ['h.const', [data, vec_fv]], [facts, [kind, vec]]],
+            ['=', [r, val], ['call.rt', [sym, rt_b_cons], x, x]],
+            [ret, r]
+        ]
+    ]
+], [
+    [
+        "xfn_fv_leak",
+        0,
+        32,
+        true,
+        [
+            [lbl, "xfn_fv_leak"],
+            ['stp-pre', 29, 30, 31, -2],
+            ['mov-rr', 29, 31],
+            ['adr-ldr-x', 0, "xq_fv"],
+            ['mov-rr', 1, 0],
+            [bl, "rt_b_cons"],
+            ['mov-rr', 31, 29],
+            ['ldp-post', 29, 30, 31, 2],
+            [ret]
+        ],
+        nil,
+        [
+            ev,
+            1,
+            [
+                'csp-v1',
+                0,
+                -1,
+                [imap, [fn, "fv_leaker"], [0, 0, main, 3, 4], [0, 1, main, 4, 6], [0, 2, main, 6, 9]],
+                [def, ["x", [[main, -2, 0]], "x0"], ["fv", [[main, 3, 0]], "x0"], ["r", [[main, 5, 0]], "x0"]],
+                [use],
+                [calls, [5, [air, 0, 1, main], 1]]
+            ],
+            ['air-fn', "fv_leaker"],
+            [
+                'tier2-v1',
+                [sig, [params, val], [rets, val], legacy],
+                [layout, [0, val, gpr, 0]],
+                0,
+                0,
+                ['entry-copy', 0, 0],
+                [calls]
+            ]
+        ]
+    ]
+]};
+            false -> case (Mode =:= 'mir-sturd-sp-leak') of
+                true -> {values, [
+    [
+        func,
+        fv_spleak,
+        [[x, val]],
+        '->',
+        [val],
+        [attrs],
+        [
+            block,
+            entry,
+            [[x, val]],
+            ['=', [fv, val], ['h.const', [data, vec_fv]], [facts, [kind, vec]]],
+            [ret, x]
+        ]
+    ]
+], [
+    [
+        "xfn_fv_spleak",
+        0,
+        32,
+        true,
+        [
+            [lbl, "xfn_fv_spleak"],
+            ['stp-pre', 29, 30, 31, -2],
+            ['mov-rr', 29, 31],
+            ['sub-i', 31, 31, 16],
+            ['adr-ldr-x', 2, "xq_fv"],
+            ['fmov-dx', 0, 2],
+            ['stur-d', 0, 31, 0],
+            [movz, 0, 7, 0],
+            ['fmov-dx', 0, 0],
+            ['mov-rr', 31, 29],
+            ['ldp-post', 29, 30, 31, 2],
+            [ret]
+        ],
+        nil,
+        [
+            ev,
+            1,
+            [
+                'csp-v1',
+                0,
+                -1,
+                [imap, [fn, "fv_spleak"], [0, 0, main, 4, 5], [0, 1, main, 5, 12]],
+                [def, ["x", [[main, -2, 0]], "x0"], ["fv", [[main, 4, 0]], "x2"]],
+                [use],
+                [calls]
+            ],
+            ['air-fn', "fv_spleak"],
+            [
+                'tier2-v1',
+                [sig, [params, val], [rets, val], legacy],
+                [layout, [0, val, gpr, 0]],
+                0,
+                0,
+                ['entry-copy', 0, 0],
+                [calls]
+            ]
+        ]
+    ]
+]};
+                false -> case (Mode =:= 'mir-jtbl-leak2') of
+                    true -> {values, [
+    [
+        func,
+        fv_jtleak,
+        [[x, val]],
+        '->',
+        [val],
+        [attrs],
+        [
+            block,
+            entry,
+            [[x, val]],
+            ['=', [fv, val], ['h.const', [data, vec_fv]], [facts, [kind, vec]]],
+            ['=', [r, val], ['call.rt', [sym, rt_b_cons], x, x]],
+            [ret, r]
+        ]
+    ]
+], [
+    [
+        "xfn_fv_jtleak",
+        0,
+        32,
+        true,
+        [
+            [lbl, "xfn_fv_jtleak"],
+            ['stp-pre', 29, 30, 31, -2],
+            ['mov-rr', 29, 31],
+            ['adr-ldr-x', 2, "xq_fv"],
+            ['and-bm', 6, 0, 0, 0],
+            ['adr-lbl', 7, "xjtbl_fvl"],
+            ['ldr-rx', 7, 7, 6, 1],
+            [br, 7],
+            [lbl, ".Ljl0"],
+            [movz, 0, 7, 0],
+            ['mov-rr', 31, 29],
+            ['ldp-post', 29, 30, 31, 2],
+            [ret],
+            [lbl, ".Ljl1"],
+            ['mov-rr', 0, 2],
+            ['mov-rr', 1, 2],
+            [bl, "rt_b_cons"],
+            ['mov-rr', 31, 29],
+            ['ldp-post', 29, 30, 31, 2],
+            [ret]
+        ],
+        [["xjtbl_fvl", ".Ljl0", ".Ljl1"]],
+        [
+            ev,
+            1,
+            [
+                'csp-v1',
+                0,
+                -1,
+                [imap, [fn, "fv_jtleak"], [0, 0, main, 3, 4], [0, 1, main, 4, 17], [0, 2, main, 17, 20]],
+                [def, ["x", [[main, -2, 0]], "x0"], ["fv", [[main, 3, 0]], "x2"], ["r", [[main, 16, 0]], "x0"]],
+                [use],
+                [calls, [16, [air, 0, 1, main], 1]]
+            ],
+            ['air-fn', "fv_jtleak"],
+            [
+                'tier2-v1',
+                [sig, [params, val], [rets, val], legacy],
+                [layout, [0, val, gpr, 0]],
+                0,
+                0,
+                ['entry-copy', 0, 0],
+                [calls]
+            ]
+        ]
+    ]
+]};
+                    false -> xav_a64_csp_fv_extras_b(Mode)
+                end
+            end
+        end
+    end.
+
+%% Return the entry-block AIR body of `xav-a64-csp-fixvec-dump` for `mode`.
+% local
+% -spec xav_a64_csp_fv_entry_body(atom()) -> list().
+xav_a64_csp_fv_entry_body(Mode) ->
+    case (Mode =:= 'ok-sc8') of
+        true -> [
+            ['=', [fv, val], ['h.const', [data, vec_fv]], [facts, [kind, vec]]],
+            ['=', [i0, i64], ['l.add', k, [i, 0]]],
+            ['=', [i1, i64], ['l.shl', k, [i, 3]]],
+            ['=', [ln, i64], ['l.load', [type, i64], fv, [i, 3]]],
+            ['=', [c, b1], ['l.ult', i0, ln]],
+            [br, c, bfast, bcold]
+        ];
+        false -> case (Mode =:= 'air-lstore') of
+            true -> [
+                ['=', [fv, val], ['h.const', [data, vec_fv]], [facts, [kind, vec]]],
+                ['l.store', [type, val], fv, [i, 11], a],
+                ['=', [i0, i64], ['l.shl', k, [i, 3]]],
+                ['=', [i1, i64], ['l.add', i0, [i, 8]]],
+                ['=', [ln, i64], ['l.load', [type, i64], fv, [i, 3]]],
+                ['=', [lb, i64], ['l.shl', ln, [i, 3]]],
+                ['=', [c, b1], ['l.ult', i1, lb]],
+                [br, c, bfast, bcold]
+            ];
+            false -> case (Mode =:= 'air-escape') of
+                true -> [
+                    ['=', [fv, val], ['h.const', [data, vec_fv]], [facts, [kind, vec]]],
+                    ['=', [esc, val], ['call.rt', [sym, rt_b_cons], fv, a]],
+                    ['=', [i0, i64], ['l.shl', k, [i, 3]]],
+                    ['=', [i1, i64], ['l.add', i0, [i, 8]]],
+                    ['=', [ln, i64], ['l.load', [type, i64], fv, [i, 3]]],
+                    ['=', [lb, i64], ['l.shl', ln, [i, 3]]],
+                    ['=', [c, b1], ['l.ult', i1, lb]],
+                    [br, c, bfast, bcold]
+                ];
+                false -> case (Mode =:= 'diff-vec') of
+                    true -> [
+                        ['=', [fv, val], ['h.const', [data, vec_fv]], [facts, [kind, vec]]],
+                        ['=', [fv2, val], ['h.const', [data, vec_fv2]], [facts, [kind, vec]]],
+                        ['=', [i0, i64], ['l.shl', k, [i, 3]]],
+                        ['=', [i1, i64], ['l.add', i0, [i, 8]]],
+                        ['=', [ln, i64], ['l.load', [type, i64], fv2, [i, 3]]],
+                        ['=', [lb, i64], ['l.shl', ln, [i, 3]]],
+                        ['=', [c, b1], ['l.ult', i1, lb]],
+                        [br, c, bfast, bcold]
+                    ];
+                    false -> case (Mode =:= 'nonfix-idx') of
+                        true -> [
+                            ['=', [fv, val], ['h.const', [data, vec_fv]], [facts, [kind, vec]]],
+                            ['=', [i0, i64], ['l.add', k, [i, 1]]],
+                            ['=', [i1, i64], ['l.add', i0, [i, 8]]],
+                            ['=', [ln, i64], ['l.load', [type, i64], fv, [i, 3]]],
+                            ['=', [lb, i64], ['l.shl', ln, [i, 3]]],
+                            ['=', [c, b1], ['l.ult', i1, lb]],
+                            [br, c, bfast, bcold]
+                        ];
+                        false -> case (Mode =:= 'unalign-x') of
+                            true -> [
+                                ['=', [fv, val], ['h.const', [data, vec_fv]], [facts, [kind, vec]]],
+                                ['=', [i0, i64], ['l.shl', k, [i, 3]]],
+                                ['=', [i1, i64], ['l.add', i0, [i, 4]]],
+                                ['=', [ln, i64], ['l.load', [type, i64], fv, [i, 3]]],
+                                ['=', [lb, i64], ['l.shl', ln, [i, 3]]],
+                                ['=', [c, b1], ['l.ult', i1, lb]],
+                                [br, c, bfast, bcold]
+                            ];
+                            false -> case (Mode =:= 'two-pred') of
+                                true -> [
+                                    ['=', [fv, val], ['h.const', [data, vec_fv]], [facts, [kind, vec]]],
+                                    ['=', [i0, i64], ['l.shl', k, [i, 3]]],
+                                    ['=', [i1, i64], ['l.add', i0, [i, 8]]],
+                                    ['=', [ln, i64], ['l.load', [type, i64], fv, [i, 3]]],
+                                    ['=', [lb, i64], ['l.shl', ln, [i, 3]]],
+                                    ['=', [c, b1], ['l.ult', i1, lb]],
+                                    [br, c, bfast, b2]
+                                ];
+                                false -> [
+                                    ['=', [fv, val], ['h.const', [data, vec_fv]], [facts, [kind, vec]]],
+                                    ['=', [i0, i64], ['l.shl', k, [i, 3]]],
+                                    ['=', [i1, i64], ['l.add', i0, [i, 8]]],
+                                    ['=', [ln, i64], ['l.load', [type, i64], fv, [i, 3]]],
+                                    ['=', [lb, i64], ['l.shl', ln, [i, 3]]],
+                                    ['=', [c, b1], ['l.ult', i1, lb]],
+                                    [br, c, bfast, bcold]
+                                ]
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Build an A-CSP dump exercising an immutable `(data fv vec ...)` diamond (`l.ult`-guarded `l.loadx` + cold
+%% `rt_b_vec_ref` joined into `(v val (fix))`, unboxed via `l.val.bits` and spilled raw across a cold safepoint).
+% local
+% -spec xav_a64_csp_fixvec_dump(string(), atom()) -> list().
+xav_a64_csp_fixvec_dump(Fname, Mode) ->
+    {values, ExtraAir, ExtraMir} = xav_a64_csp_fv_extras(Mode),
+    Dv = case (Mode =:= mix) of
+        true -> al_vec([1, "heap", 3, 4]);
+        false -> al_vec([1, 2, 3, 4])
+    end,
+    Lo = case (Mode =:= 'bad-off') of
+        true -> 27;
+        false -> case (Mode =:= 'ok-sc8') of
+            true -> 11;
+            false -> case (Mode =:= 'unalign-x') of
+                true -> 15;
+                false -> 19
+            end
+        end
+    end,
+    Sc = case (Mode =:= 'ok-sc8') of
+        true -> 8;
+        false -> 1
+    end,
+    Datas = case (Mode =:= 'dup-data') of
+        true -> [[data, vec_fv, string, "evil"], [data, vec_fv, vec, Dv]];
+        false -> case (Mode =:= 'diff-vec') of
+            true -> [[data, vec_fv, vec, Dv], [data, vec_fv2, vec, al_vec([1, 2, 3, 4, 5, 6])]];
+            false -> [[data, vec_fv, vec, Dv]]
+        end
+    end,
+    MidBlks = case (Mode =:= 'two-pred') of
+        true -> [[block, b2, nil, [br, c, bfast, bcold]]];
+        false -> nil
+    end,
+    AirFn = append(
+        [
+            func,
+            al_sym(Fname),
+            [[a, val], [k, i64]],
+            '->',
+            [val],
+            [attrs],
+            ([block, entry, [[a, val], [k, i64]]] ++ xav_a64_csp_fv_entry_body(Mode))
+        ],
+        MidBlks,
+        [
+            [
+                block,
+                bfast,
+                nil,
+                ['=', [e0, val], ['l.loadx', [type, val], fv, i0, [i, Sc], [i, Lo]]],
+                [jump, mrg, e0]
+            ],
+            [
+                block,
+                bcold,
+                nil,
+                [attrs, cold],
+                ['=', [kf, val], ['l.fix.word', i1], [attr, tag0, true]],
+                ['=', [e1, val], ['call.rt', [sym, rt_b_vec_ref], fv, kf]],
+                [jump, mrg, e1]
+            ],
+            [
+                block,
+                mrg,
+                [[ev, val, [fix]]],
+                [attrs, cold],
+                ['=', [eb, i64], ['l.val.bits', ev]],
+                ['=', [r, val], ['call.rt', [sym, rt_b_cons], a, a]],
+                ['=', [sh, i64], ['l.shl', eb, [i, 3]]],
+                ['=', [res, val], ['l.fix.word', sh], [attr, tag0, true]],
+                [ret, res]
+            ]
+        ]
+    ),
+    MirPre = [
+        [lbl, Fname],
+        ['stp-pre', 29, 30, 31, -2],
+        ['mov-rr', 29, 31],
+        ['sub-i', 31, 31, 48],
+        [movz, 16, 2, 0],
+        ['stp-off', 19, 16, 29, -2],
+        [movz, 16, 7, 0],
+        ['stur-x', 16, 29, -24],
+        ['mov-rr', 19, 0],
+        ['adr-ldr-x', 2, "xq_fv"]
+    ],
+    MirMid = case (Mode =:= 'mir-sturx') of
+        true -> [
+            ['stur-x', 19, 2, 11],
+            [ubfm, 4, 1, 61, 60],
+            ['add-i', 3, 4, 8],
+            ['ldur-x', 5, 2, 3],
+            ['cmp-r-lsl', 3, 5, 3],
+            [bcond, "cs", ".Lcold"]
+        ];
+        false -> case (Mode =:= 'mir-fmov-sturx') of
+            true -> [
+                ['fmov-dx', 0, 2],
+                ['fmov-xd', 6, 0],
+                ['stur-x', 19, 6, 11],
+                [ubfm, 4, 1, 61, 60],
+                ['add-i', 3, 4, 8],
+                ['ldur-x', 5, 2, 3],
+                ['cmp-r-lsl', 3, 5, 3],
+                [bcond, "cs", ".Lcold"]
+            ];
+            false -> case (Mode =:= 'mir-ubfm') of
+                true -> [
+                    [ubfm, 6, 2, 0, 63],
+                    ['stur-x', 19, 6, 11],
+                    [ubfm, 4, 1, 61, 60],
+                    ['add-i', 3, 4, 8],
+                    ['ldur-x', 5, 2, 3],
+                    ['cmp-r-lsl', 3, 5, 3],
+                    [bcond, "cs", ".Lcold"]
+                ];
+                false -> case (Mode =:= 'mir-eorbm') of
+                    true -> [
+                        ['eor-bm', 6, 2, 0, 0],
+                        ['eor-bm', 6, 6, 0, 0],
+                        ['stur-x', 19, 6, 11],
+                        [ubfm, 4, 1, 61, 60],
+                        ['add-i', 3, 4, 8],
+                        ['ldur-x', 5, 2, 3],
+                        ['cmp-r-lsl', 3, 5, 3],
+                        [bcond, "cs", ".Lcold"]
+                    ];
+                    false -> case (Mode =:= 'mir-mul') of
+                        true -> [
+                            [movz, 7, 1, 0],
+                            [mul, 6, 2, 7],
+                            ['stur-x', 19, 6, 11],
+                            [ubfm, 4, 1, 61, 60],
+                            ['add-i', 3, 4, 8],
+                            ['ldur-x', 5, 2, 3],
+                            ['cmp-r-lsl', 3, 5, 3],
+                            [bcond, "cs", ".Lcold"]
+                        ];
+                        false -> case (Mode =:= 'mir-vumovs') of
+                            true -> [
+                                ['fmov-dx', 0, 2],
+                                ['v-umov-s', 6, 0, 0],
+                                ['stur-x', 19, 6, 11],
+                                [ubfm, 4, 1, 61, 60],
+                                ['add-i', 3, 4, 8],
+                                ['ldur-x', 5, 2, 3],
+                                ['cmp-r-lsl', 3, 5, 3],
+                                [bcond, "cs", ".Lcold"]
+                            ];
+                            false -> case (Mode =:= 'mir-sturd-sp') of
+                                true -> [
+                                    ['fmov-dx', 0, 2],
+                                    ['stur-d', 0, 31, 0],
+                                    ['ldur-x', 6, 31, 0],
+                                    ['stur-x', 19, 6, 11],
+                                    [ubfm, 4, 1, 61, 60],
+                                    ['add-i', 3, 4, 8],
+                                    ['ldur-x', 5, 2, 3],
+                                    ['cmp-r-lsl', 3, 5, 3],
+                                    [bcond, "cs", ".Lcold"]
+                                ];
+                                false -> case (Mode =:= 'mir-jtbl-slot2') of
+                                    true -> [
+                                        ['and-bm', 6, 1, 0, 0],
+                                        ['adr-lbl', 7, "xjtbl_fv"],
+                                        ['ldr-rx', 7, 7, 6, 1],
+                                        [br, 7],
+                                        [lbl, ".Ljt0"],
+                                        [b, ".Ljt_ok"],
+                                        [lbl, ".Ljt1"],
+                                        ['stur-x', 19, 2, 11],
+                                        [lbl, ".Ljt_ok"],
+                                        [ubfm, 4, 1, 61, 60],
+                                        ['add-i', 3, 4, 8],
+                                        ['ldur-x', 5, 2, 3],
+                                        ['cmp-r-lsl', 3, 5, 3],
+                                        [bcond, "cs", ".Lcold"]
+                                    ];
+                                    false -> case (Mode =:= 'ok-sc8') of
+                                        true -> [
+                                            ['mov-rr', 4, 1],
+                                            [ubfm, 3, 1, 61, 60],
+                                            ['ldur-x', 5, 2, 3],
+                                            ['cmp-r', 4, 5],
+                                            [bcond, "cs", ".Lcold"]
+                                        ];
+                                        false -> [
+                                            [ubfm, 4, 1, 61, 60],
+                                            ['add-i', 3, 4, 8],
+                                            ['ldur-x', 5, 2, 3],
+                                            ['cmp-r-lsl', 3, 5, 3],
+                                            [bcond, "cs", ".Lcold"]
+                                        ]
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end,
+    Jtbls = case (Mode =:= 'mir-jtbl-slot2') of
+        true -> [["xjtbl_fv", ".Ljt0", ".Ljt1"]];
+        false -> nil
+    end,
+    MirPost = [
+        ['add-i', 16, 2, Lo],
+        [
+            'ldr-rx',
+            0,
+            16,
+            4,
+            case (Mode =:= 'ok-sc8') of
+                true -> 1;
+                false -> 0
+            end
+        ],
+        [b, ".Lmrg"],
+        [lbl, ".Lcold"],
+        ['mov-rr', 0, 2],
+        ['mov-rr', 1, 3],
+        [bl, "rt_b_vec_ref"],
+        [lbl, ".Lmrg"],
+        ['stur-x', 0, 29, -32],
+        ['mov-rr', 0, 19],
+        ['mov-rr', 1, 19],
+        [bl, "rt_b_cons"],
+        ['ldur-x', 0, 29, -32],
+        [ubfm, 0, 0, 61, 60],
+        ['ldur-x', 19, 29, -16],
+        ['mov-rr', 31, 29],
+        ['ldp-post', 29, 30, 31, 2],
+        [ret]
+    ],
+    Insts = (MirPre ++ (MirMid ++ MirPost)),
+    D = al_wrap((xav_list_len(MirMid) - 5)),
+    C1 = al_wrap((21 + D)),
+    C2 = al_wrap((26 + D)),
+    EbI = case ((Mode =:= 'air-lstore') orelse (Mode =:= 'air-escape') orelse (Mode =:= 'diff-vec')) of
+        true -> 1;
+        false -> 0
+    end,
+    B0 = case (Mode =:= 'two-pred') of
+        true -> 2;
+        false -> 1
+    end,
+    Im = case (Mode =:= 'ok-sc8') of
+        true ->
+            [
+                imap,
+                [fn, Fname],
+                [0, 0, main, 8, 10],
+                [0, 1, main, 10, 11],
+                [0, 2, main, 11, 12],
+                [0, 3, main, 12, 13],
+                [0, 4, main, 13, 14],
+                [0, 5, main, 14, 15],
+                [1, 0, main, 15, 17],
+                [1, 1, main, 17, 18],
+                [2, 0, main, 18, 19],
+                [2, 1, main, 19, 22],
+                [2, 2, main, 22, 22],
+                [3, 0, main, 22, 23],
+                [3, 1, main, 23, 28],
+                [3, 2, main, 28, 29],
+                [3, 3, main, 29, 29],
+                [3, 4, main, 29, 33]
+            ];
+        false ->
+            append(
+                [imap, [fn, Fname], [0, 0, main, 8, al_wrap((10 + D))]],
+                case (EbI =:= 1) of
+                    true -> [[0, 1, main, al_wrap((10 + D)), al_wrap((10 + D))]];
+                    false -> nil
+                end,
+                [
+                    [0, al_wrap((1 + EbI)), main, al_wrap((10 + D)), al_wrap((11 + D))],
+                    [0, al_wrap((2 + EbI)), main, al_wrap((11 + D)), al_wrap((12 + D))],
+                    [0, al_wrap((3 + EbI)), main, al_wrap((12 + D)), al_wrap((13 + D))],
+                    [0, al_wrap((4 + EbI)), main, al_wrap((13 + D)), al_wrap((13 + D))],
+                    [0, al_wrap((5 + EbI)), main, al_wrap((13 + D)), al_wrap((14 + D))],
+                    [0, al_wrap((6 + EbI)), main, al_wrap((14 + D)), al_wrap((15 + D))]
+                ],
+                case (Mode =:= 'two-pred') of
+                    true -> [[1, 0, main, al_wrap((15 + D)), al_wrap((15 + D))]];
+                    false -> nil
+                end,
+                [
+                    [B0, 0, main, al_wrap((15 + D)), al_wrap((17 + D))],
+                    [B0, 1, main, al_wrap((17 + D)), al_wrap((18 + D))],
+                    [al_wrap((B0 + 1)), 0, main, al_wrap((18 + D)), al_wrap((19 + D))],
+                    [al_wrap((B0 + 1)), 1, main, al_wrap((19 + D)), al_wrap((22 + D))],
+                    [al_wrap((B0 + 1)), 2, main, al_wrap((22 + D)), al_wrap((22 + D))],
+                    [al_wrap((B0 + 2)), 0, main, al_wrap((22 + D)), al_wrap((23 + D))],
+                    [al_wrap((B0 + 2)), 1, main, al_wrap((23 + D)), al_wrap((28 + D))],
+                    [al_wrap((B0 + 2)), 2, main, al_wrap((28 + D)), al_wrap((29 + D))],
+                    [al_wrap((B0 + 2)), 3, main, al_wrap((29 + D)), al_wrap((29 + D))],
+                    [al_wrap((B0 + 2)), 4, main, al_wrap((29 + D)), al_wrap((33 + D))]
+                ]
+            )
+    end,
+    MainMir = [
+        Fname,
+        2,
+        48,
+        true,
+        Insts,
+        Jtbls,
+        [
+            ev,
+            1,
+            [
+                'csp-v1',
+                2,
+                7,
+                Im,
+                [
+                    def,
+                    ["a", [[main, -2, 0]], "x19"],
+                    ["k", [[main, -2, 0]], "x1"],
+                    ["fv", [[main, 9, 0]], "x2"],
+                    ["i0", [[main, al_wrap((10 + D)), 0]], "x4"],
+                    ["i1", [[main, al_wrap((11 + D)), 0]], "x3"],
+                    ["ln", [[main, al_wrap((12 + D)), 0]], "x5"],
+                    ["e0", [[main, al_wrap((16 + D)), 0]], "x0"],
+                    ["kf", [[main, -1, 0]], "=i1"],
+                    ["e1", [[main, C1, 0]], "x0"],
+                    ["ev", [[main, -2, 0]], "x0"],
+                    ["eb", [[main, -1, 0]], "=ev"],
+                    ["r", [[main, C2, 0]], "x0"],
+                    ["sh", [[main, al_wrap((28 + D)), 0]], "x0"],
+                    ["res", [[main, -1, 0]], "=sh"]
+                ],
+                [use],
+                [calls, [C1, [air, al_wrap((B0 + 1)), 1, main], 1], [C2, [air, al_wrap((B0 + 2)), 1, main], 1]],
+                [site, C1, [plan]],
+                [site, C2, [plan, ["x0", raw, -32]]]
+            ],
+            ['air-fn', Fname],
+            [
+                'tier2-v1',
+                [sig, [params, val, i64], [rets, val], legacy],
+                [layout, [0, val, gpr, 0], [1, i64, gpr, 1]],
+                0,
+                0,
+                ['entry-copy', 0, 0],
+                [calls]
+            ]
+        ]
+    ],
+    [
+        'xa-air-a64-mir-dump-v2',
+        "a64-fixvec",
+        nil,
+        (['air-module', m] ++ (Datas ++ (ExtraAir ++ [AirFn]))),
+        case (Mode =:= 'mir-x29-hi-pos') of
+            true -> al_cons(MainMir, ExtraMir);
+            false -> (ExtraMir ++ [MainMir])
+        end
+    ].
+
+%% Positive A-CSP fixtures (slot-scoped constant edge-rename, empty-range `tj`-clamped watches, and immutable fixvec loads).
 % local
 % -spec xav_a64_csp_pos_r1074_cases() -> list().
 xav_a64_csp_pos_r1074_cases() ->
     [
         ["a64-csp-pos-r1074-const-ren-scoped", nil, xav_a64_csp_r1074_const_ren_dump("xfn_r1074crp", nil)],
-        ["a64-csp-pos-r1074-empty-use-tj-clamp", nil, xav_a64_csp_r1074_tj_clamp_dump("xfn_r1074tjp", nil)]
+        ["a64-csp-pos-r1074-empty-use-tj-clamp", nil, xav_a64_csp_r1074_tj_clamp_dump("xfn_r1074tjp", nil)],
+        ["a64-csp-pos-fixvec-diamond", nil, xav_a64_csp_fixvec_dump("xfn_fvp1", ok)],
+        ["a64-csp-pos-fixvec-loadx-sc8", nil, xav_a64_csp_fixvec_dump("xfn_fvp2", 'ok-sc8')],
+        ["a64-csp-pos-fixvec-dead-getter", nil, xav_a64_csp_fixvec_dump("xfn_fvp3", 'ok-dead-get')],
+        ["a64-csp-pos-fixvec-load-elem0", nil, xav_a64_csp_fixvec_ld_dump("xfn_fvp4", 11)],
+        ["a64-csp-pos-fixvec-load-elem3", nil, xav_a64_csp_fixvec_ld_dump("xfn_fvp5", 35)]
     ].
 
-%% Negative A-CSP fixtures for R1074 (val-in-raw-slot still stale and clobbered value before `tj`-clamped watch).
+%% Negative A-CSP fixtures (val-in-raw-slot, clobbered `tj`-clamped watch, and fixvec mutability/guard/alignment pins).
 % local
 % -spec xav_a64_csp_neg_r1074_cases() -> list().
 xav_a64_csp_neg_r1074_cases() ->
@@ -5122,6 +6833,282 @@ xav_a64_csp_neg_r1074_cases() ->
             nil,
             xav_a64_csp_r1074_tj_clamp_dump("xfn_r1074tjn", true),
             "no longer held anywhere"
+        ],
+        [
+            "a64-csp-neg-fixvec-mixed-data",
+            nil,
+            xav_a64_csp_fixvec_dump("xfn_fvn1", mix),
+            "x0 read after a safepoint left it stale"
+        ],
+        [
+            "a64-csp-neg-fixvec-unguarded-loadx",
+            nil,
+            xav_a64_csp_fixvec_dump("xfn_fvn2", 'bad-off'),
+            "x0 read after a safepoint left it stale"
+        ],
+        [
+            "a64-csp-neg-fixvec-air-lstore",
+            nil,
+            xav_a64_csp_fixvec_dump("xfn_fvn3", 'air-lstore'),
+            "x0 read after a safepoint left it stale"
+        ],
+        [
+            "a64-csp-neg-fixvec-air-escape",
+            nil,
+            xav_a64_csp_fixvec_dump("xfn_fvn4", 'air-escape'),
+            "x0 read after a safepoint left it stale"
+        ],
+        [
+            "a64-csp-neg-fixvec-mir-sturx",
+            nil,
+            xav_a64_csp_fixvec_dump("xfn_fvn5", 'mir-sturx'),
+            "forbidden store through immutable static quote pointer x2"
+        ],
+        [
+            "a64-csp-neg-fixvec-mir-fmov-sturx",
+            nil,
+            xav_a64_csp_fixvec_dump("xfn_fvn6", 'mir-fmov-sturx'),
+            "forbidden store through immutable static quote pointer x6"
+        ],
+        [
+            "a64-csp-neg-fixvec-mir-ubfm",
+            nil,
+            xav_a64_csp_fixvec_dump("xfn_fvn16", 'mir-ubfm'),
+            "forbidden store through immutable static quote pointer x6"
+        ],
+        [
+            "a64-csp-neg-fixvec-mir-eorbm",
+            nil,
+            xav_a64_csp_fixvec_dump("xfn_fvn17", 'mir-eorbm'),
+            "forbidden store through immutable static quote pointer x6"
+        ],
+        [
+            "a64-csp-neg-fixvec-mir-mul",
+            nil,
+            xav_a64_csp_fixvec_dump("xfn_fvn18", 'mir-mul'),
+            "forbidden store through immutable static quote pointer x6"
+        ],
+        [
+            "a64-csp-neg-fixvec-mir-vumovs",
+            nil,
+            xav_a64_csp_fixvec_dump("xfn_fvn19", 'mir-vumovs'),
+            "forbidden store through immutable static quote pointer x6"
+        ],
+        [
+            "a64-csp-neg-fixvec-mir-sturd-sp",
+            nil,
+            xav_a64_csp_fixvec_dump("xfn_fvn20", 'mir-sturd-sp'),
+            "forbidden store through immutable static quote pointer x6"
+        ],
+        [
+            "a64-csp-neg-fixvec-mir-sturd-sp-leak",
+            nil,
+            xav_a64_csp_fixvec_dump("xfn_fvn21", 'mir-sturd-sp-leak'),
+            "x0 read after a safepoint left it stale"
+        ],
+        [
+            "a64-csp-neg-fixvec-jtbl-slot2",
+            nil,
+            xav_a64_csp_fixvec_dump("xfn_fvn22", 'mir-jtbl-slot2'),
+            "forbidden store through immutable static quote pointer x2"
+        ],
+        [
+            "a64-csp-neg-fixvec-mir-jtbl-leak-slot2",
+            nil,
+            xav_a64_csp_fixvec_dump("xfn_fvn23", 'mir-jtbl-leak2'),
+            "x0 read after a safepoint left it stale"
+        ],
+        [
+            "a64-csp-neg-fixvec-mir-leak-call",
+            nil,
+            xav_a64_csp_fixvec_dump("xfn_fvn7", 'mir-leak'),
+            "x0 read after a safepoint left it stale"
+        ],
+        [
+            "a64-csp-neg-fixvec-dup-data",
+            nil,
+            xav_a64_csp_fixvec_dump("xfn_fvn8", 'dup-data'),
+            "x0 read after a safepoint left it stale"
+        ],
+        [
+            "a64-csp-neg-fixvec-diff-vec-guard",
+            nil,
+            xav_a64_csp_fixvec_dump("xfn_fvn9", 'diff-vec'),
+            "x0 read after a safepoint left it stale"
+        ],
+        [
+            "a64-csp-neg-fixvec-two-pred-guard",
+            nil,
+            xav_a64_csp_fixvec_dump("xfn_fvn10", 'two-pred'),
+            "x0 read after a safepoint left it stale"
+        ],
+        [
+            "a64-csp-neg-fixvec-loadx-unaligned",
+            nil,
+            xav_a64_csp_fixvec_dump("xfn_fvn11", 'unalign-x'),
+            "x0 read after a safepoint left it stale"
+        ],
+        [
+            "a64-csp-neg-fixvec-loadx-nonfix-idx",
+            nil,
+            xav_a64_csp_fixvec_dump("xfn_fvn12", 'nonfix-idx'),
+            "x0 read after a safepoint left it stale"
+        ],
+        [
+            "a64-csp-neg-fixvec-load-oob",
+            nil,
+            xav_a64_csp_fixvec_ld_dump("xfn_fvn13", 43),
+            "val ev live across a cold safepoint is in no root register or GC slot"
+        ],
+        [
+            "a64-csp-neg-fixvec-load-unaligned",
+            nil,
+            xav_a64_csp_fixvec_ld_dump("xfn_fvn14", 15),
+            "val ev live across a cold safepoint is in no root register or GC slot"
+        ],
+        [
+            "a64-csp-neg-fixvec-mir-nonx29-store",
+            nil,
+            xav_a64_csp_fixvec_dump("xfn_fvn24", 'mir-nonx29-store'),
+            "x0 read after a safepoint left it stale"
+        ],
+        [
+            "a64-csp-neg-fixvec-mir-cs-x19-leak",
+            nil,
+            xav_a64_csp_fixvec_dump("xfn_fvn25", 'mir-cs-x19-leak'),
+            "x0 read after a safepoint left it stale"
+        ],
+        [
+            "a64-csp-neg-fixvec-mir-cs-v8-leak",
+            nil,
+            xav_a64_csp_fixvec_dump("xfn_fvn26", 'mir-cs-v8-leak'),
+            "x0 read after a safepoint left it stale"
+        ],
+        [
+            "a64-csp-neg-fixvec-mir-fp-src-taint",
+            nil,
+            xav_a64_csp_fixvec_dump("xfn_fvn27", 'mir-fp-src-taint'),
+            "x0 read after a safepoint left it stale"
+        ],
+        [
+            "a64-csp-neg-fixvec-mir-x29-hi-pos",
+            nil,
+            xav_a64_csp_fixvec_dump("xfn_fvn28", 'mir-x29-hi-pos'),
+            "x0 read after a safepoint left it stale"
+        ],
+        [
+            "a64-csp-neg-fixvec-air-chain20-exhaust",
+            nil,
+            xav_a64_csp_fixvec_dump("xfn_fvn29", 'air-chain20'),
+            "x0 read after a safepoint left it stale"
+        ],
+        [
+            "a64-csp-neg-fixvec-gc-strict-esc",
+            nil,
+            xav_a64_r703_fxv_gc_esc_dump("xfn_fvn30"),
+            "R1 violation: raw unboxed value in callee-saved GC root reg x19"
+        ],
+        [
+            "a64-csp-neg-fixvec-mir-v16-bl-leak",
+            nil,
+            xav_a64_csp_fixvec_dump("xfn_fvn31", 'mir-v16-bl-leak'),
+            "x0 read after a safepoint left it stale"
+        ],
+        [
+            "a64-csp-neg-fixvec-mir-v20-tailb-leak",
+            nil,
+            xav_a64_csp_fixvec_dump("xfn_fvn32", 'mir-v20-tailb-leak'),
+            "x0 read after a safepoint left it stale"
+        ],
+        [
+            "a64-csp-neg-fixvec-mir-postcall-sp-leak",
+            nil,
+            xav_a64_csp_fixvec_dump("xfn_fvn33", 'mir-postcall-sp-leak'),
+            "x0 read after a safepoint left it stale"
+        ],
+        [
+            "a64-csp-neg-fixvec-mir-ret-escape",
+            nil,
+            xav_a64_csp_fixvec_dump("xfn_fvn34", 'mir-ret-escape'),
+            "x0 read after a safepoint left it stale"
+        ],
+        [
+            "a64-csp-neg-xq-x29-sp-reload",
+            nil,
+            xav_a64_csp_t_dump(
+                "xfn_xq_29sp",
+                0,
+                [
+                    [lbl, "xfn_xq_29sp"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    ['sub-i', 31, 31, 32],
+                    ['adr-ldr-x', 16, "xq_s"],
+                    ['stur-x', 16, 29, -32],
+                    [movz, 16, 7, 0],
+                    ['ldur-x', 10, 31, 0],
+                    ['stur-x', 0, 10, 11],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ]
+            ),
+            "forbidden store through immutable static quote pointer x10"
+        ],
+        [
+            "a64-csp-neg-xq-postcall-sp-reload",
+            nil,
+            xav_a64_csp_t_dump(
+                "xfn_xq_pcsp",
+                0,
+                [
+                    [lbl, "xfn_xq_pcsp"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    ['sub-i', 31, 31, 32],
+                    ['adr-ldr-x', 16, "xq_s"],
+                    ['stur-x', 16, 29, -32],
+                    [movz, 16, 7, 0],
+                    [movz, 0, 7, 0],
+                    [movz, 1, 7, 0],
+                    [bl, "rt_b_cons"],
+                    ['ldur-x', 10, 31, 0],
+                    ['stur-x', 0, 10, 11],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ]
+            ),
+            "forbidden store through immutable static quote pointer x10"
+        ],
+        [
+            "a64-csp-neg-xq-sp-store-x29-reload",
+            nil,
+            xav_a64_csp_t_dump(
+                "xfn_xq_sp29",
+                0,
+                [
+                    [lbl, "xfn_xq_sp29"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    ['sub-i', 31, 31, 32],
+                    ['adr-ldr-x', 16, "xq_s"],
+                    ['stur-x', 16, 31, 0],
+                    [movz, 16, 7, 0],
+                    ['ldur-x', 10, 29, -32],
+                    ['stur-x', 0, 10, 11],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ]
+            ),
+            "forbidden store through immutable static quote pointer x10"
+        ],
+        [
+            "a64-csp-neg-fixvec-load-hdr",
+            nil,
+            xav_a64_csp_fixvec_ld_dump("xfn_fvn15", 3),
+            "val ev live across a cold safepoint is in no root register or GC slot"
         ]
     ].
 
@@ -7080,6 +9067,12 @@ xav_a64_csp_simd_vmov_src() ->
 xav_a64_csp_sw_lanes_src() ->
     ("(def- lanes-ok? ((v i64-vec) (i i64) (n i64) (acc i64)) -> bool\n" ++ "  (if (fx>= i n)\n" ++ "    (fx= (fxand acc -4294967296) 0)\n" ++ "    (let ((x0 (i64-vec-ref v i)) (x1 (i64-vec-ref v (fx+ i 1)))\n" ++ "          (x2 (i64-vec-ref v (fx+ i 2))) (x3 (i64-vec-ref v (fx+ i 3))))\n" ++ "      (if (and (fixnump x0) (fixnump x1) (fixnump x2) (fixnump x3))\n" ++ "        (lanes-ok? v (fx+ i 4) n (fxor acc (fxor (fxor x0 x1) (fxor x2 x3))))\n" ++ "        nil))))\n" ++ "(def check-lanes-a ((v i64-vec) (dim i64)) -> i64 (if (lanes-ok? v 0 (fx* dim 32) 0) 1 0))\n" ++ "(def check-lanes-b ((v i64-vec) (dim i64)) -> i64 (if (lanes-ok? v 0 (fx* dim 32) 0) 2 0))\n" ++ "(def main () -> i64 (let ((v (i64-vec-make 64 7))) (fx+ (check-lanes-a v 2) (check-lanes-b v 2))))\n" ++ "(main)\n").
 
+%% Kernel exercising a real `case` jump table (`xjtbl_*`) combined with a quoted `#(...)` fixnum vector under [A-CSP].
+% local
+% -spec xav_a64_csp_jtbl_fixvec_src() -> string().
+xav_a64_csp_jtbl_fixvec_src() ->
+    ("(def- lut () '#(11 23 37 53 71 89 101 127))\n" ++ "(def dispatch ((k i64) (i i64)) -> i64\n" ++ "  (let ((v (lut)))\n" ++ "    (case k\n" ++ "      (0 (fx+ (vec-ref v i) 1))\n" ++ "      (1 (fx+ (vec-ref v (fxand (fx+ i 1) 7)) 2))\n" ++ "      (2 (fx+ (vec-ref v (fxand (fx+ i 2) 7)) 3))\n" ++ "      (3 (fx+ (vec-ref v (fxand (fx+ i 3) 7)) 5))\n" ++ "      (4 (fx+ (vec-ref v (fxand (fx+ i 4) 7)) 7))\n" ++ "      (5 (fx+ (vec-ref v (fxand (fx+ i 5) 7)) 11))\n" ++ "      (else (vec-ref v (fxand i 7))))))\n" ++ "(def main () -> i64 (fx+ (dispatch 0 1) (dispatch 4 2)))\n" ++ "(main)\n").
+
 %% Real-dump csp fixtures: `(pos negs strict-negs)` built from compiled `-v2` dumps, or a diagnostic string.
 % !caps: (!fs !exec !try)
 % -spec xav_a64_csp_real_cases(string(), string()) -> any().
@@ -7091,6 +9084,7 @@ xav_a64_csp_real_cases(Comp, Td) ->
     Fe = xav_a64_csp_real_dump(Comp, Td, "a64_csp_fused_sel", xav_a64_csp_fused_sel_chain_src(), true),
     Ff = xav_a64_csp_real_dump(Comp, Td, "a64_csp_simd_vmov", xav_a64_csp_simd_vmov_src(), true),
     Fg = xav_a64_csp_real_dump(Comp, Td, "a64_csp_sw_lanes", xav_a64_csp_sw_lanes_src(), true),
+    Fh = xav_a64_csp_real_dump(Comp, Td, "a64_csp_jtbl_fv", xav_a64_csp_jtbl_fixvec_src(), true),
     case is_list(Fa) of
         true -> Fa;
         false -> case is_list(Fb) of
@@ -7105,24 +9099,27 @@ xav_a64_csp_real_cases(Comp, Td) ->
                             true -> Ff;
                             false -> case is_list(Fg) of
                                 true -> Fg;
-                                false -> Pick = xav_a64_csp_pick_site(al_nth(4, Fa), 0),
-                                Pfar = xav_a64_csp_pick_far(al_nth(4, Fb), 0),
-                                case (Pick =:= nil orelse Pick =:= []) of
-                                    true -> "real csp dump has no val cold-safepoint site";
-                                    false -> case (Pfar =:= nil orelse Pfar =:= []) of
-                                        true -> "far-offset csp dump has no save slot below x29 - 256";
-                                        false -> Far = xav_a64_csp_far_muts(Fb, Pfar),
-                                        [
-                                            [["a64-csp-real-pos", nil, Fa] | [["a64-csp-real-ptw-rng-o2", nil, Fc] | [["a64-csp-real-r5ub-shift-o2", nil, Fd] | [["a64-csp-real-fused-sel-chain-o2", nil, Fe] | [["a64-csp-real-simd-vmov-o2", nil, Ff] | al_cons(["a64-csp-real-sw-lanes-o2", nil, Fg], al_nth(0, Far))]]]]],
-                                            (xav_a64_csp_site_muts(Fa, Pick) ++ (xav_a64_csp_capture_mut(Fa, Pick) ++ (xav_a64_csp_bind_muts(Fa, al_nth(0, Pick)) ++ al_nth(1, Far)))),
+                                false -> case is_list(Fh) of
+                                    true -> Fh;
+                                    false -> Pick = xav_a64_csp_pick_site(al_nth(4, Fa), 0),
+                                    Pfar = xav_a64_csp_pick_far(al_nth(4, Fb), 0),
+                                    case (Pick =:= nil orelse Pick =:= []) of
+                                        true -> "real csp dump has no val cold-safepoint site";
+                                        false -> case (Pfar =:= nil orelse Pfar =:= []) of
+                                            true -> "far-offset csp dump has no save slot below x29 - 256";
+                                            false -> Far = xav_a64_csp_far_muts(Fb, Pfar),
                                             [
+                                                [["a64-csp-real-pos", nil, Fa] | [["a64-csp-real-ptw-rng-o2", nil, Fc] | [["a64-csp-real-r5ub-shift-o2", nil, Fd] | [["a64-csp-real-fused-sel-chain-o2", nil, Fe] | [["a64-csp-real-simd-vmov-o2", nil, Ff] | [["a64-csp-real-sw-lanes-o2", nil, Fg] | al_cons(["a64-csp-real-jtbl-fixvec-o2", nil, Fh], al_nth(0, Far))]]]]]],
+                                                (xav_a64_csp_site_muts(Fa, Pick) ++ (xav_a64_csp_capture_mut(Fa, Pick) ++ (xav_a64_csp_bind_muts(Fa, al_nth(0, Pick)) ++ al_nth(1, Far)))),
                                                 [
-                                                    "a64-csp-real-neg-v1-root",
-                                                    al_cons('xa-air-a64-mir-dump', al_cdr(xav_a64_csp_take_n(Fa, 5))),
-                                                    "requires --legacy-dump"
+                                                    [
+                                                        "a64-csp-real-neg-v1-root",
+                                                        al_cons('xa-air-a64-mir-dump', al_cdr(xav_a64_csp_take_n(Fa, 5))),
+                                                        "requires --legacy-dump"
+                                                    ]
                                                 ]
                                             ]
-                                        ]
+                                        end
                                     end
                                 end
                             end

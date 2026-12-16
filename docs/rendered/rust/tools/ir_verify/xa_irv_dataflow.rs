@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 186 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 185 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -3810,6 +3810,12 @@ pub fn xav_a64_ubnd_alu_val(op: Symbol, ins: Vec<Val>, sub0: i64) -> i64 {
             al_wrap((1 << (al_wrap((64 - immr)) & 63)))
         } else if ((imms >= immr) && (al_wrap((imms - immr)) <= 30)) {
             al_wrap((1 << (al_wrap((al_wrap((imms - immr)) + 1)) & 63)))
+        } else if ((immr > 0) &&
+            (immr < 64) &&
+            (imms >= 0) &&
+            (imms < immr) &&
+            (al_wrap((al_wrap((64 - immr)) + al_wrap((imms + 1)))) <= 31)) {
+            al_wrap((al_wrap((al_wrap((al_wrap((1 << (al_wrap((imms + 1)) & 63))) - 1)) << (al_wrap((64 - immr)) & 63))) + 1))
         } else if ((sub > 0) && (immr == al_wrap((imms + 1))) && (immr >= 34) && (immr <= 63)) {
             let sh = al_wrap((64 - immr));
             let mx = al_wrap((sub - 1));
@@ -4201,51 +4207,30 @@ pub fn xav_a64_build_xstr_lens(mir_fns: Vec<Val>, lmod: Val, ro_set: XaiStrSet) 
     }
 }
 
-/// True when every element of vector `v[i..n)` is a fixnum (`fixnump`).
+/// Collect `air-fn-map` from verified AIR-L module items `xs`.
 // local
-fn xav_a64_fixvec_elems_ok_p(v: Vec<Val>, i: i64, n: i64) -> bool {
-    if (i >= n) {
-        true
-    } else if (!(al_truthy(&(fixnump(al_at(v, i)))))) {
-        None
-    } else {
-        xav_a64_fixvec_elems_ok_p(v, al_wrap((i + 1)), n)
-    }
-}
-
-/// Collect `(values fixvec-data-names air-fn-map)` from verified AIR-L module items `xs`.
-// local
-fn xav_a64_lmod_fixvecs(xs: Val, fv: XaiStrSet, fmap: HashMap<Val, Val>) -> (XaiStrSet, HashMap<Val, Val>) {
+fn xav_a64_lmod_fmap(xs: Val, fmap: HashMap<Val, Val>) -> HashMap<Val, Val> {
     if (!pairp(xs)) {
-        (fv, fmap)
+        fmap
     } else {
         let it = head(xs);
-        if pairp(it) {
-            let tag = xav_air_id(head(it));
-            if ((tag == "data") &&
-                (xav_list_len(it) >= 4) &&
-                (xav_air_id(nth(2, it)) == "vec") &&
-                vecp(nth(3, it)) &&
-                al_truthy(&(xav_a64_fixvec_elems_ok_p(nth(3, it), 0, (nth(3, it)).len())))) {
-                xav_a64_lmod_fixvecs(tail(xs), map_put(fv, xav_air_id(nth(1, it)), true), fmap)
-            } else if ((tag == "func") && (xav_list_len(it) >= 5)) {
-                xav_a64_lmod_fixvecs(tail(xs), fv, map_put(fmap, xav_air_id(nth(1, it)), it))
-            } else {
-                xav_a64_lmod_fixvecs(tail(xs), fv, fmap)
-            }
+        xav_a64_lmod_fmap(tail(xs), if (pairp(it) && (xav_air_id(head(it)) == "func") && (xav_list_len(it) >= 5)) {
+            map_put(fmap, xav_air_id(nth(1, it)), it)
         } else {
-            xav_a64_lmod_fixvecs(tail(xs), fv, fmap)
-        }
+            fmap
+        })
     }
 }
 
-/// True when `insts` contains any `(adr-ldr-x _ "xq_*")` literal load.
+/// True when `insts` contains any `(adr-ldr-x/adr-lbl/adr-lbl-add _ "xq_*")` literal reference.
 // local
 fn xav_a64_insts_has_xq_p(insts: Vec<Val>) -> bool {
     if insts.is_none() {
         None
     } else if (pairp(head(insts)) &&
-        al_eq(head(head(insts)), sym("adr-ldr-x")) &&
+        (al_eq(head(head(insts)), sym("adr-ldr-x")) ||
+            al_eq(head(head(insts)), sym("adr-lbl")) ||
+            al_eq(head(head(insts)), sym("adr-lbl-add"))) &&
         stringp(xav_i2(head(insts))) &&
         al_truthy(&(xav_amir_user_ns_p(xav_i2(head(insts)), "xq_")))) {
         true
@@ -4356,16 +4341,19 @@ fn xav_a64_fxv_loop(fents: Vec<Val>, fv: XaiStrSet, fmap: HashMap<Val, Val>, acc
     }
 }
 
-/// Merge verified all-fixnum quote vector labels (bit 8 = `256`) into `lf` from `lmod` + `-v2` `imap` (no-op without `lmod`).
+/// Merge verified-immutable all-fixnum quote vector labels (bit 8 = `256`) into `lf` from `lmod` + `-v2` `imap`.
 pub fn xav_a64_gc_add_fixvecs(mir_fns: Vec<Val>, lmod: Val, lf: XaiStrIntMap) -> XaiStrIntMap {
     if (lmod.is_none() || (!pairp(lmod)) || (!pairp(tail(lmod)))) {
         lf
     } else {
-        let (fv, fmap) = xav_a64_lmod_fixvecs(tail(tail(lmod)), HashMap::new(), HashMap::new());
-        if (fv.len() == 0) {
+        let safe = xav_a64_csp_fix_vecs_gc(lmod, mir_fns);
+        if (safe.len() == 0) {
             lf
         } else {
-            let found = xav_a64_fxv_loop(mir_fns, fv, fmap, HashMap::new());
+            let fv1 = al_map_fold((|m: XaiStrSet, k: String, _v| -> XaiStrSet {
+                map_put(m, k, true)
+            }), HashMap::new(), safe);
+            let found = xav_a64_fxv_loop(mir_fns, fv1, xav_a64_lmod_fmap(tail(tail(lmod)), HashMap::new()), HashMap::new());
             al_map_fold((|m: XaiStrIntMap, k: String, v: i64| -> XaiStrIntMap {
                 if (v == 256) {
                     map_put(m, k, (al_map_get_or(m, k, 0) | 256))

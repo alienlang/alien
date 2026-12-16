@@ -2560,11 +2560,16 @@
   (if (and (eq op 'ldp-off) (not (null sp-off)) (equal (xav-i3 ins) 29) (fixnump (xav-i4 ins))
            (fx< (xav-i4 ins) 0) (fx>= (xav-i4 ins) -125))
     (let* ((o1 (fx* 8 (xav-i4 ins))) (o2 (fx+ o1 8)) (k1 (fx+ 4000 o1)) (k2 (fx+ 4000 o2))
+           (u1 (fx+ 7000 o1)) (u2 (fx+ 7000 o2))
            (r1 (xav-i1 ins)) (r2 (xav-i2 ins))
            (s1 (if (and (fixnump r1) (fx>= r1 0) (fx< r1 30) (has sp-off k1))
-                 (put (if (null so0) (map) so0) (fx+ 300 r1) (get sp-off k1)) so0)))
-      (if (and (fixnump r2) (fx>= r2 0) (fx< r2 30) (has sp-off k2))
-        (put (if (null s1) (map) s1) (fx+ 300 r2) (get sp-off k2)) s1))
+                 (put (if (null so0) (map) so0) (fx+ 300 r1) (get sp-off k1)) so0))
+           (s2 (if (and (fixnump r2) (fx>= r2 0) (fx< r2 30) (has sp-off k2))
+                 (put (if (null s1) (map) s1) (fx+ 300 r2) (get sp-off k2)) s1))
+           (s3 (if (and (fixnump r1) (fx>= r1 0) (fx< r1 30) (has sp-off u1))
+                 (put (if (null s2) (map) s2) (fx+ 500 r1) (get sp-off u1)) s2)))
+      (if (and (fixnump r2) (fx>= r2 0) (fx< r2 30) (has sp-off u2))
+        (put (if (null s3) (map) s3) (fx+ 500 r2) (get sp-off u2)) s3))
     so0))
 
 ;; Update `(values sp-off spm tcm)` across a single-register load `(ldur-x/ldr-x/...)` into `d` from `(b, off)`,
@@ -2573,8 +2578,10 @@
   (let* ((is-x (and (or (eq op 'ldur-x) (eq op 'ldr-x)) (equal (xav-i2 ins) 29)))
          (so0 (if (null sp-off) nil (xav-a64-spoff-del sp-off d)))
          (so1a (if (and has-wr is-x (fx< d 19) (fx< off 0)) (put (if (null so0) (map) so0) (fx+ 100 d) off) so0))
-         (so1 (if (and is-x (fx< off 0) (fx>= off -1000) (not (null sp-off)) (has sp-off (fx+ 4000 off)))
-                (put (if (null so1a) (map) so1a) (fx+ 300 d) (get sp-off (fx+ 4000 off))) so1a))
+         (so1b (if (and is-x (fx< off 0) (fx>= off -1000) (not (null sp-off)) (has sp-off (fx+ 4000 off)))
+                 (put (if (null so1a) (map) so1a) (fx+ 300 d) (get sp-off (fx+ 4000 off))) so1a))
+         (so1 (if (and is-x (fx< off 0) (fx>= off -1000) (not (null sp-off)) (has sp-off (fx+ 7000 off)))
+                (put (if (null so1b) (map) so1b) (fx+ 500 d) (get sp-off (fx+ 7000 off))) so1b))
          (hit380 (and is-x (not (null sp-off)) (has sp-off 380) (fx= off (get sp-off 380))))
          (tcm1 (xav-a64-tcm-set-nt5 tcm1a d hit380))
          (spm1 (cond
@@ -2668,7 +2675,8 @@
   (if (null so)
     nil
     (let* ((s0a (if (has so (fx+ 300 r)) (del so (fx+ 300 r)) so))
-           (s0b0 (if (has s0a (fx+ 500 r)) (del s0a (fx+ 500 r)) s0a))
+           (s0b0a (if (has s0a (fx+ 500 r)) (del s0a (fx+ 500 r)) s0a))
+           (s0b0 (if (has s0b0a (fx+ 550 r)) (del s0b0a (fx+ 550 r)) s0b0a))
            (s0b1 (if (not (has s0b0 5030))
                    s0b0
                    (map-fold (lambda ((m map) (k i64) (v i64)) -> map
@@ -2708,6 +2716,9 @@
                             ((and (fx>= k 3000) (fx< k 4000)
                                   (or drop-all (and (fx< (fx- k 4000) hi) (fx> (fx- k 3992) lo))))
                              (del m k))
+                            ((and (fx>= k 6000) (fx< k 7000)
+                                  (or drop-all (and (fx< (fx- k 7000) hi) (fx> (fx- k 6992) lo))))
+                             (del m k))
                             ((and (fx>= k 100) (fx< k 210) (fx< v 0)
                                   (or drop-all (and (fx< v hi) (fx> (fx+ v 8) lo))))
                              (del m k))
@@ -2734,6 +2745,8 @@
                                 (cond
                                   ((fx= vb v) (put acc k v))
                                   ((and (fx>= k 500) (fx< k 530) (fx< v 2147483648) (fx< vb 2147483648))
+                                   (put acc k (if (fx> v vb) v vb)))
+                                  ((and (fx>= k 6000) (fx< k 7000) (fx< v 2147483648) (fx< vb 2147483648))
                                    (put acc k (if (fx> v vb) v vb)))
                                   (t acc)))))
                   (map) a)))
@@ -2763,6 +2776,24 @@
         ((and (not (null sp-off)) (has sp-off 380) (or (fx= (get sp-off 380) o1) (fx= (get sp-off 380) o2))) (del sp-off 380))
         (t sp-off)))
     sp-off))
+
+;; Clear caller-parameter provenance (preserving `gen` bit 10) of `r` on a constant unsigned-bounded `(cmp-i r k)` edge
+;; (`0 <= r <= k < 4096`), since a value in `[0, 4095]` cannot hold a static code/data label address.
+(def xav-a64-sa-ult-small-clear ((st vec) (imap vec) (s i64) (i0 i64)) -> vec
+  (if (fx< i0 (fx+ s 1))
+    st
+    (let ((p1 (at imap (fx- i0 1))))
+      (if (and (eq (car p1) 'cmp-i) (fixnump (xav-i1 p1)) (fx>= (xav-i1 p1) 0) (fx< (xav-i1 p1) 30)
+               (fixnump (xav-i2 p1)) (fx>= (xav-i2 p1) 0) (fx< (xav-i2 p1) 4096))
+        (let* ((r (xav-i1 p1))
+               (ov (xav-a64-p-get r (at st 0) (at st 1) (at st 2) (at st 3) (at st 4) (at st 5)))
+               (nv (fxand ov 1024)))
+          (if (fx= nv ov)
+            st
+            (bind (q0 q1 q2 q3 q4 q5) (xav-a64-p-set r nv (at st 0) (at st 1) (at st 2) (at st 3) (at st 4) (at st 5))
+              (vec q0 q1 q2 q3 q4 q5 (at st 6) (at st 7) (at st 8) (at st 9) (at st 10)
+                (at st 11) (at st 12) (at st 13) (at st 14) (at st 15) (at st 16)))))
+        st))))
 
 ;; When `eq-p` holds after `(cmp-i r k)` with `0 <= r < 30` and `0 <= k < 4096`, `r` equals small integer `k` and cannot
 ;; hold any static label or pointer: clear `r`'s provenance and set `tcm`'s unboxed `nt5` bit `30+r`.

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 186 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 185 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -4986,6 +4986,12 @@ function xavA64UbndAluVal(op, ins, sub0) {
         return al_wrap((1n << (al_wrap((64n - immr)) & 63n)));
       } else if (((imms >= immr) && (al_wrap((imms - immr)) <= 30n))) {
         return al_wrap((1n << (al_wrap((al_wrap((imms - immr)) + 1n)) & 63n)));
+      } else if (((immr > 0n) &&
+        (immr < 64n) &&
+        (imms >= 0n) &&
+        (imms < immr) &&
+        (al_wrap((al_wrap((64n - immr)) + al_wrap((imms + 1n)))) <= 31n))) {
+        return al_wrap((al_wrap((al_wrap((al_wrap((1n << (al_wrap((imms + 1n)) & 63n))) - 1n)) << (al_wrap((64n - immr)) & 63n))) + 1n));
       } else if (((sub > 0n) && (immr === al_wrap((imms + 1n))) && (immr >= 34n) && (immr <= 63n))) {
         const sh = al_wrap((64n - immr));
         const mx = al_wrap((sub - 1n));
@@ -5395,54 +5401,32 @@ function xavA64BuildXstrLens(mirFns, lmod, roSet) {
   }
 }
 
-/** True when every element of vector `v[i..n)` is a fixnum (`fixnump`). */
+/** Collect `air-fn-map` from verified AIR-L module items `xs`. */
 // local
-/** @param {readonly unknown[]} v @param {bigint} i @param {bigint} n @returns {boolean} */
-function xavA64FixvecElemsOkP(v, i, n) {
-  if ((i >= n)) {
-    return true;
-  } else if ((!(al_truthy(fixnump(al_at(v, i)))))) {
-    return null;
-  } else {
-    return xavA64FixvecElemsOkP(v, al_wrap((i + 1n)), n);
-  }
-}
-
-/** Collect `(values fixvec-data-names air-fn-map)` from verified AIR-L module items `xs`. */
-// local
-/** @param {XaiStrSet} fv @param {ReadonlyMap<unknown, unknown>} fmap @returns {[XaiStrSet, ReadonlyMap<unknown, unknown>]} */
-function xavA64LmodFixvecs(xs, fv, fmap) {
+/** @param {ReadonlyMap<unknown, unknown>} fmap @returns {ReadonlyMap<unknown, unknown>} */
+function xavA64LmodFmap(xs, fmap) {
   if ((!pairp(xs))) {
-    return [fv, fmap];
+    return fmap;
   } else {
     const it = head(xs);
-    if (pairp(it)) {
-      const tag = xavAirId(head(it));
-      if ((al_equal(tag, "data") &&
-        (xavListLen(it) >= 4n) &&
-        al_equal(xavAirId(nth(2n, it)), "vec") &&
-        vecp(nth(3n, it)) &&
-        al_truthy(xavA64FixvecElemsOkP(nth(3n, it), 0n, al_len(nth(3n, it)))))) {
-        return xavA64LmodFixvecs(tail(xs), mapPut(fv, xavAirId(nth(1n, it)), true), fmap);
-      } else if ((al_equal(tag, "func") && (xavListLen(it) >= 5n))) {
-        return xavA64LmodFixvecs(tail(xs), fv, mapPut(fmap, xavAirId(nth(1n, it)), it));
-      } else {
-        return xavA64LmodFixvecs(tail(xs), fv, fmap);
-      }
-    } else {
-      return xavA64LmodFixvecs(tail(xs), fv, fmap);
-    }
+    return xavA64LmodFmap(tail(xs), (
+      (pairp(it) && al_equal(xavAirId(head(it)), "func") && (xavListLen(it) >= 5n))
+        ? mapPut(fmap, xavAirId(nth(1n, it)), it)
+        : fmap
+    ));
   }
 }
 
-/** True when `insts` contains any `(adr-ldr-x _ "xq_*")` literal load. */
+/** True when `insts` contains any `(adr-ldr-x/adr-lbl/adr-lbl-add _ "xq_*")` literal reference. */
 // local
 /** @param {readonly unknown[]} insts @returns {boolean} */
 function xavA64InstsHasXqP(insts) {
   if ((insts === null)) {
     return null;
   } else if ((pairp(head(insts)) &&
-    al_eq(head(head(insts)), sym("adr-ldr-x")) &&
+    (al_eq(head(head(insts)), sym("adr-ldr-x")) ||
+      al_eq(head(head(insts)), sym("adr-lbl")) ||
+      al_eq(head(head(insts)), sym("adr-lbl-add"))) &&
     stringp(xavI2(head(insts))) &&
     al_truthy(xavAmirUserNsP(xavI2(head(insts)), "xq_")))) {
     return true;
@@ -5557,17 +5541,20 @@ function xavA64FxvLoop(fents, fv, fmap, acc) {
   }
 }
 
-/** Merge verified all-fixnum quote vector labels (bit 8 = `256`) into `lf` from `lmod` + `-v2` `imap` (no-op without `lmod`). */
+/** Merge verified-immutable all-fixnum quote vector labels (bit 8 = `256`) into `lf` from `lmod` + `-v2` `imap`. */
 /** @param {readonly unknown[]} mirFns @param {XaiStrIntMap} lf @returns {XaiStrIntMap} */
 function xavA64GcAddFixvecs(mirFns, lmod, lf) {
   if (((lmod === null) || (!pairp(lmod)) || (!pairp(tail(lmod))))) {
     return lf;
   } else {
-    const [fv, fmap] = xavA64LmodFixvecs(tail(tail(lmod)), new Map(), new Map());
-    if ((al_len(fv) === 0n)) {
+    const safe = xavA64CspFixVecsGc(lmod, mirFns);
+    if ((al_len(safe) === 0n)) {
       return lf;
     } else {
-      const found = xavA64FxvLoop(mirFns, fv, fmap, new Map());
+      const fv1 = al_map_fold(((m, k, _v) => {
+        return mapPut(m, k, true);
+      }), new Map(), safe);
+      const found = xavA64FxvLoop(mirFns, fv1, xavA64LmodFmap(tail(tail(lmod)), new Map()), new Map());
       return al_map_fold(((m, k, v) => {
         if ((v === 256n)) {
           return mapPut(m, k, (al_map_get_or(m, k, 0n) | 256n));
