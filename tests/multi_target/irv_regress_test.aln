@@ -954,6 +954,25 @@
     acc
     (irvr-bi-tbls-pairs (cdr tbls) (irvr-bi-tbl-pairs (car tbls) 0 acc))))
 
+;; Collect `"rt_clo_<sfx>"` labels from a flat `xa-air-rt-bclo-table-{a,b}` spec string.
+(def- irvr-bclo-flat-descs ((s str) (i i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= i n)
+    acc
+    (let* ((sp (string-find s " " i))
+           (end (if (fx< sp 0) n sp))
+           (co (string-find s ":" i))
+           (acc1 (if (and (fx> co i) (fx< co end))
+                   (cons (cat "rt_clo_" (sub s i co)) acc)
+                   acc)))
+      (irvr-bclo-flat-descs s (fx+ end 1) n acc1))))
+
+;; Collect `"rt_clo_<sfx>"` labels across a list of flat `xa-air-rt-bclo-table-{a,b}` strings.
+(def- irvr-bclo-flats-descs ((ss (list str)) (acc (list str))) -> (list str)
+  (if (null ss)
+    acc
+    (let ((s (car ss)))
+      (irvr-bclo-flats-descs (cdr ss) (irvr-bclo-flat-descs s 0 (len s) acc)))))
+
 ;; Builtins whose closure label xa-air-rt-bclo-table defines but the verifier's h.clo.new list omits.
 (def- irvr-clo-missing () -> (list str) (!fs-ro !try)
   (let* ((mac-forms (irvr-forms "src/xa_comp_mac.aln"))
@@ -961,9 +980,15 @@
          (pairs (irvr-bi-tbls-pairs tbls
                   (irvr-collect mac-forms irvr-bi-clause-p
                                 (lambda (x) (cons (nth 2 (car x)) (nth 3 (cadr x)))) nil)))
-         (descs (irvr-collect (irvr-defs-named (irvr-forms "src/xa_air_rt_link.aln")
-                                               (list "xa-air-rt-bclo-table-a" "xa-air-rt-bclo-table-b") nil)
-                              irvr-desc-p (lambda (x) (cat "rt_clo_" (car x))) nil))
+         (bclo-defs (irvr-defs-named (irvr-forms "src/xa_air_rt_link.aln")
+                                     (list "xa-air-rt-bclo-table-a" "xa-air-rt-bclo-table-b") nil))
+         (descs (irvr-bclo-flats-descs
+                  (irvr-collect bclo-defs
+                                (lambda (x)
+                                  (and (pairp x) (eq (car x) 's) (pairp (cdr x))
+                                       (stringp (cadr x)) (fx>= (string-find (cadr x) ":" 0) 0)))
+                                (lambda (x) (cadr x)) nil)
+                  (irvr-collect bclo-defs irvr-desc-p (lambda (x) (cat "rt_clo_" (car x))) nil)))
          (names (irvr-collect (irvr-defs-named (irvr-forms "tools/ir_verify/xa_irv_air.aln") (list "xav-air-builtin-clo-names") nil)
                               (lambda (x) (stringp (car x))) (lambda (x) (car x)) nil)))
     (if (or (null pairs) (null descs) (null names))
