@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 185 fns, 0 structs | 2 effectful]
+% [Alien pure view (erlang) | 186 fns, 0 structs | 2 effectful]
 -module(alien_mod).
 -export([xa_obj_wasm_i32/0, xa_obj_wasm_i64/0, xa_obj_wasm_bs/2, xa_obj_wasm_uleb/2, xa_obj_wasm_uleb_loop/2, xa_obj_wasm_sleb/2, xa_obj_wasm_norm_i64/1, xa_obj_wasm_norm_i32/1, xa_obj_wasm_le/3, xa_obj_wasm_name/2, xa_obj_wasm_len/1, xa_obj_wasm_len_loop/2, xa_obj_wasm_op/2, xa_obj_wasm_op_u/3, xa_obj_wasm_i32_const/2, xa_obj_wasm_i64_const/2, xa_obj_wasm_f64_const_bits/2, xa_obj_wasm_f32_const_bits/2, xa_obj_wasm_local_get/2, xa_obj_wasm_local_set/2, xa_obj_wasm_local_tee/2, xa_obj_wasm_global_get/2, xa_obj_wasm_global_set/2, xa_obj_wasm_call/2, xa_obj_wasm_return_call/2, xa_obj_wasm_call_indirect/2, xa_obj_wasm_return_call_indirect/2, xa_obj_wasm_br/2, xa_obj_wasm_br_if/2, xa_obj_wasm_br_table/3, xa_obj_wasm_br_table_loop/2, xa_obj_wasm_block/2, xa_obj_wasm_loop/2, xa_obj_wasm_if/2, xa_obj_wasm_else/1, xa_obj_wasm_end/1, xa_obj_wasm_return/1, xa_obj_wasm_unreachable/1, xa_obj_wasm_drop/1, xa_obj_wasm_select/1, xa_obj_wasm_mem/4, xa_obj_wasm_memory_size/1, xa_obj_wasm_memory_grow/1, xa_obj_wasm_fc/2, xa_obj_wasm_simd/2, xa_obj_wasm_simd_lane/3, xa_obj_wasm_simd_bytes/3, xa_obj_wasm_memory_copy/1, xa_obj_wasm_memory_fill/1, xa_obj_wasm_try/2, xa_obj_wasm_catch/2, xa_obj_wasm_catch_all/1, xa_obj_wasm_throw/2, xa_obj_wasm_rethrow/2, xa_obj_wasm_spec_get/2, xa_obj_wasm_valtypes/2, xa_obj_wasm_enc_types/2, xa_obj_wasm_enc_imports/2, xa_obj_wasm_check_mem_limits/2, xa_obj_wasm_enc_mem_import/2, xa_obj_wasm_enc_funcsec/2, xa_obj_wasm_limits/3, xa_obj_wasm_enc_globals/2, xa_obj_wasm_check_exports/2, xa_obj_wasm_enc_exports/2, xa_obj_wasm_idx_vec/2, xa_obj_wasm_enc_elems/2, xa_obj_wasm_enc_datas/2, xa_obj_wasm_local_runs/4, xa_obj_wasm_enc_local_runs/2, xa_obj_wasm_enc_body/2, xa_obj_wasm_enc_code/2, xa_obj_wasm_code_spans_loop/3, xa_obj_wasm_code_spans/1, xa_obj_wasm_enc_fnames/3, xa_obj_wasm_named_count/2, xa_obj_wasm_section/4, xa_obj_wasm_emit/1, xa_obj_wasm_enc_customs/2, xa_obj_wasm_enc_tags/2, xa_obj_wasm_pp_shape/1, xa_obj_wasm_pp_uleb/3, xa_obj_wasm_pp_copy_leb/2, xa_obj_wasm_pp_copy_n/3, xa_obj_wasm_pp_copy_lebs/3, xa_obj_wasm_pp_copy_simd/3, xa_obj_wasm_pp_copy_prefixed/3, xa_obj_wasm_pp_copy_imm/3, xa_obj_wasm_pp_inc/2, xa_obj_wasm_pp_dbg_p/1, xa_obj_wasm_pp_skip_dbg/2, xa_obj_wasm_pp_inv_top/1, xa_obj_wasm_pp_inv_top_loop/2, xa_obj_wasm_pp_drop_top/1, xa_obj_wasm_pp_drop_top_loop/2, xa_obj_wasm_pp_scan/5, xa_obj_wasm_pp_copy_barrier_p/1, xa_obj_wasm_pp_copy_dst/1, xa_obj_wasm_pp_copies/7, xa_obj_wasm_pp_flush/2, xa_obj_wasm_pp_lop/3, xa_obj_wasm_pp_lbl/3, xa_obj_wasm_pp_brt/5, xa_obj_wasm_pp_inv_cmp/1, xa_obj_wasm_pp_inv_cmp_lo/1, xa_obj_wasm_pp_inv_cmp_hi/1, xa_obj_wasm_pp_swap_binop/1, xa_obj_wasm_pp_aliased_srcs/3, xa_obj_wasm_pp_simple_push/3, xa_obj_wasm_pp_match_spg/3, xa_obj_wasm_pp_rw/8, xa_obj_wasm_pp_rw_set/9, xa_obj_wasm_pp_rw_get/9, xa_obj_wasm_pp_rw_op/7, xa_obj_wasm_pp_noreturn_p/1, xa_obj_wasm_pp_body_rw/5, xa_obj_wasm_pp_split/3, xa_obj_wasm_pp_lassign/4, xa_obj_wasm_pp_fix/4, xa_obj_wasm_pp_dbg_offs/3, xa_obj_wasm_pp_fix_dbg/7, xa_obj_wasm_pp_callmap/3, xa_obj_wasm_pp_reach/3, xa_obj_wasm_pp_imp_map/3, xa_obj_wasm_pp_renum/5, xa_obj_wasm_pp_keep/5, xa_obj_wasm_pp_add_calls/2, xa_obj_wasm_pp_call_counts/4, xa_obj_wasm_pp_hot_ents/5, xa_obj_wasm_pp_hot_renum/3, xa_obj_wasm_pp_hot_keep/3, xa_obj_wasm_pp_hot_lt/2, xa_obj_wasm_pp_hot_merge/3, xa_obj_wasm_pp_hot_pass/2, xa_obj_wasm_pp_hot_fold/1, xa_obj_wasm_pp_sort_hot/1, xa_obj_wasm_pp_shake/3, xa_obj_wasm_pp_keep_dbg/7, xa_obj_wasm_pp_hot_keep_dbg/5, xa_obj_wasm_pp_shake_dbg/3, xa_obj_wasm_rec_dbg_vmap/6, xa_obj_wasm_dwarf_customs/11, xa_obj_wasm_pp_type_uses/3, xa_obj_wasm_pp_type_plan/6, xa_obj_wasm_pp_type_recs/4, xa_obj_wasm_pp_types/3, xa_obj_wasm_selftest_spec/0, xa_obj_wasm_selftest_bytes/0, xa_obj_wasm_selftest_cli/0]).
 
@@ -1334,58 +1334,72 @@ xa_obj_wasm_pp_rw_get(Xs, V, Lp, D, W, Pend, Lc, Cs, Acc) ->
         end
     end.
 
+%% True when the first non-dbg item in `xs` is raw opcode 11 (`end`), in O(1) extra space.
+% local
+xa_obj_wasm_pp_next_end_p(Xs) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> nil;
+        false -> case (al_pairp(al_car(Xs)) andalso (al_car(al_car(Xs)) =:= dbg)) of
+            true -> xa_obj_wasm_pp_next_end_p(al_cdr(Xs));
+            false -> ((not al_pairp(al_car(Xs))) andalso (al_car(Xs) =:= 11))
+        end
+    end.
+
 %% Rewrite one non-local instruction op (immediates in xs) for xa-obj-wasm-pp-rw.
 xa_obj_wasm_pp_rw_op(Op, Xs, Lp, D, W, Cs, Acc) ->
-    case ((Op =:= 12) orelse (Op =:= 13)) of
-        true -> R = xa_obj_wasm_pp_uleb(Xs, 0, 1),
-        xa_obj_wasm_pp_rw(
-            al_cdr(R),
-            Lp,
-            D,
-            W,
-            -1,
-            0,
-            Cs,
-            xa_obj_wasm_uleb(xa_obj_wasm_pp_lbl(al_car(R), D, W), al_cons(Op, Acc))
-        );
-        false -> case (Op =:= 14) of
-            true -> R_1 = xa_obj_wasm_pp_uleb(Xs, 0, 1),
-            B = xa_obj_wasm_pp_brt(
-                al_cdr(R_1),
-                al_wrap((al_car(R_1) + 1)),
+    case ((Op =:= 5) andalso al_truthy(xa_obj_wasm_pp_next_end_p(Xs))) of
+        true -> xa_obj_wasm_pp_rw(Xs, Lp, D, W, -1, 0, Cs, Acc);
+        false -> case ((Op =:= 12) orelse (Op =:= 13)) of
+            true -> R = xa_obj_wasm_pp_uleb(Xs, 0, 1),
+            xa_obj_wasm_pp_rw(
+                al_cdr(R),
+                Lp,
                 D,
                 W,
-                xa_obj_wasm_uleb(al_car(R_1), al_cons(Op, Acc))
-            ),
-            xa_obj_wasm_pp_rw(al_car(B), Lp, D, W, -1, 0, Cs, al_cdr(B));
-            false -> case ((Op =:= 16) orelse (Op =:= 18) orelse (Op =:= 210)) of
-                true -> R_2 = xa_obj_wasm_pp_uleb(Xs, 0, 1),
-                xa_obj_wasm_pp_rw(
-                    al_cdr(R_2),
-                    Lp,
+                -1,
+                0,
+                Cs,
+                xa_obj_wasm_uleb(xa_obj_wasm_pp_lbl(al_car(R), D, W), al_cons(Op, Acc))
+            );
+            false -> case (Op =:= 14) of
+                true -> R_1 = xa_obj_wasm_pp_uleb(Xs, 0, 1),
+                B = xa_obj_wasm_pp_brt(
+                    al_cdr(R_1),
+                    al_wrap((al_car(R_1) + 1)),
                     D,
                     W,
-                    -1,
-                    0,
-                    al_cons(al_car(R_2), Cs),
-                    al_cons([call, Op, al_car(R_2)], Acc)
-                );
-                false -> R_3 = xa_obj_wasm_pp_copy_imm(Op, Xs, al_cons(Op, Acc)),
-                D2 = case (((Op >= 2) andalso (Op =< 4)) orelse (Op =:= 6)) of
-                    true -> al_wrap((D + 1));
-                    false -> case (Op =:= 11) of
-                        true -> al_wrap((D - 1));
-                        false -> D
-                    end
-                end,
-                Lc2 = case (xa_obj_wasm_pp_inv_cmp(Op) >= 0) of
-                    true -> 1;
-                    false -> case ((Op =:= 172) orelse (Op =:= 173)) of
-                        true -> 2;
-                        false -> 0
-                    end
-                end,
-                xa_obj_wasm_pp_rw(al_car(R_3), Lp, D2, W, -1, Lc2, Cs, al_cdr(R_3))
+                    xa_obj_wasm_uleb(al_car(R_1), al_cons(Op, Acc))
+                ),
+                xa_obj_wasm_pp_rw(al_car(B), Lp, D, W, -1, 0, Cs, al_cdr(B));
+                false -> case ((Op =:= 16) orelse (Op =:= 18) orelse (Op =:= 210)) of
+                    true -> R_2 = xa_obj_wasm_pp_uleb(Xs, 0, 1),
+                    xa_obj_wasm_pp_rw(
+                        al_cdr(R_2),
+                        Lp,
+                        D,
+                        W,
+                        -1,
+                        0,
+                        al_cons(al_car(R_2), Cs),
+                        al_cons([call, Op, al_car(R_2)], Acc)
+                    );
+                    false -> R_3 = xa_obj_wasm_pp_copy_imm(Op, Xs, al_cons(Op, Acc)),
+                    D2 = case (((Op >= 2) andalso (Op =< 4)) orelse (Op =:= 6)) of
+                        true -> al_wrap((D + 1));
+                        false -> case (Op =:= 11) of
+                            true -> al_wrap((D - 1));
+                            false -> D
+                        end
+                    end,
+                    Lc2 = case (xa_obj_wasm_pp_inv_cmp(Op) >= 0) of
+                        true -> 1;
+                        false -> case ((Op =:= 172) orelse (Op =:= 173)) of
+                            true -> 2;
+                            false -> 0
+                        end
+                    end,
+                    xa_obj_wasm_pp_rw(al_car(R_3), Lp, D2, W, -1, Lc2, Cs, al_cdr(R_3))
+                end
             end
         end
     end.

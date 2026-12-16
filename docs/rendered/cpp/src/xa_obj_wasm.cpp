@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 185 fns, 0 structs | 2 effectful]
+// [Alien pure view (cpp) | 186 fns, 0 structs | 2 effectful]
 
 #include <any>
 #include <cstddef>
@@ -2022,9 +2022,23 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
+/// True when the first non-dbg item in `xs` is raw opcode 11 (`end`), in O(1) extra space.
+// local
+[[nodiscard]] AlVal xa_obj_wasm_pp_next_end_p(auto xs) {
+  if (al_is_null(xs)) {
+    return nullptr;
+  } else if (al_is_pair(al_head(xs)) && al_eq(al_head(al_head(xs)), al_sym("dbg"))) {
+    return xa_obj_wasm_pp_next_end_p(al_tail(xs));
+  } else {
+    return ((!al_is_pair(al_head(xs))) && (al_head(xs) == int64_t{11}));
+  }
+}
+
 /// Rewrite one non-local instruction op (immediates in xs) for xa-obj-wasm-pp-rw.
 [[nodiscard]] AlVal xa_obj_wasm_pp_rw_op(auto op, auto xs, auto lp, auto d, auto w, auto cs, auto acc) {
-  if ((op == int64_t{12}) || (op == int64_t{13})) {
+  if ((op == int64_t{5}) && al_truthy(xa_obj_wasm_pp_next_end_p(xs))) {
+    return xa_obj_wasm_pp_rw(xs, lp, d, w, int64_t{-1}, int64_t{0}, cs, acc);
+  } else if ((op == int64_t{12}) || (op == int64_t{13})) {
     const auto r = xa_obj_wasm_pp_uleb(xs, int64_t{0}, int64_t{1});
     return xa_obj_wasm_pp_rw(
       al_tail(r),

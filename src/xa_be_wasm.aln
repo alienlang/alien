@@ -1254,18 +1254,20 @@
     (xa-be-wasm-parse-stubs-str "rt_gc_entry:-:- rt_call_clo:v6p:v rt_call_clo_vec:vv:v rt_sha256_blocks_shani:666:- rt_crc32c_hw:666:6 rt_wasm_memory_size:-:6 rt_wasm_memory_grow:6:6 rt_wasm_host_write:666:6 rt_wasm_host_read:666:6 rt_wasm_host_exit:6:- rt_wasm_clock_ns:6:6 rt_wasm_wall_ns:-:6 rt_sb_longjmp:6:- rt_jit_invoke_tramp:6666666:v rt_clone_thread:6666:6 rt_lib_run_init_on_tc:6:6 rt_lib_run_trim_gc_on_tc:6:6 rt_wasm_oob_trap:-:- rt_wasm_stack_trap:-:- rt_wasm_reset_state:-:- rt_wasm_restore_state:666666:- rt_wasm_host_return:-:- __wasm_host_enter_nest:-:- rt_wasm_sync_memlim:-:- rt_wasm_leaf_cold:3:- rt_wasm_shadow_avail:-:6 ")))
 
 ;; Append bytes [lsrc, lsrc+ln) into a capped linear-memory buffer whose i32 length lives at len-addr, optionally NUL-terminating.
+;; Uses `lt` and `(+ lt 1)` as i32 scratch locals so `len-addr` is loaded once instead of four times.
 (def xa-be-wasm-buf-append (buf cap len-addr lsrc ln lt nul-term-p acc)
-  (let ((base (xa-be-wasm-asm acc
-                ;; t = min(n, cap - len)
-                (i32 cap) (i32 len-addr) (mem 40 2 0) (op 107)
-                (lget ln) (op 167) (ltee lt)
-                (i32 cap) (i32 len-addr) (mem 40 2 0) (op 107)
-                (lget lt) (op 73) (select) (lset lt)
-                (i32 buf) (i32 len-addr) (mem 40 2 0) (op 106)
-                (lget lsrc) (op 167) (lget lt) (mcopy)
-                (i32 len-addr) (i32 len-addr) (mem 40 2 0) (lget lt) (op 106))))
+  (let* ((ll (fx+ lt 1))
+         (base (xa-be-wasm-asm acc
+                 ;; ll = load(len-addr); lt = min(n, cap - ll)
+                 (i32 cap) (i32 len-addr) (mem 40 2 0) (ltee ll) (op 107)
+                 (lget ln) (op 167) (ltee lt)
+                 (i32 cap) (lget ll) (op 107)
+                 (lget lt) (op 73) (select) (lset lt)
+                 (i32 buf) (lget ll) (op 106)
+                 (lget lsrc) (op 167) (lget lt) (mcopy)
+                 (i32 len-addr) (lget ll) (lget lt) (op 106))))
     (if nul-term-p
-      (xa-be-wasm-asm base (ltee lt) (mem 54 2 0) (i32 buf) (lget lt) (op 106) (i32 0) (mem 58 0 0))
+      (xa-be-wasm-asm base (ltee lt) (mem 54 2 0) (lget lt) (i32 0) (mem 58 0 buf))
       (xa-obj-wasm-mem 54 2 0 base))))
 
 ;; Append bytes copying [src, src+n) (i64 locals) to the last-error buffer (capped at 4095, NUL-terminated)
@@ -1305,7 +1307,7 @@
 
 ;; Emit a WASI preview1 fd_write/fd_read call using one ciovec at scratch+16 and nwritten/nread at scratch+32.
 (def xa-be-wasm-wasi-fd-io (scr wasi-fn mc pre)
-  (list (list 127)
+  (list (list 127 127)
     (xa-be-wasm-asm pre
       (i32 (+ scr 16)) (lget 1) (op 167) (mem 54 2 0)
       (i32 (+ scr 20)) (lget 2) (op 167) (mem 54 2 0)
@@ -1364,7 +1366,7 @@
                     (lget 0) (i64 2) (op 81) (if 64) (xa-be-wasm-lasterr-append 1 2 3 mc) (end))))
          (if wasi
            (xa-be-wasm-wasi-fd-io scr "wasi_fd_write" mc pre)
-           (list (list 127)
+           (list (list 127 127)
              (xa-be-wasm-asm pre
                (lget 0) (i64 1) (op 81) (lget 0) (i64 2) (op 81) (op 114) (op 69)
                (if 64) (i64 -9) (ret) (end)

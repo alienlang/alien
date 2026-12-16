@@ -2802,40 +2802,40 @@ func xaBeWasmStubSpecs() any {
 }
 
 // Append bytes [lsrc, lsrc+ln) into a capped linear-memory buffer whose i32 length lives at len-addr, optionally NUL-terminating.
+// Uses `lt` and `(+ lt 1)` as i32 scratch locals so `len-addr` is loaded once instead of four times.
 func xaBeWasmBufAppend(buf any, cap_2 any, lenAddr any, lsrc any, ln any, lt any, nulTermP any, acc any) any {
+	ll := alWrap((lt + 1))
 	base := xaBeWasmAsm(
 		acc,
 		i32(cap_2),
 		i32(lenAddr),
 		mem(40, 2, 0),
+		ltee(ll),
 		op(107),
 		lget(ln),
 		op(167),
 		ltee(lt),
 		i32(cap_2),
-		i32(lenAddr),
-		mem(40, 2, 0),
+		lget(ll),
 		op(107),
 		lget(lt),
 		op(73),
 		select_(),
 		lset(lt),
 		i32(buf),
-		i32(lenAddr),
-		mem(40, 2, 0),
+		lget(ll),
 		op(106),
 		lget(lsrc),
 		op(167),
 		lget(lt),
 		mcopy(),
 		i32(lenAddr),
-		i32(lenAddr),
-		mem(40, 2, 0),
+		lget(ll),
 		lget(lt),
 		op(106),
 	)
 	if alTruthy(nulTermP) {
-		return xaBeWasmAsm(base, ltee(lt), mem(54, 2, 0), i32(buf), lget(lt), op(106), i32(0), mem(58, 0, 0))
+		return xaBeWasmAsm(base, ltee(lt), mem(54, 2, 0), lget(lt), i32(0), mem(58, 0, buf))
 	} else {
 		return xaObjWasmMem(54, 2, 0, base)
 	}
@@ -2934,7 +2934,7 @@ func xaBeWasmCallVectorBody(mc any) any {
 // Emit a WASI preview1 fd_write/fd_read call using one ciovec at scratch+16 and nwritten/nread at scratch+32.
 func xaBeWasmWasiFdIo(scr any, wasiFn any, mc any, pre any) any {
 	return []any{
-		[]any{127},
+		[]any{127, 127},
 		xaBeWasmAsm(
 			pre,
 			i32((scr + 16)),
@@ -3069,7 +3069,7 @@ func xaBeWasmStubBody(nm any, mc any) any {
 					return xaBeWasmWasiFdIo(scr, "wasi_fd_write", mc, pre)
 				} else {
 					return []any{
-						[]any{127},
+						[]any{127, 127},
 						xaBeWasmAsm(
 							pre,
 							lget(0),
