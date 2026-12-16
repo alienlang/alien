@@ -306,6 +306,12 @@
                 (values (PRef num g) (fx+ p 1))
                 (values (PInt num) j))))))))
 
+  ;; True when s[p..j) consists solely of ASCII decimal digits (rejecting malformed or overflowed reference numbers).
+  (def- ref-num-digits? ((s str) (p i64) (j i64)) -> bool
+    (if (fx>= p j) t
+      (let ((b (byte s p)))
+        (and (fx>= b 48) (fx<= b 57) (ref-num-digits? s (fx+ p 1) j)))))
+
   ;; Parses a bare token: number (possibly "N G R" when allow-ref holds), true/false/null, or a keyword (POp).
   (def- parse-atom-mode ((s str) (i i64) (n i64) (allow-ref bool)) -> (values Obj i64)
     (let ((j (scan-regular s i n)))
@@ -315,7 +321,10 @@
          (let ((o (parse-number s i j)))
            (if allow-ref
              (match o
-               ((PInt v) (if (and (fx>= v 0) (fx>= (byte s i) 48)) (maybe-ref s j n v nil) (values o j)))
+               ((PInt v)
+                (if (and (fx>= v 0) (fx> j i) (fx<= (fx- j i) 10) (ref-num-digits? s i j))
+                  (maybe-ref s j n v nil)
+                  (values o j)))
                (_ (values o j)))
              (values o j))))
         ((and (fx= (fx- j i) 4) (string-eq-at s i "true")) (values (PBool t) j))

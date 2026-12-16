@@ -777,7 +777,23 @@
                (want "<p title=\"0123456789&quot;onmouseover=alert(1) x\">0123456789&#13;abcdefghij</p>")
                (fast (sz/sanitize-opts-with-verify (sz/sanitize-default-opts) nil)))
           (and (equal (match (sz/html-sanitize inp) ((res/Ok s) s) ((res/Err _) "")) want)
-               (equal (match (sz/html-sanitize-opts inp fast) ((res/Ok s) s) ((res/Err _) "")) want)))))))
+               (equal (match (sz/html-sanitize-opts inp fast) ((res/Ok s) s) ((res/Err _) "")) want)))))
+    (probe "Selectors-4 :nth-child(An+B of S) accepts comment and non-ident tokens after of while rejecting ident continuations"
+      (lambda () -> bool
+        (let ((d (doc-of (h/html-parse "<!DOCTYPE html><ul><li class=\"a\" id=\"x\" data-k=\"1\">1</li><li class=\"a\">2</li><li class=\"a\">3</li></ul>"))))
+          (and (fx= (length (ids (css/css-query-all d "li:nth-child(2n+1 of/*c*/.a)"))) 2)
+               (fx= (length (ids (css/css-query-all d "li:nth-child(1 of#x)"))) 1)
+               (fx= (length (ids (css/css-query-all d "li:nth-child(1 of[data-k])"))) 1)
+               (fx= (length (ids (css/css-query-all d "li:nth-child(1 of:first-child)"))) 1)
+               (fx= (length (ids (css/css-query-all d "li:nth-child(2n+1 of*.a)"))) 2)
+               (fx= (length (ids (css/css-query-all d "li:nth-last-child(1 of.a)"))) 1)
+               (css-err? ":nth-child(2n+1 offoo)")
+               (css-err? ":nth-child(2n+1 of-a)")
+               (css-err? ":nth-child(2n+1 of\\61)")
+               (css-err? ":nth-child(2n+1 of\\61 )")
+               (css-err? ":nth-child(2n+1 of\\.a)")
+               (css-err? ":nth-child(2n+1 of)")
+               (css-err? ":nth-child(2n+1 of")))))))
 
 ;; Verifies :nth-child / :nth-last-child `of S` accepts non-whitespace token boundaries and rejects ident continuations.
 (def- nth-of-boundary-regress ((fails (list str))) -> (list str) !try
