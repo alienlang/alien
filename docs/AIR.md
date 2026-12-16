@@ -183,7 +183,7 @@ Every target uses the same tagged-word model.
 - **Forwarding**: the collector replaces a moving object's header with the new untagged address OR 1. `header & 1 != 0` means forwarded.
 - **Generations and freezing by address range**: nursery, old, perm (frozen constants, symbols) and static data are told apart by address.
 - **Shared transfer leaves**: bit 2 marks a nonmoving string or packed vector outside the GC heap. It never appears on nursery or old-generation objects; copying a packed value into the heap must clear the flag. Its mapping starts 16 bytes before the object, with its length and an atomic reference count. The transfer image holds one reference per distinct leaf; receivers register their own holds before dropping the image. Major GC marks live holds and releases the others. These leaves can never be reused in place by FBIP. Capped receivers instead copy them into their own heap so they remain charged to the cap.
-- A word is **GC-safe** if its tag is 0 or 7, or it is a valid tagged pointer, or it points outside every heap ([`rt_gc_copy`](../src/xa_air_rt_core.aln#L509) and [`rt_rem_slot`](../src/xa_air_rt_w1_sys_gc.aln#L235) both skip tags 0 and 7).
+- A word is **GC-safe** if its tag is 0 or 7, or it is a valid tagged pointer, or it points outside every heap ([`rt_gc_copy`](../src/xa_air_rt_core.aln#L511) and [`rt_rem_slot`](../src/xa_air_rt_w1_sys_gc.aln#L235) both skip tags 0 and 7).
 
 ### 4.1 Representation types
 
@@ -663,7 +663,7 @@ Plain accesses are unordered between threads (like C11 relaxed, but with no tear
   6. refcount decrement → acq_rel before free
   7. `lock` ops used as full fences near futex wait/wake → RMW + `fence.sc`
   8. symbol interning: inserts run under [`rt_sym_lock`](../src/xa_be_a64_prog_a.aln#L216) while lookups read the table lock-free → `store.rel` publish and `load.acq` reads (never `load.vol`, which does not guarantee optimizer dependency preservation)
-  9. perm-heap objects ([`rt_perm_alloc`](../src/xa_air_rt_w2_par_lock.aln#L126), frozen [`spawn`](api-reference.md#os-thread-actors--distributed-tcp-nodes) arguments, a top-level `--jit-aln` unit's constants frozen via [`rt_w2s_freeze_chain_gc`](../src/xa_air_rt_w2_sb.aln#L1348) on first [`rt_w2p_enter_multicore`](../src/xa_air_rt_w2_par_lock.aln#L328) or via [`rt_w2s_jit_init_freeze`](../src/xa_air_rt_w2_sb.aln#L1367) when already multicore) published to other threads → release/acquire
+  9. perm-heap objects ([`rt_perm_alloc`](../src/xa_air_rt_w2_par_lock.aln#L132), frozen [`spawn`](api-reference.md#os-thread-actors--distributed-tcp-nodes) arguments, a top-level `--jit-aln` unit's constants frozen via [`rt_w2s_freeze_chain_gc`](../src/xa_air_rt_w2_sb.aln#L1348) on first [`rt_w2p_enter_multicore`](../src/xa_air_rt_w2_par_lock.aln#L334) or via [`rt_w2s_jit_init_freeze`](../src/xa_air_rt_w2_sb.aln#L1367) when already multicore) published to other threads → release/acquire
   10. JIT code handed to another thread: the consumer runs `isb` (or `membarrier` SYNC_CORE) before executing it
   11. error/sandbox lock release ([`rt_sb_unlock_locks`](../src/xa_air_rt_w2_sb_iso.aln#L32)) unlocks [`rt_perm_lock`](../src/xa_be_a64_prog_a.aln#L216), `rt_sym_lock` and both pool locks → `store.rel`, and pool scratch-heap publication is ordered the same way
 - JIT on AArch64: after writing code, `dc cvau` / `dsb ish` / `ic ivau` / `dsb ish` / `isb` over the range (line sizes from `CTR_EL0`, `l.icache.flush`), then the W^X `mprotect`.

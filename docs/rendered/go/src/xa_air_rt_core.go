@@ -2004,13 +2004,20 @@ func xaAirRtCoreGcPart1() any {
 							[]any{alSym("u<="), alSym("np"), []any{alSym("hl-get")}},
 						},
 					},
-					[]any{alSym("call-void"), "rt_gc_entry"},
 					[]any{
-						alSym("$x10"),
-						alSym("p"),
-						[]any{alSym("hp-get")},
-						alSym("np"),
-						[]any{alSym("+"), alSym("p"), alSym("sz")},
+						alSym("if"),
+						[]any{alSym("!="), []any{alSym("tc-load"), alSym("nursery-start")}, 0},
+						[]any{
+							alSym("progn"),
+							[]any{alSym("call-void"), "rt_gc_entry"},
+							[]any{
+								alSym("$x10"),
+								alSym("p"),
+								[]any{alSym("hp-get")},
+								alSym("np"),
+								[]any{alSym("+"), alSym("p"), alSym("sz")},
+							},
+						},
 					},
 					[]any{
 						alSym("$x11"),
@@ -2926,6 +2933,11 @@ func xaAirRtCoreGcPart2() any {
 						[]any{alSym("tc-store"), alSym("nursery-start"), alSym("m")},
 						[]any{alSym("tc-store"), alSym("nursery-end"), []any{alSym("+"), alSym("m"), alSym("new_sz")}},
 						[]any{alSym("tc-store"), alSym("nursery-size"), alSym("new_sz")},
+						[]any{
+							alSym("if"),
+							[]any{alSym("=="), []any{alSym("tc-load"), alSym("semi-size")}, 0},
+							[]any{alSym("tc-store"), alSym("semi-size"), alSym("new_sz")},
+						},
 						[]any{alSym("hp-set"), alSym("m")},
 						[]any{alSym("hl-set"), []any{alSym("+"), alSym("m"), alSym("new_sz")}},
 					},

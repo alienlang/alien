@@ -3205,6 +3205,14 @@ func xrtMtMlJobs(cfg any) any {
 			180,
 		),
 		xrtCmdJob(
+			"lib-cold-start-rss",
+			"",
+			xrtAlnScript(repo, "tests/multi_target/lib_cold_start_rss_test.aln", nil),
+			env,
+			wd,
+			180,
+		),
+		xrtCmdJob(
 			"a64-branch-mulovf-pairing",
 			"",
 			xrtAlnScript(repo, "tests/multi_target/a64_branch_mulovf_pairing_test.aln", nil),

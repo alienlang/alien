@@ -1499,8 +1499,15 @@ function xaAirRtCoreGcPart1() {
             sym("not"),
             [sym("and"), [sym("u>="), sym("np"), sym("p")], [sym("u<="), sym("np"), [sym("hl-get")]]]
           ],
-          [sym("call-void"), "rt_gc_entry"],
-          [sym("$x10"), sym("p"), [sym("hp-get")], sym("np"), [sym("+"), sym("p"), sym("sz")]],
+          [
+            sym("if"),
+            [sym("!="), [sym("tc-load"), sym("nursery-start")], 0n],
+            [
+              sym("progn"),
+              [sym("call-void"), "rt_gc_entry"],
+              [sym("$x10"), sym("p"), [sym("hp-get")], sym("np"), [sym("+"), sym("p"), sym("sz")]]
+            ]
+          ],
           [
             sym("$x11"),
             [
@@ -2160,6 +2167,11 @@ function xaAirRtCoreGcPart2() {
             [sym("tc-store"), sym("nursery-start"), sym("m")],
             [sym("tc-store"), sym("nursery-end"), [sym("+"), sym("m"), sym("new_sz")]],
             [sym("tc-store"), sym("nursery-size"), sym("new_sz")],
+            [
+              sym("if"),
+              [sym("=="), [sym("tc-load"), sym("semi-size")], 0n],
+              [sym("tc-store"), sym("semi-size"), sym("new_sz")]
+            ],
             [sym("hp-set"), sym("m")],
             [sym("hl-set"), [sym("+"), sym("m"), sym("new_sz")]]
           ],

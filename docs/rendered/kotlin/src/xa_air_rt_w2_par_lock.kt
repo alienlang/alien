@@ -122,32 +122,52 @@ private fun xaAirRtW2pLockG1(): Any? {
                             "if",
                             listOf("u>", listOf("+", "p", 32768L), "pend"),
                             listOf(
-                                "\$x9",
-                                listOf("m", listOf("sys", "mmap", 0L, 8388608L, 3L, 34L, -1L, 0L)),
-                                listOf(
-                                    "\$x11",
-                                    listOf("or", listOf("<=", "m", 0L), listOf("u>", "m", -4096L)),
-                                    listOf("store", "i64", "tlp", 0L, listOf("and", listOf("load", "i64", "tlp", 0L), -2L)),
-                                    listOf("store-rel", "i64", "lp", 0L, 0L),
-                                    listOf("ret", 0L)
-                                ),
+                                "let",
+                                listOf(listOf("slab_sz", "i64", 8388608L)),
                                 listOf(
                                     "impl",
-                                    listOf(
-                                        "static",
-                                        listOf("\$x10", "p", "m", "pend", listOf("+", "m", 8388608L)),
-                                        listOf("store", "i64", "pe_addr", 0L, "pend")
-                                    ),
+                                    listOf("static", listOf("progn")),
                                     listOf(
                                         "portable",
                                         listOf(
-                                            "let",
-                                            listOf(listOf("hp_addr", "ptr", listOf("i64->ptr", listOf("sym-addr", "rt_perm_chunk_head")))),
-                                            listOf("\$x3", listOf("i64->ptr", "m"), 0L, listOf("load", "i64", "hp_addr", 0L), 8L, 8388608L),
-                                            listOf("store", "i64", "hp_addr", 0L, "m")
+                                            "if",
+                                            listOf(
+                                                "==",
+                                                listOf("load", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_perm_chunk_head")), 0L),
+                                                0L
+                                            ),
+                                            listOf("set!", "slab_sz", 65536L)
+                                        )
+                                    )
+                                ),
+                                listOf(
+                                    "\$x9",
+                                    listOf("m", listOf("sys", "mmap", 0L, "slab_sz", 3L, 34L, -1L, 0L)),
+                                    listOf(
+                                        "\$x11",
+                                        listOf("or", listOf("<=", "m", 0L), listOf("u>", "m", -4096L)),
+                                        listOf("store", "i64", "tlp", 0L, listOf("and", listOf("load", "i64", "tlp", 0L), -2L)),
+                                        listOf("store-rel", "i64", "lp", 0L, 0L),
+                                        listOf("ret", 0L)
+                                    ),
+                                    listOf(
+                                        "impl",
+                                        listOf(
+                                            "static",
+                                            listOf("\$x10", "p", "m", "pend", listOf("+", "m", "slab_sz")),
+                                            listOf("store", "i64", "pe_addr", 0L, "pend")
                                         ),
-                                        listOf("\$x10", "p", listOf("+", "m", 16L), "pend", listOf("+", "m", 8388608L)),
-                                        listOf("store", "i64", "pe_addr", 0L, "pend")
+                                        listOf(
+                                            "portable",
+                                            listOf(
+                                                "let",
+                                                listOf(listOf("hp_addr", "ptr", listOf("i64->ptr", listOf("sym-addr", "rt_perm_chunk_head")))),
+                                                listOf("\$x3", listOf("i64->ptr", "m"), 0L, listOf("load", "i64", "hp_addr", 0L), 8L, "slab_sz"),
+                                                listOf("store", "i64", "hp_addr", 0L, "m")
+                                            ),
+                                            listOf("\$x10", "p", listOf("+", "m", 16L), "pend", listOf("+", "m", "slab_sz")),
+                                            listOf("store", "i64", "pe_addr", 0L, "pend")
+                                        )
                                     )
                                 )
                             )

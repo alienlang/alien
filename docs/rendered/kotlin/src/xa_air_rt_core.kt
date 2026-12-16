@@ -1374,8 +1374,15 @@ private fun xaAirRtCoreGcPart1(): Any? {
                 listOf(
                     "\$x11",
                     listOf("not", listOf("and", listOf("u>=", "np", "p"), listOf("u<=", "np", listOf("hl-get")))),
-                    listOf("call-void", "rt_gc_entry"),
-                    listOf("\$x10", "p", listOf("hp-get"), "np", listOf("+", "p", "sz")),
+                    listOf(
+                        "if",
+                        listOf("!=", listOf("tc-load", "nursery-start"), 0L),
+                        listOf(
+                            "progn",
+                            listOf("call-void", "rt_gc_entry"),
+                            listOf("\$x10", "p", listOf("hp-get"), "np", listOf("+", "p", "sz"))
+                        )
+                    ),
                     listOf(
                         "\$x11",
                         listOf("not", listOf("and", listOf("u>=", "np", "p"), listOf("u<=", "np", listOf("hl-get")))),
@@ -1950,6 +1957,11 @@ private fun xaAirRtCoreGcPart2(): Any? {
                         listOf("tc-store", "nursery-start", "m"),
                         listOf("tc-store", "nursery-end", listOf("+", "m", "new_sz")),
                         listOf("tc-store", "nursery-size", "new_sz"),
+                        listOf(
+                            "if",
+                            listOf("==", listOf("tc-load", "semi-size"), 0L),
+                            listOf("tc-store", "semi-size", "new_sz")
+                        ),
                         listOf("hp-set", "m"),
                         listOf("hl-set", listOf("+", "m", "new_sz"))
                     ),

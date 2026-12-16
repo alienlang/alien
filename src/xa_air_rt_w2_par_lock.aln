@@ -49,20 +49,26 @@
                   (pe_addr ptr (i64->ptr (sym-addr "rt_perm_end")))
                   ($x2 p (load i64 pp_addr 0) pend (load i64 pe_addr 0)))
                 (if (u> (+ p 32768) pend)
-                  ($x9 (m (sys mmap 0 8388608 3 34 -1 0))
-                    ($x11 (or (<= m 0) (u> m -4096))
-                      (store i64 tlp 0 (and (load i64 tlp 0) -2))
-                      (store-rel i64 lp 0 0)
-                      (ret 0))
+                  (let ((slab_sz i64 8388608))
                     (impl
-                      (static ($x10 p m pend (+ m 8388608)) (store i64 pe_addr 0 pend))
+                      (static (progn))
                       (portable
-                        (let
-                        ((hp_addr ptr (i64->ptr (sym-addr "rt_perm_chunk_head"))))
-                        ($x3 (i64->ptr m) 0 (load i64 hp_addr 0) 8 8388608)
-                        (store i64 hp_addr 0 m))
-                        ($x10 p (+ m 16) pend (+ m 8388608))
-                        (store i64 pe_addr 0 pend)))))
+                        (if (== (load i64 (i64->ptr (sym-addr "rt_perm_chunk_head")) 0) 0)
+                          (set! slab_sz 65536))))
+                    ($x9 (m (sys mmap 0 slab_sz 3 34 -1 0))
+                      ($x11 (or (<= m 0) (u> m -4096))
+                        (store i64 tlp 0 (and (load i64 tlp 0) -2))
+                        (store-rel i64 lp 0 0)
+                        (ret 0))
+                      (impl
+                        (static ($x10 p m pend (+ m slab_sz)) (store i64 pe_addr 0 pend))
+                        (portable
+                          (let
+                          ((hp_addr ptr (i64->ptr (sym-addr "rt_perm_chunk_head"))))
+                          ($x3 (i64->ptr m) 0 (load i64 hp_addr 0) 8 slab_sz)
+                          (store i64 hp_addr 0 m))
+                          ($x10 p (+ m 16) pend (+ m slab_sz))
+                          (store i64 pe_addr 0 pend))))))
                 (store i64 pp_addr 0 (+ p 32768))
                 (store i64 tlp 0 (and (load i64 tlp 0) -2))
                 (store-rel i64 lp 0 0)
