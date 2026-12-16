@@ -833,8 +833,25 @@ Overall across `43` cells (`3.0%` tie rule): **36 Alien wins, 7 timing ties, 0 P
   - Single-GPU A100-80GB pure-Alien `--caps none` TensorCore Split-K Flash-Decoding GQA/Paged-KV Attention (`BF16`/`FP16`, `cgraph=1` vs same-session PyTorch `2.8.0` FA2 SDPA; [`results_a100_m41_flash_decode.json`](../bench/ml/results_a100_m41_flash_decode.json), `44/44` `ptxas` 0-spill, `compute-sanitizer` `0/0/0/0`):
     - **8/8** matched dense Llama-3 8B/70B (BF16/FP16) wins: **1.02x-1.60x** faster than PyTorch CUDA Graph (**1.05x-3.22x** vs Eager), up to **1,447.2 GB/s** HBM bandwidth.
     - **3/3** paged-KV (`page_size=16`) shapes vs dense PyTorch FA2 SDPA reference: **1.02x-1.45x** faster than dense CUDA Graph (**1.04x-2.94x** vs Eager).
-  - Single-GPU A100-80GB ViT-B/16 full-model inference & AdamW training (`BF16`/`FP32`, `cgraph=1` vs PyTorch, JAX, and ONNXRuntime; [`results_a100_vit.json`](../bench/ml/results_a100_vit.json), 12/12 FP64 parity):
-    - **30** strict `>3%` wins, **2** ties, **0** losses (`1.12x-1.50x` BF16 infer, `1.10x-1.13x` BF16 train, `1.03x-1.11x` FP32 infer `B=1/32/64`, `1.03x` FP32 train `B=64` vs PyTorch; 2 PyTorch ties on `infer_f32_b8` `1.01x` & `train_f32_b32` `1.03x`; `12W/0T/0L` vs JAX; `8W/0T/0L` vs ONNXRuntime).
+  - Single-GPU A100-80GB ViT-B/16 inference & AdamW training (`BF16`/`FP32`, Alien-ML `cgraph=1`; PyTorch training uses `max-autotune-no-cudagraphs`, [`results_a100_vit.json`](../bench/ml/results_a100_vit.json), `12/12` FP64 parity):
+    - **Overall speedup:** `1.04x-1.88x` faster across all 32 comparisons.
+    - **Overall wins:** `32` of `32` comparisons (`>3%` win threshold).
+    - **Overall ties:** `0`.
+    - **Overall losses:** `0`.
+    - **BF16 inference vs PyTorch:** `1.11x-1.48x` faster.
+    - **BF16 training vs PyTorch:** `1.10x-1.12x` faster.
+    - **FP32 inference vs PyTorch `2.8`:** `1.04x-1.13x` faster.
+    - **FP32 training vs PyTorch `2.8`:** `1.04x` faster (`1.0366x` `B=32`, `1.0424x` `B=64`).
+    - **BF16 vs JAX:** `1.15x-1.52x` faster.
+    - **FP32 vs JAX:** `1.06x-1.10x` faster.
+    - **JAX verdict:** `12W/0T/0L`.
+    - **BF16 vs ONNXRuntime:** `1.44x-1.88x` faster.
+    - **FP32 vs ONNXRuntime:** `1.07x-1.23x` faster.
+    - **ONNXRuntime verdict:** `8W/0T/0L`.
+    - **FP32 methodology:** 3 alternating interleaved trials vs PyTorch `2.8.0+cu128` (`330 W` cap, TF32 off, CUDA libdevice `expf`/`logf`/`tanhf` (`~2 ULP` for `tanhf`, no `--ftz=true`, no `--use_fast_math`, no manual `tanh.approx.f32`/`lg2.approx`/`ex2.approx.f32`) + `1/sqrtf`, FP32 cuBLASLt GELU/dGELU epilogues disallowed).
+    - **Cross-version PyTorch `2.17` nightly wins:** `1.0396x-1.1569x` faster on `infer_f32_b1` and `infer_f32_b64` (`>3%` win threshold).
+    - **Cross-version PyTorch `2.17` nightly ties:** `1.0224x-1.0295x` faster in raw latency on `infer_f32_b8`, `infer_f32_b32`, `train_f32_b32`, and `train_f32_b64` (within the `3%` tie band).
+    - **Retained baselines:** BF16 PyTorch `2.17` nightly, JAX `0.12.1`, and ONNXRuntime `1.32.0` baselines are retained from the prior A100 capture.
 - **4xA100-80GB TP4 Llama-3.3-70B Online RL (Zero-Copy DPO/GRPO & Long-CoT Reasoning RL):**
   - DPO & GRPO ([`results_msl_4gpu_70b_grpo_oss.json`](../bench/ml/results_msl_4gpu_70b_grpo_oss.json)): precision-matched BF16+LoRA vs PyTorch BF16+LoRA (no activation checkpointing, full TP4 LoRA AllReduce & full-vocab argmax) wins all 5 configs (**0** PyTorch wins) with **1.59x** avg GRPO speedup (`1.52x-1.63x`), **1.53x** 5-cell avg (**1.43x-1.47x** DPO), and **1.45x** lower peak VRAM (`52.70` vs `76.65 GiB/GPU`; model VRAM `35.59` vs `34.60 GiB`, `0.97x`); companion AWQ W4A16 QLoRA mode delivers **1.73x** avg GRPO (`1.63x-1.80x`) and **1.42x-1.46x** DPO at **2.81x** less model VRAM (`12.30 GiB/GPU`).
   - Long-CoT Reasoning RL ([`results_msl_4gpu_70b_reasoning_rl_oss.json`](../bench/ml/results_msl_4gpu_70b_reasoning_rl_oss.json)): **1.52x** avg speedup (**1.63x** peak, **1.78x** rollout) across all 4 configs at **2.79x** less VRAM (**0** PyTorch wins).
