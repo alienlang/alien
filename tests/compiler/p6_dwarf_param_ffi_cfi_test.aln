@@ -204,10 +204,11 @@
 (def- ffi-program () -> str
   (cat
     "(def inner-work ((x i64) (y i64)) -> i64\n"
-    "  (let ((v (list x y)))\n"
-    "    (fx+ (car v) (fx* (car (cdr v)) 3))))\n"
+    "  (if (fx<= y 0)\n"
+    "    x\n"
+    "    (fx+ 3 (inner-work x (fx- y 1)))))\n"
     "(def exported-entry ((a i64) (b i64)) -> i64\n"
-    "  (inner-work a b))\n"
+    "  (fx+ (inner-work a (fx- b 1)) 3))\n"
     "(def leaf-add ((a i64) (b i64)) -> i64\n"
     "  (fx+ a b))\n"
     "(def cb-body ((x i64)) -> i64\n"
@@ -301,9 +302,15 @@
                   (and (fx= (car r1) 0) (fx= (car r1p) 0) (fx= (car r2) 0) (fx= (car r2p) 0)
                        (fx= (car ra64) 0) (fx= (car rmac) 0) (fx= (car rwin) 0) (fx= (car rwinp) 0))
                   (cat (cdr r1) " " (cdr r2) " " (cdr ra64) " " (cdr rmac) " " (cdr rwin))))
-         (f1 (chk "Win64 COFF -O2 -g multi-block params has 0-byte .text/.data drift"
-                  (and (equal (coff-sec-bytes (read-file wino) ".text") (coff-sec-bytes (read-file winp) ".text"))
-                       (equal (coff-sec-bytes (read-file wino) ".data") (coff-sec-bytes (read-file winp) ".data")))
+         (wb (read-file wino))
+         (wbp (read-file winp))
+         (wr (coff-sec-bytes wb ".rdata"))
+         (f1 (chk "Win64 COFF -O2 -g multi-block params has 0-byte .text/.rdata/.data drift"
+                  (and (stringp wr)
+                       (fx> (len wr) 0)
+                       (equal (coff-sec-bytes wb ".text") (coff-sec-bytes wbp ".text"))
+                       (equal wr (coff-sec-bytes wbp ".rdata"))
+                       (equal (coff-sec-bytes wb ".data") (coff-sec-bytes wbp ".data")))
                   ""))
          (f2 (if (null dd)
                (progn (print "[SKIP] multi-block param llvm-dwarfdump --verify: llvm-dwarfdump not found") 0)
@@ -383,11 +390,17 @@
          (bap (read-file aa64p))
          (bx (read-file ax64))
          (bxp (read-file ax64p))
-         (f1 (chk "Android aarch64 & x86-64 -O2 -g have 0-byte .text/.data/.bss drift"
-                  (and (equal (elf-sec-bytes ba ".text") (elf-sec-bytes bap ".text"))
+         (ra-ro (elf-sec-bytes ba ".rodata"))
+         (rx-ro (elf-sec-bytes bx ".rodata"))
+         (f1 (chk "Android aarch64 & x86-64 -O2 -g have 0-byte .text/.rodata/.data/.bss drift"
+                  (and (stringp ra-ro) (fx> (len ra-ro) 0)
+                       (stringp rx-ro) (fx> (len rx-ro) 0)
+                       (equal (elf-sec-bytes ba ".text") (elf-sec-bytes bap ".text"))
+                       (equal ra-ro (elf-sec-bytes bap ".rodata"))
                        (equal (elf-sec-bytes ba ".data") (elf-sec-bytes bap ".data"))
                        (equal (elf-sec-bytes ba ".bss") (elf-sec-bytes bap ".bss"))
                        (equal (elf-sec-bytes bx ".text") (elf-sec-bytes bxp ".text"))
+                       (equal rx-ro (elf-sec-bytes bxp ".rodata"))
                        (equal (elf-sec-bytes bx ".data") (elf-sec-bytes bxp ".data"))
                        (equal (elf-sec-bytes bx ".bss") (elf-sec-bytes bxp ".bss")))
                   ""))
@@ -448,7 +461,7 @@
                       (rc (run-cmd (list cc "-O2" "-g" csrc x64o "-o" cexe "-lpthread" "-lm")))
                       (rr (if (fx= (car rc) 0) (run-cmd (list cexe)) (cons 1 "cc failed")))
                       (rg (if (fx= (car rc) 0)
-                            (run-cmd (list gdb "-batch" "-ex" "break inner-work" "-ex" "run" "-ex" "bt 5"
+                            (run-cmd (list gdb "-batch" "-nx" "-ex" "break inner-work" "-ex" "run" "-ex" "bt 5"
                                            "-ex" "frame 3" "-ex" "p c1" "-ex" "p c2" "-ex" "p c3" "-ex" "p c4" cexe))
                             (cons 1 "cc failed"))))
                  (chk "Live gdb C->Alien export-c unwind restores exact C callee-saved c1=1111..c4=4444 in frame 3"
