@@ -1958,6 +1958,93 @@
                                (img/image-equal? (gif/gifframe-image (nth 3 frs)) f2)))))))))
     (and ok-lzw12 ok-tr ok-anim (check-gif-odd-widths (list 1 3 7 13 33 65)))))
 
+;; Builds a 160x128 RGBA image with opaque core, zero-alpha border, and feathered alpha edge (exercises constant+varying tiles).
+(def- mk-m2g-alpha-rgba! ((w i64) (h i64) (i i64) (n i64) (s i64) (out !u8-vec)) -> u8-vec
+  (if (fx>= i n)
+    out
+    (let* ((s1 (fxand (fx+ (fx* s 69069) 1) 4294967295))
+           (x (fxmod i w)) (y (fx/ i w))
+           (r (fxand (fx+ (fx* x 2) (fxand (fxshr s1 20) 31)) 255))
+           (g (fxand (fx+ (fx* y 3) (fxand (fxshr s1 12) 31)) 255))
+           (b (fxand (fx+ x (fx+ y (fxand (fxshr s1 8) 15))) 255))
+           (a (cond
+                ((or (fx< x 32) (fx< y 32)) 0)
+                ((and (fx>= x 48) (fx>= y 48)) 255)
+                (t (fxand (fx+ (fx* x 7) (fx* y 5)) 255)))))
+      (mk-m2g-alpha-rgba! w h (fx+ i 1) n s1
+                          (u8-vec-set-u32 out (fxshl i 2)
+                                          (fxor r (fxor (fxshl g 8) (fxor (fxshl b 16) (fxshl a 24)))))))))
+
+;; Builds a 128x130 adversarial image where alternating pixels trigger ESC=-2147483648 residuals and odd pixels are noisy.
+(def- mk-m2g-esc-flood! ((w i64) (i i64) (n i64) (s i64) (out !u8-vec)) -> u8-vec
+  (if (fx>= i n)
+    out
+    (let* ((s1 (fxand (fx+ (fx* s 1103515245) 12345) 4294967295))
+           (x (fxmod i w))
+           (px (if (fx= (fxand x 1) 0)
+                 (fxshl 128 24)
+                 (fxor (fxand (fxshr s1 16) 255)
+                       (fxor (fxshl (fxand (fxshr s1 8) 255) 8)
+                             (fxshl (fxand s1 255) 16))))))
+      (mk-m2g-esc-flood! w (fx+ i 1) n s1 (u8-vec-set-u32 out (fxshl i 2) px)))))
+
+;; Builds a 160x128 180-color palette image with long horizontal runs (exercises pal-scan-go! run cache and bundle-pal-1!).
+(def- mk-m2g-pal180! ((i i64) (n i64) (out !u8-vec)) -> u8-vec
+  (if (fx>= i n)
+    out
+    (let* ((ci (fxmod (fxshr i 4) 180))
+           (r (fxand (fx* ci 37) 255))
+           (g (fxand (fx+ (fx* ci 73) 11) 255))
+           (b (fxand (fx+ (fx* ci 19) 53) 255)))
+      (mk-m2g-pal180! (fx+ i 1) n
+                      (u8-vec-set-u32 out (fxshl i 2) (fxor 4278190080 (fxor r (fxor (fxshl g 8) (fxshl b 16)))))))))
+
+;; Encodes im at preset 0 and checks exact decoded RGBA round-trip.
+(def- m2g-rt-ok? ((im img/Image) (pal bool) (exact bool)) -> bool
+  (let* ((lim (c/codec-default-limits))
+         (opts (webp/webp-encode-opts 0 pal exact 0 0)))
+    (match (webp/webp-lossless-encode-with-opts im opts lim)
+      ((res/Err _) nil)
+      ((res/Ok wp)
+       (match (webp/webp-lossless-decode wp)
+         ((res/Err _) nil)
+         ((res/Ok dec)
+          (if exact
+            (img/image-equal? dec im)
+            (and (fx= (img/image-width dec) (img/image-width im))
+                 (fx= (img/image-height dec) (img/image-height im))))))))))
+
+;; Verifies Wave M2G VP8L Preset-0 fast-path regressions: opaque/alpha fused raw paths, rgb12 2-pixel emitter,
+;; adversarial ESC=-2147483648 fallback & bounds checks, palette run cache, bundle-pal-1!, and odd dimensions.
+(def- vp8l-m2g-p0-fast-regressions () -> bool
+  (let* ((im-op (ok (img/image-make 160 128 4 8 (fill-photo-rgba! 0 160 20480 41 (u8-vec-make 81920 0)))))
+         (im-al (ok (img/image-make 160 128 4 8 (mk-m2g-alpha-rgba! 160 128 0 20480 73 (u8-vec-make 81920 0)))))
+         (im-odd (ok (img/image-make 193 129 4 8 (mk-m2g-alpha-rgba! 193 129 0 24897 19 (u8-vec-make 99588 0)))))
+         (im-esc (ok (img/image-make 128 130 4 8 (mk-m2g-esc-flood! 128 0 16640 17 (u8-vec-make 66560 0)))))
+         (im-pal (ok (img/image-make 160 128 4 8 (mk-m2g-pal180! 0 20480 (u8-vec-make 81920 0)))))
+         (im-1x17 (ok (img/image-make 1 17 4 8 (mk-m2g-alpha-rgba! 1 17 0 17 5 (u8-vec-make 68 0)))))
+         (im-17x1 (ok (img/image-make 17 1 4 8 (mk-m2g-alpha-rgba! 17 1 0 17 9 (u8-vec-make 68 0)))))
+         ;; Hostile / boundary checks on emit-tokens-alpha-packed-sb (escaped literal, truncated ESC, negative caps).
+         (gc (weh/make-groupcodes (i32-vec-make 280 1) (i32-vec-make 256 1)
+                                  (i32-vec-make 256 1) (i32-vec-make 256 1) (i32-vec-make 40 1)))
+         (tok-esc (i32-vec-set (i32-vec-set (i32-vec-make 3 0) 1 -2147483648) 2 -1))
+         (tok-trunc (i32-vec-set (i32-vec-make 1 0) 0 -2147483648))
+         (ok-esc (fx> (len (weh/emit-tokens-alpha-packed-sb (strbuf-new 64) 0 1024 0 0 tok-esc 3 gc)) 0))
+         (ok-trunc (equal (weh/emit-tokens-alpha-packed-sb (strbuf-new 64) 0 1024 0 0 tok-trunc 1 gc) ""))
+         (ok-neg (and (equal (weh/emit-tokens-alpha-packed-sb (strbuf-new 64) 0 1024 0 0 tok-esc -1 gc) "")
+                      (equal (weh/emit-tokens-alpha-packed-sb (strbuf-new 64) -1 1024 0 0 tok-esc 3 gc) "")
+                      (equal (weh/emit-tokens-alpha-packed-sb (strbuf-new 64) 0 -10 0 0 tok-esc 3 gc) ""))))
+    (and (m2g-rt-ok? im-op t t)
+         (m2g-rt-ok? im-al t t)
+         (m2g-rt-ok? im-al t nil)
+         (m2g-rt-ok? im-odd nil t)
+         (m2g-rt-ok? im-odd nil nil)
+         (m2g-rt-ok? im-esc nil t)
+         (m2g-rt-ok? im-pal t t)
+         (m2g-rt-ok? im-1x17 t t)
+         (m2g-rt-ok? im-17x1 t t)
+         ok-esc ok-trunc ok-neg)))
+
 ;; Runs all self-contained cases with a deterministic encoder-byte digest for target parity.
 (def main () -> str
   (cond ((not (netpbm-cases)) "FAIL: Netpbm P1-P6")
@@ -1984,4 +2071,5 @@
         ((not (vp8l-w7-regressions)) "FAIL: Wave 7 VP8L regressions")
         ((not (equal (vp8l-w9-encoder-tests) "")) (cat "FAIL: Wave 9 VP8L encoder: " (vp8l-w9-encoder-tests)))
         ((not (equal (vp8l-w4b-d-regressions) "OK")) (cat "FAIL: Wave 4B-D VP8L regressions: " (vp8l-w4b-d-regressions)))
+        ((not (vp8l-m2g-p0-fast-regressions)) "FAIL: Wave M2G VP8L Preset-0 fast-path regressions")
         (t (cat "ALL_TESTS_PASSED " (crypto/sha256-hex (cat (gif-encoded-fixture) (webp-encoded-fixture)))))))
