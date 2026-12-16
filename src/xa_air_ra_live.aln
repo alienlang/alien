@@ -2951,11 +2951,26 @@
                 (if (fx>= r 0) (list fi ent r) nil)))))))))
 
 ;; Runs post-scan edge-copy recoalescing when eviction did not run, using only already-used registers.
+;; Zero-alloc pre-check: true iff `ivs` has at least one non-fixed, non-croot, register-allocated interval with an edge copy.
+(def- xa-air-ra-recoal-has-cand-p (ivs loc-map) -> bool
+  (if (null ivs)
+    nil
+    (let ((iv (car ivs)))
+      (if (and (or (not (null (xa-air-ra-iv-ein iv))) (not (null (xa-air-ra-iv-eout iv))))
+               (fx>= (vec-ref iv 2) 0) (null (vec-ref iv 6)) (null (xa-air-ra-iv-croot iv))
+               (stringp (get loc-map (vec-ref iv 0))))
+        t
+        (xa-air-ra-recoal-has-cand-p (cdr ivs) loc-map)))))
+
 (def xa-air-ra-lx-recoal-only (sorted-ivs cx st)
-  (let* ((n (vec-len (vec-ref cx 4)))
-         (occ (xa-air-ra-lx-refill-occ sorted-ivs (vec-ref st 0) (vec-ref cx 5) (xa-air-list-to-vec (xa-air-w13b-n-nils n nil))))
-         (lm1 (xa-air-ra-lx-recoal-loop sorted-ivs cx (vec-ref st 0) occ (vec-ref st 4))))
-    (vec lm1 (vec-ref st 1) (vec-ref st 2) (vec-ref st 3) (vec-ref st 4) (vec-ref st 5))))
+  (let ((ecw (if (fx> (vec-len cx) 14) (vec-ref cx 14) nil))
+        (lm0 (vec-ref st 0)))
+    (if (or (null ecw) (fx= (map-len ecw) 0) (not (xa-air-ra-recoal-has-cand-p sorted-ivs lm0)))
+      st
+      (let* ((n (vec-len (vec-ref cx 4)))
+             (occ (xa-air-ra-lx-refill-occ sorted-ivs lm0 (vec-ref cx 5) (xa-air-list-to-vec (xa-air-w13b-n-nils n nil))))
+             (lm1 (xa-air-ra-lx-recoal-loop sorted-ivs cx lm0 occ (vec-ref st 4))))
+        (vec lm1 (vec-ref st 1) (vec-ref st 2) (vec-ref st 3) (vec-ref st 4) (vec-ref st 5))))))
 
 ;; Prepends the intervals of untried refill pairs to the remaining-spill list `rem`.
 (def xa-air-ra-lx-refill-rest (pairs rem)
