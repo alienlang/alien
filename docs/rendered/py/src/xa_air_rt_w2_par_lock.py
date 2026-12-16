@@ -140,20 +140,20 @@ def xa_air_rt_w2p_lock_g_1():
                             [sym("u>"), [sym("+"), sym("p"), 32768], sym("pend")],
                             [
                                 sym("let"),
-                                [[sym("slab_sz"), sym("i64"), 8388608]],
+                                [[sym("hp_i"), sym("i64"), 0], [sym("slab_sz"), sym("i64"), 8388608]],
                                 [
                                     sym("impl"),
                                     [sym("static"), [sym("progn")]],
                                     [
                                         sym("portable"),
                                         [
-                                            sym("if"),
+                                            sym("progn"),
+                                            [sym("set!"), sym("hp_i"), [sym("sym-addr"), "rt_perm_chunk_head"]],
                                             [
-                                                sym("=="),
-                                                [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_perm_chunk_head"]], 0],
-                                                0
-                                            ],
-                                            [sym("set!"), sym("slab_sz"), 65536]
+                                                sym("if"),
+                                                [sym("=="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("hp_i")], 0], 0],
+                                                [sym("set!"), sym("slab_sz"), 65536]
+                                            ]
                                         ]
                                     ]
                                 ],
@@ -184,7 +184,7 @@ def xa_air_rt_w2p_lock_g_1():
                                             sym("portable"),
                                             [
                                                 sym("let"),
-                                                [[sym("hp_addr"), sym("ptr"), [sym("i64->ptr"), [sym("sym-addr"), "rt_perm_chunk_head"]]]],
+                                                [[sym("hp_addr"), sym("ptr"), [sym("i64->ptr"), sym("hp_i")]]],
                                                 [
                                                     sym("$x3"),
                                                     [sym("i64->ptr"), sym("m")],

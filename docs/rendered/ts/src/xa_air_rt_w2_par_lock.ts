@@ -143,20 +143,20 @@ function xaAirRtW2pLockG1(): unknown {
               [sym("u>"), [sym("+"), sym("p"), 32768n], sym("pend")],
               [
                 sym("let"),
-                [[sym("slab_sz"), sym("i64"), 8388608n]],
+                [[sym("hp_i"), sym("i64"), 0n], [sym("slab_sz"), sym("i64"), 8388608n]],
                 [
                   sym("impl"),
                   [sym("static"), [sym("progn")]],
                   [
                     sym("portable"),
                     [
-                      sym("if"),
+                      sym("progn"),
+                      [sym("set!"), sym("hp_i"), [sym("sym-addr"), "rt_perm_chunk_head"]],
                       [
-                        sym("=="),
-                        [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_perm_chunk_head"]], 0n],
-                        0n
-                      ],
-                      [sym("set!"), sym("slab_sz"), 65536n]
+                        sym("if"),
+                        [sym("=="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("hp_i")], 0n], 0n],
+                        [sym("set!"), sym("slab_sz"), 65536n]
+                      ]
                     ]
                   ]
                 ],
@@ -187,7 +187,7 @@ function xaAirRtW2pLockG1(): unknown {
                       sym("portable"),
                       [
                         sym("let"),
-                        [[sym("hp_addr"), sym("ptr"), [sym("i64->ptr"), [sym("sym-addr"), "rt_perm_chunk_head"]]]],
+                        [[sym("hp_addr"), sym("ptr"), [sym("i64->ptr"), sym("hp_i")]]],
                         [
                           sym("$x3"),
                           [sym("i64->ptr"), sym("m")],

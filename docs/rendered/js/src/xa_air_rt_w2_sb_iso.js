@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 26 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 25 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -899,97 +899,6 @@ function xaAirRtW2sGuardG3() {
   ];
 }
 
-/** Best-effort non-trapping adaptive `--lib` nursery growth (64 KiB -> 256 KiB -> 1 MiB -> 4 MiB). */
-// local
-function xaAirRtW2sLibGrowNur() {
-  return [
-    [
-      sym("routine"),
-      "rt_lib_try_grow_nur",
-      [[sym("tc"), sym("i64")]],
-      sym("->"),
-      null,
-      [sym("attrs"), sym("noguard")],
-      [
-        sym("if"),
-        [
-          sym("and"),
-          [sym("=="), [sym("tc-load"), sym("arena-depth")], 0n],
-          [sym("!="), [sym("tc-load"), sym("sandbox")], 2n],
-          [sym("!="), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 272n]], 0n], 0n],
-          [sym("u<"), [sym("tc-load"), sym("nursery-size")], 4194304n],
-          [sym(">="), [sym("tc-load"), sym("gc-minor-cnt")], 4n],
-          [sym("=="), [sym("and"), [sym("tc-load"), sym("gc-minor-cnt")], 3n], 0n]
-        ],
-        [
-          sym("let*"),
-          [
-            [sym("tgt0"), sym("i64"), [sym("shl"), [sym("tc-load"), sym("nursery-size")], 2n]],
-            [sym("tgt1"), sym("i64"), [sym("if"), [sym("u>"), sym("tgt0"), 4194304n], 4194304n, sym("tgt0")]],
-            [sym("mcap"), sym("i64"), [sym("call"), "rt_w1s_max_heap_cap"]],
-            [
-              sym("tgt"),
-              sym("i64"),
-              [
-                sym("if"),
-                [sym("and"), [sym(">"), sym("mcap"), 0n], [sym("u>"), sym("tgt1"), sym("mcap")]],
-                sym("mcap"),
-                sym("tgt1")
-              ]
-            ]
-          ],
-          [
-            sym("if"),
-            [sym("u>"), sym("tgt"), [sym("tc-load"), sym("nursery-size")]],
-            [
-              sym("let"),
-              [[sym("m"), sym("i64"), [sym("sys"), sym("mmap"), 0n, sym("tgt"), 3n, 34n, -1n, 0n]]],
-              [
-                sym("if"),
-                [sym("and"), [sym(">"), sym("m"), 0n], [sym("u<="), sym("m"), -4096n]],
-                [
-                  sym("progn"),
-                  [
-                    sym("if"),
-                    [sym("!="), [sym("and"), [sym("tc-load"), sym("old-alt-start")], 1n], 0n],
-                    [
-                      sym("call-void"),
-                      "rt_w1s_ring_leave",
-                      [sym("tc-load"), sym("old-start")],
-                      [sym("tc-load"), sym("old-end")]
-                    ]
-                  ],
-                  [
-                    sym("let"),
-                    [
-                      [sym("alt_s"), sym("i64"), [sym("tc-load"), sym("old-alt-start")]],
-                      [sym("alt_e"), sym("i64"), [sym("tc-load"), sym("old-alt-end")]],
-                      [sym("os"), sym("i64"), [sym("tc-load"), sym("old-start")]]
-                    ],
-                    [
-                      sym("if"),
-                      [
-                        sym("and"),
-                        [sym("!="), sym("alt_s"), 0n],
-                        [sym("u>"), sym("alt_e"), sym("alt_s")],
-                        [sym("!="), sym("alt_s"), sym("os")]
-                      ],
-                      [sym("sys-void"), sym("munmap"), sym("alt_s"), [sym("-"), sym("alt_e"), sym("alt_s")]]
-                    ]
-                  ],
-                  [sym("tc-store"), sym("old-alt-start"), sym("m")],
-                  [sym("tc-store"), sym("old-alt-end"), [sym("+"), sym("m"), sym("tgt")]],
-                  [sym("call-void"), "rt_gc_entry"]
-                ]
-              ]
-            ]
-          ]
-        ]
-      ]
-    ]
-  ];
-}
-
 /** Compact Wave 2 sandbox guard routines (part 4). */
 // local
 function xaAirRtW2sGuardG4() {
@@ -1221,15 +1130,7 @@ function xaAirRtW2sGuardG4() {
         [
           sym("if"),
           [sym("!="), [sym("tc-load"), sym("nursery-start")], 0n],
-          [
-            sym("progn"),
-            [sym("call-void"), "rt_gc_entry"],
-            [
-              sym("impl"),
-              [sym("static"), [sym("progn")]],
-              [sym("portable"), [sym("call-void"), "rt_lib_try_grow_nur", sym("tc")]]
-            ]
-          ]
+          [sym("call-void"), "rt_gc_entry"]
         ],
         [
           sym("$x8"),
@@ -5126,10 +5027,7 @@ function xaAirRtW2sGuardRaw() {
     xaAirRtW2sGuardG1(),
     append(
       xaAirRtW2sGuardG2(),
-      append(
-        xaAirRtW2sGuardG2b(),
-        append(xaAirRtW2sGuardG3(), xaAppendFast(xaAirRtW2sLibGrowNur(), xaAirRtW2sGuardG4()))
-      )
+      append(xaAirRtW2sGuardG2b(), append(xaAirRtW2sGuardG3(), xaAirRtW2sGuardG4()))
     )
   );
 }
