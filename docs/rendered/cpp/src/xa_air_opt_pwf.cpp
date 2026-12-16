@@ -1013,23 +1013,41 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   );
 }
 
-/// True when instruction `ins` keeps every proof: an allowlisted op, or one of the inline TC-window probes.
+/// True when instruction `ins` keeps every proof: an allowlisted op, an inline TC-window probe, or a strictly
+/// zero-alloc, zero-GC, zero-fuel read-only runtime helper (`rt_b_i64_vec_ref` can box a BigInt via `rt_w1d_i64_to_val`
+/// when `|v| >= 2^60` and `rt_b_f64_vec_ref`/`rt_b_f32_vec_ref` box via `rt_f64_box`, so all three may trigger GC and stay excluded).
 [[nodiscard]] AlVal xa_air_pwf_safe_inst_p(auto ins) {
   const auto op = xa_air_pwf_op(ins);
   if (al_equal(op, "call.rt")) {
     const auto rtn = xa_air_v_callee_name(xa_air_inst_args(ins));
     const auto na = xa_list_len(xa_air_inst_args(ins));
-    return (((na == int64_t{1}) && al_equal(rtn, "rt_w1d_hash_seed")) ||
-      ((na == int64_t{2}) &&
-        (al_equal(rtn, "rt_w1d_vec_writable") ||
-          al_equal(rtn, "rt_w1d_in_nursery") ||
-          al_equal(rtn, "rt_b_i64_vec_len") ||
-          al_equal(rtn, "rt_b_i32_vec_len") ||
-          al_equal(rtn, "rt_b_f64_vec_len") ||
-          al_equal(rtn, "rt_b_f32_vec_len") ||
-          al_equal(rtn, "rt_b_u8_vec_len"))) ||
-      ((na == int64_t{3}) &&
-        (al_equal(rtn, "rt_b_i32_vec_ref") || al_equal(rtn, "rt_b_u8_vec_ref"))));
+    return al_or(
+      ((na == int64_t{1}) && al_equal(rtn, "rt_w1d_hash_seed")),
+      [&]() -> AlVal {
+        return al_or(
+          al_and(
+            (na == int64_t{2}),
+            [&]() -> AlVal {
+              return xa_set_has(
+                rtn,
+                " rt_w1d_vec_writable rt_w1d_in_nursery rt_w1d_val_to_low_u64 rt_b_i64_vec_len rt_b_i32_vec_len rt_b_f64_vec_len rt_b_f32_vec_len rt_b_u8_vec_len rt_b_strbuf_len rt_b_string_length rt_b_vec_len rt_b_car rt_b_cdr "
+              );
+            }
+          ),
+          [&]() -> AlVal {
+            return al_and(
+              (na == int64_t{3}),
+              [&]() -> AlVal {
+                return xa_set_has(
+                  rtn,
+                  " rt_b_i32_vec_ref rt_b_u8_vec_ref rt_b_char_code_at rt_b_u8_vec_u16_at rt_b_u8_vec_u32_at rt_b_u8_vec_u56_at rt_b_bytes_u16_at rt_b_bytes_u32_at rt_b_bytes_u56_at rt_b_bytes_u16be_at rt_b_bytes_u32be_at "
+                );
+              }
+            );
+          }
+        );
+      }
+    );
   } else {
     return xa_air_pwf_safe_op_p(op);
   }

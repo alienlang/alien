@@ -1,6 +1,6 @@
 % [Alien pure view (erlang) | 189 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_opt_l_demanded_mask_fn/1, xa_air_opt_l_sl_fix_guard/3, xa_air_opt_l_sl_slice_insts/4, xa_air_opt_l_inline_straight_mod/1, xa_air_opt_l_ic_cmp_op_p/1, xa_air_opt_l_ic_incnts/5, xa_air_opt_l_ic_has_hcase_p/3, xa_air_opt_l_ifconv_fn/1, xa_air_opt_l_af_s60_p/1, xa_air_opt_l_af_fdef_blks/4, xa_air_opt_l_af_var_imm/1, xa_air_opt_l_af_var_ublk/4, xa_air_opt_l_af_sort_arms/2, xa_air_opt_l_af_targets_safe_p/4, xa_air_opt_l_alg_fold_fn/1, xa_air_opt_loop_eq_to_u/8]).
+-export([xa_air_opt_l_demanded_mask_fn/1, xa_air_opt_l_sl_fix_guard/3, xa_air_opt_l_sl_slice_insts/4, xa_air_opt_l_inline_straight_mod/1, xa_air_opt_l_ic_cmp_op_p/1, xa_air_opt_l_ic_vec_uses_p/4, xa_air_opt_l_ic_incnts/5, xa_air_opt_l_ic_has_hcase_p/3, xa_air_opt_l_ifconv_fn/1, xa_air_opt_l_af_s60_p/1, xa_air_opt_l_af_fdef_blks/4, xa_air_opt_l_af_var_imm/1, xa_air_opt_l_af_var_ublk/4, xa_air_opt_l_af_sort_arms/2, xa_air_opt_l_af_targets_safe_p/4, xa_air_opt_l_alg_fold_fn/1, xa_air_opt_loop_eq_to_u/8]).
 
 %% Mask limit 2^58 (strictly inside 61-bit positive fixnums so all mask ops stay fixnum-exact).
 % local
@@ -3262,7 +3262,6 @@ xa_air_opt_l_ic_strip_inst(Ins) ->
     end.
 
 %% True when any instruction in `insts[i..n-1]` uses `(var nm)`.
-% local
 xa_air_opt_l_ic_vec_uses_p(Insts, I, N, Nm) ->
     case (I >= N) of
         true -> nil;
@@ -3942,7 +3941,9 @@ xa_air_opt_l_ic_try_blk(Blk, B, Blocks, Blkidx, Valtbl, Ic, Dead, ModM, N, Used)
                                 true -> Bj_1 = Be,
                                 Jps_1 = xa_air_blk_params(Bj_1),
                                 Ti_1 = xa_air_blk_insts(Bt),
-                                case ((is_list(Jps_1) andalso Jps_1 =/= []) andalso (xa_list_len(Jps_1) =< 2)) of
+                                case ((is_list(Jps_1) andalso Jps_1 =/= []) andalso
+                                    (xa_list_len(Jps_1) =< 2) andalso
+                                    (not al_truthy(xa_air_opt_l_ic_mul_guard_p(Blk, Ti_1, CName, EEa)))) of
                                     true ->
                                         Tm1_1 = xa_air_opt_l_ic_arm_types(Ti_1, 0, al_len(Ti_1), #{}),
                                         Fm1_1 = xa_air_opt_l_ic_arm_fix(Ti_1, 0, al_len(Ti_1), Valtbl, #{}),
@@ -3989,7 +3990,9 @@ xa_air_opt_l_ic_try_blk(Blk, B, Blocks, Blkidx, Valtbl, Ic, Dead, ModM, N, Used)
                                     true -> Bj_2 = Bt,
                                     Jps_2 = xa_air_blk_params(Bj_2),
                                     Ei_1 = xa_air_blk_insts(Be),
-                                    case ((is_list(Jps_2) andalso Jps_2 =/= []) andalso (xa_list_len(Jps_2) =< 2)) of
+                                    case ((is_list(Jps_2) andalso Jps_2 =/= []) andalso
+                                        (xa_list_len(Jps_2) =< 2) andalso
+                                        (not al_truthy(xa_air_opt_l_ic_mul_guard_p(Blk, Ei_1, CName, TEa)))) of
                                         true ->
                                             Tm1_2 = xa_air_opt_l_ic_arm_types(Ei_1, 0, al_len(Ei_1), #{}),
                                             Fm1_2 = xa_air_opt_l_ic_arm_fix(Ei_1, 0, al_len(Ei_1), Valtbl, #{}),

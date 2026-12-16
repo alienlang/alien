@@ -532,39 +532,37 @@ export function xaAirPwfSafeOpP(op: unknown): unknown {
   );
 }
 
-/** True when instruction `ins` keeps every proof: an allowlisted op, or one of the inline TC-window probes. */
+/**
+ * True when instruction `ins` keeps every proof: an allowlisted op, an inline TC-window probe, or a strictly
+ * zero-alloc, zero-GC, zero-fuel read-only runtime helper (`rt_b_i64_vec_ref` can box a BigInt via `rt_w1d_i64_to_val`
+ * when `|v| >= 2^60` and `rt_b_f64_vec_ref`/`rt_b_f32_vec_ref` box via `rt_f64_box`, so all three may trigger GC and stay excluded).
+ */
 export function xaAirPwfSafeInstP(ins: unknown): unknown {
   const op = xaAirPwfOp(ins);
   if (al_equal(op, "call.rt")) {
     const rtn = xaAirVCalleeName(xaAirInstArgs(ins));
     const na = xaListLen(xaAirInstArgs(ins));
     return (
-      (al_bool((na === 1n)) && al_equal(rtn, "rt_w1d_hash_seed")) ||
-      (
-        (
-          al_bool((na === 2n)) &&
+      ((na === 1n) && al_equal(rtn, "rt_w1d_hash_seed"))
+        ? true
+        : al_or(
           (
-            al_equal(rtn, "rt_w1d_vec_writable") ||
-            (
-              al_equal(rtn, "rt_w1d_in_nursery") ||
-              (
-                al_equal(rtn, "rt_b_i64_vec_len") ||
-                (
-                  al_equal(rtn, "rt_b_i32_vec_len") ||
-                  (
-                    al_equal(rtn, "rt_b_f64_vec_len") ||
-                    (al_equal(rtn, "rt_b_f32_vec_len") || al_equal(rtn, "rt_b_u8_vec_len"))
-                  )
-                )
+            (na === 2n)
+              ? xaSetHas(
+                rtn,
+                " rt_w1d_vec_writable rt_w1d_in_nursery rt_w1d_val_to_low_u64 rt_b_i64_vec_len rt_b_i32_vec_len rt_b_f64_vec_len rt_b_f32_vec_len rt_b_u8_vec_len rt_b_strbuf_len rt_b_string_length rt_b_vec_len rt_b_car rt_b_cdr "
               )
-            )
+              : null
+          ),
+          () => (
+            (na === 3n)
+              ? xaSetHas(
+                rtn,
+                " rt_b_i32_vec_ref rt_b_u8_vec_ref rt_b_char_code_at rt_b_u8_vec_u16_at rt_b_u8_vec_u32_at rt_b_u8_vec_u56_at rt_b_bytes_u16_at rt_b_bytes_u32_at rt_b_bytes_u56_at rt_b_bytes_u16be_at rt_b_bytes_u32be_at "
+              )
+              : null
           )
-        ) ||
-        (
-          al_bool((na === 3n)) &&
-          (al_equal(rtn, "rt_b_i32_vec_ref") || al_equal(rtn, "rt_b_u8_vec_ref"))
         )
-      )
     );
   } else {
     return xaAirPwfSafeOpP(op);

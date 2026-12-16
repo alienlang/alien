@@ -1569,20 +1569,22 @@
          (not (and (fx>= nl 5) (string-eq-at nm (fx- nl 5) "__pwf")))
          (xa-air-pwf-ptw-val-param-p (xa-air-blk-params (vec-ref bs 0))))))
 
-;; Scan AIR-H instructions `i..n-1` for packed-vector FBIP writes and direct call or closure-capture targets.
+;; Scan AIR-H instructions `i..n-1` for packed-vector/strbuf FBIP writes and direct call or closure-capture targets.
+;; Encodes `fb` as `-1` once any packed-vector FBIP op is seen, else the count of `strbuf` FBIP ops (seeded at `>= 3`).
 (def- xa-air-pwf-ptw-scan-insts (insts i n fb cs)
   (if (fx>= i n) (cons fb cs)
     (let* ((ins (xa-air-v-inst-at insts i)) (op (xa-air-pwf-op ins)) (args (xa-air-inst-args ins)))
       (cond
         ((equal op "call.rt")
-         (let ((k (xa-air-pwf-rt-kind (xa-air-v-callee-name args))))
-           (xa-air-pwf-ptw-scan-insts insts (fx+ i 1) n (or fb (and (not (null k)) (not (eq k 'strbuf)))) cs)))
+         (let* ((k (xa-air-pwf-rt-kind (xa-air-v-callee-name args)))
+                (fb1 (cond ((fx< fb 0) fb) ((null k) fb) ((eq k 'strbuf) (fx+ fb 1)) (t -1))))
+           (xa-air-pwf-ptw-scan-insts insts (fx+ i 1) n fb1 cs)))
         ((or (xa-air-v-call-op-p op) (equal op "h.clo.new"))
          (let ((cn (xa-air-v-callee-name args)))
            (xa-air-pwf-ptw-scan-insts insts (fx+ i 1) n fb (if (stringp cn) (cons cn cs) cs))))
         (t (xa-air-pwf-ptw-scan-insts insts (fx+ i 1) n fb cs))))))
 
-;; Scan AIR-H blocks `b..nb-1` for packed-vector FBIP writes and direct/tailcall/closure targets.
+;; Scan AIR-H blocks `b..nb-1` for packed-vector/strbuf FBIP writes and direct/tailcall/closure targets.
 (def- xa-air-pwf-ptw-scan-blks (blks b nb fb cs)
   (if (fx>= b nb) (cons fb cs)
     (let* ((blk (vec-ref blks b)) (ins (xa-air-blk-insts blk)) (ir (xa-air-pwf-ptw-scan-insts ins 0 (xa-air-v-ninsts ins) fb cs))
@@ -1602,8 +1604,10 @@
   (if (null fns) (list all-m rev seeds)
     (let* ((fn (car fns)) (nm (xa-air-fn-name fn)) (am (put all-m nm t)))
       (if (not (xa-air-pwf-ptw-elig-p fn)) (xa-air-pwf-ptw-scan-all (cdr fns) am rev seeds)
-        (let* ((bs (xa-air-fn-blocks fn)) (sr (xa-air-pwf-ptw-scan-blks bs 0 (vec-len bs) nil nil)))
-          (xa-air-pwf-ptw-scan-all (cdr fns) am (xa-air-pwf-ptw-add-rev (cdr sr) nm rev) (if (car sr) (cons nm seeds) seeds)))))))
+        (let* ((bs (xa-air-fn-blocks fn)) (sr (xa-air-pwf-ptw-scan-blks bs 0 (vec-len bs) 0 nil))
+               (fb (car sr))
+               (is-seed (or (fx< fb 0) (fx>= fb 6) (and (fx>= fb 3) (xa-air-ptw-has-loop-p bs 0 (vec-len bs))))))
+          (xa-air-pwf-ptw-scan-all (cdr fns) am (xa-air-pwf-ptw-add-rev (cdr sr) nm rev) (if is-seed (cons nm seeds) seeds)))))))
 
 ;; Reverse-call BFS from packed-vector FBIP seeds, excluding names whose `<name>__pwf` collides with `all-m` or `flm0`.
 (def- xa-air-pwf-ptw-bfs (wl rev all-m flm0 sel)
@@ -1624,8 +1628,7 @@
   (if (not (pairp pu)) nil
     (let ((x (car pu)))
       (if (and (stringp x)
-               (or (equal x "i64-vec") (equal x "f64-vec") (equal x "i32-vec")
-                   (equal x "f32-vec") (equal x "u8-vec") (equal x "!any")))
+               (xa-set-has x " i64-vec f64-vec i32-vec f32-vec u8-vec !any "))
         t (xa-air-pwf-pu-pvec-p (cdr pu))))))
 
 ;; True when any function in `ks` declares a packed-vector `!`-parameter in `utbl`.
@@ -1655,7 +1658,7 @@
                (keep-st (and (has twm twn) (xa-air-ptw-has-loop-p bs 0 nb)
                              (or (has (xa-air-fn-blkidx fn) "ptw_tg_1") (fx>= nb 60)))))
           (xa-air-pwf-ptw-chained (cdr fns) twm (if keep-st (put acc twn t) acc)))
-        (let ((sr (xa-air-pwf-ptw-scan-blks bs 0 nb nil nil)))
+        (let ((sr (xa-air-pwf-ptw-scan-blks bs 0 nb 0 nil)))
           (xa-air-pwf-ptw-chained (cdr fns) twm (xa-air-pwf-ptw-mark-cs (cdr sr) nm twm acc)))))))
 
 ;; Keep wrapped originals for twins in `keep` (restoring unwrapped `prem` fns for dropped standalone twins) and tag

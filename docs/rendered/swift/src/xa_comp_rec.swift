@@ -2262,7 +2262,7 @@ func xaAirOptGvnFilterStore(_ av: Any?, _ op: Any?, _ args: Any?, _ valtbl: Any?
 }
 
 private func xaAirPtwKindOkP(_ k: Any?) -> Any? {
-    return (k == "i64" || k == "f64" || k == "i32" || k == "f32" || k == "u8")
+    return (k == "i64" || k == "f64" || k == "i32" || k == "f32" || k == "u8" || k == "strbuf")
 }
 
 private func xaAirPtwKindStr(_ k: Any?) -> Any? {
@@ -2276,6 +2276,8 @@ private func xaAirPtwKindStr(_ k: Any?) -> Any? {
         return "f32-vec"
     } else if k == "u8" {
         return "u8-vec"
+    } else if k == "strbuf" {
+        return "strbuf"
     } else {
         return nil
     }
@@ -2294,16 +2296,10 @@ private func xaAirPtwTrapRtP(_ rtn: Any?) -> Any? {
 /// any returning path, so the entry `rt_w1d_vec_writable` proof holds; `rt_b_vec_ref` is excluded because raw-f64
 /// structs box via `rt_f64_box`; `rt_b_u8_vec_eq_range` never charges sandbox fuel since twin entry proves `sandbox != 2`).
 private func xaAirPtwRoRtP(_ rtn: Any?) -> Any? {
-    return (stringp(rtn) &&
-        (rtn == "rt_b_u8_vec_ref" ||
-            rtn == "rt_b_i32_vec_ref" ||
-            rtn == "rt_b_u8_vec_u16_at" ||
-            rtn == "rt_b_u8_vec_u32_at" ||
-            rtn == "rt_b_u8_vec_u56_at" ||
-            rtn == "rt_b_char_code_at" ||
-            rtn == "rt_b_u8_vec_eq_range" ||
-            rtn == "rt_b_car" ||
-            rtn == "rt_b_cdr"))
+    return xaSetHas(
+        rtn,
+        " rt_w1d_val_to_low_u64 rt_b_u8_vec_ref rt_b_i32_vec_ref rt_b_u8_vec_u16_at rt_b_u8_vec_u32_at rt_b_u8_vec_u56_at rt_b_bytes_u16_at rt_b_bytes_u32_at rt_b_bytes_u56_at rt_b_bytes_u16be_at rt_b_bytes_u32be_at rt_b_char_code_at rt_b_u8_vec_eq_range rt_b_strbuf_len rt_b_string_length rt_b_vec_len rt_b_car rt_b_cdr "
+    )
 }
 
 private func xaAirPtwFbipRtP(_ rtn: Any?) -> Any? {
@@ -2779,13 +2775,14 @@ private func xaAirPtwXferInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ st: Any?, 
                     return (nil, st)
                 } else {
                     let rk = retp[cn]
+                    let baseSt = (xaAirPtwSkHasSbP(cr[3]) != nil ? [:] : st)
                     let st1 = ({
                         if dst == nil {
-                            return st
+                            return baseSt
                         } else if rk == nil {
-                            return xaAirPwfKill(st, dst)
+                            return xaAirPwfKill(baseSt, dst)
                         } else {
-                            return st.merging([dst: (rk, nil)]) { _, new in new }
+                            return baseSt.merging([dst: (rk, nil)]) { _, new in new }
                         }
                     }())
                     return xaAirPtwXferInsts(insts, i + 1, n, st1, cands, roFns, retp)
@@ -2803,7 +2800,8 @@ private func xaAirPtwXferInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ st: Any?, 
             if !(ok != nil) {
                 return (nil, st)
             } else {
-                let st1 = (dst == nil ? st : st.merging([dst: ve]) { _, new in new })
+                let baseSt = (fk == "strbuf" ? [:] : st)
+                let st1 = (dst == nil ? baseSt : baseSt.merging([dst: ve]) { _, new in new })
                 return xaAirPtwXferInsts(insts, i + 1, n, st1, cands, roFns, retp)
             }
         } else {
@@ -3156,9 +3154,9 @@ private func xaAirPtwSelectTwins(_ ks: Any?, _ cands: Any?, _ called: Any?, _ ac
         let r = cands[nm]
         let fn = r[0]
         let blks = xaAirFnBlocks(fn)
-        let worth = ((called.index(forKey: nm) != nil) ||
-            pairp(r[5]) ||
-            (xaAirPtwHasLoopP(blks, 0, Int64(blks.count))) != nil)
+        let hasLp = xaAirPtwHasLoopP(blks, 0, Int64(blks.count))
+        let nsites = xaListLen(r[4])
+        let worth = (xaAirPtwSkHasSbP(r[3]) != nil ? ((hasLp != nil && nsites >= 3) || nsites >= 6) : ((called.index(forKey: nm) != nil) || pairp(r[5]) || hasLp != nil))
         return xaAirPtwSelectTwins(
             ks.1,
             cands,
@@ -4634,7 +4632,7 @@ func xaAirPtwModPass(_ fns: Any?, _ modData: Any?) -> Any? {
     let twins = (Int64(conv.count) == 0 ? [:] : xaAirPtwSelectTwins(mapKeys(conv), conv, xaAirPtwCalledSet(mapKeys(conv), conv, [:]), [:]))
     let extTc = (Int64(conv.count) == 0 ? [:] : xaAirPtwExtTcSet(conv, roFns, [:], 16))
     let renv = [twins, roFns, retp, extTc]
-    let roots = xaAirPtwRootCollect(fns, allNames, renv, [:])
+    let roots = xaAirPtwRootCollect(fns, allNames, renv, conv, [:])
     let f1 = (Int64(twins.count) == 0 ? fns : xaAirPtwApplyFns(fns, twins, conv, roFns, retp, nil, nil))
     if Int64(roots.count) == 0 {
         return f1

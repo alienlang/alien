@@ -3255,7 +3255,6 @@ func xaAirOptLIcStripInst(ins any) any {
 }
 
 // True when any instruction in `insts[i..n-1]` uses `(var nm)`.
-// local
 func xaAirOptLIcVecUsesP(insts any, i any, n any, nm any) any {
 	if (i >= n) {
 		return nil
@@ -3874,7 +3873,9 @@ func xaAirOptLIcTryBlk(blk any, b any, blocks any, blkidx any, valtbl any, ic an
 				bj := be
 				jps := xaAirBlkParams(bj)
 				ti := xaAirBlkInsts(bt)
-				if (pairp(jps) && (xaListLen(jps) <= 2)) {
+				if (pairp(jps) &&
+					(xaListLen(jps) <= 2) &&
+					(!(alTruthy(xaAirOptLIcMulGuardP(blk, ti, cName, eEa))))) {
 					tm1 := xaAirOptLIcArmTypes(ti, 0, alLen(ti), map[any]any{})
 					fm1 := xaAirOptLIcArmFix(ti, 0, alLen(ti), valtbl, map[any]any{})
 					sr := xaAirOptLIcBuildSels(
@@ -3918,7 +3919,9 @@ func xaAirOptLIcTryBlk(blk any, b any, blocks any, blkidx any, valtbl any, ic an
 				bj := bt
 				jps := xaAirBlkParams(bj)
 				ei := xaAirBlkInsts(be)
-				if (pairp(jps) && (xaListLen(jps) <= 2)) {
+				if (pairp(jps) &&
+					(xaListLen(jps) <= 2) &&
+					(!(alTruthy(xaAirOptLIcMulGuardP(blk, ei, cName, tEa))))) {
 					tm1 := xaAirOptLIcArmTypes(ei, 0, alLen(ei), map[any]any{})
 					fm1 := xaAirOptLIcArmFix(ei, 0, alLen(ei), valtbl, map[any]any{})
 					sr := xaAirOptLIcBuildSels(

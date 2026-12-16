@@ -191,7 +191,9 @@ func xaAirPwfSafeOpP(_ op: Any?) -> Any? {
     return (xaAirPwfRoOpP(op) != nil || op == "l.store" || op == "l.storex" || op == "v.store")
 }
 
-/// True when instruction `ins` keeps every proof: an allowlisted op, or one of the inline TC-window probes.
+/// True when instruction `ins` keeps every proof: an allowlisted op, an inline TC-window probe, or a strictly
+/// zero-alloc, zero-GC, zero-fuel read-only runtime helper (`rt_b_i64_vec_ref` can box a BigInt via `rt_w1d_i64_to_val`
+/// when `|v| >= 2^60` and `rt_b_f64_vec_ref`/`rt_b_f32_vec_ref` box via `rt_f64_box`, so all three may trigger GC and stay excluded).
 func xaAirPwfSafeInstP(_ ins: Any?) -> Any? {
     let op = xaAirPwfOp(ins)
     if op == "call.rt" {
@@ -199,14 +201,15 @@ func xaAirPwfSafeInstP(_ ins: Any?) -> Any? {
         let na = xaListLen(xaAirInstArgs(ins))
         return ((na == 1 && rtn == "rt_w1d_hash_seed") ||
             (na == 2 &&
-                (rtn == "rt_w1d_vec_writable" ||
-                    rtn == "rt_w1d_in_nursery" ||
-                    rtn == "rt_b_i64_vec_len" ||
-                    rtn == "rt_b_i32_vec_len" ||
-                    rtn == "rt_b_f64_vec_len" ||
-                    rtn == "rt_b_f32_vec_len" ||
-                    rtn == "rt_b_u8_vec_len")) ||
-            (na == 3 && (rtn == "rt_b_i32_vec_ref" || rtn == "rt_b_u8_vec_ref")))
+                (xaSetHas(
+                    rtn,
+                    " rt_w1d_vec_writable rt_w1d_in_nursery rt_w1d_val_to_low_u64 rt_b_i64_vec_len rt_b_i32_vec_len rt_b_f64_vec_len rt_b_f32_vec_len rt_b_u8_vec_len rt_b_strbuf_len rt_b_string_length rt_b_vec_len rt_b_car rt_b_cdr "
+                )) != nil) ||
+            (na == 3 &&
+                (xaSetHas(
+                    rtn,
+                    " rt_b_i32_vec_ref rt_b_u8_vec_ref rt_b_char_code_at rt_b_u8_vec_u16_at rt_b_u8_vec_u32_at rt_b_u8_vec_u56_at rt_b_bytes_u16_at rt_b_bytes_u32_at rt_b_bytes_u56_at rt_b_bytes_u16be_at rt_b_bytes_u32be_at "
+                )) != nil))
     } else {
         return xaAirPwfSafeOpP(op)
     }

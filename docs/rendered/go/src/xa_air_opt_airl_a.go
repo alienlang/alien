@@ -4203,7 +4203,8 @@ func xaAirPwfPtwEligP(fn any) any {
 	)
 }
 
-// Scan AIR-H instructions `i..n-1` for packed-vector FBIP writes and direct call or closure-capture targets.
+// Scan AIR-H instructions `i..n-1` for packed-vector/strbuf FBIP writes and direct call or closure-capture targets.
+// Encodes `fb` as `-1` once any packed-vector FBIP op is seen, else the count of `strbuf` FBIP ops (seeded at `>= 3`).
 // local
 func xaAirPwfPtwScanInsts(insts any, i any, n any, fb any, cs any) any {
 	if (i >= n) {
@@ -4214,13 +4215,18 @@ func xaAirPwfPtwScanInsts(insts any, i any, n any, fb any, cs any) any {
 		args := xaAirInstArgs(ins)
 		if alEqual(op, "call.rt") {
 			k := xaAirPwfRtKind(xaAirVCalleeName(args))
-			return xaAirPwfPtwScanInsts(
-				insts,
-				alWrap((i + 1)),
-				n,
-				alOr(fb, func() any { return ((!(k == nil)) && (!(alEq(k, alSym("strbuf"))))) }),
-				cs,
-			)
+			fb1 := func() any {
+				if (fb < 0) {
+					return fb
+				} else if (k == nil) {
+					return fb
+				} else if alEq(k, alSym("strbuf")) {
+					return alWrap((fb + 1))
+				} else {
+					return -1
+				}
+			}()
+			return xaAirPwfPtwScanInsts(insts, alWrap((i + 1)), n, fb1, cs)
 		} else if (alTruthy(xaAirVCallOpP(op)) || alEqual(op, "h.clo.new")) {
 			cn := xaAirVCalleeName(args)
 			return xaAirPwfPtwScanInsts(
@@ -4236,7 +4242,7 @@ func xaAirPwfPtwScanInsts(insts any, i any, n any, fb any, cs any) any {
 	}
 }
 
-// Scan AIR-H blocks `b..nb-1` for packed-vector FBIP writes and direct/tailcall/closure targets.
+// Scan AIR-H blocks `b..nb-1` for packed-vector/strbuf FBIP writes and direct/tailcall/closure targets.
 // local
 func xaAirPwfPtwScanBlks(blks any, b any, nb any, fb any, cs any) any {
 	if (b >= nb) {
@@ -4286,12 +4292,24 @@ func xaAirPwfPtwScanAll(fns any, allM any, rev any, seeds any) any {
 			return xaAirPwfPtwScanAll(alTail(fns), am, rev, seeds)
 		} else {
 			bs := xaAirFnBlocks(fn)
-			sr := xaAirPwfPtwScanBlks(bs, 0, alLen(bs), nil, nil)
+			sr := xaAirPwfPtwScanBlks(bs, 0, alLen(bs), 0, nil)
+			fb := alHead(sr)
+			isSeed := alOr(
+				(fb < 0),
+				func() any {
+					return alOr(
+						(fb >= 6),
+						func() any {
+							return alAnd((fb >= 3), func() any { return xaAirPtwHasLoopP(bs, 0, alLen(bs)) })
+						},
+					)
+				},
+			)
 			return xaAirPwfPtwScanAll(
 				alTail(fns),
 				am,
 				xaAirPwfPtwAddRev(alTail(sr), nm, rev),
-				func() any { if alTruthy(alHead(sr)) { return alCons(nm, seeds) }; return seeds }(),
+				func() any { if alTruthy(isSeed) { return alCons(nm, seeds) }; return seeds }(),
 			)
 		}
 	}
@@ -4335,13 +4353,7 @@ func xaAirPwfPuPvecP(pu any) any {
 		return nil
 	} else {
 		x := alHead(pu)
-		if (stringp(x) &&
-			(alEqual(x, "i64-vec") ||
-				alEqual(x, "f64-vec") ||
-				alEqual(x, "i32-vec") ||
-				alEqual(x, "f32-vec") ||
-				alEqual(x, "u8-vec") ||
-				alEqual(x, "!any"))) {
+		if (stringp(x) && alTruthy(xaSetHas(x, " i64-vec f64-vec i32-vec f32-vec u8-vec !any "))) {
 			return true
 		} else {
 			return xaAirPwfPuPvecP(alTail(pu))
@@ -4422,7 +4434,7 @@ func xaAirPwfPtwChained(fns any, twm any, acc any) any {
 				func() any { if alTruthy(keepSt) { return alPut(acc, twn, true) }; return acc }(),
 			)
 		} else {
-			sr := xaAirPwfPtwScanBlks(bs, 0, nb, nil, nil)
+			sr := xaAirPwfPtwScanBlks(bs, 0, nb, 0, nil)
 			return xaAirPwfPtwChained(alTail(fns), twm, xaAirPwfPtwMarkCs(alTail(sr), nm, twm, acc))
 		}
 	}
