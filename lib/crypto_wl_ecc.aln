@@ -109,19 +109,25 @@
     (vm/ecc-w 1 op d a b 0 0))
 
   ;; Complete a = -3 projective addition (Renes-Costello-Batina Alg. 4): A(0,4,8) = S(24,28,32) + A(0,4,8).
-  (def- wl-vm-proj-add () -> (list int)
+  ;; When x-only is true, omits the dead Y output computation (2 fewer muls + 1 fewer add for ECDH).
+  (def- wl-vm-proj-add-core ((x-only bool)) -> (list int)
     (let ((x1 24) (y1 28) (z1 32) (x2 0) (y2 4) (z2 8) (cb 92)
           (t0 36) (t1 40) (t2 44) (t3 48) (t4 52) (t5 56) (t6 60) (t7 64) (t8 68) (t9 72) (t10 76) (t11 80))
-      (list (w1 'mul t0 x1 x2) (w1 'mul t1 y1 y2) (w1 'mul t2 z1 z2)
-            (w1 'add t3 x1 y1) (w1 'add t4 x2 y2) (w1 'mul t3 t3 t4) (w1 'add t4 t0 t1) (w1 'sub t3 t3 t4)
-            (w1 'add t4 y1 z1) (w1 'add t5 y2 z2) (w1 'mul t4 t4 t5) (w1 'add t5 t1 t2) (w1 'sub t4 t4 t5)
-            (w1 'add t5 x1 z1) (w1 'add t6 x2 z2) (w1 'mul t5 t5 t6) (w1 'add t6 t0 t2) (w1 'sub t5 t5 t6)
-            (w1 'mul t6 cb t2) (w1 'sub t6 t5 t6) (w1 'add t7 t6 t6) (w1 'add t6 t7 t6) (w1 'sub t7 t1 t6)
-            (w1 'add t6 t1 t6) (w1 'add t8 t2 t2) (w1 'add t8 t8 t2) (w1 'mul t9 cb t5) (w1 'sub t9 t9 t8)
-            (w1 'sub t9 t9 t0) (w1 'add t10 t9 t9) (w1 'add t9 t10 t9) (w1 'add t10 t0 t0) (w1 'add t10 t10 t0)
-            (w1 'sub t10 t10 t8) (w1 'mul t11 t3 t6) (w1 'mul t8 t4 t9) (w1 'sub x2 t11 t8)
-            (w1 'mul t11 t6 t7) (w1 'mul t8 t10 t9) (w1 'add y2 t11 t8)
-            (w1 'mul t11 t4 t7) (w1 'mul t8 t3 t10) (w1 'add z2 t11 t8))))
+      (append
+        (list (w1 'mul t0 x1 x2) (w1 'mul t1 y1 y2) (w1 'mul t2 z1 z2)
+              (w1 'add t3 x1 y1) (w1 'add t4 x2 y2) (w1 'mul t3 t3 t4) (w1 'add t4 t0 t1) (w1 'sub t3 t3 t4)
+              (w1 'add t4 y1 z1) (w1 'add t5 y2 z2) (w1 'mul t4 t4 t5) (w1 'add t5 t1 t2) (w1 'sub t4 t4 t5)
+              (w1 'add t5 x1 z1) (w1 'add t6 x2 z2) (w1 'mul t5 t5 t6) (w1 'add t6 t0 t2) (w1 'sub t5 t5 t6)
+              (w1 'mul t6 cb t2) (w1 'sub t6 t5 t6) (w1 'add t7 t6 t6) (w1 'add t6 t7 t6) (w1 'sub t7 t1 t6)
+              (w1 'add t6 t1 t6) (w1 'add t8 t2 t2) (w1 'add t8 t8 t2) (w1 'mul t9 cb t5) (w1 'sub t9 t9 t8)
+              (w1 'sub t9 t9 t0) (w1 'add t10 t9 t9) (w1 'add t9 t10 t9) (w1 'add t10 t0 t0) (w1 'add t10 t10 t0)
+              (w1 'sub t10 t10 t8) (w1 'mul t11 t3 t6) (w1 'mul t8 t4 t9) (w1 'sub x2 t11 t8))
+        (if x-only nil (list (w1 'mul t11 t6 t7) (w1 'mul t8 t10 t9) (w1 'add y2 t11 t8)))
+        (list (w1 'mul t11 t4 t7) (w1 'mul t8 t3 t10) (w1 'add z2 t11 t8)))))
+
+  ;; Complete a = -3 projective addition (full X, Y, Z): A(0,4,8) = S(24,28,32) + A(0,4,8).
+  (def- wl-vm-proj-add () -> (list int)
+    (wl-vm-proj-add-core nil))
 
   ;; Fermat inversion out = z^(P - 2) mod P (255 squarings + 12 muls), using t0..t4 (36..52).
   (def- wl-vm-inv ((z int) (out int)) -> (list int)
@@ -141,15 +147,19 @@
             (w1 'sqr t3 t3 2) (w1 'mul t3 t3 t0) (w1 'sqr t3 t3 32) (w1 'mul t3 t3 a)
             (w1 'sqr t3 t3 96) (w1 'mul t3 t3 a) (w1 'sqr out t3 94))))
 
-  ;; Co-Z step i (1..7): compute q_i = (2i+1)Q at 100+12*i and save H_i at 108+12*i from affine q0 at (100,104).
+  ;; Co-Z step i (1..7): compute q_i = (2i+1)Q at 100+12*i and H_i at 108+12*i reading previous q_{i-1} directly
+  ;; (eliminating slow-path copy ops and the dead Y_{2Q} update on final step i = 7).
   (def- wl-vm-qtab-coz ((i int)) -> (list int)
-    (let ((qx (+ 100 (* 12 i))) (qy (+ 104 (* 12 i))) (qh (+ 108 (* 12 i)))
+    (let ((px (if (= i 1) 0 (+ 100 (* 12 (- i 1)))))
+          (py (if (= i 1) 4 (+ 104 (* 12 (- i 1)))))
+          (qx (+ 100 (* 12 i))) (qy (+ 104 (* 12 i))) (qh (+ 108 (* 12 i)))
           (t0 36) (t1 40) (t2 44) (t3 48) (t4 52) (t5 56))
-      (list (w1 'sub qh 196 0) (w1 'sqr t0 qh 1) (w1 'mul t1 0 t0) (w1 'mul 196 196 t0)
-            (w1 'sub t2 196 t1) (w1 'sub t4 200 4) (w1 'mul t3 4 t2) (w1 'mul 200 200 t2)
-            (w1 'sqr t5 t4 1) (w1 'sub t5 t5 t1) (w1 'sub qx t5 196)
-            (w1 'sub t5 t1 qx) (w1 'mul t5 t4 t5) (w1 'sub qy t5 t3)
-            (vm/ecc-w 1 'copy 0 qx 0 2 0))))
+      (append
+        (list (w1 'sub qh 196 px) (w1 'sqr t0 qh 1) (w1 'mul t1 px t0) (w1 'mul 196 196 t0)
+              (w1 'sub t2 196 t1) (w1 'sub t4 200 py) (w1 'mul t3 py t2))
+        (if (= i 7) nil (list (w1 'mul 200 200 t2)))
+        (list (w1 'sqr t5 t4 1) (w1 'sub t5 t5 t1) (w1 'sub qx t5 196)
+              (w1 'sub t5 t1 qx) (w1 'mul t5 t4 t5) (w1 'sub qy t5 t3)))))
 
   ;; Co-Z Q-table fill steps i..7.
   (def- wl-vm-qtab-steps ((i int)) -> (list int)
@@ -188,6 +198,12 @@
           (vm/ecc-w 1 'ldc 128 7 0 16 0) (vm/ecc-w 1 'ldc 192 7 0 4 0)
           (vm/ecc-w 1 'ldc 205 7 0 1 0) (vm/ecc-w 1 'ldc 219 7 0 1 0) (vm/ecc-w 1 'ldc 220 7 0 1 0)))
 
+  ;; Wipe all non-X-output P-256 VM lanes (0..208 and 214..223) via zero block 7, preserving only affine X in 209..213.
+  (def- wl-vm-wipe-x () -> (list int)
+    (list (vm/ecc-w 1 'ldc 0 7 0 16 0) (vm/ecc-w 1 'ldc 64 7 0 16 0)
+          (vm/ecc-w 1 'ldc 128 7 0 16 0) (vm/ecc-w 1 'ldc 192 7 0 4 0)
+          (vm/ecc-w 1 'ldc 205 7 0 1 0) (vm/ecc-w 1 'ldc 214 7 0 2 0) (vm/ecc-w 1 'ldc 220 7 0 1 0)))
+
   ;; Wipe P-256 SSWU scratch lanes 0..193 and 219..223 while preserving unpacked 52-bit lanes 194..218.
   (def- wl-vm-wipe-sswu () -> (list int)
     (list (vm/ecc-w 1 'ldc 0 7 0 16 0) (vm/ecc-w 1 'ldc 64 7 0 16 0)
@@ -214,6 +230,17 @@
       (cons 'vmuly
         (list (w1 'cneg 4 4 208) (w1 'mul 36 4 40) (w1 'mul 36 36 96) (w1 'unpack 214 36 0)))
       (cons 'vwipe (wl-vm-wipe))
+      ;; X-only variable-base ECDH after qchk: qtab + op16 vmul + X-only proj-add + inv + full non-X wipe.
+      ;; Caller validates the public peer point via qchk BEFORE loading the private scalar and invoking ecdhx.
+      (cons 'ecdhx
+        (append
+          (wl-vm-qtab-build)
+          (list (vm/ecc-w 1 'comb 219 0 0 0 1))
+          (wl-vm-j2p)
+          (wl-vm-proj-add-core t)
+          (wl-vm-inv 8 40)
+          (list (w1 'mul 36 0 40) (w1 'mul 36 36 96) (w1 'unpack 209 36 0))
+          (wl-vm-wipe-x)))
       (cons 'padd
         (append
           (list (vm/ecc-w 1 'ldc 84 0 0 4 0)
@@ -259,7 +286,7 @@
                 (w1 'mul 36 144 96) (w1 'unpack 204 36 0)
                 (w1 'mul 36 156 96) (w1 'unpack 214 36 0))
           (wl-vm-wipe-sswu)))
-      ;; Reduce 48-byte big-endian (hi24 at 209..213, lo24 at 214..218) mod P via hi * 2^192 + lo, then wipe scratch.
+      ;; Reduce 48-byte big-endian (hi24 at 209..213, lo24 at 214..218) mod P via hi * 2^192 + lo, then wipe non-X lanes.
       (cons 'red48
         (append
           (list (vm/ecc-w 1 'ldc 84 0 0 4 0) (vm/ecc-w 1 'ldc 100 6 0 1 0)
@@ -267,7 +294,7 @@
                 (w1 'mul 36 36 88) (w1 'mul 40 40 88)
                 (w1 'mul 36 36 100) (w1 'add 36 36 40)
                 (w1 'mul 36 36 96) (w1 'unpack 209 36 0))
-          (wl-vm-wipe)))))
+          (wl-vm-wipe-x)))))
 
   ;; Compile-time assembled P-256 wireless VM bytecode, Montgomery constants, and 16-slot zero wipe block.
   (defmacro wl-p256-vm-code ()
@@ -346,53 +373,72 @@
                    (ct-sel em a0 n0) (ct-sel em a1 n1) (ct-sel em a2 n2)
                    (ct-sel em a3 n3) (ct-sel em a4 n4))))))
 
-  ;; Run constant-time variable-base P-256 scalar multiplication returning 32-byte big-endian X (ECDH core).
-  ;; Wipes scalar, Q-table, and scratch lanes in place before sanitizing output lanes.
-  (def- p256-vm-mul-x ((st !i64-vec) (scalar32 str)) -> str
-    (let* (((st !i64-vec) (wl-vm-run (p256-vm-load-scalar st scalar32) vmulx))
-           ((st !i64-vec) (wl-vm-run st vwipe))
-           (out (wl-vm-san st)))
-      (p256-limbs-be32 (at out 209) (at out 210) (at out 211) (at out 212) (at out 213))))
+  ;; Run variable-base P-256 X-only scalar mul + full non-X wipe on a qchk-validated state, returning sanitized output.
+  ;; Output lanes 209..213 hold canonical affine X; all other lanes (0..208 and 214..223) are wiped to zero.
+  ;; ct-check: 0v,1s
+  (def- p256-vm-mul-x ((st !i64-vec) (scalar32 str)) -> i64-vec
+    (wl-vm-run-san-ip (p256-vm-load-scalar st scalar32) ecdhx))
 
   ;; Run constant-time variable-base P-256 scalar multiplication returning 65-byte uncompressed SEC1 (point-mul core).
   ;; Wipes scalar, Q-table, and scratch lanes in place before sanitizing output lanes.
+  ;; ct-check: 0v,1s
   (def- p256-vm-mul-xy ((st !i64-vec) (scalar32 str)) -> str
     (p256-vm-sec1 (wl-vm-run-vmul-xy (p256-vm-load-scalar st scalar32))))
 
-  ;; Validate scalar32 and pub65, then run constant-time P-256 scalar multiplication on a single affine VM state.
+  ;; Validate scalar32 and pub65 (running public qchk on-curve check BEFORE loading scalar32),
+  ;; then run constant-time P-256 scalar multiplication on a single affine VM state.
   ;; Returns 65-byte uncompressed SEC1 when full-xy is true, or 32-byte big-endian X (ECDH) when nil.
   (def- p256-check-and-mul ((scalar32 str) (pub65 str) (full-xy bool)) -> (res/Result str str)
     (cond
       ((not (p256/p256-scalar-ok? scalar32)) (res/Err "crypto_wl_ecc: invalid P-256 scalar"))
       ((not (and (fx= (len pub65) 65) (fx= (byte pub65 0) 4))) (res/Err "crypto_wl_ecc: invalid P-256 point"))
       (t
-       (bind ((x0 i64) (x1 i64) (x2 i64) (x3 i64) (x4 i64)) (p256-be32-limbs pub65 1)
-         (bind ((y0 i64) (y1 i64) (y2 i64) (y3 i64) (y4 i64)) (p256-be32-limbs pub65 33)
+       (bind ((x0 i64) (x1 i64) (x2 i64) (x3 i64) (x4 i64))
+         (p256-be32-limbs pub65 1)
+         (bind ((y0 i64) (y1 i64) (y2 i64) (y3 i64) (y4 i64))
+           (p256-be32-limbs pub65 33)
            (if (not (and (fx= (p256-lt-p x0 x1 x2 x3 x4) 1) (fx= (p256-lt-p y0 y1 y2 y3 y4) 1)))
              (res/Err "crypto_wl_ecc: invalid P-256 point")
              (let* (((st !i64-vec) (vm-put5 (vm-put5 (i64-vec-make 224 0) 209 x0 x1 x2 x3 x4) 214 y0 y1 y2 y3 y4))
                     ((st !i64-vec) (wl-vm-run st qchk)))
-               (if (not (vm-limbs-zero-p st 209))
-                 (res/Err "crypto_wl_ecc: invalid P-256 point")
-                 (res/Ok (if full-xy (p256-vm-mul-xy st scalar32) (p256-vm-mul-x st scalar32)))))))))))
+               (cond
+                 ((not (vm-limbs-zero-p st 209))
+                  (res/Err "crypto_wl_ecc: invalid P-256 point"))
+                 (full-xy (res/Ok (p256-vm-mul-xy st scalar32)))
+                 (t
+                  (let ((out (p256-vm-mul-x st scalar32)))
+                    (res/Ok (p256-limbs-be32 (at out 209) (at out 210) (at out 211) (at out 212) (at out 213)))))))))))))
+
+  ;; Constant-time VM core for complete RCB Algorithm 4 P-256 point addition + SEC1 encoding + infinity mask.
+  ;; Returns (values sec1-65b nonzero-z-or), auditing VM addition, limb-to-SEC1 encoding, and infinity detection end to end.
+  ;; ct-check: 0s,1s
+  (def- p256-point-add-vm ((p65 str) (q65 str)) -> (values str i64)
+    (bind ((px0 i64) (px1 i64) (px2 i64) (px3 i64) (px4 i64)) (p256-be32-limbs p65 1)
+      (bind ((py0 i64) (py1 i64) (py2 i64) (py3 i64) (py4 i64)) (p256-be32-limbs p65 33)
+        (bind ((qx0 i64) (qx1 i64) (qx2 i64) (qx3 i64) (qx4 i64)) (p256-be32-limbs q65 1)
+          (bind ((qy0 i64) (qy1 i64) (qy2 i64) (qy3 i64) (qy4 i64)) (p256-be32-limbs q65 33)
+            (let* (((st !i64-vec) (vm-put5 (vm-put5 (i64-vec-make 232 0) 209 px0 px1 px2 px3 px4)
+                                           214 py0 py1 py2 py3 py4))
+                   ((st !i64-vec) (vm-put5 (vm-put5 st 220 qx0 qx1 qx2 qx3 qx4) 225 qy0 qy1 qy2 qy3 qy4))
+                   (out (wl-vm-run-san st padd))
+                   (z-or (fxor (fxor (at out 220) (at out 221))
+                               (fxor (at out 222) (fxor (at out 223) (at out 224))))))
+              (values (p256-vm-sec1 out) z-or)))))))
+
+  ;; Add two already-validated 65-byte SEC1 P-256 points via complete RCB Algorithm 4 on the VM, rejecting infinity.
+  ;; Always completes constant-time VM addition and SEC1 encoding before surfacing the public Result infinity status.
+  (def- p256-point-add-raw ((p65 str) (q65 str)) -> (res/Result str str)
+    (bind ((sec1 str) (z-or i64)) (p256-point-add-vm p65 q65)
+      (if (fx= z-or 0)
+        (res/Err "crypto_wl_ecc: P-256 point at infinity")
+        (res/Ok sec1))))
 
   ;; Add two validated 65-byte SEC1 P-256 points via complete RCB Algorithm 4 on the VM, rejecting infinity.
   (def p256-point-add ((p65 str) (q65 str)) -> (res/Result str str)
     (cond
       ((not (p256-point-valid-p p65)) (res/Err "crypto_wl_ecc: invalid P-256 point P"))
       ((not (p256-point-valid-p q65)) (res/Err "crypto_wl_ecc: invalid P-256 point Q"))
-      (t
-       (bind ((px0 i64) (px1 i64) (px2 i64) (px3 i64) (px4 i64)) (p256-be32-limbs p65 1)
-         (bind ((py0 i64) (py1 i64) (py2 i64) (py3 i64) (py4 i64)) (p256-be32-limbs p65 33)
-           (bind ((qx0 i64) (qx1 i64) (qx2 i64) (qx3 i64) (qx4 i64)) (p256-be32-limbs q65 1)
-             (bind ((qy0 i64) (qy1 i64) (qy2 i64) (qy3 i64) (qy4 i64)) (p256-be32-limbs q65 33)
-               (let* (((st !i64-vec) (vm-put5 (vm-put5 (i64-vec-make 232 0) 209 px0 px1 px2 px3 px4)
-                                              214 py0 py1 py2 py3 py4))
-                      ((st !i64-vec) (vm-put5 (vm-put5 st 220 qx0 qx1 qx2 qx3 qx4) 225 qy0 qy1 qy2 qy3 qy4))
-                      (out (wl-vm-run-san st padd)))
-                 (if (vm-limbs-zero-p out 220)
-                   (res/Err "crypto_wl_ecc: P-256 point at infinity")
-                   (res/Ok (p256-vm-sec1 out)))))))))))
+      (t (p256-point-add-raw p65 q65))))
 
   ;; Compute constant-time scalar * pt on NIST P-256 via the `i64-vec-ecc` VM after validating scalar and point.
   (def p256-point-mul ((scalar32 str) (pt65 str)) -> (res/Result str str)
@@ -421,6 +467,7 @@
   ;; Constant-time RFC 9380 Section 6.6.2 Simplified SWU map on P-256 (Z = -10) executed on the `i64-vec-ecc` VM.
   ;; Every lane read in Alien code comes from a 52-bit-sanitized VM result (zero tag/overflow branches on secrets),
   ;; and both intermediate output vectors (`out1`, `out2`) are wiped in place before returning.
+  ;; ct-check: 0x,1x,2x,3x,4x
   (def- p256-sswu-limbs ((ur0 i64) (ur1 i64) (ur2 i64) (ur3 i64) (ur4 i64)) -> str
     (let* (((st !i64-vec) (vm-put5 (i64-vec-make 224 0) 209 ur0 ur1 ur2 ur3 ur4))
            ((out1 !i64-vec) (wl-vm-run-san-ip st sswu1))
@@ -472,6 +519,7 @@
               0)))
 
   ;; Reduce 48 big-endian bytes modulo p256 into a 32-byte canonical field element on the VM (zero BigInt, zero sub).
+  ;; ct-check: 0s
   (def- p256-reduce-be48 ((b48 str)) -> str
     (bind ((h0 i64) (h1 i64) (h2 i64) (h3 i64) (h4 i64)) (p256-be24-limbs b48 0)
       (bind ((l0 i64) (l1 i64) (l2 i64) (l3 i64) (l4 i64)) (p256-be24-limbs b48 24)
@@ -493,7 +541,7 @@
               ((res/Ok p1)
                (match (p256-sswu-map (p256-reduce-be48 v2))
                  ((res/Err e) (res/Err e))
-                 ((res/Ok p2) (p256-point-add p1 p2)))))))))))
+                 ((res/Ok p2) (p256-point-add-raw p1 p2)))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 3. NIST P-384 (secp384r1, Group 20, C-WL6) 6x64-bit Montgomery `i64-vec-ecc` VM
@@ -715,6 +763,7 @@
       (fx- (borrow48 (fx- 0 o)) 1)))
 
   ;; Branch-free mask -1 when all 48 bytes s[off..off+48) are zero, else 0 (unboxed fixnums only).
+  ;; ct-check: 0s
   (def- p384-be48-zero-mask ((s str) (off i64)) -> i64
     (let ((o (fxor (fxor (p384-be48-limb s off 0) (p384-be48-limb s off 1))
                    (fxor (fxor (p384-be48-limb s off 2) (p384-be48-limb s off 3))
@@ -723,6 +772,7 @@
       (fx- (borrow48 (fx- 0 o)) 1)))
 
   ;; Branch-free borrow bit (1 iff 48-byte big-endian s[off..off+48) < p384; unboxed fixnums only).
+  ;; ct-check: 0s
   (def- p384-be48-lt-p ((s str) (off i64)) -> i64
     (let* ((m 281474976710655)
            (b0 (borrow48 (fx- (p384-be48-limb s off 0) 4294967295)))
@@ -735,6 +785,7 @@
       (borrow48 (fx- (fx- (p384-be48-limb s off 7) m) b6))))
 
   ;; Branch-free borrow bit (1 iff 48-byte big-endian s[off..off+48) < n384; unboxed fixnums only).
+  ;; ct-check: 0s
   (def- p384-be48-lt-n ((s str) (off i64)) -> i64
     (let* ((m 281474976710655)
            (b0 (borrow48 (fx- (p384-be48-limb s off 0) 27946492701043)))
@@ -771,6 +822,7 @@
            (fx+ base 7) (ct-sel keep (fxand d7 m) a7))))
 
   ;; Constant-time branch-free check returning 1 iff priv48 (48 bytes) satisfies 1 <= scalar < n384, else 0.
+  ;; ct-check: 0s
   (def- p384-scalar-ok-bit ((priv48 str)) -> i64
     (fxand (fx+ (p384-be48-zero-mask priv48 0) 1) (p384-be48-lt-n priv48 0)))
 
@@ -793,11 +845,13 @@
          (fx= (p384-st-zero-mask out 152) -1)))))
 
   ;; Constant-time VM core for priv48 * G384: returns 52-bit-sanitized VM output (ax in 152..159, ay in 160..167, isz in 168).
+  ;; ct-check: 0s
   (def- p384-base-mul-vm ((priv48 str)) -> i64-vec
     (let (((st !i64-vec) (p384-be48->st! (i64-vec-make 192 0) 152 priv48 0)))
       (p384-vm-run-san st base-mul)))
 
   ;; Constant-time VM core for scalar48 * pt97 (full point): returns sanitized VM output.
+  ;; ct-check: 0s,1s
   (def- p384-point-mul-vm ((scalar48 str) (pt97 str)) -> i64-vec
     (let* (((st !i64-vec) (p384-be48->st! (i64-vec-make 192 0) 152 scalar48 0))
            ((st !i64-vec) (p384-be48->st! st 160 pt97 1))
@@ -805,6 +859,7 @@
       (p384-vm-run-san st point-mul)))
 
   ;; Constant-time VM core for ECDH priv48 * peer-pub97 (x-coordinate only): returns sanitized VM output.
+  ;; ct-check: 0s,1s
   (def- p384-ecdh-vm ((priv48 str) (peer-pub97 str)) -> i64-vec
     (let* (((st !i64-vec) (p384-be48->st! (i64-vec-make 192 0) 152 priv48 0))
            ((st !i64-vec) (p384-be48->st! st 160 peer-pub97 1))
@@ -820,20 +875,31 @@
           (res/Err "crypto_wl_ecc: P-384 point at infinity")
           (res/Ok (p384-st->sec1 out))))))
 
+  ;; Constant-time VM core for complete RCB Algorithm 4 P-384 point addition + SEC1 encoding + infinity flag.
+  ;; Returns (values sec1-97b inf-flag), auditing VM addition, limb-to-SEC1 encoding, and infinity detection end to end.
+  ;; ct-check: 0s,1s
+  (def- p384-point-add-vm ((p97 str) (q97 str)) -> (values str i64)
+    (let* (((st !i64-vec) (p384-be48->st! (i64-vec-make 192 0) 152 p97 1))
+           ((st !i64-vec) (p384-be48->st! st 160 p97 49))
+           ((st !i64-vec) (p384-be48->st! st 168 q97 1))
+           ((st !i64-vec) (p384-be48->st! st 176 q97 49))
+           (out (p384-vm-run-san st point-add)))
+      (values (p384-st->sec1 out) (at out 168))))
+
+  ;; Add two already-validated 97-byte SEC1 P-384 points via complete RCB Algorithm 4, rejecting infinity.
+  ;; Always completes constant-time VM addition and SEC1 encoding before surfacing the public Result infinity status.
+  (def- p384-point-add-raw ((p97 str) (q97 str)) -> (res/Result str str)
+    (bind ((sec1 str) (inf i64)) (p384-point-add-vm p97 q97)
+      (if (fx= inf 1)
+        (res/Err "crypto_wl_ecc: P-384 point at infinity")
+        (res/Ok sec1))))
+
   ;; Add two validated 97-byte SEC1 P-384 points via complete RCB Algorithm 4, rejecting infinity.
   (def p384-point-add ((p97 str) (q97 str)) -> (res/Result str str)
     (cond
       ((not (p384-point-valid-p p97)) (res/Err "crypto_wl_ecc: invalid P-384 point P"))
       ((not (p384-point-valid-p q97)) (res/Err "crypto_wl_ecc: invalid P-384 point Q"))
-      (t
-       (let* (((st !i64-vec) (p384-be48->st! (i64-vec-make 192 0) 152 p97 1))
-              ((st !i64-vec) (p384-be48->st! st 160 p97 49))
-              ((st !i64-vec) (p384-be48->st! st 168 q97 1))
-              ((st !i64-vec) (p384-be48->st! st 176 q97 49))
-              (out (p384-vm-run-san st point-add)))
-         (if (fx= (at out 168) 1)
-           (res/Err "crypto_wl_ecc: P-384 point at infinity")
-           (res/Ok (p384-st->sec1 out)))))))
+      (t (p384-point-add-raw p97 q97))))
 
   ;; Compute constant-time scalar * pt on NIST P-384 after validating scalar and point.
   (def p384-point-mul ((scalar48 str) (pt97 str)) -> (res/Result str str)
@@ -871,6 +937,7 @@
         (p384-push-sel-be48-loop out a b mask (fx- i 1) sb))))
 
   ;; Constant-time RFC 9380 SSWU map core for validated 48-byte canonical u48 (< p384), returning 97-byte SEC1.
+  ;; ct-check: 0s
   (def- p384-sswu-vm ((u48 str)) -> str
     (let* ((u-par (fxand (p384-be48-limb u48 0 0) 1))
            ((st !i64-vec) (p384-be48->st! (i64-vec-make 192 0) 152 u48 0))
@@ -899,6 +966,7 @@
       (put (put (put (put st base l0) (fx+ base 1) l1) (fx+ base 2) l2) (fx+ base 3) l3)))
 
   ;; Reduce 72 big-endian bytes (IEEE 802.11 12.4.4.2.3 olen(p)+olen(p)/2) modulo p384 into 48 bytes.
+  ;; ct-check: 0s
   (def- p384-reduce-be72 ((b72 str)) -> str
     (let* (((st !i64-vec) (p384-be24->st! (i64-vec-make 192 0) 152 b72 0))
            ((st !i64-vec) (p384-be48-mod-p->st! st 160 b72 24))
@@ -919,4 +987,4 @@
               ((res/Ok p1)
                (match (p384-sswu-map (p384-reduce-be72 v2))
                  ((res/Err e) (res/Err e))
-                 ((res/Ok p2) (p384-point-add p1 p2))))))))))))
+                 ((res/Ok p2) (p384-point-add-raw p1 p2))))))))))))
