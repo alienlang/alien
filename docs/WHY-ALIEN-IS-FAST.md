@@ -271,7 +271,7 @@ All core codecs compile under `--caps none --strict-types` using one zero-GC too
   - Zero-repack `tcmoe` W4A16/NVFP4/MXFP4 kernels avoid small-batch tile padding.
 - **Verified GPU & CPU results ([`benchmarks.md`](benchmarks.md#5-alien-ml-benchmarks-vs-pytorch--quantized-inference)):**
   - A100-80GB Llama-3 inference vs PyTorch `gpt-fast`: **1.05x-4.32x** faster across all 60 cells (60 wins, 0 ties, 0 PyTorch wins).
-  - A100-80GB single-GPU LLM pre-training vs PyTorch (`torch.compile` + CUDA Graph + FA2 + fused AdamW): **1.009x** FP32 (`83.1%` MFU) and **1.089x-1.262x** BF16 across all 8 cells (`24/24` strict 5-step parity reps PASS, 0 PyTorch wins).
+  - A100-80GB single-GPU LLM pre-training vs PyTorch (`torch.compile` + CUDA Graph + fused AdamW; `EFFICIENT_ATTENTION` on FP32, FA2 on BF16): **1.053x** FP32 (`85.1%` MFU, `1.33x` closer to FP64 gold) and **1.089x-1.262x** BF16 across all 8 cells (`24/24` strict 5-step parity reps PASS, 0 PyTorch wins).
   - Cross-framework A100 GPU (111 cells): **1.16x-2.04x** geomean over JAX, ONNX Runtime, `llama.cpp`, and vLLM (0 framework wins).
   - A100 43-cell RecSys suite (`36W/7T/0L`, `43/43` faster in raw latency, up to **13.37x** faster, `0` PyTorch wins; dual-scope `A100-80GB` + retained `A100-40GB` interleaved).
   - 4xA100 live 70B & 235B MoE serving vs vLLM 0.34.0 & SGLang 1.0.0 (**#1** on 37/38 metrics per model): **3.95x-6.03x** faster cold start, **1.14x-1.52x** higher throughput, **11.0x-25.5x** lower worst-request ITL stall, and **30-46% less VRAM**.
