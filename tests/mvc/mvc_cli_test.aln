@@ -237,6 +237,10 @@
       (cons (list "new" "a/b" "--dir" dir) "app name")
       (cons (list "new" "starter" "--template" "unknown") "--template must be")
       (cons (list "gen" "model" "../../Bad" "x:str") "invalid model name")
+      (cons (list "gen" "model" "Record" "x:str") "invalid model name")
+      (cons (list "gen" "model" "Dyn" "x:str") "invalid model name")
+      (cons (list "gen" "scaffold" "Record" "x:str") "invalid model name")
+      (cons (list "gen" "scaffold" "Dyn" "x:str") "invalid model name")
       (cons (list "gen" "model" "Post" "x:f64") "invalid field type")
       (cons (list "gen" "model" "Post" "x:str" "x:bool") "colliding field")
       (cons (list "gen" "model" "Post" "with-id:str") "colliding field")
@@ -256,6 +260,8 @@
     (list
       (cons (list "gen" "model" "Make" "make:str") "collision on make-make")
       (cons (list "gen" "model" "Bytes" "byte:str") "collision on bytes-byte")
+      (cons (list "gen" "model" "Ext" "bytes:str") "collision on ext-bytes")
+      (cons (list "gen" "model" "Mut" "bytes:str") "collision on mut-bytes")
       (cons (list "gen" "scaffold" "Make" "make:str") "collision on make-make")
       (cons (list "gen" "scaffold" "Make" "migrationplan:str") "collision on make-migrationplan")
       (cons (list "gen" "scaffold" "App" "routes:str") "collision on app-routes")
@@ -286,6 +292,12 @@
       (cons (list "gen" "migration" "let") "collision on let")
       (cons (list "gen" "migration" "if") "collision on if")
       (cons (list "gen" "migration" "match") "collision on match")
+      (cons (list "gen" "migration" "newtype") "collision on newtype")
+      (cons (list "gen" "migration" "if-some") "collision on if-some")
+      (cons (list "gen" "migration" "u64") "collision on u64")
+      (cons (list "gen" "migration" "vec-push") "collision on vec-push")
+      (cons (list "gen" "migration" "secret-slot-aead-seal-into") "collision on secret-slot-aead-seal-into")
+      (cons (list "gen" "migration" "secret-slot-quic-1rtt-open-into") "collision on secret-slot-quic-1rtt-open-into")
       (cons (list "gen" "migration" "migrationplan-with-up") "collision on migrationplan-with-up"))))
 
 ;; Use the real, effectful board route table and generated API field projection.

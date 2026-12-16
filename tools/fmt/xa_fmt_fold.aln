@@ -507,7 +507,7 @@
                     (sn (xaf-type-hdr-name hdr-nd))
                     (t2 (if (null sn) topdefs (xaf-add-struct-form-defs sn hdr-nd (cddr xs) topdefs))))
                (xaf-collect-scope-defs (cdr items) t2 mcnts)))
-            ((and (equal hn "newtype") (pairp (cdr xs)))
+            ((and (or (equal hn "newtype") (equal hn "macros/newtype")) (pairp (cdr xs)))
              (let* ((sn (xaf-type-hdr-name (xaf-item-node (cadr xs))))
                     (t2 (if (null sn) topdefs (xaf-t21a-add-newtype-defs sn (cddr xs) topdefs))))
                (xaf-collect-scope-defs (cdr items) t2 mcnts)))

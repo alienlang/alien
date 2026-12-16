@@ -1256,7 +1256,7 @@ end ++ " " ++ al_cdr(Rv_2) ++ " " ++ al_cdr(Rk) ++ ")"));
         end
     end.
 
-%% Infer the vector kind of a simple expression during the standalone safety audit.
+%% Infer the packed-vector kind of an expression during the standalone safety audit.
 % local
 % -spec xal_t21c_audit_vec_kind(any(), any()) -> any().
 xal_t21c_audit_vec_kind(E, Vt) ->
@@ -1290,9 +1290,22 @@ xal_t21c_audit_vec_kind(E, Vt) ->
                             true -> f32vec;
                             false -> case ((H =:= 'f64-vec-make') orelse (H =:= 'f64-vec-from-list') orelse (H =:= 'f64-vec-set')) of
                                 true -> f64vec;
-                                false -> case (al_truthy(xal_t21c_vecx_op_p(H)) andalso al_pairp(al_cdr(E))) of
+                                false -> case (((H =:= put) orelse al_truthy(xal_t21c_vecx_op_p(H))) andalso al_pairp(al_cdr(E))) of
                                     true -> xal_t21c_audit_vec_kind(al_car(al_cdr(E)), Vt);
-                                    false -> nil
+                                    false -> case ((H =:= progn) andalso al_pairp(al_cdr(E))) of
+                                        true -> xal_t21c_audit_vec_kind(al_car(lists:reverse(al_cdr(E))), Vt);
+                                        false -> case ((H =:= 'if') andalso al_pairp(al_cdr(E)) andalso al_pairp(al_cdr(al_cdr(E)))) of
+                                            true -> Kt = xal_t21c_audit_vec_kind(al_nth(2, E), Vt),
+                                            case (not (Kt =:= nil orelse Kt =:= [])) of
+                                                true -> Kt;
+                                                false -> case al_pairp(al_cdr(al_cdr(al_cdr(E)))) of
+                                                    true -> xal_t21c_audit_vec_kind(al_nth(3, E), Vt);
+                                                    false -> nil
+                                                end
+                                            end;
+                                            false -> nil
+                                        end
+                                    end
                                 end
                             end
                         end

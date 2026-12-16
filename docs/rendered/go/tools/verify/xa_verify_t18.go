@@ -802,13 +802,35 @@ func xanT18EvalVecMakeBrs(brs any, expK any, genv any, acc any) any {
 							}(),
 						)
 					} else {
-						ek := func() any { if (pairp(expK) && alEq(alHead(expK), alSym("vec"))) { return alTail(expK) }; return xanStripUtd(vk) }()
+						hasExp := (pairp(expK) && alEq(alHead(expK), alSym("vec")))
+						ek := func() any { if alTruthy(hasExp) { return alTail(expK) }; return xanStripUtd(vk) }()
 						rk := alCons(alSym("vec"), ek)
-						s2 := xanT18MarkUtdElem(s1, vid, vk)
-						ar := xanStApp(s2, "vec-make", alSym("vec-make"), []any{nid, vid}, rk)
-						lr := xanStVlen(alTail(ar), alHead(ar))
-						s3 := xanStAddEqInt(alTail(lr), xanLinSub(xanLinVar(alHead(lr)), xanLinVar(nid)))
-						return xanT18EvalVecMakeBrs(alTail(brs), expK, genv, alCons([]any{alHead(ar), rk, s3}, acc))
+						if (alTruthy(hasExp) && (!(alTruthy(xanKindGuardCompatP(vk, ek, true))))) {
+							return alCons(nil, alCat("vec-make element type mismatch: expected ", alStr(ek), ", got ", alStr(vk)))
+						} else {
+							return xanLetOk(
+								(s1b(
+									func() any {
+										if ((alEq(vk, alSym("int")) &&
+												((!alTruthy(hasExp)) || alEq(ek, alSym("int")) || alTruthy(xanKindOptOrUnionHasIntP(ek)))) ||
+											(alEq(vk, alSym("exint")) &&
+												alTruthy(hasExp) &&
+												(alEq(ek, alSym("int")) || alTruthy(xanKindOptOrUnionHasIntP(ek))))) {
+											return xanVcProveRange(s1, vid, xanFxMin(), xanFxMax(), "vec-make i64 fix61")
+										} else {
+											return alCons(true, s1)
+										}
+									}(),
+								))(),
+								func() any {
+									s2 := xanT18MarkUtdElem(s1b, vid, vk)
+									ar := xanStApp(s2, "vec-make", alSym("vec-make"), []any{nid, vid}, rk)
+									lr := xanStVlen(alTail(ar), alHead(ar))
+									s3 := xanStAddEqInt(alTail(lr), xanLinSub(xanLinVar(alHead(lr)), xanLinVar(nid)))
+									return xanT18EvalVecMakeBrs(alTail(brs), expK, genv, alCons([]any{alHead(ar), rk, s3}, acc))
+								}(),
+							)
+						}
 					}
 				}(),
 			)
@@ -1684,7 +1706,15 @@ func xanT18EvalOp(hd any, args any, alen any, env any, st any, genv any, expK an
 			return alCons(nil, "vec-make requires 2 args")
 		} else {
 			refK := func() any { if (pairp(expK) && alEq(alHead(expK), alSym("vec"))) { return xanT18RefContainerElemRef(expK) }; return nil }()
-			ek := func() any { if (refK == nil) { return nil }; return xanT12RefKBase(refK) }()
+			ek := func() any {
+				if (!(refK == nil)) {
+					return xanT12RefKBase(refK)
+				} else if (pairp(expK) && alEq(alHead(expK), alSym("vec"))) {
+					return alTail(expK)
+				} else {
+					return nil
+				}
+			}()
 			return xanLetOk(
 				(ar(xanVcEvalArgsTyped(args, []any{alSym("int"), ek}, env, st, genv)))(),
 				xanT18EvalVecMakeBrs(ar, expK, genv, nil),

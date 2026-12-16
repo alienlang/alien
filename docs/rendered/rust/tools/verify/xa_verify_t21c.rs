@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 55 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 56 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -770,29 +770,77 @@ pub fn xan_t21c_vecx_op_p(op: Val) -> Val {
     )
 }
 
-/// Classify a symbolic vector kind into (vec fam cap res-k elem-k ref-k) or an error/C10 pair.
-/// Unvalidated (utd . ...) kinds fail closed rather than stripping the unvalidated tag.
+/// Classify a symbolic vector kind into (vec fam cap res-k elem-k ref-k st1) or an error/C10 pair.
+/// Unparameterized `'vec` may promote to `(vec T)` when `check-empty` proves `len(vid) == 0`, or when the caller proves
+/// the sliced result length is 0 (so zero unchecked elements can enter `(vec T)`).
 // local
-fn xan_t21c_vec_fam(k: Val, exp_k: Val, op: Val) -> Val {
+fn xan_t21c_vec_fam(vid: Val, k: Val, st: Val, exp_k: Val, op: Val, check_empty: Val) -> Val {
     if al_eq(k, sym("i64vec")) {
-        cons(true, vec![sym("i64vec"), xan_i64vec_cap(), sym("i64vec"), sym("int"), None])
+        cons(true, vec![sym("i64vec"), xan_i64vec_cap(), sym("i64vec"), sym("int"), None, st])
     } else if al_eq(k, sym("i32vec")) {
-        cons(true, vec![sym("i32vec"), xan_i32vec_cap(), sym("i32vec"), sym("int"), None])
+        cons(true, vec![sym("i32vec"), xan_i32vec_cap(), sym("i32vec"), sym("int"), None, st])
     } else if al_eq(k, sym("u8vec")) {
-        cons(true, vec![sym("u8vec"), xan_u8vec_cap(), sym("u8vec"), sym("int"), None])
+        cons(true, vec![sym("u8vec"), xan_u8vec_cap(), sym("u8vec"), sym("int"), None, st])
     } else if al_eq(k, sym("f32vec")) {
-        cons(true, vec![sym("f32vec"), xan_f32vec_cap(), sym("f32vec"), sym("float"), None])
+        cons(true, vec![sym("f32vec"), xan_f32vec_cap(), sym("f32vec"), sym("float"), None, st])
     } else if al_eq(k, sym("f64vec")) {
         xan_t21c_c10(op.to_string(), "f64-vec is an unmodelled float lane")
     } else if (pairp(k) && al_eq(head(k), sym("vec"))) {
-        cons(true, vec![sym("vec"), 33554432, k, tail(k), xan_t18_ref_container_elem_ref(k)])
-    } else if (al_truthy(&(xan_tuple_kind_p(k))) && al_truthy(&(xan_all_kinds_equal_p(tail(k))))) {
+        cons(true, vec![sym("vec"), 33554432, k, tail(k), xan_t18_ref_container_elem_ref(k), st])
+    } else if (al_truthy(&(xan_tuple_kind_p(k))) &&
+        pairp(tail(k)) &&
+        al_truthy(&(xan_all_kinds_equal_p(tail(k))))) {
         let ek = head(tail(k));
-        cons(true, vec![sym("vec"), 33554432, cons(sym("vec"), ek), ek, None])
+        cons(true, vec![sym("vec"), 33554432, cons(sym("vec"), ek), ek, None, st])
     } else if (al_eq(k, sym("vec")) && pairp(exp_k) && al_eq(head(exp_k), sym("vec"))) {
-        cons(true, vec![sym("vec"), 33554432, exp_k, tail(exp_k), xan_t18_ref_container_elem_ref(exp_k)])
+        if al_truthy(&(check_empty)) {
+            let lr = xan_st_vlen(st, vid);
+            let pr = xan_vc_prove_le(
+                tail(lr),
+                xan_lin_var(head(lr)),
+                concat(op.to_string(), " requires empty vec to promote unparameterized vec")
+            );
+            if al_truthy(&(head(pr))) {
+                cons(
+                    true,
+                    vec![sym("vec"), 33554432, exp_k, tail(exp_k), xan_t18_ref_container_elem_ref(exp_k), tail(pr)]
+                )
+            } else {
+                cons(
+                    None,
+                    concat(op.to_string(), " cannot promote non-empty unparameterized vec to ", exp_k.to_string())
+                )
+            }
+        } else {
+            cons(
+                true,
+                vec![sym("vec"), 33554432, exp_k, tail(exp_k), xan_t18_ref_container_elem_ref(exp_k), st]
+            )
+        }
     } else {
         cons(None, concat(op.to_string(), " requires a modelled vector family, got ", k.to_string()))
+    }
+}
+
+/// Prove that a slice of an unparameterized `'vec` has result length 0 before promoting it to `(vec T)`.
+// local
+fn xan_t21c_check_unparam_empty_res(op: Val, vk: Val, exp_k: Val, st: Val, res_len_lin: Val) -> Val {
+    if al_eq(vk, sym("vec")) {
+        let pr = xan_vc_prove_le(
+            st,
+            res_len_lin,
+            concat(op.to_string(), " requires empty result to promote unparameterized vec")
+        );
+        if al_truthy(&(head(pr))) {
+            pr
+        } else {
+            cons(
+                None,
+                concat(op.to_string(), " cannot promote non-empty unparameterized vec to ", exp_k.to_string())
+            )
+        }
+    } else {
+        cons(true, st)
     }
 }
 
@@ -809,7 +857,7 @@ fn xan_t21c_vlen_of(st: Val, vid: Val, k: Val) -> Val {
 // local
 fn xan_t21c_append_one(a_id: Val, b_id: Val, ka: Val, kb: Val, st: Val, exp_k: Val) -> Val {
     xan_let_ok(
-        (fa(xan_t21c_vec_fam(ka, exp_k, sym("vec-append"))))(fb(xan_t21c_vec_fam(kb, exp_k, sym("vec-append")))),
+        (fa(xan_t21c_vec_fam(a_id, ka, st, exp_k, sym("vec-append"), true)))(fb(xan_t21c_vec_fam(b_id, kb, al_at(fa, 5), exp_k, sym("vec-append"), true))),
         (if (!(al_eq(al_at(fa, 0), al_at(fb, 0)))) { cons(
             None,
             concat("vec-append family mismatch: ", (al_at(fa, 0)).to_string(), " vs ", (al_at(fb, 0)).to_string())
@@ -819,7 +867,7 @@ fn xan_t21c_append_one(a_id: Val, b_id: Val, ka: Val, kb: Val, st: Val, exp_k: V
         ) } else { {
             let cap = al_at(fa, 1);
             let rk = al_at(fa, 2);
-            let la = xan_t21c_vlen_of(st, a_id, ka);
+            let la = xan_t21c_vlen_of(al_at(fb, 5), a_id, ka);
             let lb = xan_t21c_vlen_of(tail(la), b_id, kb);
             let sum_le = xan_lin_add(xan_lin_add(xan_lin_var(head(la)), xan_lin_var(head(lb))), xan_lin_const((0 - cap)));
             xan_let_ok(
@@ -903,14 +951,14 @@ fn xan_t21c_push_elem_vc(st: Val, fam: Val, ek: Val, ref_k: Val, x_id: Val, xk: 
 // local
 fn xan_t21c_push_one(v_id: Val, x_id: Val, vk: Val, xk: Val, st: Val, exp_k: Val, genv: Val) -> Val {
     xan_let_ok(
-        (fv(xan_t21c_vec_fam(vk, exp_k, sym("vec-push"))))(),
+        (fv(xan_t21c_vec_fam(v_id, vk, st, exp_k, sym("vec-push"), true)))(),
         {
             let fam = al_at(fv, 0);
             let cap = al_at(fv, 1);
             let rk = al_at(fv, 2);
             let ek = al_at(fv, 3);
             let ref_k = al_at(fv, 4);
-            let lv = xan_t21c_vlen_of(st, v_id, vk);
+            let lv = xan_t21c_vlen_of(al_at(fv, 5), v_id, vk);
             let sz_le = xan_lin_add(xan_lin_var(head(lv)), xan_lin_const((1 - cap)));
             xan_let_ok(
                 (r1(
@@ -940,23 +988,25 @@ fn xan_t21c_push_one(v_id: Val, x_id: Val, vk: Val, xk: Val, st: Val, exp_k: Val
 // local
 fn xan_t21c_sub_one(v_id: Val, lo_id: Val, hi_id: Val, vk: Val, lok: Val, hik: Val, st: Val, exp_k: Val) -> Val {
     xan_let_ok(
-        (fv(xan_t21c_vec_fam(vk, exp_k, sym("vec-sub"))))(),
+        (fv(xan_t21c_vec_fam(v_id, vk, st, exp_k, sym("vec-sub"), None)))(),
         if (!(al_truthy(&(xan_t21c_int_k_p(lok))) && al_truthy(&(xan_t21c_int_k_p(hik))))) {
             cons(None, concat("vec-sub requires int bounds, got ", lok.to_string(), " and ", hik.to_string()))
         } else {
             {
                 let fam = al_at(fv, 0);
                 let rk = al_at(fv, 2);
-                let lv = xan_t21c_vlen_of(st, v_id, vk);
+                let lv = xan_t21c_vlen_of(al_at(fv, 5), v_id, vk);
                 let lid = head(lv);
+                let res_len = xan_lin_diff(hi_id, lo_id);
                 xan_let_ok(
                     (r1(xan_vc_prove_le(tail(lv), xan_lin_var_c(lo_id, -1), "vec-sub lo >= 0")))(
                         r2(xan_vc_prove_le(r1, xan_lin_diff(lo_id, hi_id), "vec-sub lo <= hi")),
-                        r3(xan_vc_prove_le(r2, xan_lin_diff(hi_id, lid), "vec-sub hi <= len"))
+                        r3(xan_vc_prove_le(r2, xan_lin_diff(hi_id, lid), "vec-sub hi <= len")),
+                        r4(xan_t21c_check_unparam_empty_res(sym("vec-sub"), vk, exp_k, r3, res_len))
                     ),
                     {
                         let ar = xan_st_app(
-                            r3,
+                            r4,
                             concat("vsub:", fam.to_string()),
                             cons(sym("vsub"), fam),
                             vec![v_id, lo_id, hi_id],
@@ -964,7 +1014,7 @@ fn xan_t21c_sub_one(v_id: Val, lo_id: Val, hi_id: Val, vk: Val, lok: Val, hik: V
                         );
                         let nid = head(ar);
                         let nlr = xan_st_vlen(tail(ar), nid);
-                        let s4 = xan_st_add_eq_int(tail(nlr), xan_lin_sub(xan_lin_var(head(nlr)), xan_lin_diff(hi_id, lo_id)));
+                        let s4 = xan_st_add_eq_int(tail(nlr), xan_lin_sub(xan_lin_var(head(nlr)), res_len));
                         cons(true, vec![nid, rk, s4])
                     }
                 )
@@ -977,22 +1027,25 @@ fn xan_t21c_sub_one(v_id: Val, lo_id: Val, hi_id: Val, vk: Val, lok: Val, hik: V
 // local
 fn xan_t21c_takedrop_one(op: Val, v_id: Val, k_id: Val, vk: Val, kk: Val, st: Val, exp_k: Val) -> Val {
     xan_let_ok(
-        (fv(xan_t21c_vec_fam(vk, exp_k, op)))(),
+        (fv(xan_t21c_vec_fam(v_id, vk, st, exp_k, op, None)))(),
         if (!al_truthy(&(xan_t21c_int_k_p(kk)))) {
             cons(None, concat(op.to_string(), " requires int count, got ", kk.to_string()))
         } else {
             {
                 let fam = al_at(fv, 0);
                 let rk = al_at(fv, 2);
-                let lv = xan_t21c_vlen_of(st, v_id, vk);
+                let lv = xan_t21c_vlen_of(al_at(fv, 5), v_id, vk);
                 let lid = head(lv);
+                let len_rhs = (if al_eq(op, sym("vec-take")) { xan_lin_var(k_id) } else { xan_lin_diff(lid, k_id) });
                 xan_let_ok(
-                    (r1(xan_vc_prove_le(tail(lv), xan_lin_var_c(k_id, -1), concat(op.to_string(), " k >= 0"))))(r2(xan_vc_prove_le(r1, xan_lin_diff(k_id, lid), concat(op.to_string(), " k <= len")))),
+                    (r1(xan_vc_prove_le(tail(lv), xan_lin_var_c(k_id, -1), concat(op.to_string(), " k >= 0"))))(
+                        r2(xan_vc_prove_le(r1, xan_lin_diff(k_id, lid), concat(op.to_string(), " k <= len"))),
+                        r3(xan_t21c_check_unparam_empty_res(op, vk, exp_k, r2, len_rhs))
+                    ),
                     {
-                        let ar = xan_st_app(r2, concat(op.to_string(), ":", fam.to_string()), cons(op, fam), vec![v_id, k_id], rk);
+                        let ar = xan_st_app(r3, concat(op.to_string(), ":", fam.to_string()), cons(op, fam), vec![v_id, k_id], rk);
                         let nid = head(ar);
                         let nlr = xan_st_vlen(tail(ar), nid);
-                        let len_rhs = (if al_eq(op, sym("vec-take")) { xan_lin_var(k_id) } else { xan_lin_diff(lid, k_id) });
                         let s3 = xan_st_add_eq_int(tail(nlr), xan_lin_sub(xan_lin_var(head(nlr)), len_rhs));
                         cons(true, vec![nid, rk, s3])
                     }
@@ -1006,12 +1059,13 @@ fn xan_t21c_takedrop_one(op: Val, v_id: Val, k_id: Val, vk: Val, kk: Val, st: Va
 // local
 fn xan_t21c_tail_one(v_id: Val, vk: Val, st: Val, exp_k: Val) -> Val {
     xan_let_ok(
-        (fv(xan_t21c_vec_fam(vk, exp_k, sym("vec-tail"))))(),
+        (fv(xan_t21c_vec_fam(v_id, vk, st, exp_k, sym("vec-tail"), None)))(),
         {
             let fam = al_at(fv, 0);
             let rk = al_at(fv, 2);
-            let lv = xan_t21c_vlen_of(st, v_id, vk);
+            let lv = xan_t21c_vlen_of(al_at(fv, 5), v_id, vk);
             let lid = head(lv);
+            let res_len = xan_lin_add(xan_lin_var(lid), xan_lin_const(-1));
             xan_let_ok(
                 (r1(
                     xan_vc_prove_le(
@@ -1019,15 +1073,12 @@ fn xan_t21c_tail_one(v_id: Val, vk: Val, st: Val, exp_k: Val) -> Val {
                         xan_lin_add(xan_lin_var_c(lid, -1), xan_lin_const(1)),
                         "vec-tail len >= 1"
                     )
-                ))(),
+                ))(r2(xan_t21c_check_unparam_empty_res(sym("vec-tail"), vk, exp_k, r1, res_len))),
                 {
-                    let ar = xan_st_app(r1, concat("vtail:", fam.to_string()), cons(sym("vtail"), fam), vec![v_id], rk);
+                    let ar = xan_st_app(r2, concat("vtail:", fam.to_string()), cons(sym("vtail"), fam), vec![v_id], rk);
                     let nid = head(ar);
                     let nlr = xan_st_vlen(tail(ar), nid);
-                    let s2 = xan_st_add_eq_int(
-                        tail(nlr),
-                        xan_lin_sub(xan_lin_var(head(nlr)), xan_lin_add(xan_lin_var(lid), xan_lin_const(-1)))
-                    );
+                    let s2 = xan_st_add_eq_int(tail(nlr), xan_lin_sub(xan_lin_var(head(nlr)), res_len));
                     cons(true, vec![nid, rk, s2])
                 }
             )

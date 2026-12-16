@@ -3834,7 +3834,8 @@ end);
                         false -> case ((((Hd =:= 'i64-vec-set') orelse
                                     (Hd =:= 'i32-vec-set') orelse
                                     (Hd =:= 'u8-vec-set') orelse
-                                    (Hd =:= 'f32-vec-set')) andalso
+                                    (Hd =:= 'f32-vec-set') orelse
+                                    (Hd =:= put)) andalso
                                 (Alen =:= 4)) orelse
                             ((Hd =:= 'f32-vec-scale') andalso (Alen =:= 3))) of
                             true -> xal_vec_known_len_range(al_nth(1, Vexpr), Vt);
@@ -3968,14 +3969,23 @@ xal_vec_same_len_p(Va, Vb, Vt) ->
 
 %% Transfers vector length ranges, aliases, length symbols, and integer intervals onto a newly bound `let`/`let*` variable.
 xal_vt_bind_i64vec_info_in(Vt, Sym, ValExpr, EvVt, BoundSet) ->
+    Vk = xal_t21c_audit_vec_kind(ValExpr, EvVt),
+    Vt0 = case ((Vk =:= i64vec) orelse
+        (Vk =:= i32vec) orelse
+        (Vk =:= u8vec) orelse
+        (Vk =:= f32vec) orelse
+        (Vk =:= f64vec)) of
+        true -> al_put(Vt, Sym, Vk);
+        false -> Vt
+    end,
     Rg = xal_vec_known_len_range(ValExpr, EvVt),
     Ml = al_car(Rg),
     Ex = al_cdr(Rg),
     Bs = xal_vec_base_sym(ValExpr, EvVt),
     Lsym = xal_vec_expr_len_sym(ValExpr, EvVt),
     Vt1 = case (Ml > 0) of
-        true -> xal_vt_mark_vlen_min(Vt, Sym, Ml);
-        false -> Vt
+        true -> xal_vt_mark_vlen_min(Vt0, Sym, Ml);
+        false -> Vt0
     end,
     Vt2 = case (not (Ex =:= nil orelse Ex =:= [])) of
         true -> xal_vt_mark_vlen_exact(Vt1, Sym, Ex);

@@ -1267,7 +1267,8 @@ def xaf_collect_imports_pass2_in(items, mmods, bmap, in_mod: bool):
 def xaf_collect_imports_pass2(items, mmods, bmap):
     return xaf_collect_imports_pass2_in(items, mmods, bmap, None)
 
-# Collect direct `(type ...)` alias definitions and nominal `struct`/`data` declarations in one scope.
+# Collect direct `(type ...)` alias definitions, `(newtype ...)` wrappers (with their base types for uniqueness
+# resolution), and nominal `struct`/`data` declarations in one scope.
 def xaf_collect_scope_types(items, owner, acc):
     if (items is None):
         return acc
@@ -1276,7 +1277,10 @@ def xaf_collect_scope_types(items, owner, acc):
         if (al_eq(al_at(nd, 0), sym("list")) and pairp(al_at(nd, 1))):
             xs = al_at(nd, 1)
             hn = xaf_sym_low(xaf_item_node(head(xs)))
-            if (al_equal(hn, "type") and al_num_eq(xaf_list_len(xs), 3)):
+            if ((al_equal(hn, "type") and al_num_eq(xaf_list_len(xs), 3)) or
+                ((al_equal(hn, "newtype") or al_equal(hn, "macros/newtype")) and
+                    (xaf_list_len(xs) >= 3) and
+                    (xaf_list_len(xs) <= 4))):
                 hdr_nd = xaf_item_node(head(tail(xs)))
                 tname = xaf_type_hdr_name(hdr_nd)
                 return xaf_collect_scope_types(tail(items), owner, (
@@ -1284,10 +1288,7 @@ def xaf_collect_scope_types(items, owner, acc):
                     if (tname is None)
                     else map_put(acc, tname, [xaf_type_hdr_tparams(hdr_nd), xaf_item_node(nth(2, xs)), owner, tname])
                 ))
-            elif ((al_equal(hn, "struct") or
-                    al_equal(hn, "defstruct") or
-                    al_equal(hn, "data") or
-                    al_equal(hn, "newtype")) and
+            elif ((al_equal(hn, "struct") or al_equal(hn, "defstruct") or al_equal(hn, "data")) and
                 pairp(tail(xs))):
                 hdr_nd = xaf_item_node(head(tail(xs)))
                 sname = xaf_type_hdr_name(hdr_nd)
@@ -1437,6 +1438,7 @@ def xaf_collect_evars_items(items, acc):
                     al_equal(hn, "defstruct") or
                     al_equal(hn, "data") or
                     al_equal(hn, "newtype") or
+                    al_equal(hn, "macros/newtype") or
                     al_equal(hn, "def") or
                     al_equal(hn, "def-") or
                     al_equal(hn, "defun") or

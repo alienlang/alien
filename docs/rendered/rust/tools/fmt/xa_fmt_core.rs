@@ -1367,7 +1367,8 @@ pub fn xaf_collect_imports_pass2(items: Val, mmods: Val, bmap: Val) -> Val {
     xaf_collect_imports_pass2_in(items, mmods, bmap, None)
 }
 
-/// Collect direct `(type ...)` alias definitions and nominal `struct`/`data` declarations in one scope.
+/// Collect direct `(type ...)` alias definitions, `(newtype ...)` wrappers (with their base types for uniqueness
+/// resolution), and nominal `struct`/`data` declarations in one scope.
 pub fn xaf_collect_scope_types(items: Val, owner: Val, acc: Val) -> Val {
     if items.is_none() {
         acc
@@ -1376,7 +1377,10 @@ pub fn xaf_collect_scope_types(items: Val, owner: Val, acc: Val) -> Val {
         if (al_eq(al_at(nd, 0), sym("list")) && pairp(al_at(nd, 1))) {
             let xs = al_at(nd, 1);
             let hn = xaf_sym_low(xaf_item_node(head(xs)));
-            if ((hn == "type") && (xaf_list_len(xs) == 3)) {
+            if (((hn == "type") && (xaf_list_len(xs) == 3)) ||
+                (((hn == "newtype") || (hn == "macros/newtype")) &&
+                    (xaf_list_len(xs) >= 3) &&
+                    (xaf_list_len(xs) <= 4))) {
                 let hdr_nd = xaf_item_node(head(tail(xs)));
                 let tname = xaf_type_hdr_name(hdr_nd);
                 xaf_collect_scope_types(tail(items), owner, if tname.is_none() {
@@ -1384,8 +1388,7 @@ pub fn xaf_collect_scope_types(items: Val, owner: Val, acc: Val) -> Val {
                 } else {
                     map_put(acc, tname, vec![xaf_type_hdr_tparams(hdr_nd), xaf_item_node(nth(2, xs)), owner, tname])
                 })
-            } else if (((hn == "struct") || (hn == "defstruct") || (hn == "data") || (hn == "newtype")) &&
-                pairp(tail(xs))) {
+            } else if (((hn == "struct") || (hn == "defstruct") || (hn == "data")) && pairp(tail(xs))) {
                 let hdr_nd = xaf_item_node(head(tail(xs)));
                 let sname = xaf_type_hdr_name(hdr_nd);
                 let tag = if (al_eq(al_at(hdr_nd, 0), sym("list")) &&
@@ -1566,6 +1569,7 @@ pub fn xaf_collect_evars_items(items: Val, acc: Val) -> Val {
                     (hn == "defstruct") ||
                     (hn == "data") ||
                     (hn == "newtype") ||
+                    (hn == "macros/newtype") ||
                     (hn == "def") ||
                     (hn == "def-") ||
                     (hn == "defun") ||

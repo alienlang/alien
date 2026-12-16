@@ -1445,7 +1445,10 @@ export function xafCollectImportsPass2(items: unknown, mmods: unknown, bmap: unk
   return xafCollectImportsPass2In(items, mmods, bmap, null);
 }
 
-/** Collect direct `(type ...)` alias definitions and nominal `struct`/`data` declarations in one scope. */
+/**
+ * Collect direct `(type ...)` alias definitions, `(newtype ...)` wrappers (with their base types for uniqueness
+ * resolution), and nominal `struct`/`data` declarations in one scope.
+ */
 export function xafCollectScopeTypes(items: unknown, owner: unknown, acc: unknown): unknown {
   if ((items === null)) {
     return acc;
@@ -1454,7 +1457,10 @@ export function xafCollectScopeTypes(items: unknown, owner: unknown, acc: unknow
     if ((al_eq(al_at(nd, 0n), sym("list")) && pairp(al_at(nd, 1n)))) {
       const xs = al_at(nd, 1n);
       const hn = xafSymLow(xafItemNode(head(xs)));
-      if ((al_equal(hn, "type") && (xafListLen(xs) === 3n))) {
+      if (((al_equal(hn, "type") && (xafListLen(xs) === 3n)) ||
+        ((al_equal(hn, "newtype") || al_equal(hn, "macros/newtype")) &&
+          (xafListLen(xs) >= 3n) &&
+          (xafListLen(xs) <= 4n)))) {
         const hdrNd = xafItemNode(head(tail(xs)));
         const tname = xafTypeHdrName(hdrNd);
         return xafCollectScopeTypes(tail(items), owner, (
@@ -1462,10 +1468,7 @@ export function xafCollectScopeTypes(items: unknown, owner: unknown, acc: unknow
             ? acc
             : mapPut(acc, tname, [xafTypeHdrTparams(hdrNd), xafItemNode(nth(2n, xs)), owner, tname])
         ));
-      } else if (((al_equal(hn, "struct") ||
-          al_equal(hn, "defstruct") ||
-          al_equal(hn, "data") ||
-          al_equal(hn, "newtype")) &&
+      } else if (((al_equal(hn, "struct") || al_equal(hn, "defstruct") || al_equal(hn, "data")) &&
         pairp(tail(xs)))) {
         const hdrNd = xafItemNode(head(tail(xs)));
         const sname = xafTypeHdrName(hdrNd);
@@ -1648,6 +1651,7 @@ export function xafCollectEvarsItems(items: unknown, acc: unknown): unknown {
           al_equal(hn, "defstruct") ||
           al_equal(hn, "data") ||
           al_equal(hn, "newtype") ||
+          al_equal(hn, "macros/newtype") ||
           al_equal(hn, "def") ||
           al_equal(hn, "def-") ||
           al_equal(hn, "defun") ||
