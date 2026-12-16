@@ -422,16 +422,21 @@
   (def fdct-block-quant-zz! ((ws !i64-vec) (plane &u8-vec) (base i64) (stride i64) (qpack i64-vec)) -> !i64-vec
     (i64-vec-jpeg-fdct8x8 ws 64 plane base stride qpack 64))
 
-  ;; Populates 2048 branchless (nb<<16)|masked_val entries at tab[6144..14336) for c in [-1023..1023] (idx=c+1024).
-  (def- pack-ac-nbv! ((c i64) (tab !u8-vec)) -> !u8-vec
-    (if (fx> c 1023)
+  ;; Populates 2048 branchless (nb<<16)|masked_val entries at tab[6144..14336) for c in [-1023..1023] by category.
+  (def- pack-ac-nbv-cat! ((nb i64) (v i64) (end i64) (msk i64) (nb16 i64) (tab !u8-vec)) -> !u8-vec
+    (if (fx> v end)
       tab
-      (let* ((ac (if (fx< c 0) (fx- 0 c) c))
-             (nb (cond ((fx= ac 0) 0) ((fx< ac 2) 1) ((fx< ac 4) 2) ((fx< ac 8) 3)
-                       ((fx< ac 16) 4) ((fx< ac 32) 5) ((fx< ac 64) 6) ((fx< ac 128) 7)
-                       ((fx< ac 256) 8) ((fx< ac 512) 9) (t 10)))
-             (val (if (fx< c 0) (fxand (fx- c 1) (fx- (fxshl 1 nb) 1)) c)))
-        (pack-ac-nbv! (fx+ c 1) (u8-vec-set-u32 tab (fx+ 6144 (fxshl (fx+ c 1024) 2)) (fxor (fxshl nb 16) val))))))
+      (let* (((t1 !u8-vec) (u8-vec-set-u32 tab (fx+ 10240 (fxshl v 2)) (fxor nb16 v)))
+             ((t2 !u8-vec) (u8-vec-set-u32 t1 (fx- 10240 (fxshl v 2)) (fxor nb16 (fx- msk v)))))
+        (pack-ac-nbv-cat! nb (fx+ v 1) end msk nb16 t2))))
+
+  ;; Walks AC categories 1..10 filling tab[6144..14336) with zero inner branches.
+  (def- pack-ac-nbv! ((nb i64) (tab !u8-vec)) -> !u8-vec
+    (if (fx> nb 10)
+      tab
+      (let* ((lo (fxshl 1 (fx- nb 1)))
+             (msk (fx- (fxshl 1 nb) 1)))
+        (pack-ac-nbv! (fx+ nb 1) (pack-ac-nbv-cat! nb lo msk msk (fxshl nb 16) tab)))))
 
   ;; Populates 256 pre-shifted 64-bit AC Huffman entries: lo32=(code<<nb), hi32=(hl+nb) (eliminates shl %cl, %rax!).
   (def- pack-ac-ehuf64! ((hu8 u8-vec) (hbase i64) (off i64) (sym i64) (tab !u8-vec)) -> !u8-vec
@@ -448,26 +453,19 @@
   (def- put-u16-enc! ((tab !u8-vec) (off i64) (v i64)) -> !u8-vec
     (u8-vec-set (u8-vec-set tab off (fxand v 255)) (fx+ off 1) (fxand (fxshr v 8) 255)))
 
-  ;; Computes exact 2-op vpmulhuw (m16, sh_mul) for divisor d = 4*q (q in [1..255]): picks largest sh in 1..9 with m <= 65535.
-  (def- qms-params ((d i64) (sh i64) (bm i64) (bs i64)) -> (values i64 i64)
-    (if (fx> sh 9)
-      (values bm bs)
-      (let ((m (fx/ (fx+ (fxshl 65536 sh) (fx- d 1)) d)))
-        (if (fx<= m 65535)
-          (qms-params d (fx+ sh 1) m (fxshl 1 (fx- 16 sh)))
-          (values bm bs)))))
-
-  ;; Writes 64x (q4, m16, sh_mul) u16 tables at off+0, off+128, off+256 for 16-wide 2-op vpmulhuw quantization.
-  (def- pack-qms-u16! ((qp i64-vec) (i i64) (off i64) (tab !u8-vec)) -> !u8-vec
-    (if (fx>= i 64)
+  ;; Writes 64x (q4, m16, sh_mul) u16 tables from either 64-entry zigzag qtab or 128-entry qpack via O(1) clz + 1 div.
+  (def- pack-qms-q! ((qtab i64-vec) (zz i64-vec) (k i64) (off i64) (is-qp bool) (tab !u8-vec)) -> !u8-vec
+    (if (fx>= k 64)
       tab
-      (let* ((q (i64-vec-ref qp (fx+ 64 i)))
+      (let* ((q (i64-vec-ref qtab (if is-qp (fx+ 64 k) k)))
              (q4 (fxshl q 2))
-             (o2 (fxshl i 1)))
-        (bind ((m i64) (s i64)) (qms-params q4 1 32768 32768)
-          (let* (((t1 !u8-vec) (put-u16-enc! tab (fx+ off o2) q4))
-                 ((t2 !u8-vec) (put-u16-enc! t1 (fx+ (fx+ off 128) o2) m)))
-            (pack-qms-u16! qp (fx+ i 1) off (put-u16-enc! t2 (fx+ (fx+ off 256) o2) s)))))))
+             (sh (if (fx<= q 1) 1 (fx- 65 (i64-clz (fx- q 1)))))
+             (m (fx/ (fx+ (fxshl 65536 sh) (fx- q4 1)) q4))
+             (s (fxshl 1 (fx- 16 sh)))
+             (o2 (fxshl (if is-qp k (i64-vec-ref zz k)) 1))
+             ((t1 !u8-vec) (put-u16-enc! tab (fx+ off o2) q4))
+             ((t2 !u8-vec) (put-u16-enc! t1 (fx+ (fx+ off 128) o2) m)))
+        (pack-qms-q! qtab zz (fx+ k 1) off is-qp (put-u16-enc! t2 (fx+ (fx+ off 256) o2) s)))))
 
   ;; Writes 64-byte zigzag-to-natural table at [1536..1600) and its inverse natural-to-zigzag at [1600..1664).
   (def- pack-zz-u8! ((zz i64-vec) (i i64) (tab !u8-vec)) -> !u8-vec
@@ -492,12 +490,15 @@
   (def pack-r5-enc-extra! ((hu8 u8-vec) (tab !u8-vec)) -> u8-vec
     (pack-dc-ehuf64! hu8 1024 1920 0
       (pack-dc-ehuf64! hu8 0 1792 0
-        (pack-ac-ehuf64! hu8 3072 16384 0 (pack-ac-ehuf64! hu8 2048 14336 0 (pack-ac-nbv! -1023 tab))))))
+        (pack-ac-ehuf64! hu8 3072 16384 0 (pack-ac-ehuf64! hu8 2048 14336 0 (pack-ac-nbv! 1 tab))))))
 
   ;; Builds 18432-byte R5 flt=15 encoder table [qms_y/c | zz/nzz | htab(4096B) | nb_val(8192B) | ehuf_ac64(4096B)].
-  (def build-r5-enc-tab-u8 ((qp0 i64-vec) (qp1 i64-vec) (ncomp i64) (zz i64-vec) (hu8 u8-vec)) -> u8-vec
-    (let* (((t0 !u8-vec) (pack-qms-u16! qp0 0 0 (u8-vec-make 18432 0)))
-           ((t1 !u8-vec) (pack-qms-u16! (if (fx= ncomp 3) qp1 qp0) 0 384 t0))
+  (def build-r5-enc-tab-u8 ((q0 i64-vec) (q1 i64-vec) (ncomp i64) (zz i64-vec) (hu8 u8-vec)) -> u8-vec
+    (let* ((qp0-p (fx>= (i64-vec-len q0) 128))
+           (qc (if (fx= ncomp 3) q1 q0))
+           (qpc-p (fx>= (i64-vec-len qc) 128))
+           ((t0 !u8-vec) (pack-qms-q! q0 zz 0 0 qp0-p (u8-vec-make 18432 0)))
+           ((t1 !u8-vec) (pack-qms-q! qc zz 0 384 qpc-p t0))
            ((t2 !u8-vec) (pack-zz-u8! zz 0 t1)))
       (if (fx= (u8-vec-len hu8) 4096)
         (pack-r5-enc-extra! hu8 (u8-vec-copy t2 2048 hu8 0 4096))
