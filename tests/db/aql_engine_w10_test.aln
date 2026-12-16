@@ -401,6 +401,70 @@
 (def- nest-filter-plan ((p aq/AqlPlan) (n i64)) -> aq/AqlPlan
   (if (fx<= n 0) p (nest-filter-plan (aq/AqlPFilter p (aq/AqlTrue)) (fx- n 1))))
 
+;; True iff daq-bucket returns DbInt want for (DbInt n) and width w.
+(def- bucket-eq? ((n i64) (w i64) (want i64)) -> bool
+  (match (daqp/daq-bucket (dbt/DbInt n) w)
+    ((dbt/DbInt got) (fx= got want))
+    (_ nil)))
+
+;; Sweep integers n in [lo, hi] for width w, verifying exact floor inequality q*w <= n < (q+1)*w and monotonicity.
+(def- check-bucket-sweep ((n i64) (hi i64) (w i64) (prev i64) (has-prev bool)) -> bool
+  (if (fx> n hi)
+    t
+    (match (daqp/daq-bucket (dbt/DbInt n) w)
+      ((dbt/DbInt q)
+       (if (and (fx<= (fx* q w) n)
+                (fx< n (fx* (fx+ q 1) w))
+                (or (not has-prev) (fx<= prev q)))
+         (check-bucket-sweep (fx+ n 1) hi w q t)
+         nil))
+      (_ nil))))
+
+;; Insert KV rows (id, val, ver=1) into table 1 for end-to-end AGG pushdown bucket tests.
+(def- mk-kv-snap ((vals (list i64)) (pk i64) (snap st/DbSnap)) -> st/DbSnap
+  (if (null vals)
+    snap
+    (let ((row (dbt/make-dbrow pk (vec (dbt/DbInt pk) (dbt/DbInt (car vals)) (dbt/DbInt 1)))))
+      (match (st/db-snap-put snap 1 row)
+        ((res/Ok s1) (mk-kv-snap (cdr vals) (fx+ pk 1) s1))
+        ((res/Err _) snap)))))
+
+;; Find a decoded partial aggregate by integer group key and verify (rows, sum, min, max).
+(def- has-part? ((ps (list daqp/DaqPart)) (key i64) (rows i64) (sum i64) (mn i64) (mx i64)) -> bool
+  (if (null ps)
+    nil
+    (let ((p (car ps)))
+      (match (daqp/daqpart-key p)
+        ((dbt/DbInt k)
+         (if (fx= k key)
+           (and (fx= (daqp/daqpart-rows p) rows)
+                (fx= (daqp/daqpart-count p) rows)
+                (match (daqp/daqpart-sum p) ((dbt/DbInt s) (fx= s sum)) (_ nil))
+                (match (daqp/daqpart-min p) ((dbt/DbInt a) (fx= a mn)) (_ nil))
+                (match (daqp/daqpart-max p) ((dbt/DbInt b) (fx= b mx)) (_ nil)))
+           (has-part? (cdr ps) key rows sum mn mx)))
+        (_ (has-part? (cdr ps) key rows sum mn mx))))))
+
+;; Verify daq-serve AGG pushdown groups negative values into exact floor(v / 10) buckets.
+(def- check-agg-neg-buckets () -> bool
+  (let* ((sc (dbt/make-tableschema 1 "kv" 1 "id"
+               (list (dbt/make-coldef "id" 'i64 nil "")
+                     (dbt/make-coldef "val" 'i64 nil "")
+                     (dbt/make-coldef "ver" 'i64 nil ""))
+               nil 'full))
+         (s0 (match (st/db-create-table (st/db-empty-snap "0123456789abcdef") sc)
+               ((res/Ok s) s)
+               ((res/Err _) (st/db-empty-snap "0123456789abcdef"))))
+         (snap (mk-kv-snap (list -20 -11 -10 -9 -1 0 1 9 10) 1 s0))
+         (req (daqp/daq-agg-body 1 100 1 1 10 (aq/AqlTrue)))
+         (reply (daqp/daq-serve snap (daqp/daq-op-agg) req (lambda ((k i64)) -> bool (fx>= k 0))))
+         (ps (daqp/daq-dec-parts reply)))
+    (and (fx= (len ps) 4)
+         (has-part? ps -2 2 -31 -20 -11)
+         (has-part? ps -1 3 -20 -10 -1)
+         (has-part? ps 0 3 10 0 9)
+         (has-part? ps 1 1 10 10 10))))
+
 ;; Section 10: IEEE-754 total-order dbval-compare/OrdTree, DB-I61-MIN aql-limit, and O(1)-stack deep AQL/pushdown.
 (def- test-edge-and-deep () -> (list str)
   (let* ((pinf (f64/ 1.0 0.0))
@@ -443,6 +507,28 @@
             (ck "daq-bucket-nonpos-width-safe"
                 (and (match (daqp/daq-bucket (dbt/DbInt 10) 0) (dbt/DbNull t) (_ nil))
                      (match (daqp/daq-bucket (dbt/DbInt (dbt/DB-I61-MIN)) -1) (dbt/DbNull t) (_ nil))))
+            (ck "daq-bucket-neg-floor-exact"
+                (and (bucket-eq? -1 10 -1)
+                     (bucket-eq? -9 10 -1)
+                     (bucket-eq? -10 10 -1)
+                     (bucket-eq? -11 10 -2)
+                     (bucket-eq? -19 10 -2)
+                     (bucket-eq? -20 10 -2)
+                     (bucket-eq? -7 2 -4)
+                     (bucket-eq? -1 1 -1)
+                     (bucket-eq? 0 10 0)
+                     (bucket-eq? 9 10 0)
+                     (bucket-eq? 10 10 1)
+                     (bucket-eq? (dbt/DB-I61-MIN) 1 (dbt/DB-I61-MIN))
+                     (bucket-eq? (dbt/DB-I61-MIN) 10 -115292150460684698)
+                     (bucket-eq? (dbt/DB-I61-MIN) (dbt/DB-I61-MAX) -2)
+                     (bucket-eq? (dbt/DB-I61-MAX) (dbt/DB-I61-MAX) 1)
+                     (check-bucket-sweep -50 50 1 0 nil)
+                     (check-bucket-sweep -50 50 2 0 nil)
+                     (check-bucket-sweep -50 50 3 0 nil)
+                     (check-bucket-sweep -50 50 7 0 nil)
+                     (check-bucket-sweep -50 50 10 0 nil)))
+            (ck "daq-serve-agg-neg-buckets" (check-agg-neg-buckets))
             (ck "crc32c-u8-bounds-and-wrap-safe"
                 (let ((tbl (dbt/crc32c-make-table))
                       (v (u8-vec-make 4 65)))
