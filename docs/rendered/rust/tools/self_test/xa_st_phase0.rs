@@ -1343,14 +1343,29 @@ fn xat_sl_take(xs: Val, k: Val, acc: Val) -> Val {
     }
 }
 
-/// Report whether a path names a generated compiler source exempt from the size policy.
+/// Report whether a path names a generator-owned compiler source exempt from the size policy
+/// (exact 7-shard manifest matching tests/run_air_m4b_gen_templates.aln and tools/scripts/perf_guard/formats.aln).
 // local
 fn xat_sl_generated_p(p: Val) -> Val {
-    if (p == "src/xa_compiler_all.aln") {
-        true
-    } else {
-        xat_startswith(p, "src/xa_air_rt_x64_tmpl_")
-    }
+    (
+        (p == "src/xa_compiler_all.aln") ||
+        (
+            (p == "src/xa_air_rt_x64_tmpl_core.aln") ||
+            (
+                (p == "src/xa_air_rt_x64_tmpl_num.aln") ||
+                (
+                    (p == "src/xa_air_rt_x64_tmpl_data.aln") ||
+                    (
+                        (p == "src/xa_air_rt_x64_tmpl_sys.aln") ||
+                        (
+                            (p == "src/xa_air_rt_x64_tmpl_sb.aln") ||
+                            ((p == "src/xa_air_rt_x64_tmpl_par.aln") || (p == "src/xa_air_rt_x64_tmpl_pal.aln"))
+                        )
+                    )
+                )
+            )
+        )
+    )
 }
 
 /// Split entries into `prefix/name` `.aln` files (minus generated ones) and visible subdirectories that are not symlinks.

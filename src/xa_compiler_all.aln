@@ -43943,21 +43943,9 @@
 ;; True when `call.rt` target `rtn` always produces an integer or f64 value (never a string), so `(f64 x)` can use
 ;; `rt_b_f64_i64` / `rt_f64_from_i64_u` without pulling `rt_f64_parse_str` into the binary.
 (def- xa-air-h2l-rt-num-ret-p (rtn)
-  (or (equal rtn "rt_add2") (equal rtn "rt_sub2") (equal rtn "rt_mul2") (equal rtn "rt_div2") (equal rtn "rt_mod2")
-      (equal rtn "rt_neg") (equal rtn "rt_i64_to_val") (equal rtn "rt_u64_to_val")
-      (equal rtn "rt_w1d_i64_to_val") (equal rtn "rt_w1d_u64_to_val")
-      (equal rtn "rt_b_i64_vec_ref") (equal rtn "rt_b_i32_vec_ref") (equal rtn "rt_b_u8_vec_ref")
-      (equal rtn "rt_b_f64_vec_ref") (equal rtn "rt_b_f32_vec_ref")
-      (equal rtn "rt_b_int") (equal rtn "rt_b_f64_to_int") (equal rtn "rt_b_f64") (equal rtn "rt_b_f64_i64")
-      (equal rtn "rt_b_f64_add") (equal rtn "rt_b_f64_sub") (equal rtn "rt_b_f64_mul") (equal rtn "rt_b_f64_div")
-      (equal rtn "rt_b_f64_sqrt") (equal rtn "rt_b_f64_floor") (equal rtn "rt_b_f64_ceil") (equal rtn "rt_b_f64_trunc") (equal rtn "rt_b_f64_vec_sum") (equal rtn "rt_b_f64_vec_dot")
-      (equal rtn "rt_b_i64_vec_sum") (equal rtn "rt_b_i32_vec_sum") (equal rtn "rt_b_u8_vec_sum")
-      (equal rtn "rt_b_bytes_u16_at") (equal rtn "rt_b_bytes_u32_at")
-      (equal rtn "rt_b_bytes_u56_at") (equal rtn "rt_b_bytes_u64_at") (equal rtn "rt_b_bytes_i64_at")
-      (equal rtn "rt_b_length") (equal rtn "rt_b_len") (equal rtn "rt_b_string_length") (equal rtn "rt_b_vec_len")
-      (equal rtn "rt_b_map_len") (equal rtn "rt_b_slice_len") (equal rtn "rt_b_char_code") (equal rtn "rt_b_char_code_at")
-      (equal rtn "rt_b_i64_popcnt") (equal rtn "rt_b_i64_ctz") (equal rtn "rt_b_i64_clz")
-      (string-eq-at rtn 0 "rt_b_fx") (string-eq-at rtn 0 "rt_b_u64")))
+  (or (xa-set-has rtn " rt_add2 rt_sub2 rt_mul2 rt_div2 rt_mod2 rt_neg rt_i64_to_val rt_u64_to_val rt_w1d_i64_to_val rt_w1d_u64_to_val rt_b_i64_vec_ref rt_b_i32_vec_ref rt_b_u8_vec_ref rt_b_f64_vec_ref rt_b_f32_vec_ref rt_b_int rt_b_f64_to_int rt_b_f64 rt_b_f64_i64 rt_b_f64_add rt_b_f64_sub rt_b_f64_mul rt_b_f64_div rt_b_f64_sqrt rt_b_f64_floor rt_b_f64_ceil rt_b_f64_trunc rt_b_f64_vec_sum rt_b_f64_vec_dot rt_b_i64_vec_sum rt_b_i32_vec_sum rt_b_u8_vec_sum rt_b_bytes_u16_at rt_b_bytes_u32_at rt_b_bytes_u56_at rt_b_bytes_u64_at rt_b_bytes_i64_at rt_b_length rt_b_len rt_b_string_length rt_b_vec_len rt_b_map_len rt_b_slice_len rt_b_char_code rt_b_char_code_at rt_b_i64_popcnt rt_b_i64_ctz rt_b_i64_clz ")
+      (string-eq-at rtn 0 "rt_b_fx")
+      (string-eq-at rtn 0 "rt_b_u64")))
 
 ;; Check whether every incoming edge argument at parameter index `pos` of block `bname` is numeric (`xa-air-h2l-op-is-num-p`).
 (def- xa-air-h2l-phi-edges-num-p (ops bname pos valtbl blocks kmap fuel seen-any)
@@ -199169,175 +199157,15 @@ gI U2 ^ !gI0 xA8w
 
 ;; `rt_b_*` arity-lookup helper for the low char buckets 'a'..'i' (handles 'a','b','c','e','f','g','h','i').
 (def xa-be-x64-rt-fixed-arity-b-lo (rt-name c5)
-  (case c5
-    (97 (cond ((or (equal rt-name "rt_b_at") (equal rt-name "rt_b_assoc") (equal rt-name "rt_b_append_file")) 2) (t -1)))
-    (98 (cond
-          ((or (equal rt-name "rt_b_bytes_byte") (equal rt-name "rt_b_bytes_u32")
-               (equal rt-name "rt_b_bytes_u64") (equal rt-name "rt_b_bytes_concat")) 1)
-          ((or (equal rt-name "rt_b_bytes_u32_at") (equal rt-name "rt_b_bytes_u64_at")
-               (equal rt-name "rt_b_bytes_i64_at") (equal rt-name "rt_b_bytes_skip_ws")
-               (equal rt-name "rt_b_bytes_find_non_ascii") (equal rt-name "rt_b_bytes_find_html_special")
-               (equal rt-name "rt_b_bytes_scan_atom")) 2)
-          ((or (equal rt-name "rt_b_bytes_patch_u32") (equal rt-name "rt_b_bytes_write_file")
-               (equal rt-name "rt_b_bytes_find_byte")) 3)
-          (t -1)))
-    (99 (cond
-          ((equal rt-name "rt_b_cons") 2)
-          ((or (equal rt-name "rt_b_car") (equal rt-name "rt_b_cdr")
-               (equal rt-name "rt_b_cadr") (equal rt-name "rt_b_cddr")
-               (equal rt-name "rt_b_caar") (equal rt-name "rt_b_cdar")
-               (equal rt-name "rt_b_char_code")) 1)
-          ((equal rt-name "rt_b_char_code_at") 2)
-          ((equal rt-name "rt_b_cli_args") 0)
-          (t -1)))
-    (101 (if (or (equal rt-name "rt_b_eq") (equal rt-name "rt_b_equal") (equal rt-name "rt_b_elt")) 2 -1))
-    (102 (cond
-           ((or (equal rt-name "rt_b_fx_add") (equal rt-name "rt_b_fx_sub")
-                (equal rt-name "rt_b_fx_mul") (equal rt-name "rt_b_fx_div")
-                (equal rt-name "rt_b_fx_mod") (equal rt-name "rt_b_fx_lt")
-                (equal rt-name "rt_b_fx_gt") (equal rt-name "rt_b_fx_le")
-                (equal rt-name "rt_b_fx_ge") (equal rt-name "rt_b_fx_eq")
-                (equal rt-name "rt_b_fxand") (equal rt-name "rt_b_fxor")
-                (equal rt-name "rt_b_fxxor") (equal rt-name "rt_b_fxshl")
-                (equal rt-name "rt_b_fxshr") (equal rt-name "rt_b_f64_add")
-                (equal rt-name "rt_b_f64_sub") (equal rt-name "rt_b_f64_mul")
-                (equal rt-name "rt_b_f64_div") (equal rt-name "rt_b_f64_lt")
-                (equal rt-name "rt_b_f64_gt") (equal rt-name "rt_b_f64_eq")
-                (equal rt-name "rt_b_f64_vec_ref") (equal rt-name "rt_b_f64_vec_dot")
-                (equal rt-name "rt_b_f64_vec_dot_u")
-                (equal rt-name "rt_b_f64_vec_add") (equal rt-name "rt_b_f64_vec_mul")
-                (equal rt-name "rt_b_f64_vec_scale") (equal rt-name "rt_b_f32_vec_make")
-                (equal rt-name "rt_b_f32_vec_ref") (equal rt-name "rt_b_f32_vec_dot")
-                (equal rt-name "rt_b_f32_vec_add") (equal rt-name "rt_b_f32_vec_scale")) 2)
-           ((or (equal rt-name "rt_b_functionp") (equal rt-name "rt_b_futurep")
-                (equal rt-name "rt_b_f64p") (equal rt-name "rt_b_f64_vecp")
-                (equal rt-name "rt_b_f32_vecp") (equal rt-name "rt_b_f64") (equal rt-name "rt_b_f64_i64")
-                (equal rt-name "rt_b_f64_to_int") (equal rt-name "rt_b_f64_to_str")
-                (equal rt-name "rt_b_f64_sqrt") (equal rt-name "rt_b_f64_floor")
-                (equal rt-name "rt_b_f64_ceil") (equal rt-name "rt_b_f64_trunc") (equal rt-name "rt_b_format_sexp")
-                (equal rt-name "rt_b_format_program") (equal rt-name "rt_b_force")
-                (equal rt-name "rt_b_future") (equal rt-name "rt_b_f64_vec_from_list")
-                (equal rt-name "rt_b_f64_vec_len") (equal rt-name "rt_b_f64_vec_sum")
-                (equal rt-name "rt_b_f64_vec_sum_u") (equal rt-name "rt_b_f64_vec_scale_u")
-                (equal rt-name "rt_b_f32_vec_from_list") (equal rt-name "rt_b_f32_vec_len")
-                (equal rt-name "rt_b_f32_vec_sum")) 1)
-           ;; the unboxed-scalar entries count only their GPR arguments (the f64 scalar travels in xmm0)
-           ((equal rt-name "rt_b_f64_vec_axpy_u") 2)
-           ((or (equal rt-name "rt_b_f64_vec_axpy") (equal rt-name "rt_b_f64_vec_set")
-                (equal rt-name "rt_b_f32_vec_set")) 3)
-           (t -1)))
-    (103 (if (or (equal rt-name "rt_b_gt") (equal rt-name "rt_b_ge")) 2 -1))
-    (104 (if (equal rt-name "rt_b_hmac_sha256") 2 -1))
-    (105 (cond
-           ((or (equal rt-name "rt_b_int") (equal rt-name "rt_b_i64_vecp")
-                (equal rt-name "rt_b_i32_vecp") (equal rt-name "rt_b_i64_vec_from_list")
-                (equal rt-name "rt_b_i64_vec_len") (equal rt-name "rt_b_i64_vec_sum")
-                (equal rt-name "rt_b_i32_vec_from_list") (equal rt-name "rt_b_i32_vec_len")
-                (equal rt-name "rt_b_i32_vec_sum")) 1)
-           ((or (equal rt-name "rt_b_i64_vec_make") (equal rt-name "rt_b_i64_vec_ref")
-                (equal rt-name "rt_b_i32_vec_make") (equal rt-name "rt_b_i32_vec_ref")
-                (equal rt-name "rt_b_i32_vec_add") (equal rt-name "rt_b_i32_vec_dot")) 2)
-           ((or (equal rt-name "rt_b_i64_vec_set") (equal rt-name "rt_b_i32_vec_set")) 3)
-           (t -1)))
-    (else -1)))
+  (if (and (stringp rt-name) (fx> (len rt-name) 5) (fx= (char-code-at rt-name 5) c5))
+    (xa-kv-uint rt-name " rt_b_at:2 rt_b_assoc:2 rt_b_append_file:2 rt_b_bytes_byte:1 rt_b_bytes_u32:1 rt_b_bytes_u64:1 rt_b_bytes_concat:1 rt_b_bytes_u32_at:2 rt_b_bytes_u64_at:2 rt_b_bytes_i64_at:2 rt_b_bytes_skip_ws:2 rt_b_bytes_find_non_ascii:2 rt_b_bytes_find_html_special:2 rt_b_bytes_scan_atom:2 rt_b_bytes_patch_u32:3 rt_b_bytes_write_file:3 rt_b_bytes_find_byte:3 rt_b_cons:2 rt_b_car:1 rt_b_cdr:1 rt_b_cadr:1 rt_b_cddr:1 rt_b_caar:1 rt_b_cdar:1 rt_b_char_code:1 rt_b_char_code_at:2 rt_b_cli_args:0 rt_b_eq:2 rt_b_equal:2 rt_b_elt:2 rt_b_fx_add:2 rt_b_fx_sub:2 rt_b_fx_mul:2 rt_b_fx_div:2 rt_b_fx_mod:2 rt_b_fx_lt:2 rt_b_fx_gt:2 rt_b_fx_le:2 rt_b_fx_ge:2 rt_b_fx_eq:2 rt_b_fxand:2 rt_b_fxor:2 rt_b_fxxor:2 rt_b_fxshl:2 rt_b_fxshr:2 rt_b_f64_add:2 rt_b_f64_sub:2 rt_b_f64_mul:2 rt_b_f64_div:2 rt_b_f64_lt:2 rt_b_f64_gt:2 rt_b_f64_eq:2 rt_b_f64_vec_ref:2 rt_b_f64_vec_dot:2 rt_b_f64_vec_dot_u:2 rt_b_f64_vec_add:2 rt_b_f64_vec_mul:2 rt_b_f64_vec_scale:2 rt_b_f32_vec_make:2 rt_b_f32_vec_ref:2 rt_b_f32_vec_dot:2 rt_b_f32_vec_add:2 rt_b_f32_vec_scale:2 rt_b_functionp:1 rt_b_futurep:1 rt_b_f64p:1 rt_b_f64_vecp:1 rt_b_f32_vecp:1 rt_b_f64:1 rt_b_f64_i64:1 rt_b_f64_to_int:1 rt_b_f64_to_str:1 rt_b_f64_sqrt:1 rt_b_f64_floor:1 rt_b_f64_ceil:1 rt_b_f64_trunc:1 rt_b_format_sexp:1 rt_b_format_program:1 rt_b_force:1 rt_b_future:1 rt_b_f64_vec_from_list:1 rt_b_f64_vec_len:1 rt_b_f64_vec_sum:1 rt_b_f64_vec_sum_u:1 rt_b_f64_vec_scale_u:1 rt_b_f32_vec_from_list:1 rt_b_f32_vec_len:1 rt_b_f32_vec_sum:1 rt_b_f64_vec_axpy_u:2 rt_b_f64_vec_axpy:3 rt_b_f64_vec_set:3 rt_b_f32_vec_set:3 rt_b_gt:2 rt_b_ge:2 rt_b_hmac_sha256:2 rt_b_int:1 rt_b_i64_vecp:1 rt_b_i32_vecp:1 rt_b_i64_vec_from_list:1 rt_b_i64_vec_len:1 rt_b_i64_vec_sum:1 rt_b_i32_vec_from_list:1 rt_b_i32_vec_len:1 rt_b_i32_vec_sum:1 rt_b_i64_vec_make:2 rt_b_i64_vec_ref:2 rt_b_i32_vec_make:2 rt_b_i32_vec_ref:2 rt_b_i32_vec_add:2 rt_b_i32_vec_dot:2 rt_b_i64_vec_set:3 rt_b_i32_vec_set:3 ")
+    -1))
 
 ;; `rt_b_*` arity-lookup helper for the high char buckets 'l'..'x' (handles 'l','m','n','p','r','s','u','v','w','x').
 (def xa-be-x64-rt-fixed-arity-b-hi (rt-name c5)
-  (case c5
-    (108 (cond
-           ((or (equal rt-name "rt_b_len") (equal rt-name "rt_b_length")) 1)
-           ((or (equal rt-name "rt_b_lt") (equal rt-name "rt_b_le")) 2)
-           (t -1)))
-    (109 (cond
-           ((or (equal rt-name "rt_b_map_get") (equal rt-name "rt_b_map_has")
-                (equal rt-name "rt_b_map_del") (equal rt-name "rt_b_map_get_raw")
-                (equal rt-name "rt_b_map_has_raw") (equal rt-name "rt_b_map_get_sym_raw")
-                (equal rt-name "rt_b_map_has_sym_raw") (equal rt-name "rt_b_map_merge")
-                (equal rt-name "rt_b_member") (equal rt-name "rt_b_make_pid")) 2)
-           ((or (equal rt-name "rt_b_map_put") (equal rt-name "rt_b_map_fold")
-                (equal rt-name "rt_b_map_get_id_sub") (equal rt-name "rt_b_map_get_str_sub")) 3)
-           ((or (equal rt-name "rt_b_mapp") (equal rt-name "rt_b_map_len")
-                (equal rt-name "rt_b_map_keys") (equal rt-name "rt_b_map_from_pairs")
-                (equal rt-name "rt_b_mmap_file") (equal rt-name "rt_b_monitor")) 1)
-           ((equal rt-name "rt_b_make_map") 0)
-           (t -1)))
-    (110 (cond
-           ((equal rt-name "rt_b_nth") 2)
-           ((or (equal rt-name "rt_b_null") (equal rt-name "rt_b_not")
-                (equal rt-name "rt_b_numberp") (equal rt-name "rt_b_number_to_string")) 1)
-           ((or (equal rt-name "rt_b_num_eq") (equal rt-name "rt_b_node_listen")) 2)
-           ((equal rt-name "rt_b_node_connect") 3)
-           (t -1)))
-    (112 (cond
-           ((or (equal rt-name "rt_b_pairp") (equal rt-name "rt_b_pidp")
-                (equal rt-name "rt_b_parse_lisp") (equal rt-name "rt_b_par_run")
-                (equal rt-name "rt_b_print_str") (equal rt-name "rt_b_print_err_str")
-                (equal rt-name "rt_b_proc_spawn") (equal rt-name "rt_b_proc_read_line")
-                (equal rt-name "rt_b_proc_wait")) 1)
-           ((or (equal rt-name "rt_b_pmap") (equal rt-name "rt_b_pmap_vec")
-                (equal rt-name "rt_b_proc_write")) 2)
-           ((equal rt-name "rt_b_put") 3)
-           ((equal rt-name "rt_b_pfold") 4)
-           (t -1)))
-    (114 (cond
-           ((or (equal rt-name "rt_b_reverse") (equal rt-name "rt_b_read_file")
-                (equal rt-name "rt_b_recv_timeout") (equal rt-name "rt_b_recv_deadline")
-                (equal rt-name "rt_b_recv_mbox_raw") (equal rt-name "rt_b_recv_stash_put")) 1)
-           ((or (equal rt-name "rt_b_read_line") (equal rt-name "rt_b_recv")
-                (equal rt-name "rt_b_recv_stash_take")) 0)
-           (t -1)))
-    (115 (cond
-           ((or (equal rt-name "rt_b_symbolp") (equal rt-name "rt_b_stringp")
-                (equal rt-name "rt_b_slicep") (equal rt-name "rt_b_string_length")
-                (equal rt-name "rt_b_slice_len") (equal rt-name "rt_b_str")
-                (equal rt-name "rt_b_sym") (equal rt-name "rt_b_string_downcase")
-                (equal rt-name "rt_b_string_to_symbol") (equal rt-name "rt_b_symbol_to_string")
-                (equal rt-name "rt_b_string_to_number") (equal rt-name "rt_b_sha256")
-                (equal rt-name "rt_b_sys_stat") (equal rt-name "rt_b_sys_lstat")
-                (equal rt-name "rt_b_sys_readlink") (equal rt-name "rt_b_sys_mkdir")
-                (equal rt-name "rt_b_sys_unlink") (equal rt-name "rt_b_sys_readdir")
-                (equal rt-name "rt_b_sys_random_bytes")
-                (equal rt-name "rt_b_slice_to_string") (equal rt-name "rt_b_slice_to_symbol")
-                (equal rt-name "rt_b_shm_ring_attach") (equal rt-name "rt_b_shm_ring_close")) 1)
-           ((or (equal rt-name "rt_b_string_ref") (equal rt-name "rt_b_string_join")
-                (equal rt-name "rt_b_spawn") (equal rt-name "rt_b_send")
-                (equal rt-name "rt_b_sys_rename") (equal rt-name "rt_b_sys_exec")
-                (equal rt-name "rt_b_sys_fd_read_bytes")
-                (equal rt-name "rt_b_slice_ref") (equal rt-name "rt_b_slice_eq")
-                (equal rt-name "rt_b_str_eq")) 2)
-           ((or (equal rt-name "rt_b_substring") (equal rt-name "rt_b_string_eq_at")
-                (equal rt-name "rt_b_string_find") (equal rt-name "rt_b_slice")
-                (equal rt-name "rt_b_shm_ring_call") (equal rt-name "rt_b_sys_fd_read_ptr")
-                (equal rt-name "rt_b_sys_fd_read_exact_ptr") (equal rt-name "rt_b_sys_fd_write_ptr")) 3)
-           ((equal rt-name "rt_b_sys_fd_write_bytes") 4)
-           ((or (equal rt-name "rt_b_sys_argv") (equal rt-name "rt_b_sys_time_ns")
-                (equal rt-name "rt_b_sys_wall_seconds") (equal rt-name "rt_b_sys_getcwd") (equal rt-name "rt_b_self")) 0)
-           (t -1)))
-    (117 (cond
-           ((or (equal rt-name "rt_b_unix_listen") (equal rt-name "rt_b_unix_accept")
-                (equal rt-name "rt_b_unix_connect") (equal rt-name "rt_b_unix_read_line")
-                (equal rt-name "rt_b_unix_close") (equal rt-name "rt_b_u8_vecp")
-                (equal rt-name "rt_b_u8_vec_from_list") (equal rt-name "rt_b_u8_vec_len")
-                (equal rt-name "rt_b_u8_vec_sum")) 1)
-           ((or (equal rt-name "rt_b_unix_write") (equal rt-name "rt_b_u8_vec_make")
-                (equal rt-name "rt_b_u8_vec_ref")) 2)
-           ((or (equal rt-name "rt_b_unix_read_line_bounded") (equal rt-name "rt_b_unix_write_bounded")
-                (equal rt-name "rt_b_u8_vec_set") (equal rt-name "rt_b_u8_vec_find")) 3)
-           (t -1)))
-    (118 (cond
-           ((equal rt-name "rt_b_vec_ref") 2)
-           ((or (equal rt-name "rt_b_vecp") (equal rt-name "rt_b_vec_len")) 1)
-           ((equal rt-name "rt_b_vec_set") 3)
-           (t -1)))
-    (119 (cond
-           ((equal rt-name "rt_b_write_stdout") 1)
-           ((or (equal rt-name "rt_b_write_file") (equal rt-name "rt_b_write_elf_raw")) 2)
-           (t -1)))
-    (120 (cond
-           ((equal rt-name "rt_b_xa_try") 1)
-           ((equal rt-name "rt_b_xa_jit_call") 3)
-           (t -1)))
-    (else -1)))
+  (if (and (stringp rt-name) (fx> (len rt-name) 5) (fx= (char-code-at rt-name 5) c5))
+    (xa-kv-uint rt-name " rt_b_len:1 rt_b_length:1 rt_b_lt:2 rt_b_le:2 rt_b_map_get:2 rt_b_map_has:2 rt_b_map_del:2 rt_b_map_get_raw:2 rt_b_map_has_raw:2 rt_b_map_get_sym_raw:2 rt_b_map_has_sym_raw:2 rt_b_map_merge:2 rt_b_member:2 rt_b_make_pid:2 rt_b_map_put:3 rt_b_map_fold:3 rt_b_map_get_id_sub:3 rt_b_map_get_str_sub:3 rt_b_mapp:1 rt_b_map_len:1 rt_b_map_keys:1 rt_b_map_from_pairs:1 rt_b_mmap_file:1 rt_b_monitor:1 rt_b_make_map:0 rt_b_nth:2 rt_b_null:1 rt_b_not:1 rt_b_numberp:1 rt_b_number_to_string:1 rt_b_num_eq:2 rt_b_node_listen:2 rt_b_node_connect:3 rt_b_pairp:1 rt_b_pidp:1 rt_b_parse_lisp:1 rt_b_par_run:1 rt_b_print_str:1 rt_b_print_err_str:1 rt_b_proc_spawn:1 rt_b_proc_read_line:1 rt_b_proc_wait:1 rt_b_pmap:2 rt_b_pmap_vec:2 rt_b_proc_write:2 rt_b_put:3 rt_b_pfold:4 rt_b_reverse:1 rt_b_read_file:1 rt_b_recv_timeout:1 rt_b_recv_deadline:1 rt_b_recv_mbox_raw:1 rt_b_recv_stash_put:1 rt_b_read_line:0 rt_b_recv:0 rt_b_recv_stash_take:0 rt_b_symbolp:1 rt_b_stringp:1 rt_b_slicep:1 rt_b_string_length:1 rt_b_slice_len:1 rt_b_str:1 rt_b_sym:1 rt_b_string_downcase:1 rt_b_string_to_symbol:1 rt_b_symbol_to_string:1 rt_b_string_to_number:1 rt_b_sha256:1 rt_b_sys_stat:1 rt_b_sys_lstat:1 rt_b_sys_readlink:1 rt_b_sys_mkdir:1 rt_b_sys_unlink:1 rt_b_sys_readdir:1 rt_b_sys_random_bytes:1 rt_b_slice_to_string:1 rt_b_slice_to_symbol:1 rt_b_shm_ring_attach:1 rt_b_shm_ring_close:1 rt_b_string_ref:2 rt_b_string_join:2 rt_b_spawn:2 rt_b_send:2 rt_b_sys_rename:2 rt_b_sys_exec:2 rt_b_sys_fd_read_bytes:2 rt_b_slice_ref:2 rt_b_slice_eq:2 rt_b_str_eq:2 rt_b_substring:3 rt_b_string_eq_at:3 rt_b_string_find:3 rt_b_slice:3 rt_b_shm_ring_call:3 rt_b_sys_fd_read_ptr:3 rt_b_sys_fd_read_exact_ptr:3 rt_b_sys_fd_write_ptr:3 rt_b_sys_fd_write_bytes:4 rt_b_sys_argv:0 rt_b_sys_time_ns:0 rt_b_sys_wall_seconds:0 rt_b_sys_getcwd:0 rt_b_self:0 rt_b_unix_listen:1 rt_b_unix_accept:1 rt_b_unix_connect:1 rt_b_unix_read_line:1 rt_b_unix_close:1 rt_b_u8_vecp:1 rt_b_u8_vec_from_list:1 rt_b_u8_vec_len:1 rt_b_u8_vec_sum:1 rt_b_unix_write:2 rt_b_u8_vec_make:2 rt_b_u8_vec_ref:2 rt_b_unix_read_line_bounded:3 rt_b_unix_write_bounded:3 rt_b_u8_vec_set:3 rt_b_u8_vec_find:3 rt_b_vec_ref:2 rt_b_vecp:1 rt_b_vec_len:1 rt_b_vec_set:3 rt_b_write_stdout:1 rt_b_write_file:2 rt_b_write_elf_raw:2 rt_b_xa_try:1 rt_b_xa_jit_call:3 ")
+    -1))
 
 ;; Fast O(1) char-bucketed arity lookup for `rt_b_*` fixed-arity runtime helpers (returns -1 if unknown).
 ;; Dispatches to -lo (buckets 'a'..'i') or -hi (buckets 'l'..'x') to stay under the 150-LOC fn cap.
@@ -199358,73 +199186,7 @@ gI U2 ^ !gI0 xA8w
 
 ;; Lookup table for non-`rt_b_*` fixed-arity runtime helpers, or -1 if unknown.
 (def xa-be-x64-rt-fixed-arity-2 (rt-name)
-  (case (char-code-at rt-name 3)
-    (97 (cond
-          ((equal rt-name "rt_alloc") 1)
-          ((or (equal rt-name "rt_add2") (equal rt-name "rt_add2_fold")) 2)
-          ((equal rt-name "rt_alloc_clo") 4)
-          ((or (equal rt-name "rt_arena_enter") (equal rt-name "rt_arena_exit_mv")) 0)
-          ((equal rt-name "rt_arena_exit") 1)
-          ((or (equal rt-name "rt_arena_unwind_to") (equal rt-name "rt_arena_unwind_to_depth")) 2)
-          (t -1)))
-    (99 (cond
-          ((or (equal rt-name "rt_cmp") (equal rt-name "rt_cmp_i")
-               (equal rt-name "rt_cstr_to_num") (equal rt-name "rt_call_clo_vec")) 2)
-          ((or (equal rt-name "rt_call_clo") (equal rt-name "rt_crc32c_hw")) 3)
-          ((equal rt-name "rt_clone_thread") 4)
-          (t -1)))
-    (100 (if (equal rt-name "rt_div2") 2 -1))
-    (101 (cond ((equal rt-name "rt_equal_bool") 2)
-               ((or (equal rt-name "rt_err_i32_rng") (equal rt-name "rt_err_u8_rng")) 0)
-               (t -1)))
-    (102 (cond
-           ((equal rt-name "rt_ffi_state_get") 0)
-           ((or (equal rt-name "rt_f64_unbox") (equal rt-name "rt_f64_from_i64_u") (equal rt-name "rt_f64_box")
-                (equal rt-name "rt_f64_box_slow") (equal rt-name "rt_f64_to_str_raw")
-                (equal rt-name "rt_fbip_reverse") (equal rt-name "rt_ffi_alloc_buf")
-                (equal rt-name "rt_ffi_state_set") (equal rt-name "rt_ffi_secret_alloc")
-                (equal rt-name "rt_ffi_handle_new") (equal rt-name "rt_ffi_handle_get")
-                (equal rt-name "rt_ffi_handle_take") (equal rt-name "rt_ffi_handle_poison")
-                (equal rt-name "rt_ffi_handle_free") (equal rt-name "rt_ffi_handle_valid_p")
-                (equal rt-name "rt_ffi_bmi2_probe")) 1)
-           ((or (equal rt-name "rt_ffi_free_buf") (equal rt-name "rt_ffi_zeroize")
-                (equal rt-name "rt_ffi_cbytes_to_val") (equal rt-name "rt_ffi_cmutbytes_to_val")
-                (equal rt-name "rt_ffi_handle_set") (equal rt-name "rt_ffi_handle_put")
-                (equal rt-name "rt_ffi_crc32c") (equal rt-name "rt_ffi_read_i32_vec")) 2)
-           ((or (equal rt-name "rt_fbip_vec_set") (equal rt-name "rt_fbip_map_put")
-                (equal rt-name "rt_fbip_ffi_read_f64_vec_into") (equal rt-name "rt_ffi_f64_dot_ptr_u")
-                (equal rt-name "rt_ffi_xxh64") (equal rt-name "rt_ffi_read_bytes_into")
-                (equal rt-name "rt_fbip_ffi_read_bytes_into") (equal rt-name "rt_ffi_read_i32_vec_into")
-                (equal rt-name "rt_fbip_ffi_read_i32_vec_into") (equal rt-name "rt_ffi_write_i32_vec")) 3)
-           ((equal rt-name "rt_ffi_find_byte") 4)
-           ;; GPR arguments only: the f64 scalar travels in xmm0
-           ((equal rt-name "rt_fbip_f64_vec_axpy_u") 2)
-           ((or (equal rt-name "rt_ffi_leb128_dec_bmi2") (equal rt-name "rt_ffi_leb128_enc_bmi2")) 5)
-           (t -1)))
-    (105 (if (equal rt-name "rt_i64_to_val") 1 -1))
-    (106 (if (equal rt-name "rt_jit_invoke_tramp") 7 -1))
-    (109 (cond
-           ((or (equal rt-name "rt_mul2") (equal rt-name "rt_mod2") (equal rt-name "rt_mul2_fold")) 2)
-           ((equal rt-name "rt_map_get_str_range") 4)
-           (t -1)))
-    (110 (if (equal rt-name "rt_neg") 1 -1))
-    (112 (if (or (equal rt-name "rt_prim_oob") (equal rt-name "rt_prim_oob_val")) 0 -1))
-    (114 (if (equal rt-name "rt_rem_slot") 2 -1))
-    (115 (cond
-           ((or (equal rt-name "rt_sub2") (equal rt-name "rt_str_append2") (equal rt-name "rt_sub2_fold")) 2)
-           ((equal rt-name "rt_sb_longjmp") 1)
-           ((or (equal rt-name "rt_slice_chk") (equal rt-name "rt_str_range_to_str")
-                (equal rt-name "rt_str_range_to_sym") (equal rt-name "rt_sha256_blocks_shani") (equal rt-name "rt_sha1_blocks_shani")) 3)
-           ((equal rt-name "rt_str_range_eq") 4)
-           (t -1)))
-    (117 (if (or (equal rt-name "rt_unwind_return") (equal rt-name "rt_u64_to_val")) 1 -1))
-    (118 (cond
-           ((or (equal rt-name "rt_val_to_i64") (equal rt-name "rt_val_to_raw_i64")) 1)
-           ((or (equal rt-name "rt_vref_f64s") (equal rt-name "rt_vref_i64s")) 2)
-           (t -1)))
-    (120 (if (or (equal rt-name "rt_x64_detect_avx2_fma") (equal rt-name "rt_x64_detect_avx512vl_dq")
-                 (equal rt-name "rt_x64_detect_sse41") (equal rt-name "rt_x64_detect_sha_ni")) 0 -1))
-    (else -1)))
+  (xa-kv-uint rt-name " rt_alloc:1 rt_add2:2 rt_add2_fold:2 rt_alloc_clo:4 rt_arena_enter:0 rt_arena_exit_mv:0 rt_arena_exit:1 rt_arena_unwind_to:2 rt_arena_unwind_to_depth:2 rt_cmp:2 rt_cmp_i:2 rt_cstr_to_num:2 rt_call_clo_vec:2 rt_call_clo:3 rt_crc32c_hw:3 rt_clone_thread:4 rt_div2:2 rt_equal_bool:2 rt_err_i32_rng:0 rt_err_u8_rng:0 rt_ffi_state_get:0 rt_f64_unbox:1 rt_f64_from_i64_u:1 rt_f64_box:1 rt_f64_box_slow:1 rt_f64_to_str_raw:1 rt_fbip_reverse:1 rt_ffi_alloc_buf:1 rt_ffi_state_set:1 rt_ffi_secret_alloc:1 rt_ffi_handle_new:1 rt_ffi_handle_get:1 rt_ffi_handle_take:1 rt_ffi_handle_poison:1 rt_ffi_handle_free:1 rt_ffi_handle_valid_p:1 rt_ffi_bmi2_probe:1 rt_ffi_free_buf:2 rt_ffi_zeroize:2 rt_ffi_cbytes_to_val:2 rt_ffi_cmutbytes_to_val:2 rt_ffi_handle_set:2 rt_ffi_handle_put:2 rt_ffi_crc32c:2 rt_ffi_read_i32_vec:2 rt_fbip_vec_set:3 rt_fbip_map_put:3 rt_fbip_ffi_read_f64_vec_into:3 rt_ffi_f64_dot_ptr_u:3 rt_ffi_xxh64:3 rt_ffi_read_bytes_into:3 rt_fbip_ffi_read_bytes_into:3 rt_ffi_read_i32_vec_into:3 rt_fbip_ffi_read_i32_vec_into:3 rt_ffi_write_i32_vec:3 rt_ffi_find_byte:4 rt_fbip_f64_vec_axpy_u:2 rt_ffi_leb128_dec_bmi2:5 rt_ffi_leb128_enc_bmi2:5 rt_i64_to_val:1 rt_jit_invoke_tramp:7 rt_mul2:2 rt_mod2:2 rt_mul2_fold:2 rt_map_get_str_range:4 rt_neg:1 rt_prim_oob:0 rt_prim_oob_val:0 rt_rem_slot:2 rt_sub2:2 rt_str_append2:2 rt_sub2_fold:2 rt_sb_longjmp:1 rt_slice_chk:3 rt_str_range_to_str:3 rt_str_range_to_sym:3 rt_sha256_blocks_shani:3 rt_sha1_blocks_shani:3 rt_str_range_eq:4 rt_unwind_return:1 rt_u64_to_val:1 rt_val_to_i64:1 rt_val_to_raw_i64:1 rt_vref_f64s:2 rt_vref_i64s:2 rt_x64_detect_avx2_fma:0 rt_x64_detect_avx512vl_dq:0 rt_x64_detect_sse41:0 rt_x64_detect_sha_ni:0 "))
 
 ;;; ============================================================================
 ;;; 2. Registers, Locations, Frame Layout & Temp-Save Helpers
@@ -458230,16 +457992,7 @@ gI U2 ^ !gI0 xA8w
 
 ;; True when `op` is in the strict positive freestanding AIR-L ALU/bit/cmp/ptr/mem/atomic/fence allowlist.
 (def- xa-fs-air-op-base-p (op)
-  (or (equal op "l.add") (equal op "l.sub") (equal op "l.mul") (equal op "l.umulh") (equal op "l.mulh")
-      (equal op "l.neg") (equal op "l.and") (equal op "l.or") (equal op "l.xor") (equal op "l.not")
-      (equal op "l.shl") (equal op "l.shr") (equal op "l.sar") (equal op "l.ctz") (equal op "l.clz")
-      (equal op "l.bswap") (equal op "l.zext") (equal op "l.sext") (equal op "l.trunc")
-      (equal op "l.eq") (equal op "l.ne") (equal op "l.lt") (equal op "l.le") (equal op "l.gt") (equal op "l.ge")
-      (equal op "l.ult") (equal op "l.ule") (equal op "l.ugt") (equal op "l.uge") (equal op "l.select")
-      (equal op "l.i64.to.ptr") (equal op "l.ptr.to.i64") (equal op "l.ptr.add")
-      (equal op "l.load") (equal op "l.load.imm") (equal op "l.loadx") (equal op "l.store") (equal op "l.storex")
-      (equal op "l.load.vol") (equal op "l.store.vol") (equal op "l.load.acq") (equal op "l.store.rel")
-      (equal op "l.cas") (equal op "l.xadd") (equal op "l.fence")))
+  (xa-set-has op " l.add l.sub l.mul l.umulh l.mulh l.neg l.and l.or l.xor l.not l.shl l.shr l.sar l.ctz l.clz l.bswap l.zext l.sext l.trunc l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge l.select l.i64.to.ptr l.ptr.to.i64 l.ptr.add l.load l.load.imm l.loadx l.store l.storex l.load.vol l.store.vol l.load.acq l.store.rel l.cas l.xadd l.fence "))
 
 ;; Audit one `l.isa` instruction against `--allow-priv-isa`, target ISA, and AArch64 sysreg allowlist + direction.
 (def- xa-fs-audit-lisa (ins fn-nm isa allow-priv-p)
@@ -459630,37 +459383,11 @@ gI U2 ^ !gI0 xA8w
 
 ;; True when `s` is a C99 or C++20 reserved keyword.
 (def- xa-fs-c-keyword-p (s)
-  (xa-air-dual-str-mem-p s
-    '("alignas" "alignof" "and" "and_eq" "asm" "auto" "bitand" "bitor" "bool" "break" "case" "catch"
-      "char" "char8_t" "char16_t" "char32_t" "class" "compl" "concept" "const" "consteval" "constexpr"
-      "constinit" "const_cast" "continue" "co_await" "co_return" "co_yield" "decltype" "default" "delete"
-      "do" "double" "dynamic_cast" "else" "enum" "explicit" "export" "extern" "false" "float" "for"
-      "friend" "goto" "if" "inline" "int" "long" "mutable" "namespace" "new" "noexcept" "not" "not_eq"
-      "nullptr" "operator" "or" "or_eq" "private" "protected" "public" "register" "reinterpret_cast"
-      "requires" "restrict" "return" "short" "signed" "sizeof" "static" "static_assert" "static_cast"
-      "struct" "switch" "template" "this" "thread_local" "throw" "true" "try" "typedef" "typeid"
-      "typename" "union" "unsigned" "using" "virtual" "void" "volatile" "wchar_t" "while" "xor"
-      "xor_eq" "typeof" "typeof_unqual" "_Bool" "_Complex" "_Imaginary")))
+  (xa-set-has s " alignas alignof and and_eq asm auto bitand bitor bool break case catch char char8_t char16_t char32_t class compl concept const consteval constexpr constinit const_cast continue co_await co_return co_yield decltype default delete do double dynamic_cast else enum explicit export extern false float for friend goto if inline int long mutable namespace new noexcept not not_eq nullptr operator or or_eq private protected public register reinterpret_cast requires restrict return short signed sizeof static static_assert static_cast struct switch template this thread_local throw true try typedef typeid typename union unsigned using virtual void volatile wchar_t while xor xor_eq typeof typeof_unqual _Bool _Complex _Imaginary "))
 
 ;; True when `s` collides with a standard `<stdint.h>` typedef or macro name.
 (def- xa-fs-stdint-ident-p (s)
-  (xa-air-dual-str-mem-p s
-    '("int8_t" "int16_t" "int32_t" "int64_t" "uint8_t" "uint16_t" "uint32_t" "uint64_t"
-      "intptr_t" "uintptr_t" "intmax_t" "uintmax_t" "int_least8_t" "int_least16_t" "int_least32_t"
-      "int_least64_t" "uint_least8_t" "uint_least16_t" "uint_least32_t" "uint_least64_t"
-      "int_fast8_t" "int_fast16_t" "int_fast32_t" "int_fast64_t" "uint_fast8_t" "uint_fast16_t"
-      "uint_fast32_t" "uint_fast64_t" "INT8_MIN" "INT16_MIN" "INT32_MIN" "INT64_MIN"
-      "INT8_MAX" "INT16_MAX" "INT32_MAX" "INT64_MAX" "UINT8_MAX" "UINT16_MAX" "UINT32_MAX" "UINT64_MAX"
-      "INT_LEAST8_MIN" "INT_LEAST16_MIN" "INT_LEAST32_MIN" "INT_LEAST64_MIN"
-      "INT_LEAST8_MAX" "INT_LEAST16_MAX" "INT_LEAST32_MAX" "INT_LEAST64_MAX"
-      "UINT_LEAST8_MAX" "UINT_LEAST16_MAX" "UINT_LEAST32_MAX" "UINT_LEAST64_MAX"
-      "INT_FAST8_MIN" "INT_FAST16_MIN" "INT_FAST32_MIN" "INT_FAST64_MIN"
-      "INT_FAST8_MAX" "INT_FAST16_MAX" "INT_FAST32_MAX" "INT_FAST64_MAX"
-      "UINT_FAST8_MAX" "UINT_FAST16_MAX" "UINT_FAST32_MAX" "UINT_FAST64_MAX"
-      "INTPTR_MIN" "INTPTR_MAX" "UINTPTR_MAX" "INTMAX_MIN" "INTMAX_MAX" "UINTMAX_MAX"
-      "PTRDIFF_MIN" "PTRDIFF_MAX" "SIZE_MAX" "WCHAR_MIN" "WCHAR_MAX" "WINT_MIN" "WINT_MAX"
-      "SIG_ATOMIC_MIN" "SIG_ATOMIC_MAX" "INT8_C" "INT16_C" "INT32_C" "INT64_C"
-      "UINT8_C" "UINT16_C" "UINT32_C" "UINT64_C" "INTMAX_C" "UINTMAX_C")))
+  (xa-set-has s " int8_t int16_t int32_t int64_t uint8_t uint16_t uint32_t uint64_t intptr_t uintptr_t intmax_t uintmax_t int_least8_t int_least16_t int_least32_t int_least64_t uint_least8_t uint_least16_t uint_least32_t uint_least64_t int_fast8_t int_fast16_t int_fast32_t int_fast64_t uint_fast8_t uint_fast16_t uint_fast32_t uint_fast64_t INT8_MIN INT16_MIN INT32_MIN INT64_MIN INT8_MAX INT16_MAX INT32_MAX INT64_MAX UINT8_MAX UINT16_MAX UINT32_MAX UINT64_MAX INT_LEAST8_MIN INT_LEAST16_MIN INT_LEAST32_MIN INT_LEAST64_MIN INT_LEAST8_MAX INT_LEAST16_MAX INT_LEAST32_MAX INT_LEAST64_MAX UINT_LEAST8_MAX UINT_LEAST16_MAX UINT_LEAST32_MAX UINT_LEAST64_MAX INT_FAST8_MIN INT_FAST16_MIN INT_FAST32_MIN INT_FAST64_MIN INT_FAST8_MAX INT_FAST16_MAX INT_FAST32_MAX INT_FAST64_MAX UINT_FAST8_MAX UINT_FAST16_MAX UINT_FAST32_MAX UINT_FAST64_MAX INTPTR_MIN INTPTR_MAX UINTPTR_MAX INTMAX_MIN INTMAX_MAX UINTMAX_MAX PTRDIFF_MIN PTRDIFF_MAX SIZE_MAX WCHAR_MIN WCHAR_MAX WINT_MIN WINT_MAX SIG_ATOMIC_MIN SIG_ATOMIC_MAX INT8_C INT16_C INT32_C INT64_C UINT8_C UINT16_C UINT32_C UINT64_C INTMAX_C UINTMAX_C "))
 
 ;; Convert ASCII lowercase letters in `s` to uppercase for case-insensitive macro/header collision checks.
 (def- xa-fs-upcase-loop (s i n acc)

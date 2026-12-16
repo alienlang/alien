@@ -1449,9 +1449,17 @@ private fun xatSlTake(xs: Any?, k: Any?, acc: Any?): Any? {
     }
 }
 
-// Report whether a path names a generated compiler source exempt from the size policy.
+// Report whether a path names a generator-owned compiler source exempt from the size policy
+// (exact 7-shard manifest matching tests/run_air_m4b_gen_templates.aln and tools/scripts/perf_guard/formats.aln).
 private fun xatSlGeneratedP(p: Any?): Any? {
-    return (p == "src/xa_compiler_all.aln" || (xatStartswith(p, "src/xa_air_rt_x64_tmpl_")) != null)
+    return (p == "src/xa_compiler_all.aln" ||
+        p == "src/xa_air_rt_x64_tmpl_core.aln" ||
+        p == "src/xa_air_rt_x64_tmpl_num.aln" ||
+        p == "src/xa_air_rt_x64_tmpl_data.aln" ||
+        p == "src/xa_air_rt_x64_tmpl_sys.aln" ||
+        p == "src/xa_air_rt_x64_tmpl_sb.aln" ||
+        p == "src/xa_air_rt_x64_tmpl_par.aln" ||
+        p == "src/xa_air_rt_x64_tmpl_pal.aln")
 }
 
 // Split entries into `prefix/name` `.aln` files (minus generated ones) and visible subdirectories that are not symlinks.

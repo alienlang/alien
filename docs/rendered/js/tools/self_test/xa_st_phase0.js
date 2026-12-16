@@ -1427,10 +1427,31 @@ function xatSlTake(xs, k, acc) {
   }
 }
 
-/** Report whether a path names a generated compiler source exempt from the size policy. */
+/**
+ * Report whether a path names a generator-owned compiler source exempt from the size policy
+ * (exact 7-shard manifest matching tests/run_air_m4b_gen_templates.aln and tools/scripts/perf_guard/formats.aln).
+ */
 // local
 function xatSlGeneratedP(p) {
-  return (al_equal(p, "src/xa_compiler_all.aln") ? true : xatStartswith(p, "src/xa_air_rt_x64_tmpl_"));
+  return (
+    al_equal(p, "src/xa_compiler_all.aln") ||
+    (
+      al_equal(p, "src/xa_air_rt_x64_tmpl_core.aln") ||
+      (
+        al_equal(p, "src/xa_air_rt_x64_tmpl_num.aln") ||
+        (
+          al_equal(p, "src/xa_air_rt_x64_tmpl_data.aln") ||
+          (
+            al_equal(p, "src/xa_air_rt_x64_tmpl_sys.aln") ||
+            (
+              al_equal(p, "src/xa_air_rt_x64_tmpl_sb.aln") ||
+              (al_equal(p, "src/xa_air_rt_x64_tmpl_par.aln") || al_equal(p, "src/xa_air_rt_x64_tmpl_pal.aln"))
+            )
+          )
+        )
+      )
+    )
+  );
 }
 
 /** Split entries into `prefix/name` `.aln` files (minus generated ones) and visible subdirectories that are not symlinks. */
