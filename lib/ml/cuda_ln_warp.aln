@@ -1457,7 +1457,7 @@
   ;; CR16-W6 Warp-Per-Row (G=32) single-pass register-cached LayerNorm for cols in {128, 256, 384, 512}
   ;; ---------------------------------------------------------------------------
   ;; 8 warps / CTA (256 threads = 8 rows / CTA), 1 full warp per row. Each lane holds M/2 v4.u32 + (M%2) v2.u32
-  ;; words (M = cols / 128), zero column predication, hoisted w/b, plain ld.global on x, st.global.cs on y;
+  ;; words (M = cols / 128), zero column predication, hoisted w/b, ld.global.nc.L2::256B on x, st.global.cs on y;
   ;; 48 regs on sm_80 (39 on sm_86/90/100) c384, 0 spills.
 
   ;; True when the warp-per-row (G=32) PTX LayerNorm serves (dt, cols).
@@ -1586,7 +1586,7 @@
               (_cu/ins "add.u32 %r20, %r8, %r2") (_cu/ins "setp.lt.u32 %p1, %r20, %r100")
               (_cu/ins "@!%p1 bra L_end")
               (_cu/ins "mul.wide.u32 %rd20, %r20, %r10") (_cu/ins "add.u64 %rd20, %rd20, %rd1"))
-        (ln-pk-warp-vload "%rd20" 0 nv4 nv2 "ld.global" "")
+        (ln-pk-warp-vload "%rd20" 0 nv4 nv2 "ld.global.nc.L2::256B" "")
         (ln-pk-warp-body dt nw pre-silu)
         (ln-pk-warp-vstore 64 nv4 nv2)
         (list (_cu/ins "add.u32 %r8, %r8, %r9") (_cu/ins "bra L_top"))
