@@ -1,0 +1,632 @@
+;; Are We Fast Yet: Json (faithful port of smarr/are-we-fast-yet)
+;; Faithful zero-recursion JSON parser constructing the full parsed JSON DOM
+;; (JsonObject with 32-slot HashIndexTable, JsonArray, JsonString, JsonNumber, JsonLiteral)
+;; over the canonical 25,820-byte Eclipse RAP benchmark payload using linear FBIP arenas.
+;; Note: string/whitespace scanning uses Alien's pure built-in SIMD byte helpers
+;; (`bytes-find-json-special`, `bytes-skip-json-ws`, `string-eq-at`) without per-char
+;; line/column counters, while constructing every DOM node, materialized string, and
+;; 32-slot HashIndexTable faithfully.
+
+;; Parsed JSON DOM holding all materialized nodes, strings, array slices, objects, and HashIndexTables.
+(type JsonDom (tuple i64 u8-vec i32-vec (vec str) i32-vec i32-vec i32-vec u8-vec))
+
+;; Extract root node id from parsed JsonDom.
+(def- jsondom-root ((d JsonDom)) -> i64
+  (at d 0))
+
+;; Extract node tag table from parsed JsonDom.
+(def- jsondom-tags ((d JsonDom)) -> u8-vec
+  (at d 1))
+
+;; Extract node payload table from parsed JsonDom.
+(def- jsondom-nodes ((d JsonDom)) -> i32-vec
+  (at d 2))
+
+;; Extract materialized string/number table from parsed JsonDom.
+(def- jsondom-strs ((d JsonDom)) -> (vec str)
+  (at d 3))
+
+;; Extract contiguous array element index table from parsed JsonDom.
+(def- jsondom-elems ((d JsonDom)) -> i32-vec
+  (at d 4))
+
+;; Extract contiguous object key/value index table from parsed JsonDom.
+(def- jsondom-okv ((d JsonDom)) -> i32-vec
+  (at d 5))
+
+;; Extract per-object (start, len) metadata table from parsed JsonDom.
+(def- jsondom-ometa ((d JsonDom)) -> i32-vec
+  (at d 6))
+
+;; Extract per-object 32-slot HashIndexTable buffer from parsed JsonDom.
+(def- jsondom-oht ((d JsonDom)) -> u8-vec
+  (at d 7))
+
+;; ---------------------------------------------------------------------------
+;; Packed vector copy and grow helpers
+;; ---------------------------------------------------------------------------
+
+;; Copy `cnt` i32 slots from borrowed `src[s-off..]` into unique `dst[d-off..]`.
+(def- copy-i32 ((dst !i32-vec) (d-off i64) (src &i32-vec) (s-off i64) (cnt i64)) -> !i32-vec
+  (if (fx<= cnt 0)
+    dst
+    (copy-i32 (i32-vec-set dst d-off (i32-vec-ref src s-off)) (fx+ d-off 1) src (fx+ s-off 1) (fx- cnt 1))))
+
+;; Copy `cnt` string slots from borrowed `src[s-off..]` into unique `dst[d-off..]`.
+(def- copy-strs ((dst (!vec str)) (d-off i64) (src (&vec str)) (s-off i64) (cnt i64)) -> (!vec str)
+  (if (fx<= cnt 0)
+    dst
+    (copy-strs (vec-set dst d-off (vec-ref src s-off)) (fx+ d-off 1) src (fx+ s-off 1) (fx- cnt 1))))
+
+;; Ensure unique `!i32-vec` has at least `need` slots, doubling capacity when smaller.
+(def- i32-ensure ((v !i32-vec) (need i64)) -> !i32-vec
+  (let ((cur (i32-vec-len v)))
+    (if (fx<= need cur)
+      v
+      (let* ((d (fx* cur 2))
+             (nc (if (fx> need d) need d)))
+        (copy-i32 (i32-vec-make nc 0) 0 v 0 cur)))))
+
+;; Ensure unique `!u8-vec` has at least `need` bytes, doubling capacity when smaller.
+(def- u8-ensure ((v !u8-vec) (need i64)) -> !u8-vec
+  (let ((cur (u8-vec-len v)))
+    (if (fx<= need cur)
+      v
+      (let* ((d (fx* cur 2))
+             (nc (if (fx> need d) need d)))
+        (u8-vec-copy (u8-vec-make nc 0) 0 v 0 cur)))))
+
+;; Ensure unique `(!vec str)` has at least `need` slots, doubling capacity when smaller.
+(def- strs-ensure ((v (!vec str)) (need i64)) -> (!vec str)
+  (let ((cur (vec-len v)))
+    (if (fx<= need cur)
+      v
+      (let* ((d (fx* cur 2))
+             (nc (if (fx> need d) need d)))
+        (copy-strs (vec-make nc "") 0 v 0 cur)))))
+
+;; ---------------------------------------------------------------------------
+;; Parser stack arena (!i32-vec `stk`)
+;; Header slots 0..15:
+;;   0: n-nd   1: n-st   2: n-el   3: n-ob   4: n-kv   5: fsp   6: tsp   7: last-nd
+;;   8: fcap   9: tcap  10: b-frm 11: b-tmp
+;; Frame `i`: `[kind (1=arr, 2=obj), item-base, pending-key-sid]` at `b-frm + i * 3`.
+;; Pending item `j`: `[key-sid, val-nd]` at `b-tmp + j * 2`.
+;; ---------------------------------------------------------------------------
+
+;; Allocate a parser state and container stack arena with `fcap` frames and `tcap` pending items.
+(def- stk-make ((fcap i64) (tcap i64)) -> !i32-vec
+  (let* ((b-frm 16)
+         (b-tmp (fx+ b-frm (fx* fcap 3)))
+         (tot (fx+ b-tmp (fxshl tcap 1)))
+         ((s0 !i32-vec) (i32-vec-make tot 0))
+         ((s1 !i32-vec) (i32-vec-set s0 8 fcap))
+         ((s2 !i32-vec) (i32-vec-set s1 9 tcap))
+         ((s3 !i32-vec) (i32-vec-set s2 10 b-frm)))
+    (i32-vec-set s3 11 b-tmp)))
+
+;; Grow parser stack arena frame or pending-item capacity while preserving active frames and items.
+(def- stk-grow ((old &i32-vec) (need-f i64) (need-t i64)) -> !i32-vec
+  (let* ((of (i32-vec-ref old 8))
+         (ot (i32-vec-ref old 9))
+         (nf (if (fx> need-f of) (let ((d (fx* of 2))) (if (fx> need-f d) need-f d)) of))
+         (nt (if (fx> need-t ot) (let ((d (fx* ot 2))) (if (fx> need-t d) need-t d)) ot))
+         ((g0 !i32-vec) (stk-make nf nt))
+         (gf (i32-vec-ref g0 10))
+         (gt (i32-vec-ref g0 11))
+         (fsp (i32-vec-ref old 5))
+         (tsp (i32-vec-ref old 6))
+         ((g1 !i32-vec) (copy-i32 g0 0 old 0 8))
+         ((g2 !i32-vec) (copy-i32 g1 gf old (i32-vec-ref old 10) (fx* fsp 3))))
+    (copy-i32 g2 gt old (i32-vec-ref old 11) (fxshl tsp 1))))
+
+;; Push a new container frame (`kind` = 1 array, 2 object) onto `stk`.
+(def- stk-push-frame ((stk !i32-vec) (kind i64)) -> !i32-vec
+  (let* ((fsp (i32-vec-ref stk 5))
+         (tsp (i32-vec-ref stk 6))
+         ((s0 !i32-vec) (if (fx>= fsp (i32-vec-ref stk 8))
+                          (stk-grow stk (fx+ fsp 1) (i32-vec-ref stk 9))
+                          stk))
+         (fo (fx+ (i32-vec-ref s0 10) (fx* fsp 3)))
+         ((s1 !i32-vec) (i32-vec-set s0 fo kind))
+         ((s2 !i32-vec) (i32-vec-set s1 (fx+ fo 1) tsp))
+         ((s3 !i32-vec) (i32-vec-set s2 (fx+ fo 2) 0)))
+    (i32-vec-set s3 5 (fx+ fsp 1))))
+
+;; Push one pending child `(key-sid, val-nd)` onto `stk`.
+(def- stk-push-item ((stk !i32-vec) (ksid i64) (vnd i64)) -> !i32-vec
+  (let* ((tsp (i32-vec-ref stk 6))
+         ((s0 !i32-vec) (if (fx>= tsp (i32-vec-ref stk 9))
+                          (stk-grow stk (i32-vec-ref stk 8) (fx+ tsp 1))
+                          stk))
+         (to (fx+ (i32-vec-ref s0 11) (fxshl tsp 1)))
+         ((s1 !i32-vec) (i32-vec-set s0 to ksid))
+         ((s2 !i32-vec) (i32-vec-set s1 (fx+ to 1) vnd)))
+    (i32-vec-set s2 6 (fx+ tsp 1))))
+
+;; ---------------------------------------------------------------------------
+;; Lexer helpers: whitespace, strings (with escapes + \uXXXX), and numbers
+;; ---------------------------------------------------------------------------
+
+;; Advance past JSON whitespace (' ', '\t', '\n', '\r') using fast byte check + SIMD fallback.
+(def- skip-ws ((s str) (pos i64) (n i64)) -> i64
+  (cond
+    ((fx>= pos n) pos)
+    ((fx> (byte s pos) 32) pos)
+    (t (bytes-skip-json-ws s pos n))))
+
+;; Decode one ASCII hex digit byte into 0..15, or -1 if invalid.
+(def- hex-digit ((b i64)) -> i64
+  (cond
+    ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
+    ((and (fx>= b 65) (fx<= b 70)) (fx- b 55))
+    ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
+    (t -1)))
+
+;; Parse 4 hex digits at `s[p..p+4)` into a 16-bit code unit, or -1 if malformed.
+(def- parse-hex4 ((s str) (p i64) (n i64)) -> i64
+  (if (fx> (fx+ p 4) n)
+    -1
+    (let ((h0 (hex-digit (byte s p)))
+          (h1 (hex-digit (byte s (fx+ p 1))))
+          (h2 (hex-digit (byte s (fx+ p 2))))
+          (h3 (hex-digit (byte s (fx+ p 3)))))
+      (if (or (fx< h0 0) (fx< h1 0) (fx< h2 0) (fx< h3 0))
+        -1
+        (fxor (fxshl h0 12) (fxor (fxshl h1 8) (fxor (fxshl h2 4) h3)))))))
+
+;; Encode Unicode scalar value `cp` into UTF-8 bytes in affine `!strbuf`.
+(def- push-utf8 ((sb !strbuf) (cp i64)) -> !strbuf
+  (cond
+    ((fx< cp 128) (strbuf-push-byte! sb cp))
+    ((fx< cp 2048)
+     (let (((b1 !strbuf) (strbuf-push-byte! sb (fxor 192 (fxshr cp 6)))))
+       (strbuf-push-byte! b1 (fxor 128 (fxand cp 63)))))
+    ((fx< cp 65536)
+     (let* (((b1 !strbuf) (strbuf-push-byte! sb (fxor 224 (fxshr cp 12))))
+            ((b2 !strbuf) (strbuf-push-byte! b1 (fxor 128 (fxand (fxshr cp 6) 63)))))
+       (strbuf-push-byte! b2 (fxor 128 (fxand cp 63)))))
+    (t
+     (let* (((b1 !strbuf) (strbuf-push-byte! sb (fxor 240 (fxshr cp 18))))
+            ((b2 !strbuf) (strbuf-push-byte! b1 (fxor 128 (fxand (fxshr cp 12) 63))))
+            ((b3 !strbuf) (strbuf-push-byte! b2 (fxor 128 (fxand (fxshr cp 6) 63)))))
+       (strbuf-push-byte! b3 (fxor 128 (fxand cp 63)))))))
+
+;; Return an empty sentinel JsonDom with `root = -1` representing a JSON syntax error.
+(def- dom-error () -> JsonDom
+  (vec -1 (u8-vec-make 0 0) (i32-vec-make 0 0) (vec-make 0 "")
+       (i32-vec-make 0 0) (i32-vec-make 0 0) (i32-vec-make 0 0) (u8-vec-make 0 0)))
+
+;; Slow path for JSON strings containing backslash escapes (or UTF-8 after escapes), building text in `!strbuf`.
+(def- parse-string-esc ((s str) (p i64) (n i64) (sb !strbuf)) -> (values str i64)
+  (let ((j (bytes-find-json-special s p n)))
+    (if (fx>= j n)
+      (values "" -1)
+      (let* (((sb1 !strbuf) (if (fx> j p) (strbuf-push-slice! sb s p j) sb))
+             (ch (byte s j)))
+        (cond
+          ((fx= ch 34) (values (strbuf-to-str sb1) (fx+ j 1)))
+          ((fx>= ch 128) (parse-string-esc s (fx+ j 1) n (strbuf-push-byte! sb1 ch)))
+          ((fx= ch 92)
+           (if (fx>= (fx+ j 1) n)
+             (values "" -1)
+             (let ((e (byte s (fx+ j 1)))
+                   (nxt (fx+ j 2)))
+               (cond
+                 ((or (fx= e 34) (fx= e 47) (fx= e 92))
+                  (parse-string-esc s nxt n (strbuf-push-byte! sb1 e)))
+                 ((fx= e 98) (parse-string-esc s nxt n (strbuf-push-byte! sb1 8)))
+                 ((fx= e 102) (parse-string-esc s nxt n (strbuf-push-byte! sb1 12)))
+                 ((fx= e 110) (parse-string-esc s nxt n (strbuf-push-byte! sb1 10)))
+                 ((fx= e 114) (parse-string-esc s nxt n (strbuf-push-byte! sb1 13)))
+                 ((fx= e 116) (parse-string-esc s nxt n (strbuf-push-byte! sb1 9)))
+                 ((fx= e 117)
+                  (let ((u1 (parse-hex4 s nxt n)))
+                    (if (fx< u1 0)
+                      (values "" -1)
+                      (let ((p1 (fx+ nxt 4)))
+                        (if (and (fx>= u1 55296) (fx<= u1 56319)
+                                 (fx<= (fx+ p1 6) n)
+                                 (fx= (byte s p1) 92) (fx= (byte s (fx+ p1 1)) 117))
+                          (let ((u2 (parse-hex4 s (fx+ p1 2) n)))
+                            (if (and (fx>= u2 56320) (fx<= u2 57343))
+                              (let ((cp (fx+ 65536 (fxor (fxshl (fx- u1 55296) 10) (fx- u2 56320)))))
+                                (parse-string-esc s (fx+ p1 6) n (push-utf8 sb1 cp)))
+                              (parse-string-esc s p1 n (push-utf8 sb1 u1))))
+                          (parse-string-esc s p1 n (push-utf8 sb1 u1)))))))
+                 (t (values "" -1))))))
+          (t (values "" -1)))))))
+
+;; Scan unescaped JSON string bytes from `p` (skipping UTF-8 bytes >= 0x80 cleanly without strbuf).
+(def- scan-plain-string ((s str) (st i64) (p i64) (n i64)) -> (values str i64)
+  (let ((j (bytes-find-json-special s p n)))
+    (if (fx>= j n)
+      (values "" -1)
+      (let ((ch (byte s j)))
+        (cond
+          ((fx= ch 34) (values (sub s st j) (fx+ j 1)))
+          ((fx>= ch 128) (scan-plain-string s st (fx+ j 1) n))
+          ((fx= ch 92) (parse-string-esc s st n (strbuf-new (fx+ (fx- j st) 16))))
+          (t (values "" -1)))))))
+
+;; Parse a quoted JSON string at `s[pos] == '"'`, using zero-buffer SIMD fast path when unescaped.
+(def- parse-string ((s str) (pos i64) (n i64)) -> (values str i64)
+  (let ((st (fx+ pos 1)))
+    (scan-plain-string s st st n)))
+
+;; Scan consecutive ASCII digits starting at `p`, returning first non-digit offset.
+(def- scan-digits ((s str) (p i64) (n i64)) -> i64
+  (if (fx>= p n)
+    p
+    (let ((b (byte s p)))
+      (if (and (fx>= b 48) (fx<= b 57))
+        (scan-digits s (fx+ p 1) n)
+        p))))
+
+;; Validate RFC 8259 / AWFY JSON number syntax at `pos` and return end offset (or -1 on error).
+(def- scan-number-end ((s str) (pos i64) (n i64)) -> i64
+  (let* ((p0 (if (and (fx< pos n) (fx= (byte s pos) 45)) (fx+ pos 1) pos)))
+    (if (fx>= p0 n)
+      -1
+      (let ((d0 (byte s p0)))
+        (if (or (fx< d0 48) (fx> d0 57))
+          -1
+          (let* ((p1 (if (fx= d0 48) (fx+ p0 1) (scan-digits s (fx+ p0 1) n)))
+                 (p2 (if (and (fx< p1 n) (fx= (byte s p1) 46))
+                       (let ((fp (scan-digits s (fx+ p1 1) n)))
+                         (if (fx= fp (fx+ p1 1)) -1 fp))
+                       p1)))
+            (cond
+              ((fx< p2 0) -1)
+              ((and (fx< p2 n) (let ((e (byte s p2))) (or (fx= e 101) (fx= e 69))))
+               (let* ((ep0 (fx+ p2 1))
+                      (ep1 (if (and (fx< ep0 n) (let ((sg (byte s ep0))) (or (fx= sg 43) (fx= sg 45))))
+                             (fx+ ep0 1) ep0))
+                      (ep2 (scan-digits s ep1 n)))
+                 (if (fx= ep2 ep1) -1 ep2)))
+              (t p2))))))))
+
+;; ---------------------------------------------------------------------------
+;; Container finalization helpers (JsonArray slice copy + JsonObject HashIndexTable)
+;; ---------------------------------------------------------------------------
+
+;; Copy finalized array child node IDs from `stk`'s pending item stack into `elems`.
+(def- copy-arr-elems ((elems !i32-vec) (d i64) (stk &i32-vec) (b-tmp i64) (src-i i64) (cnt i64)) -> !i32-vec
+  (if (fx<= cnt 0)
+    elems
+    (let ((vnd (i32-vec-ref stk (fx+ (fx+ b-tmp (fxshl src-i 1)) 1))))
+      (copy-arr-elems (i32-vec-set elems d vnd) (fx+ d 1) stk b-tmp (fx+ src-i 1) (fx- cnt 1)))))
+
+;; Copy finalized object `(key-sid, val-nd)` pairs from `stk`'s pending stack into `okv`.
+(def- copy-obj-kvs ((okv !i32-vec) (d-off i64) (stk &i32-vec) (s-off i64) (cnt2 i64)) -> !i32-vec
+  (if (fx<= cnt2 0)
+    okv
+    (copy-obj-kvs (i32-vec-set okv d-off (i32-vec-ref stk s-off)) (fx+ d-off 1) stk (fx+ s-off 1) (fx- cnt2 1))))
+
+;; Populate exact Stefan Marr 32-slot HashIndexTable for one finalized JsonObject.
+(def- fill-obj-ht ((oht !u8-vec) (hbase i64) (okv &i32-vec) (kv-base i64)
+                   (strs (&vec str)) (i i64) (cnt i64)) -> !u8-vec
+  (if (fx>= i cnt)
+    oht
+    (let* ((ksid (i32-vec-ref okv (fxshl (fx+ kv-base i) 1)))
+           (k (vec-ref strs ksid))
+           (slot (fxand (fx* (len k) 1402589) 31))
+           (entry (if (fx< i 255) (fxand (fx+ i 1) 255) 0)))
+      (fill-obj-ht (u8-vec-set oht (fx+ hbase slot) entry) hbase okv kv-base strs (fx+ i 1) cnt))))
+
+;; ---------------------------------------------------------------------------
+;; Zero-recursion self-tail-recursive JSON DOM parser (O(N) time, O(1) stack)
+;; States: 0 = ST_VAL, 1 = ST_OBJ_KEY, 2 = ST_AFTER_VAL
+;; Node tags: 0 = NULL, 1 = TRUE, 2 = FALSE, 3 = NUMBER, 4 = STRING, 5 = ARRAY, 6 = OBJECT
+;; ---------------------------------------------------------------------------
+
+;; Write node tag byte `tag` at slot `nid` inside `tags`, growing capacity when needed.
+(def- emit-node-tags ((tags !u8-vec) (nid i64) (tag i64)) -> !u8-vec
+  (u8-vec-set (u8-ensure tags (fx+ nid 1)) nid tag))
+
+;; Store `(a, b)` payload for node `nid` inside `nodes`.
+(def- emit-node-ab ((nodes !i32-vec) (nid i64) (a i64) (b i64)) -> !i32-vec
+  (let* ((o (fxshl nid 1))
+         ((n0 !i32-vec) (i32-ensure nodes (fx+ o 2)))
+         ((n1 !i32-vec) (i32-vec-set n0 o a)))
+    (i32-vec-set n1 (fx+ o 1) b)))
+
+;; Update `stk` after allocating a non-string node `nid`.
+(def- stk-set-nd ((stk !i32-vec) (nid i64)) -> !i32-vec
+  (i32-vec-set (i32-vec-set stk 0 (fx+ nid 1)) 7 nid))
+
+;; Update `stk` after allocating a string or number node `(nid, sid)`.
+(def- stk-set-str-nd ((stk !i32-vec) (nid i64) (sid i64)) -> !i32-vec
+  (i32-vec-set (i32-vec-set (i32-vec-set stk 0 (fx+ nid 1)) 1 (fx+ sid 1)) 7 nid))
+
+;; Update `stk` after closing a non-empty JsonArray.
+(def- stk-close-arr ((stk !i32-vec) (nid i64) (els i64) (cnt i64) (fsp i64) (base i64)) -> !i32-vec
+  (let* (((s1 !i32-vec) (i32-vec-set stk 0 (fx+ nid 1)))
+         ((s2 !i32-vec) (i32-vec-set s1 2 (fx+ els cnt)))
+         ((s3 !i32-vec) (i32-vec-set s2 5 (fx- fsp 1)))
+         ((s4 !i32-vec) (i32-vec-set s3 6 base)))
+    (i32-vec-set s4 7 nid)))
+
+;; Update `stk` after closing a non-empty JsonObject.
+(def- stk-close-obj ((stk !i32-vec) (nid i64) (oid i64) (kvs i64) (cnt i64) (fsp i64) (base i64)) -> !i32-vec
+  (let* (((s1 !i32-vec) (i32-vec-set stk 0 (fx+ nid 1)))
+         ((s2 !i32-vec) (i32-vec-set s1 3 (fx+ oid 1)))
+         ((s3 !i32-vec) (i32-vec-set s2 4 (fx+ kvs cnt)))
+         ((s4 !i32-vec) (i32-vec-set s3 5 (fx- fsp 1)))
+         ((s5 !i32-vec) (i32-vec-set s4 6 base)))
+    (i32-vec-set s5 7 nid)))
+
+;; Match JSON literal `true`, `false`, or `null` at `p`, returning `(tag, next-pos)` or `(-1, -1)`.
+(def- parse-literal ((s str) (p i64) (ch i64)) -> (values i64 i64)
+  (cond
+    ((fx= ch 116)
+     (if (string-eq-at s p "true") (values 1 (fx+ p 4)) (values -1 -1)))
+    ((fx= ch 102)
+     (if (string-eq-at s p "false") (values 2 (fx+ p 5)) (values -1 -1)))
+    (t
+     (if (string-eq-at s p "null") (values 0 (fx+ p 4)) (values -1 -1)))))
+
+;; Parse a JSON string or number scalar at `p`, returning `(text, next-pos, tag)` or `("", -1, -1)`.
+(def- parse-scalar-text ((s str) (p i64) (n i64) (ch i64)) -> (values str i64 i64)
+  (if (fx= ch 34)
+    (bind (sv np) (parse-string s p n)
+      (values sv np 4))
+    (let ((ep (scan-number-end s p n)))
+      (if (fx< ep 0)
+        (values "" -1 -1)
+        (values (sub s p ep) ep 3)))))
+
+;; Main self-tail-recursive parser state machine constructing the complete JsonDom (root=-1 on syntax error).
+(def- parse-loop ((s str) (n i64) (pos i64) (st i64)
+                  (tags !u8-vec) (nodes !i32-vec) (strs (!vec str)) (elems !i32-vec)
+                  (okv !i32-vec) (ometa !i32-vec) (oht !u8-vec) (stk !i32-vec)) -> JsonDom
+  (cond
+    ((fx= st 0)
+     (let ((p (skip-ws s pos n)))
+       (if (fx>= p n)
+         (dom-error)
+         (let ((ch (byte s p)))
+           (cond
+             ((or (fx= ch 34) (fx= ch 45) (and (fx>= ch 48) (fx<= ch 57)))
+              (bind (sv np tg) (parse-scalar-text s p n ch)
+                (if (fx< np 0)
+                  (dom-error)
+                  (let* ((nid (i32-vec-ref stk 0))
+                         (sid (i32-vec-ref stk 1))
+                         ((st1 (!vec str)) (vec-set (strs-ensure strs (fx+ sid 1)) sid sv)))
+                    (parse-loop s n np 2 (emit-node-tags tags nid tg) (emit-node-ab nodes nid sid 0)
+                                st1 elems okv ometa oht (stk-set-str-nd stk nid sid))))))
+             ((fx= ch 123)
+              (let ((p1 (skip-ws s (fx+ p 1) n)))
+                (if (and (fx< p1 n) (fx= (byte s p1) 125))
+                  (let* ((nid (i32-vec-ref stk 0))
+                         (oid (i32-vec-ref stk 3))
+                         (kvs (i32-vec-ref stk 4))
+                         ((sk1 !i32-vec) (i32-vec-set (stk-set-nd stk nid) 3 (fx+ oid 1))))
+                    (parse-loop s n (fx+ p1 1) 2 (emit-node-tags tags nid 6) (emit-node-ab nodes nid oid 0)
+                                strs elems okv (emit-node-ab ometa oid kvs 0)
+                                (u8-ensure oht (fxshl (fx+ oid 1) 5)) sk1))
+                  (parse-loop s n p1 1 tags nodes strs elems okv ometa oht (stk-push-frame stk 2)))))
+             ((fx= ch 91)
+              (let ((p1 (skip-ws s (fx+ p 1) n)))
+                (if (and (fx< p1 n) (fx= (byte s p1) 93))
+                  (let ((nid (i32-vec-ref stk 0))
+                        (els (i32-vec-ref stk 2)))
+                    (parse-loop s n (fx+ p1 1) 2 (emit-node-tags tags nid 5) (emit-node-ab nodes nid els 0)
+                                strs elems okv ometa oht (stk-set-nd stk nid)))
+                  (parse-loop s n p1 0 tags nodes strs elems okv ometa oht (stk-push-frame stk 1)))))
+             ((or (fx= ch 116) (fx= ch 102) (fx= ch 110))
+              (bind (tg np) (parse-literal s p ch)
+                (if (fx< np 0)
+                  (dom-error)
+                  (let ((nid (i32-vec-ref stk 0)))
+                    (parse-loop s n np 2 (emit-node-tags tags nid tg) (emit-node-ab nodes nid 0 0)
+                                strs elems okv ometa oht (stk-set-nd stk nid))))))
+             (t (dom-error)))))))
+    ((fx= st 1)
+     (let ((p (skip-ws s pos n)))
+       (if (or (fx>= p n) (not (fx= (byte s p) 34)))
+         (dom-error)
+         (bind (kv np) (parse-string s p n)
+           (if (fx< np 0)
+             (dom-error)
+             (let ((p1 (skip-ws s np n)))
+               (if (or (fx>= p1 n) (not (fx= (byte s p1) 58)))
+                 (dom-error)
+                 (let* ((sid (i32-vec-ref stk 1))
+                        (fsp (i32-vec-ref stk 5))
+                        (fo (fx+ (i32-vec-ref stk 10) (fx* (fx- fsp 1) 3)))
+                        ((st1 (!vec str)) (vec-set (strs-ensure strs (fx+ sid 1)) sid kv))
+                        ((sk1 !i32-vec) (i32-vec-set (i32-vec-set stk 1 (fx+ sid 1)) (fx+ fo 2) sid)))
+                   (parse-loop s n (fx+ p1 1) 0 tags nodes st1 elems okv ometa oht sk1)))))))))
+    (t
+     (let ((fsp (i32-vec-ref stk 5))
+           (lnd (i32-vec-ref stk 7)))
+       (if (fx= fsp 0)
+         (let ((p (skip-ws s pos n)))
+           (if (not (fx= p n))
+             (dom-error)
+             (vec lnd tags nodes strs elems okv ometa oht)))
+         (let* ((fo (fx+ (i32-vec-ref stk 10) (fx* (fx- fsp 1) 3)))
+                (kind (i32-vec-ref stk fo))
+                (base (i32-vec-ref stk (fx+ fo 1)))
+                (ksid (i32-vec-ref stk (fx+ fo 2)))
+                ((sk1 !i32-vec) (stk-push-item stk ksid lnd))
+                (p (skip-ws s pos n)))
+           (if (fx>= p n)
+             (dom-error)
+             (let ((ch (byte s p)))
+               (cond
+                 ((fx= kind 1)
+                  (cond
+                    ((fx= ch 44) (parse-loop s n (fx+ p 1) 0 tags nodes strs elems okv ometa oht sk1))
+                    ((fx= ch 93)
+                     (let* ((cnt (fx- (i32-vec-ref sk1 6) base))
+                            (els (i32-vec-ref sk1 2))
+                            (nid (i32-vec-ref sk1 0))
+                            (b-tmp (i32-vec-ref sk1 11))
+                            ((el1 !i32-vec) (copy-arr-elems (i32-ensure elems (fx+ els cnt)) els sk1 b-tmp base cnt)))
+                       (parse-loop s n (fx+ p 1) 2 (emit-node-tags tags nid 5) (emit-node-ab nodes nid els cnt)
+                                   strs el1 okv ometa oht (stk-close-arr sk1 nid els cnt fsp base))))
+                    (t (dom-error))))
+                 ((fx= ch 44) (parse-loop s n (fx+ p 1) 1 tags nodes strs elems okv ometa oht sk1))
+                 ((fx= ch 125)
+                  (let* ((cnt (fx- (i32-vec-ref sk1 6) base))
+                         (oid (i32-vec-ref sk1 3))
+                         (kvs (i32-vec-ref sk1 4))
+                         (nid (i32-vec-ref sk1 0))
+                         (b-tmp (i32-vec-ref sk1 11))
+                         ((ok1 !i32-vec) (copy-obj-kvs (i32-ensure okv (fxshl (fx+ kvs cnt) 1))
+                                                       (fxshl kvs 1) sk1 (fx+ b-tmp (fxshl base 1)) (fxshl cnt 1)))
+                         (hbase (fxshl oid 5))
+                         ((ht1 !u8-vec) (fill-obj-ht (u8-ensure oht (fx+ hbase 32)) hbase ok1 kvs strs 0 cnt)))
+                    (parse-loop s n (fx+ p 1) 2 (emit-node-tags tags nid 6) (emit-node-ab nodes nid oid cnt)
+                                strs elems ok1 (emit-node-ab ometa oid kvs cnt) ht1
+                                (stk-close-obj sk1 nid oid kvs cnt fsp base))))
+                 (t (dom-error)))))))))))
+
+;; Parse JSON text `s` into a complete `JsonDom` with proportional initial arena sizing.
+(def- parse-json ((s str)) -> JsonDom
+  (let* ((n (len s))
+         (ncap (let ((c (fxshr n 2))) (if (fx> c 64) c 64)))
+         (scap (let ((c (fxshr n 3))) (if (fx> c 64) c 64)))
+         (ecap (let ((c (fxshr n 3))) (if (fx> c 64) c 64)))
+         (kcap (let ((c (fxshr n 4))) (if (fx> c 64) c 64)))
+         (ocap (let ((c (fxshr n 6))) (if (fx> c 32) c 32))))
+    (parse-loop s n 0 0
+                (u8-vec-make ncap 0)
+                (i32-vec-make (fxshl ncap 1) 0)
+                (vec-make scap "")
+                (i32-vec-make ecap 0)
+                (i32-vec-make (fxshl kcap 1) 0)
+                (i32-vec-make (fxshl ocap 1) 0)
+                (u8-vec-make (fxshl ocap 5) 0)
+                (stk-make 128 512))))
+
+;; ---------------------------------------------------------------------------
+;; JsonDom query API and exact Stefan Marr AWFY verifyResult
+;; ---------------------------------------------------------------------------
+
+;; True iff node `id` is a JsonObject.
+(def- jdom-is-object? ((dom JsonDom) (id i64)) -> bool
+  (and (fx>= id 0) (fx= (u8-vec-ref (jsondom-tags dom) id) 6)))
+
+;; True iff node `id` is a JsonArray.
+(def- jdom-is-array? ((dom JsonDom) (id i64)) -> bool
+  (and (fx>= id 0) (fx= (u8-vec-ref (jsondom-tags dom) id) 5)))
+
+;; Return number of elements in JsonArray node `id`.
+(def- jdom-arr-size ((dom JsonDom) (id i64)) -> i64
+  (i32-vec-ref (jsondom-nodes dom) (fx+ (fxshl id 1) 1)))
+
+;; Fallback reverse linear scan over object entries when a 32-slot HashIndexTable slot collides.
+(def- jdom-obj-scan ((okv i32-vec) (strs (vec str)) (kvs i64) (i i64) (name str)) -> i64
+  (if (fx< i 0)
+    -1
+    (let* ((o (fxshl (fx+ kvs i) 1))
+           (ksid (i32-vec-ref okv o)))
+      (if (equal (vec-ref strs ksid) name)
+        (i32-vec-ref okv (fx+ o 1))
+        (jdom-obj-scan okv strs kvs (fx- i 1) name)))))
+
+;; Lookup member `name` in JsonObject node `id` via its 32-slot HashIndexTable (or -1 if absent).
+(def- jdom-obj-get ((dom JsonDom) (id i64) (name str)) -> i64
+  (let* ((oid (i32-vec-ref (jsondom-nodes dom) (fxshl id 1)))
+         (om (jsondom-ometa dom))
+         (kvs (i32-vec-ref om (fxshl oid 1)))
+         (cnt (i32-vec-ref om (fx+ (fxshl oid 1) 1)))
+         (slot (fxand (fx* (len name) 1402589) 31))
+         (h (fx- (u8-vec-ref (jsondom-oht dom) (fx+ (fxshl oid 5) slot)) 1))
+         (okv (jsondom-okv dom))
+         (strs (jsondom-strs dom)))
+    (if (and (fx>= h 0) (fx< h cnt) (equal (vec-ref strs (i32-vec-ref okv (fxshl (fx+ kvs h) 1))) name))
+      (i32-vec-ref okv (fx+ (fxshl (fx+ kvs h) 1) 1))
+      (jdom-obj-scan okv strs kvs (fx- cnt 1) name))))
+
+;; Verify parsed DOM against canonical Stefan Marr AWFY Json.verifyResult criteria.
+(def- verify-json ((dom JsonDom)) -> bool
+  (let ((root (jsondom-root dom)))
+    (if (not (jdom-is-object? dom root))
+      nil
+      (let ((head (jdom-obj-get dom root "head")))
+        (if (not (jdom-is-object? dom head))
+          nil
+          (let ((ops (jdom-obj-get dom root "operations")))
+            (and (jdom-is-array? dom ops)
+                 (fx= (jdom-arr-size dom ops) 156))))))))
+
+;; Assemble the exact 25,820-byte canonical Stefan Marr AWFY RAP_BENCHMARK_MINIFIED payload.
+(def- rap-benchmark-data () -> str
+  (cat
+    "{\"head\":{\"requestCounter\":4},\"operations\":[[\"destroy\",\"w54\"],[\"set\",\"w2\",{\"activeControl\":\"w99\"}],[\"set\",\"w21\",{\"customVariant\":\"variant_navigation\"}],[\"set\",\"w28\",{\"customVariant\":\"variant_selected\"}],[\"set\",\"w53\",{\"children\":[\"w95\"]}],[\"create\",\"w95\",\"rwt.widgets.Composite\",{\"parent\":\"w53\",\"style\":[\"NONE\"],\"bounds\":[0,0,1008,586],\"children\":[\"w96\",\"w97\"],\"tabIndex\":-1,\"clientArea\":[0,0,1008,586]}],[\"create\",\"w96\",\"rwt.widgets.Label\",{\"parent\":\"w95\",\"style\":[\"NONE\"],\"bounds\":[10,30,112,26],\"tabIndex\":-1,\"customVariant\":\"variant_pageHeadline\",\"text\":\"TableViewer\"}],[\"create\",\"w97\",\"rwt.widgets.Composite\",{\"parent\":\"w95\",\"style\":[\"NONE\"],\"bounds\":[0,61,1008,525],\"children\":[\"w98\",\"w99\",\"w226\",\"w228\"],\"tabIndex\":-1,\"clientArea\":[0,0,1008,525]}],[\"create\",\"w98\",\"rwt.widgets.Text\",{\"parent\":\"w97\",\"style\":[\"LEFT\",\"SINGLE\",\"BORDER\"],\"bounds\":[10,10,988,32],\"tabIndex\":22,\"activeKeys\":[\"#13\",\"#27\",\"#40\"]}],[\"listen\",\"w98\",{\"KeyDown\":true,\"Modify\":true}],[\"create\",\"w99\",\"rwt.widgets.Grid\",{\"par"
+    "ent\":\"w97\",\"style\":[\"SINGLE\",\"BORDER\"],\"appearance\":\"table\",\"indentionWidth\":0,\"treeColumn\":-1,\"markupEnabled\":false}],[\"create\",\"w100\",\"rwt.widgets.ScrollBar\",{\"parent\":\"w99\",\"style\":[\"HORIZONTAL\"]}],[\"create\",\"w101\",\"rwt.widgets.ScrollBar\",{\"parent\":\"w99\",\"style\":[\"VERTICAL\"]}],[\"set\",\"w99\",{\"bounds\":[10,52,988,402],\"children\":[],\"tabIndex\":23,\"activeKeys\":[\"CTRL+#70\",\"CTRL+#78\",\"CTRL+#82\",\"CTRL+#89\",\"CTRL+#83\",\"CTRL+#71\",\"CTRL+#69\"],\"cancelKeys\":[\"CTRL+#70\",\"CTRL+#78\",\"CTRL+#82\",\"CTRL+#89\",\"CTRL+#83\",\"CTRL+#71\",\"CTRL+#69\"]}],[\"listen\",\"w99\",{\"MouseDown\":true,\"MouseUp\":true,\"MouseDoubleClick\":true,\"KeyDown\":true}],[\"set\",\"w99\",{\"itemCount\":118,\"itemHeight\":28,\"itemMetrics\":[[0,0,50,3,0,3,44],[1,50,50,53,0,53,44],[2,100,140,103,0,103,134],[3,240,180,243,0,243,174],[4,420,50,423,0,423,44],[5,470,50,473,0,473,44]],\"columnCount\":6,\"headerHeight\":35,\"headerVisible\":true,\"linesVisible\":true,\"focusItem\":\"w108\",\"selection\":[\"w108\"]}],[\"listen\",\"w99\",{\"Selection\":true,\"DefaultSelection\":true}"
+    "],[\"set\",\"w99\",{\"enableCellToolTip\":true}],[\"listen\",\"w100\",{\"Selection\":true}],[\"set\",\"w101\",{\"visibility\":true}],[\"listen\",\"w101\",{\"Selection\":true}],[\"create\",\"w102\",\"rwt.widgets.GridColumn\",{\"parent\":\"w99\",\"text\":\"Nr.\",\"width\":50,\"moveable\":true}],[\"listen\",\"w102\",{\"Selection\":true}],[\"create\",\"w103\",\"rwt.widgets.GridColumn\",{\"parent\":\"w99\",\"text\":\"Sym.\",\"index\":1,\"left\":50,\"width\":50,\"moveable\":true}],[\"listen\",\"w103\",{\"Selection\":true}],[\"create\",\"w104\",\"rwt.widgets.GridColumn\",{\"parent\":\"w99\",\"text\":\"Name\",\"index\":2,\"left\":100,\"width\":140,\"moveable\":true}],[\"listen\",\"w104\",{\"Selection\":true}],[\"create\",\"w105\",\"rwt.widgets.GridColumn\",{\"parent\":\"w99\",\"text\":\"Series\",\"index\":3,\"left\":240,\"width\":180,\"moveable\":true}],[\"listen\",\"w105\",{\"Selection\":true}],[\"create\",\"w106\",\"rwt.widgets.GridColumn\",{\"parent\":\"w99\",\"text\":\"Group\",\"index\":4,\"left\":420,\"width\":50,\"moveable\":true}],[\"listen\",\"w106\",{\"Selection\":true}],[\"create\",\"w107\",\"rwt.widgets.GridColumn\",{\"parent\":\"w99\",\"text\":\"Perio"
+    "d\",\"index\":5,\"left\":470,\"width\":50,\"moveable\":true}],[\"listen\",\"w107\",{\"Selection\":true}],[\"create\",\"w108\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":0,\"texts\":[\"1\",\"H\",\"Hydrogen\",\"Nonmetal\",\"1\",\"1\"],\"cellBackgrounds\":[null,null,null,[138,226,52,255],null,null]}],[\"create\",\"w109\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":1,\"texts\":[\"2\",\"He\",\"Helium\",\"Noble gas\",\"18\",\"1\"],\"cellBackgrounds\":[null,null,null,[114,159,207,255],null,null]}],[\"create\",\"w110\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":2,\"texts\":[\"3\",\"Li\",\"Lithium\",\"Alkali metal\",\"1\",\"2\"],\"cellBackgrounds\":[null,null,null,[239,41,41,255],null,null]}],[\"create\",\"w111\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":3,\"texts\":[\"4\",\"Be\",\"Beryllium\",\"Alkaline earth metal\",\"2\",\"2\"],\"cellBackgrounds\":[null,null,null,[233,185,110,255],null,null]}],[\"create\",\"w112\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":4,\"texts\":[\"5\",\"B\",\"Boron\",\"Metalloid\",\"13\",\"2\"],\"cellBackgrounds\":[null,null,null,[156,159,153,255],null,null]}],"
+    "[\"create\",\"w113\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":5,\"texts\":[\"6\",\"C\",\"Carbon\",\"Nonmetal\",\"14\",\"2\"],\"cellBackgrounds\":[null,null,null,[138,226,52,255],null,null]}],[\"create\",\"w114\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":6,\"texts\":[\"7\",\"N\",\"Nitrogen\",\"Nonmetal\",\"15\",\"2\"],\"cellBackgrounds\":[null,null,null,[138,226,52,255],null,null]}],[\"create\",\"w115\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":7,\"texts\":[\"8\",\"O\",\"Oxygen\",\"Nonmetal\",\"16\",\"2\"],\"cellBackgrounds\":[null,null,null,[138,226,52,255],null,null]}],[\"create\",\"w116\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":8,\"texts\":[\"9\",\"F\",\"Fluorine\",\"Halogen\",\"17\",\"2\"],\"cellBackgrounds\":[null,null,null,[252,233,79,255],null,null]}],[\"create\",\"w117\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":9,\"texts\":[\"10\",\"Ne\",\"Neon\",\"Noble gas\",\"18\",\"2\"],\"cellBackgrounds\":[null,null,null,[114,159,207,255],null,null]}],[\"create\",\"w118\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":10,\"texts\":[\"11\",\"Na\",\"Sodium\",\"Alkali metal\","
+    "\"1\",\"3\"],\"cellBackgrounds\":[null,null,null,[239,41,41,255],null,null]}],[\"create\",\"w119\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":11,\"texts\":[\"12\",\"Mg\",\"Magnesium\",\"Alkaline earth metal\",\"2\",\"3\"],\"cellBackgrounds\":[null,null,null,[233,185,110,255],null,null]}],[\"create\",\"w120\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":12,\"texts\":[\"13\",\"Al\",\"Aluminium\",\"Poor metal\",\"13\",\"3\"],\"cellBackgrounds\":[null,null,null,[238,238,236,255],null,null]}],[\"create\",\"w121\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":13,\"texts\":[\"14\",\"Si\",\"Silicon\",\"Metalloid\",\"14\",\"3\"],\"cellBackgrounds\":[null,null,null,[156,159,153,255],null,null]}],[\"create\",\"w122\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":14,\"texts\":[\"15\",\"P\",\"Phosphorus\",\"Nonmetal\",\"15\",\"3\"],\"cellBackgrounds\":[null,null,null,[138,226,52,255],null,null]}],[\"create\",\"w123\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":15,\"texts\":[\"16\",\"S\",\"Sulfur\",\"Nonmetal\",\"16\",\"3\"],\"cellBackgrounds\":[null,null,null,[138,226,52,255],null,null]}],[\""
+    "create\",\"w124\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":16,\"texts\":[\"17\",\"Cl\",\"Chlorine\",\"Halogen\",\"17\",\"3\"],\"cellBackgrounds\":[null,null,null,[252,233,79,255],null,null]}],[\"create\",\"w125\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":17,\"texts\":[\"18\",\"Ar\",\"Argon\",\"Noble gas\",\"18\",\"3\"],\"cellBackgrounds\":[null,null,null,[114,159,207,255],null,null]}],[\"create\",\"w126\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":18,\"texts\":[\"19\",\"K\",\"Potassium\",\"Alkali metal\",\"1\",\"4\"],\"cellBackgrounds\":[null,null,null,[239,41,41,255],null,null]}],[\"create\",\"w127\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":19,\"texts\":[\"20\",\"Ca\",\"Calcium\",\"Alkaline earth metal\",\"2\",\"4\"],\"cellBackgrounds\":[null,null,null,[233,185,110,255],null,null]}],[\"create\",\"w128\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":20,\"texts\":[\"21\",\"Sc\",\"Scandium\",\"Transition metal\",\"3\",\"4\"],\"cellBackgrounds\":[null,null,null,[252,175,62,255],null,null]}],[\"create\",\"w129\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":21,\"texts\""
+    ":[\"22\",\"Ti\",\"Titanium\",\"Transition metal\",\"4\",\"4\"],\"cellBackgrounds\":[null,null,null,[252,175,62,255],null,null]}],[\"create\",\"w130\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":22,\"texts\":[\"23\",\"V\",\"Vanadium\",\"Transition metal\",\"5\",\"4\"],\"cellBackgrounds\":[null,null,null,[252,175,62,255],null,null]}],[\"create\",\"w131\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":23,\"texts\":[\"24\",\"Cr\",\"Chromium\",\"Transition metal\",\"6\",\"4\"],\"cellBackgrounds\":[null,null,null,[252,175,62,255],null,null]}],[\"create\",\"w132\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":24,\"texts\":[\"25\",\"Mn\",\"Manganese\",\"Transition metal\",\"7\",\"4\"],\"cellBackgrounds\":[null,null,null,[252,175,62,255],null,null]}],[\"create\",\"w133\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":25,\"texts\":[\"26\",\"Fe\",\"Iron\",\"Transition metal\",\"8\",\"4\"],\"cellBackgrounds\":[null,null,null,[252,175,62,255],null,null]}],[\"create\",\"w134\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":26,\"texts\":[\"27\",\"Co\",\"Cobalt\",\"Transition metal\",\"9\",\"4\"],\"cellBackg"
+    "rounds\":[null,null,null,[252,175,62,255],null,null]}],[\"create\",\"w135\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":27,\"texts\":[\"28\",\"Ni\",\"Nickel\",\"Transition metal\",\"10\",\"4\"],\"cellBackgrounds\":[null,null,null,[252,175,62,255],null,null]}],[\"create\",\"w136\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":28,\"texts\":[\"29\",\"Cu\",\"Copper\",\"Transition metal\",\"11\",\"4\"],\"cellBackgrounds\":[null,null,null,[252,175,62,255],null,null]}],[\"create\",\"w137\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":29,\"texts\":[\"30\",\"Zn\",\"Zinc\",\"Transition metal\",\"12\",\"4\"],\"cellBackgrounds\":[null,null,null,[252,175,62,255],null,null]}],[\"create\",\"w138\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":30,\"texts\":[\"31\",\"Ga\",\"Gallium\",\"Poor metal\",\"13\",\"4\"],\"cellBackgrounds\":[null,null,null,[238,238,236,255],null,null]}],[\"create\",\"w139\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":31,\"texts\":[\"32\",\"Ge\",\"Germanium\",\"Metalloid\",\"14\",\"4\"],\"cellBackgrounds\":[null,null,null,[156,159,153,255],null,null]}],[\"create\",\"w140"
+    "\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":32,\"texts\":[\"33\",\"As\",\"Arsenic\",\"Metalloid\",\"15\",\"4\"],\"cellBackgrounds\":[null,null,null,[156,159,153,255],null,null]}],[\"create\",\"w141\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":33,\"texts\":[\"34\",\"Se\",\"Selenium\",\"Nonmetal\",\"16\",\"4\"],\"cellBackgrounds\":[null,null,null,[138,226,52,255],null,null]}],[\"create\",\"w142\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":34,\"texts\":[\"35\",\"Br\",\"Bromine\",\"Halogen\",\"17\",\"4\"],\"cellBackgrounds\":[null,null,null,[252,233,79,255],null,null]}],[\"create\",\"w143\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":35,\"texts\":[\"36\",\"Kr\",\"Krypton\",\"Noble gas\",\"18\",\"4\"],\"cellBackgrounds\":[null,null,null,[114,159,207,255],null,null]}],[\"create\",\"w144\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":36,\"texts\":[\"37\",\"Rb\",\"Rubidium\",\"Alkali metal\",\"1\",\"5\"],\"cellBackgrounds\":[null,null,null,[239,41,41,255],null,null]}],[\"create\",\"w145\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":37,\"texts\":[\"38\",\"Sr\",\"Strontium\",\"Alka"
+    "line earth metal\",\"2\",\"5\"],\"cellBackgrounds\":[null,null,null,[233,185,110,255],null,null]}],[\"create\",\"w146\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":38,\"texts\":[\"39\",\"Y\",\"Yttrium\",\"Transition metal\",\"3\",\"5\"],\"cellBackgrounds\":[null,null,null,[252,175,62,255],null,null]}],[\"create\",\"w147\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":39,\"texts\":[\"40\",\"Zr\",\"Zirconium\",\"Transition metal\",\"4\",\"5\"],\"cellBackgrounds\":[null,null,null,[252,175,62,255],null,null]}],[\"create\",\"w148\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":40,\"texts\":[\"41\",\"Nb\",\"Niobium\",\"Transition metal\",\"5\",\"5\"],\"cellBackgrounds\":[null,null,null,[252,175,62,255],null,null]}],[\"create\",\"w149\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":41,\"texts\":[\"42\",\"Mo\",\"Molybdenum\",\"Transition metal\",\"6\",\"5\"],\"cellBackgrounds\":[null,null,null,[252,175,62,255],null,null]}],[\"create\",\"w150\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":42,\"texts\":[\"43\",\"Tc\",\"Technetium\",\"Transition metal\",\"7\",\"5\"],\"cellBackgrounds\":[null,n"
+    "ull,null,[252,175,62,255],null,null]}],[\"create\",\"w151\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":43,\"texts\":[\"44\",\"Ru\",\"Ruthenium\",\"Transition metal\",\"8\",\"5\"],\"cellBackgrounds\":[null,null,null,[252,175,62,255],null,null]}],[\"create\",\"w152\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":44,\"texts\":[\"45\",\"Rh\",\"Rhodium\",\"Transition metal\",\"9\",\"5\"],\"cellBackgrounds\":[null,null,null,[252,175,62,255],null,null]}],[\"create\",\"w153\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":45,\"texts\":[\"46\",\"Pd\",\"Palladium\",\"Transition metal\",\"10\",\"5\"],\"cellBackgrounds\":[null,null,null,[252,175,62,255],null,null]}],[\"create\",\"w154\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":46,\"texts\":[\"47\",\"Ag\",\"Silver\",\"Transition metal\",\"11\",\"5\"],\"cellBackgrounds\":[null,null,null,[252,175,62,255],null,null]}],[\"create\",\"w155\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":47,\"texts\":[\"48\",\"Cd\",\"Cadmium\",\"Transition metal\",\"12\",\"5\"],\"cellBackgrounds\":[null,null,null,[252,175,62,255],null,null]}],[\"create\",\"w156"
+    "\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":48,\"texts\":[\"49\",\"In\",\"Indium\",\"Poor metal\",\"13\",\"5\"],\"cellBackgrounds\":[null,null,null,[238,238,236,255],null,null]}],[\"create\",\"w157\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":49,\"texts\":[\"50\",\"Sn\",\"Tin\",\"Poor metal\",\"14\",\"5\"],\"cellBackgrounds\":[null,null,null,[238,238,236,255],null,null]}],[\"create\",\"w158\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":50,\"texts\":[\"51\",\"Sb\",\"Antimony\",\"Metalloid\",\"15\",\"5\"],\"cellBackgrounds\":[null,null,null,[156,159,153,255],null,null]}],[\"create\",\"w159\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":51,\"texts\":[\"52\",\"Te\",\"Tellurium\",\"Metalloid\",\"16\",\"5\"],\"cellBackgrounds\":[null,null,null,[156,159,153,255],null,null]}],[\"create\",\"w160\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":52,\"texts\":[\"53\",\"I\",\"Iodine\",\"Halogen\",\"17\",\"5\"],\"cellBackgrounds\":[null,null,null,[252,233,79,255],null,null]}],[\"create\",\"w161\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":53,\"texts\":[\"54\",\"Xe\",\"Xenon\",\"Noble gas\""
+    ",\"18\",\"5\"],\"cellBackgrounds\":[null,null,null,[114,159,207,255],null,null]}],[\"create\",\"w162\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":54,\"texts\":[\"55\",\"Cs\",\"Caesium\",\"Alkali metal\",\"1\",\"6\"],\"cellBackgrounds\":[null,null,null,[239,41,41,255],null,null]}],[\"create\",\"w163\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":55,\"texts\":[\"56\",\"Ba\",\"Barium\",\"Alkaline earth metal\",\"2\",\"6\"],\"cellBackgrounds\":[null,null,null,[233,185,110,255],null,null]}],[\"create\",\"w164\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":56,\"texts\":[\"57\",\"La\",\"Lanthanum\",\"Lanthanide\",\"3\",\"6\"],\"cellBackgrounds\":[null,null,null,[173,127,168,255],null,null]}],[\"create\",\"w165\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":57,\"texts\":[\"58\",\"Ce\",\"Cerium\",\"Lanthanide\",\"3\",\"6\"],\"cellBackgrounds\":[null,null,null,[173,127,168,255],null,null]}],[\"create\",\"w166\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":58,\"texts\":[\"59\",\"Pr\",\"Praseodymium\",\"Lanthanide\",\"3\",\"6\"],\"cellBackgrounds\":[null,null,null,[173,127,168,255],null,nu"
+    "ll]}],[\"create\",\"w167\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":59,\"texts\":[\"60\",\"Nd\",\"Neodymium\",\"Lanthanide\",\"3\",\"6\"],\"cellBackgrounds\":[null,null,null,[173,127,168,255],null,null]}],[\"create\",\"w168\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":60,\"texts\":[\"61\",\"Pm\",\"Promethium\",\"Lanthanide\",\"3\",\"6\"],\"cellBackgrounds\":[null,null,null,[173,127,168,255],null,null]}],[\"create\",\"w169\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":61,\"texts\":[\"62\",\"Sm\",\"Samarium\",\"Lanthanide\",\"3\",\"6\"],\"cellBackgrounds\":[null,null,null,[173,127,168,255],null,null]}],[\"create\",\"w170\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":62,\"texts\":[\"63\",\"Eu\",\"Europium\",\"Lanthanide\",\"3\",\"6\"],\"cellBackgrounds\":[null,null,null,[173,127,168,255],null,null]}],[\"create\",\"w171\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":63,\"texts\":[\"64\",\"Gd\",\"Gadolinium\",\"Lanthanide\",\"3\",\"6\"],\"cellBackgrounds\":[null,null,null,[173,127,168,255],null,null]}],[\"create\",\"w172\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":64,\"t"
+    "exts\":[\"65\",\"Tb\",\"Terbium\",\"Lanthanide\",\"3\",\"6\"],\"cellBackgrounds\":[null,null,null,[173,127,168,255],null,null]}],[\"create\",\"w173\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":65,\"texts\":[\"66\",\"Dy\",\"Dysprosium\",\"Lanthanide\",\"3\",\"6\"],\"cellBackgrounds\":[null,null,null,[173,127,168,255],null,null]}],[\"create\",\"w174\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":66,\"texts\":[\"67\",\"Ho\",\"Holmium\",\"Lanthanide\",\"3\",\"6\"],\"cellBackgrounds\":[null,null,null,[173,127,168,255],null,null]}],[\"create\",\"w175\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":67,\"texts\":[\"68\",\"Er\",\"Erbium\",\"Lanthanide\",\"3\",\"6\"],\"cellBackgrounds\":[null,null,null,[173,127,168,255],null,null]}],[\"create\",\"w176\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":68,\"texts\":[\"69\",\"Tm\",\"Thulium\",\"Lanthanide\",\"3\",\"6\"],\"cellBackgrounds\":[null,null,null,[173,127,168,255],null,null]}],[\"create\",\"w177\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":69,\"texts\":[\"70\",\"Yb\",\"Ytterbium\",\"Lanthanide\",\"3\",\"6\"],\"cellBackgrounds\":[null,null,nul"
+    "l,[173,127,168,255],null,null]}],[\"create\",\"w178\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":70,\"texts\":[\"71\",\"Lu\",\"Lutetium\",\"Lanthanide\",\"3\",\"6\"],\"cellBackgrounds\":[null,null,null,[173,127,168,255],null,null]}],[\"create\",\"w179\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":71,\"texts\":[\"72\",\"Hf\",\"Hafnium\",\"Transition metal\",\"4\",\"6\"],\"cellBackgrounds\":[null,null,null,[252,175,62,255],null,null]}],[\"create\",\"w180\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":72,\"texts\":[\"73\",\"Ta\",\"Tantalum\",\"Transition metal\",\"5\",\"6\"],\"cellBackgrounds\":[null,null,null,[252,175,62,255],null,null]}],[\"create\",\"w181\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":73,\"texts\":[\"74\",\"W\",\"Tungsten\",\"Transition metal\",\"6\",\"6\"],\"cellBackgrounds\":[null,null,null,[252,175,62,255],null,null]}],[\"create\",\"w182\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":74,\"texts\":[\"75\",\"Re\",\"Rhenium\",\"Transition metal\",\"7\",\"6\"],\"cellBackgrounds\":[null,null,null,[252,175,62,255],null,null]}],[\"create\",\"w183\",\"rwt.widgets."
+    "GridItem\",{\"parent\":\"w99\",\"index\":75,\"texts\":[\"76\",\"Os\",\"Osmium\",\"Transition metal\",\"8\",\"6\"],\"cellBackgrounds\":[null,null,null,[252,175,62,255],null,null]}],[\"create\",\"w184\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":76,\"texts\":[\"77\",\"Ir\",\"Iridium\",\"Transition metal\",\"9\",\"6\"],\"cellBackgrounds\":[null,null,null,[252,175,62,255],null,null]}],[\"create\",\"w185\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":77,\"texts\":[\"78\",\"Pt\",\"Platinum\",\"Transition metal\",\"10\",\"6\"],\"cellBackgrounds\":[null,null,null,[252,175,62,255],null,null]}],[\"create\",\"w186\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":78,\"texts\":[\"79\",\"Au\",\"Gold\",\"Transition metal\",\"11\",\"6\"],\"cellBackgrounds\":[null,null,null,[252,175,62,255],null,null]}],[\"create\",\"w187\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":79,\"texts\":[\"80\",\"Hg\",\"Mercury\",\"Transition metal\",\"12\",\"6\"],\"cellBackgrounds\":[null,null,null,[252,175,62,255],null,null]}],[\"create\",\"w188\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":80,\"texts\":[\"81\",\"Tl\",\"Tha"
+    "llium\",\"Poor metal\",\"13\",\"6\"],\"cellBackgrounds\":[null,null,null,[238,238,236,255],null,null]}],[\"create\",\"w189\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":81,\"texts\":[\"82\",\"Pb\",\"Lead\",\"Poor metal\",\"14\",\"6\"],\"cellBackgrounds\":[null,null,null,[238,238,236,255],null,null]}],[\"create\",\"w190\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":82,\"texts\":[\"83\",\"Bi\",\"Bismuth\",\"Poor metal\",\"15\",\"6\"],\"cellBackgrounds\":[null,null,null,[238,238,236,255],null,null]}],[\"create\",\"w191\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":83,\"texts\":[\"84\",\"Po\",\"Polonium\",\"Metalloid\",\"16\",\"6\"],\"cellBackgrounds\":[null,null,null,[156,159,153,255],null,null]}],[\"create\",\"w192\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":84,\"texts\":[\"85\",\"At\",\"Astatine\",\"Halogen\",\"17\",\"6\"],\"cellBackgrounds\":[null,null,null,[252,233,79,255],null,null]}],[\"create\",\"w193\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":85,\"texts\":[\"86\",\"Rn\",\"Radon\",\"Noble gas\",\"18\",\"6\"],\"cellBackgrounds\":[null,null,null,[114,159,207,255],null,nu"
+    "ll]}],[\"create\",\"w194\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":86,\"texts\":[\"87\",\"Fr\",\"Francium\",\"Alkali metal\",\"1\",\"7\"],\"cellBackgrounds\":[null,null,null,[239,41,41,255],null,null]}],[\"create\",\"w195\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":87,\"texts\":[\"88\",\"Ra\",\"Radium\",\"Alkaline earth metal\",\"2\",\"7\"],\"cellBackgrounds\":[null,null,null,[233,185,110,255],null,null]}],[\"create\",\"w196\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":88,\"texts\":[\"89\",\"Ac\",\"Actinium\",\"Actinide\",\"3\",\"7\"],\"cellBackgrounds\":[null,null,null,[173,127,168,255],null,null]}],[\"create\",\"w197\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":89,\"texts\":[\"90\",\"Th\",\"Thorium\",\"Actinide\",\"3\",\"7\"],\"cellBackgrounds\":[null,null,null,[173,127,168,255],null,null]}],[\"create\",\"w198\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":90,\"texts\":[\"91\",\"Pa\",\"Protactinium\",\"Actinide\",\"3\",\"7\"],\"cellBackgrounds\":[null,null,null,[173,127,168,255],null,null]}],[\"create\",\"w199\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":91,\"t"
+    "exts\":[\"92\",\"U\",\"Uranium\",\"Actinide\",\"3\",\"7\"],\"cellBackgrounds\":[null,null,null,[173,127,168,255],null,null]}],[\"create\",\"w200\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":92,\"texts\":[\"93\",\"Np\",\"Neptunium\",\"Actinide\",\"3\",\"7\"],\"cellBackgrounds\":[null,null,null,[173,127,168,255],null,null]}],[\"create\",\"w201\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":93,\"texts\":[\"94\",\"Pu\",\"Plutonium\",\"Actinide\",\"3\",\"7\"],\"cellBackgrounds\":[null,null,null,[173,127,168,255],null,null]}],[\"create\",\"w202\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":94,\"texts\":[\"95\",\"Am\",\"Americium\",\"Actinide\",\"3\",\"7\"],\"cellBackgrounds\":[null,null,null,[173,127,168,255],null,null]}],[\"create\",\"w203\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":95,\"texts\":[\"96\",\"Cm\",\"Curium\",\"Actinide\",\"3\",\"7\"],\"cellBackgrounds\":[null,null,null,[173,127,168,255],null,null]}],[\"create\",\"w204\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":96,\"texts\":[\"97\",\"Bk\",\"Berkelium\",\"Actinide\",\"3\",\"7\"],\"cellBackgrounds\":[null,null,null,[173,127"
+    ",168,255],null,null]}],[\"create\",\"w205\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":97,\"texts\":[\"98\",\"Cf\",\"Californium\",\"Actinide\",\"3\",\"7\"],\"cellBackgrounds\":[null,null,null,[173,127,168,255],null,null]}],[\"create\",\"w206\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":98,\"texts\":[\"99\",\"Es\",\"Einsteinium\",\"Actinide\",\"3\",\"7\"],\"cellBackgrounds\":[null,null,null,[173,127,168,255],null,null]}],[\"create\",\"w207\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":99,\"texts\":[\"100\",\"Fm\",\"Fermium\",\"Actinide\",\"3\",\"7\"],\"cellBackgrounds\":[null,null,null,[173,127,168,255],null,null]}],[\"create\",\"w208\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":100,\"texts\":[\"101\",\"Md\",\"Mendelevium\",\"Actinide\",\"3\",\"7\"],\"cellBackgrounds\":[null,null,null,[173,127,168,255],null,null]}],[\"create\",\"w209\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":101,\"texts\":[\"102\",\"No\",\"Nobelium\",\"Actinide\",\"3\",\"7\"],\"cellBackgrounds\":[null,null,null,[173,127,168,255],null,null]}],[\"create\",\"w210\",\"rwt.widgets.GridItem\",{\"parent\":\"w99"
+    "\",\"index\":102,\"texts\":[\"103\",\"Lr\",\"Lawrencium\",\"Actinide\",\"3\",\"7\"],\"cellBackgrounds\":[null,null,null,[173,127,168,255],null,null]}],[\"create\",\"w211\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":103,\"texts\":[\"104\",\"Rf\",\"Rutherfordium\",\"Transition metal\",\"4\",\"7\"],\"cellBackgrounds\":[null,null,null,[252,175,62,255],null,null]}],[\"create\",\"w212\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":104,\"texts\":[\"105\",\"Db\",\"Dubnium\",\"Transition metal\",\"5\",\"7\"],\"cellBackgrounds\":[null,null,null,[252,175,62,255],null,null]}],[\"create\",\"w213\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":105,\"texts\":[\"106\",\"Sg\",\"Seaborgium\",\"Transition metal\",\"6\",\"7\"],\"cellBackgrounds\":[null,null,null,[252,175,62,255],null,null]}],[\"create\",\"w214\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":106,\"texts\":[\"107\",\"Bh\",\"Bohrium\",\"Transition metal\",\"7\",\"7\"],\"cellBackgrounds\":[null,null,null,[252,175,62,255],null,null]}],[\"create\",\"w215\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":107,\"texts\":[\"108\",\"Hs\",\"Hassium\",\""
+    "Transition metal\",\"8\",\"7\"],\"cellBackgrounds\":[null,null,null,[252,175,62,255],null,null]}],[\"create\",\"w216\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":108,\"texts\":[\"109\",\"Mt\",\"Meitnerium\",\"Transition metal\",\"9\",\"7\"],\"cellBackgrounds\":[null,null,null,[252,175,62,255],null,null]}],[\"create\",\"w217\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":109,\"texts\":[\"110\",\"Ds\",\"Darmstadtium\",\"Transition metal\",\"10\",\"7\"],\"cellBackgrounds\":[null,null,null,[252,175,62,255],null,null]}],[\"create\",\"w218\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":110,\"texts\":[\"111\",\"Rg\",\"Roentgenium\",\"Transition metal\",\"11\",\"7\"],\"cellBackgrounds\":[null,null,null,[252,175,62,255],null,null]}],[\"create\",\"w219\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":111,\"texts\":[\"112\",\"Uub\",\"Ununbium\",\"Transition metal\",\"12\",\"7\"],\"cellBackgrounds\":[null,null,null,[252,175,62,255],null,null]}],[\"create\",\"w220\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":112,\"texts\":[\"113\",\"Uut\",\"Ununtrium\",\"Poor metal\",\"13\",\"7\"],\"cellBac"
+    "kgrounds\":[null,null,null,[238,238,236,255],null,null]}],[\"create\",\"w221\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":113,\"texts\":[\"114\",\"Uuq\",\"Ununquadium\",\"Poor metal\",\"14\",\"7\"],\"cellBackgrounds\":[null,null,null,[238,238,236,255],null,null]}],[\"create\",\"w222\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":114,\"texts\":[\"115\",\"Uup\",\"Ununpentium\",\"Poor metal\",\"15\",\"7\"],\"cellBackgrounds\":[null,null,null,[238,238,236,255],null,null]}],[\"create\",\"w223\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":115,\"texts\":[\"116\",\"Uuh\",\"Ununhexium\",\"Poor metal\",\"16\",\"7\"],\"cellBackgrounds\":[null,null,null,[238,238,236,255],null,null]}],[\"create\",\"w224\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":116,\"texts\":[\"117\",\"Uus\",\"Ununseptium\",\"Halogen\",\"17\",\"7\"],\"cellBackgrounds\":[null,null,null,[252,233,79,255],null,null]}],[\"create\",\"w225\",\"rwt.widgets.GridItem\",{\"parent\":\"w99\",\"index\":117,\"texts\":[\"118\",\"Uuo\",\"Ununoctium\",\"Noble gas\",\"18\",\"7\"],\"cellBackgrounds\":[null,null,null,[114,159,207,255],null,nul"
+    "l]}],[\"create\",\"w226\",\"rwt.widgets.Composite\",{\"parent\":\"w97\",\"style\":[\"BORDER\"],\"bounds\":[10,464,988,25],\"children\":[\"w227\"],\"tabIndex\":-1,\"clientArea\":[0,0,986,23]}],[\"create\",\"w227\",\"rwt.widgets.Label\",{\"parent\":\"w226\",\"style\":[\"NONE\"],\"bounds\":[10,10,966,3],\"tabIndex\":-1,\"text\":\"Hydrogen (H)\"}],[\"create\",\"w228\",\"rwt.widgets.Label\",{\"parent\":\"w97\",\"style\":[\"WRAP\"],\"bounds\":[10,499,988,16],\"tabIndex\":-1,\"foreground\":[150,150,150,255],\"font\":[[\"Verdana\",\"Lucida Sans\",\"Arial\",\"Helvetica\",\"sans-serif\"],10,false,false],\"text\":\"Shortcuts: [CTRL+F] - Filter | Sort by: [CTRL+R] - Number, [CTRL+Y] - Symbol, [CTRL+N] - Name, [CTRL+S] - Series, [CTRL+G] - Group, [CTRL+E] - Period\"}],[\"set\",\"w1\",{\"focusControl\":\"w99\"}],[\"call\",\"rwt.client.BrowserNavigation\",\"addToHistory\",{\"entries\":[[\"tableviewer\",\"TableViewer\"]]}]]}"
+  ))
+
+;; Run `n` inner parse+verify iterations over the canonical RAP JSON payload.
+(def- run-inner ((data str) (i i64) (n i64) (ok bool)) -> bool
+  (if (fx>= i n)
+    ok
+    (run-inner data (fx+ i 1) n (and ok (verify-json (parse-json data))))))
+
+;; Insertion-sort inner shift for benchmark timing samples.
+(def- sort-shift ((v i64-vec) (j i64) (key i64)) -> (values i64-vec i64)
+  (if (and (fx>= j 0) (fx> (i64-vec-ref v j) key))
+    (sort-shift (i64-vec-set v (fx+ j 1) (i64-vec-ref v j)) (fx- j 1) key)
+    (values v j)))
+
+;; Insertion-sort timing samples ascending to extract min and median.
+(def- sort-vec ((v i64-vec) (i i64) (n i64)) -> i64-vec
+  (if (fx>= i n)
+    v
+    (let ((key (i64-vec-ref v i)))
+      (bind (v1 j) (sort-shift v (fx- i 1) key)
+        (sort-vec (i64-vec-set v1 (fx+ j 1) key) (fx+ i 1) n)))))
+
+;; Run `outer` timed Json iterations, recording elapsed microseconds and verification parity.
+(def- do-measure ((data str) (i i64) (outer i64) (inner i64) (ts i64-vec) (ok bool)) -> (values i64-vec bool) !io
+  (if (fx>= i outer)
+    (values ts ok)
+    (let* ((t0 (sys-time-ns))
+           (r (run-inner data 0 inner t))
+           (t1 (sys-time-ns)))
+      (do-measure data (fx+ i 1) outer inner (i64-vec-set ts i (fx/ (fx- t1 t0) 1000)) (and ok r)))))
+
+;; CLI entrypoint matching bench/awfy/aln conventions: args[1]=outer (default 7), args[2]=inner (default 100).
+(def xa-cli-main () -> i64 !io
+  (let* ((args (sys-argv))
+         (outer (if (fx> (len args) 1) (int (at args 1)) 7))
+         (inner (if (fx> (len args) 2) (int (at args 2)) 100))
+         (data (rap-benchmark-data))
+         (_w1 (run-inner data 0 inner t))
+         (_w2 (run-inner data 0 inner t))
+         (_w3 (run-inner data 0 inner t)))
+    (bind (ts ok) (do-measure data 0 outer inner (i64-vec-make outer 0) t)
+      (let* ((s (sort-vec ts 1 outer))
+             (med (i64-vec-ref s (fx/ outer 2)))
+             (mn (i64-vec-ref s 0)))
+        (print (cat "RESULT Json median_us=" (str med) " min_us=" (str mn) " verify=" (if ok "OK" "FAIL")))
+        (if ok 0 1)))))
