@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 74 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 77 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1021,14 +1021,36 @@ export function xaAirRtW1nLazyList(rs: unknown, kind: unknown, ntbl: unknown, ac
   return xaAirRtW1nLazyLoop(rs, kind, nvec, acc);
 }
 
-/** Expand a single (xa-lazy-rt kind it) marker into its full AIR routine form. */
-export function xaAirRtW1nExpandLazyTag(ltag: unknown): unknown {
+/**
+ * Expand a single (xa-lazy-rt kind it) marker with an immutable 4-tuple cache `(smap w1n-nv w1d-nv empty-nv)`.
+ * Returns `(expanded-form . updated-cache)`, building each table at most once on demand.
+ */
+export function xaAirRtW1nExpandLazyTagCached(ltag: unknown, cache: unknown): unknown {
   const kind = head(tail(ltag));
   const it = head(tail(tail(ltag)));
-  const ntbl = (al_eq(kind, sym("w1n")) ? xaAirRtW1nNtbl() : (al_eq(kind, sym("w1d")) ? xaAirRtW1dBytesNtbl() : (al_eq(kind, sym("w2p")) ? null : (() => { throw new Error("xa-air-rt-w1n: unknown lazy routine kind"); })())));
-  const nvec = xaAirRtW1nFillNmap(ntbl, new Map());
-  const smap = xaAirRtW1nMakeSmap(xaAirRtW1nStmpl());
-  return xaAirRtW1nExpandOne(it, nvec, smap);
+  const smap0 = ((cache === null) ? null : head(cache));
+  const w1n0 = ((cache === null) ? null : head(tail(cache)));
+  const w1d0 = ((cache === null) ? null : head(tail(tail(cache))));
+  const emp0 = ((cache === null) ? null : head(tail(tail(tail(cache)))));
+  const smap1 = ((smap0 === null) ? xaAirRtW1nMakeSmap(xaAirRtW1nStmpl()) : smap0);
+  const w1n1 = (
+    (al_eq(kind, sym("w1n")) && (w1n0 === null))
+      ? xaAirRtW1nFillNmap(xaAirRtW1nNtbl(), new Map())
+      : w1n0
+  );
+  const w1d1 = (
+    (al_eq(kind, sym("w1d")) && (w1d0 === null))
+      ? xaAirRtW1nFillNmap(xaAirRtW1dBytesNtbl(), new Map())
+      : w1d0
+  );
+  const emp1 = ((al_eq(kind, sym("w2p")) && (emp0 === null)) ? new Map() : emp0);
+  const nvec = (al_eq(kind, sym("w1n")) ? w1n1 : (al_eq(kind, sym("w1d")) ? w1d1 : (al_eq(kind, sym("w2p")) ? emp1 : (() => { throw new Error("xa-air-rt-w1n: unknown lazy routine kind"); })())));
+  return cons(xaAirRtW1nExpandOne(it, nvec, smap1), [smap1, w1n1, w1d1, emp1]);
+}
+
+/** Expand a single (xa-lazy-rt kind it) marker into its full AIR routine form. */
+export function xaAirRtW1nExpandLazyTag(ltag: unknown): unknown {
+  return head(xaAirRtW1nExpandLazyTagCached(ltag, null));
 }
 
 /** Extract the lazy tag (xa-lazy-rt kind it) from a routine form, or return nil if already expanded. */
@@ -1065,28 +1087,46 @@ export function xaAirRtW1nExpandIfLazy(f: unknown): unknown {
   }
 }
 
+/** Cached variant of `xa-air-rt-w1n-expand-lazy-body`: returns `(expanded-body . updated-cache)`. */
+export function xaAirRtW1nExpandLazyBodyCached(b: unknown, cache: unknown): unknown {
+  if ((pairp(b) && pairp(head(b)) && al_eq(head(head(b)), sym("xa-lazy-rt")))) {
+    const res = xaAirRtW1nExpandLazyTagCached(head(b), cache);
+    const full = head(res);
+    const r5 = tail(tail(tail(tail(tail(full)))));
+    return cons(
+      ((pairp(r5) && pairp(head(r5)) && al_eq(head(head(r5)), sym("attrs"))) ? tail(r5) : r5),
+      tail(res)
+    );
+  } else {
+    return cons(b, cache);
+  }
+}
+
 /** If raw routine body `b` is a lazy marker `((xa-lazy-rt kind it))`, expand and return its full AIR body list. */
 export function xaAirRtW1nExpandLazyBody(b: unknown): unknown {
-  if ((pairp(b) && pairp(head(b)) && al_eq(head(head(b)), sym("xa-lazy-rt")))) {
-    const full = xaAirRtW1nExpandLazyTag(head(b));
-    const r5 = tail(tail(tail(tail(tail(full)))));
-    if ((pairp(r5) && pairp(head(r5)) && al_eq(head(head(r5)), sym("attrs")))) {
-      return tail(r5);
-    } else {
-      return r5;
-    }
+  return head(xaAirRtW1nExpandLazyBodyCached(b, null));
+}
+
+/** Tail loop expanding lazy routine forms in `fs` while building smap and nvecs at most once on demand. */
+// local
+function xaAirRtW1nExpandLazyFormsLoop(fs: unknown, acc: unknown, cache: unknown): unknown {
+  if ((fs === null)) {
+    return reverse(acc);
   } else {
-    return b;
+    const f = head(fs);
+    const lt = xaAirRtW1nFormLazyTag(f);
+    if ((lt === null)) {
+      return xaAirRtW1nExpandLazyFormsLoop(tail(fs), cons(f, acc), cache);
+    } else {
+      const res = xaAirRtW1nExpandLazyTagCached(lt, cache);
+      return xaAirRtW1nExpandLazyFormsLoop(tail(fs), cons(head(res), acc), tail(res));
+    }
   }
 }
 
 /** Expand any lazy routine forms in `fs` onto `acc` (reversed) in tail position. */
 export function xaAirRtW1nExpandLazyForms(fs: unknown, acc: unknown): unknown {
-  if ((fs === null)) {
-    return reverse(acc);
-  } else {
-    return xaAirRtW1nExpandLazyForms(tail(fs), cons(xaAirRtW1nExpandIfLazy(head(fs)), acc));
-  }
+  return xaAirRtW1nExpandLazyFormsLoop(fs, acc, null);
 }
 
 /** Numeric AIR routine/sub-form templates (part 1). */

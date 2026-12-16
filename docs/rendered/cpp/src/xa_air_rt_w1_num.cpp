@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 74 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 77 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -1669,24 +1669,36 @@ template <typename C> inline auto al_reverse(const C& xs) {
   return xa_air_rt_w1n_lazy_loop(rs, kind, nvec, acc);
 }
 
-/// Expand a single (xa-lazy-rt kind it) marker into its full AIR routine form.
-[[nodiscard]] AlVal xa_air_rt_w1n_expand_lazy_tag(auto ltag) {
+/// Expand a single (xa-lazy-rt kind it) marker with an immutable 4-tuple cache `(smap w1n-nv w1d-nv empty-nv)`.
+/// Returns `(expanded-form . updated-cache)`, building each table at most once on demand.
+[[nodiscard]] AlVal xa_air_rt_w1n_expand_lazy_tag_cached(auto ltag, auto cache) {
   const auto kind = al_head(al_tail(ltag));
   const auto it = al_head(al_tail(al_tail(ltag)));
-  const auto ntbl = [&]() -> AlVal {
+  const auto smap0 = al_if(al_is_null(cache), [&]() { return nullptr; }, [&]() { return al_head(cache); });
+  const auto w1n0 = al_if(al_is_null(cache), [&]() { return nullptr; }, [&]() { return al_head(al_tail(cache)); });
+  const auto w1d0 = al_if(al_is_null(cache), [&]() { return nullptr; }, [&]() { return al_head(al_tail(al_tail(cache))); });
+  const auto emp0 = al_if(al_is_null(cache), [&]() { return nullptr; }, [&]() { return al_head(al_tail(al_tail(al_tail(cache)))); });
+  const auto smap1 = al_if(al_is_null(smap0), [&]() { return xa_air_rt_w1n_make_smap(xa_air_rt_w1n_stmpl()); }, [&]() { return smap0; });
+  const auto w1n1 = al_if((al_eq(kind, al_sym("w1n")) && al_is_null(w1n0)), [&]() { return xa_air_rt_w1n_fill_nmap(xa_air_rt_w1n_ntbl(), AlMap{}); }, [&]() { return w1n0; });
+  const auto w1d1 = al_if((al_eq(kind, al_sym("w1d")) && al_is_null(w1d0)), [&]() { return xa_air_rt_w1n_fill_nmap(xa_air_rt_w1d_bytes_ntbl(), AlMap{}); }, [&]() { return w1d0; });
+  const auto emp1 = al_if((al_eq(kind, al_sym("w2p")) && al_is_null(emp0)), [&]() { return AlMap{}; }, [&]() { return emp0; });
+  const auto nvec = [&]() -> AlVal {
     if (al_eq(kind, al_sym("w1n"))) {
-      return xa_air_rt_w1n_ntbl();
+      return w1n1;
     } else if (al_eq(kind, al_sym("w1d"))) {
-      return xa_air_rt_w1d_bytes_ntbl();
+      return w1d1;
     } else if (al_eq(kind, al_sym("w2p"))) {
-      return nullptr;
+      return emp1;
     } else {
       throw std::runtime_error(al_str("xa-air-rt-w1n: unknown lazy routine kind"));
     }
   }();
-  const auto nvec = xa_air_rt_w1n_fill_nmap(ntbl, AlMap{});
-  const auto smap = xa_air_rt_w1n_make_smap(xa_air_rt_w1n_stmpl());
-  return xa_air_rt_w1n_expand_one(it, nvec, smap);
+  return al_cons(xa_air_rt_w1n_expand_one(it, nvec, smap1), al_list(smap1, w1n1, w1d1, emp1));
+}
+
+/// Expand a single (xa-lazy-rt kind it) marker into its full AIR routine form.
+[[nodiscard]] AlVal xa_air_rt_w1n_expand_lazy_tag(auto ltag) {
+  return al_head(xa_air_rt_w1n_expand_lazy_tag_cached(ltag, nullptr));
 }
 
 /// Extract the lazy tag (xa-lazy-rt kind it) from a routine form, or return nil if already expanded.
@@ -1729,33 +1741,49 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
-/// If raw routine body `b` is a lazy marker `((xa-lazy-rt kind it))`, expand and return its full AIR body list.
-[[nodiscard]] AlVal xa_air_rt_w1n_expand_lazy_body(auto b) {
+/// Cached variant of `xa-air-rt-w1n-expand-lazy-body`: returns `(expanded-body . updated-cache)`.
+[[nodiscard]] AlVal xa_air_rt_w1n_expand_lazy_body_cached(auto b, auto cache) {
   if (al_is_pair(b) &&
     al_is_pair(al_head(b)) &&
     al_eq(al_head(al_head(b)), al_sym("xa-lazy-rt"))) {
-    const auto full = xa_air_rt_w1n_expand_lazy_tag(al_head(b));
+    const auto res = xa_air_rt_w1n_expand_lazy_tag_cached(al_head(b), cache);
+    const auto full = al_head(res);
     const auto r5 = al_tail(al_tail(al_tail(al_tail(al_tail(full)))));
-    if (al_is_pair(r5) && al_is_pair(al_head(r5)) && al_eq(al_head(al_head(r5)), al_sym("attrs"))) {
-      return al_tail(r5);
-    } else {
-      return r5;
-    }
+    return al_cons(al_if((al_is_pair(r5) && al_is_pair(al_head(r5)) && al_eq(al_head(al_head(r5)), al_sym("attrs"))), [&]() { return al_tail(r5); }, [&]() { return r5; }), al_tail(res));
   } else {
-    return b;
+    return al_cons(b, cache);
+  }
+}
+
+/// If raw routine body `b` is a lazy marker `((xa-lazy-rt kind it))`, expand and return its full AIR body list.
+[[nodiscard]] AlVal xa_air_rt_w1n_expand_lazy_body(auto b) {
+  return al_head(xa_air_rt_w1n_expand_lazy_body_cached(b, nullptr));
+}
+
+/// Tail loop expanding lazy routine forms in `fs` while building smap and nvecs at most once on demand.
+// local
+[[nodiscard]] AlVal xa_air_rt_w1n_expand_lazy_forms_loop(auto fs, auto acc, auto cache) {
+  if (al_is_null(fs)) {
+    return al_reverse(acc);
+  } else {
+    const auto f = al_head(fs);
+    const auto lt = xa_air_rt_w1n_form_lazy_tag(f);
+    if (al_is_null(lt)) {
+      return xa_air_rt_w1n_expand_lazy_forms_loop(al_tail(fs), al_cons(f, acc), cache);
+    } else {
+      const auto res = xa_air_rt_w1n_expand_lazy_tag_cached(lt, cache);
+      return xa_air_rt_w1n_expand_lazy_forms_loop(
+        al_tail(fs),
+        al_cons(al_head(res), acc),
+        al_tail(res)
+      );
+    }
   }
 }
 
 /// Expand any lazy routine forms in `fs` onto `acc` (reversed) in tail position.
 [[nodiscard]] AlVal xa_air_rt_w1n_expand_lazy_forms(auto fs, auto acc) {
-  if (al_is_null(fs)) {
-    return al_reverse(acc);
-  } else {
-    return xa_air_rt_w1n_expand_lazy_forms(
-      al_tail(fs),
-      al_cons(xa_air_rt_w1n_expand_if_lazy(al_head(fs)), acc)
-    );
-  }
+  return xa_air_rt_w1n_expand_lazy_forms_loop(fs, acc, nullptr);
 }
 
 /// Numeric AIR routine/sub-form templates (part 1).

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 65 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 66 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -402,7 +402,12 @@ func xaAirRtCompactElfAltsExt(uRefs any, uAll any, extraRoots any, daemonP any, 
 	parP := alOr(xaAirRtRefsUseParP(uBoth), func() any { return xaAirRtRefsUseParP(extraRoots) })
 	tryP := alOr(parP, func() any { return xaAirRtRefsUseTryP(uBoth) })
 	cloP := alOr(parP, func() any { return alOr(tryP, func() any { return xaAirRtRefsUseCloP(uBoth) }) })
-	arenaP := alOr(parP, func() any { return xaAirRtRefsUseArenaP(uBoth) })
+	arenaP := alOr(
+		parP,
+		func() any {
+			return alOr(xaAirRtRefsUseArenaP(uBoth), func() any { return xaAirRtRefsUseArenaP(extraRoots) })
+		},
+	)
 	cliArgsP := alOr(
 		xaAirRtInListP("rt_b_cli_args", uBoth),
 		func() any {
@@ -454,21 +459,7 @@ func xaAirRtCompactElfAltsExt(uRefs any, uAll any, extraRoots any, daemonP any, 
 			return alCons(alCons("rt_err_i64_msg", "rt_err_type"), a3c)
 		}
 	}()
-	a3c2 := func() any {
-		if alTruthy(arenaP) {
-			return a3c1
-		} else {
-			return xaAppendFast(
-				[]any{
-					alCons("rt_arena_unwind_to", "rt_pal_futex_table_destroy"),
-					alCons("rt_arena_unwind_to_depth", "rt_pal_futex_table_destroy"),
-					alCons("rt_w1s_sync_arenas", "rt_pal_futex_table_destroy"),
-					alCons("rt_w1s_arena_grow", "rt_pal_futex_table_init"),
-				},
-				a3c1,
-			)
-		}
-	}()
+	a3c2 := func() any { if alTruthy(arenaP) { return a3c1 }; return xaAppendFast(xaAirRtNoArenaElfAlts(), a3c1) }()
 	a3d := func() any { if alTruthy(tryP) { return a3c2 }; return alCons(alCons("rt_fatal_str", "rt_fatal_str_plain"), a3c2) }()
 	ubits := xaAirRtDietScanBits(uBoth, 0)
 	noConsts := ((!(cmod == nil)) &&
@@ -1722,7 +1713,9 @@ func xaAirRtMergeRoutineGroupsIndexed(groups any) any {
 }
 
 // Compute raw runtime reachability, also recording references to non-routine labels for static-data liveness.
-func xaAirRtRawWorklistIndexed(wl any, visited any, aliasM any, bodyM any, target any, bcloTbl any, index any) any {
+// Tail worklist helper threading the lazy-expansion table cache across indexed raw routines.
+// local
+func xaAirRtRawWorklistIndexedLoop(wl any, visited any, aliasM any, bodyM any, target any, bcloTbl any, index any, cache any) any {
 	if (wl == nil) {
 		return visited
 	} else {
@@ -1731,27 +1724,37 @@ func xaAirRtRawWorklistIndexed(wl any, visited any, aliasM any, bodyM any, targe
 		canon := func() any { if stringp(sym) { return xaSbGetVal(sym, aliasM) }; return nil }()
 		key := func() any { if (canon == nil) { return sym }; return canon }()
 		if ((!stringp(key)) || alTruthy(xaSbHasP(key, visited))) {
-			return xaAirRtRawWorklistIndexed(rest, visited, aliasM, bodyM, target, bcloTbl, index)
+			return xaAirRtRawWorklistIndexedLoop(rest, visited, aliasM, bodyM, target, bcloTbl, index, cache)
 		} else {
 			visited1 := xaSbPut(key, true, visited)
 			deps := func() any { if (canon == nil) { return nil }; return xaAirM4bTmplDeps(index, canon, rest) }()
-			next := func() any {
-				if (canon == nil) {
-					clo := func() any { if ((alLen(key) >= 7) && alEqual(alSub(key, 0, 7), "rt_clo_")) { return xaSbGetVal(key, bcloTbl) }; return nil }()
-					if (clo == nil) {
-						return xaAirRtTrampDeps(key, rest)
-					} else {
-						return alCons(alHead(clo), rest)
-					}
-				} else if alTruthy(deps) {
-					return alTail(deps)
-				} else {
-					return xaAirRtRawScanBody(xaAirRtW1nExpandLazyBody(xaSbGetVal(canon, bodyM)), target, bcloTbl, rest)
-				}
-			}()
-			return xaAirRtRawWorklistIndexed(next, visited1, aliasM, bodyM, target, bcloTbl, index)
+			if (canon == nil) {
+				clo := func() any { if ((alLen(key) >= 7) && alEqual(alSub(key, 0, 7), "rt_clo_")) { return xaSbGetVal(key, bcloTbl) }; return nil }()
+				next := func() any { if (clo == nil) { return xaAirRtTrampDeps(key, rest) }; return alCons(alHead(clo), rest) }()
+				return xaAirRtRawWorklistIndexedLoop(next, visited1, aliasM, bodyM, target, bcloTbl, index, cache)
+			} else if alTruthy(deps) {
+				return xaAirRtRawWorklistIndexedLoop(
+					alTail(deps),
+					visited1,
+					aliasM,
+					bodyM,
+					target,
+					bcloTbl,
+					index,
+					cache,
+				)
+			} else {
+				bc := xaAirRtW1nExpandLazyBodyCached(xaSbGetVal(canon, bodyM), cache)
+				next := xaAirRtRawScanBody(alHead(bc), target, bcloTbl, rest)
+				return xaAirRtRawWorklistIndexedLoop(next, visited1, aliasM, bodyM, target, bcloTbl, index, alTail(bc))
+			}
 		}
 	}
+}
+
+// Indexed variant of `xa-air-rt-raw-worklist`: uses template deps when available and scans raw bodies otherwise.
+func xaAirRtRawWorklistIndexed(wl any, visited any, aliasM any, bodyM any, target any, bcloTbl any, index any) any {
+	return xaAirRtRawWorklistIndexedLoop(wl, visited, aliasM, bodyM, target, bcloTbl, index, nil)
 }
 
 // Filter portable data by label; only data referenced by a kept routine needs eager interning in a static ELF.
@@ -1850,14 +1853,14 @@ func xaAirRtBcloRefsFromLists(fnLists any, dataLists any) any {
 	return reverse(alTail(r1))
 }
 
-// Map routine names (a template-selected runtime carries names) back to their merged raw forms; forms pass through.
+// Map routine names (a template-selected runtime carries names) back to their merged lazy forms; forms pass through.
 func xaAirRtNamedForms(rforms any) any {
 	if ((rforms == nil) || (!stringp(alHead(rforms)))) {
 		return rforms
 	} else {
 		return xaAirRtNamesToForms(
 			rforms,
-			xaAirRtIndexFormsByName(xaAirRtFullMergedForms(), map[any]any{}),
+			xaAirRtIndexFormsByName(xaAirRtFullMergedFormsLazy(), map[any]any{}),
 			nil,
 		)
 	}

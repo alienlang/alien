@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 65 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 66 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -731,7 +731,17 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       return al_or(try_p, [&]() -> AlVal { return xa_air_rt_refs_use_clo_p(u_both); });
     }
   );
-  const auto arena_p = al_or(par_p, [&]() -> AlVal { return xa_air_rt_refs_use_arena_p(u_both); });
+  const auto arena_p = al_or(
+    par_p,
+    [&]() -> AlVal {
+      return al_or(
+        xa_air_rt_refs_use_arena_p(u_both),
+        [&]() -> AlVal {
+          return xa_air_rt_refs_use_arena_p(extra_roots);
+        }
+      );
+    }
+  );
   const auto cli_args_p = al_or(
     xa_air_rt_in_list_p("rt_b_cli_args", u_both),
     [&]() -> AlVal {
@@ -783,21 +793,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       return al_cons(al_cons("rt_err_i64_msg", "rt_err_type"), a3c);
     }
   }();
-  const auto a3c2 = [&]() -> AlVal {
-    if (al_truthy(arena_p)) {
-      return a3c1;
-    } else {
-      return xa_append_fast(
-        sexp(
-          al_cons("rt_arena_unwind_to", "rt_pal_futex_table_destroy"),
-          al_cons("rt_arena_unwind_to_depth", "rt_pal_futex_table_destroy"),
-          al_cons("rt_w1s_sync_arenas", "rt_pal_futex_table_destroy"),
-          al_cons("rt_w1s_arena_grow", "rt_pal_futex_table_init")
-        ),
-        a3c1
-      );
-    }
-  }();
+  const auto a3c2 = al_if(al_truthy(arena_p), [&]() { return a3c1; }, [&]() { return xa_append_fast(xa_air_rt_no_arena_elf_alts(), a3c1); });
   const auto a3d = al_if(al_truthy(try_p), [&]() { return a3c2; }, [&]() { return al_cons(al_cons("rt_fatal_str", "rt_fatal_str_plain"), a3c2); });
   const auto ubits = xa_air_rt_diet_scan_bits(u_both, int64_t{0});
   const auto no_consts = ((!al_is_null(cmod)) &&
@@ -2098,7 +2094,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Compute raw runtime reachability, also recording references to non-routine labels for static-data liveness.
-[[nodiscard]] AlVal xa_air_rt_raw_worklist_indexed(auto wl, auto visited, auto alias_m, auto body_m, auto target, auto bclo_tbl, auto index) {
+/// Tail worklist helper threading the lazy-expansion table cache across indexed raw routines.
+// local
+[[nodiscard]] AlVal xa_air_rt_raw_worklist_indexed_loop(auto wl, auto visited, auto alias_m, auto body_m, auto target, auto bclo_tbl, auto index, auto cache) {
   if (al_is_null(wl)) {
     return visited;
   } else {
@@ -2107,32 +2105,73 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     const auto canon = al_if(al_is_str(sym), [&]() { return xa_sb_get_val(sym, alias_m); }, [&]() { return nullptr; });
     const auto key = al_if(al_is_null(canon), [&]() { return sym; }, [&]() { return canon; });
     if ((!al_is_str(key)) || al_truthy(xa_sb_has_p(key, visited))) {
-      return xa_air_rt_raw_worklist_indexed(rest, visited, alias_m, body_m, target, bclo_tbl, index);
+      return xa_air_rt_raw_worklist_indexed_loop(
+        rest,
+        visited,
+        alias_m,
+        body_m,
+        target,
+        bclo_tbl,
+        index,
+        cache
+      );
     } else {
       const auto visited1 = xa_sb_put(key, true, visited);
       const auto deps = al_if(al_is_null(canon), [&]() { return nullptr; }, [&]() { return xa_air_m4b_tmpl_deps(index, canon, rest); });
-      const auto next = [&]() -> AlVal {
-        if (al_is_null(canon)) {
-          const auto clo = al_if(((al_len(key) >= int64_t{7}) && al_equal(al_sub(key, int64_t{0}, int64_t{7}), "rt_clo_")), [&]() { return xa_sb_get_val(key, bclo_tbl); }, [&]() { return nullptr; });
-          if (al_is_null(clo)) {
-            return xa_air_rt_tramp_deps(key, rest);
-          } else {
-            return al_cons(al_head(clo), rest);
-          }
-        } else if (al_truthy(deps)) {
-          return al_tail(deps);
-        } else {
-          return xa_air_rt_raw_scan_body(
-            xa_air_rt_w1n_expand_lazy_body(xa_sb_get_val(canon, body_m)),
-            target,
-            bclo_tbl,
-            rest
-          );
-        }
-      }();
-      return xa_air_rt_raw_worklist_indexed(next, visited1, alias_m, body_m, target, bclo_tbl, index);
+      if (al_is_null(canon)) {
+        const auto clo = al_if(((al_len(key) >= int64_t{7}) && al_equal(al_sub(key, int64_t{0}, int64_t{7}), "rt_clo_")), [&]() { return xa_sb_get_val(key, bclo_tbl); }, [&]() { return nullptr; });
+        const auto next = al_if(al_is_null(clo), [&]() { return xa_air_rt_tramp_deps(key, rest); }, [&]() { return al_cons(al_head(clo), rest); });
+        return xa_air_rt_raw_worklist_indexed_loop(
+          next,
+          visited1,
+          alias_m,
+          body_m,
+          target,
+          bclo_tbl,
+          index,
+          cache
+        );
+      } else if (al_truthy(deps)) {
+        return xa_air_rt_raw_worklist_indexed_loop(
+          al_tail(deps),
+          visited1,
+          alias_m,
+          body_m,
+          target,
+          bclo_tbl,
+          index,
+          cache
+        );
+      } else {
+        const auto bc = xa_air_rt_w1n_expand_lazy_body_cached(xa_sb_get_val(canon, body_m), cache);
+        const auto next = xa_air_rt_raw_scan_body(al_head(bc), target, bclo_tbl, rest);
+        return xa_air_rt_raw_worklist_indexed_loop(
+          next,
+          visited1,
+          alias_m,
+          body_m,
+          target,
+          bclo_tbl,
+          index,
+          al_tail(bc)
+        );
+      }
     }
   }
+}
+
+/// Indexed variant of `xa-air-rt-raw-worklist`: uses template deps when available and scans raw bodies otherwise.
+[[nodiscard]] AlVal xa_air_rt_raw_worklist_indexed(auto wl, auto visited, auto alias_m, auto body_m, auto target, auto bclo_tbl, auto index) {
+  return xa_air_rt_raw_worklist_indexed_loop(
+    wl,
+    visited,
+    alias_m,
+    body_m,
+    target,
+    bclo_tbl,
+    index,
+    nullptr
+  );
 }
 
 /// Filter portable data by label; only data referenced by a kept routine needs eager interning in a static ELF.
@@ -2238,14 +2277,14 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   return al_reverse(al_tail(r1));
 }
 
-/// Map routine names (a template-selected runtime carries names) back to their merged raw forms; forms pass through.
+/// Map routine names (a template-selected runtime carries names) back to their merged lazy forms; forms pass through.
 [[nodiscard]] AlVal xa_air_rt_named_forms(auto rforms) {
   if (al_is_null(rforms) || (!al_is_str(al_head(rforms)))) {
     return rforms;
   } else {
     return xa_air_rt_names_to_forms(
       rforms,
-      xa_air_rt_index_forms_by_name(xa_air_rt_full_merged_forms(), AlMap{}),
+      xa_air_rt_index_forms_by_name(xa_air_rt_full_merged_forms_lazy(), AlMap{}),
       nullptr
     );
   }

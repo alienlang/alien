@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 74 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 77 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_rt_w1n_ryu_bsp_list/0, xa_air_rt_w1n_ryu_binv_list/0, xa_air_rt_w1n_ryu_csp_list/0, xa_air_rt_w1n_ryu_cinv_list/0, xa_air_rt_w1n_p5_list_loop/3, xa_air_rt_w1n_ryu_hot/5, xa_air_rt_w1n_p5div_list/4, xa_air_rt_w1n_f64_pow10_list/0, xa_air_rt_w1n_pow10_u64_list/0, xa_air_rt_w1n_i100_strs_rev/2, xa_air_rt_w1n_data/0, xa_air_rt_w1n_parse_fixnum_fast_routine/0, xa_air_rt_w1n_scan_dec_exp_routine/0, xa_air_rt_w1n_swar8_binds/2, xa_air_rt_w1n_dlen8/1, xa_air_rt_w1n_put_d8/3, xa_air_rt_w1n_expand_list/4, xa_air_rt_w1n_lazy_list/4, xa_air_rt_w1n_expand_lazy_tag/1, xa_air_rt_w1n_expand_if_lazy/1, xa_air_rt_w1n_expand_lazy_body/1, xa_air_rt_w1n_expand_lazy_forms/2, xa_air_rt_w1n_ntbl/0, xa_air_rt_w1n_stmpl/0, xa_air_rt_w1n_routines/0, xa_air_rt_w1n_routines_lazy/0]).
+-export([xa_air_rt_w1n_ryu_bsp_list/0, xa_air_rt_w1n_ryu_binv_list/0, xa_air_rt_w1n_ryu_csp_list/0, xa_air_rt_w1n_ryu_cinv_list/0, xa_air_rt_w1n_p5_list_loop/3, xa_air_rt_w1n_ryu_hot/5, xa_air_rt_w1n_p5div_list/4, xa_air_rt_w1n_f64_pow10_list/0, xa_air_rt_w1n_pow10_u64_list/0, xa_air_rt_w1n_i100_strs_rev/2, xa_air_rt_w1n_data/0, xa_air_rt_w1n_parse_fixnum_fast_routine/0, xa_air_rt_w1n_scan_dec_exp_routine/0, xa_air_rt_w1n_swar8_binds/2, xa_air_rt_w1n_dlen8/1, xa_air_rt_w1n_put_d8/3, xa_air_rt_w1n_expand_list/4, xa_air_rt_w1n_lazy_list/4, xa_air_rt_w1n_expand_lazy_tag_cached/2, xa_air_rt_w1n_expand_lazy_tag/1, xa_air_rt_w1n_expand_if_lazy/1, xa_air_rt_w1n_expand_lazy_body_cached/2, xa_air_rt_w1n_expand_lazy_body/1, xa_air_rt_w1n_expand_lazy_forms/2, xa_air_rt_w1n_ntbl/0, xa_air_rt_w1n_stmpl/0, xa_air_rt_w1n_routines/0, xa_air_rt_w1n_routines_lazy/0]).
 
 %% Returns the Ryu compressed 128-bit positive power-of-5 base table (26 u64 words) for f64 formatting.
 xa_air_rt_w1n_ryu_bsp_list() ->
@@ -880,23 +880,58 @@ xa_air_rt_w1n_lazy_list(Rs, Kind, Ntbl, Acc) ->
     Nvec = xa_air_rt_w1n_fill_nmap(Ntbl, #{}),
     xa_air_rt_w1n_lazy_loop(Rs, Kind, Nvec, Acc).
 
-%% Expand a single (xa-lazy-rt kind it) marker into its full AIR routine form.
-xa_air_rt_w1n_expand_lazy_tag(Ltag) ->
+%% Expand a single (xa-lazy-rt kind it) marker with an immutable 4-tuple cache `(smap w1n-nv w1d-nv empty-nv)`.
+%% Returns `(expanded-form . updated-cache)`, building each table at most once on demand.
+xa_air_rt_w1n_expand_lazy_tag_cached(Ltag, Cache) ->
     Kind = al_car(al_cdr(Ltag)),
     It = al_car(al_cdr(al_cdr(Ltag))),
-    Ntbl = case (Kind =:= w1n) of
-        true -> xa_air_rt_w1n_ntbl();
+    Smap0 = case (Cache =:= nil orelse Cache =:= []) of
+        true -> nil;
+        false -> al_car(Cache)
+    end,
+    W1n0 = case (Cache =:= nil orelse Cache =:= []) of
+        true -> nil;
+        false -> al_car(al_cdr(Cache))
+    end,
+    W1d0 = case (Cache =:= nil orelse Cache =:= []) of
+        true -> nil;
+        false -> al_car(al_cdr(al_cdr(Cache)))
+    end,
+    Emp0 = case (Cache =:= nil orelse Cache =:= []) of
+        true -> nil;
+        false -> al_car(al_cdr(al_cdr(al_cdr(Cache))))
+    end,
+    Smap1 = case (Smap0 =:= nil orelse Smap0 =:= []) of
+        true -> xa_air_rt_w1n_make_smap(xa_air_rt_w1n_stmpl());
+        false -> Smap0
+    end,
+    W1n1 = case ((Kind =:= w1n) andalso (W1n0 =:= nil orelse W1n0 =:= [])) of
+        true -> xa_air_rt_w1n_fill_nmap(xa_air_rt_w1n_ntbl(), #{});
+        false -> W1n0
+    end,
+    W1d1 = case ((Kind =:= w1d) andalso (W1d0 =:= nil orelse W1d0 =:= [])) of
+        true -> xa_air_rt_w1n_fill_nmap(xa_air_rt_w1d_bytes_ntbl(), #{});
+        false -> W1d0
+    end,
+    Emp1 = case ((Kind =:= w2p) andalso (Emp0 =:= nil orelse Emp0 =:= [])) of
+        true -> #{};
+        false -> Emp0
+    end,
+    Nvec = case (Kind =:= w1n) of
+        true -> W1n1;
         false -> case (Kind =:= w1d) of
-            true -> xa_air_rt_w1d_bytes_ntbl();
+            true -> W1d1;
             false -> case (Kind =:= w2p) of
-                true -> nil;
+                true -> Emp1;
                 false -> error("xa-air-rt-w1n: unknown lazy routine kind")
             end
         end
     end,
-    Nvec = xa_air_rt_w1n_fill_nmap(Ntbl, #{}),
-    Smap = xa_air_rt_w1n_make_smap(xa_air_rt_w1n_stmpl()),
-    xa_air_rt_w1n_expand_one(It, Nvec, Smap).
+    [xa_air_rt_w1n_expand_one(It, Nvec, Smap1) | [Smap1, W1n1, W1d1, Emp1]].
+
+%% Expand a single (xa-lazy-rt kind it) marker into its full AIR routine form.
+xa_air_rt_w1n_expand_lazy_tag(Ltag) ->
+    al_car(xa_air_rt_w1n_expand_lazy_tag_cached(Ltag, nil)).
 
 %% Extract the lazy tag (xa-lazy-rt kind it) from a routine form, or return nil if already expanded.
 % local
@@ -931,29 +966,47 @@ xa_air_rt_w1n_expand_if_lazy(F) ->
         false -> xa_air_rt_w1n_expand_lazy_tag(Lt)
     end.
 
-%% If raw routine body `b` is a lazy marker `((xa-lazy-rt kind it))`, expand and return its full AIR body list.
-xa_air_rt_w1n_expand_lazy_body(B) ->
+%% Cached variant of `xa-air-rt-w1n-expand-lazy-body`: returns `(expanded-body . updated-cache)`.
+xa_air_rt_w1n_expand_lazy_body_cached(B, Cache) ->
     case ((is_list(B) andalso B =/= []) andalso
         al_pairp(al_car(B)) andalso
         (al_car(al_car(B)) =:= 'xa-lazy-rt')) of
         true ->
-            Full = xa_air_rt_w1n_expand_lazy_tag(al_car(B)),
+            Res = xa_air_rt_w1n_expand_lazy_tag_cached(al_car(B), Cache),
+            Full = al_car(Res),
             R5 = al_cdr(al_cdr(al_cdr(al_cdr(al_cdr(Full))))),
-            case ((is_list(R5) andalso R5 =/= []) andalso
-                al_pairp(al_car(R5)) andalso
-                (al_car(al_car(R5)) =:= attrs)) of
-                true -> al_cdr(R5);
-                false -> R5
-            end;
-        false -> B
+            al_cons(case ((is_list(R5) andalso R5 =/= []) andalso
+    al_pairp(al_car(R5)) andalso
+    (al_car(al_car(R5)) =:= attrs)) of
+    true -> al_cdr(R5);
+    false -> R5
+end, al_cdr(Res));
+        false -> al_cons(B, Cache)
+    end.
+
+%% If raw routine body `b` is a lazy marker `((xa-lazy-rt kind it))`, expand and return its full AIR body list.
+xa_air_rt_w1n_expand_lazy_body(B) ->
+    al_car(xa_air_rt_w1n_expand_lazy_body_cached(B, nil)).
+
+%% Tail loop expanding lazy routine forms in `fs` while building smap and nvecs at most once on demand.
+% local
+xa_air_rt_w1n_expand_lazy_forms_loop(Fs, Acc, Cache) ->
+    case (Fs =:= nil orelse Fs =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            F = al_car(Fs),
+            Lt = xa_air_rt_w1n_form_lazy_tag(F),
+            case (Lt =:= nil orelse Lt =:= []) of
+                true -> xa_air_rt_w1n_expand_lazy_forms_loop(al_cdr(Fs), al_cons(F, Acc), Cache);
+                false ->
+                    Res = xa_air_rt_w1n_expand_lazy_tag_cached(Lt, Cache),
+                    xa_air_rt_w1n_expand_lazy_forms_loop(al_cdr(Fs), al_cons(al_car(Res), Acc), al_cdr(Res))
+            end
     end.
 
 %% Expand any lazy routine forms in `fs` onto `acc` (reversed) in tail position.
 xa_air_rt_w1n_expand_lazy_forms(Fs, Acc) ->
-    case (Fs =:= nil orelse Fs =:= []) of
-        true -> lists:reverse(Acc);
-        false -> xa_air_rt_w1n_expand_lazy_forms(al_cdr(Fs), al_cons(xa_air_rt_w1n_expand_if_lazy(al_car(Fs)), Acc))
-    end.
+    xa_air_rt_w1n_expand_lazy_forms_loop(Fs, Acc, nil).
 
 %% Numeric AIR routine/sub-form templates (part 1).
 % local
