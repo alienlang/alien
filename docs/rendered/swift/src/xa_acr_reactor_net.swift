@@ -1584,11 +1584,11 @@ private func xaAcrReactorTcpPinRoutines() -> Any? {
             nil,
             ["attrs", "noguard"],
             [
-                "let",
-                [["pins", "i64", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_tcp_fd_pins_raw"]], 0]]],
+                "$x9",
+                ["pins", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_tcp_fd_pins_raw"]], 0]],
                 [
-                    "if",
-                    ["!=", "pins", 0],
+                    "$x12",
+                    "pins",
                     [
                         "let",
                         [["cw", "i64", ["load", "i64", ["i64->ptr", ["+", ["tc-load", "base"], 122896]], 0]]],
@@ -2053,14 +2053,18 @@ private func xaAcrReactorTcpOwnerRoutines() -> Any? {
             ["val"],
             ["call-void", "rt_w1s_chk_cap", 8],
             [
-                "let",
+                "$x9",
                 [
-                    ["fw", "i64", ["val->i64", "fd_val"]],
-                    ["lw", "i64", ["val->i64", "lane_val"]],
-                    ["ew", "i64", ["val->i64", "expect_val"]],
-                    ["nw", "i64", ["val->i64", "new_val"]]
+                    "fw",
+                    ["val->i64", "fd_val"],
+                    "lw",
+                    ["val->i64", "lane_val"],
+                    "ew",
+                    ["val->i64", "expect_val"],
+                    "nw",
+                    ["val->i64", "new_val"]
                 ],
-                ["if", ["!=", ["and", ["or", ["or", "fw", "ew"], "nw"], 7], 0], ["ret", [nil]]],
+                ["$x12", ["and", ["or", ["or", "fw", "ew"], "nw"], 7], ["ret", [nil]]],
                 [
                     "if",
                     ["==", "lw", 8],
@@ -2090,27 +2094,26 @@ private func xaAcrReactorTcpOwnerRoutines() -> Any? {
                     ]
                 ],
                 [
-                    "let*",
-                    [["th", "i64", ["sar", "fw", 3]], ["fd", "i64", ["call", "rt_acr_tcp_fd_get", "th"]]],
+                    "$x8",
+                    ["th", ["sar", "fw", 3], "fd", ["call", "rt_acr_tcp_fd_get", "th"]],
                     ["if", ["<", "fd", 0], ["ret", [nil]]],
                     [
-                        "let*",
+                        "$x8",
                         [
+                            "ep",
                             [
-                                "ep",
-                                "i64",
-                                [
-                                    "+",
-                                    ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_tcp_fd_tbl"]], 0],
-                                    ["shl", ["and", "th", 1048575], 6]
-                                ]
+                                "+",
+                                ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_tcp_fd_tbl"]], 0],
+                                ["shl", ["and", "th", 1048575], 6]
                             ],
-                            ["at", "i64", ["+", "ep", ["if", ["==", "lw", 16], 56, 48]]]
+                            "at",
+                            ["+", "ep", ["if", ["==", "lw", 16], 56, 48]]
                         ],
                         [
-                            "if",
+                            "$x11",
                             ["and", ["==", "lw", 16], [">", ["load-acq", "i64", ["i64->ptr", "ep"], 48], -16]],
-                            ["progn", ["call-void", "rt_acr_tcp_fd_put", "th"], ["ret", [nil]]]
+                            ["call-void", "rt_acr_tcp_fd_put", "th"],
+                            ["ret", [nil]]
                         ],
                         [
                             "let-mv",
@@ -2402,24 +2405,23 @@ private func xaAcrReactorTcpReadEntryRoutines() -> Any? {
             [
                 "let",
                 [["cw", "i64", ["load", "i64", ["i64->ptr", ["+", ["tc-load", "base"], 122896]], 0]]],
+                ["$x16", ["==", "cw", 0], "rt_acr_tcp_read_stk", "fd_val", "max_bytes_val", "timeout_ms_val"],
                 [
-                    "if",
-                    ["==", "cw", 0],
-                    ["tailcall", "rt_acr_tcp_read_stk", "fd_val", "max_bytes_val", "timeout_ms_val"]
-                ],
-                [
-                    "let",
+                    "$x9",
                     [
-                        ["fw", "i64", ["val->i64", "fd_val"]],
-                        ["mw", "i64", ["val->i64", "max_bytes_val"]],
-                        ["tw", "i64", ["val->i64", "timeout_ms_val"]]
+                        "fw",
+                        ["val->i64", "fd_val"],
+                        "mw",
+                        ["val->i64", "max_bytes_val"],
+                        "tw",
+                        ["val->i64", "timeout_ms_val"]
                     ],
                     [
-                        "if",
-                        ["==", ["and", ["or", ["or", "fw", "mw"], "tw"], 7], 0],
+                        "$x13",
+                        ["and", ["or", ["or", "fw", "mw"], "tw"], 7],
                         [
-                            "let",
-                            [["max_b", "i64", ["sar", "mw", 3]], ["th", "i64", ["sar", "fw", 3]]],
+                            "$x9",
+                            ["max_b", ["sar", "mw", 3], "th", ["sar", "fw", 3]],
                             [
                                 "if",
                                 [
@@ -2431,39 +2433,35 @@ private func xaAcrReactorTcpReadEntryRoutines() -> Any? {
                                     ["==", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_uring_pbuf_on"]], 0], 0]
                                 ],
                                 [
-                                    "let",
+                                    "$x9",
                                     [
-                                        ["pins", "i64", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_tcp_fd_pins"]], 0]],
-                                        ["tbl_p", "i64", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_tcp_fd_tbl"]], 0]]
+                                        "pins",
+                                        ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_tcp_fd_pins"]], 0],
+                                        "tbl_p",
+                                        ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_tcp_fd_tbl"]], 0]
                                     ],
                                     [
                                         "if",
                                         ["and", ["!=", "pins", 0], ["!=", "tbl_p", 0]],
                                         [
-                                            "let",
+                                            "$x9",
                                             [
-                                                [
-                                                    "st0",
-                                                    "i64",
-                                                    ["load-acq", "i64", ["i64->ptr", ["+", "tbl_p", ["shl", ["and", "th", 1048575], 6]]], 8]
-                                                ]
+                                                "st0",
+                                                ["load-acq", "i64", ["i64->ptr", ["+", "tbl_p", ["shl", ["and", "th", 1048575], 6]]], 8]
                                             ],
                                             [
-                                                "if",
+                                                "$x11",
                                                 [
                                                     "and",
                                                     ["!=", ["and", "st0", 4194304], 0],
-                                                    ["==", ["and", ["shr", "st0", 54], 511], ["+", ["load", "i64", ["i64->ptr", "cw"], 72], 1]]
+                                                    ["==", ["$x21", "st0", 54, 511], ["+", ["load", "i64", ["i64->ptr", "cw"], 72], 1]]
                                                 ],
                                                 [
-                                                    "progn",
-                                                    [
-                                                        "if",
-                                                        ["and", ["==", ["tc-load", "sandbox"], 2], ["==", ["and", ["tc-load", "caps-mask"], 8], 0]],
-                                                        ["tailcall", "rt_w2p_sb_cap_err_val"]
-                                                    ],
-                                                    ["tailcall", "rt_acr_tcp_read_pinned", "th", "max_b", ["sar", "tw", 3], "pins"]
-                                                ]
+                                                    "if",
+                                                    ["and", ["==", ["tc-load", "sandbox"], 2], ["==", ["and", ["tc-load", "caps-mask"], 8], 0]],
+                                                    ["tailcall", "rt_w2p_sb_cap_err_val"]
+                                                ],
+                                                ["tailcall", "rt_acr_tcp_read_pinned", "th", "max_b", ["sar", "tw", 3], "pins"]
                                             ]
                                         ]
                                     ]
@@ -3147,249 +3145,209 @@ private func xaAcrReactorTcpSendfileRoutines() -> Any? {
 
 /// Return Alien-S v2 routines for the owned TCP handle table and all 6 non-blocking IPv4 TCP primitives.
 func xaAcrReactorTcpRoutines() -> Any? {
-    return xaAcrReactorConcat(
-        [
-            xaAcrReactorTcpTableRoutines(),
-            xaAcrReactorTcpPinRoutines(),
-            xaAcrReactorTcpRefRoutines(),
-            xaAcrReactorTcpPutRoutines(),
-            xaAcrReactorTcpOwnerRoutines(),
-            xaAcrReactorTcpListenRoutines(),
-            xaAcrReactorTcpAcceptRoutines(),
-            xaAcrReactorTcpReadEntryRoutines(),
-            xaAcrReactorTcpWriteRoutines(),
-            xaAcrReactorTcpXferRoutines(),
-            xaAcrReactorTcpSendfileRoutines()
-        ]
+    return xaAirRtW1nExpandList(
+        xaAcrReactorConcat(
+            [
+                xaAcrReactorTcpTableRoutines(),
+                xaAcrReactorTcpPinRoutines(),
+                xaAcrReactorTcpRefRoutines(),
+                xaAcrReactorTcpPutRoutines(),
+                xaAcrReactorTcpOwnerRoutines(),
+                xaAcrReactorTcpListenRoutines(),
+                xaAcrReactorTcpAcceptRoutines(),
+                xaAcrReactorTcpReadEntryRoutines(),
+                xaAcrReactorTcpWriteRoutines(),
+                xaAcrReactorTcpXferRoutines(),
+                xaAcrReactorTcpSendfileRoutines()
+            ]
+        ),
+        nil,
+        xaAirRtW1nStmpl(),
+        nil
     )
 }
 
 /// Emit the IPv6 literal parser.
 private func xaAcrReactorV6ParseRoutines() -> Any? {
-    return [[
-        "routine",
-        "rt_acr_parse_ipv6",
-        [["s_ptr", "i64"], ["slen", "i64"], ["out16", "i64"]],
-        "->",
-        ["i64"],
-        ["attrs", "noguard"],
+    return [
         [
-            "if",
-            ["==", "slen", 9],
+            "routine",
+            "rt_acr_parse_ipv6",
+            [["$x7", "s_ptr", "slen", "out16"]],
+            "i64",
             [
-                "let",
+                "if",
+                ["==", "slen", 9],
                 [
-                    ["lc", "i64", ["val->i64", ["data", "acr_d_reactor_localhost"]]],
-                    ["eq_p", "i64", 1],
-                    ["k", "i64", 0]
+                    "$x9",
+                    ["lc", ["val->i64", ["data", "acr_d_reactor_localhost"]], "eq_p", 1, "k", 0],
+                    [
+                        "while",
+                        ["<", "k", 9],
+                        [
+                            "if",
+                            [
+                                "!=",
+                                ["zext", "i64", ["load", "i8", ["i64->ptr", "s_ptr"], "k"]],
+                                ["zext", "i64", ["load", "i8", ["i64->ptr", "lc"], "k"]]
+                            ],
+                            ["progn", ["set!", "eq_p", 0], ["break"]]
+                        ],
+                        ["set!", "k", ["+", "k", 1]]
+                    ],
+                    [
+                        "$x12",
+                        "eq_p",
+                        [
+                            "progn",
+                            ["memset", ["i64->ptr", "out16"], 0, 16],
+                            ["$x4", ["i64->ptr", "out16"], 15, 1],
+                            ["ret", 1]
+                        ]
+                    ]
+                ]
+            ],
+            ["if", ["or", ["<", "slen", 2], [">", "slen", 45]], ["ret", 0]],
+            [
+                "$x9",
+                ["groups", ["ptr->i64", ["alloca", 16]], "ng", 0, "dc_idx", -1, "pos", 0],
+                ["memset", ["i64->ptr", "groups"], 0, 16],
+                [
+                    "$x11",
+                    ["==", ["$x5", ["i64->ptr", "s_ptr"], 0], 58],
+                    ["$x14", ["!=", ["$x5", ["i64->ptr", "s_ptr"], 1], 58], 0],
+                    ["$x10", "dc_idx", 0, "pos", 2]
                 ],
                 [
                     "while",
-                    ["<", "k", 9],
+                    ["<", "pos", "slen"],
+                    ["if", [">=", "ng", 8], ["ret", 0]],
                     [
-                        "if",
+                        "$x9",
+                        ["gstart", "pos", "gval", 0, "nd", 0],
                         [
-                            "!=",
-                            ["zext", "i64", ["load", "i8", ["i64->ptr", "s_ptr"], "k"]],
-                            ["zext", "i64", ["load", "i8", ["i64->ptr", "lc"], "k"]]
-                        ],
-                        ["progn", ["set!", "eq_p", 0], ["break"]]
-                    ],
-                    ["set!", "k", ["+", "k", 1]]
-                ],
-                [
-                    "if",
-                    ["!=", "eq_p", 0],
-                    [
-                        "progn",
-                        ["memset", ["i64->ptr", "out16"], 0, 16],
-                        ["store", "i8", ["i64->ptr", "out16"], 15, ["trunc", "i8", 1]],
-                        ["ret", 1]
-                    ]
-                ]
-            ]
-        ],
-        ["if", ["or", ["<", "slen", 2], [">", "slen", 45]], ["ret", 0]],
-        [
-            "let",
-            [
-                ["groups", "i64", ["ptr->i64", ["alloca", 16]]],
-                ["ng", "i64", 0],
-                ["dc_idx", "i64", -1],
-                ["pos", "i64", 0]
-            ],
-            ["memset", ["i64->ptr", "groups"], 0, 16],
-            [
-                "if",
-                ["==", ["zext", "i64", ["load", "i8", ["i64->ptr", "s_ptr"], 0]], 58],
-                [
-                    "progn",
-                    ["if", ["!=", ["zext", "i64", ["load", "i8", ["i64->ptr", "s_ptr"], 1]], 58], ["ret", 0]],
-                    ["set!", "dc_idx", 0],
-                    ["set!", "pos", 2]
-                ]
-            ],
-            [
-                "while",
-                ["<", "pos", "slen"],
-                ["if", [">=", "ng", 8], ["ret", 0]],
-                [
-                    "let",
-                    [["gstart", "i64", "pos"], ["gval", "i64", 0], ["nd", "i64", 0]],
-                    [
-                        "while",
-                        ["<", "pos", "slen"],
-                        [
-                            "let",
-                            [["c", "i64", ["zext", "i64", ["load", "i8", ["i64->ptr", "s_ptr"], "pos"]]], ["d", "i64", -1]],
+                            "while",
+                            ["<", "pos", "slen"],
                             [
-                                "if",
-                                ["and", [">=", "c", 48], ["<=", "c", 57]],
-                                ["set!", "d", ["-", "c", 48]],
+                                "$x9",
+                                ["c", ["zext", "i64", ["load", "i8", ["i64->ptr", "s_ptr"], "pos"]], "d", -1],
                                 [
                                     "if",
-                                    ["and", [">=", "c", 97], ["<=", "c", 102]],
-                                    ["set!", "d", ["-", "c", 87]],
-                                    ["if", ["and", [">=", "c", 65], ["<=", "c", 70]], ["set!", "d", ["-", "c", 55]]]
-                                ]
-                            ],
-                            ["if", ["<", "d", 0], ["break"]],
-                            ["set!", "gval", ["or", ["shl", "gval", 4], "d"]],
-                            ["set!", "nd", ["+", "nd", 1]],
-                            ["if", [">", "nd", 4], ["ret", 0]],
-                            ["set!", "pos", ["+", "pos", 1]]
-                        ]
-                    ],
-                    ["if", ["==", "nd", 0], ["ret", 0]],
-                    [
-                        "if",
-                        [
-                            "and",
-                            ["<", "pos", "slen"],
-                            ["==", ["zext", "i64", ["load", "i8", ["i64->ptr", "s_ptr"], "pos"]], 46]
+                                    ["and", [">=", "c", 48], ["<=", "c", 57]],
+                                    ["set!", "d", ["-", "c", 48]],
+                                    [
+                                        "if",
+                                        ["and", [">=", "c", 97], ["<=", "c", 102]],
+                                        ["set!", "d", ["-", "c", 87]],
+                                        ["$x15", ["and", [">=", "c", 65], ["<=", "c", 70]], "d", ["-", "c", 55]]
+                                    ]
+                                ],
+                                ["if", ["<", "d", 0], ["break"]],
+                                ["set!", "gval", ["$x28", "gval", 4, "d"]],
+                                ["set!", "nd", ["+", "nd", 1]],
+                                ["if", [">", "nd", 4], ["ret", 0]],
+                                ["set!", "pos", ["+", "pos", 1]]
+                            ]
                         ],
+                        ["$x13", "nd", ["ret", 0]],
                         [
-                            "progn",
+                            "$x11",
+                            [
+                                "and",
+                                ["<", "pos", "slen"],
+                                ["==", ["zext", "i64", ["load", "i8", ["i64->ptr", "s_ptr"], "pos"]], 46]
+                            ],
                             ["if", ["or", ["and", ["==", "ng", 0], ["<", "dc_idx", 0]], [">", "ng", 6]], ["ret", 0]],
                             [
-                                "let",
-                                [["ip4", "i64", ["call", "rt_w2p_parse_ipv4", ["+", "s_ptr", "gstart"], ["-", "slen", "gstart"]]]],
+                                "$x9",
+                                ["ip4", ["call", "rt_w2p_parse_ipv4", ["+", "s_ptr", "gstart"], ["-", "slen", "gstart"]]],
                                 ["if", ["<", "ip4", 0], ["ret", 0]],
-                                ["store", "i8", ["i64->ptr", "groups"], ["*", "ng", 2], ["trunc", "i8", ["and", "ip4", 255]]],
-                                [
-                                    "store",
-                                    "i8",
-                                    ["i64->ptr", "groups"],
-                                    ["+", ["*", "ng", 2], 1],
-                                    ["trunc", "i8", ["and", ["shr", "ip4", 8], 255]]
-                                ],
-                                [
-                                    "store",
-                                    "i8",
-                                    ["i64->ptr", "groups"],
-                                    ["+", ["*", "ng", 2], 2],
-                                    ["trunc", "i8", ["and", ["shr", "ip4", 16], 255]]
-                                ],
-                                [
-                                    "store",
-                                    "i8",
-                                    ["i64->ptr", "groups"],
-                                    ["+", ["*", "ng", 2], 3],
-                                    ["trunc", "i8", ["and", ["shr", "ip4", 24], 255]]
-                                ],
-                                ["set!", "ng", ["+", "ng", 2]],
+                                ["$x4", ["i64->ptr", "groups"], ["*", "ng", 2], ["and", "ip4", 255]],
+                                ["$x4", ["i64->ptr", "groups"], ["$x22", "ng", 2, 1], ["$x21", "ip4", 8, 255]],
+                                ["$x4", ["i64->ptr", "groups"], ["$x22", "ng", 2, 2], ["$x21", "ip4", 16, 255]],
+                                ["$x4", ["i64->ptr", "groups"], ["$x22", "ng", 2, 3], ["$x21", "ip4", 24, 255]],
+                                ["$x23", "ng", 2],
                                 ["set!", "pos", "slen"],
                                 ["break"]
                             ]
-                        ]
-                    ],
-                    [
-                        "store",
-                        "i8",
-                        ["i64->ptr", "groups"],
-                        ["*", "ng", 2],
-                        ["trunc", "i8", ["and", ["shr", "gval", 8], 255]]
-                    ],
-                    [
-                        "store",
-                        "i8",
-                        ["i64->ptr", "groups"],
-                        ["+", ["*", "ng", 2], 1],
-                        ["trunc", "i8", ["and", "gval", 255]]
-                    ],
-                    ["set!", "ng", ["+", "ng", 1]],
-                    ["if", ["==", "pos", "slen"], ["break"]],
-                    ["if", ["!=", ["zext", "i64", ["load", "i8", ["i64->ptr", "s_ptr"], "pos"]], 58], ["ret", 0]],
-                    ["set!", "pos", ["+", "pos", 1]],
-                    ["if", ["==", "pos", "slen"], ["ret", 0]],
-                    [
-                        "if",
-                        ["==", ["zext", "i64", ["load", "i8", ["i64->ptr", "s_ptr"], "pos"]], 58],
+                        ],
+                        ["$x4", ["i64->ptr", "groups"], ["*", "ng", 2], ["$x21", "gval", 8, 255]],
+                        ["$x4", ["i64->ptr", "groups"], ["$x22", "ng", 2, 1], ["and", "gval", 255]],
+                        ["$x23", "ng", 1],
+                        ["if", ["==", "pos", "slen"], ["break"]],
+                        ["if", ["!=", ["zext", "i64", ["load", "i8", ["i64->ptr", "s_ptr"], "pos"]], 58], ["ret", 0]],
+                        ["set!", "pos", ["+", "pos", 1]],
+                        ["if", ["==", "pos", "slen"], ["ret", 0]],
                         [
-                            "progn",
+                            "$x11",
+                            ["==", ["zext", "i64", ["load", "i8", ["i64->ptr", "s_ptr"], "pos"]], 58],
                             ["if", [">=", "dc_idx", 0], ["ret", 0]],
                             ["set!", "dc_idx", "ng"],
                             ["set!", "pos", ["+", "pos", 1]],
                             ["if", ["==", "pos", "slen"], ["break"]]
                         ]
                     ]
-                ]
-            ],
-            ["memset", ["i64->ptr", "out16"], 0, 16],
-            [
-                "if",
-                ["<", "dc_idx", 0],
-                [
-                    "progn",
-                    ["if", ["!=", "ng", 8], ["ret", 0]],
-                    [
-                        "let",
-                        [["i", "i64", 0]],
-                        [
-                            "while",
-                            ["<", "i", 16],
-                            ["store", "i8", ["i64->ptr", "out16"], "i", ["load", "i8", ["i64->ptr", "groups"], "i"]],
-                            ["set!", "i", ["+", "i", 1]]
-                        ]
-                    ],
-                    ["ret", 1]
                 ],
+                ["memset", ["i64->ptr", "out16"], 0, 16],
                 [
-                    "progn",
-                    ["if", [">=", "ng", 8], ["ret", 0]],
+                    "if",
+                    ["<", "dc_idx", 0],
                     [
-                        "let",
+                        "progn",
+                        ["if", ["!=", "ng", 8], ["ret", 0]],
                         [
-                            ["head_b", "i64", ["*", "dc_idx", 2]],
-                            ["zero_b", "i64", ["*", ["-", 8, "ng"], 2]],
-                            ["tail_b", "i64", ["*", ["-", "ng", "dc_idx"], 2]],
-                            ["i", "i64", 0]
-                        ],
-                        [
-                            "while",
-                            ["<", "i", "head_b"],
-                            ["store", "i8", ["i64->ptr", "out16"], "i", ["load", "i8", ["i64->ptr", "groups"], "i"]],
-                            ["set!", "i", ["+", "i", 1]]
-                        ],
-                        ["set!", "i", 0],
-                        [
-                            "while",
-                            ["<", "i", "tail_b"],
+                            "let",
+                            [["i", "i64", 0]],
                             [
-                                "store",
-                                "i8",
-                                ["i64->ptr", "out16"],
-                                ["+", ["+", "head_b", "zero_b"], "i"],
-                                ["load", "i8", ["i64->ptr", "groups"], ["+", "head_b", "i"]]
-                            ],
-                            ["set!", "i", ["+", "i", 1]]
+                                "while",
+                                ["<", "i", 16],
+                                ["store", "i8", ["i64->ptr", "out16"], "i", ["load", "i8", ["i64->ptr", "groups"], "i"]],
+                                ["set!", "i", ["+", "i", 1]]
+                            ]
                         ],
                         ["ret", 1]
+                    ],
+                    [
+                        "progn",
+                        ["if", [">=", "ng", 8], ["ret", 0]],
+                        [
+                            "$x9",
+                            [
+                                "head_b",
+                                ["*", "dc_idx", 2],
+                                "zero_b",
+                                ["*", ["-", 8, "ng"], 2],
+                                "tail_b",
+                                ["*", ["-", "ng", "dc_idx"], 2],
+                                "i",
+                                0
+                            ],
+                            [
+                                "while",
+                                ["<", "i", "head_b"],
+                                ["store", "i8", ["i64->ptr", "out16"], "i", ["load", "i8", ["i64->ptr", "groups"], "i"]],
+                                ["set!", "i", ["+", "i", 1]]
+                            ],
+                            ["set!", "i", 0],
+                            [
+                                "while",
+                                ["<", "i", "tail_b"],
+                                [
+                                    "store",
+                                    "i8",
+                                    ["i64->ptr", "out16"],
+                                    ["$x40", "head_b", "zero_b", "i"],
+                                    ["load", "i8", ["i64->ptr", "groups"], ["+", "head_b", "i"]]
+                                ],
+                                ["set!", "i", ["+", "i", 1]]
+                            ],
+                            ["ret", 1]
+                        ]
                     ]
                 ]
             ]
         ]
-    ]]
+    ]
 }
 
 /// Emit IPv4/IPv6 address formatting and IPv6 TCP listen.
@@ -5001,17 +4959,22 @@ private func xaAcrReactorV6UdpGroRoutines() -> Any? {
 
 /// Return Alien-S v2 routines for IPv6 parsing/formatting, IPv6 TCP, and non-blocking UDP.
 func xaAcrReactorV6UdpRoutines() -> Any? {
-    return xaAcrReactorConcat(
-        [
-            xaAcrReactorV6ParseRoutines(),
-            xaAcrReactorV6FmtRoutines(),
-            xaAcrReactorV6UdpBindRoutines(),
-            xaAcrReactorV6UdpIoRoutines(),
-            xaAcrReactorV6UdpRecvBatchRoutine(),
-            xaAcrReactorV6UdpSendBatchRoutine(),
-            xaAcrReactorV6UdpGsoRoutines(),
-            xaAcrReactorV6UdpGroRoutines()
-        ]
+    return xaAirRtW1nExpandList(
+        xaAcrReactorConcat(
+            [
+                xaAcrReactorV6ParseRoutines(),
+                xaAcrReactorV6FmtRoutines(),
+                xaAcrReactorV6UdpBindRoutines(),
+                xaAcrReactorV6UdpIoRoutines(),
+                xaAcrReactorV6UdpRecvBatchRoutine(),
+                xaAcrReactorV6UdpSendBatchRoutine(),
+                xaAcrReactorV6UdpGsoRoutines(),
+                xaAcrReactorV6UdpGroRoutines()
+            ]
+        ),
+        nil,
+        xaAirRtW1nStmpl(),
+        nil
     )
 }
 

@@ -550,14 +550,7 @@ private fun xaAcrReactorAppleKqueueRoutines(): Any? {
         listOf(
             "routine",
             "rt_acr_kqueue_pack_ev",
-            listOf(
-                listOf("kev_ptr", "i64"),
-                listOf("ident", "i64"),
-                listOf("filter", "i64"),
-                listOf("flags", "i64"),
-                listOf("fflags", "i64"),
-                listOf("udata", "i64")
-            ),
+            listOf(listOf("\$x7", "kev_ptr", "ident", "filter", "flags", "fflags", "udata")),
             "->",
             null,
             listOf("attrs", "noguard"),
@@ -568,26 +561,18 @@ private fun xaAcrReactorAppleKqueueRoutines(): Any? {
                 listOf("store", "i16", "kp", 8L, listOf("trunc", "i16", "filter")),
                 listOf("store", "i16", "kp", 10L, listOf("trunc", "i16", "flags")),
                 listOf("store", "i32", "kp", 12L, listOf("trunc", "i32", "fflags")),
-                listOf("store", "i64", "kp", 16L, 0L),
-                listOf("store", "i64", "kp", 24L, "udata")
+                listOf("\$x3", "kp", 16L, 0L, 24L, "udata")
             )
         ),
         listOf(
             "routine",
             "rt_acr_kqueue_apply",
-            listOf(listOf("kq", "i64"), listOf("kevs", "i64"), listOf("nch", "i64")),
-            "->",
-            listOf("i64"),
-            listOf("attrs", "noguard"),
+            listOf(listOf("\$x7", "kq", "kevs", "nch")),
+            "i64",
             listOf(
-                "let",
-                listOf(
-                    listOf("ts", "i64", listOf("ptr->i64", listOf("alloca", 16L))),
-                    listOf("rc", "i64", 0L),
-                    listOf("i", "i64", 0L)
-                ),
-                listOf("store", "i64", listOf("i64->ptr", "ts"), 0L, 0L),
-                listOf("store", "i64", listOf("i64->ptr", "ts"), 8L, 0L),
+                "\$x9",
+                listOf("ts", listOf("ptr->i64", listOf("alloca", 16L)), "rc", 0L, "i", 0L),
+                listOf("\$x3", listOf("i64->ptr", "ts"), 0L, 0L, 8L, 0L),
                 listOf(
                     "while",
                     listOf("==", 1L, 1L),
@@ -606,8 +591,8 @@ private fun xaAcrReactorAppleKqueueRoutines(): Any? {
                     ),
                     listOf("if", listOf(">=", "rc", 0L), listOf("break")),
                     listOf(
-                        "let",
-                        listOf(listOf("e", "i64", listOf("call", "rt_pal_neg_errno"))),
+                        "\$x9",
+                        listOf("e", listOf("call", "rt_pal_neg_errno")),
                         listOf("if", listOf("!=", "e", -4L), listOf("ret", "e"))
                     )
                 ),
@@ -615,28 +600,27 @@ private fun xaAcrReactorAppleKqueueRoutines(): Any? {
                     "while",
                     listOf("<", "i", "rc"),
                     listOf(
-                        "let*",
+                        "\$x8",
                         listOf(
-                            listOf("kp", "i64", listOf("+", "kevs", listOf("shl", "i", 5L))),
+                            "kp",
+                            listOf("+", "kevs", listOf("shl", "i", 5L)),
+                            "kfl",
                             listOf(
-                                "kfl",
-                                "i64",
-                                listOf(
-                                    "and",
-                                    listOf("zext", "i64", listOf("load", "i16", listOf("i64->ptr", "kp"), 10L)),
-                                    65535L
-                                )
+                                "and",
+                                listOf("zext", "i64", listOf("load", "i16", listOf("i64->ptr", "kp"), 10L)),
+                                65535L
                             ),
-                            listOf("err", "i64", listOf("load", "i64", listOf("i64->ptr", "kp"), 16L))
+                            "err",
+                            listOf("\$x6", "kp", 16L)
                         ),
                         listOf(
-                            "if",
+                            "\$x14",
                             listOf(
                                 "and",
                                 listOf("!=", listOf("and", "kfl", 16384L), 0L),
                                 listOf("and", listOf("!=", "err", 0L), listOf("!=", "err", 2L))
                             ),
-                            listOf("ret", listOf("-", 0L, listOf("call", "rt_pal_map_os_errno", "err")))
+                            listOf("-", 0L, listOf("call", "rt_pal_map_os_errno", "err"))
                         )
                     ),
                     listOf("set!", "i", listOf("+", "i", 1L))
@@ -647,31 +631,19 @@ private fun xaAcrReactorAppleKqueueRoutines(): Any? {
         listOf(
             "routine",
             "rt_acr_reactor_arm_fd",
+            listOf(listOf("\$x7", "kq", "fd", "mask", "udata", "persist")),
+            "i64",
             listOf(
-                listOf("kq", "i64"),
-                listOf("fd", "i64"),
-                listOf("mask", "i64"),
-                listOf("udata", "i64"),
-                listOf("persist", "i64")
-            ),
-            "->",
-            listOf("i64"),
-            listOf("attrs", "noguard"),
-            listOf(
-                "let",
+                "\$x9",
+                listOf("kevs", listOf("ptr->i64", listOf("alloca", 128L)), "rfl", 66L, "wfl", 66L),
                 listOf(
-                    listOf("kevs", "i64", listOf("ptr->i64", listOf("alloca", 128L))),
-                    listOf("rfl", "i64", 66L),
-                    listOf("wfl", "i64", 66L)
-                ),
-                listOf(
-                    "if",
-                    listOf("!=", "persist", 0L),
-                    listOf("progn", listOf("set!", "rfl", 97L), listOf("set!", "wfl", 97L)),
+                    "\$x12",
+                    "persist",
+                    listOf("progn", listOf("\$x10", "rfl", 97L, "wfl", 97L)),
                     listOf(
                         "progn",
-                        listOf("if", listOf("!=", listOf("and", "mask", 1L), 0L), listOf("set!", "rfl", 81L)),
-                        listOf("if", listOf("!=", listOf("and", "mask", 4L), 0L), listOf("set!", "wfl", 81L))
+                        listOf("\$x12", listOf("and", "mask", 1L), listOf("set!", "rfl", 81L)),
+                        listOf("\$x12", listOf("and", "mask", 4L), listOf("set!", "wfl", 81L))
                     )
                 ),
                 listOf("call-void", "rt_acr_kqueue_pack_ev", "kevs", "fd", -1L, 66L, 0L, 0L),
@@ -702,13 +674,11 @@ private fun xaAcrReactorAppleKqueueRoutines(): Any? {
         listOf(
             "routine",
             "rt_acr_kqueue_del_fd",
-            listOf(listOf("kq", "i64"), listOf("fd", "i64")),
-            "->",
-            listOf("i64"),
-            listOf("attrs", "noguard"),
+            listOf(listOf("\$x7", "kq", "fd")),
+            "i64",
             listOf(
-                "let",
-                listOf(listOf("kevs", "i64", listOf("ptr->i64", listOf("alloca", 64L)))),
+                "\$x9",
+                listOf("kevs", listOf("ptr->i64", listOf("alloca", 64L))),
                 listOf("call-void", "rt_acr_kqueue_pack_ev", "kevs", "fd", -1L, 66L, 0L, 0L),
                 listOf("call-void", "rt_acr_kqueue_pack_ev", listOf("+", "kevs", 32L), "fd", -2L, 66L, 0L, 0L),
                 listOf("call-void", "rt_acr_kqueue_apply", "kq", "kevs", 2L),
@@ -723,8 +693,8 @@ private fun xaAcrReactorAppleKqueueRoutines(): Any? {
             null,
             listOf("attrs", "noguard"),
             listOf(
-                "let",
-                listOf(listOf("kev", "i64", listOf("ptr->i64", listOf("alloca", 32L)))),
+                "\$x9",
+                listOf("kev", listOf("ptr->i64", listOf("alloca", 32L))),
                 listOf("call-void", "rt_acr_kqueue_pack_ev", "kev", 1L, -10L, 0L, 16777216L, 0L),
                 listOf(
                     "while",
@@ -745,15 +715,10 @@ private fun xaAcrReactorAppleKqueueRoutines(): Any? {
             "routine",
             "rt_acr_sys_epoll_create1",
             listOf(listOf("flags", "i64")),
-            "->",
-            listOf("i64"),
-            listOf("attrs", "noguard"),
+            "i64",
             listOf(
-                "let",
-                listOf(
-                    listOf("kq", "i64", -1L),
-                    listOf("kev", "i64", listOf("ptr->i64", listOf("alloca", 32L)))
-                ),
+                "\$x9",
+                listOf("kq", -1L, "kev", listOf("ptr->i64", listOf("alloca", 32L))),
                 listOf(
                     "while",
                     listOf("==", 1L, 1L),
@@ -764,8 +729,8 @@ private fun xaAcrReactorAppleKqueueRoutines(): Any? {
                     ),
                     listOf("if", listOf(">=", "kq", 0L), listOf("break")),
                     listOf(
-                        "let",
-                        listOf(listOf("e", "i64", listOf("call", "rt_pal_neg_errno"))),
+                        "\$x9",
+                        listOf("e", listOf("call", "rt_pal_neg_errno")),
                         listOf("if", listOf("!=", "e", -4L), listOf("ret", "e"))
                     )
                 ),
@@ -783,13 +748,9 @@ private fun xaAcrReactorAppleKqueueRoutines(): Any? {
                         0L
                     ),
                     listOf(
-                        "let",
-                        listOf(listOf("e", "i64", listOf("call", "rt_pal_neg_errno"))),
-                        listOf(
-                            "if",
-                            listOf("!=", "e", -4L),
-                            listOf("progn", listOf("sys-void", "close", "kq"), listOf("ret", "e"))
-                        )
+                        "\$x9",
+                        listOf("e", listOf("call", "rt_pal_neg_errno")),
+                        listOf("\$x11", listOf("!=", "e", -4L), listOf("sys-void", "close", "kq"), listOf("ret", "e"))
                     )
                 ),
                 listOf("ret", "kq")
@@ -798,33 +759,16 @@ private fun xaAcrReactorAppleKqueueRoutines(): Any? {
         listOf(
             "routine",
             "rt_acr_sys_epoll_ctl",
-            listOf(listOf("kq", "i64"), listOf("op", "i64"), listOf("fd", "i64"), listOf("ev", "i64")),
-            "->",
-            listOf("i64"),
-            listOf("attrs", "noguard"),
-            listOf("if", listOf("==", "op", 2L), listOf("tailcall", "rt_acr_kqueue_del_fd", "kq", "fd")),
+            listOf(listOf("\$x7", "kq", "op", "fd", "ev")),
+            "i64",
+            listOf("\$x16", listOf("==", "op", 2L), "rt_acr_kqueue_del_fd", "kq", "fd"),
             listOf(
-                "let*",
+                "\$x8",
                 listOf(
-                    listOf(
-                        "em",
-                        "i64",
-                        listOf(
-                            "and",
-                            listOf("zext", "i64", listOf("load", "i32", listOf("i64->ptr", "ev"), 0L)),
-                            4294967295L
-                        )
-                    ),
-                    listOf(
-                        "dat",
-                        "i64",
-                        listOf(
-                            "load",
-                            "i64",
-                            listOf("i64->ptr", listOf("+", "ev", listOf("if", listOf("==", listOf("arch-id"), 0L), 4L, 8L))),
-                            0L
-                        )
-                    )
+                    "em",
+                    listOf("and", listOf("\$x29", listOf("i64->ptr", "ev"), 0L), 4294967295L),
+                    "dat",
+                    listOf("\$x6", listOf("+", "ev", listOf("if", listOf("==", listOf("arch-id"), 0L), 4L, 8L)), 0L)
                 ),
                 listOf(
                     "tailcall",
@@ -833,7 +777,7 @@ private fun xaAcrReactorAppleKqueueRoutines(): Any? {
                     "fd",
                     "em",
                     "dat",
-                    listOf("if", listOf("!=", listOf("and", "em", 2147483648L), 0L), 1L, 0L)
+                    listOf("\$x12", listOf("and", "em", 2147483648L), 1L, 0L)
                 )
             )
         )
@@ -846,45 +790,49 @@ private fun xaAcrReactorAppleSysRoutines(): Any? {
         listOf(
             "routine",
             "rt_acr_sys_epoll_pwait",
-            listOf(
-                listOf("kq", "i64"),
-                listOf("buf", "i64"),
-                listOf("maxev", "i64"),
-                listOf("tmo", "i64"),
-                listOf("sm", "i64"),
-                listOf("ssz", "i64")
-            ),
-            "->",
-            listOf("i64"),
-            listOf("attrs", "noguard"),
+            listOf(listOf("\$x7", "kq", "buf", "maxev", "tmo", "sm", "ssz")),
+            "i64",
             listOf(
                 "let",
                 listOf(
                     listOf("ts", "ptr", listOf("alloca", 16L)),
                     listOf("one", "ptr", listOf("alloca", 32L)),
-                    listOf("ts_i", "i64", 0L),
-                    listOf("nk", "i64", listOf("shr", "maxev", 1L)),
-                    listOf("kbuf", "i64", "buf"),
-                    listOf("stride", "i64", listOf("if", listOf("==", listOf("arch-id"), 0L), 12L, 16L)),
-                    listOf("n", "i64", 0L),
-                    listOf("i", "i64", 0L),
-                    listOf("o", "i64", 0L)
+                    listOf(
+                        "\$x2",
+                        "ts_i",
+                        0L,
+                        "nk",
+                        listOf("shr", "maxev", 1L),
+                        "kbuf",
+                        "buf",
+                        "stride",
+                        listOf("if", listOf("==", listOf("arch-id"), 0L), 12L, 16L),
+                        "n",
+                        0L,
+                        "i",
+                        0L,
+                        "o",
+                        0L
+                    )
                 ),
                 listOf("if", listOf("<", "maxev", 1L), listOf("ret", -22L)),
                 listOf(
-                    "if",
+                    "\$x11",
                     listOf(">=", "tmo", 0L),
                     listOf(
-                        "progn",
-                        listOf("store", "i64", "ts", 0L, listOf("sdiv", "tmo", 1000L)),
-                        listOf("store", "i64", "ts", 8L, listOf("*", listOf("srem", "tmo", 1000L), 1000000L)),
-                        listOf("set!", "ts_i", listOf("ptr->i64", "ts"))
-                    )
+                        "\$x3",
+                        "ts",
+                        0L,
+                        listOf("sdiv", "tmo", 1000L),
+                        8L,
+                        listOf("*", listOf("srem", "tmo", 1000L), 1000000L)
+                    ),
+                    listOf("set!", "ts_i", listOf("ptr->i64", "ts"))
                 ),
                 listOf(
-                    "if",
+                    "\$x11",
                     listOf("<", "nk", 1L),
-                    listOf("progn", listOf("set!", "nk", 1L), listOf("set!", "kbuf", listOf("ptr->i64", "one")))
+                    listOf("\$x10", "nk", 1L, "kbuf", listOf("ptr->i64", "one"))
                 ),
                 listOf(
                     "set!",
@@ -900,76 +848,54 @@ private fun xaAcrReactorAppleSysRoutines(): Any? {
                     "while",
                     listOf("<", "i", "n"),
                     listOf(
-                        "let*",
+                        "\$x8",
                         listOf(
-                            listOf("kp", "i64", listOf("+", "kbuf", listOf("shl", "i", 5L))),
+                            "kp",
+                            listOf("+", "kbuf", listOf("shl", "i", 5L)),
+                            "filt",
+                            listOf("sext", "i64", listOf("load", "i16", listOf("i64->ptr", "kp"), 8L)),
+                            "kfl",
                             listOf(
-                                "filt",
-                                "i64",
-                                listOf("sext", "i64", listOf("load", "i16", listOf("i64->ptr", "kp"), 8L))
+                                "and",
+                                listOf("zext", "i64", listOf("load", "i16", listOf("i64->ptr", "kp"), 10L)),
+                                65535L
                             ),
-                            listOf(
-                                "kfl",
-                                "i64",
-                                listOf(
-                                    "and",
-                                    listOf("zext", "i64", listOf("load", "i16", listOf("i64->ptr", "kp"), 10L)),
-                                    65535L
-                                )
-                            ),
-                            listOf(
-                                "kff",
-                                "i64",
-                                listOf("zext", "i64", listOf("load", "i32", listOf("i64->ptr", "kp"), 12L))
-                            ),
-                            listOf("ud", "i64", listOf("load", "i64", listOf("i64->ptr", "kp"), 24L)),
-                            listOf("rev", "i64", 0L)
+                            "kff",
+                            listOf("\$x29", listOf("i64->ptr", "kp"), 12L),
+                            "ud",
+                            listOf("\$x6", "kp", 24L),
+                            "rev",
+                            0L
                         ),
                         listOf(
-                            "if",
+                            "\$x11",
                             listOf("!=", "filt", -10L),
                             listOf(
-                                "progn",
+                                "\$x11",
+                                listOf("==", "filt", -1L),
+                                listOf("set!", "rev", 1L),
+                                listOf("\$x12", listOf("and", "kfl", 32768L), listOf("set!", "rev", listOf("or", "rev", 16L)))
+                            ),
+                            listOf(
+                                "\$x11",
+                                listOf("==", "filt", -2L),
+                                listOf("set!", "rev", 4L),
                                 listOf(
-                                    "if",
-                                    listOf("==", "filt", -1L),
-                                    listOf(
-                                        "progn",
-                                        listOf("set!", "rev", 1L),
-                                        listOf(
-                                            "if",
-                                            listOf("!=", listOf("and", "kfl", 32768L), 0L),
-                                            listOf("set!", "rev", listOf("or", "rev", 16L))
-                                        )
-                                    )
-                                ),
-                                listOf(
-                                    "if",
-                                    listOf("==", "filt", -2L),
-                                    listOf(
-                                        "progn",
-                                        listOf("set!", "rev", 4L),
-                                        listOf(
-                                            "if",
-                                            listOf("and", listOf("!=", listOf("and", "kfl", 32768L), 0L), listOf("!=", "kff", 0L)),
-                                            listOf("set!", "rev", listOf("or", "rev", 8L))
-                                        )
-                                    )
-                                ),
-                                listOf(
-                                    "if",
-                                    listOf("!=", listOf("and", "kfl", 16384L), 0L),
-                                    listOf("set!", "rev", listOf("or", "rev", 8L))
-                                ),
-                                listOf(
-                                    "call-void",
-                                    "rt_acr_reactor_pack_ev",
-                                    listOf("+", "buf", listOf("*", "o", "stride")),
+                                    "\$x15",
+                                    listOf("and", listOf("!=", listOf("and", "kfl", 32768L), 0L), listOf("!=", "kff", 0L)),
                                     "rev",
-                                    "ud"
-                                ),
-                                listOf("set!", "o", listOf("+", "o", 1L))
-                            )
+                                    listOf("or", "rev", 8L)
+                                )
+                            ),
+                            listOf("\$x15", listOf("!=", listOf("and", "kfl", 16384L), 0L), "rev", listOf("or", "rev", 8L)),
+                            listOf(
+                                "call-void",
+                                "rt_acr_reactor_pack_ev",
+                                listOf("+", "buf", listOf("*", "o", "stride")),
+                                "rev",
+                                "ud"
+                            ),
+                            listOf("\$x23", "o", 1L)
                         )
                     ),
                     listOf("set!", "i", listOf("+", "i", 1L))
@@ -980,86 +906,64 @@ private fun xaAcrReactorAppleSysRoutines(): Any? {
         listOf(
             "routine",
             "rt_acr_sys_epoll_pwait2",
-            listOf(
-                listOf("kq", "i64"),
-                listOf("buf", "i64"),
-                listOf("maxev", "i64"),
-                listOf("ts", "i64"),
-                listOf("sm", "i64"),
-                listOf("ssz", "i64")
-            ),
-            "->",
-            listOf("i64"),
-            listOf("attrs", "noguard"),
+            listOf(listOf("\$x7", "kq", "buf", "maxev", "ts", "sm", "ssz")),
+            "i64",
             listOf("ret", -38L)
         ),
         listOf(
             "routine",
             "rt_acr_sys_getsockname",
-            listOf(listOf("fd", "i64"), listOf("sa", "i64"), listOf("alen", "i64")),
-            "->",
-            listOf("i64"),
-            listOf("attrs", "noguard"),
+            listOf(listOf("\$x7", "fd", "sa", "alen")),
+            "i64",
             listOf("tailcall", "rt_pal_getsockname", "fd", "sa", "alen")
         ),
         listOf(
             "routine",
             "rt_acr_sys_getpeername",
-            listOf(listOf("fd", "i64"), listOf("sa", "i64"), listOf("alen", "i64")),
-            "->",
-            listOf("i64"),
-            listOf("attrs", "noguard"),
+            listOf(listOf("\$x7", "fd", "sa", "alen")),
+            "i64",
             listOf("tailcall", "rt_pal_getpeername", "fd", "sa", "alen")
         ),
         listOf(
             "routine",
             "rt_acr_sys_sendmsg",
-            listOf(listOf("fd", "i64"), listOf("mh", "i64"), listOf("flags", "i64")),
-            "->",
-            listOf("i64"),
-            listOf("attrs", "noguard"),
+            listOf(listOf("\$x7", "fd", "mh", "flags")),
+            "i64",
             listOf("tailcall", "rt_pal_sendmsg", "fd", "mh", "flags")
         ),
         listOf(
             "routine",
             "rt_acr_sys_sendfile",
-            listOf(listOf("fd", "i64"), listOf("ffd", "i64"), listOf("offp", "i64"), listOf("count", "i64")),
-            "->",
-            listOf("i64"),
-            listOf("attrs", "noguard"),
+            listOf(listOf("\$x7", "fd", "ffd", "offp", "count")),
+            "i64",
             listOf(
                 "let",
                 listOf(
                     listOf("lenp", "ptr", listOf("alloca", 8L)),
-                    listOf("off", "i64", listOf("load", "i64", listOf("i64->ptr", "offp"), 0L))
+                    listOf("off", "i64", listOf("\$x6", "offp", 0L))
                 ),
                 listOf("store", "i64", "lenp", 0L, "count"),
                 listOf(
-                    "let*",
+                    "\$x8",
                     listOf(
+                        "rc",
                         listOf(
-                            "rc",
+                            "sext",
                             "i64",
                             listOf(
-                                "sext",
-                                "i64",
-                                listOf(
-                                    "trunc",
-                                    "i32",
-                                    listOf("call-ext-raw", "sendfile", 0L, "ffd", "fd", "off", listOf("ptr->i64", "lenp"), 0L, 0L)
-                                )
+                                "trunc",
+                                "i32",
+                                listOf("call-ext-raw", "sendfile", 0L, "ffd", "fd", "off", listOf("ptr->i64", "lenp"), 0L, 0L)
                             )
                         ),
-                        listOf("sent", "i64", listOf("load", "i64", "lenp", 0L))
+                        "sent",
+                        listOf("load", "i64", "lenp", 0L)
                     ),
                     listOf(
-                        "if",
+                        "\$x11",
                         listOf(">", "sent", 0L),
-                        listOf(
-                            "progn",
-                            listOf("store", "i64", listOf("i64->ptr", "offp"), 0L, listOf("+", "off", "sent")),
-                            listOf("ret", "sent")
-                        )
+                        listOf("store", "i64", listOf("i64->ptr", "offp"), 0L, listOf("+", "off", "sent")),
+                        listOf("ret", "sent")
                     ),
                     listOf("if", listOf("<", "rc", 0L), listOf("tailcall", "rt_pal_neg_errno")),
                     listOf("ret", 0L)
@@ -1069,93 +973,57 @@ private fun xaAcrReactorAppleSysRoutines(): Any? {
         listOf(
             "routine",
             "rt_acr_sys_splice",
-            listOf(
-                listOf("fi", "i64"),
-                listOf("oi", "i64"),
-                listOf("fo", "i64"),
-                listOf("oo", "i64"),
-                listOf("n", "i64"),
-                listOf("fl", "i64")
-            ),
-            "->",
-            listOf("i64"),
-            listOf("attrs", "noguard"),
+            listOf(listOf("\$x7", "fi", "oi", "fo", "oo", "n", "fl")),
+            "i64",
             listOf("ret", -38L)
         ),
         listOf(
             "routine",
             "rt_acr_sys_io_uring_setup",
-            listOf(listOf("entries", "i64"), listOf("params", "i64")),
-            "->",
-            listOf("i64"),
-            listOf("attrs", "noguard"),
+            listOf(listOf("\$x7", "entries", "params")),
+            "i64",
             listOf("ret", -38L)
         ),
         listOf(
             "routine",
             "rt_acr_sys_io_uring_enter",
-            listOf(
-                listOf("rfd", "i64"),
-                listOf("sub", "i64"),
-                listOf("minc", "i64"),
-                listOf("fl", "i64"),
-                listOf("sig", "i64"),
-                listOf("ssz", "i64")
-            ),
-            "->",
-            listOf("i64"),
-            listOf("attrs", "noguard"),
+            listOf(listOf("\$x7", "rfd", "sub", "minc", "fl", "sig", "ssz")),
+            "i64",
             listOf("ret", -38L)
         ),
         listOf(
             "routine",
             "rt_acr_sys_io_uring_register",
-            listOf(listOf("rfd", "i64"), listOf("op", "i64"), listOf("arg", "i64"), listOf("nargs", "i64")),
-            "->",
-            listOf("i64"),
-            listOf("attrs", "noguard"),
+            listOf(listOf("\$x7", "rfd", "op", "arg", "nargs")),
+            "i64",
             listOf("ret", -38L)
         ),
         listOf(
             "routine",
             "rt_acr_sys_recvmmsg",
-            listOf(
-                listOf("fd", "i64"),
-                listOf("mvec", "i64"),
-                listOf("vlen", "i64"),
-                listOf("fl", "i64"),
-                listOf("tmo", "i64")
-            ),
-            "->",
-            listOf("i64"),
-            listOf("attrs", "noguard"),
+            listOf(listOf("\$x7", "fd", "mvec", "vlen", "fl", "tmo")),
+            "i64",
             listOf("ret", -38L)
         ),
         listOf(
             "routine",
             "rt_acr_sys_sendmmsg",
-            listOf(listOf("fd", "i64"), listOf("mvec", "i64"), listOf("vlen", "i64"), listOf("fl", "i64")),
-            "->",
-            listOf("i64"),
-            listOf("attrs", "noguard"),
+            listOf(listOf("\$x7", "fd", "mvec", "vlen", "fl")),
+            "i64",
             listOf("ret", -38L)
         ),
         listOf(
             "routine",
             "rt_acr_sys_recvmsg",
-            listOf(listOf("fd", "i64"), listOf("mh", "i64"), listOf("fl", "i64")),
-            "->",
-            listOf("i64"),
-            listOf("attrs", "noguard"),
+            listOf(listOf("\$x7", "fd", "mh", "fl")),
+            "i64",
             listOf("ret", -38L)
         ),
         listOf(
             "routine",
             "rt_acr_sys_membarrier",
-            listOf(listOf("cmd", "i64"), listOf("fl", "i64")),
-            "->",
-            listOf("i64"),
-            listOf("attrs", "noguard"),
+            listOf(listOf("\$x7", "cmd", "fl")),
+            "i64",
             listOf("ret", -38L)
         )
     )
@@ -1163,7 +1031,12 @@ private fun xaAcrReactorAppleSysRoutines(): Any? {
 
 // Return Alien-S v2 routines that replace the Linux epoll/eventfd/socket ASM stubs on Apple targets.
 private fun xaAcrReactorAppleRoutines(): Any? {
-    return xaAcrReactorConcat(listOf(xaAcrReactorAppleKqueueRoutines(), xaAcrReactorAppleSysRoutines()))
+    return xaAirRtW1nExpandList(
+        xaAcrReactorConcat(listOf(xaAcrReactorAppleKqueueRoutines(), xaAcrReactorAppleSysRoutines())),
+        null,
+        xaAirRtW1nStmpl(),
+        null
+    )
 }
 
 // Return the signature allowlist for xa-acr-reactor-apple-routines (Apple manifests only).

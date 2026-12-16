@@ -185,88 +185,86 @@ xa_acr_dio_abi_read() ->
             ['call-void', "rt_w1s_chk_cap", 2],
             ['call-void', "rt_w1s_str_check_no_nul", path],
             [
-                'let*',
+                '$x8',
                 [
-                    [act, i64, [call, "rt_acr_current_actor"]],
-                    [po, i64, ['-', ['val->i64', path], 2]],
-                    [plen, i64, [load, i64, ['i64->ptr', po], 8]],
-                    [sb, i64, ['tc-load', sandbox]],
-                    [pstack, i64, ['ptr->i64', [alloca, 4096]]],
-                    [rstack, i64, ['ptr->i64', [alloca, 4096]]],
-                    [job, i64, ['ptr->i64', [alloca, 128]]]
+                    act,
+                    [call, "rt_acr_current_actor"],
+                    po,
+                    ['-', ['val->i64', path], 2],
+                    plen,
+                    [load, i64, ['i64->ptr', po], 8],
+                    sb,
+                    ['tc-load', sandbox],
+                    pstack,
+                    ['ptr->i64', [alloca, 4096]],
+                    rstack,
+                    ['ptr->i64', [alloca, 4096]],
+                    job,
+                    ['ptr->i64', [alloca, 128]]
                 ],
                 [
                     'let-mv',
                     [[pbuf, i64], [pcap, i64]],
                     [call, "rt_acr_dio_detach_cstr", ['+', po, 16], plen, pstack],
-                    ['if', ['==', pbuf, 0], [progn, ['call-void', "rt_w1s_io_err"], [ret, [nil]]]],
-                    [store, i64, ['i64->ptr', job], 16, 1],
-                    [store, i64, ['i64->ptr', job], 24, pbuf],
-                    [store, i64, ['i64->ptr', job], 32, rstack],
-                    [store, i64, ['i64->ptr', job], 40, 0],
-                    [store, i64, ['i64->ptr', job], 48, sb],
+                    ['$x13', pbuf, [progn, ['call-void', "rt_w1s_io_err"], [ret, [nil]]]],
+                    ['$x3', ['i64->ptr', job], 16, 1, 24, pbuf, 32, rstack, 40, 0, 48, sb],
                     ['call-void', "rt_acr_dio_submit_and_wait", act, job],
                     ['call-void', "rt_acr_dio_free_buf", pbuf, pcap],
                     [
                         'if',
                         ['==', [load, i64, ['i64->ptr', job], 88], 7],
                         [
-                            'let',
-                            [[sfd, i64, [load, i64, ['i64->ptr', job], 56]]],
+                            '$x9',
+                            [sfd, [load, i64, ['i64->ptr', job], 56]],
                             [
-                                'if',
+                                '$x11',
                                 ['!=', [call, "rt_acr_dio_cancelled", job], 0],
-                                [progn, ['sys-void', close, sfd], ['call-void', "rt_w1s_io_err"], [ret, [nil]]]
+                                ['sys-void', close, sfd],
+                                ['call-void', "rt_w1s_io_err"],
+                                [ret, [nil]]
                             ],
-                            [store, i64, ['i64->ptr', job], 16, 21],
-                            [store, i64, ['i64->ptr', job], 24, sfd],
-                            [store, i64, ['i64->ptr', job], 32, rstack],
-                            [store, i64, ['i64->ptr', job], 40, 0],
-                            [store, i64, ['i64->ptr', job], 48, sb],
-                            [store, i64, ['i64->ptr', job], 56, 0],
-                            [store, i64, ['i64->ptr', job], 64, 0],
-                            [store, i64, ['i64->ptr', job], 72, 0],
-                            [store, i64, ['i64->ptr', job], 88, 0],
+                            ['$x3', ['i64->ptr', job], 16, 21, 24, sfd, 32, rstack, 40, 0, 48, sb, 56, 0, 64, 0, 72, 0, 88, 0],
                             ['call-void', "rt_acr_dio_submit_and_wait", act, job]
                         ]
                     ],
+                    ['$x12', [load, i64, ['i64->ptr', job], 88], [progn, ['call-void', "rt_w1s_io_err"], [ret, [nil]]]],
                     [
-                        'if',
-                        ['!=', [load, i64, ['i64->ptr', job], 88], 0],
-                        [progn, ['call-void', "rt_w1s_io_err"], [ret, [nil]]]
-                    ],
-                    [
-                        'let',
+                        '$x9',
                         [
-                            [rbuf, i64, [load, i64, ['i64->ptr', job], 56]],
-                            [rlen, i64, [load, i64, ['i64->ptr', job], 64]],
-                            [rcap, i64, [load, i64, ['i64->ptr', job], 72]]
+                            rbuf,
+                            [load, i64, ['i64->ptr', job], 56],
+                            rlen,
+                            ['$x6', job, 64],
+                            rcap,
+                            [load, i64, ['i64->ptr', job], 72]
                         ],
                         [
-                            'if',
+                            '$x11',
                             ['==', rlen, 0],
-                            [progn, ['call-void', "rt_acr_dio_free_buf", rbuf, rcap], [ret, [data, "acr_d_dio_empty"]]]
+                            ['call-void', "rt_acr_dio_free_buf", rbuf, rcap],
+                            [ret, [data, "acr_d_dio_empty"]]
                         ],
                         [
                             'if',
                             ['==', sb, 2],
                             [
-                                'let*',
+                                '$x8',
                                 [
-                                    [tc, i64, ['tc-load', base]],
-                                    [totb, i64, ['and', ['+', rlen, 24], -8]],
-                                    [used_sb, i64, ['-', ['hp-get'], [load, i64, ['i64->ptr', ['+', tc, 408]], 0]]],
-                                    [mlft, i64, [load, i64, ['i64->ptr', ['+', tc, 336]], 0]]
+                                    tc,
+                                    ['tc-load', base],
+                                    totb,
+                                    ['and', ['+', rlen, 24], -8],
+                                    used_sb,
+                                    ['-', ['hp-get'], [load, i64, ['i64->ptr', ['+', tc, 408]], 0]],
+                                    mlft,
+                                    [load, i64, ['i64->ptr', ['+', tc, 336]], 0]
                                 ],
                                 [
-                                    'if',
+                                    '$x11',
                                     ['or', ['u>', used_sb, mlft], ['u>', totb, ['-', mlft, used_sb]]],
-                                    [
-                                        progn,
-                                        ['call-void', "rt_acr_dio_free_buf", rbuf, rcap],
-                                        ['call-void', "rt_w1s_fatal_sb_mem"],
-                                        [ret, [nil]]
-                                    ]
+                                    ['call-void', "rt_acr_dio_free_buf", rbuf, rcap],
+                                    ['call-void', "rt_w1s_fatal_sb_mem"],
+                                    [ret, [nil]]
                                 ]
                             ]
                         ],
@@ -275,7 +273,7 @@ xa_acr_dio_abi_read() ->
                             [[out, val, [call, "rt_w1s_str_alloc_large", rlen, 0]], [oo, i64, ['-', ['val->i64', out], 2]]],
                             ['call-void', "rt_acr_dio_memcpy", ['+', oo, 16], rbuf, rlen],
                             [store, i64, ['i64->ptr', oo], 8, rlen],
-                            [store, i8, ['i64->ptr', ['+', oo, 16]], rlen, [trunc, i8, 0]],
+                            ['$x4', ['i64->ptr', ['+', oo, 16]], rlen, 0],
                             ['call-void', "rt_acr_dio_free_buf", rbuf, rcap],
                             [ret, out]
                         ]
@@ -341,13 +339,8 @@ xa_acr_dio_abi_bytes_write() ->
             [val],
             ['call-void', "rt_sb_chk_cap", 4],
             [
-                'let',
-                [
-                    [sb, i64, ['tc-load', sandbox]],
-                    [wp, i64, ['val->i64', path]],
-                    [wd, i64, ['val->i64', data_v]],
-                    [wm, i64, ['val->i64', mode]]
-                ],
+                '$x9',
+                [sb, ['tc-load', sandbox], wp, ['val->i64', path], wd, ['val->i64', data_v], wm, ['val->i64', mode]],
                 [
                     'if',
                     ['or', ['!=', ['and', wp, 7], 2], ['!=', ['and', wd, 7], 2]],
@@ -355,51 +348,70 @@ xa_acr_dio_abi_bytes_write() ->
                 ],
                 ['if', ['!=', ['and', wm, 7], 0], [progn, ['call-void', "rt_prim_oob"], [ret, [nil]]]],
                 [
-                    'let*',
-                    [[po, i64, ['-', wp, 2]], [plen, i64, [load, i64, ['i64->ptr', po], 8]], [i, i64, 0]],
+                    '$x8',
+                    [po, ['-', wp, 2], plen, [load, i64, ['i64->ptr', po], 8], i, 0],
                     [
                         while,
                         ['<', i, plen],
                         [
-                            'if',
-                            ['==', [zext, i64, [load, i8, ['i64->ptr', ['+', po, 16]], i]], 0],
+                            '$x13',
+                            ['$x5', ['i64->ptr', ['+', po, 16]], i],
                             [progn, ['call-void', "rt_err_nul"], [ret, [nil]]]
                         ],
                         ['set!', i, ['+', i, 1]]
                     ],
                     [
-                        'let*',
+                        '$x8',
                         [
-                            [act, i64, [call, "rt_acr_current_actor"]],
-                            [do_, i64, ['-', wd, 2]],
-                            [dlen, i64, [load, i64, ['i64->ptr', do_], 8]],
-                            [m, i64, ['and', [sar, wm, 3], 4095]],
-                            [pstack, i64, ['ptr->i64', [alloca, 4096]]],
-                            [dstack, i64, ['ptr->i64', [alloca, 4096]]],
-                            [job, i64, ['ptr->i64', [alloca, 128]]]
+                            act,
+                            [call, "rt_acr_current_actor"],
+                            do_,
+                            ['-', wd, 2],
+                            dlen,
+                            ['$x6', do_, 8],
+                            m,
+                            ['and', [sar, wm, 3], 4095],
+                            pstack,
+                            ['ptr->i64', [alloca, 4096]],
+                            dstack,
+                            ['ptr->i64', [alloca, 4096]],
+                            job,
+                            ['ptr->i64', [alloca, 128]]
                         ],
                         [
                             'let-mv',
                             [[pbuf, i64], [pcap, i64]],
                             [call, "rt_acr_dio_detach_cstr", ['+', po, 16], plen, pstack],
-                            ['if', ['==', pbuf, 0], [progn, ['call-void', "rt_err_io"], [ret, [nil]]]],
+                            ['$x13', pbuf, [progn, ['call-void', "rt_err_io"], [ret, [nil]]]],
                             [
                                 'let-mv',
                                 [[dbuf, i64], [dcap, i64]],
                                 [call, "rt_acr_dio_detach_bytes", ['+', do_, 16], dlen, dstack],
                                 [
-                                    'if',
-                                    ['==', dbuf, 0],
+                                    '$x13',
+                                    dbuf,
                                     [progn, ['call-void', "rt_acr_dio_free_buf", pbuf, pcap], ['call-void', "rt_err_io"], [ret, [nil]]]
                                 ],
-                                [store, i64, ['i64->ptr', job], 16, 4],
-                                [store, i64, ['i64->ptr', job], 24, pbuf],
-                                [store, i64, ['i64->ptr', job], 32, dbuf],
-                                [store, i64, ['i64->ptr', job], 40, dlen],
-                                [store, i64, ['i64->ptr', job], 48, ['or', m, [shl, sb, 16]]],
-                                [store, i64, ['i64->ptr', job], 56, 0],
-                                [store, i64, ['i64->ptr', job], 64, 0],
-                                [store, i64, ['i64->ptr', job], 88, 0],
+                                [
+                                    '$x3',
+                                    ['i64->ptr', job],
+                                    16,
+                                    4,
+                                    24,
+                                    pbuf,
+                                    32,
+                                    dbuf,
+                                    40,
+                                    dlen,
+                                    48,
+                                    ['$x20', m, sb, 16],
+                                    56,
+                                    0,
+                                    64,
+                                    0,
+                                    88,
+                                    0
+                                ],
                                 ['call-void', "rt_acr_dio_submit_and_wait", act, job],
                                 [
                                     'if',
@@ -408,11 +420,7 @@ xa_acr_dio_abi_bytes_write() ->
                                 ],
                                 ['call-void', "rt_acr_dio_free_buf", dbuf, dcap],
                                 ['call-void', "rt_acr_dio_free_buf", pbuf, pcap],
-                                [
-                                    'if',
-                                    ['!=', [load, i64, ['i64->ptr', job], 88], 0],
-                                    [progn, ['call-void', "rt_err_io"], [ret, [nil]]]
-                                ],
+                                ['$x12', [load, i64, ['i64->ptr', job], 88], [progn, ['call-void', "rt_err_io"], [ret, [nil]]]],
                                 [ret, ['$alien:sym:true']]
                             ]
                         ]
@@ -476,36 +484,42 @@ xa_acr_dio_abi_directory() ->
             ['call-void', "rt_w1s_chk_cap", 2],
             ['call-void', "rt_w1s_str_check_no_nul", path],
             [
-                'let*',
+                '$x8',
                 [
-                    [act, i64, [call, "rt_acr_current_actor"]],
-                    [po, i64, ['-', ['val->i64', path], 2]],
-                    [plen, i64, [load, i64, ['i64->ptr', po], 8]],
-                    [pstack, i64, ['ptr->i64', [alloca, 4096]]],
-                    [ostack, i64, ['ptr->i64', [alloca, 4096]]],
-                    [job, i64, ['ptr->i64', [alloca, 128]]]
+                    act,
+                    [call, "rt_acr_current_actor"],
+                    po,
+                    ['-', ['val->i64', path], 2],
+                    plen,
+                    [load, i64, ['i64->ptr', po], 8],
+                    pstack,
+                    ['ptr->i64', [alloca, 4096]],
+                    ostack,
+                    ['ptr->i64', [alloca, 4096]],
+                    job,
+                    ['ptr->i64', [alloca, 128]]
                 ],
                 [
                     'let-mv',
                     [[pbuf, i64], [pcap, i64]],
                     [call, "rt_acr_dio_detach_cstr", ['+', po, 16], plen, pstack],
-                    ['if', ['==', pbuf, 0], [ret, [nil]]],
-                    [store, i64, ['i64->ptr', job], 16, 13],
-                    [store, i64, ['i64->ptr', job], 24, pbuf],
-                    [store, i64, ['i64->ptr', job], 32, ostack],
-                    [store, i64, ['i64->ptr', job], 40, 0],
-                    [store, i64, ['i64->ptr', job], 48, 0],
+                    ['$x13', pbuf, [ret, [nil]]],
+                    ['$x3', ['i64->ptr', job], 16, 13, 24, pbuf, 32, ostack, 40, 0, 48, 0],
                     ['call-void', "rt_acr_dio_submit_and_wait", act, job],
                     ['call-void', "rt_acr_dio_free_buf", pbuf, pcap],
                     [
-                        'let',
+                        '$x9',
                         [
-                            [err, i64, [load, i64, ['i64->ptr', job], 88]],
-                            [rbuf, i64, [load, i64, ['i64->ptr', job], 56]],
-                            [rused, i64, [load, i64, ['i64->ptr', job], 64]],
-                            [rcap, i64, [load, i64, ['i64->ptr', job], 72]]
+                            err,
+                            [load, i64, ['i64->ptr', job], 88],
+                            rbuf,
+                            [load, i64, ['i64->ptr', job], 56],
+                            rused,
+                            ['$x6', job, 64],
+                            rcap,
+                            [load, i64, ['i64->ptr', job], 72]
                         ],
-                        ['if', ['!=', err, 0], [progn, ['call-void', "rt_acr_dio_free_buf", rbuf, rcap], [ret, [nil]]]],
+                        ['$x11', ['!=', err, 0], ['call-void', "rt_acr_dio_free_buf", rbuf, rcap], [ret, [nil]]],
                         [
                             'let',
                             [[acc, val, [nil]], [off, i64, 0]],
@@ -513,15 +527,15 @@ xa_acr_dio_abi_directory() ->
                                 while,
                                 ['<', off, rused],
                                 [
-                                    'let',
-                                    [[nlen, i64, 0], [np, i64, ['+', rbuf, off]]],
-                                    [while, ['!=', [zext, i64, [load, i8, ['i64->ptr', np], nlen]], 0], ['set!', nlen, ['+', nlen, 1]]],
+                                    '$x9',
+                                    [nlen, 0, np, ['+', rbuf, off]],
+                                    [while, ['!=', ['$x5', ['i64->ptr', np], nlen], 0], ['set!', nlen, ['+', nlen, 1]]],
                                     [
                                         'let',
                                         [[s, val, [call, "rt_w1s_str_from_buf", np, nlen]]],
                                         ['set!', acc, [call, "rt_b_cons", s, acc]]
                                     ],
-                                    ['set!', off, ['+', ['+', off, nlen], 1]]
+                                    ['set!', off, ['$x40', off, nlen, 1]]
                                 ]
                             ],
                             ['call-void', "rt_acr_dio_free_buf", rbuf, rcap],
@@ -544,46 +558,53 @@ xa_acr_dio_abi_read_line() ->
             '->',
             [val],
             [
-                'let',
+                '$x9',
                 [
-                    [err, i64, [load, i64, ['i64->ptr', job], 88]],
-                    [buf, i64, [load, i64, ['i64->ptr', job], 56]],
-                    [n, i64, [load, i64, ['i64->ptr', job], 64]],
-                    [cap, i64, [load, i64, ['i64->ptr', job], 72]],
-                    [got, i64, [load, i64, ['i64->ptr', job], 80]]
+                    err,
+                    [load, i64, ['i64->ptr', job], 88],
+                    buf,
+                    [load, i64, ['i64->ptr', job], 56],
+                    n,
+                    ['$x6', job, 64],
+                    cap,
+                    [load, i64, ['i64->ptr', job], 72],
+                    got,
+                    ['$x6', job, 80]
                 ],
                 [
-                    'if',
+                    '$x11',
                     ['==', err, 5],
-                    [progn, ['call-void', "rt_fatal_str", [data, "acr_d_dio_proc_handle"]], [ret, [nil]]]
+                    ['call-void', "rt_fatal_str", [data, "acr_d_dio_proc_handle"]],
+                    [ret, [nil]]
                 ],
                 [
-                    'if',
+                    '$x11',
                     ['==', err, 3],
-                    [progn, ['call-void', "rt_fatal_str", [data, "acr_d_dio_rl_toolarge"]], [ret, [nil]]]
+                    ['call-void', "rt_fatal_str", [data, "acr_d_dio_rl_toolarge"]],
+                    [ret, [nil]]
                 ],
-                ['if', ['==', err, 2], [progn, ['call-void', "rt_sandbox_mem_err"], [ret, [nil]]]],
+                ['$x11', ['==', err, 2], ['call-void', "rt_sandbox_mem_err"], [ret, [nil]]],
                 ['if', ['!=', err, 0], [progn, ['call-void', "rt_w1s_io_err"], [ret, [nil]]]],
-                ['if', ['==', got, 0], [progn, ['call-void', "rt_acr_dio_free_buf", buf, cap], [ret, [nil]]]],
+                ['$x11', ['==', got, 0], ['call-void', "rt_acr_dio_free_buf", buf, cap], [ret, [nil]]],
                 [
                     'if',
                     ['and', ['>', n, 0], ['==', ['tc-load', sandbox], 2]],
                     [
-                        'let*',
+                        '$x8',
                         [
-                            [tc, i64, ['tc-load', base]],
-                            [used_sb, i64, ['-', ['hp-get'], [load, i64, ['i64->ptr', ['+', tc, 408]], 0]]],
-                            [mlft, i64, [load, i64, ['i64->ptr', ['+', tc, 336]], 0]]
+                            tc,
+                            ['tc-load', base],
+                            used_sb,
+                            ['-', ['hp-get'], [load, i64, ['i64->ptr', ['+', tc, 408]], 0]],
+                            mlft,
+                            [load, i64, ['i64->ptr', ['+', tc, 336]], 0]
                         ],
                         [
-                            'if',
+                            '$x11',
                             ['or', ['u>', used_sb, mlft], ['u>', ['+', cap, ['and', ['+', n, 24], -8]], ['-', mlft, used_sb]]],
-                            [
-                                progn,
-                                ['call-void', "rt_acr_dio_free_buf", buf, cap],
-                                ['call-void', "rt_sandbox_mem_err"],
-                                [ret, [nil]]
-                            ]
+                            ['call-void', "rt_acr_dio_free_buf", buf, cap],
+                            ['call-void', "rt_sandbox_mem_err"],
+                            [ret, [nil]]
                         ]
                     ]
                 ],
@@ -603,26 +624,22 @@ xa_acr_dio_abi_read_line() ->
             [val],
             ['call-void', "rt_w1s_chk_cap", 1],
             [
-                'if',
+                '$x11',
                 ['!=', [load, i64, ['i64->ptr', ['sym-addr', "rt_rl_stdin_poison"]], 0], 0],
-                [progn, ['call-void', "rt_fatal_str", [data, "acr_d_dio_rl_toolarge"]], [ret, [nil]]]
+                ['call-void', "rt_fatal_str", [data, "acr_d_dio_rl_toolarge"]],
+                [ret, [nil]]
             ],
             [
-                'let*',
+                '$x8',
                 [
-                    [act, i64, [call, "rt_acr_current_actor"]],
-                    [sb_rem, i64, [call, "rt_acr_dio_sb_rem"]],
-                    [job, i64, ['ptr->i64', [alloca, 128]]]
+                    act,
+                    [call, "rt_acr_current_actor"],
+                    sb_rem,
+                    [call, "rt_acr_dio_sb_rem"],
+                    job,
+                    ['ptr->i64', [alloca, 128]]
                 ],
-                [store, i64, ['i64->ptr', job], 16, 14],
-                [store, i64, ['i64->ptr', job], 24, sb_rem],
-                [store, i64, ['i64->ptr', job], 32, 0],
-                [store, i64, ['i64->ptr', job], 40, 0],
-                [store, i64, ['i64->ptr', job], 48, 0],
-                [store, i64, ['i64->ptr', job], 56, 0],
-                [store, i64, ['i64->ptr', job], 64, 0],
-                [store, i64, ['i64->ptr', job], 72, 0],
-                [store, i64, ['i64->ptr', job], 80, 0],
+                ['$x3', ['i64->ptr', job], 16, 14, 24, sb_rem, 32, 0, 40, 0, 48, 0, 56, 0, 64, 0, 72, 0, 80, 0],
                 ['call-void', "rt_acr_dio_submit_and_wait", act, job],
                 [ret, [call, "rt_acr_dio_finish_read_line", job]]
             ]
@@ -646,28 +663,35 @@ xa_acr_dio_abi_exec() ->
                 [progn, ['call-void', "rt_err_not_str"], [ret, [nil]]]
             ],
             [
-                'let*',
+                '$x8',
                 [
-                    [act, i64, [call, "rt_acr_current_actor"]],
-                    [so, i64, ['-', ['val->i64', stdin_str], 2]],
-                    [sin_len, i64, [load, i64, ['i64->ptr', so], 8]],
-                    [sb_rem, i64, [call, "rt_acr_dio_sb_rem"]],
-                    [avstack, i64, ['ptr->i64', [alloca, 4096]]],
-                    [instack, i64, ['ptr->i64', [alloca, 4096]]],
-                    [job, i64, ['ptr->i64', [alloca, 128]]]
+                    act,
+                    [call, "rt_acr_current_actor"],
+                    so,
+                    ['-', ['val->i64', stdin_str], 2],
+                    sin_len,
+                    [load, i64, ['i64->ptr', so], 8],
+                    sb_rem,
+                    [call, "rt_acr_dio_sb_rem"],
+                    avstack,
+                    ['ptr->i64', [alloca, 4096]],
+                    instack,
+                    ['ptr->i64', [alloca, 4096]],
+                    job,
+                    ['ptr->i64', [alloca, 128]]
                 ],
                 [
                     'let-mv',
                     [[av_buf, i64], [av_cap, i64]],
                     [call, "rt_acr_dio_detach_argv", argv, avstack],
-                    ['if', ['==', av_buf, 0], [progn, ['call-void', "rt_w1s_io_err"], [ret, [nil]]]],
+                    ['$x13', av_buf, [progn, ['call-void', "rt_w1s_io_err"], [ret, [nil]]]],
                     [
                         'let-mv',
                         [[in_buf, i64], [in_cap, i64]],
                         [call, "rt_acr_dio_detach_bytes", ['+', so, 16], sin_len, instack],
                         [
-                            'if',
-                            ['==', in_buf, 0],
+                            '$x13',
+                            in_buf,
                             [
                                 progn,
                                 ['call-void', "rt_acr_dio_free_buf", av_buf, av_cap],
@@ -675,62 +699,63 @@ xa_acr_dio_abi_exec() ->
                                 [ret, [nil]]
                             ]
                         ],
-                        [store, i64, ['i64->ptr', job], 16, 15],
-                        [store, i64, ['i64->ptr', job], 24, av_buf],
-                        [store, i64, ['i64->ptr', job], 32, in_buf],
-                        [store, i64, ['i64->ptr', job], 40, sin_len],
-                        [store, i64, ['i64->ptr', job], 48, sb_rem],
+                        ['$x3', ['i64->ptr', job], 16, 15, 24, av_buf, 32, in_buf, 40, sin_len, 48, sb_rem],
                         ['call-void', "rt_acr_dio_submit_and_wait", act, job],
                         ['call-void', "rt_acr_dio_free_buf", in_buf, in_cap],
                         ['call-void', "rt_acr_dio_free_buf", av_buf, av_cap],
                         [
-                            'let',
-                            [[err, i64, [load, i64, ['i64->ptr', job], 88]]],
-                            ['if', ['==', err, 2], [progn, ['call-void', "rt_w1s_fatal_sb_mem"], [ret, [nil]]]],
+                            '$x9',
+                            [err, [load, i64, ['i64->ptr', job], 88]],
+                            ['$x11', ['==', err, 2], ['call-void', "rt_w1s_fatal_sb_mem"], [ret, [nil]]],
                             ['if', ['!=', err, 0], [progn, ['call-void', "rt_w1s_io_err"], [ret, [nil]]]],
                             [
-                                'let',
+                                '$x9',
                                 [
-                                    [code, i64, [load, i64, ['i64->ptr', job], 56]],
-                                    [out_buf, i64, [load, i64, ['i64->ptr', job], 64]],
-                                    [out_used, i64, [load, i64, ['i64->ptr', job], 72]],
-                                    [out_cap, i64, [load, i64, ['i64->ptr', job], 80]],
-                                    [err_buf, i64, [load, i64, ['i64->ptr', job], 96]],
-                                    [err_used, i64, [load, i64, ['i64->ptr', job], 104]],
-                                    [err_cap, i64, [load, i64, ['i64->ptr', job], 112]]
+                                    code,
+                                    [load, i64, ['i64->ptr', job], 56],
+                                    out_buf,
+                                    ['$x6', job, 64],
+                                    out_used,
+                                    [load, i64, ['i64->ptr', job], 72],
+                                    out_cap,
+                                    ['$x6', job, 80],
+                                    err_buf,
+                                    [load, i64, ['i64->ptr', job], 96],
+                                    err_used,
+                                    [load, i64, ['i64->ptr', job], 104],
+                                    err_cap,
+                                    ['$x6', job, 112]
                                 ],
                                 [
-                                    'if',
+                                    '$x11',
                                     ['or', ['u>', out_used, 536870880], ['u>', err_used, 536870880]],
-                                    [
-                                        progn,
-                                        ['call-void', "rt_acr_dio_free_buf", out_buf, out_cap],
-                                        ['call-void', "rt_acr_dio_free_buf", err_buf, err_cap],
-                                        ['call-void', "rt_prim_oob"],
-                                        [ret, [nil]]
-                                    ]
+                                    ['call-void', "rt_acr_dio_free_buf", out_buf, out_cap],
+                                    ['call-void', "rt_acr_dio_free_buf", err_buf, err_cap],
+                                    ['call-void', "rt_prim_oob"],
+                                    [ret, [nil]]
                                 ],
                                 [
                                     'if',
                                     ['==', ['tc-load', sandbox], 2],
                                     [
-                                        'let*',
+                                        '$x8',
                                         [
-                                            [tc, i64, ['tc-load', base]],
-                                            [need, i64, ['+', ['+', out_used, err_used], 256]],
-                                            [used_sb, i64, ['-', ['hp-get'], [load, i64, ['i64->ptr', ['+', tc, 408]], 0]]],
-                                            [mlft, i64, [load, i64, ['i64->ptr', ['+', tc, 336]], 0]]
+                                            tc,
+                                            ['tc-load', base],
+                                            need,
+                                            ['$x40', out_used, err_used, 256],
+                                            used_sb,
+                                            ['-', ['hp-get'], [load, i64, ['i64->ptr', ['+', tc, 408]], 0]],
+                                            mlft,
+                                            [load, i64, ['i64->ptr', ['+', tc, 336]], 0]
                                         ],
                                         [
-                                            'if',
+                                            '$x11',
                                             ['or', ['u>', used_sb, mlft], ['u>', need, ['-', mlft, used_sb]]],
-                                            [
-                                                progn,
-                                                ['call-void', "rt_acr_dio_free_buf", out_buf, out_cap],
-                                                ['call-void', "rt_acr_dio_free_buf", err_buf, err_cap],
-                                                ['call-void', "rt_w1s_fatal_sb_mem"],
-                                                [ret, [nil]]
-                                            ]
+                                            ['call-void', "rt_acr_dio_free_buf", out_buf, out_cap],
+                                            ['call-void', "rt_acr_dio_free_buf", err_buf, err_cap],
+                                            ['call-void', "rt_w1s_fatal_sb_mem"],
+                                            [ret, [nil]]
                                         ]
                                     ]
                                 ],
@@ -740,12 +765,7 @@ xa_acr_dio_abi_exec() ->
                                         [
                                             out_s,
                                             val,
-                                            [
-                                                'if',
-                                                ['==', out_used, 0],
-                                                [data, "acr_d_dio_empty"],
-                                                [call, "rt_w1s_str_from_buf", out_buf, out_used]
-                                            ]
+                                            ['$x13', out_used, [data, "acr_d_dio_empty"], [call, "rt_w1s_str_from_buf", out_buf, out_used]]
                                         ]
                                     ],
                                     ['call-void', "rt_acr_dio_free_buf", out_buf, out_cap],
@@ -791,32 +811,27 @@ xa_acr_dio_abi_proc_input() ->
             [val],
             ['call-void', "rt_w1s_chk_cap", 16],
             [
-                'let*',
+                '$x8',
                 [
-                    [act, i64, [call, "rt_acr_current_actor"]],
-                    [avstack, i64, ['ptr->i64', [alloca, 4096]]],
-                    [job, i64, ['ptr->i64', [alloca, 128]]]
+                    act,
+                    [call, "rt_acr_current_actor"],
+                    avstack,
+                    ['ptr->i64', [alloca, 4096]],
+                    job,
+                    ['ptr->i64', [alloca, 128]]
                 ],
                 [
                     'let-mv',
                     [[av_buf, i64], [av_cap, i64]],
                     [call, "rt_acr_dio_detach_argv", argv, avstack],
-                    ['if', ['==', av_buf, 0], [progn, ['call-void', "rt_w1s_io_err"], [ret, [nil]]]],
-                    [store, i64, ['i64->ptr', job], 16, 16],
-                    [store, i64, ['i64->ptr', job], 24, av_buf],
-                    [store, i64, ['i64->ptr', job], 32, 0],
-                    [store, i64, ['i64->ptr', job], 40, 0],
-                    [store, i64, ['i64->ptr', job], 48, 0],
+                    ['$x13', av_buf, [progn, ['call-void', "rt_w1s_io_err"], [ret, [nil]]]],
+                    ['$x3', ['i64->ptr', job], 16, 16, 24, av_buf, 32, 0, 40, 0, 48, 0],
                     ['call-void', "rt_acr_dio_submit_and_wait", act, job],
                     ['call-void', "rt_acr_dio_free_buf", av_buf, av_cap],
                     [
-                        'let',
-                        [[err, i64, [load, i64, ['i64->ptr', job], 88]]],
-                        [
-                            'if',
-                            ['==', err, 4],
-                            [progn, ['call-void', "rt_fatal_str", [data, "acr_d_dio_proc_full"]], [ret, [nil]]]
-                        ],
+                        '$x9',
+                        [err, [load, i64, ['i64->ptr', job], 88]],
+                        ['$x11', ['==', err, 4], ['call-void', "rt_fatal_str", [data, "acr_d_dio_proc_full"]], [ret, [nil]]],
                         ['if', ['!=', err, 0], [progn, ['call-void', "rt_w1s_io_err"], [ret, [nil]]]],
                         [ret, ['fix-word', [shl, [load, i64, ['i64->ptr', job], 56], 3]]]
                     ]
@@ -831,75 +846,64 @@ xa_acr_dio_abi_proc_input() ->
             [val],
             ['call-void', "rt_w1s_chk_cap", 16],
             [
-                'let',
-                [[hw, i64, ['val->i64', h]], [dw, i64, ['val->i64', data]]],
+                '$x9',
+                [hw, ['val->i64', h], dw, ['val->i64', data]],
                 [
-                    'if',
+                    '$x11',
                     ['!=', ['and', hw, 7], 0],
-                    [progn, ['call-void', "rt_fatal_str", [data, "acr_d_dio_proc_handle"]], [ret, [nil]]]
+                    ['call-void', "rt_fatal_str", [data, "acr_d_dio_proc_handle"]],
+                    [ret, [nil]]
                 ],
                 [
                     'let',
                     [[hi, i64, [sar, hw, 3]]],
                     [
-                        'if',
+                        '$x11',
                         ['<', hi, 64],
-                        [progn, ['call-void', "rt_fatal_str", [data, "acr_d_dio_proc_handle"]], [ret, [nil]]]
+                        ['call-void', "rt_fatal_str", [data, "acr_d_dio_proc_handle"]],
+                        [ret, [nil]]
                     ],
                     [
-                        'let*',
-                        [[act, i64, [call, "rt_acr_current_actor"]], [job, i64, ['ptr->i64', [alloca, 128]]]],
+                        '$x8',
+                        [act, [call, "rt_acr_current_actor"], job, ['ptr->i64', [alloca, 128]]],
                         [
-                            'if',
+                            '$x11',
                             ['==', dw, 7],
+                            ['$x3', ['i64->ptr', job], 16, 17, 24, hi, 32, 0, 40, -1, 48, 0],
+                            ['call-void', "rt_acr_dio_submit_and_wait", act, job],
                             [
-                                progn,
-                                [store, i64, ['i64->ptr', job], 16, 17],
-                                [store, i64, ['i64->ptr', job], 24, hi],
-                                [store, i64, ['i64->ptr', job], 32, 0],
-                                [store, i64, ['i64->ptr', job], 40, -1],
-                                [store, i64, ['i64->ptr', job], 48, 0],
-                                ['call-void', "rt_acr_dio_submit_and_wait", act, job],
+                                '$x9',
+                                [err, [load, i64, ['i64->ptr', job], 88]],
                                 [
-                                    'let',
-                                    [[err, i64, [load, i64, ['i64->ptr', job], 88]]],
-                                    [
-                                        'if',
-                                        ['==', err, 5],
-                                        [progn, ['call-void', "rt_fatal_str", [data, "acr_d_dio_proc_handle"]], [ret, [nil]]]
-                                    ],
-                                    ['if', ['!=', err, 0], [progn, ['call-void', "rt_w1s_io_err"], [ret, [nil]]]],
-                                    [ret, ['$alien:sym:true']]
-                                ]
+                                    '$x11',
+                                    ['==', err, 5],
+                                    ['call-void', "rt_fatal_str", [data, "acr_d_dio_proc_handle"]],
+                                    [ret, [nil]]
+                                ],
+                                ['if', ['!=', err, 0], [progn, ['call-void', "rt_w1s_io_err"], [ret, [nil]]]],
+                                [ret, ['$alien:sym:true']]
                             ]
                         ],
                         ['if', ['!=', ['and', dw, 7], 2], [progn, ['call-void', "rt_err_not_str"], [ret, [nil]]]],
                         [
-                            'let*',
-                            [
-                                [so, i64, ['-', dw, 2]],
-                                [slen, i64, [load, i64, ['i64->ptr', so], 8]],
-                                [dstack, i64, ['ptr->i64', [alloca, 4096]]]
-                            ],
+                            '$x8',
+                            [so, ['-', dw, 2], slen, [load, i64, ['i64->ptr', so], 8], dstack, ['ptr->i64', [alloca, 4096]]],
                             [
                                 'let-mv',
                                 [[dbuf, i64], [dcap, i64]],
                                 [call, "rt_acr_dio_detach_bytes", ['+', so, 16], slen, dstack],
-                                ['if', ['==', dbuf, 0], [progn, ['call-void', "rt_w1s_io_err"], [ret, [nil]]]],
-                                [store, i64, ['i64->ptr', job], 16, 17],
-                                [store, i64, ['i64->ptr', job], 24, hi],
-                                [store, i64, ['i64->ptr', job], 32, dbuf],
-                                [store, i64, ['i64->ptr', job], 40, slen],
-                                [store, i64, ['i64->ptr', job], 48, 0],
+                                ['$x13', dbuf, [progn, ['call-void', "rt_w1s_io_err"], [ret, [nil]]]],
+                                ['$x3', ['i64->ptr', job], 16, 17, 24, hi, 32, dbuf, 40, slen, 48, 0],
                                 ['call-void', "rt_acr_dio_submit_and_wait", act, job],
                                 ['call-void', "rt_acr_dio_free_buf", dbuf, dcap],
                                 [
-                                    'let',
-                                    [[err, i64, [load, i64, ['i64->ptr', job], 88]]],
+                                    '$x9',
+                                    [err, [load, i64, ['i64->ptr', job], 88]],
                                     [
-                                        'if',
+                                        '$x11',
                                         ['==', err, 5],
-                                        [progn, ['call-void', "rt_fatal_str", [data, "acr_d_dio_proc_handle"]], [ret, [nil]]]
+                                        ['call-void', "rt_fatal_str", [data, "acr_d_dio_proc_handle"]],
+                                        [ret, [nil]]
                                     ],
                                     ['if', ['!=', err, 0], [progn, ['call-void', "rt_w1s_io_err"], [ret, [nil]]]],
                                     [ret, ['$alien:sym:true']]
@@ -927,34 +931,31 @@ xa_acr_dio_abi_proc_output() ->
                 'let',
                 [[hw, i64, ['val->i64', h]]],
                 [
-                    'if',
+                    '$x11',
                     ['!=', ['and', hw, 7], 0],
-                    [progn, ['call-void', "rt_fatal_str", [data, "acr_d_dio_proc_handle"]], [ret, [nil]]]
+                    ['call-void', "rt_fatal_str", [data, "acr_d_dio_proc_handle"]],
+                    [ret, [nil]]
                 ],
                 [
                     'let',
                     [[hi, i64, [sar, hw, 3]]],
                     [
-                        'if',
+                        '$x11',
                         ['<', hi, 64],
-                        [progn, ['call-void', "rt_fatal_str", [data, "acr_d_dio_proc_handle"]], [ret, [nil]]]
+                        ['call-void', "rt_fatal_str", [data, "acr_d_dio_proc_handle"]],
+                        [ret, [nil]]
                     ],
                     [
-                        'let*',
+                        '$x8',
                         [
-                            [act, i64, [call, "rt_acr_current_actor"]],
-                            [sb_rem, i64, [call, "rt_acr_dio_sb_rem"]],
-                            [job, i64, ['ptr->i64', [alloca, 128]]]
+                            act,
+                            [call, "rt_acr_current_actor"],
+                            sb_rem,
+                            [call, "rt_acr_dio_sb_rem"],
+                            job,
+                            ['ptr->i64', [alloca, 128]]
                         ],
-                        [store, i64, ['i64->ptr', job], 16, 18],
-                        [store, i64, ['i64->ptr', job], 24, hi],
-                        [store, i64, ['i64->ptr', job], 32, sb_rem],
-                        [store, i64, ['i64->ptr', job], 40, 0],
-                        [store, i64, ['i64->ptr', job], 48, 0],
-                        [store, i64, ['i64->ptr', job], 56, 0],
-                        [store, i64, ['i64->ptr', job], 64, 0],
-                        [store, i64, ['i64->ptr', job], 72, 0],
-                        [store, i64, ['i64->ptr', job], 80, 0],
+                        ['$x3', ['i64->ptr', job], 16, 18, 24, hi, 32, sb_rem, 40, 0, 48, 0, 56, 0, 64, 0, 72, 0, 80, 0],
                         ['call-void', "rt_acr_dio_submit_and_wait", act, job],
                         [ret, [call, "rt_acr_dio_finish_read_line", job]]
                     ]
@@ -972,34 +973,33 @@ xa_acr_dio_abi_proc_output() ->
                 'let',
                 [[hw, i64, ['val->i64', h]]],
                 [
-                    'if',
+                    '$x11',
                     ['!=', ['and', hw, 7], 0],
-                    [progn, ['call-void', "rt_fatal_str", [data, "acr_d_dio_proc_handle"]], [ret, [nil]]]
+                    ['call-void', "rt_fatal_str", [data, "acr_d_dio_proc_handle"]],
+                    [ret, [nil]]
                 ],
                 [
                     'let',
                     [[hi, i64, [sar, hw, 3]]],
                     [
-                        'if',
+                        '$x11',
                         ['<', hi, 64],
-                        [progn, ['call-void', "rt_fatal_str", [data, "acr_d_dio_proc_handle"]], [ret, [nil]]]
+                        ['call-void', "rt_fatal_str", [data, "acr_d_dio_proc_handle"]],
+                        [ret, [nil]]
                     ],
                     [
-                        'let*',
-                        [[act, i64, [call, "rt_acr_current_actor"]], [job, i64, ['ptr->i64', [alloca, 128]]]],
-                        [store, i64, ['i64->ptr', job], 16, 19],
-                        [store, i64, ['i64->ptr', job], 24, hi],
-                        [store, i64, ['i64->ptr', job], 32, 0],
-                        [store, i64, ['i64->ptr', job], 40, 0],
-                        [store, i64, ['i64->ptr', job], 48, 0],
+                        '$x8',
+                        [act, [call, "rt_acr_current_actor"], job, ['ptr->i64', [alloca, 128]]],
+                        ['$x3', ['i64->ptr', job], 16, 19, 24, hi, 32, 0, 40, 0, 48, 0],
                         ['call-void', "rt_acr_dio_submit_and_wait", act, job],
                         [
-                            'let',
-                            [[err, i64, [load, i64, ['i64->ptr', job], 88]]],
+                            '$x9',
+                            [err, [load, i64, ['i64->ptr', job], 88]],
                             [
-                                'if',
+                                '$x11',
                                 ['==', err, 5],
-                                [progn, ['call-void', "rt_fatal_str", [data, "acr_d_dio_proc_handle"]], [ret, [nil]]]
+                                ['call-void', "rt_fatal_str", [data, "acr_d_dio_proc_handle"]],
+                                [ret, [nil]]
                             ],
                             ['if', ['!=', err, 0], [progn, ['call-void', "rt_w1s_io_err"], [ret, [nil]]]],
                             [ret, ['fix-word', [shl, [load, i64, ['i64->ptr', job], 56], 3]]]
@@ -1021,31 +1021,24 @@ xa_acr_dio_abi_shm() ->
             '->',
             [val],
             [
-                'let*',
-                [
-                    [act, i64, [call, "rt_acr_current_actor"]],
-                    [idx, i64, [call, "rt_w1s_shm_call_begin", h, req, timeout_ms]]
-                ],
+                '$x8',
+                [act, [call, "rt_acr_current_actor"], idx, [call, "rt_w1s_shm_call_begin", h, req, timeout_ms]],
                 ['if', ['<', idx, 0], [ret, [nil]]],
                 [
-                    'let*',
+                    '$x8',
                     [
-                        [dl, i64, [call, "rt_w1s_shm_deadline", [sar, ['val->i64', timeout_ms], 3]]],
-                        [wst, i64, [call, "rt_w1s_shm_call_wait", idx, 256, -1]]
+                        dl,
+                        [call, "rt_w1s_shm_deadline", [sar, ['val->i64', timeout_ms], 3]],
+                        wst,
+                        [call, "rt_w1s_shm_call_wait", idx, 256, -1]
                     ],
                     [
                         'if',
                         ['and', ['==', wst, 0], ['>=', dl, 0]],
                         [
-                            'let',
-                            [[job, i64, ['ptr->i64', [alloca, 128]]]],
-                            [store, i64, ['i64->ptr', job], 16, 20],
-                            [store, i64, ['i64->ptr', job], 24, idx],
-                            [store, i64, ['i64->ptr', job], 32, dl],
-                            [store, i64, ['i64->ptr', job], 40, 0],
-                            [store, i64, ['i64->ptr', job], 48, 0],
-                            [store, i64, ['i64->ptr', job], 56, 0],
-                            [store, i64, ['i64->ptr', job], 88, 0],
+                            '$x9',
+                            [job, ['ptr->i64', [alloca, 128]]],
+                            ['$x3', ['i64->ptr', job], 16, 20, 24, idx, 32, dl, 40, 0, 48, 0, 56, 0, 88, 0],
                             ['call-void', "rt_acr_dio_submit_and_wait", act, job],
                             ['set!', wst, [load, i64, ['i64->ptr', job], 56]]
                         ]
@@ -1063,28 +1056,22 @@ xa_acr_dio_abi_fd() ->
         [
             routine,
             "rt_acr_dio_fd_job",
-            [[act, i64], [op, i64], [arg0, i64], [arg1, i64]],
+            [['$x7', act, op, arg0, arg1]],
             '->',
             [val],
             [
-                'let',
-                [[job, i64, ['ptr->i64', [alloca, 128]]]],
-                [store, i64, ['i64->ptr', job], 16, op],
-                [store, i64, ['i64->ptr', job], 24, arg0],
-                [store, i64, ['i64->ptr', job], 32, arg1],
+                '$x9',
+                [job, ['ptr->i64', [alloca, 128]]],
+                ['$x3', ['i64->ptr', job], 16, op, 24, arg0, 32, arg1],
                 [
                     'if',
                     ['==', op, 23],
                     [
                         progn,
-                        [
-                            'if',
-                            ['!=', [call, "rt_acr_dio_flock_identity", job, arg0, 1], 0],
-                            [ret, ['fix-word', [shl, -9, 3]]]
-                        ],
+                        ['$x12', [call, "rt_acr_dio_flock_identity", job, arg0, 1], [ret, ['fix-word', [shl, -9, 3]]]],
                         [store, i64, ['i64->ptr', job], 104, 0]
                     ],
-                    [progn, [store, i64, ['i64->ptr', job], 40, 0], [store, i64, ['i64->ptr', job], 48, 0]]
+                    [progn, ['$x3', ['i64->ptr', job], 40, 0, 48, 0]]
                 ],
                 ['call-void', "rt_acr_dio_submit_and_wait", act, job],
                 [
@@ -1102,20 +1089,19 @@ xa_acr_dio_abi_fd() ->
             '->',
             [val],
             [
-                'let',
+                '$x9',
+                [act, [load, i64, ['i64->ptr', ['+', ['tc-load', base], 122888]], 0], opw, ['val->i64', op_v]],
                 [
-                    [act, i64, [load, i64, ['i64->ptr', ['+', ['tc-load', base], 122888]], 0]],
-                    [opw, i64, ['val->i64', op_v]]
-                ],
-                [
-                    'if',
+                    '$x16',
                     ['or', ['==', act, 0], ['and', ['!=', opw, 8], ['!=', opw, 16]]],
-                    [tailcall, "rt_b_fd_flock", fd_v, op_v]
+                    "rt_b_fd_flock",
+                    fd_v,
+                    op_v
                 ],
                 [
                     'let*',
                     [[nb, i64, ['or', opw, 32]], [probe, val, [call, "rt_b_fd_flock", fd_v, ['fix-word', nb]]]],
-                    ['if', ['!=', ['val->i64', probe], [shl, -11, 3]], [ret, probe]],
+                    ['$x14', ['!=', ['val->i64', probe], [shl, -11, 3]], probe],
                     [tailcall, "rt_acr_dio_fd_job", act, 23, [sar, ['val->i64', fd_v], 3], [sar, nb, 3]]
                 ]
             ]
@@ -1134,7 +1120,7 @@ xa_acr_dio_abi_fd() ->
                     [
                         'let',
                         [[act, i64, [load, i64, ['i64->ptr', ['+', ['tc-load', base], 122888]], 0]]],
-                        ['if', ['==', act, 0], [tailcall, "rt_b_fd_fdatasync", fd_v]],
+                        ['$x16', ['==', act, 0], "rt_b_fd_fdatasync", fd_v],
                         ['call-void', "rt_w1s_chk_cap", 4],
                         [
                             'if',
@@ -1165,17 +1151,17 @@ xa_acr_dio_abi_fd() ->
                     [
                         'let',
                         [[act, i64, [load, i64, ['i64->ptr', ['+', ['tc-load', base], 122888]], 0]]],
-                        ['if', ['==', act, 0], [tailcall, "rt_b_fd_fsync_dir", path]],
+                        ['$x16', ['==', act, 0], "rt_b_fd_fsync_dir", path],
                         ['call-void', "rt_w1s_chk_cap", 4],
                         ['call-void', "rt_w1s_str_check_no_nul", path],
                         [
-                            'let*',
-                            [[obj, i64, ['-', ['val->i64', path], 2]], [scratch, i64, ['ptr->i64', [alloca, 4096]]]],
+                            '$x8',
+                            [obj, ['-', ['val->i64', path], 2], scratch, ['ptr->i64', [alloca, 4096]]],
                             [
                                 'let-mv',
                                 [[buf, i64], [cap, i64]],
                                 [call, "rt_acr_dio_detach_cstr", ['+', obj, 16], [load, i64, ['i64->ptr', obj], 8], scratch],
-                                ['if', ['==', buf, 0], [ret, ['fix-word', [shl, -12, 3]]]],
+                                ['$x14', ['==', buf, 0], ['fix-word', [shl, -12, 3]]],
                                 [
                                     'let',
                                     [[res, val, [call, "rt_acr_dio_fd_job", act, 25, buf, 0]]],
@@ -1193,21 +1179,26 @@ xa_acr_dio_abi_fd() ->
 %% Collect actor-side wrappers in declaration order for both runtime manifests.
 % local
 xa_acr_dio_abi_routines() ->
-    xa_acr_dio_concat(
-        [
-            xa_acr_dio_abi_read(),
-            xa_acr_dio_abi_write(),
-            xa_acr_dio_abi_bytes_write(),
-            xa_acr_dio_abi_metadata(),
-            xa_acr_dio_abi_paths(),
-            xa_acr_dio_abi_directory(),
-            xa_acr_dio_abi_read_line(),
-            xa_acr_dio_abi_exec(),
-            xa_acr_dio_abi_proc_input(),
-            xa_acr_dio_abi_proc_output(),
-            xa_acr_dio_abi_shm(),
-            xa_acr_dio_abi_fd()
-        ]
+    xa_air_rt_w1n_expand_list(
+        xa_acr_dio_concat(
+            [
+                xa_acr_dio_abi_read(),
+                xa_acr_dio_abi_write(),
+                xa_acr_dio_abi_bytes_write(),
+                xa_acr_dio_abi_metadata(),
+                xa_acr_dio_abi_paths(),
+                xa_acr_dio_abi_directory(),
+                xa_acr_dio_abi_read_line(),
+                xa_acr_dio_abi_exec(),
+                xa_acr_dio_abi_proc_input(),
+                xa_acr_dio_abi_proc_output(),
+                xa_acr_dio_abi_shm(),
+                xa_acr_dio_abi_fd()
+            ]
+        ),
+        nil,
+        xa_air_rt_w1n_stmpl(),
+        nil
     ).
 
 %% Return the complete list of trusted Alien-S v2 forms for the ACR dirty I/O module.
