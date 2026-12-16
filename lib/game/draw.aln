@@ -32,10 +32,6 @@
          (t x)))
       (t 0.0)))
 
-  ;; Pack the 4-byte AGDL v1 opcode header word [op:u8, a:u8, b:u16] inline.
-  (defmacro pack-hdr (op a b)
-    `(fxor ,op (fxor (fxshl (fxand ,a 255) 8) (fxshl (fxand ,b 65535) 16))))
-
   ;; Mark a draw buffer as sticky-overflowed so agdl-finish fails closed with "".
   (def- mark-ovf ((db AgDrawBuf)) -> AgDrawBuf
     (cons 4097 (cdr db)))
@@ -72,7 +68,7 @@
     (let ((m (car db)))
       (if (and (fx< (fxand m 65535) 4096) (fx<= (fxshr m 16) 131044))
         (let* ((cx (clean-f32 x)) (cy (clean-f32 y)) (cw (clean-f32 w)) (ch (clean-f32 h))
-               (hd (pack-hdr 2 flags radius-q4))
+               (hd (fxor 2 (fxor (fxshl (fxand flags 255) 8) (fxshl (fxand radius-q4 65535) 16))))
                ((s0 !strbuf) (strbuf-new 28))
                ((s1 !strbuf) (strbuf-push-u32! s0 hd))
                ((s2 !strbuf) (strbuf-push-f32! s1 cx))
@@ -90,7 +86,7 @@
     (let ((m (car db)))
       (if (and (fx< (fxand m 65535) 4096) (fx<= (fxshr m 16) 131048))
         (let* ((x (clean-f32 cx)) (y (clean-f32 cy)) (cr (clean-f32 r))
-               (hd (pack-hdr 3 flags 0))
+               (hd (fxor 3 (fxshl (fxand flags 255) 8)))
                ((s0 !strbuf) (strbuf-new 24))
                ((s1 !strbuf) (strbuf-push-u32! s0 hd))
                ((s2 !strbuf) (strbuf-push-f32! s1 x))
@@ -108,7 +104,7 @@
       (if (and (fx< (fxand m 65535) 4096) (fx<= (fxshr m 16) 131044))
         (let* ((ax (clean-f32 x0)) (ay (clean-f32 y0))
                (bx (clean-f32 x1)) (by (clean-f32 y1)) (cw (clean-f32 width))
-               (hd (pack-hdr 4 flags 0))
+               (hd (fxor 4 (fxshl (fxand flags 255) 8)))
                ((s0 !strbuf) (strbuf-new 28))
                ((s1 !strbuf) (strbuf-push-u32! s0 hd))
                ((s2 !strbuf) (strbuf-push-f32! s1 ax))
@@ -143,7 +139,7 @@
     (let ((m (car db)))
       (if (and (fx< (fxand m 65535) 4096) (fx<= (fxshr m 16) 131040))
         (cons (fx+ m 2097153)
-              (cons (encode-tri-raw (pack-hdr 5 flags 0) x0 y0 x1 y1 x2 y2 rgba) (cdr db)))
+              (cons (encode-tri-raw (fxor 5 (fxshl (fxand flags 255) 8)) x0 y0 x1 y1 x2 y2 rgba) (cdr db)))
         (mark-ovf db))))
 
   ;; Append AGDL v1 opcode 0x05 TRI with clamped depth key z16 in [0, 65535] (32 bytes).
@@ -153,7 +149,7 @@
       (if (and (fx< (fxand m 65535) 4096) (fx<= (fxshr m 16) 131040))
         (let ((zc (cond ((fx< z16 0) 0) ((fx> z16 65535) 65535) (t z16))))
           (cons (fx+ m 2097153)
-                (cons (encode-tri-raw (pack-hdr 5 flags zc) x0 y0 x1 y1 x2 y2 rgba) (cdr db))))
+                (cons (encode-tri-raw (fxor 5 (fxor (fxshl (fxand flags 255) 8) (fxshl (fxand zc 65535) 16))) x0 y0 x1 y1 x2 y2 rgba) (cdr db))))
         (mark-ovf db))))
 
   ;; Append 0..3 zero alignment bytes to pad an AGDL v1 TEXT record to a 4-byte boundary.
@@ -175,7 +171,7 @@
            (pad-bytes (fx- (fx- rec-bytes 24) tlen)))
       (if (and (fx< (fxand m 65535) 4096) (fx<= (fx+ (fxshr m 16) rec-bytes) 131072))
         (let* ((cx (clean-f32 x)) (cy (clean-f32 y)) (cs (clean-f32 size))
-               (hd (pack-hdr 6 align tlen))
+               (hd (fxor 6 (fxor (fxshl (fxand align 255) 8) (fxshl (fxand tlen 65535) 16))))
                ((s0 !strbuf) (strbuf-new rec-bytes))
                ((s1 !strbuf) (strbuf-push-u32! s0 hd))
                ((s2 !strbuf) (strbuf-push-f32! s1 cx))
@@ -193,7 +189,7 @@
     (let ((m (car db)))
       (if (and (fx< (fxand m 65535) 4096) (fx<= (fxshr m 16) 131052))
         (let* ((sy (clean-f32 scroll-y)) (px (clean-f32 parallax))
-               (hd (pack-hdr 7 world-id star-count))
+               (hd (fxor 7 (fxor (fxshl (fxand world-id 255) 8) (fxshl (fxand star-count 65535) 16))))
                ((s0 !strbuf) (strbuf-new 20))
                ((s1 !strbuf) (strbuf-push-u32! s0 hd))
                ((s2 !strbuf) (strbuf-push-u32! s1 (fxand seed 4294967295)))
@@ -209,7 +205,7 @@
     (let ((m (car db)))
       (if (and (fx< (fxand m 65535) 4096) (fx<= (fxshr m 16) 131044))
         (let* ((x (clean-f32 cx)) (y (clean-f32 cy)) (ri (clean-f32 r-in)) (ro (clean-f32 r-out))
-               (hd (pack-hdr 8 flags 0))
+               (hd (fxor 8 (fxshl (fxand flags 255) 8)))
                ((s0 !strbuf) (strbuf-new 28))
                ((s1 !strbuf) (strbuf-push-u32! s0 hd))
                ((s2 !strbuf) (strbuf-push-f32! s1 x))
@@ -228,7 +224,7 @@
       (if (and (fx< (fxand m 65535) 4096) (fx<= (fxshr m 16) 131036))
         (let* ((x (clean-f32 cx)) (y (clean-f32 cy)) (cw (clean-f32 w))
                (ch (clean-f32 h)) (cr (clean-f32 rot))
-               (hd (pack-hdr 9 sprite-id flags))
+               (hd (fxor 9 (fxor (fxshl (fxand sprite-id 255) 8) (fxshl (fxand flags 65535) 16))))
                ((s0 !strbuf) (strbuf-new 36))
                ((s1 !strbuf) (strbuf-push-u32! s0 hd))
                ((s2 !strbuf) (strbuf-push-f32! s1 x))
@@ -247,7 +243,7 @@
     (let ((m (car db)))
       (if (and (fx< (fxand m 65535) 4096) (fx<= (fxshr m 16) 131052))
         (let* ((cp (clean-f32 pitch)) (cg (clean-f32 gain)) (cn (clean-f32 pan))
-               (hd (pack-hdr 10 sfx-id flags))
+               (hd (fxor 10 (fxor (fxshl (fxand sfx-id 255) 8) (fxshl (fxand flags 65535) 16))))
                ((s0 !strbuf) (strbuf-new 20))
                ((s1 !strbuf) (strbuf-push-u32! s0 hd))
                ((s2 !strbuf) (strbuf-push-f32! s1 cp))
@@ -263,7 +259,7 @@
     (let ((m (car db)))
       (if (and (fx< (fxand m 65535) 4096) (fx<= (fxshr m 16) 131060))
         (let* ((ci (clean-f32 intensity))
-               (hd (pack-hdr 11 pattern duration-ms))
+               (hd (fxor 11 (fxor (fxshl (fxand pattern 255) 8) (fxshl (fxand duration-ms 65535) 16))))
                ((s0 !strbuf) (strbuf-new 12))
                ((s1 !strbuf) (strbuf-push-u32! s0 hd))
                ((s2 !strbuf) (strbuf-push-f32! s1 ci))
@@ -276,7 +272,7 @@
                          (bg-top i64) (bg-bot i64) (accent i64) (glow i64)) -> AgDrawBuf
     (let ((m (car db)))
       (if (and (fx< (fxand m 65535) 4096) (fx<= (fxshr m 16) 131052))
-        (let* ((hd (pack-hdr 12 world-id flags))
+        (let* ((hd (fxor 12 (fxor (fxshl (fxand world-id 255) 8) (fxshl (fxand flags 65535) 16))))
                ((s0 !strbuf) (strbuf-new 20))
                ((s1 !strbuf) (strbuf-push-u32! s0 hd))
                ((s2 !strbuf) (strbuf-push-u32! s1 (fxand bg-top 4294967295)))
