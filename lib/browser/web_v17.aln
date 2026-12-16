@@ -23,7 +23,9 @@
           inputeditres-sel0 inputeditres-sel1 inputeditres-copy-ok
           v17-utf8-char-len v17-utf8-byte-at-char v17-input-edit v17-autofill-admit?
           v17-find-admit? v17-find-step-idx
-          v17-live-fx-budget-ok? v17-gif-meta-ok?)
+          v17-live-fx-budget-ok? v17-gif-meta-ok?
+          v17-var-candidate? v17-var-at? v17-css-string-end
+          v17-css-var-cycles v17-css-var-cycles-str v17-css-var-cycles-dec v17-css-var-acyclic-inc?)
 
   (import browser.verify_sec :as vs)
   (import common_util :as _cu)
@@ -673,4 +675,220 @@
             (fx< frames 20) (fx> frames 256) (fx< delay-cs 2) (fx> delay-cs 300)
             (fx< tbytes 32) (fx> tbytes 1572864))
       nil
-      (fx= (vs/sec-gif-showcase-v17-ok w h frames delay-cs tbytes) 1))))
+      (fx= (vs/sec-gif-showcase-v17-ok w h frames delay-cs tbytes) 1)))
+
+  ;; --- 7. Linear-Time CSS var() Dependency Cycle Analysis (O(V + E) Tarjan SCC) ---
+
+  ;; True when s[i..i+3) is ASCII case-insensitive `var`.
+  (def- vc-var-prefix? ((s str) (i i64)) -> bool
+    (and (fx= (fxor (byte s i) 32) 118)
+         (fx= (fxor (byte s (fx+ i 1)) 32) 97)
+         (fx= (fxor (byte s (fx+ i 2)) 32) 114)))
+
+  ;; True when some `(` in s at or after i follows ASCII case-insensitive `var`.
+  (def v17-var-candidate? ((s str) (i i64)) -> bool
+    (let ((lp (bytes-find-byte s i 40)))
+      (cond
+        ((fx< lp 0) nil)
+        ((and (fx>= lp 3) (vc-var-prefix? s (fx- lp 3))) t)
+        (t (v17-var-candidate? s (fx+ lp 1))))))
+
+  ;; Index of the quote q closing a CSS string opened at i - 1, or of a bad-string newline / end of input.
+  (def v17-css-string-end ((s str) (i i64) (n i64) (q i64)) -> i64
+    (cond
+      ((fx>= i n) n)
+      ((fx= (byte s i) q) i)
+      ((let ((b (byte s i))) (or (fx= b 10) (fx= b 12) (fx= b 13))) i)
+      ((and (fx= (byte s i) 92) (fx< (fx+ i 2) n) (fx= (byte s (fx+ i 1)) 13) (fx= (byte s (fx+ i 2)) 10))
+       (v17-css-string-end s (fx+ i 3) n q))
+      ((and (fx= (byte s i) 92) (fx< (fx+ i 1) n)) (v17-css-string-end s (fx+ i 2) n q))
+      (t (v17-css-string-end s (fx+ i 1) n q))))
+
+  ;; Index past a CSS quoted string opened by quote byte q at i - 1.
+  (def- vc-skip-str ((s str) (i i64) (n i64) (q i64)) -> i64
+    (let ((e (v17-css-string-end s i n q))) (if (and (fx< e n) (fx= (byte s e) q)) (fx+ e 1) e)))
+
+  ;; First index >= i in s[i, n) holding `,`, `)`, `(`, `"`, or `'`, or n when absent.
+  (def- vc-name-end ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n)
+      n
+      (let ((b (byte s i)))
+        (if (or (fx= b 44) (fx= b 41) (fx= b 40) (fx= b 34) (fx= b 39)) i (vc-name-end s (fx+ i 1) n)))))
+
+  ;; True when an unprefixed ASCII case-insensitive `var(` call begins at s[i].
+  (def v17-var-at? ((s str) (i i64) (n i64)) -> bool
+    (and (fx<= (fx+ i 4) n)
+         (vc-var-prefix? s i)
+         (fx= (byte s (fx+ i 3)) 40)
+         (or (fx= i 0) (not (_cu/ident-byte? (byte s (fx- i 1)))))))
+
+  ;; True when nm is a non-internal custom property in vars whose value may contain `var(`.
+  (def- vc-active-target? ((vars (map str str)) (nm str)) -> bool
+    (if (and (fx> (len nm) 0) (not (fx= (byte nm 0) 32)) (has vars nm))
+      (let ((sv (get vars nm))) (and (fx>= (len sv) 6) (v17-var-candidate? sv 0)))
+      nil))
+
+  ;; Prepend every string of xs onto acc in reverse order.
+  (def- vc-rev-prepend-str ((xs (list str)) (acc (list str))) -> (list str)
+    (if (null xs) acc (vc-rev-prepend-str (cdr xs) (cons (car xs) acc))))
+
+  ;; Trim CSS ASCII whitespace (space, tab, LF, FF 0x0C, CR) from s[a, k).
+  (def- vc-trim-sub ((s str) (a i64) (k i64)) -> str
+    (let* ((t0 (skip-ws s a k)) (t1 (trim-r s k t0)))
+      (if (fx>= t0 t1) "" (sub s t0 t1))))
+
+  ;; Single-pass O(len(s)) extraction of closed var() active target names (including fallbacks) from s[i, n).
+  (def- vc-scan-names ((s str) (i i64) (n i64) (vars (map str str)) (d i64)
+                       (pend (list (pair i64 str))) (cur (list str)) (acc (list str))) -> (list str)
+    (if (fx>= i n)
+      acc
+      (let ((b (byte s i)))
+        (cond
+          ((or (fx= b 34) (fx= b 39)) (vc-scan-names s (vc-skip-str s (fx+ i 1) n b) n vars d pend cur acc))
+          ((v17-var-at? s i n)
+           (let* ((a (fx+ i 4)) (k (vc-name-end s a n)))
+             (cond
+               ((fx>= k n) acc)
+               ((fx= (byte s k) 41)
+                (let* ((nm (vc-trim-sub s a k)) (ok (vc-active-target? vars nm)))
+                  (if (null pend)
+                    (vc-scan-names s (fx+ k 1) n vars d nil nil (if ok (cons nm acc) acc))
+                    (vc-scan-names s (fx+ k 1) n vars d pend (if ok (cons nm cur) cur) acc))))
+               ((fx= (byte s k) 44)
+                (let* ((nm (vc-trim-sub s a k)) (ok (vc-active-target? vars nm)))
+                  (vc-scan-names s (fx+ k 1) n vars (fx+ d 1) (cons (cons d (if ok nm "")) pend) cur acc)))
+               (t (vc-scan-names s k n vars (fx+ d 1) (cons (cons d "") pend) cur acc)))))
+          ((fx= b 40) (vc-scan-names s (fx+ i 1) n vars (fx+ d 1) pend cur acc))
+          ((and (fx= b 41) (fx> d 0))
+           (let ((d1 (fx- d 1)))
+             (if (and (not (null pend)) (fx= (car (car pend)) d1))
+               (let* ((nm (cdr (car pend))) (p1 (cdr pend)) (c1 (if (fx> (len nm) 0) (cons nm cur) cur)))
+                 (if (null p1)
+                   (vc-scan-names s (fx+ i 1) n vars d1 nil nil (vc-rev-prepend-str c1 acc))
+                   (vc-scan-names s (fx+ i 1) n vars d1 p1 c1 acc)))
+               (vc-scan-names s (fx+ i 1) n vars d1 pend cur acc))))
+          (t (vc-scan-names s (fx+ i 1) n vars d pend cur acc))))))
+
+  ;; Tarjan SCC DFS frame holding vertex name, discovery time, current lowlink, and remaining outgoing edges.
+  (struct VcFrame (u str) (du i64) (lu i64) (es (list str)))
+
+  ;; Extract closed var() active target names from vars[u].
+  (def- vc-edges ((vars (map str str)) (u str)) -> (list str)
+    (let ((sv (get vars u))) (vc-scan-names sv 0 (len sv) vars 0 nil nil nil)))
+
+  ;; Bounded iterative 3-color DFS over stack frames (col: 1 = on-stack, 2 = acyclic); nil on cycle or budget hit.
+  (def- vc-inc-dfs ((vars (map str str)) (col (map str i64))
+                    (stk (list (pair str (list str)))) (bud i64)) -> bool
+    (cond
+      ((fx< bud 0) nil)
+      ((null stk) t)
+      (t
+       (let* ((fr (car stk)) (u (car fr)) (es (cdr fr)) (rest (cdr stk)))
+         (if (null es)
+           (vc-inc-dfs vars (if (fx= (len u) 0) col (put col u 2)) rest bud)
+           (let* ((w (car es)) (c1 (cons (cons u (cdr es)) rest)) (cw (get-or col w 0)))
+             (cond
+               ((fx= cw 1) nil)
+               ((fx= cw 2) (vc-inc-dfs vars col c1 (fx- bud 1)))
+               ((not (vc-active-target? vars w)) (vc-inc-dfs vars (put col w 2) c1 (fx- bud 1)))
+               (t
+                (let ((cost (fx+ 1 (fxshr (len (get vars w)) 8))))
+                  (if (fx> cost bud)
+                    nil
+                    (vc-inc-dfs vars (put col w 1) (cons (cons w (vc-edges vars w)) c1) (fx- bud cost))))))))))))
+
+  ;; Bounded incremental acyclicity check when adding or overriding roots on an already-acyclic custom-property table.
+  (def v17-css-var-acyclic-inc? ((vars (map str str)) (roots (list str)) (bud i64)) -> bool
+    (vc-inc-dfs vars (map) (list (cons "" roots)) bud))
+
+  ;; Pop Tarjan stack down to u, marking each vertex closed (-1 in disc) and cyclic in cyc when multi is true.
+  (def- vc-tarjan-pop ((u str) (tarj (list str)) (disc (map str i64)) (cyc (map str i64)) (multi bool))
+      -> (pair (list str) (pair (map str i64) (map str i64)))
+    (if (null tarj)
+      (cons nil (cons disc cyc))
+      (let* ((x (car tarj)) (d1 (put disc x -1)) (c1 (if multi (put cyc x 1) cyc)))
+        (if (equal x u) (cons (cdr tarj) (cons d1 c1)) (vc-tarjan-pop u (cdr tarj) d1 c1 multi)))))
+
+  ;; Iterative self-tail-recursive O(V + E) Tarjan SCC over custom-property names (`disc`: >0 on-stk, -1 done).
+  (def- vc-tarjan ((vars (map str str)) (disc (map str i64)) (cyc (map str i64))
+                   (tarj (list str)) (call (list VcFrame)) (timer i64)) -> (map str i64)
+    (if (null call)
+      cyc
+      (let* ((fr (car call))
+             (u (vcframe-u fr))
+             (du (vcframe-du fr))
+             (lu (vcframe-lu fr))
+             (es (vcframe-es fr))
+             (rest (cdr call)))
+        (cond
+          ((not (null es))
+           (let* ((w (car es)) (c1 (cons (make-vcframe u du lu (cdr es)) rest)) (dw (get-or disc w 0)))
+             (cond
+               ((and (fx= du 0) (or (not (fx= dw 0)) (not (vc-active-target? vars w))))
+                (vc-tarjan vars disc cyc tarj c1 timer))
+               ((fx= dw 0)
+                (vc-tarjan vars (put disc w timer) cyc (cons w tarj)
+                           (cons (make-vcframe w timer timer (vc-edges vars w)) c1) (fx+ timer 1)))
+               ((equal w u) (vc-tarjan vars disc (put cyc u 1) tarj c1 timer))
+               ((fx> dw 0)
+                (vc-tarjan vars disc cyc tarj
+                           (if (fx< dw lu) (cons (make-vcframe u du dw (cdr es)) rest) c1) timer))
+               (t (vc-tarjan vars disc cyc tarj c1 timer)))))
+          ((fx= du 0) cyc)
+          ((fx= lu du)
+           (let* ((multi (and (not (null tarj)) (not (equal (car tarj) u))))
+                  (pr (vc-tarjan-pop u tarj disc cyc multi)))
+             (vc-tarjan vars (car (cdr pr)) (cdr (cdr pr)) (car pr) rest timer)))
+          ((null rest) (vc-tarjan vars disc cyc tarj nil timer))
+          (t
+           (let* ((pf (car rest)) (lp (vcframe-lu pf))
+                  (r1 (if (fx< lu lp)
+                        (cons (make-vcframe (vcframe-u pf) (vcframe-du pf) lu (vcframe-es pf)) (cdr rest))
+                        rest)))
+             (vc-tarjan vars disc cyc tarj r1 timer)))))))
+
+  ;; Exact set of CSS custom properties in vars participating in any dependency cycle (O(V + E)), tagged with `"" -> 1`.
+  (def v17-css-var-cycles ((vars (map str str))) -> (map str i64)
+    (vc-tarjan vars (map) (map "" 1) nil (list (make-vcframe "" 0 0 (map-keys vars))) 1))
+
+  ;; Encode cyclic keys as leading byte 1 followed by `<decimal len>:<bytes>` entries (injective over all byte strings).
+  (def- vc-enc-go ((ks (list str)) (sb !strbuf)) -> str
+    (cond
+      ((null ks) (strbuf-to-str sb))
+      ((fx= (len (car ks)) 0) (vc-enc-go (cdr ks) sb))
+      (t
+       (let* ((k (car ks))
+              ((s1 !strbuf) (strbuf-push-str! (strbuf-push-byte! (strbuf-push-str! sb (str (len k))) 58) k)))
+         (vc-enc-go (cdr ks) s1)))))
+
+  ;; Serialize a cycle map into a compact injective cache string (`""` when acyclic, `\x01<len>:<key>...` when cyclic).
+  (def v17-css-var-cycles-str ((cyc (map str i64))) -> str
+    (if (or (fx= (len cyc) 0) (and (fx= (len cyc) 1) (has cyc "")))
+      ""
+      (vc-enc-go (map-keys cyc) (strbuf-push-byte! (strbuf-new 64) 1))))
+
+  ;; Parse unsigned decimal integer in s[i, end), returning -1 on non-digit or overflow past 10^9.
+  (def- vc-parse-len ((s str) (i i64) (end i64) (acc i64)) -> i64
+    (if (fx>= i end)
+      acc
+      (let ((b (byte s i)))
+        (if (and (fx>= b 48) (fx<= b 57) (fx<= acc 100000000))
+          (vc-parse-len s (fx+ i 1) end (fx+ (fx* acc 10) (fx- b 48)))
+          -1))))
+
+  ;; Decode length-prefixed cyclic variable names from s[i, n) back into a sentinel-tagged cycle map.
+  (def- vc-dec-go ((s str) (i i64) (n i64) (acc (map str i64))) -> (map str i64)
+    (if (fx>= i n)
+      acc
+      (let ((col (bytes-find-byte s i 58)))
+        (if (fx<= col i)
+          acc
+          (let ((klen (vc-parse-len s i col 0)) (j (fx+ col 1)))
+            (if (or (fx< klen 0) (fx> klen (fx- n j)))
+              acc
+              (let ((e (fx+ j klen)))
+                (vc-dec-go s e n (if (fx> klen 0) (put acc (sub s j e) 1) acc)))))))))
+
+  ;; Reconstruct a sentinel-tagged cycle map from v17-css-var-cycles-str output (`""` -> empty in O(1)).
+  (def v17-css-var-cycles-dec ((enc str)) -> (map str i64)
+    (if (or (fx= (len enc) 0) (not (fx= (byte enc 0) 1))) (map "" 1) (vc-dec-go enc 1 (len enc) (map "" 1)))))

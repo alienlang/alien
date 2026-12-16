@@ -56,13 +56,16 @@
 
   ;; --- CSS Custom Properties: `var(--name, fallback)` with strict cycle detection & depth cap <= 16 ---
 
-  ;; Extend custom property map `base` with any `--*` declarations in `ds`.
+  ;; Extend custom property map `base` with any `--*` declarations in `ds`, preserving cached cycle metadata when unchanged.
   (def css-vars-extract ((ds (list css/CssDecl)) (base (map str str))) -> (map str str)
     (if (null ds)
       base
       (let* ((d (car ds)) (p (css/cssdecl-prop d)))
         (if (and (fx>= (len p) 2) (fx= (byte p 0) 45) (fx= (byte p 1) 45))
-          (css-vars-extract (cdr ds) (put base p (ws/trim (css/cssdecl-val d))))
+          (let ((v (ws/trim (css/cssdecl-val d))))
+            (if (and (has base p) (equal (get base p) v))
+              (css-vars-extract (cdr ds) base)
+              (css-vars-extract (cdr ds) (put (if (has base " __cyc") (del base " __cyc") base) p v))))
           (css-vars-extract (cdr ds) base)))))
 
   ;; Find first top-level comma inside s[i, end), or -1 if absent.
