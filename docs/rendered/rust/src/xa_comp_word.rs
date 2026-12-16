@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 190 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 196 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -3926,6 +3926,100 @@ pub fn xa_word_u64_edge_fix(blocks: Val, nb: Val, emap: Val, subst: Val, def_blk
     }
 }
 
+/// True when edge list `edges` passes at least one real 64-bit value (BigInt `'big` constant, `canon-set` producer,
+/// or an already-seeded param in `real`) at parameter index `j`.
+// local
+fn xa_word_u64_edges_real_p(edges: Val, j: Val, subst: Val, canon_set: Val, real: Val, valtbl: Val, blocks: Val, dkmap: Val) -> Val {
+    if edges.is_none() {
+        None
+    } else {
+        let a = nth(j, tail(head(edges)));
+        let cc = xa_word_u64_const_canon(a, valtbl, blocks, dkmap);
+        if al_eq(cc, sym("big")) {
+            true
+        } else if (al_eq(xa_air_v_op_tag(a), sym("var")) &&
+            al_truthy(&({
+                let rv = xa_air_h2l_resolve_var(xa_air_v_op_arg1(a), subst, 0);
+                al_or(xa_sb_has_p(rv, canon_set), || xa_sb_has_p(rv, real))
+            }))) {
+            true
+        } else {
+            xa_word_u64_edges_real_p(tail(edges), j, subst, canon_set, real, valtbl, blocks, dkmap)
+        }
+    }
+}
+
+/// One least-fixpoint pass adding `ucands` params fed by a real 64-bit producer or seeded param into `real`.
+// local
+fn xa_word_u64_real_step_ps(ps: Val, j: Val, edges: Val, subst: Val, canon_set: Val, ucands: Val, real: Val, valtbl: Val, blocks: Val, dkmap: Val, chg: Val) -> Val {
+    if ps.is_none() {
+        cons(real, chg)
+    } else {
+        let pnm = nth(0, head(ps));
+        if (al_truthy(&(xa_sb_has_p(pnm, ucands))) &&
+            (!(al_truthy(&(xa_sb_has_p(pnm, real))))) &&
+            al_truthy(&(xa_word_u64_edges_real_p(edges, j, subst, canon_set, real, valtbl, blocks, dkmap)))) {
+            xa_word_u64_real_step_ps(tail(ps), al_wrap((j + 1)), edges, subst, canon_set, ucands, xa_sb_put(pnm, true, real), valtbl, blocks, dkmap, true)
+        } else {
+            xa_word_u64_real_step_ps(tail(ps), al_wrap((j + 1)), edges, subst, canon_set, ucands, real, valtbl, blocks, dkmap, chg)
+        }
+    }
+}
+
+/// Walk blocks `b..nb-1` for one least-fixpoint pass of real-u64 parameter reachability.
+// local
+fn xa_word_u64_real_step(blocks: Val, b: Val, nb: Val, emap: Val, subst: Val, canon_set: Val, ucands: Val, real: Val, valtbl: Val, dkmap: Val, chg: Val) -> Val {
+    if (b >= nb) {
+        cons(real, chg)
+    } else {
+        let blk = al_vec_ref(blocks, b);
+        let ps = xa_air_blk_params(blk);
+        let edges = xa_sb_get_val(xa_air_blk_name(blk), emap);
+        let r = if (pairp(ps) && pairp(edges)) {
+            xa_word_u64_real_step_ps(ps, 0, edges, subst, canon_set, ucands, real, valtbl, blocks, dkmap, chg)
+        } else {
+            cons(real, chg)
+        };
+        xa_word_u64_real_step(blocks, al_wrap((b + 1)), nb, emap, subst, canon_set, ucands, head(r), valtbl, dkmap, tail(r))
+    }
+}
+
+/// Least-fixpoint set of `ucands` params transitively fed by a `'big` constant or `canon-set` producer.
+// local
+fn xa_word_u64_real_fix(blocks: Val, nb: Val, emap: Val, subst: Val, canon_set: Val, ucands: Val, real: Val, valtbl: Val, dkmap: Val) -> Val {
+    let r = xa_word_u64_real_step(blocks, 1, nb, emap, subst, canon_set, ucands, real, valtbl, dkmap, None);
+    if al_truthy(&(tail(r))) {
+        xa_word_u64_real_fix(blocks, nb, emap, subst, canon_set, ucands, head(r), valtbl, dkmap)
+    } else {
+        head(r)
+    }
+}
+
+/// Partition `u0` keys `ks` into `(uc1 . fixp)`: params in `real` keep their block id in `uc1`, others enter `fixp`.
+// local
+fn xa_word_u64_split_real(ks: Val, u0: Val, real: Val, uc1: Val, fixp: Val) -> Val {
+    if ks.is_none() {
+        cons(uc1, fixp)
+    } else {
+        let k = head(ks);
+        if al_truthy(&(xa_sb_has_p(k, real))) {
+            xa_word_u64_split_real(tail(ks), u0, real, xa_sb_put(k, xa_sb_get_val(k, u0), uc1), fixp)
+        } else {
+            xa_word_u64_split_real(tail(ks), u0, real, uc1, xa_sb_put(k, true, fixp))
+        }
+    }
+}
+
+/// Record proven non-negative constant-only fixnum block params `ks` as `"fix"` in `kmap`.
+// local
+fn xa_word_u64_mark_fixp(ks: Val, kmap: Val) -> Val {
+    if ks.is_none() {
+        kmap
+    } else {
+        xa_word_u64_mark_fixp(tail(ks), xa_sb_put(head(ks), "fix", kmap))
+    }
+}
+
 /// Collect every candidate param in `ucands` used boxed in `stk` into `acc` (either `bad` outside `er` or per-block `bm`).
 pub fn xa_word_u64_mark_box(stk: Val, subst: Val, ucands: Val, acc: Val) -> Val {
     if stk.is_none() {
@@ -4071,10 +4165,8 @@ pub fn xa_word_u64_filter_names(ps: Val, kset: Val, acc: Val) -> Val {
     }
 }
 
-/// True when edge argument `a` entering a box-reaching parameter (`need`) preserves `eq` identity without a memo:
-/// fixnum constant (`< 2^60`, immediate), another kept param, or an elided canonical producer (not in `mb`).
-/// Rejects `>= 2^60` static BigInt constants and non-elided producers whose pre-existing heap box could be `eq`-compared.
-pub fn xa_word_u64_eq_edge_ok_p(a: Val, subst: Val, canon_set: Val, kset: Val, mb: Val, valtbl: Val, blocks: Val, dkmap: Val) -> Val {
+/// True when edge arg `a` entering a box-reaching param preserves `eq` identity (`'fix`, `fixp`, `kset`, or elided prod).
+pub fn xa_word_u64_eq_edge_ok_p(a: Val, subst: Val, canon_set: Val, kset: Val, fixp: Val, mb: Val, valtbl: Val, blocks: Val, dkmap: Val) -> Val {
     let cc = xa_word_u64_const_canon(a, valtbl, blocks, dkmap);
     if al_eq(cc, sym("fix")) {
         true
@@ -4086,28 +4178,31 @@ pub fn xa_word_u64_eq_edge_ok_p(a: Val, subst: Val, canon_set: Val, kset: Val, m
         let rv = xa_air_h2l_resolve_var(xa_air_v_op_arg1(a), subst, 0);
         al_or(
             xa_sb_has_p(rv, kset),
-            || if al_truthy(&(xa_sb_has_p(rv, canon_set))) {
-                (!(al_truthy(&(xa_sb_has_p(rv, mb)))))
-            } else {
-                None
-            }
+            || al_or(
+                xa_sb_has_p(rv, fixp),
+                || if al_truthy(&(xa_sb_has_p(rv, canon_set))) {
+                    (!(al_truthy(&(xa_sb_has_p(rv, mb)))))
+                } else {
+                    None
+                }
+            )
         )
     }
 }
 
 /// True when every incoming edge at param index `j` passes an `eq`-safe argument.
-pub fn xa_word_u64_eq_edges_ok(edges: Val, j: Val, subst: Val, canon_set: Val, kset: Val, mb: Val, valtbl: Val, blocks: Val, dkmap: Val) -> Val {
+pub fn xa_word_u64_eq_edges_ok(edges: Val, j: Val, subst: Val, canon_set: Val, kset: Val, fixp: Val, mb: Val, valtbl: Val, blocks: Val, dkmap: Val) -> Val {
     if edges.is_none() {
         true
-    } else if al_truthy(&(xa_word_u64_eq_edge_ok_p(nth(j, tail(head(edges))), subst, canon_set, kset, mb, valtbl, blocks, dkmap))) {
-        xa_word_u64_eq_edges_ok(tail(edges), j, subst, canon_set, kset, mb, valtbl, blocks, dkmap)
+    } else if al_truthy(&(xa_word_u64_eq_edge_ok_p(nth(j, tail(head(edges))), subst, canon_set, kset, fixp, mb, valtbl, blocks, dkmap))) {
+        xa_word_u64_eq_edges_ok(tail(edges), j, subst, canon_set, kset, fixp, mb, valtbl, blocks, dkmap)
     } else {
         None
     }
 }
 
 /// Prune any parameter in `need` (kept params reaching a box event) that receives an edge violating `eq`-identity.
-pub fn xa_word_u64_eq_prune_blks(blocks: Val, b: Val, nb: Val, emap: Val, subst: Val, canon_set: Val, need: Val, kset: Val, mb: Val, valtbl: Val, dkmap: Val, chg: Val) -> Val {
+pub fn xa_word_u64_eq_prune_blks(blocks: Val, b: Val, nb: Val, emap: Val, subst: Val, canon_set: Val, need: Val, kset: Val, fixp: Val, mb: Val, valtbl: Val, dkmap: Val, chg: Val) -> Val {
     if (b >= nb) {
         cons(kset, chg)
     } else {
@@ -4115,32 +4210,32 @@ pub fn xa_word_u64_eq_prune_blks(blocks: Val, b: Val, nb: Val, emap: Val, subst:
         let ps = xa_air_blk_params(blk);
         let edges = xa_sb_get_val(xa_air_blk_name(blk), emap);
         let r = if (pairp(ps) && pairp(edges)) {
-            xa_word_u64_eq_prune_ps(ps, 0, edges, subst, canon_set, need, kset, mb, valtbl, blocks, dkmap, chg)
+            xa_word_u64_eq_prune_ps(ps, 0, edges, subst, canon_set, need, kset, fixp, mb, valtbl, blocks, dkmap, chg)
         } else {
             cons(kset, chg)
         };
-        xa_word_u64_eq_prune_blks(blocks, al_wrap((b + 1)), nb, emap, subst, canon_set, need, head(r), mb, valtbl, dkmap, tail(r))
+        xa_word_u64_eq_prune_blks(blocks, al_wrap((b + 1)), nb, emap, subst, canon_set, need, head(r), fixp, mb, valtbl, dkmap, tail(r))
     }
 }
 
 /// Check parameters of one block against `need` and `eq`-safety.
-pub fn xa_word_u64_eq_prune_ps(ps: Val, j: Val, edges: Val, subst: Val, canon_set: Val, need: Val, kset: Val, mb: Val, valtbl: Val, blocks: Val, dkmap: Val, chg: Val) -> Val {
+pub fn xa_word_u64_eq_prune_ps(ps: Val, j: Val, edges: Val, subst: Val, canon_set: Val, need: Val, kset: Val, fixp: Val, mb: Val, valtbl: Val, blocks: Val, dkmap: Val, chg: Val) -> Val {
     if ps.is_none() {
         cons(kset, chg)
     } else {
         let pnm = nth(0, head(ps));
         if ((!(al_truthy(&(xa_sb_has_p(pnm, need))))) ||
             (!(al_truthy(&(xa_sb_has_p(pnm, kset))))) ||
-            al_truthy(&(xa_word_u64_eq_edges_ok(edges, j, subst, canon_set, kset, mb, valtbl, blocks, dkmap)))) {
-            xa_word_u64_eq_prune_ps(tail(ps), al_wrap((j + 1)), edges, subst, canon_set, need, kset, mb, valtbl, blocks, dkmap, chg)
+            al_truthy(&(xa_word_u64_eq_edges_ok(edges, j, subst, canon_set, kset, fixp, mb, valtbl, blocks, dkmap)))) {
+            xa_word_u64_eq_prune_ps(tail(ps), al_wrap((j + 1)), edges, subst, canon_set, need, kset, fixp, mb, valtbl, blocks, dkmap, chg)
         } else {
-            xa_word_u64_eq_prune_ps(tail(ps), al_wrap((j + 1)), edges, subst, canon_set, need, map_del(kset, pnm), mb, valtbl, blocks, dkmap, true)
+            xa_word_u64_eq_prune_ps(tail(ps), al_wrap((j + 1)), edges, subst, canon_set, need, map_del(kset, pnm), fixp, mb, valtbl, blocks, dkmap, true)
         }
     }
 }
 
 /// Iterate `must-box` + `eq`-identity pruning to fixpoint; returns `(kset . mb)`.
-pub fn xa_word_u64_eq_fix(blocks: Val, nb: Val, emap: Val, subst: Val, def_blk: Val, canon_set: Val, signed_set: Val, kmap: Val, bpm: Val, valtbl: Val, dkmap: Val, deps: Val, rets: Val, mat: Val, mbox: Val, kset: Val) -> Val {
+pub fn xa_word_u64_eq_fix(blocks: Val, nb: Val, emap: Val, subst: Val, def_blk: Val, canon_set: Val, signed_set: Val, kmap: Val, bpm: Val, valtbl: Val, dkmap: Val, deps: Val, rets: Val, mat: Val, mbox: Val, kset: Val, fixp: Val) -> Val {
     let mb = xa_word_u64_scan_elide(blocks, 0, nb, valtbl, subst, def_blk, canon_set, signed_set, kmap, kset, bpm, mbox);
     let need0 = xa_air_h2l_fp_mat_cands(map_keys(mat), mat, rets);
     let need = if (kset.len() == 0) {
@@ -4156,10 +4251,10 @@ pub fn xa_word_u64_eq_fix(blocks: Val, nb: Val, emap: Val, subst: Val, def_blk: 
     let pr = if (need.len() == 0) {
         cons(kset, None)
     } else {
-        xa_word_u64_eq_prune_blks(blocks, 1, nb, emap, subst, canon_set, need, kset, mb, valtbl, dkmap, None)
+        xa_word_u64_eq_prune_blks(blocks, 1, nb, emap, subst, canon_set, need, kset, fixp, mb, valtbl, dkmap, None)
     };
     if al_truthy(&(tail(pr))) {
-        xa_word_u64_eq_fix(blocks, nb, emap, subst, def_blk, canon_set, signed_set, kmap, bpm, valtbl, dkmap, deps, rets, mat, mbox, xa_air_h2l_fp_prune_fix(deps, head(pr)))
+        xa_word_u64_eq_fix(blocks, nb, emap, subst, def_blk, canon_set, signed_set, kmap, bpm, valtbl, dkmap, deps, rets, mat, mbox, xa_air_h2l_fp_prune_fix(deps, head(pr)), fixp)
     } else {
         cons(kset, mb)
     }
@@ -4294,17 +4389,25 @@ pub fn xa_word_u64_init(blocks: Val, nb: Val, blkidx: Val, escan: Val, kmap: Val
         } else {
             xa_word_u64_param_cands(blocks, 1, nb, head(escan), tail(escan), fp_conv, HashMap::new())
         };
-        let uc1 = if (uc0.len() == 0) {
+        let u0 = if (uc0.len() == 0) {
             uc0
         } else {
             xa_word_u64_edge_fix(blocks, nb, head(escan), subst, def_blk, canon_set, uc0, valtbl, dkmap)
         };
+        let sp = if (u0.len() == 0) {
+            cons(u0, HashMap::new())
+        } else {
+            xa_word_u64_split_real(map_keys(u0), u0, xa_word_u64_real_fix(blocks, nb, head(escan), subst, canon_set, u0, HashMap::new(), valtbl, dkmap), HashMap::new(), HashMap::new())
+        };
+        let uc1 = head(sp);
+        let fixp = tail(sp);
+        let kmap1 = (if (fixp.len() == 0) { kmap } else { xa_word_u64_mark_fixp(map_keys(fixp), kmap) });
         let sr = if (uc1.len() == 0) {
             vec![HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new()]
         } else {
             {
                 let er = xa_air_h2l_fp_er(blocks, nb, tail(escan), HashMap::new());
-                let ur = xa_word_u64_scan_puses(blocks, 0, nb, subst, valtbl, uc1, kmap, bpm, er, HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new());
+                let ur = xa_word_u64_scan_puses(blocks, 0, nb, subst, valtbl, uc1, kmap1, bpm, er, HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new());
                 let mat = nth(3, ur);
                 let r1 = nth(4, ur);
                 let us = map_keys(xa_air_l_rcc_name_set(map_keys(r1), xa_air_l_rcc_name_set(map_keys(mat), HashMap::new())));
@@ -4320,7 +4423,7 @@ pub fn xa_word_u64_init(blocks: Val, nb: Val, blkidx: Val, escan: Val, kmap: Val
                 vec![k0, nth(1, ur), nth(2, ur), mat, tail(bm)]
             }
         };
-        let eqr = xa_word_u64_eq_fix(blocks, nb, head(escan), subst, def_blk, canon_set, signed_set, kmap, bpm, valtbl, dkmap, nth(1, sr), nth(2, sr), nth(3, sr), nth(4, sr), nth(0, sr));
+        let eqr = xa_word_u64_eq_fix(blocks, nb, head(escan), subst, def_blk, canon_set, signed_set, kmap1, bpm, valtbl, dkmap, nth(1, sr), nth(2, sr), nth(3, sr), nth(4, sr), nth(0, sr), fixp);
         let kset = head(eqr);
         let mb = tail(eqr);
         let umat = if (kset.len() == 0) {
@@ -4329,7 +4432,12 @@ pub fn xa_word_u64_init(blocks: Val, nb: Val, blkidx: Val, escan: Val, kmap: Val
             xa_word_u64_filter_umat(map_keys(nth(3, sr)), nth(3, sr), kset, HashMap::new())
         };
         let elide = xa_air_h2l_build_elide_set(cands, mb, HashMap::new());
-        let st1 = xa_air_h2l_st_set_elideu64(st, elide);
+        let st0k = if (fixp.len() == 0) {
+            st
+        } else {
+            xa_air_h2l_st_set_kinds(st, kmap1, xa_air_h2l_st_dkmap(st))
+        };
+        let st1 = xa_air_h2l_st_set_elideu64(st0k, elide);
         if (kset.len() == 0) {
             cons(None, st1)
         } else {

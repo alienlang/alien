@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 190 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 196 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3252,6 +3252,85 @@ def xa_word_u64_edge_fix(blocks, nb, emap, subst, def_blk, canon_set, ucands, va
     else:
         return head(r)
 
+# True when edge list `edges` passes at least one real 64-bit value (BigInt `'big` constant, `canon-set` producer,
+# or an already-seeded param in `real`) at parameter index `j`.
+# local
+def xa_word_u64_edges_real_p(edges, j, subst, canon_set, real, valtbl, blocks, dkmap):
+    if (edges is None):
+        return None
+    else:
+        a = nth(j, tail(head(edges)))
+        cc = xa_word_u64_const_canon(a, valtbl, blocks, dkmap)
+        if al_eq(cc, sym("big")):
+            return True
+        elif (al_eq(xa_air_v_op_tag(a), sym("var")) and
+            al_truthy((
+                lambda rv:
+                    al_or(xa_sb_has_p(rv, canon_set), lambda: xa_sb_has_p(rv, real))
+            )(xa_air_h2l_resolve_var(xa_air_v_op_arg1(a), subst, 0)))):
+            return True
+        else:
+            return xa_word_u64_edges_real_p(tail(edges), j, subst, canon_set, real, valtbl, blocks, dkmap)
+
+# One least-fixpoint pass adding `ucands` params fed by a real 64-bit producer or seeded param into `real`.
+# local
+def xa_word_u64_real_step_ps(ps, j, edges, subst, canon_set, ucands, real, valtbl, blocks, dkmap, chg):
+    if (ps is None):
+        return cons(real, chg)
+    else:
+        pnm = nth(0, head(ps))
+        if (al_truthy(xa_sb_has_p(pnm, ucands)) and
+            (not al_truthy(xa_sb_has_p(pnm, real))) and
+            al_truthy(xa_word_u64_edges_real_p(edges, j, subst, canon_set, real, valtbl, blocks, dkmap))):
+            return xa_word_u64_real_step_ps(tail(ps), al_wrap((j + 1)), edges, subst, canon_set, ucands, xa_sb_put(pnm, True, real), valtbl, blocks, dkmap, True)
+        else:
+            return xa_word_u64_real_step_ps(tail(ps), al_wrap((j + 1)), edges, subst, canon_set, ucands, real, valtbl, blocks, dkmap, chg)
+
+# Walk blocks `b..nb-1` for one least-fixpoint pass of real-u64 parameter reachability.
+# local
+def xa_word_u64_real_step(blocks, b, nb, emap, subst, canon_set, ucands, real, valtbl, dkmap, chg):
+    if (b >= nb):
+        return cons(real, chg)
+    else:
+        blk = al_vec_ref(blocks, b)
+        ps = xa_air_blk_params(blk)
+        edges = xa_sb_get_val(xa_air_blk_name(blk), emap)
+        r = (
+            xa_word_u64_real_step_ps(ps, 0, edges, subst, canon_set, ucands, real, valtbl, blocks, dkmap, chg)
+            if (pairp(ps) and pairp(edges))
+            else cons(real, chg)
+        )
+        return xa_word_u64_real_step(blocks, al_wrap((b + 1)), nb, emap, subst, canon_set, ucands, head(r), valtbl, dkmap, tail(r))
+
+# Least-fixpoint set of `ucands` params transitively fed by a `'big` constant or `canon-set` producer.
+# local
+def xa_word_u64_real_fix(blocks, nb, emap, subst, canon_set, ucands, real, valtbl, dkmap):
+    r = xa_word_u64_real_step(blocks, 1, nb, emap, subst, canon_set, ucands, real, valtbl, dkmap, None)
+    if al_truthy(tail(r)):
+        return xa_word_u64_real_fix(blocks, nb, emap, subst, canon_set, ucands, head(r), valtbl, dkmap)
+    else:
+        return head(r)
+
+# Partition `u0` keys `ks` into `(uc1 . fixp)`: params in `real` keep their block id in `uc1`, others enter `fixp`.
+# local
+def xa_word_u64_split_real(ks, u0, real, uc1, fixp):
+    if (ks is None):
+        return cons(uc1, fixp)
+    else:
+        k = head(ks)
+        if al_truthy(xa_sb_has_p(k, real)):
+            return xa_word_u64_split_real(tail(ks), u0, real, xa_sb_put(k, xa_sb_get_val(k, u0), uc1), fixp)
+        else:
+            return xa_word_u64_split_real(tail(ks), u0, real, uc1, xa_sb_put(k, True, fixp))
+
+# Record proven non-negative constant-only fixnum block params `ks` as `"fix"` in `kmap`.
+# local
+def xa_word_u64_mark_fixp(ks, kmap):
+    if (ks is None):
+        return kmap
+    else:
+        return xa_word_u64_mark_fixp(tail(ks), xa_sb_put(head(ks), "fix", kmap))
+
 # Collect every candidate param in `ucands` used boxed in `stk` into `acc` (either `bad` outside `er` or per-block `bm`).
 def xa_word_u64_mark_box(stk, subst, ucands, acc):
     if (stk is None):
@@ -3375,10 +3454,8 @@ def xa_word_u64_filter_names(ps, kset, acc):
     else:
         return xa_word_u64_filter_names(tail(ps), kset, (cons(head(ps), acc) if al_truthy(xa_sb_has_p(head(ps), kset)) else acc))
 
-# True when edge argument `a` entering a box-reaching parameter (`need`) preserves `eq` identity without a memo:
-# fixnum constant (`< 2^60`, immediate), another kept param, or an elided canonical producer (not in `mb`).
-# Rejects `>= 2^60` static BigInt constants and non-elided producers whose pre-existing heap box could be `eq`-compared.
-def xa_word_u64_eq_edge_ok_p(a, subst, canon_set, kset, mb, valtbl, blocks, dkmap):
+# True when edge arg `a` entering a box-reaching param preserves `eq` identity (`'fix`, `fixp`, `kset`, or elided prod).
+def xa_word_u64_eq_edge_ok_p(a, subst, canon_set, kset, fixp, mb, valtbl, blocks, dkmap):
     cc = xa_word_u64_const_canon(a, valtbl, blocks, dkmap)
     if al_eq(cc, sym("fix")):
         return True
@@ -3390,24 +3467,27 @@ def xa_word_u64_eq_edge_ok_p(a, subst, canon_set, kset, mb, valtbl, blocks, dkma
         rv = xa_air_h2l_resolve_var(xa_air_v_op_arg1(a), subst, 0)
         return al_or(
             xa_sb_has_p(rv, kset),
-            lambda: (
-                al_bool((not al_truthy(xa_sb_has_p(rv, mb))))
-                if al_truthy(xa_sb_has_p(rv, canon_set))
-                else None
+            lambda: al_or(
+                xa_sb_has_p(rv, fixp),
+                lambda: (
+                    al_bool((not al_truthy(xa_sb_has_p(rv, mb))))
+                    if al_truthy(xa_sb_has_p(rv, canon_set))
+                    else None
+                )
             )
         )
 
 # True when every incoming edge at param index `j` passes an `eq`-safe argument.
-def xa_word_u64_eq_edges_ok(edges, j, subst, canon_set, kset, mb, valtbl, blocks, dkmap):
+def xa_word_u64_eq_edges_ok(edges, j, subst, canon_set, kset, fixp, mb, valtbl, blocks, dkmap):
     if (edges is None):
         return True
-    elif al_truthy(xa_word_u64_eq_edge_ok_p(nth(j, tail(head(edges))), subst, canon_set, kset, mb, valtbl, blocks, dkmap)):
-        return xa_word_u64_eq_edges_ok(tail(edges), j, subst, canon_set, kset, mb, valtbl, blocks, dkmap)
+    elif al_truthy(xa_word_u64_eq_edge_ok_p(nth(j, tail(head(edges))), subst, canon_set, kset, fixp, mb, valtbl, blocks, dkmap)):
+        return xa_word_u64_eq_edges_ok(tail(edges), j, subst, canon_set, kset, fixp, mb, valtbl, blocks, dkmap)
     else:
         return None
 
 # Prune any parameter in `need` (kept params reaching a box event) that receives an edge violating `eq`-identity.
-def xa_word_u64_eq_prune_blks(blocks, b, nb, emap, subst, canon_set, need, kset, mb, valtbl, dkmap, chg):
+def xa_word_u64_eq_prune_blks(blocks, b, nb, emap, subst, canon_set, need, kset, fixp, mb, valtbl, dkmap, chg):
     if (b >= nb):
         return cons(kset, chg)
     else:
@@ -3415,27 +3495,27 @@ def xa_word_u64_eq_prune_blks(blocks, b, nb, emap, subst, canon_set, need, kset,
         ps = xa_air_blk_params(blk)
         edges = xa_sb_get_val(xa_air_blk_name(blk), emap)
         r = (
-            xa_word_u64_eq_prune_ps(ps, 0, edges, subst, canon_set, need, kset, mb, valtbl, blocks, dkmap, chg)
+            xa_word_u64_eq_prune_ps(ps, 0, edges, subst, canon_set, need, kset, fixp, mb, valtbl, blocks, dkmap, chg)
             if (pairp(ps) and pairp(edges))
             else cons(kset, chg)
         )
-        return xa_word_u64_eq_prune_blks(blocks, al_wrap((b + 1)), nb, emap, subst, canon_set, need, head(r), mb, valtbl, dkmap, tail(r))
+        return xa_word_u64_eq_prune_blks(blocks, al_wrap((b + 1)), nb, emap, subst, canon_set, need, head(r), fixp, mb, valtbl, dkmap, tail(r))
 
 # Check parameters of one block against `need` and `eq`-safety.
-def xa_word_u64_eq_prune_ps(ps, j, edges, subst, canon_set, need, kset, mb, valtbl, blocks, dkmap, chg):
+def xa_word_u64_eq_prune_ps(ps, j, edges, subst, canon_set, need, kset, fixp, mb, valtbl, blocks, dkmap, chg):
     if (ps is None):
         return cons(kset, chg)
     else:
         pnm = nth(0, head(ps))
         if ((not al_truthy(xa_sb_has_p(pnm, need))) or
             (not al_truthy(xa_sb_has_p(pnm, kset))) or
-            al_truthy(xa_word_u64_eq_edges_ok(edges, j, subst, canon_set, kset, mb, valtbl, blocks, dkmap))):
-            return xa_word_u64_eq_prune_ps(tail(ps), al_wrap((j + 1)), edges, subst, canon_set, need, kset, mb, valtbl, blocks, dkmap, chg)
+            al_truthy(xa_word_u64_eq_edges_ok(edges, j, subst, canon_set, kset, fixp, mb, valtbl, blocks, dkmap))):
+            return xa_word_u64_eq_prune_ps(tail(ps), al_wrap((j + 1)), edges, subst, canon_set, need, kset, fixp, mb, valtbl, blocks, dkmap, chg)
         else:
-            return xa_word_u64_eq_prune_ps(tail(ps), al_wrap((j + 1)), edges, subst, canon_set, need, map_del(kset, pnm), mb, valtbl, blocks, dkmap, True)
+            return xa_word_u64_eq_prune_ps(tail(ps), al_wrap((j + 1)), edges, subst, canon_set, need, map_del(kset, pnm), fixp, mb, valtbl, blocks, dkmap, True)
 
 # Iterate `must-box` + `eq`-identity pruning to fixpoint; returns `(kset . mb)`.
-def xa_word_u64_eq_fix(blocks, nb, emap, subst, def_blk, canon_set, signed_set, kmap, bpm, valtbl, dkmap, deps, rets, mat, mbox, kset):
+def xa_word_u64_eq_fix(blocks, nb, emap, subst, def_blk, canon_set, signed_set, kmap, bpm, valtbl, dkmap, deps, rets, mat, mbox, kset, fixp):
     mb = xa_word_u64_scan_elide(blocks, 0, nb, valtbl, subst, def_blk, canon_set, signed_set, kmap, kset, bpm, mbox)
     need0 = xa_air_h2l_fp_mat_cands(map_keys(mat), mat, rets)
     need = (
@@ -3451,10 +3531,10 @@ def xa_word_u64_eq_fix(blocks, nb, emap, subst, def_blk, canon_set, signed_set, 
     pr = (
         cons(kset, None)
         if al_num_eq(al_len(need), 0)
-        else xa_word_u64_eq_prune_blks(blocks, 1, nb, emap, subst, canon_set, need, kset, mb, valtbl, dkmap, None)
+        else xa_word_u64_eq_prune_blks(blocks, 1, nb, emap, subst, canon_set, need, kset, fixp, mb, valtbl, dkmap, None)
     )
     if al_truthy(tail(pr)):
-        return xa_word_u64_eq_fix(blocks, nb, emap, subst, def_blk, canon_set, signed_set, kmap, bpm, valtbl, dkmap, deps, rets, mat, mbox, xa_air_h2l_fp_prune_fix(deps, head(pr)))
+        return xa_word_u64_eq_fix(blocks, nb, emap, subst, def_blk, canon_set, signed_set, kmap, bpm, valtbl, dkmap, deps, rets, mat, mbox, xa_air_h2l_fp_prune_fix(deps, head(pr)), fixp)
     else:
         return cons(kset, mb)
 
@@ -3565,11 +3645,19 @@ def xa_word_u64_init(blocks, nb, blkidx, escan, kmap, subst, valtbl, dkmap, has_
             if al_truthy(has_reg)
             else xa_word_u64_param_cands(blocks, 1, nb, head(escan), tail(escan), fp_conv, {})
         )
-        uc1 = (
+        u0 = (
             uc0
             if al_num_eq(al_len(uc0), 0)
             else xa_word_u64_edge_fix(blocks, nb, head(escan), subst, def_blk, canon_set, uc0, valtbl, dkmap)
         )
+        sp = (
+            cons(u0, {})
+            if al_num_eq(al_len(u0), 0)
+            else xa_word_u64_split_real(map_keys(u0), u0, xa_word_u64_real_fix(blocks, nb, head(escan), subst, canon_set, u0, {}, valtbl, dkmap), {}, {})
+        )
+        uc1 = head(sp)
+        fixp = tail(sp)
+        kmap1 = (kmap if al_num_eq(al_len(fixp), 0) else xa_word_u64_mark_fixp(map_keys(fixp), kmap))
         sr = (
             [{}, {}, {}, {}, {}]
             if al_num_eq(al_len(uc1), 0)
@@ -3597,10 +3685,10 @@ def xa_word_u64_init(blocks, nb, blkidx, escan, kmap, subst, valtbl, dkmap, has_
                                             )(map_keys(xa_air_l_rcc_name_set(map_keys(r1), xa_air_l_rcc_name_set(map_keys(mat), {}))))
                                     )(nth(4, ur))
                             )(nth(3, ur))
-                    )(xa_word_u64_scan_puses(blocks, 0, nb, subst, valtbl, uc1, kmap, bpm, er, {}, {}, {}, {}, {}))
+                    )(xa_word_u64_scan_puses(blocks, 0, nb, subst, valtbl, uc1, kmap1, bpm, er, {}, {}, {}, {}, {}))
             )(xa_air_h2l_fp_er(blocks, nb, tail(escan), {}))
         )
-        eqr = xa_word_u64_eq_fix(blocks, nb, head(escan), subst, def_blk, canon_set, signed_set, kmap, bpm, valtbl, dkmap, nth(1, sr), nth(2, sr), nth(3, sr), nth(4, sr), nth(0, sr))
+        eqr = xa_word_u64_eq_fix(blocks, nb, head(escan), subst, def_blk, canon_set, signed_set, kmap1, bpm, valtbl, dkmap, nth(1, sr), nth(2, sr), nth(3, sr), nth(4, sr), nth(0, sr), fixp)
         kset = head(eqr)
         mb = tail(eqr)
         umat = (
@@ -3609,7 +3697,12 @@ def xa_word_u64_init(blocks, nb, blkidx, escan, kmap, subst, valtbl, dkmap, has_
             else xa_word_u64_filter_umat(map_keys(nth(3, sr)), nth(3, sr), kset, {})
         )
         elide = xa_air_h2l_build_elide_set(cands, mb, {})
-        st1 = xa_air_h2l_st_set_elideu64(st, elide)
+        st0k = (
+            st
+            if al_num_eq(al_len(fixp), 0)
+            else xa_air_h2l_st_set_kinds(st, kmap1, xa_air_h2l_st_dkmap(st))
+        )
+        st1 = xa_air_h2l_st_set_elideu64(st0k, elide)
         if al_num_eq(al_len(kset), 0):
             return cons(None, st1)
         else:

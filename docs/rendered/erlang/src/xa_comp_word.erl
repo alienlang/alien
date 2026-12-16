@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 190 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 196 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_word_builtin_info/1, xa_word_push_p/1, xa_word_pushf_p/1, xa_word_pure2_p/1, xa_word_f64load_p/1, xa_word_case_p/1, xa_word_xxh_p/1, xa_word_aead4_p/1, xa_word_keccak_p/2, xa_word_sha512_p/1, xa_word_blake2b_p/2, xa_word_sha1_p/2, xa_word_hmac_keyed_p/2, xa_word_modexp_p/2, xa_word_ret_type/2, xa_word_arg_type/3, xa_word_rt_f64_p/1, xa_word_rt_bitop_p/1, xa_word_bitop_lop/1, xa_word_rt_bits_p/1, xa_word_rt_kind/1, xa_word_strbuf_rt_p/1, xa_word_rt_kind_fact/1, xa_word_rt_fix_p/1, xa_word_rt_fixres_p/1, xa_word_rt_nogc_p/1, xa_word_rt_arity/1, xa_word_rt_arity2_p/1, xa_word_rt_arity1_p/1, xa_word_ntt_rt_p/1, xa_word_rt_arity3_p/1, xa_word_rt_arity5_p/1, xa_word_rt_arity6_p/1, xa_word_rt_arity7_p/1, xa_word_rt_arity8_p/1, xa_word_rt_arity4_p/1, xa_word_rt_arity9_p/1, xa_word_rt_arity12_p/1, xa_word_rt_zc_ffi_p/1, xa_word_zc_ffi_lower_builtin/1, xa_word_push_rt_width/1, xa_word_pushf_rt_width/1, xa_word_u8load_width/1, xa_word_u8set_width/1, xa_word_load_rt_kind/1, xa_air_h2l_word_p/7, xa_air_h2l_word_pushf_p/4, xa_air_h2l_word_emit/10, xa_air_h2l_word_emit_mulhi/8, xa_air_h2l_word_owner_guard/4, xa_air_h2l_word_push_store/5, xa_air_h2l_word_emit_push/7, xa_air_h2l_word_push_val/6, xa_air_h2l_word_push_raw/4, xa_air_h2l_word_push_cold/4, xa_air_h2l_word_span/1, xa_air_h2l_word_mem/1, xa_air_h2l_word_value/4, xa_air_h2l_word_str_guards/7, xa_air_h2l_word_fix_check/6, xa_air_h2l_emit_str_word/10, xa_air_h2l_word_emit_wide/10, xa_air_h2l_word_bounds_tr/7, xa_air_h2l_word_guard_trap/8, xa_air_h2l_word_raw_idx/4, xa_air_h2l_word_bounds/7, xa_air_h2l_word_f64_p/3, xa_air_h2l_word_f64_load/5, xa_air_h2l_word_emit_f64/12, xa_air_h2l_word_f2b_p/4, xa_air_h2l_word_emit_f2b/4, xa_air_h2l_word_b2f_p/3, xa_air_h2l_word_b2f_big/5, xa_air_h2l_word_emit_b2f/6, xa_air_h2l_word_bitop_p/4, xa_air_h2l_word_emit_bitop/5, xa_air_h2l_word_u8load_raw/5, xa_air_h2l_word_emit_u8load/9, xa_air_h2l_word_u8set_store/6, xa_air_h2l_word_emit_u8set/8, xa_word_u64_cw_rt_kind/1, xa_word_u64_bclo_specs/0, xa_word_u64_rt1_p/1, xa_word_u64_rt2_p/1, xa_word_u64_rt_p/1, xa_word_u64_canon_rt_p/1, xa_word_u64_bin_lop/1, xa_word_u64_cmp_lop/1, xa_word_u64_norm_i64/1, xa_word_u64_const_i64/4, xa_word_u64_const_canon/4, xa_word_u64_put_map/4, xa_word_u64_lookup/2, xa_word_u64_lookup_canon/2, xa_word_u64_lookup_signed/2, xa_word_u64_has_call_blks/3, xa_word_u64_has_call_insts/3, xa_word_u64_peel_clean_blks/3, xa_word_u64_peel_clean_insts/3, xa_word_u64_peel_edges/5, xa_word_u64_peel_term_edges/3, xa_word_u64_peel_prod_p/3, xa_word_u64_peel_param_ok/7, xa_word_u64_peel_any_param/7, xa_word_u64_peel_sfx/3, xa_word_u64_peel_sfx_free_p/2, xa_word_u64_peel_maps/6, xa_word_u64_peel_add_ps/3, xa_word_u64_peel_add_is/5, xa_word_u64_peel_facts/3, xa_word_u64_peel_vops/3, xa_word_u64_peel_bref/5, xa_word_u64_peel_ops/6, xa_word_u64_peel_ps/3, xa_word_u64_peel_is/6, xa_word_u64_peel_ds/3, xa_word_u64_peel_orig/6, xa_word_u64_peel_clone/6, xa_word_u64_peel_entry/2, xa_word_u64_prod_kind/4, xa_word_u64_scan_prods/10, xa_word_u64_scan_prods_is/11, xa_word_u64_cons_kind/5, xa_word_u64_param_cands/7, xa_word_u64_add_bcands/4, xa_word_u64_edge_ok_p/9, xa_word_u64_edge_prune/11, xa_word_u64_edge_prune_ps/11, xa_word_u64_edges_all_ok/9, xa_word_u64_edge_fix/9, xa_word_u64_mark_box/4, xa_word_u64_scan_puses/14, xa_word_u64_scan_puses_is/8, xa_word_u64_scan_tm_ops/6, xa_word_u64_scan_edge_deps/6, xa_word_u64_filter_umat/4, xa_word_u64_filter_names/3, xa_word_u64_eq_edge_ok_p/8, xa_word_u64_eq_edges_ok/9, xa_word_u64_eq_prune_blks/12, xa_word_u64_eq_prune_ps/12, xa_word_u64_eq_fix/16, xa_word_u64_param_names/3, xa_word_u64_mark_arg/6, xa_word_u64_scan_elide/12, xa_word_u64_scan_elide_is/11, xa_word_u64_ev_bad/12, xa_word_u64_init/11, xa_word_u64_block_params/3, xa_word_u64_blk_setup/9, xa_word_u64_mat_blk/3, xa_word_u64_edge_arg/5, xa_word_u64_edge_args/7, xa_word_u64_term_ops/7, xa_word_u64_close_both/6, xa_word_u64_unbox_op/6, xa_word_u64_as_var/2, xa_word_u64_box_to/5, xa_word_u64_bin_fixsafe_p/3, xa_word_u64_emit_rot/5, xa_word_u64_emit_udiv/5, xa_word_u64_call_p/4, xa_word_u64_emit/8, xa_word_l_cse_addc_fn/1, xa_word_l_sr_umulh/4, xa_word_l_fold_loadx_add/6, xa_word_l_sc_check_imm/4, xa_word_l_sr_umulh_step/29, xa_word_l_sc_resolve_param/13, xa_word_kd_caller_u64_const/3]).
+-export([xa_word_builtin_info/1, xa_word_push_p/1, xa_word_pushf_p/1, xa_word_pure2_p/1, xa_word_f64load_p/1, xa_word_case_p/1, xa_word_xxh_p/1, xa_word_aead4_p/1, xa_word_keccak_p/2, xa_word_sha512_p/1, xa_word_blake2b_p/2, xa_word_sha1_p/2, xa_word_hmac_keyed_p/2, xa_word_modexp_p/2, xa_word_ret_type/2, xa_word_arg_type/3, xa_word_rt_f64_p/1, xa_word_rt_bitop_p/1, xa_word_bitop_lop/1, xa_word_rt_bits_p/1, xa_word_rt_kind/1, xa_word_strbuf_rt_p/1, xa_word_rt_kind_fact/1, xa_word_rt_fix_p/1, xa_word_rt_fixres_p/1, xa_word_rt_nogc_p/1, xa_word_rt_arity/1, xa_word_rt_arity2_p/1, xa_word_rt_arity1_p/1, xa_word_ntt_rt_p/1, xa_word_rt_arity3_p/1, xa_word_rt_arity5_p/1, xa_word_rt_arity6_p/1, xa_word_rt_arity7_p/1, xa_word_rt_arity8_p/1, xa_word_rt_arity4_p/1, xa_word_rt_arity9_p/1, xa_word_rt_arity12_p/1, xa_word_rt_zc_ffi_p/1, xa_word_zc_ffi_lower_builtin/1, xa_word_push_rt_width/1, xa_word_pushf_rt_width/1, xa_word_u8load_width/1, xa_word_u8set_width/1, xa_word_load_rt_kind/1, xa_air_h2l_word_p/7, xa_air_h2l_word_pushf_p/4, xa_air_h2l_word_emit/10, xa_air_h2l_word_emit_mulhi/8, xa_air_h2l_word_owner_guard/4, xa_air_h2l_word_push_store/5, xa_air_h2l_word_emit_push/7, xa_air_h2l_word_push_val/6, xa_air_h2l_word_push_raw/4, xa_air_h2l_word_push_cold/4, xa_air_h2l_word_span/1, xa_air_h2l_word_mem/1, xa_air_h2l_word_value/4, xa_air_h2l_word_str_guards/7, xa_air_h2l_word_fix_check/6, xa_air_h2l_emit_str_word/10, xa_air_h2l_word_emit_wide/10, xa_air_h2l_word_bounds_tr/7, xa_air_h2l_word_guard_trap/8, xa_air_h2l_word_raw_idx/4, xa_air_h2l_word_bounds/7, xa_air_h2l_word_f64_p/3, xa_air_h2l_word_f64_load/5, xa_air_h2l_word_emit_f64/12, xa_air_h2l_word_f2b_p/4, xa_air_h2l_word_emit_f2b/4, xa_air_h2l_word_b2f_p/3, xa_air_h2l_word_b2f_big/5, xa_air_h2l_word_emit_b2f/6, xa_air_h2l_word_bitop_p/4, xa_air_h2l_word_emit_bitop/5, xa_air_h2l_word_u8load_raw/5, xa_air_h2l_word_emit_u8load/9, xa_air_h2l_word_u8set_store/6, xa_air_h2l_word_emit_u8set/8, xa_word_u64_cw_rt_kind/1, xa_word_u64_bclo_specs/0, xa_word_u64_rt1_p/1, xa_word_u64_rt2_p/1, xa_word_u64_rt_p/1, xa_word_u64_canon_rt_p/1, xa_word_u64_bin_lop/1, xa_word_u64_cmp_lop/1, xa_word_u64_norm_i64/1, xa_word_u64_const_i64/4, xa_word_u64_const_canon/4, xa_word_u64_put_map/4, xa_word_u64_lookup/2, xa_word_u64_lookup_canon/2, xa_word_u64_lookup_signed/2, xa_word_u64_has_call_blks/3, xa_word_u64_has_call_insts/3, xa_word_u64_peel_clean_blks/3, xa_word_u64_peel_clean_insts/3, xa_word_u64_peel_edges/5, xa_word_u64_peel_term_edges/3, xa_word_u64_peel_prod_p/3, xa_word_u64_peel_param_ok/7, xa_word_u64_peel_any_param/7, xa_word_u64_peel_sfx/3, xa_word_u64_peel_sfx_free_p/2, xa_word_u64_peel_maps/6, xa_word_u64_peel_add_ps/3, xa_word_u64_peel_add_is/5, xa_word_u64_peel_facts/3, xa_word_u64_peel_vops/3, xa_word_u64_peel_bref/5, xa_word_u64_peel_ops/6, xa_word_u64_peel_ps/3, xa_word_u64_peel_is/6, xa_word_u64_peel_ds/3, xa_word_u64_peel_orig/6, xa_word_u64_peel_clone/6, xa_word_u64_peel_entry/2, xa_word_u64_prod_kind/4, xa_word_u64_scan_prods/10, xa_word_u64_scan_prods_is/11, xa_word_u64_cons_kind/5, xa_word_u64_param_cands/7, xa_word_u64_add_bcands/4, xa_word_u64_edge_ok_p/9, xa_word_u64_edge_prune/11, xa_word_u64_edge_prune_ps/11, xa_word_u64_edges_all_ok/9, xa_word_u64_edge_fix/9, xa_word_u64_mark_box/4, xa_word_u64_scan_puses/14, xa_word_u64_scan_puses_is/8, xa_word_u64_scan_tm_ops/6, xa_word_u64_scan_edge_deps/6, xa_word_u64_filter_umat/4, xa_word_u64_filter_names/3, xa_word_u64_eq_edge_ok_p/9, xa_word_u64_eq_edges_ok/10, xa_word_u64_eq_prune_blks/13, xa_word_u64_eq_prune_ps/13, xa_word_u64_eq_fix/17, xa_word_u64_param_names/3, xa_word_u64_mark_arg/6, xa_word_u64_scan_elide/12, xa_word_u64_scan_elide_is/11, xa_word_u64_ev_bad/12, xa_word_u64_init/11, xa_word_u64_block_params/3, xa_word_u64_blk_setup/9, xa_word_u64_mat_blk/3, xa_word_u64_edge_arg/5, xa_word_u64_edge_args/7, xa_word_u64_term_ops/7, xa_word_u64_close_both/6, xa_word_u64_unbox_op/6, xa_word_u64_as_var/2, xa_word_u64_box_to/5, xa_word_u64_bin_fixsafe_p/3, xa_word_u64_emit_rot/5, xa_word_u64_emit_udiv/5, xa_word_u64_call_p/4, xa_word_u64_emit/8, xa_word_l_cse_addc_fn/1, xa_word_l_sr_umulh/4, xa_word_l_fold_loadx_add/6, xa_word_l_sc_check_imm/4, xa_word_l_sr_umulh_step/29, xa_word_l_sc_resolve_param/13, xa_word_kd_caller_u64_const/3]).
 
 %% Parse unsigned decimal integer in `s[i..end)`.
 % local
@@ -3625,6 +3625,131 @@ xa_word_u64_edge_fix(Blocks, Nb, Emap, Subst, DefBlk, CanonSet, Ucands, Valtbl, 
         false -> al_car(R)
     end.
 
+%% True when edge list `edges` passes at least one real 64-bit value (BigInt `'big` constant, `canon-set` producer,
+%% or an already-seeded param in `real`) at parameter index `j`.
+% local
+xa_word_u64_edges_real_p(Edges, J, Subst, CanonSet, Real, Valtbl, Blocks, Dkmap) ->
+    case (Edges =:= nil orelse Edges =:= []) of
+        true -> nil;
+        false ->
+            A = al_nth(J, al_cdr(al_car(Edges))),
+            Cc = xa_word_u64_const_canon(A, Valtbl, Blocks, Dkmap),
+            case (Cc =:= big) of
+                true -> true;
+                false -> case ((xa_air_v_op_tag(A) =:= var) andalso
+                    al_truthy(begin
+                        Rv = xa_air_h2l_resolve_var(xa_air_v_op_arg1(A), Subst, 0),
+                        case xa_sb_has_p(Rv, CanonSet) of
+                            AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                            _ ->
+                                xa_sb_has_p(Rv, Real)
+                        end
+                    end)) of
+                    true -> true;
+                    false -> xa_word_u64_edges_real_p(al_cdr(Edges), J, Subst, CanonSet, Real, Valtbl, Blocks, Dkmap)
+                end
+            end
+    end.
+
+%% One least-fixpoint pass adding `ucands` params fed by a real 64-bit producer or seeded param into `real`.
+% local
+xa_word_u64_real_step_ps(Ps, J, Edges, Subst, CanonSet, Ucands, Real, Valtbl, Blocks, Dkmap, Chg) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> al_cons(Real, Chg);
+        false ->
+            Pnm = al_nth(0, al_car(Ps)),
+            case (al_truthy(xa_sb_has_p(Pnm, Ucands)) andalso
+                (not al_truthy(xa_sb_has_p(Pnm, Real))) andalso
+                al_truthy(xa_word_u64_edges_real_p(Edges, J, Subst, CanonSet, Real, Valtbl, Blocks, Dkmap))) of
+                true ->
+                    xa_word_u64_real_step_ps(
+                        al_cdr(Ps),
+                        al_wrap((J + 1)),
+                        Edges,
+                        Subst,
+                        CanonSet,
+                        Ucands,
+                        xa_sb_put(Pnm, true, Real),
+                        Valtbl,
+                        Blocks,
+                        Dkmap,
+                        true
+                    );
+                false ->
+                    xa_word_u64_real_step_ps(
+                        al_cdr(Ps),
+                        al_wrap((J + 1)),
+                        Edges,
+                        Subst,
+                        CanonSet,
+                        Ucands,
+                        Real,
+                        Valtbl,
+                        Blocks,
+                        Dkmap,
+                        Chg
+                    )
+            end
+    end.
+
+%% Walk blocks `b..nb-1` for one least-fixpoint pass of real-u64 parameter reachability.
+% local
+xa_word_u64_real_step(Blocks, B, Nb, Emap, Subst, CanonSet, Ucands, Real, Valtbl, Dkmap, Chg) ->
+    case (B >= Nb) of
+        true -> al_cons(Real, Chg);
+        false ->
+            Blk = al_at(Blocks, B),
+            Ps = xa_air_blk_params(Blk),
+            Edges = xa_sb_get_val(xa_air_blk_name(Blk), Emap),
+            R = case ((is_list(Ps) andalso Ps =/= []) andalso (is_list(Edges) andalso Edges =/= [])) of
+                true -> xa_word_u64_real_step_ps(Ps, 0, Edges, Subst, CanonSet, Ucands, Real, Valtbl, Blocks, Dkmap, Chg);
+                false -> al_cons(Real, Chg)
+            end,
+            xa_word_u64_real_step(
+                Blocks,
+                al_wrap((B + 1)),
+                Nb,
+                Emap,
+                Subst,
+                CanonSet,
+                Ucands,
+                al_car(R),
+                Valtbl,
+                Dkmap,
+                al_cdr(R)
+            )
+    end.
+
+%% Least-fixpoint set of `ucands` params transitively fed by a `'big` constant or `canon-set` producer.
+% local
+xa_word_u64_real_fix(Blocks, Nb, Emap, Subst, CanonSet, Ucands, Real, Valtbl, Dkmap) ->
+    R = xa_word_u64_real_step(Blocks, 1, Nb, Emap, Subst, CanonSet, Ucands, Real, Valtbl, Dkmap, nil),
+    case al_truthy(al_cdr(R)) of
+        true -> xa_word_u64_real_fix(Blocks, Nb, Emap, Subst, CanonSet, Ucands, al_car(R), Valtbl, Dkmap);
+        false -> al_car(R)
+    end.
+
+%% Partition `u0` keys `ks` into `(uc1 . fixp)`: params in `real` keep their block id in `uc1`, others enter `fixp`.
+% local
+xa_word_u64_split_real(Ks, U0, Real, Uc1, Fixp) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> al_cons(Uc1, Fixp);
+        false ->
+            K = al_car(Ks),
+            case al_truthy(xa_sb_has_p(K, Real)) of
+                true -> xa_word_u64_split_real(al_cdr(Ks), U0, Real, xa_sb_put(K, xa_sb_get_val(K, U0), Uc1), Fixp);
+                false -> xa_word_u64_split_real(al_cdr(Ks), U0, Real, Uc1, xa_sb_put(K, true, Fixp))
+            end
+    end.
+
+%% Record proven non-negative constant-only fixnum block params `ks` as `"fix"` in `kmap`.
+% local
+xa_word_u64_mark_fixp(Ks, Kmap) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> Kmap;
+        false -> xa_word_u64_mark_fixp(al_cdr(Ks), xa_sb_put(al_car(Ks), "fix", Kmap))
+    end.
+
 %% Collect every candidate param in `ucands` used boxed in `stk` into `acc` (either `bad` outside `er` or per-block `bm`).
 xa_word_u64_mark_box(Stk, Subst, Ucands, Acc) ->
     case (Stk =:= nil orelse Stk =:= []) of
@@ -3867,10 +3992,8 @@ xa_word_u64_filter_names(Ps, Kset, Acc) ->
             )
     end.
 
-%% True when edge argument `a` entering a box-reaching parameter (`need`) preserves `eq` identity without a memo:
-%% fixnum constant (`< 2^60`, immediate), another kept param, or an elided canonical producer (not in `mb`).
-%% Rejects `>= 2^60` static BigInt constants and non-elided producers whose pre-existing heap box could be `eq`-compared.
-xa_word_u64_eq_edge_ok_p(A, Subst, CanonSet, Kset, Mb, Valtbl, Blocks, Dkmap) ->
+%% True when edge arg `a` entering a box-reaching param preserves `eq` identity (`'fix`, `fixp`, `kset`, or elided prod).
+xa_word_u64_eq_edge_ok_p(A, Subst, CanonSet, Kset, Fixp, Mb, Valtbl, Blocks, Dkmap) ->
     Cc = xa_word_u64_const_canon(A, Valtbl, Blocks, Dkmap),
     case (Cc =:= fix) of
         true -> true;
@@ -3882,10 +4005,14 @@ xa_word_u64_eq_edge_ok_p(A, Subst, CanonSet, Kset, Mb, Valtbl, Blocks, Dkmap) ->
                 case xa_sb_has_p(Rv, Kset) of
                     AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
                     _ ->
-                        case al_truthy(xa_sb_has_p(Rv, CanonSet)) of
-                            true ->
-                                (not al_truthy(xa_sb_has_p(Rv, Mb)));
-                            false -> nil
+                        case xa_sb_has_p(Rv, Fixp) of
+                            AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                            _ ->
+                                case al_truthy(xa_sb_has_p(Rv, CanonSet)) of
+                                    true ->
+                                        (not al_truthy(xa_sb_has_p(Rv, Mb)));
+                                    false -> nil
+                                end
                         end
                 end
             end
@@ -3893,7 +4020,7 @@ xa_word_u64_eq_edge_ok_p(A, Subst, CanonSet, Kset, Mb, Valtbl, Blocks, Dkmap) ->
     end.
 
 %% True when every incoming edge at param index `j` passes an `eq`-safe argument.
-xa_word_u64_eq_edges_ok(Edges, J, Subst, CanonSet, Kset, Mb, Valtbl, Blocks, Dkmap) ->
+xa_word_u64_eq_edges_ok(Edges, J, Subst, CanonSet, Kset, Fixp, Mb, Valtbl, Blocks, Dkmap) ->
     case (Edges =:= nil orelse Edges =:= []) of
         true -> true;
         false -> case al_truthy(xa_word_u64_eq_edge_ok_p(
@@ -3901,18 +4028,19 @@ xa_word_u64_eq_edges_ok(Edges, J, Subst, CanonSet, Kset, Mb, Valtbl, Blocks, Dkm
             Subst,
             CanonSet,
             Kset,
+            Fixp,
             Mb,
             Valtbl,
             Blocks,
             Dkmap
         )) of
-            true -> xa_word_u64_eq_edges_ok(al_cdr(Edges), J, Subst, CanonSet, Kset, Mb, Valtbl, Blocks, Dkmap);
+            true -> xa_word_u64_eq_edges_ok(al_cdr(Edges), J, Subst, CanonSet, Kset, Fixp, Mb, Valtbl, Blocks, Dkmap);
             false -> nil
         end
     end.
 
 %% Prune any parameter in `need` (kept params reaching a box event) that receives an edge violating `eq`-identity.
-xa_word_u64_eq_prune_blks(Blocks, B, Nb, Emap, Subst, CanonSet, Need, Kset, Mb, Valtbl, Dkmap, Chg) ->
+xa_word_u64_eq_prune_blks(Blocks, B, Nb, Emap, Subst, CanonSet, Need, Kset, Fixp, Mb, Valtbl, Dkmap, Chg) ->
     case (B >= Nb) of
         true -> al_cons(Kset, Chg);
         false ->
@@ -3920,7 +4048,22 @@ xa_word_u64_eq_prune_blks(Blocks, B, Nb, Emap, Subst, CanonSet, Need, Kset, Mb, 
             Ps = xa_air_blk_params(Blk),
             Edges = xa_sb_get_val(xa_air_blk_name(Blk), Emap),
             R = case ((is_list(Ps) andalso Ps =/= []) andalso (is_list(Edges) andalso Edges =/= [])) of
-                true -> xa_word_u64_eq_prune_ps(Ps, 0, Edges, Subst, CanonSet, Need, Kset, Mb, Valtbl, Blocks, Dkmap, Chg);
+                true ->
+                    xa_word_u64_eq_prune_ps(
+                        Ps,
+                        0,
+                        Edges,
+                        Subst,
+                        CanonSet,
+                        Need,
+                        Kset,
+                        Fixp,
+                        Mb,
+                        Valtbl,
+                        Blocks,
+                        Dkmap,
+                        Chg
+                    );
                 false -> al_cons(Kset, Chg)
             end,
             xa_word_u64_eq_prune_blks(
@@ -3932,6 +4075,7 @@ xa_word_u64_eq_prune_blks(Blocks, B, Nb, Emap, Subst, CanonSet, Need, Kset, Mb, 
                 CanonSet,
                 Need,
                 al_car(R),
+                Fixp,
                 Mb,
                 Valtbl,
                 Dkmap,
@@ -3940,14 +4084,14 @@ xa_word_u64_eq_prune_blks(Blocks, B, Nb, Emap, Subst, CanonSet, Need, Kset, Mb, 
     end.
 
 %% Check parameters of one block against `need` and `eq`-safety.
-xa_word_u64_eq_prune_ps(Ps, J, Edges, Subst, CanonSet, Need, Kset, Mb, Valtbl, Blocks, Dkmap, Chg) ->
+xa_word_u64_eq_prune_ps(Ps, J, Edges, Subst, CanonSet, Need, Kset, Fixp, Mb, Valtbl, Blocks, Dkmap, Chg) ->
     case (Ps =:= nil orelse Ps =:= []) of
         true -> al_cons(Kset, Chg);
         false ->
             Pnm = al_nth(0, al_car(Ps)),
             case ((not al_truthy(xa_sb_has_p(Pnm, Need))) orelse
                 (not al_truthy(xa_sb_has_p(Pnm, Kset))) orelse
-                al_truthy(xa_word_u64_eq_edges_ok(Edges, J, Subst, CanonSet, Kset, Mb, Valtbl, Blocks, Dkmap))) of
+                al_truthy(xa_word_u64_eq_edges_ok(Edges, J, Subst, CanonSet, Kset, Fixp, Mb, Valtbl, Blocks, Dkmap))) of
                 true ->
                     xa_word_u64_eq_prune_ps(
                         al_cdr(Ps),
@@ -3957,6 +4101,7 @@ xa_word_u64_eq_prune_ps(Ps, J, Edges, Subst, CanonSet, Need, Kset, Mb, Valtbl, B
                         CanonSet,
                         Need,
                         Kset,
+                        Fixp,
                         Mb,
                         Valtbl,
                         Blocks,
@@ -3972,6 +4117,7 @@ xa_word_u64_eq_prune_ps(Ps, J, Edges, Subst, CanonSet, Need, Kset, Mb, Valtbl, B
                         CanonSet,
                         Need,
                         maps:remove(Pnm, Kset),
+                        Fixp,
                         Mb,
                         Valtbl,
                         Blocks,
@@ -3982,7 +4128,7 @@ xa_word_u64_eq_prune_ps(Ps, J, Edges, Subst, CanonSet, Need, Kset, Mb, Valtbl, B
     end.
 
 %% Iterate `must-box` + `eq`-identity pruning to fixpoint; returns `(kset . mb)`.
-xa_word_u64_eq_fix(Blocks, Nb, Emap, Subst, DefBlk, CanonSet, SignedSet, Kmap, Bpm, Valtbl, Dkmap, Deps, Rets, Mat, Mbox, Kset) ->
+xa_word_u64_eq_fix(Blocks, Nb, Emap, Subst, DefBlk, CanonSet, SignedSet, Kmap, Bpm, Valtbl, Dkmap, Deps, Rets, Mat, Mbox, Kset, Fixp) ->
     Mb = xa_word_u64_scan_elide(
         Blocks,
         0,
@@ -4010,7 +4156,22 @@ xa_word_u64_eq_fix(Blocks, Nb, Emap, Subst, DefBlk, CanonSet, SignedSet, Kmap, B
     end,
     Pr = case (al_len(Need) =:= 0) of
         true -> [Kset];
-        false -> xa_word_u64_eq_prune_blks(Blocks, 1, Nb, Emap, Subst, CanonSet, Need, Kset, Mb, Valtbl, Dkmap, nil)
+        false ->
+            xa_word_u64_eq_prune_blks(
+                Blocks,
+                1,
+                Nb,
+                Emap,
+                Subst,
+                CanonSet,
+                Need,
+                Kset,
+                Fixp,
+                Mb,
+                Valtbl,
+                Dkmap,
+                nil
+            )
     end,
     case al_truthy(al_cdr(Pr)) of
         true ->
@@ -4030,7 +4191,8 @@ xa_word_u64_eq_fix(Blocks, Nb, Emap, Subst, DefBlk, CanonSet, SignedSet, Kmap, B
                 Rets,
                 Mat,
                 Mbox,
-                xa_air_h2l_fp_prune_fix(Deps, al_car(Pr))
+                xa_air_h2l_fp_prune_fix(Deps, al_car(Pr)),
+                Fixp
             );
         false -> al_cons(Kset, Mb)
     end.
@@ -4229,15 +4391,32 @@ xa_word_u64_init(Blocks, Nb, Blkidx, Escan, Kmap, Subst, Valtbl, Dkmap, HasReg, 
                 true -> #{};
                 false -> xa_word_u64_param_cands(Blocks, 1, Nb, al_car(Escan), al_cdr(Escan), FpConv, #{})
             end,
-            Uc1 = case (al_len(Uc0) =:= 0) of
+            U0 = case (al_len(Uc0) =:= 0) of
                 true -> Uc0;
                 false -> xa_word_u64_edge_fix(Blocks, Nb, al_car(Escan), Subst, DefBlk, CanonSet, Uc0, Valtbl, Dkmap)
+            end,
+            Sp = case (al_len(U0) =:= 0) of
+                true -> al_cons(U0, #{});
+                false ->
+                    xa_word_u64_split_real(
+                        maps:keys(U0),
+                        U0,
+                        xa_word_u64_real_fix(Blocks, Nb, al_car(Escan), Subst, CanonSet, U0, #{}, Valtbl, Dkmap),
+                        #{},
+                        #{}
+                    )
+            end,
+            Uc1 = al_car(Sp),
+            Fixp = al_cdr(Sp),
+            Kmap1 = case (al_len(Fixp) =:= 0) of
+                true -> Kmap;
+                false -> xa_word_u64_mark_fixp(maps:keys(Fixp), Kmap)
             end,
             Sr = case (al_len(Uc1) =:= 0) of
                 true -> [#{}, #{}, #{}, #{}, #{}];
                 false ->
                     Er = xa_air_h2l_fp_er(Blocks, Nb, al_cdr(Escan), #{}),
-                    Ur = xa_word_u64_scan_puses(Blocks, 0, Nb, Subst, Valtbl, Uc1, Kmap, Bpm, Er, #{}, #{}, #{}, #{}, #{}),
+                    Ur = xa_word_u64_scan_puses(Blocks, 0, Nb, Subst, Valtbl, Uc1, Kmap1, Bpm, Er, #{}, #{}, #{}, #{}, #{}),
                     Mat = al_nth(3, Ur),
                     R1 = al_nth(4, Ur),
                     Us = maps:keys(xa_air_l_rcc_name_set(maps:keys(R1), xa_air_l_rcc_name_set(maps:keys(Mat), #{}))),
@@ -4259,7 +4438,7 @@ xa_word_u64_init(Blocks, Nb, Blkidx, Escan, Kmap, Subst, Valtbl, Dkmap, HasReg, 
                 DefBlk,
                 CanonSet,
                 SignedSet,
-                Kmap,
+                Kmap1,
                 Bpm,
                 Valtbl,
                 Dkmap,
@@ -4267,7 +4446,8 @@ xa_word_u64_init(Blocks, Nb, Blkidx, Escan, Kmap, Subst, Valtbl, Dkmap, HasReg, 
                 al_nth(2, Sr),
                 al_nth(3, Sr),
                 al_nth(4, Sr),
-                al_nth(0, Sr)
+                al_nth(0, Sr),
+                Fixp
             ),
             Kset = al_car(Eqr),
             Mb = al_cdr(Eqr),
@@ -4276,7 +4456,11 @@ xa_word_u64_init(Blocks, Nb, Blkidx, Escan, Kmap, Subst, Valtbl, Dkmap, HasReg, 
                 false -> xa_word_u64_filter_umat(maps:keys(al_nth(3, Sr)), al_nth(3, Sr), Kset, #{})
             end,
             Elide = xa_air_h2l_build_elide_set(Cands, Mb, #{}),
-            St1 = xa_air_h2l_st_set_elideu64(St, Elide),
+            St0k = case (al_len(Fixp) =:= 0) of
+                true -> St;
+                false -> xa_air_h2l_st_set_kinds(St, Kmap1, xa_air_h2l_st_dkmap(St))
+            end,
+            St1 = xa_air_h2l_st_set_elideu64(St0k, Elide),
             case (al_len(Kset) =:= 0) of
                 true -> al_cons(nil, St1);
                 false ->

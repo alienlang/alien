@@ -1298,7 +1298,7 @@ def xa_air_h2l_emit_packed_set_direct(ek, args, dst, st):
         bx = xa_air_h2l_box_f64_to(uv_x, None, None, None, st)
         return xa_air_h2l_emit_dst(dst, "val", "call.rt", [nth(0, args), v, idx, [sym("var"), head(bx)]], None, tail(bx))
     elif (not (u64_x is None)):
-        bx = xa_air_h2l_emit_fresh("val", "call.rt", [[sym("imm-sym"), "rt_w1d_i64_to_val"], [sym("var"), u64_x]], st)
+        bx = xa_air_h2l_emit_fresh("val", "call.rt", [[sym("imm-sym"), "rt_i64_to_val"], [sym("var"), u64_x]], st)
         return xa_air_h2l_emit_dst(dst, "val", "call.rt", [nth(0, args), v, idx, [sym("var"), head(bx)]], None, tail(bx))
     else:
         return xa_air_h2l_emit_dst(dst, "val", "call.rt", args, None, st)

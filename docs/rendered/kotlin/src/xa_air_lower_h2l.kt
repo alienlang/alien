@@ -1587,7 +1587,7 @@ fun xaAirH2lEmitPackedSetDirect(ek: Any?, args: Any?, dst: Any?, st: Any?): Any?
             val bx = xaAirH2lEmitFresh(
                 "val",
                 "call.rt",
-                listOf(listOf("imm-sym", "rt_w1d_i64_to_val"), listOf("var", u64X)),
+                listOf(listOf("imm-sym", "rt_i64_to_val"), listOf("var", u64X)),
                 st
             )
             return xaAirH2lEmitDst(
