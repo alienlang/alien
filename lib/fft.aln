@@ -394,7 +394,8 @@
             (fx+ k2 1) (f64* (f64-vec-ref zim k) scale-im))
           (fx+ k 1) m scale-re scale-im))))
 
-  ;; Reconstructs full length-n Hermitian spectrum from half-spectrum spec[0..bins-1] for odd or tiny n.
+  ;; Reconstructs full length-n Hermitian spectrum from half-spectrum spec[0..bins-1] for odd or tiny n,
+  ;; zeroing the imaginary lane of self-conjugate DC (k = 0) and Nyquist (2k = n) bins to match even n >= 4.
   (def- hermitian-expand-loop ((sre f64-vec) (sim f64-vec) (fre !f64-vec) (fim !f64-vec)
                                (k i64) (bins i64) (n i64)) -> (pair f64-vec f64-vec)
     (if (fx>= k bins)
@@ -408,7 +409,7 @@
             (f64-vec-set (f64-vec-set fim k iv) mk (f64- 0.0 iv))
             (fx+ k 1) bins n)
           (hermitian-expand-loop sre sim
-            (f64-vec-set fre k rv) (f64-vec-set fim k iv)
+            (f64-vec-set fre k rv) (f64-vec-set fim k 0.0)
             (fx+ k 1) bins n)))))
 
   ;; Cold overflow-safe even irfft: pre-scales spectrum by 1/m before packing so near-DBL_MAX bins cannot overflow.
