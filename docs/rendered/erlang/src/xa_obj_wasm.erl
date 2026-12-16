@@ -3324,7 +3324,7 @@ xa_obj_wasm_selftest_bytes() ->
 %% CLI entry (`alien-compiler --call xa-obj-wasm-selftest-cli -- <out.wasm>`) writing the encoder self-test module.
 % !caps: (!io !fs)
 xa_obj_wasm_selftest_cli() ->
-    Av = xa_obj_cli_after_dd(sys_argv()),
+    Av = xa_cli_sys_argv_after_dd(),
     Out = case (is_list(Av) andalso Av =/= []) of
         true -> al_car(Av);
         false -> "selftest.wasm"

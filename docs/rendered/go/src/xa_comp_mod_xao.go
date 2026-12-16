@@ -3283,28 +3283,29 @@ func xaCompileXao7A64(forms any, objid any, extforms any) any {
 // Stage-0, where sys-argv is unavailable).
 // !caps: (!io !try)
 func xaCliFpContract() any {
-	r := xaTry(
-		func() any {
-			return sysArgv()
-		},
-	)
-	if (alEq(alAt(r, 0), alSym("ok")) && pairp(alAt(r, 1))) {
-		return xaCliFpContractLoop(xaObjCliAfterDd(alTail(alAt(r, 1))), nil)
-	} else {
-		return nil
-	}
+	return xaCliFpContractLoop(xaCliArgvAfterDd(), nil)
 }
 
-// Last `--fp-contract=` value among the delimited driver flags `av`, or `v`.
+// Last `--fp-contract=` value among the delimited driver flags `av`, skipping values of value-taking object flags.
 func xaCliFpContractLoop(av any, v any) any {
-	if (av == nil) {
+	if (!pairp(av)) {
 		return v
-	} else if alEqual(alHead(av), "--fp-contract=fast") {
-		return xaCliFpContractLoop(alTail(av), "fast")
-	} else if alEqual(alHead(av), "--fp-contract=off") {
-		return xaCliFpContractLoop(alTail(av), "off")
 	} else {
-		return xaCliFpContractLoop(alTail(av), v)
+		a := alHead(av)
+		rest := alTail(av)
+		if alEqual(a, "--fp-contract=fast") {
+			return xaCliFpContractLoop(rest, "fast")
+		} else if alEqual(a, "--fp-contract=off") {
+			return xaCliFpContractLoop(rest, "off")
+		} else if alTruthy(xaFfiCliObjValFlagP(a)) {
+			if pairp(rest) {
+				return xaCliFpContractLoop(alTail(rest), v)
+			} else {
+				return v
+			}
+		} else {
+			return xaCliFpContractLoop(rest, v)
+		}
 	}
 }
 

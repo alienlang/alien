@@ -3157,28 +3157,33 @@ fun xaCompileXao7A64(forms: Any?, objid: Any?, extforms: Any?): Any? {
 // Stage-0, where sys-argv is unavailable).
 // !caps: (!io !try)
 fun xaCliFpContract(): Any? {
-    val r = xaTry({ sysArgv() })
-    if (r[0] == "ok" && pairp(r[1])) {
-        return xaCliFpContractLoop(xaObjCliAfterDd(r[1].second), null)
-    } else {
-        return null
-    }
+    return xaCliFpContractLoop(xaCliArgvAfterDd(), null)
 }
 
-// Last `--fp-contract=` value among the delimited driver flags `av`, or `v`.
+// Last `--fp-contract=` value among the delimited driver flags `av`, skipping values of value-taking object flags.
 fun xaCliFpContractLoop(av: Any?, v: Any?): Any? {
-    when {
-        av == null -> {
-            return v
-        }
-        av.first == "--fp-contract=fast" -> {
-            return xaCliFpContractLoop(av.second, "fast")
-        }
-        av.first == "--fp-contract=off" -> {
-            return xaCliFpContractLoop(av.second, "off")
-        }
-        else -> {
-            return xaCliFpContractLoop(av.second, v)
+    if (!pairp(av)) {
+        return v
+    } else {
+        val a = av.first
+        val rest = av.second
+        when {
+            a == "--fp-contract=fast" -> {
+                return xaCliFpContractLoop(rest, "fast")
+            }
+            a == "--fp-contract=off" -> {
+                return xaCliFpContractLoop(rest, "off")
+            }
+            xaFfiCliObjValFlagP(a) != null -> {
+                if (pairp(rest)) {
+                    return xaCliFpContractLoop(rest.second, v)
+                } else {
+                    return v
+                }
+            }
+            else -> {
+                return xaCliFpContractLoop(rest, v)
+            }
         }
     }
 }

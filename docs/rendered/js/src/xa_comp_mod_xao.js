@@ -2906,28 +2906,29 @@ function xaCompileXao7A64(forms, objid, extforms) {
  */
 /** @caps (!io !try) */
 function xaCliFpContract() {
-  const r = xaTry(
-    (() => {
-      return sysArgv();
-    })
-  );
-  if ((al_eq(al_at(r, 0n), sym("ok")) && pairp(al_at(r, 1n)))) {
-    return xaCliFpContractLoop(xaObjCliAfterDd(tail(al_at(r, 1n))), null);
-  } else {
-    return null;
-  }
+  return xaCliFpContractLoop(xaCliArgvAfterDd(), null);
 }
 
-/** Last `--fp-contract=` value among the delimited driver flags `av`, or `v`. */
+/** Last `--fp-contract=` value among the delimited driver flags `av`, skipping values of value-taking object flags. */
 function xaCliFpContractLoop(av, v) {
-  if ((av === null)) {
+  if ((!pairp(av))) {
     return v;
-  } else if (al_equal(head(av), "--fp-contract=fast")) {
-    return xaCliFpContractLoop(tail(av), "fast");
-  } else if (al_equal(head(av), "--fp-contract=off")) {
-    return xaCliFpContractLoop(tail(av), "off");
   } else {
-    return xaCliFpContractLoop(tail(av), v);
+    const a = head(av);
+    const rest = tail(av);
+    if (al_equal(a, "--fp-contract=fast")) {
+      return xaCliFpContractLoop(rest, "fast");
+    } else if (al_equal(a, "--fp-contract=off")) {
+      return xaCliFpContractLoop(rest, "off");
+    } else if (al_truthy(xaFfiCliObjValFlagP(a))) {
+      if (pairp(rest)) {
+        return xaCliFpContractLoop(tail(rest), v);
+      } else {
+        return v;
+      }
+    } else {
+      return xaCliFpContractLoop(rest, v);
+    }
   }
 }
 

@@ -420,7 +420,6 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   return s.compare(static_cast<std::size_t>(pos), pat.size(), pat) == 0;
 }
 template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(fn())}; }
-inline std::vector<std::string> al_sys_argv() { return {}; }
 inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 [[nodiscard]] AlVal xa_acr_a64_local_lbl_p(auto lbl);
@@ -2468,7 +2467,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 /// --gc-size sets the entry point's main nursery (16 KiB aligned on Apple).
 // effects: (!io !fs !try !jit)
 [[nodiscard]] AlVal xa_acr_compile_a64_obj_cli() {
-  const auto av = xa_obj_cli_after_dd(al_sys_argv());
+  const auto av = xa_cli_sys_argv_after_dd();
   const auto defaults = al_put(al_put(AlMap{}, "target", "aarch64-apple-darwin"), "lib-prefix", "");
   const auto opts = xa_obj_cli_parse(av, defaults);
   const auto tgt = al_get(opts, "target");
@@ -2518,7 +2517,14 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       lib_p,
       lib_pfx,
       xa_obj_main_nursery_bytes_td(al_get(opts, "gc-size"), _chk3),
-      al_get(opts, "fp-contract")
+      [&]() -> AlVal {
+        const auto fpc = al_get(opts, "fp-contract");
+        if (al_is_str(fpc)) {
+          return fpc;
+        } else {
+          return "off";
+        }
+      }()
     )
   );
 }

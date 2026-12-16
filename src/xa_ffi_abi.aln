@@ -609,28 +609,23 @@
 
 ;; Return true when object-CLI flag `a` consumes a following value argument after `--`.
 (def xa-ffi-cli-obj-val-flag-p (a)
-  (xa-set-has a " --target --out-obj --gc-size --lib-prefix --emit-header --emit-modulemap --minos --sdk-version --caps --file --aln-manifest --wasm-min-pages --wasm-max-pages --wasm-stack-size --debug-comp-dir --debug-src --debug-rt --debug-rt-root "))
+  (xa-set-has a " --target --out-obj --gc-size --lib-prefix --lib-tc --emit-header --emit-modulemap --minos --sdk-version --caps --file --aln-manifest --mod-cache --mod-cache-comp-fp --wasm-min-pages --wasm-max-pages --wasm-stack-size --debug-comp-dir --debug-src --debug-rt --debug-rt-root --debug-map "))
 
-;; Scan compiler argv after `--` for `--strict-c-abi`, skipping values of value-taking object flags.
-(def xa-ffi-cli-strict-c-abi-after-dd-p (argv seen-dd)
+;; Scan delimited post-`--` object-CLI argv for `--strict-c-abi`, skipping values of value-taking object flags.
+(def xa-ffi-cli-strict-c-abi-after-dd-p (argv)
   (if (not (pairp argv))
     nil
     (let ((a (car argv))
           (rest (cdr argv)))
       (cond
-        ((not seen-dd)
-         (xa-ffi-cli-strict-c-abi-after-dd-p rest (equal a "--")))
         ((equal a "--strict-c-abi") t)
         ((xa-ffi-cli-obj-val-flag-p a)
-         (if (pairp rest) (xa-ffi-cli-strict-c-abi-after-dd-p (cdr rest) t) nil))
-        (t (xa-ffi-cli-strict-c-abi-after-dd-p rest t))))))
+         (if (pairp rest) (xa-ffi-cli-strict-c-abi-after-dd-p (cdr rest)) nil))
+        (t (xa-ffi-cli-strict-c-abi-after-dd-p rest))))))
 
 ;; Return true when `--strict-c-abi` was passed after `--` in the compiler process argv (nil under Stage-0 VM).
 (def xa-ffi-cli-strict-c-abi-p () (!io !try)
-  (let ((r (xa-try (lambda () (sys-argv)))))
-    (if (and (eq (vec-ref r 0) 'ok) (pairp (vec-ref r 1)))
-      (xa-ffi-cli-strict-c-abi-after-dd-p (cdr (vec-ref r 1)) nil)
-      nil)))
+  (xa-ffi-cli-strict-c-abi-after-dd-p (xa-cli-argv-after-dd)))
 
 ;; Return true when C FFI parameter type `fty` is `i64` (int64_t) targeting a narrow 61-bit Alien `i64`/`fixnum` param.
 (def xa-ffi-strict-i64-narrow-p (fty nty raw-ty)
@@ -1890,7 +1885,7 @@
        (or (and (fx>= (len nm) 7) (string-eq-at nm 0 "rt_err_"))
            (and (fx>= (len nm) 11) (string-eq-at nm 0 "rt_w1d_err_"))
            (xa-be-x64-leaf-in-p nm
-             '("rt_prim_oob" "rt_prim_oob_val" "rt_div_zero" "rt_b_error" "rt_sb_stack_err"
+             '("rt_prim_oob" "rt_prim_oob_val" "rt_div_zero" "rt_b_error" "rt_b_error_str" "rt_sb_stack_err"
                "rt_b_char_code_at" "rt_b_string_length" "rt_ffi_read_u8" "rt_ffi_sb_cap_val"
                "rt_add2" "rt_sub2" "rt_mul2" "rt_div2" "rt_mod2"
                "rt_b_lt" "rt_b_le" "rt_b_gt" "rt_b_ge" "rt_b_num_eq")))))

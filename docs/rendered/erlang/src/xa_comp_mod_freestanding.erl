@@ -4,16 +4,25 @@
 
 %% Return true when `av` names a freestanding target (`--target x86-64-none` / `aarch64-none` or alias).
 xa_fs_argv_freestanding_p(Av) ->
-    case (Av =:= nil orelse Av =:= []) of
+    case (not (is_list(Av) andalso Av =/= [])) of
         true -> nil;
-        false -> case ((al_car(Av) =:= "--target") andalso al_pairp(al_cdr(Av))) of
-            true -> Td = xa_tgt_lookup(al_car(al_cdr(Av))),
-            case ((is_list(Td) andalso Td =/= []) andalso al_truthy(xa_tgt_freestanding_p(Td))) of
-                true -> true;
-                false -> xa_fs_argv_freestanding_p(al_cdr(al_cdr(Av)))
-            end;
-            false -> xa_fs_argv_freestanding_p(al_cdr(Av))
-        end
+        false ->
+            A = al_car(Av),
+            Rest = al_cdr(Av),
+            case ((A =:= "--target") andalso (is_list(Rest) andalso Rest =/= [])) of
+                true -> Td = xa_tgt_lookup(al_car(Rest)),
+                case ((is_list(Td) andalso Td =/= []) andalso al_truthy(xa_tgt_freestanding_p(Td))) of
+                    true -> true;
+                    false -> xa_fs_argv_freestanding_p(al_cdr(Rest))
+                end;
+                false -> case al_truthy(xa_ffi_cli_obj_val_flag_p(A)) of
+                    true -> case (is_list(Rest) andalso Rest =/= []) of
+                        true -> xa_fs_argv_freestanding_p(al_cdr(Rest));
+                        false -> nil
+                    end;
+                    false -> xa_fs_argv_freestanding_p(Rest)
+                end
+            end
     end.
 
 %% True when string `s` starts with prefix `pfx`.

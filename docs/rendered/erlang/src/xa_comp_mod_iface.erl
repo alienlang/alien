@@ -1,7 +1,7 @@
 % [Alien pure view (erlang) | 238 fns, 0 structs | 32 effectful]
 % effects: sys-exec=2, xa-jit-call=1, io=5
 -module(alien_mod).
--export([xa_cli_o2_p/0, xa_xao_take_n/3, xa_compile_xao_air_x64_core_fmt/7, xa_compile_rt_xao_air_x64/0, xa_compile_rt_xao7_air_x64/0, xa_compile_rt_acr_xao_air_x64/0, xa_compile_rt_acr_xao7_air_x64/0, xa_compile_stdlib_xao_air_x64/0, xa_compile_stdlib_xao7_air_x64/0, xa_compile_xao_air_x64/3, xa_compile_xao7_air_x64/3, xa_trm_hdr_bare/1, xa_trm_def_head_p/1, xa_trm_impl_form_p/1, xa_trm_impl_constrained_p/1, xa_trm_impl_hdr_form/1, xa_trm_impl_method_forms/1, xa_trm_trait_members/2, xa_trm_trait_super_names/2, xa_trm_impl_fn_name/3, xa_trm_impl_fn_p/1, xa_trm_impl_head/1, xa_trm_lower_impls/2, xa_trm_form_triggers/2, xa_trm_impl_roots/2, xa_trm_keep_impls/1, xa_xif_pick/3, xa_xif_strip_params/2, xa_xif_rest_marker_p/1, xa_xif_param_count/2, xa_xif_lenvec_head_p/1, xa_xif_len_index_p/1, xa_xif_lenvec_ret_p/1, xa_xif_strip_ret_ref/2, xa_xif_hdr_tpset/2, xa_xif_hdr_has_effvar_p/1, xa_xif_sig_line/3, xa_xif_mod_triggers/3, xa_xao_iface/1, xa_xao_iface_with/2, xa_xao_iface_core/5, xa_xif_item_kind_p/2, xa_xif_pick_item_metas/2, xa_xif_dbase_pin_item_p/1, xa_xif_pick_dbase_pins/2, xa_xif_raw_has_param_p/2, xa_xif_apply_sig_if/4, xa_xif_record_xnull/5, xa_xif_param_raw_types/2, xa_xif_pre_mark_gen/3, xa_xif_scan_unit/6, xa_uxd_eval_worker/0, xa_unix_daemon_serve_air/1, xa_lean_push_invalid/2, xa_lean_inst_checks/4, xa_lean_collect_ir_raw/5, xa_lean_format_live_ir/1, xa_ir_sexp_esc/1, xa_ir_sexp_args_loop/2, xa_ir_sexp_list/1, xa_assemble_raw_ir_elf/1, xa_emit_raw_ir_gas_to/2, xa_enc_chunks_len/2, xa_check_enc_sizes/1, xa_xif_sha256_hex/1, xa_xif_abi_field_p/2, xa_xif_abi_entry_h16/1, xa_xif_abi_entry_wsym/1, xa_xif_abi_entry_valid_p/1, xa_xif_abi_entry_stale_items/1, xa_xao_special_form_p/1, xa_xao_collect_helpers_ext_refs/5, xa_xao_unit_prelude_slice/2]).
+-export([xa_cli_o2_p/0, xa_cli_acr_mode/0, xa_xao_take_n/3, xa_compile_xao_air_x64_core_fmt/7, xa_compile_rt_xao_air_x64/0, xa_compile_rt_xao7_air_x64/0, xa_compile_rt_acr_xao_air_x64/0, xa_compile_rt_acr_xao7_air_x64/0, xa_compile_stdlib_xao_air_x64/0, xa_compile_stdlib_xao7_air_x64/0, xa_compile_xao_air_x64/3, xa_compile_xao7_air_x64/3, xa_trm_hdr_bare/1, xa_trm_def_head_p/1, xa_trm_impl_form_p/1, xa_trm_impl_constrained_p/1, xa_trm_impl_hdr_form/1, xa_trm_impl_method_forms/1, xa_trm_trait_members/2, xa_trm_trait_super_names/2, xa_trm_impl_fn_name/3, xa_trm_impl_fn_p/1, xa_trm_impl_head/1, xa_trm_lower_impls/2, xa_trm_form_triggers/2, xa_trm_impl_roots/2, xa_trm_keep_impls/1, xa_xif_pick/3, xa_xif_strip_params/2, xa_xif_rest_marker_p/1, xa_xif_param_count/2, xa_xif_lenvec_head_p/1, xa_xif_len_index_p/1, xa_xif_lenvec_ret_p/1, xa_xif_strip_ret_ref/2, xa_xif_hdr_tpset/2, xa_xif_hdr_has_effvar_p/1, xa_xif_sig_line/3, xa_xif_mod_triggers/3, xa_xao_iface/1, xa_xao_iface_with/2, xa_xao_iface_core/5, xa_xif_item_kind_p/2, xa_xif_pick_item_metas/2, xa_xif_dbase_pin_item_p/1, xa_xif_pick_dbase_pins/2, xa_xif_raw_has_param_p/2, xa_xif_apply_sig_if/4, xa_xif_record_xnull/5, xa_xif_param_raw_types/2, xa_xif_pre_mark_gen/3, xa_xif_scan_unit/6, xa_uxd_eval_worker/0, xa_unix_daemon_serve_air/1, xa_lean_push_invalid/2, xa_lean_inst_checks/4, xa_lean_collect_ir_raw/5, xa_lean_format_live_ir/1, xa_ir_sexp_esc/1, xa_ir_sexp_args_loop/2, xa_ir_sexp_list/1, xa_assemble_raw_ir_elf/1, xa_emit_raw_ir_gas_to/2, xa_enc_chunks_len/2, xa_check_enc_sizes/1, xa_xif_sha256_hex/1, xa_xif_abi_field_p/2, xa_xif_abi_entry_h16/1, xa_xif_abi_entry_wsym/1, xa_xif_abi_entry_valid_p/1, xa_xif_abi_entry_stale_items/1, xa_xao_special_form_p/1, xa_xao_collect_helpers_ext_refs/5, xa_xao_unit_prelude_slice/2]).
 
 %% Emit the stdlib runtime-bridge hook trampolines (`xfn___xa_*` -> `xfn:xa-std-*`) for an x86-64 AIR XAO unit
 %% when forced (the `std_` module) or when the unit itself defines `xa-std-parse-lisp`.
@@ -28,52 +28,61 @@ xa_xao_opt_hooks_air_x64(LocalSet, Force) ->
 %% Read `-O2` or `--O2` after the compiler's `--` delimiter (nil in Stage-0 where sys-argv is unavailable).
 % local
 xa_cli_o2_loop(Av) ->
-    case (Av =:= nil orelse Av =:= []) of
+    case (not (is_list(Av) andalso Av =/= [])) of
         true -> nil;
-        false -> case ((al_car(Av) =:= "-O2") orelse (al_car(Av) =:= "--O2")) of
-            true -> true;
-            false -> xa_cli_o2_loop(al_cdr(Av))
-        end
+        false ->
+            A = al_car(Av),
+            Rest = al_cdr(Av),
+            case ((A =:= "-O2") orelse (A =:= "--O2")) of
+                true -> true;
+                false -> case al_truthy(xa_ffi_cli_obj_val_flag_p(A)) of
+                    true -> case (is_list(Rest) andalso Rest =/= []) of
+                        true -> xa_cli_o2_loop(al_cdr(Rest));
+                        false -> nil
+                    end;
+                    false -> xa_cli_o2_loop(Rest)
+                end
+            end
     end.
 
 %% True when `-O2` or `--O2` was passed after `--` to the native compiler process.
 % !caps: (!io !try)
 xa_cli_o2_p() ->
-    R = al_try(fun() -> sys_argv() end),
-    case ((al_at(R, 0) =:= ok) andalso al_pairp(al_at(R, 1))) of
-        true -> xa_cli_o2_loop(xa_obj_cli_after_dd(al_cdr(al_at(R, 1))));
-        false -> nil
-    end.
+    xa_cli_o2_loop(xa_cli_argv_after_dd()).
 
 %% Scan post-`--` driver flags for `--acr` (preemptive) or `--acr-coop` (cooperative), returning `'acr`, `'acr-coop`, or `nil`.
 % local
 xa_cli_acr_loop(Av, Mode) ->
-    case (Av =:= nil orelse Av =:= []) of
+    case (not (is_list(Av) andalso Av =/= [])) of
         true -> Mode;
-        false -> case (al_car(Av) =:= "--acr-coop") of
-            true -> xa_cli_acr_loop(al_cdr(Av), 'acr-coop');
-            false -> case (al_car(Av) =:= "--acr") of
-                true -> xa_cli_acr_loop(
-                    al_cdr(Av),
-                    case (Mode =:= 'acr-coop') of
-                        true -> Mode;
-                        false -> acr
+        false ->
+            A = al_car(Av),
+            Rest = al_cdr(Av),
+            case (A =:= "--acr-coop") of
+                true -> xa_cli_acr_loop(Rest, 'acr-coop');
+                false -> case (A =:= "--acr") of
+                    true -> xa_cli_acr_loop(
+                        Rest,
+                        case (Mode =:= 'acr-coop') of
+                            true -> Mode;
+                            false -> acr
+                        end
+                    );
+                    false -> case al_truthy(xa_ffi_cli_obj_val_flag_p(A)) of
+                        true -> case (is_list(Rest) andalso Rest =/= []) of
+                            true -> xa_cli_acr_loop(al_cdr(Rest), Mode);
+                            false -> Mode
+                        end;
+                        false -> xa_cli_acr_loop(Rest, Mode)
                     end
-                );
-                false -> xa_cli_acr_loop(al_cdr(Av), Mode)
+                end
             end
-        end
     end.
 
 %% Read the opt-in ACR mode (`'acr`, `'acr-coop`, or `nil`) after `--` (nil in Stage-0 where sys-argv is unavailable).
-% local
 % !caps: (!io !try)
 xa_cli_acr_mode() ->
-    R = al_try(fun() -> sys_argv() end),
-    case ((al_at(R, 0) =:= ok) andalso al_pairp(al_at(R, 1))) of
-        true -> xa_cli_acr_loop(xa_obj_cli_after_dd(al_cdr(al_at(R, 1))), nil);
-        false -> nil
-    end.
+    xa_cli_acr_loop(xa_cli_argv_after_dd(), nil).
 
 %% Build `n` synthetic `val` parameter specs `((p0 val) ...)` and populate `valtbl`/`valord` for an external AIR stub.
 % local

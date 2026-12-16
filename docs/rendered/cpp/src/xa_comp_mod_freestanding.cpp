@@ -520,17 +520,27 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
 
 /// Return true when `av` names a freestanding target (`--target x86-64-none` / `aarch64-none` or alias).
 [[nodiscard]] AlVal xa_fs_argv_freestanding_p(auto av) {
-  if (al_is_null(av)) {
+  if (!al_is_pair(av)) {
     return nullptr;
-  } else if (al_equal(al_head(av), "--target") && al_is_pair(al_tail(av))) {
-    const auto td = xa_tgt_lookup(al_head(al_tail(av)));
-    if (al_is_pair(td) && al_truthy(xa_tgt_freestanding_p(td))) {
-      return true;
-    } else {
-      return xa_fs_argv_freestanding_p(al_tail(al_tail(av)));
-    }
   } else {
-    return xa_fs_argv_freestanding_p(al_tail(av));
+    const auto a = al_head(av);
+    const auto rest = al_tail(av);
+    if (al_equal(a, "--target") && al_is_pair(rest)) {
+      const auto td = xa_tgt_lookup(al_head(rest));
+      if (al_is_pair(td) && al_truthy(xa_tgt_freestanding_p(td))) {
+        return true;
+      } else {
+        return xa_fs_argv_freestanding_p(al_tail(rest));
+      }
+    } else if (al_truthy(xa_ffi_cli_obj_val_flag_p(a))) {
+      if (al_is_pair(rest)) {
+        return xa_fs_argv_freestanding_p(al_tail(rest));
+      } else {
+        return nullptr;
+      }
+    } else {
+      return xa_fs_argv_freestanding_p(rest);
+    }
   }
 }
 

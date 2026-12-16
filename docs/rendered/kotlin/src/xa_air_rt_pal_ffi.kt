@@ -844,6 +844,33 @@ private fun xaAirRtPalFfiErrorsAndPointers(): Any? {
         ),
         listOf(
             "routine",
+            "rt_ffi_null_ptr",
+            null,
+            "->",
+            listOf("val"),
+            listOf("attrs", "noguard"),
+            listOf("ret", listOf("i64->val", 0L))
+        ),
+        listOf(
+            "routine",
+            "rt_ffi_ptr_null_p",
+            listOf(listOf("pv", "val")),
+            "->",
+            listOf("val"),
+            listOf("attrs", "noguard"),
+            listOf(
+                "\$x8",
+                listOf("w", listOf("val->i64", "pv"), "tg", listOf("and", "w", 7L)),
+                listOf(
+                    "if",
+                    listOf("and", listOf("!=", "tg", 0L), listOf("!=", "tg", 6L)),
+                    listOf("tailcall", "rt_err_not_num_val")
+                ),
+                listOf("ret", listOf("if", listOf("==", "w", 0L), listOf("true"), listOf(null)))
+            )
+        ),
+        listOf(
+            "routine",
             "rt_ffi_ptr_add",
             listOf(listOf("pv", "val"), listOf("offv", "val")),
             "val",

@@ -45,11 +45,6 @@ function al_sub(s, i, j) { // sub: byte-string slice. APPROXIMATE: a cut inside 
   if (typeof s !== "string") return s.slice(al_idx(i), al_idx(j));
   return new TextDecoder().decode(al_bytes(s).slice(al_idx(i), al_idx(j)));
 }
-function al_vec_ref(v, i) { // negative i counts from the end; out of range is an error
-  const k = i < 0 ? v.length + al_idx(i) : al_idx(i);
-  if (k < 0 || k >= v.length) throw new Error("Index out of bounds");
-  return (v instanceof Uint8Array || v instanceof Int32Array) ? BigInt(v[k]) : v[k]; // integer-typed arrays hold Numbers: widen to BigInt
-}
 const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
 /** Construct a normalized extern-c declaration record: (extern-c alien-name c-sym params-typed ret-type). */
@@ -938,29 +933,27 @@ function xaFfiValidateExternsLoop(exts, isa, symPfx, funs, tbl) {
 function xaFfiCliObjValFlagP(a) {
   return xaSetHas(
     a,
-    " --target --out-obj --gc-size --lib-prefix --emit-header --emit-modulemap --minos --sdk-version --caps --file --aln-manifest --wasm-min-pages --wasm-max-pages --wasm-stack-size --debug-comp-dir --debug-src --debug-rt --debug-rt-root "
+    " --target --out-obj --gc-size --lib-prefix --lib-tc --emit-header --emit-modulemap --minos --sdk-version --caps --file --aln-manifest --mod-cache --mod-cache-comp-fp --wasm-min-pages --wasm-max-pages --wasm-stack-size --debug-comp-dir --debug-src --debug-rt --debug-rt-root --debug-map "
   );
 }
 
-/** Scan compiler argv after `--` for `--strict-c-abi`, skipping values of value-taking object flags. */
-function xaFfiCliStrictCAbiAfterDdP(argv, seenDd) {
+/** Scan delimited post-`--` object-CLI argv for `--strict-c-abi`, skipping values of value-taking object flags. */
+function xaFfiCliStrictCAbiAfterDdP(argv) {
   if ((!pairp(argv))) {
     return null;
   } else {
     const a = head(argv);
     const rest = tail(argv);
-    if ((!al_truthy(seenDd))) {
-      return xaFfiCliStrictCAbiAfterDdP(rest, al_equal(a, "--"));
-    } else if (al_equal(a, "--strict-c-abi")) {
+    if (al_equal(a, "--strict-c-abi")) {
       return true;
     } else if (al_truthy(xaFfiCliObjValFlagP(a))) {
       if (pairp(rest)) {
-        return xaFfiCliStrictCAbiAfterDdP(tail(rest), true);
+        return xaFfiCliStrictCAbiAfterDdP(tail(rest));
       } else {
         return null;
       }
     } else {
-      return xaFfiCliStrictCAbiAfterDdP(rest, true);
+      return xaFfiCliStrictCAbiAfterDdP(rest);
     }
   }
 }
@@ -968,16 +961,7 @@ function xaFfiCliStrictCAbiAfterDdP(argv, seenDd) {
 /** Return true when `--strict-c-abi` was passed after `--` in the compiler process argv (nil under Stage-0 VM). */
 /** @caps (!io !try) */
 function xaFfiCliStrictCAbiP() {
-  const r = xaTry(
-    (() => {
-      return sysArgv();
-    })
-  );
-  if ((al_eq(al_vec_ref(r, 0n), sym("ok")) && pairp(al_vec_ref(r, 1n)))) {
-    return xaFfiCliStrictCAbiAfterDdP(tail(al_vec_ref(r, 1n)), null);
-  } else {
-    return null;
-  }
+  return xaFfiCliStrictCAbiAfterDdP(xaCliArgvAfterDd());
 }
 
 /** Return true when C FFI parameter type `fty` is `i64` (int64_t) targeting a narrow 61-bit Alien `i64`/`fixnum` param. */
@@ -2758,6 +2742,7 @@ function xaFfiCstrRtBailP(nm) {
               "rt_prim_oob_val",
               "rt_div_zero",
               "rt_b_error",
+              "rt_b_error_str",
               "rt_sb_stack_err",
               "rt_b_char_code_at",
               "rt_b_string_length",

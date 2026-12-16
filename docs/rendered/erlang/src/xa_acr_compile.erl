@@ -2492,7 +2492,7 @@ xa_acr_compile_x64_obj_td_fpc(Forms, Td, O2P, PreemptP, LibP, LibPfx, NurseryByt
 %% Bionic pthreads); --gc-size sets the executable's main nursery.
 % !caps: (!io !fs !try !jit)
 xa_acr_compile_x64_obj_cli() ->
-    Av = xa_obj_cli_after_dd(sys_argv()),
+    Av = xa_cli_sys_argv_after_dd(),
     Defaults = al_put(al_put(#{}, "target", "x86-64-linux-android"), "lib-prefix", ""),
     Opts = xa_obj_cli_parse(Av, Defaults),
     Tgt = maps:get("target", Opts, nil),
@@ -2529,7 +2529,13 @@ xa_acr_compile_x64_obj_cli() ->
             LibP,
             LibPfx,
             xa_obj_main_nursery_bytes_td(maps:get("gc-size", Opts, nil), xa_tgt_lookup(Tgt)),
-            maps:get("fp-contract", Opts, nil)
+            begin
+                Fpc = maps:get("fp-contract", Opts, nil),
+                case is_list(Fpc) of
+                    true -> Fpc;
+                    false -> "off"
+                end
+            end
         )
     ).
 

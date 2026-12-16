@@ -3,17 +3,27 @@
 
 /// Return true when `av` names a freestanding target (`--target x86-64-none` / `aarch64-none` or alias).
 func xaFsArgvFreestandingP(_ av: Any?) -> Any? {
-    if av == nil {
+    if !pairp(av) {
         return nil
-    } else if (av.0 == "--target" && pairp(av.1)) {
-        let td = xaTgtLookup(av.1.0)
-        if (pairp(td) && xaTgtFreestandingP(td) != nil) {
-            return true
-        } else {
-            return xaFsArgvFreestandingP(av.1.1)
-        }
     } else {
-        return xaFsArgvFreestandingP(av.1)
+        let a = av.0
+        let rest = av.1
+        if (a == "--target" && pairp(rest)) {
+            let td = xaTgtLookup(rest.0)
+            if (pairp(td) && xaTgtFreestandingP(td) != nil) {
+                return true
+            } else {
+                return xaFsArgvFreestandingP(rest.1)
+            }
+        } else if xaFfiCliObjValFlagP(a) != nil {
+            if pairp(rest) {
+                return xaFsArgvFreestandingP(rest.1)
+            } else {
+                return nil
+            }
+        } else {
+            return xaFsArgvFreestandingP(rest)
+        }
     }
 }
 

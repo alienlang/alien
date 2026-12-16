@@ -1117,7 +1117,7 @@
 ;; CLI entrypoint compiling an AArch64 ACR source file to a relocatable .o (e.g. Apple Mach-O with kqueue reactor);
 ;; --gc-size sets the entry point's main nursery (16 KiB aligned on Apple).
 (def xa-acr-compile-a64-obj-cli () (!io !fs !try !jit)
-  (let* ((av (xa-obj-cli-after-dd (sys-argv)))
+  (let* ((av (xa-cli-sys-argv-after-dd))
          (defaults (put (put (map) "target" "aarch64-apple-darwin") "lib-prefix" ""))
          (opts (xa-obj-cli-parse av defaults))
          (tgt (get opts "target"))
@@ -1139,7 +1139,7 @@
     (xa-acr-obj-write-outputs opts out-obj
       (xa-acr-compile-a64-obj-td-fpc forms _chk3 o2 t lib-p lib-pfx
         (xa-obj-main-nursery-bytes-td (get opts "gc-size") _chk3)
-        (get opts "fp-contract")))))
+        (let ((fpc (get opts "fp-contract"))) (if (stringp fpc) fpc "off"))))))
 
 ;; Check that polled CFGs verify and that poll bypasses fail closed.
 (def- xa-acr-a64-st-cfg-cases () !try

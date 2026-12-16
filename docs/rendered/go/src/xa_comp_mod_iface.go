@@ -202,61 +202,62 @@ func xaXaoOptHooksAirX64(localSet any, force any) any {
 // Read `-O2` or `--O2` after the compiler's `--` delimiter (nil in Stage-0 where sys-argv is unavailable).
 // local
 func xaCliO2Loop(av any) any {
-	if (av == nil) {
+	if (!pairp(av)) {
 		return nil
-	} else if (alEqual(alHead(av), "-O2") || alEqual(alHead(av), "--O2")) {
-		return true
 	} else {
-		return xaCliO2Loop(alTail(av))
+		a := alHead(av)
+		rest := alTail(av)
+		if (alEqual(a, "-O2") || alEqual(a, "--O2")) {
+			return true
+		} else if alTruthy(xaFfiCliObjValFlagP(a)) {
+			if pairp(rest) {
+				return xaCliO2Loop(alTail(rest))
+			} else {
+				return nil
+			}
+		} else {
+			return xaCliO2Loop(rest)
+		}
 	}
 }
 
 // True when `-O2` or `--O2` was passed after `--` to the native compiler process.
 // !caps: (!io !try)
 func xaCliO2P() any {
-	r := xaTry(
-		func() any {
-			return sysArgv()
-		},
-	)
-	if (alEq(alAt(r, 0), alSym("ok")) && pairp(alAt(r, 1))) {
-		return xaCliO2Loop(xaObjCliAfterDd(alTail(alAt(r, 1))))
-	} else {
-		return nil
-	}
+	return xaCliO2Loop(xaCliArgvAfterDd())
 }
 
 // Scan post-`--` driver flags for `--acr` (preemptive) or `--acr-coop` (cooperative), returning `'acr`, `'acr-coop`, or `nil`.
 // local
 func xaCliAcrLoop(av any, mode any) any {
-	if (av == nil) {
+	if (!pairp(av)) {
 		return mode
-	} else if alEqual(alHead(av), "--acr-coop") {
-		return xaCliAcrLoop(alTail(av), alSym("acr-coop"))
-	} else if alEqual(alHead(av), "--acr") {
-		return xaCliAcrLoop(
-			alTail(av),
-			func() any { if alEq(mode, alSym("acr-coop")) { return mode }; return alSym("acr") }(),
-		)
 	} else {
-		return xaCliAcrLoop(alTail(av), mode)
+		a := alHead(av)
+		rest := alTail(av)
+		if alEqual(a, "--acr-coop") {
+			return xaCliAcrLoop(rest, alSym("acr-coop"))
+		} else if alEqual(a, "--acr") {
+			return xaCliAcrLoop(
+				rest,
+				func() any { if alEq(mode, alSym("acr-coop")) { return mode }; return alSym("acr") }(),
+			)
+		} else if alTruthy(xaFfiCliObjValFlagP(a)) {
+			if pairp(rest) {
+				return xaCliAcrLoop(alTail(rest), mode)
+			} else {
+				return mode
+			}
+		} else {
+			return xaCliAcrLoop(rest, mode)
+		}
 	}
 }
 
 // Read the opt-in ACR mode (`'acr`, `'acr-coop`, or `nil`) after `--` (nil in Stage-0 where sys-argv is unavailable).
-// local
 // !caps: (!io !try)
 func xaCliAcrMode() any {
-	r := xaTry(
-		func() any {
-			return sysArgv()
-		},
-	)
-	if (alEq(alAt(r, 0), alSym("ok")) && pairp(alAt(r, 1))) {
-		return xaCliAcrLoop(xaObjCliAfterDd(alTail(alAt(r, 1))), nil)
-	} else {
-		return nil
-	}
+	return xaCliAcrLoop(xaCliArgvAfterDd(), nil)
 }
 
 // Build `n` synthetic `val` parameter specs `((p0 val) ...)` and populate `valtbl`/`valord` for an external AIR stub.

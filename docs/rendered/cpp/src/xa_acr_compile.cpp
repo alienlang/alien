@@ -444,7 +444,6 @@ template <typename C> inline std::string al_bytes_concat(const C& xs) {
 inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<char>(b & 255)); }
 inline std::string al_bytes_u32(int64_t) { return std::string(4, '\0'); }
 inline AlVal al_write_file(const std::string&, const std::string&) { return nullptr; }
-inline std::vector<std::string> al_sys_argv() { return {}; }
 inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 [[nodiscard]] AlVal xa_acr_c_drop_dbg_lbls(auto xs, auto acc);
@@ -6813,7 +6812,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 /// Bionic pthreads); --gc-size sets the executable's main nursery.
 // effects: (!io !fs !try !jit)
 [[nodiscard]] AlVal xa_acr_compile_x64_obj_cli() {
-  const auto av = xa_obj_cli_after_dd(al_sys_argv());
+  const auto av = xa_cli_sys_argv_after_dd();
   const auto defaults = al_put(al_put(AlMap{}, "target", "x86-64-linux-android"), "lib-prefix", "");
   const auto opts = xa_obj_cli_parse(av, defaults);
   const auto tgt = al_get(opts, "target");
@@ -6862,7 +6861,14 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       lib_p,
       lib_pfx,
       xa_obj_main_nursery_bytes_td(al_get(opts, "gc-size"), xa_tgt_lookup(tgt)),
-      al_get(opts, "fp-contract")
+      [&]() -> AlVal {
+        const auto fpc = al_get(opts, "fp-contract");
+        if (al_is_str(fpc)) {
+          return fpc;
+        } else {
+          return "off";
+        }
+      }()
     )
   );
 }

@@ -3363,23 +3363,28 @@ xa_compile_xao7_a64(Forms, Objid, Extforms) ->
 %% Stage-0, where sys-argv is unavailable).
 % !caps: (!io !try)
 xa_cli_fp_contract() ->
-    R = al_try(fun() -> sys_argv() end),
-    case ((al_at(R, 0) =:= ok) andalso al_pairp(al_at(R, 1))) of
-        true -> xa_cli_fp_contract_loop(xa_obj_cli_after_dd(al_cdr(al_at(R, 1))), nil);
-        false -> nil
-    end.
+    xa_cli_fp_contract_loop(xa_cli_argv_after_dd(), nil).
 
-%% Last `--fp-contract=` value among the delimited driver flags `av`, or `v`.
+%% Last `--fp-contract=` value among the delimited driver flags `av`, skipping values of value-taking object flags.
 xa_cli_fp_contract_loop(Av, V) ->
-    case (Av =:= nil orelse Av =:= []) of
+    case (not (is_list(Av) andalso Av =/= [])) of
         true -> V;
-        false -> case (al_car(Av) =:= "--fp-contract=fast") of
-            true -> xa_cli_fp_contract_loop(al_cdr(Av), "fast");
-            false -> case (al_car(Av) =:= "--fp-contract=off") of
-                true -> xa_cli_fp_contract_loop(al_cdr(Av), "off");
-                false -> xa_cli_fp_contract_loop(al_cdr(Av), V)
+        false ->
+            A = al_car(Av),
+            Rest = al_cdr(Av),
+            case (A =:= "--fp-contract=fast") of
+                true -> xa_cli_fp_contract_loop(Rest, "fast");
+                false -> case (A =:= "--fp-contract=off") of
+                    true -> xa_cli_fp_contract_loop(Rest, "off");
+                    false -> case al_truthy(xa_ffi_cli_obj_val_flag_p(A)) of
+                        true -> case (is_list(Rest) andalso Rest =/= []) of
+                            true -> xa_cli_fp_contract_loop(al_cdr(Rest), V);
+                            false -> V
+                        end;
+                        false -> xa_cli_fp_contract_loop(Rest, V)
+                    end
+                end
             end
-        end
     end.
 
 %% Cache-key and cmod record component of the float-contraction mode: "" for the default (off), so every existing key

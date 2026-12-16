@@ -524,7 +524,6 @@ inline std::string al_read_file(const std::string&) { return {}; }
 inline AlVal al_write_file(const std::string&, const std::string&) { return nullptr; }
 inline std::vector<AlVal> al_sys_exec(const AlVal&, const std::string&) { return {}; }
 inline AlVal al_sys_stat(const std::string&) { return nullptr; }
-inline std::vector<std::string> al_sys_argv() { return {}; }
 inline int64_t al_sys_unlink(const std::string&) { return 0; }
 inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
@@ -577,57 +576,62 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 /// Read `-O2` or `--O2` after the compiler's `--` delimiter (nil in Stage-0 where sys-argv is unavailable).
 // local
 [[nodiscard]] AlVal xa_cli_o2_loop(auto av) {
-  if (al_is_null(av)) {
+  if (!al_is_pair(av)) {
     return nullptr;
-  } else if (al_equal(al_head(av), "-O2") || al_equal(al_head(av), "--O2")) {
-    return true;
   } else {
-    return xa_cli_o2_loop(al_tail(av));
+    const auto a = al_head(av);
+    const auto rest = al_tail(av);
+    if (al_equal(a, "-O2") || al_equal(a, "--O2")) {
+      return true;
+    } else if (al_truthy(xa_ffi_cli_obj_val_flag_p(a))) {
+      if (al_is_pair(rest)) {
+        return xa_cli_o2_loop(al_tail(rest));
+      } else {
+        return nullptr;
+      }
+    } else {
+      return xa_cli_o2_loop(rest);
+    }
   }
 }
 
 /// True when `-O2` or `--O2` was passed after `--` to the native compiler process.
 // effects: (!io !try)
 [[nodiscard]] AlVal xa_cli_o2_p() {
-  const auto r = al_try([=]() -> AlVal {
-    return al_sys_argv();
-  });
-  if (al_eq(al_at_c<0>(r), al_sym("ok")) && al_is_pair(al_at_c<1>(r))) {
-    return xa_cli_o2_loop(xa_obj_cli_after_dd(al_tail(al_at_c<1>(r))));
-  } else {
-    return nullptr;
-  }
+  return xa_cli_o2_loop(xa_cli_argv_after_dd());
 }
 
 /// Scan post-`--` driver flags for `--acr` (preemptive) or `--acr-coop` (cooperative), returning `'acr`, `'acr-coop`, or `nil`.
 // local
 [[nodiscard]] AlVal xa_cli_acr_loop(auto av, auto mode) {
-  if (al_is_null(av)) {
+  if (!al_is_pair(av)) {
     return mode;
-  } else if (al_equal(al_head(av), "--acr-coop")) {
-    return xa_cli_acr_loop(al_tail(av), al_sym("acr-coop"));
-  } else if (al_equal(al_head(av), "--acr")) {
-    return xa_cli_acr_loop(
-      al_tail(av),
-      al_if(al_eq(mode, al_sym("acr-coop")), [&]() { return mode; }, [&]() { return al_sym("acr"); })
-    );
   } else {
-    return xa_cli_acr_loop(al_tail(av), mode);
+    const auto a = al_head(av);
+    const auto rest = al_tail(av);
+    if (al_equal(a, "--acr-coop")) {
+      return xa_cli_acr_loop(rest, al_sym("acr-coop"));
+    } else if (al_equal(a, "--acr")) {
+      return xa_cli_acr_loop(
+        rest,
+        al_if(al_eq(mode, al_sym("acr-coop")), [&]() { return mode; }, [&]() { return al_sym("acr"); })
+      );
+    } else if (al_truthy(xa_ffi_cli_obj_val_flag_p(a))) {
+      if (al_is_pair(rest)) {
+        return xa_cli_acr_loop(al_tail(rest), mode);
+      } else {
+        return mode;
+      }
+    } else {
+      return xa_cli_acr_loop(rest, mode);
+    }
   }
 }
 
 /// Read the opt-in ACR mode (`'acr`, `'acr-coop`, or `nil`) after `--` (nil in Stage-0 where sys-argv is unavailable).
-// local
 // effects: (!io !try)
 [[nodiscard]] AlVal xa_cli_acr_mode() {
-  const auto r = al_try([=]() -> AlVal {
-    return al_sys_argv();
-  });
-  if (al_eq(al_at_c<0>(r), al_sym("ok")) && al_is_pair(al_at_c<1>(r))) {
-    return xa_cli_acr_loop(xa_obj_cli_after_dd(al_tail(al_at_c<1>(r))), nullptr);
-  } else {
-    return nullptr;
-  }
+  return xa_cli_acr_loop(xa_cli_argv_after_dd(), nullptr);
 }
 
 /// Build `n` synthetic `val` parameter specs `((p0 val) ...)` and populate `valtbl`/`valord` for an external AIR stub.

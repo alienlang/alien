@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 229 fns, 0 structs | 22 effectful]
+// [Alien pure view (js) | 230 fns, 0 structs | 24 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3824,36 +3824,56 @@ function xaCompileAirObj(forms, tgtDesc, outObjPath, libP, libPfx, hdrPath, mino
   return xaCompileAirObjOpts(forms, tgtDesc, outObjPath, libP, libPfx, hdrPath, null, minos, sdk, capsStr, shk, o2, contracts, tcMode, 4194304n);
 }
 
-/** Skip argv tokens up to and including the first "--" delimiter. */
+/**
+ * Skip outer argv tokens (excluding `argv[0]`) up to and including the real `--` delimiter,
+ * skipping arguments consumed by outer value-taking flags (`xa-cli-val-flag-p`).
+ */
 function xaObjCliAfterDd(av) {
-  if ((av === null)) {
-    return null;
-  } else if (al_equal(head(av), "--")) {
-    return tail(av);
-  } else {
-    return xaObjCliAfterDd(tail(av));
-  }
-}
-
-/** Match the ELF/XAO verification flag only in the first slot after the real option delimiter. */
-// local
-function xaCliVerifyIrLoop(av) {
-  if ((av === null)) {
+  if ((!pairp(av))) {
     return null;
   } else {
     const a = head(av);
     const rest = tail(av);
     if (al_equal(a, "--")) {
-      return (pairp(rest) && al_equal(head(rest), "--verify-ir"));
+      return rest;
     } else if (al_truthy(xaCliValFlagP(a))) {
       if (pairp(rest)) {
-        return xaCliVerifyIrLoop(tail(rest));
+        return xaObjCliAfterDd(tail(rest));
       } else {
         return null;
       }
     } else {
-      return xaCliVerifyIrLoop(rest);
+      return xaObjCliAfterDd(rest);
     }
+  }
+}
+
+/**
+ * Return argv tokens after the real outer `--` delimiter from `(sys-argv)` (skipping `argv[0]` and outer
+ * value-flag arguments).
+ */
+/** @caps !io */
+function xaCliSysArgvAfterDd() {
+  const av = sysArgv();
+  if (pairp(av)) {
+    return xaObjCliAfterDd(tail(av));
+  } else {
+    return null;
+  }
+}
+
+/** Return argv tokens after the real outer `--` delimiter, or nil in Stage-0 where `sys-argv` is unavailable. */
+/** @caps (!io !try) */
+function xaCliArgvAfterDd() {
+  const r = xaTry(
+    (() => {
+      return sysArgv();
+    })
+  );
+  if ((al_eq(al_at(r, 0n), sym("ok")) && pairp(al_at(r, 1n)))) {
+    return xaObjCliAfterDd(tail(al_at(r, 1n)));
+  } else {
+    return null;
   }
 }
 
@@ -3863,16 +3883,8 @@ function xaCliVerifyIrLoop(av) {
  */
 /** @caps (!io !try) */
 function xaCliVerifyIrP() {
-  const r = xaTry(
-    (() => {
-      return sysArgv();
-    })
-  );
-  if ((al_eq(al_at(r, 0n), sym("ok")) && pairp(al_at(r, 1n)))) {
-    return xaCliVerifyIrLoop(tail(al_at(r, 1n)));
-  } else {
-    return null;
-  }
+  const av = xaCliArgvAfterDd();
+  return (pairp(av) && al_equal(head(av), "--verify-ir"));
 }
 
 /** Split a newline-delimited manifest string into trimmed non-empty file path lines. */
@@ -4108,7 +4120,7 @@ function xaObjMainNurseryBytesTd(raw, td) {
  */
 /** @caps (!io !fs !exec !try !jit) */
 function xaCompileAirObjCli() {
-  const av = xaObjCliAfterDd(sysArgv());
+  const av = xaCliSysArgvAfterDd();
   if (al_truthy(xaFsArgvFreestandingP(av))) {
     return xaFsCompileCli(av);
   } else {
@@ -4320,7 +4332,14 @@ function xaCompileAirObjCliOpts(opts) {
       ? xaModcacheReadFormsLoop(mcDir, mcFp, paths, null)
       : xaObjReadFormsLoop(paths, null)
   );
-  xaCompileAirObjOptsIrFpc(forms, td, outObj, libP, libPfx, hdr, modmap, minos, sdk, caps, shk, o2, contracts, tcMode, nurseryBytes, (opts.get("eval-host") ?? null), (opts.get("verify-ir") ?? null), (opts.get("fp-contract") ?? null));
+  xaCompileAirObjOptsIrFpc(forms, td, outObj, libP, libPfx, hdr, modmap, minos, sdk, caps, shk, o2, contracts, tcMode, nurseryBytes, (opts.get("eval-host") ?? null), (opts.get("verify-ir") ?? null), (() => {
+    const fpc = (opts.get("fp-contract") ?? null);
+    if (stringp(fpc)) {
+      return fpc;
+    } else {
+      return "off";
+    }
+  })());
   if ((al_truthy(xaTgtCoffP(td0)) || al_truthy(xaTgtWasmP(td0)))) {
     return 0n;
   } else {
