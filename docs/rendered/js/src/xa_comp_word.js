@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 187 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 189 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2701,6 +2701,50 @@ function xaWordU64HasCallInsts(insts, i, n) {
   }
 }
 
+/** True when `blocks[b..nb-1]` contains a `call.rt` to a `u64` builtin or an unboxable 64-bit consumer builtin. */
+// local
+function xaWordU64HasConsBlks(blocks, b, nb) {
+  if ((b >= nb)) {
+    return null;
+  } else if (al_truthy(xaWordU64HasConsInsts(xaAirBlkInsts(al_vec_ref(blocks, b)), 0n, al_len(xaAirBlkInsts(al_vec_ref(blocks, b)))))) {
+    return true;
+  } else {
+    return xaWordU64HasConsBlks(blocks, al_wrap((b + 1n)), nb);
+  }
+}
+
+/** True when `insts[i..n-1]` contains a `call.rt` to a `u64` builtin or an unboxable 64-bit consumer builtin. */
+// local
+function xaWordU64HasConsInsts(insts, i, n) {
+  if ((i >= n)) {
+    return null;
+  } else {
+    const ins = al_vec_ref(insts, i);
+    const op = al_str(xaAirInstOp(ins));
+    const args = xaAirInstArgs(ins);
+    if ((al_equal(op, "call.rt") &&
+      pairp(args) &&
+      al_eq(xaAirVOpTag(head(args)), sym("imm-sym")) &&
+      al_truthy((() => {
+        const cn = al_str(xaAirVOpArg1(head(args)));
+        return al_or(
+          xaWordU64RtP(cn),
+          () => al_or(
+            xaWordRtBitopP(cn),
+            () => (
+              al_equal(cn, "rt_fbip_i64_vec_set") ||
+              (al_equal(cn, "rt_fbip_strbuf_push_u64") || al_equal(cn, "rt_b_bits_to_f64"))
+            )
+          )
+        );
+      })()))) {
+      return true;
+    } else {
+      return xaWordU64HasConsInsts(insts, al_wrap((i + 1n)), n);
+    }
+  }
+}
+
 /** True when `fn`'s blocks are free of handlers, regions, `h.case` and `wproof` attributes so peeling is sound. */
 function xaWordU64PeelCleanBlks(blocks, b, nb) {
   if ((b >= nb)) {
@@ -3785,7 +3829,7 @@ function xaWordU64EvBad(us, mat, r1, blocks, nb, blkidx, bpm, er, subst, cands, 
  * and `u64map` seed on `st` and returns `(up . st1)` where `up` is `(uconv bpm umat)` or nil.
  */
 function xaWordU64Init(blocks, nb, blkidx, escan, kmap, subst, valtbl, dkmap, hasReg, fpConv, st) {
-  if ((!(al_truthy(xaWordU64HasCallBlks(blocks, 0n, nb))))) {
+  if ((!(al_truthy(xaWordU64HasConsBlks(blocks, 0n, nb))))) {
     return cons(null, st);
   } else {
     const pi = xaWordU64ScanProds(blocks, 0n, nb, subst, kmap, valtbl, new Map(), new Map(), null, new Map());
@@ -4085,6 +4129,9 @@ function xaWordU64BoxTo(rvar, dst, fixSafeP, signedP, st) {
 function xaWordU64BinFixsafeP(lop, oa, ob) {
   if ((al_equal(lop, "l.and") && al_eq(xaAirVOpTag(ob), sym("imm-i")))) {
     const m = xaAirVOpArg1(ob);
+    return (al_bool((m >= 0n)) && al_bool((m < 1152921504606846976n)));
+  } else if ((al_equal(lop, "l.and") && al_eq(xaAirVOpTag(oa), sym("imm-i")))) {
+    const m = xaAirVOpArg1(oa);
     return (al_bool((m >= 0n)) && al_bool((m < 1152921504606846976n)));
   } else if ((al_equal(lop, "l.shr") && al_eq(xaAirVOpTag(ob), sym("imm-i")))) {
     const k = al_mod(xaAirVOpArg1(ob), 64n);

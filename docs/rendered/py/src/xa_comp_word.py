@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 187 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 189 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2518,6 +2518,45 @@ def xa_word_u64_has_call_insts(insts, i, n):
         else:
             return xa_word_u64_has_call_insts(insts, al_wrap((i + 1)), n)
 
+# True when `blocks[b..nb-1]` contains a `call.rt` to a `u64` builtin or an unboxable 64-bit consumer builtin.
+# local
+def xa_word_u64_has_cons_blks(blocks, b, nb):
+    if (b >= nb):
+        return None
+    elif al_truthy(xa_word_u64_has_cons_insts(xa_air_blk_insts(al_vec_ref(blocks, b)), 0, al_len(xa_air_blk_insts(al_vec_ref(blocks, b))))):
+        return True
+    else:
+        return xa_word_u64_has_cons_blks(blocks, al_wrap((b + 1)), nb)
+
+# True when `insts[i..n-1]` contains a `call.rt` to a `u64` builtin or an unboxable 64-bit consumer builtin.
+# local
+def xa_word_u64_has_cons_insts(insts, i, n):
+    if (i >= n):
+        return None
+    else:
+        ins = al_vec_ref(insts, i)
+        op = str(xa_air_inst_op(ins))
+        args = xa_air_inst_args(ins)
+        if (al_equal(op, "call.rt") and
+            pairp(args) and
+            al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym")) and
+            al_truthy((
+                lambda cn:
+                    al_or(
+                        xa_word_u64_rt_p(cn),
+                        lambda: al_or(
+                            xa_word_rt_bitop_p(cn),
+                            lambda: (
+                                al_equal(cn, "rt_fbip_i64_vec_set") or
+                                (al_equal(cn, "rt_fbip_strbuf_push_u64") or al_equal(cn, "rt_b_bits_to_f64"))
+                            )
+                        )
+                    )
+            )(str(xa_air_v_op_arg1(head(args)))))):
+            return True
+        else:
+            return xa_word_u64_has_cons_insts(insts, al_wrap((i + 1)), n)
+
 # True when `fn`'s blocks are free of handlers, regions, `h.case` and `wproof` attributes so peeling is sound.
 def xa_word_u64_peel_clean_blks(blocks, b, nb):
     if (b >= nb):
@@ -3478,7 +3517,7 @@ def xa_word_u64_ev_bad(us, mat, r1, blocks, nb, blkidx, bpm, er, subst, cands, p
 # Analyze one AIR-H function for `u64` block-parameter unboxing and producer box elision; installs `elide-u64`
 # and `u64map` seed on `st` and returns `(up . st1)` where `up` is `(uconv bpm umat)` or nil.
 def xa_word_u64_init(blocks, nb, blkidx, escan, kmap, subst, valtbl, dkmap, has_reg, fp_conv, st):
-    if (not al_truthy(xa_word_u64_has_call_blks(blocks, 0, nb))):
+    if (not al_truthy(xa_word_u64_has_cons_blks(blocks, 0, nb))):
         return cons(None, st)
     else:
         pi = xa_word_u64_scan_prods(blocks, 0, nb, subst, kmap, valtbl, {}, {}, None, {})
@@ -3761,6 +3800,9 @@ def xa_word_u64_box_to(rvar, dst, fix_safe_p, signed_p, st):
 def xa_word_u64_bin_fixsafe_p(lop, oa, ob):
     if (al_equal(lop, "l.and") and al_eq(xa_air_v_op_tag(ob), sym("imm-i"))):
         m = xa_air_v_op_arg1(ob)
+        return (al_bool((m >= 0)) and al_bool((m < 1152921504606846976)))
+    elif (al_equal(lop, "l.and") and al_eq(xa_air_v_op_tag(oa), sym("imm-i"))):
+        m = xa_air_v_op_arg1(oa)
         return (al_bool((m >= 0)) and al_bool((m < 1152921504606846976)))
     elif (al_equal(lop, "l.shr") and al_eq(xa_air_v_op_tag(ob), sym("imm-i"))):
         k = (xa_air_v_op_arg1(ob) % 64)
