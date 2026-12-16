@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 104 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 109 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_sba_du/4, xa_sba_s/2, xa_be_a64_pair_gap1_store/2, xa_be_a64_pp_re_pair/3, xa_be_a64_pp_fold_shift_pub/8, xa_be_a64_pp_ext_rule/8, xa_be_a64_pp_try_cset_gap/8, xa_be_a64_pp_val_cse/1, xa_be_a64_pp_fwd_fp_reloads/2, xa_be_a64_lh_regoff_op_p/1, xa_be_a64_lh_regoff_st_p/1, xa_be_a64_lh_jmp_tgt/1, xa_be_a64_lh_live_at/3, xa_be_a64_lh_index_pub/5, xa_be_a64_pp_hoist_base_off/6, xa_be_a64_pp_hoist_arg_base/6, xa_be_a64_peep_fold_csel_fuse3/3]).
 
@@ -2394,23 +2394,97 @@ xa_be_a64_pp_ref_lbls(Xs, M) ->
             end
     end.
 
-%% Remove all `[x29, off] -> reg` entries whose mapped reg is in bitmask `def-m`.
+%% Delete every `[x29, off]` entry in `fm` whose current mapped register equals `r`.
 % local
-xa_be_a64_fp_kill_mask(Ks, DefM, M) ->
-    case (Ks =:= nil orelse Ks =:= []) of
-        true -> M;
-        false -> case al_truthy(begin
-            R = maps:get(al_car(Ks), M, nil),
-            (is_number(R) andalso (not ((DefM band al_wrap((1 bsl (R band 63)))) =:= 0)))
-        end) of
-            true -> xa_be_a64_fp_kill_mask(al_cdr(Ks), DefM, maps:remove(al_car(Ks), M));
-            false -> xa_be_a64_fp_kill_mask(al_cdr(Ks), DefM, M)
+% -spec xa_be_a64_fp_kill_offs(any(), integer(), any()) -> any().
+xa_be_a64_fp_kill_offs(Offs, R, Fm) ->
+    case (Offs =:= nil orelse Offs =:= []) of
+        true -> Fm;
+        false ->
+            O = al_car(Offs),
+            Cur = maps:get(O, Fm, nil),
+            xa_be_a64_fp_kill_offs(
+                al_cdr(Offs),
+                R,
+                case (is_number(Cur) andalso (Cur =:= R)) of
+                    true -> maps:remove(O, Fm);
+                    false -> Fm
+                end
+            )
+    end.
+
+%% Remove all `[x29, off] -> r` entries from state `st` (`st[0..28]` reverse lists, `st[29]` forward map) in O(k).
+% local
+% !unique: St: !vec, -> !vec
+% -spec xa_be_a64_fp_kill_reg(integer(), list()) -> list().
+xa_be_a64_fp_kill_reg(R, St) ->
+    Offs = al_at(St, R),
+    case (Offs =:= nil orelse Offs =:= []) of
+        true -> St;
+        false ->
+            Fm1 = xa_be_a64_fp_kill_offs(Offs, R, al_at(St, 29)),
+            vec_set(vec_set(St, R, nil), 29, Fm1)
+    end.
+
+%% Kill all `[x29, off] -> reg` entries whose reg bit is set in `mask`, clearing only matching reverse buckets.
+% local
+% !unique: St: !vec, -> !vec
+% -spec xa_be_a64_fp_kill_mask(integer(), integer(), list()) -> list().
+xa_be_a64_fp_kill_mask(Mask, R, St) ->
+    case (Mask =:= 0) of
+        true -> St;
+        false -> case ((Mask band 1) =:= 0) of
+            true -> xa_be_a64_fp_kill_mask((Mask bsr 1), al_wrap((R + 1)), St);
+            false -> xa_be_a64_fp_kill_mask((Mask bsr 1), al_wrap((R + 1)), xa_be_a64_fp_kill_reg(R, St))
         end
+    end.
+
+%% Reset active reverse-index buckets indicated by `mask` and clear forward map `st[29]` in place.
+% local
+% !unique: St: !vec, -> !vec
+% -spec xa_be_a64_fp_clear_st(integer(), integer(), list()) -> list().
+xa_be_a64_fp_clear_st(Mask, R, St) ->
+    case (Mask =:= 0) of
+        true -> case (al_len(al_at(St, 29)) =:= 0) of
+            true -> St;
+            false -> vec_set(St, 29, #{})
+        end;
+        false -> case ((Mask band 1) =:= 0) of
+            true -> xa_be_a64_fp_clear_st((Mask bsr 1), al_wrap((R + 1)), St);
+            false -> xa_be_a64_fp_clear_st((Mask bsr 1), al_wrap((R + 1)), vec_set(St, R, nil))
+        end
+    end.
+
+%% Record `[x29, off] -> r` in forward map `st[29]` and reverse bucket `st[r]` unless already mapped to `r`.
+% local
+% !unique: St: !vec, -> !vec
+% -spec xa_be_a64_fp_put(integer(), integer(), list()) -> list().
+xa_be_a64_fp_put(Off, R, St) ->
+    Fm = al_at(St, 29),
+    Cur = maps:get(Off, Fm, nil),
+    case (is_number(Cur) andalso (Cur =:= R)) of
+        true -> St;
+        false ->
+            Offs = al_at(St, R),
+            vec_set(vec_set(St, R, al_cons(Off, Offs)), 29, al_put(Fm, Off, R))
+    end.
+
+%% Delete `[x29, off]` from forward map `st[29]` (stale reverse entries self-clean on register kill).
+% local
+% !unique: St: !vec, -> !vec
+% -spec xa_be_a64_fp_del(integer(), list()) -> list().
+xa_be_a64_fp_del(Off, St) ->
+    Fm = al_at(St, 29),
+    case maps:is_key(Off, Fm) of
+        true -> vec_set(St, 29, maps:remove(Off, Fm));
+        false -> St
     end.
 
 %% Intra-block `[x29, off]` spill/root slot reload forwarding across conditional branches and unreferenced labels (`safe-min <= off < -8`).
 % local
-xa_be_a64_pp_fwd_fp_loop(Xs, Refl, SafeMin, Fm, Acc, Chg) ->
+% !unique: St: !vec
+% -spec xa_be_a64_pp_fwd_fp_loop(any(), any(), any(), list(), integer(), any(), any()) -> any().
+xa_be_a64_pp_fwd_fp_loop(Xs, Refl, SafeMin, St, RmMask, Acc, Chg) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true ->
             case al_truthy(Chg) of
@@ -2424,7 +2498,7 @@ xa_be_a64_pp_fwd_fp_loop(Xs, Refl, SafeMin, Fm, Acc, Chg) ->
             case ((Op =:= lbl) andalso
                 (not (Refl =:= nil orelse Refl =:= [])) andalso
                 (not maps:is_key(al_car(al_cdr(Ins)), Refl))) of
-                true -> xa_be_a64_pp_fwd_fp_loop(R1, Refl, SafeMin, Fm, al_cons(Ins, Acc), Chg);
+                true -> xa_be_a64_pp_fwd_fp_loop(R1, Refl, SafeMin, St, RmMask, al_cons(Ins, Acc), Chg);
                 false -> case ((Op =:= lbl) orelse
                     (Op =:= bl) orelse
                     (Op =:= blr) orelse
@@ -2434,7 +2508,15 @@ xa_be_a64_pp_fwd_fp_loop(Xs, Refl, SafeMin, Fm, Acc, Chg) ->
                     (Op =:= ret) orelse
                     (Op =:= br) orelse
                     (Op =:= brk)) of
-                    true -> xa_be_a64_pp_fwd_fp_loop(R1, Refl, SafeMin, #{}, al_cons(Ins, Acc), Chg);
+                    true -> xa_be_a64_pp_fwd_fp_loop(
+                        R1,
+                        Refl,
+                        SafeMin,
+                        xa_be_a64_fp_clear_st(RmMask, 0, St),
+                        0,
+                        al_cons(Ins, Acc),
+                        Chg
+                    );
                     false -> case (((Op =:= 'ldur-x') orelse (Op =:= 'ldr-x')) andalso
                         (al_nth(2, Ins) =:= 29) andalso
                         (al_nth(3, Ins) >= SafeMin) andalso
@@ -2442,30 +2524,39 @@ xa_be_a64_pp_fwd_fp_loop(Xs, Refl, SafeMin, Fm, Acc, Chg) ->
                         (al_nth(1, Ins) < 29)) of
                         true -> Rd = al_nth(1, Ins),
                         Off = al_nth(3, Ins),
+                        Fm = al_at(St, 29),
                         Hit = case maps:is_key(Off, Fm) of
                             true -> maps:get(Off, Fm, nil);
                             false -> -1
                         end,
                         case (Hit =:= Rd) of
-                            true -> xa_be_a64_pp_fwd_fp_loop(R1, Refl, SafeMin, Fm, Acc, true);
+                            true -> xa_be_a64_pp_fwd_fp_loop(R1, Refl, SafeMin, St, RmMask, Acc, true);
                             false -> case (Hit >= 0) of
-                                true -> Fm1 = xa_be_a64_fp_kill_mask(maps:keys(Fm), al_wrap((1 bsl (Rd band 63))), Fm),
+                                true -> Bit = al_wrap((1 bsl (Rd band 63))),
+                                St1 = case ((RmMask band Bit) =:= 0) of
+                                    true -> St;
+                                    false -> xa_be_a64_fp_kill_reg(Rd, St)
+                                end,
+                                Rm1 = (RmMask band (-1 bxor Bit)),
+                                xa_be_a64_pp_fwd_fp_loop(R1, Refl, SafeMin, St1, Rm1, al_cons(['mov-rr', Rd, Hit], Acc), true);
+                                false -> Bit_1 = al_wrap((1 bsl (Rd band 63))),
+                                St1_1 = case ((RmMask band Bit_1) =:= 0) of
+                                    true -> St;
+                                    false -> xa_be_a64_fp_kill_reg(Rd, St)
+                                end,
+                                Rm1_1 = (RmMask band (-1 bxor Bit_1)),
+                                Keep = ((not (Rd =:= 16)) andalso (not (Rd =:= 17))),
                                 xa_be_a64_pp_fwd_fp_loop(
                                     R1,
                                     Refl,
                                     SafeMin,
-                                    al_put(Fm1, Off, Hit),
-                                    al_cons(['mov-rr', Rd, Hit], Acc),
-                                    true
-                                );
-                                false -> Fm1_1 = xa_be_a64_fp_kill_mask(maps:keys(Fm), al_wrap((1 bsl (Rd band 63))), Fm),
-                                xa_be_a64_pp_fwd_fp_loop(
-                                    R1,
-                                    Refl,
-                                    SafeMin,
-                                    case ((Rd =:= 16) orelse (Rd =:= 17)) of
-                                        true -> Fm1_1;
-                                        false -> al_put(Fm1_1, Off, Rd)
+                                    case al_truthy(Keep) of
+                                        true -> xa_be_a64_fp_put(Off, Rd, St1_1);
+                                        false -> St1_1
+                                    end,
+                                    case al_truthy(Keep) of
+                                        true -> (Rm1_1 bor Bit_1);
+                                        false -> Rm1_1
                                     end,
                                     al_cons(Ins, Acc),
                                     Chg
@@ -2475,43 +2566,79 @@ xa_be_a64_pp_fwd_fp_loop(Xs, Refl, SafeMin, Fm, Acc, Chg) ->
                         false -> case (((Op =:= 'stur-x') orelse (Op =:= 'str-x')) andalso (al_nth(2, Ins) =:= 29)) of
                             true -> Rv = al_nth(1, Ins),
                             Off_1 = al_nth(3, Ins),
-                            Fm1_2 = case (not ((Off_1 band 7) =:= 0)) of
-                                true -> #{};
-                                false -> maps:remove(Off_1, Fm)
-                            end,
-                            Fm2 = case (((Off_1 band 7) =:= 0) andalso
-                                (Off_1 >= SafeMin) andalso
-                                (Off_1 < -8) andalso
-                                (Rv < 29) andalso
-                                (not (Rv =:= 16)) andalso
-                                (not (Rv =:= 17))) of
-                                true -> al_put(Fm1_2, Off_1, Rv);
-                                false -> Fm1_2
-                            end,
-                            xa_be_a64_pp_fwd_fp_loop(R1, Refl, SafeMin, Fm2, al_cons(Ins, Acc), Chg);
+                            case (not ((Off_1 band 7) =:= 0)) of
+                                true ->
+                                    xa_be_a64_pp_fwd_fp_loop(
+                                        R1,
+                                        Refl,
+                                        SafeMin,
+                                        xa_be_a64_fp_clear_st(RmMask, 0, St),
+                                        0,
+                                        al_cons(Ins, Acc),
+                                        Chg
+                                    );
+                                false ->
+                                    St1_2 = xa_be_a64_fp_del(Off_1, St),
+                                    Ok = ((Off_1 >= SafeMin) andalso
+                                        (Off_1 < -8) andalso
+                                        (Rv < 29) andalso
+                                        (not (Rv =:= 16)) andalso
+                                        (not (Rv =:= 17))),
+                                    xa_be_a64_pp_fwd_fp_loop(
+                                        R1,
+                                        Refl,
+                                        SafeMin,
+                                        case al_truthy(Ok) of
+                                            true -> xa_be_a64_fp_put(Off_1, Rv, St1_2);
+                                            false -> St1_2
+                                        end,
+                                        case al_truthy(Ok) of
+                                            true -> (RmMask bor al_wrap((1 bsl (Rv band 63))));
+                                            false -> RmMask
+                                        end,
+                                        al_cons(Ins, Acc),
+                                        Chg
+                                    )
+                            end;
                             false -> case ((Op =:= 'stp-off') andalso (al_nth(3, Ins) =:= 29)) of
                                 true -> Rt1 = al_nth(1, Ins),
                                 Rt2 = al_nth(2, Ins),
                                 O1 = al_wrap((al_nth(4, Ins) * 8)),
                                 O2 = al_wrap((O1 + 8)),
-                                Fm1_3 = maps:remove(O2, maps:remove(O1, Fm)),
-                                Fm2_1 = case ((O1 >= SafeMin) andalso
+                                St1_3 = xa_be_a64_fp_del(O2, xa_be_a64_fp_del(O1, St)),
+                                Ok1 = ((O1 >= SafeMin) andalso
                                     (O1 < -8) andalso
                                     (Rt1 < 29) andalso
                                     (not (Rt1 =:= 16)) andalso
-                                    (not (Rt1 =:= 17))) of
-                                    true -> al_put(Fm1_3, O1, Rt1);
-                                    false -> Fm1_3
-                                end,
-                                Fm3 = case ((O2 >= SafeMin) andalso
+                                    (not (Rt1 =:= 17))),
+                                Ok2 = ((O2 >= SafeMin) andalso
                                     (O2 < -8) andalso
                                     (Rt2 < 29) andalso
                                     (not (Rt2 =:= 16)) andalso
-                                    (not (Rt2 =:= 17))) of
-                                    true -> al_put(Fm2_1, O2, Rt2);
-                                    false -> Fm2_1
+                                    (not (Rt2 =:= 17))),
+                                St2 = case al_truthy(Ok1) of
+                                    true -> xa_be_a64_fp_put(O1, Rt1, St1_3);
+                                    false -> St1_3
                                 end,
-                                xa_be_a64_pp_fwd_fp_loop(R1, Refl, SafeMin, Fm3, al_cons(Ins, Acc), Chg);
+                                Rm2 = case al_truthy(Ok1) of
+                                    true -> (RmMask bor al_wrap((1 bsl (Rt1 band 63))));
+                                    false -> RmMask
+                                end,
+                                xa_be_a64_pp_fwd_fp_loop(
+                                    R1,
+                                    Refl,
+                                    SafeMin,
+                                    case al_truthy(Ok2) of
+                                        true -> xa_be_a64_fp_put(O2, Rt2, St2);
+                                        false -> St2
+                                    end,
+                                    case al_truthy(Ok2) of
+                                        true -> (Rm2 bor al_wrap((1 bsl (Rt2 band 63))));
+                                        false -> Rm2
+                                    end,
+                                    al_cons(Ins, Acc),
+                                    Chg
+                                );
                                 false -> case ((Op =:= 'ldp-off') andalso (al_nth(3, Ins) =:= 29)) of
                                     true -> Rt1_1 = al_nth(1, Ins),
                                     Rt2_1 = al_nth(2, Ins),
@@ -2524,60 +2651,112 @@ end bor case (Rt2_1 < 29) of
     true -> al_wrap((1 bsl (Rt2_1 band 63)));
     false -> 0
 end),
-                                    Fm1_4 = case ((Rt1_1 =:= 29) orelse (Rt2_1 =:= 29)) of
-                                        true -> #{};
-                                        false -> xa_be_a64_fp_kill_mask(maps:keys(Fm), Dm, Fm)
+                                    Clr = ((Rt1_1 =:= 29) orelse (Rt2_1 =:= 29)),
+                                    Hit_1 = case al_truthy(Clr) of
+                                        true -> 0;
+                                        false -> (RmMask band Dm)
                                     end,
-                                    Fm2_2 = case ((O1_1 >= SafeMin) andalso
+                                    St1_4 = case al_truthy(Clr) of
+                                        true -> xa_be_a64_fp_clear_st(RmMask, 0, St);
+                                        false -> case (Hit_1 =:= 0) of
+                                            true -> St;
+                                            false -> xa_be_a64_fp_kill_mask(Hit_1, 0, St)
+                                        end
+                                    end,
+                                    Rm1_2 = case al_truthy(Clr) of
+                                        true -> 0;
+                                        false -> (RmMask band (-1 bxor Hit_1))
+                                    end,
+                                    Ok1_1 = ((O1_1 >= SafeMin) andalso
                                         (O1_1 < -8) andalso
                                         (Rt1_1 < 29) andalso
                                         (not (Rt1_1 =:= 16)) andalso
-                                        (not (Rt1_1 =:= 17))) of
-                                        true -> al_put(Fm1_4, O1_1, Rt1_1);
-                                        false -> Fm1_4
-                                    end,
-                                    Fm3_1 = case ((O2_1 >= SafeMin) andalso
+                                        (not (Rt1_1 =:= 17))),
+                                    Ok2_1 = ((O2_1 >= SafeMin) andalso
                                         (O2_1 < -8) andalso
                                         (Rt2_1 < 29) andalso
                                         (not (Rt2_1 =:= 16)) andalso
-                                        (not (Rt2_1 =:= 17))) of
-                                        true -> al_put(Fm2_2, O2_1, Rt2_1);
-                                        false -> Fm2_2
+                                        (not (Rt2_1 =:= 17))),
+                                    St2_1 = case al_truthy(Ok1_1) of
+                                        true -> xa_be_a64_fp_put(O1_1, Rt1_1, St1_4);
+                                        false -> St1_4
                                     end,
-                                    xa_be_a64_pp_fwd_fp_loop(R1, Refl, SafeMin, Fm3_1, al_cons(Ins, Acc), Chg);
-                                    false -> case ((al_truthy(case Op of
-                                                AlCase_1 when AlCase_1 =:= 'stur-x'; AlCase_1 =:= 'str-x'; AlCase_1 =:= 'stur-w'; AlCase_1 =:= 'str-w'; AlCase_1 =:= 'stur-h'; AlCase_1 =:= 'str-h'; AlCase_1 =:= 'stur-b'; AlCase_1 =:= 'str-b'; AlCase_1 =:= 'stur-d'; AlCase_1 =:= 'str-d'; AlCase_1 =:= 'stur-s'; AlCase_1 =:= 'str-s'; AlCase_1 =:= 'stur-q'; AlCase_1 =:= 'str-q'; AlCase_1 =:= 'str-rx'; AlCase_1 =:= 'str-rw'; AlCase_1 =:= 'str-rh'; AlCase_1 =:= 'str-rb'; AlCase_1 =:= 'str-rd'; AlCase_1 =:= 'str-rs'; AlCase_1 =:= 'str-rq'; AlCase_1 =:= 'stlr-x'; AlCase_1 =:= 'stlr-w'; AlCase_1 =:= 'stlr-h'; AlCase_1 =:= 'stlr-b' -> true;
-                                                _ -> nil
-                                            end) andalso
-                                            ((al_nth(2, Ins) =:= 29) orelse (al_nth(2, Ins) =:= 31))) orelse
-                                        (al_truthy(case Op of
-                                                AlCase_2 when AlCase_2 =:= 'stp-off'; AlCase_2 =:= 'stp-d-off'; AlCase_2 =:= 'stp-q-off'; AlCase_2 =:= 'stp-pre'; AlCase_2 =:= 'ldp-post' -> true;
-                                                _ -> nil
-                                            end) andalso
-                                            ((al_nth(3, Ins) =:= 29) orelse (al_nth(3, Ins) =:= 31))) orelse
-                                        al_truthy(case Op of
-                                            AlCase_3 when AlCase_3 =:= 'stlxr-x'; AlCase_3 =:= 'stlxr-w'; AlCase_3 =:= 'stlxr-h'; AlCase_3 =:= 'stlxr-b'; AlCase_3 =:= 'casal-x'; AlCase_3 =:= 'casal-w'; AlCase_3 =:= 'casal-h'; AlCase_3 =:= 'casal-b'; AlCase_3 =:= 'ldaddal-x'; AlCase_3 =:= 'ldaddal-w'; AlCase_3 =:= 'ldaddal-h'; AlCase_3 =:= 'ldaddal-b'; AlCase_3 =:= 'swpal-x'; AlCase_3 =:= 'swpal-w'; AlCase_3 =:= 'swpal-h'; AlCase_3 =:= 'swpal-b'; AlCase_3 =:= 'ldsetal-x'; AlCase_3 =:= 'ldsetal-w'; AlCase_3 =:= 'ldclral-x'; AlCase_3 =:= 'ldclral-w'; AlCase_3 =:= 'adr-str-x' -> true;
-                                            _ -> nil
-                                        end)) of
-                                        true -> xa_be_a64_pp_fwd_fp_loop(R1, Refl, SafeMin, #{}, al_cons(Ins, Acc), Chg);
-                                        false -> Ud = xa_be_a64_peep_live_ud(Ins, 0, 0, nil),
-                                        Dm0 = (Ud bsr 29),
-                                        Dm_1 = case ((Op =:= movk) andalso (al_nth(1, Ins) < 29)) of
-                                            true -> (Dm0 bor al_wrap((1 bsl (al_nth(1, Ins) band 63))));
-                                            false -> Dm0
+                                    Rm2_1 = case al_truthy(Ok1_1) of
+                                        true -> (Rm1_2 bor al_wrap((1 bsl (Rt1_1 band 63))));
+                                        false -> Rm1_2
+                                    end,
+                                    xa_be_a64_pp_fwd_fp_loop(
+                                        R1,
+                                        Refl,
+                                        SafeMin,
+                                        case al_truthy(Ok2_1) of
+                                            true -> xa_be_a64_fp_put(O2_1, Rt2_1, St2_1);
+                                            false -> St2_1
                                         end,
-                                        Fm1_5 = case (Ud =:= 536870911) of
-                                            true -> #{};
-                                            false -> case (((Op =:= movk) orelse al_truthy(xa_be_a64_peep_single_gpr_def_p(Op))) andalso
-                                                (al_nth(1, Ins) =:= 29)) of
-                                                true -> #{};
-                                                false -> case (Dm_1 =:= 0) of
-                                                    true -> Fm;
-                                                    false -> xa_be_a64_fp_kill_mask(maps:keys(Fm), Dm_1, Fm)
+                                        case al_truthy(Ok2_1) of
+                                            true -> (Rm2_1 bor al_wrap((1 bsl (Rt2_1 band 63))));
+                                            false -> Rm2_1
+                                        end,
+                                        al_cons(Ins, Acc),
+                                        Chg
+                                    );
+                                    false -> case (RmMask =:= 0) of
+                                        true -> xa_be_a64_pp_fwd_fp_loop(R1, Refl, SafeMin, St, 0, al_cons(Ins, Acc), Chg);
+                                        false -> case ((al_truthy(case Op of
+                                                    AlCase_1 when AlCase_1 =:= 'stur-x'; AlCase_1 =:= 'str-x'; AlCase_1 =:= 'stur-w'; AlCase_1 =:= 'str-w'; AlCase_1 =:= 'stur-h'; AlCase_1 =:= 'str-h'; AlCase_1 =:= 'stur-b'; AlCase_1 =:= 'str-b'; AlCase_1 =:= 'stur-d'; AlCase_1 =:= 'str-d'; AlCase_1 =:= 'stur-s'; AlCase_1 =:= 'str-s'; AlCase_1 =:= 'stur-q'; AlCase_1 =:= 'str-q'; AlCase_1 =:= 'str-rx'; AlCase_1 =:= 'str-rw'; AlCase_1 =:= 'str-rh'; AlCase_1 =:= 'str-rb'; AlCase_1 =:= 'str-rd'; AlCase_1 =:= 'str-rs'; AlCase_1 =:= 'str-rq'; AlCase_1 =:= 'stlr-x'; AlCase_1 =:= 'stlr-w'; AlCase_1 =:= 'stlr-h'; AlCase_1 =:= 'stlr-b' -> true;
+                                                    _ -> nil
+                                                end) andalso
+                                                ((al_nth(2, Ins) =:= 29) orelse (al_nth(2, Ins) =:= 31))) orelse
+                                            (al_truthy(case Op of
+                                                    AlCase_2 when AlCase_2 =:= 'stp-off'; AlCase_2 =:= 'stp-d-off'; AlCase_2 =:= 'stp-q-off'; AlCase_2 =:= 'stp-pre'; AlCase_2 =:= 'ldp-post' -> true;
+                                                    _ -> nil
+                                                end) andalso
+                                                ((al_nth(3, Ins) =:= 29) orelse (al_nth(3, Ins) =:= 31))) orelse
+                                            al_truthy(case Op of
+                                                AlCase_3 when AlCase_3 =:= 'stlxr-x'; AlCase_3 =:= 'stlxr-w'; AlCase_3 =:= 'stlxr-h'; AlCase_3 =:= 'stlxr-b'; AlCase_3 =:= 'casal-x'; AlCase_3 =:= 'casal-w'; AlCase_3 =:= 'casal-h'; AlCase_3 =:= 'casal-b'; AlCase_3 =:= 'ldaddal-x'; AlCase_3 =:= 'ldaddal-w'; AlCase_3 =:= 'ldaddal-h'; AlCase_3 =:= 'ldaddal-b'; AlCase_3 =:= 'swpal-x'; AlCase_3 =:= 'swpal-w'; AlCase_3 =:= 'swpal-h'; AlCase_3 =:= 'swpal-b'; AlCase_3 =:= 'ldsetal-x'; AlCase_3 =:= 'ldsetal-w'; AlCase_3 =:= 'ldclral-x'; AlCase_3 =:= 'ldclral-w'; AlCase_3 =:= 'adr-str-x' -> true;
+                                                _ -> nil
+                                            end)) of
+                                            true -> xa_be_a64_pp_fwd_fp_loop(
+                                                R1,
+                                                Refl,
+                                                SafeMin,
+                                                xa_be_a64_fp_clear_st(RmMask, 0, St),
+                                                0,
+                                                al_cons(Ins, Acc),
+                                                Chg
+                                            );
+                                            false -> Ud = xa_be_a64_peep_live_ud(Ins, 0, 0, nil),
+                                            Dm0 = (Ud bsr 29),
+                                            Dm_1 = case ((Op =:= movk) andalso (al_nth(1, Ins) < 29)) of
+                                                true -> (Dm0 bor al_wrap((1 bsl (al_nth(1, Ins) band 63))));
+                                                false -> Dm0
+                                            end,
+                                            Clr_1 = case (Ud =:= 536870911) of
+                                                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                                                _ ->
+                                                    case ((Op =:= movk) orelse al_truthy(xa_be_a64_peep_single_gpr_def_p(Op))) of
+                                                        true ->
+                                                            (al_nth(1, Ins) =:= 29);
+                                                        false -> nil
+                                                    end
+                                            end,
+                                            Hit_2 = case al_truthy(Clr_1) of
+                                                true -> 0;
+                                                false -> (RmMask band Dm_1)
+                                            end,
+                                            St1_5 = case al_truthy(Clr_1) of
+                                                true -> xa_be_a64_fp_clear_st(RmMask, 0, St);
+                                                false -> case (Hit_2 =:= 0) of
+                                                    true -> St;
+                                                    false -> xa_be_a64_fp_kill_mask(Hit_2, 0, St)
                                                 end
-                                            end
-                                        end,
-                                        xa_be_a64_pp_fwd_fp_loop(R1, Refl, SafeMin, Fm1_5, al_cons(Ins, Acc), Chg)
+                                            end,
+                                            Rm1_3 = case al_truthy(Clr_1) of
+                                                true -> 0;
+                                                false -> (RmMask band (-1 bxor Hit_2))
+                                            end,
+                                            xa_be_a64_pp_fwd_fp_loop(R1, Refl, SafeMin, St1_5, Rm1_3, al_cons(Ins, Acc), Chg)
+                                        end
                                     end
                                 end
                             end
@@ -2592,7 +2771,15 @@ xa_be_a64_pp_fwd_fp_reloads(Xs, SafeMin) ->
     case (SafeMin >= -8) of
         true -> Xs;
         false ->
-            R = xa_be_a64_pp_fwd_fp_loop(Xs, xa_be_a64_pp_ref_lbls(Xs, #{}), SafeMin, #{}, nil, nil),
+            R = xa_be_a64_pp_fwd_fp_loop(
+                Xs,
+                xa_be_a64_pp_ref_lbls(Xs, #{}),
+                SafeMin,
+                vec_set(xa_air_mk_vec_fill(30, nil), 29, #{}),
+                0,
+                nil,
+                nil
+            ),
             case (R =:= nil orelse R =:= []) of
                 true -> Xs;
                 false -> R

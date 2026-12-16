@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 293 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 298 fns, 0 structs | 0 effectful]
 // effects: pmap=3
 
 #include <any>
@@ -554,6 +554,16 @@ template <typename M> inline auto al_map_keys(const M& m) {
     return out;
   } else { (void)m; return std::vector<AlVal>{}; }
 }
+template <typename F, typename A, typename M> inline auto al_map_fold(F&& fn, A acc, const M& m) {
+  using DM = std::decay_t<M>;
+  if constexpr (requires { typename DM::key_type; typename DM::mapped_type; }) {
+    for (const auto& kv : m) acc = fn(acc, kv.first, kv.second);
+    return acc;
+  } else if constexpr (std::is_same_v<DM, AlVal>) {
+    if (const auto* mp = m.template try_as<std::unordered_map<AlVal, AlVal>>()) return al_map_fold(std::forward<F>(fn), std::move(acc), *mp);
+    throw std::runtime_error("Expected map");
+  } else { (void)fn; (void)acc; (void)m; throw std::runtime_error("Expected map"); }
+}
 template <typename C> inline auto al_reverse(const C& xs) {
   using D = std::decay_t<C>;
   if constexpr (requires { xs.rbegin(); xs.rend(); } && !std::is_same_v<D, std::string>) return D(xs.rbegin(), xs.rend());
@@ -614,6 +624,7 @@ using XaAirMapper = std::function<B(A)>;
 [[nodiscard]] AlVal xa_air_v_build_cfg_opts(auto blocks, auto b, auto nb, auto blkidx, auto edges_m, auto succs_m, auto preds_m, auto in_edges_m, auto htargets_m, auto catch_p);
 [[nodiscard]] AlVal xa_air_v_dfs_rpo_cursor(auto b, auto rem_s, auto parents, auto visited, auto post, auto succs_m);
 [[nodiscard]] AlVal xa_air_v_p1_bs_df(auto wl, auto ctx, std::vector<AlVal> din, std::vector<AlVal> pin, std::vector<int64_t> seen, std::vector<int64_t> in_wl);
+[[nodiscard]] std::vector<AlVal> xa_air_mk_vec_fill(int64_t n, auto v);
 
 /// Wraps a successful AIR parse or verification result in a (t . value) pair.
 [[nodiscard]] XaAirRes xa_air_ok(auto v) {
@@ -3025,9 +3036,19 @@ template <typename A = AlVal>
   }
 }
 
-/// True when every key of the non-empty map `m1` is a key of the map `m2` (one native unsorted merge).
+/// True when every key of map `m1` is a key of map `m2` (zero-alloc scan with cardinality fast-reject).
 [[nodiscard]] AlVal xa_air_v_set_keys_sub_p(auto m1, auto m2) {
-  return (al_eq(m1, m2) || (al_len(map_merge(m2, m1)) == al_len(m2)));
+  if (al_eq(m1, m2)) {
+    return true;
+  } else if (al_is_null(m1) || (al_len(m1) == int64_t{0})) {
+    return true;
+  } else if (al_is_null(m2) || (al_len(m1) > al_len(m2))) {
+    return nullptr;
+  } else {
+    return al_map_fold([=](auto ok, auto k, [[maybe_unused]] auto _v) -> AlVal {
+      return al_and(ok, [&]() -> AlVal { return al_has(m2, k); });
+    }, true, m1);
+  }
 }
 
 /// Retains keys present in both maps while keeping values from the first map.
@@ -4793,12 +4814,87 @@ template <typename A = AlVal>
   }
 }
 
-/// Tests whether block a dominates block b by walking idom links toward the entry block.
+/// Populates dominator-tree children adjacency lists `kids[p]` for blocks `k..nb-1` from `idom`.
+// local
+// !unique: kids: !vec, -> !vec
+[[nodiscard]] std::vector<AlVal> xa_air_v_dom_kids(auto idom, int64_t k, int64_t nb, std::vector<AlVal> kids) {
+  if (k >= nb) {
+    return kids;
+  } else {
+    const auto p = xa_sb_get_val(k, idom);
+    return xa_air_v_dom_kids(
+      idom,
+      al_fx_add(k, int64_t{1}),
+      nb,
+      al_if((al_is_int(p) && (p >= int64_t{0}) && (p < nb) && (!(p == k))), [&]() { return al_vec_set(kids, p, al_cons(k, al_vec_ref(kids, p))); }, [&]() { return kids; })
+    );
+  }
+}
+
+/// Prepends dominator-tree child block IDs `cs` onto explicit DFS stack `stk`.
+// local
+[[nodiscard]] AlVal xa_air_v_dom_dfs_push(auto cs, auto stk) {
+  if (al_is_null(cs)) {
+    return stk;
+  } else {
+    return xa_air_v_dom_dfs_push(al_tail(cs), al_cons(al_head(cs), stk));
+  }
+}
+
+/// Iterative Euler-tour DFS over dominator tree `kids`, filling flat `!i64-vec` entry/exit timestamps `(tin . tout)`.
+// local
+// !unique: tin: !i64-vec, tout: !i64-vec
+[[nodiscard]] AlVal xa_air_v_dom_dfs(auto stk, std::vector<AlVal> kids, std::vector<int64_t> tin, std::vector<int64_t> tout, int64_t tm) {
+  if (al_is_null(stk)) {
+    return al_cons(tin, tout);
+  } else {
+    const auto x = al_head(stk);
+    const auto rest = al_tail(stk);
+    if (x < int64_t{0}) {
+      return xa_air_v_dom_dfs(rest, kids, tin, al_vec_set(tout, al_fx_sub(int64_t{-1}, x), tm), tm);
+    } else if (al_vec_ref(tin, x) >= int64_t{0}) {
+      return xa_air_v_dom_dfs(rest, kids, tin, tout, tm);
+    } else {
+      return xa_air_v_dom_dfs(
+        xa_air_v_dom_dfs_push(al_vec_ref(kids, x), al_cons(al_fx_sub(int64_t{-1}, x), rest)),
+        kids,
+        al_vec_set(tin, x, tm),
+        tout,
+        al_fx_add(tm, int64_t{1})
+      );
+    }
+  }
+}
+
+/// Builds O(1) dominance Euler-tour `(tin . tout)` tables from `idom` for `nb` blocks in O(nb) time.
+[[nodiscard]] AlVal xa_air_v_dom_euler(auto idom, int64_t nb) {
+  const auto kids = xa_air_v_dom_kids(idom, int64_t{1}, nb, xa_air_mk_vec_fill(nb, nullptr));
+  return xa_air_v_dom_dfs(
+    al_list(int64_t{0}),
+    kids,
+    al_i64_vec_make(nb, int64_t{-1}),
+    al_i64_vec_make(nb, int64_t{-1}),
+    int64_t{0}
+  );
+}
+
+/// Tests whether block a dominates block b in O(1) via Euler `(tin . tout)` or by walking `idom` links toward entry.
 [[nodiscard]] AlVal xa_air_v_dom_p(auto a, auto b, auto idom) {
   if (a == b) {
     return true;
   } else if (b == int64_t{0}) {
     return nullptr;
+  } else if (al_is_pair(idom)) {
+    const auto tin = al_head(idom);
+    const auto tout = al_tail(idom);
+    const auto nb = al_len(tin);
+    if ((a < int64_t{0}) || (a >= nb) || (b < int64_t{0}) || (b >= nb)) {
+      return nullptr;
+    } else {
+      const auto ta = al_vec_ref(tin, a);
+      const auto tb = al_vec_ref(tin, b);
+      return ((ta >= int64_t{0}) && (tb >= int64_t{0}) && (ta <= tb) && (tb < al_vec_ref(tout, a)));
+    }
   } else {
     const auto p = xa_sb_get_val(b, idom);
     if (al_is_null(p)) {
@@ -4921,12 +5017,13 @@ template <typename A = AlVal>
   }
 }
 
-/// Checks SSA dominance across all blocks and rejects orphan handler blocks untargeted by reachable h.catch.enter.
-[[nodiscard]] AlVal xa_air_v_check_dom_blks(auto blocks, auto b, auto nb, auto rpo_num, auto valtbl, auto idom, auto htargets_m, auto fn_name, auto errs) {
+/// Checks SSA dominance across blocks `b..nb-1` using `dom` (Euler `(tin . tout)` or `idom` map) and rejects orphan handlers.
+// local
+[[nodiscard]] AlVal xa_air_v_check_dom_blks_loop(auto blocks, int64_t b, int64_t nb, auto rpo_num, auto valtbl, auto dom, auto htargets_m, auto fn_name, auto errs) {
   if (b >= nb) {
     return errs;
   } else {
-    const auto blk = xa_air_v_blk_at(blocks, al_narrow<int64_t>(b));
+    const auto blk = xa_air_v_blk_at(blocks, b);
     const auto bname = xa_air_blk_name(blk);
     const auto insts = xa_air_blk_insts(blk);
     const auto n = xa_air_v_ninsts(insts);
@@ -4952,7 +5049,7 @@ template <typename A = AlVal>
       b,
       reachable_p,
       valtbl,
-      idom,
+      dom,
       fn_name,
       bname,
       e0
@@ -4968,7 +5065,7 @@ template <typename A = AlVal>
           n,
           reachable_p,
           valtbl,
-          idom,
+          dom,
           fn_name,
           bname,
           xa_air_term_src(term),
@@ -4976,18 +5073,34 @@ template <typename A = AlVal>
         );
       }
     }();
-    return xa_air_v_check_dom_blks(
+    return xa_air_v_check_dom_blks_loop(
       blocks,
       al_fx_add(b, int64_t{1}),
       nb,
       rpo_num,
       valtbl,
-      idom,
+      dom,
       htargets_m,
       fn_name,
       e2
     );
   }
+}
+
+/// Checks SSA dominance across all blocks (precomputing O(1) Euler `(tin . tout)` when `nb > 4`) and rejects orphan handlers.
+[[nodiscard]] AlVal xa_air_v_check_dom_blks(auto blocks, auto b, auto nb, auto rpo_num, auto valtbl, auto idom, auto htargets_m, auto fn_name, auto errs) {
+  const auto dom = al_if(((nb > int64_t{4}) && al_is_map(idom)), [&]() { return xa_air_v_dom_euler(idom, al_narrow<int64_t>(nb)); }, [&]() { return idom; });
+  return xa_air_v_check_dom_blks_loop(
+    blocks,
+    al_narrow<int64_t>(b),
+    al_narrow<int64_t>(nb),
+    rpo_num,
+    valtbl,
+    dom,
+    htargets_m,
+    fn_name,
+    errs
+  );
 }
 
 /// Enforces that edges into a unique block param pass a single-use, non-constant unique variable.

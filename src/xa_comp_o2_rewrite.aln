@@ -543,10 +543,71 @@
                     (t
                      (xa-o2-simplify-letstar-loop (cdr rbnds) (cdr renvs) curbody (cons b kept) mset globs ctxinfo))))))))))))
 
+;; Bottom-up `-O2` loop for large `let*` blocks maintaining incremental `!map` free-var and flat-CSE sets
+;; (O(1) free-var delta on fallback copy-prop; full index rebuild only on structural SRA, slice, or fallback CSE rewrites).
+(def- xa-o2-simplify-letstar-fast-loop (rbnds renvs curbody kept (fvs !map) (cex !map) mset globs ctxinfo)
+  (if (null rbnds)
+    (if (null kept) (xa-mac-mk-progn curbody) (cons 'let* (cons kept curbody)))
+    (let* ((b (car rbnds)) (env (car renvs)) (vname (str (xa-mac-bnd-var b))) (rhs (nth 1 b))
+           (typed (pairp (car b))) (shad (nth 0 env)) (rhs-tenv (nth 1 env)) (rhs-sfenv (nth 2 env))
+           (used-p (has fvs vname))
+           (sc (if (null kept) curbody (list (cons 'let* (cons kept curbody)))))
+           (sra (if (or typed (null (xa-o2-sra-rhs-spec rhs shad rhs-tenv mset ctxinfo)))
+                  nil (xa-o2-try-sra vname rhs sc rbnds kept mset globs shad shad rhs-tenv ctxinfo)))
+           (rw (if (or (not (null sra)) typed (null (xa-o2-slice-call-p rhs)))
+                 nil (xa-o2-try-sink-slice vname rhs sc mset globs shad shad)))
+           (cp-ok (and (null sra) (null rw) (null typed) (null (xa-o2-uniq-sym-p rhs ctxinfo))
+                       (null (xa-sb-has-p vname mset))
+                       (xa-o2-copy-prop-rhs-p rhs vname mset globs (xa-sb-has-p "t" shad) shad)))
+           (cp (if (and cp-ok used-p) (xa-o2-try-copy-prop-letstar vname rhs sc mset globs (xa-sb-has-p "t" shad) shad) nil))
+           (ck (if (or (not (null sra)) (not (null rw)) cp-ok typed) nil (xa-o2-cse-flat-key rhs)))
+           (cse (if (and (not (null ck)) (has cex ck))
+                  (xa-o2-try-cse-in vname rhs sc rbnds 0 t shad rhs-tenv mset globs ctxinfo) nil)))
+      (cond
+        ((not (null cp))
+         (let* (((f1 !map) (if (or (xa-o2-special-head-p vname) (xa-o2-noncall-head-p vname)) fvs (del fvs vname)))
+                (yn (xa-o2-copy-prop-sym-name rhs))
+                ((f2 !map) (if (null yn) f1 (put f1 yn t))))
+           (xa-o2-simplify-letstar-fast-loop (cdr rbnds) (cdr renvs) (cdr cp) nil
+             f2 (if (null (cdr rbnds)) cex (xa-o2-cex-scan (cdr cp) cex (map) nil)) mset globs ctxinfo)))
+        ((or (not (null sra)) (not (null rw)) (not (null cse)))
+         (let* ((nb (cond ((not (null sra)) (cdr sra)) ((not (null rw)) rw)
+                          ((null kept) cse) (t (cdr (cdr (car cse))))))
+                (nk (cond ((not (null sra)) (reverse (car sra))) ((not (null rw)) nil)
+                          ((null kept) (list b)) (t (cons b (car (cdr (car cse)))))))
+                (ns (if (null nk) nb (list (cons 'let* (cons nk nb))))))
+           (xa-o2-simplify-letstar-fast-loop (cdr rbnds) (cdr renvs) nb nk
+             (xa-o2-fv-add (xa-push-exprs-with nil nil ns) (map))
+             (xa-o2-cex-scan ns (map) (map) nil) mset globs ctxinfo)))
+        ((and cp-ok (not used-p))
+         (xa-o2-simplify-letstar-fast-loop (cdr rbnds) (cdr renvs) curbody kept fvs cex mset globs ctxinfo))
+        ((and (null typed) (not used-p) (null (xa-sb-has-p vname mset))
+              (xa-o2-tf-pure-in-p rhs shad rhs-tenv rhs-sfenv mset ctxinfo))
+         (xa-o2-simplify-letstar-fast-loop (cdr rbnds) (cdr renvs) curbody kept fvs cex mset globs ctxinfo))
+        (t
+         (xa-o2-simplify-letstar-fast-loop (cdr rbnds) (cdr renvs) curbody (cons b kept)
+           (xa-o2-fv-add (list (cons rhs nil)) (del fvs vname))
+           (if (not (null ck)) (put cex ck t) (xa-o2-cex-scan (list rhs) cex (map) nil))
+           mset globs ctxinfo))))))
+
+;; Fast `-O2` optimizer for large `let*` blocks (`>= 5` bindings): runs single-pass top-down versioned copy-prop/CSE
+;; then incremental bottom-up SRA, slice-sinking, fallback copy-prop/CSE, and DCE.
+(def- xa-o2-simplify-letstar-fast (rbnds renvs curbody mset globs ctxinfo)
+  (let* ((td (xa-o2-letstar-td-cse rbnds renvs curbody mset globs ctxinfo))
+         (rb1 (car td))
+         (cb1 (cdr td)))
+    (xa-o2-simplify-letstar-fast-loop rb1 renvs cb1 nil
+      (xa-o2-fv-add (xa-push-exprs-with nil nil cb1) (map))
+      (xa-o2-cex-scan cb1 (map) (map) nil)
+      mset globs ctxinfo)))
+
 ;; Dispatches `-O2` binding-level simplification for `let` vs `let*`, reusing precomputed reversed `let*` env snapshots.
 (def xa-o2-simplify-let-with (hd bnds rbnds renvs body mset globs shad otenv osf ctxinfo)
   (if (equal (str hd) "let*")
-    (xa-o2-simplify-letstar-loop rbnds renvs body nil mset globs ctxinfo)
+    (if (and (pairp rbnds) (pairp (cdr rbnds)) (pairp (cddr rbnds))
+             (pairp (cdr (cddr rbnds))) (pairp (cddr (cddr rbnds))))
+      (xa-o2-simplify-letstar-fast rbnds renvs body mset globs ctxinfo)
+      (xa-o2-simplify-letstar-loop rbnds renvs body nil mset globs ctxinfo))
     (let ((bshad (xa-sym-set-add-list (xa-cap-let-names bnds nil) shad)))
       (xa-o2-simplify-let-loop bnds bnds 0 body mset globs shad bshad otenv osf ctxinfo nil))))
 

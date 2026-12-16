@@ -666,6 +666,34 @@
            (block join_b ()
              (ret tv))))"
         nil (list "dom" "tv" "def"))
+      (list "verify" "neg-sibling-dom-euler-join"
+        "(air-module m (func f ((c b1) (x val)) -> (val) (attrs (effects alloc move hp) (caps))
+           (block entry ((c b1) (x val))
+             (br c then_b else_b))
+           (block then_b ()
+             (= (tv val) (h.cons x x))
+             (jump mid_b))
+           (block mid_b ()
+             (jump join_b))
+           (block else_b ()
+             (jump join_b))
+           (block join_b ()
+             (ret tv))))"
+        nil (list "dom" "tv" "def"))
+      (list "verify" "neg-sibling-dom-euler-else"
+        "(air-module m (func f ((c b1) (x val)) -> (val) (attrs (effects alloc move hp) (caps))
+           (block entry ((c b1) (x val))
+             (br c then_b else_b))
+           (block then_b ()
+             (= (tv val) (h.cons x x))
+             (jump mid_b))
+           (block mid_b ()
+             (jump join_b))
+           (block else_b ()
+             (ret tv))
+           (block join_b ()
+             (ret x))))"
+        nil (list "dom" "tv" "def"))
 
       ;; 14-15: GC Rule P1
       (list "verify" "neg-p1-addr-across-call"

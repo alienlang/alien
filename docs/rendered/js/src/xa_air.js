@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 293 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 298 fns, 0 structs | 0 effectful]
 // effects: pmap=3
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -50,6 +50,13 @@ function al_vec_ref(v, i) { // negative i counts from the end; out of range is a
   const k = i < 0 ? v.length + al_idx(i) : al_idx(i);
   if (k < 0 || k >= v.length) throw new Error("Index out of bounds");
   return (v instanceof Uint8Array || v instanceof Int32Array) ? BigInt(v[k]) : v[k]; // integer-typed arrays hold Numbers: widen to BigInt
+}
+function al_map_fold(fn, init, m) { // unordered fold calling fn(acc, k, v) for each entry
+  if (typeof fn !== "function") throw new TypeError("map-fold: expected function");
+  if (!(m instanceof Map)) throw new TypeError("map-fold: expected map");
+  let acc = init;
+  for (const [k, v] of m.entries()) acc = fn(acc, k, v);
+  return acc;
 }
 function al_div(a, b) { // integers (BigInt): floored division (rounds toward -infinity); f64: true division; mixing is an error
   if (typeof a === "bigint" && typeof b === "bigint") {
@@ -2494,9 +2501,19 @@ function xaAirVSetUnion(m1, m2, orderedKeys) {
   }
 }
 
-/** True when every key of the non-empty map `m1` is a key of the map `m2` (one native unsorted merge). */
+/** True when every key of map `m1` is a key of map `m2` (zero-alloc scan with cardinality fast-reject). */
 function xaAirVSetKeysSubP(m1, m2) {
-  return (al_eq(m1, m2) || al_bool((al_len(mapMerge(m2, m1)) === al_len(m2))));
+  if (al_eq(m1, m2)) {
+    return true;
+  } else if (((m1 === null) || (al_len(m1) === 0n))) {
+    return true;
+  } else if (((m2 === null) || (al_len(m1) > al_len(m2)))) {
+    return null;
+  } else {
+    return al_map_fold(((ok, k, _v) => {
+      return (al_truthy(ok) ? al_bool(m2.has(k)) : null);
+    }), true, m1);
+  }
 }
 
 /** Retains keys present in both maps while keeping values from the first map. */
@@ -4000,12 +4017,78 @@ function xaAirVComputeIdomLoop(rpo, predsM, idom, rpoNum) {
   }
 }
 
-/** Tests whether block a dominates block b by walking idom links toward the entry block. */
+/** Populates dominator-tree children adjacency lists `kids[p]` for blocks `k..nb-1` from `idom`. */
+// local
+/** @param {bigint} k @param {bigint} nb @param {readonly unknown[]} kids @unique kids: !vec, -> !vec @returns {readonly unknown[]} */
+function xaAirVDomKids(idom, k, nb, kids) {
+  if ((k >= nb)) {
+    return kids;
+  } else {
+    const p = xaSbGetVal(k, idom);
+    return xaAirVDomKids(idom, al_wrap((k + 1n)), nb, (
+      (numberp(p) && (p >= 0n) && (p < nb) && (!(p === k)))
+        ? vecSet(kids, p, cons(k, al_vec_ref(kids, p)))
+        : kids
+    ));
+  }
+}
+
+/** Prepends dominator-tree child block IDs `cs` onto explicit DFS stack `stk`. */
+// local
+function xaAirVDomDfsPush(cs, stk) {
+  if ((cs === null)) {
+    return stk;
+  } else {
+    return xaAirVDomDfsPush(tail(cs), cons(head(cs), stk));
+  }
+}
+
+/** Iterative Euler-tour DFS over dominator tree `kids`, filling flat `!i64-vec` entry/exit timestamps `(tin . tout)`. */
+// local
+/** @param {readonly unknown[]} kids @param {bigint[]} tin @param {bigint[]} tout @param {bigint} tm @unique tin: !i64-vec, tout: !i64-vec */
+function xaAirVDomDfs(stk, kids, tin, tout, tm) {
+  if ((stk === null)) {
+    return cons(tin, tout);
+  } else {
+    const x = head(stk);
+    const rest = tail(stk);
+    if ((x < 0n)) {
+      return xaAirVDomDfs(rest, kids, tin, i64VecSet(tout, al_wrap((-1n - x)), tm), tm);
+    } else if ((al_vec_ref(tin, x) >= 0n)) {
+      return xaAirVDomDfs(rest, kids, tin, tout, tm);
+    } else {
+      return xaAirVDomDfs(xaAirVDomDfsPush(al_vec_ref(kids, x), cons(al_wrap((-1n - x)), rest)), kids, i64VecSet(tin, x, tm), tout, al_wrap((tm + 1n)));
+    }
+  }
+}
+
+/** Builds O(1) dominance Euler-tour `(tin . tout)` tables from `idom` for `nb` blocks in O(nb) time. */
+/** @param {bigint} nb */
+function xaAirVDomEuler(idom, nb) {
+  const kids = xaAirVDomKids(idom, 1n, nb, xaAirMkVecFill(nb, null));
+  return xaAirVDomDfs([0n], kids, new Array(al_idx(nb)).fill(-1n), new Array(al_idx(nb)).fill(-1n), 0n);
+}
+
+/** Tests whether block a dominates block b in O(1) via Euler `(tin . tout)` or by walking `idom` links toward entry. */
 function xaAirVDomP(a, b, idom) {
   if ((a === b)) {
     return true;
   } else if ((b === 0n)) {
     return null;
+  } else if (pairp(idom)) {
+    const tin = head(idom);
+    const tout = tail(idom);
+    const nb = al_len(tin);
+    if (((a < 0n) || (a >= nb) || (b < 0n) || (b >= nb))) {
+      return null;
+    } else {
+      const ta = al_vec_ref(tin, a);
+      const tb = al_vec_ref(tin, b);
+      return (
+        al_bool((ta >= 0n)) &&
+        (al_bool((tb >= 0n)) && (al_bool((ta <= tb)) && al_bool((tb < al_vec_ref(tout, a)))))
+      );
+    }
   } else {
     const p = xaSbGetVal(b, idom);
     if ((p === null)) {
@@ -4059,8 +4142,10 @@ function xaAirVCheckDomInsts(insts, i, n, b, reachableP, valtbl, idom, fnName, b
   }
 }
 
-/** Checks SSA dominance across all blocks and rejects orphan handler blocks untargeted by reachable h.catch.enter. */
-function xaAirVCheckDomBlks(blocks, b, nb, rpoNum, valtbl, idom, htargetsM, fnName, errs) {
+/** Checks SSA dominance across blocks `b..nb-1` using `dom` (Euler `(tin . tout)` or `idom` map) and rejects orphan handlers. */
+// local
+/** @param {bigint} b @param {bigint} nb */
+function xaAirVCheckDomBlksLoop(blocks, b, nb, rpoNum, valtbl, dom, htargetsM, fnName, errs) {
   if ((b >= nb)) {
     return errs;
   } else {
@@ -4075,15 +4160,21 @@ function xaAirVCheckDomBlks(blocks, b, nb, rpoNum, valtbl, idom, htargetsM, fnNa
         ? xaAirVPushErr(errs, fnName, bname, null, "Orphan handler block not targeted by any reachable h.catch.enter")
         : errs
     );
-    const e1 = xaAirVCheckDomInsts(insts, 0n, n, b, reachableP, valtbl, idom, fnName, bname, e0);
+    const e1 = xaAirVCheckDomInsts(insts, 0n, n, b, reachableP, valtbl, dom, fnName, bname, e0);
     const term = xaAirBlkTerm(blk);
     const e2 = (
       (term === null)
         ? e1
-        : xaAirVCheckVarDom(xaAirVTermVars(term), b, n, reachableP, valtbl, idom, fnName, bname, xaAirTermSrc(term), e1)
+        : xaAirVCheckVarDom(xaAirVTermVars(term), b, n, reachableP, valtbl, dom, fnName, bname, xaAirTermSrc(term), e1)
     );
-    return xaAirVCheckDomBlks(blocks, al_wrap((b + 1n)), nb, rpoNum, valtbl, idom, htargetsM, fnName, e2);
+    return xaAirVCheckDomBlksLoop(blocks, al_wrap((b + 1n)), nb, rpoNum, valtbl, dom, htargetsM, fnName, e2);
   }
+}
+
+/** Checks SSA dominance across all blocks (precomputing O(1) Euler `(tin . tout)` when `nb > 4`) and rejects orphan handlers. */
+function xaAirVCheckDomBlks(blocks, b, nb, rpoNum, valtbl, idom, htargetsM, fnName, errs) {
+  const dom = (((nb > 4n) && mapp(idom)) ? xaAirVDomEuler(idom, nb) : idom);
+  return xaAirVCheckDomBlksLoop(blocks, b, nb, rpoNum, valtbl, dom, htargetsM, fnName, errs);
 }
 
 /** Enforces that edges into a unique block param pass a single-use, non-constant unique variable. */

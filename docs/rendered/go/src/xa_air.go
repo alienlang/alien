@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 293 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 298 fns, 0 structs | 0 effectful]
 // effects: pmap=3
 package alien
 
@@ -163,6 +163,13 @@ func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
 func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
+func alMapFold[A any, K comparable, V any](fn func(A, K, V) A, init A, m map[K]V) A {
+	acc := init
+	for k, v := range m {
+		acc = fn(acc, k, v)
+	}
+	return acc
+}
 func alPut(m any, k, v any) any {
 	if mp, ok := m.(map[any]any); ok {
 		out := make(map[any]any, len(mp)+1)
@@ -2558,9 +2565,19 @@ func xaAirVSetUnion(m1 any, m2 any, orderedKeys any) any {
 	}
 }
 
-// True when every key of the non-empty map `m1` is a key of the map `m2` (one native unsorted merge).
+// True when every key of map `m1` is a key of map `m2` (zero-alloc scan with cardinality fast-reject).
 func xaAirVSetKeysSubP(m1 any, m2 any) any {
-	return (alEq(m1, m2) || (alLen(mapMerge(m2, m1)) == alLen(m2)))
+	if alEq(m1, m2) {
+		return true
+	} else if ((m1 == nil) || (alLen(m1) == 0)) {
+		return true
+	} else if ((m2 == nil) || (alLen(m1) > alLen(m2))) {
+		return nil
+	} else {
+		return alMapFold(func(ok any, k any, _v any) any {
+			return alAnd(ok, func() any { return alHas(m2, k) })
+		}, true, m1)
+	}
 }
 
 // Retains keys present in both maps while keeping values from the first map.
@@ -4158,12 +4175,81 @@ func xaAirVComputeIdomLoop(rpo any, predsM any, idom any, rpoNum any) any {
 	}
 }
 
-// Tests whether block a dominates block b by walking idom links toward the entry block.
+// Populates dominator-tree children adjacency lists `kids[p]` for blocks `k..nb-1` from `idom`.
+// local
+// !unique: kids: !vec, -> !vec
+func xaAirVDomKids(idom any, k int64, nb int64, kids []any) []any {
+	if (k >= nb) {
+		return kids
+	} else {
+		p := xaSbGetVal(k, idom)
+		return xaAirVDomKids(
+			idom,
+			alWrap((k + 1)),
+			nb,
+			func() any { if (numberp(p) && (p >= 0) && (p < nb) && (!(p == k))) { return vecSet(kids, p, alCons(k, alVecRef(kids, p))) }; return kids }(),
+		)
+	}
+}
+
+// Prepends dominator-tree child block IDs `cs` onto explicit DFS stack `stk`.
+// local
+func xaAirVDomDfsPush(cs any, stk any) any {
+	if (cs == nil) {
+		return stk
+	} else {
+		return xaAirVDomDfsPush(alTail(cs), alCons(alHead(cs), stk))
+	}
+}
+
+// Iterative Euler-tour DFS over dominator tree `kids`, filling flat `!i64-vec` entry/exit timestamps `(tin . tout)`.
+// local
+// !unique: tin: !i64-vec, tout: !i64-vec
+func xaAirVDomDfs(stk any, kids []any, tin []int64, tout []int64, tm int64) any {
+	if (stk == nil) {
+		return alCons(tin, tout)
+	} else {
+		x := alHead(stk)
+		rest := alTail(stk)
+		if (x < 0) {
+			return xaAirVDomDfs(rest, kids, tin, i64VecSet(tout, alWrap((-1 - x)), tm), tm)
+		} else if (alVecRef(tin, x) >= 0) {
+			return xaAirVDomDfs(rest, kids, tin, tout, tm)
+		} else {
+			return xaAirVDomDfs(
+				xaAirVDomDfsPush(alVecRef(kids, x), alCons(alWrap((-1 - x)), rest)),
+				kids,
+				i64VecSet(tin, x, tm),
+				tout,
+				alWrap((tm + 1)),
+			)
+		}
+	}
+}
+
+// Builds O(1) dominance Euler-tour `(tin . tout)` tables from `idom` for `nb` blocks in O(nb) time.
+func xaAirVDomEuler(idom any, nb int64) any {
+	kids := xaAirVDomKids(idom, 1, nb, xaAirMkVecFill(nb, nil))
+	return xaAirVDomDfs([]any{0}, kids, i64VecMake(nb, -1), i64VecMake(nb, -1), 0)
+}
+
+// Tests whether block a dominates block b in O(1) via Euler `(tin . tout)` or by walking `idom` links toward entry.
 func xaAirVDomP(a any, b any, idom any) any {
 	if (a == b) {
 		return true
 	} else if (b == 0) {
 		return nil
+	} else if pairp(idom) {
+		tin := alHead(idom)
+		tout := alTail(idom)
+		nb := alLen(tin)
+		if ((a < 0) || (a >= nb) || (b < 0) || (b >= nb)) {
+			return nil
+		} else {
+			ta := alVecRef(tin, a)
+			tb := alVecRef(tin, b)
+			return ((ta >= 0) && (tb >= 0) && (ta <= tb) && (tb < alVecRef(tout, a)))
+		}
 	} else {
 		p := xaSbGetVal(b, idom)
 		if (p == nil) {
@@ -4253,8 +4339,9 @@ func xaAirVCheckDomInsts(insts any, i any, n any, b any, reachableP any, valtbl 
 	}
 }
 
-// Checks SSA dominance across all blocks and rejects orphan handler blocks untargeted by reachable h.catch.enter.
-func xaAirVCheckDomBlks(blocks any, b any, nb any, rpoNum any, valtbl any, idom any, htargetsM any, fnName any, errs any) any {
+// Checks SSA dominance across blocks `b..nb-1` using `dom` (Euler `(tin . tout)` or `idom` map) and rejects orphan handlers.
+// local
+func xaAirVCheckDomBlksLoop(blocks any, b int64, nb int64, rpoNum any, valtbl any, dom any, htargetsM any, fnName any, errs any) any {
 	if (b >= nb) {
 		return errs
 	} else {
@@ -4277,7 +4364,7 @@ func xaAirVCheckDomBlks(blocks any, b any, nb any, rpoNum any, valtbl any, idom 
 				return errs
 			}
 		}()
-		e1 := xaAirVCheckDomInsts(insts, 0, n, b, reachableP, valtbl, idom, fnName, bname, e0)
+		e1 := xaAirVCheckDomInsts(insts, 0, n, b, reachableP, valtbl, dom, fnName, bname, e0)
 		term := xaAirBlkTerm(blk)
 		e2 := func() any {
 			if (term == nil) {
@@ -4289,7 +4376,7 @@ func xaAirVCheckDomBlks(blocks any, b any, nb any, rpoNum any, valtbl any, idom 
 					n,
 					reachableP,
 					valtbl,
-					idom,
+					dom,
 					fnName,
 					bname,
 					xaAirTermSrc(term),
@@ -4297,8 +4384,14 @@ func xaAirVCheckDomBlks(blocks any, b any, nb any, rpoNum any, valtbl any, idom 
 				)
 			}
 		}()
-		return xaAirVCheckDomBlks(blocks, alWrap((b + 1)), nb, rpoNum, valtbl, idom, htargetsM, fnName, e2)
+		return xaAirVCheckDomBlksLoop(blocks, alWrap((b + 1)), nb, rpoNum, valtbl, dom, htargetsM, fnName, e2)
 	}
+}
+
+// Checks SSA dominance across all blocks (precomputing O(1) Euler `(tin . tout)` when `nb > 4`) and rejects orphan handlers.
+func xaAirVCheckDomBlks(blocks any, b any, nb any, rpoNum any, valtbl any, idom any, htargetsM any, fnName any, errs any) any {
+	dom := func() any { if ((nb > 4) && mapp(idom)) { return xaAirVDomEuler(idom, nb) }; return idom }()
+	return xaAirVCheckDomBlksLoop(blocks, b, nb, rpoNum, valtbl, dom, htargetsM, fnName, errs)
 }
 
 // Enforces that edges into a unique block param pass a single-use, non-constant unique variable.

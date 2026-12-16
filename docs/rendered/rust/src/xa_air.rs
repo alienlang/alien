@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 293 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 298 fns, 0 structs | 0 effectful]
 // effects: pmap=3
 // Alien `int` is an exact integer; this Rust view spells it i128 (AlienInt): int arithmetic is checked and
 // panics past the i128 range, and an integer literal outside it is a compile error.
@@ -2376,9 +2376,19 @@ pub fn xa_air_v_set_union(m1: Val, m2: Val, ordered_keys: Val) -> Val {
     }
 }
 
-/// True when every key of the non-empty map `m1` is a key of the map `m2` (one native unsorted merge).
+/// True when every key of map `m1` is a key of map `m2` (zero-alloc scan with cardinality fast-reject).
 pub fn xa_air_v_set_keys_sub_p(m1: Val, m2: Val) -> Val {
-    (al_eq(m1, m2) || ((map_merge(m2, m1)).len() == m2.len()))
+    if al_eq(m1, m2) {
+        true
+    } else if (m1.is_none() || (m1.len() == 0)) {
+        true
+    } else if (m2.is_none() || (m1.len() > m2.len())) {
+        None
+    } else {
+        al_map_fold((|ok, k, _v| {
+            (if al_truthy(&(ok)) { m2.contains_key(k) } else { None })
+        }), true, m1)
+    }
 }
 
 /// Retains keys present in both maps while keeping values from the first map.
@@ -3886,12 +3896,74 @@ pub fn xa_air_v_compute_idom_loop(rpo: Val, preds_m: Val, idom: Val, rpo_num: Va
     }
 }
 
-/// Tests whether block a dominates block b by walking idom links toward the entry block.
+/// Populates dominator-tree children adjacency lists `kids[p]` for blocks `k..nb-1` from `idom`.
+// local
+// !unique: kids: !vec, -> !vec
+fn xa_air_v_dom_kids(idom: Val, k: i64, nb: i64, kids: Vec<Val>) -> Vec<Val> {
+    if (k >= nb) {
+        kids
+    } else {
+        let p = xa_sb_get_val(k, idom);
+        xa_air_v_dom_kids(idom, al_wrap((k + 1)), nb, if (numberp(p) && (p >= 0) && (p < nb) && (!(p == k))) {
+            vec_set(kids, p, cons(k, al_vec_ref(kids, p)))
+        } else {
+            kids
+        })
+    }
+}
+
+/// Prepends dominator-tree child block IDs `cs` onto explicit DFS stack `stk`.
+// local
+fn xa_air_v_dom_dfs_push(cs: Val, stk: Val) -> Val {
+    if cs.is_none() {
+        stk
+    } else {
+        xa_air_v_dom_dfs_push(tail(cs), cons(head(cs), stk))
+    }
+}
+
+/// Iterative Euler-tour DFS over dominator tree `kids`, filling flat `!i64-vec` entry/exit timestamps `(tin . tout)`.
+// local
+// !unique: tin: !i64-vec, tout: !i64-vec
+fn xa_air_v_dom_dfs(stk: Val, kids: Vec<Val>, tin: Vec<i64>, tout: Vec<i64>, tm: i64) -> Val {
+    if stk.is_none() {
+        cons(tin, tout)
+    } else {
+        let x = head(stk);
+        let rest = tail(stk);
+        if (x < 0) {
+            xa_air_v_dom_dfs(rest, kids, tin, i64_vec_set(tout, al_wrap((-1 - x)), tm), tm)
+        } else if (al_vec_ref(tin, x) >= 0) {
+            xa_air_v_dom_dfs(rest, kids, tin, tout, tm)
+        } else {
+            xa_air_v_dom_dfs(xa_air_v_dom_dfs_push(al_vec_ref(kids, x), cons(al_wrap((-1 - x)), rest)), kids, i64_vec_set(tin, x, tm), tout, al_wrap((tm + 1)))
+        }
+    }
+}
+
+/// Builds O(1) dominance Euler-tour `(tin . tout)` tables from `idom` for `nb` blocks in O(nb) time.
+pub fn xa_air_v_dom_euler(idom: Val, nb: i64) -> Val {
+    let kids = xa_air_v_dom_kids(idom, 1, nb, xa_air_mk_vec_fill(nb, None));
+    xa_air_v_dom_dfs(vec![0], kids, vec![-1; (nb) as usize], vec![-1; (nb) as usize], 0)
+}
+
+/// Tests whether block a dominates block b in O(1) via Euler `(tin . tout)` or by walking `idom` links toward entry.
 pub fn xa_air_v_dom_p(a: Val, b: Val, idom: Val) -> Val {
     if (a == b) {
         true
     } else if (b == 0) {
         None
+    } else if pairp(idom) {
+        let tin = head(idom);
+        let tout = tail(idom);
+        let nb = tin.len();
+        if ((a < 0) || (a >= nb) || (b < 0) || (b >= nb)) {
+            None
+        } else {
+            let ta = al_vec_ref(tin, a);
+            let tb = al_vec_ref(tin, b);
+            ((ta >= 0) && ((tb >= 0) && ((ta <= tb) && (tb < al_vec_ref(tout, a)))))
+        }
     } else {
         let p = xa_sb_get_val(b, idom);
         if p.is_none() {
@@ -3945,8 +4017,9 @@ pub fn xa_air_v_check_dom_insts(insts: Val, i: Val, n: Val, b: Val, reachable_p:
     }
 }
 
-/// Checks SSA dominance across all blocks and rejects orphan handler blocks untargeted by reachable h.catch.enter.
-pub fn xa_air_v_check_dom_blks(blocks: Val, b: Val, nb: Val, rpo_num: Val, valtbl: Val, idom: Val, htargets_m: Val, fn_name: Val, errs: Val) -> Val {
+/// Checks SSA dominance across blocks `b..nb-1` using `dom` (Euler `(tin . tout)` or `idom` map) and rejects orphan handlers.
+// local
+fn xa_air_v_check_dom_blks_loop(blocks: Val, b: i64, nb: i64, rpo_num: Val, valtbl: Val, dom: Val, htargets_m: Val, fn_name: Val, errs: Val) -> Val {
     if (b >= nb) {
         errs
     } else {
@@ -3961,15 +4034,21 @@ pub fn xa_air_v_check_dom_blks(blocks: Val, b: Val, nb: Val, rpo_num: Val, valtb
         } else {
             errs
         };
-        let e1 = xa_air_v_check_dom_insts(insts, 0, n, b, reachable_p, valtbl, idom, fn_name, bname, e0);
+        let e1 = xa_air_v_check_dom_insts(insts, 0, n, b, reachable_p, valtbl, dom, fn_name, bname, e0);
         let term = xa_air_blk_term(blk);
         let e2 = if term.is_none() {
             e1
         } else {
-            xa_air_v_check_var_dom(xa_air_v_term_vars(term), b, n, reachable_p, valtbl, idom, fn_name, bname, xa_air_term_src(term), e1)
+            xa_air_v_check_var_dom(xa_air_v_term_vars(term), b, n, reachable_p, valtbl, dom, fn_name, bname, xa_air_term_src(term), e1)
         };
-        xa_air_v_check_dom_blks(blocks, al_wrap((b + 1)), nb, rpo_num, valtbl, idom, htargets_m, fn_name, e2)
+        xa_air_v_check_dom_blks_loop(blocks, al_wrap((b + 1)), nb, rpo_num, valtbl, dom, htargets_m, fn_name, e2)
     }
+}
+
+/// Checks SSA dominance across all blocks (precomputing O(1) Euler `(tin . tout)` when `nb > 4`) and rejects orphan handlers.
+pub fn xa_air_v_check_dom_blks(blocks: Val, b: Val, nb: Val, rpo_num: Val, valtbl: Val, idom: Val, htargets_m: Val, fn_name: Val, errs: Val) -> Val {
+    let dom = (if ((nb > 4) && mapp(idom)) { xa_air_v_dom_euler(idom, nb) } else { idom });
+    xa_air_v_check_dom_blks_loop(blocks, b, nb, rpo_num, valtbl, dom, htargets_m, fn_name, errs)
 }
 
 /// Enforces that edges into a unique block param pass a single-use, non-constant unique variable.

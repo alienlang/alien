@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 158 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 178 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_euv_sym_in_list_p/2, xa_euv_bnds_has_p/2, xa_euv_push_letstar/4, xa_euv_loop/2, xa_exprs_use_var_p/2, xa_o2_ord_push_letstar/3, xa_o2_collect_rhss/2, xa_o2_inline_banned_head_p/1, xa_o2_inline_ast_loop/6, xa_o2_inline_shadow_idx/3, xa_o2_inline_ast_shadow/8, xa_o2_cc_inc/2, xa_o2_cc_get/2, xa_o2_cc_scan/4, xa_o2_cc_defuns/3, xa_o2_is_var_p/2, xa_o2_slice_call_p/1, xa_o2_simple_imm_p/5, xa_o2_imm_name/1, xa_o2_any_shad_p/4, xa_o2_sc_add_one/2, xa_o2_sc_add_list/2, xa_o2_sc_all_syms_p/1, xa_o2_sc_let_bnds_ok_p/1, xa_o2_sc_seq_comb/2, xa_o2_sc_br_comb/2, xa_o2_sc_seq/11, xa_o2_sc_cond/8, xa_o2_sc_case_cls/10, xa_o2_sc_letstar/10, xa_o2_sc_consumer_p/5, xa_o2_sc_consumer/9, xa_o2_sc_eval/8, xa_o2_sc_form/9, xa_o2_sc_cont/6, xa_o2_srw_list/7, xa_o2_srw_clauses/7, xa_o2_srw_letstar/8, xa_o2_srw_eval/7, xa_o2_srw_consumer/8, xa_o2_srw_form/9, xa_o2_srw_cont/6, xa_o2_is_false_lit_p/1, xa_o2_pure_atom_p/1, xa_o2_pure_atom_lex_p/2, xa_o2_all_pure_lex_p/2, xa_o2_fixnum_lit_p/1, xa_o2_not_call_arg/2, xa_o2_is_true_lit_p/2, xa_o2_simplify_if/4, xa_o2_simplify_fx2/5, xa_o2_simplify_sra/5, xa_o2_const_atom_p/1, xa_o2_shadowed_p/2, xa_o2_bshad_put/2, xa_o2_bshad_names/2, xa_o2_bshad_bnds/2, xa_o2_bshad_fns/2, xa_o2_bshad_loop/2, xa_o2_slice_call_sh/3, xa_o2_simplify_slice_call/5, xa_o2_eq_sym_q/1, xa_o2_const_eq_key/2, xa_o2_simplify_eq/4, xa_o2_simplify_and_loop/3, xa_o2_simplify_and/2, xa_o2_simplify_or_loop/3, xa_o2_simplify_or/2, xa_o2_case_datum_key/1, xa_o2_case_datums_match/2, xa_o2_case_find_loop/2, xa_o2_simplify_case/4, xa_o2_simplify_call/3, xa_o2_simplify_call_core/3, xa_o2_simplify_mvlet/3, xa_o2_let_other_binds_p/4, xa_o2_trapfree_op_p/2, xa_o2_trapfree_pure_p/2, xa_o2_funs_pure_raw_p/5, xa_o2_tf_typ_match_p/4, xa_o2_raw_i64_struct_p/2, xa_o2_raw_i64_ctor_body_p/3, xa_o2_sfenv_init_params/5, xa_o2_sfenv_shadow/2, xa_o2_sf_len_op_p/1, xa_o2_sf_fx_op_p/2, xa_o2_sf_small_int_bi_p/2, xa_o2_sf_cond_exprs/5, xa_o2_sf_eval/6, xa_o2_sf_cont/3, xa_o2_strict_fixnum_p/7, xa_o2_tf_args_match_p/8, xa_o2_tf_fx_op_p/2, xa_o2_tf_len_typ_p/2, xa_o2_tf_safe_bi_p/9, xa_o2_tf_all_fixnum_p/7, xa_o2_tf_cond_kw_p/4, xa_o2_tf_push_xs/5, xa_o2_tf_push_cond/7, xa_o2_tf_push_case/5, xa_o2_tf_bind_let/13, xa_o2_tf_push_letstar/10, xa_o2_tf_loop/8, xa_o2_tf_pure_in_p/6, xa_o2_cse_raw_struct_p/2, xa_o2_cse_boxed_struct_or_adt_p/2, xa_o2_ctx_hasraw_p/1, xa_o2_cse_bi1_p/1, xa_o2_cse_bi2_p/5, xa_o2_cse_op_ok_p/7, xa_o2_cse_args_info/7, xa_o2_cse_other_binds_p/4, xa_o2_cse_any_shad_p/2, xa_o2_cse_push_letstar/5, xa_o2_cse_occurs_loop/3, xa_o2_cse_rw_list/6, xa_o2_cse_rw_clauses/6, xa_o2_cse_rw_letstar/7, xa_o2_cse_rw_eval/6, xa_o2_cse_rw_form/8, xa_o2_cse_rw_cont/5, xa_o2_try_cse_in/11, xa_o2_copy_prop_rhs_p/6, xa_o2_special_head_p/1, xa_o2_copy_prop_sym_name/1, xa_o2_fn_uniq_names/4, xa_o2_uniq_param_names/3, xa_uq_wrap_p/1, xa_o2_uniq_bnds_add/2, xa_o2_uniq_binders_loop/2, xa_o2_uniq_sym_p/2, xa_o2_var_not_bound_loop/2, xa_o2_var_not_bound_in_p/2, xa_o2_subst_list/5, xa_o2_subst_clauses/5, xa_o2_subst_letstar/6, xa_o2_subst_eval/5, xa_o2_noncall_head_p/1, xa_o2_subst_form/7, xa_o2_subst_cont/4, xa_o2_subst_exprs/3, xa_o2_bnd_names_has_p/2, xa_o2_try_copy_prop_let/9, xa_o2_try_copy_prop_letstar/7, xa_o2_all_trapfree_pure_rhss_p/2, xa_o2_try_sink_slice/7, xa_tr_bimpl_chead/1, xa_tr_impl_any_meta/2, xa_typ_scalar_pred_fact/2, xa_typ_pred_refine_fact/2, xa_gtyp_narrow_pred_num/4, xa_gtyp_narrow_canon/2, xa_gtyp_f64p_kind/2]).
+-export([xa_euv_sym_in_list_p/2, xa_euv_bnds_has_p/2, xa_euv_loop/2, xa_exprs_use_var_p/2, xa_o2_ord_push_letstar/3, xa_o2_collect_rhss/2, xa_o2_inline_banned_head_p/1, xa_o2_inline_ast_loop/6, xa_o2_inline_shadow_idx/3, xa_o2_inline_ast_shadow/8, xa_o2_cc_inc/2, xa_o2_cc_get/2, xa_o2_cc_scan/4, xa_o2_cc_defuns/3, xa_o2_is_var_p/2, xa_o2_slice_call_p/1, xa_o2_simple_imm_p/5, xa_o2_imm_name/1, xa_o2_any_shad_p/4, xa_o2_sc_add_one/2, xa_o2_sc_add_list/2, xa_o2_sc_all_syms_p/1, xa_o2_sc_let_bnds_ok_p/1, xa_o2_sc_seq_comb/2, xa_o2_sc_br_comb/2, xa_o2_sc_seq/11, xa_o2_sc_cond/8, xa_o2_sc_case_cls/10, xa_o2_sc_letstar/10, xa_o2_sc_consumer_p/5, xa_o2_sc_consumer/9, xa_o2_sc_eval/8, xa_o2_sc_form/9, xa_o2_sc_cont/6, xa_o2_srw_list/7, xa_o2_srw_clauses/7, xa_o2_srw_letstar/8, xa_o2_srw_eval/7, xa_o2_srw_consumer/8, xa_o2_srw_form/9, xa_o2_srw_cont/6, xa_o2_is_false_lit_p/1, xa_o2_pure_atom_p/1, xa_o2_pure_atom_lex_p/2, xa_o2_all_pure_lex_p/2, xa_o2_fixnum_lit_p/1, xa_o2_not_call_arg/2, xa_o2_is_true_lit_p/2, xa_o2_simplify_if/4, xa_o2_simplify_fx2/5, xa_o2_simplify_sra/5, xa_o2_const_atom_p/1, xa_o2_shadowed_p/2, xa_o2_bshad_put/2, xa_o2_bshad_names/2, xa_o2_bshad_bnds/2, xa_o2_bshad_fns/2, xa_o2_bshad_loop/2, xa_o2_slice_call_sh/3, xa_o2_simplify_slice_call/5, xa_o2_eq_sym_q/1, xa_o2_const_eq_key/2, xa_o2_simplify_eq/4, xa_o2_simplify_and_loop/3, xa_o2_simplify_and/2, xa_o2_simplify_or_loop/3, xa_o2_simplify_or/2, xa_o2_case_datum_key/1, xa_o2_case_datums_match/2, xa_o2_case_find_loop/2, xa_o2_simplify_case/4, xa_o2_simplify_call/3, xa_o2_simplify_call_core/3, xa_o2_simplify_mvlet/3, xa_o2_let_other_binds_p/4, xa_o2_trapfree_op_p/2, xa_o2_trapfree_pure_p/2, xa_o2_funs_pure_raw_p/5, xa_o2_tf_typ_match_p/4, xa_o2_raw_i64_struct_p/2, xa_o2_raw_i64_ctor_body_p/3, xa_o2_sfenv_init_params/5, xa_o2_sfenv_shadow/2, xa_o2_sf_len_op_p/1, xa_o2_sf_fx_op_p/2, xa_o2_sf_small_int_bi_p/2, xa_o2_sf_cond_exprs/5, xa_o2_sf_eval/6, xa_o2_sf_cont/3, xa_o2_strict_fixnum_p/7, xa_o2_tf_args_match_p/8, xa_o2_tf_fx_op_p/2, xa_o2_tf_len_typ_p/2, xa_o2_tf_safe_bi_p/9, xa_o2_tf_all_fixnum_p/7, xa_o2_tf_cond_kw_p/4, xa_o2_tf_push_xs/5, xa_o2_tf_push_cond/7, xa_o2_tf_push_case/5, xa_o2_tf_bind_let/13, xa_o2_tf_push_letstar/10, xa_o2_tf_loop/8, xa_o2_tf_pure_in_p/6, xa_o2_cse_raw_struct_p/2, xa_o2_cse_boxed_struct_or_adt_p/2, xa_o2_ctx_hasraw_p/1, xa_o2_cse_bi1_p/1, xa_o2_cse_bi2_p/5, xa_o2_cse_op_ok_p/7, xa_o2_cse_args_info/7, xa_o2_cse_other_binds_p/4, xa_o2_cse_any_shad_p/2, xa_o2_cse_push_letstar/5, xa_o2_cse_occurs_loop/3, xa_o2_cse_rw_list/6, xa_o2_cse_rw_clauses/6, xa_o2_cse_rw_letstar/7, xa_o2_cse_rw_eval/6, xa_o2_cse_rw_form/8, xa_o2_cse_rw_cont/5, xa_o2_try_cse_in/11, xa_o2_cse_flat_key/1, xa_o2_fv_add/2, xa_o2_cex_scan/4, xa_o2_letstar_td_cse/6, xa_o2_copy_prop_rhs_p/6, xa_o2_special_head_p/1, xa_o2_copy_prop_sym_name/1, xa_o2_fn_uniq_names/4, xa_o2_uniq_param_names/3, xa_uq_wrap_p/1, xa_o2_uniq_bnds_add/2, xa_o2_uniq_binders_loop/2, xa_o2_uniq_sym_p/2, xa_o2_var_not_bound_loop/2, xa_o2_var_not_bound_in_p/2, xa_o2_subst_list/5, xa_o2_subst_clauses/5, xa_o2_subst_letstar/6, xa_o2_subst_eval/5, xa_o2_noncall_head_p/1, xa_o2_subst_form/7, xa_o2_subst_cont/4, xa_o2_subst_exprs/3, xa_o2_bnd_names_has_p/2, xa_o2_try_copy_prop_let/9, xa_o2_try_copy_prop_letstar/7, xa_o2_all_trapfree_pure_rhss_p/2, xa_o2_try_sink_slice/7, xa_tr_bimpl_chead/1, xa_tr_impl_any_meta/2, xa_typ_scalar_pred_fact/2, xa_typ_pred_refine_fact/2, xa_gtyp_narrow_pred_num/4, xa_gtyp_narrow_canon/2, xa_gtyp_f64p_kind/2]).
 
 %% Checks whether a variable name appears in a binder symbol list (`mv-let`/`lambda`) so shadowing stops search.
 xa_euv_sym_in_list_p(Syms, Vname) ->
@@ -24,19 +24,6 @@ xa_euv_bnds_has_p(Bnds, Vname) ->
             end
     end.
 
-%% Queues `let*` initializer RHSs and body onto the variable-use stack, stopping once a binding shadows `vname`.
-xa_euv_push_letstar(Bnds, Body, Stk, Vname) ->
-    case (Bnds =:= nil orelse Bnds =:= []) of
-        true -> xa_rev_prepend(Body, Stk);
-        false ->
-            B = al_car(Bnds),
-            S1 = al_cons(al_nth(1, B), Stk),
-            case ((is_list(B) andalso B =/= []) andalso (al_str(xa_mac_bnd_var(B)) =:= Vname)) of
-                true -> S1;
-                false -> xa_euv_push_letstar(al_cdr(Bnds), Body, S1, Vname)
-            end
-    end.
-
 %% Lexical-scope-aware explicit-stack scan testing whether `vname` occurs free in any queued expression.
 xa_euv_loop(Stk, Vname) ->
     case (Stk =:= nil orelse Stk =:= []) of
@@ -49,66 +36,82 @@ xa_euv_loop(Stk, Vname) ->
                     true -> true;
                     false -> xa_euv_loop(Rem, Vname)
                 end;
-                false -> case al_null((is_list(Expr) andalso Expr =/= [])) of
-                    true -> xa_euv_loop(Rem, Vname);
-                    false -> Hd = al_car(Expr),
-                    Args = al_cdr(Expr),
-                    case al_null(is_atom(Hd)) of
-                        true -> xa_euv_loop(xa_rev_prepend(Expr, Rem), Vname);
+                false -> case ((is_tuple(Expr) andalso element(1, Expr) =:= al_vec) andalso
+                    (al_len(Expr) =:= 3) andalso
+                    (al_at(Expr, 0) =:= 'xa-euv-ls')) of
+                    true -> Bnds = al_at(Expr, 1),
+                    Body = al_at(Expr, 2),
+                    case (Bnds =:= nil orelse Bnds =:= []) of
+                        true -> xa_euv_loop(xa_rev_prepend(Body, Rem), Vname);
                         false ->
-                            Hn = al_str(Hd),
-                            case ((Hn =:= "quote") orelse (Hn =:= "__xa_vec_lit")) of
-                                true -> xa_euv_loop(Rem, Vname);
-                                false -> case (Hn =:= "let") of
-                                    true -> Bnds = al_car(Args),
-                                    S1 = xa_push_mc_rhss(Bnds, Rem),
-                                    case al_truthy(xa_euv_bnds_has_p(Bnds, Vname)) of
-                                        true -> xa_euv_loop(S1, Vname);
-                                        false -> xa_euv_loop(xa_rev_prepend(al_cdr(Args), S1), Vname)
-                                    end;
-                                    false -> case (Hn =:= "let*") of
-                                        true -> xa_euv_loop(xa_euv_push_letstar(al_car(Args), al_cdr(Args), Rem, Vname), Vname);
-                                        false -> case (Hn =:= "mv-let") of
-                                            true -> S1_1 = al_cons(al_nth(1, Args), Rem),
-                                            case al_truthy(xa_euv_sym_in_list_p(al_car(Args), Vname)) of
-                                                true -> xa_euv_loop(S1_1, Vname);
-                                                false -> xa_euv_loop(xa_rev_prepend(al_cdr(al_cdr(Args)), S1_1), Vname)
-                                            end;
-                                            false -> case (Hn =:= "lambda") of
-                                                true -> case al_truthy(xa_euv_sym_in_list_p(al_car(Args), Vname)) of
-                                                    true -> xa_euv_loop(Rem, Vname);
-                                                    false -> xa_euv_loop(xa_rev_prepend(al_cdr(Args), Rem), Vname)
+                            B = al_car(Bnds),
+                            Rhs = al_nth(1, B),
+                            case ((is_list(B) andalso B =/= []) andalso (al_str(xa_mac_bnd_var(B)) =:= Vname)) of
+                                true -> xa_euv_loop(al_cons(Rhs, Rem), Vname);
+                                false -> xa_euv_loop([Rhs | al_cons(al_vec(['xa-euv-ls', al_cdr(Bnds), Body]), Rem)], Vname)
+                            end
+                    end;
+                    false -> case al_null((is_list(Expr) andalso Expr =/= [])) of
+                        true -> xa_euv_loop(Rem, Vname);
+                        false -> Hd = al_car(Expr),
+                        Args = al_cdr(Expr),
+                        case al_null(is_atom(Hd)) of
+                            true -> xa_euv_loop(xa_rev_prepend(Expr, Rem), Vname);
+                            false ->
+                                Hn = al_str(Hd),
+                                case ((Hn =:= "quote") orelse (Hn =:= "__xa_vec_lit")) of
+                                    true -> xa_euv_loop(Rem, Vname);
+                                    false -> case (Hn =:= "let") of
+                                        true -> Bnds_1 = al_car(Args),
+                                        S1 = xa_push_mc_rhss(Bnds_1, Rem),
+                                        case al_truthy(xa_euv_bnds_has_p(Bnds_1, Vname)) of
+                                            true -> xa_euv_loop(S1, Vname);
+                                            false -> xa_euv_loop(xa_rev_prepend(al_cdr(Args), S1), Vname)
+                                        end;
+                                        false -> case (Hn =:= "let*") of
+                                            true -> xa_euv_loop(al_cons(al_vec(['xa-euv-ls', al_car(Args), al_cdr(Args)]), Rem), Vname);
+                                            false -> case (Hn =:= "mv-let") of
+                                                true -> S1_1 = al_cons(al_nth(1, Args), Rem),
+                                                case al_truthy(xa_euv_sym_in_list_p(al_car(Args), Vname)) of
+                                                    true -> xa_euv_loop(S1_1, Vname);
+                                                    false -> xa_euv_loop(xa_rev_prepend(al_cdr(al_cdr(Args)), S1_1), Vname)
                                                 end;
-                                                false -> case (Hn =:= "case") of
-                                                    true -> xa_euv_loop(al_cons(al_car(Args), xa_ref_scan_push_case(al_cdr(Args), Rem)), Vname);
-                                                    false -> case (Hn =:= "cond") of
-                                                        true -> xa_euv_loop(xa_leaf_cond_push(Args, Rem), Vname);
-                                                        false -> case (Hn =:= "__xa_setq") of
-                                                            true -> case (al_str(al_car(Args)) =:= Vname) of
-                                                                true -> true;
-                                                                false -> xa_euv_loop(al_cons(al_nth(1, Args), Rem), Vname)
-                                                            end;
-                                                            false -> case (Hn =:= "__xa_uniq") of
-                                                                true -> xa_euv_loop(
-                                                                    case al_pairp(al_cdr(Args)) of
-                                                                        true -> al_cons(al_nth(1, Args), Rem);
-                                                                        false -> Rem
-                                                                    end,
-                                                                    Vname
-                                                                );
-                                                                false -> case ((Hn =:= "if") orelse
-                                                                    (Hn =:= "and") orelse
-                                                                    (Hn =:= "or") orelse
-                                                                    (Hn =:= "progn") orelse
-                                                                    (Hn =:= "__xa_while") orelse
-                                                                    (Hn =:= "catch-return") orelse
-                                                                    (Hn =:= "return-val") orelse
-                                                                    (Hn =:= "values") orelse
-                                                                    (Hn =:= "with-arena")) of
-                                                                    true -> xa_euv_loop(xa_rev_prepend(Args, Rem), Vname);
-                                                                    false -> case (Hn =:= Vname) of
-                                                                        true -> true;
-                                                                        false -> xa_euv_loop(xa_rev_prepend(Args, Rem), Vname)
+                                                false -> case (Hn =:= "lambda") of
+                                                    true -> case al_truthy(xa_euv_sym_in_list_p(al_car(Args), Vname)) of
+                                                        true -> xa_euv_loop(Rem, Vname);
+                                                        false -> xa_euv_loop(xa_rev_prepend(al_cdr(Args), Rem), Vname)
+                                                    end;
+                                                    false -> case (Hn =:= "case") of
+                                                        true -> xa_euv_loop(al_cons(al_car(Args), xa_ref_scan_push_case(al_cdr(Args), Rem)), Vname);
+                                                        false -> case (Hn =:= "cond") of
+                                                            true -> xa_euv_loop(xa_leaf_cond_push(Args, Rem), Vname);
+                                                            false -> case (Hn =:= "__xa_setq") of
+                                                                true -> case (al_str(al_car(Args)) =:= Vname) of
+                                                                    true -> true;
+                                                                    false -> xa_euv_loop(al_cons(al_nth(1, Args), Rem), Vname)
+                                                                end;
+                                                                false -> case (Hn =:= "__xa_uniq") of
+                                                                    true -> xa_euv_loop(
+                                                                        case al_pairp(al_cdr(Args)) of
+                                                                            true -> al_cons(al_nth(1, Args), Rem);
+                                                                            false -> Rem
+                                                                        end,
+                                                                        Vname
+                                                                    );
+                                                                    false -> case ((Hn =:= "if") orelse
+                                                                        (Hn =:= "and") orelse
+                                                                        (Hn =:= "or") orelse
+                                                                        (Hn =:= "progn") orelse
+                                                                        (Hn =:= "__xa_while") orelse
+                                                                        (Hn =:= "catch-return") orelse
+                                                                        (Hn =:= "return-val") orelse
+                                                                        (Hn =:= "values") orelse
+                                                                        (Hn =:= "with-arena")) of
+                                                                        true -> xa_euv_loop(xa_rev_prepend(Args, Rem), Vname);
+                                                                        false -> case (Hn =:= Vname) of
+                                                                            true -> true;
+                                                                            false -> xa_euv_loop(xa_rev_prepend(Args, Rem), Vname)
+                                                                        end
                                                                     end
                                                                 end
                                                             end
@@ -119,7 +122,7 @@ xa_euv_loop(Stk, Vname) ->
                                         end
                                     end
                                 end
-                            end
+                        end
                     end
                 end
             end
@@ -4059,6 +4062,796 @@ xa_o2_try_cse_in(Vname, Rhs, Scope, Allb, Idx, Isstar, Oshad, Rtenv, Mset, Globs
         end
     end.
 
+%% Prepends canonical prefix-free key segments for atomic or `(quote atom)` arg `a` onto reversed `acc`, or nil if non-flat.
+% local
+xa_o2_cse_arg_push(A, Acc) ->
+    case (A =:= nil orelse A =:= []) of
+        true -> al_cons(" n", Acc);
+        false -> case is_atom(A) of
+            true -> S = al_str(A),
+            [S | [":" | [al_str(al_len(S)) | al_cons(" s", Acc)]]];
+            false -> case is_list(A) of
+                true -> [A | [":" | [al_str(al_len(A)) | al_cons(" q", Acc)]]];
+                false -> case al_truthy(xa_o2_fixnum_lit_p(A)) of
+                    true -> [al_str(A) | al_cons(" i", Acc)];
+                    false -> case ((is_list(A) andalso A =/= []) andalso
+                        is_atom(al_car(A)) andalso
+                        (al_str(al_car(A)) =:= "quote") andalso
+                        al_pairp(al_cdr(A)) andalso
+                        al_null(al_cdr(al_cdr(A)))) of
+                        true -> Qv = al_nth(1, A),
+                        case (Qv =:= nil orelse Qv =:= []) of
+                            true -> al_cons(" Qn", Acc);
+                            false -> case is_atom(Qv) of
+                                true -> S_1 = al_str(Qv),
+                                [S_1 | [":" | [al_str(al_len(S_1)) | al_cons(" Qs", Acc)]]];
+                                false -> case is_list(Qv) of
+                                    true -> [Qv | [":" | [al_str(al_len(Qv)) | al_cons(" Qq", Acc)]]];
+                                    false -> case al_truthy(xa_o2_fixnum_lit_p(Qv)) of
+                                        true -> [al_str(Qv) | al_cons(" Qi", Acc)];
+                                        false -> nil
+                                    end
+                                end
+                            end
+                        end;
+                        false -> nil
+                    end
+                end
+            end
+        end
+    end.
+
+%% Collects canonical key segments for flat CSE arguments `args` in reverse onto `acc`, joining once via `bytes-concat`.
+% local
+xa_o2_cse_args_key(Args, Acc) ->
+    case (Args =:= nil orelse Args =:= []) of
+        true -> bytes_concat(lists:reverse(Acc));
+        false ->
+            Na = xa_o2_cse_arg_push(al_car(Args), Acc),
+            case (Na =:= nil orelse Na =:= []) of
+                true -> nil;
+                false -> xa_o2_cse_args_key(al_cdr(Args), Na)
+            end
+    end.
+
+%% Returns an injective canonical key string when `expr` is a flat CSE-shaped call `(op atom...)`, else nil.
+xa_o2_cse_flat_key(Expr) ->
+    case (al_null((is_list(Expr) andalso Expr =/= [])) orelse al_null(is_atom(al_car(Expr)))) of
+        true -> nil;
+        false ->
+            Hn = al_str(al_car(Expr)),
+            case (al_truthy(xa_o2_special_head_p(Hn)) orelse al_truthy(xa_o2_noncall_head_p(Hn))) of
+                true -> nil;
+                false -> xa_o2_cse_args_key(al_cdr(Expr), [Hn, ":", al_str(al_len(Hn))])
+            end
+    end.
+
+%% Explicit-stack lexical free-variable collector matching `xa-euv-loop`, updating `!map` `fvs` in place.
+% !unique: Fvs: !map, -> !map
+% -spec xa_o2_fv_add(any(), map()) -> map().
+xa_o2_fv_add(Stk, Fvs) ->
+    case (Stk =:= nil orelse Stk =:= []) of
+        true -> Fvs;
+        false ->
+            Top = al_car(Stk),
+            Rem = al_cdr(Stk),
+            Expr = al_car(Top),
+            Shad = al_cdr(Top),
+            case is_atom(Expr) of
+                true -> Nm = al_str(Expr),
+                xa_o2_fv_add(
+                    Rem,
+                    case (not al_null(xa_sb_has_p(Nm, Shad))) of
+                        true -> Fvs;
+                        false -> al_put(Fvs, Nm, true)
+                    end
+                );
+                false -> case al_null((is_list(Expr) andalso Expr =/= [])) of
+                    true -> xa_o2_fv_add(Rem, Fvs);
+                    false -> Hd = al_car(Expr),
+                    Args = al_cdr(Expr),
+                    case al_null(is_atom(Hd)) of
+                        true -> xa_o2_fv_add(xa_push_exprs_with(Shad, Rem, Expr), Fvs);
+                        false ->
+                            Hn = al_str(Hd),
+                            case ((Hn =:= "quote") orelse (Hn =:= "__xa_vec_lit")) of
+                                true -> xa_o2_fv_add(Rem, Fvs);
+                                false -> case (Hn =:= "let") of
+                                    true -> Bnds = al_car(Args),
+                                    Nshad = xa_sym_set_add_list(xa_cap_let_names(Bnds, nil), Shad),
+                                    xa_o2_fv_add(xa_push_let_rhss(Bnds, Shad, xa_push_exprs_with(Nshad, Rem, al_cdr(Args))), Fvs);
+                                    false -> case (Hn =:= "let*") of
+                                        true -> P = xa_o2_ord_push_letstar(al_car(Args), Shad, Rem),
+                                        xa_o2_fv_add(xa_push_exprs_with(al_car(P), al_cdr(P), al_cdr(Args)), Fvs);
+                                        false -> case (Hn =:= "mv-let") of
+                                            true -> Nshad_1 = xa_sym_set_add_list(al_car(Args), Shad),
+                                            xa_o2_fv_add(
+                                                al_cons(al_cons(al_nth(1, Args), Shad), xa_push_exprs_with(Nshad_1, Rem, al_cdr(al_cdr(Args)))),
+                                                Fvs
+                                            );
+                                            false -> case (Hn =:= "lambda") of
+                                                true -> xa_o2_fv_add(xa_push_exprs_with(xa_sym_set_add_list(al_car(Args), Shad), Rem, al_cdr(Args)), Fvs);
+                                                false -> case (Hn =:= "case") of
+                                                    true -> xa_o2_fv_add(
+                                                        al_cons(al_cons(al_car(Args), Shad), xa_push_case_clauses(al_cdr(Args), Shad, Rem)),
+                                                        Fvs
+                                                    );
+                                                    false -> case (Hn =:= "cond") of
+                                                        true -> xa_o2_fv_add(xa_push_cond_clauses(Args, Shad, Rem), Fvs);
+                                                        false -> case (Hn =:= "__xa_setq") of
+                                                            true -> Tn = al_str(al_car(Args)),
+                                                            F1 = case (not al_null(xa_sb_has_p(Tn, Shad))) of
+                                                                true -> Fvs;
+                                                                false -> al_put(Fvs, Tn, true)
+                                                            end,
+                                                            xa_o2_fv_add(al_cons(al_cons(al_nth(1, Args), Shad), Rem), F1);
+                                                            false -> case (Hn =:= "__xa_uniq") of
+                                                                true -> xa_o2_fv_add(
+                                                                    case al_pairp(al_cdr(Args)) of
+                                                                        true -> al_cons(al_cons(al_nth(1, Args), Shad), Rem);
+                                                                        false -> Rem
+                                                                    end,
+                                                                    Fvs
+                                                                );
+                                                                false -> case ((Hn =:= "if") orelse
+                                                                    (Hn =:= "and") orelse
+                                                                    (Hn =:= "or") orelse
+                                                                    (Hn =:= "progn") orelse
+                                                                    (Hn =:= "__xa_while") orelse
+                                                                    (Hn =:= "catch-return") orelse
+                                                                    (Hn =:= "return-val") orelse
+                                                                    (Hn =:= "values") orelse
+                                                                    (Hn =:= "with-arena")) of
+                                                                    true -> xa_o2_fv_add(xa_push_exprs_with(Shad, Rem, Args), Fvs);
+                                                                    false -> xa_o2_fv_add(
+                                                                        xa_push_exprs_with(Shad, Rem, Args),
+                                                                        case (not al_null(xa_sb_has_p(Hn, Shad))) of
+                                                                            true -> Fvs;
+                                                                            false -> al_put(Fvs, Hn, true)
+                                                                        end
+                                                                    )
+                                                                end
+                                                            end
+                                                        end
+                                                    end
+                                                end
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                    end
+                end
+            end
+    end.
+
+%% Explicit-stack collector of flat CSE keys (`track-dups=nil` returns `seen`; `track-dups=t` returns `dups`).
+% !unique: Seen: !map, Dups: !map, -> !map
+% -spec xa_o2_cex_scan(any(), map(), map(), any()) -> map().
+xa_o2_cex_scan(Stk, Seen, Dups, TrackDups) ->
+    case (Stk =:= nil orelse Stk =:= []) of
+        true ->
+            case al_truthy(TrackDups) of
+                true -> Dups;
+                false -> Seen
+            end;
+        false ->
+            Expr = al_car(Stk),
+            Rem = al_cdr(Stk),
+            case al_null((is_list(Expr) andalso Expr =/= [])) of
+                true -> xa_o2_cex_scan(Rem, Seen, Dups, TrackDups);
+                false ->
+                    Hd = al_car(Expr),
+                    Args = al_cdr(Expr),
+                    case al_null(is_atom(Hd)) of
+                        true -> xa_o2_cex_scan(xa_rev_prepend(Expr, Rem), Seen, Dups, TrackDups);
+                        false ->
+                            case Hd of
+                                quote -> xa_o2_cex_scan(Rem, Seen, Dups, TrackDups);
+                                AlCase_1 when AlCase_1 =:= 'let'; AlCase_1 =:= 'let*' -> xa_o2_cex_scan(
+                                    xa_push_mc_rhss(al_car(Args), xa_rev_prepend(al_cdr(Args), Rem)),
+                                    Seen,
+                                    Dups,
+                                    TrackDups
+                                );
+                                'mv-let' -> xa_o2_cex_scan(
+                                    al_cons(al_nth(1, Args), xa_rev_prepend(al_cdr(al_cdr(Args)), Rem)),
+                                    Seen,
+                                    Dups,
+                                    TrackDups
+                                );
+                                lambda -> xa_o2_cex_scan(xa_rev_prepend(al_cdr(Args), Rem), Seen, Dups, TrackDups);
+                                'case' -> xa_o2_cex_scan(
+                                    al_cons(al_car(Args), xa_ref_scan_push_case(al_cdr(Args), Rem)),
+                                    Seen,
+                                    Dups,
+                                    TrackDups
+                                );
+                                'cond' -> xa_o2_cex_scan(xa_leaf_cond_push(Args, Rem), Seen, Dups, TrackDups);
+                                _ -> Hn = al_str(Hd),
+                                case (Hn =:= "__xa_vec_lit") of
+                                    true -> xa_o2_cex_scan(Rem, Seen, Dups, TrackDups);
+                                    false -> case (Hn =:= "__xa_setq") of
+                                        true -> xa_o2_cex_scan(
+                                            case al_pairp(al_cdr(Args)) of
+                                                true -> al_cons(al_nth(1, Args), Rem);
+                                                false -> Rem
+                                            end,
+                                            Seen,
+                                            Dups,
+                                            TrackDups
+                                        );
+                                        false -> K = xa_o2_cse_flat_key(Expr),
+                                        case (K =:= nil orelse K =:= []) of
+                                            true -> xa_o2_cex_scan(xa_rev_prepend(Args, Rem), Seen, Dups, TrackDups);
+                                            false -> case (al_truthy(TrackDups) andalso maps:is_key(K, Seen)) of
+                                                true -> xa_o2_cex_scan(Rem, Seen, al_put(Dups, K, true), TrackDups);
+                                                false -> xa_o2_cex_scan(Rem, al_put(Seen, K, true), Dups, TrackDups)
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                    end
+            end
+    end.
+
+%% Returns the current scope-local binding version of `nm` in `vers` (0 when unshadowed).
+% local
+xa_o2_cse_td_ver(Vers, Nm) ->
+    V = maps:get(Nm, Vers, nil),
+    case (V =:= nil orelse V =:= []) of
+        true -> 0;
+        false -> V
+    end.
+
+%% Increments the scope-local binding version of variable name `nm` in `vers` in O(1).
+% local
+xa_o2_cse_td_bump1(Nm, Vers) ->
+    al_put(Vers, Nm, al_wrap((xa_o2_cse_td_ver(Vers, Nm) + 1))).
+
+%% Increments scope-local binding versions for every symbol or string name in `xs`.
+% local
+xa_o2_cse_td_bump_xs(Xs, Vers) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> Vers;
+        false ->
+            X = al_car(Xs),
+            xa_o2_cse_td_bump_xs(
+                al_cdr(Xs),
+                xa_o2_cse_td_bump1(
+                    case is_atom(X) of
+                        true -> al_str(X);
+                        false -> X
+                    end,
+                    Vers
+                )
+            )
+    end.
+
+%% Snapshots `(nm . ver)` pairs for every watched name in `watched` against current `vers`.
+% local
+xa_o2_cse_td_snap(Watched, Vers, Acc) ->
+    case (Watched =:= nil orelse Watched =:= []) of
+        true -> Acc;
+        false ->
+            Nm = al_car(Watched),
+            xa_o2_cse_td_snap(al_cdr(Watched), Vers, al_cons(al_cons(Nm, xa_o2_cse_td_ver(Vers, Nm)), Acc))
+    end.
+
+%% True when every `(nm . ver)` pair in `wvers` still matches its current binding version in `vers`.
+% local
+xa_o2_cse_td_wvers_ok_p(Wvers, Vers) ->
+    case (Wvers =:= nil orelse Wvers =:= []) of
+        true -> true;
+        false ->
+            P = al_car(Wvers),
+            case (xa_o2_cse_td_ver(Vers, al_car(P)) =:= al_cdr(P)) of
+                true ->
+                    xa_o2_cse_td_wvers_ok_p(al_cdr(Wvers), Vers);
+                false -> nil
+            end
+    end.
+
+%% Looks up a live capture-safe copy-prop replacement for `nm` in `cpenv`, returning `(t . repl)` or nil.
+% local
+xa_o2_cse_td_cp_hit(Nm, Cpenv, Vers) ->
+    Hit = maps:get(Nm, Cpenv, nil),
+    case ((not (Hit =:= nil orelse Hit =:= [])) andalso
+        (xa_o2_cse_td_ver(Vers, Nm) =:= al_at(Hit, 1)) andalso
+        al_truthy(begin
+            Rnm = al_at(Hit, 2),
+            ((Rnm =:= nil orelse Rnm =:= []) orelse (xa_o2_cse_td_ver(Vers, Rnm) =:= al_at(Hit, 3)))
+        end)) of
+        true -> al_cons(true, al_at(Hit, 0));
+        false -> nil
+    end.
+
+%% Looks up a live CSE replacement for flat call `expr` with key `k` in `avail` under `vers`, else returns `expr`.
+% local
+xa_o2_cse_td_avail_hit(K, Expr, Avail, Vers) ->
+    Hit = case (K =:= nil orelse K =:= []) of
+        true -> nil;
+        false -> maps:get(K, Avail, nil)
+    end,
+    case ((not (Hit =:= nil orelse Hit =:= [])) andalso
+        al_truthy(xa_o2_cse_td_wvers_ok_p(al_nth(2, Hit), Vers)) andalso
+        al_truthy(xa_ast_equal_p(Expr, al_nth(1, Hit)))) of
+        true -> al_sym(al_nth(0, Hit));
+        false -> Expr
+    end.
+
+%% Explicit-stack list driver for top-down versioned CSE and copy-prop substitution.
+% local
+xa_o2_cse_td_list(Xs, Avail, Cpenv, Vers, Kstk) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> xa_o2_cse_td_cont(nil, Kstk);
+        false -> case ((al_len(Avail) =:= 0) andalso (al_len(Cpenv) =:= 0)) of
+            true -> xa_o2_cse_td_cont(Xs, Kstk);
+            false -> xa_o2_cse_td_eval(
+                al_car(Xs),
+                Avail,
+                Cpenv,
+                Vers,
+                al_cons(al_vec([0, nil, al_cdr(Xs), Avail, Cpenv, Vers]), Kstk)
+            )
+        end
+    end.
+
+%% Explicit-stack `case` clause rewriter for top-down versioned CSE and copy-prop substitution.
+% local
+xa_o2_cse_td_clauses(Cls, Avail, Cpenv, Vers, Kstk) ->
+    case (Cls =:= nil orelse Cls =:= []) of
+        true -> xa_o2_cse_td_cont(nil, Kstk);
+        false ->
+            xa_o2_cse_td_list(
+                al_cdr(al_car(Cls)),
+                Avail,
+                Cpenv,
+                Vers,
+                al_cons(al_vec([4, nil, al_cdr(Cls), al_car(al_car(Cls)), Avail, Cpenv, Vers]), Kstk)
+            )
+    end.
+
+%% Explicit-stack top-down versioned CSE and copy-prop expression rewriter respecting lexical shadowing.
+% local
+xa_o2_cse_td_eval(Expr, Avail, Cpenv, Vers, Kstk) ->
+    case ((al_len(Avail) =:= 0) andalso (al_len(Cpenv) =:= 0)) of
+        true -> xa_o2_cse_td_cont(Expr, Kstk);
+        false -> case is_atom(Expr) of
+            true -> Cp = case (al_len(Cpenv) =:= 0) of
+                true -> nil;
+                false -> xa_o2_cse_td_cp_hit(al_str(Expr), Cpenv, Vers)
+            end,
+            xa_o2_cse_td_cont(
+                case (Cp =:= nil orelse Cp =:= []) of
+                    true -> Expr;
+                    false -> al_cdr(Cp)
+                end,
+                Kstk
+            );
+            false -> case al_null((is_list(Expr) andalso Expr =/= [])) of
+                true -> xa_o2_cse_td_cont(Expr, Kstk);
+                false -> Hd = al_car(Expr),
+                Args = al_cdr(Expr),
+                case al_null(is_atom(Hd)) of
+                    true -> xa_o2_cse_td_list(Expr, Avail, Cpenv, Vers, Kstk);
+                    false ->
+                        case Hd of
+                            quote -> xa_o2_cse_td_cont(Expr, Kstk);
+                            AlCase_1 when AlCase_1 =:= 'let'; AlCase_1 =:= 'let*' -> Bnds = al_car(Args),
+                            case (Bnds =:= nil orelse Bnds =:= []) of
+                                true -> xa_o2_cse_td_list(al_cdr(Args), Avail, Cpenv, Vers, al_cons(al_vec([1, [Hd, nil]]), Kstk));
+                                false ->
+                                    B0 = al_car(Bnds),
+                                    xa_o2_cse_td_eval(
+                                        al_nth(1, B0),
+                                        Avail,
+                                        Cpenv,
+                                        Vers,
+                                        al_cons(al_vec([2, Hd, nil, al_cdr(Bnds), al_cdr(Args), al_car(B0), Avail, Cpenv, Vers, (Hd =:= 'let*')]), Kstk)
+                                    )
+                            end;
+                            'cond' -> case (Args =:= nil orelse Args =:= []) of
+                                true -> xa_o2_cse_td_cont(Expr, Kstk);
+                                false ->
+                                    xa_o2_cse_td_list(
+                                        al_car(Args),
+                                        Avail,
+                                        Cpenv,
+                                        Vers,
+                                        [al_vec([3, nil, al_cdr(Args), Avail, Cpenv, Vers]) | al_cons(al_vec([1, [Hd]]), Kstk)]
+                                    )
+                            end;
+                            'case' -> xa_o2_cse_td_eval(
+                                al_car(Args),
+                                Avail,
+                                Cpenv,
+                                Vers,
+                                al_cons(al_vec([5, Hd, al_cdr(Args), Avail, Cpenv, Vers]), Kstk)
+                            );
+                            'mv-let' -> xa_o2_cse_td_eval(
+                                al_nth(1, Args),
+                                Avail,
+                                Cpenv,
+                                Vers,
+                                al_cons(al_vec([6, al_car(Args), al_cdr(al_cdr(Args)), Avail, Cpenv, Vers]), Kstk)
+                            );
+                            lambda -> xa_o2_cse_td_list(
+                                al_cdr(Args),
+                                Avail,
+                                Cpenv,
+                                xa_o2_cse_td_bump_xs(al_car(Args), Vers),
+                                al_cons(al_vec([1, [Hd, al_car(Args)]]), Kstk)
+                            );
+                            _ -> Hn = al_str(Hd),
+                            case (Hn =:= "__xa_vec_lit") of
+                                true -> xa_o2_cse_td_cont(Expr, Kstk);
+                                false -> case (Hn =:= "__xa_setq") of
+                                    true -> xa_o2_cse_td_list(al_cdr(Args), Avail, Cpenv, Vers, al_cons(al_vec([1, [Hd, al_car(Args)]]), Kstk));
+                                    false -> case (al_len(Cpenv) =:= 0) of
+                                        true -> K = xa_o2_cse_flat_key(Expr),
+                                        case (not (K =:= nil orelse K =:= [])) of
+                                            true -> xa_o2_cse_td_cont(xa_o2_cse_td_avail_hit(K, Expr, Avail, Vers), Kstk);
+                                            false -> xa_o2_cse_td_list(Args, Avail, Cpenv, Vers, al_cons(al_vec([1, [Hd]]), Kstk))
+                                        end;
+                                        false -> Spec = case xa_o2_special_head_p(Hn) of
+                                            AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                                            _ ->
+                                                xa_o2_noncall_head_p(Hn)
+                                        end,
+                                        Hcp = case al_truthy(Spec) of
+                                            true -> nil;
+                                            false -> xa_o2_cse_td_cp_hit(Hn, Cpenv, Vers)
+                                        end,
+                                        Op = case (Hcp =:= nil orelse Hcp =:= []) of
+                                            true -> Hd;
+                                            false -> [progn, al_cdr(Hcp)]
+                                        end,
+                                        xa_o2_cse_td_list(
+                                            Args,
+                                            Avail,
+                                            Cpenv,
+                                            Vers,
+                                            al_cons(case ((Hcp =:= nil orelse Hcp =:= []) andalso (not al_truthy(Spec)) andalso (al_len(Avail) > 0)) of
+                                                true -> al_vec([7, Op, Avail, Vers]);
+                                                false -> al_vec([1, [Op]])
+                                            end, Kstk)
+                                        )
+                                    end
+                                end
+                            end
+                        end
+                end
+            end
+        end
+    end.
+
+%% Continuation machine rebuilding ASTs during top-down versioned CSE and copy-prop substitution.
+% local
+xa_o2_cse_td_cont(Val, Kstk) ->
+    case (Kstk =:= nil orelse Kstk =:= []) of
+        true -> Val;
+        false ->
+            Fr = al_car(Kstk),
+            Rem = al_cdr(Kstk),
+            Kind = al_at(Fr, 0),
+            case Kind of
+                0 -> Ndone = al_cons(Val, al_at(Fr, 1)),
+                Todo = al_at(Fr, 2),
+                case (Todo =:= nil orelse Todo =:= []) of
+                    true -> xa_o2_cse_td_cont(lists:reverse(Ndone), Rem);
+                    false ->
+                        xa_o2_cse_td_eval(
+                            al_car(Todo),
+                            al_at(Fr, 3),
+                            al_at(Fr, 4),
+                            al_at(Fr, 5),
+                            al_cons(al_vec([0, Ndone, al_cdr(Todo), al_at(Fr, 3), al_at(Fr, 4), al_at(Fr, 5)]), Rem)
+                        )
+                end;
+                1 -> xa_o2_cse_td_cont(xa_append_fast(al_at(Fr, 1), Val), Rem);
+                2 -> Hd = al_at(Fr, 1),
+                Vsym = al_at(Fr, 5),
+                Ndone_1 = al_cons([Vsym, Val], al_at(Fr, 2)),
+                Btodo = al_at(Fr, 3),
+                Body = al_at(Fr, 4),
+                Av = al_at(Fr, 6),
+                Cp = al_at(Fr, 7),
+                Vs = al_at(Fr, 8),
+                case al_truthy(al_at(Fr, 9)) of
+                    true -> Vs1 = xa_o2_cse_td_bump1(al_str(xa_mac_bnd_var([Vsym, nil])), Vs),
+                    case (Btodo =:= nil orelse Btodo =:= []) of
+                        true -> xa_o2_cse_td_list(Body, Av, Cp, Vs1, al_cons(al_vec([1, [Hd, lists:reverse(Ndone_1)]]), Rem));
+                        false ->
+                            Bn = al_car(Btodo),
+                            xa_o2_cse_td_eval(
+                                al_nth(1, Bn),
+                                Av,
+                                Cp,
+                                Vs1,
+                                al_cons(al_vec([2, Hd, Ndone_1, al_cdr(Btodo), Body, al_car(Bn), Av, Cp, Vs1, true]), Rem)
+                            )
+                    end;
+                    false -> case (Btodo =:= nil orelse Btodo =:= []) of
+                        true -> Rbnds = lists:reverse(Ndone_1),
+                        Vs1_1 = xa_o2_cse_td_bump_xs(xa_cap_let_names(Rbnds, nil), Vs),
+                        xa_o2_cse_td_list(Body, Av, Cp, Vs1_1, al_cons(al_vec([1, [Hd, Rbnds]]), Rem));
+                        false -> Bn_1 = al_car(Btodo),
+                        xa_o2_cse_td_eval(
+                            al_nth(1, Bn_1),
+                            Av,
+                            Cp,
+                            Vs,
+                            al_cons(al_vec([2, Hd, Ndone_1, al_cdr(Btodo), Body, al_car(Bn_1), Av, Cp, Vs, nil]), Rem)
+                        )
+                    end
+                end;
+                3 -> Ndone_2 = al_cons(Val, al_at(Fr, 1)),
+                Todo_1 = al_at(Fr, 2),
+                case (Todo_1 =:= nil orelse Todo_1 =:= []) of
+                    true -> xa_o2_cse_td_cont(lists:reverse(Ndone_2), Rem);
+                    false ->
+                        xa_o2_cse_td_list(
+                            al_car(Todo_1),
+                            al_at(Fr, 3),
+                            al_at(Fr, 4),
+                            al_at(Fr, 5),
+                            al_cons(al_vec([3, Ndone_2, al_cdr(Todo_1), al_at(Fr, 3), al_at(Fr, 4), al_at(Fr, 5)]), Rem)
+                        )
+                end;
+                4 -> Ndone_3 = al_cons(al_cons(al_at(Fr, 3), Val), al_at(Fr, 1)),
+                Todo_2 = al_at(Fr, 2),
+                case (Todo_2 =:= nil orelse Todo_2 =:= []) of
+                    true -> xa_o2_cse_td_cont(lists:reverse(Ndone_3), Rem);
+                    false ->
+                        Nxt = al_car(Todo_2),
+                        xa_o2_cse_td_list(
+                            al_cdr(Nxt),
+                            al_at(Fr, 4),
+                            al_at(Fr, 5),
+                            al_at(Fr, 6),
+                            al_cons(al_vec([4, Ndone_3, al_cdr(Todo_2), al_car(Nxt), al_at(Fr, 4), al_at(Fr, 5), al_at(Fr, 6)]), Rem)
+                        )
+                end;
+                5 -> xa_o2_cse_td_clauses(
+                    al_at(Fr, 2),
+                    al_at(Fr, 3),
+                    al_at(Fr, 4),
+                    al_at(Fr, 5),
+                    al_cons(al_vec([1, [al_at(Fr, 1), Val]]), Rem)
+                );
+                7 -> Call = al_cons(al_at(Fr, 1), Val),
+                xa_o2_cse_td_cont(
+                    xa_o2_cse_td_avail_hit(xa_o2_cse_flat_key(Call), Call, al_at(Fr, 2), al_at(Fr, 3)),
+                    Rem
+                );
+                _ -> Vars = al_at(Fr, 1),
+                xa_o2_cse_td_list(
+                    al_at(Fr, 2),
+                    al_at(Fr, 3),
+                    al_at(Fr, 4),
+                    xa_o2_cse_td_bump_xs(Vars, al_at(Fr, 5)),
+                    al_cons(al_vec([1, ['mv-let', Vars, Val]]), Rem)
+                )
+            end
+    end.
+
+%% True when any untyped binding in `rbnds` has an atomic or quoted-symbol RHS eligible for top-down copy-prop.
+% local
+xa_o2_letstar_has_cp_p(Rbnds) ->
+    case (Rbnds =:= nil orelse Rbnds =:= []) of
+        true -> nil;
+        false ->
+            B = al_car(Rbnds),
+            Rhs = al_nth(1, B),
+            case case al_null(al_pairp(al_car(B))) of
+                true ->
+                    case (Rhs =:= nil orelse Rhs =:= []) of
+                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                        _ ->
+                            case is_atom(Rhs) of
+                                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                                _ ->
+                                    case xa_o2_fixnum_lit_p(Rhs) of
+                                        AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                                        _ ->
+                                            ((is_list(Rhs) andalso Rhs =/= []) andalso
+                                                is_atom(al_car(Rhs)) andalso
+                                                (al_str(al_car(Rhs)) =:= "quote") andalso
+                                                al_pairp(al_cdr(Rhs)) andalso
+                                                al_null(al_cdr(al_cdr(Rhs))) andalso
+                                                is_atom(al_nth(1, Rhs)))
+                                    end
+                            end
+                    end;
+                false -> nil
+            end of
+                AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
+                _ ->
+                    xa_o2_letstar_has_cp_p(al_cdr(Rbnds))
+            end
+    end.
+
+%% Builds forward list of booleans `suffix-has-ffi[k]` (true when any later binding RHS or `curbody` has FFI/impure calls).
+% local
+xa_o2_letstar_suffix_ffi(Rbnds, CurFfi, Funs, Ctxinfo, Acc) ->
+    case (Rbnds =:= nil orelse Rbnds =:= []) of
+        true -> Acc;
+        false ->
+            xa_o2_letstar_suffix_ffi(
+                al_cdr(Rbnds),
+                case CurFfi of
+                    AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                    _ ->
+                        xa_o2_cse_scope_has_ffi_p([al_nth(1, al_car(Rbnds))], Funs, Ctxinfo)
+                end,
+                Funs,
+                Ctxinfo,
+                al_cons(CurFfi, Acc)
+            )
+    end.
+
+%% Updates `cpenv` for binding `bnm -> rhs` under version map `vers1`, storing live capture versions when `cp-ok`.
+% local
+xa_o2_letstar_td_cpenv(CpOk, Bnm, Rhs, Cpenv, Vers1) ->
+    case al_truthy(CpOk) of
+        true -> Rnm = xa_o2_copy_prop_sym_name(Rhs),
+        al_put(Cpenv, Bnm, al_vec([
+    Rhs,
+    xa_o2_cse_td_ver(Vers1, Bnm),
+    Rnm,
+    case (Rnm =:= nil orelse Rnm =:= []) of
+        true -> 0;
+        false -> xa_o2_cse_td_ver(Vers1, Rnm)
+    end
+]));
+        false -> case maps:is_key(Bnm, Cpenv) of
+            true -> maps:remove(Bnm, Cpenv);
+            false -> Cpenv
+        end
+    end.
+
+%% Single-pass top-down versioned copy-prop and duplicate-gated CSE over `let*` bindings and body.
+% local
+xa_o2_letstar_td_loop(Bnds, Envs, Sffi, Dups, Avail, Cpenv, Vers, OutRbnds, Curbody, Mset, Globs, Ctxinfo) ->
+    case (Bnds =:= nil orelse Bnds =:= []) of
+        true ->
+            al_cons(OutRbnds, case ((al_len(Avail) =:= 0) andalso (al_len(Cpenv) =:= 0)) of
+    true -> Curbody;
+    false -> xa_o2_cse_td_list(Curbody, Avail, Cpenv, Vers, nil)
+end);
+        false ->
+            B = al_car(Bnds),
+            Env = al_car(Envs),
+            Rhs0 = al_nth(1, B),
+            Rhs = case (((al_len(Avail) =:= 0) andalso (al_len(Cpenv) =:= 0)) orelse
+                (al_null((is_list(Rhs0) andalso Rhs0 =/= [])) andalso al_null(is_atom(Rhs0)))) of
+                true -> Rhs0;
+                false -> xa_o2_cse_td_eval(Rhs0, Avail, Cpenv, Vers, nil)
+            end,
+            Bnm = al_str(xa_mac_bnd_var(B)),
+            Typed = al_pairp(al_car(B)),
+            Oshad = al_nth(0, Env),
+            Vers1 = xa_o2_cse_td_bump1(Bnm, Vers),
+            CpOk = case (Typed =:= nil orelse Typed =:= []) of
+                true ->
+                    case al_null(xa_o2_uniq_sym_p(Rhs, Ctxinfo)) of
+                        true ->
+                            case al_null(xa_sb_has_p(Bnm, Mset)) of
+                                true ->
+                                    xa_o2_copy_prop_rhs_p(Rhs, Bnm, Mset, Globs, xa_sb_has_p("t", Oshad), Oshad);
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end,
+            Ck = case (al_truthy(Typed) orelse al_truthy(CpOk) orelse (al_len(Dups) =:= 0)) of
+                true -> nil;
+                false -> xa_o2_cse_flat_key(Rhs)
+            end,
+            DupHit = case (not (Ck =:= nil orelse Ck =:= [])) of
+                true ->
+                    case maps:is_key(Ck, Dups) of
+                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                        _ ->
+                            case (not (Rhs =:= Rhs0)) of
+                                true ->
+                                    begin
+                                        K0 = xa_o2_cse_flat_key(Rhs0),
+                                        ((not (K0 =:= nil orelse K0 =:= [])) andalso maps:is_key(K0, Dups))
+                                    end;
+                                false -> nil
+                            end
+                    end;
+                false -> nil
+            end,
+            Watched = case ((not al_truthy(DupHit)) orelse
+                (Bnm =:= "nil") orelse
+                (Bnm =:= "t") orelse
+                (not al_null(xa_sb_has_p(Bnm, Mset))) orelse
+                (not al_null(xa_sb_get(string:lowercase(Bnm), Globs)))) of
+                true -> nil;
+                false ->
+                    Rtenv = al_nth(1, Env),
+                    Opname = al_str(al_car(Rhs)),
+                    Args = al_cdr(Rhs),
+                    Argc = xa_list_len(Args),
+                    case ((Opname =:= Bnm) orelse
+                        al_null(xa_o2_cse_op_ok_p(Opname, Args, Argc, Oshad, Rtenv, Mset, Ctxinfo)) orelse
+                        ((not (Ctxinfo =:= nil orelse Ctxinfo =:= [])) andalso
+                            (not al_null(xa_sb_get_val(Opname, al_nth(1, Ctxinfo)))) andalso
+                            ((Sffi =:= nil orelse Sffi =:= []) orelse al_truthy(al_car(Sffi))))) of
+                        true -> nil;
+                        false ->
+                            Ai = xa_o2_cse_args_info(Args, Bnm, Rtenv, Oshad, Mset, Globs, [Bnm, Opname]),
+                            case (Ai =:= nil orelse Ai =:= []) of
+                                true -> nil;
+                                false -> al_cdr(Ai)
+                            end
+                    end
+            end,
+            xa_o2_letstar_td_loop(
+                al_cdr(Bnds),
+                al_cdr(Envs),
+                case (Sffi =:= nil orelse Sffi =:= []) of
+                    true -> nil;
+                    false -> al_cdr(Sffi)
+                end,
+                Dups,
+                case (Watched =:= nil orelse Watched =:= []) of
+                    true -> Avail;
+                    false -> al_put(Avail, Ck, [Bnm, Rhs, xa_o2_cse_td_snap(Watched, Vers1, nil)])
+                end,
+                xa_o2_letstar_td_cpenv(CpOk, Bnm, Rhs, Cpenv, Vers1),
+                Vers1,
+                al_cons([al_car(B), Rhs], OutRbnds),
+                Curbody,
+                Mset,
+                Globs,
+                Ctxinfo
+            )
+    end.
+
+%% Single-pass top-down versioned copy-prop and duplicate-gated scoped CSE for large `let*` blocks.
+xa_o2_letstar_td_cse(Rbnds, Renvs, Curbody, Mset, Globs, Ctxinfo) ->
+    Dups = xa_o2_cex_scan(xa_push_mc_rhss(Rbnds, Curbody), #{}, #{}, true),
+    HasDups = (al_len(Dups) > 0),
+    case ((not al_truthy(HasDups)) andalso al_null(xa_o2_letstar_has_cp_p(Rbnds))) of
+        true -> al_cons(Rbnds, Curbody);
+        false ->
+            Funs = case (Ctxinfo =:= nil orelse Ctxinfo =:= []) of
+                true -> nil;
+                false -> al_nth(1, Ctxinfo)
+            end,
+            Sffi = case (al_truthy(HasDups) andalso (not (Funs =:= nil orelse Funs =:= []))) of
+                true ->
+                    xa_o2_letstar_suffix_ffi(
+                        Rbnds,
+                        xa_o2_cse_scope_has_ffi_p(Curbody, Funs, Ctxinfo),
+                        Funs,
+                        Ctxinfo,
+                        nil
+                    );
+                false -> nil
+            end,
+            xa_o2_letstar_td_loop(
+                lists:reverse(Rbnds),
+                lists:reverse(Renvs),
+                Sffi,
+                Dups,
+                #{},
+                #{},
+                #{},
+                nil,
+                Curbody,
+                Mset,
+                Globs,
+                Ctxinfo
+            )
+    end.
+
 %% Tests whether a binding RHS is a cheap constant (nil, fixnum, quoted sym) or unmutated lexical var safe
 %% for copy propagation.
 xa_o2_copy_prop_rhs_p(Rhs, Vname, Mset, Globs, Tshad, Lex) ->
@@ -4794,6 +5587,25 @@ al_truthy(_) -> true.
 
 al_wrap(X) when is_integer(X) ->
     ((X + (1 bsl 60)) band ((1 bsl 61) - 1)) - (1 bsl 60).
+
+al_vec(Xs) -> {al_vec, Xs}.
+
+al_at(nil, _) -> nil;
+al_at({al_vec, L}, I) ->
+    Len = length(L),
+    K = case I < 0 of true -> Len + I; false -> I end,
+    lists:nth(K + 1, L);
+al_at(L, I) when is_list(L) ->
+    Len = length(L),
+    K = case I < 0 of true -> Len + I; false -> I end,
+    lists:nth(K + 1, L).
+
+al_put(M, K, V) when is_map(M) -> maps:put(K, V, M);
+al_put({al_vec, L}, I, V) ->
+    Len = length(L),
+    K = case I < 0 of true -> Len + I; false -> I end,
+    {Prefix, [_ | Suffix]} = lists:split(K, L),
+    {al_vec, Prefix ++ [V | Suffix]}.
 
 al_len(nil) -> 0;
 al_len({al_vec, L}) -> length(L);
