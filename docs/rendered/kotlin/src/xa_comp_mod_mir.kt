@@ -1851,29 +1851,7 @@ private fun xaCompRtLiveW1dRaws(visited: Any?, acc: Any?, em: Any?): Any? {
 // Materialize only the live `w1d` crypto/html sub-group data records in exact `xa-air-rt-w1d-data` order.
 private fun xaCompRtLiveW1dSubs(visited: Any?, acc: Any?, em: Any?): Any? {
     val s0 = if (visited.containsKey("rt_d_simd_html")) xaCompRtLiveFromForms(xaAirRtW1dHtmlData(), null, visited, null, acc, em) else Pair(acc, em)
-    val s1 = xaCompRtLiveFromForms(
-        run {
-            val da0 = Pair(listOf("data", "rt_d_aead_hw_flags", "raw", listOf(0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L)), null)
-            val ds1 = "rt_d_aead_no_hw\tALIEN_NO_HW_AEAD|rt_d_a64_sha2\tALIEN_A64_SHA2|"
-            val da1 = xaAirRtParseStrDataRev(ds1, 0L, ds1.length, da0)
-            val da2 = Pair(listOf("data", "rt_d_sha_hw_probed", "raw", listOf(0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L)), da1)
-            val ds3 = "rt_d_aead_bad_key\tAEAD: invalid key length\n|rt_d_aead_bad_nonce\tAEAD: invalid nonce length\n|rt_d_aead_bad_blk\tAES-128-ECB: block must be 16 bytes\n|rt_d_aes256_ecb_bad_key\tAES-256-ECB: key must be 32 bytes\n|rt_d_aes256_ecb_bad_blk\tAES-256-ECB: block must be 16 bytes\n|rt_d_aes128_dec_bad_key\tAES-128-ECB-decrypt: key must be 16 bytes\n|rt_d_aes128_dec_bad_blk\tAES-128-ECB-decrypt: block must be 16 bytes\n|rt_d_aes256_dec_bad_key\tAES-256-ECB-decrypt: key must be 32 bytes\n|rt_d_aes256_dec_bad_blk\tAES-256-ECB-decrypt: block must be 16 bytes\n|rt_d_aes128_cbc_bad_key\tAES-128-CBC-MAC: key must be 16 bytes\n|rt_d_aes128_cbc_bad_iv\tAES-128-CBC-MAC: iv must be 16 bytes\n|rt_d_aes128_cbc_bad_blks\tAES-128-CBC-MAC: blocks length must be a multiple of 16 bytes\n|rt_d_aes128_ctr_bad_key\tAES-128-CTR32BE: key must be 16 bytes\n|rt_d_aes128_ctr_bad_iv\tAES-128-CTR32BE: iv must be 16 bytes\n|rt_d_aead_too_long\tAEAD: plaintext exceeds the per-nonce length limit\n|"
-            val __th_1 = da2
-            val __th_2 = xaAirRtParseStrDataRev(ds3, 0L, ds3.length, __th_1)
-            val __th_3 = Pair(listOf(
-                "data",
-                "rt_d_aes_rcon",
-                "raw",
-                listOf(1L, 2L, 4L, 8L, 16L, 32L, 64L, 128L, 27L, 54L, 0L, 0L, 0L, 0L, 0L, 0L)
-            ), __th_2)
-            reverse(__th_3)
-        },
-        null,
-        visited,
-        null,
-        s0.first,
-        s0.second
-    )
+    val s1 = xaCompRtLiveFromForms(xaAirRtW1dAeadBaseData(), null, visited, null, s0.first, s0.second)
     val s2 = run {
         if (visited.containsKey("rt_d_keccak_rc") ||
             visited.containsKey("rt_d_keccak_bad") ||
@@ -1916,7 +1894,8 @@ private fun xaCompRtLiveW1dSubs(visited: Any?, acc: Any?, em: Any?): Any? {
             visited.containsKey("rt_d_cc_bad_key") ||
             visited.containsKey("rt_d_cc_bad_nonce") ||
             visited.containsKey("rt_d_cc_bad_ctr") ||
-            visited.containsKey("rt_d_cc_ctr_ovf")) {
+            visited.containsKey("rt_d_cc_ctr_ovf") ||
+            visited.containsKey("rt_d_hkdf_bad_arg")) {
             xaCompRtLiveFromForms(xaAirRtW1dHmacData(), null, visited, null, s7.first, s7.second)
         } else {
             s7
@@ -1933,24 +1912,7 @@ private fun xaCompRtLiveW1dSubs(visited: Any?, acc: Any?, em: Any?): Any? {
 // Materialize only the live `w1d` data records in exact `xa-air-rt-w1d-data` order.
 private fun xaCompRtLiveW1d(visited: Any?, acc: Any?, em: Any?): Any? {
     val s0 = xaCompRtLiveW1dRaws(visited, acc, em)
-    val s1 = xaCompRtLiveFromForms(
-        run {
-            val ds0 = "rt_d_msg_not_map\tExpected map\n|rt_d_msg_not_slice\tExpected slice\n|rt_d_msg_depth\tMaximum recursion depth exceeded\n|rt_d_msg_i32_rng\ti32 element out of range (expected -2147483648..2147483647)\n|rt_d_msg_u8_rng\tu8 element out of range (expected 0..255)\n|rt_d_msg_f32add_len\tf32-vec-add length mismatch\n|rt_d_msg_i32add_len\ti32-vec-add length mismatch\n|rt_d_msg_nul\tPath contains interior NUL byte\n|rt_d_msg_map_odd\tmap expects even number of key/value arguments\n|rt_d_fmt_map_pfx\t#<map:|rt_d_fmt_pid_pfx\t#<pid:|rt_d_fmt_fut\t#<future>|rt_d_fmt_f64v_pfx\t#<f64-vec:|rt_d_fmt_i64v_pfx\t#<i64-vec:|rt_d_fmt_f32v_pfx\t#<f32-vec:|rt_d_fmt_i32v_pfx\t#<i32-vec:|rt_d_fmt_u8v_pfx\t#<u8-vec:|rt_d_ef_strbuf\tstrbuf: expected builder, got |rt_d_fmt_gt\t>|rt_d_fmt_squote\t'|rt_d_fmt_dotch\t.|"
-            val da0 = xaAirRtParseStrDataRev(ds0, 0L, ds0.length, null)
-            val da1 = Pair(listOf("data", "rt_d_fmt_bar", "string", "|"), da0)
-            val ds2 = "rt_d_fmt_esc_nl\t\\n|"
-            val da2 = xaAirRtParseStrDataRev(ds2, 0L, ds2.length, da1)
-            val da3 = Pair(listOf("data", "rt_d_fmt_esc_tab", "string", "\\t"), da2)
-            val ds4 = "rt_d_fmt_esc_cr\t\\r|rt_d_w1d_io\tFile I/O error\n|"
-            val da4 = xaAirRtParseStrDataRev(ds4, 0L, ds4.length, da3)
-            reverse(da4)
-        },
-        null,
-        visited,
-        null,
-        s0.first,
-        s0.second
-    )
+    val s1 = xaCompRtLiveFromForms(xaAirRtW1dMsgData(), null, visited, null, s0.first, s0.second)
     return xaCompRtLiveW1dSubs(visited, s1.first, s1.second)
 }
 

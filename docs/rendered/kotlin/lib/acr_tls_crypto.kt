@@ -246,7 +246,7 @@ object AcrTlsCrypto {
         }
     }
 
-    // Expand up to 255 hash blocks as required by RFC 5869 (SHA-256 hl=32 or SHA-384 hl=48).
+    // Expand up to 255 hash blocks as required by RFC 5869 (stack-only native path for SHA-256, CT strbuf for SHA-384).
     private fun hkdfExpandH(hl: Long, prk: String, info: String, length: Long): String {
         when {
             !(hl == 32L || hl == 48L) -> {
@@ -255,30 +255,42 @@ object AcrTlsCrypto {
             (length < 0L || length > (255L * hl)) -> {
                 error("Invalid HKDF output length")
             }
+            hl == 32L -> {
+                return bytesHkdfSha256Expand(prk, info, length)
+            }
             else -> {
                 return hkdfExpandLoop(hl, hl, prk, info, length, 0L, 1L, "", strbufNew(length))
             }
         }
     }
 
-    // Expand up to 255 SHA-256 blocks as required by RFC 5869.
+    // Expand up to 255 SHA-256 blocks as required by RFC 5869 (stack-only native kernel).
     fun hkdfExpandImpl(prk: String, info: String, length: Long): String {
-        return hkdfExpandH(32L, prk, info, length)
+        if (length < 0L || length > 8160L) {
+            error("Invalid HKDF output length")
+        } else {
+            return bytesHkdfSha256Expand(prk, info, length)
+        }
     }
 
     // Apply the TLS 1.3 namespace using the bounded HkdfLabel encoding, with the hl-byte hash.
     fun hkdfExpandLabelH(hl: Long, secret: String, label: String, context: String, length: Long): String {
-        if (!(hl == 32L || hl == 48L)) {
-            error("Invalid HKDF hash length")
-        } else {
-            val tlsLabel = "tls13 " + label
-            if (label == "" ||
-                tlsLabel.length > 255L ||
+        when {
+            !(hl == 32L || hl == 48L) -> {
+                error("Invalid HKDF hash length")
+            }
+            (label == "" ||
+                label.length > 249L ||
                 context.length > 255L ||
                 length < 0L ||
-                length > (255L * hl)) {
+                length > (255L * hl)) -> {
                 error("Invalid TLS HKDF label or length")
-            } else {
+            }
+            hl == 32L -> {
+                return bytesHkdfSha256ExpandLabel(secret, label, context, length)
+            }
+            else -> {
+                val tlsLabel = "tls13 " + label
                 val ib: Strbuf = strbufNew(4L + (tlsLabel.length + context.length)) // !unique
                 val ib_2: Strbuf = strbufPushByteBang(ib, (length shr 8L) and 255L) // !unique
                 val ib_3: Strbuf = strbufPushByteBang(ib_2, length and 255L) // !unique
@@ -291,9 +303,13 @@ object AcrTlsCrypto {
         }
     }
 
-    // Apply the TLS 1.3 namespace using the bounded HkdfLabel encoding (SHA-256).
+    // Apply the TLS 1.3 namespace using the bounded HkdfLabel encoding (SHA-256, zero intermediate allocs).
     fun hkdfExpandLabelImpl(secret: String, label: String, context: String, length: Long): String {
-        return hkdfExpandLabelH(32L, secret, label, context, length)
+        if (label == "" || label.length > 249L || context.length > 255L || length < 0L || length > 8160L) {
+            error("Invalid TLS HKDF label or length")
+        } else {
+            return bytesHkdfSha256ExpandLabel(secret, label, context, length)
+        }
     }
 
     // Derive-Secret(secret, label, messages) for the hl-byte hash.

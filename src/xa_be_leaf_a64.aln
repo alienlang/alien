@@ -1406,14 +1406,17 @@
                       (t (xa-be-a64-leaf-tag-args params 0 chk)))))
     (xa-rev-prepend entry (xa-append-fast (vec-ref cl 1) (cons (list 'lbl slow) (cdr general))))))
 
-;; Build AArch64 `xa_lf_fast_<c-sym>` MIR: tail branch (<= 6 args) or framed packer for 7 (64B), 9 (80B), 12 (96B).
+;; Build AArch64 `xa_lf_fast_<c-sym>` MIR: tail branch (<= 6 args) or framed packer for 7/8 (64B), 9 (80B), 11/12 (96B).
 (def- xa-be-a64-leaf-zc-fast-body (c-sym rt-zc-sym nparams)
   (if (fx<= nparams 6) (list (list 'lbl (xa-be-leaf-fast-lbl c-sym)) (list 'b rt-zc-sym))
-    (let* ((fsz (cond ((fx= nparams 7) 64) ((fx= nparams 9) 80) (t 96)))
+    (let* ((fsz (cond ((or (fx= nparams 7) (fx= nparams 8)) 64) ((fx= nparams 9) 80) (t 96)))
            (d (xa-be-leaf-mk-desc "aarch64" "aapcs64" t nil nil fsz nil))
            (pack (cond
                    ((fx= nparams 7) '((stp-off 0 1 31 0) (stp-off 2 3 31 2) (stp-off 4 5 31 4) (str-x 6 31 48)))
+                   ((fx= nparams 8) '((stp-off 0 1 31 0) (stp-off 2 3 31 2) (stp-off 4 5 31 4) (stp-off 6 7 31 6)))
                    ((fx= nparams 9) '((stp-off 0 1 31 0) (stp-off 2 3 31 2) (stp-off 4 5 31 4) (stp-off 6 7 31 6) (ldr-x 9 29 16) (str-x 9 31 64)))
+                   ((fx= nparams 11) '((stp-off 0 1 31 0) (stp-off 2 3 31 2) (stp-off 4 5 31 4) (stp-off 6 7 31 6)
+                                       (ldp-off 9 10 29 2) (ldr-x 11 29 32) (stp-off 9 10 31 8) (stp-off 11 31 31 10)))
                    (t '((stp-off 0 1 31 0) (stp-off 2 3 31 2) (stp-off 4 5 31 4) (stp-off 6 7 31 6)
                         (ldp-off 9 10 29 2) (ldp-off 11 12 29 4) (stp-off 9 10 31 8) (stp-off 11 12 31 10))))))
       (cons (list 'lbl (xa-be-leaf-fast-lbl c-sym))

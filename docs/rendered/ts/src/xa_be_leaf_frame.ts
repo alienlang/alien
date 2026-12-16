@@ -34,6 +34,10 @@ function al_len(v: any): any { // len: nil -> 0n, strings are byte strings (UTF-
   if (v === null) return 0n;
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
 }
+function al_sub(s: any, i: any, j: any): any { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
+  if (typeof s !== "string") return s.slice(al_idx(i), al_idx(j));
+  return new TextDecoder().decode(al_bytes(s).slice(al_idx(i), al_idx(j)));
+}
 function al_vec_ref(v: any, i: any): any { // negative i counts from the end; out of range is an error
   const k = i < 0 ? v.length + al_idx(i) : al_idx(i);
   if (k < 0 || k >= v.length) throw new Error("Index out of bounds");
@@ -4368,26 +4372,23 @@ export function xaBeX64LeafEpiPopsP(code: unknown, p: unknown, pushes: unknown, 
 
 /** Map boxed `!ffi` zero-copy crypto runtime label `rtn` (with exact arity `n`) to its `no-tc` kernel label, or nil. */
 export function xaBeLeafZcRtTarget(rtn: unknown, n: unknown): unknown {
-  const hit = assoc(
-    rtn,
-    [
-      cons("rt_ffi_zc_sha256", cons(4n, "rt_zc_sha256_raw")),
-      cons("rt_ffi_zc_hmac_sha256", cons(6n, "rt_zc_hmac_sha256_raw")),
-      cons("rt_ffi_zc_chacha20_hp_mask", cons(6n, "rt_zc_chacha20_hp_mask_raw")),
-      cons("rt_ffi_zc_chacha20_block", cons(7n, "rt_zc_chacha20_block_raw")),
-      cons("rt_ffi_zc_chacha20_xor", cons(9n, "rt_zc_chacha20_xor_raw")),
-      cons("rt_ffi_zc_aes128_gcm_seal", cons(12n, "rt_zc_aes128_gcm_seal_ctx")),
-      cons("rt_ffi_zc_aes128_gcm_open", cons(12n, "rt_zc_aes128_gcm_open_ctx")),
-      cons("rt_ffi_zc_aes256_gcm_seal", cons(12n, "rt_zc_aes256_gcm_seal_ctx")),
-      cons("rt_ffi_zc_aes256_gcm_open", cons(12n, "rt_zc_aes256_gcm_open_ctx")),
-      cons("rt_ffi_zc_chacha20_poly1305_seal", cons(12n, "rt_zc_chacha20_poly1305_seal_ctx")),
-      cons("rt_ffi_zc_chacha20_poly1305_open", cons(12n, "rt_zc_chacha20_poly1305_open_ctx"))
-    ]
-  );
-  if ((pairp(hit) && (head(tail(hit)) === n))) {
-    return tail(tail(hit));
-  } else {
+  if (((!stringp(rtn)) || (al_len(rtn) < 16n) || (!(al_truthy(stringEqAt(rtn, 0n, "rt_ffi_zc_")))))) {
     return null;
+  } else {
+    const stem = al_sub(rtn, 10n, al_len(rtn));
+    const c = xaKvCode(
+      stem,
+      " sha256:4 hmac_sha256:6 hmac_sha256_trunc:6 aes128_ecb_block:6 aes256_ecb_block:6 chacha20_hp_mask:6 chacha20_block:7 chacha20_xor:9 hkdf_sha256_extract:6 hkdf_sha256_expand:6 hkdf_sha256_expand_label:8 aes128_gcm_seal:< aes128_gcm_open:< aes128_gcm_open_noclobb:< aes256_gcm_seal:< aes256_gcm_open:< aes256_gcm_open_noclobb:< chacha20_poly1305_seal:< chacha20_poly1305_open:< chacha20_poly1305_open_noclobb:< aes128_gcm_ctx_seal:; aes128_gcm_ctx_open:; aes128_gcm_ctx_open_noclobb:; aes256_gcm_ctx_seal:; aes256_gcm_ctx_open:; aes256_gcm_ctx_open_noclobb:; aes128_ecb_ctx_init:3 aes128_ecb_ctx_encrypt_block:5 aes128_ecb_ctx_hp_mask:5 aes128_ecb_ctx_wipe:1 aes256_ecb_ctx_init:3 aes256_ecb_ctx_encrypt_block:5 aes256_ecb_ctx_hp_mask:5 aes256_ecb_ctx_wipe:1 aes128_gcm_ctx_init:3 aes128_gcm_ctx_wipe:1 aes256_gcm_ctx_init:3 aes256_gcm_ctx_wipe:1 "
+    );
+    if (((c === 0n) || (!(al_wrap((c - 48n)) === n)))) {
+      return null;
+    } else if (((n === 11n) || (n === 12n))) {
+      return ("rt_zc_" + stem + "_ctx");
+    } else if (((n === 1n) || (n === 3n) || (n === 5n))) {
+      return ("rt_zc_" + stem);
+    } else {
+      return ("rt_zc_" + stem + "_raw");
+    }
   }
 }
 
@@ -4405,7 +4406,7 @@ function xaBeLeafZcPairsOkP(params: unknown): unknown {
   }
 }
 
-/** True when `params` matches the exact zero-copy C-ABI parameter layout for `nparams` (4/6/12 pairs, or 7/9 with counter). */
+/** True when `params` matches the exact zero-copy C-ABI parameter layout for `nparams` (4/6/8/12 pairs, 1/3/5/11 ctx+pairs, or 7/9 counter). */
 // local
 function xaBeLeafZcParamsOkP(params: unknown, nparams: unknown): unknown {
   if (((nparams === 7n) || (nparams === 9n))) {
@@ -4432,6 +4433,12 @@ function xaBeLeafZcParamsOkP(params: unknown, nparams: unknown): unknown {
             )
             : null
         )
+        : null
+    );
+  } else if (((nparams & 1n) === 1n)) {
+    return (
+      pairp(params)
+        ? (al_equal(xaBeX64ParamFty(head(params)), "c-ptr") ? xaBeLeafZcPairsOkP(tail(params)) : null)
         : null
     );
   } else {
@@ -4724,11 +4731,7 @@ export function xaBeLeafZcCryptoMatch(d: unknown, flbl: unknown, idx: unknown): 
   const nparams = xaListLen(params);
   const retTy = al_str(xaFfiExpRet(d));
   if ((!(pairp(hit) &&
-    ((nparams === 4n) ||
-      (nparams === 6n) ||
-      (nparams === 7n) ||
-      (nparams === 9n) ||
-      (nparams === 12n)) &&
+    al_truthy(xaBeX64LeafInP(nparams, [1n, 3n, 4n, 5n, 6n, 7n, 8n, 9n, 11n, 12n])) &&
     (al_equal(retTy, "i64") || al_equal(retTy, "int")) &&
     al_truthy(xaBeLeafZcParamsOkP(params, nparams)) &&
     al_equal(stringDowncase(al_str(xaAirFnName(head(hit)))), stringDowncase(al_str(xaFfiExpAlienFn(d))))))) {
@@ -4747,13 +4750,13 @@ export function xaBeLeafZcCryptoMatch(d: unknown, flbl: unknown, idx: unknown): 
   }
 }
 
-/** Build SysV x86-64 `xa_lf_fast_<c-sym>` MIR: tail jump (<= 6 args) or framed stack packer for 7 (64B), 9 (80B), 12 (96B). */
+/** Build SysV x86-64 `xa_lf_fast_<c-sym>` MIR: tail jump (<= 6 args) or framed stack packer for 7/8 (64B), 9 (80B), 11/12 (96B). */
 // local
 function xaBeX64LeafZcFastBody(cSym: unknown, rtZcSym: unknown, nparams: unknown): unknown {
   if ((nparams <= 6n)) {
     return [[0n, xaBeLeafFastLbl(cSym)], [7n, rtZcSym]];
   } else {
-    const fsz = ((nparams === 7n) ? 64n : ((nparams === 9n) ? 80n : 96n));
+    const fsz = (((nparams === 7n) || (nparams === 8n)) ? 64n : ((nparams === 9n) ? 80n : 96n));
     const b0 = al_wrap((0n - fsz));
     const d = xaBeLeafMkDesc("x86-64", "sysv", true, null, null, fsz, null);
     const packRegs = [
@@ -4764,13 +4767,26 @@ function xaBeX64LeafZcFastBody(cSym: unknown, rtZcSym: unknown, nparams: unknown
       [3n, 5n, al_wrap((b0 + 32n)), 8n],
       [3n, 5n, al_wrap((b0 + 40n)), 9n]
     ];
-    const packStk = ((nparams === 7n) ? [[2n, 0n, 5n, 16n], [3n, 5n, -16n, 0n]] : ((nparams === 9n) ? [
+    const packStk = ((nparams === 7n) ? [[2n, 0n, 5n, 16n], [3n, 5n, -16n, 0n]] : ((nparams === 8n) ? [[2n, 0n, 5n, 16n], [2n, 10n, 5n, 24n], [3n, 5n, -16n, 0n], [3n, 5n, -8n, 10n]] : ((nparams === 9n) ? [
       [2n, 0n, 5n, 16n],
       [2n, 10n, 5n, 24n],
       [3n, 5n, -32n, 0n],
       [3n, 5n, -24n, 10n],
       [2n, 0n, 5n, 32n],
       [3n, 5n, -16n, 0n]
+    ] : ((nparams === 11n) ? [
+      [2n, 0n, 5n, 16n],
+      [2n, 10n, 5n, 24n],
+      [3n, 5n, -48n, 0n],
+      [3n, 5n, -40n, 10n],
+      [2n, 0n, 5n, 32n],
+      [2n, 10n, 5n, 40n],
+      [3n, 5n, -32n, 0n],
+      [3n, 5n, -24n, 10n],
+      [2n, 0n, 5n, 48n],
+      [27n, 10n, 10n],
+      [3n, 5n, -16n, 0n],
+      [3n, 5n, -8n, 10n]
     ] : [
       [2n, 0n, 5n, 16n],
       [2n, 10n, 5n, 24n],
@@ -4784,7 +4800,7 @@ function xaBeX64LeafZcFastBody(cSym: unknown, rtZcSym: unknown, nparams: unknown
       [2n, 10n, 5n, 56n],
       [3n, 5n, -16n, 0n],
       [3n, 5n, -8n, 10n]
-    ]));
+    ]))));
     return cons(
       [0n, xaBeLeafFastLbl(cSym)],
       xaAppendFast(

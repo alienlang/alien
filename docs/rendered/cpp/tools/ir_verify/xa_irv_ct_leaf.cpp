@@ -1284,7 +1284,10 @@ inline std::string al_read_file(const std::string&) { return {}; }
           return al_and(
             exact,
             [&]() -> AlVal {
-              return ((w == int64_t{8}) && (v == int64_t{14}) && (xcl_rv(st, int64_t{84}) == int64_t{0}));
+              return ((w == int64_t{8}) &&
+                (v == int64_t{14}) &&
+                (xcl_rv(st, int64_t{84}) == int64_t{0}) &&
+                ((!(xcl_k(sp) == int64_t{5})) || (al_fx_sub(lo, xcl_splo(sp)) > int64_t{32})));
             }
           );
         }
@@ -2633,7 +2636,15 @@ inline std::string al_read_file(const std::string&) { return {}; }
           return al_and(
             (!al_is_null(al_at_c<2>(pol))),
             [&]() -> AlVal {
-              return xav_str_ends_with_p(al_nth(int64_t{2}, al_at_c<2>(pol)), "-open");
+              return [&]() -> AlVal {
+                const auto enm = al_nth(int64_t{2}, al_at_c<2>(pol));
+                return al_or(
+                  xav_str_ends_with_p(enm, "-open"),
+                  [&]() -> AlVal {
+                    return xav_str_ends_with_p(enm, "-open-noclobb");
+                  }
+                );
+              }();
             }
           );
         }
@@ -3039,7 +3050,24 @@ inline std::string al_read_file(const std::string&) { return {}; }
           "rt_aead_aes128_ecb_hw",
           int64_t{1},
           int64_t{0},
-          sexp(int64_t{1}, int64_t{2}, int64_t{3}, int64_t{4}, int64_t{9})
+          sexp(int64_t{1}, int64_t{2}, int64_t{3}, int64_t{4}, int64_t{9}, int64_t{14})
+        ),
+        sexp(
+          "rt_aead_aes256_ecb_hw",
+          int64_t{1},
+          int64_t{0},
+          sexp(
+            int64_t{1},
+            int64_t{2},
+            int64_t{3},
+            int64_t{4},
+            int64_t{5},
+            int64_t{6},
+            int64_t{7},
+            int64_t{8},
+            int64_t{9},
+            int64_t{14}
+          )
         ),
         sexp(
           "rt_aead_aes_ecb_hw",
@@ -3145,6 +3173,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
         sexp("rt_sha512_hw_probe", int64_t{0}, int64_t{0}),
         sexp("rt_pqc_hw_probe", int64_t{0}, int64_t{0}),
         sexp("rt_aead_aes128_ecb_hw", int64_t{1}, int64_t{0}),
+        sexp("rt_aead_aes256_ecb_hw", int64_t{1}, int64_t{0}),
         sexp("rt_aead_aes_ecb_hw", int64_t{1}, int64_t{0}),
         sexp("rt_aead_aes128_cbcmac_hw", int64_t{1}, int64_t{0}),
         sexp("rt_aead_aes128_ctr_hw", int64_t{1}, int64_t{0}),
@@ -3186,6 +3215,8 @@ inline std::string al_read_file(const std::string&) { return {}; }
         ),
         sexp("rt_aead_aes128_gcm_hw", int64_t{1}, int64_t{1}),
         sexp("rt_aead_aes256_gcm_hw", int64_t{1}, int64_t{1}),
+        sexp("rt_aead_aes128_gcm_fast_hw", int64_t{1}, int64_t{1}),
+        sexp("rt_aead_aes256_gcm_fast_hw", int64_t{1}, int64_t{1}),
         sexp("rt_aead_chacha20_avx2", int64_t{1}, int64_t{1}),
         sexp("rt_aead_chacha20_avx512", int64_t{1}, int64_t{1}),
         sexp("rt_aead_aes256_gcm_siv_hw", int64_t{1}, int64_t{1}),
@@ -3252,6 +3283,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
           "rt_sha512_hw_probe",
           "rt_pqc_hw_probe",
           "rt_aead_aes128_ecb_hw",
+          "rt_aead_aes256_ecb_hw",
           "rt_aead_aes_ecb_hw",
           "rt_aead_aes128_cbcmac_hw",
           "rt_aead_aes128_ctr_hw",
@@ -3274,6 +3306,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
             "rt_sha512_hw_probe",
             "rt_pqc_hw_probe",
             "rt_aead_aes128_ecb_hw",
+            "rt_aead_aes256_ecb_hw",
             "rt_aead_aes_ecb_hw",
             "rt_aead_aes128_cbcmac_hw",
             "rt_aead_aes128_ctr_hw",
@@ -3281,6 +3314,8 @@ inline std::string al_read_file(const std::string&) { return {}; }
             "rt_aead_chacha20_xor_hw",
             "rt_aead_aes128_gcm_hw",
             "rt_aead_aes256_gcm_hw",
+            "rt_aead_aes128_gcm_fast_hw",
+            "rt_aead_aes256_gcm_fast_hw",
             "rt_aead_chacha20_avx2",
             "rt_aead_chacha20_avx512",
             "rt_aead_aes256_gcm_siv_hw",

@@ -1127,7 +1127,7 @@ export function xcaTcP(b: unknown): boolean {
  * as the multi-value marker; never over the self-pointer word); exact offsets update "gs" and the path-tracked slots,
  * and any other offset may land anywhere, so xcb-store treats it as an unattributed store.
  */
-export function xcaSt(c: XaiCfgMap, st: unknown, idx: bigint, b: bigint, ix: bigint, sc: bigint, disp: bigint, w: bigint, v: unknown): unknown {
+export function xcaSt(c: XaiCfgMap, st: unknown, idx: bigint, b: bigint, ix: bigint, sc: bigint, disp: bigint, w: bigint, v: unknown, vn: unknown): unknown {
   const base = xcbReg(st, b);
   const tco = ((ix < 0n) ? xcaTcOff(base, disp) : null);
   const tcP = al_or(xcaTcP(base), () => ((ix >= 0n) ? xcaTcP(xcbReg(st, ix)) : null));
@@ -1136,7 +1136,7 @@ export function xcaSt(c: XaiCfgMap, st: unknown, idx: bigint, b: bigint, ix: big
     const c2 = xcbAddrCheck(c1, st, b, ix, idx);
     return [xcbTcGsStore(c2, tco, w, v), xcbTcStorePath(st, tco, w, v), 0n, null];
   } else {
-    const [c2, st2] = xcbStoreSc(c1, st, b, ix, sc, disp, w, v, idx);
+    const [c2, st2] = xcbStoreVnSc(c1, st, b, ix, sc, disp, w, v, vn, idx);
     return [c2, (al_truthy(tcP) ? xcbDropTc(st2) : st2), 0n, null];
   }
 }
@@ -1231,7 +1231,7 @@ export function xcaStepMem(c: XaiCfgMap, st: unknown, ins: unknown, idx: bigint)
       const [c2, st2, ctl, tgt] = xcaLd(c, st, idx, xcaRtKey(rt, vecP), b, ix, sc, disp, w, nth(1n, sh), xcbFresh(idx));
       return [c2, ((jtlbl === null) ? st2 : xcbMarkJtt(st2, rt, jtlbl)), ctl, tgt];
     } else {
-      return xcaSt(c, st, idx, b, ix, sc, disp, w, xcaStVal(st, rt, vecP));
+      return xcaSt(c, st, idx, b, ix, sc, disp, w, xcaStVal(st, rt, vecP), ((al_truthy(vecP) || (rt === 31n)) ? null : xcbVn(st, rt)));
     }
   }
 }
@@ -1285,8 +1285,8 @@ export function xcaStepPair(c: XaiCfgMap, st: unknown, ins: unknown, idx: bigint
         return [xctViol(c, (xcbWhere(c, idx) + ": stp-pre stack offset overflow (fail closed)")), xcbDropSv(st), 3n, null];
       } else {
         const st1 = xcbSet(st, b, nbv);
-        const [c1, st2, k1, t1] = xcaSt(c, st1, idx, b, -1n, 1n, 0n, 8n, xcaRz(st, r1));
-        const [c2, st3, k2, t2] = xcaSt(c1, st2, idx, b, -1n, 1n, 8n, 8n, xcaRz(st, r2));
+        const [c1, st2, k1, t1] = xcaSt(c, st1, idx, b, -1n, 1n, 0n, 8n, xcaRz(st, r1), ((r1 === 31n) ? null : xcbVn(st, r1)));
+        const [c2, st3, k2, t2] = xcaSt(c1, st2, idx, b, -1n, 1n, 8n, 8n, xcaRz(st, r2), ((r2 === 31n) ? null : xcbVn(st, r2)));
         return [c2, (al_truthy(lrSave) ? xcbA64MarkLrSlot(st3) : st3), k2, t2];
       }
     } else if (al_eq(op, sym("ldp-post"))) {
@@ -1299,8 +1299,8 @@ export function xcaStepPair(c: XaiCfgMap, st: unknown, ins: unknown, idx: bigint
         return [c1, xcbSet(st1, b, nbv), 0n, null];
       }
     } else if (al_truthy(xavStrStartsWithP(s, "stp"))) {
-      const [c1, st1, k1, t1] = xcaSt(c, st, idx, b, -1n, 1n, off, w, xcaStVal(st, r1, vecP));
-      return xcaSt(c1, st1, idx, b, -1n, 1n, al_wrap((off + w)), w, xcaStVal(st, r2, vecP));
+      const [c1, st1, k1, t1] = xcaSt(c, st, idx, b, -1n, 1n, off, w, xcaStVal(st, r1, vecP), ((al_truthy(vecP) || (r1 === 31n)) ? null : xcbVn(st, r1)));
+      return xcaSt(c1, st1, idx, b, -1n, 1n, al_wrap((off + w)), w, xcaStVal(st, r2, vecP), ((al_truthy(vecP) || (r2 === 31n)) ? null : xcbVn(st, r2)));
     } else {
       const [c1, st1] = xcaLdPair(c, st, idx, xcaRtKey(r1, vecP), xcaRtKey(r2, vecP), b, off, w);
       return [c1, st1, 0n, null];
@@ -2298,16 +2298,15 @@ export function xcaStepCond(c: XaiCfgMap, st: unknown, ins: unknown, idx: bigint
     )));
     const sg = (
       (!al_truthy(secret))
-        ? (
-          al_truthy(tb)
-            ? (al_bool((nth(2n, ins) === 63n)) && al_bool((!(xcbVn(st, nth(1n, ins)) === null))))
-            : null
-        )
+        ? (al_truthy(tb) ? (al_bool((nth(2n, ins) === 63n)) && al_bool((!(nth(1n, ins) === 31n)))) : null)
         : null
     );
+    const sgnR = (al_truthy(sg) ? nth(1n, ins) : -1n);
+    const sgnVn = (al_truthy(sg) ? al_or(xcbVn(st, sgnR), () => xcbFresh(idx)) : null);
+    const stSg = ((al_truthy(sg) && (xcbVn(st, sgnR) === null)) ? xcbSetVn(st, sgnR, v, sgnVn) : st);
     const rvn = ((al_truthy(bc) || al_truthy(tb) || al_truthy(secret)) ? null : xcbVn(st, nth(1n, ins)));
     const sp = xcaSp(st);
-    const sts = (al_truthy(bc) ? xcbEdgeStates(st, sp, xcaCc(nth(1n, ins)), fl) : ((al_truthy(sg) && al_eq(op, sym("tbnz"))) ? cons(xcbSgnRefine(st, sp, xcbVn(st, nth(1n, ins))), st) : (al_truthy(sg) ? cons(st, xcbSgnRefine(st, sp, xcbVn(st, nth(1n, ins)))) : ((al_eq(op, sym("cbz")) && (!(rvn === null))) ? cons(st, xcbApplyDiz(st, sp, rvn)) : ((al_eq(op, sym("cbnz")) && (!(rvn === null))) ? cons(xcbApplyDiz(st, sp, rvn), st) : cons(st, st))))));
+    const sts = (al_truthy(bc) ? xcbEdgeStates(st, sp, xcaCc(nth(1n, ins)), fl) : ((al_truthy(sg) && al_eq(op, sym("tbnz"))) ? cons(xcbSgnRefine(stSg, sp, sgnVn), st) : (al_truthy(sg) ? cons(st, xcbSgnRefine(stSg, sp, sgnVn)) : ((al_eq(op, sym("cbz")) && (!(rvn === null))) ? cons(st, xcbApplyDiz(st, sp, rvn)) : ((al_eq(op, sym("cbnz")) && (!(rvn === null))) ? cons(xcbApplyDiz(st, sp, rvn), st) : cons(st, st))))));
     return xcaCondOut(c1, sts, idx, dec, tgt);
   }
 }

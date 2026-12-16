@@ -3206,38 +3206,34 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// store or call, so delaying the load past them changes nothing.
 // local
 [[nodiscard]] AlVal xa_be_x64_rmw_pure_p(auto ins) {
-  return xa_air_rt_in_list_p(
-    al_str(xa_air_inst_op(ins)),
-    sexp(
-      "l.add",
-      "l.sub",
-      "l.mul",
-      "l.and",
-      "l.or",
-      "l.xor",
-      "l.shl",
-      "l.shr",
-      "l.sar",
-      "l.not",
-      "l.neg",
-      "l.ctz",
-      "l.clz",
-      "l.popcnt",
-      "l.eq",
-      "l.ne",
-      "l.lt",
-      "l.le",
-      "l.gt",
-      "l.ge",
-      "l.ult",
-      "l.ule",
-      "l.ugt",
-      "l.uge",
-      "l.zext",
-      "l.sext",
-      "l.trunc"
-    )
-  );
+  const auto op = al_str(xa_air_inst_op(ins));
+  return (al_equal(op, "l.add") ||
+    al_equal(op, "l.sub") ||
+    al_equal(op, "l.mul") ||
+    al_equal(op, "l.and") ||
+    al_equal(op, "l.or") ||
+    al_equal(op, "l.xor") ||
+    al_equal(op, "l.shl") ||
+    al_equal(op, "l.shr") ||
+    al_equal(op, "l.sar") ||
+    al_equal(op, "l.not") ||
+    al_equal(op, "l.neg") ||
+    al_equal(op, "l.ctz") ||
+    al_equal(op, "l.clz") ||
+    al_equal(op, "l.popcnt") ||
+    al_equal(op, "l.eq") ||
+    al_equal(op, "l.ne") ||
+    al_equal(op, "l.lt") ||
+    al_equal(op, "l.le") ||
+    al_equal(op, "l.gt") ||
+    al_equal(op, "l.ge") ||
+    al_equal(op, "l.ult") ||
+    al_equal(op, "l.ule") ||
+    al_equal(op, "l.ugt") ||
+    al_equal(op, "l.uge") ||
+    al_equal(op, "l.zext") ||
+    al_equal(op, "l.sext") ||
+    al_equal(op, "l.trunc"));
 }
 
 /// Index of the combine using w within the next `fuel` instructions after i (all pure until then), or -1.

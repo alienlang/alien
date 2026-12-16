@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 33 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 35 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -11,6 +11,76 @@ type AlPair struct {
 
 func alSym(s string) AlSym { return AlSym(s) }
 func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
+func alAt(v any, i int64) any {
+	switch x := v.(type) {
+	case string:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
+	case []any:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	case []float64:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	case []int64:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	case []float32:
+		if i < 0 { i += int64(len(x)) }
+		return float64(x[i])
+	case []int32:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
+	case []uint8:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
+	default:
+		return nil
+	}
+}
+func alLen(v any) int64 {
+	switch x := v.(type) {
+	case string:
+		return int64(len(x))
+	case []any:
+		return int64(len(x))
+	case []float64:
+		return int64(len(x))
+	case []int64:
+		return int64(len(x))
+	case []float32:
+		return int64(len(x))
+	case []int32:
+		return int64(len(x))
+	case []uint8:
+		return int64(len(x))
+	case map[any]any:
+		return int64(len(x))
+	case AlPair:
+		var n int64
+		cur := v
+		for p, ok := cur.(AlPair); ok; p, ok = cur.(AlPair) {
+			n++
+			cur = p.Tail
+		}
+		if s, ok := cur.([]any); ok {
+			n += int64(len(s))
+		}
+		return n
+	default:
+		return 0
+	}
+}
+func alSub(s any, i, j int64) any {
+	switch x := s.(type) {
+	case string:
+		return x[i:j]
+	case []any:
+		return x[i:j]
+	default:
+		return nil
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
@@ -2058,99 +2128,48 @@ func xaAcrDioForms() any {
 	return xaAcrDioConcat([]any{xaAcrDioDataForms(), xaAcrDioPoolRoutines(), xaAcrDioAbiRoutines()})
 }
 
+// Decode a compact type-code run (`i` = `"i64"`, `v` = `"val"`) from `s[p..e)` into a list.
+// local
+func xaAcrDioTys(s any, p any, e any, acc any) any {
+	if (p >= e) {
+		return reverse(acc)
+	} else {
+		return xaAcrDioTys(
+			s,
+			alWrap((p + 1)),
+			e,
+			alCons(func() any { if (alAt(s, p) == 118) { return "val" }; return "i64" }(), acc),
+		)
+	}
+}
+
+// Decode packed `"name:arg_tys:ret_tys ..."` string into `xa-acr-dio-expected-sigs` list.
+// local
+func xaAcrDioSigsUnpack(s any, p any, n any, acc any) any {
+	if (p >= n) {
+		return reverse(acc)
+	} else {
+		sp := stringFind(s, " ", p)
+		end := func() any { if (sp < 0) { return n }; return sp }()
+		c1 := stringFind(s, ":", p)
+		c2 := stringFind(s, ":", alWrap((c1 + 1)))
+		return xaAcrDioSigsUnpack(
+			s,
+			alWrap((end + 1)),
+			n,
+			alCons([]any{
+				alCat("rt_acr_", alSub(s, p, c1)),
+				xaAcrDioTys(s, alWrap((c1 + 1)), c2, nil),
+				xaAcrDioTys(s, alWrap((c2 + 1)), end, nil),
+			}, acc),
+		)
+	}
+}
+
 // Return the exact signature allowlist matching every (routine ...) in xa-acr-dio-forms.
 func xaAcrDioExpectedSigs() any {
-	return []any{
-		[]any{"rt_acr_dio_memcpy", []any{"i64", "i64", "i64"}, nil},
-		[]any{"rt_acr_dio_detach_cstr", []any{"i64", "i64", "i64"}, []any{"i64", "i64"}},
-		[]any{"rt_acr_dio_detach_bytes", []any{"i64", "i64", "i64"}, []any{"i64", "i64"}},
-		[]any{"rt_acr_dio_free_buf", []any{"i64", "i64"}, nil},
-		[]any{"rt_acr_dio_read_stream", []any{"i64", "i64"}, []any{"i64", "i64", "i64", "i64"}},
-		[]any{
-			"rt_acr_dio_read_stream_slow",
-			[]any{"i64", "i64", "i64"},
-			[]any{"i64", "i64", "i64", "i64"},
-		},
-		[]any{"rt_acr_dio_stat_at", []any{"i64", "i64", "i64", "i64", "i64"}, []any{"i64"}},
-		[]any{"rt_acr_dio_stat_fd", []any{"i64", "i64"}, []any{"i64"}},
-		[]any{"rt_acr_dio_stat_path", []any{"i64", "i64"}, []any{"i64"}},
-		[]any{"rt_acr_dio_sb_rem", nil, []any{"i64"}},
-		[]any{"rt_acr_dio_detach_argv", []any{"val", "i64"}, []any{"i64", "i64"}},
-		[]any{"rt_acr_dio_grow_buf", []any{"i64", "i64", "i64", "i64", "i64"}, []any{"i64"}},
-		[]any{"rt_acr_dio_wait_fd", []any{"i64", "i64", "i64"}, []any{"i64"}},
-		[]any{"rt_acr_dio_rl_lookahead", []any{"i64", "i64"}, []any{"i64"}},
-		[]any{"rt_acr_dio_stdin_mode", nil, []any{"i64"}},
-		[]any{"rt_acr_dio_stdin_read1", []any{"i64", "i64"}, []any{"i64"}},
-		[]any{"rt_acr_dio_rl_poison", []any{"i64"}, nil},
-		[]any{"rt_acr_dio_fd_read_line", []any{"i64", "i64", "i64", "i64"}, nil},
-		[]any{"rt_acr_dio_exec_readdir", []any{"i64", "i64", "i64"}, nil},
-		[]any{
-			"rt_acr_dio_exec_fail_job",
-			[]any{"i64", "i64", "i64", "i64", "i64", "i64", "i64", "i64"},
-			nil,
-		},
-		[]any{"rt_acr_dio_exec_sys_exec", []any{"i64"}, nil},
-		[]any{"rt_acr_dio_publish_child", []any{"i64", "i64"}, []any{"i64"}},
-		[]any{"rt_acr_dio_cancelled", []any{"i64"}, []any{"i64"}},
-		[]any{"rt_acr_dio_unpublish_child", []any{"i64"}, nil},
-		[]any{"rt_acr_dio_reap_child", []any{"i64", "i64", "i64", "i64"}, []any{"i64"}},
-		[]any{"rt_acr_dio_write_nonblock", []any{"i64", "i64", "i64"}, []any{"i64", "i64"}},
-		[]any{"rt_acr_dio_write_all", []any{"i64", "i64", "i64", "i64"}, []any{"i64"}},
-		[]any{"rt_acr_dio_cancel_proc", []any{"i64", "i64"}, nil},
-		[]any{"rt_acr_dio_exec_proc_spawn", []any{"i64"}, nil},
-		[]any{"rt_acr_dio_exec_proc_write", []any{"i64"}, nil},
-		[]any{"rt_acr_dio_exec_proc_read_line", []any{"i64"}, nil},
-		[]any{"rt_acr_dio_exec_proc_wait", []any{"i64"}, nil},
-		[]any{"rt_acr_dio_exec_write_slow", []any{"i64"}, nil},
-		[]any{"rt_acr_dio_flock_identity", []any{"i64", "i64", "i64"}, []any{"i64"}},
-		[]any{"rt_acr_dio_flock_wait", []any{"i64", "i64", "i64"}, []any{"i64"}},
-		[]any{"rt_acr_dio_sync_dir", []any{"i64"}, []any{"i64"}},
-		[]any{"rt_acr_dio_exec_fd", []any{"i64", "i64", "i64", "i64"}, nil},
-		[]any{"rt_acr_dio_exec_job", []any{"i64"}, nil},
-		[]any{"rt_acr_dio_op_is_fast", []any{"i64"}, []any{"i64"}},
-		[]any{"rt_acr_dio_spawn_worker", []any{"i64", "i64"}, []any{"i64"}},
-		[]any{"rt_acr_dio_maybe_grow", nil, nil},
-		[]any{"rt_acr_dio_blocked_maybe_grow", nil, nil},
-		[]any{"rt_acr_dio_fast_maybe_grow", nil, nil},
-		[]any{"rt_acr_dio_job_blocking", []any{"i64"}, []any{"i64"}},
-		[]any{"rt_acr_dio_cancel_job", []any{"i64"}, nil},
-		[]any{"rt_acr_dio_append_locked", []any{"i64", "i64", "i64"}, nil},
-		[]any{"rt_acr_dio_unlink_locked", []any{"i64", "i64", "i64", "i64"}, nil},
-		[]any{"rt_acr_dio_retry_head_locked", nil, []any{"i64", "i64", "i64"}},
-		[]any{"rt_acr_dio_defer_flock", []any{"i64"}, []any{"i64"}},
-		[]any{"rt_acr_dio_worker_loop", []any{"i64", "i64"}, nil},
-		[]any{"rt_acr_dio_worker_entry", []any{"i64"}, nil},
-		[]any{"rt_acr_dio_fast_worker_entry", []any{"i64"}, nil},
-		[]any{"rt_acr_dio_ensure", nil, nil},
-		[]any{"rt_acr_dio_fast_ensure", nil, nil},
-		[]any{"rt_acr_dio_enqueue", []any{"i64", "i64"}, nil},
-		[]any{"rt_acr_dio_submit_and_wait", []any{"i64", "i64"}, nil},
-		[]any{"rt_acr_io_read_file", []any{"val"}, []any{"val"}},
-		[]any{"rt_acr_dio_finish_write_handoff", []any{"i64", "i64", "i64", "i64", "i64", "i64"}, nil},
-		[]any{"rt_acr_io_write_file", []any{"val", "val"}, []any{"val"}},
-		[]any{"rt_acr_io_append_file", []any{"val", "val"}, []any{"val"}},
-		[]any{"rt_acr_io_bytes_write_file", []any{"val", "val", "val"}, []any{"val"}},
-		[]any{"rt_acr_io_sys_stat", []any{"val"}, []any{"val"}},
-		[]any{"rt_acr_io_sys_mkdir", []any{"val"}, []any{"val"}},
-		[]any{"rt_acr_io_sys_rename", []any{"val", "val"}, []any{"val"}},
-		[]any{"rt_acr_io_sys_unlink", []any{"val"}, []any{"val"}},
-		[]any{"rt_acr_io_sys_lstat", []any{"val"}, []any{"val"}},
-		[]any{"rt_acr_io_sys_readlink", []any{"val"}, []any{"val"}},
-		[]any{"rt_acr_io_sys_getcwd", nil, []any{"val"}},
-		[]any{"rt_acr_io_sys_readdir", []any{"val"}, []any{"val"}},
-		[]any{"rt_acr_dio_finish_read_line", []any{"i64"}, []any{"val"}},
-		[]any{"rt_acr_io_read_line", nil, []any{"val"}},
-		[]any{"rt_acr_io_sys_exec", []any{"val", "val"}, []any{"val"}},
-		[]any{"rt_acr_io_proc_spawn", []any{"val"}, []any{"val"}},
-		[]any{"rt_acr_io_proc_write", []any{"val", "val"}, []any{"val"}},
-		[]any{"rt_acr_io_proc_read_line", []any{"val"}, []any{"val"}},
-		[]any{"rt_acr_io_proc_wait", []any{"val"}, []any{"val"}},
-		[]any{"rt_acr_io_shm_ring_call", []any{"val", "val", "val"}, []any{"val"}},
-		[]any{"rt_acr_dio_fd_job", []any{"i64", "i64", "i64", "i64"}, []any{"val"}},
-		[]any{"rt_acr_io_fd_flock", []any{"val", "val"}, []any{"val"}},
-		[]any{"rt_acr_io_fd_fdatasync", []any{"val"}, []any{"val"}},
-		[]any{"rt_acr_io_fd_fsync_dir", []any{"val"}, []any{"val"}},
-	}
+	s := "dio_memcpy:iii: dio_detach_cstr:iii:ii dio_detach_bytes:iii:ii dio_free_buf:ii: dio_read_stream:ii:iiii dio_read_stream_slow:iii:iiii dio_stat_at:iiiii:i dio_stat_fd:ii:i dio_stat_path:ii:i dio_sb_rem::i dio_detach_argv:vi:ii dio_grow_buf:iiiii:i dio_wait_fd:iii:i dio_rl_lookahead:ii:i dio_stdin_mode::i dio_stdin_read1:ii:i dio_rl_poison:i: dio_fd_read_line:iiii: dio_exec_readdir:iii: dio_exec_fail_job:iiiiiiii: dio_exec_sys_exec:i: dio_publish_child:ii:i dio_cancelled:i:i dio_unpublish_child:i: dio_reap_child:iiii:i dio_write_nonblock:iii:ii dio_write_all:iiii:i dio_cancel_proc:ii: dio_exec_proc_spawn:i: dio_exec_proc_write:i: dio_exec_proc_read_line:i: dio_exec_proc_wait:i: dio_exec_write_slow:i: dio_flock_identity:iii:i dio_flock_wait:iii:i dio_sync_dir:i:i dio_exec_fd:iiii: dio_exec_job:i: dio_op_is_fast:i:i dio_spawn_worker:ii:i dio_maybe_grow:: dio_blocked_maybe_grow:: dio_fast_maybe_grow:: dio_job_blocking:i:i dio_cancel_job:i: dio_append_locked:iii: dio_unlink_locked:iiii: dio_retry_head_locked::iii dio_defer_flock:i:i dio_worker_loop:ii: dio_worker_entry:i: dio_fast_worker_entry:i: dio_ensure:: dio_fast_ensure:: dio_enqueue:ii: dio_submit_and_wait:ii: io_read_file:v:v dio_finish_write_handoff:iiiiii: io_write_file:vv:v io_append_file:vv:v io_bytes_write_file:vvv:v io_sys_stat:v:v io_sys_mkdir:v:v io_sys_rename:vv:v io_sys_unlink:v:v io_sys_lstat:v:v io_sys_readlink:v:v io_sys_getcwd::v io_sys_readdir:v:v dio_finish_read_line:i:v io_read_line::v io_sys_exec:vv:v io_proc_spawn:v:v io_proc_write:vv:v io_proc_read_line:v:v io_proc_wait:v:v io_shm_ring_call:vvv:v dio_fd_job:iiii:v io_fd_flock:vv:v io_fd_fdatasync:v:v io_fd_fsync_dir:v:v"
+	return xaAcrDioSigsUnpack(s, 0, alLen(s), nil)
 }
 
 // Insert each `(stem . arity)` dirty I/O builtin closure mapping into `m`.

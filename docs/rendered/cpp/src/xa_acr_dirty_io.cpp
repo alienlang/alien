@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 33 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 35 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -186,7 +186,28 @@ template <typename T> inline bool al_is_null(const T& x) {
   else if constexpr (std::is_pointer_v<std::remove_cv_t<std::remove_reference_t<T>>>) return x == nullptr;
   else { (void)x; return false; }
 }
+template <typename F1, typename F2> inline auto al_if(bool c, F1&& a, F2&& b) {
+  using R1 = std::decay_t<std::invoke_result_t<F1>>;
+  using R2 = std::decay_t<std::invoke_result_t<F2>>;
+  if constexpr (std::is_same_v<R1, R2>) {
+    return c ? a() : b();
+  } else if constexpr ((std::is_same_v<R1, std::string> && !std::is_same_v<R2, std::nullptr_t> && std::is_convertible_v<R2, std::string_view>) ||
+                       (std::is_same_v<R2, std::string> && !std::is_same_v<R1, std::nullptr_t> && std::is_convertible_v<R1, std::string_view>)) {
+    return c ? std::string(a()) : std::string(b());
+  } else if constexpr (std::is_integral_v<R1> && !std::is_same_v<R1, bool> &&
+                       std::is_integral_v<R2> && !std::is_same_v<R2, bool>) {
+    return c ? static_cast<int64_t>(a()) : static_cast<int64_t>(b());
+  } else {
+    return c ? AlVal(a()) : AlVal(b());
+  }
+}
 inline int64_t al_fx_wrap(uint64_t u) { return static_cast<int64_t>(u << 3) >> 3; }
+template <typename A, typename B> inline auto al_fx_add(const A& a, const B& b) {
+  using DA = std::decay_t<A>; using DB = std::decay_t<B>;
+  if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
+    return al_fx_wrap(static_cast<uint64_t>(static_cast<int64_t>(a)) + static_cast<uint64_t>(static_cast<int64_t>(b)));
+  } else { return AlVal(a) + AlVal(b); }
+}
 template <typename A, typename B> inline auto al_fx_sub(const A& a, const B& b) {
   using DA = std::decay_t<A>; using DB = std::decay_t<B>;
   if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
@@ -221,6 +242,15 @@ template <typename C> inline auto al_tail(const C& xs) {
     return D(it, xs.end());
   } else { (void)xs; return AlVal{}; }
 }
+template <typename T> inline int64_t al_int(const T& x) {
+  using D = std::decay_t<T>;
+  if constexpr (std::is_integral_v<D> && !std::is_same_v<D, bool>) return static_cast<int64_t>(x);
+  else if constexpr (std::is_floating_point_v<D>) return static_cast<int64_t>(x);
+  else if constexpr (std::is_same_v<D, std::string>) return x.empty() ? int64_t{0} : static_cast<int64_t>(std::stoll(x));
+  else if constexpr (std::is_same_v<D, AlVal>) return x.is_str() ? (x.sv.empty() ? int64_t{0} : static_cast<int64_t>(std::stoll(x.sv))) : static_cast<int64_t>(x);
+  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() ? al_int(*x) : 0;
+  else { (void)x; return 0; }
+}
 template <typename T> inline std::string al_str(const T& x) {
   using D = std::decay_t<T>;
   if constexpr (std::is_same_v<D, std::string>) return x;
@@ -235,10 +265,55 @@ template <typename T> inline std::string al_str(const T& x) {
   else if constexpr (requires { x.has_value(); *x; }) return x.has_value() ? al_str(*x) : std::string("nil");
   else { (void)x; return {}; }
 }
+template <typename C, typename I> inline auto al_at(const C& c, const I& idx) {
+  using D = std::decay_t<C>;
+  const int64_t raw = al_int(idx);
+  if constexpr (std::is_same_v<D, std::string> || std::is_same_v<D, std::string_view>) {
+    const int64_t n = static_cast<int64_t>(c.size());
+    const int64_t k = raw < 0 ? raw + n : raw;
+    if (k < 0 || k >= n) throw std::out_of_range("al_at");
+    return static_cast<int64_t>(static_cast<unsigned char>(c[static_cast<std::size_t>(k)]));
+  } else if constexpr (requires { c.size(); c[std::size_t{0}]; typename D::value_type; }) {
+    const int64_t n = static_cast<int64_t>(c.size());
+    const int64_t k = raw < 0 ? raw + n : raw;
+    if (k < 0 || k >= n) throw std::out_of_range("al_at");
+    return c[static_cast<std::size_t>(k)];
+  } else { (void)c; (void)raw; return AlVal{}; }
+}
 template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
   if constexpr (requires { a.insert(a.end(), b.begin(), b.end()); }) a.insert(a.end(), b.begin(), b.end());
   else { (void)b; }
   return a;
+}
+template <typename C> inline int64_t al_len(const C& c) {
+  using D = std::decay_t<C>;
+  if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());
+  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) {
+    if (c.is_str()) return static_cast<int64_t>(c.sv.size());
+    if (const auto* vp = c.template try_as<std::vector<D>>()) return static_cast<int64_t>(vp->size());
+    if (const auto* mp = c.template try_as<std::unordered_map<D, D>>()) return static_cast<int64_t>(mp->size());
+    return 0;
+  }
+  else if constexpr (requires { c.has_value(); *c; }) return c.has_value() ? al_len(*c) : int64_t{0};
+  else if constexpr (requires { std::tuple_size<D>::value; }) { (void)c; return static_cast<int64_t>(std::tuple_size_v<D>); }
+  else if constexpr (std::is_array_v<std::remove_reference_t<C>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<C>>>, char>) return static_cast<int64_t>(std::string_view(c).size());
+  else if constexpr (std::is_same_v<D, const char*> || std::is_same_v<D, char*>) return c ? static_cast<int64_t>(std::string_view(c).size()) : 0;
+  else { (void)c; return 0; }
+}
+template <typename C, typename I1, typename I2> inline auto al_sub(const C& c, const I1& a, const I2& b) {
+  using D = std::decay_t<C>;
+  const int64_t lo0 = al_int(a), hi0 = al_int(b);
+  if constexpr (std::is_same_v<D, std::string>) {
+    const int64_t n = static_cast<int64_t>(c.size());
+    const int64_t lo = lo0 < 0 ? 0 : (lo0 > n ? n : lo0);
+    const int64_t hi = hi0 < lo ? lo : (hi0 > n ? n : hi0);
+    return c.substr(static_cast<std::size_t>(lo), static_cast<std::size_t>(hi - lo));
+  } else if constexpr (requires { c.begin(); c.size(); }) {
+    const int64_t n = static_cast<int64_t>(c.size());
+    const int64_t lo = lo0 < 0 ? 0 : (lo0 > n ? n : lo0);
+    const int64_t hi = hi0 < lo ? lo : (hi0 > n ? n : hi0);
+    return D(c.begin() + lo, c.begin() + hi);
+  } else { (void)c; (void)lo0; (void)hi0; return AlVal{}; }
 }
 template <typename... Args> inline std::string al_cat(const Args&... args) {
   std::string out;
@@ -252,6 +327,11 @@ template <typename C> inline auto al_reverse(const C& xs) {
   using D = std::decay_t<C>;
   if constexpr (requires { xs.rbegin(); xs.rend(); } && !std::is_same_v<D, std::string>) return D(xs.rbegin(), xs.rend());
   else return AlVal(xs);
+}
+inline int64_t al_string_find(const std::string& s, const std::string& pat, int64_t start) {
+  if (start < 0 || static_cast<std::size_t>(start) > s.size()) return -1;
+  const auto pos = s.find(pat, static_cast<std::size_t>(start));
+  return pos == std::string::npos ? -1 : static_cast<int64_t>(pos);
 }
 
 /// Flatten a list of Alien-S v2 form groups preserving declaration order.
@@ -3414,103 +3494,48 @@ template <typename C> inline auto al_reverse(const C& xs) {
   return xa_acr_dio_concat(al_list(xa_acr_dio_data_forms(), xa_acr_dio_pool_routines(), xa_acr_dio_abi_routines()));
 }
 
+/// Decode a compact type-code run (`i` = `"i64"`, `v` = `"val"`) from `s[p..e)` into a list.
+// local
+[[nodiscard]] AlVal xa_acr_dio_tys(auto s, auto p, auto e, auto acc) {
+  if (p >= e) {
+    return al_reverse(acc);
+  } else {
+    return xa_acr_dio_tys(
+      s,
+      al_fx_add(p, int64_t{1}),
+      e,
+      al_cons(((al_at(s, p) == int64_t{118}) ? "val" : "i64"), acc)
+    );
+  }
+}
+
+/// Decode packed `"name:arg_tys:ret_tys ..."` string into `xa-acr-dio-expected-sigs` list.
+// local
+[[nodiscard]] AlVal xa_acr_dio_sigs_unpack(auto s, auto p, auto n, auto acc) {
+  if (p >= n) {
+    return al_reverse(acc);
+  } else {
+    const auto sp = al_string_find(s, " ", p);
+    const auto end = al_if((sp < int64_t{0}), [&]() { return n; }, [&]() { return sp; });
+    const auto c1 = al_string_find(s, ":", p);
+    const auto c2 = al_string_find(s, ":", al_fx_add(c1, int64_t{1}));
+    return xa_acr_dio_sigs_unpack(
+      s,
+      al_fx_add(end, int64_t{1}),
+      n,
+      al_cons(al_list(
+        al_cat("rt_acr_", al_sub(s, p, c1)),
+        xa_acr_dio_tys(s, al_fx_add(c1, int64_t{1}), c2, nullptr),
+        xa_acr_dio_tys(s, al_fx_add(c2, int64_t{1}), end, nullptr)
+      ), acc)
+    );
+  }
+}
+
 /// Return the exact signature allowlist matching every (routine ...) in xa-acr-dio-forms.
 [[nodiscard]] AlVal xa_acr_dio_expected_sigs() {
-  return sexp(
-    sexp("rt_acr_dio_memcpy", sexp("i64", "i64", "i64"), nullptr),
-    sexp("rt_acr_dio_detach_cstr", sexp("i64", "i64", "i64"), sexp("i64", "i64")),
-    sexp("rt_acr_dio_detach_bytes", sexp("i64", "i64", "i64"), sexp("i64", "i64")),
-    sexp("rt_acr_dio_free_buf", sexp("i64", "i64"), nullptr),
-    sexp("rt_acr_dio_read_stream", sexp("i64", "i64"), sexp("i64", "i64", "i64", "i64")),
-    sexp(
-      "rt_acr_dio_read_stream_slow",
-      sexp("i64", "i64", "i64"),
-      sexp("i64", "i64", "i64", "i64")
-    ),
-    sexp("rt_acr_dio_stat_at", sexp("i64", "i64", "i64", "i64", "i64"), sexp("i64")),
-    sexp("rt_acr_dio_stat_fd", sexp("i64", "i64"), sexp("i64")),
-    sexp("rt_acr_dio_stat_path", sexp("i64", "i64"), sexp("i64")),
-    sexp("rt_acr_dio_sb_rem", nullptr, sexp("i64")),
-    sexp("rt_acr_dio_detach_argv", sexp("val", "i64"), sexp("i64", "i64")),
-    sexp("rt_acr_dio_grow_buf", sexp("i64", "i64", "i64", "i64", "i64"), sexp("i64")),
-    sexp("rt_acr_dio_wait_fd", sexp("i64", "i64", "i64"), sexp("i64")),
-    sexp("rt_acr_dio_rl_lookahead", sexp("i64", "i64"), sexp("i64")),
-    sexp("rt_acr_dio_stdin_mode", nullptr, sexp("i64")),
-    sexp("rt_acr_dio_stdin_read1", sexp("i64", "i64"), sexp("i64")),
-    sexp("rt_acr_dio_rl_poison", sexp("i64"), nullptr),
-    sexp("rt_acr_dio_fd_read_line", sexp("i64", "i64", "i64", "i64"), nullptr),
-    sexp("rt_acr_dio_exec_readdir", sexp("i64", "i64", "i64"), nullptr),
-    sexp(
-      "rt_acr_dio_exec_fail_job",
-      sexp("i64", "i64", "i64", "i64", "i64", "i64", "i64", "i64"),
-      nullptr
-    ),
-    sexp("rt_acr_dio_exec_sys_exec", sexp("i64"), nullptr),
-    sexp("rt_acr_dio_publish_child", sexp("i64", "i64"), sexp("i64")),
-    sexp("rt_acr_dio_cancelled", sexp("i64"), sexp("i64")),
-    sexp("rt_acr_dio_unpublish_child", sexp("i64"), nullptr),
-    sexp("rt_acr_dio_reap_child", sexp("i64", "i64", "i64", "i64"), sexp("i64")),
-    sexp("rt_acr_dio_write_nonblock", sexp("i64", "i64", "i64"), sexp("i64", "i64")),
-    sexp("rt_acr_dio_write_all", sexp("i64", "i64", "i64", "i64"), sexp("i64")),
-    sexp("rt_acr_dio_cancel_proc", sexp("i64", "i64"), nullptr),
-    sexp("rt_acr_dio_exec_proc_spawn", sexp("i64"), nullptr),
-    sexp("rt_acr_dio_exec_proc_write", sexp("i64"), nullptr),
-    sexp("rt_acr_dio_exec_proc_read_line", sexp("i64"), nullptr),
-    sexp("rt_acr_dio_exec_proc_wait", sexp("i64"), nullptr),
-    sexp("rt_acr_dio_exec_write_slow", sexp("i64"), nullptr),
-    sexp("rt_acr_dio_flock_identity", sexp("i64", "i64", "i64"), sexp("i64")),
-    sexp("rt_acr_dio_flock_wait", sexp("i64", "i64", "i64"), sexp("i64")),
-    sexp("rt_acr_dio_sync_dir", sexp("i64"), sexp("i64")),
-    sexp("rt_acr_dio_exec_fd", sexp("i64", "i64", "i64", "i64"), nullptr),
-    sexp("rt_acr_dio_exec_job", sexp("i64"), nullptr),
-    sexp("rt_acr_dio_op_is_fast", sexp("i64"), sexp("i64")),
-    sexp("rt_acr_dio_spawn_worker", sexp("i64", "i64"), sexp("i64")),
-    sexp("rt_acr_dio_maybe_grow", nullptr, nullptr),
-    sexp("rt_acr_dio_blocked_maybe_grow", nullptr, nullptr),
-    sexp("rt_acr_dio_fast_maybe_grow", nullptr, nullptr),
-    sexp("rt_acr_dio_job_blocking", sexp("i64"), sexp("i64")),
-    sexp("rt_acr_dio_cancel_job", sexp("i64"), nullptr),
-    sexp("rt_acr_dio_append_locked", sexp("i64", "i64", "i64"), nullptr),
-    sexp("rt_acr_dio_unlink_locked", sexp("i64", "i64", "i64", "i64"), nullptr),
-    sexp("rt_acr_dio_retry_head_locked", nullptr, sexp("i64", "i64", "i64")),
-    sexp("rt_acr_dio_defer_flock", sexp("i64"), sexp("i64")),
-    sexp("rt_acr_dio_worker_loop", sexp("i64", "i64"), nullptr),
-    sexp("rt_acr_dio_worker_entry", sexp("i64"), nullptr),
-    sexp("rt_acr_dio_fast_worker_entry", sexp("i64"), nullptr),
-    sexp("rt_acr_dio_ensure", nullptr, nullptr),
-    sexp("rt_acr_dio_fast_ensure", nullptr, nullptr),
-    sexp("rt_acr_dio_enqueue", sexp("i64", "i64"), nullptr),
-    sexp("rt_acr_dio_submit_and_wait", sexp("i64", "i64"), nullptr),
-    sexp("rt_acr_io_read_file", sexp("val"), sexp("val")),
-    sexp(
-      "rt_acr_dio_finish_write_handoff",
-      sexp("i64", "i64", "i64", "i64", "i64", "i64"),
-      nullptr
-    ),
-    sexp("rt_acr_io_write_file", sexp("val", "val"), sexp("val")),
-    sexp("rt_acr_io_append_file", sexp("val", "val"), sexp("val")),
-    sexp("rt_acr_io_bytes_write_file", sexp("val", "val", "val"), sexp("val")),
-    sexp("rt_acr_io_sys_stat", sexp("val"), sexp("val")),
-    sexp("rt_acr_io_sys_mkdir", sexp("val"), sexp("val")),
-    sexp("rt_acr_io_sys_rename", sexp("val", "val"), sexp("val")),
-    sexp("rt_acr_io_sys_unlink", sexp("val"), sexp("val")),
-    sexp("rt_acr_io_sys_lstat", sexp("val"), sexp("val")),
-    sexp("rt_acr_io_sys_readlink", sexp("val"), sexp("val")),
-    sexp("rt_acr_io_sys_getcwd", nullptr, sexp("val")),
-    sexp("rt_acr_io_sys_readdir", sexp("val"), sexp("val")),
-    sexp("rt_acr_dio_finish_read_line", sexp("i64"), sexp("val")),
-    sexp("rt_acr_io_read_line", nullptr, sexp("val")),
-    sexp("rt_acr_io_sys_exec", sexp("val", "val"), sexp("val")),
-    sexp("rt_acr_io_proc_spawn", sexp("val"), sexp("val")),
-    sexp("rt_acr_io_proc_write", sexp("val", "val"), sexp("val")),
-    sexp("rt_acr_io_proc_read_line", sexp("val"), sexp("val")),
-    sexp("rt_acr_io_proc_wait", sexp("val"), sexp("val")),
-    sexp("rt_acr_io_shm_ring_call", sexp("val", "val", "val"), sexp("val")),
-    sexp("rt_acr_dio_fd_job", sexp("i64", "i64", "i64", "i64"), sexp("val")),
-    sexp("rt_acr_io_fd_flock", sexp("val", "val"), sexp("val")),
-    sexp("rt_acr_io_fd_fdatasync", sexp("val"), sexp("val")),
-    sexp("rt_acr_io_fd_fsync_dir", sexp("val"), sexp("val"))
-  );
+  const auto s = "dio_memcpy:iii: dio_detach_cstr:iii:ii dio_detach_bytes:iii:ii dio_free_buf:ii: dio_read_stream:ii:iiii dio_read_stream_slow:iii:iiii dio_stat_at:iiiii:i dio_stat_fd:ii:i dio_stat_path:ii:i dio_sb_rem::i dio_detach_argv:vi:ii dio_grow_buf:iiiii:i dio_wait_fd:iii:i dio_rl_lookahead:ii:i dio_stdin_mode::i dio_stdin_read1:ii:i dio_rl_poison:i: dio_fd_read_line:iiii: dio_exec_readdir:iii: dio_exec_fail_job:iiiiiiii: dio_exec_sys_exec:i: dio_publish_child:ii:i dio_cancelled:i:i dio_unpublish_child:i: dio_reap_child:iiii:i dio_write_nonblock:iii:ii dio_write_all:iiii:i dio_cancel_proc:ii: dio_exec_proc_spawn:i: dio_exec_proc_write:i: dio_exec_proc_read_line:i: dio_exec_proc_wait:i: dio_exec_write_slow:i: dio_flock_identity:iii:i dio_flock_wait:iii:i dio_sync_dir:i:i dio_exec_fd:iiii: dio_exec_job:i: dio_op_is_fast:i:i dio_spawn_worker:ii:i dio_maybe_grow:: dio_blocked_maybe_grow:: dio_fast_maybe_grow:: dio_job_blocking:i:i dio_cancel_job:i: dio_append_locked:iii: dio_unlink_locked:iiii: dio_retry_head_locked::iii dio_defer_flock:i:i dio_worker_loop:ii: dio_worker_entry:i: dio_fast_worker_entry:i: dio_ensure:: dio_fast_ensure:: dio_enqueue:ii: dio_submit_and_wait:ii: io_read_file:v:v dio_finish_write_handoff:iiiiii: io_write_file:vv:v io_append_file:vv:v io_bytes_write_file:vvv:v io_sys_stat:v:v io_sys_mkdir:v:v io_sys_rename:vv:v io_sys_unlink:v:v io_sys_lstat:v:v io_sys_readlink:v:v io_sys_getcwd::v io_sys_readdir:v:v dio_finish_read_line:i:v io_read_line::v io_sys_exec:vv:v io_proc_spawn:v:v io_proc_write:vv:v io_proc_read_line:v:v io_proc_wait:v:v io_shm_ring_call:vvv:v dio_fd_job:iiii:v io_fd_flock:vv:v io_fd_fdatasync:v:v io_fd_fsync_dir:v:v";
+  return xa_acr_dio_sigs_unpack(s, int64_t{0}, al_len(s), nullptr);
 }
 
 /// Insert each `(stem . arity)` dirty I/O builtin closure mapping into `m`.

@@ -30,6 +30,9 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN,
     return True if (a is b or a == b) else None
 def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vectors/lists by element count
     return 0 if v is None else (len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v))
+def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
+    if not isinstance(s, str): return s[i:j]
+    return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
 def al_vec_ref(v, i): return v[i]  # negative i counts from the end; out of range is an error
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
@@ -3291,26 +3294,24 @@ def xa_be_x64_leaf_epi_pops_p(code, p, pushes, alloc):
 
 # Map boxed `!ffi` zero-copy crypto runtime label `rtn` (with exact arity `n`) to its `no-tc` kernel label, or nil.
 def xa_be_leaf_zc_rt_target(rtn, n):
-    hit = assoc(
-        rtn,
-        [
-            cons("rt_ffi_zc_sha256", cons(4, "rt_zc_sha256_raw")),
-            cons("rt_ffi_zc_hmac_sha256", cons(6, "rt_zc_hmac_sha256_raw")),
-            cons("rt_ffi_zc_chacha20_hp_mask", cons(6, "rt_zc_chacha20_hp_mask_raw")),
-            cons("rt_ffi_zc_chacha20_block", cons(7, "rt_zc_chacha20_block_raw")),
-            cons("rt_ffi_zc_chacha20_xor", cons(9, "rt_zc_chacha20_xor_raw")),
-            cons("rt_ffi_zc_aes128_gcm_seal", cons(12, "rt_zc_aes128_gcm_seal_ctx")),
-            cons("rt_ffi_zc_aes128_gcm_open", cons(12, "rt_zc_aes128_gcm_open_ctx")),
-            cons("rt_ffi_zc_aes256_gcm_seal", cons(12, "rt_zc_aes256_gcm_seal_ctx")),
-            cons("rt_ffi_zc_aes256_gcm_open", cons(12, "rt_zc_aes256_gcm_open_ctx")),
-            cons("rt_ffi_zc_chacha20_poly1305_seal", cons(12, "rt_zc_chacha20_poly1305_seal_ctx")),
-            cons("rt_ffi_zc_chacha20_poly1305_open", cons(12, "rt_zc_chacha20_poly1305_open_ctx"))
-        ]
-    )
-    if (pairp(hit) and al_num_eq(head(tail(hit)), n)):
-        return tail(tail(hit))
-    else:
+    if ((not stringp(rtn)) or
+        (al_len(rtn) < 16) or
+        (not al_truthy(string_eq_at(rtn, 0, "rt_ffi_zc_")))):
         return None
+    else:
+        stem = al_sub(rtn, 10, al_len(rtn))
+        c = xa_kv_code(
+            stem,
+            " sha256:4 hmac_sha256:6 hmac_sha256_trunc:6 aes128_ecb_block:6 aes256_ecb_block:6 chacha20_hp_mask:6 chacha20_block:7 chacha20_xor:9 hkdf_sha256_extract:6 hkdf_sha256_expand:6 hkdf_sha256_expand_label:8 aes128_gcm_seal:< aes128_gcm_open:< aes128_gcm_open_noclobb:< aes256_gcm_seal:< aes256_gcm_open:< aes256_gcm_open_noclobb:< chacha20_poly1305_seal:< chacha20_poly1305_open:< chacha20_poly1305_open_noclobb:< aes128_gcm_ctx_seal:; aes128_gcm_ctx_open:; aes128_gcm_ctx_open_noclobb:; aes256_gcm_ctx_seal:; aes256_gcm_ctx_open:; aes256_gcm_ctx_open_noclobb:; aes128_ecb_ctx_init:3 aes128_ecb_ctx_encrypt_block:5 aes128_ecb_ctx_hp_mask:5 aes128_ecb_ctx_wipe:1 aes256_ecb_ctx_init:3 aes256_ecb_ctx_encrypt_block:5 aes256_ecb_ctx_hp_mask:5 aes256_ecb_ctx_wipe:1 aes128_gcm_ctx_init:3 aes128_gcm_ctx_wipe:1 aes256_gcm_ctx_init:3 aes256_gcm_ctx_wipe:1 "
+        )
+        if (al_num_eq(c, 0) or (not al_num_eq(al_wrap((c - 48)), n))):
+            return None
+        elif (al_num_eq(n, 11) or al_num_eq(n, 12)):
+            return ("rt_zc_" + stem + "_ctx")
+        elif (al_num_eq(n, 1) or al_num_eq(n, 3) or al_num_eq(n, 5)):
+            return ("rt_zc_" + stem)
+        else:
+            return ("rt_zc_" + stem + "_raw")
 
 # True when `params` is a list of alternating `(c-ptr, i64)` pairs.
 # local
@@ -3324,7 +3325,7 @@ def xa_be_leaf_zc_pairs_ok_p(params):
     else:
         return None
 
-# True when `params` matches the exact zero-copy C-ABI parameter layout for `nparams` (4/6/12 pairs, or 7/9 with counter).
+# True when `params` matches the exact zero-copy C-ABI parameter layout for `nparams` (4/6/8/12 pairs, 1/3/5/11 ctx+pairs, or 7/9 counter).
 # local
 def xa_be_leaf_zc_params_ok_p(params, nparams):
     if (al_num_eq(nparams, 7) or al_num_eq(nparams, 9)):
@@ -3348,6 +3349,16 @@ def xa_be_leaf_zc_params_ok_p(params, nparams):
                     else None
                 )
                 if pairp(tail(params))
+                else None
+            )
+            if pairp(params)
+            else None
+        )
+    elif al_num_eq((nparams & 1), 1):
+        return (
+            (
+                xa_be_leaf_zc_pairs_ok_p(tail(params))
+                if al_equal(xa_be_x64_param_fty(head(params)), "c-ptr")
                 else None
             )
             if pairp(params)
@@ -3611,11 +3622,7 @@ def xa_be_leaf_zc_crypto_match(d, flbl, idx):
     nparams = xa_list_len(params)
     ret_ty = str(xa_ffi_exp_ret(d))
     if (not (pairp(hit) and
-        (al_num_eq(nparams, 4) or
-            al_num_eq(nparams, 6) or
-            al_num_eq(nparams, 7) or
-            al_num_eq(nparams, 9) or
-            al_num_eq(nparams, 12)) and
+        al_truthy(xa_be_x64_leaf_in_p(nparams, [1, 3, 4, 5, 6, 7, 8, 9, 11, 12])) and
         (al_equal(ret_ty, "i64") or al_equal(ret_ty, "int")) and
         al_truthy(xa_be_leaf_zc_params_ok_p(params, nparams)) and
         al_equal(string_downcase(str(xa_air_fn_name(head(hit)))), string_downcase(str(xa_ffi_exp_alien_fn(d)))))):
@@ -3631,13 +3638,13 @@ def xa_be_leaf_zc_crypto_match(d, flbl, idx):
         else:
             return xa_be_leaf_zc_walk(xa_be_leaf_zc_blk_map(blks, 0, nb, {}), eblk, head(pm), tail(pm), nparams, {}, 64)
 
-# Build SysV x86-64 `xa_lf_fast_<c-sym>` MIR: tail jump (<= 6 args) or framed stack packer for 7 (64B), 9 (80B), 12 (96B).
+# Build SysV x86-64 `xa_lf_fast_<c-sym>` MIR: tail jump (<= 6 args) or framed stack packer for 7/8 (64B), 9 (80B), 11/12 (96B).
 # local
 def xa_be_x64_leaf_zc_fast_body(c_sym, rt_zc_sym, nparams):
     if (nparams <= 6):
         return [[0, xa_be_leaf_fast_lbl(c_sym)], [7, rt_zc_sym]]
     else:
-        fsz = (64 if al_num_eq(nparams, 7) else (80 if al_num_eq(nparams, 9) else 96))
+        fsz = (64 if (al_num_eq(nparams, 7) or al_num_eq(nparams, 8)) else (80 if al_num_eq(nparams, 9) else 96))
         b0 = al_wrap((0 - fsz))
         d = xa_be_leaf_mk_desc("x86-64", "sysv", True, None, None, fsz, None)
         pack_regs = [
@@ -3648,7 +3655,20 @@ def xa_be_x64_leaf_zc_fast_body(c_sym, rt_zc_sym, nparams):
             [3, 5, al_wrap((b0 + 32)), 8],
             [3, 5, al_wrap((b0 + 40)), 9]
         ]
-        pack_stk = ([[2, 0, 5, 16], [3, 5, -16, 0]] if al_num_eq(nparams, 7) else ([[2, 0, 5, 16], [2, 10, 5, 24], [3, 5, -32, 0], [3, 5, -24, 10], [2, 0, 5, 32], [3, 5, -16, 0]] if al_num_eq(nparams, 9) else [
+        pack_stk = ([[2, 0, 5, 16], [3, 5, -16, 0]] if al_num_eq(nparams, 7) else ([[2, 0, 5, 16], [2, 10, 5, 24], [3, 5, -16, 0], [3, 5, -8, 10]] if al_num_eq(nparams, 8) else ([[2, 0, 5, 16], [2, 10, 5, 24], [3, 5, -32, 0], [3, 5, -24, 10], [2, 0, 5, 32], [3, 5, -16, 0]] if al_num_eq(nparams, 9) else ([
+            [2, 0, 5, 16],
+            [2, 10, 5, 24],
+            [3, 5, -48, 0],
+            [3, 5, -40, 10],
+            [2, 0, 5, 32],
+            [2, 10, 5, 40],
+            [3, 5, -32, 0],
+            [3, 5, -24, 10],
+            [2, 0, 5, 48],
+            [27, 10, 10],
+            [3, 5, -16, 0],
+            [3, 5, -8, 10]
+        ] if al_num_eq(nparams, 11) else [
             [2, 0, 5, 16],
             [2, 10, 5, 24],
             [3, 5, -48, 0],
@@ -3661,7 +3681,7 @@ def xa_be_x64_leaf_zc_fast_body(c_sym, rt_zc_sym, nparams):
             [2, 10, 5, 56],
             [3, 5, -16, 0],
             [3, 5, -8, 10]
-        ]))
+        ]))))
         return cons(
             [0, xa_be_leaf_fast_lbl(c_sym)],
             xa_append_fast(

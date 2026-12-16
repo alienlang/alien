@@ -2673,112 +2673,12 @@ private func xaAirRtW1dHmacSha256RawPiece1() -> Any? {
         "let*",
         [["scratch", "ptr", ["alloca", 288]], ["shani", "i64", ["call", "rt_w1d_sha256_hw_flag"]]],
         [
-            "if",
-            ["==", "klen", 32],
-            [
-                "let*",
-                [
-                    ["kptr", "ptr", ["i64->ptr", "kp"]],
-                    ["k0", "i64", ["load", "i64", "kptr", 0]],
-                    ["k1", "i64", ["load", "i64", "kptr", 8]],
-                    ["k2", "i64", ["load", "i64", "kptr", 16]],
-                    ["k3", "i64", ["load", "i64", "kptr", 24]],
-                    ["hcp", "ptr", ["i64->ptr", ["val->i64", ["data", "rt_d_hmac_consts"]]]],
-                    ["ip16", ["vec", "i8", 16], ["vload", ["vec", "i8", 16], "hcp", 0]],
-                    ["op16", ["vec", "i8", 16], ["vload", ["vec", "i8", 16], "hcp", 16]]
-                ],
-                ["store", "i64", "scratch", 32, ["xor", "k0", 3906369333256140342]],
-                ["store", "i64", "scratch", 40, ["xor", "k1", 3906369333256140342]],
-                ["store", "i64", "scratch", 48, ["xor", "k2", 3906369333256140342]],
-                ["store", "i64", "scratch", 56, ["xor", "k3", 3906369333256140342]],
-                ["vstore", ["vec", "i8", 16], "scratch", 64, "ip16"],
-                ["vstore", ["vec", "i8", 16], "scratch", 80, "ip16"],
-                ["store", "i64", "scratch", 160, ["xor", "k0", 6655295901103053916]],
-                ["store", "i64", "scratch", 168, ["xor", "k1", 6655295901103053916]],
-                ["store", "i64", "scratch", 176, ["xor", "k2", 6655295901103053916]],
-                ["store", "i64", "scratch", 184, ["xor", "k3", 6655295901103053916]],
-                ["vstore", ["vec", "i8", 16], "scratch", 192, "op16"],
-                ["vstore", ["vec", "i8", 16], "scratch", 208, "op16"]
-            ],
-            [
-                "if",
-                ["u>", "klen", 64],
-                [
-                    "progn",
-                    ["call-void", "rt_sha256_raw", "kp", "klen", ["+", ["ptr->i64", "scratch"], 32]],
-                    [
-                        "let",
-                        [
-                            ["k0", "i64", ["load", "i64", "scratch", 32]],
-                            ["k1", "i64", ["load", "i64", "scratch", 40]],
-                            ["k2", "i64", ["load", "i64", "scratch", 48]],
-                            ["k3", "i64", ["load", "i64", "scratch", 56]],
-                            ["hcp", "ptr", ["i64->ptr", ["val->i64", ["data", "rt_d_hmac_consts"]]]]
-                        ],
-                        ["store", "i64", "scratch", 32, ["xor", "k0", 3906369333256140342]],
-                        ["store", "i64", "scratch", 40, ["xor", "k1", 3906369333256140342]],
-                        ["store", "i64", "scratch", 48, ["xor", "k2", 3906369333256140342]],
-                        ["store", "i64", "scratch", 56, ["xor", "k3", 3906369333256140342]],
-                        [
-                            "let",
-                            [
-                                ["ip16", ["vec", "i8", 16], ["vload", ["vec", "i8", 16], "hcp", 0]],
-                                ["op16", ["vec", "i8", 16], ["vload", ["vec", "i8", 16], "hcp", 16]]
-                            ],
-                            ["vstore", ["vec", "i8", 16], "scratch", 64, "ip16"],
-                            ["vstore", ["vec", "i8", 16], "scratch", 80, "ip16"],
-                            ["store", "i64", "scratch", 160, ["xor", "k0", 6655295901103053916]],
-                            ["store", "i64", "scratch", 168, ["xor", "k1", 6655295901103053916]],
-                            ["store", "i64", "scratch", 176, ["xor", "k2", 6655295901103053916]],
-                            ["store", "i64", "scratch", 184, ["xor", "k3", 6655295901103053916]],
-                            ["vstore", ["vec", "i8", 16], "scratch", 192, "op16"],
-                            ["vstore", ["vec", "i8", 16], "scratch", 208, "op16"]
-                        ]
-                    ]
-                ],
-                [
-                    "let",
-                    [
-                        ["kptr", "ptr", ["i64->ptr", "kp"]],
-                        ["ipad", "ptr", ["ptr+", "scratch", 32]],
-                        ["opad", "ptr", ["ptr+", "scratch", 160]],
-                        ["k8", "i64", ["and", "klen", -8]],
-                        ["i", "i64", 0]
-                    ],
-                    [
-                        "while",
-                        ["<", "i", "k8"],
-                        ["store", "i64", "ipad", "i", ["load", "i64", "kptr", "i"]],
-                        ["set!", "i", ["+", "i", 8]]
-                    ],
-                    [
-                        "let",
-                        [["z", "i64", "i"]],
-                        ["while", ["<", "z", 64], ["store", "i64", "ipad", "z", 0], ["set!", "z", ["+", "z", 8]]]
-                    ],
-                    [
-                        "while",
-                        ["<", "i", "klen"],
-                        ["store", "i8", "ipad", "i", ["load", "i8", "kptr", "i"]],
-                        ["set!", "i", ["+", "i", 1]]
-                    ],
-                    [
-                        "let",
-                        [["j", "i64", 0]],
-                        [
-                            "while",
-                            ["<", "j", 8],
-                            [
-                                "let",
-                                [["kw", "i64", ["loadx", "i64", "ipad", "j", 8, 0]]],
-                                ["storex", "i64", "ipad", "j", 8, 0, ["xor", "kw", 3906369333256140342]],
-                                ["storex", "i64", "opad", "j", 8, 0, ["xor", "kw", 6655295901103053916]]
-                            ],
-                            ["set!", "j", ["+", "j", 1]]
-                        ]
-                    ]
-                ]
-            ]
+            "call-void",
+            "rt_w1d_hmac_init_pads",
+            "kp",
+            "klen",
+            ["ptr+", "scratch", 32],
+            ["ptr+", "scratch", 160]
         ],
         [
             "let",

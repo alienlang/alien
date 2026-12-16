@@ -573,7 +573,7 @@ inline int64_t al_bytes_u32_at(const std::string& s, int64_t i) {
 [[nodiscard]] AlVal xcl_shim_dsts_in(auto ds, auto allowed, std::string msg);
 [[nodiscard]] AlVal xcl_shim_step_a64_pair(auto st, auto ins, auto pol, std::string arch);
 
-/// Table of the 11 zero-copy C-ABI crypto exports: (c-sym fast-rt alien-export nargs).
+/// Table of all 38 zero-copy C-ABI crypto exports: (c-sym fast-rt alien-export nargs).
 [[nodiscard]] AlVal xcl_shim_ops() {
   return sexp(
     sexp(
@@ -589,6 +589,12 @@ inline int64_t al_bytes_u32_at(const std::string& s, int64_t i) {
       int64_t{12}
     ),
     sexp(
+      "alien_aes128_gcm_open_noclobb",
+      "rt_zc_aes128_gcm_open_noclobb_ctx",
+      "crypto_cabi/alien-aes128-gcm-open-noclobb",
+      int64_t{12}
+    ),
+    sexp(
       "alien_aes256_gcm_seal",
       "rt_zc_aes256_gcm_seal_ctx",
       "crypto_cabi/alien-aes256-gcm-seal",
@@ -598,6 +604,12 @@ inline int64_t al_bytes_u32_at(const std::string& s, int64_t i) {
       "alien_aes256_gcm_open",
       "rt_zc_aes256_gcm_open_ctx",
       "crypto_cabi/alien-aes256-gcm-open",
+      int64_t{12}
+    ),
+    sexp(
+      "alien_aes256_gcm_open_noclobb",
+      "rt_zc_aes256_gcm_open_noclobb_ctx",
+      "crypto_cabi/alien-aes256-gcm-open-noclobb",
       int64_t{12}
     ),
     sexp(
@@ -612,11 +624,35 @@ inline int64_t al_bytes_u32_at(const std::string& s, int64_t i) {
       "crypto_cabi/alien-chacha20-poly1305-open",
       int64_t{12}
     ),
+    sexp(
+      "alien_chacha20_poly1305_open_noclobb",
+      "rt_zc_chacha20_poly1305_open_noclobb_ctx",
+      "crypto_cabi/alien-chacha20-poly1305-open-noclobb",
+      int64_t{12}
+    ),
     sexp("alien_sha256", "rt_zc_sha256_raw", "crypto_cabi/alien-sha256", int64_t{4}),
     sexp(
       "alien_hmac_sha256",
       "rt_zc_hmac_sha256_raw",
       "crypto_cabi/alien-hmac-sha256",
+      int64_t{6}
+    ),
+    sexp(
+      "alien_hmac_sha256_trunc",
+      "rt_zc_hmac_sha256_trunc_raw",
+      "crypto_cabi/alien-hmac-sha256-trunc",
+      int64_t{6}
+    ),
+    sexp(
+      "alien_aes128_ecb_block",
+      "rt_zc_aes128_ecb_block_raw",
+      "crypto_cabi/alien-aes128-ecb-block",
+      int64_t{6}
+    ),
+    sexp(
+      "alien_aes256_ecb_block",
+      "rt_zc_aes256_ecb_block_raw",
+      "crypto_cabi/alien-aes256-ecb-block",
       int64_t{6}
     ),
     sexp(
@@ -636,6 +672,132 @@ inline int64_t al_bytes_u32_at(const std::string& s, int64_t i) {
       "rt_zc_chacha20_xor_raw",
       "crypto_cabi/alien-chacha20-xor",
       int64_t{9}
+    ),
+    sexp(
+      "alien_aes128_ecb_ctx_init",
+      "rt_zc_aes128_ecb_ctx_init",
+      "crypto_cabi/alien-aes128-ecb-ctx-init",
+      int64_t{3}
+    ),
+    sexp(
+      "alien_aes128_ecb_ctx_encrypt_block",
+      "rt_zc_aes128_ecb_ctx_encrypt_block",
+      "crypto_cabi/alien-aes128-ecb-ctx-encrypt-block",
+      int64_t{5}
+    ),
+    sexp(
+      "alien_aes128_ecb_ctx_hp_mask",
+      "rt_zc_aes128_ecb_ctx_hp_mask",
+      "crypto_cabi/alien-aes128-ecb-ctx-hp-mask",
+      int64_t{5}
+    ),
+    sexp(
+      "alien_aes128_ecb_ctx_wipe",
+      "rt_zc_aes128_ecb_ctx_wipe",
+      "crypto_cabi/alien-aes128-ecb-ctx-wipe",
+      int64_t{1}
+    ),
+    sexp(
+      "alien_aes256_ecb_ctx_init",
+      "rt_zc_aes256_ecb_ctx_init",
+      "crypto_cabi/alien-aes256-ecb-ctx-init",
+      int64_t{3}
+    ),
+    sexp(
+      "alien_aes256_ecb_ctx_encrypt_block",
+      "rt_zc_aes256_ecb_ctx_encrypt_block",
+      "crypto_cabi/alien-aes256-ecb-ctx-encrypt-block",
+      int64_t{5}
+    ),
+    sexp(
+      "alien_aes256_ecb_ctx_hp_mask",
+      "rt_zc_aes256_ecb_ctx_hp_mask",
+      "crypto_cabi/alien-aes256-ecb-ctx-hp-mask",
+      int64_t{5}
+    ),
+    sexp(
+      "alien_aes256_ecb_ctx_wipe",
+      "rt_zc_aes256_ecb_ctx_wipe",
+      "crypto_cabi/alien-aes256-ecb-ctx-wipe",
+      int64_t{1}
+    ),
+    sexp(
+      "alien_aes128_gcm_ctx_init",
+      "rt_zc_aes128_gcm_ctx_init",
+      "crypto_cabi/alien-aes128-gcm-ctx-init",
+      int64_t{3}
+    ),
+    sexp(
+      "alien_aes128_gcm_ctx_seal",
+      "rt_zc_aes128_gcm_ctx_seal_ctx",
+      "crypto_cabi/alien-aes128-gcm-ctx-seal",
+      int64_t{11}
+    ),
+    sexp(
+      "alien_aes128_gcm_ctx_open",
+      "rt_zc_aes128_gcm_ctx_open_ctx",
+      "crypto_cabi/alien-aes128-gcm-ctx-open",
+      int64_t{11}
+    ),
+    sexp(
+      "alien_aes128_gcm_ctx_open_noclobb",
+      "rt_zc_aes128_gcm_ctx_open_noclobb_ctx",
+      "crypto_cabi/alien-aes128-gcm-ctx-open-noclobb",
+      int64_t{11}
+    ),
+    sexp(
+      "alien_aes128_gcm_ctx_wipe",
+      "rt_zc_aes128_gcm_ctx_wipe",
+      "crypto_cabi/alien-aes128-gcm-ctx-wipe",
+      int64_t{1}
+    ),
+    sexp(
+      "alien_aes256_gcm_ctx_init",
+      "rt_zc_aes256_gcm_ctx_init",
+      "crypto_cabi/alien-aes256-gcm-ctx-init",
+      int64_t{3}
+    ),
+    sexp(
+      "alien_aes256_gcm_ctx_seal",
+      "rt_zc_aes256_gcm_ctx_seal_ctx",
+      "crypto_cabi/alien-aes256-gcm-ctx-seal",
+      int64_t{11}
+    ),
+    sexp(
+      "alien_aes256_gcm_ctx_open",
+      "rt_zc_aes256_gcm_ctx_open_ctx",
+      "crypto_cabi/alien-aes256-gcm-ctx-open",
+      int64_t{11}
+    ),
+    sexp(
+      "alien_aes256_gcm_ctx_open_noclobb",
+      "rt_zc_aes256_gcm_ctx_open_noclobb_ctx",
+      "crypto_cabi/alien-aes256-gcm-ctx-open-noclobb",
+      int64_t{11}
+    ),
+    sexp(
+      "alien_aes256_gcm_ctx_wipe",
+      "rt_zc_aes256_gcm_ctx_wipe",
+      "crypto_cabi/alien-aes256-gcm-ctx-wipe",
+      int64_t{1}
+    ),
+    sexp(
+      "alien_hkdf_sha256_extract",
+      "rt_zc_hkdf_sha256_extract_raw",
+      "crypto_cabi/alien-hkdf-sha256-extract",
+      int64_t{6}
+    ),
+    sexp(
+      "alien_hkdf_sha256_expand",
+      "rt_zc_hkdf_sha256_expand_raw",
+      "crypto_cabi/alien-hkdf-sha256-expand",
+      int64_t{6}
+    ),
+    sexp(
+      "alien_hkdf_sha256_expand_label",
+      "rt_zc_hkdf_sha256_expand_label_raw",
+      "crypto_cabi/alien-hkdf-sha256-expand-label",
+      int64_t{8}
     )
   );
 }
@@ -1992,7 +2154,7 @@ inline int64_t al_bytes_u32_at(const std::string& s, int64_t i) {
   }
 }
 
-/// Arity (`nargs` in {4, 6, 7, 9, 12}) of a fast or slow C-ABI crypto shim policy `pol`, or 0.
+/// Arity (`nargs` in {1, 3, 4, 5, 6, 7, 8, 9, 11, 12}) of a fast or slow C-ABI crypto shim policy `pol`, or 0.
 [[nodiscard]] int64_t xcl_shim_nargs(auto pol) {
   const auto pk = al_at_c<0>(pol);
   if (((pk == int64_t{5}) || (pk == int64_t{6})) &&
@@ -2100,7 +2262,8 @@ inline int64_t al_bytes_u32_at(const std::string& s, int64_t i) {
   } else if (al_equal(tnm, "rt_ffi_val_to_i64")) {
     return al_sym("ffi-unbox");
   } else if ((!al_is_null(row)) && al_equal(tnm, al_nth(int64_t{2}, row))) {
-    if (al_truthy(xav_str_ends_with_p(tnm, "-open"))) {
+    if (al_truthy(xav_str_ends_with_p(tnm, "-open")) ||
+      al_truthy(xav_str_ends_with_p(tnm, "-open-noclobb"))) {
       return al_sym("export-open");
     } else {
       return al_sym("export");
@@ -2303,15 +2466,33 @@ inline int64_t al_bytes_u32_at(const std::string& s, int64_t i) {
   return std::vector<AlVal>{al_at_c<0>(st), cm1};
 }
 
-/// Exact argument register keys read by a C-ABI export (`nargs` in {4, 6, 7, 9, 12} -> 4/6/7/8 AArch64 or 4/6 x64 reg args).
+/// Exact argument register keys read by a C-ABI export (`nargs` in {1, 3, 4, 5, 6, 7, 8, 9, 11, 12}).
 // local
 [[nodiscard]] AlVal xcl_shim_export_arg_regs(bool a64, auto pol) {
   const auto na = xcl_shim_nargs(pol);
-  if (na == int64_t{4}) {
+  if (na == int64_t{1}) {
+    if (a64) {
+      return sexp(int64_t{0});
+    } else {
+      return sexp(int64_t{7});
+    }
+  } else if (na == int64_t{3}) {
+    if (a64) {
+      return sexp(int64_t{0}, int64_t{1}, int64_t{2});
+    } else {
+      return sexp(int64_t{7}, int64_t{6}, int64_t{2});
+    }
+  } else if (na == int64_t{4}) {
     if (a64) {
       return sexp(int64_t{0}, int64_t{1}, int64_t{2}, int64_t{3});
     } else {
       return sexp(int64_t{7}, int64_t{6}, int64_t{2}, int64_t{1});
+    }
+  } else if (na == int64_t{5}) {
+    if (a64) {
+      return sexp(int64_t{0}, int64_t{1}, int64_t{2}, int64_t{3}, int64_t{4});
+    } else {
+      return sexp(int64_t{7}, int64_t{6}, int64_t{2}, int64_t{1}, int64_t{8});
     }
   } else if (na == int64_t{6}) {
     if (a64) {
@@ -2462,30 +2643,17 @@ inline int64_t al_bytes_u32_at(const std::string& s, int64_t i) {
                 return al_and(
                   sp_ok,
                   [&]() -> AlVal {
-                    return al_and(
-                      (lo >= sp_off),
-                      [&]() -> AlVal {
-                        return al_and(
-                          (al_fx_add(lo, csz) <= int64_t{0}),
-                          [&]() -> AlVal {
-                            return al_and(
-                              ((lo & int64_t{3}) == int64_t{0}),
-                              [&]() -> AlVal {
-                                return [&]() -> AlVal {
-                                  const auto cj = xcl_cjoin_range(
-                                    st_k,
-                                    xcl_ckey(lo),
-                                    xcl_ckey(al_fx_add(lo, al_fx_sub(csz, int64_t{1}))),
-                                    int64_t{1}
-                                  );
-                                  return ((!(cj == int64_t{2})) && (!(cj == int64_t{15})) && (!xcl_verdict_p(cj)));
-                                }();
-                              }
-                            );
-                          }
-                        );
-                      }
-                    );
+                    return ((lo >= sp_off) &&
+                      (al_fx_add(lo, csz) <= int64_t{0}) &&
+                      ((lo & int64_t{3}) == int64_t{0}) &&
+                      (xcl_k(
+                        xcl_cjoin_range(
+                          st_k,
+                          xcl_ckey(lo),
+                          xcl_ckey(al_fx_add(lo, al_fx_sub(csz, int64_t{1}))),
+                          int64_t{1}
+                        )
+                      ) == int64_t{1}));
                   }
                 );
               }
@@ -2494,11 +2662,12 @@ inline int64_t al_bytes_u32_at(const std::string& s, int64_t i) {
         );
       }
     );
-    const auto e1 = al_if(al_truthy(ctx_ok), [&]() { return e0; }, [&]() { return al_cons(al_cat("untracked, out-of-frame, or uninitialized/secret ", al_str(csz), "B ctx passed to rt_zc_*"), e0); });
+    const auto e1 = al_if(al_truthy(ctx_ok), [&]() { return e0; }, [&]() { return al_cons(al_cat("untracked, out-of-frame, frame-aliasing, or uninitialized/secret ", al_str(csz), "B ctx passed to rt_zc_*"), e0); });
     const auto rv = [&]() -> AlVal {
       if ((al_len(pol) > int64_t{2}) &&
         (!al_is_null(al_at_c<2>(pol))) &&
-        al_truthy(xav_str_ends_with_p(al_nth(int64_t{2}, al_at_c<2>(pol)), "-open"))) {
+        (al_truthy(xav_str_ends_with_p(al_nth(int64_t{2}, al_at_c<2>(pol)), "-open")) ||
+          al_truthy(xav_str_ends_with_p(al_nth(int64_t{2}, al_at_c<2>(pol)), "-open-noclobb")))) {
         return int64_t{22};
       } else {
         return int64_t{1};

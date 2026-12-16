@@ -789,6 +789,11 @@ function xaeEnvLookup(sym_2: string, lenv: XaeLenv, genv: readonly unknown[]): u
       return true;
     } else if (al_eq(sym_2, sym("nil"))) {
       return null;
+    } else if (al_truthy(xaeLazyPureBiP(sym_2))) {
+      return xaeMakeBuiltin(sym_2);
+    } else if (((!(pairp(al_at(genv, 7n)) && al_eq(head(al_at(genv, 7n)), sym("pure-env")))) &&
+      al_truthy(xaeLazyFfiBiP(sym_2)))) {
+      return xaeMakeBuiltin(sym_2);
     } else {
       const spec = xaeXatSpecLookup(sym_2, genv);
       if ((spec === null)) {

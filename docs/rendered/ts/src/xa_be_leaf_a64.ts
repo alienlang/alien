@@ -3456,19 +3456,24 @@ export function xaBeA64LeafEmitTramp3(cSym: unknown, params0: unknown, cl: unkno
   return xaRevPrepend(entry, xaAppendFast(al_vec_ref(cl, 1n), cons([sym("lbl"), slow], tail(general))));
 }
 
-/** Build AArch64 `xa_lf_fast_<c-sym>` MIR: tail branch (<= 6 args) or framed packer for 7 (64B), 9 (80B), 12 (96B). */
+/** Build AArch64 `xa_lf_fast_<c-sym>` MIR: tail branch (<= 6 args) or framed packer for 7/8 (64B), 9 (80B), 11/12 (96B). */
 // local
 function xaBeA64LeafZcFastBody(cSym: unknown, rtZcSym: unknown, nparams: unknown): unknown {
   if ((nparams <= 6n)) {
     return [[sym("lbl"), xaBeLeafFastLbl(cSym)], [sym("b"), rtZcSym]];
   } else {
-    const fsz = ((nparams === 7n) ? 64n : ((nparams === 9n) ? 80n : 96n));
+    const fsz = (((nparams === 7n) || (nparams === 8n)) ? 64n : ((nparams === 9n) ? 80n : 96n));
     const d = xaBeLeafMkDesc("aarch64", "aapcs64", true, null, null, fsz, null);
     const pack = ((nparams === 7n) ? [
       [sym("stp-off"), 0n, 1n, 31n, 0n],
       [sym("stp-off"), 2n, 3n, 31n, 2n],
       [sym("stp-off"), 4n, 5n, 31n, 4n],
       [sym("str-x"), 6n, 31n, 48n]
+    ] : ((nparams === 8n) ? [
+      [sym("stp-off"), 0n, 1n, 31n, 0n],
+      [sym("stp-off"), 2n, 3n, 31n, 2n],
+      [sym("stp-off"), 4n, 5n, 31n, 4n],
+      [sym("stp-off"), 6n, 7n, 31n, 6n]
     ] : ((nparams === 9n) ? [
       [sym("stp-off"), 0n, 1n, 31n, 0n],
       [sym("stp-off"), 2n, 3n, 31n, 2n],
@@ -3476,6 +3481,15 @@ function xaBeA64LeafZcFastBody(cSym: unknown, rtZcSym: unknown, nparams: unknown
       [sym("stp-off"), 6n, 7n, 31n, 6n],
       [sym("ldr-x"), 9n, 29n, 16n],
       [sym("str-x"), 9n, 31n, 64n]
+    ] : ((nparams === 11n) ? [
+      [sym("stp-off"), 0n, 1n, 31n, 0n],
+      [sym("stp-off"), 2n, 3n, 31n, 2n],
+      [sym("stp-off"), 4n, 5n, 31n, 4n],
+      [sym("stp-off"), 6n, 7n, 31n, 6n],
+      [sym("ldp-off"), 9n, 10n, 29n, 2n],
+      [sym("ldr-x"), 11n, 29n, 32n],
+      [sym("stp-off"), 9n, 10n, 31n, 8n],
+      [sym("stp-off"), 11n, 31n, 31n, 10n]
     ] : [
       [sym("stp-off"), 0n, 1n, 31n, 0n],
       [sym("stp-off"), 2n, 3n, 31n, 2n],
@@ -3485,7 +3499,7 @@ function xaBeA64LeafZcFastBody(cSym: unknown, rtZcSym: unknown, nparams: unknown
       [sym("ldp-off"), 11n, 12n, 29n, 4n],
       [sym("stp-off"), 9n, 10n, 31n, 8n],
       [sym("stp-off"), 11n, 12n, 31n, 10n]
-    ]));
+    ]))));
     return cons(
       [sym("lbl"), xaBeLeafFastLbl(cSym)],
       xaAppendFast(

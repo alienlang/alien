@@ -1,6 +1,34 @@
-% [Alien pure view (erlang) | 35 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 37 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_rt_parse_str_data_rev/4, xa_air_rt_core_data/0, xa_air_rt_core_io_err_routines/0, xa_air_rt_core_io_err_routines_lazy/0, xa_air_rt_core_gc_routines/0, xa_air_rt_core_gc_routines_lazy/0, xa_air_rt_core_num_routines/0, xa_air_rt_core_list_routines/0, xa_air_rt_core_list_routines_lazy/0, xa_air_rt_core_routines/0, xa_air_rt_core_routines_lazy/0, xa_air_rt_core_mod/1, xa_air_rt_w1d_simd_extra_a/0, xa_air_rt_w1d_simd_extra_b/0]).
+-export([xa_air_rt_unpack_sdata/2, xa_air_rt_parse_str_data_rev/4, xa_air_rt_core_data/0, xa_air_rt_core_io_err_routines/0, xa_air_rt_core_io_err_routines_lazy/0, xa_air_rt_core_gc_routines/0, xa_air_rt_core_gc_routines_lazy/0, xa_air_rt_core_num_routines/0, xa_air_rt_core_list_routines/0, xa_air_rt_core_list_routines_lazy/0, xa_air_rt_core_routines/0, xa_air_rt_core_routines_lazy/0, xa_air_rt_core_mod/1, xa_air_rt_w1d_simd_extra_a/0, xa_air_rt_w1d_simd_extra_b/0]).
+
+%% Unpack `"lbl@msg~..."` into `(data lbl "string" msg)` forms prepended onto `tail` (saves static .data).
+% local
+xa_air_rt_unpack_sdata_l(S, P, N, Acc) ->
+    case (P >= N) of
+        true -> Acc;
+        false ->
+            Sep = string_find(S, "~", P),
+            End = case (Sep < 0) of
+                true -> N;
+                false -> Sep
+            end,
+            Atp = string_find(S, "@", P),
+            case ((Atp < 0) orelse (Atp >= End)) of
+                true -> error("xa-air-rt-unpack-sdata: malformed entry");
+                false ->
+                    xa_air_rt_unpack_sdata_l(
+                        S,
+                        al_wrap((End + 1)),
+                        N,
+                        al_cons([data, ("rt_d_" ++ al_sub(S, P, Atp)), "string", al_sub(S, al_wrap((Atp + 1)), End)], Acc)
+                    )
+            end
+    end.
+
+%% Unpack `"lbl@msg~..."` into `(data lbl "string" msg)` forms in order followed by `tail`.
+xa_air_rt_unpack_sdata(S, Tail) ->
+    xa_append_fast(lists:reverse(xa_air_rt_unpack_sdata_l(S, 0, al_len(S), nil)), Tail).
 
 %% Returns M4a core portable runtime static (data ...) forms: formatting tokens, type names, and error messages.
 % -spec xa_air_rt_parse_str_data_rev(any(), integer(), integer(), any()) -> any().

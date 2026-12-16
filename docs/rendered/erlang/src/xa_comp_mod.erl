@@ -2987,17 +2987,10 @@ xa_air_m4b_safe_tail_bi_p(Nm, RtM) ->
     Bi = xa_air_l_rt_builtin(Nm),
     case case (is_list(Bi) andalso Bi =/= []) of
         true ->
-            begin
-                Rtn = al_nth(2, Bi),
-                case xa_be_x64_peep_rt_sv_p(Rtn) of
-                    AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-                    _ ->
-                        maps:is_key(Rtn, RtM)
-                end
-            end;
+            xa_air_ipa_svnm_x64_rt_ok_p(al_nth(2, Bi), RtM);
         false -> nil
     end of
-        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
         _ ->
             xa_set_has(
                 Nm,

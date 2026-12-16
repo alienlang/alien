@@ -3743,6 +3743,24 @@ func xaeParityShiftShadowAndU64() bool {
 			"(bytes-chacha20-xor \"0123456789abcdef0123456789abcdef\" 4294967295 \"0123456789ab\" \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef!\")",
 			"bytes-chacha20: counter overflow",
 			xaeMakeEnv(),
+		)) &&
+		alTruthy(xaeAssertRun(
+			"bytes-hkdf-sha256-expand-basic",
+			"(let* ((prk (sha256 \"ikm-seed\")) (okm (bytes-hkdf-sha256-expand prk \"info\" 42)) (lbl (bytes-hkdf-sha256-expand-label prk \"quic hp\" \"\" 16))) (list (len okm) (len lbl) (not (equal okm lbl))))",
+			[]any{42, 16, true},
+			xaeMakeEnv(),
+		)) &&
+		alTruthy(xaeAssertErrMsg(
+			"bytes-hkdf-sha256-expand-label-empty",
+			"(bytes-hkdf-sha256-expand-label (sha256 \"seed\") \"\" \"\" 16)",
+			"bytes-hkdf-sha256: invalid label",
+			xaeMakeEnv(),
+		)) &&
+		alTruthy(xaeAssertRun(
+			"secret-slot-ecb-eval-parity",
+			"(let* ((s128 (secret-slot-from-bytes \"0123456789abcdef\")) (s256 (secret-slot-from-bytes \"0123456789abcdef0123456789abcdef\")) (blk \"0011223344556677\") (b1 (secret-slot-aes128-ecb s128 blk)) (b2 (secret-slot-aes256-ecb s256 blk)) (sv (u8-vec-copy-str (u8-vec-make 16 0) 0 blk)) (d1 (secret-slot-aes128-ecb-into (u8-vec-make 16 0) s128 sv 16)) (d2 (secret-slot-aes256-ecb-into (u8-vec-make 16 0) s256 sv 16)) (w64 (secret-slot-aes128-ecb-u64 s128 (cat \"xx\" blk \"yy\") 2)) (m5 (secret-slot-aes128-hp-mask5 s128 (cat \"xx\" blk \"yy\") 2)) (exp-m5 (fxor (byte b1 0) (fxor (fxshl (byte b1 1) 8) (fxor (fxshl (byte b1 2) 16) (fxor (fxshl (byte b1 3) 24) (fxshl (byte b1 4) 32)))))) (ok (and (fx= (len b1) 16) (fx= (len b2) 16) (fx= (u8-vec-ref d1 0) (byte b1 0)) (fx= (u8-vec-ref d2 15) (byte b2 15)) (u64= w64 (u64 (bytes-u64-at b1 0))) (fx= m5 exp-m5)))) (secret-slot-wipe! s128) (secret-slot-wipe! s256) ok)",
+			true,
+			xaeMakeEnv(),
 		)))
 }
 

@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 197 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 200 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_word_builtin_info/1, xa_word_push_p/1, xa_word_pushf_p/1, xa_word_pure2_p/1, xa_word_f64load_p/1, xa_word_case_p/1, xa_word_xxh_p/1, xa_word_aead4_p/1, xa_word_keccak_p/2, xa_word_sha512_p/1, xa_word_blake2b_p/2, xa_word_sha1_p/2, xa_word_hmac_keyed_p/2, xa_word_modexp_p/2, xa_word_ret_type/2, xa_word_arg_type/3, xa_word_rt_f64_p/1, xa_word_rt_bitop_p/1, xa_word_bitop_lop/1, xa_word_rt_bits_p/1, xa_word_rt_kind/1, xa_word_strbuf_rt_p/1, xa_word_rt_kind_fact/1, xa_word_rt_fix_p/1, xa_word_rt_fixres_p/1, xa_word_rt_nogc_p/1, xa_word_rt_arity/1, xa_word_rt_arity2_p/1, xa_word_rt_arity1_p/1, xa_word_ntt_rt_p/1, xa_word_rt_arity3_p/1, xa_word_rt_arity5_p/1, xa_word_rt_arity6_p/1, xa_word_rt_arity7_p/1, xa_word_rt_arity8_p/1, xa_word_rt_arity4_p/1, xa_word_rt_arity9_p/1, xa_word_rt_arity12_p/1, xa_word_rt_zc_ffi_p/1, xa_word_zc_ffi_lower_builtin/1, xa_word_push_rt_width/1, xa_word_pushf_rt_width/1, xa_word_u8load_width/1, xa_word_u8set_width/1, xa_word_load_rt_kind/1, xa_air_h2l_word_p/7, xa_air_h2l_word_pushf_p/4, xa_air_h2l_word_emit/10, xa_air_h2l_word_emit_mulhi/8, xa_air_h2l_word_owner_guard/4, xa_air_h2l_word_push_store/5, xa_air_h2l_word_emit_push/7, xa_air_h2l_word_push_val/6, xa_air_h2l_word_push_raw/4, xa_air_h2l_word_push_cold/4, xa_air_h2l_word_span/1, xa_air_h2l_word_mem/1, xa_air_h2l_word_value/4, xa_air_h2l_word_str_guards/7, xa_air_h2l_word_fix_check/6, xa_air_h2l_emit_str_word/10, xa_air_h2l_word_emit_wide/10, xa_air_h2l_word_bounds_tr/7, xa_air_h2l_word_guard_trap/8, xa_air_h2l_word_raw_idx/4, xa_air_h2l_word_bounds/7, xa_air_h2l_word_f64_p/3, xa_air_h2l_word_f64_load/5, xa_air_h2l_word_emit_f64/12, xa_air_h2l_word_f2b_p/4, xa_air_h2l_word_emit_f2b/4, xa_air_h2l_word_b2f_p/3, xa_air_h2l_word_b2f_big/5, xa_air_h2l_word_emit_b2f/6, xa_word_b2f_const_bits/5, xa_air_h2l_word_bitop_p/4, xa_air_h2l_word_emit_bitop/5, xa_air_h2l_word_u8load_raw/5, xa_air_h2l_word_emit_u8load/9, xa_air_h2l_word_u8set_store/6, xa_air_h2l_word_emit_u8set/8, xa_word_u64_cw_rt_kind/1, xa_word_u64_bclo_specs/0, xa_word_u64_rt1_p/1, xa_word_u64_rt2_p/1, xa_word_u64_rt_p/1, xa_word_u64_canon_rt_p/1, xa_word_u64_bin_lop/1, xa_word_u64_cmp_lop/1, xa_word_u64_norm_i64/1, xa_word_u64_const_i64/4, xa_word_u64_const_canon/4, xa_word_u64_put_map/4, xa_word_u64_lookup/2, xa_word_u64_lookup_canon/2, xa_word_u64_lookup_signed/2, xa_word_u64_has_call_blks/3, xa_word_u64_has_call_insts/3, xa_word_u64_peel_clean_blks/3, xa_word_u64_peel_clean_insts/3, xa_word_u64_peel_edges/5, xa_word_u64_peel_term_edges/3, xa_word_u64_peel_prod_p/3, xa_word_u64_peel_param_ok/7, xa_word_u64_peel_any_param/7, xa_word_u64_peel_sfx/3, xa_word_u64_peel_sfx_free_p/2, xa_word_u64_peel_maps/6, xa_word_u64_peel_add_ps/3, xa_word_u64_peel_add_is/5, xa_word_u64_peel_facts/3, xa_word_u64_peel_vops/3, xa_word_u64_peel_bref/5, xa_word_u64_peel_ops/6, xa_word_u64_peel_ps/3, xa_word_u64_peel_is/6, xa_word_u64_peel_ds/3, xa_word_u64_peel_orig/6, xa_word_u64_peel_clone/6, xa_word_u64_peel_entry/2, xa_word_u64_prod_kind/4, xa_word_u64_scan_prods/10, xa_word_u64_scan_prods_is/11, xa_word_u64_cons_kind/5, xa_word_u64_param_cands/7, xa_word_u64_add_bcands/4, xa_word_u64_edge_ok_p/9, xa_word_u64_edge_prune/11, xa_word_u64_edge_prune_ps/11, xa_word_u64_edges_all_ok/9, xa_word_u64_edge_fix/9, xa_word_u64_mark_box/4, xa_word_u64_scan_puses/14, xa_word_u64_scan_puses_is/8, xa_word_u64_scan_tm_ops/6, xa_word_u64_scan_edge_deps/6, xa_word_u64_filter_umat/4, xa_word_u64_filter_names/3, xa_word_u64_eq_edge_ok_p/9, xa_word_u64_eq_edges_ok/10, xa_word_u64_eq_prune_blks/13, xa_word_u64_eq_prune_ps/13, xa_word_u64_eq_fix/17, xa_word_u64_param_names/3, xa_word_u64_mark_arg/6, xa_word_u64_scan_elide/12, xa_word_u64_scan_elide_is/11, xa_word_u64_ev_bad/12, xa_word_u64_init/11, xa_word_u64_block_params/3, xa_word_u64_blk_setup/9, xa_word_u64_mat_blk/3, xa_word_u64_edge_arg/5, xa_word_u64_edge_args/7, xa_word_u64_term_ops/7, xa_word_u64_close_both/6, xa_word_u64_unbox_op/6, xa_word_u64_as_var/2, xa_word_u64_box_to/5, xa_word_u64_bin_fixsafe_p/3, xa_word_u64_emit_rot/5, xa_word_u64_emit_udiv/5, xa_word_u64_call_p/4, xa_word_u64_emit/8, xa_word_l_cse_addc_fn/1, xa_word_l_sr_umulh/4, xa_word_l_fold_loadx_add/6, xa_word_l_sc_check_imm/4, xa_word_l_sr_umulh_step/29, xa_word_l_sc_resolve_param/13, xa_word_kd_caller_u64_const/3]).
+-export([xa_word_builtin_info/1, xa_word_push_p/1, xa_word_pushf_p/1, xa_word_pure2_p/1, xa_word_f64load_p/1, xa_word_case_p/1, xa_word_xxh_p/1, xa_word_aead4_p/1, xa_word_keccak_p/2, xa_word_sha512_p/1, xa_word_blake2b_p/2, xa_word_sha1_p/2, xa_word_hmac_keyed_p/2, xa_word_modexp_p/2, xa_word_ret_type/2, xa_word_arg_type/3, xa_word_rt_f64_p/1, xa_word_rt_bitop_p/1, xa_word_bitop_lop/1, xa_word_rt_bits_p/1, xa_word_rt_kind/1, xa_word_strbuf_rt_p/1, xa_word_rt_kind_fact/1, xa_word_rt_fix_p/1, xa_word_rt_fixres_p/1, xa_word_rt_nogc_p/1, xa_word_rt_arity/1, xa_word_rt_arity2_p/1, xa_word_rt_arity1_p/1, xa_word_ntt_rt_p/1, xa_word_rt_arity3_p/1, xa_word_rt_arity5_p/1, xa_word_rt_arity6_p/1, xa_word_rt_arity7_p/1, xa_word_rt_arity8_p/1, xa_word_rt_arity4_p/1, xa_word_rt_arity9_p/1, xa_word_rt_arity11_p/1, xa_word_rt_arity12_p/1, xa_word_rt_zc_ffi_p/1, xa_word_zc_ffi_code/1, xa_word_zc_ffi_lower_builtin/1, xa_word_zc_ffi_argc_ok_p/2, xa_word_push_rt_width/1, xa_word_pushf_rt_width/1, xa_word_u8load_width/1, xa_word_u8set_width/1, xa_word_load_rt_kind/1, xa_air_h2l_word_p/7, xa_air_h2l_word_pushf_p/4, xa_air_h2l_word_emit/10, xa_air_h2l_word_emit_mulhi/8, xa_air_h2l_word_owner_guard/4, xa_air_h2l_word_push_store/5, xa_air_h2l_word_emit_push/7, xa_air_h2l_word_push_val/6, xa_air_h2l_word_push_raw/4, xa_air_h2l_word_push_cold/4, xa_air_h2l_word_span/1, xa_air_h2l_word_mem/1, xa_air_h2l_word_value/4, xa_air_h2l_word_str_guards/7, xa_air_h2l_word_fix_check/6, xa_air_h2l_emit_str_word/10, xa_air_h2l_word_emit_wide/10, xa_air_h2l_word_bounds_tr/7, xa_air_h2l_word_guard_trap/8, xa_air_h2l_word_raw_idx/4, xa_air_h2l_word_bounds/7, xa_air_h2l_word_f64_p/3, xa_air_h2l_word_f64_load/5, xa_air_h2l_word_emit_f64/12, xa_air_h2l_word_f2b_p/4, xa_air_h2l_word_emit_f2b/4, xa_air_h2l_word_b2f_p/3, xa_air_h2l_word_b2f_big/5, xa_air_h2l_word_emit_b2f/6, xa_word_b2f_const_bits/5, xa_air_h2l_word_bitop_p/4, xa_air_h2l_word_emit_bitop/5, xa_air_h2l_word_u8load_raw/5, xa_air_h2l_word_emit_u8load/9, xa_air_h2l_word_u8set_store/6, xa_air_h2l_word_emit_u8set/8, xa_word_u64_cw_rt_kind/1, xa_word_u64_bclo_specs/0, xa_word_u64_rt1_p/1, xa_word_u64_rt2_p/1, xa_word_u64_rt_p/1, xa_word_u64_canon_rt_p/1, xa_word_u64_bin_lop/1, xa_word_u64_cmp_lop/1, xa_word_u64_norm_i64/1, xa_word_u64_const_i64/4, xa_word_u64_const_canon/4, xa_word_u64_put_map/4, xa_word_u64_lookup/2, xa_word_u64_lookup_canon/2, xa_word_u64_lookup_signed/2, xa_word_u64_has_call_blks/3, xa_word_u64_has_call_insts/3, xa_word_u64_peel_clean_blks/3, xa_word_u64_peel_clean_insts/3, xa_word_u64_peel_edges/5, xa_word_u64_peel_term_edges/3, xa_word_u64_peel_prod_p/3, xa_word_u64_peel_param_ok/7, xa_word_u64_peel_any_param/7, xa_word_u64_peel_sfx/3, xa_word_u64_peel_sfx_free_p/2, xa_word_u64_peel_maps/6, xa_word_u64_peel_add_ps/3, xa_word_u64_peel_add_is/5, xa_word_u64_peel_facts/3, xa_word_u64_peel_vops/3, xa_word_u64_peel_bref/5, xa_word_u64_peel_ops/6, xa_word_u64_peel_ps/3, xa_word_u64_peel_is/6, xa_word_u64_peel_ds/3, xa_word_u64_peel_orig/6, xa_word_u64_peel_clone/6, xa_word_u64_peel_entry/2, xa_word_u64_prod_kind/4, xa_word_u64_scan_prods/10, xa_word_u64_scan_prods_is/11, xa_word_u64_cons_kind/5, xa_word_u64_param_cands/7, xa_word_u64_add_bcands/4, xa_word_u64_edge_ok_p/9, xa_word_u64_edge_prune/11, xa_word_u64_edge_prune_ps/11, xa_word_u64_edges_all_ok/9, xa_word_u64_edge_fix/9, xa_word_u64_mark_box/4, xa_word_u64_scan_puses/14, xa_word_u64_scan_puses_is/8, xa_word_u64_scan_tm_ops/6, xa_word_u64_scan_edge_deps/6, xa_word_u64_filter_umat/4, xa_word_u64_filter_names/3, xa_word_u64_eq_edge_ok_p/9, xa_word_u64_eq_edges_ok/10, xa_word_u64_eq_prune_blks/13, xa_word_u64_eq_prune_ps/13, xa_word_u64_eq_fix/17, xa_word_u64_param_names/3, xa_word_u64_mark_arg/6, xa_word_u64_scan_elide/12, xa_word_u64_scan_elide_is/11, xa_word_u64_ev_bad/12, xa_word_u64_init/11, xa_word_u64_block_params/3, xa_word_u64_blk_setup/9, xa_word_u64_mat_blk/3, xa_word_u64_edge_arg/5, xa_word_u64_edge_args/7, xa_word_u64_term_ops/7, xa_word_u64_close_both/6, xa_word_u64_unbox_op/6, xa_word_u64_as_var/2, xa_word_u64_box_to/5, xa_word_u64_bin_fixsafe_p/3, xa_word_u64_emit_rot/5, xa_word_u64_emit_udiv/5, xa_word_u64_call_p/4, xa_word_u64_emit/8, xa_word_l_cse_addc_fn/1, xa_word_l_sr_umulh/4, xa_word_l_fold_loadx_add/6, xa_word_l_sc_check_imm/4, xa_word_l_sr_umulh_step/29, xa_word_l_sc_resolve_param/13, xa_word_kd_caller_u64_const/3]).
 
 %% Parse unsigned decimal integer in `s[i..end)`.
 % local
@@ -54,7 +54,7 @@ xa_word_bi_find(Name, Tbl) ->
 xa_word_builtin_info(Name) ->
     xa_word_bi_find(
         Name,
-        " bytes-u16-at:2 bytes-u56-at:2 bytes-u16be-at:2 bytes-u32be-at:2 fxmulhi:2 strbuf-push-u16!:2 strbuf-push-u32!:2 strbuf-push-u56!:2 strbuf-push-u64!:2 bytes-f64-at:2 bytes-f32-at:2 bytes-f64be-at:2 f64-vec-make:2 vec-make:2 bytes-ascii-upcase:1 bytes-ascii-downcase:1 bytes-xxh32:4 bytes-xxh64:4 bytes-xxh64-low:4 strbuf-push-f64!:2 strbuf-push-f32!:2 bytes-aes128-ecb-block:2 bytes-aes256-ecb-block:2 bytes-aes128-ecb-decrypt-block:2 bytes-aes256-ecb-decrypt-block:2 bytes-aes128-cbc-mac:3 bytes-aes128-ctr32be:3 bytes-chacha20-block:3 bytes-chacha20-xor:4 bytes-aes128-gcm-seal:4 bytes-aes128-gcm-open:4 bytes-aes256-gcm-seal:4 bytes-aes256-gcm-open:4 bytes-aes128-gcm-seal-iv:4 bytes-aes128-gcm-open-iv:4 bytes-aes256-gcm-seal-iv:4 bytes-aes256-gcm-open-iv:4 bytes-chacha20-poly1305-seal:4 bytes-chacha20-poly1305-open:4 bytes-aes256-gcm-siv-seal:4 bytes-aes256-gcm-siv-open:4 secret-slot-from-bytes:1 secret-slot-from-ffi:2 secret-slot-random:1 secret-slot-len:1 secret-slot-live-p:1 secret-slot-slice:3 secret-slot-concat:2 secret-slot-wipe!:1 secret-slot-aead-seal:5 secret-slot-aead-open:5 secret-slot-aead-seal-into:7 secret-slot-aead-open-into:7 secret-slot-tls13-seal:5 secret-slot-tls13-open:4 secret-slot-quic-1rtt-seal-into:8 secret-slot-quic-1rtt-open-into:7 secret-slot-hmac-into:3 secret-slot-hkdf-expand:4 secret-slot-hkdf-iv12:3 secret-slot-aes128-ecb:2 secret-slot-ct-eq:2 bytes-keccak-f1600:1 bytes-sha512:1 bytes-sha384:1 bytes-sha1:1 bytes-hmac-sha1:2 bytes-hmac-sha256-init:1 bytes-hmac-sha256-mac:2 bytes-sha256-midstate:1 bytes-sha256-from-midstate:5 bytes-sha256-slice:4 bytes-blake2b:3 bytes-blake2b-param:5 bytes-modexp-ct:3 bytes-keccak-absorb:3 bytes-keccak-sponge:4 bytes-keccak-f1600-4x:1 bytes-keccak-xof4x:4 f64->bits:1:f64_to_bits bits->f64:1:bits_to_f64 f16-bits->f32:1:f16_bits_to_f32 f32->f16-bits:1:f32_to_f16_bits i64-popcnt:1 i64-ctz:1 i64-clz:1 crc32-ieee-str:4 crc32-ieee-u8-vec:4 adler32-update:4 adler32-combine:3 u64:1 u64->i64:1:u64_to_i64 u64-not:1 u64-bswap:1 u64+:2:u64_add u64-:2:u64_sub u64*:2:u64_mul u64-mulhi:2 u64-div:2 u64-rem:2 u64-add-carry:2 u64-sub-borrow:2 u64-and:2 u64-or:2 u64-xor:2 u64-shl:2 u64-shr:2 u64-sar:2 u64-rotl:2 u64-rotr:2 u64=:2:u64_eq u64<:2:u64_lt u64<=:2:u64_le u64>:2:u64_gt u64>=:2:u64_ge "
+        " bytes-u16-at:2 bytes-u56-at:2 bytes-u16be-at:2 bytes-u32be-at:2 fxmulhi:2 strbuf-push-u16!:2 strbuf-push-u32!:2 strbuf-push-u56!:2 strbuf-push-u64!:2 bytes-f64-at:2 bytes-f32-at:2 bytes-f64be-at:2 f64-vec-make:2 vec-make:2 bytes-ascii-upcase:1 bytes-ascii-downcase:1 bytes-xxh32:4 bytes-xxh64:4 bytes-xxh64-low:4 strbuf-push-f64!:2 strbuf-push-f32!:2 bytes-aes128-ecb-block:2 bytes-aes256-ecb-block:2 bytes-aes128-ecb-decrypt-block:2 bytes-aes256-ecb-decrypt-block:2 bytes-aes128-cbc-mac:3 bytes-aes128-ctr32be:3 bytes-chacha20-block:3 bytes-chacha20-xor:4 bytes-aes128-gcm-seal:4 bytes-aes128-gcm-open:4 bytes-aes256-gcm-seal:4 bytes-aes256-gcm-open:4 bytes-aes128-gcm-seal-iv:4 bytes-aes128-gcm-open-iv:4 bytes-aes256-gcm-seal-iv:4 bytes-aes256-gcm-open-iv:4 bytes-chacha20-poly1305-seal:4 bytes-chacha20-poly1305-open:4 bytes-aes256-gcm-siv-seal:4 bytes-aes256-gcm-siv-open:4 secret-slot-from-bytes:1 secret-slot-from-ffi:2 secret-slot-random:1 secret-slot-len:1 secret-slot-live-p:1 secret-slot-slice:3 secret-slot-concat:2 secret-slot-wipe!:1 secret-slot-aead-seal:5 secret-slot-aead-open:5 secret-slot-aead-seal-into:7 secret-slot-aead-open-into:7 secret-slot-tls13-seal:5 secret-slot-tls13-open:4 secret-slot-quic-1rtt-seal-into:8 secret-slot-quic-1rtt-open-into:7 secret-slot-hmac-into:3 secret-slot-hkdf-expand:4 secret-slot-hkdf-iv12:3 secret-slot-aes128-ecb:2 secret-slot-aes256-ecb:2 secret-slot-aes128-ecb-into:4 secret-slot-aes256-ecb-into:4 secret-slot-aes128-ecb-u64:3 secret-slot-aes128-hp-mask5:3 secret-slot-ct-eq:2 bytes-keccak-f1600:1 bytes-sha512:1 bytes-sha384:1 bytes-sha1:1 bytes-hmac-sha1:2 bytes-hmac-sha256-init:1 bytes-hmac-sha256-mac:2 bytes-hkdf-sha256-expand:3 bytes-hkdf-sha256-expand-label:4 bytes-sha256-midstate:1 bytes-sha256-from-midstate:5 bytes-sha256-slice:4 bytes-blake2b:3 bytes-blake2b-param:5 bytes-modexp-ct:3 bytes-keccak-absorb:3 bytes-keccak-sponge:4 bytes-keccak-f1600-4x:1 bytes-keccak-xof4x:4 f64->bits:1:f64_to_bits bits->f64:1:bits_to_f64 f16-bits->f32:1:f16_bits_to_f32 f32->f16-bits:1:f32_to_f16_bits i64-popcnt:1 i64-ctz:1 i64-clz:1 crc32-ieee-str:4 crc32-ieee-u8-vec:4 adler32-update:4 adler32-combine:3 u64:1 u64->i64:1:u64_to_i64 u64-not:1 u64-bswap:1 u64+:2:u64_add u64-:2:u64_sub u64*:2:u64_mul u64-mulhi:2 u64-div:2 u64-rem:2 u64-add-carry:2 u64-sub-borrow:2 u64-and:2 u64-or:2 u64-xor:2 u64-shl:2 u64-shr:2 u64-sar:2 u64-rotl:2 u64-rotr:2 u64=:2:u64_eq u64<:2:u64_lt u64<=:2:u64_le u64>:2:u64_gt u64>=:2:u64_ge "
     ).
 
 %% The strbuf integer appends: two arguments, builder first, returning the builder (an affine update for FBIP).
@@ -145,13 +145,19 @@ xa_word_hmac_keyed_p(Hn, Argc) ->
         true -> (Argc =:= 1);
         false -> case (Hn =:= "bytes-hmac-sha256-mac") of
             true -> (Argc =:= 2);
-            false -> case (Hn =:= "bytes-sha256-midstate") of
-                true -> (Argc =:= 1);
-                false -> case (Hn =:= "bytes-sha256-from-midstate") of
-                    true -> (Argc =:= 5);
-                    false -> case (Hn =:= "bytes-sha256-slice") of
-                        true -> (Argc =:= 4);
-                        false -> nil
+            false -> case (Hn =:= "bytes-hkdf-sha256-expand") of
+                true -> (Argc =:= 3);
+                false -> case (Hn =:= "bytes-hkdf-sha256-expand-label") of
+                    true -> (Argc =:= 4);
+                    false -> case (Hn =:= "bytes-sha256-midstate") of
+                        true -> (Argc =:= 1);
+                        false -> case (Hn =:= "bytes-sha256-from-midstate") of
+                            true -> (Argc =:= 5);
+                            false -> case (Hn =:= "bytes-sha256-slice") of
+                                true -> (Argc =:= 4);
+                                false -> nil
+                            end
+                        end
                     end
                 end
             end
@@ -200,7 +206,7 @@ xa_word_ret_decode(Tc) ->
     end.
 
 xa_word_ret_type(Hn, Argc) ->
-    Tbl = " f64-vec-make:2a vec-make:2b bytes-aes128-ecb-block:2c bytes-aes256-ecb-block:2c bytes-aes128-ecb-decrypt-block:2c bytes-aes256-ecb-decrypt-block:2c bytes-aes128-cbc-mac:3c bytes-aes128-ctr32be:3c bytes-chacha20-block:3c bytes-chacha20-xor:4c bytes-aes128-gcm-seal:4c bytes-aes256-gcm-seal:4c bytes-aes128-gcm-seal-iv:4c bytes-aes256-gcm-seal-iv:4c bytes-chacha20-poly1305-seal:4c bytes-aes256-gcm-siv-seal:4c secret-slot-from-bytes:1d secret-slot-random:1d secret-slot-len:1d secret-slot-concat:2d secret-slot-from-ffi:2d secret-slot-slice:3d secret-slot-aead-seal:5c secret-slot-tls13-seal:5c secret-slot-aead-seal-into:7e secret-slot-aead-open-into:7f secret-slot-quic-1rtt-seal-into:8e secret-slot-quic-1rtt-open-into:7f i32-vec-argon2-fill-block:7g i32-vec-vp8l-xform:6g i32-vec-jpeg-idct8x8:5g i32-vec-simd-batch:5g i32-vec-cms3-add:5g i32-vec-cms3-sum:4d i64-vec-jpeg-fdct8x8:7h secret-slot-hmac-into:3d secret-slot-hkdf-expand:4d secret-slot-hkdf-iv12:3c secret-slot-aes128-ecb:2c f64->bits:1i bits->f64:1j f16-bits->f32:1j f32->f16-bits:1d f64-fma:3j f32-fma:3j i64-vec-ntt:4h i64-vec-pqmul:4h i64-vec-ecc:4h crc32-ieee-str:4d crc32-ieee-u8-vec:4d adler32-update:4d adler32-combine:3d u64:1i u64->i64:1i u64-not:1i u64-bswap:1i u64+:2i u64-:2i u64*:2i u64-mulhi:2i u64-div:2i u64-rem:2i u64-and:2i u64-or:2i u64-xor:2i u64-shl:2i u64-shr:2i u64-sar:2i u64-rotl:2i u64-rotr:2i u64-add-carry:2d u64-sub-borrow:2d u64=:2k u64<:2k u64<=:2k u64>:2k u64>=:2k ",
+    Tbl = " f64-vec-make:2a vec-make:2b bytes-aes128-ecb-block:2c bytes-aes256-ecb-block:2c bytes-aes128-ecb-decrypt-block:2c bytes-aes256-ecb-decrypt-block:2c bytes-aes128-cbc-mac:3c bytes-aes128-ctr32be:3c bytes-chacha20-block:3c bytes-chacha20-xor:4c bytes-aes128-gcm-seal:4c bytes-aes256-gcm-seal:4c bytes-aes128-gcm-seal-iv:4c bytes-aes256-gcm-seal-iv:4c bytes-chacha20-poly1305-seal:4c bytes-aes256-gcm-siv-seal:4c secret-slot-from-bytes:1d secret-slot-random:1d secret-slot-len:1d secret-slot-concat:2d secret-slot-from-ffi:2d secret-slot-slice:3d secret-slot-aead-seal:5c secret-slot-tls13-seal:5c secret-slot-aead-seal-into:7e secret-slot-aead-open-into:7f secret-slot-quic-1rtt-seal-into:8e secret-slot-quic-1rtt-open-into:7f i32-vec-argon2-fill-block:7g i32-vec-vp8l-xform:6g i32-vec-jpeg-idct8x8:5g i32-vec-simd-batch:5g i32-vec-cms3-add:5g i32-vec-cms3-sum:4d i64-vec-jpeg-fdct8x8:7h secret-slot-hmac-into:3d secret-slot-hkdf-expand:4d secret-slot-hkdf-iv12:3c secret-slot-aes128-ecb:2c secret-slot-aes256-ecb:2c secret-slot-aes128-ecb-into:4e secret-slot-aes256-ecb-into:4e secret-slot-aes128-ecb-u64:3i secret-slot-aes128-hp-mask5:3d f64->bits:1i bits->f64:1j f16-bits->f32:1j f32->f16-bits:1d f64-fma:3j f32-fma:3j i64-vec-ntt:4h i64-vec-pqmul:4h i64-vec-ecc:4h crc32-ieee-str:4d crc32-ieee-u8-vec:4d adler32-update:4d adler32-combine:3d u64:1i u64->i64:1i u64-not:1i u64-bswap:1i u64+:2i u64-:2i u64*:2i u64-mulhi:2i u64-div:2i u64-rem:2i u64-and:2i u64-or:2i u64-xor:2i u64-shl:2i u64-shr:2i u64-sar:2i u64-rotl:2i u64-rotr:2i u64-add-carry:2d u64-sub-borrow:2d u64=:2k u64<:2k u64<=:2k u64>:2k u64>=:2k ",
     P = xa_kv_pos(Hn, Tbl),
     case ((P >= 0) andalso al_truthy(xa_word_ret_arity_ok(al_at(Tbl, P), Argc))) of
         true -> xa_word_ret_decode(al_at(Tbl, al_wrap((P + 1))));
@@ -388,101 +394,118 @@ xa_word_arg_type(Hn, Argc, Idx) ->
                                                                                                                             true -> "str";
                                                                                                                             false -> 1
                                                                                                                         end;
-                                                                                                                        false -> case ((Argc =:= 2) andalso (Hn =:= "secret-slot-aes128-ecb")) of
+                                                                                                                        false -> case ((Argc =:= 2) andalso
+                                                                                                                            al_truthy(xa_str_in(Hn, "secret-slot-aes128-ecb", "secret-slot-aes256-ecb"))) of
                                                                                                                             true -> case (Idx =:= 0) of
                                                                                                                                 true -> 1;
                                                                                                                                 false -> "str"
                                                                                                                             end;
-                                                                                                                            false -> case ((Argc =:= 2) andalso (Hn =:= "secret-slot-ct-eq")) of
-                                                                                                                                true -> 1;
-                                                                                                                                false -> case ((Argc =:= 1) andalso al_truthy(xa_str_in(Hn, "bits->f64", "f16-bits->f32"))) of
-                                                                                                                                    true -> "int";
-                                                                                                                                    false -> case al_truthy(xa_word_keccak_p(Hn, Argc)) of
-                                                                                                                                        true -> case (Idx =:= 0) of
-                                                                                                                                            true -> "str";
-                                                                                                                                            false -> 1
-                                                                                                                                        end;
-                                                                                                                                        false -> case ((Argc =:= 1) andalso al_truthy(xa_word_sha512_p(Hn))) of
-                                                                                                                                            true -> "str";
-                                                                                                                                            false -> case al_truthy(xa_word_blake2b_p(Hn, Argc)) of
-                                                                                                                                                true -> case (Idx =:= 1) of
-                                                                                                                                                    true -> 1;
-                                                                                                                                                    false -> "str"
-                                                                                                                                                end;
-                                                                                                                                                false -> case al_truthy(xa_word_sha1_p(Hn, Argc)) of
+                                                                                                                            false -> case ((Argc =:= 4) andalso
+                                                                                                                                al_truthy(xa_str_in(Hn, "secret-slot-aes128-ecb-into", "secret-slot-aes256-ecb-into"))) of
+                                                                                                                                true -> case ((Idx =:= 0) orelse (Idx =:= 2)) of
+                                                                                                                                    true -> "u8-vec";
+                                                                                                                                    false -> 1
+                                                                                                                                end;
+                                                                                                                                false -> case ((Argc =:= 3) andalso
+                                                                                                                                    al_truthy(xa_str_in(Hn, "secret-slot-aes128-ecb-u64", "secret-slot-aes128-hp-mask5"))) of
+                                                                                                                                    true -> case (Idx =:= 1) of
+                                                                                                                                        true -> 0;
+                                                                                                                                        false -> 1
+                                                                                                                                    end;
+                                                                                                                                    false -> case ((Argc =:= 2) andalso (Hn =:= "secret-slot-ct-eq")) of
+                                                                                                                                        true -> 1;
+                                                                                                                                        false -> case ((Argc =:= 1) andalso al_truthy(xa_str_in(Hn, "bits->f64", "f16-bits->f32"))) of
+                                                                                                                                            true -> "int";
+                                                                                                                                            false -> case al_truthy(xa_word_keccak_p(Hn, Argc)) of
+                                                                                                                                                true -> case (Idx =:= 0) of
                                                                                                                                                     true -> "str";
-                                                                                                                                                    false -> case al_truthy(xa_word_hmac_keyed_p(Hn, Argc)) of
-                                                                                                                                                        true -> case (((Hn =:= "bytes-sha256-from-midstate") andalso (Idx >= 3)) orelse
-                                                                                                                                                            ((Hn =:= "bytes-sha256-slice") andalso (Idx >= 2))) of
+                                                                                                                                                    false -> 1
+                                                                                                                                                end;
+                                                                                                                                                false -> case ((Argc =:= 1) andalso al_truthy(xa_word_sha512_p(Hn))) of
+                                                                                                                                                    true -> "str";
+                                                                                                                                                    false -> case al_truthy(xa_word_blake2b_p(Hn, Argc)) of
+                                                                                                                                                        true -> case (Idx =:= 1) of
                                                                                                                                                             true -> 1;
                                                                                                                                                             false -> "str"
                                                                                                                                                         end;
-                                                                                                                                                        false -> case al_truthy(xa_word_modexp_p(Hn, Argc)) of
+                                                                                                                                                        false -> case al_truthy(xa_word_sha1_p(Hn, Argc)) of
                                                                                                                                                             true -> "str";
-                                                                                                                                                            false -> case ((Argc =:= 4) andalso (Hn =:= "i64-vec-ntt")) of
-                                                                                                                                                                true -> case (Idx =:= 0) of
-                                                                                                                                                                    true -> "i64-vec";
-                                                                                                                                                                    false -> 1
+                                                                                                                                                            false -> case al_truthy(xa_word_hmac_keyed_p(Hn, Argc)) of
+                                                                                                                                                                true -> case (((Hn =:= "bytes-sha256-from-midstate") andalso (Idx >= 3)) orelse
+                                                                                                                                                                    ((Hn =:= "bytes-sha256-slice") andalso (Idx >= 2)) orelse
+                                                                                                                                                                    ((Hn =:= "bytes-hkdf-sha256-expand") andalso (Idx =:= 2)) orelse
+                                                                                                                                                                    ((Hn =:= "bytes-hkdf-sha256-expand-label") andalso (Idx =:= 3))) of
+                                                                                                                                                                    true -> 1;
+                                                                                                                                                                    false -> "str"
                                                                                                                                                                 end;
-                                                                                                                                                                false -> case ((Argc =:= 4) andalso (Hn =:= "i64-vec-pqmul")) of
-                                                                                                                                                                    true -> case (Idx < 3) of
-                                                                                                                                                                        true -> "i64-vec";
-                                                                                                                                                                        false -> 1
-                                                                                                                                                                    end;
-                                                                                                                                                                    false -> case ((Argc =:= 4) andalso (Hn =:= "i64-vec-ecc")) of
+                                                                                                                                                                false -> case al_truthy(xa_word_modexp_p(Hn, Argc)) of
+                                                                                                                                                                    true -> "str";
+                                                                                                                                                                    false -> case ((Argc =:= 4) andalso (Hn =:= "i64-vec-ntt")) of
                                                                                                                                                                         true -> case (Idx =:= 0) of
                                                                                                                                                                             true -> "i64-vec";
-                                                                                                                                                                            false -> case (Idx =:= 1) of
-                                                                                                                                                                                true -> "str";
-                                                                                                                                                                                false -> 1
-                                                                                                                                                                            end
+                                                                                                                                                                            false -> 1
                                                                                                                                                                         end;
-                                                                                                                                                                        false -> case ((Argc =:= 4) andalso (Hn =:= "crc32-ieee-str")) of
-                                                                                                                                                                            true -> case (Idx =:= 1) of
-                                                                                                                                                                                true -> "str";
+                                                                                                                                                                        false -> case ((Argc =:= 4) andalso (Hn =:= "i64-vec-pqmul")) of
+                                                                                                                                                                            true -> case (Idx < 3) of
+                                                                                                                                                                                true -> "i64-vec";
                                                                                                                                                                                 false -> 1
                                                                                                                                                                             end;
-                                                                                                                                                                            false -> case ((Argc =:= 4) andalso (Hn =:= "crc32-ieee-u8-vec")) of
-                                                                                                                                                                                true -> case (Idx =:= 1) of
-                                                                                                                                                                                    true -> "u8-vec";
-                                                                                                                                                                                    false -> 1
+                                                                                                                                                                            false -> case ((Argc =:= 4) andalso (Hn =:= "i64-vec-ecc")) of
+                                                                                                                                                                                true -> case (Idx =:= 0) of
+                                                                                                                                                                                    true -> "i64-vec";
+                                                                                                                                                                                    false -> case (Idx =:= 1) of
+                                                                                                                                                                                        true -> "str";
+                                                                                                                                                                                        false -> 1
+                                                                                                                                                                                    end
                                                                                                                                                                                 end;
-                                                                                                                                                                                false -> case ((Argc =:= 4) andalso (Hn =:= "adler32-update")) of
+                                                                                                                                                                                false -> case ((Argc =:= 4) andalso (Hn =:= "crc32-ieee-str")) of
                                                                                                                                                                                     true -> case (Idx =:= 1) of
-                                                                                                                                                                                        true -> 0;
+                                                                                                                                                                                        true -> "str";
                                                                                                                                                                                         false -> 1
                                                                                                                                                                                     end;
-                                                                                                                                                                                    false -> case ((Argc =:= 3) andalso (Hn =:= "adler32-combine")) of
-                                                                                                                                                                                        true -> 1;
-                                                                                                                                                                                        false -> case ((Argc =:= 1) andalso al_truthy(xa_str_in(Hn, "u64", "u64->i64", "u64-not", "u64-bswap"))) of
-                                                                                                                                                                                            true -> "int";
-                                                                                                                                                                                            false -> case ((Argc =:= 2) andalso
-                                                                                                                                                                                                al_truthy(xa_str_in(
-                                                                                                                                                                                                    Hn,
-                                                                                                                                                                                                    "u64+",
-                                                                                                                                                                                                    "u64-",
-                                                                                                                                                                                                    "u64*",
-                                                                                                                                                                                                    "u64-mulhi",
-                                                                                                                                                                                                    "u64-div",
-                                                                                                                                                                                                    "u64-rem",
-                                                                                                                                                                                                    "u64-add-carry",
-                                                                                                                                                                                                    "u64-sub-borrow",
-                                                                                                                                                                                                    "u64-and",
-                                                                                                                                                                                                    "u64-or",
-                                                                                                                                                                                                    "u64-xor",
-                                                                                                                                                                                                    "u64-shl",
-                                                                                                                                                                                                    "u64-shr",
-                                                                                                                                                                                                    "u64-sar",
-                                                                                                                                                                                                    "u64-rotl",
-                                                                                                                                                                                                    "u64-rotr",
-                                                                                                                                                                                                    "u64=",
-                                                                                                                                                                                                    "u64<",
-                                                                                                                                                                                                    "u64<=",
-                                                                                                                                                                                                    "u64>",
-                                                                                                                                                                                                    "u64>="
-                                                                                                                                                                                                ))) of
-                                                                                                                                                                                                true -> "int";
-                                                                                                                                                                                                false -> 0
+                                                                                                                                                                                    false -> case ((Argc =:= 4) andalso (Hn =:= "crc32-ieee-u8-vec")) of
+                                                                                                                                                                                        true -> case (Idx =:= 1) of
+                                                                                                                                                                                            true -> "u8-vec";
+                                                                                                                                                                                            false -> 1
+                                                                                                                                                                                        end;
+                                                                                                                                                                                        false -> case ((Argc =:= 4) andalso (Hn =:= "adler32-update")) of
+                                                                                                                                                                                            true -> case (Idx =:= 1) of
+                                                                                                                                                                                                true -> 0;
+                                                                                                                                                                                                false -> 1
+                                                                                                                                                                                            end;
+                                                                                                                                                                                            false -> case ((Argc =:= 3) andalso (Hn =:= "adler32-combine")) of
+                                                                                                                                                                                                true -> 1;
+                                                                                                                                                                                                false -> case ((Argc =:= 1) andalso al_truthy(xa_str_in(Hn, "u64", "u64->i64", "u64-not", "u64-bswap"))) of
+                                                                                                                                                                                                    true -> "int";
+                                                                                                                                                                                                    false -> case ((Argc =:= 2) andalso
+                                                                                                                                                                                                        al_truthy(xa_str_in(
+                                                                                                                                                                                                            Hn,
+                                                                                                                                                                                                            "u64+",
+                                                                                                                                                                                                            "u64-",
+                                                                                                                                                                                                            "u64*",
+                                                                                                                                                                                                            "u64-mulhi",
+                                                                                                                                                                                                            "u64-div",
+                                                                                                                                                                                                            "u64-rem",
+                                                                                                                                                                                                            "u64-add-carry",
+                                                                                                                                                                                                            "u64-sub-borrow",
+                                                                                                                                                                                                            "u64-and",
+                                                                                                                                                                                                            "u64-or",
+                                                                                                                                                                                                            "u64-xor",
+                                                                                                                                                                                                            "u64-shl",
+                                                                                                                                                                                                            "u64-shr",
+                                                                                                                                                                                                            "u64-sar",
+                                                                                                                                                                                                            "u64-rotl",
+                                                                                                                                                                                                            "u64-rotr",
+                                                                                                                                                                                                            "u64=",
+                                                                                                                                                                                                            "u64<",
+                                                                                                                                                                                                            "u64<=",
+                                                                                                                                                                                                            "u64>",
+                                                                                                                                                                                                            "u64>="
+                                                                                                                                                                                                        ))) of
+                                                                                                                                                                                                        true -> "int";
+                                                                                                                                                                                                        false -> 0
+                                                                                                                                                                                                    end
+                                                                                                                                                                                                end
                                                                                                                                                                                             end
                                                                                                                                                                                         end
                                                                                                                                                                                     end
@@ -564,7 +587,7 @@ xa_word_rt_kind(Rtn) ->
         true ->
             xa_kv_code(
                 Rtn,
-                " rt_b_bits_to_f64:a rt_b_f64_vec_make:b rt_b_vec_make:c rt_b_list_to_vec:c rt_b_bytes_ascii_upcase:d rt_b_bytes_ascii_downcase:d rt_b_bytes_aes128_ecb_block:d rt_b_bytes_aes256_ecb_block:d rt_b_bytes_aes128_ecb_decrypt_block:d rt_b_bytes_aes256_ecb_decrypt_block:d rt_b_bytes_aes128_cbc_mac:d rt_b_bytes_aes128_ctr32be:d rt_b_bytes_chacha20_block:d rt_b_bytes_chacha20_xor:d rt_b_bytes_aes128_gcm_seal:d rt_b_bytes_aes256_gcm_seal:d rt_b_bytes_aes128_gcm_seal_iv:d rt_b_bytes_aes256_gcm_seal_iv:d rt_b_bytes_chacha20_poly1305_seal:d rt_b_bytes_aes256_gcm_siv_seal:d rt_b_secret_slot_aead_seal:d rt_b_secret_slot_tls13_seal:d rt_b_secret_slot_aes128_ecb:d rt_b_secret_slot_hkdf_iv12:d rt_b_strbuf_to_str:d rt_fbip_strbuf_to_str:d rt_b_bytes_keccak_f1600:d rt_b_bytes_keccak_absorb:d rt_b_bytes_keccak_sponge:d rt_b_bytes_sha512:d rt_b_bytes_sha384:d rt_b_bytes_sha1:d rt_b_bytes_hmac_sha1:d rt_b_bytes_hmac_sha256_init:d rt_b_bytes_hmac_sha256_mac:d rt_b_bytes_sha256_midstate:d rt_b_bytes_sha256_from_midstate:d rt_b_bytes_sha256_slice:d rt_b_bytes_blake2b:d rt_b_bytes_blake2b_param:d rt_b_bytes_modexp_ct:d rt_b_bytes_keccak_f1600_4x:d rt_b_bytes_keccak_xof4x:d rt_b_bytes_xxh32:e rt_b_bytes_xxh64_low:e rt_b_crc32_ieee_str:e rt_b_crc32_ieee_u8_vec:e rt_b_adler32_update:e rt_b_adler32_combine:e rt_b_i32_vec_cms3_sum:e rt_b_secret_slot_from_bytes:e rt_b_secret_slot_from_ffi:e rt_b_secret_slot_random:e rt_b_secret_slot_len:e rt_b_secret_slot_slice:e rt_b_secret_slot_concat:e rt_b_secret_slot_hmac_into:e rt_b_secret_slot_hkdf_expand:e rt_b_u64_add_carry:e rt_b_u64_sub_borrow:e rt_b_u8_vec_set_u16:f rt_fbip_u8_vec_set_u16:f rt_b_u8_vec_set_u32:f rt_fbip_u8_vec_set_u32:f rt_b_u8_vec_set_u56:f rt_fbip_u8_vec_set_u56:f rt_b_u8_vec_copy:f rt_fbip_u8_vec_copy:f rt_b_u8_vec_fill:f rt_fbip_u8_vec_fill:f rt_b_secret_slot_aead_seal_into:f rt_fbip_secret_slot_aead_seal_into:f rt_b_secret_slot_quic_1rtt_seal_into:f rt_fbip_secret_slot_quic_1rtt_seal_into:f rt_b_u8_vec_byte_op:f rt_fbip_u8_vec_byte_op:f rt_b_u8_vec_lut256:f rt_fbip_u8_vec_lut256:f rt_b_u8_vec_swizzle4:f rt_fbip_u8_vec_swizzle4:f rt_b_u8_vec_deinterleave:f rt_fbip_u8_vec_deinterleave:f rt_b_u8_vec_interleave:f rt_fbip_u8_vec_interleave:f rt_b_u8_vec_macc_u8:f rt_fbip_u8_vec_macc_u8:f rt_b_u8_vec_resample_v16:f rt_fbip_u8_vec_resample_v16:f rt_b_u8_vec_png_unfilter_row:f rt_fbip_u8_vec_png_unfilter_row:f rt_b_u8_vec_vp8_lpf:f rt_fbip_u8_vec_vp8_lpf:f rt_b_u8_vec_resample_h:g rt_fbip_u8_vec_resample_h:g rt_b_i32_vec_argon2_fill_block:g rt_fbip_i32_vec_argon2_fill_block:g rt_b_i32_vec_vp8l_xform:g rt_fbip_i32_vec_vp8l_xform:g rt_b_i32_vec_jpeg_idct8x8:g rt_fbip_i32_vec_jpeg_idct8x8:g rt_b_i32_vec_simd_batch:g rt_fbip_i32_vec_simd_batch:g rt_b_i32_vec_cms3_add:g rt_fbip_i32_vec_cms3_add:g rt_b_i64_vec_jpeg_fdct8x8:h rt_fbip_i64_vec_jpeg_fdct8x8:h "
+                " rt_b_bits_to_f64:a rt_b_f64_vec_make:b rt_b_vec_make:c rt_b_list_to_vec:c rt_b_bytes_ascii_upcase:d rt_b_bytes_ascii_downcase:d rt_b_bytes_aes128_ecb_block:d rt_b_bytes_aes256_ecb_block:d rt_b_bytes_aes128_ecb_decrypt_block:d rt_b_bytes_aes256_ecb_decrypt_block:d rt_b_bytes_aes128_cbc_mac:d rt_b_bytes_aes128_ctr32be:d rt_b_bytes_chacha20_block:d rt_b_bytes_chacha20_xor:d rt_b_bytes_aes128_gcm_seal:d rt_b_bytes_aes256_gcm_seal:d rt_b_bytes_aes128_gcm_seal_iv:d rt_b_bytes_aes256_gcm_seal_iv:d rt_b_bytes_chacha20_poly1305_seal:d rt_b_bytes_aes256_gcm_siv_seal:d rt_b_secret_slot_aead_seal:d rt_b_secret_slot_tls13_seal:d rt_b_secret_slot_aes128_ecb:d rt_b_secret_slot_aes256_ecb:d rt_b_secret_slot_hkdf_iv12:d rt_b_strbuf_to_str:d rt_fbip_strbuf_to_str:d rt_b_bytes_keccak_f1600:d rt_b_bytes_keccak_absorb:d rt_b_bytes_keccak_sponge:d rt_b_bytes_sha512:d rt_b_bytes_sha384:d rt_b_bytes_sha1:d rt_b_bytes_hmac_sha1:d rt_b_bytes_hmac_sha256_init:d rt_b_bytes_hmac_sha256_mac:d rt_b_bytes_hkdf_sha256_expand:d rt_b_bytes_hkdf_sha256_expand_label:d rt_b_bytes_sha256_midstate:d rt_b_bytes_sha256_from_midstate:d rt_b_bytes_sha256_slice:d rt_b_bytes_blake2b:d rt_b_bytes_blake2b_param:d rt_b_bytes_modexp_ct:d rt_b_bytes_keccak_f1600_4x:d rt_b_bytes_keccak_xof4x:d rt_b_bytes_xxh32:e rt_b_bytes_xxh64_low:e rt_b_crc32_ieee_str:e rt_b_crc32_ieee_u8_vec:e rt_b_adler32_update:e rt_b_adler32_combine:e rt_b_i32_vec_cms3_sum:e rt_b_secret_slot_from_bytes:e rt_b_secret_slot_from_ffi:e rt_b_secret_slot_random:e rt_b_secret_slot_len:e rt_b_secret_slot_slice:e rt_b_secret_slot_concat:e rt_b_secret_slot_hmac_into:e rt_b_secret_slot_hkdf_expand:e rt_b_secret_slot_aes128_hp_mask5:e rt_b_u64_add_carry:e rt_b_u64_sub_borrow:e rt_b_u8_vec_set_u16:f rt_fbip_u8_vec_set_u16:f rt_b_u8_vec_set_u32:f rt_fbip_u8_vec_set_u32:f rt_b_u8_vec_set_u56:f rt_fbip_u8_vec_set_u56:f rt_b_u8_vec_copy:f rt_fbip_u8_vec_copy:f rt_b_u8_vec_fill:f rt_fbip_u8_vec_fill:f rt_b_secret_slot_aead_seal_into:f rt_fbip_secret_slot_aead_seal_into:f rt_b_secret_slot_aes128_ecb_into:f rt_fbip_secret_slot_aes128_ecb_into:f rt_b_secret_slot_aes256_ecb_into:f rt_fbip_secret_slot_aes256_ecb_into:f rt_b_secret_slot_quic_1rtt_seal_into:f rt_fbip_secret_slot_quic_1rtt_seal_into:f rt_b_u8_vec_byte_op:f rt_fbip_u8_vec_byte_op:f rt_b_u8_vec_lut256:f rt_fbip_u8_vec_lut256:f rt_b_u8_vec_swizzle4:f rt_fbip_u8_vec_swizzle4:f rt_b_u8_vec_deinterleave:f rt_fbip_u8_vec_deinterleave:f rt_b_u8_vec_interleave:f rt_fbip_u8_vec_interleave:f rt_b_u8_vec_macc_u8:f rt_fbip_u8_vec_macc_u8:f rt_b_u8_vec_resample_v16:f rt_fbip_u8_vec_resample_v16:f rt_b_u8_vec_png_unfilter_row:f rt_fbip_u8_vec_png_unfilter_row:f rt_b_u8_vec_vp8_lpf:f rt_fbip_u8_vec_vp8_lpf:f rt_b_u8_vec_resample_h:g rt_fbip_u8_vec_resample_h:g rt_b_i32_vec_argon2_fill_block:g rt_fbip_i32_vec_argon2_fill_block:g rt_b_i32_vec_vp8l_xform:g rt_fbip_i32_vec_vp8l_xform:g rt_b_i32_vec_jpeg_idct8x8:g rt_fbip_i32_vec_jpeg_idct8x8:g rt_b_i32_vec_simd_batch:g rt_fbip_i32_vec_simd_batch:g rt_b_i32_vec_cms3_add:g rt_fbip_i32_vec_cms3_add:g rt_b_i64_vec_jpeg_fdct8x8:h rt_fbip_i64_vec_jpeg_fdct8x8:h "
             );
         false -> 0
     end,
@@ -668,6 +691,7 @@ xa_word_rt_nogc_p(Rtn) ->
                                 "rt_w1d_strbuf_writable",
                                 "rt_aead_hw_probe",
                                 "rt_aead_aes128_ecb_hw",
+                                "rt_aead_aes256_ecb_hw",
                                 "rt_aead_aes_ecb_hw",
                                 "rt_aead_aes128_cbcmac_hw",
                                 "rt_aead_aes128_ctr_hw",
@@ -675,6 +699,8 @@ xa_word_rt_nogc_p(Rtn) ->
                                 "rt_aead_chacha20_xor_hw",
                                 "rt_aead_aes128_gcm_hw",
                                 "rt_aead_aes256_gcm_hw",
+                                "rt_aead_aes128_gcm_fast_hw",
+                                "rt_aead_aes256_gcm_fast_hw",
                                 "rt_aead_chacha20_avx2",
                                 "rt_aead_chacha20_avx512",
                                 "rt_aead_aes256_gcm_siv_hw",
@@ -733,13 +759,41 @@ xa_word_rt_nogc_p(Rtn) ->
                                 "rt_ffi_zc_aes128_gcm_open",
                                 "rt_ffi_zc_aes256_gcm_seal",
                                 "rt_ffi_zc_aes256_gcm_open",
+                                "rt_ffi_zc_aes128_gcm_open_noclobb",
+                                "rt_ffi_zc_aes256_gcm_open_noclobb",
                                 "rt_ffi_zc_chacha20_poly1305_seal",
                                 "rt_ffi_zc_chacha20_poly1305_open",
+                                "rt_ffi_zc_chacha20_poly1305_open_noclobb",
                                 "rt_ffi_zc_sha256",
                                 "rt_ffi_zc_hmac_sha256",
+                                "rt_ffi_zc_hmac_sha256_trunc",
+                                "rt_ffi_zc_aes128_ecb_block",
+                                "rt_ffi_zc_aes256_ecb_block",
                                 "rt_ffi_zc_chacha20_block",
                                 "rt_ffi_zc_chacha20_hp_mask",
                                 "rt_ffi_zc_chacha20_xor",
+                                "rt_ffi_zc_aes128_ecb_ctx_init",
+                                "rt_ffi_zc_aes128_ecb_ctx_encrypt_block",
+                                "rt_ffi_zc_aes128_ecb_ctx_hp_mask",
+                                "rt_ffi_zc_aes128_ecb_ctx_wipe",
+                                "rt_ffi_zc_aes256_ecb_ctx_init",
+                                "rt_ffi_zc_aes256_ecb_ctx_encrypt_block",
+                                "rt_ffi_zc_aes256_ecb_ctx_hp_mask",
+                                "rt_ffi_zc_aes256_ecb_ctx_wipe",
+                                "rt_ffi_zc_aes128_gcm_ctx_init",
+                                "rt_ffi_zc_aes128_gcm_ctx_seal",
+                                "rt_ffi_zc_aes128_gcm_ctx_open",
+                                "rt_ffi_zc_aes128_gcm_ctx_open_noclobb",
+                                "rt_ffi_zc_aes128_gcm_ctx_wipe",
+                                "rt_ffi_zc_aes256_gcm_ctx_init",
+                                "rt_ffi_zc_aes256_gcm_ctx_seal",
+                                "rt_ffi_zc_aes256_gcm_ctx_open",
+                                "rt_ffi_zc_aes256_gcm_ctx_open_noclobb",
+                                "rt_ffi_zc_aes256_gcm_ctx_wipe",
+                                "rt_ffi_zc_hkdf_sha256_extract",
+                                "rt_ffi_zc_hkdf_sha256_expand",
+                                "rt_ffi_zc_hkdf_sha256_expand_label",
+                                "rt_b_secret_slot_aes128_hp_mask5",
                                 "rt_w1d_val_to_low_u64",
                                 "rt_b_u64_add_carry",
                                 "rt_b_u64_sub_borrow",
@@ -753,8 +807,7 @@ xa_word_rt_nogc_p(Rtn) ->
             end
     end.
 
-%% Runtime labels of the word builtins, their integer and float appends, the float loads, f64-vec-make, vec-make and
-%% AES-ECB, all of fixed arity two (backend ABI descriptors).
+%% Compact flat arity table for wave-2/3 word/crypto/media runtime labels (backend ABI descriptors).
 % local
 % -spec xa_word_rt_arity_code(any()) -> integer().
 xa_word_rt_arity_code(Rtn) ->
@@ -762,12 +815,12 @@ xa_word_rt_arity_code(Rtn) ->
         true ->
             xa_kv_code(
                 Rtn,
-                " rt_b_i64_bit_raw:1 rt_b_bytes_ascii_upcase:1 rt_b_bytes_ascii_downcase:1 rt_b_list_to_vec:1 rt_w1d_strbuf_writable:1 rt_w1d_vec_writable:1 rt_w1d_in_nursery:1 rt_aead_hw_probe:1 rt_aead_aes128_ecb_hw:1 rt_aead_aes_ecb_hw:1 rt_aead_aes128_cbcmac_hw:1 rt_aead_aes128_ctr_hw:1 rt_aead_chacha20_block_hw:1 rt_aead_chacha20_xor_hw:1 rt_aead_aes128_gcm_hw:1 rt_aead_aes256_gcm_hw:1 rt_aead_chacha20_avx2:1 rt_aead_chacha20_avx512:1 rt_aead_aes256_gcm_siv_hw:1 rt_b_bytes_keccak_f1600:1 rt_b_bytes_sha512:1 rt_b_bytes_sha384:1 rt_b_bytes_sha1:1 rt_b_bytes_hmac_sha256_init:1 rt_b_bytes_sha256_midstate:1 rt_sha512_hw_probe:1 rt_b_bytes_keccak_f1600_4x:1 rt_pqc_hw_probe:1 rt_media_hw_probe:1 rt_ext_bytes_from_str:1 rt_ext_bytes_len:1 rt_ffi_ext_bytes_wrap:1 rt_mut_bytes_p:1 rt_mut_bytes_len:1 rt_b_secret_slot_from_bytes:1 rt_b_secret_slot_random:1 rt_b_secret_slot_len:1 rt_b_secret_slot_live_p:1 rt_b_secret_slot_wipe:1 rt_w1d_val_to_low_u64:1 rt_w1d_u64_to_val:1 rt_w1d_i64_to_val:1 rt_b_f64_vec_make:2 rt_b_vec_make:2 rt_b_bytes_aes128_ecb_block:2 rt_b_bytes_aes256_ecb_block:2 rt_b_bytes_aes128_ecb_decrypt_block:2 rt_b_bytes_aes256_ecb_decrypt_block:2 rt_b_bytes_hmac_sha1:2 rt_b_bytes_hmac_sha256_mac:2 rt_b_secret_slot_aes128_ecb:2 rt_b_secret_slot_ct_eq:2 rt_b_secret_slot_concat:2 rt_b_secret_slot_from_ffi:2 rt_ext_bytes_u8_at:2 rt_ext_bytes_u16_at:2 rt_ext_bytes_u32_at:2 rt_ext_bytes_i64_at:2 rt_ext_bytes_u64_at:2 rt_ext_bytes_eq:2 rt_mut_bytes_u8_at:2 rt_mut_bytes_u16_at:2 rt_mut_bytes_u32_at:2 rt_mut_bytes_i64_at:2 rt_keccak4x_hw:2 rt_keccak1x_hw:2 rt_keccak1x_avx512:2 rt_b_bytes_keccak_absorb:3 rt_b_bytes_blake2b:3 rt_b_bytes_modexp_ct:3 rt_b_adler32_combine:3 rt_b_bytes_aes128_cbc_mac:3 rt_b_bytes_aes128_ctr32be:3 rt_b_bytes_chacha20_block:3 rt_b_secret_slot_hmac_into:3 rt_b_secret_slot_hkdf_iv12:3 rt_b_secret_slot_slice:3 rt_b_u8_vec_set_u16:3 rt_fbip_u8_vec_set_u16:3 rt_b_u8_vec_set_u32:3 rt_fbip_u8_vec_set_u32:3 rt_b_u8_vec_set_u56:3 rt_fbip_u8_vec_set_u56:3 rt_ext_bytes_slice:3 rt_ext_bytes_to_str:3 rt_ext_bytes_eq_str_at:3 rt_mut_bytes_set_u8:3 rt_mut_bytes_set_u16:3 rt_mut_bytes_set_u32:3 rt_mut_bytes_set_i64:3 rt_b_bytes_xxh32:4 rt_b_bytes_xxh64:4 rt_b_bytes_xxh64_low:4 rt_b_bytes_aes128_gcm_seal:4 rt_b_bytes_aes128_gcm_open:4 rt_b_bytes_aes256_gcm_seal:4 rt_b_bytes_aes256_gcm_open:4 rt_b_bytes_aes128_gcm_seal_iv:4 rt_b_bytes_aes128_gcm_open_iv:4 rt_b_bytes_aes256_gcm_seal_iv:4 rt_b_bytes_aes256_gcm_open_iv:4 rt_b_bytes_chacha20_poly1305_seal:4 rt_b_bytes_chacha20_poly1305_open:4 rt_b_bytes_chacha20_xor:4 rt_b_bytes_aes256_gcm_siv_seal:4 rt_b_bytes_aes256_gcm_siv_open:4 rt_ext_bytes_crc32c:4 rt_ext_bytes_cmp_str_range:4 rt_ext_bytes_f32_dot_at:4 rt_ext_bytes_f32_l2_at:4 rt_ext_bytes_f32_dot_at_u:4 rt_ext_bytes_f32_l2_at_u:4 rt_b_secret_slot_hkdf_expand:4 rt_b_secret_slot_tls13_open:4 rt_b_bytes_keccak_sponge:4 rt_b_i64_vec_ntt:4 rt_fbip_i64_vec_ntt:4 rt_sha512_blocks_hw:4 rt_sha512_blocks_avx512:4 rt_argon2_fill_block_avx512:4 rt_argon2_fill_block_avx2:4 rt_b_bytes_keccak_xof4x:4 rt_b_bytes_sha256_slice:4 rt_ntt_avx2:4 rt_b_i64_vec_pqmul:4 rt_fbip_i64_vec_pqmul:4 rt_b_i64_vec_ecc:4 rt_fbip_i64_vec_ecc:4 rt_b_crc32_ieee_str:4 rt_b_crc32_ieee_u8_vec:4 rt_crc32_ieee_hw:4 rt_b_adler32_update:4 rt_adler32_hw:4 rt_b_u8_vec_fill:4 rt_fbip_u8_vec_fill:4 rt_mut_bytes_fill:4 rt_r5_vp8l_xform_hw:4 rt_r5_idct8x8_hw:4 rt_r5_vp8_lpf_hw:4 rt_b_i32_vec_cms3_sum:4 rt_ffi_zc_sha256:4 rt_b_bytes_blake2b_param:5 rt_b_bytes_sha256_from_midstate:5 rt_b_secret_slot_aead_seal:5 rt_b_secret_slot_aead_open:5 rt_b_secret_slot_tls13_seal:5 rt_b_u8_vec_copy:5 rt_fbip_u8_vec_copy:5 rt_b_u8_vec_eq_range:5 rt_keccak1x_absorb_avx512:5 rt_r4_swizzle4_hw:5 rt_r4_macc_u8_hw:5 rt_r5_png_unfilter_hw:5 rt_r5_media_ext_hw:5 rt_r5_inflate_hw:5 rt_r5_color_hw:5 rt_r5_jdec_hw:5 rt_r5_jenc_hw:5 rt_b_i32_vec_jpeg_idct8x8:5 rt_fbip_i32_vec_jpeg_idct8x8:5 rt_b_i32_vec_simd_batch:5 rt_fbip_i32_vec_simd_batch:5 rt_b_i32_vec_cms3_add:5 rt_fbip_i32_vec_cms3_add:5 rt_mut_bytes_copy_from:5 rt_b_u8_vec_lut256:6 rt_fbip_u8_vec_lut256:6 rt_b_u8_vec_swizzle4:6 rt_fbip_u8_vec_swizzle4:6 rt_r4_byte_op_hw:6 rt_r4_deinterleave_hw:6 rt_r4_interleave_hw:6 rt_r4_resample_h_hw:6 rt_r4_resample_v16_hw:6 rt_r5_fdct8x8_hw:6 rt_simd_batch_hw:6 rt_b_i32_vec_vp8l_xform:6 rt_fbip_i32_vec_vp8l_xform:6 rt_b_u8_vec_vp8_lpf:6 rt_fbip_u8_vec_vp8_lpf:6 rt_mut_bytes_swizzle4:6 rt_ffi_zc_hmac_sha256:6 rt_ffi_zc_chacha20_hp_mask:6 rt_b_u8_vec_deinterleave:7 rt_fbip_u8_vec_deinterleave:7 rt_b_u8_vec_interleave:7 rt_fbip_u8_vec_interleave:7 rt_b_secret_slot_quic_1rtt_open_into:7 rt_fbip_secret_slot_quic_1rtt_open_into:7 rt_b_i32_vec_argon2_fill_block:7 rt_fbip_i32_vec_argon2_fill_block:7 rt_b_i64_vec_jpeg_fdct8x8:7 rt_fbip_i64_vec_jpeg_fdct8x8:7 rt_ffi_zc_chacha20_block:7 rt_b_u8_vec_byte_op:8 rt_fbip_u8_vec_byte_op:8 rt_b_u8_vec_macc_u8:8 rt_fbip_u8_vec_macc_u8:8 rt_b_u8_vec_resample_h:8 rt_fbip_u8_vec_resample_h:8 rt_b_u8_vec_resample_v16:8 rt_fbip_u8_vec_resample_v16:8 rt_b_secret_slot_quic_1rtt_seal_into:8 rt_fbip_secret_slot_quic_1rtt_seal_into:8 "
+                " rt_b_i64_bit_raw:1 rt_b_bytes_ascii_upcase:1 rt_b_bytes_ascii_downcase:1 rt_b_list_to_vec:1 rt_w1d_strbuf_writable:1 rt_w1d_vec_writable:1 rt_w1d_in_nursery:1 rt_aead_hw_probe:1 rt_aead_aes128_ecb_hw:1 rt_aead_aes256_ecb_hw:1 rt_aead_aes_ecb_hw:1 rt_aead_aes128_cbcmac_hw:1 rt_aead_aes128_ctr_hw:1 rt_aead_chacha20_block_hw:1 rt_aead_chacha20_xor_hw:1 rt_aead_aes128_gcm_hw:1 rt_aead_aes256_gcm_hw:1 rt_aead_aes128_gcm_fast_hw:1 rt_aead_aes256_gcm_fast_hw:1 rt_aead_chacha20_avx2:1 rt_aead_chacha20_avx512:1 rt_aead_aes256_gcm_siv_hw:1 rt_b_bytes_keccak_f1600:1 rt_b_bytes_sha512:1 rt_b_bytes_sha384:1 rt_b_bytes_sha1:1 rt_b_bytes_hmac_sha256_init:1 rt_b_bytes_sha256_midstate:1 rt_sha512_hw_probe:1 rt_b_bytes_keccak_f1600_4x:1 rt_pqc_hw_probe:1 rt_media_hw_probe:1 rt_ext_bytes_from_str:1 rt_ext_bytes_len:1 rt_ffi_ext_bytes_wrap:1 rt_mut_bytes_p:1 rt_mut_bytes_len:1 rt_b_secret_slot_from_bytes:1 rt_b_secret_slot_random:1 rt_b_secret_slot_len:1 rt_b_secret_slot_live_p:1 rt_b_secret_slot_wipe:1 rt_ffi_zc_aes128_ecb_ctx_wipe:1 rt_ffi_zc_aes256_ecb_ctx_wipe:1 rt_ffi_zc_aes128_gcm_ctx_wipe:1 rt_ffi_zc_aes256_gcm_ctx_wipe:1 rt_w1d_val_to_low_u64:1 rt_w1d_u64_to_val:1 rt_w1d_i64_to_val:1 rt_b_f64_vec_make:2 rt_b_vec_make:2 rt_b_bytes_aes128_ecb_block:2 rt_b_bytes_aes256_ecb_block:2 rt_b_bytes_aes128_ecb_decrypt_block:2 rt_b_bytes_aes256_ecb_decrypt_block:2 rt_b_bytes_hmac_sha1:2 rt_b_bytes_hmac_sha256_mac:2 rt_b_secret_slot_aes128_ecb:2 rt_b_secret_slot_aes256_ecb:2 rt_b_secret_slot_ct_eq:2 rt_b_secret_slot_concat:2 rt_b_secret_slot_from_ffi:2 rt_ext_bytes_u8_at:2 rt_ext_bytes_u16_at:2 rt_ext_bytes_u32_at:2 rt_ext_bytes_i64_at:2 rt_ext_bytes_u64_at:2 rt_ext_bytes_eq:2 rt_mut_bytes_u8_at:2 rt_mut_bytes_u16_at:2 rt_mut_bytes_u32_at:2 rt_mut_bytes_i64_at:2 rt_keccak4x_hw:2 rt_keccak1x_hw:2 rt_keccak1x_avx512:2 rt_b_bytes_keccak_absorb:3 rt_b_bytes_blake2b:3 rt_b_bytes_modexp_ct:3 rt_b_adler32_combine:3 rt_b_bytes_aes128_cbc_mac:3 rt_b_bytes_aes128_ctr32be:3 rt_b_bytes_chacha20_block:3 rt_b_bytes_hkdf_sha256_expand:3 rt_b_secret_slot_hmac_into:3 rt_b_secret_slot_hkdf_iv12:3 rt_b_secret_slot_slice:3 rt_b_secret_slot_aes128_ecb_u64:3 rt_b_secret_slot_aes128_hp_mask5:3 rt_b_u8_vec_set_u16:3 rt_fbip_u8_vec_set_u16:3 rt_b_u8_vec_set_u32:3 rt_fbip_u8_vec_set_u32:3 rt_b_u8_vec_set_u56:3 rt_fbip_u8_vec_set_u56:3 rt_ext_bytes_slice:3 rt_ext_bytes_to_str:3 rt_ext_bytes_eq_str_at:3 rt_mut_bytes_set_u8:3 rt_mut_bytes_set_u16:3 rt_mut_bytes_set_u32:3 rt_mut_bytes_set_i64:3 rt_ffi_zc_aes128_ecb_ctx_init:3 rt_ffi_zc_aes256_ecb_ctx_init:3 rt_ffi_zc_aes128_gcm_ctx_init:3 rt_ffi_zc_aes256_gcm_ctx_init:3 rt_b_bytes_xxh32:4 rt_b_bytes_xxh64:4 rt_b_bytes_xxh64_low:4 rt_b_bytes_aes128_gcm_seal:4 rt_b_bytes_aes128_gcm_open:4 rt_b_bytes_aes256_gcm_seal:4 rt_b_bytes_aes256_gcm_open:4 rt_b_bytes_aes128_gcm_seal_iv:4 rt_b_bytes_aes128_gcm_open_iv:4 rt_b_bytes_aes256_gcm_seal_iv:4 rt_b_bytes_aes256_gcm_open_iv:4 rt_b_bytes_chacha20_poly1305_seal:4 rt_b_bytes_chacha20_poly1305_open:4 rt_b_bytes_chacha20_xor:4 rt_b_bytes_aes256_gcm_siv_seal:4 rt_b_bytes_aes256_gcm_siv_open:4 rt_b_bytes_hkdf_sha256_expand_label:4 rt_b_secret_slot_aes128_ecb_into:4 rt_fbip_secret_slot_aes128_ecb_into:4 rt_b_secret_slot_aes256_ecb_into:4 rt_fbip_secret_slot_aes256_ecb_into:4 rt_ext_bytes_crc32c:4 rt_ext_bytes_cmp_str_range:4 rt_ext_bytes_f32_dot_at:4 rt_ext_bytes_f32_l2_at:4 rt_ext_bytes_f32_dot_at_u:4 rt_ext_bytes_f32_l2_at_u:4 rt_b_secret_slot_hkdf_expand:4 rt_b_secret_slot_tls13_open:4 rt_b_bytes_keccak_sponge:4 rt_b_i64_vec_ntt:4 rt_fbip_i64_vec_ntt:4 rt_sha512_blocks_hw:4 rt_sha512_blocks_avx512:4 rt_argon2_fill_block_avx512:4 rt_argon2_fill_block_avx2:4 rt_b_bytes_keccak_xof4x:4 rt_b_bytes_sha256_slice:4 rt_ntt_avx2:4 rt_b_i64_vec_pqmul:4 rt_fbip_i64_vec_pqmul:4 rt_b_i64_vec_ecc:4 rt_fbip_i64_vec_ecc:4 rt_b_crc32_ieee_str:4 rt_b_crc32_ieee_u8_vec:4 rt_crc32_ieee_hw:4 rt_b_adler32_update:4 rt_adler32_hw:4 rt_b_u8_vec_fill:4 rt_fbip_u8_vec_fill:4 rt_mut_bytes_fill:4 rt_r5_vp8l_xform_hw:4 rt_r5_idct8x8_hw:4 rt_r5_vp8_lpf_hw:4 rt_b_i32_vec_cms3_sum:4 rt_ffi_zc_sha256:4 rt_b_bytes_blake2b_param:5 rt_b_bytes_sha256_from_midstate:5 rt_b_secret_slot_aead_seal:5 rt_b_secret_slot_aead_open:5 rt_b_secret_slot_tls13_seal:5 rt_b_u8_vec_copy:5 rt_fbip_u8_vec_copy:5 rt_b_u8_vec_eq_range:5 rt_keccak1x_absorb_avx512:5 rt_r4_swizzle4_hw:5 rt_r4_macc_u8_hw:5 rt_r5_png_unfilter_hw:5 rt_r5_media_ext_hw:5 rt_r5_inflate_hw:5 rt_r5_color_hw:5 rt_r5_jdec_hw:5 rt_r5_jenc_hw:5 rt_b_i32_vec_jpeg_idct8x8:5 rt_fbip_i32_vec_jpeg_idct8x8:5 rt_b_i32_vec_simd_batch:5 rt_fbip_i32_vec_simd_batch:5 rt_b_i32_vec_cms3_add:5 rt_fbip_i32_vec_cms3_add:5 rt_mut_bytes_copy_from:5 rt_ffi_zc_aes128_ecb_ctx_encrypt_block:5 rt_ffi_zc_aes128_ecb_ctx_hp_mask:5 rt_ffi_zc_aes256_ecb_ctx_encrypt_block:5 rt_ffi_zc_aes256_ecb_ctx_hp_mask:5 rt_b_u8_vec_lut256:6 rt_fbip_u8_vec_lut256:6 rt_b_u8_vec_swizzle4:6 rt_fbip_u8_vec_swizzle4:6 rt_r4_byte_op_hw:6 rt_r4_deinterleave_hw:6 rt_r4_interleave_hw:6 rt_r4_resample_h_hw:6 rt_r4_resample_v16_hw:6 rt_r5_fdct8x8_hw:6 rt_simd_batch_hw:6 rt_b_i32_vec_vp8l_xform:6 rt_fbip_i32_vec_vp8l_xform:6 rt_b_u8_vec_vp8_lpf:6 rt_fbip_u8_vec_vp8_lpf:6 rt_mut_bytes_swizzle4:6 rt_ffi_zc_hmac_sha256:6 rt_ffi_zc_hmac_sha256_trunc:6 rt_ffi_zc_aes128_ecb_block:6 rt_ffi_zc_aes256_ecb_block:6 rt_ffi_zc_chacha20_hp_mask:6 rt_ffi_zc_hkdf_sha256_extract:6 rt_ffi_zc_hkdf_sha256_expand:6 rt_b_u8_vec_deinterleave:7 rt_fbip_u8_vec_deinterleave:7 rt_b_u8_vec_interleave:7 rt_fbip_u8_vec_interleave:7 rt_b_secret_slot_quic_1rtt_open_into:7 rt_fbip_secret_slot_quic_1rtt_open_into:7 rt_b_i32_vec_argon2_fill_block:7 rt_fbip_i32_vec_argon2_fill_block:7 rt_b_i64_vec_jpeg_fdct8x8:7 rt_fbip_i64_vec_jpeg_fdct8x8:7 rt_ffi_zc_chacha20_block:7 rt_b_u8_vec_byte_op:8 rt_fbip_u8_vec_byte_op:8 rt_b_u8_vec_macc_u8:8 rt_fbip_u8_vec_macc_u8:8 rt_b_u8_vec_resample_h:8 rt_fbip_u8_vec_resample_h:8 rt_b_u8_vec_resample_v16:8 rt_fbip_u8_vec_resample_v16:8 rt_b_secret_slot_quic_1rtt_seal_into:8 rt_fbip_secret_slot_quic_1rtt_seal_into:8 rt_ffi_zc_hkdf_sha256_expand_label:8 "
             );
         false -> 0
     end.
 
-%% Single-pass fixed arity (1..9) of any wave-2/3 word/crypto/media runtime label, or -1 if absent.
+%% Single-pass fixed arity (1..12) of any wave-2/3 word/crypto/media runtime label, or -1 if absent.
 % -spec xa_word_rt_arity(any()) -> integer().
 xa_word_rt_arity(Rtn) ->
     C = xa_word_rt_arity_code(Rtn),
@@ -785,9 +838,12 @@ xa_word_rt_arity(Rtn) ->
                 true -> 1;
                 false -> case al_truthy(xa_word_rt_arity9_p(Rtn)) of
                     true -> 9;
-                    false -> case al_truthy(xa_word_rt_arity12_p(Rtn)) of
-                        true -> 12;
-                        false -> -1
+                    false -> case al_truthy(xa_word_rt_arity11_p(Rtn)) of
+                        true -> 11;
+                        false -> case al_truthy(xa_word_rt_arity12_p(Rtn)) of
+                            true -> 12;
+                            false -> -1
+                        end
                     end
                 end
             end
@@ -891,69 +947,112 @@ xa_word_rt_arity9_p(Rtn) ->
         false -> nil
     end.
 
+%% Runtime labels taking exactly eleven arguments: pre-expanded AES-GCM ctx seal/open `!ffi` wrappers.
+xa_word_rt_arity11_p(Rtn) ->
+    xa_str_in(
+        Rtn,
+        "rt_ffi_zc_aes128_gcm_ctx_seal",
+        "rt_ffi_zc_aes128_gcm_ctx_open",
+        "rt_ffi_zc_aes128_gcm_ctx_open_noclobb",
+        "rt_ffi_zc_aes256_gcm_ctx_seal",
+        "rt_ffi_zc_aes256_gcm_ctx_open",
+        "rt_ffi_zc_aes256_gcm_ctx_open_noclobb"
+    ).
+
 %% Runtime labels taking exactly twelve arguments: zero-copy borrowed-buffer AEAD `!ffi` wrappers.
 xa_word_rt_arity12_p(Rtn) ->
     xa_str_in(
         Rtn,
         "rt_ffi_zc_aes128_gcm_seal",
         "rt_ffi_zc_aes128_gcm_open",
+        "rt_ffi_zc_aes128_gcm_open_noclobb",
         "rt_ffi_zc_aes256_gcm_seal",
         "rt_ffi_zc_aes256_gcm_open",
+        "rt_ffi_zc_aes256_gcm_open_noclobb",
         "rt_ffi_zc_chacha20_poly1305_seal",
-        "rt_ffi_zc_chacha20_poly1305_open"
+        "rt_ffi_zc_chacha20_poly1305_open",
+        "rt_ffi_zc_chacha20_poly1305_open_noclobb"
     ).
 
-%% True when `rtn` is one of the 11 zero-copy borrowed-buffer crypto `!ffi` wrappers (all nogc, fixnum-returning).
+%% True when `rtn` is one of the 38 zero-copy borrowed-buffer crypto `!ffi` wrappers (all nogc, fixnum-returning).
 xa_word_rt_zc_ffi_p(Rtn) ->
-    case xa_word_rt_arity12_p(Rtn) of
-        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-        _ ->
-            xa_str_in(
-                Rtn,
-                "rt_ffi_zc_sha256",
-                "rt_ffi_zc_hmac_sha256",
-                "rt_ffi_zc_chacha20_block",
-                "rt_ffi_zc_chacha20_hp_mask",
-                "rt_ffi_zc_chacha20_xor"
+    case is_list(Rtn) of
+        true ->
+            case (al_len(Rtn) >= 16) of
+                true ->
+                    case al_truthy(string_eq_at(Rtn, 0, "rt_ffi_zc_")) of
+                        true ->
+                            ((Rtn =:= "rt_ffi_zc_aes128_gcm_seal") orelse
+                                (Rtn =:= "rt_ffi_zc_aes128_gcm_open") orelse
+                                (Rtn =:= "rt_ffi_zc_aes128_gcm_open_noclobb") orelse
+                                (Rtn =:= "rt_ffi_zc_aes256_gcm_seal") orelse
+                                (Rtn =:= "rt_ffi_zc_aes256_gcm_open") orelse
+                                (Rtn =:= "rt_ffi_zc_aes256_gcm_open_noclobb") orelse
+                                (Rtn =:= "rt_ffi_zc_chacha20_poly1305_seal") orelse
+                                (Rtn =:= "rt_ffi_zc_chacha20_poly1305_open") orelse
+                                (Rtn =:= "rt_ffi_zc_chacha20_poly1305_open_noclobb") orelse
+                                (Rtn =:= "rt_ffi_zc_sha256") orelse
+                                (Rtn =:= "rt_ffi_zc_hmac_sha256") orelse
+                                (Rtn =:= "rt_ffi_zc_hmac_sha256_trunc") orelse
+                                (Rtn =:= "rt_ffi_zc_aes128_ecb_block") orelse
+                                (Rtn =:= "rt_ffi_zc_aes256_ecb_block") orelse
+                                (Rtn =:= "rt_ffi_zc_chacha20_block") orelse
+                                (Rtn =:= "rt_ffi_zc_chacha20_hp_mask") orelse
+                                (Rtn =:= "rt_ffi_zc_chacha20_xor") orelse
+                                (Rtn =:= "rt_ffi_zc_aes128_ecb_ctx_init") orelse
+                                (Rtn =:= "rt_ffi_zc_aes128_ecb_ctx_encrypt_block") orelse
+                                (Rtn =:= "rt_ffi_zc_aes128_ecb_ctx_hp_mask") orelse
+                                (Rtn =:= "rt_ffi_zc_aes128_ecb_ctx_wipe") orelse
+                                (Rtn =:= "rt_ffi_zc_aes256_ecb_ctx_init") orelse
+                                (Rtn =:= "rt_ffi_zc_aes256_ecb_ctx_encrypt_block") orelse
+                                (Rtn =:= "rt_ffi_zc_aes256_ecb_ctx_hp_mask") orelse
+                                (Rtn =:= "rt_ffi_zc_aes256_ecb_ctx_wipe") orelse
+                                (Rtn =:= "rt_ffi_zc_aes128_gcm_ctx_init") orelse
+                                (Rtn =:= "rt_ffi_zc_aes128_gcm_ctx_seal") orelse
+                                (Rtn =:= "rt_ffi_zc_aes128_gcm_ctx_open") orelse
+                                (Rtn =:= "rt_ffi_zc_aes128_gcm_ctx_open_noclobb") orelse
+                                (Rtn =:= "rt_ffi_zc_aes128_gcm_ctx_wipe") orelse
+                                (Rtn =:= "rt_ffi_zc_aes256_gcm_ctx_init") orelse
+                                (Rtn =:= "rt_ffi_zc_aes256_gcm_ctx_seal") orelse
+                                (Rtn =:= "rt_ffi_zc_aes256_gcm_ctx_open") orelse
+                                (Rtn =:= "rt_ffi_zc_aes256_gcm_ctx_open_noclobb") orelse
+                                (Rtn =:= "rt_ffi_zc_aes256_gcm_ctx_wipe") orelse
+                                (Rtn =:= "rt_ffi_zc_hkdf_sha256_extract") orelse
+                                (Rtn =:= "rt_ffi_zc_hkdf_sha256_expand") orelse
+                                (Rtn =:= "rt_ffi_zc_hkdf_sha256_expand_label"));
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Zero-allocation arity code (`48 + arity`) for all 38 zero-copy crypto `!ffi` builtins, or 0 if absent.
+% -spec xa_word_zc_ffi_code(any()) -> integer().
+xa_word_zc_ffi_code(Hn) ->
+    case ((not is_list(Hn)) orelse (al_len(Hn) < 10) orelse (not al_truthy(string_eq_at(Hn, 0, "ffi-")))) of
+        true -> 0;
+        false ->
+            xa_kv_code(
+                Hn,
+                " ffi-aes128-gcm-seal:< ffi-aes128-gcm-open:< ffi-aes128-gcm-open-noclobb:< ffi-aes256-gcm-seal:< ffi-aes256-gcm-open:< ffi-aes256-gcm-open-noclobb:< ffi-chacha20-poly1305-seal:< ffi-chacha20-poly1305-open:< ffi-chacha20-poly1305-open-noclobb:< ffi-sha256:4 ffi-hmac-sha256:6 ffi-hmac-sha256-trunc:6 ffi-aes128-ecb-block:6 ffi-aes256-ecb-block:6 ffi-chacha20-block:7 ffi-chacha20-hp-mask:6 ffi-chacha20-xor:9 ffi-aes128-ecb-ctx-init:3 ffi-aes128-ecb-ctx-encrypt-block:5 ffi-aes128-ecb-ctx-hp-mask:5 ffi-aes128-ecb-ctx-wipe:1 ffi-aes256-ecb-ctx-init:3 ffi-aes256-ecb-ctx-encrypt-block:5 ffi-aes256-ecb-ctx-hp-mask:5 ffi-aes256-ecb-ctx-wipe:1 ffi-aes128-gcm-ctx-init:3 ffi-aes128-gcm-ctx-seal:; ffi-aes128-gcm-ctx-open:; ffi-aes128-gcm-ctx-open-noclobb:; ffi-aes128-gcm-ctx-wipe:1 ffi-aes256-gcm-ctx-init:3 ffi-aes256-gcm-ctx-seal:; ffi-aes256-gcm-ctx-open:; ffi-aes256-gcm-ctx-open-noclobb:; ffi-aes256-gcm-ctx-wipe:1 ffi-hkdf-sha256-extract:6 ffi-hkdf-sha256-expand:6 ffi-hkdf-sha256-expand-label:8 "
             )
     end.
 
-%% Lowering descriptor `(min max rt-name cap)` for the 11 zero-copy crypto `!ffi` builtins, or nil.
+%% Lowering descriptor `(min max rt-name cap)` for all 38 zero-copy crypto `!ffi` builtins, or nil.
 xa_word_zc_ffi_lower_builtin(Hn) ->
-    case (Hn =:= "ffi-aes128-gcm-seal") of
-        true -> [12, 12, "rt_ffi_zc_aes128_gcm_seal", "ffi"];
-        false -> case (Hn =:= "ffi-aes128-gcm-open") of
-            true -> [12, 12, "rt_ffi_zc_aes128_gcm_open", "ffi"];
-            false -> case (Hn =:= "ffi-aes256-gcm-seal") of
-                true -> [12, 12, "rt_ffi_zc_aes256_gcm_seal", "ffi"];
-                false -> case (Hn =:= "ffi-aes256-gcm-open") of
-                    true -> [12, 12, "rt_ffi_zc_aes256_gcm_open", "ffi"];
-                    false -> case (Hn =:= "ffi-chacha20-poly1305-seal") of
-                        true -> [12, 12, "rt_ffi_zc_chacha20_poly1305_seal", "ffi"];
-                        false -> case (Hn =:= "ffi-chacha20-poly1305-open") of
-                            true -> [12, 12, "rt_ffi_zc_chacha20_poly1305_open", "ffi"];
-                            false -> case (Hn =:= "ffi-sha256") of
-                                true -> [4, 4, "rt_ffi_zc_sha256", "ffi"];
-                                false -> case (Hn =:= "ffi-hmac-sha256") of
-                                    true -> [6, 6, "rt_ffi_zc_hmac_sha256", "ffi"];
-                                    false -> case (Hn =:= "ffi-chacha20-block") of
-                                        true -> [7, 7, "rt_ffi_zc_chacha20_block", "ffi"];
-                                        false -> case (Hn =:= "ffi-chacha20-hp-mask") of
-                                            true -> [6, 6, "rt_ffi_zc_chacha20_hp_mask", "ffi"];
-                                            false -> case (Hn =:= "ffi-chacha20-xor") of
-                                                true -> [9, 9, "rt_ffi_zc_chacha20_xor", "ffi"];
-                                                false -> nil
-                                            end
-                                        end
-                                    end
-                                end
-                            end
-                        end
-                    end
-                end
-            end
-        end
+    C = xa_word_zc_ffi_code(Hn),
+    case (C =:= 0) of
+        true -> nil;
+        false ->
+            Ar = al_wrap((C - 48)),
+            [Ar, Ar, ("rt_ffi_zc_" ++ xa_bi_stem_u(Hn, 4, al_len(Hn), nil)), "ffi"]
     end.
+
+%% True when `hn` is a zero-copy crypto `!ffi` builtin called with its exact required arity `argc` (zero-alloc).
+xa_word_zc_ffi_argc_ok_p(Hn, Argc) ->
+    C = xa_word_zc_ffi_code(Hn),
+    ((C > 0) andalso (Argc =:= al_wrap((C - 48)))).
 
 %% Byte width of an append routine (`rt_b_` or `rt_fbip_strbuf_push_uN`), or 0 for any other label.
 xa_word_push_rt_width(Rtn) ->
@@ -2324,7 +2423,8 @@ xa_word_u64_cw_rt_kind(Rtn) ->
                 "rt_b_bytes_i64_at",
                 "rt_b_f64_to_bits",
                 "rt_b_bytes_xxh64",
-                "rt_b_i64_vec_ref"
+                "rt_b_i64_vec_ref",
+                "rt_b_secret_slot_aes128_ecb_u64"
             ))) of
             true -> "int";
             false -> none

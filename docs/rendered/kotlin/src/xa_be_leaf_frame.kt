@@ -4155,26 +4155,28 @@ fun xaBeX64LeafEpiPopsP(code: Any?, p: Any?, pushes: Any?, alloc: Any?): Any? {
 
 // Map boxed `!ffi` zero-copy crypto runtime label `rtn` (with exact arity `n`) to its `no-tc` kernel label, or nil.
 fun xaBeLeafZcRtTarget(rtn: Any?, n: Any?): Any? {
-    val hit = assoc(
-        rtn,
-        listOf(
-            Pair("rt_ffi_zc_sha256", Pair(4L, "rt_zc_sha256_raw")),
-            Pair("rt_ffi_zc_hmac_sha256", Pair(6L, "rt_zc_hmac_sha256_raw")),
-            Pair("rt_ffi_zc_chacha20_hp_mask", Pair(6L, "rt_zc_chacha20_hp_mask_raw")),
-            Pair("rt_ffi_zc_chacha20_block", Pair(7L, "rt_zc_chacha20_block_raw")),
-            Pair("rt_ffi_zc_chacha20_xor", Pair(9L, "rt_zc_chacha20_xor_raw")),
-            Pair("rt_ffi_zc_aes128_gcm_seal", Pair(12L, "rt_zc_aes128_gcm_seal_ctx")),
-            Pair("rt_ffi_zc_aes128_gcm_open", Pair(12L, "rt_zc_aes128_gcm_open_ctx")),
-            Pair("rt_ffi_zc_aes256_gcm_seal", Pair(12L, "rt_zc_aes256_gcm_seal_ctx")),
-            Pair("rt_ffi_zc_aes256_gcm_open", Pair(12L, "rt_zc_aes256_gcm_open_ctx")),
-            Pair("rt_ffi_zc_chacha20_poly1305_seal", Pair(12L, "rt_zc_chacha20_poly1305_seal_ctx")),
-            Pair("rt_ffi_zc_chacha20_poly1305_open", Pair(12L, "rt_zc_chacha20_poly1305_open_ctx"))
-        )
-    )
-    if (pairp(hit) && hit.second.first == n) {
-        return hit.second.second
-    } else {
+    if (!stringp(rtn) || rtn.size < 16L || !((stringEqAt(rtn, 0L, "rt_ffi_zc_")) != null)) {
         return null
+    } else {
+        val stem = sub(rtn, 10L, rtn.size)
+        val c = xaKvCode(
+            stem,
+            " sha256:4 hmac_sha256:6 hmac_sha256_trunc:6 aes128_ecb_block:6 aes256_ecb_block:6 chacha20_hp_mask:6 chacha20_block:7 chacha20_xor:9 hkdf_sha256_extract:6 hkdf_sha256_expand:6 hkdf_sha256_expand_label:8 aes128_gcm_seal:< aes128_gcm_open:< aes128_gcm_open_noclobb:< aes256_gcm_seal:< aes256_gcm_open:< aes256_gcm_open_noclobb:< chacha20_poly1305_seal:< chacha20_poly1305_open:< chacha20_poly1305_open_noclobb:< aes128_gcm_ctx_seal:; aes128_gcm_ctx_open:; aes128_gcm_ctx_open_noclobb:; aes256_gcm_ctx_seal:; aes256_gcm_ctx_open:; aes256_gcm_ctx_open_noclobb:; aes128_ecb_ctx_init:3 aes128_ecb_ctx_encrypt_block:5 aes128_ecb_ctx_hp_mask:5 aes128_ecb_ctx_wipe:1 aes256_ecb_ctx_init:3 aes256_ecb_ctx_encrypt_block:5 aes256_ecb_ctx_hp_mask:5 aes256_ecb_ctx_wipe:1 aes128_gcm_ctx_init:3 aes128_gcm_ctx_wipe:1 aes256_gcm_ctx_init:3 aes256_gcm_ctx_wipe:1 "
+        )
+        when {
+            (c == 0L || !((c - 48L) == n)) -> {
+                return null
+            }
+            (n == 11L || n == 12L) -> {
+                return "rt_zc_" + stem + "_ctx"
+            }
+            (n == 1L || n == 3L || n == 5L) -> {
+                return "rt_zc_" + stem
+            }
+            else -> {
+                return "rt_zc_" + stem + "_raw"
+            }
+        }
     }
 }
 
@@ -4195,18 +4197,26 @@ private fun xaBeLeafZcPairsOkP(params: Any?): Any? {
     }
 }
 
-// True when `params` matches the exact zero-copy C-ABI parameter layout for `nparams` (4/6/12 pairs, or 7/9 with counter).
+// True when `params` matches the exact zero-copy C-ABI parameter layout for `nparams` (4/6/8/12 pairs, 1/3/5/11 ctx+pairs, or 7/9 counter).
 private fun xaBeLeafZcParamsOkP(params: Any?, nparams: Any?): Any? {
-    if (nparams == 7L || nparams == 9L) {
-        return (pairp(params) &&
-            pairp(params.second) &&
-            pairp(cddr(params)) &&
-            xaBeX64ParamFty(params.first) == "c-ptr" &&
-            xaBeX64ParamFty(cadr(params)) == "i64" &&
-            xaBeX64ParamFty(nth(2L, params)) == "i64" &&
-            xaBeLeafZcPairsOkP(cddr(params).second) != null)
-    } else {
-        return xaBeLeafZcPairsOkP(params)
+    when {
+        (nparams == 7L || nparams == 9L) -> {
+            return (pairp(params) &&
+                pairp(params.second) &&
+                pairp(cddr(params)) &&
+                xaBeX64ParamFty(params.first) == "c-ptr" &&
+                xaBeX64ParamFty(cadr(params)) == "i64" &&
+                xaBeX64ParamFty(nth(2L, params)) == "i64" &&
+                xaBeLeafZcPairsOkP(cddr(params).second) != null)
+        }
+        (nparams and 1L) == 1L -> {
+            return (pairp(params) &&
+                xaBeX64ParamFty(params.first) == "c-ptr" &&
+                xaBeLeafZcPairsOkP(params.second) != null)
+        }
+        else -> {
+            return xaBeLeafZcPairsOkP(params)
+        }
     }
 }
 
@@ -4457,7 +4467,7 @@ fun xaBeLeafZcCryptoMatch(d: Any?, flbl: Any?, idx: Any?): Any? {
     val nparams = xaListLen(params)
     val retTy = xaFfiExpRet(d).toString()
     if (!(pairp(hit) &&
-        (nparams == 4L || nparams == 6L || nparams == 7L || nparams == 9L || nparams == 12L) &&
+        (xaBeX64LeafInP(nparams, listOf(1L, 3L, 4L, 5L, 6L, 7L, 8L, 9L, 11L, 12L))) != null &&
         (retTy == "i64" || retTy == "int") &&
         (xaBeLeafZcParamsOkP(params, nparams)) != null &&
         stringDowncase(xaAirFnName(hit.first).toString()) == stringDowncase(xaFfiExpAlienFn(d).toString()))) {
@@ -4484,14 +4494,14 @@ fun xaBeLeafZcCryptoMatch(d: Any?, flbl: Any?, idx: Any?): Any? {
     }
 }
 
-// Build SysV x86-64 `xa_lf_fast_<c-sym>` MIR: tail jump (<= 6 args) or framed stack packer for 7 (64B), 9 (80B), 12 (96B).
+// Build SysV x86-64 `xa_lf_fast_<c-sym>` MIR: tail jump (<= 6 args) or framed stack packer for 7/8 (64B), 9 (80B), 11/12 (96B).
 private fun xaBeX64LeafZcFastBody(cSym: Any?, rtZcSym: Any?, nparams: Any?): Any? {
     if (nparams <= 6L) {
         return listOf(listOf(0L, xaBeLeafFastLbl(cSym)), listOf(7L, rtZcSym))
     } else {
         val fsz = run {
             when {
-                nparams == 7L -> {
+                (nparams == 7L || nparams == 8L) -> {
                     64L
                 }
                 nparams == 9L -> {
@@ -4517,6 +4527,14 @@ private fun xaBeX64LeafZcFastBody(cSym: Any?, rtZcSym: Any?, nparams: Any?): Any
                 nparams == 7L -> {
                     listOf(listOf(2L, 0L, 5L, 16L), listOf(3L, 5L, -16L, 0L))
                 }
+                nparams == 8L -> {
+                    listOf(
+                        listOf(2L, 0L, 5L, 16L),
+                        listOf(2L, 10L, 5L, 24L),
+                        listOf(3L, 5L, -16L, 0L),
+                        listOf(3L, 5L, -8L, 10L)
+                    )
+                }
                 nparams == 9L -> {
                     listOf(
                         listOf(2L, 0L, 5L, 16L),
@@ -4525,6 +4543,22 @@ private fun xaBeX64LeafZcFastBody(cSym: Any?, rtZcSym: Any?, nparams: Any?): Any
                         listOf(3L, 5L, -24L, 10L),
                         listOf(2L, 0L, 5L, 32L),
                         listOf(3L, 5L, -16L, 0L)
+                    )
+                }
+                nparams == 11L -> {
+                    listOf(
+                        listOf(2L, 0L, 5L, 16L),
+                        listOf(2L, 10L, 5L, 24L),
+                        listOf(3L, 5L, -48L, 0L),
+                        listOf(3L, 5L, -40L, 10L),
+                        listOf(2L, 0L, 5L, 32L),
+                        listOf(2L, 10L, 5L, 40L),
+                        listOf(3L, 5L, -32L, 0L),
+                        listOf(3L, 5L, -24L, 10L),
+                        listOf(2L, 0L, 5L, 48L),
+                        listOf(27L, 10L, 10L),
+                        listOf(3L, 5L, -16L, 0L),
+                        listOf(3L, 5L, -8L, 10L)
                     )
                 }
                 else -> {

@@ -1406,7 +1406,7 @@ func xcaTcP(b any) bool {
 // value slot, whose region taint the slot carries back to its reader as a GC frame slot would; a stack address only
 // as the multi-value marker; never over the self-pointer word); exact offsets update "gs" and the path-tracked slots,
 // and any other offset may land anywhere, so xcb-store treats it as an unattributed store.
-func xcaSt(c XaiCfgMap, st any, idx int64, b int64, ix int64, sc int64, disp int64, w int64, v any) any {
+func xcaSt(c XaiCfgMap, st any, idx int64, b int64, ix int64, sc int64, disp int64, w int64, v any, vn any) any {
 	base := xcbReg(st, b)
 	tco := func() any { if (ix < 0) { return xcaTcOff(base, disp) }; return nil }()
 	tcP := alOr(
@@ -1420,7 +1420,7 @@ func xcaSt(c XaiCfgMap, st any, idx int64, b int64, ix int64, sc int64, disp int
 		c2 := xcbAddrCheck(c1, st, b, ix, idx)
 		return alValues(xcbTcGsStore(c2, tco, w, v), xcbTcStorePath(st, tco, w, v), 0, nil)
 	} else {
-		c2, st2 := xcbStoreSc(c1, st, b, ix, sc, disp, w, v, idx)
+		c2, st2 := xcbStoreVnSc(c1, st, b, ix, sc, disp, w, v, vn, idx)
 		return alValues(c2, func() any { if alTruthy(tcP) { return xcbDropTc(st2) }; return st2 }(), 0, nil)
 	}
 }
@@ -1506,7 +1506,18 @@ func xcaStepMem(c XaiCfgMap, st any, ins any, idx int64) (any, any, any, any) {
 			c2, st2, ctl, tgt := xcaLd(c, st, idx, xcaRtKey(rt, vecP), b, ix, sc, disp, w, nth(1, sh), xcbFresh(idx))
 			return c2, func() any { if (jtlbl == nil) { return st2 }; return xcbMarkJtt(st2, rt, jtlbl) }(), ctl, tgt
 		} else {
-			return xcaSt(c, st, idx, b, ix, sc, disp, w, xcaStVal(st, rt, vecP))
+			return xcaSt(
+				c,
+				st,
+				idx,
+				b,
+				ix,
+				sc,
+				disp,
+				w,
+				xcaStVal(st, rt, vecP),
+				func() any { if (alTruthy(vecP) || (rt == 31)) { return nil }; return xcbVn(st, rt) }(),
+			)
 		}
 	}
 }
@@ -1579,8 +1590,30 @@ func xcaStepPair(c XaiCfgMap, st any, ins any, idx int64) any {
 				return alValues(xctViol(c, alCat(xcbWhere(c, idx), ": stp-pre stack offset overflow (fail closed)")), xcbDropSv(st), 3, nil)
 			} else {
 				st1 := xcbSet(st, b, nbv)
-				c1, st2, _, _ := xcaSt(c, st1, idx, b, -1, 1, 0, 8, xcaRz(st, r1))
-				c2, st3, k2, t2 := xcaSt(c1, st2, idx, b, -1, 1, 8, 8, xcaRz(st, r2))
+				c1, st2, _, _ := xcaSt(
+	c,
+	st1,
+	idx,
+	b,
+	-1,
+	1,
+	0,
+	8,
+	xcaRz(st, r1),
+	func() any { if (r1 == 31) { return nil }; return xcbVn(st, r1) }(),
+)
+				c2, st3, k2, t2 := xcaSt(
+	c1,
+	st2,
+	idx,
+	b,
+	-1,
+	1,
+	8,
+	8,
+	xcaRz(st, r2),
+	func() any { if (r2 == 31) { return nil }; return xcbVn(st, r2) }(),
+)
 				return alValues(c2, func() any { if alTruthy(lrSave) { return xcbA64MarkLrSlot(st3) }; return st3 }(), k2, t2)
 			}
 		} else if alEq(op, alSym("ldp-post")) {
@@ -1593,8 +1626,30 @@ func xcaStepPair(c XaiCfgMap, st any, ins any, idx int64) any {
 				return alValues(c1, xcbSet(st1, b, nbv), 0, nil)
 			}
 		} else if alTruthy(xavStrStartsWithP(s, "stp")) {
-			c1, st1, _, _ := xcaSt(c, st, idx, b, -1, 1, off, w, xcaStVal(st, r1, vecP))
-			return xcaSt(c1, st1, idx, b, -1, 1, alWrap((off + w)), w, xcaStVal(st, r2, vecP))
+			c1, st1, _, _ := xcaSt(
+	c,
+	st,
+	idx,
+	b,
+	-1,
+	1,
+	off,
+	w,
+	xcaStVal(st, r1, vecP),
+	func() any { if (alTruthy(vecP) || (r1 == 31)) { return nil }; return xcbVn(st, r1) }(),
+)
+			return xcaSt(
+				c1,
+				st1,
+				idx,
+				b,
+				-1,
+				1,
+				alWrap((off + w)),
+				w,
+				xcaStVal(st, r2, vecP),
+				func() any { if (alTruthy(vecP) || (r2 == 31)) { return nil }; return xcbVn(st, r2) }(),
+			)
 		} else {
 			c1, st1 := xcaLdPair(c, st, idx, xcaRtKey(r1, vecP), xcaRtKey(r2, vecP), b, off, w)
 			return alValues(c1, st1, 0, nil)
@@ -2360,18 +2415,21 @@ func xcaStepCond(c XaiCfgMap, st any, ins any, idx int64) (any, any, any, any) {
 		sg := alAnd(
 			(!alTruthy(secret)),
 			func() any {
-				return alAnd(tb, func() any { return ((nth(2, ins) == 63) && (!(xcbVn(st, nth(1, ins)) == nil))) })
+				return alAnd(tb, func() any { return ((nth(2, ins) == 63) && (!(nth(1, ins) == 31))) })
 			},
 		)
+		sgnR := func() any { if alTruthy(sg) { return nth(1, ins) }; return -1 }()
+		sgnVn := func() any { if alTruthy(sg) { return alOr(xcbVn(st, sgnR), func() any { return xcbFresh(idx) }) }; return nil }()
+		stSg := func() any { if (alTruthy(sg) && (xcbVn(st, sgnR) == nil)) { return xcbSetVn(st, sgnR, v, sgnVn) }; return st }()
 		rvn := func() any { if (alTruthy(bc) || alTruthy(tb) || alTruthy(secret)) { return nil }; return xcbVn(st, nth(1, ins)) }()
 		sp := xcaSp(st)
 		sts := func() any {
 			if alTruthy(bc) {
 				return xcbEdgeStates(st, sp, xcaCc(nth(1, ins)), fl)
 			} else if (alTruthy(sg) && alEq(op, alSym("tbnz"))) {
-				return alCons(xcbSgnRefine(st, sp, xcbVn(st, nth(1, ins))), st)
+				return alCons(xcbSgnRefine(stSg, sp, sgnVn), st)
 			} else if alTruthy(sg) {
-				return alCons(st, xcbSgnRefine(st, sp, xcbVn(st, nth(1, ins))))
+				return alCons(st, xcbSgnRefine(stSg, sp, sgnVn))
 			} else if (alEq(op, alSym("cbz")) && (!(rvn == nil))) {
 				return alCons(st, xcbApplyDiz(st, sp, rvn))
 			} else if (alEq(op, alSym("cbnz")) && (!(rvn == nil))) {

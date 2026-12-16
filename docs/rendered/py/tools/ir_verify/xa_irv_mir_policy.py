@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 146 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 147 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -653,6 +653,121 @@ def xav_amir_rt_core_allow_p(lbl: str) -> bool:
 def xav_amir_rt_acr_allow_p(lbl: str) -> bool:
     return al_bool((xav_amir_rt_arity_acr(lbl) >= 0))
 
+# Exact allowlist of the 38 public boxed `rt_ffi_zc_*` zero-copy crypto wrappers (excludes internal helpers).
+def xav_rt_ffi_zc_public_p(nm: str) -> bool:
+    return (
+        al_equal(nm, "rt_ffi_zc_sha256") or
+        (
+            al_equal(nm, "rt_ffi_zc_hmac_sha256") or
+            (
+                al_equal(nm, "rt_ffi_zc_hmac_sha256_trunc") or
+                (
+                    al_equal(nm, "rt_ffi_zc_aes128_ecb_block") or
+                    (
+                        al_equal(nm, "rt_ffi_zc_aes256_ecb_block") or
+                        (
+                            al_equal(nm, "rt_ffi_zc_chacha20_block") or
+                            (
+                                al_equal(nm, "rt_ffi_zc_chacha20_hp_mask") or
+                                (
+                                    al_equal(nm, "rt_ffi_zc_chacha20_xor") or
+                                    (
+                                        al_equal(nm, "rt_ffi_zc_aes128_gcm_seal") or
+                                        (
+                                            al_equal(nm, "rt_ffi_zc_aes128_gcm_open") or
+                                            (
+                                                al_equal(nm, "rt_ffi_zc_aes128_gcm_open_noclobb") or
+                                                (
+                                                    al_equal(nm, "rt_ffi_zc_aes256_gcm_seal") or
+                                                    (
+                                                        al_equal(nm, "rt_ffi_zc_aes256_gcm_open") or
+                                                        (
+                                                            al_equal(nm, "rt_ffi_zc_aes256_gcm_open_noclobb") or
+                                                            (
+                                                                al_equal(nm, "rt_ffi_zc_chacha20_poly1305_seal") or
+                                                                (
+                                                                    al_equal(nm, "rt_ffi_zc_chacha20_poly1305_open") or
+                                                                    (
+                                                                        al_equal(nm, "rt_ffi_zc_chacha20_poly1305_open_noclobb") or
+                                                                        (
+                                                                            al_equal(nm, "rt_ffi_zc_aes128_ecb_ctx_init") or
+                                                                            (
+                                                                                al_equal(nm, "rt_ffi_zc_aes128_ecb_ctx_encrypt_block") or
+                                                                                (
+                                                                                    al_equal(nm, "rt_ffi_zc_aes128_ecb_ctx_hp_mask") or
+                                                                                    (
+                                                                                        al_equal(nm, "rt_ffi_zc_aes128_ecb_ctx_wipe") or
+                                                                                        (
+                                                                                            al_equal(nm, "rt_ffi_zc_aes256_ecb_ctx_init") or
+                                                                                            (
+                                                                                                al_equal(nm, "rt_ffi_zc_aes256_ecb_ctx_encrypt_block") or
+                                                                                                (
+                                                                                                    al_equal(nm, "rt_ffi_zc_aes256_ecb_ctx_hp_mask") or
+                                                                                                    (
+                                                                                                        al_equal(nm, "rt_ffi_zc_aes256_ecb_ctx_wipe") or
+                                                                                                        (
+                                                                                                            al_equal(nm, "rt_ffi_zc_aes128_gcm_ctx_init") or
+                                                                                                            (
+                                                                                                                al_equal(nm, "rt_ffi_zc_aes128_gcm_ctx_seal") or
+                                                                                                                (
+                                                                                                                    al_equal(nm, "rt_ffi_zc_aes128_gcm_ctx_open") or
+                                                                                                                    (
+                                                                                                                        al_equal(nm, "rt_ffi_zc_aes128_gcm_ctx_open_noclobb") or
+                                                                                                                        (
+                                                                                                                            al_equal(nm, "rt_ffi_zc_aes128_gcm_ctx_wipe") or
+                                                                                                                            (
+                                                                                                                                al_equal(nm, "rt_ffi_zc_aes256_gcm_ctx_init") or
+                                                                                                                                (
+                                                                                                                                    al_equal(nm, "rt_ffi_zc_aes256_gcm_ctx_seal") or
+                                                                                                                                    (
+                                                                                                                                        al_equal(nm, "rt_ffi_zc_aes256_gcm_ctx_open") or
+                                                                                                                                        (
+                                                                                                                                            al_equal(nm, "rt_ffi_zc_aes256_gcm_ctx_open_noclobb") or
+                                                                                                                                            (
+                                                                                                                                                al_equal(nm, "rt_ffi_zc_aes256_gcm_ctx_wipe") or
+                                                                                                                                                (
+                                                                                                                                                    al_equal(nm, "rt_ffi_zc_hkdf_sha256_extract") or
+                                                                                                                                                    (
+                                                                                                                                                        al_equal(nm, "rt_ffi_zc_hkdf_sha256_expand") or
+                                                                                                                                                        al_equal(nm, "rt_ffi_zc_hkdf_sha256_expand_label")
+                                                                                                                                                    )
+                                                                                                                                                )
+                                                                                                                                            )
+                                                                                                                                        )
+                                                                                                                                    )
+                                                                                                                                )
+                                                                                                                            )
+                                                                                                                        )
+                                                                                                                    )
+                                                                                                                )
+                                                                                                            )
+                                                                                                        )
+                                                                                                    )
+                                                                                                )
+                                                                                            )
+                                                                                        )
+                                                                                    )
+                                                                                )
+                                                                            )
+                                                                        )
+                                                                    )
+                                                                )
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+
 # Tier A FFI allowlist: the exact `rt_ffi_*` entrypoints the compiler emits for user MIR (src/xa_comp_mac.aln,
 # src/xa_air_lower*.aln, src/xa_be_x64*.aln), dispatched in O(1) on byte 7, so a new internal FFI helper (`*_raw`,
 # `*_slow`, cleanup, trap or sandbox-cap routines) is never user-callable by accident.
@@ -884,37 +999,7 @@ def xav_amir_rt_ffi_allow_p(lbl: str) -> bool:
         elif al_equal(__xar_case_k, 120):
             return al_equal(lbl, "rt_ffi_xxh64")
         elif al_equal(__xar_case_k, 122):
-            return (
-                al_equal(lbl, "rt_ffi_zeroize") or
-                (
-                    al_equal(lbl, "rt_ffi_zc_aes128_gcm_seal") or
-                    (
-                        al_equal(lbl, "rt_ffi_zc_aes128_gcm_open") or
-                        (
-                            al_equal(lbl, "rt_ffi_zc_aes256_gcm_seal") or
-                            (
-                                al_equal(lbl, "rt_ffi_zc_aes256_gcm_open") or
-                                (
-                                    al_equal(lbl, "rt_ffi_zc_chacha20_poly1305_seal") or
-                                    (
-                                        al_equal(lbl, "rt_ffi_zc_chacha20_poly1305_open") or
-                                        (
-                                            al_equal(lbl, "rt_ffi_zc_sha256") or
-                                            (
-                                                al_equal(lbl, "rt_ffi_zc_hmac_sha256") or
-                                                (
-                                                    al_equal(lbl, "rt_ffi_zc_chacha20_block") or
-                                                    (al_equal(lbl, "rt_ffi_zc_chacha20_hp_mask") or al_equal(lbl, "rt_ffi_zc_chacha20_xor"))
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            )
+            return (True if al_equal(lbl, "rt_ffi_zeroize") else xav_rt_ffi_zc_public_p(lbl))
         else:
             return None
 
@@ -1396,6 +1481,7 @@ def xav_amir_rt_arity_b_lo(nm: str, c5: int) -> int:
             al_equal(nm, "rt_b_bytes_aes128_cbc_mac") or
             al_equal(nm, "rt_b_bytes_aes128_ctr32be") or
             al_equal(nm, "rt_b_bytes_chacha20_block") or
+            al_equal(nm, "rt_b_bytes_hkdf_sha256_expand") or
             al_equal(nm, "rt_b_bytes_modexp_ct")):
             return 3
         elif (al_equal(nm, "rt_b_bytes_find_byte_in") or
@@ -1417,7 +1503,8 @@ def xav_amir_rt_arity_b_lo(nm: str, c5: int) -> int:
             al_equal(nm, "rt_b_bytes_aes256_gcm_siv_open") or
             al_equal(nm, "rt_b_bytes_keccak_sponge") or
             al_equal(nm, "rt_b_bytes_keccak_xof4x") or
-            al_equal(nm, "rt_b_bytes_sha256_slice")):
+            al_equal(nm, "rt_b_bytes_sha256_slice") or
+            al_equal(nm, "rt_b_bytes_hkdf_sha256_expand_label")):
             return 4
         elif (al_equal(nm, "rt_b_bytes_blake2b_param") or al_equal(nm, "rt_b_bytes_sha256_from_midstate")):
             return 5
@@ -1714,7 +1801,9 @@ def xav_amir_rt_arity_b_hi(nm: str, c5: int) -> int:
             return 5
         elif (al_equal(nm, "rt_b_sys_fd_write_bytes") or
             al_equal(nm, "rt_b_secret_slot_hkdf_expand") or
-            al_equal(nm, "rt_b_secret_slot_tls13_open")):
+            al_equal(nm, "rt_b_secret_slot_tls13_open") or
+            al_equal(nm, "rt_b_secret_slot_aes128_ecb_into") or
+            al_equal(nm, "rt_b_secret_slot_aes256_ecb_into")):
             return 4
         elif al_equal(nm, "rt_b_strbuf_push_slice"):
             return 4
@@ -1729,7 +1818,9 @@ def xav_amir_rt_arity_b_hi(nm: str, c5: int) -> int:
             al_equal(nm, "rt_b_strbuf_push_backref") or
             al_equal(nm, "rt_b_secret_slot_hmac_into") or
             al_equal(nm, "rt_b_secret_slot_hkdf_iv12") or
-            al_equal(nm, "rt_b_secret_slot_slice")):
+            al_equal(nm, "rt_b_secret_slot_slice") or
+            al_equal(nm, "rt_b_secret_slot_aes128_ecb_u64") or
+            al_equal(nm, "rt_b_secret_slot_aes128_hp_mask5")):
             return 3
         elif (al_equal(nm, "rt_b_string_ref") or
             al_equal(nm, "rt_b_string_join") or
@@ -1742,6 +1833,7 @@ def xav_amir_rt_arity_b_hi(nm: str, c5: int) -> int:
             al_equal(nm, "rt_b_slice_eq") or
             al_equal(nm, "rt_b_str_eq") or
             al_equal(nm, "rt_b_secret_slot_aes128_ecb") or
+            al_equal(nm, "rt_b_secret_slot_aes256_ecb") or
             al_equal(nm, "rt_b_secret_slot_ct_eq") or
             al_equal(nm, "rt_b_secret_slot_concat") or
             al_equal(nm, "rt_b_secret_slot_from_ffi") or
@@ -2070,18 +2162,24 @@ def xav_amir_rt_arity_ffi(nm: str) -> int:
         elif al_equal(__xar_case_k, 122):
             if al_equal(nm, "rt_ffi_zeroize"):
                 return 2
+            elif (al_equal(nm, "rt_ffi_zc_aes128_ecb_ctx_wipe") or
+                al_equal(nm, "rt_ffi_zc_aes256_ecb_ctx_wipe") or
+                al_equal(nm, "rt_ffi_zc_aes128_gcm_ctx_wipe") or
+                al_equal(nm, "rt_ffi_zc_aes256_gcm_ctx_wipe")):
+                return 1
+            elif (al_equal(nm, "rt_ffi_zc_aes128_ecb_ctx_init") or
+                al_equal(nm, "rt_ffi_zc_aes256_ecb_ctx_init") or
+                al_equal(nm, "rt_ffi_zc_aes128_gcm_ctx_init") or
+                al_equal(nm, "rt_ffi_zc_aes256_gcm_ctx_init")):
+                return 3
             elif al_equal(nm, "rt_ffi_zc_sha256"):
                 return 4
-            elif (al_equal(nm, "rt_ffi_zc_hmac_sha256") or
-                al_equal(nm, "rt_ffi_zc_chacha20_block") or
-                al_equal(nm, "rt_ffi_zc_chacha20_hp_mask") or
-                al_equal(nm, "rt_ffi_zc_chacha20_xor") or
-                al_equal(nm, "rt_ffi_zc_aes128_gcm_seal") or
-                al_equal(nm, "rt_ffi_zc_aes128_gcm_open") or
-                al_equal(nm, "rt_ffi_zc_aes256_gcm_seal") or
-                al_equal(nm, "rt_ffi_zc_aes256_gcm_open") or
-                al_equal(nm, "rt_ffi_zc_chacha20_poly1305_seal") or
-                al_equal(nm, "rt_ffi_zc_chacha20_poly1305_open")):
+            elif (al_equal(nm, "rt_ffi_zc_aes128_ecb_ctx_encrypt_block") or
+                al_equal(nm, "rt_ffi_zc_aes128_ecb_ctx_hp_mask") or
+                al_equal(nm, "rt_ffi_zc_aes256_ecb_ctx_encrypt_block") or
+                al_equal(nm, "rt_ffi_zc_aes256_ecb_ctx_hp_mask")):
+                return 5
+            elif al_truthy(xav_rt_ffi_zc_public_p(nm)):
                 return 6
             else:
                 return -1

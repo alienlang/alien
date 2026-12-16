@@ -851,7 +851,7 @@ fn xa_air_ipa_svnm_local_insts_ok_p(insts: Val, i: i64, n: i64, mv_m: Val, rt_m:
             } else {
                 ""
             };
-            if ((!(rtn == "")) && (al_truthy(&(xa_be_x64_peep_rt_sv_p(rtn))) || rt_m.contains_key(rtn))) {
+            if ((!(rtn == "")) && al_truthy(&(xa_air_ipa_svnm_x64_rt_ok_p(rtn, rt_m)))) {
                 xa_air_ipa_svnm_local_insts_ok_p(insts, al_wrap((i + 1)), n, mv_m, rt_m)
             } else {
                 None

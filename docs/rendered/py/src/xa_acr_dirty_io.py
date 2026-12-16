@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 33 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 35 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -6,6 +6,15 @@ class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare sy
     def __repr__(self): return self.name
 _al_syms = {}
 def sym(s): return _al_syms.setdefault(s, _AlSym(s))
+def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
+def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
+    if v is None: return None
+    return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
+def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vectors/lists by element count
+    return 0 if v is None else (len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v))
+def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
+    if not isinstance(s, str): return s[i:j]
+    return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
 # Flatten a list of Alien-S v2 form groups preserving declaration order.
@@ -1613,91 +1622,37 @@ def xa_acr_dio_abi_routines():
 def xa_acr_dio_forms():
     return xa_acr_dio_concat([xa_acr_dio_data_forms(), xa_acr_dio_pool_routines(), xa_acr_dio_abi_routines()])
 
+# Decode a compact type-code run (`i` = `"i64"`, `v` = `"val"`) from `s[p..e)` into a list.
+# local
+def xa_acr_dio_tys(s, p, e, acc):
+    if (p >= e):
+        return reverse(acc)
+    else:
+        return xa_acr_dio_tys(s, al_wrap((p + 1)), e, cons(("val" if al_num_eq(al_at(s, p), 118) else "i64"), acc))
+
+# Decode packed `"name:arg_tys:ret_tys ..."` string into `xa-acr-dio-expected-sigs` list.
+# local
+def xa_acr_dio_sigs_unpack(s, p, n, acc):
+    if (p >= n):
+        return reverse(acc)
+    else:
+        sp = string_find(s, " ", p)
+        end = (n if (sp < 0) else sp)
+        c1 = string_find(s, ":", p)
+        c2 = string_find(s, ":", al_wrap((c1 + 1)))
+        return xa_acr_dio_sigs_unpack(s, al_wrap((end + 1)), n, cons(
+            [
+                ("rt_acr_" + al_sub(s, p, c1)),
+                xa_acr_dio_tys(s, al_wrap((c1 + 1)), c2, None),
+                xa_acr_dio_tys(s, al_wrap((c2 + 1)), end, None)
+            ],
+            acc
+        ))
+
 # Return the exact signature allowlist matching every (routine ...) in xa-acr-dio-forms.
 def xa_acr_dio_expected_sigs():
-    return [
-        ["rt_acr_dio_memcpy", ["i64", "i64", "i64"], None],
-        ["rt_acr_dio_detach_cstr", ["i64", "i64", "i64"], ["i64", "i64"]],
-        ["rt_acr_dio_detach_bytes", ["i64", "i64", "i64"], ["i64", "i64"]],
-        ["rt_acr_dio_free_buf", ["i64", "i64"], None],
-        ["rt_acr_dio_read_stream", ["i64", "i64"], ["i64", "i64", "i64", "i64"]],
-        ["rt_acr_dio_read_stream_slow", ["i64", "i64", "i64"], ["i64", "i64", "i64", "i64"]],
-        ["rt_acr_dio_stat_at", ["i64", "i64", "i64", "i64", "i64"], ["i64"]],
-        ["rt_acr_dio_stat_fd", ["i64", "i64"], ["i64"]],
-        ["rt_acr_dio_stat_path", ["i64", "i64"], ["i64"]],
-        ["rt_acr_dio_sb_rem", None, ["i64"]],
-        ["rt_acr_dio_detach_argv", ["val", "i64"], ["i64", "i64"]],
-        ["rt_acr_dio_grow_buf", ["i64", "i64", "i64", "i64", "i64"], ["i64"]],
-        ["rt_acr_dio_wait_fd", ["i64", "i64", "i64"], ["i64"]],
-        ["rt_acr_dio_rl_lookahead", ["i64", "i64"], ["i64"]],
-        ["rt_acr_dio_stdin_mode", None, ["i64"]],
-        ["rt_acr_dio_stdin_read1", ["i64", "i64"], ["i64"]],
-        ["rt_acr_dio_rl_poison", ["i64"], None],
-        ["rt_acr_dio_fd_read_line", ["i64", "i64", "i64", "i64"], None],
-        ["rt_acr_dio_exec_readdir", ["i64", "i64", "i64"], None],
-        ["rt_acr_dio_exec_fail_job", ["i64", "i64", "i64", "i64", "i64", "i64", "i64", "i64"], None],
-        ["rt_acr_dio_exec_sys_exec", ["i64"], None],
-        ["rt_acr_dio_publish_child", ["i64", "i64"], ["i64"]],
-        ["rt_acr_dio_cancelled", ["i64"], ["i64"]],
-        ["rt_acr_dio_unpublish_child", ["i64"], None],
-        ["rt_acr_dio_reap_child", ["i64", "i64", "i64", "i64"], ["i64"]],
-        ["rt_acr_dio_write_nonblock", ["i64", "i64", "i64"], ["i64", "i64"]],
-        ["rt_acr_dio_write_all", ["i64", "i64", "i64", "i64"], ["i64"]],
-        ["rt_acr_dio_cancel_proc", ["i64", "i64"], None],
-        ["rt_acr_dio_exec_proc_spawn", ["i64"], None],
-        ["rt_acr_dio_exec_proc_write", ["i64"], None],
-        ["rt_acr_dio_exec_proc_read_line", ["i64"], None],
-        ["rt_acr_dio_exec_proc_wait", ["i64"], None],
-        ["rt_acr_dio_exec_write_slow", ["i64"], None],
-        ["rt_acr_dio_flock_identity", ["i64", "i64", "i64"], ["i64"]],
-        ["rt_acr_dio_flock_wait", ["i64", "i64", "i64"], ["i64"]],
-        ["rt_acr_dio_sync_dir", ["i64"], ["i64"]],
-        ["rt_acr_dio_exec_fd", ["i64", "i64", "i64", "i64"], None],
-        ["rt_acr_dio_exec_job", ["i64"], None],
-        ["rt_acr_dio_op_is_fast", ["i64"], ["i64"]],
-        ["rt_acr_dio_spawn_worker", ["i64", "i64"], ["i64"]],
-        ["rt_acr_dio_maybe_grow", None, None],
-        ["rt_acr_dio_blocked_maybe_grow", None, None],
-        ["rt_acr_dio_fast_maybe_grow", None, None],
-        ["rt_acr_dio_job_blocking", ["i64"], ["i64"]],
-        ["rt_acr_dio_cancel_job", ["i64"], None],
-        ["rt_acr_dio_append_locked", ["i64", "i64", "i64"], None],
-        ["rt_acr_dio_unlink_locked", ["i64", "i64", "i64", "i64"], None],
-        ["rt_acr_dio_retry_head_locked", None, ["i64", "i64", "i64"]],
-        ["rt_acr_dio_defer_flock", ["i64"], ["i64"]],
-        ["rt_acr_dio_worker_loop", ["i64", "i64"], None],
-        ["rt_acr_dio_worker_entry", ["i64"], None],
-        ["rt_acr_dio_fast_worker_entry", ["i64"], None],
-        ["rt_acr_dio_ensure", None, None],
-        ["rt_acr_dio_fast_ensure", None, None],
-        ["rt_acr_dio_enqueue", ["i64", "i64"], None],
-        ["rt_acr_dio_submit_and_wait", ["i64", "i64"], None],
-        ["rt_acr_io_read_file", ["val"], ["val"]],
-        ["rt_acr_dio_finish_write_handoff", ["i64", "i64", "i64", "i64", "i64", "i64"], None],
-        ["rt_acr_io_write_file", ["val", "val"], ["val"]],
-        ["rt_acr_io_append_file", ["val", "val"], ["val"]],
-        ["rt_acr_io_bytes_write_file", ["val", "val", "val"], ["val"]],
-        ["rt_acr_io_sys_stat", ["val"], ["val"]],
-        ["rt_acr_io_sys_mkdir", ["val"], ["val"]],
-        ["rt_acr_io_sys_rename", ["val", "val"], ["val"]],
-        ["rt_acr_io_sys_unlink", ["val"], ["val"]],
-        ["rt_acr_io_sys_lstat", ["val"], ["val"]],
-        ["rt_acr_io_sys_readlink", ["val"], ["val"]],
-        ["rt_acr_io_sys_getcwd", None, ["val"]],
-        ["rt_acr_io_sys_readdir", ["val"], ["val"]],
-        ["rt_acr_dio_finish_read_line", ["i64"], ["val"]],
-        ["rt_acr_io_read_line", None, ["val"]],
-        ["rt_acr_io_sys_exec", ["val", "val"], ["val"]],
-        ["rt_acr_io_proc_spawn", ["val"], ["val"]],
-        ["rt_acr_io_proc_write", ["val", "val"], ["val"]],
-        ["rt_acr_io_proc_read_line", ["val"], ["val"]],
-        ["rt_acr_io_proc_wait", ["val"], ["val"]],
-        ["rt_acr_io_shm_ring_call", ["val", "val", "val"], ["val"]],
-        ["rt_acr_dio_fd_job", ["i64", "i64", "i64", "i64"], ["val"]],
-        ["rt_acr_io_fd_flock", ["val", "val"], ["val"]],
-        ["rt_acr_io_fd_fdatasync", ["val"], ["val"]],
-        ["rt_acr_io_fd_fsync_dir", ["val"], ["val"]]
-    ]
+    s = "dio_memcpy:iii: dio_detach_cstr:iii:ii dio_detach_bytes:iii:ii dio_free_buf:ii: dio_read_stream:ii:iiii dio_read_stream_slow:iii:iiii dio_stat_at:iiiii:i dio_stat_fd:ii:i dio_stat_path:ii:i dio_sb_rem::i dio_detach_argv:vi:ii dio_grow_buf:iiiii:i dio_wait_fd:iii:i dio_rl_lookahead:ii:i dio_stdin_mode::i dio_stdin_read1:ii:i dio_rl_poison:i: dio_fd_read_line:iiii: dio_exec_readdir:iii: dio_exec_fail_job:iiiiiiii: dio_exec_sys_exec:i: dio_publish_child:ii:i dio_cancelled:i:i dio_unpublish_child:i: dio_reap_child:iiii:i dio_write_nonblock:iii:ii dio_write_all:iiii:i dio_cancel_proc:ii: dio_exec_proc_spawn:i: dio_exec_proc_write:i: dio_exec_proc_read_line:i: dio_exec_proc_wait:i: dio_exec_write_slow:i: dio_flock_identity:iii:i dio_flock_wait:iii:i dio_sync_dir:i:i dio_exec_fd:iiii: dio_exec_job:i: dio_op_is_fast:i:i dio_spawn_worker:ii:i dio_maybe_grow:: dio_blocked_maybe_grow:: dio_fast_maybe_grow:: dio_job_blocking:i:i dio_cancel_job:i: dio_append_locked:iii: dio_unlink_locked:iiii: dio_retry_head_locked::iii dio_defer_flock:i:i dio_worker_loop:ii: dio_worker_entry:i: dio_fast_worker_entry:i: dio_ensure:: dio_fast_ensure:: dio_enqueue:ii: dio_submit_and_wait:ii: io_read_file:v:v dio_finish_write_handoff:iiiiii: io_write_file:vv:v io_append_file:vv:v io_bytes_write_file:vvv:v io_sys_stat:v:v io_sys_mkdir:v:v io_sys_rename:vv:v io_sys_unlink:v:v io_sys_lstat:v:v io_sys_readlink:v:v io_sys_getcwd::v io_sys_readdir:v:v dio_finish_read_line:i:v io_read_line::v io_sys_exec:vv:v io_proc_spawn:v:v io_proc_write:vv:v io_proc_read_line:v:v io_proc_wait:v:v io_shm_ring_call:vvv:v dio_fd_job:iiii:v io_fd_flock:vv:v io_fd_fdatasync:v:v io_fd_fsync_dir:v:v"
+    return xa_acr_dio_sigs_unpack(s, 0, al_len(s), None)
 
 # Insert each `(stem . arity)` dirty I/O builtin closure mapping into `m`.
 # local

@@ -1945,20 +1945,7 @@ function xaTypBuiltinArgType(hn, argc, idx) {
           return 1n;
         } else if ((al_equal(argc, 3n) && al_truthy(xaStrIn(hn, "ffi-f64-dot-ptr", "ffi-f64-dot-norm-ptr")))) {
           return "int";
-        } else if (((al_equal(argc, 4n) && al_equal(hn, "ffi-sha256")) ||
-          (al_equal(argc, 6n) && al_truthy(xaStrIn(hn, "ffi-hmac-sha256", "ffi-chacha20-hp-mask"))) ||
-          (al_equal(argc, 7n) && al_equal(hn, "ffi-chacha20-block")) ||
-          (al_equal(argc, 9n) && al_equal(hn, "ffi-chacha20-xor")) ||
-          (al_equal(argc, 12n) &&
-            al_truthy(xaStrIn(
-              hn,
-              "ffi-aes128-gcm-seal",
-              "ffi-aes128-gcm-open",
-              "ffi-aes256-gcm-seal",
-              "ffi-aes256-gcm-open",
-              "ffi-chacha20-poly1305-seal",
-              "ffi-chacha20-poly1305-open"
-            ))))) {
+        } else if (al_truthy(xaWordZcFfiArgcOkP(hn, argc))) {
           return "int";
         } else if (((al_equal(hn, "fx-") && (al_equal(argc, 1n) || al_equal(argc, 2n))) ||
           (al_equal(argc, 2n) &&

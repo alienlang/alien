@@ -387,6 +387,9 @@ private fun xctUubLadder(u: Long): Any? {
         u <= 16777216L -> {
             return 16777216L
         }
+        u <= 1073741825L -> {
+            return 1073741825L
+        }
         u <= 2147483649L -> {
             return 2147483649L
         }
@@ -396,9 +399,8 @@ private fun xctUubLadder(u: Long): Any? {
     }
 }
 
-// Join two optional exclusive unsigned upper bounds (`a`/`b` abstract values, `ua`/`ub` effective `xct-uub-of`).
-// Keeps slot 12 nil when neither side carries an explicit bound (known bits already capture `0|k`), adopts an explicit
-// bound `sb`/`sa` verbatim when it covers the other side's known-bit bound, and ladders distinct explicit bounds.
+// Join two optional exclusive unsigned upper bounds (`a`/`b` abstract values, `ua`/`ub` effective `xct-uub-of`);
+// keeps slot 12 nil when neither carries an explicit bound, adopts a covering bound, and ladders distinct bounds.
 private fun xctUubJoin(a: Any?, b: Any?, ua: Any?, ub: Any?): Any? {
     val sa = xctUub(a)
     val sb = xctUub(b)
@@ -1063,7 +1065,7 @@ fun xctRgGet(c: XaiCfgMap, id: String): Any? {
             return listOf(null, null, true, "str")
         }
         ((xavStrStartsWithP(id, "g:")) != null &&
-            (xctConstCellP(sub(id, 2L, id.length)) || !(c["unkst"] != null))) -> {
+            (xctConstCellP(sub(id, 2L, id.length)) || !(c["unkst"] != null || c["unkglb"] != null))) -> {
             return listOf(null, null, true, "obj")
         }
         else -> {
@@ -1848,6 +1850,9 @@ fun xctRtKind(name: String): Any? {
             name == "rt_b_bytes_hmac_sha256_mac") -> {
             return "hmac"
         }
+        (name == "rt_b_bytes_hkdf_sha256_expand" || name == "rt_b_bytes_hkdf_sha256_expand_label") -> {
+            return "hkdf"
+        }
         name == "rt_b_bytes_sha256_from_midstate" -> {
             return "sha256-mid"
         }
@@ -1893,6 +1898,18 @@ fun xctRtKind(name: String): Any? {
         }
         (name == "rt_b_secret_slot_aead_open_into" || name == "rt_fbip_secret_slot_aead_open_into") -> {
             return "sslot-open-into"
+        }
+        (name == "rt_b_secret_slot_aes128_ecb" || name == "rt_b_secret_slot_aes256_ecb") -> {
+            return "sslot-ecb"
+        }
+        name == "rt_b_secret_slot_aes128_hp_mask5" -> {
+            return "sslot-ecb-word"
+        }
+        (name == "rt_b_secret_slot_aes128_ecb_into" ||
+            name == "rt_fbip_secret_slot_aes128_ecb_into" ||
+            name == "rt_b_secret_slot_aes256_ecb_into" ||
+            name == "rt_fbip_secret_slot_aes256_ecb_into") -> {
+            return "sslot-ecb-into"
         }
         (name == "rt_b_secret_slot_quic_1rtt_seal_into" ||
             name == "rt_fbip_secret_slot_quic_1rtt_seal_into") -> {
@@ -1959,7 +1976,13 @@ fun xctRtKind(name: String): Any? {
         name == "rt_aead_hw_probe" -> {
             return "hw-probe"
         }
-        (name == "rt_aead_aes128_gcm_hw" || name == "rt_aead_aes256_gcm_hw") -> {
+        (name == "rt_aead_aes128_ecb_hw" || name == "rt_aead_aes256_ecb_hw") -> {
+            return "zc-ecb-hw"
+        }
+        (name == "rt_aead_aes128_gcm_hw" ||
+            name == "rt_aead_aes256_gcm_hw" ||
+            name == "rt_aead_aes128_gcm_fast_hw" ||
+            name == "rt_aead_aes256_gcm_fast_hw") -> {
             return "zc-gcm-hw"
         }
         (name == "rt_aead_chacha20_avx2" || name == "rt_aead_chacha20_avx512") -> {
@@ -1974,24 +1997,8 @@ fun xctRtKind(name: String): Any? {
         name == "rt_sha256_blocks_shani" -> {
             return "zc-shani"
         }
-        (name == "rt_ffi_zc_sha256" ||
-            name == "rt_ffi_zc_hmac_sha256" ||
-            name == "rt_ffi_zc_chacha20_hp_mask") -> {
-            return "zc-ffi-hash"
-        }
-        name == "rt_ffi_zc_chacha20_block" -> {
-            return "zc-ffi-cc7"
-        }
-        name == "rt_ffi_zc_chacha20_xor" -> {
-            return "zc-ffi-cc9"
-        }
-        (name == "rt_ffi_zc_aes128_gcm_seal" ||
-            name == "rt_ffi_zc_aes128_gcm_open" ||
-            name == "rt_ffi_zc_aes256_gcm_seal" ||
-            name == "rt_ffi_zc_aes256_gcm_open" ||
-            name == "rt_ffi_zc_chacha20_poly1305_seal" ||
-            name == "rt_ffi_zc_chacha20_poly1305_open") -> {
-            return "zc-ffi-aead"
+        xavRtFfiZcPublicP(name) != null -> {
+            return "zc-ffi"
         }
         xctRtAbortP(name) -> {
             return "abort"
@@ -3134,7 +3141,14 @@ fun xctRtApply(c: XaiCfgMap, name: String, args: List<Any?>, site: String, where
     val kind = xctRtKind(name)
     when {
         kind == null -> {
-            return Triple(c, xctTop(), null)
+            if (name == "rt_b_secret_slot_aes128_ecb_u64") {
+                return Triple(xctViol(
+                    c,
+                    where + ": " + name + " performs secret-dependent BigInt boxing in rt_w1d_u64_to_val (fail closed)"
+                ), xctTop(), null)
+            } else {
+                return Triple(c, xctTop(), null)
+            }
         }
         kind == "abort" -> {
             return Triple(c, null, true)
@@ -3155,49 +3169,8 @@ fun xctRtApply(c: XaiCfgMap, name: String, args: List<Any?>, site: String, where
         kind == "box" -> {
             return xctRtBox(c, xctArg(args, 0L), name, where)
         }
-        kind == "hw-probe" -> {
-            if (!(c["rt-mode"] != null)) {
-                return Triple(xctViol(c, where + ": privileged HW probe " + name + " forbidden outside --ct-rt (fail closed)"), xctTop(), null)
-            } else {
-                return Triple(xctNeedPub(c, xctArg(args, 0L), "argument passed to " + name, where), xctPub(), true)
-            }
-        }
-        (kind == "zc-gcm-hw" || kind == "zc-cc-hw") -> {
-            if (!(c["rt-mode"] != null)) {
-                return Triple(xctViol(
-                    c,
-                    where + ": privileged HW crypto leaf " + name + " forbidden outside --ct-rt (fail closed)"
-                ), xctSec(), null)
-            } else {
-                val (c2, r) = xctRtZcAeadHw(c, kind == "zc-gcm-hw", name, args, where)
-                return Triple(c2, r, true)
-            }
-        }
-        (kind == "zc-cc-blk-hw" || kind == "zc-cc-xor-hw") -> {
-            if (!(c["rt-mode"] != null)) {
-                return Triple(xctViol(
-                    c,
-                    where + ": privileged HW crypto leaf " + name + " forbidden outside --ct-rt (fail closed)"
-                ), xctSec(), null)
-            } else {
-                val (c2, r) = xctRtZcCcHw(c, kind == "zc-cc-xor-hw", name, args, where)
-                return Triple(c2, r, true)
-            }
-        }
-        kind == "zc-shani" -> {
-            if (!(c["rt-mode"] != null)) {
-                return Triple(xctViol(
-                    c,
-                    where + ": privileged HW crypto leaf " + name + " forbidden outside --ct-rt (fail closed)"
-                ), xctSec(), null)
-            } else {
-                val (c2, r) = xctRtZcShani(c, name, args, where)
-                return Triple(c2, r, true)
-            }
-        }
-        (kind == "zc-ffi-hash" || kind == "zc-ffi-cc7" || kind == "zc-ffi-cc9" || kind == "zc-ffi-aead") -> {
-            val (c2, r) = xctRtZcFfi(c, name, args, where)
-            return Triple(c2, r, true)
+        xctRtZcKindP(kind) != null -> {
+            return xctRtApplyZc(c, kind, name, args, site, where)
         }
         else -> {
             val (c2, r) = xctRtWrite(c, kind, name, args, site, where)
@@ -3316,7 +3289,7 @@ fun xctParseIdxList(s: String, i: Long, acc: Long, have: Boolean, out: List<Any?
         (have &&
             (s[i.toInt()] == 112L || s[i.toInt()] == 80L) &&
             (i + 1L) < s.length &&
-            s[(i + 1L).toInt()] == 61L) -> {
+            (s[(i + 1L).toInt()] == 61L || s[(i + 1L).toInt()] == 64L)) -> {
             val r = xctParseSpanCap(s, i, acc)
             if (pairp(r) && !ovr.containsKey(acc) && !(inOut(acc) != null)) {
                 return xctParseIdxList(s, r.second, acc, have, out, (ovr + (acc to r.first)))
@@ -5036,6 +5009,7 @@ fun xctDoCall(c: XaiCfgMap, op: String, args: List<Any?>, dst: String): Any? {
     val name = xctSymName(args.first)
     val avs = xctOpnds(c, args.second)
     val where = xctWhere(c)
+    val aerr = if (stringp(name)) xctRtAirArityErr(name, xavListLen(avs)) else null
     when {
         !xctAllP(avs) -> {
             return Pair(c, null)
@@ -5060,6 +5034,9 @@ fun xctDoCall(c: XaiCfgMap, op: String, args: List<Any?>, dst: String): Any? {
         }
         name == "rt_x64_wr_slow" -> {
             return Pair(xctViol(c, where + ": direct AIR call to MIR-only private leaf rt_x64_wr_slow (fail closed)"), xctTop())
+        }
+        aerr != null -> {
+            return Pair(xctViol(c, where + ": " + aerr), xctTop())
         }
         else -> {
             val (c2, r, handled) = xctRtApply(c, name, avs, c["fn"] + "@" + dst, where)

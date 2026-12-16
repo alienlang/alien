@@ -927,6 +927,11 @@ func xaeEnvLookup(sym AlSym, lenv XaeLenv, genv []any) any {
 			return true
 		} else if alEq(sym, alSym("nil")) {
 			return nil
+		} else if alTruthy(xaeLazyPureBiP(sym)) {
+			return xaeMakeBuiltin(sym)
+		} else if ((!(pairp(alAt(genv, 7)) && alEq(alHead(alAt(genv, 7)), alSym("pure-env")))) &&
+			alTruthy(xaeLazyFfiBiP(sym))) {
+			return xaeMakeBuiltin(sym)
 		} else {
 			spec := xaeXatSpecLookup(sym, genv)
 			if (spec == nil) {

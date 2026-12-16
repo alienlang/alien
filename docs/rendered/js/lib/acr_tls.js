@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 167 fns, 3 structs | 72 effectful]
+// [Alien pure view (js) | 171 fns, 3 structs | 72 effectful]
 // effects: spawn=3
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -62,7 +62,7 @@ const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigI
 
 // module acr_tls
 
-// export: tlsconnection, acr-tls-self-check, x25519-scalarmult, x25519-base, chacha20-block, chacha20-encrypt, poly1305-mac, aead-encrypt, aead-decrypt, aes128-ecb-block, aes128-gcm-encrypt, aes128-gcm-decrypt, hkdf-extract, hkdf-expand, hkdf-expand-label, derive-secret, ed25519-sign, ed25519-verify, sha512, ecdsa-p256-verify, ecdsa-p256-sign, ecdsa-p256-public-key, rsa-pss-sha256-verify, rsa-pkcs1-sha256-verify, acr-tls-hostname-match, acr-tls-parse-pem, acr-tls-load-system-ca, acr-tls-parse-ec-key, acr-tls-self-signed-cert, acr-tls-cert-pubkey, acr-tls-connect, acr-tls-connect-pinned, acr-tls-connect-ca, acr-tls-connect-opts, acr-tls-connect-insecure, acr-tls-handoff, acr-tls-handoff-duplex, acr-tls-read-duplex, acr-tls-read-ahead, acr-tls-record-limit, acr-tls-accept, acr-tls-accept-opts, acr-tls-accept-fd, acr-tls-read, acr-tls-write, acr-tls-write-deadline, acr-tls-close, acr-tls-close-notify, acr-tls-scrub, acr-tls-close-scrub, acr-tls-session-secrets, acr-tls-dir-slots, tlsservercfg, acr-tls-server-cfg-opts, acr-tls-accept-fd-opts, acr-tls-key-update, acr-tls-update-owed, acr-tls-cipher, acr-tls-alpn, acr-tls-peer-cert, acr-tls-resumed, acr-tls-take-ticket, acr-https-start, acr-https-port, acr-https-stop, acr-https-get, acr-https-get-pinned, acr-https-get-ca, acr-https-request, acr-https-request-pinned, acr-https-request-ca
+// export: tlsconnection, acr-tls-self-check, x25519-scalarmult, x25519-base, chacha20-block, chacha20-encrypt, poly1305-mac, aead-encrypt, aead-decrypt, aes128-ecb-block, aes128-gcm-encrypt, aes128-gcm-decrypt, aes128-gcm-slot-seal, aes128-gcm-slot-open, aes256-gcm-slot-seal, aes256-gcm-slot-open, hkdf-extract, hkdf-expand, hkdf-expand-label, derive-secret, ed25519-sign, ed25519-verify, sha512, ecdsa-p256-verify, ecdsa-p256-sign, ecdsa-p256-public-key, rsa-pss-sha256-verify, rsa-pkcs1-sha256-verify, acr-tls-hostname-match, acr-tls-parse-pem, acr-tls-load-system-ca, acr-tls-parse-ec-key, acr-tls-self-signed-cert, acr-tls-cert-pubkey, acr-tls-connect, acr-tls-connect-pinned, acr-tls-connect-ca, acr-tls-connect-opts, acr-tls-connect-insecure, acr-tls-handoff, acr-tls-handoff-duplex, acr-tls-read-duplex, acr-tls-read-ahead, acr-tls-record-limit, acr-tls-accept, acr-tls-accept-opts, acr-tls-accept-fd, acr-tls-read, acr-tls-write, acr-tls-write-deadline, acr-tls-close, acr-tls-close-notify, acr-tls-scrub, acr-tls-close-scrub, acr-tls-session-secrets, acr-tls-dir-slots, tlsservercfg, acr-tls-server-cfg-opts, acr-tls-accept-fd-opts, acr-tls-key-update, acr-tls-update-owed, acr-tls-cipher, acr-tls-alpn, acr-tls-peer-cert, acr-tls-resumed, acr-tls-take-ticket, acr-https-start, acr-https-port, acr-https-stop, acr-https-get, acr-https-get-pinned, acr-https-get-ca, acr-https-request, acr-https-request-pinned, acr-https-request-ca
 
 // import acr_net
 
@@ -342,6 +342,30 @@ function acr_tls__aes128GcmDecrypt(key, nonce, aad, ciphertextTag) {
   } else {
     return bytesAes128GcmOpen(key, nonce, aad, ciphertextTag);
   }
+}
+
+/** Pre-expanded SecretSlot AES-128-GCM seal returning `ct || tag(16)` with zero GC key copy. */
+/** @param {bigint} keySlot @param {string} nonce @param {string} aad @param {string} plaintext @returns {string} */
+function acr_tls__aes128GcmSlotSeal(keySlot, nonce, aad, plaintext) {
+  return secretSlotAeadSeal(1n, keySlot, nonce, aad, plaintext);
+}
+
+/** Pre-expanded SecretSlot AES-128-GCM open returning plaintext or nil on auth failure. */
+/** @param {bigint} keySlot @param {string} nonce @param {string} aad @param {string} ctTag @returns {(string | null)} */
+function acr_tls__aes128GcmSlotOpen(keySlot, nonce, aad, ctTag) {
+  return secretSlotAeadOpen(1n, keySlot, nonce, aad, ctTag);
+}
+
+/** Pre-expanded SecretSlot AES-256-GCM seal returning `ct || tag(16)` with zero GC key copy. */
+/** @param {bigint} keySlot @param {string} nonce @param {string} aad @param {string} plaintext @returns {string} */
+function acr_tls__aes256GcmSlotSeal(keySlot, nonce, aad, plaintext) {
+  return secretSlotAeadSeal(2n, keySlot, nonce, aad, plaintext);
+}
+
+/** Pre-expanded SecretSlot AES-256-GCM open returning plaintext or nil on auth failure. */
+/** @param {bigint} keySlot @param {string} nonce @param {string} aad @param {string} ctTag @returns {(string | null)} */
+function acr_tls__aes256GcmSlotOpen(keySlot, nonce, aad, ctTag) {
+  return secretSlotAeadOpen(2n, keySlot, nonce, aad, ctTag);
 }
 
 /**
