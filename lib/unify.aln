@@ -769,6 +769,12 @@
       (tparsest-next-var st) (tparsest-nodes st) (tparsest-max-depth st)
       (tparsest-max-vars st) (tparsest-max-nodes st)))
 
+  ;; Updates cursor pos and node count in one struct allocation.
+  (def- tp-pos-nodes ((st TParseSt) (p i64) (nodes i64)) -> TParseSt
+    (make-tparsest (tparsest-src st) (tparsest-len st) p (tparsest-vmap st)
+      (tparsest-next-var st) nodes (tparsest-max-depth st)
+      (tparsest-max-vars st) (tparsest-max-nodes st)))
+
   ;; Explicit continuation frames for O(1)-call-stack Term parsing.
   (data TParseFrame
     (TPFArgs (fn str) (depth i64) (acc (list Term)) (cnt i64))
@@ -840,12 +846,16 @@
                    (tp-loop (tp-pos st (fx+ p1 1)) 1 (fx- adep 1) (TApp fn (list-rev-to-vec nacc ncnt)) rest))
                   (t (r/Err "unify: expected ',' or ')' in term")))))
              ((TPFList ldep acc)
-              (let ((nacc (cons val acc)))
+              (let ((nacc (cons val acc))
+                    (nodes (tparsest-nodes st)))
                 (cond
                   ((and (fx< p1 n) (fx= (byte s p1) 44))
-                   (tp-loop (tp-pos st (fx+ p1 1)) 0 ldep val (cons (TPFList ldep nacc) rest)))
+                   (tp-loop (tp-pos-nodes st (fx+ p1 1) (fx+ nodes 1)) 0 (fx+ ldep 1) val
+                     (cons (TPFList (fx+ ldep 1) nacc) rest)))
                   ((and (fx< p1 n) (fx= (byte s p1) 93))
-                   (tp-loop (tp-pos st (fx+ p1 1)) 1 (fx- ldep 1) (t-list-rev nacc (t-nil)) rest))
+                   (if (fx>= nodes (tparsest-max-nodes st))
+                     (r/Err "unify: max-term-nodes exceeded")
+                     (tp-loop (tp-pos-nodes st (fx+ p1 1) (fx+ nodes 1)) 1 (fx- ldep 1) (t-list-rev nacc (t-nil)) rest)))
                   ((and (fx< p1 n) (fx= (byte s p1) 124))
                    (tp-loop (tp-pos st (fx+ p1 1)) 0 ldep val (cons (TPFListTail nacc) rest)))
                   (t (r/Err "unify: expected ',', '|', or ']' in list")))))
