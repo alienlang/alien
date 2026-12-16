@@ -1715,10 +1715,15 @@ private fun xaBeX64R1wBlkGuard(blk: Any?, blocks: Any?, blkidx: Any?, pm0: Any?,
 }
 
 // Precompute `xa-be-x64-r1w-blk-guard` for every block `0..nb-1` into a vector.
-private fun xaBeX64R1wAllGuards(blocks: Any?, b: Any?, nb: Any?, blkidx: Any?, pm0: Any?, ucm: Any?, vmap: Any?, locMap: Any?, acc: Any?): Any? {
+private fun xaBeX64R1wAllGuards(blocks: Any?, b: Any?, nb: Any?, blkidx: Any?, pm0: Any?, ucm: Any?, vmap: Any?, locMap: Any?, acc: Any?, hasG: Any?): Any? {
     if (b >= nb) {
-        return xaAirListToVec(reverse(acc))
+        if (hasG != null) {
+            return xaAirListToVec(reverse(acc))
+        } else {
+            return null
+        }
     } else {
+        val g = xaBeX64R1wBlkGuard(blocks[b.toInt()], blocks, blkidx, pm0, ucm, vmap, locMap)
         return xaBeX64R1wAllGuards(
             blocks,
             b + 1L,
@@ -1728,7 +1733,8 @@ private fun xaBeX64R1wAllGuards(blocks: Any?, b: Any?, nb: Any?, blkidx: Any?, p
             ucm,
             vmap,
             locMap,
-            Pair(xaBeX64R1wBlkGuard(blocks[b.toInt()], blocks, blkidx, pm0, ucm, vmap, locMap), acc)
+            Pair(g, acc),
+            (hasG != null || g != null)
         )
     }
 }
@@ -1750,13 +1756,17 @@ private fun xaBeX64R1wMapInter(ks: Any?, m1: Any?, m2: Any?, acc: Any?): Any? {
 
 // Guard fact map holding along edge `src -> dst` given `g-in` (`bid -> guard-map`) and `guards`.
 private fun xaBeX64R1wEdgeGuards(src: Any?, dst: Any?, gIn: Any?, guards: Any?): Any? {
-    val gb0 = gIn[src]
-    val gb = if (gb0 == null) emptyMap() else gb0
-    val gd = guards[src.toInt()]
-    if (gd != null && dst == gd.first) {
-        return xaObjX64StrSet(gd.second, gb)
+    if (guards == null) {
+        return emptyMap()
     } else {
-        return gb
+        val gb0 = gIn[src]
+        val gb = if (gb0 == null) emptyMap() else gb0
+        val gd = guards[src.toInt()]
+        if (gd != null && dst == gd.first) {
+            return xaObjX64StrSet(gd.second, gb)
+        } else {
+            return gb
+        }
     }
 }
 
@@ -1850,13 +1860,17 @@ private fun xaBeX64R1wGfSeedHandlers(blocks: Any?, b: Any?, nb: Any?, m: Any?): 
 
 // Initialize `g-in` (block 0 and every handler -> `(map)`) and solve forward intersection guard flow.
 private fun xaBeX64R1wGuardFlow(blocks: Any?, nb: Any?, blkidx: Any?, guards: Any?): Any? {
-    return xaBeX64R1wGuardFlowLoop(
-        blocks,
-        nb,
-        blkidx,
-        guards,
-        xaBeX64R1wGfSeedHandlers(blocks, 0L, nb, (emptyMap() + (0L to emptyMap())))
-    )
+    if (guards == null) {
+        return emptyMap()
+    } else {
+        return xaBeX64R1wGuardFlowLoop(
+            blocks,
+            nb,
+            blkidx,
+            guards,
+            xaBeX64R1wGfSeedHandlers(blocks, 0L, nb, (emptyMap() + (0L to emptyMap())))
+        )
+    }
 }
 
 // True when `op` is `l.mul`/`l.mul.ovf` with an immediate multiple of 8 (proves `aux.fx = 1` in MIR `imul-rri`/`imul-rr`).
@@ -2690,11 +2704,11 @@ fun xaBeX64R1wPtFix(blocks: Any?, nb: Any?, fn: Any?, vtm: Any?, tm: Any?): Any?
 fun xaBeX64R1wParamRaFn(fn: Any?, mfn: Any?, vmap: Any?, ra: Any?, fnLblMap: Any?, ipraM: Any?): Any? {
     val blocks = xaAirFnBlocks(fn)
     val nb = xaAirVNblks(blocks)
-    if (nb == 0L || !((xaBeX64R1wPneedP(blocks, 0L, nb, 0L)) != null)) {
+    if (nb == 0L) {
         return null
     } else {
         val pm0 = xaBeX64R1wFixParams(xaAirFnParams(fn), emptyMap())
-        if (pm0.size == 0L) {
+        if (pm0.size == 0L || !((xaBeX64R1wPneedP(blocks, 0L, nb, 0L)) != null)) {
             return null
         } else {
             val tm0 = xaBeX64R1wPtFix(blocks, nb, fn, pm0, emptyMap())
@@ -2717,7 +2731,7 @@ fun xaBeX64R1wParamRaFn(fn: Any?, mfn: Any?, vmap: Any?, ra: Any?, fnLblMap: Any
                     xaBeX64R1wIncEdges(blocks, 0L, nb, emptyMap())
                 )
                 val immPm0 = if (incM[xaAirBlkName(blocks[0])] == null) pm0 else emptyMap()
-                val guards = xaBeX64R1wAllGuards(blocks, 0L, nb, blkidx, immPm0, ucm, vmap, locMap, null)
+                val guards = xaBeX64R1wAllGuards(blocks, 0L, nb, blkidx, immPm0, ucm, vmap, locMap, null, null)
                 val gIn = xaBeX64R1wGuardFlow(blocks, nb, blkidx, guards)
                 val okV0 = xaBeX64R1wEntryVk1Vals(xaAirFnParams(fn), 0L, emptyMap())
                 val seed = xaBeX64R1wVk1SeedBlks(blocks, 0L, nb, vmap, locMap, ipraM, okV0, emptyMap())

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 243 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 248 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -97,6 +97,8 @@ def xa_be_leaf_ub_step(ref, step):
         return xa_be_leaf_rw_r8nc(ref0, a)
     elif al_eq(rule, sym("r8e")):
         return xa_be_leaf_rw_r8e(ref0, a)
+    elif al_eq(rule, sym("r8ncro")):
+        return xa_be_leaf_rw_r8nc_ro(ref0, a)
     elif al_eq(rule, sym("r9g")):
         return xa_be_leaf_rw_r9g(ref0, a)
     elif al_eq(rule, sym("r9")):
@@ -1493,6 +1495,8 @@ def xa_be_leaf_ub_ptr_p(ref, o):
     return al_bool((not (xa_be_leaf_rw_dop(ref, xa_be_leaf_rw_vname(o), "l.i64.to.ptr") is None)))
 
 # True when every site in `ss` is a proven in-bounds read-only load on immutable `.rodata` entry `re` via `(var nm)`.
+# Byte-buffer LUTs (`'str`, `'u8v`) admit `i8`/`i16`/`i32`/`i64` loads (`bytes-u16-at`, `bytes-u32-at`, `bytes-i64-at`,
+# `bytes-u64-at`), and all LUT kinds admit constant base offsets `disp >= base` (`C + idx`) proven strictly in `[0, n*eb)`.
 def xa_be_leaf_ub_ro_sites_ok_p(an, nm, re, ss):
     if (ss is None):
         return True
@@ -1516,47 +1520,81 @@ def xa_be_leaf_ub_ro_sites_ok_p(an, nm, re, ss):
         eb = nth(1, md)
         lo_off = nth(2, md)
         base = nth(3, md)
+        byte_p = (al_eq(k, sym("str")) or al_eq(k, sym("u8v")))
+        aw = (eb if al_equal(ty, ety) else ((2 if al_equal(ty, "i16") else (4 if al_equal(ty, "i32") else (8 if al_equal(ty, "i64") else 0))) if al_truthy(byte_p) else 0))
         ok = ((
             lambda off:
                 (
-                    (al_equal(ty, "i64") and al_bool(al_num_eq(off, lo_off))) or
-                    (
-                        al_equal(ty, ety) and
+                    True
+                    if (al_equal(ty, "i64") and al_num_eq(off, lo_off))
+                    else (
                         (
-                            al_bool((off >= base)) and
                             (
-                                al_bool(al_num_eq((al_wrap((off - base)) & al_wrap((eb - 1))), 0)) and
-                                al_bool((al_wrap((off - base)) < al_wrap((n * eb))))
+                                (byte_p if al_truthy(byte_p) else al_bool(al_num_eq(((off - base) & al_wrap((eb - 1))), 0)))
+                                if (((off - base) + aw) <= (n * eb))
+                                else None
                             )
+                            if (off >= base)
+                            else None
                         )
+                        if (aw > 0)
+                        else None
                     )
                 )
         )(nth(1, nth(2, as_))) if (al_equal(op, "l.load") and
             al_num_eq(na, 3) and
             al_truthy(xa_be_leaf_rw_var_p(nth(1, as_), nm)) and
             pairp(nth(2, as_)) and
-            al_eq(head(nth(2, as_)), sym("imm-i"))) else ((
+            al_eq(head(nth(2, as_)), sym("imm-i")) and
+            numberp(nth(1, nth(2, as_))) and
+            (not f64p(nth(1, nth(2, as_))))) else ((
             lambda sc, disp, av:
                 (
                     (
                         (
                             (
-                                True
-                                if (al_num_eq(sc, eb) and (xa_be_leaf_iv_hi(av) < n))
-                                else (
-                                    (
-                                        (al_bool((xa_be_leaf_iv_hi(av) <= (8 * (n - 1)))) if al_truthy(xa_be_leaf_iv_z(av)) else None)
-                                        if al_num_eq(sc, 1)
-                                        else None
-                                    )
-                                    if al_num_eq(eb, 8)
-                                    else None
+                                (
+                                    al_bool(al_num_eq(sc, 1)) or
+                                    (al_bool(al_num_eq(sc, 2)) or (al_bool(al_num_eq(sc, 4)) or al_bool(al_num_eq(sc, 8))))
+                                ) and
+                                (
+                                    al_bool((((sc * xa_be_leaf_iv_lo(av)) + (disp - base)) >= 0)) and
+                                    al_bool(((((sc * xa_be_leaf_iv_hi(av)) + (disp - base)) + aw) <= n))
                                 )
                             )
-                            if al_num_eq(disp, base)
-                            else None
+                            if al_truthy(byte_p)
+                            else (
+                                (
+                                    (
+                                        True
+                                        if (al_num_eq(sc, eb) and
+                                            (((sc * xa_be_leaf_iv_lo(av)) + (disp - base)) >= 0) and
+                                            ((((sc * xa_be_leaf_iv_hi(av)) + (disp - base)) + eb) <= (n * eb)))
+                                        else (
+                                            (
+                                                (
+                                                    (
+                                                        al_bool(((xa_be_leaf_iv_lo(av) + (disp - base)) >= 0)) and
+                                                        al_bool((((xa_be_leaf_iv_hi(av) + (disp - base)) + 8) <= (n * 8)))
+                                                    )
+                                                    if al_truthy(xa_be_leaf_iv_z(av))
+                                                    else None
+                                                )
+                                                if al_num_eq(sc, 1)
+                                                else None
+                                            )
+                                            if al_num_eq(eb, 8)
+                                            else None
+                                        )
+                                    )
+                                    if al_num_eq(((disp - base) & al_wrap((eb - 1))), 0)
+                                    else None
+                                )
+                                if ((disp - base) <= (n * eb))
+                                else None
+                            )
                         )
-                        if (xa_be_leaf_iv_lo(av) >= 0)
+                        if (disp >= base)
                         else None
                     )
                     if vecp(av)
@@ -1565,11 +1603,15 @@ def xa_be_leaf_ub_ro_sites_ok_p(an, nm, re, ss):
         )(nth(1, nth(3, as_)), nth(1, nth(4, as_)), (None if al_eq(an, sym("fail")) else xa_be_leaf_rw_av(an, bn, nth(2, as_)))) if (al_equal(op, "l.loadx") and
             al_num_eq(na, 5) and
             al_truthy(xa_be_leaf_rw_var_p(nth(1, as_), nm)) and
-            al_equal(ty, ety) and
+            (aw > 0) and
             pairp(nth(3, as_)) and
             al_eq(head(nth(3, as_)), sym("imm-i")) and
+            numberp(nth(1, nth(3, as_))) and
+            (not f64p(nth(1, nth(3, as_)))) and
             pairp(nth(4, as_)) and
-            al_eq(head(nth(4, as_)), sym("imm-i"))) else None))
+            al_eq(head(nth(4, as_)), sym("imm-i")) and
+            numberp(nth(1, nth(4, as_))) and
+            (not f64p(nth(1, nth(4, as_))))) else None))
         return (xa_be_leaf_ub_ro_sites_ok_p(an, nm, re, tail(ss)) if al_truthy(ok) else None)
 
 # True when SSA name `nm` is an immutable `.rodata` LUT `val` (`val-ro`) whose EVERY use is a proven in-bounds
@@ -2342,9 +2384,12 @@ def xa_be_leaf_ub_exits_blks(bs, i, lm, mm, rm, r0s, r8m, memo):
                 else None
             )
 
-# Replay script steps from ref, returning the final ref or 'fail at the first step that fails to re-prove.
+# Replay script steps from ref, returning the final ref or 'fail at the first step that fails to re-prove or
+# transitively prunes an `R8ncro`-excluded `div0`/scalar-FFI block tracked in `(get ref "r8ncro-excl")`.
 def xa_be_leaf_ub_replay(ref, steps):
-    if (steps is None):
+    if al_truthy(xa_be_leaf_rw_excl_missing_p(ref, ref.get("r8ncro-excl"))):
+        return sym("fail")
+    elif (steps is None):
         return ref
     else:
         r = xa_be_leaf_ub_step(ref, head(steps))
@@ -2403,7 +2448,7 @@ def xa_be_leaf_mod_bigs(ds, m):
             else m
         ))
 
-# Collect read-only LUT entries (`string`/`bytes` <= 4096 B; all-fixnum `vec`, `u8-vec`/`i32-vec`/`i64-vec` <= 1024 elems).
+# Collect read-only LUT entries (`string`/`bytes` <= 16384 B; all-fixnum `vec`, `u8-vec`/`i32-vec`/`i64-vec` <= 1024 elems).
 # Skips internal data (`rt_*`, `xbx_*`, `m4b_*`, `__leaf_*`) and checks `vec-len <= 1024` BEFORE list conversion (O(1)).
 def xa_be_leaf_mod_ro(ds, m):
     if (ds is None):
@@ -2427,7 +2472,7 @@ def xa_be_leaf_mod_ro(ds, m):
             ent = (None if (al_truthy(xa_be_leaf_md_prefix_p(lbl, "rt_")) or
                 al_truthy(xa_be_leaf_md_prefix_p(lbl, "xbx_")) or
                 al_truthy(xa_be_leaf_md_prefix_p(lbl, "m4b_")) or
-                al_truthy(xa_be_leaf_md_prefix_p(lbl, "__leaf_"))) else ([sym("str"), al_len(pl), pl] if (al_truthy(s_p) and stringp(pl) and (al_len(pl) >= 1) and (al_len(pl) <= 4096)) else ((
+                al_truthy(xa_be_leaf_md_prefix_p(lbl, "__leaf_"))) else ([sym("str"), al_len(pl), pl] if (al_truthy(s_p) and stringp(pl) and (al_len(pl) >= 1) and (al_len(pl) <= 16384)) else ((
                 lambda xs:
                     (
                         lambda n:
@@ -2956,16 +3001,18 @@ def xa_be_leaf_ub_has_r8e_trap_p(ref, ns):
     else:
         return xa_be_leaf_ub_has_r8e_trap_p(ref, tail(ns))
 
-# Late `R8nc`/`R8e` phase (up to `fuel` iterations): only runs after standard rounds stall with irreducible ops
-# or `R8e`-eligible non-`div0` traps remaining; priority order: (1) direct `touched == false` non-deferred `R8nc`,
-# (2) `wr-touched == false` terminal cold-error/trap blocks (`R8e`, BEFORE `r8nc-dom`/`idom`),
-# (3) `R8nc` dominator/deferred fallback blocks (falling through cleanly if a higher-priority batch makes no progress).
+# Late `R8nc`/`R8e`/`R8ncro` phase (up to `fuel` iterations): only runs after standard rounds stall with irreducible
+# ops or `R8e`-eligible non-`div0` traps remaining; priority order: (1) direct `touched == false` non-deferred `R8nc`,
+# (2) `wr-touched == false` terminal cold-error/trap blocks (`R8e`), (3) direct `wr-touched == false` non-deferred
+# `R8ncro` (so cold arms after a hot load bail directly without bailing any hot dominating load block),
+# (4) strict `touched == false` `R8nc` dominator/deferred fallback, (5) direct deferred `wr-touched == false` `R8ncro`
+# (never runs `dom-scan`, so hot dominating load blocks are not selected solely for dominating an irreducible block).
 def xa_be_leaf_ub_r8nc_phase(s, r, cap, fuel, used_p):
     ref = nth(0, s)
     ord0 = ref.get("order")
     if ((fuel <= 0) or
         (nth(3, s) <= 0) or
-        (xa_list_len(ord0) > 320) or
+        (xa_list_len(ord0) > xa_be_leaf_ub_pre_max_blks()) or
         (al_truthy(xa_be_leaf_ub_insts_ok_p(ref, ord0)) and
             (not al_truthy(xa_be_leaf_ub_has_r8e_trap_p(ref, ord0))))):
         return [s, r, used_p]
@@ -2988,8 +3035,9 @@ def xa_be_leaf_ub_r8nc_phase(s, r, cap, fuel, used_p):
             s0 = (t1 if al_truthy(t1) else [ref0, nth(1, s), None, nth(3, s)])
             re = xa_be_leaf_rw_touched_core(nth(0, s0), True)
             rref = head(re)
+            wt = tail(re)
             rord = rref.get("order")
-            es = (xa_be_leaf_ub_r8e_scan(rref, tail(rord), tail(re), None) if pairp(rord) else None)
+            es = (xa_be_leaf_ub_r8e_scan(rref, tail(rord), wt, None) if pairp(rord) else None)
             t2 = (
                 xa_be_leaf_ub_try_each([rref, nth(1, s0), None, nth(3, s0)], al_wrap((r0 + 1)), sym("r8e"), es)
                 if pairp(es)
@@ -3000,32 +3048,85 @@ def xa_be_leaf_ub_r8nc_phase(s, r, cap, fuel, used_p):
             else:
                 r1 = (al_wrap((r0 + 1)) if al_truthy(t2) else r0)
                 s1 = (t2 if al_truthy(t2) else [rref, nth(1, s0), None, nth(3, s0)])
-                rc = xa_be_leaf_ub_r8nc_cands(nth(0, s1))
-                cs = tail(rc)
+                re1 = xa_be_leaf_rw_touched_core(nth(0, s1), True)
+                rref1 = head(re1)
+                wt1 = tail(re1)
+                ro1 = rref1.get("order")
+                dr0 = (xa_be_leaf_ub_r8nc_scan(rref1, tail(ro1), wt1, None) if pairp(ro1) else None)
+                ndr = xa_be_leaf_ub_r8nc_nondef(rref1, dr0, None)
                 t3 = (
-                    xa_be_leaf_ub_try_each([head(rc), nth(1, s1), None, nth(3, s1)], al_wrap((r1 + 1)), sym("r8nc"), cs)
-                    if pairp(cs)
+                    xa_be_leaf_ub_try_each([rref1, nth(1, s1), None, nth(3, s1)], al_wrap((r1 + 1)), sym("r8ncro"), ndr)
+                    if pairp(ndr)
                     else None
                 )
                 if (al_truthy(t3) and al_truthy(nth(2, t3))):
-                    return xa_be_leaf_ub_r8nc_step(t3, al_wrap((r1 + 1)), cap, fuel)
+                    res3 = xa_be_leaf_ub_r8nc_step_ro(t3, al_wrap((r1 + 1)), cap, fuel)
+                    if al_truthy(res3):
+                        return res3
+                    else:
+                        return [s1, r1, used_p]
                 else:
-                    return [
-                        (t3 if al_truthy(t3) else [head(rc), nth(1, s1), None, nth(3, s1)]),
-                        (al_wrap((r1 + 1)) if al_truthy(t3) else r1),
-                        used_p
-                    ]
+                    r2 = (al_wrap((r1 + 1)) if al_truthy(t3) else r1)
+                    s2 = (t3 if al_truthy(t3) else [rref1, nth(1, s1), None, nth(3, s1)])
+                    rc = xa_be_leaf_ub_r8nc_cands(nth(0, s2))
+                    cs = tail(rc)
+                    t4 = (
+                        xa_be_leaf_ub_try_each([head(rc), nth(1, s2), None, nth(3, s2)], al_wrap((r2 + 1)), sym("r8nc"), cs)
+                        if pairp(cs)
+                        else None
+                    )
+                    if (al_truthy(t4) and al_truthy(nth(2, t4))):
+                        return xa_be_leaf_ub_r8nc_step(t4, al_wrap((r2 + 1)), cap, fuel)
+                    else:
+                        r3 = (al_wrap((r2 + 1)) if al_truthy(t4) else r2)
+                        s3 = (t4 if al_truthy(t4) else [head(rc), nth(1, s2), None, nth(3, s2)])
+                        re2 = xa_be_leaf_rw_touched_core(nth(0, s3), True)
+                        rref2 = head(re2)
+                        wt2 = tail(re2)
+                        ro2 = rref2.get("order")
+                        cs2 = (xa_be_leaf_ub_r8nc_scan(rref2, tail(ro2), wt2, None) if pairp(ro2) else None)
+                        t5 = (
+                            xa_be_leaf_ub_try_each([rref2, nth(1, s3), None, nth(3, s3)], al_wrap((r3 + 1)), sym("r8ncro"), cs2)
+                            if pairp(cs2)
+                            else None
+                        )
+                        if (al_truthy(t5) and al_truthy(nth(2, t5))):
+                            res5 = xa_be_leaf_ub_r8nc_step_ro(t5, al_wrap((r3 + 1)), cap, fuel)
+                            if al_truthy(res5):
+                                return res5
+                            else:
+                                return [s3, r3, used_p]
+                        else:
+                            return [
+                                (t5 if al_truthy(t5) else [rref2, nth(1, s3), None, nth(3, s3)]),
+                                (al_wrap((r3 + 1)) if al_truthy(t5) else r3),
+                                used_p
+                            ]
 
 # Resume standard unbox rounds after a successful `R8nc`/`R8e` step and recurse with `fuel - 1`.
 def xa_be_leaf_ub_r8nc_step(s1, r1, cap, fuel):
     rr = xa_be_leaf_ub_rounds(s1, al_wrap((r1 + 1)), al_wrap((r1 + 16)), xa_be_leaf_ub_irred_count(nth(0, s1)))
     return xa_be_leaf_ub_r8nc_phase(head(rr), tail(rr), cap, al_wrap((fuel - 1)), True)
 
+# Same as `xa-be-leaf-ub-r8nc-step` for `R8ncro`, verifying across resumed rounds AND subsequent late steps that no
+# excluded `div0`/`rt_div_zero`/scalar-FFI block recorded in `"r8ncro-excl"` was transitively pruned.
+def xa_be_leaf_ub_r8nc_step_ro(s1, r1, cap, fuel):
+    rr = xa_be_leaf_ub_rounds(s1, al_wrap((r1 + 1)), al_wrap((r1 + 16)), xa_be_leaf_ub_irred_count(nth(0, s1)))
+    s2 = head(rr)
+    if al_truthy(xa_be_leaf_rw_excl_missing_p(nth(0, s2), (nth(0, s2)).get("r8ncro-excl"))):
+        return None
+    else:
+        res = xa_be_leaf_ub_r8nc_phase(s2, tail(rr), cap, al_wrap((fuel - 1)), True)
+        if al_truthy(xa_be_leaf_rw_excl_missing_p(nth(0, nth(0, res)), (nth(0, nth(0, res))).get("r8ncro-excl"))):
+            return None
+        else:
+            return res
+
 # Search-only profitability gate for `R8nc`-assisted clones: rejects degenerate error-only stubs that ONLY return
-# negative error constants/phis with zero foreign memory ops and zero non-negative fast-path returns.
+# negative error constants/phis with zero return-reaching foreign memory ops and zero non-negative fast-path returns.
 def xa_be_leaf_ub_r8nc_profitable_p(ref):
     return al_or(
-        xa_be_leaf_ub_has_mem_op_p(ref, ref.get("order")),
+        xa_be_leaf_ub_has_ret_mem_op_p(ref, ref.get("order")),
         lambda: (
             lambda ra:
                 (
@@ -3038,6 +3139,40 @@ def xa_be_leaf_ub_r8nc_profitable_p(ref):
                 )(tail(ra))
         )(xa_be_leaf_rw_an(ref))
     )
+
+# True when at least one `ret` block is reachable in the CFG from block `bn` (rejects dead-load-then-always-bail stubs).
+def xa_be_leaf_ub_can_ret_p(ref, bn):
+    return xa_be_leaf_ub_can_ret_wl(ref, [bn], map_put({}, bn, True))
+
+def xa_be_leaf_ub_can_ret_wl(ref, wl, vis):
+    if (wl is None):
+        return None
+    else:
+        bn = head(wl)
+        b = xa_be_leaf_rw_blk(ref, bn)
+        if (b is None):
+            return xa_be_leaf_ub_can_ret_wl(ref, tail(wl), vis)
+        elif al_equal(xa_be_leaf_rw_top(b), "ret"):
+            return True
+        else:
+            nx = xa_be_leaf_ub_can_ret_enq(xa_be_leaf_iv_term_refs(xa_be_leaf_rb_term(b)), tail(wl), vis)
+            return xa_be_leaf_ub_can_ret_wl(ref, head(nx), tail(nx))
+
+def xa_be_leaf_ub_can_ret_enq(rs, wl, vis):
+    if (rs is None):
+        return cons(wl, vis)
+    else:
+        t1 = nth(1, head(rs))
+        return xa_be_leaf_ub_can_ret_enq(tail(rs), (wl if (t1 in vis) else cons(t1, wl)), map_put(vis, t1, True))
+
+def xa_be_leaf_ub_has_ret_mem_op_p(ref, ns):
+    if (ns is None):
+        return None
+    elif (al_truthy(xa_be_leaf_ub_is_mem_p(xa_be_leaf_rb_insts(xa_be_leaf_rw_blk(ref, head(ns))))) and
+        al_truthy(xa_be_leaf_ub_can_ret_p(ref, head(ns)))):
+        return True
+    else:
+        return xa_be_leaf_ub_has_ret_mem_op_p(ref, tail(ns))
 
 def xa_be_leaf_ub_has_mem_op_p(ref, ns):
     if (ns is None):
@@ -3226,9 +3361,11 @@ def xa_be_leaf_ub_common_len(a, b, k):
     else:
         return k
 
-# Replay the first n steps of steps on ref: the resulting ref, or 'fail.
+# Replay the first n steps of steps on ref: the resulting ref, or 'fail (enforcing `"r8ncro-excl"` across prefixes).
 def xa_be_leaf_ub_replay_n(ref, steps, n):
-    if ((n <= 0) or (steps is None)):
+    if al_truthy(xa_be_leaf_rw_excl_missing_p(ref, ref.get("r8ncro-excl"))):
+        return sym("fail")
+    elif ((n <= 0) or (steps is None)):
         return ref
     else:
         r = xa_be_leaf_ub_step(ref, head(steps))

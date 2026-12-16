@@ -6952,7 +6952,13 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         return xa_be_x64_xs_bwd(al_reverse(f), int64_t{65535}, nullptr, nullptr);
       }
     }();
-    return xa_be_x64_xs_dep_break(xa_be_x64_fcmp_br_opt(s1, nullptr), nullptr, nullptr);
+    const auto pm = xa_be_x64_xs_post_mask(s1, int64_t{0});
+    const auto s2 = al_if(((pm & int64_t{1}) == int64_t{0}), [&]() { return s1; }, [&]() { return xa_be_x64_fcmp_br_opt(s1, nullptr); });
+    if ((pm & int64_t{2}) == int64_t{0}) {
+      return s2;
+    } else {
+      return xa_be_x64_xs_dep_break(s2, nullptr, nullptr);
+    }
   }
 }
 

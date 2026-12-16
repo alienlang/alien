@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 217 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 220 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -2098,6 +2098,54 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
+/// Internal loop re-screening only changed functions against a pre-packed `dk-pack` without per-fn HAMT or map allocs.
+// local
+[[nodiscard]] AlVal xa_air_opt_h_inline_update_cands_pack(auto old, auto new_, auto dk_pack, auto rets_map, auto cands) {
+  if (al_is_null(old) || al_is_null(new_)) {
+    return cands;
+  } else if (al_eq(al_head(old), al_head(new_))) {
+    return xa_air_opt_h_inline_update_cands_pack(
+      al_tail(old),
+      al_tail(new_),
+      dk_pack,
+      rets_map,
+      cands
+    );
+  } else {
+    const auto fn = al_head(new_);
+    const auto nm = xa_air_fn_name(fn);
+    const auto blks = xa_air_fn_blocks(fn);
+    const auto ok = al_and(
+      xa_air_opt_h_inline_callee_ok_pack_p(fn, dk_pack),
+      [&]() -> AlVal {
+        return xa_air_opt_h_inline_tc_rets_match_p(
+          blks,
+          int64_t{0},
+          al_len(blks),
+          xa_air_fn_rets(fn),
+          rets_map
+        );
+      }
+    );
+    const auto nc = [&]() -> AlVal {
+      if (al_truthy(ok)) {
+        return al_put(cands, nm, fn);
+      } else if (al_has(cands, nm)) {
+        return al_del(cands, nm);
+      } else {
+        return cands;
+      }
+    }();
+    return xa_air_opt_h_inline_update_cands_pack(
+      al_tail(old),
+      al_tail(new_),
+      dk_pack,
+      rets_map,
+      nc
+    );
+  }
+}
+
 /// The callee map of xa-air-opt-h-inline-build-cands over `new`, given the map `cands` it returned for the same-length,
 /// same-order `old` list: a pass that keeps a function `eq` keeps its candidacy (callee-ok-p reads only the function and
 /// `data-kinds`, and no pass changes a signature, so the return map is the same), so only rewritten functions are
@@ -2114,19 +2162,13 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       cands
     );
   } else {
-    const auto fn = al_head(new_);
-    const auto nm = xa_air_fn_name(fn);
-    const auto r = xa_air_opt_h_inline_build_cands_loop(al_list(fn), data_kinds, rets_map, AlMap{});
-    const auto nc = [&]() -> AlVal {
-      if (al_has(r, nm)) {
-        return al_put(cands, nm, al_get(r, nm));
-      } else if (al_has(cands, nm)) {
-        return al_del(cands, nm);
-      } else {
-        return cands;
-      }
-    }();
-    return xa_air_opt_h_inline_update_cands(al_tail(old), al_tail(new_), data_kinds, rets_map, nc);
+    return xa_air_opt_h_inline_update_cands_pack(
+      old,
+      new_,
+      xa_air_opt_sroa_inl_kinds_pack(data_kinds),
+      rets_map,
+      cands
+    );
   }
 }
 
@@ -5458,8 +5500,64 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Fold caller spilled-immediate overflow-arg loads directly into `(150 tc-off imm)` before dead-slot-stores runs.
+/// Zero-alloc 2-bit pre-check for `xa-be-x64-fcmp-br-opt` (bit 0) and `xa-be-x64-xs-dep-break` (bit 1).
+[[nodiscard]] int64_t xa_be_x64_xs_post_mask(auto xs, int64_t m) {
+  if (al_is_null(xs) || (m == int64_t{3})) {
+    return m;
+  } else {
+    const auto ins = al_head(xs);
+    const auto op = al_head(ins);
+    const auto r1 = al_tail(xs);
+    const auto m1 = [&]() -> AlVal {
+      if (((m & int64_t{1}) == int64_t{0}) &&
+        (op == int64_t{5}) &&
+        al_equal(al_nth(int64_t{1}, ins), "b") &&
+        al_is_pair(r1) &&
+        (al_head(al_head(r1)) == int64_t{5}) &&
+        al_equal(al_nth(int64_t{1}, al_head(r1)), "e")) {
+        return (m | int64_t{1});
+      } else {
+        return m;
+      }
+    }();
+    const auto m2 = [&]() -> AlVal {
+      if (((m1 & int64_t{2}) == int64_t{0}) &&
+        ((op == int64_t{92}) || (op == int64_t{90}) || (op == int64_t{116}) || (op == int64_t{117}))) {
+        return (m1 | int64_t{2});
+      } else {
+        return m1;
+      }
+    }();
+    return xa_be_x64_xs_post_mask(r1, m2);
+  }
+}
+
+/// Zero-alloc pre-check: true iff `xs` contains an `(op 2, dst=r11, base=rbp)` immediately followed by an
+/// overflow TC-store `(op 71, off>=512, src=r11)`. Sound superset of `xa-be-x64-fwd-imm-ovf-loop` rewrites.
+// local
+[[nodiscard]] bool xa_be_x64_ovf_has_cand_p(auto xs) {
+  if (al_is_null(xs) || al_is_null(al_tail(xs))) {
+    return false;
+  } else {
+    const auto ins = al_head(xs);
+    if ((al_head(ins) == int64_t{2}) &&
+      (al_nth(int64_t{1}, ins) == int64_t{11}) &&
+      (al_nth(int64_t{2}, ins) == int64_t{5}) &&
+      al_truthy([&]() -> AlVal {
+        const auto nx = al_head(al_tail(xs));
+        return ((al_head(nx) == int64_t{71}) &&
+          (al_nth(int64_t{1}, nx) >= int64_t{512}) &&
+          (al_nth(int64_t{2}, nx) == int64_t{11}));
+      }())) {
+      return true;
+    } else {
+      return xa_be_x64_ovf_has_cand_p(al_tail(xs));
+    }
+  }
+}
+
 [[nodiscard]] AlVal xa_be_x64_fwd_imm_ovf_stores(auto ir, auto safe_slot_min) {
-  if (al_is_null(ir) || (safe_slot_min >= int64_t{0})) {
+  if (al_is_null(ir) || (safe_slot_min >= int64_t{0}) || (!xa_be_x64_ovf_has_cand_p(ir))) {
     return ir;
   } else {
     const auto defs = xa_be_x64_ovf_collect_defs(ir, AlMap{});

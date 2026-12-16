@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 192 fns, 0 structs | 22 effectful]
+// [Alien pure view (cpp) | 197 fns, 0 structs | 27 effectful]
 
 #include <any>
 #include <cstddef>
@@ -513,6 +513,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   return s.compare(static_cast<std::size_t>(pos), pat.size(), pat) == 0;
 }
 template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(fn())}; }
+inline std::string al_read_file(const std::string&) { return {}; }
 inline AlVal al_write_file(const std::string&, const std::string&) { return nullptr; }
 inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
@@ -1253,7 +1254,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 /// `--profile` (per-function fids; the sequential path also disables inlining), `--check-contracts`, and `--trace`.
 /// It first tries the overlapped pipeline (`xa-air-m4b-overlap-elf`). If that raises anything, the canonical sequential
 /// pipeline runs instead, outside the trap, so every error (and which error wins) is exactly the canonical one.
-// effects: (!jit !io !try)
+// effects: (!jit !io !fs-ro !try)
 [[nodiscard]] AlVal xa_compile_air_m4b_elf_full_prof(auto forms, auto caps_str, auto shk, auto prof, auto pure, auto o2, auto contracts, auto trace_fn) {
   const auto hd = xa_air_prep_cmod_head(
     forms,
@@ -1274,7 +1275,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Verified builds materialize a whole user module and never retry with the unchecked fused pipeline.
-// effects: (!jit !io !try)
+// effects: (!jit !io !fs-ro !try)
 [[nodiscard]] AlVal xa_air_m4b_elf_from_prep(auto mod1c, auto mres0, auto o2, auto prof) {
   const auto mod = xa_xao_cmod_fp_contract(mod1c);
   if (al_truthy(xa_cli_verify_ir_p())) {
@@ -1371,7 +1372,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 /// precheck when it applies, else the final pass's generic checker) is deferred into the parallel codegen wave as one
 /// more task. Every path runs a pending check before returning, and deferring changes no module, so a returned ELF is
 /// byte-identical to the canonical one; on any raise the caller falls back to the canonical pipeline.
-// effects: (!jit !try)
+// effects: (!jit !fs-ro !try)
 [[nodiscard]] AlVal xa_air_m4b_overlap_elf(auto mod1c, auto mres0, auto o2, auto prof) {
   const auto chk0 = al_if((al_truthy(o2) && al_truthy(xa_o2_precheck_applies_p(mod1c))), [&]() { return al_list(al_sym("o2pre"), mod1c, mres0); }, [&]() { return nullptr; });
   const auto tl = xa_air_prep_cmod_tail(mod1c, mres0, o2, (!al_list_empty(chk0)), al_list_empty(chk0));
@@ -2086,88 +2087,65 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
-/// Execute User chunks, optional Top chunk, and the single full RT worker in ONE `pmap-vec` wave for full-JIT builds,
-/// hiding all RT loading, template indexing, and linking completely behind user codegen, then emit the deterministic ELF64.
-/// A pending deferred type check `chk` runs at task index 0 so it never becomes a tail straggler after user chunks.
-[[nodiscard]] AlVal xa_air_m4b_finish_unified_jit(auto cmodp, auto top_fn, auto user_tasks, auto top_task, auto k_user, auto id_base, auto chk) {
-  const auto has_top = (!al_is_null(top_task));
-  const auto rt_off = al_if(al_truthy(has_top), [&]() { return al_fx_add(k_user, int64_t{1}); }, [&]() { return k_user; });
-  const auto cmodw_rt = xa_air_strip_cmod_worker(cmodp, xa_cmod_xcmprof(cmodp));
-  const auto id_rt = (id_base + ((rt_off + int64_t{3}) * int64_t{10000000}));
-  const auto rt_task = al_cons(al_sym("rt-full"), al_list(id_rt, cmodw_rt));
-  const auto tail_tasks = al_if(al_truthy(has_top), [&]() { return al_list(top_task, rt_task); }, [&]() { return al_list(rt_task); });
-  const auto all_list = xa_append_fast(user_tasks, tail_tasks);
-  const auto res_vec = [&]() -> AlVal {
-    if (al_is_null(chk)) {
-      return al_pmap(xa_air_m4b_unified_worker, xa_air_list_to_vec(all_list));
-    } else {
-      const auto rv = al_pmap(xa_air_m4b_unified_worker, xa_air_list_to_vec(al_cons(al_cons(al_sym("tychk"), chk), all_list)));
-      return xa_air_vec_from_loop(rv, int64_t{1}, al_len(rv), nullptr);
-    }
-  }();
-  const auto jit_note_p = xa_air_m4b_jit_note_p(true, cmodp);
-  const auto sst0 = xa_stream_new(
-    al_if(al_truthy(jit_note_p), [&]() { return xa_elf_air_jit_code_off(); }, [&]() { return xa_elf_code_off(); }),
-    nullptr
-  );
-  const auto sst1a = xa_stream_add_ir(xa_air_m4b_trampoline_ir(), int64_t{4194304}, sst0);
-  const auto sst1 = xa_stream_add_ir(xa_air_m4b_jit_compat_ir(), int64_t{4194304}, sst1a);
-  const auto rpos0 = al_head(sst1);
-  const auto rpad0 = xa_align32_pad(rpos0);
-  const auto rpr = xa_par_merge_chunks_range(
+/// Splits the leading `n` elements off `xs` in original order, returning `(cons taken rest)`.
+// local
+[[nodiscard]] AlVal xa_air_m4b_take_n(auto xs, int64_t n, auto acc) {
+  if ((n <= int64_t{0}) || al_is_null(xs)) {
+    return al_cons(al_reverse(acc), xs);
+  } else {
+    return xa_air_m4b_take_n(al_tail(xs), al_fx_sub(n, int64_t{1}), al_cons(al_head(xs), acc));
+  }
+}
+
+/// True when `ALIEN_POOL_MAX_WORKERS` or `ALIEN_PAR_WORKERS` caps parallelism to <= 4 workers (Linux procfs fast check).
+// local
+// effects: (!fs-ro !try)
+[[nodiscard]] AlVal xa_air_m4b_low_workers_p() {
+  const auto pr = al_try([=]() -> AlVal {
+    return al_read_file("/proc/self/environ");
+  });
+  if (al_eq(al_at_c<0>(pr), al_sym("ok")) && al_is_str(al_at_c<1>(pr))) {
+    const auto env = al_at_c<1>(pr);
+    const auto el = al_len(env);
+    const auto v1 = xa_be_wasm_env_find(env, int64_t{0}, el, "ALIEN_POOL_MAX_WORKERS=", int64_t{23});
+    const auto n1 = al_if((al_is_str(v1) && (al_len(v1) > int64_t{0})), [&]() { return xa_be_wasm_parse_u64_pos(v1, int64_t{0}, al_len(v1), int64_t{0}); }, [&]() { return int64_t{0}; });
+    const auto v2 = xa_be_wasm_env_find(env, int64_t{0}, el, "ALIEN_PAR_WORKERS=", int64_t{18});
+    const auto n2 = al_if((al_is_str(v2) && (al_len(v2) > int64_t{0})), [&]() { return xa_be_wasm_parse_u64_pos(v2, int64_t{0}, al_len(v2), int64_t{0}); }, [&]() { return int64_t{0}; });
+    return (((n1 >= int64_t{1}) && (n1 <= int64_t{4})) || ((n2 >= int64_t{1}) && (n2 <= int64_t{4})));
+  } else {
+    return nullptr;
+  }
+}
+
+/// Merges `res-vec[lo..hi)` directly into `(cmod . sst)` with leading pad `pad`, releasing `res-vec` on return.
+// local
+[[nodiscard]] AlVal xa_air_m4b_merge_wave(auto res_vec, int64_t lo, int64_t hi, auto cmod, auto sst, int64_t pad) {
+  return xa_par_merge_chunks_range(
     res_vec,
-    rt_off,
-    al_fx_add(rt_off, int64_t{1}),
-    cmodp,
+    lo,
+    hi,
+    cmod,
     int64_t{4194304},
-    al_fx_add(rpos0, rpad0),
-    al_nth(int64_t{1}, sst1),
-    xa_push_nops(rpad0, al_nth(int64_t{2}, sst1)),
-    xa_cmod_xcmcold(cmodp),
-    xa_cmod_xcmsyms(cmodp),
-    xa_cmod_xcmsymord(cmodp),
-    xa_cmod_xcmstrs(cmodp),
-    xa_cmod_xcmstrord(cmodp),
-    xa_cmod_xcmbigs(cmodp),
-    xa_cmod_xcmbigord(cmodp),
-    xa_cmod_xcmquos(cmodp),
-    xa_cmod_xcmdata(cmodp),
+    al_fx_add(al_head(sst), pad),
+    al_nth(int64_t{1}, sst),
+    xa_push_nops(pad, al_nth(int64_t{2}, sst)),
+    xa_cmod_xcmcold(cmod),
+    xa_cmod_xcmsyms(cmod),
+    xa_cmod_xcmsymord(cmod),
+    xa_cmod_xcmstrs(cmod),
+    xa_cmod_xcmstrord(cmod),
+    xa_cmod_xcmbigs(cmod),
+    xa_cmod_xcmbigord(cmod),
+    xa_cmod_xcmquos(cmod),
+    xa_cmod_xcmdata(cmod),
     true
   );
-  const auto cmod0d = al_head(rpr);
-  const auto sst2 = al_tail(rpr);
-  const auto rt_jit_cands = al_nth(int64_t{11}, al_at(res_vec, rt_off));
-  const auto bclo_refs = al_map_keys(xa_air_rt_bclo_table());
-  const auto rt_data0 = xa_air_m4b_rt_data_opts(bclo_refs, nullptr);
-  const auto def_lbls = xa_air_m4b_collect_data_lbls(
-    rt_data0,
-    xa_lbl_put("xa_bss_base", true, al_nth(int64_t{1}, sst2))
-  );
-  const auto jit_syms = xa_air_rt_filter_defined_syms(rt_jit_cands, def_lbls, nullptr);
-  const auto upos0 = al_head(sst2);
-  const auto upad0 = al_if(al_truthy(xa_cmod_o2_p(cmod0d)), [&]() { return xa_align64_pad(upos0); }, [&]() { return xa_align32_pad(upos0); });
-  const auto fpr = xa_par_merge_chunks_range(
-    res_vec,
-    int64_t{0},
-    k_user,
-    cmod0d,
-    int64_t{4194304},
-    al_fx_add(upos0, upad0),
-    al_nth(int64_t{1}, sst2),
-    xa_push_nops(upad0, al_nth(int64_t{2}, sst2)),
-    xa_cmod_xcmcold(cmod0d),
-    xa_cmod_xcmsyms(cmod0d),
-    xa_cmod_xcmsymord(cmod0d),
-    xa_cmod_xcmstrs(cmod0d),
-    xa_cmod_xcmstrord(cmod0d),
-    xa_cmod_xcmbigs(cmod0d),
-    xa_cmod_xcmbigord(cmod0d),
-    xa_cmod_xcmquos(cmod0d),
-    xa_cmod_xcmdata(cmod0d),
-    true
-  );
-  const auto top_cres = al_if(al_truthy(has_top), [&]() { return al_at(res_vec, k_user); }, [&]() { return nullptr; });
-  const auto cmod1a = xa_cmod_upd(al_head(fpr), al_sym(":code"), nullptr);
+}
+
+/// Finalizes merged unified-JIT chunks into the ELF image once all task lists and chunk vectors are off the stack.
+// local
+[[nodiscard]] AlVal xa_air_m4b_finish_unified_jit_elf(auto cmod0, auto sst3, auto top_fn, auto top_cres, auto bclo_refs, auto jit_syms, auto jit_note_p, auto id_base, auto rt_off) {
+  const auto cmod1a = xa_cmod_upd(cmod0, al_sym(":code"), nullptr);
   const auto cmod1b = al_if(al_is_null(top_cres), [&]() { return cmod1a; }, [&]() { return xa_air_merge_chunk_cmod(top_cres, cmod1a); });
   const auto cmod1 = xa_air_m4b_shake_cmod_lits(
     xa_cmod_upd(
@@ -2175,10 +2153,9 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       al_sym(":id"),
       (id_base + ((rt_off + int64_t{5}) * int64_t{10000000}))
     ),
-    al_tail(fpr),
+    sst3,
     top_cres
   );
-  const auto sst3 = al_tail(fpr);
   const auto iq = xa_air_m4b_compile_init_program_qs(cmod1, top_fn, sst3);
   const auto ipr = al_head(iq);
   const auto modf = al_head(ipr);
@@ -2199,8 +2176,133 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   );
 }
 
+/// Streams remaining non-empty unified-JIT user chunks in 16-chunk waves (low-worker mode), merging each wave in exact
+/// chunk order and releasing finished inputs and raw `res-vec` outputs before the next wave runs.
+// local
+[[nodiscard]] AlVal xa_air_m4b_finish_unified_jit_waves(auto rem, auto cmod, auto sst, auto top_fn, auto top_task, auto bclo_refs, auto jit_syms, auto jit_note_p, auto id_base, auto rt_off) {
+  const auto sp = xa_air_m4b_take_n(rem, int64_t{16}, nullptr);
+  const auto batch = al_head(sp);
+  const auto rest = al_tail(sp);
+  const auto last_top = (al_is_null(rest) && (!al_is_null(top_task)));
+  const auto nb = xa_list_len(batch);
+  const auto wlist = al_if(al_truthy(last_top), [&]() { return xa_append_fast(batch, al_list(top_task)); }, [&]() { return batch; });
+  const auto rv = al_pmap(xa_air_m4b_unified_worker, xa_air_list_to_vec(wlist));
+  const auto pr = xa_air_m4b_merge_wave(rv, int64_t{0}, nb, cmod, sst, int64_t{0});
+  const auto top_cres = al_if(al_truthy(last_top), [&]() { return al_at(rv, nb); }, [&]() { return nullptr; });
+  if (al_is_null(rest)) {
+    return xa_air_m4b_finish_unified_jit_elf(
+      al_head(pr),
+      al_tail(pr),
+      top_fn,
+      top_cres,
+      bclo_refs,
+      jit_syms,
+      jit_note_p,
+      id_base,
+      rt_off
+    );
+  } else {
+    return xa_air_m4b_finish_unified_jit_waves(
+      rest,
+      al_head(pr),
+      al_tail(pr),
+      top_fn,
+      top_task,
+      bclo_refs,
+      jit_syms,
+      jit_note_p,
+      id_base,
+      rt_off
+    );
+  }
+}
+
+/// Execute User chunks, optional Top chunk, and the full RT worker for full-JIT builds, then emit the deterministic
+/// ELF64. Multi-core builds run in one `pmap-vec` wave (zero wave barriers); low-worker builds (`<= 4` workers with
+/// `k-user > 16`) stream 16-chunk waves so finished chunk inputs/outputs free before peak heap.
+// effects: (!fs-ro !try)
+[[nodiscard]] AlVal xa_air_m4b_finish_unified_jit(auto cmodp, auto top_fn, auto user_tasks, auto top_task, auto k_user, auto id_base, auto chk) {
+  const auto has_top = (!al_is_null(top_task));
+  const auto rt_off = al_if(al_truthy(has_top), [&]() { return al_fx_add(k_user, int64_t{1}); }, [&]() { return k_user; });
+  const auto cmodw_rt = xa_air_strip_cmod_worker(cmodp, xa_cmod_xcmprof(cmodp));
+  const auto id_rt = (id_base + ((rt_off + int64_t{3}) * int64_t{10000000}));
+  const auto rt_task = al_cons(al_sym("rt-full"), al_list(id_rt, cmodw_rt));
+  const auto wave_p = al_and((k_user > int64_t{16}), [&]() -> AlVal { return xa_air_m4b_low_workers_p(); });
+  const auto sp = al_if(al_truthy(wave_p), [&]() { return xa_air_m4b_take_n(user_tasks, int64_t{16}, nullptr); }, [&]() { return al_cons(user_tasks, nullptr); });
+  const auto batch0 = al_head(sp);
+  const auto rest0 = al_tail(sp);
+  const auto nb0 = xa_list_len(batch0);
+  const auto last_top0 = al_and(al_is_null(rest0), [&]() -> AlVal { return has_top; });
+  const auto tail0 = al_if(al_truthy(last_top0), [&]() { return al_list(top_task, rt_task); }, [&]() { return al_list(rt_task); });
+  const auto w0 = xa_append_fast(batch0, tail0);
+  const auto rt_idx = al_if(al_truthy(last_top0), [&]() { return al_fx_add(nb0, int64_t{1}); }, [&]() { return nb0; });
+  const auto rv0 = [&]() -> AlVal {
+    if (al_is_null(chk)) {
+      return al_pmap(xa_air_m4b_unified_worker, xa_air_list_to_vec(w0));
+    } else {
+      const auto rv = al_pmap(xa_air_m4b_unified_worker, xa_air_list_to_vec(al_cons(al_cons(al_sym("tychk"), chk), w0)));
+      return xa_air_vec_from_loop(rv, int64_t{1}, al_len(rv), nullptr);
+    }
+  }();
+  const auto jit_note_p = xa_air_m4b_jit_note_p(true, cmodp);
+  const auto sst0 = xa_stream_new(
+    al_if(al_truthy(jit_note_p), [&]() { return xa_elf_air_jit_code_off(); }, [&]() { return xa_elf_code_off(); }),
+    nullptr
+  );
+  const auto sst1a = xa_stream_add_ir(xa_air_m4b_trampoline_ir(), int64_t{4194304}, sst0);
+  const auto sst1 = xa_stream_add_ir(xa_air_m4b_jit_compat_ir(), int64_t{4194304}, sst1a);
+  const auto rpr = xa_air_m4b_merge_wave(
+    rv0,
+    rt_idx,
+    al_fx_add(rt_idx, int64_t{1}),
+    cmodp,
+    sst1,
+    xa_align32_pad(al_head(sst1))
+  );
+  const auto cmod0d = al_head(rpr);
+  const auto sst2 = al_tail(rpr);
+  const auto rt_jit_cands = al_nth(int64_t{11}, al_at(rv0, rt_idx));
+  const auto bclo_refs = al_map_keys(xa_air_rt_bclo_table());
+  const auto rt_data0 = xa_air_m4b_rt_data_opts(bclo_refs, nullptr);
+  const auto def_lbls = xa_air_m4b_collect_data_lbls(
+    rt_data0,
+    xa_lbl_put("xa_bss_base", true, al_nth(int64_t{1}, sst2))
+  );
+  const auto jit_syms = xa_air_rt_filter_defined_syms(rt_jit_cands, def_lbls, nullptr);
+  const auto upad0 = al_if(al_truthy(xa_cmod_o2_p(cmod0d)), [&]() { return xa_align64_pad(al_head(sst2)); }, [&]() { return xa_align32_pad(al_head(sst2)); });
+  const auto fpr0 = xa_air_m4b_merge_wave(rv0, int64_t{0}, nb0, cmod0d, sst2, upad0);
+  const auto top_cres0 = al_if(al_truthy(last_top0), [&]() { return al_at(rv0, nb0); }, [&]() { return nullptr; });
+  if (al_is_null(rest0)) {
+    return xa_air_m4b_finish_unified_jit_elf(
+      al_head(fpr0),
+      al_tail(fpr0),
+      top_fn,
+      top_cres0,
+      bclo_refs,
+      jit_syms,
+      jit_note_p,
+      id_base,
+      rt_off
+    );
+  } else {
+    return xa_air_m4b_finish_unified_jit_waves(
+      rest0,
+      al_head(fpr0),
+      al_tail(fpr0),
+      top_fn,
+      top_task,
+      bclo_refs,
+      jit_syms,
+      jit_note_p,
+      id_base,
+      rt_off
+    );
+  }
+}
+
 /// Compile already-lowered AIR-H functions in a parallel fused pipeline (LPT chunks + single-wave RT overlap when JIT),
 /// overlapping `bclo-tbl`, deferred `chk`, and (at `-O2`) `ipa-hrel` behind user codegen with exact hit recompilation.
+// effects: (!fs-ro !try)
 [[nodiscard]] AlVal xa_air_m4b_finish_hmod_par(auto cmod0, auto top_fn, auto prof, auto hfuncs, auto mod_data, auto chk) {
   const auto fn_lbl_map0 = xa_air_build_fn_lbl_map(cmod0, top_fn);
   const auto dk0 = xa_air_h2l_build_data_kinds(mod_data, AlMap{});
@@ -3008,6 +3110,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Single-pass `-O2` inlining driver: lowers once, applies AIR-H private inlining + 1% AIR-H size guard, and compiles once
 /// (a pending deferred type check `chk` rides zero-copy at index 0 of the parallel codegen wave, else runs before sequential codegen).
+// effects: (!fs-ro !try)
 [[nodiscard]] AlVal xa_air_m4b_o2_inline_single_pass(auto cmod, auto plan0, auto chk) {
   const auto top_fn = xa_air_pick_top_fn(xa_cmod_xcmfuns(cmod), int64_t{0});
   const auto pk = xa_air_m4b_o2_inline_pick(cmod, plan0, top_fn);
@@ -3066,13 +3169,14 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 /// Back end of `xa-compile-air-m4b-elf-full-prof` on an already prepared module `cmod0` (the warm compile daemon prepares
 /// it with a per-request `--no-typecheck`), returning the packed ELF64; `prof` enables per-function profiler fids.
 /// Uses single-pass AIR-H inlining + parallel fused codegen at `-O2` when private inline candidates exist.
-// effects: (!jit !try)
+// effects: (!jit !fs-ro !try)
 [[nodiscard]] AlVal xa_compile_air_m4b_cmod_elf(auto cmod, auto prof) {
   return xa_compile_air_m4b_cmod_elf_chk(cmod, prof, nullptr);
 }
 
 /// Single-pass `-O1` optimizer driver: lowers once, applies bounded tiny leaf `def-` inlining and closed-world in-place
 /// `_rmv` unboxing + `raw-mv` promotion, and compiles once (parallel LPT codegen for >= 64 functions, overlapped small path below).
+// effects: (!fs-ro !try)
 [[nodiscard]] AlVal xa_air_m4b_o1_opt_single_pass(auto cmod, auto plan0, auto chk) {
   const auto top_fn = xa_air_pick_top_fn(xa_cmod_xcmfuns(cmod), int64_t{0});
   const auto pk = xa_air_m4b_o1_opt_pick(cmod, plan0, top_fn);
@@ -3168,7 +3272,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 /// the parallel codegen wave, or before codegen on the sequential paths. A `--caps` build inlines like any other: the
 /// frontend has already checked the whole program against its grant, and every inlinee is capability-free
 /// (xa-air-m4b-inline-capfree-p); only the sandbox (whose step budget counts calls) keeps its calls.
-// effects: (!jit !try)
+// effects: (!jit !fs-ro !try)
 [[nodiscard]] AlVal xa_compile_air_m4b_cmod_elf_chk(auto cmod, auto prof, auto chk) {
   const auto o2 = xa_cmod_o2_p(cmod);
   const auto can_opt = ((!al_truthy(xa_cmod_sandbox_p(cmod))) &&
@@ -3207,7 +3311,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 /// Emit the M4b pipeline using LPT-balanced parallel fused chunks and single-wave RT overlap when JIT is detected; a
 /// pending deferred type check `chk` rides at index 0 of the codegen wave, else runs before sequential codegen. Only
 /// the sandbox selects the sequential uninlined path; a `--caps` grant changes no code generation.
-// effects: (!jit !try)
+// effects: (!jit !fs-ro !try)
 [[nodiscard]] AlVal xa_compile_air_m4b_cmod_elf_plan(auto cmod0, auto prof, auto chk) {
   const auto top_fn = xa_air_pick_top_fn(xa_cmod_xcmfuns(cmod0), int64_t{0});
   const auto n_f0 = al_fx_add(xa_list_len(xa_cmod_xcmfunord(cmod0)), xa_list_len(xa_cmod_xcmtops(cmod0)));
@@ -3788,7 +3892,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Default-option M4b build (no profiling, contracts, or tracing).
-// effects: (!jit !io !try)
+// effects: (!jit !io !fs-ro !try)
 [[nodiscard]] AlVal xa_compile_air_m4b_elf_full(auto forms, auto caps_str, auto shk, auto pure, auto o2) {
   return xa_compile_air_m4b_elf_full_prof(
     forms,
@@ -3838,19 +3942,19 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Compile forms into a packed shaken M4b AIR-runtime ELF64 binary.
-// effects: (!jit !io !try)
+// effects: (!jit !io !fs-ro !try)
 [[nodiscard]] AlVal xa_compile_air_m4b_elf_packed(auto forms) {
   return xa_compile_air_m4b_elf_full(forms, "all", true, true, nullptr);
 }
 
 /// Compile forms at `-O2` into a packed shaken M4b AIR-runtime ELF64 binary (the `alien -O2` build).
-// effects: (!jit !io !try)
+// effects: (!jit !io !fs-ro !try)
 [[nodiscard]] AlVal xa_compile_air_m4b_elf_o2(auto forms) {
   return xa_compile_air_m4b_elf_full(forms, "all", true, true, true);
 }
 
 /// Compile forms into a packed shaken M4b AIR-runtime ELF64 binary with runtime `requires`/`ensures` checks enabled.
-// effects: (!jit !io !try)
+// effects: (!jit !io !fs-ro !try)
 [[nodiscard]] AlVal xa_compile_air_m4b_elf_contracts(auto forms) {
   return xa_compile_air_m4b_elf_full_prof(
     forms,
@@ -3865,14 +3969,14 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// `-O2` twin of `xa-compile-air-m4b-elf-contracts` (runtime contract checks on the `-O2` build).
-// effects: (!jit !io !try)
+// effects: (!jit !io !fs-ro !try)
 [[nodiscard]] AlVal xa_compile_air_m4b_elf_contracts_o2(auto forms) {
   return xa_compile_air_m4b_elf_full_prof(forms, "all", true, nullptr, true, true, true, nullptr);
 }
 
 /// Compile the trusted `tools/xa_eval_ext.aln` evaluator into a packed M4b ELF64 binary with the host actor stash ops
 /// (`__xa_recv_stash_take` / `__xa_recv_stash_put`) admitted; every other source keeps rejecting them.
-// effects: (!jit !io !try)
+// effects: (!jit !io !fs-ro !try)
 [[nodiscard]] AlVal xa_compile_air_m4b_elf_eval(auto forms) {
   const auto tc_mode = [&]() -> AlVal {
     if (al_truthy(xa_cli_no_typecheck_p())) {
@@ -3904,7 +4008,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Compile forms into a hex-encoded M4b AIR-runtime ELF64 binary (string <= 32 MiB, or chunk list > 32 MiB).
-// effects: (!jit !io !try)
+// effects: (!jit !io !fs-ro !try)
 [[nodiscard]] AlVal xa_compile_air_m4b_elf(auto forms) {
   const auto packed = xa_compile_air_m4b_elf_packed(forms);
   return xa_chunks_to_hex_safe(al_tail(packed));
@@ -3918,7 +4022,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Portable `--compile-daemon` compile hook: build one packed, shaken M4b x86-64 ELF64 per request (the
 /// prefix is unused).
-// effects: (!jit !io !try)
+// effects: (!jit !io !fs-ro !try)
 [[nodiscard]] AlVal xa_daemon_compile(auto forms, [[maybe_unused]] auto _pfx) {
   return xa_compile_air_m4b_elf_packed(forms);
 }

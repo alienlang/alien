@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 189 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 199 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2603,7 +2603,9 @@ func xaBeLeafRwR10m(ref any, pn any) any {
 				xaBeLeafRbAttrs(pb1),
 			)
 			r2 := alPut(xaBeLeafRwPutBlk(xaBeLeafRwDelBlk(r1, tgt), mb), "order", xaBeLeafRwListRm(alGet(r1, "order"), tgt))
-			return xaBeLeafRwDirty(xaBeLeafRwLog(r2, []any{alSym("r10m"), pn, tgt}))
+			ex := alGet(r1, "r8ncro-excl")
+			r3 := func() any { if (mapp(ex) && alTruthy(alGet(ex, tgt))) { return alPut(r2, "r8ncro-excl", alPut(alPut(ex, tgt, nil), pn, true)) }; return r2 }()
+			return xaBeLeafRwDirty(xaBeLeafRwLog(r3, []any{alSym("r10m"), pn, tgt}))
 		}
 	}
 }
@@ -2977,6 +2979,171 @@ func xaBeLeafRwR8e(ref any, bn any) any {
 				return alSym("fail")
 			} else {
 				return xaBeLeafRwDirty(alPut(r2, "ro-err-blks", alPut(alGet(r2, "ro-err-blks"), bn, true)))
+			}
+		}
+	}
+}
+
+// True when runtime symbol `rs` is a scalar FFI read/write/ptr-add fallback (must be proved by R1/R3/R3w or
+// remain strict `R8` under Theorem 2 Test #5, never outlined by `R8ncro`).
+func xaBeLeafRwScalarFfiFbP(rs any) any {
+	return ((alLen(rs) > 11) &&
+		(alEqual(rs, "rt_ffi_read_u8") ||
+			alEqual(rs, "rt_ffi_read_i32") ||
+			alEqual(rs, "rt_ffi_read_u32") ||
+			alEqual(rs, "rt_ffi_read_u32_be") ||
+			alEqual(rs, "rt_ffi_read_i64") ||
+			alEqual(rs, "rt_ffi_read_i64_fx") ||
+			alEqual(rs, "rt_ffi_read_u64_be") ||
+			alEqual(rs, "rt_ffi_read_f32") ||
+			alEqual(rs, "rt_ffi_read_f64") ||
+			alEqual(rs, "rt_ffi_write_u8") ||
+			alEqual(rs, "rt_ffi_write_i32") ||
+			alEqual(rs, "rt_ffi_write_u32_be") ||
+			alEqual(rs, "rt_ffi_write_i64") ||
+			alEqual(rs, "rt_ffi_write_u64_be") ||
+			alEqual(rs, "rt_ffi_write_f32") ||
+			alEqual(rs, "rt_ffi_write_f64") ||
+			alEqual(rs, "rt_ffi_ptr_add")))
+}
+
+// True when decoded runtime callee name `rs` is `rt_div_zero` or a scalar FFI fallback.
+func xaBeLeafRwExclRtP(rs any) any {
+	return alAnd(
+		stringp(rs),
+		func() any {
+			return alOr(alEqual(rs, "rt_div_zero"), func() any { return xaBeLeafRwScalarFfiFbP(rs) })
+		},
+	)
+}
+
+// True when instruction list `is` contains a scalar FFI fallback call or `rt_div_zero` (any `xa-air-v-callee-name` encoding).
+func xaBeLeafRwHasExclCallP(is any) any {
+	if (is == nil) {
+		return nil
+	} else if (alEqual(xaBeLeafRwOp(alHead(is)), "call.rt") &&
+		alTruthy(xaBeLeafRwExclRtP(xaAirVCalleeName(xaAirInstArgs(alHead(is)))))) {
+		return true
+	} else {
+		return xaBeLeafRwHasExclCallP(alTail(is))
+	}
+}
+
+// True when terminator `tm` is an `R8ncro`-excluded `"div0"` trap or `tailcall.rt` targeting `rt_div_zero`/scalar FFI.
+func xaBeLeafRwExclTermP(tm any) any {
+	return alOr(
+		alEqual(xaBeLeafRwTrapKind(tm), "div0"),
+		func() any {
+			return alAnd(
+				alEqual(alStr(xaAirTermOp(tm)), "tailcall.rt"),
+				func() any {
+					return xaBeLeafRwExclRtP(xaAirVCalleeName(xaAirTermArgs(tm)))
+				},
+			)
+		},
+	)
+}
+
+// True when block `b` carries an `R8ncro`-excluded `div0` trap, `rt_div_zero`, or scalar FFI fallback call/tailcall.
+func xaBeLeafRwR8ncroExclBlkP(b any) any {
+	return alAnd(
+		b,
+		func() any {
+			return alOr(
+				xaBeLeafRwExclTermP(xaBeLeafRbTerm(b)),
+				func() any {
+					return xaBeLeafRwHasExclCallP(xaBeLeafRbInsts(b))
+				},
+			)
+		},
+	)
+}
+
+// Collect into `acc` (`bn -> t`) every block in `order` carrying an `R8ncro`-excluded `div0`/scalar-FFI site.
+func xaBeLeafRwExclBlks(ref any, order any, acc any) any {
+	if (order == nil) {
+		return acc
+	} else {
+		bn := alHead(order)
+		b := xaBeLeafRwBlk(ref, bn)
+		return xaBeLeafRwExclBlks(
+			ref,
+			alTail(order),
+			func() any { if alTruthy(xaBeLeafRwR8ncroExclBlkP(b)) { return alPut(acc, bn, true) }; return acc }(),
+		)
+	}
+}
+
+// Propagate `"r8ncro-excl"` across a block split (`bn` -> prefix `bn` + continuation `cn` in `R9g`/`R5aloop`/`R17`).
+func xaBeLeafRwExclSplit(ref any, bn any, cn any) any {
+	ex := alGet(ref, "r8ncro-excl")
+	if (!(mapp(ex) && alTruthy(alGet(ex, bn)))) {
+		return ref
+	} else {
+		bk := xaBeLeafRwR8ncroExclBlkP(xaBeLeafRwBlk(ref, bn))
+		ck := xaBeLeafRwR8ncroExclBlkP(xaBeLeafRwBlk(ref, cn))
+		return alPut(ref, "r8ncro-excl", alPut(alPut(ex, bn, func() any { if alTruthy(bk) { return true }; return nil }()), cn, func() any { if (alTruthy(ck) || (!alTruthy(bk))) { return true }; return nil }()))
+	}
+}
+
+// True when any active block name in `ex` (`bn -> t`) has been deleted from `ref`.
+func xaBeLeafRwExclMissingP(ref any, ex any) any {
+	if (!mapp(ex)) {
+		return nil
+	} else {
+		return xaBeLeafRwExclMissingKs(ref, ex, mapKeys(ex))
+	}
+}
+
+func xaBeLeafRwExclMissingKs(ref any, ex any, ks any) any {
+	if (ks == nil) {
+		return nil
+	} else if (alTruthy(alGet(ex, alHead(ks))) && (xaBeLeafRwBlk(ref, alHead(ks)) == nil)) {
+		return true
+	} else {
+		return xaBeLeafRwExclMissingKs(ref, ex, alTail(ks))
+	}
+}
+
+// (R8ncro) Read-only general cold-arm bailout: rewrites a non-entry block `bn` with `wr-touched[bn] == false`
+// (only pure ALU, constant-offset private stack scratch, and read-only GPR integer loads may precede `bn`; zero
+// foreign stores, `l.memcpy`, FP ops, `l.popcnt`, unwitnessed divisions, or calls) to `(trap "leaf_bail")` and
+// records `bn` in `"ro-err-blks"` for per-exit AIR and dual-label MIR 3-state lattice verification. Unconditionally
+// refuses any block (or pruned dominated subgraph) containing `"div0"`, `rt_div_zero`, or a scalar FFI fallback,
+// and unions all live excluded block names into `"r8ncro-excl"` so downstream replay/shared-prefix steps reject
+// any transitive pruning of excluded blocks across resumed rounds.
+func xaBeLeafRwR8ncRo(ref any, bn any) any {
+	ord := alGet(ref, "order")
+	b := func() any { if (pairp(ord) && (!(alEqual(bn, alHead(ord))))) { return xaBeLeafRwBlk(ref, bn) }; return nil }()
+	tm := func() any { if alTruthy(b) { return xaBeLeafRbTerm(b) }; return nil }()
+	if ((b == nil) || alTruthy(xaBeLeafRwBailTermP(tm)) || alTruthy(xaBeLeafRwR8ncroExclBlkP(b))) {
+		return alSym("fail")
+	} else {
+		rt := xaBeLeafRwTouchedCore(ref, true)
+		ref1 := alHead(rt)
+		wt := alTail(rt)
+		if alHas(wt, bn) {
+			return alSym("fail")
+		} else {
+			ex0 := alGet(ref1, "r8ncro-excl")
+			ex1 := xaBeLeafRwExclBlks(
+				ref1,
+				alGet(ref1, "order"),
+				func() any { if mapp(ex0) { return ex0 }; return map[any]any{} }(),
+			)
+			r2 := xaBeLeafRwPrune(
+				xaBeLeafRwLog(
+					xaBeLeafRwPutBlk(
+						ref1,
+						xaBeLeafRbMk(bn, xaBeLeafRbParams(b), nil, xaBeLeafRwBailTerm(), xaBeLeafRbAttrs(b)),
+					),
+					[]any{alSym("r8"), bn},
+				),
+			)
+			if ((!alTruthy(xaBeLeafRwHasRetP(r2))) || alTruthy(xaBeLeafRwExclMissingP(r2, ex1))) {
+				return alSym("fail")
+			} else {
+				return xaBeLeafRwDirty(alPut(alPut(r2, "ro-err-blks", alPut(alGet(r2, "ro-err-blks"), bn, true)), "r8ncro-excl", ex1))
 			}
 		}
 	}
@@ -3386,7 +3553,11 @@ func xaBeLeafRwR17Commit(ref any, bn any, b any, pre any, post any, dn any, preI
 		nth(0, pb),
 		xaBeLeafRbMk(jn, []any{[]any{dn, jty, nil}}, post, xaBeLeafRbTerm(b), nil),
 	)
-	r4 := alPut(r3, "order", xaBeLeafRwSplice(alGet(r3, "order"), bn, xaAppendFast(alCons(bn, nth(1, pb)), []any{jn})))
+	r4 := xaBeLeafRwExclSplit(
+		alPut(r3, "order", xaBeLeafRwSplice(alGet(r3, "order"), bn, xaAppendFast(alCons(bn, nth(1, pb)), []any{jn}))),
+		bn,
+		jn,
+	)
 	return xaBeLeafRwDirty(
 		xaBeLeafRwLog(
 			r4,

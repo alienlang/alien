@@ -456,10 +456,9 @@ pub fn xa_air_opt_pmap_inter_delta(k1s: XaAirOptStrList, k2: Val, seen: HashMap<
         if ((!(al_truthy(&(xa_air_opt_lca_has_p(k, k2))))) || seen.contains_key(k)) {
             xa_air_opt_pmap_inter_delta(tail(k1s), k2, seen, m1, m2, acc)
         } else {
-            let h1 = xa_sb_get(k, m1);
-            let h2 = xa_sb_get(k, m2);
-            if ((!h1.is_none()) && (!h2.is_none()) && (tail(h1) == tail(h2))) {
-                xa_air_opt_pmap_inter_delta(tail(k1s), k2, map_put(seen, k, true), m1, m2, xa_air_opt_pmap_put(acc, k, tail(h1)))
+            let v1 = m1.get(k);
+            if (v1 == m2.get(k)) {
+                xa_air_opt_pmap_inter_delta(tail(k1s), k2, map_put(seen, k, true), m1, m2, xa_air_opt_pmap_put(acc, k, v1))
             } else {
                 xa_air_opt_pmap_inter_delta(tail(k1s), k2, map_put(seen, k, true), m1, m2, acc)
             }

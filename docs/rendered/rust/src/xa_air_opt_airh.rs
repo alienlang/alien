@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 175 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 178 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2615,51 +2615,36 @@ fn xa_air_opt_h_mv_no_heavy_p(blocks: Val, b: i64, nb: i64) -> bool {
     }
 }
 
-/// Classifies a small leaf or bounded acyclic decision tree for inlining under the caller's growth budget. Pure
-/// (`caps == 0`) fast multi-value (`2..4` returns) DAGs get `<= 96` insts / `<= 28` blocks (other pure MV: `64` / `12`;
-/// impure MV: `160` / `28`), keeping `--opt-size`, `--wasm-compact`, and code size tightly bounded.
-pub fn xa_air_opt_h_inline_callee_ok_p(fn_: Val, data_kinds: Val) -> Val {
-    if al_truthy(&(xa_air_opt_h_inline_fn_forbidden_attr_p(fn_))) {
-        None
+/// Core body of `xa-air-opt-h-inline-callee-ok-p` shared by single-candidate and pre-packed batched callers.
+// local
+fn xa_air_opt_h_inline_callee_ok_core(fn_: Val, dk_fn: Val) -> Val {
+    let blocks = xa_air_fn_blocks(fn_);
+    let nb = blocks.len();
+    let valtbl = xa_air_fn_valtbl(fn_);
+    let nrets = xa_list_len(xa_air_fn_rets(fn_));
+    let pure_p = (xa_air_fn_caps(fn_) == 0);
+    let compact_p = xa_air_v_has_attr_p(xa_air_fn_attrs(fn_), "wasm-compact");
+    let size_p = if al_truthy(&(compact_p)) {
+        compact_p
     } else {
-        let blocks = xa_air_fn_blocks(fn_);
-        let nb = blocks.len();
-        let valtbl = xa_air_fn_valtbl(fn_);
-        let nrets = xa_list_len(xa_air_fn_rets(fn_));
-        let pure_p = (xa_air_fn_caps(fn_) == 0);
-        let compact_p = xa_air_v_has_attr_p(xa_air_fn_attrs(fn_), "wasm-compact");
-        let size_p = if al_truthy(&(compact_p)) {
-            compact_p
-        } else {
-            xa_air_v_has_attr_p(xa_air_fn_attrs(fn_), "opt-size")
-        };
-        let mv_fast = if al_truthy(&(pure_p)) {
-            (if (nrets > 1) { xa_air_opt_h_mv_no_heavy_p(blocks, 0, nb) } else { None })
-        } else {
-            None
-        };
-        let max_insts = (if al_truthy(&(compact_p)) { 10 } else { (if al_truthy(&(size_p)) { 12 } else { (if al_truthy(&(pure_p)) { (if (nrets > 1) { (if al_truthy(&(mv_fast)) { 96 } else { 64 }) } else { 720 }) } else { (if (nrets > 1) { 160 } else { 180 }) }) }) });
-        let dk_fn = {
-            let d0 = xa_air_opt_sroa_inl_kinds(fn_, data_kinds);
-            if (nrets > 1) {
-                map_put(d0, sym("mv-rt"), true)
-            } else {
-                d0
-            }
-        };
-        if (nb == 1) {
-            let blk0 = blocks[0];
-            let insts = xa_air_blk_insts(blk0);
-            let term = xa_air_blk_term(blk0);
-            if (!(al_truthy(&(xa_air_v_has_attr_p(xa_air_blk_attrs(blk0), "handler"))))) {
-                if (insts.len() <= (if al_truthy(&(compact_p)) { 10 } else { (if al_truthy(&(size_p)) { 12 } else { (if al_truthy(&(pure_p)) { 120 } else { 40 }) }) })) {
-                    if al_truthy(&(xa_air_opt_h_inline_term_ok_p(term, nrets, dk_fn, None, xa_air_fn_name(fn_)))) {
-                        if (xa_list_len(xa_air_blk_params(blk0)) == xa_list_len(xa_air_fn_params(fn_))) {
-                            if al_truthy(&(xa_air_opt_h_inline_params_ok_p(xa_air_fn_params(fn_), valtbl))) {
-                                xa_air_opt_h_inline_insts_ok_p(insts, 0, insts.len(), valtbl, dk_fn, None, xa_air_fn_name(fn_))
-                            } else {
-                                None
-                            }
+        xa_air_v_has_attr_p(xa_air_fn_attrs(fn_), "opt-size")
+    };
+    let mv_fast = if al_truthy(&(pure_p)) {
+        (if (nrets > 1) { xa_air_opt_h_mv_no_heavy_p(blocks, 0, nb) } else { None })
+    } else {
+        None
+    };
+    let max_insts = (if al_truthy(&(compact_p)) { 10 } else { (if al_truthy(&(size_p)) { 12 } else { (if al_truthy(&(pure_p)) { (if (nrets > 1) { (if al_truthy(&(mv_fast)) { 96 } else { 64 }) } else { 720 }) } else { (if (nrets > 1) { 160 } else { 180 }) }) }) });
+    if (nb == 1) {
+        let blk0 = blocks[0];
+        let insts = xa_air_blk_insts(blk0);
+        let term = xa_air_blk_term(blk0);
+        if (!(al_truthy(&(xa_air_v_has_attr_p(xa_air_blk_attrs(blk0), "handler"))))) {
+            if (insts.len() <= (if al_truthy(&(compact_p)) { 10 } else { (if al_truthy(&(size_p)) { 12 } else { (if al_truthy(&(pure_p)) { 120 } else { 40 }) }) })) {
+                if al_truthy(&(xa_air_opt_h_inline_term_ok_p(term, nrets, dk_fn, None, xa_air_fn_name(fn_)))) {
+                    if (xa_list_len(xa_air_blk_params(blk0)) == xa_list_len(xa_air_fn_params(fn_))) {
+                        if al_truthy(&(xa_air_opt_h_inline_params_ok_p(xa_air_fn_params(fn_), valtbl))) {
+                            xa_air_opt_h_inline_insts_ok_p(insts, 0, insts.len(), valtbl, dk_fn, None, xa_air_fn_name(fn_))
                         } else {
                             None
                         }
@@ -2672,24 +2657,47 @@ pub fn xa_air_opt_h_inline_callee_ok_p(fn_: Val, data_kinds: Val) -> Val {
             } else {
                 None
             }
-        } else if ((!(al_truthy(&(xa_air_v_has_attr_p(xa_air_fn_attrs(fn_), "opt-size"))))) &&
-            (nb >= 2) &&
-            (nrets <= 4) &&
-            al_truthy(&((if al_truthy(&(compact_p)) { (nb <= 3) } else { (if al_truthy(&(pure_p)) { (nb <= (if (nrets > 1) { (if al_truthy(&(mv_fast)) { 28 } else { 12 }) } else { 360 })) } else { (nb <= (if (nrets > 1) { 28 } else { 36 })) }) })))) {
-            let blk0 = blocks[0];
-            let blkidx = xa_air_fn_blkidx(fn_);
-            if (xa_list_len(xa_air_blk_params(blk0)) == xa_list_len(xa_air_fn_params(fn_))) {
-                if al_truthy(&(xa_air_opt_h_inline_multi_blks_ok_p(blocks, 0, nb, nrets, valtbl, blkidx, dk_fn, 0, 0, max_insts, xa_air_fn_name(fn_)))) {
-                    xa_air_opt_h_inline_acyclic_p(blocks, blkidx)
-                } else {
-                    None
-                }
+        } else {
+            None
+        }
+    } else if ((!(al_truthy(&(xa_air_v_has_attr_p(xa_air_fn_attrs(fn_), "opt-size"))))) &&
+        (nb >= 2) &&
+        (nrets <= 4) &&
+        al_truthy(&((if al_truthy(&(compact_p)) { (nb <= 3) } else { (if al_truthy(&(pure_p)) { (nb <= (if (nrets > 1) { (if al_truthy(&(mv_fast)) { 28 } else { 12 }) } else { 360 })) } else { (nb <= (if (nrets > 1) { 28 } else { 36 })) }) })))) {
+        let blk0 = blocks[0];
+        let blkidx = xa_air_fn_blkidx(fn_);
+        if (xa_list_len(xa_air_blk_params(blk0)) == xa_list_len(xa_air_fn_params(fn_))) {
+            if al_truthy(&(xa_air_opt_h_inline_multi_blks_ok_p(blocks, 0, nb, nrets, valtbl, blkidx, dk_fn, 0, 0, max_insts, xa_air_fn_name(fn_)))) {
+                xa_air_opt_h_inline_acyclic_p(blocks, blkidx)
             } else {
                 None
             }
         } else {
             None
         }
+    } else {
+        None
+    }
+}
+
+/// Classifies a single inline candidate directly without allocating a 6-slot `dk-pack` vector.
+pub fn xa_air_opt_h_inline_callee_ok_p(fn_: Val, data_kinds: Val) -> Val {
+    if al_truthy(&(xa_air_opt_h_inline_fn_forbidden_attr_p(fn_))) {
+        None
+    } else {
+        let nrets = xa_list_len(xa_air_fn_rets(fn_));
+        let d0 = xa_air_opt_sroa_inl_kinds(fn_, data_kinds);
+        let dk_fn = (if (nrets > 1) { map_put(d0, sym("mv-rt"), true) } else { d0 });
+        xa_air_opt_h_inline_callee_ok_core(fn_, dk_fn)
+    }
+}
+
+/// Packed-`dk-pack` twin of `xa-air-opt-h-inline-callee-ok-p` avoiding per-function `data-kinds` HAMT path copies.
+pub fn xa_air_opt_h_inline_callee_ok_pack_p(fn_: Val, dk_pack: Val) -> Val {
+    if al_truthy(&(xa_air_opt_h_inline_fn_forbidden_attr_p(fn_))) {
+        None
+    } else {
+        xa_air_opt_h_inline_callee_ok_core(fn_, xa_air_opt_sroa_inl_kinds_fast(fn_, dk_pack, (xa_list_len(xa_air_fn_rets(fn_)) > 1)))
     }
 }
 
@@ -2736,26 +2744,40 @@ fn xa_air_opt_h_inline_tc_rets_match_p(blocks: Val, b: Val, nb: Val, fn_rets: Va
     }
 }
 
-/// Accumulates inline-eligible module callees whose tailcalls match their own return signature.
-pub fn xa_air_opt_h_inline_build_cands_loop(fns: Val, data_kinds: Val, rets_map: Val, acc: Val) -> Val {
+/// Internal loop accumulating inline-eligible callees using a pre-computed `dk-pack` vector.
+// local
+fn xa_air_opt_h_inline_build_cands_pack_loop(fns: Val, dk_pack: Val, rets_map: Val, acc: Val) -> Val {
     if fns.is_none() {
         acc
     } else {
         let fn_ = head(fns);
         let blks = xa_air_fn_blocks(fn_);
-        let ok = if al_truthy(&(xa_air_opt_h_inline_callee_ok_p(fn_, data_kinds))) {
+        let ok = if al_truthy(&(xa_air_opt_h_inline_callee_ok_pack_p(fn_, dk_pack))) {
             xa_air_opt_h_inline_tc_rets_match_p(blks, 0, blks.len(), xa_air_fn_rets(fn_), rets_map)
         } else {
             None
         };
         let nacc = (if al_truthy(&(ok)) { map_put(acc, xa_air_fn_name(fn_), fn_) } else { acc });
-        xa_air_opt_h_inline_build_cands_loop(tail(fns), data_kinds, rets_map, nacc)
+        xa_air_opt_h_inline_build_cands_pack_loop(tail(fns), dk_pack, rets_map, nacc)
+    }
+}
+
+/// Accumulates inline-eligible module callees whose tailcalls match their own return signature.
+pub fn xa_air_opt_h_inline_build_cands_loop(fns: Val, data_kinds: Val, rets_map: Val, acc: Val) -> Val {
+    if fns.is_none() {
+        acc
+    } else {
+        xa_air_opt_h_inline_build_cands_pack_loop(fns, xa_air_opt_sroa_inl_kinds_pack(data_kinds), rets_map, acc)
     }
 }
 
 /// Collects all module functions passing xa-air-opt-h-inline-callee-ok-p and tailcall return parity into a callee map.
 pub fn xa_air_opt_h_inline_build_cands(fns: Val, data_kinds: Val, acc: Val) -> Val {
-    xa_air_opt_h_inline_build_cands_loop(fns, data_kinds, xa_air_opt_h_inline_build_rets_map(fns, HashMap::new()), acc)
+    if fns.is_none() {
+        acc
+    } else {
+        xa_air_opt_h_inline_build_cands_pack_loop(fns, xa_air_opt_sroa_inl_kinds_pack(data_kinds), xa_air_opt_h_inline_build_rets_map(fns, HashMap::new()), acc)
+    }
 }
 
 /// Verifies that call-site argument count and SSA types exactly match the callee's entry parameters.
@@ -4226,7 +4248,7 @@ pub fn xa_air_opt_h_known_clo_local(funcs: Val) -> Val {
 
 /// Collects 2..4-return multi-value inline candidates for the post-IPA-ret-SROA inlining round.
 // local
-fn xa_air_opt_h_inline_mv_cands(fns: Val, data_kinds: Val, rets_map: Val, acc: Val) -> Val {
+fn xa_air_opt_h_inline_mv_cands(fns: Val, dk_pack: Val, rets_map: Val, acc: Val) -> Val {
     if fns.is_none() {
         acc
     } else {
@@ -4235,7 +4257,7 @@ fn xa_air_opt_h_inline_mv_cands(fns: Val, data_kinds: Val, rets_map: Val, acc: V
         let blks = xa_air_fn_blocks(fn_);
         let ok = if (nr >= 2) {
             if (nr <= 4) {
-                if al_truthy(&(xa_air_opt_h_inline_callee_ok_p(fn_, data_kinds))) {
+                if al_truthy(&(xa_air_opt_h_inline_callee_ok_pack_p(fn_, dk_pack))) {
                     xa_air_opt_h_inline_tc_rets_match_p(blks, 0, blks.len(), xa_air_fn_rets(fn_), rets_map)
                 } else {
                     None
@@ -4246,7 +4268,7 @@ fn xa_air_opt_h_inline_mv_cands(fns: Val, data_kinds: Val, rets_map: Val, acc: V
         } else {
             None
         };
-        xa_air_opt_h_inline_mv_cands(tail(fns), data_kinds, rets_map, (if al_truthy(&(ok)) { map_put(acc, xa_air_fn_name(fn_), fn_) } else { acc }))
+        xa_air_opt_h_inline_mv_cands(tail(fns), dk_pack, rets_map, (if al_truthy(&(ok)) { map_put(acc, xa_air_fn_name(fn_), fn_) } else { acc }))
     }
 }
 
@@ -4259,7 +4281,7 @@ fn xa_air_opt_h_inline_mv_post_fns(funcs: Val, data_kinds: Val) -> Val {
     } else {
         let dk = map_put(data_kinds, sym("keep-frames"), true);
         let rets_map = xa_air_opt_h_inline_build_rets_map(funcs, HashMap::new());
-        let cand_map = xa_air_opt_h_inline_mv_cands(funcs, dk, rets_map, HashMap::new());
+        let cand_map = xa_air_opt_h_inline_mv_cands(funcs, xa_air_opt_sroa_inl_kinds_pack(dk), rets_map, HashMap::new());
         if (cand_map.len() == 0) {
             funcs
         } else {

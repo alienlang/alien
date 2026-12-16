@@ -1601,10 +1601,15 @@ private func xaBeX64R1wBlkGuard(_ blk: Any?, _ blocks: Any?, _ blkidx: Any?, _ p
 }
 
 /// Precompute `xa-be-x64-r1w-blk-guard` for every block `0..nb-1` into a vector.
-private func xaBeX64R1wAllGuards(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ blkidx: Any?, _ pm0: Any?, _ ucm: Any?, _ vmap: Any?, _ locMap: Any?, _ acc: Any?) -> Any? {
+private func xaBeX64R1wAllGuards(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ blkidx: Any?, _ pm0: Any?, _ ucm: Any?, _ vmap: Any?, _ locMap: Any?, _ acc: Any?, _ hasG: Any?) -> Any? {
     if b >= nb {
-        return xaAirListToVec(reverse(acc))
+        if hasG != nil {
+            return xaAirListToVec(reverse(acc))
+        } else {
+            return nil
+        }
     } else {
+        let g = xaBeX64R1wBlkGuard(blocks[Int(b)], blocks, blkidx, pm0, ucm, vmap, locMap)
         return xaBeX64R1wAllGuards(
             blocks,
             b + 1,
@@ -1614,7 +1619,8 @@ private func xaBeX64R1wAllGuards(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ blkidx
             ucm,
             vmap,
             locMap,
-            (xaBeX64R1wBlkGuard(blocks[Int(b)], blocks, blkidx, pm0, ucm, vmap, locMap), acc)
+            (g, acc),
+            (hasG != nil || g != nil)
         )
     }
 }
@@ -1632,13 +1638,17 @@ private func xaBeX64R1wMapInter(_ ks: Any?, _ m1: Any?, _ m2: Any?, _ acc: Any?)
 
 /// Guard fact map holding along edge `src -> dst` given `g-in` (`bid -> guard-map`) and `guards`.
 private func xaBeX64R1wEdgeGuards(_ src: Any?, _ dst: Any?, _ gIn: Any?, _ guards: Any?) -> Any? {
-    let gb0 = gIn[src]
-    let gb = (gb0 == nil ? [:] : gb0)
-    let gd = guards[Int(src)]
-    if (gd != nil && dst == gd.0) {
-        return xaObjX64StrSet(gd.1, gb)
+    if guards == nil {
+        return [:]
     } else {
-        return gb
+        let gb0 = gIn[src]
+        let gb = (gb0 == nil ? [:] : gb0)
+        let gd = guards[Int(src)]
+        if (gd != nil && dst == gd.0) {
+            return xaObjX64StrSet(gd.1, gb)
+        } else {
+            return gb
+        }
     }
 }
 
@@ -1736,13 +1746,17 @@ private func xaBeX64R1wGfSeedHandlers(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ m
 
 /// Initialize `g-in` (block 0 and every handler -> `(map)`) and solve forward intersection guard flow.
 private func xaBeX64R1wGuardFlow(_ blocks: Any?, _ nb: Any?, _ blkidx: Any?, _ guards: Any?) -> Any? {
-    return xaBeX64R1wGuardFlowLoop(
-        blocks,
-        nb,
-        blkidx,
-        guards,
-        xaBeX64R1wGfSeedHandlers(blocks, 0, nb, [:].merging([0: [:]]) { _, new in new })
-    )
+    if guards == nil {
+        return [:]
+    } else {
+        return xaBeX64R1wGuardFlowLoop(
+            blocks,
+            nb,
+            blkidx,
+            guards,
+            xaBeX64R1wGfSeedHandlers(blocks, 0, nb, [:].merging([0: [:]]) { _, new in new })
+        )
+    }
 }
 
 /// True when `op` is `l.mul`/`l.mul.ovf` with an immediate multiple of 8 (proves `aux.fx = 1` in MIR `imul-rri`/`imul-rr`).
@@ -2516,11 +2530,11 @@ func xaBeX64R1wPtFix(_ blocks: Any?, _ nb: Any?, _ fn: Any?, _ vtm: Any?, _ tm: 
 func xaBeX64R1wParamRaFn(_ fn: Any?, _ mfn: Any?, _ vmap: Any?, _ ra: Any?, _ fnLblMap: Any?, _ ipraM: Any?) -> Any? {
     let blocks = xaAirFnBlocks(fn)
     let nb = xaAirVNblks(blocks)
-    if (nb == 0 || !((xaBeX64R1wPneedP(blocks, 0, nb, 0)) != nil)) {
+    if nb == 0 {
         return nil
     } else {
         let pm0 = xaBeX64R1wFixParams(xaAirFnParams(fn), [:])
-        if Int64(pm0.count) == 0 {
+        if (Int64(pm0.count) == 0 || !((xaBeX64R1wPneedP(blocks, 0, nb, 0)) != nil)) {
             return nil
         } else {
             let tm0 = xaBeX64R1wPtFix(blocks, nb, fn, pm0, [:])
@@ -2543,7 +2557,7 @@ func xaBeX64R1wParamRaFn(_ fn: Any?, _ mfn: Any?, _ vmap: Any?, _ ra: Any?, _ fn
                     xaBeX64R1wIncEdges(blocks, 0, nb, [:])
                 )
                 let immPm0 = (incM[xaAirBlkName(blocks[0])] == nil ? pm0 : [:])
-                let guards = xaBeX64R1wAllGuards(blocks, 0, nb, blkidx, immPm0, ucm, vmap, locMap, nil)
+                let guards = xaBeX64R1wAllGuards(blocks, 0, nb, blkidx, immPm0, ucm, vmap, locMap, nil, nil)
                 let gIn = xaBeX64R1wGuardFlow(blocks, nb, blkidx, guards)
                 let okV0 = xaBeX64R1wEntryVk1Vals(xaAirFnParams(fn), 0, [:])
                 let seed = xaBeX64R1wVk1SeedBlks(blocks, 0, nb, vmap, locMap, ipraM, okV0, [:])

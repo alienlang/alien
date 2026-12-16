@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 140 fns, 0 structs | 8 effectful]
+// [Alien pure view (go) | 142 fns, 0 structs | 8 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -4168,35 +4168,78 @@ func xaBeA64LeafClone(ir any, flbl any, cSym any, fixr any, nargs any, retTy any
 	return xaBeA64LeafCloneFp(ir, flbl, cSym, fixr, nargs, 0, retTy)
 }
 
+// Coalesce all `56`-bit pointer (`leaf-ptr56`/`leaf-rawptr56`) or `60`-bit unsigned (`u64`/`c-ptr`) AArch64 GPR args
+// into ONE `orr-r` chain (`x9`) + ONE `ubfm` + ONE `cbnz` (`first` = nil | single reg idx | `'many`).
+// local
+func xaBeA64LeafChkOrGrp(ps any, i any, ptr56P any, first any, slow any, acc any) any {
+	if (ps == nil) {
+		if (first == nil) {
+			return acc
+		} else if numberp(first) {
+			return alCons([]any{alSym("cbnz"), 9, slow}, alCons([]any{
+				alSym("ubfm"),
+				9,
+				first,
+				func() any { if alTruthy(ptr56P) { return 56 }; return 60 }(),
+				63,
+			}, acc))
+		} else {
+			return alCons([]any{alSym("cbnz"), 9, slow}, alCons([]any{alSym("ubfm"), 9, 9, func() any { if alTruthy(ptr56P) { return 56 }; return 60 }(), 63}, acc))
+		}
+	} else {
+		fty := xaBeX64ParamFty(alHead(ps))
+		if alEqual(fty, "f64") {
+			return xaBeA64LeafChkOrGrp(alTail(ps), i, ptr56P, first, slow, acc)
+		} else {
+			hit := func() any { if alTruthy(ptr56P) { return (alEqual(fty, "leaf-ptr56") || alEqual(fty, "leaf-rawptr56")) }; return (alEqual(fty, "u64") || alEqual(fty, "c-ptr")) }()
+			if (!alTruthy(hit)) {
+				return xaBeA64LeafChkOrGrp(alTail(ps), alWrap((i + 1)), ptr56P, first, slow, acc)
+			} else {
+				if (first == nil) {
+					return xaBeA64LeafChkOrGrp(alTail(ps), alWrap((i + 1)), ptr56P, i, slow, acc)
+				} else if numberp(first) {
+					return xaBeA64LeafChkOrGrp(
+						alTail(ps),
+						alWrap((i + 1)),
+						ptr56P,
+						alSym("many"),
+						slow,
+						alCons([]any{alSym("orr-r"), 9, first, i}, acc),
+					)
+				} else {
+					return xaBeA64LeafChkOrGrp(
+						alTail(ps),
+						alWrap((i + 1)),
+						ptr56P,
+						alSym("many"),
+						slow,
+						alCons([]any{alSym("orr-r"), 9, 9, i}, acc),
+					)
+				}
+			}
+		}
+	}
+}
+
 // Reject out-of-range integer/pointer args before touching any incoming C
 // register (`f64` params stay in `d0..d7` without advancing GPR index `i`).
 func xaBeA64LeafCheckArgs(ps any, i any, slow any, acc any) any {
+	a0 := xaBeA64LeafChkOrGrp(ps, i, true, nil, slow, acc)
+	a1 := xaBeA64LeafChkOrGrp(ps, i, nil, nil, slow, a0)
+	return xaBeA64LeafCheckI64(ps, i, slow, a1)
+}
+
+// local
+func xaBeA64LeafCheckI64(ps any, i any, slow any, acc any) any {
 	if (ps == nil) {
 		return acc
 	} else {
 		fty := xaBeX64ParamFty(alHead(ps))
 		if alEqual(fty, "f64") {
-			return xaBeA64LeafCheckArgs(alTail(ps), i, slow, acc)
+			return xaBeA64LeafCheckI64(alTail(ps), i, slow, acc)
 		} else {
-			a := func() any {
-				if (alEqual(fty, "i64") || alEqual(fty, "int")) {
-					return alCons([]any{alSym("bcond"), "ne", slow}, alCons([]any{alSym("cmp-r"), i, 9}, alCons([]any{alSym("sbfm"), 9, i, 0, 60}, acc)))
-				} else if (alEqual(fty, "u64") ||
-					alEqual(fty, "c-ptr") ||
-					alEqual(fty, "leaf-ptr56") ||
-					alEqual(fty, "leaf-rawptr56")) {
-					return alCons([]any{alSym("cbnz"), 9, slow}, alCons([]any{
-						alSym("ubfm"),
-						9,
-						i,
-						func() any { if (alEqual(fty, "leaf-ptr56") || alEqual(fty, "leaf-rawptr56")) { return 56 }; return 60 }(),
-						63,
-					}, acc))
-				} else {
-					return acc
-				}
-			}()
-			return xaBeA64LeafCheckArgs(alTail(ps), alWrap((i + 1)), slow, a)
+			a := func() any { if (alEqual(fty, "i64") || alEqual(fty, "int")) { return alCons([]any{alSym("bcond"), "ne", slow}, alCons([]any{alSym("cmp-r"), i, 9}, alCons([]any{alSym("sbfm"), 9, i, 0, 60}, acc))) }; return acc }()
+			return xaBeA64LeafCheckI64(alTail(ps), alWrap((i + 1)), slow, a)
 		}
 	}
 }

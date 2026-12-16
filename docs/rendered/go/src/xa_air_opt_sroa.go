@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 292 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 297 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -4679,36 +4679,153 @@ func xaAirOptSroaFn(fn any) any {
 	return xaAirOptSroaFnDk(fn, nil)
 }
 
-// Data-kind table for a multi-block inline candidate. An `-O2` (`loop-opt`) user callee is marked `rt-ok`, admitting
-// the boxing and checked-read slow paths of its inlined struct reads (`xa-air-opt-sroa-inl-rt-p`). It is also marked
-// `trap-ok`, so the AIR-H inliner clones its `trap` exits as the x86-64 M4b inliner does, when those exits are all
-// `cold` (typed-parameter unboxing), the callee returns a record it allocates (a constructor or wrapper whose record
-// SROA can then replace in the caller), or it is tiny (at most 40 instructions: a guarded struct consumer such as a
-// point sum). Larger callees with error exits stay out of line, so hot callers keep their inline budget. Generated
-// struct accessors and updaters (`__xa_sv` first parameter) keep their out-of-line cold error path, and runtime
-// routines (no `loop-opt`) keep the stricter rule.
+// True when `rn` is one of the compact read-only `bytes-*-at` runtime helpers eligible for AIR-H inlining.
+// local
+func xaAirSroaBytesRtNameP(rn any) any {
+	return alOr(
+		xaWordRtF64P(rn),
+		func() any {
+			return (alEqual(rn, "rt_b_bytes_u64_at") || alEqual(rn, "rt_b_bytes_i64_at"))
+		},
+	)
+}
+
+// True when `insts[i..n)` contains a `call.rt` to a compact read-only `bytes-*-at` helper.
+// local
+func xaAirSroaInstsBytesRtP(insts []any, i int64, n int64) any {
+	if (i >= n) {
+		return nil
+	} else {
+		ins := alVecRef(insts, i)
+		op0 := xaAirInstOp(ins)
+		op := func() any { if stringp(op0) { return op0 }; return alStr(op0) }()
+		if (alEqual(op, "call.rt") &&
+			alTruthy(xaAirSroaBytesRtNameP(xaAirVCalleeName(xaAirInstArgs(ins))))) {
+			return true
+		} else {
+			return xaAirSroaInstsBytesRtP(insts, alWrap((i + 1)), n)
+		}
+	}
+}
+
+// True when any block in `blocks[b..nb)` calls a compact read-only `bytes-*-at` helper.
+// local
+func xaAirSroaHasBytesRtP(blocks []any, b int64, nb int64) any {
+	if (b >= nb) {
+		return nil
+	} else {
+		iv := xaAirBlkInsts(alVecRef(blocks, b))
+		if alTruthy(xaAirSroaInstsBytesRtP(iv, 0, alLen(iv))) {
+			return true
+		} else {
+			return xaAirSroaHasBytesRtP(blocks, alWrap((b + 1)), nb)
+		}
+	}
+}
+
+// Pre-computed 6-slot `(vec dk dk-rt dk-rt-trap dk-mv dk-rt-mv dk-rt-trap-mv)` pack avoiding per-fn HAMT copies.
+func xaAirOptSroaInlKindsPack(dataKinds any) any {
+	d1 := alPut(dataKinds, alSym("rt-ok"), true)
+	d2 := alPut(d1, alSym("trap-ok"), true)
+	d3 := alPut(dataKinds, alSym("mv-rt"), true)
+	d4 := alPut(d1, alSym("mv-rt"), true)
+	d5 := alPut(d2, alSym("mv-rt"), true)
+	return []any{dataKinds, d1, d2, d3, d4, d5}
+}
+
+// Data-kind table for a multi-block inline candidate using pre-built `dk-pack`: checks `nb <= 7` and `ni <= 75` in
+// O(nb) before scanning for `bytes-*-at` calls, so oversized callees reject in O(1) without touching their instructions.
+func xaAirOptSroaInlKindsFast(fn any, dkPack any, mvP any) any {
+	off := func() any { if alTruthy(mvP) { return 3 }; return 0 }()
+	p0 := alHead(xaAirFnParams(fn))
+	attrs := xaAirFnAttrs(fn)
+	blocks := xaAirFnBlocks(fn)
+	nb := alLen(blocks)
+	if ((!(alTruthy(xaAirOptLicmTagP(attrs, "loop-opt")))) ||
+		(pairp(p0) &&
+			alEqual(func() any {
+				pn := xaAirVParamName(p0)
+				if stringp(pn) {
+					return pn
+				} else {
+					return alStr(pn)
+				}
+			}(), "__xa_sv"))) {
+		return alVecRef(dkPack, off)
+	} else {
+		szOk := ((nb <= 7) &&
+			(!(alTruthy(xaAirVHasAttrP(attrs, "opt-size")))) &&
+			(!(alTruthy(xaAirVHasAttrP(attrs, "wasm-compact")))))
+		ni := func() any { if alTruthy(szOk) { return xaAirOptHInlineCountInstsBlks(blocks, 0, nb, 0) }; return -1 }()
+		hasB := alAnd(
+			szOk,
+			func() any {
+				return alAnd((ni <= 75), func() any { return xaAirSroaHasBytesRtP(blocks, 0, nb) })
+			},
+		)
+		trapP := alOr(
+			xaAirSroaTrapsColdP(blocks, 0, nb),
+			func() any {
+				return alOr(
+					xaAirSroaReturnsFreshP(blocks, 0, nb),
+					func() any {
+						return (func() any { if (ni >= 0) { return ni }; return xaAirOptHInlineCountInstsBlks(blocks, 0, nb, 0) }() <= 40)
+					},
+				)
+			},
+		)
+		base := alVecRef(dkPack, alWrap((off + func() any { if alTruthy(trapP) { return 2 }; return 1 }())))
+		if alTruthy(hasB) {
+			return alPut(base, alSym("bytes-rt-ok"), true)
+		} else {
+			return base
+		}
+	}
+}
+
+// Single-candidate data-kind table avoiding 6-slot pack allocation for non-batched callers (SROA closure screening).
 func xaAirOptSroaInlKinds(fn any, dataKinds any) any {
 	p0 := alHead(xaAirFnParams(fn))
 	attrs := xaAirFnAttrs(fn)
 	blocks := xaAirFnBlocks(fn)
 	nb := alLen(blocks)
-	szP := alOr(
-		xaAirVHasAttrP(attrs, "opt-size"),
-		func() any {
-			return xaAirVHasAttrP(attrs, "wasm-compact")
-		},
-	)
 	if ((!(alTruthy(xaAirOptLicmTagP(attrs, "loop-opt")))) ||
-		(pairp(p0) && alEqual(alStr(xaAirVParamName(p0)), "__xa_sv"))) {
+		(pairp(p0) &&
+			alEqual(func() any {
+				pn := xaAirVParamName(p0)
+				if stringp(pn) {
+					return pn
+				} else {
+					return alStr(pn)
+				}
+			}(), "__xa_sv"))) {
 		return dataKinds
 	} else {
-		ni := xaAirOptHInlineCountInstsBlks(blocks, 0, nb, 0)
+		szOk := ((nb <= 7) &&
+			(!(alTruthy(xaAirVHasAttrP(attrs, "opt-size")))) &&
+			(!(alTruthy(xaAirVHasAttrP(attrs, "wasm-compact")))))
+		ni := func() any { if alTruthy(szOk) { return xaAirOptHInlineCountInstsBlks(blocks, 0, nb, 0) }; return -1 }()
+		hasB := alAnd(
+			szOk,
+			func() any {
+				return alAnd((ni <= 75), func() any { return xaAirSroaHasBytesRtP(blocks, 0, nb) })
+			},
+		)
+		trapP := alOr(
+			xaAirSroaTrapsColdP(blocks, 0, nb),
+			func() any {
+				return alOr(
+					xaAirSroaReturnsFreshP(blocks, 0, nb),
+					func() any {
+						return (func() any { if (ni >= 0) { return ni }; return xaAirOptHInlineCountInstsBlks(blocks, 0, nb, 0) }() <= 40)
+					},
+				)
+			},
+		)
 		d1 := alPut(dataKinds, alSym("rt-ok"), true)
-		d2 := func() any { if ((!alTruthy(szP)) && (nb <= 7) && (ni <= 75)) { return alPut(d1, alSym("bytes-rt-ok"), true) }; return d1 }()
-		if (alTruthy(xaAirSroaTrapsColdP(blocks, 0, nb)) ||
-			alTruthy(xaAirSroaReturnsFreshP(blocks, 0, nb)) ||
-			(ni <= 40)) {
-			return alPut(d2, alSym("trap-ok"), true)
+		d2 := func() any { if alTruthy(trapP) { return alPut(d1, alSym("trap-ok"), true) }; return d1 }()
+		if alTruthy(hasB) {
+			return alPut(d2, alSym("bytes-rt-ok"), true)
 		} else {
 			return d2
 		}
@@ -4771,12 +4888,7 @@ func xaAirOptSroaInlRtP(rtName any, dataKinds any) any {
 				alAnd(
 					(!(alGet(dataKinds, alSym("bytes-rt-ok")) == nil)),
 					func() any {
-						return alOr(
-							xaWordRtF64P(rtName),
-							func() any {
-								return (alEqual(rtName, "rt_b_bytes_u64_at") || alEqual(rtName, "rt_b_bytes_i64_at"))
-							},
-						)
+						return xaAirSroaBytesRtNameP(rtName)
 					},
 				),
 				func() any {

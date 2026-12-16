@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 175 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 178 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -3726,158 +3726,173 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Classifies a small leaf or bounded acyclic decision tree for inlining under the caller's growth budget. Pure
-/// (`caps == 0`) fast multi-value (`2..4` returns) DAGs get `<= 96` insts / `<= 28` blocks (other pure MV: `64` / `12`;
-/// impure MV: `160` / `28`), keeping `--opt-size`, `--wasm-compact`, and code size tightly bounded.
+/// Core body of `xa-air-opt-h-inline-callee-ok-p` shared by single-candidate and pre-packed batched callers.
+// local
+[[nodiscard]] AlVal xa_air_opt_h_inline_callee_ok_core(auto fn, auto dk_fn) {
+  const auto blocks = xa_air_fn_blocks(fn);
+  const auto nb = al_len(blocks);
+  const auto valtbl = xa_air_fn_valtbl(fn);
+  const auto nrets = xa_list_len(xa_air_fn_rets(fn));
+  const auto pure_p = al_equal(xa_air_fn_caps(fn), int64_t{0});
+  const auto compact_p = xa_air_v_has_attr_p(xa_air_fn_attrs(fn), "wasm-compact");
+  const auto size_p = al_or(
+    compact_p,
+    [&]() -> AlVal {
+      return xa_air_v_has_attr_p(xa_air_fn_attrs(fn), "opt-size");
+    }
+  );
+  const auto mv_fast = al_and(
+    pure_p,
+    [&]() -> AlVal {
+      return ((nrets > int64_t{1}) && xa_air_opt_h_mv_no_heavy_p(blocks, int64_t{0}, nb));
+    }
+  );
+  const auto max_insts = [&]() -> AlVal {
+    if (al_truthy(compact_p)) {
+      return int64_t{10};
+    } else if (al_truthy(size_p)) {
+      return int64_t{12};
+    } else if (al_truthy(pure_p)) {
+      if (nrets > int64_t{1}) {
+        if (al_truthy(mv_fast)) {
+          return int64_t{96};
+        } else {
+          return int64_t{64};
+        }
+      } else {
+        return int64_t{720};
+      }
+    } else if (nrets > int64_t{1}) {
+      return int64_t{160};
+    } else {
+      return int64_t{180};
+    }
+  }();
+  if (nb == int64_t{1}) {
+    const auto blk0 = al_at_c<0>(blocks);
+    const auto insts = xa_air_blk_insts(blk0);
+    const auto term = xa_air_blk_term(blk0);
+    return al_and(
+      (!(al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(blk0), "handler")))),
+      [&]() -> AlVal {
+        return al_and(
+          (al_len(insts) <= [&]() -> AlVal {
+            if (al_truthy(compact_p)) {
+              return int64_t{10};
+            } else if (al_truthy(size_p)) {
+              return int64_t{12};
+            } else if (al_truthy(pure_p)) {
+              return int64_t{120};
+            } else {
+              return int64_t{40};
+            }
+          }()),
+          [&]() -> AlVal {
+            return al_and(
+              xa_air_opt_h_inline_term_ok_p(term, nrets, dk_fn, nullptr, xa_air_fn_name(fn)),
+              [&]() -> AlVal {
+                return al_and(
+                  (xa_list_len(xa_air_blk_params(blk0)) == xa_list_len(xa_air_fn_params(fn))),
+                  [&]() -> AlVal {
+                    return al_and(
+                      xa_air_opt_h_inline_params_ok_p(xa_air_fn_params(fn), valtbl),
+                      [&]() -> AlVal {
+                        return xa_air_opt_h_inline_insts_ok_p(
+                          insts,
+                          int64_t{0},
+                          al_len(insts),
+                          valtbl,
+                          dk_fn,
+                          nullptr,
+                          xa_air_fn_name(fn)
+                        );
+                      }
+                    );
+                  }
+                );
+              }
+            );
+          }
+        );
+      }
+    );
+  } else if ((!(al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(fn), "opt-size")))) &&
+    (nb >= int64_t{2}) &&
+    (nrets <= int64_t{4}) &&
+    al_truthy([&]() -> AlVal {
+      if (al_truthy(compact_p)) {
+        return (nb <= int64_t{3});
+      } else if (al_truthy(pure_p)) {
+        return (nb <= [&]() -> AlVal {
+          if (nrets > int64_t{1}) {
+            if (al_truthy(mv_fast)) {
+              return int64_t{28};
+            } else {
+              return int64_t{12};
+            }
+          } else {
+            return int64_t{360};
+          }
+        }());
+      } else {
+        return (nb <= ((nrets > int64_t{1}) ? int64_t{28} : int64_t{36}));
+      }
+    }())) {
+    const auto blk0 = al_at_c<0>(blocks);
+    const auto blkidx = xa_air_fn_blkidx(fn);
+    return al_and(
+      (xa_list_len(xa_air_blk_params(blk0)) == xa_list_len(xa_air_fn_params(fn))),
+      [&]() -> AlVal {
+        return al_and(
+          xa_air_opt_h_inline_multi_blks_ok_p(
+            blocks,
+            int64_t{0},
+            nb,
+            nrets,
+            valtbl,
+            blkidx,
+            dk_fn,
+            int64_t{0},
+            int64_t{0},
+            max_insts,
+            xa_air_fn_name(fn)
+          ),
+          [&]() -> AlVal {
+            return xa_air_opt_h_inline_acyclic_p(blocks, blkidx);
+          }
+        );
+      }
+    );
+  } else {
+    return nullptr;
+  }
+}
+
+/// Classifies a single inline candidate directly without allocating a 6-slot `dk-pack` vector.
 [[nodiscard]] AlVal xa_air_opt_h_inline_callee_ok_p(auto fn, auto data_kinds) {
   if (al_truthy(xa_air_opt_h_inline_fn_forbidden_attr_p(fn))) {
     return nullptr;
   } else {
-    const auto blocks = xa_air_fn_blocks(fn);
-    const auto nb = al_len(blocks);
-    const auto valtbl = xa_air_fn_valtbl(fn);
     const auto nrets = xa_list_len(xa_air_fn_rets(fn));
-    const auto pure_p = al_equal(xa_air_fn_caps(fn), int64_t{0});
-    const auto compact_p = xa_air_v_has_attr_p(xa_air_fn_attrs(fn), "wasm-compact");
-    const auto size_p = al_or(
-      compact_p,
-      [&]() -> AlVal {
-        return xa_air_v_has_attr_p(xa_air_fn_attrs(fn), "opt-size");
-      }
+    const auto d0 = xa_air_opt_sroa_inl_kinds(fn, data_kinds);
+    const auto dk_fn = al_if((nrets > int64_t{1}), [&]() { return al_put(d0, al_sym("mv-rt"), true); }, [&]() { return d0; });
+    return xa_air_opt_h_inline_callee_ok_core(fn, dk_fn);
+  }
+}
+
+/// Packed-`dk-pack` twin of `xa-air-opt-h-inline-callee-ok-p` avoiding per-function `data-kinds` HAMT path copies.
+[[nodiscard]] AlVal xa_air_opt_h_inline_callee_ok_pack_p(auto fn, auto dk_pack) {
+  if (al_truthy(xa_air_opt_h_inline_fn_forbidden_attr_p(fn))) {
+    return nullptr;
+  } else {
+    return xa_air_opt_h_inline_callee_ok_core(
+      fn,
+      xa_air_opt_sroa_inl_kinds_fast(
+        fn,
+        dk_pack,
+        (xa_list_len(xa_air_fn_rets(fn)) > int64_t{1})
+      )
     );
-    const auto mv_fast = al_and(
-      pure_p,
-      [&]() -> AlVal {
-        return ((nrets > int64_t{1}) && xa_air_opt_h_mv_no_heavy_p(blocks, int64_t{0}, nb));
-      }
-    );
-    const auto max_insts = [&]() -> AlVal {
-      if (al_truthy(compact_p)) {
-        return int64_t{10};
-      } else if (al_truthy(size_p)) {
-        return int64_t{12};
-      } else if (al_truthy(pure_p)) {
-        if (nrets > int64_t{1}) {
-          if (al_truthy(mv_fast)) {
-            return int64_t{96};
-          } else {
-            return int64_t{64};
-          }
-        } else {
-          return int64_t{720};
-        }
-      } else if (nrets > int64_t{1}) {
-        return int64_t{160};
-      } else {
-        return int64_t{180};
-      }
-    }();
-    const auto dk_fn = [&]() -> AlVal {
-      const auto d0 = xa_air_opt_sroa_inl_kinds(fn, data_kinds);
-      if (nrets > int64_t{1}) {
-        return al_put(d0, al_sym("mv-rt"), true);
-      } else {
-        return d0;
-      }
-    }();
-    if (nb == int64_t{1}) {
-      const auto blk0 = al_at_c<0>(blocks);
-      const auto insts = xa_air_blk_insts(blk0);
-      const auto term = xa_air_blk_term(blk0);
-      return al_and(
-        (!(al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(blk0), "handler")))),
-        [&]() -> AlVal {
-          return al_and(
-            (al_len(insts) <= [&]() -> AlVal {
-              if (al_truthy(compact_p)) {
-                return int64_t{10};
-              } else if (al_truthy(size_p)) {
-                return int64_t{12};
-              } else if (al_truthy(pure_p)) {
-                return int64_t{120};
-              } else {
-                return int64_t{40};
-              }
-            }()),
-            [&]() -> AlVal {
-              return al_and(
-                xa_air_opt_h_inline_term_ok_p(term, nrets, dk_fn, nullptr, xa_air_fn_name(fn)),
-                [&]() -> AlVal {
-                  return al_and(
-                    (xa_list_len(xa_air_blk_params(blk0)) == xa_list_len(xa_air_fn_params(fn))),
-                    [&]() -> AlVal {
-                      return al_and(
-                        xa_air_opt_h_inline_params_ok_p(xa_air_fn_params(fn), valtbl),
-                        [&]() -> AlVal {
-                          return xa_air_opt_h_inline_insts_ok_p(
-                            insts,
-                            int64_t{0},
-                            al_len(insts),
-                            valtbl,
-                            dk_fn,
-                            nullptr,
-                            xa_air_fn_name(fn)
-                          );
-                        }
-                      );
-                    }
-                  );
-                }
-              );
-            }
-          );
-        }
-      );
-    } else if ((!(al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(fn), "opt-size")))) &&
-      (nb >= int64_t{2}) &&
-      (nrets <= int64_t{4}) &&
-      al_truthy([&]() -> AlVal {
-        if (al_truthy(compact_p)) {
-          return (nb <= int64_t{3});
-        } else if (al_truthy(pure_p)) {
-          return (nb <= [&]() -> AlVal {
-            if (nrets > int64_t{1}) {
-              if (al_truthy(mv_fast)) {
-                return int64_t{28};
-              } else {
-                return int64_t{12};
-              }
-            } else {
-              return int64_t{360};
-            }
-          }());
-        } else {
-          return (nb <= ((nrets > int64_t{1}) ? int64_t{28} : int64_t{36}));
-        }
-      }())) {
-      const auto blk0 = al_at_c<0>(blocks);
-      const auto blkidx = xa_air_fn_blkidx(fn);
-      return al_and(
-        (xa_list_len(xa_air_blk_params(blk0)) == xa_list_len(xa_air_fn_params(fn))),
-        [&]() -> AlVal {
-          return al_and(
-            xa_air_opt_h_inline_multi_blks_ok_p(
-              blocks,
-              int64_t{0},
-              nb,
-              nrets,
-              valtbl,
-              blkidx,
-              dk_fn,
-              int64_t{0},
-              int64_t{0},
-              max_insts,
-              xa_air_fn_name(fn)
-            ),
-            [&]() -> AlVal {
-              return xa_air_opt_h_inline_acyclic_p(blocks, blkidx);
-            }
-          );
-        }
-      );
-    } else {
-      return nullptr;
-    }
   }
 }
 
@@ -3935,15 +3950,16 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Accumulates inline-eligible module callees whose tailcalls match their own return signature.
-[[nodiscard]] AlVal xa_air_opt_h_inline_build_cands_loop(auto fns, auto data_kinds, auto rets_map, auto acc) {
+/// Internal loop accumulating inline-eligible callees using a pre-computed `dk-pack` vector.
+// local
+[[nodiscard]] AlVal xa_air_opt_h_inline_build_cands_pack_loop(auto fns, auto dk_pack, auto rets_map, auto acc) {
   if (al_is_null(fns)) {
     return acc;
   } else {
     const auto fn = al_head(fns);
     const auto blks = xa_air_fn_blocks(fn);
     const auto ok = al_and(
-      xa_air_opt_h_inline_callee_ok_p(fn, data_kinds),
+      xa_air_opt_h_inline_callee_ok_pack_p(fn, dk_pack),
       [&]() -> AlVal {
         return xa_air_opt_h_inline_tc_rets_match_p(
           blks,
@@ -3955,18 +3971,36 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       }
     );
     const auto nacc = al_if(al_truthy(ok), [&]() { return al_put(acc, xa_air_fn_name(fn), fn); }, [&]() { return acc; });
-    return xa_air_opt_h_inline_build_cands_loop(al_tail(fns), data_kinds, rets_map, nacc);
+    return xa_air_opt_h_inline_build_cands_pack_loop(al_tail(fns), dk_pack, rets_map, nacc);
+  }
+}
+
+/// Accumulates inline-eligible module callees whose tailcalls match their own return signature.
+[[nodiscard]] AlVal xa_air_opt_h_inline_build_cands_loop(auto fns, auto data_kinds, auto rets_map, auto acc) {
+  if (al_is_null(fns)) {
+    return acc;
+  } else {
+    return xa_air_opt_h_inline_build_cands_pack_loop(
+      fns,
+      xa_air_opt_sroa_inl_kinds_pack(data_kinds),
+      rets_map,
+      acc
+    );
   }
 }
 
 /// Collects all module functions passing xa-air-opt-h-inline-callee-ok-p and tailcall return parity into a callee map.
 [[nodiscard]] AlVal xa_air_opt_h_inline_build_cands(auto fns, auto data_kinds, auto acc) {
-  return xa_air_opt_h_inline_build_cands_loop(
-    fns,
-    data_kinds,
-    xa_air_opt_h_inline_build_rets_map(fns, AlMap{}),
-    acc
-  );
+  if (al_is_null(fns)) {
+    return acc;
+  } else {
+    return xa_air_opt_h_inline_build_cands_pack_loop(
+      fns,
+      xa_air_opt_sroa_inl_kinds_pack(data_kinds),
+      xa_air_opt_h_inline_build_rets_map(fns, AlMap{}),
+      acc
+    );
+  }
 }
 
 /// Verifies that call-site argument count and SSA types exactly match the callee's entry parameters.
@@ -6126,7 +6160,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Collects 2..4-return multi-value inline candidates for the post-IPA-ret-SROA inlining round.
 // local
-[[nodiscard]] AlVal xa_air_opt_h_inline_mv_cands(auto fns, auto data_kinds, auto rets_map, auto acc) {
+[[nodiscard]] AlVal xa_air_opt_h_inline_mv_cands(auto fns, auto dk_pack, auto rets_map, auto acc) {
   if (al_is_null(fns)) {
     return acc;
   } else {
@@ -6140,7 +6174,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
           (nr <= int64_t{4}),
           [&]() -> AlVal {
             return al_and(
-              xa_air_opt_h_inline_callee_ok_p(fn, data_kinds),
+              xa_air_opt_h_inline_callee_ok_pack_p(fn, dk_pack),
               [&]() -> AlVal {
                 return xa_air_opt_h_inline_tc_rets_match_p(
                   blks,
@@ -6157,7 +6191,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     );
     return xa_air_opt_h_inline_mv_cands(
       al_tail(fns),
-      data_kinds,
+      dk_pack,
       rets_map,
       al_if(al_truthy(ok), [&]() { return al_put(acc, xa_air_fn_name(fn), fn); }, [&]() { return acc; })
     );
@@ -6173,7 +6207,12 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   } else {
     const auto dk = al_put(data_kinds, al_sym("keep-frames"), true);
     const auto rets_map = xa_air_opt_h_inline_build_rets_map(funcs, AlMap{});
-    const auto cand_map = xa_air_opt_h_inline_mv_cands(funcs, dk, rets_map, AlMap{});
+    const auto cand_map = xa_air_opt_h_inline_mv_cands(
+      funcs,
+      xa_air_opt_sroa_inl_kinds_pack(dk),
+      rets_map,
+      AlMap{}
+    );
     if (al_len(cand_map) == int64_t{0}) {
       return funcs;
     } else {

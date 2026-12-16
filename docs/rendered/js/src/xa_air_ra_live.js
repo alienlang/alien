@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 234 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 235 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -4416,24 +4416,49 @@ function xaAirRaLxRelocFixed(fi, rs, s, cx, active, pm, used) {
   }
 }
 
-/** Runs post-scan edge-copy recoalescing when eviction did not run, using only already-used registers. */
+/**
+ * Runs post-scan edge-copy recoalescing when eviction did not run, using only already-used registers.
+ * Zero-alloc pre-check: true iff `ivs` has at least one non-fixed, non-croot, register-allocated interval with an edge copy.
+ */
+// local
+/** @returns {boolean} */
+function xaAirRaRecoalHasCandP(ivs, locMap) {
+  if ((ivs === null)) {
+    return null;
+  } else {
+    const iv = head(ivs);
+    if ((((!(xaAirRaIvEin(iv) === null)) || (!(xaAirRaIvEout(iv) === null))) &&
+      (al_vec_ref(iv, 2n) >= 0n) &&
+      (al_vec_ref(iv, 6n) === null) &&
+      (xaAirRaIvCroot(iv) === null) &&
+      stringp((locMap.get(al_vec_ref(iv, 0n)) ?? null)))) {
+      return true;
+    } else {
+      return xaAirRaRecoalHasCandP(tail(ivs), locMap);
+    }
+  }
+}
+
 function xaAirRaLxRecoalOnly(sortedIvs, cx, st) {
-  const n = al_len(al_vec_ref(cx, 4n));
-  const occ = xaAirRaLxRefillOcc(
-    sortedIvs,
-    al_vec_ref(st, 0n),
-    al_vec_ref(cx, 5n),
-    xaAirListToVec(xaAirW13bNNils(n, null))
-  );
-  const lm1 = xaAirRaLxRecoalLoop(sortedIvs, cx, al_vec_ref(st, 0n), occ, al_vec_ref(st, 4n));
-  return [
-    lm1,
-    al_vec_ref(st, 1n),
-    al_vec_ref(st, 2n),
-    al_vec_ref(st, 3n),
-    al_vec_ref(st, 4n),
-    al_vec_ref(st, 5n)
-  ];
+  const ecw = ((al_len(cx) > 14n) ? al_vec_ref(cx, 14n) : null);
+  const lm0 = al_vec_ref(st, 0n);
+  if (((ecw === null) ||
+    (al_len(ecw) === 0n) ||
+    (!(al_truthy(xaAirRaRecoalHasCandP(sortedIvs, lm0)))))) {
+    return st;
+  } else {
+    const n = al_len(al_vec_ref(cx, 4n));
+    const occ = xaAirRaLxRefillOcc(sortedIvs, lm0, al_vec_ref(cx, 5n), xaAirListToVec(xaAirW13bNNils(n, null)));
+    const lm1 = xaAirRaLxRecoalLoop(sortedIvs, cx, lm0, occ, al_vec_ref(st, 4n));
+    return [
+      lm1,
+      al_vec_ref(st, 1n),
+      al_vec_ref(st, 2n),
+      al_vec_ref(st, 3n),
+      al_vec_ref(st, 4n),
+      al_vec_ref(st, 5n)
+    ];
+  }
 }
 
 /** Prepends the intervals of untried refill pairs to the remaining-spill list `rem`. */

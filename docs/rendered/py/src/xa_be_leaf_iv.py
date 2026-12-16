@@ -1607,9 +1607,9 @@ def xa_be_leaf_iv_ro_load(st, env, cfg, op, dty, as_):
         elif (al_eq(k, sym("vec")) and
             al_equal(dty, "val") and
             (off >= 11) and
-            al_num_eq((al_wrap((off - 11)) & 7), 0) and
-            ((al_wrap((off - 11)) >> 3) < nth(1, re))):
-            return xa_be_leaf_iv_const((8 * nth((al_wrap((off - 11)) >> 3), nth(4, re))))
+            (off < (11 + (8 * nth(1, re)))) and
+            al_num_eq(((off - 11) & 7), 0)):
+            return xa_be_leaf_iv_const((8 * nth(((off - 11) >> 3), nth(4, re))))
         else:
             return None
     elif (al_equal(op, "l.loadx") and

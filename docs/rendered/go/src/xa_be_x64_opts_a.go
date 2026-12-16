@@ -4177,7 +4177,13 @@ func xaBeX64XsPeep(ir any, fr any, hasFpGetP any, safeSlotMin any) any {
 				return xaBeX64XsBwd(reverse(f), 65535, nil, nil)
 			}
 		}()
-		return xaBeX64XsDepBreak(xaBeX64FcmpBrOpt(s1, nil), nil, nil)
+		pm := xaBeX64XsPostMask(s1, 0)
+		s2 := func() any { if ((pm & 1) == 0) { return s1 }; return xaBeX64FcmpBrOpt(s1, nil) }()
+		if ((pm & 2) == 0) {
+			return s2
+		} else {
+			return xaBeX64XsDepBreak(s2, nil, nil)
+		}
 	}
 }
 

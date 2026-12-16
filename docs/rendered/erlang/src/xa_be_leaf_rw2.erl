@@ -5013,9 +5013,13 @@ xa_be_leaf_rw_r5u64a_one_sl(Ref, Cm, Kind, _Hn, CallI, Jp, A, B, Ex, _Hb) ->
                                 ),
                                 Okb = xa_be_leaf_rb_mk(Okn, nil, al_cons(Ni_2, Post), xa_be_leaf_rb_term(Hb), nil),
                                 Blb = xa_be_leaf_rb_mk(Bln, nil, nil, xa_be_leaf_rw_bail_term(), ["cold"]),
-                                R2 = xa_be_leaf_rw_log(
-                                    xa_be_leaf_rw_add_blk(xa_be_leaf_rw_add_blk(R1, Hn, Okb), Okn, Blb),
-                                    [r9g, Hn, Okn, Bln, Jp]
+                                R2 = xa_be_leaf_rw_excl_split(
+                                    xa_be_leaf_rw_log(
+                                        xa_be_leaf_rw_add_blk(xa_be_leaf_rw_add_blk(R1, Hn, Okb), Okn, Blb),
+                                        [r9g, Hn, Okn, Bln, Jp]
+                                    ),
+                                    Hn,
+                                    Okn
                                 ),
                                 xa_be_leaf_rw_log(
                                     xa_be_leaf_rw_log(R2, [r5u64a, Okn, Jp, "call.rt"]),

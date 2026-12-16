@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 144 fns, 0 structs | 2 effectful]
+// [Alien pure view (go) | 145 fns, 0 structs | 2 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1436,7 +1436,40 @@ func xaBeX64LeafCntI64(params any, n any) any {
 }
 
 // Range-check integer/pointer arguments into `r11` without modifying any C argument GPR or XMM register.
+// Coalesce all `56`-bit pointer (`leaf-ptr56`/`leaf-rawptr56`) or `60`-bit unsigned (`u64`/`c-ptr`) register args
+// into ONE `mov/or` chain in `rax` followed by ONE `shr rax, 56|60; or r11, rax` (works on both SysV and Win64
+// using only `rax`, saving 10 B + 1 branch per additional pointer/u64 parameter).
+// local
+func xaBeX64LeafChkOrGrp(params any, pos any, gi any, win64P any, ptr56P any, seen any, acc any) any {
+	if (params == nil) {
+		if alTruthy(seen) {
+			return alCons([]any{25, 11, 0}, alCons([]any{35, 0, func() any { if alTruthy(ptr56P) { return 56 }; return 60 }()}, acc))
+		} else {
+			return acc
+		}
+	} else {
+		fty := xaBeX64ParamFty(alHead(params))
+		if alEqual(fty, "f64") {
+			return xaBeX64LeafChkOrGrp(alTail(params), alWrap((pos + 1)), gi, win64P, ptr56P, seen, acc)
+		} else {
+			reg := func() any { if alTruthy(win64P) { return nth(pos, []any{1, 2, 8, 9}) }; return nth(gi, []any{7, 6, 2, 1, 8, 9}) }()
+			hit := func() any { if alTruthy(ptr56P) { return (alEqual(fty, "leaf-ptr56") || alEqual(fty, "leaf-rawptr56")) }; return (alEqual(fty, "u64") || alEqual(fty, "c-ptr")) }()
+			a1 := func() any { if alTruthy(hit) { return func() any { if alTruthy(seen) { return alCons([]any{25, 0, reg}, acc) }; return alCons([]any{1, 0, reg}, acc) }() }; return acc }()
+			return xaBeX64LeafChkOrGrp(
+				alTail(params),
+				alWrap((pos + 1)),
+				alWrap((gi + 1)),
+				win64P,
+				ptr56P,
+				alOr(seen, func() any { return hit }),
+				a1,
+			)
+		}
+	}
+}
+
 // On Win64, slot `pos` is in `(rcx rdx r8 r9)`; on SysV, integer slot `gi` is in `(rdi rsi rdx rcx r8 r9)`.
+// Checks only `i64`/`int` signed 61-bit args (`ptr56` and `u64`/`c-ptr` groups are coalesced upfront by `chk-or-grp`).
 func xaBeX64LeafChkLoopTd(params any, pos any, gi any, win64P any, useBias any, acc any) any {
 	if (params == nil) {
 		return acc
@@ -1473,26 +1506,6 @@ func xaBeX64LeafChkLoopTd(params any, pos any, gi any, win64P any, useBias any, 
 					win64P,
 					useBias,
 					__th_6,
-				)
-			} else if (alEqual(fty, "u64") ||
-				alEqual(fty, "c-ptr") ||
-				alEqual(fty, "leaf-ptr56") ||
-				alEqual(fty, "leaf-rawptr56")) {
-				__th_1 := acc
-				__th_2 := alCons([]any{1, 0, reg}, __th_1)
-				__th_3 := alCons([]any{
-					35,
-					0,
-					func() any { if (alEqual(fty, "leaf-ptr56") || alEqual(fty, "leaf-rawptr56")) { return 56 }; return 60 }(),
-				}, __th_2)
-				__th_4 := alCons([]any{25, 11, 0}, __th_3)
-				return xaBeX64LeafChkLoopTd(
-					alTail(params),
-					alWrap((pos + 1)),
-					alWrap((gi + 1)),
-					win64P,
-					useBias,
-					__th_4,
 				)
 			} else {
 				return xaBeX64LeafChkLoopTd(alTail(params), alWrap((pos + 1)), alWrap((gi + 1)), win64P, useBias, acc)
@@ -1533,16 +1546,6 @@ func xaBeX64LeafChkI64OrLoop(params any, gi any, seenI64 any, acc any) any {
 			if (alEqual(fty, "i64") || alEqual(fty, "int")) {
 				a1 := func() any { if alTruthy(seenI64) { return alCons([]any{25, 0, 9}, alCons([]any{148, 9, reg, 10, 0, 0}, acc)) }; return alCons([]any{148, 0, reg, 10, 0, 0}, acc) }()
 				return xaBeX64LeafChkI64OrLoop(alTail(params), alWrap((gi + 1)), true, a1)
-			} else if (alEqual(fty, "u64") ||
-				alEqual(fty, "c-ptr") ||
-				alEqual(fty, "leaf-ptr56") ||
-				alEqual(fty, "leaf-rawptr56")) {
-				a1 := alCons([]any{25, 11, 9}, alCons([]any{
-					35,
-					9,
-					func() any { if (alEqual(fty, "leaf-ptr56") || alEqual(fty, "leaf-rawptr56")) { return 56 }; return 60 }(),
-				}, alCons([]any{1, 9, reg}, acc)))
-				return xaBeX64LeafChkI64OrLoop(alTail(params), alWrap((gi + 1)), seenI64, a1)
 			} else {
 				return xaBeX64LeafChkI64OrLoop(alTail(params), alWrap((gi + 1)), seenI64, acc)
 			}
@@ -1596,11 +1599,14 @@ func xaBeX64LeafNnTestRax(params any, gi any, seen any, acc any) any {
 	}
 }
 
-// Emit target-aware 61-bit range checks for all integer/pointer params onto reversed accumulator `acc`.
+// Emit target-aware 61-bit range checks for all integer/pointer params onto reversed accumulator `acc`:
+// coalesces all `ptr56` args into 1 shift+branch and all `u64`/`c-ptr` args into 1 shift+branch before `i64`/`int`.
 func xaBeX64LeafChkArgsTd(params any, win64P any, acc any) any {
+	aP := xaBeX64LeafChkOrGrp(params, 0, 0, win64P, true, nil, acc)
+	aU := xaBeX64LeafChkOrGrp(params, 0, 0, win64P, nil, nil, aP)
 	ni64 := xaBeX64LeafCntI64(params, 0)
 	useBias := (ni64 >= 2)
-	a0 := func() any { if alTruthy(useBias) { return alCons([]any{4, 10, 1152921504606846976}, acc) }; return acc }()
+	a0 := func() any { if alTruthy(useBias) { return alCons([]any{4, 10, 1152921504606846976}, aU) }; return aU }()
 	if (alTruthy(useBias) && (!alTruthy(win64P)) && (xaBeX64LeafCntGpr(params, 0) <= 5)) {
 		return xaBeX64LeafChkI64OrLoop(params, 0, nil, a0)
 	} else {

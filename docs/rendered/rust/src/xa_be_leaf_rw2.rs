@@ -4523,9 +4523,13 @@ pub fn xa_be_leaf_rw_r5u64a_one_sl(ref_: Val, cm: Val, kind: Val, _hn: Val, call
                 );
                 let okb = xa_be_leaf_rb_mk(okn, None, cons(ni, post), xa_be_leaf_rb_term(hb), None);
                 let blb = xa_be_leaf_rb_mk(bln, None, None, xa_be_leaf_rw_bail_term(), vec!["cold"]);
-                let r2 = xa_be_leaf_rw_log(
-                    xa_be_leaf_rw_add_blk(xa_be_leaf_rw_add_blk(r1, hn, okb), okn, blb),
-                    vec![sym("r9g"), hn, okn, bln, jp]
+                let r2 = xa_be_leaf_rw_excl_split(
+                    xa_be_leaf_rw_log(
+                        xa_be_leaf_rw_add_blk(xa_be_leaf_rw_add_blk(r1, hn, okb), okn, blb),
+                        vec![sym("r9g"), hn, okn, bln, jp]
+                    ),
+                    hn,
+                    okn
                 );
                 xa_be_leaf_rw_log(
                     xa_be_leaf_rw_log(r2, vec![sym("r5u64a"), okn, jp, "call.rt"]),

@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 292 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 297 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -5855,36 +5855,163 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   return xa_air_opt_sroa_fn_dk(fn, nullptr);
 }
 
-/// Data-kind table for a multi-block inline candidate. An `-O2` (`loop-opt`) user callee is marked `rt-ok`, admitting
-/// the boxing and checked-read slow paths of its inlined struct reads (`xa-air-opt-sroa-inl-rt-p`). It is also marked
-/// `trap-ok`, so the AIR-H inliner clones its `trap` exits as the x86-64 M4b inliner does, when those exits are all
-/// `cold` (typed-parameter unboxing), the callee returns a record it allocates (a constructor or wrapper whose record
-/// SROA can then replace in the caller), or it is tiny (at most 40 instructions: a guarded struct consumer such as a
-/// point sum). Larger callees with error exits stay out of line, so hot callers keep their inline budget. Generated
-/// struct accessors and updaters (`__xa_sv` first parameter) keep their out-of-line cold error path, and runtime
-/// routines (no `loop-opt`) keep the stricter rule.
+/// True when `rn` is one of the compact read-only `bytes-*-at` runtime helpers eligible for AIR-H inlining.
+// local
+[[nodiscard]] AlVal xa_air_sroa_bytes_rt_name_p(auto rn) {
+  return al_or(
+    xa_word_rt_f64_p(rn),
+    [&]() -> AlVal {
+      return (al_equal(rn, "rt_b_bytes_u64_at") || al_equal(rn, "rt_b_bytes_i64_at"));
+    }
+  );
+}
+
+/// True when `insts[i..n)` contains a `call.rt` to a compact read-only `bytes-*-at` helper.
+// local
+[[nodiscard]] AlVal xa_air_sroa_insts_bytes_rt_p(std::vector<AlVal> insts, int64_t i, int64_t n) {
+  if (i >= n) {
+    return nullptr;
+  } else {
+    const auto ins = al_vec_ref(insts, i);
+    const auto op0 = xa_air_inst_op(ins);
+    const auto op = al_if(al_is_str(op0), [&]() { return op0; }, [&]() { return al_str(op0); });
+    if (al_equal(op, "call.rt") &&
+      al_truthy(xa_air_sroa_bytes_rt_name_p(xa_air_v_callee_name(xa_air_inst_args(ins))))) {
+      return true;
+    } else {
+      return xa_air_sroa_insts_bytes_rt_p(insts, al_fx_add(i, int64_t{1}), n);
+    }
+  }
+}
+
+/// True when any block in `blocks[b..nb)` calls a compact read-only `bytes-*-at` helper.
+// local
+[[nodiscard]] AlVal xa_air_sroa_has_bytes_rt_p(std::vector<AlVal> blocks, int64_t b, int64_t nb) {
+  if (b >= nb) {
+    return nullptr;
+  } else {
+    const auto iv = xa_air_blk_insts(al_vec_ref(blocks, b));
+    if (al_truthy(xa_air_sroa_insts_bytes_rt_p(iv, int64_t{0}, al_len(iv)))) {
+      return true;
+    } else {
+      return xa_air_sroa_has_bytes_rt_p(blocks, al_fx_add(b, int64_t{1}), nb);
+    }
+  }
+}
+
+/// Pre-computed 6-slot `(vec dk dk-rt dk-rt-trap dk-mv dk-rt-mv dk-rt-trap-mv)` pack avoiding per-fn HAMT copies.
+[[nodiscard]] AlVal xa_air_opt_sroa_inl_kinds_pack(auto data_kinds) {
+  const auto d1 = al_put(data_kinds, al_sym("rt-ok"), true);
+  const auto d2 = al_put(d1, al_sym("trap-ok"), true);
+  const auto d3 = al_put(data_kinds, al_sym("mv-rt"), true);
+  const auto d4 = al_put(d1, al_sym("mv-rt"), true);
+  const auto d5 = al_put(d2, al_sym("mv-rt"), true);
+  return std::vector<AlVal>{data_kinds, d1, d2, d3, d4, d5};
+}
+
+/// Data-kind table for a multi-block inline candidate using pre-built `dk-pack`: checks `nb <= 7` and `ni <= 75` in
+/// O(nb) before scanning for `bytes-*-at` calls, so oversized callees reject in O(1) without touching their instructions.
+[[nodiscard]] AlVal xa_air_opt_sroa_inl_kinds_fast(auto fn, auto dk_pack, auto mv_p) {
+  const auto off = (al_truthy(mv_p) ? int64_t{3} : int64_t{0});
+  const auto p0 = al_head(xa_air_fn_params(fn));
+  const auto attrs = xa_air_fn_attrs(fn);
+  const auto blocks = xa_air_fn_blocks(fn);
+  const auto nb = al_len(blocks);
+  if ((!(al_truthy(xa_air_opt_licm_tag_p(attrs, "loop-opt")))) ||
+    (al_is_pair(p0) &&
+      al_equal([&]() -> AlVal {
+        const auto pn = xa_air_v_param_name(p0);
+        if (al_is_str(pn)) {
+          return pn;
+        } else {
+          return al_str(pn);
+        }
+      }(), "__xa_sv"))) {
+    return al_vec_ref(dk_pack, off);
+  } else {
+    const auto sz_ok = ((nb <= int64_t{7}) &&
+      (!(al_truthy(xa_air_v_has_attr_p(attrs, "opt-size")))) &&
+      (!(al_truthy(xa_air_v_has_attr_p(attrs, "wasm-compact")))));
+    const auto ni = al_if(al_truthy(sz_ok), [&]() { return xa_air_opt_h_inline_count_insts_blks(blocks, int64_t{0}, nb, int64_t{0}); }, [&]() { return int64_t{-1}; });
+    const auto has_b = al_and(
+      sz_ok,
+      [&]() -> AlVal {
+        return al_and(
+          (ni <= int64_t{75}),
+          [&]() -> AlVal {
+            return xa_air_sroa_has_bytes_rt_p(blocks, int64_t{0}, nb);
+          }
+        );
+      }
+    );
+    const auto trap_p = al_or(
+      xa_air_sroa_traps_cold_p(blocks, int64_t{0}, nb),
+      [&]() -> AlVal {
+        return al_or(
+          xa_air_sroa_returns_fresh_p(blocks, int64_t{0}, nb),
+          [&]() -> AlVal {
+            return (al_if((ni >= int64_t{0}), [&]() { return ni; }, [&]() { return xa_air_opt_h_inline_count_insts_blks(blocks, int64_t{0}, nb, int64_t{0}); }) <= int64_t{40});
+          }
+        );
+      }
+    );
+    const auto base = al_vec_ref(dk_pack, al_fx_add(off, (al_truthy(trap_p) ? int64_t{2} : int64_t{1})));
+    if (al_truthy(has_b)) {
+      return al_put(base, al_sym("bytes-rt-ok"), true);
+    } else {
+      return base;
+    }
+  }
+}
+
+/// Single-candidate data-kind table avoiding 6-slot pack allocation for non-batched callers (SROA closure screening).
 [[nodiscard]] AlVal xa_air_opt_sroa_inl_kinds(auto fn, auto data_kinds) {
   const auto p0 = al_head(xa_air_fn_params(fn));
   const auto attrs = xa_air_fn_attrs(fn);
   const auto blocks = xa_air_fn_blocks(fn);
   const auto nb = al_len(blocks);
-  const auto sz_p = al_or(
-    xa_air_v_has_attr_p(attrs, "opt-size"),
-    [&]() -> AlVal {
-      return xa_air_v_has_attr_p(attrs, "wasm-compact");
-    }
-  );
   if ((!(al_truthy(xa_air_opt_licm_tag_p(attrs, "loop-opt")))) ||
-    (al_is_pair(p0) && al_equal(al_str(xa_air_v_param_name(p0)), "__xa_sv"))) {
+    (al_is_pair(p0) &&
+      al_equal([&]() -> AlVal {
+        const auto pn = xa_air_v_param_name(p0);
+        if (al_is_str(pn)) {
+          return pn;
+        } else {
+          return al_str(pn);
+        }
+      }(), "__xa_sv"))) {
     return data_kinds;
   } else {
-    const auto ni = xa_air_opt_h_inline_count_insts_blks(blocks, int64_t{0}, nb, int64_t{0});
+    const auto sz_ok = ((nb <= int64_t{7}) &&
+      (!(al_truthy(xa_air_v_has_attr_p(attrs, "opt-size")))) &&
+      (!(al_truthy(xa_air_v_has_attr_p(attrs, "wasm-compact")))));
+    const auto ni = al_if(al_truthy(sz_ok), [&]() { return xa_air_opt_h_inline_count_insts_blks(blocks, int64_t{0}, nb, int64_t{0}); }, [&]() { return int64_t{-1}; });
+    const auto has_b = al_and(
+      sz_ok,
+      [&]() -> AlVal {
+        return al_and(
+          (ni <= int64_t{75}),
+          [&]() -> AlVal {
+            return xa_air_sroa_has_bytes_rt_p(blocks, int64_t{0}, nb);
+          }
+        );
+      }
+    );
+    const auto trap_p = al_or(
+      xa_air_sroa_traps_cold_p(blocks, int64_t{0}, nb),
+      [&]() -> AlVal {
+        return al_or(
+          xa_air_sroa_returns_fresh_p(blocks, int64_t{0}, nb),
+          [&]() -> AlVal {
+            return (al_if((ni >= int64_t{0}), [&]() { return ni; }, [&]() { return xa_air_opt_h_inline_count_insts_blks(blocks, int64_t{0}, nb, int64_t{0}); }) <= int64_t{40});
+          }
+        );
+      }
+    );
     const auto d1 = al_put(data_kinds, al_sym("rt-ok"), true);
-    const auto d2 = al_if(((!al_truthy(sz_p)) && (nb <= int64_t{7}) && (ni <= int64_t{75})), [&]() { return al_put(d1, al_sym("bytes-rt-ok"), true); }, [&]() { return d1; });
-    if (al_truthy(xa_air_sroa_traps_cold_p(blocks, int64_t{0}, nb)) ||
-      al_truthy(xa_air_sroa_returns_fresh_p(blocks, int64_t{0}, nb)) ||
-      (ni <= int64_t{40})) {
-      return al_put(d2, al_sym("trap-ok"), true);
+    const auto d2 = al_if(al_truthy(trap_p), [&]() { return al_put(d1, al_sym("trap-ok"), true); }, [&]() { return d1; });
+    if (al_truthy(has_b)) {
+      return al_put(d2, al_sym("bytes-rt-ok"), true);
     } else {
       return d2;
     }
@@ -5948,12 +6075,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         al_and(
           (!(al_is_null(al_get(data_kinds, al_sym("bytes-rt-ok"))))),
           [&]() -> AlVal {
-            return al_or(
-              xa_word_rt_f64_p(rt_name),
-              [&]() -> AlVal {
-                return (al_equal(rt_name, "rt_b_bytes_u64_at") || al_equal(rt_name, "rt_b_bytes_i64_at"));
-              }
-            );
+            return xa_air_sroa_bytes_rt_name_p(rt_name);
           }
         ),
         [&]() -> AlVal {

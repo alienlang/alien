@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 192 fns, 0 structs | 22 effectful]
+// [Alien pure view (rust) | 197 fns, 0 structs | 27 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -572,7 +572,7 @@ pub fn xa_air_m4b_stage3_compile(lfuncs: Val, fn_lbl_map: Val, data_map: Val, cm
 /// `--profile` (per-function fids; the sequential path also disables inlining), `--check-contracts`, and `--trace`.
 /// It first tries the overlapped pipeline (`xa-air-m4b-overlap-elf`). If that raises anything, the canonical sequential
 /// pipeline runs instead, outside the trap, so every error (and which error wins) is exactly the canonical one.
-// !caps: (!jit !io !try)
+// !caps: (!jit !io !fs-ro !try)
 pub fn xa_compile_air_m4b_elf_full_prof(forms: Val, caps_str: Val, shk: Val, prof: Val, pure: Val, o2: Val, contracts: Val, trace_fn: Val) -> Val {
     let hd = xa_air_prep_cmod_head(
         forms,
@@ -593,7 +593,7 @@ pub fn xa_compile_air_m4b_elf_full_prof(forms: Val, caps_str: Val, shk: Val, pro
 }
 
 /// Verified builds materialize a whole user module and never retry with the unchecked fused pipeline.
-// !caps: (!jit !io !try)
+// !caps: (!jit !io !fs-ro !try)
 pub fn xa_air_m4b_elf_from_prep(mod1c: Val, mres0: Val, o2: Val, prof: Val) -> Val {
     let mod_ = xa_xao_cmod_fp_contract(mod1c);
     if al_truthy(&(xa_cli_verify_ir_p())) {
@@ -651,7 +651,7 @@ pub fn xa_air_m4b_verified_cmod_elf(cmod: Val, prof: Val) -> Val {
 /// precheck when it applies, else the final pass's generic checker) is deferred into the parallel codegen wave as one
 /// more task. Every path runs a pending check before returning, and deferring changes no module, so a returned ELF is
 /// byte-identical to the canonical one; on any raise the caller falls back to the canonical pipeline.
-// !caps: (!jit !try)
+// !caps: (!jit !fs-ro !try)
 pub fn xa_air_m4b_overlap_elf(mod1c: Val, mres0: Val, o2: Val, prof: Val) -> Val {
     let chk0 = if (al_truthy(&(o2)) && al_truthy(&(xa_o2_precheck_applies_p(mod1c)))) {
         vec![sym("o2pre"), mod1c, mres0]
@@ -1333,92 +1333,73 @@ pub fn xa_air_m4b_tag_tasks_loop(tasks: Val, tag: Val, i: Val, acc: Val) -> Val 
     }
 }
 
-/// Execute User chunks, optional Top chunk, and the single full RT worker in ONE `pmap-vec` wave for full-JIT builds,
-/// hiding all RT loading, template indexing, and linking completely behind user codegen, then emit the deterministic ELF64.
-/// A pending deferred type check `chk` runs at task index 0 so it never becomes a tail straggler after user chunks.
-pub fn xa_air_m4b_finish_unified_jit(cmodp: Val, top_fn: Val, user_tasks: Val, top_task: Val, k_user: Val, id_base: Val, chk: Val) -> Val {
-    let has_top = (!top_task.is_none());
-    let rt_off = (if al_truthy(&(has_top)) { al_wrap((k_user + 1)) } else { k_user });
-    let cmodw_rt = xa_air_strip_cmod_worker(cmodp, xa_cmod_xcmprof(cmodp));
-    let id_rt = (id_base + ((rt_off + 3) * 10000000));
-    let rt_task = cons(sym("rt-full"), vec![id_rt, cmodw_rt]);
-    let tail_tasks = (if al_truthy(&(has_top)) { vec![top_task, rt_task] } else { vec![rt_task] });
-    let all_list = xa_append_fast(user_tasks, tail_tasks);
-    let res_vec = if chk.is_none() {
-        pmap_vec(xa_air_m4b_unified_worker, xa_air_list_to_vec(all_list))
+/// Splits the leading `n` elements off `xs` in original order, returning `(cons taken rest)`.
+// local
+fn xa_air_m4b_take_n(xs: Val, n: i64, acc: Val) -> Val {
+    if ((n <= 0) || xs.is_none()) {
+        cons(reverse(acc), xs)
     } else {
-        {
-            let rv = pmap_vec(xa_air_m4b_unified_worker, xa_air_list_to_vec(cons(cons(sym("tychk"), chk), all_list)));
-            xa_air_vec_from_loop(rv, 1, rv.len(), None)
-        }
-    };
-    let jit_note_p = xa_air_m4b_jit_note_p(true, cmodp);
-    let sst0 = xa_stream_new(
-        (if al_truthy(&(jit_note_p)) { xa_elf_air_jit_code_off() } else { xa_elf_code_off() }),
+        xa_air_m4b_take_n(tail(xs), al_wrap((n - 1)), cons(head(xs), acc))
+    }
+}
+
+/// True when `ALIEN_POOL_MAX_WORKERS` or `ALIEN_PAR_WORKERS` caps parallelism to <= 4 workers (Linux procfs fast check).
+// local
+// !caps: (!fs-ro !try)
+fn xa_air_m4b_low_workers_p() -> Val {
+    let pr = xa_try(
+        (|| {
+            read_file("/proc/self/environ")
+        })
+    );
+    if (al_eq(al_at(pr, 0), sym("ok")) && stringp(al_at(pr, 1))) {
+        let env = al_at(pr, 1);
+        let el = env.len();
+        let v1 = xa_be_wasm_env_find(env, 0, el, "ALIEN_POOL_MAX_WORKERS=", 23);
+        let n1 = (if (stringp(v1) && (v1.len() > 0)) { xa_be_wasm_parse_u64_pos(v1, 0, v1.len(), 0) } else { 0 });
+        let v2 = xa_be_wasm_env_find(env, 0, el, "ALIEN_PAR_WORKERS=", 18);
+        let n2 = (if (stringp(v2) && (v2.len() > 0)) { xa_be_wasm_parse_u64_pos(v2, 0, v2.len(), 0) } else { 0 });
+        (((n1 >= 1) && (n1 <= 4)) || ((n2 >= 1) && (n2 <= 4)))
+    } else {
         None
-    );
-    let sst1a = xa_stream_add_ir(xa_air_m4b_trampoline_ir(), 4194304, sst0);
-    let sst1 = xa_stream_add_ir(xa_air_m4b_jit_compat_ir(), 4194304, sst1a);
-    let rpos0 = head(sst1);
-    let rpad0 = xa_align32_pad(rpos0);
-    let rpr = xa_par_merge_chunks_range(
+    }
+}
+
+/// Merges `res-vec[lo..hi)` directly into `(cmod . sst)` with leading pad `pad`, releasing `res-vec` on return.
+// local
+fn xa_air_m4b_merge_wave(res_vec: Val, lo: i64, hi: i64, cmod: Val, sst: Val, pad: i64) -> Val {
+    xa_par_merge_chunks_range(
         res_vec,
-        rt_off,
-        al_wrap((rt_off + 1)),
-        cmodp,
+        lo,
+        hi,
+        cmod,
         4194304,
-        al_wrap((rpos0 + rpad0)),
-        nth(1, sst1),
-        xa_push_nops(rpad0, nth(2, sst1)),
-        xa_cmod_xcmcold(cmodp),
-        xa_cmod_xcmsyms(cmodp),
-        xa_cmod_xcmsymord(cmodp),
-        xa_cmod_xcmstrs(cmodp),
-        xa_cmod_xcmstrord(cmodp),
-        xa_cmod_xcmbigs(cmodp),
-        xa_cmod_xcmbigord(cmodp),
-        xa_cmod_xcmquos(cmodp),
-        xa_cmod_xcmdata(cmodp),
+        al_wrap((head(sst) + pad)),
+        nth(1, sst),
+        xa_push_nops(pad, nth(2, sst)),
+        xa_cmod_xcmcold(cmod),
+        xa_cmod_xcmsyms(cmod),
+        xa_cmod_xcmsymord(cmod),
+        xa_cmod_xcmstrs(cmod),
+        xa_cmod_xcmstrord(cmod),
+        xa_cmod_xcmbigs(cmod),
+        xa_cmod_xcmbigord(cmod),
+        xa_cmod_xcmquos(cmod),
+        xa_cmod_xcmdata(cmod),
         true
-    );
-    let cmod0d = head(rpr);
-    let sst2 = tail(rpr);
-    let rt_jit_cands = nth(11, al_at(res_vec, rt_off));
-    let bclo_refs = map_keys(xa_air_rt_bclo_table());
-    let rt_data0 = xa_air_m4b_rt_data_opts(bclo_refs, None);
-    let def_lbls = xa_air_m4b_collect_data_lbls(rt_data0, xa_lbl_put("xa_bss_base", true, nth(1, sst2)));
-    let jit_syms = xa_air_rt_filter_defined_syms(rt_jit_cands, def_lbls, None);
-    let upos0 = head(sst2);
-    let upad0 = (if al_truthy(&(xa_cmod_o2_p(cmod0d))) { xa_align64_pad(upos0) } else { xa_align32_pad(upos0) });
-    let fpr = xa_par_merge_chunks_range(
-        res_vec,
-        0,
-        k_user,
-        cmod0d,
-        4194304,
-        al_wrap((upos0 + upad0)),
-        nth(1, sst2),
-        xa_push_nops(upad0, nth(2, sst2)),
-        xa_cmod_xcmcold(cmod0d),
-        xa_cmod_xcmsyms(cmod0d),
-        xa_cmod_xcmsymord(cmod0d),
-        xa_cmod_xcmstrs(cmod0d),
-        xa_cmod_xcmstrord(cmod0d),
-        xa_cmod_xcmbigs(cmod0d),
-        xa_cmod_xcmbigord(cmod0d),
-        xa_cmod_xcmquos(cmod0d),
-        xa_cmod_xcmdata(cmod0d),
-        true
-    );
-    let top_cres = (if al_truthy(&(has_top)) { al_at(res_vec, k_user) } else { None });
-    let cmod1a = xa_cmod_upd(head(fpr), _code, None);
+    )
+}
+
+/// Finalizes merged unified-JIT chunks into the ELF image once all task lists and chunk vectors are off the stack.
+// local
+fn xa_air_m4b_finish_unified_jit_elf(cmod0: Val, sst3: Val, top_fn: Val, top_cres: Val, bclo_refs: Val, jit_syms: Val, jit_note_p: Val, id_base: Val, rt_off: Val) -> Val {
+    let cmod1a = xa_cmod_upd(cmod0, _code, None);
     let cmod1b = (if top_cres.is_none() { cmod1a } else { xa_air_merge_chunk_cmod(top_cres, cmod1a) });
     let cmod1 = xa_air_m4b_shake_cmod_lits(
         xa_cmod_upd(cmod1b, _id, (id_base + ((rt_off + 5) * 10000000))),
-        tail(fpr),
+        sst3,
         top_cres
     );
-    let sst3 = tail(fpr);
     let iq = xa_air_m4b_compile_init_program_qs(cmod1, top_fn, sst3);
     let ipr = head(iq);
     let modf = head(ipr);
@@ -1439,8 +1420,89 @@ pub fn xa_air_m4b_finish_unified_jit(cmodp: Val, top_fn: Val, user_tasks: Val, t
     )
 }
 
+/// Streams remaining non-empty unified-JIT user chunks in 16-chunk waves (low-worker mode), merging each wave in exact
+/// chunk order and releasing finished inputs and raw `res-vec` outputs before the next wave runs.
+// local
+fn xa_air_m4b_finish_unified_jit_waves(rem: Val, cmod: Val, sst: Val, top_fn: Val, top_task: Val, bclo_refs: Val, jit_syms: Val, jit_note_p: Val, id_base: Val, rt_off: Val) -> Val {
+    let sp = xa_air_m4b_take_n(rem, 16, None);
+    let batch = head(sp);
+    let rest = tail(sp);
+    let last_top = (rest.is_none() && (!top_task.is_none()));
+    let nb = xa_list_len(batch);
+    let wlist = (if al_truthy(&(last_top)) { xa_append_fast(batch, vec![top_task]) } else { batch });
+    let rv = pmap_vec(xa_air_m4b_unified_worker, xa_air_list_to_vec(wlist));
+    let pr = xa_air_m4b_merge_wave(rv, 0, nb, cmod, sst, 0);
+    let top_cres = (if al_truthy(&(last_top)) { al_at(rv, nb) } else { None });
+    if rest.is_none() {
+        xa_air_m4b_finish_unified_jit_elf(head(pr), tail(pr), top_fn, top_cres, bclo_refs, jit_syms, jit_note_p, id_base, rt_off)
+    } else {
+        xa_air_m4b_finish_unified_jit_waves(rest, head(pr), tail(pr), top_fn, top_task, bclo_refs, jit_syms, jit_note_p, id_base, rt_off)
+    }
+}
+
+/// Execute User chunks, optional Top chunk, and the full RT worker for full-JIT builds, then emit the deterministic
+/// ELF64. Multi-core builds run in one `pmap-vec` wave (zero wave barriers); low-worker builds (`<= 4` workers with
+/// `k-user > 16`) stream 16-chunk waves so finished chunk inputs/outputs free before peak heap.
+// !caps: (!fs-ro !try)
+pub fn xa_air_m4b_finish_unified_jit(cmodp: Val, top_fn: Val, user_tasks: Val, top_task: Val, k_user: Val, id_base: Val, chk: Val) -> Val {
+    let has_top = (!top_task.is_none());
+    let rt_off = (if al_truthy(&(has_top)) { al_wrap((k_user + 1)) } else { k_user });
+    let cmodw_rt = xa_air_strip_cmod_worker(cmodp, xa_cmod_xcmprof(cmodp));
+    let id_rt = (id_base + ((rt_off + 3) * 10000000));
+    let rt_task = cons(sym("rt-full"), vec![id_rt, cmodw_rt]);
+    let wave_p = (if (k_user > 16) { xa_air_m4b_low_workers_p() } else { None });
+    let sp = if al_truthy(&(wave_p)) {
+        xa_air_m4b_take_n(user_tasks, 16, None)
+    } else {
+        cons(user_tasks, None)
+    };
+    let batch0 = head(sp);
+    let rest0 = tail(sp);
+    let nb0 = xa_list_len(batch0);
+    let last_top0 = (if rest0.is_none() { has_top } else { None });
+    let tail0 = (if al_truthy(&(last_top0)) { vec![top_task, rt_task] } else { vec![rt_task] });
+    let w0 = xa_append_fast(batch0, tail0);
+    let rt_idx = (if al_truthy(&(last_top0)) { al_wrap((nb0 + 1)) } else { nb0 });
+    let rv0 = if chk.is_none() {
+        pmap_vec(xa_air_m4b_unified_worker, xa_air_list_to_vec(w0))
+    } else {
+        {
+            let rv = pmap_vec(xa_air_m4b_unified_worker, xa_air_list_to_vec(cons(cons(sym("tychk"), chk), w0)));
+            xa_air_vec_from_loop(rv, 1, rv.len(), None)
+        }
+    };
+    let jit_note_p = xa_air_m4b_jit_note_p(true, cmodp);
+    let sst0 = xa_stream_new(
+        (if al_truthy(&(jit_note_p)) { xa_elf_air_jit_code_off() } else { xa_elf_code_off() }),
+        None
+    );
+    let sst1a = xa_stream_add_ir(xa_air_m4b_trampoline_ir(), 4194304, sst0);
+    let sst1 = xa_stream_add_ir(xa_air_m4b_jit_compat_ir(), 4194304, sst1a);
+    let rpr = xa_air_m4b_merge_wave(rv0, rt_idx, al_wrap((rt_idx + 1)), cmodp, sst1, xa_align32_pad(head(sst1)));
+    let cmod0d = head(rpr);
+    let sst2 = tail(rpr);
+    let rt_jit_cands = nth(11, al_at(rv0, rt_idx));
+    let bclo_refs = map_keys(xa_air_rt_bclo_table());
+    let rt_data0 = xa_air_m4b_rt_data_opts(bclo_refs, None);
+    let def_lbls = xa_air_m4b_collect_data_lbls(rt_data0, xa_lbl_put("xa_bss_base", true, nth(1, sst2)));
+    let jit_syms = xa_air_rt_filter_defined_syms(rt_jit_cands, def_lbls, None);
+    let upad0 = if al_truthy(&(xa_cmod_o2_p(cmod0d))) {
+        xa_align64_pad(head(sst2))
+    } else {
+        xa_align32_pad(head(sst2))
+    };
+    let fpr0 = xa_air_m4b_merge_wave(rv0, 0, nb0, cmod0d, sst2, upad0);
+    let top_cres0 = (if al_truthy(&(last_top0)) { al_at(rv0, nb0) } else { None });
+    if rest0.is_none() {
+        xa_air_m4b_finish_unified_jit_elf(head(fpr0), tail(fpr0), top_fn, top_cres0, bclo_refs, jit_syms, jit_note_p, id_base, rt_off)
+    } else {
+        xa_air_m4b_finish_unified_jit_waves(rest0, head(fpr0), tail(fpr0), top_fn, top_task, bclo_refs, jit_syms, jit_note_p, id_base, rt_off)
+    }
+}
+
 /// Compile already-lowered AIR-H functions in a parallel fused pipeline (LPT chunks + single-wave RT overlap when JIT),
 /// overlapping `bclo-tbl`, deferred `chk`, and (at `-O2`) `ipa-hrel` behind user codegen with exact hit recompilation.
+// !caps: (!fs-ro !try)
 pub fn xa_air_m4b_finish_hmod_par(cmod0: Val, top_fn: Val, prof: Val, hfuncs: Val, mod_data: Val, chk: Val) -> Val {
     let fn_lbl_map0 = xa_air_build_fn_lbl_map(cmod0, top_fn);
     let dk0 = xa_air_h2l_build_data_kinds(mod_data, HashMap::new());
@@ -2083,6 +2145,7 @@ fn xa_air_m4b_inline_phases(cmod: Val, fns: Val, ct: Val, plan: Val, kinds: Val)
 
 /// Single-pass `-O2` inlining driver: lowers once, applies AIR-H private inlining + 1% AIR-H size guard, and compiles once
 /// (a pending deferred type check `chk` rides zero-copy at index 0 of the parallel codegen wave, else runs before sequential codegen).
+// !caps: (!fs-ro !try)
 pub fn xa_air_m4b_o2_inline_single_pass(cmod: Val, plan0: Val, chk: Val) -> Val {
     let top_fn = xa_air_pick_top_fn(xa_cmod_xcmfuns(cmod), 0);
     let pk = xa_air_m4b_o2_inline_pick(cmod, plan0, top_fn);
@@ -2130,13 +2193,14 @@ pub fn xa_air_m4b_o2_inline_pick(cmod: Val, plan0: Val, top_fn: Val) -> Val {
 /// Back end of `xa-compile-air-m4b-elf-full-prof` on an already prepared module `cmod0` (the warm compile daemon prepares
 /// it with a per-request `--no-typecheck`), returning the packed ELF64; `prof` enables per-function profiler fids.
 /// Uses single-pass AIR-H inlining + parallel fused codegen at `-O2` when private inline candidates exist.
-// !caps: (!jit !try)
+// !caps: (!jit !fs-ro !try)
 pub fn xa_compile_air_m4b_cmod_elf(cmod: Val, prof: Val) -> Val {
     xa_compile_air_m4b_cmod_elf_chk(cmod, prof, None)
 }
 
 /// Single-pass `-O1` optimizer driver: lowers once, applies bounded tiny leaf `def-` inlining and closed-world in-place
 /// `_rmv` unboxing + `raw-mv` promotion, and compiles once (parallel LPT codegen for >= 64 functions, overlapped small path below).
+// !caps: (!fs-ro !try)
 pub fn xa_air_m4b_o1_opt_single_pass(cmod: Val, plan0: Val, chk: Val) -> Val {
     let top_fn = xa_air_pick_top_fn(xa_cmod_xcmfuns(cmod), 0);
     let pk = xa_air_m4b_o1_opt_pick(cmod, plan0, top_fn);
@@ -2217,7 +2281,7 @@ pub fn xa_air_m4b_o1_opt_pick(cmod: Val, plan0: Val, top_fn: Val) -> Val {
 /// the parallel codegen wave, or before codegen on the sequential paths. A `--caps` build inlines like any other: the
 /// frontend has already checked the whole program against its grant, and every inlinee is capability-free
 /// (xa-air-m4b-inline-capfree-p); only the sandbox (whose step budget counts calls) keeps its calls.
-// !caps: (!jit !try)
+// !caps: (!jit !fs-ro !try)
 pub fn xa_compile_air_m4b_cmod_elf_chk(cmod: Val, prof: Val, chk: Val) -> Val {
     let o2 = xa_cmod_o2_p(cmod);
     let can_opt = (
@@ -2247,7 +2311,7 @@ pub fn xa_compile_air_m4b_cmod_elf_chk(cmod: Val, prof: Val, chk: Val) -> Val {
 /// Emit the M4b pipeline using LPT-balanced parallel fused chunks and single-wave RT overlap when JIT is detected; a
 /// pending deferred type check `chk` rides at index 0 of the codegen wave, else runs before sequential codegen. Only
 /// the sandbox selects the sequential uninlined path; a `--caps` grant changes no code generation.
-// !caps: (!jit !try)
+// !caps: (!jit !fs-ro !try)
 pub fn xa_compile_air_m4b_cmod_elf_plan(cmod0: Val, prof: Val, chk: Val) -> Val {
     let top_fn = xa_air_pick_top_fn(xa_cmod_xcmfuns(cmod0), 0);
     let n_f0 = al_wrap((xa_list_len(xa_cmod_xcmfunord(cmod0)) + xa_list_len(xa_cmod_xcmtops(cmod0))));
@@ -2628,7 +2692,7 @@ pub fn xa_compile_air_elf_verified(forms: Val, caps_str: Val, shk: Val, prof: Va
 }
 
 /// Default-option M4b build (no profiling, contracts, or tracing).
-// !caps: (!jit !io !try)
+// !caps: (!jit !io !fs-ro !try)
 pub fn xa_compile_air_m4b_elf_full(forms: Val, caps_str: Val, shk: Val, pure: Val, o2: Val) -> Val {
     xa_compile_air_m4b_elf_full_prof(forms, caps_str, shk, None, pure, o2, None, None)
 }
@@ -2644,32 +2708,32 @@ pub fn xa_compile_air_m4b_elf_o0(forms: Val) -> Val {
 }
 
 /// Compile forms into a packed shaken M4b AIR-runtime ELF64 binary.
-// !caps: (!jit !io !try)
+// !caps: (!jit !io !fs-ro !try)
 pub fn xa_compile_air_m4b_elf_packed(forms: Val) -> Val {
     xa_compile_air_m4b_elf_full(forms, "all", true, true, None)
 }
 
 /// Compile forms at `-O2` into a packed shaken M4b AIR-runtime ELF64 binary (the `alien -O2` build).
-// !caps: (!jit !io !try)
+// !caps: (!jit !io !fs-ro !try)
 pub fn xa_compile_air_m4b_elf_o2(forms: Val) -> Val {
     xa_compile_air_m4b_elf_full(forms, "all", true, true, true)
 }
 
 /// Compile forms into a packed shaken M4b AIR-runtime ELF64 binary with runtime `requires`/`ensures` checks enabled.
-// !caps: (!jit !io !try)
+// !caps: (!jit !io !fs-ro !try)
 pub fn xa_compile_air_m4b_elf_contracts(forms: Val) -> Val {
     xa_compile_air_m4b_elf_full_prof(forms, "all", true, None, true, None, true, None)
 }
 
 /// `-O2` twin of `xa-compile-air-m4b-elf-contracts` (runtime contract checks on the `-O2` build).
-// !caps: (!jit !io !try)
+// !caps: (!jit !io !fs-ro !try)
 pub fn xa_compile_air_m4b_elf_contracts_o2(forms: Val) -> Val {
     xa_compile_air_m4b_elf_full_prof(forms, "all", true, None, true, true, true, None)
 }
 
 /// Compile the trusted `tools/xa_eval_ext.aln` evaluator into a packed M4b ELF64 binary with the host actor stash ops
 /// (`__xa_recv_stash_take` / `__xa_recv_stash_put`) admitted; every other source keeps rejecting them.
-// !caps: (!jit !io !try)
+// !caps: (!jit !io !fs-ro !try)
 pub fn xa_compile_air_m4b_elf_eval(forms: Val) -> Val {
     let tc_mode = (if al_truthy(&(xa_cli_no_typecheck_p())) { true } else { (if al_truthy(&(xa_cli_strict_types_p())) { sym("strict") } else { None }) });
     xa_compile_air_m4b_cmod_elf(xa_air_prep_cmod_core(
@@ -2690,7 +2754,7 @@ pub fn xa_compile_air_m4b_elf_eval(forms: Val) -> Val {
 }
 
 /// Compile forms into a hex-encoded M4b AIR-runtime ELF64 binary (string <= 32 MiB, or chunk list > 32 MiB).
-// !caps: (!jit !io !try)
+// !caps: (!jit !io !fs-ro !try)
 pub fn xa_compile_air_m4b_elf(forms: Val) -> Val {
     let packed = xa_compile_air_m4b_elf_packed(forms);
     xa_chunks_to_hex_safe(tail(packed))
@@ -2704,7 +2768,7 @@ pub fn xa_daemon_prefix() -> Val {
 
 /// Portable `--compile-daemon` compile hook: build one packed, shaken M4b x86-64 ELF64 per request (the
 /// prefix is unused).
-// !caps: (!jit !io !try)
+// !caps: (!jit !io !fs-ro !try)
 pub fn xa_daemon_compile(forms: Val, _pfx: Val) -> Val {
     xa_compile_air_m4b_elf_packed(forms)
 }
