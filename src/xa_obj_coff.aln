@@ -937,7 +937,24 @@
       (xa-be-x64-leaf-cnt-i64 (cdr params) (if (or (equal fty "i64") (equal fty "int")) (fx+ n 1) n)))))
 
 ;; Range-check integer/pointer arguments into `r11` without modifying any C argument GPR or XMM register.
+;; Coalesce all `56`-bit pointer (`leaf-ptr56`/`leaf-rawptr56`) or `60`-bit unsigned (`u64`/`c-ptr`) register args
+;; into ONE `mov/or` chain in `rax` followed by ONE `shr rax, 56|60; or r11, rax` (works on both SysV and Win64
+;; using only `rax`, saving 10 B + 1 branch per additional pointer/u64 parameter).
+(def- xa-be-x64-leaf-chk-or-grp (params pos gi win64-p ptr56-p seen acc)
+  (if (null params)
+    (if seen (cons (list 25 11 0) (cons (list 35 0 (if ptr56-p 56 60)) acc)) acc)
+    (let ((fty (xa-be-x64-param-fty (car params))))
+      (if (equal fty "f64")
+        (xa-be-x64-leaf-chk-or-grp (cdr params) (fx+ pos 1) gi win64-p ptr56-p seen acc)
+        (let* ((reg (if win64-p (nth pos '(1 2 8 9)) (nth gi '(7 6 2 1 8 9))))
+               (hit (if ptr56-p
+                      (or (equal fty "leaf-ptr56") (equal fty "leaf-rawptr56"))
+                      (or (equal fty "u64") (equal fty "c-ptr"))))
+               (a1 (if hit (if seen (cons (list 25 0 reg) acc) (cons (list 1 0 reg) acc)) acc)))
+          (xa-be-x64-leaf-chk-or-grp (cdr params) (fx+ pos 1) (fx+ gi 1) win64-p ptr56-p (or seen hit) a1))))))
+
 ;; On Win64, slot `pos` is in `(rcx rdx r8 r9)`; on SysV, integer slot `gi` is in `(rdi rsi rdx rcx r8 r9)`.
+;; Checks only `i64`/`int` signed 61-bit args (`ptr56` and `u64`/`c-ptr` groups are coalesced upfront by `chk-or-grp`).
 (def xa-be-x64-leaf-chk-loop-td (params pos gi win64-p use-bias acc)
   (if (null params)
     acc
@@ -960,12 +977,6 @@
                (cons (list 27 0 reg))
                (cons (list 25 11 0))
                (xa-be-x64-leaf-chk-loop-td (cdr params) (fx+ pos 1) (fx+ gi 1) win64-p use-bias)))
-            ((or (equal fty "u64") (equal fty "c-ptr") (equal fty "leaf-ptr56") (equal fty "leaf-rawptr56"))
-             (->> acc
-               (cons (list 1 0 reg))
-               (cons (list 35 0 (if (or (equal fty "leaf-ptr56") (equal fty "leaf-rawptr56")) 56 60)))
-               (cons (list 25 11 0))
-               (xa-be-x64-leaf-chk-loop-td (cdr params) (fx+ pos 1) (fx+ gi 1) win64-p use-bias)))
             (t (xa-be-x64-leaf-chk-loop-td (cdr params) (fx+ pos 1) (fx+ gi 1) win64-p use-bias acc))))))))
 
 ;; Count total non-f64 (GPR) parameters in `params`.
@@ -983,16 +994,12 @@
       (if (equal fty "f64")
         (xa-be-x64-leaf-chk-i64-or-loop (cdr params) gi seen-i64 acc)
         (let ((reg (nth gi '(7 6 2 1 8 9))))
-          (cond
-            ((or (equal fty "i64") (equal fty "int"))
-             (let ((a1 (if seen-i64
-                         (cons (list 25 0 9) (cons (list 148 9 reg 10 0 0) acc))
-                         (cons (list 148 0 reg 10 0 0) acc))))
-               (xa-be-x64-leaf-chk-i64-or-loop (cdr params) (fx+ gi 1) t a1)))
-            ((or (equal fty "u64") (equal fty "c-ptr") (equal fty "leaf-ptr56") (equal fty "leaf-rawptr56"))
-             (let ((a1 (cons (list 25 11 9) (cons (list 35 9 (if (or (equal fty "leaf-ptr56") (equal fty "leaf-rawptr56")) 56 60)) (cons (list 1 9 reg) acc)))))
-               (xa-be-x64-leaf-chk-i64-or-loop (cdr params) (fx+ gi 1) seen-i64 a1)))
-            (t (xa-be-x64-leaf-chk-i64-or-loop (cdr params) (fx+ gi 1) seen-i64 acc))))))))
+          (if (or (equal fty "i64") (equal fty "int"))
+            (let ((a1 (if seen-i64
+                        (cons (list 25 0 9) (cons (list 148 9 reg 10 0 0) acc))
+                        (cons (list 148 0 reg 10 0 0) acc))))
+              (xa-be-x64-leaf-chk-i64-or-loop (cdr params) (fx+ gi 1) t a1))
+            (xa-be-x64-leaf-chk-i64-or-loop (cdr params) (fx+ gi 1) seen-i64 acc)))))))
 
 ;; Emit non-negative fast-filter `((a0 | a1 | ...) >>> 60)` OR'd into `r11` (leaves `rax` = top nibble, `r11` = guard | top nibble).
 (def- xa-be-x64-leaf-chk-nn-loop (params gi seen acc)
@@ -1020,11 +1027,14 @@
                (a1 (if seen (cons (list 25 0 reg) acc) (cons (list 1 0 reg) acc))))
           (xa-be-x64-leaf-nn-test-rax (cdr params) (fx+ gi 1) t a1))))))
 
-;; Emit target-aware 61-bit range checks for all integer/pointer params onto reversed accumulator `acc`.
+;; Emit target-aware 61-bit range checks for all integer/pointer params onto reversed accumulator `acc`:
+;; coalesces all `ptr56` args into 1 shift+branch and all `u64`/`c-ptr` args into 1 shift+branch before `i64`/`int`.
 (def xa-be-x64-leaf-chk-args-td (params win64-p acc)
-  (let* ((ni64 (xa-be-x64-leaf-cnt-i64 params 0))
+  (let* ((a-p (xa-be-x64-leaf-chk-or-grp params 0 0 win64-p t nil acc))
+         (a-u (xa-be-x64-leaf-chk-or-grp params 0 0 win64-p nil nil a-p))
+         (ni64 (xa-be-x64-leaf-cnt-i64 params 0))
          (use-bias (fx>= ni64 2))
-         (a0 (if use-bias (cons (list 4 10 1152921504606846976) acc) acc)))
+         (a0 (if use-bias (cons (list 4 10 1152921504606846976) a-u) a-u)))
     (if (and use-bias (not win64-p) (fx<= (xa-be-x64-leaf-cnt-gpr params 0) 5))
       (xa-be-x64-leaf-chk-i64-or-loop params 0 nil a0)
       (xa-be-x64-leaf-chk-loop-td params 0 0 win64-p use-bias a0))))
