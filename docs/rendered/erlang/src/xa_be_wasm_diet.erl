@@ -5774,8 +5774,7 @@ xa_be_wasm_build_rt_mode(Td, Lmod, Cmod, Dm, BcloFlbls, BcloRefs0, Exps, Exts, C
         true -> al_cons("rt_wasm_fbip_f64_vec_set_slow", R3a);
         false -> R3a
     end,
-    R3 = case (al_truthy(xa_tgt_impl_has_p(R0, "rt_ffi_handle_take")) orelse
-        al_truthy(xa_tgt_impl_has_p(R0, "rt_ffi_handle_new"))) of
+    R3 = case al_truthy(xa_tgt_impl_has_p(R0, "rt_ffi_handle_take")) of
         true -> al_cons("rt_ffi_handle_poison_busy", R3b);
         false -> R3b
     end,

@@ -7600,8 +7600,7 @@ def xa_be_wasm_build_rt_mode(td, lmod, cmod, dm, bclo_flbls, bclo_refs0, exps, e
     )
     r3 = (
         cons("rt_ffi_handle_poison_busy", r3b)
-        if (al_truthy(xa_tgt_impl_has_p(r0, "rt_ffi_handle_take")) or
-            al_truthy(xa_tgt_impl_has_p(r0, "rt_ffi_handle_new")))
+        if al_truthy(xa_tgt_impl_has_p(r0, "rt_ffi_handle_take"))
         else r3b
     )
     r4 = (

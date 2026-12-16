@@ -290,7 +290,7 @@
          "        .testTarget(name: \"" tests "\", dependencies: [\"" wrapper "\"])\n"
          "    ]\n)\n")))
 
-;; Adapt the five lifecycle exports without holding borrowed C error pointers across calls.
+;; Adapt the six lifecycle exports without holding borrowed C error pointers across calls.
 (def- swift-runtime ((name str) (runtime str) (pfx str)) -> str
   (cat "import `" name "`\n\n"
        "public enum " runtime " {\n"
@@ -300,6 +300,7 @@
        "    /// Permanently shuts down the runtime in this process for a static XCFramework.\n"
        "    /// Call only at process exit or in dedicated teardown, after all workers finish and detach or are joined.\n"
        "    @discardableResult\n    public static func shutdown() -> Int32 { " pfx "alien_lib_shutdown() }\n\n"
+       "    @discardableResult\n    public static func threadTrim() -> Int64 { " pfx "alien_lib_thread_trim() }\n\n"
        "    @discardableResult\n    public static func threadDetach() -> Int32 { " pfx "alien_lib_thread_detach() }\n\n"
        "    @discardableResult\n    public static func detachCurrentThread() -> Int32 { threadDetach() }\n\n"
        "    public static func initializeChecked() throws { try check(initialize()) }\n"
@@ -344,7 +345,7 @@
          (runtime (cat module-name "Runtime"))
          (src-dir (sh/path-join pkg (cat "Sources/" wrapper)))
          (test-dir (sh/path-join pkg (cat "Tests/" tests)))
-         (manifest (swift-manifest name wrapper tests slices (get-or opts "minos-macos" "14.0") (get-or opts "minos-ios" "17.0")))
+         (manifest (swift-manifest name wrapper tests slices (get-or opts "minos-macos" "14.0") (get-or opts "minos-ios" "16.0")))
          (runtime-file (sh/path-join src-dir (cat runtime ".swift")))
          (test-file (sh/path-join test-dir (cat tests ".swift"))))
     (if (and (not (sh/symlink-p pkg)) (sh/mkdir-p src-dir) (sh/mkdir-p test-dir))

@@ -1065,6 +1065,35 @@
         t
         (xa-obj-refs-use-eb-p (cdr refs))))))
 
+;; True when `refs` or `bclo-flbls` references `rt_ffi_handle_take` (the sole setter of TC+73704 busy-handle bits)
+;; or JIT (`rt_b_xa_jit_call`, which may dynamically invoke `ffi-handle-take`).
+(def xa-obj-refs-use-htake-p (refs bclo-flbls)
+  (or (xa-tgt-impl-has-p refs "rt_ffi_handle_take")
+      (xa-tgt-impl-has-p bclo-flbls "rt_ffi_handle_take")
+      (xa-tgt-impl-has-p refs "rt_b_xa_jit_call")))
+
+;; Rewrite `(9 "rt_ffi_set_last_err_val")` calls to `"rt_ffi_set_last_err_val_h"` in x86-64 IR when `htake-p` holds.
+(def- xa-obj-x64-use-err-h-loop (insts acc)
+  (if (null insts)
+    (reverse acc)
+    (let ((ins (car insts)))
+      (xa-obj-x64-use-err-h-loop (cdr insts)
+        (cons (if (equal ins '(9 "rt_ffi_set_last_err_val")) '(9 "rt_ffi_set_last_err_val_h") ins) acc)))))
+
+(def xa-obj-x64-use-err-h (htake-p insts)
+  (if (and htake-p (pairp insts)) (xa-obj-x64-use-err-h-loop insts nil) insts))
+
+;; Rewrite `(bl "rt_ffi_set_last_err_val")` calls to `"rt_ffi_set_last_err_val_h"` in AArch64 IR when `htake-p` holds.
+(def- xa-obj-a64-use-err-h-loop (forms acc)
+  (if (null forms)
+    (reverse acc)
+    (let ((f (car forms)))
+      (xa-obj-a64-use-err-h-loop (cdr forms)
+        (cons (if (equal f '(bl "rt_ffi_set_last_err_val")) '(bl "rt_ffi_set_last_err_val_h") f) acc)))))
+
+(def xa-obj-a64-use-err-h (htake-p forms)
+  (if (and htake-p (pairp forms)) (xa-obj-a64-use-err-h-loop forms nil) forms))
+
 ;; True when `lmod` was compiled with `-Os` (`"opt-size"` stamped on its functions).
 (def- xa-obj-lmod-opt-size-p (lmod)
   (let ((fns (xa-air-mod-funcs lmod)))
@@ -1075,7 +1104,7 @@
   (not (and lib-p (xa-obj-lmod-opt-size-p lmod) (null (xa-cmod-xcmdbg cmod))
             (null (if (and (pairp td) (not (xa-tgt-wasm-p td))) (nth 8 td) nil)))))
 
-;; Return `--lib` lifecycle export names: all 18 (core + ext-bytes) when `eb-p`, else the 5 core lifecycle names.
+;; Return `--lib` lifecycle export names: all 19 (core + ext-bytes) when `eb-p`, else the 6 core lifecycle names.
 (def- xa-obj-life-names-opt (lib-pfx eb-p)
   (if eb-p (xa-ffi-lifecycle-names lib-pfx) (xa-ffi-lifecycle-names-core lib-pfx)))
 
@@ -1255,20 +1284,25 @@
          (cb-enter-ir (if sa-p (xa-obj-x64-standalone-cb-enter-ir (or tc-r15-p win64-p)) nil))
          (main-ir0 (if lib-p nil (xa-be-x64-emit-x64-c-main-td (xa-obj-pick-entry-lbl fn-lbl-map) tgt-desc nursery-bytes)))
          (u-refs0 (if uses-jit-p nil (xa-air-rt-shake-scan-mod-fns (xa-air-mod-funcs lmod1) nil)))
+         (htake-p (or uses-jit-p (xa-obj-refs-use-htake-p u-refs0 bclo-flbls)))
+         (exp-ir (xa-obj-x64-use-err-h htake-p exp-ir))
+         (cb-ir (xa-obj-x64-use-err-h htake-p cb-ir))
          (eb-p (and lib-p (xa-ffi-tgt-has-eb-host-p tgt-desc)
                     (or (not (xa-obj-lmod-opt-size-p lmod1)) (xa-obj-refs-use-eb-p u-refs0))))
-         (entry-ir (cond
-                     (lib-p (xa-be-x64-emit-lib-lifecycle-wrappers-td-opt lib-pfx tgt-desc eb-p))
-                     (sa-p (xa-obj-x64-sa-anchor-main main-ir0 (or tc-r15-p win64-p)))
-                     (t main-ir0)))
+         (entry-ir (xa-obj-x64-use-err-h htake-p
+                     (cond
+                       (lib-p (xa-be-x64-emit-lib-lifecycle-wrappers-td-opt lib-pfx tgt-desc eb-p))
+                       (sa-p (xa-obj-x64-sa-anchor-main main-ir0 (or tc-r15-p win64-p)))
+                       (t main-ir0))))
          (exact-p (not uses-jit-p))
          (ir-refs (if uses-jit-p nil
                     (xa-obj-x64-irs-rt-refs (cons entry-ir (cons cb-enter-ir (cons exp-ir (cons cb-ir u-irs)))) (map) nil)))
          (eb-roots (if eb-p (xa-ffi-eb-rt-roots) nil))
+         (htake-roots (if htake-p (list "rt_ffi_set_last_err_val_h") nil))
          (qs-p (and coff-p (not (xa-cmod-sandbox-p cmod2))))
          (cmod2-lits (if (or uses-jit-p qs-p) cmod2
                        (xa-obj-x64-shake-lits cmod2 kept-flbls entry-ir cb-enter-ir exp-ir cb-ir u-irs nil (map))))
-         (extra-roots (xa-append-fast eb-roots (xa-obj-rt-roots-for-opts-qs cmod2-lits lib-p has-ffi exact-p nil qs-p ir-refs bclo-flbls)))
+         (extra-roots (xa-append-fast htake-roots (xa-append-fast eb-roots (xa-obj-rt-roots-for-opts-qs cmod2-lits lib-p has-ffi exact-p nil qs-p ir-refs bclo-flbls))))
          (ffi-fl (if uses-jit-p (cons t t) (xa-obj-ffi-ty-flags exps exts cbs)))
          (btbl-p (xa-obj-keep-btbl-p lib-p lmod1 cmod0 tgt-desc))
          (obj-alts (if uses-jit-p nil (xa-air-rt-compact-obj-alts-ext-btbl u-refs0 extra-roots lib-p has-ffi (car ffi-fl) (cdr ffi-fl) cmod2-lits btbl-p)))
@@ -1520,12 +1554,16 @@
                      (apple-p (xa-be-a64-emit-darwin-main-sized (xa-obj-pick-entry-lbl fn-lbl-map) tgt-desc nursery-bytes))
                      (t (xa-be-a64-emit-linux-c-main (xa-obj-pick-entry-lbl fn-lbl-map) nursery-bytes))))
          (u-refs0 (xa-air-rt-shake-scan-mod-fns-nofpx (xa-air-mod-funcs lmod1) nil))
+         (htake-p (or uses-jit-p (xa-obj-refs-use-htake-p u-refs0 bclo-flbls)))
+         (exp-ir (xa-obj-a64-use-err-h htake-p exp-ir))
+         (cb-ir (xa-obj-a64-use-err-h htake-p cb-ir))
          (eb-p (and lib-p (xa-ffi-tgt-has-eb-host-p tgt-desc)
                     (or (not (xa-obj-lmod-opt-size-p lmod1)) (xa-obj-refs-use-eb-p u-refs0))))
-         (entry-ir (cond
-                     (lib-p (xa-be-a64-emit-lib-lifecycle-wrappers-opt lib-pfx eb-p))
-                     (sa-p (xa-obj-a64-sa-anchor-main main-ir0))
-                     (t main-ir0)))
+         (entry-ir (xa-obj-a64-use-err-h htake-p
+                     (cond
+                       (lib-p (xa-be-a64-emit-lib-lifecycle-wrappers-opt lib-pfx eb-p))
+                       (sa-p (xa-obj-a64-sa-anchor-main main-ir0))
+                       (t main-ir0))))
          (exact-p (not uses-jit-p))
          (ir-refs (if uses-jit-p nil (xa-obj-a64-irs-rt-refs (cons entry-ir (cons exp-ir (cons cb-ir u-irs))) (map) nil)))
          (cmod2-lits (if uses-jit-p cmod2
@@ -1533,10 +1571,12 @@
                          (xa-obj-x64-collect-ref-lbls (xa-filter-xcmdata-live (xa-cmod-xcmdata cmod2) kept-flbls)
                            (xa-obj-a64-irs-collect-ref-lbls (cons entry-ir (cons exp-ir (cons cb-ir u-irs))) (map))))))
          (eb-roots (if eb-p (xa-ffi-eb-rt-roots) nil))
-         (extra-roots (xa-append-fast eb-roots
-                        (xa-obj-a64-jit-roots uses-jit-p
-                          (xa-obj-a64-darwin-main-roots apple-p lib-p
-                            (xa-obj-rt-roots-for-opts cmod2-lits lib-p has-ffi exact-p nil ir-refs bclo-flbls)))))
+         (htake-roots (if htake-p (list "rt_ffi_set_last_err_val_h") nil))
+         (extra-roots (xa-append-fast htake-roots
+                        (xa-append-fast eb-roots
+                          (xa-obj-a64-jit-roots uses-jit-p
+                            (xa-obj-a64-darwin-main-roots apple-p lib-p
+                              (xa-obj-rt-roots-for-opts cmod2-lits lib-p has-ffi exact-p nil ir-refs bclo-flbls))))))
          (ffi-fl (if uses-jit-p (cons t t) (xa-obj-ffi-ty-flags exps exts cbs)))
          (btbl-p (xa-obj-keep-btbl-p lib-p lmod1 cmod0 tgt-desc))
          (obj-alts (if uses-jit-p nil (xa-air-rt-compact-obj-alts-ext-btbl u-refs0 extra-roots lib-p has-ffi (car ffi-fl) (cdr ffi-fl) cmod2-lits btbl-p)))

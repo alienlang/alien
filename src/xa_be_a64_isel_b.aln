@@ -499,13 +499,13 @@
         (xa-be-a64-parse-major-loop s (fx+ i 1) n (fx+ (fx* acc 10) (fx- c 48)))
         acc))))
 
-;; Extract the major version integer from a packed `major<<16|...` minos int or `"major.minor..."` string (default 17).
+;; Extract the major version integer from a packed `major<<16|...` minos int or `"major.minor..."` string (default 16).
 (def xa-be-a64-minos-major (v)
   (cond
-    ((null v) 17)
-    ((numberp v) (if (fx> v 0) (fxshr v 16) 17))
+    ((null v) 16)
+    ((numberp v) (if (fx> v 0) (fxshr v 16) 16))
     ((and (stringp v) (fx> (len v) 0)) (xa-be-a64-parse-major-loop v 0 (len v) 0))
-    (t 17)))
+    (t 16)))
 
 ;; Return `mt-opts` with slot 6 (`a64-lse-mode`: `'on` or `'off`) set when `lse-mode` is non-nil; else `mo` unchanged.
 (def xa-be-a64-mt-opts-with-lse (mo lse-mode)
@@ -555,7 +555,8 @@
       (xa-cmod-set-cflags cmod (xa-cflags-with-mt cf mo1)))))
 
 ;; Return true when `cmod` should emit ARMv8.1-A LSE atomics (explicit `--a64-lse`/`--no-a64-lse`, else auto on
-;; Darwin, iOS-sim, and iOS with `minos >= 16`; iOS `< 16` and Linux/Android default to ARMv8.0 LL/SC).
+;; Darwin, iOS-sim, and iOS with `minos >= 26` [A12+ floor matching Apple Clang]; iOS `< 26` [incl. default 16.0
+;; for A9 iPadOS 16 and 17/18 for A10/A10X iPadOS 17/18] and Linux/Android default to ARMv8.0 LL/SC).
 (def xa-be-a64-use-lse-p (cmod)
   (if (null cmod)
     nil
@@ -572,7 +573,7 @@
                (cond
                  ((or (equal os "darwin") (equal os "ios-sim")) t)
                  ((equal os "ios")
-                  (fx>= (xa-be-a64-minos-major (if (pairp mo) (xa-nth-safe 4 mo) nil)) 16))
+                  (fx>= (xa-be-a64-minos-major (if (pairp mo) (xa-nth-safe 4 mo) nil)) 26))
                  (t nil))))))))))
 
 ;; Scan argv tail after `--` for `--a64-lse` (`'on`) / `--no-a64-lse` (`'off`), skipping value-taking object flags;

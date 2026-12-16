@@ -355,7 +355,7 @@ Related specifications: [AIR](AIR.md) (the IR contract this program extends), [W
 - AArch64 feature probing: static Linux and Android executables call `a64_detect_cpu_features` (`src/xa_be_a64_prog_a.aln`,
   zero libc, reads `AT_HWCAP` from the initial-stack `auxv`). `--lib` builds never run `_start`; their one-time
   initialization is `rt_lib_do_init` (`src/xa_air_rt_pal_lib.aln`, 0 to 2 init lock). LSE is a compile-time choice
-  (`--a64-lse` / `--no-a64-lse` / `ALIEN_A64_LSE`, auto-on for macOS, iOS simulator and iOS `--minos >= 16`).
+  (`--a64-lse` / `--no-a64-lse` / `ALIEN_A64_LSE`, auto-on for macOS, iOS simulator and iOS `--minos >= 26`).
 - No PAC or BTI instruction is emitted anywhere. ACR context switches (`src/xa_acr_a64_switch.aln`) use a 160-byte
   frame (`stp-pre 29 30 31 -20` / `ldp-post 29 30 31 20`), switch `sp` between green threads, and seed fresh threads with
   an unsigned `&rt_acr_a64_ctx_trampoline` at `[sp + 8]`. The closure-call veneer in `src/xa_be_a64_prog_a.aln`
@@ -4407,7 +4407,7 @@ No AIR opcode; `+30` AIR LOC.
 - **Feature initialization** (written once before any second thread exists): static Linux and Android executables set
   `rt_has_lse` in `a64_detect_cpu_features` from `AT_HWCAP` bit 8 (`HWCAP_ATOMICS`); `--lib` and Android `.so` builds
   set it in `rt_lib_do_init` (under the existing 0 to 2 init lock) from `getauxval(AT_HWCAP)`; the JIT uses the host
-  runtime's initialized value; Apple targets use inline LSE (every supported Apple arm64 core has it), so `auto` emits no
+  runtime's initialized value; Apple macOS, iOS Simulator, and iOS `--minos >= 26` (A12+ floor) use inline LSE (while iOS `< 26` stays on ARMv8.0 LL/SC for A9/A9X and A10/A10X iPadOS compatibility), so `auto` emits no
   helper there. `rt_has_lse` is registered in `src/xa_air_rt_link.aln`.
 - Gate: identical results on the concurrency suite under `qemu-aarch64 -cpu cortex-a53` and `-cpu max`, statically
   linked and as a `--lib` `.so` (`[SKIP]` without qemu); per-width fixtures for `b1`, `i8`, `i16` (inline, no `bl`),

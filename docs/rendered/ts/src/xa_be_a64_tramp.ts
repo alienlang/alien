@@ -145,7 +145,7 @@ export function xaBeA64EmitExportCTramp(exportDecl: unknown, libPfx: unknown, tg
   return xaBeA64EmitExportCTrampLbl(exportDecl, libPfx, tgtDesc, al_str(xaFfiExpAlienFn(exportDecl)));
 }
 
-/** Emit the 5 core C-ABI library lifecycle wrapper symbols (plus 13 R2 ext-bytes wrappers when `eb-p`) plus rt_lib_run_init_on_tc. */
+/** Emit the 6 core C-ABI library lifecycle wrapper symbols (plus 13 R2 ext-bytes wrappers when `eb-p`) plus rt_lib_run_init_on_tc. */
 export function xaBeA64EmitLibLifecycleWrappersOpt(libPfx: unknown, ebP: unknown): unknown {
   const pfx = (stringp(libPfx) ? libPfx : "");
   const savedRegs = xaAppendFast([cons(29n, 32n), cons(30n, 40n)], xaBeA64TrampRegPairs(19n, 28n, 48n, null));
@@ -319,7 +319,7 @@ function xaBeA64EmitRunTrimGc(): unknown {
   return reverse(a);
 }
 
-/** Compatibility wrapper emitting all 18 AArch64 `--lib` lifecycle wrappers (5 core + 13 ext-bytes). */
+/** Compatibility wrapper emitting all 19 AArch64 `--lib` lifecycle wrappers (6 core + 13 ext-bytes). */
 export function xaBeA64EmitLibLifecycleWrappers(libPfx: unknown): unknown {
   return xaBeA64EmitLibLifecycleWrappersOpt(libPfx, true);
 }

@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 51 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 52 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_pal_open_flag_bit/1, xa_air_rt_pal_zeros/2, xa_air_rt_pal_concat_rev/2, xa_air_rt_pal_concat/1, xa_air_rt_pal_u64_bytes/3, xa_air_rt_pal_u64s_bytes/2, xa_air_rt_pal_data/0, xa_air_rt_pal_ext_names_loop/2, xa_air_rt_pal_import_names/0, xa_air_rt_pal_core_routines/0, xa_air_rt_pal_sync_net_routines/0, xa_air_rt_pal_compat_routines/0, xa_air_rt_pal_a64_pthread_tramp_ir/0, xa_air_rt_pal_x64_pthread_tramp_ir/0, xa_air_rt_pal_drop_fallback_tramp/2, xa_air_rt_pal_sys_routines/0, xa_air_rt_pal_routines/0, xa_air_rt_pal_routines_lazy/0]).
 
@@ -4674,236 +4674,284 @@ xa_air_rt_pal_mut_bytes_write() ->
         ]
     ]).
 
-%% Fast/slow split for automatic post-call trim on outermost `--lib` C-FFI exit.
+%% Root-drop invalidation for `--lib` idle-trim baseline (`TC+73800`: bits 0..47 live bytes, 48..55 countdown,
+%% 56..59 backoff exponent, 63 root-dirty). Wrapping any `prev` in a retaining cons `(cons prev x)` / `(cons x prev)`
+%% returns early as a 0-GC no-op. Otherwise, direct LOS or `>= 64 KiB` old-gen drops zero `TC+73800`/`TC+70136`
+%% (matching automatic exit-trim); `>= 64 KiB` `sbin` slabs, `>= 64 KiB` `ext-bytes` root drops (with a different
+%% backing string), and `>= 64 KiB` map/vec structural shrinks reset backoff (`idle0 | b63`); all other drops set
+%% bit 63 (`idle_raw | b63`) without causing automatic exit-trim storms or defeating exponential backoff.
 % local
-xa_air_rt_pal_lib_exit_trim_routines() ->
-    [
+xa_air_rt_pal_lib_drop_idle_routines() ->
+    [[
+        routine,
+        "rt_lib_drop_idle_if_ten",
+        [['$x7', tc, prev, v]],
+        '->',
+        nil,
+        [attrs, noguard],
         [
-            routine,
-            "rt_lib_drop_idle_if_ten",
-            [['$x7', tc, prev, v]],
-            '->',
-            nil,
-            [attrs, noguard],
+            impl,
+            [wasm32, [ret]],
             [
-                'if',
+                portable,
                 [
-                    'or',
-                    ['==', prev, v],
-                    ['==', [load, i64, ['i64->ptr', ['+', tc, 73800]], 0], 0],
-                    ['u>=', ['-', ['and', prev, 7], 1], 6]
-                ],
-                [ret]
-            ],
-            [
-                'let*',
-                [
+                    'let*',
                     [
-                        '$x2',
-                        obj,
-                        ['-', prev, ['and', prev, 7]],
-                        hdr,
-                        ['$x12', obj, [load, i64, ['i64->ptr', obj], 0], 0],
-                        os,
-                        ['tc-load', 'old-start'],
-                        oe,
-                        ['tc-load', 'old-end']
+                        [p73, ptr, ['i64->ptr', ['+', tc, 73800]]],
+                        [idle_raw, i64, [load, i64, p73, 0]],
+                        [idle0, i64, ['and', idle_raw, 281474976710655]],
+                        [ptg, i64, ['and', prev, 7]]
                     ],
-                    [in_old, b1, ['and', ['!=', os, 0], ['u<', ['-', obj, os], ['-', oe, os]]]]
-                ],
-                [
-                    'if',
-                    ['or', ['!=', ['and', hdr, 4], 0], in_old],
-                    [store, i64, ['i64->ptr', ['+', tc, 73832]], 0, 1]
-                ],
-                [
-                    '$x11',
-                    ['or', ['!=', ['and', hdr, 4], 0], ['and', in_old, ['u>=', [shr, hdr, 8], 65536]]],
-                    [store, i64, ['i64->ptr', ['+', tc, 73800]], 0, 0],
-                    [store, i64, ['i64->ptr', ['+', tc, 70136]], 0, 0],
-                    [ret]
-                ],
-                [
-                    'if',
-                    in_old,
+                    ['if', ['or', ['==', prev, v], ['==', idle0, 0], ['u>=', ['-', ptg, 1], 6]], [ret]],
                     [
-                        '$x8',
+                        'if',
+                        ['==', ['and', v, 7], 1],
                         [
-                            vtg,
-                            ['and', v, 7],
-                            vo,
-                            ['if', ['u<', ['-', vtg, 1], 6], ['-', v, vtg], 0],
-                            ns,
-                            ['tc-load', 'nursery-start'],
-                            ne,
-                            ['tc-load', 'nursery-end']
-                        ],
-                        [
-                            '$x11',
+                            'let',
+                            [[cvo, i64, ['-', v, 1]]],
                             [
-                                'or',
-                                ['==', vo, 0],
+                                'if',
                                 [
                                     'and',
-                                    ['or', ['==', ns, 0], ['u>=', ['-', vo, ns], ['-', ne, ns]]],
-                                    ['or', ['==', os, 0], ['u>=', ['-', vo, os], ['-', oe, os]]],
-                                    ['==', ['and', ['$x6', vo, 0], 4], 0]
+                                    ['!=', cvo, 0],
+                                    [
+                                        'or',
+                                        ['==', [load, i64, ['i64->ptr', cvo], 8], prev],
+                                        ['==', [load, i64, ['i64->ptr', cvo], 16], prev]
+                                    ]
+                                ],
+                                [ret]
+                            ]
+                        ]
+                    ],
+                    [
+                        'let*',
+                        [
+                            [obj, i64, ['-', prev, ptg]],
+                            [hdr, i64, ['$x12', obj, [load, i64, ['i64->ptr', obj], 0], 0]],
+                            [os, i64, ['tc-load', 'old-start']],
+                            [olen, i64, ['if', ['!=', os, 0], ['-', ['tc-load', 'old-end'], os], 0]],
+                            [in_old, b1, ['u<', ['-', obj, os], olen]],
+                            [psub, i64, ['and', hdr, 248]],
+                            [b63, i64, -9223372036854775808],
+                            [out, i64, 1]
+                        ],
+                        [
+                            'if',
+                            ['or', ['!=', ['and', hdr, 4], 0], ['and', in_old, ['u>=', [shr, hdr, 8], 65536]]],
+                            ['set!', out, 0],
+                            [
+                                'if',
+                                ['==', psub, 144],
+                                ['set!', out, ['or', ['if', ['u>=', [shr, hdr, 8], 65536], idle0, idle_raw], b63]],
+                                [
+                                    'if',
+                                    ['==', psub, 64],
+                                    [
+                                        'let*',
+                                        [
+                                            [sb, i64, [load, i64, ['i64->ptr', obj], 8]],
+                                            [vtg, i64, ['and', v, 7]],
+                                            [vo, i64, ['if', ['u<', ['-', vtg, 1], 6], ['-', v, vtg], 0]],
+                                            [
+                                                same_eb,
+                                                b1,
+                                                [
+                                                    'and',
+                                                    ['!=', vo, 0],
+                                                    ['==', vtg, 5],
+                                                    ['==', ['and', [load, i64, ['i64->ptr', vo], 0], 248], 64],
+                                                    ['==', [load, i64, ['i64->ptr', vo], 8], sb]
+                                                ]
+                                            ]
+                                        ],
+                                        [
+                                            'if',
+                                            ['not', same_eb],
+                                            [
+                                                'let',
+                                                [[eb_big, b1, ['==', 0, 1]]],
+                                                [
+                                                    'if',
+                                                    ['==', ['and', sb, 7], 2],
+                                                    [
+                                                        'let',
+                                                        [[sp, i64, ['-', sb, 2]]],
+                                                        [
+                                                            'if',
+                                                            ['!=', sp, 0],
+                                                            [
+                                                                'let',
+                                                                [[sh, i64, [load, i64, ['i64->ptr', sp], 0]]],
+                                                                ['if', ['or', ['!=', ['and', sh, 4], 0], ['and', ['or', ['==', ['and', sh, 248], 144], ['u<', ['-', sp, os], olen]], ['u>=', [shr, sh, 8], 65536]]], ['set!', eb_big, ['==', 0, 0]]]
+                                                            ]
+                                                        ]
+                                                    ]
+                                                ],
+                                                ['set!', out, ['or', ['if', eb_big, idle0, idle_raw], b63]]
+                                            ]
+                                        ]
+                                    ],
+                                    [
+                                        'if',
+                                        ['==', ['and', [shr, 577282354, [shr, psub, 3]], 1], 0],
+                                        ['if', in_old, ['set!', out, ['or', idle_raw, b63]]],
+                                        [
+                                            'let*',
+                                            [
+                                                [ns, i64, ['tc-load', 'nursery-start']],
+                                                [nlen, i64, ['if', ['!=', ns, 0], ['-', ['tc-load', 'nursery-end'], ns], 0]]
+                                            ],
+                                            [
+                                                'if',
+                                                ['or', in_old, ['u<', ['-', obj, ns], nlen]],
+                                                [
+                                                    'let*',
+                                                    [
+                                                        [vtg, i64, ['and', v, 7]],
+                                                        [vo, i64, ['if', ['u<', ['-', vtg, 1], 6], ['-', v, vtg], 0]],
+                                                        [drop_big, b1, ['==', 0, 1]]
+                                                    ],
+                                                    [
+                                                        'if',
+                                                        ['and', ['==', ptg, 5], ['or', ['==', psub, 168], ['==', psub, 104]]],
+                                                        [
+                                                            'let*',
+                                                            [
+                                                                [plen, i64, [load, i64, ['i64->ptr', obj], 8]],
+                                                                [same, b1, ['and', ['!=', vo, 0], ['==', vtg, 5], ['==', ['and', [load, i64, ['i64->ptr', vo], 0], 248], psub]]],
+                                                                [vlen, i64, ['if', same, [load, i64, ['i64->ptr', vo], 8], 0]],
+                                                                [min_drop, i64, ['if', ['==', psub, 168], 2048, 8192]]
+                                                            ],
+                                                            [
+                                                                'if',
+                                                                ['and', ['u>', plen, vlen], ['u>=', ['-', plen, vlen], min_drop]],
+                                                                ['set!', drop_big, ['==', 0, 0]]
+                                                            ]
+                                                        ]
+                                                    ],
+                                                    ['set!', out, ['or', ['if', drop_big, idle0, idle_raw], b63]]
+                                                ]
+                                            ]
+                                        ]
+                                    ]
                                 ]
-                            ],
-                            [store, i64, ['i64->ptr', ['+', tc, 73800]], 0, 0],
-                            [store, i64, ['i64->ptr', ['+', tc, 70136]], 0, 0]
+                            ]
+                        ],
+                        [
+                            'if',
+                            ['!=', out, 1],
+                            [
+                                progn,
+                                [store, i64, p73, 0, out],
+                                ['if', ['==', out, 0], [store, i64, ['i64->ptr', ['+', tc, 70136]], 0, 0]]
+                            ]
                         ]
                     ]
                 ]
             ]
-        ],
+        ]
+    ]].
+
+%% Fast/slow split for automatic post-call trim on outermost `--lib` C-FFI exit.
+% local
+xa_air_rt_pal_lib_exit_trim_routines() ->
+    (xa_air_rt_pal_lib_drop_idle_routines() ++ [
+    [
+        routine,
+        "rt_lib_exit_maybe_trim_slow",
+        nil,
+        '->',
+        nil,
+        [attrs, noguard],
         [
-            routine,
-            "rt_lib_exit_maybe_trim_slow",
-            nil,
-            '->',
-            nil,
-            [attrs, noguard],
+            impl,
+            [windows, [ret]],
+            [wasm32, [ret]],
             [
-                impl,
-                [windows, [ret]],
-                [wasm32, [ret]],
+                portable,
                 [
-                    portable,
+                    'let*',
+                    [
+                        [
+                            '$x2',
+                            tc,
+                            ['tc-load', base],
+                            hp,
+                            ['hp-get'],
+                            ns,
+                            ['tc-load', 'nursery-start'],
+                            ne,
+                            ['tc-load', 'nursery-end'],
+                            os,
+                            ['tc-load', 'old-start'],
+                            oe,
+                            ['tc-load', 'old-end'],
+                            ob,
+                            ['tc-load', 'old-bump'],
+                            as,
+                            ['and', ['tc-load', 'old-alt-start'], -2],
+                            ae,
+                            ['tc-load', 'old-alt-end'],
+                            m48,
+                            281474976710655,
+                            u_nur,
+                            ['if', ['and', ['!=', ns, 0], ['u>=', hp, ns], ['u<=', hp, ne]], ['-', hp, ns], 0],
+                            u_old,
+                            ['if', ['and', ['!=', os, 0], ['u>=', ob, os], ['u<=', ob, oe]], ['-', ob, os], 0],
+                            u_los,
+                            [load, i64, ['i64->ptr', ['+', tc, 69992]], 0],
+                            u_ten,
+                            ['if', ['u>', u_old, ['-', m48, u_los]], m48, ['+', u_old, u_los]],
+                            f_nur,
+                            ['if', ['and', ['!=', ns, 0], ['u>=', hp, ns], ['u<=', hp, ne]], ['-', ne, hp], 0],
+                            f_old,
+                            ['if', ['and', ['!=', os, 0], ['u>=', ob, os], ['u<=', ob, oe]], ['-', oe, ob], 0],
+                            f_alt,
+                            ['if', ['and', ['!=', as, 0], ['u>', ae, as]], ['-', ae, as], 0],
+                            nsz_cur,
+                            ['if', ['and', ['!=', ns, 0], ['u>', ne, ns]], ['-', ne, ns], 0],
+                            base_thr,
+                            ['if', ['u<=', nsz_cur, 4194304], 4194304, ['if', ['u>', nsz_cur, 8388608], 8388608, nsz_cur]],
+                            idle_raw,
+                            [load, i64, ['i64->ptr', ['+', tc, 73800]], 0],
+                            idle0,
+                            ['and', idle_raw, m48],
+                            idle_live,
+                            ['if', ['u<', u_ten, idle0], u_ten, idle0],
+                            thr0,
+                            ['if', ['u>', idle_live, 140737488355327], m48, [shl, idle_live, 1]],
+                            thr,
+                            ['if', ['u>', thr0, base_thr], thr0, base_thr],
+                            delta_ten,
+                            ['if', ['u>', u_ten, idle_live], ['-', u_ten, idle_live], 0]
+                        ],
+                        [ad0, b1, ['==', ['tc-load', 'arena-depth'], 0]],
+                        [need_gc, b1, ['and', ad0, ['or', ['u>', u_nur, thr], ['u>', delta_ten, thr]]]],
+                        ['$x2', pool_b, 0, nf, 8388608, nf_loc, 8388608]
+                    ],
+                    [
+                        'if',
+                        ['u<', u_ten, idle0],
+                        [store, i64, ['i64->ptr', ['+', tc, 73800]], 0, ['or', u_ten, ['and', idle_raw, -281474976710656]]]
+                    ],
+                    [
+                        impl,
+                        [
+                            'linux-kernel',
+                            ['set!', pool_b, ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_slab_pool"]], 16]]
+                        ]
+                    ],
+                    [impl, [apple, [progn, ['$x10', nf, 2097152, nf_loc, 4194304]]]],
                     [
                         'let*',
                         [
                             [
-                                '$x2',
-                                tc,
-                                ['tc-load', base],
-                                hp,
-                                ['hp-get'],
-                                ns,
-                                ['tc-load', 'nursery-start'],
-                                ne,
-                                ['tc-load', 'nursery-end'],
-                                os,
-                                ['tc-load', 'old-start'],
-                                oe,
-                                ['tc-load', 'old-end'],
-                                ob,
-                                ['tc-load', 'old-bump'],
-                                as,
-                                ['and', ['tc-load', 'old-alt-start'], -2],
-                                ae,
-                                ['tc-load', 'old-alt-end'],
-                                u_nur,
-                                ['if', ['and', ['!=', ns, 0], ['u>=', hp, ns], ['u<=', hp, ne]], ['-', hp, ns], 0],
-                                u_old,
-                                ['if', ['and', ['!=', os, 0], ['u>=', ob, os], ['u<=', ob, oe]], ['-', ob, os], 0],
-                                u_los,
-                                [load, i64, ['i64->ptr', ['+', tc, 69992]], 0],
-                                u_ten,
-                                ['if', ['u>', u_old, ['-', 9223372036854775807, u_los]], 9223372036854775807, ['+', u_old, u_los]],
-                                f_nur,
-                                ['if', ['and', ['!=', ns, 0], ['u>=', hp, ns], ['u<=', hp, ne]], ['-', ne, hp], 0],
-                                f_old,
-                                ['if', ['and', ['!=', os, 0], ['u>=', ob, os], ['u<=', ob, oe]], ['-', oe, ob], 0],
-                                f_alt,
-                                ['if', ['and', ['!=', as, 0], ['u>', ae, as]], ['-', ae, as], 0],
-                                nsz_cur,
-                                ['if', ['and', ['!=', ns, 0], ['u>', ne, ns]], ['-', ne, ns], 0],
-                                base_thr,
-                                ['if', ['u<=', nsz_cur, 4194304], 4194304, ['if', ['u>', nsz_cur, 8388608], 8388608, nsz_cur]],
-                                idle0,
-                                [load, i64, ['i64->ptr', ['+', tc, 73800]], 0],
-                                idle_live,
-                                ['if', ['u<', u_ten, idle0], u_ten, idle0],
-                                thr0,
-                                ['if', ['u>', idle_live, 4611686018427387903], 4611686018427387903, [shl, idle_live, 1]],
-                                thr,
-                                ['if', ['u>', thr0, base_thr], thr0, base_thr],
-                                delta_ten,
-                                ['if', ['u>', u_ten, idle_live], ['-', u_ten, idle_live], 0]
-                            ],
-                            [ad0, b1, ['==', ['tc-load', 'arena-depth'], 0]],
-                            [need_gc, b1, ['and', ad0, ['or', ['u>', u_nur, thr], ['u>', delta_ten, thr]]]],
-                            ['$x2', pool_b, 0, nf, 4194304, nf_loc, 4194304]
-                        ],
-                        ['if', ['u<', u_ten, idle0], [store, i64, ['i64->ptr', ['+', tc, 73800]], 0, u_ten]],
-                        [
-                            impl,
-                            [
-                                'linux-kernel',
-                                ['set!', pool_b, ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_slab_pool"]], 16]]
-                            ]
-                        ],
-                        [impl, [apple, [progn, ['$x10', nf, 2097152, nf_loc, 4194304]]]],
-                        [
-                            'let*',
-                            [
-                                [
-                                    ep,
-                                    i64,
-                                    [
-                                        'if',
-                                        ['u>', nsz_cur, nf_loc],
-                                        [
-                                            'or',
-                                            ['+', ['+', ['tc-load', 'gc-minor-cnt'], ['tc-load', 'gc-major-cnt']], 1],
-                                            4611686018427387904
-                                        ],
-                                        ['+', ['tc-load', 'gc-major-cnt'], 1]
-                                    ]
-                                ],
-                                [
-                                    loc_trim,
-                                    b1,
-                                    [
-                                        'and',
-                                        ad0,
-                                        ['!=', ep, ['$x6', ['+', tc, 70136], 0]],
-                                        ['or', ['u>', f_old, 4194304], ['u>', f_alt, 4194304], ['u>', f_nur, nf_loc]]
-                                    ]
-                                ]
-                            ],
-                            [
-                                '$x11',
-                                ['and', ['not', need_gc], ['not', loc_trim]],
-                                ['if', ['u>', pool_b, 0], [impl, ['linux-kernel', [call, "rt_w1s_slab_pool_op", 2, 0, 0]]]],
-                                ['if', ad0, [store, i64, ['i64->ptr', ['+', tc, 70136]], 0, ep]],
-                                [ret]
-                            ]
-                        ],
-                        [
-                            '$x11',
-                            need_gc,
-                            ['tc-store', 'is-major', 1],
-                            ['call-void', "rt_gc_run"],
-                            [
-                                '$x8',
-                                [l1, ['tc-load', 'gc-bytes-live'], l2, [load, i64, ['i64->ptr', ['+', tc, 69992]], 0]],
-                                [
-                                    store,
-                                    i64,
-                                    ['i64->ptr', ['+', tc, 73800]],
-                                    0,
-                                    ['if', ['u>', l1, ['-', 9223372036854775807, l2]], 9223372036854775807, ['+', l1, l2]]
-                                ],
-                                [store, i64, ['i64->ptr', ['+', tc, 73832]], 0, 0]
-                            ]
-                        ],
-                        [
-                            '$x8',
-                            [
-                                '_n',
-                                [call, "rt_lib_trim_tc_unused", tc, ['hp-get'], 2097152, nf],
-                                ns2,
-                                ['tc-load', 'nursery-start'],
-                                ne2,
-                                ['tc-load', 'nursery-end'],
-                                nsz2,
-                                ['if', ['and', ['!=', ns2, 0], ['u>', ne2, ns2]], ['-', ne2, ns2], 0],
-                                ep2,
+                                ep,
+                                i64,
                                 [
                                     'if',
-                                    ['u>', nsz2, nf_loc],
+                                    ['u>', nsz_cur, nf_loc],
                                     [
                                         'or',
                                         ['+', ['+', ['tc-load', 'gc-minor-cnt'], ['tc-load', 'gc-major-cnt']], 1],
@@ -4913,83 +4961,142 @@ xa_air_rt_pal_lib_exit_trim_routines() ->
                                 ]
                             ],
                             [
-                                impl,
+                                loc_trim,
+                                b1,
                                 [
-                                    apple,
-                                    [
-                                        'let',
-                                        [[rlo, i64, [load, i64, ['i64->ptr', ['+', tc, 73776]], 0]]],
-                                        ['if', ['and', ['!=', rlo, 0], ['u>=', rlo, ['hp-get']], ['u<', rlo, ['hl-get']]], ['hl-set', rlo]]
-                                    ]
+                                    'and',
+                                    ad0,
+                                    ['!=', ep, ['$x6', ['+', tc, 70136], 0]],
+                                    ['or', ['u>', f_old, 4194304], ['u>', f_alt, 4194304], ['u>', f_nur, nf_loc]]
                                 ]
-                            ],
-                            [store, i64, ['i64->ptr', ['+', tc, 70136]], 0, ep2],
+                            ]
+                        ],
+                        [
+                            '$x11',
+                            ['and', ['not', need_gc], ['not', loc_trim]],
+                            ['if', ['u>', pool_b, 0], [impl, ['linux-kernel', [call, "rt_w1s_slab_pool_op", 2, 0, 0]]]],
+                            ['if', ad0, [store, i64, ['i64->ptr', ['+', tc, 70136]], 0, ep]],
                             [ret]
                         ]
-                    ]
-                ]
-            ]
-        ],
-        [
-            routine,
-            "rt_lib_exit_maybe_trim",
-            nil,
-            '->',
-            nil,
-            [attrs, noguard],
-            [
-                impl,
-                [windows, [ret]],
-                [wasm32, [ret]],
-                [
-                    portable,
+                    ],
+                    [
+                        '$x11',
+                        need_gc,
+                        ['tc-store', 'is-major', 1],
+                        ['call-void', "rt_gc_run"],
+                        [
+                            '$x8',
+                            [l1, ['tc-load', 'gc-bytes-live'], l2, [load, i64, ['i64->ptr', ['+', tc, 69992]], 0]],
+                            [
+                                store,
+                                i64,
+                                ['i64->ptr', ['+', tc, 73800]],
+                                0,
+                                ['if', ['u>', l1, ['-', m48, l2]], m48, ['+', l1, l2]]
+                            ]
+                        ]
+                    ],
                     [
                         '$x8',
                         [
-                            tc,
-                            ['tc-load', base],
-                            ep,
-                            ['+', ['tc-load', 'gc-major-cnt'], 1],
-                            pool_b,
-                            0,
-                            ns,
+                            '_n',
+                            [call, "rt_lib_trim_tc_unused", tc, ['hp-get'], 2097152, nf],
+                            ns2,
                             ['tc-load', 'nursery-start'],
-                            nsz,
-                            ['-', ['tc-load', 'nursery-end'], ns],
-                            u_nur,
-                            ['-', ['hp-get'], ns],
-                            u_old,
-                            ['-', ['tc-load', 'old-bump'], ['tc-load', 'old-start']],
-                            nf_loc,
-                            4194304
+                            ne2,
+                            ['tc-load', 'nursery-end'],
+                            nsz2,
+                            ['if', ['and', ['!=', ns2, 0], ['u>', ne2, ns2]], ['-', ne2, ns2], 0],
+                            ep2,
+                            [
+                                'if',
+                                ['u>', nsz2, nf_loc],
+                                [
+                                    'or',
+                                    ['+', ['+', ['tc-load', 'gc-minor-cnt'], ['tc-load', 'gc-major-cnt']], 1],
+                                    4611686018427387904
+                                ],
+                                ['+', ['tc-load', 'gc-major-cnt'], 1]
+                            ]
                         ],
                         [
                             impl,
                             [
-                                'linux-kernel',
-                                ['set!', pool_b, ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_slab_pool"]], 16]]
+                                apple,
+                                [
+                                    'let',
+                                    [[rlo, i64, [load, i64, ['i64->ptr', ['+', tc, 73776]], 0]]],
+                                    ['if', ['and', ['!=', rlo, 0], ['u>=', rlo, ['hp-get']], ['u<', rlo, ['hl-get']]], ['hl-set', rlo]]
+                                ]
                             ]
                         ],
-                        [impl, [apple, ['set!', nf_loc, 4194304]]],
-                        [
-                            'if',
-                            [
-                                'and',
-                                ['==', ep, ['$x6', ['+', tc, 70136], 0]],
-                                ['==', [load, i64, ['i64->ptr', ['+', tc, 69704]], 0], 0],
-                                ['==', pool_b, 0],
-                                ['u<=', nsz, nf_loc],
-                                ['u<=', u_nur, 4194304],
-                                ['u<=', u_old, 4194304]
-                            ],
-                            [ret]
-                        ],
-                        [tailcall, "rt_lib_exit_maybe_trim_slow"]
+                        [store, i64, ['i64->ptr', ['+', tc, 70136]], 0, ep2],
+                        [ret]
                     ]
                 ]
             ]
         ]
-    ].
+    ],
+    [
+        routine,
+        "rt_lib_exit_maybe_trim",
+        nil,
+        '->',
+        nil,
+        [attrs, noguard],
+        [
+            impl,
+            [windows, [ret]],
+            [wasm32, [ret]],
+            [
+                portable,
+                [
+                    '$x8',
+                    [
+                        tc,
+                        ['tc-load', base],
+                        ep,
+                        ['+', ['tc-load', 'gc-major-cnt'], 1],
+                        pool_b,
+                        0,
+                        ns,
+                        ['tc-load', 'nursery-start'],
+                        nsz,
+                        ['-', ['tc-load', 'nursery-end'], ns],
+                        u_nur,
+                        ['-', ['hp-get'], ns],
+                        u_old,
+                        ['-', ['tc-load', 'old-bump'], ['tc-load', 'old-start']],
+                        nf_loc,
+                        8388608
+                    ],
+                    [
+                        impl,
+                        [
+                            'linux-kernel',
+                            ['set!', pool_b, ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_slab_pool"]], 16]]
+                        ]
+                    ],
+                    [impl, [apple, ['set!', nf_loc, 4194304]]],
+                    [
+                        'if',
+                        [
+                            'and',
+                            ['==', ep, ['$x6', ['+', tc, 70136], 0]],
+                            ['==', [load, i64, ['i64->ptr', ['+', tc, 69704]], 0], 0],
+                            ['==', pool_b, 0],
+                            ['u<=', nsz, nf_loc],
+                            ['u<=', u_nur, 4194304],
+                            ['u<=', u_old, 4194304]
+                        ],
+                        [ret]
+                    ],
+                    [tailcall, "rt_lib_exit_maybe_trim_slow"]
+                ]
+            ]
+        ]
+    ]
+]).
 
 %% No-TC shallow Tier-0 FFI fast-path helpers (return sentinel 15 to bail cleanly to general trampoline).
 % local

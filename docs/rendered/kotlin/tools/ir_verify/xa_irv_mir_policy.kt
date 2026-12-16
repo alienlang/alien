@@ -800,6 +800,7 @@ private fun xavAmirRtFfiAllowP(lbl: String): Boolean {
                     lbl == "rt_ffi_secret_alloc" ||
                     lbl == "rt_ffi_set_last_err" ||
                     lbl == "rt_ffi_set_last_err_val" ||
+                    lbl == "rt_ffi_set_last_err_val_h" ||
                     lbl == "rt_ffi_skip_json_ws" ||
                     lbl == "rt_ffi_span_eq" ||
                     lbl == "rt_ffi_state_get" ||
@@ -2246,7 +2247,10 @@ private fun xavAmirRtArityFfi(nm: String): Long {
                     nm == "rt_ffi_state_get" -> {
                         return 0L
                     }
-                    (nm == "rt_ffi_secret_alloc" || nm == "rt_ffi_set_last_err_val" || nm == "rt_ffi_state_set") -> {
+                    (nm == "rt_ffi_secret_alloc" ||
+                        nm == "rt_ffi_set_last_err_val" ||
+                        nm == "rt_ffi_set_last_err_val_h" ||
+                        nm == "rt_ffi_state_set") -> {
                         return 1L
                     }
                     nm == "rt_ffi_set_last_err" -> {

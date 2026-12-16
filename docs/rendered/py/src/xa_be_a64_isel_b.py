@@ -696,19 +696,19 @@ def xa_be_a64_parse_major_loop(s, i, n, acc):
         else:
             return acc
 
-# Extract the major version integer from a packed `major<<16|...` minos int or `"major.minor..."` string (default 17).
+# Extract the major version integer from a packed `major<<16|...` minos int or `"major.minor..."` string (default 16).
 def xa_be_a64_minos_major(v):
     if (v is None):
-        return 17
+        return 16
     elif numberp(v):
         if (v > 0):
             return (v >> 16)
         else:
-            return 17
+            return 16
     elif (stringp(v) and (al_len(v) > 0)):
         return xa_be_a64_parse_major_loop(v, 0, al_len(v), 0)
     else:
-        return 17
+        return 16
 
 # Return `mt-opts` with slot 6 (`a64-lse-mode`: `'on` or `'off`) set when `lse-mode` is non-nil; else `mo` unchanged.
 def xa_be_a64_mt_opts_with_lse(mo, lse_mode):
@@ -769,7 +769,8 @@ def xa_be_a64_cmod_with_lse(cmod, lse_mode):
         return xa_cmod_set_cflags(cmod, xa_cflags_with_mt(cf, mo1))
 
 # Return true when `cmod` should emit ARMv8.1-A LSE atomics (explicit `--a64-lse`/`--no-a64-lse`, else auto on
-# Darwin, iOS-sim, and iOS with `minos >= 16`; iOS `< 16` and Linux/Android default to ARMv8.0 LL/SC).
+# Darwin, iOS-sim, and iOS with `minos >= 26` [A12+ floor matching Apple Clang]; iOS `< 26` [incl. default 16.0
+# for A9 iPadOS 16 and 17/18 for A10/A10X iPadOS 17/18] and Linux/Android default to ARMv8.0 LL/SC).
 def xa_be_a64_use_lse_p(cmod):
     if (cmod is None):
         return None
@@ -789,7 +790,7 @@ def xa_be_a64_use_lse_p(cmod):
                 if (al_equal(os, "darwin") or al_equal(os, "ios-sim")):
                     return True
                 elif al_equal(os, "ios"):
-                    return al_bool((xa_be_a64_minos_major((xa_nth_safe(4, mo) if pairp(mo) else None)) >= 16))
+                    return al_bool((xa_be_a64_minos_major((xa_nth_safe(4, mo) if pairp(mo) else None)) >= 26))
                 else:
                     return None
 

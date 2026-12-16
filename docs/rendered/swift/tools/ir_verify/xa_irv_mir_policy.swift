@@ -696,6 +696,7 @@ private func xavAmirRtFfiAllowP(_ lbl: String) -> Bool {
                 lbl == "rt_ffi_secret_alloc" ||
                 lbl == "rt_ffi_set_last_err" ||
                 lbl == "rt_ffi_set_last_err_val" ||
+                lbl == "rt_ffi_set_last_err_val_h" ||
                 lbl == "rt_ffi_skip_json_ws" ||
                 lbl == "rt_ffi_span_eq" ||
                 lbl == "rt_ffi_state_get" ||
@@ -1857,7 +1858,10 @@ private func xavAmirRtArityFfi(_ nm: String) -> Int64 {
         case 115:
             if nm == "rt_ffi_state_get" {
                 return 0
-            } else if (nm == "rt_ffi_secret_alloc" || nm == "rt_ffi_set_last_err_val" || nm == "rt_ffi_state_set") {
+            } else if (nm == "rt_ffi_secret_alloc" ||
+                nm == "rt_ffi_set_last_err_val" ||
+                nm == "rt_ffi_set_last_err_val_h" ||
+                nm == "rt_ffi_state_set") {
                 return 1
             } else if nm == "rt_ffi_set_last_err" {
                 return 2

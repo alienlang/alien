@@ -2983,7 +2983,7 @@ function xalExtEnsureObj(target, topoIdxs, fvec, ordHashes, srcMap, compiler, tc
 // local
 /** @param {string} target @param {string} outPath @param {string} objPath @param {bigint} parseHits @param {bigint} parseMisses @param {boolean} objHit @param {boolean} dbgP @returns {string} */
 function xalExtLinkPlanJson(target, outPath, objPath, parseHits, parseMisses, objHit, dbgP) {
-  const cmd = (al_equal(target, "aarch64-apple-ios") ? ["clang", "-arch", "arm64", "-mios-version-min=17.0", "-Wl,-dead_strip", outPath] : (al_equal(target, "aarch64-apple-ios-sim") ? ["clang", "-arch", "arm64", "-mios-simulator-version-min=17.0", "-Wl,-dead_strip", outPath] : (al_truthy(dbgP) ? [
+  const cmd = (al_equal(target, "aarch64-apple-ios") ? ["clang", "-arch", "arm64", "-mios-version-min=16.0", "-Wl,-dead_strip", outPath] : (al_equal(target, "aarch64-apple-ios-sim") ? ["clang", "-arch", "arm64", "-mios-simulator-version-min=16.0", "-Wl,-dead_strip", outPath] : (al_truthy(dbgP) ? [
     "lld-link",
     "/nologo",
     "/debug:dwarf",

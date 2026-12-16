@@ -797,7 +797,8 @@
       (equal tgt "rt_arena_unwind_to_depth") (equal tgt "rt_arena_exit_mv") (equal tgt "rt_sandbox_tick")
       (equal tgt "rt_ffi_f64_dot_ptr_u") (equal tgt "rt_ffi_read_f64_u") (equal tgt "rt_ffi_read_f32_u")
       (equal tgt "rt_ffi_cleanup_pop_one") (equal tgt "rt_ffi_cleanup_unwind")
-      (equal tgt "rt_ffi_set_last_err") (equal tgt "rt_ffi_clear_last_err") (equal tgt "rt_ffi_set_last_err_val")
+      (equal tgt "rt_ffi_set_last_err") (equal tgt "rt_ffi_clear_last_err")
+      (equal tgt "rt_ffi_set_last_err_val") (equal tgt "rt_ffi_set_last_err_val_h")
       (and (stringp tgt) (string-eq-at tgt 0 "rt_ffi_val_to_"))
       (fx> (xav-amir-vec-scratch-size tgt) 0)))
 

@@ -1335,9 +1335,13 @@ def xav_rt_i64_unbox_p(tgt):
                                                                                                                                                                         else (
                                                                                                                                                                             True
                                                                                                                                                                             if al_equal(tgt, "rt_ffi_set_last_err_val")
-                                                                                                                                                                            else al_or(
-                                                                                                                                                                                (string_eq_at(tgt, 0, "rt_ffi_val_to_") if stringp(tgt) else None),
-                                                                                                                                                                                lambda: al_bool((xav_amir_vec_scratch_size(tgt) > 0))
+                                                                                                                                                                            else (
+                                                                                                                                                                                True
+                                                                                                                                                                                if al_equal(tgt, "rt_ffi_set_last_err_val_h")
+                                                                                                                                                                                else al_or(
+                                                                                                                                                                                    (string_eq_at(tgt, 0, "rt_ffi_val_to_") if stringp(tgt) else None),
+                                                                                                                                                                                    lambda: al_bool((xav_amir_vec_scratch_size(tgt) > 0))
+                                                                                                                                                                                )
                                                                                                                                                                             )
                                                                                                                                                                         )
                                                                                                                                                                     )

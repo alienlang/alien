@@ -819,7 +819,6 @@ function xaAirRtPalFfiErrorsAndPointers() {
       sym("->"),
       null,
       [sym("attrs"), sym("noguard")],
-      [sym("call-void"), "rt_ffi_handle_poison_busy"],
       [
         sym("$x8"),
         [sym("w"), [sym("val->i64"), sym("v")], sym("tg"), [sym("and"), sym("w"), 7n]],
@@ -849,6 +848,16 @@ function xaAirRtPalFfiErrorsAndPointers() {
           [sym("call-void"), "rt_ffi_set_last_err", [sym("+"), sym("fb"), 16n], sym("fblen")]
         ]
       ]
+    ],
+    [
+      sym("routine"),
+      "rt_ffi_set_last_err_val_h",
+      [[sym("v"), sym("val")]],
+      sym("->"),
+      null,
+      [sym("attrs"), sym("noguard")],
+      [sym("call-void"), "rt_ffi_handle_poison_busy"],
+      [sym("call-void"), "rt_ffi_set_last_err_val", sym("v")]
     ],
     [
       sym("routine"),
@@ -4981,15 +4990,25 @@ function xaAirRtPalFfiState() {
         ]
       ],
       [
-        sym("$x9"),
-        [sym("prev"), [sym("$x6"), [sym("sym-addr"), "rt_ffi_state_root"], 0n]],
-        [sym("store"), sym("val"), [sym("i64->ptr"), [sym("sym-addr"), "rt_ffi_state_root"]], 0n, sym("v")],
+        sym("impl"),
         [
-          sym("call-void"),
-          "rt_lib_drop_idle_if_ten",
-          [sym("tc-load"), sym("base")],
-          sym("prev"),
-          [sym("val->i64"), sym("v")]
+          sym("wasm32"),
+          [sym("store"), sym("val"), [sym("i64->ptr"), [sym("sym-addr"), "rt_ffi_state_root"]], 0n, sym("v")]
+        ],
+        [
+          sym("portable"),
+          [
+            sym("$x9"),
+            [sym("prev"), [sym("$x6"), [sym("sym-addr"), "rt_ffi_state_root"], 0n]],
+            [sym("store"), sym("val"), [sym("i64->ptr"), [sym("sym-addr"), "rt_ffi_state_root"]], 0n, sym("v")],
+            [
+              sym("call-void"),
+              "rt_lib_drop_idle_if_ten",
+              [sym("tc-load"), sym("base")],
+              sym("prev"),
+              [sym("val->i64"), sym("v")]
+            ]
+          ]
         ]
       ],
       [sym("ret"), sym("v")]

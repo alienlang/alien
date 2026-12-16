@@ -20,11 +20,11 @@
     ((equal os "ios-sim") 7)
     (t (error (cat "xa-obj-macho-emit: unsupported Apple OS: " (str os))))))
 
-;; Return the default LC_BUILD_VERSION minos value for an Apple OS (14.0.0 macOS, 17.0.0 iOS/iOS-sim).
+;; Return the default LC_BUILD_VERSION minos value for an Apple OS (14.0.0 macOS, 16.0.0 iOS/iOS-sim).
 (def xa-macho-default-minos (os)
   (if (equal os "darwin")
     (xa-macho-pack-ver 14 0 0)
-    (xa-macho-pack-ver 17 0 0)))
+    (xa-macho-pack-ver 16 0 0)))
 
 ;; Map an ObjBundle section symbol (text, rodata, data, bss) to its 1-based Mach-O section ordinal.
 (def xa-macho-sec-ord (sec has-ro)

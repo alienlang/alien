@@ -950,6 +950,7 @@ func xavAmirRtFfiAllowP(lbl string) bool {
 				alEqual(lbl, "rt_ffi_secret_alloc") ||
 				alEqual(lbl, "rt_ffi_set_last_err") ||
 				alEqual(lbl, "rt_ffi_set_last_err_val") ||
+				alEqual(lbl, "rt_ffi_set_last_err_val_h") ||
 				alEqual(lbl, "rt_ffi_skip_json_ws") ||
 				alEqual(lbl, "rt_ffi_span_eq") ||
 				alEqual(lbl, "rt_ffi_state_get") ||
@@ -2143,6 +2144,7 @@ func xavAmirRtArityFfi(nm string) int64 {
 				return 0
 			} else if (alEqual(nm, "rt_ffi_secret_alloc") ||
 				alEqual(nm, "rt_ffi_set_last_err_val") ||
+				alEqual(nm, "rt_ffi_set_last_err_val_h") ||
 				alEqual(nm, "rt_ffi_state_set")) {
 				return 1
 			} else if alEqual(nm, "rt_ffi_set_last_err") {

@@ -393,7 +393,8 @@ The unified driver ([`tools/xa_cli.aln`](../tools/xa_cli.aln)) wraps compilation
   - **Freestanding bare-metal (Typed Alien-S):** `x86-64-none` (aliases: `x86_64-none`, `x86_64-unknown-none`, `x86-64-unknown-none`, `x86_64-none-elf`) and `aarch64-none` (aliases: `arm64-none`, `aarch64-unknown-none`, `aarch64-none-elf`)
 - **`--a64-lse` / `--no-a64-lse`:**
   - Force ARMv8.1-A LSE atomics (`casal`/`ldaddal`/`swpal`) on or off (baseline ARMv8.0 LL/SC) for AArch64 targets (also `ALIEN_A64_LSE=1|0`; CLI overrides env).
-  - Auto-enabled on `aarch64-apple-darwin`, `aarch64-apple-ios-sim`, and `aarch64-apple-ios` with `--minos >= 16` (default `17.0`); disabled on iOS `< 16`, `aarch64-linux`, and `aarch64-linux-android`.
+  - Auto-enabled on `aarch64-apple-darwin`, `aarch64-apple-ios-sim`, and `aarch64-apple-ios` with `--minos >= 26` (Apple A12+ floor matching Apple Clang); disabled on iOS `< 26` (default `16.0` and `17.x`/`18.x`), `aarch64-linux`, and `aarch64-linux-android`.
+  - Static ARMv8.0 CRC32 requires `--minos >= 17` on iOS (A10+ floor; iOS `< 17` uses software CRC32C).
 - **`--a64-dotprod` / `--no-a64-dotprod`:**
   - Emit ARMv8.2-A `+dotprod` `sdot vD.4s, vA.16b, vB.16b` (`--a64-dotprod`) or baseline ARMv8.0-A NEON `smull`/`saddlp`/`addp` (`--no-a64-dotprod`) for signed-byte `v.sdot` on AArch64 targets.
   - Disabled by default on every AArch64 target (including `aarch64-linux`, `aarch64-linux-android`, `aarch64-apple-darwin`, `aarch64-apple-ios-sim`, and `aarch64-apple-ios`) so default builds stay portable across ARMv8.0-A and A10/A11/A12-class devices without `FEAT_DotProd`.
@@ -409,8 +410,8 @@ The unified driver ([`tools/xa_cli.aln`](../tools/xa_cli.aln)) wraps compilation
 - **`--no-actor-fastpath`:** Disable [stock delegation](ACR.md#1-zero-stock-cost--repository-layout) for eligible actor-free x86-64 files under `--acr`.
 - **`--bin`, `--out-elf <path>`:** Output ELF64 path (or a clang-linked Mach-O on a macOS host; default: temp file cleaned up after run).
 - **`--out-obj <path>`:** Emit a relocatable object (`ELF64` `.o` on Linux/Android, `Mach-O` `.o` on Apple, `COFF` `.obj` on Windows) or a final `.wasm` module (`wasm32`); zero external tools.
-- **`--lib`:** Library mode (valid with `--out-obj`/`--link-*`; implied and required on `aarch64-apple-ios*`). Exports `(export-c ...)` symbols plus the 5 lifecycle exports.
-- **`--lib-prefix <ident>`:** ASCII C identifier prefix for the 5 library lifecycle exports (`<pfx>alien_*`).
+- **`--lib`:** Library mode (valid with `--out-obj`/`--link-*`; implied and required on `aarch64-apple-ios*`). Exports `(export-c ...)` symbols plus the 6 core lifecycle exports (and 13 hosted POSIX native `ext-bytes` exports unless shaken under `-Os` when unused).
+- **`--lib-prefix <ident>`:** ASCII C identifier prefix for the emitted library lifecycle exports (`<pfx>alien_*`, 6 core plus hosted POSIX native `ext-bytes` exports).
 - **`--lib-tc=<gs|r15>` (`--lib-tc <gs|r15>`):**
   - Thread Context base-register mode for `x86-64-linux --lib` objects (default: `gs`).
   - `r15` emits a closed-bundle object pinning `r15` as TC with zero `%gs:`, `rdgsbase`/`wrgsbase`, or `arch_prctl` GS syscalls (compiling runtime helpers live instead of using `gs:` templates), fails closed on `!jit`, `--freestanding`, `--check-only`, XAO, and daemon modes, and isolates `--mod-cache` keys.
@@ -439,7 +440,7 @@ The unified driver ([`tools/xa_cli.aln`](../tools/xa_cli.aln)) wraps compilation
 - **`--link-shared <path>`:** Emit a temp `.o` (`--lib`) and link a shared library (`.so`/`.dylib`/`.dll`) via host `cc` (NDK clang on Android; `lld-link`/`link.exe` on Windows; unsupported on `wasm32`).
 - **`--soname <name>`:**
   - ELF `DT_SONAME` for `--link-shared` on Linux/Android (`1..255` bytes of `[A-Za-z0-9._+-]`, passed as `-Xlinker -soname -Xlinker <name>`).
-  - Android defaults soname to the output filename, always adds `-Wl,-z,noexecstack` and `-Wl,-z,text`, and keeps only `(export-c ...)` plus the 5 lifecycle symbols `GLOBAL` (`rt_*`/`xa_*` stay `LOCAL`).
+  - Android defaults soname to the output filename, always adds `-Wl,-z,noexecstack` and `-Wl,-z,text`, and keeps only `(export-c ...)` plus the emitted lifecycle symbols `GLOBAL` (`rt_*`/`xa_*` stay `LOCAL`).
 - **`--link-staticlib <path>`:** Emit a temp `.o` (`--lib`) and archive a static library (`.a`/`.lib`) via host `ar` (`llvm-ar rcsD --format=darwin` on non-macOS Apple cross-builds).
 - **`--link-lib <name>`:** Repeatable library name (`-l<name>`) forwarded to `--link-exe`/`--link-shared`.
 - **`--link-dir <dir>`:** Repeatable library search directory (`-L<dir>`) forwarded to `--link-exe`/`--link-shared`.

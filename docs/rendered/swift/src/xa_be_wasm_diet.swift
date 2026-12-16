@@ -7251,14 +7251,7 @@ func xaBeWasmBuildRtMode(_ td: Any?, _ lmod: Any?, _ cmod: Any?, _ dm: Any?, _ b
     let r2 = (pairp(exps) ? xaBeWasmExpRoots(exps, r1) : r1)
     let r3a = (capsIn["uses-ffi-cleanup"] != nil ? ("rt_ffi_cleanup_unwind", r2) : r2)
     let r3b = ((xaTgtImplHasP(r0, "rt_fbip_f64_vec_set")) != nil ? ("rt_wasm_fbip_f64_vec_set_slow", r3a) : r3a)
-    let r3 = ({
-        if ((xaTgtImplHasP(r0, "rt_ffi_handle_take")) != nil ||
-            (xaTgtImplHasP(r0, "rt_ffi_handle_new")) != nil) {
-            return ("rt_ffi_handle_poison_busy", r3b)
-        } else {
-            return r3b
-        }
-    }())
+    let r3 = ((xaTgtImplHasP(r0, "rt_ffi_handle_take")) != nil ? ("rt_ffi_handle_poison_busy", r3b) : r3b)
     let r4 = ({
         if capsIn["uses-arena"] != nil {
             return xaAppendFast(

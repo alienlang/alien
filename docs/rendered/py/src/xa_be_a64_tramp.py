@@ -130,7 +130,7 @@ def xa_be_a64_emit_callback_tramps_lse(cbs, lib_p, tgt_desc, fn_lbl_map, lse_p):
 def xa_be_a64_emit_export_c_tramp(export_decl, lib_pfx, tgt_desc):
     return xa_be_a64_emit_export_c_tramp_lbl(export_decl, lib_pfx, tgt_desc, str(xa_ffi_exp_alien_fn(export_decl)))
 
-# Emit the 5 core C-ABI library lifecycle wrapper symbols (plus 13 R2 ext-bytes wrappers when `eb-p`) plus rt_lib_run_init_on_tc.
+# Emit the 6 core C-ABI library lifecycle wrapper symbols (plus 13 R2 ext-bytes wrappers when `eb-p`) plus rt_lib_run_init_on_tc.
 def xa_be_a64_emit_lib_lifecycle_wrappers_opt(lib_pfx, eb_p):
     pfx = (lib_pfx if stringp(lib_pfx) else "")
     saved_regs = xa_append_fast([cons(29, 32), cons(30, 40)], xa_be_a64_tramp_reg_pairs(19, 28, 48, None))
@@ -496,7 +496,7 @@ def xa_be_a64_emit_run_trim_gc():
     )([[sym("lbl"), "rt_lib_run_trim_gc_on_tc"]])
     return reverse(a)
 
-# Compatibility wrapper emitting all 18 AArch64 `--lib` lifecycle wrappers (5 core + 13 ext-bytes).
+# Compatibility wrapper emitting all 19 AArch64 `--lib` lifecycle wrappers (6 core + 13 ext-bytes).
 def xa_be_a64_emit_lib_lifecycle_wrappers(lib_pfx):
     return xa_be_a64_emit_lib_lifecycle_wrappers_opt(lib_pfx, True)
 

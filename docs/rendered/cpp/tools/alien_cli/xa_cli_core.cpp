@@ -2439,7 +2439,7 @@ template <typename A = AlVal>
   (void)(al_print("                            wasm32-unknown-unknown (wasm32, wasm32-web), wasm32-wasi (wasm32-wasip1),"));
   (void)(al_print("                            x86-64-none (x86_64-none, x86_64-unknown-none, x86-64-unknown-none, x86_64-none-elf),"));
   (void)(al_print("                            aarch64-none (arm64-none, aarch64-unknown-none, aarch64-none-elf)"));
-  (void)(al_print("  --a64-lse                 Force ARMv8.1-A LSE atomics on any AArch64 target (auto-ON on macOS, iOS-sim, iOS >= 16)"));
+  (void)(al_print("  --a64-lse                 Force ARMv8.1-A LSE atomics on any AArch64 target (auto-ON on macOS, iOS-sim, iOS >= 26)"));
   (void)(al_print("  --no-a64-lse              Force ARMv8.0 LL/SC atomics on any AArch64 target (overrides auto-LSE and ALIEN_A64_LSE)"));
   (void)(al_print("  --a64-dotprod             Emit ARMv8.2-A +dotprod sdot on AArch64 (OFF by default on every AArch64 target)"));
   (void)(al_print("  --no-a64-dotprod          Force ARMv8.0 baseline NEON for v.sdot on AArch64 (default on every AArch64 target)"));
@@ -2448,7 +2448,7 @@ template <typename A = AlVal>
   (void)(al_print("  --out-obj <path>          Emit a relocatable object: ELF64 .o (Linux/Android), Mach-O .o (Apple),"));
   (void)(al_print("                            COFF .obj (Windows) or a .wasm module (wasm32); zero external tools"));
   (void)(al_print("  --lib                     Library mode (valid with --out-obj/--link-*; required on iOS targets, implied there)"));
-  (void)(al_print("  --lib-prefix <ident>      ASCII C identifier prefix for the 5 library lifecycle exports"));
+  (void)(al_print("  --lib-prefix <ident>      ASCII C prefix for emitted library lifecycle exports (6 core + hosted POSIX ext-bytes)"));
   (void)(al_print("  --lib-tc=gs|r15           x86-64-linux --lib TC base register: gs (default) or r15 (closed bundle, no %gs/arch_prctl)"));
   (void)(al_print("  --freestanding            native --lib --out-obj (x86-64/aarch64-linux): zero-GC, zero-libc, 0-undef leaf .o"));
   (void)(al_print("  --strict-c-abi            Reject narrow 61-bit i64/fixnum Alien params for C i64/int64_t export-c/callback entries"));
