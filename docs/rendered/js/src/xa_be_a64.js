@@ -267,38 +267,12 @@ function xaBeA64VecToList(v) {
 
 /** Map AArch64 (and x86-alias) condition code strings or 4-bit integers to ARMv8 cond nibble 0..15. */
 function xaBeA64CcCode(cc) {
-  if ((al_equal(cc, "eq") || al_equal(cc, "e"))) {
-    return 0n;
-  } else if (al_equal(cc, "ne")) {
-    return 1n;
-  } else if ((al_equal(cc, "cs") || al_equal(cc, "hs") || al_equal(cc, "ae"))) {
-    return 2n;
-  } else if ((al_equal(cc, "cc") || al_equal(cc, "lo") || al_equal(cc, "b"))) {
-    return 3n;
-  } else if ((al_equal(cc, "mi") || al_equal(cc, "s"))) {
-    return 4n;
-  } else if ((al_equal(cc, "pl") || al_equal(cc, "ns"))) {
-    return 5n;
-  } else if ((al_equal(cc, "vs") || al_equal(cc, "o"))) {
-    return 6n;
-  } else if ((al_equal(cc, "vc") || al_equal(cc, "no"))) {
-    return 7n;
-  } else if ((al_equal(cc, "hi") || al_equal(cc, "a"))) {
-    return 8n;
-  } else if ((al_equal(cc, "ls") || al_equal(cc, "be"))) {
-    return 9n;
-  } else if (al_equal(cc, "ge")) {
-    return 10n;
-  } else if ((al_equal(cc, "lt") || al_equal(cc, "l"))) {
-    return 11n;
-  } else if ((al_equal(cc, "gt") || al_equal(cc, "g"))) {
-    return 12n;
-  } else if (al_equal(cc, "le")) {
-    return 13n;
-  } else if (al_equal(cc, "al")) {
-    return 14n;
-  } else if (al_equal(cc, "nv")) {
-    return 15n;
+  const n = xaKvUint(
+    cc,
+    " eq:0 e:0 ne:1 cs:2 hs:2 ae:2 cc:3 lo:3 b:3 mi:4 s:4 pl:5 ns:5 vs:6 o:6 vc:7 no:7 hi:8 a:8 ls:9 be:9 ge:10 lt:11 l:11 gt:12 g:12 le:13 al:14 nv:15 "
+  );
+  if ((n >= 0n)) {
+    return n;
   } else if (numberp(cc)) {
     return (cc & 15n);
   } else {

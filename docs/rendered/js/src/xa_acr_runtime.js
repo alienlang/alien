@@ -787,6 +787,7 @@ function xaAcrX64ClearIr() {
       xaAcrX64ZeroQwords(63392n, 4n),
       xaAcrX64ZeroQwords(65472n, 8n),
       xaAcrX64ZeroQwords(69632n, 21n),
+      xaAcrX64ZeroQwords(69968n, 4n),
       xaAcrX64ZeroQwords(122880n, 16n),
       ret()
     )

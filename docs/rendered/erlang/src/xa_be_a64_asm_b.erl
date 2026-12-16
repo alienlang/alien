@@ -5934,61 +5934,17 @@ xa_be_a64_peep_noreturn_trap_p(Lbl) ->
 %% Return exact GPR argument bitmask (`0`, `1`, `3`, or `7`) for fixed-arity runtime helpers, or `-1` if unknown.
 % local
 xa_be_a64_peep_rt_arity_mask(Lbl) ->
-    case (not (is_list(Lbl) andalso
+    case (is_list(Lbl) andalso
         (al_len(Lbl) >= 7) andalso
         (al_at(Lbl, 0) =:= 114) andalso
         (al_at(Lbl, 1) =:= 116) andalso
-        (al_at(Lbl, 2) =:= 95))) of
-        true -> -1;
-        false -> case (Lbl =:= "rt_f64_box") of
-            true -> 0;
-            false -> case ((Lbl =:= "rt_alloc") orelse
-                (Lbl =:= "rt_w1d_vec_writable") orelse
-                (Lbl =:= "rt_w1d_in_nursery") orelse
-                (Lbl =:= "rt_f64_unbox") orelse
-                (Lbl =:= "rt_f64_from_i64_u") orelse
-                (Lbl =:= "rt_b_string_length") orelse
-                (Lbl =:= "rt_b_vec_len") orelse
-                (Lbl =:= "rt_b_i64_vec_len") orelse
-                (Lbl =:= "rt_b_f64_vec_len") orelse
-                (Lbl =:= "rt_b_f32_vec_len") orelse
-                (Lbl =:= "rt_b_i32_vec_len") orelse
-                (Lbl =:= "rt_b_u8_vec_len")) of
-                true -> 1;
-                false -> case ((Lbl =:= "rt_rem_slot") orelse
-                    (Lbl =:= "rt_add2") orelse
-                    (Lbl =:= "rt_sub2") orelse
-                    (Lbl =:= "rt_mul2") orelse
-                    (Lbl =:= "rt_div2") orelse
-                    (Lbl =:= "rt_mod2") orelse
-                    (Lbl =:= "rt_equal_bool") orelse
-                    (Lbl =:= "rt_b_char_code_at") orelse
-                    (Lbl =:= "rt_str_append2") orelse
-                    (Lbl =:= "rt_b_string_ref") orelse
-                    (Lbl =:= "rt_b_vec_ref") orelse
-                    (Lbl =:= "rt_b_i64_vec_ref") orelse
-                    (Lbl =:= "rt_b_f64_vec_ref") orelse
-                    (Lbl =:= "rt_b_f32_vec_ref") orelse
-                    (Lbl =:= "rt_b_i32_vec_ref") orelse
-                    (Lbl =:= "rt_b_u8_vec_ref")) of
-                    true -> 3;
-                    false -> case ((Lbl =:= "rt_b_vec_set") orelse
-                        (Lbl =:= "rt_b_i64_vec_set") orelse
-                        (Lbl =:= "rt_fbip_i64_vec_set") orelse
-                        (Lbl =:= "rt_b_f64_vec_set") orelse
-                        (Lbl =:= "rt_fbip_f64_vec_set") orelse
-                        (Lbl =:= "rt_b_f32_vec_set") orelse
-                        (Lbl =:= "rt_fbip_f32_vec_set") orelse
-                        (Lbl =:= "rt_b_i32_vec_set") orelse
-                        (Lbl =:= "rt_fbip_i32_vec_set") orelse
-                        (Lbl =:= "rt_b_u8_vec_set") orelse
-                        (Lbl =:= "rt_fbip_u8_vec_set")) of
-                        true -> 7;
-                        false -> -1
-                    end
-                end
-            end
-        end
+        (al_at(Lbl, 2) =:= 95)) of
+        true ->
+            xa_kv_uint(
+                Lbl,
+                " rt_f64_box:0 rt_alloc:1 rt_w1d_vec_writable:1 rt_w1d_in_nursery:1 rt_f64_unbox:1 rt_f64_from_i64_u:1 rt_b_string_length:1 rt_b_vec_len:1 rt_b_i64_vec_len:1 rt_b_f64_vec_len:1 rt_b_f32_vec_len:1 rt_b_i32_vec_len:1 rt_b_u8_vec_len:1 rt_rem_slot:3 rt_add2:3 rt_sub2:3 rt_mul2:3 rt_div2:3 rt_mod2:3 rt_equal_bool:3 rt_b_char_code_at:3 rt_str_append2:3 rt_b_string_ref:3 rt_b_vec_ref:3 rt_b_i64_vec_ref:3 rt_b_f64_vec_ref:3 rt_b_f32_vec_ref:3 rt_b_i32_vec_ref:3 rt_b_u8_vec_ref:3 rt_b_vec_set:7 rt_b_i64_vec_set:7 rt_fbip_i64_vec_set:7 rt_b_f64_vec_set:7 rt_fbip_f64_vec_set:7 rt_b_f32_vec_set:7 rt_fbip_f32_vec_set:7 rt_b_i32_vec_set:7 rt_fbip_i32_vec_set:7 rt_b_u8_vec_set:7 rt_fbip_u8_vec_set:7 "
+            );
+        false -> -1
     end.
 
 %% Compute the 29-bit GPR use mask of `(bl lbl)`, honoring noreturn traps, `rt_tail_guard_chk` (`x0, x11`), exact

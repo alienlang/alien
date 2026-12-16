@@ -811,38 +811,30 @@ xa_be_a64_peep_sibling_tco(Ir, Fr, HasFpGetP, SvM) ->
 
 %% Identify cold slow-path runtime helpers eligible for cold-call frameless hot-path shrink-wrapping.
 xa_be_a64_ccsw_cold_callee_p(Lbl) ->
-    (is_list(Lbl) andalso
-        (al_len(Lbl) >= 6) andalso
-        (al_at(Lbl, 0) =:= 114) andalso
-        (al_at(Lbl, 1) =:= 116) andalso
-        (al_at(Lbl, 2) =:= 95) andalso
-        ((Lbl =:= "rt_b_char_code_at") orelse
-            (Lbl =:= "rt_b_vec_ref") orelse
-            (Lbl =:= "rt_b_string_ref") orelse
-            (Lbl =:= "rt_alloc") orelse
-            (Lbl =:= "rt_alloc_slow") orelse
-            (Lbl =:= "rt_alloc_big") orelse
-            (Lbl =:= "rt_add2") orelse
-            (Lbl =:= "rt_sub2") orelse
-            (Lbl =:= "rt_mul2") orelse
-            (Lbl =:= "rt_div2") orelse
-            (Lbl =:= "rt_add2_fold") orelse
-            (Lbl =:= "rt_sub2_fold") orelse
-            (Lbl =:= "rt_mul2_fold") orelse
-            (Lbl =:= "rt_mod2") orelse
-            (Lbl =:= "rt_neg") orelse
-            (Lbl =:= "rt_cmp") orelse
-            (Lbl =:= "rt_b_lt") orelse
-            (Lbl =:= "rt_b_gt") orelse
-            (Lbl =:= "rt_b_le") orelse
-            (Lbl =:= "rt_b_ge") orelse
-            (Lbl =:= "rt_b_num_eq") orelse
-            (Lbl =:= "rt_b_at") orelse
-            (Lbl =:= "rt_rem_slot") orelse
-            (Lbl =:= "rt_b_bytes_skip_ws") orelse
-            (Lbl =:= "rt_b_bytes_scan_atom") orelse
-            (Lbl =:= "rt_b_bytes_find_byte") orelse
-            (Lbl =:= "rt_b_error"))).
+    case is_list(Lbl) of
+        true ->
+            case (al_len(Lbl) >= 6) of
+                true ->
+                    case (al_at(Lbl, 0) =:= 114) of
+                        true ->
+                            case (al_at(Lbl, 1) =:= 116) of
+                                true ->
+                                    case (al_at(Lbl, 2) =:= 95) of
+                                        true ->
+                                            xa_set_has(
+                                                Lbl,
+                                                " rt_b_char_code_at rt_b_vec_ref rt_b_string_ref rt_alloc rt_alloc_slow rt_alloc_big rt_add2 rt_sub2 rt_mul2 rt_div2 rt_add2_fold rt_sub2_fold rt_mul2_fold rt_mod2 rt_neg rt_cmp rt_b_lt rt_b_gt rt_b_le rt_b_ge rt_b_num_eq rt_b_at rt_rem_slot rt_b_bytes_skip_ws rt_b_bytes_scan_atom rt_b_bytes_find_byte rt_b_error "
+                                            );
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
 
 %% True if `ins` reads NZCV flags (delegates to shared `xa-be-a64-peep-flag-reader-p`).
 xa_be_a64_ccsw_reads_flags_p(Ins) ->

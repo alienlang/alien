@@ -2958,72 +2958,9 @@ pub fn xa_be_wasm_emit_vreduce(ins: Val, fx: Val, mc: Val, acc: Val) -> Val {
 
 /// SIMD128-lowered v.* ops beyond v.load / v.store / v.zeroupper (used by the fail-closed pre-scan).
 pub fn xa_be_wasm_simd_op_p(op: Val) -> Val {
-    (
-        (op == "v.add") ||
-        (
-            (op == "v.sub") ||
-            (
-                (op == "v.mul") ||
-                (
-                    (op == "v.min") ||
-                    (
-                        (op == "v.max") ||
-                        (
-                            (op == "v.and") ||
-                            (
-                                (op == "v.or") ||
-                                (
-                                    (op == "v.xor") ||
-                                    (
-                                        (op == "v.cmpeq") ||
-                                        (
-                                            (op == "v.cmpgt") ||
-                                            (
-                                                (op == "v.fma") ||
-                                                (
-                                                    (op == "v.umulhs") ||
-                                                    (
-                                                        (op == "v.shr") ||
-                                                        (
-                                                            (op == "v.shl") ||
-                                                            (
-                                                                (op == "v.sdot") ||
-                                                                (
-                                                                    (op == "v.broadcast") ||
-                                                                    (
-                                                                        (op == "v.pack") ||
-                                                                        (
-                                                                            (op == "v.packh") ||
-                                                                            (
-                                                                                (op == "v.extract") ||
-                                                                                (
-                                                                                    (op == "v.movemask") ||
-                                                                                    (
-                                                                                        (op == "v.widen") ||
-                                                                                        (
-                                                                                            (op == "v.reduce") ||
-                                                                                            ((op == "v.div") || ((op == "v.sqrt") || ((op == "v.f16.widen") || (op == "v.f16.narrow"))))
-                                                                                        )
-                                                                                    )
-                                                                                )
-                                                                            )
-                                                                        )
-                                                                    )
-                                                                )
-                                                            )
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            )
-        )
+    xa_set_has(
+        op,
+        " v.add v.sub v.mul v.min v.max v.and v.or v.xor v.cmpeq v.cmpgt v.fma v.umulhs v.shr v.shl v.sdot v.broadcast v.pack v.packh v.extract v.movemask v.widen v.reduce v.div v.sqrt v.f16.widen v.f16.narrow "
     )
 }
 

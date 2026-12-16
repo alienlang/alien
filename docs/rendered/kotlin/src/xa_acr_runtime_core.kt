@@ -150,6 +150,7 @@ private fun xaAcrRtCoreEnvAndTcCleanup(): Any? {
             listOf("call-void", "rt_acr_scrub_qwords", listOf("+", "tc", 63392L), 4L),
             listOf("call-void", "rt_acr_scrub_qwords", listOf("+", "tc", 65472L), 8L),
             listOf("call-void", "rt_acr_scrub_qwords", listOf("+", "tc", 69632L), 21L),
+            listOf("call-void", "rt_acr_scrub_qwords", listOf("+", "tc", 69968L), 4L),
             listOf("call-void", "rt_acr_scrub_qwords", listOf("+", "tc", 72704L), 126L),
             listOf("call-void", "rt_acr_scrub_qwords", listOf("+", "tc", 122880L), 16L)
         ),

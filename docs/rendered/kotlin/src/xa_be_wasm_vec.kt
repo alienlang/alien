@@ -2337,36 +2337,10 @@ private fun xaBeWasmPruneKeepBlks(blks: Any?, seen: Any?, acc: Any?): Any? {
 private fun xaBeWasmPruneDceOpP(ins: Any?, cm: Any?, valtbl: Any?): Any? {
     val op = xaAirInstOp(ins).toString()
     when {
-        (op == "l.tc.load" ||
-            op == "l.cpu.has" ||
-            op == "l.add" ||
-            op == "l.sub" ||
-            op == "l.mul" ||
-            op == "l.and" ||
-            op == "l.or" ||
-            op == "l.xor" ||
-            op == "l.eq" ||
-            op == "l.ne" ||
-            op == "l.lt" ||
-            op == "l.le" ||
-            op == "l.gt" ||
-            op == "l.ge" ||
-            op == "l.ult" ||
-            op == "l.ule" ||
-            op == "l.ugt" ||
-            op == "l.uge" ||
-            op == "l.not" ||
-            op == "l.neg" ||
-            op == "l.select" ||
-            op == "l.zext" ||
-            op == "l.sext" ||
-            op == "l.trunc" ||
-            op == "l.i64.to.ptr" ||
-            op == "l.ptr.to.i64" ||
-            op == "l.val.bits" ||
-            op == "l.val.from.i64" ||
-            op == "h.refine" ||
-            op == "h.const") -> {
+        (xaSetHas(
+            op,
+            " l.tc.load l.cpu.has l.add l.sub l.mul l.and l.or l.xor l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge l.not l.neg l.select l.zext l.sext l.trunc l.i64.to.ptr l.ptr.to.i64 l.val.bits l.val.from.i64 h.refine h.const "
+        )) != null -> {
             return true
         }
         (op == "l.load" || op == "l.load.imm" || op == "l.load.acq" || op == "l.load.sc") -> {
@@ -3961,35 +3935,10 @@ private fun xaBeWasmPureArgsP(`as`: Any?): Any? {
 
 // True when AIR-L op `op` is a pure total scalar ALU/compare/select/copy op reading zero memory, globals, or runtime state.
 private fun xaBeWasmPureOpP(op: Any?): Any? {
-    return (op == "l.add" ||
-        op == "l.sub" ||
-        op == "l.mul" ||
-        op == "l.and" ||
-        op == "l.or" ||
-        op == "l.xor" ||
-        op == "l.shl" ||
-        op == "l.shr" ||
-        op == "l.sar" ||
-        op == "l.neg" ||
-        op == "l.not" ||
-        op == "l.eq" ||
-        op == "l.ne" ||
-        op == "l.lt" ||
-        op == "l.le" ||
-        op == "l.gt" ||
-        op == "l.ge" ||
-        op == "l.ult" ||
-        op == "l.ule" ||
-        op == "l.ugt" ||
-        op == "l.uge" ||
-        op == "l.select" ||
-        op == "l.zext" ||
-        op == "l.sext" ||
-        op == "l.trunc" ||
-        op == "l.copy" ||
-        op == "l.val.bits" ||
-        op == "l.fix.word" ||
-        op == "h.refine")
+    return xaSetHas(
+        op,
+        " l.add l.sub l.mul l.and l.or l.xor l.shl l.shr l.sar l.neg l.not l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge l.select l.zext l.sext l.trunc l.copy l.val.bits l.fix.word h.refine "
+    )
 }
 
 private fun xaBeWasmBlkRtFreeP(insts: Any?, i: Any?, n: Any?): Any? {

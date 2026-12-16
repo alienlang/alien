@@ -1474,38 +1474,35 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Identify cold slow-path runtime helpers eligible for cold-call frameless hot-path shrink-wrapping.
 [[nodiscard]] AlVal xa_be_a64_ccsw_cold_callee_p(auto lbl) {
-  return (al_is_str(lbl) &&
-    (al_len(lbl) >= int64_t{6}) &&
-    (al_at_c<0>(lbl) == int64_t{114}) &&
-    (al_at_c<1>(lbl) == int64_t{116}) &&
-    (al_at_c<2>(lbl) == int64_t{95}) &&
-    (al_equal(lbl, "rt_b_char_code_at") ||
-      al_equal(lbl, "rt_b_vec_ref") ||
-      al_equal(lbl, "rt_b_string_ref") ||
-      al_equal(lbl, "rt_alloc") ||
-      al_equal(lbl, "rt_alloc_slow") ||
-      al_equal(lbl, "rt_alloc_big") ||
-      al_equal(lbl, "rt_add2") ||
-      al_equal(lbl, "rt_sub2") ||
-      al_equal(lbl, "rt_mul2") ||
-      al_equal(lbl, "rt_div2") ||
-      al_equal(lbl, "rt_add2_fold") ||
-      al_equal(lbl, "rt_sub2_fold") ||
-      al_equal(lbl, "rt_mul2_fold") ||
-      al_equal(lbl, "rt_mod2") ||
-      al_equal(lbl, "rt_neg") ||
-      al_equal(lbl, "rt_cmp") ||
-      al_equal(lbl, "rt_b_lt") ||
-      al_equal(lbl, "rt_b_gt") ||
-      al_equal(lbl, "rt_b_le") ||
-      al_equal(lbl, "rt_b_ge") ||
-      al_equal(lbl, "rt_b_num_eq") ||
-      al_equal(lbl, "rt_b_at") ||
-      al_equal(lbl, "rt_rem_slot") ||
-      al_equal(lbl, "rt_b_bytes_skip_ws") ||
-      al_equal(lbl, "rt_b_bytes_scan_atom") ||
-      al_equal(lbl, "rt_b_bytes_find_byte") ||
-      al_equal(lbl, "rt_b_error")));
+  return al_and(
+    al_is_str(lbl),
+    [&]() -> AlVal {
+      return al_and(
+        (al_len(lbl) >= int64_t{6}),
+        [&]() -> AlVal {
+          return al_and(
+            (al_at_c<0>(lbl) == int64_t{114}),
+            [&]() -> AlVal {
+              return al_and(
+                (al_at_c<1>(lbl) == int64_t{116}),
+                [&]() -> AlVal {
+                  return al_and(
+                    (al_at_c<2>(lbl) == int64_t{95}),
+                    [&]() -> AlVal {
+                      return xa_set_has(
+                        lbl,
+                        " rt_b_char_code_at rt_b_vec_ref rt_b_string_ref rt_alloc rt_alloc_slow rt_alloc_big rt_add2 rt_sub2 rt_mul2 rt_div2 rt_add2_fold rt_sub2_fold rt_mul2_fold rt_mod2 rt_neg rt_cmp rt_b_lt rt_b_gt rt_b_le rt_b_ge rt_b_num_eq rt_b_at rt_rem_slot rt_b_bytes_skip_ws rt_b_bytes_scan_atom rt_b_bytes_find_byte rt_b_error "
+                      );
+                    }
+                  );
+                }
+              );
+            }
+          );
+        }
+      );
+    }
+  );
 }
 
 /// True if `ins` reads NZCV flags (delegates to shared `xa-be-a64-peep-flag-reader-p`).

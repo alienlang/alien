@@ -3299,7 +3299,11 @@ template <typename C> inline auto al_reverse(const C& xs) {
 /// Core allocator and copying-GC routines rt_gc_run through rt_gc_grow_for (part 2 of 2 of xa-air-rt-core-gc-routines).
 // local
 [[nodiscard]] AlVal xa_air_rt_core_gc_part_2() {
-  return sexp(sexp(al_sym("routine"), "rt_gc_run", nullptr, al_sym("->"), nullptr, sexp(al_sym("attrs"), al_sym("noguard")), sexp(
+  return xa_air_rt_subst(al_sym("_"), xa_air_rt_gc_form(
+    int64_t{2},
+    sexp(al_sym("-"), al_sym("new_hp"), al_sym("to_s")),
+    nullptr
+  ), sexp(sexp(al_sym("routine"), "rt_gc_run", nullptr, al_sym("->"), nullptr, sexp(al_sym("attrs"), al_sym("noguard")), sexp(
     al_sym("impl"),
     sexp(
       al_sym("apple"),
@@ -3703,11 +3707,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
         al_sym("gc-minor-cnt"),
         sexp(al_sym("+"), sexp(al_sym("tc-load"), al_sym("gc-minor-cnt")), int64_t{1})
       ),
-      sexp(
-        al_sym("tc-store"),
-        al_sym("gc-bytes-live"),
-        sexp(al_sym("-"), al_sym("new_hp"), al_sym("to_s"))
-      ),
+      al_sym("_"),
       sexp(al_sym("hp-set"), al_sym("new_hp")),
       sexp(al_sym("hl-set"), al_sym("to_e"))
     )
@@ -3870,7 +3870,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
         )
       )
     )
-  ));
+  )));
 }
 
 /// Returns M4a core noguard copying-GC routines (rt_alloc, rt_alloc_slow, copy, scan, sweep, run, grow_for).

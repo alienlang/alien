@@ -53534,27 +53534,8 @@
 
 ;; Reports whether an external hand-assembled trampoline symbol is a non-GC leaf (read/write only).
 (def xa-air-rt-nogc-ext-p (fnm)
-  (or (equal fnm "rt_sha256_blocks_shani") (equal fnm "rt_sha1_blocks_shani") (equal fnm "rt_crc32c_hw")
-      (equal fnm "rt_x64_detect_avx2_fma") (equal fnm "rt_x64_detect_avx512vl_dq") (equal fnm "rt_x64_detect_sse41") (equal fnm "rt_x64_detect_sha_ni")
-      (equal fnm "rt_aead_hw_probe") (equal fnm "rt_aead_aes128_ecb_hw")
-      (equal fnm "rt_aead_aes_ecb_hw") (equal fnm "rt_aead_aes128_cbcmac_hw") (equal fnm "rt_aead_aes128_ctr_hw")
-      (equal fnm "rt_aead_aes128_gcm_hw") (equal fnm "rt_aead_aes256_gcm_hw") (equal fnm "rt_aead_chacha20_avx2")
-      (equal fnm "rt_aead_chacha20_avx512") (equal fnm "rt_aead_aes256_gcm_siv_hw")
-      (equal fnm "rt_argon2_fill_block_avx512") (equal fnm "rt_argon2_fill_block_avx2")
-      (equal fnm "rt_sha512_hw_probe") (equal fnm "rt_sha512_blocks_hw") (equal fnm "rt_sha512_blocks_avx512")
-      (equal fnm "rt_pqc_hw_probe") (equal fnm "rt_keccak4x_hw") (equal fnm "rt_keccak1x_hw")
-      (equal fnm "rt_keccak1x_avx512") (equal fnm "rt_keccak1x_absorb_avx512") (equal fnm "rt_pqmul_avx2") (equal fnm "rt_ntt_avx2")
-      (equal fnm "rt_ecc_hw_probe") (equal fnm "rt_fe25519_mul_hw") (equal fnm "rt_fe25519_sq_hw")
-      (equal fnm "rt_p256_mont_mul_hw") (equal fnm "rt_p256_mont_sq_hw")
-      (equal fnm "rt_fe25519_add_hw") (equal fnm "rt_fe25519_sub_hw") (equal fnm "rt_p256_add_hw") (equal fnm "rt_p256_sub_hw")
-      (equal fnm "rt_p256_dbl_hw") (equal fnm "rt_p256_madd_hw") (equal fnm "rt_fe25519_ed_dbl_hw")
-      (equal fnm "rt_fe25519_ed_add_hw") (equal fnm "rt_ecc_lookup_hw")
-      (equal fnm "rt_p384_mont_mul_hw") (equal fnm "rt_p384_mont_sq_hw")
-      (equal fnm "rt_p384_add_hw") (equal fnm "rt_p384_sub_hw") (equal fnm "rt_p384_lookup_hw")
-      (equal fnm "rt_modexp_hw_probe") (equal fnm "rt_mont_mul_hw")
-      (equal fnm "rt_mont_sqr_hw") (equal fnm "rt_mont_gather_hw") (equal fnm "rt_mont_rmodn_hw")
-      (equal fnm "rt_ffi_bmi2_probe") (equal fnm "rt_ffi_leb128_dec_bmi2")
-      (equal fnm "rt_ffi_leb128_enc_bmi2")))
+  (and (stringp fnm) (fx>= (len fnm) 11) (fx= (at fnm 0) 114) (fx= (at fnm 1) 116) (fx= (at fnm 2) 95)
+       (xa-set-has fnm " rt_sha256_blocks_shani rt_sha1_blocks_shani rt_crc32c_hw rt_x64_detect_avx2_fma rt_x64_detect_avx512vl_dq rt_x64_detect_sse41 rt_x64_detect_sha_ni rt_aead_hw_probe rt_aead_aes128_ecb_hw rt_aead_aes_ecb_hw rt_aead_aes128_cbcmac_hw rt_aead_aes128_ctr_hw rt_aead_aes128_gcm_hw rt_aead_aes256_gcm_hw rt_aead_chacha20_avx2 rt_aead_chacha20_avx512 rt_aead_aes256_gcm_siv_hw rt_argon2_fill_block_avx512 rt_argon2_fill_block_avx2 rt_sha512_hw_probe rt_sha512_blocks_hw rt_sha512_blocks_avx512 rt_pqc_hw_probe rt_keccak4x_hw rt_keccak1x_hw rt_keccak1x_avx512 rt_keccak1x_absorb_avx512 rt_pqmul_avx2 rt_ntt_avx2 rt_ecc_hw_probe rt_fe25519_mul_hw rt_fe25519_sq_hw rt_p256_mont_mul_hw rt_p256_mont_sq_hw rt_fe25519_add_hw rt_fe25519_sub_hw rt_p256_add_hw rt_p256_sub_hw rt_p256_dbl_hw rt_p256_madd_hw rt_fe25519_ed_dbl_hw rt_fe25519_ed_add_hw rt_ecc_lookup_hw rt_p384_mont_mul_hw rt_p384_mont_sq_hw rt_p384_add_hw rt_p384_sub_hw rt_p384_lookup_hw rt_modexp_hw_probe rt_mont_mul_hw rt_mont_sqr_hw rt_mont_gather_hw rt_mont_rmodn_hw rt_ffi_bmi2_probe rt_ffi_leb128_dec_bmi2 rt_ffi_leb128_enc_bmi2 ")))
 
 ;; Seeds the routine signature map with return types for hand-assembled trampolines and GC/allocator entries.
 (def xa-air-rt-default-sigs ()
@@ -261048,25 +261029,11 @@ fI U2 ^ !fI0 xA8w
 
 ;; Map AArch64 (and x86-alias) condition code strings or 4-bit integers to ARMv8 cond nibble 0..15.
 (def xa-be-a64-cc-code (cc)
-  (cond
-    ((or (equal cc "eq") (equal cc "e")) 0)
-    ((equal cc "ne") 1)
-    ((or (equal cc "cs") (equal cc "hs") (equal cc "ae")) 2)
-    ((or (equal cc "cc") (equal cc "lo") (equal cc "b")) 3)
-    ((or (equal cc "mi") (equal cc "s")) 4)
-    ((or (equal cc "pl") (equal cc "ns")) 5)
-    ((or (equal cc "vs") (equal cc "o")) 6)
-    ((or (equal cc "vc") (equal cc "no")) 7)
-    ((or (equal cc "hi") (equal cc "a")) 8)
-    ((or (equal cc "ls") (equal cc "be")) 9)
-    ((equal cc "ge") 10)
-    ((or (equal cc "lt") (equal cc "l")) 11)
-    ((or (equal cc "gt") (equal cc "g")) 12)
-    ((equal cc "le") 13)
-    ((equal cc "al") 14)
-    ((equal cc "nv") 15)
-    ((numberp cc) (fxand cc 15))
-    (t (error (cat "Unknown AArch64 cond: " (str cc))))))
+  (let ((n (xa-kv-uint cc " eq:0 e:0 ne:1 cs:2 hs:2 ae:2 cc:3 lo:3 b:3 mi:4 s:4 pl:5 ns:5 vs:6 o:6 vc:7 no:7 hi:8 a:8 ls:9 be:9 ge:10 lt:11 l:11 gt:12 g:12 le:13 al:14 nv:15 ")))
+    (cond
+      ((fx>= n 0) n)
+      ((numberp cc) (fxand cc 15))
+      (t (error (cat "Unknown AArch64 cond: " (str cc)))))))
 
 ;; Return the inverted ARMv8 condition mnemonic (used for fallthrough branches and far-branch widening).
 (def xa-be-a64-invert-cc (cc)
@@ -265145,38 +265112,8 @@ fI U2 ^ !fI0 xA8w
 
 ;; Return true for single-value AIR runtime helpers guaranteed to return with `[x28 + 224] == 0`.
 (def xa-be-a64-peep-rt-sv-p (lbl)
-  (and (stringp lbl) (fx>= (len lbl) 6)
-       (fx= (at lbl 0) 114) (fx= (at lbl 1) 116) (fx= (at lbl 2) 95)
-       (case (at lbl 3)
-         (97 (or (equal lbl "rt_add2") (equal lbl "rt_add2_fold") (equal lbl "rt_alloc") (equal lbl "rt_alloc_slow")))
-         (98 (or (equal lbl "rt_b_vec_ref") (equal lbl "rt_b_at") (equal lbl "rt_b_cons")
-                 (equal lbl "rt_b_equal") (equal lbl "rt_b_str_eq") (equal lbl "rt_b_bytes_skip_ws") (equal lbl "rt_b_bytes_find_html_special")
-                 (equal lbl "rt_b_bytes_scan_atom") (equal lbl "rt_b_bytes_find_byte")
-                 (equal lbl "rt_b_map_get") (equal lbl "rt_b_map_put")
-                 (equal lbl "rt_b_map_get_raw") (equal lbl "rt_b_map_get_sym_raw")
-                 (equal lbl "rt_b_map_get_id_sub") (equal lbl "rt_b_map_get_str_sub")
-                 (equal lbl "rt_b_map_has") (equal lbl "rt_b_map_del")
-                 (equal lbl "rt_b_map_keys") (equal lbl "rt_b_make_map")
-                 (equal lbl "rt_b_reverse") (equal lbl "rt_b_substring")
-                 (equal lbl "rt_b_lt") (equal lbl "rt_b_gt") (equal lbl "rt_b_le")
-                 (equal lbl "rt_b_ge") (equal lbl "rt_b_num_eq")
-                 (equal lbl "rt_b_char_code_at") (equal lbl "rt_b_char_code") (equal lbl "rt_b_int")
-                 (equal lbl "rt_b_string_ref") (equal lbl "rt_b_car") (equal lbl "rt_b_cdr")
-                 (equal lbl "rt_b_bytes_concat") (equal lbl "rt_b_string_append")
-                 (equal lbl "rt_b_string_downcase") (equal lbl "rt_b_format_sexp")
-                 (equal lbl "rt_b_str") (equal lbl "rt_b_sym")
-                 (equal lbl "rt_b_len") (equal lbl "rt_b_length")
-                 (equal lbl "rt_b_nth") (equal lbl "rt_b_elt") (equal lbl "rt_b_member")
-                 (equal lbl "rt_b_append") (equal lbl "rt_b_assoc") (equal lbl "rt_b_put")))
-         (99 (equal lbl "rt_cmp"))
-         (100 (equal lbl "rt_div2"))
-         (101 (equal lbl "rt_equal_bool"))
-         (102 (or (equal lbl "rt_fbip_reverse") (equal lbl "rt_fbip_map_put")))
-         (109 (or (equal lbl "rt_mul2") (equal lbl "rt_mod2") (equal lbl "rt_mul2_fold")))
-         (110 (equal lbl "rt_neg"))
-         (115 (or (equal lbl "rt_sub2") (equal lbl "rt_str_append2") (equal lbl "rt_sub2_fold")
-                  (equal lbl "rt_str_range_to_sym") (equal lbl "rt_str_range_to_str")))
-         (else nil))))
+  (and (stringp lbl) (fx>= (len lbl) 6) (fx= (at lbl 0) 114) (fx= (at lbl 1) 116) (fx= (at lbl 2) 95)
+       (xa-set-has lbl " rt_add2 rt_add2_fold rt_alloc rt_alloc_slow rt_b_vec_ref rt_b_at rt_b_cons rt_b_equal rt_b_str_eq rt_b_bytes_skip_ws rt_b_bytes_find_html_special rt_b_bytes_scan_atom rt_b_bytes_find_byte rt_b_map_get rt_b_map_put rt_b_map_get_raw rt_b_map_get_sym_raw rt_b_map_get_id_sub rt_b_map_get_str_sub rt_b_map_has rt_b_map_del rt_b_map_keys rt_b_make_map rt_b_reverse rt_b_substring rt_b_lt rt_b_gt rt_b_le rt_b_ge rt_b_num_eq rt_b_char_code_at rt_b_char_code rt_b_int rt_b_string_ref rt_b_car rt_b_cdr rt_b_bytes_concat rt_b_string_append rt_b_string_downcase rt_b_format_sexp rt_b_str rt_b_sym rt_b_len rt_b_length rt_b_nth rt_b_elt rt_b_member rt_b_append rt_b_assoc rt_b_put rt_cmp rt_div2 rt_equal_bool rt_fbip_reverse rt_fbip_map_put rt_mul2 rt_mod2 rt_mul2_fold rt_neg rt_sub2 rt_str_append2 rt_sub2_fold rt_str_range_to_sym rt_str_range_to_str ")))
 
 ;; Clear cached `cmp-sig` when GPR `d` is overwritten (returning `cmp-sig` unchanged when unaffected).
 (def xa-be-a64-peep-csig-kill (d cmp-sig)
@@ -267956,27 +267893,9 @@ fI U2 ^ !fI0 xA8w
 
 ;; Return exact GPR argument bitmask (`0`, `1`, `3`, or `7`) for fixed-arity runtime helpers, or `-1` if unknown.
 (def- xa-be-a64-peep-rt-arity-mask (lbl)
-  (cond
-    ((not (and (stringp lbl) (fx>= (len lbl) 7) (fx= (at lbl 0) 114) (fx= (at lbl 1) 116) (fx= (at lbl 2) 95)))
-     -1)
-    ((equal lbl "rt_f64_box") 0)
-    ((or (equal lbl "rt_alloc") (equal lbl "rt_w1d_vec_writable") (equal lbl "rt_w1d_in_nursery")
-         (equal lbl "rt_f64_unbox") (equal lbl "rt_f64_from_i64_u") (equal lbl "rt_b_string_length") (equal lbl "rt_b_vec_len")
-         (equal lbl "rt_b_i64_vec_len") (equal lbl "rt_b_f64_vec_len") (equal lbl "rt_b_f32_vec_len")
-         (equal lbl "rt_b_i32_vec_len") (equal lbl "rt_b_u8_vec_len"))
-     1)
-    ((or (equal lbl "rt_rem_slot") (equal lbl "rt_add2") (equal lbl "rt_sub2") (equal lbl "rt_mul2")
-         (equal lbl "rt_div2") (equal lbl "rt_mod2") (equal lbl "rt_equal_bool")
-         (equal lbl "rt_b_char_code_at") (equal lbl "rt_str_append2") (equal lbl "rt_b_string_ref")
-         (equal lbl "rt_b_vec_ref") (equal lbl "rt_b_i64_vec_ref") (equal lbl "rt_b_f64_vec_ref")
-         (equal lbl "rt_b_f32_vec_ref") (equal lbl "rt_b_i32_vec_ref") (equal lbl "rt_b_u8_vec_ref"))
-     3)
-    ((or (equal lbl "rt_b_vec_set") (equal lbl "rt_b_i64_vec_set") (equal lbl "rt_fbip_i64_vec_set")
-         (equal lbl "rt_b_f64_vec_set") (equal lbl "rt_fbip_f64_vec_set") (equal lbl "rt_b_f32_vec_set")
-         (equal lbl "rt_fbip_f32_vec_set") (equal lbl "rt_b_i32_vec_set") (equal lbl "rt_fbip_i32_vec_set")
-         (equal lbl "rt_b_u8_vec_set") (equal lbl "rt_fbip_u8_vec_set"))
-     7)
-    (t -1)))
+  (if (and (stringp lbl) (fx>= (len lbl) 7) (fx= (at lbl 0) 114) (fx= (at lbl 1) 116) (fx= (at lbl 2) 95))
+    (xa-kv-uint lbl " rt_f64_box:0 rt_alloc:1 rt_w1d_vec_writable:1 rt_w1d_in_nursery:1 rt_f64_unbox:1 rt_f64_from_i64_u:1 rt_b_string_length:1 rt_b_vec_len:1 rt_b_i64_vec_len:1 rt_b_f64_vec_len:1 rt_b_f32_vec_len:1 rt_b_i32_vec_len:1 rt_b_u8_vec_len:1 rt_rem_slot:3 rt_add2:3 rt_sub2:3 rt_mul2:3 rt_div2:3 rt_mod2:3 rt_equal_bool:3 rt_b_char_code_at:3 rt_str_append2:3 rt_b_string_ref:3 rt_b_vec_ref:3 rt_b_i64_vec_ref:3 rt_b_f64_vec_ref:3 rt_b_f32_vec_ref:3 rt_b_i32_vec_ref:3 rt_b_u8_vec_ref:3 rt_b_vec_set:7 rt_b_i64_vec_set:7 rt_fbip_i64_vec_set:7 rt_b_f64_vec_set:7 rt_fbip_f64_vec_set:7 rt_b_f32_vec_set:7 rt_fbip_f32_vec_set:7 rt_b_i32_vec_set:7 rt_fbip_i32_vec_set:7 rt_b_u8_vec_set:7 rt_fbip_u8_vec_set:7 ")
+    -1))
 
 ;; Compute the 29-bit GPR use mask of `(bl lbl)`, honoring noreturn traps, `rt_tail_guard_chk` (`x0, x11`), exact
 ;; per-callee argument masks in `call-use-m`, and fixed-arity runtime helpers while always preserving GC roots.
@@ -280224,33 +280143,8 @@ fI U2 ^ !fI0 xA8w
   (let ((a (xa-air-v-get-attr attrs "ret-guard")))
     (if (null a)
       nil
-      (let ((k (cdr a)))
-        (cond
-          ((equal k "any") 0)
-          ((equal k "fix") 1)
-          ((equal k "f64") 2)
-          ((or (equal k "string") (equal k "str")) 3)
-          ((or (equal k "symbol") (equal k "sym")) 4)
-          ((equal k "pair") 5)
-          ((equal k "list") 6)
-          ((equal k "vec") 7)
-          ((equal k "map") 8)
-          ((or (equal k "closure") (equal k "clo") (equal k "fn")) 9)
-          ((equal k "slice") 10)
-          ((equal k "pid") 11)
-          ((equal k "i64-vec") 12)
-          ((equal k "f64-vec") 13)
-          ((equal k "f32-vec") 14)
-          ((equal k "i32-vec") 15)
-          ((equal k "u8-vec") 16)
-          ((equal k "number") 17)
-          ((equal k "bigint") 18)
-          ((equal k "future") 19)
-          ((equal k "raw-f64-struct") 20)
-          ((equal k "raw-i64-struct") 21)
-          ((equal k "ext-bytes") 22)
-          ((equal k "mut-bytes") 23)
-          (t nil))))))
+      (let ((n (xa-kv-uint (cdr a) " any:0 fix:1 f64:2 string:3 str:3 symbol:4 sym:4 pair:5 list:6 vec:7 map:8 closure:9 clo:9 fn:9 slice:10 pid:11 i64-vec:12 f64-vec:13 f32-vec:14 i32-vec:15 u8-vec:16 number:17 bigint:18 future:19 raw-f64-struct:20 raw-i64-struct:21 ext-bytes:22 mut-bytes:23 ")))
+        (if (fx< n 0) nil n)))))
 
 ;; Lower `tailcall.clo`: inline tag-4/arity check + true tail `br x16` (or `rt_tail_guard`) for matching closures,
 ;; falling back to GC-staged `rt_call_clo` + MV-forwarding or ret-guard epilogue for variadic or mismatched calls.
@@ -282135,15 +282029,7 @@ fI U2 ^ !fI0 xA8w
 
 ;; Validate that a condition code string is a legal ARMv8 condition mnemonic.
 (def xa-be-a64-chk-cc-p (cc)
-  (and (stringp cc)
-       (or (equal cc "eq") (equal cc "e") (equal cc "ne")
-           (equal cc "cs") (equal cc "hs") (equal cc "ae")
-           (equal cc "cc") (equal cc "lo") (equal cc "b")
-           (equal cc "mi") (equal cc "s") (equal cc "pl") (equal cc "ns")
-           (equal cc "vs") (equal cc "o") (equal cc "vc") (equal cc "no")
-           (equal cc "hi") (equal cc "a") (equal cc "ls") (equal cc "be")
-           (equal cc "ge") (equal cc "lt") (equal cc "l")
-           (equal cc "gt") (equal cc "g") (equal cc "le") (equal cc "al"))))
+  (xa-set-has cc " eq e ne cs hs ae cc lo b mi s pl ns vs o vc no hi a ls be ge lt l gt g le al "))
 
 ;; Validate one emitted AArch64 IR instruction's mnemonic, register ranges, immediate widths,
 ;; scaled alignment, and ARMv8 constraints (such as `stlxr` status reg != value/base reg).
@@ -285919,17 +285805,8 @@ fI U2 ^ !fI0 xA8w
 
 ;; Identify cold slow-path runtime helpers eligible for cold-call frameless hot-path shrink-wrapping.
 (def xa-be-a64-ccsw-cold-callee-p (lbl)
-  (and (stringp lbl) (fx>= (len lbl) 6)
-       (fx= (at lbl 0) 114) (fx= (at lbl 1) 116) (fx= (at lbl 2) 95)
-       (or (equal lbl "rt_b_char_code_at") (equal lbl "rt_b_vec_ref") (equal lbl "rt_b_string_ref")
-           (equal lbl "rt_alloc") (equal lbl "rt_alloc_slow") (equal lbl "rt_alloc_big")
-           (equal lbl "rt_add2") (equal lbl "rt_sub2") (equal lbl "rt_mul2") (equal lbl "rt_div2")
-           (equal lbl "rt_add2_fold") (equal lbl "rt_sub2_fold") (equal lbl "rt_mul2_fold")
-           (equal lbl "rt_mod2") (equal lbl "rt_neg") (equal lbl "rt_cmp")
-           (equal lbl "rt_b_lt") (equal lbl "rt_b_gt") (equal lbl "rt_b_le") (equal lbl "rt_b_ge")
-           (equal lbl "rt_b_num_eq") (equal lbl "rt_b_at") (equal lbl "rt_rem_slot")
-           (equal lbl "rt_b_bytes_skip_ws") (equal lbl "rt_b_bytes_scan_atom") (equal lbl "rt_b_bytes_find_byte")
-           (equal lbl "rt_b_error"))))
+  (and (stringp lbl) (fx>= (len lbl) 6) (fx= (at lbl 0) 114) (fx= (at lbl 1) 116) (fx= (at lbl 2) 95)
+       (xa-set-has lbl " rt_b_char_code_at rt_b_vec_ref rt_b_string_ref rt_alloc rt_alloc_slow rt_alloc_big rt_add2 rt_sub2 rt_mul2 rt_div2 rt_add2_fold rt_sub2_fold rt_mul2_fold rt_mod2 rt_neg rt_cmp rt_b_lt rt_b_gt rt_b_le rt_b_ge rt_b_num_eq rt_b_at rt_rem_slot rt_b_bytes_skip_ws rt_b_bytes_scan_atom rt_b_bytes_find_byte rt_b_error ")))
 
 ;; True if `ins` reads NZCV flags (delegates to shared `xa-be-a64-peep-flag-reader-p`).
 (def xa-be-a64-ccsw-reads-flags-p (ins)
@@ -308745,12 +308622,7 @@ fI U2 ^ !fI0 xA8w
 
 ;; SIMD128-lowered v.* ops beyond v.load / v.store / v.zeroupper (used by the fail-closed pre-scan).
 (def xa-be-wasm-simd-op-p (op)
-  (or (equal op "v.add") (equal op "v.sub") (equal op "v.mul") (equal op "v.min") (equal op "v.max")
-      (equal op "v.and") (equal op "v.or") (equal op "v.xor") (equal op "v.cmpeq") (equal op "v.cmpgt")
-      (equal op "v.fma") (equal op "v.umulhs") (equal op "v.shr") (equal op "v.shl")
-      (equal op "v.sdot") (equal op "v.broadcast") (equal op "v.pack") (equal op "v.packh") (equal op "v.extract") (equal op "v.movemask")
-      (equal op "v.widen") (equal op "v.reduce") (equal op "v.div") (equal op "v.sqrt")
-      (equal op "v.f16.widen") (equal op "v.f16.narrow")))
+  (xa-set-has op " v.add v.sub v.mul v.min v.max v.and v.or v.xor v.cmpeq v.cmpgt v.fma v.umulhs v.shr v.shl v.sdot v.broadcast v.pack v.packh v.extract v.movemask v.widen v.reduce v.div v.sqrt v.f16.widen v.f16.narrow "))
 
 ;; Whether op is a v.* vector op (the fail-closed pre-scan width-checks every one of them).
 (def xa-be-wasm-vop-p (op)
@@ -311255,14 +311127,7 @@ fI U2 ^ !fI0 xA8w
 (def- xa-be-wasm-prune-dce-op-p (ins cm valtbl)
   (let ((op (str (xa-air-inst-op ins))))
     (cond
-      ((or (equal op "l.tc.load") (equal op "l.cpu.has") (equal op "l.add") (equal op "l.sub") (equal op "l.mul")
-           (equal op "l.and") (equal op "l.or") (equal op "l.xor") (equal op "l.eq") (equal op "l.ne")
-           (equal op "l.lt") (equal op "l.le") (equal op "l.gt") (equal op "l.ge") (equal op "l.ult")
-           (equal op "l.ule") (equal op "l.ugt") (equal op "l.uge") (equal op "l.not") (equal op "l.neg")
-           (equal op "l.select") (equal op "l.zext") (equal op "l.sext") (equal op "l.trunc")
-           (equal op "l.i64.to.ptr") (equal op "l.ptr.to.i64") (equal op "l.val.bits")
-           (equal op "l.val.from.i64") (equal op "h.refine") (equal op "h.const"))
-       t)
+      ((xa-set-has op " l.tc.load l.cpu.has l.add l.sub l.mul l.and l.or l.xor l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge l.not l.neg l.select l.zext l.sext l.trunc l.i64.to.ptr l.ptr.to.i64 l.val.bits l.val.from.i64 h.refine h.const ") t)
       ((or (equal op "l.load") (equal op "l.load.imm") (equal op "l.load.acq") (equal op "l.load.sc"))
        (not (null (xa-be-wasm-pconst-inst ins cm valtbl))))
       (t nil))))
@@ -312092,12 +311957,7 @@ fI U2 ^ !fI0 xA8w
 
 ;; True when AIR-L op `op` is a pure total scalar ALU/compare/select/copy op reading zero memory, globals, or runtime state.
 (def- xa-be-wasm-pure-op-p (op)
-  (or (equal op "l.add") (equal op "l.sub") (equal op "l.mul") (equal op "l.and") (equal op "l.or") (equal op "l.xor")
-      (equal op "l.shl") (equal op "l.shr") (equal op "l.sar") (equal op "l.neg") (equal op "l.not")
-      (equal op "l.eq") (equal op "l.ne") (equal op "l.lt") (equal op "l.le") (equal op "l.gt") (equal op "l.ge")
-      (equal op "l.ult") (equal op "l.ule") (equal op "l.ugt") (equal op "l.uge")
-      (equal op "l.select") (equal op "l.zext") (equal op "l.sext") (equal op "l.trunc")
-      (equal op "l.copy") (equal op "l.val.bits") (equal op "l.fix.word") (equal op "h.refine")))
+  (xa-set-has op " l.add l.sub l.mul l.and l.or l.xor l.shl l.shr l.sar l.neg l.not l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge l.select l.zext l.sext l.trunc l.copy l.val.bits l.fix.word h.refine "))
 
 (def- xa-be-wasm-blk-rt-free-p (insts i n)
   (if (fx>= i n)

@@ -3165,36 +3165,10 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
 // local
 [[nodiscard]] AlVal xa_be_wasm_prune_dce_op_p(auto ins, auto cm, auto valtbl) {
   const auto op = al_str(xa_air_inst_op(ins));
-  if (al_equal(op, "l.tc.load") ||
-    al_equal(op, "l.cpu.has") ||
-    al_equal(op, "l.add") ||
-    al_equal(op, "l.sub") ||
-    al_equal(op, "l.mul") ||
-    al_equal(op, "l.and") ||
-    al_equal(op, "l.or") ||
-    al_equal(op, "l.xor") ||
-    al_equal(op, "l.eq") ||
-    al_equal(op, "l.ne") ||
-    al_equal(op, "l.lt") ||
-    al_equal(op, "l.le") ||
-    al_equal(op, "l.gt") ||
-    al_equal(op, "l.ge") ||
-    al_equal(op, "l.ult") ||
-    al_equal(op, "l.ule") ||
-    al_equal(op, "l.ugt") ||
-    al_equal(op, "l.uge") ||
-    al_equal(op, "l.not") ||
-    al_equal(op, "l.neg") ||
-    al_equal(op, "l.select") ||
-    al_equal(op, "l.zext") ||
-    al_equal(op, "l.sext") ||
-    al_equal(op, "l.trunc") ||
-    al_equal(op, "l.i64.to.ptr") ||
-    al_equal(op, "l.ptr.to.i64") ||
-    al_equal(op, "l.val.bits") ||
-    al_equal(op, "l.val.from.i64") ||
-    al_equal(op, "h.refine") ||
-    al_equal(op, "h.const")) {
+  if (al_truthy(xa_set_has(
+    op,
+    " l.tc.load l.cpu.has l.add l.sub l.mul l.and l.or l.xor l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge l.not l.neg l.select l.zext l.sext l.trunc l.i64.to.ptr l.ptr.to.i64 l.val.bits l.val.from.i64 h.refine h.const "
+  ))) {
     return true;
   } else if (al_equal(op, "l.load") ||
     al_equal(op, "l.load.imm") ||
@@ -5078,35 +5052,10 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
 /// True when AIR-L op `op` is a pure total scalar ALU/compare/select/copy op reading zero memory, globals, or runtime state.
 // local
 [[nodiscard]] AlVal xa_be_wasm_pure_op_p(auto op) {
-  return (al_equal(op, "l.add") ||
-    al_equal(op, "l.sub") ||
-    al_equal(op, "l.mul") ||
-    al_equal(op, "l.and") ||
-    al_equal(op, "l.or") ||
-    al_equal(op, "l.xor") ||
-    al_equal(op, "l.shl") ||
-    al_equal(op, "l.shr") ||
-    al_equal(op, "l.sar") ||
-    al_equal(op, "l.neg") ||
-    al_equal(op, "l.not") ||
-    al_equal(op, "l.eq") ||
-    al_equal(op, "l.ne") ||
-    al_equal(op, "l.lt") ||
-    al_equal(op, "l.le") ||
-    al_equal(op, "l.gt") ||
-    al_equal(op, "l.ge") ||
-    al_equal(op, "l.ult") ||
-    al_equal(op, "l.ule") ||
-    al_equal(op, "l.ugt") ||
-    al_equal(op, "l.uge") ||
-    al_equal(op, "l.select") ||
-    al_equal(op, "l.zext") ||
-    al_equal(op, "l.sext") ||
-    al_equal(op, "l.trunc") ||
-    al_equal(op, "l.copy") ||
-    al_equal(op, "l.val.bits") ||
-    al_equal(op, "l.fix.word") ||
-    al_equal(op, "h.refine"));
+  return xa_set_has(
+    op,
+    " l.add l.sub l.mul l.and l.or l.xor l.shl l.shr l.sar l.neg l.not l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge l.select l.zext l.sext l.trunc l.copy l.val.bits l.fix.word h.refine "
+  );
 }
 
 // local

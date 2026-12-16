@@ -1262,14 +1262,7 @@
 (def- xa-be-wasm-prune-dce-op-p (ins cm valtbl)
   (let ((op (str (xa-air-inst-op ins))))
     (cond
-      ((or (equal op "l.tc.load") (equal op "l.cpu.has") (equal op "l.add") (equal op "l.sub") (equal op "l.mul")
-           (equal op "l.and") (equal op "l.or") (equal op "l.xor") (equal op "l.eq") (equal op "l.ne")
-           (equal op "l.lt") (equal op "l.le") (equal op "l.gt") (equal op "l.ge") (equal op "l.ult")
-           (equal op "l.ule") (equal op "l.ugt") (equal op "l.uge") (equal op "l.not") (equal op "l.neg")
-           (equal op "l.select") (equal op "l.zext") (equal op "l.sext") (equal op "l.trunc")
-           (equal op "l.i64.to.ptr") (equal op "l.ptr.to.i64") (equal op "l.val.bits")
-           (equal op "l.val.from.i64") (equal op "h.refine") (equal op "h.const"))
-       t)
+      ((xa-set-has op " l.tc.load l.cpu.has l.add l.sub l.mul l.and l.or l.xor l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge l.not l.neg l.select l.zext l.sext l.trunc l.i64.to.ptr l.ptr.to.i64 l.val.bits l.val.from.i64 h.refine h.const ") t)
       ((or (equal op "l.load") (equal op "l.load.imm") (equal op "l.load.acq") (equal op "l.load.sc"))
        (not (null (xa-be-wasm-pconst-inst ins cm valtbl))))
       (t nil))))
@@ -2099,12 +2092,7 @@
 
 ;; True when AIR-L op `op` is a pure total scalar ALU/compare/select/copy op reading zero memory, globals, or runtime state.
 (def- xa-be-wasm-pure-op-p (op)
-  (or (equal op "l.add") (equal op "l.sub") (equal op "l.mul") (equal op "l.and") (equal op "l.or") (equal op "l.xor")
-      (equal op "l.shl") (equal op "l.shr") (equal op "l.sar") (equal op "l.neg") (equal op "l.not")
-      (equal op "l.eq") (equal op "l.ne") (equal op "l.lt") (equal op "l.le") (equal op "l.gt") (equal op "l.ge")
-      (equal op "l.ult") (equal op "l.ule") (equal op "l.ugt") (equal op "l.uge")
-      (equal op "l.select") (equal op "l.zext") (equal op "l.sext") (equal op "l.trunc")
-      (equal op "l.copy") (equal op "l.val.bits") (equal op "l.fix.word") (equal op "h.refine")))
+  (xa-set-has op " l.add l.sub l.mul l.and l.or l.xor l.shl l.shr l.sar l.neg l.not l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge l.select l.zext l.sext l.trunc l.copy l.val.bits l.fix.word h.refine "))
 
 (def- xa-be-wasm-blk-rt-free-p (insts i n)
   (if (fx>= i n)
