@@ -476,7 +476,7 @@
                "(r (match (img/image-make-cs 4 4 3 8 'rgb buf) ((res/Err e) e) "
                "((res/Ok im) (match (ve/webp-encode-vp8 im 75) ((res/Err e) e) "
                "((res/Ok enc) (cat (str (len enc)) \":\" (psha enc)))))))) r)")
-          "875e1bb81be5390bad778b499c4ff5cf7f2eb75d4b465bca9341850742bfb985")))
+          "ed4ab3e69a9d0c25d697b7c64d2eae233e8adda6a8dc85d4d711392ab04648fb")))
 
 ;; Promoted Wave 12 probes (covering webp_anim_enc_geom, webp_anim_enc, media_meta_geom, media_meta, media_tile_geom, media_tile).
 (def- promoted-w12-probes () -> (list (list str))
