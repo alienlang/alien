@@ -125,8 +125,9 @@
          (if (null sel0) nil (cons (list sel0) (cdr r1)))))
       ;; 2) Full 4/5-instruction non-faulting diamond: `br L_t; ins_f; (b L_join); (lbl L_t); ins_t; ... (lbl L_join)`
       ((and (xa-be-x64-peep-local-lbl-p tgt)
+            (or (null back-m) (not (has back-m tgt)))
+            (not (null ref-m))
             (equal (get ref-m tgt) 1)
-            (not (has back-m tgt))
             (pairp (cdr r1))
             (eq (car (car (cdr r1))) 'b)
             (pairp (cdr (cdr r1)))
@@ -523,7 +524,8 @@
     m
     (let ((ins (car xs))
           (r1 (cdr xs)))
-      (if (and (eq (car ins) 'lbl) (xa-be-x64-peep-local-lbl-p (nth 1 ins)) (not (has back-m (nth 1 ins))))
+      (if (and (eq (car ins) 'lbl) (xa-be-x64-peep-local-lbl-p (nth 1 ins))
+               (or (null back-m) (not (has back-m (nth 1 ins)))))
         (let* ((lbl (nth 1 ins))
                (body (xa-be-a64-peep-skip-lbls r1))
                (i1 (if (pairp body) (car body) nil))
@@ -577,23 +579,27 @@
                (t 'unk))))
       (cond
         ((and (eq stat 't) (not (equal btgt tgt))
-              (or (not (eq kind 'cmp)) (not (xa-be-x64-peep-local-lbl-p btgt)) (has flag-m btgt)))
+              (or (not (eq kind 'cmp)) (not (xa-be-x64-peep-local-lbl-p btgt))
+                  (and (not (null flag-m)) (has flag-m btgt))))
          btgt)
         ((and (eq stat 'f) (not (null fl)) (not (equal fl tgt))
-              (or (not (eq kind 'cmp)) (not (xa-be-x64-peep-local-lbl-p fl)) (has flag-m fl)))
+              (or (not (eq kind 'cmp)) (not (xa-be-x64-peep-local-lbl-p fl))
+                  (and (not (null flag-m)) (has flag-m fl))))
          fl)
         (t nil)))))
 
 ;; Update `ref-m` (saturated at 2) in 8-element `cfg` when `(b old-tgt)` threads to `(b new-tgt)`.
 ;; Only an exact single-ref count (`1`) drops to 0; saturated counts (`>= 2`) stay saturated so live refs are never orphaned.
 (def- xa-be-a64-peep-cfg-retarget (cfg old-tgt new-tgt)
-  (let* ((rm0 (vec-ref cfg 0))
-         (rc (get rm0 old-tgt))
-         (rm1 (if (equal rc 1) (del rm0 old-tgt) rm0))
-         (rm2 (if (xa-be-x64-peep-local-lbl-p new-tgt)
-                (put rm1 new-tgt (if (has rm1 new-tgt) 2 1))
-                rm1)))
-    (vec rm2 (vec-ref cfg 1) (vec-ref cfg 2) (vec-ref cfg 3) (vec-ref cfg 4) (vec-ref cfg 5) (vec-ref cfg 6) (vec-ref cfg 7))))
+  (let ((rm0 (vec-ref cfg 0)))
+    (if (null rm0)
+      cfg
+      (let* ((rc (get rm0 old-tgt))
+             (rm1 (if (equal rc 1) (del rm0 old-tgt) rm0))
+             (rm2 (if (xa-be-x64-peep-local-lbl-p new-tgt)
+                    (put rm1 new-tgt (if (has rm1 new-tgt) 2 1))
+                    rm1)))
+        (vec rm2 (vec-ref cfg 1) (vec-ref cfg 2) (vec-ref cfg 3) (vec-ref cfg 4) (vec-ref cfg 5) (vec-ref cfg 6) (vec-ref cfg 7))))))
 
 ;; Look up known low-3-bit tag `0..7` for GPR `r` (treating `xzr=31` as 0), or nil if unknown.
 (def- xa-be-a64-peep-reg-tag (r kt)
@@ -964,7 +970,7 @@
 ;; Record/intersect forward-only incoming edge state `(copy and slot ext const tag csig mvclr)` at local label `tgt`.
 ;; Strip `x16`/`x17` from every register-tracked map to preserve strict intra-block scratch register discipline.
 (def xa-be-a64-peep-record-edge (tgt copy-m and-m slot-m ext-m kt cmp-sig mvclr-p back-m edge-m)
-  (if (or (not (xa-be-x64-peep-local-lbl-p tgt)) (has back-m tgt))
+  (if (or (not (xa-be-x64-peep-local-lbl-p tgt)) (and (not (null back-m)) (has back-m tgt)) (null edge-m))
     edge-m
     (let ((cm0 (if (null copy-m)
                  nil
@@ -1074,9 +1080,10 @@
                              (not (case (car (car acc)) ((b b-far ret brk br) t) (else nil)))))
                  (acc1 (xa-be-a64-peep-trim-acc-lbl acc lbl)))
             (cond
-              ((and (xa-be-x64-peep-local-lbl-p lbl) (not (has ref-m lbl)))
+              ((and (xa-be-x64-peep-local-lbl-p lbl) (not (null ref-m)) (not (has ref-m lbl)))
                (xa-be-a64-peep-run-r6 r1 cfg safe-slot-min fpd-env fpd1 copy-m and-m slot-m qslot-m ext-m kt cmp-sig mvclr-p edge-m acc1))
-              ((and (xa-be-x64-peep-local-lbl-p lbl) (not (has back-m lbl)) (has edge-m lbl))
+              ((and (xa-be-x64-peep-local-lbl-p lbl) (or (null back-m) (not (has back-m lbl)))
+                    (not (null edge-m)) (has edge-m lbl))
                (let* ((ec (get edge-m lbl))
                       (cm-in (if fall-p (xa-be-x64-peep-al-isect copy-m (nth 0 ec) nil) (nth 0 ec)))
                       (am-in (if fall-p (xa-be-x64-peep-al-isect and-m (nth 1 ec) nil) (nth 1 ec)))
@@ -1292,7 +1299,7 @@
                         ((and (eq raw 'f) (xa-be-a64-peep-flags-dead-next-p (cdr r1) flag-m 16)) 'f)
                         ((and (eq raw 't)
                               (let ((btgt (nth 2 (car r1))))
-                                (or (not (xa-be-x64-peep-local-lbl-p btgt)) (has flag-m btgt))))
+                                (or (not (xa-be-x64-peep-local-lbl-p btgt)) (and (not (null flag-m)) (has flag-m btgt)))))
                          't)
                         (t 'unk)))
                     'unk))
@@ -1339,7 +1346,7 @@
                  (xa-be-a64-peep-run-r6 r1 cfg safe-slot-min fpd-env fpd1 copy-m and-m slot-m qslot-m ext-m kt
                    (list ins r -1) mvclr-p edge-m (cons ins acc))))
               ((or (equal cc1 "cs") (equal cc1 "hs") (equal cc1 "ae"))
-               (if (or (not (xa-be-x64-peep-local-lbl-p tgt1)) (has flag-m tgt1))
+               (if (or (not (xa-be-x64-peep-local-lbl-p tgt1)) (and (not (null flag-m)) (has flag-m tgt1)))
                  (xa-be-a64-peep-run-r6 (cons (list 'b tgt1) (cdr r1)) cfg safe-slot-min fpd-env fpd1 copy-m and-m slot-m qslot-m ext-m kt cmp-sig mvclr-p edge-m acc)
                  (xa-be-a64-peep-run-r6 r1 cfg safe-slot-min fpd-env fpd1 copy-m and-m slot-m qslot-m ext-m kt
                    (list ins r -1) mvclr-p edge-m (cons ins acc))))
@@ -1370,7 +1377,7 @@
                     (let* ((taken (if (equal (nth 1 (car r1)) "ne") (not (fx= tv 0)) (fx= tv 0)))
                            (btgt (nth 2 (car r1))))
                       (cond
-                        ((and taken (or (not (xa-be-x64-peep-local-lbl-p btgt)) (has flag-m btgt))) 't)
+                        ((and taken (or (not (xa-be-x64-peep-local-lbl-p btgt)) (and (not (null flag-m)) (has flag-m btgt)))) 't)
                         ((and (not taken) (xa-be-a64-peep-flags-dead-next-p (cdr r1) flag-m 16)) 'f)
                         (t 'unk)))))
                 'unk)))

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 189 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 188 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -731,64 +731,6 @@ func xaAirOptLDemandedMaskFn(fn any) any {
 			return fn
 		} else {
 			return xaAirOptDceFn(xaAirOptRebuildFnBi(fn, alHead(t0r), bi))
-		}
-	}
-}
-
-// Check if block `blk` is a pure 3-inst fixnum type-guard (`l.val.bits p; l.and 7; l.eq 0; br c next trap`).
-// Returns `(list pnm next-id bits-inst m1-nm c2-nm)` or nil.
-func xaAirOptLSlFixGuard(blk any, blks any, blkidx any) any {
-	insts := xaAirBlkInsts(blk)
-	tm := xaAirBlkTerm(blk)
-	if ((!(alLen(insts) == 3)) ||
-		(tm == nil) ||
-		alTruthy(xaAirOptTagsHasP(xaAirBlkAttrs(blk), "handler")) ||
-		(!(alEqual(alStr(xaAirTermOp(tm)), "br")))) {
-		return nil
-	} else {
-		i0 := alVecRef(insts, 0)
-		i1 := alVecRef(insts, 1)
-		i2 := alVecRef(insts, 2)
-		targs := xaAirTermArgs(tm)
-		if (alEqual(alStr(xaAirInstOp(i0)), "l.val.bits") &&
-			alEqual(alStr(xaAirInstOp(i1)), "l.and") &&
-			alEqual(alStr(xaAirInstOp(i2)), "l.eq") &&
-			(xaListLen(targs) == 3) &&
-			alEq(xaAirVOpTag(nth(1, targs)), alSym("blk-ref")) &&
-			(nth(2, nth(1, targs)) == nil) &&
-			alEq(xaAirVOpTag(nth(2, targs)), alSym("blk-ref")) &&
-			(nth(2, nth(2, targs)) == nil) &&
-			pairp(xaAirInstArgs(i0)) &&
-			alEq(xaAirVOpTag(alHead(xaAirInstArgs(i0))), alSym("var"))) {
-			b0 := xaAirVDstName(alHead(xaAirInstDsts(i0)))
-			a1 := xaAirInstArgs(i1)
-			m1 := xaAirVDstName(alHead(xaAirInstDsts(i1)))
-			a2 := xaAirInstArgs(i2)
-			c2 := xaAirVDstName(alHead(xaAirInstDsts(i2)))
-			tid := alGet(blkidx, nth(1, nth(1, targs)))
-			fid := alGet(blkidx, nth(1, nth(2, targs)))
-			if (pairp(a1) &&
-				pairp(alTail(a1)) &&
-				alEqual(nth(0, a1), []any{alSym("var"), b0}) &&
-				alEqual(nth(1, a1), []any{alSym("imm-i"), 7}) &&
-				pairp(a2) &&
-				pairp(alTail(a2)) &&
-				alEqual(nth(0, a2), []any{alSym("var"), m1}) &&
-				alEqual(nth(1, a2), []any{alSym("imm-i"), 0}) &&
-				alEqual(nth(0, targs), []any{alSym("var"), c2}) &&
-				numberp(tid) &&
-				numberp(fid) &&
-				alTruthy(func() any {
-					fb := alVecRef(blks, fid)
-					ft := xaAirBlkTerm(fb)
-					return ((alLen(xaAirBlkInsts(fb)) == 0) && (!(ft == nil)) && alEqual(alStr(xaAirTermOp(ft)), "trap"))
-				}())) {
-				return []any{xaAirVOpArg1(alHead(xaAirInstArgs(i0))), tid, i0, m1, c2}
-			} else {
-				return nil
-			}
-		} else {
-			return nil
 		}
 	}
 }
@@ -5064,18 +5006,16 @@ func xaAirOptLAfSbnd(cn any, fdef any, valtbl any) any {
 		nop := func() any {
 			if alTruthy(v0) {
 				return op
+			} else if alEqual(op, "l.ge") {
+				return "l.le"
+			} else if alEqual(op, "l.gt") {
+				return "l.lt"
+			} else if alEqual(op, "l.le") {
+				return "l.ge"
+			} else if alEqual(op, "l.lt") {
+				return "l.gt"
 			} else {
-				if alEqual(op, "l.ge") {
-					return "l.le"
-				} else if alEqual(op, "l.gt") {
-					return "l.lt"
-				} else if alEqual(op, "l.le") {
-					return "l.ge"
-				} else if alEqual(op, "l.lt") {
-					return "l.gt"
-				} else {
-					return ""
-				}
+				return ""
 			}
 		}()
 		if ((x == nil) ||
@@ -5084,18 +5024,16 @@ func xaAirOptLAfSbnd(cn any, fdef any, valtbl any) any {
 			(!alTruthy(xaAirOptKbImm32P(k))) ||
 			(!(alEqual(alStr(xaAirVOpType([]any{alSym("var"), x}, valtbl)), "i64")))) {
 			return nil
+		} else if alEqual(nop, "l.ge") {
+			return []any{x, alSym("lo"), k}
+		} else if (alEqual(nop, "l.gt") && (k < 2147483647)) {
+			return []any{x, alSym("lo"), (k + 1)}
+		} else if alEqual(nop, "l.le") {
+			return []any{x, alSym("hi"), k}
+		} else if (alEqual(nop, "l.lt") && (k > -2147483648)) {
+			return []any{x, alSym("hi"), (k - 1)}
 		} else {
-			if alEqual(nop, "l.ge") {
-				return []any{x, alSym("lo"), k}
-			} else if (alEqual(nop, "l.gt") && (k < 2147483647)) {
-				return []any{x, alSym("lo"), (k + 1)}
-			} else if alEqual(nop, "l.le") {
-				return []any{x, alSym("hi"), k}
-			} else if (alEqual(nop, "l.lt") && (k > -2147483648)) {
-				return []any{x, alSym("hi"), (k - 1)}
-			} else {
-				return nil
-			}
+			return nil
 		}
 	}
 }

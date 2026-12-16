@@ -434,7 +434,7 @@ fun xaBeA64PeepStripUnrefLblsLoop(xs: Any?, refM: Any?, acc: Any?): Any? {
 // Check whether `xs` contains any unreferenced local `(lbl L)` entry.
 fun xaBeA64PeepHasUnrefLblP(xs: Any?, refM: Any?): Any? {
     when {
-        xs == null -> {
+        (xs == null || refM == null) -> {
             return null
         }
         (xs.first.first == "lbl" &&
@@ -460,7 +460,7 @@ fun xaBeA64PeepStripUnrefLbls(xs: Any?, refM: Any?): Any? {
 // Skip consecutive unreferenced local `(lbl ...)` entries at the front of `xs`.
 fun xaBeA64PeepSkipUnrefLbls(xs: Any?, refM: Any?): Any? {
     when {
-        xs == null -> {
+        (xs == null || refM == null) -> {
             return xs
         }
         (xs.first.first == "lbl" &&
@@ -3672,6 +3672,7 @@ fun xaBeA64PeepFoldMovCmpBr(d: Any?, s: Any?, r1: Any?, ret1M: Any?): Any? {
         if ((op1 == "cmp-i" || op1 == "tst-bm" || op1 == "tst-bm0") &&
             nth(1L, ins1) == d &&
             ins2.first == "bcond" &&
+            ret1M != null &&
             ret1M.containsKey(nth(2L, ins2))) {
             val f3 = xaBeA64PeepFoldMovOp(d, s, ins3)
             if (f3 == null) {
@@ -4370,10 +4371,10 @@ private fun xaBeA64PeepTdSNoX1617UeP(xs: Any?, defd: Any?): Any? {
 // Hoist an identical-tail branch diamond (`br L_mid; S; b L_j; L_mid: T; S; (b|lbl) L_j`) into
 // `(inv br) L_mid; T; L_mid: S; (b|lbl) L_j`, eliminating duplicate edge copies and an unconditional branch.
 fun xaBeA64PeepFoldTailDiamond(br: Any?, r1: Any?, tgt: Any?, refM: Any?, backM: Any?): Any? {
-    if (refM == null ||
-        !(xaBeX64PeepLocalLblP(tgt) != null) ||
+    if (!(xaBeX64PeepLocalLblP(tgt) != null) ||
+        (backM != null && backM.containsKey(tgt)) ||
+        refM == null ||
         !(refM[tgt] == 1L) ||
-        backM.containsKey(tgt) ||
         (xaBeA64PeepInvertBr(br, tgt)) == null) {
         return null
     } else {

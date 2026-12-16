@@ -4183,15 +4183,15 @@ def xa_be_a64_emit_mul_ovf_core(d_res, d_flag, mat_flag_p, dg, fg, lhs, rhs, ag,
                                                             lambda __th_6:
                                                                 (
                                                                     lambda __th_7:
-                                                                        xa_be_a64_emit_load_off(sym("x"), t0, 29, tmp0, 17, __th_7)
+                                                                        xa_be_a64_load_gpr(tmp0, t0, __th_7)
                                                                 )(xa_be_a64_emit([sym("cmp-r-asr63"), 16, 17], __th_6))
                                                         )(xa_be_a64_emit([sym("mul"), 17, t0, 17], __th_5))
                                                 )(xa_be_a64_emit([sym("smulh"), 16, t0, 17], __th_4))
                                         )(xa_be_a64_load_op_gpr(rhs, 17, loc_map, vmap, fr, None, data_map, __th_3))
                                 )(xa_be_a64_load_op_gpr(lhs, t0, loc_map, vmap, fr, None, data_map, __th_2))
-                        )(xa_be_a64_emit_store_off(sym("x"), t0, 29, tmp0, 17, __th_1))
+                        )(xa_be_a64_store_gpr(tmp0, t0, __th_1))
                 )(st)
-        )(xa_be_a64_pick_gpr_temp(None), xa_be_a64_fr_tmp0(fr))))))
+        )(xa_be_a64_pick_gpr_temp(None), xa_be_a64_mem_xloc(xa_be_a64_fr_tmp0(fr), fr))))))
         s_st = (
             (
                 lambda __th_1:

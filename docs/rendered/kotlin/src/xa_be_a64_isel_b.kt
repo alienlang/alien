@@ -5071,15 +5071,15 @@ fun xaBeA64EmitMulOvfCore(dRes: Any?, dFlag: Any?, matFlagP: Any?, dg: Any?, fg:
                 }
                 else -> {
                     val t0 = xaBeA64PickGprTemp(null)
-                    val tmp0 = xaBeA64FrTmp0(fr)
+                    val tmp0 = xaBeA64MemXloc(xaBeA64FrTmp0(fr), fr)
                     val __th_1 = st
-                    val __th_2 = xaBeA64EmitStoreOff("x", t0, 29L, tmp0, 17L, __th_1)
+                    val __th_2 = xaBeA64StoreGpr(tmp0, t0, __th_1)
                     val __th_3 = xaBeA64LoadOpGpr(lhs, t0, locMap, vmap, fr, null, dataMap, __th_2)
                     val __th_4 = xaBeA64LoadOpGpr(rhs, 17L, locMap, vmap, fr, null, dataMap, __th_3)
                     val __th_5 = xaBeA64Emit(listOf("smulh", 16L, t0, 17L), __th_4)
                     val __th_6 = xaBeA64Emit(listOf("mul", 17L, t0, 17L), __th_5)
                     val __th_7 = xaBeA64Emit(listOf("cmp-r-asr63", 16L, 17L), __th_6)
-                    xaBeA64EmitLoadOff("x", t0, 29L, tmp0, 17L, __th_7)
+                    xaBeA64LoadGpr(tmp0, t0, __th_7)
                 }
             }
         }

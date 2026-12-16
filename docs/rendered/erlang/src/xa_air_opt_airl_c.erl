@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 189 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 188 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_opt_l_demanded_mask_fn/1, xa_air_opt_l_sl_fix_guard/3, xa_air_opt_l_sl_slice_insts/4, xa_air_opt_l_inline_straight_mod/1, xa_air_opt_l_ic_cmp_op_p/1, xa_air_opt_l_ic_vec_uses_p/4, xa_air_opt_l_ic_incnts/5, xa_air_opt_l_ic_has_hcase_p/3, xa_air_opt_l_ifconv_fn/1, xa_air_opt_l_af_s60_p/1, xa_air_opt_l_af_fdef_blks/4, xa_air_opt_l_af_var_imm/1, xa_air_opt_l_af_var_ublk/4, xa_air_opt_l_af_sort_arms/2, xa_air_opt_l_af_targets_safe_p/4, xa_air_opt_l_alg_fold_fn/1, xa_air_opt_loop_eq_to_u/8]).
+-export([xa_air_opt_l_demanded_mask_fn/1, xa_air_opt_l_sl_slice_insts/4, xa_air_opt_l_inline_straight_mod/1, xa_air_opt_l_ic_cmp_op_p/1, xa_air_opt_l_ic_vec_uses_p/4, xa_air_opt_l_ic_incnts/5, xa_air_opt_l_ic_has_hcase_p/3, xa_air_opt_l_ifconv_fn/1, xa_air_opt_l_af_s60_p/1, xa_air_opt_l_af_fdef_blks/4, xa_air_opt_l_af_var_imm/1, xa_air_opt_l_af_var_ublk/4, xa_air_opt_l_af_sort_arms/2, xa_air_opt_l_af_targets_safe_p/4, xa_air_opt_l_alg_fold_fn/1, xa_air_opt_loop_eq_to_u/8]).
 
 %% Mask limit 2^58 (strictly inside 61-bit positive fixnums so all mask ops stay fixnum-exact).
 % local
@@ -612,64 +612,6 @@ xa_air_opt_l_demanded_mask_fn(Fn) ->
             case (al_null(al_cdr(Er)) andalso al_null(al_cdr(T0r))) of
                 true -> Fn;
                 false -> xa_air_opt_dce_fn(xa_air_opt_rebuild_fn_bi(Fn, al_car(T0r), Bi))
-            end
-    end.
-
-%% Check if block `blk` is a pure 3-inst fixnum type-guard (`l.val.bits p; l.and 7; l.eq 0; br c next trap`).
-%% Returns `(list pnm next-id bits-inst m1-nm c2-nm)` or nil.
-xa_air_opt_l_sl_fix_guard(Blk, Blks, Blkidx) ->
-    Insts = xa_air_blk_insts(Blk),
-    Tm = xa_air_blk_term(Blk),
-    case ((not (al_len(Insts) =:= 3)) orelse
-        (Tm =:= nil orelse Tm =:= []) orelse
-        al_truthy(xa_air_opt_tags_has_p(xa_air_blk_attrs(Blk), "handler")) orelse
-        (not (al_str(xa_air_term_op(Tm)) =:= "br"))) of
-        true -> nil;
-        false ->
-            I0 = al_at(Insts, 0),
-            I1 = al_at(Insts, 1),
-            I2 = al_at(Insts, 2),
-            Targs = xa_air_term_args(Tm),
-            case ((al_str(xa_air_inst_op(I0)) =:= "l.val.bits") andalso
-                (al_str(xa_air_inst_op(I1)) =:= "l.and") andalso
-                (al_str(xa_air_inst_op(I2)) =:= "l.eq") andalso
-                (xa_list_len(Targs) =:= 3) andalso
-                (xa_air_v_op_tag(al_nth(1, Targs)) =:= 'blk-ref') andalso
-                al_null(al_nth(2, al_nth(1, Targs))) andalso
-                (xa_air_v_op_tag(al_nth(2, Targs)) =:= 'blk-ref') andalso
-                al_null(al_nth(2, al_nth(2, Targs))) andalso
-                al_pairp(xa_air_inst_args(I0)) andalso
-                (xa_air_v_op_tag(al_car(xa_air_inst_args(I0))) =:= var)) of
-                true ->
-                    B0 = xa_air_v_dst_name(al_car(xa_air_inst_dsts(I0))),
-                    A1 = xa_air_inst_args(I1),
-                    M1 = xa_air_v_dst_name(al_car(xa_air_inst_dsts(I1))),
-                    A2 = xa_air_inst_args(I2),
-                    C2 = xa_air_v_dst_name(al_car(xa_air_inst_dsts(I2))),
-                    Tid = maps:get(al_nth(1, al_nth(1, Targs)), Blkidx, nil),
-                    Fid = maps:get(al_nth(1, al_nth(2, Targs)), Blkidx, nil),
-                    case ((is_list(A1) andalso A1 =/= []) andalso
-                        al_pairp(al_cdr(A1)) andalso
-                        (al_nth(0, A1) =:= [var, B0]) andalso
-                        (al_nth(1, A1) =:= ['imm-i', 7]) andalso
-                        (is_list(A2) andalso A2 =/= []) andalso
-                        al_pairp(al_cdr(A2)) andalso
-                        (al_nth(0, A2) =:= [var, M1]) andalso
-                        (al_nth(1, A2) =:= ['imm-i', 0]) andalso
-                        (al_nth(0, Targs) =:= [var, C2]) andalso
-                        is_number(Tid) andalso
-                        is_number(Fid) andalso
-                        al_truthy(begin
-                            Fb = al_at(Blks, Fid),
-                            Ft = xa_air_blk_term(Fb),
-                            ((al_len(xa_air_blk_insts(Fb)) =:= 0) andalso
-                                (not (Ft =:= nil orelse Ft =:= [])) andalso
-                                (al_str(xa_air_term_op(Ft)) =:= "trap"))
-                        end)) of
-                        true -> [xa_air_v_op_arg1(al_car(xa_air_inst_args(I0))), Tid, I0, M1, C2];
-                        false -> nil
-                    end;
-                false -> nil
             end
     end.
 
@@ -4986,20 +4928,19 @@ xa_air_opt_l_af_sbnd(Cn, Fdef, Valtbl) ->
             end,
             Nop = case al_truthy(V0) of
                 true -> Op;
-                false ->
-                    case (Op =:= "l.ge") of
-                        true -> "l.le";
-                        false -> case (Op =:= "l.gt") of
-                            true -> "l.lt";
-                            false -> case (Op =:= "l.le") of
-                                true -> "l.ge";
-                                false -> case (Op =:= "l.lt") of
-                                    true -> "l.gt";
-                                    false -> ""
-                                end
+                false -> case (Op =:= "l.ge") of
+                    true -> "l.le";
+                    false -> case (Op =:= "l.gt") of
+                        true -> "l.lt";
+                        false -> case (Op =:= "l.le") of
+                            true -> "l.ge";
+                            false -> case (Op =:= "l.lt") of
+                                true -> "l.gt";
+                                false -> ""
                             end
                         end
                     end
+                end
             end,
             case ((X =:= nil orelse X =:= []) orelse
                 (not is_number(K)) orelse
@@ -5007,20 +4948,19 @@ xa_air_opt_l_af_sbnd(Cn, Fdef, Valtbl) ->
                 (not al_truthy(xa_air_opt_kb_imm32_p(K))) orelse
                 (not (al_str(xa_air_v_op_type([var, X], Valtbl)) =:= "i64"))) of
                 true -> nil;
-                false ->
-                    case (Nop =:= "l.ge") of
-                        true -> [X, lo, K];
-                        false -> case ((Nop =:= "l.gt") andalso (K < 2147483647)) of
-                            true -> [X, lo, (K + 1)];
-                            false -> case (Nop =:= "l.le") of
-                                true -> [X, hi, K];
-                                false -> case ((Nop =:= "l.lt") andalso (K > -2147483648)) of
-                                    true -> [X, hi, (K - 1)];
-                                    false -> nil
-                                end
+                false -> case (Nop =:= "l.ge") of
+                    true -> [X, lo, K];
+                    false -> case ((Nop =:= "l.gt") andalso (K < 2147483647)) of
+                        true -> [X, lo, (K + 1)];
+                        false -> case (Nop =:= "l.le") of
+                            true -> [X, hi, K];
+                            false -> case ((Nop =:= "l.lt") andalso (K > -2147483648)) of
+                                true -> [X, hi, (K - 1)];
+                                false -> nil
                             end
                         end
                     end
+                end
             end
     end.
 

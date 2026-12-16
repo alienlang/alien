@@ -6,20 +6,42 @@
 ;;; 10. Built-In Self-Test (continued): Regressions & Top-Level xa-be-a64-selftest
 ;;; ============================================================================
 
-;; Regression: GPR moves to or from the 16-byte FP parcopy temps (`mem-16tmp`/`mem-simd`) lower to 8-byte `ldur`/`stur`
-;; instead of being dropped, so mixed GPR/FP cycles closed through shared raw slots deliver every value.
+;; Regression: GPR moves to/from `mem-16tmp`/`mem-simd` lower to 8-byte `ldur`/`stur`, non-SIMD `fp-tmp` resolves
+;; to 8-byte `mem` (never 16-byte `stur-q`/`ldur-q`), and pure-FP cycles use reserved scratch FPRs `d31`/`d30` so
+;; AArch64 `[A-CSP]` scalar value tokens survive loop swaps across cold safepoints in both scalar and SIMD frames.
 (def xa-be-a64-parcopy-mixed-selftest ()
   (let* ((fr (vec 'a64-frame nil nil 0 0 0 0 nil nil nil nil (put (put (map) 0 -96) 1 -104) -32 -48 -64 -80 112 (map) nil
                   (map) nil nil nil nil nil (map)))
+         (fr-simd (vec-set fr 18 t))
          (s0 (list nil nil nil))
          (c1 (list (cons "d3" (list 'raw-slot 0)) (cons (list 'raw-slot 0) "x5") (cons "x5" "d3")))
          (c2 (list (cons "x5" (list 'raw-slot 0)) (cons (list 'raw-slot 0) "d3") (cons "d3" "x5")))
          (c3 (list (cons "x5" (list 'raw-slot 1)) (cons (list 'raw-slot 1) "d2") (cons "d2" (list 'raw-slot 0))
-                   (cons (list 'raw-slot 0) "x5") (cons "x6" "x7") (cons "x7" "x6"))))
+                   (cons (list 'raw-slot 0) "x5") (cons "x6" "x7") (cons "x7" "x6")))
+         (fp-swap (list (cons "d8" "d9") (cons "d9" "d8")))
+         (fp-slot-swap (list (cons (list 'raw-slot 0) (list 'raw-slot 1)) (cons (list 'raw-slot 1) (list 'raw-slot 0))))
+         (fp-movs (xa-air-ra-resolve-parcopy fp-swap "x16"))
+         (fp-ir (reverse (car (xa-be-a64-emit-parcopy-movs fp-movs fr s0))))
+         (fp-ir-simd (reverse (car (xa-be-a64-emit-parcopy-movs fp-movs fr-simd s0))))
+         (slot-ir (reverse (car (xa-be-a64-emit-parcopy-movs (xa-air-ra-resolve-parcopy fp-slot-swap "x16") fr s0)))))
     (and (equal (car (xa-be-a64-mov-xloc (cons 'gpr 5) (cons 'mem-16tmp -32) fr s0)) '((ldur-x 5 29 -32)))
          (equal (car (xa-be-a64-mov-xloc (cons 'mem-16tmp -48) (cons 'gpr 6) fr s0)) '((stur-x 6 29 -48)))
          (equal (car (xa-be-a64-mov-xloc (cons 'gpr 7) (cons 'mem-simd -64) fr s0)) '((ldur-x 7 29 -64)))
          (equal (car (xa-be-a64-mov-xloc (cons 'mem-simd -80) (cons 'gpr 8) fr s0)) '((stur-x 8 29 -80)))
+         (equal (xa-be-a64-resolve-loc (list 'fp-tmp) fr) (cons 'mem -32))
+         (equal (xa-be-a64-resolve-loc (list 'fp-tmp2) fr) (cons 'mem -48))
+         (equal (xa-be-a64-resolve-loc (list 'fp-tmp) fr-simd) (cons 'mem-16tmp -32))
+         (not (xa-be-a64-ir-has-op-p fp-ir 'stur-q))
+         (not (xa-be-a64-ir-has-op-p fp-ir 'ldur-q))
+         (xa-be-a64-ir-has-op-p fp-ir 'fmov-dd)
+         (not (xa-be-a64-ir-has-op-p fp-ir-simd 'stur-q))
+         (not (xa-be-a64-ir-has-op-p fp-ir-simd 'ldur-q))
+         (xa-be-a64-ir-has-op-p fp-ir-simd 'v-mov)
+         (not (xa-be-a64-ir-has-op-p slot-ir 'stur-q))
+         (not (xa-be-a64-ir-has-op-p slot-ir 'ldur-q))
+         (xa-be-a64-pcmix-run fp-swap fr)
+         (xa-be-a64-pcmix-run fp-swap fr-simd)
+         (xa-be-a64-pcmix-run fp-slot-swap fr)
          (xa-be-a64-pcmix-run c1 fr)
          (xa-be-a64-pcmix-run c2 fr)
          (xa-be-a64-pcmix-run c3 fr))))

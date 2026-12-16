@@ -505,7 +505,7 @@ function xaBeA64PeepStripUnrefLblsLoop(xs, refM, acc) {
 
 /** Check whether `xs` contains any unreferenced local `(lbl L)` entry. */
 function xaBeA64PeepHasUnrefLblP(xs, refM) {
-  if ((xs === null)) {
+  if (((xs === null) || (refM === null))) {
     return null;
   } else if ((al_eq(head(head(xs)), sym("lbl")) &&
     al_truthy(xaBeX64PeepLocalLblP(nth(1n, head(xs)))) &&
@@ -527,7 +527,7 @@ function xaBeA64PeepStripUnrefLbls(xs, refM) {
 
 /** Skip consecutive unreferenced local `(lbl ...)` entries at the front of `xs`. */
 function xaBeA64PeepSkipUnrefLbls(xs, refM) {
-  if ((xs === null)) {
+  if (((xs === null) || (refM === null))) {
     return xs;
   } else if ((al_eq(head(head(xs)), sym("lbl")) &&
     al_truthy(xaBeX64PeepLocalLblP(nth(1n, head(xs)))) &&
@@ -5139,6 +5139,7 @@ function xaBeA64PeepFoldMovCmpBr(d, s, r1, ret1M) {
     if (((al_eq(op1, sym("cmp-i")) || al_eq(op1, sym("tst-bm")) || al_eq(op1, sym("tst-bm0"))) &&
       al_equal(nth(1n, ins1), d) &&
       al_eq(head(ins2), sym("bcond")) &&
+      (!(ret1M === null)) &&
       ret1M.has(nth(2n, ins2)))) {
       const f3 = xaBeA64PeepFoldMovOp(d, s, ins3);
       if ((f3 === null)) {
@@ -6715,10 +6716,10 @@ function xaBeA64PeepTdSNoX1617UeP(xs, defd) {
  * `(inv br) L_mid; T; L_mid: S; (b|lbl) L_j`, eliminating duplicate edge copies and an unconditional branch.
  */
 function xaBeA64PeepFoldTailDiamond(br, r1, tgt, refM, backM) {
-  if (((refM === null) ||
-    (!al_truthy(xaBeX64PeepLocalLblP(tgt))) ||
+  if (((!al_truthy(xaBeX64PeepLocalLblP(tgt))) ||
+    ((!(backM === null)) && backM.has(tgt)) ||
+    (refM === null) ||
     (!(al_equal((refM.get(tgt) ?? null), 1n))) ||
-    backM.has(tgt) ||
     (xaBeA64PeepInvertBr(br, tgt) === null))) {
     return null;
   } else {

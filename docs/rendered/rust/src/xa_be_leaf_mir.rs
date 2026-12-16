@@ -237,7 +237,23 @@ pub fn xa_be_a64_leaf_pre_ins_ex_p(ins: Val, frame_lo: Val, frame_hi: Val) -> Va
             || al_or(
                 if (al_eq(head(ins), sym("ldur-x")) || al_eq(head(ins), sym("stur-x"))) {
                     if (nth(2, ins) == 29) {
-                        xa_be_leaf_priv_slot_p(nth(3, ins), frame_lo, frame_hi)
+                        if numberp(nth(3, ins)) {
+                            if (nth(3, ins) >= -256) {
+                                if al_truthy(&(xa_be_leaf_priv_slot_p(nth(3, ins), frame_lo, frame_hi))) {
+                                    if al_eq(head(ins), sym("ldur-x")) {
+                                        (!(al_truthy(&(xa_be_leaf_a64_fp_sp_p(nth(1, ins))))))
+                                    } else {
+                                        (!(al_truthy(&(xa_be_leaf_a64_fp_p(nth(1, ins))))))
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
                     } else {
                         None
                     }
@@ -937,8 +953,8 @@ pub fn xa_be_leaf_x64_stk_at(code: Val, i: Val, stk_desc: Val, flo: Val, fhi: Va
             al_truthy(&(xa_be_leaf_priv_slot_p(tail(rm), flo, fhi))) &&
             (((op == 2) && (!(al_truthy(&(xa_be_leaf_x64_fp_sp_p(nth(1, ins))))))) ||
                 ((op == 3) && (!(al_truthy(&(xa_be_leaf_x64_fp_sp_p(nth(3, ins))))))) ||
-                (op == 95) ||
-                (op == 96) ||
+                ((op == 95) && al_truthy(&(xa_be_leaf_stk_fpr_ok_p(nth(1, ins), "x86-64", win64_p)))) ||
+                ((op == 96) && al_truthy(&(xa_be_leaf_stk_fpr_ok_p(nth(3, ins), "x86-64", win64_p)))) ||
                 (op == 142))) {
             0
         } else {
@@ -1058,11 +1074,12 @@ pub fn xa_be_leaf_a64_stk_at(code: Val, i: Val, stk_desc: Val, flo: Val, fhi: Va
     } else if ((!numberp(tail(rm))) || (tail(rm) < 0)) {
         let op = head(ins);
         if (numberp(tail(rm)) &&
+            (tail(rm) >= -256) &&
             al_truthy(&(xa_be_leaf_priv_slot_p(tail(rm), flo, fhi))) &&
             ((al_eq(op, sym("ldur-x")) && (!(al_truthy(&(xa_be_leaf_a64_fp_sp_p(nth(1, ins))))))) ||
                 (al_eq(op, sym("stur-x")) && (!(al_truthy(&(xa_be_leaf_a64_fp_p(nth(1, ins))))))) ||
-                al_eq(op, sym("ldur-d")) ||
-                al_eq(op, sym("stur-d")))) {
+                (al_truthy(&(xa_be_x64_leaf_in_p(op, vec![sym("ldur-d"), sym("stur-d")]))) &&
+                    al_truthy(&(xa_be_leaf_stk_fpr_ok_p(nth(1, ins), "aarch64", None)))))) {
             0
         } else {
             sym("bad")
@@ -1428,8 +1445,16 @@ pub fn xa_be_leaf_entry_fpr_copy_p(ins: Val, isa: Val, win64_p: Val, flo: Val, f
                     if (xa_list_len(ins) == 4) {
                         if al_truthy(&(xa_be_x64_leaf_in_p(head(ins), vec![sym("stur-d"), sym("ldur-d")]))) {
                             if (nth(2, ins) == 29) {
-                                if al_truthy(&(xa_be_leaf_priv_slot_p(nth(3, ins), flo, fhi))) {
-                                    xa_be_leaf_stk_fpr_ok_p(nth(1, ins), isa, None)
+                                if numberp(nth(3, ins)) {
+                                    if (nth(3, ins) >= -256) {
+                                        if al_truthy(&(xa_be_leaf_priv_slot_p(nth(3, ins), flo, fhi))) {
+                                            xa_be_leaf_stk_fpr_ok_p(nth(1, ins), isa, None)
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    }
                                 } else {
                                     None
                                 }

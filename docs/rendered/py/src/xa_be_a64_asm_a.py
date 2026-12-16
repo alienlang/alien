@@ -387,7 +387,7 @@ def xa_be_a64_peep_strip_unref_lbls_loop(xs, ref_m, acc):
 
 # Check whether `xs` contains any unreferenced local `(lbl L)` entry.
 def xa_be_a64_peep_has_unref_lbl_p(xs, ref_m):
-    if (xs is None):
+    if ((xs is None) or (ref_m is None)):
         return None
     elif (al_eq(head(head(xs)), sym("lbl")) and
         al_truthy(xa_be_x64_peep_local_lbl_p(nth(1, head(xs)))) and
@@ -405,7 +405,7 @@ def xa_be_a64_peep_strip_unref_lbls(xs, ref_m):
 
 # Skip consecutive unreferenced local `(lbl ...)` entries at the front of `xs`.
 def xa_be_a64_peep_skip_unref_lbls(xs, ref_m):
-    if (xs is None):
+    if ((xs is None) or (ref_m is None)):
         return xs
     elif (al_eq(head(head(xs)), sym("lbl")) and
         al_truthy(xa_be_x64_peep_local_lbl_p(nth(1, head(xs)))) and
@@ -3120,6 +3120,7 @@ def xa_be_a64_peep_fold_mov_cmp_br(d, s, r1, ret1_m):
         if ((al_eq(op1, sym("cmp-i")) or al_eq(op1, sym("tst-bm")) or al_eq(op1, sym("tst-bm0"))) and
             al_equal(nth(1, ins1), d) and
             al_eq(head(ins2), sym("bcond")) and
+            (not (ret1_m is None)) and
             (nth(2, ins2) in ret1_m)):
             f3 = xa_be_a64_peep_fold_mov_op(d, s, ins3)
             if (f3 is None):
@@ -3626,10 +3627,10 @@ def xa_be_a64_peep_td_s_no_x1617_ue_p(xs, defd):
 # Hoist an identical-tail branch diamond (`br L_mid; S; b L_j; L_mid: T; S; (b|lbl) L_j`) into
 # `(inv br) L_mid; T; L_mid: S; (b|lbl) L_j`, eliminating duplicate edge copies and an unconditional branch.
 def xa_be_a64_peep_fold_tail_diamond(br, r1, tgt, ref_m, back_m):
-    if ((ref_m is None) or
-        (not al_truthy(xa_be_x64_peep_local_lbl_p(tgt))) or
+    if ((not al_truthy(xa_be_x64_peep_local_lbl_p(tgt))) or
+        ((not (back_m is None)) and (tgt in back_m)) or
+        (ref_m is None) or
         (not al_equal(ref_m.get(tgt), 1)) or
-        (tgt in back_m) or
         (xa_be_a64_peep_invert_br(br, tgt) is None)):
         return None
     else:

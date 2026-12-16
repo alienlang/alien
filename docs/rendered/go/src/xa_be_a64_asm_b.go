@@ -364,8 +364,9 @@ func xaBeA64PeepFoldSelectEx(br any, r1 any, tgt any, refM any, backM any, flagM
 			return alCons([]any{sel0}, alTail(r1))
 		}
 	} else if (alTruthy(xaBeX64PeepLocalLblP(tgt)) &&
+		((backM == nil) || (!(alHas(backM, tgt)))) &&
+		(!(refM == nil)) &&
 		alEqual(alGet(refM, tgt), 1) &&
-		(!(alHas(backM, tgt))) &&
 		pairp(alTail(r1)) &&
 		alEq(alHead(alHead(alTail(r1))), alSym("b")) &&
 		pairp(alTail(alTail(r1))) &&
@@ -1052,7 +1053,7 @@ func xaBeA64PeepBuildCmpbr(xs any, backM any, m any) any {
 		r1 := alTail(xs)
 		if (alEq(alHead(ins), alSym("lbl")) &&
 			alTruthy(xaBeX64PeepLocalLblP(nth(1, ins))) &&
-			(!(alHas(backM, nth(1, ins))))) {
+			((backM == nil) || (!(alHas(backM, nth(1, ins)))))) {
 			lbl := nth(1, ins)
 			body := xaBeA64PeepSkipLbls(r1)
 			i1 := func() any { if pairp(body) { return alHead(body) }; return nil }()
@@ -1172,12 +1173,16 @@ func xaBeA64PeepThreadCmpbr(tgt any, kt any, cmpbrM any, flagM any) any {
 		}()
 		if (alEq(stat, true) &&
 			(!(alEqual(btgt, tgt))) &&
-			((!(alEq(kind, alSym("cmp")))) || (!alTruthy(xaBeX64PeepLocalLblP(btgt))) || alHas(flagM, btgt))) {
+			((!(alEq(kind, alSym("cmp")))) ||
+				(!alTruthy(xaBeX64PeepLocalLblP(btgt))) ||
+				((!(flagM == nil)) && alHas(flagM, btgt)))) {
 			return btgt
 		} else if (alEq(stat, alSym("f")) &&
 			(!(fl == nil)) &&
 			(!(alEqual(fl, tgt))) &&
-			((!(alEq(kind, alSym("cmp")))) || (!alTruthy(xaBeX64PeepLocalLblP(fl))) || alHas(flagM, fl))) {
+			((!(alEq(kind, alSym("cmp")))) ||
+				(!alTruthy(xaBeX64PeepLocalLblP(fl))) ||
+				((!(flagM == nil)) && alHas(flagM, fl)))) {
 			return fl
 		} else {
 			return nil
@@ -1190,18 +1195,22 @@ func xaBeA64PeepThreadCmpbr(tgt any, kt any, cmpbrM any, flagM any) any {
 // local
 func xaBeA64PeepCfgRetarget(cfg any, oldTgt any, newTgt any) any {
 	rm0 := alVecRef(cfg, 0)
-	rc := alGet(rm0, oldTgt)
-	rm1 := func() any { if alEqual(rc, 1) { return alDel(rm0, oldTgt) }; return rm0 }()
-	rm2 := func() any { if alTruthy(xaBeX64PeepLocalLblP(newTgt)) { return alPut(rm1, newTgt, func() any { if alHas(rm1, newTgt) { return 2 }; return 1 }()) }; return rm1 }()
-	return []any{
-		rm2,
-		alVecRef(cfg, 1),
-		alVecRef(cfg, 2),
-		alVecRef(cfg, 3),
-		alVecRef(cfg, 4),
-		alVecRef(cfg, 5),
-		alVecRef(cfg, 6),
-		alVecRef(cfg, 7),
+	if (rm0 == nil) {
+		return cfg
+	} else {
+		rc := alGet(rm0, oldTgt)
+		rm1 := func() any { if alEqual(rc, 1) { return alDel(rm0, oldTgt) }; return rm0 }()
+		rm2 := func() any { if alTruthy(xaBeX64PeepLocalLblP(newTgt)) { return alPut(rm1, newTgt, func() any { if alHas(rm1, newTgt) { return 2 }; return 1 }()) }; return rm1 }()
+		return []any{
+			rm2,
+			alVecRef(cfg, 1),
+			alVecRef(cfg, 2),
+			alVecRef(cfg, 3),
+			alVecRef(cfg, 4),
+			alVecRef(cfg, 5),
+			alVecRef(cfg, 6),
+			alVecRef(cfg, 7),
+		}
 	}
 }
 
@@ -1878,7 +1887,9 @@ func xaBeA64PeepDedupTraps(xs any) any {
 // Record/intersect forward-only incoming edge state `(copy and slot ext const tag csig mvclr)` at local label `tgt`.
 // Strip `x16`/`x17` from every register-tracked map to preserve strict intra-block scratch register discipline.
 func xaBeA64PeepRecordEdge(tgt any, copyM any, andM any, slotM any, extM any, kt any, cmpSig any, mvclrP any, backM any, edgeM any) any {
-	if ((!alTruthy(xaBeX64PeepLocalLblP(tgt))) || alHas(backM, tgt)) {
+	if ((!alTruthy(xaBeX64PeepLocalLblP(tgt))) ||
+		((!(backM == nil)) && alHas(backM, tgt)) ||
+		(edgeM == nil)) {
 		return edgeM
 	} else {
 		cm0 := func() any { if (copyM == nil) { return nil }; return xaBeA64PeepAlDelCopy(17, xaBeA64PeepAlDelCopy(16, copyM, nil), nil) }()
@@ -2033,7 +2044,7 @@ func xaBeA64PeepRunR6(xs any, cfg any, safeSlotMin any, fpdEnv any, fpd any, cop
 					}
 				}()))))
 			acc1 := xaBeA64PeepTrimAccLbl(acc, lbl)
-			if (alTruthy(xaBeX64PeepLocalLblP(lbl)) && (!(alHas(refM, lbl)))) {
+			if (alTruthy(xaBeX64PeepLocalLblP(lbl)) && (!(refM == nil)) && (!(alHas(refM, lbl)))) {
 				return xaBeA64PeepRunR6(
 					r1,
 					cfg,
@@ -2051,7 +2062,10 @@ func xaBeA64PeepRunR6(xs any, cfg any, safeSlotMin any, fpdEnv any, fpd any, cop
 					edgeM,
 					acc1,
 				)
-			} else if (alTruthy(xaBeX64PeepLocalLblP(lbl)) && (!(alHas(backM, lbl))) && alHas(edgeM, lbl)) {
+			} else if (alTruthy(xaBeX64PeepLocalLblP(lbl)) &&
+				((backM == nil) || (!(alHas(backM, lbl)))) &&
+				(!(edgeM == nil)) &&
+				alHas(edgeM, lbl)) {
 				ec := alGet(edgeM, lbl)
 				cmIn := func() any { if alTruthy(fallP) { return xaBeX64PeepAlIsect(copyM, nth(0, ec), nil) }; return nth(0, ec) }()
 				amIn := func() any { if alTruthy(fallP) { return xaBeX64PeepAlIsect(andM, nth(1, ec), nil) }; return nth(1, ec) }()
@@ -2789,7 +2803,7 @@ func xaBeA64PeepRunR6G3(cfg any, safeSlotMin any, fpdEnv any, copyM any, andM an
 					} else if (alEq(raw, true) &&
 						alTruthy(func() any {
 							btgt := nth(2, alHead(r1))
-							return ((!alTruthy(xaBeX64PeepLocalLblP(btgt))) || alHas(flagM, btgt))
+							return ((!alTruthy(xaBeX64PeepLocalLblP(btgt))) || ((!(flagM == nil)) && alHas(flagM, btgt)))
 						}())) {
 						return true
 					} else {
@@ -2970,7 +2984,7 @@ func xaBeA64PeepRunR6G3(cfg any, safeSlotMin any, fpdEnv any, copyM any, andM an
 					)
 				}
 			} else if (alEqual(cc1, "cs") || alEqual(cc1, "hs") || alEqual(cc1, "ae")) {
-				if ((!alTruthy(xaBeX64PeepLocalLblP(tgt1))) || alHas(flagM, tgt1)) {
+				if ((!alTruthy(xaBeX64PeepLocalLblP(tgt1))) || ((!(flagM == nil)) && alHas(flagM, tgt1))) {
 					return xaBeA64PeepRunR6(
 						alCons([]any{alSym("b"), tgt1}, alTail(r1)),
 						cfg,
@@ -3111,7 +3125,8 @@ func xaBeA64PeepRunR6G3(cfg any, safeSlotMin any, fpdEnv any, copyM any, andM an
 				} else {
 					taken := func() any { if alEqual(nth(1, alHead(r1)), "ne") { return (!(tv == 0)) }; return (tv == 0) }()
 					btgt := nth(2, alHead(r1))
-					if (alTruthy(taken) && ((!alTruthy(xaBeX64PeepLocalLblP(btgt))) || alHas(flagM, btgt))) {
+					if (alTruthy(taken) &&
+						((!alTruthy(xaBeX64PeepLocalLblP(btgt))) || ((!(flagM == nil)) && alHas(flagM, btgt)))) {
 						return true
 					} else if ((!alTruthy(taken)) && alTruthy(xaBeA64PeepFlagsDeadNextP(alTail(r1), flagM, 16))) {
 						return alSym("f")
