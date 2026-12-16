@@ -2097,36 +2097,10 @@ fn xa_be_wasm_prune_keep_blks(blks: Val, seen: Val, acc: Val) -> Val {
 // local
 fn xa_be_wasm_prune_dce_op_p(ins: Val, cm: Val, valtbl: Val) -> Val {
     let op = xa_air_inst_op(ins).to_string();
-    if ((op == "l.tc.load") ||
-        (op == "l.cpu.has") ||
-        (op == "l.add") ||
-        (op == "l.sub") ||
-        (op == "l.mul") ||
-        (op == "l.and") ||
-        (op == "l.or") ||
-        (op == "l.xor") ||
-        (op == "l.eq") ||
-        (op == "l.ne") ||
-        (op == "l.lt") ||
-        (op == "l.le") ||
-        (op == "l.gt") ||
-        (op == "l.ge") ||
-        (op == "l.ult") ||
-        (op == "l.ule") ||
-        (op == "l.ugt") ||
-        (op == "l.uge") ||
-        (op == "l.not") ||
-        (op == "l.neg") ||
-        (op == "l.select") ||
-        (op == "l.zext") ||
-        (op == "l.sext") ||
-        (op == "l.trunc") ||
-        (op == "l.i64.to.ptr") ||
-        (op == "l.ptr.to.i64") ||
-        (op == "l.val.bits") ||
-        (op == "l.val.from.i64") ||
-        (op == "h.refine") ||
-        (op == "h.const")) {
+    if al_truthy(&(xa_set_has(
+        op,
+        " l.tc.load l.cpu.has l.add l.sub l.mul l.and l.or l.xor l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge l.not l.neg l.select l.zext l.sext l.trunc l.i64.to.ptr l.ptr.to.i64 l.val.bits l.val.from.i64 h.refine h.const "
+    ))) {
         true
     } else if ((op == "l.load") || (op == "l.load.imm") || (op == "l.load.acq") || (op == "l.load.sc")) {
         (!((xa_be_wasm_pconst_inst(ins, cm, valtbl)).is_none()))
@@ -3828,81 +3802,9 @@ fn xa_be_wasm_pure_args_p(as_: Val) -> Val {
 /// True when AIR-L op `op` is a pure total scalar ALU/compare/select/copy op reading zero memory, globals, or runtime state.
 // local
 fn xa_be_wasm_pure_op_p(op: Val) -> Val {
-    (
-        (op == "l.add") ||
-        (
-            (op == "l.sub") ||
-            (
-                (op == "l.mul") ||
-                (
-                    (op == "l.and") ||
-                    (
-                        (op == "l.or") ||
-                        (
-                            (op == "l.xor") ||
-                            (
-                                (op == "l.shl") ||
-                                (
-                                    (op == "l.shr") ||
-                                    (
-                                        (op == "l.sar") ||
-                                        (
-                                            (op == "l.neg") ||
-                                            (
-                                                (op == "l.not") ||
-                                                (
-                                                    (op == "l.eq") ||
-                                                    (
-                                                        (op == "l.ne") ||
-                                                        (
-                                                            (op == "l.lt") ||
-                                                            (
-                                                                (op == "l.le") ||
-                                                                (
-                                                                    (op == "l.gt") ||
-                                                                    (
-                                                                        (op == "l.ge") ||
-                                                                        (
-                                                                            (op == "l.ult") ||
-                                                                            (
-                                                                                (op == "l.ule") ||
-                                                                                (
-                                                                                    (op == "l.ugt") ||
-                                                                                    (
-                                                                                        (op == "l.uge") ||
-                                                                                        (
-                                                                                            (op == "l.select") ||
-                                                                                            (
-                                                                                                (op == "l.zext") ||
-                                                                                                (
-                                                                                                    (op == "l.sext") ||
-                                                                                                    (
-                                                                                                        (op == "l.trunc") ||
-                                                                                                        ((op == "l.copy") || ((op == "l.val.bits") || ((op == "l.fix.word") || (op == "h.refine"))))
-                                                                                                    )
-                                                                                                )
-                                                                                            )
-                                                                                        )
-                                                                                    )
-                                                                                )
-                                                                            )
-                                                                        )
-                                                                    )
-                                                                )
-                                                            )
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            )
-        )
+    xa_set_has(
+        op,
+        " l.add l.sub l.mul l.and l.or l.xor l.shl l.shr l.sar l.neg l.not l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge l.select l.zext l.sext l.trunc l.copy l.val.bits l.fix.word h.refine "
     )
 }
 

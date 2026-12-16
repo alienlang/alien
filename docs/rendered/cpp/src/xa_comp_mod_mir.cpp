@@ -3988,69 +3988,88 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Pack byte-addressed CLI C strings without inter-string padding; tagged diagnostics still self-align.
 [[nodiscard]] AlVal xa_air_m4b_rt_data_cstrs(auto acc) {
-  [[maybe_unused]] const auto _x_th_1 = acc;
-  [[maybe_unused]] const auto _x_th_2 = xa_rt_data_packed_cstr("m4b_str_t_raw", "t", _x_th_1);
-  [[maybe_unused]] const auto _x_th_3 = xa_rt_data_packed_cstr("m4b_str_ok_raw", "ok", _x_th_2);
-  [[maybe_unused]] const auto _x_th_4 = xa_rt_data_packed_cstr("m4b_str_err_raw", "err", _x_th_3);
-  [[maybe_unused]] const auto _x_th_5 = xa_rt_data_packed_cstr("m4b_cstr_xa_cli_main", "xa-cli-main", _x_th_4);
-  [[maybe_unused]] const auto _x_th_6 = xa_rt_data_packed_cstr(
-    "m4b_msg_init_oom",
-    "Out of memory: cannot map the GC heap (try a smaller --gc-size)\n",
-    _x_th_5
+  return xa_asm(
+    [&]() -> AlVal {
+      [[maybe_unused]] const auto _x_th_1 = acc;
+      [[maybe_unused]] const auto _x_th_2 = xa_rt_data_packed_cstr("m4b_str_t_raw", "t", _x_th_1);
+      [[maybe_unused]] const auto _x_th_3 = xa_rt_data_packed_cstr("m4b_str_ok_raw", "ok", _x_th_2);
+      [[maybe_unused]] const auto _x_th_4 = xa_rt_data_packed_cstr("m4b_str_err_raw", "err", _x_th_3);
+      [[maybe_unused]] const auto _x_th_5 = xa_rt_data_packed_cstr("m4b_cstr_xa_cli_main", "xa-cli-main", _x_th_4);
+      [[maybe_unused]] const auto _x_th_6 = xa_rt_data_packed_cstr(
+        "m4b_msg_init_oom",
+        "Out of memory: cannot map the GC heap (try a smaller --gc-size)\n",
+        _x_th_5
+      );
+      [[maybe_unused]] const auto _x_th_7 = xa_rt_data_packed_cstr("m4b_fl_dashdash", "--", _x_th_6);
+      [[maybe_unused]] const auto _x_th_8 = xa_rt_data_packed_cstr("m4b_fl_gcsize", "--gc-size", _x_th_7);
+      [[maybe_unused]] const auto _x_th_9 = xa_rt_data_packed_cstr("m4b_fl_gcthresh", "--gc-thresh", _x_th_8);
+      [[maybe_unused]] const auto _x_th_10 = xa_rt_data_packed_cstr("m4b_fl_gcs", "-s", _x_th_9);
+      [[maybe_unused]] const auto _x_th_11 = xa_rt_data_packed_cstr("m4b_fl_sbworker", "--sandbox-worker", _x_th_10);
+      [[maybe_unused]] const auto _x_th_12 = xa_rt_data_packed_cstr("m4b_fl_call", "--call", _x_th_11);
+      [[maybe_unused]] const auto _x_th_13 = xa_rt_data_packed_cstr("m4b_fl_arg", "--arg", _x_th_12);
+      [[maybe_unused]] const auto _x_th_14 = xa_rt_data_packed_cstr("m4b_fl_intarg", "--int-arg", _x_th_13);
+      [[maybe_unused]] const auto _x_th_15 = xa_rt_data_packed_cstr("m4b_fl_args", "--args", _x_th_14);
+      [[maybe_unused]] const auto _x_th_16 = xa_rt_data_packed_cstr("m4b_fl_filearg", "--file-arg", _x_th_15);
+      [[maybe_unused]] const auto _x_th_17 = xa_rt_data_packed_cstr("m4b_fl_filearg2", "--file-arg2", _x_th_16);
+      [[maybe_unused]] const auto _x_th_18 = xa_rt_data_packed_cstr("m4b_fl_alnfilearg", "--aln-file-arg", _x_th_17);
+      [[maybe_unused]] const auto _x_th_19 = xa_rt_data_packed_cstr("m4b_fl_alnmanifest", "--aln-manifest", _x_th_18);
+      [[maybe_unused]] const auto _x_th_20 = xa_rt_data_packed_cstr("m4b_fl_out", "--out", _x_th_19);
+      [[maybe_unused]] const auto _x_th_21 = xa_rt_data_packed_cstr("m4b_fl_outelf", "--out-elf", _x_th_20);
+      [[maybe_unused]] const auto _x_th_22 = xa_rt_data_packed_cstr("m4b_fl_outelfhex", "--out-elf-hex", _x_th_21);
+      [[maybe_unused]] const auto _x_th_23 = xa_rt_data_packed_cstr("m4b_fl_jitaln", "--jit-aln", _x_th_22);
+      [[maybe_unused]] const auto _x_th_24 = xa_rt_data_packed_cstr("m4b_fl_bench", "--bench", _x_th_23);
+      [[maybe_unused]] const auto _x_th_25 = xa_rt_data_packed_cstr("m4b_fl_gcstats", "--gc-stats", _x_th_24);
+      [[maybe_unused]] const auto _x_th_26 = xa_rt_data_packed_cstr("m4b_fl_raw", "--raw", _x_th_25);
+      [[maybe_unused]] const auto _x_th_27 = xa_rt_data_packed_cstr("m4b_fl_fmtprog", "--format-program", _x_th_26);
+      [[maybe_unused]] const auto _x_th_28 = xa_rt_data_packed_cstr("m4b_fl_profile", "--profile", _x_th_27);
+      [[maybe_unused]] const auto _x_th_29 = xa_rt_data_packed_cstr("m4b_fl_profjson", "--profile-json", _x_th_28);
+      [[maybe_unused]] const auto _x_th_30 = xa_rt_data_packed_cstr("m4b_fl_compd", "--compile-daemon", _x_th_29);
+      [[maybe_unused]] const auto _x_th_31 = xa_rt_data_packed_cstr("m4b_fl_rinit", "--repl-init", _x_th_30);
+      [[maybe_unused]] const auto _x_th_32 = xa_rt_data_packed_cstr("m4b_fl_rstep", "--repl-step", _x_th_31);
+      [[maybe_unused]] const auto _x_th_33 = xa_rt_data_packed_cstr("m4b_fl_rreply", "--repl-reply", _x_th_32);
+      [[maybe_unused]] const auto _x_th_34 = xa_rt_data_packed_cstr("m4b_fl_tsep", "--turn-sep", _x_th_33);
+      [[maybe_unused]] const auto _x_th_35 = xa_rt_data_packed_cstr("m4b_fl_sfile", "--script-file", _x_th_34);
+      [[maybe_unused]] const auto _x_th_36 = xa_rt_data_packed_cstr("m4b_env_no_shani", "ALIEN_NO_SHA_NI=", _x_th_35);
+      [[maybe_unused]] const auto _x_th_37 = xa_rt_data_packed_cstr("m4b_env_force_no_fma3", "ALIEN_FORCE_NO_FMA3=1", _x_th_36);
+      [[maybe_unused]] const auto _x_th_38 = xa_rt_data_packed_cstr("m4b_env_force_no_f16c", "ALIEN_FORCE_NO_F16C=1", _x_th_37);
+      [[maybe_unused]] const auto _x_th_39 = xa_rt_data_packed_cstr("m4b_env_no_avx2", "ALIEN_NO_AVX2=1", _x_th_38);
+      [[maybe_unused]] const auto _x_th_40 = xa_rt_data_packed_cstr("m4b_env_no_sse41", "ALIEN_NO_SSE41=1", _x_th_39);
+      [[maybe_unused]] const auto _x_th_41 = xa_rt_data_packed_cstr("m4b_env_no_avx512", "ALIEN_NO_AVX512=1", _x_th_40);
+      [[maybe_unused]] const auto _x_th_42 = xa_air_m4b_data_tstr("m4b_msg_bad_try", "xa-try expects a 0-arg function\n", _x_th_41);
+      [[maybe_unused]] const auto _x_th_43 = xa_air_m4b_data_tstr(
+        "m4b_msg_sb_try",
+        "xa-try is not available inside a sandbox",
+        _x_th_42
+      );
+      [[maybe_unused]] const auto _x_th_44 = xa_air_m4b_data_tstr("m4b_msg_bad_ret", "return-val outside catch-return\n", _x_th_43);
+      [[maybe_unused]] const auto _x_th_45 = xa_air_m4b_data_tstr("m4b_msg_bad_call", "Unknown exported function\n", _x_th_44);
+      [[maybe_unused]] const auto _x_th_46 = xa_air_m4b_data_tstr("m4b_msg_bad_cli", "Invalid CLI option\n", _x_th_45);
+      [[maybe_unused]] const auto _x_th_47 = xa_air_m4b_data_tstr("m4b_msg_nl", "\n", _x_th_46);
+      [[maybe_unused]] const auto _x_th_48 = xa_air_m4b_data_tstr("m4b_msg_dot", ".", _x_th_47);
+      return xa_air_m4b_data_tstr("m4b_msg_bench_pfx", "BENCH_MS=", _x_th_48);
+    }(),
+    label("m4b_msg_gc_all"),
+    ascii("GC_COLLECTIONS="),
+    zero_bytes(int64_t{1}),
+    ascii(" PEAK_LIVE="),
+    zero_bytes(int64_t{1}),
+    ascii(" ALLOC_BYTES="),
+    zero_bytes(int64_t{1}),
+    ascii(" MINOR="),
+    zero_bytes(int64_t{1}),
+    ascii(" MAJOR="),
+    zero_bytes(int64_t{1}),
+    ascii(" WEAK_SWEPT="),
+    zero_bytes(int64_t{1}),
+    ascii(" TRUE_PEAK_LIVE="),
+    zero_bytes(int64_t{1}),
+    ascii(" PEAK_LOS="),
+    zero_bytes(int64_t{1}),
+    ascii(" ARENA_PEAK="),
+    zero_bytes(int64_t{1}),
+    ascii("\n"),
+    align8()
   );
-  [[maybe_unused]] const auto _x_th_7 = xa_rt_data_packed_cstr("m4b_fl_dashdash", "--", _x_th_6);
-  [[maybe_unused]] const auto _x_th_8 = xa_rt_data_packed_cstr("m4b_fl_gcsize", "--gc-size", _x_th_7);
-  [[maybe_unused]] const auto _x_th_9 = xa_rt_data_packed_cstr("m4b_fl_gcthresh", "--gc-thresh", _x_th_8);
-  [[maybe_unused]] const auto _x_th_10 = xa_rt_data_packed_cstr("m4b_fl_gcs", "-s", _x_th_9);
-  [[maybe_unused]] const auto _x_th_11 = xa_rt_data_packed_cstr("m4b_fl_sbworker", "--sandbox-worker", _x_th_10);
-  [[maybe_unused]] const auto _x_th_12 = xa_rt_data_packed_cstr("m4b_fl_call", "--call", _x_th_11);
-  [[maybe_unused]] const auto _x_th_13 = xa_rt_data_packed_cstr("m4b_fl_arg", "--arg", _x_th_12);
-  [[maybe_unused]] const auto _x_th_14 = xa_rt_data_packed_cstr("m4b_fl_intarg", "--int-arg", _x_th_13);
-  [[maybe_unused]] const auto _x_th_15 = xa_rt_data_packed_cstr("m4b_fl_args", "--args", _x_th_14);
-  [[maybe_unused]] const auto _x_th_16 = xa_rt_data_packed_cstr("m4b_fl_filearg", "--file-arg", _x_th_15);
-  [[maybe_unused]] const auto _x_th_17 = xa_rt_data_packed_cstr("m4b_fl_filearg2", "--file-arg2", _x_th_16);
-  [[maybe_unused]] const auto _x_th_18 = xa_rt_data_packed_cstr("m4b_fl_alnfilearg", "--aln-file-arg", _x_th_17);
-  [[maybe_unused]] const auto _x_th_19 = xa_rt_data_packed_cstr("m4b_fl_alnmanifest", "--aln-manifest", _x_th_18);
-  [[maybe_unused]] const auto _x_th_20 = xa_rt_data_packed_cstr("m4b_fl_out", "--out", _x_th_19);
-  [[maybe_unused]] const auto _x_th_21 = xa_rt_data_packed_cstr("m4b_fl_outelf", "--out-elf", _x_th_20);
-  [[maybe_unused]] const auto _x_th_22 = xa_rt_data_packed_cstr("m4b_fl_outelfhex", "--out-elf-hex", _x_th_21);
-  [[maybe_unused]] const auto _x_th_23 = xa_rt_data_packed_cstr("m4b_fl_jitaln", "--jit-aln", _x_th_22);
-  [[maybe_unused]] const auto _x_th_24 = xa_rt_data_packed_cstr("m4b_fl_bench", "--bench", _x_th_23);
-  [[maybe_unused]] const auto _x_th_25 = xa_rt_data_packed_cstr("m4b_fl_gcstats", "--gc-stats", _x_th_24);
-  [[maybe_unused]] const auto _x_th_26 = xa_rt_data_packed_cstr("m4b_fl_raw", "--raw", _x_th_25);
-  [[maybe_unused]] const auto _x_th_27 = xa_rt_data_packed_cstr("m4b_fl_fmtprog", "--format-program", _x_th_26);
-  [[maybe_unused]] const auto _x_th_28 = xa_rt_data_packed_cstr("m4b_fl_profile", "--profile", _x_th_27);
-  [[maybe_unused]] const auto _x_th_29 = xa_rt_data_packed_cstr("m4b_fl_profjson", "--profile-json", _x_th_28);
-  [[maybe_unused]] const auto _x_th_30 = xa_rt_data_packed_cstr("m4b_fl_compd", "--compile-daemon", _x_th_29);
-  [[maybe_unused]] const auto _x_th_31 = xa_rt_data_packed_cstr("m4b_fl_rinit", "--repl-init", _x_th_30);
-  [[maybe_unused]] const auto _x_th_32 = xa_rt_data_packed_cstr("m4b_fl_rstep", "--repl-step", _x_th_31);
-  [[maybe_unused]] const auto _x_th_33 = xa_rt_data_packed_cstr("m4b_fl_rreply", "--repl-reply", _x_th_32);
-  [[maybe_unused]] const auto _x_th_34 = xa_rt_data_packed_cstr("m4b_fl_tsep", "--turn-sep", _x_th_33);
-  [[maybe_unused]] const auto _x_th_35 = xa_rt_data_packed_cstr("m4b_fl_sfile", "--script-file", _x_th_34);
-  [[maybe_unused]] const auto _x_th_36 = xa_rt_data_packed_cstr("m4b_env_no_shani", "ALIEN_NO_SHA_NI=", _x_th_35);
-  [[maybe_unused]] const auto _x_th_37 = xa_rt_data_packed_cstr("m4b_env_force_no_fma3", "ALIEN_FORCE_NO_FMA3=1", _x_th_36);
-  [[maybe_unused]] const auto _x_th_38 = xa_rt_data_packed_cstr("m4b_env_force_no_f16c", "ALIEN_FORCE_NO_F16C=1", _x_th_37);
-  [[maybe_unused]] const auto _x_th_39 = xa_rt_data_packed_cstr("m4b_env_no_avx2", "ALIEN_NO_AVX2=1", _x_th_38);
-  [[maybe_unused]] const auto _x_th_40 = xa_rt_data_packed_cstr("m4b_env_no_sse41", "ALIEN_NO_SSE41=1", _x_th_39);
-  [[maybe_unused]] const auto _x_th_41 = xa_rt_data_packed_cstr("m4b_env_no_avx512", "ALIEN_NO_AVX512=1", _x_th_40);
-  [[maybe_unused]] const auto _x_th_42 = xa_air_m4b_data_tstr("m4b_msg_bad_try", "xa-try expects a 0-arg function\n", _x_th_41);
-  [[maybe_unused]] const auto _x_th_43 = xa_air_m4b_data_tstr(
-    "m4b_msg_sb_try",
-    "xa-try is not available inside a sandbox",
-    _x_th_42
-  );
-  [[maybe_unused]] const auto _x_th_44 = xa_air_m4b_data_tstr("m4b_msg_bad_ret", "return-val outside catch-return\n", _x_th_43);
-  [[maybe_unused]] const auto _x_th_45 = xa_air_m4b_data_tstr("m4b_msg_bad_call", "Unknown exported function\n", _x_th_44);
-  [[maybe_unused]] const auto _x_th_46 = xa_air_m4b_data_tstr("m4b_msg_bad_cli", "Invalid CLI option\n", _x_th_45);
-  [[maybe_unused]] const auto _x_th_47 = xa_air_m4b_data_tstr("m4b_msg_nl", "\n", _x_th_46);
-  [[maybe_unused]] const auto _x_th_48 = xa_air_m4b_data_tstr("m4b_msg_dot", ".", _x_th_47);
-  [[maybe_unused]] const auto _x_th_49 = xa_air_m4b_data_tstr("m4b_msg_bench_pfx", "BENCH_MS=", _x_th_48);
-  [[maybe_unused]] const auto _x_th_50 = xa_air_m4b_data_tstr("m4b_msg_gc_pfx", "GC_COLLECTIONS=", _x_th_49);
-  [[maybe_unused]] const auto _x_th_51 = xa_air_m4b_data_tstr("m4b_msg_gc_peak", " PEAK_LIVE=", _x_th_50);
-  [[maybe_unused]] const auto _x_th_52 = xa_air_m4b_data_tstr("m4b_msg_gc_alloc", " ALLOC_BYTES=", _x_th_51);
-  [[maybe_unused]] const auto _x_th_53 = xa_air_m4b_data_tstr("m4b_msg_gc_minor", " MINOR=", _x_th_52);
-  [[maybe_unused]] const auto _x_th_54 = xa_air_m4b_data_tstr("m4b_msg_gc_major", " MAJOR=", _x_th_53);
-  return xa_air_m4b_data_tstr("m4b_msg_gc_wswept", " WEAK_SWEPT=", _x_th_54);
 }
 
 /// Reserve adjacent, independently addressable, file-backed feature flag words.

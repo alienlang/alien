@@ -1109,6 +1109,7 @@ inline std::string al_bytes_u32(int64_t) { return std::string(4, '\0'); }
     xa_acr_x64_zero_qwords(int64_t{63392}, int64_t{4}),
     xa_acr_x64_zero_qwords(int64_t{65472}, int64_t{8}),
     xa_acr_x64_zero_qwords(int64_t{69632}, int64_t{21}),
+    xa_acr_x64_zero_qwords(int64_t{69968}, int64_t{4}),
     xa_acr_x64_zero_qwords(int64_t{122880}, int64_t{16}),
     ret()
   ));

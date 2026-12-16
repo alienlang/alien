@@ -2667,75 +2667,9 @@ def xa_be_wasm_emit_vreduce(ins, fx, mc, acc):
 
 # SIMD128-lowered v.* ops beyond v.load / v.store / v.zeroupper (used by the fail-closed pre-scan).
 def xa_be_wasm_simd_op_p(op):
-    return (
-        al_equal(op, "v.add") or
-        (
-            al_equal(op, "v.sub") or
-            (
-                al_equal(op, "v.mul") or
-                (
-                    al_equal(op, "v.min") or
-                    (
-                        al_equal(op, "v.max") or
-                        (
-                            al_equal(op, "v.and") or
-                            (
-                                al_equal(op, "v.or") or
-                                (
-                                    al_equal(op, "v.xor") or
-                                    (
-                                        al_equal(op, "v.cmpeq") or
-                                        (
-                                            al_equal(op, "v.cmpgt") or
-                                            (
-                                                al_equal(op, "v.fma") or
-                                                (
-                                                    al_equal(op, "v.umulhs") or
-                                                    (
-                                                        al_equal(op, "v.shr") or
-                                                        (
-                                                            al_equal(op, "v.shl") or
-                                                            (
-                                                                al_equal(op, "v.sdot") or
-                                                                (
-                                                                    al_equal(op, "v.broadcast") or
-                                                                    (
-                                                                        al_equal(op, "v.pack") or
-                                                                        (
-                                                                            al_equal(op, "v.packh") or
-                                                                            (
-                                                                                al_equal(op, "v.extract") or
-                                                                                (
-                                                                                    al_equal(op, "v.movemask") or
-                                                                                    (
-                                                                                        al_equal(op, "v.widen") or
-                                                                                        (
-                                                                                            al_equal(op, "v.reduce") or
-                                                                                            (
-                                                                                                al_equal(op, "v.div") or
-                                                                                                (al_equal(op, "v.sqrt") or (al_equal(op, "v.f16.widen") or al_equal(op, "v.f16.narrow")))
-                                                                                            )
-                                                                                        )
-                                                                                    )
-                                                                                )
-                                                                            )
-                                                                        )
-                                                                    )
-                                                                )
-                                                            )
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            )
-        )
+    return xa_set_has(
+        op,
+        " v.add v.sub v.mul v.min v.max v.and v.or v.xor v.cmpeq v.cmpgt v.fma v.umulhs v.shr v.shl v.sdot v.broadcast v.pack v.packh v.extract v.movemask v.widen v.reduce v.div v.sqrt v.f16.widen v.f16.narrow "
     )
 
 # Whether op is a v.* vector op (the fail-closed pre-scan width-checks every one of them).

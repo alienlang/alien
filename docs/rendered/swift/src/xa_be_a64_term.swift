@@ -397,57 +397,14 @@ func xaBeA64RetguardCode(_ attrs: Any?) -> Any? {
     if a == nil {
         return nil
     } else {
-        let k = a.1
-        if k == "any" {
-            return 0
-        } else if k == "fix" {
-            return 1
-        } else if k == "f64" {
-            return 2
-        } else if (k == "string" || k == "str") {
-            return 3
-        } else if (k == "symbol" || k == "sym") {
-            return 4
-        } else if k == "pair" {
-            return 5
-        } else if k == "list" {
-            return 6
-        } else if k == "vec" {
-            return 7
-        } else if k == "map" {
-            return 8
-        } else if (k == "closure" || k == "clo" || k == "fn") {
-            return 9
-        } else if k == "slice" {
-            return 10
-        } else if k == "pid" {
-            return 11
-        } else if k == "i64-vec" {
-            return 12
-        } else if k == "f64-vec" {
-            return 13
-        } else if k == "f32-vec" {
-            return 14
-        } else if k == "i32-vec" {
-            return 15
-        } else if k == "u8-vec" {
-            return 16
-        } else if k == "number" {
-            return 17
-        } else if k == "bigint" {
-            return 18
-        } else if k == "future" {
-            return 19
-        } else if k == "raw-f64-struct" {
-            return 20
-        } else if k == "raw-i64-struct" {
-            return 21
-        } else if k == "ext-bytes" {
-            return 22
-        } else if k == "mut-bytes" {
-            return 23
-        } else {
+        let n = xaKvUint(
+            a.1,
+            " any:0 fix:1 f64:2 string:3 str:3 symbol:4 sym:4 pair:5 list:6 vec:7 map:8 closure:9 clo:9 fn:9 slice:10 pid:11 i64-vec:12 f64-vec:13 f32-vec:14 i32-vec:15 u8-vec:16 number:17 bigint:18 future:19 raw-f64-struct:20 raw-i64-struct:21 ext-bytes:22 mut-bytes:23 "
+        )
+        if n < 0 {
             return nil
+        } else {
+            return n
         }
     }
 }
@@ -3003,35 +2960,7 @@ func xaBeA64ChkGpr30P(_ r: Any?) -> Any? {
 
 /// Validate that a condition code string is a legal ARMv8 condition mnemonic.
 func xaBeA64ChkCcP(_ cc: Any?) -> Any? {
-    return (stringp(cc) &&
-        (cc == "eq" ||
-            cc == "e" ||
-            cc == "ne" ||
-            cc == "cs" ||
-            cc == "hs" ||
-            cc == "ae" ||
-            cc == "cc" ||
-            cc == "lo" ||
-            cc == "b" ||
-            cc == "mi" ||
-            cc == "s" ||
-            cc == "pl" ||
-            cc == "ns" ||
-            cc == "vs" ||
-            cc == "o" ||
-            cc == "vc" ||
-            cc == "no" ||
-            cc == "hi" ||
-            cc == "a" ||
-            cc == "ls" ||
-            cc == "be" ||
-            cc == "ge" ||
-            cc == "lt" ||
-            cc == "l" ||
-            cc == "gt" ||
-            cc == "g" ||
-            cc == "le" ||
-            cc == "al"))
+    return xaSetHas(cc, " eq e ne cs hs ae cc lo b mi s pl ns vs o vc no hi a ls be ge lt l gt g le al ")
 }
 
 /// Validate one emitted AArch64 IR instruction's mnemonic, register ranges, immediate widths,

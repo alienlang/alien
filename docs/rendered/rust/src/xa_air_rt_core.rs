@@ -2259,7 +2259,7 @@ fn xa_air_rt_core_gc_part_1() -> Val {
 /// Core allocator and copying-GC routines rt_gc_run through rt_gc_grow_for (part 2 of 2 of xa-air-rt-core-gc-routines).
 // local
 fn xa_air_rt_core_gc_part_2() -> Val {
-    vec![vec![sym("routine"), "rt_gc_run", None, sym("->"), None, vec![sym("attrs"), sym("noguard")], vec![
+    xa_air_rt_subst(sym("_"), xa_air_rt_gc_form(2, vec![sym("-"), sym("new_hp"), sym("to_s")], None), vec![vec![sym("routine"), "rt_gc_run", None, sym("->"), None, vec![sym("attrs"), sym("noguard")], vec![
         sym("impl"),
         vec![
             sym("apple"),
@@ -2539,7 +2539,7 @@ fn xa_air_rt_core_gc_part_2() -> Val {
                 sym("gc-minor-cnt"),
                 vec![sym("+"), vec![sym("tc-load"), sym("gc-minor-cnt")], 1]
             ],
-            vec![sym("tc-store"), sym("gc-bytes-live"), vec![sym("-"), sym("new_hp"), sym("to_s")]],
+            sym("_"),
             vec![sym("hp-set"), sym("new_hp")],
             vec![sym("hl-set"), sym("to_e")]
         ]
@@ -2649,7 +2649,7 @@ fn xa_air_rt_core_gc_part_2() -> Val {
                 ]
             ]
         ]
-    ]]
+    ]])
 }
 
 /// Returns M4a core noguard copying-GC routines (rt_alloc, rt_alloc_slow, copy, scan, sweep, run, grow_for).

@@ -408,57 +408,14 @@ def xa_be_a64_retguard_code(attrs):
     if (a is None):
         return None
     else:
-        k = tail(a)
-        if al_equal(k, "any"):
-            return 0
-        elif al_equal(k, "fix"):
-            return 1
-        elif al_equal(k, "f64"):
-            return 2
-        elif (al_equal(k, "string") or al_equal(k, "str")):
-            return 3
-        elif (al_equal(k, "symbol") or al_equal(k, "sym")):
-            return 4
-        elif al_equal(k, "pair"):
-            return 5
-        elif al_equal(k, "list"):
-            return 6
-        elif al_equal(k, "vec"):
-            return 7
-        elif al_equal(k, "map"):
-            return 8
-        elif (al_equal(k, "closure") or al_equal(k, "clo") or al_equal(k, "fn")):
-            return 9
-        elif al_equal(k, "slice"):
-            return 10
-        elif al_equal(k, "pid"):
-            return 11
-        elif al_equal(k, "i64-vec"):
-            return 12
-        elif al_equal(k, "f64-vec"):
-            return 13
-        elif al_equal(k, "f32-vec"):
-            return 14
-        elif al_equal(k, "i32-vec"):
-            return 15
-        elif al_equal(k, "u8-vec"):
-            return 16
-        elif al_equal(k, "number"):
-            return 17
-        elif al_equal(k, "bigint"):
-            return 18
-        elif al_equal(k, "future"):
-            return 19
-        elif al_equal(k, "raw-f64-struct"):
-            return 20
-        elif al_equal(k, "raw-i64-struct"):
-            return 21
-        elif al_equal(k, "ext-bytes"):
-            return 22
-        elif al_equal(k, "mut-bytes"):
-            return 23
-        else:
+        n = xa_kv_uint(
+            tail(a),
+            " any:0 fix:1 f64:2 string:3 str:3 symbol:4 sym:4 pair:5 list:6 vec:7 map:8 closure:9 clo:9 fn:9 slice:10 pid:11 i64-vec:12 f64-vec:13 f32-vec:14 i32-vec:15 u8-vec:16 number:17 bigint:18 future:19 raw-f64-struct:20 raw-i64-struct:21 ext-bytes:22 mut-bytes:23 "
+        )
+        if (n < 0):
             return None
+        else:
+            return n
 
 # Lower `tailcall.clo`: inline tag-4/arity check + true tail `br x16` (or `rt_tail_guard`) for matching closures,
 # falling back to GC-staged `rt_call_clo` + MV-forwarding or ret-guard epilogue for variadic or mismatched calls.
@@ -2966,82 +2923,7 @@ def xa_be_a64_chk_gpr30_p(r):
 
 # Validate that a condition code string is a legal ARMv8 condition mnemonic.
 def xa_be_a64_chk_cc_p(cc):
-    return (
-        stringp(cc) and
-        (
-            al_equal(cc, "eq") or
-            (
-                al_equal(cc, "e") or
-                (
-                    al_equal(cc, "ne") or
-                    (
-                        al_equal(cc, "cs") or
-                        (
-                            al_equal(cc, "hs") or
-                            (
-                                al_equal(cc, "ae") or
-                                (
-                                    al_equal(cc, "cc") or
-                                    (
-                                        al_equal(cc, "lo") or
-                                        (
-                                            al_equal(cc, "b") or
-                                            (
-                                                al_equal(cc, "mi") or
-                                                (
-                                                    al_equal(cc, "s") or
-                                                    (
-                                                        al_equal(cc, "pl") or
-                                                        (
-                                                            al_equal(cc, "ns") or
-                                                            (
-                                                                al_equal(cc, "vs") or
-                                                                (
-                                                                    al_equal(cc, "o") or
-                                                                    (
-                                                                        al_equal(cc, "vc") or
-                                                                        (
-                                                                            al_equal(cc, "no") or
-                                                                            (
-                                                                                al_equal(cc, "hi") or
-                                                                                (
-                                                                                    al_equal(cc, "a") or
-                                                                                    (
-                                                                                        al_equal(cc, "ls") or
-                                                                                        (
-                                                                                            al_equal(cc, "be") or
-                                                                                            (
-                                                                                                al_equal(cc, "ge") or
-                                                                                                (
-                                                                                                    al_equal(cc, "lt") or
-                                                                                                    (
-                                                                                                        al_equal(cc, "l") or
-                                                                                                        (al_equal(cc, "gt") or (al_equal(cc, "g") or (al_equal(cc, "le") or al_equal(cc, "al"))))
-                                                                                                    )
-                                                                                                )
-                                                                                            )
-                                                                                        )
-                                                                                    )
-                                                                                )
-                                                                            )
-                                                                        )
-                                                                    )
-                                                                )
-                                                            )
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            )
-        )
-    )
+    return xa_set_has(cc, " eq e ne cs hs ae cc lo b mi s pl ns vs o vc no hi a ls be ge lt l gt g le al ")
 
 # Validate one emitted AArch64 IR instruction's mnemonic, register ranges, immediate widths,
 # scaled alignment, and ARMv8 constraints (such as `stlxr` status reg != value/base reg).

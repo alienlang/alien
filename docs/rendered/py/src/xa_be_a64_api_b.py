@@ -608,95 +608,28 @@ def xa_be_a64_peep_sibling_tco(ir, fr, has_fp_get_p, sv_m):
 # Identify cold slow-path runtime helpers eligible for cold-call frameless hot-path shrink-wrapping.
 def xa_be_a64_ccsw_cold_callee_p(lbl):
     return (
-        stringp(lbl) and
         (
-            al_bool((al_len(lbl) >= 6)) and
             (
-                al_bool(al_num_eq(al_at(lbl, 0), 114)) and
                 (
-                    al_bool(al_num_eq(al_at(lbl, 1), 116)) and
                     (
-                        al_bool(al_num_eq(al_at(lbl, 2), 95)) and
-                        (
-                            al_equal(lbl, "rt_b_char_code_at") or
-                            (
-                                al_equal(lbl, "rt_b_vec_ref") or
-                                (
-                                    al_equal(lbl, "rt_b_string_ref") or
-                                    (
-                                        al_equal(lbl, "rt_alloc") or
-                                        (
-                                            al_equal(lbl, "rt_alloc_slow") or
-                                            (
-                                                al_equal(lbl, "rt_alloc_big") or
-                                                (
-                                                    al_equal(lbl, "rt_add2") or
-                                                    (
-                                                        al_equal(lbl, "rt_sub2") or
-                                                        (
-                                                            al_equal(lbl, "rt_mul2") or
-                                                            (
-                                                                al_equal(lbl, "rt_div2") or
-                                                                (
-                                                                    al_equal(lbl, "rt_add2_fold") or
-                                                                    (
-                                                                        al_equal(lbl, "rt_sub2_fold") or
-                                                                        (
-                                                                            al_equal(lbl, "rt_mul2_fold") or
-                                                                            (
-                                                                                al_equal(lbl, "rt_mod2") or
-                                                                                (
-                                                                                    al_equal(lbl, "rt_neg") or
-                                                                                    (
-                                                                                        al_equal(lbl, "rt_cmp") or
-                                                                                        (
-                                                                                            al_equal(lbl, "rt_b_lt") or
-                                                                                            (
-                                                                                                al_equal(lbl, "rt_b_gt") or
-                                                                                                (
-                                                                                                    al_equal(lbl, "rt_b_le") or
-                                                                                                    (
-                                                                                                        al_equal(lbl, "rt_b_ge") or
-                                                                                                        (
-                                                                                                            al_equal(lbl, "rt_b_num_eq") or
-                                                                                                            (
-                                                                                                                al_equal(lbl, "rt_b_at") or
-                                                                                                                (
-                                                                                                                    al_equal(lbl, "rt_rem_slot") or
-                                                                                                                    (
-                                                                                                                        al_equal(lbl, "rt_b_bytes_skip_ws") or
-                                                                                                                        (
-                                                                                                                            al_equal(lbl, "rt_b_bytes_scan_atom") or
-                                                                                                                            (al_equal(lbl, "rt_b_bytes_find_byte") or al_equal(lbl, "rt_b_error"))
-                                                                                                                        )
-                                                                                                                    )
-                                                                                                                )
-                                                                                                            )
-                                                                                                        )
-                                                                                                    )
-                                                                                                )
-                                                                                            )
-                                                                                        )
-                                                                                    )
-                                                                                )
-                                                                            )
-                                                                        )
-                                                                    )
-                                                                )
-                                                            )
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
+                        xa_set_has(
+                            lbl,
+                            " rt_b_char_code_at rt_b_vec_ref rt_b_string_ref rt_alloc rt_alloc_slow rt_alloc_big rt_add2 rt_sub2 rt_mul2 rt_div2 rt_add2_fold rt_sub2_fold rt_mul2_fold rt_mod2 rt_neg rt_cmp rt_b_lt rt_b_gt rt_b_le rt_b_ge rt_b_num_eq rt_b_at rt_rem_slot rt_b_bytes_skip_ws rt_b_bytes_scan_atom rt_b_bytes_find_byte rt_b_error "
                         )
+                        if al_num_eq(al_at(lbl, 2), 95)
+                        else None
                     )
+                    if al_num_eq(al_at(lbl, 1), 116)
+                    else None
                 )
+                if al_num_eq(al_at(lbl, 0), 114)
+                else None
             )
+            if (al_len(lbl) >= 6)
+            else None
         )
+        if stringp(lbl)
+        else None
     )
 
 # True if `ins` reads NZCV flags (delegates to shared `xa-be-a64-peep-flag-reader-p`).

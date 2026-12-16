@@ -138,6 +138,7 @@ private func xaAcrRtCoreEnvAndTcCleanup() -> Any? {
             ["call-void", "rt_acr_scrub_qwords", ["+", "tc", 63392], 4],
             ["call-void", "rt_acr_scrub_qwords", ["+", "tc", 65472], 8],
             ["call-void", "rt_acr_scrub_qwords", ["+", "tc", 69632], 21],
+            ["call-void", "rt_acr_scrub_qwords", ["+", "tc", 69968], 4],
             ["call-void", "rt_acr_scrub_qwords", ["+", "tc", 72704], 126],
             ["call-void", "rt_acr_scrub_qwords", ["+", "tc", 122880], 16]
         ],

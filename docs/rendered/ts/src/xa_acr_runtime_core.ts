@@ -177,6 +177,7 @@ function xaAcrRtCoreEnvAndTcCleanup(): unknown {
       [sym("call-void"), "rt_acr_scrub_qwords", [sym("+"), sym("tc"), 63392n], 4n],
       [sym("call-void"), "rt_acr_scrub_qwords", [sym("+"), sym("tc"), 65472n], 8n],
       [sym("call-void"), "rt_acr_scrub_qwords", [sym("+"), sym("tc"), 69632n], 21n],
+      [sym("call-void"), "rt_acr_scrub_qwords", [sym("+"), sym("tc"), 69968n], 4n],
       [sym("call-void"), "rt_acr_scrub_qwords", [sym("+"), sym("tc"), 72704n], 126n],
       [sym("call-void"), "rt_acr_scrub_qwords", [sym("+"), sym("tc"), 122880n], 16n]
     ],

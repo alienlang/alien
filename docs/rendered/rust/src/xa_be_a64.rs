@@ -213,38 +213,12 @@ pub fn xa_be_a64_vec_to_list(v: Val) -> Val {
 
 /// Map AArch64 (and x86-alias) condition code strings or 4-bit integers to ARMv8 cond nibble 0..15.
 pub fn xa_be_a64_cc_code(cc: Val) -> Val {
-    if ((cc == "eq") || (cc == "e")) {
-        0
-    } else if (cc == "ne") {
-        1
-    } else if ((cc == "cs") || (cc == "hs") || (cc == "ae")) {
-        2
-    } else if ((cc == "cc") || (cc == "lo") || (cc == "b")) {
-        3
-    } else if ((cc == "mi") || (cc == "s")) {
-        4
-    } else if ((cc == "pl") || (cc == "ns")) {
-        5
-    } else if ((cc == "vs") || (cc == "o")) {
-        6
-    } else if ((cc == "vc") || (cc == "no")) {
-        7
-    } else if ((cc == "hi") || (cc == "a")) {
-        8
-    } else if ((cc == "ls") || (cc == "be")) {
-        9
-    } else if (cc == "ge") {
-        10
-    } else if ((cc == "lt") || (cc == "l")) {
-        11
-    } else if ((cc == "gt") || (cc == "g")) {
-        12
-    } else if (cc == "le") {
-        13
-    } else if (cc == "al") {
-        14
-    } else if (cc == "nv") {
-        15
+    let n = xa_kv_uint(
+        cc,
+        " eq:0 e:0 ne:1 cs:2 hs:2 ae:2 cc:3 lo:3 b:3 mi:4 s:4 pl:5 ns:5 vs:6 o:6 vc:7 no:7 hi:8 a:8 ls:9 be:9 ge:10 lt:11 l:11 gt:12 g:12 le:13 al:14 nv:15 "
+    );
+    if (n >= 0) {
+        n
     } else if numberp(cc) {
         (cc & 15)
     } else {

@@ -555,6 +555,12 @@ template <typename C> inline auto al_reverse(const C& xs) {
       sexp(
         al_sym("call-void"),
         "rt_acr_scrub_qwords",
+        sexp(al_sym("+"), al_sym("tc"), int64_t{69968}),
+        int64_t{4}
+      ),
+      sexp(
+        al_sym("call-void"),
+        "rt_acr_scrub_qwords",
         sexp(al_sym("+"), al_sym("tc"), int64_t{72704}),
         int64_t{126}
       ),

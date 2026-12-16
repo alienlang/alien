@@ -3157,7 +3157,14 @@ template <typename H, typename T> inline auto al_cons(H&& h, const T& t) {
           sexp(
             al_sym("progn"),
             sexp(al_sym("store"), al_sym("i64"), al_sym("sc"), int64_t{56}, int64_t{0}),
-            sexp(al_sym("store"), al_sym("i64"), al_sym("sc"), int64_t{64}, int64_t{0})
+            sexp(al_sym("store"), al_sym("i64"), al_sym("sc"), int64_t{64}, int64_t{0}),
+            sexp(
+              al_sym("store"),
+              al_sym("i64"),
+              sexp(al_sym("i64->ptr"), sexp(al_sym("+"), al_sym("tc"), int64_t{69992})),
+              int64_t{0},
+              int64_t{0}
+            )
           )
         ),
         sexp(
@@ -3197,6 +3204,7 @@ template <typename H, typename T> inline auto al_cons(H&& h, const T& t) {
         sexp(al_sym("hp-set"), al_sym("ns")),
         sexp(al_sym("hl-set"), al_sym("ne")),
         sexp(al_sym("tc-store"), al_sym("old-bump"), al_sym("os")),
+        sexp(al_sym("tc-store"), al_sym("gc-bytes-live"), int64_t{0}),
         sexp(al_sym("tc-store"), al_sym("remset-count"), int64_t{0}),
         sexp(al_sym("tc-store"), al_sym("arena-depth"), int64_t{0}),
         sexp(al_sym("tc-store"), al_sym("arena-base"), int64_t{0}),
@@ -3216,7 +3224,7 @@ template <typename H, typename T> inline auto al_cons(H&& h, const T& t) {
 /// Part 8 of the work-steal pool routine bundle assembled by xa-air-rt-w2p-pool-routines: rt_w2p_pool_enter_steal (1 routine).
 // local
 [[nodiscard]] AlVal xa_air_rt_w2p_pool_part_08() {
-  return sexp(sexp(al_sym("routine"), "rt_w2p_pool_enter_steal", sexp(sexp(al_sym("save_buf"), al_sym("i64")), sexp(al_sym("is_nest"), al_sym("i64"))), al_sym("->"), nullptr, sexp(al_sym("attrs"), al_sym("noguard")), sexp(al_sym("let"), sexp(
+  return xa_air_rt_subst(al_sym("_z"), xa_air_rt_gc_form(int64_t{5}, nullptr, nullptr), xa_air_rt_subst(al_sym("_"), xa_air_rt_gc_form(int64_t{4}, nullptr, nullptr), sexp(sexp(al_sym("routine"), "rt_w2p_pool_enter_steal", sexp(sexp(al_sym("save_buf"), al_sym("i64")), sexp(al_sym("is_nest"), al_sym("i64"))), al_sym("->"), nullptr, sexp(al_sym("attrs"), al_sym("noguard")), sexp(al_sym("let"), sexp(
     sexp(al_sym("sc"), al_sym("i64"), int64_t{0}),
     sexp(al_sym("tc"), al_sym("i64"), sexp(al_sym("tc-load"), al_sym("base")))
   ), sexp(
@@ -3656,6 +3664,7 @@ template <typename H, typename T> inline auto al_cons(H&& h, const T& t) {
         int64_t{0}
       )
     ),
+    al_sym("_"),
     sexp(
       al_sym("impl"),
       sexp(
@@ -3837,6 +3846,7 @@ template <typename H, typename T> inline auto al_cons(H&& h, const T& t) {
         int64_t{0},
         int64_t{0}
       ),
+      al_sym("_z"),
       sexp(
         al_sym("store"),
         al_sym("i64"),
@@ -3929,13 +3939,13 @@ template <typename H, typename T> inline auto al_cons(H&& h, const T& t) {
       sexp(al_sym("tc-store"), al_sym("mv-roots"), int64_t{3}, sexp(nullptr)),
       sexp(al_sym("tc-store"), al_sym("root-stash"), sexp(nullptr))
     )
-  ))));
+  ))))));
 }
 
 /// Part 9 of the work-steal pool routine bundle assembled by xa-air-rt-w2p-pool-routines: rt_w2p_pool_exit_steal .. rt_w2p_pool_dec_out (3 routines).
 // local
 [[nodiscard]] AlVal xa_air_rt_w2p_pool_part_09() {
-  return sexp(sexp(al_sym("routine"), "rt_w2p_pool_exit_steal", sexp(sexp(al_sym("save_buf"), al_sym("i64"))), al_sym("->"), nullptr, sexp(al_sym("attrs"), al_sym("noguard")), sexp(
+  return xa_air_rt_subst(al_sym("_"), xa_air_rt_gc_form(int64_t{6}, nullptr, nullptr), sexp(sexp(al_sym("routine"), "rt_w2p_pool_exit_steal", sexp(sexp(al_sym("save_buf"), al_sym("i64"))), al_sym("->"), nullptr, sexp(al_sym("attrs"), al_sym("noguard")), sexp(
     al_sym("let*"),
     sexp(
       sexp(al_sym("sb"), al_sym("ptr"), sexp(al_sym("i64->ptr"), al_sym("save_buf"))),
@@ -3973,6 +3983,13 @@ template <typename H, typename T> inline auto al_cons(H&& h, const T& t) {
           al_sym("store"),
           al_sym("i64"),
           sexp(al_sym("i64->ptr"), sexp(al_sym("+"), al_sym("tc"), int64_t{69712})),
+          int64_t{0},
+          int64_t{0}
+        ),
+        sexp(
+          al_sym("store"),
+          al_sym("i64"),
+          sexp(al_sym("i64->ptr"), sexp(al_sym("+"), al_sym("tc"), int64_t{69992})),
           int64_t{0},
           int64_t{0}
         )
@@ -4358,6 +4375,7 @@ template <typename H, typename T> inline auto al_cons(H&& h, const T& t) {
       int64_t{0},
       sexp(al_sym("load"), al_sym("i64"), al_sym("sb"), int64_t{2904})
     ),
+    al_sym("_"),
     sexp(
       al_sym("impl"),
       sexp(
@@ -4447,7 +4465,7 @@ template <typename H, typename T> inline auto al_cons(H&& h, const T& t) {
       ),
       sexp(al_sym("ret"), al_sym("v"))
     )
-  ));
+  )));
 }
 
 /// Part 10 of the work-steal pool routine bundle assembled by xa-air-rt-w2p-pool-routines: rt_w2p_pool_check_traps .. rt_w2p_is_ok_sym (5 routines).

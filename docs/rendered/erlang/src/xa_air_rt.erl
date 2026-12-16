@@ -546,62 +546,30 @@ xa_air_rt_parse_routine_hdr(Form) ->
 
 %% Reports whether an external hand-assembled trampoline symbol is a non-GC leaf (read/write only).
 xa_air_rt_nogc_ext_p(Fnm) ->
-    ((Fnm =:= "rt_sha256_blocks_shani") orelse
-        (Fnm =:= "rt_sha1_blocks_shani") orelse
-        (Fnm =:= "rt_crc32c_hw") orelse
-        (Fnm =:= "rt_x64_detect_avx2_fma") orelse
-        (Fnm =:= "rt_x64_detect_avx512vl_dq") orelse
-        (Fnm =:= "rt_x64_detect_sse41") orelse
-        (Fnm =:= "rt_x64_detect_sha_ni") orelse
-        (Fnm =:= "rt_aead_hw_probe") orelse
-        (Fnm =:= "rt_aead_aes128_ecb_hw") orelse
-        (Fnm =:= "rt_aead_aes_ecb_hw") orelse
-        (Fnm =:= "rt_aead_aes128_cbcmac_hw") orelse
-        (Fnm =:= "rt_aead_aes128_ctr_hw") orelse
-        (Fnm =:= "rt_aead_aes128_gcm_hw") orelse
-        (Fnm =:= "rt_aead_aes256_gcm_hw") orelse
-        (Fnm =:= "rt_aead_chacha20_avx2") orelse
-        (Fnm =:= "rt_aead_chacha20_avx512") orelse
-        (Fnm =:= "rt_aead_aes256_gcm_siv_hw") orelse
-        (Fnm =:= "rt_argon2_fill_block_avx512") orelse
-        (Fnm =:= "rt_argon2_fill_block_avx2") orelse
-        (Fnm =:= "rt_sha512_hw_probe") orelse
-        (Fnm =:= "rt_sha512_blocks_hw") orelse
-        (Fnm =:= "rt_sha512_blocks_avx512") orelse
-        (Fnm =:= "rt_pqc_hw_probe") orelse
-        (Fnm =:= "rt_keccak4x_hw") orelse
-        (Fnm =:= "rt_keccak1x_hw") orelse
-        (Fnm =:= "rt_keccak1x_avx512") orelse
-        (Fnm =:= "rt_keccak1x_absorb_avx512") orelse
-        (Fnm =:= "rt_pqmul_avx2") orelse
-        (Fnm =:= "rt_ntt_avx2") orelse
-        (Fnm =:= "rt_ecc_hw_probe") orelse
-        (Fnm =:= "rt_fe25519_mul_hw") orelse
-        (Fnm =:= "rt_fe25519_sq_hw") orelse
-        (Fnm =:= "rt_p256_mont_mul_hw") orelse
-        (Fnm =:= "rt_p256_mont_sq_hw") orelse
-        (Fnm =:= "rt_fe25519_add_hw") orelse
-        (Fnm =:= "rt_fe25519_sub_hw") orelse
-        (Fnm =:= "rt_p256_add_hw") orelse
-        (Fnm =:= "rt_p256_sub_hw") orelse
-        (Fnm =:= "rt_p256_dbl_hw") orelse
-        (Fnm =:= "rt_p256_madd_hw") orelse
-        (Fnm =:= "rt_fe25519_ed_dbl_hw") orelse
-        (Fnm =:= "rt_fe25519_ed_add_hw") orelse
-        (Fnm =:= "rt_ecc_lookup_hw") orelse
-        (Fnm =:= "rt_p384_mont_mul_hw") orelse
-        (Fnm =:= "rt_p384_mont_sq_hw") orelse
-        (Fnm =:= "rt_p384_add_hw") orelse
-        (Fnm =:= "rt_p384_sub_hw") orelse
-        (Fnm =:= "rt_p384_lookup_hw") orelse
-        (Fnm =:= "rt_modexp_hw_probe") orelse
-        (Fnm =:= "rt_mont_mul_hw") orelse
-        (Fnm =:= "rt_mont_sqr_hw") orelse
-        (Fnm =:= "rt_mont_gather_hw") orelse
-        (Fnm =:= "rt_mont_rmodn_hw") orelse
-        (Fnm =:= "rt_ffi_bmi2_probe") orelse
-        (Fnm =:= "rt_ffi_leb128_dec_bmi2") orelse
-        (Fnm =:= "rt_ffi_leb128_enc_bmi2")).
+    case is_list(Fnm) of
+        true ->
+            case (al_len(Fnm) >= 11) of
+                true ->
+                    case (al_at(Fnm, 0) =:= 114) of
+                        true ->
+                            case (al_at(Fnm, 1) =:= 116) of
+                                true ->
+                                    case (al_at(Fnm, 2) =:= 95) of
+                                        true ->
+                                            xa_set_has(
+                                                Fnm,
+                                                " rt_sha256_blocks_shani rt_sha1_blocks_shani rt_crc32c_hw rt_x64_detect_avx2_fma rt_x64_detect_avx512vl_dq rt_x64_detect_sse41 rt_x64_detect_sha_ni rt_aead_hw_probe rt_aead_aes128_ecb_hw rt_aead_aes_ecb_hw rt_aead_aes128_cbcmac_hw rt_aead_aes128_ctr_hw rt_aead_aes128_gcm_hw rt_aead_aes256_gcm_hw rt_aead_chacha20_avx2 rt_aead_chacha20_avx512 rt_aead_aes256_gcm_siv_hw rt_argon2_fill_block_avx512 rt_argon2_fill_block_avx2 rt_sha512_hw_probe rt_sha512_blocks_hw rt_sha512_blocks_avx512 rt_pqc_hw_probe rt_keccak4x_hw rt_keccak1x_hw rt_keccak1x_avx512 rt_keccak1x_absorb_avx512 rt_pqmul_avx2 rt_ntt_avx2 rt_ecc_hw_probe rt_fe25519_mul_hw rt_fe25519_sq_hw rt_p256_mont_mul_hw rt_p256_mont_sq_hw rt_fe25519_add_hw rt_fe25519_sub_hw rt_p256_add_hw rt_p256_sub_hw rt_p256_dbl_hw rt_p256_madd_hw rt_fe25519_ed_dbl_hw rt_fe25519_ed_add_hw rt_ecc_lookup_hw rt_p384_mont_mul_hw rt_p384_mont_sq_hw rt_p384_add_hw rt_p384_sub_hw rt_p384_lookup_hw rt_modexp_hw_probe rt_mont_mul_hw rt_mont_sqr_hw rt_mont_gather_hw rt_mont_rmodn_hw rt_ffi_bmi2_probe rt_ffi_leb128_dec_bmi2 rt_ffi_leb128_enc_bmi2 "
+                                            );
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
 
 %% Seeds the routine signature map with return types for hand-assembled trampolines and GC/allocator entries.
 xa_air_rt_default_sigs() ->

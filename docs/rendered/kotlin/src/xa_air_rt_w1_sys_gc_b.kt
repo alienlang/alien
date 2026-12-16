@@ -930,7 +930,7 @@ private fun xaAirRtW1sRtGcRunPreambleStmts(acrPoolP: Any?): Any? {
             )
         ),
         listOf("tc-store", "gc-bytes-alloc", listOf("+", listOf("tc-load", "gc-bytes-alloc"), "used_n"))
-    ), listOf(xaAirRtW1sRtGcRunInitOldStmt(acrPoolP))))
+    ), listOf(xaAirRtGcForm(9L, null, null), xaAirRtW1sRtGcRunInitOldStmt(acrPoolP))))
 }
 
 // Path A of `rt_gc_run`: empty-nursery fallback when both `os == 0` and `ns == 0`; maps a fresh nursery (recycling an eligible `alt` region) and publishes it as the new to-space.
@@ -1069,7 +1069,7 @@ private fun xaAirRtW1sRtGcRunPathBForm(acrPoolP: Any?): Any? {
                         listOf("call-void", "rt_w1s_fut_weak_sweep", "tc", "ns", "ne", "os", "oe", 0L),
                         listOf("tc-store", "remset-count", 0L),
                         listOf("tc-store", "gc-minor-cnt", listOf("+", listOf("tc-load", "gc-minor-cnt"), 1L)),
-                        listOf("tc-store", "gc-bytes-live", listOf("-", "new_ob", "os")),
+                        xaAirRtGcForm(2L, listOf("-", "new_ob", "os"), true),
                         listOf(
                             "if",
                             listOf(
@@ -1723,6 +1723,7 @@ private fun xaAirRtW1sRtGcRunPathCInner(acrPoolP: Any?): Any? {
                 ),
                 listOf("tc-store", "semi-size", "s_cur"),
                 listOf("tc-store", "gc-bytes-live", "live_o"),
+                alUnquoteSplice(xaAirRtGcForm(3L, null, null)),
                 listOf(
                     "if",
                     listOf("u<", "live_t", listOf("load", "i64", listOf("i64->ptr", listOf("+", "tc", 73800L)), 0L)),

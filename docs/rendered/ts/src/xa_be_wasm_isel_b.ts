@@ -2950,75 +2950,9 @@ export function xaBeWasmEmitVreduce(ins: unknown, fx: unknown, mc: unknown, acc:
 
 /** SIMD128-lowered v.* ops beyond v.load / v.store / v.zeroupper (used by the fail-closed pre-scan). */
 export function xaBeWasmSimdOpP(op: unknown): unknown {
-  return (
-    al_equal(op, "v.add") ||
-    (
-      al_equal(op, "v.sub") ||
-      (
-        al_equal(op, "v.mul") ||
-        (
-          al_equal(op, "v.min") ||
-          (
-            al_equal(op, "v.max") ||
-            (
-              al_equal(op, "v.and") ||
-              (
-                al_equal(op, "v.or") ||
-                (
-                  al_equal(op, "v.xor") ||
-                  (
-                    al_equal(op, "v.cmpeq") ||
-                    (
-                      al_equal(op, "v.cmpgt") ||
-                      (
-                        al_equal(op, "v.fma") ||
-                        (
-                          al_equal(op, "v.umulhs") ||
-                          (
-                            al_equal(op, "v.shr") ||
-                            (
-                              al_equal(op, "v.shl") ||
-                              (
-                                al_equal(op, "v.sdot") ||
-                                (
-                                  al_equal(op, "v.broadcast") ||
-                                  (
-                                    al_equal(op, "v.pack") ||
-                                    (
-                                      al_equal(op, "v.packh") ||
-                                      (
-                                        al_equal(op, "v.extract") ||
-                                        (
-                                          al_equal(op, "v.movemask") ||
-                                          (
-                                            al_equal(op, "v.widen") ||
-                                            (
-                                              al_equal(op, "v.reduce") ||
-                                              (
-                                                al_equal(op, "v.div") ||
-                                                (al_equal(op, "v.sqrt") || (al_equal(op, "v.f16.widen") || al_equal(op, "v.f16.narrow")))
-                                              )
-                                            )
-                                          )
-                                        )
-                                      )
-                                    )
-                                  )
-                                )
-                              )
-                            )
-                          )
-                        )
-                      )
-                    )
-                  )
-                )
-              )
-            )
-          )
-        )
-      )
-    )
+  return xaSetHas(
+    op,
+    " v.add v.sub v.mul v.min v.max v.and v.or v.xor v.cmpeq v.cmpgt v.fma v.umulhs v.shr v.shl v.sdot v.broadcast v.pack v.packh v.extract v.movemask v.widen v.reduce v.div v.sqrt v.f16.widen v.f16.narrow "
   );
 }
 

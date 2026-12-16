@@ -1781,7 +1781,10 @@ inline AlVal al_unquote_splice(AlVal x) { return x; }
       al_sym("gc-bytes-alloc"),
       sexp(al_sym("+"), sexp(al_sym("tc-load"), al_sym("gc-bytes-alloc")), al_sym("used_n"))
     )
-  )), al_list(xa_air_rt_w1s_rt_gc_run_init_old_stmt(acr_pool_p))));
+  )), al_list(
+    xa_air_rt_gc_form(int64_t{9}, nullptr, nullptr),
+    xa_air_rt_w1s_rt_gc_run_init_old_stmt(acr_pool_p)
+  )));
 }
 
 /// Path A of `rt_gc_run`: empty-nursery fallback when both `os == 0` and `ns == 0`; maps a fresh nursery (recycling an eligible `alt` region) and publishes it as the new to-space.
@@ -2084,11 +2087,7 @@ inline AlVal al_unquote_splice(AlVal x) { return x; }
               al_sym("gc-minor-cnt"),
               sexp(al_sym("+"), sexp(al_sym("tc-load"), al_sym("gc-minor-cnt")), int64_t{1})
             ),
-            sexp(
-              al_sym("tc-store"),
-              al_sym("gc-bytes-live"),
-              sexp(al_sym("-"), al_sym("new_ob"), al_sym("os"))
-            ),
+            al_unquote(xa_air_rt_gc_form(int64_t{2}, sexp(al_sym("-"), al_sym("new_ob"), al_sym("os")), true)),
             sexp(
               al_sym("if"),
               sexp(
@@ -3143,6 +3142,7 @@ inline AlVal al_unquote_splice(AlVal x) { return x; }
         ),
         sexp(al_sym("tc-store"), al_sym("semi-size"), al_sym("s_cur")),
         sexp(al_sym("tc-store"), al_sym("gc-bytes-live"), al_sym("live_o")),
+        al_unquote_splice(xa_air_rt_gc_form(int64_t{3}, nullptr, nullptr)),
         sexp(
           al_sym("if"),
           sexp(

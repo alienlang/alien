@@ -2464,6 +2464,13 @@ func xaAirRtW2pPoolPart07() any {
 						alSym("progn"),
 						[]any{alSym("store"), alSym("i64"), alSym("sc"), 56, 0},
 						[]any{alSym("store"), alSym("i64"), alSym("sc"), 64, 0},
+						[]any{
+							alSym("store"),
+							alSym("i64"),
+							[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("tc"), 69992}},
+							0,
+							0,
+						},
 					},
 				},
 				[]any{
@@ -2499,6 +2506,7 @@ func xaAirRtW2pPoolPart07() any {
 				[]any{alSym("hp-set"), alSym("ns")},
 				[]any{alSym("hl-set"), alSym("ne")},
 				[]any{alSym("tc-store"), alSym("old-bump"), alSym("os")},
+				[]any{alSym("tc-store"), alSym("gc-bytes-live"), 0},
 				[]any{alSym("tc-store"), alSym("remset-count"), 0},
 				[]any{alSym("tc-store"), alSym("arena-depth"), 0},
 				[]any{alSym("tc-store"), alSym("arena-base"), 0},
@@ -2518,7 +2526,7 @@ func xaAirRtW2pPoolPart07() any {
 // Part 8 of the work-steal pool routine bundle assembled by xa-air-rt-w2p-pool-routines: rt_w2p_pool_enter_steal (1 routine).
 // local
 func xaAirRtW2pPoolPart08() any {
-	return []any{[]any{alSym("routine"), "rt_w2p_pool_enter_steal", []any{[]any{alSym("save_buf"), alSym("i64")}, []any{alSym("is_nest"), alSym("i64")}}, alSym("->"), nil, []any{alSym("attrs"), alSym("noguard")}, []any{alSym("let"), []any{
+	return xaAirRtSubst(alSym("_z"), xaAirRtGcForm(5, nil, nil), xaAirRtSubst(alSym("_"), xaAirRtGcForm(4, nil, nil), []any{[]any{alSym("routine"), "rt_w2p_pool_enter_steal", []any{[]any{alSym("save_buf"), alSym("i64")}, []any{alSym("is_nest"), alSym("i64")}}, alSym("->"), nil, []any{alSym("attrs"), alSym("noguard")}, []any{alSym("let"), []any{
 		[]any{alSym("sc"), alSym("i64"), 0},
 		[]any{alSym("tc"), alSym("i64"), []any{alSym("tc-load"), alSym("base")}},
 	}, []any{
@@ -2932,6 +2940,7 @@ func xaAirRtW2pPoolPart08() any {
 				0,
 			},
 		},
+		alSym("_"),
 		[]any{
 			alSym("impl"),
 			[]any{
@@ -3104,6 +3113,7 @@ func xaAirRtW2pPoolPart08() any {
 				0,
 				0,
 			},
+			alSym("_z"),
 			[]any{
 				alSym("store"),
 				alSym("i64"),
@@ -3196,13 +3206,13 @@ func xaAirRtW2pPoolPart08() any {
 			[]any{alSym("tc-store"), alSym("mv-roots"), 3, []any{nil}},
 			[]any{alSym("tc-store"), alSym("root-stash"), []any{nil}},
 		},
-	}}}}
+	}}}}))
 }
 
 // Part 9 of the work-steal pool routine bundle assembled by xa-air-rt-w2p-pool-routines: rt_w2p_pool_exit_steal .. rt_w2p_pool_dec_out (3 routines).
 // local
 func xaAirRtW2pPoolPart09() any {
-	return []any{[]any{alSym("routine"), "rt_w2p_pool_exit_steal", []any{[]any{alSym("save_buf"), alSym("i64")}}, alSym("->"), nil, []any{alSym("attrs"), alSym("noguard")}, []any{
+	return xaAirRtSubst(alSym("_"), xaAirRtGcForm(6, nil, nil), []any{[]any{alSym("routine"), "rt_w2p_pool_exit_steal", []any{[]any{alSym("save_buf"), alSym("i64")}}, alSym("->"), nil, []any{alSym("attrs"), alSym("noguard")}, []any{
 		alSym("let*"),
 		[]any{
 			[]any{alSym("sb"), alSym("ptr"), []any{alSym("i64->ptr"), alSym("save_buf")}},
@@ -3236,6 +3246,13 @@ func xaAirRtW2pPoolPart09() any {
 					alSym("store"),
 					alSym("i64"),
 					[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("tc"), 69712}},
+					0,
+					0,
+				},
+				[]any{
+					alSym("store"),
+					alSym("i64"),
+					[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("tc"), 69992}},
 					0,
 					0,
 				},
@@ -3592,6 +3609,7 @@ func xaAirRtW2pPoolPart09() any {
 			0,
 			[]any{alSym("load"), alSym("i64"), alSym("sb"), 2904},
 		},
+		alSym("_"),
 		[]any{
 			alSym("impl"),
 			[]any{
@@ -3677,7 +3695,7 @@ func xaAirRtW2pPoolPart09() any {
 			},
 			[]any{alSym("ret"), alSym("v")},
 		},
-	}}
+	}})
 }
 
 // Part 10 of the work-steal pool routine bundle assembled by xa-air-rt-w2p-pool-routines: rt_w2p_pool_check_traps .. rt_w2p_is_ok_sym (5 routines).

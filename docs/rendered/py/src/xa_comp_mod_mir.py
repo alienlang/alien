@@ -2085,65 +2085,155 @@ def xa_air_m4b_rt_data_scalars(acc):
 
 # Pack byte-addressed CLI C strings without inter-string padding; tagged diagnostics still self-align.
 def xa_air_m4b_rt_data_cstrs(acc):
-    __th_1 = acc
-    __th_2 = xa_rt_data_packed_cstr("m4b_str_t_raw", "t", __th_1)
-    __th_3 = xa_rt_data_packed_cstr("m4b_str_ok_raw", "ok", __th_2)
-    __th_4 = xa_rt_data_packed_cstr("m4b_str_err_raw", "err", __th_3)
-    __th_5 = xa_rt_data_packed_cstr("m4b_cstr_xa_cli_main", "xa-cli-main", __th_4)
-    __th_6 = xa_rt_data_packed_cstr(
-        "m4b_msg_init_oom",
-        "Out of memory: cannot map the GC heap (try a smaller --gc-size)\n",
-        __th_5
-    )
-    __th_7 = xa_rt_data_packed_cstr("m4b_fl_dashdash", "--", __th_6)
-    __th_8 = xa_rt_data_packed_cstr("m4b_fl_gcsize", "--gc-size", __th_7)
-    __th_9 = xa_rt_data_packed_cstr("m4b_fl_gcthresh", "--gc-thresh", __th_8)
-    __th_10 = xa_rt_data_packed_cstr("m4b_fl_gcs", "-s", __th_9)
-    __th_11 = xa_rt_data_packed_cstr("m4b_fl_sbworker", "--sandbox-worker", __th_10)
-    __th_12 = xa_rt_data_packed_cstr("m4b_fl_call", "--call", __th_11)
-    __th_13 = xa_rt_data_packed_cstr("m4b_fl_arg", "--arg", __th_12)
-    __th_14 = xa_rt_data_packed_cstr("m4b_fl_intarg", "--int-arg", __th_13)
-    __th_15 = xa_rt_data_packed_cstr("m4b_fl_args", "--args", __th_14)
-    __th_16 = xa_rt_data_packed_cstr("m4b_fl_filearg", "--file-arg", __th_15)
-    __th_17 = xa_rt_data_packed_cstr("m4b_fl_filearg2", "--file-arg2", __th_16)
-    __th_18 = xa_rt_data_packed_cstr("m4b_fl_alnfilearg", "--aln-file-arg", __th_17)
-    __th_19 = xa_rt_data_packed_cstr("m4b_fl_alnmanifest", "--aln-manifest", __th_18)
-    __th_20 = xa_rt_data_packed_cstr("m4b_fl_out", "--out", __th_19)
-    __th_21 = xa_rt_data_packed_cstr("m4b_fl_outelf", "--out-elf", __th_20)
-    __th_22 = xa_rt_data_packed_cstr("m4b_fl_outelfhex", "--out-elf-hex", __th_21)
-    __th_23 = xa_rt_data_packed_cstr("m4b_fl_jitaln", "--jit-aln", __th_22)
-    __th_24 = xa_rt_data_packed_cstr("m4b_fl_bench", "--bench", __th_23)
-    __th_25 = xa_rt_data_packed_cstr("m4b_fl_gcstats", "--gc-stats", __th_24)
-    __th_26 = xa_rt_data_packed_cstr("m4b_fl_raw", "--raw", __th_25)
-    __th_27 = xa_rt_data_packed_cstr("m4b_fl_fmtprog", "--format-program", __th_26)
-    __th_28 = xa_rt_data_packed_cstr("m4b_fl_profile", "--profile", __th_27)
-    __th_29 = xa_rt_data_packed_cstr("m4b_fl_profjson", "--profile-json", __th_28)
-    __th_30 = xa_rt_data_packed_cstr("m4b_fl_compd", "--compile-daemon", __th_29)
-    __th_31 = xa_rt_data_packed_cstr("m4b_fl_rinit", "--repl-init", __th_30)
-    __th_32 = xa_rt_data_packed_cstr("m4b_fl_rstep", "--repl-step", __th_31)
-    __th_33 = xa_rt_data_packed_cstr("m4b_fl_rreply", "--repl-reply", __th_32)
-    __th_34 = xa_rt_data_packed_cstr("m4b_fl_tsep", "--turn-sep", __th_33)
-    __th_35 = xa_rt_data_packed_cstr("m4b_fl_sfile", "--script-file", __th_34)
-    __th_36 = xa_rt_data_packed_cstr("m4b_env_no_shani", "ALIEN_NO_SHA_NI=", __th_35)
-    __th_37 = xa_rt_data_packed_cstr("m4b_env_force_no_fma3", "ALIEN_FORCE_NO_FMA3=1", __th_36)
-    __th_38 = xa_rt_data_packed_cstr("m4b_env_force_no_f16c", "ALIEN_FORCE_NO_F16C=1", __th_37)
-    __th_39 = xa_rt_data_packed_cstr("m4b_env_no_avx2", "ALIEN_NO_AVX2=1", __th_38)
-    __th_40 = xa_rt_data_packed_cstr("m4b_env_no_sse41", "ALIEN_NO_SSE41=1", __th_39)
-    __th_41 = xa_rt_data_packed_cstr("m4b_env_no_avx512", "ALIEN_NO_AVX512=1", __th_40)
-    __th_42 = xa_air_m4b_data_tstr("m4b_msg_bad_try", "xa-try expects a 0-arg function\n", __th_41)
-    __th_43 = xa_air_m4b_data_tstr("m4b_msg_sb_try", "xa-try is not available inside a sandbox", __th_42)
-    __th_44 = xa_air_m4b_data_tstr("m4b_msg_bad_ret", "return-val outside catch-return\n", __th_43)
-    __th_45 = xa_air_m4b_data_tstr("m4b_msg_bad_call", "Unknown exported function\n", __th_44)
-    __th_46 = xa_air_m4b_data_tstr("m4b_msg_bad_cli", "Invalid CLI option\n", __th_45)
-    __th_47 = xa_air_m4b_data_tstr("m4b_msg_nl", "\n", __th_46)
-    __th_48 = xa_air_m4b_data_tstr("m4b_msg_dot", ".", __th_47)
-    __th_49 = xa_air_m4b_data_tstr("m4b_msg_bench_pfx", "BENCH_MS=", __th_48)
-    __th_50 = xa_air_m4b_data_tstr("m4b_msg_gc_pfx", "GC_COLLECTIONS=", __th_49)
-    __th_51 = xa_air_m4b_data_tstr("m4b_msg_gc_peak", " PEAK_LIVE=", __th_50)
-    __th_52 = xa_air_m4b_data_tstr("m4b_msg_gc_alloc", " ALLOC_BYTES=", __th_51)
-    __th_53 = xa_air_m4b_data_tstr("m4b_msg_gc_minor", " MINOR=", __th_52)
-    __th_54 = xa_air_m4b_data_tstr("m4b_msg_gc_major", " MAJOR=", __th_53)
-    return xa_air_m4b_data_tstr("m4b_msg_gc_wswept", " WEAK_SWEPT=", __th_54)
+    return xa_asm((
+        lambda __th_1:
+            (
+                lambda __th_2:
+                    (
+                        lambda __th_3:
+                            (
+                                lambda __th_4:
+                                    (
+                                        lambda __th_5:
+                                            (
+                                                lambda __th_6:
+                                                    (
+                                                        lambda __th_7:
+                                                            (
+                                                                lambda __th_8:
+                                                                    (
+                                                                        lambda __th_9:
+                                                                            (
+                                                                                lambda __th_10:
+                                                                                    (
+                                                                                        lambda __th_11:
+                                                                                            (
+                                                                                                lambda __th_12:
+                                                                                                    (
+                                                                                                        lambda __th_13:
+                                                                                                            (
+                                                                                                                lambda __th_14:
+                                                                                                                    (
+                                                                                                                        lambda __th_15:
+                                                                                                                            (
+                                                                                                                                lambda __th_16:
+                                                                                                                                    (
+                                                                                                                                        lambda __th_17:
+                                                                                                                                            (
+                                                                                                                                                lambda __th_18:
+                                                                                                                                                    (
+                                                                                                                                                        lambda __th_19:
+                                                                                                                                                            (
+                                                                                                                                                                lambda __th_20:
+                                                                                                                                                                    (
+                                                                                                                                                                        lambda __th_21:
+                                                                                                                                                                            (
+                                                                                                                                                                                lambda __th_22:
+                                                                                                                                                                                    (
+                                                                                                                                                                                        lambda __th_23:
+                                                                                                                                                                                            (
+                                                                                                                                                                                                lambda __th_24:
+                                                                                                                                                                                                    (
+                                                                                                                                                                                                        lambda __th_25:
+                                                                                                                                                                                                            (
+                                                                                                                                                                                                                lambda __th_26:
+                                                                                                                                                                                                                    (
+                                                                                                                                                                                                                        lambda __th_27:
+                                                                                                                                                                                                                            (
+                                                                                                                                                                                                                                lambda __th_28:
+                                                                                                                                                                                                                                    (
+                                                                                                                                                                                                                                        lambda __th_29:
+                                                                                                                                                                                                                                            (
+                                                                                                                                                                                                                                                lambda __th_30:
+                                                                                                                                                                                                                                                    (
+                                                                                                                                                                                                                                                        lambda __th_31:
+                                                                                                                                                                                                                                                            (
+                                                                                                                                                                                                                                                                lambda __th_32:
+                                                                                                                                                                                                                                                                    (
+                                                                                                                                                                                                                                                                        lambda __th_33:
+                                                                                                                                                                                                                                                                            (
+                                                                                                                                                                                                                                                                                lambda __th_34:
+                                                                                                                                                                                                                                                                                    (
+                                                                                                                                                                                                                                                                                        lambda __th_35:
+                                                                                                                                                                                                                                                                                            (
+                                                                                                                                                                                                                                                                                                lambda __th_36:
+                                                                                                                                                                                                                                                                                                    (
+                                                                                                                                                                                                                                                                                                        lambda __th_37:
+                                                                                                                                                                                                                                                                                                            (
+                                                                                                                                                                                                                                                                                                                lambda __th_38:
+                                                                                                                                                                                                                                                                                                                    (
+                                                                                                                                                                                                                                                                                                                        lambda __th_39:
+                                                                                                                                                                                                                                                                                                                            (
+                                                                                                                                                                                                                                                                                                                                lambda __th_40:
+                                                                                                                                                                                                                                                                                                                                    (
+                                                                                                                                                                                                                                                                                                                                        lambda __th_41:
+                                                                                                                                                                                                                                                                                                                                            (
+                                                                                                                                                                                                                                                                                                                                                lambda __th_42:
+                                                                                                                                                                                                                                                                                                                                                    (
+                                                                                                                                                                                                                                                                                                                                                        lambda __th_43:
+                                                                                                                                                                                                                                                                                                                                                            (
+                                                                                                                                                                                                                                                                                                                                                                lambda __th_44:
+                                                                                                                                                                                                                                                                                                                                                                    (
+                                                                                                                                                                                                                                                                                                                                                                        lambda __th_45:
+                                                                                                                                                                                                                                                                                                                                                                            (
+                                                                                                                                                                                                                                                                                                                                                                                lambda __th_46:
+                                                                                                                                                                                                                                                                                                                                                                                    (
+                                                                                                                                                                                                                                                                                                                                                                                        lambda __th_47:
+                                                                                                                                                                                                                                                                                                                                                                                            (
+                                                                                                                                                                                                                                                                                                                                                                                                lambda __th_48:
+                                                                                                                                                                                                                                                                                                                                                                                                    xa_air_m4b_data_tstr("m4b_msg_bench_pfx", "BENCH_MS=", __th_48)
+                                                                                                                                                                                                                                                                                                                                                                                            )(xa_air_m4b_data_tstr("m4b_msg_dot", ".", __th_47))
+                                                                                                                                                                                                                                                                                                                                                                                    )(xa_air_m4b_data_tstr("m4b_msg_nl", "\n", __th_46))
+                                                                                                                                                                                                                                                                                                                                                                            )(xa_air_m4b_data_tstr("m4b_msg_bad_cli", "Invalid CLI option\n", __th_45))
+                                                                                                                                                                                                                                                                                                                                                                    )(xa_air_m4b_data_tstr("m4b_msg_bad_call", "Unknown exported function\n", __th_44))
+                                                                                                                                                                                                                                                                                                                                                            )(xa_air_m4b_data_tstr("m4b_msg_bad_ret", "return-val outside catch-return\n", __th_43))
+                                                                                                                                                                                                                                                                                                                                                    )(xa_air_m4b_data_tstr("m4b_msg_sb_try", "xa-try is not available inside a sandbox", __th_42))
+                                                                                                                                                                                                                                                                                                                                            )(xa_air_m4b_data_tstr("m4b_msg_bad_try", "xa-try expects a 0-arg function\n", __th_41))
+                                                                                                                                                                                                                                                                                                                                    )(xa_rt_data_packed_cstr("m4b_env_no_avx512", "ALIEN_NO_AVX512=1", __th_40))
+                                                                                                                                                                                                                                                                                                                            )(xa_rt_data_packed_cstr("m4b_env_no_sse41", "ALIEN_NO_SSE41=1", __th_39))
+                                                                                                                                                                                                                                                                                                                    )(xa_rt_data_packed_cstr("m4b_env_no_avx2", "ALIEN_NO_AVX2=1", __th_38))
+                                                                                                                                                                                                                                                                                                            )(xa_rt_data_packed_cstr("m4b_env_force_no_f16c", "ALIEN_FORCE_NO_F16C=1", __th_37))
+                                                                                                                                                                                                                                                                                                    )(xa_rt_data_packed_cstr("m4b_env_force_no_fma3", "ALIEN_FORCE_NO_FMA3=1", __th_36))
+                                                                                                                                                                                                                                                                                            )(xa_rt_data_packed_cstr("m4b_env_no_shani", "ALIEN_NO_SHA_NI=", __th_35))
+                                                                                                                                                                                                                                                                                    )(xa_rt_data_packed_cstr("m4b_fl_sfile", "--script-file", __th_34))
+                                                                                                                                                                                                                                                                            )(xa_rt_data_packed_cstr("m4b_fl_tsep", "--turn-sep", __th_33))
+                                                                                                                                                                                                                                                                    )(xa_rt_data_packed_cstr("m4b_fl_rreply", "--repl-reply", __th_32))
+                                                                                                                                                                                                                                                            )(xa_rt_data_packed_cstr("m4b_fl_rstep", "--repl-step", __th_31))
+                                                                                                                                                                                                                                                    )(xa_rt_data_packed_cstr("m4b_fl_rinit", "--repl-init", __th_30))
+                                                                                                                                                                                                                                            )(xa_rt_data_packed_cstr("m4b_fl_compd", "--compile-daemon", __th_29))
+                                                                                                                                                                                                                                    )(xa_rt_data_packed_cstr("m4b_fl_profjson", "--profile-json", __th_28))
+                                                                                                                                                                                                                            )(xa_rt_data_packed_cstr("m4b_fl_profile", "--profile", __th_27))
+                                                                                                                                                                                                                    )(xa_rt_data_packed_cstr("m4b_fl_fmtprog", "--format-program", __th_26))
+                                                                                                                                                                                                            )(xa_rt_data_packed_cstr("m4b_fl_raw", "--raw", __th_25))
+                                                                                                                                                                                                    )(xa_rt_data_packed_cstr("m4b_fl_gcstats", "--gc-stats", __th_24))
+                                                                                                                                                                                            )(xa_rt_data_packed_cstr("m4b_fl_bench", "--bench", __th_23))
+                                                                                                                                                                                    )(xa_rt_data_packed_cstr("m4b_fl_jitaln", "--jit-aln", __th_22))
+                                                                                                                                                                            )(xa_rt_data_packed_cstr("m4b_fl_outelfhex", "--out-elf-hex", __th_21))
+                                                                                                                                                                    )(xa_rt_data_packed_cstr("m4b_fl_outelf", "--out-elf", __th_20))
+                                                                                                                                                            )(xa_rt_data_packed_cstr("m4b_fl_out", "--out", __th_19))
+                                                                                                                                                    )(xa_rt_data_packed_cstr("m4b_fl_alnmanifest", "--aln-manifest", __th_18))
+                                                                                                                                            )(xa_rt_data_packed_cstr("m4b_fl_alnfilearg", "--aln-file-arg", __th_17))
+                                                                                                                                    )(xa_rt_data_packed_cstr("m4b_fl_filearg2", "--file-arg2", __th_16))
+                                                                                                                            )(xa_rt_data_packed_cstr("m4b_fl_filearg", "--file-arg", __th_15))
+                                                                                                                    )(xa_rt_data_packed_cstr("m4b_fl_args", "--args", __th_14))
+                                                                                                            )(xa_rt_data_packed_cstr("m4b_fl_intarg", "--int-arg", __th_13))
+                                                                                                    )(xa_rt_data_packed_cstr("m4b_fl_arg", "--arg", __th_12))
+                                                                                            )(xa_rt_data_packed_cstr("m4b_fl_call", "--call", __th_11))
+                                                                                    )(xa_rt_data_packed_cstr("m4b_fl_sbworker", "--sandbox-worker", __th_10))
+                                                                            )(xa_rt_data_packed_cstr("m4b_fl_gcs", "-s", __th_9))
+                                                                    )(xa_rt_data_packed_cstr("m4b_fl_gcthresh", "--gc-thresh", __th_8))
+                                                            )(xa_rt_data_packed_cstr("m4b_fl_gcsize", "--gc-size", __th_7))
+                                                    )(xa_rt_data_packed_cstr("m4b_fl_dashdash", "--", __th_6))
+                                            )(xa_rt_data_packed_cstr(
+                                                    "m4b_msg_init_oom",
+                                                    "Out of memory: cannot map the GC heap (try a smaller --gc-size)\n",
+                                                    __th_5
+                                                ))
+                                    )(xa_rt_data_packed_cstr("m4b_cstr_xa_cli_main", "xa-cli-main", __th_4))
+                            )(xa_rt_data_packed_cstr("m4b_str_err_raw", "err", __th_3))
+                    )(xa_rt_data_packed_cstr("m4b_str_ok_raw", "ok", __th_2))
+            )(xa_rt_data_packed_cstr("m4b_str_t_raw", "t", __th_1))
+    )(acc), label("m4b_msg_gc_all"), ascii("GC_COLLECTIONS="), zero_bytes(1), ascii(" PEAK_LIVE="), zero_bytes(1), ascii(" ALLOC_BYTES="), zero_bytes(1), ascii(" MINOR="), zero_bytes(1), ascii(" MAJOR="), zero_bytes(1), ascii(" WEAK_SWEPT="), zero_bytes(1), ascii(" TRUE_PEAK_LIVE="), zero_bytes(1), ascii(" PEAK_LOS="), zero_bytes(1), ascii(" ARENA_PEAK="), zero_bytes(1), ascii("\n"), align8())
 
 # Reserve adjacent, independently addressable, file-backed feature flag words.
 # local
