@@ -4951,7 +4951,7 @@ xa_air_l_r1w_cnt_b(Blocks, B, Nb, Watch, Cnt) ->
             )
     end.
 
-%% Collect vars with any use outside `xa-air-l-r1w-clears-p` (or in a terminator) across `blocks[b..nb)`.
+%% Collect vars with any use outside surviving `xa-air-l-r1w-clears-p` (excluding `l.and _ -8`, which A64 peephole may elide) or in a terminator.
 % local
 xa_air_l_r1w_nc_i(Is, J, N, Nc) ->
     case (J >= N) of
@@ -4962,7 +4962,9 @@ xa_air_l_r1w_nc_i(Is, J, N, Nc) ->
                 Is,
                 al_wrap((J + 1)),
                 N,
-                case al_truthy(xa_air_l_r1w_clears_p(Ins)) of
+                case (al_truthy(xa_air_l_r1w_clears_p(Ins)) andalso
+                    (not ((al_str(xa_air_inst_op(Ins)) =:= "l.and") andalso
+                        (xa_air_v_op_arg1(al_nth(1, xa_air_inst_args(Ins))) == -8)))) of
                     true -> Nc;
                     false -> xa_air_l_r1w_cnt_ops(xa_air_inst_args(Ins), nil, Nc)
                 end
@@ -4989,19 +4991,24 @@ xa_air_l_r1w_nc_b(Blocks, B, Nb, Nc) ->
             )
     end.
 
-%% If `av` is `(var sr)` (`sr -> w` in `sar3m`, `w` in `fx` or `rt0`+clear-only `p`) and `ac` is `8*c`, return `(list w new-c k)`.
+%% If `av` is `(var sr)` (`sr -> w` in `sar3m`, `w` in `fx` or `rt0`+clear-only `p`) and `ac` is `8*c` (`c != 1` for `rt0`-only), return `(list w new-c k)`.
 % local
 xa_air_l_r1w_sm_pair(Av, Ac, P, Fx, Rt0, Nc, Sar3m, Cm, OkCm) ->
     W = case (xa_air_v_op_tag(Av) =:= var) of
         true -> maps:get(xa_air_v_op_arg1(Av), Sar3m, nil);
         false -> nil
     end,
+    Fxp = ((not (W =:= nil orelse W =:= [])) andalso maps:is_key(W, Fx)),
     case ((W =:= nil orelse W =:= []) orelse
-        (not (maps:is_key(W, Fx) orelse (maps:is_key(W, Rt0) andalso (not maps:is_key(P, Nc)))))) of
+        (not (al_truthy(Fxp) orelse (maps:is_key(W, Rt0) andalso (not maps:is_key(P, Nc)))))) of
         true -> nil;
         false -> case (xa_air_v_op_tag(Ac) =:= 'imm-i') of
             true -> C = xa_air_v_op_arg1(Ac),
-            case (is_number(C) andalso (not is_float(C)) andalso (not (C == 0)) andalso (al_mod(C, 8) == 0)) of
+            case (is_number(C) andalso
+                (not is_float(C)) andalso
+                (not (C == 0)) andalso
+                (al_truthy(Fxp) orelse (not (C == 8))) andalso
+                (al_mod(C, 8) == 0)) of
                 true -> [W, ['imm-i', al_div(C, 8)], nil];
                 false -> nil
             end;
@@ -5015,7 +5022,7 @@ xa_air_l_r1w_sm_pair(Av, Ac, P, Fx, Rt0, Nc, Sar3m, Cm, OkCm) ->
                     true -> 0;
                     false -> al_div(C_1, 8)
                 end,
-                case (C_1 =:= nil orelse C_1 =:= []) of
+                case ((C_1 =:= nil orelse C_1 =:= []) orelse ((not al_truthy(Fxp)) andalso (C_1 == 8))) of
                     true -> nil;
                     false -> case ((C8 >= -2147483648) andalso (C8 =< 2147483647)) of
                         true -> [W, ['imm-i', C8], Kn];

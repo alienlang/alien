@@ -4864,14 +4864,35 @@ fn xa_air_rt_w2p_pool_g_14() -> Val {
         sym("->"),
         None,
         vec![
-            sym("$x9"),
+            sym("$x8"),
             vec![
                 sym("save_buf"),
                 vec![sym("ptr->i64"), vec![sym("alloca"), 3088]],
                 sym("jn"),
-                vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("job")], 8]
+                vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("job")], 8],
+                sym("slim"),
+                vec![sym("tc-load"), sym("stack-limit")],
+                sym("can_steal"),
+                vec![
+                    sym("if"),
+                    vec![
+                        sym("or"),
+                        vec![sym("=="), sym("slim"), 0],
+                        vec![
+                            sym("and"),
+                            vec![sym("u<="), sym("slim"), -8193],
+                            vec![sym("u>"), vec![sym("fp-get")], vec![sym("+"), sym("slim"), 8192]]
+                        ]
+                    ],
+                    1,
+                    0
+                ]
             ],
-            vec![sym("call-void"), "rt_w2p_pool_enter_steal", sym("save_buf"), 0],
+            vec![
+                sym("$x12"),
+                sym("can_steal"),
+                vec![sym("call-void"), "rt_w2p_pool_enter_steal", sym("save_buf"), 0]
+            ],
             vec![
                 sym("store-rel"),
                 sym("i64"),
@@ -4909,15 +4930,22 @@ fn xa_air_rt_w2p_pool_g_14() -> Val {
                 0,
                 0
             ],
-            vec![sym("call-void"), "rt_w2p_pool_grow", vec![sym("-"), sym("jn"), 1]],
             vec![
-                sym("while"),
-                vec![sym("=="), 1, 1],
+                sym("$x12"),
+                sym("can_steal"),
                 vec![
-                    sym("$x9"),
-                    vec![sym("idx"), vec![sym("xadd"), sym("i64"), vec![sym("i64->ptr"), sym("job")], 16, 1]],
-                    vec![sym("if"), vec![sym("u>="), sym("idx"), sym("jn")], vec![sym("break")]],
-                    vec![sym("call-void"), "rt_pool_exec_task", sym("job"), sym("idx")]
+                    sym("progn"),
+                    vec![sym("call-void"), "rt_w2p_pool_grow", vec![sym("-"), sym("jn"), 1]],
+                    vec![
+                        sym("while"),
+                        vec![sym("=="), 1, 1],
+                        vec![
+                            sym("$x9"),
+                            vec![sym("idx"), vec![sym("xadd"), sym("i64"), vec![sym("i64->ptr"), sym("job")], 16, 1]],
+                            vec![sym("if"), vec![sym("u>="), sym("idx"), sym("jn")], vec![sym("break")]],
+                            vec![sym("call-void"), "rt_pool_exec_task", sym("job"), sym("idx")]
+                        ]
+                    ]
                 ]
             ],
             vec![
@@ -4974,7 +5002,11 @@ fn xa_air_rt_w2p_pool_g_14() -> Val {
                 0,
                 0
             ],
-            vec![sym("call-void"), "rt_w2p_pool_exit_steal", sym("save_buf")]
+            vec![
+                sym("$x12"),
+                sym("can_steal"),
+                vec![sym("call-void"), "rt_w2p_pool_exit_steal", sym("save_buf")]
+            ]
         ]
     ], vec![sym("routine"), "rt_b_pmap", vec![vec![sym("fn"), sym("val")], vec![sym("xs"), sym("val")]], sym("->"), vec![sym("val")], vec![
         sym("if"),

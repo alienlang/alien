@@ -7328,14 +7328,39 @@ template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
     al_sym("->"),
     nullptr,
     sexp(
-      al_sym("$x9"),
+      al_sym("$x8"),
       sexp(
         al_sym("save_buf"),
         sexp(al_sym("ptr->i64"), sexp(al_sym("alloca"), int64_t{3088})),
         al_sym("jn"),
-        sexp(al_sym("load"), al_sym("i64"), sexp(al_sym("i64->ptr"), al_sym("job")), int64_t{8})
+        sexp(al_sym("load"), al_sym("i64"), sexp(al_sym("i64->ptr"), al_sym("job")), int64_t{8}),
+        al_sym("slim"),
+        sexp(al_sym("tc-load"), al_sym("stack-limit")),
+        al_sym("can_steal"),
+        sexp(
+          al_sym("if"),
+          sexp(
+            al_sym("or"),
+            sexp(al_sym("=="), al_sym("slim"), int64_t{0}),
+            sexp(
+              al_sym("and"),
+              sexp(al_sym("u<="), al_sym("slim"), int64_t{-8193}),
+              sexp(
+                al_sym("u>"),
+                sexp(al_sym("fp-get")),
+                sexp(al_sym("+"), al_sym("slim"), int64_t{8192})
+              )
+            )
+          ),
+          int64_t{1},
+          int64_t{0}
+        )
       ),
-      sexp(al_sym("call-void"), "rt_w2p_pool_enter_steal", al_sym("save_buf"), int64_t{0}),
+      sexp(
+        al_sym("$x12"),
+        al_sym("can_steal"),
+        sexp(al_sym("call-void"), "rt_w2p_pool_enter_steal", al_sym("save_buf"), int64_t{0})
+      ),
       sexp(
         al_sym("store-rel"),
         al_sym("i64"),
@@ -7380,31 +7405,38 @@ template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
         int64_t{0}
       ),
       sexp(
-        al_sym("call-void"),
-        "rt_w2p_pool_grow",
-        sexp(al_sym("-"), al_sym("jn"), int64_t{1})
-      ),
-      sexp(
-        al_sym("while"),
-        sexp(al_sym("=="), int64_t{1}, int64_t{1}),
+        al_sym("$x12"),
+        al_sym("can_steal"),
         sexp(
-          al_sym("$x9"),
+          al_sym("progn"),
           sexp(
-            al_sym("idx"),
+            al_sym("call-void"),
+            "rt_w2p_pool_grow",
+            sexp(al_sym("-"), al_sym("jn"), int64_t{1})
+          ),
+          sexp(
+            al_sym("while"),
+            sexp(al_sym("=="), int64_t{1}, int64_t{1}),
             sexp(
-              al_sym("xadd"),
-              al_sym("i64"),
-              sexp(al_sym("i64->ptr"), al_sym("job")),
-              int64_t{16},
-              int64_t{1}
+              al_sym("$x9"),
+              sexp(
+                al_sym("idx"),
+                sexp(
+                  al_sym("xadd"),
+                  al_sym("i64"),
+                  sexp(al_sym("i64->ptr"), al_sym("job")),
+                  int64_t{16},
+                  int64_t{1}
+                )
+              ),
+              sexp(
+                al_sym("if"),
+                sexp(al_sym("u>="), al_sym("idx"), al_sym("jn")),
+                sexp(al_sym("break"))
+              ),
+              sexp(al_sym("call-void"), "rt_pool_exec_task", al_sym("job"), al_sym("idx"))
             )
-          ),
-          sexp(
-            al_sym("if"),
-            sexp(al_sym("u>="), al_sym("idx"), al_sym("jn")),
-            sexp(al_sym("break"))
-          ),
-          sexp(al_sym("call-void"), "rt_pool_exec_task", al_sym("job"), al_sym("idx"))
+          )
         )
       ),
       sexp(
@@ -7473,7 +7505,11 @@ template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
         int64_t{0},
         int64_t{0}
       ),
-      sexp(al_sym("call-void"), "rt_w2p_pool_exit_steal", al_sym("save_buf"))
+      sexp(
+        al_sym("$x12"),
+        al_sym("can_steal"),
+        sexp(al_sym("call-void"), "rt_w2p_pool_exit_steal", al_sym("save_buf"))
+      )
     )
   ), sexp(al_sym("routine"), "rt_b_pmap", sexp(sexp(al_sym("fn"), al_sym("val")), sexp(al_sym("xs"), al_sym("val"))), al_sym("->"), sexp(al_sym("val")), sexp(
     al_sym("if"),

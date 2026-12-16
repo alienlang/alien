@@ -4305,7 +4305,7 @@ inline std::string al_string_downcase(std::string s) {
   const auto rbl = al_if((al_truthy(rp) && (xa_list_len(plan) > int64_t{4})), [&]() { return al_nth(int64_t{4}, plan); }, [&]() { return nullptr; });
   const auto fm = al_put(AlMap{}, xa_air_fn_name(lfn), al_list(flbl, ""));
   const auto dm0 = [&]() -> AlVal {
-    if (al_is_pair(rbl)) {
+    if (al_is_map(rbl) && (al_len(rbl) > int64_t{0})) {
       return al_put(AlMap{}, al_sym("xa-leaf-clone-ctx"), std::vector<AlVal>{
         al_sym("leaf-ctx"),
         c_sym,
@@ -4539,19 +4539,19 @@ inline std::string al_string_downcase(std::string s) {
       const auto mdata = xa_be_leaf_idx_mod_data(idx);
       const auto ro = xa_be_leaf_md_ro(mdata);
       const auto ro_names = xa_be_leaf_fn_ro_lbls(lfn, mdata);
-      const auto ro_err_lbls = xa_be_leaf_ro_err_mir_lbls(lfn, xa_be_leaf_wits_ro_err_blks(wits));
+      const auto ro_err_blks = xa_be_leaf_wits_ro_err_blks(wits);
       const auto fplan0 = std::vector<AlVal>{
         al_sym("leaf-c-abi"),
         cls_list,
         tags,
         al_if(al_is_null(td), [&]() { return xa_tgt_lookup("aarch64-linux"); }, [&]() { return td; }),
       };
-      const auto fplan = al_if((al_is_pair(ro_names) || al_is_pair(ro_err_lbls)), [&]() { return al_list(al_sym("plan-ro"), fplan0, ro_names, ro, ro_err_lbls); }, [&]() { return fplan0; });
+      const auto fplan = al_if((al_is_pair(ro_names) || al_is_map(ro_err_blks)), [&]() { return al_list(al_sym("plan-ro"), fplan0, ro_names, ro, ro_err_blks); }, [&]() { return fplan0; });
       const auto plan = [&]() -> AlVal {
         if (al_truthy(has_stk_p)) {
           return fplan;
-        } else if (al_is_pair(ro_names) || al_is_pair(ro_err_lbls)) {
-          return al_list(al_sym("plan-ro"), nullptr, ro_names, ro, ro_err_lbls);
+        } else if (al_is_pair(ro_names) || al_is_map(ro_err_blks)) {
+          return al_list(al_sym("plan-ro"), nullptr, ro_names, ro, ro_err_blks);
         } else {
           return nullptr;
         }

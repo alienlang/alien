@@ -147,7 +147,7 @@
           (old_vals ptr (i64->ptr (+ ht (shl cap 3))))
           (old_keys ptr (i64->ptr ht))
           ($x2 ncap 0 nt 0 nt_mmap 0))
-        (if (== cap 32)
+        (if (and (== cap 32) (!= (load i64 stp 104) 0))
           (progn ($x10 ncap 512 nt (load i64 stp 104)) (call-void "rt_w2p_zero_qwords" nt 4096))
           ($x8
             (ncap0
@@ -577,11 +577,34 @@
                         (memcpy (i64->ptr (+ msg2 48)) (i64->ptr vobj) vtotb)
                         ($x3 mp 16 (+ 24 vtotb) 24 (or vtg -9223372036854775808) 32 vtotb 40 0)
                         (ret msg2 0))))))))))
+      (let ((slim i64 (tc-load stack-limit)))
+        (if (or (== slim 0) (and (u<= slim -20481) (u> (fp-get) (+ slim 20480))))
+          (tailcall "rt_w2p_xf_pack_graph_big" v allow_small)
+          (tailcall "rt_w2p_xf_pack_graph_small" v allow_small))))
+    (routine "rt_w2p_xf_pack_graph_big" ((v val) (allow_small i64))
+      ->
+      (i64 i64)
+      (attrs noguard)
       (let*
-        (($x2 st (ptr->i64 (alloca 120)) sbuf (ptr->i64 (alloca 4096)) sht0 (ptr->i64 (alloca 512)) sht1 (ptr->i64 (alloca 8192)) sref (ptr->i64 (alloca 256))) (stp ptr (i64->ptr st))
-          ($x2 root 0 scan 0))
+        (($x2 st (ptr->i64 (alloca 120)) sbuf (ptr->i64 (alloca 4096)) sht0 (ptr->i64 (alloca 512)) sht1 (ptr->i64 (alloca 8192)) sref (ptr->i64 (alloca 256)))
+          (stp ptr (i64->ptr st)))
         ($x3 stp 0 sbuf 8 4096 16 0 24 sht0 32 32 40 0 48 0 56 0 64 0 72 sref 80 32 88 0 96 0 104 sht1 112 0)
-        (call-void "rt_w2p_zero_qwords" sht0 256)
+        (let-mv ((msg i64) (status i64)) (call "rt_w2p_xf_pack_graph_run" v allow_small st) (ret msg status))))
+    (routine "rt_w2p_xf_pack_graph_small" ((v val) (allow_small i64))
+      ->
+      (i64 i64)
+      (attrs noguard)
+      (let*
+        (($x2 st (ptr->i64 (alloca 120)) sbuf (ptr->i64 (alloca 1024)) sht0 (ptr->i64 (alloca 512)) sref (ptr->i64 (alloca 256)))
+          (stp ptr (i64->ptr st)))
+        ($x3 stp 0 sbuf 8 1024 16 0 24 sht0 32 32 40 0 48 0 56 0 64 0 72 sref 80 32 88 0 96 0 104 0 112 0)
+        (let-mv ((msg i64) (status i64)) (call "rt_w2p_xf_pack_graph_run" v allow_small st) (ret msg status))))
+    (routine "rt_w2p_xf_pack_graph_run" ((v val) ($x7 allow_small st))
+      ->
+      (i64 i64)
+      (attrs noguard)
+      (let* (($x2 root 0 scan 0))
+        (call-void "rt_w2p_zero_qwords" ($x6 st 24) 256)
         (set! root (call "rt_w2p_xf_val" st (val->i64 v)))
         (while
           (and (== ($x6 st 48) 0) (u< scan ($x6 st 16)))

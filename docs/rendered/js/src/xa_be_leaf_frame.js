@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 187 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 184 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -74,29 +74,6 @@ function xaBeLeafMergeRoBail(xs, isa, bail, roBail, acc) {
     const ins1 = ((!pairp(ins)) ? ins : (al_equal(isa, "x86-64") ? (((al_equal(op, 7n) || al_equal(op, 8n)) && al_equal(nth(1n, ins), roBail)) ? [op, bail] : (((al_equal(op, 5n) || al_equal(op, 6n)) && al_equal(nth(2n, ins), roBail)) ? [op, nth(1n, ins), bail] : ins)) : ((al_eq(op, sym("b")) && al_equal(nth(1n, ins), roBail)) ? [sym("b"), bail] : ((al_truthy(xaBeX64LeafInP(op, [sym("bcond"), sym("cbz"), sym("cbnz")])) &&
       al_equal(nth(2n, ins), roBail)) ? [op, nth(1n, ins), bail] : ((al_truthy(xaBeX64LeafInP(op, [sym("tbz"), sym("tbnz")])) && al_equal(nth(3n, ins), roBail)) ? [op, nth(1n, ins), nth(2n, ins), bail] : ins)))));
     return xaBeLeafMergeRoBail(tail(xs), isa, bail, roBail, cons(ins1, acc));
-  }
-}
-
-/** Map AIR `R8e` block names in `blks` to their reserved MIR block label ids (`1 + bid` on fresh `(xa-cmod-new)`). */
-function xaBeLeafRoErrMirLbls(lfn, blks) {
-  if ((!mapp(blks))) {
-    return null;
-  } else {
-    const bs = xaAirFnBlocks(lfn);
-    const m = xaBeLeafRoErrMirLoop(bs, 0n, blks, new Map());
-    if ((al_len(m) > 0n)) {
-      return cons(xaAirVNblks(bs), m);
-    } else {
-      return null;
-    }
-  }
-}
-
-function xaBeLeafRoErrMirLoop(bs, i, blks, acc) {
-  if ((i >= xaAirVNblks(bs))) {
-    return acc;
-  } else {
-    return xaBeLeafRoErrMirLoop(bs, al_wrap((i + 1n)), blks, (blks.has(xaAirBlkName(xaAirVBlkAt(bs, i))) ? mapPut(acc, al_wrap((1n + i)), true) : acc));
   }
 }
 
@@ -238,7 +215,7 @@ function xaBeLeafNojtJinfo(nojt, ji) {
   }
 }
 
-/** The clone context `#(leaf-ctx c-sym bail-lbl plan [ro-bail-lbl ro-lbls])` carried by data-map, or nil outside a clone compile. */
+/** The clone context `#(leaf-ctx c-sym bail-lbl plan [ro-bail-lbl ro-err-blks])` carried by data-map, or nil outside a clone compile. */
 function xaBeLeafCtxOf(dataMap) {
   if ((mapp(dataMap) && dataMap.has(sym("xa-leaf-clone-ctx")))) {
     const c = (dataMap.get(sym("xa-leaf-clone-ctx")) ?? null);
@@ -255,49 +232,32 @@ function xaBeLeafCtxOf(dataMap) {
   }
 }
 
-/** Nearest preceding reserved block label in `[1, nblks]` from newest-first code list `xs` (for per-site `R8e`). */
-function xaBeLeafLastLbl(xs, lblOp, nblks) {
-  if ((xs === null)) {
-    return null;
-  } else if ((pairp(head(xs)) &&
-    al_equal(head(head(xs)), lblOp) &&
-    numberp(nth(1n, head(xs))) &&
-    (nth(1n, head(xs)) >= 1n) &&
-    (nth(1n, head(xs)) <= nblks))) {
-    return nth(1n, head(xs));
-  } else {
-    return xaBeLeafLastLbl(tail(xs), lblOp, nblks);
-  }
-}
-
 /**
- * Lower `(trap "leaf_bail")` on x86-64: routes verified per-site `R8e` blocks to `.Lleaf_bail_ro_<c-sym>` and
- * every other bailout to strict `.Lleaf_bail_<c-sym>`, else errors outside a clone context.
+ * Lower `(trap "leaf_bail")` on x86-64: routes verified per-site `R8e` AIR block names to `.Lleaf_bail_ro_<c-sym>`
+ * and every other bailout to strict `.Lleaf_bail_<c-sym>`, else errors outside a clone context.
  */
-function xaBeX64LeafBailLower(dataMap, st) {
+function xaBeX64LeafBailLower(dataMap, bname, st) {
   const c = xaBeLeafCtxOf(dataMap);
   if ((c === null)) {
     throw new Error("x86-64: (trap \"leaf_bail\") lowered outside an explicit internal leaf clone context");
   } else {
-    const rl = ((al_len(c) >= 6n) ? al_vec_ref(c, 5n) : null);
-    const cur = (pairp(rl) ? xaBeLeafLastLbl(head(st), 0n, head(rl)) : null);
-    const tgt = ((al_truthy(cur) && tail(rl).has(cur)) ? al_vec_ref(c, 4n) : al_vec_ref(c, 2n));
+    const rb = ((al_len(c) >= 6n) ? al_vec_ref(c, 5n) : null);
+    const tgt = ((mapp(rb) && stringp(bname) && rb.has(bname)) ? al_vec_ref(c, 4n) : al_vec_ref(c, 2n));
     return xaBeX64Emit([7n, tgt], st);
   }
 }
 
 /**
- * Lower `(trap "leaf_bail")` on AArch64: routes verified per-site `R8e` blocks to `.Lleaf_bail_ro_<c-sym>` and
- * every other bailout to strict `.Lleaf_bail_<c-sym>`, else errors outside a clone context.
+ * Lower `(trap "leaf_bail")` on AArch64: routes verified per-site `R8e` AIR block names to `.Lleaf_bail_ro_<c-sym>`
+ * and every other bailout to strict `.Lleaf_bail_<c-sym>`, else errors outside a clone context.
  */
-function xaBeA64LeafBailLower(dataMap, st) {
+function xaBeA64LeafBailLower(dataMap, bname, st) {
   const c = xaBeLeafCtxOf(dataMap);
   if ((c === null)) {
     throw new Error("aarch64: (trap \"leaf_bail\") lowered outside an explicit internal leaf clone context");
   } else {
-    const rl = ((al_len(c) >= 6n) ? al_vec_ref(c, 5n) : null);
-    const cur = (pairp(rl) ? xaBeLeafLastLbl(head(st), sym("lbl"), head(rl)) : null);
-    const tgt = ((al_truthy(cur) && tail(rl).has(cur)) ? al_vec_ref(c, 4n) : al_vec_ref(c, 2n));
+    const rb = ((al_len(c) >= 6n) ? al_vec_ref(c, 5n) : null);
+    const tgt = ((mapp(rb) && stringp(bname) && rb.has(bname)) ? al_vec_ref(c, 4n) : al_vec_ref(c, 2n));
     return xaBeA64Emit([sym("b"), tgt], st);
   }
 }
@@ -3683,7 +3643,7 @@ function xaBeX64LeafUCompilePlan(lfn, flbl, cSym, raTgt, td, plan) {
   const rbl = ((al_truthy(rp) && (xaListLen(plan) > 4n)) ? nth(4n, plan) : null);
   const fm = mapPut(new Map(), xaAirFnName(lfn), [flbl, ""]);
   const dm0 = (
-    pairp(rbl)
+    (mapp(rbl) && (al_len(rbl) > 0n))
       ? mapPut(new Map(), sym("xa-leaf-clone-ctx"), [sym("leaf-ctx"), cSym, xaBeLeafBailLbl(cSym), p0, (".Lleaf_bail_ro_" + cSym), rbl])
       : xaBeLeafCtxDataMap(cSym, p0)
   );
@@ -3868,7 +3828,7 @@ function xaBeX64LeafUCloneCheckedEx(irH, flbl, cSym, fixr, win64P, csP, memP, sp
         null,
         -4096n,
         fhi0,
-        null,
+        win64P,
         true,
         memP,
         0n,
@@ -3989,9 +3949,9 @@ function xaBeX64LeafUTryOptU(d, flbl, idx, td, untagP, pu) {
           const mdata = xaBeLeafIdxModData(idx);
           const ro = xaBeLeafMdRo(mdata);
           const roNames = xaBeLeafFnRoLbls(lfn, mdata);
-          const roErrLbls = xaBeLeafRoErrMirLbls(lfn, xaBeLeafWitsRoErrBlks(wits));
+          const roErrBlks = xaBeLeafWitsRoErrBlks(wits);
           const plan0 = (al_truthy(hasStkP) ? [sym("leaf-c-abi"), clsList, tags, td0] : null);
-          const plan = ((pairp(roNames) || pairp(roErrLbls)) ? [sym("plan-ro"), plan0, roNames, ro, roErrLbls] : plan0);
+          const plan = ((pairp(roNames) || mapp(roErrBlks)) ? [sym("plan-ro"), plan0, roNames, ro, roErrBlks] : plan0);
           const eps = xaBeLeafEntryParams(params, tags);
           const fixr = (
             al_truthy(hasStkP)

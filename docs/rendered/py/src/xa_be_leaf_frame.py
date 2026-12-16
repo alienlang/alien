@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 187 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 184 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -63,28 +63,6 @@ def xa_be_leaf_merge_ro_bail(xs, isa, bail, ro_bail, acc):
             al_equal(nth(2, ins), ro_bail)) else ([op, nth(1, ins), nth(2, ins), bail] if (al_truthy(xa_be_x64_leaf_in_p(op, [sym("tbz"), sym("tbnz")])) and
             al_equal(nth(3, ins), ro_bail)) else ins)))))
         return xa_be_leaf_merge_ro_bail(tail(xs), isa, bail, ro_bail, cons(ins1, acc))
-
-# Map AIR `R8e` block names in `blks` to their reserved MIR block label ids (`1 + bid` on fresh `(xa-cmod-new)`).
-def xa_be_leaf_ro_err_mir_lbls(lfn, blks):
-    if (not mapp(blks)):
-        return None
-    else:
-        bs = xa_air_fn_blocks(lfn)
-        m = xa_be_leaf_ro_err_mir_loop(bs, 0, blks, {})
-        if (al_len(m) > 0):
-            return cons(xa_air_v_nblks(bs), m)
-        else:
-            return None
-
-def xa_be_leaf_ro_err_mir_loop(bs, i, blks, acc):
-    if (i >= xa_air_v_nblks(bs)):
-        return acc
-    else:
-        return xa_be_leaf_ro_err_mir_loop(bs, al_wrap((i + 1)), blks, (
-            map_put(acc, al_wrap((1 + i)), True)
-            if (xa_air_blk_name(xa_air_v_blk_at(bs, i)) in blks)
-            else acc
-        ))
 
 # Local non-dot fast-body symbol of export c-sym.
 def xa_be_leaf_fast_lbl(c_sym):
@@ -200,7 +178,7 @@ def xa_be_leaf_nojt_jinfo(nojt, ji):
     else:
         return ji
 
-# The clone context `#(leaf-ctx c-sym bail-lbl plan [ro-bail-lbl ro-lbls])` carried by data-map, or nil outside a clone compile.
+# The clone context `#(leaf-ctx c-sym bail-lbl plan [ro-bail-lbl ro-err-blks])` carried by data-map, or nil outside a clone compile.
 def xa_be_leaf_ctx_of(data_map):
     if (mapp(data_map) and (sym("xa-leaf-clone-ctx") in data_map)):
         c = data_map.get(sym("xa-leaf-clone-ctx"))
@@ -214,41 +192,26 @@ def xa_be_leaf_ctx_of(data_map):
     else:
         return None
 
-# Nearest preceding reserved block label in `[1, nblks]` from newest-first code list `xs` (for per-site `R8e`).
-def xa_be_leaf_last_lbl(xs, lbl_op, nblks):
-    if (xs is None):
-        return None
-    elif (pairp(head(xs)) and
-        al_equal(head(head(xs)), lbl_op) and
-        numberp(nth(1, head(xs))) and
-        (nth(1, head(xs)) >= 1) and
-        (nth(1, head(xs)) <= nblks)):
-        return nth(1, head(xs))
-    else:
-        return xa_be_leaf_last_lbl(tail(xs), lbl_op, nblks)
-
-# Lower `(trap "leaf_bail")` on x86-64: routes verified per-site `R8e` blocks to `.Lleaf_bail_ro_<c-sym>` and
-# every other bailout to strict `.Lleaf_bail_<c-sym>`, else errors outside a clone context.
-def xa_be_x64_leaf_bail_lower(data_map, st):
+# Lower `(trap "leaf_bail")` on x86-64: routes verified per-site `R8e` AIR block names to `.Lleaf_bail_ro_<c-sym>`
+# and every other bailout to strict `.Lleaf_bail_<c-sym>`, else errors outside a clone context.
+def xa_be_x64_leaf_bail_lower(data_map, bname, st):
     c = xa_be_leaf_ctx_of(data_map)
     if (c is None):
         raise RuntimeError("x86-64: (trap \"leaf_bail\") lowered outside an explicit internal leaf clone context")
     else:
-        rl = (c[5] if (al_len(c) >= 6) else None)
-        cur = (xa_be_leaf_last_lbl(head(st), 0, head(rl)) if pairp(rl) else None)
-        tgt = (c[4] if (al_truthy(cur) and (cur in tail(rl))) else c[2])
+        rb = (c[5] if (al_len(c) >= 6) else None)
+        tgt = (c[4] if (mapp(rb) and stringp(bname) and (bname in rb)) else c[2])
         return xa_be_x64_emit([7, tgt], st)
 
-# Lower `(trap "leaf_bail")` on AArch64: routes verified per-site `R8e` blocks to `.Lleaf_bail_ro_<c-sym>` and
-# every other bailout to strict `.Lleaf_bail_<c-sym>`, else errors outside a clone context.
-def xa_be_a64_leaf_bail_lower(data_map, st):
+# Lower `(trap "leaf_bail")` on AArch64: routes verified per-site `R8e` AIR block names to `.Lleaf_bail_ro_<c-sym>`
+# and every other bailout to strict `.Lleaf_bail_<c-sym>`, else errors outside a clone context.
+def xa_be_a64_leaf_bail_lower(data_map, bname, st):
     c = xa_be_leaf_ctx_of(data_map)
     if (c is None):
         raise RuntimeError("aarch64: (trap \"leaf_bail\") lowered outside an explicit internal leaf clone context")
     else:
-        rl = (c[5] if (al_len(c) >= 6) else None)
-        cur = (xa_be_leaf_last_lbl(head(st), sym("lbl"), head(rl)) if pairp(rl) else None)
-        tgt = (c[4] if (al_truthy(cur) and (cur in tail(rl))) else c[2])
+        rb = (c[5] if (al_len(c) >= 6) else None)
+        tgt = (c[4] if (mapp(rb) and stringp(bname) and (bname in rb)) else c[2])
         return xa_be_a64_emit([sym("b"), tgt], st)
 
 # Per-division identity tags (Section 3.4 (a)-(d); Sol R2-H1). Inside an explicit clone context ONLY, the selector tags
@@ -2666,7 +2629,7 @@ def xa_be_x64_leaf_u_compile_plan(lfn, flbl, c_sym, ra_tgt, td, plan):
     fm = map_put({}, xa_air_fn_name(lfn), [flbl, ""])
     dm0 = (
         map_put({}, sym("xa-leaf-clone-ctx"), [sym("leaf-ctx"), c_sym, xa_be_leaf_bail_lbl(c_sym), p0, (".Lleaf_bail_ro_" + c_sym), rbl])
-        if pairp(rbl)
+        if (mapp(rbl) and (al_len(rbl) > 0))
         else xa_be_leaf_ctx_data_map(c_sym, p0)
     )
     dm = xa_be_leaf_ro_add_dm(dm0, rns, ro)
@@ -2832,7 +2795,7 @@ def xa_be_x64_leaf_u_clone_checked_ex(ir_h, flbl, c_sym, fixr, win64_p, cs_p, me
                 None,
                 -4096,
                 fhi0,
-                None,
+                win64_p,
                 True,
                 mem_p,
                 0,
@@ -2933,7 +2896,7 @@ def xa_be_x64_leaf_u_try_opt_u(d, flbl, idx, td, untag_p, pu):
                                                     (
                                                         lambda ro_names:
                                                             (
-                                                                lambda ro_err_lbls:
+                                                                lambda ro_err_blks:
                                                                     (
                                                                         lambda plan0:
                                                                             (
@@ -2978,12 +2941,12 @@ def xa_be_x64_leaf_u_try_opt_u(d, flbl, idx, td, untag_p, pu):
                                                                                                 ))
                                                                                     )(xa_be_leaf_entry_params(params, tags))
                                                                             )((
-                                                                                    [sym("plan-ro"), plan0, ro_names, ro, ro_err_lbls]
-                                                                                    if (pairp(ro_names) or pairp(ro_err_lbls))
+                                                                                    [sym("plan-ro"), plan0, ro_names, ro, ro_err_blks]
+                                                                                    if (pairp(ro_names) or mapp(ro_err_blks))
                                                                                     else plan0
                                                                                 ))
                                                                     )(([sym("leaf-c-abi"), cls_list, tags, td0] if al_truthy(has_stk_p) else None))
-                                                            )(xa_be_leaf_ro_err_mir_lbls(lfn, xa_be_leaf_wits_ro_err_blks(wits)))
+                                                            )(xa_be_leaf_wits_ro_err_blks(wits))
                                                     )(xa_be_leaf_fn_ro_lbls(lfn, mdata))
                                             )(xa_be_leaf_md_ro(mdata))
                                     )(xa_be_leaf_idx_mod_data(idx))

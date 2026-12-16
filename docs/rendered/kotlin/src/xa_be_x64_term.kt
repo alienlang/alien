@@ -2416,7 +2416,7 @@ fun xaBeX64LowerTerm(bid: Any?, term: Any?, nextBid: Any?, airFn: Any?, ctx: Any
                 return xaBeX64LowerTermCatchRet(args, locMap, vmap, fr, dataMap, st)
             }
             opstr == "trap" -> {
-                return xaBeX64LowerTermTrap(args, airFn, locMap, vmap, fr, dataMap, st)
+                return xaBeX64LowerTermTrap(bid, args, airFn, locMap, vmap, fr, dataMap, st)
             }
             opstr == "unreachable" -> {
                 return xaBeX64EmitTrapCall("rt_err_type", fr, st)
@@ -2557,11 +2557,11 @@ fun xaBeX64LowerTermCatchRet(args: Any?, locMap: Any?, vmap: Any?, fr: Any?, dat
 }
 
 // Lower a `trap` terminator (user `error` w/ argv, typed `i64`-guard trap w/ bad value, or unary rt_err_* trap).
-fun xaBeX64LowerTermTrap(args: Any?, airFn: Any?, locMap: Any?, vmap: Any?, fr: Any?, dataMap: Any?, st: Any?): Any? {
+fun xaBeX64LowerTermTrap(bid: Any?, args: Any?, airFn: Any?, locMap: Any?, vmap: Any?, fr: Any?, dataMap: Any?, st: Any?): Any? {
     val kind = xaAirVOpArg1(args.first).toString()
     when {
         kind == "leaf_bail" -> {
-            return xaBeX64LeafBailLower(dataMap, st)
+            return xaBeX64LeafBailLower(dataMap, xaAirBlkName(xaAirVBlkAt(xaAirFnBlocks(airFn), bid)), st)
         }
         kind == "user" -> {
             val targs = args.second

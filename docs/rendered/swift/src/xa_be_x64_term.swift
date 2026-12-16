@@ -2144,7 +2144,7 @@ func xaBeX64LowerTerm(_ bid: Any?, _ term: Any?, _ nextBid: Any?, _ airFn: Any?,
         } else if opstr == "h.catch-ret" {
             return xaBeX64LowerTermCatchRet(args, locMap, vmap, fr, dataMap, st)
         } else if opstr == "trap" {
-            return xaBeX64LowerTermTrap(args, airFn, locMap, vmap, fr, dataMap, st)
+            return xaBeX64LowerTermTrap(bid, args, airFn, locMap, vmap, fr, dataMap, st)
         } else if opstr == "unreachable" {
             return xaBeX64EmitTrapCall("rt_err_type", fr, st)
         } else {
@@ -2272,10 +2272,10 @@ func xaBeX64LowerTermCatchRet(_ args: Any?, _ locMap: Any?, _ vmap: Any?, _ fr: 
 }
 
 /// Lower a `trap` terminator (user `error` w/ argv, typed `i64`-guard trap w/ bad value, or unary rt_err_* trap).
-func xaBeX64LowerTermTrap(_ args: Any?, _ airFn: Any?, _ locMap: Any?, _ vmap: Any?, _ fr: Any?, _ dataMap: Any?, _ st: Any?) -> Any? {
+func xaBeX64LowerTermTrap(_ bid: Any?, _ args: Any?, _ airFn: Any?, _ locMap: Any?, _ vmap: Any?, _ fr: Any?, _ dataMap: Any?, _ st: Any?) -> Any? {
     let kind = String(xaAirVOpArg1(args.0))
     if kind == "leaf_bail" {
-        return xaBeX64LeafBailLower(dataMap, st)
+        return xaBeX64LeafBailLower(dataMap, xaAirBlkName(xaAirVBlkAt(xaAirFnBlocks(airFn), bid)), st)
     } else if kind == "user" {
         let targs = args.1
         let argc = xaListLen(targs)

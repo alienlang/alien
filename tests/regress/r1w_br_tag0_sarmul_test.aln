@@ -33,9 +33,28 @@
          (o9 (fxor o8 o7)) (o10 (fxor o9 o8)) (o11 (fxor o10 o9)) (o12 (fxor o11 o10)))
     (if (fx= (fxand o12 7) 0) (fxand (fx* o12 62209) 65535) 0)))
 
+;; Regression pins for AArch64 R1 soundness: `(l.and p (i -8))` (`fxand _ -1`) may be elided by the AArch64 peephole,
+;; exposing single-insn `neg-r`/`add-r-lsl`/`sub-r-lsl` arms to `csneg`/speculative `csel` on unproven `val` `b`.
+(def neg-if-fix (b)
+  (cons (if (fixnump b) (fxand (fx* b -1) -1) b) nil))
+
+;; Diamond with `2^k + 1` (`add-r-lsl`) and `1 - 2^k` (`sub-r-lsl`) multipliers under `(fxand _ -1)` before `cons`.
+(def mul3-if-fix (b)
+  (cons (if (fixnump b) (fxand (fx* b 3) -1) 0) nil))
+
+;; Diamond with negative `1 - 2^k` (`sub-r-lsl`) multiplier under `(fxand _ -1)` before `cons`.
+(def mulm3-if-fix (b)
+  (cons (if (fixnump b) (fxand (fx* b -3) -1) 0) nil))
+
+;; Diamond with `2^k + 1` (`5`, `add-r-lsl #2`) multiplier under `(fxand _ -1)` before `cons`.
+(def mul5-if-fix (b)
+  (cons (if (fixnump b) (fxand (fx* b 5) -1) 0) nil))
+
 (def- fill-v ((v !vec) (i i64)) -> !vec
   (if (fx>= i 64) v (fill-v (put v i (fx+ 100 (fx* i 17))) (fx+ i 1))))
 
 (def main ()
   (let ((v (fill-v (vec-make 64 0) 0)))
-    (list (mont-vec-loop v 0 4000 0) (mont-gc-loop v 0 2000 0) (or-dag-check 16 24))))
+    (list (mont-vec-loop v 0 4000 0) (mont-gc-loop v 0 2000 0) (or-dag-check 16 24)
+          (car (neg-if-fix 42)) (car (neg-if-fix "hi"))
+          (car (mul3-if-fix 7)) (car (mulm3-if-fix 7)) (car (mul5-if-fix 7)))))

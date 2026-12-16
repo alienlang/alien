@@ -1999,7 +1999,7 @@ xa_be_a64_lower_term(Bid, Term, NextBid, AirFn, Ctx, St) ->
                                                         xa_be_a64_emit([b, "rt_tail_guard"], _Th3_4)
                                                 end
                                         end;
-                                        false -> xa_be_a64_lower_term_g2(St, Opstr, Args, DataMap, LocMap, Vmap, Fr)
+                                        false -> xa_be_a64_lower_term_g2(St, Bid, AirFn, Opstr, Args, DataMap, LocMap, Vmap, Fr)
                                     end
                                 end
                             end
@@ -2012,7 +2012,7 @@ xa_be_a64_lower_term(Bid, Term, NextBid, AirFn, Ctx, St) ->
 %% Dispatch group 2 of `xa-be-a64-lower-term` covering the `(equal opstr "h.catch-ret")` through `(equal opstr "unreachable")` arms, split out to
 %% respect the function size cap; it also holds the original fallback.
 % local
-xa_be_a64_lower_term_g2(St, Opstr, Args, DataMap, LocMap, Vmap, Fr) ->
+xa_be_a64_lower_term_g2(St, Bid, AirFn, Opstr, Args, DataMap, LocMap, Vmap, Fr) ->
     case (Opstr =:= "h.catch-ret") of
         true -> M = xa_list_len(Args),
         case (M =:= 0) of
@@ -2073,7 +2073,11 @@ xa_be_a64_lower_term_g2(St, Opstr, Args, DataMap, LocMap, Vmap, Fr) ->
         false -> case (Opstr =:= "trap") of
             true -> Kind = xa_be_a64_op_str(xa_air_v_op_arg1(al_car(Args))),
             case (Kind =:= "leaf_bail") of
-                true -> xa_be_a64_leaf_bail_lower(DataMap, St);
+                true -> xa_be_a64_leaf_bail_lower(
+                    DataMap,
+                    xa_air_blk_name(xa_air_v_blk_at(xa_air_fn_blocks(AirFn), Bid)),
+                    St
+                );
                 false -> case (Kind =:= "user") of
                     true -> Targs = al_cdr(Args),
                     Argc = xa_list_len(Targs),

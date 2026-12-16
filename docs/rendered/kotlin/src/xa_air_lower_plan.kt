@@ -5652,7 +5652,7 @@ private fun xaAirLR1wCntB(blocks: Any?, b: Any?, nb: Any?, watch: Any?, cnt: Any
     }
 }
 
-// Collect vars with any use outside `xa-air-l-r1w-clears-p` (or in a terminator) across `blocks[b..nb)`.
+// Collect vars with any use outside surviving `xa-air-l-r1w-clears-p` (excluding `l.and _ -8`, which A64 peephole may elide) or in a terminator.
 private fun xaAirLR1wNcI(`is`: Any?, j: Any?, n: Any?, nc: Any?): Any? {
     if (j >= n) {
         return nc
@@ -5662,7 +5662,14 @@ private fun xaAirLR1wNcI(`is`: Any?, j: Any?, n: Any?, nc: Any?): Any? {
             `is`,
             j + 1L,
             n,
-            if (xaAirLR1wClearsP(ins) != null) nc else xaAirLR1wCntOps(xaAirInstArgs(ins), null, nc)
+            run {
+                if (xaAirLR1wClearsP(ins) != null &&
+                    !(xaAirInstOp(ins).toString() == "l.and" && xaAirVOpArg1(nth(1L, xaAirInstArgs(ins))) == -8L)) {
+                    nc
+                } else {
+                    xaAirLR1wCntOps(xaAirInstArgs(ins), null, nc)
+                }
+            }
         )
     }
 }
@@ -5684,16 +5691,17 @@ private fun xaAirLR1wNcB(blocks: Any?, b: Any?, nb: Any?, nc: Any?): Any? {
     }
 }
 
-// If `av` is `(var sr)` (`sr -> w` in `sar3m`, `w` in `fx` or `rt0`+clear-only `p`) and `ac` is `8*c`, return `(list w new-c k)`.
+// If `av` is `(var sr)` (`sr -> w` in `sar3m`, `w` in `fx` or `rt0`+clear-only `p`) and `ac` is `8*c` (`c != 1` for `rt0`-only), return `(list w new-c k)`.
 private fun xaAirLR1wSmPair(av: Any?, ac: Any?, p: Any?, fx_2: Any?, rt0: Any?, nc: Any?, sar3m: Any?, cm: Any?, okCm: Any?): Any? {
     val w = if (xaAirVOpTag(av) == "var") sar3m[xaAirVOpArg1(av)] else null
+    val fxp = (w != null && fx_2.containsKey(w))
     when {
-        (w == null || !(fx_2.containsKey(w) || (rt0.containsKey(w) && !nc.containsKey(p)))) -> {
+        (w == null || !(fxp != null || (rt0.containsKey(w) && !nc.containsKey(p)))) -> {
             return null
         }
         xaAirVOpTag(ac) == "imm-i" -> {
             val c = xaAirVOpArg1(ac)
-            if (numberp(c) && !f64p(c) && !(c == 0L) && (c % 8L) == 0L) {
+            if (numberp(c) && !f64p(c) && !(c == 0L) && (fxp != null || !(c == 8L)) && (c % 8L) == 0L) {
                 return listOf(w, listOf("imm-i", c / 8L), null)
             } else {
                 return null
@@ -5704,7 +5712,7 @@ private fun xaAirLR1wSmPair(av: Any?, ac: Any?, p: Any?, fx_2: Any?, rt0: Any?, 
             val c = if (kn == w) null else cm[kn]
             val c8 = if (c == null) 0L else c / 8L
             when {
-                c == null -> {
+                (c == null || (!(fxp != null) && c == 8L)) -> {
                     return null
                 }
                 (c8 >= -2147483648L && c8 <= 2147483647L) -> {

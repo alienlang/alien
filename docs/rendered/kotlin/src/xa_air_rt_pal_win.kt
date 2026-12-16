@@ -1498,10 +1498,9 @@ private fun xaAirRtPalWinProcessAndThreads(): Any? {
                         listOf("v", "i64", listOf("load", "i64", "lo", 0L)),
                         listOf("h", "i64", listOf("load", "i64", "hi", 0L))
                     ),
-                    listOf("if", listOf("==", "v", 0L), listOf("ret", 0L)),
                     listOf(
                         "if",
-                        listOf("u>", "h", "v"),
+                        listOf("and", listOf("!=", "v", 0L), listOf("u>", "h", "v")),
                         listOf(
                             "let",
                             listOf(listOf("sz", "i64", listOf("-", "h", "v"))),
@@ -1546,19 +1545,15 @@ private fun xaAirRtPalWinProcessAndThreads(): Any? {
                         listOf("v", "i64", listOf("load", "i64", "lo", 0L)),
                         listOf("h", "i64", listOf("load", "i64", "hi", 0L))
                     ),
-                    listOf("if", listOf("==", "v", 0L), listOf("ret", 0L)),
                     listOf(
                         "if",
-                        listOf("u>", "h", "v"),
+                        listOf("and", listOf("!=", "v", 0L), listOf("u>", "h", "v")),
                         listOf(
-                            "let*",
-                            listOf(
-                                listOf("sz", "i64", listOf("-", "h", "v")),
-                                listOf("top", "i64", listOf("if", listOf("u<=", "h", -4097L), listOf("+", "h", 4096L), -1L))
-                            ),
+                            "let",
+                            listOf(listOf("sz", "i64", listOf("-", "h", "v"))),
                             listOf(
                                 "if",
-                                listOf("and", listOf("u>", "fp", "v"), listOf("u<", "fp", "top")),
+                                listOf("and", listOf("u>", "fp", "v"), listOf("u<", "fp", "h")),
                                 listOf(
                                     "progn",
                                     listOf("if", listOf("u>=", "sz", 131072L), listOf("ret", listOf("+", "v", 65536L))),
@@ -3763,6 +3758,66 @@ private fun xaAirRtPalWinShutdownAndError(): Any? {
         ),
         listOf(
             "routine",
+            "rt_lib_thread_trim",
+            null,
+            "->",
+            listOf("i64"),
+            listOf("attrs", "noguard", "no-tc"),
+            listOf(
+                "if",
+                listOf(
+                    "!=",
+                    listOf("load-acq", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_lib_init_state")), 0L),
+                    1L
+                ),
+                listOf("ret", -1L)
+            ),
+            listOf("call-void", "rt_lib_lock_acquire"),
+            listOf(
+                "let",
+                listOf(listOf("res", "i64", -1L)),
+                listOf(
+                    "if",
+                    listOf(
+                        "==",
+                        listOf("load-acq", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_lib_init_state")), 0L),
+                        1L
+                    ),
+                    listOf(
+                        "let",
+                        listOf(
+                            listOf(
+                                "tc",
+                                "i64",
+                                listOf(
+                                    "call-ext-raw",
+                                    "TlsGetValue",
+                                    0L,
+                                    listOf("load", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_lib_tc_key")), 0L)
+                                )
+                            )
+                        ),
+                        listOf(
+                            "if",
+                            listOf(
+                                "or",
+                                listOf("==", "tc", 0L),
+                                listOf(
+                                    "and",
+                                    listOf("==", listOf("load", "i64", listOf("i64->ptr", listOf("+", "tc", 70040L)), 0L), 0L),
+                                    listOf("==", listOf("load", "i64", listOf("i64->ptr", listOf("+", "tc", 70072L)), 0L), 0L)
+                                )
+                            ),
+                            listOf("set!", "res", 0L)
+                        )
+                    )
+                ),
+                listOf("call-void", "rt_lib_lock_release"),
+                listOf("ret", "res")
+            )
+        ),
+        listOf(
+            "routine",
             "rt_lib_shutdown",
             null,
             "->",
@@ -3973,6 +4028,15 @@ fun xaAirRtPalDarwinReuseRoutines(): Any? {
                 ),
                 listOf(
                     "portable",
+                    listOf(
+                        "if",
+                        listOf(
+                            "!=",
+                            listOf("load", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_opt_sbworker")), 0L),
+                            0L
+                        ),
+                        listOf("ret", 0L)
+                    ),
                     listOf(
                         "let*",
                         listOf(
@@ -4411,6 +4475,7 @@ fun xaAirRtPalLibTrimRoutines(): Any? {
                 listOf("wasm32", listOf("ret", 0L)),
                 listOf(
                     "portable",
+                    listOf("call-void", "rt_lib_lock_acquire"),
                     listOf(
                         "if",
                         listOf(
@@ -4418,7 +4483,7 @@ fun xaAirRtPalLibTrimRoutines(): Any? {
                             listOf("load-acq", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_lib_init_state")), 0L),
                             1L
                         ),
-                        listOf("ret", -1L)
+                        listOf("progn", listOf("call-void", "rt_lib_lock_release"), listOf("ret", -1L))
                     ),
                     listOf(
                         "let*",
@@ -4430,7 +4495,11 @@ fun xaAirRtPalLibTrimRoutines(): Any? {
                             ),
                             listOf("tc", "i64", listOf("call-ext-raw", "pthread_getspecific", 0L, "key"))
                         ),
-                        listOf("if", listOf("==", "tc", 0L), listOf("ret", 0L)),
+                        listOf(
+                            "if",
+                            listOf("==", "tc", 0L),
+                            listOf("progn", listOf("call-void", "rt_lib_lock_release"), listOf("ret", 0L))
+                        ),
                         listOf(
                             "if",
                             listOf(
@@ -4438,37 +4507,41 @@ fun xaAirRtPalLibTrimRoutines(): Any? {
                                 listOf("!=", listOf("load", "i64", listOf("i64->ptr", listOf("+", "tc", 70040L)), 0L), 0L),
                                 listOf("!=", listOf("load", "i64", listOf("i64->ptr", listOf("+", "tc", 70072L)), 0L), 0L)
                             ),
-                            listOf("ret", -1L)
+                            listOf("progn", listOf("call-void", "rt_lib_lock_release"), listOf("ret", -1L))
                         ),
                         listOf(
-                            "let*",
+                            "let",
+                            listOf(listOf("hp", "i64", listOf("load", "i64", listOf("i64->ptr", listOf("+", "tc", 70016L)), 0L))),
+                            listOf("call-void", "rt_lib_lock_release"),
                             listOf(
-                                listOf("hp", "i64", listOf("load", "i64", listOf("i64->ptr", listOf("+", "tc", 70016L)), 0L)),
+                                "let",
                                 listOf(
-                                    "advised",
-                                    "i64",
-                                    listOf("call", "rt_lib_trim_tc_unused", "tc", "hp", 1048576L, 1048576L)
-                                )
-                            ),
-                            listOf(
-                                "impl",
-                                listOf(
-                                    "apple",
                                     listOf(
-                                        "let",
+                                        "advised",
+                                        "i64",
+                                        listOf("call", "rt_lib_trim_tc_unused", "tc", "hp", 1048576L, 1048576L)
+                                    )
+                                ),
+                                listOf(
+                                    "impl",
+                                    listOf(
+                                        "apple",
                                         listOf(
-                                            listOf("rlo", "i64", listOf("load", "i64", listOf("i64->ptr", listOf("+", "tc", 73776L)), 0L)),
-                                            listOf("shl", "i64", listOf("load", "i64", listOf("i64->ptr", listOf("+", "tc", 70024L)), 0L))
-                                        ),
-                                        listOf(
-                                            "if",
-                                            listOf("and", listOf("!=", "rlo", 0L), listOf("u>=", "rlo", "hp"), listOf("u<", "rlo", "shl")),
-                                            listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 70024L)), 0L, "rlo")
+                                            "let",
+                                            listOf(
+                                                listOf("rlo", "i64", listOf("load", "i64", listOf("i64->ptr", listOf("+", "tc", 73776L)), 0L)),
+                                                listOf("shl", "i64", listOf("load", "i64", listOf("i64->ptr", listOf("+", "tc", 70024L)), 0L))
+                                            ),
+                                            listOf(
+                                                "if",
+                                                listOf("and", listOf("!=", "rlo", 0L), listOf("u>=", "rlo", "hp"), listOf("u<", "rlo", "shl")),
+                                                listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 70024L)), 0L, "rlo")
+                                            )
                                         )
                                     )
-                                )
-                            ),
-                            listOf("ret", "advised")
+                                ),
+                                listOf("ret", "advised")
+                            )
                         )
                     )
                 )

@@ -3945,8 +3945,11 @@ fun xaAcrCompileX64ObjTdFpc(forms: Any?, td: Any?, o2P: Any?, preemptP: Any?, li
                 val cbs = xaFfiCollectCallbacks(cmod0b)
                 val hasFfi = (exps != null || exts != null || cbs != null)
                 val extraRoots = xaAppendFast(
-                    if (libP != null) xaFfiEbRtRoots() else null,
-                    xaAppendFast(uRefs, xaObjRtRootsFor(cmod0c, libP, hasFfi, bcloFlbls))
+                    if (pairp(exps)) listOf("rt_lib_exit_maybe_trim") else null,
+                    xaAppendFast(
+                        if (libP != null) xaFfiEbRtRoots() else null,
+                        xaAppendFast(uRefs, xaObjRtRootsFor(cmod0c, libP, hasFfi, bcloFlbls))
+                    )
                 )
                 val rtPr = xaAirRtShakenModAndLblMapOpts(td1, null, extraRoots, null)
                 val rtMod = rtPr.first
