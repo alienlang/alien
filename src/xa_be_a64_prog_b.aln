@@ -1226,6 +1226,7 @@
             (cons (list "TEXT_REL_A64_JUMP26" (+ pos 4) sym) rels)))))
 
 ;; Encode AArch64 code forms into XAO1 `.text` chunks, collecting string symbol defs and CALL26/JUMP26/ADR21 relocs.
+;; Emits AArch64 `nop` (`0xd503201f`) padding for `align8`/`align16`/`align32` matching Pass-1 layout offsets.
 (def xa-be-a64-enc-text-xao-loop (forms pos tbl chs defs rels)
   (if (null forms)
     (list pos (reverse chs) (reverse defs) (reverse rels))
@@ -1236,7 +1237,17 @@
         ((eq op 'lbl)
          (let ((nm (nth 1 ins)))
            (xa-be-a64-enc-text-xao-loop rem pos tbl chs
-             (if (stringp nm) (cons (cons nm pos) defs) defs) rels)))
+             (if (stringp nm)
+               (let ((info (get tbl nm)))
+                 (cons (cons nm (if (pairp info) (car info) pos)) defs))
+               defs)
+             rels)))
+        ((or (eq op 'align8) (eq op 'align16) (eq op 'align32))
+         (let ((pad (xa-be-a64-align-pad pos (cond ((eq op 'align32) 32) ((eq op 'align16) 16) (t 8)))))
+           (if (not (fx= (fxand pad 3) 0))
+             (error (cat "Unaligned AArch64 XAO1 code alignment pad: " (str pad)))
+             (xa-be-a64-enc-text-xao-loop rem (fx+ pos pad) tbl
+               (xa-be-a64-push-nops-enc (fxshr pad 2) chs) defs rels))))
         ((and (eq op 'bl) (not (has tbl (nth 1 ins))))
          (xa-be-a64-enc-text-xao-loop rem (+ pos 4) tbl
            (cons (xa-pk-u32 2483027968) chs) defs
@@ -1880,12 +1891,12 @@
 
 ;; Emit once-per-object `-O1`/`-O2` shared AArch64 export-c helpers (preserving fast 4-slot non-reentrant host path).
 (def xa-be-a64-tramp-shared-helpers-o2 (lib-p tgt-desc lse-p)
-  (let* ((specs (xa-be-a64-tramp-tc-specs))
-         (a0 (xa-be-a64-tramp-rest-tc-x9 specs '((lbl "__xa_a64_tramp_tc_rest"))))
-         (a1 (xa-be-a64-tramp-sh-entry-o2 specs lib-p tgt-desc lse-p a0))
-         (a2 (xa-be-a64-tramp-sh-exit-o2 lib-p lse-p a1))
-         (a3 (xa-be-a64-tramp-sh-catch-o2 a2)))
-    (reverse a3)))
+  (let ((specs (xa-be-a64-tramp-tc-specs)))
+    (->> (xa-be-a64-tramp-rest-tc-x9 specs '((lbl "__xa_a64_tramp_tc_rest")))
+      (xa-be-a64-tramp-sh-entry-o2 specs lib-p tgt-desc lse-p)
+      (xa-be-a64-tramp-sh-exit-o2 lib-p lse-p)
+      xa-be-a64-tramp-sh-catch-o2
+      reverse)))
 
 ;; Emit AArch64 fast (4-slot, TC[70040]==TC[70072]==TC[70064]==0) vs reentrant (15-slot) TC entry and catch barrier.
 ;; When `out-p == 'size` (`-Os`), calls `__xa_a64_tramp_enter_os`; when `out-p` is truthy (`-O1`/`-O2`), calls

@@ -1541,7 +1541,7 @@
            (list (car lay) (cdr lay) forms)))))))
 
 ;; Pass-2 encoder converting laid-out code (`code-p = t`) or data (`code-p = nil`) forms into little-endian chunks.
-;; Emits AArch64 `nop` (`0xd503201f`) padding for `align32` in code, and zero bytes in data.
+;; Emits AArch64 `nop` (`0xd503201f`) padding for `align8`/`align16`/`align32` in code, and zero bytes in data.
 (def xa-be-a64-encode-loop-ex (forms pos vbase lbls code-p acc)
   (if (null forms)
     acc
@@ -1552,7 +1552,7 @@
         ((align8 align16 align32)
          (let ((pad (xa-be-a64-align-pad pos (cond ((eq op 'align32) 32) ((eq op 'align16) 16) (t 8)))))
            (xa-be-a64-encode-loop-ex (cdr forms) (+ pos pad) vbase lbls code-p
-             (if (and code-p (eq op 'align32) (fx= (fxand pad 3) 0))
+             (if (and code-p (fx= (fxand pad 3) 0))
                (xa-be-a64-push-nops-enc (fxshr pad 2) acc)
                (xa-push-zeros-raw pad acc)))))
         (zeros
@@ -1741,15 +1741,17 @@
 
 ;; Sum exact payload bytes following a label up to an explicit `lbl`/`align8`/`align16` terminator; unknown forms fail closed to 0.
 (def- xa-be-a64-data-payload-sz (forms acc)
-  (if (null forms) acc
-    (if (not (pairp (car forms))) 0
-      (let ((f (car forms)))
-        (case (car f)
-          ((lbl align8 align16) acc)
-          ((u64 u64-lbl addr) (xa-be-a64-data-payload-sz (cdr forms) (fx+ acc 8)))
-          (bytes (xa-be-a64-data-payload-sz (cdr forms) (fx+ acc (len (nth 1 f)))))
-          (zeros (let ((n (nth 1 f))) (if (and (numberp n) (not (f64p n)) (fx>= n 0)) (xa-be-a64-data-payload-sz (cdr forms) (fx+ acc n)) 0)))
-          (else 0))))))
+  (cond
+    ((null forms) acc)
+    ((not (pairp (car forms))) 0)
+    (t
+     (let ((f (car forms)))
+       (case (car f)
+         ((lbl align8 align16) acc)
+         ((u64 u64-lbl addr) (xa-be-a64-data-payload-sz (cdr forms) (fx+ acc 8)))
+         (bytes (xa-be-a64-data-payload-sz (cdr forms) (fx+ acc (len (nth 1 f)))))
+         (zeros (let ((n (nth 1 f))) (if (and (numberp n) (not (f64p n)) (fx>= n 0)) (xa-be-a64-data-payload-sz (cdr forms) (fx+ acc n)) 0)))
+         (else 0))))))
 
 ;; Emit `(nm 'data off psz 'obj)` records for all alias labels in `grp` onto reversed `acc`.
 (def- xa-be-a64-obj-flush-dgrp (grp psz acc)
@@ -1761,16 +1763,18 @@
   (if (null forms)
     (reverse (if (null grp) acc (xa-be-a64-obj-flush-dgrp (reverse grp) 0 acc)))
     (let ((form (car forms)))
-      (if (and (pairp form) (eq (car form) 'lbl))
-        (let ((nm (nth 1 form)))
-          (if (or (not (stringp nm)) (has seen nm))
-            (xa-be-a64-obj-data-defs (cdr forms) lbls seen grp acc)
-            (let* ((info (get lbls nm)) (off (if (pairp info) (car info) info)))
-              (if (not (numberp off)) (error (cat "xa-be-a64-obj-data-defs: undefined data label: " nm))
-                (xa-be-a64-obj-data-defs (cdr forms) lbls (put seen nm t) (cons (cons nm off) grp) acc)))))
-        (if (null grp) (xa-be-a64-obj-data-defs (cdr forms) lbls seen nil acc)
-          (xa-be-a64-obj-data-defs (cdr forms) lbls seen nil
-            (xa-be-a64-obj-flush-dgrp (reverse grp) (xa-be-a64-data-payload-sz forms 0) acc)))))))
+      (cond
+        ((and (pairp form) (eq (car form) 'lbl))
+         (let ((nm (nth 1 form)))
+           (if (or (not (stringp nm)) (has seen nm))
+             (xa-be-a64-obj-data-defs (cdr forms) lbls seen grp acc)
+             (let* ((info (get lbls nm)) (off (if (pairp info) (car info) info)))
+               (if (not (numberp off)) (error (cat "xa-be-a64-obj-data-defs: undefined data label: " nm))
+                 (xa-be-a64-obj-data-defs (cdr forms) lbls (put seen nm t) (cons (cons nm off) grp) acc))))))
+        ((null grp) (xa-be-a64-obj-data-defs (cdr forms) lbls seen nil acc))
+        (t
+         (xa-be-a64-obj-data-defs (cdr forms) lbls seen nil
+           (xa-be-a64-obj-flush-dgrp (reverse grp) (xa-be-a64-data-payload-sz forms 0) acc)))))))
 
 ;; Collect .bss local-def records from (name . off) pairs plus xa_bss_base.
 (def xa-be-a64-obj-collect-bss-defs (pairs seen acc)
@@ -1830,7 +1834,7 @@
           ((align8 align16 align32)
            (let ((pad (xa-be-a64-align-pad pos (cond ((eq op 'align32) 32) ((eq op 'align16) 16) (t 8)))))
              (xa-be-a64-obj-encode-code-loop (cdr forms) (fx+ pos pad) oenv
-               (if (and (eq op 'align32) (fx= (fxand pad 3) 0))
+               (if (fx= (fxand pad 3) 0)
                  (xa-be-a64-push-nops-enc (fxshr pad 2) bytes-acc)
                  (xa-push-zeros-raw pad bytes-acc))
                trels-acc ext-st)))
