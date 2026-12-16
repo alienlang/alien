@@ -4828,10 +4828,12 @@ def xa_air_opt_r1_sar3_once(fn):
     idom = nth(2, pri)
     sc = xa_air_r1_scan_blks(blocks, 0, nb, {}, {}, {}, {})
     in_m = xa_air_r1_collect_in(blocks, 0, nb, blkidx, {})
-    p1 = xa_air_r1_prop_blks(blocks, 0, nb, {}, {}, vt)
+    ur = xa_air_r1_ucnt_blks(blocks, 0, nb, {}, {})
+    m8_0 = xa_air_r1_seed_m8_guards(blocks, 0, nb, blkidx, nth(0, sc), nth(1, sc), head(ur), {})
+    p1 = xa_air_r1_prop_blks(blocks, 0, nb, {}, m8_0, vt)
     sw1b = xa_air_r1_prop_bparams(blocks, 0, nb, in_m, head(p1))
     p2 = xa_air_r1_prop_blks(blocks, 0, nb, sw1b, tail(p1), vt)
-    sw2b = xa_air_r1_prop_bparams(blocks, 0, nb, in_m, head(p2))
+    sw2b = xa_air_r1_prop_bparams(blocks, 0, nb, in_m, xa_air_r1_prop_bparams(blocks, 0, nb, in_m, head(p2)))
     len_m = xa_air_bp_objlen_def_blk(blocks, 0, nb, vt, {})
     pred_cnt = xa_air_opt_l_dp_pred_counts(blocks, 0, nb, blkidx, {})
     ult_m = xa_air_r1_collect_ult(blocks, 0, nb, blkidx, pred_cnt, len_m, {})
@@ -4842,7 +4844,6 @@ def xa_air_opt_r1_sar3_once(fn):
         if al_truthy(ffi_p)
         else xa_air_r1_collect_lt(blocks, 0, nb, blkidx, pred_cnt, nth(0, sc), vt, tail(p2), sw2b, {}, {})
     )
-    ur = xa_air_r1_ucnt_blks(blocks, 0, nb, {}, {})
     ctx = [
         nth(0, sc),
         sw2b,
@@ -5086,8 +5087,8 @@ def xa_air_r2_s3_factor_fn(fn, post_p):
     vt = xa_air_fn_valtbl(fn)
     sc = xa_air_r1_scan_blks(blocks, 0, nb, {}, {}, {}, {})
     in_m = xa_air_r1_collect_in(blocks, 0, nb, xa_air_fn_blkidx(fn), {})
-    p1 = xa_air_r1_prop_blks(blocks, 0, nb, {}, {}, vt)
-    sw1b = xa_air_r1_prop_bparams(blocks, 0, nb, in_m, head(p1))
+    p1 = xa_air_r1_prop_blks(blocks, 0, nb, {}, xa_air_r1_seed_m8_guards(blocks, 0, nb, xa_air_fn_blkidx(fn), nth(0, sc), nth(1, sc), None, {}), vt)
+    sw1b = xa_air_r1_prop_bparams(blocks, 0, nb, in_m, xa_air_r1_prop_bparams(blocks, 0, nb, in_m, head(p1)))
     caps = xa_air_fn_caps(fn)
     allow_lh = (al_bool((not numberp(caps))) or al_bool(al_num_eq((caps & 512), 0)))
     cnt_m = xa_air_r2_s3f_count(blocks, 0, nb, nth(0, sc), (sw1b if al_truthy(allow_lh) else head(p1)), tail(p1), nth(2, sc), nth(1, sc), post_p, allow_lh, {})

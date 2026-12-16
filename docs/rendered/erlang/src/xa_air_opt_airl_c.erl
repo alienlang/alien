@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 188 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 189 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_air_opt_l_demanded_mask_fn/1, xa_air_opt_l_sl_slice_insts/4, xa_air_opt_l_inline_straight_mod/1, xa_air_opt_l_ic_cmp_op_p/1, xa_air_opt_l_ic_vec_uses_p/4, xa_air_opt_l_ic_incnts/5, xa_air_opt_l_ic_has_hcase_p/3, xa_air_opt_l_ifconv_fn/1, xa_air_opt_l_af_s60_p/1, xa_air_opt_l_af_fdef_blks/4, xa_air_opt_l_af_var_imm/1, xa_air_opt_l_af_var_ublk/4, xa_air_opt_l_af_sort_arms/2, xa_air_opt_l_af_targets_safe_p/4, xa_air_opt_l_alg_fold_fn/1, xa_air_opt_loop_eq_to_u/8]).
 
@@ -5903,14 +5903,17 @@ xa_air_opt_l_af_eq_walk(Nid, Scrut, Blks, Blkidx, Ic, Fdef, Valtbl, Ublk, Keys, 
                 (not (al_nth(0, Eb) =:= Scrut)) orelse
                 maps:is_key(al_nth(1, Eb), Keys) orelse
                 (not al_null(al_nth(2, al_nth(2, Eb)))) orelse
-                (not al_null(al_nth(2, al_nth(3, Eb))))) of
+                al_truthy(xa_air_uiv2_ops_has_p(al_nth(2, al_nth(3, Eb)), al_nth(4, Eb)))) of
                 true -> [Arms, Cids, ['blk-ref', xa_air_blk_name(Blk), nil]];
                 false ->
                     Nref = al_nth(3, Eb),
                     Arms1 = al_cons(al_cons(al_nth(1, Eb), al_nth(2, Eb)), Arms),
                     Cids1 = al_put(Cids, Nid, true),
                     Keys1 = al_put(Keys, al_nth(1, Eb), true),
-                    Nxt = maps:get(al_nth(1, Nref), Blkidx, nil),
+                    Nxt = case al_null(al_nth(2, Nref)) of
+                        true -> maps:get(al_nth(1, Nref), Blkidx, nil);
+                        false -> nil
+                    end,
                     case (Nxt =:= nil orelse Nxt =:= []) of
                         true -> [Arms1, Cids1, Nref];
                         false -> xa_air_opt_l_af_eq_walk(Nxt, Scrut, Blks, Blkidx, Ic, Fdef, Valtbl, Ublk, Keys1, Arms1, Cids1)
@@ -6143,7 +6146,7 @@ xa_air_opt_l_af_bt_wl(Wl, Scrut, Dref, Src, Nbid, Vk, Bk, Vt, Blkidx, Vused, Bus
             end
     end.
 
-%% Try 4A.5 balanced binary search tree conversion on linear `>= 5`-arm `l.eq` chain rooted at `b`.
+%% Try 4A.5 bitmask fold (`>= 3`-arm same-target `span < 64`) or balanced binary tree (`>= 5`-arm) on `l.eq` chain rooted at `b`.
 % local
 xa_air_opt_l_af_bsearch_scan(Blks, B, Nb, Blkidx, Ic, Fdef, Vt, Ublk) ->
     case (B >= Nb) of
@@ -6176,20 +6179,38 @@ xa_air_opt_l_af_bsearch_scan(Blks, B, Nb, Blkidx, Ic, Fdef, Vt, Ublk) ->
                             Arms = al_nth(0, Wk),
                             Cids = al_nth(1, Wk),
                             Dref = al_nth(2, Wk),
-                            case ((xa_list_len(Arms) >= 5) andalso
-                                al_truthy(xa_air_opt_l_af_targets_safe_p(Arms, Dref, Cids, Blkidx))) of
-                                true -> [B, al_nth(0, Eb), xa_air_opt_l_af_sort_arms(Arms, nil), Dref];
-                                false -> xa_air_opt_l_af_bsearch_scan(Blks, al_wrap((B + 1)), Nb, Blkidx, Ic, Fdef, Vt, Ublk)
+                            Na = xa_list_len(Arms),
+                            Safe = case (Na >= 3) of
+                                true ->
+                                    xa_air_opt_l_af_targets_safe_p(Arms, Dref, Cids, Blkidx);
+                                false -> nil
+                            end,
+                            Sarms = case al_truthy(Safe) of
+                                true -> xa_air_opt_l_af_sort_arms(Arms, nil);
+                                false -> nil
+                            end,
+                            Bm = case al_truthy(Safe) of
+                                true -> xa_air_opt_l_af_bmask_info(Sarms, Dref, al_nth(0, Eb), Fdef, Vt);
+                                false -> nil
+                            end,
+                            case (not (Bm =:= nil orelse Bm =:= [])) of
+                                true -> [B, al_nth(0, Eb), Sarms, Dref, Bm];
+                                false -> case (al_truthy(Safe) andalso (Na >= 5)) of
+                                    true -> [B, al_nth(0, Eb), Sarms, Dref, nil];
+                                    false -> xa_air_opt_l_af_bsearch_scan(Blks, al_wrap((B + 1)), Nb, Blkidx, Ic, Fdef, Vt, Ublk)
+                                end
                             end
                     end
             end
     end.
 
+%% Iterate 4A.5 bitmask / binary-tree chain lowering up to `left` hits per function.
 % local
-xa_air_opt_l_af_bsearch_fn(Fn) ->
+% -spec xa_air_opt_l_af_bsearch_iter(any(), integer()) -> any().
+xa_air_opt_l_af_bsearch_iter(Fn, Left) ->
     Blks = xa_air_fn_blocks(Fn),
     Nb = al_len(Blks),
-    case (Nb < 6) of
+    case ((Left =< 0) orelse (Nb < 4)) of
         true -> Fn;
         false ->
             Bi = xa_air_fn_blkidx(Fn),
@@ -6203,22 +6224,31 @@ xa_air_opt_l_af_bsearch_fn(Fn) ->
                 false ->
                     B0 = al_nth(0, Hit),
                     Blk = al_at(Blks, B0),
-                    Bt = xa_air_opt_l_af_bt_wl(
-                        [[true, B0, xa_air_blk_name(Blk), al_nth(2, Hit)]],
-                        al_nth(1, Hit),
-                        al_nth(3, Hit),
-                        xa_air_term_src(xa_air_blk_term(Blk)),
-                        Nb,
-                        0,
-                        0,
-                        Vt,
-                        Bi,
-                        #{},
-                        #{},
-                        nil,
-                        nil,
-                        nil
-                    ),
+                    Src = xa_air_term_src(xa_air_blk_term(Blk)),
+                    Bm = al_nth(4, Hit),
+                    Fa = xa_air_fn_attrs(Fn),
+                    X64P = ((not al_truthy(xa_air_v_has_attr_p(Fa, "tgt-a64"))) andalso
+                        (not al_truthy(xa_air_v_has_attr_p(Fa, "tgt-wasm")))),
+                    Bt = case (not (Bm =:= nil orelse Bm =:= [])) of
+                        true -> xa_air_opt_l_af_bmask_emit(al_nth(1, Hit), Bm, al_nth(3, Hit), Src, Vt, Bi, Nb, X64P);
+                        false ->
+                            xa_air_opt_l_af_bt_wl(
+                                [[true, B0, xa_air_blk_name(Blk), al_nth(2, Hit)]],
+                                al_nth(1, Hit),
+                                al_nth(3, Hit),
+                                Src,
+                                Nb,
+                                0,
+                                0,
+                                Vt,
+                                Bi,
+                                #{},
+                                #{},
+                                nil,
+                                nil,
+                                nil
+                            )
+                    end,
                     Bi0 = xa_air_blk_insts(Blk),
                     Ni0 = xa_air_list_to_vec(xa_append_fast(lists:reverse(xa_air_l_small_vec_push(Bi0, 0, al_len(Bi0), nil)), al_nth(0, Bt))),
                     Nblk0 = xa_air_mk_blk(
@@ -6230,15 +6260,25 @@ xa_air_opt_l_af_bsearch_fn(Fn) ->
                         xa_air_blk_attrs(Blk)
                     ),
                     Base = xa_air_opt_h_merge_blks(Blks, 0, Nb, al_put(#{}, B0, Nblk0), nil),
-                    AllB = xa_air_list_to_vec(
-                        xa_append_fast(
-                            lists:reverse(xa_air_l_small_vec_push(Base, 0, al_len(Base), nil)),
-                            lists:reverse(al_nth(2, Bt))
-                        )
-                    ),
-                    xa_air_opt_dce_fn(xa_air_opt_prune_unreachable(xa_air_opt_rebuild_fn(Fn, AllB)))
+                    AllB = case al_null(al_nth(2, Bt)) of
+                        true -> Base;
+                        false ->
+                            xa_air_list_to_vec(
+                                xa_append_fast(
+                                    lists:reverse(xa_air_l_small_vec_push(Base, 0, al_len(Base), nil)),
+                                    lists:reverse(al_nth(2, Bt))
+                                )
+                            )
+                    end,
+                    Fn1 = xa_air_opt_dce_fn(xa_air_opt_prune_unreachable(xa_air_opt_rebuild_fn(Fn, AllB))),
+                    xa_air_opt_l_af_bsearch_iter(Fn1, al_wrap((Left - 1)))
             end
     end.
+
+%% Entry point for 4A.5 bitmask and binary-tree `l.eq` chain lowering.
+% local
+xa_air_opt_l_af_bsearch_fn(Fn) ->
+    xa_air_opt_l_af_bsearch_iter(Fn, 8).
 
 %% Sink single-use `br` comparison `cn` to the end of `blk` past pure intervening instructions (restores cmp+jcc fusion).
 % local

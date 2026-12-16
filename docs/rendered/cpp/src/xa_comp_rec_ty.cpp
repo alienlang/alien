@@ -7711,10 +7711,27 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   const auto idom = al_nth(int64_t{2}, pri);
   const auto sc = xa_air_r1_scan_blks(blocks, int64_t{0}, nb, {}, {}, {}, {});
   const auto in_m = xa_air_r1_collect_in(blocks, int64_t{0}, nb, blkidx, AlMap{});
-  const auto p1 = xa_air_r1_prop_blks(blocks, int64_t{0}, nb, AlMap{}, AlMap{}, vt);
+  const auto ur = xa_air_r1_ucnt_blks(blocks, int64_t{0}, nb, {}, {});
+  const auto m8_0 = xa_air_r1_seed_m8_guards(
+    blocks,
+    int64_t{0},
+    nb,
+    blkidx,
+    al_nth(int64_t{0}, sc),
+    al_nth(int64_t{1}, sc),
+    al_head(ur),
+    AlMap{}
+  );
+  const auto p1 = xa_air_r1_prop_blks(blocks, int64_t{0}, nb, AlMap{}, m8_0, vt);
   const auto sw1b = xa_air_r1_prop_bparams(blocks, int64_t{0}, nb, in_m, al_head(p1));
   const auto p2 = xa_air_r1_prop_blks(blocks, int64_t{0}, nb, sw1b, al_tail(p1), vt);
-  const auto sw2b = xa_air_r1_prop_bparams(blocks, int64_t{0}, nb, in_m, al_head(p2));
+  const auto sw2b = xa_air_r1_prop_bparams(
+    blocks,
+    int64_t{0},
+    nb,
+    in_m,
+    xa_air_r1_prop_bparams(blocks, int64_t{0}, nb, in_m, al_head(p2))
+  );
   const auto len_m = xa_air_bp_objlen_def_blk(blocks, int64_t{0}, nb, vt, AlMap{});
   const auto pred_cnt = xa_air_opt_l_dp_pred_counts(blocks, int64_t{0}, nb, blkidx, AlMap{});
   const auto ult_m = xa_air_r1_collect_ult(blocks, int64_t{0}, nb, blkidx, pred_cnt, len_m, AlMap{});
@@ -7739,7 +7756,6 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       );
     }
   }();
-  const auto ur = xa_air_r1_ucnt_blks(blocks, int64_t{0}, nb, {}, {});
   const auto ctx = std::vector<AlVal>{
     al_nth(int64_t{0}, sc),
     sw2b,
@@ -8118,8 +8134,30 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   const auto vt = xa_air_fn_valtbl(fn);
   const auto sc = xa_air_r1_scan_blks(blocks, int64_t{0}, nb, {}, {}, {}, {});
   const auto in_m = xa_air_r1_collect_in(blocks, int64_t{0}, nb, xa_air_fn_blkidx(fn), AlMap{});
-  const auto p1 = xa_air_r1_prop_blks(blocks, int64_t{0}, nb, AlMap{}, AlMap{}, vt);
-  const auto sw1b = xa_air_r1_prop_bparams(blocks, int64_t{0}, nb, in_m, al_head(p1));
+  const auto p1 = xa_air_r1_prop_blks(
+    blocks,
+    int64_t{0},
+    nb,
+    AlMap{},
+    xa_air_r1_seed_m8_guards(
+      blocks,
+      int64_t{0},
+      nb,
+      xa_air_fn_blkidx(fn),
+      al_nth(int64_t{0}, sc),
+      al_nth(int64_t{1}, sc),
+      nullptr,
+      AlMap{}
+    ),
+    vt
+  );
+  const auto sw1b = xa_air_r1_prop_bparams(
+    blocks,
+    int64_t{0},
+    nb,
+    in_m,
+    xa_air_r1_prop_bparams(blocks, int64_t{0}, nb, in_m, al_head(p1))
+  );
   const auto caps = xa_air_fn_caps(fn);
   const auto allow_lh = ((!al_is_int(caps)) || ((caps & int64_t{512}) == int64_t{0}));
   const auto cnt_m = xa_air_r2_s3f_count(

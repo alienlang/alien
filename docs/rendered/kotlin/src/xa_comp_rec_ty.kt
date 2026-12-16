@@ -5927,10 +5927,12 @@ private fun xaAirOptR1Sar3Once(fn: Any?): Any? {
     val idom = nth(2L, pri)
     val sc = xaAirR1ScanBlks(blocks, 0L, nb, emptyMap(), emptyMap(), emptyMap(), emptyMap())
     val inM = xaAirR1CollectIn(blocks, 0L, nb, blkidx, emptyMap())
-    val p1 = xaAirR1PropBlks(blocks, 0L, nb, emptyMap(), emptyMap(), vt)
+    val ur = xaAirR1UcntBlks(blocks, 0L, nb, emptyMap(), emptyMap())
+    val m80 = xaAirR1SeedM8Guards(blocks, 0L, nb, blkidx, nth(0L, sc), nth(1L, sc), ur.first, emptyMap())
+    val p1 = xaAirR1PropBlks(blocks, 0L, nb, emptyMap(), m80, vt)
     val sw1b = xaAirR1PropBparams(blocks, 0L, nb, inM, p1.first)
     val p2 = xaAirR1PropBlks(blocks, 0L, nb, sw1b, p1.second, vt)
-    val sw2b = xaAirR1PropBparams(blocks, 0L, nb, inM, p2.first)
+    val sw2b = xaAirR1PropBparams(blocks, 0L, nb, inM, xaAirR1PropBparams(blocks, 0L, nb, inM, p2.first))
     val lenM = xaAirBpObjlenDefBlk(blocks, 0L, nb, vt, emptyMap())
     val predCnt = xaAirOptLDpPredCounts(blocks, 0L, nb, blkidx, emptyMap())
     val ultM = xaAirR1CollectUlt(blocks, 0L, nb, blkidx, predCnt, lenM, emptyMap())
@@ -5955,7 +5957,6 @@ private fun xaAirOptR1Sar3Once(fn: Any?): Any? {
             )
         }
     }
-    val ur = xaAirR1UcntBlks(blocks, 0L, nb, emptyMap(), emptyMap())
     val ctx = listOf(
         nth(0L, sc),
         sw2b,
@@ -6273,8 +6274,24 @@ private fun xaAirR2S3FactorFn(fn: Any?, postP: Any?): Any? {
     val vt = xaAirFnValtbl(fn)
     val sc = xaAirR1ScanBlks(blocks, 0L, nb, emptyMap(), emptyMap(), emptyMap(), emptyMap())
     val inM = xaAirR1CollectIn(blocks, 0L, nb, xaAirFnBlkidx(fn), emptyMap())
-    val p1 = xaAirR1PropBlks(blocks, 0L, nb, emptyMap(), emptyMap(), vt)
-    val sw1b = xaAirR1PropBparams(blocks, 0L, nb, inM, p1.first)
+    val p1 = xaAirR1PropBlks(
+        blocks,
+        0L,
+        nb,
+        emptyMap(),
+        xaAirR1SeedM8Guards(
+            blocks,
+            0L,
+            nb,
+            xaAirFnBlkidx(fn),
+            nth(0L, sc),
+            nth(1L, sc),
+            null,
+            emptyMap()
+        ),
+        vt
+    )
+    val sw1b = xaAirR1PropBparams(blocks, 0L, nb, inM, xaAirR1PropBparams(blocks, 0L, nb, inM, p1.first))
     val caps = xaAirFnCaps(fn)
     val allowLh = (!numberp(caps) || (caps and 512L) == 0L)
     val cntM = xaAirR2S3fCount(

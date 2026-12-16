@@ -1251,7 +1251,7 @@ private fun xaAirR1OvfWalk(wl: Any?, tid: Long, defM: Any?, vt: Any?, ovfM: Any?
     }
 }
 
-// Collect single-pred signed `l.lt` branch facts (`x -> (list (tid . y) ...)`) and overflow guards into `(lt-m . ovf-m)`.
+// Collect single-pred signed `<` facts from `l.lt`/`l.gt` (true arm) and `l.ge`/`l.le` (false arm), plus overflow guards.
 fun xaAirR1CollectLt(blocks: List<Any?>, b: Long, nb: Long, blkidx: Any?, predCnt: Any?, defM: Any?, vt: Any?, m8M: Any?, swM: Any?, ltM: Any?, ovfM: Any?): Any? {
     if (b >= nb) {
         return Pair(ltM, ovfM)
@@ -1264,34 +1264,24 @@ fun xaAirR1CollectLt(blocks: List<Any?>, b: Long, nb: Long, blkidx: Any?, predCn
             val tas = xaAirTermArgs(tm)
             val ok = (xaListLen(tas) == 3L &&
                 xaAirVOpTag(nth(0L, tas)) == "var" &&
-                xaAirVOpTag(nth(1L, tas)) == "blk-ref")
+                xaAirVOpTag(nth(1L, tas)) == "blk-ref" &&
+                xaAirVOpTag(nth(2L, tas)) == "blk-ref")
             val tid = if (ok != null) blkidx[xaAirVOpArg1(nth(1L, tas))] else null
-            if (tid == null || !(predCnt[tid] == 1L)) {
+            val fid = if (ok != null) blkidx[xaAirVOpArg1(nth(2L, tas))] else null
+            val tOk = (tid != null && predCnt[tid] == 1L)
+            val fOk = (fid != null && predCnt[fid] == 1L)
+            if (!(tOk != null) && !(fOk != null)) {
                 return xaAirR1CollectLt(blocks, b + 1L, nb, blkidx, predCnt, defM, vt, m8M, swM, ltM, ovfM)
             } else {
                 val cn = xaAirVOpArg1(nth(0L, tas))
                 val ci = defM[cn]
-                val ovf1 = xaAirR1OvfWalk(listOf(Pair(cn, 10L)), tid, defM, vt, ovfM)
-                val lt1 = run {
-                    if (ci != null &&
-                        xaAirInstOp(ci).toString() == "l.lt" &&
-                        xaListLen(xaAirInstArgs(ci)) == 2L &&
-                        xaAirVOpTag(nth(0L, xaAirInstArgs(ci))) == "var" &&
-                        xaAirVOpTag(nth(1L, xaAirInstArgs(ci))) == "var") {
-                        val vx = xaAirVOpArg1(nth(0L, xaAirInstArgs(ci)))
-                        val vy = xaAirVOpArg1(nth(1L, xaAirInstArgs(ci)))
-                        if ((xaAirVValType(vx, vt)).toString() == "i64" &&
-                            (xaAirVValType(vy, vt)).toString() == "i64" &&
-                            (m8M.containsKey(vy) || xaAirR1OpSw(listOf("var", vy), swM) <= 61L)) {
-                            (ltM + (vx to Pair(Pair(tid, vy), ltM[vx])))
-                        } else {
-                            ltM
-                        }
-                    } else {
-                        ltM
-                    }
-                }
-                return xaAirR1CollectLt(blocks, b + 1L, nb, blkidx, predCnt, defM, vt, m8M, swM, lt1, ovf1)
+                val ovf1 = if (tOk != null) xaAirR1OvfWalk(listOf(Pair(cn, 10L)), tid, defM, vt, ovfM) else ovfM
+                val cop = if (ci == null) "" else xaAirInstOp(ci).toString()
+                val cas = if (ci == null) null else xaAirInstArgs(ci)
+                val cat = if (ci == null) null else xaAirInstAttrs(ci)
+                val lt1 = if (tOk != null && xaListLen(cas) == 2L && (cop == "l.lt" || cop == "l.gt")) xaAirR1LtRec(cop, nth(0L, cas), nth(1L, cas), cat, tid, vt, m8M, swM, ltM) else ltM
+                val lt2 = if (fOk != null && xaListLen(cas) == 2L && (cop == "l.ge" || cop == "l.le")) xaAirR1LtRec(cop, nth(0L, cas), nth(1L, cas), cat, fid, vt, m8M, swM, lt1) else lt1
+                return xaAirR1CollectLt(blocks, b + 1L, nb, blkidx, predCnt, defM, vt, m8M, swM, lt2, ovf1)
             }
         }
     }
@@ -1353,7 +1343,7 @@ private fun xaAirR1YhScan(es: Any?, b: Long, defM: Any?, ovfM: Any?, idom: Any?,
     }
 }
 
-// True when `v` has a dominating `(l.lt v y)` at block `b` with proven signed headroom `>= k`.
+// True when `v` has a dominating signed `v < y` at block `b` with proven signed headroom `>= k`.
 // On raw path (`raw-p` true), require `sw(y) <= 61` (never accept `m8-m`-only tagged bounds).
 fun xaAirR1LtOkP(es: Any?, k: Long, b: Long, rawP: Any?, swM: Any?, defM: Any?, ovfM: Any?, idom: Any?, nb: Long): Any? {
     when {
@@ -1363,10 +1353,16 @@ fun xaAirR1LtOkP(es: Any?, k: Long, b: Long, rawP: Any?, swM: Any?, defM: Any?, 
         (run {
             val vy = es.first.second
             ((xaAirR1DomP(es.first.first, b, idom, nb)) != null &&
-                (!(rawP != null) || xaAirR1OpSw(listOf("var", vy), swM) <= 61L) &&
-                (k == 1L ||
-                    (!(rawP != null) && xaAirR1OpSw(listOf("var", vy), swM) <= 61L) ||
-                    xaAirR1YHeadroom(vy, b, rawP, defM, ovfM, idom, nb, 3L) >= k))
+                (run {
+                    if (pairp(vy) && vy.first == "imm") {
+                        xaAirR1LtImmOkP(vy.second, k, rawP)
+                    } else {
+                        ((!(rawP != null) || xaAirR1OpSw(listOf("var", vy), swM) <= 61L) &&
+                            (k == 1L ||
+                                (!(rawP != null) && xaAirR1OpSw(listOf("var", vy), swM) <= 61L) ||
+                                xaAirR1YHeadroom(vy, b, rawP, defM, ovfM, idom, nb, 3L) >= k))
+                    }
+                }) != null)
         }) != null -> {
             return true
         }
