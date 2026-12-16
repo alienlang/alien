@@ -6128,7 +6128,8 @@ fn xa_air_opt_r10_post_mod_one(fn_: Val) -> Val {
         let __th_2 = xa_air_opt_r11_untag_cmp_fn(__th_1);
         let __th_3 = xa_air_opt_r13_scale_guard_fn(__th_2);
         let __th_4 = xa_air_opt_r13_nonneg_ne_neg_fn(__th_3);
-        xa_air_opt_r17_post_mod_fn(__th_4)
+        let __th_5 = xa_air_opt_r17_post_mod_fn(__th_4);
+        xa_air_r8_cd_strided_bce_fn(__th_5)
     }
 }
 
@@ -6142,13 +6143,14 @@ pub fn xa_air_opt_r10_post_mod_fns(fns: Val, acc: Val) -> Val {
     }
 }
 
-/// Post-`r4-unbox-fix-param` cleanup: re-run `untag-affine` + `i32-sar3` + `win-guard` on unboxed functions!
+/// Post-`r4-unbox-fix-param` cleanup: re-run `untag-affine` + `i32-sar3` + `win-guard` + `sink-call-addk`!
 pub fn xa_air_opt_r6_post_r4uf_fn(fn_: Val) -> Val {
     let u = xa_air_opt_r5_untag_affine_fn(fn_);
-    if al_eq(u, fn_) {
+    let f1 = if al_eq(u, fn_) {
         fn_
     } else {
         xa_air_opt_l_cfg_dce(xa_air_opt_r3_win_guard_fn(xa_air_opt_r4_i32_sar3_fn(xa_air_r2j_loop(u, 16))))
-    }
+    };
+    xa_air_r8_sink_call_addk_fn(f1)
 }
 

@@ -8735,7 +8735,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     [[maybe_unused]] const auto _x_th_2 = xa_air_opt_r11_untag_cmp_fn(_x_th_1);
     [[maybe_unused]] const auto _x_th_3 = xa_air_opt_r13_scale_guard_fn(_x_th_2);
     [[maybe_unused]] const auto _x_th_4 = xa_air_opt_r13_nonneg_ne_neg_fn(_x_th_3);
-    return xa_air_opt_r17_post_mod_fn(_x_th_4);
+    [[maybe_unused]] const auto _x_th_5 = xa_air_opt_r17_post_mod_fn(_x_th_4);
+    return xa_air_r8_cd_strided_bce_fn(_x_th_5);
   }
 }
 
@@ -8752,13 +8753,10 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
-/// Post-`r4-unbox-fix-param` cleanup: re-run `untag-affine` + `i32-sar3` + `win-guard` on unboxed functions!
+/// Post-`r4-unbox-fix-param` cleanup: re-run `untag-affine` + `i32-sar3` + `win-guard` + `sink-call-addk`!
 [[nodiscard]] AlVal xa_air_opt_r6_post_r4uf_fn(auto fn) {
   const auto u = xa_air_opt_r5_untag_affine_fn(fn);
-  if (al_eq(u, fn)) {
-    return fn;
-  } else {
-    return xa_air_opt_l_cfg_dce(xa_air_opt_r3_win_guard_fn(xa_air_opt_r4_i32_sar3_fn(xa_air_r2j_loop(u, int64_t{16}))));
-  }
+  const auto f1 = al_if(al_eq(u, fn), [&]() { return fn; }, [&]() { return xa_air_opt_l_cfg_dce(xa_air_opt_r3_win_guard_fn(xa_air_opt_r4_i32_sar3_fn(xa_air_r2j_loop(u, int64_t{16})))); });
+  return xa_air_r8_sink_call_addk_fn(f1);
 }
 

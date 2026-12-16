@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 216 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 220 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1191,6 +1191,22 @@ def xa_air_m4b_any_full_rt_until_p(cur, stop):
 # Lower one fused worker chunk `hfuncs` through H-opt -> H2L -> L-opt -> optional `--profile` fid tag,
 # collecting runtime-shaker refs, builtin-closure refs (or raw `"rt_clo_*"` candidates when `bclo-tbl` is `'raw`),
 # optional `hrel` param metadata (`meta`), and JIT usage. Returns `(list lfuncs jit bseen bacc rt-acc meta)`.
+# Run AIR-L optimization (plus `-O2` `lpres` length-root CSE and fused `r2` mixed-f64 pass) in a separate frame so
+# intermediate `afn2`/`afn3a` trees never stay pinned in the streaming worker loop's GC spill slots during x64 codegen.
+# local
+def xa_air_m4b_opt_l_fn_fused(ptw_p, afn2, kd_ctx):
+    loop_p = xa_air_opt_loop_enabled_p(afn2)
+    lp = (None if ((kd_ctx is None) or (not al_truthy(loop_p))) else head(kd_ctx).get(sym("__lpres__")))
+    afn3a = (
+        xa_air_m4b_opt_l_fn_post_ro_lp(afn2, None, lp)
+        if al_truthy(ptw_p)
+        else xa_air_m4b_opt_l_fn_lp(afn2, lp)
+    )
+    if al_truthy(loop_p):
+        return xa_air_m4b_fused_r2_f64_fn(afn3a, None)
+    else:
+        return afn3a
+
 # local
 def xa_air_m4b_par_fused_lower_loop(hfuncs, data_kinds, bclo_tbl, jit_p, bclo_seen, bclo_acc, rt_seen, rt_acc, pctx, kd_ctx, meta, acc):
     if (hfuncs is None):
@@ -1206,11 +1222,7 @@ def xa_air_m4b_par_fused_lower_loop(hfuncs, data_kinds, bclo_tbl, jit_p, bclo_se
             )
         )
         meta1 = (None if (meta is None) else xa_air_m4b_hrel_meta_push(afn2, kd_ctx, meta))
-        afn3 = (
-            xa_air_m4b_opt_l_fn_post_ro(afn2, None)
-            if al_eq(head(it), sym("ptw-l"))
-            else xa_air_m4b_opt_l_fn(afn2)
-        )
+        afn3 = xa_air_m4b_opt_l_fn_fused(al_eq(head(it), sym("ptw-l")), afn2, kd_ctx)
         afn4 = (afn3 if (pctx is None) else xa_air_attach_prof_fid_one(afn3, head(pctx), tail(pctx)))
         blks = xa_air_fn_blocks(afn3)
         nb = xa_air_v_nblks(blks)
@@ -1277,6 +1289,21 @@ def xa_air_m4b_par_fused_be_loop(lfuncs, fn_lbl_map, data_map, mod, sst, sdefs, 
             nsdefs = tail(streamed)
             return xa_air_m4b_par_fused_be_loop(tail(lfuncs), fn_lbl_map, data_map, xa_par_reset_code(new_mod), nsst, nsdefs, target, nogc_fns, nhr_ctx)
 
+# Lower + KD-apply + AIR-L optimize one function for `xa-air-m4b-par-fused-stream-jit-loop` in its own stack frame so
+# intermediate `l0`/`afn2`/`afn3a` IR trees are never pinned in the streaming loop's GC spill slots during x64 codegen.
+# local
+def xa_air_m4b_lower_opt_jit_one(it, data_kinds, kd_ctx):
+    ptw_p = al_eq(head(it), sym("ptw-l"))
+    afn2 = (
+        (tail(it) if (kd_ctx is None) else xa_air_opt_kd_apply_one(tail(it), kd_ctx))
+        if al_truthy(ptw_p)
+        else (
+            lambda l0:
+                (l0 if (kd_ctx is None) else xa_air_opt_kd_apply_one(l0, kd_ctx))
+        )(xa_air_h2l_fn_with_data(xa_air_opt_h_fn_dk(it, data_kinds), data_kinds))
+    )
+    return xa_air_m4b_opt_l_fn_fused(ptw_p, afn2, kd_ctx)
+
 # Fast 1-pass streaming fused M4b worker loop for known full-JIT builds (`jit-p` already true, `meta` nil), skipping dead
 # runtime-shaker and builtin-closure scans per function while preserving exact output code and quote rewrites.
 # local
@@ -1284,20 +1311,7 @@ def xa_air_m4b_par_fused_stream_jit_loop(hfuncs, data_kinds, fn_lbl_map, data_ma
     if (hfuncs is None):
         return [mod, sst, sdefs, True, bclo_seen, bclo_acc, rt_acc, None]
     else:
-        it = head(hfuncs)
-        afn2 = (
-            (tail(it) if (kd_ctx is None) else xa_air_opt_kd_apply_one(tail(it), kd_ctx))
-            if al_eq(head(it), sym("ptw-l"))
-            else (
-                lambda l0:
-                    (l0 if (kd_ctx is None) else xa_air_opt_kd_apply_one(l0, kd_ctx))
-            )(xa_air_h2l_fn_with_data(xa_air_opt_h_fn_dk(it, data_kinds), data_kinds))
-        )
-        afn3 = (
-            xa_air_m4b_opt_l_fn_post_ro(afn2, None)
-            if al_eq(head(it), sym("ptw-l"))
-            else xa_air_m4b_opt_l_fn(afn2)
-        )
+        afn3 = xa_air_m4b_lower_opt_jit_one(head(hfuncs), data_kinds, kd_ctx)
         afn4 = (afn3 if (pctx is None) else xa_air_attach_prof_fid_one(afn3, head(pctx), tail(pctx)))
         res = xa_be_x64_compile_fn_with_facts_nhr(
             afn4,
@@ -1347,11 +1361,7 @@ def xa_air_m4b_par_fused_stream_loop(hfuncs, data_kinds, fn_lbl_map, data_map, b
             )
         )
         meta1 = (None if (meta is None) else xa_air_m4b_hrel_meta_push(afn2, kd_ctx, meta))
-        afn3 = (
-            xa_air_m4b_opt_l_fn_post_ro(afn2, None)
-            if al_eq(head(it), sym("ptw-l"))
-            else xa_air_m4b_opt_l_fn(afn2)
-        )
+        afn3 = xa_air_m4b_opt_l_fn_fused(al_eq(head(it), sym("ptw-l")), afn2, kd_ctx)
         afn4 = (afn3 if (pctx is None) else xa_air_attach_prof_fid_one(afn3, head(pctx), tail(pctx)))
         blks = xa_air_fn_blocks(afn3)
         nb = xa_air_v_nblks(blks)
@@ -4373,9 +4383,11 @@ def xa_air_m4b_insts_abn_p(insts: list[Any], i: int, n: int):
     if (i >= n):
         return None
     else:
-        ins = al_vec_ref(insts, i)
-        op = str(xa_air_inst_op(ins))
-        if (al_equal(op, "h.case") or al_equal(op, "h.catch.enter")):
+        op0 = xa_air_inst_op(al_vec_ref(insts, i))
+        op = (op0 if stringp(op0) else str(op0))
+        if ((al_len(op) >= 6) and
+            al_num_eq(al_at(op, 0), 104) and
+            (al_equal(op, "h.case") or al_equal(op, "h.catch.enter"))):
             return True
         else:
             return xa_air_m4b_insts_abn_p(insts, al_wrap((i + 1)), n)
@@ -4434,33 +4446,33 @@ def xa_air_m4b_l_op_mask_insts(insts: list[Any], i: int, n: int, m: int) -> int:
     if ((i >= n) or al_num_eq((m & 508), 508)):
         return m
     else:
-        op = str(xa_air_inst_op(al_vec_ref(insts, i)))
-        c0 = (al_at(op, 0) if (al_len(op) >= 4) else 0)
-        c2 = (al_at(op, 2) if (al_len(op) >= 4) else 0)
+        op0 = xa_air_inst_op(al_vec_ref(insts, i))
+        op = (op0 if stringp(op0) else str(op0))
+        ln = al_len(op)
+        c0 = (al_at(op, 0) if (ln >= 4) else 0)
         bit = ((
-            32
-            if (al_num_eq(c2, 102) and (al_equal(op, "h.f64.box") or al_equal(op, "h.f64.unbox")))
-            else 0
-        ) if al_num_eq(c0, 104) else (0 if (not al_num_eq(c0, 108)) else ((4 if al_equal(op, "l.sar") else (64 if al_equal(op, "l.sdiv") else 0)) if al_num_eq(c2, 115) else ((8 if al_equal(op, "l.ult") else (64 if al_equal(op, "l.udiv") else 0)) if al_num_eq(c2, 117) else ((128 if al_equal(op, "l.load") else (16 if al_equal(op, "l.loadx") else 0)) if al_num_eq(c2, 108) else ((
-            32
-            if (al_equal(op, "l.fcmp") or
-                al_equal(op, "l.fmin") or
-                al_equal(op, "l.fmax") or
-                al_equal(op, "l.fsub") or
-                al_equal(op, "l.fneg") or
-                al_equal(op, "l.fabs") or
-                al_equal(op, "l.fadd") or
-                al_equal(op, "l.fmul") or
-                al_equal(op, "l.fdiv") or
-                al_equal(op, "l.fsqrt") or
-                al_equal(op, "l.ffloor") or
-                al_equal(op, "l.fceil") or
-                al_equal(op, "l.ftrunc"))
-            else 0
-        ) if al_num_eq(c2, 102) else (256 if ((al_num_eq(c2, 111) and al_equal(op, "l.or")) or
-            (al_num_eq(c2, 120) and al_equal(op, "l.xor")) or
-            (al_num_eq(c2, 116) and al_equal(op, "l.trunc")) or
-            (al_num_eq(c2, 98) and al_equal(op, "l.bswap"))) else 0)))))))
+            lambda c2:
+                ((128 if al_equal(op, "l.load") else (16 if al_equal(op, "l.loadx") else 0)) if al_num_eq(c2, 108) else ((4 if al_equal(op, "l.sar") else (64 if al_equal(op, "l.sdiv") else 0)) if al_num_eq(c2, 115) else ((8 if al_equal(op, "l.ult") else (64 if al_equal(op, "l.udiv") else 0)) if al_num_eq(c2, 117) else ((256 if al_equal(op, "l.or") else 0) if al_num_eq(c2, 111) else ((256 if al_equal(op, "l.xor") else 0) if al_num_eq(c2, 120) else ((256 if al_equal(op, "l.trunc") else 0) if al_num_eq(c2, 116) else ((256 if al_equal(op, "l.bswap") else 0) if al_num_eq(c2, 98) else ((
+                    32
+                    if (al_equal(op, "l.fcmp") or
+                        al_equal(op, "l.fmin") or
+                        al_equal(op, "l.fmax") or
+                        al_equal(op, "l.fsub") or
+                        al_equal(op, "l.fneg") or
+                        al_equal(op, "l.fabs") or
+                        al_equal(op, "l.fadd") or
+                        al_equal(op, "l.fmul") or
+                        al_equal(op, "l.fdiv") or
+                        al_equal(op, "l.fsqrt") or
+                        al_equal(op, "l.ffloor") or
+                        al_equal(op, "l.fceil") or
+                        al_equal(op, "l.ftrunc"))
+                    else 0
+                ) if al_num_eq(c2, 102) else 0))))))))
+        )(al_at(op, 2)) if (al_num_eq(c0, 108) and al_num_eq(al_at(op, 1), 46)) else (32 if (al_num_eq(c0, 104) and
+            (ln >= 9) and
+            al_num_eq(al_at(op, 2), 102) and
+            (al_equal(op, "h.f64.box") or al_equal(op, "h.f64.unbox"))) else 0))
         return xa_air_m4b_l_op_mask_insts(insts, al_wrap((i + 1)), n, (m | bit))
 
 # Single-pass O(insts) feature bitmask across `blocks[b..nb)` (bit 1=cold/pwf-cold, 2=loop-header, 4..256=opcodes).
@@ -4540,12 +4552,12 @@ def xa_air_m4b_opt_l_fn_pre(fn0):
             f2b = (f2p if (al_eq(f2p, f00) and al_num_eq((pm & 8), 0)) else xa_air_opt_bw_fn(f2p))
             return xa_air_opt_l_cse_imm64_fn(xa_air_opt_kb_lo32_fn(xa_air_opt_l_o2_post_pre(f2b)))
 
-# Prescanned bit-identical M4b twin of `xa-air-opt-l-fn-post-ro`: skips provably no-op DAG `uiv2` rollback loops
-# (`c-base == 0`), `-O1`-only skips, and idempotent `r1-sar3` / `r1-sink-br` re-runs.
-def xa_air_m4b_opt_l_fn_post_ro(fn, ro_fns):
-    nm = str(xa_air_fn_name(fn))
+# Prescanned bit-identical M4b twin of `xa-air-opt-l-fn-post-ro` with optional `lpres` map for length-root CSE.
+def xa_air_m4b_opt_l_fn_post_ro_lp(fn, ro_fns, lpres):
+    nm0 = xa_air_fn_name(fn)
+    nm = (nm0 if stringp(nm0) else str(nm0))
     bnm = xa_air_m4b_base_nm(nm)
-    if (not al_equal(nm, bnm)):
+    if (not al_eq(nm, bnm)):
         return xa_air_opt_l_fn_post_ro(fn, ro_fns)
     else:
         loop_p = xa_air_opt_loop_enabled_p(fn)
@@ -4602,7 +4614,7 @@ def xa_air_m4b_opt_l_fn_post_ro(fn, ro_fns):
                 if (al_truthy(s3f2) and al_eq(q11, q10) and al_eq(q12, q11))
                 else xa_air_opt_r1_sar3_fn(q12)
             )
-            q14 = xa_air_opt_r2_post_dom_fn(q13)
+            q14 = xa_air_kd_post_seed_fn_lp(xa_air_opt_r2_post_dom_fn(q13), lpres)
             q15 = xa_air_opt_r1_sink_br_fn(q14)
             q16 = (q15 if (al_eq(q15, q6) and al_num_eq((qm & 16), 0)) else xa_air_opt_r1_load2_win_fn(q15))
             q17 = xa_air_opt_kb_lo32_fn((q16 if (al_eq(q15, q14) and al_eq(q16, q15)) else xa_air_opt_r1_sink_br_fn(q16)))
@@ -4625,7 +4637,15 @@ def xa_air_m4b_opt_l_fn_post_ro(fn, ro_fns):
             else:
                 return q19
 
+# Prescanned bit-identical M4b twin of `xa-air-opt-l-fn-post-ro`.
+def xa_air_m4b_opt_l_fn_post_ro(fn, ro_fns):
+    return xa_air_m4b_opt_l_fn_post_ro_lp(fn, ro_fns, None)
+
+# Prescanned bit-identical M4b twin of `xa-air-opt-l-fn` with optional `lpres`.
+def xa_air_m4b_opt_l_fn_lp(fn0, lpres):
+    return xa_air_m4b_opt_l_fn_post_ro_lp(xa_air_m4b_opt_l_fn_pre(fn0), None, lpres)
+
 # Prescanned bit-identical M4b twin of `xa-air-opt-l-fn`.
 def xa_air_m4b_opt_l_fn(fn0):
-    return xa_air_m4b_opt_l_fn_post_ro(xa_air_m4b_opt_l_fn_pre(fn0), None)
+    return xa_air_m4b_opt_l_fn_post_ro_lp(xa_air_m4b_opt_l_fn_pre(fn0), None, None)
 

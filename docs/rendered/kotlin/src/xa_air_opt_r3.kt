@@ -1414,7 +1414,8 @@ fun xaAirOptR2PostFn(fn: Any?): Any? {
         val f4s = if (f4 == f3u) f4 else xaAirOptR1Sar3FnEx(f4, true)
         val f5 = if (szP != null) f4s else xaAirOptR3MlLoopFn(f4s)
         val f5b = xaAirOptR4PostFn(f5)
-        val f6 = xaAirOptR3OrderLatchFn(f5b)
+        val f6a = xaAirOptR3OrderLatchFn(f5b)
+        val f6 = xaAirR8SinkCallAddkFn(f6a)
         if (f6 == fn) {
             return fn
         } else {
@@ -1493,12 +1494,16 @@ fun xaAirOptR2PostModData(fns: Any?, modData: Any?): Any? {
             return fns
         }
         !(xaAirAnyO2NonSizeP(fns) != null) -> {
-            if (!(xaAirR2AnyOsEligP(fns) != null)) {
-                return fns
-            } else if (xaListLen(fns) < 8L) {
-                return xaAirR2OsLoop(fns, null)
-            } else {
-                return xaBeX64VecToList(pmapVec(xaAirR2ParMapOsOne, xaAirListToVec(fns)))
+            when {
+                !(xaAirR2AnyOsEligP(fns) != null) -> {
+                    return fns
+                }
+                xaListLen(fns) < 8L -> {
+                    return xaAirR2OsLoop(fns, null)
+                }
+                else -> {
+                    return xaBeX64VecToList(pmapVec(xaAirR2ParMapOsOne, xaAirListToVec(fns)))
+                }
             }
         }
         else -> {
@@ -5349,7 +5354,7 @@ private fun xaAirR3wgDomDfs(blocks: List<Any?>, wl: Any?, dchM: Any?, instTgts: 
 }
 
 // Collect `dset` (all blocks dominated by `b0`) for multi-latch callers; returns `(cons dset-map n)` or nil.
-private fun xaAirR3wgDomSet(blocks: List<Any?>, b: Long, nb: Long, b0: Long, idom: Any?, instTgts: Any?, acc: Any?, n: Long): Any? {
+fun xaAirR3wgDomSet(blocks: List<Any?>, b: Long, nb: Long, b0: Long, idom: Any?, instTgts: Any?, acc: Any?, n: Long): Any? {
     val r = xaAirR3wgDomDfs(
         blocks,
         listOf(b0),
@@ -5367,7 +5372,7 @@ private fun xaAirR3wgDomSet(blocks: List<Any?>, b: Long, nb: Long, b0: Long, ido
 }
 
 // Collect all SSA defs & block names in `bids`, excluding `b0`'s prefix `0..split-idx-1` and `b0`'s params.
-private fun xaAirR3wgDset(bids: Any?, b0: Long, sp: Long, blocks: Any?, dset: Any?, bsetN: Any?): Any? {
+fun xaAirR3wgDset(bids: Any?, b0: Long, sp: Long, blocks: Any?, dset: Any?, bsetN: Any?): Any? {
     if (bids == null) {
         return Pair(dset, bsetN)
     } else {
@@ -7078,7 +7083,7 @@ fun xaAirOptR3MlUnboxIvFn(fn: Any?): Any? {
 }
 
 // Shared cold-marker + preheader replacement for `r3ss-peel-entry` and `r3mb-ver`.
-private fun xaAirR3mlMarkCold(blocks: List<Any?>, b: Long, nb: Long, h: Long, flag: Any?, pre: Long, npre: Any?, dset: Any?, acc: Any?): Any? {
+fun xaAirR3mlMarkCold(blocks: List<Any?>, b: Long, nb: Long, h: Long, flag: Any?, pre: Long, npre: Any?, dset: Any?, acc: Any?): Any? {
     if (b >= nb) {
         return xaAirListToVec(reverse(acc))
     } else {

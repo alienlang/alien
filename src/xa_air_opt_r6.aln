@@ -2867,7 +2867,8 @@
         xa-air-opt-r11-untag-cmp-fn
         xa-air-opt-r13-scale-guard-fn
         xa-air-opt-r13-nonneg-ne-neg-fn
-        xa-air-opt-r17-post-mod-fn))))
+        xa-air-opt-r17-post-mod-fn
+        xa-air-r8-cd-strided-bce-fn))))
 (def xa-air-opt-r10-post-mod-fns (fns acc)
   (cond
     ((and (null acc) (fx>= (xa-list-len fns) 8))
@@ -2876,9 +2877,10 @@
     (t
      (xa-air-opt-r10-post-mod-fns (cdr fns) (cons (xa-air-opt-r10-post-mod-one (car fns)) acc)))))
 
-;; Post-`r4-unbox-fix-param` cleanup: re-run `untag-affine` + `i32-sar3` + `win-guard` on unboxed functions!
+;; Post-`r4-unbox-fix-param` cleanup: re-run `untag-affine` + `i32-sar3` + `win-guard` + `sink-call-addk`!
 (def xa-air-opt-r6-post-r4uf-fn (fn)
-  (let ((u (xa-air-opt-r5-untag-affine-fn fn)))
-    (if (eq u fn) fn
-      (xa-air-opt-l-cfg-dce
-        (xa-air-opt-r3-win-guard-fn (xa-air-opt-r4-i32-sar3-fn (xa-air-r2j-loop u 16)))))))
+  (let* ((u (xa-air-opt-r5-untag-affine-fn fn))
+         (f1 (if (eq u fn) fn
+               (xa-air-opt-l-cfg-dce
+                 (xa-air-opt-r3-win-guard-fn (xa-air-opt-r4-i32-sar3-fn (xa-air-r2j-loop u 16)))))))
+    (xa-air-r8-sink-call-addk-fn f1)))
