@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 113 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 138 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -359,6 +359,13 @@ template <typename T> inline int64_t al_int(const T& x) {
   else if constexpr (requires { x.has_value(); *x; }) return x.has_value() ? al_int(*x) : 0;
   else { (void)x; return 0; }
 }
+template <typename T> inline double al_f64(const T& x) {
+  using D = std::decay_t<T>;
+  if constexpr (std::is_arithmetic_v<D> && !std::is_same_v<D, bool>) return static_cast<double>(x);
+  else if constexpr (std::is_same_v<D, AlVal>) return static_cast<double>(x);
+  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() ? al_f64(*x) : 0.0;
+  else { (void)x; return 0.0; }
+}
 template <typename C, typename I> inline auto al_at(const C& c, const I& idx) {
   using D = std::decay_t<C>;
   const int64_t raw = al_int(idx);
@@ -382,7 +389,63 @@ template <std::size_t I, typename C> inline auto al_at_c(const C& c) {
   } else { return al_at(c, static_cast<int64_t>(I)); }
 }
 template <typename C, typename I> inline auto al_nth(const C& c, const I& i) { return al_at(c, i); }
+template <typename C, typename I> inline auto al_vec_ref(const C& c, const I& i) { return al_at(c, i); }
+template <typename C, typename I, typename D> inline auto al_vec_get_or(const C& c, const I& idx, const D& d) {
+  using DC = std::decay_t<C>;
+  if constexpr (requires { c.size(); c[std::size_t{0}]; } && !std::is_same_v<DC, std::string>) {
+    using E = typename DC::value_type;
+    const int64_t n = static_cast<int64_t>(c.size()), raw = al_int(idx), k = raw < 0 ? raw + n : raw;
+    return (k >= 0 && k < n) ? c[static_cast<std::size_t>(k)] : static_cast<E>(d);
+  } else { (void)c; (void)idx; return AlVal(d); }
+}
 inline std::vector<int64_t> al_i64_vec_make(int64_t n, int64_t v) { return std::vector<int64_t>(static_cast<std::size_t>(n > 0 ? n : 0), v); }
+inline std::vector<uint8_t> al_u8_vec_make(int64_t n, int64_t v) { return std::vector<uint8_t>(static_cast<std::size_t>(n > 0 ? n : 0), static_cast<uint8_t>(v)); }
+inline std::vector<AlVal> al_vec_make(int64_t n, AlVal v) { return std::vector<AlVal>(static_cast<std::size_t>(n > 0 ? n : 0), std::move(v)); }
+template <typename C, typename I, typename V> inline C al_vec_set(C c, const I& idx, const V& v) {
+  if constexpr (requires { c.size(); c[std::size_t{0}]; typename C::value_type; }) {
+    using E = typename C::value_type;
+    const int64_t k = al_int(idx);
+    if (k >= 0 && k < static_cast<int64_t>(c.size())) {
+      if constexpr (std::is_integral_v<E> && !std::is_same_v<E, bool>) c[static_cast<std::size_t>(k)] = static_cast<E>(al_int(v));
+      else if constexpr (std::is_floating_point_v<E>) c[static_cast<std::size_t>(k)] = static_cast<E>(al_f64(v));
+      else c[static_cast<std::size_t>(k)] = static_cast<E>(v);
+    }
+  } else { (void)idx; (void)v; }
+  return c;
+}
+template <typename C, typename V> inline C al_vec_push(C c, const V& v) {
+  using DC = std::decay_t<C>;
+  if constexpr (requires { typename DC::value_type; c.size(); c.push_back(std::declval<typename DC::value_type>()); } && !std::is_same_v<DC, std::string>) {
+    using E = typename DC::value_type;
+    using DV = std::decay_t<V>;
+    constexpr std::size_t max_len = std::is_same_v<E, uint8_t> ? 268435456u : ((std::is_same_v<E, int32_t> || std::is_same_v<E, float>) ? 134217724u : 33554432u);
+    if constexpr (std::is_same_v<E, uint8_t>) {
+      if constexpr (!std::is_integral_v<DV> || std::is_same_v<DV, bool>) throw std::runtime_error("u8-vec: expected integer");
+      const int64_t iv = static_cast<int64_t>(v);
+      if (iv < 0 || iv > 255) throw std::runtime_error("u8 out of range");
+      if (c.size() >= max_len) throw std::out_of_range("vector size limit exceeded");
+      c.push_back(static_cast<uint8_t>(iv));
+    } else if constexpr (std::is_same_v<E, int32_t>) {
+      if constexpr (!std::is_integral_v<DV> || std::is_same_v<DV, bool>) throw std::runtime_error("i32-vec: expected integer");
+      const int64_t iv = static_cast<int64_t>(v);
+      if (iv < -2147483648LL || iv > 2147483647LL) throw std::runtime_error("i32 out of range");
+      if (c.size() >= max_len) throw std::out_of_range("vector size limit exceeded");
+      c.push_back(static_cast<int32_t>(iv));
+    } else if constexpr (std::is_same_v<E, int64_t>) {
+      if constexpr (!std::is_integral_v<DV> || std::is_same_v<DV, bool>) throw std::runtime_error("i64-vec: expected integer");
+      if (c.size() >= max_len) throw std::out_of_range("vector size limit exceeded");
+      c.push_back(static_cast<int64_t>(v));
+    } else if constexpr (std::is_same_v<E, float> || std::is_same_v<E, double>) {
+      if constexpr (!std::is_arithmetic_v<DV> || std::is_same_v<DV, bool>) throw std::runtime_error("float-vec: expected number");
+      if (c.size() >= max_len) throw std::out_of_range("vector size limit exceeded");
+      c.push_back(static_cast<E>(v));
+    } else {
+      if (c.size() >= max_len) throw std::out_of_range("vector size limit exceeded");
+      c.push_back(static_cast<E>(v));
+    }
+    return c;
+  } else { (void)v; throw std::runtime_error("vec-push: expected vector"); }
+}
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
   if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());
@@ -465,20 +528,22 @@ template <typename C> inline auto al_reverse(const C& xs) {
 [[nodiscard]] std::tuple<bool, std::vector<AlVal>> xao_try_fold_nid_g(AlSym op, int64_t nid, int64_t node_cap, std::vector<AlVal> eg, auto impure_fns, XaoShadowSet shadow, auto gen);
 [[nodiscard]] std::tuple<bool, std::vector<AlVal>> xao_root_fold_ops(auto ops, int64_t root_nid, int64_t node_cap, std::vector<AlVal> eg, auto impure_fns, XaoShadowSet shadow, bool chg);
 [[nodiscard]] std::tuple<bool, std::vector<AlVal>> xao_root_fold_nids(AlSym op, XaoIntList nids, int64_t root_nid, int64_t node_cap, std::vector<AlVal> eg, auto impure_fns, XaoShadowSet shadow, bool chg);
+[[nodiscard]] XaoIntMap xao_pv_to_uf_map(std::vector<int64_t> pv, int64_t i, int64_t n, XaoUniqIntMap acc);
 [[nodiscard]] std::tuple<int64_t, std::vector<AlVal>> xao_extract_best(int64_t cid, AlVal costs, std::vector<AlVal> eg, XaoIntSet vis, auto impure_fns, XaoShadowSet shadow);
-[[nodiscard]] AlVal xao_explain_nodes(auto u, auto v, auto adj, auto rawtbl, auto depth);
+[[nodiscard]] AlVal xao_explain_nodes(auto u, auto v, std::vector<AlVal> adj, std::vector<AlVal> raw_v, int64_t n, auto depth);
 
-/// Construct an empty 8-slot HAMT-backed e-graph state vector.
+/// Construct an empty 9-slot e-graph state vector backed by dense 32-way persistent vectors.
 [[nodiscard]] AlVal xao_eg_empty() {
   return std::vector<AlVal>{
     int64_t{0},
+    pvec_empty(),
+    pvec_empty(),
     AlMap{},
-    AlMap{},
-    AlMap{},
-    AlMap{},
+    pvec_empty(),
     nullptr,
+    pvec_empty(),
     AlMap{},
-    AlMap{},
+    pvec_empty(),
   };
 }
 
@@ -487,13 +552,14 @@ template <typename C> inline auto al_reverse(const C& xs) {
   return al_at_c<0>(eg);
 }
 
-/// Return the union-find parent HAMT from an e-graph.
-[[nodiscard]] XaoIntMap xao_eg_uf(std::vector<AlVal> eg) {
+/// Return the union-find parent persistent vector from an e-graph.
+[[nodiscard]] std::vector<int64_t> xao_eg_uf(std::vector<AlVal> eg) {
   return al_at_c<1>(eg);
 }
 
-/// Return the node-ID to node-data HAMT from an e-graph.
-[[nodiscard]] XaoRawTable xao_eg_raw(std::vector<AlVal> eg) {
+/// Return the internal node-ID to node-data persistent vector from an e-graph.
+// local
+[[nodiscard]] std::vector<std::vector<AlVal>> xao_eg_raw_pv(std::vector<AlVal> eg) {
   return al_at_c<2>(eg);
 }
 
@@ -502,8 +568,9 @@ template <typename C> inline auto al_reverse(const C& xs) {
   return al_at_c<3>(eg);
 }
 
-/// Return the root class-ID to member node-ID list HAMT from an e-graph.
-[[nodiscard]] XaoClassMap xao_eg_classes(std::vector<AlVal> eg) {
+/// Return the internal root class-ID to member node-ID list persistent vector from an e-graph.
+// local
+[[nodiscard]] std::vector<XaoIntList> xao_eg_cls_pv(std::vector<AlVal> eg) {
   return al_at_c<4>(eg);
 }
 
@@ -512,14 +579,81 @@ template <typename C> inline auto al_reverse(const C& xs) {
   return al_at_c<5>(eg);
 }
 
-/// Return the HAMT of node IDs marked reduced by directional rewrites (for extraction tie-breaking).
-[[nodiscard]] XaoIntSet xao_eg_reduced(std::vector<AlVal> eg) {
+/// Return the internal reduced-flag persistent vector from an e-graph.
+// local
+[[nodiscard]] std::vector<bool> xao_eg_red_pv(std::vector<AlVal> eg) {
   return al_at_c<6>(eg);
 }
 
 /// Return the operator-indexed HAMT mapping op symbols to canonical node IDs for fast e-matching.
 [[nodiscard]] XaoOpnidsMap xao_eg_opnids(std::vector<AlVal> eg) {
   return al_at_c<7>(eg);
+}
+
+/// Return the internal union-find rank persistent vector from an e-graph.
+// local
+[[nodiscard]] std::vector<int64_t> xao_eg_rank_pv(std::vector<AlVal> eg) {
+  return al_at_c<8>(eg);
+}
+
+/// Materialize a HAMT raw node table from `raw-pv` on demand for external callers.
+// local
+// !unique: acc: (!map i64 vec)
+[[nodiscard]] XaoRawTable xao_pv_to_raw_map(std::vector<std::vector<AlVal>> pv, int64_t i, int64_t n, std::unordered_map<int64_t, std::vector<AlVal>> acc) {
+  if (i >= n) {
+    return acc;
+  } else {
+    return xao_pv_to_raw_map(pv, al_fx_add(i, int64_t{1}), n, al_put(acc, i, al_vec_ref(pv, i)));
+  }
+}
+
+/// Materialize a HAMT class-membership table from `cls-pv` on demand for external callers.
+// local
+[[nodiscard]] XaoClassMap xao_pv_to_cls_map(std::vector<XaoIntList> pv, int64_t i, int64_t n, XaoUniqClassMap acc) {
+  if (i >= n) {
+    return acc;
+  } else {
+    const auto xs = al_vec_ref(pv, i);
+    return xao_pv_to_cls_map(
+      pv,
+      al_fx_add(i, int64_t{1}),
+      n,
+      al_if(al_is_null(xs), [&]() { return acc; }, [&]() { return al_put(acc, i, xs); })
+    );
+  }
+}
+
+/// Materialize a HAMT reduced-node set from `red-pv` on demand for external callers.
+// local
+[[nodiscard]] XaoIntSet xao_pv_to_red_map(std::vector<bool> pv, int64_t i, int64_t n, XaoUniqIntSet acc) {
+  if (i >= n) {
+    return acc;
+  } else {
+    return xao_pv_to_red_map(
+      pv,
+      al_fx_add(i, int64_t{1}),
+      n,
+      al_if(al_truthy(al_vec_ref(pv, i)), [&]() { return al_put(acc, i, true); }, [&]() { return acc; })
+    );
+  }
+}
+
+/// Return the node-ID to node-data HAMT from an e-graph (materialized on demand from dense `raw-pv`).
+[[nodiscard]] XaoRawTable xao_eg_raw(std::vector<AlVal> eg) {
+  const auto pv = al_at_c<2>(eg);
+  return xao_pv_to_raw_map(pv, int64_t{0}, al_len(pv), {});
+}
+
+/// Return the root class-ID to member node-ID list HAMT from an e-graph (materialized on demand from dense `cls-pv`).
+[[nodiscard]] XaoClassMap xao_eg_classes(std::vector<AlVal> eg) {
+  const auto pv = al_at_c<4>(eg);
+  return xao_pv_to_cls_map(pv, int64_t{0}, al_len(pv), AlMap{});
+}
+
+/// Return the HAMT of node IDs marked reduced by directional rewrites (materialized on demand from dense `red-pv`).
+[[nodiscard]] XaoIntSet xao_eg_reduced(std::vector<AlVal> eg) {
+  const auto pv = al_at_c<6>(eg);
+  return xao_pv_to_red_map(pv, int64_t{0}, al_len(pv), AlMap{});
 }
 
 /// Return the (leaf ...) or (app op args) e-node shape from a node-data record.
@@ -542,13 +676,108 @@ template <typename C> inline auto al_reverse(const C& xs) {
   return al_at_c<3>(nd);
 }
 
-/// Follow union-find parent links in the HAMT to find an e-class's canonical root ID.
-[[nodiscard]] int64_t xao_find(int64_t cid, XaoIntMap uf) {
+/// Follow union-find parent links in persistent vector `par` of length `n` to find the canonical root of `cid`.
+// local
+[[nodiscard]] int64_t xao_uf_find_pv(int64_t cid, std::vector<int64_t> par, int64_t n) {
+  if ((cid < int64_t{0}) || (cid >= n)) {
+    return cid;
+  } else {
+    const auto p = al_vec_ref(par, cid);
+    if (p == cid) {
+      return cid;
+    } else {
+      return xao_uf_find_pv(p, par, n);
+    }
+  }
+}
+
+/// Follow union-find parent links in borrowed flat `&i64-vec` `par` of length `n` to find the canonical root of `cid`.
+// local
+[[nodiscard]] int64_t xao_uf_find_i64v(int64_t cid, const std::vector<int64_t>& par, int64_t n) {
+  if ((cid < int64_t{0}) || (cid >= n)) {
+    return cid;
+  } else {
+    const auto p = al_vec_ref(par, cid);
+    if (p == cid) {
+      return cid;
+    } else {
+      return xao_uf_find_i64v(p, par, n);
+    }
+  }
+}
+
+/// Follow union-find parent links in a legacy HAMT parent map (used by unit-test fallbacks).
+// local
+[[nodiscard]] int64_t xao_uf_find_map(int64_t cid, XaoIntMap uf) {
   const auto par = al_get(uf, cid);
   if (al_is_null(par)) {
     return cid;
   } else {
-    return xao_find(par, uf);
+    return xao_uf_find_map(par, uf);
+  }
+}
+
+/// Follow union-find parent links in `uf` (`pvec`, `i64-vec`, or legacy HAMT) to find an e-class's canonical root ID.
+[[nodiscard]] int64_t xao_find(int64_t cid, auto uf) {
+  if (al_truthy(al_is_vec(uf))) {
+    return xao_uf_find_pv(cid, al_narrow<std::vector<int64_t>>(uf), al_len(uf));
+  } else if (al_is_vec(uf)) {
+    return xao_uf_find_i64v(cid, al_narrow<std::vector<int64_t>>(uf), al_len(uf));
+  } else {
+    return xao_uf_find_map(cid, al_narrow<XaoIntMap>(uf));
+  }
+}
+
+/// Extend persistent parent vector `par` with self-parent roots so index `need` is valid.
+// local
+[[nodiscard]] std::vector<int64_t> xao_uf_ensure_par(std::vector<int64_t> par, int64_t need) {
+  const auto n = al_len(par);
+  if (need < n) {
+    return par;
+  } else {
+    return xao_uf_ensure_par(al_vec_push(par, n), need);
+  }
+}
+
+/// Extend persistent rank vector `rk` with zero ranks so index `need` is valid.
+// local
+[[nodiscard]] std::vector<int64_t> xao_uf_ensure_rank(std::vector<int64_t> rk, int64_t need) {
+  const auto n = al_len(rk);
+  if (need < n) {
+    return rk;
+  } else {
+    return xao_uf_ensure_rank(al_vec_push(rk, int64_t{0}), need);
+  }
+}
+
+/// Path-compress every node along `x -> ... -> root` directly to `root` in persistent vector `par`.
+// local
+[[nodiscard]] std::vector<int64_t> xao_uf_compress_pv(int64_t x, int64_t root, std::vector<int64_t> par) {
+  if (x == root) {
+    return par;
+  } else {
+    const auto p = al_vec_ref(par, x);
+    if (p == root) {
+      return par;
+    } else {
+      return xao_uf_compress_pv(p, root, al_vec_set(par, x, root));
+    }
+  }
+}
+
+/// Path-compress every node along `x -> ... -> root` directly to `root` in place on `!i64-vec` `par`.
+// local
+// !unique: par: !i64-vec, -> !i64-vec
+[[nodiscard]] std::vector<int64_t> xao_uf_compress_i64v(int64_t x, int64_t root, std::vector<int64_t> par) {
+  if (x == root) {
+    return par;
+  } else {
+    const auto p = al_vec_ref(par, x);
+    if (p == root) {
+      return par;
+    } else {
+      return xao_uf_compress_i64v(p, root, al_vec_set(par, x, root));
+    }
   }
 }
 
@@ -570,29 +799,40 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
-/// Return true when every e-class ID in `args` is already a union-find root, letting e-node canonicalization skip list allocation.
-[[nodiscard]] bool xao_canon_args_same_p(XaoIntList args, XaoIntMap uf) {
+/// Return true when every e-class ID in `args` is already a union-find root in `par`.
+// local
+[[nodiscard]] bool xao_canon_args_same_pv_p(XaoIntList args, std::vector<int64_t> par, int64_t n) {
   if (al_is_null(args)) {
     return true;
-  } else if (!(al_has(uf, al_head(args)))) {
-    return xao_canon_args_same_p(al_tail(args), uf);
   } else {
-    return false;
+    const auto a = al_head(args);
+    if ((a >= n) || (al_vec_ref(par, a) == a)) {
+      return xao_canon_args_same_pv_p(al_tail(args), par, n);
+    } else {
+      return false;
+    }
   }
 }
 
-/// Canonicalize a list of child e-node IDs via union-find lookup.
-[[nodiscard]] XaoIntList xao_canon_args_loop(XaoIntList args, XaoIntMap uf, XaoIntList acc) {
+/// Canonicalize a list of child e-node IDs via persistent union-find lookup.
+// local
+[[nodiscard]] XaoIntList xao_canon_args_pv_loop(XaoIntList args, std::vector<int64_t> par, int64_t n, XaoIntList acc) {
   if (al_is_null(args)) {
     return al_reverse(acc);
   } else {
-    return xao_canon_args_loop(al_tail(args), uf, al_cons(xao_find(al_head(args), uf), acc));
+    return xao_canon_args_pv_loop(
+      al_tail(args),
+      par,
+      n,
+      al_cons(xao_uf_find_pv(al_head(args), par, n), acc)
+    );
   }
 }
 
-/// Canonicalize common unary and binary nodes in one root pass; retain the original key if nothing changes.
-[[nodiscard]] AlVal xao_canon_enode(auto enode, XaoIntMap uf) {
-  if (al_eq(al_head(enode), al_sym("leaf")) || (al_len(uf) == int64_t{0})) {
+/// Canonicalize common unary and binary nodes in one root pass over persistent `uf`; retain original key if unchanged.
+[[nodiscard]] AlVal xao_canon_enode(auto enode, std::vector<int64_t> uf) {
+  const auto n = al_len(uf);
+  if (al_eq(al_head(enode), al_sym("leaf")) || (n == int64_t{0})) {
     return enode;
   } else {
     const auto args = al_head(al_tail(al_tail(enode)));
@@ -600,7 +840,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
       return enode;
     } else if (al_is_null(al_tail(args))) {
       const auto a = al_head(args);
-      const auto r = xao_find(a, uf);
+      const auto r = xao_uf_find_pv(a, uf, n);
       if (a == r) {
         return enode;
       } else {
@@ -609,27 +849,100 @@ template <typename C> inline auto al_reverse(const C& xs) {
     } else if (al_is_null(al_tail(al_tail(args)))) {
       const auto a = al_head(args);
       const auto b = al_head(al_tail(args));
-      const auto ra = xao_find(a, uf);
-      const auto rb = xao_find(b, uf);
+      const auto ra = xao_uf_find_pv(a, uf, n);
+      const auto rb = xao_uf_find_pv(b, uf, n);
       if ((a == ra) && (b == rb)) {
         return enode;
       } else {
         return al_list(al_sym("app"), al_head(al_tail(enode)), al_list(ra, rb));
       }
-    } else if (xao_canon_args_same_p(args, uf)) {
+    } else if (xao_canon_args_same_pv_p(args, uf, n)) {
       return enode;
     } else {
-      return al_list(al_sym("app"), al_head(al_tail(enode)), xao_canon_args_loop(args, uf, nullptr));
+      return al_list(
+        al_sym("app"),
+        al_head(al_tail(enode)),
+        xao_canon_args_pv_loop(args, uf, n, nullptr)
+      );
     }
   }
 }
 
-/// Reconstruct argument expressions, total AST size, and combined purity from child node IDs.
-[[nodiscard]] std::tuple<std::vector<AlVal>, int64_t, AlVal> xao_build_expr_args(XaoIntList cids, XaoRawTable rawtbl, std::vector<AlVal> acc_exprs, int64_t acc_sz, auto all_pure) {
+/// Return true when every e-class ID in `args` is already a root in borrowed flat `&i64-vec` `par`.
+// local
+[[nodiscard]] bool xao_canon_args_same_i64v_p(XaoIntList args, const std::vector<int64_t>& par, int64_t n) {
+  if (al_is_null(args)) {
+    return true;
+  } else {
+    const auto a = al_head(args);
+    if ((a >= n) || (al_vec_ref(par, a) == a)) {
+      return xao_canon_args_same_i64v_p(al_tail(args), par, n);
+    } else {
+      return false;
+    }
+  }
+}
+
+/// Canonicalize a list of child e-node IDs via flat `&i64-vec` union-find lookup.
+// local
+[[nodiscard]] XaoIntList xao_canon_args_i64v_loop(XaoIntList args, const std::vector<int64_t>& par, int64_t n, XaoIntList acc) {
+  if (al_is_null(args)) {
+    return al_reverse(acc);
+  } else {
+    return xao_canon_args_i64v_loop(
+      al_tail(args),
+      par,
+      n,
+      al_cons(xao_uf_find_i64v(al_head(args), par, n), acc)
+    );
+  }
+}
+
+/// Canonicalize an e-node against flat `&i64-vec` union-find `par` during congruence-closure rebuild.
+// local
+[[nodiscard]] AlVal xao_canon_enode_i64v(auto enode, const std::vector<int64_t>& par, int64_t n) {
+  if (al_eq(al_head(enode), al_sym("leaf")) || (n == int64_t{0})) {
+    return enode;
+  } else {
+    const auto args = al_head(al_tail(al_tail(enode)));
+    if (al_is_null(args)) {
+      return enode;
+    } else if (al_is_null(al_tail(args))) {
+      const auto a = al_head(args);
+      const auto r = xao_uf_find_i64v(a, par, n);
+      if (a == r) {
+        return enode;
+      } else {
+        return al_list(al_sym("app"), al_head(al_tail(enode)), al_list(r));
+      }
+    } else if (al_is_null(al_tail(al_tail(args)))) {
+      const auto a = al_head(args);
+      const auto b = al_head(al_tail(args));
+      const auto ra = xao_uf_find_i64v(a, par, n);
+      const auto rb = xao_uf_find_i64v(b, par, n);
+      if ((a == ra) && (b == rb)) {
+        return enode;
+      } else {
+        return al_list(al_sym("app"), al_head(al_tail(enode)), al_list(ra, rb));
+      }
+    } else if (xao_canon_args_same_i64v_p(args, par, n)) {
+      return enode;
+    } else {
+      return al_list(
+        al_sym("app"),
+        al_head(al_tail(enode)),
+        xao_canon_args_i64v_loop(args, par, n, nullptr)
+      );
+    }
+  }
+}
+
+/// Reconstruct argument expressions, total AST size, and combined purity from child node IDs in `raw-pv`.
+[[nodiscard]] std::tuple<std::vector<AlVal>, int64_t, AlVal> xao_build_expr_args(XaoIntList cids, std::vector<std::vector<AlVal>> raw_pv, std::vector<AlVal> acc_exprs, int64_t acc_sz, auto all_pure) {
   if (al_is_null(cids)) {
     return std::make_tuple(al_reverse(acc_exprs), acc_sz, all_pure);
   } else {
-    const auto nd = al_get(rawtbl, al_head(cids));
+    const auto nd = al_vec_ref(raw_pv, al_head(cids));
     const auto nsz = xao_nd_size(nd);
     const auto np = xao_nd_pure(nd);
     const auto next_sz = al_if(((acc_sz < int64_t{0}) || (nsz < int64_t{0})), [&]() { return int64_t{-1}; }, [&]() { return al_fx_add(acc_sz, nsz); });
@@ -644,7 +957,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
     }();
     return xao_build_expr_args(
       al_tail(cids),
-      rawtbl,
+      raw_pv,
       al_cons(xao_nd_expr(nd), acc_exprs),
       next_sz,
       next_p
@@ -653,7 +966,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Build a node-data vector (enode, concrete expr, AST size, purity) for a newly interned e-node.
-[[nodiscard]] std::vector<AlVal> xao_enode_to_ndata(auto enode, XaoRawTable rawtbl, auto impure_fns, XaoShadowSet shadow) {
+[[nodiscard]] std::vector<AlVal> xao_enode_to_ndata(auto enode, std::vector<std::vector<AlVal>> raw_pv, auto impure_fns, XaoShadowSet shadow) {
   if (al_eq(al_head(enode), al_sym("leaf"))) {
     const auto v = al_tail(enode);
     if (!al_is_pair(v)) {
@@ -664,7 +977,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
   } else {
     const auto op = al_nth(int64_t{1}, enode);
     const auto cids = al_nth(int64_t{2}, enode);
-    const auto [aexprs, asz, apure] = xao_build_expr_args(cids, rawtbl, {}, int64_t{1}, true);
+    const auto [aexprs, asz, apure] = xao_build_expr_args(cids, raw_pv, {}, int64_t{1}, true);
     const auto expr = al_cons(op, aexprs);
     const auto op_pure = al_and(
       (!al_is_null(apure)),
@@ -716,21 +1029,28 @@ template <typename C> inline auto al_reverse(const C& xs) {
 
 /// Allocate a new e-node ID and singleton e-class when hash-consing finds no canonical match.
 [[nodiscard]] std::tuple<int64_t, std::vector<AlVal>> xao_intern_fresh(auto enode, auto cn, std::vector<AlVal> eg, auto impure_fns, XaoShadowSet shadow) {
-  const auto nid = xao_eg_next(eg);
-  const auto nd = xao_enode_to_ndata(enode, xao_eg_raw(eg), impure_fns, shadow);
-  const auto nraw = al_put(xao_eg_raw(eg), nid, nd);
-  const auto nhc = al_put(xao_eg_hcons(eg), cn, nid);
-  const auto ncls = al_put(xao_eg_classes(eg), nid, al_list(nid));
-  const auto nop = al_if(al_eq(al_head(enode), al_sym("app")), [&]() { return xao_add_opnid(al_nth(int64_t{1}, enode), nid, xao_eg_opnids(eg)); }, [&]() { return xao_eg_opnids(eg); });
+  const auto nid = al_at_c<0>(eg);
+  const auto par0 = al_at_c<1>(eg);
+  const auto rk0 = al_at_c<8>(eg);
+  const auto npar = al_if((al_len(par0) == nid), [&]() { return al_vec_push(par0, nid); }, [&]() { return par0; });
+  const auto nrk = al_if((al_len(rk0) == nid), [&]() { return al_vec_push(rk0, int64_t{0}); }, [&]() { return rk0; });
+  const auto raw0 = al_at_c<2>(eg);
+  const auto nd = xao_enode_to_ndata(enode, raw0, impure_fns, shadow);
+  const auto nraw = al_vec_push(raw0, nd);
+  const auto nhc = al_put(al_at_c<3>(eg), cn, nid);
+  const auto ncls = al_vec_push(al_at_c<4>(eg), al_list(nid));
+  const auto nred = al_vec_push(al_at_c<6>(eg), nullptr);
+  const auto nop = al_if(al_eq(al_head(enode), al_sym("app")), [&]() { return xao_add_opnid(al_nth(int64_t{1}, enode), nid, al_at_c<7>(eg)); }, [&]() { return al_at_c<7>(eg); });
   const auto neg = std::vector<AlVal>{
     al_fx_add(nid, int64_t{1}),
-    xao_eg_uf(eg),
+    npar,
     nraw,
     nhc,
     ncls,
-    xao_eg_pedges(eg),
-    xao_eg_reduced(eg),
+    al_at_c<5>(eg),
+    nred,
     nop,
+    nrk,
   };
   return std::make_tuple(nid, neg);
 }
@@ -740,31 +1060,37 @@ template <typename C> inline auto al_reverse(const C& xs) {
   if (al_eq(al_head(enode), al_sym("leaf"))) {
     return std::make_tuple(oldnid, eg);
   } else {
-    const auto rawtbl = xao_eg_raw(eg);
-    const auto oldnd = al_get(rawtbl, oldnid);
+    const auto raw_pv = al_at_c<2>(eg);
+    const auto oldnd = al_vec_ref(raw_pv, oldnid);
     if (al_equal(xao_nd_enode(oldnd), enode)) {
       return std::make_tuple(oldnid, eg);
     } else {
-      const auto nd = xao_enode_to_ndata(enode, rawtbl, impure_fns, shadow);
+      const auto nd = xao_enode_to_ndata(enode, raw_pv, impure_fns, shadow);
       if (al_equal(xao_nd_expr(oldnd), xao_nd_expr(nd))) {
         return std::make_tuple(oldnid, eg);
       } else {
-        const auto nid = xao_eg_next(eg);
-        const auto uf = xao_eg_uf(eg);
-        const auto root = xao_find(oldnid, uf);
-        const auto nuf = al_put(uf, nid, root);
-        const auto nraw = al_put(rawtbl, nid, nd);
+        const auto nid = al_at_c<0>(eg);
+        const auto par0 = al_at_c<1>(eg);
+        const auto rk0 = al_at_c<8>(eg);
+        const auto root = xao_uf_find_pv(oldnid, par0, al_len(par0));
+        const auto npar = al_if((al_len(par0) == nid), [&]() { return al_vec_push(par0, root); }, [&]() { return al_vec_set(xao_uf_ensure_par(par0, nid), nid, root); });
+        const auto rk1 = al_if((al_len(rk0) == nid), [&]() { return al_vec_push(rk0, int64_t{0}); }, [&]() { return xao_uf_ensure_rank(rk0, nid); });
+        const auto nrk = al_if((al_vec_ref(rk1, root) == int64_t{0}), [&]() { return al_vec_set(rk1, root, int64_t{1}); }, [&]() { return rk1; });
+        const auto nraw = al_vec_push(raw_pv, nd);
+        const auto ncls = al_vec_push(al_at_c<4>(eg), nullptr);
+        const auto nred = al_vec_push(al_at_c<6>(eg), nullptr);
         const auto edge = std::vector<AlVal>{nid, oldnid, al_sym("cong"), nullptr, nullptr};
-        const auto npf = al_cons(edge, xao_eg_pedges(eg));
+        const auto npf = al_cons(edge, al_at_c<5>(eg));
         const auto neg = std::vector<AlVal>{
           al_fx_add(nid, int64_t{1}),
-          nuf,
+          npar,
           nraw,
-          xao_eg_hcons(eg),
-          xao_eg_classes(eg),
+          al_at_c<3>(eg),
+          ncls,
           npf,
-          xao_eg_reduced(eg),
-          xao_eg_opnids(eg),
+          nred,
+          al_at_c<7>(eg),
+          nrk,
         };
         return std::make_tuple(nid, neg);
       }
@@ -774,8 +1100,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
 
 /// Hash-cons an e-node into the e-graph, recording a congruence proof edge when shapes differ.
 [[nodiscard]] std::tuple<int64_t, std::vector<AlVal>> xao_intern_raw(auto enode, std::vector<AlVal> eg, auto impure_fns, XaoShadowSet shadow) {
-  const auto cn = xao_canon_enode(enode, xao_eg_uf(eg));
-  const auto hit = al_map_get_or(xao_eg_hcons(eg), cn, int64_t{-1});
+  const auto cn = al_if((al_eq(al_head(enode), al_sym("leaf")) || al_is_null(al_at_c<5>(eg))), [&]() { return enode; }, [&]() { return xao_canon_enode(enode, al_at_c<1>(eg)); });
+  const auto hit = al_map_get_or(al_at_c<3>(eg), cn, int64_t{-1});
   if (hit >= int64_t{0}) {
     return xao_intern_existing(enode, hit, eg, impure_fns, shadow);
   } else {
@@ -916,55 +1242,165 @@ template <typename C> inline auto al_reverse(const C& xs) {
   );
 }
 
-/// Link distinct, already resolved roots without repeating union-find lookups. Keep the lowest root ID.
+/// Link distinct, already resolved roots using lowest-ID root (breaking rank ties by lowest root ID).
 [[nodiscard]] std::vector<AlVal> xao_union_roots(int64_t r1, int64_t r2, auto edge, std::vector<AlVal> eg) {
-  const auto uf = xao_eg_uf(eg);
-  const auto nuf = al_if((r1 < r2), [&]() { return al_put(uf, r2, r1); }, [&]() { return al_put(uf, r1, r2); });
-  const auto npf = al_cons(edge, xao_eg_pedges(eg));
-  return std::vector<AlVal>{
-    xao_eg_next(eg),
-    nuf,
-    xao_eg_raw(eg),
-    xao_eg_hcons(eg),
-    xao_eg_classes(eg),
-    npf,
-    xao_eg_reduced(eg),
-    xao_eg_opnids(eg),
-  };
-}
-
-/// Merge congruent nodes unless an earlier merge in the same batch already linked their roots.
-[[nodiscard]] std::vector<AlVal> xao_union(int64_t u, int64_t v, auto edge, std::vector<AlVal> eg) {
-  const auto uf = xao_eg_uf(eg);
-  const auto r1 = xao_find(u, uf);
-  const auto r2 = xao_find(v, uf);
   if (r1 == r2) {
     return eg;
   } else {
-    return xao_union_roots(r1, r2, edge, eg);
+    const auto mx = ((r1 > r2) ? r1 : r2);
+    const auto par = xao_uf_ensure_par(al_at_c<1>(eg), mx);
+    const auto rk = xao_uf_ensure_rank(al_at_c<8>(eg), mx);
+    const auto k1 = al_vec_ref(rk, r1);
+    const auto k2 = al_vec_ref(rk, r2);
+    const auto nr = ((r1 < r2) ? r1 : r2);
+    const auto ch = ((nr == r1) ? r2 : r1);
+    const auto npar = al_vec_set(par, ch, nr);
+    const auto nrk = al_if((k1 == k2), [&]() { return al_vec_set(rk, nr, al_fx_add(k1, int64_t{1})); }, [&]() { return rk; });
+    return std::vector<AlVal>{
+      al_at_c<0>(eg),
+      npar,
+      al_at_c<2>(eg),
+      al_at_c<3>(eg),
+      al_at_c<4>(eg),
+      al_cons(edge, al_at_c<5>(eg)),
+      al_at_c<6>(eg),
+      al_at_c<7>(eg),
+      nrk,
+    };
   }
 }
 
-/// Congruence closure rebuild (HAMT-accelerated, 100% tail-recursive)
-/// Compress all union-find parent pointers directly to their canonical roots after congruence closure.
-[[nodiscard]] XaoUniqIntMap xao_flatten_uf_loop(XaoIntList keys, XaoIntMap uf, XaoUniqIntMap acc) {
-  if (al_is_null(keys)) {
+/// Merge congruent nodes with path compression unless already in the same class.
+[[nodiscard]] std::vector<AlVal> xao_union(int64_t u, int64_t v, auto edge, std::vector<AlVal> eg) {
+  const auto par0 = al_at_c<1>(eg);
+  const auto n = al_len(par0);
+  const auto r1 = xao_uf_find_pv(u, par0, n);
+  const auto r2 = xao_uf_find_pv(v, par0, n);
+  if (r1 == r2) {
+    return eg;
+  } else {
+    const auto m1 = ((u > v) ? u : v);
+    const auto m2 = al_if((r1 > r2), [&]() { return r1; }, [&]() { return r2; });
+    const auto mx = al_if((m1 > m2), [&]() { return m1; }, [&]() { return m2; });
+    const auto par = xao_uf_ensure_par(par0, mx);
+    const auto rk = xao_uf_ensure_rank(al_at_c<8>(eg), mx);
+    const auto k1 = al_vec_ref(rk, r1);
+    const auto k2 = al_vec_ref(rk, r2);
+    const auto nr = al_if((r1 < r2), [&]() { return r1; }, [&]() { return r2; });
+    const auto ch = al_if((nr == r1), [&]() { return r2; }, [&]() { return r1; });
+    const auto par1 = al_vec_set(par, ch, nr);
+    const auto par2 = xao_uf_compress_pv(u, nr, par1);
+    const auto par3 = xao_uf_compress_pv(v, nr, par2);
+    const auto nrk = al_if((k1 == k2), [&]() { return al_vec_set(rk, nr, al_fx_add(k1, int64_t{1})); }, [&]() { return rk; });
+    return std::vector<AlVal>{
+      al_at_c<0>(eg),
+      par3,
+      al_at_c<2>(eg),
+      al_at_c<3>(eg),
+      al_at_c<4>(eg),
+      al_cons(edge, al_at_c<5>(eg)),
+      al_at_c<6>(eg),
+      al_at_c<7>(eg),
+      nrk,
+    };
+  }
+}
+
+/// Copy persistent `i64` vector `pv` into a mutable flat `!i64-vec` of length `n`.
+// local
+// !unique: dst: !i64-vec, -> !i64-vec
+[[nodiscard]] std::vector<int64_t> xao_pv_to_i64v(std::vector<int64_t> pv, int64_t i, int64_t n, std::vector<int64_t> dst) {
+  if (i >= n) {
+    return dst;
+  } else {
+    return xao_pv_to_i64v(pv, al_fx_add(i, int64_t{1}), n, al_vec_set(dst, i, al_vec_ref(pv, i)));
+  }
+}
+
+/// Copy borrowed flat `&i64-vec` `src` of length `n` into a persistent `(pvec i64)`.
+// local
+[[nodiscard]] std::vector<int64_t> xao_i64v_to_pv(const std::vector<int64_t>& src, int64_t i, int64_t n, std::vector<int64_t> acc) {
+  if (i >= n) {
     return acc;
   } else {
-    const auto k = al_head(keys);
-    const auto r = xao_find(k, uf);
-    if (k == r) {
-      return xao_flatten_uf_loop(al_tail(keys), uf, acc);
-    } else {
-      return xao_flatten_uf_loop(al_tail(keys), uf, al_put(acc, k, r));
-    }
+    return xao_i64v_to_pv(src, al_fx_add(i, int64_t{1}), n, al_vec_push(acc, al_vec_ref(src, i)));
   }
 }
 
-/// Enqueue a congruence merge pair when two colliding canonical e-nodes belong to different classes.
-[[nodiscard]] std::vector<std::pair<int64_t, int64_t>> xao_maybe_queue_merge(int64_t kept, int64_t dup, XaoIntMap uf, std::vector<std::pair<int64_t, int64_t>> merges) {
-  const auto r1 = xao_find(kept, uf);
-  const auto r2 = xao_find(dup, uf);
+/// Copy persistent `vec` table `pv` into a flat `!vec` of length `n`.
+// local
+// !unique: dst: !vec
+[[nodiscard]] std::vector<AlVal> xao_pv_to_vec(std::vector<AlVal> pv, int64_t i, int64_t n, std::vector<AlVal> dst) {
+  if (i >= n) {
+    return dst;
+  } else {
+    return xao_pv_to_vec(pv, al_fx_add(i, int64_t{1}), n, al_vec_set(dst, i, al_vec_ref(pv, i)));
+  }
+}
+
+/// Copy borrowed flat `&vec` `src` of length `n` into a persistent `pvec`.
+// local
+[[nodiscard]] std::vector<AlVal> xao_vec_to_pv(const std::vector<AlVal>& src, int64_t i, int64_t n, std::vector<AlVal> acc) {
+  if (i >= n) {
+    return acc;
+  } else {
+    return xao_vec_to_pv(src, al_fx_add(i, int64_t{1}), n, al_vec_push(acc, al_at(src, i)));
+  }
+}
+
+/// Copy persistent `bool` vector `pv` into a flat `u8-vec` bitmap (`1` for true, `0` for nil).
+// local
+// !unique: dst: !u8-vec
+[[nodiscard]] std::vector<uint8_t> xao_pv_to_u8v(std::vector<bool> pv, int64_t i, int64_t n, std::vector<uint8_t> dst) {
+  if (i >= n) {
+    return dst;
+  } else {
+    return xao_pv_to_u8v(
+      pv,
+      al_fx_add(i, int64_t{1}),
+      n,
+      al_if(al_truthy(al_vec_ref(pv, i)), [&]() { return al_vec_set(dst, i, int64_t{1}); }, [&]() { return dst; })
+    );
+  }
+}
+
+/// Compress all union-find parent pointers directly to canonical roots in place on `!i64-vec`.
+// local
+// !unique: par: !i64-vec, -> !i64-vec
+[[nodiscard]] std::vector<int64_t> xao_flatten_uf_i64v(int64_t i, int64_t n, std::vector<int64_t> par) {
+  if (i >= n) {
+    return par;
+  } else {
+    const auto r = xao_uf_find_i64v(i, par, n);
+    return xao_flatten_uf_i64v(
+      al_fx_add(i, int64_t{1}),
+      n,
+      al_if((al_vec_ref(par, i) == r), [&]() { return par; }, [&]() { return al_vec_set(par, i, r); })
+    );
+  }
+}
+
+/// Reset union-find ranks after full flattening (`1` for roots, `0` for non-roots) in place on `!i64-vec`.
+// local
+// !unique: rk: !i64-vec, -> !i64-vec
+[[nodiscard]] std::vector<int64_t> xao_reset_rank_i64v(int64_t i, int64_t n, const std::vector<int64_t>& par, std::vector<int64_t> rk) {
+  if (i >= n) {
+    return rk;
+  } else {
+    return xao_reset_rank_i64v(
+      al_fx_add(i, int64_t{1}),
+      n,
+      par,
+      al_vec_set(rk, i, ((al_vec_ref(par, i) == i) ? int64_t{1} : int64_t{0}))
+    );
+  }
+}
+
+/// Enqueue a congruence merge pair when two colliding canonical e-nodes belong to different classes in `par`.
+// local
+[[nodiscard]] std::vector<std::pair<int64_t, int64_t>> xao_maybe_queue_merge_i64v(int64_t kept, int64_t dup, const std::vector<int64_t>& par, int64_t n, std::vector<std::pair<int64_t, int64_t>> merges) {
+  const auto r1 = xao_uf_find_i64v(kept, par, n);
+  const auto r2 = xao_uf_find_i64v(dup, par, n);
   if (r1 == r2) {
     return merges;
   } else {
@@ -972,92 +1408,122 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
-/// Re-canonicalize old keys, propagating reduced flags and collecting collisions in the same order.
-/// Resolving a previously resolved child is equivalent because unions only link roots.
-[[nodiscard]] std::tuple<XaoHconsMap, std::vector<std::pair<int64_t, int64_t>>, XaoIntSet> xao_rebuild_scan_loop(std::vector<AlVal> keys, XaoHconsMap oldhc, XaoIntMap uf, XaoUniqHconsMap newhc, std::vector<std::pair<int64_t, int64_t>> merges, XaoIntSet red) {
+/// Re-canonicalize old hash-cons keys against flat `&i64-vec` `par`, propagating reduced flags and collecting collisions.
+// local
+[[nodiscard]] std::tuple<XaoHconsMap, std::vector<std::pair<int64_t, int64_t>>, std::vector<bool>> xao_rebuild_scan_flat(std::vector<AlVal> keys, XaoHconsMap oldhc, const std::vector<int64_t>& par, int64_t n, XaoUniqHconsMap newhc, std::vector<std::pair<int64_t, int64_t>> merges, std::vector<bool> red) {
   if (al_list_empty(keys)) {
     return std::make_tuple(newhc, merges, red);
   } else {
     const auto k = al_head(keys);
     const auto nid = al_get(oldhc, k);
-    const auto cn = xao_canon_enode(k, uf);
+    const auto cn = xao_canon_enode_i64v(k, par, n);
     const auto hit = al_get(newhc, cn);
     if (al_is_null(hit)) {
-      return xao_rebuild_scan_loop(al_tail(keys), oldhc, uf, al_put(newhc, cn, nid), merges, red);
+      return xao_rebuild_scan_flat(al_tail(keys), oldhc, par, n, al_put(newhc, cn, nid), merges, red);
     } else if (nid < hit) {
       const XaoUniqHconsMap newhc2 = al_put(newhc, cn, nid);
-      const auto nred = al_if(al_has(red, hit), [&]() { return al_put(red, nid, true); }, [&]() { return red; });
-      const auto nmerges = xao_maybe_queue_merge(nid, hit, uf, merges);
-      return xao_rebuild_scan_loop(al_tail(keys), oldhc, uf, newhc2, nmerges, nred);
+      const auto nred = al_if(al_truthy(al_vec_get_or(red, hit, nullptr)), [&]() { return al_vec_set(red, nid, true); }, [&]() { return red; });
+      const auto nmerges = xao_maybe_queue_merge_i64v(nid, hit, par, n, merges);
+      return xao_rebuild_scan_flat(al_tail(keys), oldhc, par, n, newhc2, nmerges, nred);
     } else {
-      const auto nred = al_if(al_has(red, nid), [&]() { return al_put(red, hit, true); }, [&]() { return red; });
-      const auto nmerges = xao_maybe_queue_merge(hit, nid, uf, merges);
-      return xao_rebuild_scan_loop(al_tail(keys), oldhc, uf, newhc, nmerges, nred);
+      const auto nred = al_if(al_truthy(al_vec_get_or(red, nid, nullptr)), [&]() { return al_vec_set(red, hit, true); }, [&]() { return red; });
+      const auto nmerges = xao_maybe_queue_merge_i64v(hit, nid, par, n, merges);
+      return xao_rebuild_scan_flat(al_tail(keys), oldhc, par, n, newhc, nmerges, nred);
     }
   }
 }
 
-/// Union every colliding node pair discovered during rebuild with an explicit 'cong proof edge.
-[[nodiscard]] std::vector<AlVal> xao_apply_cong_merges(std::vector<std::pair<int64_t, int64_t>> merges, std::vector<AlVal> eg) {
-  if (al_list_empty(merges)) {
-    return eg;
-  } else {
-    const auto mp = al_head(merges);
-    const auto u = al_head(mp);
-    const auto v = al_tail(mp);
-    const auto edge = std::vector<AlVal>{u, v, al_sym("cong"), nullptr, nullptr};
-    const auto eg1 = xao_union(u, v, edge, eg);
-    return xao_apply_cong_merges(al_tail(merges), eg1);
-  }
-}
-
-/// Rebuild class and operator buckets directly from canonical keys, keeping their member order.
-[[nodiscard]] std::tuple<XaoClassMap, XaoOpnidsMap> xao_build_classes_loop(std::vector<AlVal> keys, XaoHconsMap hc, XaoIntMap uf, XaoUniqClassMap cls, XaoUniqOpnidsMap opnids) {
+/// Rebuild dense class buckets in place on `!vec` and operator buckets in `!map` from canonical keys.
+// local
+// !unique: cls_v: !vec
+[[nodiscard]] std::tuple<std::vector<XaoIntList>, XaoOpnidsMap> xao_build_classes_flat(std::vector<AlVal> keys, XaoHconsMap hc, const std::vector<int64_t>& par, std::vector<AlVal> cls_v, XaoUniqOpnidsMap opnids, int64_t n) {
   if (al_list_empty(keys)) {
-    return std::make_tuple(cls, opnids);
+    return std::make_tuple(xao_vec_to_pv(cls_v, int64_t{0}, n, pvec_empty()), opnids);
   } else {
     const auto k = al_head(keys);
     const auto nid = al_get(hc, k);
-    const auto cid = xao_find(nid, uf);
-    const auto old_c = al_get(cls, cid);
-    const XaoUniqClassMap ncls = al_put(cls, cid, al_cons(nid, old_c));
+    const auto cid = al_vec_ref(par, nid);
+    const auto old_c = al_at(cls_v, cid);
+    const std::vector<AlVal> ncls = al_vec_set(cls_v, cid, al_cons(nid, old_c)); // !unique
     const XaoUniqOpnidsMap nop = al_if(al_eq(al_head(k), al_sym("app")), [&]() { return xao_add_opnid_lin(al_head(al_tail(k)), nid, opnids); }, [&]() { return opnids; });
-    return xao_build_classes_loop(al_tail(keys), hc, uf, ncls, nop);
+    return xao_build_classes_flat(al_tail(keys), hc, par, ncls, nop, n);
+  }
+}
+
+/// Run the full congruence-closure rebuild fixed point in place on flat `!i64-vec` parent and rank arrays.
+// local
+// !unique: upar: !i64-vec, urk: !i64-vec
+[[nodiscard]] std::vector<AlVal> xao_rebuild_iter(std::vector<std::pair<int64_t, int64_t>> merges, XaoHconsMap hc, std::vector<std::vector<AlVal>> pedges, std::vector<bool> red, std::vector<int64_t> upar, std::vector<int64_t> urk, int64_t n, std::vector<std::vector<AlVal>> raw, int64_t next) {
+  if (!al_list_empty(merges)) {
+    const auto mp = al_head(merges);
+    const auto u = al_head(mp);
+    const auto v = al_tail(mp);
+    const auto r1 = xao_uf_find_i64v(u, upar, n);
+    const auto r2 = xao_uf_find_i64v(v, upar, n);
+    if (r1 == r2) {
+      return xao_rebuild_iter(al_tail(merges), hc, pedges, red, upar, urk, n, raw, next);
+    } else {
+      const auto k1 = al_vec_ref(urk, r1);
+      const auto k2 = al_vec_ref(urk, r2);
+      const auto nr = al_if((r1 < r2), [&]() { return r1; }, [&]() { return r2; });
+      const auto ch = al_if((nr == r1), [&]() { return r2; }, [&]() { return r1; });
+      const std::vector<int64_t> upar1 = al_vec_set(upar, ch, nr); // !unique
+      const std::vector<int64_t> upar2 = xao_uf_compress_i64v(u, nr, upar1); // !unique
+      const std::vector<int64_t> upar3 = xao_uf_compress_i64v(v, nr, upar2); // !unique
+      const std::vector<int64_t> urk1 = al_if((k1 == k2), [&]() { return al_vec_set(urk, nr, al_fx_add(k1, int64_t{1})); }, [&]() { return urk; }); // !unique
+      return xao_rebuild_iter(
+        al_tail(merges),
+        hc,
+        al_cons(std::vector<AlVal>{u, v, al_sym("cong"), nullptr, nullptr}, pedges),
+        red,
+        upar3,
+        urk1,
+        n,
+        raw,
+        next
+      );
+    }
+  } else {
+    const auto [newhc, nmerges, nred] = xao_rebuild_scan_flat(al_map_keys(hc), hc, upar, n, AlMap{}, {}, red);
+    if (!al_is_null(nmerges)) {
+      return xao_rebuild_iter(nmerges, newhc, pedges, nred, upar, urk, n, raw, next);
+    } else {
+      const std::vector<int64_t> fpar = xao_flatten_uf_i64v(int64_t{0}, n, upar); // !unique
+      const std::vector<int64_t> frk = xao_reset_rank_i64v(int64_t{0}, n, fpar, urk); // !unique
+      const auto pv_par = xao_i64v_to_pv(fpar, int64_t{0}, n, pvec_empty());
+      const auto pv_rk = xao_i64v_to_pv(frk, int64_t{0}, n, pvec_empty());
+      const auto [ncls, nop] = xao_build_classes_flat(
+        al_map_keys(newhc),
+        newhc,
+        fpar,
+        al_vec_make(n, nullptr),
+        AlMap{},
+        n
+      );
+      return std::vector<AlVal>{next, pv_par, raw, newhc, ncls, pedges, nred, nop, pv_rk};
+    }
   }
 }
 
 /// Restore e-graph hash-cons and congruence invariants iteratively until no new merges occur.
 [[nodiscard]] std::vector<AlVal> xao_rebuild(std::vector<AlVal> eg) {
-  const auto uf = xao_eg_uf(eg);
-  const auto hc = xao_eg_hcons(eg);
-  const auto rawtbl = xao_eg_raw(eg);
-  const auto [newhc, merges, nred] = xao_rebuild_scan_loop(al_map_keys(hc), hc, uf, AlMap{}, {}, xao_eg_reduced(eg));
-  const auto eg1 = std::vector<AlVal>{
-    xao_eg_next(eg),
-    uf,
-    rawtbl,
-    newhc,
-    xao_eg_classes(eg),
-    xao_eg_pedges(eg),
-    nred,
-    xao_eg_opnids(eg),
-  };
-  if (!al_is_null(merges)) {
-    return xao_rebuild(xao_apply_cong_merges(merges, eg1));
-  } else {
-    const auto flatuf = xao_flatten_uf_loop(al_map_keys(uf), uf, AlMap{});
-    const auto [ncls, nop] = xao_build_classes_loop(al_map_keys(newhc), newhc, flatuf, AlMap{}, AlMap{});
-    return std::vector<AlVal>{
-      xao_eg_next(eg1),
-      flatuf,
-      rawtbl,
-      newhc,
-      ncls,
-      xao_eg_pedges(eg1),
-      nred,
-      nop,
-    };
-  }
+  const auto next = al_at_c<0>(eg);
+  const auto par_pv = al_at_c<1>(eg);
+  const auto rk_pv = al_at_c<8>(eg);
+  const auto n = al_len(par_pv);
+  const std::vector<int64_t> upar = xao_pv_to_i64v(par_pv, int64_t{0}, n, al_i64_vec_make(n, int64_t{0})); // !unique
+  const std::vector<int64_t> urk = xao_pv_to_i64v(rk_pv, int64_t{0}, n, al_i64_vec_make(n, int64_t{0})); // !unique
+  return xao_rebuild_iter(
+    {},
+    al_at_c<3>(eg),
+    al_at_c<5>(eg),
+    al_at_c<6>(eg),
+    upar,
+    urk,
+    n,
+    al_at_c<2>(eg),
+    next
+  );
 }
 
 /// E-matching (op-indexed via HAMT op-nids!)
@@ -1146,7 +1612,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
     return acc;
   } else {
     const auto nid = al_head(nids);
-    const auto enode = xao_nd_enode(al_narrow<std::vector<AlVal>>(al_get(xao_eg_raw(eg), nid)));
+    const auto enode = xao_nd_enode(al_vec_ref(xao_eg_raw_pv(eg), nid));
     if (al_eq(al_head(enode), al_sym("app")) &&
       al_eq(al_nth(int64_t{1}, enode), op) &&
       xao_list_len_eq_fast(al_nth(int64_t{2}, enode), parglen)) {
@@ -1176,7 +1642,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
   } else if (al_eq(tag, al_sym("papp"))) {
     const auto op = al_head(al_tail(pat));
     const auto pargs = al_head(al_tail(al_tail(pat)));
-    const auto nids = al_map_get_or(xao_eg_classes(eg), cid, nullptr);
+    const auto nids = al_vec_get_or(xao_eg_cls_pv(eg), cid, nullptr);
     if (al_is_null(nids)) {
       return {};
     } else {
@@ -1281,7 +1747,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
     return acc;
   } else {
     const auto nid = al_head(nids);
-    const auto enode = xao_nd_enode(al_narrow<std::vector<AlVal>>(al_get(xao_eg_raw(al_narrow<std::vector<AlVal>>(eg)), nid)));
+    const auto enode = xao_nd_enode(al_vec_ref(xao_eg_raw_pv(al_narrow<std::vector<AlVal>>(eg)), nid));
     const auto args = al_head(al_tail(al_tail(enode)));
     if (xao_list_len_eq_fast(args, al_narrow<int64_t>(parglen))) {
       const auto cid = xao_find(nid, xao_eg_uf(al_narrow<std::vector<AlVal>>(eg)));
@@ -1721,16 +2187,16 @@ template <typename K = AlVal, typename V = AlVal>
 }
 
 /// Select the smallest AST-size concrete node ID in an e-class (breaking ties by lower ID).
-[[nodiscard]] int64_t xao_scan_min_nid(XaoIntList nids, int64_t bnid, int64_t bsz, XaoRawTable rawtbl) {
+[[nodiscard]] int64_t xao_scan_min_nid(XaoIntList nids, int64_t bnid, int64_t bsz, std::vector<std::vector<AlVal>> raw_pv) {
   if (al_is_null(nids)) {
     return bnid;
   } else {
     const auto n = al_head(nids);
-    const auto sz = xao_nd_size_eval(al_get(rawtbl, n));
+    const auto sz = xao_nd_size_eval(al_vec_ref(raw_pv, n));
     if ((sz < bsz) || ((sz == bsz) && (n < bnid))) {
-      return xao_scan_min_nid(al_tail(nids), n, sz, rawtbl);
+      return xao_scan_min_nid(al_tail(nids), n, sz, raw_pv);
     } else {
-      return xao_scan_min_nid(al_tail(nids), bnid, bsz, rawtbl);
+      return xao_scan_min_nid(al_tail(nids), bnid, bsz, raw_pv);
     }
   }
 }
@@ -1738,15 +2204,15 @@ template <typename K = AlVal, typename V = AlVal>
 /// Pick the minimal-AST concrete representative node ID from an e-class for proof-safe instantiation.
 [[nodiscard]] int64_t xao_pick_min_nid(int64_t cid, std::vector<AlVal> eg) {
   const auto rcid = xao_find(cid, xao_eg_uf(eg));
-  const auto nids = al_map_get_or(xao_eg_classes(eg), rcid, nullptr);
+  const auto nids = al_if((rcid < int64_t{0}), [&]() { return nullptr; }, [&]() { return al_vec_get_or(xao_eg_cls_pv(eg), rcid, nullptr); });
   if (al_is_null(nids)) {
     return rcid;
   } else if (al_is_null(al_tail(nids))) {
     return al_head(nids);
   } else {
-    const auto rawtbl = xao_eg_raw(eg);
+    const auto raw_pv = xao_eg_raw_pv(eg);
     const auto n0 = al_head(nids);
-    return xao_scan_min_nid(al_tail(nids), n0, xao_nd_size_eval(al_get(rawtbl, n0)), rawtbl);
+    return xao_scan_min_nid(al_tail(nids), n0, xao_nd_size_eval(al_vec_ref(raw_pv, n0)), raw_pv);
   }
 }
 
@@ -1763,7 +2229,7 @@ template <typename K = AlVal, typename V = AlVal>
 }
 
 /// Verify cached purity of all concretized pattern variables required pure by a rewrite rule under `tctx`.
-[[nodiscard]] bool xao_check_cenv_pure_ctx(XaoSymList pvars, XaoSymIntMap cenv, XaoRawTable rawtbl, XaoShadowSet shadow, auto impure_fns, auto tctx) {
+[[nodiscard]] bool xao_check_cenv_pure_ctx(XaoSymList pvars, XaoSymIntMap cenv, std::vector<std::vector<AlVal>> raw_pv, XaoShadowSet shadow, auto impure_fns, auto tctx) {
   if (al_is_null(pvars)) {
     return true;
   } else {
@@ -1772,14 +2238,14 @@ template <typename K = AlVal, typename V = AlVal>
     if (nid < int64_t{0}) {
       return false;
     } else {
-      const auto nd = al_get(rawtbl, nid);
+      const auto nd = al_vec_ref(raw_pv, nid);
       const auto p = xao_nd_pure(nd);
       if (al_eq(p, true)) {
-        return xao_check_cenv_pure_ctx(al_tail(pvars), cenv, rawtbl, shadow, impure_fns, tctx);
+        return xao_check_cenv_pure_ctx(al_tail(pvars), cenv, raw_pv, shadow, impure_fns, tctx);
       } else if (al_is_null(p) && al_is_null(tctx)) {
         return false;
       } else if (al_truthy(xao_pure_expr_sh_ctx_p(xao_nd_expr(nd), shadow, impure_fns, tctx))) {
-        return xao_check_cenv_pure_ctx(al_tail(pvars), cenv, rawtbl, shadow, impure_fns, tctx);
+        return xao_check_cenv_pure_ctx(al_tail(pvars), cenv, raw_pv, shadow, impure_fns, tctx);
       } else {
         return false;
       }
@@ -1788,7 +2254,7 @@ template <typename K = AlVal, typename V = AlVal>
 }
 
 /// Verify type and totality guards on the concrete expressions chosen for a matched rewrite under `tctx`.
-[[nodiscard]] bool xao_check_cenv_reqs_ctx(XaoReqList reqs, XaoSymIntMap cenv, XaoRawTable rawtbl, XaoShadowSet shadow, XaoSymAnyMap int_vars, auto tctx) {
+[[nodiscard]] bool xao_check_cenv_reqs_ctx(XaoReqList reqs, XaoSymIntMap cenv, std::vector<std::vector<AlVal>> raw_pv, XaoShadowSet shadow, XaoSymAnyMap int_vars, auto tctx) {
   if (al_is_null(reqs)) {
     return true;
   } else {
@@ -1799,11 +2265,11 @@ template <typename K = AlVal, typename V = AlVal>
     if (nid < int64_t{0}) {
       return false;
     } else {
-      const auto nd = al_get(rawtbl, nid);
+      const auto nd = al_vec_get_or(raw_pv, nid, nullptr);
       if (al_is_null(nd)) {
         return false;
       } else if (al_truthy(xao_expr_satisfies_req_ctx_p(xao_nd_expr(nd), kind, shadow, int_vars, tctx))) {
-        return xao_check_cenv_reqs_ctx(al_tail(reqs), cenv, rawtbl, shadow, int_vars, tctx);
+        return xao_check_cenv_reqs_ctx(al_tail(reqs), cenv, raw_pv, shadow, int_vars, tctx);
       } else {
         return false;
       }
@@ -1812,65 +2278,65 @@ template <typename K = AlVal, typename V = AlVal>
 }
 
 /// Concrete expression of every bound law variable of a concretized e-match.
-[[nodiscard]] AlVal xao_cenv_exprs(auto ks, XaoSymIntMap cenv, XaoRawTable rawtbl, auto acc) {
+[[nodiscard]] AlVal xao_cenv_exprs(auto ks, XaoSymIntMap cenv, std::vector<std::vector<AlVal>> raw_pv, auto acc) {
   if (al_is_null(ks)) {
     return acc;
   } else {
-    const auto nd = al_get(rawtbl, al_get(cenv, al_head(ks)));
+    const auto nd = al_vec_get_or(raw_pv, al_get(cenv, al_head(ks)), nullptr);
     return xao_cenv_exprs(
       al_tail(ks),
       cenv,
-      rawtbl,
+      raw_pv,
       al_if(al_is_null(nd), [&]() { return acc; }, [&]() { return al_put(acc, al_head(ks), xao_nd_expr(nd)); })
     );
   }
 }
 
 /// Return true if any concretized e-match variable maps to a potentially non-i64 expression under `shadow`, `int-vars`, and `tctx`.
-[[nodiscard]] bool xao_cenv_has_non_int_ctx_p(auto ks, XaoSymIntMap cenv, XaoRawTable rawtbl, XaoShadowSet shadow, XaoSymAnyMap int_vars, auto tctx) {
+[[nodiscard]] bool xao_cenv_has_non_int_ctx_p(auto ks, XaoSymIntMap cenv, std::vector<std::vector<AlVal>> raw_pv, XaoShadowSet shadow, XaoSymAnyMap int_vars, auto tctx) {
   if (al_is_null(ks)) {
     return false;
   } else {
-    const auto nd = al_get(rawtbl, al_get(cenv, al_head(ks)));
+    const auto nd = al_vec_get_or(raw_pv, al_get(cenv, al_head(ks)), nullptr);
     if ((!al_is_null(nd)) &&
       al_truthy(xao_expr_may_be_non_int_ctx_p(xao_nd_expr(nd), shadow, int_vars, tctx))) {
       return true;
     } else {
-      return xao_cenv_has_non_int_ctx_p(al_tail(ks), cenv, rawtbl, shadow, int_vars, tctx);
+      return xao_cenv_has_non_int_ctx_p(al_tail(ks), cenv, raw_pv, shadow, int_vars, tctx);
     }
   }
 }
 
 /// Return true if any concretized e-match variable mentions an `int`- or `num`-typed value under `shadow` and `tctx`.
-[[nodiscard]] bool xao_cenv_has_nonfix_typed_ctx_p(auto ks, XaoSymIntMap cenv, XaoRawTable rawtbl, XaoShadowSet shadow, XaoSymAnyMap int_vars, auto tctx) {
+[[nodiscard]] bool xao_cenv_has_nonfix_typed_ctx_p(auto ks, XaoSymIntMap cenv, std::vector<std::vector<AlVal>> raw_pv, XaoShadowSet shadow, XaoSymAnyMap int_vars, auto tctx) {
   if (al_is_null(ks)) {
     return false;
   } else {
-    const auto nd = al_get(rawtbl, al_get(cenv, al_head(ks)));
+    const auto nd = al_vec_get_or(raw_pv, al_get(cenv, al_head(ks)), nullptr);
     if ((!al_is_null(nd)) &&
       al_truthy(xao_expr_has_nonfix_typed_ctx_p(xao_nd_expr(nd), shadow, int_vars, tctx))) {
       return true;
     } else {
-      return xao_cenv_has_nonfix_typed_ctx_p(al_tail(ks), cenv, rawtbl, shadow, int_vars, tctx);
+      return xao_cenv_has_nonfix_typed_ctx_p(al_tail(ks), cenv, raw_pv, shadow, int_vars, tctx);
     }
   }
 }
 
 /// E-graph form of xao-law-type-ok-k-ctx-p on the match's concrete expressions under `tctx`, with the same
 /// fail-closed T11 exact-int gate in front of the i64 guard.
-[[nodiscard]] bool xao_match_type_ok_ctx_p(auto rname, auto repl, XaoSymIntMap cenv, XaoRawTable rawtbl, XaoShadowSet shadow, XaoSymAnyMap int_vars, auto k, auto tctx) {
+[[nodiscard]] bool xao_match_type_ok_ctx_p(auto rname, auto repl, XaoSymIntMap cenv, std::vector<std::vector<AlVal>> raw_pv, XaoShadowSet shadow, XaoSymAnyMap int_vars, auto k, auto tctx) {
   if ((!al_truthy(xao_exact_int_safe_law_p(rname))) &&
-    xao_cenv_has_nonfix_typed_ctx_p(al_map_keys(cenv), cenv, rawtbl, shadow, int_vars, tctx)) {
+    xao_cenv_has_nonfix_typed_ctx_p(al_map_keys(cenv), cenv, raw_pv, shadow, int_vars, tctx)) {
     return false;
   } else if (al_truthy(xao_i64_law_p(rname)) &&
-    xao_cenv_has_non_int_ctx_p(al_map_keys(cenv), cenv, rawtbl, shadow, int_vars, tctx)) {
+    xao_cenv_has_non_int_ctx_p(al_map_keys(cenv), cenv, raw_pv, shadow, int_vars, tctx)) {
     return false;
   } else if (al_truthy(xao_type_narrowing_law_p(rname)) && al_is_null(k)) {
     return false;
   } else if (al_truthy(xao_type_narrowing_law_p(rname)) ||
     al_eq(rname, al_sym("if-true")) ||
     al_eq(rname, al_sym("if-false"))) {
-    const auto xenv = xao_cenv_exprs(al_map_keys(cenv), cenv, rawtbl, AlMap{});
+    const auto xenv = xao_cenv_exprs(al_map_keys(cenv), cenv, raw_pv, AlMap{});
     const auto res = xao_subst_sexp(repl, xenv);
     return (al_truthy(al_head(res)) &&
       al_truthy(xao_law_type_ok_k_ctx_p(rname, xenv, al_tail(res), shadow, int_vars, k, tctx)));
@@ -1911,18 +2377,19 @@ template <typename K = AlVal, typename V = AlVal>
 
 /// Tag a node's canonical hash-cons entry as reduced so extraction prefers the simplified result on cost ties.
 [[nodiscard]] std::vector<AlVal> xao_mark_reduced(int64_t nid, std::vector<AlVal> eg) {
-  const auto nd = al_get(xao_eg_raw(eg), nid);
-  const auto cn = xao_canon_enode(xao_nd_enode(nd), xao_eg_uf(eg));
-  const auto target = al_map_get_or(xao_eg_hcons(eg), cn, nid);
+  const auto nd = al_vec_ref(al_at_c<2>(eg), nid);
+  const auto cn = xao_canon_enode(xao_nd_enode(nd), al_at_c<1>(eg));
+  const auto target = al_map_get_or(al_at_c<3>(eg), cn, nid);
   return std::vector<AlVal>{
-    xao_eg_next(eg),
-    xao_eg_uf(eg),
-    xao_eg_raw(eg),
-    xao_eg_hcons(eg),
-    xao_eg_classes(eg),
-    xao_eg_pedges(eg),
-    al_put(xao_eg_reduced(eg), target, true),
-    xao_eg_opnids(eg),
+    al_at_c<0>(eg),
+    al_at_c<1>(eg),
+    al_at_c<2>(eg),
+    al_at_c<3>(eg),
+    al_at_c<4>(eg),
+    al_at_c<5>(eg),
+    al_vec_set(al_at_c<6>(eg), target, true),
+    al_at_c<7>(eg),
+    al_at_c<8>(eg),
   };
 }
 
@@ -1953,10 +2420,11 @@ template <typename K = AlVal, typename V = AlVal>
         al_narrow<std::vector<AlVal>>(eg),
         AlMap{}
       );
+      const auto raw_pv = xao_eg_raw_pv(al_narrow<std::vector<AlVal>>(eg));
       if (!(xao_check_cenv_pure_ctx(
           pvars,
           cenv,
-          xao_eg_raw(al_narrow<std::vector<AlVal>>(eg)),
+          raw_pv,
           al_narrow<XaoShadowSet>(shadow),
           impure_fns,
           tctx
@@ -1964,7 +2432,7 @@ template <typename K = AlVal, typename V = AlVal>
         xao_check_cenv_reqs_ctx(
           reqs,
           cenv,
-          xao_eg_raw(al_narrow<std::vector<AlVal>>(eg)),
+          raw_pv,
           al_narrow<XaoShadowSet>(shadow),
           al_narrow<XaoSymAnyMap>(int_vars),
           tctx
@@ -1973,7 +2441,7 @@ template <typename K = AlVal, typename V = AlVal>
           rname,
           repl,
           cenv,
-          xao_eg_raw(al_narrow<std::vector<AlVal>>(eg)),
+          raw_pv,
           al_narrow<XaoShadowSet>(shadow),
           al_narrow<XaoSymAnyMap>(int_vars),
           [&]() -> AlVal {
@@ -2041,16 +2509,16 @@ template <typename K = AlVal, typename V = AlVal>
 
 /// Safe constant folding pass inside e-graph saturation
 /// Find an exact integer literal leaf node inside an e-class for constant folding.
-[[nodiscard]] AlVal xao_find_num_nid(XaoIntList nids, XaoRawTable rawtbl) {
+[[nodiscard]] AlVal xao_find_num_nid(XaoIntList nids, std::vector<std::vector<AlVal>> raw_pv) {
   if (al_is_null(nids)) {
     return nullptr;
   } else {
     const auto nid = al_head(nids);
-    const auto enode = xao_nd_enode(al_narrow<std::vector<AlVal>>(al_get(rawtbl, nid)));
+    const auto enode = xao_nd_enode(al_vec_ref(raw_pv, nid));
     if (al_eq(al_head(enode), al_sym("leaf")) && al_truthy(xao_int_lit_p(al_tail(enode)))) {
       return nid;
     } else {
-      return xao_find_num_nid(al_tail(nids), rawtbl);
+      return xao_find_num_nid(al_tail(nids), raw_pv);
     }
   }
 }
@@ -2067,23 +2535,23 @@ template <typename K = AlVal, typename V = AlVal>
     (xao_eg_next(eg) >= al_fx_mul(node_cap, int64_t{4}))) {
     return std::make_tuple(false, eg);
   } else {
-    const auto enode = xao_nd_enode(al_narrow<std::vector<AlVal>>(al_get(xao_eg_raw(eg), nid)));
+    const auto raw_pv = xao_eg_raw_pv(eg);
+    const auto enode = xao_nd_enode(al_vec_ref(raw_pv, nid));
     const auto args = al_nth(int64_t{2}, enode);
     if (!(al_truthy(xao_list_len_eq(args, int64_t{2})))) {
       return std::make_tuple(false, eg);
     } else {
       const auto uf = xao_eg_uf(eg);
-      const auto cls = xao_eg_classes(eg);
-      const auto rawtbl = xao_eg_raw(eg);
+      const auto cls = xao_eg_cls_pv(eg);
       const auto c1 = xao_find(al_nth(int64_t{0}, args), uf);
       const auto c2 = xao_find(al_nth(int64_t{1}, args), uf);
-      const auto n1 = xao_find_num_nid(al_narrow<XaoIntList>(al_map_get_or(cls, c1, nullptr)), rawtbl);
-      const auto n2 = xao_find_num_nid(al_narrow<XaoIntList>(al_map_get_or(cls, c2, nullptr)), rawtbl);
+      const auto n1 = xao_find_num_nid(al_vec_get_or(cls, c1, nullptr), raw_pv);
+      const auto n2 = xao_find_num_nid(al_vec_get_or(cls, c2, nullptr), raw_pv);
       if (al_is_null(n1) || al_is_null(n2)) {
         return std::make_tuple(false, eg);
       } else {
-        const auto v1 = xao_nd_expr(al_narrow<std::vector<AlVal>>(al_get(rawtbl, n1)));
-        const auto v2 = xao_nd_expr(al_narrow<std::vector<AlVal>>(al_get(rawtbl, n2)));
+        const auto v1 = xao_nd_expr(al_vec_ref(raw_pv, n1));
+        const auto v2 = xao_nd_expr(al_vec_ref(raw_pv, n2));
         const auto ev = al_if(al_truthy(gen), [&]() { return xao_eval_generic_fold(op, v1, v2); }, [&]() { return xao_eval_const_fold(op, v1, v2); });
         if (al_is_null(al_head(ev))) {
           return std::make_tuple(false, eg);
@@ -2240,16 +2708,17 @@ template <typename K = AlVal, typename V = AlVal>
 }
 
 /// Check if an e-class already contains an unreduced leaf node (minimum possible cost).
-[[nodiscard]] bool xao_root_const_opt_loop(XaoIntList nids, XaoRawTable rawtbl, XaoIntSet red) {
+[[nodiscard]] bool xao_root_const_opt_loop(XaoIntList nids, std::vector<std::vector<AlVal>> raw_pv, std::vector<bool> red_pv) {
   if (al_is_null(nids)) {
     return false;
   } else {
     const auto nid = al_head(nids);
-    const auto enode = xao_nd_enode(al_narrow<std::vector<AlVal>>(al_get(rawtbl, nid)));
-    if (al_eq(al_head(enode), al_sym("leaf")) && (!(al_has(red, nid)))) {
+    const auto enode = xao_nd_enode(al_vec_ref(raw_pv, nid));
+    if (al_eq(al_head(enode), al_sym("leaf")) &&
+      (!(al_truthy(al_vec_get_or(red_pv, nid, nullptr))))) {
       return true;
     } else {
-      return xao_root_const_opt_loop(al_tail(nids), rawtbl, red);
+      return xao_root_const_opt_loop(al_tail(nids), raw_pv, red_pv);
     }
   }
 }
@@ -2257,8 +2726,8 @@ template <typename K = AlVal, typename V = AlVal>
 /// Short-circuit saturation early once the root e-class contains an irreducible leaf.
 [[nodiscard]] bool xao_root_optimal_p(int64_t root_nid, std::vector<AlVal> eg) {
   const auto rcid = xao_find(root_nid, xao_eg_uf(eg));
-  const auto nids = al_map_get_or(xao_eg_classes(eg), rcid, nullptr);
-  return xao_root_const_opt_loop(nids, xao_eg_raw(eg), xao_eg_reduced(eg));
+  const auto nids = al_vec_get_or(xao_eg_cls_pv(eg), rcid, nullptr);
+  return xao_root_const_opt_loop(nids, xao_eg_raw_pv(eg), xao_eg_red_pv(eg));
 }
 
 /// Drive equality saturation under effect/alias context `tctx` until fixed point, leaf optimality, or cap.
@@ -2683,26 +3152,213 @@ template <typename K = AlVal, typename V = AlVal>
   ));
 }
 
-[[maybe_unused]] static const int xar_init_94 = []() -> int {
+[[maybe_unused]] static const int xar_init_117 = []() -> int {
   (void)(xao_define_cost_relax(xao_cost_relax_all, _bangi64_vec, true));
   return 0;
 }();
 
-[[maybe_unused]] static const int xar_init_95 = []() -> int {
+[[maybe_unused]] static const int xar_init_118 = []() -> int {
   (void)(xao_define_cost_relax(xao_cost_relax_sparse, xao_uniq_sparse_costs, nullptr));
   return 0;
 }();
 
-/// Use two packed slots per node ID for ordinary graphs; keep a sparse fallback for large inputs.
+/// Collect all active root class IDs from dense class-member vector `cls-v[i..n)` in descending-push (ascending) order.
+// local
+[[nodiscard]] XaoIntList xao_collect_active_cids(std::vector<AlVal> cls_v, int64_t i, XaoIntList acc) {
+  if (i < int64_t{0}) {
+    return acc;
+  } else {
+    return xao_collect_active_cids(
+      cls_v,
+      al_fx_sub(i, int64_t{1}),
+      al_if(al_is_null(al_at(cls_v, i)), [&]() { return acc; }, [&]() { return al_cons(i, acc); })
+    );
+  }
+}
+
+/// Flat-array Bellman-Ford cost relaxation over dense `cls-v`, `uf-v`, `raw-v`, `red-v`, and `!i64-vec` `costs`.
+// local
+// !unique: costs: !i64-vec, -> !i64-vec
+[[nodiscard]] std::vector<int64_t> xao_cost_relax_flat(XaoIntList all_ckeys, XaoIntList ckeys, XaoIntList nids, int64_t cid, int64_t cur_nid, XaoIntList cur_args, int64_t cur_acc, std::vector<AlVal> cls_v, std::vector<int64_t> costs, std::vector<int64_t> uf_v, int64_t n, std::vector<AlVal> raw_v, std::vector<uint8_t> red_v, bool chg, int64_t lim) {
+  if (!al_is_null(cur_args)) {
+    const auto rc = xao_uf_find_i64v(al_head(cur_args), uf_v, n);
+    const auto cost = al_at(costs, al_fx_mul(rc, int64_t{2}));
+    const auto sum = al_fx_add(cur_acc, cost);
+    if ((cost < int64_t{0}) || (sum < int64_t{0})) {
+      return xao_cost_relax_flat(
+        all_ckeys,
+        ckeys,
+        nids,
+        cid,
+        int64_t{0},
+        nullptr,
+        int64_t{-1},
+        cls_v,
+        costs,
+        uf_v,
+        n,
+        raw_v,
+        red_v,
+        chg,
+        lim
+      );
+    } else {
+      return xao_cost_relax_flat(
+        all_ckeys,
+        ckeys,
+        nids,
+        cid,
+        cur_nid,
+        al_tail(cur_args),
+        sum,
+        cls_v,
+        costs,
+        uf_v,
+        n,
+        raw_v,
+        red_v,
+        chg,
+        lim
+      );
+    }
+  } else if (cur_acc >= int64_t{0}) {
+    const auto slot = al_fx_mul(cid, int64_t{2});
+    const auto cur = al_at(costs, slot);
+    const auto best_slot = al_fx_add(slot, int64_t{1});
+    if ((cur < int64_t{0}) ||
+      (cur_acc < cur) ||
+      ((cur_acc == cur) && (cur_nid < al_at(costs, best_slot)))) {
+      const std::vector<int64_t> c1 = al_put(costs, slot, cur_acc); // !unique
+      return xao_cost_relax_flat(
+        all_ckeys,
+        ckeys,
+        nids,
+        cid,
+        int64_t{0},
+        nullptr,
+        int64_t{-1},
+        cls_v,
+        al_put(c1, best_slot, cur_nid),
+        uf_v,
+        n,
+        raw_v,
+        red_v,
+        true,
+        lim
+      );
+    } else {
+      return xao_cost_relax_flat(
+        all_ckeys,
+        ckeys,
+        nids,
+        cid,
+        int64_t{0},
+        nullptr,
+        int64_t{-1},
+        cls_v,
+        costs,
+        uf_v,
+        n,
+        raw_v,
+        red_v,
+        chg,
+        lim
+      );
+    }
+  } else if (!al_is_null(nids)) {
+    const auto nid = al_head(nids);
+    const auto enode = xao_nd_enode(al_at(raw_v, nid));
+    const auto pen = ((al_vec_ref(red_v, nid) == int64_t{1}) ? int64_t{1} : int64_t{0});
+    if (al_eq(al_head(enode), al_sym("leaf"))) {
+      return xao_cost_relax_flat(
+        all_ckeys,
+        ckeys,
+        al_tail(nids),
+        cid,
+        nid,
+        nullptr,
+        al_fx_add(int64_t{10}, pen),
+        cls_v,
+        costs,
+        uf_v,
+        n,
+        raw_v,
+        red_v,
+        chg,
+        lim
+      );
+    } else {
+      const auto base = al_fx_add(xao_op_cost(al_head(al_tail(enode))), pen);
+      return xao_cost_relax_flat(
+        all_ckeys,
+        ckeys,
+        al_tail(nids),
+        cid,
+        nid,
+        al_head(al_tail(al_tail(enode))),
+        base,
+        cls_v,
+        costs,
+        uf_v,
+        n,
+        raw_v,
+        red_v,
+        chg,
+        lim
+      );
+    }
+  } else if (!al_is_null(ckeys)) {
+    const auto ncid = al_head(ckeys);
+    return xao_cost_relax_flat(
+      all_ckeys,
+      al_tail(ckeys),
+      al_at(cls_v, ncid),
+      ncid,
+      int64_t{0},
+      nullptr,
+      int64_t{-1},
+      cls_v,
+      costs,
+      uf_v,
+      n,
+      raw_v,
+      red_v,
+      chg,
+      lim
+    );
+  } else if (al_is_null(chg) || (lim <= int64_t{1})) {
+    return costs;
+  } else {
+    return xao_cost_relax_flat(
+      all_ckeys,
+      all_ckeys,
+      nullptr,
+      int64_t{0},
+      int64_t{0},
+      nullptr,
+      int64_t{-1},
+      cls_v,
+      costs,
+      uf_v,
+      n,
+      raw_v,
+      red_v,
+      false,
+      al_fx_sub(lim, int64_t{1})
+    );
+  }
+}
+
+/// Use flat packed arrays for ordinary graphs (`<= 65536` nodes); keep the sparse fallback for huge graphs.
 [[nodiscard]] AlVal xao_compute_costs(std::vector<AlVal> eg) {
-  const auto cls = xao_eg_classes(eg);
-  const auto ckeys = al_map_keys(cls);
-  const auto lim = al_fx_add(al_len(cls), int64_t{2});
   const auto n = xao_eg_next(eg);
-  const auto uf = xao_eg_uf(eg);
-  const auto raw = xao_eg_raw(eg);
-  const auto red = xao_eg_reduced(eg);
   if (n > int64_t{65536}) {
+    const auto cls = xao_eg_classes(eg);
+    const auto ckeys = al_map_keys(cls);
+    const auto lim = al_fx_add(al_len(cls), int64_t{2});
+    const auto uf_m = xao_pv_to_uf_map(al_at_c<1>(eg), int64_t{0}, al_len(al_at_c<1>(eg)), AlMap{});
+    const auto raw = xao_eg_raw(eg);
+    const auto red = xao_eg_reduced(eg);
     return xao_cost_relax_sparse(
       ckeys,
       ckeys,
@@ -2713,15 +3369,23 @@ template <typename K = AlVal, typename V = AlVal>
       int64_t{-1},
       cls,
       AlMap{},
-      uf,
+      uf_m,
       raw,
       red,
       nullptr,
       lim
     );
   } else {
+    const auto par_pv = al_at_c<1>(eg);
+    const auto np = al_len(par_pv);
+    const auto uf_v = xao_pv_to_i64v(par_pv, int64_t{0}, np, al_i64_vec_make(np, int64_t{0}));
+    const auto raw_v = xao_pv_to_vec(al_at_c<2>(eg), int64_t{0}, n, al_vec_make(n, nullptr));
+    const auto cls_v = xao_pv_to_vec(al_at_c<4>(eg), int64_t{0}, n, al_vec_make(n, nullptr));
+    const auto red_v = xao_pv_to_u8v(al_at_c<6>(eg), int64_t{0}, n, al_u8_vec_make(n, int64_t{0}));
+    const auto ckeys = xao_collect_active_cids(cls_v, al_fx_sub(n, int64_t{1}), nullptr);
+    const auto lim = al_fx_add(xao_proper_list_len(ckeys), int64_t{2});
     const std::vector<int64_t> costs = al_i64_vec_make(al_fx_mul(n, int64_t{2}), int64_t{-1}); // !unique
-    return xao_cost_relax_all(
+    return xao_cost_relax_flat(
       ckeys,
       ckeys,
       nullptr,
@@ -2729,13 +3393,30 @@ template <typename K = AlVal, typename V = AlVal>
       int64_t{0},
       nullptr,
       int64_t{-1},
-      cls,
+      cls_v,
       costs,
-      uf,
-      raw,
-      red,
-      nullptr,
+      uf_v,
+      np,
+      raw_v,
+      red_v,
+      false,
       lim
+    );
+  }
+}
+
+/// Materialize a legacy HAMT parent map from `par-pv` solely for the `> 65536` sparse cost fallback.
+// local
+[[nodiscard]] XaoIntMap xao_pv_to_uf_map(std::vector<int64_t> pv, int64_t i, int64_t n, XaoUniqIntMap acc) {
+  if (i >= n) {
+    return acc;
+  } else {
+    const auto p = al_vec_ref(pv, i);
+    return xao_pv_to_uf_map(
+      pv,
+      al_fx_add(i, int64_t{1}),
+      n,
+      al_if((p == i), [&]() { return acc; }, [&]() { return al_put(acc, i, p); })
     );
   }
 }
@@ -2785,7 +3466,7 @@ template <typename K = AlVal, typename V = AlVal>
   if ((bnid < int64_t{0}) || al_has(vis, rcid)) {
     return std::make_tuple(xao_pick_min_nid(rcid, eg), eg);
   } else {
-    const auto nd = al_get(xao_eg_raw(eg), bnid);
+    const auto nd = al_vec_get_or(xao_eg_raw_pv(eg), bnid, nullptr);
     if (al_is_null(nd)) {
       return std::make_tuple(xao_pick_min_nid(rcid, eg), eg);
     } else {
@@ -2814,7 +3495,7 @@ template <typename K = AlVal, typename V = AlVal>
   }
 }
 
-/// Spanning-forest proof explanation (HAMT adjacency + BFS + general N-ary congruence lifting)
+/// Spanning-forest proof explanation (flat vec adjacency + !u8-vec/!vec BFS + general N-ary congruence lifting)
 /// Invert a rule direction ('fwd <-> 'bwd) when traversing a proof edge in reverse.
 [[nodiscard]] AlSym xao_flip_dir(AlSym dir) {
   if (al_eq(dir, al_sym("fwd"))) {
@@ -2824,69 +3505,59 @@ template <typename K = AlVal, typename V = AlVal>
   }
 }
 
-/// Linear-map variant adding a directed edge entry while constructing the proof-graph adjacency table.
-[[nodiscard]] XaoUniqAdjMap xao_add_adj_lin(int64_t u, int64_t v, bool fwd_p, std::vector<AlVal> edge, XaoUniqAdjMap adj) {
-  const auto old = al_map_get_or(adj, u, nullptr);
-  return al_put(adj, u, al_cons(std::vector<AlVal>{v, fwd_p, edge}, old));
-}
-
-/// Build an undirected adjacency HAMT from all recorded rule, const-fold, and congruence proof edges.
-[[nodiscard]] XaoUniqAdjMap xao_build_adj_loop(std::vector<std::vector<AlVal>> pf, XaoUniqAdjMap adj) {
+/// Build an undirected flat `vec` adjacency table from all recorded rule, const-fold, and congruence proof edges.
+// local
+// !unique: adj: !vec
+[[nodiscard]] std::vector<AlVal> xao_build_adj_flat(std::vector<std::vector<AlVal>> pf, std::vector<AlVal> adj) {
   if (al_list_empty(pf)) {
     return adj;
   } else {
     const auto edge = al_head(pf);
     const auto u = al_at_c<0>(edge);
     const auto v = al_at_c<1>(edge);
-    const XaoUniqAdjMap adj1 = xao_add_adj_lin(u, v, true, edge, adj);
-    const XaoUniqAdjMap adj2 = xao_add_adj_lin(v, u, false, edge, adj1);
-    return xao_build_adj_loop(al_tail(pf), adj2);
+    const std::vector<AlVal> adj1 = al_vec_set(adj, u, al_cons(std::vector<AlVal>{v, true, edge}, al_at(adj, u))); // !unique
+    const std::vector<AlVal> adj2 = al_vec_set(adj1, v, al_cons(std::vector<AlVal>{u, nullptr, edge}, al_at(adj1, v))); // !unique
+    return xao_build_adj_flat(al_tail(pf), adj2);
   }
 }
 
-/// Reconstruct the shortest proof-edge path from BFS parent pointers.
-[[nodiscard]] std::vector<std::pair<bool, std::vector<AlVal>>> xao_trace_bfs(int64_t node, XaoBfsParMap par, std::vector<std::pair<bool, std::vector<AlVal>>> acc) {
-  const auto hit = al_get(par, node);
+/// Reconstruct the shortest proof-edge path from flat BFS parent vector `par`.
+// local
+[[nodiscard]] std::vector<std::pair<bool, std::vector<AlVal>>> xao_trace_bfs_flat(int64_t node, const std::vector<AlVal>& par, std::vector<std::pair<bool, std::vector<AlVal>>> acc) {
+  const auto hit = al_at(par, node);
   if (al_is_null(hit)) {
     return acc;
   } else {
-    return xao_trace_bfs(al_head(hit), par, al_cons(al_tail(hit), acc));
+    return xao_trace_bfs_flat(al_head(hit), par, al_cons(al_tail(hit), acc));
   }
 }
 
-/// Two-stack BFS loop over the e-graph proof adjacency graph to find a shortest rewrite witness path from source to extracted e-node.
-[[nodiscard]] std::vector<std::pair<bool, std::vector<AlVal>>> xao_bfs_step(std::vector<std::vector<AlVal>> nbrs, int64_t cur, XaoIntList qfront, XaoIntList qback, int64_t dst, XaoAdjMap adj, XaoUniqIntSet vis, XaoUniqBfsParMap par) {
+/// Two-stack BFS loop over flat adjacency `adj` using `!u8-vec` `vis` and `!vec` `par`.
+// local
+// !unique: vis: !u8-vec, par: !vec
+[[nodiscard]] std::vector<std::pair<bool, std::vector<AlVal>>> xao_bfs_step_flat(std::vector<std::vector<AlVal>> nbrs, int64_t cur, XaoIntList qfront, XaoIntList qback, int64_t dst, std::vector<AlVal> adj, std::vector<uint8_t> vis, std::vector<AlVal> par) {
   if (!al_list_empty(nbrs)) {
     const auto rec = al_head(nbrs);
     const auto nb = al_at_c<0>(rec);
-    if (al_has(vis, nb)) {
-      return xao_bfs_step(al_tail(nbrs), cur, qfront, qback, dst, adj, vis, par);
+    if (al_vec_ref(vis, nb) == int64_t{1}) {
+      return xao_bfs_step_flat(al_tail(nbrs), cur, qfront, qback, dst, adj, vis, par);
     } else {
-      const XaoUniqIntSet nvis = al_put(vis, nb, true);
+      const std::vector<uint8_t> nvis = al_vec_set(vis, nb, int64_t{1}); // !unique
       const auto steprec = al_cons(cur, al_cons(al_at_c<1>(rec), al_at_c<2>(rec)));
-      const XaoUniqBfsParMap npar = al_put(par, nb, steprec);
+      const std::vector<AlVal> npar = al_vec_set(par, nb, steprec); // !unique
       if (nb == dst) {
-        return xao_trace_bfs(dst, npar, {});
+        return xao_trace_bfs_flat(dst, npar, {});
       } else {
-        return xao_bfs_step(al_tail(nbrs), cur, qfront, al_cons(nb, qback), dst, adj, nvis, npar);
+        return xao_bfs_step_flat(al_tail(nbrs), cur, qfront, al_cons(nb, qback), dst, adj, nvis, npar);
       }
     }
   } else if (!al_is_null(qfront)) {
     const auto ncur = al_head(qfront);
-    return xao_bfs_step(
-      al_narrow<std::vector<std::vector<AlVal>>>(al_map_get_or(adj, ncur, nullptr)),
-      ncur,
-      al_tail(qfront),
-      qback,
-      dst,
-      adj,
-      vis,
-      par
-    );
+    return xao_bfs_step_flat(al_at(adj, ncur), ncur, al_tail(qfront), qback, dst, adj, vis, par);
   } else if (!al_is_null(qback)) {
     const auto nf = al_reverse(qback);
-    return xao_bfs_step(
-      al_narrow<std::vector<std::vector<AlVal>>>(al_map_get_or(adj, al_head(nf), nullptr)),
+    return xao_bfs_step_flat(
+      al_at(adj, al_head(nf)),
       al_head(nf),
       al_tail(nf),
       nullptr,
@@ -2900,34 +3571,35 @@ template <typename K = AlVal, typename V = AlVal>
   }
 }
 
-/// Find a shortest sequence of proof edges connecting two node IDs in the proof forest.
-[[nodiscard]] std::vector<std::pair<bool, std::vector<AlVal>>> xao_bfs_path(int64_t src, int64_t dst, XaoAdjMap adj) {
+/// Find a shortest sequence of proof edges connecting two node IDs in the flat proof forest.
+// local
+[[nodiscard]] std::vector<std::pair<bool, std::vector<AlVal>>> xao_bfs_path_flat(int64_t src, int64_t dst, std::vector<AlVal> adj, int64_t n) {
   if (src == dst) {
     return {};
   } else {
-    const XaoUniqIntSet v0 = al_put(AlMap{}, src, true);
-    return xao_bfs_step(
-      al_narrow<std::vector<std::vector<AlVal>>>(al_map_get_or(adj, src, nullptr)),
+    const std::vector<uint8_t> v0 = al_vec_set(al_u8_vec_make(n, int64_t{0}), src, int64_t{1}); // !unique
+    return xao_bfs_step_flat(
+      al_at(adj, src),
       src,
       nullptr,
       nullptr,
       dst,
       adj,
       v0,
-      AlMap{}
+      al_vec_make(n, nullptr)
     );
   }
 }
 
 /// Resolve a list of e-node IDs to their concrete S-expressions for congruence step lifting.
-[[nodiscard]] AlVal xao_exprs_of_nids(auto nids, auto rawtbl, auto acc) {
+[[nodiscard]] AlVal xao_exprs_of_nids(auto nids, std::vector<AlVal> raw_v, auto acc) {
   if (al_is_null(nids)) {
     return al_reverse(acc);
   } else {
     return xao_exprs_of_nids(
       al_tail(nids),
-      rawtbl,
-      al_cons(xao_nd_expr(al_narrow<std::vector<AlVal>>(al_get(rawtbl, al_head(nids)))), acc)
+      raw_v,
+      al_cons(xao_nd_expr(al_at(raw_v, al_head(nids))), acc)
     );
   }
 }
@@ -2955,7 +3627,7 @@ template <typename K = AlVal, typename V = AlVal>
 }
 
 /// Lift only changed arguments, carrying a reversed output list so each lifted step is appended once.
-[[nodiscard]] AlVal xao_expand_cong_args(auto op, auto a_rem, auto b_rem, auto rev_prefix, auto adj, auto rawtbl, auto depth, auto rev_steps) {
+[[nodiscard]] AlVal xao_expand_cong_args(auto op, auto a_rem, auto b_rem, auto rev_prefix, std::vector<AlVal> adj, std::vector<AlVal> raw_v, int64_t n, auto depth, auto rev_steps) {
   if (al_is_null(a_rem) || al_is_null(b_rem)) {
     return al_reverse(rev_steps);
   } else {
@@ -2963,7 +3635,7 @@ template <typename K = AlVal, typename V = AlVal>
     const auto bi = al_head(b_rem);
     const auto tail_a = al_tail(a_rem);
     const auto tail_b = al_tail(b_rem);
-    const auto sub = xao_explain_nodes(ai, bi, adj, rawtbl, al_fx_sub(depth, int64_t{1}));
+    const auto sub = xao_explain_nodes(ai, bi, adj, raw_v, n, al_fx_sub(depth, int64_t{1}));
     const auto next = [&]() -> AlVal {
       if (al_is_null(sub)) {
         return rev_steps;
@@ -2972,7 +3644,7 @@ template <typename K = AlVal, typename V = AlVal>
           xao_lift_arg_steps(
             op,
             rev_prefix,
-            xao_exprs_of_nids(tail_a, rawtbl, nullptr),
+            xao_exprs_of_nids(tail_a, raw_v, nullptr),
             sub,
             nullptr
           ),
@@ -2980,14 +3652,15 @@ template <typename K = AlVal, typename V = AlVal>
         );
       }
     }();
-    const auto bexpr = xao_nd_expr(al_narrow<std::vector<AlVal>>(al_get(rawtbl, bi)));
+    const auto bexpr = xao_nd_expr(al_at(raw_v, bi));
     return xao_expand_cong_args(
       op,
       tail_a,
       tail_b,
       al_cons(bexpr, rev_prefix),
       adj,
-      rawtbl,
+      raw_v,
+      n,
       depth,
       next
     );
@@ -2995,7 +3668,7 @@ template <typename K = AlVal, typename V = AlVal>
 }
 
 /// Expand one proof-forest edge into concrete rewrite steps (direct rule/fold or congruence expansion).
-[[nodiscard]] AlVal xao_expand_one_edge(auto fwd_p, auto edge, auto adj, auto rawtbl, auto depth) {
+[[nodiscard]] AlVal xao_expand_one_edge(auto fwd_p, auto edge, std::vector<AlVal> adj, std::vector<AlVal> raw_v, int64_t n, auto depth) {
   const auto kind = al_at_c<2>(edge);
   const auto u = al_at_c<0>(edge);
   const auto v = al_at_c<1>(edge);
@@ -3004,8 +3677,8 @@ template <typename K = AlVal, typename V = AlVal>
     const auto dst = al_if(al_truthy(fwd_p), [&]() { return v; }, [&]() { return u; });
     const auto rname = al_at_c<3>(edge);
     const auto dir = al_if(al_truthy(fwd_p), [&]() { return al_at_c<4>(edge); }, [&]() { return xao_flip_dir(al_at_c<4>(edge)); });
-    const auto tu = xao_nd_expr(al_narrow<std::vector<AlVal>>(al_get(rawtbl, src)));
-    const auto tv = xao_nd_expr(al_narrow<std::vector<AlVal>>(al_get(rawtbl, dst)));
+    const auto tu = xao_nd_expr(al_at(raw_v, src));
+    const auto tv = xao_nd_expr(al_at(raw_v, dst));
     if (al_equal(tu, tv)) {
       return nullptr;
     } else {
@@ -3014,8 +3687,8 @@ template <typename K = AlVal, typename V = AlVal>
   } else {
     const auto n1 = al_if(al_truthy(fwd_p), [&]() { return u; }, [&]() { return v; });
     const auto n2 = al_if(al_truthy(fwd_p), [&]() { return v; }, [&]() { return u; });
-    const auto e1 = xao_nd_enode(al_narrow<std::vector<AlVal>>(al_get(rawtbl, n1)));
-    const auto e2 = xao_nd_enode(al_narrow<std::vector<AlVal>>(al_get(rawtbl, n2)));
+    const auto e1 = xao_nd_enode(al_at(raw_v, n1));
+    const auto e2 = xao_nd_enode(al_at(raw_v, n2));
     if (al_eq(al_head(e1), al_sym("app")) && al_eq(al_head(e2), al_sym("app"))) {
       return xao_expand_cong_args(
         al_nth(int64_t{1}, e1),
@@ -3023,7 +3696,8 @@ template <typename K = AlVal, typename V = AlVal>
         al_nth(int64_t{2}, e2),
         nullptr,
         adj,
-        rawtbl,
+        raw_v,
+        n,
         depth,
         nullptr
       );
@@ -3034,28 +3708,28 @@ template <typename K = AlVal, typename V = AlVal>
 }
 
 /// Flatten proof edges in order without re-copying the accumulated prefix on each edge.
-[[nodiscard]] AlVal xao_expand_path(auto path, auto adj, auto rawtbl, auto depth, auto rev_steps) {
+[[nodiscard]] AlVal xao_expand_path(auto path, std::vector<AlVal> adj, std::vector<AlVal> raw_v, int64_t n, auto depth, auto rev_steps) {
   if (al_is_null(path)) {
     return al_reverse(rev_steps);
   } else {
     const auto rec = al_head(path);
-    const auto sub = xao_expand_one_edge(al_head(rec), al_tail(rec), adj, rawtbl, depth);
-    return xao_expand_path(al_tail(path), adj, rawtbl, depth, xao_rev_append(sub, rev_steps));
+    const auto sub = xao_expand_one_edge(al_head(rec), al_tail(rec), adj, raw_v, n, depth);
+    return xao_expand_path(al_tail(path), adj, raw_v, n, depth, xao_rev_append(sub, rev_steps));
   }
 }
 
 /// Generate an equational rewrite step sequence between two e-node IDs up to a recursion depth cap.
-[[nodiscard]] AlVal xao_explain_nodes(auto u, auto v, auto adj, auto rawtbl, auto depth) {
+[[nodiscard]] AlVal xao_explain_nodes(auto u, auto v, std::vector<AlVal> adj, std::vector<AlVal> raw_v, int64_t n, auto depth) {
   if ((u == v) || (depth <= int64_t{0})) {
     return nullptr;
   } else {
-    const auto tu = xao_nd_expr(al_narrow<std::vector<AlVal>>(al_get(rawtbl, u)));
-    const auto tv = xao_nd_expr(al_narrow<std::vector<AlVal>>(al_get(rawtbl, v)));
+    const auto tu = xao_nd_expr(al_at(raw_v, u));
+    const auto tv = xao_nd_expr(al_at(raw_v, v));
     if (al_equal(tu, tv)) {
       return nullptr;
     } else {
-      const auto path = xao_bfs_path(al_narrow<int64_t>(u), al_narrow<int64_t>(v), al_narrow<XaoAdjMap>(adj));
-      return xao_expand_path(path, adj, rawtbl, depth, nullptr);
+      const auto path = xao_bfs_path_flat(al_narrow<int64_t>(u), al_narrow<int64_t>(v), adj, n);
+      return xao_expand_path(path, adj, raw_v, n, depth, nullptr);
     }
   }
 }
@@ -3117,14 +3791,13 @@ template <typename K = AlVal, typename V = AlVal>
 
 /// Extract a pruned, shortest-path equational proof certificate between original and extracted e-nodes.
 [[nodiscard]] AlVal xao_explain(auto src, auto dst, auto eg) {
-  const auto adj = xao_build_adj_loop(xao_eg_pedges(al_narrow<std::vector<AlVal>>(eg)), AlMap{});
-  const auto rawsteps = xao_explain_nodes(
-    src,
-    dst,
-    adj,
-    xao_eg_raw(al_narrow<std::vector<AlVal>>(eg)),
-    int64_t{64}
+  const auto n = xao_eg_next(al_narrow<std::vector<AlVal>>(eg));
+  const auto adj = xao_build_adj_flat(
+    xao_eg_pedges(al_narrow<std::vector<AlVal>>(eg)),
+    al_vec_make(n, nullptr)
   );
+  const auto raw_v = xao_pv_to_vec(al_at_c<2>(eg), int64_t{0}, n, al_vec_make(n, nullptr));
+  const auto rawsteps = xao_explain_nodes(src, dst, adj, raw_v, n, int64_t{64});
   return xao_prune_steps(rawsteps, nullptr);
 }
 

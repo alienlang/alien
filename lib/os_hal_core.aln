@@ -348,12 +348,15 @@
   (struct HalReg
     (boot i64) (now-ms i64) (ir-enabled i64) (cfi-blocked i64) (iommu-ok i64) (power-latch i64) (seq i64)
     (devs (map i64 HalDev)) (groups (map i64 HalGroup)) (slots (map i64 DevCapRecord)) (dom-gens (map i64 i64))
-    (installed (list DevInstalled)) (retiring (list HalRetire)) (retired-vectors (list (vec i64)))
+    (installed-rev (list DevInstalled)) (retiring (list HalRetire)) (retired-vectors (list (vec i64)))
     (vbinds (list (vec i64))) (rings (list (vec i64))) (lost (list DevInstalled)) (frozen (list (vec i64)))
     (flash (map i64 ht/FlashChip)) (clocks (map i64 ht/ClockSource)) (wdts (map i64 ht/WatchdogOps))
     (plats (map i64 ht/PlatformOps)) (sensors (map i64 ht/SensorOps))
     (gate-cells (map i64 GateCell)) (lent-bufs (map i64 HalLentBuf))
     (retire-authorized (map i64 bool)) (hal-reg-lock-held bool))
+
+  ;; Installed entries in installation order.
+  (def halreg-installed ((g HalReg)) -> (list DevInstalled) (reverse (halreg-installed-rev g)))
 
   ;; A transition result.
   (struct HalRes (reg HalReg) (ok bool) (code str) (acts (list HalAct)))
@@ -1203,7 +1206,7 @@
                  (not (fx= (halgroup-fenced-gate-gen gr) fenced-gate-gen)))
              (no g "ERR_STATE"))
             ((if kern (not (fx= dom-gen 1)) (not (and (idp dom-gen) (fx> dom-gen (hal-dom-gen g dom))))) (no g "ERR_STALE"))
-            ((and (not kern) (dom-entries-p (halreg-installed g) dom)) (no g "ERR_STATE"))
+            ((and (not kern) (dom-entries-p (halreg-installed-rev g) dom)) (no g "ERR_STATE"))
             ((or (fx>= (halgroup-gen gr) 4503599627370495) (fx>= fenced-gate-gen (GATE-GEN-MAX))
                  (epoch-max-p g (map-keys (halreg-devs g)) grp)
                  (and (group-has-irq-p g (group-slots g grp)) (fx= (alloc-phys g 1) 0)))
@@ -1497,12 +1500,12 @@
                          (overlap-p (devinstalled-base x) (devinstalled-len x) (devinstalled-base e) (devinstalled-len e)))))
         (or same iova alias (clash-p g (cdr es) grp e)))))
 
-  ;; IOVA mappings whose ranges stay reserved: those of retirements still waiting for their barrier, and those
-  ;; pinned until platform reset.
-  (def- reserved-iovas ((rs (list HalRetire)) (acc (list DevInstalled))) -> (list DevInstalled)
-    (cond ((null rs) acc)
-          ((halretire-barrier (car rs)) (reserved-iovas (cdr rs) acc))
-          (t (reserved-iovas (cdr rs) (append (halretire-iovas (car rs)) acc)))))
+  ;; True iff kind-2 IOVA entry e clashes with any pending retiring IOVA in rs still waiting for its barrier.
+  (def- retiring-iova-clash-p ((g HalReg) (rs (list HalRetire)) (grp i64) (e DevInstalled)) -> bool
+    (cond ((null rs) nil)
+          ((halretire-barrier (car rs)) (retiring-iova-clash-p g (cdr rs) grp e))
+          ((clash-p g (halretire-iovas (car rs)) grp e) t)
+          (t (retiring-iova-clash-p g (cdr rs) grp e))))
 
   ;; True iff kind-3 alias e overlaps any alias in es of the same (target-dom, target-gen) address space.
   (def- alias-list-clash-p ((es (list DevInstalled)) (e DevInstalled)) -> bool
@@ -1563,8 +1566,9 @@
             ((and (fx= k 3) (not (fx= (installreq-target-dom q) (halgroup-dom gr)))) "ERR_PRINCIPAL")
             ((and (fx= k 3) (not (fx= (installreq-target-gen q) (hal-dom-gen g (installreq-target-dom q))))) "ERR_STALE")
             ((and (fx= k 1) (fx> (vbind-phys (halreg-vbinds g) (haldev-dev-id d) (installreq-base q)) 0)) "ERR_STATE")
-            ((clash-p g (halreg-installed g) (halgroup-group-id gr) e) (if (fx>= k 2) "ERR_ARG" "ERR_STATE"))
-            ((and (fx= k 2) (clash-p g (append (reserved-iovas (halreg-retiring g) nil) (halreg-lost g)) (halgroup-group-id gr) e))
+            ((clash-p g (halreg-installed-rev g) (halgroup-group-id gr) e) (if (fx>= k 2) "ERR_ARG" "ERR_STATE"))
+            ((and (fx= k 2) (or (retiring-iova-clash-p g (halreg-retiring g) (halgroup-group-id gr) e)
+                                (clash-p g (halreg-lost g) (halgroup-group-id gr) e)))
              "ERR_ARG")
             ((and (fx= k 3) (or (retiring-alias-clash-p (halreg-retiring g) e) (alias-list-clash-p (halreg-lost g) e)))
              "ERR_ARG")
@@ -1597,7 +1601,7 @@
                      (if (not (cdr enr))
                        (no g "ERR_STATE")
                        (let* ((g1 (car enr))
-                              (g2 (halreg-with-installed g1 (append (halreg-installed g1) (list e))))
+                              (g2 (halreg-with-installed-rev g1 (cons e (halreg-installed-rev g1))))
                               (g3 (cond ((fx= k 1) (halreg-with-vbinds g2 (cons (vec (haldev-dev-id d) (installreq-base q) ph) (halreg-vbinds g2))))
                                         ((and (fx= k 2) (fx= (installreq-frame-kind q) 0) (fx= (devcaprecord-owner-dom c) 1) (fx= (devcaprecord-dev-class c) 14))
                                          (halreg-with-rings g2 (cons (vec (installreq-slot-id q) (installreq-slot-epoch q) (installreq-base q) (installreq-len q)) (halreg-rings g2))))
@@ -1642,35 +1646,38 @@
   (def- sweep ((g HalReg) (ks (list i64))) -> HalRes
     (sweep-kinds g ks (list 0 1 2 3) nil))
 
+  ;; Build an i64 membership map from xs in place via affine !map.
+  (def- i64-set-of ((xs (list i64)) (m (!map i64 bool))) -> (map i64 bool)
+    (if (null xs) m (i64-set-of (cdr xs) (put m (car xs) t))))
+
   ;; Sweep the installed entries of kinds kinds on the slots in ks: MMIO unmapped with a shootdown, vectors
   ;; unbound and their physical vectors retired (one handler wait), IOVAs cleared under one fresh IOTLB
   ;; invalidation ticket and aliases shot down, their frames passing to retirement records (held by a teardown
   ;; when held).
   (def- sweep-kinds ((g HalReg) (ks (list i64)) (kinds (list i64)) (held bool)) -> HalRes
-    (sweep-loop g (halreg-installed g) ks kinds held nil nil nil))
+    (let (((km (!map i64 bool)) (make-map)) ((im (!map i64 bool)) (make-map)))
+      (sweep-loop g (halreg-installed-rev g) (i64-set-of ks km) (i64-set-of kinds im) held nil nil nil)))
 
-  ;; Loop of sweep-kinds over es: kept entries, actions and swept entries in order.
-  (def- sweep-loop ((g HalReg) (es (list DevInstalled)) (ks (list i64)) (kinds (list i64)) (held bool)
+  ;; Loop of sweep-kinds over reverse-stored es: acts and gone accumulate directly in forward install order.
+  (def- sweep-loop ((g HalReg) (es (list DevInstalled)) (ks (map i64 bool)) (kinds (map i64 bool)) (held bool)
                     (kept (list DevInstalled)) (acts (list HalAct)) (gone (list DevInstalled))) -> HalRes
     (if (null es)
-      (let* ((gs (reverse gone)) (iov (has-kind gs 2)) (tk (if iov (fx+ (halreg-seq g) 1) 0))
-             (grp (if (null gs) 0 (entry-group g (car gs))))
-             (g1 (if iov (halreg-with-rings (halreg-with-seq g tk) (drop-rings (halreg-rings g) ks)) g))
-             (g2 (halreg-with-installed g1 (reverse kept))))
-        (ok (retire-all g2 gs tk held)
-            (append (reverse acts) (if (has-kind gs 1) (list (act (ACT-WAIT-HANDLERS) grp 0 0 0)) nil)
+      (let* ((iov (has-kind gone 2)) (tk (if iov (fx+ (halreg-seq g) 1) 0))
+             (grp (if (null gone) 0 (entry-group g (car gone))))
+             (g1 (if iov (halreg-with-rings (halreg-with-seq g tk) (drop-rings-loop (halreg-rings g) ks nil)) g))
+             (g2 (halreg-with-installed-rev g1 (reverse kept))))
+        (ok (retire-all g2 gone tk held)
+            (append acts (if (has-kind gone 1) (list (act (ACT-WAIT-HANDLERS) grp 0 0 0)) nil)
                     (if iov (list (act (ACT-IOTLB-INVALIDATE) grp tk 0 0)) nil))))
       (let ((e (car es)))
-        (if (and (member (devinstalled-slot-id e) ks) (member (devinstalled-kind e) kinds))
+        (if (and (has ks (devinstalled-slot-id e)) (has kinds (devinstalled-kind e)))
           (sweep-loop g (cdr es) ks kinds held kept (cons (entry-act g e) acts) (cons e gone))
           (sweep-loop g (cdr es) ks kinds held (cons e kept) acts gone)))))
 
-  ;; Tail-recursive loop behind drop-rings (O(1) stack).
-  (def- drop-rings-loop ((rs (list (vec i64))) (ks (list i64)) (acc (list (vec i64)))) -> (list (vec i64))
+  ;; Return rs without rings of slots in membership set ks (O(1) stack).
+  (def- drop-rings-loop ((rs (list (vec i64))) (ks (map i64 bool)) (acc (list (vec i64)))) -> (list (vec i64))
     (if (null rs) (reverse acc)
-      (drop-rings-loop (cdr rs) ks (if (member (at (car rs) 0) ks) acc (cons (car rs) acc)))))
-  ;; rs without rings of slots in ks.
-  (def- drop-rings ((rs (list (vec i64))) (ks (list i64))) -> (list (vec i64)) (drop-rings-loop rs ks nil))
+      (drop-rings-loop (cdr rs) ks (if (has ks (at (car rs) 0)) acc (cons (car rs) acc)))))
 
   ;; True iff some entry of es has kind k.
   (def- has-kind ((es (list DevInstalled)) (k i64)) -> bool
@@ -1838,18 +1845,22 @@
              (and (not (null (halretire-iovas r))) (not (halretire-barrier r)) (fx> (halretire-ticket r) 0)
                   (fx<= (halretire-ticket r) tk)))))
 
+  ;; Prepend reversed prefix xs onto acc in O(1) stack.
+  (def- rev-append-acts ((xs (list HalAct)) (acc (list HalAct))) -> (list HalAct)
+    (if (null xs) acc (rev-append-acts (cdr xs) (cons (car xs) acc))))
+
   ;; Completion loop over the records present at the call: qualified marks the barrier (and for tk 0 ends the
   ;; teardown's hold) and settles; unqualified loses the record.
   (def- complete-loop ((g HalReg) (rs (list HalRetire)) (grp i64) (tk i64) (q bool) (acts (list HalAct))) -> HalRes
-    (if (null rs) (ok g acts)
+    (if (null rs) (ok g (reverse acts))
       (let ((r (car rs)))
         (if (not (covered-p r grp tk)) (complete-loop g (cdr rs) grp tk q acts)
           (let ((s (if q (settle g (halretire-with-held (halretire-with-barrier r t) (and (halretire-held r) (fx> tk 0)))) (lose g r))))
-            (complete-loop (halres-reg s) (cdr rs) grp tk q (append acts (halres-acts s))))))))
+            (complete-loop (halres-reg s) (cdr rs) grp tk q (rev-append-acts (halres-acts s) acts)))))))
 
   ;; Number of live installed entries.
   (def hal-installed-count ((g HalReg)) -> i64
-    (length (halreg-installed g)))
+    (length (halreg-installed-rev g)))
 
   ;; ---------------------------------------------------------------------------
   ;; 4. Interface records (Sections 3.2, 5.2, 5.4, 5.6, 6.2-6.4, 7.6)

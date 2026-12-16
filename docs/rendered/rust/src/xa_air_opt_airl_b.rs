@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 193 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 194 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -3058,6 +3058,27 @@ pub fn xa_air_opt_l_sc_compact_loop(blocks: Val, b: Val, nb: Val, rpo_num: Val, 
     }
 }
 
+/// Fast O(|rpo| + attrs) pre-check: true iff `rpo` contains at least one non-entry, non-handler, non-abnormal block with
+/// block parameters and incoming edges (necessary for `xa-air-opt-l-sc-find-elim` to inspect `mut-m` or eliminate any param).
+// local
+fn xa_air_opt_l_sc_has_elim_blk_p(rpo: Val, blocks: Val, in_edges_m: Val, abnormal_m: Val) -> bool {
+    if rpo.is_none() {
+        None
+    } else {
+        let b = head(rpo);
+        let blk = al_vec_ref(blocks, b);
+        if ((!(b == 0)) &&
+            pairp(xa_air_blk_params(blk)) &&
+            (!abnormal_m.contains_key(b)) &&
+            (!(al_truthy(&(xa_air_opt_tags_has_p(xa_air_blk_attrs(blk), "handler"))))) &&
+            pairp(in_edges_m.get(b))) {
+            true
+        } else {
+            xa_air_opt_l_sc_has_elim_blk_p(tail(rpo), blocks, in_edges_m, abnormal_m)
+        }
+    }
+}
+
 /// Runs AIR-L trivial/loop-invariant block-parameter elimination, single-predecessor jump block merging,
 /// and unreachable-block compaction; returns (blocks blkidx changed rpo-pair).
 pub fn xa_air_opt_l_simp_cfg_core(blocks: Val, orig_blocks: Val, blkidx: Val, valtbl: Val, rr_opt: Val, has_hnd: Val, has_hcase: Val) -> Val {
@@ -3087,8 +3108,15 @@ pub fn xa_air_opt_l_simp_cfg_core(blocks: Val, orig_blocks: Val, blkidx: Val, va
         let rr1 = (if rw.is_none() { rr } else { xa_air_opt_blks_rpo_opt(bs, blkidx, None) });
         let rpo1 = head(rr1);
         let rn1 = tail(rr1);
-        let mut_m = xa_air_opt_l_sc_build_mut_set(orig_blocks, in_edges_m, valtbl);
-        let el = xa_air_opt_l_sc_find_elim(rpo1, bs, orig_blocks, in_edges_m, abnormal_m, rn1, valtbl, mut_m, HashMap::new(), HashMap::new(), HashMap::new());
+        let has_el = xa_air_opt_l_sc_has_elim_blk_p(rpo1, bs, in_edges_m, abnormal_m);
+        let el = if (!al_truthy(&(has_el))) {
+            vec![HashMap::new(), HashMap::new(), HashMap::new()]
+        } else {
+            {
+                let mut_m = xa_air_opt_l_sc_build_mut_set(orig_blocks, in_edges_m, valtbl);
+                xa_air_opt_l_sc_find_elim(rpo1, bs, orig_blocks, in_edges_m, abnormal_m, rn1, valtbl, mut_m, HashMap::new(), HashMap::new(), HashMap::new())
+            }
+        };
         let drop_m = nth(0, el);
         let new_bp_m = nth(1, el);
         let subst = nth(2, el);

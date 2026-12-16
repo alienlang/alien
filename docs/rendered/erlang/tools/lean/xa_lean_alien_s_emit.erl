@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 40 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 52 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xal_as_fn_ident/1, xal_as_var_base/1, xal_as_ident_used_p/2, xal_as_blank_unused/2, xal_as_tuple_type/1, xal_as_tuple_val/1, xal_as_tuple_pat/2, xal_as_mslots_types/2, xal_as_pack_ms/2, xal_as_live_vars/3, xal_as_fresh_var/2, xal_as_fresh_lid/1, xal_as_set_live/3, xal_as_replace_live/2, xal_as_replace_scope/2, xal_as_set_val/3, xal_as_bind_scalar/3, xal_as_fresh_slots/4, xal_as_indent/2, xal_as_wrap_steps/2, xal_as_expr_pure_p/1, xal_as_slice_cur_var/3, xal_as_emit_lit/1, xal_as_emit_expr/4]).
 
@@ -277,28 +277,217 @@ xal_as_fresh_slots(Slots, Live, Est, Acc) ->
             xal_as_fresh_slots(al_cdr(Slots), al_put(Live, K, al_car(Fv)), al_cdr(Fv), al_cons(al_car(Fv), Acc))
     end.
 
+%% Advances index `i` past a maximal contiguous run of Lean identifier bytes in `src`.
+% local
+% -spec xal_as_scan_ident_end(string(), integer(), integer()) -> integer().
+xal_as_scan_ident_end(Src, Slen, I) ->
+    case ((I < Slen) andalso al_truthy(xal_as_ident_byte_p(al_at(Src, I)))) of
+        true -> xal_as_scan_ident_end(Src, Slen, al_wrap((I + 1)));
+        false -> I
+    end.
+
+%% Collects all whole-token Lean identifiers occurring outside double-quoted strings in `src` into `acc`.
+% local
+% -spec xal_as_collect_idents_loop(string(), integer(), integer(), boolean(), #{string() => boolean()}) -> #{string() => boolean()}.
+xal_as_collect_idents_loop(Src, Slen, I, InStr, Acc) ->
+    case (I >= Slen) of
+        true -> Acc;
+        false ->
+            C = al_at(Src, I),
+            case al_truthy(InStr) of
+                true -> case (C =:= 92) of
+                    true -> xal_as_collect_idents_loop(Src, Slen, al_wrap((I + 2)), true, Acc);
+                    false -> case (C =:= 34) of
+                        true -> xal_as_collect_idents_loop(Src, Slen, al_wrap((I + 1)), nil, Acc);
+                        false -> xal_as_collect_idents_loop(Src, Slen, al_wrap((I + 1)), true, Acc)
+                    end
+                end;
+                false -> case (C =:= 34) of
+                    true -> xal_as_collect_idents_loop(Src, Slen, al_wrap((I + 1)), true, Acc);
+                    false -> case al_truthy(xal_as_ident_byte_p(C)) of
+                        true -> J = xal_as_scan_ident_end(Src, Slen, al_wrap((I + 1))),
+                        Tok = al_sub(Src, I, J),
+                        Acc2 = case maps:is_key(Tok, Acc) of
+                            true -> Acc;
+                            false -> al_put(Acc, Tok, true)
+                        end,
+                        xal_as_collect_idents_loop(Src, Slen, J, nil, Acc2);
+                        false -> xal_as_collect_idents_loop(Src, Slen, al_wrap((I + 1)), nil, Acc)
+                    end
+                end
+            end
+    end.
+
+%% Returns `nm` when present in `used`, else `"_"` to suppress unused-variable warnings.
+% local
+% -spec xal_as_blank_from_set(string(), #{string() => boolean()}) -> string().
+xal_as_blank_from_set(Nm, Used) ->
+    case ((al_len(Nm) > 0) andalso (not (Nm =:= "_")) andalso maps:is_key(Nm, Used)) of
+        true -> Nm;
+        false -> "_"
+    end.
+
+%% Appends `n` closing parentheses onto `sb`.
+% local
+% !unique: Sb: !strbuf, -> !strbuf
+% -spec xal_as_push_rparens(strbuf(), integer()) -> strbuf().
+xal_as_push_rparens(Sb, N) ->
+    case (N =< 0) of
+        true -> Sb;
+        false -> xal_as_push_rparens(strbuf_push_byte_bang(Sb, 41), al_wrap((N - 1)))
+    end.
+
+%% Tail-recursively formats a right-nested Lean tuple pattern into `sb`, blanking names absent from `used`.
+% local
+% !unique: Sb: !strbuf
+% -spec xal_as_tuple_pat_sb(list(string()), #{string() => boolean()}, integer(), strbuf()) -> string().
+xal_as_tuple_pat_sb(Vs, Used, Opens, Sb) ->
+    case al_null(al_cdr(Vs)) of
+        true ->
+            Sb1 = strbuf_push_str_bang(Sb, xal_as_blank_from_set(al_car(Vs), Used)),
+            Sb2 = xal_as_push_rparens(Sb1, Opens),
+            strbuf_to_str(Sb2);
+        false ->
+            Sb1_1 = strbuf_push_byte_bang(Sb, 40),
+            Sb2_1 = strbuf_push_str_bang(Sb1_1, xal_as_blank_from_set(al_car(Vs), Used)),
+            Sb3 = strbuf_push_str_bang(Sb2_1, ", "),
+            xal_as_tuple_pat_sb(al_cdr(Vs), Used, al_wrap((Opens + 1)), Sb3)
+    end.
+
+%% Formats a right-nested Lean pattern tuple blanking any variable absent from `used`.
+% local
+% -spec xal_as_tuple_pat_set(list(string()), #{string() => boolean()}) -> string().
+xal_as_tuple_pat_set(Vs, Used) ->
+    case (Vs =:= nil orelse Vs =:= []) of
+        true -> "_";
+        false -> case al_null(al_cdr(Vs)) of
+            true -> xal_as_blank_from_set(al_car(Vs), Used);
+            false -> xal_as_tuple_pat_sb(Vs, Used, 0, strbuf_new(64))
+        end
+    end.
+
+%% Appends `n` ASCII space bytes onto `sb` in 64-byte chunks.
+% local
+% !unique: Sb: !strbuf, -> !strbuf
+% -spec xal_as_push_spaces(strbuf(), integer()) -> strbuf().
+xal_as_push_spaces(Sb, N) ->
+    Sp64 = "                                                                ",
+    case (N =< 0) of
+        true -> Sb;
+        false -> case (N >= 64) of
+            true -> xal_as_push_spaces(strbuf_push_str_bang(Sb, Sp64), al_wrap((N - 64)));
+            false -> strbuf_push_slice_bang(Sb, Sp64, 0, N)
+        end
+    end.
+
+%% Tail-recursively appends `s[i..n)` into `sb`, inserting `sp` spaces after every internal newline.
+% local
+% !unique: Sb: !strbuf, -> !strbuf
+% -spec xal_as_push_indented_loop(strbuf(), string(), integer(), integer(), integer()) -> strbuf().
+xal_as_push_indented_loop(Sb, S, I, N, Sp) ->
+    Hit = bytes_find_byte(S, I, 10),
+    case ((Hit < 0) orelse (al_wrap((Hit + 1)) =:= N)) of
+        true -> strbuf_push_slice_bang(Sb, S, I, N);
+        false ->
+            Sb1 = strbuf_push_slice_bang(Sb, S, I, al_wrap((Hit + 1))),
+            Sb2 = xal_as_push_spaces(Sb1, Sp),
+            xal_as_push_indented_loop(Sb2, S, al_wrap((Hit + 1)), N, Sp)
+    end.
+
+%% Appends `s` into `sb` with `sp` leading spaces on its first line and after every internal newline.
+% local
+% !unique: Sb: !strbuf, -> !strbuf
+% -spec xal_as_push_indented(strbuf(), string(), integer()) -> strbuf().
+xal_as_push_indented(Sb, S, Sp) ->
+    case (Sp =< 0) of
+        true -> strbuf_push_str_bang(Sb, S);
+        false -> xal_as_push_indented_loop(xal_as_push_spaces(Sb, Sp), S, 0, al_len(S), Sp)
+    end.
+
+%% Tail-recursively appends `s[i..n)` into `sb`, inserting `pad` after every internal newline.
+% local
+% !unique: Sb: !strbuf
+% -spec xal_as_indent_sb(strbuf(), string(), integer(), integer(), string()) -> string().
+xal_as_indent_sb(Sb, S, I, N, Pad) ->
+    Hit = bytes_find_byte(S, I, 10),
+    case ((Hit < 0) orelse (al_wrap((Hit + 1)) =:= N)) of
+        true -> strbuf_to_str(strbuf_push_slice_bang(Sb, S, I, N));
+        false ->
+            Sb1 = strbuf_push_slice_bang(Sb, S, I, al_wrap((Hit + 1))),
+            Sb2 = strbuf_push_str_bang(Sb1, Pad),
+            xal_as_indent_sb(Sb2, S, al_wrap((Hit + 1)), N, Pad)
+    end.
+
 %% Formats an indented block by prefixing `pad` to every line of `s`.
 % -spec xal_as_indent(string(), string()) -> string().
 xal_as_indent(S, Pad) ->
-    xal_as_indent_loop(S, 0, al_len(S), Pad, [Pad]).
+    N = al_len(S),
+    xal_as_indent_sb(strbuf_push_str_bang(strbuf_new(al_wrap((N + al_len(Pad)))), Pad), S, 0, N, Pad).
 
-%% Tail-recursively inserts `pad` after each newline in `s`.
+%% Builds `(cons header-str adds-indent-p)` for one step against the live `used` identifier set, or `(cons "" nil)` for unknown tags.
 % local
-% -spec xal_as_indent_loop(string(), integer(), integer(), string(), list(string())) -> string().
-xal_as_indent_loop(S, I, N, Pad, Acc) ->
-    Hit = bytes_find_byte(S, I, 10),
-    case (Hit < 0) of
-        true -> bytes_concat(lists:reverse(al_cons(al_sub(S, I, N), Acc)));
-        false -> case (al_wrap((Hit + 1)) =:= N) of
-            true -> bytes_concat(lists:reverse(al_cons(al_sub(S, I, N), Acc)));
-            false -> xal_as_indent_loop(
-                S,
-                al_wrap((Hit + 1)),
-                N,
-                Pad,
-                [Pad | al_cons(al_sub(S, I, al_wrap((Hit + 1))), Acc)]
-            )
+% -spec xal_as_step_header(list(), #{string() => boolean()}) -> {string(), boolean()}.
+xal_as_step_header(St, Used) ->
+    Tag = al_at(St, 0),
+    case (Tag =:= 'let-val') of
+        true -> [("let " ++ xal_as_blank_from_set(al_at(St, 1), Used) ++ " : " ++ al_at(St, 2) ++ " := " ++ al_at(St, 3) ++ "\n")];
+        false -> case (Tag =:= 'let-tuple') of
+            true -> [("let " ++ xal_as_tuple_pat_set(al_at(St, 1), Used) ++ " := " ++ al_at(St, 2) ++ "\n")];
+            false -> case (Tag =:= 'opt-val') of
+                true -> al_cons(("match " ++ al_at(St, 2) ++ " with\n" ++ "| none => SRes.trap " ++ al_at(St, 3) ++ "\n" ++ "| some " ++ xal_as_blank_from_set(al_at(St, 1), Used) ++ " =>\n"), true);
+                false -> case (Tag =:= 'opt-pair') of
+                    true -> al_cons(("match " ++ al_at(St, 3) ++ " with\n" ++ "| none => SRes.trap " ++ al_at(St, 4) ++ "\n" ++ "| some (" ++ xal_as_blank_from_set(al_at(St, 1), Used) ++ ", " ++ xal_as_blank_from_set(al_at(St, 2), Used) ++ ") =>\n"), true);
+                    false -> case (Tag =:= 'sres-sub') of
+                        true -> al_cons(("match " ++ al_at(St, 3) ++ " with\n" ++ "| SRes.trap ms_t => SRes.trap ms_t\n" ++ "| SRes.outOfFuel ms_o => SRes.outOfFuel ms_o\n" ++ "| SRes.ok " ++ xal_as_blank_from_set(al_at(St, 1), Used) ++ " " ++ xal_as_tuple_pat_set(al_at(St, 2), Used) ++ " =>\n"), true);
+                        false -> case (Tag =:= 'sres-call') of
+                            true -> al_cons(("match " ++ al_at(St, 1) ++ " with\n" ++ "| SRes.trap " ++ al_at(St, 3) ++ " => SRes.trap " ++ al_at(St, 4) ++ "\n" ++ "| SRes.outOfFuel " ++ al_at(St, 5) ++ " => SRes.outOfFuel " ++ al_at(St, 6) ++ "\n" ++ "| SRes.ok " ++ xal_as_blank_from_set(al_at(St, 2), Used) ++ " " ++ xal_as_tuple_pat_set(al_at(St, 7), Used) ++ " =>\n"), true);
+                            false -> [""]
+                        end
+                    end
+                end
+            end
         end
+    end.
+
+%% Resolves innermost-first `steps` into outermost-first `(header . adds-indent-p)` items while accumulating used identifiers.
+% local
+% -spec xal_as_resolve_steps(list(list()), #{string() => boolean()}, list({string(), boolean()})) -> list({string(), boolean()}).
+xal_as_resolve_steps(Steps, Used, Acc) ->
+    case (Steps =:= nil orelse Steps =:= []) of
+        true -> Acc;
+        false ->
+            Item = xal_as_step_header(al_car(Steps), Used),
+            Hdr = al_car(Item),
+            case (al_len(Hdr) =:= 0) of
+                true -> xal_as_resolve_steps(al_cdr(Steps), Used, Acc);
+                false ->
+                    xal_as_resolve_steps(
+                        al_cdr(Steps),
+                        xal_as_collect_idents_loop(Hdr, al_len(Hdr), 0, nil, Used),
+                        al_cons(Item, Acc)
+                    )
+            end
+    end.
+
+%% Emits outermost-first step headers and final `body` into `sb` directly at each line's exact indentation depth.
+% local
+% !unique: Sb: !strbuf
+% -spec xal_as_emit_steps_sb(list({string(), boolean()}), integer(), string(), strbuf()) -> string().
+xal_as_emit_steps_sb(Items, Depth, Body, Sb) ->
+    case (Items =:= nil orelse Items =:= []) of
+        true ->
+            case (al_len(Body) =:= 0) of
+                true -> strbuf_to_str(Sb);
+                false -> strbuf_to_str(xal_as_push_indented(Sb, Body, al_wrap((Depth * 2))))
+            end;
+        false ->
+            It = al_car(Items),
+            Sb1 = xal_as_push_indented(Sb, al_car(It), al_wrap((Depth * 2))),
+            Nd = case al_truthy(al_cdr(It)) of
+                true -> al_wrap((Depth + 1));
+                false -> Depth
+            end,
+            xal_as_emit_steps_sb(al_cdr(Items), Nd, Body, Sb1)
     end.
 
 %% Wraps accumulated expression steps (stored innermost-first in `steps`) around continuation `body`.
@@ -307,28 +496,12 @@ xal_as_wrap_steps(Steps, Body) ->
     case (Steps =:= nil orelse Steps =:= []) of
         true -> Body;
         false ->
-            St = al_car(Steps),
-            Tag = al_at(St, 0),
-            Next = case (Tag =:= 'let-val') of
-                true -> ("let " ++ xal_as_blank_unused(al_at(St, 1), Body) ++ " : " ++ al_at(St, 2) ++ " := " ++ al_at(St, 3) ++ "\n" ++ Body);
-                false -> case (Tag =:= 'let-tuple') of
-                    true -> ("let " ++ xal_as_tuple_pat(al_at(St, 1), Body) ++ " := " ++ al_at(St, 2) ++ "\n" ++ Body);
-                    false -> case (Tag =:= 'opt-val') of
-                        true -> ("match " ++ al_at(St, 2) ++ " with\n" ++ "| none => SRes.trap " ++ al_at(St, 3) ++ "\n" ++ "| some " ++ xal_as_blank_unused(al_at(St, 1), Body) ++ " =>\n" ++ xal_as_indent(Body, "  "));
-                        false -> case (Tag =:= 'opt-pair') of
-                            true -> ("match " ++ al_at(St, 3) ++ " with\n" ++ "| none => SRes.trap " ++ al_at(St, 4) ++ "\n" ++ "| some (" ++ xal_as_blank_unused(al_at(St, 1), Body) ++ ", " ++ xal_as_blank_unused(al_at(St, 2), Body) ++ ") =>\n" ++ xal_as_indent(Body, "  "));
-                            false -> case (Tag =:= 'sres-sub') of
-                                true -> ("match " ++ al_at(St, 3) ++ " with\n" ++ "| SRes.trap ms_t => SRes.trap ms_t\n" ++ "| SRes.outOfFuel ms_o => SRes.outOfFuel ms_o\n" ++ "| SRes.ok " ++ xal_as_blank_unused(al_at(St, 1), Body) ++ " " ++ xal_as_tuple_pat(al_at(St, 2), Body) ++ " =>\n" ++ xal_as_indent(Body, "  "));
-                                false -> case (Tag =:= 'sres-call') of
-                                    true -> ("match " ++ al_at(St, 1) ++ " with\n" ++ "| SRes.trap " ++ al_at(St, 3) ++ " => SRes.trap " ++ al_at(St, 4) ++ "\n" ++ "| SRes.outOfFuel " ++ al_at(St, 5) ++ " => SRes.outOfFuel " ++ al_at(St, 6) ++ "\n" ++ "| SRes.ok " ++ xal_as_blank_unused(al_at(St, 2), Body) ++ " " ++ xal_as_tuple_pat(al_at(St, 7), Body) ++ " =>\n" ++ xal_as_indent(Body, "  "));
-                                    false -> Body
-                                end
-                            end
-                        end
-                    end
-                end
-            end,
-            xal_as_wrap_steps(al_cdr(Steps), Next)
+            Used = xal_as_collect_idents_loop(Body, al_len(Body), 0, nil, #{}),
+            Items = xal_as_resolve_steps(Steps, Used, nil),
+            case (Items =:= nil orelse Items =:= []) of
+                true -> Body;
+                false -> xal_as_emit_steps_sb(Items, 0, Body, strbuf_new(al_wrap((al_len(Body) + 256))))
+            end
     end.
 
 %% Returns true when an expression has zero traps, zero MutState reads/writes, and zero calls (pure Lean term).

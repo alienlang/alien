@@ -102,17 +102,9 @@
 (def- valid-hex64-p ((s str)) -> bool
   (and (fx= (len s) 64) (hex64-loop s 0 64)))
 
-;; Convert ASCII uppercase letters A..Z in s to lowercase into sb.
-(def- ascii-lower-loop ((s str) (i i64) (n i64) (sb any)) -> str
-  (if (fx>= i n)
-    (strbuf-to-str sb)
-    (let ((b (byte s i)))
-      (ascii-lower-loop s (fx+ i 1) n
-                        (strbuf-push-byte! sb (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))))))
-
 ;; Lowercase ASCII string for case-insensitive URL and CSP verification.
 (def- ascii-lower ((s str)) -> str
-  (ascii-lower-loop s 0 (len s) (strbuf-new (len s))))
+  (bytes-ascii-downcase s))
 
 ;; True when filename is any non-binary text asset (.html, .css, .mjs, .js, .json).
 (def- text-asset-p ((fname str)) -> bool
@@ -130,8 +122,8 @@
       (need (not (s/contains lo nd)) (cat "forbidden " nd " in " label))
       (reject-needles lo (cdr needles) label))))
 
-;; Collapse ASCII spaces/tabs in s into single spaces for canonical CSP directive matching.
-(def- norm-csp-ws-loop ((s str) (i i64) (n i64) (prev-sp bool) (sb any)) -> str
+;; Collapse ASCII spaces/tabs in s into single spaces using linear !strbuf for canonical CSP directive matching.
+(def- norm-csp-ws-loop ((s str) (i i64) (n i64) (prev-sp bool) (sb !strbuf)) -> str
   (if (fx>= i n)
     (strbuf-to-str sb)
     (let* ((b (byte s i))

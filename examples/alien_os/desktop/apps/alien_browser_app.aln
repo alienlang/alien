@@ -122,14 +122,8 @@
            (vh (ui/ui-max 20 (fx- (fx- h top-y) pad))))
       (vec pad top-y vw vh)))
 
-  ;; Lowercase ASCII string helper for canonical scheme/host and header comparison.
-  (def- ascii-lower-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
-    (if (fx>= i n) (strbuf-to-str sb)
-      (let* ((c (byte s i)) (lc (if (and (fx>= c 65) (fx<= c 90)) (fx+ c 32) c)))
-        (ascii-lower-loop s (fx+ i 1) n (strbuf-push-byte! sb lc)))))
-
-  ;; Convert ASCII string s to lowercase.
-  (def- ascii-lower ((s str)) -> str (ascii-lower-loop s 0 (len s) (strbuf-new (len s))))
+  ;; Convert ASCII string s to lowercase via native bytes-ascii-downcase.
+  (def- ascii-lower ((s str)) -> str (bytes-ascii-downcase s))
 
   ;; True if string s contains any ASCII control byte (<= 0x20 or >= 0x7f).
   (def- has-bad-url-byte-p ((s str) (i i64) (n i64)) -> bool

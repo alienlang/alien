@@ -25,10 +25,10 @@
 ;; Synthetic Payload Generation (JSON and application/x-alien-recsys Binary)
 ;; ---------------------------------------------------------------------------
 
-;; Local synthetic prediction item holding dense f64 values and per-table sparse ID bags.
+;; Local synthetic prediction item holding dense f64 values and per-table sparse ID bags in a flat vector.
 (struct LgItem
   (dense (list f64))
-  (sparse (list (list i64))))
+  (sparse (vec (list i64))))
 
 ;; Parses comma-separated positive integers into (list i64), returning nil on parse failure.
 (def- parse-csv-i64-loop ((parts (list str)) (acc (list i64))) -> (? (list i64))
@@ -64,13 +64,13 @@
     (let ((id (pos-mod (fx+ (fx* (pos-mod idx vocab) 131) (fx+ (fx* tidx 37) (fx* k 19))) vocab)))
       (gen-one-bag-loop idx tidx vocab (fx+ k 1) bag-len (cons id acc)))))
 
-;; Generates all sparse feature bags for one item given per-table vocab sizes.
+;; Generates all sparse feature bags for one item into a flat !vec given per-table vocab sizes.
 (def- gen-sparse-bags-loop ((idx i64) (tidx i64) (tsizes (list i64)) (bag-len i64)
-                            (acc (list (list i64)))) -> (list (list i64))
+                            (out (!vec (list i64)))) -> (vec (list i64))
   (if (null tsizes)
-    (reverse acc)
+    out
     (gen-sparse-bags-loop idx (fx+ tidx 1) (cdr tsizes) bag-len
-                          (cons (gen-one-bag-loop idx tidx (car tsizes) 0 bag-len nil) acc))))
+                          (vec-set out tidx (gen-one-bag-loop idx tidx (car tsizes) 0 bag-len nil)))))
 
 ;; Generates B LgItem structs starting at base-idx.
 (def- gen-items-loop ((base-idx i64) (i i64) (b i64) (nd i64)
@@ -80,7 +80,8 @@
     (reverse acc)
     (let* ((sidx (fx+ base-idx i))
            (dn (gen-dense-loop sidx 0 nd nil))
-           (sp-bags (gen-sparse-bags-loop sidx 0 tsizes bag-len nil)))
+           (ns (len tsizes))
+           (sp-bags (if (fx<= ns 0) (vec) (gen-sparse-bags-loop sidx 0 tsizes bag-len (vec-make ns nil)))))
       (gen-items-loop base-idx (fx+ i 1) b nd tsizes bag-len
                       (cons (make-lgitem dn sp-bags) acc)))))
 
@@ -98,21 +99,22 @@
     (let ((a1 (if first-p acc (cons "," acc))))
       (fmt-i64-list-loop (cdr xs) nil (cons (str (car xs)) a1)))))
 
-;; Formats a list of sparse bags as a JSON array of arrays.
-(def- fmt-bags-json-loop ((bags (list (list i64))) (first-p bool) (acc (list str))) -> str
-  (if (null bags)
+;; Formats a vector of sparse bags as a JSON array of arrays.
+(def- fmt-bags-json-loop ((bags (vec (list i64))) (i i64) (n i64) (first-p bool) (acc (list str))) -> str
+  (if (fx>= i n)
     (bytes-concat (reverse acc))
     (let ((a1 (if first-p acc (cons "," acc))))
-      (fmt-bags-json-loop (cdr bags) nil (cons (cat "[" (fmt-i64-list-loop (car bags) t nil) "]") a1)))))
+      (fmt-bags-json-loop bags (fx+ i 1) n nil (cons (cat "[" (fmt-i64-list-loop (at bags i) t nil) "]") a1)))))
 
 ;; Formats an LgItem list as a JSON items array body.
 (def- fmt-items-json-loop ((items (list LgItem)) (first-p bool) (acc (list str))) -> str
   (if (null items)
     (bytes-concat (reverse acc))
     (let* ((it (car items))
+           (sp (lgitem-sparse it))
            (a1 (if first-p acc (cons "," acc)))
            (obj (cat "{\"dense\":[" (fmt-f64-list-loop (lgitem-dense it) t nil)
-                     "],\"sparse\":[" (fmt-bags-json-loop (lgitem-sparse it) t nil) "]}")))
+                     "],\"sparse\":[" (fmt-bags-json-loop sp 0 (vec-len sp) t nil) "]}")))
       (fmt-items-json-loop (cdr items) nil (cons obj a1)))))
 
 ;; Appends all dense rows of items as little-endian IEEE-754 f32 values to sb.
@@ -122,20 +124,20 @@
     (let (((s1 !strbuf) (rsc/sb-push-f64-rne-list sb (lgitem-dense (car items)))))
       (sb-push-items-dense s1 (cdr items)))))
 
-;; Appends cumulative u64 CSR offsets for sparse feature f across items to sb.
+;; Appends cumulative u64 CSR offsets for sparse feature f across items to sb in O(B) time.
 (def- sb-push-feature-offs ((sb !strbuf) (items (list LgItem)) (f i64) (off i64)) -> !strbuf
   (if (null items)
     sb
-    (let* ((bag (nth f (lgitem-sparse (car items))))
+    (let* ((bag (at (lgitem-sparse (car items)) f))
            (nxt (fx+ off (len bag)))
            ((s1 !strbuf) (strbuf-push-str! sb (bytes-u64 nxt))))
       (sb-push-feature-offs s1 (cdr items) f nxt))))
 
-;; Appends u64 sparse IDs for feature f across items to sb.
+;; Appends u64 sparse IDs for feature f across items to sb in O(B * bag_len) time.
 (def- sb-push-feature-vals ((sb !strbuf) (items (list LgItem)) (f i64)) -> !strbuf
   (if (null items)
     sb
-    (let* ((bag (nth f (lgitem-sparse (car items))))
+    (let* ((bag (at (lgitem-sparse (car items)) f))
            ((s1 !strbuf) (rsc/sb-push-i64-list sb bag)))
       (sb-push-feature-vals s1 (cdr items) f))))
 
@@ -178,11 +180,12 @@
 
 ;; Encodes one /v1/recommend body: query vector, k, top_n, and the first item's context features.
 (def- encode-recommend ((items (list LgItem)) (idx i64) (qd i64) (k i64) (top-n i64)) -> str
-  (let ((it (car items)))
+  (let* ((it (car items))
+         (sp (lgitem-sparse it)))
     (cat "{\"query\":[" (fmt-f64-list-loop (gen-query-loop idx 0 qd nil) t nil) "]"
          ",\"k\":" (str k) ",\"top_n\":" (str top-n)
          ",\"dense\":[" (fmt-f64-list-loop (lgitem-dense it) t nil) "]"
-         ",\"sparse\":[" (fmt-bags-json-loop (lgitem-sparse it) t nil) "]}")))
+         ",\"sparse\":[" (fmt-bags-json-loop sp 0 (vec-len sp) t nil) "]}")))
 
 ;; Wraps a payload body in a complete HTTP/1.1 keep-alive POST request frame.
 (def- build-http-frame ((host str) (port i64) (path str) (ct str) (body str)) -> str

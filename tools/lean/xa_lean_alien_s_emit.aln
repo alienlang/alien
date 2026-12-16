@@ -148,58 +148,161 @@
            (fv (xal-as-fresh-var pfx est)))
       (xal-as-fresh-slots (cdr slots) (put live k (car fv)) (cdr fv) (cons (car fv) acc)))))
 
+;; Advances index `i` past a maximal contiguous run of Lean identifier bytes in `src`.
+(def- xal-as-scan-ident-end ((src str) (slen i64) (i i64)) -> i64
+  (if (and (fx< i slen) (xal-as-ident-byte-p (at src i)))
+    (xal-as-scan-ident-end src slen (fx+ i 1))
+    i))
+
+;; Collects all whole-token Lean identifiers occurring outside double-quoted strings in `src` into `acc`.
+(def- xal-as-collect-idents-loop ((src str) (slen i64) (i i64) (in-str bool) (acc (map str bool))) -> (map str bool)
+  (if (fx>= i slen)
+    acc
+    (let ((c (at src i)))
+      (cond
+        (in-str
+         (cond
+           ((fx= c 92) (xal-as-collect-idents-loop src slen (fx+ i 2) t acc))
+           ((fx= c 34) (xal-as-collect-idents-loop src slen (fx+ i 1) nil acc))
+           (t (xal-as-collect-idents-loop src slen (fx+ i 1) t acc))))
+        ((fx= c 34) (xal-as-collect-idents-loop src slen (fx+ i 1) t acc))
+        ((xal-as-ident-byte-p c)
+         (let* ((j (xal-as-scan-ident-end src slen (fx+ i 1)))
+                (tok (sub src i j))
+                (acc2 (if (has acc tok) acc (put acc tok t))))
+           (xal-as-collect-idents-loop src slen j nil acc2)))
+        (t (xal-as-collect-idents-loop src slen (fx+ i 1) nil acc))))))
+
+;; Returns `nm` when present in `used`, else `"_"` to suppress unused-variable warnings.
+(def- xal-as-blank-from-set ((nm str) (used (map str bool))) -> str
+  (if (and (fx> (len nm) 0) (not (equal nm "_")) (has used nm)) nm "_"))
+
+;; Appends `n` closing parentheses onto `sb`.
+(def- xal-as-push-rparens ((sb !strbuf) (n i64)) -> !strbuf
+  (if (fx<= n 0)
+    sb
+    (xal-as-push-rparens (strbuf-push-byte! sb 41) (fx- n 1))))
+
+;; Tail-recursively formats a right-nested Lean tuple pattern into `sb`, blanking names absent from `used`.
+(def- xal-as-tuple-pat-sb ((vs (list str)) (used (map str bool)) (opens i64) (sb !strbuf)) -> str
+  (if (null (cdr vs))
+    (let* (((sb1 !strbuf) (strbuf-push-str! sb (xal-as-blank-from-set (car vs) used)))
+           ((sb2 !strbuf) (xal-as-push-rparens sb1 opens)))
+      (strbuf-to-str sb2))
+    (let* (((sb1 !strbuf) (strbuf-push-byte! sb 40))
+           ((sb2 !strbuf) (strbuf-push-str! sb1 (xal-as-blank-from-set (car vs) used)))
+           ((sb3 !strbuf) (strbuf-push-str! sb2 ", ")))
+      (xal-as-tuple-pat-sb (cdr vs) used (fx+ opens 1) sb3))))
+
+;; Formats a right-nested Lean pattern tuple blanking any variable absent from `used`.
+(def- xal-as-tuple-pat-set ((vs (list str)) (used (map str bool))) -> str
+  (cond
+    ((null vs) "_")
+    ((null (cdr vs)) (xal-as-blank-from-set (car vs) used))
+    (t (xal-as-tuple-pat-sb vs used 0 (strbuf-new 64)))))
+
+;; Appends `n` ASCII space bytes onto `sb` in 64-byte chunks.
+(def- xal-as-push-spaces ((sb !strbuf) (n i64)) -> !strbuf
+  (let ((sp64 "                                                                "))
+    (cond
+      ((fx<= n 0) sb)
+      ((fx>= n 64) (xal-as-push-spaces (strbuf-push-str! sb sp64) (fx- n 64)))
+      (t (strbuf-push-slice! sb sp64 0 n)))))
+
+;; Tail-recursively appends `s[i..n)` into `sb`, inserting `sp` spaces after every internal newline.
+(def- xal-as-push-indented-loop ((sb !strbuf) (s str) (i i64) (n i64) (sp i64)) -> !strbuf
+  (let ((hit (bytes-find-byte s i 10)))
+    (if (or (fx< hit 0) (fx= (fx+ hit 1) n))
+      (strbuf-push-slice! sb s i n)
+      (let* (((sb1 !strbuf) (strbuf-push-slice! sb s i (fx+ hit 1)))
+             ((sb2 !strbuf) (xal-as-push-spaces sb1 sp)))
+        (xal-as-push-indented-loop sb2 s (fx+ hit 1) n sp)))))
+
+;; Appends `s` into `sb` with `sp` leading spaces on its first line and after every internal newline.
+(def- xal-as-push-indented ((sb !strbuf) (s str) (sp i64)) -> !strbuf
+  (if (fx<= sp 0)
+    (strbuf-push-str! sb s)
+    (xal-as-push-indented-loop (xal-as-push-spaces sb sp) s 0 (len s) sp)))
+
+;; Tail-recursively appends `s[i..n)` into `sb`, inserting `pad` after every internal newline.
+(def- xal-as-indent-sb ((sb !strbuf) (s str) (i i64) (n i64) (pad str)) -> str
+  (let ((hit (bytes-find-byte s i 10)))
+    (if (or (fx< hit 0) (fx= (fx+ hit 1) n))
+      (strbuf-to-str (strbuf-push-slice! sb s i n))
+      (let* (((sb1 !strbuf) (strbuf-push-slice! sb s i (fx+ hit 1)))
+             ((sb2 !strbuf) (strbuf-push-str! sb1 pad)))
+        (xal-as-indent-sb sb2 s (fx+ hit 1) n pad)))))
+
 ;; Formats an indented block by prefixing `pad` to every line of `s`.
 (def xal-as-indent ((s str) (pad str)) -> str
-  (xal-as-indent-loop s 0 (len s) pad (list pad)))
+  (let ((n (len s)))
+    (xal-as-indent-sb (strbuf-push-str! (strbuf-new (fx+ n (len pad))) pad) s 0 n pad)))
 
-;; Tail-recursively inserts `pad` after each newline in `s`.
-(def- xal-as-indent-loop ((s str) (i i64) (n i64) (pad str) (acc (list str))) -> str
-  (let ((hit (bytes-find-byte s i 10)))
+;; Builds `(cons header-str adds-indent-p)` for one step against the live `used` identifier set, or `(cons "" nil)` for unknown tags.
+(def- xal-as-step-header ((st vec) (used (map str bool))) -> (pair str bool)
+  (let ((tag (at st 0)))
     (cond
-      ((fx< hit 0) (bytes-concat (reverse (cons (sub s i n) acc))))
-      ((fx= (fx+ hit 1) n) (bytes-concat (reverse (cons (sub s i n) acc))))
-      (t
-       (xal-as-indent-loop s (fx+ hit 1) n pad (cons pad (cons (sub s i (fx+ hit 1)) acc)))))))
+      ((eq tag 'let-val)
+       (cons (cat "let " (xal-as-blank-from-set (at st 1) used) " : " (at st 2) " := " (at st 3) "\n") nil))
+      ((eq tag 'let-tuple)
+       (cons (cat "let " (xal-as-tuple-pat-set (at st 1) used) " := " (at st 2) "\n") nil))
+      ((eq tag 'opt-val)
+       (cons (cat "match " (at st 2) " with\n"
+                  "| none => SRes.trap " (at st 3) "\n"
+                  "| some " (xal-as-blank-from-set (at st 1) used) " =>\n")
+             t))
+      ((eq tag 'opt-pair)
+       (cons (cat "match " (at st 3) " with\n"
+                  "| none => SRes.trap " (at st 4) "\n"
+                  "| some (" (xal-as-blank-from-set (at st 1) used) ", "
+                             (xal-as-blank-from-set (at st 2) used) ") =>\n")
+             t))
+      ((eq tag 'sres-sub)
+       (cons (cat "match " (at st 3) " with\n"
+                  "| SRes.trap ms_t => SRes.trap ms_t\n"
+                  "| SRes.outOfFuel ms_o => SRes.outOfFuel ms_o\n"
+                  "| SRes.ok " (xal-as-blank-from-set (at st 1) used) " "
+                               (xal-as-tuple-pat-set (at st 2) used) " =>\n")
+             t))
+      ((eq tag 'sres-call)
+       (cons (cat "match " (at st 1) " with\n"
+                  "| SRes.trap " (at st 3) " => SRes.trap " (at st 4) "\n"
+                  "| SRes.outOfFuel " (at st 5) " => SRes.outOfFuel " (at st 6) "\n"
+                  "| SRes.ok " (xal-as-blank-from-set (at st 2) used) " "
+                               (xal-as-tuple-pat-set (at st 7) used) " =>\n")
+             t))
+      (t (cons "" nil)))))
+
+;; Resolves innermost-first `steps` into outermost-first `(header . adds-indent-p)` items while accumulating used identifiers.
+(def- xal-as-resolve-steps ((steps (list vec)) (used (map str bool)) (acc (list (pair str bool)))) -> (list (pair str bool))
+  (if (null steps)
+    acc
+    (let* ((item (xal-as-step-header (car steps) used))
+           (hdr (car item)))
+      (if (fx= (len hdr) 0)
+        (xal-as-resolve-steps (cdr steps) used acc)
+        (xal-as-resolve-steps (cdr steps) (xal-as-collect-idents-loop hdr (len hdr) 0 nil used) (cons item acc))))))
+
+;; Emits outermost-first step headers and final `body` into `sb` directly at each line's exact indentation depth.
+(def- xal-as-emit-steps-sb ((items (list (pair str bool))) (depth i64) (body str) (sb !strbuf)) -> str
+  (if (null items)
+    (if (fx= (len body) 0)
+      (strbuf-to-str sb)
+      (strbuf-to-str (xal-as-push-indented sb body (fx* depth 2))))
+    (let* ((it (car items))
+           ((sb1 !strbuf) (xal-as-push-indented sb (car it) (fx* depth 2)))
+           (nd (if (cdr it) (fx+ depth 1) depth)))
+      (xal-as-emit-steps-sb (cdr items) nd body sb1))))
 
 ;; Wraps accumulated expression steps (stored innermost-first in `steps`) around continuation `body`.
 (def xal-as-wrap-steps ((steps (list vec)) (body str)) -> str
   (if (null steps)
     body
-    (let* ((st (car steps))
-           (tag (at st 0))
-           (next
-             (cond
-               ((eq tag 'let-val)
-                (cat "let " (xal-as-blank-unused (at st 1) body) " : " (at st 2) " := " (at st 3) "\n" body))
-               ((eq tag 'let-tuple)
-                (cat "let " (xal-as-tuple-pat (at st 1) body) " := " (at st 2) "\n" body))
-               ((eq tag 'opt-val)
-                (cat "match " (at st 2) " with\n"
-                     "| none => SRes.trap " (at st 3) "\n"
-                     "| some " (xal-as-blank-unused (at st 1) body) " =>\n"
-                     (xal-as-indent body "  ")))
-               ((eq tag 'opt-pair)
-                (cat "match " (at st 3) " with\n"
-                     "| none => SRes.trap " (at st 4) "\n"
-                     "| some (" (xal-as-blank-unused (at st 1) body) ", "
-                                (xal-as-blank-unused (at st 2) body) ") =>\n"
-                     (xal-as-indent body "  ")))
-               ((eq tag 'sres-sub)
-                (cat "match " (at st 3) " with\n"
-                     "| SRes.trap ms_t => SRes.trap ms_t\n"
-                     "| SRes.outOfFuel ms_o => SRes.outOfFuel ms_o\n"
-                     "| SRes.ok " (xal-as-blank-unused (at st 1) body) " "
-                                  (xal-as-tuple-pat (at st 2) body) " =>\n"
-                     (xal-as-indent body "  ")))
-               ((eq tag 'sres-call)
-                (cat "match " (at st 1) " with\n"
-                     "| SRes.trap " (at st 3) " => SRes.trap " (at st 4) "\n"
-                     "| SRes.outOfFuel " (at st 5) " => SRes.outOfFuel " (at st 6) "\n"
-                     "| SRes.ok " (xal-as-blank-unused (at st 2) body) " "
-                                  (xal-as-tuple-pat (at st 7) body) " =>\n"
-                     (xal-as-indent body "  ")))
-               (t body))))
-      (xal-as-wrap-steps (cdr steps) next))))
+    (let* ((used (xal-as-collect-idents-loop body (len body) 0 nil (map)))
+           (items (xal-as-resolve-steps steps used nil)))
+      (if (null items)
+        body
+        (xal-as-emit-steps-sb items 0 body (strbuf-new (fx+ (len body) 256)))))))
 
 ;; Returns true when an expression has zero traps, zero MutState reads/writes, and zero calls (pure Lean term).
 (def xal-as-expr-pure-p ((x any)) -> bool

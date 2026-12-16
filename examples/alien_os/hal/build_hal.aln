@@ -30,9 +30,27 @@
 (def- mem ((x str) (xs (list any))) -> bool
   (cond ((null xs) nil) ((equal x (car xs)) t) (t (mem x (cdr xs)))))
 
-;; xs followed by the members of ys not already in xs.
+;; Seed string membership map from xs for O(1) union deduplication.
+(def- seen-set ((xs (list any)) (acc (map str bool))) -> (map str bool)
+  (if (null xs) acc (seen-set (cdr xs) (put acc (car xs) t))))
+
+;; Collect members of ys not already in seen in reverse first-seen order.
+(def- union-new ((ys (list any)) (seen (map str bool)) (acc (list any))) -> (list any)
+  (cond
+    ((null ys) acc)
+    ((has seen (car ys)) (union-new (cdr ys) seen acc))
+    (t (union-new (cdr ys) (put seen (car ys) t) (cons (car ys) acc)))))
+
+;; Prepend reversed prefix rev onto tail in O(|rev|) time and O(1) stack.
+(def- rev-append-any ((rev (list any)) (tail (list any))) -> (list any)
+  (if (null rev) tail (rev-append-any (cdr rev) (cons (car rev) tail))))
+
+;; xs followed by the members of ys not already in xs in O(|xs| + |ys|) time.
 (def- union ((xs (list any)) (ys (list any))) -> (list any)
-  (cond ((null ys) xs) ((mem (car ys) xs) (union xs (cdr ys))) (t (union (append xs (list (car ys))) (cdr ys)))))
+  (if (null ys)
+    xs
+    (let ((added (union-new ys (seen-set xs (map)) nil)))
+      (if (null added) xs (rev-append-any (reverse xs) (reverse added))))))
 
 ;; Element i of list xs.
 (def- at-l ((xs (list any)) (i i64)) -> any
@@ -70,15 +88,24 @@
 
 ;; True iff string s matches glob p, where each "*" matches any run of bytes.
 (def- glob ((p str) (s str)) -> bool
-  (glob-at p 0 s 0))
+  (glob-at p 0 (len p) s 0 (len s) -1 0))
 
-;; Glob matcher from p[i] and s[j].
-(def- glob-at ((p str) (i i64) (s str) (j i64)) -> bool
-  (cond ((fx>= i (len p)) (fx>= j (len s)))
-        ((fx= (byte p i) 42) (or (glob-at p (fx+ i 1) s j) (and (fx< j (len s)) (glob-at p i s (fx+ j 1)))))
-        ((fx>= j (len s)) nil)
-        ((fx= (byte p i) (byte s j)) (glob-at p (fx+ i 1) s (fx+ j 1)))
-        (t nil)))
+;; Tail-recursive two-pointer *-restart glob matcher with O(1) stack and no exponential backtracking.
+(def- glob-at ((p str) (i i64) (pn i64) (s str) (j i64) (sn i64) (star-p i64) (star-s i64)) -> bool
+  (cond
+    ((fx>= j sn)
+     (cond
+       ((fx>= i pn) t)
+       ((fx= (byte p i) 42) (glob-at p (fx+ i 1) pn s j sn star-p star-s))
+       (t nil)))
+    ((and (fx< i pn) (fx= (byte p i) 42))
+     (glob-at p (fx+ i 1) pn s j sn i j))
+    ((and (fx< i pn) (fx= (byte p i) (byte s j)))
+     (glob-at p (fx+ i 1) pn s (fx+ j 1) sn star-p star-s))
+    ((fx>= star-p 0)
+     (let ((ns (fx+ star-s 1)))
+       (glob-at p (fx+ star-p 1) pn s ns sn star-p ns)))
+    (t nil)))
 
 ;; True iff module m matches deny pattern p (exact, or a prefix when p ends with "*").
 (def- pat-match ((p str) (m str)) -> bool
@@ -279,11 +306,15 @@
 
 ;; Probe source importing every module of ms.
 (def- probe-src ((ms (list any))) -> str
-  (cat (probe-imports ms 0 "") "\n;; Probe entry point.\n(def main () -> i64 0)\n"))
+  (cat (probe-imports ms 0 (strbuf-new 64)) "\n;; Probe entry point.\n(def main () -> i64 0)\n"))
 
-;; Import lines of probe-src.
-(def- probe-imports ((ms (list any)) (i i64) (acc str)) -> str
-  (if (null ms) acc (probe-imports (cdr ms) (fx+ i 1) (cat acc "(import " (car ms) " :as m" (str i) ")\n"))))
+;; Import lines of probe-src accumulated into a linear strbuf.
+(def- probe-imports ((ms (list any)) (i i64) (sb !strbuf)) -> str
+  (if (null ms)
+    (strbuf-to-str sb)
+    (probe-imports (cdr ms) (fx+ i 1)
+      (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! sb "(import ") (car ms)) " :as m")
+                        (cat (str i) ")\n")))))
 
 ;; Build probe source text src for target ("native" or "wasm32-web") in dir, memoized in memo by target and
 ;; text: (vec (vec ok artifact-bytes error-text) memo').
@@ -306,13 +337,7 @@
 
 ;; Lowercase hex of a byte string.
 (def- hex ((b str)) -> str
-  (hex-loop b 0 ""))
-
-;; Loop of hex.
-(def- hex-loop ((b str) (i i64) (acc str)) -> str
-  (if (fx>= i (len b)) acc
-    (hex-loop b (fx+ i 1) (cat acc (sub "0123456789abcdef" (fxshr (byte b i) 4) (fx+ (fxshr (byte b i) 4) 1))
-                               (sub "0123456789abcdef" (fxand (byte b i) 15) (fx+ (fxand (byte b i) 15) 1))))))
+  (s/bytes-to-hex b))
 
 ;; True iff every size of z is a valid section size (-1 marks a malformed artifact).
 (def- sizes-ok ((z (vec i64))) -> bool

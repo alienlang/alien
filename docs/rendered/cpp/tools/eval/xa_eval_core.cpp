@@ -413,6 +413,13 @@ template <typename T> inline int64_t al_int(const T& x) {
   else if constexpr (requires { x.has_value(); *x; }) return x.has_value() ? al_int(*x) : 0;
   else { (void)x; return 0; }
 }
+template <typename T> inline double al_f64(const T& x) {
+  using D = std::decay_t<T>;
+  if constexpr (std::is_arithmetic_v<D> && !std::is_same_v<D, bool>) return static_cast<double>(x);
+  else if constexpr (std::is_same_v<D, AlVal>) return static_cast<double>(x);
+  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() ? al_f64(*x) : 0.0;
+  else { (void)x; return 0.0; }
+}
 template <typename T> inline std::string al_str(const T& x) {
   using D = std::decay_t<T>;
   if constexpr (std::is_same_v<D, std::string>) return x;
@@ -462,6 +469,19 @@ template <typename C> inline auto al_vec_from_list(const C& xs) {
   using D = std::decay_t<C>;
   if constexpr (requires { xs.begin(); xs.end(); } && !std::is_same_v<D, std::string>) return xs;
   else { (void)xs; return std::vector<AlVal>{}; }
+}
+inline std::vector<AlVal> al_vec_make(int64_t n, AlVal v) { return std::vector<AlVal>(static_cast<std::size_t>(n > 0 ? n : 0), std::move(v)); }
+template <typename C, typename I, typename V> inline C al_vec_set(C c, const I& idx, const V& v) {
+  if constexpr (requires { c.size(); c[std::size_t{0}]; typename C::value_type; }) {
+    using E = typename C::value_type;
+    const int64_t k = al_int(idx);
+    if (k >= 0 && k < static_cast<int64_t>(c.size())) {
+      if constexpr (std::is_integral_v<E> && !std::is_same_v<E, bool>) c[static_cast<std::size_t>(k)] = static_cast<E>(al_int(v));
+      else if constexpr (std::is_floating_point_v<E>) c[static_cast<std::size_t>(k)] = static_cast<E>(al_f64(v));
+      else c[static_cast<std::size_t>(k)] = static_cast<E>(v);
+    }
+  } else { (void)idx; (void)v; }
+  return c;
 }
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
@@ -2603,16 +2623,21 @@ template <typename K = AlVal, typename V = AlVal>
 }
 
 /// Resolves a DAG wire slot (0 . literal) or (1 . node-id) against the unpacked node table.
-[[nodiscard]] AlVal xae_dag_resolve(auto sl, AlMap tbl) {
+[[nodiscard]] AlVal xae_dag_resolve(auto sl, const std::vector<AlVal>& tbl) {
   if (al_head(sl) == int64_t{0}) {
     return al_tail(sl);
   } else {
-    return al_get(tbl, al_tail(sl));
+    const auto id = al_tail(sl);
+    if (al_truthy(fixnump(id)) && (id >= int64_t{0}) && (id < al_len(tbl))) {
+      return al_at(tbl, id);
+    } else {
+      return nullptr;
+    }
   }
 }
 
 /// Resolves a list of DAG wire slots into a proper list of unpacked element values.
-[[nodiscard]] std::vector<AlVal> xae_dag_resolve_list(std::vector<AlVal> sls, AlMap tbl, std::vector<AlVal> acc) {
+[[nodiscard]] std::vector<AlVal> xae_dag_resolve_list(std::vector<AlVal> sls, const std::vector<AlVal>& tbl, std::vector<AlVal> acc) {
   if (al_list_empty(sls)) {
     return al_reverse(acc);
   } else {
@@ -2625,7 +2650,7 @@ template <typename K = AlVal, typename V = AlVal>
 }
 
 /// Resolves a list of (k-slot . v-slot) pairs into a native host map.
-[[nodiscard]] AlMap xae_dag_resolve_map(std::vector<AlVal> kvs, AlMap tbl, AlMap acc) {
+[[nodiscard]] AlMap xae_dag_resolve_map(std::vector<AlVal> kvs, const std::vector<AlVal>& tbl, AlMap acc) {
   if (al_list_empty(kvs)) {
     return acc;
   } else {
@@ -2639,7 +2664,7 @@ template <typename K = AlVal, typename V = AlVal>
 }
 
 /// Resolves a list of (k-slot . v-slot) pairs into a (key . val) entry list for a nan-map.
-[[nodiscard]] std::vector<AlVal> xae_dag_resolve_entries(std::vector<AlVal> kvs, AlMap tbl, std::vector<AlVal> acc) {
+[[nodiscard]] std::vector<AlVal> xae_dag_resolve_entries(std::vector<AlVal> kvs, const std::vector<AlVal>& tbl, std::vector<AlVal> acc) {
   if (al_list_empty(kvs)) {
     return al_reverse(acc);
   } else {
@@ -2653,7 +2678,8 @@ template <typename K = AlVal, typename V = AlVal>
 }
 
 /// Iteratively reconstructs a shared DAG from its bottom-up wire node table in O(N) steps without recursion.
-[[nodiscard]] AlMap xae_wire_unpack_dag_loop(std::vector<AlVal> nodes, int64_t i, int64_t n, AlMap tbl) {
+// !unique: tbl: !vec
+[[nodiscard]] std::vector<AlVal> xae_wire_unpack_dag_loop(std::vector<AlVal> nodes, int64_t i, int64_t n, std::vector<AlVal> tbl) {
   if (i >= n) {
     return tbl;
   } else {
@@ -2675,7 +2701,7 @@ template <typename K = AlVal, typename V = AlVal>
         );
       }
     }();
-    return xae_wire_unpack_dag_loop(nodes, al_fx_add(i, int64_t{1}), n, al_put(tbl, i, v));
+    return xae_wire_unpack_dag_loop(nodes, al_fx_add(i, int64_t{1}), n, al_vec_set(tbl, i, v));
   }
 }
 
@@ -2686,7 +2712,8 @@ template <typename K = AlVal, typename V = AlVal>
     al_eq(al_at_c<0>(val), al_sym("__xae_wire_dag")) &&
     al_is_vec(al_at_c<2>(val))) {
     const auto nodes = al_at_c<2>(val);
-    const auto tbl = xae_wire_unpack_dag_loop(nodes, int64_t{0}, al_len(nodes), {});
+    const auto n = al_len(nodes);
+    const auto tbl = xae_wire_unpack_dag_loop(nodes, int64_t{0}, n, al_vec_make(n, nullptr));
     return xae_dag_resolve(al_at_c<1>(val), tbl);
   } else {
     return val;

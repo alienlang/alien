@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 120 fns, 0 structs | 2 effectful]
+# [Alien pure view (python) | 129 fns, 0 structs | 2 effectful]
 from __future__ import annotations
 from typing import Annotated
 # Alien semantics helpers used below
@@ -2348,6 +2348,111 @@ def xaf_disc_merge_sort[A](xs: list[A], cmp: XafCmp[A]) -> list[A]:
 def xaf_disc_sort_cands(xs: list[list[Any]]) -> list[list[Any]]:
     return xaf_disc_merge_sort(xs, xaf_disc_cand_better_p)
 
+# True when candidate `a` ranks strictly worse than `b` (min-heap ordering with worst winner at root).
+# local
+def xaf_disc_cand_worse_p(a: list[Any], b: list[Any]) -> bool:
+    return xaf_disc_cand_better_p(b, a)
+
+# Sift node `i` down within a size-`sz` min-heap `h` whose root holds the worst of the current top-k winners.
+# local
+# !unique: h: (!vec vec), -> (!vec vec)
+def xaf_disc_heap_sift_down(h: list[list[Any]], i: int, sz: int) -> list[list[Any]]:
+    l = al_wrap((al_wrap((i << 1)) + 1))
+    if (l >= sz):
+        return h
+    else:
+        r = al_wrap((l + 1))
+        w1 = (l if al_truthy(xaf_disc_cand_worse_p(al_at(h, l), al_at(h, i))) else i)
+        w = (r if ((r < sz) and al_truthy(xaf_disc_cand_worse_p(al_at(h, r), al_at(h, w1)))) else w1)
+        if al_num_eq(w, i):
+            return h
+        else:
+            vi = al_at(h, i)
+            vw = al_at(h, w)
+            h1: list[list[Any]] = vec_set(h, i, vw)  # !unique
+            h2: list[list[Any]] = vec_set(h1, w, vi)  # !unique
+            return xaf_disc_heap_sift_down(h2, w, sz)
+
+# Build a min-heap over `h[0..sz)` bottom-up in O(sz) time.
+# local
+# !unique: h: (!vec vec), -> (!vec vec)
+def xaf_disc_heapify(h: list[list[Any]], i: int, sz: int) -> list[list[Any]]:
+    if (i < 0):
+        return h
+    else:
+        return xaf_disc_heapify(xaf_disc_heap_sift_down(h, i, sz), al_wrap((i - 1)), sz)
+
+# Split up to `k` elements off the front of `xs`, returning `(values reversed-prefix rest)`.
+# local
+def xaf_disc_split_prefix(xs: list[list[Any]], k: int, acc: list[list[Any]]):
+    if ((xs is None) or (k <= 0)):
+        return (acc, xs)
+    else:
+        return xaf_disc_split_prefix(tail(xs), al_wrap((k - 1)), cons(head(xs), acc))
+
+# Populate `!vec` `h` from index `i` with every element of `xs`.
+# local
+# !unique: h: (!vec vec), -> (!vec vec)
+def xaf_disc_fill_heap(xs: list[list[Any]], i: int, h: list[list[Any]]) -> list[list[Any]]:
+    if (xs is None):
+        return h
+    else:
+        return xaf_disc_fill_heap(tail(xs), al_wrap((i + 1)), vec_set(h, i, head(xs)))
+
+# Stream remaining candidates `xs` past size-`k` min-heap `h`, replacing the worst winner only when beaten.
+# local
+# !unique: h: (!vec vec), -> (!vec vec)
+def xaf_disc_heap_scan(xs: list[list[Any]], k: int, h: list[list[Any]]) -> list[list[Any]]:
+    if (xs is None):
+        return h
+    else:
+        x = head(xs)
+        if al_truthy(xaf_disc_cand_better_p(x, al_at(h, 0))):
+            return xaf_disc_heap_scan(tail(xs), k, xaf_disc_heap_sift_down(vec_set(h, 0, x), 0, k))
+        else:
+            return xaf_disc_heap_scan(tail(xs), k, h)
+
+# Drain min-heap `h` from worst to best so `acc` is built directly in descending best-first order.
+# local
+# !unique: h: (!vec vec)
+def xaf_disc_heap_drain(h: list[list[Any]], sz: int, acc: list[list[Any]]) -> list[list[Any]]:
+    if (sz <= 0):
+        return acc
+    else:
+        top = al_at(h, 0)
+        last = al_wrap((sz - 1))
+        if al_num_eq(last, 0):
+            return cons(top, acc)
+        else:
+            lv = al_at(h, last)
+            h1: list[list[Any]] = vec_set(h, 0, lv)  # !unique
+            return xaf_disc_heap_drain(xaf_disc_heap_sift_down(h1, 0, last), last, cons(top, acc))
+
+# Single-pass O(N) best-candidate scan for the `k = 1` fast path.
+# local
+def xaf_disc_best_one(xs: list[list[Any]], best: list[Any]) -> list[Any]:
+    if (xs is None):
+        return best
+    else:
+        x = head(xs)
+        return xaf_disc_best_one(tail(xs), (x if al_truthy(xaf_disc_cand_better_p(x, best)) else best))
+
+# Select the top `k` candidates in exact `xaf-disc-cand-better-p` order without sorting all inputs.
+def xaf_disc_top_cands(xs: list[list[Any]], k: int) -> list[list[Any]]:
+    if ((xs is None) or (k <= 0)):
+        return None
+    elif al_num_eq(k, 1):
+        return [xaf_disc_best_one(tail(xs), head(xs))]
+    else:
+        pfx_rev, rest = xaf_disc_split_prefix(xs, k, None)
+        if (rest is None):
+            return xaf_disc_sort_cands(reverse(pfx_rev))
+        else:
+            h0: list[list[Any]] = xaf_disc_fill_heap(pfx_rev, 0, ([head(pfx_rev)] * k))  # !unique
+            h1: list[list[Any]] = xaf_disc_heapify(h0, al_wrap(((k >> 1) - 1)), k)  # !unique
+            h2: list[list[Any]] = xaf_disc_heap_scan(rest, k, h1)  # !unique
+            return xaf_disc_heap_drain(h2, k, None)
+
 # Take the top-N highest-ranked items from a list.
 def xaf_disc_take_loop[A](xs: list[A], n: int, acc: list[A]) -> list[A]:
     if ((xs is None) or (n <= 0)):
@@ -2406,8 +2511,7 @@ def xaf_discover_sources(src_pairs: list[tuple[str, str]], dcfg: list[Any]):
         else:
             site_idx, bmap, bkeys = xaf_disc_index_sites(sites, scoped_p, {}, {}, None)
             raw_cands = xaf_disc_eval_buckets(bkeys, bmap, site_idx, min_gain, scoped_p, {}, None)
-            sorted = xaf_disc_sort_cands(raw_cands)
-            top = xaf_disc_take_loop(sorted, max_cnt, None)
+            top = xaf_disc_top_cands(raw_cands, max_cnt)
             mode = ("--discover-higher-order" if al_truthy(scoped_p) else "--discover-macros")
             hdr = (";; alien-fmt " + mode + ": " + str(xaf_list_len(top)) + " candidate(s) (files=" + str(xaf_list_len(src_pairs)) + " min_gain=" + str(min_gain) + " max=" + str(max_cnt) + ")")
             out = (hdr + xaf_disc_format_cands(top, prefix, 1, 1, used, None))

@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 173 fns, 0 structs | 21 effectful]
+// [Alien pure view (cpp) | 178 fns, 0 structs | 21 effectful]
 // effects: spawn=2, pmap=2
 
 #include <any>
@@ -383,6 +383,13 @@ template <typename T> inline int64_t al_int(const T& x) {
   else if constexpr (requires { x.has_value(); *x; }) return x.has_value() ? al_int(*x) : 0;
   else { (void)x; return 0; }
 }
+template <typename T> inline double al_f64(const T& x) {
+  using D = std::decay_t<T>;
+  if constexpr (std::is_arithmetic_v<D> && !std::is_same_v<D, bool>) return static_cast<double>(x);
+  else if constexpr (std::is_same_v<D, AlVal>) return static_cast<double>(x);
+  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() ? al_f64(*x) : 0.0;
+  else { (void)x; return 0.0; }
+}
 template <typename T> inline std::string al_str(const T& x) {
   using D = std::decay_t<T>;
   if constexpr (std::is_same_v<D, std::string>) return x;
@@ -427,6 +434,20 @@ template <typename C, typename I, typename D> inline auto al_vec_get_or(const C&
     const int64_t n = static_cast<int64_t>(c.size()), raw = al_int(idx), k = raw < 0 ? raw + n : raw;
     return (k >= 0 && k < n) ? c[static_cast<std::size_t>(k)] : static_cast<E>(d);
   } else { (void)c; (void)idx; return AlVal(d); }
+}
+inline std::vector<int64_t> al_i64_vec_make(int64_t n, int64_t v) { return std::vector<int64_t>(static_cast<std::size_t>(n > 0 ? n : 0), v); }
+inline std::vector<AlVal> al_vec_make(int64_t n, AlVal v) { return std::vector<AlVal>(static_cast<std::size_t>(n > 0 ? n : 0), std::move(v)); }
+template <typename C, typename I, typename V> inline C al_vec_set(C c, const I& idx, const V& v) {
+  if constexpr (requires { c.size(); c[std::size_t{0}]; typename C::value_type; }) {
+    using E = typename C::value_type;
+    const int64_t k = al_int(idx);
+    if (k >= 0 && k < static_cast<int64_t>(c.size())) {
+      if constexpr (std::is_integral_v<E> && !std::is_same_v<E, bool>) c[static_cast<std::size_t>(k)] = static_cast<E>(al_int(v));
+      else if constexpr (std::is_floating_point_v<E>) c[static_cast<std::size_t>(k)] = static_cast<E>(al_f64(v));
+      else c[static_cast<std::size_t>(k)] = static_cast<E>(v);
+    }
+  } else { (void)idx; (void)v; }
+  return c;
 }
 template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
   if constexpr (requires { a.insert(a.end(), b.begin(), b.end()); }) a.insert(a.end(), b.begin(), b.end());
@@ -3783,8 +3804,58 @@ template <typename A = AlVal>
   }
 }
 
-/// Pass 1a: Lay out .text & register global text_defs, recording per-idx text-off
-[[nodiscard]] std::vector<AlVal> xal_p1_text(std::vector<XalIdxobjpair> iobjs, int64_t cur_off, XalIntmap sym_va, XalIdxintmap toffs_map, XalStrlist init_syms_rev, std::vector<XalIdxobjpair> rt_rev, std::vector<XalIdxobjpair> nonrt_rev, bool is_a64, auto ven_counts) {
+/// Clone a shared `(vec str)` into a fresh unique `(!vec str)` for in-place updates.
+// local
+// !unique: dst: (!vec str), -> (!vec str)
+[[nodiscard]] std::vector<std::string> xal_str_vec_clone_loop(std::vector<std::string> src, int64_t i, int64_t n, std::vector<std::string> dst) {
+  if (i >= n) {
+    return dst;
+  } else {
+    return xal_str_vec_clone_loop(
+      src,
+      al_fx_add(i, int64_t{1}),
+      n,
+      al_vec_set(dst, i, al_at(src, i))
+    );
+  }
+}
+
+/// Fill `(idx . val)` pairs into a preallocated `!i64-vec` in place.
+// local
+// !unique: dst: !i64-vec, -> !i64-vec
+[[nodiscard]] std::vector<int64_t> xal_i64_vec_fill_pairs(std::vector<XalIntpair> ps, std::vector<int64_t> dst) {
+  if (al_list_empty(ps)) {
+    return dst;
+  } else {
+    return xal_i64_vec_fill_pairs(
+      al_tail(ps),
+      al_vec_set(dst, al_head(al_head(ps)), al_tail(al_head(ps)))
+    );
+  }
+}
+
+/// Compare two equal-length `i64-vec` arrays element by element for AArch64 veneer fixed-point convergence.
+// local
+[[nodiscard]] bool xal_i64_vec_eq_loop(std::vector<int64_t> a, std::vector<int64_t> b, int64_t i, int64_t n) {
+  if (i >= n) {
+    return true;
+  } else if (al_at(a, i) == al_at(b, i)) {
+    return xal_i64_vec_eq_loop(a, b, al_fx_add(i, int64_t{1}), n);
+  } else {
+    return false;
+  }
+}
+
+/// Test structural equality of two per-object veneer-count arrays for fixed-point convergence.
+// local
+[[nodiscard]] bool xal_i64_vec_eq(std::vector<int64_t> a, std::vector<int64_t> b) {
+  const auto n = al_len(a);
+  return ((n == al_len(b)) && xal_i64_vec_eq_loop(a, b, int64_t{0}, n));
+}
+
+/// Pass 1a: Lay out .text & register global text_defs, recording per-idx text-off in a flat !i64-vec
+// !unique: toffs: !i64-vec
+[[nodiscard]] std::vector<AlVal> xal_p1_text(std::vector<XalIdxobjpair> iobjs, int64_t cur_off, XalIntmap sym_va, std::vector<int64_t> toffs, int64_t n_objs, XalStrlist init_syms_rev, std::vector<XalIdxobjpair> rt_rev, std::vector<XalIdxobjpair> nonrt_rev, bool is_a64, auto ven_counts) {
   if (al_list_empty(iobjs)) {
     const auto pad = xal_align_pad(cur_off, (is_a64 ? int64_t{32} : int64_t{64}));
     const auto init_off = al_fx_add(cur_off, pad);
@@ -3802,7 +3873,7 @@ template <typename A = AlVal>
     const auto n_init = xal_list_len(init_syms);
     const auto sym_va2 = al_put(sym_va, "xa_init_program", al_fx_add(int64_t{4194304}, init_off));
     const auto init_end = al_if(is_a64, [&]() { return al_fx_add(init_off, al_fx_add(int64_t{28}, al_fx_mul(n_init, int64_t{4}))); }, [&]() { return al_fx_add(init_off, al_fx_add(int64_t{10}, al_fx_mul(n_init, int64_t{5}))); });
-    const auto n_init_ven = al_if((is_a64 && al_truthy(ven_counts)), [&]() { return al_map_get_or(ven_counts, int64_t{-1}, int64_t{0}); }, [&]() { return int64_t{0}; });
+    const auto n_init_ven = al_if((is_a64 && al_truthy(ven_counts)), [&]() { return al_at(ven_counts, n_objs); }, [&]() { return int64_t{0}; });
     const auto codeend = al_fx_add(init_end, al_fx_mul(n_init_ven, int64_t{16}));
     if (is_a64 && (al_fx_sub(codeend, init_off) > int64_t{134217724})) {
       return std::vector<AlVal>{
@@ -3818,7 +3889,7 @@ template <typename A = AlVal>
       };
     } else {
       return std::vector<AlVal>{
-        toffs_map,
+        toffs,
         init_syms,
         init_off,
         init_end,
@@ -3838,7 +3909,7 @@ template <typename A = AlVal>
     const auto is_rt = al_at_c<2>(obj);
     const auto tlen = al_len(al_at_c<3>(obj));
     const auto tdefs = al_at_c<7>(obj);
-    const auto n_ven = al_if((is_a64 && al_truthy(ven_counts)), [&]() { return al_map_get_or(ven_counts, idx, int64_t{0}); }, [&]() { return int64_t{0}; });
+    const auto n_ven = al_if((is_a64 && al_truthy(ven_counts)), [&]() { return al_at(ven_counts, idx); }, [&]() { return int64_t{0}; });
     const auto vbytes = al_fx_mul(n_ven, int64_t{16});
     if (is_a64 && (!((tlen & int64_t{3}) == int64_t{0}))) {
       return std::vector<AlVal>{
@@ -3903,7 +3974,8 @@ template <typename A = AlVal>
           al_tail(iobjs),
           al_fx_add(obj_off, al_fx_add(tlen, vbytes)),
           sym_va2,
-          al_put(toffs_map, idx, obj_off),
+          al_vec_set(toffs, idx, obj_off),
+          n_objs,
           n_inits,
           n_rt,
           n_nrt,
@@ -3916,8 +3988,19 @@ template <typename A = AlVal>
 }
 
 /// Start Pass 1a .text layout after the 176-byte ELF64 header and two program headers (first object aligns up to 192 = 0x4000c0).
-[[nodiscard]] std::vector<AlVal> xal_p1_text_start(std::vector<XalIdxobjpair> iobjs, bool is_a64, auto ven_counts) {
-  return xal_p1_text(iobjs, int64_t{176}, AlMap{}, AlMap{}, nullptr, {}, {}, is_a64, ven_counts);
+[[nodiscard]] std::vector<AlVal> xal_p1_text_start(std::vector<XalIdxobjpair> iobjs, int64_t n_objs, bool is_a64, auto ven_counts) {
+  return xal_p1_text(
+    iobjs,
+    int64_t{176},
+    AlMap{},
+    al_i64_vec_make(n_objs, int64_t{0}),
+    n_objs,
+    nullptr,
+    {},
+    {},
+    is_a64,
+    ven_counts
+  );
 }
 
 /// AArch64 per-object x16 veneer island planner (deduplicated by target VA per object)
@@ -4015,8 +4098,9 @@ template <typename A = AlVal>
   }
 }
 
-/// Compute per-object AArch64 veneer tables and slot counts across all linked objects.
-[[nodiscard]] std::tuple<AlVal, AlVal, AlVal> xal_a64_scan_objs(std::vector<XalIdxobjpair> iobjs, XalIdxintmap toffs_map, XalIntmap sym_va, int64_t thresh, std::unordered_map<int64_t, XalIdxintmap> obj_vmaps, std::unordered_map<int64_t, XalIntlist> obj_vlists, XalIdxintmap ven_counts) {
+/// Compute per-object AArch64 veneer tables and slot counts across all linked objects using flat vectors.
+// !unique: obj_vmaps: !vec, obj_vlists: !vec, ven_counts: !i64-vec
+[[nodiscard]] std::tuple<AlVal, AlVal, AlVal> xal_a64_scan_objs(std::vector<XalIdxobjpair> iobjs, std::vector<int64_t> toffs, XalIntmap sym_va, int64_t thresh, std::vector<AlVal> obj_vmaps, std::vector<AlVal> obj_vlists, std::vector<int64_t> ven_counts) {
   if (al_list_empty(iobjs)) {
     return std::make_tuple(obj_vmaps, obj_vlists, ven_counts);
   } else {
@@ -4028,7 +4112,7 @@ template <typename A = AlVal>
     if (rlen == int64_t{0}) {
       return xal_a64_scan_objs(
         al_tail(iobjs),
-        toffs_map,
+        toffs,
         sym_va,
         thresh,
         obj_vmaps,
@@ -4038,7 +4122,7 @@ template <typename A = AlVal>
     } else {
       const auto rs = al_at_c<13>(obj);
       const auto text_vas = xal_a64_text_vas_loop(rs, int64_t{0}, al_len(rs), sym_va, nullptr);
-      const auto obj_off = al_get(toffs_map, idx);
+      const auto obj_off = al_at(toffs, idx);
       const auto ven_start = al_fx_add(obj_off, al_len(al_at_c<3>(obj)));
       const auto [vm2, vl_rev, _nv2] = xal_a64_scan_obj_rels(
         tr,
@@ -4054,7 +4138,7 @@ template <typename A = AlVal>
       if (al_is_null(vl_rev)) {
         return xal_a64_scan_objs(
           al_tail(iobjs),
-          toffs_map,
+          toffs,
           sym_va,
           thresh,
           obj_vmaps,
@@ -4065,12 +4149,12 @@ template <typename A = AlVal>
         const auto vl = al_reverse(vl_rev);
         return xal_a64_scan_objs(
           al_tail(iobjs),
-          toffs_map,
+          toffs,
           sym_va,
           thresh,
-          al_put(obj_vmaps, idx, vm2),
-          al_put(obj_vlists, idx, vl),
-          al_put(ven_counts, idx, xal_list_len(vl))
+          al_vec_set(obj_vmaps, idx, vm2),
+          al_vec_set(obj_vlists, idx, vl),
+          al_vec_set(ven_counts, idx, xal_list_len(vl))
         );
       }
     }
@@ -4110,8 +4194,7 @@ template <typename A = AlVal>
 }
 
 /// Plan all per-object and xa_init_program AArch64 veneers for the current .text layout iteration.
-[[nodiscard]] std::vector<AlVal> xal_collect_a64_veneers(std::vector<XalIdxobjpair> iobjs, XalIdxintmap toffs_map, XalIntmap sym_va, int64_t init_off, XalStrlist init_syms, int64_t init_end, int64_t thresh) {
-  const auto [obj_vmaps, obj_vlists, vc1] = xal_a64_scan_objs(iobjs, toffs_map, sym_va, thresh, {}, {}, AlMap{});
+[[nodiscard]] std::vector<AlVal> xal_collect_a64_veneers(std::vector<XalIdxobjpair> iobjs, int64_t n_objs, std::vector<int64_t> toffs, XalIntmap sym_va, int64_t init_off, XalStrlist init_syms, int64_t init_end, int64_t thresh) {
   const auto [init_vmap, init_vl_rev, codeend] = xal_a64_scan_inits(
     init_syms,
     al_fx_add(init_off, int64_t{16}),
@@ -4122,31 +4205,21 @@ template <typename A = AlVal>
     init_end
   );
   const auto init_vl = al_reverse(init_vl_rev);
-  const auto vc2 = al_if(al_is_null(init_vl), [&]() { return vc1; }, [&]() { return al_put(vc1, int64_t{-1}, xal_list_len(init_vl)); });
-  return std::vector<AlVal>{obj_vmaps, obj_vlists, init_vmap, init_vl, codeend, vc2};
-}
-
-/// Check whether two fixnum-keyed maps hold equal values for every listed key.
-[[nodiscard]] bool xal_map_fx_keys_eq(XalIntlist ks, XalIdxintmap m1, XalIdxintmap m2) {
-  if (al_is_null(ks)) {
-    return true;
-  } else {
-    const auto k = al_head(ks);
-    if (al_equal(al_get(m1, k), al_get(m2, k))) {
-      return xal_map_fx_keys_eq(al_tail(ks), m1, m2);
-    } else {
-      return false;
-    }
-  }
-}
-
-/// Test structural equality of two per-object veneer-count maps for fixed-point convergence.
-[[nodiscard]] bool xal_map_fx_eq(XalIdxintmap m1, XalIdxintmap m2) {
-  return ((al_len(m1) == al_len(m2)) && xal_map_fx_keys_eq(al_map_keys(m1), m1, m2));
+  const std::vector<int64_t> vc0 = al_vec_set(al_i64_vec_make(al_fx_add(n_objs, int64_t{1}), int64_t{0}), n_objs, xal_list_len(init_vl)); // !unique
+  const auto [obj_vmaps, obj_vlists, vc1] = xal_a64_scan_objs(
+    iobjs,
+    toffs,
+    sym_va,
+    thresh,
+    al_vec_make(n_objs, nullptr),
+    al_vec_make(n_objs, nullptr),
+    vc0
+  );
+  return std::vector<AlVal>{obj_vmaps, obj_vlists, init_vmap, init_vl, codeend, vc1};
 }
 
 /// Iterate AArch64 .text layout and veneer planning (up to 64 rounds) until veneer counts reach a fixed point.
-[[nodiscard]] std::vector<AlVal> xal_p1_layout_a64_loop(std::vector<XalIdxobjpair> iobjs, int64_t thresh, XalIdxintmap ven_counts, int64_t iter) {
+[[nodiscard]] std::vector<AlVal> xal_p1_layout_a64_loop(std::vector<XalIdxobjpair> iobjs, int64_t n_objs, int64_t thresh, std::vector<int64_t> ven_counts, int64_t iter) {
   if (iter >= int64_t{64}) {
     return std::vector<AlVal>{
       nullptr,
@@ -4164,7 +4237,7 @@ template <typename A = AlVal>
       "AArch64 veneer layout failed to converge",
     };
   } else {
-    const auto r = xal_p1_text_start(iobjs, true, ven_counts);
+    const auto r = xal_p1_text_start(iobjs, n_objs, true, ven_counts);
     const auto err1 = al_at_c<7>(r);
     if (al_truthy(err1)) {
       return std::vector<AlVal>{
@@ -4183,7 +4256,7 @@ template <typename A = AlVal>
         err1,
       };
     } else {
-      const auto toffs_map = al_at_c<0>(r);
+      const auto toffs = al_at_c<0>(r);
       const auto init_syms = al_at_c<1>(r);
       const auto init_off = al_at_c<2>(r);
       const auto init_end = al_at_c<3>(r);
@@ -4193,7 +4266,8 @@ template <typename A = AlVal>
       const auto codeend0 = al_at_c<8>(r);
       const auto vres = xal_collect_a64_veneers(
         iobjs,
-        toffs_map,
+        n_objs,
+        toffs,
         sym_va1,
         init_off,
         init_syms,
@@ -4201,9 +4275,9 @@ template <typename A = AlVal>
         thresh
       );
       const auto new_vc = al_at_c<5>(vres);
-      if (xal_map_fx_eq(ven_counts, new_vc)) {
+      if (xal_i64_vec_eq(ven_counts, new_vc)) {
         return std::vector<AlVal>{
-          toffs_map,
+          toffs,
           init_syms,
           init_off,
           init_end,
@@ -4218,7 +4292,7 @@ template <typename A = AlVal>
           nullptr,
         };
       } else {
-        return xal_p1_layout_a64_loop(iobjs, thresh, new_vc, al_fx_add(iter, int64_t{1}));
+        return xal_p1_layout_a64_loop(iobjs, n_objs, thresh, new_vc, al_fx_add(iter, int64_t{1}));
       }
     }
   }
@@ -4226,10 +4300,17 @@ template <typename A = AlVal>
 
 /// Execute Pass 1a .text layout, running iterative veneer convergence on AArch64 or a single pass on x86-64.
 [[nodiscard]] std::vector<AlVal> xal_p1_layout_text(std::vector<XalIdxobjpair> iobjs, bool is_a64, int64_t veneer_thresh) {
+  const auto n_objs = xal_list_len(iobjs);
   if (is_a64) {
-    return xal_p1_layout_a64_loop(iobjs, veneer_thresh, AlMap{}, int64_t{0});
+    return xal_p1_layout_a64_loop(
+      iobjs,
+      n_objs,
+      veneer_thresh,
+      al_i64_vec_make(al_fx_add(n_objs, int64_t{1}), int64_t{0}),
+      int64_t{0}
+    );
   } else {
-    const auto r = xal_p1_text_start(iobjs, false, nullptr);
+    const auto r = xal_p1_text_start(iobjs, n_objs, false, nullptr);
     return std::vector<AlVal>{
       al_at_c<0>(r),
       al_at_c<1>(r),
@@ -4249,9 +4330,11 @@ template <typename A = AlVal>
 }
 
 /// Pass 1b: Lay out cdata sections (registers ONLY non-xclo cdata defs; xclo defs resolve lazily!)
-[[nodiscard]] std::vector<AlVal> xal_p1_cdata_loop(std::vector<XalIdxobjpair> iobjs, int64_t cur_dlen, int64_t datavaddr, XalIntmap sym_va, XalIdxintmap cva_map) {
+/// Lay out runtime .cdata sections and return `(idx . cva)` pairs for seeding the single flat cva array.
+// local
+[[nodiscard]] std::vector<AlVal> xal_p1_cdata_rt_loop(std::vector<XalIdxobjpair> iobjs, int64_t cur_dlen, int64_t datavaddr, XalIntmap sym_va, std::vector<XalIntpair> pairs) {
   if (al_list_empty(iobjs)) {
-    return std::vector<AlVal>{cur_dlen, sym_va, cva_map, nullptr};
+    return std::vector<AlVal>{cur_dlen, sym_va, pairs, nullptr};
   } else {
     const auto pair = al_head(iobjs);
     const auto idx = al_head(pair);
@@ -4265,13 +4348,52 @@ template <typename A = AlVal>
       (al_len(cdefs) == int64_t{0}) &&
       (al_len(xdefs) == int64_t{0}) &&
       (al_len(crels) == int64_t{0})) {
-      return xal_p1_cdata_loop(
-        al_tail(iobjs),
-        cur_dlen,
-        datavaddr,
-        sym_va,
-        al_put(cva_map, idx, int64_t{0})
-      );
+      return xal_p1_cdata_rt_loop(al_tail(iobjs), cur_dlen, datavaddr, sym_va, pairs);
+    } else {
+      const auto base = al_fx_add(cur_dlen, xal_align_pad(cur_dlen, int64_t{8}));
+      const auto cva = al_fx_add(datavaddr, base);
+      const auto [sym_va2, err] = xal_reg_defs(cdefs, cva, clen, std::vector<AlVal>{obj_id, "CDATA_DEF"}, sym_va);
+      if (al_truthy(err)) {
+        return std::vector<AlVal>{int64_t{0}, nullptr, nullptr, err};
+      } else {
+        return xal_p1_cdata_rt_loop(
+          al_tail(iobjs),
+          al_fx_add(base, clen),
+          datavaddr,
+          sym_va2,
+          al_cons(al_cons(idx, cva), pairs)
+        );
+      }
+    }
+  }
+}
+
+/// Lay out runtime objects' .cdata sections (8-byte aligned) and return recorded `(idx . cva)` pairs.
+// local
+[[nodiscard]] std::tuple<AlVal, AlVal, AlVal, AlVal> xal_p1_cdata_rt(std::vector<XalIdxobjpair> iobjs, int64_t cur_dlen, int64_t datavaddr, XalIntmap sym_va) {
+  const auto r = xal_p1_cdata_rt_loop(iobjs, cur_dlen, datavaddr, sym_va, {});
+  return std::make_tuple(al_at_c<0>(r), al_at_c<1>(r), al_at_c<2>(r), al_at_c<3>(r));
+}
+
+/// Lay out non-runtime .cdata sections into a preallocated `!i64-vec` and register non-xclo global symbols.
+// !unique: cva_vec: !i64-vec
+[[nodiscard]] std::vector<AlVal> xal_p1_cdata_loop(std::vector<XalIdxobjpair> iobjs, int64_t cur_dlen, int64_t datavaddr, XalIntmap sym_va, std::vector<int64_t> cva_vec) {
+  if (al_list_empty(iobjs)) {
+    return std::vector<AlVal>{cur_dlen, sym_va, cva_vec, nullptr};
+  } else {
+    const auto pair = al_head(iobjs);
+    const auto idx = al_head(pair);
+    const auto obj = al_tail(pair);
+    const auto obj_id = al_at_c<0>(obj);
+    const auto clen = al_len(al_at_c<6>(obj));
+    const auto cdefs = al_at_c<10>(obj);
+    const auto crels = al_at_c<12>(obj);
+    const auto xdefs = al_at_c<15>(obj);
+    if ((clen == int64_t{0}) &&
+      (al_len(cdefs) == int64_t{0}) &&
+      (al_len(xdefs) == int64_t{0}) &&
+      (al_len(crels) == int64_t{0})) {
+      return xal_p1_cdata_loop(al_tail(iobjs), cur_dlen, datavaddr, sym_va, cva_vec);
     } else {
       const auto base = al_fx_add(cur_dlen, xal_align_pad(cur_dlen, int64_t{8}));
       const auto cva = al_fx_add(datavaddr, base);
@@ -4284,23 +4406,25 @@ template <typename A = AlVal>
           al_fx_add(base, clen),
           datavaddr,
           sym_va2,
-          al_put(cva_map, idx, cva)
+          al_vec_set(cva_vec, idx, cva)
         );
       }
     }
   }
 }
 
-/// Lay out a group of objects' .cdata sections (8-byte aligned) and register non-xclo global symbols.
-[[nodiscard]] std::tuple<AlVal, AlVal, AlVal, AlVal> xal_p1_cdata(std::vector<XalIdxobjpair> iobjs, int64_t cur_dlen, int64_t datavaddr, XalIntmap sym_va, XalIdxintmap cva_map) {
-  const auto r = xal_p1_cdata_loop(iobjs, cur_dlen, datavaddr, sym_va, cva_map);
+/// Lay out a group of objects' .cdata sections (8-byte aligned) into a flat `i64-vec` seeded with `rt-pairs`.
+[[nodiscard]] std::tuple<AlVal, AlVal, AlVal, AlVal> xal_p1_cdata(std::vector<XalIdxobjpair> iobjs, int64_t cur_dlen, int64_t datavaddr, XalIntmap sym_va, int64_t n_objs, std::vector<XalIntpair> rt_pairs) {
+  const std::vector<int64_t> cva0 = xal_i64_vec_fill_pairs(rt_pairs, al_i64_vec_make(n_objs, int64_t{0})); // !unique
+  const auto r = xal_p1_cdata_loop(iobjs, cur_dlen, datavaddr, sym_va, cva0);
   return std::make_tuple(al_at_c<0>(r), al_at_c<1>(r), al_at_c<2>(r), al_at_c<3>(r));
 }
 
-/// Pass 1c: Lay out GDATA or MDATA sections, recording base VA per idx
-[[nodiscard]] std::vector<AlVal> xal_p1_gmdata_loop(std::vector<XalIdxobjpair> iobjs, int64_t byte_slot, int64_t def_slot, std::string kind, int64_t cur_dlen, int64_t datavaddr, XalIntmap sym_va, XalIdxintmap va_map) {
+/// Pass 1c: Lay out GDATA or MDATA sections, recording base VA per idx in a flat !i64-vec
+// !unique: va_vec: !i64-vec
+[[nodiscard]] std::vector<AlVal> xal_p1_gmdata_loop(std::vector<XalIdxobjpair> iobjs, int64_t byte_slot, int64_t def_slot, std::string kind, int64_t cur_dlen, int64_t datavaddr, XalIntmap sym_va, std::vector<int64_t> va_vec) {
   if (al_list_empty(iobjs)) {
-    return std::vector<AlVal>{cur_dlen, sym_va, va_map, nullptr};
+    return std::vector<AlVal>{cur_dlen, sym_va, va_vec, nullptr};
   } else {
     const auto pair = al_head(iobjs);
     const auto idx = al_head(pair);
@@ -4317,7 +4441,7 @@ template <typename A = AlVal>
         cur_dlen,
         datavaddr,
         sym_va,
-        al_put(va_map, idx, int64_t{0})
+        va_vec
       );
     } else {
       const auto base = al_fx_add(cur_dlen, xal_align_pad(cur_dlen, int64_t{8}));
@@ -4334,7 +4458,7 @@ template <typename A = AlVal>
           al_fx_add(base, slen),
           datavaddr,
           sym_va2,
-          al_put(va_map, idx, bva)
+          al_vec_set(va_vec, idx, bva)
         );
       }
     }
@@ -4342,7 +4466,7 @@ template <typename A = AlVal>
 }
 
 /// Lay out contiguous .gdata or .mdata sections across all objects and register their global symbol VAs.
-[[nodiscard]] std::tuple<AlVal, AlVal, AlVal, AlVal> xal_p1_gmdata_start(std::vector<XalIdxobjpair> iobjs, std::vector<AlVal> spec, int64_t cur_dlen, int64_t datavaddr, XalIntmap sym_va) {
+[[nodiscard]] std::tuple<AlVal, AlVal, AlVal, AlVal> xal_p1_gmdata_start(std::vector<XalIdxobjpair> iobjs, int64_t n_objs, std::vector<AlVal> spec, int64_t cur_dlen, int64_t datavaddr, XalIntmap sym_va) {
   const auto r = xal_p1_gmdata_loop(
     iobjs,
     al_at_c<0>(spec),
@@ -4351,7 +4475,7 @@ template <typename A = AlVal>
     cur_dlen,
     datavaddr,
     sym_va,
-    AlMap{}
+    al_i64_vec_make(n_objs, int64_t{0})
   );
   return std::make_tuple(al_at_c<0>(r), al_at_c<1>(r), al_at_c<2>(r), al_at_c<3>(r));
 }
@@ -4423,8 +4547,8 @@ template <typename A = AlVal>
 
 /// Pair an object's resolved .cdata base VA with its .cdata length for packed-table field decoding.
 // local
-[[nodiscard]] XalIntpair xal_obj_cinfo(XalIdxintmap cva_map, int64_t idx, std::vector<AlVal> obj) {
-  return al_cons(al_get(cva_map, idx), al_len(al_at_c<6>(obj)));
+[[nodiscard]] XalIntpair xal_obj_cinfo(std::vector<int64_t> cva_vec, int64_t idx, std::vector<AlVal> obj) {
+  return al_cons(al_at(cva_vec, idx), al_len(al_at_c<6>(obj)));
 }
 
 /// Return an object's packed BTBL section (slot 23), or "" for objects decoded from formats without one.
@@ -4451,7 +4575,7 @@ template <typename A = AlVal>
 }
 
 /// Collect all objects' exports in a single pass, producing finished xa_exports_table bytes on the fast path.
-[[nodiscard]] std::vector<AlVal> xal_collect_exps_all(std::vector<XalIdxobjpair> iobjs, XalIdxintmap cva_map, bool has_btbl, XalStrset seen, XalVecmap dups, bool has_ext, int64_t n_exps, XalStrlist chunks) {
+[[nodiscard]] std::vector<AlVal> xal_collect_exps_all(std::vector<XalIdxobjpair> iobjs, std::vector<int64_t> cva_vec, bool has_btbl, XalStrset seen, XalVecmap dups, bool has_ext, int64_t n_exps, XalStrlist chunks) {
   if (al_list_empty(iobjs)) {
     const auto fast_bytes = al_if((has_ext || (al_len(dups) > int64_t{0})), [&]() { return nullptr; }, [&]() { return al_bytes_concat(al_reverse(al_cons(xal_exports_term_bytes(has_btbl), chunks))); });
     return std::vector<AlVal>{n_exps, dups, has_ext, fast_bytes};
@@ -4464,7 +4588,7 @@ template <typename A = AlVal>
     if (elen == int64_t{0}) {
       return xal_collect_exps_all(
         al_tail(iobjs),
-        cva_map,
+        cva_vec,
         has_btbl,
         seen,
         dups,
@@ -4477,7 +4601,7 @@ template <typename A = AlVal>
         ebin,
         int64_t{0},
         elen,
-        xal_obj_cinfo(cva_map, idx, obj),
+        xal_obj_cinfo(cva_vec, idx, obj),
         seen,
         dups,
         has_ext,
@@ -4486,7 +4610,7 @@ template <typename A = AlVal>
       );
       return xal_collect_exps_all(
         al_tail(iobjs),
-        cva_map,
+        cva_vec,
         has_btbl,
         al_at_c<0>(r),
         al_at_c<1>(r),
@@ -4499,10 +4623,10 @@ template <typename A = AlVal>
 }
 
 /// Run the fast single-pass export collector and report duplicate/external flags for slow-path fallback.
-[[nodiscard]] std::tuple<AlVal, AlVal, AlVal, AlVal> xal_collect_exps_fast(std::vector<XalIdxobjpair> iobjs, XalIdxintmap cva_map, bool has_btbl) {
+[[nodiscard]] std::tuple<AlVal, AlVal, AlVal, AlVal> xal_collect_exps_fast(std::vector<XalIdxobjpair> iobjs, std::vector<int64_t> cva_vec, bool has_btbl) {
   const auto r = xal_collect_exps_all(
     iobjs,
-    cva_map,
+    cva_vec,
     has_btbl,
     AlMap{},
     AlMap{},
@@ -4560,9 +4684,9 @@ template <typename A = AlVal>
 }
 
 /// Compute the non-user code barrier VA for one object (covering runtime, init/top/hooks, and veneers), or nil if none.
-[[nodiscard]] AlVal xal_obj_barrier_va(std::vector<AlVal> obj, int64_t idx, XalIdxintmap toffs_map, bool is_a64, auto obj_vlists) {
+[[nodiscard]] AlVal xal_obj_barrier_va(std::vector<AlVal> obj, int64_t idx, std::vector<int64_t> toffs, bool is_a64, auto obj_vlists) {
   const auto tlen = al_len(al_at_c<3>(obj));
-  const auto vlist = al_if((is_a64 && al_truthy(obj_vlists)), [&]() { return al_get(obj_vlists, idx); }, [&]() { return nullptr; });
+  const auto vlist = al_if((is_a64 && al_truthy(obj_vlists)), [&]() { return al_at(obj_vlists, idx); }, [&]() { return nullptr; });
   const auto vbytes = al_if(al_is_null(vlist), [&]() { return int64_t{0}; }, [&]() { return al_fx_mul(xal_list_len(vlist), int64_t{16}); });
   const auto tot_tlen = al_fx_add(tlen, vbytes);
   const auto ute = al_if((al_len(obj) > int64_t{24}), [&]() { return al_at_c<24>(obj); }, [&]() { return nullptr; });
@@ -4578,7 +4702,7 @@ template <typename A = AlVal>
     }
   }();
   if ((!al_is_null(eff_ute)) && (eff_ute < tot_tlen)) {
-    return al_fx_add(int64_t{4194304}, al_fx_add(al_get(toffs_map, idx), eff_ute));
+    return al_fx_add(int64_t{4194304}, al_fx_add(al_at(toffs, idx), eff_ute));
   } else {
     return nullptr;
   }
@@ -4656,7 +4780,7 @@ template <typename A = AlVal>
 }
 
 /// Collect all objects' BTBL entries and non-user code barriers in a single pass, building finished BTBL bytes on the fast path.
-[[nodiscard]] std::vector<AlVal> xal_collect_btbl_all(std::vector<XalIdxobjpair> iobjs, XalIdxintmap cva_map, XalIdxintmap toffs_map, bool is_a64, auto obj_vlists, bool has_ext, int64_t n_bt, XalStrlist chunks) {
+[[nodiscard]] std::vector<AlVal> xal_collect_btbl_all(std::vector<XalIdxobjpair> iobjs, std::vector<int64_t> cva_vec, std::vector<int64_t> toffs, bool is_a64, auto obj_vlists, bool has_ext, int64_t n_bt, XalStrlist chunks) {
   if (al_list_empty(iobjs)) {
     const auto fast_bytes = [&]() -> AlVal {
       if (n_bt == int64_t{0}) {
@@ -4672,7 +4796,7 @@ template <typename A = AlVal>
     const auto pair = al_head(iobjs);
     const auto idx = al_head(pair);
     const auto obj = al_tail(pair);
-    const auto cinfo = xal_obj_cinfo(cva_map, idx, obj);
+    const auto cinfo = xal_obj_cinfo(cva_vec, idx, obj);
     const auto btbin = xal_obj_btbl(obj);
     const auto btlen = al_len(btbin);
     const auto ebin = al_at_c<14>(obj);
@@ -4698,13 +4822,13 @@ template <typename A = AlVal>
     const auto ext1 = al_at_c<0>(r);
     const auto n1 = al_at_c<1>(r);
     const auto ch1 = al_at_c<2>(r);
-    const auto bar_va = xal_obj_barrier_va(obj, idx, toffs_map, is_a64, obj_vlists);
+    const auto bar_va = xal_obj_barrier_va(obj, idx, toffs, is_a64, obj_vlists);
     const auto n2 = al_if(al_truthy(bar_va), [&]() { return al_fx_add(n1, int64_t{1}); }, [&]() { return n1; });
     const auto ch2 = al_if((al_is_null(bar_va) || al_truthy(ext1)), [&]() { return ch1; }, [&]() { return al_cons(al_bytes_u64(bar_va), al_cons(al_bytes_u64(int64_t{0}), al_cons(al_bytes_u64(int64_t{1}), ch1))); });
     return xal_collect_btbl_all(
       al_tail(iobjs),
-      cva_map,
-      toffs_map,
+      cva_vec,
+      toffs,
       is_a64,
       obj_vlists,
       al_truthy(ext1),
@@ -4715,11 +4839,11 @@ template <typename A = AlVal>
 }
 
 /// Run the fast single-pass BTBL collector across all objects, returning entry count, external-ref flag, and optional finished bytes.
-[[nodiscard]] std::tuple<AlVal, AlVal, AlVal> xal_collect_btbl_fast(std::vector<XalIdxobjpair> iobjs, XalIdxintmap cva_map, XalIdxintmap toffs_map, bool is_a64, auto obj_vlists) {
+[[nodiscard]] std::tuple<AlVal, AlVal, AlVal> xal_collect_btbl_fast(std::vector<XalIdxobjpair> iobjs, std::vector<int64_t> cva_vec, std::vector<int64_t> toffs, bool is_a64, auto obj_vlists) {
   const auto r = xal_collect_btbl_all(
     iobjs,
-    cva_map,
-    toffs_map,
+    cva_vec,
+    toffs,
     is_a64,
     obj_vlists,
     false,
@@ -4794,10 +4918,11 @@ template <typename A = AlVal>
   return std::make_tuple(al_at_c<0>(r), al_at_c<1>(r), al_at_c<2>(r), al_at_c<3>(r));
 }
 
-/// Resolve external symbol VA tables for all objects, tracking which objects had unresolved symbols.
-[[nodiscard]] std::vector<AlVal> xal_resolve_all_objs_loop(std::vector<XalIdxobjpair> iobjs, XalIntmap sym_va, XalStrset miss_map, XalStrlist miss_rev, XalIdxstrmap vas_map, std::vector<XalIdxobjpair> miss_iobjs) {
+/// Resolve external symbol VA tables for all objects into a preallocated `(!vec str)`, tracking unresolved objects.
+// !unique: vas_vec: (!vec str)
+[[nodiscard]] std::vector<AlVal> xal_resolve_all_objs_loop(std::vector<XalIdxobjpair> iobjs, XalIntmap sym_va, XalStrset miss_map, XalStrlist miss_rev, std::vector<std::string> vas_vec, std::vector<XalIdxobjpair> miss_iobjs) {
   if (al_list_empty(iobjs)) {
-    return std::vector<AlVal>{vas_map, miss_map, miss_rev, al_reverse(miss_iobjs)};
+    return std::vector<AlVal>{vas_vec, miss_map, miss_rev, al_reverse(miss_iobjs)};
   } else {
     const auto pair = al_head(iobjs);
     const auto idx = al_head(pair);
@@ -4808,7 +4933,7 @@ template <typename A = AlVal>
         sym_va,
         miss_map,
         miss_rev,
-        al_put(vas_map, idx, ""),
+        vas_vec,
         miss_iobjs
       );
     } else {
@@ -4818,7 +4943,7 @@ template <typename A = AlVal>
         sym_va,
         mm2,
         mr2,
-        al_put(vas_map, idx, vbin),
+        al_vec_set(vas_vec, idx, vbin),
         al_if(al_truthy(hmiss), [&]() { return al_cons(pair, miss_iobjs); }, [&]() { return miss_iobjs; })
       );
     }
@@ -4826,8 +4951,8 @@ template <typename A = AlVal>
 }
 
 /// Run Pass 2a symbol resolution across all objects to produce per-object VA tables and missing-symbol lists.
-[[nodiscard]] std::tuple<AlVal, AlVal, AlVal, AlVal> xal_resolve_all_objs(std::vector<XalIdxobjpair> iobjs, XalIntmap sym_va) {
-  const auto r = xal_resolve_all_objs_loop(iobjs, sym_va, AlMap{}, nullptr, AlMap{}, {});
+[[nodiscard]] std::tuple<AlVal, AlVal, AlVal, AlVal> xal_resolve_all_objs(std::vector<XalIdxobjpair> iobjs, int64_t n_objs, XalIntmap sym_va) {
+  const auto r = xal_resolve_all_objs_loop(iobjs, sym_va, AlMap{}, nullptr, al_vec_make(n_objs, ""), {});
   return std::make_tuple(al_at_c<0>(r), al_at_c<1>(r), al_at_c<2>(r), al_at_c<3>(r));
 }
 
@@ -4876,7 +5001,7 @@ template <typename A = AlVal>
 }
 
 /// Lazily register only the deferred xclo:* closure VAs actually referenced by relocations or exports.
-[[nodiscard]] XalIntmap xal_resolve_lazy_xclo(std::vector<XalIdxobjpair> iobjs, XalIdxintmap cva_map, XalStrset need_map, XalIntmap sym_va) {
+[[nodiscard]] XalIntmap xal_resolve_lazy_xclo(std::vector<XalIdxobjpair> iobjs, std::vector<int64_t> cva_vec, XalStrset need_map, XalIntmap sym_va) {
   if (al_list_empty(iobjs)) {
     return sym_va;
   } else {
@@ -4886,17 +5011,17 @@ template <typename A = AlVal>
     const auto xbin = al_at_c<15>(obj);
     const auto xlen = al_len(xbin);
     if (xlen == int64_t{0}) {
-      return xal_resolve_lazy_xclo(al_tail(iobjs), cva_map, need_map, sym_va);
+      return xal_resolve_lazy_xclo(al_tail(iobjs), cva_vec, need_map, sym_va);
     } else {
       return xal_resolve_lazy_xclo(
         al_tail(iobjs),
-        cva_map,
+        cva_vec,
         need_map,
         xal_scan_xclo_defs_loop(
           xbin,
           int64_t{0},
           xlen,
-          al_narrow<int64_t>(al_get(cva_map, idx)),
+          al_at(cva_vec, idx),
           al_len(al_at_c<6>(obj)),
           need_map,
           sym_va
@@ -4906,23 +5031,32 @@ template <typename A = AlVal>
   }
 }
 
-/// Re-resolve only objects that previously missed symbols after lazy xclo:* registration populates sym-va.
-[[nodiscard]] std::tuple<AlVal, AlVal, AlVal> xal_reresolve_missed_objs(std::vector<XalIdxobjpair> miss_iobjs, XalIntmap sym_va, XalIdxstrmap vas_map, XalStrset mm, XalStrlist mr) {
+/// Re-resolve only objects that previously missed symbols in place inside `vas-vec`.
+// local
+// !unique: vas_vec: (!vec str)
+[[nodiscard]] std::tuple<AlVal, AlVal, AlVal> xal_reresolve_missed_loop(std::vector<XalIdxobjpair> miss_iobjs, XalIntmap sym_va, std::vector<std::string> vas_vec, XalStrset mm, XalStrlist mr) {
   if (al_list_empty(miss_iobjs)) {
-    return std::make_tuple(vas_map, mm, mr);
+    return std::make_tuple(vas_vec, mm, mr);
   } else {
     const auto pair = al_head(miss_iobjs);
     const auto idx = al_head(pair);
     const auto rbin = al_at_c<13>(al_tail(pair));
     const auto [vbin, mm2, mr2, _hm] = xal_resolve_obj(rbin, sym_va, mm, mr);
-    return xal_reresolve_missed_objs(
+    return xal_reresolve_missed_loop(
       al_tail(miss_iobjs),
       sym_va,
-      al_put(vas_map, idx, vbin),
+      al_vec_set(vas_vec, idx, vbin),
       mm2,
       mr2
     );
   }
+}
+
+/// Re-resolve only objects that previously missed symbols after lazy xclo:* registration populates sym-va.
+[[nodiscard]] AlVal xal_reresolve_missed_objs(std::vector<XalIdxobjpair> miss_iobjs, XalIntmap sym_va, std::vector<std::string> vas_vec, XalStrset mm, XalStrlist mr) {
+  const auto n = al_len(vas_vec);
+  const std::vector<std::string> uv = xal_str_vec_clone_loop(vas_vec, int64_t{0}, n, al_vec_make(n, "")); // !unique
+  return xal_reresolve_missed_loop(miss_iobjs, sym_va, uv, mm, mr);
 }
 
 /// Verify every symbol in a list (such as init_syms) is defined in sym-va, recording any missing entries.
@@ -4970,7 +5104,7 @@ template <typename A = AlVal>
 }
 
 /// Collect unresolved external closure/cstring symbols referenced by EXPORT tables across all objects.
-[[nodiscard]] std::tuple<AlVal, AlVal> xal_collect_ext_exp_all(std::vector<XalIdxobjpair> iobjs, XalIdxintmap cva_map, XalIntmap sym_va, XalStrset mm, XalStrlist mr) {
+[[nodiscard]] std::tuple<AlVal, AlVal> xal_collect_ext_exp_all(std::vector<XalIdxobjpair> iobjs, std::vector<int64_t> cva_vec, XalIntmap sym_va, XalStrset mm, XalStrlist mr) {
   if (al_list_empty(iobjs)) {
     return std::make_tuple(mm, mr);
   } else {
@@ -4980,18 +5114,18 @@ template <typename A = AlVal>
     const auto ebin = al_at_c<14>(obj);
     const auto elen = al_len(ebin);
     if (elen == int64_t{0}) {
-      return xal_collect_ext_exp_all(al_tail(iobjs), cva_map, sym_va, mm, mr);
+      return xal_collect_ext_exp_all(al_tail(iobjs), cva_vec, sym_va, mm, mr);
     } else {
       const auto r = xal_collect_ext_exp_obj(
         ebin,
         int64_t{0},
         elen,
-        xal_obj_cinfo(cva_map, idx, obj),
+        xal_obj_cinfo(cva_vec, idx, obj),
         sym_va,
         mm,
         mr
       );
-      return xal_collect_ext_exp_all(al_tail(iobjs), cva_map, sym_va, al_at_c<0>(r), al_at_c<1>(r));
+      return xal_collect_ext_exp_all(al_tail(iobjs), cva_vec, sym_va, al_at_c<0>(r), al_at_c<1>(r));
     }
   }
 }
@@ -5024,7 +5158,7 @@ template <typename A = AlVal>
 }
 
 /// Build the null-terminated xa_exports_table on the slow path when duplicate exports or external refs exist.
-[[nodiscard]] std::vector<AlVal> xal_build_exps_slow_all(std::vector<XalIdxobjpair> iobjs, XalIdxintmap cva_map, bool has_btbl, XalVecmap dups, XalStrset dup_done, XalIntmap sym_va, XalStrset mm, XalStrlist mr, XalStrlist chunks) {
+[[nodiscard]] std::vector<AlVal> xal_build_exps_slow_all(std::vector<XalIdxobjpair> iobjs, std::vector<int64_t> cva_vec, bool has_btbl, XalVecmap dups, XalStrset dup_done, XalIntmap sym_va, XalStrset mm, XalStrlist mr, XalStrlist chunks) {
   if (al_list_empty(iobjs)) {
     return std::vector<AlVal>{
       al_if(al_truthy(mr), [&]() { return ""; }, [&]() { return al_bytes_concat(al_reverse(al_cons(xal_exports_term_bytes(has_btbl), chunks))); }),
@@ -5040,7 +5174,7 @@ template <typename A = AlVal>
     if (elen == int64_t{0}) {
       return xal_build_exps_slow_all(
         al_tail(iobjs),
-        cva_map,
+        cva_vec,
         has_btbl,
         dups,
         dup_done,
@@ -5054,7 +5188,7 @@ template <typename A = AlVal>
         ebin,
         int64_t{0},
         elen,
-        xal_obj_cinfo(cva_map, idx, obj),
+        xal_obj_cinfo(cva_vec, idx, obj),
         dups,
         dup_done,
         sym_va,
@@ -5064,7 +5198,7 @@ template <typename A = AlVal>
       );
       return xal_build_exps_slow_all(
         al_tail(iobjs),
-        cva_map,
+        cva_vec,
         has_btbl,
         dups,
         al_at_c<0>(r),
@@ -5115,26 +5249,26 @@ template <typename A = AlVal>
 }
 
 /// Collect unresolved external closure/cstring symbols referenced by BTBL entries across all objects.
-[[nodiscard]] std::tuple<AlVal, AlVal> xal_collect_ext_btbl_all(std::vector<XalIdxobjpair> iobjs, XalIdxintmap cva_map, XalIntmap sym_va, XalStrset mm, XalStrlist mr) {
+[[nodiscard]] std::tuple<AlVal, AlVal> xal_collect_ext_btbl_all(std::vector<XalIdxobjpair> iobjs, std::vector<int64_t> cva_vec, XalIntmap sym_va, XalStrset mm, XalStrlist mr) {
   if (al_list_empty(iobjs)) {
     return std::make_tuple(mm, mr);
   } else {
     const auto pair = al_head(iobjs);
     const auto idx = al_head(pair);
     const auto obj = al_tail(pair);
-    const auto cinfo = xal_obj_cinfo(cva_map, idx, obj);
+    const auto cinfo = xal_obj_cinfo(cva_vec, idx, obj);
     const auto btbin = xal_obj_btbl(obj);
     const auto btlen = al_len(btbin);
     const auto ebin = al_at_c<14>(obj);
     const auto elen = al_len(ebin);
     if (btlen > int64_t{0}) {
       const auto r = xal_collect_ext_btbl_bin(btbin, int64_t{0}, btlen, cinfo, sym_va, mm, mr);
-      return xal_collect_ext_btbl_all(al_tail(iobjs), cva_map, sym_va, al_at_c<0>(r), al_at_c<1>(r));
+      return xal_collect_ext_btbl_all(al_tail(iobjs), cva_vec, sym_va, al_at_c<0>(r), al_at_c<1>(r));
     } else if ((!al_truthy(al_at_c<2>(obj))) && (elen > int64_t{0})) {
       const auto r = xal_collect_ext_exp_obj(ebin, int64_t{0}, elen, cinfo, sym_va, mm, mr);
-      return xal_collect_ext_btbl_all(al_tail(iobjs), cva_map, sym_va, al_at_c<0>(r), al_at_c<1>(r));
+      return xal_collect_ext_btbl_all(al_tail(iobjs), cva_vec, sym_va, al_at_c<0>(r), al_at_c<1>(r));
     } else {
-      return xal_collect_ext_btbl_all(al_tail(iobjs), cva_map, sym_va, mm, mr);
+      return xal_collect_ext_btbl_all(al_tail(iobjs), cva_vec, sym_va, mm, mr);
     }
   }
 }
@@ -5172,7 +5306,7 @@ template <typename A = AlVal>
 }
 
 /// Build the null-terminated BTBL section across all objects on the slow path when external BTBL symbol refs exist.
-[[nodiscard]] std::vector<AlVal> xal_build_btbl_slow_all(std::vector<XalIdxobjpair> iobjs, XalIdxintmap cva_map, XalIdxintmap toffs_map, bool is_a64, auto obj_vlists, XalIntmap sym_va, XalStrset mm, XalStrlist mr, XalStrlist chunks) {
+[[nodiscard]] std::vector<AlVal> xal_build_btbl_slow_all(std::vector<XalIdxobjpair> iobjs, std::vector<int64_t> cva_vec, std::vector<int64_t> toffs, bool is_a64, auto obj_vlists, XalIntmap sym_va, XalStrset mm, XalStrlist mr, XalStrlist chunks) {
   if (al_list_empty(iobjs)) {
     return std::vector<AlVal>{
       al_if(al_truthy(mr), [&]() { return ""; }, [&]() { return al_bytes_concat(al_reverse(al_cons(xal_zeros(int64_t{24}), chunks))); }),
@@ -5183,7 +5317,7 @@ template <typename A = AlVal>
     const auto pair = al_head(iobjs);
     const auto idx = al_head(pair);
     const auto obj = al_tail(pair);
-    const auto cinfo = xal_obj_cinfo(cva_map, idx, obj);
+    const auto cinfo = xal_obj_cinfo(cva_vec, idx, obj);
     const auto btbin = xal_obj_btbl(obj);
     const auto btlen = al_len(btbin);
     const auto ebin = al_at_c<14>(obj);
@@ -5200,12 +5334,12 @@ template <typename A = AlVal>
     const auto mm1 = al_at_c<0>(r);
     const auto mr1 = al_at_c<1>(r);
     const auto ch1 = al_at_c<2>(r);
-    const auto bar_va = xal_obj_barrier_va(obj, idx, toffs_map, is_a64, obj_vlists);
+    const auto bar_va = xal_obj_barrier_va(obj, idx, toffs, is_a64, obj_vlists);
     const auto ch2 = al_if((al_is_null(bar_va) || al_truthy(mr1)), [&]() { return ch1; }, [&]() { return al_cons(al_bytes_u64(bar_va), al_cons(al_bytes_u64(int64_t{0}), al_cons(al_bytes_u64(int64_t{1}), ch1))); });
     return xal_build_btbl_slow_all(
       al_tail(iobjs),
-      cva_map,
-      toffs_map,
+      cva_vec,
+      toffs,
       is_a64,
       obj_vlists,
       sym_va,
@@ -5680,9 +5814,10 @@ template <typename A = AlVal>
   }
 }
 
-/// Coordinator loop collecting parallel relocation patch results and draining workers cleanly on completion or error.
+/// Coordinator loop collecting parallel relocation patch results into a flat `!vec` and draining workers cleanly on completion or error.
 // effects: !actors
-[[nodiscard]] std::tuple<AlVal, AlVal> xal_patch_pool_loop(XalVeclist rem_jobs, int64_t pending, std::unordered_map<int64_t, AlVal> pmap, auto first_err) {
+// !unique: pmap: !vec
+[[nodiscard]] std::tuple<AlVal, AlVal> xal_patch_pool_loop(XalVeclist rem_jobs, int64_t pending, std::vector<AlVal> pmap, auto first_err) {
   if (pending <= int64_t{0}) {
     return std::make_tuple(pmap, first_err);
   } else {
@@ -5691,7 +5826,7 @@ template <typename A = AlVal>
     const auto res = al_tail(wrap);
     const auto tag = al_at_c<0>(res);
     const auto key = al_at_c<1>(res);
-    const auto npmap = al_if(al_eq(tag, al_sym("ok")), [&]() { return al_put(pmap, key, al_at_c<2>(res)); }, [&]() { return pmap; });
+    const std::vector<AlVal> npmap = al_if(al_eq(tag, al_sym("ok")), [&]() { return al_vec_set(pmap, key, al_at_c<2>(res)); }, [&]() { return pmap; }); // !unique
     const auto nerr = al_if((al_eq(tag, al_sym("err")) && al_is_null(first_err)), [&]() { return al_at_c<2>(res); }, [&]() { return first_err; });
     if (al_is_null(rem_jobs) || al_truthy(nerr)) {
       (void)(al_send(wpid, nullptr));
@@ -5703,8 +5838,9 @@ template <typename A = AlVal>
   }
 }
 
-/// Run relocation patch jobs sequentially when workers <= 1 or only one job exists.
-[[nodiscard]] std::tuple<AlVal, AlVal> xal_patch_seq_loop(XalVeclist jobs, std::unordered_map<int64_t, AlVal> pmap) {
+/// Run relocation patch jobs sequentially into a flat `!vec` when workers <= 1 or only one job exists.
+// !unique: pmap: !vec
+[[nodiscard]] std::tuple<AlVal, AlVal> xal_patch_seq_loop(XalVeclist jobs, std::vector<AlVal> pmap) {
   if (al_is_null(jobs)) {
     return std::make_tuple(pmap, nullptr);
   } else {
@@ -5712,7 +5848,7 @@ template <typename A = AlVal>
     if (al_eq(al_at_c<0>(res), al_sym("err"))) {
       return std::make_tuple(nullptr, al_at_c<2>(res));
     } else {
-      return xal_patch_seq_loop(al_tail(jobs), al_put(pmap, al_at_c<1>(res), al_at_c<2>(res)));
+      return xal_patch_seq_loop(al_tail(jobs), al_vec_set(pmap, al_at_c<1>(res), al_at_c<2>(res)));
     }
   }
 }
@@ -5742,24 +5878,25 @@ template <typename A = AlVal>
 
 /// Execute relocation patch jobs sequentially for small links (<256 KiB reloc work) or across a work-stealing LPT actor pool.
 // effects: !actors
-[[nodiscard]] std::tuple<AlVal, AlVal> xal_run_patch_jobs(XalVeclist jobs, int64_t workers) {
+[[nodiscard]] std::tuple<AlVal, AlVal> xal_run_patch_jobs(XalVeclist jobs, int64_t n_objs, int64_t workers) {
+  const std::vector<AlVal> pm0 = al_vec_make(al_shl(n_objs, int64_t{3}), nullptr); // !unique
   if (al_is_null(jobs)) {
-    return std::make_tuple(AlMap{}, nullptr);
+    return std::make_tuple(pm0, nullptr);
   } else if ((workers <= int64_t{1}) ||
     al_is_null(al_tail(jobs)) ||
     (xal_sum_patch_work(jobs, int64_t{0}) < int64_t{262144})) {
-    return xal_patch_seq_loop(jobs, {});
+    return xal_patch_seq_loop(jobs, pm0);
   } else {
     const auto sorted = xal_sort_vdesc(jobs, int64_t{9});
     const auto nw = xal_min2(workers, xal_list_len(sorted));
     const auto pids = xal_spawn_patch_workers(al_self(), nw, {});
     const auto [rem, pend] = xal_dispatch_init(pids, sorted, int64_t{0});
-    return xal_patch_pool_loop(rem, pend, {}, nullptr);
+    return xal_patch_pool_loop(rem, pend, pm0, nullptr);
   }
 }
 
 /// Split huge .text (>= 32KB rel32 = 4096 relocs) into 4 parallel slices across workers!
-[[nodiscard]] XalVeclist xal_build_patch_jobs(std::vector<XalIdxobjpair> iobjs, XalIdxintmap toffs_map, XalIdxintmap gva_map, XalIdxintmap mva_map, XalIdxintmap cva_map, XalIdxstrmap vas_map, int64_t workers, auto a64_cfg, XalVeclist acc) {
+[[nodiscard]] XalVeclist xal_build_patch_jobs(std::vector<XalIdxobjpair> iobjs, std::vector<int64_t> toffs, std::vector<int64_t> gva_vec, std::vector<int64_t> mva_vec, std::vector<int64_t> cva_vec, std::vector<std::string> vas_vec, int64_t workers, auto a64_cfg, XalVeclist acc) {
   if (al_list_empty(iobjs)) {
     return al_reverse(acc);
   } else {
@@ -5774,28 +5911,28 @@ template <typename A = AlVal>
     if (work == int64_t{0}) {
       return xal_build_patch_jobs(
         al_tail(iobjs),
-        toffs_map,
-        gva_map,
-        mva_map,
-        cva_map,
-        vas_map,
+        toffs,
+        gva_vec,
+        mva_vec,
+        cva_vec,
+        vas_vec,
         workers,
         a64_cfg,
         acc
       );
     } else {
       const auto bvas = std::vector<AlVal>{
-        al_fx_add(int64_t{4194304}, al_get(toffs_map, idx)),
-        al_get(gva_map, idx),
-        al_get(mva_map, idx),
-        al_get(cva_map, idx),
+        al_fx_add(int64_t{4194304}, al_at(toffs, idx)),
+        al_at(gva_vec, idx),
+        al_at(mva_vec, idx),
+        al_at(cva_vec, idx),
       };
       const auto tb = al_at_c<3>(obj);
       const auto cb = al_at_c<6>(obj);
-      const auto vbin = al_get(vas_map, idx);
+      const auto vbin = al_at(vas_vec, idx);
       const auto oid = al_at_c<0>(obj);
       const auto basek = al_shl(idx, int64_t{3});
-      const auto job_a64 = al_if(al_truthy(a64_cfg), [&]() { return std::vector<AlVal>{al_get(al_at_c<0>(a64_cfg), idx), al_at_c<1>(a64_cfg)}; }, [&]() { return nullptr; });
+      const auto job_a64 = al_if(al_truthy(a64_cfg), [&]() { return std::vector<AlVal>{al_at(al_at_c<0>(a64_cfg), idx), al_at_c<1>(a64_cfg)}; }, [&]() { return nullptr; });
       if ((workers > int64_t{1}) && (trlen >= int64_t{32768})) {
         const auto tlen = al_len(tb);
         const auto q1 = (al_shr(trlen, int64_t{2}) & int64_t{-8});
@@ -5882,11 +6019,11 @@ template <typename A = AlVal>
           }();
           return xal_build_patch_jobs(
             al_tail(iobjs),
-            toffs_map,
-            gva_map,
-            mva_map,
-            cva_map,
-            vas_map,
+            toffs,
+            gva_vec,
+            mva_vec,
+            cva_vec,
+            vas_vec,
             workers,
             a64_cfg,
             a2
@@ -5895,11 +6032,11 @@ template <typename A = AlVal>
           const auto job = std::vector<AlVal>{int64_t{0}, basek, tb, tr, cb, cr, bvas, vbin, oid, work, job_a64};
           return xal_build_patch_jobs(
             al_tail(iobjs),
-            toffs_map,
-            gva_map,
-            mva_map,
-            cva_map,
-            vas_map,
+            toffs,
+            gva_vec,
+            mva_vec,
+            cva_vec,
+            vas_vec,
             workers,
             a64_cfg,
             al_cons(job, acc)
@@ -5909,11 +6046,11 @@ template <typename A = AlVal>
         const auto job = std::vector<AlVal>{int64_t{0}, basek, tb, tr, cb, cr, bvas, vbin, oid, work, job_a64};
         return xal_build_patch_jobs(
           al_tail(iobjs),
-          toffs_map,
-          gva_map,
-          mva_map,
-          cva_map,
-          vas_map,
+          toffs,
+          gva_vec,
+          mva_vec,
+          cva_vec,
+          vas_vec,
           workers,
           a64_cfg,
           al_cons(job, acc)
@@ -5925,27 +6062,27 @@ template <typename A = AlVal>
 
 /// Final chunk assembly helpers (only ~250 whole-section chunks!)
 /// Assemble aligned patched .text buffers (reassembling 4-way split slices) and AArch64 veneer islands in order.
-[[nodiscard]] std::tuple<AlVal, AlVal> xal_emit_texts_patched(std::vector<XalIdxobjpair> iobjs, XalIdxintmap toffs_map, int64_t cur_off, std::unordered_map<int64_t, AlVal> pmap, bool is_a64, auto obj_vlists, XalStrlist chunks) {
+[[nodiscard]] std::tuple<AlVal, AlVal> xal_emit_texts_patched(std::vector<XalIdxobjpair> iobjs, std::vector<int64_t> toffs, int64_t cur_off, std::vector<AlVal> pmap, bool is_a64, auto obj_vlists, XalStrlist chunks) {
   if (al_list_empty(iobjs)) {
     return std::make_tuple(cur_off, chunks);
   } else {
     const auto pair = al_head(iobjs);
     const auto idx = al_head(pair);
     const auto obj = al_tail(pair);
-    const auto obj_off = al_get(toffs_map, idx);
+    const auto obj_off = al_at(toffs, idx);
     const auto pad = al_fx_sub(obj_off, cur_off);
     const auto c0 = al_if((pad > int64_t{0}), [&]() { return al_cons(al_if(is_a64, [&]() { return xal_a64_nops(pad); }, [&]() { return xal_nops(pad); }), chunks); }, [&]() { return chunks; });
     const auto basek = al_shl(idx, int64_t{3});
-    const auto s0 = al_get(pmap, al_fx_add(basek, int64_t{1}));
+    const auto s0 = al_at(pmap, al_fx_add(basek, int64_t{1}));
     const auto tlen = al_len(al_at_c<3>(obj));
     const auto c1 = [&]() -> AlVal {
       if (al_truthy(s0)) {
-        const auto s1 = al_get(pmap, al_fx_add(basek, int64_t{2}));
-        const auto s2 = al_get(pmap, al_fx_add(basek, int64_t{3}));
-        const auto s3 = al_get(pmap, al_fx_add(basek, int64_t{4}));
+        const auto s1 = al_at(pmap, al_fx_add(basek, int64_t{2}));
+        const auto s2 = al_at(pmap, al_fx_add(basek, int64_t{3}));
+        const auto s3 = al_at(pmap, al_fx_add(basek, int64_t{4}));
         return al_cons(s3, al_cons(s2, al_cons(s1, al_cons(s0, c0))));
       } else {
-        const auto pr = al_get(pmap, basek);
+        const auto pr = al_at(pmap, basek);
         const auto tb = al_if(al_truthy(pr), [&]() { return al_head(pr); }, [&]() { return al_at_c<3>(obj); });
         if (tlen > int64_t{0}) {
           return al_cons(tb, c0);
@@ -5958,14 +6095,14 @@ template <typename A = AlVal>
     const auto vlist = al_and(
       is_a64,
       [&]() -> AlVal {
-        return al_and(obj_vlists, [&]() -> AlVal { return al_get(obj_vlists, idx); });
+        return al_and(obj_vlists, [&]() -> AlVal { return al_at(obj_vlists, idx); });
       }
     );
     if (al_truthy(vlist)) {
       const auto [toff_v, c2] = xal_emit_a64_veneers(vlist, end_off, c1);
-      return xal_emit_texts_patched(al_tail(iobjs), toffs_map, toff_v, pmap, is_a64, obj_vlists, c2);
+      return xal_emit_texts_patched(al_tail(iobjs), toffs, toff_v, pmap, is_a64, obj_vlists, c2);
     } else {
-      return xal_emit_texts_patched(al_tail(iobjs), toffs_map, end_off, pmap, is_a64, obj_vlists, c1);
+      return xal_emit_texts_patched(al_tail(iobjs), toffs, end_off, pmap, is_a64, obj_vlists, c1);
     }
   }
 }
@@ -6043,7 +6180,7 @@ template <typename A = AlVal>
 }
 
 /// Assemble 8-byte-aligned patched .cdata sections into the ELF data segment chunk list.
-[[nodiscard]] std::tuple<AlVal, AlVal> xal_emit_cdatas_patched(std::vector<XalIdxobjpair> iobjs, int64_t cur_dlen, std::unordered_map<int64_t, AlVal> pmap, XalStrlist chunks) {
+[[nodiscard]] std::tuple<AlVal, AlVal> xal_emit_cdatas_patched(std::vector<XalIdxobjpair> iobjs, int64_t cur_dlen, std::vector<AlVal> pmap, XalStrlist chunks) {
   if (al_list_empty(iobjs)) {
     return std::make_tuple(cur_dlen, chunks);
   } else {
@@ -6051,8 +6188,8 @@ template <typename A = AlVal>
     const auto idx = al_head(pair);
     const auto obj = al_tail(pair);
     const auto basek = al_shl(idx, int64_t{3});
-    const auto c_only = al_get(pmap, al_fx_add(basek, int64_t{5}));
-    const auto pr = al_if(al_truthy(c_only), [&]() { return nullptr; }, [&]() { return al_get(pmap, basek); });
+    const auto c_only = al_at(pmap, al_fx_add(basek, int64_t{5}));
+    const auto pr = al_if(al_truthy(c_only), [&]() { return nullptr; }, [&]() { return al_at(pmap, basek); });
     const auto cb = [&]() -> AlVal {
       if (al_truthy(c_only)) {
         return c_only;
@@ -6433,7 +6570,7 @@ template <typename A = AlVal>
   } else {
     return xal_let_chain(
       nullptr,
-      (bind_ok(is_a64(arch_err), xal_detect_arch(objs)))(iobjs(xal_idx_list(objs, int64_t{0}, {})), fail_if(
+      (bind_ok(is_a64(arch_err), xal_detect_arch(objs)))(iobjs(xal_idx_list(objs, int64_t{0}, {})), n_objs(xal_list_len(objs)), fail_if(
         al_or(
           xal_check_dup_syms(iobjs),
           [&]() -> AlVal {
@@ -6455,43 +6592,45 @@ template <typename A = AlVal>
             );
           }
         )
-      ), tlay(xal_p1_layout_text(iobjs, al_truthy(is_a64), veneer_thresh)), fail_if(al_at_c<12>(tlay)), toffs_map(al_at_c<0>(tlay)), init_syms(al_at_c<1>(tlay)), init_off(al_at_c<2>(tlay)), sym_va1(al_at_c<4>(tlay)), rt_iobjs(al_at_c<5>(tlay)), nonrt_iobjs(al_at_c<6>(tlay)), obj_vmaps(al_at_c<7>(tlay)), obj_vlists(al_at_c<8>(tlay)), init_vmap(al_at_c<9>(tlay)), init_vlist(al_at_c<10>(tlay)), codeend(al_at_c<11>(tlay)), dataoff(al_if(al_truthy(is_a64), [&]() { return (al_fx_add(codeend, int64_t{65535}) & int64_t{-65536}); }, [&]() { return xal_page_align_4096(codeend); })), datavaddr(al_fx_add(int64_t{4194304}, dataoff)), a64_cfg(al_if(al_truthy(is_a64), [&]() { return std::vector<AlVal>{obj_vmaps, veneer_thresh}; }, [&]() { return nullptr; })), bind_ok(
-        d1(sym_va2, cva_map1, err2),
-        xal_p1_cdata(rt_iobjs, int64_t{0}, datavaddr, sym_va1, AlMap{})
+      ), tlay(xal_p1_layout_text(iobjs, al_truthy(is_a64), veneer_thresh)), fail_if(al_at_c<12>(tlay)), toffs(al_at_c<0>(tlay)), init_syms(al_at_c<1>(tlay)), init_off(al_at_c<2>(tlay)), sym_va1(al_at_c<4>(tlay)), rt_iobjs(al_at_c<5>(tlay)), nonrt_iobjs(al_at_c<6>(tlay)), obj_vmaps(al_at_c<7>(tlay)), obj_vlists(al_at_c<8>(tlay)), init_vmap(al_at_c<9>(tlay)), init_vlist(al_at_c<10>(tlay)), codeend(al_at_c<11>(tlay)), dataoff(al_if(al_truthy(is_a64), [&]() { return (al_fx_add(codeend, int64_t{65535}) & int64_t{-65536}); }, [&]() { return xal_page_align_4096(codeend); })), datavaddr(al_fx_add(int64_t{4194304}, dataoff)), a64_cfg(al_if(al_truthy(is_a64), [&]() { return std::vector<AlVal>{obj_vmaps, veneer_thresh}; }, [&]() { return nullptr; })), bind_ok(
+        d1(sym_va2, rt_cvas, err2),
+        xal_p1_cdata_rt(rt_iobjs, int64_t{0}, datavaddr, sym_va1)
       ), d1a(al_fx_add(d1, xal_align_pad(d1, int64_t{8}))), const_start_va(al_fx_add(datavaddr, d1a)), sv2b(al_put(al_put(sym_va2, "xa_user_globals_start", const_start_va), "xa_const_globals_start", const_start_va)), bind_ok(
-        d2(sym_va3, gva_map, err3),
+        d2(sym_va3, gva_vec, err3),
         xal_p1_gmdata_start(
           iobjs,
+          n_objs,
           std::vector<AlVal>{int64_t{4}, int64_t{8}, "GDATA_DEF"},
           d1a,
           datavaddr,
           sv2b
         )
       ), d2a(al_fx_add(d2, xal_align_pad(d2, int64_t{8}))), const_end_va(al_fx_add(datavaddr, d2a)), sv3b(al_put(al_put(sym_va3, "xa_const_globals_end", const_end_va), "xa_mut_globals_start", const_end_va)), bind_ok(
-        d3(sym_va4, mva_map, err4),
+        d3(sym_va4, mva_vec, err4),
         xal_p1_gmdata_start(
           iobjs,
+          n_objs,
           std::vector<AlVal>{int64_t{5}, int64_t{9}, "MDATA_DEF"},
           d2a,
           datavaddr,
           sv3b
         )
       ), d3a(al_fx_add(d3, xal_align_pad(d3, int64_t{8}))), mut_end_va(al_fx_add(datavaddr, d3a)), sv4b(al_put(al_put(sym_va4, "xa_mut_globals_end", mut_end_va), "xa_user_globals_end", mut_end_va)), bind_ok(
-        d4(sym_va5, cva_map, err5),
-        xal_p1_cdata(nonrt_iobjs, d3a, datavaddr, sv4b, cva_map1)
+        d4(sym_va5, cva_vec, err5),
+        xal_p1_cdata(nonrt_iobjs, d3a, datavaddr, sv4b, n_objs, rt_cvas)
       ), [&]() -> AlVal {
-        const auto [n_btbl, has_bt_ext, fast_bt_bytes] = xal_collect_btbl_fast(iobjs, cva_map, toffs_map, al_truthy(is_a64), obj_vlists);
+        const auto [n_btbl, has_bt_ext, fast_bt_bytes] = xal_collect_btbl_fast(iobjs, cva_vec, toffs, al_truthy(is_a64), obj_vlists);
         return nullptr;
       }(), has_btbl((n_btbl > int64_t{0})), [&]() -> AlVal {
-        const auto [n_exps, dups, has_ext, fast_exp_bytes] = xal_collect_exps_fast(iobjs, cva_map, al_truthy(has_btbl));
+        const auto [n_exps, dups, has_ext, fast_exp_bytes] = xal_collect_exps_fast(iobjs, cva_vec, al_truthy(has_btbl));
         return nullptr;
       }(), d4a(al_fx_add(d4, xal_align_pad(d4, int64_t{8}))), sv5b(al_put(sym_va5, "xa_exports_table", al_fx_add(datavaddr, d4a))), exp_tbl_bytes(al_fx_add(al_fx_mul(al_fx_add(n_exps, int64_t{1}), int64_t{24}), al_if(al_truthy(has_btbl), [&]() { return al_fx_mul(al_fx_add(n_btbl, int64_t{1}), int64_t{24}); }, [&]() { return int64_t{0}; }))), d5(al_fx_add(d4a, exp_tbl_bytes)), d5a(al_fx_add(d5, xal_align_pad(d5, int64_t{8}))), need_prof((!(al_truthy(al_get(sv5b, "xa_prof_table"))))), sv5c(al_if(al_truthy(need_prof), [&]() { return al_put(sv5b, "xa_prof_table", al_fx_add(datavaddr, d5a)); }, [&]() { return sv5b; })), datasz(al_if(al_truthy(need_prof), [&]() { return al_fx_add(d5a, int64_t{8}); }, [&]() { return d5a; })), bsspad(xal_align_pad(datasz, int64_t{8})), sym_va0(al_put(sv5c, "xa_bss_base", al_fx_add(datavaddr, al_fx_add(datasz, bsspad)))), dmemsz(al_fx_add(datasz, al_fx_add(bsspad, bss_size))), start_va(al_get(sym_va0, "_start")), fail_when(al_is_null(start_va), "Missing entry symbol '_start'"), [&]() -> AlVal {
-        const auto [vas_map0, mm1, mr1, miss_iobjs] = xal_resolve_all_objs(iobjs, sym_va0);
+        const auto [vas_vec0, mm1, mr1, miss_iobjs] = xal_resolve_all_objs(iobjs, n_objs, sym_va0);
         return nullptr;
       }(), [&]() -> AlVal {
         const auto [mm1e0, mr1e0] = [&]() -> std::tuple<AlVal, AlVal> {
           if (al_truthy(has_ext)) {
-            return xal_collect_ext_exp_all(iobjs, cva_map, sym_va0, mm1, mr1);
+            return xal_collect_ext_exp_all(iobjs, cva_vec, sym_va0, mm1, mr1);
           } else {
             return std::make_tuple(mm1, mr1);
           }
@@ -6500,18 +6639,18 @@ template <typename A = AlVal>
       }(), [&]() -> AlVal {
         const auto [mm1e, mr1e] = [&]() -> std::tuple<AlVal, AlVal> {
           if (al_truthy(has_bt_ext)) {
-            return xal_collect_ext_btbl_all(iobjs, cva_map, sym_va0, mm1e0, mr1e0);
+            return xal_collect_ext_btbl_all(iobjs, cva_vec, sym_va0, mm1e0, mr1e0);
           } else {
             return std::make_tuple(mm1e0, mr1e0);
           }
         }();
         return nullptr;
-      }(), need_lazy(((!al_is_null(mr1e)) && xal_has_xclo_sym(mr1e))), sym_va(al_if(al_truthy(need_lazy), [&]() { return xal_resolve_lazy_xclo(iobjs, cva_map, mm1e, sym_va0); }, [&]() { return sym_va0; })), [&]() -> AlVal {
-        const auto [vas_map, mm2, mr2] = [&]() -> std::tuple<AlVal, AlVal, AlVal> {
+      }(), need_lazy(((!al_is_null(mr1e)) && xal_has_xclo_sym(mr1e))), sym_va(al_if(al_truthy(need_lazy), [&]() { return xal_resolve_lazy_xclo(iobjs, cva_vec, mm1e, sym_va0); }, [&]() { return sym_va0; })), [&]() -> AlVal {
+        const auto [vas_vec, mm2, mr2] = [&]() -> std::tuple<AlVal, AlVal, AlVal> {
           if (al_truthy(need_lazy)) {
-            return xal_reresolve_missed_objs(miss_iobjs, sym_va, vas_map0, AlMap{}, nullptr);
+            return xal_reresolve_missed_objs(miss_iobjs, sym_va, vas_vec0, AlMap{}, nullptr);
           } else {
-            return std::make_tuple(vas_map0, mm1, mr1);
+            return std::make_tuple(vas_vec0, mm1, mr1);
           }
         }();
         return nullptr;
@@ -6525,7 +6664,7 @@ template <typename A = AlVal>
           } else {
             return xal_build_exps_slow(
               iobjs,
-              std::vector<AlVal>{cva_map, dups, has_btbl},
+              std::vector<AlVal>{cva_vec, dups, has_btbl},
               sym_va,
               mm3,
               mr3
@@ -6542,7 +6681,7 @@ template <typename A = AlVal>
           } else {
             return xal_build_btbl_slow(
               iobjs,
-              std::vector<AlVal>{cva_map, toffs_map, is_a64, obj_vlists},
+              std::vector<AlVal>{cva_vec, toffs, is_a64, obj_vlists},
               sym_va,
               mm4a,
               mr4a
@@ -6553,16 +6692,16 @@ template <typename A = AlVal>
       }(), fail_when(mr4, xal_format_missing(al_reverse(mr4))), elf_tables(al_cons(pub_exp_bytes, bt_bytes)), pjobs(
         xal_build_patch_jobs(
           iobjs,
-          toffs_map,
-          gva_map,
-          mva_map,
-          cva_map,
-          vas_map,
+          toffs,
+          gva_vec,
+          mva_vec,
+          cva_vec,
+          vas_vec,
           workers,
           a64_cfg,
           nullptr
         )
-      ), bind_ok(pmap(perr), xal_run_patch_jobs(pjobs, workers))),
+      ), bind_ok(pmap(perr), xal_run_patch_jobs(pjobs, n_objs, workers))),
       xal_link_emit_elf64(
         std::vector<AlVal>{
           start_va,
@@ -6572,7 +6711,7 @@ template <typename A = AlVal>
           datasz,
           dmemsz,
           iobjs,
-          toffs_map,
+          toffs,
           pmap,
           init_off,
           init_syms,

@@ -1,6 +1,7 @@
-# [Alien pure view (python) | 168 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 173 fns, 0 structs | 0 effectful]
 # effects: pmap=2
 from __future__ import annotations
+from collections.abc import Sequence
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -43,6 +44,7 @@ def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
 def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vectors/lists by element count
     return 0 if v is None else (len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v))
+def al_vec_ref(v, i): return v[i]  # negative i counts from the end; out of range is an error
 def al_map_get_or(m, k, d):  # preserves nil values when key is present
     if not isinstance(m, dict): raise TypeError("map-get-or: expected map")
     return m[k] if k in m else d
@@ -530,7 +532,7 @@ def xan_k_poly_lin_loop(v, cs, pmap, acc):
             return xan_k_poly_lin_loop(v, tail(cs), pmap, xan_poly_add(acc, term, None))
 
 # Zero-trust kernel replayer verifying acyclic lin-def and mul-def polynomial substitutions against the CG bank.
-def xan_k_poly_replay_defs(steps, bank, bank_n, terms, pmap):
+def xan_k_poly_replay_defs(steps, bank: Sequence[Any], bank_n, terms, pmap):
     if (steps is None):
         return cons(True, pmap)
     else:
@@ -551,8 +553,8 @@ def xan_k_poly_replay_defs(steps, bank, bank_n, terms, pmap):
                 (i2 >= bank_n)):
                 return cons(None, None)
             else:
-                l1 = bank.get(i1)
-                l2 = bank.get(i2)
+                l1 = al_at(bank, i1)
+                l2 = al_at(bank, i2)
                 s = xan_lin_add(l1, l2)
                 if (al_num_eq(head(s), 0) and (tail(s) is None) and al_num_eq(xan_lin_coeff(tail(l1), v), 1)):
                     pv = xan_k_poly_of_lin_rhs(v, head(l1), tail(l1), pmap)
@@ -584,7 +586,7 @@ def xan_k_poly_replay_defs(steps, bank, bank_n, terms, pmap):
             return cons(None, None)
 
 # Zero-trust kernel check proving v1 = v2 via replayed linear and multiplicative polynomial definitions.
-def xan_k_check_poly_def_eq(bank, bank_n, terms, v1, v2, def_steps):
+def xan_k_check_poly_def_eq(bank: Sequence[Any], bank_n, terms, v1, v2, def_steps):
     if ((not al_truthy(xan_term_is_int_p(v1, terms))) or
         (not al_truthy(xan_term_is_int_p(v2, terms))) or
         (not al_truthy(xan_proper_list_p(def_steps)))):
@@ -919,15 +921,16 @@ def xan_k_check_teq(hyps_le, hyps_teq, terms, pf, t1, t2, depth):
             return None
 
 # Kernel CG Bank Loader & Step Replayer
-# Load initial linear inequality hypotheses into the kernel's 0-indexed CG proof bank.
-def xan_k_load_bank(hyps, idx, bank):
+# Load initial linear inequality hypotheses into the kernel's 0-indexed flat `!vec` CG proof bank.
+# !unique: bank: !vec, -> !vec
+def xan_k_load_bank(hyps, idx: int, bank: list[Any]) -> list[Any]:
     if (hyps is None):
-        return cons(idx, bank)
+        return bank
     else:
-        return xan_k_load_bank(tail(hyps), al_wrap((idx + 1)), map_put(bank, idx, head(hyps)))
+        return xan_k_load_bank(tail(hyps), al_wrap((idx + 1)), vec_set(bank, idx, head(hyps)))
 
 # Kernel check computing a strictly positive-weight Farkas linear combination of existing bank inequalities.
-def xan_k_eval_comb(wlist, bank, bank_n, acc):
+def xan_k_eval_comb(wlist, bank: Sequence[Any], bank_n, acc):
     if (wlist is None):
         return cons(True, acc)
     elif (not pairp(wlist)):
@@ -942,7 +945,7 @@ def xan_k_eval_comb(wlist, bank, bank_n, acc):
             (tail(p) > 0))):
             return cons(None, None)
         else:
-            scaled = xan_lin_scale(bank.get(head(p)), tail(p))
+            scaled = xan_lin_scale(al_at(bank, head(p)), tail(p))
             return xan_k_eval_comb(tail(wlist), bank, bank_n, xan_lin_add(acc, scaled))
 
 # Check if inequality is strictly single-variable s*x_v + k <= 0 with s in {1, -1}
@@ -958,7 +961,7 @@ def xan_k_extract_unit_bound(lin, expected_v):
         return None
 
 # Kernel McCormick step: re-derive the bilinear envelope for mv = va*vb from two unit bounds in the bank (nil rejects).
-def xan_k_cg_mccormick(st, bank, bank_n, terms):
+def xan_k_cg_mccormick(st, bank: Sequence[Any], bank_n, terms):
     mv = nth(1, st)
     i1 = nth(2, st)
     i2 = nth(3, st)
@@ -981,8 +984,8 @@ def xan_k_cg_mccormick(st, bank, bank_n, terms):
             if (not (al_truthy(xan_term_is_int_p(va, terms)) and al_truthy(xan_term_is_int_p(vb, terms)))):
                 return None
             else:
-                b1 = xan_k_extract_unit_bound(bank.get(i1), va)
-                b2 = xan_k_extract_unit_bound(bank.get(i2), vb)
+                b1 = xan_k_extract_unit_bound(al_at(bank, i1), va)
+                b2 = xan_k_extract_unit_bound(al_at(bank, i2), vb)
                 if ((b1 is None) or (b2 is None)):
                     return None
                 else:
@@ -996,7 +999,7 @@ def xan_k_cg_mccormick(st, bank, bank_n, terms):
                     return xan_lin_add(l2, xan_lin_var_c(vb, (0 - (s2 * k1))))
 
 # Kernel mul-const step: (mul-const mvar which-arg idx-le idx-ge side) pins one factor to c by two opposite unit bounds.
-def xan_k_cg_mul_const(st, bank, bank_n, terms):
+def xan_k_cg_mul_const(st, bank: Sequence[Any], bank_n, terms):
     mv = nth(1, st)
     wa = nth(2, st)
     i1 = nth(3, st)
@@ -1027,8 +1030,8 @@ def xan_k_cg_mul_const(st, bank, bank_n, terms):
             else:
                 vc = (va if al_num_eq(wa, 0) else vb)
                 vo = (vb if al_num_eq(wa, 0) else va)
-                b1 = xan_k_extract_unit_bound(bank.get(i1), vc)
-                b2 = xan_k_extract_unit_bound(bank.get(i2), vc)
+                b1 = xan_k_extract_unit_bound(al_at(bank, i1), vc)
+                b2 = xan_k_extract_unit_bound(al_at(bank, i2), vc)
                 if ((not (b1 is None)) and
                     (not (b2 is None)) and
                     al_num_eq(head(b1), 1) and
@@ -1126,7 +1129,7 @@ def xan_k_cg_fmod_c(st, terms):
                     return xan_lin_add(xan_lin_var_c(rv, -1), xan_lin_const((d + 1)))
 
 # Kernel fdiv-var step: (fdiv-var qv rv pv idx-sign which) floor division by a sign-bounded variable divisor.
-def xan_k_cg_fdiv_var(st, bank, bank_n, terms):
+def xan_k_cg_fdiv_var(st, bank: Sequence[Any], bank_n, terms):
     qv = nth(1, st)
     rv = nth(2, st)
     pv = nth(3, st)
@@ -1162,7 +1165,7 @@ def xan_k_cg_fdiv_var(st, bank, bank_n, terms):
         else:
             va = al_at(tq, 1)
             vd = al_at(tq, 2)
-            sb = xan_k_extract_unit_bound(bank.get(isign), vd)
+            sb = xan_k_extract_unit_bound(al_at(bank, isign), vd)
             is_pos = (
                 al_bool((not (sb is None))) and
                 (al_bool(al_num_eq(head(sb), -1)) and al_bool((tail(sb) >= 1)))
@@ -1186,7 +1189,7 @@ def xan_k_cg_fdiv_var(st, bank, bank_n, terms):
                     return xan_lin_lt(vd, rv)
 
 # Kernel poly-eq / teq-le steps: an equality v1 = v2 justified by polynomial definitions or a term-equality proof.
-def xan_k_cg_eq_step(st, tag, bank, bank_n, hyps_le, hyps_teq, terms, depth):
+def xan_k_cg_eq_step(st, tag, bank: Sequence[Any], bank_n, hyps_le, hyps_teq, terms, depth):
     v1 = nth(1, st)
     v2 = nth(2, st)
     pf = nth(3, st)
@@ -1218,7 +1221,7 @@ def xan_k_cg_eq_step(st, tag, bank, bank_n, hyps_le, hyps_teq, terms, depth):
         return None
 
 # Derive the linear fact of one certificate step against the current bank, or nil when the kernel rejects it.
-def xan_k_cg_step(st, bank, bank_n, hyps_le, hyps_teq, terms, depth):
+def xan_k_cg_step(st, bank: Sequence[Any], bank_n, hyps_le, hyps_teq, terms, depth):
     tag = (head(st) if (pairp(st) and al_truthy(xan_proper_list_p(st))) else None)
     n = (xan_proper_list_len(st) if (pairp(st) and al_truthy(xan_proper_list_p(st))) else 0)
     if (al_eq(tag, sym("comb")) and
@@ -1236,7 +1239,7 @@ def xan_k_cg_step(st, bank, bank_n, hyps_le, hyps_teq, terms, depth):
         if (not (numberp(idx) and numberp(d) and (idx >= 0) and (idx < bank_n) and (d > 0))):
             return None
         else:
-            return xan_lin_cg_div(bank.get(idx), d)
+            return xan_lin_cg_div(al_at(bank, idx), d)
     elif (al_eq(tag, sym("mccormick")) and al_num_eq(n, 4)):
         return xan_k_cg_mccormick(st, bank, bank_n, terms)
     elif (al_eq(tag, sym("mul-const")) and al_num_eq(n, 6)):
@@ -1254,18 +1257,19 @@ def xan_k_cg_step(st, bank, bank_n, hyps_le, hyps_teq, terms, depth):
     else:
         return None
 
-# Zero-trust kernel step replayer verifying comb, div, mccormick, mul-const, mul-sq, fdiv/fmod, poly-eq, and teq-le deductions.
-def xan_k_replay_cg(steps, bank, bank_n, hyps_le, hyps_teq, terms, depth):
+# Zero-trust kernel step replayer verifying CG deductions in place on a flat `!vec` bank and checking `cidx`.
+# !unique: bank: !vec
+def xan_k_replay_cg(steps, bank: list[Any], bank_n: int, hyps_le, hyps_teq, terms, depth, cidx) -> bool:
     if (steps is None):
-        return cons(True, cons(bank_n, bank))
+        return ((xan_lin_is_contra_p(al_at(bank, cidx)) if (cidx < bank_n) else None) if (cidx >= 0) else None)
     elif (not pairp(steps)):
-        return cons(None, None)
+        return None
     else:
         res = xan_k_cg_step(head(steps), bank, bank_n, hyps_le, hyps_teq, terms, depth)
         if (res is None):
-            return cons(None, None)
+            return None
         else:
-            return xan_k_replay_cg(tail(steps), map_put(bank, bank_n, res), al_wrap((bank_n + 1)), hyps_le, hyps_teq, terms, depth)
+            return xan_k_replay_cg(tail(steps), vec_set(bank, bank_n, res), al_wrap((bank_n + 1)), hyps_le, hyps_teq, terms, depth, cidx)
 
 # Index the immutable hypothesis list directly for the sparse, no-derivation proof path.
 # local
@@ -1331,13 +1335,14 @@ def xan_k_check_refutation(hyps_le, hyps_teq, hyps_tne, terms, cert, depth):
                     else None
                 )
             else:
-                loaded = xan_k_load_bank(hyps_le, 0, {})
-                rr = xan_k_replay_cg(steps, tail(loaded), head(loaded), hyps_le, hyps_teq, terms, depth)
-                return (
-                    (xan_lin_is_contra_p(tail(tail(rr)).get(cidx)) if (cidx < head(tail(rr))) else None)
-                    if al_truthy(head(rr))
-                    else None
-                )
+                nh = xan_proper_list_len(hyps_le)
+                ns = xan_proper_list_len(steps)
+                tot = al_wrap((nh + ns))
+                if (cidx >= tot):
+                    return None
+                else:
+                    b0: list[Any] = xan_k_load_bank(hyps_le, 0, ([None] * tot))  # !unique
+                    return xan_k_replay_cg(steps, b0, nh, hyps_le, hyps_teq, terms, depth, cidx)
         elif (al_eq(tag, sym("split")) and al_num_eq(xan_proper_list_len(cert), 5)):
             lexpr = nth(1, cert)
             k = nth(2, cert)
@@ -1390,39 +1395,68 @@ def xan_k_check_refutation(hyps_le, hyps_teq, hyps_tne, terms, cert, depth):
         else:
             return None
 
-# Append a directed equality-proof edge to one node's adjacency list in the CC proof graph.
-def xan_s_adj_add_one(adj, a, b, pf):
-    return map_put(adj, a, cons(cons(b, pf), adj.get(a)))
+# Push `n` `nil` slots onto persistent vector `pv` for dense adjacency initialization or growth.
+# local
+def xan_s_pvec_fill_nil(n: int, pv: list[Any]) -> list[Any]:
+    if (n <= 0):
+        return pv
+    else:
+        return xan_s_pvec_fill_nil(al_wrap((n - 1)), pvec_push(pv, None))
+
+# Construct an empty dense CC proof graph with capacity `cap` (materializing its `pvec` on first edge).
+# local
+def xan_s_adj_empty(cap: int) -> list[Any]:
+    return [cap, None, None]
+
+# Read the incident equality-proof edge list of node `u` in `adj` (nil when absent or empty).
+# local
+def xan_s_adj_edges(adj: list[Any], u: int) -> list[Any]:
+    pv = al_at(adj, 2)
+    if ((pv is None) or (u < 0) or (u >= al_at(adj, 0))):
+        return None
+    else:
+        return pvec_ref(pv, u)
+
+# Append a directed equality-proof edge to one node's adjacency list in the dense CC proof graph.
+def xan_s_adj_add_one(adj: list[Any], a: int, b: int, pf) -> list[Any]:
+    cap0 = al_at(adj, 0)
+    cap = (al_wrap((a + 1)) if (a >= cap0) else cap0)
+    pv0 = al_at(adj, 2)
+    pv1 = (xan_s_pvec_fill_nil(cap, pvec_empty()) if (pv0 is None) else (xan_s_pvec_fill_nil(al_wrap((cap - cap0)), pv0) if (cap > cap0) else pv0))
+    old = pvec_ref(pv1, a)
+    act = (cons(a, al_at(adj, 1)) if (old is None) else al_at(adj, 1))
+    return [cap, act, pvec_set(pv1, a, cons(cons(b, pf), old))]
 
 # Insert a bidirectional equality proof edge (forward and sym) into the CC proof graph.
-def xan_s_adj_add(adj, a, b, pf):
+def xan_s_adj_add(adj: list[Any], a: int, b: int, pf) -> list[Any]:
     if al_num_eq(a, b):
         return adj
     else:
         return xan_s_adj_add_one(xan_s_adj_add_one(adj, a, b, pf), b, a, [sym("sym"), pf])
 
 # Seed the congruence-closure proof graph with all path term-equality hypotheses.
-def xan_s_cc_init_hyps(hyps_teq, adj):
+def xan_s_cc_init_hyps(hyps_teq, adj: list[Any]) -> list[Any]:
     if (hyps_teq is None):
         return adj
     else:
         p = head(hyps_teq)
         return xan_s_cc_init_hyps(tail(hyps_teq), xan_s_adj_add(adj, head(p), tail(p), [sym("hyp")]))
 
-# O(1) amortized two-stack BFS shortest path from src to dst in adj -> proof or nil
-def xan_s_cc_bfs_step(edges, cur: int, pf, qfront, qback, dst: int, adj, visited: XanIntuset):
+# O(1) amortized two-stack BFS shortest path from src to dst in dense `pv` with flat `!u8-vec` visited -> proof or nil.
+# !unique: visited: !u8-vec
+def xan_s_cc_bfs_step(edges, cur: int, pf, qfront, qback, dst: int, pv, visited: list[int]):
     if (not (edges is None)):
         e = head(edges)
         nxt = head(e)
         epf = tail(e)
-        if (nxt in visited):
-            return xan_s_cc_bfs_step(tail(edges), cur, pf, qfront, qback, dst, adj, visited)
+        if al_num_eq(al_vec_ref(visited, nxt), 1):
+            return xan_s_cc_bfs_step(tail(edges), cur, pf, qfront, qback, dst, pv, visited)
         else:
             npf = (epf if al_eq(head(pf), sym("refl")) else [sym("trans"), cur, pf, epf])
             if al_num_eq(nxt, dst):
                 return npf
             else:
-                return xan_s_cc_bfs_step(tail(edges), cur, pf, qfront, cons(cons(nxt, npf), qback), dst, adj, map_put(visited, nxt, True))
+                return xan_s_cc_bfs_step(tail(edges), cur, pf, qfront, cons(cons(nxt, npf), qback), dst, pv, u8_vec_set(visited, nxt, 1))
     elif (not (qfront is None)):
         item = head(qfront)
         ncur = head(item)
@@ -1430,7 +1464,7 @@ def xan_s_cc_bfs_step(edges, cur: int, pf, qfront, qback, dst: int, adj, visited
         if al_num_eq(ncur, dst):
             return npf
         else:
-            return xan_s_cc_bfs_step(adj.get(ncur), ncur, npf, tail(qfront), qback, dst, adj, visited)
+            return xan_s_cc_bfs_step(pvec_ref(pv, ncur), ncur, npf, tail(qfront), qback, dst, pv, visited)
     elif (not (qback is None)):
         nf = reverse(qback)
         item = head(nf)
@@ -1439,19 +1473,22 @@ def xan_s_cc_bfs_step(edges, cur: int, pf, qfront, qback, dst: int, adj, visited
         if al_num_eq(ncur, dst):
             return npf
         else:
-            return xan_s_cc_bfs_step(adj.get(ncur), ncur, npf, tail(nf), None, dst, adj, visited)
+            return xan_s_cc_bfs_step(pvec_ref(pv, ncur), ncur, npf, tail(nf), None, dst, pv, visited)
     else:
         return None
 
 # Query the CC proof graph for a shortest certified term-equality proof between two term IDs.
-def xan_s_cc_find_proof(adj, src, dst):
+def xan_s_cc_find_proof(adj: list[Any], src: int, dst: int):
     if al_num_eq(src, dst):
         return [sym("refl"), src]
-    elif (al_num_eq(al_len(adj), 0) or (adj.get(src) is None) or (adj.get(dst) is None)):
+    elif ((al_at(adj, 1) is None) or
+        (xan_s_adj_edges(adj, src) is None) or
+        (xan_s_adj_edges(adj, dst) is None)):
         return None
     else:
-        v0: XanIntuset = map_put({}, src, True)
-        return xan_s_cc_bfs_step(adj.get(src), src, [sym("refl"), src], None, None, dst, adj, v0)
+        pv = al_at(adj, 2)
+        v0: list[int] = u8_vec_set(([0] * (al_at(adj, 0))), src, 1)  # !unique
+        return xan_s_cc_bfs_step(pvec_ref(pv, src), src, [sym("refl"), src], None, None, dst, pv, v0)
 
 # Add struct-proj edges directly from terms table
 def xan_s_cc_add_struct_projs(tids, terms, adj):
@@ -1602,71 +1639,143 @@ def xan_s_cc_check_tne(hyps_tne, adj):
         else:
             return xan_s_cc_check_tne(tail(hyps_tne), adj)
 
-# Search for a CC equality proof between one term and any later semantically disjoint term.
-def xan_s_cc_check_disjoint_inner(id1, rest, terms, adj):
-    if (rest is None):
+# Classify a term ID into its exact disjointness bucket (`0`=ctor, `1`=bool-lit, `2`=str lit, `3`=sym lit) or nil.
+# local
+def xan_s_disjoint_tag(id, terms):
+    if (not (id in terms)):
         return None
     else:
-        id2 = head(rest)
-        if al_truthy(xan_terms_disjoint_p(id1, id2, terms)):
-            pf = xan_s_cc_find_proof(adj, id1, id2)
-            if (not (pf is None)):
-                return [sym("ctor-disjoint"), id1, id2, pf]
+        d = terms.get(id)
+        if (not al_eq(al_at(d, 0), sym("app"))):
+            return None
+        else:
+            op = al_at(d, 1)
+            if (not pairp(op)):
+                return None
             else:
-                return xan_s_cc_check_disjoint_inner(id1, tail(rest), terms, adj)
+                hd = head(op)
+                if al_eq(hd, sym("ctor")):
+                    return cons(0, tail(op))
+                elif al_eq(hd, sym("bool-lit")):
+                    return cons(1, tail(op))
+                elif al_eq(hd, sym("lit")):
+                    k = al_at(d, 3)
+                    if al_eq(k, sym("str")):
+                        return cons(2, tail(op))
+                    elif al_eq(k, sym("sym")):
+                        return cons(3, tail(op))
+                    else:
+                        return None
+                else:
+                    return None
+
+# Record node `u` into the 4-bucket component summary `seen`; returns `(conflict-id . seen2)` (`-1` if no conflict).
+# local
+def xan_s_disjoint_record(u: int, terms, seen: list[Any]) -> tuple[int, list[Any]]:
+    tg = xan_s_disjoint_tag(u, terms)
+    if (tg is None):
+        return cons(-1, seen)
+    else:
+        k = head(tg)
+        val = tail(tg)
+        hit = al_at(seen, k)
+        if (hit is None):
+            return cons(-1, vec_set(seen, k, cons(u, val)))
+        elif al_truthy((al_bool((not al_eq(tail(hit), val))) if (k <= 1) else al_bool((not al_equal(tail(hit), val))))):
+            return cons(head(hit), seen)
         else:
-            return xan_s_cc_check_disjoint_inner(id1, tail(rest), terms, adj)
+            return cons(-1, seen)
 
-# Check all pairs in a term list for disjoint-constructor/constant conflicts connected in the congruence graph.
-def xan_s_cc_check_disjoint_list(tids, terms, adj):
-    if ((tids is None) or (tail(tids) is None)):
-        return None
-    else:
-        r = xan_s_cc_check_disjoint_inner(head(tids), tail(tids), terms, adj)
-        if (not (r is None)):
-            return r
+# Single-pass O(V+E) spanning-forest BFS detecting any semantically disjoint pair within a connected CC component.
+# local
+# !unique: visited: !u8-vec
+def xan_s_cc_disjoint_forest(nodes, edges, qf, qb, seen, terms, pv, visited: list[int]):
+    if (not (edges is None)):
+        nxt = head(head(edges))
+        if al_num_eq(al_vec_ref(visited, nxt), 1):
+            return xan_s_cc_disjoint_forest(nodes, tail(edges), qf, qb, seen, terms, pv, visited)
         else:
-            return xan_s_cc_check_disjoint_list(tail(tids), terms, adj)
-
-# Scan all term pairs for a CC equality between distinct constructors/literals, emitting 'ctor-disjoint.
-def xan_s_cc_check_disjoint(tids, terms, adj):
-    if al_num_eq(al_len(adj), 0):
-        return None
-    else:
-        return xan_s_cc_check_disjoint_list(map_keys(adj), terms, adj)
-
-# Collect connected int pairs from CC to bridge into LIA
-def xan_s_cc_collect_int_eqs_inner(id1, rest, terms, adj, acc):
-    if (rest is None):
-        return acc
-    else:
-        id2 = head(rest)
-        if al_truthy(xan_term_is_int_p(id2, terms)):
-            pf = xan_s_cc_find_proof(adj, id1, id2)
-            if (not (pf is None)):
-                return xan_s_cc_collect_int_eqs_inner(id1, tail(rest), terms, adj, cons([id1, id2, pf], acc))
+            rec = xan_s_disjoint_record(nxt, terms, seen)
+            if (head(rec) >= 0):
+                return cons(head(rec), nxt)
             else:
-                return xan_s_cc_collect_int_eqs_inner(id1, tail(rest), terms, adj, acc)
+                return xan_s_cc_disjoint_forest(nodes, tail(edges), qf, cons(nxt, qb), tail(rec), terms, pv, u8_vec_set(visited, nxt, 1))
+    elif (not (qf is None)):
+        return xan_s_cc_disjoint_forest(nodes, pvec_ref(pv, head(qf)), tail(qf), qb, seen, terms, pv, visited)
+    elif (not (qb is None)):
+        nf = reverse(qb)
+        return xan_s_cc_disjoint_forest(nodes, pvec_ref(pv, head(nf)), tail(nf), None, seen, terms, pv, visited)
+    elif (not (nodes is None)):
+        r = head(nodes)
+        if al_num_eq(al_vec_ref(visited, r), 1):
+            return xan_s_cc_disjoint_forest(tail(nodes), None, None, None, None, terms, pv, visited)
         else:
-            return xan_s_cc_collect_int_eqs_inner(id1, tail(rest), terms, adj, acc)
+            tg = xan_s_disjoint_tag(r, terms)
+            if (tg is None):
+                return xan_s_cc_disjoint_forest(tail(nodes), None, None, None, None, terms, pv, visited)
+            else:
+                s0 = vec_set(([None] * 4), head(tg), cons(r, tail(tg)))
+                return xan_s_cc_disjoint_forest(tail(nodes), pvec_ref(pv, r), None, None, s0, terms, pv, u8_vec_set(visited, r, 1))
+    else:
+        return None
 
-# Collect integer-typed term pairs made equal by congruence closure for Nelson-Oppen propagation into the LIA solver.
-def xan_s_cc_collect_int_eqs_list(tids, terms, adj, acc):
-    if ((tids is None) or (tail(tids) is None)):
+# Scan all connected CC components in O(V+E) for distinct constructors/literals, emitting 'ctor-disjoint on first conflict.
+def xan_s_cc_check_disjoint(tids, terms, adj: list[Any]):
+    act = al_at(adj, 1)
+    if (act is None):
+        return None
+    else:
+        hit = xan_s_cc_disjoint_forest(act, None, None, None, None, terms, al_at(adj, 2), ([0] * (al_at(adj, 0))))
+        if (hit is None):
+            return None
+        else:
+            pf = xan_s_cc_find_proof(adj, head(hit), tail(hit))
+            if (pf is None):
+                return None
+            else:
+                return [sym("ctor-disjoint"), head(hit), tail(hit), pf]
+
+# Single-pass O(V+E) spanning-forest BFS emitting spanning-star CC equalities between integer terms per component.
+# local
+# !unique: visited: !u8-vec
+def xan_s_cc_int_eqs_forest(nodes, root: int, edges, cur: int, pf, qf, qb, terms, pv, visited: list[int], acc):
+    if (not (edges is None)):
+        e = head(edges)
+        nxt = head(e)
+        epf = tail(e)
+        if al_num_eq(al_vec_ref(visited, nxt), 1):
+            return xan_s_cc_int_eqs_forest(nodes, root, tail(edges), cur, pf, qf, qb, terms, pv, visited, acc)
+        else:
+            npf = (epf if al_eq(head(pf), sym("refl")) else [sym("trans"), cur, pf, epf])
+            nacc = (cons([root, nxt, npf], acc) if al_truthy(xan_term_is_int_p(nxt, terms)) else acc)
+            return xan_s_cc_int_eqs_forest(nodes, root, tail(edges), cur, pf, qf, cons(cons(nxt, npf), qb), terms, pv, u8_vec_set(visited, nxt, 1), nacc)
+    elif (not (qf is None)):
+        it = head(qf)
+        ncur = head(it)
+        npf = tail(it)
+        return xan_s_cc_int_eqs_forest(nodes, root, pvec_ref(pv, ncur), ncur, npf, tail(qf), qb, terms, pv, visited, acc)
+    elif (not (qb is None)):
+        nf = reverse(qb)
+        it = head(nf)
+        ncur = head(it)
+        npf = tail(it)
+        return xan_s_cc_int_eqs_forest(nodes, root, pvec_ref(pv, ncur), ncur, npf, tail(nf), None, terms, pv, visited, acc)
+    elif (not (nodes is None)):
+        r = head(nodes)
+        if (al_num_eq(al_vec_ref(visited, r), 1) or (not al_truthy(xan_term_is_int_p(r, terms)))):
+            return xan_s_cc_int_eqs_forest(tail(nodes), root, None, cur, pf, None, None, terms, pv, visited, acc)
+        else:
+            return xan_s_cc_int_eqs_forest(tail(nodes), r, pvec_ref(pv, r), r, [sym("refl"), r], None, None, terms, pv, u8_vec_set(visited, r, 1), acc)
+    else:
+        return acc
+
+# Harvest CC-proved spanning-star equalities between integer-typed terms in O(V+E) to bridge into the LIA solver.
+def xan_s_cc_collect_int_eqs(tids, terms, adj: list[Any], acc):
+    act = al_at(adj, 1)
+    if (act is None):
         return acc
     else:
-        id1 = head(tids)
-        if al_truthy(xan_term_is_int_p(id1, terms)):
-            return xan_s_cc_collect_int_eqs_list(tail(tids), terms, adj, xan_s_cc_collect_int_eqs_inner(id1, tail(tids), terms, adj, acc))
-        else:
-            return xan_s_cc_collect_int_eqs_list(tail(tids), terms, adj, acc)
-
-# Harvest all CC-proved equalities between integer-typed terms to bridge into the LIA solver.
-def xan_s_cc_collect_int_eqs(tids, terms, adj, acc):
-    if al_num_eq(al_len(adj), 0):
-        return acc
-    else:
-        return xan_s_cc_collect_int_eqs_list(map_keys(adj), terms, adj, acc)
+        return xan_s_cc_int_eqs_forest(act, 0, None, 0, None, None, None, terms, al_at(adj, 2), ([0] * (al_at(adj, 0))), acc)
 
 # Solver state: (vec mixes bank-n steps-rev active step-limit)
 # The solver never reads bank rows back (live rows travel in `active` as (idx . lin), and the kernel rebuilds its
@@ -2361,13 +2470,22 @@ def xan_s_find_unit_eq(eqs, nl_vars):
         else:
             return xan_s_find_unit_eq(tail(eqs), nl_vars)
 
+# Return true when dense term ID `v` is flagged as participating in a nonlinear term inside `nlv`.
+# local
+def xan_s_nl_var_p(v: int, nlv: list[int]) -> bool:
+    return (
+        al_bool((v >= 0)) and
+        (al_bool((v < al_len(nlv))) and al_bool(al_num_eq(al_vec_ref(nlv, v), 1)))
+    )
+
 # Select the largest-ID non-NL variable with coefficient +/-1 for Gaussian unit-equality elimination.
-def xan_s_pick_unit_var(cs, nl_vars, best):
+def xan_s_pick_unit_var(cs, nl_vars: list[int], best):
     if (cs is None):
         return best
     else:
         p = head(cs)
-        if ((al_num_eq(tail(p), 1) or al_num_eq(tail(p), -1)) and (not (head(p) in nl_vars))):
+        if ((al_num_eq(tail(p), 1) or al_num_eq(tail(p), -1)) and
+            (not al_truthy(xan_s_nl_var_p(head(p), nl_vars)))):
             if ((best is None) or (head(p) > head(best))):
                 return xan_s_pick_unit_var(tail(cs), nl_vars, p)
             else:
@@ -2713,9 +2831,19 @@ def xan_s_backsub_int(trace, asgn):
             else:
                 return cons(sym("gap"), cons(v, ihi))
 
-# Single-pass classification of nonlinear terms:
+# Mark term ID `i` in a dense `!u8-vec` membership bitmap if `i` lies in bounds.
+# local
+# !unique: v: !u8-vec, -> !u8-vec
+def xan_s_u8_mark(v: list[int], i: int) -> list[int]:
+    if ((i >= 0) and (i < al_len(v))):
+        return u8_vec_set(v, i, 1)
+    else:
+        return v
+
+# Single-pass classification of nonlinear terms using a dense `!u8-vec` bitmap for `nl-vars`:
 # (vec static-nl-tids dyn-nl-tids has-mul nl-vars)
-def xan_s_classify_nl_loop(tids: XanIntlist, terms: dict[int, Any], snl: XanIntlist, dnl: XanIntlist, has_mul: bool, nlv: XanIntuset) -> list[Any]:
+# !unique: nlv: !u8-vec
+def xan_s_classify_nl_loop(tids: XanIntlist, terms: dict[int, Any], snl: XanIntlist, dnl: XanIntlist, has_mul: bool, nlv: list[int]) -> list[Any]:
     if (tids is None):
         return [reverse(snl), reverse(dnl), has_mul, nlv]
     else:
@@ -2726,19 +2854,19 @@ def xan_s_classify_nl_loop(tids: XanIntlist, terms: dict[int, Any], snl: XanIntl
             a = al_at(td, 1)
             b = al_at(td, 2)
             snl1 = (cons(tid, snl) if al_num_eq(a, b) else snl)
-            m1: XanIntuset = map_put(nlv, tid, True)
-            m2: XanIntuset = map_put(m1, a, True)
-            m3: XanIntuset = map_put(m2, b, True)
+            m1: list[int] = xan_s_u8_mark(nlv, tid)  # !unique
+            m2: list[int] = xan_s_u8_mark(m1, a)  # !unique
+            m3: list[int] = xan_s_u8_mark(m2, b)  # !unique
             return xan_s_classify_nl_loop(tail(tids), terms, snl1, cons(tid, dnl), True, m3)
         elif al_eq(tag, sym("fdiv")):
-            m1: XanIntuset = map_put(nlv, tid, True)
-            m2: XanIntuset = map_put(m1, al_at(td, 1), True)
-            m3: XanIntuset = map_put(m2, al_at(td, 2), True)
+            m1: list[int] = xan_s_u8_mark(nlv, tid)  # !unique
+            m2: list[int] = xan_s_u8_mark(m1, al_at(td, 1))  # !unique
+            m3: list[int] = xan_s_u8_mark(m2, al_at(td, 2))  # !unique
             return xan_s_classify_nl_loop(tail(tids), terms, snl, cons(tid, dnl), has_mul, m3)
         elif al_eq(tag, sym("fmod")):
-            m1: XanIntuset = map_put(nlv, tid, True)
-            m2: XanIntuset = map_put(m1, al_at(td, 1), True)
-            m3: XanIntuset = map_put(m2, al_at(td, 2), True)
+            m1: list[int] = xan_s_u8_mark(nlv, tid)  # !unique
+            m2: list[int] = xan_s_u8_mark(m1, al_at(td, 1))  # !unique
+            m3: list[int] = xan_s_u8_mark(m2, al_at(td, 2))  # !unique
             return xan_s_classify_nl_loop(tail(tids), terms, snl, dnl, has_mul, m3)
         elif (al_eq(tag, sym("fdiv-c")) or al_eq(tag, sym("fmod-c"))):
             return xan_s_classify_nl_loop(tail(tids), terms, cons(tid, snl), dnl, has_mul, nlv)
@@ -2746,8 +2874,8 @@ def xan_s_classify_nl_loop(tids: XanIntlist, terms: dict[int, Any], snl: XanIntl
             return xan_s_classify_nl_loop(tail(tids), terms, snl, dnl, has_mul, nlv)
 
 # Scan all term IDs to classify nonlinear subterms (squares, products, divisions) for nonlinear bound-tightening lemmas.
-def xan_s_classify_nl(all_tids, terms):
-    return xan_s_classify_nl_loop(all_tids, terms, None, None, None, {})
+def xan_s_classify_nl(all_tids, terms, next_id: int):
+    return xan_s_classify_nl_loop(all_tids, terms, None, None, None, ([0] * (next_id if (next_id > 0) else 1)))
 
 # Certifying single-pass interval bound propagation for nonlinear terms:
 # Given active inequalities and current single-var bounds (lom/him), derive tighter
@@ -3114,10 +3242,10 @@ def xan_s_add_adj_ints(ks: XanIntlist, terms: dict[int, Any], m: XanIntuset) -> 
             return xan_s_add_adj_ints(tail(ks), terms, m)
 
 # Collect the minimal set of integer term IDs shared across congruence buckets, disequalities, and EUF edges to avoid wasteful Nelson-Oppen probing.
-def xan_s_cc_relevant_ints(buckets: list[XanIntlist], hyps_tne: list[tuple[int, int]], adj: dict[int, Any], terms: dict[int, Any]) -> XanIntlist:
+def xan_s_cc_relevant_ints(buckets: list[XanIntlist], hyps_tne: list[tuple[int, int]], adj: list[Any], terms: dict[int, Any]) -> XanIntlist:
     m0: XanIntuset = xan_s_add_buckets_int_args(buckets, terms, {})
     m1: XanIntuset = xan_s_add_tne_ints(hyps_tne, terms, m0)
-    m2: XanIntuset = (m1 if al_num_eq(al_len(adj), 0) else xan_s_add_adj_ints(map_keys(adj), terms, m1))
+    m2: XanIntuset = (m1 if (al_at(adj, 1) is None) else xan_s_add_adj_ints(al_at(adj, 1), terms, m1))
     return map_keys(m2)
 
 # Propagate LIA-proved equalities between CC-relevant int terms into CC (for congruence on app args!)
@@ -3152,9 +3280,9 @@ def xan_s_cc_add_lia_eqs_loop(tids, all_tids, hyps_le, hyps_teq, terms, nl_info,
 # Returns (cons 'ok cert) | (cons 'kernel-err msg) | (cons 'unproved nil)
 def xan_prove_refutation_core(hyps_le, hyps_teq, hyps_tne, next_id, terms):
     all_tids = xan_s_collect_tids_loop(next_id, None)
-    nl_info = xan_s_classify_nl(all_tids, terms)
+    nl_info = xan_s_classify_nl(all_tids, terms, next_id)
     buckets = xan_s_cc_build_buckets(all_tids, terms)
-    adj0 = xan_s_cc_init_hyps(hyps_teq, {})
+    adj0 = xan_s_cc_init_hyps(hyps_teq, xan_s_adj_empty(next_id))
     adj1 = xan_s_cc_add_struct_projs(all_tids, terms, adj0)
     adj2 = xan_s_cc_add_vec_axioms(all_tids, all_tids, hyps_le, hyps_teq, terms, nl_info, adj1)
     adj3 = xan_s_cc_saturate_buckets(buckets, terms, adj2, 5)

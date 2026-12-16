@@ -71,30 +71,13 @@
            (t (parse-args (cdr rest) seen-out out-dir chk t (car rest)))))
         (t (res/Err (cat "unknown or unexpected argument: " a)))))))
 
-;; Convert raw 32-byte sha256 to 64-char lowercase hex.
-(def- bytes-to-hex-loop ((b str) (i i64) (n i64) (sb any)) -> str
-  (if (fx>= i n)
-    (strbuf-to-str sb)
-    (let* ((v (byte b i))
-           (hx "0123456789abcdef"))
-      (bytes-to-hex-loop b (fx+ i 1) n
-        (strbuf-push-byte! (strbuf-push-byte! sb (byte hx (fxshr v 4))) (byte hx (fxand v 15)))))))
-
 ;; Lowercase hex SHA-256 of string `raw`.
 (def- sha256-hex ((raw str)) -> str
-  (let ((h (sha256 raw))) (bytes-to-hex-loop h 0 (len h) (strbuf-new 64))))
+  (s/bytes-to-hex (sha256 raw)))
 
-;; Lowercase ASCII copy of `src`.
-(def- ascii-lower-loop ((src str) (i i64) (n i64) (sb any)) -> str
-  (if (fx>= i n)
-    (strbuf-to-str sb)
-    (let ((b (byte src i)))
-      (ascii-lower-loop src (fx+ i 1) n
-        (strbuf-push-byte! sb (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))))))
-
-;; Lowercase ASCII string.
+;; Lowercase ASCII string via native bytes-ascii-downcase.
 (def- ascii-lower ((src str)) -> str
-  (ascii-lower-loop src 0 (len src) (strbuf-new (len src))))
+  (bytes-ascii-downcase src))
 
 ;; Strip trailing `/` characters (preserving root `"/"`).
 (def- strip-trailing-slashes ((path str)) -> str
@@ -138,14 +121,14 @@
 (def- ws-p ((c i64)) -> bool
   (or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 13) (fx= c 12)))
 
-;; Strip all `<!-- ... -->` comments from HTML (fails closed on unclosed comment).
-(def- strip-comments-loop ((html str) (pos i64) (n i64) (sb any)) -> str
+;; Strip all `<!-- ... -->` comments from HTML into linear `!strbuf` (fails closed on unclosed comment).
+(def- strip-comments-loop ((html str) (pos i64) (n i64) (sb !strbuf)) -> str
   (if (fx>= pos n)
     (strbuf-to-str sb)
     (let ((idx (string-find html "<!--" pos)))
       (if (fx< idx 0)
-        (strbuf-to-str (strbuf-push-str! sb (sub html pos n)))
-        (let* ((sb1 (strbuf-push-str! sb (sub html pos idx)))
+        (strbuf-to-str (strbuf-push-slice! sb html pos n))
+        (let* (((sb1 !strbuf) (strbuf-push-slice! sb html pos idx))
                (end (string-find html "-->" (fx+ idx 4))))
           (need (fx>= end 0) "unclosed HTML comment in index.html")
           (strip-comments-loop html (fx+ end 3) n sb1))))))

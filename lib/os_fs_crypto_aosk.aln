@@ -797,23 +797,23 @@
   ;; Take up to n strings from xs, returning (cons taken rest).
   (def- take-cids ((xs (list str)) (n i64) (acc (list str))) -> (pair (list str) (list str))
     (if (or (fx<= n 0) (null xs)) (cons (reverse acc) xs) (take-cids (cdr xs) (fx- n 1) (cons (car xs) acc))))
-  ;; Group up to 64 child CIDs into cleartext Merkle internal nodes (singleton promotion on 1 child).
+  ;; Group up to 64 child CIDs into cleartext Merkle internal nodes (singleton promotion on 1 child; recs/nodes reversed).
   (def- group-merkle-64 ((rem (list str)) (sid i64) (parents (list str)) (recs (list LogRecord)) (nodes (list (pair str (pair i64 str))))) -> (pair (list str) (pair (list LogRecord) (list (pair str (pair i64 str)))))
     (if (null rem) (cons (reverse parents) (cons recs nodes))
       (let* ((grp (take-cids rem 64 nil)) (chunk (car grp)) (rest (cdr grp)))
         (if (fx= (len chunk) 1) (group-merkle-64 rest sid (cons (car chunk) parents) recs nodes)
           (let* ((nb (os-fs-merkle-node-bytes chunk)) (ncid (os-fs-merkle-node-cid nb))
                  (nrec (make-logrecord 1 0 0 sid (os-fs-encode-blob-payload ncid 1 nb))))
-            (group-merkle-64 rest sid (cons ncid parents) (append recs (list nrec)) (append nodes (list (cons ncid (cons 1 nb))))))))))
+            (group-merkle-64 rest sid (cons ncid parents) (cons nrec recs) (cons (cons ncid (cons 1 nb)) nodes)))))))
   ;; Build cleartext 64-ary Merkle internal nodes (kind=1, flags bit0=0) over ciphertext leaf CIDs.
   (def- build-cleartext-merkle-levels ((level (list str)) (sid i64) (recs (list LogRecord)) (nodes (list (pair str (pair i64 str))))) -> (pair str (pair (list LogRecord) (list (pair str (pair i64 str)))))
-    (if (fx<= (len level) 1) (cons (car level) (cons recs nodes))
+    (if (fx<= (len level) 1) (cons (car level) (cons (reverse recs) (reverse nodes)))
       (let ((nxt (group-merkle-64 level sid nil recs nodes)))
         (build-cleartext-merkle-levels (car nxt) sid (car (cdr nxt)) (cdr (cdr nxt))))))
   ;; Chunk-by-chunk encryption loop for multi-chunk encrypted objects.
   (def- encrypt-chunks-loop ((dek cs/GcmSiv256Key) (su str) (sid i64) (ep i64) (ctr i64) (csz i64) (pt str) (off i64) (n i64) (tier i64) (cids (list str)) (recs (list LogRecord)) (nodes (list (pair str (pair i64 str))))) -> (res/Result (pair (pair str i64) (pair (list LogRecord) (list (pair str (pair i64 str))))) str)
     (if (fx>= off n)
-      (let ((tree (build-cleartext-merkle-levels (reverse cids) sid (reverse recs) (reverse nodes))))
+      (let ((tree (build-cleartext-merkle-levels (reverse cids) sid recs nodes)))
         (res/Ok (cons (cons (car tree) ctr) (cdr tree))))
       (let* ((end (if (fx< (fx+ off csz) n) (fx+ off csz) n)) (rs (os-fs-crypto-seal-blob dek su sid ep ctr (sub pt off end) tier)))
         (if (res/err-p rs) (res/Err (res/err-err rs))

@@ -49,6 +49,12 @@ function al_map_get_or(m: any, k: any, d: any): any { // preserves nil values wh
   if (!(m instanceof Map)) throw new TypeError("map-get-or: expected map");
   return m.has(k) ? m.get(k) : d;
 }
+function al_vec_get_or(v: any, i: any, d: any): any { // negative i counts from the end; out of range returns default
+  if (!Array.isArray(v)) throw new TypeError("vec-get-or: expected vec");
+  const idx = al_idx(i);
+  const k = idx < 0 ? v.length + idx : idx;
+  return (k >= 0 && k < v.length) ? v[k] : d;
+}
 function al_div(a: any, b: any): any { // integers (BigInt): floored division (rounds toward -infinity); f64: true division; mixing is an error
   if (typeof a === "bigint" && typeof b === "bigint") {
     if (b === 0n) throw new Error("division by zero");
@@ -221,16 +227,16 @@ export function xaoKeepVecTag(hd: unknown, args: unknown, oargs: unknown): unkno
  * The smallest node ID still wins ties, exactly as in extraction. All other candidates need relaxation.
  */
 // local
-function xaoCost10Member(nids: XaoIntList, raw: XaoRawTable, red: XaoIntSet, best: bigint): bigint {
+function xaoCost10Member(nids: XaoIntList, rawPv: readonly (readonly unknown[])[], redPv: readonly boolean[], best: bigint): bigint {
   if ((nids === null)) {
     return best;
   } else {
     const nid = head(nids);
-    if ((((best >= 0n) && (nid >= best)) || red.has(nid))) {
-      return xaoCost10Member(tail(nids), raw, red, best);
+    if ((((best >= 0n) && (nid >= best)) || al_truthy(pvecRef(redPv, nid)))) {
+      return xaoCost10Member(tail(nids), rawPv, redPv, best);
     } else {
-      const enode = xaoNdEnode((raw.get(nid) ?? null));
-      return xaoCost10Member(tail(nids), raw, red, (
+      const enode = xaoNdEnode(pvecRef(rawPv, nid));
+      return xaoCost10Member(tail(nids), rawPv, redPv, (
         (al_eq(head(enode), sym("leaf")) ||
           ((head(tail(tail(enode))) === null) &&
             (al_eq(head(tail(enode)), sym("fxshl")) || al_eq(head(tail(enode)), sym("fxshr")))))
@@ -245,7 +251,8 @@ function xaoCost10Member(nids: XaoIntList, raw: XaoRawTable, red: XaoIntSet, bes
 // local
 function xaoExtractRoot(rootNid: bigint, eg: readonly unknown[], impureFns: unknown, shadow: XaoShadowSet): [bigint, readonly unknown[]] {
   const cid = xaoFind(rootNid, xaoEgUf(eg));
-  const best = xaoCost10Member((xaoEgClasses(eg).get(cid) ?? null), xaoEgRaw(eg), xaoEgReduced(eg), -1n);
+  const nids = ((cid < 0n) ? null : al_vec_get_or(xaoEgClsPv(eg), cid, null));
+  const best = xaoCost10Member(nids, xaoEgRawPv(eg), xaoEgRedPv(eg), -1n);
   if ((best >= 0n)) {
     return [best, eg];
   } else {
@@ -289,7 +296,7 @@ export function xaoEgraphOptimizeSingleKCtx(expr: unknown, laws: unknown, maxIte
           return null;
         } else {
           const [bestNid, eg3] = xaoExtractRoot(rootNid, eg2, impureFns, shadow);
-          const nd = (xaoEgRaw(eg3).get(bestNid) ?? null);
+          const nd = ((bestNid < 0n) ? null : al_vec_get_or(xaoEgRawPv(eg3), bestNid, null));
           if ((nd === null)) {
             return null;
           } else {

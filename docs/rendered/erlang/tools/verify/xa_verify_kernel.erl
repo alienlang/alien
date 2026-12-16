@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 168 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 173 fns, 0 structs | 0 effectful]
 % effects: pmap=2
 -module(alien_mod).
--export([xan_lin_const/1, xan_lin_var/1, xan_lin_var_c/2, xan_lin_scale_coeffs/3, xan_lin_scale/2, xan_lin_merge_coeffs/3, xan_lin_add/2, xan_lin_neg_coeffs/2, xan_lin_neg/1, xan_lin_sub/2, xan_lin_diff/2, xan_lin_lt/2, xan_lin_is_contra_p/1, xan_lin_is_taut_p/1, xan_lin_coeff/2, xan_lin_all_div_p/2, xan_lin_div_coeffs/3, xan_lin_cg_div/2, xan_term_kind/2, xan_term_is_int_p/2, xan_lin_valid_coeffs_p/3, xan_lin_valid_p/2, xan_mono_cmp/2, xan_mono_mul/3, xan_poly_const/1, xan_poly_var/1, xan_poly_add/3, xan_poly_scale/3, xan_poly_neg/1, xan_poly_sub/2, xan_poly_mul_term/4, xan_poly_mul_loop/3, xan_poly_mul/2, xan_k_poly_valid_binder_p/1, xan_k_poly_of_ast/2, xan_k_poly_fold_add/3, xan_k_poly_fold_mul/3, xan_k_poly_fold_sub/3, xan_k_poly_eval_par_binds/4, xan_k_poly_eval_seq_binds/2, xan_k_poly_progn/2, xan_k_make_poly_env/3, xan_k_check_poly_law/3, xan_k_poly_of_lin_rhs/4, xan_k_poly_lin_loop/4, xan_k_poly_replay_defs/5, xan_k_check_poly_def_eq/6, xan_pair_mem_sym_p/3, xan_exact_int_vec_kind_p/1, xan_terms_disjoint_p/3, xan_k_check_teq_list/7, xan_k_check_teq/7, xan_k_load_bank/3, xan_k_eval_comb/4, xan_k_extract_unit_bound/2, xan_k_cg_mccormick/4, xan_k_cg_mul_const/4, xan_k_cg_mul_sq/2, xan_k_cg_fdiv_c/2, xan_k_cg_fmod_c/2, xan_k_cg_fdiv_var/4, xan_k_cg_eq_step/8, xan_k_cg_step/7, xan_k_replay_cg/7, xan_k_check_refutation/6, xan_s_adj_add_one/4, xan_s_adj_add/4, xan_s_cc_init_hyps/2, xan_s_cc_bfs_step/8, xan_s_cc_find_proof/3, xan_s_cc_add_struct_projs/3, xan_s_cc_group_apps_loop/4, xan_s_cc_multi_buckets/3, xan_s_cc_build_buckets/2, xan_s_cc_args_proofs/4, xan_s_cc_inj_fields/8, xan_s_cc_pair_step/6, xan_s_cc_round_bucket/4, xan_s_cc_round_buckets/4, xan_s_cc_saturate_buckets/4, xan_s_cc_check_tne/2, xan_s_cc_check_disjoint_inner/4, xan_s_cc_check_disjoint_list/3, xan_s_cc_check_disjoint/3, xan_s_cc_collect_int_eqs_inner/5, xan_s_cc_collect_int_eqs_list/4, xan_s_cc_collect_int_eqs/4, xan_s_emit_step/3, xan_s_inject_cc_eqs/2, xan_s_find_fdiv_c_pair/4, xan_s_inject_static_nl/4, xan_s_gcd_norm_loop/6, xan_s_dedup_active/2, xan_s_norm_and_dedup/2, xan_s_collect_bounds/3, xan_s_emit_one_mccormick/9, xan_s_find_fmod_and_mul/5, xan_s_find_fmod_and_mul_loop/7, xan_s_enrich_nl/7, xan_s_build_poly_defs/6, xan_s_find_undef_unit_var/2, xan_s_find_undef_unit_loop/3, xan_s_poly_def_pass_eqs/4, xan_s_poly_def_pass_muls/5, xan_s_try_poly_contra/4, xan_s_scan_poly_strict/4, xan_s_find_unit_eq/2, xan_s_pick_unit_var/3, xan_s_subst_var_loop/10, xan_s_elim_unit_eqs/4, xan_s_count_signs_fused/5, xan_s_pick_best_var/5, xan_s_part_by_var/5, xan_s_fm_cross_inner/9, xan_s_fm_cross/8, xan_s_fm_loop/2, xan_rat_le_p/2, xan_rat_max/2, xan_rat_min/2, xan_eval_other_vars/4, xan_trace_upper/4, xan_trace_lower/4, xan_s_backsub_int/2, xan_s_classify_nl_loop/6, xan_s_classify_nl/2, xan_s_try_bound_comb/7, xan_s_prop_one_ineq_vars/7, xan_s_prop_bounds_pass/5, xan_s_prop_bounds_rounds/5, xan_s_refute_lia_ex/7, xan_s_prove_lia_only_ex/5, xan_s_find_vlen_id/3, xan_s_cc_add_vec_axioms/7, xan_s_add_int_args/3, xan_s_add_bucket_int_args/3, xan_s_add_buckets_int_args/3, xan_s_add_tne_ints/3, xan_s_add_adj_ints/3, xan_s_cc_relevant_ints/4, xan_s_cc_add_lia_eqs_inner/9, xan_s_cc_add_lia_eqs_loop/8, xan_prove_refutation_core/5, xan_prove_refutation/5]).
+-export([xan_lin_const/1, xan_lin_var/1, xan_lin_var_c/2, xan_lin_scale_coeffs/3, xan_lin_scale/2, xan_lin_merge_coeffs/3, xan_lin_add/2, xan_lin_neg_coeffs/2, xan_lin_neg/1, xan_lin_sub/2, xan_lin_diff/2, xan_lin_lt/2, xan_lin_is_contra_p/1, xan_lin_is_taut_p/1, xan_lin_coeff/2, xan_lin_all_div_p/2, xan_lin_div_coeffs/3, xan_lin_cg_div/2, xan_term_kind/2, xan_term_is_int_p/2, xan_lin_valid_coeffs_p/3, xan_lin_valid_p/2, xan_mono_cmp/2, xan_mono_mul/3, xan_poly_const/1, xan_poly_var/1, xan_poly_add/3, xan_poly_scale/3, xan_poly_neg/1, xan_poly_sub/2, xan_poly_mul_term/4, xan_poly_mul_loop/3, xan_poly_mul/2, xan_k_poly_valid_binder_p/1, xan_k_poly_of_ast/2, xan_k_poly_fold_add/3, xan_k_poly_fold_mul/3, xan_k_poly_fold_sub/3, xan_k_poly_eval_par_binds/4, xan_k_poly_eval_seq_binds/2, xan_k_poly_progn/2, xan_k_make_poly_env/3, xan_k_check_poly_law/3, xan_k_poly_of_lin_rhs/4, xan_k_poly_lin_loop/4, xan_k_poly_replay_defs/5, xan_k_check_poly_def_eq/6, xan_pair_mem_sym_p/3, xan_exact_int_vec_kind_p/1, xan_terms_disjoint_p/3, xan_k_check_teq_list/7, xan_k_check_teq/7, xan_k_load_bank/3, xan_k_eval_comb/4, xan_k_extract_unit_bound/2, xan_k_cg_mccormick/4, xan_k_cg_mul_const/4, xan_k_cg_mul_sq/2, xan_k_cg_fdiv_c/2, xan_k_cg_fmod_c/2, xan_k_cg_fdiv_var/4, xan_k_cg_eq_step/8, xan_k_cg_step/7, xan_k_replay_cg/8, xan_k_check_refutation/6, xan_s_adj_add_one/4, xan_s_adj_add/4, xan_s_cc_init_hyps/2, xan_s_cc_bfs_step/8, xan_s_cc_find_proof/3, xan_s_cc_add_struct_projs/3, xan_s_cc_group_apps_loop/4, xan_s_cc_multi_buckets/3, xan_s_cc_build_buckets/2, xan_s_cc_args_proofs/4, xan_s_cc_inj_fields/8, xan_s_cc_pair_step/6, xan_s_cc_round_bucket/4, xan_s_cc_round_buckets/4, xan_s_cc_saturate_buckets/4, xan_s_cc_check_tne/2, xan_s_cc_check_disjoint/3, xan_s_cc_collect_int_eqs/4, xan_s_emit_step/3, xan_s_inject_cc_eqs/2, xan_s_find_fdiv_c_pair/4, xan_s_inject_static_nl/4, xan_s_gcd_norm_loop/6, xan_s_dedup_active/2, xan_s_norm_and_dedup/2, xan_s_collect_bounds/3, xan_s_emit_one_mccormick/9, xan_s_find_fmod_and_mul/5, xan_s_find_fmod_and_mul_loop/7, xan_s_enrich_nl/7, xan_s_build_poly_defs/6, xan_s_find_undef_unit_var/2, xan_s_find_undef_unit_loop/3, xan_s_poly_def_pass_eqs/4, xan_s_poly_def_pass_muls/5, xan_s_try_poly_contra/4, xan_s_scan_poly_strict/4, xan_s_find_unit_eq/2, xan_s_pick_unit_var/3, xan_s_subst_var_loop/10, xan_s_elim_unit_eqs/4, xan_s_count_signs_fused/5, xan_s_pick_best_var/5, xan_s_part_by_var/5, xan_s_fm_cross_inner/9, xan_s_fm_cross/8, xan_s_fm_loop/2, xan_rat_le_p/2, xan_rat_max/2, xan_rat_min/2, xan_eval_other_vars/4, xan_trace_upper/4, xan_trace_lower/4, xan_s_backsub_int/2, xan_s_classify_nl_loop/6, xan_s_classify_nl/3, xan_s_try_bound_comb/7, xan_s_prop_one_ineq_vars/7, xan_s_prop_bounds_pass/5, xan_s_prop_bounds_rounds/5, xan_s_refute_lia_ex/7, xan_s_prove_lia_only_ex/5, xan_s_find_vlen_id/3, xan_s_cc_add_vec_axioms/7, xan_s_add_int_args/3, xan_s_add_bucket_int_args/3, xan_s_add_buckets_int_args/3, xan_s_add_tne_ints/3, xan_s_add_adj_ints/3, xan_s_cc_relevant_ints/4, xan_s_cc_add_lia_eqs_inner/9, xan_s_cc_add_lia_eqs_loop/8, xan_prove_refutation_core/5, xan_prove_refutation/5]).
 
 %% Construct a constant linear inequality k <= 0 with empty variable terms.
 xan_lin_const(K) ->
@@ -553,6 +553,8 @@ xan_k_poly_lin_loop(V, Cs, Pmap, Acc) ->
     end.
 
 %% Zero-trust kernel replayer verifying acyclic lin-def and mul-def polynomial substitutions against the CG bank.
+% &borrow: Bank: &vec
+% -spec xan_k_poly_replay_defs(any(), list(), any(), any(), any()) -> any().
 xan_k_poly_replay_defs(Steps, Bank, BankN, Terms, Pmap) ->
     case (Steps =:= nil orelse Steps =:= []) of
         true -> al_cons(true, Pmap);
@@ -577,8 +579,8 @@ xan_k_poly_replay_defs(Steps, Bank, BankN, Terms, Pmap) ->
                     (I2 >= BankN)) of
                     true -> [nil];
                     false ->
-                        L1 = maps:get(I1, Bank, nil),
-                        L2 = maps:get(I2, Bank, nil),
+                        L1 = al_at(Bank, I1),
+                        L2 = al_at(Bank, I2),
                         S = xan_lin_add(L1, L2),
                         case ((al_car(S) == 0) andalso al_null(al_cdr(S)) andalso (xan_lin_coeff(al_cdr(L1), V) == 1)) of
                             true ->
@@ -617,6 +619,8 @@ xan_k_poly_replay_defs(Steps, Bank, BankN, Terms, Pmap) ->
     end.
 
 %% Zero-trust kernel check proving v1 = v2 via replayed linear and multiplicative polynomial definitions.
+% &borrow: Bank: &vec
+% -spec xan_k_check_poly_def_eq(list(), any(), any(), any(), any(), any()) -> any().
 xan_k_check_poly_def_eq(Bank, BankN, Terms, V1, V2, DefSteps) ->
     case ((not al_truthy(xan_term_is_int_p(V1, Terms))) orelse
         (not al_truthy(xan_term_is_int_p(V2, Terms))) orelse
@@ -1024,14 +1028,18 @@ xan_k_check_teq(HypsLe, HypsTeq, Terms, Pf, T1, T2, Depth) ->
     end.
 
 %% Kernel CG Bank Loader & Step Replayer
-%% Load initial linear inequality hypotheses into the kernel's 0-indexed CG proof bank.
+%% Load initial linear inequality hypotheses into the kernel's 0-indexed flat `!vec` CG proof bank.
+% !unique: Bank: !vec, -> !vec
+% -spec xan_k_load_bank(any(), integer(), list()) -> list().
 xan_k_load_bank(Hyps, Idx, Bank) ->
     case (Hyps =:= nil orelse Hyps =:= []) of
-        true -> al_cons(Idx, Bank);
-        false -> xan_k_load_bank(al_cdr(Hyps), al_wrap((Idx + 1)), al_put(Bank, Idx, al_car(Hyps)))
+        true -> Bank;
+        false -> xan_k_load_bank(al_cdr(Hyps), al_wrap((Idx + 1)), vec_set(Bank, Idx, al_car(Hyps)))
     end.
 
 %% Kernel check computing a strictly positive-weight Farkas linear combination of existing bank inequalities.
+% &borrow: Bank: &vec
+% -spec xan_k_eval_comb(any(), list(), any(), any()) -> any().
 xan_k_eval_comb(Wlist, Bank, BankN, Acc) ->
     case (Wlist =:= nil orelse Wlist =:= []) of
         true -> al_cons(true, Acc);
@@ -1046,7 +1054,7 @@ xan_k_eval_comb(Wlist, Bank, BankN, Acc) ->
                 (al_cdr(P) > 0))) of
                 true -> [nil];
                 false ->
-                    Scaled = xan_lin_scale(maps:get(al_car(P), Bank, nil), al_cdr(P)),
+                    Scaled = xan_lin_scale(al_at(Bank, al_car(P)), al_cdr(P)),
                     xan_k_eval_comb(al_cdr(Wlist), Bank, BankN, xan_lin_add(Acc, Scaled))
             end
         end
@@ -1068,6 +1076,8 @@ xan_k_extract_unit_bound(Lin, ExpectedV) ->
     end.
 
 %% Kernel McCormick step: re-derive the bilinear envelope for mv = va*vb from two unit bounds in the bank (nil rejects).
+% &borrow: Bank: &vec
+% -spec xan_k_cg_mccormick(any(), list(), any(), any()) -> any().
 xan_k_cg_mccormick(St, Bank, BankN, Terms) ->
     Mv = al_nth(1, St),
     I1 = al_nth(2, St),
@@ -1091,8 +1101,8 @@ xan_k_cg_mccormick(St, Bank, BankN, Terms) ->
                     case (not (al_truthy(xan_term_is_int_p(Va, Terms)) andalso al_truthy(xan_term_is_int_p(Vb, Terms)))) of
                         true -> nil;
                         false ->
-                            B1 = xan_k_extract_unit_bound(maps:get(I1, Bank, nil), Va),
-                            B2 = xan_k_extract_unit_bound(maps:get(I2, Bank, nil), Vb),
+                            B1 = xan_k_extract_unit_bound(al_at(Bank, I1), Va),
+                            B2 = xan_k_extract_unit_bound(al_at(Bank, I2), Vb),
                             case ((B1 =:= nil orelse B1 =:= []) orelse (B2 =:= nil orelse B2 =:= [])) of
                                 true -> nil;
                                 false ->
@@ -1110,6 +1120,8 @@ xan_k_cg_mccormick(St, Bank, BankN, Terms) ->
     end.
 
 %% Kernel mul-const step: (mul-const mvar which-arg idx-le idx-ge side) pins one factor to c by two opposite unit bounds.
+% &borrow: Bank: &vec
+% -spec xan_k_cg_mul_const(any(), list(), any(), any()) -> any().
 xan_k_cg_mul_const(St, Bank, BankN, Terms) ->
     Mv = al_nth(1, St),
     Wa = al_nth(2, St),
@@ -1147,8 +1159,8 @@ xan_k_cg_mul_const(St, Bank, BankN, Terms) ->
                                 true -> Vb;
                                 false -> Va
                             end,
-                            B1 = xan_k_extract_unit_bound(maps:get(I1, Bank, nil), Vc),
-                            B2 = xan_k_extract_unit_bound(maps:get(I2, Bank, nil), Vc),
+                            B1 = xan_k_extract_unit_bound(al_at(Bank, I1), Vc),
+                            B2 = xan_k_extract_unit_bound(al_at(Bank, I2), Vc),
                             case ((not (B1 =:= nil orelse B1 =:= [])) andalso
                                 (not (B2 =:= nil orelse B2 =:= [])) andalso
                                 (al_car(B1) == 1) andalso
@@ -1262,6 +1274,8 @@ xan_k_cg_fmod_c(St, Terms) ->
     end.
 
 %% Kernel fdiv-var step: (fdiv-var qv rv pv idx-sign which) floor division by a sign-bounded variable divisor.
+% &borrow: Bank: &vec
+% -spec xan_k_cg_fdiv_var(any(), list(), any(), any()) -> any().
 xan_k_cg_fdiv_var(St, Bank, BankN, Terms) ->
     Qv = al_nth(1, St),
     Rv = al_nth(2, St),
@@ -1298,7 +1312,7 @@ xan_k_cg_fdiv_var(St, Bank, BankN, Terms) ->
                 false ->
                     Va = al_at(Tq, 1),
                     Vd = al_at(Tq, 2),
-                    Sb = xan_k_extract_unit_bound(maps:get(Isign, Bank, nil), Vd),
+                    Sb = xan_k_extract_unit_bound(al_at(Bank, Isign), Vd),
                     IsPos = ((not (Sb =:= nil orelse Sb =:= [])) andalso (al_car(Sb) == -1) andalso (al_cdr(Sb) >= 1)),
                     IsNeg = ((not (Sb =:= nil orelse Sb =:= [])) andalso (al_car(Sb) == 1) andalso (al_cdr(Sb) >= 1)),
                     case (not (al_truthy(IsPos) orelse al_truthy(IsNeg))) of
@@ -1324,6 +1338,8 @@ xan_k_cg_fdiv_var(St, Bank, BankN, Terms) ->
     end.
 
 %% Kernel poly-eq / teq-le steps: an equality v1 = v2 justified by polynomial definitions or a term-equality proof.
+% &borrow: Bank: &vec
+% -spec xan_k_cg_eq_step(any(), any(), list(), any(), any(), any(), any(), any()) -> any().
 xan_k_cg_eq_step(St, Tag, Bank, BankN, HypsLe, HypsTeq, Terms, Depth) ->
     V1 = al_nth(1, St),
     V2 = al_nth(2, St),
@@ -1358,6 +1374,8 @@ xan_k_cg_eq_step(St, Tag, Bank, BankN, HypsLe, HypsTeq, Terms, Depth) ->
     end.
 
 %% Derive the linear fact of one certificate step against the current bank, or nil when the kernel rejects it.
+% &borrow: Bank: &vec
+% -spec xan_k_cg_step(any(), list(), any(), any(), any(), any(), any()) -> any().
 xan_k_cg_step(St, Bank, BankN, HypsLe, HypsTeq, Terms, Depth) ->
     Tag = case ((is_list(St) andalso St =/= []) andalso al_truthy(xan_proper_list_p(St))) of
         true -> al_car(St);
@@ -1381,7 +1399,7 @@ xan_k_cg_step(St, Bank, BankN, HypsLe, HypsTeq, Terms, Depth) ->
             D = al_nth(2, St),
             case (not (is_number(Idx) andalso is_number(D) andalso (Idx >= 0) andalso (Idx < BankN) andalso (D > 0))) of
                 true -> nil;
-                false -> xan_lin_cg_div(maps:get(Idx, Bank, nil), D)
+                false -> xan_lin_cg_div(al_at(Bank, Idx), D)
             end;
             false -> case ((Tag =:= mccormick) andalso (N =:= 4)) of
                 true -> xan_k_cg_mccormick(St, Bank, BankN, Terms);
@@ -1408,24 +1426,31 @@ xan_k_cg_step(St, Bank, BankN, HypsLe, HypsTeq, Terms, Depth) ->
         end
     end.
 
-%% Zero-trust kernel step replayer verifying comb, div, mccormick, mul-const, mul-sq, fdiv/fmod, poly-eq, and teq-le deductions.
-xan_k_replay_cg(Steps, Bank, BankN, HypsLe, HypsTeq, Terms, Depth) ->
+%% Zero-trust kernel step replayer verifying CG deductions in place on a flat `!vec` bank and checking `cidx`.
+% !unique: Bank: !vec
+% -spec xan_k_replay_cg(any(), list(), integer(), any(), any(), any(), any(), any()) -> boolean().
+xan_k_replay_cg(Steps, Bank, BankN, HypsLe, HypsTeq, Terms, Depth, Cidx) ->
     case (Steps =:= nil orelse Steps =:= []) of
-        true -> [true | al_cons(BankN, Bank)];
+        true -> case (Cidx >= 0) of
+            true ->
+                case (Cidx < BankN) of true -> xan_lin_is_contra_p(al_at(Bank, Cidx)); false -> nil end;
+            false -> nil
+        end;
         false -> case (not (is_list(Steps) andalso Steps =/= [])) of
-            true -> [nil];
+            true -> nil;
             false -> Res = xan_k_cg_step(al_car(Steps), Bank, BankN, HypsLe, HypsTeq, Terms, Depth),
             case (Res =:= nil orelse Res =:= []) of
-                true -> [nil];
+                true -> nil;
                 false ->
                     xan_k_replay_cg(
                         al_cdr(Steps),
-                        al_put(Bank, BankN, Res),
+                        vec_set(Bank, BankN, Res),
                         al_wrap((BankN + 1)),
                         HypsLe,
                         HypsTeq,
                         Terms,
-                        Depth
+                        Depth,
+                        Cidx
                     )
             end
         end
@@ -1501,16 +1526,14 @@ xan_k_check_refutation(HypsLe, HypsTeq, HypsTne, Terms, Cert, Depth) ->
                                     end;
                                 false -> nil
                             end;
-                            false -> Loaded = xan_k_load_bank(HypsLe, 0, #{}),
-                            Rr = xan_k_replay_cg(Steps, al_cdr(Loaded), al_car(Loaded), HypsLe, HypsTeq, Terms, Depth),
-                            case al_truthy(al_car(Rr)) of
-                                true ->
-                                    case (Cidx < al_car(al_cdr(Rr))) of
-                                        true ->
-                                            xan_lin_is_contra_p(maps:get(Cidx, al_cdr(al_cdr(Rr)), nil));
-                                        false -> nil
-                                    end;
-                                false -> nil
+                            false -> Nh = xan_proper_list_len(HypsLe),
+                            Ns = xan_proper_list_len(Steps),
+                            Tot = al_wrap((Nh + Ns)),
+                            case (Cidx >= Tot) of
+                                true -> nil;
+                                false ->
+                                    B0 = xan_k_load_bank(HypsLe, 0, al_vec(lists:duplicate(Tot, nil))),
+                                    xan_k_replay_cg(Steps, B0, Nh, HypsLe, HypsTeq, Terms, Depth, Cidx)
                             end
                         end
                     end
@@ -1586,11 +1609,56 @@ xan_k_check_refutation(HypsLe, HypsTeq, HypsTne, Terms, Cert, Depth) ->
             end
     end.
 
-%% Append a directed equality-proof edge to one node's adjacency list in the CC proof graph.
+%% Push `n` `nil` slots onto persistent vector `pv` for dense adjacency initialization or growth.
+% local
+% -spec xan_s_pvec_fill_nil(integer(), list(any())) -> list(any()).
+xan_s_pvec_fill_nil(N, Pv) ->
+    case (N =< 0) of
+        true -> Pv;
+        false -> xan_s_pvec_fill_nil(al_wrap((N - 1)), pvec_push(Pv, nil))
+    end.
+
+%% Construct an empty dense CC proof graph with capacity `cap` (materializing its `pvec` on first edge).
+% local
+% -spec xan_s_adj_empty(integer()) -> list().
+xan_s_adj_empty(Cap) ->
+    al_vec([Cap, nil, nil]).
+
+%% Read the incident equality-proof edge list of node `u` in `adj` (nil when absent or empty).
+% local
+% -spec xan_s_adj_edges(list(), integer()) -> list().
+xan_s_adj_edges(Adj, U) ->
+    Pv = al_at(Adj, 2),
+    case ((Pv =:= nil orelse Pv =:= []) orelse (U < 0) orelse (U >= al_at(Adj, 0))) of
+        true -> nil;
+        false -> al_at(Pv, U)
+    end.
+
+%% Append a directed equality-proof edge to one node's adjacency list in the dense CC proof graph.
+% -spec xan_s_adj_add_one(list(), integer(), integer(), any()) -> list().
 xan_s_adj_add_one(Adj, A, B, Pf) ->
-    al_put(Adj, A, al_cons(al_cons(B, Pf), maps:get(A, Adj, nil))).
+    Cap0 = al_at(Adj, 0),
+    Cap = case (A >= Cap0) of
+        true -> al_wrap((A + 1));
+        false -> Cap0
+    end,
+    Pv0 = al_at(Adj, 2),
+    Pv1 = case (Pv0 =:= nil orelse Pv0 =:= []) of
+        true -> xan_s_pvec_fill_nil(Cap, pvec_empty());
+        false -> case (Cap > Cap0) of
+            true -> xan_s_pvec_fill_nil(al_wrap((Cap - Cap0)), Pv0);
+            false -> Pv0
+        end
+    end,
+    Old = al_at(Pv1, A),
+    Act = case (Old =:= nil orelse Old =:= []) of
+        true -> al_cons(A, al_at(Adj, 1));
+        false -> al_at(Adj, 1)
+    end,
+    al_vec([Cap, Act, pvec_set(Pv1, A, al_cons(al_cons(B, Pf), Old))]).
 
 %% Insert a bidirectional equality proof edge (forward and sym) into the CC proof graph.
+% -spec xan_s_adj_add(list(), integer(), integer(), any()) -> list().
 xan_s_adj_add(Adj, A, B, Pf) ->
     case (A =:= B) of
         true -> Adj;
@@ -1598,6 +1666,7 @@ xan_s_adj_add(Adj, A, B, Pf) ->
     end.
 
 %% Seed the congruence-closure proof graph with all path term-equality hypotheses.
+% -spec xan_s_cc_init_hyps(any(), list()) -> list().
 xan_s_cc_init_hyps(HypsTeq, Adj) ->
     case (HypsTeq =:= nil orelse HypsTeq =:= []) of
         true -> Adj;
@@ -1606,15 +1675,16 @@ xan_s_cc_init_hyps(HypsTeq, Adj) ->
             xan_s_cc_init_hyps(al_cdr(HypsTeq), xan_s_adj_add(Adj, al_car(P), al_cdr(P), [hyp]))
     end.
 
-%% O(1) amortized two-stack BFS shortest path from src to dst in adj -> proof or nil
-% -spec xan_s_cc_bfs_step(any(), integer(), any(), any(), any(), integer(), any(), xan_intuset()) -> any().
-xan_s_cc_bfs_step(Edges, Cur, Pf, Qfront, Qback, Dst, Adj, Visited) ->
+%% O(1) amortized two-stack BFS shortest path from src to dst in dense `pv` with flat `!u8-vec` visited -> proof or nil.
+% !unique: Visited: !u8-vec
+% -spec xan_s_cc_bfs_step(any(), integer(), any(), any(), any(), integer(), any(), list(integer())) -> any().
+xan_s_cc_bfs_step(Edges, Cur, Pf, Qfront, Qback, Dst, Pv, Visited) ->
     case (not (Edges =:= nil orelse Edges =:= [])) of
         true -> E = al_car(Edges),
         Nxt = al_car(E),
         Epf = al_cdr(E),
-        case maps:is_key(Nxt, Visited) of
-            true -> xan_s_cc_bfs_step(al_cdr(Edges), Cur, Pf, Qfront, Qback, Dst, Adj, Visited);
+        case (al_at(Visited, Nxt) =:= 1) of
+            true -> xan_s_cc_bfs_step(al_cdr(Edges), Cur, Pf, Qfront, Qback, Dst, Pv, Visited);
             false ->
                 Npf = case (al_car(Pf) =:= refl) of
                     true -> Epf;
@@ -1630,8 +1700,8 @@ xan_s_cc_bfs_step(Edges, Cur, Pf, Qfront, Qback, Dst, Adj, Visited) ->
                             Qfront,
                             al_cons(al_cons(Nxt, Npf), Qback),
                             Dst,
-                            Adj,
-                            al_put(Visited, Nxt, true)
+                            Pv,
+                            u8_vec_set(Visited, Nxt, 1)
                         )
                 end
         end;
@@ -1641,7 +1711,7 @@ xan_s_cc_bfs_step(Edges, Cur, Pf, Qfront, Qback, Dst, Adj, Visited) ->
             Npf_1 = al_cdr(Item),
             case (Ncur =:= Dst) of
                 true -> Npf_1;
-                false -> xan_s_cc_bfs_step(maps:get(Ncur, Adj, nil), Ncur, Npf_1, al_cdr(Qfront), Qback, Dst, Adj, Visited)
+                false -> xan_s_cc_bfs_step(al_at(Pv, Ncur), Ncur, Npf_1, al_cdr(Qfront), Qback, Dst, Pv, Visited)
             end;
             false -> case (not (Qback =:= nil orelse Qback =:= [])) of
                 true -> Nf = lists:reverse(Qback),
@@ -1650,7 +1720,7 @@ xan_s_cc_bfs_step(Edges, Cur, Pf, Qfront, Qback, Dst, Adj, Visited) ->
                 Npf_2 = al_cdr(Item_1),
                 case (Ncur_1 =:= Dst) of
                     true -> Npf_2;
-                    false -> xan_s_cc_bfs_step(maps:get(Ncur_1, Adj, nil), Ncur_1, Npf_2, al_cdr(Nf), nil, Dst, Adj, Visited)
+                    false -> xan_s_cc_bfs_step(al_at(Pv, Ncur_1), Ncur_1, Npf_2, al_cdr(Nf), nil, Dst, Pv, Visited)
                 end;
                 false -> nil
             end
@@ -1658,15 +1728,17 @@ xan_s_cc_bfs_step(Edges, Cur, Pf, Qfront, Qback, Dst, Adj, Visited) ->
     end.
 
 %% Query the CC proof graph for a shortest certified term-equality proof between two term IDs.
+% -spec xan_s_cc_find_proof(list(), integer(), integer()) -> any().
 xan_s_cc_find_proof(Adj, Src, Dst) ->
     case (Src =:= Dst) of
         true -> [refl, Src];
-        false -> case ((al_len(Adj) =:= 0) orelse
-            al_null(maps:get(Src, Adj, nil)) orelse
-            al_null(maps:get(Dst, Adj, nil))) of
+        false -> case (al_null(al_at(Adj, 1)) orelse
+            al_null(xan_s_adj_edges(Adj, Src)) orelse
+            al_null(xan_s_adj_edges(Adj, Dst))) of
             true -> nil;
-            false -> V0 = al_put(#{}, Src, true),
-            xan_s_cc_bfs_step(maps:get(Src, Adj, nil), Src, [refl, Src], nil, nil, Dst, Adj, V0)
+            false -> Pv = al_at(Adj, 2),
+            V0 = u8_vec_set(al_vec(lists:duplicate(al_at(Adj, 0), 0)), Src, 1),
+            xan_s_cc_bfs_step(al_at(Pv, Src), Src, [refl, Src], nil, nil, Dst, Pv, V0)
         end
     end.
 
@@ -1861,82 +1933,266 @@ xan_s_cc_check_tne(HypsTne, Adj) ->
             end
     end.
 
-%% Search for a CC equality proof between one term and any later semantically disjoint term.
-xan_s_cc_check_disjoint_inner(Id1, Rest, Terms, Adj) ->
-    case (Rest =:= nil orelse Rest =:= []) of
+%% Classify a term ID into its exact disjointness bucket (`0`=ctor, `1`=bool-lit, `2`=str lit, `3`=sym lit) or nil.
+% local
+xan_s_disjoint_tag(Id, Terms) ->
+    case (not maps:is_key(Id, Terms)) of
         true -> nil;
         false ->
-            Id2 = al_car(Rest),
-            case al_truthy(xan_terms_disjoint_p(Id1, Id2, Terms)) of
-                true ->
-                    Pf = xan_s_cc_find_proof(Adj, Id1, Id2),
-                    case (not (Pf =:= nil orelse Pf =:= [])) of
-                        true -> ['ctor-disjoint', Id1, Id2, Pf];
-                        false -> xan_s_cc_check_disjoint_inner(Id1, al_cdr(Rest), Terms, Adj)
+            D = maps:get(Id, Terms, nil),
+            case (not (al_at(D, 0) =:= app)) of
+                true -> nil;
+                false ->
+                    Op = al_at(D, 1),
+                    case (not (is_list(Op) andalso Op =/= [])) of
+                        true -> nil;
+                        false ->
+                            Hd = al_car(Op),
+                            case (Hd =:= ctor) of
+                                true -> al_cons(0, al_cdr(Op));
+                                false -> case (Hd =:= 'bool-lit') of
+                                    true -> al_cons(1, al_cdr(Op));
+                                    false -> case (Hd =:= lit) of
+                                        true -> K = al_at(D, 3),
+                                        case (K =:= str) of
+                                            true -> al_cons(2, al_cdr(Op));
+                                            false -> case (K =:= sym) of
+                                                true -> al_cons(3, al_cdr(Op));
+                                                false -> nil
+                                            end
+                                        end;
+                                        false -> nil
+                                    end
+                                end
+                            end
+                    end
+            end
+    end.
+
+%% Record node `u` into the 4-bucket component summary `seen`; returns `(conflict-id . seen2)` (`-1` if no conflict).
+% local
+% -spec xan_s_disjoint_record(integer(), any(), list()) -> {integer(), list()}.
+xan_s_disjoint_record(U, Terms, Seen) ->
+    Tg = xan_s_disjoint_tag(U, Terms),
+    case (Tg =:= nil orelse Tg =:= []) of
+        true -> al_cons(-1, Seen);
+        false ->
+            K = al_car(Tg),
+            Val = al_cdr(Tg),
+            Hit = al_at(Seen, K),
+            case (Hit =:= nil orelse Hit =:= []) of
+                true -> al_cons(-1, vec_set(Seen, K, al_cons(U, Val)));
+                false -> case al_truthy(case (K =< 1) of
+                    true -> (not (al_cdr(Hit) =:= Val));
+                    false -> (not (al_cdr(Hit) =:= Val))
+                end) of
+                    true -> al_cons(al_car(Hit), Seen);
+                    false -> al_cons(-1, Seen)
+                end
+            end
+    end.
+
+%% Single-pass O(V+E) spanning-forest BFS detecting any semantically disjoint pair within a connected CC component.
+% local
+% !unique: Visited: !u8-vec
+% -spec xan_s_cc_disjoint_forest(any(), any(), any(), any(), any(), any(), any(), list(integer())) -> any().
+xan_s_cc_disjoint_forest(Nodes, Edges, Qf, Qb, Seen, Terms, Pv, Visited) ->
+    case (not (Edges =:= nil orelse Edges =:= [])) of
+        true -> Nxt = al_car(al_car(Edges)),
+        case (al_at(Visited, Nxt) =:= 1) of
+            true -> xan_s_cc_disjoint_forest(Nodes, al_cdr(Edges), Qf, Qb, Seen, Terms, Pv, Visited);
+            false ->
+                Rec = xan_s_disjoint_record(Nxt, Terms, Seen),
+                case (al_car(Rec) >= 0) of
+                    true -> al_cons(al_car(Rec), Nxt);
+                    false ->
+                        xan_s_cc_disjoint_forest(
+                            Nodes,
+                            al_cdr(Edges),
+                            Qf,
+                            al_cons(Nxt, Qb),
+                            al_cdr(Rec),
+                            Terms,
+                            Pv,
+                            u8_vec_set(Visited, Nxt, 1)
+                        )
+                end
+        end;
+        false -> case (not (Qf =:= nil orelse Qf =:= [])) of
+            true -> xan_s_cc_disjoint_forest(Nodes, al_at(Pv, al_car(Qf)), al_cdr(Qf), Qb, Seen, Terms, Pv, Visited);
+            false -> case (not (Qb =:= nil orelse Qb =:= [])) of
+                true -> Nf = lists:reverse(Qb),
+                xan_s_cc_disjoint_forest(Nodes, al_at(Pv, al_car(Nf)), al_cdr(Nf), nil, Seen, Terms, Pv, Visited);
+                false -> case (not (Nodes =:= nil orelse Nodes =:= [])) of
+                    true -> R = al_car(Nodes),
+                    case (al_at(Visited, R) =:= 1) of
+                        true -> xan_s_cc_disjoint_forest(al_cdr(Nodes), nil, nil, nil, nil, Terms, Pv, Visited);
+                        false ->
+                            Tg = xan_s_disjoint_tag(R, Terms),
+                            case (Tg =:= nil orelse Tg =:= []) of
+                                true -> xan_s_cc_disjoint_forest(al_cdr(Nodes), nil, nil, nil, nil, Terms, Pv, Visited);
+                                false ->
+                                    S0 = vec_set(al_vec(lists:duplicate(4, nil)), al_car(Tg), al_cons(R, al_cdr(Tg))),
+                                    xan_s_cc_disjoint_forest(
+                                        al_cdr(Nodes),
+                                        al_at(Pv, R),
+                                        nil,
+                                        nil,
+                                        S0,
+                                        Terms,
+                                        Pv,
+                                        u8_vec_set(Visited, R, 1)
+                                    )
+                            end
                     end;
-                false -> xan_s_cc_check_disjoint_inner(Id1, al_cdr(Rest), Terms, Adj)
+                    false -> nil
+                end
             end
+        end
     end.
 
-%% Check all pairs in a term list for disjoint-constructor/constant conflicts connected in the congruence graph.
-xan_s_cc_check_disjoint_list(Tids, Terms, Adj) ->
-    case ((Tids =:= nil orelse Tids =:= []) orelse al_null(al_cdr(Tids))) of
-        true -> nil;
-        false ->
-            R = xan_s_cc_check_disjoint_inner(al_car(Tids), al_cdr(Tids), Terms, Adj),
-            case (not (R =:= nil orelse R =:= [])) of
-                true -> R;
-                false -> xan_s_cc_check_disjoint_list(al_cdr(Tids), Terms, Adj)
-            end
-    end.
-
-%% Scan all term pairs for a CC equality between distinct constructors/literals, emitting 'ctor-disjoint.
+%% Scan all connected CC components in O(V+E) for distinct constructors/literals, emitting 'ctor-disjoint on first conflict.
+% -spec xan_s_cc_check_disjoint(any(), any(), list()) -> any().
 xan_s_cc_check_disjoint(Tids, Terms, Adj) ->
-    case (al_len(Adj) =:= 0) of
+    Act = al_at(Adj, 1),
+    case (Act =:= nil orelse Act =:= []) of
         true -> nil;
-        false -> xan_s_cc_check_disjoint_list(maps:keys(Adj), Terms, Adj)
+        false ->
+            Hit = xan_s_cc_disjoint_forest(
+                Act,
+                nil,
+                nil,
+                nil,
+                nil,
+                Terms,
+                al_at(Adj, 2),
+                al_vec(lists:duplicate(al_at(Adj, 0), 0))
+            ),
+            case (Hit =:= nil orelse Hit =:= []) of
+                true -> nil;
+                false ->
+                    Pf = xan_s_cc_find_proof(Adj, al_car(Hit), al_cdr(Hit)),
+                    case (Pf =:= nil orelse Pf =:= []) of
+                        true -> nil;
+                        false -> ['ctor-disjoint', al_car(Hit), al_cdr(Hit), Pf]
+                    end
+            end
     end.
 
-%% Collect connected int pairs from CC to bridge into LIA
-xan_s_cc_collect_int_eqs_inner(Id1, Rest, Terms, Adj, Acc) ->
-    case (Rest =:= nil orelse Rest =:= []) of
-        true -> Acc;
-        false ->
-            Id2 = al_car(Rest),
-            case al_truthy(xan_term_is_int_p(Id2, Terms)) of
-                true ->
-                    Pf = xan_s_cc_find_proof(Adj, Id1, Id2),
-                    case (not (Pf =:= nil orelse Pf =:= [])) of
-                        true -> xan_s_cc_collect_int_eqs_inner(Id1, al_cdr(Rest), Terms, Adj, al_cons(al_vec([Id1, Id2, Pf]), Acc));
-                        false -> xan_s_cc_collect_int_eqs_inner(Id1, al_cdr(Rest), Terms, Adj, Acc)
+%% Single-pass O(V+E) spanning-forest BFS emitting spanning-star CC equalities between integer terms per component.
+% local
+% !unique: Visited: !u8-vec
+% -spec xan_s_cc_int_eqs_forest(any(), integer(), any(), integer(), any(), any(), any(), any(), any(), list(integer()), any()) -> any().
+xan_s_cc_int_eqs_forest(Nodes, Root, Edges, Cur, Pf, Qf, Qb, Terms, Pv, Visited, Acc) ->
+    case (not (Edges =:= nil orelse Edges =:= [])) of
+        true -> E = al_car(Edges),
+        Nxt = al_car(E),
+        Epf = al_cdr(E),
+        case (al_at(Visited, Nxt) =:= 1) of
+            true -> xan_s_cc_int_eqs_forest(Nodes, Root, al_cdr(Edges), Cur, Pf, Qf, Qb, Terms, Pv, Visited, Acc);
+            false ->
+                Npf = case (al_car(Pf) =:= refl) of
+                    true -> Epf;
+                    false -> [trans, Cur, Pf, Epf]
+                end,
+                Nacc = case al_truthy(xan_term_is_int_p(Nxt, Terms)) of
+                    true -> al_cons(al_vec([Root, Nxt, Npf]), Acc);
+                    false -> Acc
+                end,
+                xan_s_cc_int_eqs_forest(
+                    Nodes,
+                    Root,
+                    al_cdr(Edges),
+                    Cur,
+                    Pf,
+                    Qf,
+                    al_cons(al_cons(Nxt, Npf), Qb),
+                    Terms,
+                    Pv,
+                    u8_vec_set(Visited, Nxt, 1),
+                    Nacc
+                )
+        end;
+        false -> case (not (Qf =:= nil orelse Qf =:= [])) of
+            true -> It = al_car(Qf),
+            Ncur = al_car(It),
+            Npf_1 = al_cdr(It),
+            xan_s_cc_int_eqs_forest(
+                Nodes,
+                Root,
+                al_at(Pv, Ncur),
+                Ncur,
+                Npf_1,
+                al_cdr(Qf),
+                Qb,
+                Terms,
+                Pv,
+                Visited,
+                Acc
+            );
+            false -> case (not (Qb =:= nil orelse Qb =:= [])) of
+                true -> Nf = lists:reverse(Qb),
+                It_1 = al_car(Nf),
+                Ncur_1 = al_car(It_1),
+                Npf_2 = al_cdr(It_1),
+                xan_s_cc_int_eqs_forest(
+                    Nodes,
+                    Root,
+                    al_at(Pv, Ncur_1),
+                    Ncur_1,
+                    Npf_2,
+                    al_cdr(Nf),
+                    nil,
+                    Terms,
+                    Pv,
+                    Visited,
+                    Acc
+                );
+                false -> case (not (Nodes =:= nil orelse Nodes =:= [])) of
+                    true -> R = al_car(Nodes),
+                    case ((al_at(Visited, R) =:= 1) orelse (not al_truthy(xan_term_is_int_p(R, Terms)))) of
+                        true -> xan_s_cc_int_eqs_forest(al_cdr(Nodes), Root, nil, Cur, Pf, nil, nil, Terms, Pv, Visited, Acc);
+                        false ->
+                            xan_s_cc_int_eqs_forest(
+                                al_cdr(Nodes),
+                                R,
+                                al_at(Pv, R),
+                                R,
+                                [refl, R],
+                                nil,
+                                nil,
+                                Terms,
+                                Pv,
+                                u8_vec_set(Visited, R, 1),
+                                Acc
+                            )
                     end;
-                false -> xan_s_cc_collect_int_eqs_inner(Id1, al_cdr(Rest), Terms, Adj, Acc)
+                    false -> Acc
+                end
             end
+        end
     end.
 
-%% Collect integer-typed term pairs made equal by congruence closure for Nelson-Oppen propagation into the LIA solver.
-xan_s_cc_collect_int_eqs_list(Tids, Terms, Adj, Acc) ->
-    case ((Tids =:= nil orelse Tids =:= []) orelse al_null(al_cdr(Tids))) of
+%% Harvest CC-proved spanning-star equalities between integer-typed terms in O(V+E) to bridge into the LIA solver.
+% -spec xan_s_cc_collect_int_eqs(any(), any(), list(), any()) -> any().
+xan_s_cc_collect_int_eqs(Tids, Terms, Adj, Acc) ->
+    Act = al_at(Adj, 1),
+    case (Act =:= nil orelse Act =:= []) of
         true -> Acc;
         false ->
-            Id1 = al_car(Tids),
-            case al_truthy(xan_term_is_int_p(Id1, Terms)) of
-                true ->
-                    xan_s_cc_collect_int_eqs_list(
-                        al_cdr(Tids),
-                        Terms,
-                        Adj,
-                        xan_s_cc_collect_int_eqs_inner(Id1, al_cdr(Tids), Terms, Adj, Acc)
-                    );
-                false -> xan_s_cc_collect_int_eqs_list(al_cdr(Tids), Terms, Adj, Acc)
-            end
-    end.
-
-%% Harvest all CC-proved equalities between integer-typed terms to bridge into the LIA solver.
-xan_s_cc_collect_int_eqs(Tids, Terms, Adj, Acc) ->
-    case (al_len(Adj) =:= 0) of
-        true -> Acc;
-        false -> xan_s_cc_collect_int_eqs_list(maps:keys(Adj), Terms, Adj, Acc)
+            xan_s_cc_int_eqs_forest(
+                Act,
+                0,
+                nil,
+                0,
+                nil,
+                nil,
+                nil,
+                Terms,
+                al_at(Adj, 2),
+                al_vec(lists:duplicate(al_at(Adj, 0), 0)),
+                Acc
+            )
     end.
 
 %% Solver state: (vec mixes bank-n steps-rev active step-limit)
@@ -2935,13 +3191,21 @@ xan_s_find_unit_eq(Eqs, NlVars) ->
             end
     end.
 
+%% Return true when dense term ID `v` is flagged as participating in a nonlinear term inside `nlv`.
+% local
+% -spec xan_s_nl_var_p(integer(), list(integer())) -> boolean().
+xan_s_nl_var_p(V, Nlv) ->
+    ((V >= 0) andalso (V < al_len(Nlv)) andalso (al_at(Nlv, V) =:= 1)).
+
 %% Select the largest-ID non-NL variable with coefficient +/-1 for Gaussian unit-equality elimination.
+% -spec xan_s_pick_unit_var(any(), list(integer()), any()) -> any().
 xan_s_pick_unit_var(Cs, NlVars, Best) ->
     case (Cs =:= nil orelse Cs =:= []) of
         true -> Best;
         false ->
             P = al_car(Cs),
-            case (((al_cdr(P) == 1) orelse (al_cdr(P) == -1)) andalso (not maps:is_key(al_car(P), NlVars))) of
+            case (((al_cdr(P) == 1) orelse (al_cdr(P) == -1)) andalso
+                (not al_truthy(xan_s_nl_var_p(al_car(P), NlVars)))) of
                 true ->
                     case ((Best =:= nil orelse Best =:= []) orelse (al_car(P) > al_car(Best))) of
                         true -> xan_s_pick_unit_var(al_cdr(Cs), NlVars, P);
@@ -3468,9 +3732,20 @@ xan_s_backsub_int(Trace, Asgn) ->
             end
     end.
 
-%% Single-pass classification of nonlinear terms:
+%% Mark term ID `i` in a dense `!u8-vec` membership bitmap if `i` lies in bounds.
+% local
+% !unique: V: !u8-vec, -> !u8-vec
+% -spec xan_s_u8_mark(list(integer()), integer()) -> list(integer()).
+xan_s_u8_mark(V, I) ->
+    case ((I >= 0) andalso (I < al_len(V))) of
+        true -> u8_vec_set(V, I, 1);
+        false -> V
+    end.
+
+%% Single-pass classification of nonlinear terms using a dense `!u8-vec` bitmap for `nl-vars`:
 %% (vec static-nl-tids dyn-nl-tids has-mul nl-vars)
-% -spec xan_s_classify_nl_loop(xan_intlist(), #{integer() => any()}, xan_intlist(), xan_intlist(), boolean(), xan_intuset()) -> list(any()).
+% !unique: Nlv: !u8-vec
+% -spec xan_s_classify_nl_loop(xan_intlist(), #{integer() => any()}, xan_intlist(), xan_intlist(), boolean(), list(integer())) -> list(any()).
 xan_s_classify_nl_loop(Tids, Terms, Snl, Dnl, HasMul, Nlv) ->
     case (Tids =:= nil orelse Tids =:= []) of
         true -> al_vec([lists:reverse(Snl), lists:reverse(Dnl), HasMul, Nlv]);
@@ -3485,19 +3760,19 @@ xan_s_classify_nl_loop(Tids, Terms, Snl, Dnl, HasMul, Nlv) ->
                     true -> al_cons(Tid, Snl);
                     false -> Snl
                 end,
-                M1 = al_put(Nlv, Tid, true),
-                M2 = al_put(M1, A, true),
-                M3 = al_put(M2, B, true),
+                M1 = xan_s_u8_mark(Nlv, Tid),
+                M2 = xan_s_u8_mark(M1, A),
+                M3 = xan_s_u8_mark(M2, B),
                 xan_s_classify_nl_loop(al_cdr(Tids), Terms, Snl1, al_cons(Tid, Dnl), true, M3);
                 false -> case (Tag =:= fdiv) of
-                    true -> M1_1 = al_put(Nlv, Tid, true),
-                    M2_1 = al_put(M1_1, al_at(Td, 1), true),
-                    M3_1 = al_put(M2_1, al_at(Td, 2), true),
+                    true -> M1_1 = xan_s_u8_mark(Nlv, Tid),
+                    M2_1 = xan_s_u8_mark(M1_1, al_at(Td, 1)),
+                    M3_1 = xan_s_u8_mark(M2_1, al_at(Td, 2)),
                     xan_s_classify_nl_loop(al_cdr(Tids), Terms, Snl, al_cons(Tid, Dnl), HasMul, M3_1);
                     false -> case (Tag =:= fmod) of
-                        true -> M1_2 = al_put(Nlv, Tid, true),
-                        M2_2 = al_put(M1_2, al_at(Td, 1), true),
-                        M3_2 = al_put(M2_2, al_at(Td, 2), true),
+                        true -> M1_2 = xan_s_u8_mark(Nlv, Tid),
+                        M2_2 = xan_s_u8_mark(M1_2, al_at(Td, 1)),
+                        M3_2 = xan_s_u8_mark(M2_2, al_at(Td, 2)),
                         xan_s_classify_nl_loop(al_cdr(Tids), Terms, Snl, Dnl, HasMul, M3_2);
                         false -> case ((Tag =:= 'fdiv-c') orelse (Tag =:= 'fmod-c')) of
                             true -> xan_s_classify_nl_loop(al_cdr(Tids), Terms, al_cons(Tid, Snl), Dnl, HasMul, Nlv);
@@ -3509,8 +3784,19 @@ xan_s_classify_nl_loop(Tids, Terms, Snl, Dnl, HasMul, Nlv) ->
     end.
 
 %% Scan all term IDs to classify nonlinear subterms (squares, products, divisions) for nonlinear bound-tightening lemmas.
-xan_s_classify_nl(AllTids, Terms) ->
-    xan_s_classify_nl_loop(AllTids, Terms, nil, nil, nil, #{}).
+% -spec xan_s_classify_nl(any(), any(), integer()) -> any().
+xan_s_classify_nl(AllTids, Terms, NextId) ->
+    xan_s_classify_nl_loop(
+        AllTids,
+        Terms,
+        nil,
+        nil,
+        nil,
+        al_vec(lists:duplicate(case (NextId > 0) of
+            true -> NextId;
+            false -> 1
+        end, 0))
+    ).
 
 %% Certifying single-pass interval bound propagation for nonlinear terms:
 %% Given active inequalities and current single-var bounds (lom/him), derive tighter
@@ -4011,13 +4297,13 @@ xan_s_add_adj_ints(Ks, Terms, M) ->
     end.
 
 %% Collect the minimal set of integer term IDs shared across congruence buckets, disequalities, and EUF edges to avoid wasteful Nelson-Oppen probing.
-% -spec xan_s_cc_relevant_ints(list(xan_intlist()), list({integer(), integer()}), #{integer() => any()}, #{integer() => any()}) -> xan_intlist().
+% -spec xan_s_cc_relevant_ints(list(xan_intlist()), list({integer(), integer()}), list(), #{integer() => any()}) -> xan_intlist().
 xan_s_cc_relevant_ints(Buckets, HypsTne, Adj, Terms) ->
     M0 = xan_s_add_buckets_int_args(Buckets, Terms, #{}),
     M1 = xan_s_add_tne_ints(HypsTne, Terms, M0),
-    M2 = case (al_len(Adj) =:= 0) of
+    M2 = case al_null(al_at(Adj, 1)) of
         true -> M1;
-        false -> xan_s_add_adj_ints(maps:keys(Adj), Terms, M1)
+        false -> xan_s_add_adj_ints(al_at(Adj, 1), Terms, M1)
     end,
     maps:keys(M2).
 
@@ -4087,9 +4373,9 @@ xan_s_cc_add_lia_eqs_loop(Tids, AllTids, HypsLe, HypsTeq, Terms, NlInfo, Adj, Ch
 %% Returns (cons 'ok cert) | (cons 'kernel-err msg) | (cons 'unproved nil)
 xan_prove_refutation_core(HypsLe, HypsTeq, HypsTne, NextId, Terms) ->
     AllTids = xan_s_collect_tids_loop(NextId, nil),
-    NlInfo = xan_s_classify_nl(AllTids, Terms),
+    NlInfo = xan_s_classify_nl(AllTids, Terms, NextId),
     Buckets = xan_s_cc_build_buckets(AllTids, Terms),
-    Adj0 = xan_s_cc_init_hyps(HypsTeq, #{}),
+    Adj0 = xan_s_cc_init_hyps(HypsTeq, xan_s_adj_empty(NextId)),
     Adj1 = xan_s_cc_add_struct_projs(AllTids, Terms, Adj0),
     Adj2 = xan_s_cc_add_vec_axioms(AllTids, AllTids, HypsLe, HypsTeq, Terms, NlInfo, Adj1),
     Adj3 = xan_s_cc_saturate_buckets(Buckets, Terms, Adj2, 5),

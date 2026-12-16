@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 193 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 194 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -3134,6 +3134,29 @@ export function xaAirOptLScCompactLoop(blocks: unknown, b: unknown, nb: unknown,
 }
 
 /**
+ * Fast O(|rpo| + attrs) pre-check: true iff `rpo` contains at least one non-entry, non-handler, non-abnormal block with
+ * block parameters and incoming edges (necessary for `xa-air-opt-l-sc-find-elim` to inspect `mut-m` or eliminate any param).
+ */
+// local
+function xaAirOptLScHasElimBlkP(rpo: unknown, blocks: unknown, inEdgesM: unknown, abnormalM: unknown): boolean {
+  if ((rpo === null)) {
+    return null;
+  } else {
+    const b = head(rpo);
+    const blk = al_vec_ref(blocks, b);
+    if (((!(b === 0n)) &&
+      pairp(xaAirBlkParams(blk)) &&
+      (!abnormalM.has(b)) &&
+      (!(al_truthy(xaAirOptTagsHasP(xaAirBlkAttrs(blk), "handler")))) &&
+      pairp((inEdgesM.get(b) ?? null)))) {
+      return true;
+    } else {
+      return xaAirOptLScHasElimBlkP(tail(rpo), blocks, inEdgesM, abnormalM);
+    }
+  }
+}
+
+/**
  * Runs AIR-L trivial/loop-invariant block-parameter elimination, single-predecessor jump block merging,
  * and unreachable-block compaction; returns (blocks blkidx changed rpo-pair).
  */
@@ -3159,8 +3182,15 @@ export function xaAirOptLSimpCfgCore(blocks: unknown, origBlocks: unknown, blkid
     const rr1 = ((rw === null) ? rr : xaAirOptBlksRpoOpt(bs, blkidx, null));
     const rpo1 = head(rr1);
     const rn1 = tail(rr1);
-    const mutM = xaAirOptLScBuildMutSet(origBlocks, inEdgesM, valtbl);
-    const el = xaAirOptLScFindElim(rpo1, bs, origBlocks, inEdgesM, abnormalM, rn1, valtbl, mutM, new Map(), new Map(), new Map());
+    const hasEl = xaAirOptLScHasElimBlkP(rpo1, bs, inEdgesM, abnormalM);
+    const el = (
+      (!al_truthy(hasEl))
+        ? [new Map(), new Map(), new Map()]
+        : (() => {
+          const mutM = xaAirOptLScBuildMutSet(origBlocks, inEdgesM, valtbl);
+          return xaAirOptLScFindElim(rpo1, bs, origBlocks, inEdgesM, abnormalM, rn1, valtbl, mutM, new Map(), new Map(), new Map());
+        })()
+    );
     const dropM = nth(0n, el);
     const newBpM = nth(1n, el);
     const subst = nth(2n, el);

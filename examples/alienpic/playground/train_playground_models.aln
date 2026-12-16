@@ -397,9 +397,15 @@
                 "U: solve 88 plus 17\nA: {\"tool\":\"unknown\"}")))
     (append a21 (append a22 (append a23 a24)))))
 
-;; Concatenate sample strings with newlines for BPE training.
+;; Concatenate sample strings with newlines into a linear !strbuf for BPE training.
+(def- join-samples-loop ((xs (list str)) (sb !strbuf)) -> str
+  (if (null xs)
+    (strbuf-to-str sb)
+    (join-samples-loop (cdr xs) (strbuf-push-byte! (strbuf-push-str! sb (car xs)) 10))))
+
+;; Concatenate sample strings with newlines for BPE training in O(N) time.
 (def- join-samples ((xs (list str)) (acc str)) -> str
-  (if (null xs) acc (join-samples (cdr xs) (cat acc (car xs) "\n"))))
+  (join-samples-loop xs (strbuf-push-str! (strbuf-new 256) acc)))
 
 ;; Build a length-n pvec of (0 . 0) placeholder merge pairs.
 (def- pvec-make-pairs ((n i64) (acc (pvec (pair i64 i64)))) -> (pvec (pair i64 i64))
@@ -459,11 +465,15 @@
     (let ((v (if (or (fx< i (fx- prompt-len 1)) (fx>= i resp-end)) -100 (car full))))
       (build-masked-target (cdr full) prompt-len resp-end (fx+ i 1) (cons v acc)))))
 
-;; Build batch [B, S] input and masked target token lists from (prompt . response) corpus pairs.
+;; Prepend elements of xs onto acc in reverse order in O(|xs|) time and O(1) stack.
+(def- rev-append-i64 ((xs (list i64)) (acc (list i64))) -> (list i64)
+  (if (null xs) acc (rev-append-i64 (cdr xs) (cons (car xs) acc))))
+
+;; Build batch [B, S] input and masked target token lists from (prompt . response) corpus pairs in O(B * S) time.
 (def- build-lm-batch ((tok bpe/BpeTokenizer) (xs (list str)) (seq-len i64) (eos-id i64)
                       (ax (list i64)) (ay (list i64))) -> (pair (list i64) (list i64))
   (if (null xs)
-    (cons ax ay)
+    (cons (reverse ax) (reverse ay))
     (let* ((s (car xs))
            (sep (string-find s "\nA: " 0))
            (pstr (if (fx>= sep 0) (sub s 0 (fx+ sep 4)) s))
@@ -477,7 +487,7 @@
            (in-s (drop-last full nil))
            (tg-raw (cdr full))
            (tg-s (build-masked-target tg-raw plen (fx+ plen rlen) 0 nil)))
-      (build-lm-batch tok (cdr xs) seq-len eos-id (append ax in-s) (append ay tg-s)))))
+      (build-lm-batch tok (cdr xs) seq-len eos-id (rev-append-i64 in-s ax) (rev-append-i64 tg-s ay)))))
 
 ;; Extract (ok . val) from runtime result or raise contextual error.
 (def- rt-ok ((name str) (r any)) -> any

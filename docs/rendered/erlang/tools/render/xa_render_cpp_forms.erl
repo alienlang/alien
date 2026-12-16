@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 113 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 116 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xar_cpp_pat_vec/7, xar_cpp_scrut_is_variant_p/4, xar_cpp_field_access/4, xar_cpp_pat_field_boxed_p/4, xar_cpp_pat_struct_fields_direct/7, xar_cpp_pat_struct/6, xar_cpp_pat_quote_eq/2, xar_cpp_pat_cond/4, xar_cpp_pat_collect_vec_binds/6, xar_cpp_pat_collect_struct_binds_direct/8, xar_cpp_pat_collect_binds/5, xar_cpp_under_prefixed_p/1, xar_cpp_emit_pat_binds/6, xar_cpp_match_struct_pat_info/4, xar_cpp_flatten_ws_loop/8, xar_cpp_flatten_ws/1, xar_cpp_render_guard_with_binds/4, xar_cpp_emit_nil_fallback/5, xar_cpp_render_match_or_guarded/15, xar_cpp_match_has_guard_p/1, xar_cpp_render_match_clauses_loop/10, xar_cpp_render_match_clauses/8, xar_cpp_collect_muts/2, xar_cpp_sym_mut_in_p/2, xar_cpp_emit_ret_str/4, xar_cpp_emit_let_line/7, xar_cpp_expr_is_opt_call_p/3, xar_cpp_let_prep_loop/6, xar_cpp_emit_let_bnds/3, xar_cpp_letstar_emit_loop/6, xar_cpp_mvlet_bind_loop/7, xar_cpp_any_true_p/1, xar_cpp_emit_void_lines/3, xar_cpp_emit_mvlet_direct/7, xar_cpp_scalar_lit_p/1, xar_cpp_emit_mvlet/5, xar_cpp_wrapped_parens_loop/6, xar_cpp_strip_outer_parens/1, xar_cpp_render_if_chain/10, xar_cpp_render_cond_chain/8, xar_cpp_case_keys_int_p/2, xar_cpp_case_all_int_p/3, xar_cpp_switch_case_labels/3, xar_cpp_split_case_default/2, xar_cpp_render_switch_clauses_opt/10, xar_cpp_case_if_cond/3, xar_cpp_render_case_if_clauses/9, xar_cpp_static_int_key_p/4, xar_cpp_render_case_stmt/7, xar_cpp_render_match_stmt/7, xar_cpp_render_recv_match_stmt/6, xar_cpp_render_stmts/7, xar_cpp_raw_param_names_loop/3, xar_ty_list_mentions_tpset_p/2, xar_ty_mentions_tpset_p/2, xar_cpp_render_param_type/4, xar_cpp_record_param_types/3, xar_cpp_record_param_lists/5, xar_cpp_fmt_params/4, xar_cpp_fmt_params_def_loop/6, xar_cpp_fmt_params_def/6, xar_cpp_clauses_values_arity/2, xar_cpp_expr_values_arity/1, xar_cpp_render_defun_proto/4, xar_cpp_collect_qq_refs_in/4, xar_cpp_collect_form_refs_in/3, xar_cpp_collect_form_refs/2, xar_cpp_collect_muts_and_used/4, xar_cpp_is_fn_or_macro_p/1, xar_cpp_fn_form_info/1, xar_cpp_collect_struct_fwds_loop/6, xar_cpp_collect_fwd_decls_loop/9, xar_cpp_render_defun_env/4, xar_cpp_prep_struct_fields/10, xar_cpp_struct_field_lines/3, xar_cpp_ctor_inits/2, xar_cpp_render_defstruct_env/5, xar_cpp_data_decl_names/7, xar_cpp_ty_refs_set_p/2, xar_cpp_ty_list_refs_set_p/2, xar_cpp_collect_ty_refs/3, xar_cpp_collect_ty_list_refs/3, xar_cpp_collect_fields_ty_refs/3, xar_cpp_collect_variants_ty_refs/3, xar_cpp_fields_ref_self_p/2, xar_cpp_data_is_self_rec_p/2, xar_cpp_data_variant_types/8, xar_cpp_render_data_fwd_decls/8, xar_cpp_render_data_variants/11, xar_cpp_render_data_env/5, xar_cpp_render_type_alias_env/3, xar_cpp_render_import/2, xar_cpp_scope_last_defs/8, xar_cpp_mod_local_vals/2, xar_cpp_expr_refs_outer_p/3, xar_cpp_mod_refs_outer_p/2, xar_cpp_type_decl_form_p/1, xar_cpp_impl_ty_refs_loop/3, xar_cpp_find_fwd_types/8, xar_cpp_mark_undef_refs/4, xar_cpp_emit_fwd_types_loop/7, xar_cpp_partition_scope/6, xar_cpp_diff_sets/3, xar_cpp_render_module_p1/6, xar_cpp_render_pass1/13, xar_cpp_add_member_refs/2, xar_cpp_collect_mod_needed_protos/7, xar_cpp_emit_split_mod_fwds/7, xar_cpp_render_module_p2/4, xar_cpp_render_pass2/9, xar_cpp_render_scope/6, xar_cpp_render_module_env/6]).
+-export([xar_cpp_pat_vec/7, xar_cpp_scrut_is_variant_p/4, xar_cpp_field_access/4, xar_cpp_pat_field_boxed_p/4, xar_cpp_pat_struct_fields_direct/7, xar_cpp_pat_struct/6, xar_cpp_pat_quote_eq/2, xar_cpp_pat_cond/4, xar_cpp_pat_collect_vec_binds/6, xar_cpp_pat_collect_struct_binds_direct/8, xar_cpp_pat_collect_binds/5, xar_cpp_under_prefixed_p/1, xar_cpp_emit_pat_binds/6, xar_cpp_match_struct_pat_info/4, xar_cpp_flatten_ws_loop/8, xar_cpp_flatten_ws/1, xar_cpp_render_guard_with_binds/4, xar_cpp_emit_nil_fallback/5, xar_cpp_render_match_or_guarded/15, xar_cpp_match_has_guard_p/1, xar_cpp_render_match_clauses_loop/10, xar_cpp_render_match_clauses/8, xar_cpp_collect_muts/2, xar_cpp_sym_mut_in_p/2, xar_cpp_emit_ret_str/4, xar_cpp_emit_let_line/7, xar_cpp_expr_is_opt_call_p/3, xar_cpp_let_prep_loop/6, xar_cpp_emit_let_bnds/3, xar_cpp_letstar_emit_loop/6, xar_cpp_mvlet_bind_loop/7, xar_cpp_any_true_p/1, xar_cpp_emit_void_lines/3, xar_cpp_emit_mvlet_direct/7, xar_cpp_scalar_lit_p/1, xar_cpp_emit_mvlet/5, xar_cpp_wrapped_parens_loop/6, xar_cpp_strip_outer_parens/1, xar_cpp_render_if_chain/10, xar_cpp_render_cond_chain/8, xar_cpp_case_keys_int_p/2, xar_cpp_case_all_int_p/3, xar_cpp_switch_case_labels/3, xar_cpp_split_case_default/2, xar_cpp_render_switch_clauses_opt/10, xar_cpp_case_if_cond/3, xar_cpp_render_case_if_clauses/9, xar_cpp_static_int_key_p/4, xar_cpp_render_case_stmt/7, xar_cpp_render_match_stmt/7, xar_cpp_render_recv_match_stmt/6, xar_cpp_render_stmts/7, xar_cpp_raw_param_names_loop/3, xar_ty_list_mentions_tpset_p/2, xar_ty_mentions_tpset_p/2, xar_cpp_render_param_type/4, xar_cpp_record_param_types/3, xar_cpp_record_param_lists/5, xar_cpp_fmt_params/4, xar_cpp_fmt_params_def_loop/6, xar_cpp_fmt_params_def/6, xar_cpp_clauses_values_arity/2, xar_cpp_expr_values_arity/1, xar_cpp_render_defun_proto/4, xar_cpp_collect_qq_refs_in/4, xar_cpp_collect_form_refs_in/3, xar_cpp_collect_form_refs/2, xar_cpp_collect_muts_and_used/4, xar_cpp_is_fn_or_macro_p/1, xar_cpp_fn_form_info/1, xar_cpp_collect_struct_fwds_loop/6, xar_cpp_collect_fwd_decls_loop/9, xar_cpp_render_defun_env/4, xar_cpp_prep_struct_fields/10, xar_cpp_struct_field_lines/3, xar_cpp_ctor_inits/2, xar_cpp_render_defstruct_env/5, xar_cpp_data_decl_names/7, xar_cpp_ty_refs_set_p/2, xar_cpp_ty_list_refs_set_p/2, xar_cpp_collect_ty_refs/3, xar_cpp_collect_ty_list_refs/3, xar_cpp_collect_fields_ty_refs/3, xar_cpp_collect_variants_ty_refs/3, xar_cpp_fields_ref_self_p/2, xar_cpp_data_is_self_rec_p/2, xar_cpp_data_variant_types/8, xar_cpp_render_data_fwd_decls/8, xar_cpp_render_data_variants/11, xar_cpp_render_data_env/5, xar_cpp_render_type_alias_env/3, xar_cpp_render_import/2, xar_cpp_scope_last_defs/8, xar_cpp_mod_local_vals/2, xar_cpp_expr_refs_outer_p/3, xar_cpp_mod_refs_outer_p/2, xar_cpp_type_decl_form_p/1, xar_cpp_impl_ty_refs_loop/3, xar_cpp_find_fwd_types/8, xar_cpp_mark_undef_refs/4, xar_cpp_emit_fwd_types_loop/7, xar_cpp_partition_scope/6, xar_cpp_diff_sets/3, xar_cpp_render_module_p1/6, xar_cpp_render_pass1/12, xar_cpp_add_member_refs/2, xar_cpp_collect_mod_needed_protos/7, xar_cpp_emit_split_mod_fwds/7, xar_cpp_render_module_p2/4, xar_cpp_render_pass2/9, xar_cpp_render_scope/6, xar_cpp_render_module_env/6]).
 
 %% Compile a `(vec ...)` match pattern into a C++20 `al_is_vec` + length check conjoined with element predicates.
 xar_cpp_pat_vec(Pats, Idx, N, Scrut, Env, Stbl, Acc) ->
@@ -3832,9 +3832,8 @@ xar_cpp_render_module_p1(Form, Env, Stbl, Annotate, Docmap, DocPfx) ->
     {values, Menv1, Mp1Str, MsplitSt} = xar_cpp_render_pass1(
         Mp1,
         LastTy,
-        AllTys,
         NeedFwd,
-        #{},
+        AllTys,
         Msplit,
         #{},
         Stbl,
@@ -3852,8 +3851,8 @@ xar_cpp_render_module_p1(Form, Env, Stbl, Annotate, Docmap, DocPfx) ->
     State = al_vec([Ns, Body, Menv1, LastVal, Mp2, Msplit, MsplitSt, DocPfx, (al_len(P1Code) > 0)]),
     {values, P1Code, State}.
 
-%% Render Pass 1 forms (exports, imports, types, and modules in source order) before function forward decls.
-xar_cpp_render_pass1(Items, LastTy, AllTys, FwdTypes, Defined, SplitMods, SplitStates, Stbl, Annotate, Env, Docmap, DocPfx, Acc) ->
+%% Render Pass 1 forms (exports, imports, types, and modules in source order) before function forward decls, threading `undef-set` linearly.
+xar_cpp_render_pass1(Items, LastTy, FwdTypes, UndefSet, SplitMods, SplitStates, Stbl, Annotate, Env, Docmap, DocPfx, Acc) ->
     case (Items =:= nil orelse Items =:= []) of
         true -> {values, Env, bytes_concat(lists:reverse(Acc)), SplitStates};
         false ->
@@ -3885,9 +3884,8 @@ xar_cpp_render_pass1(Items, LastTy, AllTys, FwdTypes, Defined, SplitMods, SplitS
                 xar_cpp_render_pass1(
                     Rem,
                     LastTy,
-                    AllTys,
                     FwdTypes,
-                    Defined,
+                    UndefSet,
                     SplitMods,
                     SplitStates,
                     Stbl,
@@ -3906,9 +3904,8 @@ xar_cpp_render_pass1(Items, LastTy, AllTys, FwdTypes, Defined, SplitMods, SplitS
                     xar_cpp_render_pass1(
                         Rem,
                         LastTy,
-                        AllTys,
                         FwdTypes,
-                        Defined,
+                        UndefSet,
                         SplitMods,
                         SplitStates,
                         Stbl,
@@ -3927,9 +3924,8 @@ xar_cpp_render_pass1(Items, LastTy, AllTys, FwdTypes, Defined, SplitMods, SplitS
                         xar_cpp_render_pass1(
                             Rem,
                             LastTy,
-                            AllTys,
                             FwdTypes,
-                            Defined,
+                            UndefSet,
                             SplitMods,
                             SplitStates,
                             Stbl,
@@ -3948,9 +3944,8 @@ xar_cpp_render_pass1(Items, LastTy, AllTys, FwdTypes, Defined, SplitMods, SplitS
                             xar_cpp_render_pass1(
                                 Rem,
                                 LastTy,
-                                AllTys,
                                 FwdTypes,
-                                Defined,
+                                UndefSet,
                                 SplitMods,
                                 SplitStates,
                                 Stbl,
@@ -3970,9 +3965,8 @@ xar_cpp_render_pass1(Items, LastTy, AllTys, FwdTypes, Defined, SplitMods, SplitS
                                 xar_cpp_render_pass1(
                                     Rem,
                                     LastTy,
-                                    AllTys,
                                     FwdTypes,
-                                    Defined,
+                                    UndefSet,
                                     SplitMods,
                                     SplitStates,
                                     Stbl,
@@ -4005,9 +3999,8 @@ xar_cpp_render_pass1(Items, LastTy, AllTys, FwdTypes, Defined, SplitMods, SplitS
                                             xar_cpp_render_pass1(
                                                 Rem,
                                                 LastTy,
-                                                AllTys,
                                                 FwdTypes,
-                                                Defined,
+                                                UndefSet,
                                                 SplitMods,
                                                 al_put(SplitStates, Idx, Mstate),
                                                 Stbl,
@@ -4027,9 +4020,8 @@ xar_cpp_render_pass1(Items, LastTy, AllTys, FwdTypes, Defined, SplitMods, SplitS
                                             xar_cpp_render_pass1(
                                                 Rem,
                                                 LastTy,
-                                                AllTys,
                                                 FwdTypes,
-                                                Defined,
+                                                UndefSet,
                                                 SplitMods,
                                                 SplitStates,
                                                 Stbl,
@@ -4048,9 +4040,8 @@ xar_cpp_render_pass1(Items, LastTy, AllTys, FwdTypes, Defined, SplitMods, SplitS
                                             xar_cpp_render_pass1(
                                                 Rem,
                                                 LastTy,
-                                                AllTys,
                                                 FwdTypes,
-                                                Defined,
+                                                UndefSet,
                                                 SplitMods,
                                                 SplitStates,
                                                 Stbl,
@@ -4061,7 +4052,6 @@ xar_cpp_render_pass1(Items, LastTy, AllTys, FwdTypes, Defined, SplitMods, SplitS
                                                 Acc
                                             );
                                         false ->
-                                            UndefSet = xar_cpp_diff_sets(maps:keys(AllTys), Defined, #{}),
                                             Code_6 = case al_truthy(xar_str_eq2(Hn, "struct", "defstruct")) of
                                                 true -> xar_cpp_render_defstruct_env(F, Env, Stbl, FwdTypes, UndefSet);
                                                 false -> case al_truthy(xar_str_eq2(Hn, "data", "deftype")) of
@@ -4080,9 +4070,8 @@ xar_cpp_render_pass1(Items, LastTy, AllTys, FwdTypes, Defined, SplitMods, SplitS
                                             xar_cpp_render_pass1(
                                                 Rem,
                                                 LastTy,
-                                                AllTys,
                                                 FwdTypes,
-                                                al_put(Defined, Tlow, true),
+                                                maps:remove(Tlow, UndefSet),
                                                 SplitMods,
                                                 SplitStates,
                                                 Stbl,
@@ -4116,6 +4105,71 @@ xar_cpp_add_member_refs(Ks, Acc) ->
             xar_cpp_add_member_refs(al_cdr(Ks), A2)
     end.
 
+%% Insert symbol `s` and its trailing `/member` suffix (if any) into `acc` when `s` is not yet recorded.
+% local
+xar_cpp_put_member_ref(S, Acc) ->
+    case maps:is_key(S, Acc) of
+        true -> Acc;
+        false ->
+            Sl = xar_last_slash_loop(S, 0, al_len(S), -1),
+            A1 = al_put(Acc, S, true),
+            case ((Sl > 0) andalso (al_wrap((Sl + 1)) < al_len(S))) of
+                true -> al_put(A1, al_sub(S, al_wrap((Sl + 1)), al_len(S)), true);
+                false -> A1
+            end
+    end.
+
+%% Walk unquoted subexpressions inside quasiquote, inserting referenced symbols and `/member` suffixes into `acc`.
+% local
+xar_cpp_collect_qq_member_refs(Expr, Depth, Acc) ->
+    case (not (is_list(Expr) andalso Expr =/= [])) of
+        true -> Acc;
+        false ->
+            A = al_car(Expr),
+            case (is_atom(A) andalso
+                ((A =:= unquote) orelse (A =:= 'unquote-splicing')) andalso
+                al_pairp(al_cdr(Expr))) of
+                true -> case (Depth =:= 1) of
+                    true -> xar_cpp_collect_member_refs(al_car(al_cdr(Expr)), Acc);
+                    false -> xar_cpp_collect_qq_member_refs(al_car(al_cdr(Expr)), al_wrap((Depth - 1)), Acc)
+                end;
+                false -> case (is_atom(A) andalso (A =:= quasiquote) andalso al_pairp(al_cdr(Expr))) of
+                    true -> xar_cpp_collect_qq_member_refs(al_car(al_cdr(Expr)), al_wrap((Depth + 1)), Acc);
+                    false -> case (is_list(A) andalso A =/= []) of
+                        true -> xar_cpp_collect_qq_member_refs(al_cdr(Expr), Depth, xar_cpp_collect_qq_member_refs(A, Depth, Acc));
+                        false -> xar_cpp_collect_qq_member_refs(al_cdr(Expr), Depth, Acc)
+                    end
+                end
+            end
+    end.
+
+%% Incrementally collect every referenced symbol and its trailing `/member` suffix in `expr` into `acc` (O(|expr|)).
+% local
+xar_cpp_collect_member_refs(Expr, Acc) ->
+    case (is_list(Expr) andalso Expr =/= []) of
+        true -> A = al_car(Expr),
+        case is_atom(A) of
+            true -> case (A =:= quote) of
+                true -> Acc;
+                false -> case (A =:= quasiquote) of
+                    true -> case al_pairp(al_cdr(Expr)) of
+                        true -> xar_cpp_collect_qq_member_refs(al_car(al_cdr(Expr)), 1, Acc);
+                        false -> Acc
+                    end;
+                    false -> xar_cpp_collect_member_refs(al_cdr(Expr), xar_cpp_put_member_ref(al_str(A), Acc))
+                end
+            end;
+            false -> case (is_list(A) andalso A =/= []) of
+                true -> xar_cpp_collect_member_refs(al_cdr(Expr), xar_cpp_collect_member_refs(A, Acc));
+                false -> xar_cpp_collect_member_refs(al_cdr(Expr), Acc)
+            end
+        end;
+        false -> case is_atom(Expr) of
+            true -> xar_cpp_put_member_ref(al_str(Expr), Acc);
+            false -> Acc
+        end
+    end.
+
 %% Collect prototypes for functions inside a split module referenced by any earlier form in the enclosing scope.
 xar_cpp_collect_mod_needed_protos(Body, Idx, LastVal, WantRefs, Menv, Stbl, Acc) ->
     case (Body =:= nil orelse Body =:= []) of
@@ -4147,7 +4201,7 @@ xar_cpp_collect_mod_needed_protos(Body, Idx, LastVal, WantRefs, Menv, Stbl, Acc)
     end.
 
 %% Emit `namespace M { protos... }` forward decls for split modules whose functions are referenced by earlier enclosing forms.
-xar_cpp_emit_split_mod_fwds(Forms, Idx, SplitMods, SplitStates, SeenRefs, Stbl, Acc) ->
+xar_cpp_emit_split_mod_fwds(Forms, Idx, SplitMods, SplitStates, WantRefs, Stbl, Acc) ->
     case (Forms =:= nil orelse Forms =:= []) of
         true -> bytes_concat(lists:reverse(Acc));
         false ->
@@ -4160,19 +4214,18 @@ xar_cpp_emit_split_mod_fwds(Forms, Idx, SplitMods, SplitStates, SeenRefs, Stbl, 
                     Body = al_at(St, 1),
                     Menv1 = al_at(St, 2),
                     MlastVal = al_at(St, 3),
-                    Want = xar_cpp_add_member_refs(maps:keys(SeenRefs), #{}),
-                    Protos = xar_cpp_collect_mod_needed_protos(Body, 0, MlastVal, Want, Menv1, Stbl, nil),
+                    Protos = xar_cpp_collect_mod_needed_protos(Body, 0, MlastVal, WantRefs, Menv1, Stbl, nil),
                     Blk = case (al_len(Protos) =:= 0) of
                         true -> "";
                         false -> ("namespace " ++ Ns ++ " {\n" ++ Protos ++ "}  // namespace " ++ Ns ++ "\n\n")
                     end,
-                    Seen2 = xar_cpp_collect_form_refs(F, SeenRefs),
+                    Want2 = xar_cpp_collect_member_refs(F, WantRefs),
                     xar_cpp_emit_split_mod_fwds(
                         Rem,
                         al_wrap((Idx + 1)),
                         SplitMods,
                         SplitStates,
-                        Seen2,
+                        Want2,
                         Stbl,
                         case (al_len(Blk) > 0) of
                             true -> al_cons(Blk, Acc);
@@ -4183,11 +4236,11 @@ xar_cpp_emit_split_mod_fwds(Forms, Idx, SplitMods, SplitStates, SeenRefs, Stbl, 
                     Skip = ((is_list(F) andalso F =/= []) andalso
                         is_atom(al_car(F)) andalso
                         ((al_car(F) =:= export) orelse (al_car(F) =:= import))),
-                    Seen2_1 = case al_truthy(Skip) of
-                        true -> SeenRefs;
-                        false -> xar_cpp_collect_form_refs(F, SeenRefs)
+                    Want2_1 = case al_truthy(Skip) of
+                        true -> WantRefs;
+                        false -> xar_cpp_collect_member_refs(F, WantRefs)
                     end,
-                    xar_cpp_emit_split_mod_fwds(Rem, al_wrap((Idx + 1)), SplitMods, SplitStates, Seen2_1, Stbl, Acc)
+                    xar_cpp_emit_split_mod_fwds(Rem, al_wrap((Idx + 1)), SplitMods, SplitStates, Want2_1, Stbl, Acc)
             end
     end.
 
@@ -4392,9 +4445,8 @@ xar_cpp_render_scope(Forms, Env, Stbl, Annotate, Docmap, DocPfx) ->
     {values, Env1, P1Str, SplitStates} = xar_cpp_render_pass1(
         P1,
         LastTy,
-        AllTys,
         NeedFwd,
-        #{},
+        AllTys,
         SplitMods,
         #{},
         Stbl,

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 113 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 138 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -14,19 +14,21 @@ macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t {
 alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
 fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
 fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand
+fn al_vec_ref<T: Clone>(v: impl AsRef<[T]>, i: i64) -> T { let s = v.as_ref(); let k = if i < 0 { (s.len() as i64) + i } else { i }; s[k as usize].clone() }
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
-/// Construct an empty 8-slot HAMT-backed e-graph state vector.
+/// Construct an empty 9-slot e-graph state vector backed by dense 32-way persistent vectors.
 pub fn xao_eg_empty() -> Val {
     vec![
         0,
+        pvec_empty(),
+        pvec_empty(),
         HashMap::new(),
-        HashMap::new(),
-        HashMap::new(),
-        HashMap::new(),
+        pvec_empty(),
         None,
+        pvec_empty(),
         HashMap::new(),
-        HashMap::new()
+        pvec_empty()
     ]
 }
 
@@ -35,13 +37,14 @@ pub fn xao_eg_next(eg: Vec<Val>) -> i64 {
     al_at(eg, 0)
 }
 
-/// Return the union-find parent HAMT from an e-graph.
-pub fn xao_eg_uf(eg: Vec<Val>) -> XaoIntMap {
+/// Return the union-find parent persistent vector from an e-graph.
+pub fn xao_eg_uf(eg: Vec<Val>) -> Vec<i64> {
     al_at(eg, 1)
 }
 
-/// Return the node-ID to node-data HAMT from an e-graph.
-pub fn xao_eg_raw(eg: Vec<Val>) -> XaoRawTable {
+/// Return the internal node-ID to node-data persistent vector from an e-graph.
+// local
+fn xao_eg_raw_pv(eg: Vec<Val>) -> Vec<Vec<Val>> {
     al_at(eg, 2)
 }
 
@@ -50,8 +53,9 @@ pub fn xao_eg_hcons(eg: Vec<Val>) -> XaoHconsMap {
     al_at(eg, 3)
 }
 
-/// Return the root class-ID to member node-ID list HAMT from an e-graph.
-pub fn xao_eg_classes(eg: Vec<Val>) -> XaoClassMap {
+/// Return the internal root class-ID to member node-ID list persistent vector from an e-graph.
+// local
+fn xao_eg_cls_pv(eg: Vec<Val>) -> Vec<XaoIntList> {
     al_at(eg, 4)
 }
 
@@ -60,14 +64,71 @@ pub fn xao_eg_pedges(eg: Vec<Val>) -> Vec<Vec<Val>> {
     al_at(eg, 5)
 }
 
-/// Return the HAMT of node IDs marked reduced by directional rewrites (for extraction tie-breaking).
-pub fn xao_eg_reduced(eg: Vec<Val>) -> XaoIntSet {
+/// Return the internal reduced-flag persistent vector from an e-graph.
+// local
+fn xao_eg_red_pv(eg: Vec<Val>) -> Vec<bool> {
     al_at(eg, 6)
 }
 
 /// Return the operator-indexed HAMT mapping op symbols to canonical node IDs for fast e-matching.
 pub fn xao_eg_opnids(eg: Vec<Val>) -> XaoOpnidsMap {
     al_at(eg, 7)
+}
+
+/// Return the internal union-find rank persistent vector from an e-graph.
+// local
+fn xao_eg_rank_pv(eg: Vec<Val>) -> Vec<i64> {
+    al_at(eg, 8)
+}
+
+/// Materialize a HAMT raw node table from `raw-pv` on demand for external callers.
+// local
+// !unique: acc: (!map i64 vec)
+fn xao_pv_to_raw_map(pv: Vec<Vec<Val>>, i: i64, n: i64, acc: HashMap<i64, Vec<Val>>) -> XaoRawTable {
+    if (i >= n) {
+        acc
+    } else {
+        xao_pv_to_raw_map(pv, al_wrap((i + 1)), n, map_put(acc, i, pvec_ref(pv, i)))
+    }
+}
+
+/// Materialize a HAMT class-membership table from `cls-pv` on demand for external callers.
+// local
+fn xao_pv_to_cls_map(pv: Vec<XaoIntList>, i: i64, n: i64, acc: XaoUniqClassMap) -> XaoClassMap {
+    if (i >= n) {
+        acc
+    } else {
+        let xs = pvec_ref(pv, i);
+        xao_pv_to_cls_map(pv, al_wrap((i + 1)), n, (if xs.is_none() { acc } else { map_put(acc, i, xs) }))
+    }
+}
+
+/// Materialize a HAMT reduced-node set from `red-pv` on demand for external callers.
+// local
+fn xao_pv_to_red_map(pv: Vec<bool>, i: i64, n: i64, acc: XaoUniqIntSet) -> XaoIntSet {
+    if (i >= n) {
+        acc
+    } else {
+        xao_pv_to_red_map(pv, al_wrap((i + 1)), n, (if al_truthy(&(pvec_ref(pv, i))) { map_put(acc, i, true) } else { acc }))
+    }
+}
+
+/// Return the node-ID to node-data HAMT from an e-graph (materialized on demand from dense `raw-pv`).
+pub fn xao_eg_raw(eg: Vec<Val>) -> XaoRawTable {
+    let pv = al_at(eg, 2);
+    xao_pv_to_raw_map(pv, 0, pvec_len(pv), HashMap::new())
+}
+
+/// Return the root class-ID to member node-ID list HAMT from an e-graph (materialized on demand from dense `cls-pv`).
+pub fn xao_eg_classes(eg: Vec<Val>) -> XaoClassMap {
+    let pv = al_at(eg, 4);
+    xao_pv_to_cls_map(pv, 0, pvec_len(pv), HashMap::new())
+}
+
+/// Return the HAMT of node IDs marked reduced by directional rewrites (materialized on demand from dense `red-pv`).
+pub fn xao_eg_reduced(eg: Vec<Val>) -> XaoIntSet {
+    let pv = al_at(eg, 6);
+    xao_pv_to_red_map(pv, 0, pvec_len(pv), HashMap::new())
 }
 
 /// Return the (leaf ...) or (app op args) e-node shape from a node-data record.
@@ -90,13 +151,108 @@ pub fn xao_nd_pure(nd: Vec<Val>) -> Val {
     al_at(nd, 3)
 }
 
-/// Follow union-find parent links in the HAMT to find an e-class's canonical root ID.
-pub fn xao_find(cid: i64, uf: XaoIntMap) -> i64 {
+/// Follow union-find parent links in persistent vector `par` of length `n` to find the canonical root of `cid`.
+// local
+fn xao_uf_find_pv(cid: i64, par: Vec<i64>, n: i64) -> i64 {
+    if ((cid < 0) || (cid >= n)) {
+        cid
+    } else {
+        let p = pvec_ref(par, cid);
+        if (p == cid) {
+            cid
+        } else {
+            xao_uf_find_pv(p, par, n)
+        }
+    }
+}
+
+/// Follow union-find parent links in borrowed flat `&i64-vec` `par` of length `n` to find the canonical root of `cid`.
+// local
+fn xao_uf_find_i64v(cid: i64, par: &[i64], n: i64) -> i64 {
+    if ((cid < 0) || (cid >= n)) {
+        cid
+    } else {
+        let p = al_vec_ref(par, cid);
+        if (p == cid) {
+            cid
+        } else {
+            xao_uf_find_i64v(p, par, n)
+        }
+    }
+}
+
+/// Follow union-find parent links in a legacy HAMT parent map (used by unit-test fallbacks).
+// local
+fn xao_uf_find_map(cid: i64, uf: XaoIntMap) -> i64 {
     let par = uf.get(cid);
     if par.is_none() {
         cid
     } else {
-        xao_find(par, uf)
+        xao_uf_find_map(par, uf)
+    }
+}
+
+/// Follow union-find parent links in `uf` (`pvec`, `i64-vec`, or legacy HAMT) to find an e-class's canonical root ID.
+pub fn xao_find(cid: i64, uf: Val) -> i64 {
+    if al_truthy(&(pvecp(uf))) {
+        xao_uf_find_pv(cid, uf, pvec_len(uf))
+    } else if i64_vecp(uf) {
+        xao_uf_find_i64v(cid, &uf, uf.len())
+    } else {
+        xao_uf_find_map(cid, uf)
+    }
+}
+
+/// Extend persistent parent vector `par` with self-parent roots so index `need` is valid.
+// local
+fn xao_uf_ensure_par(par: Vec<i64>, need: i64) -> Vec<i64> {
+    let n = pvec_len(par);
+    if (need < n) {
+        par
+    } else {
+        xao_uf_ensure_par(pvec_push(par, n), need)
+    }
+}
+
+/// Extend persistent rank vector `rk` with zero ranks so index `need` is valid.
+// local
+fn xao_uf_ensure_rank(rk: Vec<i64>, need: i64) -> Vec<i64> {
+    let n = pvec_len(rk);
+    if (need < n) {
+        rk
+    } else {
+        xao_uf_ensure_rank(pvec_push(rk, 0), need)
+    }
+}
+
+/// Path-compress every node along `x -> ... -> root` directly to `root` in persistent vector `par`.
+// local
+fn xao_uf_compress_pv(x: i64, root: i64, par: Vec<i64>) -> Vec<i64> {
+    if (x == root) {
+        par
+    } else {
+        let p = pvec_ref(par, x);
+        if (p == root) {
+            par
+        } else {
+            xao_uf_compress_pv(p, root, pvec_set(par, x, root))
+        }
+    }
+}
+
+/// Path-compress every node along `x -> ... -> root` directly to `root` in place on `!i64-vec` `par`.
+// local
+// !unique: par: !i64-vec, -> !i64-vec
+fn xao_uf_compress_i64v(x: i64, root: i64, par: Vec<i64>) -> Vec<i64> {
+    if (x == root) {
+        par
+    } else {
+        let p = al_vec_ref(par, x);
+        if (p == root) {
+            par
+        } else {
+            xao_uf_compress_i64v(p, root, i64_vec_set(par, x, root))
+        }
     }
 }
 
@@ -115,29 +271,35 @@ pub fn xao_list_len_eq_fast(xs: Val, n: i64) -> bool {
     }
 }
 
-/// Return true when every e-class ID in `args` is already a union-find root, letting e-node canonicalization skip list allocation.
-pub fn xao_canon_args_same_p(args: XaoIntList, uf: XaoIntMap) -> bool {
+/// Return true when every e-class ID in `args` is already a union-find root in `par`.
+// local
+fn xao_canon_args_same_pv_p(args: XaoIntList, par: Vec<i64>, n: i64) -> bool {
     if args.is_none() {
         true
-    } else if (!uf.contains_key(head(args))) {
-        xao_canon_args_same_p(tail(args), uf)
     } else {
-        None
+        let a = head(args);
+        if ((a >= n) || (pvec_ref(par, a) == a)) {
+            xao_canon_args_same_pv_p(tail(args), par, n)
+        } else {
+            None
+        }
     }
 }
 
-/// Canonicalize a list of child e-node IDs via union-find lookup.
-pub fn xao_canon_args_loop(args: XaoIntList, uf: XaoIntMap, acc: XaoIntList) -> XaoIntList {
+/// Canonicalize a list of child e-node IDs via persistent union-find lookup.
+// local
+fn xao_canon_args_pv_loop(args: XaoIntList, par: Vec<i64>, n: i64, acc: XaoIntList) -> XaoIntList {
     if args.is_none() {
         reverse(acc)
     } else {
-        xao_canon_args_loop(tail(args), uf, cons(xao_find(head(args), uf), acc))
+        xao_canon_args_pv_loop(tail(args), par, n, cons(xao_uf_find_pv(head(args), par, n), acc))
     }
 }
 
-/// Canonicalize common unary and binary nodes in one root pass; retain the original key if nothing changes.
-pub fn xao_canon_enode(enode: Val, uf: XaoIntMap) -> Val {
-    if (al_eq(head(enode), sym("leaf")) || (uf.len() == 0)) {
+/// Canonicalize common unary and binary nodes in one root pass over persistent `uf`; retain original key if unchanged.
+pub fn xao_canon_enode(enode: Val, uf: Vec<i64>) -> Val {
+    let n = pvec_len(uf);
+    if (al_eq(head(enode), sym("leaf")) || (n == 0)) {
         enode
     } else {
         let args = head(tail(tail(enode)));
@@ -145,7 +307,7 @@ pub fn xao_canon_enode(enode: Val, uf: XaoIntMap) -> Val {
             enode
         } else if tail(args).is_none() {
             let a = head(args);
-            let r = xao_find(a, uf);
+            let r = xao_uf_find_pv(a, uf, n);
             if (a == r) {
                 enode
             } else {
@@ -154,37 +316,97 @@ pub fn xao_canon_enode(enode: Val, uf: XaoIntMap) -> Val {
         } else if tail(tail(args)).is_none() {
             let a = head(args);
             let b = head(tail(args));
-            let ra = xao_find(a, uf);
-            let rb = xao_find(b, uf);
+            let ra = xao_uf_find_pv(a, uf, n);
+            let rb = xao_uf_find_pv(b, uf, n);
             if ((a == ra) && (b == rb)) {
                 enode
             } else {
                 vec![sym("app"), head(tail(enode)), vec![ra, rb]]
             }
-        } else if al_truthy(&(xao_canon_args_same_p(args, uf))) {
+        } else if al_truthy(&(xao_canon_args_same_pv_p(args, uf, n))) {
             enode
         } else {
-            vec![sym("app"), head(tail(enode)), xao_canon_args_loop(args, uf, None)]
+            vec![sym("app"), head(tail(enode)), xao_canon_args_pv_loop(args, uf, n, None)]
         }
     }
 }
 
-/// Reconstruct argument expressions, total AST size, and combined purity from child node IDs.
-pub fn xao_build_expr_args(cids: XaoIntList, rawtbl: XaoRawTable, acc_exprs: Vec<Val>, acc_sz: i64, all_pure: Val) -> (Vec<Val>, i64, Val) {
+/// Return true when every e-class ID in `args` is already a root in borrowed flat `&i64-vec` `par`.
+// local
+fn xao_canon_args_same_i64v_p(args: XaoIntList, par: &[i64], n: i64) -> bool {
+    if args.is_none() {
+        true
+    } else {
+        let a = head(args);
+        if ((a >= n) || (al_vec_ref(par, a) == a)) {
+            xao_canon_args_same_i64v_p(tail(args), par, n)
+        } else {
+            None
+        }
+    }
+}
+
+/// Canonicalize a list of child e-node IDs via flat `&i64-vec` union-find lookup.
+// local
+fn xao_canon_args_i64v_loop(args: XaoIntList, par: &[i64], n: i64, acc: XaoIntList) -> XaoIntList {
+    if args.is_none() {
+        reverse(acc)
+    } else {
+        xao_canon_args_i64v_loop(tail(args), par, n, cons(xao_uf_find_i64v(head(args), par, n), acc))
+    }
+}
+
+/// Canonicalize an e-node against flat `&i64-vec` union-find `par` during congruence-closure rebuild.
+// local
+fn xao_canon_enode_i64v(enode: Val, par: &[i64], n: i64) -> Val {
+    if (al_eq(head(enode), sym("leaf")) || (n == 0)) {
+        enode
+    } else {
+        let args = head(tail(tail(enode)));
+        if args.is_none() {
+            enode
+        } else if tail(args).is_none() {
+            let a = head(args);
+            let r = xao_uf_find_i64v(a, par, n);
+            if (a == r) {
+                enode
+            } else {
+                vec![sym("app"), head(tail(enode)), vec![r]]
+            }
+        } else if tail(tail(args)).is_none() {
+            let a = head(args);
+            let b = head(tail(args));
+            let ra = xao_uf_find_i64v(a, par, n);
+            let rb = xao_uf_find_i64v(b, par, n);
+            if ((a == ra) && (b == rb)) {
+                enode
+            } else {
+                vec![sym("app"), head(tail(enode)), vec![ra, rb]]
+            }
+        } else if al_truthy(&(xao_canon_args_same_i64v_p(args, par, n))) {
+            enode
+        } else {
+            vec![sym("app"), head(tail(enode)), xao_canon_args_i64v_loop(args, par, n, None)]
+        }
+    }
+}
+
+/// Reconstruct argument expressions, total AST size, and combined purity from child node IDs in `raw-pv`.
+pub fn xao_build_expr_args(cids: XaoIntList, raw_pv: Vec<Vec<Val>>, acc_exprs: Vec<Val>, acc_sz: i64, all_pure: Val) -> (Vec<Val>, i64, Val) {
     if cids.is_none() {
         (reverse(acc_exprs), acc_sz, all_pure)
     } else {
-        let nd = rawtbl.get(head(cids));
+        let nd = pvec_ref(raw_pv, head(cids));
         let nsz = xao_nd_size(nd);
         let np = xao_nd_pure(nd);
         let next_sz = (if ((acc_sz < 0) || (nsz < 0)) { -1 } else { al_wrap((acc_sz + nsz)) });
         let next_p = (if (all_pure.is_none() || np.is_none()) { None } else { (if (al_eq(all_pure, sym("lazy")) || al_eq(np, sym("lazy"))) { sym("lazy") } else { true }) });
-        xao_build_expr_args(tail(cids), rawtbl, cons(xao_nd_expr(nd), acc_exprs), next_sz, next_p)
+        xao_build_expr_args(tail(cids), raw_pv, cons(xao_nd_expr(nd), acc_exprs), next_sz, next_p)
     }
 }
 
 /// Build a node-data vector (enode, concrete expr, AST size, purity) for a newly interned e-node.
-pub fn xao_enode_to_ndata(enode: Val, rawtbl: XaoRawTable, impure_fns: Val, shadow: XaoShadowSet) -> Vec<Val> {
+pub fn xao_enode_to_ndata(enode: Val, raw_pv: Vec<Vec<Val>>, impure_fns: Val, shadow: XaoShadowSet) -> Vec<Val> {
     if al_eq(head(enode), sym("leaf")) {
         let v = tail(enode);
         if (!pairp(v)) {
@@ -195,7 +417,7 @@ pub fn xao_enode_to_ndata(enode: Val, rawtbl: XaoRawTable, impure_fns: Val, shad
     } else {
         let op = nth(1, enode);
         let cids = nth(2, enode);
-        let (aexprs, asz, apure) = xao_build_expr_args(cids, rawtbl, None, 1, true);
+        let (aexprs, asz, apure) = xao_build_expr_args(cids, raw_pv, None, 1, true);
         let expr = cons(op, aexprs);
         let op_pure = if (!apure.is_none()) {
             if (!shadow.contains_key(op)) {
@@ -240,17 +462,23 @@ pub fn xao_add_opnid_lin(op: Symbol, nid: i64, op_nids: XaoUniqOpnidsMap) -> Xao
 
 /// Allocate a new e-node ID and singleton e-class when hash-consing finds no canonical match.
 pub fn xao_intern_fresh(enode: Val, cn: Val, eg: Vec<Val>, impure_fns: Val, shadow: XaoShadowSet) -> (i64, Vec<Val>) {
-    let nid = xao_eg_next(eg);
-    let nd = xao_enode_to_ndata(enode, xao_eg_raw(eg), impure_fns, shadow);
-    let nraw = map_put(xao_eg_raw(eg), nid, nd);
-    let nhc = map_put(xao_eg_hcons(eg), cn, nid);
-    let ncls = map_put(xao_eg_classes(eg), nid, vec![nid]);
+    let nid = al_at(eg, 0);
+    let par0 = al_at(eg, 1);
+    let rk0 = al_at(eg, 8);
+    let npar = (if (pvec_len(par0) == nid) { pvec_push(par0, nid) } else { par0 });
+    let nrk = (if (pvec_len(rk0) == nid) { pvec_push(rk0, 0) } else { rk0 });
+    let raw0 = al_at(eg, 2);
+    let nd = xao_enode_to_ndata(enode, raw0, impure_fns, shadow);
+    let nraw = pvec_push(raw0, nd);
+    let nhc = map_put(al_at(eg, 3), cn, nid);
+    let ncls = pvec_push(al_at(eg, 4), vec![nid]);
+    let nred = pvec_push(al_at(eg, 6), None);
     let nop = if al_eq(head(enode), sym("app")) {
-        xao_add_opnid(nth(1, enode), nid, xao_eg_opnids(eg))
+        xao_add_opnid(nth(1, enode), nid, al_at(eg, 7))
     } else {
-        xao_eg_opnids(eg)
+        al_at(eg, 7)
     };
-    let neg = vec![al_wrap((nid + 1)), xao_eg_uf(eg), nraw, nhc, ncls, xao_eg_pedges(eg), xao_eg_reduced(eg), nop];
+    let neg = vec![al_wrap((nid + 1)), npar, nraw, nhc, ncls, al_at(eg, 5), nred, nop, nrk];
     (nid, neg)
 }
 
@@ -259,32 +487,32 @@ pub fn xao_intern_existing(enode: Val, oldnid: i64, eg: Vec<Val>, impure_fns: Va
     if al_eq(head(enode), sym("leaf")) {
         (oldnid, eg)
     } else {
-        let rawtbl = xao_eg_raw(eg);
-        let oldnd = rawtbl.get(oldnid);
+        let raw_pv = al_at(eg, 2);
+        let oldnd = pvec_ref(raw_pv, oldnid);
         if (xao_nd_enode(oldnd) == enode) {
             (oldnid, eg)
         } else {
-            let nd = xao_enode_to_ndata(enode, rawtbl, impure_fns, shadow);
+            let nd = xao_enode_to_ndata(enode, raw_pv, impure_fns, shadow);
             if (xao_nd_expr(oldnd) == xao_nd_expr(nd)) {
                 (oldnid, eg)
             } else {
-                let nid = xao_eg_next(eg);
-                let uf = xao_eg_uf(eg);
-                let root = xao_find(oldnid, uf);
-                let nuf = map_put(uf, nid, root);
-                let nraw = map_put(rawtbl, nid, nd);
+                let nid = al_at(eg, 0);
+                let par0 = al_at(eg, 1);
+                let rk0 = al_at(eg, 8);
+                let root = xao_uf_find_pv(oldnid, par0, pvec_len(par0));
+                let npar = if (pvec_len(par0) == nid) {
+                    pvec_push(par0, root)
+                } else {
+                    pvec_set(xao_uf_ensure_par(par0, nid), nid, root)
+                };
+                let rk1 = (if (pvec_len(rk0) == nid) { pvec_push(rk0, 0) } else { xao_uf_ensure_rank(rk0, nid) });
+                let nrk = (if (pvec_ref(rk1, root) == 0) { pvec_set(rk1, root, 1) } else { rk1 });
+                let nraw = pvec_push(raw_pv, nd);
+                let ncls = pvec_push(al_at(eg, 4), None);
+                let nred = pvec_push(al_at(eg, 6), None);
                 let edge = vec![nid, oldnid, sym("cong"), None, None];
-                let npf = cons(edge, xao_eg_pedges(eg));
-                let neg = vec![
-                    al_wrap((nid + 1)),
-                    nuf,
-                    nraw,
-                    xao_eg_hcons(eg),
-                    xao_eg_classes(eg),
-                    npf,
-                    xao_eg_reduced(eg),
-                    xao_eg_opnids(eg)
-                ];
+                let npf = cons(edge, al_at(eg, 5));
+                let neg = vec![al_wrap((nid + 1)), npar, nraw, al_at(eg, 3), ncls, npf, nred, al_at(eg, 7), nrk];
                 (nid, neg)
             }
         }
@@ -293,8 +521,12 @@ pub fn xao_intern_existing(enode: Val, oldnid: i64, eg: Vec<Val>, impure_fns: Va
 
 /// Hash-cons an e-node into the e-graph, recording a congruence proof edge when shapes differ.
 pub fn xao_intern_raw(enode: Val, eg: Vec<Val>, impure_fns: Val, shadow: XaoShadowSet) -> (i64, Vec<Val>) {
-    let cn = xao_canon_enode(enode, xao_eg_uf(eg));
-    let hit = al_map_get_or(xao_eg_hcons(eg), cn, -1);
+    let cn = if (al_eq(head(enode), sym("leaf")) || (al_at(eg, 5)).is_none()) {
+        enode
+    } else {
+        xao_canon_enode(enode, al_at(eg, 1))
+    };
+    let hit = al_map_get_or(al_at(eg, 3), cn, -1);
     if (hit >= 0) {
         xao_intern_existing(enode, hit, eg, impure_fns, shadow)
     } else {
@@ -414,55 +646,151 @@ pub fn xao_add_expr(expr: Val, eg: Val, impure_fns: Val, shadow: Val) -> Val {
     xao_add_expr_work(None, expr, None, eg, impure_fns, shadow)
 }
 
-/// Link distinct, already resolved roots without repeating union-find lookups. Keep the lowest root ID.
+/// Link distinct, already resolved roots using lowest-ID root (breaking rank ties by lowest root ID).
 pub fn xao_union_roots(r1: i64, r2: i64, edge: Val, eg: Vec<Val>) -> Vec<Val> {
-    let uf = xao_eg_uf(eg);
-    let nuf = (if (r1 < r2) { map_put(uf, r2, r1) } else { map_put(uf, r1, r2) });
-    let npf = cons(edge, xao_eg_pedges(eg));
-    vec![
-        xao_eg_next(eg),
-        nuf,
-        xao_eg_raw(eg),
-        xao_eg_hcons(eg),
-        xao_eg_classes(eg),
-        npf,
-        xao_eg_reduced(eg),
-        xao_eg_opnids(eg)
-    ]
-}
-
-/// Merge congruent nodes unless an earlier merge in the same batch already linked their roots.
-pub fn xao_union(u: i64, v: i64, edge: Val, eg: Vec<Val>) -> Vec<Val> {
-    let uf = xao_eg_uf(eg);
-    let r1 = xao_find(u, uf);
-    let r2 = xao_find(v, uf);
     if (r1 == r2) {
         eg
     } else {
-        xao_union_roots(r1, r2, edge, eg)
+        let mx = (if (r1 > r2) { r1 } else { r2 });
+        let par = xao_uf_ensure_par(al_at(eg, 1), mx);
+        let rk = xao_uf_ensure_rank(al_at(eg, 8), mx);
+        let k1 = pvec_ref(rk, r1);
+        let k2 = pvec_ref(rk, r2);
+        let nr = (if (r1 < r2) { r1 } else { r2 });
+        let ch = (if (nr == r1) { r2 } else { r1 });
+        let npar = pvec_set(par, ch, nr);
+        let nrk = (if (k1 == k2) { pvec_set(rk, nr, al_wrap((k1 + 1))) } else { rk });
+        vec![
+            al_at(eg, 0),
+            npar,
+            al_at(eg, 2),
+            al_at(eg, 3),
+            al_at(eg, 4),
+            cons(edge, al_at(eg, 5)),
+            al_at(eg, 6),
+            al_at(eg, 7),
+            nrk
+        ]
     }
 }
 
-/// Congruence closure rebuild (HAMT-accelerated, 100% tail-recursive)
-/// Compress all union-find parent pointers directly to their canonical roots after congruence closure.
-pub fn xao_flatten_uf_loop(keys: XaoIntList, uf: XaoIntMap, acc: XaoUniqIntMap) -> XaoUniqIntMap {
-    if keys.is_none() {
+/// Merge congruent nodes with path compression unless already in the same class.
+pub fn xao_union(u: i64, v: i64, edge: Val, eg: Vec<Val>) -> Vec<Val> {
+    let par0 = al_at(eg, 1);
+    let n = pvec_len(par0);
+    let r1 = xao_uf_find_pv(u, par0, n);
+    let r2 = xao_uf_find_pv(v, par0, n);
+    if (r1 == r2) {
+        eg
+    } else {
+        let m1 = (if (u > v) { u } else { v });
+        let m2 = (if (r1 > r2) { r1 } else { r2 });
+        let mx = (if (m1 > m2) { m1 } else { m2 });
+        let par = xao_uf_ensure_par(par0, mx);
+        let rk = xao_uf_ensure_rank(al_at(eg, 8), mx);
+        let k1 = pvec_ref(rk, r1);
+        let k2 = pvec_ref(rk, r2);
+        let nr = (if (r1 < r2) { r1 } else { r2 });
+        let ch = (if (nr == r1) { r2 } else { r1 });
+        let par1 = pvec_set(par, ch, nr);
+        let par2 = xao_uf_compress_pv(u, nr, par1);
+        let par3 = xao_uf_compress_pv(v, nr, par2);
+        let nrk = (if (k1 == k2) { pvec_set(rk, nr, al_wrap((k1 + 1))) } else { rk });
+        vec![
+            al_at(eg, 0),
+            par3,
+            al_at(eg, 2),
+            al_at(eg, 3),
+            al_at(eg, 4),
+            cons(edge, al_at(eg, 5)),
+            al_at(eg, 6),
+            al_at(eg, 7),
+            nrk
+        ]
+    }
+}
+
+/// Copy persistent `i64` vector `pv` into a mutable flat `!i64-vec` of length `n`.
+// local
+// !unique: dst: !i64-vec, -> !i64-vec
+fn xao_pv_to_i64v(pv: Vec<i64>, i: i64, n: i64, dst: Vec<i64>) -> Vec<i64> {
+    if (i >= n) {
+        dst
+    } else {
+        xao_pv_to_i64v(pv, al_wrap((i + 1)), n, i64_vec_set(dst, i, pvec_ref(pv, i)))
+    }
+}
+
+/// Copy borrowed flat `&i64-vec` `src` of length `n` into a persistent `(pvec i64)`.
+// local
+fn xao_i64v_to_pv(src: &[i64], i: i64, n: i64, acc: Vec<i64>) -> Vec<i64> {
+    if (i >= n) {
         acc
     } else {
-        let k = head(keys);
-        let r = xao_find(k, uf);
-        if (k == r) {
-            xao_flatten_uf_loop(tail(keys), uf, acc)
-        } else {
-            xao_flatten_uf_loop(tail(keys), uf, map_put(acc, k, r))
-        }
+        xao_i64v_to_pv(src, al_wrap((i + 1)), n, pvec_push(acc, al_vec_ref(src, i)))
     }
 }
 
-/// Enqueue a congruence merge pair when two colliding canonical e-nodes belong to different classes.
-pub fn xao_maybe_queue_merge(kept: i64, dup: i64, uf: XaoIntMap, merges: Vec<(i64, i64)>) -> Vec<(i64, i64)> {
-    let r1 = xao_find(kept, uf);
-    let r2 = xao_find(dup, uf);
+/// Copy persistent `vec` table `pv` into a flat `!vec` of length `n`.
+// local
+// !unique: dst: !vec
+fn xao_pv_to_vec(pv: Vec<Val>, i: i64, n: i64, dst: Vec<Val>) -> Vec<Val> {
+    if (i >= n) {
+        dst
+    } else {
+        xao_pv_to_vec(pv, al_wrap((i + 1)), n, vec_set(dst, i, pvec_ref(pv, i)))
+    }
+}
+
+/// Copy borrowed flat `&vec` `src` of length `n` into a persistent `pvec`.
+// local
+fn xao_vec_to_pv(src: &[Val], i: i64, n: i64, acc: Vec<Val>) -> Vec<Val> {
+    if (i >= n) {
+        acc
+    } else {
+        xao_vec_to_pv(src, al_wrap((i + 1)), n, pvec_push(acc, al_at(src, i)))
+    }
+}
+
+/// Copy persistent `bool` vector `pv` into a flat `u8-vec` bitmap (`1` for true, `0` for nil).
+// local
+// !unique: dst: !u8-vec
+fn xao_pv_to_u8v(pv: Vec<bool>, i: i64, n: i64, dst: Vec<u8>) -> Vec<u8> {
+    if (i >= n) {
+        dst
+    } else {
+        xao_pv_to_u8v(pv, al_wrap((i + 1)), n, (if al_truthy(&(pvec_ref(pv, i))) { u8_vec_set(dst, i, 1) } else { dst }))
+    }
+}
+
+/// Compress all union-find parent pointers directly to canonical roots in place on `!i64-vec`.
+// local
+// !unique: par: !i64-vec, -> !i64-vec
+fn xao_flatten_uf_i64v(i: i64, n: i64, par: Vec<i64>) -> Vec<i64> {
+    if (i >= n) {
+        par
+    } else {
+        let r = xao_uf_find_i64v(i, &par, n);
+        xao_flatten_uf_i64v(al_wrap((i + 1)), n, (if (al_vec_ref(par, i) == r) { par } else { i64_vec_set(par, i, r) }))
+    }
+}
+
+/// Reset union-find ranks after full flattening (`1` for roots, `0` for non-roots) in place on `!i64-vec`.
+// local
+// !unique: rk: !i64-vec, -> !i64-vec
+fn xao_reset_rank_i64v(i: i64, n: i64, par: &[i64], rk: Vec<i64>) -> Vec<i64> {
+    if (i >= n) {
+        rk
+    } else {
+        xao_reset_rank_i64v(al_wrap((i + 1)), n, par, i64_vec_set(rk, i, (if (al_vec_ref(par, i) == i) { 1 } else { 0 })))
+    }
+}
+
+/// Enqueue a congruence merge pair when two colliding canonical e-nodes belong to different classes in `par`.
+// local
+fn xao_maybe_queue_merge_i64v(kept: i64, dup: i64, par: &[i64], n: i64, merges: Vec<(i64, i64)>) -> Vec<(i64, i64)> {
+    let r1 = xao_uf_find_i64v(kept, par, n);
+    let r2 = xao_uf_find_i64v(dup, par, n);
     if (r1 == r2) {
         merges
     } else {
@@ -470,87 +798,99 @@ pub fn xao_maybe_queue_merge(kept: i64, dup: i64, uf: XaoIntMap, merges: Vec<(i6
     }
 }
 
-/// Re-canonicalize old keys, propagating reduced flags and collecting collisions in the same order.
-/// Resolving a previously resolved child is equivalent because unions only link roots.
-pub fn xao_rebuild_scan_loop(keys: Vec<Val>, oldhc: XaoHconsMap, uf: XaoIntMap, newhc: XaoUniqHconsMap, merges: Vec<(i64, i64)>, red: XaoIntSet) -> (XaoHconsMap, Vec<(i64, i64)>, XaoIntSet) {
+/// Re-canonicalize old hash-cons keys against flat `&i64-vec` `par`, propagating reduced flags and collecting collisions.
+// local
+fn xao_rebuild_scan_flat(keys: Vec<Val>, oldhc: XaoHconsMap, par: &[i64], n: i64, newhc: XaoUniqHconsMap, merges: Vec<(i64, i64)>, red: Vec<bool>) -> (XaoHconsMap, Vec<(i64, i64)>, Vec<bool>) {
     if keys.is_none() {
         (newhc, merges, red)
     } else {
         let k = head(keys);
         let nid = oldhc.get(k);
-        let cn = xao_canon_enode(k, uf);
+        let cn = xao_canon_enode_i64v(k, par, n);
         let hit = newhc.get(cn);
         if hit.is_none() {
-            xao_rebuild_scan_loop(tail(keys), oldhc, uf, map_put(newhc, cn, nid), merges, red)
+            xao_rebuild_scan_flat(tail(keys), oldhc, par, n, map_put(newhc, cn, nid), merges, red)
         } else if (nid < hit) {
             let newhc2: XaoUniqHconsMap = map_put(newhc, cn, nid);
-            let nred = (if red.contains_key(hit) { map_put(red, nid, true) } else { red });
-            let nmerges = xao_maybe_queue_merge(nid, hit, uf, merges);
-            xao_rebuild_scan_loop(tail(keys), oldhc, uf, newhc2, nmerges, nred)
+            let nred = (if al_truthy(&(al_vec_get_or(red, hit, None))) { pvec_set(red, nid, true) } else { red });
+            let nmerges = xao_maybe_queue_merge_i64v(nid, hit, par, n, merges);
+            xao_rebuild_scan_flat(tail(keys), oldhc, par, n, newhc2, nmerges, nred)
         } else {
-            let nred = (if red.contains_key(nid) { map_put(red, hit, true) } else { red });
-            let nmerges = xao_maybe_queue_merge(hit, nid, uf, merges);
-            xao_rebuild_scan_loop(tail(keys), oldhc, uf, newhc, nmerges, nred)
+            let nred = (if al_truthy(&(al_vec_get_or(red, nid, None))) { pvec_set(red, hit, true) } else { red });
+            let nmerges = xao_maybe_queue_merge_i64v(hit, nid, par, n, merges);
+            xao_rebuild_scan_flat(tail(keys), oldhc, par, n, newhc, nmerges, nred)
         }
     }
 }
 
-/// Union every colliding node pair discovered during rebuild with an explicit 'cong proof edge.
-pub fn xao_apply_cong_merges(merges: Vec<(i64, i64)>, eg: Vec<Val>) -> Vec<Val> {
-    if merges.is_none() {
-        eg
-    } else {
-        let mp = head(merges);
-        let u = head(mp);
-        let v = tail(mp);
-        let edge = vec![u, v, sym("cong"), None, None];
-        let eg1 = xao_union(u, v, edge, eg);
-        xao_apply_cong_merges(tail(merges), eg1)
-    }
-}
-
-/// Rebuild class and operator buckets directly from canonical keys, keeping their member order.
-pub fn xao_build_classes_loop(keys: Vec<Val>, hc: XaoHconsMap, uf: XaoIntMap, cls: XaoUniqClassMap, opnids: XaoUniqOpnidsMap) -> (XaoClassMap, XaoOpnidsMap) {
+/// Rebuild dense class buckets in place on `!vec` and operator buckets in `!map` from canonical keys.
+// local
+// !unique: cls_v: !vec
+fn xao_build_classes_flat(keys: Vec<Val>, hc: XaoHconsMap, par: &[i64], cls_v: Vec<Val>, opnids: XaoUniqOpnidsMap, n: i64) -> (Vec<XaoIntList>, XaoOpnidsMap) {
     if keys.is_none() {
-        (cls, opnids)
+        (xao_vec_to_pv(&cls_v, 0, n, pvec_empty()), opnids)
     } else {
         let k = head(keys);
         let nid = hc.get(k);
-        let cid = xao_find(nid, uf);
-        let old_c = cls.get(cid);
-        let ncls: XaoUniqClassMap = map_put(cls, cid, cons(nid, old_c));
+        let cid = al_vec_ref(par, nid);
+        let old_c = al_at(cls_v, cid);
+        let ncls: Vec<Val> = vec_set(cls_v, cid, cons(nid, old_c)); // !unique
         let nop: XaoUniqOpnidsMap = if al_eq(head(k), sym("app")) {
             xao_add_opnid_lin(head(tail(k)), nid, opnids)
         } else {
             opnids
         };
-        xao_build_classes_loop(tail(keys), hc, uf, ncls, nop)
+        xao_build_classes_flat(tail(keys), hc, par, ncls, nop, n)
+    }
+}
+
+/// Run the full congruence-closure rebuild fixed point in place on flat `!i64-vec` parent and rank arrays.
+// local
+// !unique: upar: !i64-vec, urk: !i64-vec
+fn xao_rebuild_iter(merges: Vec<(i64, i64)>, hc: XaoHconsMap, pedges: Vec<Vec<Val>>, red: Vec<bool>, upar: Vec<i64>, urk: Vec<i64>, n: i64, raw: Vec<Vec<Val>>, next: i64) -> Vec<Val> {
+    if (!merges.is_none()) {
+        let mp = head(merges);
+        let u = head(mp);
+        let v = tail(mp);
+        let r1 = xao_uf_find_i64v(u, &upar, n);
+        let r2 = xao_uf_find_i64v(v, &upar, n);
+        if (r1 == r2) {
+            xao_rebuild_iter(tail(merges), hc, pedges, red, upar, urk, n, raw, next)
+        } else {
+            let k1 = al_vec_ref(urk, r1);
+            let k2 = al_vec_ref(urk, r2);
+            let nr = (if (r1 < r2) { r1 } else { r2 });
+            let ch = (if (nr == r1) { r2 } else { r1 });
+            let upar1: Vec<i64> = i64_vec_set(upar, ch, nr); // !unique
+            let upar2: Vec<i64> = xao_uf_compress_i64v(u, nr, upar1); // !unique
+            let upar3: Vec<i64> = xao_uf_compress_i64v(v, nr, upar2); // !unique
+            let urk1: Vec<i64> = (if (k1 == k2) { i64_vec_set(urk, nr, al_wrap((k1 + 1))) } else { urk }); // !unique
+            xao_rebuild_iter(tail(merges), hc, cons(vec![u, v, sym("cong"), None, None], pedges), red, upar3, urk1, n, raw, next)
+        }
+    } else {
+        let (newhc, nmerges, nred) = xao_rebuild_scan_flat(map_keys(hc), hc, &upar, n, HashMap::new(), None, red);
+        if (!nmerges.is_none()) {
+            xao_rebuild_iter(nmerges, newhc, pedges, nred, upar, urk, n, raw, next)
+        } else {
+            let fpar: Vec<i64> = xao_flatten_uf_i64v(0, n, upar); // !unique
+            let frk: Vec<i64> = xao_reset_rank_i64v(0, n, &fpar, urk); // !unique
+            let pv_par = xao_i64v_to_pv(&fpar, 0, n, pvec_empty());
+            let pv_rk = xao_i64v_to_pv(&frk, 0, n, pvec_empty());
+            let (ncls, nop) = xao_build_classes_flat(map_keys(newhc), newhc, &fpar, vec![None; (n) as usize], HashMap::new(), n);
+            vec![next, pv_par, raw, newhc, ncls, pedges, nred, nop, pv_rk]
+        }
     }
 }
 
 /// Restore e-graph hash-cons and congruence invariants iteratively until no new merges occur.
 pub fn xao_rebuild(eg: Vec<Val>) -> Vec<Val> {
-    let uf = xao_eg_uf(eg);
-    let hc = xao_eg_hcons(eg);
-    let rawtbl = xao_eg_raw(eg);
-    let (newhc, merges, nred) = xao_rebuild_scan_loop(map_keys(hc), hc, uf, HashMap::new(), None, xao_eg_reduced(eg));
-    let eg1 = vec![
-        xao_eg_next(eg),
-        uf,
-        rawtbl,
-        newhc,
-        xao_eg_classes(eg),
-        xao_eg_pedges(eg),
-        nred,
-        xao_eg_opnids(eg)
-    ];
-    if (!merges.is_none()) {
-        xao_rebuild(xao_apply_cong_merges(merges, eg1))
-    } else {
-        let flatuf = xao_flatten_uf_loop(map_keys(uf), uf, HashMap::new());
-        let (ncls, nop) = xao_build_classes_loop(map_keys(newhc), newhc, flatuf, HashMap::new(), HashMap::new());
-        vec![xao_eg_next(eg1), flatuf, rawtbl, newhc, ncls, xao_eg_pedges(eg1), nred, nop]
-    }
+    let next = al_at(eg, 0);
+    let par_pv = al_at(eg, 1);
+    let rk_pv = al_at(eg, 8);
+    let n = pvec_len(par_pv);
+    let upar: Vec<i64> = xao_pv_to_i64v(par_pv, 0, n, vec![0; (n) as usize]); // !unique
+    let urk: Vec<i64> = xao_pv_to_i64v(rk_pv, 0, n, vec![0; (n) as usize]); // !unique
+    xao_rebuild_iter(None, al_at(eg, 3), al_at(eg, 5), al_at(eg, 6), upar, urk, n, al_at(eg, 2), next)
 }
 
 /// E-matching (op-indexed via HAMT op-nids!)
@@ -634,7 +974,7 @@ pub fn xao_ematch_app_nids(op: Symbol, pargs: Vec<Val>, parglen: i64, nids: XaoI
         acc
     } else {
         let nid = head(nids);
-        let enode = xao_nd_enode(xao_eg_raw(eg).get(nid));
+        let enode = xao_nd_enode(pvec_ref(xao_eg_raw_pv(eg), nid));
         if (al_eq(head(enode), sym("app")) &&
             al_eq(nth(1, enode), op) &&
             al_truthy(&(xao_list_len_eq_fast(nth(2, enode), parglen)))) {
@@ -656,7 +996,7 @@ pub fn xao_ematch_pat(pat: Val, cid: i64, env: XaoSymIntMap, eg: Vec<Val>) -> Ve
     } else if al_eq(tag, sym("papp")) {
         let op = head(tail(pat));
         let pargs = head(tail(tail(pat)));
-        let nids = al_map_get_or(xao_eg_classes(eg), cid, None);
+        let nids = al_vec_get_or(xao_eg_cls_pv(eg), cid, None);
         if nids.is_none() {
             None
         } else {
@@ -737,7 +1077,7 @@ pub fn xao_ematch_root_nids(nids: Val, pargs: Val, parglen: Val, pat: Val, repl:
         acc
     } else {
         let nid = head(nids);
-        let enode = xao_nd_enode(xao_eg_raw(eg).get(nid));
+        let enode = xao_nd_enode(pvec_ref(xao_eg_raw_pv(eg), nid));
         let args = head(tail(tail(enode)));
         if al_truthy(&(xao_list_len_eq_fast(args, parglen))) {
             let cid = xao_find(nid, xao_eg_uf(eg));
@@ -1066,16 +1406,16 @@ pub fn xao_nd_size_eval(nd: Val) -> Val {
 }
 
 /// Select the smallest AST-size concrete node ID in an e-class (breaking ties by lower ID).
-pub fn xao_scan_min_nid(nids: XaoIntList, bnid: i64, bsz: i64, rawtbl: XaoRawTable) -> i64 {
+pub fn xao_scan_min_nid(nids: XaoIntList, bnid: i64, bsz: i64, raw_pv: Vec<Vec<Val>>) -> i64 {
     if nids.is_none() {
         bnid
     } else {
         let n = head(nids);
-        let sz = xao_nd_size_eval(rawtbl.get(n));
+        let sz = xao_nd_size_eval(pvec_ref(raw_pv, n));
         if ((sz < bsz) || ((sz == bsz) && (n < bnid))) {
-            xao_scan_min_nid(tail(nids), n, sz, rawtbl)
+            xao_scan_min_nid(tail(nids), n, sz, raw_pv)
         } else {
-            xao_scan_min_nid(tail(nids), bnid, bsz, rawtbl)
+            xao_scan_min_nid(tail(nids), bnid, bsz, raw_pv)
         }
     }
 }
@@ -1083,15 +1423,15 @@ pub fn xao_scan_min_nid(nids: XaoIntList, bnid: i64, bsz: i64, rawtbl: XaoRawTab
 /// Pick the minimal-AST concrete representative node ID from an e-class for proof-safe instantiation.
 pub fn xao_pick_min_nid(cid: i64, eg: Vec<Val>) -> i64 {
     let rcid = xao_find(cid, xao_eg_uf(eg));
-    let nids = al_map_get_or(xao_eg_classes(eg), rcid, None);
+    let nids = (if (rcid < 0) { None } else { al_vec_get_or(xao_eg_cls_pv(eg), rcid, None) });
     if nids.is_none() {
         rcid
     } else if tail(nids).is_none() {
         head(nids)
     } else {
-        let rawtbl = xao_eg_raw(eg);
+        let raw_pv = xao_eg_raw_pv(eg);
         let n0 = head(nids);
-        xao_scan_min_nid(tail(nids), n0, xao_nd_size_eval(rawtbl.get(n0)), rawtbl)
+        xao_scan_min_nid(tail(nids), n0, xao_nd_size_eval(pvec_ref(raw_pv, n0)), raw_pv)
     }
 }
 
@@ -1108,7 +1448,7 @@ pub fn xao_concretize_env_loop(keys: XaoSymList, env: XaoSymIntMap, eg: Vec<Val>
 }
 
 /// Verify cached purity of all concretized pattern variables required pure by a rewrite rule under `tctx`.
-pub fn xao_check_cenv_pure_ctx(pvars: XaoSymList, cenv: XaoSymIntMap, rawtbl: XaoRawTable, shadow: XaoShadowSet, impure_fns: Val, tctx: Val) -> bool {
+pub fn xao_check_cenv_pure_ctx(pvars: XaoSymList, cenv: XaoSymIntMap, raw_pv: Vec<Vec<Val>>, shadow: XaoShadowSet, impure_fns: Val, tctx: Val) -> bool {
     if pvars.is_none() {
         true
     } else {
@@ -1117,14 +1457,14 @@ pub fn xao_check_cenv_pure_ctx(pvars: XaoSymList, cenv: XaoSymIntMap, rawtbl: Xa
         if (nid < 0) {
             None
         } else {
-            let nd = rawtbl.get(nid);
+            let nd = pvec_ref(raw_pv, nid);
             let p = xao_nd_pure(nd);
             if al_eq(p, true) {
-                xao_check_cenv_pure_ctx(tail(pvars), cenv, rawtbl, shadow, impure_fns, tctx)
+                xao_check_cenv_pure_ctx(tail(pvars), cenv, raw_pv, shadow, impure_fns, tctx)
             } else if (p.is_none() && tctx.is_none()) {
                 None
             } else if al_truthy(&(xao_pure_expr_sh_ctx_p(xao_nd_expr(nd), shadow, impure_fns, tctx))) {
-                xao_check_cenv_pure_ctx(tail(pvars), cenv, rawtbl, shadow, impure_fns, tctx)
+                xao_check_cenv_pure_ctx(tail(pvars), cenv, raw_pv, shadow, impure_fns, tctx)
             } else {
                 None
             }
@@ -1133,7 +1473,7 @@ pub fn xao_check_cenv_pure_ctx(pvars: XaoSymList, cenv: XaoSymIntMap, rawtbl: Xa
 }
 
 /// Verify type and totality guards on the concrete expressions chosen for a matched rewrite under `tctx`.
-pub fn xao_check_cenv_reqs_ctx(reqs: XaoReqList, cenv: XaoSymIntMap, rawtbl: XaoRawTable, shadow: XaoShadowSet, int_vars: XaoSymAnyMap, tctx: Val) -> bool {
+pub fn xao_check_cenv_reqs_ctx(reqs: XaoReqList, cenv: XaoSymIntMap, raw_pv: Vec<Vec<Val>>, shadow: XaoShadowSet, int_vars: XaoSymAnyMap, tctx: Val) -> bool {
     if reqs.is_none() {
         true
     } else {
@@ -1144,11 +1484,11 @@ pub fn xao_check_cenv_reqs_ctx(reqs: XaoReqList, cenv: XaoSymIntMap, rawtbl: Xao
         if (nid < 0) {
             None
         } else {
-            let nd = rawtbl.get(nid);
+            let nd = al_vec_get_or(raw_pv, nid, None);
             if nd.is_none() {
                 None
             } else if al_truthy(&(xao_expr_satisfies_req_ctx_p(xao_nd_expr(nd), kind, shadow, int_vars, tctx))) {
-                xao_check_cenv_reqs_ctx(tail(reqs), cenv, rawtbl, shadow, int_vars, tctx)
+                xao_check_cenv_reqs_ctx(tail(reqs), cenv, raw_pv, shadow, int_vars, tctx)
             } else {
                 None
             }
@@ -1157,60 +1497,60 @@ pub fn xao_check_cenv_reqs_ctx(reqs: XaoReqList, cenv: XaoSymIntMap, rawtbl: Xao
 }
 
 /// Concrete expression of every bound law variable of a concretized e-match.
-pub fn xao_cenv_exprs(ks: Val, cenv: XaoSymIntMap, rawtbl: XaoRawTable, acc: Val) -> Val {
+pub fn xao_cenv_exprs(ks: Val, cenv: XaoSymIntMap, raw_pv: Vec<Vec<Val>>, acc: Val) -> Val {
     if ks.is_none() {
         acc
     } else {
-        let nd = rawtbl.get(cenv.get(head(ks)));
-        xao_cenv_exprs(tail(ks), cenv, rawtbl, (if nd.is_none() { acc } else { map_put(acc, head(ks), xao_nd_expr(nd)) }))
+        let nd = al_vec_get_or(raw_pv, cenv.get(head(ks)), None);
+        xao_cenv_exprs(tail(ks), cenv, raw_pv, (if nd.is_none() { acc } else { map_put(acc, head(ks), xao_nd_expr(nd)) }))
     }
 }
 
 /// Return true if any concretized e-match variable maps to a potentially non-i64 expression under `shadow`, `int-vars`, and `tctx`.
-pub fn xao_cenv_has_non_int_ctx_p(ks: Val, cenv: XaoSymIntMap, rawtbl: XaoRawTable, shadow: XaoShadowSet, int_vars: XaoSymAnyMap, tctx: Val) -> bool {
+pub fn xao_cenv_has_non_int_ctx_p(ks: Val, cenv: XaoSymIntMap, raw_pv: Vec<Vec<Val>>, shadow: XaoShadowSet, int_vars: XaoSymAnyMap, tctx: Val) -> bool {
     if ks.is_none() {
         None
     } else {
-        let nd = rawtbl.get(cenv.get(head(ks)));
+        let nd = al_vec_get_or(raw_pv, cenv.get(head(ks)), None);
         if ((!nd.is_none()) &&
             al_truthy(&(xao_expr_may_be_non_int_ctx_p(xao_nd_expr(nd), shadow, int_vars, tctx)))) {
             true
         } else {
-            xao_cenv_has_non_int_ctx_p(tail(ks), cenv, rawtbl, shadow, int_vars, tctx)
+            xao_cenv_has_non_int_ctx_p(tail(ks), cenv, raw_pv, shadow, int_vars, tctx)
         }
     }
 }
 
 /// Return true if any concretized e-match variable mentions an `int`- or `num`-typed value under `shadow` and `tctx`.
-pub fn xao_cenv_has_nonfix_typed_ctx_p(ks: Val, cenv: XaoSymIntMap, rawtbl: XaoRawTable, shadow: XaoShadowSet, int_vars: XaoSymAnyMap, tctx: Val) -> bool {
+pub fn xao_cenv_has_nonfix_typed_ctx_p(ks: Val, cenv: XaoSymIntMap, raw_pv: Vec<Vec<Val>>, shadow: XaoShadowSet, int_vars: XaoSymAnyMap, tctx: Val) -> bool {
     if ks.is_none() {
         None
     } else {
-        let nd = rawtbl.get(cenv.get(head(ks)));
+        let nd = al_vec_get_or(raw_pv, cenv.get(head(ks)), None);
         if ((!nd.is_none()) &&
             al_truthy(&(xao_expr_has_nonfix_typed_ctx_p(xao_nd_expr(nd), shadow, int_vars, tctx)))) {
             true
         } else {
-            xao_cenv_has_nonfix_typed_ctx_p(tail(ks), cenv, rawtbl, shadow, int_vars, tctx)
+            xao_cenv_has_nonfix_typed_ctx_p(tail(ks), cenv, raw_pv, shadow, int_vars, tctx)
         }
     }
 }
 
 /// E-graph form of xao-law-type-ok-k-ctx-p on the match's concrete expressions under `tctx`, with the same
 /// fail-closed T11 exact-int gate in front of the i64 guard.
-pub fn xao_match_type_ok_ctx_p(rname: Val, repl: Val, cenv: XaoSymIntMap, rawtbl: XaoRawTable, shadow: XaoShadowSet, int_vars: XaoSymAnyMap, k: Val, tctx: Val) -> bool {
+pub fn xao_match_type_ok_ctx_p(rname: Val, repl: Val, cenv: XaoSymIntMap, raw_pv: Vec<Vec<Val>>, shadow: XaoShadowSet, int_vars: XaoSymAnyMap, k: Val, tctx: Val) -> bool {
     if ((!al_truthy(&(xao_exact_int_safe_law_p(rname)))) &&
-        al_truthy(&(xao_cenv_has_nonfix_typed_ctx_p(map_keys(cenv), cenv, rawtbl, shadow, int_vars, tctx)))) {
+        al_truthy(&(xao_cenv_has_nonfix_typed_ctx_p(map_keys(cenv), cenv, raw_pv, shadow, int_vars, tctx)))) {
         None
     } else if (al_truthy(&(xao_i64_law_p(rname))) &&
-        al_truthy(&(xao_cenv_has_non_int_ctx_p(map_keys(cenv), cenv, rawtbl, shadow, int_vars, tctx)))) {
+        al_truthy(&(xao_cenv_has_non_int_ctx_p(map_keys(cenv), cenv, raw_pv, shadow, int_vars, tctx)))) {
         None
     } else if (al_truthy(&(xao_type_narrowing_law_p(rname))) && k.is_none()) {
         None
     } else if (al_truthy(&(xao_type_narrowing_law_p(rname))) ||
         al_eq(rname, sym("if-true")) ||
         al_eq(rname, sym("if-false"))) {
-        let xenv = xao_cenv_exprs(map_keys(cenv), cenv, rawtbl, HashMap::new());
+        let xenv = xao_cenv_exprs(map_keys(cenv), cenv, raw_pv, HashMap::new());
         let res = xao_subst_sexp(repl, xenv);
         if al_truthy(&(head(res))) {
             xao_law_type_ok_k_ctx_p(rname, xenv, tail(res), shadow, int_vars, k, tctx)
@@ -1249,18 +1589,19 @@ pub fn xao_intern_subst(pat: Val, cenv: XaoSymIntMap, eg: Vec<Val>, impure_fns: 
 
 /// Tag a node's canonical hash-cons entry as reduced so extraction prefers the simplified result on cost ties.
 pub fn xao_mark_reduced(nid: i64, eg: Vec<Val>) -> Vec<Val> {
-    let nd = xao_eg_raw(eg).get(nid);
-    let cn = xao_canon_enode(xao_nd_enode(nd), xao_eg_uf(eg));
-    let target = al_map_get_or(xao_eg_hcons(eg), cn, nid);
+    let nd = pvec_ref(al_at(eg, 2), nid);
+    let cn = xao_canon_enode(xao_nd_enode(nd), al_at(eg, 1));
+    let target = al_map_get_or(al_at(eg, 3), cn, nid);
     vec![
-        xao_eg_next(eg),
-        xao_eg_uf(eg),
-        xao_eg_raw(eg),
-        xao_eg_hcons(eg),
-        xao_eg_classes(eg),
-        xao_eg_pedges(eg),
-        map_put(xao_eg_reduced(eg), target, true),
-        xao_eg_opnids(eg)
+        al_at(eg, 0),
+        al_at(eg, 1),
+        al_at(eg, 2),
+        al_at(eg, 3),
+        al_at(eg, 4),
+        al_at(eg, 5),
+        pvec_set(al_at(eg, 6), target, true),
+        al_at(eg, 7),
+        al_at(eg, 8)
     ]
 }
 
@@ -1286,9 +1627,10 @@ pub fn xao_apply_one_match_ctx(m: Val, node_cap: Val, eg: Val, impure_fns: Val, 
             (None, eg)
         } else {
             let cenv = xao_concretize_env_loop(map_keys(env), env, eg, HashMap::new());
-            if (!(al_truthy(&(xao_check_cenv_pure_ctx(pvars, cenv, xao_eg_raw(eg), shadow, impure_fns, tctx))) &&
-                al_truthy(&(xao_check_cenv_reqs_ctx(reqs, cenv, xao_eg_raw(eg), shadow, int_vars, tctx))) &&
-                al_truthy(&(xao_match_type_ok_ctx_p(rname, repl, cenv, xao_eg_raw(eg), shadow, int_vars, if ((!rctx.is_none()) && (cid == xao_find(head(rctx), xao_eg_uf(eg)))) {
+            let raw_pv = xao_eg_raw_pv(eg);
+            if (!(al_truthy(&(xao_check_cenv_pure_ctx(pvars, cenv, raw_pv, shadow, impure_fns, tctx))) &&
+                al_truthy(&(xao_check_cenv_reqs_ctx(reqs, cenv, raw_pv, shadow, int_vars, tctx))) &&
+                al_truthy(&(xao_match_type_ok_ctx_p(rname, repl, cenv, raw_pv, shadow, int_vars, if ((!rctx.is_none()) && (cid == xao_find(head(rctx), xao_eg_uf(eg)))) {
                     tail(rctx)
                 } else {
                     None
@@ -1323,16 +1665,16 @@ pub fn xao_apply_matches_loop_ctx(matches: Val, node_cap: Val, eg: Val, impure_f
 
 /// Safe constant folding pass inside e-graph saturation
 /// Find an exact integer literal leaf node inside an e-class for constant folding.
-pub fn xao_find_num_nid(nids: XaoIntList, rawtbl: XaoRawTable) -> Val {
+pub fn xao_find_num_nid(nids: XaoIntList, raw_pv: Vec<Vec<Val>>) -> Val {
     if nids.is_none() {
         None
     } else {
         let nid = head(nids);
-        let enode = xao_nd_enode(rawtbl.get(nid));
+        let enode = xao_nd_enode(pvec_ref(raw_pv, nid));
         if (al_eq(head(enode), sym("leaf")) && al_truthy(&(xao_int_lit_p(tail(enode))))) {
             nid
         } else {
-            xao_find_num_nid(tail(nids), rawtbl)
+            xao_find_num_nid(tail(nids), raw_pv)
         }
     }
 }
@@ -1347,23 +1689,23 @@ pub fn xao_try_fold_nid_g(op: Symbol, nid: i64, node_cap: i64, eg: Vec<Val>, imp
     if ((node_cap <= 0) || shadow.contains_key(op) || (xao_eg_next(eg) >= al_wrap((node_cap * 4)))) {
         (None, eg)
     } else {
-        let enode = xao_nd_enode(xao_eg_raw(eg).get(nid));
+        let raw_pv = xao_eg_raw_pv(eg);
+        let enode = xao_nd_enode(pvec_ref(raw_pv, nid));
         let args = nth(2, enode);
         if (!(al_truthy(&(xao_list_len_eq(args, 2))))) {
             (None, eg)
         } else {
             let uf = xao_eg_uf(eg);
-            let cls = xao_eg_classes(eg);
-            let rawtbl = xao_eg_raw(eg);
+            let cls = xao_eg_cls_pv(eg);
             let c1 = xao_find(nth(0, args), uf);
             let c2 = xao_find(nth(1, args), uf);
-            let n1 = xao_find_num_nid(al_map_get_or(cls, c1, None), rawtbl);
-            let n2 = xao_find_num_nid(al_map_get_or(cls, c2, None), rawtbl);
+            let n1 = xao_find_num_nid(al_vec_get_or(cls, c1, None), raw_pv);
+            let n2 = xao_find_num_nid(al_vec_get_or(cls, c2, None), raw_pv);
             if (n1.is_none() || n2.is_none()) {
                 (None, eg)
             } else {
-                let v1 = xao_nd_expr(rawtbl.get(n1));
-                let v2 = xao_nd_expr(rawtbl.get(n2));
+                let v1 = xao_nd_expr(pvec_ref(raw_pv, n1));
+                let v2 = xao_nd_expr(pvec_ref(raw_pv, n2));
                 let ev = if al_truthy(&(gen)) {
                     xao_eval_generic_fold(op, v1, v2)
                 } else {
@@ -1466,16 +1808,16 @@ pub fn xao_root_fold_nids(op: Symbol, nids: XaoIntList, root_nid: i64, node_cap:
 }
 
 /// Check if an e-class already contains an unreduced leaf node (minimum possible cost).
-pub fn xao_root_const_opt_loop(nids: XaoIntList, rawtbl: XaoRawTable, red: XaoIntSet) -> bool {
+pub fn xao_root_const_opt_loop(nids: XaoIntList, raw_pv: Vec<Vec<Val>>, red_pv: Vec<bool>) -> bool {
     if nids.is_none() {
         None
     } else {
         let nid = head(nids);
-        let enode = xao_nd_enode(rawtbl.get(nid));
-        if (al_eq(head(enode), sym("leaf")) && (!red.contains_key(nid))) {
+        let enode = xao_nd_enode(pvec_ref(raw_pv, nid));
+        if (al_eq(head(enode), sym("leaf")) && (!(al_truthy(&(al_vec_get_or(red_pv, nid, None)))))) {
             true
         } else {
-            xao_root_const_opt_loop(tail(nids), rawtbl, red)
+            xao_root_const_opt_loop(tail(nids), raw_pv, red_pv)
         }
     }
 }
@@ -1483,8 +1825,8 @@ pub fn xao_root_const_opt_loop(nids: XaoIntList, rawtbl: XaoRawTable, red: XaoIn
 /// Short-circuit saturation early once the root e-class contains an irreducible leaf.
 pub fn xao_root_optimal_p(root_nid: i64, eg: Vec<Val>) -> bool {
     let rcid = xao_find(root_nid, xao_eg_uf(eg));
-    let nids = al_map_get_or(xao_eg_classes(eg), rcid, None);
-    xao_root_const_opt_loop(nids, xao_eg_raw(eg), xao_eg_reduced(eg))
+    let nids = al_vec_get_or(xao_eg_cls_pv(eg), rcid, None);
+    xao_root_const_opt_loop(nids, xao_eg_raw_pv(eg), xao_eg_red_pv(eg))
 }
 
 /// Drive equality saturation under effect/alias context `tctx` until fixed point, leaf optimality, or cap.
@@ -1592,16 +1934,69 @@ pub fn xao_define_cost_relax(name: Val, cost_type: Val, packed: Val) -> Val {
     }, skip]]], vec![vec![sym("not"), vec![sym("null"), sym("nids")]], vec![sym("let*"), vec![vec![sym("nid"), vec![sym("car"), sym("nids")]], vec![sym("enode"), vec![sym("xao-nd-enode"), vec![sym("get"), sym("rawtbl"), sym("nid")]]], vec![sym("pen"), vec![sym("if"), vec![sym("has"), sym("red"), sym("nid")], 1, 0]]], vec![sym("if"), vec![sym("eq"), vec![sym("car"), sym("enode")], vec![sym("quote"), sym("leaf")]], vec![name, sym("all-ckeys"), sym("ckeys"), vec![sym("cdr"), sym("nids")], sym("cid"), sym("nid"), None, vec![sym("fx+"), 10, sym("pen")], sym("cls"), sym("costs"), sym("uf"), sym("rawtbl"), sym("red"), sym("chg"), sym("lim")], vec![sym("let"), vec![vec![sym("base"), vec![sym("fx+"), vec![sym("xao-op-cost"), vec![sym("cadr"), sym("enode")]], sym("pen")]]], vec![name, sym("all-ckeys"), sym("ckeys"), vec![sym("cdr"), sym("nids")], sym("cid"), sym("nid"), vec![sym("car"), vec![sym("cddr"), sym("enode")]], sym("base"), sym("cls"), sym("costs"), sym("uf"), sym("rawtbl"), sym("red"), sym("chg"), sym("lim")]]]]], vec![vec![sym("not"), vec![sym("null"), sym("ckeys")]], vec![sym("let"), vec![vec![sym("ncid"), vec![sym("car"), sym("ckeys")]]], vec![name, sym("all-ckeys"), vec![sym("cdr"), sym("ckeys")], vec![sym("get"), sym("cls"), sym("ncid")], sym("ncid"), 0, None, -1, sym("cls"), sym("costs"), sym("uf"), sym("rawtbl"), sym("red"), sym("chg"), sym("lim")]]], vec![vec![sym("or"), vec![sym("null"), sym("chg")], vec![sym("fx<="), sym("lim"), 1]], sym("costs")], vec![true, vec![name, sym("all-ckeys"), sym("all-ckeys"), None, 0, 0, None, -1, sym("cls"), sym("costs"), sym("uf"), sym("rawtbl"), sym("red"), None, vec![sym("fx-"), sym("lim"), 1]]]]]
 }
 
-/// Use two packed slots per node ID for ordinary graphs; keep a sparse fallback for large inputs.
+/// Collect all active root class IDs from dense class-member vector `cls-v[i..n)` in descending-push (ascending) order.
+// local
+fn xao_collect_active_cids(cls_v: Vec<Val>, i: i64, acc: XaoIntList) -> XaoIntList {
+    if (i < 0) {
+        acc
+    } else {
+        xao_collect_active_cids(cls_v, al_wrap((i - 1)), (if (al_at(cls_v, i)).is_none() { acc } else { cons(i, acc) }))
+    }
+}
+
+/// Flat-array Bellman-Ford cost relaxation over dense `cls-v`, `uf-v`, `raw-v`, `red-v`, and `!i64-vec` `costs`.
+// local
+// !unique: costs: !i64-vec, -> !i64-vec
+fn xao_cost_relax_flat(all_ckeys: XaoIntList, ckeys: XaoIntList, nids: XaoIntList, cid: i64, cur_nid: i64, cur_args: XaoIntList, cur_acc: i64, cls_v: Vec<Val>, costs: Vec<i64>, uf_v: Vec<i64>, n: i64, raw_v: Vec<Val>, red_v: Vec<u8>, chg: bool, lim: i64) -> Vec<i64> {
+    if (!cur_args.is_none()) {
+        let rc = xao_uf_find_i64v(head(cur_args), &uf_v, n);
+        let cost = al_at(costs, al_wrap((rc * 2)));
+        let sum_2 = al_wrap((cur_acc + cost));
+        if ((cost < 0) || (sum_2 < 0)) {
+            xao_cost_relax_flat(all_ckeys, ckeys, nids, cid, 0, None, -1, cls_v, costs, uf_v, n, raw_v, red_v, chg, lim)
+        } else {
+            xao_cost_relax_flat(all_ckeys, ckeys, nids, cid, cur_nid, tail(cur_args), sum_2, cls_v, costs, uf_v, n, raw_v, red_v, chg, lim)
+        }
+    } else if (cur_acc >= 0) {
+        let slot = al_wrap((cid * 2));
+        let cur = al_at(costs, slot);
+        let best_slot = al_wrap((slot + 1));
+        if ((cur < 0) || (cur_acc < cur) || ((cur_acc == cur) && (cur_nid < al_at(costs, best_slot)))) {
+            let c1: Vec<i64> = map_put(costs, slot, cur_acc); // !unique
+            xao_cost_relax_flat(all_ckeys, ckeys, nids, cid, 0, None, -1, cls_v, map_put(c1, best_slot, cur_nid), uf_v, n, raw_v, red_v, true, lim)
+        } else {
+            xao_cost_relax_flat(all_ckeys, ckeys, nids, cid, 0, None, -1, cls_v, costs, uf_v, n, raw_v, red_v, chg, lim)
+        }
+    } else if (!nids.is_none()) {
+        let nid = head(nids);
+        let enode = xao_nd_enode(al_at(raw_v, nid));
+        let pen = (if (al_vec_ref(red_v, nid) == 1) { 1 } else { 0 });
+        if al_eq(head(enode), sym("leaf")) {
+            xao_cost_relax_flat(all_ckeys, ckeys, tail(nids), cid, nid, None, al_wrap((10 + pen)), cls_v, costs, uf_v, n, raw_v, red_v, chg, lim)
+        } else {
+            let base = al_wrap((xao_op_cost(head(tail(enode))) + pen));
+            xao_cost_relax_flat(all_ckeys, ckeys, tail(nids), cid, nid, head(tail(tail(enode))), base, cls_v, costs, uf_v, n, raw_v, red_v, chg, lim)
+        }
+    } else if (!ckeys.is_none()) {
+        let ncid = head(ckeys);
+        xao_cost_relax_flat(all_ckeys, tail(ckeys), al_at(cls_v, ncid), ncid, 0, None, -1, cls_v, costs, uf_v, n, raw_v, red_v, chg, lim)
+    } else if (chg.is_none() || (lim <= 1)) {
+        costs
+    } else {
+        xao_cost_relax_flat(all_ckeys, all_ckeys, None, 0, 0, None, -1, cls_v, costs, uf_v, n, raw_v, red_v, None, al_wrap((lim - 1)))
+    }
+}
+
+/// Use flat packed arrays for ordinary graphs (`<= 65536` nodes); keep the sparse fallback for huge graphs.
 pub fn xao_compute_costs(eg: Vec<Val>) -> Val {
-    let cls = xao_eg_classes(eg);
-    let ckeys = map_keys(cls);
-    let lim = al_wrap((cls.len() + 2));
     let n = xao_eg_next(eg);
-    let uf = xao_eg_uf(eg);
-    let raw = xao_eg_raw(eg);
-    let red = xao_eg_reduced(eg);
     if (n > 65536) {
+        let cls = xao_eg_classes(eg);
+        let ckeys = map_keys(cls);
+        let lim = al_wrap((cls.len() + 2));
+        let uf_m = xao_pv_to_uf_map(al_at(eg, 1), 0, pvec_len(al_at(eg, 1)), HashMap::new());
+        let raw = xao_eg_raw(eg);
+        let red = xao_eg_reduced(eg);
         xao_cost_relax_sparse(
             ckeys,
             ckeys,
@@ -1612,15 +2007,34 @@ pub fn xao_compute_costs(eg: Vec<Val>) -> Val {
             -1,
             cls,
             HashMap::new(),
-            uf,
+            uf_m,
             raw,
             red,
             None,
             lim
         )
     } else {
+        let par_pv = al_at(eg, 1);
+        let np = pvec_len(par_pv);
+        let uf_v = xao_pv_to_i64v(par_pv, 0, np, vec![0; (np) as usize]);
+        let raw_v = xao_pv_to_vec(al_at(eg, 2), 0, n, vec![None; (n) as usize]);
+        let cls_v = xao_pv_to_vec(al_at(eg, 4), 0, n, vec![None; (n) as usize]);
+        let red_v = xao_pv_to_u8v(al_at(eg, 6), 0, n, vec![0; (n) as usize]);
+        let ckeys = xao_collect_active_cids(cls_v, al_wrap((n - 1)), None);
+        let lim = al_wrap((xao_proper_list_len(ckeys) + 2));
         let costs: Vec<i64> = vec![-1; (al_wrap((n * 2))) as usize]; // !unique
-        xao_cost_relax_all(ckeys, ckeys, None, 0, 0, None, -1, cls, costs, uf, raw, red, None, lim)
+        xao_cost_relax_flat(ckeys, ckeys, None, 0, 0, None, -1, cls_v, costs, uf_v, np, raw_v, red_v, None, lim)
+    }
+}
+
+/// Materialize a legacy HAMT parent map from `par-pv` solely for the `> 65536` sparse cost fallback.
+// local
+fn xao_pv_to_uf_map(pv: Vec<i64>, i: i64, n: i64, acc: XaoUniqIntMap) -> XaoIntMap {
+    if (i >= n) {
+        acc
+    } else {
+        let p = pvec_ref(pv, i);
+        xao_pv_to_uf_map(pv, al_wrap((i + 1)), n, (if (p == i) { acc } else { map_put(acc, i, p) }))
     }
 }
 
@@ -1661,7 +2075,7 @@ pub fn xao_extract_best(cid: i64, costs: Val, eg: Vec<Val>, vis: XaoIntSet, impu
     if ((bnid < 0) || vis.contains_key(rcid)) {
         (xao_pick_min_nid(rcid, eg), eg)
     } else {
-        let nd = xao_eg_raw(eg).get(bnid);
+        let nd = al_vec_get_or(xao_eg_raw_pv(eg), bnid, None);
         if nd.is_none() {
             (xao_pick_min_nid(rcid, eg), eg)
         } else {
@@ -1677,7 +2091,7 @@ pub fn xao_extract_best(cid: i64, costs: Val, eg: Vec<Val>, vis: XaoIntSet, impu
     }
 }
 
-/// Spanning-forest proof explanation (HAMT adjacency + BFS + general N-ary congruence lifting)
+/// Spanning-forest proof explanation (flat vec adjacency + !u8-vec/!vec BFS + general N-ary congruence lifting)
 /// Invert a rule direction ('fwd <-> 'bwd) when traversing a proof edge in reverse.
 pub fn xao_flip_dir(dir: Symbol) -> Symbol {
     if al_eq(dir, sym("fwd")) {
@@ -1687,80 +2101,80 @@ pub fn xao_flip_dir(dir: Symbol) -> Symbol {
     }
 }
 
-/// Linear-map variant adding a directed edge entry while constructing the proof-graph adjacency table.
-pub fn xao_add_adj_lin(u: i64, v: i64, fwd_p: bool, edge: Vec<Val>, adj: XaoUniqAdjMap) -> XaoUniqAdjMap {
-    let old = al_map_get_or(adj, u, None);
-    map_put(adj, u, cons(vec![v, fwd_p, edge], old))
-}
-
-/// Build an undirected adjacency HAMT from all recorded rule, const-fold, and congruence proof edges.
-pub fn xao_build_adj_loop(pf: Vec<Vec<Val>>, adj: XaoUniqAdjMap) -> XaoUniqAdjMap {
+/// Build an undirected flat `vec` adjacency table from all recorded rule, const-fold, and congruence proof edges.
+// local
+// !unique: adj: !vec
+fn xao_build_adj_flat(pf: Vec<Vec<Val>>, adj: Vec<Val>) -> Vec<Val> {
     if pf.is_none() {
         adj
     } else {
         let edge = head(pf);
         let u = al_at(edge, 0);
         let v = al_at(edge, 1);
-        let adj1: XaoUniqAdjMap = xao_add_adj_lin(u, v, true, edge, adj);
-        let adj2: XaoUniqAdjMap = xao_add_adj_lin(v, u, None, edge, adj1);
-        xao_build_adj_loop(tail(pf), adj2)
+        let adj1: Vec<Val> = vec_set(adj, u, cons(vec![v, true, edge], al_at(adj, u))); // !unique
+        let adj2: Vec<Val> = vec_set(adj1, v, cons(vec![u, None, edge], al_at(adj1, v))); // !unique
+        xao_build_adj_flat(tail(pf), adj2)
     }
 }
 
-/// Reconstruct the shortest proof-edge path from BFS parent pointers.
-pub fn xao_trace_bfs(node: i64, par: XaoBfsParMap, acc: Vec<(bool, Vec<Val>)>) -> Vec<(bool, Vec<Val>)> {
-    let hit = par.get(node);
+/// Reconstruct the shortest proof-edge path from flat BFS parent vector `par`.
+// local
+fn xao_trace_bfs_flat(node: i64, par: &[Val], acc: Vec<(bool, Vec<Val>)>) -> Vec<(bool, Vec<Val>)> {
+    let hit = al_at(par, node);
     if hit.is_none() {
         acc
     } else {
-        xao_trace_bfs(head(hit), par, cons(tail(hit), acc))
+        xao_trace_bfs_flat(head(hit), par, cons(tail(hit), acc))
     }
 }
 
-/// Two-stack BFS loop over the e-graph proof adjacency graph to find a shortest rewrite witness path from source to extracted e-node.
-pub fn xao_bfs_step(nbrs: Vec<Vec<Val>>, cur: i64, qfront: XaoIntList, qback: XaoIntList, dst: i64, adj: XaoAdjMap, vis: XaoUniqIntSet, par: XaoUniqBfsParMap) -> Vec<(bool, Vec<Val>)> {
+/// Two-stack BFS loop over flat adjacency `adj` using `!u8-vec` `vis` and `!vec` `par`.
+// local
+// !unique: vis: !u8-vec, par: !vec
+fn xao_bfs_step_flat(nbrs: Vec<Vec<Val>>, cur: i64, qfront: XaoIntList, qback: XaoIntList, dst: i64, adj: Vec<Val>, vis: Vec<u8>, par: Vec<Val>) -> Vec<(bool, Vec<Val>)> {
     if (!nbrs.is_none()) {
         let rec = head(nbrs);
         let nb = al_at(rec, 0);
-        if vis.contains_key(nb) {
-            xao_bfs_step(tail(nbrs), cur, qfront, qback, dst, adj, vis, par)
+        if (al_vec_ref(vis, nb) == 1) {
+            xao_bfs_step_flat(tail(nbrs), cur, qfront, qback, dst, adj, vis, par)
         } else {
-            let nvis: XaoUniqIntSet = map_put(vis, nb, true);
+            let nvis: Vec<u8> = u8_vec_set(vis, nb, 1); // !unique
             let steprec = cons(cur, cons(al_at(rec, 1), al_at(rec, 2)));
-            let npar: XaoUniqBfsParMap = map_put(par, nb, steprec);
+            let npar: Vec<Val> = vec_set(par, nb, steprec); // !unique
             if (nb == dst) {
-                xao_trace_bfs(dst, npar, None)
+                xao_trace_bfs_flat(dst, &npar, None)
             } else {
-                xao_bfs_step(tail(nbrs), cur, qfront, cons(nb, qback), dst, adj, nvis, npar)
+                xao_bfs_step_flat(tail(nbrs), cur, qfront, cons(nb, qback), dst, adj, nvis, npar)
             }
         }
     } else if (!qfront.is_none()) {
         let ncur = head(qfront);
-        xao_bfs_step(al_map_get_or(adj, ncur, None), ncur, tail(qfront), qback, dst, adj, vis, par)
+        xao_bfs_step_flat(al_at(adj, ncur), ncur, tail(qfront), qback, dst, adj, vis, par)
     } else if (!qback.is_none()) {
         let nf = reverse(qback);
-        xao_bfs_step(al_map_get_or(adj, head(nf), None), head(nf), tail(nf), None, dst, adj, vis, par)
+        xao_bfs_step_flat(al_at(adj, head(nf)), head(nf), tail(nf), None, dst, adj, vis, par)
     } else {
         None
     }
 }
 
-/// Find a shortest sequence of proof edges connecting two node IDs in the proof forest.
-pub fn xao_bfs_path(src: i64, dst: i64, adj: XaoAdjMap) -> Vec<(bool, Vec<Val>)> {
+/// Find a shortest sequence of proof edges connecting two node IDs in the flat proof forest.
+// local
+fn xao_bfs_path_flat(src: i64, dst: i64, adj: Vec<Val>, n: i64) -> Vec<(bool, Vec<Val>)> {
     if (src == dst) {
         None
     } else {
-        let v0: XaoUniqIntSet = map_put(HashMap::new(), src, true);
-        xao_bfs_step(al_map_get_or(adj, src, None), src, None, None, dst, adj, v0, HashMap::new())
+        let v0: Vec<u8> = u8_vec_set(vec![0; (n) as usize], src, 1); // !unique
+        xao_bfs_step_flat(al_at(adj, src), src, None, None, dst, adj, v0, vec![None; (n) as usize])
     }
 }
 
 /// Resolve a list of e-node IDs to their concrete S-expressions for congruence step lifting.
-pub fn xao_exprs_of_nids(nids: Val, rawtbl: Val, acc: Val) -> Val {
+pub fn xao_exprs_of_nids(nids: Val, raw_v: Vec<Val>, acc: Val) -> Val {
     if nids.is_none() {
         reverse(acc)
     } else {
-        xao_exprs_of_nids(tail(nids), rawtbl, cons(xao_nd_expr(rawtbl.get(head(nids))), acc))
+        xao_exprs_of_nids(tail(nids), raw_v, cons(xao_nd_expr(al_at(raw_v, head(nids))), acc))
     }
 }
 
@@ -1781,7 +2195,7 @@ pub fn xao_lift_arg_steps(op: Val, rev_prefix: Val, suffix: Val, steps: Val, acc
 }
 
 /// Lift only changed arguments, carrying a reversed output list so each lifted step is appended once.
-pub fn xao_expand_cong_args(op: Val, a_rem: Val, b_rem: Val, rev_prefix: Val, adj: Val, rawtbl: Val, depth: Val, rev_steps: Val) -> Val {
+pub fn xao_expand_cong_args(op: Val, a_rem: Val, b_rem: Val, rev_prefix: Val, adj: Vec<Val>, raw_v: Vec<Val>, n: i64, depth: Val, rev_steps: Val) -> Val {
     if (a_rem.is_none() || b_rem.is_none()) {
         reverse(rev_steps)
     } else {
@@ -1789,22 +2203,22 @@ pub fn xao_expand_cong_args(op: Val, a_rem: Val, b_rem: Val, rev_prefix: Val, ad
         let bi = head(b_rem);
         let tail_a = tail(a_rem);
         let tail_b = tail(b_rem);
-        let sub = xao_explain_nodes(ai, bi, adj, rawtbl, al_wrap((depth - 1)));
+        let sub = xao_explain_nodes(ai, bi, adj, raw_v, n, al_wrap((depth - 1)));
         let next = if sub.is_none() {
             rev_steps
         } else {
             xao_rev_append(
-                xao_lift_arg_steps(op, rev_prefix, xao_exprs_of_nids(tail_a, rawtbl, None), sub, None),
+                xao_lift_arg_steps(op, rev_prefix, xao_exprs_of_nids(tail_a, raw_v, None), sub, None),
                 rev_steps
             )
         };
-        let bexpr = xao_nd_expr(rawtbl.get(bi));
-        xao_expand_cong_args(op, tail_a, tail_b, cons(bexpr, rev_prefix), adj, rawtbl, depth, next)
+        let bexpr = xao_nd_expr(al_at(raw_v, bi));
+        xao_expand_cong_args(op, tail_a, tail_b, cons(bexpr, rev_prefix), adj, raw_v, n, depth, next)
     }
 }
 
 /// Expand one proof-forest edge into concrete rewrite steps (direct rule/fold or congruence expansion).
-pub fn xao_expand_one_edge(fwd_p: Val, edge: Val, adj: Val, rawtbl: Val, depth: Val) -> Val {
+pub fn xao_expand_one_edge(fwd_p: Val, edge: Val, adj: Vec<Val>, raw_v: Vec<Val>, n: i64, depth: Val) -> Val {
     let kind = al_at(edge, 2);
     let u = al_at(edge, 0);
     let v = al_at(edge, 1);
@@ -1813,8 +2227,8 @@ pub fn xao_expand_one_edge(fwd_p: Val, edge: Val, adj: Val, rawtbl: Val, depth: 
         let dst = (if al_truthy(&(fwd_p)) { v } else { u });
         let rname = al_at(edge, 3);
         let dir = (if al_truthy(&(fwd_p)) { al_at(edge, 4) } else { xao_flip_dir(al_at(edge, 4)) });
-        let tu = xao_nd_expr(rawtbl.get(src));
-        let tv = xao_nd_expr(rawtbl.get(dst));
+        let tu = xao_nd_expr(al_at(raw_v, src));
+        let tv = xao_nd_expr(al_at(raw_v, dst));
         if (tu == tv) {
             None
         } else {
@@ -1823,10 +2237,10 @@ pub fn xao_expand_one_edge(fwd_p: Val, edge: Val, adj: Val, rawtbl: Val, depth: 
     } else {
         let n1 = (if al_truthy(&(fwd_p)) { u } else { v });
         let n2 = (if al_truthy(&(fwd_p)) { v } else { u });
-        let e1 = xao_nd_enode(rawtbl.get(n1));
-        let e2 = xao_nd_enode(rawtbl.get(n2));
+        let e1 = xao_nd_enode(al_at(raw_v, n1));
+        let e2 = xao_nd_enode(al_at(raw_v, n2));
         if (al_eq(head(e1), sym("app")) && al_eq(head(e2), sym("app"))) {
-            xao_expand_cong_args(nth(1, e1), nth(2, e1), nth(2, e2), None, adj, rawtbl, depth, None)
+            xao_expand_cong_args(nth(1, e1), nth(2, e1), nth(2, e2), None, adj, raw_v, n, depth, None)
         } else {
             None
         }
@@ -1834,28 +2248,28 @@ pub fn xao_expand_one_edge(fwd_p: Val, edge: Val, adj: Val, rawtbl: Val, depth: 
 }
 
 /// Flatten proof edges in order without re-copying the accumulated prefix on each edge.
-pub fn xao_expand_path(path: Val, adj: Val, rawtbl: Val, depth: Val, rev_steps: Val) -> Val {
+pub fn xao_expand_path(path: Val, adj: Vec<Val>, raw_v: Vec<Val>, n: i64, depth: Val, rev_steps: Val) -> Val {
     if path.is_none() {
         reverse(rev_steps)
     } else {
         let rec = head(path);
-        let sub = xao_expand_one_edge(head(rec), tail(rec), adj, rawtbl, depth);
-        xao_expand_path(tail(path), adj, rawtbl, depth, xao_rev_append(sub, rev_steps))
+        let sub = xao_expand_one_edge(head(rec), tail(rec), adj, raw_v, n, depth);
+        xao_expand_path(tail(path), adj, raw_v, n, depth, xao_rev_append(sub, rev_steps))
     }
 }
 
 /// Generate an equational rewrite step sequence between two e-node IDs up to a recursion depth cap.
-pub fn xao_explain_nodes(u: Val, v: Val, adj: Val, rawtbl: Val, depth: Val) -> Val {
+pub fn xao_explain_nodes(u: Val, v: Val, adj: Vec<Val>, raw_v: Vec<Val>, n: i64, depth: Val) -> Val {
     if ((u == v) || (depth <= 0)) {
         None
     } else {
-        let tu = xao_nd_expr(rawtbl.get(u));
-        let tv = xao_nd_expr(rawtbl.get(v));
+        let tu = xao_nd_expr(al_at(raw_v, u));
+        let tv = xao_nd_expr(al_at(raw_v, v));
         if (tu == tv) {
             None
         } else {
-            let path = xao_bfs_path(u, v, adj);
-            xao_expand_path(path, adj, rawtbl, depth, None)
+            let path = xao_bfs_path_flat(u, v, adj, n);
+            xao_expand_path(path, adj, raw_v, n, depth, None)
         }
     }
 }
@@ -1898,8 +2312,10 @@ pub fn xao_prune_steps(steps: Val, acc: Val) -> Val {
 
 /// Extract a pruned, shortest-path equational proof certificate between original and extracted e-nodes.
 pub fn xao_explain(src: Val, dst: Val, eg: Val) -> Val {
-    let adj = xao_build_adj_loop(xao_eg_pedges(eg), HashMap::new());
-    let rawsteps = xao_explain_nodes(src, dst, adj, xao_eg_raw(eg), 64);
+    let n = xao_eg_next(eg);
+    let adj = xao_build_adj_flat(xao_eg_pedges(eg), vec![None; (n) as usize]);
+    let raw_v = xao_pv_to_vec(al_at(eg, 2), 0, n, vec![None; (n) as usize]);
+    let rawsteps = xao_explain_nodes(src, dst, adj, raw_v, n, 64);
     xao_prune_steps(rawsteps, None)
 }
 

@@ -398,40 +398,52 @@
         (host-json (g-with-frame g sub1 ag1 fr)
                    (merge-map (put (frame-resp-map (kst-sa kst) sub1 ag1 fr) "overlay_mode" ovm) extra)))))
 
+  ;; Fill a pre-sized affine vector backwards from a reversed list in O(n) and O(1) stack.
+  (def- rev-list-to-vec-fill ((xs (list any)) (i i64) (v (!vec any))) -> (vec any)
+    (if (null xs) v (rev-list-to-vec-fill (cdr xs) (fx- i 1) (vec-set v i (car xs)))))
+
+  ;; Materialize a reversed list into a forward-ordered flat vector in one allocation.
+  (def- rev-list-to-vec ((xs (list any))) -> (vec any)
+    (if (null xs) (vec)
+      (let ((n (len xs)))
+        (rev-list-to-vec-fill xs (fx- n 1) (vec-make n (car xs))))))
+
   ;; Serialize z-ordered live surfaces from UiDisplay for canvas hit-testing and inspection.
-  (def- serialize-windows ((ids (list i64)) (surfs (map i64 disp/Surface)) (fsid i64) (acc (vec any))) -> (vec any)
-    (if (null ids) acc
+  (def- serialize-windows ((ids (list i64)) (surfs (map i64 disp/Surface)) (fsid i64) (acc (list any))) -> (vec any)
+    (if (null ids) (rev-list-to-vec acc)
       (let* ((sid (car ids)) (s (get surfs sid)))
         (if (or (not (disp/surface-mapped s)) (disp/surface-minimized s))
           (serialize-windows (cdr ids) surfs fsid acc)
           (serialize-windows (cdr ids) surfs fsid
-            (vec-push acc (map "sid" sid "dom" (disp/surface-owner-dom s)
-                               "label" (dom-label (disp/surface-owner-dom s))
-                               "kind" (disp/surface-kind s) "parent_id" (disp/surface-parent-id s)
-                               "x" (disp/surface-x s) "y" (disp/surface-y s)
-                               "w" (disp/surface-w s) "h" (disp/surface-h s)
-                               "title_y" (fx- (disp/surface-y s) (disp/UI-TITLE-H))
-                               "title_h" (disp/UI-TITLE-H) "focused" (fx= sid fsid))))))))
+            (cons (map "sid" sid "dom" (disp/surface-owner-dom s)
+                       "label" (dom-label (disp/surface-owner-dom s))
+                       "kind" (disp/surface-kind s) "parent_id" (disp/surface-parent-id s)
+                       "x" (disp/surface-x s) "y" (disp/surface-y s)
+                       "w" (disp/surface-w s) "h" (disp/surface-h s)
+                       "title_y" (fx- (disp/surface-y s) (disp/UI-TITLE-H))
+                       "title_h" (disp/UI-TITLE-H) "focused" (fx= sid fsid))
+                  acc))))))
 
   ;; Serialize live active Inspector grants directly from UiKernelState.
-  (def- serialize-grants-loop ((ks (list i64)) (gm (map i64 svc/UiInspectorGrant)) (acc (vec any))) -> (vec any)
-    (if (null ks) acc
+  (def- serialize-grants-loop ((ks (list i64)) (gm (map i64 svc/UiInspectorGrant)) (acc (list any))) -> (vec any)
+    (if (null ks) (rev-list-to-vec acc)
       (let* ((ref (car ks)) (gr (get gm ref)))
         (if (not (svc/uiinspectorgrant-active gr))
           (serialize-grants-loop (cdr ks) gm acc)
           (serialize-grants-loop (cdr ks) gm
-            (vec-push acc (map "ref_id" ref "owner_dom" (svc/uiinspectorgrant-owner-dom gr)
-                               "owner" (dom-label (svc/uiinspectorgrant-owner-dom gr))
-                               "slot_id" (svc/uiinspectorgrant-slot-id gr) "kind" "file_slot")))))))
+            (cons (map "ref_id" ref "owner_dom" (svc/uiinspectorgrant-owner-dom gr)
+                       "owner" (dom-label (svc/uiinspectorgrant-owner-dom gr))
+                       "slot_id" (svc/uiinspectorgrant-slot-id gr) "kind" "file_slot")
+                  acc))))))
 
   ;; Build launcher tile hit-test geometry list matching render-tiles-loop.
-  (def- launcher-tiles-json ((x0 i64) (x i64) (y0 i64) (cw i64) (specs (list any)) (acc (vec any))) -> (vec any)
-    (if (null specs) acc
+  (def- launcher-tiles-json ((x0 i64) (x i64) (y0 i64) (cw i64) (specs (list any)) (acc (list any))) -> (vec any)
+    (if (null specs) (rev-list-to-vec acc)
       (let* ((sp (car specs))
              (wrap? (and (fx> x x0) (fx> (fx+ x 112) (fx- cw 4))))
              (tx (if wrap? x0 x)) (ty (if wrap? (fx+ y0 120) y0)))
         (launcher-tiles-json x0 (fx+ tx 128) ty cw (cdr specs)
-          (vec-push acc (map "id" (car sp) "label" (car (cdr sp)) "x" tx "y" ty "w" 112 "h" 112))))))
+          (cons (map "id" (car sp) "label" (car (cdr sp)) "x" tx "y" ty "w" 112 "h" 112) acc)))))
 
   ;; Handle host_windows: redact windows/grants/photo/overlay when fenced.
   (def- do-host-windows ((g any) (kst svc/UiKernelState)) -> (pair any i64)
@@ -446,11 +458,11 @@
         (let* ((d0 (svc/uikernelstate-display kst)) (fsid (svc/kernelfocusrecord-surface (svc/uikernelstate-focus kst)))
                (ow (clamp-i (fx- cw 40) 320 440)) (oh 148) (ox (fx/ (fx- cw ow) 2)) (oy (fx/ (fx- ch oh) 2))
                (org (launcher-origin cw ch)) (gm (svc/uikernelstate-inspector-grants kst))
-               (gs0 (serialize-grants-loop (map-keys gm) gm (vec)))
+               (gs0 (serialize-grants-loop (map-keys gm) gm nil))
                (gs1 (if cam (vec-push gs0 (map "ref_id" 900 "owner_dom" 6 "owner" "AlienPic" "slot_id" 900 "kind" "camera_live")) gs0))
                (pms (jm-i64 g "overlay_presented_ms" 0)))
           (host-json g (map "ok" t "fenced" (json/json-false) "w" cw "h" ch "focused_sid" fsid
-                            "windows" (serialize-windows (disp/os-display-stack-order d0) (disp/uidisplay-surfaces d0) fsid (vec))
+                            "windows" (serialize-windows (disp/os-display-stack-order d0) (disp/uidisplay-surfaces d0) fsid nil)
                             "overlay_mode" (jm-str g "overlay_mode" "none") "overlay_shown_ms" pms "overlay_presented_ms" pms
                             "overlay_ref" (jm-i64 g "overlay_ref" 0)
                             "overlay_rect" (map "x" ox "y" oy "w" ow "h" oh
@@ -459,7 +471,7 @@
                             "launcher_tiles" (launcher-tiles-json (vec-ref org 0) (vec-ref org 0) (vec-ref org 1) cw
                                                '(("alien-files" "AlienFiles") ("alien-pic" "AlienPic")
                                                  ("sec-inspector" "Inspector") ("alien-browser" "AlienBrowser")
-                                                 ("alien-term" "AlienTerm")) (vec))
+                                                 ("alien-term" "AlienTerm")) nil)
                             "cam_live" cam "mic_live" mic "spk_chimes" (jm-i64 g "spk_chimes" 0)
                             "photo_granted" (jm-str g "photo_granted" "") "grants" gs1))))))
 

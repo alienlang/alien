@@ -1157,14 +1157,14 @@
       (let ((ss (iommucaps-sidsize (iommuunit-caps u))))
         (if (fx>= ss 32) (inr rid 0 4294967295) (and (fx>= rid 0) (fx< rid (fxshl 1 ss)))))))
   ;; True iff every RID in rids is in range, distinct, has no active RMRR and is not already bound.
-  (def- rids-attachable-p ((u IommuUnit) (rids (list i64)) (seen (list i64))) -> bool
+  (def- rids-attachable-p ((u IommuUnit) (rids (list i64)) (seen (!map i64 bool))) -> bool
     (cond
       ((null rids) t)
       ((not (rid-in-range-p u (car rids))) nil)
-      ((member (car rids) seen) nil)
+      ((has seen (car rids)) nil)
       ((not (iommu-can-attach-requester-p u (iommuunit-seg u) (car rids))) nil)
       ((has (iommuunit-rid-to-group u) (car rids)) nil)
-      (t (rids-attachable-p u (cdr rids) (cons (car rids) seen)))))
+      (t (rids-attachable-p u (cdr rids) (put seen (car rids) t)))))
   ;; Bind all rids to group-id in rid-to-group map.
   (def- bind-rids ((m (map i64 i64)) (rids (list i64)) (group-id i64)) -> (map i64 i64)
     (if (null rids) m (bind-rids (put m (car rids) group-id) (cdr rids) group-id)))
@@ -1204,7 +1204,7 @@
          (res/Err "ERR_RIGHTS"))
         ((has (iommuunit-group-domains u) group-id) (res/Err "ERR_STATE"))
         ((fx>= (iommuunit-next-dom-id u) (iommucaps-max-doms (iommuunit-caps u))) (res/Err "ERR_NOSPC"))
-        ((not (rids-attachable-p u rids nil)) (res/Err "ERR_RIGHTS"))
+        ((let (((seen0 (!map i64 bool)) (make-map))) (not (rids-attachable-p u rids seen0))) (res/Err "ERR_RIGHTS"))
         (t
          (let* ((is-vtd (fx= (iommuunit-kind u) (IOMMU-VTD)))
                 (q-adv (if is-vtd 3 (fx+ (length rids) 1)))
@@ -1801,9 +1801,12 @@
              (ack-ops (list (ht/MmioWr 0 (SMMU-REG-GERRORN) 4 (fxand gerror 4294967295) 0)
                             (ht/Fence (ht/FENCE-FULL)))))
         (make-iommufaultres u2 hres ack-ops))))
+  ;; Prepend reversed prefix xs onto acc in O(1) stack.
+  (def- rev-append-acts ((xs (list hc/HalAct)) (acc (list hc/HalAct))) -> (list hc/HalAct)
+    (if (null xs) acc (rev-append-acts (cdr xs) (cons (car xs) acc))))
   ;; Quarantine each group in gs on a fatal unit-wide IOMMU error.
   (def- quarantine-groups-loop ((reg hc/HalReg) (gs (list i64)) (detector i64) (acts (list hc/HalAct))) -> hc/HalRes
     (if (null gs)
-      (hc/make-halres reg t "" acts)
+      (hc/make-halres reg t "" (reverse acts))
       (let ((r (hc/hal-enter-quarantine reg (car gs) detector (hc/CAUSE-IOMMU-FAULT))))
-        (quarantine-groups-loop (hc/halres-reg r) (cdr gs) detector (append acts (hc/halres-acts r)))))))
+        (quarantine-groups-loop (hc/halres-reg r) (cdr gs) detector (rev-append-acts (hc/halres-acts r) acts))))))

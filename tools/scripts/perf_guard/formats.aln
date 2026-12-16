@@ -424,29 +424,30 @@
   ;; Walks ncmds Mach-O64 load commands in [off, end), validating command sizes and LC_SEGMENT_64 sections.
   (def- macho-cmds-loop ((b str) (off i64) (end i64) (rem i64)
                          (tx i64) (co i64) (da i64) (dc i64)) -> any
-    (if (fx<= rem 0)
-      (if (and (fx<= off end) (fx> tx 0)) (vec tx co da dc) nil)
-      (if (fx> (fx+ off 8) end)
-        nil
-        (let ((cmd (le b off 4))
-              (csz (le b (fx+ off 4) 4)))
-          (if (or (fx< csz 8) (fx> (fx+ off csz) end))
-            nil
-            (if (not (fx= cmd 25))
-              (macho-cmds-loop b (fx+ off csz) end (fx- rem 1) tx co da dc)
-              (if (fx< csz 72)
+    (cond
+      ((fx<= rem 0)
+       (if (and (fx<= off end) (fx> tx 0)) (vec tx co da dc) nil))
+      ((fx> (fx+ off 8) end) nil)
+      (t
+       (let ((cmd (le b off 4))
+             (csz (le b (fx+ off 4) 4)))
+         (cond
+           ((or (fx< csz 8) (fx> (fx+ off csz) end)) nil)
+           ((not (fx= cmd 25))
+            (macho-cmds-loop b (fx+ off csz) end (fx- rem 1) tx co da dc))
+           ((fx< csz 72) nil)
+           (t
+            (let ((foff (le64 b (fx+ off 40)))
+                  (fsz (le64 b (fx+ off 48)))
+                  (nsects (le b (fx+ off 64) 4)))
+              (if (or (fx< foff 0) (fx< fsz 0) (fx> (fx+ foff fsz) (len b))
+                      (fx> (fx+ 72 (fx* nsects 80)) csz))
                 nil
-                (let ((foff (le64 b (fx+ off 40)))
-                      (fsz (le64 b (fx+ off 48)))
-                      (nsects (le b (fx+ off 64) 4)))
-                  (if (or (fx< foff 0) (fx< fsz 0) (fx> (fx+ foff fsz) (len b))
-                          (fx> (fx+ 72 (fx* nsects 80)) csz))
+                (let ((acc (macho-sects-loop b (fx+ off 72) nsects end tx co da dc)))
+                  (if (null acc)
                     nil
-                    (let ((acc (macho-sects-loop b (fx+ off 72) nsects end tx co da dc)))
-                      (if (null acc)
-                        nil
-                        (macho-cmds-loop b (fx+ off csz) end (fx- rem 1)
-                                         (at acc 0) (at acc 1) (at acc 2) (at acc 3)))))))))))))
+                    (macho-cmds-loop b (fx+ off csz) end (fx- rem 1)
+                                     (at acc 0) (at acc 1) (at acc 2) (at acc 3))))))))))))
 
   ;; Parses and validates a Mach-O64 image, returning #(text const_bytes data data_const) or nil.
   (def- macho-parse ((b str)) -> any
@@ -576,31 +577,31 @@
   ;; Validates n Wasm Type section entries (each 0x60 + valid param valtypes + valid result valtypes).
   ;; Returns (cons t void-type-indices) on exact fit to end, or nil on invalid payload.
   (def- parse-type-entries ((b str) (i i64) (end i64) (idx i64) (n i64) (void-tys (list i64))) -> any
-    (if (fx<= n 0)
-      (if (fx= i end) (cons t void-tys) nil)
-      (if (or (fx>= i end) (not (fx= (at b i) 96)))
-        nil
-        (let ((np (leb-u32 b (fx+ i 1) 0 1 0)))
-          (if (or (not (pairp np)) (fx> (fx+ (cdr np) (car np)) end)
-                  (not (valtypes-ok-p b (cdr np) (car np))))
-            nil
-            (let ((nr (leb-u32 b (fx+ (cdr np) (car np)) 0 1 0)))
-              (if (or (not (pairp nr)) (fx> (fx+ (cdr nr) (car nr)) end)
-                      (not (valtypes-ok-p b (cdr nr) (car nr))))
-                nil
-                (parse-type-entries b (fx+ (cdr nr) (car nr)) end (fx+ idx 1) (fx- n 1)
-                                    (if (fx= (car nr) 0) (cons idx void-tys) void-tys)))))))))
+    (cond
+      ((fx<= n 0) (if (fx= i end) (cons t void-tys) nil))
+      ((or (fx>= i end) (not (fx= (at b i) 96))) nil)
+      (t
+       (let ((np (leb-u32 b (fx+ i 1) 0 1 0)))
+         (if (or (not (pairp np)) (fx> (fx+ (cdr np) (car np)) end)
+                 (not (valtypes-ok-p b (cdr np) (car np))))
+           nil
+           (let ((nr (leb-u32 b (fx+ (cdr np) (car np)) 0 1 0)))
+             (if (or (not (pairp nr)) (fx> (fx+ (cdr nr) (car nr)) end)
+                     (not (valtypes-ok-p b (cdr nr) (car nr))))
+               nil
+               (parse-type-entries b (fx+ (cdr nr) (car nr)) end (fx+ idx 1) (fx- n 1)
+                                   (if (fx= (car nr) 0) (cons idx void-tys) void-tys)))))))))
 
   ;; Validates n Wasm Tag section entries (each 0x00 + LEB type_idx referencing a void-result func type).
   ;; Accepts n == 0 (valid empty Tag section vector).
   (def- tag-entries-p ((b str) (i i64) (end i64) (n i64) (ntypes i64) (void-tys (list i64))) -> bool
-    (if (fx<= n 0)
-      (fx= i end)
-      (if (or (fx>= i end) (not (fx= (at b i) 0)))
-        nil
-        (let ((ti (leb-u32 b (fx+ i 1) 0 1 0)))
-          (and (pairp ti) (fx< (car ti) ntypes) (int-in-list-p (car ti) void-tys) (fx<= (cdr ti) end)
-               (tag-entries-p b (cdr ti) end (fx- n 1) ntypes void-tys))))))
+    (cond
+      ((fx<= n 0) (fx= i end))
+      ((or (fx>= i end) (not (fx= (at b i) 0))) nil)
+      (t
+       (let ((ti (leb-u32 b (fx+ i 1) 0 1 0)))
+         (and (pairp ti) (fx< (car ti) ntypes) (int-in-list-p (car ti) void-tys) (fx<= (cdr ti) end)
+              (tag-entries-p b (cdr ti) end (fx- n 1) ntypes void-tys))))))
 
   ;; Verifies n function-section type indices in [i, end) are valid LEB128 values < ntypes.
   (def- func-types-p ((b str) (i i64) (end i64) (n i64) (ntypes i64)) -> bool
@@ -918,20 +919,42 @@
                         (if (fx> k cap) (fx+ over 1) over)
                         (if (fx> k mx) k mx)))))
 
-  ;; Inserts #(lines name) into a list sorted descending by lines.
-  (def- insert-loc-desc ((x (vec any)) (xs (list any))) -> (list any)
+  ;; Shifts elements `v[stop..dst-1]` right by one slot into `v[stop+1..dst]` in place.
+  (def- shift-right-loc ((v (!vec any)) (dst i64) (stop i64)) -> (!vec any)
+    (if (fx<= dst stop)
+      v
+      (shift-right-loc (vec-set v dst (at v (fx- dst 1))) (fx- dst 1) stop)))
+
+  ;; First index `i < sz` where `score` strictly exceeds `(at (at v i) 0)`, preserving input order on ties.
+  (def- find-loc-slot ((v (&vec any)) (score i64) (i i64) (sz i64)) -> i64
     (cond
-      ((null xs) (list x))
-      ((fx> (at x 0) (at (car xs) 0)) (cons x xs))
-      (t (cons (car xs) (insert-loc-desc x (cdr xs))))))
+      ((fx>= i sz) sz)
+      ((fx> score (at (at v i) 0)) i)
+      (t (find-loc-slot v score (fx+ i 1) sz))))
 
-  ;; Sorts #(lines name) records descending by line count.
-  (def- sort-loc-desc ((xs (list any)) (acc (list any))) -> (list any)
-    (if (null xs) acc (sort-loc-desc (cdr xs) (insert-loc-desc (car xs) acc))))
+  ;; Converts `v[0..i]` into a list in ascending index order without reversing.
+  (def- loc-vec-to-list ((v (&vec any)) (i i64) (acc (list any))) -> (list any)
+    (if (fx< i 0) acc (loc-vec-to-list v (fx- i 1) (cons (at v i) acc))))
 
-  ;; Takes at most n elements from xs.
-  (def- take-n ((xs (list any)) (n i64) (acc (list any))) -> (list any)
-    (if (or (null xs) (fx<= n 0)) (reverse acc) (take-n (cdr xs) (fx- n 1) (cons (car xs) acc))))
+  ;; Bounded stable top-k selection loop over `#(lines name)` records descending by slot 0.
+  (def- top-k-loc-loop ((xs (list any)) (k i64) (sz i64) (v (!vec any))) -> (list any)
+    (if (null xs)
+      (loc-vec-to-list v (fx- sz 1) nil)
+      (let* ((x (car xs))
+             (sc (at x 0)))
+        (if (and (fx= sz k) (fx<= sc (at (at v (fx- k 1)) 0)))
+          (top-k-loc-loop (cdr xs) k sz v)
+          (let* ((pos (find-loc-slot v sc 0 sz))
+                 (nsz (if (fx< sz k) (fx+ sz 1) k))
+                 ((v1 (!vec any)) (shift-right-loc v (fx- nsz 1) pos))
+                 ((v2 (!vec any)) (vec-set v1 pos x)))
+            (top-k-loc-loop (cdr xs) k nsz v2))))))
+
+  ;; Selects the top `k` `#(lines name)` records descending by slot 0, preserving input order on ties.
+  (def- top-k-loc-desc ((xs (list any)) (k i64)) -> (list any)
+    (if (or (null xs) (fx<= k 0))
+      nil
+      (top-k-loc-loop xs k 0 (vec-make k (car xs)))))
 
   ;; Collects src/ files within 50 lines of the 3000-line cap as #(lines name).
   (def- near-cap-recs ((xs (list any)) (acc (list any))) -> (list any)
@@ -986,7 +1009,7 @@
            (ls (if (at lr 0) (summarize-locs (at lr 1) 2000 0 0 0) (vec -1 -1 -1)))
            (ts (if (at tr 0) (summarize-locs (at tr 1) 3000 0 0 0) (vec -1 -1 -1)))
            (notes (if (at sr 0)
-                    (fmt-near-notes (take-n (sort-loc-desc (near-cap-recs (at sr 1) nil) nil) 3 nil) nil)
+                    (fmt-near-notes (top-k-loc-desc (near-cap-recs (at sr 1) nil) 3) nil)
                     nil))
            (e0 (if (at tr 0) nil (list (cat "tools/ scan failed: " (at tr 2)))))
            (e1 (if (at lr 0) e0 (cons (cat "size.lib.loc: " (at lr 2)) e0)))
@@ -1019,5 +1042,4 @@
   (def disasm-bad-count ((objdump-bin str) (paths (list str))) -> (vec any) (!io !fs-ro !exec !try)
     (if (or (not (stringp objdump-bin)) (equal objdump-bin ""))
       (vec nil 0 "invariant.disasm_bad: objdump binary missing")
-      (disasm-loop objdump-bin paths 0)))
-)
+      (disasm-loop objdump-bin paths 0))))
