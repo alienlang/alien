@@ -3338,7 +3338,7 @@ func xaObjWasmSelftestBytes() any {
 // CLI entry (`alien-compiler --call xa-obj-wasm-selftest-cli -- <out.wasm>`) writing the encoder self-test module.
 // !caps: (!io !fs)
 func xaObjWasmSelftestCli() any {
-	av := xaObjCliAfterDd(sysArgv())
+	av := xaCliSysArgvAfterDd()
 	out := func() any { if pairp(av) { return alHead(av) }; return "selftest.wasm" }()
 	xaObjWriteFile(out, xaObjWasmSelftestBytes())
 	return 0

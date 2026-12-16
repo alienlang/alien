@@ -89,7 +89,6 @@ func alAt(v any, i int64) any {
 		return nil
 	}
 }
-func alVecRef(v any, i int64) any { return alAt(v, i) }
 func alLen(v any) int64 {
 	switch x := v.(type) {
 	case string:
@@ -999,26 +998,24 @@ func xaBeA64UseLseP(cmod any) any {
 
 // Scan argv tail after `--` for `--a64-lse` (`'on`) / `--no-a64-lse` (`'off`), skipping value-taking object flags;
 // last flag wins, else `nil`.
-func xaBeA64CliLseAfterDdP(argv any, seenDd any, mode any) any {
+func xaBeA64CliLseAfterDdP(argv any, mode any) any {
 	if (!pairp(argv)) {
 		return mode
 	} else {
 		a := alHead(argv)
 		rest := alTail(argv)
-		if (!alTruthy(seenDd)) {
-			return xaBeA64CliLseAfterDdP(rest, alEqual(a, "--"), mode)
-		} else if alEqual(a, "--a64-lse") {
-			return xaBeA64CliLseAfterDdP(rest, true, alSym("on"))
+		if alEqual(a, "--a64-lse") {
+			return xaBeA64CliLseAfterDdP(rest, alSym("on"))
 		} else if alEqual(a, "--no-a64-lse") {
-			return xaBeA64CliLseAfterDdP(rest, true, alSym("off"))
+			return xaBeA64CliLseAfterDdP(rest, alSym("off"))
 		} else if alTruthy(xaFfiCliObjValFlagP(a)) {
 			if pairp(rest) {
-				return xaBeA64CliLseAfterDdP(alTail(rest), true, mode)
+				return xaBeA64CliLseAfterDdP(alTail(rest), mode)
 			} else {
 				return mode
 			}
 		} else {
-			return xaBeA64CliLseAfterDdP(rest, true, mode)
+			return xaBeA64CliLseAfterDdP(rest, mode)
 		}
 	}
 }
@@ -1026,40 +1023,29 @@ func xaBeA64CliLseAfterDdP(argv any, seenDd any, mode any) any {
 // Return `'on`, `'off`, or `nil` based on `--a64-lse` / `--no-a64-lse` after `--` in compiler process argv.
 // !caps: (!io !try)
 func xaBeA64CliLseP() any {
-	r := xaTry(
-		func() any {
-			return sysArgv()
-		},
-	)
-	if (alEq(alVecRef(r, 0), alSym("ok")) && pairp(alVecRef(r, 1))) {
-		return xaBeA64CliLseAfterDdP(alTail(alVecRef(r, 1)), nil, nil)
-	} else {
-		return nil
-	}
+	return xaBeA64CliLseAfterDdP(xaCliArgvAfterDd(), nil)
 }
 
-// Scan argv tail after `--` for `--a64-dotprod` (`'on`) / `--no-a64-dotprod` (`'off`), skipping value flags.
+// Scan delimited post-`--` argv for `--a64-dotprod` (`'on`) / `--no-a64-dotprod` (`'off`), skipping value flags.
 // local
-func xaBeA64CliDpAfterDdP(argv any, seenDd any, mode any) any {
+func xaBeA64CliDpAfterDdP(argv any, mode any) any {
 	if (!pairp(argv)) {
 		return mode
 	} else {
 		a := alHead(argv)
 		rest := alTail(argv)
-		if (!alTruthy(seenDd)) {
-			return xaBeA64CliDpAfterDdP(rest, alEqual(a, "--"), mode)
-		} else if alEqual(a, "--a64-dotprod") {
-			return xaBeA64CliDpAfterDdP(rest, true, alSym("on"))
+		if alEqual(a, "--a64-dotprod") {
+			return xaBeA64CliDpAfterDdP(rest, alSym("on"))
 		} else if alEqual(a, "--no-a64-dotprod") {
-			return xaBeA64CliDpAfterDdP(rest, true, alSym("off"))
+			return xaBeA64CliDpAfterDdP(rest, alSym("off"))
 		} else if alTruthy(xaFfiCliObjValFlagP(a)) {
 			if pairp(rest) {
-				return xaBeA64CliDpAfterDdP(alTail(rest), true, mode)
+				return xaBeA64CliDpAfterDdP(alTail(rest), mode)
 			} else {
 				return mode
 			}
 		} else {
-			return xaBeA64CliDpAfterDdP(rest, true, mode)
+			return xaBeA64CliDpAfterDdP(rest, mode)
 		}
 	}
 }
@@ -1067,16 +1053,7 @@ func xaBeA64CliDpAfterDdP(argv any, seenDd any, mode any) any {
 // Return `'on`, `'off`, or `nil` based on `--a64-dotprod` / `--no-a64-dotprod` after `--` in compiler process argv.
 // !caps: (!io !try)
 func xaBeA64CliDotprodP() any {
-	r := xaTry(
-		func() any {
-			return sysArgv()
-		},
-	)
-	if (alEq(alVecRef(r, 0), alSym("ok")) && pairp(alVecRef(r, 1))) {
-		return xaBeA64CliDpAfterDdP(alTail(alVecRef(r, 1)), nil, nil)
-	} else {
-		return nil
-	}
+	return xaBeA64CliDpAfterDdP(xaCliArgvAfterDd(), nil)
 }
 
 // Return true when AArch64 ARMv8.2-A `+dotprod` `sdot` should be emitted (pure: OFF by default on every AArch64

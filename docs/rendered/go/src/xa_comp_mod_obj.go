@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 229 fns, 0 structs | 22 effectful]
+// [Alien pure view (go) | 230 fns, 0 structs | 24 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -4668,36 +4668,52 @@ func xaCompileAirObj(forms any, tgtDesc any, outObjPath any, libP any, libPfx an
 	)
 }
 
-// Skip argv tokens up to and including the first "--" delimiter.
+// Skip outer argv tokens (excluding `argv[0]`) up to and including the real `--` delimiter,
+// skipping arguments consumed by outer value-taking flags (`xa-cli-val-flag-p`).
 func xaObjCliAfterDd(av any) any {
-	if (av == nil) {
-		return nil
-	} else if alEqual(alHead(av), "--") {
-		return alTail(av)
-	} else {
-		return xaObjCliAfterDd(alTail(av))
-	}
-}
-
-// Match the ELF/XAO verification flag only in the first slot after the real option delimiter.
-// local
-func xaCliVerifyIrLoop(av any) any {
-	if (av == nil) {
+	if (!pairp(av)) {
 		return nil
 	} else {
 		a := alHead(av)
 		rest := alTail(av)
 		if alEqual(a, "--") {
-			return (pairp(rest) && alEqual(alHead(rest), "--verify-ir"))
+			return rest
 		} else if alTruthy(xaCliValFlagP(a)) {
 			if pairp(rest) {
-				return xaCliVerifyIrLoop(alTail(rest))
+				return xaObjCliAfterDd(alTail(rest))
 			} else {
 				return nil
 			}
 		} else {
-			return xaCliVerifyIrLoop(rest)
+			return xaObjCliAfterDd(rest)
 		}
+	}
+}
+
+// Return argv tokens after the real outer `--` delimiter from `(sys-argv)` (skipping `argv[0]` and outer
+// value-flag arguments).
+// !caps: !io
+func xaCliSysArgvAfterDd() any {
+	av := sysArgv()
+	if pairp(av) {
+		return xaObjCliAfterDd(alTail(av))
+	} else {
+		return nil
+	}
+}
+
+// Return argv tokens after the real outer `--` delimiter, or nil in Stage-0 where `sys-argv` is unavailable.
+// !caps: (!io !try)
+func xaCliArgvAfterDd() any {
+	r := xaTry(
+		func() any {
+			return sysArgv()
+		},
+	)
+	if (alEq(alAt(r, 0), alSym("ok")) && pairp(alAt(r, 1))) {
+		return xaObjCliAfterDd(alTail(alAt(r, 1)))
+	} else {
+		return nil
 	}
 }
 
@@ -4705,16 +4721,8 @@ func xaCliVerifyIrLoop(av any) any {
 // Also serves as the CLI capability probe, so older compilers cannot silently skip verification.
 // !caps: (!io !try)
 func xaCliVerifyIrP() any {
-	r := xaTry(
-		func() any {
-			return sysArgv()
-		},
-	)
-	if (alEq(alAt(r, 0), alSym("ok")) && pairp(alAt(r, 1))) {
-		return xaCliVerifyIrLoop(alTail(alAt(r, 1)))
-	} else {
-		return nil
-	}
+	av := xaCliArgvAfterDd()
+	return (pairp(av) && alEqual(alHead(av), "--verify-ir"))
 }
 
 // Split a newline-delimited manifest string into trimmed non-empty file path lines.
@@ -4953,7 +4961,7 @@ func xaObjMainNurseryBytesTd(raw any, td any) any {
 // Routes freestanding `*-none` targets directly to `xa-fs-compile-cli` before hosted `--out-obj` checks.
 // !caps: (!io !fs !exec !try !jit)
 func xaCompileAirObjCli() any {
-	av := xaObjCliAfterDd(sysArgv())
+	av := xaCliSysArgvAfterDd()
 	if alTruthy(xaFsArgvFreestandingP(av)) {
 		return xaFsCompileCli(av)
 	} else {
@@ -5192,7 +5200,14 @@ func xaCompileAirObjCliOpts(opts any) any {
 		nurseryBytes,
 		alGet(opts, "eval-host"),
 		alGet(opts, "verify-ir"),
-		alGet(opts, "fp-contract"),
+		func() any {
+			fpc := alGet(opts, "fp-contract")
+			if stringp(fpc) {
+				return fpc
+			} else {
+				return "off"
+			}
+		}(),
 	)
 	if (alTruthy(xaTgtCoffP(td0)) || alTruthy(xaTgtWasmP(td0))) {
 		return 0

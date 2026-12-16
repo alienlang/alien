@@ -1550,7 +1550,7 @@ function xaAcrCompileA64ObjTdFpc(forms, td, o2P, preemptP, libP, libPfx, nursery
  */
 /** @caps (!io !fs !try !jit) */
 function xaAcrCompileA64ObjCli() {
-  const av = xaObjCliAfterDd(sysArgv());
+  const av = xaCliSysArgvAfterDd();
   const defaults = mapPut(mapPut(new Map(), "target", "aarch64-apple-darwin"), "lib-prefix", "");
   const opts = xaObjCliParse(av, defaults);
   const tgt = (opts.get("target") ?? null);
@@ -1584,7 +1584,14 @@ function xaAcrCompileA64ObjCli() {
   return xaAcrObjWriteOutputs(
     opts,
     outObj,
-    xaAcrCompileA64ObjTdFpc(forms, _chk3, o2, true, libP, libPfx, xaObjMainNurseryBytesTd((opts.get("gc-size") ?? null), _chk3), (opts.get("fp-contract") ?? null))
+    xaAcrCompileA64ObjTdFpc(forms, _chk3, o2, true, libP, libPfx, xaObjMainNurseryBytesTd((opts.get("gc-size") ?? null), _chk3), (() => {
+      const fpc = (opts.get("fp-contract") ?? null);
+      if (stringp(fpc)) {
+        return fpc;
+      } else {
+        return "off";
+      }
+    })())
   );
 }
 

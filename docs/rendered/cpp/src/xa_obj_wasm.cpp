@@ -450,7 +450,6 @@ template <typename C> inline auto al_reverse(const C& xs) {
   if constexpr (requires { xs.rbegin(); xs.rend(); } && !std::is_same_v<D, std::string>) return D(xs.rbegin(), xs.rend());
   else return AlVal(xs);
 }
-inline std::vector<std::string> al_sys_argv() { return {}; }
 
 [[nodiscard]] AlVal xa_obj_wasm_uleb_loop(auto v, auto acc);
 [[nodiscard]] AlVal xa_obj_wasm_len_loop(auto xs, auto n);
@@ -4029,7 +4028,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
 /// CLI entry (`alien-compiler --call xa-obj-wasm-selftest-cli -- <out.wasm>`) writing the encoder self-test module.
 // effects: (!io !fs)
 [[nodiscard]] AlVal xa_obj_wasm_selftest_cli() {
-  const auto av = xa_obj_cli_after_dd(al_sys_argv());
+  const auto av = xa_cli_sys_argv_after_dd();
   const auto out = al_if(al_is_pair(av), [&]() { return al_head(av); }, [&]() { return "selftest.wasm"; });
   (void)(xa_obj_write_file(out, xa_obj_wasm_selftest_bytes()));
   return int64_t{0};

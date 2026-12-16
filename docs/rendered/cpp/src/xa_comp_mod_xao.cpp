@@ -508,7 +508,6 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
 inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
 inline std::string al_read_file(const std::string&) { return {}; }
 inline std::vector<AlVal> al_sys_exec(const AlVal&, const std::string&) { return {}; }
-inline std::vector<std::string> al_sys_argv() { return {}; }
 inline int64_t al_sys_unlink(const std::string&) { return 0; }
 
 [[nodiscard]] AlVal xa_xao_text_jcc_ext(auto cc, auto lbl, auto pos, auto rem, auto tbl, auto chs, auto defs, auto rels);
@@ -4192,26 +4191,29 @@ template <typename Tk = AlVal, typename Tv = AlVal>
 /// Stage-0, where sys-argv is unavailable).
 // effects: (!io !try)
 [[nodiscard]] AlVal xa_cli_fp_contract() {
-  const auto r = al_try([=]() -> AlVal {
-    return al_sys_argv();
-  });
-  if (al_eq(al_at_c<0>(r), al_sym("ok")) && al_is_pair(al_at_c<1>(r))) {
-    return xa_cli_fp_contract_loop(xa_obj_cli_after_dd(al_tail(al_at_c<1>(r))), nullptr);
-  } else {
-    return nullptr;
-  }
+  return xa_cli_fp_contract_loop(xa_cli_argv_after_dd(), nullptr);
 }
 
-/// Last `--fp-contract=` value among the delimited driver flags `av`, or `v`.
+/// Last `--fp-contract=` value among the delimited driver flags `av`, skipping values of value-taking object flags.
 [[nodiscard]] AlVal xa_cli_fp_contract_loop(auto av, auto v) {
-  if (al_is_null(av)) {
+  if (!al_is_pair(av)) {
     return v;
-  } else if (al_equal(al_head(av), "--fp-contract=fast")) {
-    return xa_cli_fp_contract_loop(al_tail(av), "fast");
-  } else if (al_equal(al_head(av), "--fp-contract=off")) {
-    return xa_cli_fp_contract_loop(al_tail(av), "off");
   } else {
-    return xa_cli_fp_contract_loop(al_tail(av), v);
+    const auto a = al_head(av);
+    const auto rest = al_tail(av);
+    if (al_equal(a, "--fp-contract=fast")) {
+      return xa_cli_fp_contract_loop(rest, "fast");
+    } else if (al_equal(a, "--fp-contract=off")) {
+      return xa_cli_fp_contract_loop(rest, "off");
+    } else if (al_truthy(xa_ffi_cli_obj_val_flag_p(a))) {
+      if (al_is_pair(rest)) {
+        return xa_cli_fp_contract_loop(al_tail(rest), v);
+      } else {
+        return v;
+      }
+    } else {
+      return xa_cli_fp_contract_loop(rest, v);
+    }
   }
 }
 

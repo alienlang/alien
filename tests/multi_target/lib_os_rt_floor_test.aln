@@ -364,6 +364,47 @@
               (equal e1 e2) (equal e1 es))
          "-O1 == -O2 == -Os stderr parity on (error \"boom\\n\")")))
 
+;; Check section 9: zero-copy `c-bytes` Tier-0 leaf (`xa_cz_*`) survives `rt_b_error_str` specialization at `-O2`/`-Os`.
+(def- test-cstr-leaf-error-str-parity ((wd str)) -> i64 (!io !fs !exec)
+  (let* ((src (cat wd "/cz_err_str.aln"))
+         (_w (write-file src
+               (cat "(export-c \"parse_hdr\" parse-hdr ((s c-bytes)) -> i64 :on-error -1)\n"
+                    "(def parse-hdr ((s str)) -> i64\n"
+                    "  (if (fx< (len s) 4) (error \"too short\") (char-code-at s 0)))\n")))
+         (o2 (cat wd "/cz_err_o2.o"))
+         (os (cat wd "/cz_err_os.o"))
+         (c2 (at (sh/exec-cmd (list "./build/alien" "-O2" "--lib" "--strict-c-abi" "--strict-types" "--verify-ir"
+                                    "--file" src "--out-obj" o2) "") 0))
+         (cs (at (sh/exec-cmd (list "./build/alien" "-Os" "--lib" "--strict-c-abi" "--strict-types" "--verify-ir"
+                                    "--file" src "--out-obj" os) "") 0))
+         (m2 (if (fx= c2 0) (read-sym-map o2) (map)))
+         (ms (if (fx= cs 0) (read-sym-map os) (map)))
+         (sz2 (get-or m2 "xa_cz_parse_hdr_0" 0))
+         (szs (get-or ms "xa_cz_parse_hdr_0" 0))
+         (cc (sh/which "cc"))
+         (f-live (if (equal cc "")
+                   (progn (print "  [SKIP] c-bytes leaf error-str live host: cc not found") 0)
+                   (let* ((h (cat wd "/cz_host.c"))
+                          (b (cat wd "/cz_host"))
+                          (_wh (write-file h
+                                 (cat "#include <stdint.h>\n#include <stddef.h>\n#include <stdio.h>\n#include <string.h>\n"
+                                      "extern int64_t alien_lib_init(void);\nextern const char *alien_last_error(void);\n"
+                                      "extern int64_t parse_hdr(const char *p, size_t n);\n"
+                                      "int main(void){if(alien_lib_init()!=0)return 2;"
+                                      " if(parse_hdr(\"ABCD\",4)!=65)return 3;"
+                                      " if(parse_hdr(\"ab\",2)!=-1)return 4;"
+                                      " const char *e=alien_last_error();"
+                                      " if(!e||strcmp(e,\"too short\")!=0)return 5;"
+                                      " puts(\"CZ_ERR_OK\"); return 0;}\n")))
+                          (lk (if (fx= cs 0) (sh/exec-cmd (list cc "-Wall" "-Wextra" "-Werror" h os "-lpthread" "-lm" "-o" b) "") (vec 1 "" "")))
+                          (rn (if (fx= (at lk 0) 0) (sh/exec-cmd (list b) "") (vec 1 "" ""))))
+                     (chk (and (fx= (at lk 0) 0) (fx= (at rn 0) 0) (s/contains (at rn 1) "CZ_ERR_OK"))
+                          (cat "live --lib -Os xa_cz_* zero-copy leaf + rt_b_error_str bailout (rc=" (str (at rn 0)) ")"))))))
+    (fx+ (chk (and (fx= c2 0) (fx= cs 0) (fx> sz2 0) (fx> szs 0))
+              (cat "-O2/-Os zero-copy c-bytes leaf xa_cz_parse_hdr_0 preserved with rt_b_error_str ("
+                   (str sz2) " B / " (str szs) " B)"))
+         f-live)))
+
 ;; Entrypoint executing all Wave S8b `--lib -Os` runtime-floor & dead-literal regression checks.
 (def xa-cli-main () -> i64 (!io !fs !exec)
   (print "=== Wave S8b: --lib -Os Dead-Runtime & Literal Floor Regression Suite ===")
@@ -376,7 +417,8 @@
          (f6 (test-mt-runtime-intern wd))
          (f7 (test-bigint-fmt-parity wd))
          (f8 (test-error-nl-parity wd))
+         (f9 (test-cstr-leaf-error-str-parity wd))
          (_rm (sh/rm-rf wd))
-         (tot (fx+ (fx+ (fx+ f1 f2) (fx+ f3 f4)) (fx+ (fx+ f5 f6) (fx+ f7 f8)))))
+         (tot (fx+ (fx+ (fx+ f1 f2) (fx+ f3 f4)) (fx+ (fx+ f5 f6) (fx+ f7 (fx+ f8 f9))))))
     (print (cat "=== lib_os_rt_floor_test: FAIL=" (str tot) " ==="))
     (if (fx= tot 0) 0 (error (cat "lib_os_rt_floor_test failed: " (str tot))))))

@@ -2713,7 +2713,7 @@ pub fn xa_obj_wasm_selftest_bytes() -> Val {
 /// CLI entry (`alien-compiler --call xa-obj-wasm-selftest-cli -- <out.wasm>`) writing the encoder self-test module.
 // !caps: (!io !fs)
 pub fn xa_obj_wasm_selftest_cli() -> Val {
-    let av = xa_obj_cli_after_dd(sys_argv());
+    let av = xa_cli_sys_argv_after_dd();
     let out = (if pairp(av) { head(av) } else { "selftest.wasm" });
     xa_obj_write_file(out, xa_obj_wasm_selftest_bytes());
     0

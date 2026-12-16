@@ -856,29 +856,27 @@ pub fn xa_ffi_validate_externs_loop(exts: Val, isa: Val, sym_pfx: Val, funs: Val
 pub fn xa_ffi_cli_obj_val_flag_p(a: Val) -> Val {
     xa_set_has(
         a,
-        " --target --out-obj --gc-size --lib-prefix --emit-header --emit-modulemap --minos --sdk-version --caps --file --aln-manifest --wasm-min-pages --wasm-max-pages --wasm-stack-size --debug-comp-dir --debug-src --debug-rt --debug-rt-root "
+        " --target --out-obj --gc-size --lib-prefix --lib-tc --emit-header --emit-modulemap --minos --sdk-version --caps --file --aln-manifest --mod-cache --mod-cache-comp-fp --wasm-min-pages --wasm-max-pages --wasm-stack-size --debug-comp-dir --debug-src --debug-rt --debug-rt-root --debug-map "
     )
 }
 
-/// Scan compiler argv after `--` for `--strict-c-abi`, skipping values of value-taking object flags.
-pub fn xa_ffi_cli_strict_c_abi_after_dd_p(argv: Val, seen_dd: Val) -> Val {
+/// Scan delimited post-`--` object-CLI argv for `--strict-c-abi`, skipping values of value-taking object flags.
+pub fn xa_ffi_cli_strict_c_abi_after_dd_p(argv: Val) -> Val {
     if (!pairp(argv)) {
         None
     } else {
         let a = head(argv);
         let rest = tail(argv);
-        if (!al_truthy(&(seen_dd))) {
-            xa_ffi_cli_strict_c_abi_after_dd_p(rest, (a == "--"))
-        } else if (a == "--strict-c-abi") {
+        if (a == "--strict-c-abi") {
             true
         } else if al_truthy(&(xa_ffi_cli_obj_val_flag_p(a))) {
             if pairp(rest) {
-                xa_ffi_cli_strict_c_abi_after_dd_p(tail(rest), true)
+                xa_ffi_cli_strict_c_abi_after_dd_p(tail(rest))
             } else {
                 None
             }
         } else {
-            xa_ffi_cli_strict_c_abi_after_dd_p(rest, true)
+            xa_ffi_cli_strict_c_abi_after_dd_p(rest)
         }
     }
 }
@@ -886,16 +884,7 @@ pub fn xa_ffi_cli_strict_c_abi_after_dd_p(argv: Val, seen_dd: Val) -> Val {
 /// Return true when `--strict-c-abi` was passed after `--` in the compiler process argv (nil under Stage-0 VM).
 // !caps: (!io !try)
 pub fn xa_ffi_cli_strict_c_abi_p() -> Val {
-    let r = xa_try(
-        (|| {
-            sys_argv()
-        })
-    );
-    if (al_eq(r[0], sym("ok")) && pairp(r[1])) {
-        xa_ffi_cli_strict_c_abi_after_dd_p(tail(r[1]), None)
-    } else {
-        None
-    }
+    xa_ffi_cli_strict_c_abi_after_dd_p(xa_cli_argv_after_dd())
 }
 
 /// Return true when C FFI parameter type `fty` is `i64` (int64_t) targeting a narrow 61-bit Alien `i64`/`fixnum` param.
@@ -2697,6 +2686,7 @@ pub fn xa_ffi_cstr_rt_bail_p(nm: Val) -> Val {
                         "rt_prim_oob_val",
                         "rt_div_zero",
                         "rt_b_error",
+                        "rt_b_error_str",
                         "rt_sb_stack_err",
                         "rt_b_char_code_at",
                         "rt_b_string_length",

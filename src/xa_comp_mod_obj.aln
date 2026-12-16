@@ -2245,29 +2245,35 @@
 (def xa-compile-air-obj (forms tgt-desc out-obj-path lib-p lib-pfx hdr-path minos sdk caps-str shk o2 contracts tc-mode) (!io !fs !exec !try !jit)
   (xa-compile-air-obj-opts forms tgt-desc out-obj-path lib-p lib-pfx hdr-path nil minos sdk caps-str shk o2 contracts tc-mode 4194304))
 
-;; Skip argv tokens up to and including the first "--" delimiter.
+;; Skip outer argv tokens (excluding `argv[0]`) up to and including the real `--` delimiter,
+;; skipping arguments consumed by outer value-taking flags (`xa-cli-val-flag-p`).
 (def xa-obj-cli-after-dd (av)
-  (cond
-    ((null av) nil)
-    ((equal (car av) "--") (cdr av))
-    (t (xa-obj-cli-after-dd (cdr av)))))
-
-;; Match the ELF/XAO verification flag only in the first slot after the real option delimiter.
-(def- xa-cli-verify-ir-loop (av)
-  (if (null av) nil
+  (if (not (pairp av))
+    nil
     (let ((a (car av)) (rest (cdr av)))
       (cond
-        ((equal a "--") (and (pairp rest) (equal (car rest) "--verify-ir")))
-        ((xa-cli-val-flag-p a) (if (pairp rest) (xa-cli-verify-ir-loop (cdr rest)) nil))
-        (t (xa-cli-verify-ir-loop rest))))))
+        ((equal a "--") rest)
+        ((xa-cli-val-flag-p a) (if (pairp rest) (xa-obj-cli-after-dd (cdr rest)) nil))
+        (t (xa-obj-cli-after-dd rest))))))
+
+;; Return argv tokens after the real outer `--` delimiter from `(sys-argv)` (skipping `argv[0]` and outer
+;; value-flag arguments).
+(def xa-cli-sys-argv-after-dd () !io
+  (let ((av (sys-argv)))
+    (if (pairp av) (xa-obj-cli-after-dd (cdr av)) nil)))
+
+;; Return argv tokens after the real outer `--` delimiter, or nil in Stage-0 where `sys-argv` is unavailable.
+(def xa-cli-argv-after-dd () (!io !try)
+  (let ((r (xa-try (lambda () (sys-argv)))))
+    (if (and (eq (at r 0) 'ok) (pairp (at r 1)))
+      (xa-obj-cli-after-dd (cdr (at r 1)))
+      nil)))
 
 ;; Read the opt-in driver flag, returning nil in Stage-0 where sys-argv is unavailable.
 ;; Also serves as the CLI capability probe, so older compilers cannot silently skip verification.
 (def xa-cli-verify-ir-p () (!io !try)
-  (let ((r (xa-try (lambda () (sys-argv)))))
-    (if (and (eq (at r 0) 'ok) (pairp (at r 1)))
-      (xa-cli-verify-ir-loop (cdr (at r 1)))
-      nil)))
+  (let ((av (xa-cli-argv-after-dd)))
+    (and (pairp av) (equal (car av) "--verify-ir"))))
 
 ;; Split a newline-delimited manifest string into trimmed non-empty file path lines.
 (def xa-obj-split-lines-loop (s i n cur acc)
@@ -2412,7 +2418,7 @@
 ;; 0-arg CLI entrypoint invoked via `alien-compiler --call xa-compile-air-obj-cli -- ...`.
 ;; Routes freestanding `*-none` targets directly to `xa-fs-compile-cli` before hosted `--out-obj` checks.
 (def xa-compile-air-obj-cli () (!io !fs !exec !try !jit)
-  (let ((av (xa-obj-cli-after-dd (sys-argv))))
+  (let ((av (xa-cli-sys-argv-after-dd)))
     (if (xa-fs-argv-freestanding-p av)
       (xa-fs-compile-cli av)
       (xa-compile-air-obj-cli-hosted av))))
@@ -2536,7 +2542,8 @@
                   (xa-modcache-read-forms-loop mc-dir mc-fp paths nil)
                   (xa-obj-read-forms-loop paths nil))))
     (xa-compile-air-obj-opts-ir-fpc forms td out-obj lib-p lib-pfx hdr modmap minos sdk
-      caps shk o2 contracts tc-mode nursery-bytes (get opts "eval-host") (get opts "verify-ir") (get opts "fp-contract"))
+      caps shk o2 contracts tc-mode nursery-bytes (get opts "eval-host") (get opts "verify-ir")
+      (let ((fpc (get opts "fp-contract"))) (if (stringp fpc) fpc "off")))
     (if (or (xa-tgt-coff-p td0) (xa-tgt-wasm-p td0)) 0 (xa-dwarf-obj-cli-post opts out-obj))))
 
 ;;; ============================================================================

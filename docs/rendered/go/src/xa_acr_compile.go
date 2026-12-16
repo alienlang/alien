@@ -3285,7 +3285,7 @@ func xaAcrCompileX64ObjTdFpc(forms any, td any, o2P any, preemptP any, libP any,
 // Bionic pthreads); --gc-size sets the executable's main nursery.
 // !caps: (!io !fs !try !jit)
 func xaAcrCompileX64ObjCli() any {
-	av := xaObjCliAfterDd(sysArgv())
+	av := xaCliSysArgvAfterDd()
 	defaults := alPut(alPut(map[any]any{}, "target", "x86-64-linux-android"), "lib-prefix", "")
 	opts := xaObjCliParse(av, defaults)
 	tgt := alGet(opts, "target")
@@ -3310,7 +3310,14 @@ func xaAcrCompileX64ObjCli() any {
 			libP,
 			libPfx,
 			xaObjMainNurseryBytesTd(alGet(opts, "gc-size"), xaTgtLookup(tgt)),
-			alGet(opts, "fp-contract"),
+			func() any {
+				fpc := alGet(opts, "fp-contract")
+				if stringp(fpc) {
+					return fpc
+				} else {
+					return "off"
+				}
+			}(),
 		),
 	)
 }

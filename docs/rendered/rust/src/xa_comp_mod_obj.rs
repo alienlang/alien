@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 229 fns, 0 structs | 22 effectful]
+// [Alien pure view (rust) | 230 fns, 0 structs | 24 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -3968,36 +3968,52 @@ pub fn xa_compile_air_obj(forms: Val, tgt_desc: Val, out_obj_path: Val, lib_p: V
     xa_compile_air_obj_opts(forms, tgt_desc, out_obj_path, lib_p, lib_pfx, hdr_path, None, minos, sdk, caps_str, shk, o2, contracts, tc_mode, 4194304)
 }
 
-/// Skip argv tokens up to and including the first "--" delimiter.
+/// Skip outer argv tokens (excluding `argv[0]`) up to and including the real `--` delimiter,
+/// skipping arguments consumed by outer value-taking flags (`xa-cli-val-flag-p`).
 pub fn xa_obj_cli_after_dd(av: Val) -> Val {
-    if av.is_none() {
-        None
-    } else if (head(av) == "--") {
-        tail(av)
-    } else {
-        xa_obj_cli_after_dd(tail(av))
-    }
-}
-
-/// Match the ELF/XAO verification flag only in the first slot after the real option delimiter.
-// local
-fn xa_cli_verify_ir_loop(av: Val) -> Val {
-    if av.is_none() {
+    if (!pairp(av)) {
         None
     } else {
         let a = head(av);
         let rest = tail(av);
         if (a == "--") {
-            (pairp(rest) && (head(rest) == "--verify-ir"))
+            rest
         } else if al_truthy(&(xa_cli_val_flag_p(a))) {
             if pairp(rest) {
-                xa_cli_verify_ir_loop(tail(rest))
+                xa_obj_cli_after_dd(tail(rest))
             } else {
                 None
             }
         } else {
-            xa_cli_verify_ir_loop(rest)
+            xa_obj_cli_after_dd(rest)
         }
+    }
+}
+
+/// Return argv tokens after the real outer `--` delimiter from `(sys-argv)` (skipping `argv[0]` and outer
+/// value-flag arguments).
+// !caps: !io
+pub fn xa_cli_sys_argv_after_dd() -> Val {
+    let av = sys_argv();
+    if pairp(av) {
+        xa_obj_cli_after_dd(tail(av))
+    } else {
+        None
+    }
+}
+
+/// Return argv tokens after the real outer `--` delimiter, or nil in Stage-0 where `sys-argv` is unavailable.
+// !caps: (!io !try)
+pub fn xa_cli_argv_after_dd() -> Val {
+    let r = xa_try(
+        (|| {
+            sys_argv()
+        })
+    );
+    if (al_eq(al_at(r, 0), sym("ok")) && pairp(al_at(r, 1))) {
+        xa_obj_cli_after_dd(tail(al_at(r, 1)))
+    } else {
+        None
     }
 }
 
@@ -4005,16 +4021,8 @@ fn xa_cli_verify_ir_loop(av: Val) -> Val {
 /// Also serves as the CLI capability probe, so older compilers cannot silently skip verification.
 // !caps: (!io !try)
 pub fn xa_cli_verify_ir_p() -> Val {
-    let r = xa_try(
-        (|| {
-            sys_argv()
-        })
-    );
-    if (al_eq(al_at(r, 0), sym("ok")) && pairp(al_at(r, 1))) {
-        xa_cli_verify_ir_loop(tail(al_at(r, 1)))
-    } else {
-        None
-    }
+    let av = xa_cli_argv_after_dd();
+    (pairp(av) && (head(av) == "--verify-ir"))
 }
 
 /// Split a newline-delimited manifest string into trimmed non-empty file path lines.
@@ -4246,7 +4254,7 @@ pub fn xa_obj_main_nursery_bytes_td(raw: Val, td: Val) -> Val {
 /// Routes freestanding `*-none` targets directly to `xa-fs-compile-cli` before hosted `--out-obj` checks.
 // !caps: (!io !fs !exec !try !jit)
 pub fn xa_compile_air_obj_cli() -> Val {
-    let av = xa_obj_cli_after_dd(sys_argv());
+    let av = xa_cli_sys_argv_after_dd();
     if al_truthy(&(xa_fs_argv_freestanding_p(av))) {
         xa_fs_compile_cli(av)
     } else {
@@ -4460,7 +4468,14 @@ pub fn xa_compile_air_obj_cli_opts(opts: Val) -> Val {
     } else {
         xa_obj_read_forms_loop(paths, None)
     };
-    xa_compile_air_obj_opts_ir_fpc(forms, td, out_obj, lib_p, lib_pfx, hdr, modmap, minos, sdk, caps, shk, o2, contracts, tc_mode, nursery_bytes, opts.get("eval-host"), opts.get("verify-ir"), opts.get("fp-contract"));
+    xa_compile_air_obj_opts_ir_fpc(forms, td, out_obj, lib_p, lib_pfx, hdr, modmap, minos, sdk, caps, shk, o2, contracts, tc_mode, nursery_bytes, opts.get("eval-host"), opts.get("verify-ir"), {
+        let fpc = opts.get("fp-contract");
+        if stringp(fpc) {
+            fpc
+        } else {
+            "off"
+        }
+    });
     if (al_truthy(&(xa_tgt_coff_p(td0))) || al_truthy(&(xa_tgt_wasm_p(td0)))) {
         0
     } else {

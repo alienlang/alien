@@ -903,31 +903,28 @@ fun xaBeA64UseLseP(cmod: Any?): Any? {
 
 // Scan argv tail after `--` for `--a64-lse` (`'on`) / `--no-a64-lse` (`'off`), skipping value-taking object flags;
 // last flag wins, else `nil`.
-fun xaBeA64CliLseAfterDdP(argv: Any?, seenDd: Any?, mode: Any?): Any? {
+fun xaBeA64CliLseAfterDdP(argv: Any?, mode: Any?): Any? {
     if (!pairp(argv)) {
         return mode
     } else {
         val a = argv.first
         val rest = argv.second
         when {
-            !(seenDd != null) -> {
-                return xaBeA64CliLseAfterDdP(rest, a == "--", mode)
-            }
             a == "--a64-lse" -> {
-                return xaBeA64CliLseAfterDdP(rest, true, "on")
+                return xaBeA64CliLseAfterDdP(rest, "on")
             }
             a == "--no-a64-lse" -> {
-                return xaBeA64CliLseAfterDdP(rest, true, "off")
+                return xaBeA64CliLseAfterDdP(rest, "off")
             }
             xaFfiCliObjValFlagP(a) != null -> {
                 if (pairp(rest)) {
-                    return xaBeA64CliLseAfterDdP(rest.second, true, mode)
+                    return xaBeA64CliLseAfterDdP(rest.second, mode)
                 } else {
                     return mode
                 }
             }
             else -> {
-                return xaBeA64CliLseAfterDdP(rest, true, mode)
+                return xaBeA64CliLseAfterDdP(rest, mode)
             }
         }
     }
@@ -936,40 +933,32 @@ fun xaBeA64CliLseAfterDdP(argv: Any?, seenDd: Any?, mode: Any?): Any? {
 // Return `'on`, `'off`, or `nil` based on `--a64-lse` / `--no-a64-lse` after `--` in compiler process argv.
 // !caps: (!io !try)
 fun xaBeA64CliLseP(): Any? {
-    val r = xaTry({ sysArgv() })
-    if (r[0] == "ok" && pairp(r[1])) {
-        return xaBeA64CliLseAfterDdP(r[1].second, null, null)
-    } else {
-        return null
-    }
+    return xaBeA64CliLseAfterDdP(xaCliArgvAfterDd(), null)
 }
 
-// Scan argv tail after `--` for `--a64-dotprod` (`'on`) / `--no-a64-dotprod` (`'off`), skipping value flags.
-private fun xaBeA64CliDpAfterDdP(argv: Any?, seenDd: Any?, mode: Any?): Any? {
+// Scan delimited post-`--` argv for `--a64-dotprod` (`'on`) / `--no-a64-dotprod` (`'off`), skipping value flags.
+private fun xaBeA64CliDpAfterDdP(argv: Any?, mode: Any?): Any? {
     if (!pairp(argv)) {
         return mode
     } else {
         val a = argv.first
         val rest = argv.second
         when {
-            !(seenDd != null) -> {
-                return xaBeA64CliDpAfterDdP(rest, a == "--", mode)
-            }
             a == "--a64-dotprod" -> {
-                return xaBeA64CliDpAfterDdP(rest, true, "on")
+                return xaBeA64CliDpAfterDdP(rest, "on")
             }
             a == "--no-a64-dotprod" -> {
-                return xaBeA64CliDpAfterDdP(rest, true, "off")
+                return xaBeA64CliDpAfterDdP(rest, "off")
             }
             xaFfiCliObjValFlagP(a) != null -> {
                 if (pairp(rest)) {
-                    return xaBeA64CliDpAfterDdP(rest.second, true, mode)
+                    return xaBeA64CliDpAfterDdP(rest.second, mode)
                 } else {
                     return mode
                 }
             }
             else -> {
-                return xaBeA64CliDpAfterDdP(rest, true, mode)
+                return xaBeA64CliDpAfterDdP(rest, mode)
             }
         }
     }
@@ -978,12 +967,7 @@ private fun xaBeA64CliDpAfterDdP(argv: Any?, seenDd: Any?, mode: Any?): Any? {
 // Return `'on`, `'off`, or `nil` based on `--a64-dotprod` / `--no-a64-dotprod` after `--` in compiler process argv.
 // !caps: (!io !try)
 fun xaBeA64CliDotprodP(): Any? {
-    val r = xaTry({ sysArgv() })
-    if (r[0] == "ok" && pairp(r[1])) {
-        return xaBeA64CliDpAfterDdP(r[1].second, null, null)
-    } else {
-        return null
-    }
+    return xaBeA64CliDpAfterDdP(xaCliArgvAfterDd(), null)
 }
 
 // Return true when AArch64 ARMv8.2-A `+dotprod` `sdot` should be emitted (pure: OFF by default on every AArch64
