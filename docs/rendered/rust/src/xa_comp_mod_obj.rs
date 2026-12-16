@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 218 fns, 0 structs | 22 effectful]
+// [Alien pure view (rust) | 229 fns, 0 structs | 22 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -3286,40 +3286,46 @@ pub fn xa_obj_prep_lmod_fpc(forms: Val, td: Val, lib_p: Val, pfx: Val, minos: Va
     vec![cmod0p, lmod, top_fn, fn_lbl_map, data_map, exps, exts]
 }
 
-/// True when runtime callee `cn` is a heavy app/collection/string/IO helper (keeps caller under `"wasm-compact"`).
+/// Build an O(1) lookup set of lowercase user function names in `fns`.
 // local
-fn xa_obj_wc_app_call_p(cn: Val) -> Val {
-    if stringp(cn) {
-        al_or(
-            string_eq_at(cn, 0, "rt_b_map_"),
-            || al_or(
-                string_eq_at(cn, 0, "rt_b_str"),
-                || al_or(
-                    string_eq_at(cn, 0, "rt_b_format"),
-                    || al_or(
-                        string_eq_at(cn, 0, "rt_b_parse_"),
-                        || al_or(
-                            string_eq_at(cn, 0, "rt_b_pvec_"),
-                            || al_or(
-                                string_eq_at(cn, 0, "rt_b_bytes_"),
-                                || al_or(
-                                    string_eq_at(cn, 0, "rt_b_print"),
-                                    || al_or(
-                                        string_eq_at(cn, 0, "rt_b_hash_"),
-                                        || al_or(
-                                            string_eq_at(cn, 0, "rt_b_sort"),
-                                            || al_or(
-                                                string_eq_at(cn, 0, "rt_b_read_"),
-                                                || al_or(
-                                                    string_eq_at(cn, 0, "rt_b_write_"),
-                                                    || al_or(
-                                                        string_eq_at(cn, 0, "rt_b_file_"),
-                                                        || al_or(string_eq_at(cn, 0, "rt_b_json_"), || string_eq_at(cn, 0, "rt_strbuf_"))
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
+fn xa_obj_wc_fn_set(fns: Val, m: Val) -> Val {
+    if fns.is_none() {
+        m
+    } else {
+        xa_obj_wc_fn_set(tail(fns), map_put(m, xa_air_fn_name(head(fns)).to_string(), true))
+    }
+}
+
+/// Record user callee `cn` in `(cons cmap cs)` when `cn` is another module function not yet in `cmap`.
+// local
+fn xa_obj_wc_add_callee(cn: Val, fnm: Val, fn_set: Val, cmap: Val, cs: Val) -> Val {
+    if (stringp(cn) && (!(cn == fnm)) && fn_set.contains_key(cn) && (!cmap.contains_key(cn))) {
+        cons(map_put(cmap, cn, true), cons(cn, cs))
+    } else {
+        cons(cmap, cs)
+    }
+}
+
+/// True when runtime callee `cn` invokes a user closure indirectly (dynamic call/apply or HOF).
+// local
+fn xa_obj_wc_rt_hof_p(cn: Val) -> Val {
+    (
+        stringp(cn) &&
+        (
+            (cn == "rt_b_funcall") ||
+            (
+                (cn == "rt_b_apply") ||
+                (
+                    (cn == "rt_apply") ||
+                    (
+                        (cn == "rt_b_sort") ||
+                        (
+                            (cn == "rt_b_map_fold") ||
+                            (
+                                (cn == "rt_b_pvec_fold") ||
+                                (
+                                    (cn == "rt_b_xa_try") ||
+                                    ((cn == "rt_b_pmap") || ((cn == "rt_b_pmap_vec") || (cn == "rt_b_pfold")))
                                 )
                             )
                         )
@@ -3327,70 +3333,203 @@ fn xa_obj_wc_app_call_p(cn: Val) -> Val {
                 )
             )
         )
-    } else {
-        None
-    }
+    )
 }
 
-/// Scan AIR-H instructions `i..n-1` of function `fnm`, returning `(rec-p . app-p)`.
+/// Scan AIR-H instructions `i..n-1` of `fnm`, returning `(list lr-p clo-call-p cmap cs clo-m)`.
 // local
-fn xa_obj_wc_scan_insts(insts: Val, i: Val, n: Val, fnm: Val, rec_p: Val, app_p: Val) -> Val {
+fn xa_obj_wc_scan_insts(insts: Val, i: Val, n: Val, fnm: Val, fn_set: Val, lr_p: Val, cc_p: Val, cmap: Val, cs: Val, clo_m: Val) -> Val {
     if (i >= n) {
-        cons(rec_p, app_p)
+        vec![lr_p, cc_p, cmap, cs, clo_m]
     } else {
         let ins = xa_air_v_inst_at(insts, i);
         let op = xa_air_inst_op(ins).to_string();
         let args = xa_air_inst_args(ins);
-        let cn = if ((op == "call") || (op == "call.u") || (op == "call.rt") || (op == "h.call")) {
-            xa_air_v_callee_name(args)
+        if ((op == "call") || (op == "call.u") || (op == "h.call")) {
+            let cn = xa_air_v_callee_name(args);
+            let self_p = (stringp(cn) && (cn == fnm));
+            let e = xa_obj_wc_add_callee(cn, fnm, fn_set, cmap, cs);
+            xa_obj_wc_scan_insts(insts, al_wrap((i + 1)), n, fnm, fn_set, (if al_truthy(&(lr_p)) { lr_p } else { self_p }), cc_p, head(e), tail(e), clo_m)
+        } else if (op == "h.clo.new") {
+            let cn = xa_air_v_callee_name(args);
+            let ok = (stringp(cn) && ((!al_truthy(&(xa_air_v_clo_builtin_name_p(cn)))) && fn_set.contains_key(cn)));
+            let cm2 = (if al_truthy(&(ok)) { map_put(clo_m, cn, true) } else { clo_m });
+            let e = if al_truthy(&(ok)) {
+                xa_obj_wc_add_callee(cn, fnm, fn_set, cmap, cs)
+            } else {
+                cons(cmap, cs)
+            };
+            xa_obj_wc_scan_insts(insts, al_wrap((i + 1)), n, fnm, fn_set, lr_p, cc_p, head(e), tail(e), cm2)
+        } else if ((op == "call.clo") ||
+            (op == "h.call.clo") ||
+            ((op == "call.rt") && al_truthy(&(xa_obj_wc_rt_hof_p(xa_air_v_callee_name(args)))))) {
+            xa_obj_wc_scan_insts(insts, al_wrap((i + 1)), n, fnm, fn_set, lr_p, true, cmap, cs, clo_m)
         } else {
-            None
-        };
-        xa_obj_wc_scan_insts(insts, al_wrap((i + 1)), n, fnm, (if al_truthy(&(rec_p)) { rec_p } else { (stringp(cn) && (cn == fnm)) }), (if al_truthy(&(app_p)) { app_p } else { xa_obj_wc_app_call_p(cn) }))
+            xa_obj_wc_scan_insts(insts, al_wrap((i + 1)), n, fnm, fn_set, lr_p, cc_p, cmap, cs, clo_m)
+        }
     }
 }
 
-/// True when any target label in terminator args `xs` maps to block index `<= bi` (loop back-edge).
+/// True when any decoded CFG terminator edge `(bid args catch-p)` targets block index `<= bi` (loop back-edge).
 // local
-fn xa_obj_wc_back_edge_p(xs: Val, bi: Val, blkidx: Val) -> Val {
-    if xs.is_none() {
+fn xa_obj_wc_back_edge_p(edges: Val, bi: Val) -> Val {
+    if edges.is_none() {
         None
-    } else if (pairp(head(xs)) &&
-        al_eq(xa_air_v_op_tag(head(xs)), sym("lbl")) &&
-        al_truthy(&({
-            let ti = blkidx.get(xa_air_v_op_arg1(head(xs)));
-            (numberp(ti) && (ti <= bi))
-        }))) {
+    } else if al_truthy(&({
+        let ti = head(head(edges));
+        (numberp(ti) && (ti <= bi))
+    })) {
         true
     } else {
-        xa_obj_wc_back_edge_p(tail(xs), bi, blkidx)
+        xa_obj_wc_back_edge_p(tail(edges), bi)
     }
 }
 
-/// Scan AIR-H blocks `bi..nb-1`, returning `(ninst loop-or-rec-p app-p)`.
+/// Scan AIR-H blocks `bi..nb-1`, returning `(list ninst maxb lr-p clo-call-p callees clo-m)`.
 // local
-fn xa_obj_wc_scan_blks(blks: Val, bi: Val, nb: Val, fnm: Val, blkidx: Val, ninst: Val, lr_p: Val, app_p: Val) -> Val {
+fn xa_obj_wc_scan_blks(blks: Val, bi: Val, nb: Val, fnm: Val, blkidx: Val, fn_set: Val, ninst: Val, maxb: Val, lr_p: Val, cc_p: Val, cmap: Val, cs: Val, clo_m: Val) -> Val {
     if (bi >= nb) {
-        vec![ninst, lr_p, app_p]
+        vec![ninst, maxb, lr_p, cc_p, cs, clo_m]
     } else {
         let b = xa_air_v_blk_at(blks, bi);
         let is = xa_air_blk_insts(b);
         let ni = xa_air_v_ninsts(is);
-        let ir = xa_obj_wc_scan_insts(is, 0, ni, fnm, lr_p, app_p);
+        let mb1 = (if (ni > maxb) { ni } else { maxb });
+        let lh_p = xa_air_v_has_attr_p(xa_air_blk_attrs(b), "loop-header");
+        let ir = xa_obj_wc_scan_insts(is, 0, ni, fnm, fn_set, (if al_truthy(&(lr_p)) { lr_p } else { lh_p }), cc_p, cmap, cs, clo_m);
         let tm = xa_air_blk_term(b);
         let top = (if tm.is_none() { "" } else { xa_air_term_op(tm).to_string() });
         let ta = (if tm.is_none() { None } else { xa_air_term_args(tm) });
-        let tcn = if ((top == "tailcall") || (top == "tailcall.u") || (top == "tailcall.rt")) {
-            xa_air_v_callee_name(ta)
+        let be_p = if (!tm.is_none()) {
+            xa_obj_wc_back_edge_p(xa_air_v_term_edges_loop(ta, blkidx, None), bi)
         } else {
             None
         };
-        let lr1 = al_or(
-            head(ir),
-            || (if (stringp(tcn) && (tcn == fnm)) { true } else { xa_obj_wc_back_edge_p(ta, bi, blkidx) })
+        let tcn = (if ((top == "tailcall") || (top == "tailcall.u")) { xa_air_v_callee_name(ta) } else { None });
+        let lr1 = al_or(nth(0, ir), || (if al_truthy(&(be_p)) { be_p } else { (stringp(tcn) && (tcn == fnm)) }));
+        let cc1 = al_or(
+            nth(1, ir),
+            || if (top == "tailcall.clo") {
+                true
+            } else {
+                (if (top == "tailcall.rt") { xa_obj_wc_rt_hof_p(xa_air_v_callee_name(ta)) } else { None })
+            }
         );
-        let ap1 = al_or(tail(ir), || xa_obj_wc_app_call_p(tcn));
-        xa_obj_wc_scan_blks(blks, al_wrap((bi + 1)), nb, fnm, blkidx, al_wrap((ninst + ni)), lr1, ap1)
+        let e = xa_obj_wc_add_callee(tcn, fnm, fn_set, nth(2, ir), nth(3, ir));
+        xa_obj_wc_scan_blks(blks, al_wrap((bi + 1)), nb, fnm, blkidx, fn_set, al_wrap((ninst + ni)), mb1, lr1, cc1, head(e), tail(e), nth(4, ir))
+    }
+}
+
+/// Increment call-graph indegree for each target in `cs`.
+// local
+fn xa_obj_wc_inc_indeg(cs: Val, indeg: Val) -> Val {
+    if cs.is_none() {
+        indeg
+    } else {
+        let w = head(cs);
+        let d = indeg.get(w);
+        xa_obj_wc_inc_indeg(tail(cs), map_put(indeg, w, (if d.is_none() { 1 } else { al_wrap((d + 1)) })))
+    }
+}
+
+/// Build O(I + E) per-function instruction/max-block counts, call graph, indegrees, loop/closure flags, and closure targets.
+// local
+fn xa_obj_wc_build_cg(fns: Val, fn_set: Val, ninst_m: Val, maxb_m: Val, adj_m: Val, indeg_m: Val, lr_m: Val, cc_m: Val, clo_m: Val) -> Val {
+    if fns.is_none() {
+        vec![ninst_m, maxb_m, adj_m, indeg_m, lr_m, cc_m, clo_m]
+    } else {
+        let fn_ = head(fns);
+        let fnm = xa_air_fn_name(fn_).to_string();
+        let blks = xa_air_fn_blocks(fn_);
+        let nb = xa_air_v_nblks(blks);
+        let st = if (nb > 0) {
+            xa_obj_wc_scan_blks(blks, 0, nb, fnm, xa_air_fn_blkidx(fn_), fn_set, 0, 0, None, None, HashMap::new(), None, clo_m)
+        } else {
+            vec![0, 0, None, None, None, clo_m]
+        };
+        let cs = nth(4, st);
+        xa_obj_wc_build_cg(tail(fns), fn_set, map_put(ninst_m, fnm, nth(0, st)), map_put(maxb_m, fnm, nth(1, st)), map_put(adj_m, fnm, cs), xa_obj_wc_inc_indeg(cs, indeg_m), (if al_truthy(&(nth(2, st))) { map_put(lr_m, fnm, true) } else { lr_m }), (if al_truthy(&(nth(3, st))) { map_put(cc_m, fnm, true) } else { cc_m }), nth(5, st))
+    }
+}
+
+/// Collect all function names with indegree 0 as the initial Kahn topological-peel queue.
+// local
+fn xa_obj_wc_zero_indeg(fns: Val, indeg: Val, acc: Val) -> Val {
+    if fns.is_none() {
+        acc
+    } else {
+        let fnm = xa_air_fn_name(head(fns)).to_string();
+        let d = indeg.get(fnm);
+        xa_obj_wc_zero_indeg(tail(fns), indeg, (if (d.is_none() || (d == 0)) { cons(fnm, acc) } else { acc }))
+    }
+}
+
+/// Decrement indegrees of neighbors `cs` during Kahn peel, pushing newly zero-indegree nodes onto `q`.
+// local
+fn xa_obj_wc_kahn_step(cs: Val, indeg: Val, q: Val) -> Val {
+    if cs.is_none() {
+        cons(indeg, q)
+    } else {
+        let w = head(cs);
+        let d0 = indeg.get(w);
+        let d = (if numberp(d0) { al_wrap((d0 - 1)) } else { 0 });
+        xa_obj_wc_kahn_step(tail(cs), map_put(indeg, w, d), (if (d == 0) { cons(w, q) } else { q }))
+    }
+}
+
+/// O(V + E) Kahn peel: every node absent from the returned `peeled` map belongs to or is reachable from a cycle.
+// local
+fn xa_obj_wc_kahn(q: Val, adj_m: Val, indeg: Val, peeled: Val) -> Val {
+    if q.is_none() {
+        peeled
+    } else {
+        let u = head(q);
+        let st = xa_obj_wc_kahn_step(adj_m.get(u), indeg, tail(q));
+        xa_obj_wc_kahn(tail(st), adj_m, head(st), map_put(peeled, u, true))
+    }
+}
+
+/// Enqueue all unvisited names in `ns` into `(cons hot wl)`.
+// local
+fn xa_obj_wc_enq(ns: Val, hot: Val, wl: Val) -> Val {
+    if ns.is_none() {
+        cons(hot, wl)
+    } else {
+        let w = head(ns);
+        if hot.contains_key(w) {
+            xa_obj_wc_enq(tail(ns), hot, wl)
+        } else {
+            xa_obj_wc_enq(tail(ns), map_put(hot, w, true), cons(w, wl))
+        }
+    }
+}
+
+/// Seed initial hot map and BFS worklist with every looping, self-recursive, or mutual-cycle-reachable function.
+// local
+fn xa_obj_wc_seed_hot(fns: Val, lr_m: Val, peeled: Val, hot: Val, wl: Val) -> Val {
+    if fns.is_none() {
+        cons(hot, wl)
+    } else {
+        let fnm = xa_air_fn_name(head(fns)).to_string();
+        if (lr_m.contains_key(fnm) || (!peeled.contains_key(fnm))) {
+            xa_obj_wc_seed_hot(tail(fns), lr_m, peeled, map_put(hot, fnm, true), cons(fnm, wl))
+        } else {
+            xa_obj_wc_seed_hot(tail(fns), lr_m, peeled, hot, wl)
+        }
+    }
+}
+
+/// O(V + E) call-graph BFS propagating hotness from loops/cycles to all reachable callees (and closures on `call.clo`).
+// local
+fn xa_obj_wc_hot_bfs(wl: Val, adj_m: Val, cc_m: Val, clo_m: Val, clo_done: Val, hot: Val) -> Val {
+    if wl.is_none() {
+        hot
+    } else {
+        let u = head(wl);
+        let r1 = xa_obj_wc_enq(adj_m.get(u), hot, tail(wl));
+        let need_clo = ((!al_truthy(&(clo_done))) && cc_m.contains_key(u));
+        let r2 = (if al_truthy(&(need_clo)) { xa_obj_wc_enq(map_keys(clo_m), head(r1), tail(r1)) } else { r1 });
+        xa_obj_wc_hot_bfs(tail(r2), adj_m, cc_m, clo_m, (if al_truthy(&(clo_done)) { clo_done } else { need_clo }), head(r2))
     }
 }
 
@@ -3415,26 +3554,32 @@ fn xa_obj_wc_mod_insts(fns: Val, lim: Val, acc: Val) -> Val {
     }
 }
 
-/// Stamp `"opt-size"` on large cold non-looping init/setup functions (`ninst > 100` and acyclic) inside a compact
-/// `-O2` Wasm module so cold setup tables stay tiny without triggering `xa-air-opt-h-any-compact-p` on hot kernels.
+/// Apply `"opt-size"` to cold acyclic setup functions (`ninst > 100` and either unreachable from any loop/cycle,
+/// or an acyclic giant straight-line initialization chain with `maxb >= 80` that would inflate single-frame Wasm locals).
 // local
-fn xa_obj_wc_cold_optsize_fns(fns: Val, acc: Val) -> Val {
+fn xa_obj_wc_stamp_cold(fns: Val, ninst_m: Val, maxb_m: Val, lr_m: Val, peeled: Val, hot: Val, acc: Val) -> Val {
     if fns.is_none() {
         reverse(acc)
     } else {
         let fn_ = head(fns);
-        let blks = xa_air_fn_blocks(fn_);
-        let nb = xa_air_v_nblks(blks);
+        let fnm = xa_air_fn_name(fn_).to_string();
         let at = xa_air_fn_attrs(fn_);
-        let st = if (nb > 0) {
-            xa_obj_wc_scan_blks(blks, 0, nb, xa_air_fn_name(fn_).to_string(), xa_air_fn_blkidx(fn_), 0, None, None)
+        let ni = ninst_m.get(fnm);
+        let mb = maxb_m.get(fnm);
+        let straight_init = (numberp(mb) && ((mb >= 80) && ((!lr_m.contains_key(fnm)) && peeled.contains_key(fnm))));
+        let cold_big = if numberp(ni) {
+            if (ni > 100) {
+                if al_truthy(&((if (!hot.contains_key(fnm)) { true } else { straight_init }))) {
+                    (!(al_truthy(&(xa_air_v_has_attr_p(at, "opt-size")))))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
         } else {
-            vec![0, None, None]
+            None
         };
-        let cold_big = (
-            (nth(0, st) > 100) &&
-            ((!(al_truthy(&(nth(1, st))))) && (!(al_truthy(&(xa_air_v_has_attr_p(at, "opt-size"))))))
-        );
         let nfn = if al_truthy(&(cold_big)) {
             xa_air_mk_fn(
                 xa_air_fn_name(fn_),
@@ -3442,7 +3587,7 @@ fn xa_obj_wc_cold_optsize_fns(fns: Val, acc: Val) -> Val {
                 xa_air_fn_rets(fn_),
                 xa_air_fn_effects(fn_),
                 xa_air_fn_caps(fn_),
-                blks,
+                xa_air_fn_blocks(fn_),
                 xa_air_fn_valtbl(fn_),
                 xa_air_fn_valord(fn_),
                 xa_air_fn_blkidx(fn_),
@@ -3451,13 +3596,25 @@ fn xa_obj_wc_cold_optsize_fns(fns: Val, acc: Val) -> Val {
         } else {
             fn_
         };
-        xa_obj_wc_cold_optsize_fns(tail(fns), cons(nfn, acc))
+        xa_obj_wc_stamp_cold(tail(fns), ninst_m, maxb_m, lr_m, peeled, hot, cons(nfn, acc))
     }
 }
 
-/// Code-size-budgeted `-O2 --wasm-compact` / `--wasm-embedded` gate: compact modules (`<= 2500` AIR-H insts) get full
-/// `-O2` AIR-H/AIR-L optimization (with `"opt-size"` on large acyclic setup functions), while large multi-hundred-function
-/// applications (`> 2500` AIR-H insts) keep `"wasm-compact"` to hold binary size strictly within budget.
+/// Stamp `"opt-size"` on large cold acyclic setup functions (`ninst > 100`, loop-unreachable or acyclic `maxb >= 80`
+/// straight-line init chains) so setup tables stay small and within 8 KiB compact-TC frames while hot kernels get `-O2`.
+// local
+fn xa_obj_wc_cold_optsize_fns(fns: Val) -> Val {
+    let fn_set = xa_obj_wc_fn_set(fns, HashMap::new());
+    let cg = xa_obj_wc_build_cg(fns, fn_set, HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new());
+    let peeled = xa_obj_wc_kahn(xa_obj_wc_zero_indeg(fns, nth(3, cg), None), nth(2, cg), nth(3, cg), HashMap::new());
+    let seed = xa_obj_wc_seed_hot(fns, nth(4, cg), peeled, HashMap::new(), None);
+    let hot = xa_obj_wc_hot_bfs(tail(seed), nth(2, cg), nth(5, cg), nth(6, cg), None, head(seed));
+    xa_obj_wc_stamp_cold(fns, nth(0, cg), nth(1, cg), nth(4, cg), peeled, hot, None)
+}
+
+/// Code-size-budgeted `-O2 --wasm-compact` / `--wasm-embedded` gate: compact compute modules (`<= 2500` AIR-H insts)
+/// get full `-O2` AIR-H/AIR-L optimization (with `"opt-size"` only on cold loop-unreachable setup functions), while
+/// larger modules (`> 2500` AIR-H insts) keep `"wasm-compact"` to hold binary size and 24 KiB embedded stacks in budget.
 pub fn xa_obj_wasm_compact_o2_mod(mod_: Val) -> Val {
     let fns = xa_air_mod_funcs(mod_);
     if (xa_obj_wc_mod_insts(fns, 2500, 0) > 2500) {
@@ -3466,7 +3623,7 @@ pub fn xa_obj_wasm_compact_o2_mod(mod_: Val) -> Val {
         xa_air_mk_mod(
             xa_air_mod_name(mod_),
             xa_air_mod_data(mod_),
-            xa_obj_wc_cold_optsize_fns(fns, None),
+            xa_obj_wc_cold_optsize_fns(fns),
             xa_air_mod_attrs(mod_)
         )
     }

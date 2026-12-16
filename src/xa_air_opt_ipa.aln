@@ -729,9 +729,21 @@
     ((equal (str (xa-air-inst-op (vec-ref insts i))) "h.clo.new") t)
     (t (xa-air-ipa-insts-clo-new-p insts (fx+ i 1) n))))
 
-;; Specializes HOF call sites inside one `-O2` (`loop-opt`) caller function, skipping one-shot `__air_top_init`.
+;; True when any function in `fns` is `-O2` (`loop-opt`) without `"opt-size"` or `"wasm-compact"`.
+(def- xa-air-ipa-any-hot-loop-opt-p (fns)
+  (cond
+    ((null fns) nil)
+    ((let ((at (xa-air-fn-attrs (car fns))))
+       (and (xa-air-v-has-attr-p at "loop-opt")
+            (not (xa-air-v-has-attr-p at "opt-size"))
+            (not (xa-air-v-has-attr-p at "wasm-compact"))))
+     t)
+    (t (xa-air-ipa-any-hot-loop-opt-p (cdr fns)))))
+
+;; Specializes HOF call sites inside one `-O2` (`loop-opt`) caller function, skipping one-shot `__air_top_init` and `"opt-size"`.
 (def xa-air-ipa-hof-caller (fn st)
   (if (or (not (xa-air-ipa-loop-opt-p fn)) (xa-air-ipa-top-init-p fn)
+          (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "opt-size")
           (not (xa-air-ipa-blks-clo-new-p (xa-air-fn-blocks fn) 0 (vec-len (xa-air-fn-blocks fn)))))
     (cons fn st)
     (let* ((blocks (xa-air-fn-blocks fn))
@@ -758,10 +770,7 @@
 
 ;; Pass A entry point: specializes HOF call sites in `-O2` (`loop-opt`) callers (up to 2 rounds, <= 24 HOF clones total).
 (def xa-air-ipa-spec-hof (funcs data-kinds)
-  (if (or (not (xa-air-opt-par-any-loop-opt-p funcs))
-          (and (pairp funcs)
-               (or (xa-air-v-has-attr-p (xa-air-fn-attrs (car funcs)) "opt-size")
-                   (xa-air-v-has-attr-p (xa-air-fn-attrs (car funcs)) "wasm-compact"))))
+  (if (not (xa-air-ipa-any-hot-loop-opt-p funcs))
     funcs
     (let* ((fm (xa-air-sroa-fn-map funcs (map)))
            (st (list fm (map) (map) (map) 0 0 nil))

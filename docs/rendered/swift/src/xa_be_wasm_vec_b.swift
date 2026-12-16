@@ -4667,10 +4667,22 @@ private func xaBeWasmVCountVals(_ ks: Any?, _ vt: Any?, _ n: Any?) -> Any? {
 }
 
 /// Verify one lowered AIR-L function `f` against `max-slots` and optional target total shadow-frame cap `avail-bytes`.
-private func xaBeWasmVShadowOne(_ f: Any?, _ maxSlots: Any?, _ availBytes: Any?, _ mc: Any?) -> Any? {
-    let vt = xaAirFnValtbl(f)
+func xaBeWasmVShadowOne(_ f: Any?, _ maxSlots: Any?, _ availBytes: Any?, _ mc: Any?) -> Any? {
+    let ns = (mc != nil && (xaBeWasmO(mc, "no-simd")) != nil)
+    let f0 = ({
+        if mc == nil {
+            return f
+        } else if ns != nil {
+            return xaAirOptLvAvx2StripFn(f)
+        } else {
+            return xaBeWasmW256Fn(f, mc)
+        }
+    }())
+    let f1 = (ns != nil ? xaBeWasmNosimdFn(f0) : f0)
+    let f2 = xaBeWasmPruneFn(f1)
+    let vt = xaAirFnValtbl(f2)
     let nv = xaBeWasmVCountVals(mapKeys(vt), vt, 0)
-    let blks = xaAirFnBlocks(f)
+    let blks = xaAirFnBlocks(f2)
     let nb = xaAirVNblks(blks)
     let nogc = ({
         if mc == nil {
@@ -4685,9 +4697,9 @@ private func xaBeWasmVShadowOne(_ f: Any?, _ maxSlots: Any?, _ availBytes: Any?,
         }
     }())
     let fnRes = ({
-        let info = ((mc == nil || mc["fns"] == nil) ? nil : xaBeWasmFnInfo(xaAirFnName(f), mc))
+        let info = ((mc == nil || mc["fns"] == nil) ? nil : xaBeWasmFnInfo(xaAirFnName(f2), mc))
         if info == nil {
-            return xaBeWasmResVts(xaAirFnRets(f))
+            return xaBeWasmResVts(xaAirFnRets(f2))
         } else {
             return xaBeWasmInfoRvts(info)
         }
@@ -4696,41 +4708,70 @@ private func xaBeWasmVShadowOne(_ f: Any?, _ maxSlots: Any?, _ availBytes: Any?,
     let s = (scan == nil ? 0 : nth(0, scan))
     let r = (scan == nil ? 0 : nth(1, scan))
     let hasCall = (scan == nil ? nil : nth(4, scan))
-    let nat = ({
+    let fps = xaAirFnParams(f2)
+    let np = xaListLen(fps)
+    let np3 = 3 * np
+    let al = ({
         if !(hasCall != nil) {
-            return 0
+            return nil
         } else {
-            let fps = xaAirFnParams(f)
-            let np = xaListLen(fps)
             let eps = (nb > 0 ? xaAirBlkParams(xaAirVBlkAt(blks, 0)) : nil)
             let sp = xaBeWasmSeedParams(fps, eps, 0, [:], [:])
-            let al = xaBeWasmAssignLocals(blks, 0, nb, sp.0, sp.1, np, nil)
-            let ntemp = ({
-                if ((xaBeWasmHasV128LocalP(nth(3, al))) != nil ||
-                    (xaBeWasmFnHasSdotP(blks, 0, nb)) != nil ||
-                    (xaBeWasmFnHasF64LoadxP(blks, 0, nb)) != nil) {
-                    return 21
-                } else {
-                    return 17
-                }
-            }())
-            return xaBeWasmNativeReserve(np + (ntemp + xaListLen(nth(3, al))))
+            return xaBeWasmAssignLocals(blks, 0, nb, sp.0, sp.1, np, nil)
         }
     }())
-    let rb = xaBeWasmAlign(r, 16) + nat
-    let worstTot = (8 * ((nv + s) + 2)) + rb
+    let ntemp = ({
+        if al == nil {
+            return 0
+        } else if ((xaBeWasmHasV128LocalP(nth(3, al))) != nil ||
+            (xaBeWasmFnHasSdotP(blks, 0, nb)) != nil ||
+            (xaBeWasmFnHasF64LoadxP(blks, 0, nb)) != nil) {
+            return 21
+        } else {
+            return 17
+        }
+    }())
+    let nlocRaw = (al == nil ? 0 : xaListLen(nth(3, al)))
+    let nat = (!(hasCall != nil) ? 0 : xaBeWasmNativeReserve(np3 + (ntemp + nlocRaw)))
+    let rAl = xaBeWasmAlign(r, 16)
+    let ssp384P = (hasCall != nil &&
+        s == 0 &&
+        r == 0 &&
+        mc != nil &&
+        mc["fns"] != nil &&
+        ({
+            let ng = xaAirVHasAttrP(xaAirFnAttrs(f2), "noguard")
+            return ((xaBeWasmFnInfo((ng != nil ? "__wasm_pro_ssp384_ng" : "__wasm_pro_ssp384"), mc)) != nil &&
+                (xaBeWasmFnInfo("__wasm_epi_ssp384", mc)) != nil)
+        }()))
+    let worstTot0 = (8 * ((nv + s) + 2)) + (rAl + nat)
+    let worstTot = ((ssp384P != nil && worstTot0 < 384) ? 384 : worstTot0)
     if (nv <= maxSlots && (availBytes <= 0 || worstTot <= availBytes)) {
         return nil
     } else {
         let cfg = xaBeWasmCfgInfo(blks, vt)
         let livein = xaBeWasmLiveFix(nth(2, cfg), [:], nb)
         let across = xaBeWasmAcrossAll(blks, nth(2, cfg), livein, 0, nb, vt, nogc, [:])
-        let k = (xaBeWasmAssignSlots(mapKeys(across), across, [:], 0)).1
-        let tot = (8 * ((k + s) + 2)) + rb
+        let sl = xaBeWasmAssignSlots(mapKeys(across), across, [:], 0)
+        let k = sl.1
+        let natEst = ({
+            if !(hasCall != nil) {
+                return 0
+            } else {
+                let kc = (xaBeWasmKconstMap(blks, nb, nth(1, al), nil)).0
+                let __th_1 = xaBeWasmBuildTrees(blks, nb, kc, [:], sl.0)
+                let __th_2 = xaBeWasmEstNlocals(nlocRaw, kc, [:], __th_1)
+                let __th_3 = ntemp + __th_2
+                let __th_4 = np3 + __th_3
+                return xaBeWasmNativeReserve(__th_4)
+            }
+        }())
+        let tot0 = (8 * ((k + s) + 2)) + (rAl + natEst)
+        let tot = ((ssp384P != nil && k == 0 && tot0 < 384) ? 384 : tot0)
         if k > maxSlots {
-            return "function " + String(xaAirFnName(f)) + " requires " + String(k) + " shadow slots exceeding target cap " + String(maxSlots)
+            return "function " + String(xaAirFnName(f2)) + " requires " + String(k) + " shadow slots exceeding target cap " + String(maxSlots)
         } else if (availBytes > 0 && tot > availBytes) {
-            return "function " + String(xaAirFnName(f)) + " requires " + String(tot) + " shadow-frame bytes exceeding target cap " + String(availBytes)
+            return "function " + String(xaAirFnName(f2)) + " requires " + String(tot) + " shadow-frame bytes exceeding target cap " + String(availBytes)
         } else {
             return nil
         }

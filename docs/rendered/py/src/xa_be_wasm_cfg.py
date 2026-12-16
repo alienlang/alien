@@ -2092,17 +2092,13 @@ def xa_be_wasm_inline_mem_p(bi, fx, mc):
                 )(fx.get("in-loop-blks")),
                 lambda: (
                     (
-                        (
-                            lambda scfg:
-                                (
-                                    al_bool((not (scfg is None))) and
-                                    al_bool((not al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(xa_air_v_blk_at(nth(0, scfg), bi)), "cold"))))
-                                )
-                        )(fx.get("scfg"))
-                        if al_truthy(fx.get("use-tlim8"))
-                        else None
-                    )
-                    if (not al_truthy(xa_be_wasm_o(mc, "compact")))
+                        lambda scfg:
+                            (
+                                al_bool((not (scfg is None))) and
+                                al_bool((not al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(xa_air_v_blk_at(nth(0, scfg), bi)), "cold"))))
+                            )
+                    )(fx.get("scfg"))
+                    if al_truthy(fx.get("use-tlim8"))
                     else None
                 )
             )

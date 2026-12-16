@@ -3586,7 +3586,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// True when the current block should emit inline biased bounds checks rather than outlined `__wasm_chk*`/`ld64` calls.
-[[nodiscard]] AlVal xa_be_wasm_inline_mem_p(auto bi, auto fx, auto mc) {
+[[nodiscard]] AlVal xa_be_wasm_inline_mem_p(auto bi, auto fx, [[maybe_unused]] auto mc) {
   return al_and(
     (!(al_truthy(al_get(fx, "fn-compact")))),
     [&]() -> AlVal {
@@ -3600,21 +3600,16 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
             }(),
             [&]() -> AlVal {
               return al_and(
-                (!(al_truthy(xa_be_wasm_o(mc, "compact")))),
+                al_get(fx, "use-tlim8"),
                 [&]() -> AlVal {
-                  return al_and(
-                    al_get(fx, "use-tlim8"),
-                    [&]() -> AlVal {
-                      return [&]() -> AlVal {
-                        const auto scfg = al_get(fx, "scfg");
-                        return ((!al_is_null(scfg)) &&
-                          (!(al_truthy(xa_air_v_has_attr_p(
-                            xa_air_blk_attrs(xa_air_v_blk_at(al_nth(int64_t{0}, scfg), bi)),
-                            "cold"
-                          )))));
-                      }();
-                    }
-                  );
+                  return [&]() -> AlVal {
+                    const auto scfg = al_get(fx, "scfg");
+                    return ((!al_is_null(scfg)) &&
+                      (!(al_truthy(xa_air_v_has_attr_p(
+                        xa_air_blk_attrs(xa_air_v_blk_at(al_nth(int64_t{0}, scfg), bi)),
+                        "cold"
+                      )))));
+                  }();
                 }
               );
             }
