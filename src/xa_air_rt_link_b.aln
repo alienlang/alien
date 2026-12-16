@@ -520,10 +520,13 @@
                  (t nil)))
          (alias-m (if (null alts) alias-m0 (cdr (xa-air-rt-standalone-jit-aliases alts nil alias-m0))))
          (bclo-tbl (xa-air-rt-bclo-table))
-         (visited (if link-mode
-                    (xa-air-rt-raw-worklist-indexed wl0 (map) alias-m body-m target bclo-tbl index)
-                    (xa-air-rt-raw-worklist wl0 (map) alias-m body-m target bclo-tbl)))
-         (kept-forms0 (xa-air-rt-raw-filter-forms forms visited nil))
+         (vis-pr (if link-mode
+                   (xa-air-rt-raw-worklist-indexed-exp wl0 (map) alias-m body-m target bclo-tbl index)
+                   (cons (xa-air-rt-raw-worklist wl0 (map) alias-m body-m target bclo-tbl) (cons nil nil))))
+         (visited (car vis-pr))
+         (exp-m (car (cdr vis-pr)))
+         (exp-cache (cdr (cdr vis-pr)))
+         (kept-forms0 (xa-air-rt-raw-filter-forms-cached forms visited exp-m exp-cache nil))
          (kept-forms (if (xa-air-rt-static-target-p target)
                        (xa-air-rt-drop-pal-data kept-forms0 (xa-air-rt-pal-data-label-set (xa-air-rt-pal-data) (map))
                          (not (null (xa-sb-get "rt_ffi_trap_msg" visited))) nil)
@@ -967,15 +970,15 @@
 
 ;; Compute raw runtime reachability, also recording references to non-routine labels for static-data liveness.
 ;; Tail worklist helper threading the lazy-expansion table cache across indexed raw routines.
-(def- xa-air-rt-raw-worklist-indexed-loop (wl visited alias-m body-m target bclo-tbl index cache)
+(def- xa-air-rt-raw-worklist-indexed-loop (wl visited alias-m body-m target bclo-tbl index cache exp-m)
   (if (null wl)
-    visited
+    (cons visited (cons exp-m cache))
     (let* ((sym (car wl))
            (rest (cdr wl))
            (canon (if (stringp sym) (xa-sb-get-val sym alias-m) nil))
            (key (if (null canon) sym canon)))
       (if (or (not (stringp key)) (xa-sb-has-p key visited))
-        (xa-air-rt-raw-worklist-indexed-loop rest visited alias-m body-m target bclo-tbl index cache)
+        (xa-air-rt-raw-worklist-indexed-loop rest visited alias-m body-m target bclo-tbl index cache exp-m)
         (let* ((visited1 (xa-sb-put key t visited))
                (deps (if (null canon) nil (xa-air-m4b-tmpl-deps index canon rest))))
           (cond
@@ -983,17 +986,30 @@
              (let* ((clo (if (and (fx>= (len key) 7) (equal (sub key 0 7) "rt_clo_"))
                            (xa-sb-get-val key bclo-tbl) nil))
                     (next (if (null clo) (xa-air-rt-tramp-deps key rest) (cons (car clo) rest))))
-               (xa-air-rt-raw-worklist-indexed-loop next visited1 alias-m body-m target bclo-tbl index cache)))
+               (xa-air-rt-raw-worklist-indexed-loop next visited1 alias-m body-m target bclo-tbl index cache exp-m)))
             (deps
-             (xa-air-rt-raw-worklist-indexed-loop (cdr deps) visited1 alias-m body-m target bclo-tbl index cache))
+             (xa-air-rt-raw-worklist-indexed-loop (cdr deps) visited1 alias-m body-m target bclo-tbl index cache exp-m))
             (t
-             (let* ((bc (xa-air-rt-w1n-expand-lazy-body-cached (xa-sb-get-val canon body-m) cache))
-                    (next (xa-air-rt-raw-scan-body (car bc) target bclo-tbl rest)))
-               (xa-air-rt-raw-worklist-indexed-loop next visited1 alias-m body-m target bclo-tbl index (cdr bc))))))))))
+             (let* ((raw-body (xa-sb-get-val canon body-m))
+                    (b0 (if (pairp raw-body) (car raw-body) nil)))
+               (if (and (pairp b0) (eq (car b0) 'xa-lazy-rt))
+                 (let* ((ec (xa-air-rt-w1n-expand-lazy-tag-cached b0 cache))
+                        (ef (car ec))
+                        (r5 (cdr (cdr (cdr (cdr (cdr ef))))))
+                        (eb (if (and (pairp r5) (pairp (car r5)) (eq (car (car r5)) 'attrs)) (cdr r5) r5))
+                        (next (xa-air-rt-raw-scan-body eb target bclo-tbl rest)))
+                   (xa-air-rt-raw-worklist-indexed-loop next visited1 alias-m body-m target bclo-tbl index (cdr ec)
+                     (if (null exp-m) nil (xa-sb-put canon ef exp-m))))
+                 (let ((next (xa-air-rt-raw-scan-body raw-body target bclo-tbl rest)))
+                   (xa-air-rt-raw-worklist-indexed-loop next visited1 alias-m body-m target bclo-tbl index cache exp-m)))))))))))
+
+;; Indexed worklist returning `(visited . (exp-m . cache))` so kept lazy routines are never expanded twice.
+(def xa-air-rt-raw-worklist-indexed-exp (wl visited alias-m body-m target bclo-tbl index)
+  (xa-air-rt-raw-worklist-indexed-loop wl visited alias-m body-m target bclo-tbl index nil (map)))
 
 ;; Indexed variant of `xa-air-rt-raw-worklist`: uses template deps when available and scans raw bodies otherwise.
 (def xa-air-rt-raw-worklist-indexed (wl visited alias-m body-m target bclo-tbl index)
-  (xa-air-rt-raw-worklist-indexed-loop wl visited alias-m body-m target bclo-tbl index nil))
+  (car (xa-air-rt-raw-worklist-indexed-loop wl visited alias-m body-m target bclo-tbl index nil nil)))
 
 ;; Filter portable data by label; only data referenced by a kept routine needs eager interning in a static ELF.
 (def xa-air-rt-raw-live-data (data visited acc)

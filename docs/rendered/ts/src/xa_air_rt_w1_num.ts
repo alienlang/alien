@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 78 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 79 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1050,7 +1050,7 @@ export function xaAirRtW1nLazyList(rs: unknown, kind: unknown, ntbl: unknown, ac
 }
 
 /**
- * Expand a single (xa-lazy-rt kind it) marker with an immutable 4-tuple cache `(smap w1n-nv w1d-nv empty-nv)`.
+ * Expand a single (xa-lazy-rt kind it) marker with an immutable 5-tuple cache `(smap w1n-nv w1d-nv empty-nv w1f-tmpls)`.
  * Returns `(expanded-form . updated-cache)`, building each table at most once on demand.
  */
 export function xaAirRtW1nExpandLazyTagCached(ltag: unknown, cache: unknown): unknown {
@@ -1060,20 +1060,27 @@ export function xaAirRtW1nExpandLazyTagCached(ltag: unknown, cache: unknown): un
   const w1n0 = ((cache === null) ? null : head(tail(cache)));
   const w1d0 = ((cache === null) ? null : head(tail(tail(cache))));
   const emp0 = ((cache === null) ? null : head(tail(tail(tail(cache)))));
-  const smap1 = ((smap0 === null) ? xaAirRtW1nMakeSmap(xaAirRtW1nStmpl()) : smap0);
-  const w1n1 = (
-    (al_eq(kind, sym("w1n")) && (w1n0 === null))
-      ? xaAirRtW1nFillNmap(xaAirRtW1nNtbl(), new Map())
-      : w1n0
-  );
-  const w1d1 = (
-    (al_eq(kind, sym("w1d")) && (w1d0 === null))
-      ? xaAirRtW1nFillNmap(xaAirRtW1dBytesNtbl(), new Map())
-      : w1d0
-  );
-  const emp1 = ((al_eq(kind, sym("w2p")) && (emp0 === null)) ? new Map() : emp0);
-  const nvec = (al_eq(kind, sym("w1n")) ? w1n1 : (al_eq(kind, sym("w1d")) ? w1d1 : (al_eq(kind, sym("w2p")) ? emp1 : (() => { throw new Error("xa-air-rt-w1n: unknown lazy routine kind"); })())));
-  return cons(xaAirRtW1nExpandOne(it, nvec, smap1), [smap1, w1n1, w1d1, emp1]);
+  const w1f0 = ((cache === null) ? null : head(tail(tail(tail(tail(cache))))));
+  if (al_eq(kind, sym("w1f"))) {
+    const w1f1 = ((w1f0 === null) ? xaAirRtW1fTmpls() : w1f0);
+    return cons(xaAirRtW1fExpandOne(it, w1f1), [smap0, w1n0, w1d0, emp0, w1f1]);
+  } else {
+    const smap1 = ((smap0 === null) ? xaAirRtW1nMakeSmap(xaAirRtW1nStmpl()) : smap0);
+    const w1n1 = (
+      (al_eq(kind, sym("w1n")) && (w1n0 === null))
+        ? xaAirRtW1nFillNmap(xaAirRtW1nNtbl(), new Map())
+        : w1n0
+    );
+    const w1d1 = (
+      (al_eq(kind, sym("w1d")) && (w1d0 === null))
+        ? xaAirRtW1nFillNmap(xaAirRtW1dBytesNtbl(), new Map())
+        : w1d0
+    );
+    const emp1 = (((al_eq(kind, sym("w2p")) || al_eq(kind, sym("ffi"))) && (emp0 === null)) ? new Map() : emp0);
+    const nvec = (al_eq(kind, sym("w1n")) ? w1n1 : (al_eq(kind, sym("w1d")) ? w1d1 : ((al_eq(kind, sym("w2p")) || al_eq(kind, sym("ffi"))) ? emp1 : (() => { throw new Error("xa-air-rt-w1n: unknown lazy routine kind"); })())));
+    const src = (al_eq(kind, sym("ffi")) ? xaAirRtPalFfiExpand(it) : it);
+    return cons(xaAirRtW1nExpandOne(src, nvec, smap1), [smap1, w1n1, w1d1, emp1, w1f0]);
+  }
 }
 
 /** Expand a single (xa-lazy-rt kind it) marker into its full AIR routine form. */
@@ -1081,9 +1088,8 @@ export function xaAirRtW1nExpandLazyTag(ltag: unknown): unknown {
   return head(xaAirRtW1nExpandLazyTagCached(ltag, null));
 }
 
-/** Extract the lazy tag (xa-lazy-rt kind it) from a routine form, or return nil if already expanded. */
-// local
-function xaAirRtW1nFormLazyTag(f: unknown): unknown {
+/** Public helper extracting the lazy tag (xa-lazy-rt kind it) from a routine form, or nil if already expanded. */
+export function xaAirRtW1nFormLazyTag(f: unknown): unknown {
   if ((pairp(f) && al_eq(head(f), sym("routine")))) {
     const r5 = tail(tail(tail(tail(tail(f)))));
     if ((r5 === null)) {
@@ -1105,14 +1111,19 @@ function xaAirRtW1nFormLazyTag(f: unknown): unknown {
   }
 }
 
-/** If `f` is a lazy compact routine form, expand it into full AIR; otherwise return `f` unchanged. */
-export function xaAirRtW1nExpandIfLazy(f: unknown): unknown {
+/** Cached variant of `xa-air-rt-w1n-expand-if-lazy`: returns `(expanded-form . updated-cache)`. */
+export function xaAirRtW1nExpandIfLazyCached(f: unknown, cache: unknown): unknown {
   const lt = xaAirRtW1nFormLazyTag(f);
   if ((lt === null)) {
-    return f;
+    return cons(f, cache);
   } else {
-    return xaAirRtW1nExpandLazyTag(lt);
+    return xaAirRtW1nExpandLazyTagCached(lt, cache);
   }
+}
+
+/** If `f` is a lazy compact routine form, expand it into full AIR; otherwise return `f` unchanged. */
+export function xaAirRtW1nExpandIfLazy(f: unknown): unknown {
+  return head(xaAirRtW1nExpandIfLazyCached(f, null));
 }
 
 /** Cached variant of `xa-air-rt-w1n-expand-lazy-body`: returns `(expanded-body . updated-cache)`. */

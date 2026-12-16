@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 130 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 133 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_be_wasm_find_fn/2, xa_be_wasm_build_rt_mode/11, xa_be_wasm_stub_missing_dep/2, xa_be_wasm_verify_live_stubs/3, xa_be_wasm_map_inter/3, xa_be_wasm_spec_str_fn/1, xa_be_wasm_spec_print_mod/2, xa_be_wasm_spec_f64_mod/3]).
 
@@ -5048,9 +5048,9 @@ xa_be_wasm_generic_f64_hub_p(Nm) ->
         else_(nil)
     ).
 
-%% True when any non-hub surviving raw routine in `ks` calls `rt_f64_box` or `rt_w1d_f64_box`.
+%% True when any non-hub surviving raw routine in `ks` calls `rt_f64_box` or `rt_w1d_f64_box` (threading a shared lazy cache).
 % local
-xa_be_wasm_raw_has_f64_prod_p(Ks, BodyM, Td, BcloTbl) ->
+xa_be_wasm_raw_has_f64_prod_loop(Ks, BodyM, Td, BcloTbl, Cache) ->
     case (Ks =:= nil orelse Ks =:= []) of
         true -> nil;
         false ->
@@ -5059,16 +5059,23 @@ xa_be_wasm_raw_has_f64_prod_p(Ks, BodyM, Td, BcloTbl) ->
                 true -> nil;
                 false -> xa_sb_get(Nm, BodyM)
             end,
-            Refs = case (Bh =:= nil orelse Bh =:= []) of
-                true -> nil;
-                false -> xa_air_rt_raw_scan_body(xa_air_rt_w1n_expand_lazy_body(al_cdr(Bh)), Td, BcloTbl, nil)
-            end,
-            case (al_truthy(xa_air_v_in_list_p("rt_f64_box", Refs)) orelse
-                al_truthy(xa_air_v_in_list_p("rt_w1d_f64_box", Refs))) of
-                true -> true;
-                false -> xa_be_wasm_raw_has_f64_prod_p(al_cdr(Ks), BodyM, Td, BcloTbl)
+            case (Bh =:= nil orelse Bh =:= []) of
+                true -> xa_be_wasm_raw_has_f64_prod_loop(al_cdr(Ks), BodyM, Td, BcloTbl, Cache);
+                false ->
+                    Bc = xa_air_rt_w1n_expand_lazy_body_cached(al_cdr(Bh), Cache),
+                    Refs = xa_air_rt_raw_scan_body(al_car(Bc), Td, BcloTbl, nil),
+                    case (al_truthy(xa_air_v_in_list_p("rt_f64_box", Refs)) orelse
+                        al_truthy(xa_air_v_in_list_p("rt_w1d_f64_box", Refs))) of
+                        true -> true;
+                        false -> xa_be_wasm_raw_has_f64_prod_loop(al_cdr(Ks), BodyM, Td, BcloTbl, al_cdr(Bc))
+                    end
             end
     end.
+
+%% Wrapper calling `xa-be-wasm-raw-has-f64-prod-loop` with an empty initial lazy-expansion cache.
+% local
+xa_be_wasm_raw_has_f64_prod_p(Ks, BodyM, Td, BcloTbl) ->
+    xa_be_wasm_raw_has_f64_prod_loop(Ks, BodyM, Td, BcloTbl, nil).
 
 %% Set capability key `k` in `m` when already set or any runtime producer in `prods` survived in `rt-set`.
 % local
@@ -5246,7 +5253,12 @@ xa_be_wasm_refine_caps_raw(Caps0, Visited, BodyM, Td, BcloTbl) ->
                             case ((not al_null(maps:get("rt_f64_box", Visited, nil))) orelse
                                 (not al_null(maps:get("rt_w1d_f64_box", Visited, nil)))) of
                                 true ->
-                                    xa_be_wasm_raw_has_f64_prod_p(maps:keys(Visited), BodyM, Td, BcloTbl);
+                                    xa_be_wasm_raw_has_f64_prod_p(
+                                        al_map_fold(fun(Acc, K, _V) -> al_cons(K, Acc) end, nil, Visited),
+                                        BodyM,
+                                        Td,
+                                        BcloTbl
+                                    );
                                 false -> nil
                             end
                     end
@@ -5501,7 +5513,7 @@ xa_be_wasm_all_fast_ok_p(Ks, OwnAlias) ->
 
 %% Filter routine forms in `forms` to those visited in `vis` and matching `want-ovr` membership in `ovr-set`.
 % local
-xa_be_wasm_pick_forms(Forms, Vis, OvrSet, WantOvr, Acc) ->
+xa_be_wasm_pick_forms_loop(Forms, Vis, OvrSet, WantOvr, Cache, Acc) ->
     case (Forms =:= nil orelse Forms =:= []) of
         true -> lists:reverse(Acc);
         false ->
@@ -5511,50 +5523,66 @@ xa_be_wasm_pick_forms(Forms, Vis, OvrSet, WantOvr, Acc) ->
                     Nm = xa_air_rt_routine_name(F),
                     Keep = ((not al_null(maps:get(Nm, Vis, nil))) andalso
                         ((not al_null(maps:get(Nm, OvrSet, nil))) =:= WantOvr)),
-                    xa_be_wasm_pick_forms(
-                        al_cdr(Forms),
-                        Vis,
-                        OvrSet,
-                        WantOvr,
-                        case al_truthy(Keep) of
-                            true -> al_cons(xa_air_rt_w1n_expand_if_lazy(F), Acc);
-                            false -> Acc
-                        end
-                    );
-                false -> xa_be_wasm_pick_forms(al_cdr(Forms), Vis, OvrSet, WantOvr, Acc)
+                    case al_truthy(Keep) of
+                        true ->
+                            Ec = xa_air_rt_w1n_expand_if_lazy_cached(F, Cache),
+                            xa_be_wasm_pick_forms_loop(
+                                al_cdr(Forms),
+                                Vis,
+                                OvrSet,
+                                WantOvr,
+                                al_cdr(Ec),
+                                al_cons(al_car(Ec), Acc)
+                            );
+                        false -> xa_be_wasm_pick_forms_loop(al_cdr(Forms), Vis, OvrSet, WantOvr, Cache, Acc)
+                    end;
+                false -> xa_be_wasm_pick_forms_loop(al_cdr(Forms), Vis, OvrSet, WantOvr, Cache, Acc)
             end
     end.
 
+%% Pick visited non-override or override routine forms with a shared lazy-expansion cache.
+% local
+xa_be_wasm_pick_forms(Forms, Vis, OvrSet, WantOvr, Acc) ->
+    xa_be_wasm_pick_forms_loop(Forms, Vis, OvrSet, WantOvr, nil, Acc).
+
 %% Collect visited own/override forms from `form-m` in deterministic order `names` (deduplicated via `seen`).
 % local
-xa_be_wasm_pick_own(Names, Vis, FormM, Seen, Acc) ->
+xa_be_wasm_pick_own_loop(Names, Vis, FormM, Seen, Cache, Acc) ->
     case (Names =:= nil orelse Names =:= []) of
         true -> lists:reverse(Acc);
         false ->
             Nm = al_car(Names),
             case (al_null(maps:get(Nm, Vis, nil)) orelse (not al_null(maps:get(Nm, Seen, nil)))) of
-                true -> xa_be_wasm_pick_own(al_cdr(Names), Vis, FormM, Seen, Acc);
+                true -> xa_be_wasm_pick_own_loop(al_cdr(Names), Vis, FormM, Seen, Cache, Acc);
                 false ->
                     F = maps:get(Nm, FormM, nil),
-                    xa_be_wasm_pick_own(
-                        al_cdr(Names),
-                        Vis,
-                        FormM,
-                        al_put(Seen, Nm, true),
-                        case (F =:= nil orelse F =:= []) of
-                            true -> Acc;
-                            false -> al_cons(xa_air_rt_w1n_expand_if_lazy(F), Acc)
-                        end
-                    )
+                    case (F =:= nil orelse F =:= []) of
+                        true -> xa_be_wasm_pick_own_loop(al_cdr(Names), Vis, FormM, al_put(Seen, Nm, true), Cache, Acc);
+                        false ->
+                            Ec = xa_air_rt_w1n_expand_if_lazy_cached(F, Cache),
+                            xa_be_wasm_pick_own_loop(
+                                al_cdr(Names),
+                                Vis,
+                                FormM,
+                                al_put(Seen, Nm, true),
+                                al_cdr(Ec),
+                                al_cons(al_car(Ec), Acc)
+                            )
+                    end
             end
     end.
 
-%% True when maps `m1` and `m2` contain the exact same key set (used for monotonic fixpoint convergence).
+%% Wrapper calling `xa-be-wasm-pick-own-loop` with an empty initial lazy-expansion cache.
+% local
+xa_be_wasm_pick_own(Names, Vis, FormM, Seen, Acc) ->
+    xa_be_wasm_pick_own_loop(Names, Vis, FormM, Seen, nil, Acc).
+
+%% True when maps `m1` and `m2` contain the exact same key set (expected O(K) unordered `map-fold`, zero `map-keys` sort).
 % local
 xa_be_wasm_map_eq_p(M1, M2) ->
     case (al_len(M1) =:= al_len(M2)) of
         true ->
-            xa_be_wasm_nf_all_in_p(maps:keys(M1), M2);
+            al_map_fold(fun(Ok, K, _V) -> case al_truthy(Ok) of true -> (not al_null(maps:get(K, M2, nil))); false -> nil end end, true, M1);
         false -> nil
     end.
 
@@ -8060,6 +8088,10 @@ al_truthy(_) -> true.
 
 al_wrap(X) when is_integer(X) ->
     ((X + (1 bsl 60)) band ((1 bsl 61) - 1)) - (1 bsl 60).
+
+al_map_fold(Fn, Init, M) when is_function(Fn, 3), is_map(M) ->
+    maps:fold(fun(K, V, Acc) -> Fn(Acc, K, V) end, Init, M);
+al_map_fold(_, _, _) -> erlang:error(badarg).
 
 al_put(M, K, V) when is_map(M) -> maps:put(K, V, M);
 al_put({al_vec, L}, I, V) ->

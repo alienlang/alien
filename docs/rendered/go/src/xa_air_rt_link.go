@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 119 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 120 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -274,21 +274,11 @@ func xaAirRtFullDataFormsPal(pal any) any {
 	)
 }
 
-// Internal helper assembling merged runtime forms with caller-supplied core/w1n/w1d/w1s/w2s/w2p/pal routine lists (eager or lazy).
+// Internal helper assembling merged runtime forms with caller-supplied core/w1n/w1d/w1s/w1f/w2s/w2p/pal routine lists (eager or lazy).
 // local
-func xaAirRtFullMergedFormsWith(coreRs any, w1nRs any, w1dRs any, w1sRs any, w2sRs any, w2pRs any, palRs any) any {
+func xaAirRtFullMergedFormsWith(coreRs any, w1nRs any, w1dRs any, w1sRs any, w1fRs any, w2sRs any, w2pRs any, palRs any) any {
 	dlist := xaAirRtFullDataForms()
-	routineLists := []any{
-		coreRs,
-		w1nRs,
-		w1dRs,
-		w1sRs,
-		xaAirRtW1fRoutines(),
-		xaAirRtW1uRoutines(),
-		w2sRs,
-		w2pRs,
-		palRs,
-	}
+	routineLists := []any{coreRs, w1nRs, w1dRs, w1sRs, w1fRs, xaAirRtW1uRoutines(), w2sRs, w2pRs, palRs}
 	routines := xaAirRtMergeRoutineGroups(routineLists, nil)
 	return xaAppendFast(dlist, routines)
 }
@@ -300,19 +290,21 @@ func xaAirRtFullMergedForms() any {
 		xaAirRtW1nRoutines(),
 		xaAirRtW1dRoutines(),
 		xaAirRtW1sRoutines(),
+		xaAirRtW1fRoutines(),
 		xaAirRtW2sRoutines(),
 		xaAirRtW2pRoutines(),
 		xaAirRtPalRoutines(),
 	)
 }
 
-// Lazy variant keeping core, w1_num, w1_data, w1_sys, w2_sb, w2_par, and pal compact routine bodies unexpanded until reachable.
+// Lazy variant keeping core, w1_num, w1_data, w1_sys, w1_fd, w2_sb, w2_par, and pal compact routine bodies unexpanded until reachable.
 func xaAirRtFullMergedFormsLazy() any {
 	return xaAirRtFullMergedFormsWith(
 		xaAirRtCoreRoutinesLazy(),
 		xaAirRtW1nRoutinesLazy(),
 		xaAirRtW1dRoutinesLazy(),
 		xaAirRtW1sRoutinesLazy(),
+		xaAirRtW1fRoutinesLazy(),
 		xaAirRtW2sRoutinesLazy(),
 		xaAirRtW2pRoutinesLazy(),
 		xaAirRtPalRoutinesLazy(),
@@ -388,7 +380,7 @@ func xaAirRtFullMergedFormsForOpt(target any, lazyP any) any {
 			xaAirRtW1dAeadNonx64Stubs(),
 			xaAirRtW1dModexpNonx64Stubs(),
 			func() any { if alTruthy(lazyP) { return xaAirRtW1sRoutinesLazy() }; return xaAirRtW1sRoutines() }(),
-			xaAirRtW1fRoutines(),
+			func() any { if alTruthy(lazyP) { return xaAirRtW1fRoutinesLazy() }; return xaAirRtW1fRoutines() }(),
 			xaAirRtW1uRoutines(),
 			func() any { if alTruthy(lazyP) { return xaAirRtW2sRoutinesLazy() }; return xaAirRtW2sRoutines() }(),
 			func() any { if alTruthy(lazyP) { return xaAirRtW2pRoutinesLazy() }; return xaAirRtW2pRoutines() }(),
@@ -1689,22 +1681,38 @@ func xaAirRtRawWorklist(wl any, visited any, aliasM any, bodyM any, target any, 
 }
 
 // Keeps all static data forms and only the reachable raw routine forms selected by pre-lowering tree shaking.
-func xaAirRtRawFilterForms(forms any, visited any, acc any) any {
+// Cached helper for `xa-air-rt-raw-filter-forms`: reuses pre-expanded forms from `exp-m` (when present)
+// and threads a single lazy-expansion table `cache` across all kept routines (O(N), zero per-routine table rebuilds).
+func xaAirRtRawFilterFormsCached(forms any, visited any, expM any, cache any, acc any) any {
 	if (forms == nil) {
 		return reverse(acc)
 	} else {
 		f := alHead(forms)
 		if (pairp(f) && alEqual(xaAirRtKwStr(alHead(f)), "routine")) {
 			nm := xaAirRtRoutineName(f)
-			return xaAirRtRawFilterForms(
-				alTail(forms),
-				visited,
-				func() any { if (xaSbGet(nm, visited) == nil) { return acc }; return alCons(xaAirRtW1nExpandIfLazy(f), acc) }(),
-			)
+			if (xaSbGet(nm, visited) == nil) {
+				return xaAirRtRawFilterFormsCached(alTail(forms), visited, expM, cache, acc)
+			} else {
+				lt := xaAirRtW1nFormLazyTag(f)
+				pre := func() any { if ((lt == nil) || (expM == nil)) { return nil }; return xaSbGetVal(nm, expM) }()
+				if (!(pre == nil)) {
+					return xaAirRtRawFilterFormsCached(alTail(forms), visited, expM, cache, alCons(pre, acc))
+				} else if (lt == nil) {
+					return xaAirRtRawFilterFormsCached(alTail(forms), visited, expM, cache, alCons(f, acc))
+				} else {
+					ec := xaAirRtW1nExpandLazyTagCached(lt, cache)
+					return xaAirRtRawFilterFormsCached(alTail(forms), visited, expM, alTail(ec), alCons(alHead(ec), acc))
+				}
+			}
 		} else {
-			return xaAirRtRawFilterForms(alTail(forms), visited, alCons(f, acc))
+			return xaAirRtRawFilterFormsCached(alTail(forms), visited, expM, cache, alCons(f, acc))
 		}
 	}
+}
+
+// Retains only visited `(routine ...)` forms (expanding lazy bodies with a shared cache) plus all non-routine forms.
+func xaAirRtRawFilterForms(forms any, visited any, acc any) any {
+	return xaAirRtRawFilterFormsCached(forms, visited, nil, nil, acc)
 }
 
 // Reports whether target lowers runtime impl arms through the static zero-libc chain (legacy static ELF builds).

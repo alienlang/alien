@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 56 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 57 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -4698,45 +4698,38 @@ function xaAirRtPalFfiState() {
  * past every static check. So do the c-str marshalers (rt_ffi_val_to_cstr_buf, rt_ffi_cstr_to_val), behind the gate
  * air-lower emits ahead of every extern-c call and ffi-callback address. ffi-ptr-add, ffi-null-ptr, ffi-ptr-null?
  * and the scalar marshalers only compute, compare or convert integers and floats.
- * Raw compacted FFI routine bundle.
+ * Raw unexpanded FFI routine bundle (containing both __SB__/__NUL__/__OOB__/__OVF__ and $x* shorthands).
  */
 // local
-function xaAirRtPalFfiRaw() {
-  const __th_1 = xaAirRtPalFfiExpand((() => {
-    const __th_1 = xaAirRtPalFfiFdBuffers();
-    const __th_2 = xaAppendFast(xaAirRtPalFfiState(), __th_1);
-    return xaAppendFast(xaAirRtPalFfiDotAndAllocation(), __th_2);
-  })());
-  const __th_2 = xaAppendFast(xaAirRtPalFfiDotNormSse(), __th_1);
-  const __th_3 = xaAppendFast(xaAirRtPalFfiDotNormAvx(), __th_2);
-  const __th_4 = xaAppendFast(xaAirRtPalFfiDotSse(), __th_3);
-  const __th_5 = xaAppendFast(xaAirRtPalFfiDotAvx(), __th_4);
-  const __th_6 = xaAppendFast(
-    xaAirRtPalFfiExpand((() => {
-      const __th_6 = xaAirRtPalFfiF64Vectors();
-      const __th_7 = xaAppendFast(xaAirRtPalFfiByteMemory(), __th_6);
-      const __th_8 = xaAppendFast(xaAirRtPalFfiSecretMemory(), __th_7);
-      const __th_9 = xaAppendFast(xaAirRtPalFfiWideScalars(), __th_8);
-      const __th_10 = xaAppendFast(xaAirRtPalFfiBytesSlow(), __th_9);
-      return xaAppendFast(xaAirRtPalFfiBytesAndStrings(), __th_10);
-    })()),
-    __th_5
-  );
-  const __th_7 = xaAppendFast(xaAirRtPalFfiErrorsAndPointers(), __th_6);
-  const __th_8 = xaAppendFast(xaAirRtPalFfiExpand(xaAirRtPalFfiCstrCleanup()), __th_7);
-  const __th_9 = xaAppendFast(xaAirRtPalFfiExpand(xaAirRtPalFfiCbytes()), __th_8);
-  const __th_10 = xaAppendFast(xaAirRtPalFfiExpand(xaAirRtPalFfiStringsAndCleanup()), __th_9);
-  return xaAppendFast(xaAirRtPalFfiScalars(), __th_10);
+function xaAirRtPalFfiRawUnexp() {
+  const __th_1 = xaAirRtPalFfiFdBuffers();
+  const __th_2 = xaAppendFast(xaAirRtPalFfiState(), __th_1);
+  const __th_3 = xaAppendFast(xaAirRtPalFfiDotAndAllocation(), __th_2);
+  const __th_4 = xaAppendFast(xaAirRtPalFfiDotNormSse(), __th_3);
+  const __th_5 = xaAppendFast(xaAirRtPalFfiDotNormAvx(), __th_4);
+  const __th_6 = xaAppendFast(xaAirRtPalFfiDotSse(), __th_5);
+  const __th_7 = xaAppendFast(xaAirRtPalFfiDotAvx(), __th_6);
+  const __th_8 = xaAppendFast(xaAirRtPalFfiF64Vectors(), __th_7);
+  const __th_9 = xaAppendFast(xaAirRtPalFfiByteMemory(), __th_8);
+  const __th_10 = xaAppendFast(xaAirRtPalFfiSecretMemory(), __th_9);
+  const __th_11 = xaAppendFast(xaAirRtPalFfiWideScalars(), __th_10);
+  const __th_12 = xaAppendFast(xaAirRtPalFfiBytesSlow(), __th_11);
+  const __th_13 = xaAppendFast(xaAirRtPalFfiBytesAndStrings(), __th_12);
+  const __th_14 = xaAppendFast(xaAirRtPalFfiErrorsAndPointers(), __th_13);
+  const __th_15 = xaAppendFast(xaAirRtPalFfiCstrCleanup(), __th_14);
+  const __th_16 = xaAppendFast(xaAirRtPalFfiCbytes(), __th_15);
+  const __th_17 = xaAppendFast(xaAirRtPalFfiStringsAndCleanup(), __th_16);
+  return xaAppendFast(xaAirRtPalFfiScalars(), __th_17);
 }
 
 /** Public export assembling all FFI routines (eagerly expanded). */
 function xaAirRtPalFfiRoutines() {
-  return xaAirRtW1nExpandList(xaAirRtPalFfiRaw(), null, xaAirRtW1nStmpl(), null);
+  return xaAirRtW1nExpandList(xaAirRtPalFfiExpand(xaAirRtPalFfiRawUnexp()), null, xaAirRtW1nStmpl(), null);
 }
 
-/** Lazy FFI routines keeping compacted bodies unexpanded until reachable. */
+/** Lazy FFI routines deferring both pal-ffi-expand and $x* expansion until actually reachable. */
 function xaAirRtPalFfiRoutinesLazy() {
-  return xaAirRtW1nLazyList(xaAirRtPalFfiRaw(), sym("w2p"), null, null);
+  return xaAirRtW1nLazyList(xaAirRtPalFfiRawUnexp(), sym("ffi"), null, null);
 }
 
 /** Scan the remaining JSON string with bounded word loads, then copy only after validation. */
@@ -8580,30 +8573,34 @@ function xaAirRtPalFfiCrc32Routines() {
   ];
 }
 
-/** Raw compacted FFI scan/JSON/LEB128/CRC32 tail routines. */
+/** Raw unexpanded FFI scan/JSON/LEB128/CRC32 tail routines. */
 // local
 function xaAirRtPalFfiScanTailRaw() {
-  const __th_1 = xaAirRtPalFfiExpand((() => {
-    const __th_1 = xaAirRtPalFfiBeF32Routines();
-    const __th_2 = xaAppendFast(xaAirRtPalFfiWriteI64DecRoutines(), __th_1);
-    const __th_3 = xaAppendFast(xaAirRtPalFfiLeb128WriteArrayRoutines(), __th_2);
-    const __th_4 = xaAppendFast(xaAirRtPalFfiLeb128ReadArrayRoutines(), __th_3);
-    const __th_5 = xaAppendFast(xaAirRtPalFfiLeb128WriteRoutines(), __th_4);
-    const __th_6 = xaAppendFast(xaAirRtPalFfiLeb128ReadRoutines(), __th_5);
-    const __th_7 = xaAppendFast(xaAirRtPalFfiMemeqRoutines(), __th_6);
-    const __th_8 = xaAppendFast(xaAirRtPalFfiParseI64Routines(), __th_7);
-    return xaAppendFast(xaAirRtPalFfiParseF64Routines(), __th_8);
-  })());
-  const __th_2 = xaAppendFast(xaAirRtPalFfiJsonLong(), __th_1);
-  const __th_3 = xaAppendFast(xaAirRtPalFfiExpand(xaAirRtPalFfiJsonEntry()), __th_2);
-  const __th_4 = xaAppendFast(xaAirRtPalFfiExpand(xaAirRtPalFfiScanSlowRoutines()), __th_3);
-  return xaAppendFast(xaAirRtPalFfiExpand(xaAirRtPalFfiCrc32Routines()), __th_4);
+  const __th_1 = xaAirRtPalFfiBeF32Routines();
+  const __th_2 = xaAppendFast(xaAirRtPalFfiWriteI64DecRoutines(), __th_1);
+  const __th_3 = xaAppendFast(xaAirRtPalFfiLeb128WriteArrayRoutines(), __th_2);
+  const __th_4 = xaAppendFast(xaAirRtPalFfiLeb128ReadArrayRoutines(), __th_3);
+  const __th_5 = xaAppendFast(xaAirRtPalFfiLeb128WriteRoutines(), __th_4);
+  const __th_6 = xaAppendFast(xaAirRtPalFfiLeb128ReadRoutines(), __th_5);
+  const __th_7 = xaAppendFast(xaAirRtPalFfiMemeqRoutines(), __th_6);
+  const __th_8 = xaAppendFast(xaAirRtPalFfiParseI64Routines(), __th_7);
+  const __th_9 = xaAppendFast(xaAirRtPalFfiParseF64Routines(), __th_8);
+  const __th_10 = xaAppendFast(xaAirRtPalFfiJsonLong(), __th_9);
+  const __th_11 = xaAppendFast(xaAirRtPalFfiJsonEntry(), __th_10);
+  const __th_12 = xaAppendFast(xaAirRtPalFfiScanSlowRoutines(), __th_11);
+  return xaAppendFast(xaAirRtPalFfiCrc32Routines(), __th_12);
 }
 
 /** Assemble FFI scan routines with caller-supplied tail (eager or lazy). */
 // local
-function xaAirRtPalFfiScanWith(tail_2) {
-  return xaAppendFast(xaAirRtPalFfiExpand([[sym("routine"), "rt_ffi_memcpy_raw", [[sym("d"), sym("i64")], [sym("s"), sym("i64")], [sym("n"), sym("i64")]], sym("->"), [sym("val")], [sym("attrs"), sym("noguard")], [
+function xaAirRtPalFfiScanWith(headRaw, tail_2) {
+  return xaAppendFast(headRaw, tail_2);
+}
+
+/** Raw unexpanded FFI scan head routines. */
+// local
+function xaAirRtPalFfiScanHeadRaw() {
+  return [[sym("routine"), "rt_ffi_memcpy_raw", [[sym("d"), sym("i64")], [sym("s"), sym("i64")], [sym("n"), sym("i64")]], sym("->"), [sym("val")], [sym("attrs"), sym("noguard")], [
     sym("if"),
     [sym("u>"), sym("n"), 64n],
     [
@@ -9161,16 +9158,16 @@ function xaAirRtPalFfiScanWith(tail_2) {
         ]
       ]
     ]
-  ]]), tail_2);
+  ]];
 }
 
 /** Public export assembling FFI scan routines (eagerly expanded). */
 function xaAirRtPalFfiScanRoutines() {
-  return xaAirRtPalFfiScanWith(xaAirRtW1nExpandList(xaAirRtPalFfiScanTailRaw(), null, xaAirRtW1nStmpl(), null));
+  return xaAirRtPalFfiScanWith(xaAirRtPalFfiExpand(xaAirRtPalFfiScanHeadRaw()), xaAirRtW1nExpandList(xaAirRtPalFfiExpand(xaAirRtPalFfiScanTailRaw()), null, xaAirRtW1nStmpl(), null));
 }
 
-/** Lazy FFI scan routines keeping compacted tail bodies unexpanded until reachable. */
+/** Lazy FFI scan routines deferring both pal-ffi-expand and $x* expansion until reachable. */
 function xaAirRtPalFfiScanRoutinesLazy() {
-  return xaAirRtPalFfiScanWith(xaAirRtW1nLazyList(xaAirRtPalFfiScanTailRaw(), sym("w2p"), null, null));
+  return xaAirRtPalFfiScanWith(xaAirRtW1nLazyList(xaAirRtPalFfiScanHeadRaw(), sym("ffi"), null, null), xaAirRtW1nLazyList(xaAirRtPalFfiScanTailRaw(), sym("ffi"), null, null));
 }
 

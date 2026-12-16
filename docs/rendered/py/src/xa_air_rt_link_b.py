@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 66 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 67 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1182,12 +1182,15 @@ def xa_air_rt_shaken_raw_from_refs_opts(target, u_refs, extra_roots, link_mode, 
     ) if al_eq(link_mode, sym("compact")) else None)))
     alias_m = (alias_m0 if (alts is None) else tail(xa_air_rt_standalone_jit_aliases(alts, None, alias_m0)))
     bclo_tbl = xa_air_rt_bclo_table()
-    visited = (
-        xa_air_rt_raw_worklist_indexed(wl0, {}, alias_m, body_m, target, bclo_tbl, index)
+    vis_pr = (
+        xa_air_rt_raw_worklist_indexed_exp(wl0, {}, alias_m, body_m, target, bclo_tbl, index)
         if al_truthy(link_mode)
-        else xa_air_rt_raw_worklist(wl0, {}, alias_m, body_m, target, bclo_tbl)
+        else cons(xa_air_rt_raw_worklist(wl0, {}, alias_m, body_m, target, bclo_tbl), cons(None, None))
     )
-    kept_forms0 = xa_air_rt_raw_filter_forms(forms, visited, None)
+    visited = head(vis_pr)
+    exp_m = head(tail(vis_pr))
+    exp_cache = tail(tail(vis_pr))
+    kept_forms0 = xa_air_rt_raw_filter_forms_cached(forms, visited, exp_m, exp_cache, None)
     kept_forms = (
         xa_air_rt_drop_pal_data(
             kept_forms0,
@@ -1809,16 +1812,16 @@ def xa_air_rt_merge_routine_groups_indexed(groups):
 # Compute raw runtime reachability, also recording references to non-routine labels for static-data liveness.
 # Tail worklist helper threading the lazy-expansion table cache across indexed raw routines.
 # local
-def xa_air_rt_raw_worklist_indexed_loop(wl, visited, alias_m, body_m, target, bclo_tbl, index, cache):
+def xa_air_rt_raw_worklist_indexed_loop(wl, visited, alias_m, body_m, target, bclo_tbl, index, cache, exp_m):
     if (wl is None):
-        return visited
+        return cons(visited, cons(exp_m, cache))
     else:
         sym_2 = head(wl)
         rest = tail(wl)
         canon = (xa_sb_get_val(sym_2, alias_m) if stringp(sym_2) else None)
         key = (sym_2 if (canon is None) else canon)
         if ((not stringp(key)) or al_truthy(xa_sb_has_p(key, visited))):
-            return xa_air_rt_raw_worklist_indexed_loop(rest, visited, alias_m, body_m, target, bclo_tbl, index, cache)
+            return xa_air_rt_raw_worklist_indexed_loop(rest, visited, alias_m, body_m, target, bclo_tbl, index, cache, exp_m)
         else:
             visited1 = xa_sb_put(key, True, visited)
             deps = (None if (canon is None) else xa_air_m4b_tmpl_deps(index, canon, rest))
@@ -1829,17 +1832,30 @@ def xa_air_rt_raw_worklist_indexed_loop(wl, visited, alias_m, body_m, target, bc
                     else None
                 )
                 next = (xa_air_rt_tramp_deps(key, rest) if (clo is None) else cons(head(clo), rest))
-                return xa_air_rt_raw_worklist_indexed_loop(next, visited1, alias_m, body_m, target, bclo_tbl, index, cache)
+                return xa_air_rt_raw_worklist_indexed_loop(next, visited1, alias_m, body_m, target, bclo_tbl, index, cache, exp_m)
             elif al_truthy(deps):
-                return xa_air_rt_raw_worklist_indexed_loop(tail(deps), visited1, alias_m, body_m, target, bclo_tbl, index, cache)
+                return xa_air_rt_raw_worklist_indexed_loop(tail(deps), visited1, alias_m, body_m, target, bclo_tbl, index, cache, exp_m)
             else:
-                bc = xa_air_rt_w1n_expand_lazy_body_cached(xa_sb_get_val(canon, body_m), cache)
-                next = xa_air_rt_raw_scan_body(head(bc), target, bclo_tbl, rest)
-                return xa_air_rt_raw_worklist_indexed_loop(next, visited1, alias_m, body_m, target, bclo_tbl, index, tail(bc))
+                raw_body = xa_sb_get_val(canon, body_m)
+                b0 = (head(raw_body) if pairp(raw_body) else None)
+                if (pairp(b0) and al_eq(head(b0), sym("xa-lazy-rt"))):
+                    ec = xa_air_rt_w1n_expand_lazy_tag_cached(b0, cache)
+                    ef = head(ec)
+                    r5 = tail(tail(tail(tail(tail(ef)))))
+                    eb = (tail(r5) if (pairp(r5) and pairp(head(r5)) and al_eq(head(head(r5)), sym("attrs"))) else r5)
+                    next = xa_air_rt_raw_scan_body(eb, target, bclo_tbl, rest)
+                    return xa_air_rt_raw_worklist_indexed_loop(next, visited1, alias_m, body_m, target, bclo_tbl, index, tail(ec), (None if (exp_m is None) else xa_sb_put(canon, ef, exp_m)))
+                else:
+                    next = xa_air_rt_raw_scan_body(raw_body, target, bclo_tbl, rest)
+                    return xa_air_rt_raw_worklist_indexed_loop(next, visited1, alias_m, body_m, target, bclo_tbl, index, cache, exp_m)
+
+# Indexed worklist returning `(visited . (exp-m . cache))` so kept lazy routines are never expanded twice.
+def xa_air_rt_raw_worklist_indexed_exp(wl, visited, alias_m, body_m, target, bclo_tbl, index):
+    return xa_air_rt_raw_worklist_indexed_loop(wl, visited, alias_m, body_m, target, bclo_tbl, index, None, {})
 
 # Indexed variant of `xa-air-rt-raw-worklist`: uses template deps when available and scans raw bodies otherwise.
 def xa_air_rt_raw_worklist_indexed(wl, visited, alias_m, body_m, target, bclo_tbl, index):
-    return xa_air_rt_raw_worklist_indexed_loop(wl, visited, alias_m, body_m, target, bclo_tbl, index, None)
+    return head(xa_air_rt_raw_worklist_indexed_loop(wl, visited, alias_m, body_m, target, bclo_tbl, index, None, None))
 
 # Filter portable data by label; only data referenced by a kept routine needs eager interning in a static ELF.
 def xa_air_rt_raw_live_data(data, visited, acc):
