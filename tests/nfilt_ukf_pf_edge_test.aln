@@ -1057,6 +1057,43 @@
          (r-hi (g/nfilt-srukf-run s-hi (f64-vec-make 6 1.0e85) 3 (funcall eye6 1.0e168) (funcall eye3 1.0e170) id6 h3 g/nfilt-subtract g/nfilt-subtract sig l)))
     (and (check ok-m1 "Swing-233 review: kinematic EKF Sylvester fallback diverged from reference")
          (check (and (r/ok-p r-lo) (r/ok-p r-hi)) "Swing-233 review: 6D/3D SR-UKF extreme-scale downdate failed"))))
+;; Verifies 5D/2D prepared EKF rejects nonfinite cross covariance (A*P) and 5D p-unpackers reject overflowing L*L^T.
+(def- ekf5-cross-and-unpack-overflow-test () -> bool
+  (let* ((l (g/nfilt-default-limits))
+         (eye5 (lambda ((v f64)) -> f64-vec
+                 (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 25 0.0) 0 v) 6 v) 12 v) 18 v) 24 v)))
+         (s (bits->f64 (u64-shl (fx+ 1023 500) 52))) (s2 (f64* s s)) (neg-s (f64- 0.0 s)) (c02 (f64* 3.0 s))
+         (d22 (f64+ 1.0 (bits->f64 (u64-shl (fx- 1023 40) 52)))) (a17 (bits->f64 (u64-shl (fx+ 1023 530) 52)))
+         (p-nan (f64-vec-from-list (list (f64* 9.5 s2) 0.0 c02 c02 c02 0.0 1.0 0.0 0.0 0.0
+                                         c02 0.0 d22 1.0 1.0 c02 0.0 1.0 d22 1.0 c02 0.0 1.0 1.0 d22)))
+         (a-kin (f64-vec-from-list (list 1.0 0.0 neg-s neg-s neg-s 0.0 1.0 0.0 0.0 0.0
+                                         0.0 0.0 1.0 0.0 0.0 0.0 0.0 a17 a17 (f64* -2.0 a17) 0.0 0.0 0.0 0.0 1.0)))
+         (h25 (f64-vec-from-list (list 1.0 0.0 0.0 0.0 0.0 0.0 1.0 0.0 0.0 0.0)))
+         (q5 (funcall eye5 1.0)) (r2 (f64-vec-from-list (list 1.0 0.0 0.0 1.0)))
+         (st-nan (ok (g/nfilt-state (f64-vec-make 5 0.0) p-nan l)))
+         (h2 (lambda ((x f64-vec)) -> f64-vec (f64-vec-set (f64-vec-set (f64-vec-make 2 0.0) 1 (f64-vec-ref x 1)) 0 (f64-vec-ref x 0))))
+         (stp (ok (g/nfilt-ekf-prepare q5 r2 identity-f h2 (lambda ((_ f64-vec)) -> f64-vec a-kin)
+                    (lambda ((_ f64-vec)) -> f64-vec h25) g/nfilt-subtract g/nfilt-subtract l)))
+         (ok-cross-rej (r/err-p (funcall stp st-nan (f64-vec-from-list (list 0.1 0.2)))))
+         (p-ovf (f64-vec-set (funcall eye5 1.0) 0 1.0e200))
+         (st-ovf (ok (g/nfilt-state (f64-vec-make 5 0.0) p-ovf l)))
+         (f-scale (lambda ((x f64-vec)) -> f64-vec (f64-vec-set x 0 (f64* 1.0e60 (f64-vec-ref x 0)))))
+         (h-12 (lambda ((x f64-vec)) -> f64-vec (f64-vec-set (f64-vec-set (f64-vec-make 2 0.0) 1 (f64-vec-ref x 2)) 0 (f64-vec-ref x 1))))
+         (fr-ovf (ok (g/nfilt-srukf-step st-ovf (f64-vec-make 2 0.0) q5 r2 f-scale h-12
+                       g/nfilt-subtract g/nfilt-subtract (ok (g/nfilt-sigma 1.0 2.0 0.0)) l)))
+         (po-ovf (at (ok (g/nfilt-frame-data fr-ovf l)) 1))
+         (st-ok (ok (g/nfilt-state (f64-vec-make 5 0.0) q5 l)))
+         (fr-ok (ok (g/nfilt-srukf-step st-ok (f64-vec-make 2 0.0) q5 r2 identity-f h-12
+                      g/nfilt-subtract g/nfilt-subtract (ok (g/nfilt-sigma 1.0 2.0 0.0)) l))))
+    (mv-let (sok _sx _sp) (g/nfilt-state5-p-unpack po-ovf)
+      (mv-let (fok _fpo _fx _fp _fll) (g/nfilt-frame5-p-unpack fr-ovf)
+        (mv-let (sok2 _sx2 sp2) (g/nfilt-state5-p-unpack st-ok)
+          (mv-let (fok2 _fpo2 _fx2 fp2 _fll2) (g/nfilt-frame5-p-unpack fr-ok)
+            (and (check ok-cross-rej "ekf5: nonfinite cross covariance A*P returned Ok")
+                 (check (not sok) "nfilt-state5-p-unpack accepted overflowing L*L^T")
+                 (check (not fok) "nfilt-frame5-p-unpack accepted overflowing L*L^T")
+                 (check (and sok2 (fx= (f64-vec-len sp2) 25) fok2 (fx= (f64-vec-len fp2) 25))
+                   "5D p-unpackers rejected normal L-backed state/frame"))))))))
 ;; Emits a marker only after all error and positive-control cases succeed.
 (def main () -> str
   (let* ((a (fixture)) (n (fuzz 0 a)) (s (stress a)) (c (sparse-control a)) (o (offset-control a)) (im (imm-recovery a)))
@@ -1067,5 +1104,6 @@
              (swing153-review-regress-test) (swing182-ukf-imm-fastpath-test)
              (swing182-review-regress-test) (swing197-imm-ukf-regress-test) (swing197-review-regress-test)
              (forged-budget-sealed-test) (swing211-nfilt-opt-regress-test) (swing221-nfilt-imm-regress-test)
-             (swing221-review-regress-test) (swing233-review-regress-test))
+             (swing221-review-regress-test) (swing233-review-regress-test)
+             (ekf5-cross-and-unpack-overflow-test))
       (cat "NFILT_EDGE_OK trials=" (str n) " raises=0 invalid_ok=0 PF_N=50000 ALL_TESTS_PASSED") "failed")))
