@@ -2573,15 +2573,18 @@ func xaBeLeafRwR8e(_ ref: Any?, _ bn: Any?) -> Any? {
 func xaBeLeafRwScalarFfiFbP(_ rs: Any?) -> Any? {
     return (Int64(rs.count) > 11 &&
         (rs == "rt_ffi_read_u8" ||
+            rs == "rt_ffi_read_u16" ||
             rs == "rt_ffi_read_i32" ||
             rs == "rt_ffi_read_u32" ||
             rs == "rt_ffi_read_u32_be" ||
             rs == "rt_ffi_read_i64" ||
             rs == "rt_ffi_read_i64_fx" ||
+            rs == "rt_ffi_read_u64" ||
             rs == "rt_ffi_read_u64_be" ||
             rs == "rt_ffi_read_f32" ||
             rs == "rt_ffi_read_f64" ||
             rs == "rt_ffi_write_u8" ||
+            rs == "rt_ffi_write_u16" ||
             rs == "rt_ffi_write_i32" ||
             rs == "rt_ffi_write_u32_be" ||
             rs == "rt_ffi_write_i64" ||

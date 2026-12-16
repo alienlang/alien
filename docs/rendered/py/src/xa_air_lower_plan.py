@@ -614,7 +614,7 @@ def xa_air_l_step_cond_clause(cls, env, in_tail, want_mv, jblk, jcnt, kstk, st):
                 st1 = tail(bre)
                 return xa_air_l_eval_cond(tst, env, thn_b, els_b, True, True, cons([sym("cond-after-test"), thn_b, els_b, body, rem, env, in_tail, want_mv, jblk, jcnt], kstk), st1)
 
-# Return t when `rt-name` is one of the 13 scalar FFI builtins lowered inline to AIR-L.
+# Return t when `rt-name` is one of the 16 scalar FFI builtins lowered inline to AIR-L.
 def xa_air_l_ffi_inline_p(rt_name):
     return (
         al_equal(rt_name, "rt_ffi_ptr_add") or
@@ -623,22 +623,31 @@ def xa_air_l_ffi_inline_p(rt_name):
             (
                 al_equal(rt_name, "rt_ffi_read_i64_fx") or
                 (
-                    al_equal(rt_name, "rt_ffi_write_i64") or
+                    al_equal(rt_name, "rt_ffi_read_u64") or
                     (
-                        al_equal(rt_name, "rt_ffi_read_i32") or
+                        al_equal(rt_name, "rt_ffi_write_i64") or
                         (
-                            al_equal(rt_name, "rt_ffi_read_u32") or
+                            al_equal(rt_name, "rt_ffi_read_i32") or
                             (
-                                al_equal(rt_name, "rt_ffi_write_i32") or
+                                al_equal(rt_name, "rt_ffi_read_u32") or
                                 (
-                                    al_equal(rt_name, "rt_ffi_read_u8") or
+                                    al_equal(rt_name, "rt_ffi_write_i32") or
                                     (
-                                        al_equal(rt_name, "rt_ffi_write_u8") or
+                                        al_equal(rt_name, "rt_ffi_read_u16") or
                                         (
-                                            al_equal(rt_name, "rt_ffi_read_u32_be") or
+                                            al_equal(rt_name, "rt_ffi_write_u16") or
                                             (
-                                                al_equal(rt_name, "rt_ffi_write_u32_be") or
-                                                (al_equal(rt_name, "rt_ffi_read_u64_be") or al_equal(rt_name, "rt_ffi_write_u64_be"))
+                                                al_equal(rt_name, "rt_ffi_read_u8") or
+                                                (
+                                                    al_equal(rt_name, "rt_ffi_write_u8") or
+                                                    (
+                                                        al_equal(rt_name, "rt_ffi_read_u32_be") or
+                                                        (
+                                                            al_equal(rt_name, "rt_ffi_write_u32_be") or
+                                                            (al_equal(rt_name, "rt_ffi_read_u64_be") or al_equal(rt_name, "rt_ffi_write_u64_be"))
+                                                        )
+                                                    )
+                                                )
                                             )
                                         )
                                     )
@@ -768,34 +777,34 @@ def xa_air_l_emit_ffi_cold_join(rt_name, vnames, b_cold, b_join, st):
     resr = xa_air_l_fresh_val("ffr_", st1)
     return cons(head(resr), xa_air_l_open_blk(b_join, [[head(resr), "val", None]], None, tail(resr)))
 
-# Lower 32-bit scalar FFI ops (`rt_ffi_read_i32`, `rt_ffi_read_u32`, `rt_ffi_read_u32_be`, `rt_ffi_write_i32`, `rt_ffi_write_u32_be`) to inline AIR-L.
+# Lower 16/32-bit scalar FFI ops (`rt_ffi_read_u16`/`write_u16`, `rt_ffi_read_i32`/`u32`/`write_i32`, `u32_be`) to inline AIR-L.
 # local
 def xa_air_l_emit_ffi_i32(rt_name, wp, base, offv, vnames, b_cold, b_join, st0):
-    if (al_equal(rt_name, "rt_ffi_write_i32") or al_equal(rt_name, "rt_ffi_write_u32_be")):
+    u16_p = (al_equal(rt_name, "rt_ffi_read_u16") or al_equal(rt_name, "rt_ffi_write_u16"))
+    mty = ("i16" if al_truthy(u16_p) else "i32")
+    if (al_equal(rt_name, "rt_ffi_write_u16") or
+        al_equal(rt_name, "rt_ffi_write_i32") or
+        al_equal(rt_name, "rt_ffi_write_u32_be")):
         be_p = al_equal(rt_name, "rt_ffi_write_u32_be")
         gr = xa_air_l_emit_ffi_addr_guard(wp, base, offv, None, b_cold, st0)
         vr = xa_air_l_emit_ffi_val_guard(nth(2, vnames), None, b_cold, nth(3, gr))
         iv = xa_air_l_emit1("ffi", "i64", "l.sar", [[sym("var"), head(vr)], [sym("imm-i"), 3]], tail(vr))
-        ok = (
-            xa_air_l_emit1("ffq", "b1", "l.ule", [[sym("var"), head(iv)], [sym("imm-i"), 4294967295]], tail(iv))
-            if al_truthy(be_p)
-            else (
-                lambda adj:
-                    xa_air_l_emit1(
-                        "ffq",
-                        "b1",
-                        "l.ule",
-                        [[sym("var"), head(adj)], [sym("imm-i"), 6442450943]],
-                        tail(adj)
-                    )
-            )(xa_air_l_emit1(
-                    "ffa",
-                    "i64",
-                    "l.add",
-                    [[sym("var"), head(iv)], [sym("imm-i"), 2147483648]],
-                    tail(iv)
-                ))
-        )
+        ok = (xa_air_l_emit1("ffq", "b1", "l.ule", [[sym("var"), head(iv)], [sym("imm-i"), 65535]], tail(iv)) if al_truthy(u16_p) else (xa_air_l_emit1("ffq", "b1", "l.ule", [[sym("var"), head(iv)], [sym("imm-i"), 4294967295]], tail(iv)) if al_truthy(be_p) else (
+            lambda adj:
+                xa_air_l_emit1(
+                    "ffq",
+                    "b1",
+                    "l.ule",
+                    [[sym("var"), head(adj)], [sym("imm-i"), 6442450943]],
+                    tail(adj)
+                )
+        )(xa_air_l_emit1(
+                "ffa",
+                "i64",
+                "l.add",
+                [[sym("var"), head(iv)], [sym("imm-i"), 2147483648]],
+                tail(iv)
+            ))))
         bok = xa_air_l_fresh_blk("ffok_", tail(ok))
         st1 = xa_air_l_close_blk(
             xa_air_mk_term(
@@ -807,13 +816,7 @@ def xa_air_l_emit_ffi_i32(rt_name, wp, base, offv, vnames, b_cold, b_join, st0):
             tail(bok)
         )
         bo = xa_air_l_emit_ffi_base_off(nth(1, gr), nth(2, gr), xa_air_l_open_blk(head(bok), None, None, st1))
-        wv0 = xa_air_l_emit1(
-            "ffw",
-            "i32",
-            "l.trunc",
-            [[sym("imm-type"), "i32"], [sym("var"), head(iv)]],
-            nth(2, bo)
-        )
+        wv0 = xa_air_l_emit1("ffw", mty, "l.trunc", [[sym("imm-type"), mty], [sym("var"), head(iv)]], nth(2, bo))
         wv = (
             xa_air_l_emit1("ffbs", "i32", "l.bswap", [[sym("var"), head(wv0)]], tail(wv0))
             if al_truthy(be_p)
@@ -822,7 +825,7 @@ def xa_air_l_emit_ffi_i32(rt_name, wp, base, offv, vnames, b_cold, b_join, st0):
         sts = xa_air_l_emit_0(
             "l.storex",
             [
-                [sym("imm-type"), "i32"],
+                [sym("imm-type"), mty],
                 [sym("var"), nth(0, bo)],
                 [sym("var"), nth(1, bo)],
                 [sym("imm-i"), 1],
@@ -843,10 +846,10 @@ def xa_air_l_emit_ffi_i32(rt_name, wp, base, offv, vnames, b_cold, b_join, st0):
         bo = xa_air_l_emit_ffi_base_off(nth(1, gr), nth(2, gr), nth(3, gr))
         wr0 = xa_air_l_emit1(
             "ffw",
-            "i32",
+            mty,
             "l.loadx",
             [
-                [sym("imm-type"), "i32"],
+                [sym("imm-type"), mty],
                 [sym("var"), nth(0, bo)],
                 [sym("var"), nth(1, bo)],
                 [sym("imm-i"), 1],
@@ -876,7 +879,7 @@ def xa_air_l_emit_ffi_i32(rt_name, wp, base, offv, vnames, b_cold, b_join, st0):
         )
         return xa_air_l_emit_ffi_cold_join(rt_name, vnames, b_cold, b_join, stf)
 
-# Lower big-endian 64-bit unsigned FFI ops (`rt_ffi_read_u64_be`, `rt_ffi_write_u64_be`) to inline AIR-L with `l.bswap`.
+# Lower unsigned 64-bit FFI ops (`rt_ffi_read_u64`, `rt_ffi_read_u64_be`, `rt_ffi_write_u64_be`) to inline AIR-L.
 # local
 def xa_air_l_emit_ffi_u64_be(rt_name, wp, base, offv, vnames, b_cold, b_join, st0):
     if al_equal(rt_name, "rt_ffi_write_u64_be"):
@@ -915,6 +918,7 @@ def xa_air_l_emit_ffi_u64_be(rt_name, wp, base, offv, vnames, b_cold, b_join, st
         )
         return xa_air_l_emit_ffi_cold_join(rt_name, vnames, b_cold, b_join, stf)
     else:
+        be_p = al_equal(rt_name, "rt_ffi_read_u64_be")
         gr = xa_air_l_emit_ffi_addr_guard(wp, base, offv, None, b_cold, st0)
         bo = xa_air_l_emit_ffi_base_off(nth(1, gr), nth(2, gr), nth(3, gr))
         raw0 = xa_air_l_emit1(
@@ -930,7 +934,11 @@ def xa_air_l_emit_ffi_u64_be(rt_name, wp, base, offv, vnames, b_cold, b_join, st
             ],
             nth(2, bo)
         )
-        raw = xa_air_l_emit1("ffbs", "i64", "l.bswap", [[sym("var"), head(raw0)]], tail(raw0))
+        raw = (
+            xa_air_l_emit1("ffbs", "i64", "l.bswap", [[sym("var"), head(raw0)]], tail(raw0))
+            if al_truthy(be_p)
+            else raw0
+        )
         fits = xa_air_l_emit1(
             "ffq",
             "b1",
@@ -969,7 +977,7 @@ def xa_air_l_emit_ffi_u64_be(rt_name, wp, base, offv, vnames, b_cold, b_join, st
         )
         return xa_air_l_emit_ffi_cold_join(rt_name, vnames, b_cold, b_join, stf)
 
-# Lower scalar integer FFI builtins (`ffi-ptr-add`, `ffi-read/write-i64`, `ffi-read-i64-fx`, `ffi-read/write-i32/u32`, `ffi-read/write-u32/u64-be`, `ffi-read/write-u8`) to inline AIR-L fast paths,
+# Lower scalar integer FFI builtins (`ffi-ptr-add`, `ffi-read/write-i64`, `ffi-read-i64-fx`, `ffi-read-u64`, `ffi-read/write-i32/u32/u16`, `ffi-read/write-u32/u64-be`, `ffi-read/write-u8`) to inline AIR-L fast paths,
 # using `call.rt rt_ffi_*` on edge cases and, for memory accesses, in a Tier-1 sandbox (its entry gate refuses).
 def xa_air_l_emit_ffi_scalar(rt_name, vnames, st):
     bc = xa_air_l_fresh_blk("ffcl_", st)
@@ -988,13 +996,17 @@ def xa_air_l_emit_ffi_scalar(rt_name, vnames, st):
     )
     base = head(bsr)
     st0 = (tail(bsr) if al_truthy(ptr_add_p) else xa_air_l_emit_sb2_br(b_cold, tail(bsr)))
-    if (al_equal(rt_name, "rt_ffi_read_i32") or
+    if (al_equal(rt_name, "rt_ffi_read_u16") or
+        al_equal(rt_name, "rt_ffi_write_u16") or
+        al_equal(rt_name, "rt_ffi_read_i32") or
         al_equal(rt_name, "rt_ffi_read_u32") or
         al_equal(rt_name, "rt_ffi_write_i32") or
         al_equal(rt_name, "rt_ffi_read_u32_be") or
         al_equal(rt_name, "rt_ffi_write_u32_be")):
         return xa_air_l_emit_ffi_i32(rt_name, wp, base, offv, vnames, b_cold, b_join, st0)
-    elif (al_equal(rt_name, "rt_ffi_read_u64_be") or al_equal(rt_name, "rt_ffi_write_u64_be")):
+    elif (al_equal(rt_name, "rt_ffi_read_u64") or
+        al_equal(rt_name, "rt_ffi_read_u64_be") or
+        al_equal(rt_name, "rt_ffi_write_u64_be")):
         return xa_air_l_emit_ffi_u64_be(rt_name, wp, base, offv, vnames, b_cold, b_join, st0)
     elif al_truthy(ptr_add_p):
         gr = xa_air_l_emit_ffi_addr_guard(wp, None, offv, True, b_cold, st0)

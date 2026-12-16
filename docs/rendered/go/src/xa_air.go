@@ -4622,72 +4622,82 @@ func xaAirFfiNogcP(nm any) any {
 																										alEqual(nm, "rt_ffi_write_i32"),
 																										func() any {
 																											return alOr(
-																												alEqual(nm, "rt_ffi_write_i64"),
+																												alEqual(nm, "rt_ffi_read_u16"),
 																												func() any {
 																													return alOr(
-																														alEqual(nm, "rt_ffi_write_f64"),
+																														alEqual(nm, "rt_ffi_write_u16"),
 																														func() any {
 																															return alOr(
-																																alEqual(nm, "rt_ffi_write_f32"),
+																																alEqual(nm, "rt_ffi_write_i64"),
 																																func() any {
 																																	return alOr(
-																																		alEqual(nm, "rt_ffi_read_u32_be"),
+																																		alEqual(nm, "rt_ffi_write_f64"),
 																																		func() any {
 																																			return alOr(
-																																				alEqual(nm, "rt_ffi_write_u32_be"),
+																																				alEqual(nm, "rt_ffi_write_f32"),
 																																				func() any {
 																																					return alOr(
-																																						alEqual(nm, "rt_ffi_write_u64_be"),
+																																						alEqual(nm, "rt_ffi_read_u32_be"),
 																																						func() any {
 																																							return alOr(
-																																								alEqual(nm, "rt_ffi_f64_dot_ptr_u"),
+																																								alEqual(nm, "rt_ffi_write_u32_be"),
 																																								func() any {
 																																									return alOr(
-																																										alEqual(nm, "rt_ffi_scan_copy_json_str"),
+																																										alEqual(nm, "rt_ffi_write_u64_be"),
 																																										func() any {
 																																											return alOr(
-																																												alEqual(nm, "rt_ffi_parse_i64_to"),
+																																												alEqual(nm, "rt_ffi_f64_dot_ptr_u"),
 																																												func() any {
 																																													return alOr(
-																																														alEqual(nm, "rt_ffi_parse_f64_to"),
+																																														alEqual(nm, "rt_ffi_scan_copy_json_str"),
 																																														func() any {
 																																															return alOr(
-																																																alEqual(nm, "rt_ffi_read_leb128_to"),
+																																																alEqual(nm, "rt_ffi_parse_i64_to"),
 																																																func() any {
 																																																	return alOr(
-																																																		alEqual(nm, "rt_ffi_read_zigzag_to"),
+																																																		alEqual(nm, "rt_ffi_parse_f64_to"),
 																																																		func() any {
 																																																			return alOr(
-																																																				alEqual(nm, "rt_ffi_read_zigzag_array"),
+																																																				alEqual(nm, "rt_ffi_read_leb128_to"),
 																																																				func() any {
 																																																					return alOr(
-																																																						alEqual(nm, "rt_ffi_write_leb128"),
+																																																						alEqual(nm, "rt_ffi_read_zigzag_to"),
 																																																						func() any {
 																																																							return alOr(
-																																																								alEqual(nm, "rt_ffi_write_zigzag"),
+																																																								alEqual(nm, "rt_ffi_read_zigzag_array"),
 																																																								func() any {
 																																																									return alOr(
-																																																										alEqual(nm, "rt_ffi_write_zigzag_from"),
+																																																										alEqual(nm, "rt_ffi_write_leb128"),
 																																																										func() any {
 																																																											return alOr(
-																																																												alEqual(nm, "rt_ffi_write_zigzag_array"),
+																																																												alEqual(nm, "rt_ffi_write_zigzag"),
 																																																												func() any {
 																																																													return alOr(
-																																																														alEqual(nm, "rt_ffi_write_bytes"),
+																																																														alEqual(nm, "rt_ffi_write_zigzag_from"),
 																																																														func() any {
 																																																															return alOr(
-																																																																alEqual(nm, "rt_ffi_write_i64_dec"),
+																																																																alEqual(nm, "rt_ffi_write_zigzag_array"),
 																																																																func() any {
 																																																																	return alOr(
-																																																																		alEqual(nm, "rt_ffi_crc32"),
+																																																																		alEqual(nm, "rt_ffi_write_bytes"),
 																																																																		func() any {
 																																																																			return alOr(
-																																																																				alEqual(nm, "rt_ffi_crc32c"),
+																																																																				alEqual(nm, "rt_ffi_write_i64_dec"),
 																																																																				func() any {
 																																																																					return alOr(
-																																																																						alEqual(nm, "rt_ffi_find_byte"),
+																																																																						alEqual(nm, "rt_ffi_crc32"),
 																																																																						func() any {
-																																																																							return alOr(alEqual(nm, "rt_ffi_write_i32_vec"), func() any { return xaWordRtZcFfiP(nm) })
+																																																																							return alOr(
+																																																																								alEqual(nm, "rt_ffi_crc32c"),
+																																																																								func() any {
+																																																																									return alOr(
+																																																																										alEqual(nm, "rt_ffi_find_byte"),
+																																																																										func() any {
+																																																																											return alOr(alEqual(nm, "rt_ffi_write_i32_vec"), func() any { return xaWordRtZcFfiP(nm) })
+																																																																										},
+																																																																									)
+																																																																								},
+																																																																							)
 																																																																						},
 																																																																					)
 																																																																				},

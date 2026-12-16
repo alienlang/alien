@@ -736,15 +736,18 @@ xa_air_l_step_cond_clause(Cls, Env, InTail, WantMv, Jblk, Jcnt, Kstk, St) ->
             end
     end.
 
-%% Return t when `rt-name` is one of the 13 scalar FFI builtins lowered inline to AIR-L.
+%% Return t when `rt-name` is one of the 16 scalar FFI builtins lowered inline to AIR-L.
 xa_air_l_ffi_inline_p(RtName) ->
     ((RtName =:= "rt_ffi_ptr_add") orelse
         (RtName =:= "rt_ffi_read_i64") orelse
         (RtName =:= "rt_ffi_read_i64_fx") orelse
+        (RtName =:= "rt_ffi_read_u64") orelse
         (RtName =:= "rt_ffi_write_i64") orelse
         (RtName =:= "rt_ffi_read_i32") orelse
         (RtName =:= "rt_ffi_read_u32") orelse
         (RtName =:= "rt_ffi_write_i32") orelse
+        (RtName =:= "rt_ffi_read_u16") orelse
+        (RtName =:= "rt_ffi_write_u16") orelse
         (RtName =:= "rt_ffi_read_u8") orelse
         (RtName =:= "rt_ffi_write_u8") orelse
         (RtName =:= "rt_ffi_read_u32_be") orelse
@@ -873,20 +876,29 @@ xa_air_l_emit_ffi_cold_join(RtName, Vnames, BCold, BJoin, St) ->
     Resr = xa_air_l_fresh_val("ffr_", St1),
     al_cons(al_car(Resr), xa_air_l_open_blk(BJoin, [[al_car(Resr), "val", nil]], nil, al_cdr(Resr))).
 
-%% Lower 32-bit scalar FFI ops (`rt_ffi_read_i32`, `rt_ffi_read_u32`, `rt_ffi_read_u32_be`, `rt_ffi_write_i32`, `rt_ffi_write_u32_be`) to inline AIR-L.
+%% Lower 16/32-bit scalar FFI ops (`rt_ffi_read_u16`/`write_u16`, `rt_ffi_read_i32`/`u32`/`write_i32`, `u32_be`) to inline AIR-L.
 % local
 xa_air_l_emit_ffi_i32(RtName, Wp, Base, Offv, Vnames, BCold, BJoin, St0) ->
-    case ((RtName =:= "rt_ffi_write_i32") orelse (RtName =:= "rt_ffi_write_u32_be")) of
+    U16P = ((RtName =:= "rt_ffi_read_u16") orelse (RtName =:= "rt_ffi_write_u16")),
+    Mty = case al_truthy(U16P) of
+        true -> "i16";
+        false -> "i32"
+    end,
+    case ((RtName =:= "rt_ffi_write_u16") orelse
+        (RtName =:= "rt_ffi_write_i32") orelse
+        (RtName =:= "rt_ffi_write_u32_be")) of
         true ->
             BeP = (RtName =:= "rt_ffi_write_u32_be"),
             Gr = xa_air_l_emit_ffi_addr_guard(Wp, Base, Offv, nil, BCold, St0),
             Vr = xa_air_l_emit_ffi_val_guard(al_nth(2, Vnames), nil, BCold, al_nth(3, Gr)),
             Iv = xa_air_l_emit1("ffi", "i64", "l.sar", [[var, al_car(Vr)], ['imm-i', 3]], al_cdr(Vr)),
-            Ok = case al_truthy(BeP) of
-                true -> xa_air_l_emit1("ffq", "b1", "l.ule", [[var, al_car(Iv)], ['imm-i', 4294967295]], al_cdr(Iv));
-                false ->
-                    Adj = xa_air_l_emit1("ffa", "i64", "l.add", [[var, al_car(Iv)], ['imm-i', 2147483648]], al_cdr(Iv)),
+            Ok = case al_truthy(U16P) of
+                true -> xa_air_l_emit1("ffq", "b1", "l.ule", [[var, al_car(Iv)], ['imm-i', 65535]], al_cdr(Iv));
+                false -> case al_truthy(BeP) of
+                    true -> xa_air_l_emit1("ffq", "b1", "l.ule", [[var, al_car(Iv)], ['imm-i', 4294967295]], al_cdr(Iv));
+                    false -> Adj = xa_air_l_emit1("ffa", "i64", "l.add", [[var, al_car(Iv)], ['imm-i', 2147483648]], al_cdr(Iv)),
                     xa_air_l_emit1("ffq", "b1", "l.ule", [[var, al_car(Adj)], ['imm-i', 6442450943]], al_cdr(Adj))
+                end
             end,
             Bok = xa_air_l_fresh_blk("ffok_", al_cdr(Ok)),
             St1 = xa_air_l_close_blk(
@@ -903,7 +915,7 @@ xa_air_l_emit_ffi_i32(RtName, Wp, Base, Offv, Vnames, BCold, BJoin, St0) ->
                 al_nth(2, Gr),
                 xa_air_l_open_blk(al_car(Bok), nil, nil, St1)
             ),
-            Wv0 = xa_air_l_emit1("ffw", "i32", "l.trunc", [['imm-type', "i32"], [var, al_car(Iv)]], al_nth(2, Bo)),
+            Wv0 = xa_air_l_emit1("ffw", Mty, "l.trunc", [['imm-type', Mty], [var, al_car(Iv)]], al_nth(2, Bo)),
             Wv = case al_truthy(BeP) of
                 true -> xa_air_l_emit1("ffbs", "i32", "l.bswap", [[var, al_car(Wv0)]], al_cdr(Wv0));
                 false -> Wv0
@@ -911,7 +923,7 @@ xa_air_l_emit_ffi_i32(RtName, Wp, Base, Offv, Vnames, BCold, BJoin, St0) ->
             Sts = xa_air_l_emit_0(
                 "l.storex",
                 [
-                    ['imm-type', "i32"],
+                    ['imm-type', Mty],
                     [var, al_nth(0, Bo)],
                     [var, al_nth(1, Bo)],
                     ['imm-i', 1],
@@ -932,9 +944,9 @@ xa_air_l_emit_ffi_i32(RtName, Wp, Base, Offv, Vnames, BCold, BJoin, St0) ->
             Bo_1 = xa_air_l_emit_ffi_base_off(al_nth(1, Gr_1), al_nth(2, Gr_1), al_nth(3, Gr_1)),
             Wr0 = xa_air_l_emit1(
                 "ffw",
-                "i32",
+                Mty,
                 "l.loadx",
-                [['imm-type', "i32"], [var, al_nth(0, Bo_1)], [var, al_nth(1, Bo_1)], ['imm-i', 1], ['imm-i', 0]],
+                [['imm-type', Mty], [var, al_nth(0, Bo_1)], [var, al_nth(1, Bo_1)], ['imm-i', 1], ['imm-i', 0]],
                 al_nth(2, Bo_1)
             ),
             Wr = case al_truthy(BeP_1) of
@@ -955,7 +967,7 @@ xa_air_l_emit_ffi_i32(RtName, Wp, Base, Offv, Vnames, BCold, BJoin, St0) ->
             xa_air_l_emit_ffi_cold_join(RtName, Vnames, BCold, BJoin, Stf_1)
     end.
 
-%% Lower big-endian 64-bit unsigned FFI ops (`rt_ffi_read_u64_be`, `rt_ffi_write_u64_be`) to inline AIR-L with `l.bswap`.
+%% Lower unsigned 64-bit FFI ops (`rt_ffi_read_u64`, `rt_ffi_read_u64_be`, `rt_ffi_write_u64_be`) to inline AIR-L.
 % local
 xa_air_l_emit_ffi_u64_be(RtName, Wp, Base, Offv, Vnames, BCold, BJoin, St0) ->
     case (RtName =:= "rt_ffi_write_u64_be") of
@@ -999,6 +1011,7 @@ xa_air_l_emit_ffi_u64_be(RtName, Wp, Base, Offv, Vnames, BCold, BJoin, St0) ->
             ),
             xa_air_l_emit_ffi_cold_join(RtName, Vnames, BCold, BJoin, Stf);
         false ->
+            BeP = (RtName =:= "rt_ffi_read_u64_be"),
             Gr_1 = xa_air_l_emit_ffi_addr_guard(Wp, Base, Offv, nil, BCold, St0),
             Bo_1 = xa_air_l_emit_ffi_base_off(al_nth(1, Gr_1), al_nth(2, Gr_1), al_nth(3, Gr_1)),
             Raw0 = xa_air_l_emit1(
@@ -1008,7 +1021,10 @@ xa_air_l_emit_ffi_u64_be(RtName, Wp, Base, Offv, Vnames, BCold, BJoin, St0) ->
                 [['imm-type', "i64"], [var, al_nth(0, Bo_1)], [var, al_nth(1, Bo_1)], ['imm-i', 1], ['imm-i', 0]],
                 al_nth(2, Bo_1)
             ),
-            Raw = xa_air_l_emit1("ffbs", "i64", "l.bswap", [[var, al_car(Raw0)]], al_cdr(Raw0)),
+            Raw = case al_truthy(BeP) of
+                true -> xa_air_l_emit1("ffbs", "i64", "l.bswap", [[var, al_car(Raw0)]], al_cdr(Raw0));
+                false -> Raw0
+            end,
             Fits = xa_air_l_emit1(
                 "ffq",
                 "b1",
@@ -1041,7 +1057,7 @@ xa_air_l_emit_ffi_u64_be(RtName, Wp, Base, Offv, Vnames, BCold, BJoin, St0) ->
             xa_air_l_emit_ffi_cold_join(RtName, Vnames, BCold, BJoin, Stf_1)
     end.
 
-%% Lower scalar integer FFI builtins (`ffi-ptr-add`, `ffi-read/write-i64`, `ffi-read-i64-fx`, `ffi-read/write-i32/u32`, `ffi-read/write-u32/u64-be`, `ffi-read/write-u8`) to inline AIR-L fast paths,
+%% Lower scalar integer FFI builtins (`ffi-ptr-add`, `ffi-read/write-i64`, `ffi-read-i64-fx`, `ffi-read-u64`, `ffi-read/write-i32/u32/u16`, `ffi-read/write-u32/u64-be`, `ffi-read/write-u8`) to inline AIR-L fast paths,
 %% using `call.rt rt_ffi_*` on edge cases and, for memory accesses, in a Tier-1 sandbox (its entry gate refuses).
 xa_air_l_emit_ffi_scalar(RtName, Vnames, St) ->
     Bc = xa_air_l_fresh_blk("ffcl_", St),
@@ -1062,13 +1078,17 @@ xa_air_l_emit_ffi_scalar(RtName, Vnames, St) ->
         true -> al_cdr(Bsr);
         false -> xa_air_l_emit_sb2_br(BCold, al_cdr(Bsr))
     end,
-    case ((RtName =:= "rt_ffi_read_i32") orelse
+    case ((RtName =:= "rt_ffi_read_u16") orelse
+        (RtName =:= "rt_ffi_write_u16") orelse
+        (RtName =:= "rt_ffi_read_i32") orelse
         (RtName =:= "rt_ffi_read_u32") orelse
         (RtName =:= "rt_ffi_write_i32") orelse
         (RtName =:= "rt_ffi_read_u32_be") orelse
         (RtName =:= "rt_ffi_write_u32_be")) of
         true -> xa_air_l_emit_ffi_i32(RtName, Wp, Base, Offv, Vnames, BCold, BJoin, St0);
-        false -> case ((RtName =:= "rt_ffi_read_u64_be") orelse (RtName =:= "rt_ffi_write_u64_be")) of
+        false -> case ((RtName =:= "rt_ffi_read_u64") orelse
+            (RtName =:= "rt_ffi_read_u64_be") orelse
+            (RtName =:= "rt_ffi_write_u64_be")) of
             true -> xa_air_l_emit_ffi_u64_be(RtName, Wp, Base, Offv, Vnames, BCold, BJoin, St0);
             false -> case al_truthy(PtrAddP) of
                 true -> Gr = xa_air_l_emit_ffi_addr_guard(Wp, nil, Offv, true, BCold, St0),

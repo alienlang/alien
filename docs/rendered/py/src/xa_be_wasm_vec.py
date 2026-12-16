@@ -1211,6 +1211,7 @@ def xa_be_wasm_caps_rt_name(nm, m):
             al_equal(nm, "rt_ffi_i64_to_val") or
             al_equal(nm, "rt_ffi_u64_to_val") or
             al_equal(nm, "rt_ffi_read_i64") or
+            al_equal(nm, "rt_ffi_read_u64") or
             al_equal(nm, "rt_ffi_read_u64_be") or
             al_truthy(xa_be_wasm_str_has_p(nm, "i64_vec"))):
             return map_put(m13, "has-big", True)

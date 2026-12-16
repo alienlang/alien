@@ -1171,6 +1171,9 @@ fun xanImpureOpP(sym: Any?): Any? {
             s == "ffi-read-i32" ||
             s == "ffi-read-u32" ||
             s == "ffi-write-i32" ||
+            s == "ffi-read-u16" ||
+            s == "ffi-write-u16" ||
+            s == "ffi-read-u64" ||
             s == "ffi-read-f64" ||
             s == "ffi-write-f64" ||
             s == "ffi-read-f32" ||

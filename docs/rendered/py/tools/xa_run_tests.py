@@ -2495,6 +2495,7 @@ def xrt_mt_ml_jobs(cfg):
         xrt_cmd_job("w13a-csp-targets", "", xrt_aln_script(repo, "tests/multi_target/w13a_csp_targets_test.aln", None), env, wd, 300),
         xrt_cmd_job("a64-neon-autovec", "", xrt_aln_script(repo, "tests/multi_target/a64_neon_autovec_test.aln", None), env, wd, 300),
         xrt_cmd_job("a64-scalar-codegen", "", xrt_aln_script(repo, "tests/multi_target/a64_scalar_codegen_test.aln", None), env, wd, 300),
+        xrt_cmd_job("ffi-u16-u64-strict-on-error", "", xrt_aln_script(repo, "tests/multi_target/ffi_u16_u64_strict_on_error_test.aln", None), env, wd, 180),
         xrt_cmd_job("a64-branch-mulovf-pairing", "", xrt_aln_script(repo, "tests/multi_target/a64_branch_mulovf_pairing_test.aln", None), env, wd, 300),
         xrt_cmd_job("a64-wasm32-codegen-opt", "", xrt_aln_script(repo, "tests/multi_target/a64_wasm32_codegen_opt_test.aln", None), env, wd, 300),
         xrt_cmd_job("r1-u8-vec-word-copy-fill", "", xrt_aln_script(repo, "tests/multi_target/r1_u8_vec_word_copy_fill_test.aln", None), env, wd, 180),

@@ -669,7 +669,7 @@ function xaAirLStepCondClause(cls, env, inTail, wantMv, jblk, jcnt, kstk, st) {
   }
 }
 
-/** Return t when `rt-name` is one of the 13 scalar FFI builtins lowered inline to AIR-L. */
+/** Return t when `rt-name` is one of the 16 scalar FFI builtins lowered inline to AIR-L. */
 function xaAirLFfiInlineP(rtName) {
   return (
     al_equal(rtName, "rt_ffi_ptr_add") ||
@@ -678,22 +678,31 @@ function xaAirLFfiInlineP(rtName) {
       (
         al_equal(rtName, "rt_ffi_read_i64_fx") ||
         (
-          al_equal(rtName, "rt_ffi_write_i64") ||
+          al_equal(rtName, "rt_ffi_read_u64") ||
           (
-            al_equal(rtName, "rt_ffi_read_i32") ||
+            al_equal(rtName, "rt_ffi_write_i64") ||
             (
-              al_equal(rtName, "rt_ffi_read_u32") ||
+              al_equal(rtName, "rt_ffi_read_i32") ||
               (
-                al_equal(rtName, "rt_ffi_write_i32") ||
+                al_equal(rtName, "rt_ffi_read_u32") ||
                 (
-                  al_equal(rtName, "rt_ffi_read_u8") ||
+                  al_equal(rtName, "rt_ffi_write_i32") ||
                   (
-                    al_equal(rtName, "rt_ffi_write_u8") ||
+                    al_equal(rtName, "rt_ffi_read_u16") ||
                     (
-                      al_equal(rtName, "rt_ffi_read_u32_be") ||
+                      al_equal(rtName, "rt_ffi_write_u16") ||
                       (
-                        al_equal(rtName, "rt_ffi_write_u32_be") ||
-                        (al_equal(rtName, "rt_ffi_read_u64_be") || al_equal(rtName, "rt_ffi_write_u64_be"))
+                        al_equal(rtName, "rt_ffi_read_u8") ||
+                        (
+                          al_equal(rtName, "rt_ffi_write_u8") ||
+                          (
+                            al_equal(rtName, "rt_ffi_read_u32_be") ||
+                            (
+                              al_equal(rtName, "rt_ffi_write_u32_be") ||
+                              (al_equal(rtName, "rt_ffi_read_u64_be") || al_equal(rtName, "rt_ffi_write_u64_be"))
+                            )
+                          )
+                        )
                       )
                     )
                   )
@@ -833,22 +842,22 @@ function xaAirLEmitFfiColdJoin(rtName, vnames, bCold, bJoin, st) {
   return cons(head(resr), xaAirLOpenBlk(bJoin, [[head(resr), "val", null]], null, tail(resr)));
 }
 
-/** Lower 32-bit scalar FFI ops (`rt_ffi_read_i32`, `rt_ffi_read_u32`, `rt_ffi_read_u32_be`, `rt_ffi_write_i32`, `rt_ffi_write_u32_be`) to inline AIR-L. */
+/** Lower 16/32-bit scalar FFI ops (`rt_ffi_read_u16`/`write_u16`, `rt_ffi_read_i32`/`u32`/`write_i32`, `u32_be`) to inline AIR-L. */
 // local
 function xaAirLEmitFfiI32(rtName, wp, base, offv, vnames, bCold, bJoin, st0) {
-  if ((al_equal(rtName, "rt_ffi_write_i32") || al_equal(rtName, "rt_ffi_write_u32_be"))) {
+  const u16P = (al_equal(rtName, "rt_ffi_read_u16") || al_equal(rtName, "rt_ffi_write_u16"));
+  const mty = (al_truthy(u16P) ? "i16" : "i32");
+  if ((al_equal(rtName, "rt_ffi_write_u16") ||
+    al_equal(rtName, "rt_ffi_write_i32") ||
+    al_equal(rtName, "rt_ffi_write_u32_be"))) {
     const beP = al_equal(rtName, "rt_ffi_write_u32_be");
     const gr = xaAirLEmitFfiAddrGuard(wp, base, offv, null, bCold, st0);
     const vr = xaAirLEmitFfiValGuard(nth(2n, vnames), null, bCold, nth(3n, gr));
     const iv = xaAirLEmit1("ffi", "i64", "l.sar", [[sym("var"), head(vr)], [sym("imm-i"), 3n]], tail(vr));
-    const ok = (
-      al_truthy(beP)
-        ? xaAirLEmit1("ffq", "b1", "l.ule", [[sym("var"), head(iv)], [sym("imm-i"), 4294967295n]], tail(iv))
-        : (() => {
-          const adj = xaAirLEmit1("ffa", "i64", "l.add", [[sym("var"), head(iv)], [sym("imm-i"), 2147483648n]], tail(iv));
-          return xaAirLEmit1("ffq", "b1", "l.ule", [[sym("var"), head(adj)], [sym("imm-i"), 6442450943n]], tail(adj));
-        })()
-    );
+    const ok = (al_truthy(u16P) ? xaAirLEmit1("ffq", "b1", "l.ule", [[sym("var"), head(iv)], [sym("imm-i"), 65535n]], tail(iv)) : (al_truthy(beP) ? xaAirLEmit1("ffq", "b1", "l.ule", [[sym("var"), head(iv)], [sym("imm-i"), 4294967295n]], tail(iv)) : (() => {
+      const adj = xaAirLEmit1("ffa", "i64", "l.add", [[sym("var"), head(iv)], [sym("imm-i"), 2147483648n]], tail(iv));
+      return xaAirLEmit1("ffq", "b1", "l.ule", [[sym("var"), head(adj)], [sym("imm-i"), 6442450943n]], tail(adj));
+    })()));
     const bok = xaAirLFreshBlk("ffok_", tail(ok));
     const st1 = xaAirLCloseBlk(
       xaAirMkTerm(
@@ -860,13 +869,7 @@ function xaAirLEmitFfiI32(rtName, wp, base, offv, vnames, bCold, bJoin, st0) {
       tail(bok)
     );
     const bo = xaAirLEmitFfiBaseOff(nth(1n, gr), nth(2n, gr), xaAirLOpenBlk(head(bok), null, null, st1));
-    const wv0 = xaAirLEmit1(
-      "ffw",
-      "i32",
-      "l.trunc",
-      [[sym("imm-type"), "i32"], [sym("var"), head(iv)]],
-      nth(2n, bo)
-    );
+    const wv0 = xaAirLEmit1("ffw", mty, "l.trunc", [[sym("imm-type"), mty], [sym("var"), head(iv)]], nth(2n, bo));
     const wv = (
       al_truthy(beP)
         ? xaAirLEmit1("ffbs", "i32", "l.bswap", [[sym("var"), head(wv0)]], tail(wv0))
@@ -875,7 +878,7 @@ function xaAirLEmitFfiI32(rtName, wp, base, offv, vnames, bCold, bJoin, st0) {
     const sts = xaAirLEmit0(
       "l.storex",
       [
-        [sym("imm-type"), "i32"],
+        [sym("imm-type"), mty],
         [sym("var"), nth(0n, bo)],
         [sym("var"), nth(1n, bo)],
         [sym("imm-i"), 1n],
@@ -896,10 +899,10 @@ function xaAirLEmitFfiI32(rtName, wp, base, offv, vnames, bCold, bJoin, st0) {
     const bo = xaAirLEmitFfiBaseOff(nth(1n, gr), nth(2n, gr), nth(3n, gr));
     const wr0 = xaAirLEmit1(
       "ffw",
-      "i32",
+      mty,
       "l.loadx",
       [
-        [sym("imm-type"), "i32"],
+        [sym("imm-type"), mty],
         [sym("var"), nth(0n, bo)],
         [sym("var"), nth(1n, bo)],
         [sym("imm-i"), 1n],
@@ -924,7 +927,7 @@ function xaAirLEmitFfiI32(rtName, wp, base, offv, vnames, bCold, bJoin, st0) {
   }
 }
 
-/** Lower big-endian 64-bit unsigned FFI ops (`rt_ffi_read_u64_be`, `rt_ffi_write_u64_be`) to inline AIR-L with `l.bswap`. */
+/** Lower unsigned 64-bit FFI ops (`rt_ffi_read_u64`, `rt_ffi_read_u64_be`, `rt_ffi_write_u64_be`) to inline AIR-L. */
 // local
 function xaAirLEmitFfiU64Be(rtName, wp, base, offv, vnames, bCold, bJoin, st0) {
   if (al_equal(rtName, "rt_ffi_write_u64_be")) {
@@ -963,6 +966,7 @@ function xaAirLEmitFfiU64Be(rtName, wp, base, offv, vnames, bCold, bJoin, st0) {
     );
     return xaAirLEmitFfiColdJoin(rtName, vnames, bCold, bJoin, stf);
   } else {
+    const beP = al_equal(rtName, "rt_ffi_read_u64_be");
     const gr = xaAirLEmitFfiAddrGuard(wp, base, offv, null, bCold, st0);
     const bo = xaAirLEmitFfiBaseOff(nth(1n, gr), nth(2n, gr), nth(3n, gr));
     const raw0 = xaAirLEmit1(
@@ -978,7 +982,11 @@ function xaAirLEmitFfiU64Be(rtName, wp, base, offv, vnames, bCold, bJoin, st0) {
       ],
       nth(2n, bo)
     );
-    const raw = xaAirLEmit1("ffbs", "i64", "l.bswap", [[sym("var"), head(raw0)]], tail(raw0));
+    const raw = (
+      al_truthy(beP)
+        ? xaAirLEmit1("ffbs", "i64", "l.bswap", [[sym("var"), head(raw0)]], tail(raw0))
+        : raw0
+    );
     const fits = xaAirLEmit1(
       "ffq",
       "b1",
@@ -1013,7 +1021,7 @@ function xaAirLEmitFfiU64Be(rtName, wp, base, offv, vnames, bCold, bJoin, st0) {
 }
 
 /**
- * Lower scalar integer FFI builtins (`ffi-ptr-add`, `ffi-read/write-i64`, `ffi-read-i64-fx`, `ffi-read/write-i32/u32`, `ffi-read/write-u32/u64-be`, `ffi-read/write-u8`) to inline AIR-L fast paths,
+ * Lower scalar integer FFI builtins (`ffi-ptr-add`, `ffi-read/write-i64`, `ffi-read-i64-fx`, `ffi-read-u64`, `ffi-read/write-i32/u32/u16`, `ffi-read/write-u32/u64-be`, `ffi-read/write-u8`) to inline AIR-L fast paths,
  * using `call.rt rt_ffi_*` on edge cases and, for memory accesses, in a Tier-1 sandbox (its entry gate refuses).
  */
 function xaAirLEmitFfiScalar(rtName, vnames, st) {
@@ -1033,13 +1041,17 @@ function xaAirLEmitFfiScalar(rtName, vnames, st) {
   );
   const base = head(bsr);
   const st0 = (al_truthy(ptrAddP) ? tail(bsr) : xaAirLEmitSb2Br(bCold, tail(bsr)));
-  if ((al_equal(rtName, "rt_ffi_read_i32") ||
+  if ((al_equal(rtName, "rt_ffi_read_u16") ||
+    al_equal(rtName, "rt_ffi_write_u16") ||
+    al_equal(rtName, "rt_ffi_read_i32") ||
     al_equal(rtName, "rt_ffi_read_u32") ||
     al_equal(rtName, "rt_ffi_write_i32") ||
     al_equal(rtName, "rt_ffi_read_u32_be") ||
     al_equal(rtName, "rt_ffi_write_u32_be"))) {
     return xaAirLEmitFfiI32(rtName, wp, base, offv, vnames, bCold, bJoin, st0);
-  } else if ((al_equal(rtName, "rt_ffi_read_u64_be") || al_equal(rtName, "rt_ffi_write_u64_be"))) {
+  } else if ((al_equal(rtName, "rt_ffi_read_u64") ||
+    al_equal(rtName, "rt_ffi_read_u64_be") ||
+    al_equal(rtName, "rt_ffi_write_u64_be"))) {
     return xaAirLEmitFfiU64Be(rtName, wp, base, offv, vnames, bCold, bJoin, st0);
   } else if (al_truthy(ptrAddP)) {
     const gr = xaAirLEmitFfiAddrGuard(wp, null, offv, true, bCold, st0);

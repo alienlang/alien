@@ -3004,6 +3004,14 @@ fun xrtMtMlJobs(cfg: Any?): Any? {
             300L
         ),
         xrtCmdJob(
+            "ffi-u16-u64-strict-on-error",
+            "",
+            xrtAlnScript(repo, "tests/multi_target/ffi_u16_u64_strict_on_error_test.aln", null),
+            env,
+            wd,
+            180L
+        ),
+        xrtCmdJob(
             "a64-branch-mulovf-pairing",
             "",
             xrtAlnScript(repo, "tests/multi_target/a64_branch_mulovf_pairing_test.aln", null),
