@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 214 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 215 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -5324,6 +5324,8 @@ func xavA64GcOrrmKill(ks []any, om XaiIntIntMap, wm int64) XaiIntIntMap {
 					return (!((wm & xavBit(alWrap((k - 512)))) == 0))
 				} else if ((k >= 800) && (k < 831)) {
 					return (!((wm & xavBit(alWrap((k - 800)))) == 0))
+				} else if ((k >= 900) && (k < 931)) {
+					return (!((wm & xavBit(alWrap((k - 900)))) == 0))
 				} else if ((k >= 256) && (k < 287)) {
 					return ((!((wm & xavBit(alWrap((k - 256)))) == 0)) || (!((wm & xavBit(v)) == 0)))
 				} else if ((k >= 64) && (k < 95)) {
@@ -5393,24 +5395,46 @@ func xavA64GcOmCallKeep(ks []any, om XaiIntIntMap, acc XaiIntIntMap) XaiIntIntMa
 	}
 }
 
-// Record `cset rd eq/ne` tag-test boolean provenance in `om[750+rd]` (`eq`) or `om[700+rd]` (`ne`) when `st0` holds
-// an active NZCV fixnum test (`cinv == -1`, `cfxm != 0`), clearing `rd`'s own bit from the proven register mask.
+// Record `cset rd eq/ne` tag-test boolean provenance in `om[750+rd]`/`om[700+rd]` (GPRs from `st0[12]`) and
+// `om[900+rd]`/`om[800+rd]` (stack slot from `om[850]`).
 func xavA64GcCsetOm(st0 []any, s1 []any, rd int64, cc any) []any {
-	cfxm := alAt(st0, 12)
-	cinv := alAt(st0, 13)
-	if ((cinv == -1) && (!(cfxm == 0)) && (rd >= 0) && (rd < 31) && stringp(cc)) {
-		fm := (cfxm & (xavBit(rd) ^ -1))
-		if (fm == 0) {
-			return s1
-		} else if (alEqual(cc, "eq") || alEqual(cc, "e")) {
-			return alNarrow[[]any](alPut(s1, 15, alPut(alAt(s1, 15), alWrap((750 + rd)), fm)))
-		} else if alEqual(cc, "ne") {
-			return alNarrow[[]any](alPut(s1, 15, alPut(alAt(s1, 15), alWrap((700 + rd)), fm)))
-		} else {
-			return s1
-		}
-	} else {
+	if (!((rd >= 0) && (rd < 31) && stringp(cc))) {
 		return s1
+	} else {
+		eqP := (alEqual(cc, "eq") || alEqual(cc, "e"))
+		neP := alEqual(cc, "ne")
+		cfxm := alAt(st0, 12)
+		cinv := alAt(st0, 13)
+		fm := func() any { if ((cinv == -1) && (!(cfxm == 0))) { return (cfxm & (xavBit(rd) ^ -1)) }; return 0 }()
+		m0 := alAt(s1, 15)
+		m1 := func() any {
+			if (fm == 0) {
+				return m0
+			} else if alTruthy(eqP) {
+				return alPut(m0, alWrap((750 + rd)), fm)
+			} else if alTruthy(neP) {
+				return alPut(m0, alWrap((700 + rd)), fm)
+			} else {
+				return m0
+			}
+		}()
+		sw := func() any { if alHas(alAt(st0, 15), 850) { return alGet(alAt(st0, 15), 850) }; return 0 }()
+		m2 := func() any {
+			if (!((sw <= -16) && ((sw & 7) == 0))) {
+				return m1
+			} else if alTruthy(eqP) {
+				return alPut(m1, alWrap((900 + rd)), sw)
+			} else if alTruthy(neP) {
+				return alPut(m1, alWrap((800 + rd)), sw)
+			} else {
+				return m1
+			}
+		}()
+		if alEq(m2, m0) {
+			return s1
+		} else {
+			return alNarrow[[]any](alPut(s1, 15, m2))
+		}
 	}
 }
 
@@ -5423,12 +5447,17 @@ func xavA64GcRefineSlotPfix(st []any, w int64) []any {
 	}
 }
 
-// Refine an NZCV stack-slot tag-test (`om[850] == w`) to `pfix` on a matching `bcond` edge (`eq` taken / `ne` fallthrough).
-func xavA64GcBcondSlotPfix(st []any, top AlSym, okP bool) []any {
-	if (alEq(top, alSym("bcond")) && alTruthy(okP) && alHas(alAt(st, 15), 850)) {
-		return xavA64GcRefineSlotPfix(st, alGet(alAt(st, 15), 850))
+// Refine an NZCV (`om[850]`) or `cset eq` (`om[900+br]`) stack-slot tag-test to `pfix` on a matching `bcond`/`cbz`/`cbnz` edge.
+func xavA64GcBcondSlotPfix(st []any, top AlSym, okP bool, br any, takenP bool) []any {
+	s1 := func() any { if (alEq(top, alSym("bcond")) && alTruthy(okP) && alHas(alAt(st, 15), 850)) { return xavA64GcRefineSlotPfix(st, alGet(alAt(st, 15), 850)) }; return st }()
+	if (alTruthy(func() any { if alTruthy(takenP) { return alEq(top, alSym("cbnz")) }; return alEq(top, alSym("cbz")) }()) &&
+		alTruthy(fixnump(br)) &&
+		(br >= 0) &&
+		(br < 31) &&
+		alHas(alAt(s1, 15), alWrap((900 + br)))) {
+		return xavA64GcRefineSlotPfix(s1, alGet(alAt(s1, 15), alWrap((900 + br))))
 	} else {
-		return st
+		return s1
 	}
 }
 
@@ -5458,6 +5487,18 @@ func xavA64GcCmpSlotOm(om XaiIntIntMap, op AlSym, r any, imm any) XaiIntIntMap {
 		(r < 31) &&
 		alHas(om, alWrap((800 + r)))) {
 		return alNarrow[XaiIntIntMap](alPut(om, 850, alGet(om, alWrap((800 + r)))))
+	} else if alHas(om, 850) {
+		return alNarrow[XaiIntIntMap](alDel(om, 850))
+	} else {
+		return om
+	}
+}
+
+// Update NZCV stack-slot tag-test `om[850]` on `(tst-bm rn 0 2)`: bind `om[512+rn]` when aligned `<= -16`, else clear.
+func xavA64GcTstbmSlotOm(om XaiIntIntMap, rn int64) XaiIntIntMap {
+	sw := func() any { if ((rn >= 0) && (rn < 31) && alHas(om, alWrap((512 + rn)))) { return alGet(om, alWrap((512 + rn))) }; return 0 }()
+	if ((sw <= -16) && ((sw & 7) == 0)) {
+		return alNarrow[XaiIntIntMap](alPut(om, 850, sw))
 	} else if alHas(om, 850) {
 		return alNarrow[XaiIntIntMap](alDel(om, 850))
 	} else {

@@ -4646,10 +4646,7 @@ function xavA64GcStepStkStore(ins: readonly unknown[], st: readonly unknown[], b
   }
 }
 
-/**
- * Invalidate ALL stack-slot copy aliases (`om[512..542]`) on any non-FP-tracked memory store (defense-in-depth).
- * Invalidate all stack-slot copy aliases (`om[512+r]`) and slot tag-tests (`om[800+r]`, `om[850]`).
- */
+/** Invalidate all stack-slot copy aliases (`om[512+r]`) and slot tag-tests (`om[800+r]`, `om[850]`, `om[900+r]`). */
 // local
 function xavA64GcOrrmKillAllStk(ks: readonly unknown[], om: XaiIntIntMap): XaiIntIntMap {
   if ((ks === null)) {
@@ -4657,14 +4654,17 @@ function xavA64GcOrrmKillAllStk(ks: readonly unknown[], om: XaiIntIntMap): XaiIn
   } else {
     const k = head(ks);
     return xavA64GcOrrmKillAllStk(tail(ks), (
-      (((k >= 512n) && (k < 543n)) || ((k >= 800n) && (k < 831n)) || (k === 850n))
+      (((k >= 512n) && (k < 543n)) ||
+        ((k >= 800n) && (k < 831n)) ||
+        (k === 850n) ||
+        ((k >= 900n) && (k < 931n)))
         ? mapDel(om, k)
         : om
     ));
   }
 }
 
-/** Invalidate any stack-slot copy alias (`om[512+r]`) or slot tag-test (`om[800+r]`, `om[850]`) overlapping `[lo, hi)`. */
+/** Invalidate any stack-slot copy alias (`om[512+r]`) or slot tag-test (`om[800+r]`, `om[850]`, `om[900+r]`) overlapping `[lo, hi)`. */
 // local
 function xavA64GcOrrmKillStk(ks: readonly unknown[], om: XaiIntIntMap, lo: bigint, hi: bigint): XaiIntIntMap {
   if ((ks === null)) {
@@ -4675,7 +4675,10 @@ function xavA64GcOrrmKillStk(ks: readonly unknown[], om: XaiIntIntMap, lo: bigin
     const hit = (
       (
         (al_bool((k >= 512n)) && al_bool((k < 543n))) ||
-        ((al_bool((k >= 800n)) && al_bool((k < 831n))) || al_bool((k === 850n)))
+        (
+          (al_bool((k >= 800n)) && al_bool((k < 831n))) ||
+          (al_bool((k === 850n)) || (al_bool((k >= 900n)) && al_bool((k < 931n))))
+        )
       ) &&
       (al_bool((w < hi)) && al_bool((al_wrap((w + 8n)) > lo)))
     );
@@ -5069,7 +5072,7 @@ function xavA64GcStepGprAlu(ins: readonly unknown[], st0: readonly unknown[]): r
     const wm = (xavA64GprWriteMask(ins) & 1073741823n);
     if ((wm === 0n)) {
       if (((al_at(st0, 13n) < 0n) && (!(al_at(st0, 12n) === 0n)))) {
-        return xavA64GcMk(al_at(st0, 0n), al_at(st0, 1n), al_at(st0, 2n), al_at(st0, 3n), rr, nfx, am, al_at(st0, 7n), al_at(st0, 8n), cs, al_at(st0, 10n), al_at(st0, 11n), 0n, -2n, pfix, om);
+        return xavA64GcMk(al_at(st0, 0n), al_at(st0, 1n), al_at(st0, 2n), al_at(st0, 3n), rr, nfx, am, al_at(st0, 7n), al_at(st0, 8n), cs, al_at(st0, 10n), al_at(st0, 11n), 0n, -2n, pfix, mapDel(om, 850n));
       } else {
         return st0;
       }
@@ -5522,7 +5525,7 @@ function xavA64GcStepInst(ins: readonly unknown[], st: readonly unknown[], metaN
     al_equal(xavI3(ins), 31n))) {
     return [true, xavA64GcMk(al_wrap((al_at(st0, 0n) + al_wrap((8n * xavI4(ins))))), null, 0n, -1n, rr, nfx, am, vn, new Map(), cs, 0n, new Map(), 0n, -2n, pf, om), ""];
   } else if ((al_eq(op, sym("mov-rr")) && al_equal(xavI1(ins), 29n) && al_equal(xavI2(ins), 31n))) {
-    return [true, xavA64GcMk(al_at(st0, 0n), true, al_at(st0, 0n), -1n, rr, nfx, am, vn, al_at(st0, 8n), cs, al_at(st0, 10n), al_at(st0, 11n), 0n, -2n, pf, om), ""];
+    return [true, xavA64GcMk(al_at(st0, 0n), true, al_at(st0, 0n), -1n, rr, nfx, am, vn, al_at(st0, 8n), cs, al_at(st0, 10n), al_at(st0, 11n), 0n, -2n, pf, xavA64GcOrrmKillAllStk(mapKeys(om), om)), ""];
   } else if ((al_eq(op, sym("mov-rr")) && al_equal(xavI1(ins), 31n) && al_equal(xavI2(ins), 29n))) {
     return [true, xavA64GcMk(al_at(st0, 2n), al_at(st0, 1n), al_at(st0, 2n), al_at(st0, 3n), rr, nfx, am, vn, al_at(st0, 8n), cs, al_at(st0, 10n), al_at(st0, 11n), 0n, -2n, pf, om), ""];
   } else if ((al_eq(op, sym("sub-i")) && al_equal(xavI1(ins), 31n) && al_equal(xavI2(ins), 31n))) {
@@ -5545,7 +5548,7 @@ function xavA64GcStepInst(ins: readonly unknown[], st: readonly unknown[], metaN
     al_equal(xavI3(ins), 2n))) {
     const rn = xavI1(ins);
     const fm = (((rn >= 0n) && (rn < 31n)) ? (xavBit(rn) | al_map_get_or(om, rn, 0n)) : 0n);
-    const om1 = mapDel(mapDel(mapDel(om, 131n), 640n), 850n);
+    const om1 = xavA64GcTstbmSlotOm(mapDel(mapDel(om, 131n), 640n), rn);
     return [true, xavA64GcMk(al_at(st0, 0n), al_at(st0, 1n), al_at(st0, 2n), al_at(st0, 3n), rr, nfx, am, vn, al_at(st0, 8n), cs, al_at(st0, 10n), al_at(st0, 11n), fm, -1n, pf, om1), ""];
   } else if ((al_eq(op, sym("cmp-i")) &&
     al_truthy(fixnump(xavI1(ins))) &&
@@ -5932,7 +5935,9 @@ function xavA64GcWl(wl: readonly unknown[], inM: ReadonlyMap<unknown, unknown>, 
           true
         ),
         top,
-        eqP
+        eqP,
+        xavI1(lastIns),
+        true
       );
       const stF = xavA64GcBcondSlotPfix(
         xavA64GcFxvBcond(
@@ -5945,7 +5950,9 @@ function xavA64GcWl(wl: readonly unknown[], inM: ReadonlyMap<unknown, unknown>, 
           null
         ),
         top,
-        neP
+        neP,
+        xavI1(lastIns),
+        null
       );
       const [w1, m1] = ((ti >= 0n) ? xavA64GcPush(ti, stT, rest, inM) : [rest, inM]);
       const [w2, m2] = ((al_wrap((bi + 1n)) < al_len(bmap)) ? xavA64GcPush(al_wrap((bi + 1n)), stF, w1, m1) : [w1, m1]);

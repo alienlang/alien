@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 214 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 215 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -5063,7 +5063,7 @@ pub fn xav_a64_gc_orrm_kill(ks: Vec<Val>, om: XaiIntIntMap, wm: i64) -> XaiIntIn
                     ((v >= 10) && ((v <= 40) && (!((wm & xav_bit(al_wrap((v - 10)))) == 0)))) ||
                     ((v >= 50) && ((v <= 80) && (!((wm & xav_bit(al_wrap((v - 50)))) == 0))))
                 )
-            ) } else { (if (k == 640) { ((!((wm & xav_bit((v >> 5))) == 0)) || (!((wm & xav_bit((v & 31))) == 0))) } else { (if ((k >= 512) && (k < 543)) { (!((wm & xav_bit(al_wrap((k - 512)))) == 0)) } else { (if ((k >= 800) && (k < 831)) { (!((wm & xav_bit(al_wrap((k - 800)))) == 0)) } else { (if ((k >= 256) && (k < 287)) { ((!((wm & xav_bit(al_wrap((k - 256)))) == 0)) || (!((wm & xav_bit(v)) == 0))) } else { (if ((k >= 64) && (k < 95)) { (!((wm & xav_bit(al_wrap((k - 64)))) == 0)) } else { (if ((k == 130) || (k == 132)) { (!((wm & xav_bit(v)) == 0)) } else { (if ((k >= 0) && (k < 31)) { ((!((wm & xav_bit(k)) == 0)) || (!((wm & v) == 0))) } else { None }) }) }) }) }) }) }) });
+            ) } else { (if (k == 640) { ((!((wm & xav_bit((v >> 5))) == 0)) || (!((wm & xav_bit((v & 31))) == 0))) } else { (if ((k >= 512) && (k < 543)) { (!((wm & xav_bit(al_wrap((k - 512)))) == 0)) } else { (if ((k >= 800) && (k < 831)) { (!((wm & xav_bit(al_wrap((k - 800)))) == 0)) } else { (if ((k >= 900) && (k < 931)) { (!((wm & xav_bit(al_wrap((k - 900)))) == 0)) } else { (if ((k >= 256) && (k < 287)) { ((!((wm & xav_bit(al_wrap((k - 256)))) == 0)) || (!((wm & xav_bit(v)) == 0))) } else { (if ((k >= 64) && (k < 95)) { (!((wm & xav_bit(al_wrap((k - 64)))) == 0)) } else { (if ((k == 130) || (k == 132)) { (!((wm & xav_bit(v)) == 0)) } else { (if ((k >= 0) && (k < 31)) { ((!((wm & xav_bit(k)) == 0)) || (!((wm & v) == 0))) } else { None }) }) }) }) }) }) }) }) });
             xav_a64_gc_orrm_kill(tail(ks), (if al_truthy(&(hit)) { map_del(om, k) } else { om }), wm)
         }
     }
@@ -5108,24 +5108,26 @@ pub fn xav_a64_gc_om_call_keep(ks: Vec<Val>, om: XaiIntIntMap, acc: XaiIntIntMap
     }
 }
 
-/// Record `cset rd eq/ne` tag-test boolean provenance in `om[750+rd]` (`eq`) or `om[700+rd]` (`ne`) when `st0` holds
-/// an active NZCV fixnum test (`cinv == -1`, `cfxm != 0`), clearing `rd`'s own bit from the proven register mask.
+/// Record `cset rd eq/ne` tag-test boolean provenance in `om[750+rd]`/`om[700+rd]` (GPRs from `st0[12]`) and
+/// `om[900+rd]`/`om[800+rd]` (stack slot from `om[850]`).
 pub fn xav_a64_gc_cset_om(st0: Vec<Val>, s1: Vec<Val>, rd: i64, cc: Val) -> Vec<Val> {
-    let cfxm = al_at(st0, 12);
-    let cinv = al_at(st0, 13);
-    if ((cinv == -1) && (!(cfxm == 0)) && (rd >= 0) && (rd < 31) && stringp(cc)) {
-        let fm = (cfxm & (xav_bit(rd) ^ -1));
-        if (fm == 0) {
-            s1
-        } else if ((cc == "eq") || (cc == "e")) {
-            map_put(s1, 15, map_put(al_at(s1, 15), al_wrap((750 + rd)), fm))
-        } else if (cc == "ne") {
-            map_put(s1, 15, map_put(al_at(s1, 15), al_wrap((700 + rd)), fm))
-        } else {
-            s1
-        }
-    } else {
+    if (!((rd >= 0) && (rd < 31) && stringp(cc))) {
         s1
+    } else {
+        let eq_p = ((cc == "eq") || (cc == "e"));
+        let ne_p = (cc == "ne");
+        let cfxm = al_at(st0, 12);
+        let cinv = al_at(st0, 13);
+        let fm = (if ((cinv == -1) && (!(cfxm == 0))) { (cfxm & (xav_bit(rd) ^ -1)) } else { 0 });
+        let m0 = al_at(s1, 15);
+        let m1 = (if (fm == 0) { m0 } else { (if al_truthy(&(eq_p)) { map_put(m0, al_wrap((750 + rd)), fm) } else { (if al_truthy(&(ne_p)) { map_put(m0, al_wrap((700 + rd)), fm) } else { m0 }) }) });
+        let sw = (if (al_at(st0, 15)).contains_key(850) { (al_at(st0, 15)).get(850) } else { 0 });
+        let m2 = (if (!((sw <= -16) && ((sw & 7) == 0))) { m1 } else { (if al_truthy(&(eq_p)) { map_put(m1, al_wrap((900 + rd)), sw) } else { (if al_truthy(&(ne_p)) { map_put(m1, al_wrap((800 + rd)), sw) } else { m1 }) }) });
+        if al_eq(m2, m0) {
+            s1
+        } else {
+            map_put(s1, 15, m2)
+        }
     }
 }
 
@@ -5138,12 +5140,21 @@ pub fn xav_a64_gc_refine_slot_pfix(st: Vec<Val>, w: i64) -> Vec<Val> {
     }
 }
 
-/// Refine an NZCV stack-slot tag-test (`om[850] == w`) to `pfix` on a matching `bcond` edge (`eq` taken / `ne` fallthrough).
-pub fn xav_a64_gc_bcond_slot_pfix(st: Vec<Val>, top: Symbol, ok_p: bool) -> Vec<Val> {
-    if (al_eq(top, sym("bcond")) && al_truthy(&(ok_p)) && (al_at(st, 15)).contains_key(850)) {
+/// Refine an NZCV (`om[850]`) or `cset eq` (`om[900+br]`) stack-slot tag-test to `pfix` on a matching `bcond`/`cbz`/`cbnz` edge.
+pub fn xav_a64_gc_bcond_slot_pfix(st: Vec<Val>, top: Symbol, ok_p: bool, br: Val, taken_p: bool) -> Vec<Val> {
+    let s1 = if (al_eq(top, sym("bcond")) && al_truthy(&(ok_p)) && (al_at(st, 15)).contains_key(850)) {
         xav_a64_gc_refine_slot_pfix(st, (al_at(st, 15)).get(850))
     } else {
         st
+    };
+    if (al_truthy(&((if al_truthy(&(taken_p)) { al_eq(top, sym("cbnz")) } else { al_eq(top, sym("cbz")) }))) &&
+        al_truthy(&(fixnump(br))) &&
+        (br >= 0) &&
+        (br < 31) &&
+        (al_at(s1, 15)).contains_key(al_wrap((900 + br)))) {
+        xav_a64_gc_refine_slot_pfix(s1, (al_at(s1, 15)).get(al_wrap((900 + br))))
+    } else {
+        s1
     }
 }
 
@@ -5177,6 +5188,22 @@ pub fn xav_a64_gc_cmp_slot_om(om: XaiIntIntMap, op: Symbol, r: Val, imm: Val) ->
         (r < 31) &&
         om.contains_key(al_wrap((800 + r)))) {
         map_put(om, 850, om.get(al_wrap((800 + r))))
+    } else if om.contains_key(850) {
+        map_del(om, 850)
+    } else {
+        om
+    }
+}
+
+/// Update NZCV stack-slot tag-test `om[850]` on `(tst-bm rn 0 2)`: bind `om[512+rn]` when aligned `<= -16`, else clear.
+pub fn xav_a64_gc_tstbm_slot_om(om: XaiIntIntMap, rn: i64) -> XaiIntIntMap {
+    let sw = if ((rn >= 0) && (rn < 31) && om.contains_key(al_wrap((512 + rn)))) {
+        om.get(al_wrap((512 + rn)))
+    } else {
+        0
+    };
+    if ((sw <= -16) && ((sw & 7) == 0)) {
+        map_put(om, 850, sw)
     } else if om.contains_key(850) {
         map_del(om, 850)
     } else {
