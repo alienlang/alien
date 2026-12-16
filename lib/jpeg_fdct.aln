@@ -490,7 +490,9 @@
   (def pack-r5-enc-extra! ((hu8 u8-vec) (tab !u8-vec)) -> u8-vec
     (pack-dc-ehuf64! hu8 1024 1920 0
       (pack-dc-ehuf64! hu8 0 1792 0
-        (pack-ac-ehuf64! hu8 3072 16384 0 (pack-ac-ehuf64! hu8 2048 14336 0 (pack-ac-nbv! 1 tab))))))
+        (pack-ac-ehuf64! hu8 3072 16384 0
+          (pack-ac-ehuf64! hu8 2048 14336 0
+            (pack-ac-nbv! 1 (u8-vec-set-u32 (u8-vec-set-u32 tab 6144 0) 10240 0)))))))
 
   ;; Builds 18432-byte R5 flt=15 encoder table [qms_y/c | zz/nzz | htab(4096B) | nb_val(8192B) | ehuf_ac64(4096B)].
   (def build-r5-enc-tab-u8 ((q0 i64-vec) (q1 i64-vec) (ncomp i64) (zz i64-vec) (hu8 u8-vec)) -> u8-vec
