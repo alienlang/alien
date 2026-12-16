@@ -22,20 +22,20 @@
 
 ;; Name of the dyn nominal a raw type denotes (`| dyn:t|`, `(| dyn:t| E ...)` or the `(struct | dyn:t|)` reference
 ;; alias expansion writes for `(type A (dyn T))`), or nil.
-(def xa-trdyn-ty-name (ty)
+(def- xa-trdyn-ty-name (ty)
   (let* ((u (xa-trdyn-unref ty))
          (h (cond ((symbolp u) u) ((and (pairp u) (symbolp (car u))) (car u)) (t nil))))
     (if (and h (xa-trdyn-name-p (string-downcase (str h)))) (string-downcase (str h)) nil)))
 
 ;; Strips the `(struct X)` reference alias expansion wraps around a dyn nominal `X`, so an alias of a dyn type
 ;; dispatches, packs and stays opaque exactly as the spelled `(dyn T)`; any other type is returned unchanged.
-(def xa-trdyn-unref (ty)
+(def- xa-trdyn-unref (ty)
   (if (and (xa-tr-struct-ref-p ty) (xa-trdyn-name-p (string-downcase (str (nth 1 ty))))) (nth 1 ty) ty))
 
 ;; Trait of a dyn nominal name (`xa-trdyn-nom-name` inverted): after `" dyn:"`, a `|<len>:` prefix gives the trait's
 ;; byte length; otherwise the trait runs up to an optional `|(...)` binding suffix (a plain trait name holds no `|(`,
 ;; and a binding list always starts with `(`).
-(def xa-trdyn-name-trait (nm)
+(def- xa-trdyn-name-trait (nm)
   (if (and (> (len nm) 6) (equal (at nm 5) 124))
     (let* ((c (string-find nm ":" 6))
            (n (if (> c 6) (xa-tr-k-num nm 6 c 0) -1))
@@ -54,14 +54,14 @@
 
 ;; `xa-trdyn-spec-parse` with every binding's type expanded through the unit's type aliases, so a binding names
 ;; one nominal however the alias is spelled.
-(def xa-trdyn-spec-parse-x (spec ctx)
+(def- xa-trdyn-spec-parse-x (spec ctx)
   (let* ((p (xa-trdyn-spec-parse spec))
          (_b (xa-trdyn-chk-no-borrow (list (nth 2 p)))))
     (list (nth 0 p) (nth 1 p) (xa-trdyn-exp-binds (nth 2 p) ctx nil))))
 
 ;; Fails on a read-only borrow type anywhere inside a dyn spec's bindings (Wave-T18C allows `&` only at the top
 ;; level of a `def` parameter; a binding would otherwise erase it into the nominal's name).
-(def xa-trdyn-chk-no-borrow (stk)
+(def- xa-trdyn-chk-no-borrow (stk)
   (cond
     ((null stk) t)
     ((xa-bor-type-p (car stk)) (error (xa-bor-pos-msg)))
@@ -69,11 +69,11 @@
     (t (xa-trdyn-chk-no-borrow (cdr stk)))))
 
 ;; Alias-expanded `(name . type)` bindings.
-(def xa-trdyn-exp-binds (bs ctx acc)
+(def- xa-trdyn-exp-binds (bs ctx acc)
   (if (null bs) (reverse acc) (xa-trdyn-exp-binds (cdr bs) ctx (cons (cons (car (car bs)) (xa-tr-exp-ty (cdr (car bs)) nil ctx)) acc))))
 
 ;; Argument walk of `xa-trdyn-spec-parse`: `(= (A) Ty)` entries are bindings, everything else an effect argument.
-(def xa-trdyn-spec-args (xs tlow effs binds)
+(def- xa-trdyn-spec-args (xs tlow effs binds)
   (cond
     ((null xs) (list tlow (reverse effs) (reverse binds)))
     ((xa-trmp-eq-con-p (car xs))
@@ -89,26 +89,26 @@
     (t (error (cat "Type error: invalid argument " (cat (format-sexp (car xs)) (cat " of (dyn " (cat tlow ")"))))))))
 
 ;; Tests whether a raw effect argument names `!dyn`.
-(def xa-trdyn-has-dyn-p (x)
+(def- xa-trdyn-has-dyn-p (x)
   (xa-str-in-list-p "!dyn" (xa-tref-norm x nil)))
 
 ;; Normal-form effect sets of a spec's effect arguments, padded with pure sets to the trait's arity.
-(def xa-trdyn-spec-sets (effs n tdisp acc)
+(def- xa-trdyn-spec-sets (effs n tdisp acc)
   (cond
     ((null effs) (xa-tref-pad (reverse acc) n nil))
     ((xa-trdyn-has-dyn-p (car effs)) (error (cat "Type error: !dyn is not an effect argument of (dyn " (cat tdisp ")"))))
     (t (xa-trdyn-spec-sets (cdr effs) n tdisp (cons (xa-tref-norm (car effs) nil) acc)))))
 
 ;; Canonical text of a binding list, sorted by associated type name (the struct-name suffix).
-(def xa-trdyn-binds-key (binds)
+(def- xa-trdyn-binds-key (binds)
   (if (null binds) "" (cat "|" (string-downcase (format-sexp (xa-trdyn-sort-binds binds nil))))))
 
 ;; Sorts `(name . type)` bindings by name.
-(def xa-trdyn-sort-binds (bs acc)
+(def- xa-trdyn-sort-binds (bs acc)
   (if (null bs) acc (xa-trdyn-sort-binds (cdr bs) (xa-trdyn-ins-bind (car bs) acc nil))))
 
 ;; Inserts one binding into a name-sorted list.
-(def xa-trdyn-ins-bind (b xs acc)
+(def- xa-trdyn-ins-bind (b xs acc)
   (cond
     ((null xs) (xa-obj-wasm-bs acc (list b)))
     ((xa-tref-str-lt (car b) (car (car xs))) (xa-obj-wasm-bs acc (cons b xs)))
@@ -125,15 +125,15 @@
 
 ;; Tests whether a trait name keeps the readable nominal spelling `xa-trdyn-name-trait` splits back at the first
 ;; `|(`: non-empty, not `|`-led and holding no `|(` (`a|b` qualifies, `a|(b` does not).
-(def xa-trdyn-plain-trait-p (tlow)
+(def- xa-trdyn-plain-trait-p (tlow)
   (and (> (len tlow) 0) (not (equal (at tlow 0) 124)) (< (string-find tlow "|(" 0) 0)))
 
 ;; The nominal type of a struct name at effect arguments (rendered sets, or bare variable symbols).
-(def xa-trdyn-nom-type (nm args)
+(def- xa-trdyn-nom-type (nm args)
   (if (null args) (sym nm) (cons (sym nm) args)))
 
 ;; Rendered clauses of a list of normal-form sets.
-(def xa-trdyn-render-all (sets acc)
+(def- xa-trdyn-render-all (sets acc)
   (if (null sets) (reverse acc) (xa-trdyn-render-all (cdr sets) (cons (xa-tr-stub-caps (car sets)) acc))))
 
 ;;; ---- object safety and slot order (Sections 4.2, 4.3) -----------------------------------
@@ -144,7 +144,7 @@
   (xa-trdyn-order-loop (list tlow) ctx nil nil 0))
 
 ;; Explicit-stack walk of `xa-trdyn-slot-order` (supertraits pushed in reverse so the first is visited next).
-(def xa-trdyn-order-loop (stk ctx seen acc n)
+(def- xa-trdyn-order-loop (stk ctx seen acc n)
   (cond
     ((or (null stk) (> n (xa-tr-super-cap))) (reverse acc))
     ((xa-sb-has-p (car stk) seen) (xa-trdyn-order-loop (cdr stk) ctx seen acc (+ n 1)))
@@ -158,11 +158,11 @@
   (if (null recs) acc (xa-trdyn-push-ms tlow (cdr recs) (cons (cons tlow (car recs)) acc))))
 
 ;; Fails with the object-safety diagnostic of Section 4.2.
-(def xa-trdyn-unsafe (tdisp why)
+(def- xa-trdyn-unsafe (tdisp why)
   (error (cat "Trait error: trait " (cat tdisp (cat " is not object safe: " why)))))
 
 ;; Tests whether a type mentions the symbol named `tp` at any depth.
-(def xa-trdyn-mentions-p (stk tp)
+(def- xa-trdyn-mentions-p (stk tp)
   (cond
     ((null stk) nil)
     ((pairp (car stk)) (xa-trdyn-mentions-p (cons (car (car stk)) (cons (cdr (car stk)) (cdr stk))) tp))
@@ -170,7 +170,7 @@
     (t (xa-trdyn-mentions-p (cdr stk) tp))))
 
 ;; Tests whether a type mentions a dyn nominal (`| dyn:t|`) at any depth.
-(def xa-trdyn-has-nom-p (stk)
+(def- xa-trdyn-has-nom-p (stk)
   (cond
     ((null stk) nil)
     ((pairp (car stk)) (xa-trdyn-has-nom-p (cons (car (car stk)) (cons (cdr (car stk)) (cdr stk)))))
@@ -202,27 +202,27 @@
          (xa-trdyn-unsafe tdisp (cat "supertrait " (cat (xa-tr-trait-disp (car ss) ctx) " is not object safe"))))))))
 
 ;; Object safety of a supertrait as a boolean: one type parameter and every method passing O2 and O3.
-(def xa-trdyn-safe-try (tlow binds ctx d)
+(def- xa-trdyn-safe-try (tlow binds ctx d)
   (let* ((trec (xa-trmp-trec tlow ctx))
          (tps (xa-trmp-trec-tps trec)))
     (and trec (equal (xa-list-len tps) 1) (xa-trdyn-methods-ok-p (nth 2 trec) (car tps) binds tlow ctx))))
 
 ;; Boolean form of the O2 / O3 method checks.
-(def xa-trdyn-methods-ok-p (recs tp binds tlow ctx)
+(def- xa-trdyn-methods-ok-p (recs tp binds tlow ctx)
   (cond
     ((null recs) t)
     ((null (xa-trdyn-method-why (car recs) tp binds tlow ctx)) (xa-trdyn-methods-ok-p (cdr recs) tp binds tlow ctx))
     (t nil)))
 
 ;; O2 / O3 with the Section 4.2 reason for each method of a trait.
-(def xa-trdyn-chk-methods (recs tp binds tlow tdisp ctx)
+(def- xa-trdyn-chk-methods (recs tp binds tlow tdisp ctx)
   (if (null recs)
     t
     (let ((why (xa-trdyn-method-why (car recs) tp binds tlow ctx)))
       (if (null why) (xa-trdyn-chk-methods (cdr recs) tp binds tlow tdisp ctx) (xa-trdyn-unsafe tdisp why)))))
 
 ;; Reason one method breaks O2 or O3, or nil.
-(def xa-trdyn-method-why (r tp binds tlow ctx)
+(def- xa-trdyn-method-why (r tp binds tlow ctx)
   (let* ((ps (nth 2 r))
          (p0 (if (pairp ps) (cdr (car ps)) nil)))
     (cond
@@ -233,7 +233,7 @@
       (t nil))))
 
 ;; Substitutes bound associated type projections `(A self)` in one type (unbound ones are left for the check).
-(def xa-trdyn-bind-ty (ty binds tp)
+(def- xa-trdyn-bind-ty (ty binds tp)
   (cond
     ((null binds) ty)
     ((and (pairp ty) (symbolp (car ty)) (not (null (car ty))) (pairp (cdr ty)) (null (cdr (cdr ty)))
@@ -244,15 +244,15 @@
     (t ty)))
 
 ;; Indirection keeping `xa-trdyn-bind-ty` free of non-tail direct self-recursion.
-(def xa-trdyn-bind-ty1 (ty binds tp)
+(def- xa-trdyn-bind-ty1 (ty binds tp)
   (xa-trdyn-bind-ty ty binds tp))
 
 ;; Substitutes bindings in each type of a list.
-(def xa-trdyn-bind-tys (tys binds tp acc)
+(def- xa-trdyn-bind-tys (tys binds tp acc)
   (if (null tys) (reverse acc) (xa-trdyn-bind-tys (cdr tys) binds tp (cons (xa-trdyn-bind-ty (car tys) binds tp) acc))))
 
 ;; The binding of one associated type name, or nil.
-(def xa-trdyn-bind-of (nm binds)
+(def- xa-trdyn-bind-of (nm binds)
   (cond
     ((null binds) nil)
     ((equal (xa-tr-base-name (car (car binds))) nm) (car binds))
@@ -260,7 +260,7 @@
 
 ;; First associated type projection over Self that a slot-order method uses and the spec leaves unbound, as
 ;; `(assoc . method)`, or nil.
-(def xa-trdyn-unbound-assoc (order binds ctx)
+(def- xa-trdyn-unbound-assoc (order binds ctx)
   (cond
     ((null order) nil)
     (t
@@ -271,7 +271,7 @@
        (if hit (cons hit (nth 1 r)) (xa-trdyn-unbound-assoc (cdr order) binds ctx))))))
 
 ;; First projection `(A self)` in a type list naming a declared associated type with no binding, or nil.
-(def xa-trdyn-proj-in (stk tp assocs binds)
+(def- xa-trdyn-proj-in (stk tp assocs binds)
   (cond
     ((null stk) nil)
     ((null (pairp (car stk))) (xa-trdyn-proj-in (cdr stk) tp assocs binds))
@@ -284,7 +284,7 @@
     (t (xa-trdyn-proj-in (xa-trdyn-push-elems (car stk) (cdr stk)) tp assocs binds))))
 
 ;; Tests whether an associated type name is declared by a trait record's assoc list.
-(def xa-trdyn-assoc-declared-p (nm assocs)
+(def- xa-trdyn-assoc-declared-p (nm assocs)
   (cond
     ((null assocs) nil)
     ((equal (xa-tr-base-name (car (car assocs))) nm) t)
@@ -293,7 +293,7 @@
 ;;; ---- Pass A: dyn metadata structs and type rewriting (Sections 2.5.0, 4.3) ------------------
 
 ;; Tags every element of `xs` with walk mode `mode` onto stack `acc` (preserving order via reverse).
-(def xa-trdyn-tag-mode (xs mode acc)
+(def- xa-trdyn-tag-mode (xs mode acc)
   (cond
     ((pairp xs)
      (xa-trdyn-tag-mode (cdr xs) mode (cons (cons (car xs) mode) acc)))
@@ -301,13 +301,13 @@
     (t (reverse (cons (cons xs mode) acc)))))
 
 ;; Prepends `(el . mode)` for every element of proper list `xs` (or car/cdr for dotted pair) onto `rem`.
-(def xa-trdyn-push-mode (xs mode rem)
+(def- xa-trdyn-push-mode (xs mode rem)
   (if (xa-asm-proper-list-p xs)
     (xa-append-fast (xa-trdyn-tag-mode xs mode nil) rem)
     (cons (cons (car xs) mode) (cons (cons (cdr xs) mode) rem))))
 
 ;; Pushes typed parameter entries `((x T [pred...]) x ...)` onto the collect worklist (`T` as `'ty`, preds as `'expr`).
-(def xa-trdyn-col-params (ps rem)
+(def- xa-trdyn-col-params (ps rem)
   (if (not (pairp ps))
     rem
     (let* ((p (car ps))
@@ -318,7 +318,7 @@
 
 ;; Pushes `let`/`let*`/`par-let` bindings onto the collect worklist (plain `(v rhs)` walks only `rhs` as `'expr`,
 ;; typed `((v T [pred...]) rhs)` walks `T` as `'ty` and preds/`rhs` as `'expr`).
-(def xa-trdyn-col-bnds (bs rem)
+(def- xa-trdyn-col-bnds (bs rem)
   (if (not (pairp bs))
     rem
     (let* ((b (car bs))
@@ -332,7 +332,7 @@
       (xa-trdyn-col-bnds (cdr bs) r1))))
 
 ;; Pushes `if-some`/`when-some` binding spec (single `(v e)` / `((v T) e)` or list of bindings) onto `rem`.
-(def xa-trdyn-col-some (spec rem)
+(def- xa-trdyn-col-some (spec rem)
   (cond
     ((not (pairp spec)) rem)
     ((symbolp (car spec)) (xa-trdyn-col-bnds (list spec) rem))
@@ -343,17 +343,17 @@
     (t (xa-trdyn-col-bnds spec rem))))
 
 ;; Pushes `[-> ret] body...` tail of `def`/`lambda` onto `rem` (`ret` as `'ty`, rest as `'expr`).
-(def xa-trdyn-col-sig-tail (xs rem)
+(def- xa-trdyn-col-sig-tail (xs rem)
   (if (and (pairp xs) (symbolp (car xs)) (not (null (car xs))) (equal (str (car xs)) "->") (pairp (cdr xs)))
     (cons (cons (nth 1 xs) 'ty) (xa-trdyn-push-mode (cdr (cdr xs)) 'expr rem))
     (xa-trdyn-push-mode xs 'expr rem)))
 
 ;; Indirection keeping `xa-trdyn-col-sfields` free of non-tail direct self-recursion on wrapped field lists.
-(def xa-trdyn-col-sfields1 (fs rem)
+(def- xa-trdyn-col-sfields1 (fs rem)
   (xa-trdyn-col-sfields fs rem))
 
 ;; Pushes `struct`/`defstruct` or `data`-variant field specs onto `rem` (`T` as `'ty`, preds as `'expr`).
-(def xa-trdyn-col-sfields (fs rem)
+(def- xa-trdyn-col-sfields (fs rem)
   (if (not (pairp fs))
     rem
     (let* ((f (car fs))
@@ -365,21 +365,21 @@
       (xa-trdyn-col-sfields (cdr fs) r1))))
 
 ;; Pushes `data` variant specs `(V field...)` onto `rem`.
-(def xa-trdyn-col-dvars (vs rem)
+(def- xa-trdyn-col-dvars (vs rem)
   (if (not (pairp vs))
     rem
     (let ((v (car vs)))
       (xa-trdyn-col-dvars (cdr vs) (if (pairp v) (xa-trdyn-col-sfields (cdr v) rem) rem)))))
 
 ;; Pushes `case` clause bodies onto `rem`, skipping every clause's literal datum key head.
-(def xa-trdyn-col-case-cls (cls rem)
+(def- xa-trdyn-col-case-cls (cls rem)
   (if (not (pairp cls))
     rem
     (let ((cl (car cls)))
       (xa-trdyn-col-case-cls (cdr cls) (if (pairp cl) (xa-trdyn-push-mode (cdr cl) 'expr rem) rem)))))
 
 ;; Pushes `match` (`recv-p` nil) or `recv-match` (`recv-p` t) clauses onto `rem`.
-(def xa-trdyn-col-mcls (cls recv-p rem)
+(def- xa-trdyn-col-mcls (cls recv-p rem)
   (if (not (pairp cls))
     rem
     (let* ((cl (car cls))
@@ -393,7 +393,7 @@
       (xa-trdyn-col-mcls (cdr cls) recv-p r1))))
 
 ;; Pushes `(record ...)` pattern field items onto `rem` (defaults as `'expr`, sub-patterns as `'pat`).
-(def xa-trdyn-col-rec-items (its rem)
+(def- xa-trdyn-col-rec-items (its rem)
   (if (not (pairp its))
     rem
     (let* ((it (car its))
@@ -408,7 +408,7 @@
       (xa-trdyn-col-rec-items (cdr its) r1))))
 
 ;; Pushes `impl` body entries onto `rem`: `(:type A T)` walks `T` as `'ty`, method definitions as `'expr`.
-(def xa-trdyn-col-impl (es rem)
+(def- xa-trdyn-col-impl (es rem)
   (if (not (pairp es))
     rem
     (let* ((e (car es))
@@ -418,7 +418,7 @@
       (xa-trdyn-col-impl (cdr es) r1))))
 
 ;; Dispatches one expression/form node `x` for `xa-trdyn-collect-m` in `'expr` mode.
-(def xa-trdyn-col-expr-step (x rem acc ctx)
+(def- xa-trdyn-col-expr-step (x rem acc ctx)
   (if (not (and (symbolp (car x)) (not (null (car x)))))
     (xa-trdyn-collect-m (xa-trdyn-push-mode x 'expr rem) acc ctx)
     (let ((hn (string-downcase (str (car x))))
@@ -473,7 +473,7 @@
 ;; Mode-tagged collector of dyn specs: `'ty` recognizes `(dyn spec)` types, `'pat` walks pattern type/default slots,
 ;; and `'expr` walks declarations/expressions without treating local `(dyn ...)` calls, `let` bindings, or `case`
 ;; datum lists as dyn types.
-(def xa-trdyn-collect-m (stk acc ctx)
+(def- xa-trdyn-collect-m (stk acc ctx)
   (if (null stk)
     acc
     (let* ((it (car stk))
@@ -508,12 +508,12 @@
   (xa-trdyn-collect-m (xa-trdyn-tag-mode stk 'expr nil) acc ctx))
 
 ;; Every dyn spec written inside a list of pure type expressions (e.g. trait record signatures).
-(def xa-trdyn-collect-ty (stk acc ctx)
+(def- xa-trdyn-collect-ty (stk acc ctx)
   (xa-trdyn-collect-m (xa-trdyn-tag-mode stk 'ty nil) acc ctx))
 
 ;; Tests whether a form is a `(dyn spec)` type: the spec names a declared or seeded trait (with `ctx` the symbol
 ;; `all`, any spec). A list headed by a variable named `dyn`, such as the binding `(dyn (if ...))`, names none.
-(def xa-trdyn-dyn-ty-p (x ctx)
+(def- xa-trdyn-dyn-ty-p (x ctx)
   (and (xa-trdyn-head-p x "dyn") (pairp (cdr x)) (null (cdr (cdr x)))
     (or (eq ctx 'all)
       (let ((sp (nth 1 x)))
@@ -529,16 +529,16 @@
 
 ;; Tests whether a form is a one-operand `quasiquote` template: its body is data, and only its depth-0 `,` and `,@`
 ;; holes are code, so a macro emitting `(pack-dyn Trait ,e)` names no trait of the unit that defines the macro.
-(def xa-trdyn-qq-form-p (x)
+(def- xa-trdyn-qq-form-p (x)
   (and (xa-trdyn-head-p x "quasiquote") (pairp (cdr x)) (null (cdr (cdr x)))))
 
 ;; Pushes the depth-0 hole expressions of a `quasiquote` template onto a walk stack (the template itself is data).
-(def xa-trdyn-qq-holes (x rest)
+(def- xa-trdyn-qq-holes (x rest)
   (xa-append-fast (xa-chk-push-qq-unq-raw (list (cons (nth 1 x) 0)) nil) rest))
 
 ;; Pushes the elements of a list onto a walk stack (a list's tail is never itself treated as a form, so
 ;; `(f x dyn (g))` names no dyn type); a dotted tail is pushed as one item.
-(def xa-trdyn-push-elems (x rest)
+(def- xa-trdyn-push-elems (x rest)
   (if (xa-asm-proper-list-p x) (xa-append-fast x rest) (cons (car x) (cons (cdr x) rest))))
 
 ;; Fails on a quoted dyn struct tag written in source (`'|__struct_ dyn:t|`): dyn values are built only by
@@ -555,7 +555,7 @@
     (t (xa-trdyn-chk-forge (cdr stk)))))
 
 ;; Tests whether a name is one Pass B generates for dyn thunks (`__xat_dyn_`) or check-copy stubs (`__xat_stub_`).
-(def xa-trdyn-gen-name-p (nm)
+(def- xa-trdyn-gen-name-p (nm)
   (or (and (> (len nm) 10) (equal (sub nm 0 10) "__xat_dyn_")) (and (> (len nm) 11) (equal (sub nm 0 11) "__xat_stub_"))))
 
 ;; Trait-pass gate (`xa-tr-needs-loop`): a form needs Pass A when it writes a `pack-dyn` or a forged dyn tag, so
@@ -578,7 +578,7 @@
   (pairp (xa-trdyn-collect (list forms) nil 'all)))
 
 ;; Nominal type of one dyn spec, validating its trait, effect arguments and bindings.
-(def xa-trdyn-spec-type (spec ctx)
+(def- xa-trdyn-spec-type (spec ctx)
   (let* ((p (xa-trdyn-spec-parse-x spec ctx))
          (trec (xa-trmp-trec (nth 0 p) ctx))
          (tdisp (xa-tr-trait-disp (nth 0 p) ctx))
@@ -592,7 +592,7 @@
 
 ;; One metadata-only struct record per distinct dyn nominal the specs name, after the object-safety and binding
 ;; checks; returns `(names-avl . metas)`.
-(def xa-trdyn-metas (specs ctx seen acc)
+(def- xa-trdyn-metas (specs ctx seen acc)
   (if (null specs)
     (cons seen (reverse acc))
     (let* ((p (xa-trdyn-spec-parse-x (car specs) ctx))
@@ -605,7 +605,7 @@
 ;; The `(__xa_struct_meta " dyn:<t>" ...)` record of one nominal: slot 1 the receiver (`any`), then one field per
 ;; slot-order method typed `(fn (any A2 ...) R E)`, the trait's effect parameters its own. The thunk's own dyn
 ;; parameter is written `any` here so it adds no negative occurrence: the effect variance is the trait's.
-(def xa-trdyn-struct-meta (tlow binds nm ctx)
+(def- xa-trdyn-struct-meta (tlow binds nm ctx)
   (let* ((trec (xa-trmp-trec tlow ctx))
          (tdisp (xa-tr-trait-disp tlow ctx))
          (order (xa-trdyn-slot-order tlow ctx))
@@ -619,18 +619,18 @@
     (list '__xa_struct_meta nm (xa-list-len raws) (cons "any" (xa-trdyn-fn-kinds (cdr raws) nil)) (xa-list-len eps) raws eps)))
 
 ;; `"fn"` kind strings, one per thunk field.
-(def xa-trdyn-fn-kinds (xs acc)
+(def- xa-trdyn-fn-kinds (xs acc)
   (if (null xs) acc (xa-trdyn-fn-kinds (cdr xs) (cons "fn" acc))))
 
 ;; Thunk field types of the slot-order methods.
-(def xa-trdyn-field-types (order selft binds ctx acc)
+(def- xa-trdyn-field-types (order selft binds ctx acc)
   (if (null order)
     (reverse acc)
     (xa-trdyn-field-types (cdr order) selft binds ctx (cons (xa-trdyn-method-fty (car order) selft binds ctx nil) acc))))
 
 ;; Function type of one slot's thunk: the dyn value, then the method's other parameters, its result and clause,
 ;; all with bound associated types substituted and the effect clause under `sigma` (nil keeps variables).
-(def xa-trdyn-method-fty (ent selft binds ctx sigma)
+(def- xa-trdyn-method-fty (ent selft binds ctx sigma)
   (let* ((r (cdr ent))
          (tp (car (xa-trmp-trec-tps (xa-trmp-trec (car ent) ctx))))
          (ps (xa-tref-subst (xa-trdyn-bind-tys (xa-trmp-pair-tys (cdr (nth 2 r)) nil) binds tp nil) sigma))
@@ -638,7 +638,7 @@
     (list 'fn (cons selft ps) ret (xa-tr-stub-caps (xa-tref-norm (nth 4 r) sigma)))))
 
 ;; Rewrites `(dyn spec)` to its nominal type inside a pure type expression.
-(def xa-trdyn-rw-ty (x ctx)
+(def- xa-trdyn-rw-ty (x ctx)
   (cond
     ((null (pairp x)) x)
     ((or (xa-trdyn-head-p x "quote") (xa-trdyn-head-p x "__xa_vec_lit")) x)
@@ -649,17 +649,17 @@
     (t (xa-trdyn-rw-ty-elems x ctx nil))))
 
 ;; Rewrites each element of a type list in `'ty` mode, preserving dotted tails.
-(def xa-trdyn-rw-ty-elems (xs ctx acc)
+(def- xa-trdyn-rw-ty-elems (xs ctx acc)
   (if (pairp xs)
     (xa-trdyn-rw-ty-elems (cdr xs) ctx (cons (xa-trdyn-rw-ty1 (car xs) ctx) acc))
     (xa-rev-prepend acc xs)))
 
 ;; Indirection keeping `xa-trdyn-rw-ty` free of non-tail direct self-recursion.
-(def xa-trdyn-rw-ty1 (x ctx)
+(def- xa-trdyn-rw-ty1 (x ctx)
   (xa-trdyn-rw-ty x ctx))
 
 ;; Rewrites typed parameter entries `((x T [pred...]) x ...)` (`T` as type, preds as expr).
-(def xa-trdyn-rw-params (ps ctx acc)
+(def- xa-trdyn-rw-params (ps ctx acc)
   (if (not (pairp ps))
     (xa-rev-prepend acc ps)
     (let* ((p (car ps))
@@ -669,7 +669,7 @@
       (xa-trdyn-rw-params (cdr ps) ctx (cons np acc)))))
 
 ;; Rewrites `let`/`let*`/`par-let` bindings (plain `(v rhs)` keeps `v` verbatim; typed `((v T [pred...]) rhs)` rewrites `T`).
-(def xa-trdyn-rw-bnds (bs ctx acc)
+(def- xa-trdyn-rw-bnds (bs ctx acc)
   (if (not (pairp bs))
     (xa-rev-prepend acc bs)
     (let* ((b (car bs))
@@ -684,7 +684,7 @@
       (xa-trdyn-rw-bnds (cdr bs) ctx (cons nb acc)))))
 
 ;; Rewrites `if-some`/`when-some` binding spec.
-(def xa-trdyn-rw-some (spec ctx)
+(def- xa-trdyn-rw-some (spec ctx)
   (cond
     ((not (pairp spec)) spec)
     ((symbolp (car spec)) (car (xa-trdyn-rw-bnds (list spec) ctx nil)))
@@ -695,17 +695,17 @@
     (t (xa-trdyn-rw-bnds spec ctx nil))))
 
 ;; Rewrites `[-> ret] body...` tail of `def`/`lambda`.
-(def xa-trdyn-rw-sig-tail (xs ctx)
+(def- xa-trdyn-rw-sig-tail (xs ctx)
   (if (and (pairp xs) (symbolp (car xs)) (not (null (car xs))) (equal (str (car xs)) "->") (pairp (cdr xs)))
     (cons (car xs) (cons (xa-trdyn-rw-ty1 (nth 1 xs) ctx) (xa-trdyn-rw-elems (cdr (cdr xs)) ctx nil)))
     (xa-trdyn-rw-elems xs ctx nil)))
 
 ;; Indirection keeping `xa-trdyn-rw-sfields` free of non-tail direct self-recursion on wrapped field lists.
-(def xa-trdyn-rw-sfields1 (fs ctx)
+(def- xa-trdyn-rw-sfields1 (fs ctx)
   (xa-trdyn-rw-sfields fs ctx nil))
 
 ;; Rewrites `struct`/`defstruct` or `data`-variant field specs.
-(def xa-trdyn-rw-sfields (fs ctx acc)
+(def- xa-trdyn-rw-sfields (fs ctx acc)
   (if (not (pairp fs))
     (xa-rev-prepend acc fs)
     (let* ((f (car fs))
@@ -717,7 +717,7 @@
       (xa-trdyn-rw-sfields (cdr fs) ctx (cons nf acc)))))
 
 ;; Rewrites `data` variant specs `(V field...)`.
-(def xa-trdyn-rw-dvars (vs ctx acc)
+(def- xa-trdyn-rw-dvars (vs ctx acc)
   (if (not (pairp vs))
     (xa-rev-prepend acc vs)
     (let* ((v (car vs))
@@ -725,7 +725,7 @@
       (xa-trdyn-rw-dvars (cdr vs) ctx (cons nv acc)))))
 
 ;; Rewrites `case` clause bodies while keeping each clause's literal datum key head verbatim.
-(def xa-trdyn-rw-case-cls (cls ctx acc)
+(def- xa-trdyn-rw-case-cls (cls ctx acc)
   (if (not (pairp cls))
     (xa-rev-prepend acc cls)
     (let* ((cl (car cls))
@@ -733,7 +733,7 @@
       (xa-trdyn-rw-case-cls (cdr cls) ctx (cons ncl acc)))))
 
 ;; Rewrites a pattern: `(: inner T)` rewrites `T` as type, `(record ...)` defaults as expr, sub-patterns as pat.
-(def xa-trdyn-rw-pat (p ctx)
+(def- xa-trdyn-rw-pat (p ctx)
   (cond
     ((not (pairp p)) p)
     ((or (xa-trdyn-head-p p "quote") (xa-trdyn-head-p p "__xa_vec_lit")) p)
@@ -743,17 +743,17 @@
     (t (cons (car p) (xa-trdyn-rw-pat-elems (cdr p) ctx nil)))))
 
 ;; Indirection keeping `xa-trdyn-rw-pat` free of non-tail direct self-recursion.
-(def xa-trdyn-rw-pat1 (p ctx)
+(def- xa-trdyn-rw-pat1 (p ctx)
   (xa-trdyn-rw-pat p ctx))
 
 ;; Rewrites sub-pattern list elements in `'pat` mode.
-(def xa-trdyn-rw-pat-elems (xs ctx acc)
+(def- xa-trdyn-rw-pat-elems (xs ctx acc)
   (if (pairp xs)
     (xa-trdyn-rw-pat-elems (cdr xs) ctx (cons (xa-trdyn-rw-pat1 (car xs) ctx) acc))
     (xa-rev-prepend acc xs)))
 
 ;; Rewrites `(record ...)` pattern field items.
-(def xa-trdyn-rw-rec-items (its ctx acc)
+(def- xa-trdyn-rw-rec-items (its ctx acc)
   (if (not (pairp its))
     (xa-rev-prepend acc its)
     (let* ((it (car its))
@@ -768,7 +768,7 @@
       (xa-trdyn-rw-rec-items (cdr its) ctx (cons nit acc)))))
 
 ;; Rewrites `match` / `recv-match` clauses.
-(def xa-trdyn-rw-mcls (cls recv-p ctx acc)
+(def- xa-trdyn-rw-mcls (cls recv-p ctx acc)
   (if (not (pairp cls))
     (xa-rev-prepend acc cls)
     (let* ((cl (car cls))
@@ -782,7 +782,7 @@
       (xa-trdyn-rw-mcls (cdr cls) recv-p ctx (cons ncl acc)))))
 
 ;; Rewrites `impl` body entries (`(:type A T)` rewrites `T` as type, methods as forms).
-(def xa-trdyn-rw-impl (es ctx acc)
+(def- xa-trdyn-rw-impl (es ctx acc)
   (if (not (pairp es))
     (xa-rev-prepend acc es)
     (let* ((e (car es))
@@ -849,18 +849,18 @@
          (t (cons hd (xa-trdyn-rw-elems args ctx nil))))))))
 
 ;; Rewrites each element of a list (never its tails as forms), keeping a dotted tail as written.
-(def xa-trdyn-rw-elems (xs ctx acc)
+(def- xa-trdyn-rw-elems (xs ctx acc)
   (if (pairp xs)
     (xa-trdyn-rw-elems (cdr xs) ctx (cons (xa-trdyn-rw1 (car xs) ctx) acc))
     (xa-rev-prepend acc xs)))
 
 ;; Indirection keeping `xa-trdyn-rw` free of non-tail direct self-recursion.
-(def xa-trdyn-rw1 (x ctx)
+(def- xa-trdyn-rw1 (x ctx)
   (xa-trdyn-rw x ctx))
 
 ;; Rebuilds a quasiquote template at nesting `depth`, rewriting only its depth-0 `,` / `,@` holes as code; nested
 ;; templates step the depth exactly as `xa-chk-push-qq-unq-raw` does, and `__xa_vec_lit` elements stay elements.
-(def xa-trdyn-rw-qq (x depth ctx)
+(def- xa-trdyn-rw-qq (x depth ctx)
   (cond
     ((null (pairp x)) x)
     ((and (or (xa-trdyn-head-p x "unquote") (xa-trdyn-head-p x "unquote-splicing")) (pairp (cdr x)) (null (cdr (cdr x))))
@@ -870,13 +870,13 @@
     (t (cons (xa-trdyn-rw-qq1 (car x) depth ctx) (xa-trdyn-rw-qq1 (cdr x) depth ctx)))))
 
 ;; Rebuilds each element of a quasiquoted `__xa_vec_lit` element list, keeping a dotted tail as written.
-(def xa-trdyn-rw-qq-elems (xs depth ctx acc)
+(def- xa-trdyn-rw-qq-elems (xs depth ctx acc)
   (if (pairp xs)
     (xa-trdyn-rw-qq-elems (cdr xs) depth ctx (cons (xa-trdyn-rw-qq1 (car xs) depth ctx) acc))
     (xa-rev-prepend acc xs)))
 
 ;; Indirection keeping `xa-trdyn-rw-qq` free of non-tail direct self-recursion.
-(def xa-trdyn-rw-qq1 (x depth ctx)
+(def- xa-trdyn-rw-qq1 (x depth ctx)
   (xa-trdyn-rw-qq x depth ctx))
 
 ;; Pass A entry (Section 4.2): checks object safety for every trait a dyn type or pack-dyn names, prepends one
@@ -896,7 +896,7 @@
         (cons (xa-append-fast (cdr mr) (xa-trdyn-rw forms ctx)) (xa-trdyn-note-noms specs ctx))))))
 
 ;; Lowercase names of the traits a unit declares (its `trait` forms) and seeds (sibling trait records).
-(def xa-trdyn-trait-names (forms ifm acc)
+(def- xa-trdyn-trait-names (forms ifm acc)
   (cond
     ((pairp forms)
      (let* ((f (car forms))
@@ -914,18 +914,18 @@
 
 ;; Dyn specs written in the trait records' method signatures (Pass A lowers trait forms into records before
 ;; the dyn rewrite, so their dyn types need the nominal structs too).
-(def xa-trdyn-trec-specs (tns ctx acc)
+(def- xa-trdyn-trec-specs (tns ctx acc)
   (if (null tns)
     acc
     (xa-trdyn-trec-specs (cdr tns) ctx (xa-trdyn-collect-ty (xa-trdyn-trec-types (xa-trmp-trec (car tns) ctx)) acc ctx))))
 
 ;; Every method parameter and result type of a trait record (slot 2 holds the method records
 ;; `(_ name ((param . type) ...) ret ...)`).
-(def xa-trdyn-trec-types (trec)
+(def- xa-trdyn-trec-types (trec)
   (xa-trdyn-mrec-types (if (pairp trec) (xa-nth-safe 2 trec) nil) nil))
 
 ;; Parameter and result types of a list of method records.
-(def xa-trdyn-mrec-types (recs acc)
+(def- xa-trdyn-mrec-types (recs acc)
   (if (null (pairp recs))
     acc
     (let ((r (car recs)))
@@ -935,15 +935,15 @@
           acc)))))
 
 ;; Types of `(param . type)` pairs.
-(def xa-trdyn-ptypes (ps acc)
+(def- xa-trdyn-ptypes (ps acc)
   (if (null (pairp ps)) acc (xa-trdyn-ptypes (cdr ps) (if (pairp (car ps)) (cons (cdr (car ps)) acc) acc))))
 
 ;; A trait record with the dyn types of its method parameters and results rewritten to nominals.
-(def xa-trdyn-rw-trec (trec ctx)
+(def- xa-trdyn-rw-trec (trec ctx)
   (xa-tref-put-nth trec 2 (xa-trdyn-rw-mrecs (nth 2 trec) ctx nil) nil))
 
 ;; Method records with their parameter types and result rewritten.
-(def xa-trdyn-rw-mrecs (recs ctx acc)
+(def- xa-trdyn-rw-mrecs (recs ctx acc)
   (if (null (pairp recs))
     (reverse acc)
     (let ((r (car recs)))
@@ -954,14 +954,14 @@
           acc)))))
 
 ;; `(param . type)` pairs with each type rewritten.
-(def xa-trdyn-rw-ps (ps ctx acc)
+(def- xa-trdyn-rw-ps (ps ctx acc)
   (if (null (pairp ps))
     (reverse acc)
     (xa-trdyn-rw-ps (cdr ps) ctx (cons (if (pairp (car ps)) (cons (car (car ps)) (xa-trdyn-rw-ty (cdr (car ps)) ctx)) (car ps)) acc))))
 
 ;; Rewrites the dyn types inside every listed trait record that has one, so trait method signatures compare
 ;; against the nominal types callers use.
-(def xa-trdyn-rw-trecs (tns ctx0 ctx)
+(def- xa-trdyn-rw-trecs (tns ctx0 ctx)
   (if (null tns)
     ctx
     (let ((tr (xa-trmp-trec (car tns) ctx0)))
@@ -971,25 +971,25 @@
 
 ;; Collects dyn specs written in local impls' associated-type bindings (`(:type A (dyn T))`), which Pass A lowered
 ;; into `ctx` before `xa-trdyn-pass-a` ran.
-(def xa-trdyn-ab-specs (notes ctx acc)
+(def- xa-trdyn-ab-specs (notes ctx acc)
   (if (null notes)
     acc
     (xa-trdyn-ab-specs (cdr notes) ctx (xa-trdyn-ab-bind-specs (nth 6 (car notes)) ctx acc))))
 
 ;; Collects dyn specs from one `(name . type)` associated-type binding list.
-(def xa-trdyn-ab-bind-specs (bs ctx acc)
+(def- xa-trdyn-ab-bind-specs (bs ctx acc)
   (if (null bs)
     acc
     (xa-trdyn-ab-bind-specs (cdr bs) ctx (xa-trdyn-collect-ty (list (cdr (car bs))) acc ctx))))
 
 ;; Rewrites `(dyn ...)` inside a `(name . type)` associated-type binding list.
-(def xa-trdyn-rw-ab-binds (bs ctx acc)
+(def- xa-trdyn-rw-ab-binds (bs ctx acc)
   (if (null bs)
     (reverse acc)
     (xa-trdyn-rw-ab-binds (cdr bs) ctx (cons (cons (car (car bs)) (xa-trdyn-rw-ty (cdr (car bs)) ctx)) acc))))
 
 ;; Rewrites associated-type bindings inside `pp:<trait>` parameterized impl records.
-(def xa-trdyn-rw-pp-recs (recs ctx acc)
+(def- xa-trdyn-rw-pp-recs (recs ctx acc)
   (if (null recs)
     (reverse acc)
     (let ((rec (car recs)))
@@ -997,13 +997,13 @@
         (cons (if (null (nth 3 rec)) rec (xa-tref-put-nth rec 3 (xa-trdyn-rw-ab-binds (nth 3 rec) ctx nil) nil)) acc)))))
 
 ;; Rewrites associated-type bindings inside `ab:`, `pp:`, `p:`, and ` ?mpimpls` entries of `ctx`.
-(def xa-trdyn-rw-ab-all (notes ctx0 ctx)
+(def- xa-trdyn-rw-ab-all (notes ctx0 ctx)
   (if (null notes)
     ctx
     (xa-trdyn-rw-ab-loop notes ctx0 ctx nil nil)))
 
 ;; Worker of `xa-trdyn-rw-ab-all` updating concrete `ab:`, parameterized `pp:`/`p:`, and ` ?mpimpls` notes.
-(def xa-trdyn-rw-ab-loop (notes ctx0 ctx ppseen nacc)
+(def- xa-trdyn-rw-ab-loop (notes ctx0 ctx ppseen nacc)
   (if (null notes)
     (xa-avl-put " ?mpimpls" (reverse nacc) ctx)
     (let* ((info (car notes))
@@ -1033,7 +1033,7 @@
 ;;; ---- Pass B: pack-dyn, thunks and dyn method calls (Sections 4.4, 4.5) ----------------------
 
 ;; Parsed spec `(tlow bindings)` of a dyn nominal name, recorded by Pass A under `dyn:<name>`.
-(def xa-trdyn-nom-info (nm ctx)
+(def- xa-trdyn-nom-info (nm ctx)
   (let ((h (xa-avl-get (cat "dyn:" nm) ctx))) (if (null h) (list (xa-trdyn-name-trait nm) nil) (cdr h))))
 
 ;; Records the parsed spec of every nominal a spec list names, for Pass B.
@@ -1044,23 +1044,23 @@
       (xa-trdyn-note-noms (cdr specs) (xa-avl-put (cat "dyn:" (xa-trdyn-nom-name (nth 0 p) (nth 2 p))) (list (nth 0 p) (nth 2 p)) ctx)))))
 
 ;; Effect sets a dyn nominal type carries (its effect arguments in normal form).
-(def xa-trdyn-ty-sets (ty)
+(def- xa-trdyn-ty-sets (ty)
   (if (pairp ty) (xa-tref-norm-sets (cdr ty) nil nil) nil))
 
 ;; Display of a dyn nominal type as its source spec, `(source !fs)`.
-(def xa-trdyn-show (ty ctx)
+(def- xa-trdyn-show (ty ctx)
   (let ((nm (xa-trdyn-ty-name ty)))
     (cat "(" (cat (xa-tr-trait-disp (xa-trdyn-name-trait nm) ctx)
       (cat (xa-trdyn-show-sets (xa-trdyn-ty-sets ty) "") (cat (xa-trdyn-show-binds (nth 1 (xa-trdyn-nom-info nm ctx)) "") ")"))))))
 
 ;; Space-led display of `(= (A) T)` bindings.
-(def xa-trdyn-show-binds (bs acc)
+(def- xa-trdyn-show-binds (bs acc)
   (if (null bs)
     acc
     (xa-trdyn-show-binds (cdr bs) (cat acc (cat " (= (" (cat (car (car bs)) (cat ") " (cat (xa-tr-ty-show (cdr (car bs))) ")"))))))))
 
 ;; Space-led display of a list of sets.
-(def xa-trdyn-show-sets (sets acc)
+(def- xa-trdyn-show-sets (sets acc)
   (if (null sets) acc (xa-trdyn-show-sets (cdr sets) (cat acc (cat " " (xa-tref-show (car sets)))))))
 
 ;; Tests whether an inferred receiver type is unusable for packing: unknown, `any`, open or itself dyn.
@@ -1082,7 +1082,7 @@
                   " incompatible with (dyn " spec ") (" (xa-tref-var-word var) " effect parameter " (car teps) ")") "")))))))
 
 ;; Associated-type equality of a pack (Section 4.4): every binding of the spec equals the impl's own.
-(def xa-trdyn-chk-pack-binds (binds tlow c tdisp cshow spec ctx)
+(def- xa-trdyn-chk-pack-binds (binds tlow c tdisp cshow spec ctx)
   (if (null binds)
     t
     (let* ((ident (xa-tr-ty-ident c))
@@ -1098,7 +1098,7 @@
 ;; Binding of an associated type at receiver `c` that no concrete `ab:` record holds directly (a parameterized
 ;; impl's binding, or one an object-safe supertrait's impl makes): the projection `(A c)` normalized through
 ;; every impl, as `(name . type)`, or nil when no impl selects it.
-(def xa-trdyn-proj-bind (aname c ctx)
+(def- xa-trdyn-proj-bind (aname c ctx)
   (let* ((proj (list (sym aname) c))
          (nt (if (xa-trat-proj-p proj ctx) (xa-trat-normalize proj ctx nil) proj)))
     (if (equal nt proj) nil (cons aname nt))))
@@ -1107,14 +1107,14 @@
 ;; The thunk's first parameter has the nominal's type, so the name keys on it: the plain nominal of `tlow` keeps
 ;; `__xat_dyn_<t>_<c>_<m>`, and any other one (a subtrait's, or one binding associated types) is prefixed as
 ;; `__xat_dyn__<nominal>_<t>_<c>_<m>`. z-encoded components hold no `_` and are never empty, so the forms never meet.
-(def xa-trdyn-thunk-name (nm tlow comp m)
+(def- xa-trdyn-thunk-name (nm tlow comp m)
   (let ((tail (cat (xa-tr-zenc tlow) (cat "_" (cat (xa-tr-zenc comp) (cat "_" (xa-tr-zenc (xa-tr-base-name m))))))))
     (if (equal nm (xa-trdyn-nom-name tlow nil))
       (cat "__xat_dyn_" tail)
       (cat "__xat_dyn__" (cat (xa-tr-zenc (sub nm 5 (len nm))) (cat "_" tail))))))
 
 ;; Typed thunk parameters `((p1 A1) ...)`.
-(def xa-trdyn-thunk-ps (tys i acc)
+(def- xa-trdyn-thunk-ps (tys i acc)
   (if (null tys) (reverse acc) (xa-trdyn-thunk-ps (cdr tys) (+ i 1) (cons (list (sym (cat "__xa_dyn_p" (str i))) (car tys)) acc))))
 
 ;; Builds (once per unit and nominal) and rewrites the thunk of one slot: a private `def-` taking the dyn value and
@@ -1200,14 +1200,14 @@
     (xa-trdyn-free-impls-p (cons tlow (xa-tr-all-supers tlow ctx)) (xa-tr-ty-head c) ctx)))
 
 ;; True when each trait has a blanket impl for constructor `head` whose element constraints are all empty.
-(def xa-trdyn-free-impls-p (tls head ctx)
+(def- xa-trdyn-free-impls-p (tls head ctx)
   (if (null tls)
     t
     (let ((pr (xa-avl-get (cat "p:" (xa-tr-k2 (car tls) head)) ctx)))
       (and pr (xa-trdyn-cps-free-p (nth 0 (cdr pr))) (xa-trdyn-free-impls-p (cdr tls) head ctx)))))
 
 ;; True when no `(tvar trait ...)` element constraint of a blanket impl names a trait or effect.
-(def xa-trdyn-cps-free-p (cps)
+(def- xa-trdyn-cps-free-p (cps)
   (cond
     ((null cps) t)
     ((and (pairp (car cps)) (null (cdr (car cps)))) (xa-trdyn-cps-free-p (cdr cps)))
@@ -1216,27 +1216,27 @@
 ;; The receiver of a free blanket impl's generic instance: every argument of the constructor application `c`
 ;; replaced by the marker `__xat_any`, so the instance (`xa-tr-make-spec`) keeps the impl's type variables as its
 ;; own header parameters instead of fixing them, and its name differs from every concrete instance.
-(def xa-trdyn-mark (c)
+(def- xa-trdyn-mark (c)
   (cons (car c) (xa-trdyn-marks (cdr c) nil)))
 
 ;; One `__xat_any` marker per element of a list.
-(def xa-trdyn-marks (xs acc)
+(def- xa-trdyn-marks (xs acc)
   (if (null (pairp xs)) acc (xa-trdyn-marks (cdr xs) (cons '__xat_any acc))))
 
 ;; Tests whether a type is the `__xat_any` marker.
-(def xa-trdyn-mark-p (x)
+(def- xa-trdyn-mark-p (x)
   (and (symbolp x) (not (null x)) (equal (string-downcase (str x)) "__xat_any")))
 
 ;; The checker's view of a marked receiver: each `__xat_any` argument read as gradual `any` (identity otherwise).
-(def xa-trdyn-unmark (c)
+(def- xa-trdyn-unmark (c)
   (if (and (pairp c) (xa-asm-proper-list-p c) (xa-trdyn-some-mark-p (cdr c))) (cons (car c) (xa-trdyn-unmarks (cdr c) nil)) c))
 
 ;; Tests whether a list holds a `__xat_any` marker.
-(def xa-trdyn-some-mark-p (xs)
+(def- xa-trdyn-some-mark-p (xs)
   (cond ((null (pairp xs)) nil) ((xa-trdyn-mark-p (car xs)) t) (t (xa-trdyn-some-mark-p (cdr xs)))))
 
 ;; Each marker of a list replaced by `any`.
-(def xa-trdyn-unmarks (xs acc)
+(def- xa-trdyn-unmarks (xs acc)
   (if (null (pairp xs)) (reverse acc) (xa-trdyn-unmarks (cdr xs) (cons (if (xa-trdyn-mark-p (car xs)) 'any (car xs)) acc))))
 
 ;; The receiver a blanket-impl method call dispatches on: outside a check copy, a structured receiver open in
@@ -1267,7 +1267,7 @@
     (t (xa-trdyn-unmark-env (cdr tvs) benv))))
 
 ;; The concrete-receiver half of `xa-trdyn-rw-pack`.
-(def xa-trdyn-rw-pack-c (nt nm info tlow tdisp e c ctx st)
+(def- xa-trdyn-rw-pack-c (nt nm info tlow tdisp e c ctx st)
   (let* ((cshow (xa-tr-ty-show (xa-trdyn-unmark c)))
          (spec (sub (xa-trdyn-show nt ctx) 1 (- (len (xa-trdyn-show nt ctx)) 1)))
          (_im (if (xa-trmp-has-impl-p tlow (list c) ctx 0) t (xa-trmp-no-impl tdisp (list c) ctx)))
@@ -1283,7 +1283,7 @@
       nt (cdr tr))))
 
 ;; Index of a method in a slot order, or -1.
-(def xa-trdyn-slot-of (m order i)
+(def- xa-trdyn-slot-of (m order i)
   (cond
     ((null order) -1)
     ((equal (nth 0 (cdr (car order))) m) i)
@@ -1295,7 +1295,7 @@
 
 ;; The nominal type of a dyn spec or type, accepting both Pass A's nominal and a raw `(dyn spec)` / bare spec a
 ;; sibling's transported template still spells in source form.
-(def xa-trdyn-nominal (x ctx)
+(def- xa-trdyn-nominal (x ctx)
   (cond
     ((not (null (xa-trdyn-ty-name x))) (xa-trdyn-unref x))
     ((and (xa-trdyn-head-p x "dyn") (pairp (cdr x))) (xa-trdyn-spec-type (nth 1 x) ctx))
@@ -1356,7 +1356,7 @@
     nil))
 
 ;; Lowercase kind of a marker spec (`"__xa_dynm"`, ...).
-(def xa-trdyn-mkind (spec)
+(def- xa-trdyn-mkind (spec)
   (string-downcase (str (car spec))))
 
 ;; Pass B's local type of a dyn marker form (the form itself is already lowered): the packed nominal, the slot's
@@ -1374,7 +1374,7 @@
       st)))
 
 ;; Checker raw-type evaluation of a quoted type.
-(def xa-trdyn-raw (rawt state)
+(def- xa-trdyn-raw (rawt state)
   (xa-gtyp-raw-eval rawt (vec-ref state 7) (vec-ref state 3) nil))
 
 ;; Types a dyn marker in the generic checker (Section 4.5): the receiver of a pack is checked against `C` like
@@ -1414,7 +1414,7 @@
 ;; A `__xa_dynnull` marker in the checker: the call is typed as usual, then re-checked to be an unshadowed nullary
 ;; variant of the ADT the recorded type applies (`xa-trdyn-null-ok-p`); only then does it take the recorded type,
 ;; so a marker on anything else keeps the call's own type and the ordinary checks apply.
-(def xa-trdyn-eval-null (spec rhs env kstk state dyn)
+(def- xa-trdyn-eval-null (spec rhs env kstk state dyn)
   (let* ((r (xa-gtyp-eval rhs env nil state dyn))
          (dt (xa-trdyn-raw (nth 1 spec) state))
          (ct (xa-gtyp-deref (car r) (car (cdr r)))))
@@ -1437,12 +1437,12 @@
           (xa-trdyn-null-ctor-p frec tname (vec-ref state 3)))))))
 
 ;; Tests whether a sibling interface proved `nm` a generated nullary constructor whose tag belongs to ADT `tname`.
-(def xa-trdyn-null-xctor-p (nm tname st0)
+(def- xa-trdyn-null-xctor-p (nm tname st0)
   (let ((k (xa-sb-get-val (cat " ?xnull:" (string-downcase nm)) st0)))
     (and (numberp k) (equal (xa-sb-get-val (cat "datatag:" (str k)) st0) (cat "struct:" tname)))))
 
 ;; Tests whether a function record `(idx n params body)` is a generated nullary constructor of ADT `tname`.
-(def xa-trdyn-null-ctor-p (frec tname st0)
+(def- xa-trdyn-null-ctor-p (frec tname st0)
   (let ((b (if (and (pairp frec) (equal (xa-list-len frec) 4) (null (nth 2 frec)) (pairp (nth 3 frec))
                  (null (cdr (nth 3 frec))))
              (car (nth 3 frec))
@@ -1453,7 +1453,7 @@
 
 ;; Checks a marker's receiver expression against the type the marker records, like an argument against a
 ;; parameter: its static type must unify with the expected one (an unknown type is absorbed). Returns the state.
-(def xa-trdyn-chk-recv (e exp env state dyn)
+(def- xa-trdyn-chk-recv (e exp env state dyn)
   (let* ((r (xa-gtyp-eval e env nil state dyn))
          (ur (xa-gtyp-unify-one (car r) exp (cdr r))))
     (if (car ur)
@@ -1470,7 +1470,7 @@
 
 ;; Dyn nominal name inside a checker type, looking through closed unions `("or" (m ...))`, join unions
 ;; `("ja" (m ...))`, two-sided joins `("u" a b)` and optionals `("?" t)` (bounded walk), or nil.
-(def xa-trdyn-cty-find (stk n)
+(def- xa-trdyn-cty-find (stk n)
   (cond
     ((or (null stk) (> n 256)) nil)
     ((not (null (xa-trdyn-cty-name (car stk)))) (xa-trdyn-cty-name (car stk)))
@@ -1505,14 +1505,14 @@
     (else t)))
 
 ;; Opacity check of argument positions `i` up to (not including) `lim`.
-(def xa-trdyn-opaque-args (hn vals state dyn i lim)
+(def- xa-trdyn-opaque-args (hn vals state dyn i lim)
   (cond
     ((or (null (pairp vals)) (>= i lim)) t)
     (t (let ((_c (xa-trdyn-opaque-chk hn (xa-gtyp-deref-raw (car vals) (car dyn)) state)))
          (xa-trdyn-opaque-args hn (cdr vals) state dyn (+ i 1) lim)))))
 
 ;; Opacity check of the key positions (even indices) of a `map` literal.
-(def xa-trdyn-opaque-keys (hn vals state dyn)
+(def- xa-trdyn-opaque-keys (hn vals state dyn)
   (cond
     ((null (pairp vals)) t)
     (t (let ((_c (xa-trdyn-opaque-chk hn (xa-gtyp-deref-raw (car vals) (car dyn)) state)))
@@ -1559,7 +1559,7 @@
       (cons (xa-trdyn-rw stub ctx) (xa-trdyn-reg-structs specs ctx mod)))))
 
 ;; Registers the metadata-only struct of each spec's nominal unless the module's type table already has it.
-(def xa-trdyn-reg-structs (specs ctx mod)
+(def- xa-trdyn-reg-structs (specs ctx mod)
   (if (null specs)
     mod
     (let* ((p (xa-trdyn-spec-parse-x (car specs) ctx))
@@ -1580,7 +1580,7 @@
         (xa-append-fast (cdr mr) (xa-trdyn-rw forms ctx))))))
 
 ;; Names of the dyn metadata structs a form list already declares, as an AVL set.
-(def xa-trdyn-declared (forms acc)
+(def- xa-trdyn-declared (forms acc)
   (cond
     ((null (pairp forms)) acc)
     ((and (xa-trdyn-head-p (car forms) "__xa_struct_meta") (xa-trdyn-name-p (xa-nth-safe 1 (car forms))))
@@ -1598,15 +1598,15 @@
     (t (xa-trdyn-canon-elems x nil))))
 
 ;; `xa-trdyn-canon` over each element of a list.
-(def xa-trdyn-canon-elems (xs acc)
+(def- xa-trdyn-canon-elems (xs acc)
   (if (pairp xs) (xa-trdyn-canon-elems (cdr xs) (cons (xa-trdyn-canon1 (car xs)) acc)) (xa-rev-prepend acc xs)))
 
 ;; Indirection keeping `xa-trdyn-canon` free of non-tail direct self-recursion.
-(def xa-trdyn-canon1 (x)
+(def- xa-trdyn-canon1 (x)
   (xa-trdyn-canon x))
 
 ;; Normal-form effect arguments of a dyn spec (bindings kept as written).
-(def xa-trdyn-canon-args (xs acc)
+(def- xa-trdyn-canon-args (xs acc)
   (cond
     ((null (pairp xs)) (reverse acc))
     ((xa-tref-effarg-p (car xs))
