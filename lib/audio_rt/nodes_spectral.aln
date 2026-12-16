@@ -476,6 +476,8 @@
   ;; and `1 <= hop <= n-fft`, supporting both power-of-two and non-power-of-two hops such as 160 @ 16 kHz).
   (def logmel-program ((n-fft i64) (hop i64) (n-mels i64) (sr-hz i64) (fmin f64) (fmax f64) (fused bool)) -> sc/Program
     (cond
+      ((fx= (nfft/fft-size-log2 n-fft) 0)
+       (error "audio_rt.nodes_spectral: logmel requires n-fft in {64, 128, 256, 512, 1024, 2048, 4096}"))
       ((or (fx<= hop 0) (fx> hop n-fft)) (error "audio_rt.nodes_spectral: logmel requires 1 <= hop <= n-fft"))
       ((or (fx<= n-mels 0) (fx> n-mels hop)) (error "audio_rt.nodes_spectral: logmel requires 1 <= n-mels <= hop"))
       (t
