@@ -4,7 +4,7 @@
 ;;; 100% pure (--caps none), --strict-types, 0 !dyn.
 
 (module touch.aot_swift_wire
-  (export emit-swift-wire)
+  (export emit-swift-wire emit-swift-wire-for)
 
   ;; Emit pure Swift SHA-256, LE binary helpers, and ByteBuf writer.
   (def- swift-wire-sha-buf ((app-name str)) -> str
@@ -1576,9 +1576,11 @@ extension " r " {
     fileprivate var lastMismatchEpoch: Swift.UInt32 = 0
     fileprivate var lastMismatchSeq: Swift.UInt32 = 0
     public var hasNonzeroInsets: Swift.Bool { vp.hasNonzeroInsets }
+    public let treeValidator: (@Sendable (ValidatedViewTree) throws -> Void)?
 
-    public init(_ hooks: KernelHooks) {
-      self.hooks = hooks
+    public init(_ hooks: KernelHooks,
+                treeValidator: (@Sendable (ValidatedViewTree) throws -> Void)? = nil) {
+      self.hooks = hooks; self.treeValidator = treeValidator
       if (hooks.moduleCapMask & ~hooks.policyMask) != 0 {
         self.initError = AmStatus.errCapDenied
         return
@@ -1768,6 +1770,7 @@ extension " r ".HeadlessSession {
             }
           }
           let vt = try " r ".validateViewTree(ctx, try hooks.fnView(ctx, st), false, stagedVp.hasNonzeroInsets)
+          try self.treeValidator?(vt)
           let fullReset = !mounted || reqReset
           try commitTree(ctx, st, vt, stagedVp, nEff, pAsync, stagedEdits, stagedScrolls, stagedSvs, fullReset)
           hasMismatch = false
@@ -1818,6 +1821,7 @@ extension " r ".HeadlessSession {
           } else { throw " r ".AlienTrap(" r ".AmStatus.errSchemaMismatch) }
           try " r ".amStateConforms(ctx, st, hooks.schemaDesc)
           let vt = try " r ".validateViewTree(ctx, try hooks.fnView(ctx, st), false, vp.hasNonzeroInsets)
+          try self.treeValidator?(vt)
           try commitTree(ctx, st, vt, vp, 1, [], [:], [:], [:], true)
           codeEpoch += 1; hasMismatch = false
           return " r ".AmStatus.ok
@@ -1844,7 +1848,8 @@ extension " r ".HeadlessSession {
         { lid, ridx in
           let rv = try fn(ctx, st, Swift.Int64(lid), Swift.Int64(ridx))
           guard case .vnodeVal(let vn) = rv else { throw " r ".AlienTrap(" r ".AmStatus.errInvalid) }
-          _ = try " r ".validateViewTree(ctx, rv, true, false)
+          let rvt = try " r ".validateViewTree(ctx, rv, true, false)
+          try self.treeValidator?(rvt)
           return vn
         }
       }
@@ -1888,7 +1893,8 @@ extension " r ".HeadlessSession {
           let ctx = makeCtx()
           let rv = try fn(ctx, state, Swift.Int64(listId), Swift.Int64(rowIdx))
           guard case .vnodeVal(let vn) = rv else { throw " r ".AlienTrap(" r ".AmStatus.errInvalid) }
-          _ = try " r ".validateViewTree(ctx, rv, true, hasNonzeroInsets)
+          let rvt = try " r ".validateViewTree(ctx, rv, true, hasNonzeroInsets)
+          try self.treeValidator?(rvt)
           return (" r ".AmStatus.ok, vn)
         }
       } catch let tr as " r ".AlienTrap { return (tr.code, nil) }
@@ -1972,27 +1978,20 @@ extension " app-name "Runtime {
 }
 "))
 
-  ;; Emit the complete Swift 6 wire, codec, turn runner, and ATOB engine.
-  (def emit-swift-wire ((app-name str)) -> str
+  ;; Emit Swift 6 wire, codec, turn runner, and optional ATOB/ATSC serializer.
+  (def emit-swift-wire-for ((app-name str) (include-atob bool)) -> str
     (bytes-concat
-     (list (swift-wire-sha-buf app-name)
-           (swift-wire-amst app-name)
-           (swift-wire-conforms app-name)
-           (swift-wire-amst-codec app-name)
-           (swift-wire-amst-dec app-name)
-           (swift-wire-amst-dec-direct app-name)
-           (swift-wire-amst-dec-generic app-name)
-           (swift-wire-amev-runner app-name)
-           (swift-wire-amev-dec app-name)
-           (swift-wire-turn-runner app-name)
-           (swift-wire-headless-atob app-name)
-           (swift-wire-flex app-name)
-           (swift-wire-pos app-name)
-           (swift-wire-layout app-name)
-           (swift-wire-layout-b app-name)
-           (swift-wire-renumber app-name)
-           (swift-wire-reconcile app-name)
-           (swift-wire-session-step app-name)
-           (swift-wire-session-step-b app-name)
-           (swift-wire-session-commit app-name)
-           (swift-wire-atob app-name)))))
+     (list (swift-wire-sha-buf app-name) (swift-wire-amst app-name)
+           (swift-wire-conforms app-name) (swift-wire-amst-codec app-name)
+           (swift-wire-amst-dec app-name) (swift-wire-amst-dec-direct app-name)
+           (swift-wire-amst-dec-generic app-name) (swift-wire-amev-runner app-name)
+           (swift-wire-amev-dec app-name) (swift-wire-turn-runner app-name)
+           (swift-wire-headless-atob app-name) (swift-wire-flex app-name)
+           (swift-wire-pos app-name) (swift-wire-layout app-name)
+           (swift-wire-layout-b app-name) (swift-wire-renumber app-name)
+           (swift-wire-reconcile app-name) (swift-wire-session-step app-name)
+           (swift-wire-session-step-b app-name) (swift-wire-session-commit app-name)
+           (if include-atob (swift-wire-atob app-name) ""))))
+
+  ;; Emit the complete Swift 6 wire, codec, turn runner, and ATOB engine.
+  (def emit-swift-wire ((app-name str)) -> str (emit-swift-wire-for app-name t)))
