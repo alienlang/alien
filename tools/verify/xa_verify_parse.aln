@@ -645,6 +645,8 @@
           (equal s "ffi-aes256-gcm-ctx-init") (equal s "ffi-aes256-gcm-ctx-seal")
           (equal s "ffi-aes256-gcm-ctx-open") (equal s "ffi-aes256-gcm-ctx-open-noclobb") (equal s "ffi-aes256-gcm-ctx-wipe")
           (equal s "ffi-hkdf-sha256-extract") (equal s "ffi-hkdf-sha256-expand") (equal s "ffi-hkdf-sha256-expand-label")
+          (equal s "bytes-hmac-sha384-init") (equal s "bytes-hmac-sha384-mac")
+          (equal s "bytes-aes128-ccm-star-seal") (equal s "bytes-aes128-ccm-star-open")
           (equal s "ffi-ext-bytes-wrap")
           (equal s "mut-bytes-set-u8!") (equal s "mut-bytes-set-u16!") (equal s "mut-bytes-set-u32!") (equal s "mut-bytes-set-i64!")
           (equal s "mut-bytes-fill!") (equal s "mut-bytes-copy-from!") (equal s "mut-bytes-swizzle4!")

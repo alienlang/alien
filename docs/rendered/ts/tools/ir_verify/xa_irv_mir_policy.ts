@@ -1774,6 +1774,7 @@ function xavAmirRtArityBLo(nm: string, c5: bigint): bigint {
         al_equal(nm, "rt_b_bytes_sha384") ||
         al_equal(nm, "rt_b_bytes_sha1") ||
         al_equal(nm, "rt_b_bytes_hmac_sha256_init") ||
+        al_equal(nm, "rt_b_bytes_hmac_sha384_init") ||
         al_equal(nm, "rt_b_bytes_sha256_midstate") ||
         al_equal(nm, "rt_b_bytes_keccak_f1600_4x"))) {
         return 1n;
@@ -1796,7 +1797,8 @@ function xavAmirRtArityBLo(nm: string, c5: bigint): bigint {
         al_equal(nm, "rt_b_bytes_aes128_ecb_decrypt_block") ||
         al_equal(nm, "rt_b_bytes_aes256_ecb_decrypt_block") ||
         al_equal(nm, "rt_b_bytes_hmac_sha1") ||
-        al_equal(nm, "rt_b_bytes_hmac_sha256_mac"))) {
+        al_equal(nm, "rt_b_bytes_hmac_sha256_mac") ||
+        al_equal(nm, "rt_b_bytes_hmac_sha384_mac"))) {
         return 2n;
       } else if ((al_equal(nm, "rt_b_bytes_patch_u32") ||
         al_equal(nm, "rt_b_bytes_write_file") ||
@@ -1839,7 +1841,10 @@ function xavAmirRtArityBLo(nm: string, c5: bigint): bigint {
         al_equal(nm, "rt_b_bytes_sha256_slice") ||
         al_equal(nm, "rt_b_bytes_hkdf_sha256_expand_label"))) {
         return 4n;
-      } else if ((al_equal(nm, "rt_b_bytes_blake2b_param") || al_equal(nm, "rt_b_bytes_sha256_from_midstate"))) {
+      } else if ((al_equal(nm, "rt_b_bytes_blake2b_param") ||
+        al_equal(nm, "rt_b_bytes_sha256_from_midstate") ||
+        al_equal(nm, "rt_b_bytes_aes128_ccm_star_seal") ||
+        al_equal(nm, "rt_b_bytes_aes128_ccm_star_open"))) {
         return 5n;
       } else {
         return -1n;

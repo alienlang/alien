@@ -1030,9 +1030,10 @@ func xaA64aeCbcmacIr(lbl any) any {
 		__th_4 := xaA64C4(alSym("ldr-x"), 12, 15, 16, __th_3)
 		__th_5 := xaA64C4(alSym("ldr-x"), 13, 15, 24, __th_4)
 		__th_6 := xaA64C2(alSym("lbl"), ".La_cm_lp", __th_5)
-		__th_7 := xaA64C3(alSym("cbz"), 13, ".La_cm_dn", __th_6)
-		__th_8 := xaA64C4(alSym("ldr-q"), 1, 12, 0, __th_7)
-		return xaA64C4(alSym("v-eor"), 0, 0, 1, __th_8)
+		__th_7 := xaA64C3(alSym("cmp-i"), 13, 0, __th_6)
+		__th_8 := xaA64C3(alSym("bcond"), "le", ".La_cm_dn", __th_7)
+		__th_9 := xaA64C4(alSym("ldr-q"), 1, 12, 0, __th_8)
+		return xaA64C4(alSym("v-eor"), 0, 0, 1, __th_9)
 	}()
 	return reverse(
 		func() any {

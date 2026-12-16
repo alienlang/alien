@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 13 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 17 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -944,374 +944,106 @@ func xaAirRtW1dAesDecPlanesRoutine() any {
 		[]any{alSym("rkp"), alSym("ptr")},
 		[]any{alSym("nr"), alSym("i64")},
 		[]any{alSym("pl"), alSym("ptr")},
-	}, alSym("->"), nil, []any{alSym("attrs"), alSym("noguard")}, []any{alSym("let*"), []any{
-		[]any{alSym("top"), alSym("i64"), []any{alSym("shl"), alSym("nr"), 6}},
-		[]any{alSym("r"), alSym("i64"), []any{alSym("-"), alSym("nr"), 1}},
-	}, []any{
-		alSym("store"),
-		alSym("i64"),
-		alSym("pl"),
-		0,
-		[]any{
-			alSym("xor"),
-			[]any{alSym("load"), alSym("i64"), alSym("pl"), 0},
-			[]any{alSym("load"), alSym("i64"), alSym("rkp"), alSym("top")},
-		},
-	}, []any{
-		alSym("store"),
-		alSym("i64"),
-		alSym("pl"),
-		8,
-		[]any{
-			alSym("xor"),
-			[]any{alSym("load"), alSym("i64"), alSym("pl"), 8},
-			[]any{alSym("load"), alSym("i64"), alSym("rkp"), []any{alSym("+"), alSym("top"), 8}},
-		},
-	}, []any{
-		alSym("store"),
-		alSym("i64"),
-		alSym("pl"),
-		16,
-		[]any{
-			alSym("xor"),
-			[]any{alSym("load"), alSym("i64"), alSym("pl"), 16},
-			[]any{alSym("load"), alSym("i64"), alSym("rkp"), []any{alSym("+"), alSym("top"), 16}},
-		},
-	}, []any{
-		alSym("store"),
-		alSym("i64"),
-		alSym("pl"),
-		24,
-		[]any{
-			alSym("xor"),
-			[]any{alSym("load"), alSym("i64"), alSym("pl"), 24},
-			[]any{alSym("load"), alSym("i64"), alSym("rkp"), []any{alSym("+"), alSym("top"), 24}},
-		},
-	}, []any{
-		alSym("store"),
-		alSym("i64"),
-		alSym("pl"),
-		32,
-		[]any{
-			alSym("xor"),
-			[]any{alSym("load"), alSym("i64"), alSym("pl"), 32},
-			[]any{alSym("load"), alSym("i64"), alSym("rkp"), []any{alSym("+"), alSym("top"), 32}},
-		},
-	}, []any{
-		alSym("store"),
-		alSym("i64"),
-		alSym("pl"),
-		40,
-		[]any{
-			alSym("xor"),
-			[]any{alSym("load"), alSym("i64"), alSym("pl"), 40},
-			[]any{alSym("load"), alSym("i64"), alSym("rkp"), []any{alSym("+"), alSym("top"), 40}},
-		},
-	}, []any{
-		alSym("store"),
-		alSym("i64"),
-		alSym("pl"),
-		48,
-		[]any{
-			alSym("xor"),
-			[]any{alSym("load"), alSym("i64"), alSym("pl"), 48},
-			[]any{alSym("load"), alSym("i64"), alSym("rkp"), []any{alSym("+"), alSym("top"), 48}},
-		},
-	}, []any{
-		alSym("store"),
-		alSym("i64"),
-		alSym("pl"),
-		56,
-		[]any{
-			alSym("xor"),
-			[]any{alSym("load"), alSym("i64"), alSym("pl"), 56},
-			[]any{alSym("load"), alSym("i64"), alSym("rkp"), []any{alSym("+"), alSym("top"), 56}},
-		},
-	}, []any{alSym("while"), []any{alSym(">="), alSym("r"), 0}, []any{alSym("let*"), []any{
-		[]any{alSym("ro"), alSym("i64"), []any{alSym("shl"), alSym("r"), 6}},
-		[]any{
-			alSym("q0"),
-			alSym("i64"),
-			xaAirRtW1dAesIsr([]any{alSym("load"), alSym("i64"), alSym("pl"), 0}),
-		},
-		[]any{
-			alSym("q1"),
-			alSym("i64"),
-			xaAirRtW1dAesIsr([]any{alSym("load"), alSym("i64"), alSym("pl"), 8}),
-		},
-		[]any{
-			alSym("q2"),
-			alSym("i64"),
-			xaAirRtW1dAesIsr([]any{alSym("load"), alSym("i64"), alSym("pl"), 16}),
-		},
-		[]any{
-			alSym("q3"),
-			alSym("i64"),
-			xaAirRtW1dAesIsr([]any{alSym("load"), alSym("i64"), alSym("pl"), 24}),
-		},
-		[]any{
-			alSym("q4"),
-			alSym("i64"),
-			xaAirRtW1dAesIsr([]any{alSym("load"), alSym("i64"), alSym("pl"), 32}),
-		},
-		[]any{
-			alSym("q5"),
-			alSym("i64"),
-			xaAirRtW1dAesIsr([]any{alSym("load"), alSym("i64"), alSym("pl"), 40}),
-		},
-		[]any{
-			alSym("q6"),
-			alSym("i64"),
-			xaAirRtW1dAesIsr([]any{alSym("load"), alSym("i64"), alSym("pl"), 48}),
-		},
-		[]any{
-			alSym("q7"),
-			alSym("i64"),
-			xaAirRtW1dAesIsr([]any{alSym("load"), alSym("i64"), alSym("pl"), 56}),
-		},
-	}, []any{
-		alSym("store"),
-		alSym("i64"),
-		alSym("pl"),
-		0,
-		[]any{
-			alSym("xor"),
-			[]any{alSym("xor"), alSym("q7"), alSym("q5")},
-			[]any{alSym("xor"), alSym("q2"), -1},
-		},
-	}, []any{
-		alSym("store"),
-		alSym("i64"),
-		alSym("pl"),
-		8,
-		[]any{alSym("xor"), []any{alSym("xor"), alSym("q0"), alSym("q6")}, alSym("q3")},
-	}, []any{
-		alSym("store"),
-		alSym("i64"),
-		alSym("pl"),
-		16,
-		[]any{
-			alSym("xor"),
-			[]any{alSym("xor"), alSym("q1"), alSym("q7")},
-			[]any{alSym("xor"), alSym("q4"), -1},
-		},
-	}, []any{
-		alSym("store"),
-		alSym("i64"),
-		alSym("pl"),
-		24,
-		[]any{alSym("xor"), []any{alSym("xor"), alSym("q2"), alSym("q0")}, alSym("q5")},
-	}, []any{
-		alSym("store"),
-		alSym("i64"),
-		alSym("pl"),
-		32,
-		[]any{alSym("xor"), []any{alSym("xor"), alSym("q3"), alSym("q1")}, alSym("q6")},
-	}, []any{
-		alSym("store"),
-		alSym("i64"),
-		alSym("pl"),
-		40,
-		[]any{alSym("xor"), []any{alSym("xor"), alSym("q4"), alSym("q2")}, alSym("q7")},
-	}, []any{
-		alSym("store"),
-		alSym("i64"),
-		alSym("pl"),
-		48,
-		[]any{alSym("xor"), []any{alSym("xor"), alSym("q5"), alSym("q3")}, alSym("q0")},
-	}, []any{
-		alSym("store"),
-		alSym("i64"),
-		alSym("pl"),
-		56,
-		[]any{alSym("xor"), []any{alSym("xor"), alSym("q6"), alSym("q4")}, alSym("q1")},
-	}, []any{alSym("call-void"), "rt_w1d_aes_bp_sbox_planes", alSym("pl"), -1}, []any{
+	}, alSym("->"), nil, []any{alSym("attrs"), alSym("noguard")}, []any{
 		alSym("let*"),
 		[]any{
-			[]any{alSym("s0"), alSym("i64"), []any{alSym("load"), alSym("i64"), alSym("pl"), 0}},
-			[]any{alSym("s1"), alSym("i64"), []any{alSym("load"), alSym("i64"), alSym("pl"), 8}},
-			[]any{alSym("s2"), alSym("i64"), []any{alSym("load"), alSym("i64"), alSym("pl"), 16}},
-			[]any{alSym("s3"), alSym("i64"), []any{alSym("load"), alSym("i64"), alSym("pl"), 24}},
-			[]any{alSym("s4"), alSym("i64"), []any{alSym("load"), alSym("i64"), alSym("pl"), 32}},
-			[]any{alSym("s5"), alSym("i64"), []any{alSym("load"), alSym("i64"), alSym("pl"), 40}},
-			[]any{alSym("s6"), alSym("i64"), []any{alSym("load"), alSym("i64"), alSym("pl"), 48}},
-			[]any{alSym("s7"), alSym("i64"), []any{alSym("load"), alSym("i64"), alSym("pl"), 56}},
+			[]any{alSym("top"), alSym("i64"), []any{alSym("shl"), alSym("nr"), 6}},
+			[]any{alSym("r"), alSym("i64"), []any{alSym("-"), alSym("nr"), 1}},
+		},
+		[]any{
+			alSym("store"),
+			alSym("i64"),
+			alSym("pl"),
+			0,
 			[]any{
-				alSym("c0"),
-				alSym("i64"),
-				[]any{
-					alSym("xor"),
-					[]any{
-						alSym("xor"),
-						[]any{alSym("xor"), alSym("s7"), alSym("s5")},
-						[]any{alSym("xor"), alSym("s2"), -1},
-					},
-					[]any{alSym("load"), alSym("i64"), alSym("rkp"), alSym("ro")},
-				},
-			},
-			[]any{
-				alSym("c1"),
-				alSym("i64"),
-				[]any{
-					alSym("xor"),
-					[]any{alSym("xor"), []any{alSym("xor"), alSym("s0"), alSym("s6")}, alSym("s3")},
-					[]any{alSym("load"), alSym("i64"), alSym("rkp"), []any{alSym("+"), alSym("ro"), 8}},
-				},
-			},
-			[]any{
-				alSym("c2"),
-				alSym("i64"),
-				[]any{
-					alSym("xor"),
-					[]any{
-						alSym("xor"),
-						[]any{alSym("xor"), alSym("s1"), alSym("s7")},
-						[]any{alSym("xor"), alSym("s4"), -1},
-					},
-					[]any{alSym("load"), alSym("i64"), alSym("rkp"), []any{alSym("+"), alSym("ro"), 16}},
-				},
-			},
-			[]any{
-				alSym("c3"),
-				alSym("i64"),
-				[]any{
-					alSym("xor"),
-					[]any{alSym("xor"), []any{alSym("xor"), alSym("s2"), alSym("s0")}, alSym("s5")},
-					[]any{alSym("load"), alSym("i64"), alSym("rkp"), []any{alSym("+"), alSym("ro"), 24}},
-				},
-			},
-			[]any{
-				alSym("c4"),
-				alSym("i64"),
-				[]any{
-					alSym("xor"),
-					[]any{alSym("xor"), []any{alSym("xor"), alSym("s3"), alSym("s1")}, alSym("s6")},
-					[]any{alSym("load"), alSym("i64"), alSym("rkp"), []any{alSym("+"), alSym("ro"), 32}},
-				},
-			},
-			[]any{
-				alSym("c5"),
-				alSym("i64"),
-				[]any{
-					alSym("xor"),
-					[]any{alSym("xor"), []any{alSym("xor"), alSym("s4"), alSym("s2")}, alSym("s7")},
-					[]any{alSym("load"), alSym("i64"), alSym("rkp"), []any{alSym("+"), alSym("ro"), 40}},
-				},
-			},
-			[]any{
-				alSym("c6"),
-				alSym("i64"),
-				[]any{
-					alSym("xor"),
-					[]any{alSym("xor"), []any{alSym("xor"), alSym("s5"), alSym("s3")}, alSym("s0")},
-					[]any{alSym("load"), alSym("i64"), alSym("rkp"), []any{alSym("+"), alSym("ro"), 48}},
-				},
-			},
-			[]any{
-				alSym("c7"),
-				alSym("i64"),
-				[]any{
-					alSym("xor"),
-					[]any{alSym("xor"), []any{alSym("xor"), alSym("s6"), alSym("s4")}, alSym("s1")},
-					[]any{alSym("load"), alSym("i64"), alSym("rkp"), []any{alSym("+"), alSym("ro"), 56}},
-				},
+				alSym("xor"),
+				[]any{alSym("load"), alSym("i64"), alSym("pl"), 0},
+				[]any{alSym("load"), alSym("i64"), alSym("rkp"), alSym("top")},
 			},
 		},
 		[]any{
-			alSym("if"),
-			[]any{alSym(">"), alSym("r"), 0},
+			alSym("store"),
+			alSym("i64"),
+			alSym("pl"),
+			8,
+			[]any{
+				alSym("xor"),
+				[]any{alSym("load"), alSym("i64"), alSym("pl"), 8},
+				[]any{alSym("load"), alSym("i64"), alSym("rkp"), []any{alSym("+"), alSym("top"), 8}},
+			},
+		},
+		[]any{
+			alSym("store"),
+			alSym("i64"),
+			alSym("pl"),
+			16,
+			[]any{
+				alSym("xor"),
+				[]any{alSym("load"), alSym("i64"), alSym("pl"), 16},
+				[]any{alSym("load"), alSym("i64"), alSym("rkp"), []any{alSym("+"), alSym("top"), 16}},
+			},
+		},
+		[]any{
+			alSym("store"),
+			alSym("i64"),
+			alSym("pl"),
+			24,
+			[]any{
+				alSym("xor"),
+				[]any{alSym("load"), alSym("i64"), alSym("pl"), 24},
+				[]any{alSym("load"), alSym("i64"), alSym("rkp"), []any{alSym("+"), alSym("top"), 24}},
+			},
+		},
+		[]any{
+			alSym("store"),
+			alSym("i64"),
+			alSym("pl"),
+			32,
+			[]any{
+				alSym("xor"),
+				[]any{alSym("load"), alSym("i64"), alSym("pl"), 32},
+				[]any{alSym("load"), alSym("i64"), alSym("rkp"), []any{alSym("+"), alSym("top"), 32}},
+			},
+		},
+		[]any{
+			alSym("store"),
+			alSym("i64"),
+			alSym("pl"),
+			40,
+			[]any{
+				alSym("xor"),
+				[]any{alSym("load"), alSym("i64"), alSym("pl"), 40},
+				[]any{alSym("load"), alSym("i64"), alSym("rkp"), []any{alSym("+"), alSym("top"), 40}},
+			},
+		},
+		[]any{
+			alSym("store"),
+			alSym("i64"),
+			alSym("pl"),
+			48,
+			[]any{
+				alSym("xor"),
+				[]any{alSym("load"), alSym("i64"), alSym("pl"), 48},
+				[]any{alSym("load"), alSym("i64"), alSym("rkp"), []any{alSym("+"), alSym("top"), 48}},
+			},
+		},
+		[]any{
+			alSym("store"),
+			alSym("i64"),
+			alSym("pl"),
+			56,
+			[]any{
+				alSym("xor"),
+				[]any{alSym("load"), alSym("i64"), alSym("pl"), 56},
+				[]any{alSym("load"), alSym("i64"), alSym("rkp"), []any{alSym("+"), alSym("top"), 56}},
+			},
+		},
+		[]any{
+			alSym("while"),
+			[]any{alSym(">="), alSym("r"), 0},
 			[]any{
 				alSym("let*"),
-				[]any{
-					[]any{
-						alSym("d0"),
-						alSym("i64"),
-						[]any{alSym("xor"), alSym("c0"), xaAirRtW1dAesRr2(alSym("c0"))},
-					},
-					[]any{
-						alSym("d1"),
-						alSym("i64"),
-						[]any{alSym("xor"), alSym("c1"), xaAirRtW1dAesRr2(alSym("c1"))},
-					},
-					[]any{
-						alSym("d2"),
-						alSym("i64"),
-						[]any{alSym("xor"), alSym("c2"), xaAirRtW1dAesRr2(alSym("c2"))},
-					},
-					[]any{
-						alSym("d3"),
-						alSym("i64"),
-						[]any{alSym("xor"), alSym("c3"), xaAirRtW1dAesRr2(alSym("c3"))},
-					},
-					[]any{
-						alSym("d4"),
-						alSym("i64"),
-						[]any{alSym("xor"), alSym("c4"), xaAirRtW1dAesRr2(alSym("c4"))},
-					},
-					[]any{
-						alSym("d5"),
-						alSym("i64"),
-						[]any{alSym("xor"), alSym("c5"), xaAirRtW1dAesRr2(alSym("c5"))},
-					},
-					[]any{
-						alSym("d6"),
-						alSym("i64"),
-						[]any{alSym("xor"), alSym("c6"), xaAirRtW1dAesRr2(alSym("c6"))},
-					},
-					[]any{
-						alSym("d7"),
-						alSym("i64"),
-						[]any{alSym("xor"), alSym("c7"), xaAirRtW1dAesRr2(alSym("c7"))},
-					},
-					[]any{alSym("b0"), alSym("i64"), []any{alSym("xor"), alSym("c0"), alSym("d6")}},
-					[]any{
-						alSym("b1"),
-						alSym("i64"),
-						[]any{alSym("xor"), alSym("c1"), []any{alSym("xor"), alSym("d7"), alSym("d6")}},
-					},
-					[]any{
-						alSym("b2"),
-						alSym("i64"),
-						[]any{alSym("xor"), alSym("c2"), []any{alSym("xor"), alSym("d0"), alSym("d7")}},
-					},
-					[]any{
-						alSym("b3"),
-						alSym("i64"),
-						[]any{alSym("xor"), alSym("c3"), []any{alSym("xor"), alSym("d1"), alSym("d6")}},
-					},
-					[]any{
-						alSym("b4"),
-						alSym("i64"),
-						[]any{
-							alSym("xor"),
-							alSym("c4"),
-							[]any{alSym("xor"), []any{alSym("xor"), alSym("d2"), alSym("d7")}, alSym("d6")},
-						},
-					},
-					[]any{
-						alSym("b5"),
-						alSym("i64"),
-						[]any{alSym("xor"), alSym("c5"), []any{alSym("xor"), alSym("d3"), alSym("d7")}},
-					},
-					[]any{alSym("b6"), alSym("i64"), []any{alSym("xor"), alSym("c6"), alSym("d4")}},
-					[]any{alSym("b7"), alSym("i64"), []any{alSym("xor"), alSym("c7"), alSym("d5")}},
-					[]any{alSym("v0"), alSym("i64"), xaAirRtW1dAesRr1(alSym("b0"))},
-					[]any{alSym("v1"), alSym("i64"), xaAirRtW1dAesRr1(alSym("b1"))},
-					[]any{alSym("v2"), alSym("i64"), xaAirRtW1dAesRr1(alSym("b2"))},
-					[]any{alSym("v3"), alSym("i64"), xaAirRtW1dAesRr1(alSym("b3"))},
-					[]any{alSym("v4"), alSym("i64"), xaAirRtW1dAesRr1(alSym("b4"))},
-					[]any{alSym("v5"), alSym("i64"), xaAirRtW1dAesRr1(alSym("b5"))},
-					[]any{alSym("v6"), alSym("i64"), xaAirRtW1dAesRr1(alSym("b6"))},
-					[]any{alSym("v7"), alSym("i64"), xaAirRtW1dAesRr1(alSym("b7"))},
-					[]any{alSym("t0"), alSym("i64"), []any{alSym("xor"), alSym("b0"), alSym("v0")}},
-					[]any{alSym("t1"), alSym("i64"), []any{alSym("xor"), alSym("b1"), alSym("v1")}},
-					[]any{alSym("t2"), alSym("i64"), []any{alSym("xor"), alSym("b2"), alSym("v2")}},
-					[]any{alSym("t3"), alSym("i64"), []any{alSym("xor"), alSym("b3"), alSym("v3")}},
-					[]any{alSym("t4"), alSym("i64"), []any{alSym("xor"), alSym("b4"), alSym("v4")}},
-					[]any{alSym("t5"), alSym("i64"), []any{alSym("xor"), alSym("b5"), alSym("v5")}},
-					[]any{alSym("t6"), alSym("i64"), []any{alSym("xor"), alSym("b6"), alSym("v6")}},
-					[]any{alSym("t7"), alSym("i64"), []any{alSym("xor"), alSym("b7"), alSym("v7")}},
-				},
+				alCons([]any{alSym("ro"), alSym("i64"), []any{alSym("shl"), alSym("r"), 6}}, xaAirRtW1dAesPlaneBinds("q", 1, 0, nil)),
 				[]any{
 					alSym("store"),
 					alSym("i64"),
@@ -1319,8 +1051,8 @@ func xaAirRtW1dAesDecPlanesRoutine() any {
 					0,
 					[]any{
 						alSym("xor"),
-						[]any{alSym("xor"), alSym("t7"), alSym("v0")},
-						xaAirRtW1dAesRr2(alSym("t0")),
+						[]any{alSym("xor"), alSym("q7"), alSym("q5")},
+						[]any{alSym("xor"), alSym("q2"), -1},
 					},
 				},
 				[]any{
@@ -1328,11 +1060,7 @@ func xaAirRtW1dAesDecPlanesRoutine() any {
 					alSym("i64"),
 					alSym("pl"),
 					8,
-					[]any{
-						alSym("xor"),
-						[]any{alSym("xor"), []any{alSym("xor"), alSym("t0"), alSym("t7")}, alSym("v1")},
-						xaAirRtW1dAesRr2(alSym("t1")),
-					},
+					[]any{alSym("xor"), []any{alSym("xor"), alSym("q0"), alSym("q6")}, alSym("q3")},
 				},
 				[]any{
 					alSym("store"),
@@ -1341,8 +1069,8 @@ func xaAirRtW1dAesDecPlanesRoutine() any {
 					16,
 					[]any{
 						alSym("xor"),
-						[]any{alSym("xor"), alSym("t1"), alSym("v2")},
-						xaAirRtW1dAesRr2(alSym("t2")),
+						[]any{alSym("xor"), alSym("q1"), alSym("q7")},
+						[]any{alSym("xor"), alSym("q4"), -1},
 					},
 				},
 				[]any{
@@ -1350,70 +1078,201 @@ func xaAirRtW1dAesDecPlanesRoutine() any {
 					alSym("i64"),
 					alSym("pl"),
 					24,
-					[]any{
-						alSym("xor"),
-						[]any{alSym("xor"), []any{alSym("xor"), alSym("t2"), alSym("t7")}, alSym("v3")},
-						xaAirRtW1dAesRr2(alSym("t3")),
-					},
+					[]any{alSym("xor"), []any{alSym("xor"), alSym("q2"), alSym("q0")}, alSym("q5")},
 				},
 				[]any{
 					alSym("store"),
 					alSym("i64"),
 					alSym("pl"),
 					32,
-					[]any{
-						alSym("xor"),
-						[]any{alSym("xor"), []any{alSym("xor"), alSym("t3"), alSym("t7")}, alSym("v4")},
-						xaAirRtW1dAesRr2(alSym("t4")),
-					},
+					[]any{alSym("xor"), []any{alSym("xor"), alSym("q3"), alSym("q1")}, alSym("q6")},
 				},
 				[]any{
 					alSym("store"),
 					alSym("i64"),
 					alSym("pl"),
 					40,
-					[]any{
-						alSym("xor"),
-						[]any{alSym("xor"), alSym("t4"), alSym("v5")},
-						xaAirRtW1dAesRr2(alSym("t5")),
-					},
+					[]any{alSym("xor"), []any{alSym("xor"), alSym("q4"), alSym("q2")}, alSym("q7")},
 				},
 				[]any{
 					alSym("store"),
 					alSym("i64"),
 					alSym("pl"),
 					48,
-					[]any{
-						alSym("xor"),
-						[]any{alSym("xor"), alSym("t5"), alSym("v6")},
-						xaAirRtW1dAesRr2(alSym("t6")),
-					},
+					[]any{alSym("xor"), []any{alSym("xor"), alSym("q5"), alSym("q3")}, alSym("q0")},
 				},
 				[]any{
 					alSym("store"),
 					alSym("i64"),
 					alSym("pl"),
 					56,
+					[]any{alSym("xor"), []any{alSym("xor"), alSym("q6"), alSym("q4")}, alSym("q1")},
+				},
+				[]any{alSym("call-void"), "rt_w1d_aes_bp_sbox_planes", alSym("pl"), -1},
+				[]any{
+					alSym("let*"),
 					[]any{
-						alSym("xor"),
-						[]any{alSym("xor"), alSym("t6"), alSym("v7")},
-						xaAirRtW1dAesRr2(alSym("t7")),
+						[]any{alSym("s0"), alSym("i64"), []any{alSym("load"), alSym("i64"), alSym("pl"), 0}},
+						[]any{alSym("s1"), alSym("i64"), []any{alSym("load"), alSym("i64"), alSym("pl"), 8}},
+						[]any{alSym("s2"), alSym("i64"), []any{alSym("load"), alSym("i64"), alSym("pl"), 16}},
+						[]any{alSym("s3"), alSym("i64"), []any{alSym("load"), alSym("i64"), alSym("pl"), 24}},
+						[]any{alSym("s4"), alSym("i64"), []any{alSym("load"), alSym("i64"), alSym("pl"), 32}},
+						[]any{alSym("s5"), alSym("i64"), []any{alSym("load"), alSym("i64"), alSym("pl"), 40}},
+						[]any{alSym("s6"), alSym("i64"), []any{alSym("load"), alSym("i64"), alSym("pl"), 48}},
+						[]any{alSym("s7"), alSym("i64"), []any{alSym("load"), alSym("i64"), alSym("pl"), 56}},
+						[]any{
+							alSym("c0"),
+							alSym("i64"),
+							[]any{
+								alSym("xor"),
+								[]any{
+									alSym("xor"),
+									[]any{alSym("xor"), alSym("s7"), alSym("s5")},
+									[]any{alSym("xor"), alSym("s2"), -1},
+								},
+								[]any{alSym("load"), alSym("i64"), alSym("rkp"), alSym("ro")},
+							},
+						},
+						[]any{
+							alSym("c1"),
+							alSym("i64"),
+							[]any{
+								alSym("xor"),
+								[]any{alSym("xor"), []any{alSym("xor"), alSym("s0"), alSym("s6")}, alSym("s3")},
+								[]any{alSym("load"), alSym("i64"), alSym("rkp"), []any{alSym("+"), alSym("ro"), 8}},
+							},
+						},
+						[]any{
+							alSym("c2"),
+							alSym("i64"),
+							[]any{
+								alSym("xor"),
+								[]any{
+									alSym("xor"),
+									[]any{alSym("xor"), alSym("s1"), alSym("s7")},
+									[]any{alSym("xor"), alSym("s4"), -1},
+								},
+								[]any{alSym("load"), alSym("i64"), alSym("rkp"), []any{alSym("+"), alSym("ro"), 16}},
+							},
+						},
+						[]any{
+							alSym("c3"),
+							alSym("i64"),
+							[]any{
+								alSym("xor"),
+								[]any{alSym("xor"), []any{alSym("xor"), alSym("s2"), alSym("s0")}, alSym("s5")},
+								[]any{alSym("load"), alSym("i64"), alSym("rkp"), []any{alSym("+"), alSym("ro"), 24}},
+							},
+						},
+						[]any{
+							alSym("c4"),
+							alSym("i64"),
+							[]any{
+								alSym("xor"),
+								[]any{alSym("xor"), []any{alSym("xor"), alSym("s3"), alSym("s1")}, alSym("s6")},
+								[]any{alSym("load"), alSym("i64"), alSym("rkp"), []any{alSym("+"), alSym("ro"), 32}},
+							},
+						},
+						[]any{
+							alSym("c5"),
+							alSym("i64"),
+							[]any{
+								alSym("xor"),
+								[]any{alSym("xor"), []any{alSym("xor"), alSym("s4"), alSym("s2")}, alSym("s7")},
+								[]any{alSym("load"), alSym("i64"), alSym("rkp"), []any{alSym("+"), alSym("ro"), 40}},
+							},
+						},
+						[]any{
+							alSym("c6"),
+							alSym("i64"),
+							[]any{
+								alSym("xor"),
+								[]any{alSym("xor"), []any{alSym("xor"), alSym("s5"), alSym("s3")}, alSym("s0")},
+								[]any{alSym("load"), alSym("i64"), alSym("rkp"), []any{alSym("+"), alSym("ro"), 48}},
+							},
+						},
+						[]any{
+							alSym("c7"),
+							alSym("i64"),
+							[]any{
+								alSym("xor"),
+								[]any{alSym("xor"), []any{alSym("xor"), alSym("s6"), alSym("s4")}, alSym("s1")},
+								[]any{alSym("load"), alSym("i64"), alSym("rkp"), []any{alSym("+"), alSym("ro"), 56}},
+							},
+						},
+					},
+					[]any{
+						alSym("if"),
+						[]any{alSym(">"), alSym("r"), 0},
+						alCons(alSym("let*"), alCons(xaAppendFast(
+							xaAirRtW1dAesPlaneBinds("d", 4, 0, nil),
+							xaAppendFast(
+								[]any{
+									[]any{alSym("b0"), alSym("i64"), []any{alSym("xor"), alSym("c0"), alSym("d6")}},
+									[]any{
+										alSym("b1"),
+										alSym("i64"),
+										[]any{alSym("xor"), alSym("c1"), []any{alSym("xor"), alSym("d7"), alSym("d6")}},
+									},
+									[]any{
+										alSym("b2"),
+										alSym("i64"),
+										[]any{alSym("xor"), alSym("c2"), []any{alSym("xor"), alSym("d0"), alSym("d7")}},
+									},
+									[]any{
+										alSym("b3"),
+										alSym("i64"),
+										[]any{alSym("xor"), alSym("c3"), []any{alSym("xor"), alSym("d1"), alSym("d6")}},
+									},
+									[]any{
+										alSym("b4"),
+										alSym("i64"),
+										[]any{
+											alSym("xor"),
+											alSym("c4"),
+											[]any{alSym("xor"), []any{alSym("xor"), alSym("d2"), alSym("d7")}, alSym("d6")},
+										},
+									},
+									[]any{
+										alSym("b5"),
+										alSym("i64"),
+										[]any{alSym("xor"), alSym("c5"), []any{alSym("xor"), alSym("d3"), alSym("d7")}},
+									},
+									[]any{alSym("b6"), alSym("i64"), []any{alSym("xor"), alSym("c6"), alSym("d4")}},
+									[]any{alSym("b7"), alSym("i64"), []any{alSym("xor"), alSym("c7"), alSym("d5")}},
+								},
+								xaAppendFast(
+									xaAirRtW1dAesPlaneBinds("v", 3, 0, nil),
+									[]any{
+										[]any{alSym("t0"), alSym("i64"), []any{alSym("xor"), alSym("b0"), alSym("v0")}},
+										[]any{alSym("t1"), alSym("i64"), []any{alSym("xor"), alSym("b1"), alSym("v1")}},
+										[]any{alSym("t2"), alSym("i64"), []any{alSym("xor"), alSym("b2"), alSym("v2")}},
+										[]any{alSym("t3"), alSym("i64"), []any{alSym("xor"), alSym("b3"), alSym("v3")}},
+										[]any{alSym("t4"), alSym("i64"), []any{alSym("xor"), alSym("b4"), alSym("v4")}},
+										[]any{alSym("t5"), alSym("i64"), []any{alSym("xor"), alSym("b5"), alSym("v5")}},
+										[]any{alSym("t6"), alSym("i64"), []any{alSym("xor"), alSym("b6"), alSym("v6")}},
+										[]any{alSym("t7"), alSym("i64"), []any{alSym("xor"), alSym("b7"), alSym("v7")}},
+									},
+								),
+							),
+						), xaAirRtW1dAesMcStores(nil, 0, nil))),
+						[]any{
+							alSym("progn"),
+							[]any{alSym("store"), alSym("i64"), alSym("pl"), 0, alSym("c0")},
+							[]any{alSym("store"), alSym("i64"), alSym("pl"), 8, alSym("c1")},
+							[]any{alSym("store"), alSym("i64"), alSym("pl"), 16, alSym("c2")},
+							[]any{alSym("store"), alSym("i64"), alSym("pl"), 24, alSym("c3")},
+							[]any{alSym("store"), alSym("i64"), alSym("pl"), 32, alSym("c4")},
+							[]any{alSym("store"), alSym("i64"), alSym("pl"), 40, alSym("c5")},
+							[]any{alSym("store"), alSym("i64"), alSym("pl"), 48, alSym("c6")},
+							[]any{alSym("store"), alSym("i64"), alSym("pl"), 56, alSym("c7")},
+						},
 					},
 				},
 			},
-			[]any{
-				alSym("progn"),
-				[]any{alSym("store"), alSym("i64"), alSym("pl"), 0, alSym("c0")},
-				[]any{alSym("store"), alSym("i64"), alSym("pl"), 8, alSym("c1")},
-				[]any{alSym("store"), alSym("i64"), alSym("pl"), 16, alSym("c2")},
-				[]any{alSym("store"), alSym("i64"), alSym("pl"), 24, alSym("c3")},
-				[]any{alSym("store"), alSym("i64"), alSym("pl"), 32, alSym("c4")},
-				[]any{alSym("store"), alSym("i64"), alSym("pl"), 40, alSym("c5")},
-				[]any{alSym("store"), alSym("i64"), alSym("pl"), 48, alSym("c6")},
-				[]any{alSym("store"), alSym("i64"), alSym("pl"), 56, alSym("c7")},
-			},
+			[]any{alSym("set!"), alSym("r"), []any{alSym("-"), alSym("r"), 1}},
 		},
-	}}, []any{alSym("set!"), alSym("r"), []any{alSym("-"), alSym("r"), 1}}}}}
+	}}
 }
 
 // Portable constant-time bitsliced AES-128/256 inverse block cipher and ECB builtins.
@@ -2123,258 +1982,213 @@ func xaAirRtW1dAesModeBuiltins() any {
 	}
 }
 
-// Variable-base 4-bit odd-signed-window P-256 scalar multiplication helper for `i64-vec-ecc` op 16 (e=1).
+// Readable lazy Alien-S v2 specs (part 1: error trap, AES block helper, feed, and CBC-MAC core) for AES-128-CCM*.
 // local
-func xaAirRtW1dEccVmulRoutine() any {
+func xaAirRtW1dAesCcmCoreSpecs() any {
+	return []any{
+		[]any{
+			"rt_w1d_ccm_bad",
+			nil,
+			[]any{alSym("val")},
+			[]any{alSym("attrs"), alSym("noguard"), alSym("noreturn")},
+			"(routine \"rt_w1d_ccm_bad\" () -> (val) (attrs noguard noreturn)\n        (call-void \"rt_fatal_str\" (data \"rt_d_aes128_ccm_bad\")) (ret (nil)))",
+		},
+		[]any{
+			"rt_w1d_ccm_aes",
+			[]any{
+				[]any{alSym("kp"), alSym("i64")},
+				[]any{alSym("ivp"), alSym("i64")},
+				[]any{alSym("dp"), alSym("i64")},
+				[]any{alSym("n"), alSym("i64")},
+				[]any{alSym("op"), alSym("i64")},
+				[]any{alSym("fl"), alSym("i64")},
+			},
+			nil,
+			[]any{alSym("attrs"), alSym("noguard")},
+			"(routine \"rt_w1d_ccm_aes\" ((kp i64) (ivp i64) (dp i64) (n i64) (op i64) (fl i64)) -> () (attrs noguard)\n        (if (<= n 0) (ret))\n        (if (< op 0)\n          (if (!= (and fl 2) 0)\n            (let ((ctx ptr (alloca 40)))\n              (store i64 ctx 0 kp) (store i64 ctx 8 ivp) (store i64 ctx 16 dp) (store i64 ctx 24 n) (store i64 ctx 32 ivp)\n              (call \"rt_aead_aes128_cbcmac_hw\" (ptr->i64 ctx)))\n            (call-void \"rt_w1d_aes_cbcmac_sw_run\" kp dp (shl n 4) ivp))\n          (if (!= (and fl 2) 0)\n            (let ((ctx ptr (alloca 40)))\n              (store i64 ctx 0 kp) (store i64 ctx 8 ivp) (store i64 ctx 16 dp) (store i64 ctx 24 n) (store i64 ctx 32 op)\n              (call \"rt_aead_aes128_ctr_hw\" (ptr->i64 ctx)))\n            (call-void \"rt_w1d_aes_ctr_sw_run\" kp ivp dp n op))))",
+		},
+		[]any{
+			"rt_w1d_ccm_feed",
+			[]any{
+				[]any{alSym("kp"), alSym("i64")},
+				[]any{alSym("out16"), alSym("i64")},
+				[]any{alSym("bp"), alSym("i64")},
+				[]any{alSym("len"), alSym("i64")},
+				[]any{alSym("fl"), alSym("i64")},
+			},
+			nil,
+			[]any{alSym("attrs"), alSym("noguard")},
+			"(routine \"rt_w1d_ccm_feed\" ((kp i64) (out16 i64) (bp i64) (len i64) (fl i64)) -> () (attrs noguard)\n        (let* ((nf i64 (shr len 4)) (tl i64 (and len 15)))\n          (if (> nf 0) (call-void \"rt_w1d_ccm_aes\" kp out16 bp nf -1 fl))\n          (if (> tl 0)\n            (let ((buf ptr (alloca 16)))\n              (store i64 buf 0 0) (store i64 buf 8 0)\n              (memcpy buf (i64->ptr (+ bp (shl nf 4))) tl)\n              (call-void \"rt_w1d_ccm_aes\" kp out16 (ptr->i64 buf) 1 -1 fl)\n              (call-void \"rt_w1d_aead_zero_buf\" buf 16)))))",
+		},
+		[]any{
+			"rt_w1d_ccm_mac",
+			[]any{
+				[]any{alSym("args"), alSym("ptr")},
+				[]any{alSym("out16"), alSym("i64")},
+				[]any{alSym("fl"), alSym("i64")},
+			},
+			nil,
+			[]any{alSym("attrs"), alSym("noguard")},
+			"(routine \"rt_w1d_ccm_mac\" ((args ptr) (out16 i64) (fl i64)) -> () (attrs noguard)\n        (let* ((kp i64 (load i64 args 0)) (np i64 (load i64 args 8)) (nlen i64 (load i64 args 16))\n               (ap i64 (load i64 args 24)) (alen i64 (load i64 args 32))\n               (pp i64 (load i64 args 40)) (plen i64 (load i64 args 48)) (tlen i64 (load i64 args 56))\n               (lval i64 (- 15 nlen)) (k i64 0)\n               (buf ptr (alloca 16)) (bi i64 (ptr->i64 buf)))\n          (store i64 (i64->ptr out16) 0 0) (store i64 (i64->ptr out16) 8 0)\n          (store i64 buf 0 0) (store i64 buf 8 0)\n          (store i8 buf 0 (trunc i8 (or (if (> alen 0) 64 0) (or (shl (shr (- tlen 2) 1) 3) (- lval 1)))))\n          (memcpy (ptr+ buf 1) (i64->ptr np) nlen)\n          (while (< k lval)\n            (store i8 buf (- 15 k) (trunc i8 (and (shr plen (shl k 3)) 255)))\n            (set! k (+ k 1)))\n          (call-void \"rt_w1d_ccm_aes\" kp out16 bi 1 -1 fl)\n          (if (> alen 0)\n            (let* ((hlen i64 (if (< alen 65280) 2 (if (< alen 4294967296) 6 10)))\n                   (take i64 (if (< (- 16 hlen) alen) (- 16 hlen) alen)))\n              (store i64 buf 0 0) (store i64 buf 8 0)\n              (if (== hlen 2)\n                (progn\n                  (store i8 buf 0 (trunc i8 (and (shr alen 8) 255)))\n                  (store i8 buf 1 (trunc i8 (and alen 255))))\n                (if (== hlen 6)\n                  (progn\n                    (store i8 buf 0 (trunc i8 255)) (store i8 buf 1 (trunc i8 254))\n                    (store i32 buf 2 (bswap32 (trunc i32 alen))))\n                  (progn\n                    (store i8 buf 0 (trunc i8 255)) (store i8 buf 1 (trunc i8 255))\n                    (store i64 buf 2 (bswap64 alen)))))\n              (memcpy (ptr+ buf hlen) (i64->ptr ap) take)\n              (call-void \"rt_w1d_ccm_aes\" kp out16 bi 1 -1 fl)\n              (if (> alen take) (call-void \"rt_w1d_ccm_feed\" kp out16 (+ ap take) (- alen take) fl))))\n          (call-void \"rt_w1d_ccm_feed\" kp out16 pp plen fl)\n          (call-void \"rt_w1d_aead_zero_buf\" buf 16)))",
+		},
+	}
+}
+
+// Readable lazy Alien-S v2 specs (part 2: fused x86-64 / portable driver and builtin entry) for AES-128-CCM*.
+// local
+func xaAirRtW1dAesCcmRunSpecs() any {
+	return []any{
+		[]any{
+			"rt_w1d_ccm_mask_out",
+			[]any{
+				[]any{alSym("op"), alSym("i64")},
+				[]any{alSym("plen"), alSym("i64")},
+				[]any{alSym("ok"), alSym("i64")},
+			},
+			nil,
+			[]any{alSym("attrs"), alSym("noguard")},
+			"(routine \"rt_w1d_ccm_mask_out\" ((op i64) (plen i64) (ok i64)) -> () (attrs noguard)\n        (let* ((mask i64 (- 0 ok)) (n8 i64 (and plen -8)) (i i64 0))\n          (while (< i n8)\n            (let ((p ptr (i64->ptr (+ op i))))\n              (store i64 p 0 (and (load i64 p 0) mask)))\n            (set! i (+ i 8)))\n          (while (< i plen)\n            (let ((p ptr (i64->ptr (+ op i))))\n              (store i8 p 0 (trunc i8 (and (zext i64 (load i8 p 0)) mask))))\n            (set! i (+ i 1)))))",
+		},
+		[]any{
+			"rt_w1d_ccm_run",
+			[]any{
+				[]any{alSym("args"), alSym("ptr")},
+				[]any{alSym("op"), alSym("i64")},
+				[]any{alSym("is_open"), alSym("i64")},
+			},
+			[]any{alSym("i64")},
+			[]any{alSym("attrs"), alSym("noguard")},
+			"(routine \"rt_w1d_ccm_run\" ((args ptr) (op i64) (is_open i64)) -> (i64) (attrs noguard)\n        (let* ((f0 i64 (load-acq i64 (i64->ptr (val->i64 (data \"rt_d_aead_hw_flags\"))) 0))\n               (fl i64 (if (!= f0 0) f0 (call \"rt_w1d_aead_hw_flags\")))\n               (kp i64 (load i64 args 0)) (np i64 (load i64 args 8)) (nlen i64 (load i64 args 16))\n               (ap i64 (load i64 args 24)) (alen i64 (load i64 args 32))\n               (pp i64 (load i64 args 40)) (plen i64 (load i64 args 48)) (tlen i64 (load i64 args 56))\n               (lval i64 (- 15 nlen)) (ok i64 1)\n               (st ptr (alloca 48)) (a0 ptr st) (tm ptr (ptr+ st 16)) (s0 ptr (ptr+ st 32)))\n          (store i64 a0 0 0) (store i64 a0 8 0)\n          (store i8 a0 0 (trunc i8 (- lval 1)))\n          (memcpy (ptr+ a0 1) (i64->ptr np) nlen)\n          (impl\n            (x86-64\n              (if (and (!= (and fl 2) 0) (> tlen 0) (<= alen 240))\n                (let* ((hdr ptr (alloca 272)) (ctx ptr (alloca 72))\n                       (bpos i64 (if (> alen 0) (and (+ (+ 18 alen) 15) -16) 16)))\n                  (store i8 hdr 0 (trunc i8 (or (if (> alen 0) 64 0) (or (shl (shr (- tlen 2) 1) 3) (- lval 1)))))\n                  (memcpy (ptr+ hdr 1) (i64->ptr np) nlen)\n                  (let ((k i64 0))\n                    (while (< k lval)\n                      (store i8 hdr (- 15 k) (trunc i8 (and (shr plen (shl k 3)) 255)))\n                      (set! k (+ k 1))))\n                  (if (> alen 0)\n                    (progn\n                      (store i8 hdr 16 (trunc i8 (and (shr alen 8) 255)))\n                      (store i8 hdr 17 (trunc i8 (and alen 255)))\n                      (memcpy (ptr+ hdr 18) (i64->ptr ap) alen)\n                      (let ((pa i64 (- bpos (+ 18 alen))))\n                        (if (> pa 0) (memset (ptr+ hdr (+ 18 alen)) (trunc i8 0) pa)))))\n                  (store i64 ctx 0 kp) (store i64 ctx 8 (ptr->i64 a0)) (store i64 ctx 16 (ptr->i64 hdr))\n                  (store i64 ctx 24 (if (== is_open 0) -1 -2)) (store i64 ctx 32 (shr bpos 4))\n                  (store i64 ctx 40 pp) (store i64 ctx 48 plen) (store i64 ctx 56 op) (store i64 ctx 64 (ptr->i64 tm))\n                  (call \"rt_aead_aes128_cbcmac_hw\" (ptr->i64 ctx))\n                  (if (== is_open 0)\n                    (memcpy (i64->ptr (+ op plen)) tm tlen)\n                    (let ((diff i64 0) (i i64 0))\n                      (if (== tlen 8)\n                        (set! diff (xor (load i64 tm 0) (load i64 (i64->ptr (+ pp plen)) 0)))\n                        (while (< i tlen)\n                          (set! diff (or diff (xor (zext i64 (load i8 tm i))\n                                                   (zext i64 (load i8 (i64->ptr (+ pp (+ plen i))) 0)))))\n                          (set! i (+ i 1))))\n                      (set! ok (select (== diff 0) 1 0))\n                      (call-void \"rt_w1d_ccm_mask_out\" op plen ok)))\n                  (call-void \"rt_w1d_aead_zero_buf\" hdr bpos)\n                  (call-void \"rt_w1d_aead_zero_buf\" st 32)\n                  (ret ok))))\n            (portable (progn)))\n          (if (== tlen 0)\n            (progn\n              (store i8 a0 15 (trunc i8 1))\n              (call-void \"rt_w1d_ccm_aes\" kp (ptr->i64 a0) pp plen op fl))\n            (progn\n              (store i64 s0 0 0) (store i64 s0 8 0)\n              (call-void \"rt_w1d_ccm_aes\" kp (ptr->i64 a0) (ptr->i64 s0) 16 (ptr->i64 s0) fl)\n              (store i8 a0 15 (trunc i8 1))\n              (if (== is_open 0)\n                (progn\n                  (call-void \"rt_w1d_ccm_mac\" args (ptr->i64 tm) fl)\n                  (call-void \"rt_w1d_ccm_aes\" kp (ptr->i64 a0) pp plen op fl)\n                  (let ((i i64 0))\n                    (while (< i tlen)\n                      (store i8 (i64->ptr (+ op (+ plen i))) 0\n                        (trunc i8 (xor (zext i64 (load i8 tm i)) (zext i64 (load i8 s0 i)))))\n                      (set! i (+ i 1)))))\n                (progn\n                  (call-void \"rt_w1d_ccm_aes\" kp (ptr->i64 a0) pp plen op fl)\n                  (store i64 args 40 op)\n                  (call-void \"rt_w1d_ccm_mac\" args (ptr->i64 tm) fl)\n                  (let ((diff i64 0) (i i64 0))\n                    (while (< i tlen)\n                      (set! diff (or diff (xor (xor (zext i64 (load i8 tm i)) (zext i64 (load i8 s0 i)))\n                                               (zext i64 (load i8 (i64->ptr (+ pp (+ plen i))) 0)))))\n                      (set! i (+ i 1)))\n                    (set! ok (select (== diff 0) 1 0))\n                    (call-void \"rt_w1d_ccm_mask_out\" op plen ok))))))\n          (call-void \"rt_w1d_aead_zero_buf\" st 48)\n          (if (== (and fl 2) 0) (call-void \"rt_w1d_aes_scrub_stack\"))\n          (ret ok)))",
+		},
+		[]any{
+			"rt_w1d_ccm_entry",
+			[]any{
+				[]any{alSym("is_open"), alSym("i64")},
+				[]any{alSym("key"), alSym("val")},
+				[]any{alSym("nonce"), alSym("val")},
+				[]any{alSym("aad"), alSym("val")},
+				[]any{alSym("data"), alSym("val")},
+				[]any{alSym("tlenv"), alSym("val")},
+			},
+			[]any{alSym("val")},
+			nil,
+			"(routine \"rt_w1d_ccm_entry\" ((is_open i64) (key val) (nonce val) (aad val) (data val) (tlenv val)) -> (val)\n        (let ((wk i64 (val->i64 key)) (wn i64 (val->i64 nonce)) (wa i64 (val->i64 aad))\n              (wd i64 (val->i64 data)) (wt i64 (val->i64 tlenv)))\n          (if (or (!= (and wk 7) 2) (or (!= (and wn 7) 2) (or (!= (and wa 7) 2) (!= (and wd 7) 2))))\n            (tailcall \"rt_w1d_err_not_str_val\"))\n          (if (!= (and wt 7) 0) (tailcall \"rt_w1d_err_not_num_val\"))\n          (let* ((ok i64 (- wk 2)) (on i64 (- wn 2)) (oa i64 (- wa 2)) (od i64 (- wd 2))\n                 (klen i64 (load i64 (i64->ptr ok) 8)) (nlen i64 (load i64 (i64->ptr on) 8))\n                 (alen i64 (load i64 (i64->ptr oa) 8)) (dlen i64 (load i64 (i64->ptr od) 8)) (tlen i64 (sar wt 3)))\n            (if (or (!= klen 16) (< nlen 7) (> nlen 13)\n                    (and (!= tlen 0) (or (< tlen 4) (> tlen 16) (!= (and tlen 1) 0))))\n              (tailcall \"rt_w1d_ccm_bad\"))\n            (if (and (!= is_open 0) (< dlen tlen)) (ret (nil)))\n            (let* ((plen i64 (if (== is_open 0) dlen (- dlen tlen)))\n                   (lval i64 (- 15 nlen))\n                   (out_len i64 (if (== is_open 0) (+ plen tlen) plen)))\n              (if (or (< plen 0) (> plen (- 268435456 tlen))\n                      (and (== lval 2) (>= plen 65536))\n                      (and (== lval 3) (>= plen 16777216)))\n                (tailcall \"rt_w1d_ccm_bad\"))\n              (let* ((totb i64 (and (+ out_len 24) -8)) (hp0 i64 (hp-get)) (lim i64 (hl-get)) (nxt i64 (+ hp0 totb))\n                     (fast i64 (select (or (> out_len 256) (== (tc-load sandbox) 2) (!= (tc-load arena-depth) 0)\n                                           (u< nxt hp0) (u> nxt lim)) 0 1)))\n                (let ((out val (nil)))\n                  (if (!= fast 0)\n                    (progn\n                      (hp-set nxt)\n                      (store i64 (i64->ptr hp0) 0 (or (shl totb 8) 16))\n                      (store i64 (i64->ptr hp0) 8 out_len)\n                      (store i64 (i64->ptr hp0) (- totb 8) 0)\n                      (set! out (i64->val (or hp0 2))))\n                    (progn\n                      (if (== (tc-load sandbox) 2)\n                        (call-void \"rt_w1d_sb_charge\" (+ 3 (shr (+ alen (shl plen 1)) 4))))\n                      (set! out (call \"rt_str_alloc_any\" out_len))))\n                  (let* ((args ptr (alloca 64))\n                         (ok2 i64 (- (val->i64 key) 2)) (on2 i64 (- (val->i64 nonce) 2))\n                         (oa2 i64 (- (val->i64 aad) 2)) (od2 i64 (- (val->i64 data) 2)) (oo i64 (- (val->i64 out) 2)))\n                    (store i64 args 0 (+ ok2 16)) (store i64 args 8 (+ on2 16)) (store i64 args 16 nlen)\n                    (store i64 args 24 (+ oa2 16)) (store i64 args 32 alen)\n                    (store i64 args 40 (+ od2 16)) (store i64 args 48 plen) (store i64 args 56 tlen)\n                    (let ((rc i64 (call \"rt_w1d_ccm_run\" args (+ oo 16) is_open)))\n                      (ret (i64->val (select (== rc 1) (val->i64 out) 7)))))))))))",
+		},
+	}
+}
+
+// Thin builtin entry wrappers for `bytes-aes128-ccm-star-{seal,open}` forwarding to `rt_w1d_ccm_entry`.
+// local
+func xaAirRtW1dAesCcmEntries() any {
 	return []any{
 		[]any{
 			alSym("routine"),
-			"rt_w1d_ecc_p256_vmul",
-			[]any{[]any{alSym("$x7"), alSym("sb"), alSym("kp"), alSym("hw")}},
+			"rt_b_bytes_aes128_ccm_star_seal",
+			[]any{
+				[]any{alSym("key"), alSym("val")},
+				[]any{alSym("nonce"), alSym("val")},
+				[]any{alSym("aad"), alSym("val")},
+				[]any{alSym("pt"), alSym("val")},
+				[]any{alSym("tlen"), alSym("val")},
+			},
 			alSym("->"),
+			[]any{alSym("val")},
+			[]any{
+				alSym("tailcall"),
+				"rt_w1d_ccm_entry",
+				0,
+				alSym("key"),
+				alSym("nonce"),
+				alSym("aad"),
+				alSym("pt"),
+				alSym("tlen"),
+			},
+		},
+		[]any{
+			alSym("routine"),
+			"rt_b_bytes_aes128_ccm_star_open",
+			[]any{
+				[]any{alSym("key"), alSym("val")},
+				[]any{alSym("nonce"), alSym("val")},
+				[]any{alSym("aad"), alSym("val")},
+				[]any{alSym("ct"), alSym("val")},
+				[]any{alSym("tlen"), alSym("val")},
+			},
+			alSym("->"),
+			[]any{alSym("val")},
+			[]any{
+				alSym("tailcall"),
+				"rt_w1d_ccm_entry",
+				1,
+				alSym("key"),
+				alSym("nonce"),
+				alSym("aad"),
+				alSym("ct"),
+				alSym("tlen"),
+			},
+		},
+	}
+}
+
+// Readable lazy Alien-S v2 specs (part 1): original 4-bit op 16 `rt_w1d_ecc_p256_vmul`, field dispatch `rt_w1d_p256_op`,
+// and dedicated op 27 `rt_w1d_p256_inv` (x86-64 half-delta safegcd or portable 12-mul addition chain).
+// local
+func xaAirRtW1dEccVmul4InvSpecs() any {
+	return []any{
+		[]any{
+			"rt_w1d_ecc_p256_vmul",
+			[]any{
+				[]any{alSym("sb"), alSym("i64")},
+				[]any{alSym("kp"), alSym("i64")},
+				[]any{alSym("hw"), alSym("i64")},
+			},
 			nil,
 			[]any{alSym("attrs"), alSym("noguard")},
+			"(routine \"rt_w1d_ecc_p256_vmul\" ((sb i64) (kp i64) (hw i64)) -> () (attrs noguard)\n        (let* ((k ptr (i64->ptr kp))\n               (k0 i64 (load i64 k 0)) (k1 i64 (load i64 k 8)) (k2 i64 (load i64 k 16))\n               (k3 i64 (load i64 k 24)) (k4 i64 (load i64 k 32))\n               (w0 i64 (or k0 (shl k1 52))) (w1 i64 (or (shr k1 12) (shl k2 40)))\n               (w2 i64 (or (shr k2 24) (shl k3 28))) (w3 i64 (or (shr k3 36) (shl k4 16)))\n               (qt ptr (alloca 512)) (qti i64 (ptr->i64 qt)) (u ptr (alloca 32))\n               (z0 ptr (alloca 32)) (ny ptr (alloca 32))\n               (z0i i64 (ptr->i64 z0)) (nyi i64 (ptr->i64 ny)) (m i64 0))\n          (while (< m 8)\n            (memcpy (ptr+ qt (shl m 6)) (i64->ptr (+ (+ sb 800) (* m 96))) 64)\n            (set! m (+ m 1)))\n          (store i64 u 0 (or (shr w0 1) (shl w1 63)))\n          (store i64 u 8 (or (shr w1 1) (shl w2 63)))\n          (store i64 u 16 (or (shr w2 1) (shl w3 63)))\n          (store i64 u 24 (shr w3 1))\n          (memset z0 (trunc i8 0) 32)\n          (let ((idx63 i64 (and (shr (load i64 u 24) 60) 7)))\n            (if (!= hw 0)\n              (call-void \"rt_ecc_lookup_hw\" sb qti 2 8 idx63)\n              (call-void \"rt_w1d_ecc_lookup\" sb qti 8 8 idx63))\n            (memcpy (i64->ptr (+ sb 64)) (i64->ptr (+ sb 672)) 32))\n          (let ((j i64 62))\n            (while (>= j 1)\n              (let* ((wj i64 (load i64 u (shl (shr j 4) 3)))\n                     (vj i64 (and (shr wj (shl (and j 15) 2)) 15))\n                     (neg i64 (xor (shr vj 3) 1))\n                     (idx i64 (and (xor vj (- 0 neg)) 7)))\n                (if (!= hw 0)\n                  (progn\n                    (call-void \"rt_p256_dbl_hw\" sb 4)\n                    (call-void \"rt_ecc_lookup_hw\" (+ sb 96) qti 2 8 idx)\n                    (call-void \"rt_p256_madd_hw\" sb (+ sb 96) neg (+ sb 320)))\n                  (progn\n                    (call-void \"rt_w1d_ecc_p256_dbl_sw\" sb 4)\n                    (call-void \"rt_w1d_ecc_lookup\" (+ sb 96) qti 8 8 idx)\n                    (call-void \"rt_w1d_ecc_p256_madd_sw\" sb (+ sb 96) neg (+ sb 320)))))\n              (set! j (- j 1))))\n          (let* ((v0 i64 (and (load i64 u 0) 15)) (neg0 i64 (xor (shr v0 3) 1))\n                 (idx0 i64 (and (xor v0 (- 0 neg0)) 7)))\n            (if (!= hw 0)\n              (progn\n                (call-void \"rt_p256_dbl_hw\" sb 4)\n                (call-void \"rt_ecc_lookup_hw\" (+ sb 192) qti 2 8 idx0)\n                (call-void \"rt_p256_sub_hw\" nyi z0i (+ sb 224)))\n              (progn\n                (call-void \"rt_w1d_ecc_p256_dbl_sw\" sb 4)\n                (call-void \"rt_w1d_ecc_lookup\" (+ sb 192) qti 8 8 idx0)\n                (call-void \"rt_w1d_ecc_sub\" nyi z0i (+ sb 224) 1)))\n            (call-void \"rt_w1d_ecc_cmov\" (+ sb 224) nyi 4 (- 0 neg0))\n            (memcpy (i64->ptr (+ sb 256)) (i64->ptr (+ sb 672)) 32))\n          (call-void \"rt_w1d_aead_zero_buf\" qt 512)\n          (call-void \"rt_w1d_aead_zero_buf\" u 32)\n          (call-void \"rt_w1d_aead_zero_buf\" ny 32)))",
+		},
+		[]any{
+			"rt_w1d_p256_op",
 			[]any{
-				alSym("let*"),
-				[]any{
-					[]any{alSym("k"), alSym("ptr"), []any{alSym("i64->ptr"), alSym("kp")}},
-					[]any{
-						alSym("$x2"),
-						alSym("k0"),
-						[]any{alSym("load"), alSym("i64"), alSym("k"), 0},
-						alSym("k1"),
-						[]any{alSym("load"), alSym("i64"), alSym("k"), 8},
-						alSym("k2"),
-						[]any{alSym("load"), alSym("i64"), alSym("k"), 16},
-						alSym("k3"),
-						[]any{alSym("load"), alSym("i64"), alSym("k"), 24},
-						alSym("k4"),
-						[]any{alSym("load"), alSym("i64"), alSym("k"), 32},
-						alSym("w0"),
-						[]any{alSym("or"), alSym("k0"), []any{alSym("shl"), alSym("k1"), 52}},
-						alSym("w1"),
-						[]any{alSym("or"), []any{alSym("shr"), alSym("k1"), 12}, []any{alSym("shl"), alSym("k2"), 40}},
-						alSym("w2"),
-						[]any{alSym("or"), []any{alSym("shr"), alSym("k2"), 24}, []any{alSym("shl"), alSym("k3"), 28}},
-						alSym("w3"),
-						[]any{alSym("or"), []any{alSym("shr"), alSym("k3"), 36}, []any{alSym("shl"), alSym("k4"), 16}},
-					},
-					[]any{alSym("qt"), alSym("ptr"), []any{alSym("alloca"), 512}},
-					[]any{alSym("qti"), alSym("i64"), []any{alSym("ptr->i64"), alSym("qt")}},
-					[]any{alSym("u"), alSym("ptr"), []any{alSym("alloca"), 32}},
-					[]any{alSym("z0"), alSym("ptr"), []any{alSym("alloca"), 32}},
-					[]any{alSym("ny"), alSym("ptr"), []any{alSym("alloca"), 32}},
-					[]any{
-						alSym("$x2"),
-						alSym("z0i"),
-						[]any{alSym("ptr->i64"), alSym("z0")},
-						alSym("nyi"),
-						[]any{alSym("ptr->i64"), alSym("ny")},
-						alSym("m"),
-						0,
-					},
-				},
-				[]any{
-					alSym("while"),
-					[]any{alSym("<"), alSym("m"), 8},
-					[]any{
-						alSym("memcpy"),
-						[]any{alSym("ptr+"), alSym("qt"), []any{alSym("shl"), alSym("m"), 6}},
-						[]any{
-							alSym("i64->ptr"),
-							[]any{alSym("+"), []any{alSym("+"), alSym("sb"), 800}, []any{alSym("*"), alSym("m"), 96}},
-						},
-						64,
-					},
-					[]any{alSym("$x23"), alSym("m"), 1},
-				},
-				[]any{
-					alSym("$x3"),
-					alSym("u"),
-					0,
-					[]any{alSym("or"), []any{alSym("shr"), alSym("w0"), 1}, []any{alSym("shl"), alSym("w1"), 63}},
-					8,
-					[]any{alSym("or"), []any{alSym("shr"), alSym("w1"), 1}, []any{alSym("shl"), alSym("w2"), 63}},
-					16,
-					[]any{alSym("or"), []any{alSym("shr"), alSym("w2"), 1}, []any{alSym("shl"), alSym("w3"), 63}},
-					24,
-					[]any{alSym("shr"), alSym("w3"), 1},
-				},
-				[]any{alSym("memset"), alSym("z0"), 0, 32},
-				[]any{
-					alSym("$x9"),
-					[]any{
-						alSym("idx63"),
-						[]any{
-							alSym("and"),
-							[]any{alSym("shr"), []any{alSym("load"), alSym("i64"), alSym("u"), 24}, 60},
-							7,
-						},
-					},
-					[]any{
-						alSym("$x12"),
-						alSym("hw"),
-						[]any{alSym("call-void"), "rt_ecc_lookup_hw", alSym("sb"), alSym("qti"), 2, 8, alSym("idx63")},
-						[]any{alSym("call-void"), "rt_w1d_ecc_lookup", alSym("sb"), alSym("qti"), 8, 8, alSym("idx63")},
-					},
-					[]any{
-						alSym("memcpy"),
-						[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("sb"), 64}},
-						[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("sb"), 672}},
-						32,
-					},
-				},
-				[]any{
-					alSym("$x9"),
-					[]any{alSym("j"), 62},
-					[]any{
-						alSym("while"),
-						[]any{alSym(">="), alSym("j"), 1},
-						[]any{
-							alSym("$x8"),
-							[]any{
-								alSym("wj"),
-								[]any{
-									alSym("load"),
-									alSym("i64"),
-									alSym("u"),
-									[]any{alSym("shl"), []any{alSym("shr"), alSym("j"), 4}, 3},
-								},
-								alSym("vj"),
-								[]any{
-									alSym("and"),
-									[]any{alSym("shr"), alSym("wj"), []any{alSym("shl"), []any{alSym("and"), alSym("j"), 15}, 2}},
-									15,
-								},
-								alSym("neg"),
-								[]any{alSym("xor"), []any{alSym("shr"), alSym("vj"), 3}, 1},
-								alSym("idx"),
-								[]any{alSym("and"), []any{alSym("xor"), alSym("vj"), []any{alSym("-"), 0, alSym("neg")}}, 7},
-							},
-							[]any{
-								alSym("$x12"),
-								alSym("hw"),
-								[]any{
-									alSym("progn"),
-									[]any{alSym("call-void"), "rt_p256_dbl_hw", alSym("sb"), 4},
-									[]any{
-										alSym("call-void"),
-										"rt_ecc_lookup_hw",
-										[]any{alSym("+"), alSym("sb"), 96},
-										alSym("qti"),
-										2,
-										8,
-										alSym("idx"),
-									},
-									[]any{
-										alSym("call-void"),
-										"rt_p256_madd_hw",
-										alSym("sb"),
-										[]any{alSym("+"), alSym("sb"), 96},
-										alSym("neg"),
-										[]any{alSym("+"), alSym("sb"), 320},
-									},
-								},
-								[]any{
-									alSym("progn"),
-									[]any{alSym("call-void"), "rt_w1d_ecc_p256_dbl_sw", alSym("sb"), 4},
-									[]any{
-										alSym("call-void"),
-										"rt_w1d_ecc_lookup",
-										[]any{alSym("+"), alSym("sb"), 96},
-										alSym("qti"),
-										8,
-										8,
-										alSym("idx"),
-									},
-									[]any{
-										alSym("call-void"),
-										"rt_w1d_ecc_p256_madd_sw",
-										alSym("sb"),
-										[]any{alSym("+"), alSym("sb"), 96},
-										alSym("neg"),
-										[]any{alSym("+"), alSym("sb"), 320},
-									},
-								},
-							},
-						},
-						[]any{alSym("$x24"), alSym("j"), 1},
-					},
-				},
-				[]any{
-					alSym("$x8"),
-					[]any{
-						alSym("v0"),
-						[]any{alSym("and"), []any{alSym("load"), alSym("i64"), alSym("u"), 0}, 15},
-						alSym("neg0"),
-						[]any{alSym("xor"), []any{alSym("shr"), alSym("v0"), 3}, 1},
-						alSym("idx0"),
-						[]any{alSym("and"), []any{alSym("xor"), alSym("v0"), []any{alSym("-"), 0, alSym("neg0")}}, 7},
-					},
-					[]any{
-						alSym("$x12"),
-						alSym("hw"),
-						[]any{
-							alSym("progn"),
-							[]any{alSym("call-void"), "rt_p256_dbl_hw", alSym("sb"), 4},
-							[]any{
-								alSym("call-void"),
-								"rt_ecc_lookup_hw",
-								[]any{alSym("+"), alSym("sb"), 192},
-								alSym("qti"),
-								2,
-								8,
-								alSym("idx0"),
-							},
-							[]any{
-								alSym("call-void"),
-								"rt_p256_sub_hw",
-								alSym("nyi"),
-								alSym("z0i"),
-								[]any{alSym("+"), alSym("sb"), 224},
-							},
-						},
-						[]any{
-							alSym("progn"),
-							[]any{alSym("call-void"), "rt_w1d_ecc_p256_dbl_sw", alSym("sb"), 4},
-							[]any{
-								alSym("call-void"),
-								"rt_w1d_ecc_lookup",
-								[]any{alSym("+"), alSym("sb"), 192},
-								alSym("qti"),
-								8,
-								8,
-								alSym("idx0"),
-							},
-							[]any{
-								alSym("call-void"),
-								"rt_w1d_ecc_sub",
-								alSym("nyi"),
-								alSym("z0i"),
-								[]any{alSym("+"), alSym("sb"), 224},
-								1,
-							},
-						},
-					},
-					[]any{
-						alSym("call-void"),
-						"rt_w1d_ecc_cmov",
-						[]any{alSym("+"), alSym("sb"), 224},
-						alSym("nyi"),
-						4,
-						[]any{alSym("-"), 0, alSym("neg0")},
-					},
-					[]any{
-						alSym("memcpy"),
-						[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("sb"), 256}},
-						[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("sb"), 672}},
-						32,
-					},
-				},
-				[]any{alSym("call-void"), "rt_w1d_aead_zero_buf", alSym("qt"), 512},
-				[]any{alSym("call-void"), "rt_w1d_aead_zero_buf", alSym("u"), 32},
-				[]any{alSym("call-void"), "rt_w1d_aead_zero_buf", alSym("ny"), 32},
+				[]any{alSym("k"), alSym("i64")},
+				[]any{alSym("d"), alSym("i64")},
+				[]any{alSym("a"), alSym("i64")},
+				[]any{alSym("b"), alSym("i64")},
+				[]any{alSym("hw"), alSym("i64")},
+				[]any{alSym("tp"), alSym("i64")},
 			},
+			nil,
+			[]any{alSym("attrs"), alSym("noguard")},
+			"(routine \"rt_w1d_p256_op\" ((k i64) (d i64) (a i64) (b i64) (hw i64) (tp i64)) -> () (attrs noguard)\n        (if (== k 0)\n          (if (!= hw 0) (call-void \"rt_p256_mont_mul_hw\" d a b) (call-void \"rt_w1d_ecc_mul\" d a b 1 tp))\n          (if (== k 1)\n            (if (!= hw 0) (call-void \"rt_p256_mont_sq_hw\" d a b) (call-void \"rt_w1d_ecc_sqr\" d a b 1 tp))\n            (if (== k 2)\n              (if (!= hw 0) (call-void \"rt_p256_add_hw\" d a b) (call-void \"rt_w1d_ecc_add\" d a b 1))\n              (if (!= hw 0) (call-void \"rt_p256_sub_hw\" d a b) (call-void \"rt_w1d_ecc_sub\" d a b 1))))))",
+		},
+		[]any{
+			"rt_w1d_p256_inv",
+			[]any{
+				[]any{alSym("dp"), alSym("i64")},
+				[]any{alSym("ap"), alSym("i64")},
+				[]any{alSym("hw"), alSym("i64")},
+				[]any{alSym("tp"), alSym("i64")},
+			},
+			nil,
+			[]any{alSym("attrs"), alSym("noguard")},
+			"(routine \"rt_w1d_p256_inv\" ((dp i64) (ap i64) (hw i64) (tp i64)) -> () (attrs noguard)\n        (if (!= hw 0) (progn (call-void \"rt_p256_mont_sq_hw\" dp ap 0) (ret)))\n        (let* ((t ptr (alloca 192))\n               (i0 i64 (ptr->i64 t)) (i1 i64 (+ i0 32)) (i2 i64 (+ i0 64))\n               (i3 i64 (+ i0 96)) (i4 i64 (+ i0 128)) (ai i64 (+ i0 160)))\n          (memcpy (i64->ptr ai) (i64->ptr ap) 32)\n          (call-void \"rt_w1d_ecc_sqr\" i0 ai 1 1 tp) (call-void \"rt_w1d_ecc_mul\" i0 i0 ai 1 tp)\n          (call-void \"rt_w1d_ecc_sqr\" i1 i0 1 1 tp) (call-void \"rt_w1d_ecc_mul\" i1 i1 ai 1 tp)\n          (call-void \"rt_w1d_ecc_sqr\" i2 i1 3 1 tp) (call-void \"rt_w1d_ecc_mul\" i2 i2 i1 1 tp)\n          (call-void \"rt_w1d_ecc_sqr\" i3 i2 6 1 tp) (call-void \"rt_w1d_ecc_mul\" i3 i3 i2 1 tp)\n          (call-void \"rt_w1d_ecc_sqr\" i2 i3 3 1 tp) (call-void \"rt_w1d_ecc_mul\" i2 i2 i1 1 tp)\n          (call-void \"rt_w1d_ecc_sqr\" i3 i2 15 1 tp) (call-void \"rt_w1d_ecc_mul\" i3 i3 i2 1 tp)\n          (call-void \"rt_w1d_ecc_sqr\" i4 i3 2 1 tp) (call-void \"rt_w1d_ecc_mul\" i4 i4 i0 1 tp)\n          (call-void \"rt_w1d_ecc_sqr\" i0 i4 32 1 tp) (call-void \"rt_w1d_ecc_mul\" i0 i0 ai 1 tp)\n          (call-void \"rt_w1d_ecc_sqr\" i0 i0 128 1 tp) (call-void \"rt_w1d_ecc_mul\" i0 i0 i4 1 tp)\n          (call-void \"rt_w1d_ecc_sqr\" i0 i0 32 1 tp) (call-void \"rt_w1d_ecc_mul\" i0 i0 i4 1 tp)\n          (call-void \"rt_w1d_ecc_sqr\" i0 i0 30 1 tp) (call-void \"rt_w1d_ecc_mul\" i0 i0 i3 1 tp)\n          (call-void \"rt_w1d_ecc_sqr\" i0 i0 2 1 tp) (call-void \"rt_w1d_ecc_mul\" i1 i0 ai 1 tp)\n          (memcpy (i64->ptr dp) (i64->ptr i1) 32)\n          (call-void \"rt_w1d_aead_zero_buf\" t 192)))",
+		},
+	}
+}
+
+// Readable lazy Alien-S v2 specs (part 2): dedicated op 26 `rt_w1d_ecc_p256_vmul5` (5-bit 16-entry affine multiply).
+// local
+func xaAirRtW1dEccVmul5Specs() any {
+	return []any{
+		[]any{
+			"rt_w1d_ecc_p256_vmul5",
+			[]any{
+				[]any{alSym("sb"), alSym("i64")},
+				[]any{alSym("kp"), alSym("i64")},
+				[]any{alSym("hw"), alSym("i64")},
+			},
+			nil,
+			[]any{alSym("attrs"), alSym("noguard")},
+			"(routine \"rt_w1d_ecc_p256_vmul5\" ((sb i64) (kp i64) (hw i64)) -> () (attrs noguard)\n        (let* ((buf ptr (alloca 2144))\n               (qti i64 (ptr->i64 buf)) (hsi i64 (+ qti 1024)) (sci i64 (+ qti 1504))\n               (p0x i64 sci) (p0y i64 (+ sci 32)) (p2x i64 (+ sci 64)) (p2y i64 (+ sci 96))\n               (zacc i64 (+ sci 128)) (zinv i64 (+ sci 160))\n               (t0 i64 (+ sci 192)) (t1 i64 (+ sci 224)) (t2 i64 (+ sci 256))\n               (t3 i64 (+ sci 288)) (t4 i64 (+ sci 320)) (t5 i64 (+ sci 352))\n               (tp i64 (+ sci 384)) (ui i64 (+ sci 448)) (z0i i64 (+ sci 480))\n               (nyi i64 (+ sci 512)) (qpi i64 (+ sci 544)) (stp i64 (+ sci 608))\n               (c1 i64 (+ sb 672)) (qx0 i64 (+ sb 800)) (qy0 i64 (+ sb 832)) (i i64 1))\n          (memcpy buf (i64->ptr qx0) 64)\n          (call-void \"rt_w1d_p256_op\" 2 zacc qy0 qy0 hw tp)\n          (call-void \"rt_w1d_p256_op\" 1 t0 qy0 1 hw tp)\n          (call-void \"rt_w1d_p256_op\" 0 t1 qx0 t0 hw tp)\n          (call-void \"rt_w1d_p256_op\" 2 t1 t1 t1 hw tp)\n          (call-void \"rt_w1d_p256_op\" 2 p0x t1 t1 hw tp)\n          (call-void \"rt_w1d_p256_op\" 3 t2 qx0 c1 hw tp)\n          (call-void \"rt_w1d_p256_op\" 2 t3 qx0 c1 hw tp)\n          (call-void \"rt_w1d_p256_op\" 0 t2 t2 t3 hw tp)\n          (call-void \"rt_w1d_p256_op\" 2 t3 t2 t2 hw tp)\n          (call-void \"rt_w1d_p256_op\" 2 t2 t3 t2 hw tp)\n          (call-void \"rt_w1d_p256_op\" 1 t3 t2 1 hw tp)\n          (call-void \"rt_w1d_p256_op\" 2 t4 p0x p0x hw tp)\n          (call-void \"rt_w1d_p256_op\" 3 p2x t3 t4 hw tp)\n          (call-void \"rt_w1d_p256_op\" 1 t3 t0 1 hw tp)\n          (call-void \"rt_w1d_p256_op\" 2 t3 t3 t3 hw tp)\n          (call-void \"rt_w1d_p256_op\" 2 t3 t3 t3 hw tp)\n          (call-void \"rt_w1d_p256_op\" 2 p0y t3 t3 hw tp)\n          (call-void \"rt_w1d_p256_op\" 3 t3 p0x p2x hw tp)\n          (call-void \"rt_w1d_p256_op\" 0 t3 t2 t3 hw tp)\n          (call-void \"rt_w1d_p256_op\" 3 p2y t3 p0y hw tp)\n          (while (< i 16)\n            (let* ((px i64 (if (== i 1) p0x (+ qti (shl (- i 1) 6)))) (py i64 (+ px 32))\n                   (qi i64 (+ qti (shl i 6))) (qyi i64 (+ qi 32)) (hi i64 (+ hsi (shl (- i 1) 5))))\n              (call-void \"rt_w1d_p256_op\" 3 hi p2x px hw tp)\n              (call-void \"rt_w1d_p256_op\" 1 t0 hi 1 hw tp)\n              (call-void \"rt_w1d_p256_op\" 0 t1 px t0 hw tp)\n              (call-void \"rt_w1d_p256_op\" 0 p2x p2x t0 hw tp)\n              (call-void \"rt_w1d_p256_op\" 3 t2 p2x t1 hw tp)\n              (call-void \"rt_w1d_p256_op\" 3 t4 p2y py hw tp)\n              (call-void \"rt_w1d_p256_op\" 0 t3 py t2 hw tp)\n              (if (< i 15) (call-void \"rt_w1d_p256_op\" 0 p2y p2y t2 hw tp))\n              (call-void \"rt_w1d_p256_op\" 1 t5 t4 1 hw tp)\n              (call-void \"rt_w1d_p256_op\" 3 t5 t5 t1 hw tp)\n              (call-void \"rt_w1d_p256_op\" 3 qi t5 p2x hw tp)\n              (call-void \"rt_w1d_p256_op\" 3 t5 t1 qi hw tp)\n              (call-void \"rt_w1d_p256_op\" 0 t5 t4 t5 hw tp)\n              (call-void \"rt_w1d_p256_op\" 3 qyi t5 t3 hw tp)\n              (call-void \"rt_w1d_p256_op\" 0 zacc zacc hi hw tp))\n            (set! i (+ i 1)))\n          (call-void \"rt_w1d_p256_inv\" zinv zacc hw tp)\n          (set! i 15)\n          (while (>= i 1)\n            (let* ((qi i64 (+ qti (shl i 6))) (qyi i64 (+ qi 32)))\n              (call-void \"rt_w1d_p256_op\" 1 t0 zinv 1 hw tp)\n              (call-void \"rt_w1d_p256_op\" 0 t1 t0 zinv hw tp)\n              (call-void \"rt_w1d_p256_op\" 0 qi qi t0 hw tp)\n              (call-void \"rt_w1d_p256_op\" 0 qyi qyi t1 hw tp)\n              (if (> i 1) (call-void \"rt_w1d_p256_op\" 0 zinv zinv (+ hsi (shl (- i 1) 5)) hw tp)))\n            (set! i (- i 1)))\n          (let* ((k ptr (i64->ptr kp)) (u ptr (i64->ptr ui))\n                 (k0 i64 (load i64 k 0)) (k1 i64 (load i64 k 8)) (k2 i64 (load i64 k 16))\n                 (k3 i64 (load i64 k 24)) (k4 i64 (load i64 k 32))\n                 (w0 i64 (or k0 (shl k1 52))) (w1 i64 (or (shr k1 12) (shl k2 40)))\n                 (w2 i64 (or (shr k2 24) (shl k3 28))) (w3 i64 (or (shr k3 36) (shl k4 16))))\n            (store i64 u 0 (or (shr w0 1) (shl w1 63)))\n            (store i64 u 8 (or (shr w1 1) (shl w2 63)))\n            (store i64 u 16 (or (shr w2 1) (shl w3 63)))\n            (store i64 u 24 (shr w3 1))\n            (memset (i64->ptr z0i) (trunc i8 0) 32)\n            (memcpy (i64->ptr sb) buf 64)\n            (memcpy (i64->ptr (+ sb 64)) (i64->ptr c1) 32)\n            (let ((j i64 50))\n              (while (>= j 1)\n                (let* ((bit i64 (* j 5)) (wi i64 (shr bit 6)) (bo i64 (and bit 63))\n                       (lo i64 (load i64 u (shl wi 3)))\n                       (vj i64 (and (if (<= bo 59)\n                                      (shr lo bo)\n                                      (or (shr lo bo) (shl (load i64 u (shl (+ wi 1) 3)) (- 64 bo))))\n                                    31))\n                       (neg i64 (xor (shr vj 4) 1))\n                       (idx i64 (and (xor vj (- 0 neg)) 15)))\n                  (if (!= hw 0)\n                    (progn\n                      (call-void \"rt_p256_dbl_hw\" sb 5)\n                      (call-void \"rt_ecc_lookup_hw\" qpi qti 2 16 idx)\n                      (call-void \"rt_p256_madd_hw\" sb qpi neg stp))\n                    (progn\n                      (call-void \"rt_w1d_ecc_p256_dbl_sw\" sb 5)\n                      (call-void \"rt_w1d_ecc_lookup\" qpi qti 8 16 idx)\n                      (call-void \"rt_w1d_ecc_p256_madd_sw\" sb qpi neg stp))))\n                (set! j (- j 1))))\n            (let* ((v0 i64 (and (load i64 u 0) 31)) (neg0 i64 (xor (shr v0 4) 1))\n                   (idx0 i64 (and (xor v0 (- 0 neg0)) 15)))\n              (if (!= hw 0)\n                (progn\n                  (call-void \"rt_p256_dbl_hw\" sb 5)\n                  (call-void \"rt_ecc_lookup_hw\" (+ sb 192) qti 2 16 idx0)\n                  (call-void \"rt_p256_sub_hw\" nyi z0i (+ sb 224)))\n                (progn\n                  (call-void \"rt_w1d_ecc_p256_dbl_sw\" sb 5)\n                  (call-void \"rt_w1d_ecc_lookup\" (+ sb 192) qti 8 16 idx0)\n                  (call-void \"rt_w1d_ecc_sub\" nyi z0i (+ sb 224) 1)))\n              (call-void \"rt_w1d_ecc_cmov\" (+ sb 224) nyi 4 (- 0 neg0))\n              (memcpy (i64->ptr (+ sb 256)) (i64->ptr c1) 32)))\n          (call-void \"rt_w1d_aead_zero_buf\" buf 2144)))",
 		},
 	}
 }
@@ -2543,19 +2357,43 @@ func xaAirRtW1dSha1Raw() any {
 			xaAirRtW1dHmacSha1Routines(),
 			xaAppendFast(
 				xaAirRtW1dAesBlkSw(),
-				xaAppendFast(xaAirRtW1dAesModeBuiltins(), xaAirRtW1dEccVmulRoutine()),
+				xaAppendFast(xaAirRtW1dAesModeBuiltins(), xaAirRtW1dAesCcmEntries()),
 			),
 		),
 	))
 }
 
-// Complete SHA-1, HMAC-SHA1, and AES block-mode routine list merged into `xa-air-rt-w1d-routines` (eagerly expanded).
+// Complete SHA-1, HMAC-SHA1, AES block-mode/CCM*, and P-256 ECC routine list merged into `xa-air-rt-w1d-routines` (eagerly expanded).
 func xaAirRtW1dSha1Routines() any {
-	return xaAirRtW1nExpandList(xaAirRtW1dSha1Raw(), nil, xaAirRtW1nStmpl(), nil)
+	return xaAppendFast(
+		xaAirRtW1nExpandList(xaAirRtW1dSha1Raw(), nil, xaAirRtW1nStmpl(), nil),
+		xaAppendFast(
+			xaAirRtW1dParseOneLoop(xaAirRtW1dAesCcmCoreSpecs(), nil),
+			xaAppendFast(
+				xaAirRtW1dParseOneLoop(xaAirRtW1dAesCcmRunSpecs(), nil),
+				xaAppendFast(
+					xaAirRtW1dParseOneLoop(xaAirRtW1dEccVmul4InvSpecs(), nil),
+					xaAirRtW1dParseOneLoop(xaAirRtW1dEccVmul5Specs(), nil),
+				),
+			),
+		),
+	)
 }
 
-// Lazy SHA-1, HMAC-SHA1, and AES block-mode routine list merged into `xa-air-rt-w1d-routines-lazy` (expanded on demand).
+// Lazy SHA-1, HMAC-SHA1, AES block-mode/CCM*, and P-256 ECC routine list merged into `xa-air-rt-w1d-routines-lazy` (expanded on demand).
 func xaAirRtW1dSha1RoutinesLazy() any {
-	return xaAirRtW1nLazyList(xaAirRtW1dSha1Raw(), alSym("w2p"), nil, nil)
+	return xaAppendFast(
+		xaAirRtW1nLazyList(xaAirRtW1dSha1Raw(), alSym("w2p"), nil, nil),
+		xaAppendFast(
+			xaAirRtW1dParseOneLazyLoop(xaAirRtW1dAesCcmCoreSpecs(), nil),
+			xaAppendFast(
+				xaAirRtW1dParseOneLazyLoop(xaAirRtW1dAesCcmRunSpecs(), nil),
+				xaAppendFast(
+					xaAirRtW1dParseOneLazyLoop(xaAirRtW1dEccVmul4InvSpecs(), nil),
+					xaAirRtW1dParseOneLazyLoop(xaAirRtW1dEccVmul5Specs(), nil),
+				),
+			),
+		),
+	)
 }
 

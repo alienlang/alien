@@ -1127,6 +1127,10 @@ func xanImpureOpP(_ sym: Any?) -> Any? {
             s == "ffi-hkdf-sha256-extract" ||
             s == "ffi-hkdf-sha256-expand" ||
             s == "ffi-hkdf-sha256-expand-label" ||
+            s == "bytes-hmac-sha384-init" ||
+            s == "bytes-hmac-sha384-mac" ||
+            s == "bytes-aes128-ccm-star-seal" ||
+            s == "bytes-aes128-ccm-star-open" ||
             s == "ffi-ext-bytes-wrap" ||
             s == "mut-bytes-set-u8!" ||
             s == "mut-bytes-set-u16!" ||

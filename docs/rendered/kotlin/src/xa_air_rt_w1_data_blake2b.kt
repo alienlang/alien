@@ -25,7 +25,7 @@ private fun xaAirRtW1dB2bSigmaRowBytes(row: Any?, acc: Any?): Any? {
     }
 }
 
-// Flatten all 12 RFC 7693 SIGMA rows into a 192-byte byte-offset table for `.rodata` (appended after IV at `iv+64`).
+// Flatten all 10 RFC 7693 SIGMA rows into a 160-byte byte-offset table for `.rodata` (appended after IV at `iv+64`).
 private fun xaAirRtW1dB2bSigmaBytes(rows: Any?, acc: Any?): Any? {
     if (rows == null) {
         return reverse(acc)
@@ -34,7 +34,7 @@ private fun xaAirRtW1dB2bSigmaBytes(rows: Any?, acc: Any?): Any? {
     }
 }
 
-// Static BLAKE2b and Argon2 data: 64-byte LE IV + 192-byte SIGMA byte-offset table at `iv+64`, and error messages.
+// Static BLAKE2b and Argon2 data: 64-byte LE IV + 160-byte SIGMA byte-offset table at `iv+64`, and error messages.
 fun xaAirRtW1dBlake2bData(): Any? {
     return listOf(
         listOf(
@@ -61,7 +61,7 @@ fun xaAirRtW1dBlake2bData(): Any? {
     )
 }
 
-// RFC 7693 Section 2.7 message-word permutation rows for rounds 0..11 (rows 10 and 11 repeat 0 and 1).
+// RFC 7693 Section 2.7 message-word permutation rows 0..9 (rounds 10 and 11 wrap to rows 0 and 1 in the loop).
 private fun xaAirRtW1dB2bSigma(): Any? {
     return listOf(
         listOf(0L, 1L, 2L, 3L, 4L, 5L, 6L, 7L, 8L, 9L, 10L, 11L, 12L, 13L, 14L, 15L),
@@ -73,9 +73,7 @@ private fun xaAirRtW1dB2bSigma(): Any? {
         listOf(12L, 5L, 1L, 15L, 14L, 13L, 4L, 10L, 0L, 7L, 6L, 3L, 9L, 2L, 8L, 11L),
         listOf(13L, 11L, 7L, 14L, 12L, 1L, 3L, 9L, 5L, 0L, 15L, 4L, 8L, 6L, 2L, 10L),
         listOf(6L, 15L, 14L, 9L, 11L, 3L, 0L, 8L, 12L, 2L, 13L, 7L, 1L, 4L, 10L, 5L),
-        listOf(10L, 2L, 8L, 4L, 7L, 6L, 1L, 5L, 15L, 11L, 9L, 14L, 3L, 12L, 13L, 0L),
-        listOf(0L, 1L, 2L, 3L, 4L, 5L, 6L, 7L, 8L, 9L, 10L, 11L, 12L, 13L, 14L, 15L),
-        listOf(14L, 10L, 4L, 8L, 9L, 15L, 13L, 6L, 1L, 12L, 0L, 2L, 11L, 7L, 5L, 3L)
+        listOf(10L, 2L, 8L, 4L, 7L, 6L, 1L, 5L, 15L, 11L, 9L, 14L, 3L, 12L, 13L, 0L)
     )
 }
 
@@ -169,8 +167,20 @@ private fun xaAirRtW1dBlake2bCompressRoutine(): Any? {
                 "while",
                 listOf("<", "r", 12L),
                 Pair("progn", body),
-                listOf("set!", "sp", listOf("ptr+", "sp", 16L)),
-                listOf("set!", "r", listOf("+", "r", 1L))
+                listOf("set!", "r", listOf("+", "r", 1L)),
+                listOf(
+                    "set!",
+                    "sp",
+                    listOf(
+                        "ptr+",
+                        "iv",
+                        listOf(
+                            "+",
+                            64L,
+                            listOf("shl", listOf("select", listOf("<", "r", 10L), "r", listOf("-", "r", 10L)), 4L)
+                        )
+                    )
+                )
             ),
             listOf(
                 "store",

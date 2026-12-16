@@ -586,6 +586,8 @@
           (equal s "ffi-aes256-gcm-ctx-init") (equal s "ffi-aes256-gcm-ctx-seal")
           (equal s "ffi-aes256-gcm-ctx-open") (equal s "ffi-aes256-gcm-ctx-open-noclobb") (equal s "ffi-aes256-gcm-ctx-wipe")
           (equal s "ffi-hkdf-sha256-extract") (equal s "ffi-hkdf-sha256-expand") (equal s "ffi-hkdf-sha256-expand-label")
+          (equal s "bytes-hmac-sha384-init") (equal s "bytes-hmac-sha384-mac")
+          (equal s "bytes-aes128-ccm-star-seal") (equal s "bytes-aes128-ccm-star-open")
           (equal s "sys-fd-read-ptr") (equal s "sys-fd-read-exact-ptr")
           (equal s "sys-fd-write-ptr")
           (equal s "sys-fd-read-bytes") (equal s "sys-fd-write-bytes")))))

@@ -952,6 +952,8 @@
     ((or (equal name "rt_b_hmac_sha256") (equal name "rt_b_bytes_hmac_sha1")
          (equal name "rt_b_bytes_hmac_sha256_mac")) "hmac")
     ((or (equal name "rt_b_bytes_hkdf_sha256_expand") (equal name "rt_b_bytes_hkdf_sha256_expand_label")) "hkdf")
+    ((or (equal name "rt_b_bytes_hmac_sha384_init") (equal name "rt_b_bytes_hmac_sha384_mac")
+         (equal name "rt_b_bytes_aes128_ccm_star_seal") (equal name "rt_b_bytes_aes128_ccm_star_open")) "wl-crypto")
     ((equal name "rt_b_bytes_sha256_from_midstate") "sha256-mid")
     ((or (equal name "rt_b_bytes_blake2b") (equal name "rt_b_bytes_blake2b_param")) "blake2b")
     ((or (equal name "rt_b_bytes_aes128_ecb_block") (equal name "rt_b_bytes_aes256_ecb_block")

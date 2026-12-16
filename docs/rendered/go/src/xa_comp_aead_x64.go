@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 260 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 279 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -4702,12 +4702,22 @@ func xaRtAeadNeededP(rtNames any) any {
 																																																																				(!(xaSbHasP("rt_b_bytes_sha384", rtNames) == nil)),
 																																																																				func() any {
 																																																																					return alOr(
-																																																																						(!(xaSbHasP("rt_b_i32_vec_argon2_fill_block", rtNames) == nil)),
+																																																																						(!(xaSbHasP("rt_b_bytes_hmac_sha384_init", rtNames) == nil)),
 																																																																						func() any {
 																																																																							return alOr(
-																																																																								(!(xaSbHasP("rt_fbip_i32_vec_argon2_fill_block", rtNames) == nil)),
+																																																																								(!(xaSbHasP("rt_b_bytes_hmac_sha384_mac", rtNames) == nil)),
 																																																																								func() any {
-																																																																									return xaRtAeadSimdNeededP(rtNames)
+																																																																									return alOr(
+																																																																										(!(xaSbHasP("rt_b_i32_vec_argon2_fill_block", rtNames) == nil)),
+																																																																										func() any {
+																																																																											return alOr(
+																																																																												(!(xaSbHasP("rt_fbip_i32_vec_argon2_fill_block", rtNames) == nil)),
+																																																																												func() any {
+																																																																													return xaRtAeadSimdNeededP(rtNames)
+																																																																												},
+																																																																											)
+																																																																										},
+																																																																									)
 																																																																								},
 																																																																							)
 																																																																						},
@@ -4952,47 +4962,93 @@ func xaEccRed25519(acc any) any {
 	return xaEccStore4(a5, 8)
 }
 
-// One Montgomery step on t[i] = m: t += m p 2^(64 i) (p = 2^256 - 2^224 + 2^192 + 2^96 - 1, rsi = p[3]),
-// deferring the carry out of t[i+4] into dead register r(8+i) (for i < 3) or rbx (i = 3): zero adc0 tail.
+// One `T_lo`-only Montgomery step on `r8..r11` with `mulx p3` (`rsi = p3`): rotates `(t0,t1,t2,t3)` with zero
+// dependency on `r12..r15` and zero overflow in `adc $0, t0` (`hi(m*p3) <= 2^64 - 2^32`). 9 instructions per step.
 // local
-func xaEccPstep(acc any, i any) any {
-	t := (8 + i)
-	c := func() any { if (i == 3) { return 3 }; return t }()
-	a0 := xaAsm(xaAeadMulx(xaAsm(acc, movRr(2, t)), 5, 1, 6), movRr(0, t), shlRi(0, 32), shrRi(2, 32))
-	a1 := func() any { if (i == 3) { return a0 }; return xaAsm(a0, xorRr(t, t)) }()
-	return xaAeadAdcRi8(
-		xaAsm(a1, addRr((t + 1), 0), adcRr((t + 2), 2), adcRr((t + 3), 1), adcRr((t + 4), 5)),
-		c,
-		0,
-	)
+func xaEccPstepTlom(acc any, t0 any, t1 any, t2 any, t3 any) any {
+	a0 := xaAeadMulx(xaAsm(acc, movRr(2, t0)), t0, 1, 6)
+	a1 := xaAsm(a0, movRr(0, 2), shlRi(0, 32), shrRi(2, 32))
+	return xaAeadAdcRi8(xaAsm(a1, addRr(t1, 0), adcRr(t2, 2), adcRr(t3, 1)), t0, 0)
 }
 
-// Reduce `r8..r15 * 2^-256 mod p` into canonical `r12..r15` (four deferred-carry steps, 4-op fold, cmovc sub p).
+// One 0-`mulx` `T_lo`-only Montgomery step on `r8..r11`: uses shifts + `sub/sbb` so reduction runs on ALU ports
+// in parallel with `a^2` `mulx` instructions with zero multiply-port contention. 10 instructions per step.
+// local
+func xaEccPstepTlo0(acc any, t0 any, t1 any, t2 any, t3 any) any {
+	a0 := xaAsm(
+		acc,
+		movRr(0, t0),
+		shlRi(0, 32),
+		movRr(2, t0),
+		shrRi(2, 32),
+		movRr(1, t0),
+		subRr(1, 0),
+		sbbRr(t0, 2),
+	)
+	return xaAeadAdcRi8(xaAsm(a0, addRr(t1, 0), adcRr(t2, 2), adcRr(t3, 1)), t0, 0)
+}
+
+// Canonical conditional subtraction `r12..r15 -= p` (top carry in rbx, rsi = p[3]): returns canonical `[0, p-1]` in `r12..r15`.
+// local
+func xaEccP256CsubFin(acc any) any {
+	a0 := xaAsm(acc, movRr(8, 12), movRr(9, 13), movRr(10, 14), movRr(11, 15), movRi(0, 4294967295))
+	a1 := xaEccGrp1I8(xaAsm(xaEccGrp1I8(a0, 5, 12, -1), sbbRr(13, 0)), 3, 14, 0)
+	a2 := xaEccGrp1I8(xaAsm(a1, sbbRr(15, 6)), 3, 3, 0)
+	return xaEccCmovc(xaEccCmovc(xaEccCmovc(xaEccCmovc(a2, 12, 8), 13, 9), 14, 10), 15, 11)
+}
+
+// Reduce `r8..r15 * 2^-256 mod p` into canonical `r12..r15` using `T_lo`-only reduction (`mulx` for mul, 0-`mulx` for sqr).
+// local
+func xaEccRedp256RegK(acc any, sqrP any) any {
+	a0 := func() any {
+		if alTruthy(sqrP) {
+			return xaEccPstepTlo0(
+				xaEccPstepTlo0(xaEccPstepTlo0(xaEccPstepTlo0(acc, 8, 9, 10, 11), 9, 10, 11, 8), 10, 11, 8, 9),
+				11,
+				8,
+				9,
+				10,
+			)
+		} else {
+			s0 := xaAsm(acc, movRi(6, -4294967295))
+			return xaEccPstepTlom(
+				xaEccPstepTlom(xaEccPstepTlom(xaEccPstepTlom(s0, 8, 9, 10, 11), 9, 10, 11, 8), 10, 11, 8, 9),
+				11,
+				8,
+				9,
+				10,
+			)
+		}
+	}()
+	a1 := xaAeadAdcRi8(
+		xaAsm(a0, xorRr(3, 3), addRr(12, 8), adcRr(13, 9), adcRr(14, 10), adcRr(15, 11)),
+		3,
+		0,
+	)
+	a2 := func() any { if alTruthy(sqrP) { return xaAsm(a1, movRi(6, -4294967295)) }; return a1 }()
+	return xaEccP256CsubFin(a2)
+}
+
+// Default `mul` P-256 reduction (`mulx` `T_lo`).
 // local
 func xaEccRedp256Reg(acc any) any {
-	a0 := xaAsm(acc, movRi(6, -4294967295), xorRr(3, 3))
-	a1 := xaEccPstep(xaEccPstep(xaEccPstep(xaEccPstep(a0, 0), 1), 2), 3)
-	a2 := xaAsm(
-		xaAeadAdcRi8(xaAsm(a1, addRr(13, 8), adcRr(14, 9), adcRr(15, 10)), 3, 0),
-		movRr(8, 12),
-		movRr(9, 13),
-		movRr(10, 14),
-		movRr(11, 15),
-		movRi(0, 4294967295),
-	)
-	a3 := xaEccGrp1I8(xaAsm(xaEccGrp1I8(a2, 5, 12, -1), sbbRr(13, 0)), 3, 14, 0)
-	a4 := xaEccGrp1I8(xaAsm(a3, sbbRr(15, 6)), 3, 3, 0)
-	return xaEccCmovc(xaEccCmovc(xaEccCmovc(xaEccCmovc(a4, 12, 8), 13, 9), 14, 10), 15, 11)
+	return xaEccRedp256RegK(acc, nil)
+}
+
+// Reduction for field f (0 = 2^255 - 19, 1 = P-256), choosing `sqr-p` variant for P-256.
+// local
+func xaEccRedK(acc any, f any, sqrP any) any {
+	if (f == 0) {
+		return xaEccRed25519(acc)
+	} else {
+		return xaEccStore4(xaEccRedp256RegK(acc, sqrP), 12)
+	}
 }
 
 // Reduction for field f (0 = 2^255 - 19, 1 = P-256).
 // local
 func xaEccRed(acc any, f any) any {
-	if (f == 0) {
-		return xaEccRed25519(acc)
-	} else {
-		return xaEccStore4(xaEccRedp256Reg(acc), 12)
-	}
+	return xaEccRedK(acc, f, nil)
 }
 
 // Zero the scratch GPRs, restore rbx, rbp, r12..r15 and return 1.
@@ -5025,24 +5081,409 @@ func xaRtEccMulOnto(acc any, lbl any, f any) any {
 	return xaEccExit(xaEccRed(xaEccProd(a0, 3), f))
 }
 
+// Emit `imul r64` (`REX.W F7 /5`): signed 64x64 -> 128-bit `rdx:rax = rax * r64`.
+// local
+func xaEccImulR(acc any, r any) any {
+	return xaAeadEmitBytes(
+		acc,
+		[]any{(72 + func() any { if (r >= 8) { return 1 }; return 0 }()), 247, (232 + alMod(r, 8))},
+	)
+}
+
+// Signed 128-bit arithmetic shift right by 59 of `(hi:lo)` in registers `(rh:rl)` using scratch `rcx`.
+// local
+func xaEccInvSar59(acc any, rl any, rh any) any {
+	return xaAsm(acc, shrRi(rl, 59), movRr(1, rh), shlRi(1, 5), orRr(rl, 1), sarRi(rh, 59))
+}
+
+// Emit one unrolled limb `i` (0..4) of `(f, g) = ((u*f + v*g) >> 59, (q*f + r*g) >> 59)` with static `[rsp+disp]`.
+// local
+func xaEccInvFgLimb(acc any, i any) any {
+	fo := (8 * i)
+	go_ := (40 + fo)
+	a0 := xaEccImulR(xaAsm(acc, movRm(3, 4, fo), movRm(6, 4, go_), movRr(0, 8)), 3)
+	a1 := func() any { if (i == 0) { return xaAsm(a0, movRr(12, 0), movRr(13, 2)) }; return xaAsm(a0, addRr(12, 0), adcRr(13, 2)) }()
+	a2 := xaAsm(xaEccImulR(xaAsm(a1, movRr(0, 9)), 6), addRr(12, 0), adcRr(13, 2))
+	a3 := func() any { if (i == 0) { return a2 }; return xaAsm(a2, movRr(1, 12), andRr(1, 7), movMr(4, (fo - 8), 1)) }()
+	a4 := xaEccInvSar59(a3, 12, 13)
+	a5 := xaEccImulR(xaAsm(a4, movRr(0, 10)), 3)
+	a6 := func() any { if (i == 0) { return xaAsm(a5, movRr(14, 0), movRr(15, 2)) }; return xaAsm(a5, addRr(14, 0), adcRr(15, 2)) }()
+	a7 := xaAsm(xaEccImulR(xaAsm(a6, movRr(0, 11)), 6), addRr(14, 0), adcRr(15, 2))
+	a8 := func() any { if (i == 0) { return a7 }; return xaAsm(a7, movRr(1, 14), andRr(1, 7), movMr(4, (go_ - 8), 1)) }()
+	return xaEccInvSar59(a8, 14, 15)
+}
+
+// Emit one unrolled limb `i` (1..4) of `(d, e) = ((u*d + v*e + md*P) >> 59, (q*d + r*e + me*P) >> 59)`; `p_off` = -1 skips P[2]=0.
+// local
+func xaEccInvDeLimb(acc any, i any, pOff any) any {
+	do := (80 + (8 * i))
+	eo := (120 + (8 * i))
+	a0 := xaAsm(
+		xaEccImulR(xaAsm(acc, movRm(3, 4, do), movRm(6, 4, eo), movRr(0, 8)), 3),
+		addRr(12, 0),
+		adcRr(13, 2),
+	)
+	a1 := xaAsm(xaEccImulR(xaAsm(a0, movRr(0, 9)), 6), addRr(12, 0), adcRr(13, 2))
+	a2 := func() any { if (pOff < 0) { return a1 }; return xaAsm(xaEccImulR(xaAsm(a1, movRm(1, 4, pOff), movRm(0, 4, 224)), 1), addRr(12, 0), adcRr(13, 2)) }()
+	a3 := xaEccInvSar59(xaAsm(a2, movRr(1, 12), andRr(1, 7), movMr(4, (do - 8), 1)), 12, 13)
+	a4 := xaAsm(xaEccImulR(xaAsm(a3, movRr(0, 10)), 3), addRr(14, 0), adcRr(15, 2))
+	a5 := xaAsm(xaEccImulR(xaAsm(a4, movRr(0, 11)), 6), addRr(14, 0), adcRr(15, 2))
+	a6 := func() any { if (pOff < 0) { return a5 }; return xaAsm(xaEccImulR(xaAsm(a5, movRm(1, 4, pOff), movRm(0, 4, 232)), 1), addRr(14, 0), adcRr(15, 2)) }()
+	return xaEccInvSar59(xaAsm(a6, movRr(1, 14), andRr(1, 7), movMr(4, (eo - 8), 1)), 14, 15)
+}
+
+// Unrolled 5-limb normalization helpers over static `[rsp+80..112]` (d), `[rsp+160..192]` (t), `[rsp+240..264]` (P59).
+// local
+func xaEccInvNeg5(acc any, i any) any {
+	if (i == 5) {
+		return acc
+	} else {
+		o := (80 + (8 * i))
+		return xaEccInvNeg5(
+			xaAsm(
+				acc,
+				movRm(0, 4, o),
+				xorRr(0, 8),
+				subRr(0, 8),
+				addRr(9, 0),
+				movRr(1, 9),
+				andRr(1, 7),
+				movMr(4, o, 1),
+				sarRi(9, 59),
+			),
+			(i + 1),
+		)
+	}
+}
+
+// Conditionally add `P59` (mask in `r8`, carry in `r9`) onto 5-limb `[rsp+80..112]` (`p_off < 0` skips P[2] = 0).
+// local
+func xaEccInvAddp5(acc any, i any, pOffs any) any {
+	if (pOffs == nil) {
+		return acc
+	} else {
+		o := (80 + (8 * i))
+		po := alHead(pOffs)
+		a0 := func() any { if (po < 0) { return xaAsm(acc, movRm(0, 4, o)) }; return xaAsm(acc, movRm(0, 4, po), andRr(0, 8), addRr(0, 9), movRr(9, 0), movRm(0, 4, o)) }()
+		return xaEccInvAddp5(
+			xaAsm(a0, addRr(9, 0), movRr(1, 9), andRr(1, 7), movMr(4, o, 1), sarRi(9, 59)),
+			(i + 1),
+			alTail(pOffs),
+		)
+	}
+}
+
+// Compute 5-limb `t[0..4] = d[0..4] - P59` into `[rsp+160..192]` with signed borrow in `r9` (`p_off < 0` skips P[2] = 0).
+// local
+func xaEccInvSubp5(acc any, i any, pOffs any) any {
+	if (pOffs == nil) {
+		return acc
+	} else {
+		do := (80 + (8 * i))
+		to := (160 + (8 * i))
+		po := alHead(pOffs)
+		a0 := func() any { if (po < 0) { return xaAsm(acc, movRm(0, 4, do)) }; return xaAsm(acc, movRm(0, 4, do), movRm(1, 4, po), subRr(0, 1)) }()
+		return xaEccInvSubp5(
+			xaAsm(a0, addRr(9, 0), movRr(1, 9), andRr(1, 7), movMr(4, to, 1), sarRi(9, 59)),
+			(i + 1),
+			alTail(pOffs),
+		)
+	}
+}
+
+// Branchlessly select `d[i] = (r8 == 0) ? t[i] : d[i]` across all 5 limbs `[rsp+80..112]` / `[rsp+160..192]`.
+// local
+func xaEccInvSel5(acc any, i any) any {
+	if (i == 5) {
+		return acc
+	} else {
+		do := (80 + (8 * i))
+		to := (160 + (8 * i))
+		return xaEccInvSel5(
+			xaAsm(acc, movRm(0, 4, do), movRm(1, 4, to), testRr(8, 8), cmovcc("e", 0, 1), movMr(4, do, 0)),
+			(i + 1),
+		)
+	}
+}
+
+// Emit native x86-64 constant-time Bernstein-Yang half-delta safegcd 5x59 Montgomery inverse mod P-256 (entered from
+// `rt_p256_mont_sq_hw` when public `rdx == 0`): 10x59=590 half-delta divsteps, static stack offsets, full 288-B wipe.
+// local
+func xaRtP256InvOnto(acc any) any {
+	lb := ".Lp256_inv_b"
+	ls := ".Lp256_inv_s"
+	la := ".Lp256_inv_a"
+	cn := "ne"
+	a0 := xaAsm(
+		acc,
+		label(".Lp256_inv"),
+		subRi(4, 288),
+		movMr(4, 200, 7),
+		movRm(8, 6, 0),
+		movRm(9, 6, 8),
+		movRm(10, 6, 16),
+		movRm(11, 6, 24),
+		movRr(0, 8),
+		movRr(1, 9),
+		movRr(2, 10),
+		movRr(3, 11),
+		xorRr(14, 14),
+		movRi(12, -1),
+		subRr(0, 12),
+		movRi(12, 4294967295),
+		sbbRr(1, 12),
+		sbbRr(2, 14),
+		movRi(12, -4294967295),
+		sbbRr(3, 12),
+		cmovcc("ae", 8, 0),
+		cmovcc("ae", 9, 1),
+		cmovcc("ae", 10, 2),
+		cmovcc("ae", 11, 3),
+		movRi(15, 576460752303423487),
+		movRi(0, 137438953471),
+		movRi(1, 576320014815100928),
+		movRi(2, 1048575),
+		movMr(4, 0, 15),
+		movMr(4, 8, 0),
+		xorRr(3, 3),
+		movMr(4, 16, 3),
+		movMr(4, 24, 1),
+		movMr(4, 32, 2),
+		movMr(4, 264, 15),
+		movMr(4, 240, 0),
+		movMr(4, 248, 1),
+		movMr(4, 256, 2),
+		movRr(0, 8),
+		andRr(0, 15),
+		movMr(4, 40, 0),
+		shrRi(8, 59),
+		movRr(0, 9),
+		shlRi(0, 5),
+		orRr(0, 8),
+		andRr(0, 15),
+		movMr(4, 48, 0),
+		shrRi(9, 54),
+		movRr(0, 10),
+		shlRi(0, 10),
+		orRr(0, 9),
+		andRr(0, 15),
+		movMr(4, 56, 0),
+		shrRi(10, 49),
+		movRr(0, 11),
+		shlRi(0, 15),
+		orRr(0, 10),
+		andRr(0, 15),
+		movMr(4, 64, 0),
+		shrRi(11, 44),
+		movMr(4, 72, 11),
+		movMr(4, 80, 3),
+		movMr(4, 88, 3),
+		movMr(4, 96, 3),
+		movMr(4, 104, 3),
+		movMr(4, 112, 3),
+		movRi(0, 3),
+		movMr(4, 120, 0),
+		movRi(0, 576460202547609568),
+		movMr(4, 128, 0),
+		movRi(0, 576460752303422463),
+		movMr(4, 136, 0),
+		movRi(0, 703687441711103),
+		movMr(4, 144, 0),
+		movMr(4, 152, 3),
+		movRi(0, -1),
+		movMr(4, 208, 0),
+		movRi(0, 10),
+		movMr(4, 216, 0),
+		label(lb),
+		movRi(8, 1),
+		xorRr(9, 9),
+		xorRr(10, 10),
+		movRi(11, 1),
+		movRm(7, 4, 264),
+		movRm(12, 4, 0),
+		andRr(12, 7),
+		movRm(13, 4, 40),
+		andRr(13, 7),
+		movRm(14, 4, 208),
+		movRi(15, 59),
+		label(ls),
+		movRr(0, 13),
+		andRi(0, 1),
+		negR(0),
+		movRr(6, 14),
+		sarRi(6, 63),
+		andRr(6, 0),
+		movRr(1, 12),
+		negR(1),
+		movRr(2, 8),
+		negR(2),
+		movRr(3, 9),
+		negR(3),
+		movRr(5, 14),
+		notR(5),
+		testRr(6, 6),
+		cmovcc(cn, 14, 5),
+		cmovcc(cn, 12, 13),
+		cmovcc(cn, 13, 1),
+		cmovcc(cn, 8, 10),
+		cmovcc(cn, 10, 2),
+		cmovcc(cn, 9, 11),
+		cmovcc(cn, 11, 3),
+		subRi(14, 1),
+		movRr(1, 12),
+		andRr(1, 0),
+		addRr(13, 1),
+		sarRi(13, 1),
+		movRr(2, 8),
+		andRr(2, 0),
+		addRr(10, 2),
+		shlRi(8, 1),
+		movRr(3, 9),
+		andRr(3, 0),
+		addRr(11, 3),
+		shlRi(9, 1),
+		subRi(15, 1),
+		jcc(cn, ls),
+		movMr(4, 208, 14),
+	)
+	a1 := xaAsm(
+		xaEccInvFgLimb(
+			xaEccInvFgLimb(xaEccInvFgLimb(xaEccInvFgLimb(xaEccInvFgLimb(a0, 0), 1), 2), 3),
+			4,
+		),
+		movMr(4, 32, 12),
+		movMr(4, 72, 14),
+		movRm(1, 4, 112),
+		sarRi(1, 63),
+		movRm(6, 4, 152),
+		sarRi(6, 63),
+		movRr(0, 8),
+		andRr(0, 1),
+		movRr(3, 9),
+		andRr(3, 6),
+		addRr(0, 3),
+		movMr(4, 224, 0),
+		movRr(0, 10),
+		andRr(0, 1),
+		movRr(3, 11),
+		andRr(3, 6),
+		addRr(0, 3),
+		movMr(4, 232, 0),
+		movRm(3, 4, 80),
+		movRm(6, 4, 120),
+		movRr(0, 8),
+	)
+	a2 := xaAsm(xaEccImulR(a1, 3), movRr(12, 0), movRr(13, 2), movRr(0, 9))
+	a3 := xaAsm(xaEccImulR(a2, 6), addRr(12, 0), adcRr(13, 2), movRr(0, 10))
+	a4 := xaAsm(xaEccImulR(a3, 3), movRr(14, 0), movRr(15, 2), movRr(0, 11))
+	a5 := xaAsm(
+		xaEccImulR(a4, 6),
+		addRr(14, 0),
+		adcRr(15, 2),
+		movRm(0, 4, 224),
+		movRr(1, 0),
+		subRr(1, 12),
+		andRr(1, 7),
+		subRr(0, 1),
+		movMr(4, 224, 0),
+	)
+	a6 := xaEccInvSar59(xaAsm(xaEccImulR(a5, 7), addRr(12, 0), adcRr(13, 2)), 12, 13)
+	a7 := xaAsm(
+		a6,
+		movRm(0, 4, 232),
+		movRr(1, 0),
+		subRr(1, 14),
+		andRr(1, 7),
+		subRr(0, 1),
+		movMr(4, 232, 0),
+	)
+	a8 := xaEccInvSar59(xaAsm(xaEccImulR(a7, 7), addRr(14, 0), adcRr(15, 2)), 14, 15)
+	a9 := xaAsm(
+		xaEccInvDeLimb(
+			xaEccInvDeLimb(xaEccInvDeLimb(xaEccInvDeLimb(a8, 1, 240), 2, -1), 3, 248),
+			4,
+			256,
+		),
+		movMr(4, 112, 12),
+		movMr(4, 152, 14),
+		movRm(0, 4, 216),
+		subRi(0, 1),
+		movMr(4, 216, 0),
+		jcc(cn, lb),
+		movRm(8, 4, 32),
+		sarRi(8, 63),
+		xorRr(9, 9),
+	)
+	a10 := xaAsm(
+		xaEccInvNeg5(a9, 0),
+		shlRi(9, 59),
+		movRm(0, 4, 112),
+		addRr(0, 9),
+		movMr(4, 112, 0),
+		movRi(10, 2),
+		label(la),
+		movRm(8, 4, 112),
+		sarRi(8, 63),
+		xorRr(9, 9),
+	)
+	a11 := xaAsm(
+		xaEccInvAddp5(a10, 0, []any{264, 240, -1, 248, 256}),
+		shlRi(9, 59),
+		movRm(0, 4, 112),
+		addRr(0, 9),
+		movMr(4, 112, 0),
+		subRi(10, 1),
+		jcc(cn, la),
+		xorRr(9, 9),
+	)
+	a12 := xaAsm(
+		xaEccInvSubp5(a11, 0, []any{264, 240, -1, 248, 256}),
+		shlRi(9, 59),
+		movRm(0, 4, 192),
+		addRr(0, 9),
+		movMr(4, 192, 0),
+		movRr(8, 0),
+		sarRi(8, 63),
+	)
+	a13 := xaAsm(
+		xaEccInvSel5(a12, 0),
+		movRm(7, 4, 200),
+		movRm(8, 4, 80),
+		movRm(9, 4, 88),
+		movRm(10, 4, 96),
+		movRm(11, 4, 104),
+		movRm(12, 4, 112),
+		movRr(0, 9),
+		shlRi(0, 59),
+		orRr(0, 8),
+		movMr(7, 0, 0),
+		shrRi(9, 5),
+		movRr(0, 10),
+		shlRi(0, 54),
+		orRr(0, 9),
+		movMr(7, 8, 0),
+		shrRi(10, 10),
+		movRr(0, 11),
+		shlRi(0, 49),
+		orRr(0, 10),
+		movMr(7, 16, 0),
+		shrRi(11, 15),
+		shlRi(12, 44),
+		orRr(12, 11),
+		movMr(7, 24, 12),
+	)
+	return xaEccFusedExit(a13, 288, 9)
+}
+
 // Emit `lbl(rdi = d, rsi = a, rdx = n)`: d = a^(2^n) in field f (n >= 1 squarings; the public count lives at [rsp]).
+// For P-256 (`f = 1`), public `n == 0` dispatches to native constant-time safegcd Montgomery inversion `a^-1 mod P`.
 // local
 func xaRtEccSqOnto(acc any, lbl any, f any) any {
 	lp := alCat(".L", lbl, "_lp")
-	a0 := xaAsm(
-		acc,
-		label(lbl),
-		push(3),
-		push(5),
-		push(12),
-		push(13),
-		push(14),
-		push(15),
-		push(2),
-		label(lp),
-	)
-	a1 := xaEccRed(xaEccSqr(a0), f)
-	return xaEccExit(
+	a0 := xaAsm(acc, label(lbl), push(3), push(5), push(12), push(13), push(14), push(15))
+	a0b := func() any { if (f == 1) { return xaAsm(a0, cmpRi(2, 0), jcc("e", ".Lp256_inv")) }; return a0 }()
+	a1 := xaEccRedK(xaEccSqr(xaAsm(a0b, push(2), label(lp))), f, true)
+	a2 := xaEccExit(
 		xaAsm(
 			a1,
 			movRr(6, 7),
@@ -5054,6 +5495,11 @@ func xaRtEccSqOnto(acc any, lbl any, f any) any {
 			xorRr(0, 0),
 		),
 	)
+	if (f == 1) {
+		return xaRtP256InvOnto(a2)
+	} else {
+		return a2
+	}
 }
 
 // Load [rsi] into r8..r11 and add (sub-p nil) or subtract [rdx] with the carry chain.
@@ -5228,10 +5674,60 @@ func xaEccP256Csub(acc any) any {
 	)
 }
 
-// Double `r8..r11` modulo P-256 in registers (zero memory traffic; preserves r12..r15).
+// Fast cmovc conditional subtraction of P-256 `r8..r11 -= p` (carry in CF, clobbers rax, rcx, rdx, r12..r15).
+// local
+func xaEccP256CsubFast(acc any) any {
+	a0 := xaAsm(
+		acc,
+		adcRr(0, 0),
+		movRr(12, 8),
+		movRr(13, 9),
+		movRr(14, 10),
+		movRr(15, 11),
+		movRi(1, 4294967295),
+		movRi(2, -4294967295),
+	)
+	a1 := xaEccGrp1I8(xaAsm(xaEccGrp1I8(a0, 5, 8, -1), sbbRr(9, 1)), 3, 10, 0)
+	a2 := xaEccGrp1I8(xaAsm(a1, sbbRr(11, 2)), 3, 0, 0)
+	return xaEccCmovc(xaEccCmovc(xaEccCmovc(xaEccCmovc(a2, 8, 12), 9, 13), 10, 14), 11, 15)
+}
+
+// Double `r8..r11` modulo P-256 in registers using cmovc (clobbers r12..r15).
+// local
+func xaEccP256DblFast(acc any) any {
+	return xaEccP256CsubFast(xaAsm(acc, xorRr(0, 0), addRr(8, 8), adcRr(9, 9), adcRr(10, 10), adcRr(11, 11)))
+}
+
+// Double `r8..r11` modulo P-256 in registers (preserves r12..r15 for mul-mul3).
 // local
 func xaEccP256DblReg(acc any) any {
 	return xaEccP256Csub(xaAsm(acc, xorRr(0, 0), addRr(8, 8), adcRr(9, 9), adcRr(10, 10), adcRr(11, 11)))
+}
+
+// Fast P-256 add/sub `[rdi] = [rsi] +- [rdx]` using cmovc (clobbers r12..r15; for fused point leaves only).
+// local
+func xaEccP256AddsubFast(acc any, subP any) any {
+	a1 := xaEccLoadOp(xaAsm(acc, xorRr(0, 0)), subP)
+	if alTruthy(subP) {
+		a2 := xaAsm(
+			a1,
+			sbbRr(0, 0),
+			movRr(12, 8),
+			movRr(13, 9),
+			movRr(14, 10),
+			movRr(15, 11),
+			movRi(1, 4294967295),
+			movRi(2, -4294967295),
+		)
+		a3 := xaAsm(
+			xaEccGrp1I8(xaAsm(xaEccGrp1I8(a2, 0, 12, -1), adcRr(13, 1)), 2, 14, 0),
+			adcRr(15, 2),
+			addRr(0, 0),
+		)
+		return xaEccStore4(xaEccCmovc(xaEccCmovc(xaEccCmovc(xaEccCmovc(a3, 8, 12), 9, 13), 10, 14), 11, 15), 8)
+	} else {
+		return xaEccStore4(xaEccP256CsubFast(a1), 8)
+	}
 }
 
 // Copy `r12..r15` into `r8..r11` (zero-latency mov-elimination on Zen 4).
@@ -5240,7 +5736,78 @@ func xaEccMv128(acc any) any {
 	return xaAsm(acc, movRr(8, 12), movRr(9, 13), movRr(10, 14), movRr(11, 15))
 }
 
-// Emit one fused field operation (mul / sqr / add / sub / copy / dbl / mul-dbl / sqr-dbl3 / mul-dbl48 / mul-mul3).
+// Subtract `[rdx]` from `r12..r15` modulo P-256 in registers using cmovc (clobbers rax, rcx, rdx, r8..r11).
+// local
+func xaEccP256SubmR12(acc any) any {
+	a0 := xaAsm(
+		xaAeadGm(
+			xaAeadGm(
+				xaAeadGm(xaAeadGm(acc, []any{43}, 12, 2, 0, nil), []any{27}, 13, 2, 8, nil),
+				[]any{27},
+				14,
+				2,
+				16,
+				nil,
+			),
+			[]any{27},
+			15,
+			2,
+			24,
+			nil,
+		),
+		sbbRr(0, 0),
+		movRr(8, 12),
+		movRr(9, 13),
+		movRr(10, 14),
+		movRr(11, 15),
+		movRi(1, 4294967295),
+		movRi(2, -4294967295),
+	)
+	a1 := xaAsm(
+		xaEccGrp1I8(xaAsm(xaEccGrp1I8(a0, 0, 8, -1), adcRr(9, 1)), 2, 10, 0),
+		adcRr(11, 2),
+		addRr(0, 0),
+	)
+	return xaEccCmovc(xaEccCmovc(xaEccCmovc(xaEccCmovc(a1, 12, 8), 13, 9), 14, 10), 15, 11)
+}
+
+// Constant-time divide `r12..r15` by 2 modulo P-256: adds `p` if odd, then shifts right 1 bit across 257 bits.
+// local
+func xaEccP256HalfR12(acc any) any {
+	return xaAsm(
+		acc,
+		movRr(0, 12),
+		andRi(0, 1),
+		negR(0),
+		movRi(1, 4294967295),
+		movRi(2, -4294967295),
+		andRr(1, 0),
+		andRr(2, 0),
+		xorRr(8, 8),
+		addRr(12, 0),
+		adcRr(13, 1),
+		adcRr(14, 8),
+		adcRr(15, 2),
+		adcRr(8, 8),
+		shrRi(12, 1),
+		movRr(0, 13),
+		shlRi(0, 63),
+		orRr(12, 0),
+		shrRi(13, 1),
+		movRr(0, 14),
+		shlRi(0, 63),
+		orRr(13, 0),
+		shrRi(14, 1),
+		movRr(0, 15),
+		shlRi(0, 63),
+		orRr(14, 0),
+		shrRi(15, 1),
+		shlRi(8, 63),
+		orRr(15, 8),
+	)
+}
+
+// Emit one fused field operation (mul / sqr / add / sub / copy / dbl / mul-dbl / mul-sdbl / sqr-half / sqr-sub / mul-sub / mul-mul3).
 // local
 func xaEccEmitOp(acc any, f any, po any, qo any, ins any) any {
 	k := alHead(ins)
@@ -5251,7 +5818,7 @@ func xaEccEmitOp(acc any, f any, po any, qo any, ins any) any {
 		return xaEccRed(xaEccProd(a0, 3), f)
 	} else if alEq(k, alSym("sqr")) {
 		a0 := xaEccAddr(xaEccAddr(acc, 7, d, po, qo), 6, a, po, qo)
-		return xaEccRed(xaEccSqr(a0), f)
+		return xaEccRedK(xaEccSqr(a0), f, true)
 	} else if alEq(k, alSym("copy")) {
 		a0 := xaEccAddr(xaEccAddr(acc, 7, d, po, qo), 6, a, po, qo)
 		return xaEccStore4(
@@ -5261,28 +5828,38 @@ func xaEccEmitOp(acc any, f any, po any, qo any, ins any) any {
 	} else if alEq(k, alSym("dbl")) {
 		a0 := xaEccAddr(xaEccAddr(acc, 7, d, po, qo), 6, a, po, qo)
 		a1 := xaAeadLdq(xaAeadLdq(xaAeadLdq(xaAeadLdq(a0, 8, 6, 0), 9, 6, 8), 10, 6, 16), 11, 6, 24)
-		return xaEccStore4(xaEccP256DblReg(a1), 8)
+		return xaEccStore4(xaEccP256DblFast(a1), 8)
 	} else if alEq(k, alSym("mul-dbl")) {
 		a0 := xaEccAddr(xaEccAddr(xaEccAddr(acc, 7, d, po, qo), 6, a, po, qo), 3, nth(3, ins), po, qo)
 		a1 := xaEccMv128(xaEccRedp256Reg(xaEccProd(a0, 3)))
-		return xaEccStore4(xaEccP256DblReg(a1), 8)
-	} else if alEq(k, alSym("sqr-dbl3")) {
-		a0 := xaEccAddr(xaEccAddr(acc, 7, d, po, qo), 6, a, po, qo)
-		a1 := xaEccMv128(xaEccRedp256Reg(xaEccSqr(a0)))
-		return xaEccStore4(xaEccP256DblReg(xaEccP256DblReg(xaEccP256DblReg(a1))), 8)
-	} else if alEq(k, alSym("mul-dbl48")) {
+		return xaEccStore4(xaEccP256DblFast(a1), 8)
+	} else if alEq(k, alSym("mul-sdbl")) {
 		a0 := xaEccAddr(xaEccAddr(xaEccAddr(acc, 7, d, po, qo), 6, a, po, qo), 3, nth(3, ins), po, qo)
-		a1 := xaEccMv128(xaEccRedp256Reg(xaEccProd(a0, 3)))
-		a2 := xaEccStore4(xaEccP256DblReg(xaEccP256DblReg(a1)), 8)
-		return xaEccStore4(xaEccAddr(xaEccP256DblReg(a2), 7, nth(4, ins), po, qo), 8)
+		a1 := xaEccStore4(xaEccRedp256Reg(xaEccProd(a0, 3)), 12)
+		return xaEccStore4(xaEccAddr(xaEccP256DblFast(xaEccMv128(a1)), 7, nth(4, ins), po, qo), 8)
+	} else if alEq(k, alSym("sqr-half")) {
+		a0 := xaEccAddr(xaEccAddr(acc, 7, d, po, qo), 6, a, po, qo)
+		return xaEccStore4(xaEccP256HalfR12(xaEccRedp256RegK(xaEccSqr(a0), true)), 12)
+	} else if alEq(k, alSym("sqr-sub")) {
+		a0 := xaEccAddr(xaEccAddr(acc, 7, d, po, qo), 6, a, po, qo)
+		a1 := xaEccAddr(xaEccRedp256RegK(xaEccSqr(a0), true), 2, nth(3, ins), po, qo)
+		return xaEccStore4(xaEccP256SubmR12(a1), 12)
+	} else if alEq(k, alSym("mul-sub")) {
+		a0 := xaEccAddr(xaEccAddr(xaEccAddr(acc, 7, d, po, qo), 6, a, po, qo), 3, nth(3, ins), po, qo)
+		a1 := xaEccAddr(xaEccRedp256Reg(xaEccProd(a0, 3)), 2, nth(4, ins), po, qo)
+		return xaEccStore4(xaEccP256SubmR12(a1), 12)
 	} else if alEq(k, alSym("mul-mul3")) {
 		a0 := xaEccAddr(xaEccAddr(xaEccAddr(acc, 7, d, po, qo), 6, a, po, qo), 3, nth(3, ins), po, qo)
 		a1 := xaEccP256DblReg(xaEccMv128(xaEccRedp256Reg(xaEccProd(a0, 3))))
-		a2 := xaEccP256Csub(xaAsm(a1, xorRr(0, 0), addRr(8, 12), adcRr(9, 13), adcRr(10, 14), adcRr(11, 15)))
+		a2 := xaEccP256CsubFast(xaAsm(a1, xorRr(0, 0), addRr(8, 12), adcRr(9, 13), adcRr(10, 14), adcRr(11, 15)))
 		return xaEccStore4(a2, 8)
 	} else {
 		a0 := xaEccAddr(xaEccAddr(xaEccAddr(acc, 7, d, po, qo), 6, a, po, qo), 2, nth(3, ins), po, qo)
-		return xaEccAddsubBody(a0, f, alEq(k, alSym("sub")))
+		if (f == 1) {
+			return xaEccP256AddsubFast(a0, alEq(k, alSym("sub")))
+		} else {
+			return xaEccAddsubBody(a0, f, alEq(k, alSym("sub")))
+		}
 	}
 }
 
@@ -5335,7 +5912,8 @@ func xaEccFusedExit(acc any, fsz any, ny any) any {
 	return xaEccExit(xaAsm(xaAeadWipe16(xaAsm(acc, pxorXx(1, 1)), 0, (ny * 2)), addRi(4, fsz)))
 }
 
-// Emit `rt_p256_dbl_hw(rdi = P, rsi = count)`: `count >= 1` Jacobian a = -3 doublings of P = (x, y, z).
+// Emit `rt_p256_dbl_hw(rdi = P, rsi = count)`: `count >= 1` Jacobian a = -3 doublings of P = (x, y, z),
+// staging `(X, Y, Z)` at fixed stack slots `[rsp+0..95]` with zero-stall op schedule, `Y2 = 2Y`, `half(16Y^4)`.
 // local
 func xaRtP256DblOnto(acc any) any {
 	a0 := xaAsm(
@@ -5347,36 +5925,61 @@ func xaRtP256DblOnto(acc any) any {
 		push(13),
 		push(14),
 		push(15),
-		subRi(4, 256),
-		movMr(4, 224, 7),
-		movMr(4, 232, 6),
+		subRi(4, 320),
+		movMr(4, 288, 7),
+		movMr(4, 296, 6),
+	)
+	a1 := xaAsm(
+		xaEccRunSeq(
+			a0,
+			1,
+			288,
+			288,
+			[]any{
+				[]any{alSym("copy"), 0, alCons(alSym("p"), 0)},
+				[]any{alSym("copy"), 32, alCons(alSym("p"), 32)},
+				[]any{alSym("copy"), 64, alCons(alSym("p"), 64)},
+			},
+		),
 		label(".Lpdbl_lp"),
 	)
 	ops := []any{
-		[]any{alSym("sqr"), 0, alCons(alSym("p"), 64)},
-		[]any{alSym("sqr"), 32, alCons(alSym("p"), 32)},
-		[]any{alSym("mul-dbl48"), 128, alCons(alSym("p"), 0), 32, 160},
-		[]any{alSym("sub"), 96, alCons(alSym("p"), 0), 0},
-		[]any{alSym("add"), 64, alCons(alSym("p"), 0), 0},
-		[]any{alSym("mul-mul3"), 96, 96, 64},
-		[]any{alSym("sqr"), 192, 96},
-		[]any{alSym("sub"), alCons(alSym("p"), 0), 192, 160},
-		[]any{alSym("mul-dbl"), alCons(alSym("p"), 64), alCons(alSym("p"), 32), alCons(alSym("p"), 64)},
-		[]any{alSym("sub"), 160, 128, alCons(alSym("p"), 0)},
-		[]any{alSym("mul"), 160, 96, 160},
-		[]any{alSym("sqr-dbl3"), 192, 32},
-		[]any{alSym("sub"), alCons(alSym("p"), 32), 160, 192},
+		[]any{alSym("sqr"), 96, 64},
+		[]any{alSym("dbl"), 128, 32},
+		[]any{alSym("sub"), 224, 0, 96},
+		[]any{alSym("mul"), 64, 128, 64},
+		[]any{alSym("add"), 96, 0, 96},
+		[]any{alSym("sqr"), 128, 128},
+		[]any{alSym("mul-mul3"), 224, 224, 96},
+		[]any{alSym("mul-sdbl"), 160, 0, 128, 192},
+		[]any{alSym("sqr-half"), 256, 128},
+		[]any{alSym("sqr-sub"), 0, 224, 192},
+		[]any{alSym("sub"), 160, 160, 0},
+		[]any{alSym("mul-sub"), 32, 224, 160, 256},
 	}
-	a1 := xaEccRunSeq(a0, 1, 224, 224, ops)
-	return xaEccFusedExit(
-		xaAsm(a1, movRm(0, 4, 232), subRi(0, 1), movMr(4, 232, 0), jcc("ne", ".Lpdbl_lp")),
-		256,
-		8,
+	a2 := xaAsm(
+		xaEccRunSeq(a1, 1, 288, 288, ops),
+		movRm(0, 4, 296),
+		subRi(0, 1),
+		movMr(4, 296, 0),
+		jcc("ne", ".Lpdbl_lp"),
 	)
+	a3 := xaEccRunSeq(
+		a2,
+		1,
+		288,
+		288,
+		[]any{
+			[]any{alSym("copy"), alCons(alSym("p"), 0), 0},
+			[]any{alSym("copy"), alCons(alSym("p"), 32), 32},
+			[]any{alSym("copy"), alCons(alSym("p"), 64), 64},
+		},
+	)
+	return xaEccFusedExit(a3, 320, 10)
 }
 
-// Emit `rt_p256_madd_hw(rdi = P, rsi = Q, rdx = neg, rcx = out_st)`: incomplete Jacobian mixed add P += +-Q,
-// storing fixnum status `(z==0) | ((R==0) << 1)` at `[out_st]` (constant-time conditional negate, zero secret branches).
+// Emit `rt_p256_madd_hw(rdi = P, rsi = Q, rdx = neg, rcx = out_st)`: incomplete Jacobian mixed add P += +-Q
+// (Q affine 64 B), storing fixnum status `(z==0) | ((R==0) << 1)` at `[out_st]` (compact ~5.8 KB, zero L1i thrash).
 // local
 func xaRtP256MaddOnto(acc any) any {
 	a0 := xaAsm(
@@ -5449,10 +6052,8 @@ func xaRtP256MaddOnto(acc any) any {
 			264,
 			[]any{
 				[]any{alSym("mul"), 96, 0, 128},
-				[]any{alSym("sqr"), 160, 32},
-				[]any{alSym("mul"), 64, alCons(alSym("p"), 0), 128},
-				[]any{alSym("sub"), 160, 160, 96},
-				[]any{alSym("dbl"), 192, 64},
+				[]any{alSym("sqr-sub"), 160, 32, 96},
+				[]any{alSym("mul-sdbl"), 64, alCons(alSym("p"), 0), 128, 192},
 				[]any{alSym("mul"), 128, alCons(alSym("p"), 32), 96},
 				[]any{alSym("sub"), alCons(alSym("p"), 0), 160, 192},
 				[]any{alSym("sub"), 160, 64, alCons(alSym("p"), 0)},
@@ -5470,7 +6071,7 @@ func xaRtP256MaddOnto(acc any) any {
 			1,
 			256,
 			264,
-			[]any{[]any{alSym("mul"), 160, 32, 160}, []any{alSym("sub"), alCons(alSym("p"), 32), 160, 128}},
+			[]any{[]any{alSym("mul-sub"), alCons(alSym("p"), 32), 32, 160, 128}},
 		),
 		movRm(8, 4, 280),
 		movRr(9, 8),
@@ -5702,25 +6303,33 @@ func xaEccLkpExit(acc any) any {
 	)
 }
 
-// Emit `rt_ecc_lookup_hw(rdi = dp, rsi = tp, rdx = c, rcx = e, r8 = k)`: constant-time AVX2 masked table lookup
-// for `c = 2` (P-256) or `c = 3` (Ed25519) 32-byte slots across `e` entries; caller-saved registers only.
+// Broadcast clamped index `r8` (`< n`, else `n`) into `ymm7`, zero `ymm8`, set `ymm9 = 1`, `ymm6 = 2` for unrolled AVX2 lookup.
 // local
-func xaRtEccLookupOnto(acc any) any {
-	a0 := xaAsm(
-		acc,
-		label("rt_ecc_lookup_hw"),
-		cmpRi(2, 3),
-		jcc("e", ".Llkp_c3"),
-		cmpRi(1, 8),
-		jcc("ne", ".Llkp_c2"),
-		movRi(10, 8),
-		cmpRi(8, 8),
-		cmovcc("b", 10, 8),
-	)
-	a1 := xaAeadVx(
+func xaEccLkpBcast(acc any, n any) any {
+	return xaAeadVx(
 		xaAeadVex256(
 			xaAeadVx(
-				xaAeadVx(xaAeadVx(xaEccVmovq(a0, 7, 10), 1, 1, 2, 0, 88, 7, 7, -1), 1, 1, 1, 8, 239, 8, 8, -1),
+				xaAeadVx(
+					xaAeadVx(
+						xaEccVmovq(xaAsm(acc, movRi(10, n), cmpRi(8, n), cmovcc("b", 10, 8)), 7, 10),
+						1,
+						1,
+						2,
+						0,
+						88,
+						7,
+						7,
+						-1,
+					),
+					1,
+					1,
+					1,
+					8,
+					239,
+					8,
+					8,
+					-1,
+				),
 				1,
 				1,
 				1,
@@ -5746,8 +6355,27 @@ func xaRtEccLookupOnto(acc any) any {
 		9,
 		-1,
 	)
+}
+
+// Emit `rt_ecc_lookup_hw(rdi = dp, rsi = tp, rdx = c, rcx = e, r8 = k)`: constant-time AVX2 masked table lookup
+// for `c = 2` (P-256) or `c = 3` (Ed25519) 32-byte slots across `e` entries; caller-saved registers only.
+// local
+func xaRtEccLookupOnto(acc any) any {
+	a0 := xaAsm(
+		acc,
+		label("rt_ecc_lookup_hw"),
+		cmpRi(2, 3),
+		jcc("e", ".Llkp_c3"),
+		cmpRi(1, 16),
+		jcc("e", ".Llkp_e16"),
+		cmpRi(1, 8),
+		jcc("ne", ".Llkp_c2"),
+	)
+	a1 := xaEccLkpBcast(a0, 8)
+	a1b := xaAsm(xaEccLkpExit(xaEccLkpC2e(a1, 0, 4)), label(".Llkp_e16"))
+	a1c := xaEccLkpBcast(a1b, 16)
 	a2 := xaAsm(
-		xaAeadVzeroall(xaAsm(xaEccLkpExit(xaEccLkpC2e8(a1, 0)), label(".Llkp_c2"))),
+		xaAeadVzeroall(xaAsm(xaEccLkpExit(xaEccLkpC2e(a1c, 0, 8)), label(".Llkp_c2"))),
 		xorRr(9, 9),
 		cmpRi(1, 0),
 		jcc("e", ".Llkp_st"),

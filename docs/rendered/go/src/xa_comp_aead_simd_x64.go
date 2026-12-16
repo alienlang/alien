@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 305 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 311 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3288,10 +3288,64 @@ func xaSimdWipe32(acc any, off any, n any) any {
 	}
 }
 
+// Add `[r14 + 8*i]` into `sv[0..n-1]` without storing back to `[r14]`, and store the sum to `[rsp + 8*i]`.
+// local
+func xaSimdSha512AddTostk(acc any, regs any, i any, baseOff any) any {
+	if (regs == nil) {
+		return acc
+	} else {
+		r := alHead(regs)
+		off := (8 * i)
+		return xaSimdSha512AddTostk(
+			xaSimdStq(xaSimdAddqM(acc, r, 14, (baseOff + off)), 4, off, r),
+			alTail(regs),
+			(i + 1),
+			baseOff,
+		)
+	}
+}
+
+// Load 4x4 host-order qwords from `[rsp + 0..127]` into `ymm0..3` and store `W[0..15]+K[0..15]` to `[rsp+0..127]`.
+// local
+func xaSimdSha512LoadHost(acc any, i any) any {
+	if (i > 3) {
+		return acc
+	} else {
+		off := (32 * i)
+		a0 := xaSimdEvm(acc, 1, 2, 1, 1, 0, 111, i, 4, off, 32, -1)
+		a1 := xaSimdEvm(
+			xaSimdEvm(a0, 1, 1, 1, 1, i, 212, 4, 15, off, 32, -1),
+			1,
+			2,
+			1,
+			1,
+			0,
+			127,
+			4,
+			4,
+			off,
+			32,
+			-1,
+		)
+		return xaSimdSha512LoadHost(a1, (i + 1))
+	}
+}
+
 // Emit `rt_sha512_blocks_avx512(rdi = st, rsi = blk, rdx = nblocks, rcx = kp) -> rax = 1`.
+// - `nblocks > 0`: standard SHA-512 multi-block compression updating `[st]`.
+// - `nblocks == -1`: fused HMAC-SHA384 short-msg mode: `[st+0..63]` = immutable ipad midstate,
+//   `[st+64..127]` = immutable opad midstate, `[blk+0..127]` = padded inner block on entry,
+//   writes 48-byte big-endian HMAC-SHA384 tag to `[blk+0..47]` on return (1 prolog, 1 wipe, 0 intermediate bswap).
 // local
 func xaRtSha512Avx512Onto(acc any) any {
 	sv := []any{0, 3, 1, 2, 6, 7, 8, 9}
+	sv6 := []any{0, 3, 1, 2, 6, 7}
+	lb := ".Ls512a_b"
+	lg := ".Ls512a_g"
+	lr := ".Ls512a_r"
+	lh := ".Ls512a_h"
+	l2 := ".Ls512a_2"
+	le := ".Ls512a_e"
 	a0 := xaAsm(
 		acc,
 		label("rt_sha512_blocks_avx512"),
@@ -3330,38 +3384,113 @@ func xaRtSha512Avx512Onto(acc any) any {
 		-1,
 	)
 	a3 := xaSimdSha512Loadst(xaAsm(a2, movRm(14, 4, 160)), sv, 0)
-	a4 := xaAsm(a3, label(".Lsha512z_blk"), movRm(14, 4, 168))
+	a4 := xaAsm(a3, label(lb), movRm(14, 4, 168))
 	a5 := xaAsm(
 		xaSimdSha512Load(a4, 0),
 		addRi(14, 128),
 		movMr(4, 168, 14),
+		label(lg),
 		movRr(5, 3),
 		xorRr(5, 1),
 		addRi(15, 128),
-		label(".Lsha512z_r16"),
+		label(lr),
 	)
 	a6 := xaAsm(
 		xaSimdSha51216(a5, 0, sv, 5, 14, true),
 		addRi(15, 128),
 		movRm(10, 4, 184),
 		cmpRr(15, 10),
-		jcc("b", ".Lsha512z_r16"),
+		jcc("b", lr),
 	)
-	a7 := xaSimdSha512Addkeep(
-		xaAsm(xaSimdSha51216(a6, 0, sv, 5, 14, nil), subRi(15, 640), movRm(14, 4, 160)),
-		sv,
-		0,
+	a7 := xaAsm(
+		xaSimdSha51216(a6, 0, sv, 5, 14, nil),
+		subRi(15, 640),
+		movRm(14, 4, 160),
+		movRm(10, 4, 176),
+		cmpRi(10, 0),
+		jcc("l", lh),
 	)
 	a8 := xaAsm(
-		a7,
+		xaSimdSha512Addkeep(a7, sv, 0),
 		movRm(10, 4, 176),
 		subRi(10, 1),
 		movMr(4, 176, 10),
-		jcc("ne", ".Lsha512z_blk"),
+		jcc("ne", lb),
+		jmp(le),
+		label(lh),
+		cmpRi(10, -2),
+		jcc("e", l2),
+	)
+	a9 := xaAsm(
+		xaSimdSha512AddTostk(a8, sv6, 0, 0),
+		movRi(10, 1),
+		shlRi(10, 63),
+		movMr(4, 48, 10),
+		xorRr(10, 10),
+		movMr(4, 56, 10),
+		movMr(4, 64, 10),
+		movMr(4, 72, 10),
+		movMr(4, 80, 10),
+		movMr(4, 88, 10),
+		movMr(4, 96, 10),
+		movMr(4, 104, 10),
+		movMr(4, 112, 10),
+		movRi(10, 1408),
+		movMr(4, 120, 10),
+		movRi(10, -2),
+		movMr(4, 176, 10),
+	)
+	a10 := xaAsm(
+		xaSimdSha512Loadst(xaAsm(xaSimdSha512LoadHost(a9, 0), addRi(14, 64)), sv, 0),
+		jmp(lg),
+		label(l2),
+	)
+	a11 := xaSimdSha512AddTostk(a10, sv6, 0, 64)
+	a12 := xaSimdEv(
+		xaSimdEvm(
+			xaSimdEv(xaSimdEvm(a11, 1, 2, 1, 1, 0, 111, 0, 4, 0, 32, -1), 1, 1, 2, 0, 0, 0, 0, 15, -1),
+			1,
+			2,
+			1,
+			1,
+			0,
+			111,
+			1,
+			4,
+			32,
+			32,
+			-1,
+		),
+		1,
+		1,
+		2,
+		0,
+		1,
+		0,
+		1,
+		15,
+		-1,
+	)
+	a13 := xaAsm(
+		xaSimdEvm(
+			xaSimdEvm(xaAsm(a12, movRm(14, 4, 168), subRi(14, 128)), 1, 2, 1, 1, 0, 127, 0, 14, 0, 32, -1),
+			0,
+			2,
+			1,
+			1,
+			0,
+			127,
+			1,
+			14,
+			32,
+			16,
+			-1,
+		),
+		label(le),
 		vpxorYyy(0, 0, 0),
 	)
 	return xaAsm(
-		xaAeadVzeroall(xaSimdWipe32(a8, 0, 7)),
+		xaAeadVzeroall(xaSimdWipe32(a13, 0, 7)),
 		xorRr(10, 10),
 		xorRr(11, 11),
 		xorRr(9, 9),
@@ -5411,14 +5540,14 @@ func xaEccLkpE2(acc any, idx any, m any, tmp any, a0 any, a1 any, off any, init 
 	}
 }
 
-// Unroll the full eight-entry scan with independent even and odd accumulators, then merge and store.
+// Unroll a `2*n`-entry two-slot scan (`n=4` for 8 entries, `n=8` for 16 entries) with even/odd accumulators, then store.
 // local
-func xaEccLkpC2e8(acc any, j any) any {
-	if (j == 4) {
+func xaEccLkpC2e(acc any, j any, n any) any {
+	if (j == n) {
 		return xaAeadYst(xaAeadYst(xaAeadVpor(xaAeadVpor(acc, 0, 0, 10), 1, 1, 11), 7, 0, 0), 7, 32, 1)
 	} else {
 		a0 := func() any { if (j == 0) { return acc }; return xaAeadVx(xaAeadVx(acc, 1, 1, 1, 8, 254, 8, 6, -1), 1, 1, 1, 9, 254, 9, 6, -1) }()
-		return xaEccLkpC2e8(
+		return xaEccLkpC2e(
 			xaEccLkpE2(
 				xaEccLkpE2(a0, 8, 3, 5, 0, 1, (j * 128), (j == 0)),
 				9,
@@ -5430,6 +5559,7 @@ func xaEccLkpC2e8(acc any, j any) any {
 				(j == 0),
 			),
 			(j + 1),
+			n,
 		)
 	}
 }
@@ -5556,19 +5686,91 @@ func xaRtAeadAesEcbOnto(acc any) any {
 	return xaAsm(xaSimdZeroXmms(xaSimdWipe16(a6, 0, 15), 0), addRi(4, 248), xorRr(0, 0), ret())
 }
 
-// Emit `rt_aead_aes128_cbcmac_hw(rdi = ctx {key, iv, in, nblocks, out}) -> 0` (1 key expansion, full wipe).
+// Load 11 AES-128 round keys from `[rsp + 0..160]` into `xmm5..xmm15` so fused CCM* runs with zero key loads.
+// local
+func xaSimdCcmLdrk(acc any, i any) any {
+	if (i > 10) {
+		return acc
+	} else {
+		return xaSimdCcmLdrk(xaAsm(acc, movdquXm((5 + i), 4, (i * 16))), (i + 1))
+	}
+}
+
+// Run 10 AES-128 rounds on `b0` using resident round keys `xmm5..xmm15`.
+// local
+func xaSimdCcmEnc1(acc any, b0 any, i any) any {
+	if (i == 0) {
+		return xaSimdCcmEnc1(xaAsm(acc, pxorXx(b0, 5)), b0, 1)
+	} else if (i == 10) {
+		return xaAeadAesenclast(acc, b0, 15)
+	} else {
+		return xaSimdCcmEnc1(xaAeadAesenc(acc, b0, (5 + i)), b0, (i + 1))
+	}
+}
+
+// Run 10 AES-128 rounds on BOTH `b0` and `b1` interleaved using resident round keys `xmm5..xmm15`.
+// local
+func xaSimdCcmEnc2(acc any, b0 any, b1 any, i any) any {
+	if (i == 0) {
+		return xaSimdCcmEnc2(xaAsm(acc, pxorXx(b0, 5), pxorXx(b1, 5)), b0, b1, 1)
+	} else if (i == 10) {
+		return xaAeadAesenclast(xaAeadAesenclast(acc, b0, 15), b1, 15)
+	} else {
+		return xaSimdCcmEnc2(xaAeadAesenc(xaAeadAesenc(acc, b0, (5 + i)), b1, (5 + i)), b0, b1, (i + 1))
+	}
+}
+
+// Prepare the next big-endian CTR32BE block from `xmm3` into `xmm1` and optionally increment `xmm3` by 1.
+// local
+func xaSimdCcmCtr(acc any, incP any) any {
+	a0 := xaAsm(acc, movdqaXx(1, 3), movdquXm(4, 4, 208), pshufbXx(1, 4))
+	if alTruthy(incP) {
+		return xaSimdPaddd(xaAsm(a0, movdquXm(4, 4, 224)), 3, 4)
+	} else {
+		return a0
+	}
+}
+
+// Emit `rt_aead_aes128_cbcmac_hw(rdi = ctx) -> 0`:
+// - Normal CBC-MAC (`ctx[24] = nblocks >= 0`): `{key, iv, in, nblocks, out}` (1 key expansion, full wipe).
+// - Fused CCM* (`ctx[24] = -1` seal / `-2` open): `{key, a0, hdr, mode, n_hdr, pt_in, plen, out, tag_out}`:
+//   expands 11 round keys ONCE into `xmm5..xmm15`, fails closed on invalid modes or `n_hdr <= 0`, and interleaves
+//   CBC-MAC with CTR32BE in the same AES-NI pipe.
 // local
 func xaRtAeadAes128CbcmacOnto(acc any) any {
-	a0 := xaAsm(acc, label("rt_aead_aes128_cbcmac_hw"), subRi(4, 184), movRr(8, 7), movRm(6, 8, 0))
+	ll := ".Lcm_lp"
+	ld := ".Lcm_dn"
+	le := ".Lcm_ex"
+	lg := ".Lccm_go"
+	lgok := ".Lccm_ok"
+	lh := ".Lccm_hd"
+	lhd := ".Lccm_h0"
+	ls := ".Lccm_s"
+	lsr := ".Lccm_sr"
+	ls1 := ".Lccm_s1"
+	ls2 := ".Lccm_s2"
+	lo := ".Lccm_o"
+	lol := ".Lccm_ol"
+	lof := ".Lccm_of"
+	lo1 := ".Lccm_o1"
+	lo0 := ".Lccm_o0"
+	lot := ".Lccm_ot"
+	loc := ".Lccm_oc"
+	lt := ".Lccm_t"
+	ce := "e"
+	cb := "b"
+	a0 := xaAsm(acc, label("rt_aead_aes128_cbcmac_hw"), subRi(4, 248), movRr(8, 7), movRm(6, 8, 0))
 	a1 := xaAsm(
 		xaSimdAes128Expand(a0, 6, 0),
+		movRm(1, 8, 24),
+		cmpRi(1, 0),
+		jcc("l", lg),
 		movRm(2, 8, 8),
 		movdquXm(3, 2, 0),
 		movRm(6, 8, 16),
-		movRm(1, 8, 24),
-		label(".Lacm_lp"),
+		label(ll),
 		cmpRi(1, 0),
-		jcc("e", ".Lacm_dn"),
+		jcc(ce, ld),
 		movdquXm(4, 6, 0),
 		pxorXx(3, 4),
 	)
@@ -5576,13 +5778,197 @@ func xaRtAeadAes128CbcmacOnto(acc any) any {
 		xaSimdEnc1Nr(a1, 3, 10),
 		addRi(6, 16),
 		subRi(1, 1),
-		jmp(".Lacm_lp"),
-		label(".Lacm_dn"),
+		jmp(ll),
+		label(ld),
 		movRm(2, 8, 32),
 		movdquMx(2, 0, 3),
+		jmp(le),
+		label(lg),
+		cmpRi(1, -1),
+		jcc(ce, lgok),
+		cmpRi(1, -2),
+		jcc("ne", le),
+		label(lgok),
+		movRm(1, 8, 32),
+		cmpRi(1, 0),
+		jcc("le", le),
+	)
+	a3 := xaAeadStoreU32s(
+		xaAeadStoreU32s(xaSimdCcmLdrk(a2, 0), 0, 208, []any{202182159, 134810123, 67438087, 66051}),
+		0,
+		224,
+		[]any{1, 0, 0, 0},
+	)
+	a4 := xaAsm(
+		a3,
+		movRm(2, 8, 8),
+		movdquXm(1, 2, 0),
+		movdqaXx(3, 1),
+		movdquXm(4, 4, 208),
+		pshufbXx(3, 4),
+	)
+	a5 := xaAsm(xaSimdPaddd(xaAsm(a4, movdquXm(4, 4, 224)), 3, 4), movRm(6, 8, 16), movdquXm(0, 6, 0))
+	a6 := xaAsm(
+		xaSimdCcmEnc2(a5, 0, 1, 0),
+		movdquMx(4, 176, 1),
+		addRi(6, 16),
+		subRi(1, 1),
+		label(lh),
+		cmpRi(1, 0),
+		jcc(ce, lhd),
+		movdquXm(2, 6, 0),
+		pxorXx(0, 2),
+	)
+	a7 := xaSimdCcmCtr(
+		xaAsm(
+			xaSimdCcmEnc1(a6, 0, 0),
+			addRi(6, 16),
+			subRi(1, 1),
+			jmp(lh),
+			label(lhd),
+			movRm(6, 8, 40),
+			movRm(1, 8, 48),
+			movRm(2, 8, 56),
+			movRm(9, 8, 24),
+			cmpRi(9, -2),
+			jcc(ce, lo),
+			label(ls),
+			cmpRi(1, 16),
+			jcc(cb, lsr),
+			movdquXm(2, 6, 0),
+			pxorXx(0, 2),
+		),
+		true,
+	)
+	a8 := xaSimdCcmCtr(
+		xaAsm(
+			xaSimdCcmEnc2(a7, 0, 1, 0),
+			pxorXx(1, 2),
+			movdquMx(2, 0, 1),
+			addRi(6, 16),
+			addRi(2, 16),
+			subRi(1, 16),
+			jmp(ls),
+			label(lsr),
+			cmpRi(1, 0),
+			jcc(ce, lt),
+			pxorXx(2, 2),
+			movdquMx(4, 192, 2),
+			xorRr(10, 10),
+			label(ls1),
+			movzxRm8(0, 6, 0),
+			movRr(11, 4),
+			addRi(11, 192),
+			addRr(11, 10),
+			movMr8(11, 0, 0),
+			addRi(6, 1),
+			addRi(10, 1),
+			cmpRr(10, 1),
+			jcc(cb, ls1),
+			movdquXm(2, 4, 192),
+			pxorXx(0, 2),
+		),
+		nil,
+	)
+	a9 := xaSimdCcmCtr(
+		xaAsm(
+			xaSimdCcmEnc2(a8, 0, 1, 0),
+			pxorXx(1, 2),
+			movdquMx(4, 192, 1),
+			xorRr(10, 10),
+			label(ls2),
+			movRr(11, 4),
+			addRi(11, 192),
+			addRr(11, 10),
+			movzxRm8(0, 11, 0),
+			movMr8(2, 0, 0),
+			addRi(2, 1),
+			addRi(10, 1),
+			cmpRr(10, 1),
+			jcc(cb, ls2),
+			jmp(lt),
+			label(lo),
+			cmpRi(1, 16),
+			jcc(cb, lo0),
+		),
+		true,
+	)
+	a10 := xaSimdCcmCtr(
+		xaAsm(
+			xaSimdCcmEnc1(a9, 1, 0),
+			movdquXm(2, 6, 0),
+			pxorXx(1, 2),
+			movdquMx(2, 0, 1),
+			pxorXx(0, 1),
+			addRi(6, 16),
+			addRi(2, 16),
+			subRi(1, 16),
+			label(lol),
+			cmpRi(1, 16),
+			jcc(cb, lof),
+		),
+		true,
+	)
+	a11 := xaAsm(
+		xaSimdCcmEnc2(a10, 0, 1, 0),
+		movdquXm(2, 6, 0),
+		pxorXx(1, 2),
+		movdquMx(2, 0, 1),
+		pxorXx(0, 1),
+		addRi(6, 16),
+		addRi(2, 16),
+		subRi(1, 16),
+		jmp(lol),
+		label(lof),
+		cmpRi(1, 0),
+		jcc("ne", lo1),
+	)
+	a12 := xaSimdCcmCtr(xaAsm(xaSimdCcmEnc1(a11, 0, 0), jmp(lt), label(lo1)), nil)
+	a13 := xaSimdCcmCtr(
+		xaAsm(xaSimdCcmEnc2(a12, 0, 1, 0), jmp(lot), label(lo0), cmpRi(1, 0), jcc(ce, lt)),
+		nil,
+	)
+	a14 := xaAsm(
+		xaSimdCcmEnc1(a13, 1, 0),
+		label(lot),
+		pxorXx(2, 2),
+		movdquMx(4, 192, 2),
+		movdquMx(4, 208, 1),
+		xorRr(10, 10),
+		label(loc),
+		movzxRm8(0, 6, 0),
+		movRr(11, 4),
+		addRi(11, 208),
+		addRr(11, 10),
+		movzxRm8(9, 11, 0),
+		xorRr(0, 9),
+		movMr8(2, 0, 0),
+		movRr(11, 4),
+		addRi(11, 192),
+		addRr(11, 10),
+		movMr8(11, 0, 0),
+		addRi(6, 1),
+		addRi(2, 1),
+		addRi(10, 1),
+		cmpRr(10, 1),
+		jcc(cb, loc),
+		movdquXm(2, 4, 192),
+		pxorXx(0, 2),
+	)
+	a15 := xaAsm(
+		xaSimdCcmEnc1(a14, 0, 0),
+		label(lt),
+		movdquXm(1, 4, 176),
+		pxorXx(0, 1),
+		movRm(2, 8, 64),
+		movdquMx(2, 0, 0),
+		label(le),
+		xorRr(9, 9),
+		xorRr(10, 10),
+		xorRr(11, 11),
 		pxorXx(1, 1),
 	)
-	return xaAsm(xaSimdZeroXmms(xaSimdWipe16(a2, 0, 11), 0), addRi(4, 184), xorRr(0, 0), ret())
+	return xaAsm(xaSimdZeroXmms(xaSimdWipe16(a15, 0, 15), 0), addRi(4, 248), xorRr(0, 0), ret())
 }
 
 // Emit `rt_aead_aes128_ctr_hw(rdi = ctx {key, iv, in, in_len, out}) -> 0` (4-block pipelined CTR32BE, full wipe).
@@ -5689,6 +6075,8 @@ func xaRtAeadSimdNeededP(rtNames any) any {
 		(!(xaSbHasP("rt_b_bytes_aes256_ecb_decrypt_block", rtNames) == nil)) ||
 		(!(xaSbHasP("rt_b_bytes_aes128_cbc_mac", rtNames) == nil)) ||
 		(!(xaSbHasP("rt_b_bytes_aes128_ctr32be", rtNames) == nil)) ||
+		(!(xaSbHasP("rt_b_bytes_aes128_ccm_star_seal", rtNames) == nil)) ||
+		(!(xaSbHasP("rt_b_bytes_aes128_ccm_star_open", rtNames) == nil)) ||
 		(!(xaSbHasP("rt_b_bytes_chacha20_block", rtNames) == nil)) ||
 		(!(xaSbHasP("rt_b_bytes_chacha20_xor", rtNames) == nil)) ||
 		(!(xaSbHasP("rt_zc_chacha20_block_raw", rtNames) == nil)) ||

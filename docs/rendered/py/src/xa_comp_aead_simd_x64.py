@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 305 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 311 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2026,10 +2026,42 @@ def xa_simd_wipe32(acc, off, n):
     else:
         return xa_simd_wipe32(xa_simd_evm(acc, 1, 2, 1, 1, 0, 127, 0, 4, off, 32, -1), (off + 32), (n - 1))
 
+# Add `[r14 + 8*i]` into `sv[0..n-1]` without storing back to `[r14]`, and store the sum to `[rsp + 8*i]`.
+# local
+def xa_simd_sha512_add_tostk(acc, regs, i, base_off):
+    if (regs is None):
+        return acc
+    else:
+        r = head(regs)
+        off = (8 * i)
+        return xa_simd_sha512_add_tostk(xa_simd_stq(xa_simd_addq_m(acc, r, 14, (base_off + off)), 4, off, r), tail(regs), (i + 1), base_off)
+
+# Load 4x4 host-order qwords from `[rsp + 0..127]` into `ymm0..3` and store `W[0..15]+K[0..15]` to `[rsp+0..127]`.
+# local
+def xa_simd_sha512_load_host(acc, i):
+    if (i > 3):
+        return acc
+    else:
+        off = (32 * i)
+        a0 = xa_simd_evm(acc, 1, 2, 1, 1, 0, 111, i, 4, off, 32, -1)
+        a1 = xa_simd_evm(xa_simd_evm(a0, 1, 1, 1, 1, i, 212, 4, 15, off, 32, -1), 1, 2, 1, 1, 0, 127, 4, 4, off, 32, -1)
+        return xa_simd_sha512_load_host(a1, (i + 1))
+
 # Emit `rt_sha512_blocks_avx512(rdi = st, rsi = blk, rdx = nblocks, rcx = kp) -> rax = 1`.
+# - `nblocks > 0`: standard SHA-512 multi-block compression updating `[st]`.
+# - `nblocks == -1`: fused HMAC-SHA384 short-msg mode: `[st+0..63]` = immutable ipad midstate,
+#   `[st+64..127]` = immutable opad midstate, `[blk+0..127]` = padded inner block on entry,
+#   writes 48-byte big-endian HMAC-SHA384 tag to `[blk+0..47]` on return (1 prolog, 1 wipe, 0 intermediate bswap).
 # local
 def xa_rt_sha512_avx512_onto(acc):
     sv = [0, 3, 1, 2, 6, 7, 8, 9]
+    sv6 = [0, 3, 1, 2, 6, 7]
+    lb = ".Ls512a_b"
+    lg = ".Ls512a_g"
+    lr = ".Ls512a_r"
+    lh = ".Ls512a_h"
+    l2 = ".Ls512a_2"
+    le = ".Ls512a_e"
     a0 = xa_asm(
         acc,
         label("rt_sha512_blocks_avx512"),
@@ -2055,34 +2087,76 @@ def xa_rt_sha512_avx512_onto(acc):
         [67438087, 66051, 202182159, 134810123, 67438087, 66051, 202182159, 134810123]
     ), 1, 2, 1, 1, 0, 111, 15, 4, 128, 32, -1)
     a3 = xa_simd_sha512_loadst(xa_asm(a2, mov_rm(14, 4, 160)), sv, 0)
-    a4 = xa_asm(a3, label(".Lsha512z_blk"), mov_rm(14, 4, 168))
+    a4 = xa_asm(a3, label(lb), mov_rm(14, 4, 168))
     a5 = xa_asm(
         xa_simd_sha512_load(a4, 0),
         add_ri(14, 128),
         mov_mr(4, 168, 14),
+        label(lg),
         mov_rr(5, 3),
         xor_rr(5, 1),
         add_ri(15, 128),
-        label(".Lsha512z_r16")
+        label(lr)
     )
     a6 = xa_asm(
         xa_simd_sha512_16(a5, 0, sv, 5, 14, True),
         add_ri(15, 128),
         mov_rm(10, 4, 184),
         cmp_rr(15, 10),
-        jcc("b", ".Lsha512z_r16")
+        jcc("b", lr)
     )
-    a7 = xa_simd_sha512_addkeep(xa_asm(xa_simd_sha512_16(a6, 0, sv, 5, 14, None), sub_ri(15, 640), mov_rm(14, 4, 160)), sv, 0)
+    a7 = xa_asm(
+        xa_simd_sha512_16(a6, 0, sv, 5, 14, None),
+        sub_ri(15, 640),
+        mov_rm(14, 4, 160),
+        mov_rm(10, 4, 176),
+        cmp_ri(10, 0),
+        jcc("l", lh)
+    )
     a8 = xa_asm(
-        a7,
+        xa_simd_sha512_addkeep(a7, sv, 0),
         mov_rm(10, 4, 176),
         sub_ri(10, 1),
         mov_mr(4, 176, 10),
-        jcc("ne", ".Lsha512z_blk"),
+        jcc("ne", lb),
+        jmp(le),
+        label(lh),
+        cmp_ri(10, -2),
+        jcc("e", l2)
+    )
+    a9 = xa_asm(
+        xa_simd_sha512_add_tostk(a8, sv6, 0, 0),
+        mov_ri(10, 1),
+        shl_ri(10, 63),
+        mov_mr(4, 48, 10),
+        xor_rr(10, 10),
+        mov_mr(4, 56, 10),
+        mov_mr(4, 64, 10),
+        mov_mr(4, 72, 10),
+        mov_mr(4, 80, 10),
+        mov_mr(4, 88, 10),
+        mov_mr(4, 96, 10),
+        mov_mr(4, 104, 10),
+        mov_mr(4, 112, 10),
+        mov_ri(10, 1408),
+        mov_mr(4, 120, 10),
+        mov_ri(10, -2),
+        mov_mr(4, 176, 10)
+    )
+    a10 = xa_asm(
+        xa_simd_sha512_loadst(xa_asm(xa_simd_sha512_load_host(a9, 0), add_ri(14, 64)), sv, 0),
+        jmp(lg),
+        label(l2)
+    )
+    a11 = xa_simd_sha512_add_tostk(a10, sv6, 0, 64)
+    a12 = xa_simd_ev(xa_simd_evm(xa_simd_ev(xa_simd_evm(a11, 1, 2, 1, 1, 0, 111, 0, 4, 0, 32, -1), 1, 1, 2, 0, 0, 0, 0, 15, -1), 1, 2, 1, 1, 0, 111, 1, 4, 32, 32, -1), 1, 1, 2, 0, 1, 0, 1, 15, -1)
+    a13 = xa_asm(
+        xa_simd_evm(xa_simd_evm(xa_asm(a12, mov_rm(14, 4, 168), sub_ri(14, 128)), 1, 2, 1, 1, 0, 127, 0, 14, 0, 32, -1), 0, 2, 1, 1, 0, 127, 1, 14, 32, 16, -1),
+        label(le),
         vpxor_yyy(0, 0, 0)
     )
     return xa_asm(
-        xa_aead_vzeroall(xa_simd_wipe32(a8, 0, 7)),
+        xa_aead_vzeroall(xa_simd_wipe32(a13, 0, 7)),
         xor_rr(10, 10),
         xor_rr(11, 11),
         xor_rr(9, 9),
@@ -3324,10 +3398,10 @@ def xa_ecc_lkp_e2(acc, idx, m, tmp, a0, a1, off, init):
     else:
         return xa_aead_vpor(l1, a1, a1, tmp)
 
-# Unroll the full eight-entry scan with independent even and odd accumulators, then merge and store.
+# Unroll a `2*n`-entry two-slot scan (`n=4` for 8 entries, `n=8` for 16 entries) with even/odd accumulators, then store.
 # local
-def xa_ecc_lkp_c2e8(acc, j):
-    if al_num_eq(j, 4):
+def xa_ecc_lkp_c2e(acc, j, n):
+    if al_num_eq(j, n):
         return xa_aead_yst(xa_aead_yst(xa_aead_vpor(xa_aead_vpor(acc, 0, 0, 10), 1, 1, 11), 7, 0, 0), 7, 32, 1)
     else:
         a0 = (
@@ -3335,7 +3409,7 @@ def xa_ecc_lkp_c2e8(acc, j):
             if al_num_eq(j, 0)
             else xa_aead_vx(xa_aead_vx(acc, 1, 1, 1, 8, 254, 8, 6, -1), 1, 1, 1, 9, 254, 9, 6, -1)
         )
-        return xa_ecc_lkp_c2e8(xa_ecc_lkp_e2(xa_ecc_lkp_e2(a0, 8, 3, 5, 0, 1, (j * 128), al_bool(al_num_eq(j, 0))), 9, 4, 2, 10, 11, ((j * 128) + 64), al_bool(al_num_eq(j, 0))), (j + 1))
+        return xa_ecc_lkp_c2e(xa_ecc_lkp_e2(xa_ecc_lkp_e2(a0, 8, 3, 5, 0, 1, (j * 128), al_bool(al_num_eq(j, 0))), 9, 4, 2, 10, 11, ((j * 128) + 64), al_bool(al_num_eq(j, 0))), (j + 1), n)
 
 # Expand AES-128 round keys 1..10 from xmm0 into `[rsp + 16..175]`.
 # local
@@ -3434,19 +3508,83 @@ def xa_rt_aead_aes_ecb_onto(acc):
     )
     return xa_asm(xa_simd_zero_xmms(xa_simd_wipe16(a6, 0, 15), 0), add_ri(4, 248), xor_rr(0, 0), ret())
 
-# Emit `rt_aead_aes128_cbcmac_hw(rdi = ctx {key, iv, in, nblocks, out}) -> 0` (1 key expansion, full wipe).
+# Load 11 AES-128 round keys from `[rsp + 0..160]` into `xmm5..xmm15` so fused CCM* runs with zero key loads.
+# local
+def xa_simd_ccm_ldrk(acc, i):
+    if (i > 10):
+        return acc
+    else:
+        return xa_simd_ccm_ldrk(xa_asm(acc, movdqu_xm((5 + i), 4, (i * 16))), (i + 1))
+
+# Run 10 AES-128 rounds on `b0` using resident round keys `xmm5..xmm15`.
+# local
+def xa_simd_ccm_enc1(acc, b0, i):
+    if al_num_eq(i, 0):
+        return xa_simd_ccm_enc1(xa_asm(acc, pxor_xx(b0, 5)), b0, 1)
+    elif al_num_eq(i, 10):
+        return xa_aead_aesenclast(acc, b0, 15)
+    else:
+        return xa_simd_ccm_enc1(xa_aead_aesenc(acc, b0, (5 + i)), b0, (i + 1))
+
+# Run 10 AES-128 rounds on BOTH `b0` and `b1` interleaved using resident round keys `xmm5..xmm15`.
+# local
+def xa_simd_ccm_enc2(acc, b0, b1, i):
+    if al_num_eq(i, 0):
+        return xa_simd_ccm_enc2(xa_asm(acc, pxor_xx(b0, 5), pxor_xx(b1, 5)), b0, b1, 1)
+    elif al_num_eq(i, 10):
+        return xa_aead_aesenclast(xa_aead_aesenclast(acc, b0, 15), b1, 15)
+    else:
+        return xa_simd_ccm_enc2(xa_aead_aesenc(xa_aead_aesenc(acc, b0, (5 + i)), b1, (5 + i)), b0, b1, (i + 1))
+
+# Prepare the next big-endian CTR32BE block from `xmm3` into `xmm1` and optionally increment `xmm3` by 1.
+# local
+def xa_simd_ccm_ctr(acc, inc_p):
+    a0 = xa_asm(acc, movdqa_xx(1, 3), movdqu_xm(4, 4, 208), pshufb_xx(1, 4))
+    if al_truthy(inc_p):
+        return xa_simd_paddd(xa_asm(a0, movdqu_xm(4, 4, 224)), 3, 4)
+    else:
+        return a0
+
+# Emit `rt_aead_aes128_cbcmac_hw(rdi = ctx) -> 0`:
+# - Normal CBC-MAC (`ctx[24] = nblocks >= 0`): `{key, iv, in, nblocks, out}` (1 key expansion, full wipe).
+# - Fused CCM* (`ctx[24] = -1` seal / `-2` open): `{key, a0, hdr, mode, n_hdr, pt_in, plen, out, tag_out}`:
+#   expands 11 round keys ONCE into `xmm5..xmm15`, fails closed on invalid modes or `n_hdr <= 0`, and interleaves
+#   CBC-MAC with CTR32BE in the same AES-NI pipe.
 # local
 def xa_rt_aead_aes128_cbcmac_onto(acc):
-    a0 = xa_asm(acc, label("rt_aead_aes128_cbcmac_hw"), sub_ri(4, 184), mov_rr(8, 7), mov_rm(6, 8, 0))
+    ll = ".Lcm_lp"
+    ld = ".Lcm_dn"
+    le = ".Lcm_ex"
+    lg = ".Lccm_go"
+    lgok = ".Lccm_ok"
+    lh = ".Lccm_hd"
+    lhd = ".Lccm_h0"
+    ls = ".Lccm_s"
+    lsr = ".Lccm_sr"
+    ls1 = ".Lccm_s1"
+    ls2 = ".Lccm_s2"
+    lo = ".Lccm_o"
+    lol = ".Lccm_ol"
+    lof = ".Lccm_of"
+    lo1 = ".Lccm_o1"
+    lo0 = ".Lccm_o0"
+    lot = ".Lccm_ot"
+    loc = ".Lccm_oc"
+    lt = ".Lccm_t"
+    ce = "e"
+    cb = "b"
+    a0 = xa_asm(acc, label("rt_aead_aes128_cbcmac_hw"), sub_ri(4, 248), mov_rr(8, 7), mov_rm(6, 8, 0))
     a1 = xa_asm(
         xa_simd_aes128_expand(a0, 6, 0),
+        mov_rm(1, 8, 24),
+        cmp_ri(1, 0),
+        jcc("l", lg),
         mov_rm(2, 8, 8),
         movdqu_xm(3, 2, 0),
         mov_rm(6, 8, 16),
-        mov_rm(1, 8, 24),
-        label(".Lacm_lp"),
+        label(ll),
         cmp_ri(1, 0),
-        jcc("e", ".Lacm_dn"),
+        jcc(ce, ld),
         movdqu_xm(4, 6, 0),
         pxor_xx(3, 4)
     )
@@ -3454,13 +3592,182 @@ def xa_rt_aead_aes128_cbcmac_onto(acc):
         xa_simd_enc1_nr(a1, 3, 10),
         add_ri(6, 16),
         sub_ri(1, 1),
-        jmp(".Lacm_lp"),
-        label(".Lacm_dn"),
+        jmp(ll),
+        label(ld),
         mov_rm(2, 8, 32),
         movdqu_mx(2, 0, 3),
+        jmp(le),
+        label(lg),
+        cmp_ri(1, -1),
+        jcc(ce, lgok),
+        cmp_ri(1, -2),
+        jcc("ne", le),
+        label(lgok),
+        mov_rm(1, 8, 32),
+        cmp_ri(1, 0),
+        jcc("le", le)
+    )
+    a3 = xa_aead_store_u32s(
+        xa_aead_store_u32s(xa_simd_ccm_ldrk(a2, 0), 0, 208, [202182159, 134810123, 67438087, 66051]),
+        0,
+        224,
+        [1, 0, 0, 0]
+    )
+    a4 = xa_asm(
+        a3,
+        mov_rm(2, 8, 8),
+        movdqu_xm(1, 2, 0),
+        movdqa_xx(3, 1),
+        movdqu_xm(4, 4, 208),
+        pshufb_xx(3, 4)
+    )
+    a5 = xa_asm(xa_simd_paddd(xa_asm(a4, movdqu_xm(4, 4, 224)), 3, 4), mov_rm(6, 8, 16), movdqu_xm(0, 6, 0))
+    a6 = xa_asm(
+        xa_simd_ccm_enc2(a5, 0, 1, 0),
+        movdqu_mx(4, 176, 1),
+        add_ri(6, 16),
+        sub_ri(1, 1),
+        label(lh),
+        cmp_ri(1, 0),
+        jcc(ce, lhd),
+        movdqu_xm(2, 6, 0),
+        pxor_xx(0, 2)
+    )
+    a7 = xa_simd_ccm_ctr(xa_asm(
+        xa_simd_ccm_enc1(a6, 0, 0),
+        add_ri(6, 16),
+        sub_ri(1, 1),
+        jmp(lh),
+        label(lhd),
+        mov_rm(6, 8, 40),
+        mov_rm(1, 8, 48),
+        mov_rm(2, 8, 56),
+        mov_rm(9, 8, 24),
+        cmp_ri(9, -2),
+        jcc(ce, lo),
+        label(ls),
+        cmp_ri(1, 16),
+        jcc(cb, lsr),
+        movdqu_xm(2, 6, 0),
+        pxor_xx(0, 2)
+    ), True)
+    a8 = xa_simd_ccm_ctr(xa_asm(
+        xa_simd_ccm_enc2(a7, 0, 1, 0),
+        pxor_xx(1, 2),
+        movdqu_mx(2, 0, 1),
+        add_ri(6, 16),
+        add_ri(2, 16),
+        sub_ri(1, 16),
+        jmp(ls),
+        label(lsr),
+        cmp_ri(1, 0),
+        jcc(ce, lt),
+        pxor_xx(2, 2),
+        movdqu_mx(4, 192, 2),
+        xor_rr(10, 10),
+        label(ls1),
+        movzx_rm8(0, 6, 0),
+        mov_rr(11, 4),
+        add_ri(11, 192),
+        add_rr(11, 10),
+        mov_mr8(11, 0, 0),
+        add_ri(6, 1),
+        add_ri(10, 1),
+        cmp_rr(10, 1),
+        jcc(cb, ls1),
+        movdqu_xm(2, 4, 192),
+        pxor_xx(0, 2)
+    ), None)
+    a9 = xa_simd_ccm_ctr(xa_asm(
+        xa_simd_ccm_enc2(a8, 0, 1, 0),
+        pxor_xx(1, 2),
+        movdqu_mx(4, 192, 1),
+        xor_rr(10, 10),
+        label(ls2),
+        mov_rr(11, 4),
+        add_ri(11, 192),
+        add_rr(11, 10),
+        movzx_rm8(0, 11, 0),
+        mov_mr8(2, 0, 0),
+        add_ri(2, 1),
+        add_ri(10, 1),
+        cmp_rr(10, 1),
+        jcc(cb, ls2),
+        jmp(lt),
+        label(lo),
+        cmp_ri(1, 16),
+        jcc(cb, lo0)
+    ), True)
+    a10 = xa_simd_ccm_ctr(xa_asm(
+        xa_simd_ccm_enc1(a9, 1, 0),
+        movdqu_xm(2, 6, 0),
+        pxor_xx(1, 2),
+        movdqu_mx(2, 0, 1),
+        pxor_xx(0, 1),
+        add_ri(6, 16),
+        add_ri(2, 16),
+        sub_ri(1, 16),
+        label(lol),
+        cmp_ri(1, 16),
+        jcc(cb, lof)
+    ), True)
+    a11 = xa_asm(
+        xa_simd_ccm_enc2(a10, 0, 1, 0),
+        movdqu_xm(2, 6, 0),
+        pxor_xx(1, 2),
+        movdqu_mx(2, 0, 1),
+        pxor_xx(0, 1),
+        add_ri(6, 16),
+        add_ri(2, 16),
+        sub_ri(1, 16),
+        jmp(lol),
+        label(lof),
+        cmp_ri(1, 0),
+        jcc("ne", lo1)
+    )
+    a12 = xa_simd_ccm_ctr(xa_asm(xa_simd_ccm_enc1(a11, 0, 0), jmp(lt), label(lo1)), None)
+    a13 = xa_simd_ccm_ctr(xa_asm(xa_simd_ccm_enc2(a12, 0, 1, 0), jmp(lot), label(lo0), cmp_ri(1, 0), jcc(ce, lt)), None)
+    a14 = xa_asm(
+        xa_simd_ccm_enc1(a13, 1, 0),
+        label(lot),
+        pxor_xx(2, 2),
+        movdqu_mx(4, 192, 2),
+        movdqu_mx(4, 208, 1),
+        xor_rr(10, 10),
+        label(loc),
+        movzx_rm8(0, 6, 0),
+        mov_rr(11, 4),
+        add_ri(11, 208),
+        add_rr(11, 10),
+        movzx_rm8(9, 11, 0),
+        xor_rr(0, 9),
+        mov_mr8(2, 0, 0),
+        mov_rr(11, 4),
+        add_ri(11, 192),
+        add_rr(11, 10),
+        mov_mr8(11, 0, 0),
+        add_ri(6, 1),
+        add_ri(2, 1),
+        add_ri(10, 1),
+        cmp_rr(10, 1),
+        jcc(cb, loc),
+        movdqu_xm(2, 4, 192),
+        pxor_xx(0, 2)
+    )
+    a15 = xa_asm(
+        xa_simd_ccm_enc1(a14, 0, 0),
+        label(lt),
+        movdqu_xm(1, 4, 176),
+        pxor_xx(0, 1),
+        mov_rm(2, 8, 64),
+        movdqu_mx(2, 0, 0),
+        label(le),
+        xor_rr(9, 9),
+        xor_rr(10, 10),
+        xor_rr(11, 11),
         pxor_xx(1, 1)
     )
-    return xa_asm(xa_simd_zero_xmms(xa_simd_wipe16(a2, 0, 11), 0), add_ri(4, 184), xor_rr(0, 0), ret())
+    return xa_asm(xa_simd_zero_xmms(xa_simd_wipe16(a15, 0, 15), 0), add_ri(4, 248), xor_rr(0, 0), ret())
 
 # Emit `rt_aead_aes128_ctr_hw(rdi = ctx {key, iv, in, in_len, out}) -> 0` (4-block pipelined CTR32BE, full wipe).
 # local
@@ -3566,76 +3873,82 @@ def xa_rt_aead_simd_needed_p(rt_names):
                     (
                         al_bool((not (xa_sb_has_p("rt_b_bytes_aes128_ctr32be", rt_names) is None))) or
                         (
-                            al_bool((not (xa_sb_has_p("rt_b_bytes_chacha20_block", rt_names) is None))) or
+                            al_bool((not (xa_sb_has_p("rt_b_bytes_aes128_ccm_star_seal", rt_names) is None))) or
                             (
-                                al_bool((not (xa_sb_has_p("rt_b_bytes_chacha20_xor", rt_names) is None))) or
+                                al_bool((not (xa_sb_has_p("rt_b_bytes_aes128_ccm_star_open", rt_names) is None))) or
                                 (
-                                    al_bool((not (xa_sb_has_p("rt_zc_chacha20_block_raw", rt_names) is None))) or
+                                    al_bool((not (xa_sb_has_p("rt_b_bytes_chacha20_block", rt_names) is None))) or
                                     (
-                                        al_bool((not (xa_sb_has_p("rt_zc_chacha20_hp_mask_raw", rt_names) is None))) or
+                                        al_bool((not (xa_sb_has_p("rt_b_bytes_chacha20_xor", rt_names) is None))) or
                                         (
-                                            al_bool((not (xa_sb_has_p("rt_zc_chacha20_xor_raw", rt_names) is None))) or
+                                            al_bool((not (xa_sb_has_p("rt_zc_chacha20_block_raw", rt_names) is None))) or
                                             (
-                                                al_bool((not (xa_sb_has_p("rt_b_secret_slot_aes256_ecb", rt_names) is None))) or
+                                                al_bool((not (xa_sb_has_p("rt_zc_chacha20_hp_mask_raw", rt_names) is None))) or
                                                 (
-                                                    al_bool((not (xa_sb_has_p("rt_b_secret_slot_aes128_ecb_into", rt_names) is None))) or
+                                                    al_bool((not (xa_sb_has_p("rt_zc_chacha20_xor_raw", rt_names) is None))) or
                                                     (
-                                                        al_bool((not (xa_sb_has_p("rt_fbip_secret_slot_aes128_ecb_into", rt_names) is None))) or
+                                                        al_bool((not (xa_sb_has_p("rt_b_secret_slot_aes256_ecb", rt_names) is None))) or
                                                         (
-                                                            al_bool((not (xa_sb_has_p("rt_b_secret_slot_aes256_ecb_into", rt_names) is None))) or
+                                                            al_bool((not (xa_sb_has_p("rt_b_secret_slot_aes128_ecb_into", rt_names) is None))) or
                                                             (
-                                                                al_bool((not (xa_sb_has_p("rt_fbip_secret_slot_aes256_ecb_into", rt_names) is None))) or
+                                                                al_bool((not (xa_sb_has_p("rt_fbip_secret_slot_aes128_ecb_into", rt_names) is None))) or
                                                                 (
-                                                                    al_bool((not (xa_sb_has_p("rt_b_secret_slot_quic_1rtt_seal_into", rt_names) is None))) or
+                                                                    al_bool((not (xa_sb_has_p("rt_b_secret_slot_aes256_ecb_into", rt_names) is None))) or
                                                                     (
-                                                                        al_bool((not (xa_sb_has_p("rt_fbip_secret_slot_quic_1rtt_seal_into", rt_names) is None))) or
+                                                                        al_bool((not (xa_sb_has_p("rt_fbip_secret_slot_aes256_ecb_into", rt_names) is None))) or
                                                                         (
-                                                                            al_bool((not (xa_sb_has_p("rt_b_secret_slot_quic_1rtt_open_into", rt_names) is None))) or
+                                                                            al_bool((not (xa_sb_has_p("rt_b_secret_slot_quic_1rtt_seal_into", rt_names) is None))) or
                                                                             (
-                                                                                al_bool((not (xa_sb_has_p("rt_fbip_secret_slot_quic_1rtt_open_into", rt_names) is None))) or
+                                                                                al_bool((not (xa_sb_has_p("rt_fbip_secret_slot_quic_1rtt_seal_into", rt_names) is None))) or
                                                                                 (
-                                                                                    al_bool((not (xa_sb_has_p("rt_ffi_zc_aes128_ecb_ctx_init", rt_names) is None))) or
+                                                                                    al_bool((not (xa_sb_has_p("rt_b_secret_slot_quic_1rtt_open_into", rt_names) is None))) or
                                                                                     (
-                                                                                        al_bool((not (xa_sb_has_p("rt_ffi_zc_aes128_ecb_ctx_encrypt_block", rt_names) is None))) or
+                                                                                        al_bool((not (xa_sb_has_p("rt_fbip_secret_slot_quic_1rtt_open_into", rt_names) is None))) or
                                                                                         (
-                                                                                            al_bool((not (xa_sb_has_p("rt_ffi_zc_aes128_ecb_ctx_hp_mask", rt_names) is None))) or
+                                                                                            al_bool((not (xa_sb_has_p("rt_ffi_zc_aes128_ecb_ctx_init", rt_names) is None))) or
                                                                                             (
-                                                                                                al_bool((not (xa_sb_has_p("rt_ffi_zc_aes256_ecb_ctx_init", rt_names) is None))) or
+                                                                                                al_bool((not (xa_sb_has_p("rt_ffi_zc_aes128_ecb_ctx_encrypt_block", rt_names) is None))) or
                                                                                                 (
-                                                                                                    al_bool((not (xa_sb_has_p("rt_ffi_zc_aes256_ecb_ctx_encrypt_block", rt_names) is None))) or
+                                                                                                    al_bool((not (xa_sb_has_p("rt_ffi_zc_aes128_ecb_ctx_hp_mask", rt_names) is None))) or
                                                                                                     (
-                                                                                                        al_bool((not (xa_sb_has_p("rt_ffi_zc_aes256_ecb_ctx_hp_mask", rt_names) is None))) or
+                                                                                                        al_bool((not (xa_sb_has_p("rt_ffi_zc_aes256_ecb_ctx_init", rt_names) is None))) or
                                                                                                         (
-                                                                                                            al_bool((not (xa_sb_has_p("rt_ffi_zc_aes256_ecb_block", rt_names) is None))) or
+                                                                                                            al_bool((not (xa_sb_has_p("rt_ffi_zc_aes256_ecb_ctx_encrypt_block", rt_names) is None))) or
                                                                                                             (
-                                                                                                                al_bool((not (xa_sb_has_p("rt_zc_aes256_ecb_block_raw", rt_names) is None))) or
+                                                                                                                al_bool((not (xa_sb_has_p("rt_ffi_zc_aes256_ecb_ctx_hp_mask", rt_names) is None))) or
                                                                                                                 (
-                                                                                                                    al_bool((not (xa_sb_has_p("rt_ffi_zc_aes128_gcm_ctx_init", rt_names) is None))) or
+                                                                                                                    al_bool((not (xa_sb_has_p("rt_ffi_zc_aes256_ecb_block", rt_names) is None))) or
                                                                                                                     (
-                                                                                                                        al_bool((not (xa_sb_has_p("rt_ffi_zc_aes128_gcm_ctx_seal", rt_names) is None))) or
+                                                                                                                        al_bool((not (xa_sb_has_p("rt_zc_aes256_ecb_block_raw", rt_names) is None))) or
                                                                                                                         (
-                                                                                                                            al_bool((not (xa_sb_has_p("rt_ffi_zc_aes128_gcm_ctx_open", rt_names) is None))) or
+                                                                                                                            al_bool((not (xa_sb_has_p("rt_ffi_zc_aes128_gcm_ctx_init", rt_names) is None))) or
                                                                                                                             (
-                                                                                                                                al_bool((not (xa_sb_has_p("rt_ffi_zc_aes128_gcm_ctx_open_noclobb", rt_names) is None))) or
+                                                                                                                                al_bool((not (xa_sb_has_p("rt_ffi_zc_aes128_gcm_ctx_seal", rt_names) is None))) or
                                                                                                                                 (
-                                                                                                                                    al_bool((not (xa_sb_has_p("rt_ffi_zc_aes256_gcm_ctx_init", rt_names) is None))) or
+                                                                                                                                    al_bool((not (xa_sb_has_p("rt_ffi_zc_aes128_gcm_ctx_open", rt_names) is None))) or
                                                                                                                                     (
-                                                                                                                                        al_bool((not (xa_sb_has_p("rt_ffi_zc_aes256_gcm_ctx_seal", rt_names) is None))) or
+                                                                                                                                        al_bool((not (xa_sb_has_p("rt_ffi_zc_aes128_gcm_ctx_open_noclobb", rt_names) is None))) or
                                                                                                                                         (
-                                                                                                                                            al_bool((not (xa_sb_has_p("rt_ffi_zc_aes256_gcm_ctx_open", rt_names) is None))) or
+                                                                                                                                            al_bool((not (xa_sb_has_p("rt_ffi_zc_aes256_gcm_ctx_init", rt_names) is None))) or
                                                                                                                                             (
-                                                                                                                                                al_bool((not (xa_sb_has_p("rt_ffi_zc_aes256_gcm_ctx_open_noclobb", rt_names) is None))) or
+                                                                                                                                                al_bool((not (xa_sb_has_p("rt_ffi_zc_aes256_gcm_ctx_seal", rt_names) is None))) or
                                                                                                                                                 (
-                                                                                                                                                    al_bool((not (xa_sb_has_p("rt_zc_aes128_gcm_ctx_seal_ctx", rt_names) is None))) or
+                                                                                                                                                    al_bool((not (xa_sb_has_p("rt_ffi_zc_aes256_gcm_ctx_open", rt_names) is None))) or
                                                                                                                                                     (
-                                                                                                                                                        al_bool((not (xa_sb_has_p("rt_zc_aes128_gcm_ctx_open_ctx", rt_names) is None))) or
+                                                                                                                                                        al_bool((not (xa_sb_has_p("rt_ffi_zc_aes256_gcm_ctx_open_noclobb", rt_names) is None))) or
                                                                                                                                                         (
-                                                                                                                                                            al_bool((not (xa_sb_has_p("rt_zc_aes128_gcm_ctx_open_noclobb_ctx", rt_names) is None))) or
+                                                                                                                                                            al_bool((not (xa_sb_has_p("rt_zc_aes128_gcm_ctx_seal_ctx", rt_names) is None))) or
                                                                                                                                                             (
-                                                                                                                                                                al_bool((not (xa_sb_has_p("rt_zc_aes256_gcm_ctx_seal_ctx", rt_names) is None))) or
+                                                                                                                                                                al_bool((not (xa_sb_has_p("rt_zc_aes128_gcm_ctx_open_ctx", rt_names) is None))) or
                                                                                                                                                                 (
-                                                                                                                                                                    al_bool((not (xa_sb_has_p("rt_zc_aes256_gcm_ctx_open_ctx", rt_names) is None))) or
-                                                                                                                                                                    al_bool((not (xa_sb_has_p("rt_zc_aes256_gcm_ctx_open_noclobb_ctx", rt_names) is None)))
+                                                                                                                                                                    al_bool((not (xa_sb_has_p("rt_zc_aes128_gcm_ctx_open_noclobb_ctx", rt_names) is None))) or
+                                                                                                                                                                    (
+                                                                                                                                                                        al_bool((not (xa_sb_has_p("rt_zc_aes256_gcm_ctx_seal_ctx", rt_names) is None))) or
+                                                                                                                                                                        (
+                                                                                                                                                                            al_bool((not (xa_sb_has_p("rt_zc_aes256_gcm_ctx_open_ctx", rt_names) is None))) or
+                                                                                                                                                                            al_bool((not (xa_sb_has_p("rt_zc_aes256_gcm_ctx_open_noclobb_ctx", rt_names) is None)))
+                                                                                                                                                                        )
+                                                                                                                                                                    )
                                                                                                                                                                 )
                                                                                                                                                             )
                                                                                                                                                         )

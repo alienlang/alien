@@ -4380,6 +4380,24 @@ inline std::vector<AlVal> al_sys_exec(const AlVal&, const std::string&) { return
       "(let* ((s128 (secret-slot-from-bytes \"0123456789abcdef\")) (s256 (secret-slot-from-bytes \"0123456789abcdef0123456789abcdef\")) (blk \"0011223344556677\") (b1 (secret-slot-aes128-ecb s128 blk)) (b2 (secret-slot-aes256-ecb s256 blk)) (sv (u8-vec-copy-str (u8-vec-make 16 0) 0 blk)) (d1 (secret-slot-aes128-ecb-into (u8-vec-make 16 0) s128 sv 16)) (d2 (secret-slot-aes256-ecb-into (u8-vec-make 16 0) s256 sv 16)) (w64 (secret-slot-aes128-ecb-u64 s128 (cat \"xx\" blk \"yy\") 2)) (m5 (secret-slot-aes128-hp-mask5 s128 (cat \"xx\" blk \"yy\") 2)) (exp-m5 (fxor (byte b1 0) (fxor (fxshl (byte b1 1) 8) (fxor (fxshl (byte b1 2) 16) (fxor (fxshl (byte b1 3) 24) (fxshl (byte b1 4) 32)))))) (ok (and (fx= (len b1) 16) (fx= (len b2) 16) (fx= (u8-vec-ref d1 0) (byte b1 0)) (fx= (u8-vec-ref d2 15) (byte b2 15)) (u64= w64 (u64 (bytes-u64-at b1 0))) (fx= m5 exp-m5)))) (secret-slot-wipe! s128) (secret-slot-wipe! s256) ok)",
       true,
       xae_make_env()
+    )) &&
+    al_truthy(xae_assert_run(
+      "bytes-hmac-sha384-and-ccm-star-eval-parity",
+      "(let* ((st (bytes-hmac-sha384-init \"Jefe\")) (m (bytes-hmac-sha384-mac st \"what do ya want for nothing?\")) (k \"0123456789abcdef\") (n \"0123456789abc\") (ct (bytes-aes128-ccm-star-seal k n \"aad\" \"hello ccm* world\" 8)) (pt (bytes-aes128-ccm-star-open k n \"aad\" ct 8)) (bad (bytes-aes128-ccm-star-open k n \"aad\" (cat (sub ct 0 16) \"00000000\") 8))) (list (len st) (len m) (byte m 0) (equal pt \"hello ccm* world\") (null bad)))",
+      sexp(int64_t{128}, int64_t{48}, int64_t{175}, true, true),
+      xae_make_env()
+    )) &&
+    al_truthy(xae_assert_err_msg(
+      "bytes-hmac-sha384-mac-bad-st",
+      "(bytes-hmac-sha384-mac \"short\" \"msg\")",
+      "bytes-hmac-sha384-mac: state must be 128 bytes",
+      xae_make_env()
+    )) &&
+    al_truthy(xae_assert_err_msg(
+      "bytes-aes128-ccm-star-bad-key",
+      "(bytes-aes128-ccm-star-seal \"short\" \"0123456789abc\" \"\" \"hi\" 8)",
+      "AES-128-CCM*: invalid key",
+      xae_make_env()
     )));
 }
 

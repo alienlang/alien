@@ -841,6 +841,10 @@ xal_impure_op_p(Sym) ->
                 (S =:= "ffi-hkdf-sha256-extract") orelse
                 (S =:= "ffi-hkdf-sha256-expand") orelse
                 (S =:= "ffi-hkdf-sha256-expand-label") orelse
+                (S =:= "bytes-hmac-sha384-init") orelse
+                (S =:= "bytes-hmac-sha384-mac") orelse
+                (S =:= "bytes-aes128-ccm-star-seal") orelse
+                (S =:= "bytes-aes128-ccm-star-open") orelse
                 (S =:= "sys-fd-read-ptr") orelse
                 (S =:= "sys-fd-read-exact-ptr") orelse
                 (S =:= "sys-fd-write-ptr") orelse

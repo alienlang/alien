@@ -305,7 +305,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
-/// Flatten all 12 RFC 7693 SIGMA rows into a 192-byte byte-offset table for `.rodata` (appended after IV at `iv+64`).
+/// Flatten all 10 RFC 7693 SIGMA rows into a 160-byte byte-offset table for `.rodata` (appended after IV at `iv+64`).
 // local
 [[nodiscard]] AlVal xa_air_rt_w1d_b2b_sigma_bytes(auto rows, auto acc) {
   if (al_is_null(rows)) {
@@ -318,7 +318,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
-/// Static BLAKE2b and Argon2 data: 64-byte LE IV + 192-byte SIGMA byte-offset table at `iv+64`, and error messages.
+/// Static BLAKE2b and Argon2 data: 64-byte LE IV + 160-byte SIGMA byte-offset table at `iv+64`, and error messages.
 [[nodiscard]] AlVal xa_air_rt_w1d_blake2b_data() {
   return al_list(
     al_list(
@@ -345,7 +345,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
   );
 }
 
-/// RFC 7693 Section 2.7 message-word permutation rows for rounds 0..11 (rows 10 and 11 repeat 0 and 1).
+/// RFC 7693 Section 2.7 message-word permutation rows 0..9 (rounds 10 and 11 wrap to rows 0 and 1 in the loop).
 // local
 [[nodiscard]] AlVal xa_air_rt_w1d_b2b_sigma() {
   return sexp(
@@ -528,42 +528,6 @@ template <typename C> inline auto al_reverse(const C& xs) {
       int64_t{12},
       int64_t{13},
       int64_t{0}
-    ),
-    sexp(
-      int64_t{0},
-      int64_t{1},
-      int64_t{2},
-      int64_t{3},
-      int64_t{4},
-      int64_t{5},
-      int64_t{6},
-      int64_t{7},
-      int64_t{8},
-      int64_t{9},
-      int64_t{10},
-      int64_t{11},
-      int64_t{12},
-      int64_t{13},
-      int64_t{14},
-      int64_t{15}
-    ),
-    sexp(
-      int64_t{14},
-      int64_t{10},
-      int64_t{4},
-      int64_t{8},
-      int64_t{9},
-      int64_t{15},
-      int64_t{13},
-      int64_t{6},
-      int64_t{1},
-      int64_t{12},
-      int64_t{0},
-      int64_t{2},
-      int64_t{11},
-      int64_t{7},
-      int64_t{5},
-      int64_t{3}
     )
   );
 }
@@ -871,8 +835,29 @@ template <typename C> inline auto al_reverse(const C& xs) {
         al_sym("while"),
         sexp(al_sym("<"), al_sym("r"), int64_t{12}),
         al_cons(al_sym("progn"), body),
-        sexp(al_sym("set!"), al_sym("sp"), sexp(al_sym("ptr+"), al_sym("sp"), int64_t{16})),
-        sexp(al_sym("set!"), al_sym("r"), sexp(al_sym("+"), al_sym("r"), int64_t{1}))
+        sexp(al_sym("set!"), al_sym("r"), sexp(al_sym("+"), al_sym("r"), int64_t{1})),
+        sexp(
+          al_sym("set!"),
+          al_sym("sp"),
+          sexp(
+            al_sym("ptr+"),
+            al_sym("iv"),
+            sexp(
+              al_sym("+"),
+              int64_t{64},
+              sexp(
+                al_sym("shl"),
+                sexp(
+                  al_sym("select"),
+                  sexp(al_sym("<"), al_sym("r"), int64_t{10}),
+                  al_sym("r"),
+                  sexp(al_sym("-"), al_sym("r"), int64_t{10})
+                ),
+                int64_t{4}
+              )
+            )
+          )
+        )
       ),
       sexp(
         al_sym("store"),

@@ -427,8 +427,9 @@ def acr_quic_crypto__unmask_short_cipher(cipher: int, pkt: str, pnoff: int, end:
             al_num_eq(cipher, acr_quic_crypto__cipher_chacha20_poly1305()))) or
         (not al_num_eq(al_len(hp), klen)) or
         (pnoff < 1) or
-        (al_wrap((pnoff + 20)) > end) or
         (end > al_len(pkt)) or
+        (end < 20) or
+        (pnoff > al_wrap((end - 20))) or
         (not al_num_eq((al_at(pkt, 0) & 128), 0))):
         return None
     else:
@@ -470,8 +471,9 @@ def acr_quic_crypto__unmask_short_slot_cipher(cipher: int, pkt: str, pnoff: int,
             al_num_eq(cipher, acr_quic_crypto__cipher_aes_256_gcm()) or
             al_num_eq(cipher, acr_quic_crypto__cipher_chacha20_poly1305()))) or
         (pnoff < 1) or
-        (al_wrap((pnoff + 20)) > end) or
         (end > al_len(pkt)) or
+        (end < 20) or
+        (pnoff > al_wrap((end - 20))) or
         (not al_num_eq((al_at(pkt, 0) & 128), 0))):
         return None
     elif (al_num_eq(cipher, acr_quic_crypto__cipher_aes_128_gcm()) and
@@ -589,10 +591,13 @@ def acr_quic_crypto__unprotect_args_ok(cipher: int, pkt: str, pnoff: int, end: i
                     (
                         al_bool((pnoff >= 1)) and
                         (
-                            al_bool((al_wrap((pnoff + 20)) <= end)) and
+                            al_bool((end <= al_len(pkt))) and
                             (
-                                al_bool((end <= al_len(pkt))) and
-                                al_eq(long, al_bool((not al_num_eq((al_at(pkt, 0) & 128), 0))))
+                                al_bool((end >= 20)) and
+                                (
+                                    al_bool((pnoff <= al_wrap((end - 20)))) and
+                                    al_eq(long, al_bool((not al_num_eq((al_at(pkt, 0) & 128), 0))))
+                                )
                             )
                         )
                     )

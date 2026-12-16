@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 191 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 192 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3916,8 +3916,11 @@ def xct_rt_zc_kind_p(kind: str) -> bool:
                                     (
                                         al_equal(kind, "hkdf") or
                                         (
-                                            al_equal(kind, "sslot-ecb") or
-                                            (al_equal(kind, "sslot-ecb-word") or al_equal(kind, "sslot-ecb-into"))
+                                            al_equal(kind, "wl-crypto") or
+                                            (
+                                                al_equal(kind, "sslot-ecb") or
+                                                (al_equal(kind, "sslot-ecb-word") or al_equal(kind, "sslot-ecb-into"))
+                                            )
                                         )
                                     )
                                 )
@@ -3929,7 +3932,7 @@ def xct_rt_zc_kind_p(kind: str) -> bool:
         )
     )
 
-# Dispatch ZC/HW/HKDF/SecretSlot-ECB runtime helper kinds from `xct-rt-apply`: `(values c result handled-p)`.
+# Dispatch ZC/HW/HKDF/SecretSlot-ECB/wireless-crypto runtime helper kinds from `xct-rt-apply`: `(values c result handled-p)`.
 def xct_rt_apply_zc(c: XaiCfgMap, kind: str, name: str, args: list[Any], site: str, where: str):
     if al_equal(kind, "hw-probe"):
         if (not al_truthy(c.get("rt-mode"))):
@@ -3978,6 +3981,9 @@ def xct_rt_apply_zc(c: XaiCfgMap, kind: str, name: str, args: list[Any], site: s
     elif al_equal(kind, "hkdf"):
         c2, r = xct_rt_hkdf(c, name, args, site, where)
         return (c2, r, True)
+    elif al_equal(kind, "wl-crypto"):
+        c2, r = xct_rt_wl_crypto(c, name, args, site, where)
+        return (c2, r, True)
     elif al_equal(kind, "sslot-ecb"):
         c2, r = xct_rt_sslot_ecb(c, name, args, site, where)
         return (c2, r, True)
@@ -3988,16 +3994,116 @@ def xct_rt_apply_zc(c: XaiCfgMap, kind: str, name: str, args: list[Any], site: s
         c2, r = xct_rt_sslot_ecb_into(c, name, args, site, where)
         return (c2, r, True)
 
-# Validate exact AIR-L operand count before Level A dispatches native HKDF, SecretSlot-ECB, or `rt_ffi_zc_*` summaries.
+# Validate exact AIR-L operand count before Level A dispatches native HKDF, wireless crypto, SecretSlot-ECB, or `rt_ffi_zc_*`.
 def xct_rt_air_arity_err(name: str, got: int) -> str | None:
-    want = (3 if al_equal(name, "rt_b_bytes_hkdf_sha256_expand") else (4 if al_equal(name, "rt_b_bytes_hkdf_sha256_expand_label") else (2 if (al_equal(name, "rt_b_secret_slot_aes128_ecb") or al_equal(name, "rt_b_secret_slot_aes256_ecb")) else (4 if (al_equal(name, "rt_b_secret_slot_aes128_ecb_into") or
+    want = (1 if al_equal(name, "rt_b_bytes_hmac_sha384_init") else (2 if al_equal(name, "rt_b_bytes_hmac_sha384_mac") else (5 if (al_equal(name, "rt_b_bytes_aes128_ccm_star_seal") or
+        al_equal(name, "rt_b_bytes_aes128_ccm_star_open")) else (3 if al_equal(name, "rt_b_bytes_hkdf_sha256_expand") else (4 if al_equal(name, "rt_b_bytes_hkdf_sha256_expand_label") else (2 if (al_equal(name, "rt_b_secret_slot_aes128_ecb") or al_equal(name, "rt_b_secret_slot_aes256_ecb")) else (4 if (al_equal(name, "rt_b_secret_slot_aes128_ecb_into") or
         al_equal(name, "rt_fbip_secret_slot_aes128_ecb_into") or
         al_equal(name, "rt_b_secret_slot_aes256_ecb_into") or
-        al_equal(name, "rt_fbip_secret_slot_aes256_ecb_into")) else (3 if al_equal(name, "rt_b_secret_slot_aes128_hp_mask5") else (xct_zc_ffi_arity(name) if al_truthy(xav_rt_ffi_zc_public_p(name)) else -1))))))
+        al_equal(name, "rt_fbip_secret_slot_aes256_ecb_into")) else (3 if al_equal(name, "rt_b_secret_slot_aes128_hp_mask5") else (xct_zc_ffi_arity(name) if al_truthy(xav_rt_ffi_zc_public_p(name)) else -1)))))))))
     if ((want >= 0) and (not al_num_eq(got, want))):
         return ("arity mismatch for " + name + " (expected " + str(want) + ", got " + str(got) + ", fail closed)")
     else:
         return None
+
+# CT summary for pure native `bytes-hmac-sha384-{init,mac}` (1/2 args) & `bytes-aes128-ccm-star-{seal,open}` (5 args).
+# Requires all string pointers, string lengths, and tag-len public; joins content taints into the fresh output string.
+def xct_rt_wl_crypto(c: XaiCfgMap, name: str, args: list[Any], site: str, where: str):
+    if al_equal(name, "rt_b_bytes_hmac_sha384_init"):
+        a0 = xct_arg(args, 0)
+        c1 = xct_need_pub(c, a0, ("key pointer passed to " + name), where)
+        ms, _mfx = xct_rg_read_meta(c1, xct_base_ids(a0))
+        cs, _cfx = xct_rg_read_loop(c1, xct_base_ids(a0), 16, None, True)
+        return (xct_rg_put(
+            (xct_viol(c1, (where + ": secret key length passed to " + name)) if al_truthy(ms) else c1),
+            site,
+            None,
+            cs,
+            None,
+            "str"
+        ), xct_with_ln(xct_ptr_av(site, "str"), map_put({}, 128, True)))
+    elif al_equal(name, "rt_b_bytes_hmac_sha384_mac"):
+        a0 = xct_arg(args, 0)
+        a1 = xct_arg(args, 1)
+        c1 = xct_need_pub(
+            xct_need_pub(c, a0, ("midstate pointer passed to " + name), where),
+            a1,
+            ("message pointer passed to " + name),
+            where
+        )
+        ms0, _mf0 = xct_rg_read_meta(c1, xct_base_ids(a0))
+        ms1, _mf1 = xct_rg_read_meta(c1, xct_base_ids(a1))
+        cs0, _cf0 = xct_rg_read_loop(c1, xct_base_ids(a0), 16, None, True)
+        cs1, _cf1 = xct_rg_read_loop(c1, xct_base_ids(a1), 16, None, True)
+        c2 = (xct_viol(c1, (where + ": secret midstate length passed to " + name)) if al_truthy(ms0) else c1)
+        c3 = (xct_viol(c2, (where + ": secret message length passed to " + name)) if al_truthy(ms1) else c2)
+        return (xct_rg_put(c3, site, None, (cs0 if al_truthy(cs0) else cs1), None, "str"), xct_with_ln(xct_ptr_av(site, "str"), map_put({}, 48, True)))
+    else:
+        opn = al_equal(name, "rt_b_bytes_aes128_ccm_star_open")
+        a0 = xct_arg(args, 0)
+        a1 = xct_arg(args, 1)
+        a2 = xct_arg(args, 2)
+        a3 = xct_arg(args, 3)
+        a4 = xct_arg(args, 4)
+        c1 = xct_need_pub(
+            xct_need_pub(
+                xct_need_pub(
+                    xct_need_pub(
+                        xct_need_pub(c, a0, ("key pointer passed to " + name), where),
+                        a1,
+                        ("nonce pointer passed to " + name),
+                        where
+                    ),
+                    a2,
+                    ("aad pointer passed to " + name),
+                    where
+                ),
+                a3,
+                (("ciphertext" if al_truthy(opn) else "plaintext") + " pointer passed to " + name),
+                where
+            ),
+            a4,
+            ("tag-len passed to " + name),
+            where
+        )
+        i0 = xct_base_ids(a0)
+        i1 = xct_base_ids(a1)
+        i2 = xct_base_ids(a2)
+        i3 = xct_base_ids(a3)
+        tknown = (
+            (
+                al_bool(al_num_eq((xct_ko(a4) & 7), 0)) and
+                (al_bool(((xct_ko(a4) >> 3) >= 0)) and al_bool(((xct_ko(a4) >> 3) <= 16)))
+            )
+            if al_truthy(xct_known_p(a4))
+            else None
+        )
+        tv = ((xct_ko(a4) >> 3) if al_truthy(tknown) else 0)
+        ln = (
+            al_map_fold((lambda m, n, _v: map_put(m, al_wrap((n + tv)), True)), {}, xct_ln(a3))
+            if ((not al_truthy(opn)) and al_truthy(tknown) and (not (xct_ln(a3) is None)))
+            else None
+        )
+        ms0, _mf0 = xct_rg_read_meta(c1, i0)
+        ms1, _mf1 = xct_rg_read_meta(c1, i1)
+        ms2, _mf2 = xct_rg_read_meta(c1, i2)
+        ms3, _mf3 = xct_rg_read_meta(c1, i3)
+        cs0, _cf0 = xct_rg_read_loop(c1, i0, 16, None, True)
+        cs1, _cf1 = xct_rg_read_loop(c1, i1, 16, None, True)
+        cs2, _cf2 = xct_rg_read_loop(c1, i2, 16, None, True)
+        cs3, _cf3 = xct_rg_read_loop(c1, i3, 16, None, True)
+        ms = (ms0 if al_truthy(ms0) else (ms1 if al_truthy(ms1) else (ms2 if al_truthy(ms2) else ms3)))
+        cs = (cs0 if al_truthy(cs0) else (cs1 if al_truthy(cs1) else (cs2 if al_truthy(cs2) else cs3)))
+        c2 = xct_rg_put(
+            (xct_viol(c1, (where + ": secret string length passed to " + name)) if al_truthy(ms) else c1),
+            site,
+            None,
+            cs,
+            None,
+            "str"
+        )
+        ret = (xct_with_ln(xct_ptr_av(site, "str"), ln) if (not al_truthy(opn)) else (xct_with_ln(xct_ptr_av(site, "str"), xct_ln(a3)) if (al_truthy(tknown) and al_num_eq(tv, 0)) else xct_join(xct_ptr_av(site, "str"), map_put(xct_const(7), 0, cs))))
+        return (c2, ret)
 
 # Exact CT summary for all 38 boxed `!ffi` zero-copy crypto builtins (`rt_ffi_zc_*`): requires all boxed arguments
 # public, public context headers on context-consuming calls, and taints memory (`"tcb"` spared only when disjoint).

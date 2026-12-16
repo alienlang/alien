@@ -423,8 +423,9 @@ object AcrQuicCrypto {
                 cipher == cipherChacha20Poly1305()) ||
             !(hp.length == klen) ||
             pnoff < 1L ||
-            (pnoff + 20L) > end ||
             end > pkt.length ||
+            end < 20L ||
+            pnoff > (end - 20L) ||
             !((byte(pkt, 0L) and 128L) == 0L)) {
             return null
         } else {
@@ -473,8 +474,9 @@ object AcrQuicCrypto {
                     cipher == cipherAes256Gcm() ||
                     cipher == cipherChacha20Poly1305()) ||
                 pnoff < 1L ||
-                (pnoff + 20L) > end ||
                 end > pkt.length ||
+                end < 20L ||
+                pnoff > (end - 20L) ||
                 !((byte(pkt, 0L) and 128L) == 0L)) -> {
                 return null
             }
@@ -644,8 +646,9 @@ object AcrQuicCrypto {
             hp.length == klen &&
             iv.length == 12L &&
             pnoff >= 1L &&
-            (pnoff + 20L) <= end &&
             end <= pkt.length &&
+            end >= 20L &&
+            pnoff <= (end - 20L) &&
             long == !((byte(pkt, 0L) and 128L) == 0L))
     }
 
