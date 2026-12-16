@@ -1,18 +1,20 @@
 ;;; Original-space model and nonnegative-variable two-phase simplex adapter for MILP.
 (module milp_lp
   (import result :as res)
+  (import rational :as q)
   (import milp_tableau :as lp)
   (import milp_exact :as exact)
   (import stats_num :as n)
   (import milp_eq_cert :as eqc)
-  (export Model build-model model-a model-b model-c model-integer model-width model-lattice
-    Bounds make-bounds bounds-lo bounds-hi Candidate make-candidate candidate-value candidate-x
-    Probe Dead Pending Bad probe bounds-valid? round-bounds empty-box? branch-index snap certify floor-f ceil-f
-    snapped? has-integer? all-ints-fixed? fix-integers single-unfixed-int)
+  (export Model build-model model-a model-b model-c model-integer model-width model-lattice model-c-scale
+    Bounds make-bounds bounds-lo bounds-hi Candidate make-candidate candidate-value candidate-x candidate-exact
+    Probe Dead Pending Bad probe bounds-valid? round-bounds round-bounds-checked empty-box? branch-index snap certify floor-f ceil-f
+    snapped? has-integer? all-ints-fixed? fix-integers single-unfixed-int unfixed-int cont-obj-scale min-nonzero-cost
+    exact-feasible? cont-ulp-noise active-recertify?)
 
   ;; Dense constraints are row-major Ax <= b; the byte mask identifies integer coordinates.
   (struct Model (a f64-vec) (b f64-vec) (c f64-vec) (integer u8-vec) (width i64)
-    (row-scales f64-vec) (integer-rows u8-vec) (lattice bool))
+    (row-scales f64-vec) (integer-rows u8-vec) (lattice bool) (c-scale f64))
 
   ;; Avoids gratuitous rescaling of ordinary tableaus, but protects tiny (including subnormal) and huge rows.
   (def- scale-of ((v f64)) -> f64
@@ -46,24 +48,25 @@
     (if (fx= i (len out)) out
       (row-flags a flags (put out i (if (discrete-row? a flags (fx* i (len flags)) 0) 1 0)) (fx+ i 1))))
 
-  ;; A nonzero coefficient needs an integer coordinate and a bounded exact objective envelope.
-  (def- lattice? ((c f64-vec) (flags u8-vec) (lo (vec (? f64))) (hi (vec (? f64))) (j i64) (sum f64)) -> bool
-    (if (fx= j (len c)) t
+  ;; Returns exact objective envelope sum_j |c_j| * max(|l_j|, |u_j|) for an integer-lattice model, or -1.0 otherwise.
+  (def- lattice-envelope ((c f64-vec) (flags u8-vec) (lo (vec (? f64))) (hi (vec (? f64))) (j i64) (sum f64)) -> f64
+    (if (fx= j (len c)) sum
       (let ((x (f64-vec-ref c j)) (l (at lo j)) (u (at hi j)))
         (cond
-          ((f64= x 0.0) (lattice? c flags lo hi (fx+ j 1) sum))
+          ((f64= x 0.0) (lattice-envelope c flags lo hi (fx+ j 1) sum))
           ((and (fx= (at flags j) 1) (not (null l)) (not (null u)) (f64< (n/abs x) 4503599627370496.0)
              (f64< (n/abs l) 4503599627370496.0) (f64< (n/abs u) 4503599627370496.0)
              (let ((k (f64->int x))) (and (fixnump k) (f64= x (f64 k)))))
            (let ((next (f64+ sum (f64* (n/abs x) (n/max-f (n/abs l) (n/abs u))))))
-             (and (f64< next 1125899906842624.0) (lattice? c flags lo hi (fx+ j 1) next))))
-          (t nil)))))
+             (if (f64< next 1125899906842624.0) (lattice-envelope c flags lo hi (fx+ j 1) next) -1.0)))
+          (t -1.0)))))
 
   ;; Precomputes scales and objective integrality after the API has checked every vector shape.
   (def build-model ((a f64-vec) (b f64-vec) (c f64-vec) (integer u8-vec) (w i64)
                     (lo (vec (? f64))) (hi (vec (? f64)))) -> Model
-    (make-model a b c integer w (denominators a b (f64-vec-make (len b) 1.0) w 0 0)
-      (row-flags a integer (u8-vec-make (len b) 0) 0) (lattice? c integer lo hi 0 0.0)))
+    (let ((env (lattice-envelope c integer lo hi 0 0.0)))
+      (make-model a b c integer w (denominators a b (f64-vec-make (len b) 1.0) w 0 0)
+        (row-flags a integer (u8-vec-make (len b) 0) 0) (not (f64< env 0.0)) (if (f64< env 0.0) 0.0 env))))
 
   ;; Division rather than a reciprocal supports finite subnormal denominators.
   (def- scaled ((x f64) (by f64)) -> f64
@@ -72,11 +75,11 @@
   ;; Nil means no bound on that side, so non-finite numeric inputs are never sent to simplex.
   (struct Bounds (lo (vec (? f64))) (hi (vec (? f64))))
 
-  ;; A feasible incumbent is always certified in original coordinates.
-  (struct Candidate (value f64) (x f64-vec))
+  ;; A feasible incumbent is always certified in original coordinates with an exact dyadic objective for shift-invariant comparison.
+  (struct Candidate (value f64) (x f64-vec) (exact exact/Dyadic))
 
-  ;; An unbounded relaxation carries a feasibility point, not a claimed mixed-integer ray.
-  (data Probe (Dead) (Pending (x f64-vec) (value f64) (ray bool)) (Bad (message str)))
+  ;; An unbounded relaxation carries a feasibility point; bounded relaxations carry an exact dyadic lower bound and tight-dual flag.
+  (data Probe (Dead) (Pending (x f64-vec) (value f64) (exact-lb exact/Dyadic) (ray bool) (tight bool)) (Bad (message str)))
 
   ;; This range makes ceil, floor, and integer branching exact as doubles.
   (def- integer-range? ((x f64)) -> bool
@@ -117,11 +120,186 @@
                  (t (floor-f x)))))
         (round-side m orig (put out j y) lo (fx+ j 1)))))
 
-  ;; Normalizes the two sides without modifying caller-owned vectors.
+  ;; Worklist buffer ws layout (length 3*h + w + 1):
+  ;;   [0..h) rem[r], [h..2h) xcol[r], [2h..3h) rq, [3h..3h+w) fq, [3h+w] rt.
+
+  ;; Initializes fixed byte mask from initially equal bounds tlo[j] == thi[j].
+  (def- init-fixed-mask ((tlo (&vec (? f64))) (thi (&vec (? f64))) (fixed !u8-vec) (j i64) (w i64)) -> !u8-vec
+    (if (fx>= j w) fixed
+      (let ((l (at tlo j)) (u (at thi j)))
+        (init-fixed-mask tlo thi
+          (if (and (not (null l)) (not (null u)) (f64= l u)) (u8-vec-set fixed j 1) fixed)
+          (fx+ j 1) w))))
+
+  ;; Counts unfixed nonzero columns and their XOR in one row off..off+w.
+  (def- init-row-counts ((a f64-vec) (fixed &u8-vec) (off i64) (j i64) (w i64) (cnt i64) (xc i64)) -> (values i64 i64)
+    (cond
+      ((fx>= j w) (values cnt xc))
+      ((or (fx= (at fixed j) 1) (f64= (f64-vec-ref a (fx+ off j)) 0.0))
+       (init-row-counts a fixed off (fx+ j 1) w cnt xc))
+      (t (init-row-counts a fixed off (fx+ j 1) w (fx+ cnt 1) (fxxor xc j)))))
+
+  ;; Seeds rem[r], xcol[r], and initial singleton row queue rq in ws in one O(h*w) pass.
+  (def- init-worklist-rows ((a f64-vec) (fixed &u8-vec) (ws !i32-vec) (r i64) (h i64) (w i64)) -> !i32-vec
+    (if (fx>= r h) ws
+      (bind ((cnt i64) (xc i64)) (init-row-counts a fixed (fx* r w) 0 w 0 0)
+        (let* ((rt-slot (fx+ (fx* 3 h) w)) (rt (i32-vec-ref ws rt-slot))
+               ((ws1 !i32-vec) (i32-vec-set (i32-vec-set ws r cnt) (fx+ h r) xc))
+               ((ws2 !i32-vec) (if (fx= cnt 1)
+                                 (i32-vec-set (i32-vec-set ws1 (fx+ (fx* 2 h) rt) r) rt-slot (fx+ rt 1))
+                                 ws1)))
+          (init-worklist-rows a fixed ws2 (fx+ r 1) h w)))))
+
+  ;; Propagates newly fixed column col across all h rows in O(h), enqueueing rows that drop to rem == 1.
+  (def- prop-fixed-col ((a f64-vec) (ws !i32-vec) (col i64) (r i64) (h i64) (w i64)) -> !i32-vec
+    (cond
+      ((fx>= r h) ws)
+      ((f64= (f64-vec-ref a (fx+ (fx* r w) col)) 0.0)
+       (prop-fixed-col a ws col (fx+ r 1) h w))
+      (t
+       (let* ((nr (fx- (i32-vec-ref ws r) 1)) (nx (fxxor (i32-vec-ref ws (fx+ h r)) col))
+              (rt-slot (fx+ (fx* 3 h) w)) (rt (i32-vec-ref ws rt-slot))
+              ((ws1 !i32-vec) (i32-vec-set (i32-vec-set ws r nr) (fx+ h r) nx))
+              ((ws2 !i32-vec) (if (fx= nr 1)
+                                (i32-vec-set (i32-vec-set ws1 (fx+ (fx* 2 h) rt) r) rt-slot (fx+ rt 1))
+                                ws1)))
+         (prop-fixed-col a ws2 col (fx+ r 1) h w)))))
+
+  ;; Commits any variable whose exact temporary interval collapsed to a single point (tlo[j] == thi[j]) into (lo, hi).
+  (def- commit-fixed-bound ((lo (!vec (? f64))) (hi (!vec (? f64))) (tlo (&vec (? f64))) (thi (&vec (? f64)))
+                            (j i64) (w i64)) -> Bounds
+    (if (fx>= j w) (make-bounds lo hi)
+      (let ((l (at tlo j)) (u (at thi j)))
+        (if (and (not (null l)) (not (null u)) (f64= l u))
+          (commit-fixed-bound (put lo j l) (put hi j u) tlo thi (fx+ j 1) w)
+          (commit-fixed-bound lo hi tlo thi (fx+ j 1) w)))))
+
+  ;; True when new rational bound val is strictly tighter than existing optional bound old (up selects < vs >).
+  (def- ndq-tighter? ((old (? q/Rat)) (val q/Rat) (up bool)) -> bool
+    (or (null old) (if up (q/rat-lt val old) (q/rat-lt old val))))
+
+  ;; Updates non-dyadic rational bounds for continuous ucol; fails closed on large-cost fixing, else propagates zero-cost rational fixing.
+  (def- tighten-nd-step ((m Model) (lo (!vec (? f64))) (hi (!vec (? f64)))
+                         (tlo (!vec (? f64))) (thi (!vec (? f64)))
+                         (fixed !u8-vec) (ws !i32-vec) (fh i64) (ft i64) (rh i64)
+                         (ndq (!vec (? q/Rat))) (rfix (!vec (? q/Rat))) (has-rfix bool) (rcap int)
+                         (ucol i64) (qval (? q/Rat)) (up bool)) -> (? Bounds)
+    (let ((w (model-width m))
+          (h (len (model-b m))))
+      (if (null qval)
+        (tighten-worklist m lo hi tlo thi fixed ws fh ft (fx+ rh 1) ndq rfix has-rfix rcap)
+        (let* ((idx (if up (fx+ w ucol) ucol))
+               ((ndq1 (!vec (? q/Rat))) (if (ndq-tighter? (at ndq idx) qval up) (put ndq idx qval) ndq))
+               (lo-q (at ndq1 ucol))
+               (hi-q (at ndq1 (fx+ w ucol))))
+          (if (and (not (null lo-q)) (not (null hi-q)) (q/rat-eq lo-q hi-q))
+            (let ((c (f64-vec-ref (model-c m) ucol)))
+              (cond
+                ((and (not (f64= c 0.0))
+                      (let ((err (exact/rat-ulp-err c hi-q))) (or (not (n/finite? err)) (f64> err 1e-9))))
+                 nil)
+                ((fx= (at fixed ucol) 0)
+                 (tighten-worklist m lo hi tlo thi (u8-vec-set fixed ucol 1)
+                   (i32-vec-set ws (fx+ (fx* 3 h) ft) ucol) fh (fx+ ft 1) (fx+ rh 1)
+                   ndq1 (put rfix ucol hi-q) t rcap))
+                (t
+                 (tighten-worklist m lo hi tlo thi fixed ws fh ft (fx+ rh 1) ndq1 rfix has-rfix rcap))))
+            (tighten-worklist m lo hi tlo thi fixed ws fh ft (fx+ rh 1) ndq1 rfix has-rfix rcap))))))
+
+  ;; Applies one exact binary64 bound u0 to ucol in worklist tightening, enqueuing ucol when tlo == thi.
+  (def- tighten-exact-step ((m Model) (lo (!vec (? f64))) (hi (!vec (? f64)))
+                            (tlo (!vec (? f64))) (thi (!vec (? f64)))
+                            (fixed !u8-vec) (ws !i32-vec) (fh i64) (ft i64) (rh i64)
+                            (ndq (!vec (? q/Rat))) (rfix (!vec (? q/Rat))) (has-rfix bool) (rcap int)
+                            (ucol i64) (aj f64) (u0 f64) (is-int bool)) -> (? Bounds)
+    (let ((h (len (model-b m))))
+      (cond
+        ((and is-int (not (integer-range? u0)))
+         (tighten-worklist m lo hi tlo thi fixed ws fh ft (fx+ rh 1) ndq rfix has-rfix rcap))
+        ((f64> aj 0.0)
+         (let ((u (if is-int (floor-f u0) u0)) (old-hi (at thi ucol)))
+           (if (or (null old-hi) (f64< u old-hi))
+             (let* ((l (at tlo ucol)) (now-fix (and (not (null l)) (f64= l u) (fx= (at fixed ucol) 0))))
+               (tighten-worklist m lo hi tlo (put thi ucol u)
+                 (if now-fix (u8-vec-set fixed ucol 1) fixed)
+                 (if now-fix (i32-vec-set ws (fx+ (fx* 3 h) ft) ucol) ws)
+                 fh (if now-fix (fx+ ft 1) ft) (fx+ rh 1) ndq rfix has-rfix rcap))
+             (tighten-worklist m lo hi tlo thi fixed ws fh ft (fx+ rh 1) ndq rfix has-rfix rcap))))
+        (t
+         (let ((l (if is-int (ceil-f u0) u0)) (old-lo (at tlo ucol)))
+           (if (or (null old-lo) (f64> l old-lo))
+             (let* ((u (at thi ucol)) (now-fix (and (not (null u)) (f64= l u) (fx= (at fixed ucol) 0))))
+               (tighten-worklist m lo hi (put tlo ucol l) thi
+                 (if now-fix (u8-vec-set fixed ucol 1) fixed)
+                 (if now-fix (i32-vec-set ws (fx+ (fx* 3 h) ft) ucol) ws)
+                 fh (if now-fix (fx+ ft 1) ft) (fx+ rh 1) ndq rfix has-rfix rcap))
+             (tighten-worklist m lo hi tlo thi fixed ws fh ft (fx+ rh 1) ndq rfix has-rfix rcap)))))))
+
+  ;; Evaluates singleton row r for unfixed column ucol, returning (values exact-f64-opt rat-opt) via fast dyadic or bounded rational path.
+  (def- eval-worklist-row ((m Model) (tlo (&vec (? f64))) (rfix (&vec (? q/Rat))) (has-rfix bool)
+                           (r i64) (ucol i64) (aj f64) (is-int bool) (rcap int)) -> (values (? f64) (? q/Rat))
+    (let ((w (model-width m)) (off (fx* r (model-width m))))
+      (if (not has-rfix)
+        (let* ((rhs (exact/exact-row-rhs (model-a m) (f64-vec-ref (model-b m) r) tlo off w ucol))
+               (rf (exact/dyadic-round-nearest rhs))
+               (u0 (if (and (n/finite? rf) (n/finite? aj) (not (f64= aj 0.0))) (f64/ rf aj) (f64/ 0.0 0.0)))
+               (is-ex (and (n/finite? u0)
+                        (fx= (exact/dyadic-cmp (exact/dyadic-mul (exact/f64->dyadic aj) (exact/f64->dyadic u0)) rhs) 0))))
+          (if is-ex (values u0 nil)
+            (values nil (if is-int nil (exact/dyadic-div-f64-rat rhs aj rcap)))))
+        (let* ((qv (exact/exact-row-rhs-rat (model-a m) (f64-vec-ref (model-b m) r) tlo rfix off w ucol rcap))
+               (u0 (if (null qv) nil (exact/rat-exact-f64 qv))))
+          (if (not (null u0)) (values u0 nil)
+            (values nil (if is-int nil qv)))))))
+
+  ;; O(h*w) worklist fixpoint propagating exact and rational singleton/chain equalities and failing closed on large-cost non-dyadic fixings.
+  (def- tighten-worklist ((m Model) (lo (!vec (? f64))) (hi (!vec (? f64)))
+                          (tlo (!vec (? f64))) (thi (!vec (? f64)))
+                          (fixed !u8-vec) (ws !i32-vec) (fh i64) (ft i64) (rh i64)
+                          (ndq (!vec (? q/Rat))) (rfix (!vec (? q/Rat))) (has-rfix bool) (rcap int)) -> (? Bounds)
+    (let* ((w (model-width m)) (h (len (model-b m))) (rt (i32-vec-ref ws (fx+ (fx* 3 h) w))))
+      (cond
+        ((fx< fh ft)
+         (let* ((col (i32-vec-ref ws (fx+ (fx* 3 h) fh)))
+                ((ws1 !i32-vec) (prop-fixed-col (model-a m) ws col 0 h w)))
+           (tighten-worklist m lo hi tlo thi fixed ws1 (fx+ fh 1) ft rh ndq rfix has-rfix rcap)))
+        ((fx>= rh rt) (commit-fixed-bound lo hi tlo thi 0 w))
+        (t
+         (let ((r (i32-vec-ref ws (fx+ (fx* 2 h) rh))))
+           (if (not (fx= (i32-vec-ref ws r) 1))
+             (tighten-worklist m lo hi tlo thi fixed ws fh ft (fx+ rh 1) ndq rfix has-rfix rcap)
+             (let* ((ucol (i32-vec-ref ws (fx+ h r)))
+                    (aj (f64-vec-ref (model-a m) (fx+ (fx* r w) ucol)))
+                    (is-int (fx= (at (model-integer m) ucol) 1)))
+               (bind ((u0 (? f64)) (qv (? q/Rat))) (eval-worklist-row m tlo rfix has-rfix r ucol aj is-int rcap)
+                 (cond
+                   ((not (null u0))
+                    (tighten-exact-step m lo hi tlo thi fixed ws fh ft rh ndq rfix has-rfix rcap ucol aj u0 is-int))
+                   ((null qv)
+                    (tighten-worklist m lo hi tlo thi fixed ws fh ft (fx+ rh 1) ndq rfix has-rfix rcap))
+                   (t
+                    (tighten-nd-step m lo hi tlo thi fixed ws fh ft rh ndq rfix has-rfix rcap ucol
+                      qv (f64> aj 0.0))))))))))))
+
+  ;; Normalizes bounds and propagates exact/rational row-fixed equality chains to fixpoint; returns nil on large-cost non-dyadic fixing.
+  (def round-bounds-checked ((m Model) (box Bounds)) -> (? Bounds)
+    (let* ((w (model-width m)) (h (len (model-b m)))
+           ((lo (!vec (? f64))) (round-side m (bounds-lo box) (vec-make w nil) t 0))
+           ((hi (!vec (? f64))) (round-side m (bounds-hi box) (vec-make w nil) nil 0))
+           ((tlo (!vec (? f64))) (round-side m (bounds-lo box) (vec-make w nil) t 0))
+           ((thi (!vec (? f64))) (round-side m (bounds-hi box) (vec-make w nil) nil 0))
+           ((fixed !u8-vec) (init-fixed-mask tlo thi (u8-vec-make w 0) 0 w))
+           ((ws !i32-vec) (init-worklist-rows (model-a m) fixed (i32-vec-make (fx+ (fx+ (fx* 3 h) w) 1) 0) 0 h w))
+           (rcap 115792089237316195423570985008687907853269984665640564039457584007913129639936))
+      (tighten-worklist m lo hi tlo thi fixed ws 0 0 0 (vec-make (fxshl w 1) nil) (vec-make w nil) nil rcap)))
+
+  ;; Normalizes the two sides and absorbs exact equality-fixed row variables without altering one-sided box bounds.
   (def round-bounds ((m Model) (box Bounds)) -> Bounds
-    (let ((w (model-width m)))
-      (make-bounds (round-side m (bounds-lo box) (vec-make w nil) t 0)
-        (round-side m (bounds-hi box) (vec-make w nil) nil 0))))
+    (let ((b (round-bounds-checked m box)))
+      (if (null b)
+        (make-bounds (round-side m (bounds-lo box) (vec-make (model-width m) nil) t 0)
+          (round-side m (bounds-hi box) (vec-make (model-width m) nil) nil 0))
+        b)))
 
   ;; An empty box needs no LP solve, including after a branch tightens one side.
   (def empty-box? ((box Bounds) (i i64)) -> bool
@@ -228,16 +406,23 @@
                      (t 1.0))))
             (node-scales m box (put out r extra) (fx+ r 1)))))))
 
-  ;; Stores nonnegative-coordinate coefficients and any reflected free column, leaving fixed columns zero.
+  ;; Stores nonnegative-coordinate coefficients and any reflected free column, leaving fixed columns zero;
+  ;; emits NaN on any scaling loss except sound non-split positive-coefficient underflow to 0.0 (relaxes Ax <= b safely).
   (def- row ((m Model) (box Bounds) (extras f64-vec) (out !f64-vec) (r i64) (p i64) (j i64)) -> !f64-vec
     (cond
       ((fx= j (model-width m)) out)
       ((fixed? box j) (row m box extras out r p (fx+ j 1)))
       (t
-       (let* ((c0 (scaled (f64-vec-ref (model-a m) (fx+ (fx* r (model-width m)) j)) (f64-vec-ref (model-row-scales m) r)))
-              (coef (scaled c0 (f64-vec-ref extras r))) (base (fx* r p))
-              ((out !f64-vec) (put out (fx+ base j) (f64* coef (sign box j)))))
-         (row m box extras (if (split? box j) (put out (fx+ (fx+ base (model-width m)) j) (f64- 0.0 coef)) out)
+       (let* ((a0 (f64-vec-ref (model-a m) (fx+ (fx* r (model-width m)) j)))
+              (s1 (f64-vec-ref (model-row-scales m) r)) (s2 (f64-vec-ref extras r))
+              (c0 (scaled a0 s1)) (coef0 (scaled c0 s2)) (sg (sign box j))
+              (sp (split? box j))
+              (ok (or (and (f64= (f64* c0 s1) a0) (f64= (f64* coef0 s2) c0))
+                      (and (not sp) (f64= coef0 0.0) (f64> (f64* a0 sg) 0.0))))
+              (coef (if ok coef0 (f64/ 0.0 0.0)))
+              (base (fx* r p))
+              ((out !f64-vec) (put out (fx+ base j) (f64* coef sg))))
+         (row m box extras (if sp (put out (fx+ (fx+ base (model-width m)) j) (f64- 0.0 coef)) out)
            r p (fx+ j 1))))))
 
   ;; Encodes either one shifted upper bound or the original bound on a split coordinate; fixed variables need no bound row.
@@ -265,7 +450,7 @@
     (if (fx= r (len (model-b m))) (bound-rows box out r p (model-width m) 0)
       (matrix m box extras (row m box extras out r p 0) p (fx+ r 1))))
 
-  ;; A split avoids computing a possibly nonrepresentable upper-minus-lower difference.
+  ;; A split avoids computing a possibly nonrepresentable upper-minus-lower difference; outward-rounds u - l.
   (def- bound-rhs ((box Bounds) (j i64) (lower bool)) -> f64
     (let ((l (at (bounds-lo box) j)) (u (at (bounds-hi box) j)))
       (cond
@@ -274,19 +459,54 @@
         ((null u) 0.0)
         ((split? box j) u)
         ((null l) 0.0)
-        (t (f64- u l)))))
+        (t (exact/difference-upper u l)))))
 
-  ;; Builds normalized original and bound right-hand sides in tableau row order.
-  (def- rhs ((m Model) (box Bounds) (extras f64-vec) (out !f64-vec) (i i64)) -> !f64-vec
+  ;; True when any coordinate of v is nonzero.
+  (def- has-nonzero? ((v f64-vec) (j i64) (n i64)) -> bool
+    (and (fx< j n) (or (not (f64= (f64-vec-ref v j) 0.0)) (has-nonzero? v (fx+ j 1) n))))
+
+  ;; Computes |b_i| + sum_j |A_ij * sv_j| in normalized row units for tiny continuous-row decimal roundoff clamping.
+  (def- row-shift-mag ((a f64-vec) (sv f64-vec) (off i64) (sc f64) (j i64) (w i64) (acc f64)) -> f64
+    (if (fx>= j w) acc
+      (row-shift-mag a sv off sc (fx+ j 1) w
+        (f64+ acc (n/abs (f64* (scaled (f64-vec-ref a (fx+ off j)) sc) (f64-vec-ref sv j)))))))
+
+  ;; Computes outward-rounded normalized RHS for original row i so the transformed LP never excludes a source point.
+  (def- row-rhs-outward ((m Model) (box Bounds) (sv f64-vec) (has-sh bool) (extras f64-vec) (i i64)) -> f64
+    (let* ((w (model-width m)) (scale (f64-vec-ref (model-row-scales m) i)) (extra (f64-vec-ref extras i))
+           (anorm (active-norm m box i scale 0 0.0)) (bi (f64-vec-ref (model-b m) i))
+           (int-row (fx= (at (model-integer-rows m) i) 1)))
+      (cond
+        ((f64= anorm 0.0)
+         (if (fx> (exact/residual-sign (model-a m) sv (fx* i w) bi) 0) -1.0
+           (let* ((e1 (exact/pow2-log2-exact scale)) (e2 (exact/pow2-log2-exact extra))
+                  (u (if (and (not (null e1)) (not (null e2)))
+                       (exact/outward-rhs-scaled (model-a m) sv (fx* i w) bi (fx+ e1 e2)) nil)))
+             (if (and (not (null u)) (f64> u 0.0)) u 0.0))))
+        ((not has-sh)
+         (let ((s (scaled (scaled bi scale) extra)))
+           (if (and (f64> bi 0.0) (f64= s 0.0)) (bits->f64 1) s)))
+        (t (let ((e1 (exact/pow2-log2-exact scale)) (e2 (exact/pow2-log2-exact extra)))
+             (if (or (null e1) (null e2))
+               (bind ((sr f64) (_mag f64)) (shift-rhs-checked m box i scale anorm) (scaled sr extra))
+               (let ((u (exact/outward-rhs-scaled (model-a m) sv (fx* i w) bi (fx+ e1 e2))))
+                 (cond
+                   ((null u) (bind ((sr f64) (_mag f64)) (shift-rhs-checked m box i scale anorm) (scaled sr extra)))
+                   ((and (not int-row) (f64< u 0.0))
+                    (let* ((tot-sc (f64* scale extra))
+                           (mag (row-shift-mag (model-a m) sv (fx* i w) tot-sc 0 w (n/abs (scaled bi tot-sc)))))
+                      (if (and (n/finite? mag) (not (f64< u (f64* -1e-16 mag)))) 0.0 u)))
+                   (t u)))))))))
+
+  ;; Builds outward-rounded normalized original and bound right-hand sides in tableau row order.
+  (def- rhs ((m Model) (box Bounds) (sv f64-vec) (has-sh bool) (extras f64-vec) (out !f64-vec) (i i64)) -> !f64-vec
     (let* ((r (len (model-b m))) (w (model-width m)))
       (cond
         ((fx< i r)
-         (let* ((scale (f64-vec-ref (model-row-scales m) i)) (anorm (active-norm m box i scale 0 0.0)))
-           (bind ((sr f64) (_mag f64)) (shift-rhs-checked m box i scale anorm)
-             (rhs m box extras (put out i (scaled sr (f64-vec-ref extras i))) (fx+ i 1)))))
+         (rhs m box sv has-sh extras (put out i (row-rhs-outward m box sv has-sh extras i)) (fx+ i 1)))
         ((fx= i (fx- (len out) 1)) out)
         (t (let* ((k (fx- i r)) (lower (fx>= k w)) (j (if lower (fx- k w) k)))
-             (rhs m box extras (put out i (bound-rhs box j lower)) (fx+ i 1)))))))
+             (rhs m box sv has-sh extras (put out i (bound-rhs box j lower)) (fx+ i 1)))))))
 
   ;; Negates the minimization objective without scaling away a non-dominant coefficient; fixed coordinates have zero cost.
   (def- costs ((m Model) (box Bounds) (out !f64-vec) (j i64)) -> !f64-vec
@@ -314,15 +534,14 @@
         (and (if (fx= (at (model-integer m) j) 1) (integer-range? v) (n/finite? v))
           (well-formed-point? m x (fx+ j 1))))))
 
-  ;; Publishes an LP point with its original objective, rejecting gaps widened by shift cancellation.
-  (def- point ((m Model) (box Bounds) (solution f64-vec) (gap f64) (ray bool)) -> Probe
+  ;; Publishes an LP point with its exact affine-translated dual lower bound lb = c'shift - ub_trans and tight-dual flag.
+  (def- point ((m Model) (box Bounds) (sv f64-vec) (has-sh bool) (solution f64-vec) (ub exact/Dyadic) (tight bool)) -> Probe
     (let* ((x (translate m box solution (f64-vec-make (model-width m) 0.0) 0 nil))
-           (cx (if ray 0.0 (f64-vec-dot (model-c m) x)))
-           (v (if ray 0.0 (f64- cx gap))))
-      (cond
-        ((not (and (n/finite? v) (well-formed-point? m x 0))) (Bad "milp: unusable LP point"))
-        ((and (not ray) (f64> gap (f64* 1e-9 (n/max-f 1.0 (n/abs cx))))) (Bad "milp: LP primal-dual gap"))
-        (t (Pending x v ray)))))
+           (shift-dy (if has-sh (exact/dot-dyadic (model-c m) sv) (exact/dyadic-zero)))
+           (lb-dy (exact/dyadic-sub shift-dy ub)))
+      (if (well-formed-point? m x 0)
+        (Pending x 0.0 lb-dy nil tight)
+        (Bad "milp: unusable LP point"))))
 
   ;; A ray must stay inside every original box face for all nonnegative step sizes.
   (def- ray-box? ((box Bounds) (d f64-vec) (j i64)) -> bool
@@ -417,29 +636,32 @@
         (let ((x0 (translate m box x (f64-vec-make (model-width m) 0.0) 0 nil)))
           (cond
             ((not (well-formed-point? m x0 0)) (Bad "milp: unusable LP point"))
-            ((and (in-box? m x0 box t 0) (in-rows? m box x0 t 0)) (Pending x0 0.0 t))
+            ((and (in-box? m x0 box t 0) (in-rows? m box x0 t 0)) (Pending x0 0.0 (exact/dyadic-zero) t nil))
             ((int-dir? m exact-d 0)
              (let* ((steps (if (has-integer? m 0) (list 1.0 16.0 1024.0 1048576.0 1073741824.0)
                              (list 1e-6 1e-3 1.0 16.0 1024.0 1048576.0 1073741824.0 1099511627776.0)))
                     (x1 (try-ray-witness m box x0 exact-d steps)))
-               (Pending x1 0.0 t)))
-            (t (Pending x0 0.0 t)))))))
+               (Pending x1 0.0 (exact/dyadic-zero) t nil)))
+            (t (Pending x0 0.0 (exact/dyadic-zero) t nil)))))))
 
   ;; Solves one LP relaxation, distinguishing infeasibility from unresolved numerical failures.
   (def probe ((m Model) (box Bounds) (pivots i64)) -> Probe
     (if (empty-box? box 0) (Dead)
       (let* ((w (model-width m)) (p (fx* w (if (has-split? box 0) 2 1)))
              (rows (fx+ (fx+ (len (model-b m)) (fx* w (if (extra-rows? box 0) 2 1))) 1))
+             (sv (shift-vec box (f64-vec-make w 0.0) 0))
+             (has-sh (has-nonzero? sv 0 w))
              (extras (node-scales m box (f64-vec-make (len (model-b m)) 1.0) 0))
              (a (matrix m box extras (f64-vec-make (fx* p rows) 0.0) p 0))
-             (b (rhs m box extras (f64-vec-make rows 0.0) 0)) (c (costs m box (f64-vec-make p 0.0) 0)))
-        (match (lp/solve-lp a b c pivots
+             (b (rhs m box sv has-sh extras (f64-vec-make rows 0.0) 0))
+             (c (costs m box (f64-vec-make p 0.0) 0)))
+        (match (lp/solve-lp-exact a b c pivots
                  (exact/make-farkasctx (model-a m) (model-b m) (bounds-lo box) (bounds-hi box)
                    (model-row-scales m) extras))
-          ((lp/LpOptimal x gap) (point m box x gap nil))
-          ((lp/LpRay x d) (ray-point m box x d))
-          ((lp/LpInfeasible) (Dead))
-          ((lp/LpNumerical e) (Bad e))))))
+          ((lp/ExOpt x ub _gap tight) (point m box sv has-sh x ub tight))
+          ((lp/ExRay x d) (ray-point m box x d))
+          ((lp/ExInf) (Dead))
+          ((lp/ExNum e) (Bad e))))))
 
   ;; Most-fractional branching over integer coordinates strictly inside box, guaranteeing every child shrinks the box.
   (def branch-index ((m Model) (box Bounds) (x f64-vec) (j i64) (best i64) (gap f64)) -> i64
@@ -495,6 +717,192 @@
        (if (fx>= found 0) -2 (single-unfixed-int m box (fx+ j 1) j)))
       (t (single-unfixed-int m box (fx+ j 1) found))))
 
+  ;; Selects an unfixed integer coordinate for gap-closing branching (prefers largest snap move, then largest |c_j|), or -1.
+  (def unfixed-int ((m Model) (box Bounds) (x f64-vec) (exact f64-vec) (j i64)
+                    (best i64) (best-move f64) (best-c f64)) -> i64
+    (cond
+      ((fx= j (model-width m)) best)
+      ((or (fx= (at (model-integer m) j) 0) (fixed? box j))
+       (unfixed-int m box x exact (fx+ j 1) best best-move best-c))
+      (t (let* ((mv (n/abs (f64- (f64-vec-ref x j) (f64-vec-ref exact j))))
+                (ac (n/abs (f64-vec-ref (model-c m) j)))
+                (better (or (fx< best 0) (f64> mv best-move) (and (f64= mv best-move) (f64> ac best-c)))))
+           (unfixed-int m box x exact (fx+ j 1)
+             (if better j best) (if better mv best-move) (if better ac best-c))))))
+
+  ;; Accumulates exact dyadic sum_{j unfixed continuous} c_j * x_j so canceling terms never inflate leaf gap tolerance.
+  (def- cont-obj-dy ((m Model) (box Bounds) (x f64-vec) (j i64) (acc exact/Dyadic)) -> exact/Dyadic
+    (cond
+      ((fx>= j (model-width m)) acc)
+      ((or (fixed? box j) (fx= (at (model-integer m) j) 1)) (cont-obj-dy m box x (fx+ j 1) acc))
+      (t (let ((cj (f64-vec-ref (model-c m) j)) (xj (f64-vec-ref x j)))
+           (if (or (f64= cj 0.0) (f64= xj 0.0))
+             (cont-obj-dy m box x (fx+ j 1) acc)
+             (cont-obj-dy m box x (fx+ j 1)
+               (exact/dyadic-add acc (exact/dyadic-mul (exact/f64->dyadic cj) (exact/f64->dyadic xj)))))))))
+
+  ;; Exact magnitude |sum_{j unfixed continuous} c_j * x_j| for relative representation-floor tolerance at CS-certified leaves.
+  (def cont-obj-scale ((m Model) (box Bounds) (x f64-vec)) -> f64
+    (n/abs (exact/dyadic-round-nearest (cont-obj-dy m box x 0 (exact/dyadic-zero)))))
+
+  ;; Smallest nonzero |c_j| across all variables (or 1.0 if c is identically zero), bounding safe MILP incumbent noise.
+  (def min-nonzero-cost ((m Model) (j i64) (best f64)) -> f64
+    (if (fx>= j (model-width m)) (if (f64< best 0.0) 1.0 best)
+      (let ((ac (n/abs (f64-vec-ref (model-c m) j))))
+        (min-nonzero-cost m (fx+ j 1)
+          (if (and (f64> ac 0.0) (or (f64< best 0.0) (f64< ac best))) ac best)))))
+
+  ;; True when x satisfies all box bounds and all original Ax <= b rows in exact dyadic arithmetic (zero row tolerance).
+  (def exact-feasible? ((m Model) (box Bounds) (x f64-vec)) -> bool
+    (and (in-box? m x box t 0) (in-rows? m box x t 0)))
+
+  ;; Estimates objective ULP sensitivity sum_{j unfixed continuous} |c_j| * eps * max(1, |x_j|).
+  (def cont-ulp-noise ((m Model) (box Bounds) (x f64-vec) (j i64) (acc f64)) -> f64
+    (cond
+      ((fx>= j (model-width m)) acc)
+      ((or (fixed? box j) (fx= (at (model-integer m) j) 1)) (cont-ulp-noise m box x (fx+ j 1) acc))
+      (t (let ((ac (n/abs (f64-vec-ref (model-c m) j))))
+           (if (f64= ac 0.0)
+             (cont-ulp-noise m box x (fx+ j 1) acc)
+             (cont-ulp-noise m box x (fx+ j 1)
+               (f64+ acc (f64* ac (f64* 2.220446049250313e-16 (n/max-f 1.0 (n/abs (f64-vec-ref x j))))))))))))
+
+  ;; Effective objective-scale weight |c_j| * max(1, |x_j|, finite box span) of unfixed column j.
+  (def- col-active-scale ((m Model) (box Bounds) (x f64-vec) (j i64)) -> f64
+    (let ((ac (n/abs (f64-vec-ref (model-c m) j))))
+      (if (f64= ac 0.0) 0.0
+        (let* ((l (at (bounds-lo box) j)) (u (at (bounds-hi box) j))
+               (sp (if (and (not (null l)) (not (null u)) (n/finite? (f64- u l))) (f64- u l) 1.0)))
+          (f64* ac (n/max-f 1.0 (n/max-f (n/abs (f64-vec-ref x j)) sp)))))))
+
+  ;; Smallest nonzero col-active-scale across all unfixed columns (or 1.0 if all unfixed costs are zero).
+  (def- min-active-scale ((m Model) (box Bounds) (x f64-vec) (j i64) (best f64)) -> f64
+    (cond
+      ((fx>= j (model-width m)) (if (f64< best 0.0) 1.0 best))
+      ((fixed? box j) (min-active-scale m box x (fx+ j 1) best))
+      (t (let ((sc (col-active-scale m box x j)))
+           (min-active-scale m box x (fx+ j 1)
+             (if (and (f64> sc 0.0) (or (f64< best 0.0) (f64< sc best))) sc best))))))
+
+  ;; Largest col-active-scale across all unfixed columns (or 0.0 if none).
+  (def- max-active-scale ((m Model) (box Bounds) (x f64-vec) (j i64) (best f64)) -> f64
+    (cond
+      ((fx>= j (model-width m)) best)
+      ((fixed? box j) (max-active-scale m box x (fx+ j 1) best))
+      (t (max-active-scale m box x (fx+ j 1) (n/max-f best (col-active-scale m box x j))))))
+
+  ;; Marks unfixed columns with col-active-scale >= thresh as dominant (1) and collects remaining unfixed columns in acols.
+  (def- partition-active-cols ((m Model) (box Bounds) (x f64-vec) (thresh f64) (j i64)
+                               (acols !i32-vec) (na i64) (nd i64) (amask !u8-vec)) -> (values i32-vec i64 i64 u8-vec)
+    (cond
+      ((fx>= j (model-width m)) (values acols na nd amask))
+      ((fixed? box j) (partition-active-cols m box x thresh (fx+ j 1) acols na nd amask))
+      ((not (f64< (col-active-scale m box x j) thresh))
+       (partition-active-cols m box x thresh (fx+ j 1) acols na (fx+ nd 1) amask))
+      (t (partition-active-cols m box x thresh (fx+ j 1)
+           (i32-vec-set acols na j) (fx+ na 1) nd (u8-vec-set amask j 1)))))
+
+  ;; True when row off has at least one nonzero entry on an active column marked in amask.
+  (def- row-has-active? ((a f64-vec) (off i64) (acols i32-vec) (na i64) (k i64)) -> bool
+    (and (fx< k na)
+      (or (not (f64= (f64-vec-ref a (fx+ off (i32-vec-ref acols k))) 0.0))
+          (row-has-active? a off acols na (fx+ k 1)))))
+
+  ;; Collects indices of rows that touch at least one active column into krows[0..nk).
+  (def- collect-active-rows ((a f64-vec) (w i64) (h i64) (acols i32-vec) (na i64) (r i64)
+                             (krows !i32-vec) (nk i64)) -> (values i32-vec i64)
+    (cond
+      ((fx>= r h) (values krows nk))
+      ((row-has-active? a (fx* r w) acols na 0)
+       (collect-active-rows a w h acols na (fx+ r 1) (i32-vec-set krows nk r) (fx+ nk 1)))
+      (t (collect-active-rows a w h acols na (fx+ r 1) krows nk))))
+
+  ;; Computes exact dyadic outward-rounded RHS max(b[r] - sum_{j not in A} a[r,j]*x[j], sum_{j in A} a[r,j]*x[j]) for reduced active row r.
+  (def- active-row-rhs ((a f64-vec) (x f64-vec) (amask u8-vec) (off i64) (w i64) (j i64)
+                        (rem exact/Dyadic) (act exact/Dyadic)) -> f64
+    (if (fx>= j w)
+      (exact/dyadic-round-up (if (fx> (exact/dyadic-cmp act rem) 0) act rem))
+      (let ((aij (f64-vec-ref a (fx+ off j))) (xj (f64-vec-ref x j)))
+        (if (or (f64= aij 0.0) (f64= xj 0.0))
+          (active-row-rhs a x amask off w (fx+ j 1) rem act)
+          (let ((prod (exact/dyadic-mul (exact/f64->dyadic aij) (exact/f64->dyadic xj))))
+            (if (fx= (at amask j) 1)
+              (active-row-rhs a x amask off w (fx+ j 1) rem (exact/dyadic-add act prod))
+              (active-row-rhs a x amask off w (fx+ j 1) (exact/dyadic-sub rem prod) act)))))))
+
+  ;; Copies one active row into reduced matrix a-sub at row ri.
+  (def- copy-active-row ((a f64-vec) (off i64) (acols i32-vec) (na i64) (dst-off i64) (k i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= k na) out
+      (copy-active-row a off acols na dst-off (fx+ k 1)
+        (f64-vec-set out (fx+ dst-off k) (f64-vec-ref a (fx+ off (i32-vec-ref acols k)))))))
+
+  ;; Populates reduced active matrix a-sub and outward-rounded b-sub across krows[0..nk); returns ok=nil on RHS overflow.
+  (def- build-active-rows ((m Model) (x f64-vec) (amask u8-vec) (acols i32-vec) (na i64)
+                           (krows i32-vec) (nk i64) (ri i64) (asub !f64-vec) (bsub !f64-vec))
+                          -> (values bool f64-vec f64-vec)
+    (if (fx>= ri nk) (values t asub bsub)
+      (let* ((r (i32-vec-ref krows ri)) (w (model-width m)) (off (fx* r w))
+             (br (active-row-rhs (model-a m) x amask off w 0
+                   (exact/f64->dyadic (f64-vec-ref (model-b m) r)) (exact/dyadic-zero))))
+        (if (not (n/finite? br)) (values nil asub bsub)
+          (build-active-rows m x amask acols na krows nk (fx+ ri 1)
+            (copy-active-row (model-a m) off acols na (fx* ri na) 0 asub)
+            (f64-vec-set bsub ri br))))))
+
+  ;; Extracts active-column slices (c-sub, lo-sub, hi-sub, ig-sub, x-sub) for acols[0..na).
+  (def- build-active-cols ((m Model) (box Bounds) (x f64-vec) (acols i32-vec) (na i64) (k i64)
+                           (cs !f64-vec) (los (!vec (? f64))) (his (!vec (? f64))) (igs !u8-vec) (xs !f64-vec))
+                          -> (values f64-vec (vec (? f64)) (vec (? f64)) u8-vec f64-vec)
+    (if (fx>= k na) (values cs los his igs xs)
+      (let ((j (i32-vec-ref acols k)))
+        (build-active-cols m box x acols na (fx+ k 1)
+          (f64-vec-set cs k (f64-vec-ref (model-c m) j))
+          (put los k (at (bounds-lo box) j))
+          (put his k (at (bounds-hi box) j))
+          (u8-vec-set igs k (at (model-integer m) j))
+          (f64-vec-set xs k (f64-vec-ref x j))))))
+
+  ;; Re-certifies the active objective whenever gap or ULP rounding noise could mask suboptimality on smaller-scale columns.
+  (def active-recertify? ((m Model) (box Bounds) (x f64-vec) (gap-lo f64) (gap-hi f64)
+                          (ex-feas bool) (pivots i64) (depth i64)) -> bool
+    (let* ((noise0 (n/max-f (n/abs gap-lo) (n/abs gap-hi)))
+           (ulp-n (if ex-feas 0.0 (f64* 16.0 (cont-ulp-noise m box x 0 0.0))))
+           (noise (n/max-f noise0 ulp-n))
+           (min-sc (min-active-scale m box x 0 -1.0)))
+      (cond
+        ((and (n/finite? noise) (not (f64> noise (n/max-f 1e-9 (f64* 1e-6 min-sc))))) t)
+        ((fx<= depth 0) nil)
+        (t
+         (let ((w (model-width m)) (h (len (model-b m)))
+               (max-sc (max-active-scale m box x 0 0.0)))
+           (bind ((acols i32-vec) (na i64) (nd i64) (amask u8-vec))
+             (partition-active-cols m box x (f64* 1e-4 max-sc) 0 (i32-vec-make w 0) 0 0 (u8-vec-make w 0))
+             (if (or (fx= nd 0) (fx= na 0)) nil
+               (bind ((krows i32-vec) (nk i64)) (collect-active-rows (model-a m) w h acols na 0 (i32-vec-make h 0) 0)
+                 (bind ((ok bool) (asub f64-vec) (bsub f64-vec))
+                   (build-active-rows m x amask acols na krows nk 0
+                     (f64-vec-make (fx* nk na) 0.0) (f64-vec-make nk 0.0))
+                   (if (not ok) nil
+                     (bind ((csub f64-vec) (los (vec (? f64))) (his (vec (? f64))) (igs u8-vec) (xsub f64-vec))
+                       (build-active-cols m box x acols na 0 (f64-vec-make na 0.0)
+                         (vec-make na nil) (vec-make na nil) (u8-vec-make na 0) (f64-vec-make na 0.0))
+                       (let* ((msub (build-model asub bsub csub igs na los his))
+                              (bsub0 (round-bounds-checked msub (make-bounds los his))))
+                         (if (null bsub0) nil
+                           (match (probe msub bsub0 pivots)
+                             ((Pending _xp _vp eb-sub nil tight-sub)
+                              (let* ((cx-sub (exact/dot-dyadic csub xsub))
+                                     (ag-dy (exact/dyadic-sub cx-sub eb-sub))
+                                     (ag-hi (exact/dyadic-round-up ag-dy))
+                                     (ag-lo (exact/dyadic-round-down ag-dy))
+                                     (a-sc (n/abs (exact/dyadic-round-nearest cx-sub)))
+                                     (a-tol (if tight-sub (n/max-f 1e-9 (f64* 1e-11 a-sc)) 1e-9)))
+                                (and (n/finite? ag-hi) (n/finite? ag-lo)
+                                     (not (f64> ag-hi a-tol))
+                                     (not (f64< ag-lo (f64- 0.0 a-tol)))
+                                     (active-recertify? msub bsub0 xsub ag-lo ag-hi
+                                       (exact-feasible? msub bsub0 xsub) pivots (fx- depth 1)))))
+                             (_ nil)))))))))))))))
   ;; Integer coordinates, ray witnesses, and snapped points may not cross a box bound by even one ulp.
   (def- in-box? ((m Model) (x f64-vec) (box Bounds) (strict bool) (j i64)) -> bool
     (or (fx= j (len x))
@@ -956,8 +1364,8 @@
       (cond
         ((not (in-box? m x1 box nil 0)) (res/None))
         ((and (not (null xc)) (in-rows? m box x1 nil 0))
-         (let ((v1 (f64-vec-dot (model-c m) x1)))
-           (if (n/finite? v1) (res/Some (make-candidate v1 x1)) (res/None))))
+         (let* ((d1 (exact/dot-dyadic (model-c m) x1)) (v1 (exact/dyadic-round-nearest d1)))
+           (if (n/finite? v1) (res/Some (make-candidate v1 x1 d1)) (res/None))))
         ((fx> (fx* (len (model-b m)) (model-width m)) 500000) (res/None))
         (t
          (let* ((bad-row (lp-first-failing-row m box x1 0))
@@ -968,18 +1376,19 @@
              (res/None)
              (let ((xr (lp-repair-passes m box (i32-vec-make (len (model-b m)) -1) x1 (u8-vec-make w 0) nil 4 2000000 256)))
                (if (null xr) (res/None)
-                 (let ((vr (f64-vec-dot (model-c m) xr)))
+                 (let* ((dr (exact/dot-dyadic (model-c m) xr)) (vr (exact/dyadic-round-nearest dr)))
                    (if (and (n/finite? vr) (in-box? m xr box nil 0) (in-rows? m box xr nil 0))
-                     (res/Some (make-candidate vr xr))
+                     (res/Some (make-candidate vr xr dr))
                      (res/None)))))))))))
 
   ;; Reports a certified feasible point; ray witnesses and strict snaps always require exact row/box signs.
   (def certify ((m Model) (box Bounds) (x f64-vec) (ray bool) (strict bool)) -> (res/Option Candidate)
-    (let ((v (if ray 0.0 (f64-vec-dot (model-c m) x)))
-          (exact-check (or ray strict)))
+    (let* ((d (if ray (exact/dyadic-zero) (exact/dot-dyadic (model-c m) x)))
+           (v (if ray 0.0 (exact/dyadic-round-nearest d)))
+           (exact-check (or ray strict)))
       (cond
         ((not (n/finite? v)) (res/None))
         ((and (in-box? m x box exact-check 0) (in-rows? m box x exact-check 0))
-         (res/Some (make-candidate v x)))
+         (res/Some (make-candidate v x d)))
         (exact-check (res/None))
         (t (certify-repair m box x))))))
