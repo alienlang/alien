@@ -320,9 +320,75 @@
        (bind (e1 q1 _t1 _b1 _s1 _k1) (zh/literals-budget "abc" -1 3 (zh/no-huff) 100 "lim") (and (fx> (len e1) 0) (fx= q1 -1)))
        (bind (e2 q2 _t2 _b2 _s2 _k2) (zh/literals-budget "abc" 0 99 (zh/no-huff) 100 "lim") (and (fx> (len e2) 0) (fx= q2 0)))))
 
+;; Encodes a 24-bit little-endian integer as a 3-byte string.
+(def- le24 ((w i64)) -> str
+  (cat (bytes-byte (fxand w 255)) (bytes-byte (fxand (fxshr w 8) 255)) (bytes-byte (fxand (fxshr w 16) 255))))
+
+;; Builds a string of n copies of byte b in O(n) via one strbuf.
+(def- fill-bytes ((b i64) (n i64) (acc !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str acc) (fill-bytes b (fx- n 1) (strbuf-push-byte! acc b))))
+
+;; Builds a minimal Zstd frame with one compressed block containing raw literals of lit-len bytes and 0 sequences.
+(def- raw-lit-compressed-frame ((one bool) (wd i64) (fcs i64) (lit-len i64)) -> str
+  (let* ((hdr (if one (cat (bytes-byte 160) (bytes-u32 fcs)) (cat (bytes-byte 0) (bytes-byte wd))))
+         (bsize (fx+ lit-len 4))
+         (bhdr (le24 (fxor 5 (fxshl bsize 3))))
+         (lhdr (le24 (fxor 12 (fxshl lit-len 4)))))
+    (cat (bytes-u32 4247762216) hdr bhdr lhdr (fill-bytes 97 lit-len (strbuf-new lit-len)) (bytes-byte 0))))
+
+;; Pins exact 131072 vs 131073 single-segment compressed block bounds and non-single-segment window bounds across all 3 APIs.
+(def- block-limit-boundaries () -> bool
+  (let* ((b131072 (raw-lit-compressed-frame t 0 131068 131068))
+         (b131073 (raw-lit-compressed-frame t 0 131069 131069))
+         (nw1025 (raw-lit-compressed-frame nil 0 0 1021))
+         (ok-d128 (match (z/decompress b131072) ((res/Ok s) (fx= (len s) 131068)) (_ nil)))
+         (ok-f128 (match (z/decompress-frame-budget b131072 262144 262144 100 10) ((res/Ok s) (fx= (len s) 131068)) (_ nil)))
+         (ok-s128 (match (z/decompress-stream-budget b131072 262144 262144 100 10 4) ((res/Ok s) (fx= (len s) 131068)) (_ nil)))
+         (rej-f129 (match (z/decompress-frame-budget b131073 262144 262144 100 10)
+                     ((res/Err (z/ZstdCorrupt e)) (equal e "zstd: invalid block size")) (_ nil)))
+         (rej-s129 (match (z/decompress-stream-budget b131073 262144 262144 100 10 4)
+                     ((res/Err (z/ZstdCorrupt e)) (equal e "zstd: invalid block size")) (_ nil)))
+         (rej-fnw (match (z/decompress-frame-budget nw1025 4096 4096 100 10)
+                    ((res/Err (z/ZstdCorrupt e)) (equal e "zstd: invalid block size")) (_ nil)))
+         (rej-snw (match (z/decompress-stream-budget nw1025 4096 4096 100 10 4)
+                    ((res/Err (z/ZstdCorrupt e)) (equal e "zstd: invalid block size")) (_ nil))))
+    (and ok-d128 ok-f128 ok-s128
+         (reject "single-segment compressed block size=131073" (z/decompress b131073) "zstd: invalid block size")
+         rej-f129 rej-s129
+         (reject "window=1024 compressed block size=1025" (z/decompress nw1025) "zstd: invalid block size")
+         rej-fnw rej-snw)))
+
+;; Verifies RFC 8878 single-segment compressed blocks (> FCS) and singleton sequence FSE tables (live = 1),
+;; while keeping single-segment raw/RLE blocks > FCS and singleton Huffman-weight FSE tables rejected.
+(def- single-seg-and-singleton-fse () -> bool
+  (let* ((ss2 (hex "28b52ffd200225000010616200"))
+         (ss0 (hex "28b52ffd20001500000000"))
+         (ss-raw3 (hex "28b52ffd2002190000616263"))
+         (ss-rle3 (hex "28b52ffd20021b000061"))
+         (sing1 (hex "28b52ffd000020000061626364450000000194f003000020"))
+         (sing3 (hex "28b52ffd000020000061626364450000000394f003000020"))
+         (huff-sing (hex "28b52ffd000055000022c0010510f80100040400"))
+         (sing-hdr (hex "f003"))
+         (two-hdr (hex "103f"))
+         (ok-fb (match (z/decompress-frame-budget ss2 1024 1024 100 10) ((res/Ok s) (equal s "ab")) (_ nil)))
+         (ok-sb (match (z/decompress-stream-budget ss2 1024 1024 100 10 4) ((res/Ok s) (equal s "ab")) (_ nil)))
+         (rej-rfse (bind (t0 n0) (zf/read-fse sing-hdr 0 2 12 6) (and (fx< (zf/fse-log t0) 0) (fx= n0 -1))))
+         (ok-rfse2 (bind (t0b n0b) (zf/read-fse two-hdr 0 2 12 6) (and (fx= (zf/fse-log t0b) 5) (fx= n0b 2))))
+         (ok-cf0 (bind (t1 n1) (zf/read-coded-fse sing-hdr 0 2 36 9 0) (and (fx= (zf/fse-log t1) 5) (fx= n1 2))))
+         (ok-cf1 (bind (t2 n2) (zf/read-coded-fse sing-hdr 0 2 32 8 1) (and (fx= (zf/fse-log t2) 5) (fx= n2 2))))
+         (ok-cf2 (bind (t3 n3) (zf/read-coded-fse sing-hdr 0 2 53 9 2) (and (fx= (zf/fse-log t3) 5) (fx= n3 2)))))
+    (and (expect "single-segment FCS=2 compressed block size=4" (z/decompress ss2) "ab")
+         (expect "single-segment FCS=0 compressed block size=2" (z/decompress ss0) "")
+         (reject "single-segment FCS=2 raw block size=3" (z/decompress ss-raw3) "zstd: invalid block size")
+         (reject "single-segment FCS=2 RLE block size=3" (z/decompress ss-rle3) "zstd: invalid block size")
+         (expect "singleton sequence FSE count=1" (z/decompress sing1) "abcdabc")
+         (expect "singleton sequence FSE count=3" (z/decompress sing3) "abcdabccccccc")
+         (reject "singleton Huffman-weight FSE" (z/decompress huff-sing) "zstd: invalid Huffman tree")
+         rej-rfse ok-rfse2 ok-cf0 ok-cf1 ok-cf2 ok-fb ok-sb (block-limit-boundaries))))
+
 ;; Tests unsigned XXH64 values as well as parsing and history semantics.
 (def main () -> str
-  (if (and (frames) (entropy) (limits) (sequence-budget) (stream-budget) (paired-literals) (grouped-literals) (empty-fourth-stream) (hostile-offsets-and-d11-streams) (o1-stack-regressions) (seq-hint-bounds) (fse-huff-direct-guards)
+  (if (and (frames) (entropy) (limits) (sequence-budget) (stream-budget) (paired-literals) (grouped-literals) (empty-fourth-stream) (hostile-offsets-and-d11-streams) (o1-stack-regressions) (seq-hint-bounds) (fse-huff-direct-guards) (single-seg-and-singleton-fse)
            (= (z/xxh64 "") 17241709254077376921) (= (z/xxh64 "hello") 2794345569481354659)
            (= (z/xxh64 "123456789") 10139926970967174787)
            (= (z/xxh64 "0123456789abcdef0123456789abcdef:xxxxx") 12564517234210189167)

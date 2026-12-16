@@ -289,9 +289,36 @@
     (want (f64= (qm/clamp-f 5.0 2.0 1.0) 1.0) "clamp-f lo>hi hi")
     "log1p-sterbenz"))
 
+;; Verifies large-face/large-coupon bond overflow avoidance and cancellation-free fi-expm1 bond-ytm recovery.
+(def check-bond-extreme-and-tiny-ytm () -> str
+  (progn
+    (want (near? (okv (qt/bond-price 5.0e307 4.0 1.0 1 4) "big bond-price") 8.0e307 1.0e295) "big bond-price")
+    (want (match (qt/bond-metrics 5.0e307 4.0 1.0 1 4)
+            ((res/Ok m) (and (near? (qt/bondmetrics-price m) 8.0e307 1.0e295)
+                             (near? (qt/bondmetrics-macaulay m) 0.25 1.0e-12)))
+            ((res/Err _) nil))
+          "big bond-metrics")
+    (want (near? (okv (qt/bond-ytm 8.0e307 5.0e307 4.0 1 4) "big bond-ytm") 1.0 1.0e-12) "big bond-ytm")
+    (want (near? (okv (qt/bond-price 4.0 5.0e307 1.0 1 4) "big coupon bond-price") 4.0e307 1.0e295) "big coupon bond-price")
+    (want (match (qt/bond-metrics 4.0 5.0e307 1.0 1 4)
+            ((res/Ok m) (and (near? (qt/bondmetrics-price m) 4.0e307 1.0e295)
+                             (near? (qt/bondmetrics-macaulay m) 0.25 1.0e-12)))
+            ((res/Err _) nil))
+          "big coupon bond-metrics")
+    (want (near? (okv (qt/bond-ytm 4.0e307 4.0 5.0e307 1 4) "big coupon bond-ytm") 1.0 1.0e-12) "big coupon bond-ytm")
+    (want (near? (okv (qt/bond-ytm 100.0 100.0 1.0e-14 2 2) "tiny par ytm 1e-14") 1.0e-14 1.0e-28) "tiny par ytm 1e-14")
+    (want (near? (okv (qt/bond-ytm 100.0 100.0 1.0e-12 1 1) "tiny par ytm 1e-12") 1.0e-12 1.0e-26) "tiny par ytm 1e-12")
+    (want (near? (okv (qt/bond-ytm 100.0 100.0 1.0e-10 2 2) "tiny par ytm 1e-10") 1.0e-10 1.0e-24) "tiny par ytm 1e-10")
+    (want (near? (okv (qt/bond-ytm 100.0 100.0 0.00999 1 1) "expm1 edge +0.00999") 0.00999 1.0e-16) "expm1 edge +0.00999")
+    (want (near? (okv (qt/bond-ytm (f64/ 100.0 0.9901) 100.0 0.0 1 1) "expm1 edge -0.0099") -0.0099 1.0e-15) "expm1 edge -0.0099")
+    (want (near? (okv (qt/bond-ytm 200.0 100.0 0.0 1 1) "expm1 neg outside -0.5") -0.5 1.0e-14) "expm1 neg outside -0.5")
+    (want (near? (okv (qt/bond-ytm 100.0 100.0 0.011 1 1) "expm1 pos outside +0.011") 0.011 1.0e-15) "expm1 pos outside +0.011")
+    "bond-extreme-tiny-ytm"))
+
 ;; Runs every check (the review's 2 critical, 8 high, 4 medium and 3 low findings).
 (def main () -> str
   (let ((_l (check-log1p-sterbenz))
+        (_b (check-bond-extreme-and-tiny-ytm))
         (ids (list (check-c1-gray) (check-c1-scale2) (check-c2-skip) (check-c2-advance) (check-c2-state) (check-h1-negative-par)
                    (check-h2-breached-expiry) (check-h2-breached-expiry-pde) (check-h3-low-vol) (check-h3-tiny-vol) (check-h4-non-psd)
                    (check-h5-negative-rate) (check-h6-drift) (check-h7-tail-count) (check-h8-tiny-iv) (check-h8-bounds)
