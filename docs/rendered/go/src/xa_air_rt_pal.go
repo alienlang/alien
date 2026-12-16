@@ -2771,7 +2771,7 @@ func xaAirRtPalSyncNetStackAndYield() any {
 						[]any{
 							alSym("and"),
 							[]any{alSym("u>"), alSym("top"), alSym("sz")},
-							[]any{alSym("u>="), alSym("sz"), 32768},
+							[]any{alSym("u>="), alSym("sz"), 16384},
 						},
 						[]any{
 							alSym("ret"),
@@ -2879,7 +2879,7 @@ func xaAirRtPalSyncNetStackAndYield() any {
 									},
 									[]any{
 										alSym("if"),
-										[]any{alSym("u>="), alSym("sz"), 32768},
+										[]any{alSym("u>="), alSym("sz"), 16384},
 										[]any{alSym("ret"), []any{alSym("+"), alSym("base"), []any{alSym("shr"), alSym("sz"), 1}}},
 									},
 								},
@@ -2939,7 +2939,7 @@ func xaAirRtPalSyncNetStackAndYield() any {
 											alSym("if"),
 											[]any{
 												alSym("and"),
-												[]any{alSym("u>="), alSym("slim"), 32768},
+												[]any{alSym("u>="), alSym("slim"), 16384},
 												[]any{alSym("u<="), alSym("slim"), 67108864},
 											},
 											[]any{
@@ -3091,7 +3091,7 @@ func xaAirRtPalSyncNetStackAndYield() any {
 														},
 														[]any{
 															alSym("if"),
-															[]any{alSym("u>="), alSym("sz"), 32768},
+															[]any{alSym("u>="), alSym("sz"), 16384},
 															[]any{alSym("ret"), []any{alSym("+"), alSym("base"), []any{alSym("shr"), alSym("sz"), 1}}},
 														},
 													},

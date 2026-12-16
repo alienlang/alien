@@ -861,7 +861,7 @@
         (portable
           (ret (sys gettid)))))
 
-    ;; Compute a safe stack-overflow guard limit (stack_low + 64 KiB, or half of a 32..128 KiB stack) for the calling thread.
+    ;; Compute a safe stack-overflow guard limit (stack_low + 64 KiB, or half of a 16..128 KiB stack) for the calling thread.
     (routine "rt_pal_stack_limit" () -> (i64)
       (attrs noguard)
       (impl
@@ -871,7 +871,7 @@
                  (sz i64 (call-ext-raw "pthread_get_stacksize_np" 0 self)))
             (if (and (u> top sz) (u>= sz 131072))
               (ret (+ (- top sz) 65536)))
-            (if (and (u> top sz) (u>= sz 32768))
+            (if (and (u> top sz) (u>= sz 16384))
               (ret (+ (- top sz) (shr sz 1))))
             (ret (- (fp-get) 524288))))
         (portable
@@ -881,9 +881,9 @@
 
     ;; No-TC stack-limit query for --lib thread attachment: Apple pthread_get_stackaddr_np; Linux/Android main thread
     ;; uses gettid==getpid + prlimit64(RLIMIT_STACK) + cached AT_EXECFN VMA end (zero /proc/self/maps opens); non-main
-    ;; pthreads (>= 32 KiB stacks, including custom pthread_attr_setstack) and unlimited main fall back to
-    ;; pthread_getattr_np + pthread_attr_getstack. Returns -1 (fail-closed) if fp is outside the OS-reported stack
-    ;; (e.g., sigaltstack or makecontext fiber) or if the reported stack size is < 32 KiB.
+    ;; pthreads (>= 16 KiB stacks, including PTHREAD_STACK_MIN and custom pthread_attr_setstack) and unlimited main fall
+    ;; back to pthread_getattr_np + pthread_attr_getstack. Returns -1 (fail-closed) if fp is outside the OS-reported
+    ;; stack (e.g., sigaltstack or makecontext fiber) or if the reported stack size is < 16 KiB.
     (routine "rt_pal_stack_limit_raw" () -> (i64)
       (attrs noguard no-tc)
       (impl
@@ -901,7 +901,7 @@
                 (if (and (u> fp base) (u< fp top))
                   (progn
                     (if (u>= sz 131072) (ret (+ base 65536)))
-                    (if (u>= sz 32768) (ret (+ base (shr sz 1))))))
+                    (if (u>= sz 16384) (ret (+ base (shr sz 1))))))
                 (ret -1)))
             (ret (- fp 524288))))
         (portable
@@ -913,7 +913,7 @@
                        (rrc i64 (sys prlimit64 0 3 0 (ptr->i64 rlim))))
                   (if (== rrc 0)
                     (let ((slim i64 (and (load i64 rlim 0) -4096)))
-                      (if (and (u>= slim 32768) (u<= slim 67108864))
+                      (if (and (u>= slim 16384) (u<= slim 67108864))
                         (let ((top i64 (if (u> ptop 1) ptop (call "rt_pal_auxv_query" 1 fp))))
                           (if (and (u> top 1) (u> top slim))
                             (let ((bot i64 (- top slim)))
@@ -936,7 +936,7 @@
                           (if (and (u> fp base) (u< fp hi))
                             (progn
                               (if (u>= sz 131072) (ret (+ base 65536)))
-                              (if (u>= sz 32768) (ret (+ base (shr sz 1))))))))
+                              (if (u>= sz 16384) (ret (+ base (shr sz 1))))))))
                       (ret -1)))))
               (ret (- fp 524288)))))))
 
