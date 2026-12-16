@@ -282,23 +282,28 @@
   ;; their trailing gaps), occupied ones get a compact width instead of an equal fr share.
   (def grid-resolve-tracks-ext ((tracks (list GridTrack)) (cw i64) (gap i64) (its (list (pair lh/LegacyNode ws/Sty))) (st ws/Sty)) -> (vec i64)
     (if (null tracks)
-      (vec (ws/imax 1 cw))
-      (let* ((n (len tracks)) (frs (fr-sum tracks 0)) (pl (grid-plan its st n))
+      (vec (ws/clampi cw 1 65536))
+      (let* ((cwc (ws/clampi cw 1 65536))
+             (gapc (ws/clampi gap 0 4096))
+             (n (len tracks)) (frs (fr-sum tracks 0)) (pl (grid-plan its st n))
              (occ (if (fx= frs 0) (map) (grid-occ-go (car pl) (cdr pl) 0 n (map))))
-             (ts (intr-tracks tracks 0 frs occ (ws/imax 1 (ws/imin 220 (fx/ cw 4))) nil))
+             (ts (intr-tracks tracks 0 frs occ (ws/imax 1 (ws/imin 220 (fx/ cwc 4))) nil))
              (tz (ws/imin (fx- n 1) (trailing-zero (reverse ts) 0))))
-        (resolve-tracks0 ts (fx+ cw (fx* gap tz)) gap))))
+        (resolve-tracks-gaps ts cwc gapc (ws/imax 0 (fx- (fx- n 1) tz))))))
 
-  ;; Resolve already-mapped (kind 0/1) tracks into concrete column widths.
-  (def- resolve-tracks0 ((tracks (list GridTrack)) (cw i64) (gap i64)) -> (vec i64)
+  ;; Resolve already-mapped (kind 0/1) tracks into concrete column widths with explicit gap count `ngaps`.
+  (def- resolve-tracks-gaps ((tracks (list GridTrack)) (cw i64) (gap i64) (ngaps i64)) -> (vec i64)
     (let ((cwc (ws/clampi cw 1 65536))
           (gapc (ws/clampi gap 0 4096)))
       (if (null tracks)
         (vec cwc)
-        (let* ((n (len tracks))
-               (avail (ws/imax 1 (fx- cwc (fx* gapc (ws/imax 0 (fx- n 1))))))
+        (let* ((avail (ws/imax 1 (fx- cwc (fx* gapc (ws/imax 0 ngaps)))))
                (sm (sum-tracks tracks 0 0)))
           (apply vec (resolve-tracks-go tracks avail (car sm) (cdr sm) nil))))))
+
+  ;; Resolve already-mapped (kind 0/1) tracks into concrete column widths.
+  (def- resolve-tracks0 ((tracks (list GridTrack)) (cw i64) (gap i64)) -> (vec i64)
+    (resolve-tracks-gaps tracks cw gap (ws/imax 0 (fx- (len tracks) 1))))
 
   ;; X offset of grid column `c` inside a resolved column-width vector with column gap `gap`.
   (def- sum-prefix-gap ((ws0 (vec i64)) (i i64) (end i64) (gap i64) (acc i64)) -> i64
@@ -984,12 +989,29 @@
   (def- span-n ((tok str)) -> i64
     (if (and (fx>= (len tok) 5) (equal (sub tok 0 4) "span")) (ws/clampi (line-int (ws/trim (sub tok 4 (len tok)))) 0 64) 0))
 
-  ;; Columns of `grid-column: S / E` (lines 1-based, negative from the end, `span N`): (col0 . span), col0 -1 = auto.
+  ;; Convert a non-zero CSS Grid line number (1..cols+1 or -(cols+1)..-1) to a 0-based grid line in [0, cols].
+  (def- grid-line-idx ((li i64) (cols i64)) -> i64
+    (if (fx> li 0) (ws/clampi (fx- li 1) 0 cols) (ws/clampi (fx+ (fx+ cols 1) li) 0 cols)))
+
+  ;; Columns of `grid-column: S / E` (CSS Grid §8.3: 1-based & negative lines, reversed swap, `span N`): (col0 . span).
   (def- col-span ((s str) (e str) (cols i64)) -> (pair i64 i64)
-    (let* ((si (line-int s)) (c0 (cond ((fx> si 0) (ws/imin (fx- si 1) (fx- cols 1))) ((fx< si 0) (ws/clampi (fx+ cols si) 0 (fx- cols 1))) (t -1)))
-           (ei (line-int e)) (en (span-n e))
-           (sp (cond ((fx> en 0) en) ((fx< c0 0) (span-n s)) ((fx> ei 0) (fx- (fx- ei 1) c0)) ((fx< ei 0) (fx- (fx+ (fx+ cols 1) ei) c0)) (t 0))))
-      (cons c0 (if (and (fx>= c0 0) (fx<= sp 0) (not (fx= ei 0))) 1 sp))))
+    (let* ((si (line-int s)) (ei (line-int e)) (sn (span-n s)) (en (span-n e)) (maxc (ws/imax 0 (fx- cols 1))))
+      (cond
+        ((and (not (fx= si 0)) (not (fx= ei 0)))
+         (let* ((a (grid-line-idx si cols)) (b (grid-line-idx ei cols))
+                (s0 (if (fx> a b) b a)) (e0 (if (fx> a b) a b))
+                (c0 (ws/clampi s0 0 maxc))
+                (sp (ws/clampi (if (fx> e0 c0) (fx- e0 c0) 1) 1 (ws/imax 1 (fx- cols c0)))))
+           (cons c0 sp)))
+        ((not (fx= si 0))
+         (let ((c0 (ws/clampi (grid-line-idx si cols) 0 maxc)))
+           (cons c0 (if (fx> en 0) en 0))))
+        ((and (fx> sn 0) (not (fx= ei 0)))
+         (let* ((e0 (grid-line-idx ei cols))
+                (c0 (ws/clampi (fx- e0 sn) 0 maxc))
+                (sp (ws/clampi (if (fx> e0 c0) (fx- e0 c0) 1) 1 (ws/imax 1 (fx- cols c0)))))
+           (cons c0 sp)))
+        (t (cons -1 sn)))))
 
   ;; Placement of one item: (col0 span row0); col0 / row0 -1 = auto, span 0 = the item's own `span`.
   (def- grid-item-place ((st ws/Sty) (areas (map str (tuple i64 i64 i64))) (cols i64)) -> (tuple i64 i64 i64)
