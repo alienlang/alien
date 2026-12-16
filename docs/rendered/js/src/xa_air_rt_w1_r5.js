@@ -6387,7 +6387,15 @@ function xaAirRtW1r5JpegProgDcRoutine() {
                     [
                       sym("progn"),
                       [sym("store"), sym("i64"), [sym("i64->ptr"), sym("dp")], [sym("+"), sym("doff"), 56n], sym("roff")],
-                      [sym("call-void"), "rt_w1r5_jpeg_prog_dc_sw", sym("dp"), sym("rp"), sym("pp"), sym("doff")]
+                      [
+                        sym("call-void"),
+                        "rt_r5_jdec_hw",
+                        [sym("or"), 15n, [sym("shl"), 9n, 4n]],
+                        sym("dp"),
+                        sym("rp"),
+                        sym("pp"),
+                        sym("doff")
+                      ]
                     ]
                   ]
                 ]
@@ -6681,7 +6689,15 @@ function xaAirRtW1r5JpegProgSafeRoutine() {
                 [
                   sym("if"),
                   [sym("!="), [sym("and"), sym("fl"), 4n], 0n],
-                  [sym("call-void"), "rt_w1r5_jpeg_prog_safe_sw", sym("dp"), sym("rp"), sym("pp"), sym("nblks")]
+                  [
+                    sym("call-void"),
+                    "rt_r5_jdec_hw",
+                    [sym("or"), 15n, [sym("shl"), 10n, 4n]],
+                    sym("dp"),
+                    sym("rp"),
+                    sym("pp"),
+                    sym("nblks")
+                  ]
                 ]
               ]
             ],
@@ -7473,14 +7489,19 @@ function xaAirRtW1r5JpegProgExtRoutine() {
                   sym("if"),
                   [sym("!="), [sym("and"), sym("fl"), 4n], 0n],
                   [
-                    sym("call-void"),
-                    "rt_w1r5_jpeg_prog_ac_sw",
-                    sym("mode"),
-                    sym("dp"),
-                    sym("rp"),
-                    sym("pp"),
-                    sym("st_off"),
-                    sym("send")
+                    sym("let"),
+                    [
+                      [
+                        sym("fbm"),
+                        sym("i64"),
+                        [
+                          sym("or"),
+                          15n,
+                          [sym("or"), [sym("shl"), [sym("+"), 6n, sym("mode")], 4n], [sym("shl"), sym("send"), 12n]]
+                        ]
+                      ]
+                    ],
+                    [sym("call-void"), "rt_r5_jdec_hw", sym("fbm"), sym("dp"), sym("rp"), sym("pp"), sym("st_off")]
                   ]
                 ]
               ]
