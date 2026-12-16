@@ -2282,9 +2282,9 @@
 (def xct-rt-zc-kind-p ((kind str)) -> bool
   (or (equal kind "hw-probe") (equal kind "zc-ecb-hw") (equal kind "zc-gcm-hw") (equal kind "zc-cc-hw")
       (equal kind "zc-cc-blk-hw") (equal kind "zc-cc-xor-hw") (equal kind "zc-shani") (equal kind "zc-ffi")
-      (equal kind "hkdf") (equal kind "sslot-ecb") (equal kind "sslot-ecb-word") (equal kind "sslot-ecb-into")))
+      (equal kind "hkdf") (equal kind "wl-crypto") (equal kind "sslot-ecb") (equal kind "sslot-ecb-word") (equal kind "sslot-ecb-into")))
 
-;; Dispatch ZC/HW/HKDF/SecretSlot-ECB runtime helper kinds from `xct-rt-apply`: `(values c result handled-p)`.
+;; Dispatch ZC/HW/HKDF/SecretSlot-ECB/wireless-crypto runtime helper kinds from `xct-rt-apply`: `(values c result handled-p)`.
 (def xct-rt-apply-zc ((c xai-cfg-map) (kind str) (name str) (args list) (site str) (where str))
   (cond
     ((equal kind "hw-probe")
@@ -2309,13 +2309,17 @@
        (bind (c2 r) (xct-rt-zc-shani c name args where) (values c2 r t))))
     ((equal kind "zc-ffi") (bind (c2 r) (xct-rt-zc-ffi c name args where) (values c2 r t)))
     ((equal kind "hkdf") (bind (c2 r) (xct-rt-hkdf c name args site where) (values c2 r t)))
+    ((equal kind "wl-crypto") (bind (c2 r) (xct-rt-wl-crypto c name args site where) (values c2 r t)))
     ((equal kind "sslot-ecb") (bind (c2 r) (xct-rt-sslot-ecb c name args site where) (values c2 r t)))
     ((equal kind "sslot-ecb-word") (bind (c2 r) (xct-rt-sslot-ecb-word c name args where) (values c2 r t)))
     (t (bind (c2 r) (xct-rt-sslot-ecb-into c name args site where) (values c2 r t)))))
 
-;; Validate exact AIR-L operand count before Level A dispatches native HKDF, SecretSlot-ECB, or `rt_ffi_zc_*` summaries.
+;; Validate exact AIR-L operand count before Level A dispatches native HKDF, wireless crypto, SecretSlot-ECB, or `rt_ffi_zc_*`.
 (def xct-rt-air-arity-err ((name str) (got i64)) -> (? str)
   (let ((want (cond
+                ((equal name "rt_b_bytes_hmac_sha384_init") 1)
+                ((equal name "rt_b_bytes_hmac_sha384_mac") 2)
+                ((or (equal name "rt_b_bytes_aes128_ccm_star_seal") (equal name "rt_b_bytes_aes128_ccm_star_open")) 5)
                 ((equal name "rt_b_bytes_hkdf_sha256_expand") 3)
                 ((equal name "rt_b_bytes_hkdf_sha256_expand_label") 4)
                 ((or (equal name "rt_b_secret_slot_aes128_ecb") (equal name "rt_b_secret_slot_aes256_ecb")) 2)
@@ -2327,6 +2331,62 @@
     (if (and (fx>= want 0) (not (fx= got want)))
       (cat "arity mismatch for " name " (expected " (str want) ", got " (str got) ", fail closed)")
       nil)))
+
+;; CT summary for pure native `bytes-hmac-sha384-{init,mac}` (1/2 args) & `bytes-aes128-ccm-star-{seal,open}` (5 args).
+;; Requires all string pointers, string lengths, and tag-len public; joins content taints into the fresh output string.
+(def xct-rt-wl-crypto ((c xai-cfg-map) (name str) (args list) (site str) (where str))
+  (cond
+    ((equal name "rt_b_bytes_hmac_sha384_init")
+     (let* ((a0 (xct-arg args 0))
+            (c1 (xct-need-pub c a0 (cat "key pointer passed to " name) where)))
+       (bind (ms _mfx) (xct-rg-read-meta c1 (xct-base-ids a0))
+         (bind (cs _cfx) (xct-rg-read-loop c1 (xct-base-ids a0) 16 nil t)
+           (values (xct-rg-put (if ms (xct-viol c1 (cat where ": secret key length passed to " name)) c1) site nil cs nil "str")
+                   (xct-with-ln (xct-ptr-av site "str") (put (map) 128 t)))))))
+    ((equal name "rt_b_bytes_hmac_sha384_mac")
+     (let* ((a0 (xct-arg args 0)) (a1 (xct-arg args 1))
+            (c1 (xct-need-pub (xct-need-pub c a0 (cat "midstate pointer passed to " name) where)
+                              a1 (cat "message pointer passed to " name) where)))
+       (bind (ms0 _mf0) (xct-rg-read-meta c1 (xct-base-ids a0))
+         (bind (ms1 _mf1) (xct-rg-read-meta c1 (xct-base-ids a1))
+           (bind (cs0 _cf0) (xct-rg-read-loop c1 (xct-base-ids a0) 16 nil t)
+             (bind (cs1 _cf1) (xct-rg-read-loop c1 (xct-base-ids a1) 16 nil t)
+               (let* ((c2 (if ms0 (xct-viol c1 (cat where ": secret midstate length passed to " name)) c1))
+                      (c3 (if ms1 (xct-viol c2 (cat where ": secret message length passed to " name)) c2)))
+                 (values (xct-rg-put c3 site nil (or cs0 cs1) nil "str")
+                         (xct-with-ln (xct-ptr-av site "str") (put (map) 48 t))))))))))
+    (t
+     (let* ((opn (equal name "rt_b_bytes_aes128_ccm_star_open"))
+            (a0 (xct-arg args 0)) (a1 (xct-arg args 1)) (a2 (xct-arg args 2))
+            (a3 (xct-arg args 3)) (a4 (xct-arg args 4))
+            (c1 (xct-need-pub (xct-need-pub (xct-need-pub (xct-need-pub (xct-need-pub c a0 (cat "key pointer passed to " name) where)
+                                                                       a1 (cat "nonce pointer passed to " name) where)
+                                                          a2 (cat "aad pointer passed to " name) where)
+                                            a3 (cat (if opn "ciphertext" "plaintext") " pointer passed to " name) where)
+                              a4 (cat "tag-len passed to " name) where))
+            (i0 (xct-base-ids a0)) (i1 (xct-base-ids a1)) (i2 (xct-base-ids a2)) (i3 (xct-base-ids a3))
+            (tknown (and (xct-known-p a4) (fx= (fxand (xct-ko a4) 7) 0) (fx>= (fxshr (xct-ko a4) 3) 0) (fx<= (fxshr (xct-ko a4) 3) 16)))
+            (tv (if tknown (fxshr (xct-ko a4) 3) 0))
+            (ln (if (and (not opn) tknown (not (null (xct-ln a3))))
+                  (map-fold (lambda (m (n i64) _v) (put m (fx+ n tv) t)) (map) (xct-ln a3))
+                  nil)))
+       (bind (ms0 _mf0) (xct-rg-read-meta c1 i0)
+         (bind (ms1 _mf1) (xct-rg-read-meta c1 i1)
+           (bind (ms2 _mf2) (xct-rg-read-meta c1 i2)
+             (bind (ms3 _mf3) (xct-rg-read-meta c1 i3)
+               (bind (cs0 _cf0) (xct-rg-read-loop c1 i0 16 nil t)
+                 (bind (cs1 _cf1) (xct-rg-read-loop c1 i1 16 nil t)
+                   (bind (cs2 _cf2) (xct-rg-read-loop c1 i2 16 nil t)
+                     (bind (cs3 _cf3) (xct-rg-read-loop c1 i3 16 nil t)
+                       (let* ((ms (or ms0 ms1 ms2 ms3))
+                              (cs (or cs0 cs1 cs2 cs3))
+                              (c2 (xct-rg-put (if ms (xct-viol c1 (cat where ": secret string length passed to " name)) c1)
+                                              site nil cs nil "str"))
+                              (ret (cond
+                                     ((not opn) (xct-with-ln (xct-ptr-av site "str") ln))
+                                     ((and tknown (fx= tv 0)) (xct-with-ln (xct-ptr-av site "str") (xct-ln a3)))
+                                     (t (xct-join (xct-ptr-av site "str") (put (xct-const 7) 0 cs))))))
+                         (values c2 ret))))))))))))))
 
 ;; Exact CT summary for all 38 boxed `!ffi` zero-copy crypto builtins (`rt_ffi_zc_*`): requires all boxed arguments
 ;; public, public context headers on context-consuming calls, and taints memory (`"tcb"` spared only when disjoint).

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 191 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 192 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -4521,7 +4521,10 @@ pub fn xct_rt_zc_kind_p(kind: String) -> bool {
                                     (kind == "zc-ffi") ||
                                     (
                                         (kind == "hkdf") ||
-                                        ((kind == "sslot-ecb") || ((kind == "sslot-ecb-word") || (kind == "sslot-ecb-into")))
+                                        (
+                                            (kind == "wl-crypto") ||
+                                            ((kind == "sslot-ecb") || ((kind == "sslot-ecb-word") || (kind == "sslot-ecb-into")))
+                                        )
                                     )
                                 )
                             )
@@ -4533,7 +4536,7 @@ pub fn xct_rt_zc_kind_p(kind: String) -> bool {
     )
 }
 
-/// Dispatch ZC/HW/HKDF/SecretSlot-ECB runtime helper kinds from `xct-rt-apply`: `(values c result handled-p)`.
+/// Dispatch ZC/HW/HKDF/SecretSlot-ECB/wireless-crypto runtime helper kinds from `xct-rt-apply`: `(values c result handled-p)`.
 pub fn xct_rt_apply_zc(c: XaiCfgMap, kind: String, name: String, args: Vec<Val>, site: String, where_: String) -> Val {
     if (kind == "hw-probe") {
         if (!al_truthy(&(c.get("rt-mode")))) {
@@ -4590,6 +4593,9 @@ pub fn xct_rt_apply_zc(c: XaiCfgMap, kind: String, name: String, args: Vec<Val>,
     } else if (kind == "hkdf") {
         let (c2, r) = xct_rt_hkdf(c, name, args, site, where_);
         (c2, r, true)
+    } else if (kind == "wl-crypto") {
+        let (c2, r) = xct_rt_wl_crypto(c, name, args, site, where_);
+        (c2, r, true)
     } else if (kind == "sslot-ecb") {
         let (c2, r) = xct_rt_sslot_ecb(c, name, args, site, where_);
         (c2, r, true)
@@ -4602,16 +4608,140 @@ pub fn xct_rt_apply_zc(c: XaiCfgMap, kind: String, name: String, args: Vec<Val>,
     }
 }
 
-/// Validate exact AIR-L operand count before Level A dispatches native HKDF, SecretSlot-ECB, or `rt_ffi_zc_*` summaries.
+/// Validate exact AIR-L operand count before Level A dispatches native HKDF, wireless crypto, SecretSlot-ECB, or `rt_ffi_zc_*`.
 pub fn xct_rt_air_arity_err(name: String, got: i64) -> Option<String> {
-    let want = (if (name == "rt_b_bytes_hkdf_sha256_expand") { 3 } else { (if (name == "rt_b_bytes_hkdf_sha256_expand_label") { 4 } else { (if ((name == "rt_b_secret_slot_aes128_ecb") || (name == "rt_b_secret_slot_aes256_ecb")) { 2 } else { (if ((name == "rt_b_secret_slot_aes128_ecb_into") ||
+    let want = (if (name == "rt_b_bytes_hmac_sha384_init") { 1 } else { (if (name == "rt_b_bytes_hmac_sha384_mac") { 2 } else { (if ((name == "rt_b_bytes_aes128_ccm_star_seal") || (name == "rt_b_bytes_aes128_ccm_star_open")) { 5 } else { (if (name == "rt_b_bytes_hkdf_sha256_expand") { 3 } else { (if (name == "rt_b_bytes_hkdf_sha256_expand_label") { 4 } else { (if ((name == "rt_b_secret_slot_aes128_ecb") || (name == "rt_b_secret_slot_aes256_ecb")) { 2 } else { (if ((name == "rt_b_secret_slot_aes128_ecb_into") ||
         (name == "rt_fbip_secret_slot_aes128_ecb_into") ||
         (name == "rt_b_secret_slot_aes256_ecb_into") ||
-        (name == "rt_fbip_secret_slot_aes256_ecb_into")) { 4 } else { (if (name == "rt_b_secret_slot_aes128_hp_mask5") { 3 } else { (if al_truthy(&(xav_rt_ffi_zc_public_p(name))) { xct_zc_ffi_arity(name) } else { -1 }) }) }) }) }) });
+        (name == "rt_fbip_secret_slot_aes256_ecb_into")) { 4 } else { (if (name == "rt_b_secret_slot_aes128_hp_mask5") { 3 } else { (if al_truthy(&(xav_rt_ffi_zc_public_p(name))) { xct_zc_ffi_arity(name) } else { -1 }) }) }) }) }) }) }) }) });
     if ((want >= 0) && (!(got == want))) {
         concat("arity mismatch for ", name, " (expected ", want.to_string(), ", got ", got.to_string(), ", fail closed)")
     } else {
         None
+    }
+}
+
+/// CT summary for pure native `bytes-hmac-sha384-{init,mac}` (1/2 args) & `bytes-aes128-ccm-star-{seal,open}` (5 args).
+/// Requires all string pointers, string lengths, and tag-len public; joins content taints into the fresh output string.
+pub fn xct_rt_wl_crypto(c: XaiCfgMap, name: String, args: Vec<Val>, site: String, where_: String) -> Val {
+    if (name == "rt_b_bytes_hmac_sha384_init") {
+        let a0 = xct_arg(args, 0);
+        let c1 = xct_need_pub(c, a0, concat("key pointer passed to ", name), where_);
+        let (ms, _mfx) = xct_rg_read_meta(c1, xct_base_ids(a0));
+        let (cs, _cfx) = xct_rg_read_loop(c1, xct_base_ids(a0), 16, None, true);
+        (xct_rg_put(
+            if al_truthy(&(ms)) {
+                xct_viol(c1, concat(where_, ": secret key length passed to ", name))
+            } else {
+                c1
+            },
+            site,
+            None,
+            cs,
+            None,
+            "str"
+        ), xct_with_ln(xct_ptr_av(site, "str"), map_put(HashMap::new(), 128, true)))
+    } else if (name == "rt_b_bytes_hmac_sha384_mac") {
+        let a0 = xct_arg(args, 0);
+        let a1 = xct_arg(args, 1);
+        let c1 = xct_need_pub(
+            xct_need_pub(c, a0, concat("midstate pointer passed to ", name), where_),
+            a1,
+            concat("message pointer passed to ", name),
+            where_
+        );
+        let (ms0, _mf0) = xct_rg_read_meta(c1, xct_base_ids(a0));
+        let (ms1, _mf1) = xct_rg_read_meta(c1, xct_base_ids(a1));
+        let (cs0, _cf0) = xct_rg_read_loop(c1, xct_base_ids(a0), 16, None, true);
+        let (cs1, _cf1) = xct_rg_read_loop(c1, xct_base_ids(a1), 16, None, true);
+        let c2 = if al_truthy(&(ms0)) {
+            xct_viol(c1, concat(where_, ": secret midstate length passed to ", name))
+        } else {
+            c1
+        };
+        let c3 = if al_truthy(&(ms1)) {
+            xct_viol(c2, concat(where_, ": secret message length passed to ", name))
+        } else {
+            c2
+        };
+        (xct_rg_put(c3, site, None, (if al_truthy(&(cs0)) { cs0 } else { cs1 }), None, "str"), xct_with_ln(xct_ptr_av(site, "str"), map_put(HashMap::new(), 48, true)))
+    } else {
+        let opn = (name == "rt_b_bytes_aes128_ccm_star_open");
+        let a0 = xct_arg(args, 0);
+        let a1 = xct_arg(args, 1);
+        let a2 = xct_arg(args, 2);
+        let a3 = xct_arg(args, 3);
+        let a4 = xct_arg(args, 4);
+        let c1 = xct_need_pub(
+            xct_need_pub(
+                xct_need_pub(
+                    xct_need_pub(
+                        xct_need_pub(c, a0, concat("key pointer passed to ", name), where_),
+                        a1,
+                        concat("nonce pointer passed to ", name),
+                        where_
+                    ),
+                    a2,
+                    concat("aad pointer passed to ", name),
+                    where_
+                ),
+                a3,
+                concat((if al_truthy(&(opn)) { "ciphertext" } else { "plaintext" }), " pointer passed to ", name),
+                where_
+            ),
+            a4,
+            concat("tag-len passed to ", name),
+            where_
+        );
+        let i0 = xct_base_ids(a0);
+        let i1 = xct_base_ids(a1);
+        let i2 = xct_base_ids(a2);
+        let i3 = xct_base_ids(a3);
+        let tknown = if al_truthy(&(xct_known_p(a4))) {
+            (((xct_ko(a4) & 7) == 0) && (((xct_ko(a4) >> 3) >= 0) && ((xct_ko(a4) >> 3) <= 16)))
+        } else {
+            None
+        };
+        let tv = (if al_truthy(&(tknown)) { (xct_ko(a4) >> 3) } else { 0 });
+        let ln = if ((!al_truthy(&(opn))) && al_truthy(&(tknown)) && (!xct_ln(a3).is_none())) {
+            al_map_fold((|m, n: i64, _v| {
+                map_put(m, al_wrap((n + tv)), true)
+            }), HashMap::new(), xct_ln(a3))
+        } else {
+            None
+        };
+        let (ms0, _mf0) = xct_rg_read_meta(c1, i0);
+        let (ms1, _mf1) = xct_rg_read_meta(c1, i1);
+        let (ms2, _mf2) = xct_rg_read_meta(c1, i2);
+        let (ms3, _mf3) = xct_rg_read_meta(c1, i3);
+        let (cs0, _cf0) = xct_rg_read_loop(c1, i0, 16, None, true);
+        let (cs1, _cf1) = xct_rg_read_loop(c1, i1, 16, None, true);
+        let (cs2, _cf2) = xct_rg_read_loop(c1, i2, 16, None, true);
+        let (cs3, _cf3) = xct_rg_read_loop(c1, i3, 16, None, true);
+        let ms = if al_truthy(&(ms0)) {
+            ms0
+        } else {
+            (if al_truthy(&(ms1)) { ms1 } else { (if al_truthy(&(ms2)) { ms2 } else { ms3 }) })
+        };
+        let cs = if al_truthy(&(cs0)) {
+            cs0
+        } else {
+            (if al_truthy(&(cs1)) { cs1 } else { (if al_truthy(&(cs2)) { cs2 } else { cs3 }) })
+        };
+        let c2 = xct_rg_put(
+            if al_truthy(&(ms)) {
+                xct_viol(c1, concat(where_, ": secret string length passed to ", name))
+            } else {
+                c1
+            },
+            site,
+            None,
+            cs,
+            None,
+            "str"
+        );
+        let ret = (if (!al_truthy(&(opn))) { xct_with_ln(xct_ptr_av(site, "str"), ln) } else { (if (al_truthy(&(tknown)) && (tv == 0)) { xct_with_ln(xct_ptr_av(site, "str"), xct_ln(a3)) } else { xct_join(xct_ptr_av(site, "str"), map_put(xct_const(7), 0, cs)) }) });
+        (c2, ret)
     }
 }
 

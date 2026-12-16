@@ -455,7 +455,7 @@
          (a1 (->> a0
                (xa-a64-c4 'ldr-x 12 15 8) (xa-a64-c4 'ldr-q 0 12 0)
                (xa-a64-c4 'ldr-x 12 15 16) (xa-a64-c4 'ldr-x 13 15 24) (xa-a64-c2 'lbl ".La_cm_lp")
-               (xa-a64-c3 'cbz 13 ".La_cm_dn")
+               (xa-a64-c3 'cmp-i 13 0) (xa-a64-c3 'bcond "le" ".La_cm_dn")
                (xa-a64-c4 'ldr-q 1 12 0) (xa-a64-c4 'v-eor 0 0 1))))
     (reverse
       (->> (xa-a64ae-enc1 a1 0 10)

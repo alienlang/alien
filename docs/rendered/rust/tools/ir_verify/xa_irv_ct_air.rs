@@ -1848,6 +1848,11 @@ pub fn xct_rt_kind(name: String) -> Val {
         "hmac"
     } else if ((name == "rt_b_bytes_hkdf_sha256_expand") || (name == "rt_b_bytes_hkdf_sha256_expand_label")) {
         "hkdf"
+    } else if ((name == "rt_b_bytes_hmac_sha384_init") ||
+        (name == "rt_b_bytes_hmac_sha384_mac") ||
+        (name == "rt_b_bytes_aes128_ccm_star_seal") ||
+        (name == "rt_b_bytes_aes128_ccm_star_open")) {
+        "wl-crypto"
     } else if (name == "rt_b_bytes_sha256_from_midstate") {
         "sha256-mid"
     } else if ((name == "rt_b_bytes_blake2b") || (name == "rt_b_bytes_blake2b_param")) {

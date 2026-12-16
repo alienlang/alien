@@ -147,52 +147,11 @@
             (w1 'sqr t3 t3 2) (w1 'mul t3 t3 t0) (w1 'sqr t3 t3 32) (w1 'mul t3 t3 a)
             (w1 'sqr t3 t3 96) (w1 'mul t3 t3 a) (w1 'sqr out t3 94))))
 
-  ;; Co-Z step i (1..7): compute q_i = (2i+1)Q at 100+12*i and H_i at 108+12*i reading previous q_{i-1} directly
-  ;; (eliminating slow-path copy ops and the dead Y_{2Q} update on final step i = 7).
-  (def- wl-vm-qtab-coz ((i int)) -> (list int)
-    (let ((px (if (= i 1) 0 (+ 100 (* 12 (- i 1)))))
-          (py (if (= i 1) 4 (+ 104 (* 12 (- i 1)))))
-          (qx (+ 100 (* 12 i))) (qy (+ 104 (* 12 i))) (qh (+ 108 (* 12 i)))
-          (t0 36) (t1 40) (t2 44) (t3 48) (t4 52) (t5 56))
-      (append
-        (list (w1 'sub qh 196 px) (w1 'sqr t0 qh 1) (w1 'mul t1 px t0) (w1 'mul 196 196 t0)
-              (w1 'sub t2 196 t1) (w1 'sub t4 200 py) (w1 'mul t3 py t2))
-        (if (= i 7) nil (list (w1 'mul 200 200 t2)))
-        (list (w1 'sqr t5 t4 1) (w1 'sub t5 t5 t1) (w1 'sub qx t5 196)
-              (w1 'sub t5 t1 qx) (w1 'mul t5 t4 t5) (w1 'sub qy t5 t3)))))
-
-  ;; Co-Z Q-table fill steps i..7.
-  (def- wl-vm-qtab-steps ((i int)) -> (list int)
-    (if (= i 8) nil (append (wl-vm-qtab-coz i) (wl-vm-qtab-steps (+ i 1)))))
-
-  ;; Unwind Co-Z batch inversion for q_i (i = 7 down to 1): Z_i^-1 in lane 28, H_i in 108+12*i.
-  (def- wl-vm-qtab-norm ((i int)) -> (list int)
-    (if (= i 0) nil
-      (let ((qi (+ 100 (* 12 i))) (hi (+ 108 (* 12 i))))
-        (append
-          (list (w1 'sqr 36 28 1) (w1 'mul 40 36 28) (w1 'mul qi qi 36) (w1 'mul (+ qi 4) (+ qi 4) 40))
-          (if (= i 1) nil (cons (w1 'mul 28 28 hi) (wl-vm-qtab-norm (- i 1))))))))
-
-  ;; Build affine odd multiples q1..q7 = {3Q, 5Q, ..., 15Q} from affine q0 at (100, 104) via Co-Z DBLU + ZADDU.
-  (def- wl-vm-qtab-build () -> (list int)
-    (let ((qx 100) (qy 104) (c1 84) (t0 36) (t1 40) (t2 44) (t3 48) (t4 52))
-      (append
-        (list (w1 'add 24 qy qy) (w1 'sqr t0 qy 1) (w1 'mul t1 qx t0) (w1 'add t1 t1 t1) (w1 'add 0 t1 t1)
-              (w1 'sub t2 qx c1) (w1 'add t3 qx c1) (w1 'mul t2 t2 t3) (w1 'add t3 t2 t2) (w1 'add t2 t3 t2)
-              (w1 'sqr t3 t2 1) (w1 'add t4 0 0) (w1 'sub 196 t3 t4)
-              (w1 'sqr t3 t0 1) (w1 'add t3 t3 t3) (w1 'add t3 t3 t3) (w1 'add 4 t3 t3)
-              (w1 'sub t3 0 196) (w1 'mul t3 t2 t3) (w1 'sub 200 t3 4))
-        (wl-vm-qtab-steps 1)
-        (list (w1 'mul 24 24 120) (w1 'mul 24 24 132) (w1 'mul 24 24 144) (w1 'mul 24 24 156)
-              (w1 'mul 24 24 168) (w1 'mul 24 24 180) (w1 'mul 24 24 192))
-        (wl-vm-inv 24 28)
-        (wl-vm-qtab-norm 7))))
-
   ;; Convert Jacobian A(0,4,8) to projective (X*Z, Y, Z^3) in place using t0.
   (def- wl-vm-j2p () -> (list int)
     (list (w1 'mul 0 0 8) (w1 'sqr 36 8 1) (w1 'mul 8 36 8)))
 
-  ;; Wipe P-256 VM scratch, Q-table, constants, scalar sign (208), and scalar limbs (219..223) via zero block 7.
+  ;; Wipe P-256 VM scratch, constants, scalar sign (208), and scalar limbs (219..223) via zero block 7.
   (def- wl-vm-wipe () -> (list int)
     (list (vm/ecc-w 1 'ldc 0 7 0 16 0) (vm/ecc-w 1 'ldc 64 7 0 16 0)
           (vm/ecc-w 1 'ldc 128 7 0 16 0) (vm/ecc-w 1 'ldc 192 7 0 4 0)
@@ -221,25 +180,21 @@
                         (w1 'unpack 209 36 0)))
       (cons 'vmulx
         (append
-          (wl-vm-qtab-build)
-          (list (vm/ecc-w 1 'comb 219 0 0 0 1))
+          (list (vm/ecc-w 1 'p256-vmul5 219 0 0 0 0))
           (wl-vm-j2p)
           (wl-vm-proj-add)
-          (wl-vm-inv 8 40)
-          (list (w1 'mul 36 0 40) (w1 'mul 36 36 96) (w1 'unpack 209 36 0))))
+          (list (vm/ecc-w 1 'p256-inv 40 8 0 0 0) (w1 'mul 36 0 40) (w1 'mul 36 36 96) (w1 'unpack 209 36 0))))
       (cons 'vmuly
-        (list (w1 'cneg 4 4 208) (w1 'mul 36 4 40) (w1 'mul 36 36 96) (w1 'unpack 214 36 0)))
+        (list (w1 'mul 36 4 40) (w1 'cneg 36 36 208) (w1 'mul 36 36 96) (w1 'unpack 214 36 0)))
       (cons 'vwipe (wl-vm-wipe))
-      ;; X-only variable-base ECDH after qchk: qtab + op16 vmul + X-only proj-add + inv + full non-X wipe.
+      ;; X-only variable-base ECDH after qchk: 5-bit affine op 26 vmul5 + X-only proj-add + op 27 inv + non-X wipe.
       ;; Caller validates the public peer point via qchk BEFORE loading the private scalar and invoking ecdhx.
       (cons 'ecdhx
         (append
-          (wl-vm-qtab-build)
-          (list (vm/ecc-w 1 'comb 219 0 0 0 1))
+          (list (vm/ecc-w 1 'p256-vmul5 219 0 0 0 0))
           (wl-vm-j2p)
           (wl-vm-proj-add-core t)
-          (wl-vm-inv 8 40)
-          (list (w1 'mul 36 0 40) (w1 'mul 36 36 96) (w1 'unpack 209 36 0))
+          (list (vm/ecc-w 1 'p256-inv 40 8 0 0 0) (w1 'mul 36 0 40) (w1 'mul 36 36 96) (w1 'unpack 209 36 0))
           (wl-vm-wipe-x)))
       (cons 'padd
         (append

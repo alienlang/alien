@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 305 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 311 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_aead_gcm_copy16/6, xa_aead_gcm_zhpow_to/2, xa_aead_gcm_zghash_k_pair/7, xa_aead_gcm_ztail11_stitched/4, xa_aead_gcm_ztail/3, xa_rt_aead_simd_needed_p/1, xa_rt_aead_simd_x64_ir/0, xa_rt_p384_x64_ir/0]).
 
@@ -3273,10 +3273,62 @@ xa_simd_wipe32(Acc, Off, N) ->
         false -> xa_simd_wipe32(xa_simd_evm(Acc, 1, 2, 1, 1, 0, 127, 0, 4, Off, 32, -1), (Off + 32), (N - 1))
     end.
 
+%% Add `[r14 + 8*i]` into `sv[0..n-1]` without storing back to `[r14]`, and store the sum to `[rsp + 8*i]`.
+% local
+xa_simd_sha512_add_tostk(Acc, Regs, I, BaseOff) ->
+    case (Regs =:= nil orelse Regs =:= []) of
+        true -> Acc;
+        false ->
+            R = al_car(Regs),
+            Off = (8 * I),
+            xa_simd_sha512_add_tostk(
+                xa_simd_stq(xa_simd_addq_m(Acc, R, 14, (BaseOff + Off)), 4, Off, R),
+                al_cdr(Regs),
+                (I + 1),
+                BaseOff
+            )
+    end.
+
+%% Load 4x4 host-order qwords from `[rsp + 0..127]` into `ymm0..3` and store `W[0..15]+K[0..15]` to `[rsp+0..127]`.
+% local
+xa_simd_sha512_load_host(Acc, I) ->
+    case (I > 3) of
+        true -> Acc;
+        false ->
+            Off = (32 * I),
+            A0 = xa_simd_evm(Acc, 1, 2, 1, 1, 0, 111, I, 4, Off, 32, -1),
+            A1 = xa_simd_evm(
+                xa_simd_evm(A0, 1, 1, 1, 1, I, 212, 4, 15, Off, 32, -1),
+                1,
+                2,
+                1,
+                1,
+                0,
+                127,
+                4,
+                4,
+                Off,
+                32,
+                -1
+            ),
+            xa_simd_sha512_load_host(A1, (I + 1))
+    end.
+
 %% Emit `rt_sha512_blocks_avx512(rdi = st, rsi = blk, rdx = nblocks, rcx = kp) -> rax = 1`.
+%% - `nblocks > 0`: standard SHA-512 multi-block compression updating `[st]`.
+%% - `nblocks == -1`: fused HMAC-SHA384 short-msg mode: `[st+0..63]` = immutable ipad midstate,
+%%   `[st+64..127]` = immutable opad midstate, `[blk+0..127]` = padded inner block on entry,
+%%   writes 48-byte big-endian HMAC-SHA384 tag to `[blk+0..47]` on return (1 prolog, 1 wipe, 0 intermediate bswap).
 % local
 xa_rt_sha512_avx512_onto(Acc) ->
     Sv = [0, 3, 1, 2, 6, 7, 8, 9],
+    Sv6 = [0, 3, 1, 2, 6, 7],
+    Lb = ".Ls512a_b",
+    Lg = ".Ls512a_g",
+    Lr = ".Ls512a_r",
+    Lh = ".Ls512a_h",
+    L2 = ".Ls512a_2",
+    Le = ".Ls512a_e",
     A0 = xa_asm(
         Acc,
         label("rt_sha512_blocks_avx512"),
@@ -3315,38 +3367,113 @@ xa_rt_sha512_avx512_onto(Acc) ->
         -1
     ),
     A3 = xa_simd_sha512_loadst(xa_asm(A2, mov_rm(14, 4, 160)), Sv, 0),
-    A4 = xa_asm(A3, label(".Lsha512z_blk"), mov_rm(14, 4, 168)),
+    A4 = xa_asm(A3, label(Lb), mov_rm(14, 4, 168)),
     A5 = xa_asm(
         xa_simd_sha512_load(A4, 0),
         add_ri(14, 128),
         mov_mr(4, 168, 14),
+        label(Lg),
         mov_rr(5, 3),
         xor_rr(5, 1),
         add_ri(15, 128),
-        label(".Lsha512z_r16")
+        label(Lr)
     ),
     A6 = xa_asm(
         xa_simd_sha512_16(A5, 0, Sv, 5, 14, true),
         add_ri(15, 128),
         mov_rm(10, 4, 184),
         cmp_rr(15, 10),
-        jcc("b", ".Lsha512z_r16")
+        jcc("b", Lr)
     ),
-    A7 = xa_simd_sha512_addkeep(
-        xa_asm(xa_simd_sha512_16(A6, 0, Sv, 5, 14, nil), sub_ri(15, 640), mov_rm(14, 4, 160)),
-        Sv,
-        0
+    A7 = xa_asm(
+        xa_simd_sha512_16(A6, 0, Sv, 5, 14, nil),
+        sub_ri(15, 640),
+        mov_rm(14, 4, 160),
+        mov_rm(10, 4, 176),
+        cmp_ri(10, 0),
+        jcc("l", Lh)
     ),
     A8 = xa_asm(
-        A7,
+        xa_simd_sha512_addkeep(A7, Sv, 0),
         mov_rm(10, 4, 176),
         sub_ri(10, 1),
         mov_mr(4, 176, 10),
-        jcc("ne", ".Lsha512z_blk"),
+        jcc("ne", Lb),
+        jmp(Le),
+        label(Lh),
+        cmp_ri(10, -2),
+        jcc("e", L2)
+    ),
+    A9 = xa_asm(
+        xa_simd_sha512_add_tostk(A8, Sv6, 0, 0),
+        mov_ri(10, 1),
+        shl_ri(10, 63),
+        mov_mr(4, 48, 10),
+        xor_rr(10, 10),
+        mov_mr(4, 56, 10),
+        mov_mr(4, 64, 10),
+        mov_mr(4, 72, 10),
+        mov_mr(4, 80, 10),
+        mov_mr(4, 88, 10),
+        mov_mr(4, 96, 10),
+        mov_mr(4, 104, 10),
+        mov_mr(4, 112, 10),
+        mov_ri(10, 1408),
+        mov_mr(4, 120, 10),
+        mov_ri(10, -2),
+        mov_mr(4, 176, 10)
+    ),
+    A10 = xa_asm(
+        xa_simd_sha512_loadst(xa_asm(xa_simd_sha512_load_host(A9, 0), add_ri(14, 64)), Sv, 0),
+        jmp(Lg),
+        label(L2)
+    ),
+    A11 = xa_simd_sha512_add_tostk(A10, Sv6, 0, 64),
+    A12 = xa_simd_ev(
+        xa_simd_evm(
+            xa_simd_ev(xa_simd_evm(A11, 1, 2, 1, 1, 0, 111, 0, 4, 0, 32, -1), 1, 1, 2, 0, 0, 0, 0, 15, -1),
+            1,
+            2,
+            1,
+            1,
+            0,
+            111,
+            1,
+            4,
+            32,
+            32,
+            -1
+        ),
+        1,
+        1,
+        2,
+        0,
+        1,
+        0,
+        1,
+        15,
+        -1
+    ),
+    A13 = xa_asm(
+        xa_simd_evm(
+            xa_simd_evm(xa_asm(A12, mov_rm(14, 4, 168), sub_ri(14, 128)), 1, 2, 1, 1, 0, 127, 0, 14, 0, 32, -1),
+            0,
+            2,
+            1,
+            1,
+            0,
+            127,
+            1,
+            14,
+            32,
+            16,
+            -1
+        ),
+        label(Le),
         vpxor_yyy(0, 0, 0)
     ),
     xa_asm(
-        xa_aead_vzeroall(xa_simd_wipe32(A8, 0, 7)),
+        xa_aead_vzeroall(xa_simd_wipe32(A13, 0, 7)),
         xor_rr(10, 10),
         xor_rr(11, 11),
         xor_rr(9, 9),
@@ -5378,17 +5505,17 @@ xa_ecc_lkp_e2(Acc, Idx, M, Tmp, A0, A1, Off, Init) ->
         false -> xa_aead_vpor(L1, A1, A1, Tmp)
     end.
 
-%% Unroll the full eight-entry scan with independent even and odd accumulators, then merge and store.
+%% Unroll a `2*n`-entry two-slot scan (`n=4` for 8 entries, `n=8` for 16 entries) with even/odd accumulators, then store.
 % local
-xa_ecc_lkp_c2e8(Acc, J) ->
-    case (J == 4) of
+xa_ecc_lkp_c2e(Acc, J, N) ->
+    case (J == N) of
         true -> xa_aead_yst(xa_aead_yst(xa_aead_vpor(xa_aead_vpor(Acc, 0, 0, 10), 1, 1, 11), 7, 0, 0), 7, 32, 1);
         false ->
             A0 = case (J == 0) of
                 true -> Acc;
                 false -> xa_aead_vx(xa_aead_vx(Acc, 1, 1, 1, 8, 254, 8, 6, -1), 1, 1, 1, 9, 254, 9, 6, -1)
             end,
-            xa_ecc_lkp_c2e8(
+            xa_ecc_lkp_c2e(
                 xa_ecc_lkp_e2(
                     xa_ecc_lkp_e2(A0, 8, 3, 5, 0, 1, (J * 128), (J == 0)),
                     9,
@@ -5399,7 +5526,8 @@ xa_ecc_lkp_c2e8(Acc, J) ->
                     ((J * 128) + 64),
                     (J == 0)
                 ),
-                (J + 1)
+                (J + 1),
+                N
             )
     end.
 
@@ -5526,19 +5654,85 @@ xa_rt_aead_aes_ecb_onto(Acc) ->
     ),
     xa_asm(xa_simd_zero_xmms(xa_simd_wipe16(A6, 0, 15), 0), add_ri(4, 248), xor_rr(0, 0), ret()).
 
-%% Emit `rt_aead_aes128_cbcmac_hw(rdi = ctx {key, iv, in, nblocks, out}) -> 0` (1 key expansion, full wipe).
+%% Load 11 AES-128 round keys from `[rsp + 0..160]` into `xmm5..xmm15` so fused CCM* runs with zero key loads.
+% local
+xa_simd_ccm_ldrk(Acc, I) ->
+    case (I > 10) of
+        true -> Acc;
+        false -> xa_simd_ccm_ldrk(xa_asm(Acc, movdqu_xm((5 + I), 4, (I * 16))), (I + 1))
+    end.
+
+%% Run 10 AES-128 rounds on `b0` using resident round keys `xmm5..xmm15`.
+% local
+xa_simd_ccm_enc1(Acc, B0, I) ->
+    case (I == 0) of
+        true -> xa_simd_ccm_enc1(xa_asm(Acc, pxor_xx(B0, 5)), B0, 1);
+        false -> case (I == 10) of
+            true -> xa_aead_aesenclast(Acc, B0, 15);
+            false -> xa_simd_ccm_enc1(xa_aead_aesenc(Acc, B0, (5 + I)), B0, (I + 1))
+        end
+    end.
+
+%% Run 10 AES-128 rounds on BOTH `b0` and `b1` interleaved using resident round keys `xmm5..xmm15`.
+% local
+xa_simd_ccm_enc2(Acc, B0, B1, I) ->
+    case (I == 0) of
+        true -> xa_simd_ccm_enc2(xa_asm(Acc, pxor_xx(B0, 5), pxor_xx(B1, 5)), B0, B1, 1);
+        false -> case (I == 10) of
+            true -> xa_aead_aesenclast(xa_aead_aesenclast(Acc, B0, 15), B1, 15);
+            false -> xa_simd_ccm_enc2(xa_aead_aesenc(xa_aead_aesenc(Acc, B0, (5 + I)), B1, (5 + I)), B0, B1, (I + 1))
+        end
+    end.
+
+%% Prepare the next big-endian CTR32BE block from `xmm3` into `xmm1` and optionally increment `xmm3` by 1.
+% local
+xa_simd_ccm_ctr(Acc, IncP) ->
+    A0 = xa_asm(Acc, movdqa_xx(1, 3), movdqu_xm(4, 4, 208), pshufb_xx(1, 4)),
+    case al_truthy(IncP) of
+        true -> xa_simd_paddd(xa_asm(A0, movdqu_xm(4, 4, 224)), 3, 4);
+        false -> A0
+    end.
+
+%% Emit `rt_aead_aes128_cbcmac_hw(rdi = ctx) -> 0`:
+%% - Normal CBC-MAC (`ctx[24] = nblocks >= 0`): `{key, iv, in, nblocks, out}` (1 key expansion, full wipe).
+%% - Fused CCM* (`ctx[24] = -1` seal / `-2` open): `{key, a0, hdr, mode, n_hdr, pt_in, plen, out, tag_out}`:
+%%   expands 11 round keys ONCE into `xmm5..xmm15`, fails closed on invalid modes or `n_hdr <= 0`, and interleaves
+%%   CBC-MAC with CTR32BE in the same AES-NI pipe.
 % local
 xa_rt_aead_aes128_cbcmac_onto(Acc) ->
-    A0 = xa_asm(Acc, label("rt_aead_aes128_cbcmac_hw"), sub_ri(4, 184), mov_rr(8, 7), mov_rm(6, 8, 0)),
+    Ll = ".Lcm_lp",
+    Ld = ".Lcm_dn",
+    Le = ".Lcm_ex",
+    Lg = ".Lccm_go",
+    Lgok = ".Lccm_ok",
+    Lh = ".Lccm_hd",
+    Lhd = ".Lccm_h0",
+    Ls = ".Lccm_s",
+    Lsr = ".Lccm_sr",
+    Ls1 = ".Lccm_s1",
+    Ls2 = ".Lccm_s2",
+    Lo = ".Lccm_o",
+    Lol = ".Lccm_ol",
+    Lof = ".Lccm_of",
+    Lo1 = ".Lccm_o1",
+    Lo0 = ".Lccm_o0",
+    Lot = ".Lccm_ot",
+    Loc = ".Lccm_oc",
+    Lt = ".Lccm_t",
+    Ce = "e",
+    Cb = "b",
+    A0 = xa_asm(Acc, label("rt_aead_aes128_cbcmac_hw"), sub_ri(4, 248), mov_rr(8, 7), mov_rm(6, 8, 0)),
     A1 = xa_asm(
         xa_simd_aes128_expand(A0, 6, 0),
+        mov_rm(1, 8, 24),
+        cmp_ri(1, 0),
+        jcc("l", Lg),
         mov_rm(2, 8, 8),
         movdqu_xm(3, 2, 0),
         mov_rm(6, 8, 16),
-        mov_rm(1, 8, 24),
-        label(".Lacm_lp"),
+        label(Ll),
         cmp_ri(1, 0),
-        jcc("e", ".Lacm_dn"),
+        jcc(Ce, Ld),
         movdqu_xm(4, 6, 0),
         pxor_xx(3, 4)
     ),
@@ -5546,13 +5740,197 @@ xa_rt_aead_aes128_cbcmac_onto(Acc) ->
         xa_simd_enc1_nr(A1, 3, 10),
         add_ri(6, 16),
         sub_ri(1, 1),
-        jmp(".Lacm_lp"),
-        label(".Lacm_dn"),
+        jmp(Ll),
+        label(Ld),
         mov_rm(2, 8, 32),
         movdqu_mx(2, 0, 3),
+        jmp(Le),
+        label(Lg),
+        cmp_ri(1, -1),
+        jcc(Ce, Lgok),
+        cmp_ri(1, -2),
+        jcc("ne", Le),
+        label(Lgok),
+        mov_rm(1, 8, 32),
+        cmp_ri(1, 0),
+        jcc("le", Le)
+    ),
+    A3 = xa_aead_store_u32s(
+        xa_aead_store_u32s(xa_simd_ccm_ldrk(A2, 0), 0, 208, [202182159, 134810123, 67438087, 66051]),
+        0,
+        224,
+        [1, 0, 0, 0]
+    ),
+    A4 = xa_asm(
+        A3,
+        mov_rm(2, 8, 8),
+        movdqu_xm(1, 2, 0),
+        movdqa_xx(3, 1),
+        movdqu_xm(4, 4, 208),
+        pshufb_xx(3, 4)
+    ),
+    A5 = xa_asm(xa_simd_paddd(xa_asm(A4, movdqu_xm(4, 4, 224)), 3, 4), mov_rm(6, 8, 16), movdqu_xm(0, 6, 0)),
+    A6 = xa_asm(
+        xa_simd_ccm_enc2(A5, 0, 1, 0),
+        movdqu_mx(4, 176, 1),
+        add_ri(6, 16),
+        sub_ri(1, 1),
+        label(Lh),
+        cmp_ri(1, 0),
+        jcc(Ce, Lhd),
+        movdqu_xm(2, 6, 0),
+        pxor_xx(0, 2)
+    ),
+    A7 = xa_simd_ccm_ctr(
+        xa_asm(
+            xa_simd_ccm_enc1(A6, 0, 0),
+            add_ri(6, 16),
+            sub_ri(1, 1),
+            jmp(Lh),
+            label(Lhd),
+            mov_rm(6, 8, 40),
+            mov_rm(1, 8, 48),
+            mov_rm(2, 8, 56),
+            mov_rm(9, 8, 24),
+            cmp_ri(9, -2),
+            jcc(Ce, Lo),
+            label(Ls),
+            cmp_ri(1, 16),
+            jcc(Cb, Lsr),
+            movdqu_xm(2, 6, 0),
+            pxor_xx(0, 2)
+        ),
+        true
+    ),
+    A8 = xa_simd_ccm_ctr(
+        xa_asm(
+            xa_simd_ccm_enc2(A7, 0, 1, 0),
+            pxor_xx(1, 2),
+            movdqu_mx(2, 0, 1),
+            add_ri(6, 16),
+            add_ri(2, 16),
+            sub_ri(1, 16),
+            jmp(Ls),
+            label(Lsr),
+            cmp_ri(1, 0),
+            jcc(Ce, Lt),
+            pxor_xx(2, 2),
+            movdqu_mx(4, 192, 2),
+            xor_rr(10, 10),
+            label(Ls1),
+            movzx_rm8(0, 6, 0),
+            mov_rr(11, 4),
+            add_ri(11, 192),
+            add_rr(11, 10),
+            mov_mr8(11, 0, 0),
+            add_ri(6, 1),
+            add_ri(10, 1),
+            cmp_rr(10, 1),
+            jcc(Cb, Ls1),
+            movdqu_xm(2, 4, 192),
+            pxor_xx(0, 2)
+        ),
+        nil
+    ),
+    A9 = xa_simd_ccm_ctr(
+        xa_asm(
+            xa_simd_ccm_enc2(A8, 0, 1, 0),
+            pxor_xx(1, 2),
+            movdqu_mx(4, 192, 1),
+            xor_rr(10, 10),
+            label(Ls2),
+            mov_rr(11, 4),
+            add_ri(11, 192),
+            add_rr(11, 10),
+            movzx_rm8(0, 11, 0),
+            mov_mr8(2, 0, 0),
+            add_ri(2, 1),
+            add_ri(10, 1),
+            cmp_rr(10, 1),
+            jcc(Cb, Ls2),
+            jmp(Lt),
+            label(Lo),
+            cmp_ri(1, 16),
+            jcc(Cb, Lo0)
+        ),
+        true
+    ),
+    A10 = xa_simd_ccm_ctr(
+        xa_asm(
+            xa_simd_ccm_enc1(A9, 1, 0),
+            movdqu_xm(2, 6, 0),
+            pxor_xx(1, 2),
+            movdqu_mx(2, 0, 1),
+            pxor_xx(0, 1),
+            add_ri(6, 16),
+            add_ri(2, 16),
+            sub_ri(1, 16),
+            label(Lol),
+            cmp_ri(1, 16),
+            jcc(Cb, Lof)
+        ),
+        true
+    ),
+    A11 = xa_asm(
+        xa_simd_ccm_enc2(A10, 0, 1, 0),
+        movdqu_xm(2, 6, 0),
+        pxor_xx(1, 2),
+        movdqu_mx(2, 0, 1),
+        pxor_xx(0, 1),
+        add_ri(6, 16),
+        add_ri(2, 16),
+        sub_ri(1, 16),
+        jmp(Lol),
+        label(Lof),
+        cmp_ri(1, 0),
+        jcc("ne", Lo1)
+    ),
+    A12 = xa_simd_ccm_ctr(xa_asm(xa_simd_ccm_enc1(A11, 0, 0), jmp(Lt), label(Lo1)), nil),
+    A13 = xa_simd_ccm_ctr(
+        xa_asm(xa_simd_ccm_enc2(A12, 0, 1, 0), jmp(Lot), label(Lo0), cmp_ri(1, 0), jcc(Ce, Lt)),
+        nil
+    ),
+    A14 = xa_asm(
+        xa_simd_ccm_enc1(A13, 1, 0),
+        label(Lot),
+        pxor_xx(2, 2),
+        movdqu_mx(4, 192, 2),
+        movdqu_mx(4, 208, 1),
+        xor_rr(10, 10),
+        label(Loc),
+        movzx_rm8(0, 6, 0),
+        mov_rr(11, 4),
+        add_ri(11, 208),
+        add_rr(11, 10),
+        movzx_rm8(9, 11, 0),
+        xor_rr(0, 9),
+        mov_mr8(2, 0, 0),
+        mov_rr(11, 4),
+        add_ri(11, 192),
+        add_rr(11, 10),
+        mov_mr8(11, 0, 0),
+        add_ri(6, 1),
+        add_ri(2, 1),
+        add_ri(10, 1),
+        cmp_rr(10, 1),
+        jcc(Cb, Loc),
+        movdqu_xm(2, 4, 192),
+        pxor_xx(0, 2)
+    ),
+    A15 = xa_asm(
+        xa_simd_ccm_enc1(A14, 0, 0),
+        label(Lt),
+        movdqu_xm(1, 4, 176),
+        pxor_xx(0, 1),
+        mov_rm(2, 8, 64),
+        movdqu_mx(2, 0, 0),
+        label(Le),
+        xor_rr(9, 9),
+        xor_rr(10, 10),
+        xor_rr(11, 11),
         pxor_xx(1, 1)
     ),
-    xa_asm(xa_simd_zero_xmms(xa_simd_wipe16(A2, 0, 11), 0), add_ri(4, 184), xor_rr(0, 0), ret()).
+    xa_asm(xa_simd_zero_xmms(xa_simd_wipe16(A15, 0, 15), 0), add_ri(4, 248), xor_rr(0, 0), ret()).
 
 %% Emit `rt_aead_aes128_ctr_hw(rdi = ctx {key, iv, in, in_len, out}) -> 0` (4-block pipelined CTR32BE, full wipe).
 % local
@@ -5652,6 +6030,8 @@ xa_rt_aead_simd_needed_p(RtNames) ->
         (not al_null(xa_sb_has_p("rt_b_bytes_aes256_ecb_decrypt_block", RtNames))) orelse
         (not al_null(xa_sb_has_p("rt_b_bytes_aes128_cbc_mac", RtNames))) orelse
         (not al_null(xa_sb_has_p("rt_b_bytes_aes128_ctr32be", RtNames))) orelse
+        (not al_null(xa_sb_has_p("rt_b_bytes_aes128_ccm_star_seal", RtNames))) orelse
+        (not al_null(xa_sb_has_p("rt_b_bytes_aes128_ccm_star_open", RtNames))) orelse
         (not al_null(xa_sb_has_p("rt_b_bytes_chacha20_block", RtNames))) orelse
         (not al_null(xa_sb_has_p("rt_b_bytes_chacha20_xor", RtNames))) orelse
         (not al_null(xa_sb_has_p("rt_zc_chacha20_block_raw", RtNames))) orelse

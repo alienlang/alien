@@ -2205,60 +2205,58 @@ func xaAirRtW1dSslotBuiltins() any {
 								[]any{
 									alSym("ctbl"),
 									[]any{alSym("load-acq"), alSym("i64"), alSym("hdr"), 32},
-									alSym("smask"),
-									[]any{alSym("load-acq"), alSym("i64"), alSym("hdr"), 40},
+									alSym("m"),
+									[]any{alSym("and"), []any{alSym("load-acq"), alSym("i64"), alSym("hdr"), 40}, 65535},
 								},
 								[]any{
 									alSym("if"),
-									[]any{alSym("and"), []any{alSym("!="), alSym("ctbl"), 0}, []any{alSym("!="), alSym("smask"), 0}},
+									[]any{alSym("and"), []any{alSym("!="), alSym("ctbl"), 0}, []any{alSym("!="), alSym("m"), 0}},
 									[]any{
-										alSym("$x9"),
-										[]any{alSym("sh"), 0},
+										alSym("while"),
+										[]any{alSym("!="), alSym("m"), 0},
 										[]any{
-											alSym("while"),
-											[]any{alSym("<"), alSym("sh"), 16},
+											alSym("$x8"),
 											[]any{
-												alSym("$x12"),
-												[]any{alSym("and"), alSym("smask"), []any{alSym("shl"), 1, alSym("sh")}},
-												[]any{
-													alSym("$x9"),
-													[]any{
-														alSym("sbase"),
-														[]any{alSym("+"), alSym("ctbl"), []any{alSym("shl"), alSym("sh"), 15}},
-														alSym("k"),
-														0,
-													},
-													[]any{
-														alSym("while"),
-														[]any{alSym("<"), alSym("k"), 16},
-														[]any{
-															alSym("let"),
-															[]any{
-																[]any{
-																	alSym("ep"),
-																	alSym("ptr"),
-																	[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("sbase"), []any{alSym("shl"), alSym("k"), 11}}},
-																},
-															},
-															[]any{alSym("call-void"), "rt_w1d_sslot_ent_lock", alSym("ep")},
-															[]any{
-																alSym("$x11"),
-																[]any{alSym("=="), []any{alSym("load"), alSym("i64"), alSym("ep"), 0}, alSym("h")},
-																[]any{alSym("store-rel"), alSym("i64"), alSym("ep"), 0, 0},
-																[]any{alSym("store-rel"), alSym("i64"), alSym("ep"), 16, 0},
-																[]any{
-																	alSym("$x13"),
-																	[]any{alSym("load"), alSym("i64"), alSym("ep"), 32},
-																	[]any{alSym("call-void"), "rt_w1d_sslot_ent_zero", alSym("ep")},
-																},
-															},
-															[]any{alSym("call-void"), "rt_w1d_sslot_ent_unlock", alSym("ep")},
-														},
-														[]any{alSym("$x23"), alSym("k"), 1},
-													},
-												},
+												alSym("sh"),
+												[]any{alSym("ctz"), alSym("m")},
+												alSym("sbase"),
+												[]any{alSym("+"), alSym("ctbl"), []any{alSym("shl"), alSym("sh"), 15}},
+												alSym("k"),
+												0,
 											},
-											[]any{alSym("$x23"), alSym("sh"), 1},
+											[]any{
+												alSym("while"),
+												[]any{alSym("<"), alSym("k"), 16},
+												[]any{
+													alSym("let"),
+													[]any{
+														[]any{
+															alSym("ep"),
+															alSym("ptr"),
+															[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("sbase"), []any{alSym("shl"), alSym("k"), 11}}},
+														},
+													},
+													[]any{alSym("call-void"), "rt_w1d_sslot_ent_lock", alSym("ep")},
+													[]any{
+														alSym("$x11"),
+														[]any{alSym("=="), []any{alSym("load"), alSym("i64"), alSym("ep"), 0}, alSym("h")},
+														[]any{alSym("store-rel"), alSym("i64"), alSym("ep"), 0, 0},
+														[]any{alSym("store-rel"), alSym("i64"), alSym("ep"), 16, 0},
+														[]any{
+															alSym("$x13"),
+															[]any{alSym("load"), alSym("i64"), alSym("ep"), 32},
+															[]any{alSym("call-void"), "rt_w1d_sslot_ent_zero", alSym("ep")},
+														},
+													},
+													[]any{alSym("call-void"), "rt_w1d_sslot_ent_unlock", alSym("ep")},
+												},
+												[]any{alSym("$x23"), alSym("k"), 1},
+											},
+											[]any{
+												alSym("set!"),
+												alSym("m"),
+												[]any{alSym("and"), alSym("m"), []any{alSym("-"), alSym("m"), 1}},
+											},
 										},
 									},
 								},

@@ -1477,9 +1477,10 @@ template <typename C> inline auto al_reverse(const C& xs) {
     [[maybe_unused]] const auto _x_th_4 = xa_a64_c4(al_sym("ldr-x"), int64_t{12}, int64_t{15}, int64_t{16}, _x_th_3);
     [[maybe_unused]] const auto _x_th_5 = xa_a64_c4(al_sym("ldr-x"), int64_t{13}, int64_t{15}, int64_t{24}, _x_th_4);
     [[maybe_unused]] const auto _x_th_6 = xa_a64_c2(al_sym("lbl"), ".La_cm_lp", _x_th_5);
-    [[maybe_unused]] const auto _x_th_7 = xa_a64_c3(al_sym("cbz"), int64_t{13}, ".La_cm_dn", _x_th_6);
-    [[maybe_unused]] const auto _x_th_8 = xa_a64_c4(al_sym("ldr-q"), int64_t{1}, int64_t{12}, int64_t{0}, _x_th_7);
-    return xa_a64_c4(al_sym("v-eor"), int64_t{0}, int64_t{0}, int64_t{1}, _x_th_8);
+    [[maybe_unused]] const auto _x_th_7 = xa_a64_c3(al_sym("cmp-i"), int64_t{13}, int64_t{0}, _x_th_6);
+    [[maybe_unused]] const auto _x_th_8 = xa_a64_c3(al_sym("bcond"), "le", ".La_cm_dn", _x_th_7);
+    [[maybe_unused]] const auto _x_th_9 = xa_a64_c4(al_sym("ldr-q"), int64_t{1}, int64_t{12}, int64_t{0}, _x_th_8);
+    return xa_a64_c4(al_sym("v-eor"), int64_t{0}, int64_t{0}, int64_t{1}, _x_th_9);
   }();
   return al_reverse([&]() -> AlVal {
     [[maybe_unused]] const auto _x_th_1 = xa_a64ae_enc1(a1, int64_t{0}, int64_t{10});

@@ -579,8 +579,9 @@ func unmaskShortCipher(cipher int64, pkt string, pnoff int64, end int64, hp stri
 			(cipher == cipherChacha20Poly1305()))) ||
 		(!(alLen(hp) == klen)) ||
 		(pnoff < 1) ||
-		(alWrap((pnoff + 20)) > end) ||
 		(end > alLen(pkt)) ||
+		(end < 20) ||
+		(pnoff > alWrap((end - 20))) ||
 		(!((alAt(pkt, 0) & 128) == 0))) {
 		return nil
 	} else {
@@ -630,8 +631,9 @@ func unmaskShortSlotCipher(cipher int64, pkt string, pnoff int64, end int64, hpS
 			(cipher == cipherAes256Gcm()) ||
 			(cipher == cipherChacha20Poly1305()))) ||
 		(pnoff < 1) ||
-		(alWrap((pnoff + 20)) > end) ||
 		(end > alLen(pkt)) ||
+		(end < 20) ||
+		(pnoff > alWrap((end - 20))) ||
 		(!((alAt(pkt, 0) & 128) == 0))) {
 		return nil
 	} else if ((cipher == cipherAes128Gcm()) && (hpSlot > 0) && alTruthy(secretSlotLiveP(hpSlot))) {
@@ -790,8 +792,9 @@ func unprotectArgsOk(cipher int64, pkt string, pnoff int64, end int64, long bool
 		(alLen(hp) == klen) &&
 		(alLen(iv) == 12) &&
 		(pnoff >= 1) &&
-		(alWrap((pnoff + 20)) <= end) &&
 		(end <= alLen(pkt)) &&
+		(end >= 20) &&
+		(pnoff <= alWrap((end - 20))) &&
 		alEq(long, (!((alAt(pkt, 0) & 128) == 0))))
 }
 

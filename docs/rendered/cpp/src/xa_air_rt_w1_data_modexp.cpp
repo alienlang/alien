@@ -5504,6 +5504,57 @@ template <typename... Args> inline AlVal sexp(Args&&...) { return {}; }
       )
     ),
     sexp(
+      al_sym("if"),
+      sexp(al_sym("=="), al_sym("op"), int64_t{26}),
+      sexp(
+        al_sym("if"),
+        sexp(
+          al_sym("and"),
+          sexp(al_sym("=="), al_sym("f"), int64_t{1}),
+          sexp(al_sym("u<="), int64_t{220}, al_sym("n")),
+          sexp(al_sym("u<="), sexp(al_sym("+"), al_sym("d"), int64_t{5}), al_sym("n"))
+        ),
+        sexp(
+          al_sym("progn"),
+          sexp(
+            al_sym("call-void"),
+            "rt_w1d_ecc_p256_vmul5",
+            al_sym("sb"),
+            sexp(al_sym("+"), al_sym("sb"), sexp(al_sym("shl"), al_sym("d"), int64_t{3})),
+            al_sym("hw")
+          ),
+          sexp(al_sym("ret"), int64_t{1})
+        ),
+        sexp(al_sym("ret"), int64_t{0})
+      )
+    ),
+    sexp(
+      al_sym("if"),
+      sexp(al_sym("=="), al_sym("op"), int64_t{27}),
+      sexp(
+        al_sym("if"),
+        sexp(
+          al_sym("and"),
+          sexp(al_sym("=="), al_sym("f"), int64_t{1}),
+          sexp(al_sym("u<="), sexp(al_sym("+"), al_sym("d"), int64_t{4}), al_sym("n")),
+          sexp(al_sym("u<="), sexp(al_sym("+"), al_sym("a"), int64_t{4}), al_sym("n"))
+        ),
+        sexp(
+          al_sym("progn"),
+          sexp(
+            al_sym("call-void"),
+            "rt_w1d_p256_inv",
+            sexp(al_sym("+"), al_sym("sb"), sexp(al_sym("shl"), al_sym("d"), int64_t{3})),
+            sexp(al_sym("+"), al_sym("sb"), sexp(al_sym("shl"), al_sym("a"), int64_t{3})),
+            al_sym("hw"),
+            sexp(al_sym("+"), al_sym("cx"), int64_t{32})
+          ),
+          sexp(al_sym("ret"), int64_t{1})
+        ),
+        sexp(al_sym("ret"), int64_t{0})
+      )
+    ),
+    sexp(
       al_sym("let*"),
       sexp(
         sexp(
@@ -6190,6 +6241,16 @@ template <typename... Args> inline AlVal sexp(Args&&...) { return {}; }
                   sexp(al_sym("call"), "rt_w1d_ecc_p384_fuel", al_sym("w"), al_sym("op"), al_sym("c"))
                 )
               )
+            ),
+            sexp(
+              al_sym("if"),
+              sexp(al_sym("=="), al_sym("op"), int64_t{26}),
+              sexp(al_sym("set!"), al_sym("cost"), sexp(al_sym("+"), al_sym("cost"), int64_t{24576}))
+            ),
+            sexp(
+              al_sym("if"),
+              sexp(al_sym("=="), al_sym("op"), int64_t{27}),
+              sexp(al_sym("set!"), al_sym("cost"), sexp(al_sym("+"), al_sym("cost"), int64_t{1120}))
             ),
             sexp(
               al_sym("if"),

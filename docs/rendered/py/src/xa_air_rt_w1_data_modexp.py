@@ -2985,6 +2985,57 @@ def xa_air_rt_w1d_ecc_dispatch():
             ]
         ],
         [
+            sym("if"),
+            [sym("=="), sym("op"), 26],
+            [
+                sym("if"),
+                [
+                    sym("and"),
+                    [sym("=="), sym("f"), 1],
+                    [sym("u<="), 220, sym("n")],
+                    [sym("u<="), [sym("+"), sym("d"), 5], sym("n")]
+                ],
+                [
+                    sym("progn"),
+                    [
+                        sym("call-void"),
+                        "rt_w1d_ecc_p256_vmul5",
+                        sym("sb"),
+                        [sym("+"), sym("sb"), [sym("shl"), sym("d"), 3]],
+                        sym("hw")
+                    ],
+                    [sym("ret"), 1]
+                ],
+                [sym("ret"), 0]
+            ]
+        ],
+        [
+            sym("if"),
+            [sym("=="), sym("op"), 27],
+            [
+                sym("if"),
+                [
+                    sym("and"),
+                    [sym("=="), sym("f"), 1],
+                    [sym("u<="), [sym("+"), sym("d"), 4], sym("n")],
+                    [sym("u<="), [sym("+"), sym("a"), 4], sym("n")]
+                ],
+                [
+                    sym("progn"),
+                    [
+                        sym("call-void"),
+                        "rt_w1d_p256_inv",
+                        [sym("+"), sym("sb"), [sym("shl"), sym("d"), 3]],
+                        [sym("+"), sym("sb"), [sym("shl"), sym("a"), 3]],
+                        sym("hw"),
+                        [sym("+"), sym("cx"), 32]
+                    ],
+                    [sym("ret"), 1]
+                ],
+                [sym("ret"), 0]
+            ]
+        ],
+        [
             sym("let*"),
             [
                 [
@@ -3408,6 +3459,8 @@ def xa_air_rt_w1d_ecc_vm_entry():
                                 [sym("+"), sym("cost"), [sym("call"), "rt_w1d_ecc_p384_fuel", sym("w"), sym("op"), sym("c")]]
                             ]
                         ],
+                        [sym("if"), [sym("=="), sym("op"), 26], [sym("set!"), sym("cost"), [sym("+"), sym("cost"), 24576]]],
+                        [sym("if"), [sym("=="), sym("op"), 27], [sym("set!"), sym("cost"), [sym("+"), sym("cost"), 1120]]],
                         [
                             sym("if"),
                             [
