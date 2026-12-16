@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 69 fns, 2 structs | 0 effectful]
+// [Alien pure view (ts) | 70 fns, 2 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -72,7 +72,7 @@ import * as r from "./result";
 import * as x509c from "./x509_crypto";
 
 export namespace acr_tls_crypto {
-  // export: bytes-ct-eq, ascii-lower-byte, bytes-xor, bytes-u16-be, bytes-u24-be, bytes-u32-be, word64, make-word64, word64-hi, word64-lo, word64-be, u16-be-at, u24-be-at, decimal-to-le32, le32-decimal, u32, zero-bytes, tls-cipher-key-len, tls-cipher-hash-len, tls-hash, tls-th, tls-hmac, tls-traffic-key, tls-traffic-iv, tls-key-cipher, hkdf-extract-impl, hkdf-expand-impl, hkdf-expand-label-impl, derive-secret-impl, zero-key, hkdf-extract-h, hkdf-expand-label-h, derive-secret-h, sha384-impl, hmac-sha384-impl, tls13-derive-hs-secrets, tls13-derive-app-secrets, tls13-finished-verify, word64-add, sha512-impl, ed-expand-secret, ed-hash-to-scalar, p256-decode-public, ecdsa-p256-verify-impl, p256-scalar-ok, ecdsa-p256-public-key-impl, ecdsa-p256-sign-impl, rsa-pss-sha256-verify-impl, rsa-pkcs1-sha256-verify-impl, der-wrap, der-seq, der-bitstring, ed25519-oid, p256point
+  // export: bytes-ct-eq, ascii-lower-byte, bytes-xor, bytes-u16-be, bytes-u24-be, bytes-u32-be, word64, make-word64, word64-hi, word64-lo, word64-be, u16-be-at, u24-be-at, decimal-to-le32, le32-decimal, u32, zero-bytes, tls-cipher-key-len, tls-cipher-hash-len, tls-hash, tls-th, tls-hmac, tls-traffic-key, tls-traffic-iv, tls-key-cipher, hkdf-extract-impl, hkdf-expand-impl, hkdf-expand-label-impl, derive-secret-impl, zero-key, hkdf-extract-h, hkdf-expand-label-h, derive-secret-h, sha384-impl, hmac-sha384-impl, tls13-derive-hs-secrets, tls13-derive-app-secrets, tls13-finished-verify, word64-add, sha512-impl, ed-expand-secret, ed-hash-to-scalar, p256-decode-public, ecdsa-p256-verify-impl, p256-scalar-ok, ecdsa-p256-public-key-impl, ecdsa-p256-sign-impl, mgf1-h, mgf1-sha256, rsa-pss-sha256-verify-impl, rsa-pkcs1-sha256-verify-impl, der-wrap, der-seq, der-bitstring, ed25519-oid, p256point
 
   /** Accumulate differences in four lanes where possible; the trip count depends only on length. */
   // local
@@ -709,20 +709,47 @@ export namespace acr_tls_crypto {
     return null;
   }
 
-  /** Expand MGF1-SHA256 blocks until exactly mask-len bytes have been produced. */
+  /** Expand RFC 8017 MGF1 blocks (hl=32 SHA-256 or hl=48 SHA-384) into an exact-sized affine strbuf (zero sub interning). */
   // local
-  function mgf1Loop(seed: string, maskLen: bigint, counter: bigint, acc: string): string {
-    if ((al_len(acc) >= maskLen)) {
-      return al_sub(acc, 0n, maskLen);
+  /** @unique sb: !strbuf */
+  function mgf1Loop(hl: bigint, seed: string, maskLen: bigint, done: bigint, counter: bigint, sb: Strbuf): string {
+    if ((done >= maskLen)) {
+      return strbufToStr(sb);
     } else {
-      return mgf1Loop(seed, maskLen, al_wrap((counter + 1n)), (acc + sha256((seed + bytesU32Be(counter)))));
+      const mb: Strbuf = strbufNew(al_wrap((al_len(seed) + 4n))); // !unique
+      const mb_2: Strbuf = strbufPushStrBang(mb, seed); // !unique
+      const mb_3: Strbuf = strbufPushByteBang(mb_2, ((counter >> 24n) & 255n)); // !unique
+      const mb_4: Strbuf = strbufPushByteBang(mb_3, ((counter >> 16n) & 255n)); // !unique
+      const mb_5: Strbuf = strbufPushByteBang(mb_4, ((counter >> 8n) & 255n)); // !unique
+      const mb_6: Strbuf = strbufPushByteBang(mb_5, (counter & 255n)); // !unique
+      const block = tlsHash(hl, strbufToStr(mb_6));
+      const rem = al_wrap((maskLen - done));
+      if ((rem >= hl)) {
+        const sb1: Strbuf = strbufPushStrBang(sb, block); // !unique
+        return mgf1Loop(hl, seed, maskLen, al_wrap((done + hl)), al_wrap((counter + 1n)), sb1);
+      } else {
+        const sb1: Strbuf = strbufPushSliceBang(sb, block, 0n, rem); // !unique
+        return strbufToStr(sb1);
+      }
+    }
+  }
+
+  /** RFC 8017 MGF1 using SHA-256 (hl=32) or SHA-384 (hl=48) with exact pre-sized strbuf output. */
+  export function mgf1H(hl: bigint, seed: string, maskLen: bigint): string {
+    if ((!((hl === 32n) || (hl === 48n)))) {
+      throw new Error("Invalid MGF1 hash length");
+    } else if (((maskLen < 0n) || (maskLen > al_wrap((4294967296n * hl))))) {
+      throw new Error("Invalid MGF1 mask length");
+    } else if ((maskLen === 0n)) {
+      return "";
+    } else {
+      return mgf1Loop(hl, seed, maskLen, 0n, 0n, strbufNew(maskLen));
     }
   }
 
   /** MGF1 with SHA-256. */
-  // local
-  function mgf1Sha256(seed: string, maskLen: bigint): string {
-    return mgf1Loop(seed, maskLen, 0n, "");
+  export function mgf1Sha256(seed: string, maskLen: bigint): string {
+    return mgf1H(32n, seed, maskLen);
   }
 
   /** Require a run of zero bytes followed by the PSS 0x01 delimiter. */

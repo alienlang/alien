@@ -596,6 +596,80 @@
               (chk "c4-drain-clean-normal-exit-on-zero-with-h2-open" exited-clean)
               (chk "c4-drain-fast-under-2500ms" (fx< drain-ms 2500))))))))
 
+;; Drive tls-head-scan-chunk over an explicit chunk list, returning (hend . flattened-full) or (-1 . "").
+(def- scan-chunks-loop ((cs (list str)) (tail str) (tot i64) (acc (list str))) -> (pair i64 str)
+  (if (null cs)
+    (cons -1 "")
+    (let* ((c (car cs))
+           (sc (tsplit/tls-head-scan-chunk tail c tot))
+           (hend (car sc))
+           (acc1 (cons c acc)))
+      (if (fx>= hend 0)
+        (cons hend (bytes-concat (reverse acc1)))
+        (scan-chunks-loop (cdr cs) (cdr sc) (fx+ tot (len c)) acc1)))))
+
+;; Split s into 1-byte chunks for worst-case fragmented TLS header scanning.
+(def- split-1byte ((s str) (i i64) (acc (list str))) -> (list str)
+  (if (fx>= i (len s)) (reverse acc) (split-1byte s (fx+ i 1) (cons (sub s i (fx+ i 1)) acc))))
+
+;; Repeat string s n times via reversed list + bytes-concat.
+(def- rep-str-tls ((s str) (n i64) (acc (list str))) -> str
+  (if (fx<= n 0) (bytes-concat acc) (rep-str-tls s (fx- n 1) (cons s acc))))
+
+;; Write a list of fragmented TLS records sequentially over conn, returning updated TLSConnection or nil.
+(def- write-tls-chunks ((conn tls/TLSConnection) (cs (list str))) -> (? tls/TLSConnection) !io
+  (if (null cs) conn
+    (let ((c1 (tls/acr-tls-write conn (car cs))))
+      (if (null c1) nil (write-tls-chunks c1 (cdr cs))))))
+
+;; Regression P2-CR8: verify zero-copy tls-head-scan-chunk across all delimiter splits, 1-byte fragmentation,
+;; and live fragmented HTTPS/1.1 requests split mid-CRLFCRLF.
+(def- test-tls-read-head-fragmented () -> bool (!io !fs-ro !actors !try)
+  (let* ((r0 (scan-chunks-loop (list "GET / HTTP/1.1\r\n\r\nBODY") "" 0 nil))
+         (r1 (scan-chunks-loop (list "GET / HTTP/1.1\r" "\n\r\nBODY") "" 0 nil))
+         (r2 (scan-chunks-loop (list "GET / HTTP/1.1\r\n" "\r\nBODY") "" 0 nil))
+         (r3 (scan-chunks-loop (list "GET / HTTP/1.1\r\n\r" "\nBODY") "" 0 nil))
+         (r4 (scan-chunks-loop (list "A" "B" "\r" "\n" "\r" "\n" "Z") "" 0 nil))
+         (big-hdr (cat "GET / HTTP/1.1\r\nHost: localhost\r\nX-Pad: " (rep-str-tls "x" 2000 nil) "\r\n\r\nOK"))
+         (r-big (scan-chunks-loop (split-1byte big-hdr 0 nil) "" 0 nil))
+         (want-big (fx- (len big-hdr) 6))
+         (r-multi-kb (scan-chunks-loop (list (cat (rep-str-tls "a" 4095 nil) "\r") (cat "\n\r\n" (rep-str-tls "b" 4096 nil))) "" 0 nil))
+         (ok-pure (and (chk "p2-cr8 split 0+4" (and (fx= (car r0) 14) (equal (cdr r0) "GET / HTTP/1.1\r\n\r\nBODY")))
+                       (chk "p2-cr8 split 1+3" (and (fx= (car r1) 14) (equal (cdr r1) "GET / HTTP/1.1\r\n\r\nBODY")))
+                       (chk "p2-cr8 split 2+2" (and (fx= (car r2) 14) (equal (cdr r2) "GET / HTTP/1.1\r\n\r\nBODY")))
+                       (chk "p2-cr8 split 3+1" (and (fx= (car r3) 14) (equal (cdr r3) "GET / HTTP/1.1\r\n\r\nBODY")))
+                       (chk "p2-cr8 1-byte boundary" (and (fx= (car r4) 2) (equal (cdr r4) "AB\r\n\r\n")))
+                       (chk "p2-cr8 2KB 1-byte chunks" (and (fx= (car r-big) want-big) (equal (cdr r-big) (sub big-hdr 0 (fx+ want-big 4)))))
+                       (chk "p2-cr8 4KB bridge split" (fx= (car r-multi-kb) 4095)))))
+    (if (not ok-pure)
+      nil
+      (let* ((ck (tls/acr-tls-self-signed-cert))
+             (cert (car ck))
+             (key (cdr ck))
+             (pub0 (tls/acr-tls-cert-pubkey cert))
+             (pub (if (null pub0) "" pub0))
+             (ts-r (tsplit/tls-web-server-start 0 1 cert key
+                     (lambda ((req wt/WebReq) (_env wt/ReqEnv)) -> wt/WebResp
+                       (wt/resp-text 200 (cat "frag:" (wt/webreq-path req)))))))
+        (match ts-r
+          ((res/Err _) (chk "p2-cr8-live-start" nil))
+          ((res/Ok ts)
+            (let* ((p (tsplit/tls-web-server-port ts))
+                   (c0 (tls/acr-tls-connect-opts "127.0.0.1" p "localhost" (map 'pin pub 'alpn "http/1.1")))
+                   (frags (list "GET /fr" "ag-ok HTTP/1.1\r" "\nHost: local" "host\r\nConnection: clo" "se\r\n\r" "\n"))
+                   (c1 (if (null c0) nil (write-tls-chunks c0 frags)))
+                   (rd (if (null c1) nil (tls/acr-tls-read c1 5000)))
+                   (_cl
+                     (cond
+                       ((not (null rd)) (tls/acr-tls-close (car rd)))
+                       ((not (null c1)) (tls/acr-tls-close c1))
+                       (t nil)))
+                   (_st (tsplit/tls-web-server-stop-deadline ts (fx+ (net/acr-monotonic-ns) 5000000000))))
+              (chk "p2-cr8-live-fragmented-tls-h1"
+                (and (not (null rd)) (stringp (cdr rd))
+                     (fx>= (string-find (cdr rd) "200 OK" 0) 0)
+                     (fx>= (string-find (cdr rd) "frag:/frag-ok" 0) 0))))))))))
+
 (def main () -> i64 (!io !fs-ro !actors !try)
   (if (and (test-qpack-huff)
            (test-http1-live)
@@ -603,6 +677,7 @@
            (test-data-pool-and-ka-memo)
            (test-datapool-si-lease-insert)
            (test-tls-alpn-live)
+           (test-tls-read-head-fragmented)
            (test-tls-shutdown-drain-o1)
            (test-alnr-live)
            (test-admission-lease-cdc)
