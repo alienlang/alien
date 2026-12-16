@@ -195,7 +195,7 @@ private func xaAirRtFullMergedFormsForOpt(_ target: Any?, _ lazyP: Any?) -> Any?
             (lazyP != nil ? xaAirRtW2pRoutinesLazy() : xaAirRtW2pRoutines()),
             (lazyP != nil ? xaAirRtPalRoutinesLazy() : xaAirRtPalRoutines()),
             xaAirRtPalFfiBmi2Nonx64Stubs(),
-            xaAirRtPalWinRoutines()
+            (lazyP != nil ? xaAirRtPalWinRoutinesLazy() : xaAirRtPalWinRoutines())
         ]
         let dlist = xaAirRtFlattenData(dataList, nil)
         let routines = xaAirRtMergeRoutineGroups(routineLists, nil)

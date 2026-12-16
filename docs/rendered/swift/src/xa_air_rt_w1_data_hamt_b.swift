@@ -5940,11 +5940,11 @@ private func xaAirRtW1dMapTailRaw() -> Any? {
     )
 }
 
-/// Internal helper assembling HAMT map routines with caller-supplied tail (eager or lazy).
-private func xaAirRtW1dMapRoutinesWith(_ tailRs: Any?) -> Any? {
+/// Internal helper assembling HAMT map routines with caller-supplied hamt-a and tail (eager or lazy).
+private func xaAirRtW1dMapRoutinesWith(_ hamtARs: Any?, _ tailRs: Any?) -> Any? {
     return xaAirRtW1dConcat(
         [
-            xaAirRtW1dHamtARoutines(),
+            hamtARs,
             xaAirRtW1dHamtExpand(
                 [
                     xaAirRtW1dHamtP17(),
@@ -5965,11 +5965,17 @@ private func xaAirRtW1dMapRoutinesWith(_ tailRs: Any?) -> Any? {
 
 /// Returns Wave 1 Data persistent 32-way HAMT map routines (eagerly expanded).
 func xaAirRtW1dMapRoutines() -> Any? {
-    return xaAirRtW1dMapRoutinesWith(xaAirRtW1nExpandList(xaAirRtW1dMapTailRaw(), nil, xaAirRtW1nStmpl(), nil))
+    return xaAirRtW1dMapRoutinesWith(
+        xaAirRtW1dHamtARoutines(),
+        xaAirRtW1nExpandList(xaAirRtW1dMapTailRaw(), nil, xaAirRtW1nStmpl(), nil)
+    )
 }
 
-/// Lazy HAMT map routines keeping compacted tail bodies unexpanded until reachable.
+/// Lazy HAMT map routines keeping compacted hamt-a and tail bodies unexpanded until reachable.
 func xaAirRtW1dMapRoutinesLazy() -> Any? {
-    return xaAirRtW1dMapRoutinesWith(xaAirRtW1nLazyList(xaAirRtW1dMapTailRaw(), "w2p", nil, nil))
+    return xaAirRtW1dMapRoutinesWith(
+        xaAirRtW1dHamtARoutinesLazy(),
+        xaAirRtW1nLazyList(xaAirRtW1dMapTailRaw(), "w2p", nil, nil)
+    )
 }
 

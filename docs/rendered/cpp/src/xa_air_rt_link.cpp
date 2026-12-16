@@ -690,7 +690,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       al_if(al_truthy(lazy_p), [&]() { return xa_air_rt_w2p_routines_lazy(); }, [&]() { return xa_air_rt_w2p_routines(); }),
       al_if(al_truthy(lazy_p), [&]() { return xa_air_rt_pal_routines_lazy(); }, [&]() { return xa_air_rt_pal_routines(); }),
       xa_air_rt_pal_ffi_bmi2_nonx64_stubs(),
-      xa_air_rt_pal_win_routines()
+      al_if(al_truthy(lazy_p), [&]() { return xa_air_rt_pal_win_routines_lazy(); }, [&]() { return xa_air_rt_pal_win_routines(); })
     );
     const auto dlist = xa_air_rt_flatten_data(data_list, nullptr);
     const auto routines = xa_air_rt_merge_routine_groups(routine_lists, nullptr);

@@ -246,7 +246,11 @@ fn xa_air_rt_full_merged_forms_for_opt(target: Val, lazy_p: Val) -> Val {
             (if al_truthy(&(lazy_p)) { xa_air_rt_w2p_routines_lazy() } else { xa_air_rt_w2p_routines() }),
             (if al_truthy(&(lazy_p)) { xa_air_rt_pal_routines_lazy() } else { xa_air_rt_pal_routines() }),
             xa_air_rt_pal_ffi_bmi2_nonx64_stubs(),
-            xa_air_rt_pal_win_routines()
+            if al_truthy(&(lazy_p)) {
+                xa_air_rt_pal_win_routines_lazy()
+            } else {
+                xa_air_rt_pal_win_routines()
+            }
         ];
         let dlist = xa_air_rt_flatten_data(data_list, None);
         let routines = xa_air_rt_merge_routine_groups(routine_lists, None);
