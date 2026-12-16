@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 23 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 27 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -166,6 +166,8 @@ struct AlPair {
   operator std::pair<A, B>() const { return {static_cast<A>(head), static_cast<B>(tail)}; }
 };
 
+using AlMap = std::unordered_map<AlVal, AlVal>;
+
 inline AlSym al_sym(std::string s) { return AlSym{std::move(s)}; }
 template <typename... Args> inline AlVal sexp(Args&&...) { return {}; }
 template <typename T> using al_list_decay_t = std::conditional_t<std::is_same_v<std::decay_t<T>, const char*>, std::string, std::decay_t<T>>;
@@ -272,6 +274,16 @@ template <typename C, typename I> inline auto al_at(const C& c, const I& idx) {
   } else { (void)c; (void)raw; return AlVal{}; }
 }
 template <typename C, typename I> inline auto al_nth(const C& c, const I& i) { return al_at(c, i); }
+template <typename M, typename K> inline auto al_get(const M& m, const K& k) {
+  using DM = std::decay_t<M>;
+  if constexpr (requires { typename DM::key_type; typename DM::mapped_type; }) {
+    auto it = m.find(static_cast<typename DM::key_type>(k));
+    return it != m.end() ? it->second : typename DM::mapped_type{};
+  } else if constexpr (std::is_same_v<DM, AlVal>) {
+    if (const auto* mp = m.template try_as<std::unordered_map<AlVal, AlVal>>()) return al_get(*mp, k);
+    return AlVal{};
+  } else { (void)m; (void)k; return AlVal{}; }
+}
 template <typename C> inline auto al_reverse(const C& xs) {
   using D = std::decay_t<C>;
   if constexpr (requires { xs.rbegin(); xs.rend(); } && !std::is_same_v<D, std::string>) return D(xs.rbegin(), xs.rend());
@@ -14330,34 +14342,139 @@ template <typename C> inline auto al_reverse(const C& xs) {
   );
 }
 
-/// Internal helper assembling HAMT map routines with caller-supplied hamt-a and tail (eager or lazy).
+/// Exact ABI header map `{tmpl-sym -> (params rets attrs)}` for HAMT-B lazy shells.
 // local
-[[nodiscard]] AlVal xa_air_rt_w1d_map_routines_with(auto hamt_a_rs, auto tail_rs) {
-  return xa_air_rt_w1d_concat(
-    al_list(
-      hamt_a_rs,
-      xa_air_rt_w1d_hamt_expand(
-        al_list(
-          xa_air_rt_w1d_hamt_p17(),
-          xa_air_rt_w1d_hamt_p18(),
-          xa_air_rt_w1d_hamt_p19(),
-          xa_air_rt_w1d_hamt_p20(),
-          xa_air_rt_w1d_hamt_p21(),
-          xa_air_rt_w1d_hamt_p22()
+[[nodiscard]] AlVal xa_air_rt_w1d_hamt_b_hdr_map() {
+  return xa_air_rt_w1n_index_tmpls(
+    sexp(
+      sexp(
+        al_sym("split"),
+        sexp(
+          sexp(al_sym("m"), al_sym("val")),
+          sexp(al_sym("k"), al_sym("val")),
+          sexp(al_sym("v"), al_sym("val")),
+          sexp(al_sym("h"), al_sym("i64")),
+          sexp(al_sym("sflag"), al_sym("i64"))
         ),
-        nullptr,
-        xa_air_rt_w1d_hamt_tmpls(),
-        nullptr
+        sexp(al_sym("val")),
+        sexp(al_sym("attrs"), al_sym("noguard"))
       ),
-      tail_rs
-    )
+      sexp(
+        al_sym("leaf"),
+        sexp(
+          al_sym("app-ev"),
+          sexp(al_sym("m"), al_sym("val")),
+          sexp(al_sym("k"), al_sym("val")),
+          sexp(al_sym("v"), al_sym("val")),
+          sexp(al_sym("h"), al_sym("i64")),
+          sexp(al_sym("sflag"), al_sym("i64"))
+        ),
+        sexp(al_sym("val")),
+        sexp(al_sym("attrs"), al_sym("noguard"))
+      ),
+      sexp(
+        al_sym("lvl2"),
+        sexp(
+          sexp(al_sym("m"), al_sym("val")),
+          sexp(al_sym("k"), al_sym("val")),
+          sexp(al_sym("v"), al_sym("val")),
+          sexp(al_sym("h"), al_sym("i64")),
+          sexp(al_sym("r_slot"), al_sym("i64"))
+        ),
+        sexp(al_sym("val")),
+        sexp(al_sym("attrs"), al_sym("noguard"))
+      ),
+      sexp(
+        al_sym("fbip"),
+        sexp(
+          sexp(al_sym("m"), al_sym("val")),
+          sexp(al_sym("k"), al_sym("val")),
+          sexp(al_sym("v"), al_sym("val")),
+          sexp(al_sym("h"), al_sym("i64")),
+          sexp(al_sym("r_slot"), al_sym("i64"))
+        ),
+        sexp(al_sym("val")),
+        sexp(al_sym("attrs"), al_sym("noguard"))
+      ),
+      sexp(
+        al_sym("mid"),
+        sexp(
+          sexp(al_sym("m"), al_sym("val")),
+          sexp(al_sym("k"), al_sym("val")),
+          sexp(al_sym("v"), al_sym("val")),
+          sexp(al_sym("slen"), al_sym("i64"))
+        ),
+        sexp(al_sym("val")),
+        sexp(al_sym("attrs"), al_sym("noguard"))
+      ),
+      sexp(
+        al_sym("upd"),
+        sexp(
+          al_sym("app-p3"),
+          sexp(al_sym("m"), al_sym("val")),
+          sexp(al_sym("k"), al_sym("val")),
+          sexp(al_sym("v"), al_sym("val"))
+        ),
+        sexp(al_sym("val")),
+        sexp(al_sym("attrs"), al_sym("noguard"))
+      )
+    ),
+    AlMap{}
   );
+}
+
+/// Public indexed template map for lazy HAMT-B routine expansion (expected O(1) lookup).
+[[nodiscard]] AlVal xa_air_rt_w1d_hamt_b_tmpls() {
+  return xa_air_rt_w1n_index_tmpls(xa_air_rt_w1d_hamt_tmpls(), AlMap{});
+}
+
+/// Public helper expanding a single HAMT-B template item on demand (expected O(1) map lookup).
+[[nodiscard]] AlVal xa_air_rt_w1d_hamt_b_expand_one(auto it, auto tmpls_m) {
+  if (al_eq(al_nth(int64_t{3}, it), al_sym("->"))) {
+    return it;
+  } else {
+    const auto e = al_get(tmpls_m, al_nth(int64_t{2}, it));
+    if (al_is_null(e)) {
+      throw std::runtime_error(al_str("xa-air-rt-w1d-hamt-find: unknown template"));
+    }
+    return al_head(xa_air_rt_sub_rows(
+      al_nth(int64_t{2}, e),
+      al_nth(int64_t{1}, e),
+      al_list(al_cons(al_nth(int64_t{1}, it), al_tail(al_tail(al_tail(it))))),
+      nullptr
+    ));
+  }
+}
+
+/// Raw HAMT-B template part list (parts 17..22).
+// local
+[[nodiscard]] AlVal xa_air_rt_w1d_hamt_b_parts() {
+  return al_list(
+    xa_air_rt_w1d_hamt_p17(),
+    xa_air_rt_w1d_hamt_p18(),
+    xa_air_rt_w1d_hamt_p19(),
+    xa_air_rt_w1d_hamt_p20(),
+    xa_air_rt_w1d_hamt_p21(),
+    xa_air_rt_w1d_hamt_p22()
+  );
+}
+
+/// Internal helper assembling HAMT map routines with caller-supplied hamt-a, mid, and tail (eager or lazy).
+// local
+[[nodiscard]] AlVal xa_air_rt_w1d_map_routines_with(auto hamt_a_rs, auto mid_rs, auto tail_rs) {
+  return xa_air_rt_w1d_concat(al_list(hamt_a_rs, mid_rs, tail_rs));
 }
 
 /// Returns Wave 1 Data persistent 32-way HAMT map routines (eagerly expanded).
 [[nodiscard]] AlVal xa_air_rt_w1d_map_routines() {
   return xa_air_rt_w1d_map_routines_with(
     xa_air_rt_w1d_hamt_a_routines(),
+    xa_air_rt_w1d_hamt_expand(
+      xa_air_rt_w1d_hamt_b_parts(),
+      nullptr,
+      xa_air_rt_w1d_hamt_tmpls(),
+      nullptr
+    ),
     xa_air_rt_w1n_expand_list(
       xa_air_rt_w1d_map_tail_raw(),
       nullptr,
@@ -14367,10 +14484,17 @@ template <typename C> inline auto al_reverse(const C& xs) {
   );
 }
 
-/// Lazy HAMT map routines keeping compacted hamt-a and tail bodies unexpanded until reachable.
+/// Lazy HAMT map routines keeping hamt-a, hamt-b template parts, and tail bodies unexpanded until reachable.
 [[nodiscard]] AlVal xa_air_rt_w1d_map_routines_lazy() {
   return xa_air_rt_w1d_map_routines_with(
     xa_air_rt_w1d_hamt_a_routines_lazy(),
+    xa_air_rt_w1n_lazy_tmpl_parts(
+      xa_air_rt_w1d_hamt_b_parts(),
+      nullptr,
+      al_sym("hamt-b"),
+      xa_air_rt_w1d_hamt_b_hdr_map(),
+      nullptr
+    ),
     xa_air_rt_w1n_lazy_list(xa_air_rt_w1d_map_tail_raw(), al_sym("w2p"), nullptr, nullptr)
   );
 }

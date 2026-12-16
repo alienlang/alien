@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 23 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 27 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -25,6 +25,7 @@ func alEq(a, b any) (eq bool) {
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 
 // Static quoted HAMT AIR routine template table expanded by xa-air-rt-w1d-hamt-expand.
 // local
@@ -12004,42 +12005,144 @@ func xaAirRtW1dMapTailRaw() any {
 	)
 }
 
-// Internal helper assembling HAMT map routines with caller-supplied hamt-a and tail (eager or lazy).
+// Exact ABI header map `{tmpl-sym -> (params rets attrs)}` for HAMT-B lazy shells.
 // local
-func xaAirRtW1dMapRoutinesWith(hamtARs any, tailRs any) any {
-	return xaAirRtW1dConcat(
+func xaAirRtW1dHamtBHdrMap() any {
+	return xaAirRtW1nIndexTmpls(
 		[]any{
-			hamtARs,
-			xaAirRtW1dHamtExpand(
+			[]any{
+				alSym("split"),
 				[]any{
-					xaAirRtW1dHamtP17(),
-					xaAirRtW1dHamtP18(),
-					xaAirRtW1dHamtP19(),
-					xaAirRtW1dHamtP20(),
-					xaAirRtW1dHamtP21(),
-					xaAirRtW1dHamtP22(),
+					[]any{alSym("m"), alSym("val")},
+					[]any{alSym("k"), alSym("val")},
+					[]any{alSym("v"), alSym("val")},
+					[]any{alSym("h"), alSym("i64")},
+					[]any{alSym("sflag"), alSym("i64")},
 				},
-				nil,
-				xaAirRtW1dHamtTmpls(),
-				nil,
-			),
-			tailRs,
+				[]any{alSym("val")},
+				[]any{alSym("attrs"), alSym("noguard")},
+			},
+			[]any{
+				alSym("leaf"),
+				[]any{
+					alSym("app-ev"),
+					[]any{alSym("m"), alSym("val")},
+					[]any{alSym("k"), alSym("val")},
+					[]any{alSym("v"), alSym("val")},
+					[]any{alSym("h"), alSym("i64")},
+					[]any{alSym("sflag"), alSym("i64")},
+				},
+				[]any{alSym("val")},
+				[]any{alSym("attrs"), alSym("noguard")},
+			},
+			[]any{
+				alSym("lvl2"),
+				[]any{
+					[]any{alSym("m"), alSym("val")},
+					[]any{alSym("k"), alSym("val")},
+					[]any{alSym("v"), alSym("val")},
+					[]any{alSym("h"), alSym("i64")},
+					[]any{alSym("r_slot"), alSym("i64")},
+				},
+				[]any{alSym("val")},
+				[]any{alSym("attrs"), alSym("noguard")},
+			},
+			[]any{
+				alSym("fbip"),
+				[]any{
+					[]any{alSym("m"), alSym("val")},
+					[]any{alSym("k"), alSym("val")},
+					[]any{alSym("v"), alSym("val")},
+					[]any{alSym("h"), alSym("i64")},
+					[]any{alSym("r_slot"), alSym("i64")},
+				},
+				[]any{alSym("val")},
+				[]any{alSym("attrs"), alSym("noguard")},
+			},
+			[]any{
+				alSym("mid"),
+				[]any{
+					[]any{alSym("m"), alSym("val")},
+					[]any{alSym("k"), alSym("val")},
+					[]any{alSym("v"), alSym("val")},
+					[]any{alSym("slen"), alSym("i64")},
+				},
+				[]any{alSym("val")},
+				[]any{alSym("attrs"), alSym("noguard")},
+			},
+			[]any{
+				alSym("upd"),
+				[]any{
+					alSym("app-p3"),
+					[]any{alSym("m"), alSym("val")},
+					[]any{alSym("k"), alSym("val")},
+					[]any{alSym("v"), alSym("val")},
+				},
+				[]any{alSym("val")},
+				[]any{alSym("attrs"), alSym("noguard")},
+			},
 		},
+		map[any]any{},
 	)
+}
+
+// Public indexed template map for lazy HAMT-B routine expansion (expected O(1) lookup).
+func xaAirRtW1dHamtBTmpls() any {
+	return xaAirRtW1nIndexTmpls(xaAirRtW1dHamtTmpls(), map[any]any{})
+}
+
+// Public helper expanding a single HAMT-B template item on demand (expected O(1) map lookup).
+func xaAirRtW1dHamtBExpandOne(it any, tmplsM any) any {
+	if alEq(nth(3, it), alSym("->")) {
+		return it
+	} else {
+		e := alGet(tmplsM, nth(2, it))
+		if (e == nil) {
+			panic("xa-air-rt-w1d-hamt-find: unknown template")
+		}
+		return alHead(xaAirRtSubRows(nth(2, e), nth(1, e), []any{alCons(nth(1, it), alTail(alTail(alTail(it))))}, nil))
+	}
+}
+
+// Raw HAMT-B template part list (parts 17..22).
+// local
+func xaAirRtW1dHamtBParts() any {
+	return []any{
+		xaAirRtW1dHamtP17(),
+		xaAirRtW1dHamtP18(),
+		xaAirRtW1dHamtP19(),
+		xaAirRtW1dHamtP20(),
+		xaAirRtW1dHamtP21(),
+		xaAirRtW1dHamtP22(),
+	}
+}
+
+// Internal helper assembling HAMT map routines with caller-supplied hamt-a, mid, and tail (eager or lazy).
+// local
+func xaAirRtW1dMapRoutinesWith(hamtARs any, midRs any, tailRs any) any {
+	return xaAirRtW1dConcat([]any{hamtARs, midRs, tailRs})
 }
 
 // Returns Wave 1 Data persistent 32-way HAMT map routines (eagerly expanded).
 func xaAirRtW1dMapRoutines() any {
 	return xaAirRtW1dMapRoutinesWith(
 		xaAirRtW1dHamtARoutines(),
+		xaAirRtW1dHamtExpand(xaAirRtW1dHamtBParts(), nil, xaAirRtW1dHamtTmpls(), nil),
 		xaAirRtW1nExpandList(xaAirRtW1dMapTailRaw(), nil, xaAirRtW1nStmpl(), nil),
 	)
 }
 
-// Lazy HAMT map routines keeping compacted hamt-a and tail bodies unexpanded until reachable.
+// Lazy HAMT map routines keeping hamt-a, hamt-b template parts, and tail bodies unexpanded until reachable.
 func xaAirRtW1dMapRoutinesLazy() any {
 	return xaAirRtW1dMapRoutinesWith(
 		xaAirRtW1dHamtARoutinesLazy(),
+		xaAirRtW1nLazyTmplParts(
+			xaAirRtW1dHamtBParts(),
+			nil,
+			alSym("hamt-b"),
+			xaAirRtW1dHamtBHdrMap(),
+			nil,
+		),
 		xaAirRtW1nLazyList(xaAirRtW1dMapTailRaw(), alSym("w2p"), nil, nil),
 	)
 }

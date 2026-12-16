@@ -1940,30 +1940,52 @@
       (xa-air-rt-w1d-hamt-part-34)
       (xa-air-rt-w1d-hamt-part-35))))
 
-;; Internal helper assembling HAMT map routines with caller-supplied hamt-a and tail (eager or lazy).
-(def- xa-air-rt-w1d-map-routines-with (hamt-a-rs tail-rs)
-  (xa-air-rt-w1d-concat
-    (list
-      hamt-a-rs
-      (xa-air-rt-w1d-hamt-expand
-        (list
-          (xa-air-rt-w1d-hamt-p17)
-          (xa-air-rt-w1d-hamt-p18)
-          (xa-air-rt-w1d-hamt-p19)
-          (xa-air-rt-w1d-hamt-p20)
-          (xa-air-rt-w1d-hamt-p21)
-          (xa-air-rt-w1d-hamt-p22))
-        nil
-        (xa-air-rt-w1d-hamt-tmpls)
-        nil)
-      tail-rs)))
+;; Exact ABI header map `{tmpl-sym -> (params rets attrs)}` for HAMT-B lazy shells.
+(def- xa-air-rt-w1d-hamt-b-hdr-map ()
+  (xa-air-rt-w1n-index-tmpls
+    '((split ((m val) (k val) (v val) (h i64) (sflag i64)) (val) (attrs noguard))
+      (leaf (app-ev (m val) (k val) (v val) (h i64) (sflag i64)) (val) (attrs noguard))
+      (lvl2 ((m val) (k val) (v val) (h i64) (r_slot i64)) (val) (attrs noguard))
+      (fbip ((m val) (k val) (v val) (h i64) (r_slot i64)) (val) (attrs noguard))
+      (mid ((m val) (k val) (v val) (slen i64)) (val) (attrs noguard))
+      (upd (app-p3 (m val) (k val) (v val)) (val) (attrs noguard)))
+    (map)))
+
+;; Public indexed template map for lazy HAMT-B routine expansion (expected O(1) lookup).
+(def xa-air-rt-w1d-hamt-b-tmpls ()
+  (xa-air-rt-w1n-index-tmpls (xa-air-rt-w1d-hamt-tmpls) (map)))
+
+;; Public helper expanding a single HAMT-B template item on demand (expected O(1) map lookup).
+(def xa-air-rt-w1d-hamt-b-expand-one (it tmpls-m)
+  (if (eq (nth 3 it) '->)
+    it
+    (let ((e (get tmpls-m (nth 2 it))))
+      (if (null e) (error "xa-air-rt-w1d-hamt-find: unknown template"))
+      (car (xa-air-rt-sub-rows (nth 2 e) (nth 1 e)
+             (list (cons (nth 1 it) (cdr (cdr (cdr it))))) nil)))))
+
+;; Raw HAMT-B template part list (parts 17..22).
+(def- xa-air-rt-w1d-hamt-b-parts ()
+  (list
+    (xa-air-rt-w1d-hamt-p17)
+    (xa-air-rt-w1d-hamt-p18)
+    (xa-air-rt-w1d-hamt-p19)
+    (xa-air-rt-w1d-hamt-p20)
+    (xa-air-rt-w1d-hamt-p21)
+    (xa-air-rt-w1d-hamt-p22)))
+
+;; Internal helper assembling HAMT map routines with caller-supplied hamt-a, mid, and tail (eager or lazy).
+(def- xa-air-rt-w1d-map-routines-with (hamt-a-rs mid-rs tail-rs)
+  (xa-air-rt-w1d-concat (list hamt-a-rs mid-rs tail-rs)))
 
 ;; Returns Wave 1 Data persistent 32-way HAMT map routines (eagerly expanded).
 (def xa-air-rt-w1d-map-routines ()
   (xa-air-rt-w1d-map-routines-with (xa-air-rt-w1d-hamt-a-routines)
+    (xa-air-rt-w1d-hamt-expand (xa-air-rt-w1d-hamt-b-parts) nil (xa-air-rt-w1d-hamt-tmpls) nil)
     (xa-air-rt-w1n-expand-list (xa-air-rt-w1d-map-tail-raw) nil (xa-air-rt-w1n-stmpl) nil)))
 
-;; Lazy HAMT map routines keeping compacted hamt-a and tail bodies unexpanded until reachable.
+;; Lazy HAMT map routines keeping hamt-a, hamt-b template parts, and tail bodies unexpanded until reachable.
 (def xa-air-rt-w1d-map-routines-lazy ()
   (xa-air-rt-w1d-map-routines-with (xa-air-rt-w1d-hamt-a-routines-lazy)
+    (xa-air-rt-w1n-lazy-tmpl-parts (xa-air-rt-w1d-hamt-b-parts) nil 'hamt-b (xa-air-rt-w1d-hamt-b-hdr-map) nil)
     (xa-air-rt-w1n-lazy-list (xa-air-rt-w1d-map-tail-raw) 'w2p nil nil)))

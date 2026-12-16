@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 28 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 31 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -166,6 +166,8 @@ struct AlPair {
   operator std::pair<A, B>() const { return {static_cast<A>(head), static_cast<B>(tail)}; }
 };
 
+using AlMap = std::unordered_map<AlVal, AlVal>;
+
 inline AlSym al_sym(std::string s) { return AlSym{std::move(s)}; }
 template <typename... Args> inline AlVal sexp(Args&&...) { return {}; }
 template <typename T> using al_list_decay_t = std::conditional_t<std::is_same_v<std::decay_t<T>, const char*>, std::string, std::decay_t<T>>;
@@ -187,6 +189,21 @@ template <typename T> inline bool al_is_null(const T& x) {
   else { (void)x; return false; }
 }
 template <typename T> inline bool al_truthy(const T& x) { return !al_is_null(x); }
+template <typename F1, typename F2> inline auto al_if(bool c, F1&& a, F2&& b) {
+  using R1 = std::decay_t<std::invoke_result_t<F1>>;
+  using R2 = std::decay_t<std::invoke_result_t<F2>>;
+  if constexpr (std::is_same_v<R1, R2>) {
+    return c ? a() : b();
+  } else if constexpr ((std::is_same_v<R1, std::string> && !std::is_same_v<R2, std::nullptr_t> && std::is_convertible_v<R2, std::string_view>) ||
+                       (std::is_same_v<R2, std::string> && !std::is_same_v<R1, std::nullptr_t> && std::is_convertible_v<R1, std::string_view>)) {
+    return c ? std::string(a()) : std::string(b());
+  } else if constexpr (std::is_integral_v<R1> && !std::is_same_v<R1, bool> &&
+                       std::is_integral_v<R2> && !std::is_same_v<R2, bool>) {
+    return c ? static_cast<int64_t>(a()) : static_cast<int64_t>(b());
+  } else {
+    return c ? AlVal(a()) : AlVal(b());
+  }
+}
 template <typename A, typename B> inline bool al_eq(const A& a, const B& b) {
   using DA = std::decay_t<A>; using DB = std::decay_t<B>;
   if constexpr (std::is_same_v<DA, std::nullptr_t> && std::is_same_v<DB, std::nullptr_t>) { (void)a; (void)b; return true; }
@@ -277,6 +294,16 @@ template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
   if constexpr (requires { a.insert(a.end(), b.begin(), b.end()); }) a.insert(a.end(), b.begin(), b.end());
   else { (void)b; }
   return a;
+}
+template <typename M, typename K> inline auto al_get(const M& m, const K& k) {
+  using DM = std::decay_t<M>;
+  if constexpr (requires { typename DM::key_type; typename DM::mapped_type; }) {
+    auto it = m.find(static_cast<typename DM::key_type>(k));
+    return it != m.end() ? it->second : typename DM::mapped_type{};
+  } else if constexpr (std::is_same_v<DM, AlVal>) {
+    if (const auto* mp = m.template try_as<std::unordered_map<AlVal, AlVal>>()) return al_get(*mp, k);
+    return AlVal{};
+  } else { (void)m; (void)k; return AlVal{}; }
 }
 template <typename C> inline auto al_reverse(const C& xs) {
   using D = std::decay_t<C>;
@@ -11377,6 +11404,142 @@ template <typename C> inline auto al_reverse(const C& xs) {
   );
 }
 
+/// Exact ABI header map `{tmpl-sym -> (params-or-arg0 rets attrs)}` for HAMT-A lazy shells.
+// local
+[[nodiscard]] AlVal xa_air_rt_w1d_hamt_a_hdr_map() {
+  return xa_air_rt_w1n_index_tmpls(
+    sexp(
+      sexp(
+        al_sym("alloc-s"),
+        al_sym("arg0"),
+        sexp(al_sym("val")),
+        sexp(al_sym("attrs"), al_sym("noguard"))
+      ),
+      sexp(
+        al_sym("alloc-f"),
+        al_sym("arg0"),
+        sexp(al_sym("val")),
+        sexp(al_sym("attrs"), al_sym("noguard"))
+      ),
+      sexp(
+        al_sym("str-leaf"),
+        al_sym("arg0"),
+        sexp(al_sym("val")),
+        sexp(al_sym("attrs"), al_sym("noguard"))
+      ),
+      sexp(
+        al_sym("map-str"),
+        sexp(sexp(al_sym("root"), al_sym("val")), sexp(al_sym("k"), al_sym("val"))),
+        sexp(al_sym("val")),
+        sexp(al_sym("attrs"), al_sym("noguard"))
+      ),
+      sexp(
+        al_sym("map-str-sub"),
+        sexp(
+          sexp(al_sym("node"), al_sym("val")),
+          sexp(al_sym("k"), al_sym("val")),
+          sexp(al_sym("h0"), al_sym("i64"))
+        ),
+        sexp(al_sym("val")),
+        sexp(al_sym("attrs"), al_sym("noguard"))
+      ),
+      sexp(
+        al_sym("no-nan"),
+        sexp(sexp(al_sym("hn"), al_sym("val"))),
+        sexp(al_sym("i64")),
+        sexp(al_sym("attrs"), al_sym("noguard"))
+      ),
+      sexp(
+        al_sym("no-nan-sb"),
+        sexp(sexp(al_sym("hn"), al_sym("val"))),
+        sexp(al_sym("i64")),
+        sexp(al_sym("attrs"), al_sym("noguard"))
+      ),
+      sexp(
+        al_sym("hnode-eq"),
+        sexp(
+          sexp(al_sym("hn1"), al_sym("val")),
+          sexp(al_sym("hn2"), al_sym("val")),
+          sexp(al_sym("rem"), al_sym("i64")),
+          sexp(al_sym("slim"), al_sym("i64"))
+        ),
+        sexp(al_sym("i64")),
+        sexp(al_sym("attrs"), al_sym("noguard"))
+      ),
+      sexp(
+        al_sym("hnode-eq-sb"),
+        sexp(
+          sexp(al_sym("hn1"), al_sym("val")),
+          sexp(al_sym("hn2"), al_sym("val")),
+          sexp(al_sym("rem"), al_sym("i64")),
+          sexp(al_sym("slim"), al_sym("i64"))
+        ),
+        sexp(al_sym("i64")),
+        sexp(al_sym("attrs"), al_sym("noguard"))
+      ),
+      sexp(
+        al_sym("map-raw"),
+        sexp(sexp(al_sym("m"), al_sym("val")), sexp(al_sym("k"), al_sym("val"))),
+        sexp(al_sym("val")),
+        sexp(al_sym("attrs"), al_sym("noguard"))
+      ),
+      sexp(
+        al_sym("map-chk"),
+        sexp(sexp(al_sym("m"), al_sym("val")), sexp(al_sym("k"), al_sym("val"))),
+        sexp(al_sym("val")),
+        sexp(al_sym("attrs"), al_sym("noguard"))
+      ),
+      sexp(
+        al_sym("map-sym"),
+        sexp(sexp(al_sym("m"), al_sym("val")), sexp(al_sym("k"), al_sym("val"))),
+        sexp(al_sym("val")),
+        sexp(al_sym("attrs"), al_sym("noguard"))
+      ),
+      sexp(
+        al_sym("map-id-sub"),
+        sexp(
+          sexp(al_sym("node"), al_sym("val")),
+          sexp(al_sym("k"), al_sym("val")),
+          sexp(al_sym("h0"), al_sym("i64"))
+        ),
+        sexp(al_sym("val")),
+        sexp(al_sym("attrs"), al_sym("noguard"))
+      )
+    ),
+    AlMap{}
+  );
+}
+
+/// Public helper building the HAMT-A indexed template context `(list tmpls-map fk fv)` on demand.
+[[nodiscard]] AlVal xa_air_rt_w1d_hamt_a_tmpls_ctx() {
+  const auto fg = xa_air_rt_w1d_hamt_a_frags();
+  const auto fk = al_head(fg);
+  const auto fv = al_list(al_tail(fg));
+  const auto t0 = xa_air_rt_w1d_concat(al_list(xa_air_rt_w1d_hamt_a_tmpls_1(), xa_air_rt_w1d_hamt_a_tmpls_2()));
+  const auto t1 = al_head(xa_air_rt_sub_rows(t0, fk, fv, nullptr));
+  const auto tmpls = al_head(xa_air_rt_sub_rows(t1, fk, fv, nullptr));
+  return al_list(xa_air_rt_w1n_index_tmpls(tmpls, AlMap{}), fk, fv);
+}
+
+/// Public helper expanding a single HAMT-A routine item (expected O(1) template map lookup).
+[[nodiscard]] AlVal xa_air_rt_w1d_hamt_a_expand_one(auto it, auto ctx, auto is_p03) {
+  const auto it1 = al_if(al_truthy(is_p03), [&]() { return al_head(xa_air_rt_sub_rows(it, al_nth(int64_t{1}, ctx), al_nth(int64_t{2}, ctx), nullptr)); }, [&]() { return it; });
+  if (al_eq(al_nth(int64_t{3}, it1), al_sym("->"))) {
+    return it1;
+  } else {
+    const auto e = al_get(al_nth(int64_t{0}, ctx), al_nth(int64_t{2}, it1));
+    if (al_is_null(e)) {
+      throw std::runtime_error(al_str("xa-air-rt-w1d-hamt-a-find: unknown template"));
+    }
+    return al_head(xa_air_rt_sub_rows(
+      al_nth(int64_t{2}, e),
+      al_nth(int64_t{1}, e),
+      al_list(al_cons(al_nth(int64_t{1}, it1), al_tail(al_tail(al_tail(it1))))),
+      nullptr
+    ));
+  }
+}
+
 /// Returns the first half of the Group B persistent HAMT map routine bundle (eagerly expanded).
 [[nodiscard]] AlVal xa_air_rt_w1d_hamt_a_routines() {
   return xa_air_rt_w1d_hamt_a_with(
@@ -11395,11 +11558,42 @@ template <typename C> inline auto al_reverse(const C& xs) {
   );
 }
 
-/// Lazy first half of the Group B persistent HAMT map routine bundle keeping part-01 and part-16 compact until reachable.
+/// Lazy first half of the Group B persistent HAMT map routine bundle keeping all compacted and templated parts lazy.
 [[nodiscard]] AlVal xa_air_rt_w1d_hamt_a_routines_lazy() {
-  return xa_air_rt_w1d_hamt_a_with(
-    xa_air_rt_w1n_lazy_list(xa_air_rt_w1d_hamt_part_01(), al_sym("w2p"), nullptr, nullptr),
-    xa_air_rt_w1n_lazy_list(xa_air_rt_w1d_hamt_part_16(), al_sym("w2p"), nullptr, nullptr)
+  const auto hm = xa_air_rt_w1d_hamt_a_hdr_map();
+  return xa_air_rt_w1d_concat(
+    al_list(
+      xa_air_rt_w1n_lazy_list(xa_air_rt_w1d_hamt_part_01(), al_sym("w2p"), nullptr, nullptr),
+      al_list(xa_air_rt_w1d_hash_d_form(), xa_air_rt_w1d_hash_d_pack_form()),
+      xa_air_rt_w1n_lazy_tmpl_parts(
+        al_list(xa_air_rt_w1d_hamt_part_02()),
+        nullptr,
+        al_sym("hamt-a"),
+        hm,
+        nullptr
+      ),
+      xa_air_rt_w1n_lazy_tmpl_parts(
+        al_list(xa_air_rt_w1d_hamt_part_03()),
+        nullptr,
+        al_sym("hamt-a3"),
+        nullptr,
+        nullptr
+      ),
+      xa_air_rt_w1n_lazy_tmpl_parts(
+        al_list(
+          xa_air_rt_w1d_hamt_part_05(),
+          xa_air_rt_w1d_hamt_part_06(),
+          xa_air_rt_w1d_hamt_part_08(),
+          xa_air_rt_w1d_hamt_part_11(),
+          xa_air_rt_w1d_hamt_part_12()
+        ),
+        nullptr,
+        al_sym("hamt-a"),
+        hm,
+        nullptr
+      ),
+      xa_air_rt_w1n_lazy_list(xa_air_rt_w1d_hamt_part_16(), al_sym("w2p"), nullptr, nullptr)
+    )
   );
 }
 

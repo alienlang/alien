@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 35 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 36 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -11428,6 +11428,11 @@ function xaAirRtW1dBgrpAll() {
       )
     )
   );
+}
+
+/** Raw compacted SIMD f64 mask routines exported to xa-air-rt-w1d-x64-simd-routines-lazy. */
+function xaAirRtW1dSimdMaskF64Raw() {
+  return xaAirRtW1dMgrp1();
 }
 
 /** SIMD f64 mask routines exported to xa-air-rt-w1d-routines. */
