@@ -96,16 +96,16 @@ private func xaAirRtW2pLockG1() -> Any? {
                             ["u>", ["+", "p", 32768], "pend"],
                             [
                                 "let",
-                                [["slab_sz", "i64", 8388608]],
+                                [["hp_i", "i64", 0], ["slab_sz", "i64", 8388608]],
                                 [
                                     "impl",
                                     ["static", ["progn"]],
                                     [
                                         "portable",
                                         [
-                                            "if",
-                                            ["==", ["load", "i64", ["i64->ptr", ["sym-addr", "rt_perm_chunk_head"]], 0], 0],
-                                            ["set!", "slab_sz", 65536]
+                                            "progn",
+                                            ["set!", "hp_i", ["sym-addr", "rt_perm_chunk_head"]],
+                                            ["if", ["==", ["load", "i64", ["i64->ptr", "hp_i"], 0], 0], ["set!", "slab_sz", 65536]]
                                         ]
                                     ]
                                 ],
@@ -130,7 +130,7 @@ private func xaAirRtW2pLockG1() -> Any? {
                                             "portable",
                                             [
                                                 "let",
-                                                [["hp_addr", "ptr", ["i64->ptr", ["sym-addr", "rt_perm_chunk_head"]]]],
+                                                [["hp_addr", "ptr", ["i64->ptr", "hp_i"]]],
                                                 ["$x3", ["i64->ptr", "m"], 0, ["load", "i64", "hp_addr", 0], 8, "slab_sz"],
                                                 ["store", "i64", "hp_addr", 0, "m"]
                                             ],

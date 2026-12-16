@@ -7779,7 +7779,11 @@ template <typename C> inline auto al_reverse(const C& xs) {
                 ),
                 int64_t{0}
               ),
-              sexp(al_sym("u<"), sexp(al_sym("tc-load"), al_sym("nursery-size")), int64_t{1048576}),
+              sexp(
+                al_sym("and"),
+                sexp(al_sym("!="), sexp(al_sym("tc-load"), al_sym("nursery-size")), int64_t{0}),
+                sexp(al_sym("u<"), sexp(al_sym("tc-load"), al_sym("nursery-size")), int64_t{1048576})
+              ),
               sexp(
                 al_sym("u>="),
                 sexp(

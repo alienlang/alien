@@ -4816,7 +4816,11 @@ function xaAirRtW1sSlabPool() {
               [sym("u<"), [sym("-"), sym("sb"), 1n], 2n],
               [sym(">"), [sym("call"), "rt_w1s_max_heap_cap"], 0n],
               [sym("!="), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 122888n]], 0n], 0n],
-              [sym("u<"), [sym("tc-load"), sym("nursery-size")], 1048576n],
+              [
+                sym("and"),
+                [sym("!="), [sym("tc-load"), sym("nursery-size")], 0n],
+                [sym("u<"), [sym("tc-load"), sym("nursery-size")], 1048576n]
+              ],
               [
                 sym("u>="),
                 [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 69704n]], 0n],

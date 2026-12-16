@@ -6489,7 +6489,11 @@ func xaAirRtW1sSlabPool() any {
 								},
 								0,
 							},
-							[]any{alSym("u<"), []any{alSym("tc-load"), alSym("nursery-size")}, 1048576},
+							[]any{
+								alSym("and"),
+								[]any{alSym("!="), []any{alSym("tc-load"), alSym("nursery-size")}, 0},
+								[]any{alSym("u<"), []any{alSym("tc-load"), alSym("nursery-size")}, 1048576},
+							},
 							[]any{
 								alSym("u>="),
 								[]any{

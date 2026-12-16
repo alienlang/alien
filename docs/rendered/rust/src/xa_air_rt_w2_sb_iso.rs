@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 26 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 25 fns, 0 structs | 0 effectful]
 
 /// Compact Wave 2 sandbox guard routines (part 1).
 // local
@@ -987,105 +987,6 @@ fn xa_air_rt_w2s_guard_g_3() -> Val {
     ]
 }
 
-/// Best-effort non-trapping adaptive `--lib` nursery growth (64 KiB -> 256 KiB -> 1 MiB -> 4 MiB).
-// local
-fn xa_air_rt_w2s_lib_grow_nur() -> Val {
-    vec![
-        vec![
-            sym("routine"),
-            "rt_lib_try_grow_nur",
-            vec![vec![sym("tc"), sym("i64")]],
-            sym("->"),
-            None,
-            vec![sym("attrs"), sym("noguard")],
-            vec![
-                sym("if"),
-                vec![
-                    sym("and"),
-                    vec![sym("=="), vec![sym("tc-load"), sym("arena-depth")], 0],
-                    vec![sym("!="), vec![sym("tc-load"), sym("sandbox")], 2],
-                    vec![
-                        sym("!="),
-                        vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 272]], 0],
-                        0
-                    ],
-                    vec![sym("u<"), vec![sym("tc-load"), sym("nursery-size")], 4194304],
-                    vec![sym(">="), vec![sym("tc-load"), sym("gc-minor-cnt")], 4],
-                    vec![sym("=="), vec![sym("and"), vec![sym("tc-load"), sym("gc-minor-cnt")], 3], 0]
-                ],
-                vec![
-                    sym("let*"),
-                    vec![
-                        vec![sym("tgt0"), sym("i64"), vec![sym("shl"), vec![sym("tc-load"), sym("nursery-size")], 2]],
-                        vec![
-                            sym("tgt1"),
-                            sym("i64"),
-                            vec![sym("if"), vec![sym("u>"), sym("tgt0"), 4194304], 4194304, sym("tgt0")]
-                        ],
-                        vec![sym("mcap"), sym("i64"), vec![sym("call"), "rt_w1s_max_heap_cap"]],
-                        vec![
-                            sym("tgt"),
-                            sym("i64"),
-                            vec![
-                                sym("if"),
-                                vec![sym("and"), vec![sym(">"), sym("mcap"), 0], vec![sym("u>"), sym("tgt1"), sym("mcap")]],
-                                sym("mcap"),
-                                sym("tgt1")
-                            ]
-                        ]
-                    ],
-                    vec![
-                        sym("if"),
-                        vec![sym("u>"), sym("tgt"), vec![sym("tc-load"), sym("nursery-size")]],
-                        vec![
-                            sym("let"),
-                            vec![vec![sym("m"), sym("i64"), vec![sym("sys"), sym("mmap"), 0, sym("tgt"), 3, 34, -1, 0]]],
-                            vec![
-                                sym("if"),
-                                vec![sym("and"), vec![sym(">"), sym("m"), 0], vec![sym("u<="), sym("m"), -4096]],
-                                vec![
-                                    sym("progn"),
-                                    vec![
-                                        sym("if"),
-                                        vec![sym("!="), vec![sym("and"), vec![sym("tc-load"), sym("old-alt-start")], 1], 0],
-                                        vec![
-                                            sym("call-void"),
-                                            "rt_w1s_ring_leave",
-                                            vec![sym("tc-load"), sym("old-start")],
-                                            vec![sym("tc-load"), sym("old-end")]
-                                        ]
-                                    ],
-                                    vec![
-                                        sym("let"),
-                                        vec![
-                                            vec![sym("alt_s"), sym("i64"), vec![sym("tc-load"), sym("old-alt-start")]],
-                                            vec![sym("alt_e"), sym("i64"), vec![sym("tc-load"), sym("old-alt-end")]],
-                                            vec![sym("os"), sym("i64"), vec![sym("tc-load"), sym("old-start")]]
-                                        ],
-                                        vec![
-                                            sym("if"),
-                                            vec![
-                                                sym("and"),
-                                                vec![sym("!="), sym("alt_s"), 0],
-                                                vec![sym("u>"), sym("alt_e"), sym("alt_s")],
-                                                vec![sym("!="), sym("alt_s"), sym("os")]
-                                            ],
-                                            vec![sym("sys-void"), sym("munmap"), sym("alt_s"), vec![sym("-"), sym("alt_e"), sym("alt_s")]]
-                                        ]
-                                    ],
-                                    vec![sym("tc-store"), sym("old-alt-start"), sym("m")],
-                                    vec![sym("tc-store"), sym("old-alt-end"), vec![sym("+"), sym("m"), sym("tgt")]],
-                                    vec![sym("call-void"), "rt_gc_entry"]
-                                ]
-                            ]
-                        ]
-                    ]
-                ]
-            ]
-        ]
-    ]
-}
-
 /// Compact Wave 2 sandbox guard routines (part 4).
 // local
 fn xa_air_rt_w2s_guard_g_4() -> Val {
@@ -1333,15 +1234,7 @@ fn xa_air_rt_w2s_guard_g_4() -> Val {
             vec![
                 sym("if"),
                 vec![sym("!="), vec![sym("tc-load"), sym("nursery-start")], 0],
-                vec![
-                    sym("progn"),
-                    vec![sym("call-void"), "rt_gc_entry"],
-                    vec![
-                        sym("impl"),
-                        vec![sym("static"), vec![sym("progn")]],
-                        vec![sym("portable"), vec![sym("call-void"), "rt_lib_try_grow_nur", sym("tc")]]
-                    ]
-                ]
+                vec![sym("call-void"), "rt_gc_entry"]
             ],
             vec![
                 sym("$x8"),
@@ -5539,13 +5432,7 @@ fn xa_air_rt_w2s_guard_raw() -> Val {
         xa_air_rt_w2s_guard_g_1(),
         append(
             xa_air_rt_w2s_guard_g_2(),
-            append(
-                xa_air_rt_w2s_guard_g_2b(),
-                append(
-                    xa_air_rt_w2s_guard_g_3(),
-                    xa_append_fast(xa_air_rt_w2s_lib_grow_nur(), xa_air_rt_w2s_guard_g_4())
-                )
-            )
+            append(xa_air_rt_w2s_guard_g_2b(), append(xa_air_rt_w2s_guard_g_3(), xa_air_rt_w2s_guard_g_4()))
         )
     )
 }

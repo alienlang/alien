@@ -3249,7 +3249,7 @@ xa_air_rt_w1s_slab_pool() ->
                                 ['u<', ['-', sb, 1], 2],
                                 ['>', [call, "rt_w1s_max_heap_cap"], 0],
                                 ['!=', [load, i64, ['i64->ptr', ['+', tc, 122888]], 0], 0],
-                                ['u<', ['tc-load', 'nursery-size'], 1048576],
+                                ['and', ['!=', ['tc-load', 'nursery-size'], 0], ['u<', ['tc-load', 'nursery-size'], 1048576]],
                                 ['u>=', [load, i64, ['i64->ptr', ['+', tc, 69704]], 0], 16777216]
                             ],
                             [ret, 0]

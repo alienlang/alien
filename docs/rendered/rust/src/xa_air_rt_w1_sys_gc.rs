@@ -5335,7 +5335,11 @@ fn xa_air_rt_w1s_slab_pool() -> Val {
                                 vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 122888]], 0],
                                 0
                             ],
-                            vec![sym("u<"), vec![sym("tc-load"), sym("nursery-size")], 1048576],
+                            vec![
+                                sym("and"),
+                                vec![sym("!="), vec![sym("tc-load"), sym("nursery-size")], 0],
+                                vec![sym("u<"), vec![sym("tc-load"), sym("nursery-size")], 1048576]
+                            ],
                             vec![
                                 sym("u>="),
                                 vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 69704]], 0],
