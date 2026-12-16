@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 129 fns, 23 structs | 79 effectful]
+// [Alien pure view (ts) | 130 fns, 23 structs | 79 effectful]
 // effects: spawn=5
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -2924,16 +2924,25 @@ export namespace acr_reload {
     readonly error: string;
   }
 
-  /** True when some pid occurs twice in the worker list. */
+  /** Scan workers against seen map in O(N) to detect duplicate pids. */
   // local
-  function fleetDupP<S, Q, R, K, X>(workers: readonly ReloadSrvPid<S, Q, R, K, X>[]): boolean {
+  function fleetDupGo<S, Q, R, K, X>(workers: readonly ReloadSrvPid<S, Q, R, K, X>[], seen: ReadonlyMap<ReloadSrvPid<S, Q, R, K, X>, boolean>): boolean {
     if ((workers === null)) {
       return null;
-    } else if (al_truthy(member(head(workers), tail(workers)))) {
-      return true;
     } else {
-      return fleetDupP(tail(workers));
+      const w = head(workers);
+      if (seen.has(w)) {
+        return true;
+      } else {
+        return fleetDupGo(tail(workers), mapPut(seen, w, true));
+      }
     }
+  }
+
+  /** True when some pid occurs twice in the worker list in O(N). */
+  // local
+  function fleetDupP<S, Q, R, K, X>(workers: readonly ReloadSrvPid<S, Q, R, K, X>[]): boolean {
+    return fleetDupGo(workers, new Map());
   }
 
   /** Reserve and query every worker before starting migration; nil status is a failure, not a skip. */

@@ -1772,15 +1772,22 @@
       (matching-slots rows (cdr slots) conds env
                       (if (all-true conds (pvec-ref rows (car slots)) env) (cons (car slots) acc) acc))))
 
-  ;; New rows for UPDATE: SET expressions evaluated on each old row, affinity applied.
+  ;; Copies src row into a fresh affine !vec for O(C + K) in-place UPDATE column assignments.
+  (def- copy-row-vec ((src (vec SqlValue)) (i i64) (n i64) (dst (!vec SqlValue))) -> (!vec SqlValue)
+    (if (fx>= i n) dst (copy-row-vec src (fx+ i 1) n (put dst i (at src i)))))
+
+  ;; New rows for UPDATE: SET expressions evaluated on each old row, affinity applied in O(C + K).
   (def- updated-rows ((tb (Table SqlValue Int64)) (slots (list i64)) (pos (list i64)) (exprs (list (BExpr SqlValue))) (env Ctx) (acc (list (vec SqlValue)))) -> (list (vec SqlValue))
     (if (null slots)
       (reverse acc)
-      (let ((old (pvec-ref (table-rows tb) (car slots))))
-        (updated-rows tb (cdr slots) pos exprs env (cons (set-values old (table-cols tb) pos exprs old env) acc)))))
+      (let* ((old (pvec-ref (table-rows tb) (car slots)))
+             (n (len old))
+             (row (if (or (null pos) (fx= n 0)) old
+                    (set-values (copy-row-vec old 0 n (vec-make n (at old 0))) (table-cols tb) pos exprs old env))))
+        (updated-rows tb (cdr slots) pos exprs env (cons row acc)))))
 
-  ;; Row with assigned columns replaced.
-  (def- set-values ((row (vec SqlValue)) (cols (vec Column)) (pos (list i64)) (exprs (list (BExpr SqlValue))) (old (vec SqlValue)) (env Ctx)) -> (vec SqlValue)
+  ;; Row with assigned columns replaced in place via affine !vec.
+  (def- set-values ((row (!vec SqlValue)) (cols (vec Column)) (pos (list i64)) (exprs (list (BExpr SqlValue))) (old (vec SqlValue)) (env Ctx)) -> (vec SqlValue)
     (if (null pos)
       row
       (set-values (put row (car pos) (apply-col-aff (ev (car exprs) old env) (col-aff (at cols (car pos)))))

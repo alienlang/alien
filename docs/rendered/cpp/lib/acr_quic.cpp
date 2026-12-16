@@ -462,12 +462,6 @@ template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
   else { (void)b; }
   return a;
 }
-template <typename X, typename C> inline bool al_member(const X& x, const C& xs) {
-  if constexpr (requires { xs.begin(); xs.end(); } && !std::is_same_v<std::decay_t<C>, std::string>) {
-    for (const auto& e : xs) { if (al_equal(x, e)) return true; }
-    return false;
-  } else { (void)x; (void)xs; return false; }
-}
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
   if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());
@@ -1095,7 +1089,7 @@ struct QConn {
   QSpace sp1;
   QSpace sp2;
   std::unordered_map<int64_t, Qstream> streams;
-  std::vector<int64_t> sendq;
+  Sidq sendq;
   std::vector<int64_t> new_streams;
   Qflow flow;
   Qcong cc;
@@ -1134,7 +1128,7 @@ struct QConn {
   int64_t app_goaway;
 };
 
-[[nodiscard]] inline QConn make_qconn(bool client, int64_t fd, std::string ip, int64_t port, std::string dcid, std::string scid, std::string odcid, QuicConfig cfg, int64_t state, QSpace sp0, QSpace sp1, QSpace sp2, std::unordered_map<int64_t, Qstream> streams, std::vector<int64_t> sendq, std::vector<int64_t> new_streams, Qflow flow, Qcong cc, Qcnt cnt, Qhs hs, std::vector<QPend> reads, std::vector<QPend> accepts, std::vector<QPend> readys, std::optional<AlPid<QMsg>> endpoint, std::vector<std::string> early, int64_t last_rx, int64_t err_code, std::string err_reason, int64_t peer_code, int64_t local_code, std::optional<QPend> close_req, int64_t close_code, std::string close_reason, std::string close_dgram, int64_t close_resends, bool close_due, int64_t linger, int64_t discard, bool announced, int64_t born, int64_t rx_bytes, int64_t tx_bytes, bool validated, int64_t path_resps, qcc::Qpath path, qcc::Qcids cids, std::optional<AlPid<QMsg>> rd, qtx::Qslotku ku, int64_t ku_prev_exp, qtx::Qgso gso, int64_t app_goaway) {
+[[nodiscard]] inline QConn make_qconn(bool client, int64_t fd, std::string ip, int64_t port, std::string dcid, std::string scid, std::string odcid, QuicConfig cfg, int64_t state, QSpace sp0, QSpace sp1, QSpace sp2, std::unordered_map<int64_t, Qstream> streams, Sidq sendq, std::vector<int64_t> new_streams, Qflow flow, Qcong cc, Qcnt cnt, Qhs hs, std::vector<QPend> reads, std::vector<QPend> accepts, std::vector<QPend> readys, std::optional<AlPid<QMsg>> endpoint, std::vector<std::string> early, int64_t last_rx, int64_t err_code, std::string err_reason, int64_t peer_code, int64_t local_code, std::optional<QPend> close_req, int64_t close_code, std::string close_reason, std::string close_dgram, int64_t close_resends, bool close_due, int64_t linger, int64_t discard, bool announced, int64_t born, int64_t rx_bytes, int64_t tx_bytes, bool validated, int64_t path_resps, qcc::Qpath path, qcc::Qcids cids, std::optional<AlPid<QMsg>> rd, qtx::Qslotku ku, int64_t ku_prev_exp, qtx::Qgso gso, int64_t app_goaway) {
   return QConn{std::move(client), std::move(fd), std::move(ip), std::move(port), std::move(dcid), std::move(scid), std::move(odcid), std::move(cfg), std::move(state), std::move(sp0), std::move(sp1), std::move(sp2), std::move(streams), std::move(sendq), std::move(new_streams), std::move(flow), std::move(cc), std::move(cnt), std::move(hs), std::move(reads), std::move(accepts), std::move(readys), std::move(endpoint), std::move(early), std::move(last_rx), std::move(err_code), std::move(err_reason), std::move(peer_code), std::move(local_code), std::move(close_req), std::move(close_code), std::move(close_reason), std::move(close_dgram), std::move(close_resends), std::move(close_due), std::move(linger), std::move(discard), std::move(announced), std::move(born), std::move(rx_bytes), std::move(tx_bytes), std::move(validated), std::move(path_resps), std::move(path), std::move(cids), std::move(rd), std::move(ku), std::move(ku_prev_exp), std::move(gso), std::move(app_goaway)};
 }
 
@@ -1158,7 +1152,7 @@ struct QEp {
   QuicConfig cfg;
   std::unordered_map<std::string, AlPid<QMsg>> conns;
   std::unordered_map<AlPid<QMsg>, int64_t> live;
-  std::vector<AlPid<QMsg>> ready;
+  Fifoq<AlPid<QMsg>> ready;
   std::vector<QPend> waiters;
   std::optional<QPend> stopping;
   int64_t kills;
@@ -1166,7 +1160,7 @@ struct QEp {
   bool no_mig;
 };
 
-[[nodiscard]] inline QEp make_qep(int64_t fd, int64_t port, QuicConfig cfg, std::unordered_map<std::string, AlPid<QMsg>> conns, std::unordered_map<AlPid<QMsg>, int64_t> live, std::vector<AlPid<QMsg>> ready, std::vector<QPend> waiters, std::optional<QPend> stopping, int64_t kills, int64_t cipher_pref, bool no_mig) {
+[[nodiscard]] inline QEp make_qep(int64_t fd, int64_t port, QuicConfig cfg, std::unordered_map<std::string, AlPid<QMsg>> conns, std::unordered_map<AlPid<QMsg>, int64_t> live, Fifoq<AlPid<QMsg>> ready, std::vector<QPend> waiters, std::optional<QPend> stopping, int64_t kills, int64_t cipher_pref, bool no_mig) {
   return QEp{std::move(fd), std::move(port), std::move(cfg), std::move(conns), std::move(live), std::move(ready), std::move(waiters), std::move(stopping), std::move(kills), std::move(cipher_pref), std::move(no_mig)};
 }
 
@@ -1882,7 +1876,7 @@ struct QEp;
     new_space(no_keys(), no_keys()),
     new_space(no_keys(), no_keys()),
     AlMap{},
-    nullptr,
+    sidq_empty(),
     nullptr,
     flow,
     qcc::cubic_new_cong(),
@@ -2451,14 +2445,10 @@ struct QEp;
   return qconn_with_streams(c, al_put(c.streams, qstream_id(st), st));
 }
 
-/// Append sid to the round-robin send queue unless already present.
+/// Append sid to the round-robin send queue in O(1) amortized unless already present.
 // local
 [[nodiscard]] QConn enqueue_send(QConn c, int64_t sid) {
-  if (al_truthy(al_member(sid, c.sendq))) {
-    return c;
-  } else {
-    return qconn_with_sendq(c, al_append(c.sendq, al_list(sid)));
-  }
+  return qconn_with_sendq(c, sidq_push(c.sendq, sid));
 }
 
 /// Re-enqueue every stream with pending data (after a MAX_DATA credit increase).
@@ -3585,7 +3575,7 @@ struct QEp;
             nullptr
           )
         ),
-        al_list(int64_t{1})
+        sidq_single(int64_t{1})
       );
       const auto np = next_packet(c1, int64_t{2});
       return build_packet(al_head(np), int64_t{2}, al_tail(np), int64_t{1000});
@@ -3627,15 +3617,16 @@ struct QEp;
   }
 }
 
-/// Pack STREAM frames round-robin; blocked streams rejoin on MAX_DATA or MAX_STREAM_DATA.
+/// Pack STREAM frames round-robin in O(1) amortized per pop/requeue; blocked streams rejoin on MAX_DATA or MAX_STREAM_DATA.
 // local
 [[nodiscard]] std::pair<QConn, std::vector<QFrame>> fill_streams(QConn c, int64_t room, std::vector<QFrame> acc, int64_t tries) {
   const auto q = c.sendq;
-  if (al_is_null(q) || (room < int64_t{48}) || (tries > int64_t{64})) {
+  if (al_truthy(sidq_empty_p(q)) || (room < int64_t{48}) || (tries > int64_t{64})) {
     return std::pair<QConn, std::vector<QFrame>>{c, acc};
   } else {
-    const auto sid = al_head(q);
-    const auto rest = al_tail(q);
+    const auto pr = sidq_pop(q);
+    const auto sid = al_head(pr);
+    const auto rest = al_tail(pr);
     if (!(al_has(c.streams, sid))) {
       return fill_streams(qconn_with_sendq(c, rest), room, acc, tries);
     } else {
@@ -3643,7 +3634,7 @@ struct QEp;
       if (!al_truthy(qtx::fillstep_ok(fs))) {
         return fill_streams(qconn_with_sendq(c, rest), room, acc, al_fx_add(tries, int64_t{1}));
       } else {
-        const auto nq = al_if(al_truthy(qtx::fillstep_more(fs)), [&]() { return al_append(rest, al_list(sid)); }, [&]() { return rest; });
+        const auto nq = al_if(al_truthy(qtx::fillstep_more(fs)), [&]() { return sidq_push(rest, sid); }, [&]() { return rest; });
         const auto c1 = qconn_with_flow(
           qconn_with_sendq(put_stream(c, qtx::fillstep_st(fs)), nq),
           qtx::fillstep_fl(fs)
@@ -3677,7 +3668,10 @@ struct QEp;
   const auto dpr = count_path_resps(taken, int64_t{0});
   const auto c1 = al_if((dpr > int64_t{0}), [&]() { return qconn_with_path_resps(c0, imax(int64_t{0}, al_fx_sub(c0.path_resps, dpr))); }, [&]() { return c0; });
   const auto fr = [&]() -> AlVal {
-    if (al_truthy(can) && (i == int64_t{2}) && (c.state == int64_t{1}) && (!al_is_null(c1.sendq))) {
+    if (al_truthy(can) &&
+      (i == int64_t{2}) &&
+      (c.state == int64_t{1}) &&
+      (!al_truthy(sidq_empty_p(c1.sendq)))) {
       return fill_streams(
         c1,
         al_fx_sub(room, (al_is_null(taken) ? int64_t{0} : al_len(quic_encode_frames(taken)))),
@@ -4297,7 +4291,12 @@ struct QEp;
 // effects: (!io !actors)
 [[nodiscard]] QConn check_close(QConn c, int64_t now) {
   const auto cr = c.close_req;
-  const auto done_all = (al_is_null(c.sendq) && al_is_null(c.sp2.pending) && (sn_count(c.sp2.sent) == int64_t{0}));
+  const auto done_all = al_and(
+    sidq_empty_p(c.sendq),
+    [&]() -> AlVal {
+      return (al_is_null(c.sp2.pending) && (sn_count(c.sp2.sent) == int64_t{0}));
+    }
+  );
   const auto c1 = [&]() -> AlVal {
     if ((c.err_code >= int64_t{0}) && (c.state < int64_t{2})) {
       return local_close(c, false, c.err_code, c.err_reason, now);
@@ -5121,7 +5120,7 @@ struct QEp;
       ),
       al_if(al_has(live, p), [&]() { return al_del(live, p); }, [&]() { return live; })
     ),
-    list_drop_eq(ep.ready, p, nullptr)
+    fifoq_drop_eq(ep.ready, p)
   );
 }
 
@@ -5134,14 +5133,13 @@ struct QEp;
   } else {
     const auto w = al_head(ws);
     const auto rd = ep.ready;
-    if ((!al_is_null(rd)) || (w.deadline <= now)) {
-      (void)(al_send(w.reply, QRConn{w.tag, al_if(al_is_null(rd), [&]() { return nullptr; }, [&]() { return al_head(rd); })}));
-      return ep_service(
-        al_if(al_is_null(rd), [&]() { return ep; }, [&]() { return qep_with_ready(ep, al_tail(rd)); }),
-        al_tail(ws),
-        keep,
-        now
-      );
+    if (!al_truthy(fifoq_empty_p(rd))) {
+      const auto pr = fifoq_pop(rd);
+      (void)(al_send(w.reply, QRConn{w.tag, al_head(pr)}));
+      return ep_service(qep_with_ready(ep, al_tail(pr)), al_tail(ws), keep, now);
+    } else if (w.deadline <= now) {
+      (void)(al_send(w.reply, QRConn{w.tag, std::nullopt}));
+      return ep_service(ep, al_tail(ws), keep, now);
     } else {
       return ep_service(ep, al_tail(ws), al_cons(w, keep), now);
     }
@@ -5185,7 +5183,7 @@ struct QEp;
       (void)(acr_net::acr_udp_close(ep.fd));
     }
     (void)(ep_service(
-      qep_with_ready(ep, nullptr),
+      qep_with_ready(ep, fifoq_empty()),
       ep.waiters,
       {},
       al_fx_add(now, int64_t{1000000000000000LL})
@@ -5224,7 +5222,7 @@ struct QEp;
         const auto p = xar_v->conn;
         return ep_loop(
           ep_service(
-            qep_with_ready(ep, al_append(ep.ready, al_list(p))),
+            qep_with_ready(ep, fifoq_push(ep.ready, p)),
             ep.waiters,
             {},
             al_sys_time_ns()
@@ -5319,7 +5317,7 @@ struct QEp;
       cfg,
       AlMap{},
       AlMap{},
-      nullptr,
+      fifoq_empty(),
       nullptr,
       nullptr,
       int64_t{0},

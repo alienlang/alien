@@ -140,8 +140,10 @@ func wMaxPcap() int64 {
 func nextPow2(n int64, p int64) int64 {
 	if ((p >= n) || (p >= wMaxPcap())) {
 		return p
+	} else if (n >= wMaxPcap()) {
+		return wMaxPcap()
 	} else {
-		return nextPow2(n, alWrap(alShl(p, 1)))
+		return alWrap(alShl(1, alWrap((64 - i64Clz(alWrap((n - 1)))))))
 	}
 }
 

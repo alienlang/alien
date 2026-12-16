@@ -743,7 +743,7 @@ object AcrQuic {
         val sp1: QSpace,
         val sp2: QSpace,
         val streams: Map<Long, Qstream>,
-        val sendq: List<Long>,
+        val sendq: Sidq,
         val newStreams: List<Long>,
         val flow: Qflow,
         val cc: Qcong,
@@ -820,7 +820,7 @@ object AcrQuic {
             Qc.cipherAes128Gcm(),
             cipherPref
         )
-        return QConn(client, fd, ip, port, dcid, scid, odcid, cfg, 0L, if (client) newSpace(ck, sk) else newSpace(sk, ck), newSpace(noKeys(), noKeys()), newSpace(noKeys(), noKeys()), emptyMap(), null, null, flow, Qcc.cubicNewCong(), makeQcnt(0L, 0L, 0L, 0L, 0L, 0L), hs, null, null, null, endpoint, null, now, -1L, "", -1L, -1L, null, 0L, "", "", 0L, null, 0L, 0L, null, now, 0L, 0L, client, 0L, Qcc.emptyPath(seedBytes(seed, "path-secret")), Qcc.cidsInit(scid), rd, Qtx.skuEmpty(), -1L, Qtx.makeQgso(true, null, 0L, 0L), -1L)
+        return QConn(client, fd, ip, port, dcid, scid, odcid, cfg, 0L, if (client) newSpace(ck, sk) else newSpace(sk, ck), newSpace(noKeys(), noKeys()), newSpace(noKeys(), noKeys()), emptyMap(), sidqEmpty(), null, flow, Qcc.cubicNewCong(), makeQcnt(0L, 0L, 0L, 0L, 0L, 0L), hs, null, null, null, endpoint, null, now, -1L, "", -1L, -1L, null, 0L, "", "", 0L, null, 0L, 0L, null, now, 0L, 0L, client, 0L, Qcc.emptyPath(seedBytes(seed, "path-secret")), Qcc.cidsInit(scid), rd, Qtx.skuEmpty(), -1L, Qtx.makeQgso(true, null, 0L, 0L), -1L)
     }
 
     // Space i of the connection (0 Initial, 1 Handshake, 2 application).
@@ -1264,13 +1264,9 @@ object AcrQuic {
         return c.copy(streams = (c.streams + (qstreamId(st) to st)))
     }
 
-    // Append sid to the round-robin send queue unless already present.
+    // Append sid to the round-robin send queue in O(1) amortized unless already present.
     private fun enqueueSend(c: QConn, sid: Long): QConn {
-        if ((member(sid, c.sendq)) != null) {
-            return c
-        } else {
-            return c.copy(sendq = append(c.sendq, listOf(sid)))
-        }
+        return c.copy(sendq = sidqPush(c.sendq, sid))
     }
 
     // Re-enqueue every stream with pending data (after a MAX_DATA credit increase).
@@ -2220,7 +2216,7 @@ object AcrQuic {
                     buildPacket(c0.copy(ku = Qtx.qslotkuWithTxPkts(ku0, confLim)), 2L, listOf(QFrame.Fping), 1000L)
                 }
                 else -> {
-                    val c1 = (putStream(c0, Qtx.streamAppendTx(newStream(1L, 65536L, 65536L), zeros(2000L), null))).copy(sendq = listOf(1L))
+                    val c1 = (putStream(c0, Qtx.streamAppendTx(newStream(1L, 65536L, 65536L), zeros(2000L), null))).copy(sendq = sidqSingle(1L))
                     val np = nextPacket(c1, 2L)
                     buildPacket(np.first, 2L, np.second, 1000L)
                 }
@@ -2260,14 +2256,15 @@ object AcrQuic {
         }
     }
 
-    // Pack STREAM frames round-robin; blocked streams rejoin on MAX_DATA or MAX_STREAM_DATA.
+    // Pack STREAM frames round-robin in O(1) amortized per pop/requeue; blocked streams rejoin on MAX_DATA or MAX_STREAM_DATA.
     private fun fillStreams(c: QConn, room: Long, acc: List<QFrame>, tries: Long): Pair<QConn, List<QFrame>> {
         val q = c.sendq
-        if (q == null || room < 48L || tries > 64L) {
+        if (sidqEmptyP(q) != null || room < 48L || tries > 64L) {
             return Pair(c, acc)
         } else {
-            val sid = q.first
-            val rest = q.second
+            val pr = sidqPop(q)
+            val sid = pr.first
+            val rest = pr.second
             if (!c.streams.containsKey(sid)) {
                 return fillStreams(c.copy(sendq = rest), room, acc, tries)
             } else {
@@ -2275,7 +2272,7 @@ object AcrQuic {
                 if (!(Qtx.fillstepOk(fs) != null)) {
                     return fillStreams(c.copy(sendq = rest), room, acc, tries + 1L)
                 } else {
-                    val nq = if (Qtx.fillstepMore(fs) != null) append(rest, listOf(sid)) else rest
+                    val nq = if (Qtx.fillstepMore(fs) != null) sidqPush(rest, sid) else rest
                     val c1 = ((putStream(c, Qtx.fillstepSt(fs))).copy(sendq = nq)).copy(flow = Qtx.fillstepFl(fs))
                     val c2 = if (Qtx.fillstepFin(fs) != null) maybeGc(c1, sid) else c1
                     return fillStreams(
@@ -2303,7 +2300,7 @@ object AcrQuic {
         val c0 = if (ack == null && taken == null) c else cset(c, i, (sp.copy(ackPending = null)).copy(pending = tp.second))
         val dpr = countPathResps(taken, 0L)
         val c1 = if (dpr > 0L) c0.copy(pathResps = imax(0L, c0.pathResps - dpr)) else c0
-        val fr = if (can != null && i == 2L && c.state == 1L && c1.sendq != null) fillStreams(c1, room - (if (taken == null) 0L else quicEncodeFrames(taken).length), null, 0L) else Pair(c1, null)
+        val fr = if (can != null && i == 2L && c.state == 1L && !(sidqEmptyP(c1.sendq) != null)) fillStreams(c1, room - (if (taken == null) 0L else quicEncodeFrames(taken).length), null, 0L) else Pair(c1, null)
         return Pair(fr.first, append(ack, reverse(taken), reverse(fr.second)))
     }
 
@@ -2818,7 +2815,7 @@ object AcrQuic {
     // !caps: (!io !actors)
     private fun checkClose(c: QConn, now: Long): QConn {
         val cr = c.closeReq
-        val doneAll = (c.sendq == null && c.sp2.pending == null && snCount(c.sp2.sent) == 0L)
+        val doneAll = (sidqEmptyP(c.sendq) != null && c.sp2.pending == null && snCount(c.sp2.sent) == 0L)
         val c1 = run {
             when {
                 (c.errCode >= 0L && c.state < 2L) -> {
@@ -3452,7 +3449,7 @@ object AcrQuic {
         val cfg: QuicConfig,
         val conns: Map<String, Any? /* pid<QMsg> */>,
         val live: Map<Any? /* pid<QMsg> */, Long>,
-        val ready: List<Any? /* pid<QMsg> */>,
+        val ready: Fifoq<Any? /* pid<QMsg> */>,
         val waiters: List<QPend>,
         val stopping: QPend?,
         val kills: Long,
@@ -3573,7 +3570,7 @@ object AcrQuic {
     private fun epDown(ep: QEp, p: Any? /* pid<QMsg> */): QEp {
         val conns = ep.conns
         val live = ep.live
-        return ((ep.copy(conns = mapDelKeys(conns, mapKeysFor(conns, mapKeys(conns), p, null)))).copy(live = if (live.containsKey(p)) (live - p) else live)).copy(ready = listDropEq(ep.ready, p, null))
+        return ((ep.copy(conns = mapDelKeys(conns, mapKeysFor(conns, mapKeys(conns), p, null)))).copy(live = if (live.containsKey(p)) (live - p) else live)).copy(ready = fifoqDropEq(ep.ready, p))
     }
 
     // Match ready connections with accept waiters and expire waiters.
@@ -3585,9 +3582,14 @@ object AcrQuic {
             val w = ws.first
             val rd = ep.ready
             when {
-                (rd != null || w.deadline <= now) -> {
-                    send(w.reply, QReply.Qrconn(w.tag, if (rd == null) null else rd.first))
-                    return epService(if (rd == null) ep else ep.copy(ready = rd.second), ws.second, keep, now)
+                !(fifoqEmptyP(rd) != null) -> {
+                    val pr = fifoqPop(rd)
+                    send(w.reply, QReply.Qrconn(w.tag, pr.first))
+                    return epService(ep.copy(ready = pr.second), ws.second, keep, now)
+                }
+                w.deadline <= now -> {
+                    send(w.reply, QReply.Qrconn(w.tag, null))
+                    return epService(ep, ws.second, keep, now)
                 }
                 else -> {
                     return epService(ep, ws.second, Pair(w, keep), now)
@@ -3611,7 +3613,7 @@ object AcrQuic {
                 if (clean != null) {
                     AcrNet.acrUdpClose(ep.fd)
                 }
-                epService(ep.copy(ready = null), ep.waiters, null, now + 1000000000000000L)
+                epService(ep.copy(ready = fifoqEmpty()), ep.waiters, null, now + 1000000000000000L)
                 send(st.reply, QReply.Qrbool(st.tag, clean))
                 return "stopped"
             }
@@ -3640,10 +3642,7 @@ object AcrQuic {
                         }
                         __msg is QMsg.Qconnup -> {
                             val p = __msg.conn
-                            return epLoop(
-                                epService(ep.copy(ready = append(ep.ready, listOf(p))), ep.waiters, null, sysTimeNs()),
-                                rd
-                            )
+                            return epLoop(epService(ep.copy(ready = fifoqPush(ep.ready, p)), ep.waiters, null, sysTimeNs()), rd)
                         }
                         __msg is QMsg.Qconndown -> {
                             val cids = __msg.cids
@@ -3696,7 +3695,10 @@ object AcrQuic {
         val me = self()
         val rd = spawn({ readerStart(fd, me) }, null)
         monitor(rd)
-        return epLoop(QEp(fd, port, cfg, emptyMap(), emptyMap(), null, null, null, 0L, cipherPref, noMig), rd)
+        return epLoop(
+            QEp(fd, port, cfg, emptyMap(), emptyMap(), fifoqEmpty(), null, null, 0L, cipherPref, noMig),
+            rd
+        )
     }
 
     // Bind a UDP socket on host:port and start a QUIC listener with optional cipher preference and disable_active_migration.

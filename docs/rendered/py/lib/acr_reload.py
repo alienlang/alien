@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 129 fns, 23 structs | 79 effectful]
+# [Alien pure view (python) | 130 fns, 23 structs | 79 effectful]
 # effects: spawn=5
 from __future__ import annotations
 from dataclasses import dataclass
@@ -2666,15 +2666,22 @@ class AcrReload__FleetItem(Generic[S, Q, R, K, X]):
     upgrade: str
     error: str
 
-# True when some pid occurs twice in the worker list.
+# Scan workers against seen map in O(N) to detect duplicate pids.
 # local
-def acr_reload__fleet_dup_p[S, Q, R, K, X](workers: list[AcrReload__ReloadSrvPid[S, Q, R, K, X]]) -> bool:
+def acr_reload__fleet_dup_go[S, Q, R, K, X](workers: list[AcrReload__ReloadSrvPid[S, Q, R, K, X]], seen: dict[AcrReload__ReloadSrvPid[S, Q, R, K, X], bool]) -> bool:
     if (workers is None):
         return None
-    elif al_truthy(member(head(workers), tail(workers))):
-        return True
     else:
-        return acr_reload__fleet_dup_p(tail(workers))
+        w = head(workers)
+        if (w in seen):
+            return True
+        else:
+            return acr_reload__fleet_dup_go(tail(workers), map_put(seen, w, True))
+
+# True when some pid occurs twice in the worker list in O(N).
+# local
+def acr_reload__fleet_dup_p[S, Q, R, K, X](workers: list[AcrReload__ReloadSrvPid[S, Q, R, K, X]]) -> bool:
+    return acr_reload__fleet_dup_go(workers, {})
 
 # Reserve and query every worker before starting migration; nil status is a failure, not a skip.
 # local

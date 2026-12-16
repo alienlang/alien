@@ -1014,7 +1014,7 @@ object AcrCrdt {
                 return null
             } else {
                 val dr = decBoolMap(s, kr.second)
-                if (dr == null || mapKeys(dr.first) == null) {
+                if (dr == null || dr.first.size == 0L) {
                     return null
                 } else {
                     return decOrsetAddsLoop(s, dr.second, rem - 1L, kr.first, (acc + (kr.first to dr.first)))

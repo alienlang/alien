@@ -1073,7 +1073,7 @@ dec_orset_adds_loop(S, Pos, Rem, Prev, Acc) ->
                 true -> nil;
                 false ->
                     Dr = dec_bool_map(S, al_cdr(Kr)),
-                    case ((Dr =:= nil orelse Dr =:= []) orelse al_null(maps:keys(al_car(Dr)))) of
+                    case ((Dr =:= nil orelse Dr =:= []) orelse (al_len(al_car(Dr)) =:= 0)) of
                         true -> nil;
                         false ->
                             dec_orset_adds_loop(

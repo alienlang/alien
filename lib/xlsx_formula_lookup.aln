@@ -197,6 +197,88 @@
   ;; Sparse VLOOKUP, HLOOKUP, INDEX, MATCH (column/row indexed, budget-checked, C1-clamped)
   ;; ---------------------------------------------------------------------------
 
+  ;; Binary search column-major col-cells[lo..hi) for first cell past (col=c1, row<=r2) in O(log N).
+  (def- col-upper-bound ((cells (vec t/XlsxCell)) (lo i64) (hi i64) (c1 i64) (r2 i64)) -> i64
+    (if (fx>= lo hi) lo
+      (let* ((mid (fxshr (fx+ lo hi) 1))
+             (cell (at cells mid))
+             (cc (t/xlsxcell-col cell))
+             (rr (t/xlsxcell-row cell)))
+        (if (or (fx> cc c1) (fx> rr r2))
+          (col-upper-bound cells lo mid c1 r2)
+          (col-upper-bound cells (fx+ mid 1) hi c1 r2)))))
+
+  ;; Binary search row-major cells[lo..hi) for first cell past (row=r1, col<=c2) in O(log N).
+  (def- row-upper-bound ((cells (vec t/XlsxCell)) (lo i64) (hi i64) (r1 i64) (c2 i64)) -> i64
+    (if (fx>= lo hi) lo
+      (let* ((mid (fxshr (fx+ lo hi) 1))
+             (cell (at cells mid))
+             (rr (t/xlsxcell-row cell))
+             (cc (t/xlsxcell-col cell)))
+        (if (or (fx> rr r1) (fx> cc c2))
+          (row-upper-bound cells lo mid r1 c2)
+          (row-upper-bound cells (fx+ mid 1) hi r1 c2)))))
+
+  ;; Lower-bound binary search over cells[lo..hi) for sorted approximate lookup (-2=mixed family, -3=budget).
+  (def- approx-bsearch ((ctx EvalCtx) (sidx i64) (cells (vec t/XlsxCell)) (lo i64) (hi i64)
+                        (needle t/XlsxCellVal) (desc bool) (vrem i64)) -> (values i64 i64)
+    (cond
+      ((fx<= vrem 0) (values -3 -1))
+      ((fx>= lo hi) (values lo vrem))
+      (t
+       (let* ((mid (fxshr (fx+ lo hi) 1))
+              (cand (cell-live-val ctx sidx (at cells mid)))
+              (nv (fx- vrem 1)))
+         (if (not (same-family? needle cand))
+           (values -2 nv)
+           (match (excel-cmp cand needle)
+             ((r/Err _) (values -2 nv))
+             ((r/Ok cmp)
+              (if (if desc (fx> cmp 0) (fx< cmp 0))
+                (approx-bsearch ctx sidx cells (fx+ mid 1) hi needle desc nv)
+                (approx-bsearch ctx sidx cells lo mid needle desc nv)))))))))
+
+  ;; Resolve sorted approximate lookup in cells[st..end): >=0 matched index, -1 #N/A, -2 fallback to linear, -3 #NUM!.
+  (def- approx-resolve ((ctx EvalCtx) (sidx i64) (cells (vec t/XlsxCell)) (st i64) (end i64)
+                        (needle t/XlsxCellVal) (desc bool) (vrem i64)) -> (values i64 i64)
+    (bind ((lb i64) (v1 i64)) (approx-bsearch ctx sidx cells st end needle desc vrem)
+      (cond
+        ((fx< lb 0) (values lb v1))
+        ((fx< lb end)
+         (if (fx<= v1 0) (values -3 -1)
+           (let ((cand (cell-live-val ctx sidx (at cells lb))) (v2 (fx- v1 1)))
+             (if (not (same-family? needle cand))
+               (values -2 v2)
+               (match (excel-cmp cand needle)
+                 ((r/Err _) (values -2 v2))
+                 ((r/Ok cmp)
+                  (cond
+                    ((fx= cmp 0) (values lb v2))
+                    ((fx<= lb st) (values -1 v2))
+                    (t
+                     (if (fx<= v2 0) (values -3 -1)
+                       (let ((pcand (cell-live-val ctx sidx (at cells (fx- lb 1)))) (v3 (fx- v2 1)))
+                         (if (not (same-family? needle pcand))
+                           (values -2 v3)
+                           (match (excel-cmp pcand needle)
+                             ((r/Err _) (values -2 v3))
+                             ((r/Ok pcmp)
+                              (if (if desc (fx> pcmp 0) (fx< pcmp 0))
+                                (values (fx- lb 1) v3)
+                                (values -2 v3)))))))))))))))
+        ((fx<= lb st) (values -1 v1))
+        (t
+         (if (fx<= v1 0) (values -3 -1)
+           (let ((pcand (cell-live-val ctx sidx (at cells (fx- lb 1)))) (v2 (fx- v1 1)))
+             (if (not (same-family? needle pcand))
+               (values -2 v2)
+               (match (excel-cmp pcand needle)
+                 ((r/Err _) (values -2 v2))
+                 ((r/Ok pcmp)
+                  (if (if desc (fx> pcmp 0) (fx< pcmp 0))
+                    (values (fx- lb 1) v2)
+                    (values -2 v2)))))))))))
+
   ;; Scan populated cells in column c1 over rows [r1 .. r2] via column-major col-cells for VLOOKUP.
   (def- vlookup-sparse ((ctx EvalCtx) (sidx i64) (col-cells (vec t/XlsxCell)) (i i64) (n i64)
                         (c1 i64) (r2 i64) (ret-col i64) (needle t/XlsxCellVal) (approx bool)
@@ -244,9 +326,20 @@
                            ((fx< ci 1) (values (t/XErr "#VALUE!") vrem))
                            ((fx> ci width) (values (t/XErr "#REF!") vrem))
                            (t (let* ((col-cells (at (evalctx-col-sheets ctx) sidx))
-                                     (st (t/xlsx-col-lower-bound col-cells c1 r1)))
-                                (vlookup-sparse ctx sidx col-cells st (len col-cells) c1 r2
-                                                (fx+ c1 (fx- ci 1)) needle approx -1 vrem))))))))))))))))
+                                     (n (len col-cells))
+                                     (st (t/xlsx-col-lower-bound col-cells c1 r1))
+                                     (ret-col (fx+ c1 (fx- ci 1))))
+                                (if (not approx)
+                                  (vlookup-sparse ctx sidx col-cells st n c1 r2 ret-col needle nil -1 vrem)
+                                  (let ((end (col-upper-bound col-cells st n c1 r2)))
+                                    (if (fx<= (fx- end st) 8)
+                                      (vlookup-sparse ctx sidx col-cells st end c1 r2 ret-col needle t -1 vrem)
+                                      (bind ((hit i64) (nv i64)) (approx-resolve ctx sidx col-cells st end needle nil vrem)
+                                        (cond
+                                          ((fx= hit -3) (values (t/XErr "#NUM!") -1))
+                                          ((fx= hit -1) (values (t/XErr "#N/A") nv))
+                                          ((fx= hit -2) (vlookup-sparse ctx sidx col-cells st end c1 r2 ret-col needle t -1 vrem))
+                                          (t (values (eval-cell-at ctx sidx (t/xlsxcell-row (at col-cells hit)) ret-col) nv))))))))))))))))))))))
 
   ;; Scan populated cells in row r1 over columns [c1 .. c2] via row-major cells for HLOOKUP.
   (def- hlookup-sparse ((ctx EvalCtx) (sidx i64) (cells (vec t/XlsxCell)) (i i64) (n i64)
@@ -296,9 +389,20 @@
                            ((fx> ri height) (values (t/XErr "#REF!") vrem))
                            (t (let* ((sh (at (t/xlsxworkbook-sheets (evalctx-wb ctx)) sidx))
                                      (cells (t/xlsxsheet-cells sh))
-                                     (st (t/xlsx-sheet-lower-bound sh r1 c1)))
-                                (hlookup-sparse ctx sidx cells st (len cells) r1 c2
-                                                (fx+ r1 (fx- ri 1)) needle approx -1 vrem))))))))))))))))
+                                     (n (len cells))
+                                     (st (t/xlsx-sheet-lower-bound sh r1 c1))
+                                     (ret-row (fx+ r1 (fx- ri 1))))
+                                (if (not approx)
+                                  (hlookup-sparse ctx sidx cells st n r1 c2 ret-row needle nil -1 vrem)
+                                  (let ((end (row-upper-bound cells st n r1 c2)))
+                                    (if (fx<= (fx- end st) 8)
+                                      (hlookup-sparse ctx sidx cells st end r1 c2 ret-row needle t -1 vrem)
+                                      (bind ((hit i64) (nv i64)) (approx-resolve ctx sidx cells st end needle nil vrem)
+                                        (cond
+                                          ((fx= hit -3) (values (t/XErr "#NUM!") -1))
+                                          ((fx= hit -1) (values (t/XErr "#N/A") nv))
+                                          ((fx= hit -2) (hlookup-sparse ctx sidx cells st end r1 c2 ret-row needle t -1 vrem))
+                                          (t (values (eval-cell-at ctx sidx ret-row (t/xlsxcell-col (at cells hit))) nv))))))))))))))))))))))
 
   ;; Evaluate INDEX(range, row_num [, col_num]) with clamped integer coercions (never raises on 1E300).
   (def fn-index ((ctx EvalCtx) (sidx i64) (r1 i64) (c1 i64) (r2 i64) (c2 i64)
@@ -382,11 +486,33 @@
                       (if is-row
                         (let* ((sh (at (t/xlsxworkbook-sheets (evalctx-wb ctx)) sidx))
                                (cells (t/xlsxsheet-cells sh))
+                               (n (len cells))
                                (st (t/xlsx-sheet-lower-bound sh r1 c1)))
-                          (match-sparse-loop ctx sidx cells st (len cells) r1 c1 r2 c2 t needle mt -1 vrem))
+                          (if (fx= mt 0)
+                            (match-sparse-loop ctx sidx cells st n r1 c1 r2 c2 t needle mt -1 vrem)
+                            (let ((end (row-upper-bound cells st n r1 c2)))
+                              (if (fx<= (fx- end st) 8)
+                                (match-sparse-loop ctx sidx cells st end r1 c1 r2 c2 t needle mt -1 vrem)
+                                (bind ((hit i64) (nv i64)) (approx-resolve ctx sidx cells st end needle (fx< mt 0) vrem)
+                                  (cond
+                                    ((fx= hit -3) (values (t/XErr "#NUM!") -1))
+                                    ((fx= hit -1) (values (t/XErr "#N/A") nv))
+                                    ((fx= hit -2) (match-sparse-loop ctx sidx cells st end r1 c1 r2 c2 t needle mt -1 vrem))
+                                    (t (values (t/XNum (f64 (fx+ (fx- (t/xlsxcell-col (at cells hit)) c1) 1))) nv))))))))
                         (let* ((ccells (at (evalctx-col-sheets ctx) sidx))
+                               (n (len ccells))
                                (st (t/xlsx-col-lower-bound ccells c1 r1)))
-                          (match-sparse-loop ctx sidx ccells st (len ccells) r1 c1 r2 c2 nil needle mt -1 vrem)))))))))))))
+                          (if (fx= mt 0)
+                            (match-sparse-loop ctx sidx ccells st n r1 c1 r2 c2 nil needle mt -1 vrem)
+                            (let ((end (col-upper-bound ccells st n c1 r2)))
+                              (if (fx<= (fx- end st) 8)
+                                (match-sparse-loop ctx sidx ccells st end r1 c1 r2 c2 nil needle mt -1 vrem)
+                                (bind ((hit i64) (nv i64)) (approx-resolve ctx sidx ccells st end needle (fx< mt 0) vrem)
+                                  (cond
+                                    ((fx= hit -3) (values (t/XErr "#NUM!") -1))
+                                    ((fx= hit -1) (values (t/XErr "#N/A") nv))
+                                    ((fx= hit -2) (match-sparse-loop ctx sidx ccells st end r1 c1 r2 c2 nil needle mt -1 vrem))
+                                    (t (values (t/XNum (f64 (fx+ (fx- (t/xlsxcell-row (at ccells hit)) r1) 1))) nv)))))))))))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Criteria matcher with Excel wildcards (*, ?, ~) and sparse SUMIF / COUNTIF

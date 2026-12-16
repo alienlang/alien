@@ -157,7 +157,7 @@
 
   ;; Bit length of a nonnegative fixnum below 2^33.
   (def- bit-length ((n i64) (acc i64)) -> i64
-    (if (fx= n 0) acc (bit-length (fxshr n 1) (fx+ acc 1))))
+    (if (fx<= n 0) acc (fx+ acc (fx- 64 (i64-clz n)))))
 
   ;; Correctly rounded (nearest, ties to even) f64 of the unsigned 64-bit magnitude hi:lo.
   (def- u64-to-f64 ((tab f64-vec) (hi i64) (lo i64)) -> f64

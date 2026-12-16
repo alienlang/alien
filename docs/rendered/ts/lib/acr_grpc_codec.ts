@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 76 fns, 3 structs | 0 effectful]
+// [Alien pure view (ts) | 90 fns, 6 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -70,7 +70,7 @@ import * as _cu from "./common_util";
 import * as h1x from "./http1_lex";
 
 export namespace acr_grpc_codec {
-  // export: imin, ms-until, u32-be, u16-be, rd-u16, rd-u32, starts-with, ends-with, grpc-pct-encode, grpc-pct-decode, grpc-base64-encode, grpc-base64-decode, grpc-binary-metadata-values, grpc-parse-timeout, grpc-format-timeout, grpc-http-status-to-code, parse-digits, md-to-wire, md-decode, pairs-to-map, grpc-content-type-p, gsreqhdrs, make-gsreqhdrs, gsreqhdrs-err, gsreqhdrs-pseudo, gsreqhdrs-headers, gsflood, gs-flood-new, gs-flood-ctl, gs-flood-open, gs-flood-reset, gs-parse-hdrs, gs-req-hdrs, gs-hdr-clen, gs-hpack-decode, strip-headers, strip-data, chunks-len, header-frames, status-pairs, resp-pairs, call-headers, parse-status, grpc-path-ok, grpcsettings, grpcsettings-err, grpcsettings-has-ht, grpcsettings-ht, grpcsettings-min-ht, grpcsettings-iw, grpcsettings-mf, grpcsettings-ms, grpc-settings-has-iws-p, grpc-parse-settings
+  // export: imin, ms-until, u32-be, u16-be, rd-u16, rd-u32, starts-with, ends-with, grpc-pct-encode, grpc-pct-decode, grpc-base64-encode, grpc-base64-decode, grpc-binary-metadata-values, grpc-parse-timeout, grpc-format-timeout, grpc-http-status-to-code, parse-digits, md-to-wire, md-decode, pairs-to-map, grpc-content-type-p, gsreqhdrs, make-gsreqhdrs, gsreqhdrs-err, gsreqhdrs-pseudo, gsreqhdrs-headers, gsflood, gs-flood-new, gs-flood-ctl, gs-flood-open, gs-flood-reset, gs-parse-hdrs, gs-req-hdrs, gs-hdr-clen, gs-hpack-decode, strip-headers, strip-data, chunks-len, header-frames, status-pairs, resp-pairs, call-headers, parse-status, grpc-path-ok, grpcsettings, grpcsettings-err, grpcsettings-has-ht, grpcsettings-ht, grpcsettings-min-ht, grpcsettings-iw, grpcsettings-mf, grpcsettings-ms, grpc-settings-has-iws-p, grpc-parse-settings, dlheap, dltip, dl-empty-p, dl-top-at, dl-top-sid, dl-push, dl-pop, gsstreamidx, make-gsstreamidx, gsstreamidx-dl, gsstreamidx-dl-n, gsstreamidx-busy, gsstreamidx-out-sids, gs-idx-empty, gs-idx-drop, gs-idx-put, gs-idx-pop, gs-idx-with-dl
 
   /** Smaller of two integers. */
   export function imin(a: bigint, b: bigint): bigint {
@@ -1228,6 +1228,185 @@ export namespace acr_grpc_codec {
     } else {
       return parseSettingsGo(p, 0n, n, oldIw, maxWin, fromServer, null, 0n, 0n, oldIw, oldMf, oldMs);
     }
+  }
+
+  /** Persistent leftist min-heap ordered by (at-ns, sid) for O(1) earliest-deadline peek. */
+  export type DlHeap = { tag: "DlTip" } | { tag: "DlNode"; at: bigint; sid: bigint; rank: bigint; l: DlHeap; r: DlHeap };
+  export function DlTip(): DlHeap { return { tag: "DlTip" }; }
+  export function DlNode(at: bigint, sid: bigint, rank: bigint, l: DlHeap, r: DlHeap): DlHeap { return { tag: "DlNode", at, sid, rank, l, r }; }
+
+  /** Spine frame pushed during tail-recursive leftist merge so stack usage stays O(1). */
+  export interface DlFrame {
+    readonly at: bigint;
+    readonly sid: bigint;
+    readonly l: DlHeap;
+  }
+
+  /** Right-spine rank of a leftist heap node (0 for empty). */
+  // local
+  function dlRank(h: DlHeap): bigint {
+    const __xar_m = h;
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "DlNode")) {
+      const r = __xar_m.rank;
+      return r;
+    }
+    return 0n;
+  }
+
+  /** Build a leftist heap node preserving rank(left) >= rank(right). */
+  // local
+  function dlMk(at: bigint, sid: bigint, a: DlHeap, b: DlHeap): DlHeap {
+    const ra = dlRank(a);
+    const rb = dlRank(b);
+    if ((ra >= rb)) {
+      return DlNode(at, sid, al_wrap((rb + 1n)), a, b);
+    } else {
+      return DlNode(at, sid, al_wrap((ra + 1n)), b, a);
+    }
+  }
+
+  /** Rebuild merged spine bottom-up in O(1) stack. */
+  // local
+  function dlUnwind(fs: readonly DlFrame[], acc: DlHeap): DlHeap {
+    if ((fs === null)) {
+      return acc;
+    } else {
+      const f = head(fs);
+      return dlUnwind(tail(fs), dlMk(dlframeAt(f), dlframeSid(f), dlframeL(f), acc));
+    }
+  }
+
+  /** Strictly self-tail-recursive leftist heap merge ordered by ascending (at, sid). */
+  // local
+  function dlMergeGo(a: DlHeap, b: DlHeap, fs: readonly DlFrame[]): DlHeap {
+    const __xar_m = a;
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "DlTip")) {
+      return dlUnwind(fs, b);
+    }
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "DlNode")) {
+      const aa = __xar_m.at;
+      const as = __xar_m.sid;
+      const al = __xar_m.l;
+      const ar = __xar_m.r;
+      const __xar_m_2 = b;
+      if ((__xar_m_2 !== null && typeof __xar_m_2 === "object" && __xar_m_2.tag === "DlTip")) {
+        return dlUnwind(fs, a);
+      }
+      if ((__xar_m_2 !== null && typeof __xar_m_2 === "object" && __xar_m_2.tag === "DlNode")) {
+        const ba = __xar_m_2.at;
+        const bs = __xar_m_2.sid;
+        const bl = __xar_m_2.l;
+        const br = __xar_m_2.r;
+        if (((aa < ba) || ((aa === ba) && (as <= bs)))) {
+          return dlMergeGo(ar, b, cons(makeDlframe(aa, as, al), fs));
+        } else {
+          return dlMergeGo(a, br, cons(makeDlframe(ba, bs, bl), fs));
+        }
+      }
+      return null;
+    }
+    return null;
+  }
+
+  /** True when deadline heap h is empty. */
+  export function dlEmptyP(h: DlHeap): boolean {
+    const __xar_m = h;
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "DlTip")) {
+      return true;
+    }
+    return null;
+  }
+
+  /** Earliest deadline timestamp at the root of h (0 when empty). */
+  export function dlTopAt(h: DlHeap): bigint {
+    const __xar_m = h;
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "DlNode")) {
+      const at = __xar_m.at;
+      return at;
+    }
+    return 0n;
+  }
+
+  /** Stream id of the earliest deadline entry at the root of h (0 when empty). */
+  export function dlTopSid(h: DlHeap): bigint {
+    const __xar_m = h;
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "DlNode")) {
+      const sid = __xar_m.sid;
+      return sid;
+    }
+    return 0n;
+  }
+
+  /** Push (at, sid) into the persistent deadline min-heap in O(log S). */
+  export function dlPush(h: DlHeap, at: bigint, sid: bigint): DlHeap {
+    return dlMergeGo(h, DlNode(at, sid, 1n, DlTip(), DlTip()), null);
+  }
+
+  /** Drop the minimum entry from the persistent deadline min-heap in O(log S). */
+  export function dlPop(h: DlHeap): DlHeap {
+    const __xar_m = h;
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "DlNode")) {
+      const l = __xar_m.l;
+      const r = __xar_m.r;
+      return dlMergeGo(l, r, null);
+    }
+    return h;
+  }
+
+  /** Per-connection O(1) stream index: lazy deadline min-heap, live busy-handler count, and pending-output stream set. */
+  export interface GsStreamIdx {
+    readonly dl: DlHeap;
+    readonly dlN: bigint;
+    readonly busy: bigint;
+    readonly outSids: ReadonlyMap<bigint, boolean>;
+  }
+
+  /** Empty stream index for a fresh gRPC server connection. */
+  export function gsIdxEmpty(): GsStreamIdx {
+    return makeGsstreamidx(DlTip(), 0n, 0n, new Map());
+  }
+
+  /** Replace the deadline heap and entry count while keeping busy count and pending-output set. */
+  export function gsIdxWithDl(ix: GsStreamIdx, h: DlHeap, n: bigint): GsStreamIdx {
+    return makeGsstreamidx(h, n, gsstreamidxBusy(ix), gsstreamidxOutSids(ix));
+  }
+
+  /** Pop one entry from the deadline heap of ix. */
+  export function gsIdxPop(ix: GsStreamIdx): GsStreamIdx {
+    const n1 = al_wrap((gsstreamidxDlN(ix) - 1n));
+    return makeGsstreamidx(
+      dlPop(gsstreamidxDl(ix)),
+      ((n1 < 0n) ? 0n : n1),
+      gsstreamidxBusy(ix),
+      gsstreamidxOutSids(ix)
+    );
+  }
+
+  /** Update stream index when removing sid (resets lazy deadline heap when last stream closes). */
+  export function gsIdxDrop(ix: GsStreamIdx, sid: bigint, wasBusy: boolean, nowEmpty: boolean): GsStreamIdx {
+    const b1 = (al_truthy(wasBusy) ? al_wrap((gsstreamidxBusy(ix) - 1n)) : gsstreamidxBusy(ix));
+    const os0 = gsstreamidxOutSids(ix);
+    const os1 = (os0.has(sid) ? mapDel(os0, sid) : os0);
+    return makeGsstreamidx(
+      (al_truthy(nowEmpty) ? DlTip() : gsstreamidxDl(ix)),
+      (al_truthy(nowEmpty) ? 0n : gsstreamidxDlN(ix)),
+      ((b1 < 0n) ? 0n : b1),
+      os1
+    );
+  }
+
+  /** Update stream index on stream insert/mutation with O(1) busy/out tracking and O(log S) deadline push. */
+  export function gsIdxPut(ix: GsStreamIdx, sid: bigint, oldBusy: boolean, newBusy: boolean, newOut: boolean, addD: boolean, d: bigint, addA: boolean, a: bigint): GsStreamIdx {
+    const b1 = al_wrap((gsstreamidxBusy(ix) + (al_truthy(newBusy) ? (al_truthy(oldBusy) ? 0n : 1n) : (al_truthy(oldBusy) ? -1n : 0n))));
+    const os0 = gsstreamidxOutSids(ix);
+    const os1 = (al_truthy(newOut) ? (os0.has(sid) ? os0 : mapPut(os0, sid, true)) : (os0.has(sid) ? mapDel(os0, sid) : os0));
+    const h0 = gsstreamidxDl(ix);
+    const n0 = gsstreamidxDlN(ix);
+    const h1 = (al_truthy(addD) ? dlPush(h0, d, sid) : h0);
+    const n1 = (al_truthy(addD) ? al_wrap((n0 + 1n)) : n0);
+    const h2_2 = (al_truthy(addA) ? dlPush(h1, a, sid) : h1);
+    const n2 = (al_truthy(addA) ? al_wrap((n1 + 1n)) : n1);
+    return makeGsstreamidx(h2_2, n2, ((b1 < 0n) ? 0n : b1), os1);
   }
 
 }

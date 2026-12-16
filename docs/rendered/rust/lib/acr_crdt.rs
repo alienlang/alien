@@ -1058,7 +1058,7 @@ pub mod acr_crdt {
                 None
             } else {
                 let dr = dec_bool_map(s, tail(kr));
-                if (dr.is_none() || map_keys(head(dr)).is_none()) {
+                if (dr.is_none() || (head(dr).len() == 0)) {
                     None
                 } else {
                     dec_orset_adds_loop(s, tail(dr), al_wrap((rem - 1)), head(kr), map_put(acc, head(kr), head(dr)))

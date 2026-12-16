@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 80 fns, 10 structs | 11 effectful]
+// [Alien pure view (cpp) | 82 fns, 10 structs | 12 effectful]
 
 #include <any>
 #include <cstddef>
@@ -738,18 +738,39 @@ struct FillStep {
   }
 }
 
-/// Non-blocking drain of up to n additional ready UDP datagrams on a GRO socket.
+/// Prepend elements of xs onto rev in reverse order in O(|xs|).
+// local
+[[nodiscard]] std::vector<std::pair<std::string, std::pair<std::string, std::vector<int64_t>>>> gro_rev_onto(std::vector<std::pair<std::string, std::pair<std::string, std::vector<int64_t>>>> xs, std::vector<std::pair<std::string, std::pair<std::string, std::vector<int64_t>>>> rev) {
+  if (al_list_empty(xs)) {
+    return rev;
+  } else {
+    return gro_rev_onto(al_tail(xs), al_cons(al_head(xs), rev));
+  }
+}
+
+/// Tail-recursive O(N) GRO drain loop accumulating batches in reverse order.
+// local
+// effects: !io
+[[nodiscard]] std::vector<std::pair<std::string, std::pair<std::string, std::vector<int64_t>>>> gro_drain_rev(int64_t fd, int64_t n, std::vector<std::pair<std::string, std::pair<std::string, std::vector<int64_t>>>> rev) {
+  if (n <= int64_t{0}) {
+    return al_reverse(rev);
+  } else {
+    const auto more = net::acr_udp_recv_gro(fd, int64_t{65535}, int64_t{0});
+    if (al_is_null(more)) {
+      return al_reverse(rev);
+    } else {
+      return gro_drain_rev(fd, al_fx_sub(n, int64_t{1}), gro_rev_onto(more, rev));
+    }
+  }
+}
+
+/// Non-blocking drain of up to n additional ready UDP datagrams on a GRO socket in O(N).
 // effects: !io
 [[nodiscard]] std::vector<std::pair<std::string, std::pair<std::string, std::vector<int64_t>>>> gro_drain(int64_t fd, int64_t n, std::vector<std::pair<std::string, std::pair<std::string, std::vector<int64_t>>>> acc) {
   if (n <= int64_t{0}) {
     return acc;
   } else {
-    const auto more = net::acr_udp_recv_gro(fd, int64_t{65535}, int64_t{0});
-    if (al_is_null(more)) {
-      return acc;
-    } else {
-      return gro_drain(fd, al_fx_sub(n, int64_t{1}), al_append(acc, more));
-    }
+    return gro_drain_rev(fd, n, al_reverse(acc));
   }
 }
 

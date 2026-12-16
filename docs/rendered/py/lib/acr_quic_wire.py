@@ -1,7 +1,8 @@
-# [Alien pure view (python) | 157 fns, 13 structs | 2 effectful]
+# [Alien pure view (python) | 175 fns, 15 structs | 2 effectful]
 from __future__ import annotations
 from dataclasses import dataclass
 from typing import Generic, TypeVar
+A = TypeVar("A")
 F = TypeVar("F")
 # Alien semantics helpers used below
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
@@ -37,7 +38,7 @@ def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum
 
 # module acr_quic_wire
 
-# export: b1, be32, rd24, rd32, be-int, zeros, xor-bytes, ct-eq, imin, imax, fx-sat-add, fx-sat-sub, fx-sat-mul-pos, hex-loop, unhex, hexc, vlq-ceiling, vlq-encode, vlq, vlq-size-at, vlq-ok, vlq-at, vlq-decode, vlqs, pn-bytes, enc-ack, max-stream-count, zero-run, stream-count-at, dec-ack-ranges, dec-lenbytes, pn-nonce, hp-mask, pad-min, pad-short-1200, reserved-set, qsent, make-qsent, qsent-pn, qsent-time, qsent-size, qsent-frames, chunktree, cktip, senttree, sntip, qstream, make-qstream, qstream-id, qstream-tx-head, qstream-tx-pos, qstream-tx-q, qstream-tx-rq, qstream-tx-unsent, qstream-tx-off, qstream-tx-fin, qstream-tx-fin-sent, qstream-tx-max, qstream-tx-reset, qstream-rx-chunks, qstream-rx-off, qstream-rx-ready, qstream-rx-ready-len, qstream-rx-fin, qstream-rx-high, qstream-rx-max, qstream-rx-read, qstream-rx-reset, qstream-fin-delivered, qstream-with-tx-off, qstream-with-tx-fin, qstream-with-tx-fin-sent, qstream-with-tx-max, qstream-with-tx-reset, qstream-with-rx-chunks, qstream-with-rx-ready, qstream-with-rx-ready-len, qstream-with-rx-fin, qstream-with-rx-max, qstream-with-rx-read, qstream-with-rx-reset, qstream-with-fin-delivered, qcong, make-qcong, qcong-cwnd, qcong-ssthresh, qcong-bif, qcong-recovery, qcong-srtt, qcong-rttvar, qcong-latest, qcong-pto-count, qcong-probes, qcong-w-max, qcong-w-last-max, qcong-epoch-start, qcong-origin-point, qcong-k-ms, qcong-w-est, qcong-min-rtt, qcong-curr-rtt-min, qcong-rtt-samples, qcong-css-rounds, qcong-with-cwnd, qcong-with-ssthresh, qcong-with-bif, qcong-with-recovery, qcong-with-srtt, qcong-with-rttvar, qcong-with-latest, qcong-with-pto-count, qcong-with-probes, qcong-with-w-max, qcong-with-w-last-max, qcong-with-epoch-start, qcong-with-origin-point, qcong-with-k-ms, qcong-with-w-est, qcong-with-min-rtt, qcong-with-curr-rtt-min, qcong-with-rtt-samples, qcong-with-css-rounds, qflow, make-qflow, qflow-peer-max-data, qflow-tx-data, qflow-rx-max-data, qflow-rx-data, qflow-rx-read, qflow-peer-sd-bl, qflow-peer-sd-br, qflow-peer-sd-uni, qflow-peer-max-bidi, qflow-peer-max-uni, qflow-next-bidi, qflow-next-uni, qflow-peer-bidi-count, qflow-peer-uni-count, qflow-our-max-bidi, qflow-our-max-uni, qflow-peer-bidi-closed, qflow-peer-uni-closed, qflow-peer-acl, qflow-peer-no-mig, qflow-local-no-mig, qflow-peer-max-udp, qflow-with-peer-max-data, qflow-with-tx-data, qflow-with-rx-max-data, qflow-with-rx-data, qflow-with-rx-read, qflow-with-peer-max-bidi, qflow-with-peer-max-uni, qflow-with-next-bidi, qflow-with-next-uni, qflow-with-peer-bidi-count, qflow-with-peer-uni-count, qflow-with-our-max-bidi, qflow-with-our-max-uni, qflow-with-peer-bidi-closed, qflow-with-peer-uni-closed, qflow-with-peer-acl, qflow-with-peer-no-mig, qflow-with-peer-max-udp, qcnt, make-qcnt, qcnt-sent, qcnt-recv, qcnt-lost, qcnt-retx, qcnt-dropped, qcnt-app-elic, qcnt-with-sent, qcnt-with-recv, qcnt-with-lost, qcnt-with-retx, qcnt-with-dropped, qcnt-with-app-elic, qhs, make-qhs, qhs-priv, qhs-pub, qhs-random, qhs-transcript, qhs-hs-secret, qhs-c-hs, qhs-s-hs, qhs-peer-key, qhs-step, qhs-cipher, qhs-cipher-pref, qhs-with-priv, qhs-with-transcript, qhs-with-hs-secret, qhs-with-c-hs, qhs-with-s-hs, qhs-with-peer-key, qhs-with-step, qhs-with-cipher, new-stream, seed-bytes, random-seed, sent-bytes, take-ranges, ranges-add-loop, drop-ranges, ranges-has, rxins, rxins-chunks, rxins-off, rxins-data, rxins-ok, stream-chunk-cap, crypto-chunk-cap, ck-count, ck-bytes, reasm-insert, chunks-len, rev-onto, tp-int, tp-bytes, decode-tp, peer-tp-flow, hs-wrap, hs-secrets, ap-secrets, finished-mac, cv-content, alpn-bytes, sn-count, sn-tmax, sn-put, sn-get, sn-min, sn-drop-min, sn-del, sn-del-acked, sn-range-desc, sn-all, loss-delay, pto-period, rtt-update, cc-on-ack, cc-on-loss, acked-packets, lost-packets, loss-deadline-loop, dl-min, uni-sid, stream-sendable, stream-tx-done, drop-sid, max-path-resps, pn-sum, max-pkt, deadline-after, max-server-conns, dgram-dcid, call-tag, vlq-len, vlq-decode-min, pn-encode-len, pn-decode, pn-window-add, pn-window-dup, hdrraw, hdrraw-long, hdrraw-ptype, hdrraw-dcid, hdrraw-scid, hdrraw-token, hdrraw-pnoff, hdrraw-end, parse-hdr-raw, map-keys-for, list-drop-eq, map-del-keys, map-put-val, dec-ack-raw, dec-stream-raw, dec-close-raw, dec-new-cid-raw, stream-totals-map, window-end, encode-tp-raw, streamrxres, streamrxres-err, streamrxres-msg, streamrxres-st, streamrxres-fl, stream-rx-step, streamresetres, streamresetres-err, streamresetres-msg, streamresetres-st, streamresetres-fl, streamresetres-credit, stream-reset-step, flow-credit-streams, flow-open-stream, creditres, creditres-st, creditres-fl, creditres-smax, creditres-cmax, flow-consume-credit
+# export: b1, be32, rd24, rd32, be-int, zeros, xor-bytes, ct-eq, imin, imax, fx-sat-add, fx-sat-sub, fx-sat-mul-pos, hex-loop, unhex, hexc, vlq-ceiling, vlq-encode, vlq, vlq-size-at, vlq-ok, vlq-at, vlq-decode, vlqs, pn-bytes, enc-ack, max-stream-count, zero-run, stream-count-at, dec-ack-ranges, dec-lenbytes, pn-nonce, hp-mask, pad-min, pad-short-1200, reserved-set, qsent, make-qsent, qsent-pn, qsent-time, qsent-size, qsent-frames, chunktree, cktip, senttree, sntip, qstream, make-qstream, qstream-id, qstream-tx-head, qstream-tx-pos, qstream-tx-q, qstream-tx-rq, qstream-tx-unsent, qstream-tx-off, qstream-tx-fin, qstream-tx-fin-sent, qstream-tx-max, qstream-tx-reset, qstream-rx-chunks, qstream-rx-off, qstream-rx-ready, qstream-rx-ready-len, qstream-rx-fin, qstream-rx-high, qstream-rx-max, qstream-rx-read, qstream-rx-reset, qstream-fin-delivered, qstream-with-tx-off, qstream-with-tx-fin, qstream-with-tx-fin-sent, qstream-with-tx-max, qstream-with-tx-reset, qstream-with-rx-chunks, qstream-with-rx-ready, qstream-with-rx-ready-len, qstream-with-rx-fin, qstream-with-rx-max, qstream-with-rx-read, qstream-with-rx-reset, qstream-with-fin-delivered, qcong, make-qcong, qcong-cwnd, qcong-ssthresh, qcong-bif, qcong-recovery, qcong-srtt, qcong-rttvar, qcong-latest, qcong-pto-count, qcong-probes, qcong-w-max, qcong-w-last-max, qcong-epoch-start, qcong-origin-point, qcong-k-ms, qcong-w-est, qcong-min-rtt, qcong-curr-rtt-min, qcong-rtt-samples, qcong-css-rounds, qcong-with-cwnd, qcong-with-ssthresh, qcong-with-bif, qcong-with-recovery, qcong-with-srtt, qcong-with-rttvar, qcong-with-latest, qcong-with-pto-count, qcong-with-probes, qcong-with-w-max, qcong-with-w-last-max, qcong-with-epoch-start, qcong-with-origin-point, qcong-with-k-ms, qcong-with-w-est, qcong-with-min-rtt, qcong-with-curr-rtt-min, qcong-with-rtt-samples, qcong-with-css-rounds, qflow, make-qflow, qflow-peer-max-data, qflow-tx-data, qflow-rx-max-data, qflow-rx-data, qflow-rx-read, qflow-peer-sd-bl, qflow-peer-sd-br, qflow-peer-sd-uni, qflow-peer-max-bidi, qflow-peer-max-uni, qflow-next-bidi, qflow-next-uni, qflow-peer-bidi-count, qflow-peer-uni-count, qflow-our-max-bidi, qflow-our-max-uni, qflow-peer-bidi-closed, qflow-peer-uni-closed, qflow-peer-acl, qflow-peer-no-mig, qflow-local-no-mig, qflow-peer-max-udp, qflow-with-peer-max-data, qflow-with-tx-data, qflow-with-rx-max-data, qflow-with-rx-data, qflow-with-rx-read, qflow-with-peer-max-bidi, qflow-with-peer-max-uni, qflow-with-next-bidi, qflow-with-next-uni, qflow-with-peer-bidi-count, qflow-with-peer-uni-count, qflow-with-our-max-bidi, qflow-with-our-max-uni, qflow-with-peer-bidi-closed, qflow-with-peer-uni-closed, qflow-with-peer-acl, qflow-with-peer-no-mig, qflow-with-peer-max-udp, qcnt, make-qcnt, qcnt-sent, qcnt-recv, qcnt-lost, qcnt-retx, qcnt-dropped, qcnt-app-elic, qcnt-with-sent, qcnt-with-recv, qcnt-with-lost, qcnt-with-retx, qcnt-with-dropped, qcnt-with-app-elic, qhs, make-qhs, qhs-priv, qhs-pub, qhs-random, qhs-transcript, qhs-hs-secret, qhs-c-hs, qhs-s-hs, qhs-peer-key, qhs-step, qhs-cipher, qhs-cipher-pref, qhs-with-priv, qhs-with-transcript, qhs-with-hs-secret, qhs-with-c-hs, qhs-with-s-hs, qhs-with-peer-key, qhs-with-step, qhs-with-cipher, new-stream, seed-bytes, random-seed, sent-bytes, take-ranges, ranges-add-loop, drop-ranges, ranges-has, rxins, rxins-chunks, rxins-off, rxins-data, rxins-ok, stream-chunk-cap, crypto-chunk-cap, ck-count, ck-bytes, reasm-insert, chunks-len, rev-onto, tp-int, tp-bytes, decode-tp, peer-tp-flow, hs-wrap, hs-secrets, ap-secrets, finished-mac, cv-content, alpn-bytes, sn-count, sn-tmax, sn-put, sn-get, sn-min, sn-drop-min, sn-del, sn-del-acked, sn-range-desc, sn-all, loss-delay, pto-period, rtt-update, cc-on-ack, cc-on-loss, acked-packets, lost-packets, loss-deadline-loop, dl-min, uni-sid, stream-sendable, stream-tx-done, drop-sid, max-path-resps, pn-sum, max-pkt, deadline-after, max-server-conns, dgram-dcid, call-tag, vlq-len, vlq-decode-min, pn-encode-len, pn-decode, pn-window-add, pn-window-dup, hdrraw, hdrraw-long, hdrraw-ptype, hdrraw-dcid, hdrraw-scid, hdrraw-token, hdrraw-pnoff, hdrraw-end, parse-hdr-raw, map-keys-for, list-drop-eq, map-del-keys, map-put-val, dec-ack-raw, dec-stream-raw, dec-close-raw, dec-new-cid-raw, stream-totals-map, window-end, encode-tp-raw, streamrxres, streamrxres-err, streamrxres-msg, streamrxres-st, streamrxres-fl, stream-rx-step, streamresetres, streamresetres-err, streamresetres-msg, streamresetres-st, streamresetres-fl, streamresetres-credit, stream-reset-step, flow-credit-streams, flow-open-stream, creditres, creditres-st, creditres-fl, creditres-smax, creditres-cmax, flow-consume-credit, ranges-to-vec, range-vec-has, sidq, sidq-empty, sidq-single, sidq-empty-p, sidq-push, sidq-pop, fifoq, fifoq-empty, fifoq-empty-p, fifoq-push, fifoq-pop, fifoq-drop-eq
 
 import acr_tls_crypto as tc
 
@@ -683,27 +684,35 @@ def acr_quic_wire__take_ranges(rs: list[tuple[int, int]], n: int, acc: list[tupl
     else:
         return acr_quic_wire__take_ranges(tail(rs), al_wrap((n - 1)), cons(head(rs), acc))
 
+# Prepend reversed prefix ranges onto tail in one pass without append.
+# local
+def acr_quic_wire__rev_ranges(pre: list[tuple[int, int]], tail_2: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    if (pre is None):
+        return tail_2
+    else:
+        return acr_quic_wire__rev_ranges(tail(pre), cons(head(pre), tail_2))
+
 # Insert pn into descending disjoint ranges, merging neighbours (overflow-safe at hi = 2^60 - 1).
 def acr_quic_wire__ranges_add_loop(rs: list[tuple[int, int]], pn: int, prefix: list[tuple[int, int]]) -> list[tuple[int, int]]:
     if (rs is None):
-        return append(reverse(prefix), [cons(pn, pn)])
+        return acr_quic_wire__rev_ranges(prefix, [cons(pn, pn)])
     else:
         hi = head(head(rs))
         lo = tail(head(rs))
         if ((pn > hi) and (al_wrap((pn - hi)) > 1)):
-            return append(reverse(prefix), cons(cons(pn, pn), rs))
+            return acr_quic_wire__rev_ranges(prefix, cons(cons(pn, pn), rs))
         elif ((pn > hi) and al_num_eq(al_wrap((pn - hi)), 1)):
-            return append(reverse(prefix), cons(cons(pn, lo), tail(rs)))
+            return acr_quic_wire__rev_ranges(prefix, cons(cons(pn, lo), tail(rs)))
         elif (pn >= lo):
-            return append(reverse(prefix), rs)
+            return acr_quic_wire__rev_ranges(prefix, rs)
         elif al_num_eq(al_wrap((lo - pn)), 1):
             rest = tail(rs)
             if ((not (rest is None)) and
                 (pn > head(head(rest))) and
                 al_num_eq(al_wrap((pn - head(head(rest)))), 1)):
-                return append(reverse(prefix), cons(cons(hi, tail(head(rest))), tail(rest)))
+                return acr_quic_wire__rev_ranges(prefix, cons(cons(hi, tail(head(rest))), tail(rest)))
             else:
-                return append(reverse(prefix), cons(cons(hi, pn), rest))
+                return acr_quic_wire__rev_ranges(prefix, cons(cons(hi, pn), rest))
         else:
             return acr_quic_wire__ranges_add_loop(tail(rs), pn, cons(head(rs), prefix))
 
@@ -723,10 +732,178 @@ def acr_quic_wire__ranges_has(rs: list[tuple[int, int]], pn: int) -> bool:
     else:
         return acr_quic_wire__ranges_has(tail(rs), pn)
 
-# True when pn lies in one of the acknowledged ranges.
+# Merge two descending range lists ordered by high bound (car) into reversed accumulator.
 # local
-def acr_quic_wire__in_ranges(rs: list[tuple[int, int]], pn: int) -> bool:
-    return acr_quic_wire__ranges_has(rs, pn)
+def acr_quic_wire__merge_ranges_desc(a: list[tuple[int, int]], b: list[tuple[int, int]], acc: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    if (a is None):
+        return acr_quic_wire__rev_ranges(acc, b)
+    elif (b is None):
+        return acr_quic_wire__rev_ranges(acc, a)
+    elif (head(head(a)) >= head(head(b))):
+        return acr_quic_wire__merge_ranges_desc(tail(a), b, cons(head(a), acc))
+    else:
+        return acr_quic_wire__merge_ranges_desc(a, tail(b), cons(head(b), acc))
+
+# Pairwise merge pass for bottom-up tail-recursive range merge sort.
+# local
+def acr_quic_wire__merge_range_runs(runs: list[list[tuple[int, int]]], acc: list[list[tuple[int, int]]]) -> list[list[tuple[int, int]]]:
+    if (runs is None):
+        return acc
+    elif (tail(runs) is None):
+        return cons(head(runs), acc)
+    else:
+        return acr_quic_wire__merge_range_runs(tail(tail(runs)), cons(acr_quic_wire__merge_ranges_desc(head(runs), head(tail(runs)), None), acc))
+
+# Reduce run list until one sorted descending range list remains.
+# local
+def acr_quic_wire__merge_runs_all(runs: list[list[tuple[int, int]]]) -> list[tuple[int, int]]:
+    if (runs is None):
+        return None
+    elif (tail(runs) is None):
+        return head(runs)
+    else:
+        return acr_quic_wire__merge_runs_all(acr_quic_wire__merge_range_runs(runs, None))
+
+# Keep only non-empty ranges (lo <= hi) as singleton runs for bottom-up sort.
+# local
+def acr_quic_wire__valid_range_runs(rs: list[tuple[int, int]], acc: list[list[tuple[int, int]]]) -> list[list[tuple[int, int]]]:
+    if (rs is None):
+        return acc
+    else:
+        r = head(rs)
+        return acr_quic_wire__valid_range_runs(tail(rs), (cons([r], acc) if (tail(r) <= head(r)) else acc))
+
+# Coalesce descending ranges sorted by hi into disjoint descending ranges.
+# local
+def acr_quic_wire__coalesce_ranges_desc(rs: list[tuple[int, int]], cur: tuple[int, int], acc: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    if (rs is None):
+        return reverse(cons(cur, acc))
+    else:
+        r = head(rs)
+        if (head(r) >= cur[1]):
+            return acr_quic_wire__coalesce_ranges_desc(tail(rs), cons(cur[0], acr_quic_wire__imin(cur[1], tail(r))), acc)
+        else:
+            return acr_quic_wire__coalesce_ranges_desc(tail(rs), r, cons(cur, acc))
+
+# Materialize a descending disjoint range vector for O(log R) range membership queries.
+def acr_quic_wire__ranges_to_vec(rs: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    if (rs is None):
+        return []
+    elif al_truthy(acr_quic_wire__ranges_descending(rs)):
+        return vec(*rs)
+    else:
+        sorted = acr_quic_wire__merge_runs_all(acr_quic_wire__valid_range_runs(rs, None))
+        if (sorted is None):
+            return []
+        else:
+            return vec(*(acr_quic_wire__coalesce_ranges_desc(tail(sorted), head(sorted), None)))
+
+# Binary search descending disjoint range vector rv[lo..hi) for pn in O(log R).
+# local
+def acr_quic_wire__range_vec_bs(rv: list[tuple[int, int]], pn: int, lo: int, hi: int) -> bool:
+    if (lo >= hi):
+        return None
+    else:
+        mid = (al_wrap((lo + hi)) >> 1)
+        r = al_at(rv, mid)
+        if (pn > head(r)):
+            return acr_quic_wire__range_vec_bs(rv, pn, lo, mid)
+        elif (pn < tail(r)):
+            return acr_quic_wire__range_vec_bs(rv, pn, al_wrap((mid + 1)), hi)
+        else:
+            return True
+
+# True when pn lies in any range of descending disjoint range vector rv in O(log R).
+def acr_quic_wire__range_vec_has(rv: list[tuple[int, int]], pn: int) -> bool:
+    return acr_quic_wire__range_vec_bs(rv, pn, 0, al_len(rv))
+
+# Deduplicated O(1)-amortized FIFO stream-id send queue.
+@dataclass(frozen=True)
+class AcrQuicWire__SidQ:
+    front: list[int]
+    back: list[int]
+    seen: dict[int, bool]
+
+# Empty SidQ.
+def acr_quic_wire__sidq_empty() -> AcrQuicWire__SidQ:
+    return acr_quic_wire__make_sidq(None, None, {})
+
+# Singleton SidQ containing sid.
+def acr_quic_wire__sidq_single(sid: int) -> AcrQuicWire__SidQ:
+    return acr_quic_wire__make_sidq([sid], None, map_put({}, sid, True))
+
+# True when SidQ has no queued stream IDs.
+def acr_quic_wire__sidq_empty_p(q: AcrQuicWire__SidQ) -> bool:
+    return (
+        al_bool((acr_quic_wire__sidq_front(q) is None)) and
+        al_bool((acr_quic_wire__sidq_back(q) is None))
+    )
+
+# Enqueue sid in O(1) unless already present.
+def acr_quic_wire__sidq_push(q: AcrQuicWire__SidQ, sid: int) -> AcrQuicWire__SidQ:
+    if (sid in acr_quic_wire__sidq_seen(q)):
+        return q
+    else:
+        return acr_quic_wire__make_sidq(
+            acr_quic_wire__sidq_front(q),
+            cons(sid, acr_quic_wire__sidq_back(q)),
+            map_put(acr_quic_wire__sidq_seen(q), sid, True)
+        )
+
+# Pop front stream ID from a non-empty SidQ in O(1) amortized.
+def acr_quic_wire__sidq_pop(q: AcrQuicWire__SidQ) -> tuple[int, AcrQuicWire__SidQ]:
+    f = acr_quic_wire__sidq_front(q)
+    if (f is None):
+        f1 = reverse(acr_quic_wire__sidq_back(q))
+        h = head(f1)
+        return cons(h, acr_quic_wire__make_sidq(tail(f1), None, map_del(acr_quic_wire__sidq_seen(q), h)))
+    else:
+        h = head(f)
+        return cons(
+            h,
+            acr_quic_wire__make_sidq(
+                tail(f),
+                acr_quic_wire__sidq_back(q),
+                map_del(acr_quic_wire__sidq_seen(q), h)
+            )
+        )
+
+# Generic O(1)-amortized Okasaki FIFO queue.
+@dataclass(frozen=True)
+class AcrQuicWire__FifoQ(Generic[A]):
+    front: list[A]
+    back: list[A]
+
+# Empty generic FIFO queue.
+def acr_quic_wire__fifoq_empty[A]() -> AcrQuicWire__FifoQ[A]:
+    return acr_quic_wire__make_fifoq(None, None)
+
+# True when generic FIFO queue q is empty.
+def acr_quic_wire__fifoq_empty_p[A](q: AcrQuicWire__FifoQ[A]) -> bool:
+    return (
+        al_bool((acr_quic_wire__fifoq_front(q) is None)) and
+        al_bool((acr_quic_wire__fifoq_back(q) is None))
+    )
+
+# Enqueue x at the back of q in O(1).
+def acr_quic_wire__fifoq_push[A](q: AcrQuicWire__FifoQ[A], x: A) -> AcrQuicWire__FifoQ[A]:
+    return acr_quic_wire__make_fifoq(acr_quic_wire__fifoq_front(q), cons(x, acr_quic_wire__fifoq_back(q)))
+
+# Pop the front item of non-empty queue q in O(1) amortized.
+def acr_quic_wire__fifoq_pop[A](q: AcrQuicWire__FifoQ[A]) -> tuple[A, AcrQuicWire__FifoQ[A]]:
+    f = acr_quic_wire__fifoq_front(q)
+    if (f is None):
+        f1 = reverse(acr_quic_wire__fifoq_back(q))
+        return cons(head(f1), acr_quic_wire__make_fifoq(tail(f1), None))
+    else:
+        return cons(head(f), acr_quic_wire__make_fifoq(tail(f), acr_quic_wire__fifoq_back(q)))
+
+# Remove all occurrences equal to target from q while preserving FIFO order.
+def acr_quic_wire__fifoq_drop_eq[A](q: AcrQuicWire__FifoQ[A], target: A) -> AcrQuicWire__FifoQ[A]:
+    return acr_quic_wire__make_fifoq(
+        acr_quic_wire__list_drop_eq(acr_quic_wire__fifoq_front(q), target, None),
+        acr_quic_wire__list_drop_eq(acr_quic_wire__fifoq_back(q), target, None)
+    )
 
 # Reassembly outcome: remaining out-of-order chunks (disjoint, all above off), new contiguous offset,
 # newly contiguous data, and ok nil when the insert would exceed the chunk-count cap.
@@ -1511,15 +1688,15 @@ def acr_quic_wire__ranges_desc_loop(rs: list[tuple[int, int]], prev: tuple[int, 
     else:
         return acr_quic_wire__ranges_desc_loop(tail(rs), head(rs))
 
-# In-flight packets of ps (ascending) inside any range of rs, prepended to acc (so in descending order).
+# In-flight packets of ps (ascending) inside any range of rv, prepended to acc (so in descending order).
 # local
-def acr_quic_wire__acked_scan[F](ps: list[AcrQuicWire__QSent[F]], rs: list[tuple[int, int]], acc: list[AcrQuicWire__QSent[F]]) -> list[AcrQuicWire__QSent[F]]:
+def acr_quic_wire__acked_scan[F](ps: list[AcrQuicWire__QSent[F]], rv: list[tuple[int, int]], acc: list[AcrQuicWire__QSent[F]]) -> list[AcrQuicWire__QSent[F]]:
     if (ps is None):
         return acc
     else:
-        return acr_quic_wire__acked_scan(tail(ps), rs, (
+        return acr_quic_wire__acked_scan(tail(ps), rv, (
             cons(head(ps), acc)
-            if al_truthy(acr_quic_wire__in_ranges(rs, acr_quic_wire__qsent_pn(head(ps))))
+            if al_truthy(acr_quic_wire__range_vec_has(rv, acr_quic_wire__qsent_pn(head(ps))))
             else acc
         ))
 
@@ -1533,12 +1710,12 @@ def acr_quic_wire__acked_ranges_loop[F](sent: AcrQuicWire__SentTree[F], rs: list
 
 # In-flight packets the ACK ranges cover, in descending packet number order. Decoded ranges are disjoint
 # and descending, so each costs one O(log n) range query plus the packets it acknowledges, never a pass
-# over every packet in flight; any other range list (built only by local callers) is scanned in full.
+# over every packet in flight; any other range list is sorted and queried in O((R + P) log R).
 def acr_quic_wire__acked_packets[F](sent: AcrQuicWire__SentTree[F], rs: list[tuple[int, int]]) -> list[AcrQuicWire__QSent[F]]:
     if al_truthy(acr_quic_wire__ranges_descending(rs)):
         return acr_quic_wire__acked_ranges_loop(sent, reverse(rs), None)
     else:
-        return acr_quic_wire__acked_scan(reverse(acr_quic_wire__sn_all(sent, None)), rs, None)
+        return acr_quic_wire__acked_scan(reverse(acr_quic_wire__sn_all(sent, None)), acr_quic_wire__ranges_to_vec(rs), None)
 
 # Packets of ps (in flight, numbered below la, descending) that cross the packet or time threshold, in
 # the same order.

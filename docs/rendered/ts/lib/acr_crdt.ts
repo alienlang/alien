@@ -1067,7 +1067,7 @@ export namespace acr_crdt {
         return null;
       } else {
         const dr = decBoolMap(s, tail(kr));
-        if (((dr === null) || (mapKeys(head(dr)) === null))) {
+        if (((dr === null) || (al_len(head(dr)) === 0n))) {
           return null;
         } else {
           return decOrsetAddsLoop(s, tail(dr), al_wrap((rem - 1n)), head(kr), mapPut(acc, head(kr), head(dr)));

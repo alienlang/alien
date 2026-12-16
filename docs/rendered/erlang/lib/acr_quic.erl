@@ -896,7 +896,7 @@ new_conn(Client, Fd, Ip, Port, Dcid, Scid, Odcid, Cfg, Seed, Now, Endpoint, Ciph
         new_space(no_keys(), no_keys()),
         new_space(no_keys(), no_keys()),
         #{},
-        nil,
+        sidq_empty(),
         nil,
         Flow,
         acr_quic_cc:cubic_new_cong(),
@@ -1439,14 +1439,11 @@ end).
 put_stream(C, St) ->
     qconn_with_streams(C, al_put(qconn_streams(C), qstream_id(St), St)).
 
-%% Append sid to the round-robin send queue unless already present.
+%% Append sid to the round-robin send queue in O(1) amortized unless already present.
 % local
 % -spec enqueue_send(qconn(), integer()) -> qconn().
 enqueue_send(C, Sid) ->
-    case al_truthy(member(Sid, qconn_sendq(C))) of
-        true -> C;
-        false -> qconn_with_sendq(C, (qconn_sendq(C) ++ [Sid]))
-    end.
+    qconn_with_sendq(C, sidq_push(qconn_sendq(C), Sid)).
 
 %% Re-enqueue every stream with pending data (after a MAX_DATA credit increase).
 % local
@@ -2434,7 +2431,7 @@ quic_debug_ku(Cfg, Cipher, TxSec, RxSec, St0, IntegLim, ConfLim, Mode, Ds) ->
             true -> build_packet(qconn_with_ku(C0, acr_quic_tx:qslotku_with_tx_pkts(Ku0, ConfLim)), 2, [{fping}], 1000);
             false -> C1 = qconn_with_sendq(
                 put_stream(C0, acr_quic_tx:stream_append_tx(new_stream(1, 65536, 65536), zeros(2000), nil)),
-                [1]
+                sidq_single(1)
             ),
             Np = next_packet(C1, 2),
             build_packet(al_car(Np), 2, al_cdr(Np), 1000)
@@ -2474,16 +2471,17 @@ take_pending(Fs, Room, Acc) ->
             end
     end.
 
-%% Pack STREAM frames round-robin; blocked streams rejoin on MAX_DATA or MAX_STREAM_DATA.
+%% Pack STREAM frames round-robin in O(1) amortized per pop/requeue; blocked streams rejoin on MAX_DATA or MAX_STREAM_DATA.
 % local
 % -spec fill_streams(qconn(), integer(), list(qframe()), integer()) -> {qconn(), list(qframe())}.
 fill_streams(C, Room, Acc, Tries) ->
     Q = qconn_sendq(C),
-    case ((Q =:= nil orelse Q =:= []) orelse (Room < 48) orelse (Tries > 64)) of
+    case (al_truthy(sidq_empty_p(Q)) orelse (Room < 48) orelse (Tries > 64)) of
         true -> al_cons(C, Acc);
         false ->
-            Sid = al_car(Q),
-            Rest = al_cdr(Q),
+            Pr = sidq_pop(Q),
+            Sid = al_car(Pr),
+            Rest = al_cdr(Pr),
             case (not maps:is_key(Sid, qconn_streams(C))) of
                 true -> fill_streams(qconn_with_sendq(C, Rest), Room, Acc, Tries);
                 false ->
@@ -2492,7 +2490,7 @@ fill_streams(C, Room, Acc, Tries) ->
                         true -> fill_streams(qconn_with_sendq(C, Rest), Room, Acc, al_wrap((Tries + 1)));
                         false ->
                             Nq = case al_truthy(acr_quic_tx:fillstep_more(Fs)) of
-                                true -> (Rest ++ [Sid]);
+                                true -> sidq_push(Rest, Sid);
                                 false -> Rest
                             end,
                             C1 = qconn_with_flow(
@@ -2550,7 +2548,7 @@ end)),
     Fr = case (al_truthy(Can) andalso
         (I =:= 2) andalso
         (qconn_state(C) =:= 1) andalso
-        (not al_null(qconn_sendq(C1)))) of
+        (not al_truthy(sidq_empty_p(qconn_sendq(C1))))) of
         true ->
             fill_streams(
                 C1,
@@ -3217,9 +3215,11 @@ on_timer(C, Now) ->
 % -spec check_close(qconn(), integer()) -> qconn().
 check_close(C, Now) ->
     Cr = qconn_close_req(C),
-    DoneAll = (al_null(qconn_sendq(C)) andalso
-        al_null(qspace_pending(qconn_sp2(C))) andalso
-        (sn_count(qspace_sent(qconn_sp2(C))) =:= 0)),
+    DoneAll = case al_truthy(sidq_empty_p(qconn_sendq(C))) of
+        true ->
+            (al_null(qspace_pending(qconn_sp2(C))) andalso (sn_count(qspace_sent(qconn_sp2(C))) =:= 0));
+        false -> nil
+    end,
     C1 = case ((qconn_err_code(C) >= 0) andalso (qconn_state(C) < 2)) of
         true -> local_close(C, nil, qconn_err_code(C), qconn_err_reason(C), Now);
         false -> case ((not (Cr =:= nil orelse Cr =:= [])) andalso
@@ -3891,7 +3891,7 @@ ep_down(Ep, P) ->
                 false -> Live
             end
         ),
-        list_drop_eq(qep_ready(Ep), P, nil)
+        fifoq_drop_eq(qep_ready(Ep), P)
     ).
 
 %% Match ready connections with accept waiters and expire waiters.
@@ -3904,21 +3904,15 @@ ep_service(Ep, Ws, Keep, Now) ->
         false ->
             W = al_car(Ws),
             Rd = qep_ready(Ep),
-            case ((not (Rd =:= nil orelse Rd =:= [])) orelse (qpend_deadline(W) =< Now)) of
-                true -> (qpend_reply(W) ! {qrconn, qpend_tag(W), case (Rd =:= nil orelse Rd =:= []) of
-    true -> nil;
-    false -> al_car(Rd)
-end}),
-                ep_service(
-                    case (Rd =:= nil orelse Rd =:= []) of
-                        true -> Ep;
-                        false -> qep_with_ready(Ep, al_cdr(Rd))
-                    end,
-                    al_cdr(Ws),
-                    Keep,
-                    Now
-                );
-                false -> ep_service(Ep, al_cdr(Ws), al_cons(W, Keep), Now)
+            case (not al_truthy(fifoq_empty_p(Rd))) of
+                true -> Pr = fifoq_pop(Rd),
+                (qpend_reply(W) ! {qrconn, qpend_tag(W), al_car(Pr)}),
+                ep_service(qep_with_ready(Ep, al_cdr(Pr)), al_cdr(Ws), Keep, Now);
+                false -> case (qpend_deadline(W) =< Now) of
+                    true -> (qpend_reply(W) ! {qrconn, qpend_tag(W), nil}),
+                    ep_service(Ep, al_cdr(Ws), Keep, Now);
+                    false -> ep_service(Ep, al_cdr(Ws), al_cons(W, Keep), Now)
+                end
             end
     end.
 
@@ -3954,7 +3948,12 @@ ep_loop(Ep, Rd) ->
             true -> acr_net:acr_udp_close(qep_fd(Ep));
             false -> nil
         end,
-        ep_service(qep_with_ready(Ep, nil), qep_waiters(Ep), nil, al_wrap((Now + 1000000000000000))),
+        ep_service(
+            qep_with_ready(Ep, fifoq_empty()),
+            qep_waiters(Ep),
+            nil,
+            al_wrap((Now + 1000000000000000))
+        ),
         (qpend_reply(St) ! {qrbool, qpend_tag(St), Clean}),
         stopped;
         false -> case ((not (St =:= nil orelse St =:= [])) andalso (qpend_deadline(St) =< Now)) of
@@ -3973,7 +3972,7 @@ ep_loop(Ep, Rd) ->
                 {qdgram, D, Ip, Port} -> ep_loop(ep_route(Ep, D, Ip, Port), Rd);
                 {qdgrams, Ds} -> ep_loop(ep_route_run(Ep, Ds, nil, nil), Rd);
                 {qconnup, P} -> ep_loop(
-                    ep_service(qep_with_ready(Ep, (qep_ready(Ep) ++ [P])), qep_waiters(Ep), nil, sys_time_ns()),
+                    ep_service(qep_with_ready(Ep, fifoq_push(qep_ready(Ep), P)), qep_waiters(Ep), nil, sys_time_ns()),
                     Rd
                 );
                 {qconndown, Cids} -> ep_loop(qep_with_conns(Ep, map_del_keys(qep_conns(Ep), Cids)), Rd);
@@ -4018,7 +4017,7 @@ ep_start(Fd, Port, Cfg, CipherPref, NoMig) ->
     Me = self(),
     Rd = spawn(fun() -> al_apply(fun() -> reader_start(Fd, Me) end, nil) end),
     erlang:monitor(process, Rd),
-    ep_loop(make_qep(Fd, Port, Cfg, #{}, #{}, nil, nil, nil, 0, CipherPref, NoMig), Rd).
+    ep_loop(make_qep(Fd, Port, Cfg, #{}, #{}, fifoq_empty(), nil, nil, 0, CipherPref, NoMig), Rd).
 
 %% Bind a UDP socket on host:port and start a QUIC listener with optional cipher preference and disable_active_migration.
 % local

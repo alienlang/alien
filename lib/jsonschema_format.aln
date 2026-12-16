@@ -777,9 +777,16 @@
       ((fx= (fxand k 1) 1) (pm-loop (fxshr k 1) (mod (* b b) m) (mod (* acc b) m) m))
       (t (pm-loop (fxshr k 1) (mod (* b b) m) acc m))))
 
-  ;; acc * 10^k.
+  ;; Binary exponentiation loop: acc * b^k in O(log k).
+  (def- pow-bin ((k i64) (b int) (acc int)) -> int
+    (cond
+      ((fx<= k 0) acc)
+      ((fx= (fxand k 1) 1) (pow-bin (fxshr k 1) (* b b) (* acc b)))
+      (t (pow-bin (fxshr k 1) (* b b) acc))))
+
+  ;; acc * 10^k in O(log k) via binary exponentiation.
   (def pow10 ((k i64) (acc int)) -> int
-    (if (fx<= k 0) acc (pow10 (fx- k 1) (* acc 10))))
+    (pow-bin k 10 acc))
 
   ;; Decimal digit count of a non-negative fixnum (zero allocation).
   (def udec-len ((u i64)) -> i64

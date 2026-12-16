@@ -1110,7 +1110,7 @@
 
   ;; Smallest power of two >= need, bounded by [32, 512], keeping initial i64 ht <= 4.1 KiB (under 8 KiB LOS threshold).
   (def- tar-pow2-cap ((need i64) (cap i64)) -> i64
-    (if (or (fx>= cap need) (fx>= cap 512)) cap (tar-pow2-cap need (fxshl cap 1))))
+    (cond ((or (fx>= cap need) (fx>= cap 512)) cap) ((fx>= need 512) 512) (t (fxshl 1 (fx- 64 (i64-clz (fx- need 1)))))))
 
   ;; Cold EOF verification split out of tar-decode-loop so the hot loop stays compact.
   (def- tar-decode-eof ((raw str) (pos i64) (n i64) (ext (? TarExt)) (acc (list ArchiveEntry)))
