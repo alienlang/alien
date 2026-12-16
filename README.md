@@ -157,8 +157,8 @@ Green actors, gradual-to-strict types, machine-checked proofs, and 9-language re
     - **1.54x** geomean faster than **OpenSSL `3.5.9`** across 27 core PQC/ECC/AEAD/hash and TLS 1.3/QUIC workloads (**22.6x** faster `AES-256-GCM-SIV`) and **1.82x** faster than Go `1.27`
     - **1,339** public (**1,667** total) Lean 4 proofs (`make verify-crypto`), non-moving `SecretSlot` slabs, and constant-time machine-code checks (*not externally audited or FIPS 140-3 validated; [Audit Scope](docs/CRYPTO-AUDIT-SCOPE.md)*)
   - **Media & Image Codecs ([Guide](docs/MEDIA-GUIDE.md) · [Live Media Studio](https://alienlang.github.io/alien/media/)):**
-    - Pure PNG, WebP (VP8/VP8L/ANIM), Baseline/Progressive JPEG, GIF, BMP, EXIF auto-orient, and 3D LUT grading in a **205.0 KiB** gzipped zero-import Wasm32 decoder (**82** public / **169** total Lean 4 proofs)
-    - **1.43x** matched-arm geomean vs the fastest C/asm library across all 23 image rows (**1.89x** **`libpng 1.6`**, **1.44x** **`libwebp 1.6`**, **1.18x** **`libjpeg-turbo 3.1`** AVX2, and **1.10x-1.76x** **`Wuffs`**)
+    - Pure PNG, WebP (VP8/VP8L/ANIM, `I4x4` VP8 beating `libwebp -m 4` on equal-PSNR BD-rate), 48 MP Baseline/Progressive JPEG, GIF, BMP, EXIF auto-orient, and 3D LUT grading in a **195.3 KiB** gzipped zero-import Wasm32 decoder (**82** public / **169** total Lean 4 proofs)
+    - **1.43x** matched-arm geomean vs the fastest C/asm library across all 23 image rows (**1.92x** **`libpng 1.6`**, **1.43x** **`libwebp 1.6`**, **1.21x** **`libjpeg-turbo 3.1`** AVX2, and **1.09x-1.78x** **`Wuffs`**)
   - **Real-Time Audio DSP ([Guide](docs/AUDIO-DSP.md) · [Live DSP Studio](https://alienlang.github.io/alien/audio/)):**
     - Zero-allocation AVX2/NEON/Wasm32 SIMD128 DSP compiler covering synths, FX, RNNoise, voice AEC3, and RFC 6716 Opus (**248** Lean 4 proofs)
     - **1.73x** geomean faster than **`JUCE 8.0.6`**, **8.58x** **`WebRTC 1.3`** AEC3, **1.05x-3.75x** **`xiph/rnnoise`**, and **1.26x-6.29x** **`libopus 1.5.2`** AVX2 with 0-ULP parity
@@ -190,7 +190,7 @@ Green actors, gradual-to-strict types, machine-checked proofs, and 9-language re
   - **Python / NumPy / SciPy (`105` suites using NumPy/SciPy):** **22.6x** (`25.8x` med, `142` suites / `495` workloads)
 - **Named production library baselines:**
   - **OpenSSL `3.5.9`** (Crypto, PQC, TLS 1.3 & QUIC, `27` workloads): **1.54x** geomean
-  - **`libjpeg-turbo 3.1` / `libpng 1.6` / `libwebp 1.6` / `Wuffs`** (`23` image rows vs fastest rival): **1.43x** geomean (**1.89x** `libpng`, **1.44x** `libwebp`, **1.18x** `libjpeg-turbo` AVX2, **1.10x-1.76x** `Wuffs`)
+  - **`libjpeg-turbo 3.1` / `libpng 1.6` / `libwebp 1.6` / `Wuffs`** (`23` image rows vs fastest rival): **1.43x** geomean (**1.92x** `libpng`, **1.43x** `libwebp`, **1.21x** `libjpeg-turbo` AVX2, **1.09x-1.78x** `Wuffs`)
   - **`JUCE 8.0.6`** (Apple M4 Pro Audio DSP, `4` graphs): **1.73x** geomean (plus **8.58x** `WebRTC 1.3` AEC3, **1.05x-3.75x** `xiph/rnnoise`, **1.26x-6.29x** `libopus 1.5.2`)
   - **C `libicu`** (Unicode 16.0, `6` ops): **2.10x** geomean
   - Plus **`PyArrow`** (`1.50x-2.23x` 8c Parquet), **`SQLite3 FTS5`** (`151x` BM25 query), and **`libarchive`** (`1.89x` TAR, `3.62x` ZIP)
