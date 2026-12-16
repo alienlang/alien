@@ -306,21 +306,133 @@
       (let ((h (_cu/split-tids xs nil nil)))
         (_cu/qos-merge (pd-sort-i64 (car h)) (pd-sort-i64 (cdr h)) nil))))
 
-  ;; Computes nearest-rank percentile pct (clamped to 0..100) of an i64 sample list without 61-bit overflow.
+  ;; Single-pass O(n) minimum of a non-empty i64 list with zero allocation.
+  (def- list-min-i64 ((xs (list i64)) (best i64)) -> i64
+    (if (null xs) best (let ((x (car xs))) (list-min-i64 (cdr xs) (if (fx< x best) x best)))))
+
+  ;; Single-pass O(n) maximum of a non-empty i64 list with zero allocation.
+  (def- list-max-i64 ((xs (list i64)) (best i64)) -> i64
+    (if (null xs) best (let ((x (car xs))) (list-max-i64 (cdr xs) (if (fx> x best) x best)))))
+
+  ;; Copies an i64 list into a fresh unique !i64-vec.
+  (def- list->i64-vec ((xs (list i64)) (v !i64-vec) (i i64)) -> !i64-vec
+    (if (null xs) v (list->i64-vec (cdr xs) (i64-vec-set v i (car xs)) (fx+ i 1))))
+
+  ;; Returns median of three i64 values for Quickselect pivot selection.
+  (def- pd-med3 ((a i64) (b i64) (c i64)) -> i64
+    (cond
+      ((fx<= a b) (cond ((fx<= b c) b) ((fx<= a c) c) (t a)))
+      ((fx<= a c) a)
+      ((fx<= b c) c)
+      (t b)))
+
+  ;; Shifts elements > key right inside v[lo..j] for small-slice insertion sort.
+  (def- pd-ins-inner ((v !i64-vec) (lo i64) (j i64) (key i64)) -> !i64-vec
+    (if (fx< j lo)
+      (i64-vec-set v lo key)
+      (let ((vj (i64-vec-ref v j)))
+        (if (fx> vj key)
+          (pd-ins-inner (i64-vec-set v (fx+ j 1) vj) lo (fx- j 1) key)
+          (i64-vec-set v (fx+ j 1) key)))))
+
+  ;; Sorts small slice v[lo..hi] ascending in place via insertion sort.
+  (def- pd-ins ((v !i64-vec) (lo i64) (hi i64) (i i64)) -> !i64-vec
+    (if (fx> i hi)
+      v
+      (let ((key (i64-vec-ref v i))
+            (prev (i64-vec-ref v (fx- i 1))))
+        (if (fx< key prev)
+          (pd-ins (pd-ins-inner (i64-vec-set v i prev) lo (fx- i 2) key) lo hi (fx+ i 1))
+          (pd-ins v lo hi (fx+ i 1))))))
+
+  ;; Sifts val down from relative index root in max-heap v[lo..lo+sz).
+  (def- pd-sift-max ((v !i64-vec) (lo i64) (root i64) (sz i64) (val i64)) -> !i64-vec
+    (let ((l (fx+ (fxshl root 1) 1)))
+      (if (fx>= l sz)
+        (i64-vec-set v (fx+ lo root) val)
+        (let* ((r (fx+ l 1))
+               (lv (i64-vec-ref v (fx+ lo l)))
+               (use-r (and (fx< r sz) (fx> (i64-vec-ref v (fx+ lo r)) lv)))
+               (bi (if use-r r l))
+               (bv (if use-r (i64-vec-ref v (fx+ lo r)) lv)))
+          (if (fx> bv val)
+            (pd-sift-max (i64-vec-set v (fx+ lo root) bv) lo bi sz val)
+            (i64-vec-set v (fx+ lo root) val))))))
+
+  ;; Builds a max-heap over v[lo..lo+sz) in place.
+  (def- pd-heap-build ((v !i64-vec) (lo i64) (i i64) (sz i64)) -> !i64-vec
+    (if (fx< i 0)
+      v
+      (let ((val (i64-vec-ref v (fx+ lo i))))
+        (pd-heap-build (pd-sift-max v lo i sz val) lo (fx- i 1) sz))))
+
+  ;; Drains max-heap v[lo..lo+end) into ascending order in place.
+  (def- pd-heap-drain ((v !i64-vec) (lo i64) (end i64)) -> !i64-vec
+    (if (fx<= end 1)
+      v
+      (let* ((last (fx- end 1))
+             (top (i64-vec-ref v lo))
+             (lv (i64-vec-ref v (fx+ lo last))))
+        (pd-heap-drain (pd-sift-max (i64-vec-set v (fx+ lo last) top) lo 0 last lv) lo last))))
+
+  ;; In-place O(n log n) heapsort fallback for adversarial Introselect depth exhaustion.
+  (def- pd-heapsort ((v !i64-vec) (lo i64) (hi i64)) -> !i64-vec
+    (let ((sz (fx+ (fx- hi lo) 1)))
+      (pd-heap-drain (pd-heap-build v lo (fx- (fxshr sz 1) 1) sz) lo sz)))
+
+  ;; 3-way Dutch-National-Flag Introselect returning the target-th smallest element of v[lo..hi] in O(n).
+  (def- pd-qselect ((v !i64-vec) (lo i64) (hi i64) (target i64) (depth i64)
+                    (lt i64) (i i64) (gt i64) (piv i64)) -> i64
+    (cond
+      ((fx< i 0)
+       (cond
+         ((fx>= lo hi) (i64-vec-ref v target))
+         ((fx<= (fx- hi lo) 16) (i64-vec-ref (pd-ins v lo hi (fx+ lo 1)) target))
+         ((fx<= depth 0) (i64-vec-ref (pd-heapsort v lo hi) target))
+         (t (let ((p (pd-med3 (i64-vec-ref v lo)
+                              (i64-vec-ref v (fx+ lo (fxshr (fx- hi lo) 1)))
+                              (i64-vec-ref v hi))))
+              (pd-qselect v lo hi target depth lo lo hi p)))))
+      ((fx> i gt)
+       (cond
+         ((fx< target lt) (pd-qselect v lo (fx- lt 1) target (fx- depth 1) 0 -1 0 0))
+         ((fx> target gt) (pd-qselect v (fx+ gt 1) hi target (fx- depth 1) 0 -1 0 0))
+         (t piv)))
+      (t
+       (let ((x (i64-vec-ref v i)))
+         (cond
+           ((fx< x piv)
+            (if (fx= i lt)
+              (pd-qselect v lo hi target depth (fx+ lt 1) (fx+ i 1) gt piv)
+              (let ((vl (i64-vec-ref v lt)))
+                (pd-qselect (i64-vec-set (i64-vec-set v lt x) i vl) lo hi target depth (fx+ lt 1) (fx+ i 1) gt piv))))
+           ((fx> x piv)
+            (let ((vg (i64-vec-ref v gt)))
+              (pd-qselect (i64-vec-set (i64-vec-set v gt x) i vg) lo hi target depth lt i (fx- gt 1) piv)))
+           (t (pd-qselect v lo hi target depth lt (fx+ i 1) gt piv)))))))
+
+  ;; Computes 2 * floor(log2(n)) + 4 depth budget for Introselect.
+  (def- pd-qdepth ((n i64) (acc i64)) -> i64
+    (if (fx<= n 1) (fx+ (fxshl acc 1) 4) (pd-qdepth (fxshr n 1) (fx+ acc 1))))
+
+  ;; Computes nearest-rank percentile pct (clamped to 0..100) of an i64 sample list in O(n) without 61-bit overflow.
   (def pd-percentile-i64 ((xs (list i64)) (pct i64)) -> i64
     (let ((n (len xs)))
-      (if (fx<= n 0)
-        0
-        (let ((sorted (pd-sort-i64 xs)))
-          (cond
-            ((fx<= pct 0) (car sorted))
-            ((fx>= pct 100) (nth (fx- n 1) sorted))
-            (t
-             (let* ((q (fx/ n 100))
-                    (r (fxmod n 100))
-                    (raw (fx+ (fx* q pct) (fx/ (fx+ (fx* r pct) 99) 100)))
-                    (idx (cond ((fx<= raw 1) 0) ((fx>= raw n) (fx- n 1)) (t (fx- raw 1)))))
-               (nth idx sorted))))))))
+      (cond
+        ((fx<= n 0) 0)
+        ((fx<= pct 0) (list-min-i64 (cdr xs) (car xs)))
+        ((fx>= pct 100) (list-max-i64 (cdr xs) (car xs)))
+        (t
+         (let* ((q (fx/ n 100))
+                (r (fxmod n 100))
+                (raw (fx+ (fx* q pct) (fx/ (fx+ (fx* r pct) 99) 100)))
+                (idx (cond ((fx<= raw 1) 0) ((fx>= raw n) (fx- n 1)) (t (fx- raw 1)))))
+           (cond
+             ((fx= idx 0) (list-min-i64 (cdr xs) (car xs)))
+             ((fx= idx (fx- n 1)) (list-max-i64 (cdr xs) (car xs)))
+             (t
+              (let (((v !i64-vec) (list->i64-vec xs (i64-vec-make n 0) 0)))
+                (pd-qselect v 0 (fx- n 1) idx (pd-qdepth n 0) 0 -1 0 0)))))))))
 
   ;; Effective transfer bandwidth in decimal GB/s (bytes / (wall_us * 1e3)).
   (def pd-bw-gbps ((bytes i64) (wall-us i64)) -> f64
