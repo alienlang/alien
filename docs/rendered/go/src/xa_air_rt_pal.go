@@ -8803,7 +8803,7 @@ func xaAirRtPalLibExitTrimRoutines() any {
 				},
 			},
 		},
-	}, []any{alSym("routine"), "rt_lib_exit_maybe_trim_slow", nil, alSym("->"), nil, []any{alSym("attrs"), alSym("noguard")}, []any{alSym("impl"), []any{alSym("static"), []any{alSym("ret")}}, []any{alSym("windows"), []any{alSym("ret")}}, []any{alSym("wasm32"), []any{alSym("ret")}}, []any{alSym("portable"), []any{
+	}, []any{alSym("routine"), "rt_lib_exit_maybe_trim_slow", nil, alSym("->"), nil, []any{alSym("attrs"), alSym("noguard")}, []any{alSym("impl"), []any{alSym("windows"), []any{alSym("ret")}}, []any{alSym("wasm32"), []any{alSym("ret")}}, []any{alSym("portable"), []any{
 		alSym("let*"),
 		[]any{
 			[]any{
@@ -9212,7 +9212,6 @@ func xaAirRtPalLibExitTrimRoutines() any {
 		[]any{alSym("attrs"), alSym("noguard")},
 		[]any{
 			alSym("impl"),
-			[]any{alSym("static"), []any{alSym("ret")}},
 			[]any{alSym("windows"), []any{alSym("ret")}},
 			[]any{alSym("wasm32"), []any{alSym("ret")}},
 			[]any{

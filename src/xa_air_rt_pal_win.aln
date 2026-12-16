@@ -1072,7 +1072,7 @@
     (routine "rt_pal_madvise_dontneed_inward" ((lo i64) (hi i64)) -> (i64)
       (attrs noguard no-tc)
       (impl
-        (static (ret 0)) (windows (ret 0)) (wasm32 (ret 0))
+        (windows (ret 0)) (wasm32 (ret 0))
         (apple
           (let* ((a i64 (and (+ lo 65535) -65536)) (b i64 (and hi -65536)))
             (if (or (u< a lo) (u<= b a)) (ret 0))
@@ -1090,7 +1090,7 @@
     (routine "rt_pal_trim_region" ((tc i64) (slot_off i64) (lo i64) (hi i64)) -> (i64)
       (attrs noguard no-tc)
       (impl
-        (static (ret 0)) (windows (ret 0)) (wasm32 (ret 0))
+        (windows (ret 0)) (wasm32 (ret 0))
         (apple
           (let* ((a i64 (and (+ lo 65535) -65536)) (b i64 (and hi -65536)))
             (if (or (u< a lo) (u<= b a)) (ret 0))
@@ -1185,7 +1185,7 @@
     (routine "rt_lib_trim_gc_body" () -> ()
       (attrs noguard)
       (impl
-        (static (ret)) (windows (ret)) (wasm32 (ret))
+        (windows (ret)) (wasm32 (ret))
         (portable
           (let ((tc i64 (tc-load base)))
             (tc-store is-major 1)

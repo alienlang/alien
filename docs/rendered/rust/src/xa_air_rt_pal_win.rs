@@ -4131,7 +4131,6 @@ pub fn xa_air_rt_pal_darwin_reuse_routines() -> Val {
             vec![sym("attrs"), sym("noguard"), sym("no-tc")],
             vec![
                 sym("impl"),
-                vec![sym("static"), vec![sym("ret"), 0]],
                 vec![sym("windows"), vec![sym("ret"), 0]],
                 vec![sym("wasm32"), vec![sym("ret"), 0]],
                 vec![
@@ -4213,7 +4212,6 @@ pub fn xa_air_rt_pal_darwin_reuse_routines() -> Val {
             vec![sym("attrs"), sym("noguard"), sym("no-tc")],
             vec![
                 sym("impl"),
-                vec![sym("static"), vec![sym("ret"), 0]],
                 vec![sym("windows"), vec![sym("ret"), 0]],
                 vec![sym("wasm32"), vec![sym("ret"), 0]],
                 vec![
@@ -4668,7 +4666,6 @@ pub fn xa_air_rt_pal_lib_trim_routines() -> Val {
         vec![sym("attrs"), sym("noguard")],
         vec![
             sym("impl"),
-            vec![sym("static"), vec![sym("ret")]],
             vec![sym("windows"), vec![sym("ret")]],
             vec![sym("wasm32"), vec![sym("ret")]],
             vec![

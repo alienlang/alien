@@ -114,8 +114,8 @@ function xaAirRtPalLibLifecycleState(): unknown {
         [
           sym("portable"),
           [
-            sym("$x9"),
-            [sym("cur"), [sym("$x6"), [sym("sym-addr"), "rt_perm_chunk_head"], 0n]],
+            sym("$x8"),
+            [sym("hp"), [sym("sym-addr"), "rt_perm_chunk_head"], sym("cur"), [sym("$x6"), sym("hp"), 0n]],
             [
               sym("while"),
               [sym("!="), sym("cur"), 0n],
@@ -131,7 +131,7 @@ function xaAirRtPalLibLifecycleState(): unknown {
                 [sym("set!"), sym("cur"), sym("nxt")]
               ]
             ],
-            [sym("$x45"), [sym("sym-addr"), "rt_perm_chunk_head"], 0n, 0n],
+            [sym("$x45"), sym("hp"), 0n, 0n],
             [sym("$x45"), [sym("sym-addr"), "rt_perm_ptr"], 0n, 0n],
             [sym("$x45"), [sym("sym-addr"), "rt_perm_end"], 0n, 0n],
             [sym("$x45"), [sym("sym-addr"), "rt_bss_str_cache"], 0n, 0n]
@@ -858,20 +858,17 @@ function xaAirRtPalLibInitAndRollback(): unknown {
         [
           sym("portable"),
           [
-            sym("let"),
+            sym("let*"),
             [
-              [
-                sym("sb"),
-                sym("i64"),
-                [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_sym_buckets"]], 0n]
-              ]
+              [sym("sbp"), sym("i64"), [sym("sym-addr"), "rt_sym_buckets"]],
+              [sym("sb"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("sbp")], 0n]]
             ],
             [
               sym("if"),
               [sym("!="), sym("sb"), 0n],
               [
                 sym("progn"),
-                [sym("$x45"), [sym("sym-addr"), "rt_sym_buckets"], 0n, 0n],
+                [sym("$x45"), sym("sbp"), 0n, 0n],
                 [sym("call-void"), "rt_pal_munmap_raw", sym("sb"), 135168n]
               ]
             ]
@@ -1065,20 +1062,18 @@ function xaAirRtPalLibInitAndAttach(): unknown {
           sym("portable"),
           [
             sym("let"),
-            [[sym("spins"), sym("i64"), 0n]],
+            [
+              [sym("spins"), sym("i64"), 0n],
+              [sym("ist"), sym("i64"), [sym("sym-addr"), "rt_lib_init_state"]],
+              [sym("iow"), sym("i64"), [sym("sym-addr"), "rt_lib_init_owner"]]
+            ],
             [
               sym("while"),
               [sym("=="), 1n, 1n],
               [sym("call-void"), "rt_lib_lock_acquire"],
               [
                 sym("let"),
-                [
-                  [
-                    sym("st"),
-                    sym("i64"),
-                    [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_lib_init_state"]], 0n]
-                  ]
-                ],
+                [[sym("st"), sym("i64"), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("ist")], 0n]]],
                 [
                   sym("if"),
                   [sym("=="), sym("st"), 1n],
@@ -1089,14 +1084,14 @@ function xaAirRtPalLibInitAndAttach(): unknown {
                   sym("st"),
                   [
                     sym("progn"),
-                    [sym("$x45"), [sym("sym-addr"), "rt_lib_init_owner"], 0n, [sym("call-ext-raw"), "pthread_self", 0n]],
-                    [sym("$x48"), [sym("sym-addr"), "rt_lib_init_state"], 0n, 2n],
+                    [sym("$x45"), sym("iow"), 0n, [sym("call-ext-raw"), "pthread_self", 0n]],
+                    [sym("$x48"), sym("ist"), 0n, 2n],
                     [sym("call-void"), "rt_lib_lock_release"],
                     [
                       sym("$x9"),
                       [sym("rc"), [sym("call"), "rt_lib_do_init"]],
                       [sym("call-void"), "rt_lib_lock_acquire"],
-                      [sym("$x45"), [sym("sym-addr"), "rt_lib_init_owner"], 0n, 0n],
+                      [sym("$x45"), sym("iow"), 0n, 0n],
                       [
                         sym("if"),
                         [sym("=="), sym("rc"), 0n],
@@ -1111,14 +1106,9 @@ function xaAirRtPalLibInitAndAttach(): unknown {
                             0n,
                             [sym("trunc"), sym("i8"), 0n]
                           ],
-                          [sym("$x48"), [sym("sym-addr"), "rt_lib_init_state"], 0n, 1n]
+                          [sym("$x48"), sym("ist"), 0n, 1n]
                         ],
-                        [
-                          sym("$x48"),
-                          [sym("sym-addr"), "rt_lib_init_state"],
-                          0n,
-                          [sym("if"), [sym("=="), sym("rc"), -4n], 0n, sym("rc")]
-                        ]
+                        [sym("$x48"), sym("ist"), 0n, [sym("if"), [sym("=="), sym("rc"), -4n], 0n, sym("rc")]]
                       ],
                       [sym("call-void"), "rt_lib_lock_release"],
                       [sym("ret"), [sym("if"), [sym("=="), sym("rc"), 0n], 0n, -1n]]
@@ -1130,11 +1120,7 @@ function xaAirRtPalLibInitAndAttach(): unknown {
                   [sym("=="), sym("st"), 2n],
                   [
                     sym("$x11"),
-                    [
-                      sym("=="),
-                      [sym("$x6"), [sym("sym-addr"), "rt_lib_init_owner"], 0n],
-                      [sym("call-ext-raw"), "pthread_self", 0n]
-                    ],
+                    [sym("=="), [sym("$x6"), sym("iow"), 0n], [sym("call-ext-raw"), "pthread_self", 0n]],
                     [
                       sym("call-void"),
                       "rt_lib_set_init_err",
@@ -2548,13 +2534,11 @@ function xaAirRtPalLibShutdownAndError(): unknown {
           sym("portable"),
           [sym("call-void"), "rt_lib_lock_acquire"],
           [
-            sym("let"),
+            sym("let*"),
             [
-              [
-                sym("st"),
-                sym("i64"),
-                [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_lib_init_state"]], 0n]
-              ]
+              [sym("ist"), sym("i64"), [sym("sym-addr"), "rt_lib_init_state"]],
+              [sym("tcc"), sym("i64"), [sym("sym-addr"), "rt_lib_tc_count"]],
+              [sym("st"), sym("i64"), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("ist")], 0n]]
             ],
             [
               sym("if"),
@@ -2566,7 +2550,7 @@ function xaAirRtPalLibShutdownAndError(): unknown {
               [sym("=="), sym("st"), 0n],
               [
                 sym("progn"),
-                [sym("$x48"), [sym("sym-addr"), "rt_lib_init_state"], 0n, -2n],
+                [sym("$x48"), sym("ist"), 0n, -2n],
                 [sym("call-void"), "rt_lib_lock_release"],
                 [sym("ret"), 0n]
               ]
@@ -2591,14 +2575,14 @@ function xaAirRtPalLibShutdownAndError(): unknown {
                 ],
                 [sym("progn"), [sym("call-void"), "rt_lib_lock_release"], [sym("ret"), -1n]]
               ],
-              [sym("$x48"), [sym("sym-addr"), "rt_lib_init_state"], 0n, -2n],
+              [sym("$x48"), sym("ist"), 0n, -2n],
               [sym("call-void"), "rt_lib_lock_release"],
               [sym("ret"), 0n]
             ],
             [
               sym("$x11"),
               [sym("=="), sym("st"), -3n],
-              [sym("$x48"), [sym("sym-addr"), "rt_lib_init_state"], 0n, 4n],
+              [sym("$x48"), sym("ist"), 0n, 4n],
               [sym("call-void"), "rt_lib_lock_release"],
               [
                 sym("$x9"),
@@ -2607,11 +2591,11 @@ function xaAirRtPalLibShutdownAndError(): unknown {
                 [
                   sym("$x11"),
                   [sym("!="), sym("frc"), 0n],
-                  [sym("$x48"), [sym("sym-addr"), "rt_lib_init_state"], 0n, -3n],
+                  [sym("$x48"), sym("ist"), 0n, -3n],
                   [sym("call-void"), "rt_lib_lock_release"],
                   [sym("ret"), -1n]
                 ],
-                [sym("$x48"), [sym("sym-addr"), "rt_lib_init_state"], 0n, -2n],
+                [sym("$x48"), sym("ist"), 0n, -2n],
                 [sym("call-void"), "rt_lib_release_globals"],
                 [sym("call-void"), "rt_lib_lock_release"],
                 [sym("ret"), 0n]
@@ -2624,37 +2608,29 @@ function xaAirRtPalLibShutdownAndError(): unknown {
             ],
             [
               sym("if"),
-              [
-                sym("!="),
-                [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_lib_tc_count"]], 0n],
-                0n
-              ],
+              [sym("!="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("tcc")], 0n], 0n],
               [sym("progn"), [sym("call-void"), "rt_lib_lock_release"], [sym("ret"), -1n]]
             ],
-            [sym("$x48"), [sym("sym-addr"), "rt_lib_init_state"], 0n, 3n],
-            [sym("call-void"), "rt_lib_lock_release"]
-          ],
-          [
-            sym("$x9"),
-            [sym("src"), [sym("call"), "rt_lib_stop_threads"]],
-            [sym("call-void"), "rt_lib_lock_acquire"],
+            [sym("$x48"), sym("ist"), 0n, 3n],
+            [sym("call-void"), "rt_lib_lock_release"],
             [
-              sym("$x11"),
+              sym("$x9"),
+              [sym("src"), [sym("call"), "rt_lib_stop_threads"]],
+              [sym("call-void"), "rt_lib_lock_acquire"],
               [
-                sym("or"),
-                [sym("!="), sym("src"), 0n],
+                sym("$x11"),
                 [
-                  sym("!="),
-                  [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_lib_tc_count"]], 0n],
-                  0n
-                ]
-              ],
-              [sym("$x48"), [sym("sym-addr"), "rt_lib_init_state"], 0n, 1n],
-              [sym("call-void"), "rt_lib_lock_release"],
-              [sym("ret"), -1n]
-            ]
+                  sym("or"),
+                  [sym("!="), sym("src"), 0n],
+                  [sym("!="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("tcc")], 0n], 0n]
+                ],
+                [sym("$x48"), sym("ist"), 0n, 1n],
+                [sym("call-void"), "rt_lib_lock_release"],
+                [sym("ret"), -1n]
+              ]
+            ],
+            [sym("$x48"), sym("ist"), 0n, -2n]
           ],
-          [sym("$x48"), [sym("sym-addr"), "rt_lib_init_state"], 0n, -2n],
           [
             sym("let"),
             [
@@ -2686,59 +2662,77 @@ function xaAirRtPalLibShutdownAndError(): unknown {
         [
           sym("portable"),
           [
-            sym("if"),
+            sym("let"),
             [
-              sym("=="),
-              [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_lib_init_state"]], 0n],
-              1n
+              [sym("ist"), sym("i64"), [sym("sym-addr"), "rt_lib_init_state"]],
+              [sym("tkp"), sym("i64"), [sym("sym-addr"), "rt_lib_tc_key"]]
             ],
             [
-              sym("$x8"),
+              sym("if"),
+              [sym("=="), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("ist")], 0n], 1n],
               [
-                sym("key"),
-                [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_lib_tc_key"]], 0n],
-                sym("tc"),
-                [sym("call-ext-raw"), "pthread_getspecific", 0n, sym("key")]
-              ],
-              [
-                sym("if"),
-                [sym("!="), sym("tc"), 0n],
+                sym("$x8"),
                 [
-                  sym("ret"),
+                  sym("key"),
+                  [sym("load"), sym("i64"), [sym("i64->ptr"), sym("tkp")], 0n],
+                  sym("tc"),
+                  [sym("call-ext-raw"), "pthread_getspecific", 0n, sym("key")]
+                ],
+                [
+                  sym("if"),
+                  [sym("!="), sym("tc"), 0n],
                   [
-                    sym("if"),
-                    [sym("!="), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 70048n]], 0n], 0n],
-                    [sym("+"), sym("tc"), 65536n],
-                    0n
+                    sym("ret"),
+                    [
+                      sym("if"),
+                      [sym("!="), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 70048n]], 0n], 0n],
+                      [sym("+"), sym("tc"), 65536n],
+                      0n
+                    ]
                   ]
                 ]
               ]
-            ]
-          ],
-          [sym("call-void"), "rt_lib_lock_acquire"],
-          [
-            sym("$x9"),
-            [
-              sym("st"),
-              [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_lib_init_state"]], 0n],
-              sym("res"),
-              0n
             ],
+            [sym("call-void"), "rt_lib_lock_acquire"],
             [
-              sym("$x13"),
-              sym("st"),
+              sym("$x9"),
               [
-                sym("$x9"),
-                [sym("eb0"), [sym("sym-addr"), "rt_lib_init_errbuf"]],
+                sym("st"),
+                [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("ist")], 0n],
+                sym("res"),
+                0n,
+                sym("chk_eb"),
+                1n
+              ],
+              [
+                sym("if"),
+                [sym("=="), sym("st"), 1n],
                 [
-                  sym("$x12"),
-                  [sym("$x5"), [sym("i64->ptr"), sym("eb0")], 0n],
-                  [sym("set!"), sym("res"), sym("eb0")]
+                  sym("$x8"),
+                  [
+                    sym("key"),
+                    [sym("load"), sym("i64"), [sym("i64->ptr"), sym("tkp")], 0n],
+                    sym("tc"),
+                    [sym("call-ext-raw"), "pthread_getspecific", 0n, sym("key")]
+                  ],
+                  [
+                    sym("if"),
+                    [sym("!="), sym("tc"), 0n],
+                    [
+                      sym("progn"),
+                      [sym("set!"), sym("chk_eb"), 0n],
+                      [
+                        sym("if"),
+                        [sym("!="), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 70048n]], 0n], 0n],
+                        [sym("set!"), sym("res"), [sym("+"), sym("tc"), 65536n]]
+                      ]
+                    ]
+                  ]
                 ]
               ],
               [
                 sym("if"),
-                [sym("!="), sym("st"), 1n],
+                [sym("!="), sym("chk_eb"), 0n],
                 [
                   sym("let"),
                   [[sym("eb"), sym("i64"), [sym("sym-addr"), "rt_lib_init_errbuf"]]],
@@ -2751,42 +2745,11 @@ function xaAirRtPalLibShutdownAndError(): unknown {
                     ],
                     [sym("set!"), sym("res"), sym("eb")]
                   ]
-                ],
-                [
-                  sym("$x8"),
-                  [
-                    sym("key"),
-                    [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_lib_tc_key"]], 0n],
-                    sym("tc"),
-                    [sym("call-ext-raw"), "pthread_getspecific", 0n, sym("key")]
-                  ],
-                  [
-                    sym("if"),
-                    [sym("=="), sym("tc"), 0n],
-                    [
-                      sym("let"),
-                      [[sym("eb"), sym("i64"), [sym("sym-addr"), "rt_lib_init_errbuf"]]],
-                      [
-                        sym("if"),
-                        [
-                          sym("!="),
-                          [sym("zext"), sym("i64"), [sym("load"), sym("i8"), [sym("i64->ptr"), sym("eb")], 0n]],
-                          0n
-                        ],
-                        [sym("set!"), sym("res"), sym("eb")]
-                      ]
-                    ],
-                    [
-                      sym("if"),
-                      [sym("!="), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 70048n]], 0n], 0n],
-                      [sym("set!"), sym("res"), [sym("+"), sym("tc"), 65536n]]
-                    ]
-                  ]
                 ]
-              ]
-            ],
-            [sym("call-void"), "rt_lib_lock_release"],
-            [sym("ret"), sym("res")]
+              ],
+              [sym("call-void"), "rt_lib_lock_release"],
+              [sym("ret"), sym("res")]
+            ]
           ]
         ]
       ]

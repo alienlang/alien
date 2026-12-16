@@ -3631,7 +3631,6 @@ def xa_air_rt_pal_darwin_reuse_routines():
             [sym("attrs"), sym("noguard"), sym("no-tc")],
             [
                 sym("impl"),
-                [sym("static"), [sym("ret"), 0]],
                 [sym("windows"), [sym("ret"), 0]],
                 [sym("wasm32"), [sym("ret"), 0]],
                 [
@@ -3713,7 +3712,6 @@ def xa_air_rt_pal_darwin_reuse_routines():
             [sym("attrs"), sym("noguard"), sym("no-tc")],
             [
                 sym("impl"),
-                [sym("static"), [sym("ret"), 0]],
                 [sym("windows"), [sym("ret"), 0]],
                 [sym("wasm32"), [sym("ret"), 0]],
                 [
@@ -4104,7 +4102,6 @@ def xa_air_rt_pal_lib_trim_routines():
         [sym("attrs"), sym("noguard")],
         [
             sym("impl"),
-            [sym("static"), [sym("ret")]],
             [sym("windows"), [sym("ret")]],
             [sym("wasm32"), [sym("ret")]],
             [

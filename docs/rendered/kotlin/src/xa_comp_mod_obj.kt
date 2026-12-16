@@ -1405,9 +1405,7 @@ private fun xaObjX64ImplStaticArmP(arms: Any?): Any? {
         arms == null -> {
             return null
         }
-        (pairp(arms.first) &&
-            symbolp(arms.first.first) &&
-            stringDowncase(arms.first.first.toString()) == "static") -> {
+        (pairp(arms.first) && arms.first.first == "static") -> {
             return true
         }
         else -> {
@@ -1427,9 +1425,7 @@ private fun xaObjX64HasStaticImplP(stk: Any?): Any? {
             !pairp(x) -> {
                 return xaObjX64HasStaticImplP(rem)
             }
-            (symbolp(x.first) &&
-                stringDowncase(x.first.toString()) == "impl" &&
-                xaObjX64ImplStaticArmP(x.second) != null) -> {
+            (x.first == "impl" && xaObjX64ImplStaticArmP(x.second) != null) -> {
                 return true
             }
             else -> {

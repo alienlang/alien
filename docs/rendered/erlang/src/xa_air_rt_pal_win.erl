@@ -2453,7 +2453,6 @@ xa_air_rt_pal_darwin_reuse_routines() ->
             [attrs, noguard, 'no-tc'],
             [
                 impl,
-                [static, [ret, 0]],
                 [windows, [ret, 0]],
                 [wasm32, [ret, 0]],
                 [
@@ -2490,7 +2489,6 @@ xa_air_rt_pal_darwin_reuse_routines() ->
             [attrs, noguard, 'no-tc'],
             [
                 impl,
-                [static, [ret, 0]],
                 [windows, [ret, 0]],
                 [wasm32, [ret, 0]],
                 [
@@ -2738,7 +2736,6 @@ xa_air_rt_pal_lib_trim_routines() ->
             [attrs, noguard],
             [
                 impl,
-                [static, [ret]],
                 [windows, [ret]],
                 [wasm32, [ret]],
                 [
