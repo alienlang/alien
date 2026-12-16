@@ -962,15 +962,25 @@
             'sml (and (pairp sml-ir) (xa-be-x64-chk-guard-at-p (cdr sml-ir) 0))
             'bf (car bad-fast) 'bs (car bad-small) 'bk (car bad-skip) 'ok (car ok-big)))))
 
-;; Count post-prologue nil-scrub stores `(142 5 off 7)` (`off < -8`) appearing after the first local label.
-(def- xa-be-x64-count-body-nil-scrubs (xs seen-lbl acc)
+;; Count post-prologue nil-scrub stores appearing after the first local label: both unpacked `(142 5 off 7)`
+;; and Wave S6 `xa-be-x64-pack-nil-runs`-packed `(4 11 7)` followed by consecutive `(3 5 off 11)` (`off < -8`).
+(def- xa-be-x64-count-body-nil-scrubs-st (xs seen-lbl r11-nil acc)
   (if (null xs)
     acc
     (let* ((ins (car xs))
            (op (car ins))
            (sl (or seen-lbl (and (fx= op 0) (xa-be-x64-peep-local-lbl-p (nth 1 ins)))))
-           (hit (and sl (fx= op 142) (fx= (nth 1 ins) 5) (fx< (nth 2 ins) -8) (equal (nth 3 ins) 7))))
-      (xa-be-x64-count-body-nil-scrubs (cdr xs) sl (if hit (fx+ acc 1) acc)))))
+           (unpacked (and sl (fx= op 142) (fx= (nth 1 ins) 5) (fx< (nth 2 ins) -8) (equal (nth 3 ins) 7)))
+           (packed (and sl r11-nil (fx= op 3) (fx= (nth 1 ins) 5) (fx< (nth 2 ins) -8) (fx= (nth 3 ins) 11)))
+           (next-r11 (cond
+                       ((and (fx= op 4) (fx= (nth 1 ins) 11) (equal (nth 2 ins) 7)) t)
+                       (packed t)
+                       (t nil))))
+      (xa-be-x64-count-body-nil-scrubs-st (cdr xs) sl next-r11 (if (or unpacked packed) (fx+ acc 1) acc)))))
+
+;; Entry point counting post-prologue nil-scrub stores in `xs` (unpacked and `r11`-packed).
+(def- xa-be-x64-count-body-nil-scrubs (xs seen-lbl acc)
+  (xa-be-x64-count-body-nil-scrubs-st xs seen-lbl nil acc))
 
 ;; Verify loop-header dead GC-slot scrubbing declines fast RA (no backward liveness) and safepoint-free loops,
 ;; while still scrubbing dead assigned GC slots on allocating loops. Raises on failure.
@@ -1040,8 +1050,17 @@
          (r-full (if (car pr) (xa-be-x64-compile-mod (cdr pr) (map) (xa-cmod-new) nil) (xa-air-err "bs parse")))
          (r-fast (if (car pr) (xa-be-x64-compile-mod (cdr pr) (map) (xa-cmod-new) t) (xa-air-err "bs parse")))
          (irs-full (if (xa-air-err-p r-full) nil (nth 0 (cdr r-full))))
-         (irs-fast (if (xa-air-err-p r-fast) nil (nth 0 (cdr r-fast)))))
-    (if (and (pairp irs-full) (pairp irs-fast)
+         (irs-fast (if (xa-air-err-p r-fast) nil (nth 0 (cdr r-fast))))
+         ;; Counter unit checks: packed + unpacked count, non-7 r11 or label-split stores never count, and
+         ;; `xa-be-x64-pack-nil-runs` refuses to clobber a live `r11` read after a nil-fill run.
+         (cnt-ok (and (fx= (xa-be-x64-count-body-nil-scrubs '((0 1) (4 11 7) (3 5 -40 11) (3 5 -48 11)) nil 0) 2)
+                      (fx= (xa-be-x64-count-body-nil-scrubs '((0 1) (4 11 8) (3 5 -40 11)) nil 0) 0)
+                      (fx= (xa-be-x64-count-body-nil-scrubs '((0 1) (4 11 7) (0 2) (3 5 -40 11)) nil 0) 0)
+                      (fx= (xa-be-x64-count-body-nil-scrubs '((0 1) (142 5 -40 7)) nil 0) 1)))
+         (live-r11-ir '((0 "xfn_live_r11") (18 5) (1 5 4) (20 2) (12 4 16) (4 11 42)
+                        (142 5 -16 7) (142 5 -24 7) (1 0 11) (1 4 5) (19 5) (21)))
+         (pack-safe (equal (xa-be-x64-pack-nil-runs live-r11-ir) live-r11-ir)))
+    (if (and (pairp irs-full) (pairp irs-fast) cnt-ok pack-safe
              (fx= (xa-be-x64-count-body-nil-scrubs (nth 0 irs-full) nil 0) 0)
              (fx= (xa-be-x64-count-body-nil-scrubs (nth 1 irs-fast) nil 0) 0)
              (fx> (xa-be-x64-count-body-nil-scrubs (nth 2 irs-full) nil 0) 0))
@@ -1621,7 +1640,8 @@
                 (xa-be-x64-ir-has-exact-op-p sel-c-alias (list 76 "ne" 0 1))
                 (xa-be-x64-ir-has-exact-op-p sel-t-alias (list 76 "e" 1 11))
                 (xa-be-x64-ir-has-exact-op-p sel-f-alias (list 76 "ne" 2 11))
-                (xa-be-x64-ir-has-op-p sel-str-c 5)
+                (not (xa-be-x64-ir-has-op-p sel-str-c 5))
+                (xa-be-x64-ir-has-exact-op-p sel-str-c (list 76 "ne" 0 11))
                 ;; 4. 2-pass frameless leaf: load+shl leaf is frameless (no push rbp=18), non-leaf bswap+call keeps frame (has 18)
                 (not (xa-be-x64-ir-has-op-p r3-load-ir 18))
                 (xa-be-x64-ir-has-op-p r3-bsw-ir 18)))
@@ -2498,7 +2518,8 @@
                               (xa-be-x64-ir-has-exact-op-p sel-c-alias (list 76 "ne" 0 1))
                               (xa-be-x64-ir-has-exact-op-p sel-t-alias (list 76 "e" 1 11))
                               (xa-be-x64-ir-has-exact-op-p sel-f-alias (list 76 "ne" 2 11))
-                              (xa-be-x64-ir-has-op-p sel-str-c 5))
+                              (and (not (xa-be-x64-ir-has-op-p sel-str-c 5))
+                                   (xa-be-x64-ir-has-exact-op-p sel-str-c (list 76 "ne" 0 11))))
                    'frameless (list (not (xa-be-x64-ir-has-op-p r3-load-ir 18))
                                     (xa-be-x64-ir-has-op-p r3-bsw-ir 18)))))
           'r4e (if (xa-air-err-p r4e-res) (cdr r4e-res) r4e-ok)
