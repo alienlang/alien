@@ -1254,21 +1254,32 @@
            (a (if (and (fx>= c thr) (fx> l 0)) (fx+ acc 1) acc)))
       (xa-air-ra-rp-prefix (i64-vec-set dv p a) lm (fx+ p 1) n c l a thr))))
 
-;; Largest interval end of `ivs` (at least `m`).
-(def xa-air-ra-rp-max-end (ivs m)
-  (if (null ivs) m (xa-air-ra-rp-max-end (cdr ivs) (xa-air-ra-max2 m (vec-ref (car ivs) 3)))))
+;; Single-pass scan returning `(max-end . scratch-cnt)` (with `scratch-cnt` capped at `thr`).
+;; When `scratch-cnt < thr`, raw scratch pressure can never reach `thr` at any position, skipping both `!i64-vec` allocations.
+(def- xa-air-ra-rp-max-and-cnt (ivs (m i64) (cnt i64) (thr i64))
+  (if (null ivs)
+    (cons m cnt)
+    (let* ((iv (car ivs))
+           (m1 (xa-air-ra-max2 m (vec-ref iv 3)))
+           (c1 (if (and (fx< cnt thr) (xa-air-ra-rp-scratch-iv-p iv)) (fx+ cnt 1) cnt)))
+      (xa-air-ra-rp-max-and-cnt (cdr ivs) m1 c1 thr))))
 
 ;; Scratch-pressure prefix counts of the intervals `ivs` (`pre[p]`: the positions up to p, inside a loop of the blocks
 ;; `ord` with depths `dv` and spans `spans`, where the competing intervals fill the `thr` registers raws may use), or nil
-;; when no position does, `thr` is not positive or the function is empty.
-(def xa-air-ra-raw-pressure (ivs thr ord dv spans)
-  (let ((maxp (xa-air-ra-rp-max-end ivs -1)))
-    (if (or (fx<= thr 0) (fx< maxp 0))
-      nil
-      (let* ((n (fx+ maxp 1))
-             (lm (xa-air-ra-rp-loop-marks ord dv spans (i64-vec-make n 0)))
-             (pre (xa-air-ra-rp-prefix (xa-air-ra-rp-diff ivs (i64-vec-make n 0)) lm 0 n 0 0 0 thr)))
-        (if (fx= (i64-vec-ref pre maxp) 0) nil pre)))))
+;; when no position does, `thr` is not positive, the function is acyclic (`dv` is nil), or fewer than `thr` scratch
+;; intervals exist.
+(def xa-air-ra-raw-pressure-maxp (ivs (thr i64) ord dv spans)
+  (if (or (fx<= thr 0) (null dv))
+    nil
+    (let* ((mc (xa-air-ra-rp-max-and-cnt ivs -1 0 thr))
+           (maxp (car mc))
+           (cnt (cdr mc)))
+      (if (or (fx< maxp 0) (fx< cnt thr))
+        nil
+        (let* ((n (fx+ maxp 1))
+               (lm (xa-air-ra-rp-loop-marks ord dv spans (i64-vec-make n 0)))
+               (pre (xa-air-ra-rp-prefix (xa-air-ra-rp-diff ivs (i64-vec-make n 0)) lm 0 n 0 0 0 thr)))
+          (if (fx= (i64-vec-ref pre maxp) 0) nil pre))))))
 
 ;; True when one of the ascending ranges `rs` holds a scratch-pressure position of the prefix counts `pre`.
 (def xa-air-ra-raw-hot-p (pre rs)
@@ -1281,18 +1292,6 @@
             (fx> (fx- (i64-vec-ref pre hi) (if (fx> lo 0) (i64-vec-ref pre (fx- lo 1)) 0)) 0)))
      t)
     (t (xa-air-ra-raw-hot-p pre (cdr rs)))))
-
-;; Scratch-pressure prefix counts for the linear scan of `ivs` on `target` (blocks `blks` laid out in `order` with spans
-;; `spans`): only where raws may not use the root registers (`allow-raw-root-p` nil), with the threshold the size of the
-;; raw candidate pool (scratch and rawsave), and only inside loops: outside one, a root register's save and restore
-;; cost more than the spill it avoids, and occupant relocation still finds a root register where one pays off.
-(def xa-air-ra-lx-raw-pressure (ivs target allow-raw-root-p order blks spans)
-  (if (or allow-raw-root-p (null spans))
-    nil
-    (let ((dv (xa-air-ra-loop-depths order blks)))
-      (if (null dv)
-        nil
-        (xa-air-ra-raw-pressure ivs (xa-list-len (vec-ref (xa-air-ra-tgt-idx-pools-vec target) 4)) order dv spans)))))
 
 ;; Binds `iv` to register index `i` (name `nm`) in `loc-map` and updates `active` and `pm`, then resumes `ls-loop-u`.
 (def- xa-air-ra-lx-assign-u (iv rs (i i64) nm rest-ivs cx loc-map active spills wst (used i64) pm)
@@ -2526,14 +2525,22 @@
                (clob-map (xa-air-ra-clob-map-with-soft (xa-air-ra-ivinfo-clob-map ivinfo) (xa-air-ra-ivinfo-soft ivinfo)))
                (allow-gc-p (xa-air-ra-allow-gc-spill-p mfn t (xa-air-ra-ivinfo-safepoints ivinfo)))
                (allow-raw-root-p (and (not allow-gc-p) (not (xa-air-ra-mfn-may-stage-p mfn))))
+               (blks (vec-ref mfn 3))
+               (spans (xa-air-ra-ivinfo-blk-spans ivinfo))
+               (nv (vec-len (vec-ref mfn 2)))
+               (has-ecs (and (fx< nv 16777216) (xa-air-ra-has-any-ecs-p order blks)))
+               (want-rp (and (not allow-raw-root-p) (not (null spans))))
+               (dv (if (or has-ecs want-rp) (xa-air-ra-loop-depths order blks) nil))
                (st (xa-air-ra-ls-run sorted-ivs
                      (xa-air-ra-lx-loop-cx
                        (xa-air-ra-lx-context target clob-map allow-gc-p allow-raw-root-p t
-                         (xa-air-ra-lx-raw-pressure sorted-ivs target allow-raw-root-p order (vec-ref mfn 3)
-                           (xa-air-ra-ivinfo-blk-spans ivinfo))
+                         (if (and want-rp (not (null dv)))
+                           (xa-air-ra-raw-pressure-maxp sorted-ivs
+                             (xa-list-len (vec-ref (xa-air-ra-tgt-idx-pools-vec target) 4)) order dv spans)
+                           nil)
                          sorted-ivs)
-                       target order (vec-ref mfn 3) (xa-air-ra-ivinfo-blk-spans ivinfo) (vec-len (vec-ref mfn 2)) sorted-ivs)
-                     target (vec 'lazy order (vec-ref mfn 3) (vec-ref mfn 2))))
+                       target order blks spans has-ecs sorted-ivs dv)
+                     target (vec 'lazy order blks (vec-ref mfn 2))))
                (homes (xa-air-ra-lx-spill-homes-opt st allow-gc-p (not (equal (xa-air-ra-tgt-name target) "aarch64")))))
           (xa-air-ra-finalize-frame-and-res-live
             'full mfn target order ivinfo ivs

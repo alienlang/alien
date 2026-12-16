@@ -2083,13 +2083,13 @@
 ;; Extends linear-scan context `cx` with slot 14 (edge-copy weights), slot 15 (partner-before-tie flag on non-x86-64),
 ;; slots 16 and 17 (tie-children and edge-copy maps), and slot 18 (hot-end position excluding cold tail blocks for
 ;; active-range spill density).
-(def xa-air-ra-lx-loop-cx (cx target ord blks blk-spans nv ivs)
-  (if (or (fx>= nv 16777216) (not (xa-air-ra-has-any-ecs-p ord blks)))
+(def xa-air-ra-lx-loop-cx (cx target ord blks blk-spans has-ecs ivs dv)
+  (if (not has-ecs)
     cx
     (let ((ch (xa-air-ra-chain-maps ivs (map) (map))))
       (vec (vec-ref cx 0) (vec-ref cx 1) (vec-ref cx 2) (vec-ref cx 3) (vec-ref cx 4) (vec-ref cx 5) (vec-ref cx 6)
            (vec-ref cx 7) (vec-ref cx 8) (vec-ref cx 9) (vec-ref cx 10) (vec-ref cx 11) (vec-ref cx 12) (vec-ref cx 13)
-           (xa-air-ra-ecw-blks ord blks (xa-air-ra-loop-depths ord blks) (map))
+           (xa-air-ra-ecw-blks ord blks dv (map))
            (not (equal (xa-air-ra-tgt-name target) "x86-64"))
            (car ch) (cdr ch) (xa-air-ra-hot-end ord blks blk-spans -1)))))
 
