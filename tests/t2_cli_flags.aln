@@ -2391,6 +2391,106 @@
               (fx= (at r-ok2 0) 0) (sh/file-p out2) (s/contains (at r-ok2 1) "ALIEN-S prelude=1"))
          "alien-lean --emit-prelude fails closed on conflicting flags and never clobbers --file" fail)))
 
+;; Builds a synthetic verif_results.json fixture with configurable Lean LOC/hypotheses and hazard counts.
+(def- mk-verif-fixture ((al-loc i64) (c-loc i64) (al-hyp i64) (c-hyp i64) (rs-haz str) (c-haz i64) (empty-surf bool)) -> str
+  (let ((surf (if empty-surf
+                "{}"
+                (cat "{\"alien\":{\"loc\":100,\"mutable_globals\":0},"
+                     "\"erlang\":{\"loc\":100,\"mutable_globals\":2},"
+                     "\"python\":{\"loc\":100,\"mutating_assign_sites\":10},"
+                     "\"rust\":{\"loc\":100,\"mut_bindings\":" rs-haz "},"
+                     "\"go\":{\"loc\":100,\"mutable_globals\":5},"
+                     "\"node\":{\"loc\":100,\"mutable_globals\":5},"
+                     "\"c\":{\"loc\":100,\"int64_overflow_ub_sites\":" (str c-haz) ",\"unsafe_blocks\":\"entire_file_unmanaged\"}}"))))
+    (cat "{\"lean4_formal_verification\":{"
+         "\"alien\":{\"proofs_lean_loc\":" (str al-loc) ",\"total_hypotheses_7_theorems\":" (str al-hyp)
+         ",\"extraction_ms\":1.2,\"extracted_lean_loc\":42},"
+         "\"c11_model\":{\"model_and_proofs_lean_loc\":" (str c-loc) ",\"total_hypotheses_7_theorems\":" (str c-hyp) "}},"
+         "\"static_verification_surface\":" surf "}")))
+
+;; Verify gen_stdlib_verif_charts CLI/validation/vmax hardening and update-bench-docs partial stdlib/verif fail-closed checks.
+(def- run-stdlib-verif-chart-checks ((alien-run str) (tdir str) (env-base (list (pair str str))) (fail i64)) -> i64 (!io !fs !exec !try)
+  (let* ((gen (list alien-run "--lib-dir" "lib" "bench/gen_stdlib_verif_charts.aln"))
+         (ubd (list alien-run "--lib-dir" "lib" "tools/scripts/update-bench-docs.aln"))
+         (r-help (sh/exec-env env-base (append gen (list "--help")) ""))
+         (r-h (sh/exec-env env-base (append gen (list "-h")) ""))
+         (r-bad (sh/exec-env env-base (append gen (list "--bogus")) ""))
+         (r-noroot (sh/exec-env env-base (append gen (list "--root")) ""))
+         (r-eroot (sh/exec-env env-base (append gen (list "--root" "")) ""))
+         (d (sh/path-join tdir "sv_charts"))
+         (vp (sh/path-join d "bench/verify/verif_results.json"))
+         (sp (sh/path-join d "bench/stdlib_summary.json"))
+         (_mk (sh/exec-cmd (list "/bin/sh" "-c"
+                                 "set -eu; d=$1; mkdir -p \"$d/bench/verify\" \"$d/docs/assets/bench\"; cp bench/stdlib_summary.json \"$d/bench/\""
+                                 "sh" d) ""))
+         (_w0 (write-file vp (mk-verif-fixture 0 100 1 10 "10" 20 nil)))
+         (r-zloc (sh/exec-env env-base (append gen (list "--root" d)) ""))
+         (_w1 (write-file vp (mk-verif-fixture 10 100 0 10 "10" 20 nil)))
+         (r-zhyp (sh/exec-env env-base (append gen (list "--root" d)) ""))
+         (_w2 (write-file vp (mk-verif-fixture 10 100 1 10 "10" 20 t)))
+         (r-esurf (sh/exec-env env-base (append gen (list "--root" d)) ""))
+         (_w3 (write-file vp (mk-verif-fixture 10 100 1 10 "-3" 20 nil)))
+         (r-negh (sh/exec-env env-base (append gen (list "--root" d)) ""))
+         (_wf1 (write-file vp (mk-verif-fixture 10 100 1 10 "124.0" 20 nil)))
+         (r-fltp (sh/exec-env env-base (append gen (list "--root" d)) ""))
+         (_wf2 (write-file vp (mk-verif-fixture 10 100 1 10 "-5.0" 20 nil)))
+         (r-fltn (sh/exec-env env-base (append gen (list "--root" d)) ""))
+         (_wbi1 (write-file vp (mk-verif-fixture 10 100 1 10 "1e25" 20 nil)))
+         (r-bi1 (sh/exec-env env-base (append gen (list "--root" d)) ""))
+         (_wbi2 (write-file vp (mk-verif-fixture 10 100 1 10 "10000000000000000000000000" 20 nil)))
+         (r-bi2 (sh/exec-env env-base (append gen (list "--root" d)) ""))
+         (_wov (write-file vp (mk-verif-fixture 10 100 1 10 "576460752303423488" 20 nil)))
+         (r-ovh (sh/exec-env env-base (append gen (list "--root" d)) ""))
+         (_w4 (write-file vp (mk-verif-fixture 200 100 10 5 "40" 20 nil)))
+         (r-prop (sh/exec-env env-base (append gen (list "--root" d)) ""))
+         (r-pchk (sh/exec-env env-base (append gen (list "--root" d "--check")) ""))
+         (lean-svg (read-file (sh/path-join d "docs/assets/bench/lang-verif-lean-light.svg")))
+         (haz-svg (read-file (sh/path-join d "docs/assets/bench/lang-verif-hazards-light.svg")))
+         (_wbig (write-file sp (s/replace-all (read-file "bench/stdlib_summary.json") "\"suite_geomean\": 1.457" "\"suite_geomean\": 1.0e20")))
+         (r-big (sh/exec-env env-base (append gen (list "--root" d)) ""))
+         (_fifo (sh/exec-cmd (list "/bin/sh" "-c" "rm -f \"$1\" && mkfifo \"$1\"" "sh" sp) ""))
+         (r-fifo (sh/exec-env env-base (append gen (list "--root" d)) ""))
+         (d-p1 (sh/path-join tdir "sv_part1"))
+         (d-p2 (sh/path-join tdir "sv_part2"))
+         (d-p3 (sh/path-join tdir "sv_part3"))
+         (_m1 (mk-bench-docs-root d-p1))
+         (_c1 (sh/exec-cmd (list "cp" "bench/stdlib_summary.json" (sh/path-join d-p1 "bench/stdlib_summary.json")) ""))
+         (r-p1 (sh/exec-env env-base (append ubd (list "--root" d-p1)) ""))
+         (_m2 (mk-bench-docs-root d-p2))
+         (_c2 (sh/exec-cmd (list "cp" "bench/gen_stdlib_verif_charts.aln" (sh/path-join d-p2 "bench/gen_stdlib_verif_charts.aln")) ""))
+         (r-p2 (sh/exec-env env-base (append ubd (list "--root" d-p2)) ""))
+         (_m3 (mk-bench-docs-root d-p3))
+         (_c3 (sh/exec-cmd (list "/bin/sh" "-c"
+                                 "set -eu; d=$1; cp bench/gen_stdlib_verif_charts.aln bench/stdlib_summary.json \"$d/bench/\"; rm -f \"$d/bench/verify/verif_results.json\""
+                                 "sh" d-p3) ""))
+         (r-p3 (sh/exec-env env-base (append ubd (list "--root" d-p3)) ""))
+         (f1 (chk (and (fx= (at r-help 0) 0) (s/contains (at r-help 1) "Usage:")
+                       (fx= (at r-h 0) 0) (s/contains (at r-h 1) "Usage:")
+                       (fx= (at r-bad 0) 2) (not (s/contains (at r-bad 2) "LispError"))
+                       (fx= (at r-noroot 0) 2) (not (s/contains (at r-noroot 2) "LispError"))
+                       (fx= (at r-eroot 0) 2) (not (s/contains (at r-eroot 2) "LispError"))
+                       (fx= (at r-zloc 0) 1) (s/contains (at r-zloc 2) "non-positive int field: proofs_lean_loc") (not (s/contains (at r-zloc 2) "LispError"))
+                       (fx= (at r-zhyp 0) 1) (s/contains (at r-zhyp 2) "non-positive int field: total_hypotheses_7_theorems") (not (s/contains (at r-zhyp 2) "LispError"))
+                       (fx= (at r-esurf 0) 1) (s/contains (at r-esurf 2) "missing JSON object field: alien") (not (s/contains (at r-esurf 2) "LispError"))
+                       (fx= (at r-negh 0) 1) (s/contains (at r-negh 2) "negative hazard count: mut_bindings") (not (s/contains (at r-negh 2) "LispError"))
+                       (fx= (at r-fltp 0) 1) (s/contains (at r-fltp 2) "non-integer hazard count: mut_bindings") (not (s/contains (at r-fltp 2) "LispError"))
+                       (fx= (at r-fltn 0) 1) (s/contains (at r-fltn 2) "non-integer hazard count: mut_bindings") (not (s/contains (at r-fltn 2) "LispError"))
+                       (fx= (at r-bi1 0) 1) (s/contains (at r-bi1 2) "non-integer hazard count: mut_bindings") (not (s/contains (at r-bi1 2) "LispError"))
+                       (fx= (at r-bi2 0) 1) (s/contains (at r-bi2 2) "non-integer hazard count: mut_bindings") (not (s/contains (at r-bi2 2) "LispError"))
+                       (fx= (at r-ovh 0) 1) (s/contains (at r-ovh 2) "oversized hazard count: mut_bindings") (not (s/contains (at r-ovh 2) "LispError"))
+                       (fx= (at r-big 0) 1) (s/contains (at r-big 2) "invalid numeric field: suite_geomean") (not (s/contains (at r-big 2) "LispError"))
+                       (fx= (at r-fifo 0) 1) (not (s/contains (at r-fifo 2) "LispError"))
+                       (fx= (at r-prop 0) 0) (fx= (at r-pchk 0) 0)
+                       (fx= (count-occurrences lean-svg "width=\"177.0\"" 0 0) 2)
+                       (s/contains haz-svg "width=\"44.3\"")
+                       (s/contains haz-svg "width=\"88.5\"")
+                       (s/contains haz-svg "width=\"177.0\""))
+                  "gen_stdlib_verif_charts handles --help, rejects invalid CLI/zero/negative/float/bigint/oversized/missing/FIFO inputs, and scales bars by true max" fail)))
+    (chk (and (not (fx= (at r-p1 0) 0)) (s/contains (at r-p1 2) "chart generator missing")
+              (not (fx= (at r-p2 0) 0)) (s/contains (at r-p2 2) "stdlib summary results missing")
+              (not (fx= (at r-p3 0) 0)) (s/contains (at r-p3 2) "verifiability results missing"))
+         "update-bench-docs fails closed on partial stdlib/verif state while skipping absent scratch roots" f1)))
+
 ;; Entry point creating an isolated scratch directory and executing the CLI/tool regression groups.
 (def xa-cli-main () (!io !fs !exec !try)
   (let* ((b-env (env-nonempty "BUILD" "build"))
@@ -2473,6 +2573,7 @@
              (f49 (run-sync-doc-nested-badge-checks alien-run tdir env-base f48))
              (f50 (run-hygiene-comment-strip-checks alien-run tdir env-base f49))
              (f51 (run-lean-emit-prelude-conflict-checks alien-lean tdir env-base f50))
+             (f52 (run-stdlib-verif-chart-checks alien-run tdir env-base f51))
              (_uw (sh/exec-cmd (list "chmod" "-R" "u+w" "--" tdir) ""))
              (_rm (sh/rm-rf tdir)))
-        (if (fx= f51 0) 0 1)))))
+        (if (fx= f52 0) 0 1)))))

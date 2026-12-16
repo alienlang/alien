@@ -6,47 +6,64 @@
 ;;;   - lang-stdlib-{light,dark}.svg
 ;;;   - lang-verif-lean-{light,dark}.svg
 ;;;   - lang-verif-hazards-{light,dark}.svg
-;;; Usage: ./build/alien-run bench/gen_stdlib_verif_charts.aln [--root <dir>] [--check]
+;;; Usage: ./build/alien-run --lib-dir lib bench/gen_stdlib_verif_charts.aln [--root <dir>] [--check]
 
 (import sh :as sh)
 (import str :as s)
 (import sjson :as j)
 
-;; Parses CLI arguments (--root <dir> and --check).
-(def- parse-args ((args (list str)) (root str) (chk bool)) -> (list any)
+;; Parsed CLI options: root directory, check-only mode, help flag, and usage error message.
+(struct CliArgs
+  (root str)
+  (chk bool)
+  (help bool)
+  (err str))
+
+;; Usage line printed on --help/-h or invalid CLI invocation.
+(def- usage-text () -> str
+  "Usage: gen_stdlib_verif_charts.aln [--root <dir>] [--check] [--help]")
+
+;; Parses CLI arguments (--root <dir>, --check, --help/-h), returning structured errors instead of raising.
+(def- parse-args ((args (list str)) (root str) (chk bool)) -> CliArgs
   (cond
-    ((null args) (list root chk))
-    ((and (equal (car args) "--root") (pairp (cdr args)))
-     (parse-args (cdr (cdr args)) (car (cdr args)) chk))
+    ((null args) (make-cliargs root chk nil ""))
+    ((or (equal (car args) "--help") (equal (car args) "-h"))
+     (make-cliargs root chk t ""))
+    ((equal (car args) "--root")
+     (if (and (pairp (cdr args)) (fx> (len (car (cdr args))) 0))
+       (parse-args (cdr (cdr args)) (car (cdr args)) chk)
+       (make-cliargs root chk nil "gen_stdlib_verif_charts: --root requires a directory path")))
     ((equal (car args) "--check")
      (parse-args (cdr args) root t))
-    (t (error (cat "gen_stdlib_verif_charts: unknown arg: " (car args))))))
+    (t (make-cliargs root chk nil (cat "gen_stdlib_verif_charts: unknown arg: " (car args))))))
 
 ;; Escapes XML special characters for safe SVG text nodes.
-(def- fmt-int-comma ((n i64)) -> str
-  (if (fx< n 1000) (str n)
-    (let ((hi (fx/ n 1000)) (lo (fxmod n 1000)))
-      (cat (str hi) "," (if (fx< lo 10) (cat "00" (str lo)) (if (fx< lo 100) (cat "0" (str lo)) (str lo)))))))
-
 (def- xml-esc ((x str)) -> str
   (s/replace-all (s/replace-all (s/replace-all x "&" "&amp;") "<" "&lt;") ">" "&gt;"))
 
-;; Formats a non-negative float with 1 or 2 fixed decimal places (rounded half up).
-(def- fmt-dec ((val f64) (digits i64)) -> str
-  (let* ((scale (if (fx= digits 1) 10.0 100.0))
-         (sc (if (fx= digits 1) 10 100))
-         (n (int (f64+ (f64* val scale) 0.5)))
-         (whole (fx/ n sc))
-         (frac (fxmod n sc)))
-    (if (fx= digits 1)
-      (cat (str whole) "." (str frac))
-      (cat (str whole) "." (if (fx< frac 10) (cat "0" (str frac)) (str frac))))))
+;; True when x is a finite IEEE-754 double.
+(def- finite-f64? ((x f64)) -> bool
+  (and (f64= x x) (f64= (f64- x x) 0.0)))
 
-;; Computes exact linear proportional bar width in [0.0, 354.0] px (zero artificial floor).
+;; Formats a non-negative finite float with 1 or 2 fixed decimal places (rounded half up).
+(def- fmt-dec ((val f64) (digits i64)) -> str
+  (if (or (not (finite-f64? val)) (f64< val 0.0) (f64> val 1.0e12))
+    (error "non-finite or out-of-range float in chart formatting")
+    (let* ((scale (if (fx= digits 1) 10.0 100.0))
+           (sc (if (fx= digits 1) 10 100))
+           (n (int (f64+ (f64* val scale) 0.5)))
+           (whole (fx/ n sc))
+           (frac (fxmod n sc)))
+      (if (fx= digits 1)
+        (cat (str whole) "." (str frac))
+        (cat (str whole) "." (if (fx< frac 10) (cat "0" (str frac)) (str frac)))))))
+
+;; Returns the larger of two f64 values.
 (def- max2 ((a f64) (b f64)) -> f64 (if (f64> a b) a b))
 
+;; Computes exact linear proportional bar width in [0.0, 354.0] px (zero artificial floor).
 (def- fmt-bar-w ((v f64) (vmax f64)) -> str
-  (if (or (not (f64> vmax 0.0)) (not (f64> v 0.0)))
+  (if (or (not (finite-f64? v)) (not (finite-f64? vmax)) (not (f64> vmax 0.0)) (not (f64> v 0.0)))
     "0.0"
     (let ((w (f64* (f64/ v vmax) 354.0)))
       (fmt-dec (if (f64> w 354.0) 354.0 w) 1))))
@@ -94,32 +111,45 @@
            (cat "  <rect x=\"16.0\" y=\"" by-s "\" width=\"" bw "\" height=\"11.0\" rx=\"4\" fill=\"" bar-col "\"/>\n")
            ""))))
 
-;; Reads numeric f64 field from a JSON map with fail-closed validation.
-(def- req-f64 ((m any) (k str)) -> f64
-  (let ((v (j/jget-f64 m k -1.0)))
-    (if (f64< v 0.0) (error (cat "missing numeric field: " k)) v)))
+;; Reads a required nested JSON object at key k, failing closed when absent or not a map.
+(def- req-map (m (k str))
+  (if (and (mapp m) (has m k) (mapp (get m k)))
+    (get m k)
+    (error (cat "missing JSON object field: " k))))
 
-;; Reads integer field from a JSON map with fail-closed validation.
-(def- req-i64 ((m any) (k str)) -> i64
+;; Reads a finite non-negative numeric f64 field from a JSON map with fail-closed validation.
+(def- req-f64 (m (k str)) -> f64
+  (let ((v (j/jget-f64 m k -1.0)))
+    (if (or (not (finite-f64? v)) (f64< v 0.0) (f64> v 1.0e12))
+      (error (cat "missing or invalid numeric field: " k))
+      v)))
+
+;; Reads a non-negative integer field from a JSON map with fail-closed validation.
+(def- req-i64 (m (k str)) -> i64
   (let ((v (j/jget-int m k -1)))
     (if (fx< v 0) (error (cat "missing int field: " k)) v)))
 
+;; Reads a strictly positive integer field (> 0) for ratio denominators with fail-closed validation.
+(def- req-pos-i64 (m (k str)) -> i64
+  (let ((v (req-i64 m k)))
+    (if (fx<= v 0) (error (cat "non-positive int field: " k)) v)))
+
 ;; Builds docs/assets/bench/lang-stdlib-{light,dark}.svg from bench/stdlib_summary.json.
-(def- build-stdlib-svg ((st any) (dark bool)) -> str
+(def- build-stdlib-svg (st (dark bool)) -> str
   (let* ((pal (theme-pal dark))
          (nsuites (req-i64 st "suites_included"))
-         (lb (j/jget-map st "language_baselines" (map)))
-         (libb (j/jget-map st "library_baselines" (map)))
-         (bn (j/jget-map lb "best_native" (map)))
-         (cm (j/jget-map lb "c" (map)))
-         (rm (j/jget-map lb "rust" (map)))
-         (gm (j/jget-map lb "go" (map)))
-         (nm (j/jget-map lb "node" (map)))
-         (pm (j/jget-map lb "python" (map)))
-         (ossl (j/jget-map libb "openssl_3_5" (map)))
-         (med (j/jget-map libb "media_c_codecs" (map)))
-         (juce (j/jget-map libb "juce_8" (map)))
-         (icu (j/jget-map libb "libicu" (map)))
+         (lb (req-map st "language_baselines"))
+         (libb (req-map st "library_baselines"))
+         (bn (req-map lb "best_native"))
+         (cm (req-map lb "c"))
+         (rm (req-map lb "rust"))
+         (gm (req-map lb "go"))
+         (nm (req-map lb "node"))
+         (pm (req-map lb "python"))
+         (ossl (req-map libb "openssl_3_5"))
+         (med (req-map libb "media_c_codecs"))
+         (juce (req-map libb "juce_8"))
+         (icu (req-map libb "libicu"))
          (v-med (req-f64 med "geomean"))
          (v-c (req-f64 cm "suite_geomean"))
          (v-r (req-f64 rm "suite_geomean"))
@@ -150,17 +180,19 @@
            pal))))
 
 ;; Builds docs/assets/bench/lang-verif-lean-{light,dark}.svg from bench/verify/verif_results.json.
-(def- build-verif-lean-svg ((verif any) (dark bool)) -> str
+(def- build-verif-lean-svg (verif (dark bool)) -> str
   (let* ((pal (theme-pal dark))
-         (l4 (j/jget-map verif "lean4_formal_verification" (map)))
-         (al (j/jget-map l4 "alien" (map)))
-         (c11 (j/jget-map l4 "c11_model" (map)))
-         (al-loc (req-i64 al "proofs_lean_loc"))
+         (l4 (req-map verif "lean4_formal_verification"))
+         (al (req-map l4 "alien"))
+         (c11 (req-map l4 "c11_model"))
+         (al-loc (req-pos-i64 al "proofs_lean_loc"))
          (c-loc (req-i64 c11 "model_and_proofs_lean_loc"))
-         (al-hyp (req-i64 al "total_hypotheses_7_theorems"))
+         (al-hyp (req-pos-i64 al "total_hypotheses_7_theorems"))
          (c-hyp (req-i64 c11 "total_hypotheses_7_theorems"))
          (ext-ms (req-f64 al "extraction_ms"))
          (ext-loc (req-i64 al "extracted_lean_loc"))
+         (loc-max (max2 (f64 al-loc) (f64 c-loc)))
+         (hyp-max (max2 (f64 al-hyp) (f64 c-hyp)))
          (loc-ratio (f64/ (f64 c-loc) (f64 al-loc)))
          (hyp-ratio (f64/ (f64 c-hyp) (f64 al-hyp))))
     (cat (svg-head
@@ -170,12 +202,12 @@
            "Linear per group · Lower is better"
            pal)
          "  <text x=\"16.0\" y=\"88.0\" font-size=\"13.0\" font-weight=\"700\" fill=\"" (nth 3 pal) "\">HANDWRITTEN LEAN 4 PROOF LOC</text>\n"
-         (svg-row 109.0 "Alien (auto-extracted)" (cat (str al-loc) " LOC") (f64 al-loc) (f64 c-loc) (nth 5 pal) t pal)
-         (svg-row 147.0 "C11 Machine Model" (cat (str c-loc) " LOC") (f64 c-loc) (f64 c-loc) (nth 6 pal) nil pal)
+         (svg-row 109.0 "Alien (auto-extracted)" (cat (str al-loc) " LOC") (f64 al-loc) loc-max (nth 5 pal) t pal)
+         (svg-row 147.0 "C11 Machine Model" (cat (str c-loc) " LOC") (f64 c-loc) loc-max (nth 6 pal) nil pal)
          "  <line x1=\"16.0\" y1=\"174.0\" x2=\"370.0\" y2=\"174.0\" stroke=\"" (nth 16 pal) "\" stroke-width=\"1\"/>\n"
          "  <text x=\"16.0\" y=\"196.0\" font-size=\"13.0\" font-weight=\"700\" fill=\"" (nth 3 pal) "\">MANUAL PROOF HYPOTHESES</text>\n"
-         (svg-row 217.0 "Alien (--pure)" (cat (str al-hyp) " hyp") (f64 al-hyp) (f64 c-hyp) (nth 5 pal) t pal)
-         (svg-row 255.0 "C11 Machine Model" (cat (str c-hyp) " hyps") (f64 c-hyp) (f64 c-hyp) (nth 6 pal) nil pal)
+         (svg-row 217.0 "Alien (--pure)" (cat (str al-hyp) " hyp") (f64 al-hyp) hyp-max (nth 5 pal) t pal)
+         (svg-row 255.0 "C11 Machine Model" (cat (str c-hyp) " hyps") (f64 c-hyp) hyp-max (nth 6 pal) nil pal)
          "  <line x1=\"16.0\" y1=\"282.0\" x2=\"370.0\" y2=\"282.0\" stroke=\"" (nth 16 pal) "\" stroke-width=\"1\"/>\n"
          "  <text x=\"16.0\" y=\"304.0\" font-size=\"13.0\" font-weight=\"700\" fill=\"" (nth 3 pal) "\">AST TO LEAN 4 EXTRACTION</text>\n"
          "  <text x=\"16.0\" y=\"325.0\" font-size=\"13.5\" font-weight=\"700\" fill=\"" (nth 5 pal) "\">Alien: " (fmt-dec ext-ms 1) " ms automatic (" (str ext-loc) " LOC)</text>\n"
@@ -185,33 +217,53 @@
            "Zero manual heap, aliasing, or UB modeling"
            pal))))
 
-;; Computes total static verification hazards for one language entry in static_verification_surface.
-(def- hazard-total ((e any)) -> i64
-  (let* ((f (lambda (k) (j/jget-int e k 0)))
-         (base (fx+ (f "mutable_globals")
-                    (fx+ (f "mutating_assign_sites")
-                         (fx+ (f "mut_bindings")
-                              (fx+ (f "refcell_interior_mut")
-                                   (fx+ (f "raw_ptr_derefs")
-                                        (fx+ (f "manual_alloc_free")
-                                             (fx+ (f "int64_overflow_ub_sites")
-                                                  (fx+ (f "ffi_sites")
-                                                       (fx+ (f "dynamic_exec_eval_sites")
-                                                            (f "unsafe_blocks"))))))))))))
-    base))
+;; Reads an optional non-negative integer hazard counter (string annotations count as 0; negative, float, BigInt, or oversized numbers fail).
+(def- opt-hazard (e (k str)) -> i64
+  (if (not (has e k))
+    0
+    (let ((raw (get e k)))
+      (cond
+        ((fixnump raw)
+         (cond
+           ((fx< raw 0) (error (cat "negative hazard count: " k)))
+           ((fx> raw 1000000000000)
+            (error (cat "oversized hazard count: " k)))
+           (t raw)))
+        ((or (numberp raw) (f64p raw))
+         (error (cat "non-integer hazard count: " k)))
+        (t 0)))))
+
+;; Computes total static verification hazards for one validated language entry in static_verification_surface.
+(def- hazard-total (e) -> i64
+  (let ((_loc (req-i64 e "loc")))
+    (fx+ (opt-hazard e "mutable_globals")
+         (fx+ (opt-hazard e "mutating_assign_sites")
+              (fx+ (opt-hazard e "mut_bindings")
+                   (fx+ (opt-hazard e "refcell_interior_mut")
+                        (fx+ (opt-hazard e "raw_ptr_derefs")
+                             (fx+ (opt-hazard e "manual_alloc_free")
+                                  (fx+ (opt-hazard e "int64_overflow_ub_sites")
+                                       (fx+ (opt-hazard e "ffi_sites")
+                                            (fx+ (opt-hazard e "dynamic_exec_eval_sites")
+                                                 (opt-hazard e "unsafe_blocks"))))))))))))
 
 ;; Builds docs/assets/bench/lang-verif-hazards-{light,dark}.svg (386x433 height-matched twin of verif-3).
-(def- build-verif-hazards-svg ((verif any) (dark bool)) -> str
+(def- build-verif-hazards-svg (verif (dark bool)) -> str
   (let* ((pal (theme-pal dark))
-         (surf (j/jget-map verif "static_verification_surface" (map)))
-         (h-al (hazard-total (j/jget-map surf "alien" (map))))
-         (h-er (hazard-total (j/jget-map surf "erlang" (map))))
-         (h-py (hazard-total (j/jget-map surf "python" (map))))
-         (h-rs (hazard-total (j/jget-map surf "rust" (map))))
-         (h-go (hazard-total (j/jget-map surf "go" (map))))
-         (h-nd (hazard-total (j/jget-map surf "node" (map))))
-         (h-c  (hazard-total (j/jget-map surf "c" (map))))
-         (vmax (f64 h-c)))
+         (surf (req-map verif "static_verification_surface"))
+         (h-al (hazard-total (req-map surf "alien")))
+         (h-er (hazard-total (req-map surf "erlang")))
+         (h-py (hazard-total (req-map surf "python")))
+         (h-rs (hazard-total (req-map surf "rust")))
+         (h-go (hazard-total (req-map surf "go")))
+         (h-nd (hazard-total (req-map surf "node")))
+         (h-c  (hazard-total (req-map surf "c")))
+         (vmax (max2 (f64 h-al)
+                     (max2 (f64 h-er)
+                           (max2 (f64 h-py)
+                                 (max2 (f64 h-rs)
+                                       (max2 (f64 h-go)
+                                             (max2 (f64 h-nd) (f64 h-c)))))))))
     (cat (svg-head
            "Static Verification Hazards"
            "7-language static verification hazard audit (mutation, pointers, manual alloc, unsafe, FFI, int64 UB)."
@@ -232,30 +284,38 @@
            (cat "vs " (str h-rs) " Rust · " (str h-go) " Go · " (str h-c) " C11")
            pal))))
 
+;; True when path resolves to a regular file, returning nil on missing, FIFO, symlink loop, or stat errors.
+(def- safe-regular-file-p ((path str)) -> bool (!fs-ro !try)
+  (let ((tr (xa-try (lambda () (sh/file-p path)))))
+    (and (eq (at tr 0) 'ok) (not (null (at tr 1))))))
+
+;; Reads and decodes one regular JSON object file, raising a clean error string on missing/non-regular/bad JSON.
+(def- load-json-obj ((path str)) (!fs-ro !try)
+  (if (not (safe-regular-file-p path))
+    (error (cat "not a readable regular file: " path))
+    (let ((r (j/decode (read-file path))))
+      (if (and (eq (car r) 'ok) (mapp (cdr r)))
+        (cdr r)
+        (error (cat "invalid JSON object: " path))))))
+
 ;; Checks or writes one SVG file atomically, returning 0 on match/write or 1 on drift.
 (def- sync-one ((path str) (content str) (chk bool)) -> i64 (!io !fs !try)
-  (let ((exists (sh/file-p path)))
-    (if chk
-      (if (and exists (equal (read-file path) content))
-        0
-        (progn (print-err (cat "DRIFT: " path)) 1))
-      (if (and exists (equal (read-file path) content))
-        0
-        (if (sh/write-atomic path content nil)
-          0
-          (progn (print-err (cat "ERROR: failed to write " path)) 1))))))
+  (let ((exists (safe-regular-file-p path)))
+    (cond
+      (chk
+       (if (and exists (equal (read-file path) content))
+         0
+         (progn (print-err (cat "DRIFT: " path)) 1)))
+      ((and exists (equal (read-file path) content)) 0)
+      ((sh/write-atomic path content nil) 0)
+      (t (progn (print-err (cat "ERROR: failed to write " path)) 1)))))
 
-;; Entrypoint: loads bench/stdlib_summary.json & bench/verify/verif_results.json and syncs all 6 SVGs.
-(def xa-cli-main () -> i64 (!io !fs !try)
-  (let* ((parsed (parse-args (cdr (sys-argv)) "." nil))
-         (root (nth 0 parsed))
-         (chk (nth 1 parsed))
-         (st-p (sh/path-join root "bench/stdlib_summary.json"))
+;; Generates and checks or writes all 6 SVG cards under root, returning 0 on success or 1 on drift/error.
+(def- run-sync ((root str) (chk bool)) -> i64 (!io !fs !try)
+  (let* ((st-p (sh/path-join root "bench/stdlib_summary.json"))
          (vr-p (sh/path-join root "bench/verify/verif_results.json"))
-         (st-r (j/decode (read-file st-p)))
-         (st (if (eq (car st-r) 'ok) (cdr st-r) (error (cat "bad JSON: " st-p))))
-         (vr-r (j/decode (read-file vr-p)))
-         (vr (if (eq (car vr-r) 'ok) (cdr vr-r) (error (cat "bad JSON: " vr-p))))
+         (st (load-json-obj st-p))
+         (vr (load-json-obj vr-p))
          (dir (sh/path-join root "docs/assets/bench"))
          (rc0 (sync-one (sh/path-join dir "lang-stdlib-light.svg") (build-stdlib-svg st nil) chk))
          (rc1 (sync-one (sh/path-join dir "lang-stdlib-dark.svg") (build-stdlib-svg st t) chk))
@@ -265,5 +325,22 @@
          (rc5 (sync-one (sh/path-join dir "lang-verif-hazards-dark.svg") (build-verif-hazards-svg vr t) chk))
          (rc (fx+ rc0 (fx+ rc1 (fx+ rc2 (fx+ rc3 (fx+ rc4 rc5)))))))
     (if (fx= rc 0)
-      (progn (print (if chk "[OK] all 6 stdlib & verifiability SVG charts are up to date" "[OK] wrote 6 stdlib & verifiability SVG charts")) 0)
+      (progn
+        (print (if chk
+                 "[OK] all 6 stdlib & verifiability SVG charts are up to date"
+                 "[OK] wrote 6 stdlib & verifiability SVG charts"))
+        0)
       1)))
+
+;; Entrypoint: loads bench/stdlib_summary.json & bench/verify/verif_results.json and syncs all 6 SVGs.
+(def xa-cli-main () -> i64 (!io !fs !try)
+  (let ((ca (parse-args (cdr (sys-argv)) "." nil)))
+    (cond
+      ((cliargs-help ca) (progn (print (usage-text)) 0))
+      ((fx> (len (cliargs-err ca)) 0)
+       (progn (print-err (cat "ERROR: " (cliargs-err ca))) (print-err (usage-text)) 2))
+      (t
+       (let ((tr (xa-try (lambda () (run-sync (cliargs-root ca) (cliargs-chk ca))))))
+         (if (eq (at tr 0) 'ok)
+           (at tr 1)
+           (progn (print-err (cat "ERROR: " (str (at tr 1)))) 1)))))))
