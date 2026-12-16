@@ -389,8 +389,49 @@
                   (and (fx= (sb/sat-cms-sum-batch c0 k65) 0)
                        (fx= (sb/sat-cms-sum-batch c1 k65) (sum-query-scalar c1 k65 0 65 0))
                        (fx>= (sb/sat-cms-sum-batch c1 k65) (fx* 65 7))
-                       (fx= (sb/sat-cms-sum-batch c2 k65) (fx* 65 4294967295))) t2)))
-    t3))
+                       (fx= (sb/sat-cms-sum-batch c2 k65) (fx* 65 4294967295))) t2))
+         ;; High-bit-set 64-bit words (>2^60 and negative) for unboxed bloom64-popcount, copy, union!, intersect!
+         (hw (let* (((v !i64-vec) (i64-vec-make 5 0))
+                    ((v !i64-vec) (i64-vec-set v 0 -1))
+                    ((v !i64-vec) (i64-vec-set v 1 -9223372036854775808))
+                    ((v !i64-vec) (i64-vec-set v 2 6148914691236517205))
+                    ((v !i64-vec) (i64-vec-set v 3 0))
+                    ((v !i64-vec) (i64-vec-set v 4 9223372036854775807)))
+               v))
+         (bf-hw (match (sb/bloom64-from-words hw 320 7 1) ((res/Ok b) b) ((res/Err m) (error m))))
+         (bf-hw2 (sb/bloom64-add-batch bf-hw (i64-vec-make 0 0)))
+         (u-hw (sb/bloom64-union! (i64-vec-make 5 0) hw (i64-vec-make 5 0)))
+         (i-hw (sb/bloom64-intersect! (i64-vec-make 5 0) hw (i64-vec-make 5 -1)))
+         (t4 (chk "b64-highbits-pop-copy-ops"
+                  (and (fx= (sb/bloom64-popcount bf-hw) 160)
+                       (fx= (sb/bloom64-popcount bf-hw2) 160)
+                       (equal (sb/bloom64-words bf-hw2) hw)
+                       (equal u-hw hw)
+                       (equal i-hw hw)) t3))
+         ;; Byte-bitset single-latch 4B-main + 1B-tail union!, and!, popcount across odd lengths 0..13
+         (bu-ok (let-check-bu8 0 13))
+         (t5 (chk "bu8-odd-lengths-0-13" bu-ok t4)))
+    t5))
+
+;; Verify every byte of u8-vec v in [i..n) equals expected byte val.
+(def- all-u8-eq? ((v u8-vec) (i i64) (n i64) (val i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (u8-vec-ref v i) val)) nil)
+    (t (all-u8-eq? v (fx+ i 1) n val))))
+
+;; Verify bitset-u8-union!, bitset-u8-and!, and bitset-u8-popcount across byte lengths len0..hi (exact bytes + popcount).
+(def- let-check-bu8 ((n i64) (hi i64)) -> bool
+  (if (fx> n hi) t
+    (let* ((a (u8-vec-make n 170))
+           (b (u8-vec-make n 240))
+           (u (sb/bitset-u8-union! (u8-vec-make n 0) a b))
+           (d (sb/bitset-u8-and! (u8-vec-make n 0) a b)))
+      (and (all-u8-eq? u 0 n 250)
+           (all-u8-eq? d 0 n 160)
+           (fx= (sb/bitset-u8-popcount u) (fx* n 6))
+           (fx= (sb/bitset-u8-popcount d) (fx* n 2))
+           (let-check-bu8 (fx+ n 1) hi)))))
 
 (def main () -> str
   (let* ((t0 (make-tally nil 0))
