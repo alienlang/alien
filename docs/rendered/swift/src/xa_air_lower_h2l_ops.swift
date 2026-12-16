@@ -2538,54 +2538,10 @@ func xaAirH2lEmitF64DynUnboxedEx(_ numOp: Any?, _ dst: Any?, _ numOnlyP: Any?, _
 /// True when `call.rt` target `rtn` always produces an integer or f64 value (never a string), so `(f64 x)` can use
 /// `rt_b_f64_i64` / `rt_f64_from_i64_u` without pulling `rt_f64_parse_str` into the binary.
 private func xaAirH2lRtNumRetP(_ rtn: Any?) -> Any? {
-    return (rtn == "rt_add2" ||
-        rtn == "rt_sub2" ||
-        rtn == "rt_mul2" ||
-        rtn == "rt_div2" ||
-        rtn == "rt_mod2" ||
-        rtn == "rt_neg" ||
-        rtn == "rt_i64_to_val" ||
-        rtn == "rt_u64_to_val" ||
-        rtn == "rt_w1d_i64_to_val" ||
-        rtn == "rt_w1d_u64_to_val" ||
-        rtn == "rt_b_i64_vec_ref" ||
-        rtn == "rt_b_i32_vec_ref" ||
-        rtn == "rt_b_u8_vec_ref" ||
-        rtn == "rt_b_f64_vec_ref" ||
-        rtn == "rt_b_f32_vec_ref" ||
-        rtn == "rt_b_int" ||
-        rtn == "rt_b_f64_to_int" ||
-        rtn == "rt_b_f64" ||
-        rtn == "rt_b_f64_i64" ||
-        rtn == "rt_b_f64_add" ||
-        rtn == "rt_b_f64_sub" ||
-        rtn == "rt_b_f64_mul" ||
-        rtn == "rt_b_f64_div" ||
-        rtn == "rt_b_f64_sqrt" ||
-        rtn == "rt_b_f64_floor" ||
-        rtn == "rt_b_f64_ceil" ||
-        rtn == "rt_b_f64_trunc" ||
-        rtn == "rt_b_f64_vec_sum" ||
-        rtn == "rt_b_f64_vec_dot" ||
-        rtn == "rt_b_i64_vec_sum" ||
-        rtn == "rt_b_i32_vec_sum" ||
-        rtn == "rt_b_u8_vec_sum" ||
-        rtn == "rt_b_bytes_u16_at" ||
-        rtn == "rt_b_bytes_u32_at" ||
-        rtn == "rt_b_bytes_u56_at" ||
-        rtn == "rt_b_bytes_u64_at" ||
-        rtn == "rt_b_bytes_i64_at" ||
-        rtn == "rt_b_length" ||
-        rtn == "rt_b_len" ||
-        rtn == "rt_b_string_length" ||
-        rtn == "rt_b_vec_len" ||
-        rtn == "rt_b_map_len" ||
-        rtn == "rt_b_slice_len" ||
-        rtn == "rt_b_char_code" ||
-        rtn == "rt_b_char_code_at" ||
-        rtn == "rt_b_i64_popcnt" ||
-        rtn == "rt_b_i64_ctz" ||
-        rtn == "rt_b_i64_clz" ||
+    return ((xaSetHas(
+            rtn,
+            " rt_add2 rt_sub2 rt_mul2 rt_div2 rt_mod2 rt_neg rt_i64_to_val rt_u64_to_val rt_w1d_i64_to_val rt_w1d_u64_to_val rt_b_i64_vec_ref rt_b_i32_vec_ref rt_b_u8_vec_ref rt_b_f64_vec_ref rt_b_f32_vec_ref rt_b_int rt_b_f64_to_int rt_b_f64 rt_b_f64_i64 rt_b_f64_add rt_b_f64_sub rt_b_f64_mul rt_b_f64_div rt_b_f64_sqrt rt_b_f64_floor rt_b_f64_ceil rt_b_f64_trunc rt_b_f64_vec_sum rt_b_f64_vec_dot rt_b_i64_vec_sum rt_b_i32_vec_sum rt_b_u8_vec_sum rt_b_bytes_u16_at rt_b_bytes_u32_at rt_b_bytes_u56_at rt_b_bytes_u64_at rt_b_bytes_i64_at rt_b_length rt_b_len rt_b_string_length rt_b_vec_len rt_b_map_len rt_b_slice_len rt_b_char_code rt_b_char_code_at rt_b_i64_popcnt rt_b_i64_ctz rt_b_i64_clz "
+        )) != nil ||
         (stringEqAt(rtn, 0, "rt_b_fx")) != nil ||
         (stringEqAt(rtn, 0, "rt_b_u64")) != nil)
 }

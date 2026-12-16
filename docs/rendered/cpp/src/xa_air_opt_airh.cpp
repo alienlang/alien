@@ -512,6 +512,10 @@ inline std::string al_string_downcase(std::string s) {
   for (char& c : s) { if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + 32); }
   return s;
 }
+inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string& pat) {
+  if (pos < 0 || static_cast<std::size_t>(pos) + pat.size() > s.size()) return false;
+  return s.compare(static_cast<std::size_t>(pos), pat.size(), pat) == 0;
+}
 
 [[nodiscard]] AlVal xa_air_opt_h_eq_edge_facts(auto fm, auto carcdr_m, auto a_op, auto b_op);
 [[nodiscard]] AlVal xa_air_opt_h_enrich_consumer(auto opstr, auto args, auto attrs, auto fm);
@@ -3150,49 +3154,20 @@ inline std::string al_string_downcase(std::string s) {
 /// closures. Added so small `!ffi` helpers (streaming parsers, scanners) that call just one of these
 /// leaves can be inlined at AIR-H, letting GVN eliminate repeated `rdi` / `sandbox` checks across calls.
 [[nodiscard]] AlVal xa_air_opt_h_inline_leaf_rt_p(auto rt_name) {
-  if (!al_is_str(rt_name)) {
-    return nullptr;
-  } else {
-    return (al_equal(rt_name, "rt_ffi_find_json_special") ||
-      al_equal(rt_name, "rt_ffi_skip_json_ws") ||
-      al_equal(rt_name, "rt_ffi_span_eq") ||
-      al_equal(rt_name, "rt_ffi_memeq") ||
-      al_equal(rt_name, "rt_ffi_copy_at") ||
-      al_equal(rt_name, "rt_ffi_memcpy") ||
-      al_equal(rt_name, "rt_ffi_memset") ||
-      al_equal(rt_name, "rt_ffi_read_u8") ||
-      al_equal(rt_name, "rt_ffi_write_u8") ||
-      al_equal(rt_name, "rt_ffi_read_i64_fx") ||
-      al_equal(rt_name, "rt_ffi_read_i32") ||
-      al_equal(rt_name, "rt_ffi_read_u32") ||
-      al_equal(rt_name, "rt_ffi_write_i32") ||
-      al_equal(rt_name, "rt_ffi_read_u32_be") ||
-      al_equal(rt_name, "rt_ffi_write_u32_be") ||
-      al_equal(rt_name, "rt_ffi_read_u64_be") ||
-      al_equal(rt_name, "rt_ffi_write_u64_be") ||
-      al_equal(rt_name, "rt_ffi_write_i64") ||
-      al_equal(rt_name, "rt_ffi_read_f64") ||
-      al_equal(rt_name, "rt_ffi_write_f64") ||
-      al_equal(rt_name, "rt_ffi_read_f32") ||
-      al_equal(rt_name, "rt_ffi_write_f32") ||
-      al_equal(rt_name, "rt_ffi_f64_dot_ptr") ||
-      al_equal(rt_name, "rt_ffi_scan_copy_json_str") ||
-      al_equal(rt_name, "rt_ffi_parse_i64_to") ||
-      al_equal(rt_name, "rt_ffi_read_leb128_to") ||
-      al_equal(rt_name, "rt_ffi_read_zigzag_to") ||
-      al_equal(rt_name, "rt_ffi_read_zigzag_array") ||
-      al_equal(rt_name, "rt_ffi_parse_f64_to") ||
-      al_equal(rt_name, "rt_ffi_write_leb128") ||
-      al_equal(rt_name, "rt_ffi_write_zigzag") ||
-      al_equal(rt_name, "rt_ffi_write_zigzag_from") ||
-      al_equal(rt_name, "rt_ffi_write_zigzag_array") ||
-      al_equal(rt_name, "rt_ffi_write_bytes") ||
-      al_equal(rt_name, "rt_ffi_write_i64_dec") ||
-      al_equal(rt_name, "rt_ffi_crc32c") ||
-      al_equal(rt_name, "rt_ffi_xxh64") ||
-      al_equal(rt_name, "rt_ffi_find_byte") ||
-      al_equal(rt_name, "rt_ffi_write_i32_vec"));
-  }
+  return al_and(
+    al_is_str(rt_name),
+    [&]() -> AlVal {
+      return al_and(
+        al_string_eq_at(rt_name, int64_t{0}, "rt_ffi_"),
+        [&]() -> AlVal {
+          return xa_set_has(
+            rt_name,
+            " rt_ffi_find_json_special rt_ffi_skip_json_ws rt_ffi_span_eq rt_ffi_memeq rt_ffi_copy_at rt_ffi_memcpy rt_ffi_memset rt_ffi_read_u8 rt_ffi_write_u8 rt_ffi_read_i64_fx rt_ffi_read_i32 rt_ffi_read_u32 rt_ffi_write_i32 rt_ffi_read_u32_be rt_ffi_write_u32_be rt_ffi_read_u64_be rt_ffi_write_u64_be rt_ffi_write_i64 rt_ffi_read_f64 rt_ffi_write_f64 rt_ffi_read_f32 rt_ffi_write_f32 rt_ffi_f64_dot_ptr rt_ffi_scan_copy_json_str rt_ffi_parse_i64_to rt_ffi_read_leb128_to rt_ffi_read_zigzag_to rt_ffi_read_zigzag_array rt_ffi_parse_f64_to rt_ffi_write_leb128 rt_ffi_write_zigzag rt_ffi_write_zigzag_from rt_ffi_write_zigzag_array rt_ffi_write_bytes rt_ffi_write_i64_dec rt_ffi_crc32c rt_ffi_xxh64 rt_ffi_find_byte rt_ffi_write_i32_vec "
+          );
+        }
+      );
+    }
+  );
 }
 
 /// True when a direct `call`/`call.u` inside a candidate acyclic callee is safe to clone during AIR-H inlining.

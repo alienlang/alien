@@ -240,6 +240,12 @@ template <typename A, typename B> inline auto al_mod(const A& a, const B& b) {
     return (m != 0 && ((m < 0) != (y < 0))) ? (m + y) : m;
   } else { (void)a; (void)b; return AlVal{}; }
 }
+template <typename A, typename B> inline auto al_shr(const A& a, const B& b) {
+  using DA = std::decay_t<A>; using DB = std::decay_t<B>;
+  if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
+    return al_fx_wrap(static_cast<uint64_t>(static_cast<int64_t>(a))) >> (static_cast<uint64_t>(static_cast<int64_t>(b)) & 63ULL);
+  } else { (void)a; (void)b; return AlVal{}; }
+}
 template <typename A, typename B> inline auto al_fx_add(const A& a, const B& b) {
   using DA = std::decay_t<A>; using DB = std::decay_t<B>;
   if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
@@ -1682,56 +1688,12 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// gather-dot builtins, the leading f64-vec of the f64 beam builtins and beam step, the leading i32-vec of the
 /// diversity selection, the destination u8-vec of `u8-vec-blit-2d`), else -1.
 [[nodiscard]] AlVal xa_air_l_ro_upd_idx(auto bn, auto argc) {
-  if ((argc == int64_t{8}) && al_equal(bn, "f32-vec-dot-batch")) {
-    return int64_t{7};
-  } else if ((argc == int64_t{9}) && al_equal(bn, "ext-bytes-f32-dot-batch")) {
-    return int64_t{8};
-  } else if ((argc == int64_t{4}) && al_equal(bn, "ext-bytes-f32-beam-search")) {
-    return int64_t{3};
-  } else if ((argc == int64_t{9}) && al_equal(bn, "u8-vec-png-unfilter-row")) {
-    return int64_t{2};
-  } else if (((argc == int64_t{8}) && al_equal(bn, "u8-vec-byte-op")) ||
-    ((argc == int64_t{6}) &&
-      (al_equal(bn, "i32-vec-vp8l-xform") || al_equal(bn, "u8-vec-vp8-lpf"))) ||
-    ((argc == int64_t{5}) && al_equal(bn, "i32-vec-simd-batch"))) {
-    return int64_t{1};
-  } else if (((argc == int64_t{8}) &&
-      (al_equal(bn, "u8-vec-blit-2d") ||
-        al_equal(bn, "u8-vec-macc-u8") ||
-        al_equal(bn, "u8-vec-resample-h") ||
-        al_equal(bn, "u8-vec-resample-v16") ||
-        al_equal(bn, "secret-slot-quic-1rtt-seal-into"))) ||
-    ((argc == int64_t{7}) &&
-      (al_equal(bn, "u8-vec-deinterleave") ||
-        al_equal(bn, "u8-vec-interleave") ||
-        al_equal(bn, "secret-slot-aead-seal-into") ||
-        al_equal(bn, "secret-slot-aead-open-into") ||
-        al_equal(bn, "secret-slot-quic-1rtt-open-into") ||
-        al_equal(bn, "i32-vec-argon2-fill-block") ||
-        al_equal(bn, "i64-vec-jpeg-fdct8x8"))) ||
-    ((argc == int64_t{6}) && (al_equal(bn, "u8-vec-lut256") || al_equal(bn, "u8-vec-swizzle4"))) ||
-    ((argc == int64_t{5}) &&
-      (al_equal(bn, "u8-vec-copy") ||
-        al_equal(bn, "i32-vec-jpeg-idct8x8") ||
-        al_equal(bn, "i32-vec-cms3-add")))) {
-    return int64_t{0};
-  } else if ((argc == int64_t{7}) && al_equal(bn, "f32-vec-dot-rows")) {
-    return int64_t{6};
-  } else if ((argc == int64_t{6}) &&
-    (al_equal(bn, "u8-vec-hamming-rows") || al_equal(bn, "u8-vec-adc-rows"))) {
-    return int64_t{5};
-  } else if (((argc == int64_t{4}) && al_equal(bn, "f64-beam-reset")) ||
-    ((argc == int64_t{7}) && al_equal(bn, "f64-beam-merge")) ||
-    ((argc == int64_t{2}) && al_equal(bn, "f64-beam-pop")) ||
-    ((argc == int64_t{3}) && al_equal(bn, "f64-beam-sort")) ||
-    ((argc == int64_t{10}) && al_equal(bn, "f32-vec-rng-select")) ||
-    ((argc == int64_t{10}) && al_equal(bn, "f32-beam-step")) ||
-    ((argc == int64_t{10}) && al_equal(bn, "f32-beam-search")) ||
-    ((argc == int64_t{4}) &&
-      (al_equal(bn, "i64-vec-ntt") ||
-        al_equal(bn, "i64-vec-pqmul") ||
-        al_equal(bn, "i64-vec-ecc")))) {
-    return int64_t{0};
+  const auto code = xa_kv_uint(
+    bn,
+    " f32-vec-dot-batch:135 ext-bytes-f32-dot-batch:152 ext-bytes-f32-beam-search:67 u8-vec-png-unfilter-row:146 u8-vec-byte-op:129 i32-vec-vp8l-xform:97 u8-vec-vp8-lpf:97 i32-vec-simd-batch:81 u8-vec-blit-2d:128 u8-vec-macc-u8:128 u8-vec-resample-h:128 u8-vec-resample-v16:128 secret-slot-quic-1rtt-seal-into:128 u8-vec-deinterleave:112 u8-vec-interleave:112 secret-slot-aead-seal-into:112 secret-slot-aead-open-into:112 secret-slot-quic-1rtt-open-into:112 i32-vec-argon2-fill-block:112 i64-vec-jpeg-fdct8x8:112 u8-vec-lut256:96 u8-vec-swizzle4:96 u8-vec-copy:80 i32-vec-jpeg-idct8x8:80 i32-vec-cms3-add:80 f32-vec-dot-rows:118 u8-vec-hamming-rows:101 u8-vec-adc-rows:101 f64-beam-reset:64 f64-beam-merge:112 f64-beam-pop:32 f64-beam-sort:48 f32-vec-rng-select:160 f32-beam-step:160 f32-beam-search:160 i64-vec-ntt:64 i64-vec-pqmul:64 i64-vec-ecc:64 "
+  );
+  if ((code >= int64_t{0}) && (argc == al_shr(code, int64_t{4}))) {
+    return (code & int64_t{15});
   } else {
     return int64_t{-1};
   }

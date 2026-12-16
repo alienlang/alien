@@ -2088,122 +2088,18 @@ function xaAirOptHInlineDataOkP(args, dataKinds) {
  * leaves can be inlined at AIR-H, letting GVN eliminate repeated `rdi` / `sandbox` checks across calls.
  */
 function xaAirOptHInlineLeafRtP(rtName) {
-  if ((!stringp(rtName))) {
-    return null;
-  } else {
-    return (
-      al_equal(rtName, "rt_ffi_find_json_special") ||
-      (
-        al_equal(rtName, "rt_ffi_skip_json_ws") ||
-        (
-          al_equal(rtName, "rt_ffi_span_eq") ||
-          (
-            al_equal(rtName, "rt_ffi_memeq") ||
-            (
-              al_equal(rtName, "rt_ffi_copy_at") ||
-              (
-                al_equal(rtName, "rt_ffi_memcpy") ||
-                (
-                  al_equal(rtName, "rt_ffi_memset") ||
-                  (
-                    al_equal(rtName, "rt_ffi_read_u8") ||
-                    (
-                      al_equal(rtName, "rt_ffi_write_u8") ||
-                      (
-                        al_equal(rtName, "rt_ffi_read_i64_fx") ||
-                        (
-                          al_equal(rtName, "rt_ffi_read_i32") ||
-                          (
-                            al_equal(rtName, "rt_ffi_read_u32") ||
-                            (
-                              al_equal(rtName, "rt_ffi_write_i32") ||
-                              (
-                                al_equal(rtName, "rt_ffi_read_u32_be") ||
-                                (
-                                  al_equal(rtName, "rt_ffi_write_u32_be") ||
-                                  (
-                                    al_equal(rtName, "rt_ffi_read_u64_be") ||
-                                    (
-                                      al_equal(rtName, "rt_ffi_write_u64_be") ||
-                                      (
-                                        al_equal(rtName, "rt_ffi_write_i64") ||
-                                        (
-                                          al_equal(rtName, "rt_ffi_read_f64") ||
-                                          (
-                                            al_equal(rtName, "rt_ffi_write_f64") ||
-                                            (
-                                              al_equal(rtName, "rt_ffi_read_f32") ||
-                                              (
-                                                al_equal(rtName, "rt_ffi_write_f32") ||
-                                                (
-                                                  al_equal(rtName, "rt_ffi_f64_dot_ptr") ||
-                                                  (
-                                                    al_equal(rtName, "rt_ffi_scan_copy_json_str") ||
-                                                    (
-                                                      al_equal(rtName, "rt_ffi_parse_i64_to") ||
-                                                      (
-                                                        al_equal(rtName, "rt_ffi_read_leb128_to") ||
-                                                        (
-                                                          al_equal(rtName, "rt_ffi_read_zigzag_to") ||
-                                                          (
-                                                            al_equal(rtName, "rt_ffi_read_zigzag_array") ||
-                                                            (
-                                                              al_equal(rtName, "rt_ffi_parse_f64_to") ||
-                                                              (
-                                                                al_equal(rtName, "rt_ffi_write_leb128") ||
-                                                                (
-                                                                  al_equal(rtName, "rt_ffi_write_zigzag") ||
-                                                                  (
-                                                                    al_equal(rtName, "rt_ffi_write_zigzag_from") ||
-                                                                    (
-                                                                      al_equal(rtName, "rt_ffi_write_zigzag_array") ||
-                                                                      (
-                                                                        al_equal(rtName, "rt_ffi_write_bytes") ||
-                                                                        (
-                                                                          al_equal(rtName, "rt_ffi_write_i64_dec") ||
-                                                                          (
-                                                                            al_equal(rtName, "rt_ffi_crc32c") ||
-                                                                            (
-                                                                              al_equal(rtName, "rt_ffi_xxh64") ||
-                                                                              (al_equal(rtName, "rt_ffi_find_byte") || al_equal(rtName, "rt_ffi_write_i32_vec"))
-                                                                            )
-                                                                          )
-                                                                        )
-                                                                      )
-                                                                    )
-                                                                  )
-                                                                )
-                                                              )
-                                                            )
-                                                          )
-                                                        )
-                                                      )
-                                                    )
-                                                  )
-                                                )
-                                              )
-                                            )
-                                          )
-                                        )
-                                      )
-                                    )
-                                  )
-                                )
-                              )
-                            )
-                          )
-                        )
-                      )
-                    )
-                  )
-                )
-              )
-            )
+  return (
+    stringp(rtName)
+      ? (
+        al_truthy(stringEqAt(rtName, 0n, "rt_ffi_"))
+          ? xaSetHas(
+            rtName,
+            " rt_ffi_find_json_special rt_ffi_skip_json_ws rt_ffi_span_eq rt_ffi_memeq rt_ffi_copy_at rt_ffi_memcpy rt_ffi_memset rt_ffi_read_u8 rt_ffi_write_u8 rt_ffi_read_i64_fx rt_ffi_read_i32 rt_ffi_read_u32 rt_ffi_write_i32 rt_ffi_read_u32_be rt_ffi_write_u32_be rt_ffi_read_u64_be rt_ffi_write_u64_be rt_ffi_write_i64 rt_ffi_read_f64 rt_ffi_write_f64 rt_ffi_read_f32 rt_ffi_write_f32 rt_ffi_f64_dot_ptr rt_ffi_scan_copy_json_str rt_ffi_parse_i64_to rt_ffi_read_leb128_to rt_ffi_read_zigzag_to rt_ffi_read_zigzag_array rt_ffi_parse_f64_to rt_ffi_write_leb128 rt_ffi_write_zigzag rt_ffi_write_zigzag_from rt_ffi_write_zigzag_array rt_ffi_write_bytes rt_ffi_write_i64_dec rt_ffi_crc32c rt_ffi_xxh64 rt_ffi_find_byte rt_ffi_write_i32_vec "
           )
-        )
+          : null
       )
-    );
-  }
+      : null
+  );
 }
 
 /**
