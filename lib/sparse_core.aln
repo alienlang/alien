@@ -590,16 +590,32 @@
           ((fx< c j) (row-find ind (fx+ mid 1) hi j))
           (t (row-find ind lo mid j))))))
 
-  ;; Reads A[i, j] (0.0 for an absent entry) by binary search in row i.
+  ;; Checks that row lanes [k, end) have strictly ascending columns in [0, ncols) and finite values.
+  (def- row-canonical-finite-p ((ind i32-vec) (dat f64-vec) (k i64) (end i64) (ncols i64) (prev i64)) -> bool
+    (if (fx>= k end)
+      t
+      (let ((j (i32-vec-ref ind k)))
+        (if (and (fx> j prev) (fx< j ncols) (finite-p (f64-vec-ref dat k)))
+          (row-canonical-finite-p ind dat (fx+ k 1) end ncols j)
+          nil))))
+
+  ;; Reads A[i, j] (0.0 for an absent entry) by binary search in canonical finite row i.
   (def csr-get ((a CsrMatrix) (i i64) (j i64)) -> (res/Result f64 str)
     (match (csr-check a)
       ((res/Err e) (res/Err e))
       ((res/Ok _nnz)
-       (if (or (fx< i 0) (fx>= i (csrmatrix-nrows a)) (fx< j 0) (fx>= j (csrmatrix-ncols a)))
-         (res/Err "sparse: index out of bounds")
-         (let* ((p (csrmatrix-indptr a))
-                (k (row-find (csrmatrix-indices a) (i32-vec-ref p i) (i32-vec-ref p (fx+ i 1)) j)))
-           (res/Ok (if (fx< k 0) 0.0 (f64-vec-ref (csrmatrix-data a) k))))))))
+       (let ((nc (csrmatrix-ncols a)))
+         (if (or (fx< i 0) (fx>= i (csrmatrix-nrows a)) (fx< j 0) (fx>= j nc))
+           (res/Err "sparse: index out of bounds")
+           (let* ((p (csrmatrix-indptr a))
+                  (ind (csrmatrix-indices a))
+                  (dat (csrmatrix-data a))
+                  (lo (i32-vec-ref p i))
+                  (hi (i32-vec-ref p (fx+ i 1))))
+             (if (not (row-canonical-finite-p ind dat lo hi nc -1))
+               (res/Err "sparse: row indices out of range, unsorted, or non-finite")
+               (let ((k (row-find ind lo hi j)))
+                 (res/Ok (if (fx< k 0) 0.0 (f64-vec-ref dat k)))))))))))
 
   ;; Collects A[i, i] for i in [0, n) by per-row binary search.
   (def- diag-loop ((p i32-vec) (ind i32-vec) (dat f64-vec) (out !f64-vec) (i i64) (n i64)) -> f64-vec
@@ -608,9 +624,9 @@
       (let ((k (row-find ind (i32-vec-ref p i) (i32-vec-ref p (fx+ i 1)) i)))
         (diag-loop p ind dat (if (fx< k 0) out (f64-vec-set out i (f64-vec-ref dat k))) (fx+ i 1) n))))
 
-  ;; Returns the main diagonal (length min(nrows, ncols)) of a canonical matrix.
+  ;; Returns the main diagonal (length min(nrows, ncols)) of a validated canonical matrix.
   (def csr-diagonal ((a CsrMatrix)) -> (res/Result f64-vec str)
-    (match (csr-check a)
+    (match (csr-validate a)
       ((res/Err e) (res/Err e))
       ((res/Ok _nnz)
        (let ((n (if (fx< (csrmatrix-nrows a) (csrmatrix-ncols a)) (csrmatrix-nrows a) (csrmatrix-ncols a))))
