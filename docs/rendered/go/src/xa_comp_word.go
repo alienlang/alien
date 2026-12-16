@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 187 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 189 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3414,6 +3414,57 @@ func xaWordU64HasCallInsts(insts any, i any, n any) any {
 	}
 }
 
+// True when `blocks[b..nb-1]` contains a `call.rt` to a `u64` builtin or an unboxable 64-bit consumer builtin.
+// local
+func xaWordU64HasConsBlks(blocks any, b any, nb any) any {
+	if (b >= nb) {
+		return nil
+	} else if alTruthy(xaWordU64HasConsInsts(
+		xaAirBlkInsts(alVecRef(blocks, b)),
+		0,
+		alLen(xaAirBlkInsts(alVecRef(blocks, b))),
+	)) {
+		return true
+	} else {
+		return xaWordU64HasConsBlks(blocks, alWrap((b + 1)), nb)
+	}
+}
+
+// True when `insts[i..n-1]` contains a `call.rt` to a `u64` builtin or an unboxable 64-bit consumer builtin.
+// local
+func xaWordU64HasConsInsts(insts any, i any, n any) any {
+	if (i >= n) {
+		return nil
+	} else {
+		ins := alVecRef(insts, i)
+		op := alStr(xaAirInstOp(ins))
+		args := xaAirInstArgs(ins)
+		if (alEqual(op, "call.rt") &&
+			pairp(args) &&
+			alEq(xaAirVOpTag(alHead(args)), alSym("imm-sym")) &&
+			alTruthy(func() any {
+				cn := alStr(xaAirVOpArg1(alHead(args)))
+				return alOr(
+					xaWordU64RtP(cn),
+					func() any {
+						return alOr(
+							xaWordRtBitopP(cn),
+							func() any {
+								return (alEqual(cn, "rt_fbip_i64_vec_set") ||
+									alEqual(cn, "rt_fbip_strbuf_push_u64") ||
+									alEqual(cn, "rt_b_bits_to_f64"))
+							},
+						)
+					},
+				)
+			}())) {
+			return true
+		} else {
+			return xaWordU64HasConsInsts(insts, alWrap((i + 1)), n)
+		}
+	}
+}
+
 // True when `fn`'s blocks are free of handlers, regions, `h.case` and `wproof` attributes so peeling is sound.
 func xaWordU64PeelCleanBlks(blocks any, b any, nb any) any {
 	if (b >= nb) {
@@ -4900,7 +4951,7 @@ func xaWordU64EvBad(us any, mat any, r1 any, blocks any, nb any, blkidx any, bpm
 // Analyze one AIR-H function for `u64` block-parameter unboxing and producer box elision; installs `elide-u64`
 // and `u64map` seed on `st` and returns `(up . st1)` where `up` is `(uconv bpm umat)` or nil.
 func xaWordU64Init(blocks any, nb any, blkidx any, escan any, kmap any, subst any, valtbl any, dkmap any, hasReg any, fpConv any, st any) any {
-	if (!(alTruthy(xaWordU64HasCallBlks(blocks, 0, nb)))) {
+	if (!(alTruthy(xaWordU64HasConsBlks(blocks, 0, nb)))) {
 		return alCons(nil, st)
 	} else {
 		pi := xaWordU64ScanProds(
@@ -5317,6 +5368,9 @@ func xaWordU64BoxTo(rvar any, dst any, fixSafeP any, signedP any, st any) any {
 func xaWordU64BinFixsafeP(lop any, oa any, ob any) any {
 	if (alEqual(lop, "l.and") && alEq(xaAirVOpTag(ob), alSym("imm-i"))) {
 		m := xaAirVOpArg1(ob)
+		return ((m >= 0) && (m < 1152921504606846976))
+	} else if (alEqual(lop, "l.and") && alEq(xaAirVOpTag(oa), alSym("imm-i"))) {
+		m := xaAirVOpArg1(oa)
 		return ((m >= 0) && (m < 1152921504606846976))
 	} else if (alEqual(lop, "l.shr") && alEq(xaAirVOpTag(ob), alSym("imm-i"))) {
 		k := alMod(xaAirVOpArg1(ob), 64)

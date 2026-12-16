@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 187 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 189 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -3079,6 +3079,50 @@ pub fn xa_word_u64_has_call_insts(insts: Val, i: Val, n: Val) -> Val {
     }
 }
 
+/// True when `blocks[b..nb-1]` contains a `call.rt` to a `u64` builtin or an unboxable 64-bit consumer builtin.
+// local
+fn xa_word_u64_has_cons_blks(blocks: Val, b: Val, nb: Val) -> Val {
+    if (b >= nb) {
+        None
+    } else if al_truthy(&(xa_word_u64_has_cons_insts(xa_air_blk_insts(al_vec_ref(blocks, b)), 0, (xa_air_blk_insts(al_vec_ref(blocks, b))).len()))) {
+        true
+    } else {
+        xa_word_u64_has_cons_blks(blocks, al_wrap((b + 1)), nb)
+    }
+}
+
+/// True when `insts[i..n-1]` contains a `call.rt` to a `u64` builtin or an unboxable 64-bit consumer builtin.
+// local
+fn xa_word_u64_has_cons_insts(insts: Val, i: Val, n: Val) -> Val {
+    if (i >= n) {
+        None
+    } else {
+        let ins = al_vec_ref(insts, i);
+        let op = xa_air_inst_op(ins).to_string();
+        let args = xa_air_inst_args(ins);
+        if ((op == "call.rt") &&
+            pairp(args) &&
+            al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym")) &&
+            al_truthy(&({
+                let cn = xa_air_v_op_arg1(head(args)).to_string();
+                al_or(
+                    xa_word_u64_rt_p(cn),
+                    || al_or(
+                        xa_word_rt_bitop_p(cn),
+                        || (
+                            (cn == "rt_fbip_i64_vec_set") ||
+                            ((cn == "rt_fbip_strbuf_push_u64") || (cn == "rt_b_bits_to_f64"))
+                        )
+                    )
+                )
+            }))) {
+            true
+        } else {
+            xa_word_u64_has_cons_insts(insts, al_wrap((i + 1)), n)
+        }
+    }
+}
+
 /// True when `fn`'s blocks are free of handlers, regions, `h.case` and `wproof` attributes so peeling is sound.
 pub fn xa_word_u64_peel_clean_blks(blocks: Val, b: Val, nb: Val) -> Val {
     if (b >= nb) {
@@ -4199,7 +4243,7 @@ pub fn xa_word_u64_ev_bad(us: Val, mat: Val, r1: Val, blocks: Val, nb: Val, blki
 /// Analyze one AIR-H function for `u64` block-parameter unboxing and producer box elision; installs `elide-u64`
 /// and `u64map` seed on `st` and returns `(up . st1)` where `up` is `(uconv bpm umat)` or nil.
 pub fn xa_word_u64_init(blocks: Val, nb: Val, blkidx: Val, escan: Val, kmap: Val, subst: Val, valtbl: Val, dkmap: Val, has_reg: Val, fp_conv: Val, st: Val) -> Val {
-    if (!(al_truthy(&(xa_word_u64_has_call_blks(blocks, 0, nb))))) {
+    if (!(al_truthy(&(xa_word_u64_has_cons_blks(blocks, 0, nb))))) {
         cons(None, st)
     } else {
         let pi = xa_word_u64_scan_prods(blocks, 0, nb, subst, kmap, valtbl, HashMap::new(), HashMap::new(), None, HashMap::new());
@@ -4553,6 +4597,9 @@ pub fn xa_word_u64_box_to(rvar: Val, dst: Val, fix_safe_p: Val, signed_p: Val, s
 pub fn xa_word_u64_bin_fixsafe_p(lop: Val, oa: Val, ob: Val) -> Val {
     if ((lop == "l.and") && al_eq(xa_air_v_op_tag(ob), sym("imm-i"))) {
         let m = xa_air_v_op_arg1(ob);
+        ((m >= 0) && (m < 1152921504606846976))
+    } else if ((lop == "l.and") && al_eq(xa_air_v_op_tag(oa), sym("imm-i"))) {
+        let m = xa_air_v_op_arg1(oa);
         ((m >= 0) && (m < 1152921504606846976))
     } else if ((lop == "l.shr") && al_eq(xa_air_v_op_tag(ob), sym("imm-i"))) {
         let k = al_mod(xa_air_v_op_arg1(ob), 64);

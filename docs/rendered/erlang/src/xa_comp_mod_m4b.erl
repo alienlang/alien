@@ -6051,10 +6051,12 @@ xa_air_m4b_opt_l_fn_pre(Fn0) ->
             end,
             xa_air_opt_l_cse_imm64_fn(F2a);
         false ->
-            Fa1_1 = case ((Pm band 260) =:= 0) of
-                true -> F00;
-                false -> xa_air_opt_l_bswap_fn(F00)
-            end,
+            Fa1_1 = xa_air_opt_kb_lo32_fn(
+                case ((Pm band 260) =:= 0) of
+                    true -> F00;
+                    false -> xa_air_opt_l_bswap_fn(F00)
+                end
+            ),
             Fa2_1 = xa_air_opt_licm_sink_fn(Fa1_1),
             Fa3 = xa_air_opt_l_unswitch_fn(Fa2_1),
             Fa4 = case ((Fa3 =:= F00) andalso (((Pm band 8) =:= 0) orelse ((Pm band 128) =:= 0))) of
@@ -6080,7 +6082,7 @@ xa_air_m4b_opt_l_fn_pre(Fn0) ->
                 false -> F1_1
             end,
             case al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(F2_1), "opt-size")) of
-                true -> F4 = xa_air_opt_l_o2_post_pre(xa_air_opt_l_o2_pre(F2_1)),
+                true -> F4 = xa_air_opt_kb_lo32_fn(xa_air_opt_l_o2_post_pre(xa_air_opt_l_o2_pre(F2_1))),
                 xa_air_opt_l_cse_imm64_fn(
                     case al_truthy(Cyc_1) of
                         true -> xa_air_opt_l_hoist_imm64_fn(F4);
@@ -6088,7 +6090,7 @@ xa_air_m4b_opt_l_fn_pre(Fn0) ->
                     end
                 );
                 false -> case al_truthy(Cyc_1) of
-                    true -> xa_air_opt_l_cse_imm64_fn(xa_air_opt_l_hoist_imm64_fn(xa_air_opt_l_o2_post_pre(xa_air_opt_bw_fn(xa_air_opt_loop_fn(xa_air_opt_l_o2_pre(xa_air_opt_l_unroll_scan_fn(F2_1)))))));
+                    true -> xa_air_opt_l_cse_imm64_fn(xa_air_opt_l_hoist_imm64_fn(xa_air_opt_kb_lo32_fn(xa_air_opt_l_o2_post_pre(xa_air_opt_bw_fn(xa_air_opt_loop_fn(xa_air_opt_l_o2_pre(xa_air_opt_l_unroll_scan_fn(F2_1))))))));
                     false -> F2p = case ((F2_1 =:= F00) andalso ((Pm band 40) =:= 0)) of
                         true -> F2_1;
                         false -> xa_air_opt_l_o2_pre(F2_1)
@@ -6097,7 +6099,7 @@ xa_air_m4b_opt_l_fn_pre(Fn0) ->
                         true -> F2p;
                         false -> xa_air_opt_bw_fn(F2p)
                     end,
-                    xa_air_opt_l_cse_imm64_fn(xa_air_opt_l_o2_post_pre(F2b))
+                    xa_air_opt_l_cse_imm64_fn(xa_air_opt_kb_lo32_fn(xa_air_opt_l_o2_post_pre(F2b)))
                 end
             end
     end.
@@ -6193,10 +6195,12 @@ xa_air_m4b_opt_l_fn_post_ro(Fn, RoFns) ->
                         true -> Q15;
                         false -> xa_air_opt_r1_load2_win_fn(Q15)
                     end,
-                    Q17 = case ((Q15 =:= Q14) andalso (Q16 =:= Q15)) of
-                        true -> Q16;
-                        false -> xa_air_opt_r1_sink_br_fn(Q16)
-                    end,
+                    Q17 = xa_air_opt_kb_lo32_fn(
+                        case ((Q15 =:= Q14) andalso (Q16 =:= Q15)) of
+                            true -> Q16;
+                            false -> xa_air_opt_r1_sink_br_fn(Q16)
+                        end
+                    ),
                     Q17b = begin
                         Fa = xa_air_fn_attrs(Q17),
                         case ((not al_truthy(Cyc)) orelse

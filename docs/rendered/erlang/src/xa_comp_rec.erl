@@ -5078,10 +5078,12 @@ xa_air_opt_l_fn_post_ro(Fn, RoFns) ->
                 end,
                 F4 = xa_air_opt_r1_sink_br_fn(xa_air_opt_r2_post_dom_fn(F3b)),
                 F5 = xa_air_opt_r1_load2_win_fn(F4),
-                F6 = case (F5 =:= F4) of
-                    true -> F5;
-                    false -> xa_air_opt_r1_sink_br_fn(F5)
-                end,
+                F6 = xa_air_opt_kb_lo32_fn(
+                    case (F5 =:= F4) of
+                        true -> F5;
+                        false -> xa_air_opt_r1_sink_br_fn(F5)
+                    end
+                ),
                 F7 = begin
                     Fa = xa_air_fn_attrs(F6),
                     case (al_truthy(xa_air_v_has_attr_p(Fa, "tgt-wasm")) orelse

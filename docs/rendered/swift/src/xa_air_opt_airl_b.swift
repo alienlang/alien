@@ -4719,7 +4719,7 @@ func xaAirOptLKindGuardFold(_ fn: Any?) -> Any? {
 /// W13-C first drops stale peer facts (xa-air-wproof-peer-drop) and last revalidates (or demotes) `wproof` sites.
 func xaAirOptLFnPre(_ fn0: Any?) -> Any? {
     let wasmP = xaAirVHasAttrP(xaAirFnAttrs(fn0), "tgt-wasm")
-    let f0 = xaAirOptLAlgFoldFn(xaAirOptLIfconvFn(xaAirOptLFminmaxFn(xaAirOptLStrBypassFn(xaAirOptLUnswitchFn(xaAirOptLicmSinkFn(xaAirOptLBswapFn(xaAirOptLFnCore(xaAirWproofPeerDrop(fn0)))))))))
+    let f0 = xaAirOptLAlgFoldFn(xaAirOptLIfconvFn(xaAirOptLFminmaxFn(xaAirOptLStrBypassFn(xaAirOptLUnswitchFn(xaAirOptLicmSinkFn(xaAirOptKbLo32Fn(xaAirOptLBswapFn(xaAirOptLFnCore(xaAirWproofPeerDrop(fn0))))))))))
     let f1 = xaAirOptLicmFn(xaAirOptLicmVsumFn(f0))
     let caps1 = xaAirFnCaps(f1)
     let f2 = ({
@@ -4733,7 +4733,7 @@ func xaAirOptLFnPre(_ fn0: Any?) -> Any? {
         }
     }())
     let f3 = ((xaAirVHasAttrP(xaAirFnAttrs(f2), "opt-size")) != nil ? xaAirOptLO2Pre(f2) : xaAirOptBwFn(xaAirOptLoopFn(xaAirOptLO2Pre(xaAirOptLUnrollScanFn(f2)))))
-    let f4 = xaAirOptLO2PostPre(f3)
+    let f4 = xaAirOptKbLo32Fn(xaAirOptLO2PostPre(f3))
     if wasmP != nil {
         return f4
     } else {
