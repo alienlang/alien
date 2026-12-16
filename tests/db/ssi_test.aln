@@ -738,6 +738,48 @@
     (say (cat (if ok "  [PASS] " "  [FAIL] ") "R487: ssi-commit fails closed at DB-I61-MAX (no 61-bit wrap)"))
     ok))
 
+;; Build a list of (i . i*10) pairs for i in [lo, hi) in ascending order.
+(def- mk-kv-pairs ((i i64) (hi i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+  (if (fx>= i hi) (reverse acc) (mk-kv-pairs (fx+ i 1) hi (cons (cons i (fx* i 10)) acc))))
+
+;; Verify row PKs equal expected consecutive sequence [lo, lo + len).
+(def- pks-match-seq? ((rows (list dbt/DbRow)) (exp i64)) -> bool
+  (if (null rows) t
+    (and (fx= (dbt/dbrow-pk (car rows)) exp) (pks-match-seq? (cdr rows) (fx+ exp 1)))))
+
+;; Run n narrow 5-row ssi-range-scan queries over a 2,000-row table to guard O(log N + K) scaling.
+(def- check-scale-ranges ((mgr ssi/SsiMgr) (tid i64) (i i64) (n i64)) -> bool
+  (if (fx>= i n) t
+    (let ((lo (fx* i 19)))
+      (match (ssi/ssi-range-scan mgr tid 1 lo (fx+ lo 4))
+        ((res/Ok p)
+         (and (fx= (len (cdr p)) 5)
+              (pks-match-seq? (cdr p) lo)
+              (check-scale-ranges (car p) tid (fx+ i 1) n)))
+        (_ nil)))))
+
+;; Test 10: O(log N + K) ssi-range-scan exactness across boundaries, empty/missing ranges, i61 bounds, and 2,000-row scale.
+(def- test-ssi-range-scan-indexed () -> bool !io
+  (let* ((m0 (make-kv-mgr (mk-kv-pairs 0 2000 nil)))
+         (b0 (ssi/ssi-begin m0))
+         (m1 (car b0)) (t0 (cdr b0))
+         (r-mid (ssi/ssi-range-scan m1 t0 1 100 105))
+         (r-pt (ssi/ssi-range-scan m1 t0 1 1250 1250))
+         (r-inv (ssi/ssi-range-scan m1 t0 1 300 200))
+         (r-oob (ssi/ssi-range-scan m1 t0 1 3000 4000))
+         (r-badt (ssi/ssi-range-scan m1 t0 99 0 2000))
+         (r-all (ssi/ssi-range-scan m1 t0 1 (dbt/DB-I61-MIN) (dbt/DB-I61-MAX)))
+         (ok-scale (check-scale-ranges m1 t0 0 100))
+         (ok (and (match r-mid ((res/Ok p) (and (fx= (len (cdr p)) 6) (pks-match-seq? (cdr p) 100))) (_ nil))
+                  (match r-pt ((res/Ok p) (and (fx= (len (cdr p)) 1) (fx= (dbt/dbrow-pk (car (cdr p))) 1250))) (_ nil))
+                  (match r-inv ((res/Ok p) (null (cdr p))) (_ nil))
+                  (match r-oob ((res/Ok p) (null (cdr p))) (_ nil))
+                  (match r-badt ((res/Ok p) (null (cdr p))) (_ nil))
+                  (match r-all ((res/Ok p) (and (fx= (len (cdr p)) 2000) (pks-match-seq? (cdr p) 0))) (_ nil))
+                  ok-scale)))
+    (say (cat (if ok "  [PASS] " "  [FAIL] ") "Indexed O(log N + K) ssi-range-scan boundary/empty/i61/2000-row parity"))
+    ok))
+
 ;; Run all SSI verification tests.
 (def main () -> str !io
   (let* ((_ (say "=== AlienDB True SSI Test Suite ==="))
@@ -755,7 +797,8 @@
          (_ (say (cat (if ok7 "  [PASS] " "  [FAIL] ") "50-seed randomized brute-force serializability checker (fails="
                       (str f50) ")")))
          (ok8 (test-r70-multiop-stress 0 2000 0))
-         (ok9 (test-r487-commit-seq-wrap)))
-    (if (and ok1 ok2 ok3 ok4 ok5 ok6 ok6b ok6c ok6d ok7 ok8 ok9)
+         (ok9 (test-r487-commit-seq-wrap))
+         (ok10 (test-ssi-range-scan-indexed)))
+    (if (and ok1 ok2 ok3 ok4 ok5 ok6 ok6b ok6c ok6d ok7 ok8 ok9 ok10)
       "SSI_ALL_PASS"
       (error "SSI test suite failed"))))
