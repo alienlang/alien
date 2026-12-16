@@ -1080,7 +1080,14 @@
                             (f64+ (f64-vec-ref s1 (fx+ r1 x)) (f64-vec-ref s1 (fx+ r0 x1)))))
                 (sum2 (f64- (f64+ (f64-vec-ref s2 (fx+ r1 x1)) (f64-vec-ref s2 (fx+ r0 x)))
                             (f64+ (f64-vec-ref s2 (fx+ r1 x)) (f64-vec-ref s2 (fx+ r0 x1)))))
-                (var-p (f64- sum2 (f64* (f64* sum1 sum1) inv-m)))
+                ;; Exact integer-quotient variance decomposition: s1 = m*q + r => sum((p-mean)^2) = (s2 - q*(m*q + 2*r)) - r^2/m.
+                (m (fx* tw th))
+                (s1i (f64->int sum1))
+                (s2i (f64->int sum2))
+                (q (fx/ s1i m))
+                (r (fx- s1i (fx* q m)))
+                (d (fx- s2i (fx* q (fx+ (fx* m q) (fxshl r 1)))))
+                (var-p (f64- (f64 d) (f64* (f64 (fx* r r)) inv-m)))
                 (sc (if (c/f64-le var-p 1.0e-12)
                       0.0
                       (let ((dot (ncc-patch-dot src w x y tz tw th 0 0 0.0)))
