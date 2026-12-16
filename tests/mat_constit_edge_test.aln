@@ -293,6 +293,23 @@
                  (and (= (bytes-xxh64 tb 0 (len tb) 0) 6160705467945259393)
                       (= (bytes-xxh64 sb 0 (len sb) 0) 8635184959163650472))))))
 
+;; Bit pins positive underflowing q*d == 0.0 (q = d = 1e-170, staying on Voce path) and q==0 / d==0 novoce parity.
+(def- j2-underflow-qd-pin-ok? ((lim hy/MatLimits)) -> bool
+  (let* ((mu (ok (pl/mat-j2-material 210000.0 0.3 250.0 1500.0 1e-170 1e-170 12000.0 60.0)))
+         (mnv (ok (pl/mat-j2-material 210000.0 0.3 250.0 1500.0 0.0 15.0 12000.0 60.0)))
+         (mnv2 (ok (pl/mat-j2-material 210000.0 0.3 250.0 1500.0 180.0 0.0 12000.0 60.0)))
+         (st0 (pl/mat-j2-state-zero))
+         (eps (fill-ramp-eps (f64-vec-make 120 0.0) 0 20))
+         (h-uf (pl/mat-j2-history mu st0 eps lim))
+         (h-nv (pl/mat-j2-history mnv st0 eps lim))
+         (h-nv2 (pl/mat-j2-history mnv2 st0 eps lim))
+         (buf (hist-bytes h-uf))
+         (bnv (hist-bytes h-nv)))
+    (and (r/ok-p h-uf) (r/ok-p h-nv) (r/ok-p h-nv2)
+         (= (bytes-xxh64 buf 0 (len buf) 0) 18067776426437164649)
+         (= (bytes-xxh64 bnv 0 (len bnv) 0) 731558965027867368)
+         (equal bnv (hist-bytes h-nv2)))))
+
 ;; Entrypoint executing the 56,000-trial edge and wide-int corpus with zero exception masking.
 (def main () -> str
   (let* ((lim (hy/mat-default-limits))
@@ -307,6 +324,6 @@
          (s6 (fvec 100.0 20.0 -10.0 15.0 5.0 -8.0))
          (e6 (fvec 0.004 -0.001 -0.001 0.002 0.0 0.0)))
     (if (and (ogden-cold-o1-stack-ok? og lim) (j2-tile-signed-zero-regress-ok? lim) (j2-swing216-parity-ok? lim)
-             (j2-ramp-hold-pin-ok? lim))
+             (j2-ramp-hold-pin-ok? lim) (j2-underflow-qd-pin-ok? lim))
       (loop-trials 0 28471923 (make-fix lim tiny nh og j2 j2st pm vst fid s6 e6))
       (error "ogden cold-tile or j2 signed-zero regression check failed"))))
