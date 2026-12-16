@@ -7,7 +7,7 @@
           row-limit budget-of profile-metrics
           load-budgets budgets-from-text validate-budgets emit-budgets
           build-rows make-row verdict-at gate1-limit ratchet-value
-          load-baseline-map
+          load-baseline-map baseline-mode-of
           check-budget-diff check-budget-diff-files check-workloads check-workloads-complete check-orphans strict-check
           ratchet maybe-ratchet)
 
@@ -679,8 +679,22 @@
   ;; Baseline report loader
   ;; ===========================================================================
 
-  ;; Parses a v1 or v2 perf-guard JSON report into a map id -> value, or a map with "error".
-  ;; Rejects ERROR/FAIL/non-PASS reports, empty row lists, malformed rows, and duplicate row ids.
+  ;; True when raw stage2_rss_mode field is absent (legacy) or one of the valid modes ("3-core" "solo" "solo-confirm").
+  (def- valid-stage2-mode-field-p ((root any)) -> bool
+    (if (not (has root "stage2_rss_mode"))
+      t
+      (let ((v (get root "stage2_rss_mode")))
+        (and (stringp v) (member-str v (list "3-core" "solo" "solo-confirm"))))))
+
+  ;; Reads the validated stage2_rss_mode captured from the single-read baseline snapshot ("" for legacy reports).
+  (def baseline-mode-of ((base-m any)) -> str
+    (if (and (mapp base-m) (has base-m "__stage2_rss_mode__") (stringp (get base-m "__stage2_rss_mode__")))
+      (get base-m "__stage2_rss_mode__")
+      ""))
+
+  ;; Parses a v1 or v2 perf-guard JSON report into a map id -> #(value samples) (plus "__stage2_rss_mode__"),
+  ;; or a map with "error". Captures rows and stage2_rss_mode from ONE decoded snapshot (zero TOCTOU) and
+  ;; rejects malformed/unknown stage2_rss_mode values fail-closed.
   (def load-baseline-map ((path str)) -> any (!fs-ro !try)
     (cond
       ((not (sh/file-p path)) (map "error" (cat "baseline report not found: " path)))
@@ -694,6 +708,8 @@
                  ((not (member-str (js/jget-str (cdr d) "schema" "")
                                    (list "alien-perf-guard-report/v1" "alien-perf-guard-report/v2")))
                   (map "error" (cat path ": unsupported baseline report schema")))
+                 ((not (valid-stage2-mode-field-p (cdr d)))
+                  (map "error" (cat path ": malformed or unknown stage2_rss_mode in baseline report")))
                  ((not (equal (js/jget-str (cdr d) "status" "") "PASS"))
                   (map "error" (cat path ": baseline report status must be PASS (got "
                                     (js/jget-str (cdr d) "status" "<missing>") ")")))
@@ -704,16 +720,21 @@
                   (map "error" (cat path ": baseline report missing rows array")))
                  ((fx= (len (get (cdr d) "rows")) 0)
                   (map "error" (cat path ": baseline report has zero rows")))
-                 (t (rows-to-val-map path (vec-to-list (get (cdr d) "rows")) (make-map))))))))))
+                 (t (let ((vm (rows-to-val-map path (vec-to-list (get (cdr d) "rows")) (make-map))))
+                      (if (has vm "error")
+                        vm
+                        (let ((s2m (if (has (cdr d) "stage2_rss_mode") (get (cdr d) "stage2_rss_mode") "")))
+                          (put vm "__stage2_rss_mode__" s2m))))))))))))
 
-  ;; Folds report row objects into a map id -> #(value samples), rejecting malformed, negative, failing, or duplicate rows.
+  ;; Folds report row objects into a map id -> #(value samples), rejecting malformed, reserved, negative, failing, or duplicate rows.
   ;; Missing "samples" in legacy v1 reports defaults fail-closed to 1.
   (def- rows-to-val-map ((path str) (rs (list any)) (acc any)) -> any
     (if (null rs)
       acc
       (let ((r (car rs)))
         (cond
-          ((or (not (mapp r)) (not (stringp (get r "id"))) (not (fixnump (get r "value"))) (fx< (get r "value") 0))
+          ((or (not (mapp r)) (not (stringp (get r "id"))) (equal (get r "id") "__stage2_rss_mode__")
+               (not (fixnump (get r "value"))) (fx< (get r "value") 0))
            (map "error" (cat path ": malformed or negative row value in baseline report")))
           ((and (has r "samples") (or (not (fixnump (get r "samples"))) (fx< (get r "samples") 1)))
            (map "error" (cat path ": malformed samples count in baseline report")))
