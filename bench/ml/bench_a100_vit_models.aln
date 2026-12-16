@@ -256,29 +256,32 @@
 ;; Handle of a weight / buffer as a token string.
 (def- tk ((m (map str any)) (k str)) -> str (str (get m k)))
 
-;; Embedding stage: patch extraction, patch GEMM + bias, CLS / positions fused with block 0's LN1.
+;; Embedding stage: patch extraction, patch GEMM + bias (exhaustively tuned VIT_GEMM), CLS / positions fused with block 0's LN1.
 (def- emit-embed! ((sess rt/RtSession) (w (map str any)) (a (map str any)) (img i64)) -> any (!io !net !try)
   (let ((b (get a "B")) (d (n-hid)))
     (vit! sess "VIT_PATCHIFY" (list (str img) (tk a "patches") (str b)))
-    (must (lt/lt-gemm-bias! sess (get a "patches") (get w "patch_w") (get a "pe") (fx* b 196) d d nil t
-                            (get w "patch_b")) "patch-gemm")
+    (vgemm! sess (get a "patches") (get w "patch_w") (get a "pe") (get w "patch_b") 0 (fx* b 196) d d nil t
+            "bias" (get a "ws"))
     (vit-ln! sess (tk a "pe") "0" "0" (tk w "cls") (tk w "pos") (tk w (lname 0 "ln1_w")) (tk w (lname 0 "ln1_b"))
              (tk a "x") (tk a "h") "0" (get a "M") t)))
 
 ;; Linear y[m, n] = x[m, k] W^T (+ bias, + tanh GELU) for epilogue ep ("none" | "bias" | "gelu") in a
 ;; tuned layout: "*-nt*" use W [n, k], "*-nn*" the pre-transposed W^T [k, n]; lt-* = cuBLASLt heuristic,
-;; vg-* = VIT_GEMM (exhaustively tuned cuBLASLt, workspace ws), xf-* = cuBLAS GemmEx, *+bg = plain GEMM + XFORM.
+;; vg-* = VIT_GEMM (exhaustively tuned cuBLASLt, workspace ws), xf-* = cuBLAS GemmEx, *+bg = plain GEMM + epilogue.
 (def- linear! ((sess rt/RtSession) (lay str) (ep str) (x i64) (w i64) (y i64) (bias i64) (m i64) (n i64) (k i64)
-               (ws i64)) -> any (!io !net !try)
+               (ws i64) (f32p bool)) -> any (!io !net !try)
   (let ((tb (s/contains lay "-nt")))
     (cond
       ((s/ends-with lay "+bg")
        (progn
-         (if (s/starts-with lay "vg")
-           (vgemm! sess x w y 0 0 m n k nil tb "none" ws)
-           (must (xf/xf-gemm! sess x w y 1 m n k nil tb -1 -1 -1 -1 -1 -1 1.0 0.0) "gemm-xf-bg"))
+         (cond
+           ((s/starts-with lay "vg") (vgemm! sess x w y 0 0 m n k nil tb "none" ws))
+           ((s/starts-with lay "lt") (must (lt/lt-gemm! sess x w y m n k nil tb) "gemm-lt-bg"))
+           (t (must (xf/xf-gemm! sess x w y 1 m n k nil tb -1 -1 -1 -1 -1 -1 1.0 0.0) "gemm-xf-bg")))
          (if (equal ep "gelu")
-           (must (xf/xf-gelu-fwd! sess y bias y m n t) "gemm-bg")
+           (if f32p
+             (vit! sess "VIT_BIAS_GELU" (list (str y) (str bias) (str y) (str m) (str n)))
+             (must (xf/xf-gelu-fwd! sess y bias y m n t) "gemm-bg"))
            (must (xf/xf-bias-act! sess y bias nil y m n 0) "gemm-b"))))
       ((s/starts-with lay "vg") (vgemm! sess x w y bias 0 m n k nil tb (cond ((equal ep "gelu") "gelu_bias") (t ep)) ws))
       ((equal ep "bias") (must (lt/lt-gemm-bias! sess x w y m n k nil tb bias) "gemm-bias"))
@@ -296,25 +299,26 @@
 (def- wlay ((w (map str any)) (a (map str any)) (kind str) (l i64)) -> i64
   (get w (cat (if (s/contains (lay-of a kind) "-nn") "T:" "") (lname l (cat kind "_w")))))
 
-;; Tuned layout of one GEMM kind ("qkv" | "proj" | "fc1" | "fc2"), lt-nt by default.
+;; Tuned layout of one GEMM kind ("qkv" | "proj" | "fc1" | "fc2"); FP32 fc1 defaults to +bg (IEEE libdevice tanhf).
 (def- lay-of ((a (map str any)) (kind str)) -> str
-  (if (has a "lay") (map-get-or (get a "lay") kind "lt-nt") "lt-nt"))
+  (let ((dflt (if (and (equal kind "fc1") (equal (get a "cdt") "f32")) "lt-nt+bg" "lt-nt")))
+    (if (has a "lay") (map-get-or (get a "lay") kind dflt) dflt)))
 
 ;; One encoder block l: attention half then MLP half; the trailing LN is the next block's LN1 (or the
 ;; final LN after the last block), fused with the residual add and the FC2 bias.
 (def- emit-block! ((sess rt/RtSession) (w (map str any)) (a (map str any)) (l i64)) -> any (!io !net !try)
-  (let* ((m (get a "M")) (d (n-hid)) (last (fx= l (fx- (n-layers) 1)))
+  (let* ((m (get a "M")) (d (n-hid)) (last (fx= l (fx- (n-layers) 1))) (f32p (equal (get a "cdt") "f32"))
          (nw (if last "norm_w" (lname (fx+ l 1) "ln1_w"))) (nb (if last "norm_b" (lname (fx+ l 1) "ln1_b"))))
     (linear! sess (lay-of a "qkv") "bias" (get a "h") (wlay w a "qkv" l) (get a "qkv") (get w (lname l "qkv_b"))
-             m (fx* 3 d) d (get a "ws"))
+             m (fx* 3 d) d (get a "ws") f32p)
     (vit! sess "VIT_ATTN_FWD" (append (list (tk a "qkv") (tk a "att") "0" (str (get a "B")))
                                       (if (fx> (get a "awork") 0) (list (tk a "awork")) nil)))
-    (linear! sess (lay-of a "proj") "none" (get a "att") (wlay w a "proj" l) (get a "t") 0 m d d (get a "ws"))
+    (linear! sess (lay-of a "proj") "none" (get a "att") (wlay w a "proj" l) (get a "t") 0 m d d (get a "ws") f32p)
     (vit-ln! sess (tk a "t") (tk a "x") (tk w (lname l "proj_b")) "0" "0" (tk w (lname l "ln2_w"))
              (tk w (lname l "ln2_b")) (tk a "x") (tk a "h") "0" m nil)
     (linear! sess (lay-of a "fc1") "gelu" (get a "h") (wlay w a "fc1" l) (get a "u") (get w (lname l "fc1_b"))
-             m (n-ff) d (get a "ws"))
-    (linear! sess (lay-of a "fc2") "none" (get a "u") (wlay w a "fc2" l) (get a "t") 0 m d (n-ff) (get a "ws"))
+             m (n-ff) d (get a "ws") f32p)
+    (linear! sess (lay-of a "fc2") "none" (get a "u") (wlay w a "fc2" l) (get a "t") 0 m d (n-ff) (get a "ws") f32p)
     (vit-ln! sess (tk a "t") (tk a "x") (tk w (lname l "fc2_b")) "0" "0" (tk w nw) (tk w nb)
              (tk a "x") (tk a "h") "0" m nil)))
 
@@ -335,13 +339,14 @@
 (def- time-layout! ((sess rt/RtSession) (w (map str any)) (a0 (map str any)) (kind str) (lay str)) -> f64
   (!io !net !try)
   (let* ((g (gemm-geom kind)) (a (put a0 "lay" (put (map) kind lay))) (wh (wlay w a kind 0))
-         (x (get a (nth 2 g))) (y (get a (nth 3 g))) (bias (gemm-bias w kind)) (m (get a "M")))
-    (linear! sess lay (nth 1 g) x wh y bias m (nth 4 g) (nth 5 g) (get a "ws"))
-    (linear! sess lay (nth 1 g) x wh y bias m (nth 4 g) (nth 5 g) (get a "ws"))
-    (linear! sess lay (nth 1 g) x wh y bias m (nth 4 g) (nth 5 g) (get a "ws"))
+         (x (get a (nth 2 g))) (y (get a (nth 3 g))) (bias (gemm-bias w kind)) (m (get a "M"))
+         (f32p (equal (get a "cdt") "f32")))
+    (linear! sess lay (nth 1 g) x wh y bias m (nth 4 g) (nth 5 g) (get a "ws") f32p)
+    (linear! sess lay (nth 1 g) x wh y bias m (nth 4 g) (nth 5 g) (get a "ws") f32p)
+    (linear! sess lay (nth 1 g) x wh y bias m (nth 4 g) (nth 5 g) (get a "ws") f32p)
     (must (rt/rt-sync sess) "sync-tune")
     (must (cg/cg-begin! sess) "cg-begin-tune")
-    (linear! sess lay (nth 1 g) x wh y bias m (nth 4 g) (nth 5 g) (get a "ws"))
+    (linear! sess lay (nth 1 g) x wh y bias m (nth 4 g) (nth 5 g) (get a "ws") f32p)
     (let* ((gid (must (cg/cg-end! sess) "cg-end-tune")) (ms (median (time-windows! sess gid 20 3 nil))))
       (must (cg/cg-free! sess gid) "cg-free-tune")
       ms)))
@@ -358,11 +363,13 @@
   (if (null lays) acc
     (rank-layouts! sess w a kind (cdr lays) (ins-rank (cons (car lays) (time-layout! sess w a kind (car lays))) acc))))
 
-;; Candidate inference layouts of a kind (plain GEMM + XFORM GELU also offered for fc1).
-(def- infer-cands ((kind str)) -> (list str)
+;; Candidate inference layouts of a kind; FP32 fc1 restricts to +bg (VIT_BIAS_GELU, IEEE libdevice tanhf, zero cuBLASLt MUFU.TANH).
+(def- infer-cands ((kind str) (f32p bool)) -> (list str)
   (cond
     ((equal (nth 1 (gemm-geom kind)) "none") (list "lt-nt" "lt-nn" "xf-nt" "xf-nn" "vg-nt" "vg-nn"))
-    ((equal kind "fc1") (list "lt-nt" "lt-nn" "vg-nt" "vg-nn" "vg-nt+bg" "vg-nn+bg" "xf-nt+bg" "xf-nn+bg"))
+    ((and (equal kind "fc1") f32p) (list "vg-nt+bg" "vg-nn+bg" "lt-nt+bg" "lt-nn+bg" "xf-nt+bg" "xf-nn+bg"))
+    ((equal kind "fc1") (list "lt-nt" "lt-nn" "vg-nt" "vg-nn" "vg-nt+bg" "vg-nn+bg" "lt-nt+bg" "lt-nn+bg"
+                              "xf-nt+bg" "xf-nn+bg"))
     (t (list "lt-nt" "lt-nn" "vg-nt" "vg-nn"))))
 
 ;; Whole-forward time (captured graph, 3 windows of infer-iters replays) under the layout map lay.
@@ -374,16 +381,21 @@
       (must (cg/cg-free! sess gid) "cg-free-tune")
       ms)))
 
-;; Coordinate descent over kinds: tries the next-ranked alternatives (up to 2) of each kind in the
+;; Coordinate descent over kinds: tries the next-ranked alternatives (up to 4) of each kind in the
 ;; whole captured forward and keeps a change only when the full forward gets faster.
+(def- try-alts! ((sess rt/RtSession) (w (map str any)) (a (map str any)) (img i64) (kind str) (alts (list any))
+                 (k i64) (lay (map str any)) (best f64)) -> (pair any f64) (!io !net !try)
+  (if (or (null alts) (fx<= k 0)) (cons lay best)
+    (let ((r (try-alt! sess w a img kind (car (car alts)) lay best)))
+      (try-alts! sess w a img kind (cdr alts) (fx- k 1) (car r) (cdr r)))))
+
+;; Coordinate descent pass over every GEMM kind.
 (def- descend! ((sess rt/RtSession) (w (map str any)) (a (map str any)) (img i64) (kinds (list str))
                 (ranks (map str any)) (lay (map str any)) (best f64)) -> (pair any f64) (!io !net !try)
   (if (null kinds) (cons lay best)
     (let* ((kind (car kinds)) (alts (cdr (get ranks kind)))
-           (r1 (if (null alts) (cons lay best) (try-alt! sess w a img kind (car (car alts)) lay best)))
-           (r2 (if (or (null alts) (null (cdr alts))) r1
-                 (try-alt! sess w a img kind (car (car (cdr alts))) (car r1) (cdr r1)))))
-      (descend! sess w a img (cdr kinds) ranks (car r2) (cdr r2)))))
+           (r (try-alts! sess w a img kind alts 4 lay best)))
+      (descend! sess w a img (cdr kinds) ranks (car r) (cdr r)))))
 
 ;; Evaluates one alternative layout of kind; returns the better (layout map . ms).
 (def- try-alt! ((sess rt/RtSession) (w (map str any)) (a (map str any)) (img i64) (kind str) (alt str)
@@ -395,7 +407,7 @@
 (def- rank-all! ((sess rt/RtSession) (w (map str any)) (a (map str any)) (kinds (list str)) (ranks (map str any))
                  (lay (map str any))) -> (pair any any) (!io !net !try)
   (if (null kinds) (cons ranks lay)
-    (let ((r (rank-layouts! sess w a (car kinds) (infer-cands (car kinds)) nil)))
+    (let ((r (rank-layouts! sess w a (car kinds) (infer-cands (car kinds) (equal (get a "cdt") "f32")) nil)))
       (rank-all! sess w a (cdr kinds) (put ranks (car kinds) r) (put lay (car kinds) (car (car r)))))))
 
 ;; Autotunes the inference GEMM layouts: per-op ranking, then whole-forward coordinate descent.
@@ -477,7 +489,10 @@
          (key (cat "infer_" dt "_b" (str b))))
     (must (cg/cg-run! sess gid t 3) "warm")
     (let ((js (if (equal mode "parity")
-                (progn (dump-f32! sess (get a "logits") (fx* b (n-cls)) (cat dir "/out_alien_" key "_logits.f32")) "")
+                (progn
+                  (print (cat "[alien-parity] " key ": " lj))
+                  (dump-f32! sess (get a "logits") (fx* b (n-cls)) (cat dir "/out_alien_" key "_logits.f32"))
+                  "")
                 (let* ((ws (time-windows! sess gid (infer-iters b) reps nil)) (med (median ws)))
                   (print (cat "[alien] " key ": " (f5 med) " ms (" (f5 (f64/ (f64* (f64 b) 1000.0) med)) " img/s) " lj))
                   (cat "\"" key "\":{\"kind\":\"infer\",\"dtype\":\"" dt "\",\"batch\":" (str b)
@@ -579,8 +594,8 @@
   (if (fx>= l (n-layers)) (reverse acc)
     (alloc-acts-go! sess m b cdt (fx+ l 1) (cons (alloc-layer-acts! sess m b cdt) acc))))
 
-;; Largest per-step scratch need of VIT_LN_BWD / VIT_COLSUM (f32 elements).
-(def- work-elems ((m i64)) -> i64 (fx* (fx/ (fx+ m 63) 64) (fx* 3 (n-hid))))
+;; Largest per-step scratch need of VIT_LN_BWD / VIT_COLSUM / VIT_DGELU_BGRAD (f32 elements).
+(def- work-elems ((m i64)) -> i64 (fx* (fx/ (fx+ m 63) 64) (n-ff)))
 
 ;; Step-wide buffers: inputs, embedding, final LN, logits / loss, backward scratch.
 (def- alloc-train-bufs! ((sess rt/RtSession) (b i64) (cdt str)) -> (map str any) (!io !net !try)
@@ -599,29 +614,41 @@
                       (cons "loss" (alloc! sess "f32" 1))
                       (cons "xsc" (alloc! sess "f32" (fx+ (fx+ (fx* 2 b) (fx* 3 b)) 1)))
                       (cons "dhf" dhf) (cons "dX" (alloc! sess "f32" (fx* m d))) (cons "dXm" (alloc! sess "f32" (fx* m d)))
-                      (cons "dXc" (alloc! sess cdt (fx* m d))) (cons "dh" (alloc! sess cdt (fx* m d)))
+                      (cons "dXc" (if bf (alloc! sess cdt (fx* m d)) 0)) (cons "dh" (alloc! sess cdt (fx* m d)))
                       (cons "datt" (alloc! sess cdt (fx* m d))) (cons "dqkv" (alloc! sess cdt (fx* m (fx* 3 d))))
                       (cons "dupre" (alloc! sess cdt (fx* m (n-ff)))) (cons "dbf1" (alloc! sess cdt (n-ff)))
                       (cons "awork" (alloc! sess "f32" (fx+ (fx* (if bf 1 4) (fx* m d)) (fx* b (fx* 12 (n-tok))))))
                       (cons "work" (alloc! sess "f32" (work-elems m)))
                       (cons "ws" (alloc! sess "f32" 16777216))))))
 
-;; Training layout of (role, kind), e.g. ("fwd", "qkv") -> "lt-nn"; defaults mirror cuBLAS conventions.
+;; Training layout of (role, kind), e.g. ("fwd", "qkv") -> "lt-nn"; FP32 fc1/fc2 default to IEEE +bgo/+dgb.
 (def- tlay ((bu (map str any)) (role str) (kind str)) -> str
-  (let ((dflt (cond ((equal role "fwd") "lt-nt") ((equal role "wg") "xf") ((equal kind "fc2") "lt-dgelu-nn")
-                    (t "lt-nn"))))
+  (let* ((bf (get bu "bf"))
+         (dflt (cond ((and (equal role "fwd") (equal kind "fc1") (not bf)) "lt-nt+bgo")
+                     ((equal role "fwd") "lt-nt")
+                     ((equal role "wg") "xf")
+                     ((and (equal kind "fc2") (not bf)) "lt-nn+dgb")
+                     ((equal kind "fc2") "lt-dgelu-nn")
+                     (t "lt-nn"))))
     (if (has bu "lay") (map-get-or (get bu "lay") (cat role ":" kind) dflt) dflt)))
 
 ;; Weight of block l for a GEMM kind: W [n, k] or (transposed layouts) its maintained copy W^T [k, n].
 (def- wsel ((w (map str any)) (kind str) (l i64) (transposed bool)) -> i64
   (get w (cat (if transposed "T:" "") (lname l (cat kind "_w")))))
 
-;; Training forward GEMM of one kind (fc1 saves its GELU pre-activation into aux).
+;; Training forward GEMM of one kind (fc1 saves its GELU pre-activation, or raw xW under "+bgo", into aux).
 (def- tr-fwd! ((sess rt/RtSession) (w (map str any)) (bu (map str any)) (kind str) (l i64) (x i64) (y i64) (aux i64))
   -> any (!io !net !try)
   (let* ((g (gemm-geom kind)) (lay (tlay bu "fwd" kind)) (nn (s/contains lay "-nn")) (wh (wsel w kind l nn))
          (m (get bu "M")) (n (nth 4 g)) (k (nth 5 g)))
     (cond
+      ((and (equal kind "fc1") (s/ends-with lay "+bgo"))
+       (progn
+         (cond
+           ((s/starts-with lay "vg") (vgemm! sess x wh aux 0 0 m n k nil (not nn) "none" (get bu "ws")))
+           ((s/starts-with lay "lt") (must (lt/lt-gemm! sess x wh aux m n k nil (not nn)) "tr-fc1-lt-bgo"))
+           (t (must (xf/xf-gemm! sess x wh aux 1 m n k nil (not nn) -1 -1 -1 -1 -1 -1 1.0 0.0) "tr-fc1-xf-bgo")))
+         (vit! sess "VIT_BIAS_GELU" (list (str aux) (str (get w (lname l "fc1_b"))) (str y) (str m) (str n)))))
       ((and (equal kind "fc1") (s/ends-with lay "+bg"))
        (progn
          (vgemm! sess x wh aux (get w (lname l "fc1_b")) 0 m n k nil (not nn) "bias" (get bu "ws"))
@@ -633,7 +660,7 @@
       ((equal kind "qkv") (must (lt/lt-gemm-bias! sess x wh y m n k nil (not nn) (get w (lname l "qkv_b"))) "tr-qkv"))
       ((equal kind "fc1") (must (lt/lt-gemm-bias-gelu-aux! sess x wh y m n k nil (not nn) (get w (lname l "fc1_b")) aux)
                                 "tr-fc1"))
-      (t (linear! sess lay "none" x wh y 0 m n k (get bu "ws"))))))
+      (t (linear! sess lay "none" x wh y 0 m n k (get bu "ws") (not (get bu "bf")))))))
 
 ;; Input-gradient GEMM dX [m, k] = dY [m, n] W [n, k] (NN with W, or NT with the W^T copy).
 (def- tr-dgrad! ((sess rt/RtSession) (w (map str any)) (bu (map str any)) (kind str) (l i64) (dy i64) (dx i64))
@@ -646,26 +673,30 @@
       (t (must (lt/lt-gemm! sess dy wh dx m k n nil nt) "tr-dgrad-lt")))))
 
 ;; FC2 input gradient fused with the GELU backward and the FC1 bias gradient: either one cuBLASLt
-;; DGELU_BGRAD epilogue GEMM, or a plain GEMM followed by XFORM_GELU_BWD (in place, f32 bias sums).
-(def- tr-dgrad-fc2! ((sess rt/RtSession) (w (map str any)) (g (map str any)) (bu (map str any)) (a (map str any)) (l i64))
+;; DGELU_BGRAD epilogue GEMM, or a plain GEMM followed by VIT_DGELU_BGRAD / XFORM_GELU_BWD.
+(def- tr-dgrad-fc2! ((sess rt/RtSession) (w (map str any)) (g (map str any)) (bu (map str any)) (a (map str any))
+                     (dy i64) (l i64))
   -> any (!io !net !try)
   (let* ((lay (tlay bu "dg" "fc2")) (m (get bu "M")) (d (n-hid)) (f (n-ff)) (nt (s/contains lay "-nt"))
          (wh (wsel w "fc2" l nt)) (db (get g (lname l "fc1_b"))))
     (if (s/contains lay "dgelu")
       (progn
         (if (s/starts-with lay "vg")
-          (vgemm! sess (get bu "dXc") wh (get bu "dupre") (if (get bu "bf") (get bu "dbf1") db) (get a "upre") m f d nil nt
+          (vgemm! sess dy wh (get bu "dupre") (if (get bu "bf") (get bu "dbf1") db) (get a "upre") m f d nil nt
                   "dgelu_bgrad" (get bu "ws"))
-          (must (lt/lt-gemm-dgelu-bgrad! sess (get bu "dXc") wh (get bu "dupre") m f d nil nt
+          (must (lt/lt-gemm-dgelu-bgrad! sess dy wh (get bu "dupre") m f d nil nt
                                          (if (get bu "bf") (get bu "dbf1") db) (get a "upre")) "fc2-dgelu"))
         (if (get bu "bf") (must (xf/xf-cast! sess (get bu "dbf1") db f) "fc1-db") nil))
       (progn
         (cond
           ((s/starts-with lay "xf")
-           (must (xf/xf-gemm! sess (get bu "dXc") wh (get bu "dupre") 1 m f d nil nt -1 -1 -1 -1 -1 -1 1.0 0.0) "fc2-dg-xf"))
-          ((s/starts-with lay "vg") (vgemm! sess (get bu "dXc") wh (get bu "dupre") 0 0 m f d nil nt "none" (get bu "ws")))
-          (t (must (lt/lt-gemm! sess (get bu "dXc") wh (get bu "dupre") m f d nil nt) "fc2-dg-lt")))
-        (must (xf/xf-gelu-bwd! sess (get a "upre") nil (get bu "dupre") (get bu "dupre") db m f t nil) "gelu-bwd")))))
+           (must (xf/xf-gemm! sess dy wh (get bu "dupre") 1 m f d nil nt -1 -1 -1 -1 -1 -1 1.0 0.0) "fc2-dg-xf"))
+          ((s/starts-with lay "vg") (vgemm! sess dy wh (get bu "dupre") 0 0 m f d nil nt "none" (get bu "ws")))
+          (t (must (lt/lt-gemm! sess dy wh (get bu "dupre") m f d nil nt) "fc2-dg-lt")))
+        (if (s/ends-with lay "+dgb")
+          (let ((btk (if (s/ends-with (tlay bu "fwd" "fc1") "+bgo") (str (get w (lname l "fc1_b"))) "0")))
+            (vit! sess "VIT_DGELU_BGRAD" (list (tk a "upre") btk (tk bu "dupre") (str db) (tk bu "work") (str m) (str f))))
+          (must (xf/xf-gelu-bwd! sess (get a "upre") nil (get bu "dupre") (get bu "dupre") db m f t nil) "gelu-bwd"))))))
 
 ;; Weight gradient G [n, k] = dY^T X of one kind (cuBLAS GemmEx; FP32 may also use cuBLASLt).
 (def- tr-wgrad! ((sess rt/RtSession) (bu (map str any)) (kind str) (dy i64) (x i64) (gw i64)) -> any (!io !net !try)
@@ -681,13 +712,14 @@
   (let* ((w (get st "W")) (gm (get st "G")) (a (car acts)) (g (gemm-geom kind))
          (x (cond ((equal kind "qkv") (get a "h1")) ((equal kind "proj") (get a "att")) ((equal kind "fc1") (get a "h2"))
                   (t (get a "u"))))
-         (dy (cond ((equal kind "qkv") (get bu "dqkv")) ((equal kind "fc1") (get bu "dupre")) (t (get bu "dXc")))))
+         (dyx (if (get bu "bf") (get bu "dXc") (get bu "dX")))
+         (dy (cond ((equal kind "qkv") (get bu "dqkv")) ((equal kind "fc1") (get bu "dupre")) (t dyx))))
     (cond
       ((equal role "fwd") (tr-fwd! sess w bu kind 0 x (cond ((equal kind "fc1") (get a "u"))
                                                           ((equal kind "qkv") (get bu "dqkv"))
                                                           (t (get bu "datt")))
                                    (get a "upre")))
-      ((and (equal role "dg") (equal kind "fc2")) (tr-dgrad-fc2! sess w gm bu a 0))
+      ((and (equal role "dg") (equal kind "fc2")) (tr-dgrad-fc2! sess w gm bu a dyx 0))
       ((equal role "dg") (tr-dgrad! sess w bu kind 0 dy (if (equal kind "qkv") (get bu "dh") (get bu "datt"))))
       (t (tr-wgrad! sess bu kind dy x (get gm (lname 0 (cat kind "_w"))))))))
 
@@ -705,15 +737,19 @@
       (must (cg/cg-free! sess gid) "cg-free-ttune")
       ms)))
 
-;; Candidate layouts of (role, kind) for a compute dtype.
+;; Candidate layouts of (role, kind); FP32 fwd:fc1 / dg:fc2 restrict to +bgo / +dgb (IEEE libdevice tanhf, zero cuBLASLt MUFU.TANH).
 (def- tr-cands ((role str) (kind str) (bf bool)) -> (list str)
   (cond
     ((and (equal role "fwd") (equal kind "qkv")) (list "lt-nt" "lt-nn" "vg-nt" "vg-nn"))
-    ((and (equal role "fwd") (equal kind "fc1")) (list "lt-nt" "lt-nn" "vg-nt" "vg-nn" "vg-nt+bg" "vg-nn+bg"))
+    ((and (equal role "fwd") (equal kind "fc1"))
+     (if bf (list "lt-nt" "lt-nn" "vg-nt" "vg-nn" "vg-nt+bg" "vg-nn+bg")
+       (list "vg-nt+bgo" "vg-nn+bgo" "lt-nt+bgo" "lt-nn+bgo" "xf-nt+bgo" "xf-nn+bgo")))
     ((equal role "fwd") (list "lt-nt" "lt-nn" "xf-nt" "xf-nn" "vg-nt" "vg-nn"))
     ((and (equal role "dg") (equal kind "fc2"))
-     (list "lt-dgelu-nn" "lt-dgelu-nt" "vg-dgelu-nn" "vg-dgelu-nt" "lt-nn+g" "lt-nt+g" "xf-nn+g" "xf-nt+g"
-           "vg-nn+g" "vg-nt+g"))
+     (if bf
+       (list "lt-dgelu-nn" "lt-dgelu-nt" "vg-dgelu-nn" "vg-dgelu-nt" "lt-nn+g" "lt-nt+g" "xf-nn+g" "xf-nt+g"
+             "vg-nn+g" "vg-nt+g")
+       (list "vg-nn+dgb" "vg-nt+dgb" "lt-nn+dgb" "lt-nt+dgb" "xf-nn+dgb" "xf-nt+dgb")))
     ((equal role "dg") (list "lt-nn" "lt-nt" "xf-nn" "xf-nt" "vg-nn" "vg-nt"))
     (bf (list "xf" "vg"))
     (t (list "xf" "lt" "vg"))))
@@ -725,7 +761,7 @@
     (let ((ms (tr-time! sess st bu acts role kind (car cands))))
       (tr-best! sess st bu acts role kind (cdr cands) (if (f64< ms (cdr best)) (cons (car cands) ms) best)))))
 
-;; Tunes every (role, kind) pair in rks; returns the layout map and appends "role:kind=layout(ms)" notes.
+;; Tunes every (role, kind) pair in rks; returns (layout map . notes list).
 (def- tr-tune! ((sess rt/RtSession) (st (map str any)) (bu (map str any)) (acts (list any)) (rks (list any))
                 (lay (map str any)) (notes (list str))) -> (pair any any) (!io !net !try)
   (if (null rks) (cons lay (reverse notes))
@@ -802,8 +838,8 @@
   (let* ((b (get bu "B")) (d (n-hid)) (a0 (car acts)))
     (if (get bu "bf") (must (xf/xf-cast! sess (get bu "img") (get bu "imgc") (fx* b (n-pix))) "cast-img") nil)
     (vit! sess "VIT_PATCHIFY" (list (tk bu "imgc") (tk bu "patches") (str b)))
-    (must (lt/lt-gemm-bias! sess (get bu "patches") (get w "patch_w") (get bu "pe") (fx* b 196) d d nil t
-                            (get w "patch_b")) "patch-gemm")
+    (vgemm! sess (get bu "patches") (get w "patch_w") (get bu "pe") (get w "patch_b") 0 (fx* b 196) d d nil t
+            "bias" (get bu "ws"))
     (vit-ln! sess (tk bu "pe") "0" "0" (tk w "cls") (tk w "pos") (tk w (lname 0 "ln1_w")) (tk w (lname 0 "ln1_b"))
              (tk a0 "xin") (tk a0 "h1") (tk a0 "st1") (get bu "M") t)
     (train-blocks-fwd! sess w bu acts 0)
@@ -826,26 +862,30 @@
                (dx2 str) (dw str) (db str) (dbias str)) -> any (!io !net !try)
   (vit! sess "VIT_LN_BWD" (list dy x stats w dres dx dx2 dw db dbias (tk bu "work") (str (get bu "M")))))
 
-;; Backward of block l: dX holds the gradient of its output (f32, compute copy in dXc) and on return
+;; Backward of block l: dX holds the gradient of its output (f32; in bf16 mode dXc holds the bf16 cast,
+;; while in f32 mode dX/dXm are read directly without writing a redundant copy) and on return dX holds
 ;; the gradient of its input.
 (def- train-block-bwd! ((sess rt/RtSession) (w (map str any)) (g (map str any)) (bu (map str any)) (a (map str any))
                         (l i64)) -> any (!io !net !try)
-  (let ((m (get bu "M")) (d (n-hid)))
-    (tr-wgrad! sess bu "fc2" (get bu "dXc") (get a "u") (get g (lname l "fc2_w")))
-    (tr-dgrad-fc2! sess w g bu a l)
+  (let* ((m (get bu "M")) (d (n-hid)) (bf (get bu "bf"))
+         (dy-fc2 (if bf (get bu "dXc") (get bu "dX")))
+         (dy-proj (if bf (get bu "dXc") (get bu "dXm")))
+         (dx2-tk (if bf (tk bu "dXc") "0")))
+    (tr-wgrad! sess bu "fc2" dy-fc2 (get a "u") (get g (lname l "fc2_w")))
+    (tr-dgrad-fc2! sess w g bu a dy-fc2 l)
     (tr-wgrad! sess bu "fc1" (get bu "dupre") (get a "h2") (get g (lname l "fc1_w")))
     (tr-dgrad! sess w bu "fc1" l (get bu "dupre") (get bu "dh"))
     (ln-bwd! sess bu (tk bu "dh") (tk a "xmid") (tk a "st2") (tk w (lname l "ln2_w")) (tk bu "dX") (tk bu "dXm")
-             (tk bu "dXc") (tk g (lname l "ln2_w")) (tk g (lname l "ln2_b")) (tk g (lname l "fc2_b")))
-    (tr-wgrad! sess bu "proj" (get bu "dXc") (get a "att") (get g (lname l "proj_w")))
-    (tr-dgrad! sess w bu "proj" l (get bu "dXc") (get bu "datt"))
+             dx2-tk (tk g (lname l "ln2_w")) (tk g (lname l "ln2_b")) (tk g (lname l "fc2_b")))
+    (tr-wgrad! sess bu "proj" dy-proj (get a "att") (get g (lname l "proj_w")))
+    (tr-dgrad! sess w bu "proj" l dy-proj (get bu "datt"))
     (vit! sess "VIT_ATTN_BWD" (list (tk a "qkv") (tk a "att") (tk bu "datt") (tk a "lse") (tk bu "dqkv")
                                     (tk bu "awork") (str (get bu "B"))))
     (colsum! sess bu (tk bu "dqkv") (get g (lname l "qkv_b")) m (fx* 3 d) (fx* 3 d))
     (tr-wgrad! sess bu "qkv" (get bu "dqkv") (get a "h1") (get g (lname l "qkv_w")))
     (tr-dgrad! sess w bu "qkv" l (get bu "dqkv") (get bu "dh"))
     (ln-bwd! sess bu (tk bu "dh") (tk a "xin") (tk a "st1") (tk w (lname l "ln1_w")) (tk bu "dXm") (tk bu "dX")
-             (tk bu "dXc") (tk g (lname l "ln1_w")) (tk g (lname l "ln1_b")) (tk g (lname l "proj_b")))))
+             dx2-tk (tk g (lname l "ln1_w")) (tk g (lname l "ln1_b")) (tk g (lname l "proj_b")))))
 
 ;; Backward of blocks in reverse order (racts = saved activations, last block first).
 (def- train-blocks-bwd! ((sess rt/RtSession) (w (map str any)) (g (map str any)) (bu (map str any)) (racts (list any))
@@ -864,12 +904,12 @@
     (wgrad! sess (get bu "dlogc") (get bu "hf") (get g "head_w") b (n-cls) d ld)
     (must (xf/xf-gemm! sess (get bu "dlogc") (get w "head_w") (get bu "dhf") 1 b d (n-cls) nil nil
                        -1 -1 ld -1 -1 -1 1.0 0.0) "head-dgrad")
-    (ln-bwd! sess bu (tk bu "dhf") (tk bu "xfin") (tk bu "stf") (tk w "norm_w") "0" (tk bu "dX") (tk bu "dXc")
-             (tk g "norm_w") (tk g "norm_b") "0")
+    (ln-bwd! sess bu (tk bu "dhf") (tk bu "xfin") (tk bu "stf") (tk w "norm_w") "0" (tk bu "dX")
+             (if (get bu "bf") (tk bu "dXc") "0") (tk g "norm_w") (tk g "norm_b") "0")
     (train-blocks-bwd! sess w g bu (reverse acts) (fx- (n-layers) 1))
     (vit! sess "VIT_EMBED_BWD" (list (tk bu "dX") (tk g "pos") (tk g "cls") (tk bu "dpe") (str b)))
     (colsum! sess bu (xat (get g "pos") d) (get g "patch_b") 196 d d)
-    (wgrad! sess (get bu "dpe") (get bu "patches") (get g "patch_w") (fx* b 196) d d -1)))
+    (vgemm! sess (get bu "dpe") (get bu "patches") (get g "patch_w") 0 0 d d (fx* b 196) t nil "none" (get bu "ws"))))
 
 ;; VIT_ADAMW operand tokens (p g m v shadow n) of one tensor; bf16 mode also refreshes the GEMM shadow.
 (def- adamw-toks ((st (map str any)) (sp PSpec)) -> (list str)
@@ -974,7 +1014,10 @@
       (train-step! sess st bu acts)
       (let* ((gid (must (cg/cg-end! sess) "cg-end"))
              (js (if (equal mode "parity")
-                   (progn (train-parity! sess dir st bu gid key 0 nil) "")
+                   (progn
+                     (print (cat "[alien-parity] " key ": " lays-js))
+                     (train-parity! sess dir st bu gid key 0 nil)
+                     "")
                    (let* ((_w (must (cg/cg-run! sess gid t 2) "warm"))
                           (ws (time-windows! sess gid (train-iters b) reps nil)) (med (median ws)))
                      (print (cat "[alien] " key ": " (f5 med) " ms (" (f5 (f64/ (f64* (f64 b) 1000.0) med)) " img/s) "
@@ -999,28 +1042,49 @@
   (if (null dts) (reverse acc)
     (train-cells! sess dir (cdr dts) bs mode reps (train-batches! sess dir (car dts) bs mode reps acc))))
 
+;; Weight key used by block-0 profile ops (normal vs transposed T: key).
+(def- prof-wkey ((kind str) (nn bool)) -> str
+  (let ((k (lname 0 kind))) (if nn (cat "T:" k) k)))
+
+;; Epilogue/verb tag used by block-0 profile fc1 ops for compute dtype cdt.
+(def- prof-fc1-tag ((cdt str) (nn bool)) -> str
+  (cat (if nn "lt-nn" "lt-nt") (if (equal cdt "f32") "+bg(VIT_BIAS_GELU)" "(gelu_bias)")
+       "@" (prof-wkey "fc1_w" nn)))
+
+;; Epilogue/verb tag used by block-0 profile dg-fc2 op for bf16 flag bf.
+(def- prof-dgfc2-tag ((bf bool)) -> str
+  (cat (if bf "lt-dgelu-nn(dgelu_bgrad)" "lt-nn+dgb(VIT_DGELU_BGRAD)") "@" (lname 0 "fc2_w")))
+
 ;; Emits one named op of block 0 (profiling).
 (def- prof-emit! ((sess rt/RtSession) (w (map str any)) (a (map str any)) (img i64) (op str)) -> any (!io !net !try)
-  (let* ((m (get a "M")) (d (n-hid)) (l 0))
+  (let* ((m (get a "M")) (d (n-hid)) (l 0) (cdt (get a "cdt")))
     (cond
-      ((equal op "qkv") (must (lt/lt-gemm-bias! sess (get a "h") (get w (lname l "qkv_w")) (get a "qkv") m (fx* 3 d) d nil t
+      ((equal op "qkv") (must (lt/lt-gemm-bias! sess (get a "h") (get w (prof-wkey "qkv_w" nil)) (get a "qkv") m (fx* 3 d) d nil t
                                                 (get w (lname l "qkv_b"))) "p"))
       ((equal op "attn") (vit! sess "VIT_ATTN_FWD" (list (tk a "qkv") (tk a "att") "0" (str (get a "B")))))
-      ((equal op "proj") (must (lt/lt-gemm! sess (get a "att") (get w (lname l "proj_w")) (get a "t") m d d nil t) "p"))
+      ((equal op "proj") (must (lt/lt-gemm! sess (get a "att") (get w (prof-wkey "proj_w" nil)) (get a "t") m d d nil t) "p"))
       ((equal op "ln") (vit-ln! sess (tk a "t") (tk a "x") (tk w (lname l "proj_b")) "0" "0" (tk w (lname l "ln2_w"))
                                 (tk w (lname l "ln2_b")) (tk a "x") (tk a "h") "0" m nil))
-      ((equal op "fc1") (must (lt/lt-gemm-bias-gelu! sess (get a "h") (get w (lname l "fc1_w")) (get a "u") m (n-ff) d nil t
-                                                     (get w (lname l "fc1_b"))) "p"))
-      ((equal op "fc2") (must (lt/lt-gemm! sess (get a "u") (get w (lname l "fc2_w")) (get a "t") m d (n-ff) nil t) "p"))
-      ((equal op "qkv-nn") (must (lt/lt-gemm-bias! sess (get a "h") (get w (lname l "qkv_w")) (get a "qkv") m (fx* 3 d) d nil nil
+      ((equal op "fc1")
+       (if (equal cdt "f32")
+         (progn (must (lt/lt-gemm! sess (get a "h") (get w (prof-wkey "fc1_w" nil)) (get a "u") m (n-ff) d nil t) "p")
+                (vit! sess "VIT_BIAS_GELU" (list (tk a "u") (tk w (lname l "fc1_b")) (tk a "u") (str m) (str (n-ff)))))
+         (must (lt/lt-gemm-bias-gelu! sess (get a "h") (get w (prof-wkey "fc1_w" nil)) (get a "u") m (n-ff) d nil t
+                                      (get w (lname l "fc1_b"))) "p")))
+      ((equal op "fc2") (must (lt/lt-gemm! sess (get a "u") (get w (prof-wkey "fc2_w" nil)) (get a "t") m d (n-ff) nil t) "p"))
+      ((equal op "qkv-nn") (must (lt/lt-gemm-bias! sess (get a "h") (get w (prof-wkey "qkv_w" t)) (get a "qkv") m (fx* 3 d) d nil nil
                                                    (get w (lname l "qkv_b"))) "p"))
-      ((equal op "proj-nn") (must (lt/lt-gemm! sess (get a "att") (get w (lname l "proj_w")) (get a "t") m d d nil nil) "p"))
-      ((equal op "fc1-nn") (must (lt/lt-gemm-bias-gelu! sess (get a "h") (get w (lname l "fc1_w")) (get a "u") m (n-ff) d nil nil
-                                                        (get w (lname l "fc1_b"))) "p"))
-      ((equal op "fc2-nn") (must (lt/lt-gemm! sess (get a "u") (get w (lname l "fc2_w")) (get a "t") m d (n-ff) nil nil) "p"))
-      ((equal op "fc2-xf") (must (xf/xf-gemm! sess (get a "u") (get w (lname l "fc2_w")) (get a "t") 1 m d (n-ff) nil t
+      ((equal op "proj-nn") (must (lt/lt-gemm! sess (get a "att") (get w (prof-wkey "proj_w" t)) (get a "t") m d d nil nil) "p"))
+      ((equal op "fc1-nn")
+       (if (equal cdt "f32")
+         (progn (must (lt/lt-gemm! sess (get a "h") (get w (prof-wkey "fc1_w" t)) (get a "u") m (n-ff) d nil nil) "p")
+                (vit! sess "VIT_BIAS_GELU" (list (tk a "u") (tk w (lname l "fc1_b")) (tk a "u") (str m) (str (n-ff)))))
+         (must (lt/lt-gemm-bias-gelu! sess (get a "h") (get w (prof-wkey "fc1_w" t)) (get a "u") m (n-ff) d nil nil
+                                      (get w (lname l "fc1_b"))) "p")))
+      ((equal op "fc2-nn") (must (lt/lt-gemm! sess (get a "u") (get w (prof-wkey "fc2_w" t)) (get a "t") m d (n-ff) nil nil) "p"))
+      ((equal op "fc2-xf") (must (xf/xf-gemm! sess (get a "u") (get w (prof-wkey "fc2_w" nil)) (get a "t") 1 m d (n-ff) nil t
                                               -1 -1 -1 -1 -1 -1 1.0 0.0) "p"))
-      ((equal op "fc2-xfnn") (must (xf/xf-gemm! sess (get a "u") (get w (lname l "fc2_w")) (get a "t") 1 m d (n-ff) nil nil
+      ((equal op "fc2-xfnn") (must (xf/xf-gemm! sess (get a "u") (get w (prof-wkey "fc2_w" t)) (get a "t") 1 m d (n-ff) nil nil
                                                 -1 -1 -1 -1 -1 -1 1.0 0.0) "p"))
       (t (emit-embed! sess w a img)))))
 
@@ -1041,9 +1105,14 @@
 ;; Per-op timing of one inference cell (block 0 ops, embedding) after the usual warmups.
 (def- profile-infer! ((sess rt/RtSession) (dir str) (dt str) (b i64)) -> any (!io !fs !fs-ro !net !try)
   (must (rt/rt-epoch-push sess) "epoch")
-  (let* ((w (load-weights! sess dir dt)) (a (alloc-infer! sess b dt)) (img (load-images! sess dir 0 b dt))
-         (gid (capture-infer! sess w a img)))
+  (let* ((w0 (load-weights! sess dir dt))
+         (w (alloc-wt! sess w0 dt (gemm-kinds) 0))
+         (_t (refresh-wt! sess (put (map) "W" w) (all-wt-lay) (gemm-kinds) 0))
+         (a (alloc-infer! sess b dt)) (img (load-images! sess dir 0 b dt))
+         (gid (capture-infer! sess w a img)) (cdt (get a "cdt")))
     (must (cg/cg-free! sess gid) "cg-free")
+    (print (cat "[profile-layout] infer_" dt "_b" (str b) " fc1=" (prof-fc1-tag cdt nil)
+                " fc1-nn=" (prof-fc1-tag cdt t) " fc1-nn-slot=" (str (get w (prof-wkey "fc1_w" t)))))
     (print (cat "[profile] " dt " b" (str b) " qkv=" (f5 (prof-op! sess w a img "qkv")) " attn=" (f5 (prof-op! sess w a img "attn"))
                 " proj=" (f5 (prof-op! sess w a img "proj")) " ln=" (f5 (prof-op! sess w a img "ln"))
                 " fc1=" (f5 (prof-op! sess w a img "fc1")) " fc2=" (f5 (prof-op! sess w a img "fc2"))
@@ -1076,12 +1145,18 @@
       ((equal op "attn-bwd") (vit! sess "VIT_ATTN_BWD" (list (tk a "qkv") (tk a "att") (tk bu "datt") (tk a "lse")
                                                              (tk bu "dqkv") (tk bu "awork") (str (get bu "B")))))
       ((equal op "ln-bwd") (ln-bwd! sess bu (tk bu "dh") (tk a "xmid") (tk a "st2") (tk w (lname l "ln2_w")) (tk bu "dX")
-                                    (tk bu "dXm") (tk bu "dXc") (tk g (lname l "ln2_w")) (tk g (lname l "ln2_b"))
+                                    (tk bu "dXm") (if (get bu "bf") (tk bu "dXc") "0") (tk g (lname l "ln2_w")) (tk g (lname l "ln2_b"))
                                     (tk g (lname l "fc2_b"))))
-      ((equal op "wg-fc2") (wgrad! sess (get bu "dXc") (get a "u") (get g (lname l "fc2_w")) m d f -1))
-      ((equal op "dg-fc2") (must (lt/lt-gemm-dgelu-bgrad! sess (get bu "dXc") (get w (lname l "fc2_w")) (get bu "dupre") m f d
-                                                          nil nil (if (get bu "bf") (get bu "dbf1") (get g (lname l "fc1_b")))
-                                                          (get a "upre")) "p"))
+      ((equal op "wg-fc2") (wgrad! sess (if (get bu "bf") (get bu "dXc") (get bu "dX")) (get a "u") (get g (lname l "fc2_w")) m d f -1))
+      ((equal op "dg-fc2")
+       (if (get bu "bf")
+         (must (lt/lt-gemm-dgelu-bgrad! sess (get bu "dXc") (get w (lname l "fc2_w")) (get bu "dupre") m f d
+                                        nil nil (get bu "dbf1") (get a "upre")) "p")
+         (progn
+           (must (lt/lt-gemm! sess (get bu "dX") (get w (lname l "fc2_w")) (get bu "dupre") m f d nil nil) "p")
+           (vit! sess "VIT_DGELU_BGRAD"
+                 (list (tk a "upre") (tk w (lname l "fc1_b")) (tk bu "dupre") (tk g (lname l "fc1_b"))
+                       (tk bu "work") (str m) (str f))))))
       ((equal op "wg-fc1") (wgrad! sess (get bu "dupre") (get a "h2") (get g (lname l "fc1_w")) m f d -1))
       ((equal op "dg-fc1") (must (lt/lt-gemm! sess (get bu "dupre") (get w (lname l "fc1_w")) (get bu "dh") m d f nil nil) "p"))
       ((equal op "wg-qkv") (wgrad! sess (get bu "dqkv") (get a "h1") (get g (lname l "qkv_w")) m (fx* 3 d) d -1))
@@ -1115,6 +1190,8 @@
          (acts (alloc-acts-go! sess (get bu "M") b dt 0 nil)))
     (use-batch! sess dir bu 0)
     (train-step! sess st bu acts)
+    (print (cat "[profile-layout] train_" dt "_b" (str b) " dg-fc2=" (prof-dgfc2-tag (get bu "bf"))
+                " fwd-fc1=" (tlay bu "fwd" "fc1")))
     (print (cat "[profile-train] " dt " b" (str b) " "
                 (prof-train-list! sess st bu acts (list "fwd" "bwd" "opt" "block-fwd" "block-bwd" "attn-fwd" "attn-bwd"
                                                         "ln-bwd" "wg-fc2" "dg-fc2" "wg-fc1" "dg-fc1" "wg-qkv" "dg-qkv"
