@@ -11,6 +11,7 @@
   (import deflate :as deflate)
   (import zstd :as zstd)
   (import lz4 :as lz4)
+  (import arrow_ipc_lz4 :as z4)
   (export Budget make-budget budget-raw budget-pages budget-values max-entries charge
           Page page-lbuf page-buf page-n page-base page-enc page-nulls page-rep-kind page-rep-start page-rep-end
           page-def-kind page-def-start page-def-end page-val-start page-val-end
@@ -124,7 +125,7 @@
       ((fx= codec 2) (expect-size (gunzip (sub s p end) n) n))
       ((fx= codec 5) (expect-size (match (lz4-hadoop s p end n nil 0) ((r/Ok x) (r/Ok x)) (_ (lz4/block-decompress-limit (sub s p end) n))) n))
       ((fx= codec 6) (expect-size (zstd/decompress-limits (sub s p end) n 134217728) n))
-      ((fx= codec 7) (expect-size (lz4/block-decompress-limit (sub s p end) n) n))
+      ((fx= codec 7) (expect-size (z4/block-decompress-range s p end n) n))
       (t (r/Err (cat "parquet: compression codec not supported: " (codec-name codec))))))
 
   ;; Checks IEEE CRC-32 of the compressed page bytes when the header declares one.
@@ -309,9 +310,9 @@
   ;; Validated Snappy header scan summary (raw-tot is total decompressed bytes across all pages).
   (struct SpHdrs (pages i64) (need i64) (raw-tot i64) (spans (list SnappySpan)))
 
-  ;; Pre-scans all page headers of a required Snappy PLAIN chunk without decompressing, enforcing exact budget and
-  ;; Snappy expansion-ratio bomb guard (raw <= 32 * (size - 1)).
-  (def- scan-sp-headers ((s str) (p i64) (end i64) (cnt i64) (tw i64) (pmax i64) (rmax i64)
+  ;; Pre-scans all page headers of a required Snappy/LZ4_RAW PLAIN chunk without decompressing, enforcing exact budget
+  ;; and Snappy's 32x expansion-ratio bomb guard (raw <= 32 * (size - 1) for Snappy; raw <= rmax for LZ4_RAW).
+  (def- scan-sp-headers ((s str) (p i64) (end i64) (cnt i64) (tw i64) (codec i64) (pmax i64) (rmax i64)
                          (entries i64) (pages i64) (raw-tot i64) (acc (list SnappySpan))) -> (? SpHdrs)
     (cond
       ((or (fx= p end) (and (fx= entries cnt) (pairp acc)))
@@ -325,39 +326,44 @@
          ((r/Ok hd)
           (let* ((q (car hd)) (h (cdr hd)) (kind (m/i32-field h 1)) (raw (m/i32-field h 2))
                  (size (m/i32-field h 3)) (e (fx+ q size)))
-            (if (or (fx<= raw 0) (fx<= size 1) (fx> e end) (fx> raw (w/string-limit))
-                    (fx> raw (fx* 32 (fx- size 1))))
+            (if (or (fx<= raw 0) (fx<= size 0) (fx> e end) (fx> raw (w/string-limit))
+                    (and (fx= codec 1) (or (fx<= size 1) (fx> raw (fx* 32 (fx- size 1))))))
               nil
               (let ((n (sp-page-n s q e raw kind h tw)))
                 (if (or (fx< n 0) (fx> (fx+ raw-tot raw) rmax)) nil
-                  (scan-sp-headers s e end cnt tw pmax rmax (fx+ entries n) (fx+ pages 1) (fx+ raw-tot raw)
+                  (scan-sp-headers s e end cnt tw codec pmax rmax (fx+ entries n) (fx+ pages 1) (fx+ raw-tot raw)
                                    (cons (make-snappyspan q e raw raw-tot) acc)))))))))))
 
-
-  (def- inflate-sp-contig ((s str) (xs (list SnappySpan)) (buf !u8-vec)) -> !u8-vec
+  ;; Decompresses remaining pages (codec 1 Snappy or codec 7 LZ4_RAW) into contiguous u8-vec buf.
+  (def- inflate-sp-contig ((s str) (codec i64) (xs (list SnappySpan)) (buf !u8-vec)) -> !u8-vec
     (if (null xs) buf
       (let* ((sp (car xs)) (raw (snappyspan-raw sp))
-             (pg (snappy/decompress-to-u8 s (snappyspan-q sp) (snappyspan-e sp) raw)))
+             (pg (if (fx= codec 1)
+                   (snappy/decompress-to-u8 s (snappyspan-q sp) (snappyspan-e sp) raw)
+                   (z4/block-decompress-to-u8-cap s (snappyspan-q sp) (snappyspan-e sp) raw raw))))
         (if (fx= (len pg) 0) (u8-vec-make 0 0)
-          (inflate-sp-contig s (cdr xs) (u8-vec-copy buf (snappyspan-boff sp) pg 0 raw))))))
+          (inflate-sp-contig s codec (cdr xs) (u8-vec-copy buf (snappyspan-boff sp) pg 0 raw))))))
 
-  ;; Fast path for required Snappy PLAIN chunks (tw = 4 INT32, 8 INT64/DOUBLE, 0 BYTE_ARRAY): decodes page 0 directly
-  ;; into a chunk-sized u8-vec, copies any remaining pages in via AVX2 u8-vec-copy, and charges the exact same budget
-  ;; as scan-chunk + chunk-cost.
+  ;; Fast path for required Snappy (codec 1) and LZ4_RAW (codec 7) PLAIN chunks (tw = 4 INT32, 8 INT64/DOUBLE,
+  ;; 0 BYTE_ARRAY): decodes page 0 directly into a chunk-sized u8-vec via lib/snappy or lib/arrow_ipc_lz4 (zero sub,
+  ;; zero duplicate codec!), copies any remaining pages in via AVX2 u8-vec-copy, and charges the exact same budget.
   (def try-snappy-plain-chunk ((s str) (c m/Chunk) (bg Budget) (tw i64)) -> (? SnappyPlain)
-    (let* ((leaf (m/chunk-leaf c)) (cnt (m/chunk-count c)))
-      (if (not (and (fx= (m/chunk-codec c) 1) (fx= (m/leaf-def leaf) 0) (fx= (m/leaf-rep leaf) 0)
+    (let* ((leaf (m/chunk-leaf c)) (cnt (m/chunk-count c)) (codec (m/chunk-codec c)))
+      (if (not (and (or (fx= codec 1) (fx= codec 7)) (fx= (m/leaf-def leaf) 0) (fx= (m/leaf-rep leaf) 0)
                     (fx> cnt 0) (fx<= cnt 8388608) (fx<= cnt (budget-values bg))))
         nil
-        (let ((res (scan-sp-headers s (m/chunk-start c) (m/chunk-end c) cnt tw (budget-pages bg) (budget-raw bg) 0 0 0 nil)))
+        (let ((res (scan-sp-headers s (m/chunk-start c) (m/chunk-end c) cnt tw codec (budget-pages bg) (budget-raw bg) 0 0 0 nil)))
           (if (or (null res) (and (fx= tw 0) (pairp (cdr (sphdrs-spans res))))) nil
             (let* ((spans (sphdrs-spans res))
                    (sp0 (car spans))
                    (tot (sphdrs-raw-tot res))
-                   ((b0 !u8-vec) (snappy/decompress-to-u8-cap s (snappyspan-q sp0) (snappyspan-e sp0) (snappyspan-raw sp0) tot))
+                   ((b0 !u8-vec)
+                    (if (fx= codec 1)
+                      (snappy/decompress-to-u8-cap s (snappyspan-q sp0) (snappyspan-e sp0) (snappyspan-raw sp0) tot)
+                      (z4/block-decompress-to-u8-cap s (snappyspan-q sp0) (snappyspan-e sp0) (snappyspan-raw sp0) tot)))
                    (buf (cond ((fx= (len b0) 0) b0)
                               ((null (cdr spans)) b0)
-                              (t (inflate-sp-contig s (cdr spans) b0)))))
+                              (t (inflate-sp-contig s codec (cdr spans) b0)))))
               (if (fx= (len buf) 0) nil
                 (make-snappyplain buf cnt tot
                                   (make-budget (fx- (budget-raw bg) (sphdrs-need res))

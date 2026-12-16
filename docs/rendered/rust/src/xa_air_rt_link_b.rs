@@ -88,112 +88,14 @@ fn xa_air_rt_diet_scan_bits(refs: Val, bits: Val) -> Val {
 /// Allowlist of user runtime calls proven not to allocate compound values or need generic formatting/symbol interning.
 // local
 fn xa_air_rt_cli_min_u_ref_ok_p(nm: Val) -> Val {
-    (
-        (!stringp(nm)) ||
-        (
-            (nm == "rt_b_print_str") ||
-            (
-                (nm == "rt_b_print_err_str") ||
-                (
-                    (nm == "rt_b_write_stdout") ||
-                    (
-                        (nm == "rt_b_null") ||
-                        (
-                            (nm == "rt_b_not") ||
-                            (
-                                (nm == "rt_b_eq") ||
-                                (
-                                    (nm == "rt_div_zero") ||
-                                    (
-                                        (nm == "rt_prim_oob") ||
-                                        (
-                                            (nm == "rt_sb_stack_err") ||
-                                            (
-                                                (nm == "rt_err_type") ||
-                                                (
-                                                    (nm == "rt_err_i64_val") ||
-                                                    (
-                                                        (nm == "rt_err_not_num") ||
-                                                        (
-                                                            (nm == "rt_err_pair") ||
-                                                            (
-                                                                (nm == "rt_err_arity") ||
-                                                                (
-                                                                    (nm == "rt_err_notfn") ||
-                                                                    (
-                                                                        (nm == "rt_b_fx_add") ||
-                                                                        (
-                                                                            (nm == "rt_b_fx_sub") ||
-                                                                            (
-                                                                                (nm == "rt_b_fx_mul") ||
-                                                                                (
-                                                                                    (nm == "rt_b_fx_div") ||
-                                                                                    (
-                                                                                        (nm == "rt_b_fx_mod") ||
-                                                                                        (
-                                                                                            (nm == "rt_b_fx_lt") ||
-                                                                                            (
-                                                                                                (nm == "rt_b_fx_gt") ||
-                                                                                                (
-                                                                                                    (nm == "rt_b_fx_le") ||
-                                                                                                    (
-                                                                                                        (nm == "rt_b_fx_ge") ||
-                                                                                                        (
-                                                                                                            (nm == "rt_b_fx_eq") ||
-                                                                                                            (
-                                                                                                                (nm == "rt_b_fxand") ||
-                                                                                                                (
-                                                                                                                    (nm == "rt_b_fxor") ||
-                                                                                                                    (
-                                                                                                                        (nm == "rt_b_fxxor") ||
-                                                                                                                        (
-                                                                                                                            (nm == "rt_b_fxshl") ||
-                                                                                                                            (
-                                                                                                                                (nm == "rt_b_fxshr") ||
-                                                                                                                                (
-                                                                                                                                    (nm == "rt_b_string_length") ||
-                                                                                                                                    (
-                                                                                                                                        (nm == "rt_b_char_code_at") ||
-                                                                                                                                        (
-                                                                                                                                            (nm == "rt_b_string_eq_at") ||
-                                                                                                                                            (
-                                                                                                                                                (nm == "rt_b_str_eq") ||
-                                                                                                                                                ((nm == "rt_b_string_find") || ((nm == "rt_write_all") || (nm == "rt_write_cstr")))
-                                                                                                                                            )
-                                                                                                                                        )
-                                                                                                                                    )
-                                                                                                                                )
-                                                                                                                            )
-                                                                                                                        )
-                                                                                                                    )
-                                                                                                                )
-                                                                                                            )
-                                                                                                        )
-                                                                                                    )
-                                                                                                )
-                                                                                            )
-                                                                                        )
-                                                                                    )
-                                                                                )
-                                                                            )
-                                                                        )
-                                                                    )
-                                                                )
-                                                            )
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            )
+    if (!stringp(nm)) {
+        true
+    } else {
+        xa_set_has(
+            nm,
+            " rt_b_print_str rt_b_print_err_str rt_b_write_stdout rt_b_null rt_b_not rt_b_eq rt_div_zero rt_prim_oob rt_sb_stack_err rt_err_type rt_err_i64_val rt_err_not_num rt_err_pair rt_err_arity rt_err_notfn rt_b_fx_add rt_b_fx_sub rt_b_fx_mul rt_b_fx_div rt_b_fx_mod rt_b_fx_lt rt_b_fx_gt rt_b_fx_le rt_b_fx_ge rt_b_fx_eq rt_b_fxand rt_b_fxor rt_b_fxxor rt_b_fxshl rt_b_fxshr rt_b_string_length rt_b_char_code_at rt_b_string_eq_at rt_b_str_eq rt_b_string_find rt_write_all rt_write_cstr "
         )
-    )
+    }
 }
 
 /// True when every symbol in `u-refs` belongs to the minimal custom-CLI allowlist.
