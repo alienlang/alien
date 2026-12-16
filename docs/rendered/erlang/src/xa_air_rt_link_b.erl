@@ -351,6 +351,7 @@ xa_air_rt_compact_elf_alts_ext(URefs, UAll, ExtraRoots, DaemonP, Cmod, CliMainP,
             xa_append_fast(
                 [
                     ["rt_sb_unlock_locks" | "rt_sb_unlock_locks_nopar"],
+                    ["rt_w1s_acr_arena_unspill" | "rt_lib_stop_threads_nopar"],
                     ["rt_w2p_poa_drop" | "rt_lib_stop_threads_nopar"],
                     ["rt_w2p_sbin_drop" | "rt_w1s_los_drop"],
                     ["rt_w2p_sbin_release_all_tc" | "rt_w1s_los_release_all_tc"],
@@ -370,7 +371,20 @@ xa_air_rt_compact_elf_alts_ext(URefs, UAll, ExtraRoots, DaemonP, Cmod, CliMainP,
     end,
     A3 = case al_truthy(DaemonP) of
         true -> A2;
-        false -> [["rt_cli_run_comp_daemon" | "rt_cli_no_comp_daemon"] | [["rt_w1s_helper_spawn" | "rt_lib_stop_threads_nopar"] | [["rt_w1s_compile_run_p" | "rt_lib_stop_threads_nopar"] | al_cons(["rt_w1s_helper_reap" | "rt_pal_futex_table_destroy"], A2)]]]
+        false ->
+            xa_append_fast(
+                [
+                    ["rt_cli_run_comp_daemon" | "rt_cli_no_comp_daemon"],
+                    ["rt_w1s_helper_spawn" | "rt_lib_stop_threads_nopar"],
+                    ["rt_w1s_compile_run_p" | "rt_lib_stop_threads_nopar"],
+                    ["rt_w1s_helper_reap" | "rt_pal_futex_table_destroy"],
+                    ["rt_w1s_prefault_nursery" | "rt_freeze_noop"],
+                    ["rt_w1s_prefault_init" | "rt_aot_jit_unwind"],
+                    ["rt_w1s_nursery_grow_pf" | "rt_aot_jit_unwind"],
+                    ["rt_w1s_exit_detach" | "rt_freeze_noop"]
+                ],
+                A2
+            )
     end,
     A3b = case ((not (Cmod =:= nil orelse Cmod =:= [])) andalso al_null(xa_cmod_xcmprof(Cmod))) of
         true -> al_cons(["rt_print_profile" | "rt_print_profile_empty"], A3);
@@ -623,7 +637,16 @@ xa_air_rt_compact_obj_alts_ext(URefs, ExtraRoots, LibP, HasFfi, AllValP, FfiFltP
     xa_air_rt_standalone_jit_alts(),
     xa_append_fast(
         xa_air_rt_nonjit_sb_alts(),
-        [["rt_ffi_sb_cap_val" | "rt_err_type"], ["rt_ffi_sb_cap_i64" | "rt_err_type"]]
+        [
+            ["rt_ffi_sb_cap_val" | "rt_err_type"],
+            ["rt_ffi_sb_cap_i64" | "rt_err_type"],
+            ["rt_w1s_helper_spawn" | "rt_lib_stop_threads_nopar"],
+            ["rt_w1s_helper_reap" | "rt_aot_jit_unwind"],
+            ["rt_w1s_prefault_nursery" | "rt_freeze_noop"],
+            ["rt_w1s_prefault_init" | "rt_aot_jit_unwind"],
+            ["rt_w1s_nursery_grow_pf" | "rt_aot_jit_unwind"],
+            ["rt_w1s_exit_detach" | "rt_freeze_noop"]
+        ]
     )
 )),
     A1a = case al_truthy(ParP) of
@@ -640,17 +663,32 @@ xa_air_rt_compact_obj_alts_ext(URefs, ExtraRoots, LibP, HasFfi, AllValP, FfiFltP
                 xa_append_fast(xa_air_rt_compact_nopar_alts(), A0)
             )
     end,
-    A1 = case (not al_truthy(LibP)) of
+    DaemonObjP = case (not al_truthy(LibP)) of
+        true ->
+            case (not (Cmod =:= nil orelse Cmod =:= [])) of
+                true ->
+                    case al_truthy(xa_air_rt_in_list_p("xa-daemon-prefix", xa_cmod_xcmfunord(Cmod))) of
+                        true ->
+                            xa_air_rt_in_list_p("xa-daemon-compile", xa_cmod_xcmfunord(Cmod));
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end,
+    A1b = case al_truthy(DaemonObjP) of
         true -> A1a;
+        false -> al_cons(["rt_w1s_compile_run_p" | "rt_lib_stop_threads_nopar"], A1a)
+    end,
+    A1 = case (not al_truthy(LibP)) of
+        true -> A1b;
         false ->
             xa_append_fast(
                 [
-                    ["rt_w1s_compile_run_p" | "rt_lib_stop_threads_nopar"],
-                    ["rt_w1s_helper_spawn" | "rt_lib_stop_threads_nopar"],
                     ["rt_w1s_env_flag1" | "rt_lib_stop_threads_nopar"],
                     ["rt_w1s_env_old_va_cap" | "rt_lib_stop_threads_nopar"]
                 ],
-                A1a
+                A1b
             )
     end,
     I64ErrP = case xa_air_rt_in_list_p("rt_err_i64_val", URefs) of

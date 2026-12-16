@@ -762,6 +762,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       return xa_append_fast(
         sexp(
           al_cons("rt_sb_unlock_locks", "rt_sb_unlock_locks_nopar"),
+          al_cons("rt_w1s_acr_arena_unspill", "rt_lib_stop_threads_nopar"),
           al_cons("rt_w2p_poa_drop", "rt_lib_stop_threads_nopar"),
           al_cons("rt_w2p_sbin_drop", "rt_w1s_los_drop"),
           al_cons("rt_w2p_sbin_release_all_tc", "rt_w1s_los_release_all_tc"),
@@ -782,7 +783,25 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       return al_cons(al_cons("rt_apply_list", "rt_apply_list_plain"), a1);
     }
   }();
-  const auto a3 = al_if(al_truthy(daemon_p), [&]() { return a2; }, [&]() { return al_cons(al_cons("rt_cli_run_comp_daemon", "rt_cli_no_comp_daemon"), al_cons(al_cons("rt_w1s_helper_spawn", "rt_lib_stop_threads_nopar"), al_cons(al_cons("rt_w1s_compile_run_p", "rt_lib_stop_threads_nopar"), al_cons(al_cons("rt_w1s_helper_reap", "rt_pal_futex_table_destroy"), a2)))); });
+  const auto a3 = [&]() -> AlVal {
+    if (al_truthy(daemon_p)) {
+      return a2;
+    } else {
+      return xa_append_fast(
+        sexp(
+          al_cons("rt_cli_run_comp_daemon", "rt_cli_no_comp_daemon"),
+          al_cons("rt_w1s_helper_spawn", "rt_lib_stop_threads_nopar"),
+          al_cons("rt_w1s_compile_run_p", "rt_lib_stop_threads_nopar"),
+          al_cons("rt_w1s_helper_reap", "rt_pal_futex_table_destroy"),
+          al_cons("rt_w1s_prefault_nursery", "rt_freeze_noop"),
+          al_cons("rt_w1s_prefault_init", "rt_aot_jit_unwind"),
+          al_cons("rt_w1s_nursery_grow_pf", "rt_aot_jit_unwind"),
+          al_cons("rt_w1s_exit_detach", "rt_freeze_noop")
+        ),
+        a2
+      );
+    }
+  }();
   const auto a3b = al_if(((!al_is_null(cmod)) && al_is_null(xa_cmod_xcmprof(cmod))), [&]() { return al_cons(al_cons("rt_print_profile", "rt_print_profile_empty"), a3); }, [&]() { return a3; });
   const auto a3c = al_if(al_truthy(clo_p), [&]() { return a3b; }, [&]() { return al_cons(al_cons("rt_err_arity_clo", "rt_err_arity"), a3b); });
   const auto a3c1 = [&]() -> AlVal {
@@ -1010,7 +1029,13 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       xa_air_rt_nonjit_sb_alts(),
       sexp(
         al_cons("rt_ffi_sb_cap_val", "rt_err_type"),
-        al_cons("rt_ffi_sb_cap_i64", "rt_err_type")
+        al_cons("rt_ffi_sb_cap_i64", "rt_err_type"),
+        al_cons("rt_w1s_helper_spawn", "rt_lib_stop_threads_nopar"),
+        al_cons("rt_w1s_helper_reap", "rt_aot_jit_unwind"),
+        al_cons("rt_w1s_prefault_nursery", "rt_freeze_noop"),
+        al_cons("rt_w1s_prefault_init", "rt_aot_jit_unwind"),
+        al_cons("rt_w1s_nursery_grow_pf", "rt_aot_jit_unwind"),
+        al_cons("rt_w1s_exit_detach", "rt_freeze_noop")
       )
     )
   ));
@@ -1030,18 +1055,33 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       );
     }
   }();
+  const auto daemon_obj_p = al_and(
+    (!al_truthy(lib_p)),
+    [&]() -> AlVal {
+      return al_and(
+        (!al_is_null(cmod)),
+        [&]() -> AlVal {
+          return al_and(
+            xa_air_rt_in_list_p("xa-daemon-prefix", xa_cmod_xcmfunord(cmod)),
+            [&]() -> AlVal {
+              return xa_air_rt_in_list_p("xa-daemon-compile", xa_cmod_xcmfunord(cmod));
+            }
+          );
+        }
+      );
+    }
+  );
+  const auto a1b = al_if(al_truthy(daemon_obj_p), [&]() { return a1a; }, [&]() { return al_cons(al_cons("rt_w1s_compile_run_p", "rt_lib_stop_threads_nopar"), a1a); });
   const auto a1 = [&]() -> AlVal {
     if (!al_truthy(lib_p)) {
-      return a1a;
+      return a1b;
     } else {
       return xa_append_fast(
         sexp(
-          al_cons("rt_w1s_compile_run_p", "rt_lib_stop_threads_nopar"),
-          al_cons("rt_w1s_helper_spawn", "rt_lib_stop_threads_nopar"),
           al_cons("rt_w1s_env_flag1", "rt_lib_stop_threads_nopar"),
           al_cons("rt_w1s_env_old_va_cap", "rt_lib_stop_threads_nopar")
         ),
-        a1a
+        a1b
       );
     }
   }();

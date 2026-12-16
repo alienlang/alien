@@ -199,6 +199,7 @@
                a0
                (xa-append-fast
                  '(("rt_sb_unlock_locks" . "rt_sb_unlock_locks_nopar")
+                   ("rt_w1s_acr_arena_unspill" . "rt_lib_stop_threads_nopar")
                    ("rt_w2p_poa_drop" . "rt_lib_stop_threads_nopar")
                    ("rt_w2p_sbin_drop" . "rt_w1s_los_drop")
                    ("rt_w2p_sbin_release_all_tc" . "rt_w1s_los_release_all_tc")
@@ -210,10 +211,16 @@
                (t (cons '("rt_apply_list" . "rt_apply_list_plain") a1))))
          (a3 (if daemon-p
                a2
-               (cons '("rt_cli_run_comp_daemon" . "rt_cli_no_comp_daemon")
-                 (cons '("rt_w1s_helper_spawn" . "rt_lib_stop_threads_nopar")
-                   (cons '("rt_w1s_compile_run_p" . "rt_lib_stop_threads_nopar")
-                     (cons '("rt_w1s_helper_reap" . "rt_pal_futex_table_destroy") a2))))))
+               (xa-append-fast
+                 '(("rt_cli_run_comp_daemon" . "rt_cli_no_comp_daemon")
+                   ("rt_w1s_helper_spawn" . "rt_lib_stop_threads_nopar")
+                   ("rt_w1s_compile_run_p" . "rt_lib_stop_threads_nopar")
+                   ("rt_w1s_helper_reap" . "rt_pal_futex_table_destroy")
+                   ("rt_w1s_prefault_nursery" . "rt_freeze_noop")
+                   ("rt_w1s_prefault_init" . "rt_aot_jit_unwind")
+                   ("rt_w1s_nursery_grow_pf" . "rt_aot_jit_unwind")
+                   ("rt_w1s_exit_detach" . "rt_freeze_noop"))
+                 a2)))
          (a3b (if (and (not (null cmod)) (null (xa-cmod-xcmprof cmod)))
                 (cons '("rt_print_profile" . "rt_print_profile_empty") a3) a3))
          (a3c (if clo-p a3b (cons '("rt_err_arity_clo" . "rt_err_arity") a3b)))
@@ -339,7 +346,13 @@
                (xa-append-fast (xa-air-rt-standalone-jit-alts)
                  (xa-append-fast (xa-air-rt-nonjit-sb-alts)
                    '(("rt_ffi_sb_cap_val" . "rt_err_type")
-                     ("rt_ffi_sb_cap_i64" . "rt_err_type"))))))
+                     ("rt_ffi_sb_cap_i64" . "rt_err_type")
+                     ("rt_w1s_helper_spawn" . "rt_lib_stop_threads_nopar")
+                     ("rt_w1s_helper_reap" . "rt_aot_jit_unwind")
+                     ("rt_w1s_prefault_nursery" . "rt_freeze_noop")
+                     ("rt_w1s_prefault_init" . "rt_aot_jit_unwind")
+                     ("rt_w1s_nursery_grow_pf" . "rt_aot_jit_unwind")
+                     ("rt_w1s_exit_detach" . "rt_freeze_noop"))))))
          (a1a (if par-p a0
                 (xa-append-fast
                   '(("rt_w2p_poa_drop" . "rt_lib_stop_threads_nopar")
@@ -348,13 +361,15 @@
                     ("rt_w1s_gc_scan_major_loop_sbin" . "rt_w1s_gc_scan_major_loop_sbin_diet")
                     ("rt_w2p_sym_young_clear" . "rt_lib_stop_threads_nopar"))
                   (xa-append-fast (xa-air-rt-compact-nopar-alts) a0))))
-         (a1 (if (not lib-p) a1a
+         (daemon-obj-p (and (not lib-p) (not (null cmod))
+                            (xa-air-rt-in-list-p "xa-daemon-prefix" (xa-cmod-xcmfunord cmod))
+                            (xa-air-rt-in-list-p "xa-daemon-compile" (xa-cmod-xcmfunord cmod))))
+         (a1b (if daemon-obj-p a1a (cons '("rt_w1s_compile_run_p" . "rt_lib_stop_threads_nopar") a1a)))
+         (a1 (if (not lib-p) a1b
                (xa-append-fast
-                 '(("rt_w1s_compile_run_p" . "rt_lib_stop_threads_nopar")
-                   ("rt_w1s_helper_spawn" . "rt_lib_stop_threads_nopar")
-                   ("rt_w1s_env_flag1" . "rt_lib_stop_threads_nopar")
+                 '(("rt_w1s_env_flag1" . "rt_lib_stop_threads_nopar")
                    ("rt_w1s_env_old_va_cap" . "rt_lib_stop_threads_nopar"))
-                 a1a)))
+                 a1b)))
          (i64-err-p (or (xa-air-rt-in-list-p "rt_err_i64_val" u-refs) (xa-air-rt-in-list-p "rt_err_i64_val" extra-roots)))
          (a2 (if clo-p a1 (cons '("rt_err_arity_clo" . "rt_err_arity") a1)))
          (a2a (if i64-err-p a2 (cons '("rt_err_i64_msg" . "rt_err_type") a2)))

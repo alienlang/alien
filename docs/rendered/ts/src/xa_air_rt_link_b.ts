@@ -487,6 +487,7 @@ export function xaAirRtCompactElfAltsExt(uRefs: unknown, uAll: unknown, extraRoo
       : xaAppendFast(
         [
           cons("rt_sb_unlock_locks", "rt_sb_unlock_locks_nopar"),
+          cons("rt_w1s_acr_arena_unspill", "rt_lib_stop_threads_nopar"),
           cons("rt_w2p_poa_drop", "rt_lib_stop_threads_nopar"),
           cons("rt_w2p_sbin_drop", "rt_w1s_los_drop"),
           cons("rt_w2p_sbin_release_all_tc", "rt_w1s_los_release_all_tc"),
@@ -501,15 +502,18 @@ export function xaAirRtCompactElfAltsExt(uRefs: unknown, uAll: unknown, extraRoo
   const a3 = (
     al_truthy(daemonP)
       ? a2
-      : cons(
-        cons("rt_cli_run_comp_daemon", "rt_cli_no_comp_daemon"),
-        cons(
+      : xaAppendFast(
+        [
+          cons("rt_cli_run_comp_daemon", "rt_cli_no_comp_daemon"),
           cons("rt_w1s_helper_spawn", "rt_lib_stop_threads_nopar"),
-          cons(
-            cons("rt_w1s_compile_run_p", "rt_lib_stop_threads_nopar"),
-            cons(cons("rt_w1s_helper_reap", "rt_pal_futex_table_destroy"), a2)
-          )
-        )
+          cons("rt_w1s_compile_run_p", "rt_lib_stop_threads_nopar"),
+          cons("rt_w1s_helper_reap", "rt_pal_futex_table_destroy"),
+          cons("rt_w1s_prefault_nursery", "rt_freeze_noop"),
+          cons("rt_w1s_prefault_init", "rt_aot_jit_unwind"),
+          cons("rt_w1s_nursery_grow_pf", "rt_aot_jit_unwind"),
+          cons("rt_w1s_exit_detach", "rt_freeze_noop")
+        ],
+        a2
       )
   );
   const a3b = (
@@ -772,7 +776,16 @@ export function xaAirRtCompactObjAltsExt(uRefs: unknown, extraRoots: unknown, li
       xaAirRtStandaloneJitAlts(),
       xaAppendFast(
         xaAirRtNonjitSbAlts(),
-        [cons("rt_ffi_sb_cap_val", "rt_err_type"), cons("rt_ffi_sb_cap_i64", "rt_err_type")]
+        [
+          cons("rt_ffi_sb_cap_val", "rt_err_type"),
+          cons("rt_ffi_sb_cap_i64", "rt_err_type"),
+          cons("rt_w1s_helper_spawn", "rt_lib_stop_threads_nopar"),
+          cons("rt_w1s_helper_reap", "rt_aot_jit_unwind"),
+          cons("rt_w1s_prefault_nursery", "rt_freeze_noop"),
+          cons("rt_w1s_prefault_init", "rt_aot_jit_unwind"),
+          cons("rt_w1s_nursery_grow_pf", "rt_aot_jit_unwind"),
+          cons("rt_w1s_exit_detach", "rt_freeze_noop")
+        ]
       )
     )
   );
@@ -790,17 +803,33 @@ export function xaAirRtCompactObjAltsExt(uRefs: unknown, extraRoots: unknown, li
         xaAppendFast(xaAirRtCompactNoparAlts(), a0)
       )
   );
+  const daemonObjP = (
+    (!al_truthy(libP))
+      ? (
+        (!(cmod === null))
+          ? (
+            al_truthy(xaAirRtInListP("xa-daemon-prefix", xaCmodXcmfunord(cmod)))
+              ? xaAirRtInListP("xa-daemon-compile", xaCmodXcmfunord(cmod))
+              : null
+          )
+          : null
+      )
+      : null
+  );
+  const a1b = (
+    al_truthy(daemonObjP)
+      ? a1a
+      : cons(cons("rt_w1s_compile_run_p", "rt_lib_stop_threads_nopar"), a1a)
+  );
   const a1 = (
     (!al_truthy(libP))
-      ? a1a
+      ? a1b
       : xaAppendFast(
         [
-          cons("rt_w1s_compile_run_p", "rt_lib_stop_threads_nopar"),
-          cons("rt_w1s_helper_spawn", "rt_lib_stop_threads_nopar"),
           cons("rt_w1s_env_flag1", "rt_lib_stop_threads_nopar"),
           cons("rt_w1s_env_old_va_cap", "rt_lib_stop_threads_nopar")
         ],
-        a1a
+        a1b
       )
   );
   const i64ErrP = al_or(
