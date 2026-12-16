@@ -2222,7 +2222,7 @@ function xaAirRtPalSyncNetStackAndYield(): unknown {
             ],
             [
               sym("if"),
-              [sym("and"), [sym("u>"), sym("top"), sym("sz")], [sym("u>="), sym("sz"), 32768n]],
+              [sym("and"), [sym("u>"), sym("top"), sym("sz")], [sym("u>="), sym("sz"), 16384n]],
               [sym("ret"), [sym("+"), [sym("-"), sym("top"), sym("sz")], [sym("shr"), sym("sz"), 1n]]]
             ],
             [sym("ret"), [sym("-"), [sym("fp-get")], 524288n]]
@@ -2293,7 +2293,7 @@ function xaAirRtPalSyncNetStackAndYield(): unknown {
                     [sym("if"), [sym("u>="), sym("sz"), 131072n], [sym("ret"), [sym("+"), sym("base"), 65536n]]],
                     [
                       sym("if"),
-                      [sym("u>="), sym("sz"), 32768n],
+                      [sym("u>="), sym("sz"), 16384n],
                       [sym("ret"), [sym("+"), sym("base"), [sym("shr"), sym("sz"), 1n]]]
                     ]
                   ]
@@ -2341,7 +2341,7 @@ function xaAirRtPalSyncNetStackAndYield(): unknown {
                       [[sym("slim"), sym("i64"), [sym("and"), [sym("load"), sym("i64"), sym("rlim"), 0n], -4096n]]],
                       [
                         sym("if"),
-                        [sym("and"), [sym("u>="), sym("slim"), 32768n], [sym("u<="), sym("slim"), 67108864n]],
+                        [sym("and"), [sym("u>="), sym("slim"), 16384n], [sym("u<="), sym("slim"), 67108864n]],
                         [
                           sym("let"),
                           [
@@ -2451,7 +2451,7 @@ function xaAirRtPalSyncNetStackAndYield(): unknown {
                               [sym("if"), [sym("u>="), sym("sz"), 131072n], [sym("ret"), [sym("+"), sym("base"), 65536n]]],
                               [
                                 sym("if"),
-                                [sym("u>="), sym("sz"), 32768n],
+                                [sym("u>="), sym("sz"), 16384n],
                                 [sym("ret"), [sym("+"), sym("base"), [sym("shr"), sym("sz"), 1n]]]
                               ]
                             ]

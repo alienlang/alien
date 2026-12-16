@@ -429,7 +429,7 @@
                 (call-void "rt_lib_set_init_err" (+ (- (val->i64 (data "rt_d_lib_init_fail")) 2) 16))
                 (ret -1))))
           ;; Step 2: Run xa_init_program + rt_freeze_const_globals on a temporary TC under a catch frame.
-          ;; A caller stack rt_pal_stack_limit_raw rejects (-1: < 32 KiB, sigaltstack, fiber) or a failed TC mmap is
+          ;; A caller stack rt_pal_stack_limit_raw rejects (-1: < 16 KiB, sigaltstack, fiber) or a failed TC mmap is
           ;; specific to this call: report it and return -4 so rt_lib_ensure_init stays retryable (state 0).
           (let ((itc i64 (call "rt_lib_alloc_tc_raw" 1)))
             (if (== itc 0)
