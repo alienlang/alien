@@ -978,28 +978,42 @@
     st
     (absorb-phase1-extra cfg (absorb-compiles cfg st res ids rep) res ids (fx+ rep 1))))
 
-;; Absorbs completed stage2_self repetitions 1..max-rep via absorb-compiles.
-(def- absorb-stage2-reps ((cfg any) (st any) (res any) (rep i64) (max-rep i64)) -> any (!fs-ro !try)
-  (if (fx> rep max-rep)
-    st
-    (absorb-stage2-reps cfg (absorb-compiles cfg st res (list "stage2_self") rep) res (fx+ rep 1) max-rep)))
+;; Formats integer list xs as comma-separated values (e.g. "927712, 935020, 1129596").
+(def- fmt-int-csv ((xs (list i64)) (acc str)) -> str
+  (if (null xs)
+    acc
+    (fmt-int-csv (cdr xs) (cat acc (if (equal acc "") "" ", ") (str (car xs))))))
 
-;; Dedicated stage2_self phase (v3.0.6): quiet 3-core batch with automatic solo re-confirm on FAIL or
-;; IMPROVED beyond RSS floor (strict solo directly under --ratchet/--baseline/unbudgeted/low-RAM/<3 cores).
-;; Records "stage2 RSS: <3-core|solo-confirm|solo>" in report notes and guarantees stop-err is recorded once.
+;; Dedicated stage2_self phase (v3.0.7): quiet 3-core batch with automatic adaptive 3->5 solo re-confirm on FAIL,
+;; IMPROVED beyond RSS floor, or >10% 3-core RSS spread (strict adaptive 3->5 solo directly under --ratchet,
+;; --baseline, --stage2-solo, unbudgeted, low-RAM, or <3 cores).
+;; Records "stage2 RSS: <mode> (reps: ... KiB[; prior 3-core: ... KiB])" in report notes and guarantees stop-err once.
 (def- run-and-absorb-stage2 ((cfg any) (st any)) -> any (!io !fs-ro !fs !exec !actors !try)
   (let* ((n-in (len (get st "errors")))
          (sr (pgm/run-stage2-phase cfg st))
          (st0 (at sr 0))
-         (st1 (absorb-stage2-reps cfg st0 (at sr 1) 1 (at sr 2)))
+         (st1 (pgm/absorb-stage2-reps cfg st0 (at sr 1) 1 (at sr 2)))
          (serr (at sr 3))
          (mode (at sr 4))
+         (prior (at sr 5))
          (st2 (if (and (not (equal serr "")) (fx= (len (get st1 "errors")) n-in))
                 (pgm/add-err st1 serr)
                 st1)))
     (if (equal mode "")
       st2
-      (put (put st2 "stage2-mode" mode) "notes" (cons (cat "stage2 RSS: " mode) (get st2 "notes"))))))
+      (let* ((raw-rs (get (get st2 "samples") "mem.stage2_self.max_rss_kb"))
+             (rs (if (pairp raw-rs) (reverse raw-rs) nil))
+             (short-n (and (pairp rs) (fx< (len rs) 3)))
+             (wide (and (pairp rs) (fx>= (len rs) 3) (not (pgm/rss-spread-within-p rs 21 20))))
+             (prior-s (if (pairp prior) (cat "; prior 3-core: " (fmt-int-csv prior "") " KiB") ""))
+             (why-s (cond (short-n "; <3 reps, ratchet blocked")
+                          (wide "; >5% spread, ratchet blocked")
+                          (t "")))
+             (rep-s (if (pairp rs)
+                      (cat " (reps: " (fmt-int-csv rs "") " KiB" prior-s why-s ")")
+                      (cat " (reps: none" prior-s ")"))))
+        (put (put st2 "stage2-mode" mode) "notes"
+             (cons (cat "stage2 RSS: " mode rep-s) (get st2 "notes")))))))
 
 ;; Checks maxrss helper build status when any RSS-tracked compile is selected.
 (def- rss-helper-status ((cfg any) (st any)) -> any
@@ -1176,6 +1190,14 @@
     ((funcall pred (str (car ks))) (filter-keys-by (cdr ks) pred (cons (str (car ks)) acc)))
     (t (filter-keys-by (cdr ks) pred acc))))
 
+;; Blocks ratcheting/seeding mem.stage2_self.max_rss_kb unless >= 3 reps were collected and all agree within 5%
+;; (max * 20 <= min * 21), preventing bimodal stage2_self RSS readings from ever tightening or seeding a budget.
+(def- stage2-no-ratchet-ids ((sm any)) -> (list str)
+  (let ((xs (if (mapp sm) (get sm "mem.stage2_self.max_rss_kb") nil)))
+    (if (and (pairp xs) (not (and (fx>= (len xs) 3) (pgm/rss-spread-within-p xs 21 20))))
+      (list "mem.stage2_self.max_rss_kb")
+      nil)))
+
 ;; Evaluates verdict rows from samples sm.
 (def- evaluate-rows ((cfg any) (b any) (sm any) (base-m any)) -> (list any)
   (let* ((ks (map-keys sm))
@@ -1183,7 +1205,8 @@
                     "quiet-ok" (get cfg "quiet")
                     "baseline" base-m
                     "once-wall-ids" (filter-keys-by ks pgc/once-wall-p nil)
-                    "warn-only-wall-ids" (filter-keys-by ks pgc/warn-only-wall-p nil))))
+                    "warn-only-wall-ids" (filter-keys-by ks pgc/warn-only-wall-p nil)
+                    "no-ratchet-ids" (stage2-no-ratchet-ids sm))))
     (pgv/build-rows b (get cfg "prof") sm opts)))
 
 ;; Confirms non-warn-only wall regressions when perf is off on quiet cores with < 3 samples (fixes Bug B).
@@ -1236,7 +1259,10 @@
                       (let* ((prov0 (pgr/collect-provenance (get cfg "root") (get cfg "compiler")
                                                             (get cfg "host") argv exp-n (len rows)))
                              (s2m (if (stringp (get st "stage2-mode")) (get st "stage2-mode") ""))
-                             (prov (if (equal s2m "") prov0 (put prov0 "stage2_rss_mode" s2m))))
+                             (prov1 (if (equal s2m "") prov0 (put prov0 "stage2_rss_mode" s2m)))
+                             (prov (if (has (get st "samples") "mem.stage2_self.max_rss_kb")
+                                     (put prov1 "stage2_rss_ratchet_ok" (null (stage2-no-ratchet-ids (get st "samples"))))
+                                     prov1)))
                         (sh/write-atomic (get o "json-out")
                                          (pgr/report-json-v2 prov (get cfg "mode") (get cfg "perf")
                                                              status errs rows pgc/app-row-p)
@@ -1332,7 +1358,10 @@
                       (let* ((prov0 (pgr/collect-provenance (get cfg "root") (get cfg "compiler")
                                                             (get cfg "host") argv (len exp) (len rows)))
                              (s2m (if (stringp (get st5 "stage2-mode")) (get st5 "stage2-mode") ""))
-                             (prov (if (equal s2m "") prov0 (put prov0 "stage2_rss_mode" s2m))))
+                             (prov1 (if (equal s2m "") prov0 (put prov0 "stage2_rss_mode" s2m)))
+                             (prov (if (has (get st5 "samples") "mem.stage2_self.max_rss_kb")
+                                     (put prov1 "stage2_rss_ratchet_ok" (null (stage2-no-ratchet-ids (get st5 "samples"))))
+                                     prov1)))
                         (sh/write-atomic jo
                                          (pgr/report-json-v2 prov (get cfg "mode") (get cfg "perf")
                                                              pre-status errs5 rows pgc/app-row-p)
@@ -1340,8 +1369,10 @@
          (st5b (if wrote-pre st5 (pgm/add-err st5 (cat "cannot write --json-out " jo))))
          (pre-rc (cond ((pairp (get st5b "errors")) 2) ((fx> nf5 0) 1) (t 0)))
          (warn-ids (filter-keys-by (map-keys (get st5b "samples")) pgc/warn-only-wall-p nil))
+         (no-rat-ids (stage2-no-ratchet-ids (get st5b "samples")))
          (rrc (pgv/maybe-ratchet (get o "ratchet") bpath (get cfg "host") (get cfg "reps") pre-rc
-                                 (get st5b "errors") rows ks kh (get cfg "perf") (get cfg "quiet") warn-ids))
+                                 (get st5b "errors") rows ks kh (get cfg "perf") (get cfg "quiet")
+                                 warn-ids no-rat-ids))
          (st6 (if (fx= rrc 2) (pgm/add-err st5b "ratchet failed") st5b))
          (rc (finish cfg b1 o st6 rows t0 (len exp) argv (and wrote-pre (not (fx= rrc 2))))))
     (if (fx> rrc rc) rrc rc)))
