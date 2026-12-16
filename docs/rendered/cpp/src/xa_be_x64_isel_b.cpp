@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 101 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 103 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -1118,6 +1118,52 @@ inline std::string al_string_downcase(std::string s) {
   }
 }
 
+/// True iff any interval in `ivs` written inside `(lo, hi]` targets a physical `(gc-slot k)` with `k in [k-roots, n-gc)`
+/// that is NOT in `live-m`. Used to skip `xa-be-x64-imm-vid-map` when no loop header can possibly have a dead written GC slot.
+// local
+[[nodiscard]] bool xa_be_x64_any_dead_gc_wr_p(auto ivs, int64_t lo, int64_t hi, auto loc_map, auto live_m, int64_t k_roots, int64_t n_gc) {
+  if (al_is_null(ivs)) {
+    return false;
+  } else {
+    const auto iv = al_head(ivs);
+    const auto s = al_at_c<2>(iv);
+    if ((s > lo) && (s <= hi)) {
+      const auto loc = al_get(loc_map, al_at_c<0>(iv));
+      if (al_truthy(xa_air_ra_gc_slot_p(loc)) &&
+        al_truthy([&]() -> AlVal {
+          const auto k = al_nth(int64_t{1}, loc);
+          return ((k >= k_roots) && (k < n_gc) && (!(al_has(live_m, k))));
+        }())) {
+        return true;
+      } else {
+        return xa_be_x64_any_dead_gc_wr_p(al_tail(ivs), lo, hi, loc_map, live_m, k_roots, n_gc);
+      }
+    } else {
+      return xa_be_x64_any_dead_gc_wr_p(al_tail(ivs), lo, hi, loc_map, live_m, k_roots, n_gc);
+    }
+  }
+}
+
+/// True iff at least one qualifying loop header in `lhs` has a dead written GC slot candidate before immediate filtering.
+// local
+[[nodiscard]] bool xa_be_x64_scrub_lhs_need_imm_p(auto lhs, auto ivs, auto loc_map, auto vmap, int64_t k_roots, int64_t n_gc) {
+  if (al_is_null(lhs)) {
+    return false;
+  } else {
+    const auto ent = al_head(lhs);
+    const auto t_pos = al_nth(int64_t{1}, ent);
+    const auto loop_end = al_nth(int64_t{2}, ent);
+    const auto dblk = al_nth(int64_t{3}, ent);
+    const auto live0 = xa_be_x64_live_gc_at_ivs(ivs, t_pos, loc_map, AlMap{});
+    const auto live1 = xa_be_x64_live_gc_bparams(xa_air_blk_params(dblk), vmap, loc_map, live0);
+    if (xa_be_x64_any_dead_gc_wr_p(ivs, t_pos, loop_end, loc_map, live1, k_roots, n_gc)) {
+      return true;
+    } else {
+      return xa_be_x64_scrub_lhs_need_imm_p(al_tail(lhs), ivs, loc_map, vmap, k_roots, n_gc);
+    }
+  }
+}
+
 /// Precompute `dst-bid -> slocs` once per function (computing `imm-m` & `nonimm-m` at most once instead of per edge).
 [[nodiscard]] AlVal xa_be_x64_backedge_scrub_map(auto air_fn, auto ctx) {
   const auto fr = al_at_c<4>(ctx);
@@ -1153,9 +1199,13 @@ inline std::string al_string_downcase(std::string s) {
         const auto ivs = xa_air_ra_ivinfo_ivs(ivinfo);
         const auto loc_map = al_at_c<2>(ctx);
         const auto vmap = al_at_c<3>(ctx);
-        const auto imm_m = xa_be_x64_imm_vid_map(air_fn, vmap);
-        const auto nonimm_m = xa_be_x64_nonimm_gc_slots(ivs, loc_map, imm_m, AlMap{});
-        return xa_be_x64_scrub_lh_fill(lhs, ivs, loc_map, vmap, nonimm_m, k_roots, n_gc, AlMap{});
+        if (!(xa_be_x64_scrub_lhs_need_imm_p(lhs, ivs, loc_map, vmap, k_roots, n_gc))) {
+          return AlMap{};
+        } else {
+          const auto imm_m = xa_be_x64_imm_vid_map(air_fn, vmap);
+          const auto nonimm_m = xa_be_x64_nonimm_gc_slots(ivs, loc_map, imm_m, AlMap{});
+          return xa_be_x64_scrub_lh_fill(lhs, ivs, loc_map, vmap, nonimm_m, k_roots, n_gc, AlMap{});
+        }
       }
     }
   }
