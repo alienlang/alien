@@ -1763,50 +1763,19 @@ function xaAirLPadValsLoop(vns, targetN, st, acc) {
 /** Map a canonical lowercase type annotation name (e.g. `i64`, `str`, `fn`) to its AIR runtime guard kind. */
 function xaAirLGuardKindSym(s) {
   const low = stringDowncase(s);
-  if ((al_equal(low, "i64") || al_equal(low, "fixnum") || al_equal(low, "fix"))) {
-    return "fix";
-  } else if ((al_equal(low, "int") || al_equal(low, "integer"))) {
-    return "int";
-  } else if ((al_equal(low, "num") || al_equal(low, "number"))) {
-    return "number";
-  } else if ((al_equal(low, "str") || al_equal(low, "string"))) {
-    return "string";
-  } else if ((al_equal(low, "sym") || al_equal(low, "symbol"))) {
-    return "symbol";
-  } else if ((al_equal(low, "vec") || al_equal(low, "vector"))) {
-    return "vec";
-  } else if (al_equal(low, "map")) {
-    return "map";
-  } else if (al_equal(low, "pair")) {
-    return "pair";
-  } else if (al_equal(low, "list")) {
-    return "list";
-  } else if ((al_equal(low, "f64") || al_equal(low, "float"))) {
-    return "f64";
-  } else if (al_equal(low, "pid")) {
-    return "pid";
-  } else if (al_equal(low, "slice")) {
-    return "slice";
-  } else if (al_equal(low, "strbuf")) {
-    return "strbuf";
-  } else if ((al_equal(low, "ext-bytes") || al_equal(low, "mut-bytes"))) {
-    return low;
-  } else if ((al_equal(low, "closure") || al_equal(low, "fn") || al_equal(low, "function"))) {
-    return "closure";
-  } else if ((al_equal(low, "f64-vec") ||
-    al_equal(low, "i64-vec") ||
-    al_equal(low, "f32-vec") ||
-    al_equal(low, "i32-vec") ||
-    al_equal(low, "u8-vec") ||
-    al_equal(low, "bigint") ||
-    al_equal(low, "future") ||
-    al_equal(low, "cell") ||
-    al_equal(low, "hnode") ||
-    al_equal(low, "raw-f64-struct") ||
-    al_equal(low, "raw-i64-struct"))) {
+  if (al_truthy(xaSetHas(
+    low,
+    " map pair list pid slice strbuf ext-bytes mut-bytes f64-vec i64-vec f32-vec i32-vec u8-vec bigint future cell hnode raw-f64-struct raw-i64-struct int number string symbol vec f64 closure fix "
+  ))) {
     return low;
   } else {
-    return null;
+    const tbl = " i64:fix fixnum:fix integer:int num:number str:string sym:symbol vector:vec float:f64 fn:closure function:closure ";
+    const p0 = xaKvPos(low, tbl);
+    if ((p0 < 0n)) {
+      return null;
+    } else {
+      return al_sub(tbl, p0, stringFind(tbl, " ", p0));
+    }
   }
 }
 

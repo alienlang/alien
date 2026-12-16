@@ -1724,14 +1724,10 @@ fn xat_r2_tc_overlap_check(root: Val) -> Val {
     let air_s = (if al_truthy(&(xat_stat_exists(air_p))) { read_file(air_p) } else { "" });
     if (air_s.len() == 0) {
         None
-    } else if (!(al_truthy(&(xat_contains(air_s, "\"ext-bytes-owner-id\""))) &&
-        al_truthy(&(xat_contains(air_s, "(73728 nil)"))) &&
-        al_truthy(&(xat_contains(air_s, "\"ext-bytes-tab-ptr\""))) &&
-        al_truthy(&(xat_contains(air_s, "(73736 nil)"))) &&
-        al_truthy(&(xat_contains(air_s, "\"ext-bytes-tab-cap\""))) &&
-        al_truthy(&(xat_contains(air_s, "(73744 nil)"))) &&
-        al_truthy(&(xat_contains(air_s, "\"ext-bytes-live-cnt\""))) &&
-        al_truthy(&(xat_contains(air_s, "(73752 nil)"))))) {
+    } else if (!(al_truthy(&(xat_contains(air_s, "ext-bytes-owner-id:73728 "))) &&
+        al_truthy(&(xat_contains(air_s, "ext-bytes-tab-ptr:73736 "))) &&
+        al_truthy(&(xat_contains(air_s, "ext-bytes-tab-cap:73744 "))) &&
+        al_truthy(&(xat_contains(air_s, "ext-bytes-live-cnt:73752 "))))) {
         "src/xa_air.aln: missing ext-bytes TC+73728..73759 named slot definitions"
     } else {
         xat_r2_kind64_loop(root, vec![

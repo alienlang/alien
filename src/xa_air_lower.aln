@@ -681,28 +681,11 @@
 ;; Map a canonical lowercase type annotation name (e.g. `i64`, `str`, `fn`) to its AIR runtime guard kind.
 (def xa-air-l-guard-kind-sym (s)
   (let ((low (string-downcase s)))
-    (cond
-      ((or (equal low "i64") (equal low "fixnum") (equal low "fix")) "fix")
-      ((or (equal low "int") (equal low "integer")) "int")
-      ((or (equal low "num") (equal low "number")) "number")
-      ((or (equal low "str") (equal low "string")) "string")
-      ((or (equal low "sym") (equal low "symbol")) "symbol")
-      ((or (equal low "vec") (equal low "vector")) "vec")
-      ((equal low "map") "map")
-      ((equal low "pair") "pair")
-      ((equal low "list") "list")
-      ((or (equal low "f64") (equal low "float")) "f64")
-      ((equal low "pid") "pid")
-      ((equal low "slice") "slice")
-      ((equal low "strbuf") "strbuf")
-      ((or (equal low "ext-bytes") (equal low "mut-bytes")) low)
-      ((or (equal low "closure") (equal low "fn") (equal low "function")) "closure")
-      ((or (equal low "f64-vec") (equal low "i64-vec") (equal low "f32-vec")
-           (equal low "i32-vec") (equal low "u8-vec") (equal low "bigint")
-           (equal low "future") (equal low "cell") (equal low "hnode")
-           (equal low "raw-f64-struct") (equal low "raw-i64-struct"))
-       low)
-      (t nil))))
+    (if (xa-set-has low " map pair list pid slice strbuf ext-bytes mut-bytes f64-vec i64-vec f32-vec i32-vec u8-vec bigint future cell hnode raw-f64-struct raw-i64-struct int number string symbol vec f64 closure fix ")
+      low
+      (let* ((tbl " i64:fix fixnum:fix integer:int num:number str:string sym:symbol vector:vec float:f64 fn:closure function:closure ")
+             (p0 (xa-kv-pos low tbl)))
+        (if (fx< p0 0) nil (sub tbl p0 (string-find tbl " " p0)))))))
 
 ;; Extract an AIR guard kind from a parameter or return type annotation (stripping leading `!` and
 ;; handling compound heads).

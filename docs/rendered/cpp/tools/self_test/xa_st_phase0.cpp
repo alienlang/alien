@@ -2526,14 +2526,10 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   const auto air_s = al_if(al_truthy(xat_stat_exists(air_p)), [&]() { return al_read_file(air_p); }, [&]() { return ""; });
   if (al_len(air_s) == int64_t{0}) {
     return nullptr;
-  } else if (!(al_truthy(xat_contains(air_s, "\"ext-bytes-owner-id\"")) &&
-    al_truthy(xat_contains(air_s, "(73728 nil)")) &&
-    al_truthy(xat_contains(air_s, "\"ext-bytes-tab-ptr\"")) &&
-    al_truthy(xat_contains(air_s, "(73736 nil)")) &&
-    al_truthy(xat_contains(air_s, "\"ext-bytes-tab-cap\"")) &&
-    al_truthy(xat_contains(air_s, "(73744 nil)")) &&
-    al_truthy(xat_contains(air_s, "\"ext-bytes-live-cnt\"")) &&
-    al_truthy(xat_contains(air_s, "(73752 nil)")))) {
+  } else if (!(al_truthy(xat_contains(air_s, "ext-bytes-owner-id:73728 ")) &&
+    al_truthy(xat_contains(air_s, "ext-bytes-tab-ptr:73736 ")) &&
+    al_truthy(xat_contains(air_s, "ext-bytes-tab-cap:73744 ")) &&
+    al_truthy(xat_contains(air_s, "ext-bytes-live-cnt:73752 ")))) {
     return "src/xa_air.aln: missing ext-bytes TC+73728..73759 named slot definitions";
   } else {
     return xat_r2_kind64_loop(

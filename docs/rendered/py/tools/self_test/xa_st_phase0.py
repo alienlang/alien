@@ -1520,14 +1520,10 @@ def xat_r2_tc_overlap_check(root):
     air_s = (read_file(air_p) if al_truthy(xat_stat_exists(air_p)) else "")
     if al_num_eq(al_len(air_s), 0):
         return None
-    elif (not (al_truthy(xat_contains(air_s, "\"ext-bytes-owner-id\"")) and
-        al_truthy(xat_contains(air_s, "(73728 nil)")) and
-        al_truthy(xat_contains(air_s, "\"ext-bytes-tab-ptr\"")) and
-        al_truthy(xat_contains(air_s, "(73736 nil)")) and
-        al_truthy(xat_contains(air_s, "\"ext-bytes-tab-cap\"")) and
-        al_truthy(xat_contains(air_s, "(73744 nil)")) and
-        al_truthy(xat_contains(air_s, "\"ext-bytes-live-cnt\"")) and
-        al_truthy(xat_contains(air_s, "(73752 nil)")))):
+    elif (not (al_truthy(xat_contains(air_s, "ext-bytes-owner-id:73728 ")) and
+        al_truthy(xat_contains(air_s, "ext-bytes-tab-ptr:73736 ")) and
+        al_truthy(xat_contains(air_s, "ext-bytes-tab-cap:73744 ")) and
+        al_truthy(xat_contains(air_s, "ext-bytes-live-cnt:73752 ")))):
         return "src/xa_air.aln: missing ext-bytes TC+73728..73759 named slot definitions"
     else:
         return xat_r2_kind64_loop(root, [
