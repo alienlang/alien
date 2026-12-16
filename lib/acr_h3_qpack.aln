@@ -306,40 +306,114 @@
   ;; referenced absolute dynamic entry index (>= 0, < ric).
   (struct QpackSecRef (ric i64) (min-ref i64))
 
-  ;; Internal QPACK dynamic table state with O(1) reverse lookup indexes by-name and by-pair.
+  ;; AVL set of live absolute indices for one (name, value) pair, caching subtree max for O(1) newest lookup
+  ;; and supporting O(log d) insert-max, delete-min, and bounded predecessor queries (qpack-table-find-upto).
+  (data IdxSet
+    (IdxEmpty)
+    (IdxNode (h i64) (val i64) (mx i64) (l IdxSet) (r IdxSet)))
+
+  ;; Height of an IdxSet AVL node (0 for empty).
+  (def- idxs-h ((s IdxSet)) -> i64
+    (match s ((IdxEmpty) 0) ((IdxNode h _ _ _ _) h)))
+
+  ;; Maximum absolute index stored in an IdxSet in O(1), or -1 when empty.
+  (def- idxs-mx ((s IdxSet)) -> i64
+    (match s ((IdxEmpty) -1) ((IdxNode _ _ mx _ _) mx)))
+
+  ;; True when an IdxSet holds no live absolute indices.
+  (def- idxs-empty-p ((s IdxSet)) -> bool
+    (match s ((IdxEmpty) t) (_ nil)))
+
+  ;; Construct an IdxNode from root value v and balanced subtrees l, r.
+  (def- idxs-mk ((v i64) (l IdxSet) (r IdxSet)) -> IdxSet
+    (let ((hl (idxs-h l)) (hr (idxs-h r)) (rm (idxs-mx r)))
+      (IdxNode (fx+ 1 (if (fx> hl hr) hl hr)) v (if (fx>= rm 0) rm v) l r)))
+
+  ;; Rebalance an AVL node whose right subtree is at most 2 taller than left (covers insert-max and delete-min).
+  (def- idxs-bal-r ((v i64) (l IdxSet) (r IdxSet)) -> IdxSet
+    (if (fx<= (fx- (idxs-h r) (idxs-h l)) 1)
+      (idxs-mk v l r)
+      (match r
+        ((IdxEmpty) (idxs-mk v l r))
+        ((IdxNode _ rv _ rl rr)
+         (if (fx<= (idxs-h rl) (idxs-h rr))
+           (idxs-mk rv (idxs-mk v l rl) rr)
+           (match rl
+             ((IdxEmpty) (idxs-mk rv (idxs-mk v l rl) rr))
+             ((IdxNode _ rlv _ rll rlr)
+              (idxs-mk rlv (idxs-mk v l rll) (idxs-mk rv rlr rr)))))))))
+
+  ;; Insert x strictly greater than all keys in s in O(log d) (O(1) on empty).
+  (def- idxs-ins-max ((s IdxSet) (x i64)) -> IdxSet
+    (match s
+      ((IdxEmpty) (IdxNode 1 x x (IdxEmpty) (IdxEmpty)))
+      ((IdxNode _ v _ l r) (idxs-bal-r v l (idxs-ins-max r x)))))
+
+  ;; Delete the minimum key from s when it equals abs in O(log d) (O(1) on singleton).
+  (def- idxs-del-min-eq ((s IdxSet) (abs i64)) -> IdxSet
+    (match s
+      ((IdxEmpty) (IdxEmpty))
+      ((IdxNode _ v _ (IdxEmpty) r) (if (fx= v abs) r s))
+      ((IdxNode _ v _ l r) (idxs-bal-r v (idxs-del-min-eq l abs) r))))
+
+  ;; Largest key <= max-ref in s, or best (-1 initially), in O(log d) worst case and O(1) when mx <= max-ref.
+  (def- idxs-pred ((s IdxSet) (max-ref i64) (best i64)) -> i64
+    (match s
+      ((IdxEmpty) best)
+      ((IdxNode _ v mx l r)
+       (cond
+         ((fx<= mx max-ref) mx)
+         ((fx<= v max-ref) (idxs-pred r max-ref v))
+         (t (idxs-pred l max-ref best))))))
+
+  ;; Internal QPACK dynamic table state with O(1)/O(log d) reverse lookup indexes by-name and by-pair
+  ;; (indexed starts nil so decoder-only tables pay zero map cost; once t, all inserts maintain maps incrementally).
   (struct QpackTableRaw
     (max-cap i64) (peer-max-cap i64) (cap i64) (size i64) (insert-count i64) (dropped-count i64)
     (known-received i64) (max-blocked i64) (entries (map i64 QpackEntry))
     (unacked (map i64 (list QpackSecRef))) (unacked-count i64) (huff huff/HuffTable)
-    (by-name (map str i64)) (by-pair (map str (map str i64))))
+    (by-name (map str i64)) (by-pair (map str (map str IdxSet))) (indexed bool))
 
   ;; Public QPACK dynamic table type alias preserving the 12-argument make-qpacktable and accessor API.
   (type QpackTable QpackTableRaw)
 
-  ;; Populate reverse lookup maps from an initial entries map in ascending abs-idx order.
-  (def- index-entries-loop ((entries (map i64 QpackEntry)) (ks (list i64))
-                            (bn (map str i64)) (bp (map str (map str i64))))
-    -> (pair (map str i64) (map str (map str i64)))
-    (if (null ks)
-      (cons bn bp)
-      (let* ((k (car ks))
-             (e (get entries k))
-             (nm (qpackentry-name e))
-             (vl (qpackentry-value e))
-             (vm (if (has bp nm) (get bp nm) (map))))
-        (index-entries-loop entries (cdr ks) (put bn nm k) (put bp nm (put vm vl k))))))
+  ;; Insert abs (strictly greater than existing live indices) for (name, val) into by-pair.
+  (def- qpack-index-pair ((bp (map str (map str IdxSet))) (name str) (val str) (abs i64))
+    -> (map str (map str IdxSet))
+    (let* ((vm (if (has bp name) (get bp name) (map)))
+           (s0 (if (has vm val) (get vm val) (IdxEmpty))))
+      (put bp name (put vm val (idxs-ins-max s0 abs)))))
 
-  ;; Construct a QpackTable from its 12 public fields, building reverse maps if entries is non-empty.
+  ;; Populate reverse lookup maps across contiguous live range [abs..ic) in ascending order in O(N) (no key sort).
+  (def- qpack-reindex-range ((entries (map i64 QpackEntry)) (abs i64) (ic i64)
+                             (bn (map str i64)) (bp (map str (map str IdxSet)))) -> (pair (map str i64) (map str (map str IdxSet)))
+    (cond
+      ((fx>= abs ic) (cons bn bp))
+      ((not (has entries abs))
+       (qpack-reindex-range entries (fx+ abs 1) ic bn bp))
+      (t
+       (let* ((e (get entries abs))
+              (nm (qpackentry-name e))
+              (vl (qpackentry-value e)))
+         (qpack-reindex-range entries (fx+ abs 1) ic (put bn nm abs) (qpack-index-pair bp nm vl abs))))))
+
+  ;; Construct a QpackTable from its 12 public fields, building reverse maps across [dropped-count..insert-count).
   (def make-qpacktable ((max-cap i64) (peer-max-cap i64) (cap i64) (size i64) (insert-count i64)
                         (dropped-count i64) (known-received i64) (max-blocked i64)
                         (entries (map i64 QpackEntry)) (unacked (map i64 (list QpackSecRef)))
                         (unacked-count i64) (huff huff/HuffTable)) -> QpackTable
-    (if (fx= (len entries) 0)
-      (make-qpacktableraw max-cap peer-max-cap cap size insert-count dropped-count known-received
-        max-blocked entries unacked unacked-count huff (map) (map))
-      (let ((idx (index-entries-loop entries (map-keys entries) (map) (map))))
-        (make-qpacktableraw max-cap peer-max-cap cap size insert-count dropped-count known-received
-          max-blocked entries unacked unacked-count huff (car idx) (cdr idx)))))
+    (cond
+      ((fx= (map-len entries) 0)
+       (make-qpacktableraw max-cap peer-max-cap cap size insert-count dropped-count known-received
+         max-blocked entries unacked unacked-count huff (map) (map) nil))
+      ((and (fx>= dropped-count 0) (fx>= insert-count dropped-count)
+            (fx= (map-len entries) (fx- insert-count dropped-count)))
+       (let ((idx (qpack-reindex-range entries dropped-count insert-count (map) (map))))
+         (make-qpacktableraw max-cap peer-max-cap cap size insert-count dropped-count known-received
+           max-blocked entries unacked unacked-count huff (car idx) (cdr idx) t)))
+      (t
+       (make-qpacktableraw max-cap peer-max-cap cap size insert-count dropped-count known-received
+         max-blocked entries unacked unacked-count huff (map) (map) nil))))
 
   ;; Public field accessors of QpackTable.
   (def qpacktable-max-cap ((t QpackTable)) -> i64 (qpacktableraw-max-cap t))
@@ -400,7 +474,7 @@
               ((fx< max-blocked 0) 0)
               ((fx> max-blocked 1024) 1024)
               (t max-blocked))))
-      (make-qpacktableraw mc mc 0 0 0 0 0 mb (map) (map) 0 (huff/acr-huff-build-table) (map) (map))))
+      (make-qpacktableraw mc mc 0 0 0 0 0 mb (map) (map) 0 (huff/acr-huff-build-table) (map) (map) nil)))
 
   ;; Construct an encoder QPACK dynamic table storing peer's advertised SETTINGS_QPACK_MAX_TABLE_CAPACITY
   ;; separately from the active capacity eff-cap (RFC 9204 Section 3.2.3 & Section 4.5.1.1).
@@ -414,7 +488,7 @@
                  ((fx< max-blocked 0) 0)
                  ((fx> max-blocked 1024) 1024)
                  (t max-blocked))))
-        (make-qpacktableraw ec pmc ec 0 0 0 0 mb (map) (map) 0 (huff/acr-huff-build-table) (map) (map)))))
+        (make-qpacktableraw ec pmc ec 0 0 0 0 mb (map) (map) 0 (huff/acr-huff-build-table) (map) (map) nil))))
 
   ;; True when a QpackTable's counters, caps, and entry map length are structurally consistent.
   (def- table-consistent-p ((t QpackTable)) -> bool
@@ -428,21 +502,22 @@
            (fx>= sz 0) (fx>= dr 0) (fx>= ic dr)
            (fx= (map-len (qpacktable-entries t)) (fx- ic dr)))))
 
-  ;; Remove abs from by-pair when it is still the newest index for (name, value).
-  (def- qpack-unindex-pair ((bp (map str (map str i64))) (name str) (val str) (abs i64))
-    -> (map str (map str i64))
+  ;; Remove evicted abs from by-pair (abs is always the minimum live index in its IdxSet).
+  (def- qpack-unindex-pair ((bp (map str (map str IdxSet))) (name str) (val str) (abs i64))
+    -> (map str (map str IdxSet))
     (if (not (has bp name))
       bp
       (let ((vm (get bp name)))
-        (if (not (fx= (get-or vm val -1) abs))
+        (if (not (has vm val))
           bp
-          (let ((vm1 (del vm val)))
-            (if (fx= (len vm1) 0) (del bp name) (put bp name vm1)))))))
+          (let* ((s1 (idxs-del-min-eq (get vm val) abs))
+                 (vm1 (if (idxs-empty-p s1) (del vm val) (put vm val s1))))
+            (if (fx= (map-len vm1) 0) (del bp name) (put bp name vm1)))))))
 
   ;; Evict oldest entries (lowest absolute indices) until current size <= target-size, keeping reverse maps synced.
-  (def- evict-loop ((entries (map i64 QpackEntry)) (bn (map str i64)) (bp (map str (map str i64)))
+  (def- evict-loop ((entries (map i64 QpackEntry)) (bn (map str i64)) (bp (map str (map str IdxSet)))
                     (size i64) (dropped i64) (ic i64) (target i64))
-    -> (values (map i64 QpackEntry) (map str i64) (map str (map str i64)) i64 i64)
+    -> (values (map i64 QpackEntry) (map str i64) (map str (map str IdxSet)) i64 i64)
     (cond
       ((or (fx<= size target) (fx>= dropped ic))
        (values entries bn bp (if (fx< size 0) 0 size) dropped))
@@ -456,37 +531,69 @@
               (bp1 (qpack-unindex-pair bp en ev dropped)))
          (evict-loop (del entries dropped) bn1 bp1 (if (fx< ns 0) 0 ns) (fx+ dropped 1) ic target)))))
 
+  ;; Rebuild reverse maps once in O(N) when encoder-side lookup/encoding touches an unindexed decoder table.
+  (def- qpack-ensure-indexed ((tbl QpackTable)) -> QpackTable
+    (cond
+      ((or (qpacktableraw-indexed tbl) (not (table-consistent-p tbl))) tbl)
+      ((fx>= (qpacktable-dropped-count tbl) (qpacktable-insert-count tbl))
+       (make-qpacktableraw (qpacktable-max-cap tbl) (qpacktable-peer-max-cap tbl) (qpacktable-cap tbl)
+         (qpacktable-size tbl) (qpacktable-insert-count tbl) (qpacktable-dropped-count tbl)
+         (qpacktable-known-received tbl) (qpacktable-max-blocked tbl) (qpacktable-entries tbl)
+         (qpacktable-unacked tbl) (qpacktable-unacked-count tbl) (qpacktable-huff tbl) (map) (map) t))
+      (t
+       (let ((idx (qpack-reindex-range (qpacktable-entries tbl) (qpacktable-dropped-count tbl)
+                    (qpacktable-insert-count tbl) (map) (map))))
+         (make-qpacktableraw (qpacktable-max-cap tbl) (qpacktable-peer-max-cap tbl) (qpacktable-cap tbl)
+           (qpacktable-size tbl) (qpacktable-insert-count tbl) (qpacktable-dropped-count tbl)
+           (qpacktable-known-received tbl) (qpacktable-max-blocked tbl) (qpacktable-entries tbl)
+           (qpacktable-unacked tbl) (qpacktable-unacked-count tbl) (qpacktable-huff tbl)
+           (car idx) (cdr idx) t)))))
+
   ;; Set active dynamic table capacity (0 <= new-cap <= max-cap), evicting oldest entries as needed.
-  (def qpack-table-set-cap ((t QpackTable) (new-cap i64)) -> (? QpackTable)
-    (if (or (not (table-consistent-p t)) (fx< new-cap 0) (fx> new-cap (qpacktable-max-cap t))) nil
-      (bind ((ents (map i64 QpackEntry)) (bn (map str i64)) (bp (map str (map str i64))) (nsz i64) (ndr i64))
-            (evict-loop (qpacktable-entries t) (qpacktableraw-by-name t) (qpacktableraw-by-pair t)
-              (qpacktable-size t) (qpacktable-dropped-count t) (qpacktable-insert-count t) new-cap)
-        (make-qpacktableraw (qpacktable-max-cap t) (qpacktable-peer-max-cap t) new-cap nsz
-          (qpacktable-insert-count t) ndr (qpacktable-known-received t)
-          (qpacktable-max-blocked t) ents (qpacktable-unacked t) (qpacktable-unacked-count t)
-          (qpacktable-huff t) bn bp))))
+  (def qpack-table-set-cap ((tbl QpackTable) (new-cap i64)) -> (? QpackTable)
+    (if (or (not (table-consistent-p tbl)) (fx< new-cap 0) (fx> new-cap (qpacktable-max-cap tbl))) nil
+      (let ((ic (qpacktable-insert-count tbl)))
+        (bind ((ents (map i64 QpackEntry)) (bn (map str i64)) (bp (map str (map str IdxSet))) (nsz i64) (ndr i64))
+              (evict-loop (qpacktable-entries tbl) (qpacktableraw-by-name tbl) (qpacktableraw-by-pair tbl)
+                (qpacktable-size tbl) (qpacktable-dropped-count tbl) ic new-cap)
+          (let ((empty (fx>= ndr ic)))
+            (make-qpacktableraw (qpacktable-max-cap tbl) (qpacktable-peer-max-cap tbl) new-cap nsz
+              ic ndr (qpacktable-known-received tbl)
+              (qpacktable-max-blocked tbl) ents (qpacktable-unacked tbl) (qpacktable-unacked-count tbl)
+              (qpacktable-huff tbl) (if empty (map) bn) (if empty (map) bp)
+              (qpacktableraw-indexed tbl)))))))
 
   ;; Insert (name, value) into the dynamic table; returns nil if entry size exceeds active capacity.
   (def qpack-table-insert ((tb QpackTable) (name str) (value str)) -> (? QpackTable)
     (qpack-table-insert-x tb name value t))
 
-  ;; qpack-table-insert maintaining the encoder-only reverse maps when idx (decoder-side inserts skip them).
+  ;; qpack-table-insert maintaining reverse maps when idx or already indexed; fresh decoder-only tables
+  ;; stay unindexed at zero map cost, while already-indexed tables update incrementally in O(log d).
   (def- qpack-table-insert-x ((t QpackTable) (name str) (value str) (idx bool)) -> (? QpackTable)
     (if (not (table-consistent-p t)) nil
       (let* ((esz (qpack-entry-size name value))
              (cap (qpacktable-cap t)))
         (if (fx> esz cap) nil
-          (let ((ic (qpacktable-insert-count t)))
-            (bind ((ents (map i64 QpackEntry)) (bn (map str i64)) (bp (map str (map str i64))) (nsz i64) (ndr i64))
-                  (evict-loop (qpacktable-entries t) (qpacktableraw-by-name t) (qpacktableraw-by-pair t)
+          (let* ((ic (qpacktable-insert-count t))
+                 (was-idx (qpacktableraw-indexed t))
+                 (maint (or idx was-idx)))
+            (bind ((ents (map i64 QpackEntry)) (bn (map str i64)) (bp (map str (map str IdxSet))) (nsz i64) (ndr i64))
+                  (evict-loop (qpacktable-entries t)
+                    (if was-idx (qpacktableraw-by-name t) (map))
+                    (if was-idx (qpacktableraw-by-pair t) (map))
                     (qpacktable-size t) (qpacktable-dropped-count t) ic (fx- cap esz))
-              (let ((ent (make-qpackentry ic name value esz))
-                    (bp1 (if idx (put bp name (put (if (has bp name) (get bp name) (map)) value ic)) bp)))
+              (let* ((ent (make-qpackentry ic name value esz))
+                     (rebuilt (if (and idx (not was-idx) (fx< ndr ic))
+                                (qpack-reindex-range ents ndr ic (map) (map))
+                                (cons bn bp)))
+                     (bn0 (car rebuilt))
+                     (bp0 (cdr rebuilt))
+                     (bn1 (if maint (put bn0 name ic) (map)))
+                     (bp1 (if maint (qpack-index-pair bp0 name value ic) (map))))
                 (make-qpacktableraw (qpacktable-max-cap t) (qpacktable-peer-max-cap t) cap (fx+ nsz esz)
                   (fx+ ic 1) ndr (qpacktable-known-received t) (qpacktable-max-blocked t)
                   (put ents ic ent) (qpacktable-unacked t) (qpacktable-unacked-count t)
-                  (qpacktable-huff t) (if idx (put bn name ic) bn) bp1))))))))
+                  (qpacktable-huff t) bn1 bp1 maint))))))))
 
   ;; Look up a live dynamic table entry by absolute index, or nil if evicted or out of range.
   (def qpack-table-get-abs ((t QpackTable) (abs i64)) -> (? QpackEntry)
@@ -502,30 +609,37 @@
           abs
           (dyn-find-loop entries (fx- abs 1) dropped name value want-value)))))
 
-  ;; Find the newest live dynamic table entry matching name (and value when want-value) in O(1), or -1; a table
-  ;; filled only by decoder-side inserts carries no reverse maps and falls back to the newest-first scan.
+  ;; Find the newest live dynamic table entry matching name (and value when want-value) in O(1), or -1;
+  ;; tables with unindexed decoder-side inserts fall back to the newest-first scan.
   (def qpack-table-find ((t QpackTable) (name str) (value str) (want-value bool)) -> i64
     (if (not (table-consistent-p t)) -1
       (let ((abs (cond
-                   ((and (fx= (len (qpacktableraw-by-name t)) 0) (fx> (len (qpacktable-entries t)) 0))
+                   ((not (qpacktableraw-indexed t))
                     (dyn-find-loop (qpacktable-entries t) (fx- (qpacktable-insert-count t) 1)
                       (qpacktable-dropped-count t) name value want-value))
                    (want-value
                     (let ((bp (qpacktableraw-by-pair t)))
-                      (if (has bp name) (get-or (get bp name) value -1) -1)))
+                      (if (not (has bp name)) -1
+                        (let ((vm (get bp name)))
+                          (if (has vm value) (idxs-mx (get vm value)) -1)))))
                    (else (get-or (qpacktableraw-by-name t) name -1)))))
         (if (and (fx>= abs (qpacktable-dropped-count t)) (fx< abs (qpacktable-insert-count t))) abs -1))))
 
-  ;; Find the newest live dynamic entry <= max-ref matching (name, value), using O(1) by-pair fast path.
+  ;; Find the newest live dynamic entry <= max-ref matching (name, value) in O(log d) (O(1) when newest <= max-ref)
+  ;; via the per-pair IdxSet predecessor tree, never scanning unrelated entries on indexed tables.
   (def- qpack-table-find-upto ((tbl QpackTable) (max-ref i64) (name str) (value str)) -> i64
     (let ((dropped (qpacktable-dropped-count tbl)))
-      (if (fx< max-ref dropped) -1
-        (let* ((bp (qpacktableraw-by-pair tbl))
-               (abs (if (has bp name) (get-or (get bp name) value -1) -1)))
-          (cond
-            ((fx< abs dropped) -1)
-            ((fx<= abs max-ref) abs)
-            (t (dyn-find-loop (qpacktable-entries tbl) max-ref dropped name value t)))))))
+      (cond
+        ((or (not (table-consistent-p tbl)) (fx< max-ref dropped)) -1)
+        ((not (qpacktableraw-indexed tbl))
+         (dyn-find-loop (qpacktable-entries tbl) max-ref dropped name value t))
+        (t
+         (let ((bp (qpacktableraw-by-pair tbl)))
+           (if (not (has bp name)) -1
+             (let ((vm (get bp name)))
+               (if (not (has vm value)) -1
+                 (let ((abs (idxs-pred (get vm value) max-ref -1)))
+                   (if (and (fx>= abs dropped) (fx<= abs max-ref)) abs -1))))))))))
 
   ;; RFC 9204 Section 4.5.1.1 wire encoding of Required Insert Count.
   (def qpack-encode-ric ((max-cap i64) (ric i64)) -> i64
@@ -976,36 +1090,37 @@
         (let ((sexact (qpack-static-find name value t)))
           (if (fx>= sexact 0)
             (cons tbl (cons "" (cons (qpack-encode-int 192 6 sexact) mm)))
-            (let* ((max-ref (if can-block (fx- (qpacktable-insert-count tbl) 1) (fx- (qpacktable-known-received tbl) 1)))
-                   (dexact (qpack-table-find-upto tbl max-ref name value)))
+            (let* ((tbl1 (qpack-ensure-indexed tbl))
+                   (max-ref (if can-block (fx- (qpacktable-insert-count tbl1) 1) (fx- (qpacktable-known-received tbl1) 1)))
+                   (dexact (qpack-table-find-upto tbl1 max-ref name value)))
               (if (fx>= dexact 0)
                 (let* ((line (if (fx< dexact base)
                                (qpack-encode-int 128 6 (fx- (fx- base 1) dexact))
                                (qpack-encode-int 16 4 (fx- dexact base))))
                        (nmax (if (fx> dexact max-abs) dexact max-abs))
                        (nmin (if (or (fx< min-abs 0) (fx< dexact min-abs)) dexact min-abs)))
-                  (cons tbl (cons "" (cons line (cons nmax nmin)))))
+                  (cons tbl1 (cons "" (cons line (cons nmax nmin)))))
                 (let* ((esz (qpack-entry-size name value))
-                       (cap (qpacktable-cap tbl))
+                       (cap (qpacktable-cap tbl1))
                        (sni (qpack-static-find name "" nil))
                        (lit (enc-lit-field sni name value use-huff ht))
-                       (already (and (not can-block) (fx>= (qpack-table-find tbl name value t) 0)))
-                       (ev-lim (safe-evict-limit tbl min-abs))
+                       (already (and (not can-block) (fx>= (qpack-table-find tbl1 name value t) 0)))
+                       (ev-lim (safe-evict-limit tbl1 min-abs))
                        (safe-ins (and (not already) (fx> cap 0) (fx<= esz cap)
-                                      (can-evict-to (qpacktable-entries tbl) (qpacktable-size tbl)
-                                        (qpacktable-dropped-count tbl) ev-lim (fx- cap esz)))))
+                                      (can-evict-to (qpacktable-entries tbl1) (qpacktable-size tbl1)
+                                        (qpacktable-dropped-count tbl1) ev-lim (fx- cap esz)))))
                   (if (not safe-ins)
-                    (cons tbl (cons "" (cons lit mm)))
-                    (let* ((dni (if (fx>= sni 0) -1 (qpack-table-find tbl name "" nil)))
+                    (cons tbl1 (cons "" (cons lit mm)))
+                    (let* ((dni (if (fx>= sni 0) -1 (qpack-table-find tbl1 name "" nil)))
                            (inst (cond
                                    ((fx>= sni 0) (qpack-enc-insert-name-ref t sni value use-huff ht))
                                    ((fx>= dni 0)
-                                    (qpack-enc-insert-name-ref nil (fx- (fx- (qpacktable-insert-count tbl) 1) dni)
+                                    (qpack-enc-insert-name-ref nil (fx- (fx- (qpacktable-insert-count tbl1) 1) dni)
                                       value use-huff ht))
                                    (t (qpack-enc-insert-literal name value use-huff ht))))
-                           (t2 (qpack-table-insert tbl name value)))
+                           (t2 (qpack-table-insert tbl1 name value)))
                       (cond
-                        ((null t2) (cons tbl (cons "" (cons lit mm))))
+                        ((null t2) (cons tbl1 (cons "" (cons lit mm))))
                         ((not can-block) (cons t2 (cons inst (cons lit mm))))
                         (t
                          (let* ((nabs (fx- (qpacktable-insert-count t2) 1))

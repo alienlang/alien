@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 103 fns, 6 structs | 0 effectful]
+// [Alien pure view (cpp) | 113 fns, 7 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -17,6 +17,26 @@
 #include <vector>
 
 // Alien C++20 lightweight runtime declarations
+template <typename T, typename U> struct al_box_accepts : std::is_same<T, U> {};
+template <typename... Alts, typename U>
+struct al_box_accepts<std::variant<Alts...>, U>
+  : std::bool_constant<std::is_same_v<std::variant<Alts...>, U> || (std::is_same_v<Alts, U> || ...)> {};
+template <typename T> struct AlBox {
+  std::shared_ptr<T> ptr;
+  AlBox() = default;
+  AlBox(std::nullptr_t) : ptr(nullptr) {}
+  AlBox(std::shared_ptr<T> p) : ptr(std::move(p)) {}
+  template <typename U, std::enable_if_t<al_box_accepts<T, std::decay_t<U>>::value, int> = 0>
+  AlBox(U&& v) : ptr(std::make_shared<T>(std::forward<U>(v))) {}
+  const T& operator*() const { return *ptr; }
+  T& operator*() { return *ptr; }
+  const T* operator->() const { return ptr.get(); }
+  T* operator->() { return ptr.get(); }
+  explicit operator bool() const { return ptr != nullptr; }
+  bool is_null() const { return ptr == nullptr; }
+  operator const T&() const { return *ptr; }
+};
+
 struct AlVal {
   enum class Kind : uint8_t { Nil, Bool, Int, F64, Str, Sym, Other } kind = Kind::Nil;
   int64_t iv = 0;
@@ -209,6 +229,7 @@ template <typename R, typename T> inline R al_narrow(T&& x) {
     return out;
   } else { (void)x; return R{}; }
 }
+template <typename A, typename F> inline AlVal al_or(const A& a, F&& b) { return al_truthy(a) ? AlVal(a) : AlVal(b()); }
 template <typename F1, typename F2> inline auto al_if(bool c, F1&& a, F2&& b) {
   using R1 = std::decay_t<std::invoke_result_t<F1>>;
   using R2 = std::decay_t<std::invoke_result_t<F2>>;
@@ -224,6 +245,8 @@ template <typename F1, typename F2> inline auto al_if(bool c, F1&& a, F2&& b) {
     return c ? AlVal(a()) : AlVal(b());
   }
 }
+template <typename T> inline const T& al_unbox(const T& x) { return x; }
+template <typename... Alts> inline const std::variant<Alts...>& al_unbox(const AlBox<std::variant<Alts...>>& x) { return *x.ptr; }
 inline int64_t al_fx_wrap(uint64_t u) { return static_cast<int64_t>(u << 3) >> 3; }
 template <typename A, typename B> inline auto al_div(const A& a, const B& b) {
   using DA = std::decay_t<A>; using DB = std::decay_t<B>;
@@ -494,6 +517,37 @@ template <typename C> inline std::string al_bytes_concat(const C& xs) {
   } else { (void)xs; return {}; }
 }
 inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<char>(b & 255)); }
+template <template <typename...> class V, typename T> struct al_is_spec_of : std::false_type {};
+template <template <typename...> class V, typename... Args> struct al_is_spec_of<V, V<Args...>> : std::true_type {};
+template <template <typename...> class V, typename... Alts> struct al_find_spec { using type = void; };
+template <template <typename...> class V, typename Head, typename... Tail>
+struct al_find_spec<V, Head, Tail...> {
+  using type = std::conditional_t<al_is_spec_of<V, Head>::value, Head, typename al_find_spec<V, Tail...>::type>;
+};
+template <typename T, typename U> inline const T* al_get_if(const U& x) {
+  using D = std::decay_t<U>;
+  if constexpr (std::is_same_v<D, T>) return &x;
+  else if constexpr (requires { std::get_if<T>(&x); }) return std::get_if<T>(&x);
+  else if constexpr (requires { x.ptr; std::get_if<T>(x.ptr.get()); }) return x.ptr ? std::get_if<T>(x.ptr.get()) : nullptr;
+  else if constexpr (requires { x.ptr; requires std::is_same_v<decltype(x.ptr), std::shared_ptr<T>>; }) return x.ptr.get();
+  else if constexpr (requires { x.template try_as<T>(); }) return x.template try_as<T>();
+  else { (void)x; return nullptr; }
+}
+template <template <typename...> class V, typename... Alts>
+inline auto al_get_if(const std::variant<Alts...>& x) {
+  using Match = typename al_find_spec<V, Alts...>::type;
+  if constexpr (std::is_void_v<Match>) return static_cast<const V<>*>(nullptr);
+  else return std::get_if<Match>(&x);
+}
+template <template <typename...> class V, typename U>
+inline auto al_get_if(const U& x) {
+  using D = std::decay_t<U>;
+  if constexpr (al_is_spec_of<V, D>::value) return &x;
+  else if constexpr (requires { x.ptr; al_get_if<V>(*x.ptr); }) {
+    return x.ptr ? al_get_if<V>(*x.ptr) : static_cast<decltype(al_get_if<V>(*x.ptr))>(nullptr);
+  } else if constexpr (requires { x.template try_as<V<>>(); }) return x.template try_as<V<>>();
+  else { (void)x; return static_cast<const V<>*>(nullptr); }
+}
 
 namespace acr_h3_qpack {
 
@@ -525,7 +579,24 @@ struct QpackSecRef {
   return QpackSecRef{std::move(ric), std::move(min_ref)};
 }
 
-/// Internal QPACK dynamic table state with O(1) reverse lookup indexes by-name and by-pair.
+/// AVL set of live absolute indices for one (name, value) pair, caching subtree max for O(1) newest lookup
+/// and supporting O(log d) insert-max, delete-min, and bounded predecessor queries (qpack-table-find-upto).
+struct IdxEmpty;
+struct IdxNode;
+using IdxSet = std::variant<IdxEmpty, IdxNode>;
+
+struct IdxEmpty {};
+
+struct IdxNode {
+  int64_t h;
+  int64_t val;
+  int64_t mx;
+  AlBox<IdxSet> l;
+  AlBox<IdxSet> r;
+};
+
+/// Internal QPACK dynamic table state with O(1)/O(log d) reverse lookup indexes by-name and by-pair
+/// (indexed starts nil so decoder-only tables pay zero map cost; once t, all inserts maintain maps incrementally).
 struct QpackTableRaw {
   int64_t max_cap;
   int64_t peer_max_cap;
@@ -540,11 +611,12 @@ struct QpackTableRaw {
   int64_t unacked_count;
   huff::Hufftable huff;
   std::unordered_map<std::string, int64_t> by_name;
-  std::unordered_map<std::string, std::unordered_map<std::string, int64_t>> by_pair;
+  std::unordered_map<std::string, std::unordered_map<std::string, IdxSet>> by_pair;
+  bool indexed;
 };
 
-[[nodiscard]] inline QpackTableRaw make_qpacktableraw(int64_t max_cap, int64_t peer_max_cap, int64_t cap, int64_t size, int64_t insert_count, int64_t dropped_count, int64_t known_received, int64_t max_blocked, std::unordered_map<int64_t, QpackEntry> entries, std::unordered_map<int64_t, std::vector<QpackSecRef>> unacked, int64_t unacked_count, huff::Hufftable huff, std::unordered_map<std::string, int64_t> by_name, std::unordered_map<std::string, std::unordered_map<std::string, int64_t>> by_pair) {
-  return QpackTableRaw{std::move(max_cap), std::move(peer_max_cap), std::move(cap), std::move(size), std::move(insert_count), std::move(dropped_count), std::move(known_received), std::move(max_blocked), std::move(entries), std::move(unacked), std::move(unacked_count), std::move(huff), std::move(by_name), std::move(by_pair)};
+[[nodiscard]] inline QpackTableRaw make_qpacktableraw(int64_t max_cap, int64_t peer_max_cap, int64_t cap, int64_t size, int64_t insert_count, int64_t dropped_count, int64_t known_received, int64_t max_blocked, std::unordered_map<int64_t, QpackEntry> entries, std::unordered_map<int64_t, std::vector<QpackSecRef>> unacked, int64_t unacked_count, huff::Hufftable huff, std::unordered_map<std::string, int64_t> by_name, std::unordered_map<std::string, std::unordered_map<std::string, IdxSet>> by_pair, bool indexed) {
+  return QpackTableRaw{std::move(max_cap), std::move(peer_max_cap), std::move(cap), std::move(size), std::move(insert_count), std::move(dropped_count), std::move(known_received), std::move(max_blocked), std::move(entries), std::move(unacked), std::move(unacked_count), std::move(huff), std::move(by_name), std::move(by_pair), std::move(indexed)};
 }
 
 /// Public QPACK dynamic table type alias preserving the 12-argument make-qpacktable and accessor API.
@@ -1827,27 +1899,189 @@ struct QpackDecRes;
   }
 }
 
-/// Populate reverse lookup maps from an initial entries map in ascending abs-idx order.
+/// Height of an IdxSet AVL node (0 for empty).
 // local
-[[nodiscard]] std::pair<std::unordered_map<std::string, int64_t>, std::unordered_map<std::string, std::unordered_map<std::string, int64_t>>> index_entries_loop(std::unordered_map<int64_t, QpackEntry> entries, std::vector<int64_t> ks, std::unordered_map<std::string, int64_t> bn, std::unordered_map<std::string, std::unordered_map<std::string, int64_t>> bp) {
-  if (al_list_empty(ks)) {
-    return std::pair<std::unordered_map<std::string, int64_t>, std::unordered_map<std::string, std::unordered_map<std::string, int64_t>>>{bn, bp};
+[[nodiscard]] int64_t idxs_h(IdxSet s) {
+  const auto xar_m = s;
+  if (const auto* xar_v = std::get_if<IdxEmpty>(&xar_m)) {
+    (void)xar_v;
+    return int64_t{0};
+  }
+  if (const auto* xar_v = std::get_if<IdxNode>(&xar_m)) {
+    const auto h = xar_v->h;
+    return h;
+  }
+  return {};
+}
+
+/// Maximum absolute index stored in an IdxSet in O(1), or -1 when empty.
+// local
+[[nodiscard]] int64_t idxs_mx(IdxSet s) {
+  const auto xar_m = s;
+  if (const auto* xar_v = std::get_if<IdxEmpty>(&xar_m)) {
+    (void)xar_v;
+    return int64_t{-1};
+  }
+  if (const auto* xar_v = std::get_if<IdxNode>(&xar_m)) {
+    const auto mx = xar_v->mx;
+    return mx;
+  }
+  return {};
+}
+
+/// True when an IdxSet holds no live absolute indices.
+// local
+[[nodiscard]] bool idxs_empty_p(IdxSet s) {
+  const auto xar_m = s;
+  if (const auto* xar_v = std::get_if<IdxEmpty>(&xar_m)) {
+    (void)xar_v;
+    return true;
+  }
+  return false;
+}
+
+/// Construct an IdxNode from root value v and balanced subtrees l, r.
+// local
+[[nodiscard]] IdxSet idxs_mk(int64_t v, IdxSet l, IdxSet r) {
+  const auto hl = idxs_h(l);
+  const auto hr = idxs_h(r);
+  const auto rm = idxs_mx(r);
+  return IdxNode{al_fx_add(int64_t{1}, al_if((hl > hr), [&]() { return hl; }, [&]() { return hr; })), v, al_if((rm >= int64_t{0}), [&]() { return rm; }, [&]() { return v; }), l, r};
+}
+
+/// Rebalance an AVL node whose right subtree is at most 2 taller than left (covers insert-max and delete-min).
+// local
+[[nodiscard]] IdxSet idxs_bal_r(int64_t v, IdxSet l, IdxSet r) {
+  if (al_fx_sub(idxs_h(r), idxs_h(l)) <= int64_t{1}) {
+    return idxs_mk(v, l, r);
   } else {
-    const auto k = al_head(ks);
-    const auto e = al_get(entries, k);
+    const auto xar_m = r;
+    if (const auto* xar_v = std::get_if<IdxEmpty>(&xar_m)) {
+      (void)xar_v;
+      return idxs_mk(v, l, r);
+    }
+    if (const auto* xar_v = std::get_if<IdxNode>(&xar_m)) {
+      const auto rv = xar_v->val;
+      const auto rl = al_unbox(xar_v->l);
+      const auto rr = al_unbox(xar_v->r);
+      if (idxs_h(rl) <= idxs_h(rr)) {
+        return idxs_mk(rv, idxs_mk(v, l, rl), rr);
+      } else {
+        const auto xar_m_2 = rl;
+        if (const auto* xar_v_2 = al_get_if<IdxEmpty>(xar_m_2)) {
+          (void)xar_v_2;
+          return idxs_mk(rv, idxs_mk(v, l, rl), rr);
+        }
+        if (const auto* xar_v_2 = al_get_if<IdxNode>(xar_m_2)) {
+          const auto rlv = xar_v_2->val;
+          const auto rll = al_unbox(xar_v_2->l);
+          const auto rlr = al_unbox(xar_v_2->r);
+          return idxs_mk(rlv, idxs_mk(v, l, rll), idxs_mk(rv, rlr, rr));
+        }
+        return {};
+      }
+    }
+    return {};
+  }
+}
+
+/// Insert x strictly greater than all keys in s in O(log d) (O(1) on empty).
+// local
+[[nodiscard]] IdxSet idxs_ins_max(IdxSet s, int64_t x) {
+  const auto xar_m = s;
+  if (const auto* xar_v = std::get_if<IdxEmpty>(&xar_m)) {
+    (void)xar_v;
+    return IdxNode{int64_t{1}, x, x, IdxEmpty{}, IdxEmpty{}};
+  }
+  if (const auto* xar_v = std::get_if<IdxNode>(&xar_m)) {
+    const auto v = xar_v->val;
+    const auto l = al_unbox(xar_v->l);
+    const auto r = al_unbox(xar_v->r);
+    return idxs_bal_r(v, l, idxs_ins_max(r, x));
+  }
+  return {};
+}
+
+/// Delete the minimum key from s when it equals abs in O(log d) (O(1) on singleton).
+// local
+[[nodiscard]] IdxSet idxs_del_min_eq(IdxSet s, int64_t abs) {
+  const auto xar_m = s;
+  if (const auto* xar_v = std::get_if<IdxEmpty>(&xar_m)) {
+    (void)xar_v;
+    return IdxEmpty{};
+  }
+  if (const auto* xar_v = std::get_if<IdxNode>(&xar_m); xar_v != nullptr && (al_get_if<IdxEmpty>(xar_v->l) != nullptr)) {
+    const auto v = xar_v->val;
+    const auto r = al_unbox(xar_v->r);
+    if (v == abs) {
+      return r;
+    } else {
+      return s;
+    }
+  }
+  if (const auto* xar_v = std::get_if<IdxNode>(&xar_m)) {
+    const auto v = xar_v->val;
+    const auto l = al_unbox(xar_v->l);
+    const auto r = al_unbox(xar_v->r);
+    return idxs_bal_r(v, idxs_del_min_eq(l, abs), r);
+  }
+  return {};
+}
+
+/// Largest key <= max-ref in s, or best (-1 initially), in O(log d) worst case and O(1) when mx <= max-ref.
+// local
+[[nodiscard]] int64_t idxs_pred(IdxSet s, int64_t max_ref, int64_t best) {
+  const auto xar_m = s;
+  if (const auto* xar_v = std::get_if<IdxEmpty>(&xar_m)) {
+    (void)xar_v;
+    return best;
+  }
+  if (const auto* xar_v = std::get_if<IdxNode>(&xar_m)) {
+    const auto v = xar_v->val;
+    const auto mx = xar_v->mx;
+    const auto l = al_unbox(xar_v->l);
+    const auto r = al_unbox(xar_v->r);
+    if (mx <= max_ref) {
+      return mx;
+    } else if (v <= max_ref) {
+      return idxs_pred(r, max_ref, v);
+    } else {
+      return idxs_pred(l, max_ref, best);
+    }
+  }
+  return {};
+}
+
+/// Insert abs (strictly greater than existing live indices) for (name, val) into by-pair.
+// local
+[[nodiscard]] std::unordered_map<std::string, std::unordered_map<std::string, IdxSet>> qpack_index_pair(std::unordered_map<std::string, std::unordered_map<std::string, IdxSet>> bp, std::string name, std::string val, int64_t abs) {
+  const auto vm = al_if(al_has(bp, name), [&]() { return al_get(bp, name); }, [&]() { return AlMap{}; });
+  const auto s0 = al_if(al_has(vm, val), [&]() { return al_get(vm, val); }, [&]() { return IdxEmpty{}; });
+  return al_put(bp, name, al_put(vm, val, idxs_ins_max(s0, abs)));
+}
+
+/// Populate reverse lookup maps across contiguous live range [abs..ic) in ascending order in O(N) (no key sort).
+// local
+[[nodiscard]] std::pair<std::unordered_map<std::string, int64_t>, std::unordered_map<std::string, std::unordered_map<std::string, IdxSet>>> qpack_reindex_range(std::unordered_map<int64_t, QpackEntry> entries, int64_t abs, int64_t ic, std::unordered_map<std::string, int64_t> bn, std::unordered_map<std::string, std::unordered_map<std::string, IdxSet>> bp) {
+  if (abs >= ic) {
+    return std::pair<std::unordered_map<std::string, int64_t>, std::unordered_map<std::string, std::unordered_map<std::string, IdxSet>>>{bn, bp};
+  } else if (!(al_has(entries, abs))) {
+    return qpack_reindex_range(entries, al_fx_add(abs, int64_t{1}), ic, bn, bp);
+  } else {
+    const auto e = al_get(entries, abs);
     const auto nm = e.name;
     const auto vl = e.value;
-    const auto vm = al_if(al_has(bp, nm), [&]() { return al_get(bp, nm); }, [&]() { return AlMap{}; });
-    return index_entries_loop(
+    return qpack_reindex_range(
       entries,
-      al_tail(ks),
-      al_put(bn, nm, k),
-      al_put(bp, nm, al_put(vm, vl, k))
+      al_fx_add(abs, int64_t{1}),
+      ic,
+      al_put(bn, nm, abs),
+      qpack_index_pair(bp, nm, vl, abs)
     );
   }
 }
 
-/// Construct a QpackTable from its 12 public fields, building reverse maps if entries is non-empty.
+/// Construct a QpackTable from its 12 public fields, building reverse maps across [dropped-count..insert-count).
 [[nodiscard]] QpackTable make_qpacktable(int64_t max_cap, int64_t peer_max_cap, int64_t cap, int64_t size, int64_t insert_count, int64_t dropped_count, int64_t known_received, int64_t max_blocked, std::unordered_map<int64_t, QpackEntry> entries, std::unordered_map<int64_t, std::vector<QpackSecRef>> unacked, int64_t unacked_count, huff::Hufftable huff) {
   if (al_len(entries) == int64_t{0}) {
     return make_qpacktableraw(
@@ -1864,10 +2098,13 @@ struct QpackDecRes;
       unacked_count,
       huff,
       AlMap{},
-      AlMap{}
+      AlMap{},
+      nullptr
     );
-  } else {
-    const auto idx = index_entries_loop(entries, al_map_keys(entries), {}, {});
+  } else if ((dropped_count >= int64_t{0}) &&
+    (insert_count >= dropped_count) &&
+    (al_len(entries) == al_fx_sub(insert_count, dropped_count))) {
+    const auto idx = qpack_reindex_range(entries, dropped_count, insert_count, {}, {});
     return make_qpacktableraw(
       max_cap,
       peer_max_cap,
@@ -1882,7 +2119,26 @@ struct QpackDecRes;
       unacked_count,
       huff,
       al_head(idx),
-      al_tail(idx)
+      al_tail(idx),
+      true
+    );
+  } else {
+    return make_qpacktableraw(
+      max_cap,
+      peer_max_cap,
+      cap,
+      size,
+      insert_count,
+      dropped_count,
+      known_received,
+      max_blocked,
+      entries,
+      unacked,
+      unacked_count,
+      huff,
+      AlMap{},
+      AlMap{},
+      nullptr
     );
   }
 }
@@ -2004,7 +2260,8 @@ struct QpackDecRes;
     int64_t{0},
     huff::acr_huff_build_table(),
     AlMap{},
-    AlMap{}
+    AlMap{},
+    nullptr
   );
 }
 
@@ -2040,7 +2297,8 @@ struct QpackDecRes;
       int64_t{0},
       huff::acr_huff_build_table(),
       AlMap{},
-      AlMap{}
+      AlMap{},
+      nullptr
     );
   }
 }
@@ -2063,17 +2321,18 @@ struct QpackDecRes;
     (al_len(qpacktable_entries(t)) == al_fx_sub(ic, dr)));
 }
 
-/// Remove abs from by-pair when it is still the newest index for (name, value).
+/// Remove evicted abs from by-pair (abs is always the minimum live index in its IdxSet).
 // local
-[[nodiscard]] std::unordered_map<std::string, std::unordered_map<std::string, int64_t>> qpack_unindex_pair(std::unordered_map<std::string, std::unordered_map<std::string, int64_t>> bp, std::string name, std::string val, int64_t abs) {
+[[nodiscard]] std::unordered_map<std::string, std::unordered_map<std::string, IdxSet>> qpack_unindex_pair(std::unordered_map<std::string, std::unordered_map<std::string, IdxSet>> bp, std::string name, std::string val, int64_t abs) {
   if (!(al_has(bp, name))) {
     return bp;
   } else {
     const auto vm = al_get(bp, name);
-    if (!(al_map_get_or(vm, val, int64_t{-1}) == abs)) {
+    if (!(al_has(vm, val))) {
       return bp;
     } else {
-      const auto vm1 = al_del(vm, val);
+      const auto s1 = idxs_del_min_eq(al_narrow<IdxSet>(al_get(vm, val)), abs);
+      const auto vm1 = al_if(idxs_empty_p(s1), [&]() { return al_del(vm, val); }, [&]() { return al_put(vm, val, s1); });
       if (al_len(vm1) == int64_t{0}) {
         return al_del(bp, name);
       } else {
@@ -2085,7 +2344,7 @@ struct QpackDecRes;
 
 /// Evict oldest entries (lowest absolute indices) until current size <= target-size, keeping reverse maps synced.
 // local
-[[nodiscard]] std::tuple<std::unordered_map<int64_t, QpackEntry>, std::unordered_map<std::string, int64_t>, std::unordered_map<std::string, std::unordered_map<std::string, int64_t>>, int64_t, int64_t> evict_loop(std::unordered_map<int64_t, QpackEntry> entries, std::unordered_map<std::string, int64_t> bn, std::unordered_map<std::string, std::unordered_map<std::string, int64_t>> bp, int64_t size, int64_t dropped, int64_t ic, int64_t target) {
+[[nodiscard]] std::tuple<std::unordered_map<int64_t, QpackEntry>, std::unordered_map<std::string, int64_t>, std::unordered_map<std::string, std::unordered_map<std::string, IdxSet>>, int64_t, int64_t> evict_loop(std::unordered_map<int64_t, QpackEntry> entries, std::unordered_map<std::string, int64_t> bn, std::unordered_map<std::string, std::unordered_map<std::string, IdxSet>> bp, int64_t size, int64_t dropped, int64_t ic, int64_t target) {
   if ((size <= target) || (dropped >= ic)) {
     return std::make_tuple(entries, bn, bp, ((size < int64_t{0}) ? int64_t{0} : size), dropped);
   } else if (!(al_has(entries, dropped))) {
@@ -2109,35 +2368,91 @@ struct QpackDecRes;
   }
 }
 
-/// Set active dynamic table capacity (0 <= new-cap <= max-cap), evicting oldest entries as needed.
-[[nodiscard]] std::optional<QpackTable> qpack_table_set_cap(QpackTable t, int64_t new_cap) {
-  if ((!table_consistent_p(t)) || (new_cap < int64_t{0}) || (new_cap > qpacktable_max_cap(t))) {
-    return std::nullopt;
+/// Rebuild reverse maps once in O(N) when encoder-side lookup/encoding touches an unindexed decoder table.
+// local
+[[nodiscard]] QpackTable qpack_ensure_indexed(QpackTable tbl) {
+  if (al_truthy(tbl.indexed) || (!table_consistent_p(tbl))) {
+    return tbl;
+  } else if (qpacktable_dropped_count(tbl) >= qpacktable_insert_count(tbl)) {
+    return make_qpacktableraw(
+      qpacktable_max_cap(tbl),
+      qpacktable_peer_max_cap(tbl),
+      qpacktable_cap(tbl),
+      qpacktable_size(tbl),
+      qpacktable_insert_count(tbl),
+      qpacktable_dropped_count(tbl),
+      qpacktable_known_received(tbl),
+      qpacktable_max_blocked(tbl),
+      qpacktable_entries(tbl),
+      qpacktable_unacked(tbl),
+      qpacktable_unacked_count(tbl),
+      qpacktable_huff(tbl),
+      AlMap{},
+      AlMap{},
+      true
+    );
   } else {
-    const auto [ents, bn, bp, nsz, ndr] = evict_loop(
-      qpacktable_entries(t),
-      t.by_name,
-      t.by_pair,
-      qpacktable_size(t),
-      qpacktable_dropped_count(t),
-      qpacktable_insert_count(t),
-      new_cap
+    const auto idx = qpack_reindex_range(
+      qpacktable_entries(tbl),
+      qpacktable_dropped_count(tbl),
+      qpacktable_insert_count(tbl),
+      {},
+      {}
     );
     return make_qpacktableraw(
-      qpacktable_max_cap(t),
-      qpacktable_peer_max_cap(t),
+      qpacktable_max_cap(tbl),
+      qpacktable_peer_max_cap(tbl),
+      qpacktable_cap(tbl),
+      qpacktable_size(tbl),
+      qpacktable_insert_count(tbl),
+      qpacktable_dropped_count(tbl),
+      qpacktable_known_received(tbl),
+      qpacktable_max_blocked(tbl),
+      qpacktable_entries(tbl),
+      qpacktable_unacked(tbl),
+      qpacktable_unacked_count(tbl),
+      qpacktable_huff(tbl),
+      al_head(idx),
+      al_tail(idx),
+      true
+    );
+  }
+}
+
+/// Set active dynamic table capacity (0 <= new-cap <= max-cap), evicting oldest entries as needed.
+[[nodiscard]] std::optional<QpackTable> qpack_table_set_cap(QpackTable tbl, int64_t new_cap) {
+  if ((!table_consistent_p(tbl)) ||
+    (new_cap < int64_t{0}) ||
+    (new_cap > qpacktable_max_cap(tbl))) {
+    return std::nullopt;
+  } else {
+    const auto ic = qpacktable_insert_count(tbl);
+    const auto [ents, bn, bp, nsz, ndr] = evict_loop(
+      qpacktable_entries(tbl),
+      tbl.by_name,
+      tbl.by_pair,
+      qpacktable_size(tbl),
+      qpacktable_dropped_count(tbl),
+      ic,
+      new_cap
+    );
+    const auto empty = (ndr >= ic);
+    return make_qpacktableraw(
+      qpacktable_max_cap(tbl),
+      qpacktable_peer_max_cap(tbl),
       new_cap,
       nsz,
-      qpacktable_insert_count(t),
+      ic,
       ndr,
-      qpacktable_known_received(t),
-      qpacktable_max_blocked(t),
+      qpacktable_known_received(tbl),
+      qpacktable_max_blocked(tbl),
       ents,
-      qpacktable_unacked(t),
-      qpacktable_unacked_count(t),
-      qpacktable_huff(t),
-      bn,
-      bp
+      qpacktable_unacked(tbl),
+      qpacktable_unacked_count(tbl),
+      qpacktable_huff(tbl),
+      al_if(al_truthy(empty), [&]() { return AlMap{}; }, [&]() { return bn; }),
+      al_if(al_truthy(empty), [&]() { return AlMap{}; }, [&]() { return bp; }),
+      tbl.indexed
     );
   }
 }
@@ -2147,7 +2462,8 @@ struct QpackDecRes;
   return qpack_table_insert_x(tb, name, value, true);
 }
 
-/// qpack-table-insert maintaining the encoder-only reverse maps when idx (decoder-side inserts skip them).
+/// qpack-table-insert maintaining reverse maps when idx or already indexed; fresh decoder-only tables
+/// stay unindexed at zero map cost, while already-indexed tables update incrementally in O(log d).
 // local
 [[nodiscard]] std::optional<QpackTable> qpack_table_insert_x(QpackTable t, std::string name, std::string value, bool idx) {
   if (!table_consistent_p(t)) {
@@ -2159,17 +2475,23 @@ struct QpackDecRes;
       return std::nullopt;
     } else {
       const auto ic = qpacktable_insert_count(t);
+      const auto was_idx = t.indexed;
+      const auto maint = al_or(idx, [&]() -> AlVal { return was_idx; });
       const auto [ents, bn, bp, nsz, ndr] = evict_loop(
         qpacktable_entries(t),
-        t.by_name,
-        t.by_pair,
+        al_if(al_truthy(was_idx), [&]() { return t.by_name; }, [&]() { return AlMap{}; }),
+        al_if(al_truthy(was_idx), [&]() { return t.by_pair; }, [&]() { return AlMap{}; }),
         qpacktable_size(t),
         qpacktable_dropped_count(t),
         ic,
         al_fx_sub(cap, esz)
       );
       const auto ent = make_qpackentry(ic, name, value, esz);
-      const auto bp1 = al_if(idx, [&]() { return al_put(bp, name, al_put(al_if(al_has(bp, name), [&]() { return al_get(bp, name); }, [&]() { return AlMap{}; }), value, ic)); }, [&]() { return bp; });
+      const auto rebuilt = al_if((idx && (!al_truthy(was_idx)) && (ndr < ic)), [&]() { return qpack_reindex_range(ents, ndr, ic, {}, {}); }, [&]() { return al_cons(bn, bp); });
+      const auto bn0 = al_head(rebuilt);
+      const auto bp0 = al_tail(rebuilt);
+      const auto bn1 = al_if(al_truthy(maint), [&]() { return al_put(bn0, name, ic); }, [&]() { return AlMap{}; });
+      const auto bp1 = al_if(al_truthy(maint), [&]() { return qpack_index_pair(bp0, name, value, ic); }, [&]() { return AlMap{}; });
       return make_qpacktableraw(
         qpacktable_max_cap(t),
         qpacktable_peer_max_cap(t),
@@ -2183,8 +2505,9 @@ struct QpackDecRes;
         qpacktable_unacked(t),
         qpacktable_unacked_count(t),
         qpacktable_huff(t),
-        al_if(idx, [&]() { return al_put(bn, name, ic); }, [&]() { return bn; }),
-        bp1
+        bn1,
+        bp1,
+        maint
       );
     }
   }
@@ -2216,14 +2539,14 @@ struct QpackDecRes;
   }
 }
 
-/// Find the newest live dynamic table entry matching name (and value when want-value) in O(1), or -1; a table
-/// filled only by decoder-side inserts carries no reverse maps and falls back to the newest-first scan.
+/// Find the newest live dynamic table entry matching name (and value when want-value) in O(1), or -1;
+/// tables with unindexed decoder-side inserts fall back to the newest-first scan.
 [[nodiscard]] int64_t qpack_table_find(QpackTable t, std::string name, std::string value, bool want_value) {
   if (!table_consistent_p(t)) {
     return int64_t{-1};
   } else {
     const auto abs = [&]() -> AlVal {
-      if ((al_len(t.by_name) == int64_t{0}) && (al_len(qpacktable_entries(t)) > int64_t{0})) {
+      if (!al_truthy(t.indexed)) {
         return dyn_find_loop(
           qpacktable_entries(t),
           al_fx_sub(qpacktable_insert_count(t), int64_t{1}),
@@ -2234,10 +2557,15 @@ struct QpackDecRes;
         );
       } else if (want_value) {
         const auto bp = t.by_pair;
-        if (al_has(bp, name)) {
-          return al_map_get_or(al_get(bp, name), value, int64_t{-1});
-        } else {
+        if (!(al_has(bp, name))) {
           return int64_t{-1};
+        } else {
+          const auto vm = al_get(bp, name);
+          if (al_has(vm, value)) {
+            return idxs_mx(al_narrow<IdxSet>(al_get(vm, value)));
+          } else {
+            return int64_t{-1};
+          }
         }
       } else if (al_truthy(else_)) {
         return al_map_get_or(t.by_name, name, int64_t{-1});
@@ -2253,21 +2581,31 @@ struct QpackDecRes;
   }
 }
 
-/// Find the newest live dynamic entry <= max-ref matching (name, value), using O(1) by-pair fast path.
+/// Find the newest live dynamic entry <= max-ref matching (name, value) in O(log d) (O(1) when newest <= max-ref)
+/// via the per-pair IdxSet predecessor tree, never scanning unrelated entries on indexed tables.
 // local
 [[nodiscard]] int64_t qpack_table_find_upto(QpackTable tbl, int64_t max_ref, std::string name, std::string value) {
   const auto dropped = qpacktable_dropped_count(tbl);
-  if (max_ref < dropped) {
+  if ((!table_consistent_p(tbl)) || (max_ref < dropped)) {
     return int64_t{-1};
+  } else if (!al_truthy(tbl.indexed)) {
+    return dyn_find_loop(qpacktable_entries(tbl), max_ref, dropped, name, value, true);
   } else {
     const auto bp = tbl.by_pair;
-    const auto abs = al_if(al_has(bp, name), [&]() { return al_map_get_or(al_get(bp, name), value, int64_t{-1}); }, [&]() { return int64_t{-1}; });
-    if (abs < dropped) {
+    if (!(al_has(bp, name))) {
       return int64_t{-1};
-    } else if (abs <= max_ref) {
-      return abs;
     } else {
-      return dyn_find_loop(qpacktable_entries(tbl), max_ref, dropped, name, value, true);
+      const auto vm = al_get(bp, name);
+      if (!(al_has(vm, value))) {
+        return int64_t{-1};
+      } else {
+        const auto abs = idxs_pred(al_narrow<IdxSet>(al_get(vm, value)), max_ref, int64_t{-1});
+        if ((abs >= dropped) && (abs <= max_ref)) {
+          return abs;
+        } else {
+          return int64_t{-1};
+        }
+      }
     }
   }
 }
@@ -3173,8 +3511,9 @@ struct QpackDecRes;
     if (sexact >= int64_t{0}) {
       return std::pair<QpackTable, std::pair<std::string, std::pair<std::string, std::pair<int64_t, int64_t>>>>{tbl, al_cons("", al_cons(qpack_encode_int(int64_t{192}, int64_t{6}, sexact), mm))};
     } else {
-      const auto max_ref = al_if(can_block, [&]() { return al_fx_sub(qpacktable_insert_count(tbl), int64_t{1}); }, [&]() { return al_fx_sub(qpacktable_known_received(tbl), int64_t{1}); });
-      const auto dexact = qpack_table_find_upto(tbl, max_ref, name, value);
+      const auto tbl1 = qpack_ensure_indexed(tbl);
+      const auto max_ref = al_if(can_block, [&]() { return al_fx_sub(qpacktable_insert_count(tbl1), int64_t{1}); }, [&]() { return al_fx_sub(qpacktable_known_received(tbl1), int64_t{1}); });
+      const auto dexact = qpack_table_find_upto(tbl1, max_ref, name, value);
       if (dexact >= int64_t{0}) {
         const auto line = [&]() -> AlVal {
           if (dexact < base) {
@@ -3189,35 +3528,35 @@ struct QpackDecRes;
         }();
         const auto nmax = al_if((dexact > max_abs), [&]() { return dexact; }, [&]() { return max_abs; });
         const auto nmin = al_if(((min_abs < int64_t{0}) || (dexact < min_abs)), [&]() { return dexact; }, [&]() { return min_abs; });
-        return std::pair<QpackTable, std::pair<std::string, std::pair<std::string, std::pair<int64_t, int64_t>>>>{tbl, al_cons("", al_cons(line, al_cons(nmax, nmin)))};
+        return std::pair<QpackTable, std::pair<std::string, std::pair<std::string, std::pair<int64_t, int64_t>>>>{tbl1, al_cons("", al_cons(line, al_cons(nmax, nmin)))};
       } else {
         const auto esz = qpack_entry_size(name, value);
-        const auto cap = qpacktable_cap(tbl);
+        const auto cap = qpacktable_cap(tbl1);
         const auto sni = qpack_static_find(name, "", false);
         const auto lit = enc_lit_field(sni, name, value, use_huff, ht);
-        const auto already = ((!can_block) && (qpack_table_find(tbl, name, value, true) >= int64_t{0}));
-        const auto ev_lim = safe_evict_limit(tbl, min_abs);
+        const auto already = ((!can_block) && (qpack_table_find(tbl1, name, value, true) >= int64_t{0}));
+        const auto ev_lim = safe_evict_limit(tbl1, min_abs);
         const auto safe_ins = ((!al_truthy(already)) &&
           (cap > int64_t{0}) &&
           (esz <= cap) &&
           can_evict_to(
-            qpacktable_entries(tbl),
-            qpacktable_size(tbl),
-            qpacktable_dropped_count(tbl),
+            qpacktable_entries(tbl1),
+            qpacktable_size(tbl1),
+            qpacktable_dropped_count(tbl1),
             ev_lim,
             al_fx_sub(cap, esz)
           ));
         if (!al_truthy(safe_ins)) {
-          return std::pair<QpackTable, std::pair<std::string, std::pair<std::string, std::pair<int64_t, int64_t>>>>{tbl, al_cons("", al_cons(lit, mm))};
+          return std::pair<QpackTable, std::pair<std::string, std::pair<std::string, std::pair<int64_t, int64_t>>>>{tbl1, al_cons("", al_cons(lit, mm))};
         } else {
-          const auto dni = al_if((sni >= int64_t{0}), [&]() { return int64_t{-1}; }, [&]() { return qpack_table_find(tbl, name, "", false); });
+          const auto dni = al_if((sni >= int64_t{0}), [&]() { return int64_t{-1}; }, [&]() { return qpack_table_find(tbl1, name, "", false); });
           const auto inst = [&]() -> AlVal {
             if (sni >= int64_t{0}) {
               return qpack_enc_insert_name_ref(true, sni, value, use_huff, ht);
             } else if (dni >= int64_t{0}) {
               return qpack_enc_insert_name_ref(
                 false,
-                al_fx_sub(al_fx_sub(qpacktable_insert_count(tbl), int64_t{1}), dni),
+                al_fx_sub(al_fx_sub(qpacktable_insert_count(tbl1), int64_t{1}), dni),
                 value,
                 use_huff,
                 ht
@@ -3226,9 +3565,9 @@ struct QpackDecRes;
               return qpack_enc_insert_literal(name, value, use_huff, ht);
             }
           }();
-          const auto t2 = qpack_table_insert(tbl, name, value);
+          const auto t2 = qpack_table_insert(tbl1, name, value);
           if (al_is_null(t2)) {
-            return std::pair<QpackTable, std::pair<std::string, std::pair<std::string, std::pair<int64_t, int64_t>>>>{tbl, al_cons("", al_cons(lit, mm))};
+            return std::pair<QpackTable, std::pair<std::string, std::pair<std::string, std::pair<int64_t, int64_t>>>>{tbl1, al_cons("", al_cons(lit, mm))};
           } else if (!can_block) {
             return std::pair<QpackTable, std::pair<std::string, std::pair<std::string, std::pair<int64_t, int64_t>>>>{t2, al_cons(inst, al_cons(lit, mm))};
           } else {

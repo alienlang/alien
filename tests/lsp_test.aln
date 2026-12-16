@@ -1240,13 +1240,62 @@
          (check "huge docblock completion stays bounded under 2 MiB"
            (and (fx> (len joined) 100) (fx< (len joined) 2097152))))))
 
+;; Moving one of two modules sharing a file path must preserve URI lookup for the remaining module,
+;; and a 3-module shared-URI move + re-add sequence must use each module's own exact source snapshot.
+(def- test-shared-module-uri-rebind () -> bool
+  (let* ((r0 (lsp/server-handle (lsp/server-new)
+               "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"capabilities\":{\"general\":{\"positionEncodings\":[\"utf-16\"]}}}}"))
+         (s1 (lsp/server-add-module (lsp/out-srv r0) "mod_a" "/tmp/shared_mod.aln"
+               "(module mod_a\n  (export foo)\n  (def a () -> str \"éééé\") (def foo ((x i64)) -> i64 x))\n"))
+         (s2 (lsp/server-add-module s1 "mod_b" "/tmp/shared_mod.aln"
+               "(module mod_b\n  (export bar)\n  (def bar ((x i64)) -> i64 x))\n"))
+         (s3 (lsp/server-add-module s2 "mod_b" "/tmp/other_mod.aln"
+               "(module mod_b\n  (export bar)\n  (def bar ((x i64)) -> i64 x))\n"))
+         (r1 (lsp/server-handle s3
+               "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///tmp/use_shared.aln\",\"languageId\":\"alien\",\"version\":1,\"text\":\"(import mod_a :as a)\\n(def main () -> i64 (a/foo 1))\\n\"}}}"))
+         (r2 (lsp/server-handle (lsp/out-srv r1)
+               "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/definition\",\"params\":{\"textDocument\":{\"uri\":\"file:///tmp/use_shared.aln\"},\"position\":{\"line\":1,\"character\":23}}}"))
+         (def-msg (if (null (lsp/out-msgs r2)) "" (car (lsp/out-msgs r2))))
+         ;; Three-module move + re-add probe: mod_a has short 1-line text, mod_b has UTF-16 def at 2:32..2:35, mod_c moves.
+         (tb "(module mod_b\n  (export foo)\n  (def a () -> str \"éééé\") (def foo ((x i64)) -> i64 x))\n")
+         (t3a (lsp/server-add-module (lsp/out-srv r0) "mod_a" "/tmp/shared3.aln" "(module mod_a (export alpha) (def alpha () -> i64 1))\n"))
+         (t3b (lsp/server-add-module t3a "mod_b" "/tmp/shared3.aln" tb))
+         (t3c (lsp/server-add-module t3b "mod_c" "/tmp/shared3.aln" "(module mod_c\n  (export baz)\n  (def baz ((x i64)) -> i64 x))\n"))
+         (t3d (lsp/server-add-module t3c "mod_c" "/tmp/other3_c.aln" "(module mod_c\n  (export baz)\n  (def baz ((x i64)) -> i64 x))\n"))
+         (open3 "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///tmp/use3.aln\",\"languageId\":\"alien\",\"version\":1,\"text\":\"(import mod_b :as b)\\n(def main () -> i64 (b/foo 1))\\n\"}}}")
+         (def3 "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"textDocument/definition\",\"params\":{\"textDocument\":{\"uri\":\"file:///tmp/use3.aln\"},\"position\":{\"line\":1,\"character\":23}}}")
+         (u1 (lsp/server-handle t3d open3))
+         (q1 (lsp/server-handle (lsp/out-srv u1) def3))
+         (m1 (if (null (lsp/out-msgs q1)) "" (car (lsp/out-msgs q1))))
+         (t3e (lsp/server-add-module (lsp/out-srv q1) "mod_a" "/tmp/other3_a.aln" "(module mod_a (export alpha) (def alpha () -> i64 1))\n"))
+         (q2 (lsp/server-handle t3e def3))
+         (m2 (if (null (lsp/out-msgs q2)) "" (car (lsp/out-msgs q2))))
+         (t3f (lsp/server-add-module (lsp/out-srv q2) "mod_a" "/tmp/shared3.aln" "(module mod_a (export alpha) (def alpha () -> i64 1))\n"))
+         (t3g (lsp/server-add-module t3f "mod_c" "/tmp/shared3.aln" "(module mod_c\n  (export baz)\n  (def baz ((x i64)) -> i64 x))\n"))
+         (t3h (lsp/server-add-module t3g "mod_c" "/tmp/other3_c2.aln" "(module mod_c\n  (export baz)\n  (def baz ((x i64)) -> i64 x))\n"))
+         (q3 (lsp/server-handle t3h def3))
+         (m3 (if (null (lsp/out-msgs q3)) "" (car (lsp/out-msgs q3))))
+         (t3i (lsp/server-add-module (lsp/out-srv q3) "mod_b" "/tmp/moved3_b.aln" tb))
+         (q4 (lsp/server-handle t3i def3))
+         (m4 (if (null (lsp/out-msgs q4)) "" (car (lsp/out-msgs q4)))))
+    (and (check-has "shared module URI survives sibling move" def-msg
+           "\"uri\":\"file:///tmp/shared_mod.aln\",\"range\":{\"start\":{\"line\":2,\"character\":32},\"end\":{\"line\":2,\"character\":35}}")
+         (check-has "3-module move keeps exact mod_b snapshot range" m1
+           "\"uri\":\"file:///tmp/shared3.aln\",\"range\":{\"start\":{\"line\":2,\"character\":32},\"end\":{\"line\":2,\"character\":35}}")
+         (check-has "3-module second sibling move keeps exact range" m2
+           "\"uri\":\"file:///tmp/shared3.aln\",\"range\":{\"start\":{\"line\":2,\"character\":32},\"end\":{\"line\":2,\"character\":35}}")
+         (check-has "3-module re-add and repeat move keeps exact range" m3
+           "\"uri\":\"file:///tmp/shared3.aln\",\"range\":{\"start\":{\"line\":2,\"character\":32},\"end\":{\"line\":2,\"character\":35}}")
+         (check-has "moving mod_b itself updates URI with exact range" m4
+           "\"uri\":\"file:///tmp/moved3_b.aln\",\"range\":{\"start\":{\"line\":2,\"character\":32},\"end\":{\"line\":2,\"character\":35}}"))))
+
 (def main () -> str
   (if (and (test-json) (test-framing) (test-positions) (test-uris) (test-reader) (test-index) (test-protocol) (test-features)
            (test-diagnostics) (test-formatting) (test-api-docs) (test-review) (test-audit-r33) (test-audit-r39) (test-audit-r39-scope)
            (test-audit-rev4-r39) (test-audit-sol2-r65) (test-audit-opus-r169) (test-audit-opus-r169-syms) (test-audit-opus-r169b-qual)
            (test-audit-framing-edge) (test-audit-r357-hardening) (test-wasm-stack-and-utf8-overflow)
            (test-o1-stack-and-wrap-guards) (test-linear-struct-and-ws-syms) (test-linear-rope-and-framer)
-           (test-hostile-pos-framer-and-doccap)
+           (test-hostile-pos-framer-and-doccap) (test-shared-module-uri-rebind)
            (check-eq "check argv"
                      "alien --json --lib-dir /l --strict-types --caps none --file /f.aln --emit-air --out /dev/null"
                      (string-join (lsp/check-argv "alien" "/l" "/f.aln" t "none") " ")))

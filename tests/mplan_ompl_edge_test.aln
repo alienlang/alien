@@ -105,9 +105,45 @@
               (match (p/mplan-prm-query rm (fv 1.0 1.0) (fv 9.0 1.0))
                 ((r/Err _) nil)
                 ((r/Ok route) (fx>= (len route) 3))))))))))))
+;; Build a small i32-vec from a list of integers for forged CSR roadmap tests.
+(def- iv-of ((xs (list i64)) (i i64) (out !i32-vec)) -> i32-vec
+  (if (null xs) out (iv-of (cdr xs) (fx+ i 1) (i32-vec-set out i (car xs)))))
+;; Verifies forged asymmetric CSR roadmaps (0->1, 1->0, directed 3-cycle, partial asymmetry) are rejected
+;; fail-closed while valid symmetric CSR roadmaps (triangle and isolated middle vertex) succeed.
+(def- prm-asym-csr-rejected? () -> bool
+  (match (p/mplan-box (fv 4.0 0.0) (fv 6.0 6.0))
+    ((r/Err _) nil)
+    ((r/Ok obs)
+     (match (p/mplan-space (fv 0.0 0.0) (fv 10.0 10.0) (vec obs))
+       ((r/Err _) nil)
+       ((r/Ok sp)
+        (let* ((st (fv 0.5 0.5)) (gl (fv 9.5 0.5))
+               (p2 (vec (fv 2.0 8.0) (fv 8.0 8.0)))
+               (p3 (vec (fv 2.0 8.0) (fv 5.0 9.0) (fv 8.0 8.0)))
+               (f-fwd (vec '__struct_mplan_rrt/mplanroadmap sp p2 (iv-of (list 0 1 1) 0 (i32-vec-make 3 0))
+                        (iv-of (list 1) 0 (i32-vec-make 1 0)) 9.0))
+               (f-rev (vec '__struct_mplan_rrt/mplanroadmap sp p2 (iv-of (list 0 0 1) 0 (i32-vec-make 3 0))
+                        (iv-of (list 0) 0 (i32-vec-make 1 0)) 9.0))
+               (f-cyc (vec '__struct_mplan_rrt/mplanroadmap sp p3 (iv-of (list 0 1 2 3) 0 (i32-vec-make 4 0))
+                        (iv-of (list 1 2 0) 0 (i32-vec-make 3 0)) 9.0))
+               (f-part (vec '__struct_mplan_rrt/mplanroadmap sp p3 (iv-of (list 0 2 3 4) 0 (i32-vec-make 4 0))
+                         (iv-of (list 1 2 0 1) 0 (i32-vec-make 4 0)) 9.0))
+               (v-tri (vec '__struct_mplan_rrt/mplanroadmap sp p3 (iv-of (list 0 2 4 6) 0 (i32-vec-make 4 0))
+                        (iv-of (list 1 2 0 2 0 1) 0 (i32-vec-make 6 0)) 9.0))
+               (v-iso (vec '__struct_mplan_rrt/mplanroadmap sp p3 (iv-of (list 0 1 1 2) 0 (i32-vec-make 4 0))
+                        (iv-of (list 2 0) 0 (i32-vec-make 2 0)) 9.0)))
+          (and (r/err-p (p/mplan-prm-query f-fwd st gl))
+               (r/err-p (p/mplan-prm-query f-rev st gl))
+               (r/err-p (p/mplan-prm-query f-cyc st gl))
+               (r/err-p (p/mplan-prm-query f-part st gl))
+               (r/ok-p (p/mplan-prm-query v-tri st gl))
+               (r/ok-p (p/mplan-prm-query v-iso st gl)))))))))
 ;; Build the known-good fixtures once, then run all 51,200 trials without I/O or try capabilities.
 (def main () -> str
-  (if (not (prm-o1-stack-ok?)) "MPLAN_EDGE_FAIL prm-o1-stack"
+  (cond
+    ((not (prm-o1-stack-ok?)) "MPLAN_EDGE_FAIL prm-o1-stack")
+    ((not (prm-asym-csr-rejected?)) "MPLAN_EDGE_FAIL prm-asym-csr")
+    (t
     (let* ((cap (c/mplan-default-limits)) (a (fv 0.0 0.0)) (b (fv 1.0 1.0)) (z (fv 0.0 0.0 0.0)))
       (match (p/mplan-space a b (vec))
         ((r/Err e) e)
@@ -119,4 +155,4 @@
               ((r/Err e) e)
               ((r/Ok x)
                (match (t0/mplan-min-snap (fv 0.0 1.0) (fv 1.0) z z 1 cap)
-                 ((r/Err e) e) ((r/Ok q) (run (make-fixture s m x q cap) 0 37139 0))))))))))))
+                 ((r/Err e) e) ((r/Ok q) (run (make-fixture s m x q cap) 0 37139 0)))))))))))))

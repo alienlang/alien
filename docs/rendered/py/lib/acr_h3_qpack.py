@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 103 fns, 6 structs | 0 effectful]
+# [Alien pure view (python) | 113 fns, 7 structs | 0 effectful]
 from __future__ import annotations
 from dataclasses import dataclass
 # Alien semantics helpers used below
@@ -794,7 +794,115 @@ class AcrH3Qpack__QpackSecRef:
     ric: int
     min_ref: int
 
-# Internal QPACK dynamic table state with O(1) reverse lookup indexes by-name and by-pair.
+# AVL set of live absolute indices for one (name, value) pair, caching subtree max for O(1) newest lookup
+# and supporting O(log d) insert-max, delete-min, and bounded predecessor queries (qpack-table-find-upto).
+@dataclass(frozen=True)
+class AcrH3Qpack__IdxEmpty:
+    pass
+
+@dataclass(frozen=True)
+class AcrH3Qpack__IdxNode:
+    h: int
+    val: int
+    mx: int
+    l: AcrH3Qpack__IdxSet
+    r: AcrH3Qpack__IdxSet
+
+AcrH3Qpack__IdxSet = AcrH3Qpack__IdxEmpty | AcrH3Qpack__IdxNode
+
+# Height of an IdxSet AVL node (0 for empty).
+# local
+def acr_h3_qpack__idxs_h(s: AcrH3Qpack__IdxSet) -> int:
+    match s:
+        case AcrH3Qpack__IdxEmpty():
+            return 0
+        case AcrH3Qpack__IdxNode(h, _, _, _, _):
+            return h
+
+# Maximum absolute index stored in an IdxSet in O(1), or -1 when empty.
+# local
+def acr_h3_qpack__idxs_mx(s: AcrH3Qpack__IdxSet) -> int:
+    match s:
+        case AcrH3Qpack__IdxEmpty():
+            return -1
+        case AcrH3Qpack__IdxNode(_, _, mx, _, _):
+            return mx
+
+# True when an IdxSet holds no live absolute indices.
+# local
+def acr_h3_qpack__idxs_empty_p(s: AcrH3Qpack__IdxSet) -> bool:
+    match s:
+        case AcrH3Qpack__IdxEmpty():
+            return True
+        case _:
+            return None
+
+# Construct an IdxNode from root value v and balanced subtrees l, r.
+# local
+def acr_h3_qpack__idxs_mk(v: int, l: AcrH3Qpack__IdxSet, r: AcrH3Qpack__IdxSet) -> AcrH3Qpack__IdxSet:
+    hl = acr_h3_qpack__idxs_h(l)
+    hr = acr_h3_qpack__idxs_h(r)
+    rm = acr_h3_qpack__idxs_mx(r)
+    return AcrH3Qpack__IdxNode(al_wrap((1 + (hl if (hl > hr) else hr))), v, (rm if (rm >= 0) else v), l, r)
+
+# Rebalance an AVL node whose right subtree is at most 2 taller than left (covers insert-max and delete-min).
+# local
+def acr_h3_qpack__idxs_bal_r(v: int, l: AcrH3Qpack__IdxSet, r: AcrH3Qpack__IdxSet) -> AcrH3Qpack__IdxSet:
+    if (al_wrap((acr_h3_qpack__idxs_h(r) - acr_h3_qpack__idxs_h(l))) <= 1):
+        return acr_h3_qpack__idxs_mk(v, l, r)
+    else:
+        match r:
+            case AcrH3Qpack__IdxEmpty():
+                return acr_h3_qpack__idxs_mk(v, l, r)
+            case AcrH3Qpack__IdxNode(_, rv, _, rl, rr):
+                if (acr_h3_qpack__idxs_h(rl) <= acr_h3_qpack__idxs_h(rr)):
+                    return acr_h3_qpack__idxs_mk(rv, acr_h3_qpack__idxs_mk(v, l, rl), rr)
+                else:
+                    match rl:
+                        case AcrH3Qpack__IdxEmpty():
+                            return acr_h3_qpack__idxs_mk(rv, acr_h3_qpack__idxs_mk(v, l, rl), rr)
+                        case AcrH3Qpack__IdxNode(_, rlv, _, rll, rlr):
+                            return acr_h3_qpack__idxs_mk(rlv, acr_h3_qpack__idxs_mk(v, l, rll), acr_h3_qpack__idxs_mk(rv, rlr, rr))
+
+# Insert x strictly greater than all keys in s in O(log d) (O(1) on empty).
+# local
+def acr_h3_qpack__idxs_ins_max(s: AcrH3Qpack__IdxSet, x: int) -> AcrH3Qpack__IdxSet:
+    match s:
+        case AcrH3Qpack__IdxEmpty():
+            return AcrH3Qpack__IdxNode(1, x, x, AcrH3Qpack__IdxEmpty(), AcrH3Qpack__IdxEmpty())
+        case AcrH3Qpack__IdxNode(_, v, _, l, r):
+            return acr_h3_qpack__idxs_bal_r(v, l, acr_h3_qpack__idxs_ins_max(r, x))
+
+# Delete the minimum key from s when it equals abs in O(log d) (O(1) on singleton).
+# local
+def acr_h3_qpack__idxs_del_min_eq(s: AcrH3Qpack__IdxSet, abs_2: int) -> AcrH3Qpack__IdxSet:
+    match s:
+        case AcrH3Qpack__IdxEmpty():
+            return AcrH3Qpack__IdxEmpty()
+        case AcrH3Qpack__IdxNode(_, v, _, AcrH3Qpack__IdxEmpty(), r):
+            if al_num_eq(v, abs_2):
+                return r
+            else:
+                return s
+        case AcrH3Qpack__IdxNode(_, v, _, l, r):
+            return acr_h3_qpack__idxs_bal_r(v, acr_h3_qpack__idxs_del_min_eq(l, abs_2), r)
+
+# Largest key <= max-ref in s, or best (-1 initially), in O(log d) worst case and O(1) when mx <= max-ref.
+# local
+def acr_h3_qpack__idxs_pred(s: AcrH3Qpack__IdxSet, max_ref: int, best: int) -> int:
+    match s:
+        case AcrH3Qpack__IdxEmpty():
+            return best
+        case AcrH3Qpack__IdxNode(_, v, mx, l, r):
+            if (mx <= max_ref):
+                return mx
+            elif (v <= max_ref):
+                return acr_h3_qpack__idxs_pred(r, max_ref, v)
+            else:
+                return acr_h3_qpack__idxs_pred(l, max_ref, best)
+
+# Internal QPACK dynamic table state with O(1)/O(log d) reverse lookup indexes by-name and by-pair
+# (indexed starts nil so decoder-only tables pay zero map cost; once t, all inserts maintain maps incrementally).
 @dataclass(frozen=True)
 class AcrH3Qpack__QpackTableRaw:
     max_cap: int
@@ -810,25 +918,33 @@ class AcrH3Qpack__QpackTableRaw:
     unacked_count: int
     huff: huff.Hufftable
     by_name: dict[str, int]
-    by_pair: dict[str, dict[str, int]]
+    by_pair: dict[str, dict[str, AcrH3Qpack__IdxSet]]
+    indexed: bool
 
 # Public QPACK dynamic table type alias preserving the 12-argument make-qpacktable and accessor API.
 type AcrH3Qpack__QpackTable = AcrH3Qpack__QpackTableRaw
 
-# Populate reverse lookup maps from an initial entries map in ascending abs-idx order.
+# Insert abs (strictly greater than existing live indices) for (name, val) into by-pair.
 # local
-def acr_h3_qpack__index_entries_loop(entries: dict[int, AcrH3Qpack__QpackEntry], ks: list[int], bn: dict[str, int], bp: dict[str, dict[str, int]]) -> tuple[dict[str, int], dict[str, dict[str, int]]]:
-    if (ks is None):
+def acr_h3_qpack__qpack_index_pair(bp: dict[str, dict[str, AcrH3Qpack__IdxSet]], name: str, val: str, abs_2: int) -> dict[str, dict[str, AcrH3Qpack__IdxSet]]:
+    vm = (bp.get(name) if (name in bp) else {})
+    s0 = (vm.get(val) if (val in vm) else AcrH3Qpack__IdxEmpty())
+    return map_put(bp, name, map_put(vm, val, acr_h3_qpack__idxs_ins_max(s0, abs_2)))
+
+# Populate reverse lookup maps across contiguous live range [abs..ic) in ascending order in O(N) (no key sort).
+# local
+def acr_h3_qpack__qpack_reindex_range(entries: dict[int, AcrH3Qpack__QpackEntry], abs_2: int, ic: int, bn: dict[str, int], bp: dict[str, dict[str, AcrH3Qpack__IdxSet]]) -> tuple[dict[str, int], dict[str, dict[str, AcrH3Qpack__IdxSet]]]:
+    if (abs_2 >= ic):
         return cons(bn, bp)
+    elif (not (abs_2 in entries)):
+        return acr_h3_qpack__qpack_reindex_range(entries, al_wrap((abs_2 + 1)), ic, bn, bp)
     else:
-        k = head(ks)
-        e = entries.get(k)
+        e = entries.get(abs_2)
         nm = acr_h3_qpack__qpackentry_name(e)
         vl = acr_h3_qpack__qpackentry_value(e)
-        vm = (bp.get(nm) if (nm in bp) else {})
-        return acr_h3_qpack__index_entries_loop(entries, tail(ks), map_put(bn, nm, k), map_put(bp, nm, map_put(vm, vl, k)))
+        return acr_h3_qpack__qpack_reindex_range(entries, al_wrap((abs_2 + 1)), ic, map_put(bn, nm, abs_2), acr_h3_qpack__qpack_index_pair(bp, nm, vl, abs_2))
 
-# Construct a QpackTable from its 12 public fields, building reverse maps if entries is non-empty.
+# Construct a QpackTable from its 12 public fields, building reverse maps across [dropped-count..insert-count).
 def acr_h3_qpack__make_qpacktable(max_cap: int, peer_max_cap: int, cap: int, size: int, insert_count: int, dropped_count: int, known_received: int, max_blocked: int, entries: dict[int, AcrH3Qpack__QpackEntry], unacked: dict[int, list[AcrH3Qpack__QpackSecRef]], unacked_count: int, huff: huff.Hufftable) -> AcrH3Qpack__QpackTable:
     if al_num_eq(al_len(entries), 0):
         return acr_h3_qpack__make_qpacktableraw(
@@ -845,10 +961,13 @@ def acr_h3_qpack__make_qpacktable(max_cap: int, peer_max_cap: int, cap: int, siz
             unacked_count,
             huff,
             {},
-            {}
+            {},
+            None
         )
-    else:
-        idx = acr_h3_qpack__index_entries_loop(entries, map_keys(entries), {}, {})
+    elif ((dropped_count >= 0) and
+        (insert_count >= dropped_count) and
+        al_num_eq(al_len(entries), al_wrap((insert_count - dropped_count)))):
+        idx = acr_h3_qpack__qpack_reindex_range(entries, dropped_count, insert_count, {}, {})
         return acr_h3_qpack__make_qpacktableraw(
             max_cap,
             peer_max_cap,
@@ -863,7 +982,26 @@ def acr_h3_qpack__make_qpacktable(max_cap: int, peer_max_cap: int, cap: int, siz
             unacked_count,
             huff,
             head(idx),
-            tail(idx)
+            tail(idx),
+            True
+        )
+    else:
+        return acr_h3_qpack__make_qpacktableraw(
+            max_cap,
+            peer_max_cap,
+            cap,
+            size,
+            insert_count,
+            dropped_count,
+            known_received,
+            max_blocked,
+            entries,
+            unacked,
+            unacked_count,
+            huff,
+            {},
+            {},
+            None
         )
 
 # Public field accessors of QpackTable.
@@ -974,7 +1112,8 @@ def acr_h3_qpack__qpack_table_new(max_cap: int, max_blocked: int) -> AcrH3Qpack_
         0,
         huff.acr_huff_build_table(),
         {},
-        {}
+        {},
+        None
     )
 
 # Construct an encoder QPACK dynamic table storing peer's advertised SETTINGS_QPACK_MAX_TABLE_CAPACITY
@@ -1001,7 +1140,8 @@ def acr_h3_qpack__qpack_table_new_encoder(peer_max_cap: int, eff_cap: int, max_b
             0,
             huff.acr_huff_build_table(),
             {},
-            {}
+            {},
+            None
         )
 
 # True when a QpackTable's counters, caps, and entry map length are structurally consistent.
@@ -1035,17 +1175,18 @@ def acr_h3_qpack__table_consistent_p(t: AcrH3Qpack__QpackTable) -> bool:
         )
     )
 
-# Remove abs from by-pair when it is still the newest index for (name, value).
+# Remove evicted abs from by-pair (abs is always the minimum live index in its IdxSet).
 # local
-def acr_h3_qpack__qpack_unindex_pair(bp: dict[str, dict[str, int]], name: str, val: str, abs_2: int) -> dict[str, dict[str, int]]:
+def acr_h3_qpack__qpack_unindex_pair(bp: dict[str, dict[str, AcrH3Qpack__IdxSet]], name: str, val: str, abs_2: int) -> dict[str, dict[str, AcrH3Qpack__IdxSet]]:
     if (not (name in bp)):
         return bp
     else:
         vm = bp.get(name)
-        if (not al_num_eq(al_map_get_or(vm, val, -1), abs_2)):
+        if (not (val in vm)):
             return bp
         else:
-            vm1 = map_del(vm, val)
+            s1 = acr_h3_qpack__idxs_del_min_eq(vm.get(val), abs_2)
+            vm1 = (map_del(vm, val) if al_truthy(acr_h3_qpack__idxs_empty_p(s1)) else map_put(vm, val, s1))
             if al_num_eq(al_len(vm1), 0):
                 return map_del(bp, name)
             else:
@@ -1053,7 +1194,7 @@ def acr_h3_qpack__qpack_unindex_pair(bp: dict[str, dict[str, int]], name: str, v
 
 # Evict oldest entries (lowest absolute indices) until current size <= target-size, keeping reverse maps synced.
 # local
-def acr_h3_qpack__evict_loop(entries: dict[int, AcrH3Qpack__QpackEntry], bn: dict[str, int], bp: dict[str, dict[str, int]], size: int, dropped: int, ic: int, target: int) -> tuple[dict[int, AcrH3Qpack__QpackEntry], dict[str, int], dict[str, dict[str, int]], int, int]:
+def acr_h3_qpack__evict_loop(entries: dict[int, AcrH3Qpack__QpackEntry], bn: dict[str, int], bp: dict[str, dict[str, AcrH3Qpack__IdxSet]], size: int, dropped: int, ic: int, target: int) -> tuple[dict[int, AcrH3Qpack__QpackEntry], dict[str, int], dict[str, dict[str, AcrH3Qpack__IdxSet]], int, int]:
     if ((size <= target) or (dropped >= ic)):
         return (entries, bn, bp, (0 if (size < 0) else size), dropped)
     elif (not (dropped in entries)):
@@ -1067,36 +1208,84 @@ def acr_h3_qpack__evict_loop(entries: dict[int, AcrH3Qpack__QpackEntry], bn: dic
         bp1 = acr_h3_qpack__qpack_unindex_pair(bp, en, ev, dropped)
         return acr_h3_qpack__evict_loop(map_del(entries, dropped), bn1, bp1, (0 if (ns < 0) else ns), al_wrap((dropped + 1)), ic, target)
 
+# Rebuild reverse maps once in O(N) when encoder-side lookup/encoding touches an unindexed decoder table.
+# local
+def acr_h3_qpack__qpack_ensure_indexed(tbl: AcrH3Qpack__QpackTable) -> AcrH3Qpack__QpackTable:
+    if (al_truthy(acr_h3_qpack__qpacktableraw_indexed(tbl)) or
+        (not al_truthy(acr_h3_qpack__table_consistent_p(tbl)))):
+        return tbl
+    elif (acr_h3_qpack__qpacktable_dropped_count(tbl) >= acr_h3_qpack__qpacktable_insert_count(tbl)):
+        return acr_h3_qpack__make_qpacktableraw(
+            acr_h3_qpack__qpacktable_max_cap(tbl),
+            acr_h3_qpack__qpacktable_peer_max_cap(tbl),
+            acr_h3_qpack__qpacktable_cap(tbl),
+            acr_h3_qpack__qpacktable_size(tbl),
+            acr_h3_qpack__qpacktable_insert_count(tbl),
+            acr_h3_qpack__qpacktable_dropped_count(tbl),
+            acr_h3_qpack__qpacktable_known_received(tbl),
+            acr_h3_qpack__qpacktable_max_blocked(tbl),
+            acr_h3_qpack__qpacktable_entries(tbl),
+            acr_h3_qpack__qpacktable_unacked(tbl),
+            acr_h3_qpack__qpacktable_unacked_count(tbl),
+            acr_h3_qpack__qpacktable_huff(tbl),
+            {},
+            {},
+            True
+        )
+    else:
+        idx = acr_h3_qpack__qpack_reindex_range(acr_h3_qpack__qpacktable_entries(tbl), acr_h3_qpack__qpacktable_dropped_count(tbl), acr_h3_qpack__qpacktable_insert_count(tbl), {}, {})
+        return acr_h3_qpack__make_qpacktableraw(
+            acr_h3_qpack__qpacktable_max_cap(tbl),
+            acr_h3_qpack__qpacktable_peer_max_cap(tbl),
+            acr_h3_qpack__qpacktable_cap(tbl),
+            acr_h3_qpack__qpacktable_size(tbl),
+            acr_h3_qpack__qpacktable_insert_count(tbl),
+            acr_h3_qpack__qpacktable_dropped_count(tbl),
+            acr_h3_qpack__qpacktable_known_received(tbl),
+            acr_h3_qpack__qpacktable_max_blocked(tbl),
+            acr_h3_qpack__qpacktable_entries(tbl),
+            acr_h3_qpack__qpacktable_unacked(tbl),
+            acr_h3_qpack__qpacktable_unacked_count(tbl),
+            acr_h3_qpack__qpacktable_huff(tbl),
+            head(idx),
+            tail(idx),
+            True
+        )
+
 # Set active dynamic table capacity (0 <= new-cap <= max-cap), evicting oldest entries as needed.
-def acr_h3_qpack__qpack_table_set_cap(t: AcrH3Qpack__QpackTable, new_cap: int) -> AcrH3Qpack__QpackTable | None:
-    if ((not al_truthy(acr_h3_qpack__table_consistent_p(t))) or
+def acr_h3_qpack__qpack_table_set_cap(tbl: AcrH3Qpack__QpackTable, new_cap: int) -> AcrH3Qpack__QpackTable | None:
+    if ((not al_truthy(acr_h3_qpack__table_consistent_p(tbl))) or
         (new_cap < 0) or
-        (new_cap > acr_h3_qpack__qpacktable_max_cap(t))):
+        (new_cap > acr_h3_qpack__qpacktable_max_cap(tbl))):
         return None
     else:
-        ents, bn, bp, nsz, ndr = acr_h3_qpack__evict_loop(acr_h3_qpack__qpacktable_entries(t), acr_h3_qpack__qpacktableraw_by_name(t), acr_h3_qpack__qpacktableraw_by_pair(t), acr_h3_qpack__qpacktable_size(t), acr_h3_qpack__qpacktable_dropped_count(t), acr_h3_qpack__qpacktable_insert_count(t), new_cap)
+        ic = acr_h3_qpack__qpacktable_insert_count(tbl)
+        ents, bn, bp, nsz, ndr = acr_h3_qpack__evict_loop(acr_h3_qpack__qpacktable_entries(tbl), acr_h3_qpack__qpacktableraw_by_name(tbl), acr_h3_qpack__qpacktableraw_by_pair(tbl), acr_h3_qpack__qpacktable_size(tbl), acr_h3_qpack__qpacktable_dropped_count(tbl), ic, new_cap)
+        empty = al_bool((ndr >= ic))
         return acr_h3_qpack__make_qpacktableraw(
-            acr_h3_qpack__qpacktable_max_cap(t),
-            acr_h3_qpack__qpacktable_peer_max_cap(t),
+            acr_h3_qpack__qpacktable_max_cap(tbl),
+            acr_h3_qpack__qpacktable_peer_max_cap(tbl),
             new_cap,
             nsz,
-            acr_h3_qpack__qpacktable_insert_count(t),
+            ic,
             ndr,
-            acr_h3_qpack__qpacktable_known_received(t),
-            acr_h3_qpack__qpacktable_max_blocked(t),
+            acr_h3_qpack__qpacktable_known_received(tbl),
+            acr_h3_qpack__qpacktable_max_blocked(tbl),
             ents,
-            acr_h3_qpack__qpacktable_unacked(t),
-            acr_h3_qpack__qpacktable_unacked_count(t),
-            acr_h3_qpack__qpacktable_huff(t),
-            bn,
-            bp
+            acr_h3_qpack__qpacktable_unacked(tbl),
+            acr_h3_qpack__qpacktable_unacked_count(tbl),
+            acr_h3_qpack__qpacktable_huff(tbl),
+            ({} if al_truthy(empty) else bn),
+            ({} if al_truthy(empty) else bp),
+            acr_h3_qpack__qpacktableraw_indexed(tbl)
         )
 
 # Insert (name, value) into the dynamic table; returns nil if entry size exceeds active capacity.
 def acr_h3_qpack__qpack_table_insert(tb: AcrH3Qpack__QpackTable, name: str, value: str) -> AcrH3Qpack__QpackTable | None:
     return acr_h3_qpack__qpack_table_insert_x(tb, name, value, True)
 
-# qpack-table-insert maintaining the encoder-only reverse maps when idx (decoder-side inserts skip them).
+# qpack-table-insert maintaining reverse maps when idx or already indexed; fresh decoder-only tables
+# stay unindexed at zero map cost, while already-indexed tables update incrementally in O(log d).
 # local
 def acr_h3_qpack__qpack_table_insert_x(t: AcrH3Qpack__QpackTable, name: str, value: str, idx: bool) -> AcrH3Qpack__QpackTable | None:
     if (not al_truthy(acr_h3_qpack__table_consistent_p(t))):
@@ -1108,13 +1297,19 @@ def acr_h3_qpack__qpack_table_insert_x(t: AcrH3Qpack__QpackTable, name: str, val
             return None
         else:
             ic = acr_h3_qpack__qpacktable_insert_count(t)
-            ents, bn, bp, nsz, ndr = acr_h3_qpack__evict_loop(acr_h3_qpack__qpacktable_entries(t), acr_h3_qpack__qpacktableraw_by_name(t), acr_h3_qpack__qpacktableraw_by_pair(t), acr_h3_qpack__qpacktable_size(t), acr_h3_qpack__qpacktable_dropped_count(t), ic, al_wrap((cap - esz)))
+            was_idx = acr_h3_qpack__qpacktableraw_indexed(t)
+            maint = (idx if al_truthy(idx) else was_idx)
+            ents, bn, bp, nsz, ndr = acr_h3_qpack__evict_loop(acr_h3_qpack__qpacktable_entries(t), (acr_h3_qpack__qpacktableraw_by_name(t) if al_truthy(was_idx) else {}), (acr_h3_qpack__qpacktableraw_by_pair(t) if al_truthy(was_idx) else {}), acr_h3_qpack__qpacktable_size(t), acr_h3_qpack__qpacktable_dropped_count(t), ic, al_wrap((cap - esz)))
             ent = acr_h3_qpack__make_qpackentry(ic, name, value, esz)
-            bp1 = (
-                map_put(bp, name, map_put((bp.get(name) if (name in bp) else {}), value, ic))
-                if al_truthy(idx)
-                else bp
+            rebuilt = (
+                acr_h3_qpack__qpack_reindex_range(ents, ndr, ic, {}, {})
+                if (al_truthy(idx) and (not al_truthy(was_idx)) and (ndr < ic))
+                else cons(bn, bp)
             )
+            bn0 = head(rebuilt)
+            bp0 = tail(rebuilt)
+            bn1 = (map_put(bn0, name, ic) if al_truthy(maint) else {})
+            bp1 = (acr_h3_qpack__qpack_index_pair(bp0, name, value, ic) if al_truthy(maint) else {})
             return acr_h3_qpack__make_qpacktableraw(
                 acr_h3_qpack__qpacktable_max_cap(t),
                 acr_h3_qpack__qpacktable_peer_max_cap(t),
@@ -1128,8 +1323,9 @@ def acr_h3_qpack__qpack_table_insert_x(t: AcrH3Qpack__QpackTable, name: str, val
                 acr_h3_qpack__qpacktable_unacked(t),
                 acr_h3_qpack__qpacktable_unacked_count(t),
                 acr_h3_qpack__qpacktable_huff(t),
-                (map_put(bn, name, ic) if al_truthy(idx) else bn),
-                bp1
+                bn1,
+                bp1,
+                maint
             )
 
 # Look up a live dynamic table entry by absolute index, or nil if evicted or out of range.
@@ -1155,16 +1351,19 @@ def acr_h3_qpack__dyn_find_loop(entries: dict[int, AcrH3Qpack__QpackEntry], abs_
         else:
             return acr_h3_qpack__dyn_find_loop(entries, al_wrap((abs_2 - 1)), dropped, name, value, want_value)
 
-# Find the newest live dynamic table entry matching name (and value when want-value) in O(1), or -1; a table
-# filled only by decoder-side inserts carries no reverse maps and falls back to the newest-first scan.
+# Find the newest live dynamic table entry matching name (and value when want-value) in O(1), or -1;
+# tables with unindexed decoder-side inserts fall back to the newest-first scan.
 def acr_h3_qpack__qpack_table_find(t: AcrH3Qpack__QpackTable, name: str, value: str, want_value: bool) -> int:
     if (not al_truthy(acr_h3_qpack__table_consistent_p(t))):
         return -1
     else:
-        abs_2 = (acr_h3_qpack__dyn_find_loop(acr_h3_qpack__qpacktable_entries(t), al_wrap((acr_h3_qpack__qpacktable_insert_count(t) - 1)), acr_h3_qpack__qpacktable_dropped_count(t), name, value, want_value) if (al_num_eq(al_len(acr_h3_qpack__qpacktableraw_by_name(t)), 0) and
-            (al_len(acr_h3_qpack__qpacktable_entries(t)) > 0)) else ((
+        abs_2 = (acr_h3_qpack__dyn_find_loop(acr_h3_qpack__qpacktable_entries(t), al_wrap((acr_h3_qpack__qpacktable_insert_count(t) - 1)), acr_h3_qpack__qpacktable_dropped_count(t), name, value, want_value) if (not al_truthy(acr_h3_qpack__qpacktableraw_indexed(t))) else ((
             lambda bp:
-                (al_map_get_or(bp.get(name), value, -1) if (name in bp) else -1)
+                (
+                    -1
+                    if (not (name in bp))
+                    else (lambda vm: (acr_h3_qpack__idxs_mx(vm.get(value)) if (value in vm) else -1))(bp.get(name))
+                )
         )(acr_h3_qpack__qpacktableraw_by_pair(t)) if al_truthy(want_value) else (al_map_get_or(acr_h3_qpack__qpacktableraw_by_name(t), name, -1) if al_truthy(else_) else None)))
         if ((abs_2 >= acr_h3_qpack__qpacktable_dropped_count(t)) and
             (abs_2 < acr_h3_qpack__qpacktable_insert_count(t))):
@@ -1172,21 +1371,29 @@ def acr_h3_qpack__qpack_table_find(t: AcrH3Qpack__QpackTable, name: str, value: 
         else:
             return -1
 
-# Find the newest live dynamic entry <= max-ref matching (name, value), using O(1) by-pair fast path.
+# Find the newest live dynamic entry <= max-ref matching (name, value) in O(log d) (O(1) when newest <= max-ref)
+# via the per-pair IdxSet predecessor tree, never scanning unrelated entries on indexed tables.
 # local
 def acr_h3_qpack__qpack_table_find_upto(tbl: AcrH3Qpack__QpackTable, max_ref: int, name: str, value: str) -> int:
     dropped = acr_h3_qpack__qpacktable_dropped_count(tbl)
-    if (max_ref < dropped):
+    if ((not al_truthy(acr_h3_qpack__table_consistent_p(tbl))) or (max_ref < dropped)):
         return -1
+    elif (not al_truthy(acr_h3_qpack__qpacktableraw_indexed(tbl))):
+        return acr_h3_qpack__dyn_find_loop(acr_h3_qpack__qpacktable_entries(tbl), max_ref, dropped, name, value, True)
     else:
         bp = acr_h3_qpack__qpacktableraw_by_pair(tbl)
-        abs_2 = (al_map_get_or(bp.get(name), value, -1) if (name in bp) else -1)
-        if (abs_2 < dropped):
+        if (not (name in bp)):
             return -1
-        elif (abs_2 <= max_ref):
-            return abs_2
         else:
-            return acr_h3_qpack__dyn_find_loop(acr_h3_qpack__qpacktable_entries(tbl), max_ref, dropped, name, value, True)
+            vm = bp.get(name)
+            if (not (value in vm)):
+                return -1
+            else:
+                abs_2 = acr_h3_qpack__idxs_pred(vm.get(value), max_ref, -1)
+                if ((abs_2 >= dropped) and (abs_2 <= max_ref)):
+                    return abs_2
+                else:
+                    return -1
 
 # RFC 9204 Section 4.5.1.1 wire encoding of Required Insert Count.
 def acr_h3_qpack__qpack_encode_ric(max_cap: int, ric: int) -> int:
@@ -1884,12 +2091,13 @@ def acr_h3_qpack__enc_field_dyn(tbl: AcrH3Qpack__QpackTable, base: int, name: st
         if (sexact >= 0):
             return cons(tbl, cons("", cons(acr_h3_qpack__qpack_encode_int(192, 6, sexact), mm)))
         else:
+            tbl1 = acr_h3_qpack__qpack_ensure_indexed(tbl)
             max_ref = (
-                al_wrap((acr_h3_qpack__qpacktable_insert_count(tbl) - 1))
+                al_wrap((acr_h3_qpack__qpacktable_insert_count(tbl1) - 1))
                 if al_truthy(can_block)
-                else al_wrap((acr_h3_qpack__qpacktable_known_received(tbl) - 1))
+                else al_wrap((acr_h3_qpack__qpacktable_known_received(tbl1) - 1))
             )
-            dexact = acr_h3_qpack__qpack_table_find_upto(tbl, max_ref, name, value)
+            dexact = acr_h3_qpack__qpack_table_find_upto(tbl1, max_ref, name, value)
             if (dexact >= 0):
                 line = (
                     acr_h3_qpack__qpack_encode_int(128, 6, al_wrap((al_wrap((base - 1)) - dexact)))
@@ -1898,21 +2106,21 @@ def acr_h3_qpack__enc_field_dyn(tbl: AcrH3Qpack__QpackTable, base: int, name: st
                 )
                 nmax = (dexact if (dexact > max_abs) else max_abs)
                 nmin = (dexact if ((min_abs < 0) or (dexact < min_abs)) else min_abs)
-                return cons(tbl, cons("", cons(line, cons(nmax, nmin))))
+                return cons(tbl1, cons("", cons(line, cons(nmax, nmin))))
             else:
                 esz = acr_h3_qpack__qpack_entry_size(name, value)
-                cap = acr_h3_qpack__qpacktable_cap(tbl)
+                cap = acr_h3_qpack__qpacktable_cap(tbl1)
                 sni = acr_h3_qpack__qpack_static_find(name, "", None)
                 lit = acr_h3_qpack__enc_lit_field(sni, name, value, use_huff, ht)
                 already = (
                     al_bool((not al_truthy(can_block))) and
-                    al_bool((acr_h3_qpack__qpack_table_find(tbl, name, value, True) >= 0))
+                    al_bool((acr_h3_qpack__qpack_table_find(tbl1, name, value, True) >= 0))
                 )
-                ev_lim = acr_h3_qpack__safe_evict_limit(tbl, min_abs)
+                ev_lim = acr_h3_qpack__safe_evict_limit(tbl1, min_abs)
                 safe_ins = (
                     (
                         (
-                            acr_h3_qpack__can_evict_to(acr_h3_qpack__qpacktable_entries(tbl), acr_h3_qpack__qpacktable_size(tbl), acr_h3_qpack__qpacktable_dropped_count(tbl), ev_lim, al_wrap((cap - esz)))
+                            acr_h3_qpack__can_evict_to(acr_h3_qpack__qpacktable_entries(tbl1), acr_h3_qpack__qpacktable_size(tbl1), acr_h3_qpack__qpacktable_dropped_count(tbl1), ev_lim, al_wrap((cap - esz)))
                             if (esz <= cap)
                             else None
                         )
@@ -1923,13 +2131,13 @@ def acr_h3_qpack__enc_field_dyn(tbl: AcrH3Qpack__QpackTable, base: int, name: st
                     else None
                 )
                 if (not al_truthy(safe_ins)):
-                    return cons(tbl, cons("", cons(lit, mm)))
+                    return cons(tbl1, cons("", cons(lit, mm)))
                 else:
-                    dni = (-1 if (sni >= 0) else acr_h3_qpack__qpack_table_find(tbl, name, "", None))
-                    inst = (acr_h3_qpack__qpack_enc_insert_name_ref(True, sni, value, use_huff, ht) if (sni >= 0) else (acr_h3_qpack__qpack_enc_insert_name_ref(None, al_wrap((al_wrap((acr_h3_qpack__qpacktable_insert_count(tbl) - 1)) - dni)), value, use_huff, ht) if (dni >= 0) else acr_h3_qpack__qpack_enc_insert_literal(name, value, use_huff, ht)))
-                    t2 = acr_h3_qpack__qpack_table_insert(tbl, name, value)
+                    dni = (-1 if (sni >= 0) else acr_h3_qpack__qpack_table_find(tbl1, name, "", None))
+                    inst = (acr_h3_qpack__qpack_enc_insert_name_ref(True, sni, value, use_huff, ht) if (sni >= 0) else (acr_h3_qpack__qpack_enc_insert_name_ref(None, al_wrap((al_wrap((acr_h3_qpack__qpacktable_insert_count(tbl1) - 1)) - dni)), value, use_huff, ht) if (dni >= 0) else acr_h3_qpack__qpack_enc_insert_literal(name, value, use_huff, ht)))
+                    t2 = acr_h3_qpack__qpack_table_insert(tbl1, name, value)
                     if (t2 is None):
-                        return cons(tbl, cons("", cons(lit, mm)))
+                        return cons(tbl1, cons("", cons(lit, mm)))
                     elif (not al_truthy(can_block)):
                         return cons(t2, cons(inst, cons(lit, mm)))
                     else:
