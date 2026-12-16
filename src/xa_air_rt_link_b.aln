@@ -191,7 +191,7 @@
          (par-p (or (xa-air-rt-refs-use-par-p u-both) (xa-air-rt-refs-use-par-p extra-roots)))
          (try-p (or par-p (xa-air-rt-refs-use-try-p u-both)))
          (clo-p (or par-p try-p (xa-air-rt-refs-use-clo-p u-both)))
-         (arena-p (or par-p (xa-air-rt-refs-use-arena-p u-both)))
+         (arena-p (or par-p (xa-air-rt-refs-use-arena-p u-both) (xa-air-rt-refs-use-arena-p extra-roots)))
          (cli-args-p (or (xa-air-rt-in-list-p "rt_b_cli_args" u-both) (xa-air-rt-in-list-p "rt_clo_cli_args" u-both)))
          (all-zero-eff (and all-zero-p (not (xa-air-rt-in-list-p "rt_w2s_jit_cli_exec" extra-roots))))
          (a0 (cons '("rt_w1n_fmt_u64_long" . "rt_w1n_fmt_u64_long_diet") (xa-air-rt-standalone-jit-alts)))
@@ -221,12 +221,7 @@
                  a3c (cons '("rt_err_i64_msg" . "rt_err_type") a3c)))
          (a3c2 (if arena-p
                  a3c1
-                 (xa-append-fast
-                   '(("rt_arena_unwind_to" . "rt_pal_futex_table_destroy")
-                     ("rt_arena_unwind_to_depth" . "rt_pal_futex_table_destroy")
-                     ("rt_w1s_sync_arenas" . "rt_pal_futex_table_destroy")
-                     ("rt_w1s_arena_grow" . "rt_pal_futex_table_init"))
-                   a3c1)))
+                 (xa-append-fast (xa-air-rt-no-arena-elf-alts) a3c1)))
          (a3d (if try-p a3c2 (cons '("rt_fatal_str" . "rt_fatal_str_plain") a3c2)))
          (ubits (xa-air-rt-diet-scan-bits u-both 0))
          (no-consts (and (not (null cmod)) (null (xa-cmod-xcmsymord cmod))

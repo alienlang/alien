@@ -67,10 +67,11 @@
       (call-void "rt_acr_scrub_qwords" (+ tc 72704) 126) (call-void "rt_acr_scrub_qwords" (+ tc 122880) 16))
 
     ;; Release the c-str marshalling buffers still linked on a retiring actor's TC (TC+70064 ffi-cleanup-top: private
-    ;; mappings are unmapped, nodes in the TC's own scratch arena need nothing) and reset the arena top TC+70080. Reap
-    ;; runs this on every TC (legacy pool, slab TC pool or unmap alike): neither rt_acr_clear_tc nor the snapshot
-    ;; restore covers these words, and a stale list would leak its mappings and make rt_acr_tc_clean refuse to detach
-    ;; the TC for every later owner. Stores only nonzero words, like rt_acr_scrub_qwords.
+    ;; mappings are unmapped, nodes in the TC's own scratch arena need nothing), reset the arena top TC+70080, and
+    ;; clear any armed arena evac_nur cooldown TC+73816/73824. Reap runs this on every TC (legacy pool, slab TC pool or
+    ;; unmap alike): neither rt_acr_clear_tc nor the snapshot restore covers these words, and a stale list would leak
+    ;; its mappings and make rt_acr_tc_clean refuse to detach the TC for every later owner. Stores only nonzero words,
+    ;; like rt_acr_scrub_qwords.
     (routine "rt_acr_tc_ffi_release" ((tc i64)) -> ()
       (attrs noguard)
       (let ((cur i64 (@l (+ tc 70064) 0)))
@@ -82,7 +83,9 @@
                 (if (== sz 1)
                   (progn (@s cur 16 0) (@s cur 24 0) (@s cur 32 0)) (if (u>= sz 4096) (sys-void munmap cur sz)))
                 (set! cur nxt))))))
-      (if (!= (@l (+ tc 70080) 0) 0) (@s (+ tc 70080) 0 0)))))
+      (if (!= (@l (+ tc 70080) 0) 0) (@s (+ tc 70080) 0 0))
+      (if (!= (@l (+ tc 73816) 0) 0) (@s (+ tc 73816) 0 0))
+      (if (!= (@l (+ tc 73824) 0) 0) (@s (+ tc 73824) 0 0)))))
 
 ;; Emit the cold-slot ledger and actor-region allocator.
 (def- xa-acr-rt-core-slab-alloc ()
@@ -565,6 +568,8 @@
                 (store i64 dp 0 0) (xadd i64 (i64->ptr (sym-addr "acr_tc_attached")) 0 d))
               (store i64 dp 0 d))) (xadd i64 (i64->ptr (sym-addr "acr_tc_attached")) 0 -1))
         (@s (+ tc 122992) 0 0) (@s (+ tc 123000) 0 0)
+        (if (!= (@l (+ tc 73816) 0) 0) (@s (+ tc 73816) 0 0))
+        (if (!= (@l (+ tc 73824) 0) 0) (@s (+ tc 73824) 0 0))
         (if (<= (@gla "acr_pool_cap") 16)
           ;; Under low ALIEN_ACR_POOL_CAP (<= 16), drop cold physical pages of retired pooled TCs.
           (call-void "rt_acr_tc_drop_cold_pages" tc)) (if (!= mslot 0)

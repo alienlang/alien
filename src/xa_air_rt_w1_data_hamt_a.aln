@@ -861,8 +861,18 @@
           (call-void "rt_w1d_sb_fuel_chk")
           (ret h))))
 
-    (routine "rt_w1d_map_alloc_slow" alloc-s ((cnt i64) (root val)) 24 6312 cnt root ((ret (i64->val (or p 5)))))
-    (routine "rt_w1d_map_alloc" alloc-f ((cnt i64) (root val)) 24 6312 cnt root ((ret (i64->val (or cur 5))))
+    (routine "rt_w1d_map_alloc_slow" alloc-s ((cnt i64) (root val)) 24 6312 cnt root
+      ((let ((ad i64 (tc-load arena-depth)))
+         (if (!= ad 0)
+           (let ((ep ptr (i64->ptr (+ (+ (tc-load base) 63424) (shl (- ad 1) 5)))))
+             (store i64 ep 16 (or (load i64 ep 16) 4)))))
+       (ret (i64->val (or p 5)))))
+    (routine "rt_w1d_map_alloc" alloc-f ((cnt i64) (root val)) 24 6312 cnt root
+      ((let ((ad i64 (tc-load arena-depth)))
+         (if (!= ad 0)
+           (let ((ep ptr (i64->ptr (+ (+ (tc-load base) 63424) (shl (- ad 1) 5)))))
+             (store i64 ep 16 (or (load i64 ep 16) 4)))))
+       (ret (i64->val (or cur 5))))
       (tailcall "rt_w1d_map_alloc_slow" cnt root))
     (routine "rt_w1d_hnode_mk1_slow" alloc-s ((bmap i64) (s0 val)) 24 6376 bmap s0 ((ret (i64->val (or p 5)))))
     (routine "rt_w1d_hnode_mk1" alloc-f ((bmap i64) (s0 val)) 24 6376 bmap s0 ((ret (i64->val (or cur 5))))
