@@ -1,0 +1,488 @@
+;;; tests/ml/m14_spec_fast_kv_commit_test.aln -- Regression tests for InferEngine speculative fast-path
+;;; (CPU_LLAMA_SPEC_RUN, CPU_LLAMA_VERIFY_F32, PLAN_DECODE_GREEDY, lm_head.f16 lazy caching, kcur=k-draft,
+;;; spec-verify EOS/length Radix KV commits, exact reservation-count commit guard, spec-blocks-safe-p KV
+;;; preservation, O(1) latest-ws scaling with 150+ retained snapshots, and O(1) Okasaki waiting-q pins).
+;;;
+;;; Run from repo root:
+;;;   build/alien -O2 --lib-dir lib --file tests/ml/m14_spec_fast_kv_commit_test.aln --run main
+
+(import sh :as sh)
+(import str :as s)
+(import ml.runtime :as rt)
+(import ml.tensor :as ten)
+(import ml.sampling :as samp)
+(import ml.hf_llama :as llama)
+(import ml.kv_pager :as kp)
+(import ml.infer_model :as mdl)
+(import ml.infer_engine :as eng)
+
+;; Fails with label unless condition holds.
+(def- assert-true ((label str) (ok-v bool)) -> bool
+  (if ok-v t (error (cat "ASSERTION FAILED: " label))))
+
+;; Fails with label unless expected i64 equals actual i64.
+(def- assert-eq-i64 ((label str) (want i64) (got i64)) -> bool
+  (if (fx= want got)
+    t
+    (error (cat "ASSERTION FAILED (" label "): expected " (str want) " got " (str got)))))
+
+;; Fails with label unless expected sym equals actual sym.
+(def- assert-eq-sym ((label str) (want sym) (got sym)) -> bool
+  (if (eq want got)
+    t
+    (error (cat "ASSERTION FAILED (" label "): expected " (str want) " got " (str got)))))
+
+;; Fails with label unless expected i64 list equals actual i64 list.
+(def- assert-eq-i64s ((label str) (want (list i64)) (got (list i64))) -> bool
+  (if (equal want got)
+    t
+    (error (cat "ASSERTION FAILED (" label "): expected " (format-sexp want) " got " (format-sexp got)))))
+
+;; Fails unless expected str equals actual str.
+(def- assert-eq-str ((label str) (want str) (got str)) -> bool
+  (if (equal want got)
+    t
+    (error (cat "ASSERTION FAILED (" label "): expected " want " got " got))))
+
+;; Unwraps (ok . val) for a typed result pair or raises with label.
+(def- (unwrap-ok a) ((label str) (r (pair sym a))) -> a
+  (if (eq (car r) 'ok)
+    (cdr r)
+    (error (cat "ASSERTION FAILED (" label "): " (format-sexp r)))))
+
+;; Builds a greedy neutral sampling config with eos-id.
+(def- greedy-cfg ((eos i64)) -> samp/SamplingConfig
+  (samp/make-samplingconfig 0.0 0 1.0 0.0 1.0 0.0 0.0 42 (list eos) nil))
+
+;; Returns first n elements of an i64 list.
+(def- take-n ((xs (list i64)) (n i64) (acc (list i64))) -> (list i64)
+  (if (or (fx<= n 0) (null xs))
+    (reverse acc)
+    (take-n (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+;; Finds the WeightSnapshot with version ver in snaps, or raises if absent.
+(def- find-snap-ver ((snaps (list eng/WeightSnapshot)) (ver i64)) -> eng/WeightSnapshot
+  (cond
+    ((null snaps) (error (cat "ASSERTION FAILED: missing weight snapshot ver " (str ver))))
+    ((fx= (eng/weightsnapshot-weight-ver (car snaps)) ver) (car snaps))
+    (t (find-snap-ver (cdr snaps) ver))))
+
+;; Appends a trace tag to log-path whenever an RPC line invokes a speculative fast-path verb.
+(def- trace-record-rpc! ((log-path str) (line str)) -> bool (!io !fs !try)
+  (let* ((_a (if (s/contains line "CPU_LLAMA_SPEC_RUN")
+               (append-file log-path "CPU_LLAMA_SPEC_RUN\n") nil))
+         (_b (if (s/contains line "CPU_LLAMA_VERIFY_F32")
+               (append-file log-path "CPU_LLAMA_VERIFY_F32\n") nil))
+         (_c (if (s/contains line "PLAN_DECODE_GREEDY ")
+               (let* ((parts (s/split-ws line))
+                      (cnt (if (fx>= (len parts) 5) (nth 4 parts) "?")))
+                 (append-file log-path (cat "PLAN_DECODE_GREEDY:" cnt "\n")))
+               nil)))
+    t))
+
+;; Forwards AF_UNIX RPC lines between client and real daemon while logging fast-path verbs.
+(def- proxy-forward-loop ((cfd i64) (rfd i64) (lfd i64) (log-path str)) -> i64 (!io !fs !net !try)
+  (let ((rd (xa-try (lambda () (unix-read-line-bounded cfd 16777216 60000)))))
+    (if (or (not (eq (at rd 0) 'ok)) (null (at rd 1)))
+      (let ((_c1 (xa-try (lambda () (unix-close cfd))))
+            (_c2 (xa-try (lambda () (unix-close rfd))))
+            (_c3 (xa-try (lambda () (unix-close lfd)))))
+        0)
+      (let ((line (s/rstrip-nl (at rd 1))))
+        (if (s/contains line "SHM_INIT")
+          (let ((_w (xa-try (lambda () (unix-write-bounded cfd "ERR 2 DISABLED\n" 10000)))))
+            (proxy-forward-loop cfd rfd lfd log-path))
+          (let* ((_tr (trace-record-rpc! log-path line))
+                 (_w1 (xa-try (lambda () (unix-write-bounded rfd (cat line "\n") 60000))))
+                 (rr (xa-try (lambda () (unix-read-line-bounded rfd 16777216 60000))))
+                 (resp (if (and (eq (at rr 0) 'ok) (stringp (at rr 1))) (s/rstrip-nl (at rr 1)) "ERR 0 EOF"))
+                 (_w2 (xa-try (lambda () (unix-write-bounded cfd (cat resp "\n") 60000)))))
+            (if (s/contains line "SHUTDOWN")
+              (let ((_c1 (xa-try (lambda () (unix-close cfd))))
+                    (_c2 (xa-try (lambda () (unix-close rfd))))
+                    (_c3 (xa-try (lambda () (unix-close lfd)))))
+                0)
+              (proxy-forward-loop cfd rfd lfd log-path))))))))
+
+;; Actor entrypoint accepting one client connection and bridging it to real-sock.
+(def- proxy-actor-main ((lfd i64) (real-sock str) (log-path str)) -> i64 (!io !fs !net !try)
+  (let* ((cfd (unix-accept lfd))
+         (rfd (unix-connect real-sock)))
+    (proxy-forward-loop cfd rfd lfd log-path)))
+
+;; Holds a traced runtime session, underlying daemon process handle, and RPC trace log path.
+(struct TracedSess (sess rt/RtSession) (ph i64) (log str))
+
+;; Spawns the real CPU daemon behind an in-process AF_UNIX RPC tracing actor.
+(def- start-traced-session! ((rt-bin str) (tmp str)) -> TracedSess (!io !fs !net !exec !actors !try)
+  (let* ((ph (proc-spawn (list rt-bin "--backend" "cpu")))
+         (rline (s/trim (proc-read-line ph)))
+         (parts (s/split-ws rline))
+         (_chk (assert-true "real daemon READY" (and (fx= (len parts) 4) (equal (car parts) "READY"))))
+         (real-sock (nth 1 parts))
+         (real-dir (nth 2 parts))
+         (psock (sh/path-join tmp "trace.sock"))
+         (log-path (sh/path-join tmp "rpc_trace.log"))
+         (wrapper (sh/path-join tmp "proxy_rt.sh"))
+         (_wl (write-file log-path ""))
+         (lfd (unix-listen psock))
+         (_sp (spawn proxy-actor-main (list lfd real-sock log-path)))
+         (_ws (write-file wrapper (cat "#!/bin/sh\nprintf 'READY %s %s cpu\\n' '" psock "' '" real-dir "'\n")))
+         (_cc (assert-true "chmod wrapper" (sh/chmod "755" wrapper)))
+         (sess (unwrap-ok "start traced cpu" (rt/rt-start wrapper "cpu"))))
+    (make-tracedsess sess ph log-path)))
+
+;; Clears the RPC trace log prior to a measured test case.
+(def- reset-trace! ((log-path str)) -> bool (!io !fs !try)
+  (let ((_w (write-file log-path ""))) t))
+
+;; Counts lines in lines matching want (exact when prefix-p is nil, prefix otherwise).
+(def- count-lines-loop ((lines (list str)) (want str) (prefix-p bool) (acc i64)) -> i64
+  (if (null lines)
+    acc
+    (let* ((ln (car lines))
+           (hit (if prefix-p (s/starts-with ln want) (equal ln want))))
+      (count-lines-loop (cdr lines) want prefix-p (if hit (fx+ acc 1) acc)))))
+
+;; Counts matching RPC trace entries written to log-path.
+(def- trace-count ((log-path str) (want str) (prefix-p bool)) -> i64 (!io !fs-ro !try)
+  (let ((raw (read-file log-path)))
+    (if (fx= (len raw) 0) 0 (count-lines-loop (s/split-lines raw) want prefix-p 0))))
+
+;; Asserts daemon active_handles equals want.
+(def- assert-handles! ((label str) (sess rt/RtSession) (want i64)) -> bool (!io !net !try)
+  (let ((info (unwrap-ok "rt-info" (rt/rt-info sess))))
+    (assert-eq-str (cat label " active_handles") (str want) (map-get-or info "active_handles" "-1"))))
+
+;; Submits n waiting requests onto eng, returning (eng' . fifo-req-ids).
+(def- submit-n-reqs! ((eng eng/InferEngine) (scfg samp/SamplingConfig) (n i64)
+                      (acc (list i64))) -> (pair eng/InferEngine (list i64)) (!io !fs !net !try)
+  (if (fx<= n 0)
+    (cons eng (reverse acc))
+    (let ((r (unwrap-ok "submit req" (eng/infer-submit-request! eng '(1 2) "" scfg nil 2))))
+      (submit-n-reqs! (car r) scfg (fx- n 1) (cons (cdr r) acc)))))
+
+;; Steps scheduler until no active or waiting requests remain (bounded by fuel).
+(def- drain-sched! ((eng eng/InferEngine) (fuel i64)) -> eng/InferEngine (!io !fs !net !try)
+  (if (fx<= fuel 0)
+    eng
+    (let ((eng1 (unwrap-ok "sched step" (eng/infer-step-scheduler! eng))))
+      (if (and (null (eng/inferengine-waiting eng1))
+               (fx= (map-get-or (eng/infer-engine-stats eng1) "waiting" -1) 0))
+        (let ((eng2 (unwrap-ok "sched step 2" (eng/infer-step-scheduler! eng1))))
+          (if (fx<= fuel 1) eng2 (drain-sched! eng2 (fx- fuel 2))))
+        (drain-sched! eng1 (fx- fuel 1))))))
+
+;; Runs standalone greedy generation for one prompt and tears down the engine cleanly.
+(def- run-standalone! ((sess rt/RtSession) (cfg mdl/InferModelConfig)
+                       (params (map str ten/Tensor))
+                       (prompt (list i64)) (scfg samp/SamplingConfig) (max-new i64))
+  -> (list i64) (!io !fs !net !try)
+  (let* ((e0 (unwrap-ok "std init" (eng/infer-engine-init-live! sess cfg params 'none 16 4 nil)))
+         (rg (unwrap-ok "std gen" (eng/infer-generate-batch! e0 (list prompt) "" scfg nil max-new)))
+         (toks (eng/rolloutresult-gen-ids (car (cdr rg))))
+         (_td (unwrap-ok "std td" (eng/infer-engine-teardown! (car rg)))))
+    toks))
+
+;; Builds n synthetic retired empty WeightSnapshots with versions 1..n (no daemon handles).
+(def- make-dummy-snaps ((cfg mdl/InferModelConfig) (i i64) (n i64)
+                        (acc (list eng/WeightSnapshot))) -> (list eng/WeightSnapshot)
+  (if (fx> i n)
+    (reverse acc)
+    (let* ((mw (mdl/make-modelweights 'llama cfg 'none (map) (map) nil (map)))
+           (pl (mdl/infer-fwd-plan mw))
+           (ws (eng/make-weightsnapshot i mw 0 t pl)))
+      (make-dummy-snaps cfg (fx+ i 1) n (cons ws acc)))))
+
+;; Prepends n retired dummy snapshots (1..n) ahead of eng's live snapshot renumbered to n+1.
+(def- wrap-with-retained-snaps ((eng eng/InferEngine) (n i64)) -> eng/InferEngine
+  (let* ((cfg (eng/inferengine-cfg eng))
+         (live0 (car (eng/inferengine-weight-snaps eng)))
+         (live-ver (fx+ n 1))
+         (live1 (eng/make-weightsnapshot live-ver (eng/weightsnapshot-weights live0)
+                  (eng/weightsnapshot-active-reqs live0) nil (eng/weightsnapshot-plan live0)))
+         (snaps (append (make-dummy-snaps cfg 1 n nil) (list live1))))
+    (eng/make-inferengine (eng/inferengine-sess eng) cfg (eng/inferengine-pager eng)
+      (eng/inferengine-k-pools eng) (eng/inferengine-v-pools eng) snaps
+      (eng/inferengine-adapter-snaps eng) (eng/inferengine-requests eng)
+      (eng/inferengine-waiting eng) (eng/inferengine-next-req-id eng)
+      (eng/inferengine-next-seq-id eng) (eng/inferengine-block-size eng)
+      (eng/inferengine-max-blocks eng) (eng/inferengine-prefill-chunk-size eng)
+      (eng/inferengine-faults eng))))
+
+;; Case 1: CPU_LLAMA_SPEC_RUN RPC trace + lm_head.f16 cache + mid-run EOS exact n-res commit guard.
+(def- test-daemon-fast-and-f16! ((sess rt/RtSession) (log-path str)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((cfg (mdl/make-infermodelconfig 'llama 1 1 1 32 32 32 32 128 1.0e-5 10000.0 0 '(31) t))
+         (scfg (greedy-cfg 31))
+         (params (llama/llama-init-params (llama/make-llamaconfig 32 32 32 1 1 1 128 1.0e-5 10000.0 t) 7))
+         (ns (kp/make-cachenamespace 1 "" 0 'none))
+         (toks-std (run-standalone! sess cfg params '(1) scfg 8))
+         (e-d (unwrap-ok "c1 d init" (eng/infer-engine-init-live! sess cfg params 'ggml_q8_0 16 4 nil)))
+         (e-t (unwrap-ok "c1 t init" (eng/infer-engine-init-live! sess cfg params 'none 16 4 nil)))
+         (_rt1 (reset-trace! log-path))
+         (r (unwrap-ok "c1 spec" (eng/infer-spec-generate! e-d e-t '(1) scfg 4 8)))
+         (n-spec1 (trace-count log-path "CPU_LLAMA_SPEC_RUN" nil))
+         (d-after (nth 5 r))
+         (t-after (nth 6 r))
+         (d-ws (car (eng/inferengine-weight-snaps d-after)))
+         (has-f16 (has (mdl/modelweights-fp-handles (eng/weightsnapshot-weights d-ws)) "lm_head.f16"))
+         (mt (kp/pager-match-prefix (eng/inferengine-pager t-after) ns (append '(1) (nth 0 r)))))
+    (assert-eq-i64s "c1 daemon toks == standalone" toks-std (nth 0 r))
+    (assert-true "c1 daemon cached lm_head.f16 on tied ggml draft" has-f16)
+    (assert-eq-i64 "c1 CPU_LLAMA_SPEC_RUN RPC count == 1" 1 n-spec1)
+    (assert-eq-i64 "c1 daemon rounds == 2" 2 (nth 3 r))
+    (assert-eq-i64 "c1 daemon drafted == 5" 5 (nth 2 r))
+    (assert-eq-i64 "c1 daemon accepted == 5" 5 (nth 1 r))
+    (assert-true "c1 daemon target Radix KV committed >= 8 toks" (fx>= (at (cdr mt) 2) 8))
+    (unwrap-ok "c1 td d" (eng/infer-engine-teardown! d-after))
+    (unwrap-ok "c1 td t" (eng/infer-engine-teardown! t-after))
+    (assert-handles! "c1 zero leaks" sess 0)
+    (print "  [OK] Case 1a: CPU_LLAMA_SPEC_RUN RPC verified + lm_head.f16 cache + Radix KV commit")
+    t))
+
+;; Case 1b: untied ggml_q8_0 draft stopping early on EOS inside CPU_LLAMA_SPEC_RUN pins exact n-res guard.
+(def- test-daemon-early-eos-nres! ((sess rt/RtSession) (log-path str)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((cfg (mdl/make-infermodelconfig 'llama 1 1 1 32 32 32 32 128 1.0e-5 10000.0 0 '(31) nil))
+         (scfg0 (greedy-cfg 31))
+         (params (llama/llama-init-params (llama/make-llamaconfig 32 32 32 1 1 1 128 1.0e-5 10000.0 nil) 7))
+         (toks-u (run-standalone! sess cfg params '(1) scfg0 8))
+         (eos-tok (nth 3 toks-u))
+         (scfg-eos (greedy-cfg eos-tok))
+         (toks-eos-std (run-standalone! sess cfg params '(1) scfg-eos 8))
+         (e-d (unwrap-ok "c1b d init" (eng/infer-engine-init-live! sess cfg params 'ggml_q8_0 16 4 nil)))
+         (e-t (unwrap-ok "c1b t init" (eng/infer-engine-init-live! sess cfg params 'none 16 4 nil)))
+         (_rt (reset-trace! log-path))
+         (r (unwrap-ok "c1b spec" (eng/infer-spec-generate! e-d e-t '(1) scfg-eos 4 8)))
+         (n-spec (trace-count log-path "CPU_LLAMA_SPEC_RUN" nil)))
+    (assert-true "c1b early EOS stops before max-new" (fx< (length toks-eos-std) 8))
+    (assert-eq-i64 "c1b CPU_LLAMA_SPEC_RUN RPC count == 1" 1 n-spec)
+    (assert-eq-sym "c1b reason == 'stop (exact n-res partial commit)" 'stop (nth 4 r))
+    (assert-eq-i64s "c1b toks == standalone EOS prefix" toks-eos-std (nth 0 r))
+    (unwrap-ok "c1b td d" (eng/infer-engine-teardown! (nth 5 r)))
+    (unwrap-ok "c1b td t" (eng/infer-engine-teardown! (nth 6 r)))
+    (assert-handles! "c1b zero leaks" sess 0)
+    (print "  [OK] Case 1b: CPU_LLAMA_SPEC_RUN early EOS partial commit (specres-n-res guard pinned)")
+    t))
+
+;; Case 2 & 3: CPU_LLAMA_VERIFY_F32 + PLAN_DECODE_GREEDY RPC pins, kcur=k-draft, and EOS/length KV commits.
+(def- test-verify-kv-commit-and-eos! ((sess rt/RtSession) (log-path str)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((cfg (mdl/make-infermodelconfig 'llama 1 1 1 32 32 32 32 128 1.0e-5 10000.0 0 '(31) nil))
+         (scfg (greedy-cfg 31))
+         (params (llama/llama-init-params (llama/make-llamaconfig 32 32 32 1 1 1 128 1.0e-5 10000.0 nil) 7))
+         (ns (kp/make-cachenamespace 1 "" 0 'none))
+         (toks-std (run-standalone! sess cfg params '(1 2 3 4) scfg 6))
+         (e-d2 (unwrap-ok "c2 d init" (eng/infer-engine-init-live! sess cfg params 'none 16 4 nil)))
+         (e-t2 (unwrap-ok "c2 t init" (eng/infer-engine-init-live! sess cfg params 'none 16 4 nil)))
+         (_rt2 (reset-trace! log-path))
+         (r2 (unwrap-ok "c2 spec" (eng/infer-spec-generate! e-d2 e-t2 '(1 2 3 4) scfg 4 6)))
+         (n-ver2 (trace-count log-path "CPU_LLAMA_VERIFY_F32" nil))
+         (n-pdg4 (trace-count log-path "PLAN_DECODE_GREEDY:4" nil))
+         (mt2 (kp/pager-match-prefix (eng/inferengine-pager (nth 6 r2)) ns (append '(1 2 3 4) (nth 0 r2))))
+         (md2 (kp/pager-match-prefix (eng/inferengine-pager (nth 5 r2)) ns (append '(1 2 3 4) (nth 0 r2))))
+         (eos-tok (nth 4 toks-std))
+         (scfg-eos (greedy-cfg eos-tok))
+         (e-d3 (unwrap-ok "c3 d init" (eng/infer-engine-init-live! sess cfg params 'none 16 4 nil)))
+         (e-t3 (unwrap-ok "c3 t init" (eng/infer-engine-init-live! sess cfg params 'none 16 4 nil)))
+         (r3 (unwrap-ok "c3 spec" (eng/infer-spec-generate! e-d3 e-t3 '(1 2 3 4) scfg-eos 4 6)))
+         (mt3 (kp/pager-match-prefix (eng/inferengine-pager (nth 6 r3)) ns (append '(1 2 3 4) (nth 0 r3)))))
+    (assert-eq-i64s "c2 length toks == standalone" toks-std (nth 0 r2))
+    (assert-eq-sym "c2 length reason == 'length" 'length (nth 4 r2))
+    (assert-eq-i64 "c2 kcur=k-draft rounds == 1" 1 (nth 3 r2))
+    (assert-eq-i64 "c2 drafted == 4" 4 (nth 2 r2))
+    (assert-eq-i64 "c2 accepted == 4" 4 (nth 1 r2))
+    (assert-true "c2 CPU_LLAMA_VERIFY_F32 RPC executed" (fx>= n-ver2 1))
+    (assert-true "c2 PLAN_DECODE_GREEDY count=4 RPC executed" (fx>= n-pdg4 1))
+    (assert-true "c2 target Radix KV committed >= 8 toks" (fx>= (at (cdr mt2) 2) 8))
+    (assert-true "c2 draft Radix KV committed >= 8 toks" (fx>= (at (cdr md2) 2) 8))
+    (assert-eq-sym "c3 eos reason == 'stop" 'stop (nth 4 r3))
+    (assert-eq-i64s "c3 eos toks == prefix5" (take-n toks-std 5 nil) (nth 0 r3))
+    (assert-eq-i64 "c3 eos rounds == 1" 1 (nth 3 r3))
+    (assert-true "c3 eos target Radix KV committed >= 8 toks" (fx>= (at (cdr mt3) 2) 8))
+    (unwrap-ok "c2 td d" (eng/infer-engine-teardown! (nth 5 r2)))
+    (unwrap-ok "c2 td t" (eng/infer-engine-teardown! (nth 6 r2)))
+    (unwrap-ok "c3 td d" (eng/infer-engine-teardown! (nth 5 r3)))
+    (unwrap-ok "c3 td t" (eng/infer-engine-teardown! (nth 6 r3)))
+    (assert-handles! "c2+c3 zero leaks" sess 0)
+    (print "  [OK] Case 2+3: VERIFY_F32 + PLAN_DECODE_GREEDY RPCs + kcur=k-draft + EOS/length KV commit")
+    t))
+
+;; Case 4: mismatched draft partial-prefix commit parity + batched draft/verify RPC execution.
+(def- test-mismatch-parity! ((sess rt/RtSession) (log-path str)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((cfg (mdl/make-infermodelconfig 'llama 1 1 1 32 32 32 32 128 1.0e-5 10000.0 0 '(31) nil))
+         (scfg (greedy-cfg 31))
+         (p-tgt (llama/llama-init-params (llama/make-llamaconfig 32 32 32 1 1 1 128 1.0e-5 10000.0 nil) 7))
+         (p-drf (llama/llama-init-params (llama/make-llamaconfig 32 32 32 1 1 1 128 1.0e-5 10000.0 nil) 19))
+         (toks-std (run-standalone! sess cfg p-tgt '(1 2 3 4) scfg 10))
+         (e-d (unwrap-ok "c4 d init" (eng/infer-engine-init-live! sess cfg p-drf 'none 16 4 nil)))
+         (e-t (unwrap-ok "c4 t init" (eng/infer-engine-init-live! sess cfg p-tgt 'none 16 4 nil)))
+         (_rt (reset-trace! log-path))
+         (r (unwrap-ok "c4 spec" (eng/infer-spec-generate! e-d e-t '(1 2 3 4) scfg 4 10)))
+         (n-ver (trace-count log-path "CPU_LLAMA_VERIFY_F32" nil))
+         (n-pdg (trace-count log-path "PLAN_DECODE_GREEDY:" t)))
+    (assert-eq-i64s "c4 mismatch toks == standalone" toks-std (nth 0 r))
+    (assert-true "c4 mismatch rejected some proposals" (fx< (nth 1 r) (nth 2 r)))
+    (assert-true "c4 VERIFY_F32 executed" (fx>= n-ver 1))
+    (assert-true "c4 PLAN_DECODE_GREEDY executed" (fx>= n-pdg 1))
+    (unwrap-ok "c4 td d" (eng/infer-engine-teardown! (nth 5 r)))
+    (unwrap-ok "c4 td t" (eng/infer-engine-teardown! (nth 6 r)))
+    (assert-handles! "c4 zero leaks" sess 0)
+    (print "  [OK] Case 4: mismatched-draft partial-prefix parity + fast-path RPCs")
+    t))
+
+;; Case 5: small KV pool + mid-round EOS + immediate reuse of earlier prompt pins sf/spec-blocks-safe-p.
+(def- test-spec-blocks-safe-kv-pin! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (let* ((cfg (mdl/make-infermodelconfig 'llama 2 2 2 32 16 64 32 128 1.0e-5 10000.0 0 '(31) nil))
+         (scfg (greedy-cfg 31))
+         (params (llama/llama-init-params (llama/make-llamaconfig 32 32 64 2 2 2 128 1.0e-5 10000.0 nil) 1))
+         (prompt-a '(1 2 3 4 5 6 7 8 9 10 11 12))
+         (prompt-a-ext '(1 2 3 4 5 6 7 8 21))
+         (prompt-b '(13 14 15 16 17 18 19 20))
+         (cold-a-ext (run-standalone! sess cfg params prompt-a-ext scfg 6))
+         (cold-b (run-standalone! sess cfg params prompt-b scfg 10))
+         (scfg-b-eos (greedy-cfg (nth 1 cold-b)))
+         (e-d (unwrap-ok "c5 d init" (eng/infer-engine-init-live! sess cfg params 'none 16 4 nil)))
+         ;; Tight 5-block target pool: prompt-a caches 3 Radix blocks, leaving 2 free blocks for prompt-b.
+         (e-t0 (unwrap-ok "c5 t init" (eng/infer-engine-init-live! sess cfg params 'none 5 4 nil)))
+         (ra (unwrap-ok "c5 cache A" (eng/infer-generate-batch! e-t0 (list prompt-a) "" scfg nil 1)))
+         (e-t1 (car ra))
+         ;; Speculative run on prompt-b fills the 2 free blocks, then hits mid-round EOS at token 2.
+         (rb (unwrap-ok "c5 spec B" (eng/infer-spec-generate! e-d e-t1 prompt-b scfg-b-eos 8 10)))
+         (e-t2 (nth 6 rb))
+         ;; Immediately reuse prompt-a's first 8 cached tokens: corrupted Block 1 diverges from cold-a-ext.
+         (rc (unwrap-ok "c5 reuse A" (eng/infer-generate-batch! e-t2 (list prompt-a-ext) "" scfg nil 6)))
+         (rr-a (car (cdr rc))))
+    (assert-eq-sym "c5 spec B stopped on EOS" 'stop (nth 4 rb))
+    (assert-eq-i64 "c5 reused 8 cached Radix tokens from prompt-a" 8 (eng/rolloutresult-cached-prefix-tokens rr-a))
+    (assert-eq-i64s "c5 reused prompt-a matches cold standalone (no KV overwrite)" cold-a-ext
+                    (eng/rolloutresult-gen-ids rr-a))
+    (unwrap-ok "c5 td d" (eng/infer-engine-teardown! (nth 5 rb)))
+    (unwrap-ok "c5 td t" (eng/infer-engine-teardown! (car rc)))
+    (assert-handles! "c5 zero leaks" sess 0)
+    (print "  [OK] Case 5: sf/spec-blocks-safe-p KV corruption pin (5-block pool + mid-round EOS + reuse)")
+    t))
+
+;; Case 6: Okasaki waiting-q pins (front/back/mid cancel, partial admission FIFO, preemption to front,
+;; and removal from middle of a multi-element front list + back removal preserving front order).
+(def- test-okasaki-waiting-q! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (let* ((cfg (mdl/make-infermodelconfig 'llama 1 1 1 32 32 32 32 128 1.0e-5 10000.0 0 '(31) nil))
+         (scfg (greedy-cfg 31))
+         (params (llama/llama-init-params (llama/make-llamaconfig 32 32 32 1 1 1 128 1.0e-5 10000.0 nil) 7))
+         ;; Part A: submit 5, cancel front/back/mid, verify FIFO order and drain.
+         (e0 (unwrap-ok "c6a init" (eng/infer-engine-init-live! sess cfg params 'none 16 4 nil)))
+         (sub (submit-n-reqs! e0 scfg 5 nil))
+         (rids (cdr sub))
+         (e1 (unwrap-ok "c6a cancel front" (eng/infer-cancel-request! (car sub) (nth 0 rids))))
+         (e2 (unwrap-ok "c6a cancel back" (eng/infer-cancel-request! e1 (nth 4 rids))))
+         (e3 (unwrap-ok "c6a cancel mid" (eng/infer-cancel-request! e2 (nth 2 rids))))
+         (e4 (drain-sched! e3 8))
+         ;; Part B: 5-block pool triggers partial admission (r4 admitted, r5/r6 stay FIFO) + 3x preemption
+         ;; into front [r2 r3 r4] + mid-front cancel (r3) + back cancel (r5) preserving front order.
+         (p0 (unwrap-ok "c6b init" (eng/infer-engine-init-live! sess cfg params 'none 5 4 nil)))
+         (s0 (unwrap-ok "c6b r0" (eng/infer-submit-request! p0 '(1 2 3 4) "" scfg nil 6)))
+         (s1 (unwrap-ok "c6b r1" (eng/infer-submit-request! (car s0) '(5 6 7 8) "" scfg nil 6)))
+         (s2 (unwrap-ok "c6b r2" (eng/infer-submit-request! (car s1) '(9 10 11 12) "" scfg nil 6)))
+         (s3 (unwrap-ok "c6b r3" (eng/infer-submit-request! (car s2) '(13 14 15 16) "" scfg nil 6)))
+         ;; Step 1 admits r0..r3 and prefills 4 blocks (4/5 full, 1 free block left).
+         (p1 (unwrap-ok "c6b step1" (eng/infer-step-scheduler! (car s3))))
+         (s4 (unwrap-ok "c6b r4" (eng/infer-submit-request! p1 '(17 18 19 20) "" scfg nil 6)))
+         (s5 (unwrap-ok "c6b r5" (eng/infer-submit-request! (car s4) '(1 1 2 2 3 3 4 4) "" scfg nil 2)))
+         (s6 (unwrap-ok "c6b r6" (eng/infer-submit-request! (car s5) '(5 5 6 6 7 7 8 8) "" scfg nil 2)))
+         ;; Step 2 admits r4 (1 block fits), keeps r5/r6 FIFO in back, then preempts r4,r3,r2 to front.
+         (p2 (unwrap-ok "c6b step2" (eng/infer-step-scheduler! (car s6))))
+         (id2 (cdr s2)) (id3 (cdr s3)) (id4 (cdr s4)) (id5 (cdr s5)) (id6 (cdr s6))
+         (p3 (unwrap-ok "c6b cancel mid-front" (eng/infer-cancel-request! p2 id3)))
+         (p4 (unwrap-ok "c6b cancel back" (eng/infer-cancel-request! p3 id5)))
+         (p5 (drain-sched! p4 40)))
+    (assert-eq-i64s "c6a FIFO after front/back/mid cancel" (list (nth 1 rids) (nth 3 rids))
+                    (eng/inferengine-waiting e3))
+    (assert-eq-i64 "c6a waiting count == 2" 2 (map-get-or (eng/infer-engine-stats e3) "waiting" -1))
+    (assert-true "c6a waiting empty after drain" (null (eng/inferengine-waiting e4)))
+    (assert-eq-i64s "c6b preempted [r2 r3 r4] at front ahead of FIFO [r5 r6]"
+                    (list id2 id3 id4 id5 id6) (eng/inferengine-waiting p2))
+    (assert-eq-i64s "c6b cancel middle of front removes r3 cleanly"
+                    (list id2 id4 id5 id6) (eng/inferengine-waiting p3))
+    (assert-eq-i64s "c6b cancel back preserves front [r2 r4] order"
+                    (list id2 id4 id6) (eng/inferengine-waiting p4))
+    (assert-true "c6b waiting empty after drain" (null (eng/inferengine-waiting p5)))
+    (unwrap-ok "c6a td" (eng/infer-engine-teardown! e4))
+    (unwrap-ok "c6b td" (eng/infer-engine-teardown! p5))
+    (assert-handles! "c6 zero leaks" sess 0)
+    (print "  [OK] Case 6: Okasaki waiting-q FIFO, partial admission, preempt-to-front, mid-front/back cancel")
+    t))
+
+;; Case 7: O(1) latest-ws scaling pin with 150 retained retired snapshots ahead of version 151.
+(def- test-retained-snapshots-scaling! ((sess rt/RtSession) (log-path str)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((cfg-t (mdl/make-infermodelconfig 'llama 1 1 1 32 32 32 32 128 1.0e-5 10000.0 0 '(31) t))
+         (cfg-u (mdl/make-infermodelconfig 'llama 1 1 1 32 32 32 32 128 1.0e-5 10000.0 0 '(31) nil))
+         (scfg (greedy-cfg 31))
+         (p-t (llama/llama-init-params (llama/make-llamaconfig 32 32 32 1 1 1 128 1.0e-5 10000.0 t) 7))
+         (p-u (llama/llama-init-params (llama/make-llamaconfig 32 32 32 1 1 1 128 1.0e-5 10000.0 nil) 7))
+         (std-t (run-standalone! sess cfg-t p-t '(1) scfg 8))
+         (std-u (run-standalone! sess cfg-u p-u '(1 2 3 4) scfg 8))
+         ;; 7a: daemon fast path with 151 snapshots on both draft and target.
+         (ed0 (wrap-with-retained-snaps
+                (unwrap-ok "c7a d init" (eng/infer-engine-init-live! sess cfg-t p-t 'ggml_q8_0 16 4 nil)) 150))
+         (et0 (wrap-with-retained-snaps
+                (unwrap-ok "c7a t init" (eng/infer-engine-init-live! sess cfg-t p-t 'none 16 4 nil)) 150))
+         (_rt1 (reset-trace! log-path))
+         (r1 (unwrap-ok "c7a spec" (eng/infer-spec-generate! ed0 et0 '(1) scfg 4 8)))
+         (n-sp1 (trace-count log-path "CPU_LLAMA_SPEC_RUN" nil))
+         (ws151 (find-snap-ver (eng/inferengine-weight-snaps (nth 5 r1)) 151))
+         ;; 7b: stepwise verify/propose path with 151 snapshots on both draft and target.
+         (ed2 (wrap-with-retained-snaps
+                (unwrap-ok "c7b d init" (eng/infer-engine-init-live! sess cfg-u p-u 'none 16 4 nil)) 150))
+         (et2 (wrap-with-retained-snaps
+                (unwrap-ok "c7b t init" (eng/infer-engine-init-live! sess cfg-u p-u 'none 16 4 nil)) 150))
+         (_rt2 (reset-trace! log-path))
+         (r2 (unwrap-ok "c7b spec" (eng/infer-spec-generate! ed2 et2 '(1 2 3 4) scfg 4 8)))
+         (n-v2 (trace-count log-path "CPU_LLAMA_VERIFY_F32" nil))
+         (n-p2 (trace-count log-path "PLAN_DECODE_GREEDY:" t)))
+    (assert-eq-i64 "c7a retained snapshots == 151" 151 (map-get-or (eng/infer-engine-stats ed0) "weight_snapshots" -1))
+    (assert-eq-i64s "c7a daemon toks == standalone" std-t (nth 0 r1))
+    (assert-eq-i64 "c7a CPU_LLAMA_SPEC_RUN == 1" 1 n-sp1)
+    (assert-true "c7a lm_head.f16 cached on ver 151"
+                 (has (mdl/modelweights-fp-handles (eng/weightsnapshot-weights ws151)) "lm_head.f16"))
+    (assert-eq-i64s "c7b verify toks == standalone" std-u (nth 0 r2))
+    (assert-true "c7b VERIFY_F32 >= 1" (fx>= n-v2 1))
+    (assert-true "c7b PLAN_DECODE_GREEDY >= 1" (fx>= n-p2 1))
+    (unwrap-ok "c7a td d" (eng/infer-engine-teardown! (nth 5 r1)))
+    (unwrap-ok "c7a td t" (eng/infer-engine-teardown! (nth 6 r1)))
+    (unwrap-ok "c7b td d" (eng/infer-engine-teardown! (nth 5 r2)))
+    (unwrap-ok "c7b td t" (eng/infer-engine-teardown! (nth 6 r2)))
+    (assert-handles! "c7 zero leaks" sess 0)
+    (print "  [OK] Case 7: O(1) latest-ws with 151 retained snapshots (daemon + stepwise parity)")
+    t))
+
+;; Resolves optional ALIEN_ML_RT_BIN env override or builds a fresh temp daemon.
+(def- resolve-rt-bin! ((tmp str)) -> str (!io !fs !fs-ro !exec !try)
+  (let ((env-rt (sh/getenv "ALIEN_ML_RT_BIN")))
+    (if (and (stringp env-rt) (fx> (len env-rt) 0) (sh/file-p env-rt) (sh/exec-p env-rt))
+      env-rt
+      (unwrap-ok "build daemon" (rt/rt-build-daemon (sh/path-join tmp "rt") nil)))))
+
+;; Entrypoint running all speculative fast-path, KV-commit, scaling, and waiting-q regressions.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !actors !try)
+  (let* ((tmp (sh/mktemp-dir "m14_spec_kv_"))
+         (res (xa-try
+                (lambda ()
+                  (let* ((rt-bin (resolve-rt-bin! tmp))
+                         (tr (start-traced-session! rt-bin tmp))
+                         (sess (tracedsess-sess tr))
+                         (real-ph (tracedsess-ph tr))
+                         (log-path (tracedsess-log tr)))
+                    (print (cat "=== M14 Spec Fast-Path & KV Commit Test (rt=" rt-bin ") ==="))
+                    (test-daemon-fast-and-f16! sess log-path)
+                    (test-daemon-early-eos-nres! sess log-path)
+                    (test-verify-kv-commit-and-eos! sess log-path)
+                    (test-mismatch-parity! sess log-path)
+                    (test-spec-blocks-safe-kv-pin! sess)
+                    (test-okasaki-waiting-q! sess)
+                    (test-retained-snapshots-scaling! sess log-path)
+                    (unwrap-ok "stop traced cpu" (rt/rt-stop sess))
+                    (let ((_rw (xa-try (lambda () (proc-wait real-ph))))) nil)
+                    (print "M14_SPEC_FAST_KV_COMMIT_PASSED")
+                    t))))
+         (_rm (sh/rm-rf tmp)))
+    (if (and (vecp res) (eq (at res 0) 'ok))
+      0
+      (error (cat "M14_SPEC_FAST_KV_COMMIT FAILED: " (format-sexp res))))))
