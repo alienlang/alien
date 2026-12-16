@@ -1228,14 +1228,79 @@
   ;; 9. IVF-SQ8 Quantized Index
   ;; ---------------------------------------------------------------------------
 
-  ;; Inverted-file index: a k-means coarse quantizer over dense lists. Each list keeps its vectors in one
-  ;; contiguous f32 slab (with cached norms and external ids) for the gather-dot scan, plus the 8-bit
-  ;; scalar-quantized code of every vector (per-dimension min/step trained on the data) as its compact u8 form.
-  (struct IvfSq8Index
+  ;; Contiguous slab chunk of 64 * 2^j rows appended to an IVF list.
+  (struct IvfChunk
+    (flat f32-vec) (norms f64-vec) (ids i64-vec) (codes (vec u8-vec)))
+
+  ;; Persistent per-list append overlay: chunks merged like a binary counter (newest first, O(log n) of them, c-rows
+  ;; rows in all) plus a < 64-row staged tail kept as a ready-to-scan slab and id vector (other side lists newest-first).
+  (struct IvfTail
+    (chunks (list IvfChunk)) (c-rows i64) (t-flat f32-vec) (t-norms (list f64))
+    (t-ids i64-vec) (t-codes (list u8-vec)) (t-len i64))
+
+  ;; Empty per-list append overlay.
+  (def- empty-ivf-tail () -> IvfTail
+    (make-ivftail nil 0 (f32-vec-make 0 0.0) nil (i64-vec-make 0 0) nil 0))
+
+  ;; Build a pvec of nc empty IvfTail overlays.
+  (def- empty-ivf-tails ((nc i64) (acc (pvec IvfTail))) -> (pvec IvfTail)
+    (if (fx<= nc 0) acc (empty-ivf-tails (fx- nc 1) (pvec-push acc (empty-ivf-tail)))))
+
+  ;; Inverted-file index: a k-means coarse quantizer over dense lists plus O(log n) amortized persistent chunk tails.
+  (struct IvfSq8Core
     (metric VecDist) (dim i64) (nlist i64) (mc i64) (ns f64) (ds f64) (n i64)
     (cents (vec f32-vec)) (cnorms f64-vec) (cflat f32-vec)
     (lflat (vec f32-vec)) (lnorms (vec f64-vec)) (lids (vec i64-vec)) (lcodes (vec (vec u8-vec)))
-    (sq-lo f32-vec) (sq-step f32-vec))
+    (sq-lo f32-vec) (sq-step f32-vec) (tails (pvec IvfTail)))
+
+  ;; Public IVF-SQ8 index type alias preserving exact IvfSq8Index API compatibility.
+  (type IvfSq8Index IvfSq8Core)
+
+  ;; Construct an IvfSq8Index from its 16 base fields with empty per-list append overlays.
+  (def make-ivfsq8index ((metric VecDist) (dim i64) (nlist i64) (mc i64) (ns f64) (ds f64) (n i64)
+                         (cents (vec f32-vec)) (cnorms f64-vec) (cflat f32-vec)
+                         (lflat (vec f32-vec)) (lnorms (vec f64-vec)) (lids (vec i64-vec)) (lcodes (vec (vec u8-vec)))
+                         (sq-lo f32-vec) (sq-step f32-vec)) -> IvfSq8Index
+    (make-ivfsq8core metric dim nlist mc ns ds n cents cnorms cflat lflat lnorms lids lcodes sq-lo sq-step
+      (empty-ivf-tails (imax 0 nlist) (pvec-empty))))
+
+  ;; True when x is an IvfSq8Index value.
+  (def (ivfsq8index-p a) ((x a)) -> bool (ivfsq8core-p x))
+
+  ;; Internal field accessors for IvfSq8Index.
+  (def- ivfsq8index-metric ((ix IvfSq8Index)) -> VecDist (ivfsq8core-metric ix))
+  ;; Vector dimensionality of ix.
+  (def- ivfsq8index-dim ((ix IvfSq8Index)) -> i64 (ivfsq8core-dim ix))
+  ;; Coarse list count of ix.
+  (def- ivfsq8index-nlist ((ix IvfSq8Index)) -> i64 (ivfsq8core-nlist ix))
+  ;; Branch-free metric code of ix.
+  (def- ivfsq8index-mc ((ix IvfSq8Index)) -> i64 (ivfsq8core-mc ix))
+  ;; Norm scale factor of ix.
+  (def- ivfsq8index-ns ((ix IvfSq8Index)) -> f64 (ivfsq8core-ns ix))
+  ;; Dot-product scale factor of ix.
+  (def- ivfsq8index-ds ((ix IvfSq8Index)) -> f64 (ivfsq8core-ds ix))
+  ;; Total stored vector count of ix.
+  (def- ivfsq8index-n ((ix IvfSq8Index)) -> i64 (ivfsq8core-n ix))
+  ;; Coarse centroids vector of ix.
+  (def- ivfsq8index-cents ((ix IvfSq8Index)) -> (vec f32-vec) (ivfsq8core-cents ix))
+  ;; Coarse centroid norms of ix.
+  (def- ivfsq8index-cnorms ((ix IvfSq8Index)) -> f64-vec (ivfsq8core-cnorms ix))
+  ;; Coarse centroid slab of ix.
+  (def- ivfsq8index-cflat ((ix IvfSq8Index)) -> f32-vec (ivfsq8core-cflat ix))
+  ;; Base per-list slabs of ix.
+  (def- ivfsq8index-lflat ((ix IvfSq8Index)) -> (vec f32-vec) (ivfsq8core-lflat ix))
+  ;; Base per-list cached norms of ix.
+  (def- ivfsq8index-lnorms ((ix IvfSq8Index)) -> (vec f64-vec) (ivfsq8core-lnorms ix))
+  ;; Base per-list external ids of ix.
+  (def- ivfsq8index-lids ((ix IvfSq8Index)) -> (vec i64-vec) (ivfsq8core-lids ix))
+  ;; Base per-list SQ8 codes of ix.
+  (def- ivfsq8index-lcodes ((ix IvfSq8Index)) -> (vec (vec u8-vec)) (ivfsq8core-lcodes ix))
+  ;; Per-dimension SQ8 lower bounds of ix.
+  (def- ivfsq8index-sq-lo ((ix IvfSq8Index)) -> f32-vec (ivfsq8core-sq-lo ix))
+  ;; Per-dimension SQ8 step widths of ix.
+  (def- ivfsq8index-sq-step ((ix IvfSq8Index)) -> f32-vec (ivfsq8core-sq-step ix))
+  ;; Per-list persistent chunked append overlays of ix.
+  (def- ivfsq8index-tails ((ix IvfSq8Index)) -> (pvec IvfTail) (ivfsq8core-tails ix))
 
   ;; O(1) structural guard for IvfSq8Index preventing OOB crashes on forged make-ivfsq8index values.
   (def- ivf-index-ok? ((idx IvfSq8Index)) -> bool
@@ -1251,6 +1316,7 @@
            (fx>= (len (ivfsq8index-lnorms idx)) nl)
            (fx>= (len (ivfsq8index-lids idx)) nl)
            (fx>= (len (ivfsq8index-lcodes idx)) nl)
+           (fx>= (pvec-len (ivfsq8index-tails idx)) nl)
            (fx>= (f32-vec-len (ivfsq8index-sq-lo idx)) dim)
            (fx>= (f32-vec-len (ivfsq8index-sq-step idx)) dim))))
 
@@ -1341,18 +1407,22 @@
   (def- vdist ((mc i64) (a f32-vec) (ac f64) (b f32-vec) (nb f64)) -> f64
     (f64- (f64+ ac (f64* (metric-ns mc) nb)) (f64* (metric-ds mc) (f32-vec-dot a b))))
 
-  ;; Index of the centroid nearest to prepared vector v.
+  ;; Index of the centroid nearest to prepared vector v within the first n centroids.
   (def- km-nearest ((mc i64) (cs (vec f32-vec)) (cn f64-vec) (v f32-vec) (vc f64) (i i64)
-                    (best i64) (bd f64)) -> i64
-    (if (fx>= i (len cs)) best
+                    (n i64) (best i64) (bd f64)) -> i64
+    (if (fx>= i n) best
       (let* ((d (vdist mc v vc (vec-ref cs i) (f64-vec-ref cn i))))
         (if (f64< d bd)
-          (km-nearest mc cs cn v vc (fx+ i 1) i d)
-          (km-nearest mc cs cn v vc (fx+ i 1) best bd)))))
+          (km-nearest mc cs cn v vc (fx+ i 1) n i d)
+          (km-nearest mc cs cn v vc (fx+ i 1) n best bd)))))
 
-  ;; Nearest centroid of prepared vector v (centroid norms cn).
+  ;; Nearest centroid of prepared vector v within centroids 0..n-1 (centroid norms cn).
+  (def- km-assign-n ((mc i64) (cs (vec f32-vec)) (cn f64-vec) (n i64) (v f32-vec)) -> i64
+    (km-nearest mc cs cn v (metric-qc mc (f32-vec-dot v v)) 0 n 0 1.0e300))
+
+  ;; Nearest centroid of prepared vector v across all centroids in cs (centroid norms cn).
   (def- km-assign ((mc i64) (cs (vec f32-vec)) (cn f64-vec) (v f32-vec)) -> i64
-    (km-nearest mc cs cn v (metric-qc mc (f32-vec-dot v v)) 0 0 1.0e300))
+    (km-assign-n mc cs cn (len cs) v))
 
   ;; Deterministic k-means++ seeding (D^2 sampling driven by the shared LCG). The D^2 lanes live in one
   ;; affine !f64-vec with one extra lane that carries the sampled slot back from km-pick.
@@ -1360,7 +1430,7 @@
     (let* ((n (len vs))
            ((d0 !f64-vec) (f64-fill (f64-zeros (fx+ n 1)) 0 (fx+ n 1) 1.0e300))
            ((d1 !f64-vec) (f64-vec-set d0 n 0.0)))
-      (apply vec (reverse (km-seed mc vs nc (km-upd mc vs (vec-ref vs 0) 0 d1) (list (vec-ref vs 0)) 12345)))))
+      (apply vec (reverse (km-seed mc vs nc 1 (km-upd mc vs (vec-ref vs 0) 0 d1) (list (vec-ref vs 0)) 12345)))))
 
   ;; Lower each slot's D^2 with the newly chosen centroid c.
   (def- km-upd ((mc i64) (vs (vec f32-vec)) (c f32-vec) (i i64) (d !f64-vec)) -> !f64-vec
@@ -1369,17 +1439,17 @@
              (x (fmax 0.0 (vdist 0 v (f32-vec-dot v v) c (f32-vec-dot c c)))))
         (km-upd mc vs c (fx+ i 1) (if (f64< x (f64-vec-ref d i)) (f64-vec-set d i x) d)))))
 
-  ;; Pick the remaining centroids by D^2 sampling.
-  (def- km-seed ((mc i64) (vs (vec f32-vec)) (nc i64) (d !f64-vec) (acc (list f32-vec)) (st i64))
+  ;; Pick the remaining centroids by D^2 sampling using an O(1) counter k.
+  (def- km-seed ((mc i64) (vs (vec f32-vec)) (nc i64) (k i64) (d !f64-vec) (acc (list f32-vec)) (st i64))
       -> (list f32-vec)
-    (if (fx>= (length acc) nc) acc
+    (if (fx>= k nc) acc
       (let* ((ns (prng-next st))
              (n (len vs))
              (r (f64* (f64-vec-sum d) (f64/ (f64 ns) 1073741824.0)))
              ((d1 !f64-vec) (km-pick d r 0 (fx- n 1)))
              (pick (f64->int (f64-vec-ref d1 n)))
              (c (vec-ref vs pick)))
-        (km-seed mc vs nc (km-upd mc vs c 0 (f64-vec-set d1 n 0.0)) (cons c acc) ns))))
+        (km-seed mc vs nc (fx+ k 1) (km-upd mc vs c 0 (f64-vec-set d1 n 0.0)) (cons c acc) ns))))
 
   ;; Store in the last lane the first slot whose running D^2 sum reaches target r.
   (def- km-pick ((d !f64-vec) (r f64) (i i64) (last i64)) -> !f64-vec
@@ -1395,9 +1465,9 @@
                      (i64-vec-make nc 0))))
         (km-lloyd mc vs (km-means mc cs (car sums) (cdr sums) 0 nil) nc (fx- iters 1)))))
 
-  ;; Accumulate member sums and counts per centroid.
+  ;; Accumulate member sums and counts per centroid in place (affine sums and cnt).
   (def- km-accum ((mc i64) (vs (vec f32-vec)) (cs (vec f32-vec)) (cn f64-vec) (i i64)
-                  (sums (vec f32-vec)) (cnt !i64-vec)) -> (pair (vec f32-vec) i64-vec)
+                  (sums (!vec f32-vec)) (cnt !i64-vec)) -> (pair (vec f32-vec) i64-vec)
     (if (fx>= i (len vs)) (cons sums cnt)
       (let* ((v (vec-ref vs i))
              (c (km-assign mc cs cn v)))
@@ -1412,46 +1482,73 @@
              (m (if (fx= c 0) (vec-ref cs i) (metric-prep mc (f32-vec-scale (vec-ref sums i) (f64/ 1.0 (f64 c)))))))
         (km-means mc cs sums cnt (fx+ i 1) (cons m acc)))))
 
-  ;; Add a vector with given id to the IVF-SQ8 index (persistent; copies only the target list; ignores wrong-dim or forged indices).
+  ;; Slab row bytes of prepared vector v, bit-identical to the slab-fill-rows row (norm lane ns*<v,v>, else 0).
+  (def- slab-row-bytes ((mc i64) (v f32-vec) (dim i64) (rw i64)) -> str
+    (let* ((ns (metric-ns mc))
+           (nv (if (f64= ns 0.0) 0.0 (f64* ns (f32-vec-dot v v)))))
+      (bytes-concat (list (bytes-from-tvec v 0 dim) (bytes-from-tvec (f32-vec-make 1 (if (f64= nv 0.0) 0.0 nv)) 0 1)
+                          (pad-bytes (fx- rw (fx+ dim 1)))))))
+
+  ;; Seal a full 64-row staged tail (slab fl, id vector ids, newest-first side lists) into one IvfChunk.
+  (def- ivf-flush-chunk ((fl f32-vec) (ns (list f64)) (ids i64-vec) (codes (list u8-vec))) -> IvfChunk
+    (make-ivfchunk fl (f64-vec-from-list (reverse ns)) ids (apply vec (reverse codes))))
+
+  ;; One chunk holding the rows of older chunk a followed by the rows of newer chunk b.
+  (def- ivf-concat-chunks ((a IvfChunk) (b IvfChunk)) -> IvfChunk
+    (let* ((fa (ivfchunk-flat a)) (fb (ivfchunk-flat b)) (la (f32-vec-len fa)) (lb (f32-vec-len fb))
+           (na (ivfchunk-norms a)) (nb (ivfchunk-norms b)) (ia (ivfchunk-ids a)) (ib (ivfchunk-ids b)))
+      (make-ivfchunk
+        (bytes-to-f32-vec (bytes-concat (list (bytes-from-tvec fa 0 la) (bytes-from-tvec fb 0 lb))) 0 (fx+ la lb))
+        (bytes-to-f64-vec (bytes-concat (list (bytes-from-tvec na 0 (f64-vec-len na)) (bytes-from-tvec nb 0 (f64-vec-len nb))))
+          0 (fx+ (f64-vec-len na) (f64-vec-len nb)))
+        (bytes-to-i64-vec (bytes-concat (list (bytes-from-tvec ia 0 (i64-vec-len ia)) (bytes-from-tvec ib 0 (i64-vec-len ib))))
+          0 (fx+ (i64-vec-len ia) (i64-vec-len ib)))
+        (vec-append (ivfchunk-codes a) (ivfchunk-codes b)))))
+
+  ;; Push a sealed chunk after merging it with each newest chunk of equal size (binary counter: O(log n) chunks).
+  (def- ivf-push-chunk ((chunks (list IvfChunk)) (ch IvfChunk)) -> (list IvfChunk)
+    (if (and (not (null chunks)) (fx= (i64-vec-len (ivfchunk-ids (car chunks))) (i64-vec-len (ivfchunk-ids ch))))
+      (ivf-push-chunk (cdr chunks) (ivf-concat-chunks (car chunks) ch))
+      (cons ch chunks)))
+
+  ;; Add a vector with given id to the IVF-SQ8 index (persistent; O(log n) amortized row copies via a staged tail
+  ;; slab sealed every 64 rows into binary-counter chunks). A list already holding 2^24 rows ignores further adds.
   (def ivfsq8-add ((idx IvfSq8Index) (id i64) (v f32-vec)) -> IvfSq8Index
     (if (or (not (ivf-index-ok? idx)) (not (fx= (f32-vec-len v) (ivfsq8index-dim idx))))
       idx
       (let* ((mc (ivfsq8index-mc idx))
+             (dim (ivfsq8index-dim idx))
+             (nl (ivfsq8index-nlist idx))
              (pv (metric-prep mc v))
-             (c (km-assign mc (ivfsq8index-cents idx) (ivfsq8index-cnorms idx) pv))
-             (lf (vec-ref (ivfsq8index-lflat idx) c))
-             (ln (vec-ref (ivfsq8index-lnorms idx) c))
-             (li (vec-ref (ivfsq8index-lids idx) c))
-             (lc (vec-ref (ivfsq8index-lcodes idx) c))
-             (code (sq-encode pv (ivfsq8index-sq-lo idx) (ivfsq8index-sq-step idx) 0
-                     (u8-vec-make (f32-vec-len pv) 0))))
-        (make-ivfsq8index (ivfsq8index-metric idx) (ivfsq8index-dim idx) (ivfsq8index-nlist idx) mc
-          (ivfsq8index-ns idx) (ivfsq8index-ds idx) (fx+ (ivfsq8index-n idx) 1)
-          (ivfsq8index-cents idx) (ivfsq8index-cnorms idx) (ivfsq8index-cflat idx)
-          (vec-set (ivfsq8index-lflat idx) c
-            (slab-push mc lf (ivfsq8index-dim idx) (row-width (ivfsq8index-dim idx)) (i64-vec-len li) (fx+ (i64-vec-len li) 1) pv))
-          (vec-set (ivfsq8index-lnorms idx) c (f64-vec-from-list (append (f64-vec->list ln) (list (metric-norm mc pv)))))
-          (vec-set (ivfsq8index-lids idx) c (i64-vec-from-list (append (i64-vec->list li) (list id))))
-          (vec-set (ivfsq8index-lcodes idx) c (apply vec (append (u8s->list lc (fx- (len lc) 1) nil) (list code))))
-          (ivfsq8index-sq-lo idx) (ivfsq8index-sq-step idx)))))
-
-  ;; Lanes of an f64-vec as a list.
-  (def- f64-vec->list ((v f64-vec)) -> (list f64) (f64-lanes v (fx- (f64-vec-len v) 1) nil))
-
-  ;; Collect f64 lanes 0..i in order.
-  (def- f64-lanes ((v f64-vec) (i i64) (acc (list f64))) -> (list f64)
-    (if (fx< i 0) acc (f64-lanes v (fx- i 1) (cons (f64-vec-ref v i) acc))))
-
-  ;; Lanes of an i64-vec as a list.
-  (def- i64-vec->list ((v i64-vec)) -> (list i64) (i64-lanes v (fx- (i64-vec-len v) 1) nil))
-
-  ;; Collect i64 lanes 0..i in order.
-  (def- i64-lanes ((v i64-vec) (i i64) (acc (list i64))) -> (list i64)
-    (if (fx< i 0) acc (i64-lanes v (fx- i 1) (cons (i64-vec-ref v i) acc))))
-
-  ;; Collect code vectors 0..i in order.
-  (def- u8s->list ((v (vec u8-vec)) (i i64) (acc (list u8-vec))) -> (list u8-vec)
-    (if (fx< i 0) acc (u8s->list v (fx- i 1) (cons (vec-ref v i) acc))))
+             (c (km-assign-n mc (ivfsq8index-cents idx) (ivfsq8index-cnorms idx) nl pv))
+             (tails (ivfsq8index-tails idx))
+             (tl (pvec-ref tails c))
+             (base-n (i64-vec-len (vec-ref (ivfsq8index-lids idx) c)))
+             (tlen (ivftail-t-len tl))
+             (cur-n (fx+ base-n (fx+ (ivftail-c-rows tl) tlen))))
+        (if (fx>= cur-n 16777216)
+          idx
+          (let* ((code (sq-encode pv (ivfsq8index-sq-lo idx) (ivfsq8index-sq-step idx) 0
+                         (u8-vec-make (f32-vec-len pv) 0)))
+                 (rw (row-width dim))
+                 (tlen1 (fx+ tlen 1))
+                 (fl1 (bytes-to-f32-vec (bytes-concat (list (bytes-from-tvec (ivftail-t-flat tl) 0 (fx* tlen rw))
+                                                            (slab-row-bytes mc pv dim rw)))
+                        0 (fx* tlen1 rw)))
+                 (ns1 (cons (metric-norm mc pv) (ivftail-t-norms tl)))
+                 (ids1 (bytes-to-i64-vec (bytes-concat (list (bytes-from-tvec (ivftail-t-ids tl) 0 tlen)
+                                                             (bytes-from-tvec (i64-vec-make 1 id) 0 1)))
+                         0 tlen1))
+                 (cs1 (cons code (ivftail-t-codes tl)))
+                 (tl1 (if (fx< tlen1 64)
+                        (make-ivftail (ivftail-chunks tl) (ivftail-c-rows tl) fl1 ns1 ids1 cs1 tlen1)
+                        (make-ivftail (ivf-push-chunk (ivftail-chunks tl) (ivf-flush-chunk fl1 ns1 ids1 cs1))
+                                      (fx+ (ivftail-c-rows tl) 64) (f32-vec-make 0 0.0) nil (i64-vec-make 0 0) nil 0))))
+            (make-ivfsq8core (ivfsq8index-metric idx) dim (ivfsq8index-nlist idx) mc
+              (ivfsq8index-ns idx) (ivfsq8index-ds idx) (fx+ (ivfsq8index-n idx) 1)
+              (ivfsq8index-cents idx) (ivfsq8index-cnorms idx) (ivfsq8index-cflat idx)
+              (ivfsq8index-lflat idx) (ivfsq8index-lnorms idx) (ivfsq8index-lids idx) (ivfsq8index-lcodes idx)
+              (ivfsq8index-sq-lo idx) (ivfsq8index-sq-step idx) (pvec-set tails c tl1)))))))
 
   ;; Bulk-build: train, then route every vector to its list in one O(n) pass.
   ;; Returns empty shell on invalid dim, vector dim mismatch, or short ids.
@@ -1475,8 +1572,8 @@
                 (apply vec (grp-map-c t0 vs groups 0 nil))
                 (ivfsq8index-sq-lo t0) (ivfsq8index-sq-step t0))))))))
 
-  ;; Prepend slots i..0 to their nearest list (so every list ends up in ascending slot order).
-  (def- ivf-group ((mc i64) (ix IvfSq8Index) (vs (vec f32-vec)) (i i64) (g (vec (list i64))))
+  ;; Prepend slots i..0 to their nearest list in place (so every list ends up in ascending slot order).
+  (def- ivf-group ((mc i64) (ix IvfSq8Index) (vs (vec f32-vec)) (i i64) (g (!vec (list i64))))
       -> (vec (list i64))
     (if (fx< i 0) g
       (let* ((c (km-assign mc (ivfsq8index-cents ix) (ivfsq8index-cnorms ix) (vec-ref vs i))))
@@ -1542,20 +1639,63 @@
            ((s2 !f64-vec) (rows-merge s1 q (ivfsq8index-cflat ix) rw e 0 0 (ivfsq8index-nlist ix) pb sk)))
       (f64-beam-sort (ivf-lists (f64-beam-sort s2 pb np) ix q 0 pb np k) 520 k)))
 
+  ;; Merge chunks (oldest first) of one list into the result beam at 520, numbering their rows from pbase.
+  (def- ivf-merge-chunks ((s !f64-vec) (q f32-vec) (rw i64) (chunks (list IvfChunk)) (pbase i64)) -> !f64-vec
+    (if (null chunks)
+      s
+      (let ((cn (i64-vec-len (ivfchunk-ids (car chunks)))))
+        (ivf-merge-chunks (rows-merge s q (ivfchunk-flat (car chunks)) rw (i32-vec-make 0 0) pbase 0 cn 520
+                            (u8-vec-make 0 0))
+          q rw (cdr chunks) (fx+ pbase cn)))))
+
+  ;; Merge base slab, chunks, and the <64-row staged tail slab of list c into the result beam.
+  (def- ivf-merge-one-list ((s !f64-vec) (ix IvfSq8Index) (q f32-vec) (c i64)) -> !f64-vec
+    (let* ((rw (row-width (ivfsq8index-dim ix)))
+           (bn (i64-vec-len (vec-ref (ivfsq8index-lids ix) c)))
+           (pbase0 (fx* c 16777216))
+           ((s1 !f64-vec) (if (fx> bn 0)
+                            (rows-merge s q (vec-ref (ivfsq8index-lflat ix) c) rw (i32-vec-make 0 0)
+                              pbase0 0 bn 520 (u8-vec-make 0 0))
+                            s))
+           (tl (pvec-ref (ivfsq8index-tails ix) c))
+           (crows (ivftail-c-rows tl))
+           ((s2 !f64-vec) (if (fx> crows 0)
+                            (ivf-merge-chunks s1 q rw (reverse (ivftail-chunks tl)) (fx+ pbase0 bn))
+                            s1))
+           (tlen (ivftail-t-len tl)))
+      (if (fx<= tlen 0)
+        s2
+        (rows-merge s2 q (ivftail-t-flat tl) rw (i32-vec-make 0 0) (fx+ pbase0 (fx+ bn crows)) 0 tlen 520
+          (u8-vec-make 0 0)))))
+
   ;; Merge the j-th probed list slab into the result beam, then the next one (every real probe entry is scanned,
   ;; even one whose centroid key is not finite; only the (1e300, -1) sentinels end the walk).
   (def- ivf-lists ((s !f64-vec) (ix IvfSq8Index) (q f32-vec) (j i64) (pb i64) (np i64) (k i64)) -> !f64-vec
     (let* ((o (fx+ pb (fx+ 4 (fx* 2 j)))))
       (if (or (fx>= j np) (not (f64< -0.5 (f64-vec-ref s (fx+ o 1))))) s
-        (let* ((c (f64->int (f64-vec-ref s (fx+ o 1))))
-               (n (i64-vec-len (vec-ref (ivfsq8index-lids ix) c))))
-          (ivf-lists (rows-merge s q (vec-ref (ivfsq8index-lflat ix) c) (row-width (ivfsq8index-dim ix)) (i32-vec-make 0 0)
-                       (fx* c 16777216) 0 n 520 (u8-vec-make 0 0))
-            ix q (fx+ j 1) pb np k)))))
+        (let* ((c (f64->int (f64-vec-ref s (fx+ o 1)))))
+          (ivf-lists (ivf-merge-one-list s ix q c) ix q (fx+ j 1) pb np k)))))
 
   ;; External id of IVF payload p = list*2^24 + row (a list holds fewer than 2^24 rows).
   (def- ivf-ext ((ix IvfSq8Index) (p i64)) -> i64
-    (i64-vec-ref (vec-ref (ivfsq8index-lids ix) (fxshr p 24)) (fxand p 16777215)))
+    (let* ((c (fxshr p 24))
+           (row (fxand p 16777215))
+           (bids (vec-ref (ivfsq8index-lids ix) c))
+           (bn (i64-vec-len bids)))
+      (if (fx< row bn)
+        (i64-vec-ref bids row)
+        (let* ((tl (pvec-ref (ivfsq8index-tails ix) c))
+               (r (fx- row bn))
+               (cr (ivftail-c-rows tl)))
+          (if (fx>= r cr)
+            (i64-vec-ref (ivftail-t-ids tl) (fx- r cr))
+            (ivf-chunk-id (ivftail-chunks tl) r cr))))))
+
+  ;; Id of overlay row r (< hi) among newest-first chunks whose rows end at hi (rows are numbered oldest first).
+  (def- ivf-chunk-id ((chunks (list IvfChunk)) (r i64) (hi i64)) -> i64
+    (let* ((ids (ivfchunk-ids (car chunks)))
+           (lo (fx- hi (i64-vec-len ids))))
+      (if (fx>= r lo) (i64-vec-ref ids (fx- r lo)) (ivf-chunk-id (cdr chunks) r lo))))
 
   ;; Number of lists probed for a requested nprobe.
   (def- ivf-np ((ix IvfSq8Index) (nprobe i64)) -> i64

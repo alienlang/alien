@@ -479,24 +479,24 @@
                                  (admvindex-pk-to-ord idx0) (admvindex-tombstones idx0)
                                  (admvindex-base-live idx0) d1))))))
 
-  ;; Copy live base entries into compact destination arrays, returning next write index `w` (tail-rec).
-  (def- compact-copy-base ((idx AdmvIndex) (i i64) (n i64) (w i64) (pks (!vec i64))
-                           (toks (!vec vc/VecToken)) (fvs (!vec f32-vec)) (p2o (map i64 i64)))
-      -> (values i64 (vec i64) (vec vc/VecToken) (vec f32-vec) (map i64 i64))
+  ;; Copy live base entries into compact destination arrays, then tail-call into live delta copy (zero COW).
+  (def- compact-copy-base ((idx AdmvIndex) (i i64) (n i64) (w i64) (d AdmvDelta) (d-slots i64)
+                           (pks (!vec i64)) (toks (!vec vc/VecToken)) (fvs (!vec f32-vec)) (p2o (!map i64 i64)))
+      -> (values (vec i64) (vec vc/VecToken) (vec f32-vec) (map i64 i64))
     (cond
-      ((fx>= i n) (values w pks toks fvs p2o))
+      ((fx>= i n) (compact-copy-delta d 0 d-slots w pks toks fvs p2o))
       ((has (admvindex-tombstones idx) i)
-       (compact-copy-base idx (fx+ i 1) n w pks toks fvs p2o))
+       (compact-copy-base idx (fx+ i 1) n w d d-slots pks toks fvs p2o))
       (t
        (let ((pk (vec-ref (admvindex-pks idx) i))
              (tk (vec-ref (admvindex-tokens idx) i))
              (fv (hnsw-get-vec (admvindex-hnsw idx) i (admvindex-dim idx))))
-         (compact-copy-base idx (fx+ i 1) n (fx+ w 1) (vec-set pks w pk) (vec-set toks w tk)
+         (compact-copy-base idx (fx+ i 1) n (fx+ w 1) d d-slots (vec-set pks w pk) (vec-set toks w tk)
                             (vec-set fvs w fv) (put p2o pk w))))))
 
-  ;; Copy live delta entries into compact destination arrays starting at write index `w` (tail-rec).
-  (def- compact-copy-delta ((d AdmvDelta) (sl i64) (end-sl i64) (w i64) (pks (vec i64))
-                            (toks (vec vc/VecToken)) (fvs (vec f32-vec)) (p2o (map i64 i64)))
+  ;; Copy live delta entries into compact destination arrays starting at write index `w` (in-place affine, tail-rec).
+  (def- compact-copy-delta ((d AdmvDelta) (sl i64) (end-sl i64) (w i64) (pks (!vec i64))
+                            (toks (!vec vc/VecToken)) (fvs (!vec f32-vec)) (p2o (!map i64 i64)))
       -> (values (vec i64) (vec vc/VecToken) (vec f32-vec) (map i64 i64))
     (cond
       ((fx>= sl end-sl) (values pks toks fvs p2o))
@@ -535,20 +535,18 @@
                            (vec-make 0 0) (vec-make 0 (vc/make-vectoken 0 0))
                            (map) (map) 0 (empty-delta))))
         (t
-         (bind (w pks0 toks0 fvs0 p2o0)
-               (compact-copy-base idx 0 (vec-len (admvindex-pks idx)) 0
+         (bind (pks1 toks1 fvs1 p2o1)
+               (compact-copy-base idx 0 (vec-len (admvindex-pks idx)) 0 d d-slots
                                   (vec-make tot-live 0)
                                   (vec-make tot-live (vc/make-vectoken 0 0))
                                   (vec-make tot-live (f32-vec-make dim 0.0)) (map))
-           (bind (pks1 toks1 fvs1 p2o1)
-                 (compact-copy-delta d 0 d-slots w pks0 toks0 fvs0 p2o0)
-             (let ((h (dv/hnsw-build-batch (metric->dv (admvindex-metric idx)) dim m ef fvs1)))
-               (make-admvindex (admvindex-tid idx) (admvindex-col-id idx) (admvindex-metric idx)
-                               dim (dv/hnswindex-m-param h) (dv/hnswindex-ef-con h)
-                               (dv/hnswindex-max-level h) (dv/hnswindex-entry-point h)
-                               (dv/hnswindex-levels h) (dv/hnswindex-utot h) (dv/hnswindex-cap h)
-                               (dv/hnswindex-prng-state h)
-                               h pks1 toks1 p2o1 (map) tot-live (empty-delta)))))))))
+           (let ((h (dv/hnsw-build-batch (metric->dv (admvindex-metric idx)) dim m ef fvs1)))
+             (make-admvindex (admvindex-tid idx) (admvindex-col-id idx) (admvindex-metric idx)
+                             dim (dv/hnswindex-m-param h) (dv/hnswindex-ef-con h)
+                             (dv/hnswindex-max-level h) (dv/hnswindex-entry-point h)
+                             (dv/hnswindex-levels h) (dv/hnswindex-utot h) (dv/hnswindex-cap h)
+                             (dv/hnswindex-prng-state h)
+                             h pks1 toks1 p2o1 (map) tot-live (empty-delta))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Search Over Base HNSW + Tombstones + Incremental Delta Overlay

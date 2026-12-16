@@ -1323,64 +1323,72 @@
   (def- (bexpr-affs val) ((es (list (BExpr val))) (acc (list i64))) -> (list i64)
     (if (null es) (reverse acc) (bexpr-affs (cdr es) (cons (bexpr-aff (car es)) acc))))
 
-  ;; GROUP BY keys: integer literals select result columns (bound in poscx, which carries enclosing scopes like the
-  ;; SELECT list); other terms bind in cx (local scope and local aliases only, matching SQLite's sNC.pNext = 0).
-  (def- (bind-groupby val) ((gs (list Expr)) (rcs (list ResCol)) (cx (Bctx val)) (poscx (Bctx val)) (k i64) (acc (list (BExpr val))) (rem i64))
+  ;; Fill affine ResCol vector from list xs starting at i (O(1) stack, avoids apply arity limits).
+  (def- rcs-fill ((xs (list ResCol)) (i i64) (out (!vec ResCol))) -> (vec ResCol)
+    (if (null xs) out (rcs-fill (cdr xs) (fx+ i 1) (vec-set out i (car xs)))))
+
+  ;; GROUP BY keys: integer literals select result columns in O(1) via rcsv; other terms bind in cx.
+  (def- (bind-groupby val) ((gs (list Expr)) (rcsv (vec ResCol)) (cx (Bctx val)) (poscx (Bctx val)) (k i64) (acc (list (BExpr val))) (rem i64))
     -> (values (list (BExpr val)) i64)
     (if (null gs)
       (values (reverse acc) rem)
       (let* ((g (car gs))
-             (n (lit-int g)))
+             (n (lit-int g))
+             (nrc (len rcsv)))
         (cond
           ((fx= n -1000000000)
            (bind (b r1) (bind-expr g cx rem)
-             (bind-groupby (cdr gs) rcs cx poscx (fx+ k 1) (cons b acc) r1)))
-          ((or (fx< n 1) (fx> n (length rcs)))
-           (fail (cat (ordinal k) " GROUP BY term out of range - should be between 1 and " (str (length rcs)))))
-          (t (let ((e (match (nth (fx- n 1) rcs) ((ResCol e _a _t _n) e))))
+             (bind-groupby (cdr gs) rcsv cx poscx (fx+ k 1) (cons b acc) r1)))
+          ((or (fx< n 1) (fx> n nrc))
+           (fail (cat (ordinal k) " GROUP BY term out of range - should be between 1 and " (str nrc))))
+          (t (let ((e (match (at rcsv (fx- n 1)) ((ResCol e _a _t _n) e))))
                (if (pairp (collect-aggs e nil))
                  (fail "aggregate functions are not allowed in the GROUP BY clause")
                  (bind (b r1) (bind-expr e poscx rem)
-                   (bind-groupby (cdr gs) rcs cx poscx (fx+ k 1) (cons b acc) r1)))))))))
+                   (bind-groupby (cdr gs) rcsv cx poscx (fx+ k 1) (cons b acc) r1)))))))))
 
-  ;; Result column position named by an ORDER BY alias, or -1.
-  (def- alias-pos ((rcs (list ResCol)) (name str) (i i64)) -> i64
-    (if (null rcs)
-      -1
+  ;; Index named result column aliases (downcased -> first 0-based position) in O(|rcs|).
+  (def- alias-pos-map ((rcs (list ResCol)) (i i64) (m (!map str i64))) -> (map str i64)
+    (if (null rcs) m
       (match (car rcs)
-        ((ResCol _e alias _t named) (if (and named (equal (string-downcase alias) name)) i (alias-pos (cdr rcs) name (fx+ i 1)))))))
+        ((ResCol _e alias _t named)
+         (let ((low (if named (string-downcase alias) "")))
+           (alias-pos-map (cdr rcs) (fx+ i 1) (if (and named (not (has m low))) (put m low i) m)))))))
 
-  ;; Position of a bound expression in a list (structural equality), or -1.
-  (def- (bexpr-pos val) ((xs (list (BExpr val))) (e (BExpr val)) (i i64)) -> i64
-    (cond
-      ((null xs) -1)
-      ((equal (car xs) e) i)
-      (t (bexpr-pos (cdr xs) e (fx+ i 1)))))
+  ;; Index bound output expressions (BExpr -> first 0-based position) in O(|xs|).
+  (def- (bexpr-pos-map val) ((xs (list (BExpr val))) (i i64) (m (!map (BExpr val) i64))) -> (map (BExpr val) i64)
+    (if (null xs) m
+      (let ((e (car xs))) (bexpr-pos-map (cdr xs) (fx+ i 1) (if (has m e) m (put m e i))))))
 
-  ;; ORDER BY of a simple SELECT: positions and aliases select outputs; other terms bind as expressions, reusing
-  ;; an equal output or adding a hidden sort column.
-  (def- (bind-order-single val) ((ts (list OrderTerm)) (rcs (list ResCol)) (outs (list (BExpr val))) (cx (Bctx val)) (k i64)
-                           (keys (list SortKey)) (hidden (list (BExpr val))) (rem i64)) -> (values (list SortKey) (list (BExpr val)) i64)
-    (if (null ts)
-      (values (reverse keys) (reverse hidden) rem)
+  ;; ORDER BY loop using O(1) precomputed nout, alias-map, lazy output-expr-map, and hidden count nhid.
+  (def- (bind-order-loop val) ((ts (list OrderTerm)) (nout i64) (outs (list (BExpr val))) (amap (map str i64))
+                               (omap (? (map (BExpr val) i64))) (cx (Bctx val)) (k i64)
+                               (keys (list SortKey)) (hidden (list (BExpr val))) (nhid i64) (rem i64))
+    -> (values (list SortKey) (list (BExpr val)) i64)
+    (if (null ts) (values (reverse keys) (reverse hidden) rem)
       (match (car ts)
         ((OrderTerm e desc nulls)
-         (let* ((nout (length outs))
-                (nf (nulls-first desc nulls))
-                (n (lit-int e))
-                (apos (match e ((ECol qual _tbl col) (if (not qual) (alias-pos rcs col 0) -1)) (_ -1))))
+         (let* ((nf (nulls-first desc nulls)) (n (lit-int e))
+                (apos (match e ((ECol qual _tbl col) (if (not qual) (get-or amap col -1) -1)) (_ -1))))
            (cond
              ((not (fx= n -1000000000))
               (if (or (fx< n 1) (fx> n nout))
                 (fail (cat (ordinal k) " ORDER BY term out of range - should be between 1 and " (str nout)))
-                (bind-order-single (cdr ts) rcs outs cx (fx+ k 1) (cons (SortKey (fx- n 1) desc nf) keys) hidden rem)))
-             ((fx>= apos 0) (bind-order-single (cdr ts) rcs outs cx (fx+ k 1) (cons (SortKey apos desc nf) keys) hidden rem))
+                (bind-order-loop (cdr ts) nout outs amap omap cx (fx+ k 1) (cons (SortKey (fx- n 1) desc nf) keys) hidden nhid rem)))
+             ((fx>= apos 0) (bind-order-loop (cdr ts) nout outs amap omap cx (fx+ k 1) (cons (SortKey apos desc nf) keys) hidden nhid rem))
              (t (bind (b r1) (bind-expr e cx rem)
-                  (let ((p (bexpr-pos outs b 0)))
+                  (let* ((om (if (null omap) (bexpr-pos-map outs 0 (map)) omap))
+                         (p (get-or om b -1)))
                     (if (fx>= p 0)
-                      (bind-order-single (cdr ts) rcs outs cx (fx+ k 1) (cons (SortKey p desc nf) keys) hidden r1)
-                      (bind-order-single (cdr ts) rcs outs cx (fx+ k 1)
-                                         (cons (SortKey (fx+ nout (length hidden)) desc nf) keys) (cons b hidden) r1)))))))))))
+                      (bind-order-loop (cdr ts) nout outs amap om cx (fx+ k 1) (cons (SortKey p desc nf) keys) hidden nhid r1)
+                      (bind-order-loop (cdr ts) nout outs amap om cx (fx+ k 1)
+                                       (cons (SortKey (fx+ nout nhid) desc nf) keys) (cons b hidden) (fx+ nhid 1) r1)))))))))))
+
+  ;; ORDER BY of a simple SELECT: precomputes alias map once and builds output expr map lazily on first expr term.
+  (def- (bind-order-single val) ((ts (list OrderTerm)) (rcs (list ResCol)) (outs (list (BExpr val))) (cx (Bctx val)) (rem i64))
+    -> (values (list SortKey) (list (BExpr val)) i64)
+    (if (null ts) (values nil nil rem)
+      (bind-order-loop ts (length outs) outs (alias-pos-map rcs 0 (map)) nil cx 1 nil nil 0 rem)))
 
   ;; Bound VALUES rows (all of the same width), threading the live statement budget.
   (def- (bind-rows val) ((rows (list (list Expr))) (n i64) (cx (Bctx val)) (acc (list (list (BExpr val)))) (rem i64))
@@ -1403,7 +1411,7 @@
                   (_vn (check-count n (max-columns) "too many columns in result set"))
                   (vcx (cx-opos (cx-level cx (cons nil (cx-scopes cx)) (cons nil (cx-alctxs cx)) (cx-ctes cx)) t)))
              (bind (brows r1) (bind-rows vals n vcx nil r0)
-               (bind (keys hidden r2) (bind-order-single order nil (zero-exprs n nil) (cx-local-scope vcx) 1 nil nil r1)
+               (bind (keys hidden r2) (bind-order-single order nil (zero-exprs n nil) (cx-local-scope vcx) r1)
                  (if (pairp hidden)
                    (fail "1st ORDER BY term does not match any column in the result set")
                    (values (CorePlan (SrcNone) 0 nil nil nil nil nil nil n nil brows) (values-names 1 n nil) (zero-list n nil)
@@ -1411,7 +1419,8 @@
            (bind (src srcs width _jm r1)
                  (if (null from) (values (SrcNone) nil 0 nil r0) (bind-from-item (car from) cx 0 r0))
              (let* ((rcs (expand-cols cols srcs nil))
-                    (_rn (check-count (length rcs) (max-columns) "too many columns in result set"))
+                    (nrc (length rcs))
+                    (_rn (check-count nrc (max-columns) "too many columns in result set"))
                     (exprs (rc-exprs rcs nil))
                     (base0 (Bctx (cx-input cx) (cons srcs (cx-scopes cx)) (cx-ctes cx) nil width
                                  (cons nil (cx-alctxs cx)) (cx-levels cx) nil (if (fx= (cx-cm cx) 2) 2 0)))
@@ -1419,7 +1428,10 @@
                     (where-cx (cx-aliases base0 rcs)))
                (bind (wb0 r2) (bind-list where where-cx nil r1)
                  (let ((wb (split-and-list wb0 nil)))
-                   (bind (gb r3) (bind-groupby groupby rcs (cx-local-scope where-cx) base0 1 nil r2)
+                   (bind (gb r3) (if (null groupby)
+                                   (values nil r2)
+                                   (let ((rcsv (if (fx= nrc 0) (vec) (rcs-fill rcs 0 (vec-make nrc (car rcs))))))
+                                     (bind-groupby groupby rcsv (cx-local-scope where-cx) base0 1 nil r2)))
                      (let ((ocx (cx-opos (cx-aggok base0 t) t)))
                        (bind (outs0 r4) (bind-list exprs (cx-with-cm ocx ocm) nil r3)
                          (let* ((oreps (exprs-oaggs outs0 nil))
@@ -1430,7 +1442,7 @@
                                                (fail "a GROUP BY clause is required before HAVING")
                                                (bind-list having hcx nil r4))
                              (let ((hv0 (split-and-list hv-raw nil)))
-                               (bind (keys hidden0 r6) (bind-order-single order rcs outs0 (cx-local-scope hcx) 1 nil nil r5)
+                               (bind (keys hidden0 r6) (bind-order-single order rcs outs0 (cx-local-scope hcx) r5)
                                  (let* ((all-reps (exprs-oaggs (append outs0 (append hv0 hidden0)) nil))
                                         (local-refs (collect-depth0 all-reps nil))
                                         (_an (check-count (length local-refs) (max-agg-terms) "more than 2000 aggregate terms"))
