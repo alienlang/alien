@@ -669,12 +669,13 @@ private func xavA64SaStepStore(_ ins: [Any], _ imap: Any, _ idx: Int64, _ p0: In
     let dbase = xavA64DynStoreBase(ins)
     if dbase >= 0 {
         let didx = xavA64DynIndex(ins)
-        let stB = ((dbase == 31 || dbase == 29 || dbase == 28 || !(((spm | tcm) & xavA64RegBit(dbase, nil)) == 0)) ? 0 : xavA64PGet(dbase, p0, p1, p2, p3, p4, p5))
-        let stI = ((didx >= 0 && didx < 30) ? xavA64PGet(didx, p0, p1, p2, p3, p4, p5) : 0)
-        let stM = stB | stI
-        let dp = (xavA64FpStoreOpP(op) != nil ? xavA64FpGet(xavI1(ins), fp0, fp1, fph) : xavA64PGet(xavI1(ins), p0, p1, p2, p3, p4, p5))
         let isSp = (dbase == 31 || dbase == 29 || !((spm & xavA64RegBit(dbase, nil)) == 0))
         let isTc = (dbase == 28 || !((tcm & xavA64RegBit(dbase, nil)) == 0))
+        let stB = ((isSp != nil || isTc != nil) ? 0 : xavA64PGet(dbase, p0, p1, p2, p3, p4, p5))
+        let stI0 = ((didx >= 0 && didx < 30) ? xavA64PGet(didx, p0, p1, p2, p3, p4, p5) : 0)
+        let stI = ((!(isSp != nil) && !(isTc != nil) && spOff != nil && (spOff.index(forKey: 550 + didx) != nil)) ? stI0 & 1024 : stI0)
+        let stM = stB | stI
+        let dp = (xavA64FpStoreOpP(op) != nil ? xavA64FpGet(xavI1(ins), fp0, fp1, fph) : xavA64PGet(xavI1(ins), p0, p1, p2, p3, p4, p5))
         return (spSa, (isSp != nil ? spUnk | dp : spUnk), (isTc != nil ? xavA64SaTcOrUnk(tc, dp) : tc), stM & 3071)
     } else {
         let (isSt, base, lo, _hi) = xavA64StoreSpan(ins)
@@ -772,7 +773,14 @@ private func xavA64SaStepGeneric(_ ins: [Any], _ p0: Int64, _ p1: Int64, _ p2: I
             let b = ((op == "ldp-off" || op == "ldp-post") ? xavI3(ins) : xavI2(ins))
             if di >= 0 {
                 let tcP = (b == 28 || !((tcm & xavA64RegBit(b, nil)) == 0) || !((tcm & xavA64RegBit(di, nil)) == 0))
-                return ((((b == 31 || !((spm & xavA64RegBit(b, nil)) == 0) || !((spm & xavA64RegBit(di, nil)) == 0)) ? xavA64SaStkAll(spSa, spUnk) : 0)) | (((tcP != nil ? 512 | xavA64SaTcOut(tc) : 0)) | (((xstrB ? 0 : xavA64PGet(b, p0, p1, p2, p3, p4, p5))) | xavA64PGet(di, p0, p1, p2, p3, p4, p5))), (tcP != nil ? 4294967296 : 0))
+                return ((((b == 31 || !((spm & xavA64RegBit(b, nil)) == 0) || !((spm & xavA64RegBit(di, nil)) == 0)) ? xavA64SaStkAll(spSa, spUnk) : 0)) | (((tcP != nil ? 512 | xavA64SaTcOut(tc) : 0)) | (((xstrB ? 0 : xavA64PGet(b, p0, p1, p2, p3, p4, p5))) | ({
+                    let dp0 = xavA64PGet(di, p0, p1, p2, p3, p4, p5)
+                    if (spOff != nil && (spOff.index(forKey: 550 + di) != nil)) {
+                        return dp0 & 1024
+                    } else {
+                        return dp0
+                    }
+                }()))), (tcP != nil ? 4294967296 : 0))
             } else {
                 return xavA64SaLoadw(
                     b,
@@ -1605,7 +1613,12 @@ private func xavA64SaBlkStep(_ fctx: [Any], _ s: Int64, _ i: Int64, _ e: Int64, 
                     return so1a
                 }
             }())
-            let so1b = ((op == "mov-rr" && d == 1) ? xavA64SaAlu1Spoff(op, imap, i, d, sr, so1r) : so1r)
+            let so1b = xavA64SaStepU8idx(
+                op,
+                ins,
+                spOff,
+                ((op == "mov-rr" && d == 1) ? xavA64SaAlu1Spoff(op, imap, i, d, sr, so1r) : so1r)
+            )
             let so1 = (isRo != nil ? xavA64SaStepRoUbnd(op, ins, imap, i, spOff, so1b) : so1b)
             if (fixnump(d) != nil && d >= 0 && d < 30) {
                 let db = xavBit(d)
@@ -1715,7 +1728,12 @@ private func xavA64SaBlkStep(_ fctx: [Any], _ s: Int64, _ i: Int64, _ e: Int64, 
                 let tcm1a = ((tcm & 1073741823) & k) | (268435456 | (tcm & 576460751229681664))
                 let xk1 = (d == 0 ? -281474976710657 : x0k)
                 let (so1a, spm1, tcm1) = xavA64SaLdSpoff(op, ins, d, off, spOff, spm1a, tcm1a, hasWr)
-                let so1 = (isRo != nil ? xavA64SaStepRoUbnd(op, ins, imap, i, spOff, so1a) : so1a)
+                let so1 = xavA64SaStepU8idx(
+                    op,
+                    ins,
+                    spOff,
+                    (isRo != nil ? xavA64SaStepRoUbnd(op, ins, imap, i, spOff, so1a) : so1a)
+                )
                 let (v0, tr) = xavA64SaLoadw(
                     xavI2(ins),
                     off,
@@ -1840,7 +1858,12 @@ private func xavA64SaBlkStep(_ fctx: [Any], _ s: Int64, _ i: Int64, _ e: Int64, 
             let stM = (st1 & 1023) | (((st1 & 2048) == 0 ? 0 : 512))
             let acc0 = (stM == 0 ? acc : acc.merging([5: acc[5] | stM]) { _, new in new })
             let acc1 = ((st1 & 2048) == 0 ? acc0 : acc0.merging([7: acc0[7] | 4294967296]) { _, new in new })
-            let so1 = xavA64SaSpoffStore(op, ins, spRel, spOff, spm, tcm, p0, p1, p2, p3, p4, p5)
+            let so1 = xavA64SaSpoffUbStore(
+                op,
+                ins,
+                spOff,
+                xavA64SaSpoffStore(op, ins, spRel, spOff, spm, tcm, p0, p1, p2, p3, p4, p5)
+            )
             return xavA64SaBlkStep(
                 fctx,
                 s,
@@ -2290,13 +2313,18 @@ private func xavA64SaBlkStep(_ fctx: [Any], _ s: Int64, _ i: Int64, _ e: Int64, 
                 spRel,
                 spOff,
                 fctx[6],
-                xavA64SaStrPayLdP(op, ins, imap, i, spOff, fctx[8])
+                xavA64SaStrPayLdP(op, ins, imap, i, spOff, fctx[8], fctx[1], fctx[10])
             )
             let stM = (st1 & 1023) | (((st1 & 2048) == 0 ? 0 : 512))
             let trM = ((st1 & 2048) == 0 ? tr1 : tr1 | 4294967296)
             let acc0 = (stM == 0 ? acc : acc.merging([5: acc[5] | stM]) { _, new in new })
             let acc1 = (trM == 0 ? acc0 : acc0.merging([7: xavA64SaTrOr(acc0[7], trM)]) { _, new in new })
-            let so1 = (isRo != nil ? xavA64SaStepRoUbnd(op, ins, imap, i, spOff, nv[15]) : nv[15])
+            let so1 = xavA64SaStepU8idx(
+                op,
+                ins,
+                spOff,
+                (isRo != nil ? xavA64SaStepRoUbnd(op, ins, imap, i, spOff, nv[15]) : nv[15])
+            )
             let xk1 = ((xavA64GprWriteMask(ins) & 1) == 0 ? x0k : -281474976710657)
             return xavA64SaBlkStep(
                 fctx,
@@ -2752,7 +2780,15 @@ private func xavA64SaSolve(_ inq: [Any], _ inM: [AnyHashable: Any], _ cfg: [Any]
                             return f1
                         }
                     }())
-                    let f2b = ((isBc != nil && hasGen != nil && bcc == "ne") ? xavA64SaEqSmallClear(f2a, imap, br.0, br.1 - 1, true) : f2a)
+                    let f2b = ({
+                        if (isBc != nil && hasGen != nil && bcc == "ne") {
+                            return xavA64SaEqSmallClear(f2a, imap, br.0, br.1 - 1, true)
+                        } else if (isBc != nil && (member(bcc, ["cs", "hs", "ae", "hi", "a"])) != nil) {
+                            return xavA64SaUltSmallClear(f2a, imap, br.0, br.1 - 1)
+                        } else {
+                            return f2a
+                        }
+                    }())
                     let f2 = ((isBc != nil && hasGen != nil && bcc == "ne") ? xavA64SaMarkNt5(f2b, imap, br.0, br.1 - 1, true) : f2b)
                     if (lop == "cbnz" && xavI1(lastIns) == 0 && (f2[9] & 2147483648) == 0) {
                         return f2.merging([9: f2[9] | 2147483648]) { _, new in new }
@@ -2788,7 +2824,15 @@ private func xavA64SaSolve(_ inq: [Any], _ inM: [AnyHashable: Any], _ cfg: [Any]
                         return stTk0
                     }
                 }())
-                let stTk2 = ((isBc != nil && hasGen != nil && bcc == "eq") ? xavA64SaEqSmallClear(stTk1, imap, br.0, br.1 - 1, true) : stTk1)
+                let stTk2 = ({
+                    if (isBc != nil && hasGen != nil && bcc == "eq") {
+                        return xavA64SaEqSmallClear(stTk1, imap, br.0, br.1 - 1, true)
+                    } else if (isBc != nil && (member(bcc, ["cc", "lo", "b", "ls", "be"])) != nil) {
+                        return xavA64SaUltSmallClear(stTk1, imap, br.0, br.1 - 1)
+                    } else {
+                        return stTk1
+                    }
+                }())
                 let stTk3 = ((isBc != nil && hasGen != nil && bcc == "eq") ? xavA64SaMarkNt5(stTk2, imap, br.0, br.1 - 1, true) : stTk2)
                 let stTk = (isRo != nil ? xavA64SaRefineRoUbnd(stTk3, imap, br.0, br.1 - 1, true) : stTk3)
                 if ((!(stFt == stOut) || !(stTk == stOut)) && ft < nth(2, cfg)) {
@@ -2825,7 +2869,19 @@ private func xavA64SaEvalFn(_ cfg: [Any], _ sums: [AnyHashable: Any], _ cloGen: 
         let fp1 = (hasFp ? 17596482060544 : 0)
         let fph = (hasFp ? 4294901760 : 0)
         let spm0 = xavA64SpmPack(536870912, 0, 31, 0, 31)
-        let fctx = [nth(0, cfg), nth(3, cfg), sums, cloGen, retM, cloStin, 0, cloAstin, xlens, fnFl]
+        let fctx = [
+            nth(0, cfg),
+            nth(3, cfg),
+            sums,
+            cloGen,
+            retM,
+            cloStin,
+            0,
+            cloAstin,
+            xlens,
+            fnFl,
+            (nth(4, cfg), (nth(5, cfg))[0])
+        ]
         let acc0 = [0, 0, 0, 0, 0, 0, -281474976710658, 0]
         let tcm0 = 576460751498117120
         let res = ({
@@ -2876,7 +2932,19 @@ private func xavA64SaEvalFn(_ cfg: [Any], _ sums: [AnyHashable: Any], _ cloGen: 
                 if ((res[5] & 537395712) == 0 && ((res[1] | (res[2] | (res[3] | res[4]))) & 550293209600) == 0) {
                     return thi | ((tr0 & 8589934336) | 2199023255552)
                 } else {
-                    let fctx2 = [nth(0, cfg), nth(3, cfg), sums, cloGen, retM, cloStin, 1, cloAstin, xlens, fnFl]
+                    let fctx2 = [
+                        nth(0, cfg),
+                        nth(3, cfg),
+                        sums,
+                        cloGen,
+                        retM,
+                        cloStin,
+                        1,
+                        cloAstin,
+                        xlens,
+                        fnFl,
+                        (nth(4, cfg), (nth(5, cfg))[0])
+                    ]
                     let acc2 = [0, 0, 0, 0, 0, 0, -281474976710658, 0]
                     let pr = ({
                         if nth(2, cfg) == 1 {
@@ -2932,7 +3000,19 @@ private func xavA64SaEvalFn(_ cfg: [Any], _ sums: [AnyHashable: Any], _ cloGen: 
                 if (res[5] & 512) == 0 {
                     return tr1 | 1125899906842624
                 } else {
-                    let fctx3 = [nth(0, cfg), nth(3, cfg), sums, cloGen, retM, cloStin, 2, cloAstin, xlens, fnFl]
+                    let fctx3 = [
+                        nth(0, cfg),
+                        nth(3, cfg),
+                        sums,
+                        cloGen,
+                        retM,
+                        cloStin,
+                        2,
+                        cloAstin,
+                        xlens,
+                        fnFl,
+                        (nth(4, cfg), (nth(5, cfg))[0])
+                    ]
                     let acc3 = [0, 0, 0, 0, 0, 0, -281474976710658, 0]
                     let prh = ({
                         if nth(2, cfg) == 1 {

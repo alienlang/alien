@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 86 fns, 0 structs | 3 effectful]
+// [Alien pure view (rust) | 95 fns, 0 structs | 3 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -569,6 +569,7 @@ fn xav_a64_r703_fxv_dump(fname: String, tail_2: Vec<Val>) -> Vec<Val> {
         tail_2,
         vec![
             vec![sym("lbl"), ".Lskip"],
+            vec![sym("movz"), 0, 7, 0],
             vec![sym("ldur-x"), 19, 29, -16],
             vec![sym("mov-rr"), 31, 29],
             vec![sym("ldp-post"), 29, 30, 31, 2],
@@ -599,8 +600,13 @@ fn xav_a64_r703_fxv_dump(fname: String, tail_2: Vec<Val>) -> Vec<Val> {
                     vec![sym("="), vec![sym("q"), sym("val")], vec![sym("h.const"), vec![sym("data"), sym("v_r703")]]],
                     vec![
                         sym("="),
+                        vec![sym("e"), sym("val")],
+                        vec![sym("l.load"), vec![sym("type"), sym("val")], sym("q"), vec![sym("i"), 11]]
+                    ],
+                    vec![
+                        sym("="),
                         vec![sym("r"), sym("val")],
-                        vec![sym("call.rt"), vec![sym("sym"), sym("rt_b_cons")], sym("q"), sym("b")]
+                        vec![sym("call.rt"), vec![sym("sym"), sym("rt_b_cons")], sym("e"), sym("b")]
                     ],
                     vec![sym("ret"), sym("r")]
                 ]
@@ -625,8 +631,9 @@ fn xav_a64_r703_fxv_dump(fname: String, tail_2: Vec<Val>) -> Vec<Val> {
                             sym("imap"),
                             vec![sym("fn"), fname],
                             vec![0, 0, sym("main"), 8, 9],
-                            vec![0, 1, sym("main"), 9, ci],
-                            vec![0, 2, sym("main"), ci, ni]
+                            vec![0, 1, sym("main"), 9, al_wrap((ci - 1))],
+                            vec![0, 2, sym("main"), al_wrap((ci - 1)), ci],
+                            vec![0, 3, sym("main"), ci, ni]
                         ],
                         vec![
                             sym("def"),
@@ -636,7 +643,7 @@ fn xav_a64_r703_fxv_dump(fname: String, tail_2: Vec<Val>) -> Vec<Val> {
                             vec!["r", vec![vec![sym("main"), al_wrap((ci - 1)), 0]], "x0"]
                         ],
                         vec![sym("use")],
-                        vec![sym("calls"), vec![al_wrap((ci - 1)), vec![sym("air"), 0, 1, sym("main")], 1]]
+                        vec![sym("calls"), vec![al_wrap((ci - 1)), vec![sym("air"), 0, 2, sym("main")], 1]]
                     ],
                     vec![sym("air-fn"), fname],
                     vec![
@@ -656,6 +663,86 @@ fn xav_a64_r703_fxv_dump(fname: String, tail_2: Vec<Val>) -> Vec<Val> {
                 ]
             ]
         ]
+    ]
+}
+
+/// Build a GC-path twin of `xav-a64-r703-fxv-dump` adding a 1-arg companion function that returns `v_r703`,
+/// pinning `strict-esc = t` in `xav-a64-csp-fix-vecs-gc`.
+// local
+fn xav_a64_r703_fxv_gc_esc_dump(fname: String) -> Vec<Val> {
+    let base = xav_a64_r703_fxv_dump(fname, vec![
+        vec![sym("ldur-x"), 2, 0, 3],
+        vec![sym("movz"), 16, 0, 0],
+        vec![sym("cmp-r-lsl"), 16, 2, 3],
+        vec![sym("bcond"), "cs", ".Lskip"],
+        vec![sym("add-r"), 16, 0, 16],
+        vec![sym("ldur-x"), 0, 16, 11],
+        vec![sym("add-i"), 19, 0, 8],
+        vec![sym("bl"), "rt_b_cons"]
+    ]);
+    let lmod = nth(3, base);
+    let mirs = nth(4, base);
+    let esc_air = vec![
+        sym("func"),
+        sym("fv_gc_esc"),
+        vec![vec![sym("x"), sym("val")]],
+        sym("->"),
+        vec![sym("val")],
+        vec![sym("attrs")],
+        vec![
+            sym("block"),
+            sym("entry"),
+            vec![vec![sym("x"), sym("val")]],
+            vec![sym("="), vec![sym("v0"), sym("val")], vec![sym("h.const"), vec![sym("data"), sym("v_r703")]]],
+            vec![sym("ret"), sym("v0")]
+        ]
+    ];
+    let esc_mir = vec![
+        "xfn_r703_esc",
+        0,
+        0,
+        None,
+        vec![vec![sym("lbl"), "xfn_r703_esc"], vec![sym("adr-ldr-x"), 0, "xq_r703"], vec![sym("ret")]],
+        None,
+        vec![
+            sym("ev"),
+            1,
+            vec![
+                sym("csp-v1"),
+                0,
+                -1,
+                vec![
+                    sym("imap"),
+                    vec![sym("fn"), "fv_gc_esc"],
+                    vec![0, 0, sym("main"), 1, 2],
+                    vec![0, 1, sym("main"), 2, 3]
+                ],
+                vec![
+                    sym("def"),
+                    vec!["x", vec![vec![sym("main"), -2, 0]], "x0"],
+                    vec!["v0", vec![vec![sym("main"), 1, 0]], "x0"]
+                ],
+                vec![sym("use")],
+                vec![sym("calls")]
+            ],
+            vec![sym("air-fn"), "fv_gc_esc"],
+            vec![
+                sym("tier2-v1"),
+                vec![sym("sig"), vec![sym("params"), sym("val")], vec![sym("rets"), sym("val")], sym("legacy")],
+                vec![sym("layout"), vec![0, sym("val"), sym("gpr"), 0]],
+                0,
+                0,
+                vec![sym("entry-copy"), 0, 0],
+                vec![sym("calls")]
+            ]
+        ]
+    ];
+    vec![
+        nth(0, base),
+        nth(1, base),
+        nth(2, base),
+        append(lmod, vec![esc_air]),
+        append(mirs, vec![esc_mir])
     ]
 }
 
@@ -5047,7 +5134,2041 @@ fn xav_a64_csp_r1074_const_val_neg(fname: String) -> Vec<Val> {
     ]
 }
 
-/// Positive A-CSP fixtures for R1074 (slot-scoped constant edge-rename and empty-range `tj`-clamped watches).
+/// Build an A-CSP dump exercising direct constant `(l.load (type val) fv (i off))` on a 4-element all-fixnum vector,
+/// keeping `ev` live as a `val` in raw slot `-32` across a cold safepoint (legal only when `l.load` proves `ev` is `tag0`).
+// local
+fn xav_a64_csp_fixvec_ld_dump(fname: String, off: i64) -> Vec<Val> {
+    vec![
+        sym("xa-air-a64-mir-dump-v2"),
+        "a64-fixvec-ld",
+        None,
+        vec![
+            sym("air-module"),
+            sym("m"),
+            vec![sym("data"), sym("vec_fv"), sym("vec"), vec![1, 2, 3, 4]],
+            vec![
+                sym("func"),
+                string_to_symbol(fname),
+                vec![vec![sym("a"), sym("val")]],
+                sym("->"),
+                vec![sym("val")],
+                vec![sym("attrs")],
+                vec![
+                    sym("block"),
+                    sym("entry"),
+                    vec![vec![sym("a"), sym("val")]],
+                    vec![
+                        sym("="),
+                        vec![sym("fv"), sym("val")],
+                        vec![sym("h.const"), vec![sym("data"), sym("vec_fv")]],
+                        vec![sym("facts"), vec![sym("kind"), sym("vec")]]
+                    ],
+                    vec![
+                        sym("="),
+                        vec![sym("ev"), sym("val")],
+                        vec![sym("l.load"), vec![sym("type"), sym("val")], sym("fv"), vec![sym("i"), off]]
+                    ],
+                    vec![sym("jump"), sym("bcold")]
+                ],
+                vec![
+                    sym("block"),
+                    sym("bcold"),
+                    None,
+                    vec![sym("attrs"), sym("cold")],
+                    vec![
+                        sym("="),
+                        vec![sym("r"), sym("val")],
+                        vec![sym("call.rt"), vec![sym("sym"), sym("rt_b_cons")], sym("a"), sym("a")]
+                    ],
+                    vec![sym("ret"), sym("ev")]
+                ]
+            ]
+        ],
+        vec![
+            vec![
+                fname,
+                2,
+                48,
+                true,
+                vec![
+                    vec![sym("lbl"), fname],
+                    vec![sym("stp-pre"), 29, 30, 31, -2],
+                    vec![sym("mov-rr"), 29, 31],
+                    vec![sym("sub-i"), 31, 31, 48],
+                    vec![sym("movz"), 16, 2, 0],
+                    vec![sym("stp-off"), 19, 16, 29, -2],
+                    vec![sym("movz"), 16, 7, 0],
+                    vec![sym("stur-x"), 16, 29, -24],
+                    vec![sym("mov-rr"), 19, 0],
+                    vec![sym("adr-ldr-x"), 2, "xq_fv"],
+                    vec![sym("ldur-x"), 0, 2, off],
+                    vec![sym("stur-x"), 0, 29, -32],
+                    vec![sym("mov-rr"), 0, 19],
+                    vec![sym("mov-rr"), 1, 19],
+                    vec![sym("bl"), "rt_b_cons"],
+                    vec![sym("ldur-x"), 0, 29, -32],
+                    vec![sym("ldur-x"), 19, 29, -16],
+                    vec![sym("mov-rr"), 31, 29],
+                    vec![sym("ldp-post"), 29, 30, 31, 2],
+                    vec![sym("ret")]
+                ],
+                None,
+                vec![
+                    sym("ev"),
+                    1,
+                    vec![
+                        sym("csp-v1"),
+                        2,
+                        7,
+                        vec![
+                            sym("imap"),
+                            vec![sym("fn"), fname],
+                            vec![0, 0, sym("main"), 8, 10],
+                            vec![0, 1, sym("main"), 10, 11],
+                            vec![0, 2, sym("main"), 11, 11],
+                            vec![1, 0, sym("main"), 11, 15],
+                            vec![1, 1, sym("main"), 15, 20]
+                        ],
+                        vec![
+                            sym("def"),
+                            vec!["a", vec![vec![sym("main"), -2, 0]], "x19"],
+                            vec!["fv", vec![vec![sym("main"), 9, 0]], "x2"],
+                            vec!["ev", vec![vec![sym("main"), 10, 0]], "x0"],
+                            vec!["r", vec![vec![sym("main"), 14, 0]], "x0"]
+                        ],
+                        vec![sym("use")],
+                        vec![sym("calls"), vec![14, vec![sym("air"), 1, 0, sym("main")], 1]],
+                        vec![sym("site"), 14, vec![sym("plan"), vec!["x0", sym("raw"), -32]]]
+                    ],
+                    vec![sym("air-fn"), fname],
+                    vec![
+                        sym("tier2-v1"),
+                        vec![sym("sig"), vec![sym("params"), sym("val")], vec![sym("rets"), sym("val")], sym("legacy")],
+                        vec![sym("layout"), vec![0, sym("val"), sym("gpr"), 0]],
+                        0,
+                        0,
+                        vec![sym("entry-copy"), 0, 0],
+                        vec![sym("calls")]
+                    ]
+                ]
+            ]
+        ]
+    ]
+}
+
+/// Build a 20-block backward AIR chain (`entry -> c19 -> ... -> c0` ending in `l.store`) exhausting the 16-sweep fixvec budget.
+// local
+fn xav_a64_csp_fv_chain20_blks(k: i64, acc: Vec<Val>) -> Vec<Val> {
+    if (k < 0) {
+        acc
+    } else {
+        let nm = string_to_symbol(concat("c", k.to_string()));
+        let pn = string_to_symbol(concat("p", k.to_string()));
+        xav_a64_csp_fv_chain20_blks(al_wrap((k - 1)), cons(
+            if (k == 0) {
+                vec![
+                    sym("block"),
+                    nm,
+                    vec![vec![pn, sym("val")]],
+                    vec![sym("l.store"), vec![sym("type"), sym("val")], pn, vec![sym("i"), 11], sym("a")],
+                    vec![sym("ret"), sym("a")]
+                ]
+            } else {
+                vec![
+                    sym("block"),
+                    nm,
+                    vec![vec![pn, sym("val")]],
+                    vec![sym("jump"), string_to_symbol(concat("c", (al_wrap((k - 1))).to_string())), pn]
+                ]
+            },
+            acc
+        ))
+    }
+}
+
+/// Return `(values extra-air extra-mir)` companion functions for `xav-a64-csp-fixvec-dump` (FPR v16..v31, sp-reload, ret-escape pins).
+// local
+fn xav_a64_csp_fv_extras_c(mode: Symbol) -> (Vec<Val>, Vec<Val>) {
+    if al_eq(mode, sym("mir-v16-bl-leak")) {
+        (vec![
+            vec![
+                sym("func"),
+                sym("fv_v16_1"),
+                vec![vec![sym("x"), sym("val")]],
+                sym("->"),
+                vec![sym("val")],
+                vec![sym("attrs")],
+                vec![
+                    sym("block"),
+                    sym("entry"),
+                    vec![vec![sym("x"), sym("val")]],
+                    vec![
+                        sym("="),
+                        vec![sym("fv"), sym("val")],
+                        vec![sym("h.const"), vec![sym("data"), sym("vec_fv")]],
+                        vec![sym("facts"), vec![sym("kind"), sym("vec")]]
+                    ],
+                    vec![
+                        sym("="),
+                        vec![sym("r"), sym("val")],
+                        vec![sym("call"), vec![sym("sym"), sym("fv_v16_2")], sym("x")]
+                    ],
+                    vec![sym("ret"), sym("r")]
+                ]
+            ],
+            vec![
+                sym("func"),
+                sym("fv_v16_2"),
+                vec![vec![sym("x"), sym("val")]],
+                sym("->"),
+                vec![sym("val")],
+                vec![sym("attrs")],
+                vec![sym("block"), sym("entry"), vec![vec![sym("x"), sym("val")]], vec![sym("ret"), sym("x")]]
+            ]
+        ], vec![
+            vec![
+                "xfn_fv_v16_1",
+                0,
+                32,
+                true,
+                vec![
+                    vec![sym("lbl"), "xfn_fv_v16_1"],
+                    vec![sym("stp-pre"), 29, 30, 31, -2],
+                    vec![sym("mov-rr"), 29, 31],
+                    vec![sym("adr-ldr-x"), 16, "xq_fv"],
+                    vec![sym("fmov-dx"), 16, 16],
+                    vec![sym("movz"), 16, 7, 0],
+                    vec![sym("bl"), "xfn_fv_v16_2"],
+                    vec![sym("mov-rr"), 31, 29],
+                    vec![sym("ldp-post"), 29, 30, 31, 2],
+                    vec![sym("ret")]
+                ],
+                None,
+                vec![
+                    sym("ev"),
+                    1,
+                    vec![
+                        sym("csp-v1"),
+                        0,
+                        -1,
+                        vec![
+                            sym("imap"),
+                            vec![sym("fn"), "fv_v16_1"],
+                            vec![0, 0, sym("main"), 3, 4],
+                            vec![0, 1, sym("main"), 4, 7],
+                            vec![0, 2, sym("main"), 7, 10]
+                        ],
+                        vec![
+                            sym("def"),
+                            vec!["x", vec![vec![sym("main"), -2, 0]], "x0"],
+                            vec!["fv", vec![vec![sym("main"), 3, 0]], "x16"],
+                            vec!["r", vec![vec![sym("main"), 6, 0]], "x0"]
+                        ],
+                        vec![sym("use")],
+                        vec![sym("calls"), vec![6, vec![sym("air"), 0, 1, sym("main")], 0]]
+                    ],
+                    vec![sym("air-fn"), "fv_v16_1"],
+                    vec![
+                        sym("tier2-v1"),
+                        vec![sym("sig"), vec![sym("params"), sym("val")], vec![sym("rets"), sym("val")], sym("legacy")],
+                        vec![sym("layout"), vec![0, sym("val"), sym("gpr"), 0]],
+                        0,
+                        0,
+                        vec![sym("entry-copy"), 0, 0],
+                        vec![sym("calls")]
+                    ]
+                ]
+            ],
+            vec![
+                "xfn_fv_v16_2",
+                0,
+                0,
+                None,
+                vec![
+                    vec![sym("lbl"), "xfn_fv_v16_2"],
+                    vec![sym("fmov-xd"), 16, 16],
+                    vec![sym("stur-x"), 0, 16, 11],
+                    vec![sym("movz"), 0, 7, 0],
+                    vec![sym("ret")]
+                ],
+                None,
+                vec![
+                    sym("ev"),
+                    1,
+                    vec![
+                        sym("csp-v1"),
+                        0,
+                        -1,
+                        vec![sym("imap"), vec![sym("fn"), "fv_v16_2"], vec![0, 0, sym("main"), 1, 5]],
+                        vec![sym("def"), vec!["x", vec![vec![sym("main"), -2, 0]], "x0"]],
+                        vec![sym("use")],
+                        vec![sym("calls")]
+                    ],
+                    vec![sym("air-fn"), "fv_v16_2"],
+                    vec![
+                        sym("tier2-v1"),
+                        vec![sym("sig"), vec![sym("params"), sym("val")], vec![sym("rets"), sym("val")], sym("legacy")],
+                        vec![sym("layout"), vec![0, sym("val"), sym("gpr"), 0]],
+                        0,
+                        0,
+                        vec![sym("entry-copy"), 0, 0],
+                        vec![sym("calls")]
+                    ]
+                ]
+            ]
+        ])
+    } else if al_eq(mode, sym("mir-v20-tailb-leak")) {
+        (vec![
+            vec![
+                sym("func"),
+                sym("fv_v20_1"),
+                vec![vec![sym("x"), sym("val")]],
+                sym("->"),
+                vec![sym("val")],
+                vec![sym("attrs")],
+                vec![
+                    sym("block"),
+                    sym("entry"),
+                    vec![vec![sym("x"), sym("val")]],
+                    vec![
+                        sym("="),
+                        vec![sym("fv"), sym("val")],
+                        vec![sym("h.const"), vec![sym("data"), sym("vec_fv")]],
+                        vec![sym("facts"), vec![sym("kind"), sym("vec")]]
+                    ],
+                    vec![sym("tailcall"), vec![sym("sym"), sym("fv_v20_2")], sym("x")]
+                ]
+            ],
+            vec![
+                sym("func"),
+                sym("fv_v20_2"),
+                vec![vec![sym("x"), sym("val")]],
+                sym("->"),
+                vec![sym("val")],
+                vec![sym("attrs")],
+                vec![sym("block"), sym("entry"), vec![vec![sym("x"), sym("val")]], vec![sym("ret"), sym("x")]]
+            ]
+        ], vec![
+            vec![
+                "xfn_fv_v20_1",
+                0,
+                0,
+                None,
+                vec![
+                    vec![sym("lbl"), "xfn_fv_v20_1"],
+                    vec![sym("adr-ldr-x"), 16, "xq_fv"],
+                    vec![sym("fmov-dx"), 20, 16],
+                    vec![sym("movz"), 16, 7, 0],
+                    vec![sym("b"), "xfn_fv_v20_2"]
+                ],
+                None,
+                vec![
+                    sym("ev"),
+                    1,
+                    vec![
+                        sym("csp-v1"),
+                        0,
+                        -1,
+                        vec![
+                            sym("imap"),
+                            vec![sym("fn"), "fv_v20_1"],
+                            vec![0, 0, sym("main"), 1, 2],
+                            vec![0, 1, sym("main"), 2, 5]
+                        ],
+                        vec![
+                            sym("def"),
+                            vec!["x", vec![vec![sym("main"), -2, 0]], "x0"],
+                            vec!["fv", vec![vec![sym("main"), 1, 0]], "x16"]
+                        ],
+                        vec![sym("use")],
+                        vec![sym("calls")]
+                    ],
+                    vec![sym("air-fn"), "fv_v20_1"],
+                    vec![
+                        sym("tier2-v1"),
+                        vec![sym("sig"), vec![sym("params"), sym("val")], vec![sym("rets"), sym("val")], sym("legacy")],
+                        vec![sym("layout"), vec![0, sym("val"), sym("gpr"), 0]],
+                        0,
+                        0,
+                        vec![sym("entry-copy"), 0, 0],
+                        vec![sym("calls")]
+                    ]
+                ]
+            ],
+            vec![
+                "xfn_fv_v20_2",
+                0,
+                0,
+                None,
+                vec![
+                    vec![sym("lbl"), "xfn_fv_v20_2"],
+                    vec![sym("fmov-xd"), 16, 20],
+                    vec![sym("stur-x"), 0, 16, 11],
+                    vec![sym("movz"), 0, 7, 0],
+                    vec![sym("ret")]
+                ],
+                None,
+                vec![
+                    sym("ev"),
+                    1,
+                    vec![
+                        sym("csp-v1"),
+                        0,
+                        -1,
+                        vec![sym("imap"), vec![sym("fn"), "fv_v20_2"], vec![0, 0, sym("main"), 1, 5]],
+                        vec![sym("def"), vec!["x", vec![vec![sym("main"), -2, 0]], "x0"]],
+                        vec![sym("use")],
+                        vec![sym("calls")]
+                    ],
+                    vec![sym("air-fn"), "fv_v20_2"],
+                    vec![
+                        sym("tier2-v1"),
+                        vec![sym("sig"), vec![sym("params"), sym("val")], vec![sym("rets"), sym("val")], sym("legacy")],
+                        vec![sym("layout"), vec![0, sym("val"), sym("gpr"), 0]],
+                        0,
+                        0,
+                        vec![sym("entry-copy"), 0, 0],
+                        vec![sym("calls")]
+                    ]
+                ]
+            ]
+        ])
+    } else if al_eq(mode, sym("mir-postcall-sp-leak")) {
+        (vec![
+            vec![
+                sym("func"),
+                sym("fv_sp_post1"),
+                vec![vec![sym("x"), sym("val")]],
+                sym("->"),
+                vec![sym("val")],
+                vec![sym("attrs")],
+                vec![
+                    sym("block"),
+                    sym("entry"),
+                    vec![vec![sym("x"), sym("val")]],
+                    vec![
+                        sym("="),
+                        vec![sym("fv"), sym("val")],
+                        vec![sym("h.const"), vec![sym("data"), sym("vec_fv")]],
+                        vec![sym("facts"), vec![sym("kind"), sym("vec")]]
+                    ],
+                    vec![
+                        sym("="),
+                        vec![sym("r0"), sym("val")],
+                        vec![sym("call"), vec![sym("sym"), sym("fv_sp_nop")], sym("x")]
+                    ],
+                    vec![
+                        sym("="),
+                        vec![sym("r"), sym("val")],
+                        vec![sym("call.rt"), vec![sym("sym"), sym("rt_b_cons")], sym("r0"), sym("r0")]
+                    ],
+                    vec![sym("ret"), sym("r")]
+                ]
+            ],
+            vec![
+                sym("func"),
+                sym("fv_sp_nop"),
+                vec![vec![sym("x"), sym("val")]],
+                sym("->"),
+                vec![sym("val")],
+                vec![sym("attrs")],
+                vec![sym("block"), sym("entry"), vec![vec![sym("x"), sym("val")]], vec![sym("ret"), sym("x")]]
+            ]
+        ], vec![
+            vec![
+                "xfn_fv_sp_post1",
+                0,
+                32,
+                true,
+                vec![
+                    vec![sym("lbl"), "xfn_fv_sp_post1"],
+                    vec![sym("stp-pre"), 29, 30, 31, -2],
+                    vec![sym("mov-rr"), 29, 31],
+                    vec![sym("sub-i"), 31, 31, 32],
+                    vec![sym("adr-ldr-x"), 16, "xq_fv"],
+                    vec![sym("stur-x"), 16, 29, -32],
+                    vec![sym("movz"), 16, 7, 0],
+                    vec![sym("bl"), "xfn_fv_sp_nop"],
+                    vec![sym("ldur-x"), 0, 31, 0],
+                    vec![sym("mov-rr"), 1, 0],
+                    vec![sym("bl"), "rt_b_cons"],
+                    vec![sym("mov-rr"), 31, 29],
+                    vec![sym("ldp-post"), 29, 30, 31, 2],
+                    vec![sym("ret")]
+                ],
+                None,
+                vec![
+                    sym("ev"),
+                    1,
+                    vec![
+                        sym("csp-v1"),
+                        0,
+                        -1,
+                        vec![
+                            sym("imap"),
+                            vec![sym("fn"), "fv_sp_post1"],
+                            vec![0, 0, sym("main"), 4, 5],
+                            vec![0, 1, sym("main"), 5, 8],
+                            vec![0, 2, sym("main"), 8, 11],
+                            vec![0, 3, sym("main"), 11, 14]
+                        ],
+                        vec![
+                            sym("def"),
+                            vec!["x", vec![vec![sym("main"), -2, 0]], "x0"],
+                            vec!["fv", vec![vec![sym("main"), 4, 0]], "x16"],
+                            vec!["r0", vec![vec![sym("main"), 7, 0]], "x0"],
+                            vec!["r", vec![vec![sym("main"), 10, 0]], "x0"]
+                        ],
+                        vec![sym("use")],
+                        vec![
+                            sym("calls"),
+                            vec![7, vec![sym("air"), 0, 1, sym("main")], 0],
+                            vec![10, vec![sym("air"), 0, 2, sym("main")], 1]
+                        ]
+                    ],
+                    vec![sym("air-fn"), "fv_sp_post1"],
+                    vec![
+                        sym("tier2-v1"),
+                        vec![sym("sig"), vec![sym("params"), sym("val")], vec![sym("rets"), sym("val")], sym("legacy")],
+                        vec![sym("layout"), vec![0, sym("val"), sym("gpr"), 0]],
+                        0,
+                        0,
+                        vec![sym("entry-copy"), 0, 0],
+                        vec![sym("calls")]
+                    ]
+                ]
+            ],
+            vec![
+                "xfn_fv_sp_nop",
+                0,
+                0,
+                None,
+                vec![vec![sym("lbl"), "xfn_fv_sp_nop"], vec![sym("ret")]],
+                None,
+                vec![
+                    sym("ev"),
+                    1,
+                    vec![
+                        sym("csp-v1"),
+                        0,
+                        -1,
+                        vec![sym("imap"), vec![sym("fn"), "fv_sp_nop"], vec![0, 0, sym("main"), 1, 2]],
+                        vec![sym("def"), vec!["x", vec![vec![sym("main"), -2, 0]], "x0"]],
+                        vec![sym("use")],
+                        vec![sym("calls")]
+                    ],
+                    vec![sym("air-fn"), "fv_sp_nop"],
+                    vec![
+                        sym("tier2-v1"),
+                        vec![sym("sig"), vec![sym("params"), sym("val")], vec![sym("rets"), sym("val")], sym("legacy")],
+                        vec![sym("layout"), vec![0, sym("val"), sym("gpr"), 0]],
+                        0,
+                        0,
+                        vec![sym("entry-copy"), 0, 0],
+                        vec![sym("calls")]
+                    ]
+                ]
+            ]
+        ])
+    } else if al_eq(mode, sym("mir-ret-escape")) {
+        (vec![
+            vec![
+                sym("func"),
+                sym("fv_ret_g"),
+                vec![vec![sym("x"), sym("val")]],
+                sym("->"),
+                vec![sym("val")],
+                vec![sym("attrs")],
+                vec![
+                    sym("block"),
+                    sym("entry"),
+                    vec![vec![sym("x"), sym("val")]],
+                    vec![
+                        sym("="),
+                        vec![sym("fv"), sym("val")],
+                        vec![sym("h.const"), vec![sym("data"), sym("vec_fv")]],
+                        vec![sym("facts"), vec![sym("kind"), sym("vec")]]
+                    ],
+                    vec![sym("ret"), sym("x")]
+                ]
+            ],
+            vec![
+                sym("func"),
+                sym("fv_ret_c"),
+                vec![vec![sym("x"), sym("val")]],
+                sym("->"),
+                vec![sym("val")],
+                vec![sym("attrs")],
+                vec![
+                    sym("block"),
+                    sym("entry"),
+                    vec![vec![sym("x"), sym("val")]],
+                    vec![
+                        sym("="),
+                        vec![sym("r"), sym("val")],
+                        vec![sym("call"), vec![sym("sym"), sym("fv_ret_g")], sym("x")]
+                    ],
+                    vec![sym("ret"), sym("r")]
+                ]
+            ]
+        ], vec![
+            vec![
+                "xfn_fv_ret_g",
+                0,
+                0,
+                None,
+                vec![vec![sym("lbl"), "xfn_fv_ret_g"], vec![sym("adr-ldr-x"), 0, "xq_fv"], vec![sym("ret")]],
+                None,
+                vec![
+                    sym("ev"),
+                    1,
+                    vec![
+                        sym("csp-v1"),
+                        0,
+                        -1,
+                        vec![
+                            sym("imap"),
+                            vec![sym("fn"), "fv_ret_g"],
+                            vec![0, 0, sym("main"), 1, 2],
+                            vec![0, 1, sym("main"), 2, 3]
+                        ],
+                        vec![
+                            sym("def"),
+                            vec!["x", vec![vec![sym("main"), -2, 0]], "x0"],
+                            vec!["fv", vec![vec![sym("main"), 1, 0]], "x0"]
+                        ],
+                        vec![sym("use")],
+                        vec![sym("calls")]
+                    ],
+                    vec![sym("air-fn"), "fv_ret_g"],
+                    vec![
+                        sym("tier2-v1"),
+                        vec![sym("sig"), vec![sym("params"), sym("val")], vec![sym("rets"), sym("val")], sym("legacy")],
+                        vec![sym("layout"), vec![0, sym("val"), sym("gpr"), 0]],
+                        0,
+                        0,
+                        vec![sym("entry-copy"), 0, 0],
+                        vec![sym("calls")]
+                    ]
+                ]
+            ],
+            vec![
+                "xfn_fv_ret_c",
+                0,
+                32,
+                true,
+                vec![
+                    vec![sym("lbl"), "xfn_fv_ret_c"],
+                    vec![sym("stp-pre"), 29, 30, 31, -2],
+                    vec![sym("mov-rr"), 29, 31],
+                    vec![sym("bl"), "xfn_fv_ret_g"],
+                    vec![sym("stur-x"), 0, 0, 11],
+                    vec![sym("mov-rr"), 31, 29],
+                    vec![sym("ldp-post"), 29, 30, 31, 2],
+                    vec![sym("ret")]
+                ],
+                None,
+                vec![
+                    sym("ev"),
+                    1,
+                    vec![
+                        sym("csp-v1"),
+                        0,
+                        -1,
+                        vec![
+                            sym("imap"),
+                            vec![sym("fn"), "fv_ret_c"],
+                            vec![0, 0, sym("main"), 3, 4],
+                            vec![0, 1, sym("main"), 4, 8]
+                        ],
+                        vec![
+                            sym("def"),
+                            vec!["x", vec![vec![sym("main"), -2, 0]], "x0"],
+                            vec!["r", vec![vec![sym("main"), 3, 0]], "x0"]
+                        ],
+                        vec![sym("use")],
+                        vec![sym("calls"), vec![3, vec![sym("air"), 0, 0, sym("main")], 0]]
+                    ],
+                    vec![sym("air-fn"), "fv_ret_c"],
+                    vec![
+                        sym("tier2-v1"),
+                        vec![sym("sig"), vec![sym("params"), sym("val")], vec![sym("rets"), sym("val")], sym("legacy")],
+                        vec![sym("layout"), vec![0, sym("val"), sym("gpr"), 0]],
+                        0,
+                        0,
+                        vec![sym("entry-copy"), 0, 0],
+                        vec![sym("calls")]
+                    ]
+                ]
+            ]
+        ])
+    } else {
+        (None, None)
+    }
+}
+
+/// Return `(values extra-air extra-mir)` companion functions for `xav-a64-csp-fixvec-dump` (HIGH-1 & MED-1 pins).
+// local
+fn xav_a64_csp_fv_extras_b(mode: Symbol) -> (Vec<Val>, Vec<Val>) {
+    if al_eq(mode, sym("mir-nonx29-store")) {
+        (vec![
+            vec![
+                sym("func"),
+                sym("fv_nonx29"),
+                vec![vec![sym("x"), sym("val")]],
+                sym("->"),
+                vec![sym("val")],
+                vec![sym("attrs")],
+                vec![
+                    sym("block"),
+                    sym("entry"),
+                    vec![vec![sym("x"), sym("val")]],
+                    vec![
+                        sym("="),
+                        vec![sym("fv"), sym("val")],
+                        vec![sym("h.const"), vec![sym("data"), sym("vec_fv")]],
+                        vec![sym("facts"), vec![sym("kind"), sym("vec")]]
+                    ],
+                    vec![sym("ret"), sym("x")]
+                ]
+            ]
+        ], vec![
+            vec![
+                "xfn_fv_nonx29",
+                0,
+                32,
+                true,
+                vec![
+                    vec![sym("lbl"), "xfn_fv_nonx29"],
+                    vec![sym("stp-pre"), 29, 30, 31, -2],
+                    vec![sym("mov-rr"), 29, 31],
+                    vec![sym("adr-ldr-x"), 16, "xq_fv"],
+                    vec![sym("stur-x"), 16, 0, 11],
+                    vec![sym("mov-rr"), 31, 29],
+                    vec![sym("ldp-post"), 29, 30, 31, 2],
+                    vec![sym("ret")]
+                ],
+                None,
+                vec![
+                    sym("ev"),
+                    1,
+                    vec![
+                        sym("csp-v1"),
+                        0,
+                        -1,
+                        vec![
+                            sym("imap"),
+                            vec![sym("fn"), "fv_nonx29"],
+                            vec![0, 0, sym("main"), 3, 4],
+                            vec![0, 1, sym("main"), 4, 8]
+                        ],
+                        vec![
+                            sym("def"),
+                            vec!["x", vec![vec![sym("main"), -2, 0]], "x0"],
+                            vec!["fv", vec![vec![sym("main"), 3, 0]], "x16"]
+                        ],
+                        vec![sym("use")],
+                        vec![sym("calls")]
+                    ],
+                    vec![sym("air-fn"), "fv_nonx29"],
+                    vec![
+                        sym("tier2-v1"),
+                        vec![sym("sig"), vec![sym("params"), sym("val")], vec![sym("rets"), sym("val")], sym("legacy")],
+                        vec![sym("layout"), vec![0, sym("val"), sym("gpr"), 0]],
+                        0,
+                        0,
+                        vec![sym("entry-copy"), 0, 0],
+                        vec![sym("calls")]
+                    ]
+                ]
+            ]
+        ])
+    } else if al_eq(mode, sym("mir-cs-x19-leak")) {
+        (vec![
+            vec![
+                sym("func"),
+                sym("fv_cs1"),
+                vec![vec![sym("x"), sym("val")]],
+                sym("->"),
+                vec![sym("val")],
+                vec![sym("attrs")],
+                vec![
+                    sym("block"),
+                    sym("entry"),
+                    vec![vec![sym("x"), sym("val")]],
+                    vec![
+                        sym("="),
+                        vec![sym("fv"), sym("val")],
+                        vec![sym("h.const"), vec![sym("data"), sym("vec_fv")]],
+                        vec![sym("facts"), vec![sym("kind"), sym("vec")]]
+                    ],
+                    vec![
+                        sym("="),
+                        vec![sym("r"), sym("val")],
+                        vec![sym("call"), vec![sym("sym"), sym("fv_cs2")], sym("x")]
+                    ],
+                    vec![sym("ret"), sym("r")]
+                ]
+            ],
+            vec![
+                sym("func"),
+                sym("fv_cs2"),
+                vec![vec![sym("x"), sym("val")]],
+                sym("->"),
+                vec![sym("val")],
+                vec![sym("attrs")],
+                vec![sym("block"), sym("entry"), vec![vec![sym("x"), sym("val")]], vec![sym("ret"), sym("x")]]
+            ]
+        ], vec![
+            vec![
+                "xfn_fv_cs1",
+                2,
+                32,
+                true,
+                vec![
+                    vec![sym("lbl"), "xfn_fv_cs1"],
+                    vec![sym("stp-pre"), 29, 30, 31, -2],
+                    vec![sym("mov-rr"), 29, 31],
+                    vec![sym("sub-i"), 31, 31, 32],
+                    vec![sym("movz"), 16, 2, 0],
+                    vec![sym("stp-off"), 19, 16, 29, -2],
+                    vec![sym("movz"), 16, 7, 0],
+                    vec![sym("stur-x"), 16, 29, -24],
+                    vec![sym("adr-ldr-x"), 19, "xq_fv"],
+                    vec![sym("bl"), "xfn_fv_cs2"],
+                    vec![sym("ldur-x"), 19, 29, -16],
+                    vec![sym("mov-rr"), 31, 29],
+                    vec![sym("ldp-post"), 29, 30, 31, 2],
+                    vec![sym("ret")]
+                ],
+                None,
+                vec![
+                    sym("ev"),
+                    1,
+                    vec![
+                        sym("csp-v1"),
+                        2,
+                        7,
+                        vec![
+                            sym("imap"),
+                            vec![sym("fn"), "fv_cs1"],
+                            vec![0, 0, sym("main"), 8, 9],
+                            vec![0, 1, sym("main"), 9, 10],
+                            vec![0, 2, sym("main"), 10, 14]
+                        ],
+                        vec![
+                            sym("def"),
+                            vec!["x", vec![vec![sym("main"), -2, 0]], "x0"],
+                            vec!["fv", vec![vec![sym("main"), 8, 0]], "x19"],
+                            vec!["r", vec![vec![sym("main"), 9, 0]], "x0"]
+                        ],
+                        vec![sym("use")],
+                        vec![sym("calls"), vec![9, vec![sym("air"), 0, 1, sym("main")], 0]]
+                    ],
+                    vec![sym("air-fn"), "fv_cs1"],
+                    vec![
+                        sym("tier2-v1"),
+                        vec![sym("sig"), vec![sym("params"), sym("val")], vec![sym("rets"), sym("val")], sym("legacy")],
+                        vec![sym("layout"), vec![0, sym("val"), sym("gpr"), 0]],
+                        0,
+                        0,
+                        vec![sym("entry-copy"), 0, 0],
+                        vec![sym("calls")]
+                    ]
+                ]
+            ],
+            vec![
+                "xfn_fv_cs2",
+                0,
+                0,
+                None,
+                vec![
+                    vec![sym("lbl"), "xfn_fv_cs2"],
+                    vec![sym("stur-x"), 0, 19, 11],
+                    vec![sym("movz"), 0, 7, 0],
+                    vec![sym("ret")]
+                ],
+                None,
+                vec![
+                    sym("ev"),
+                    1,
+                    vec![
+                        sym("csp-v1"),
+                        0,
+                        -1,
+                        vec![sym("imap"), vec![sym("fn"), "fv_cs2"], vec![0, 0, sym("main"), 1, 4]],
+                        vec![sym("def"), vec!["x", vec![vec![sym("main"), -2, 0]], "x0"]],
+                        vec![sym("use")],
+                        vec![sym("calls")]
+                    ],
+                    vec![sym("air-fn"), "fv_cs2"],
+                    vec![
+                        sym("tier2-v1"),
+                        vec![sym("sig"), vec![sym("params"), sym("val")], vec![sym("rets"), sym("val")], sym("legacy")],
+                        vec![sym("layout"), vec![0, sym("val"), sym("gpr"), 0]],
+                        0,
+                        0,
+                        vec![sym("entry-copy"), 0, 0],
+                        vec![sym("calls")]
+                    ]
+                ]
+            ]
+        ])
+    } else if al_eq(mode, sym("mir-cs-v8-leak")) {
+        (vec![
+            vec![
+                sym("func"),
+                sym("fv_v8_1"),
+                vec![vec![sym("x"), sym("val")]],
+                sym("->"),
+                vec![sym("val")],
+                vec![sym("attrs")],
+                vec![
+                    sym("block"),
+                    sym("entry"),
+                    vec![vec![sym("x"), sym("val")]],
+                    vec![
+                        sym("="),
+                        vec![sym("fv"), sym("val")],
+                        vec![sym("h.const"), vec![sym("data"), sym("vec_fv")]],
+                        vec![sym("facts"), vec![sym("kind"), sym("vec")]]
+                    ],
+                    vec![
+                        sym("="),
+                        vec![sym("r"), sym("val")],
+                        vec![sym("call"), vec![sym("sym"), sym("fv_v8_2")], sym("x")]
+                    ],
+                    vec![sym("ret"), sym("r")]
+                ]
+            ],
+            vec![
+                sym("func"),
+                sym("fv_v8_2"),
+                vec![vec![sym("x"), sym("val")]],
+                sym("->"),
+                vec![sym("val")],
+                vec![sym("attrs")],
+                vec![sym("block"), sym("entry"), vec![vec![sym("x"), sym("val")]], vec![sym("ret"), sym("x")]]
+            ]
+        ], vec![
+            vec![
+                "xfn_fv_v8_1",
+                0,
+                32,
+                true,
+                vec![
+                    vec![sym("lbl"), "xfn_fv_v8_1"],
+                    vec![sym("stp-pre"), 29, 30, 31, -2],
+                    vec![sym("mov-rr"), 29, 31],
+                    vec![sym("sub-i"), 31, 31, 32],
+                    vec![sym("stur-d"), 8, 29, -16],
+                    vec![sym("adr-ldr-x"), 16, "xq_fv"],
+                    vec![sym("fmov-dx"), 8, 16],
+                    vec![sym("movz"), 16, 7, 0],
+                    vec![sym("bl"), "xfn_fv_v8_2"],
+                    vec![sym("ldur-d"), 8, 29, -16],
+                    vec![sym("mov-rr"), 31, 29],
+                    vec![sym("ldp-post"), 29, 30, 31, 2],
+                    vec![sym("ret")]
+                ],
+                None,
+                vec![
+                    sym("ev"),
+                    1,
+                    vec![
+                        sym("csp-v1"),
+                        0,
+                        -1,
+                        vec![
+                            sym("imap"),
+                            vec![sym("fn"), "fv_v8_1"],
+                            vec![0, 0, sym("main"), 5, 6],
+                            vec![0, 1, sym("main"), 6, 9],
+                            vec![0, 2, sym("main"), 9, 13]
+                        ],
+                        vec![
+                            sym("def"),
+                            vec!["x", vec![vec![sym("main"), -2, 0]], "x0"],
+                            vec!["fv", vec![vec![sym("main"), 5, 0]], "x16"],
+                            vec!["r", vec![vec![sym("main"), 8, 0]], "x0"]
+                        ],
+                        vec![sym("use")],
+                        vec![sym("calls"), vec![8, vec![sym("air"), 0, 1, sym("main")], 0]]
+                    ],
+                    vec![sym("air-fn"), "fv_v8_1"],
+                    vec![
+                        sym("tier2-v1"),
+                        vec![sym("sig"), vec![sym("params"), sym("val")], vec![sym("rets"), sym("val")], sym("legacy")],
+                        vec![sym("layout"), vec![0, sym("val"), sym("gpr"), 0]],
+                        0,
+                        0,
+                        vec![sym("entry-copy"), 0, 0],
+                        vec![sym("calls")]
+                    ]
+                ]
+            ],
+            vec![
+                "xfn_fv_v8_2",
+                0,
+                0,
+                None,
+                vec![
+                    vec![sym("lbl"), "xfn_fv_v8_2"],
+                    vec![sym("fmov-xd"), 16, 8],
+                    vec![sym("stur-x"), 0, 16, 11],
+                    vec![sym("movz"), 0, 7, 0],
+                    vec![sym("ret")]
+                ],
+                None,
+                vec![
+                    sym("ev"),
+                    1,
+                    vec![
+                        sym("csp-v1"),
+                        0,
+                        -1,
+                        vec![sym("imap"), vec![sym("fn"), "fv_v8_2"], vec![0, 0, sym("main"), 1, 5]],
+                        vec![sym("def"), vec!["x", vec![vec![sym("main"), -2, 0]], "x0"]],
+                        vec![sym("use")],
+                        vec![sym("calls")]
+                    ],
+                    vec![sym("air-fn"), "fv_v8_2"],
+                    vec![
+                        sym("tier2-v1"),
+                        vec![sym("sig"), vec![sym("params"), sym("val")], vec![sym("rets"), sym("val")], sym("legacy")],
+                        vec![sym("layout"), vec![0, sym("val"), sym("gpr"), 0]],
+                        0,
+                        0,
+                        vec![sym("entry-copy"), 0, 0],
+                        vec![sym("calls")]
+                    ]
+                ]
+            ]
+        ])
+    } else if al_eq(mode, sym("mir-fp-src-taint")) {
+        (vec![
+            vec![
+                sym("func"),
+                sym("fv_fpsrc"),
+                vec![vec![sym("x"), sym("val")]],
+                sym("->"),
+                vec![sym("val")],
+                vec![sym("attrs")],
+                vec![
+                    sym("block"),
+                    sym("entry"),
+                    vec![vec![sym("x"), sym("val")]],
+                    vec![
+                        sym("="),
+                        vec![sym("fv"), sym("val")],
+                        vec![sym("h.const"), vec![sym("data"), sym("vec_fv")]],
+                        vec![sym("facts"), vec![sym("kind"), sym("vec")]]
+                    ],
+                    vec![sym("ret"), sym("x")]
+                ]
+            ]
+        ], vec![
+            vec![
+                "xfn_fv_fpsrc",
+                0,
+                32,
+                true,
+                vec![
+                    vec![sym("lbl"), "xfn_fv_fpsrc"],
+                    vec![sym("stp-pre"), 29, 30, 31, -2],
+                    vec![sym("mov-rr"), 29, 31],
+                    vec![sym("adr-ldr-x"), 2, "xq_fv"],
+                    vec![sym("fmov-dx"), 0, 2],
+                    vec![sym("movz"), 2, 7, 0],
+                    vec![sym("fmov-xd"), 6, 0],
+                    vec![sym("fmov-dx"), 0, 2],
+                    vec![sym("stur-x"), 6, 0, 11],
+                    vec![sym("mov-rr"), 31, 29],
+                    vec![sym("ldp-post"), 29, 30, 31, 2],
+                    vec![sym("ret")]
+                ],
+                None,
+                vec![
+                    sym("ev"),
+                    1,
+                    vec![
+                        sym("csp-v1"),
+                        0,
+                        -1,
+                        vec![
+                            sym("imap"),
+                            vec![sym("fn"), "fv_fpsrc"],
+                            vec![0, 0, sym("main"), 3, 4],
+                            vec![0, 1, sym("main"), 4, 12]
+                        ],
+                        vec![
+                            sym("def"),
+                            vec!["x", vec![vec![sym("main"), -2, 0]], "x0"],
+                            vec!["fv", vec![vec![sym("main"), 3, 0]], "x2"]
+                        ],
+                        vec![sym("use")],
+                        vec![sym("calls")]
+                    ],
+                    vec![sym("air-fn"), "fv_fpsrc"],
+                    vec![
+                        sym("tier2-v1"),
+                        vec![sym("sig"), vec![sym("params"), sym("val")], vec![sym("rets"), sym("val")], sym("legacy")],
+                        vec![sym("layout"), vec![0, sym("val"), sym("gpr"), 0]],
+                        0,
+                        0,
+                        vec![sym("entry-copy"), 0, 0],
+                        vec![sym("calls")]
+                    ]
+                ]
+            ]
+        ])
+    } else if al_eq(mode, sym("mir-x29-hi-pos")) {
+        (vec![
+            vec![
+                sym("func"),
+                sym("fv_x29hi"),
+                vec![vec![sym("x"), sym("val")]],
+                sym("->"),
+                vec![sym("val")],
+                vec![sym("attrs")],
+                vec![
+                    sym("block"),
+                    sym("entry"),
+                    vec![vec![sym("x"), sym("val")]],
+                    vec![
+                        sym("="),
+                        vec![sym("fv"), sym("val")],
+                        vec![sym("h.const"), vec![sym("data"), sym("vec_fv")]],
+                        vec![sym("facts"), vec![sym("kind"), sym("vec")]]
+                    ],
+                    vec![sym("ret"), sym("x")]
+                ]
+            ]
+        ], vec![
+            vec![
+                "xfn_fv_x29hi",
+                0,
+                32,
+                true,
+                vec![
+                    vec![sym("lbl"), "xfn_fv_x29hi"],
+                    vec![sym("stp-pre"), 29, 30, 31, -2],
+                    vec![sym("mov-rr"), 29, 31],
+                    vec![sym("sub-i"), 31, 31, 32],
+                    vec![sym("adr-ldr-x"), 16, "xq_fv"],
+                    vec![sym("stp-off"), 16, 16, 29, -1],
+                    vec![sym("mov-rr"), 31, 29],
+                    vec![sym("ldp-post"), 29, 30, 31, 2],
+                    vec![sym("ret")]
+                ],
+                None,
+                vec![
+                    sym("ev"),
+                    1,
+                    vec![
+                        sym("csp-v1"),
+                        0,
+                        -1,
+                        vec![
+                            sym("imap"),
+                            vec![sym("fn"), "fv_x29hi"],
+                            vec![0, 0, sym("main"), 4, 5],
+                            vec![0, 1, sym("main"), 5, 9]
+                        ],
+                        vec![
+                            sym("def"),
+                            vec!["x", vec![vec![sym("main"), -2, 0]], "x0"],
+                            vec!["fv", vec![vec![sym("main"), 4, 0]], "x16"]
+                        ],
+                        vec![sym("use")],
+                        vec![sym("calls")]
+                    ],
+                    vec![sym("air-fn"), "fv_x29hi"],
+                    vec![
+                        sym("tier2-v1"),
+                        vec![sym("sig"), vec![sym("params"), sym("val")], vec![sym("rets"), sym("val")], sym("legacy")],
+                        vec![sym("layout"), vec![0, sym("val"), sym("gpr"), 0]],
+                        0,
+                        0,
+                        vec![sym("entry-copy"), 0, 0],
+                        vec![sym("calls")]
+                    ]
+                ]
+            ]
+        ])
+    } else if al_eq(mode, sym("air-chain20")) {
+        (vec![
+            append(
+                vec![
+                    sym("func"),
+                    sym("fv_chain20"),
+                    vec![vec![sym("a"), sym("val")]],
+                    sym("->"),
+                    vec![sym("val")],
+                    vec![sym("attrs")],
+                    vec![
+                        sym("block"),
+                        sym("entry"),
+                        vec![vec![sym("a"), sym("val")]],
+                        vec![
+                            sym("="),
+                            vec![sym("fv"), sym("val")],
+                            vec![sym("h.const"), vec![sym("data"), sym("vec_fv")]],
+                            vec![sym("facts"), vec![sym("kind"), sym("vec")]]
+                        ],
+                        vec![sym("jump"), sym("c19"), sym("fv")]
+                    ]
+                ],
+                xav_a64_csp_fv_chain20_blks(19, None)
+            )
+        ], None)
+    } else {
+        xav_a64_csp_fv_extras_c(mode)
+    }
+}
+
+/// Return `(values extra-air extra-mir)` companion functions for `xav-a64-csp-fixvec-dump` under `mode`.
+// local
+fn xav_a64_csp_fv_extras(mode: Symbol) -> (Vec<Val>, Vec<Val>) {
+    if al_eq(mode, sym("ok-dead-get")) {
+        (vec![
+            vec![
+                sym("func"),
+                sym("fv_dead_get"),
+                None,
+                sym("->"),
+                vec![sym("val")],
+                vec![sym("attrs")],
+                vec![
+                    sym("block"),
+                    sym("entry"),
+                    None,
+                    vec![
+                        sym("="),
+                        vec![sym("v0"), sym("val")],
+                        vec![sym("h.const"), vec![sym("data"), sym("vec_fv")]],
+                        vec![sym("facts"), vec![sym("kind"), sym("vec")]]
+                    ],
+                    vec![sym("ret"), sym("v0")]
+                ]
+            ]
+        ], vec![
+            vec![
+                "xfn_fv_dget",
+                0,
+                0,
+                None,
+                vec![vec![sym("lbl"), "xfn_fv_dget"], vec![sym("adr-ldr-x"), 0, "xq_fv"], vec![sym("ret")]],
+                None,
+                vec![
+                    sym("ev"),
+                    1,
+                    vec![
+                        sym("csp-v1"),
+                        0,
+                        -1,
+                        vec![
+                            sym("imap"),
+                            vec![sym("fn"), "fv_dead_get"],
+                            vec![0, 0, sym("main"), 1, 2],
+                            vec![0, 1, sym("main"), 2, 3]
+                        ],
+                        vec![sym("def"), vec!["v0", vec![vec![sym("main"), 1, 0]], "x0"]],
+                        vec![sym("use")],
+                        vec![sym("calls")]
+                    ],
+                    vec![sym("air-fn"), "fv_dead_get"],
+                    vec![
+                        sym("tier2-v1"),
+                        vec![sym("sig"), vec![sym("params")], vec![sym("rets"), sym("val")], sym("legacy")],
+                        vec![sym("layout")],
+                        0,
+                        0,
+                        vec![sym("entry-copy"), 0, 0],
+                        vec![sym("calls")]
+                    ]
+                ]
+            ]
+        ])
+    } else if al_eq(mode, sym("mir-leak")) {
+        (vec![
+            vec![
+                sym("func"),
+                sym("fv_leaker"),
+                vec![vec![sym("x"), sym("val")]],
+                sym("->"),
+                vec![sym("val")],
+                vec![sym("attrs")],
+                vec![
+                    sym("block"),
+                    sym("entry"),
+                    vec![vec![sym("x"), sym("val")]],
+                    vec![
+                        sym("="),
+                        vec![sym("fv"), sym("val")],
+                        vec![sym("h.const"), vec![sym("data"), sym("vec_fv")]],
+                        vec![sym("facts"), vec![sym("kind"), sym("vec")]]
+                    ],
+                    vec![
+                        sym("="),
+                        vec![sym("r"), sym("val")],
+                        vec![sym("call.rt"), vec![sym("sym"), sym("rt_b_cons")], sym("x"), sym("x")]
+                    ],
+                    vec![sym("ret"), sym("r")]
+                ]
+            ]
+        ], vec![
+            vec![
+                "xfn_fv_leak",
+                0,
+                32,
+                true,
+                vec![
+                    vec![sym("lbl"), "xfn_fv_leak"],
+                    vec![sym("stp-pre"), 29, 30, 31, -2],
+                    vec![sym("mov-rr"), 29, 31],
+                    vec![sym("adr-ldr-x"), 0, "xq_fv"],
+                    vec![sym("mov-rr"), 1, 0],
+                    vec![sym("bl"), "rt_b_cons"],
+                    vec![sym("mov-rr"), 31, 29],
+                    vec![sym("ldp-post"), 29, 30, 31, 2],
+                    vec![sym("ret")]
+                ],
+                None,
+                vec![
+                    sym("ev"),
+                    1,
+                    vec![
+                        sym("csp-v1"),
+                        0,
+                        -1,
+                        vec![
+                            sym("imap"),
+                            vec![sym("fn"), "fv_leaker"],
+                            vec![0, 0, sym("main"), 3, 4],
+                            vec![0, 1, sym("main"), 4, 6],
+                            vec![0, 2, sym("main"), 6, 9]
+                        ],
+                        vec![
+                            sym("def"),
+                            vec!["x", vec![vec![sym("main"), -2, 0]], "x0"],
+                            vec!["fv", vec![vec![sym("main"), 3, 0]], "x0"],
+                            vec!["r", vec![vec![sym("main"), 5, 0]], "x0"]
+                        ],
+                        vec![sym("use")],
+                        vec![sym("calls"), vec![5, vec![sym("air"), 0, 1, sym("main")], 1]]
+                    ],
+                    vec![sym("air-fn"), "fv_leaker"],
+                    vec![
+                        sym("tier2-v1"),
+                        vec![sym("sig"), vec![sym("params"), sym("val")], vec![sym("rets"), sym("val")], sym("legacy")],
+                        vec![sym("layout"), vec![0, sym("val"), sym("gpr"), 0]],
+                        0,
+                        0,
+                        vec![sym("entry-copy"), 0, 0],
+                        vec![sym("calls")]
+                    ]
+                ]
+            ]
+        ])
+    } else if al_eq(mode, sym("mir-sturd-sp-leak")) {
+        (vec![
+            vec![
+                sym("func"),
+                sym("fv_spleak"),
+                vec![vec![sym("x"), sym("val")]],
+                sym("->"),
+                vec![sym("val")],
+                vec![sym("attrs")],
+                vec![
+                    sym("block"),
+                    sym("entry"),
+                    vec![vec![sym("x"), sym("val")]],
+                    vec![
+                        sym("="),
+                        vec![sym("fv"), sym("val")],
+                        vec![sym("h.const"), vec![sym("data"), sym("vec_fv")]],
+                        vec![sym("facts"), vec![sym("kind"), sym("vec")]]
+                    ],
+                    vec![sym("ret"), sym("x")]
+                ]
+            ]
+        ], vec![
+            vec![
+                "xfn_fv_spleak",
+                0,
+                32,
+                true,
+                vec![
+                    vec![sym("lbl"), "xfn_fv_spleak"],
+                    vec![sym("stp-pre"), 29, 30, 31, -2],
+                    vec![sym("mov-rr"), 29, 31],
+                    vec![sym("sub-i"), 31, 31, 16],
+                    vec![sym("adr-ldr-x"), 2, "xq_fv"],
+                    vec![sym("fmov-dx"), 0, 2],
+                    vec![sym("stur-d"), 0, 31, 0],
+                    vec![sym("movz"), 0, 7, 0],
+                    vec![sym("fmov-dx"), 0, 0],
+                    vec![sym("mov-rr"), 31, 29],
+                    vec![sym("ldp-post"), 29, 30, 31, 2],
+                    vec![sym("ret")]
+                ],
+                None,
+                vec![
+                    sym("ev"),
+                    1,
+                    vec![
+                        sym("csp-v1"),
+                        0,
+                        -1,
+                        vec![
+                            sym("imap"),
+                            vec![sym("fn"), "fv_spleak"],
+                            vec![0, 0, sym("main"), 4, 5],
+                            vec![0, 1, sym("main"), 5, 12]
+                        ],
+                        vec![
+                            sym("def"),
+                            vec!["x", vec![vec![sym("main"), -2, 0]], "x0"],
+                            vec!["fv", vec![vec![sym("main"), 4, 0]], "x2"]
+                        ],
+                        vec![sym("use")],
+                        vec![sym("calls")]
+                    ],
+                    vec![sym("air-fn"), "fv_spleak"],
+                    vec![
+                        sym("tier2-v1"),
+                        vec![sym("sig"), vec![sym("params"), sym("val")], vec![sym("rets"), sym("val")], sym("legacy")],
+                        vec![sym("layout"), vec![0, sym("val"), sym("gpr"), 0]],
+                        0,
+                        0,
+                        vec![sym("entry-copy"), 0, 0],
+                        vec![sym("calls")]
+                    ]
+                ]
+            ]
+        ])
+    } else if al_eq(mode, sym("mir-jtbl-leak2")) {
+        (vec![
+            vec![
+                sym("func"),
+                sym("fv_jtleak"),
+                vec![vec![sym("x"), sym("val")]],
+                sym("->"),
+                vec![sym("val")],
+                vec![sym("attrs")],
+                vec![
+                    sym("block"),
+                    sym("entry"),
+                    vec![vec![sym("x"), sym("val")]],
+                    vec![
+                        sym("="),
+                        vec![sym("fv"), sym("val")],
+                        vec![sym("h.const"), vec![sym("data"), sym("vec_fv")]],
+                        vec![sym("facts"), vec![sym("kind"), sym("vec")]]
+                    ],
+                    vec![
+                        sym("="),
+                        vec![sym("r"), sym("val")],
+                        vec![sym("call.rt"), vec![sym("sym"), sym("rt_b_cons")], sym("x"), sym("x")]
+                    ],
+                    vec![sym("ret"), sym("r")]
+                ]
+            ]
+        ], vec![
+            vec![
+                "xfn_fv_jtleak",
+                0,
+                32,
+                true,
+                vec![
+                    vec![sym("lbl"), "xfn_fv_jtleak"],
+                    vec![sym("stp-pre"), 29, 30, 31, -2],
+                    vec![sym("mov-rr"), 29, 31],
+                    vec![sym("adr-ldr-x"), 2, "xq_fv"],
+                    vec![sym("and-bm"), 6, 0, 0, 0],
+                    vec![sym("adr-lbl"), 7, "xjtbl_fvl"],
+                    vec![sym("ldr-rx"), 7, 7, 6, 1],
+                    vec![sym("br"), 7],
+                    vec![sym("lbl"), ".Ljl0"],
+                    vec![sym("movz"), 0, 7, 0],
+                    vec![sym("mov-rr"), 31, 29],
+                    vec![sym("ldp-post"), 29, 30, 31, 2],
+                    vec![sym("ret")],
+                    vec![sym("lbl"), ".Ljl1"],
+                    vec![sym("mov-rr"), 0, 2],
+                    vec![sym("mov-rr"), 1, 2],
+                    vec![sym("bl"), "rt_b_cons"],
+                    vec![sym("mov-rr"), 31, 29],
+                    vec![sym("ldp-post"), 29, 30, 31, 2],
+                    vec![sym("ret")]
+                ],
+                vec![vec!["xjtbl_fvl", ".Ljl0", ".Ljl1"]],
+                vec![
+                    sym("ev"),
+                    1,
+                    vec![
+                        sym("csp-v1"),
+                        0,
+                        -1,
+                        vec![
+                            sym("imap"),
+                            vec![sym("fn"), "fv_jtleak"],
+                            vec![0, 0, sym("main"), 3, 4],
+                            vec![0, 1, sym("main"), 4, 17],
+                            vec![0, 2, sym("main"), 17, 20]
+                        ],
+                        vec![
+                            sym("def"),
+                            vec!["x", vec![vec![sym("main"), -2, 0]], "x0"],
+                            vec!["fv", vec![vec![sym("main"), 3, 0]], "x2"],
+                            vec!["r", vec![vec![sym("main"), 16, 0]], "x0"]
+                        ],
+                        vec![sym("use")],
+                        vec![sym("calls"), vec![16, vec![sym("air"), 0, 1, sym("main")], 1]]
+                    ],
+                    vec![sym("air-fn"), "fv_jtleak"],
+                    vec![
+                        sym("tier2-v1"),
+                        vec![sym("sig"), vec![sym("params"), sym("val")], vec![sym("rets"), sym("val")], sym("legacy")],
+                        vec![sym("layout"), vec![0, sym("val"), sym("gpr"), 0]],
+                        0,
+                        0,
+                        vec![sym("entry-copy"), 0, 0],
+                        vec![sym("calls")]
+                    ]
+                ]
+            ]
+        ])
+    } else {
+        xav_a64_csp_fv_extras_b(mode)
+    }
+}
+
+/// Return the entry-block AIR body of `xav-a64-csp-fixvec-dump` for `mode`.
+// local
+fn xav_a64_csp_fv_entry_body(mode: Symbol) -> Vec<Val> {
+    if al_eq(mode, sym("ok-sc8")) {
+        vec![
+            vec![
+                sym("="),
+                vec![sym("fv"), sym("val")],
+                vec![sym("h.const"), vec![sym("data"), sym("vec_fv")]],
+                vec![sym("facts"), vec![sym("kind"), sym("vec")]]
+            ],
+            vec![sym("="), vec![sym("i0"), sym("i64")], vec![sym("l.add"), sym("k"), vec![sym("i"), 0]]],
+            vec![sym("="), vec![sym("i1"), sym("i64")], vec![sym("l.shl"), sym("k"), vec![sym("i"), 3]]],
+            vec![
+                sym("="),
+                vec![sym("ln"), sym("i64")],
+                vec![sym("l.load"), vec![sym("type"), sym("i64")], sym("fv"), vec![sym("i"), 3]]
+            ],
+            vec![sym("="), vec![sym("c"), sym("b1")], vec![sym("l.ult"), sym("i0"), sym("ln")]],
+            vec![sym("br"), sym("c"), sym("bfast"), sym("bcold")]
+        ]
+    } else if al_eq(mode, sym("air-lstore")) {
+        vec![
+            vec![
+                sym("="),
+                vec![sym("fv"), sym("val")],
+                vec![sym("h.const"), vec![sym("data"), sym("vec_fv")]],
+                vec![sym("facts"), vec![sym("kind"), sym("vec")]]
+            ],
+            vec![sym("l.store"), vec![sym("type"), sym("val")], sym("fv"), vec![sym("i"), 11], sym("a")],
+            vec![sym("="), vec![sym("i0"), sym("i64")], vec![sym("l.shl"), sym("k"), vec![sym("i"), 3]]],
+            vec![sym("="), vec![sym("i1"), sym("i64")], vec![sym("l.add"), sym("i0"), vec![sym("i"), 8]]],
+            vec![
+                sym("="),
+                vec![sym("ln"), sym("i64")],
+                vec![sym("l.load"), vec![sym("type"), sym("i64")], sym("fv"), vec![sym("i"), 3]]
+            ],
+            vec![sym("="), vec![sym("lb"), sym("i64")], vec![sym("l.shl"), sym("ln"), vec![sym("i"), 3]]],
+            vec![sym("="), vec![sym("c"), sym("b1")], vec![sym("l.ult"), sym("i1"), sym("lb")]],
+            vec![sym("br"), sym("c"), sym("bfast"), sym("bcold")]
+        ]
+    } else if al_eq(mode, sym("air-escape")) {
+        vec![
+            vec![
+                sym("="),
+                vec![sym("fv"), sym("val")],
+                vec![sym("h.const"), vec![sym("data"), sym("vec_fv")]],
+                vec![sym("facts"), vec![sym("kind"), sym("vec")]]
+            ],
+            vec![
+                sym("="),
+                vec![sym("esc"), sym("val")],
+                vec![sym("call.rt"), vec![sym("sym"), sym("rt_b_cons")], sym("fv"), sym("a")]
+            ],
+            vec![sym("="), vec![sym("i0"), sym("i64")], vec![sym("l.shl"), sym("k"), vec![sym("i"), 3]]],
+            vec![sym("="), vec![sym("i1"), sym("i64")], vec![sym("l.add"), sym("i0"), vec![sym("i"), 8]]],
+            vec![
+                sym("="),
+                vec![sym("ln"), sym("i64")],
+                vec![sym("l.load"), vec![sym("type"), sym("i64")], sym("fv"), vec![sym("i"), 3]]
+            ],
+            vec![sym("="), vec![sym("lb"), sym("i64")], vec![sym("l.shl"), sym("ln"), vec![sym("i"), 3]]],
+            vec![sym("="), vec![sym("c"), sym("b1")], vec![sym("l.ult"), sym("i1"), sym("lb")]],
+            vec![sym("br"), sym("c"), sym("bfast"), sym("bcold")]
+        ]
+    } else if al_eq(mode, sym("diff-vec")) {
+        vec![
+            vec![
+                sym("="),
+                vec![sym("fv"), sym("val")],
+                vec![sym("h.const"), vec![sym("data"), sym("vec_fv")]],
+                vec![sym("facts"), vec![sym("kind"), sym("vec")]]
+            ],
+            vec![
+                sym("="),
+                vec![sym("fv2"), sym("val")],
+                vec![sym("h.const"), vec![sym("data"), sym("vec_fv2")]],
+                vec![sym("facts"), vec![sym("kind"), sym("vec")]]
+            ],
+            vec![sym("="), vec![sym("i0"), sym("i64")], vec![sym("l.shl"), sym("k"), vec![sym("i"), 3]]],
+            vec![sym("="), vec![sym("i1"), sym("i64")], vec![sym("l.add"), sym("i0"), vec![sym("i"), 8]]],
+            vec![
+                sym("="),
+                vec![sym("ln"), sym("i64")],
+                vec![sym("l.load"), vec![sym("type"), sym("i64")], sym("fv2"), vec![sym("i"), 3]]
+            ],
+            vec![sym("="), vec![sym("lb"), sym("i64")], vec![sym("l.shl"), sym("ln"), vec![sym("i"), 3]]],
+            vec![sym("="), vec![sym("c"), sym("b1")], vec![sym("l.ult"), sym("i1"), sym("lb")]],
+            vec![sym("br"), sym("c"), sym("bfast"), sym("bcold")]
+        ]
+    } else if al_eq(mode, sym("nonfix-idx")) {
+        vec![
+            vec![
+                sym("="),
+                vec![sym("fv"), sym("val")],
+                vec![sym("h.const"), vec![sym("data"), sym("vec_fv")]],
+                vec![sym("facts"), vec![sym("kind"), sym("vec")]]
+            ],
+            vec![sym("="), vec![sym("i0"), sym("i64")], vec![sym("l.add"), sym("k"), vec![sym("i"), 1]]],
+            vec![sym("="), vec![sym("i1"), sym("i64")], vec![sym("l.add"), sym("i0"), vec![sym("i"), 8]]],
+            vec![
+                sym("="),
+                vec![sym("ln"), sym("i64")],
+                vec![sym("l.load"), vec![sym("type"), sym("i64")], sym("fv"), vec![sym("i"), 3]]
+            ],
+            vec![sym("="), vec![sym("lb"), sym("i64")], vec![sym("l.shl"), sym("ln"), vec![sym("i"), 3]]],
+            vec![sym("="), vec![sym("c"), sym("b1")], vec![sym("l.ult"), sym("i1"), sym("lb")]],
+            vec![sym("br"), sym("c"), sym("bfast"), sym("bcold")]
+        ]
+    } else if al_eq(mode, sym("unalign-x")) {
+        vec![
+            vec![
+                sym("="),
+                vec![sym("fv"), sym("val")],
+                vec![sym("h.const"), vec![sym("data"), sym("vec_fv")]],
+                vec![sym("facts"), vec![sym("kind"), sym("vec")]]
+            ],
+            vec![sym("="), vec![sym("i0"), sym("i64")], vec![sym("l.shl"), sym("k"), vec![sym("i"), 3]]],
+            vec![sym("="), vec![sym("i1"), sym("i64")], vec![sym("l.add"), sym("i0"), vec![sym("i"), 4]]],
+            vec![
+                sym("="),
+                vec![sym("ln"), sym("i64")],
+                vec![sym("l.load"), vec![sym("type"), sym("i64")], sym("fv"), vec![sym("i"), 3]]
+            ],
+            vec![sym("="), vec![sym("lb"), sym("i64")], vec![sym("l.shl"), sym("ln"), vec![sym("i"), 3]]],
+            vec![sym("="), vec![sym("c"), sym("b1")], vec![sym("l.ult"), sym("i1"), sym("lb")]],
+            vec![sym("br"), sym("c"), sym("bfast"), sym("bcold")]
+        ]
+    } else if al_eq(mode, sym("two-pred")) {
+        vec![
+            vec![
+                sym("="),
+                vec![sym("fv"), sym("val")],
+                vec![sym("h.const"), vec![sym("data"), sym("vec_fv")]],
+                vec![sym("facts"), vec![sym("kind"), sym("vec")]]
+            ],
+            vec![sym("="), vec![sym("i0"), sym("i64")], vec![sym("l.shl"), sym("k"), vec![sym("i"), 3]]],
+            vec![sym("="), vec![sym("i1"), sym("i64")], vec![sym("l.add"), sym("i0"), vec![sym("i"), 8]]],
+            vec![
+                sym("="),
+                vec![sym("ln"), sym("i64")],
+                vec![sym("l.load"), vec![sym("type"), sym("i64")], sym("fv"), vec![sym("i"), 3]]
+            ],
+            vec![sym("="), vec![sym("lb"), sym("i64")], vec![sym("l.shl"), sym("ln"), vec![sym("i"), 3]]],
+            vec![sym("="), vec![sym("c"), sym("b1")], vec![sym("l.ult"), sym("i1"), sym("lb")]],
+            vec![sym("br"), sym("c"), sym("bfast"), sym("b2")]
+        ]
+    } else {
+        vec![
+            vec![
+                sym("="),
+                vec![sym("fv"), sym("val")],
+                vec![sym("h.const"), vec![sym("data"), sym("vec_fv")]],
+                vec![sym("facts"), vec![sym("kind"), sym("vec")]]
+            ],
+            vec![sym("="), vec![sym("i0"), sym("i64")], vec![sym("l.shl"), sym("k"), vec![sym("i"), 3]]],
+            vec![sym("="), vec![sym("i1"), sym("i64")], vec![sym("l.add"), sym("i0"), vec![sym("i"), 8]]],
+            vec![
+                sym("="),
+                vec![sym("ln"), sym("i64")],
+                vec![sym("l.load"), vec![sym("type"), sym("i64")], sym("fv"), vec![sym("i"), 3]]
+            ],
+            vec![sym("="), vec![sym("lb"), sym("i64")], vec![sym("l.shl"), sym("ln"), vec![sym("i"), 3]]],
+            vec![sym("="), vec![sym("c"), sym("b1")], vec![sym("l.ult"), sym("i1"), sym("lb")]],
+            vec![sym("br"), sym("c"), sym("bfast"), sym("bcold")]
+        ]
+    }
+}
+
+/// Build an A-CSP dump exercising an immutable `(data fv vec ...)` diamond (`l.ult`-guarded `l.loadx` + cold
+/// `rt_b_vec_ref` joined into `(v val (fix))`, unboxed via `l.val.bits` and spilled raw across a cold safepoint).
+// local
+fn xav_a64_csp_fixvec_dump(fname: String, mode: Symbol) -> Vec<Val> {
+    let (extra_air, extra_mir) = xav_a64_csp_fv_extras(mode);
+    let dv = (if al_eq(mode, sym("mix")) { vec![1, "heap", 3, 4] } else { vec![1, 2, 3, 4] });
+    let lo = (if al_eq(mode, sym("bad-off")) { 27 } else { (if al_eq(mode, sym("ok-sc8")) { 11 } else { (if al_eq(mode, sym("unalign-x")) { 15 } else { 19 }) }) });
+    let sc = (if al_eq(mode, sym("ok-sc8")) { 8 } else { 1 });
+    let datas = (if al_eq(mode, sym("dup-data")) { vec![
+        vec![sym("data"), sym("vec_fv"), sym("string"), "evil"],
+        vec![sym("data"), sym("vec_fv"), sym("vec"), dv]
+    ] } else { (if al_eq(mode, sym("diff-vec")) { vec![
+        vec![sym("data"), sym("vec_fv"), sym("vec"), dv],
+        vec![sym("data"), sym("vec_fv2"), sym("vec"), vec![1, 2, 3, 4, 5, 6]]
+    ] } else { vec![vec![sym("data"), sym("vec_fv"), sym("vec"), dv]] }) });
+    let mid_blks = if al_eq(mode, sym("two-pred")) {
+        vec![vec![sym("block"), sym("b2"), None, vec![sym("br"), sym("c"), sym("bfast"), sym("bcold")]]]
+    } else {
+        None
+    };
+    let air_fn = append(
+        vec![
+            sym("func"),
+            string_to_symbol(fname),
+            vec![vec![sym("a"), sym("val")], vec![sym("k"), sym("i64")]],
+            sym("->"),
+            vec![sym("val")],
+            vec![sym("attrs")],
+            append(
+                vec![sym("block"), sym("entry"), vec![vec![sym("a"), sym("val")], vec![sym("k"), sym("i64")]]],
+                xav_a64_csp_fv_entry_body(mode)
+            )
+        ],
+        mid_blks,
+        vec![
+            vec![
+                sym("block"),
+                sym("bfast"),
+                None,
+                vec![
+                    sym("="),
+                    vec![sym("e0"), sym("val")],
+                    vec![
+                        sym("l.loadx"),
+                        vec![sym("type"), sym("val")],
+                        sym("fv"),
+                        sym("i0"),
+                        vec![sym("i"), sc],
+                        vec![sym("i"), lo]
+                    ]
+                ],
+                vec![sym("jump"), sym("mrg"), sym("e0")]
+            ],
+            vec![
+                sym("block"),
+                sym("bcold"),
+                None,
+                vec![sym("attrs"), sym("cold")],
+                vec![
+                    sym("="),
+                    vec![sym("kf"), sym("val")],
+                    vec![sym("l.fix.word"), sym("i1")],
+                    vec![sym("attr"), sym("tag0"), true]
+                ],
+                vec![
+                    sym("="),
+                    vec![sym("e1"), sym("val")],
+                    vec![sym("call.rt"), vec![sym("sym"), sym("rt_b_vec_ref")], sym("fv"), sym("kf")]
+                ],
+                vec![sym("jump"), sym("mrg"), sym("e1")]
+            ],
+            vec![
+                sym("block"),
+                sym("mrg"),
+                vec![vec![sym("ev"), sym("val"), vec![sym("fix")]]],
+                vec![sym("attrs"), sym("cold")],
+                vec![sym("="), vec![sym("eb"), sym("i64")], vec![sym("l.val.bits"), sym("ev")]],
+                vec![
+                    sym("="),
+                    vec![sym("r"), sym("val")],
+                    vec![sym("call.rt"), vec![sym("sym"), sym("rt_b_cons")], sym("a"), sym("a")]
+                ],
+                vec![sym("="), vec![sym("sh"), sym("i64")], vec![sym("l.shl"), sym("eb"), vec![sym("i"), 3]]],
+                vec![
+                    sym("="),
+                    vec![sym("res"), sym("val")],
+                    vec![sym("l.fix.word"), sym("sh")],
+                    vec![sym("attr"), sym("tag0"), true]
+                ],
+                vec![sym("ret"), sym("res")]
+            ]
+        ]
+    );
+    let mir_pre = vec![
+        vec![sym("lbl"), fname],
+        vec![sym("stp-pre"), 29, 30, 31, -2],
+        vec![sym("mov-rr"), 29, 31],
+        vec![sym("sub-i"), 31, 31, 48],
+        vec![sym("movz"), 16, 2, 0],
+        vec![sym("stp-off"), 19, 16, 29, -2],
+        vec![sym("movz"), 16, 7, 0],
+        vec![sym("stur-x"), 16, 29, -24],
+        vec![sym("mov-rr"), 19, 0],
+        vec![sym("adr-ldr-x"), 2, "xq_fv"]
+    ];
+    let mir_mid = (if al_eq(mode, sym("mir-sturx")) { vec![
+        vec![sym("stur-x"), 19, 2, 11],
+        vec![sym("ubfm"), 4, 1, 61, 60],
+        vec![sym("add-i"), 3, 4, 8],
+        vec![sym("ldur-x"), 5, 2, 3],
+        vec![sym("cmp-r-lsl"), 3, 5, 3],
+        vec![sym("bcond"), "cs", ".Lcold"]
+    ] } else { (if al_eq(mode, sym("mir-fmov-sturx")) { vec![
+        vec![sym("fmov-dx"), 0, 2],
+        vec![sym("fmov-xd"), 6, 0],
+        vec![sym("stur-x"), 19, 6, 11],
+        vec![sym("ubfm"), 4, 1, 61, 60],
+        vec![sym("add-i"), 3, 4, 8],
+        vec![sym("ldur-x"), 5, 2, 3],
+        vec![sym("cmp-r-lsl"), 3, 5, 3],
+        vec![sym("bcond"), "cs", ".Lcold"]
+    ] } else { (if al_eq(mode, sym("mir-ubfm")) { vec![
+        vec![sym("ubfm"), 6, 2, 0, 63],
+        vec![sym("stur-x"), 19, 6, 11],
+        vec![sym("ubfm"), 4, 1, 61, 60],
+        vec![sym("add-i"), 3, 4, 8],
+        vec![sym("ldur-x"), 5, 2, 3],
+        vec![sym("cmp-r-lsl"), 3, 5, 3],
+        vec![sym("bcond"), "cs", ".Lcold"]
+    ] } else { (if al_eq(mode, sym("mir-eorbm")) { vec![
+        vec![sym("eor-bm"), 6, 2, 0, 0],
+        vec![sym("eor-bm"), 6, 6, 0, 0],
+        vec![sym("stur-x"), 19, 6, 11],
+        vec![sym("ubfm"), 4, 1, 61, 60],
+        vec![sym("add-i"), 3, 4, 8],
+        vec![sym("ldur-x"), 5, 2, 3],
+        vec![sym("cmp-r-lsl"), 3, 5, 3],
+        vec![sym("bcond"), "cs", ".Lcold"]
+    ] } else { (if al_eq(mode, sym("mir-mul")) { vec![
+        vec![sym("movz"), 7, 1, 0],
+        vec![sym("mul"), 6, 2, 7],
+        vec![sym("stur-x"), 19, 6, 11],
+        vec![sym("ubfm"), 4, 1, 61, 60],
+        vec![sym("add-i"), 3, 4, 8],
+        vec![sym("ldur-x"), 5, 2, 3],
+        vec![sym("cmp-r-lsl"), 3, 5, 3],
+        vec![sym("bcond"), "cs", ".Lcold"]
+    ] } else { (if al_eq(mode, sym("mir-vumovs")) { vec![
+        vec![sym("fmov-dx"), 0, 2],
+        vec![sym("v-umov-s"), 6, 0, 0],
+        vec![sym("stur-x"), 19, 6, 11],
+        vec![sym("ubfm"), 4, 1, 61, 60],
+        vec![sym("add-i"), 3, 4, 8],
+        vec![sym("ldur-x"), 5, 2, 3],
+        vec![sym("cmp-r-lsl"), 3, 5, 3],
+        vec![sym("bcond"), "cs", ".Lcold"]
+    ] } else { (if al_eq(mode, sym("mir-sturd-sp")) { vec![
+        vec![sym("fmov-dx"), 0, 2],
+        vec![sym("stur-d"), 0, 31, 0],
+        vec![sym("ldur-x"), 6, 31, 0],
+        vec![sym("stur-x"), 19, 6, 11],
+        vec![sym("ubfm"), 4, 1, 61, 60],
+        vec![sym("add-i"), 3, 4, 8],
+        vec![sym("ldur-x"), 5, 2, 3],
+        vec![sym("cmp-r-lsl"), 3, 5, 3],
+        vec![sym("bcond"), "cs", ".Lcold"]
+    ] } else { (if al_eq(mode, sym("mir-jtbl-slot2")) { vec![
+        vec![sym("and-bm"), 6, 1, 0, 0],
+        vec![sym("adr-lbl"), 7, "xjtbl_fv"],
+        vec![sym("ldr-rx"), 7, 7, 6, 1],
+        vec![sym("br"), 7],
+        vec![sym("lbl"), ".Ljt0"],
+        vec![sym("b"), ".Ljt_ok"],
+        vec![sym("lbl"), ".Ljt1"],
+        vec![sym("stur-x"), 19, 2, 11],
+        vec![sym("lbl"), ".Ljt_ok"],
+        vec![sym("ubfm"), 4, 1, 61, 60],
+        vec![sym("add-i"), 3, 4, 8],
+        vec![sym("ldur-x"), 5, 2, 3],
+        vec![sym("cmp-r-lsl"), 3, 5, 3],
+        vec![sym("bcond"), "cs", ".Lcold"]
+    ] } else { (if al_eq(mode, sym("ok-sc8")) { vec![
+        vec![sym("mov-rr"), 4, 1],
+        vec![sym("ubfm"), 3, 1, 61, 60],
+        vec![sym("ldur-x"), 5, 2, 3],
+        vec![sym("cmp-r"), 4, 5],
+        vec![sym("bcond"), "cs", ".Lcold"]
+    ] } else { vec![
+        vec![sym("ubfm"), 4, 1, 61, 60],
+        vec![sym("add-i"), 3, 4, 8],
+        vec![sym("ldur-x"), 5, 2, 3],
+        vec![sym("cmp-r-lsl"), 3, 5, 3],
+        vec![sym("bcond"), "cs", ".Lcold"]
+    ] }) }) }) }) }) }) }) }) });
+    let jtbls = if al_eq(mode, sym("mir-jtbl-slot2")) {
+        vec![vec!["xjtbl_fv", ".Ljt0", ".Ljt1"]]
+    } else {
+        None
+    };
+    let mir_post = vec![
+        vec![sym("add-i"), 16, 2, lo],
+        vec![sym("ldr-rx"), 0, 16, 4, (if al_eq(mode, sym("ok-sc8")) { 1 } else { 0 })],
+        vec![sym("b"), ".Lmrg"],
+        vec![sym("lbl"), ".Lcold"],
+        vec![sym("mov-rr"), 0, 2],
+        vec![sym("mov-rr"), 1, 3],
+        vec![sym("bl"), "rt_b_vec_ref"],
+        vec![sym("lbl"), ".Lmrg"],
+        vec![sym("stur-x"), 0, 29, -32],
+        vec![sym("mov-rr"), 0, 19],
+        vec![sym("mov-rr"), 1, 19],
+        vec![sym("bl"), "rt_b_cons"],
+        vec![sym("ldur-x"), 0, 29, -32],
+        vec![sym("ubfm"), 0, 0, 61, 60],
+        vec![sym("ldur-x"), 19, 29, -16],
+        vec![sym("mov-rr"), 31, 29],
+        vec![sym("ldp-post"), 29, 30, 31, 2],
+        vec![sym("ret")]
+    ];
+    let insts = append(mir_pre, append(mir_mid, mir_post));
+    let d = al_wrap((xav_list_len(mir_mid) - 5));
+    let c1 = al_wrap((21 + d));
+    let c2 = al_wrap((26 + d));
+    let eb_i = (if (al_eq(mode, sym("air-lstore")) ||
+        al_eq(mode, sym("air-escape")) ||
+        al_eq(mode, sym("diff-vec"))) { 1 } else { 0 });
+    let b0 = (if al_eq(mode, sym("two-pred")) { 2 } else { 1 });
+    let im = if al_eq(mode, sym("ok-sc8")) {
+        vec![
+            sym("imap"),
+            vec![sym("fn"), fname],
+            vec![0, 0, sym("main"), 8, 10],
+            vec![0, 1, sym("main"), 10, 11],
+            vec![0, 2, sym("main"), 11, 12],
+            vec![0, 3, sym("main"), 12, 13],
+            vec![0, 4, sym("main"), 13, 14],
+            vec![0, 5, sym("main"), 14, 15],
+            vec![1, 0, sym("main"), 15, 17],
+            vec![1, 1, sym("main"), 17, 18],
+            vec![2, 0, sym("main"), 18, 19],
+            vec![2, 1, sym("main"), 19, 22],
+            vec![2, 2, sym("main"), 22, 22],
+            vec![3, 0, sym("main"), 22, 23],
+            vec![3, 1, sym("main"), 23, 28],
+            vec![3, 2, sym("main"), 28, 29],
+            vec![3, 3, sym("main"), 29, 29],
+            vec![3, 4, sym("main"), 29, 33]
+        ]
+    } else {
+        append(
+            vec![sym("imap"), vec![sym("fn"), fname], vec![0, 0, sym("main"), 8, al_wrap((10 + d))]],
+            if (eb_i == 1) {
+                vec![vec![0, 1, sym("main"), al_wrap((10 + d)), al_wrap((10 + d))]]
+            } else {
+                None
+            },
+            vec![
+                vec![0, al_wrap((1 + eb_i)), sym("main"), al_wrap((10 + d)), al_wrap((11 + d))],
+                vec![0, al_wrap((2 + eb_i)), sym("main"), al_wrap((11 + d)), al_wrap((12 + d))],
+                vec![0, al_wrap((3 + eb_i)), sym("main"), al_wrap((12 + d)), al_wrap((13 + d))],
+                vec![0, al_wrap((4 + eb_i)), sym("main"), al_wrap((13 + d)), al_wrap((13 + d))],
+                vec![0, al_wrap((5 + eb_i)), sym("main"), al_wrap((13 + d)), al_wrap((14 + d))],
+                vec![0, al_wrap((6 + eb_i)), sym("main"), al_wrap((14 + d)), al_wrap((15 + d))]
+            ],
+            if al_eq(mode, sym("two-pred")) {
+                vec![vec![1, 0, sym("main"), al_wrap((15 + d)), al_wrap((15 + d))]]
+            } else {
+                None
+            },
+            vec![
+                vec![b0, 0, sym("main"), al_wrap((15 + d)), al_wrap((17 + d))],
+                vec![b0, 1, sym("main"), al_wrap((17 + d)), al_wrap((18 + d))],
+                vec![al_wrap((b0 + 1)), 0, sym("main"), al_wrap((18 + d)), al_wrap((19 + d))],
+                vec![al_wrap((b0 + 1)), 1, sym("main"), al_wrap((19 + d)), al_wrap((22 + d))],
+                vec![al_wrap((b0 + 1)), 2, sym("main"), al_wrap((22 + d)), al_wrap((22 + d))],
+                vec![al_wrap((b0 + 2)), 0, sym("main"), al_wrap((22 + d)), al_wrap((23 + d))],
+                vec![al_wrap((b0 + 2)), 1, sym("main"), al_wrap((23 + d)), al_wrap((28 + d))],
+                vec![al_wrap((b0 + 2)), 2, sym("main"), al_wrap((28 + d)), al_wrap((29 + d))],
+                vec![al_wrap((b0 + 2)), 3, sym("main"), al_wrap((29 + d)), al_wrap((29 + d))],
+                vec![al_wrap((b0 + 2)), 4, sym("main"), al_wrap((29 + d)), al_wrap((33 + d))]
+            ]
+        )
+    };
+    let main_mir = vec![
+        fname,
+        2,
+        48,
+        true,
+        insts,
+        jtbls,
+        vec![
+            sym("ev"),
+            1,
+            vec![
+                sym("csp-v1"),
+                2,
+                7,
+                im,
+                vec![
+                    sym("def"),
+                    vec!["a", vec![vec![sym("main"), -2, 0]], "x19"],
+                    vec!["k", vec![vec![sym("main"), -2, 0]], "x1"],
+                    vec!["fv", vec![vec![sym("main"), 9, 0]], "x2"],
+                    vec!["i0", vec![vec![sym("main"), al_wrap((10 + d)), 0]], "x4"],
+                    vec!["i1", vec![vec![sym("main"), al_wrap((11 + d)), 0]], "x3"],
+                    vec!["ln", vec![vec![sym("main"), al_wrap((12 + d)), 0]], "x5"],
+                    vec!["e0", vec![vec![sym("main"), al_wrap((16 + d)), 0]], "x0"],
+                    vec!["kf", vec![vec![sym("main"), -1, 0]], "=i1"],
+                    vec!["e1", vec![vec![sym("main"), c1, 0]], "x0"],
+                    vec!["ev", vec![vec![sym("main"), -2, 0]], "x0"],
+                    vec!["eb", vec![vec![sym("main"), -1, 0]], "=ev"],
+                    vec!["r", vec![vec![sym("main"), c2, 0]], "x0"],
+                    vec!["sh", vec![vec![sym("main"), al_wrap((28 + d)), 0]], "x0"],
+                    vec!["res", vec![vec![sym("main"), -1, 0]], "=sh"]
+                ],
+                vec![sym("use")],
+                vec![
+                    sym("calls"),
+                    vec![c1, vec![sym("air"), al_wrap((b0 + 1)), 1, sym("main")], 1],
+                    vec![c2, vec![sym("air"), al_wrap((b0 + 2)), 1, sym("main")], 1]
+                ],
+                vec![sym("site"), c1, vec![sym("plan")]],
+                vec![sym("site"), c2, vec![sym("plan"), vec!["x0", sym("raw"), -32]]]
+            ],
+            vec![sym("air-fn"), fname],
+            vec![
+                sym("tier2-v1"),
+                vec![
+                    sym("sig"),
+                    vec![sym("params"), sym("val"), sym("i64")],
+                    vec![sym("rets"), sym("val")],
+                    sym("legacy")
+                ],
+                vec![sym("layout"), vec![0, sym("val"), sym("gpr"), 0], vec![1, sym("i64"), sym("gpr"), 1]],
+                0,
+                0,
+                vec![sym("entry-copy"), 0, 0],
+                vec![sym("calls")]
+            ]
+        ]
+    ];
+    vec![
+        sym("xa-air-a64-mir-dump-v2"),
+        "a64-fixvec",
+        None,
+        append(vec![sym("air-module"), sym("m")], append(datas, append(extra_air, vec![air_fn]))),
+        if al_eq(mode, sym("mir-x29-hi-pos")) {
+            cons(main_mir, extra_mir)
+        } else {
+            append(extra_mir, vec![main_mir])
+        }
+    ]
+}
+
+/// Positive A-CSP fixtures (slot-scoped constant edge-rename, empty-range `tj`-clamped watches, and immutable fixvec loads).
 // local
 fn xav_a64_csp_pos_r1074_cases() -> Vec<Val> {
     vec![
@@ -5060,11 +7181,20 @@ fn xav_a64_csp_pos_r1074_cases() -> Vec<Val> {
             "a64-csp-pos-r1074-empty-use-tj-clamp",
             None,
             xav_a64_csp_r1074_tj_clamp_dump("xfn_r1074tjp", None)
-        ]
+        ],
+        vec!["a64-csp-pos-fixvec-diamond", None, xav_a64_csp_fixvec_dump("xfn_fvp1", sym("ok"))],
+        vec!["a64-csp-pos-fixvec-loadx-sc8", None, xav_a64_csp_fixvec_dump("xfn_fvp2", sym("ok-sc8"))],
+        vec![
+            "a64-csp-pos-fixvec-dead-getter",
+            None,
+            xav_a64_csp_fixvec_dump("xfn_fvp3", sym("ok-dead-get"))
+        ],
+        vec!["a64-csp-pos-fixvec-load-elem0", None, xav_a64_csp_fixvec_ld_dump("xfn_fvp4", 11)],
+        vec!["a64-csp-pos-fixvec-load-elem3", None, xav_a64_csp_fixvec_ld_dump("xfn_fvp5", 35)]
     ]
 }
 
-/// Negative A-CSP fixtures for R1074 (val-in-raw-slot still stale and clobbered value before `tj`-clamped watch).
+/// Negative A-CSP fixtures (val-in-raw-slot, clobbered `tj`-clamped watch, and fixvec mutability/guard/alignment pins).
 // local
 fn xav_a64_csp_neg_r1074_cases() -> Vec<Val> {
     vec![
@@ -5079,6 +7209,270 @@ fn xav_a64_csp_neg_r1074_cases() -> Vec<Val> {
             None,
             xav_a64_csp_r1074_tj_clamp_dump("xfn_r1074tjn", true),
             "no longer held anywhere"
+        ],
+        vec![
+            "a64-csp-neg-fixvec-mixed-data",
+            None,
+            xav_a64_csp_fixvec_dump("xfn_fvn1", sym("mix")),
+            "x0 read after a safepoint left it stale"
+        ],
+        vec![
+            "a64-csp-neg-fixvec-unguarded-loadx",
+            None,
+            xav_a64_csp_fixvec_dump("xfn_fvn2", sym("bad-off")),
+            "x0 read after a safepoint left it stale"
+        ],
+        vec![
+            "a64-csp-neg-fixvec-air-lstore",
+            None,
+            xav_a64_csp_fixvec_dump("xfn_fvn3", sym("air-lstore")),
+            "x0 read after a safepoint left it stale"
+        ],
+        vec![
+            "a64-csp-neg-fixvec-air-escape",
+            None,
+            xav_a64_csp_fixvec_dump("xfn_fvn4", sym("air-escape")),
+            "x0 read after a safepoint left it stale"
+        ],
+        vec![
+            "a64-csp-neg-fixvec-mir-sturx",
+            None,
+            xav_a64_csp_fixvec_dump("xfn_fvn5", sym("mir-sturx")),
+            "forbidden store through immutable static quote pointer x2"
+        ],
+        vec![
+            "a64-csp-neg-fixvec-mir-fmov-sturx",
+            None,
+            xav_a64_csp_fixvec_dump("xfn_fvn6", sym("mir-fmov-sturx")),
+            "forbidden store through immutable static quote pointer x6"
+        ],
+        vec![
+            "a64-csp-neg-fixvec-mir-ubfm",
+            None,
+            xav_a64_csp_fixvec_dump("xfn_fvn16", sym("mir-ubfm")),
+            "forbidden store through immutable static quote pointer x6"
+        ],
+        vec![
+            "a64-csp-neg-fixvec-mir-eorbm",
+            None,
+            xav_a64_csp_fixvec_dump("xfn_fvn17", sym("mir-eorbm")),
+            "forbidden store through immutable static quote pointer x6"
+        ],
+        vec![
+            "a64-csp-neg-fixvec-mir-mul",
+            None,
+            xav_a64_csp_fixvec_dump("xfn_fvn18", sym("mir-mul")),
+            "forbidden store through immutable static quote pointer x6"
+        ],
+        vec![
+            "a64-csp-neg-fixvec-mir-vumovs",
+            None,
+            xav_a64_csp_fixvec_dump("xfn_fvn19", sym("mir-vumovs")),
+            "forbidden store through immutable static quote pointer x6"
+        ],
+        vec![
+            "a64-csp-neg-fixvec-mir-sturd-sp",
+            None,
+            xav_a64_csp_fixvec_dump("xfn_fvn20", sym("mir-sturd-sp")),
+            "forbidden store through immutable static quote pointer x6"
+        ],
+        vec![
+            "a64-csp-neg-fixvec-mir-sturd-sp-leak",
+            None,
+            xav_a64_csp_fixvec_dump("xfn_fvn21", sym("mir-sturd-sp-leak")),
+            "x0 read after a safepoint left it stale"
+        ],
+        vec![
+            "a64-csp-neg-fixvec-jtbl-slot2",
+            None,
+            xav_a64_csp_fixvec_dump("xfn_fvn22", sym("mir-jtbl-slot2")),
+            "forbidden store through immutable static quote pointer x2"
+        ],
+        vec![
+            "a64-csp-neg-fixvec-mir-jtbl-leak-slot2",
+            None,
+            xav_a64_csp_fixvec_dump("xfn_fvn23", sym("mir-jtbl-leak2")),
+            "x0 read after a safepoint left it stale"
+        ],
+        vec![
+            "a64-csp-neg-fixvec-mir-leak-call",
+            None,
+            xav_a64_csp_fixvec_dump("xfn_fvn7", sym("mir-leak")),
+            "x0 read after a safepoint left it stale"
+        ],
+        vec![
+            "a64-csp-neg-fixvec-dup-data",
+            None,
+            xav_a64_csp_fixvec_dump("xfn_fvn8", sym("dup-data")),
+            "x0 read after a safepoint left it stale"
+        ],
+        vec![
+            "a64-csp-neg-fixvec-diff-vec-guard",
+            None,
+            xav_a64_csp_fixvec_dump("xfn_fvn9", sym("diff-vec")),
+            "x0 read after a safepoint left it stale"
+        ],
+        vec![
+            "a64-csp-neg-fixvec-two-pred-guard",
+            None,
+            xav_a64_csp_fixvec_dump("xfn_fvn10", sym("two-pred")),
+            "x0 read after a safepoint left it stale"
+        ],
+        vec![
+            "a64-csp-neg-fixvec-loadx-unaligned",
+            None,
+            xav_a64_csp_fixvec_dump("xfn_fvn11", sym("unalign-x")),
+            "x0 read after a safepoint left it stale"
+        ],
+        vec![
+            "a64-csp-neg-fixvec-loadx-nonfix-idx",
+            None,
+            xav_a64_csp_fixvec_dump("xfn_fvn12", sym("nonfix-idx")),
+            "x0 read after a safepoint left it stale"
+        ],
+        vec![
+            "a64-csp-neg-fixvec-load-oob",
+            None,
+            xav_a64_csp_fixvec_ld_dump("xfn_fvn13", 43),
+            "val ev live across a cold safepoint is in no root register or GC slot"
+        ],
+        vec![
+            "a64-csp-neg-fixvec-load-unaligned",
+            None,
+            xav_a64_csp_fixvec_ld_dump("xfn_fvn14", 15),
+            "val ev live across a cold safepoint is in no root register or GC slot"
+        ],
+        vec![
+            "a64-csp-neg-fixvec-mir-nonx29-store",
+            None,
+            xav_a64_csp_fixvec_dump("xfn_fvn24", sym("mir-nonx29-store")),
+            "x0 read after a safepoint left it stale"
+        ],
+        vec![
+            "a64-csp-neg-fixvec-mir-cs-x19-leak",
+            None,
+            xav_a64_csp_fixvec_dump("xfn_fvn25", sym("mir-cs-x19-leak")),
+            "x0 read after a safepoint left it stale"
+        ],
+        vec![
+            "a64-csp-neg-fixvec-mir-cs-v8-leak",
+            None,
+            xav_a64_csp_fixvec_dump("xfn_fvn26", sym("mir-cs-v8-leak")),
+            "x0 read after a safepoint left it stale"
+        ],
+        vec![
+            "a64-csp-neg-fixvec-mir-fp-src-taint",
+            None,
+            xav_a64_csp_fixvec_dump("xfn_fvn27", sym("mir-fp-src-taint")),
+            "x0 read after a safepoint left it stale"
+        ],
+        vec![
+            "a64-csp-neg-fixvec-mir-x29-hi-pos",
+            None,
+            xav_a64_csp_fixvec_dump("xfn_fvn28", sym("mir-x29-hi-pos")),
+            "x0 read after a safepoint left it stale"
+        ],
+        vec![
+            "a64-csp-neg-fixvec-air-chain20-exhaust",
+            None,
+            xav_a64_csp_fixvec_dump("xfn_fvn29", sym("air-chain20")),
+            "x0 read after a safepoint left it stale"
+        ],
+        vec![
+            "a64-csp-neg-fixvec-gc-strict-esc",
+            None,
+            xav_a64_r703_fxv_gc_esc_dump("xfn_fvn30"),
+            "R1 violation: raw unboxed value in callee-saved GC root reg x19"
+        ],
+        vec![
+            "a64-csp-neg-fixvec-mir-v16-bl-leak",
+            None,
+            xav_a64_csp_fixvec_dump("xfn_fvn31", sym("mir-v16-bl-leak")),
+            "x0 read after a safepoint left it stale"
+        ],
+        vec![
+            "a64-csp-neg-fixvec-mir-v20-tailb-leak",
+            None,
+            xav_a64_csp_fixvec_dump("xfn_fvn32", sym("mir-v20-tailb-leak")),
+            "x0 read after a safepoint left it stale"
+        ],
+        vec![
+            "a64-csp-neg-fixvec-mir-postcall-sp-leak",
+            None,
+            xav_a64_csp_fixvec_dump("xfn_fvn33", sym("mir-postcall-sp-leak")),
+            "x0 read after a safepoint left it stale"
+        ],
+        vec![
+            "a64-csp-neg-fixvec-mir-ret-escape",
+            None,
+            xav_a64_csp_fixvec_dump("xfn_fvn34", sym("mir-ret-escape")),
+            "x0 read after a safepoint left it stale"
+        ],
+        vec![
+            "a64-csp-neg-xq-x29-sp-reload",
+            None,
+            xav_a64_csp_t_dump("xfn_xq_29sp", 0, vec![
+                vec![sym("lbl"), "xfn_xq_29sp"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("sub-i"), 31, 31, 32],
+                vec![sym("adr-ldr-x"), 16, "xq_s"],
+                vec![sym("stur-x"), 16, 29, -32],
+                vec![sym("movz"), 16, 7, 0],
+                vec![sym("ldur-x"), 10, 31, 0],
+                vec![sym("stur-x"), 0, 10, 11],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ]),
+            "forbidden store through immutable static quote pointer x10"
+        ],
+        vec![
+            "a64-csp-neg-xq-postcall-sp-reload",
+            None,
+            xav_a64_csp_t_dump("xfn_xq_pcsp", 0, vec![
+                vec![sym("lbl"), "xfn_xq_pcsp"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("sub-i"), 31, 31, 32],
+                vec![sym("adr-ldr-x"), 16, "xq_s"],
+                vec![sym("stur-x"), 16, 29, -32],
+                vec![sym("movz"), 16, 7, 0],
+                vec![sym("movz"), 0, 7, 0],
+                vec![sym("movz"), 1, 7, 0],
+                vec![sym("bl"), "rt_b_cons"],
+                vec![sym("ldur-x"), 10, 31, 0],
+                vec![sym("stur-x"), 0, 10, 11],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ]),
+            "forbidden store through immutable static quote pointer x10"
+        ],
+        vec![
+            "a64-csp-neg-xq-sp-store-x29-reload",
+            None,
+            xav_a64_csp_t_dump("xfn_xq_sp29", 0, vec![
+                vec![sym("lbl"), "xfn_xq_sp29"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("sub-i"), 31, 31, 32],
+                vec![sym("adr-ldr-x"), 16, "xq_s"],
+                vec![sym("stur-x"), 16, 31, 0],
+                vec![sym("movz"), 16, 7, 0],
+                vec![sym("ldur-x"), 10, 29, -32],
+                vec![sym("stur-x"), 0, 10, 11],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ]),
+            "forbidden store through immutable static quote pointer x10"
+        ],
+        vec![
+            "a64-csp-neg-fixvec-load-hdr",
+            None,
+            xav_a64_csp_fixvec_ld_dump("xfn_fvn15", 3),
+            "val ev live across a cold safepoint is in no root register or GC slot"
         ]
     ]
 }
@@ -7177,6 +9571,12 @@ fn xav_a64_csp_sw_lanes_src() -> String {
     concat("(def- lanes-ok? ((v i64-vec) (i i64) (n i64) (acc i64)) -> bool\n", "  (if (fx>= i n)\n", "    (fx= (fxand acc -4294967296) 0)\n", "    (let ((x0 (i64-vec-ref v i)) (x1 (i64-vec-ref v (fx+ i 1)))\n", "          (x2 (i64-vec-ref v (fx+ i 2))) (x3 (i64-vec-ref v (fx+ i 3))))\n", "      (if (and (fixnump x0) (fixnump x1) (fixnump x2) (fixnump x3))\n", "        (lanes-ok? v (fx+ i 4) n (fxor acc (fxor (fxor x0 x1) (fxor x2 x3))))\n", "        nil))))\n", "(def check-lanes-a ((v i64-vec) (dim i64)) -> i64 (if (lanes-ok? v 0 (fx* dim 32) 0) 1 0))\n", "(def check-lanes-b ((v i64-vec) (dim i64)) -> i64 (if (lanes-ok? v 0 (fx* dim 32) 0) 2 0))\n", "(def main () -> i64 (let ((v (i64-vec-make 64 7))) (fx+ (check-lanes-a v 2) (check-lanes-b v 2))))\n", "(main)\n")
 }
 
+/// Kernel exercising a real `case` jump table (`xjtbl_*`) combined with a quoted `#(...)` fixnum vector under [A-CSP].
+// local
+fn xav_a64_csp_jtbl_fixvec_src() -> String {
+    concat("(def- lut () '#(11 23 37 53 71 89 101 127))\n", "(def dispatch ((k i64) (i i64)) -> i64\n", "  (let ((v (lut)))\n", "    (case k\n", "      (0 (fx+ (vec-ref v i) 1))\n", "      (1 (fx+ (vec-ref v (fxand (fx+ i 1) 7)) 2))\n", "      (2 (fx+ (vec-ref v (fxand (fx+ i 2) 7)) 3))\n", "      (3 (fx+ (vec-ref v (fxand (fx+ i 3) 7)) 5))\n", "      (4 (fx+ (vec-ref v (fxand (fx+ i 4) 7)) 7))\n", "      (5 (fx+ (vec-ref v (fxand (fx+ i 5) 7)) 11))\n", "      (else (vec-ref v (fxand i 7))))))\n", "(def main () -> i64 (fx+ (dispatch 0 1) (dispatch 4 2)))\n", "(main)\n")
+}
+
 /// Real-dump csp fixtures: `(pos negs strict-negs)` built from compiled `-v2` dumps, or a diagnostic string.
 // !caps: (!fs !exec !try)
 pub fn xav_a64_csp_real_cases(comp: String, td: String) -> Val {
@@ -7187,6 +9587,7 @@ pub fn xav_a64_csp_real_cases(comp: String, td: String) -> Val {
     let fe = xav_a64_csp_real_dump(comp, td, "a64_csp_fused_sel", xav_a64_csp_fused_sel_chain_src(), true);
     let ff = xav_a64_csp_real_dump(comp, td, "a64_csp_simd_vmov", xav_a64_csp_simd_vmov_src(), true);
     let fg = xav_a64_csp_real_dump(comp, td, "a64_csp_sw_lanes", xav_a64_csp_sw_lanes_src(), true);
+    let fh = xav_a64_csp_real_dump(comp, td, "a64_csp_jtbl_fv", xav_a64_csp_jtbl_fixvec_src(), true);
     if stringp(fa) {
         fa
     } else if stringp(fb) {
@@ -7201,6 +9602,8 @@ pub fn xav_a64_csp_real_cases(comp: String, td: String) -> Val {
         ff
     } else if stringp(fg) {
         fg
+    } else if stringp(fh) {
+        fh
     } else {
         let pick = xav_a64_csp_pick_site(nth(4, fa), 0);
         let pfar = xav_a64_csp_pick_far(nth(4, fb), 0);
@@ -7221,7 +9624,10 @@ pub fn xav_a64_csp_real_cases(comp: String, td: String) -> Val {
                                 vec!["a64-csp-real-fused-sel-chain-o2", None, fe],
                                 cons(
                                     vec!["a64-csp-real-simd-vmov-o2", None, ff],
-                                    cons(vec!["a64-csp-real-sw-lanes-o2", None, fg], nth(0, far))
+                                    cons(
+                                        vec!["a64-csp-real-sw-lanes-o2", None, fg],
+                                        cons(vec!["a64-csp-real-jtbl-fixvec-o2", None, fh], nth(0, far))
+                                    )
                                 )
                             )
                         )

@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 52 fns, 0 structs | 4 effectful]
+% [Alien pure view (erlang) | 59 fns, 0 structs | 4 effectful]
 % effects: sys-exec=3
 -module(alien_mod).
 -export([xav_sip_selftest/2, xav_pol_pos_vscr_ext_cases/0, xav_pol_neg_vscr_ext_cases/0, xav_run_vscr_unit_tests/0, xav_pol_neg_r191_low4_cases/0, xav_a64_neg_r191d_cases_a/0, xav_a64_neg_r191d_cases_b/0, xav_a64_r191d_pos_cases/0, xav_a64_neg_r191e_cases_a/0, xav_a64_neg_r191e_cases_b/0, xav_a64_r191e_pos_cases/0, xav_a64_neg_r191f_cases_a/0, xav_a64_neg_r191f_cases_b/0, xav_a64_r191f_pos_cases/0, xav_a64_neg_r191g_cases_a/0, xav_a64_neg_r191g_cases_b/0, xav_a64_r191g_pos_cases/0, xav_a64_neg_r191h_cases_a/0, xav_a64_neg_r191h_cases_b/0, xav_a64_neg_r191h_cases_c/0, xav_a64_neg_r191i_cases/0, xav_a64_neg_r536_cases/1, xav_a64_r191h_pos_cases/0]).
@@ -10208,215 +10208,992 @@ xav_a64_neg_r536_cases(LtmSink) ->
 % local
 % -spec xav_a64_neg_r672_sip_cases() -> list().
 xav_a64_neg_r672_sip_cases() ->
+    ([
     [
+        "a64-neg-r672-hi-tc-slot-exact",
+        true,
         [
-            "a64-neg-r672-hi-tc-slot-exact",
-            true,
+            'xa-air-a64-mir-dump',
+            "a64-test",
+            nil,
+            nil,
             [
-                'xa-air-a64-mir-dump',
-                "a64-test",
-                nil,
-                nil,
                 [
+                    "xfn_r672tcnc",
+                    0,
+                    32,
+                    true,
                     [
-                        "xfn_r672tcnc",
-                        0,
-                        32,
-                        true,
-                        [
-                            [lbl, "xfn_r672tcnc"],
-                            ['stp-pre', 29, 30, 31, -2],
-                            ['mov-rr', 29, 31],
-                            ['adr-lbl-add', 1, "xstr_7", 2],
-                            ['str-x', 1, 28, 768],
-                            [bl, "xfn_r672tcng"],
-                            [movz, 0, 7, 0],
-                            ['mov-rr', 31, 29],
-                            ['ldp-post', 29, 30, 31, 2],
-                            [ret]
-                        ]
-                    ],
-                    [
-                        "xfn_r672tcng",
-                        0,
-                        32,
-                        true,
-                        [
-                            [lbl, "xfn_r672tcng"],
-                            ['ldr-x', 2, 28, 768],
-                            [movz, 5, 7, 0],
-                            ['stur-x', 5, 2, 3],
-                            [movz, 0, 7, 0],
-                            [ret]
-                        ]
+                        [lbl, "xfn_r672tcnc"],
+                        ['stp-pre', 29, 30, 31, -2],
+                        ['mov-rr', 29, 31],
+                        ['adr-lbl-add', 1, "xstr_7", 2],
+                        ['str-x', 1, 28, 768],
+                        [bl, "xfn_r672tcng"],
+                        [movz, 0, 7, 0],
+                        ['mov-rr', 31, 29],
+                        ['ldp-post', 29, 30, 31, 2],
+                        [ret]
                     ]
-                ]
-            ],
-            "xfn_r672tcnc@5: forbidden static code/data label address passed in tc to xfn_r672tcng"
-        ],
-        [
-            "a64-neg-rt-err-i64-msg-returns",
-            true,
-            [
-                'xa-air-a64-mir-dump',
-                "a64-test",
-                nil,
-                nil,
+                ],
                 [
+                    "xfn_r672tcng",
+                    0,
+                    32,
+                    true,
                     [
-                        "xfn_imsg",
-                        0,
-                        32,
-                        true,
-                        [
-                            [lbl, "xfn_imsg"],
-                            ['stp-pre', 29, 30, 31, -2],
-                            ['mov-rr', 29, 31],
-                            [movz, 0, 0, 0],
-                            [bl, "rt_err_i64_msg"],
-                            ['adr-lbl-add', 1, "xstr_7", 2],
-                            [movz, 5, 7, 0],
-                            ['stur-x', 5, 1, 3],
-                            [movz, 0, 7, 0],
-                            ['mov-rr', 31, 29],
-                            ['ldp-post', 29, 30, 31, 2],
-                            [ret]
-                        ]
-                    ]
-                ]
-            ],
-            "non-user-callable runtime routine: rt_err_i64_msg"
-        ],
-        [
-            "a64-neg-slice-off3-keeps-taint",
-            true,
-            [
-                'xa-air-a64-mir-dump',
-                "a64-test",
-                nil,
-                nil,
-                [
-                    [
-                        "xfn_slc3c",
-                        0,
-                        32,
-                        true,
-                        [
-                            [lbl, "xfn_slc3c"],
-                            ['stp-pre', 29, 30, 31, -2],
-                            ['mov-rr', 29, 31],
-                            ['adr-lbl-add', 0, "xstr_7", 2],
-                            [bl, "xfn_slc3g"],
-                            [movz, 0, 7, 0],
-                            ['mov-rr', 31, 29],
-                            ['ldp-post', 29, 30, 31, 2],
-                            [ret]
-                        ]
-                    ],
-                    [
-                        "xfn_slc3g",
-                        0,
-                        32,
-                        true,
-                        [
-                            [lbl, "xfn_slc3g"],
-                            ['and-bm', 1, 0, 0, 2],
-                            ['cmp-i', 1, 5],
-                            [bcond, "ne", ".Le"],
-                            ['ldur-x', 1, 0, -5],
-                            ['and-bm', 1, 1, 61, 4],
-                            ['cmp-i', 1, 200],
-                            [bcond, "ne", ".Le"],
-                            ['ldur-x', 2, 0, 3],
-                            [movz, 5, 7, 0],
-                            ['stur-x', 5, 2, 3],
-                            [lbl, ".Le"],
-                            [movz, 0, 7, 0],
-                            [ret]
-                        ]
-                    ]
-                ]
-            ],
-            "xfn_slc3c@4: forbidden static code/data label address passed in x0 to xfn_slc3g (stores through parameter)"
-        ]
-    ].
-
-%% Positive AArch64 fixtures (R191h/R191i/R191j): add-i bound tightening, `movk hw=1` controls, and `-O2` `.Ltm` MV epilogue.
-% -spec xav_a64_r191h_pos_cases() -> list().
-xav_a64_r191h_pos_cases() ->
-    [
-        [
-            "a64-pos-f64v-off3-len",
-            true,
-            [
-                'xa-air-a64-mir-dump',
-                "a64-test",
-                nil,
-                nil,
-                [
-                    [
-                        "xfn_fv3c",
-                        0,
-                        32,
-                        true,
-                        [
-                            [lbl, "xfn_fv3c"],
-                            ['stp-pre', 29, 30, 31, -2],
-                            ['mov-rr', 29, 31],
-                            ['adr-lbl-add', 0, "xstr_7", 2],
-                            [bl, "xfn_fv3g"],
-                            [movz, 0, 7, 0],
-                            ['mov-rr', 31, 29],
-                            ['ldp-post', 29, 30, 31, 2],
-                            [ret]
-                        ]
-                    ],
-                    [
-                        "xfn_fv3g",
-                        0,
-                        32,
-                        true,
-                        [
-                            [lbl, "xfn_fv3g"],
-                            ['and-bm', 1, 0, 0, 2],
-                            ['cmp-i', 1, 5],
-                            [bcond, "ne", ".Le"],
-                            ['ldur-x', 1, 0, -5],
-                            ['and-bm', 1, 1, 61, 4],
-                            ['cmp-i', 1, 56],
-                            [bcond, "ne", ".Le"],
-                            ['ldur-x', 2, 0, 3],
-                            [movz, 5, 7, 0],
-                            ['stur-x', 5, 2, 3],
-                            [lbl, ".Le"],
-                            [movz, 0, 7, 0],
-                            [ret]
-                        ]
+                        [lbl, "xfn_r672tcng"],
+                        ['ldr-x', 2, 28, 768],
+                        [movz, 5, 7, 0],
+                        ['stur-x', 5, 2, 3],
+                        [movz, 0, 7, 0],
+                        [ret]
                     ]
                 ]
             ]
         ],
+        "xfn_r672tcnc@5: forbidden static code/data label address passed in tc to xfn_r672tcng"
+    ],
+    [
+        "a64-neg-rt-err-i64-msg-returns",
+        true,
         [
-            "a64-pos-r191h-med1-distinct-src",
-            true,
-            xav_a64_r191h_v2_str_dump(
-                "xfn_hp1",
-                "hello",
+            'xa-air-a64-mir-dump',
+            "a64-test",
+            nil,
+            nil,
+            [
                 [
-                    [lbl, "xfn_hp1"],
+                    "xfn_imsg",
+                    0,
+                    32,
+                    true,
+                    [
+                        [lbl, "xfn_imsg"],
+                        ['stp-pre', 29, 30, 31, -2],
+                        ['mov-rr', 29, 31],
+                        [movz, 0, 0, 0],
+                        [bl, "rt_err_i64_msg"],
+                        ['adr-lbl-add', 1, "xstr_7", 2],
+                        [movz, 5, 7, 0],
+                        ['stur-x', 5, 1, 3],
+                        [movz, 0, 7, 0],
+                        ['mov-rr', 31, 29],
+                        ['ldp-post', 29, 30, 31, 2],
+                        [ret]
+                    ]
+                ]
+            ]
+        ],
+        "non-user-callable runtime routine: rt_err_i64_msg"
+    ],
+    [
+        "a64-neg-slice-off3-keeps-taint",
+        true,
+        [
+            'xa-air-a64-mir-dump',
+            "a64-test",
+            nil,
+            nil,
+            [
+                [
+                    "xfn_slc3c",
+                    0,
+                    32,
+                    true,
+                    [
+                        [lbl, "xfn_slc3c"],
+                        ['stp-pre', 29, 30, 31, -2],
+                        ['mov-rr', 29, 31],
+                        ['adr-lbl-add', 0, "xstr_7", 2],
+                        [bl, "xfn_slc3g"],
+                        [movz, 0, 7, 0],
+                        ['mov-rr', 31, 29],
+                        ['ldp-post', 29, 30, 31, 2],
+                        [ret]
+                    ]
+                ],
+                [
+                    "xfn_slc3g",
+                    0,
+                    32,
+                    true,
+                    [
+                        [lbl, "xfn_slc3g"],
+                        ['and-bm', 1, 0, 0, 2],
+                        ['cmp-i', 1, 5],
+                        [bcond, "ne", ".Le"],
+                        ['ldur-x', 1, 0, -5],
+                        ['and-bm', 1, 1, 61, 4],
+                        ['cmp-i', 1, 200],
+                        [bcond, "ne", ".Le"],
+                        ['ldur-x', 2, 0, 3],
+                        [movz, 5, 7, 0],
+                        ['stur-x', 5, 2, 3],
+                        [lbl, ".Le"],
+                        [movz, 0, 7, 0],
+                        [ret]
+                    ]
+                ]
+            ]
+        ],
+        "xfn_slc3c@4: forbidden static code/data label address passed in x0 to xfn_slc3g (stores through parameter)"
+    ]
+] ++ xav_a64_neg_r191h_tail()).
+
+%% Find the index of the first `(bl tgt)` in `insts` (or `-1`).
+% local
+% -spec xav_a64_bce_find_bl(list(), integer()) -> integer().
+xav_a64_bce_find_bl(Insts, I) ->
+    case (Insts =:= nil orelse Insts =:= []) of
+        true -> -1;
+        false -> case (al_pairp(al_car(Insts)) andalso (al_car(al_car(Insts)) =:= bl)) of
+            true -> I;
+            false -> xav_a64_bce_find_bl(al_cdr(Insts), al_wrap((I + 1)))
+        end
+    end.
+
+%% Build a 2-function `-v2` dump passing `"xstr_0"` to callee `gnm` (with optional helper/jtbls) to pin BCE loop proofs.
+% local
+% -spec xav_a64_bce_dump(string(), string(), list(), list(), list()) -> list().
+xav_a64_bce_dump(Cnm, Gnm, Ginsts, Jtbls, Extra) ->
+    Cinsts = [
+        [lbl, Cnm],
+        ['stp-pre', 29, 30, 31, -2],
+        ['mov-rr', 29, 31],
+        ['sub-i', 31, 31, 32],
+        [movz, 16, 2, 0],
+        ['stp-off', 19, 16, 29, -2],
+        [movz, 16, 7, 0],
+        ['stur-x', 16, 29, -24],
+        ['adr-lbl-add', 0, "xstr_0", 2],
+        ['mov-rr', 1, 0],
+        [bl, Gnm],
+        [movz, 0, 7, 0],
+        ['ldur-x', 19, 29, -16],
+        ['mov-rr', 31, 29],
+        ['ldp-post', 29, 30, 31, 2],
+        [ret]
+    ],
+    Ng = xav_list_len(Ginsts),
+    Gbl = xav_a64_bce_find_bl(Ginsts, 0),
+    Csym = al_sym(Cnm),
+    Gsym = al_sym(Gnm),
+    Cev = [
+        ev,
+        1,
+        [
+            'csp-v1',
+            2,
+            7,
+            [imap, [fn, Csym], [0, 0, main, 8, 9], [0, 1, main, 9, 11], [0, 2, main, 11, 16]],
+            [
+                def,
+                ["a", [[main, -2, 0]], "x0"],
+                ["b", [[main, -2, 0]], "x1"],
+                ["s0", [[main, 8, 0]], "x0"],
+                ["r", [[main, 10, 0]], "x0"]
+            ],
+            [use],
+            [calls, [10, [air, 0, 1, main], 0]]
+        ],
+        [
+            'tier2-v1',
+            [sig, [params, val, val], [rets, val], legacy],
+            [layout, [0, val, gpr, 0], [1, val, gpr, 1]],
+            0,
+            0,
+            ['entry-copy', 0, 0],
+            [calls]
+        ]
+    ],
+    Gev = [
+        ev,
+        1,
+        case (Gbl >= 0) of
+            true ->
+                [
+                    'csp-v1',
+                    0,
+                    -1,
+                    [imap, [fn, Gsym], [0, 0, main, 0, al_wrap((Gbl + 1))], [0, 1, main, al_wrap((Gbl + 1)), Ng]],
+                    [def, ["a", [[main, -2, 0]], "x0"], ["b", [[main, -2, 0]], "x1"], ["r", [[main, Gbl, 0]], "x0"]],
+                    [use],
+                    [calls, [Gbl, [air, 0, 0, main], 0]]
+                ];
+            false -> ['csp-v1', 0, -1, [imap, [fn, Gsym], [0, 0, main, 0, Ng]], [def], [use], [calls]]
+        end,
+        [
+            'tier2-v1',
+            [sig, [params, val, val], [rets, val], legacy],
+            [layout, [0, val, gpr, 0], [1, val, gpr, 1]],
+            0,
+            0,
+            ['entry-copy', 0, 0],
+            [calls]
+        ]
+    ],
+    [
+        'xa-air-a64-mir-dump-v2',
+        "a64-test",
+        nil,
+        ([
+            'air-module',
+            m,
+            [data, str_0, string, "hello"],
+            [
+                func,
+                Csym,
+                [[a, val], [b, val]],
+                '->',
+                [val],
+                [attrs],
+                [
+                    block,
+                    b0,
+                    [[a, val], [b, val]],
+                    ['=', [s0, val], ['h.const', [data, str_0]]],
+                    ['=', [r, val], [call, [sym, Gsym], s0, b]],
+                    [ret, r]
+                ]
+            ],
+            [
+                func,
+                Gsym,
+                [[a, val], [b, val]],
+                '->',
+                [val],
+                [attrs],
+                case (Gbl >= 0) of
+                    true -> [block, b0, [[a, val], [b, val]], ['=', [r, val], [call, [sym, xfn_bcenop], a, b]], [ret, r]];
+                    false -> [block, b0, [[a, val], [b, val]], [ret, a]]
+                end
+            ]
+        ] ++ case (Extra =:= nil orelse Extra =:= []) of
+            true -> nil;
+            false ->
+                [
+                    [
+                        func,
+                        xfn_bcenop,
+                        [[a, val], [b, val]],
+                        '->',
+                        [val],
+                        [attrs],
+                        [block, b0, [[a, val], [b, val]], [ret, a]]
+                    ]
+                ]
+        end),
+        ([[Cnm, 2, 48, true, Cinsts, nil, Cev], [Gnm, 0, 64, true, Ginsts, Jtbls, Gev]] ++ Extra)
+    ].
+
+%% Build a BCE callee body for `gnm` exercising positive (`ok`/`oreg`/`cold-cs`/`cold-sp`/`ok-ssl`) or hostile variants.
+% local
+% -spec xav_a64_bce_case(string(), atom()) -> list().
+xav_a64_bce_case(Gnm, Mode) ->
+    NopFn = [
+        [
+            "xfn_bcenop",
+            0,
+            0,
+            nil,
+            [[lbl, "xfn_bcenop"], [movz, 0, 7, 0], [ret]],
+            nil,
+            [
+                ev,
+                1,
+                ['csp-v1', 0, -1, [imap, [fn, xfn_bcenop], [0, 0, main, 0, 3]], [def], [use], [calls]],
+                [
+                    'tier2-v1',
+                    [sig, [params, val, val], [rets, val], legacy],
+                    [layout, [0, val, gpr, 0], [1, val, gpr, 1]],
+                    0,
+                    0,
+                    ['entry-copy', 0, 0],
+                    [calls]
+                ]
+            ]
+        ]
+    ],
+    NeedNop = ((Mode =:= 'cold-cs') orelse (Mode =:= 'cold-sp')),
+    SslP = ((Mode =:= 'ok-ssl') orelse (Mode =:= 'fa-str')),
+    Pro = case al_truthy(SslP) of
+        true ->
+            [
+                [lbl, Gnm],
+                ['stp-pre', 29, 30, 31, -2],
+                ['mov-rr', 29, 31],
+                ['sub-i', 31, 31, 48],
+                ['stp-off', 21, 31, 29, -2],
+                ['stur-x', 23, 29, -24],
+                ['stur-x', 0, 29, -32]
+            ];
+        false ->
+            [
+                [lbl, Gnm],
+                ['stp-pre', 29, 30, 31, -2],
+                ['mov-rr', 29, 31],
+                ['sub-i', 31, 31, 48],
+                ['stp-off', 21, 31, 29, -2],
+                ['stur-x', 23, 29, -24],
+                ['mov-rr', 21, 0]
+            ]
+    end,
+    Ep = [
+        [lbl, ".Lend"],
+        ['ldur-x', 21, 29, -16],
+        ['ldur-x', 23, 29, -24],
+        [movz, 0, 7, 0],
+        ['mov-rr', 31, 29],
+        ['ldp-post', 29, 30, 31, 2],
+        [ret]
+    ],
+    JtPre = [
+        [cbnz, 1, ".Ljt"],
+        ['ldur-x', 0, 21, 6],
+        ['cmp-i', 0, 10],
+        [bcond, "le", ".Lend"],
+        [movz, 0, 0, 0],
+        [b, ".Lhdr"],
+        [lbl, ".Ljt"],
+        ['and-bm', 6, 1, 0, 0],
+        ['adr-lbl', 4, "xjtbl_0"],
+        ['ldr-rx', 4, 4, 6, 1],
+        [br, 4]
+    ],
+    Pre = case al_truthy(SslP) of
+        true -> [
+            ['ldur-x', 5, 29, -32],
+            ['ldur-x', 0, 5, 6],
+            ['cmp-i', 0, 10],
+            [bcond, "le", ".Lend"],
+            [movz, 0, 0, 0],
+            [b, ".Lhdr"]
+        ];
+        false -> case ((Mode =:= 'jtbl-lbody') orelse (Mode =:= 'jtbl-lhdr') orelse (Mode =:= 'jtbl-cold')) of
+            true -> JtPre;
+            false -> case (Mode =:= oreg) of
+                true -> [['ldur-x', 0, 0, 6], ['cmp-i', 0, 10], [bcond, "le", ".Lend"], [movz, 0, 0, 0], [b, ".Lhdr"]];
+                false -> case (Mode =:= 'oreg-reass') of
+                    true -> [
+                        ['mov-rr', 21, 1],
+                        ['ldur-x', 0, 0, 6],
+                        ['cmp-i', 0, 10],
+                        [bcond, "le", ".Lend"],
+                        [movz, 0, 0, 0],
+                        [b, ".Lhdr"]
+                    ];
+                    false -> case (Mode =:= 'rstr-swap-pre') of
+                        true -> [
+                            ['ldur-x', 0, 21, 6],
+                            ['cmp-i', 0, 10],
+                            [bcond, "le", ".Lend"],
+                            ['mov-rr', 21, 1],
+                            [movz, 0, 0, 0],
+                            [b, ".Lhdr"]
+                        ];
+                        false -> case (Mode =:= 'guard-lt-k') of
+                            true -> [['ldur-x', 0, 21, 6], ['cmp-i', 0, 9], [bcond, "le", ".Lend"], [movz, 0, 0, 0], [b, ".Lhdr"]];
+                            false -> case (Mode =:= 'guard-cc') of
+                                true -> [['ldur-x', 0, 21, 6], ['cmp-i', 0, 10], [bcond, "lt", ".Lend"], [movz, 0, 0, 0], [b, ".Lhdr"]];
+                                false -> case (Mode =:= 'no-movz0') of
+                                    true -> [['ldur-x', 0, 21, 6], ['cmp-i', 0, 10], [bcond, "le", ".Lend"], [movz, 0, 1, 0], [b, ".Lhdr"]];
+                                    false -> case (Mode =:= 'side-body') of
+                                        true -> [
+                                            [cbnz, 1, ".Lmid"],
+                                            ['ldur-x', 0, 21, 6],
+                                            ['cmp-i', 0, 10],
+                                            [bcond, "le", ".Lend"],
+                                            [movz, 0, 0, 0],
+                                            [b, ".Lhdr"]
+                                        ];
+                                        false -> case (Mode =:= 'side-cold') of
+                                            true -> [
+                                                [cbnz, 1, ".Lcold"],
+                                                ['ldur-x', 0, 21, 6],
+                                                ['cmp-i', 0, 10],
+                                                [bcond, "le", ".Lend"],
+                                                [movz, 0, 0, 0],
+                                                [b, ".Lhdr"]
+                                            ];
+                                            false -> case (Mode =:= 'base-out') of
+                                                true -> [
+                                                    ['ldur-x', 0, 21, 6],
+                                                    ['cmp-i', 0, 10],
+                                                    [bcond, "le", ".Lend"],
+                                                    ['add-i', 16, 21, 14],
+                                                    [movz, 0, 0, 0],
+                                                    [b, ".Lhdr"]
+                                                ];
+                                                false -> case (Mode =:= 'fall-body') of
+                                                    true -> [
+                                                        ['ldur-x', 0, 21, 6],
+                                                        ['cmp-i', 0, 10],
+                                                        [bcond, "le", ".Lend"],
+                                                        [movz, 0, 0, 0],
+                                                        [b, ".Lhdr"],
+                                                        [movz, 4, 0, 0]
+                                                    ];
+                                                    false -> [['ldur-x', 0, 21, 6], ['cmp-i', 0, 10], [bcond, "le", ".Lend"], [movz, 0, 0, 0], [b, ".Lhdr"]]
+                                                end
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end,
+    Iv = case (Mode =:= 'cold-cs') of
+        true -> 23;
+        false -> 2
+    end,
+    Bhead = case (Mode =:= 'base-out') of
+        true -> [
+            [lbl, ".Lbody"],
+            [ubfm, Iv, 0, 61, 60],
+            ['ldr-rb', 3, 16, 0, 0],
+            [movz, 5, 7, 0],
+            ['stur-x', 5, 3, 0]
+        ];
+        false -> case al_truthy(SslP) of
+            true -> [
+                [lbl, ".Lbody"],
+                [ubfm, Iv, 0, 61, 60],
+                ['ldur-x', 21, 29, -32],
+                ['add-i', 16, 21, 14],
+                ['ldr-rb', 3, 16, 0, 0],
+                [movz, 5, 7, 0],
+                ['stur-x', 5, 3, 0]
+            ];
+            false -> [
+                [lbl, ".Lbody"],
+                [ubfm, Iv, 0, 61, 60],
+                ['add-i', 16, 21, 14],
+                ['ldr-rb', 3, 16, 0, 0],
+                [movz, 5, 7, 0],
+                ['stur-x', 5, 3, 0]
+            ]
+        end
+    end,
+    Bmid = case (Mode =:= 'ivt-clob-body') of
+        true -> [[movn, 2, 100, 0]];
+        false -> case (Mode =:= 'side-body') of
+            true -> [[lbl, ".Lmid"]];
+            false -> case (Mode =:= 'rstr-swap-body') of
+                true -> [['mov-rr', 21, 1]];
+                false -> case (Mode =:= 'fa-str') of
+                    true -> [['sub-i', 5, 29, 32], ['stur-x', 1, 5, 0]];
+                    false -> case (Mode =:= 'ind-br') of
+                        true -> [
+                            [cbz, 1, ".Lstep"],
+                            ['adr-lbl', 4, "xjtbl_b5"],
+                            [movz, 6, 0, 0],
+                            ['ldr-rx', 4, 4, 6, 1],
+                            [br, 4],
+                            [lbl, ".Lstep"]
+                        ];
+                        false -> case al_truthy(member(
+                            Mode,
+                            [
+                                'cold-cs',
+                                'cold-sp',
+                                'ivt-clob-cold',
+                                'side-cold',
+                                'slot-clob-cold',
+                                'jtbl-cold',
+                                'fa-iv',
+                                'sp-clob-iv'
+                            ]
+                        )) of
+                            true -> [[cbnz, 3, ".Lcold"]];
+                            false -> nil
+                        end
+                    end
+                end
+            end
+        end
+    end,
+    Latch = case (Mode =:= 'latch-cc') of
+        true -> [
+            ['add-i', Iv, Iv, 8],
+            [sbfm, 0, Iv, 3, 63],
+            [lbl, ".Lhdr"],
+            ['cmp-i', 0, 10],
+            [bcond, "ne", ".Lbody"],
+            [b, ".Lend"]
+        ];
+        false -> case (Mode =:= 'latch-sbfm') of
+            true -> [
+                ['add-i', Iv, Iv, 8],
+                ['mov-rr', 0, Iv],
+                [lbl, ".Lhdr"],
+                ['cmp-i', 0, 10],
+                [bcond, "le", ".Lbody"],
+                [b, ".Lend"]
+            ];
+            false -> case (Mode =:= 'latch-step') of
+                true -> [
+                    ['sub-i', Iv, Iv, 8],
+                    [sbfm, 0, Iv, 3, 63],
+                    [lbl, ".Lhdr"],
+                    ['cmp-i', 0, 10],
+                    [bcond, "le", ".Lbody"],
+                    [b, ".Lend"]
+                ];
+                false -> [
+                    ['add-i', Iv, Iv, 8],
+                    [sbfm, 0, Iv, 3, 63],
+                    [lbl, ".Lhdr"],
+                    ['cmp-i', 0, 10],
+                    [bcond, "le", ".Lbody"],
+                    [b, ".Lend"]
+                ]
+            end
+        end
+    end,
+    Cold = case (Mode =:= 'cold-cs') of
+        true -> [[lbl, ".Lcold"], ['add-i', 23, 23, 8], [bl, "xfn_bcenop"], [sbfm, 0, 23, 3, 63], [b, ".Lhdr"]];
+        false -> case (Mode =:= 'cold-sp') of
+            true -> [
+                [lbl, ".Lcold"],
+                ['add-i', 2, 2, 8],
+                ['stur-x', 2, 29, -48],
+                [bl, "xfn_bcenop"],
+                ['ldur-x', 2, 29, -48],
+                [sbfm, 0, 2, 3, 63],
+                [b, ".Lhdr"]
+            ];
+            false -> case (Mode =:= 'ivt-clob-cold') of
+                true -> [[lbl, ".Lcold"], [movn, 2, 100, 0], ['add-i', 2, 2, 8], [sbfm, 0, 2, 3, 63], [b, ".Lhdr"]];
+                false -> case ((Mode =:= 'side-cold') orelse (Mode =:= 'jtbl-cold')) of
+                    true -> [[lbl, ".Lcold"], ['add-i', 2, 2, 8], [sbfm, 0, 2, 3, 63], [b, ".Lhdr"]];
+                    false -> case (Mode =:= 'slot-clob-cold') of
+                        true -> [
+                            [lbl, ".Lcold"],
+                            ['add-i', 2, 2, 8],
+                            ['stur-x', 2, 29, -48],
+                            ['stp-off', 5, 5, 29, -6],
+                            ['ldur-x', 2, 29, -48],
+                            [sbfm, 0, 2, 3, 63],
+                            [b, ".Lhdr"]
+                        ];
+                        false -> case (Mode =:= 'fa-iv') of
+                            true -> [
+                                [lbl, ".Lcold"],
+                                ['add-i', 2, 2, 8],
+                                ['stur-x', 2, 29, -48],
+                                ['sub-i', 5, 29, 48],
+                                [movn, 6, 100, 0],
+                                ['stur-x', 6, 5, 0],
+                                ['ldur-x', 2, 29, -48],
+                                [sbfm, 0, 2, 3, 63],
+                                [b, ".Lhdr"]
+                            ];
+                            false -> case (Mode =:= 'sp-clob-iv') of
+                                true -> [
+                                    [lbl, ".Lcold"],
+                                    ['add-i', 2, 2, 8],
+                                    ['stur-x', 2, 29, -48],
+                                    [movn, 6, 100, 0],
+                                    ['stur-x', 6, 31, 0],
+                                    ['ldur-x', 2, 29, -48],
+                                    [sbfm, 0, 2, 3, 63],
+                                    [b, ".Lhdr"]
+                                ];
+                                false -> nil
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end,
+    Ginsts = (Pro ++ (Pre ++ (Bhead ++ (Bmid ++ (Latch ++ (Cold ++ Ep)))))),
+    Jtbls = case (Mode =:= 'ind-br') of
+        true -> [["xjtbl_b5", ".Lend"]];
+        false -> case (Mode =:= 'jtbl-lbody') of
+            true -> [["xjtbl_0", ".Lend", ".Lbody"]];
+            false -> case (Mode =:= 'jtbl-lhdr') of
+                true -> [["xjtbl_0", ".Lend", ".Lhdr"]];
+                false -> case (Mode =:= 'jtbl-cold') of
+                    true -> [["xjtbl_0", ".Lend", ".Lcold"]];
+                    false -> nil
+                end
+            end
+        end
+    end,
+    xav_a64_bce_dump(
+        (Gnm ++ "c"),
+        Gnm,
+        Ginsts,
+        Jtbls,
+        case al_truthy(NeedNop) of
+            true -> NopFn;
+            false -> nil
+        end
+    ).
+
+%% Build a 2-function `-v2` dump where callee `gnm` reads a 32-byte RO literal into `x0` and caller stores through `x0`,
+%% directly exercising `sa` interprocedural summary `7000+off` spilled unsigned upper-bound tracking.
+% local
+% -spec xav_a64_sp7_dump(string(), list()) -> list().
+xav_a64_sp7_dump(Gnm, Ginsts) ->
+    Cnm = (Gnm ++ "c"),
+    Cinsts = [
+        [lbl, Cnm],
+        ['stp-pre', 29, 30, 31, -2],
+        ['mov-rr', 29, 31],
+        [bl, Gnm],
+        [movz, 5, 7, 0],
+        ['stur-x', 5, 0, 0],
+        [movz, 0, 7, 0],
+        ['mov-rr', 31, 29],
+        ['ldp-post', 29, 30, 31, 2],
+        [ret]
+    ],
+    Ng = xav_list_len(Ginsts),
+    Csym = al_sym(Cnm),
+    Gsym = al_sym(Gnm),
+    [
+        'xa-air-a64-mir-dump-v2',
+        "a64-test",
+        nil,
+        [
+            'air-module',
+            m,
+            [data, str_0, string, "0123456789abcdef0123456789abcdef"],
+            [
+                func,
+                Csym,
+                [[a, val], [b, val]],
+                '->',
+                [val],
+                [attrs],
+                [block, b0, [[a, val], [b, val]], ['=', [r, val], [call, [sym, Gsym], a, b]], [ret, r]]
+            ],
+            [
+                func,
+                Gsym,
+                [[a, val], [b, val]],
+                '->',
+                [val],
+                [attrs],
+                [block, b0, [[a, val], [b, val]], ['=', [v0, val], ['h.const', [data, str_0]]], [ret, v0]]
+            ]
+        ],
+        [
+            [
+                Cnm,
+                0,
+                32,
+                true,
+                Cinsts,
+                nil,
+                [
+                    ev,
+                    1,
+                    [
+                        'csp-v1',
+                        0,
+                        -1,
+                        [imap, [fn, Csym], [0, 0, main, 0, 4], [0, 1, main, 4, 10]],
+                        [def, ["a", [[main, -2, 0]], "x0"], ["b", [[main, -2, 0]], "x1"], ["r", [[main, 3, 0]], "x0"]],
+                        [use],
+                        [calls, [3, [air, 0, 0, main], 0]]
+                    ],
+                    [
+                        'tier2-v1',
+                        [sig, [params, val, val], [rets, val], legacy],
+                        [layout, [0, val, gpr, 0], [1, val, gpr, 1]],
+                        0,
+                        0,
+                        ['entry-copy', 0, 0],
+                        [calls]
+                    ]
+                ]
+            ],
+            [
+                Gnm,
+                0,
+                48,
+                true,
+                Ginsts,
+                nil,
+                [
+                    ev,
+                    1,
+                    [
+                        'csp-v1',
+                        0,
+                        -1,
+                        [imap, [fn, Gsym], [0, 0, main, 0, al_wrap((Ng - 1))], [0, 1, main, al_wrap((Ng - 1)), Ng]],
+                        [def],
+                        [use],
+                        [calls]
+                    ],
+                    [
+                        'tier2-v1',
+                        [sig, [params, val, val], [rets, val], legacy],
+                        [layout, [0, val, gpr, 0], [1, val, gpr, 1]],
+                        0,
+                        0,
+                        ['entry-copy', 0, 0],
+                        [calls]
+                    ]
+                ]
+            ]
+        ]
+    ].
+
+%% Negative BCE loop (all 9 attack variants + 5 guard/latch/slot pins) and `7000+off` spilled-bound fixtures.
+% local
+% -spec xav_a64_bce_neg_cases() -> list().
+xav_a64_bce_neg_cases() ->
+    [
+        [
+            "a64-neg-bce-1-ivt-clob-body",
+            true,
+            xav_a64_bce_case("xfn_bn1", 'ivt-clob-body'),
+            "stores through parameter"
+        ],
+        [
+            "a64-neg-bce-2-ivt-clob-cold",
+            true,
+            xav_a64_bce_case("xfn_bn2", 'ivt-clob-cold'),
+            "stores through parameter"
+        ],
+        [
+            "a64-neg-bce-3-side-entry-body",
+            true,
+            xav_a64_bce_case("xfn_bn3", 'side-body'),
+            "stores through parameter"
+        ],
+        [
+            "a64-neg-bce-4-side-entry-cold",
+            true,
+            xav_a64_bce_case("xfn_bn4", 'side-cold'),
+            "stores through parameter"
+        ],
+        [
+            "a64-neg-bce-5-indirect-br",
+            true,
+            xav_a64_bce_case("xfn_bn5", 'ind-br'),
+            "stores through parameter"
+        ],
+        [
+            "a64-neg-bce-6-rstr-swap-pre",
+            true,
+            xav_a64_bce_case("xfn_bn6", 'rstr-swap-pre'),
+            "stores through parameter"
+        ],
+        [
+            "a64-neg-bce-7-rstr-swap-body",
+            true,
+            xav_a64_bce_case("xfn_bn7", 'rstr-swap-body'),
+            "stores through parameter"
+        ],
+        [
+            "a64-neg-bce-8-oreg-after-reassign",
+            true,
+            xav_a64_bce_case("xfn_bn8", 'oreg-reass'),
+            "stores through parameter"
+        ],
+        [
+            "a64-neg-bce-9-base-outside-body",
+            true,
+            xav_a64_bce_case("xfn_bn9", 'base-out'),
+            "stores through parameter"
+        ],
+        [
+            "a64-neg-bce-10-guard-k-lt-latch",
+            true,
+            xav_a64_bce_case("xfn_bn10", 'guard-lt-k'),
+            "stores through parameter"
+        ],
+        [
+            "a64-neg-bce-11-no-movz0",
+            true,
+            xav_a64_bce_case("xfn_bn11", 'no-movz0'),
+            "stores through parameter"
+        ],
+        [
+            "a64-neg-bce-12-fallthrough-lbody",
+            true,
+            xav_a64_bce_case("xfn_bn12", 'fall-body'),
+            "stores through parameter"
+        ],
+        [
+            "a64-neg-bce-13-guard-wrong-cc",
+            true,
+            xav_a64_bce_case("xfn_bn13", 'guard-cc'),
+            "stores through parameter"
+        ],
+        [
+            "a64-neg-bce-14-slot-clob-cold",
+            true,
+            xav_a64_bce_case("xfn_bn14", 'slot-clob-cold'),
+            "stores through parameter"
+        ],
+        [
+            "a64-neg-bce-15-latch-wrong-cc",
+            true,
+            xav_a64_bce_case("xfn_bn15", 'latch-cc'),
+            "stores through parameter"
+        ],
+        [
+            "a64-neg-bce-16-latch-no-sbfm",
+            true,
+            xav_a64_bce_case("xfn_bn16", 'latch-sbfm'),
+            "stores through parameter"
+        ],
+        [
+            "a64-neg-bce-17-latch-bad-step",
+            true,
+            xav_a64_bce_case("xfn_bn17", 'latch-step'),
+            "stores through parameter"
+        ],
+        [
+            "a64-neg-bce-18-jtbl-side-lbody",
+            true,
+            xav_a64_bce_case("xfn_bn18", 'jtbl-lbody'),
+            "stores through parameter"
+        ],
+        [
+            "a64-neg-bce-19-jtbl-side-lhdr",
+            true,
+            xav_a64_bce_case("xfn_bn19", 'jtbl-lhdr'),
+            "stores through parameter"
+        ],
+        [
+            "a64-neg-bce-20-jtbl-side-cold",
+            true,
+            xav_a64_bce_case("xfn_bn20", 'jtbl-cold'),
+            "stores through parameter"
+        ],
+        [
+            "a64-neg-bce-21-frame-alias-iv",
+            true,
+            xav_a64_bce_case("xfn_bn21", 'fa-iv'),
+            "stores through parameter"
+        ],
+        [
+            "a64-neg-bce-22-frame-alias-str",
+            true,
+            xav_a64_bce_case("xfn_bn22", 'fa-str'),
+            "stores through parameter"
+        ],
+        [
+            "a64-neg-bce-23-sp-clob-iv",
+            true,
+            xav_a64_bce_case("xfn_bn23", 'sp-clob-iv'),
+            "stores through parameter"
+        ],
+        [
+            "a64-neg-spoff-7000-overwrite",
+            true,
+            xav_a64_sp7_dump(
+                "xfn_sp7n1",
+                [
+                    [lbl, "xfn_sp7n1"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    ['sub-i', 31, 31, 32],
+                    ['adr-lbl-add', 0, "xstr_0", 2],
+                    ['add-i', 0, 0, 14],
+                    [ubfm, 2, 1, 61, 1],
+                    ['stur-x', 2, 29, -16],
+                    ['stur-x', 1, 29, -16],
+                    ['ldur-x', 2, 29, -16],
+                    ['ldr-rb', 0, 0, 2, 0],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ]
+            ),
+            "forbidden store through static code/data label address x0"
+        ],
+        [
+            "a64-neg-spoff-7000-join-max",
+            true,
+            xav_a64_sp7_dump(
+                "xfn_sp7n2",
+                [
+                    [lbl, "xfn_sp7n2"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    ['sub-i', 31, 31, 32],
+                    ['adr-lbl-add', 0, "xstr_0", 2],
+                    ['add-i', 0, 0, 14],
+                    [cbnz, 1, ".Lb2"],
+                    [ubfm, 2, 1, 61, 1],
+                    ['stur-x', 2, 29, -16],
+                    [b, ".Lj"],
+                    [lbl, ".Lb2"],
+                    [ubfm, 2, 1, 61, 2],
+                    ['stur-x', 2, 29, -16],
+                    [lbl, ".Lj"],
+                    ['ldur-x', 2, 29, -16],
+                    ['ldr-rb', 0, 0, 2, 0],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ]
+            ),
+            "forbidden store through static code/data label address x0"
+        ],
+        [
+            "a64-neg-ubfiz-sa-oob",
+            true,
+            xav_a64_sp7_dump(
+                "xfn_ubfsa1",
+                [
+                    [lbl, "xfn_ubfsa1"],
                     ['stp-pre', 29, 30, 31, -2],
                     ['mov-rr', 29, 31],
                     ['adr-lbl-add', 0, "xstr_0", 2],
                     ['add-i', 0, 0, 14],
-                    ['and-bm', 1, 1, 0, 7],
-                    ['add-i', 3, 1, 2],
-                    ['cmp-i', 3, 5],
-                    [bcond, "cs", ".Le"],
-                    ['ldr-rb', 2, 0, 1, 0],
-                    [movz, 5, 7, 0],
-                    ['stur-x', 5, 2, 0],
-                    [lbl, ".Le"],
-                    [movz, 0, 7, 0],
+                    [ubfm, 2, 1, 61, 2],
+                    ['ldr-rb', 0, 0, 2, 0],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ]
+            ),
+            "forbidden store through static code/data label address x0"
+        ]
+    ].
+
+%% Positive BCE loop and `7000+off` spilled-bound fixtures.
+% local
+% -spec xav_a64_bce_pos_cases() -> list().
+xav_a64_bce_pos_cases() ->
+    [
+        ["a64-pos-bce-loop-direct", true, xav_a64_bce_case("xfn_bp1", ok)],
+        ["a64-pos-bce-loop-oreg-copy", true, xav_a64_bce_case("xfn_bp2", oreg)],
+        ["a64-pos-bce-loop-cold-cs", true, xav_a64_bce_case("xfn_bp3", 'cold-cs')],
+        ["a64-pos-bce-loop-cold-sp", true, xav_a64_bce_case("xfn_bp4", 'cold-sp')],
+        ["a64-pos-bce-loop-spilled-str", true, xav_a64_bce_case("xfn_bp5", 'ok-ssl')],
+        [
+            "a64-pos-spoff-7000-ub-spill-reload",
+            true,
+            xav_a64_sp7_dump(
+                "xfn_sp7p1",
+                [
+                    [lbl, "xfn_sp7p1"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    ['sub-i', 31, 31, 32],
+                    ['adr-lbl-add', 0, "xstr_0", 2],
+                    ['add-i', 0, 0, 14],
+                    [ubfm, 2, 1, 61, 1],
+                    ['stur-x', 2, 29, -16],
+                    [movz, 2, 0, 0],
+                    ['ldur-x', 2, 29, -16],
+                    ['ldr-rb', 0, 0, 2, 0],
                     ['mov-rr', 31, 29],
                     ['ldp-post', 29, 30, 31, 2],
                     [ret]
@@ -10424,69 +11201,32 @@ xav_a64_r191h_pos_cases() ->
             )
         ],
         [
-            "a64-pos-r191i-med2-x1-movk-hi16",
+            "a64-pos-spoff-7000-stp-ldp-reload",
             true,
-            [
-                'xa-air-a64-mir-dump',
-                "a64-test",
-                nil,
-                nil,
+            xav_a64_sp7_dump(
+                "xfn_sp7p2",
                 [
-                    [
-                        "xfn_ip1h",
-                        0,
-                        32,
-                        true,
-                        [
-                            [lbl, "xfn_ip1h"],
-                            ['stp-pre', 29, 30, 31, -2],
-                            ['mov-rr', 29, 31],
-                            ['str-x', 31, 28, 224],
-                            [bl, "xfn_ip1g"],
-                            ['ldp-off', 17, 16, 28, 27],
-                            ['cmp-r', 16, 29],
-                            [movz, 16, 7, 0],
-                            ['ccmp-i', 17, 1, 4, "eq"],
-                            [csel, 1, 1, 16, "gt"],
-                            ['and-bm', 9, 1, 0, 2],
-                            ['cmp-i', 9, 5],
-                            [bcond, "ne", ".Lskip"],
-                            [movz, 5, 7, 0],
-                            ['stur-x', 5, 1, 3],
-                            [lbl, ".Lskip"],
-                            [movz, 0, 7, 0],
-                            ['mov-rr', 31, 29],
-                            ['ldp-post', 29, 30, 31, 2],
-                            [ret]
-                        ]
-                    ],
-                    [
-                        "xfn_ip1g",
-                        0,
-                        32,
-                        true,
-                        [
-                            [lbl, "xfn_ip1g"],
-                            ['adr-lbl', 1, "xfn_ip1g"],
-                            [movk, 1, 5, 1],
-                            [movz, 0, 7, 0],
-                            [movz, 2, 7, 0],
-                            [movz, 3, 7, 0],
-                            [movz, 4, 7, 0],
-                            [movz, 5, 7, 0],
-                            [movz, 6, 7, 0],
-                            [movz, 7, 7, 0],
-                            [movz, 16, 8, 0],
-                            ['str-x', 16, 28, 216],
-                            ['str-x', 29, 28, 224],
-                            [ret]
-                        ]
-                    ]
+                    [lbl, "xfn_sp7p2"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    ['sub-i', 31, 31, 48],
+                    ['adr-lbl-add', 0, "xstr_0", 2],
+                    ['add-i', 0, 0, 14],
+                    [ubfm, 2, 1, 61, 1],
+                    [ubfm, 4, 1, 61, 1],
+                    ['stp-off', 2, 4, 29, -4],
+                    [movz, 2, 0, 0],
+                    [movz, 4, 0, 0],
+                    ['ldp-off', 2, 4, 29, -4],
+                    ['ldr-rb', 0, 0, 4, 0],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
                 ]
-            ]
+            )
         ],
         [
-            "a64-pos-r191i-med2-x0-movk-hi16",
+            "a64-pos-ult-small-hi-le100",
             true,
             [
                 'xa-air-a64-mir-dump',
@@ -10495,249 +11235,16 @@ xav_a64_r191h_pos_cases() ->
                 nil,
                 [
                     [
-                        "xfn_ip0h",
+                        "xfn_uhi_c",
                         0,
                         32,
                         true,
                         [
-                            [lbl, "xfn_ip0h"],
+                            [lbl, "xfn_uhi_c"],
                             ['stp-pre', 29, 30, 31, -2],
                             ['mov-rr', 29, 31],
-                            [bl, "xfn_ip0g"],
-                            ['and-bm', 9, 0, 0, 2],
-                            ['cmp-i', 9, 5],
-                            [bcond, "ne", ".Lskip"],
-                            [movz, 5, 7, 0],
-                            ['stur-x', 5, 0, 3],
-                            [lbl, ".Lskip"],
-                            [movz, 0, 7, 0],
-                            ['mov-rr', 31, 29],
-                            ['ldp-post', 29, 30, 31, 2],
-                            [ret]
-                        ]
-                    ],
-                    [
-                        "xfn_ip0g",
-                        0,
-                        32,
-                        true,
-                        [[lbl, "xfn_ip0g"], ['adr-lbl-add', 0, "xstr_7", 2], [movk, 0, 5, 1], [ret]]
-                    ]
-                ]
-            ]
-        ],
-        [
-            "a64-pos-r191j-o2-ltm-disc-clear",
-            true,
-            [
-                'xa-air-a64-mir-dump',
-                "a64-test",
-                nil,
-                nil,
-                [
-                    [
-                        "xfn_jp1c",
-                        0,
-                        32,
-                        true,
-                        [
-                            [lbl, "xfn_jp1c"],
-                            ['stp-pre', 29, 30, 31, -2],
-                            ['mov-rr', 29, 31],
-                            ['str-x', 31, 28, 224],
-                            [bl, "xfn_jp1g"],
-                            ['ldp-off', 17, 16, 28, 27],
-                            ['cmp-r', 16, 29],
-                            [movz, 16, 7, 0],
-                            ['ccmp-i', 17, 1, 4, "eq"],
-                            [csel, 1, 1, 16, "gt"],
-                            [movz, 16, 12096, 0],
-                            [movk, 16, 341, 1],
-                            ['cmp-r', 0, 16],
-                            [bcond, "ne", ".Lskip"],
-                            ['mov-rr', 0, 1],
-                            [bl, "xfn_jp1s"],
-                            [lbl, ".Lskip"],
-                            [movz, 0, 7, 0],
-                            ['mov-rr', 31, 29],
-                            ['ldp-post', 29, 30, 31, 2],
-                            [ret]
-                        ]
-                    ],
-                    [
-                        "xfn_jp1g",
-                        0,
-                        32,
-                        true,
-                        [
-                            [lbl, "xfn_jp1g"],
-                            ['stp-pre', 29, 30, 31, -2],
-                            ['mov-rr', 29, 31],
-                            ['sub-i', 31, 31, 32],
-                            ['stur-x', 21, 29, -16],
-                            [cbz, 0, ".Le2"],
-                            ['cmp-i', 0, 8],
-                            [bcond, "eq", ".Lok"],
-                            [movz, 0, 12104, 0],
-                            [movk, 0, 341, 1],
-                            ['adr-lbl-add', 1, "xstr_7", 2],
-                            ['mov-rr', 21, 1],
-                            [b, ".Ltm"],
-                            [lbl, ".Le2"],
-                            [movz, 0, 12104, 0],
-                            [movk, 0, 341, 1],
-                            ['adr-lbl-add', 1, "xstr_7", 2],
-                            [b, ".Ltm"],
-                            [lbl, ".Lok"],
-                            [movz, 0, 12096, 0],
-                            [movk, 0, 341, 1],
-                            [movz, 1, 7, 0],
-                            [lbl, ".Ltm"],
-                            [movz, 16, 2, 0],
-                            ['str-x', 16, 28, 216],
-                            ['ldr-x', 16, 29, 0],
-                            ['str-x', 16, 28, 224],
-                            ['ldur-x', 21, 29, -16],
-                            ['mov-rr', 31, 29],
-                            ['ldp-post', 29, 30, 31, 2],
-                            [ret]
-                        ]
-                    ],
-                    [
-                        "xfn_jp1s",
-                        0,
-                        32,
-                        true,
-                        [[lbl, "xfn_jp1s"], [movz, 5, 7, 0], ['stur-x', 5, 0, 3], [movz, 0, 7, 0], [ret]]
-                    ]
-                ]
-            ]
-        ],
-        [
-            "a64-pos-r191j-o2-ltm-movrr01",
-            true,
-            [
-                'xa-air-a64-mir-dump',
-                "a64-test",
-                nil,
-                nil,
-                [
-                    [
-                        "xfn_jp2c",
-                        0,
-                        32,
-                        true,
-                        [
-                            [lbl, "xfn_jp2c"],
-                            ['stp-pre', 29, 30, 31, -2],
-                            ['mov-rr', 29, 31],
-                            ['str-x', 31, 28, 224],
-                            [bl, "xfn_jp2g"],
-                            ['ldp-off', 17, 16, 28, 27],
-                            ['cmp-r', 16, 29],
-                            [movz, 16, 7, 0],
-                            ['ccmp-i', 17, 1, 4, "eq"],
-                            [csel, 1, 1, 16, "gt"],
-                            [movz, 16, 12096, 0],
-                            [movk, 16, 341, 1],
-                            ['cmp-r', 0, 16],
-                            [bcond, "ne", ".Lskip"],
-                            ['mov-rr', 0, 1],
-                            [bl, "xfn_jp2s"],
-                            [lbl, ".Lskip"],
-                            [movz, 0, 7, 0],
-                            ['mov-rr', 31, 29],
-                            ['ldp-post', 29, 30, 31, 2],
-                            [ret]
-                        ]
-                    ],
-                    [
-                        "xfn_jp2g",
-                        0,
-                        32,
-                        true,
-                        [
-                            [lbl, "xfn_jp2g"],
-                            ['stp-pre', 29, 30, 31, -2],
-                            ['mov-rr', 29, 31],
-                            [cbz, 0, ".Lok"],
-                            [movz, 1, 12104, 0],
-                            [movk, 1, 341, 1],
-                            ['cmp-i', 0, 8],
-                            [bcond, "ne", ".Le2"],
                             ['adr-lbl-add', 0, "xstr_7", 2],
-                            [b, ".Lsw"],
-                            [lbl, ".Le2"],
-                            ['adr-lbl-add', 0, "xstr_8", 2],
-                            [lbl, ".Lsw"],
-                            ['mov-rr', 16, 0],
-                            ['mov-rr', 0, 1],
-                            ['mov-rr', 1, 16],
-                            [b, ".Ltm"],
-                            [lbl, ".Lok"],
-                            [movz, 0, 12096, 0],
-                            [movk, 0, 341, 1],
-                            [movz, 1, 7, 0],
-                            [lbl, ".Ltm"],
-                            [movz, 16, 2, 0],
-                            ['str-x', 16, 28, 216],
-                            ['ldr-x', 16, 29, 0],
-                            ['str-x', 16, 28, 224],
-                            ['mov-rr', 31, 29],
-                            ['ldp-post', 29, 30, 31, 2],
-                            [ret]
-                        ]
-                    ],
-                    [
-                        "xfn_jp2s",
-                        0,
-                        32,
-                        true,
-                        [[lbl, "xfn_jp2s"], [movz, 5, 7, 0], ['stur-x', 5, 0, 3], [movz, 0, 7, 0], [ret]]
-                    ]
-                ]
-            ]
-        ],
-        [
-            "a64-pos-r581-disc-movrr-dreg-diamond",
-            true,
-            [
-                'xa-air-a64-mir-dump',
-                "a64-test",
-                nil,
-                nil,
-                [
-                    [
-                        "xfn_r581pc",
-                        0,
-                        32,
-                        true,
-                        [
-                            [lbl, "xfn_r581pc"],
-                            ['stp-pre', 29, 30, 31, -2],
-                            ['mov-rr', 29, 31],
-                            [cbz, 0, ".Lalt"],
-                            ['str-x', 31, 28, 224],
-                            [bl, "xfn_r581pg"],
-                            ['ldp-off', 17, 16, 28, 27],
-                            ['cmp-r', 16, 29],
-                            [movz, 16, 7, 0],
-                            ['ccmp-i', 17, 1, 4, "eq"],
-                            [csel, 1, 1, 16, "gt"],
-                            ['mov-rr', 2, 0],
-                            ['mov-rr', 0, 1],
-                            [b, ".Lj"],
-                            [lbl, ".Lalt"],
-                            [movz, 2, 12096, 0],
-                            [movk, 2, 341, 1],
-                            [movz, 0, 7, 0],
-                            [lbl, ".Lj"],
-                            [movz, 16, 12096, 0],
-                            [movk, 16, 341, 1],
-                            ['cmp-r', 2, 16],
-                            [bcond, "ne", ".Lskip"],
-                            [bl, "xfn_r581ps"],
-                            [lbl, ".Lskip"],
+                            [bl, "xfn_uhi_g"],
                             [movz, 0, 7, 0],
                             ['mov-rr', 31, 29],
                             ['ldp-post', 29, 30, 31, 2],
@@ -10745,180 +11252,64 @@ xav_a64_r191h_pos_cases() ->
                         ]
                     ],
                     [
-                        "xfn_r581pg",
+                        "xfn_uhi_g",
                         0,
                         32,
                         true,
                         [
-                            [lbl, "xfn_r581pg"],
-                            ['stp-pre', 29, 30, 31, -2],
-                            ['mov-rr', 29, 31],
-                            [cbz, 0, ".Lok"],
-                            [movz, 0, 12104, 0],
-                            [movk, 0, 341, 1],
-                            ['adr-lbl-add', 1, "xstr_7", 2],
-                            [b, ".Ltm"],
-                            [lbl, ".Lok"],
-                            [movz, 0, 12096, 0],
-                            [movk, 0, 341, 1],
-                            [movz, 1, 7, 0],
-                            [lbl, ".Ltm"],
-                            [movz, 16, 2, 0],
-                            ['str-x', 16, 28, 216],
-                            ['ldr-x', 16, 29, 0],
-                            ['str-x', 16, 28, 224],
-                            ['mov-rr', 31, 29],
-                            ['ldp-post', 29, 30, 31, 2],
-                            [ret]
-                        ]
-                    ],
-                    [
-                        "xfn_r581ps",
-                        0,
-                        32,
-                        true,
-                        [[lbl, "xfn_r581ps"], [movz, 5, 7, 0], ['stur-x', 5, 0, 3], [movz, 0, 7, 0], [ret]]
-                    ]
-                ]
-            ]
-        ],
-        [
-            "a64-pos-r581-paired-csel-disc",
-            true,
-            [
-                'xa-air-a64-mir-dump',
-                "a64-test",
-                nil,
-                nil,
-                [
-                    [
-                        "xfn_r581qc",
-                        0,
-                        32,
-                        true,
-                        [
-                            [lbl, "xfn_r581qc"],
-                            ['stp-pre', 29, 30, 31, -2],
-                            ['mov-rr', 29, 31],
-                            ['str-x', 31, 28, 224],
-                            [bl, "xfn_r581qg"],
-                            ['ldp-off', 17, 16, 28, 27],
-                            ['cmp-r', 16, 29],
-                            [movz, 16, 7, 0],
-                            ['ccmp-i', 17, 1, 4, "eq"],
-                            [csel, 1, 1, 16, "gt"],
-                            [movz, 16, 12096, 0],
-                            [movk, 16, 341, 1],
-                            ['cmp-r', 0, 16],
-                            [bcond, "ne", ".Lskip"],
-                            ['mov-rr', 0, 1],
-                            [bl, "xfn_r581qs"],
-                            [lbl, ".Lskip"],
-                            [movz, 0, 7, 0],
-                            ['mov-rr', 31, 29],
-                            ['ldp-post', 29, 30, 31, 2],
-                            [ret]
-                        ]
-                    ],
-                    [
-                        "xfn_r581qg",
-                        0,
-                        32,
-                        true,
-                        [
-                            [lbl, "xfn_r581qg"],
-                            ['stp-pre', 29, 30, 31, -2],
-                            ['mov-rr', 29, 31],
-                            ['sub-i', 31, 31, 32],
-                            ['stur-x', 19, 29, -16],
-                            ['adr-lbl-add', 3, "xstr_7", 2],
-                            [cbnz, 2, ".Lerr"],
-                            [movz, 4, 12096, 0],
-                            [movk, 4, 341, 1],
-                            [movz, 5, 12104, 0],
-                            [movk, 5, 341, 1],
-                            ['cmp-i', 0, 8],
-                            [csel, 4, 4, 5, "ls"],
-                            [csel, 19, 1, 3, "ls"],
-                            ['mov-rr', 1, 4],
-                            [b, ".Lj"],
-                            [lbl, ".Lerr"],
-                            [movz, 1, 12104, 0],
-                            [movk, 1, 341, 1],
-                            ['mov-rr', 19, 3],
-                            [lbl, ".Lj"],
-                            [movz, 16, 12096, 0],
-                            [movk, 16, 341, 1],
-                            ['cmp-r', 1, 16],
-                            [bcond, "eq", ".Lok"],
-                            [movz, 0, 12104, 0],
-                            [movk, 0, 341, 1],
-                            ['mov-rr', 1, 19],
-                            [b, ".Ltm"],
-                            [lbl, ".Lok"],
-                            [movz, 0, 12096, 0],
-                            [movk, 0, 341, 1],
-                            ['mov-rr', 1, 19],
-                            [lbl, ".Ltm"],
-                            [movz, 16, 2, 0],
-                            ['str-x', 16, 28, 216],
-                            ['ldr-x', 16, 29, 0],
-                            ['str-x', 16, 28, 224],
-                            ['ldur-x', 19, 29, -16],
-                            ['mov-rr', 31, 29],
-                            ['ldp-post', 29, 30, 31, 2],
-                            [ret]
-                        ]
-                    ],
-                    [
-                        "xfn_r581qs",
-                        0,
-                        32,
-                        true,
-                        [[lbl, "xfn_r581qs"], [movz, 5, 7, 0], ['stur-x', 5, 0, 3], [movz, 0, 7, 0], [ret]]
-                    ]
-                ]
-            ]
-        ],
-        [
-            "a64-pos-r672-hi-tc-slot-exact",
-            true,
-            [
-                'xa-air-a64-mir-dump',
-                "a64-test",
-                nil,
-                nil,
-                [
-                    [
-                        "xfn_r672tcpc",
-                        0,
-                        32,
-                        true,
-                        [
-                            [lbl, "xfn_r672tcpc"],
-                            ['stp-pre', 29, 30, 31, -2],
-                            ['mov-rr', 29, 31],
-                            ['adr-lbl-add', 1, "xstr_7", 2],
-                            ['str-x', 1, 28, 512],
-                            [movz, 2, 7, 0],
-                            ['str-x', 2, 28, 768],
-                            [bl, "xfn_r672tcpg"],
-                            [movz, 0, 7, 0],
-                            ['mov-rr', 31, 29],
-                            ['ldp-post', 29, 30, 31, 2],
-                            [ret]
-                        ]
-                    ],
-                    [
-                        "xfn_r672tcpg",
-                        0,
-                        32,
-                        true,
-                        [
-                            [lbl, "xfn_r672tcpg"],
-                            ['ldr-x', 2, 28, 768],
+                            [lbl, "xfn_uhi_g"],
+                            ['cmp-i', 0, 100],
+                            [bcond, "hi", ".Lgt"],
                             [movz, 5, 7, 0],
-                            ['stur-x', 5, 2, 3],
+                            ['stur-x', 5, 0, 0],
+                            [lbl, ".Lgt"],
+                            [movz, 0, 7, 0],
+                            [ret]
+                        ]
+                    ]
+                ]
+            ]
+        ],
+        [
+            "a64-pos-ult-small-ls-le100",
+            true,
+            [
+                'xa-air-a64-mir-dump',
+                "a64-test",
+                nil,
+                nil,
+                [
+                    [
+                        "xfn_uls_c",
+                        0,
+                        32,
+                        true,
+                        [
+                            [lbl, "xfn_uls_c"],
+                            ['stp-pre', 29, 30, 31, -2],
+                            ['mov-rr', 29, 31],
+                            ['adr-lbl-add', 0, "xstr_7", 2],
+                            [bl, "xfn_uls_g"],
+                            [movz, 0, 7, 0],
+                            ['mov-rr', 31, 29],
+                            ['ldp-post', 29, 30, 31, 2],
+                            [ret]
+                        ]
+                    ],
+                    [
+                        "xfn_uls_g",
+                        0,
+                        32,
+                        true,
+                        [
+                            [lbl, "xfn_uls_g"],
+                            ['cmp-i', 0, 100],
+                            [bcond, "ls", ".Lle"],
+                            [movz, 0, 7, 0],
+                            [ret],
+                            [lbl, ".Lle"],
+                            [movz, 5, 7, 0],
+                            ['stur-x', 5, 0, 0],
                             [movz, 0, 7, 0],
                             [ret]
                         ]
@@ -10927,6 +11318,925 @@ xav_a64_r191h_pos_cases() ->
             ]
         ]
     ].
+
+%% Negative AArch64 fixtures: unsigned constant bound keeps `gen` bit 10, UBFIZ OOB, `550+d` shift-recon, BCE & `7000+off`.
+% local
+% -spec xav_a64_neg_r191h_tail() -> list().
+xav_a64_neg_r191h_tail() ->
+    ([
+    [
+        "a64-neg-ubfiz-ro-oob",
+        true,
+        xav_a64_r191h_v2_str_dump(
+            "xfn_ubfn1",
+            "0123456789abcdef0123456789abcdef",
+            [
+                [lbl, "xfn_ubfn1"],
+                ['stp-pre', 29, 30, 31, -2],
+                ['mov-rr', 29, 31],
+                ['adr-lbl-add', 0, "xstr_0", 2],
+                ['add-i', 0, 0, 14],
+                [ubfm, 2, 1, 61, 2],
+                ['ldr-rb', 3, 0, 2, 0],
+                [movz, 5, 7, 0],
+                ['stur-x', 5, 3, 0],
+                [movz, 0, 7, 0],
+                ['mov-rr', 31, 29],
+                ['ldp-post', 29, 30, 31, 2],
+                [ret]
+            ]
+        ),
+        "forbidden store through static code/data label address x3"
+    ],
+    [
+        "a64-neg-u8idx-shift-recon",
+        true,
+        [
+            'xa-air-a64-mir-dump',
+            "a64-test",
+            nil,
+            nil,
+            [
+                [
+                    "xfn_u8nc",
+                    0,
+                    32,
+                    true,
+                    [
+                        [lbl, "xfn_u8nc"],
+                        ['stp-pre', 29, 30, 31, -2],
+                        ['mov-rr', 29, 31],
+                        ['adr-lbl-add', 0, "xstr_7", 2],
+                        [movz, 1, 7, 0],
+                        [bl, "xfn_u8ng"],
+                        [movz, 0, 7, 0],
+                        ['mov-rr', 31, 29],
+                        ['ldp-post', 29, 30, 31, 2],
+                        [ret]
+                    ]
+                ],
+                [
+                    "xfn_u8ng",
+                    0,
+                    32,
+                    true,
+                    [
+                        [lbl, "xfn_u8ng"],
+                        ['add-i', 16, 0, 14],
+                        [movz, 2, 0, 0],
+                        ['ldr-rb', 3, 16, 2, 0],
+                        [ubfm, 3, 3, 56, 55],
+                        [movz, 5, 7, 0],
+                        ['str-rw', 5, 1, 3, 1],
+                        [movz, 0, 7, 0],
+                        [ret]
+                    ]
+                ]
+            ]
+        ],
+        "xfn_u8nc@5: forbidden static code/data label address passed in x0 to xfn_u8ng (stores through parameter)"
+    ],
+    [
+        "a64-neg-ult-small-keeps-gen",
+        true,
+        [
+            'xa-air-a64-mir-dump',
+            "a64-test",
+            nil,
+            nil,
+            [
+                [
+                    "xfn_ugnc",
+                    0,
+                    32,
+                    true,
+                    [
+                        [lbl, "xfn_ugnc"],
+                        ['stp-pre', 29, 30, 31, -2],
+                        ['mov-rr', 29, 31],
+                        [bl, "xfn_ugng"],
+                        [movz, 5, 7, 0],
+                        ['stur-x', 5, 0, 0],
+                        [movz, 0, 7, 0],
+                        ['mov-rr', 31, 29],
+                        ['ldp-post', 29, 30, 31, 2],
+                        [ret]
+                    ]
+                ],
+                [
+                    "xfn_ugng",
+                    0,
+                    32,
+                    true,
+                    [
+                        [lbl, "xfn_ugng"],
+                        ['adr-lbl-add', 0, "xstr_7", 2],
+                        ['cmp-i', 0, 31],
+                        [bcond, "cs", ".Le"],
+                        [ret],
+                        [lbl, ".Le"],
+                        [movz, 0, 7, 0],
+                        [ret]
+                    ]
+                ]
+            ]
+        ],
+        "forbidden store through static code/data label address x0"
+    ],
+    [
+        "a64-neg-ult-small-cc-ge100",
+        true,
+        [
+            'xa-air-a64-mir-dump',
+            "a64-test",
+            nil,
+            nil,
+            [
+                [
+                    "xfn_ucc_c",
+                    0,
+                    32,
+                    true,
+                    [
+                        [lbl, "xfn_ucc_c"],
+                        ['stp-pre', 29, 30, 31, -2],
+                        ['mov-rr', 29, 31],
+                        ['adr-lbl-add', 0, "xstr_7", 2],
+                        [bl, "xfn_ucc_g"],
+                        [movz, 0, 7, 0],
+                        ['mov-rr', 31, 29],
+                        ['ldp-post', 29, 30, 31, 2],
+                        [ret]
+                    ]
+                ],
+                [
+                    "xfn_ucc_g",
+                    0,
+                    32,
+                    true,
+                    [
+                        [lbl, "xfn_ucc_g"],
+                        ['cmp-i', 0, 100],
+                        [bcond, "cc", ".Llt"],
+                        [movz, 5, 7, 0],
+                        ['stur-x', 5, 0, 0],
+                        [lbl, ".Llt"],
+                        [movz, 0, 7, 0],
+                        [ret]
+                    ]
+                ]
+            ]
+        ],
+        "stores through parameter"
+    ],
+    [
+        "a64-neg-ult-small-ls-gt100",
+        true,
+        [
+            'xa-air-a64-mir-dump',
+            "a64-test",
+            nil,
+            nil,
+            [
+                [
+                    "xfn_uls_c",
+                    0,
+                    32,
+                    true,
+                    [
+                        [lbl, "xfn_uls_c"],
+                        ['stp-pre', 29, 30, 31, -2],
+                        ['mov-rr', 29, 31],
+                        ['adr-lbl-add', 0, "xstr_7", 2],
+                        [bl, "xfn_uls_g"],
+                        [movz, 0, 7, 0],
+                        ['mov-rr', 31, 29],
+                        ['ldp-post', 29, 30, 31, 2],
+                        [ret]
+                    ]
+                ],
+                [
+                    "xfn_uls_g",
+                    0,
+                    32,
+                    true,
+                    [
+                        [lbl, "xfn_uls_g"],
+                        ['cmp-i', 0, 100],
+                        [bcond, "ls", ".Lle"],
+                        [movz, 5, 7, 0],
+                        ['stur-x', 5, 0, 0],
+                        [lbl, ".Lle"],
+                        [movz, 0, 7, 0],
+                        [ret]
+                    ]
+                ]
+            ]
+        ],
+        "stores through parameter"
+    ]
+] ++ xav_a64_bce_neg_cases()).
+
+%% Positive AArch64 fixtures (R191h/R191i/R191j): add-i bound tightening, `movk hw=1` controls, `-O2` `.Ltm` MV epilogue, BCE & `7000+off`.
+% -spec xav_a64_r191h_pos_cases() -> list().
+xav_a64_r191h_pos_cases() ->
+    ([
+    [
+        "a64-pos-f64v-off3-len",
+        true,
+        [
+            'xa-air-a64-mir-dump',
+            "a64-test",
+            nil,
+            nil,
+            [
+                [
+                    "xfn_fv3c",
+                    0,
+                    32,
+                    true,
+                    [
+                        [lbl, "xfn_fv3c"],
+                        ['stp-pre', 29, 30, 31, -2],
+                        ['mov-rr', 29, 31],
+                        ['adr-lbl-add', 0, "xstr_7", 2],
+                        [bl, "xfn_fv3g"],
+                        [movz, 0, 7, 0],
+                        ['mov-rr', 31, 29],
+                        ['ldp-post', 29, 30, 31, 2],
+                        [ret]
+                    ]
+                ],
+                [
+                    "xfn_fv3g",
+                    0,
+                    32,
+                    true,
+                    [
+                        [lbl, "xfn_fv3g"],
+                        ['and-bm', 1, 0, 0, 2],
+                        ['cmp-i', 1, 5],
+                        [bcond, "ne", ".Le"],
+                        ['ldur-x', 1, 0, -5],
+                        ['and-bm', 1, 1, 61, 4],
+                        ['cmp-i', 1, 56],
+                        [bcond, "ne", ".Le"],
+                        ['ldur-x', 2, 0, 3],
+                        [movz, 5, 7, 0],
+                        ['stur-x', 5, 2, 3],
+                        [lbl, ".Le"],
+                        [movz, 0, 7, 0],
+                        [ret]
+                    ]
+                ]
+            ]
+        ]
+    ],
+    [
+        "a64-pos-r191h-med1-distinct-src",
+        true,
+        xav_a64_r191h_v2_str_dump(
+            "xfn_hp1",
+            "hello",
+            [
+                [lbl, "xfn_hp1"],
+                ['stp-pre', 29, 30, 31, -2],
+                ['mov-rr', 29, 31],
+                ['adr-lbl-add', 0, "xstr_0", 2],
+                ['add-i', 0, 0, 14],
+                ['and-bm', 1, 1, 0, 7],
+                ['add-i', 3, 1, 2],
+                ['cmp-i', 3, 5],
+                [bcond, "cs", ".Le"],
+                ['ldr-rb', 2, 0, 1, 0],
+                [movz, 5, 7, 0],
+                ['stur-x', 5, 2, 0],
+                [lbl, ".Le"],
+                [movz, 0, 7, 0],
+                ['mov-rr', 31, 29],
+                ['ldp-post', 29, 30, 31, 2],
+                [ret]
+            ]
+        )
+    ],
+    [
+        "a64-pos-r191i-med2-x1-movk-hi16",
+        true,
+        [
+            'xa-air-a64-mir-dump',
+            "a64-test",
+            nil,
+            nil,
+            [
+                [
+                    "xfn_ip1h",
+                    0,
+                    32,
+                    true,
+                    [
+                        [lbl, "xfn_ip1h"],
+                        ['stp-pre', 29, 30, 31, -2],
+                        ['mov-rr', 29, 31],
+                        ['str-x', 31, 28, 224],
+                        [bl, "xfn_ip1g"],
+                        ['ldp-off', 17, 16, 28, 27],
+                        ['cmp-r', 16, 29],
+                        [movz, 16, 7, 0],
+                        ['ccmp-i', 17, 1, 4, "eq"],
+                        [csel, 1, 1, 16, "gt"],
+                        ['and-bm', 9, 1, 0, 2],
+                        ['cmp-i', 9, 5],
+                        [bcond, "ne", ".Lskip"],
+                        [movz, 5, 7, 0],
+                        ['stur-x', 5, 1, 3],
+                        [lbl, ".Lskip"],
+                        [movz, 0, 7, 0],
+                        ['mov-rr', 31, 29],
+                        ['ldp-post', 29, 30, 31, 2],
+                        [ret]
+                    ]
+                ],
+                [
+                    "xfn_ip1g",
+                    0,
+                    32,
+                    true,
+                    [
+                        [lbl, "xfn_ip1g"],
+                        ['adr-lbl', 1, "xfn_ip1g"],
+                        [movk, 1, 5, 1],
+                        [movz, 0, 7, 0],
+                        [movz, 2, 7, 0],
+                        [movz, 3, 7, 0],
+                        [movz, 4, 7, 0],
+                        [movz, 5, 7, 0],
+                        [movz, 6, 7, 0],
+                        [movz, 7, 7, 0],
+                        [movz, 16, 8, 0],
+                        ['str-x', 16, 28, 216],
+                        ['str-x', 29, 28, 224],
+                        [ret]
+                    ]
+                ]
+            ]
+        ]
+    ],
+    [
+        "a64-pos-r191i-med2-x0-movk-hi16",
+        true,
+        [
+            'xa-air-a64-mir-dump',
+            "a64-test",
+            nil,
+            nil,
+            [
+                [
+                    "xfn_ip0h",
+                    0,
+                    32,
+                    true,
+                    [
+                        [lbl, "xfn_ip0h"],
+                        ['stp-pre', 29, 30, 31, -2],
+                        ['mov-rr', 29, 31],
+                        [bl, "xfn_ip0g"],
+                        ['and-bm', 9, 0, 0, 2],
+                        ['cmp-i', 9, 5],
+                        [bcond, "ne", ".Lskip"],
+                        [movz, 5, 7, 0],
+                        ['stur-x', 5, 0, 3],
+                        [lbl, ".Lskip"],
+                        [movz, 0, 7, 0],
+                        ['mov-rr', 31, 29],
+                        ['ldp-post', 29, 30, 31, 2],
+                        [ret]
+                    ]
+                ],
+                [
+                    "xfn_ip0g",
+                    0,
+                    32,
+                    true,
+                    [[lbl, "xfn_ip0g"], ['adr-lbl-add', 0, "xstr_7", 2], [movk, 0, 5, 1], [ret]]
+                ]
+            ]
+        ]
+    ],
+    [
+        "a64-pos-r191j-o2-ltm-disc-clear",
+        true,
+        [
+            'xa-air-a64-mir-dump',
+            "a64-test",
+            nil,
+            nil,
+            [
+                [
+                    "xfn_jp1c",
+                    0,
+                    32,
+                    true,
+                    [
+                        [lbl, "xfn_jp1c"],
+                        ['stp-pre', 29, 30, 31, -2],
+                        ['mov-rr', 29, 31],
+                        ['str-x', 31, 28, 224],
+                        [bl, "xfn_jp1g"],
+                        ['ldp-off', 17, 16, 28, 27],
+                        ['cmp-r', 16, 29],
+                        [movz, 16, 7, 0],
+                        ['ccmp-i', 17, 1, 4, "eq"],
+                        [csel, 1, 1, 16, "gt"],
+                        [movz, 16, 12096, 0],
+                        [movk, 16, 341, 1],
+                        ['cmp-r', 0, 16],
+                        [bcond, "ne", ".Lskip"],
+                        ['mov-rr', 0, 1],
+                        [bl, "xfn_jp1s"],
+                        [lbl, ".Lskip"],
+                        [movz, 0, 7, 0],
+                        ['mov-rr', 31, 29],
+                        ['ldp-post', 29, 30, 31, 2],
+                        [ret]
+                    ]
+                ],
+                [
+                    "xfn_jp1g",
+                    0,
+                    32,
+                    true,
+                    [
+                        [lbl, "xfn_jp1g"],
+                        ['stp-pre', 29, 30, 31, -2],
+                        ['mov-rr', 29, 31],
+                        ['sub-i', 31, 31, 32],
+                        ['stur-x', 21, 29, -16],
+                        [cbz, 0, ".Le2"],
+                        ['cmp-i', 0, 8],
+                        [bcond, "eq", ".Lok"],
+                        [movz, 0, 12104, 0],
+                        [movk, 0, 341, 1],
+                        ['adr-lbl-add', 1, "xstr_7", 2],
+                        ['mov-rr', 21, 1],
+                        [b, ".Ltm"],
+                        [lbl, ".Le2"],
+                        [movz, 0, 12104, 0],
+                        [movk, 0, 341, 1],
+                        ['adr-lbl-add', 1, "xstr_7", 2],
+                        [b, ".Ltm"],
+                        [lbl, ".Lok"],
+                        [movz, 0, 12096, 0],
+                        [movk, 0, 341, 1],
+                        [movz, 1, 7, 0],
+                        [lbl, ".Ltm"],
+                        [movz, 16, 2, 0],
+                        ['str-x', 16, 28, 216],
+                        ['ldr-x', 16, 29, 0],
+                        ['str-x', 16, 28, 224],
+                        ['ldur-x', 21, 29, -16],
+                        ['mov-rr', 31, 29],
+                        ['ldp-post', 29, 30, 31, 2],
+                        [ret]
+                    ]
+                ],
+                [
+                    "xfn_jp1s",
+                    0,
+                    32,
+                    true,
+                    [[lbl, "xfn_jp1s"], [movz, 5, 7, 0], ['stur-x', 5, 0, 3], [movz, 0, 7, 0], [ret]]
+                ]
+            ]
+        ]
+    ],
+    [
+        "a64-pos-r191j-o2-ltm-movrr01",
+        true,
+        [
+            'xa-air-a64-mir-dump',
+            "a64-test",
+            nil,
+            nil,
+            [
+                [
+                    "xfn_jp2c",
+                    0,
+                    32,
+                    true,
+                    [
+                        [lbl, "xfn_jp2c"],
+                        ['stp-pre', 29, 30, 31, -2],
+                        ['mov-rr', 29, 31],
+                        ['str-x', 31, 28, 224],
+                        [bl, "xfn_jp2g"],
+                        ['ldp-off', 17, 16, 28, 27],
+                        ['cmp-r', 16, 29],
+                        [movz, 16, 7, 0],
+                        ['ccmp-i', 17, 1, 4, "eq"],
+                        [csel, 1, 1, 16, "gt"],
+                        [movz, 16, 12096, 0],
+                        [movk, 16, 341, 1],
+                        ['cmp-r', 0, 16],
+                        [bcond, "ne", ".Lskip"],
+                        ['mov-rr', 0, 1],
+                        [bl, "xfn_jp2s"],
+                        [lbl, ".Lskip"],
+                        [movz, 0, 7, 0],
+                        ['mov-rr', 31, 29],
+                        ['ldp-post', 29, 30, 31, 2],
+                        [ret]
+                    ]
+                ],
+                [
+                    "xfn_jp2g",
+                    0,
+                    32,
+                    true,
+                    [
+                        [lbl, "xfn_jp2g"],
+                        ['stp-pre', 29, 30, 31, -2],
+                        ['mov-rr', 29, 31],
+                        [cbz, 0, ".Lok"],
+                        [movz, 1, 12104, 0],
+                        [movk, 1, 341, 1],
+                        ['cmp-i', 0, 8],
+                        [bcond, "ne", ".Le2"],
+                        ['adr-lbl-add', 0, "xstr_7", 2],
+                        [b, ".Lsw"],
+                        [lbl, ".Le2"],
+                        ['adr-lbl-add', 0, "xstr_8", 2],
+                        [lbl, ".Lsw"],
+                        ['mov-rr', 16, 0],
+                        ['mov-rr', 0, 1],
+                        ['mov-rr', 1, 16],
+                        [b, ".Ltm"],
+                        [lbl, ".Lok"],
+                        [movz, 0, 12096, 0],
+                        [movk, 0, 341, 1],
+                        [movz, 1, 7, 0],
+                        [lbl, ".Ltm"],
+                        [movz, 16, 2, 0],
+                        ['str-x', 16, 28, 216],
+                        ['ldr-x', 16, 29, 0],
+                        ['str-x', 16, 28, 224],
+                        ['mov-rr', 31, 29],
+                        ['ldp-post', 29, 30, 31, 2],
+                        [ret]
+                    ]
+                ],
+                [
+                    "xfn_jp2s",
+                    0,
+                    32,
+                    true,
+                    [[lbl, "xfn_jp2s"], [movz, 5, 7, 0], ['stur-x', 5, 0, 3], [movz, 0, 7, 0], [ret]]
+                ]
+            ]
+        ]
+    ],
+    [
+        "a64-pos-r581-disc-movrr-dreg-diamond",
+        true,
+        [
+            'xa-air-a64-mir-dump',
+            "a64-test",
+            nil,
+            nil,
+            [
+                [
+                    "xfn_r581pc",
+                    0,
+                    32,
+                    true,
+                    [
+                        [lbl, "xfn_r581pc"],
+                        ['stp-pre', 29, 30, 31, -2],
+                        ['mov-rr', 29, 31],
+                        [cbz, 0, ".Lalt"],
+                        ['str-x', 31, 28, 224],
+                        [bl, "xfn_r581pg"],
+                        ['ldp-off', 17, 16, 28, 27],
+                        ['cmp-r', 16, 29],
+                        [movz, 16, 7, 0],
+                        ['ccmp-i', 17, 1, 4, "eq"],
+                        [csel, 1, 1, 16, "gt"],
+                        ['mov-rr', 2, 0],
+                        ['mov-rr', 0, 1],
+                        [b, ".Lj"],
+                        [lbl, ".Lalt"],
+                        [movz, 2, 12096, 0],
+                        [movk, 2, 341, 1],
+                        [movz, 0, 7, 0],
+                        [lbl, ".Lj"],
+                        [movz, 16, 12096, 0],
+                        [movk, 16, 341, 1],
+                        ['cmp-r', 2, 16],
+                        [bcond, "ne", ".Lskip"],
+                        [bl, "xfn_r581ps"],
+                        [lbl, ".Lskip"],
+                        [movz, 0, 7, 0],
+                        ['mov-rr', 31, 29],
+                        ['ldp-post', 29, 30, 31, 2],
+                        [ret]
+                    ]
+                ],
+                [
+                    "xfn_r581pg",
+                    0,
+                    32,
+                    true,
+                    [
+                        [lbl, "xfn_r581pg"],
+                        ['stp-pre', 29, 30, 31, -2],
+                        ['mov-rr', 29, 31],
+                        [cbz, 0, ".Lok"],
+                        [movz, 0, 12104, 0],
+                        [movk, 0, 341, 1],
+                        ['adr-lbl-add', 1, "xstr_7", 2],
+                        [b, ".Ltm"],
+                        [lbl, ".Lok"],
+                        [movz, 0, 12096, 0],
+                        [movk, 0, 341, 1],
+                        [movz, 1, 7, 0],
+                        [lbl, ".Ltm"],
+                        [movz, 16, 2, 0],
+                        ['str-x', 16, 28, 216],
+                        ['ldr-x', 16, 29, 0],
+                        ['str-x', 16, 28, 224],
+                        ['mov-rr', 31, 29],
+                        ['ldp-post', 29, 30, 31, 2],
+                        [ret]
+                    ]
+                ],
+                [
+                    "xfn_r581ps",
+                    0,
+                    32,
+                    true,
+                    [[lbl, "xfn_r581ps"], [movz, 5, 7, 0], ['stur-x', 5, 0, 3], [movz, 0, 7, 0], [ret]]
+                ]
+            ]
+        ]
+    ],
+    [
+        "a64-pos-r581-paired-csel-disc",
+        true,
+        [
+            'xa-air-a64-mir-dump',
+            "a64-test",
+            nil,
+            nil,
+            [
+                [
+                    "xfn_r581qc",
+                    0,
+                    32,
+                    true,
+                    [
+                        [lbl, "xfn_r581qc"],
+                        ['stp-pre', 29, 30, 31, -2],
+                        ['mov-rr', 29, 31],
+                        ['str-x', 31, 28, 224],
+                        [bl, "xfn_r581qg"],
+                        ['ldp-off', 17, 16, 28, 27],
+                        ['cmp-r', 16, 29],
+                        [movz, 16, 7, 0],
+                        ['ccmp-i', 17, 1, 4, "eq"],
+                        [csel, 1, 1, 16, "gt"],
+                        [movz, 16, 12096, 0],
+                        [movk, 16, 341, 1],
+                        ['cmp-r', 0, 16],
+                        [bcond, "ne", ".Lskip"],
+                        ['mov-rr', 0, 1],
+                        [bl, "xfn_r581qs"],
+                        [lbl, ".Lskip"],
+                        [movz, 0, 7, 0],
+                        ['mov-rr', 31, 29],
+                        ['ldp-post', 29, 30, 31, 2],
+                        [ret]
+                    ]
+                ],
+                [
+                    "xfn_r581qg",
+                    0,
+                    32,
+                    true,
+                    [
+                        [lbl, "xfn_r581qg"],
+                        ['stp-pre', 29, 30, 31, -2],
+                        ['mov-rr', 29, 31],
+                        ['sub-i', 31, 31, 32],
+                        ['stur-x', 19, 29, -16],
+                        ['adr-lbl-add', 3, "xstr_7", 2],
+                        [cbnz, 2, ".Lerr"],
+                        [movz, 4, 12096, 0],
+                        [movk, 4, 341, 1],
+                        [movz, 5, 12104, 0],
+                        [movk, 5, 341, 1],
+                        ['cmp-i', 0, 8],
+                        [csel, 4, 4, 5, "ls"],
+                        [csel, 19, 1, 3, "ls"],
+                        ['mov-rr', 1, 4],
+                        [b, ".Lj"],
+                        [lbl, ".Lerr"],
+                        [movz, 1, 12104, 0],
+                        [movk, 1, 341, 1],
+                        ['mov-rr', 19, 3],
+                        [lbl, ".Lj"],
+                        [movz, 16, 12096, 0],
+                        [movk, 16, 341, 1],
+                        ['cmp-r', 1, 16],
+                        [bcond, "eq", ".Lok"],
+                        [movz, 0, 12104, 0],
+                        [movk, 0, 341, 1],
+                        ['mov-rr', 1, 19],
+                        [b, ".Ltm"],
+                        [lbl, ".Lok"],
+                        [movz, 0, 12096, 0],
+                        [movk, 0, 341, 1],
+                        ['mov-rr', 1, 19],
+                        [lbl, ".Ltm"],
+                        [movz, 16, 2, 0],
+                        ['str-x', 16, 28, 216],
+                        ['ldr-x', 16, 29, 0],
+                        ['str-x', 16, 28, 224],
+                        ['ldur-x', 19, 29, -16],
+                        ['mov-rr', 31, 29],
+                        ['ldp-post', 29, 30, 31, 2],
+                        [ret]
+                    ]
+                ],
+                [
+                    "xfn_r581qs",
+                    0,
+                    32,
+                    true,
+                    [[lbl, "xfn_r581qs"], [movz, 5, 7, 0], ['stur-x', 5, 0, 3], [movz, 0, 7, 0], [ret]]
+                ]
+            ]
+        ]
+    ],
+    [
+        "a64-pos-r672-hi-tc-slot-exact",
+        true,
+        [
+            'xa-air-a64-mir-dump',
+            "a64-test",
+            nil,
+            nil,
+            [
+                [
+                    "xfn_r672tcpc",
+                    0,
+                    32,
+                    true,
+                    [
+                        [lbl, "xfn_r672tcpc"],
+                        ['stp-pre', 29, 30, 31, -2],
+                        ['mov-rr', 29, 31],
+                        ['adr-lbl-add', 1, "xstr_7", 2],
+                        ['str-x', 1, 28, 512],
+                        [movz, 2, 7, 0],
+                        ['str-x', 2, 28, 768],
+                        [bl, "xfn_r672tcpg"],
+                        [movz, 0, 7, 0],
+                        ['mov-rr', 31, 29],
+                        ['ldp-post', 29, 30, 31, 2],
+                        [ret]
+                    ]
+                ],
+                [
+                    "xfn_r672tcpg",
+                    0,
+                    32,
+                    true,
+                    [
+                        [lbl, "xfn_r672tcpg"],
+                        ['ldr-x', 2, 28, 768],
+                        [movz, 5, 7, 0],
+                        ['stur-x', 5, 2, 3],
+                        [movz, 0, 7, 0],
+                        [ret]
+                    ]
+                ]
+            ]
+        ]
+    ],
+    [
+        "a64-pos-ubfiz-ro-load",
+        true,
+        xav_a64_r191h_v2_str_dump(
+            "xfn_ubfp1",
+            "0123456789abcdef0123456789abcdef",
+            [
+                [lbl, "xfn_ubfp1"],
+                ['stp-pre', 29, 30, 31, -2],
+                ['mov-rr', 29, 31],
+                ['adr-lbl-add', 0, "xstr_0", 2],
+                ['add-i', 0, 0, 14],
+                [ubfm, 2, 1, 61, 1],
+                ['ldr-rb', 3, 0, 2, 0],
+                [movz, 5, 7, 0],
+                ['stur-x', 5, 3, 0],
+                [movz, 0, 7, 0],
+                ['mov-rr', 31, 29],
+                ['ldp-post', 29, 30, 31, 2],
+                [ret]
+            ]
+        )
+    ],
+    [
+        "a64-pos-u8idx-str-rw",
+        true,
+        [
+            'xa-air-a64-mir-dump',
+            "a64-test",
+            nil,
+            nil,
+            [
+                [
+                    "xfn_u8pc",
+                    0,
+                    32,
+                    true,
+                    [
+                        [lbl, "xfn_u8pc"],
+                        ['stp-pre', 29, 30, 31, -2],
+                        ['mov-rr', 29, 31],
+                        ['adr-lbl-add', 0, "xstr_7", 2],
+                        [movz, 1, 7, 0],
+                        [bl, "xfn_u8pg"],
+                        [movz, 0, 7, 0],
+                        ['mov-rr', 31, 29],
+                        ['ldp-post', 29, 30, 31, 2],
+                        [ret]
+                    ]
+                ],
+                [
+                    "xfn_u8pg",
+                    0,
+                    32,
+                    true,
+                    [
+                        [lbl, "xfn_u8pg"],
+                        ['add-i', 16, 0, 14],
+                        [movz, 2, 0, 0],
+                        ['ldr-rb', 3, 16, 2, 0],
+                        [movz, 5, 7, 0],
+                        ['str-rw', 5, 1, 3, 1],
+                        [movz, 0, 7, 0],
+                        [ret]
+                    ]
+                ]
+            ]
+        ]
+    ],
+    [
+        "a64-pos-ult-small-cs-lt100",
+        true,
+        [
+            'xa-air-a64-mir-dump',
+            "a64-test",
+            nil,
+            nil,
+            [
+                [
+                    "xfn_ucs_c",
+                    0,
+                    32,
+                    true,
+                    [
+                        [lbl, "xfn_ucs_c"],
+                        ['stp-pre', 29, 30, 31, -2],
+                        ['mov-rr', 29, 31],
+                        ['adr-lbl-add', 0, "xstr_7", 2],
+                        [bl, "xfn_ucs_g"],
+                        [movz, 0, 7, 0],
+                        ['mov-rr', 31, 29],
+                        ['ldp-post', 29, 30, 31, 2],
+                        [ret]
+                    ]
+                ],
+                [
+                    "xfn_ucs_g",
+                    0,
+                    32,
+                    true,
+                    [
+                        [lbl, "xfn_ucs_g"],
+                        ['cmp-i', 0, 100],
+                        [bcond, "cs", ".Lge"],
+                        [movz, 5, 7, 0],
+                        ['stur-x', 5, 0, 0],
+                        [lbl, ".Lge"],
+                        [movz, 0, 7, 0],
+                        [ret]
+                    ]
+                ]
+            ]
+        ]
+    ]
+] ++ xav_a64_bce_pos_cases()).
 
 %% Alien semantics helpers
 
@@ -10987,4 +12297,7 @@ al_str(X) -> lists:flatten(io_lib:format("~p", [X])).
 
 al_sym(S) when is_list(S) -> list_to_atom(S);
 al_sym(A) when is_atom(A) -> A.
+
+al_pairp([_ | _]) -> true;
+al_pairp(_) -> false.
 

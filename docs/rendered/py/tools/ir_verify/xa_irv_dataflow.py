@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 186 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 185 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3182,6 +3182,12 @@ def xav_a64_ubnd_alu_val(op: str, ins: list[Any], sub0: int) -> int:
             return al_wrap((1 << (al_wrap((64 - immr)) & 63)))
         elif ((imms >= immr) and (al_wrap((imms - immr)) <= 30)):
             return al_wrap((1 << (al_wrap((al_wrap((imms - immr)) + 1)) & 63)))
+        elif ((immr > 0) and
+            (immr < 64) and
+            (imms >= 0) and
+            (imms < immr) and
+            (al_wrap((al_wrap((64 - immr)) + al_wrap((imms + 1)))) <= 31)):
+            return al_wrap((al_wrap((al_wrap((al_wrap((1 << (al_wrap((imms + 1)) & 63))) - 1)) << (al_wrap((64 - immr)) & 63))) + 1))
         elif ((sub > 0) and al_num_eq(immr, al_wrap((imms + 1))) and (immr >= 34) and (immr <= 63)):
             sh = al_wrap((64 - immr))
             mx = al_wrap((sub - 1))
@@ -3507,45 +3513,28 @@ def xav_a64_build_xstr_lens(mir_fns: list[Any], lmod, ro_set: XaiStrSet) -> XaiS
         else:
             return xav_a64_xstr_lens_loop(mir_fns, ro_set, dmap, fmap, {})
 
-# True when every element of vector `v[i..n)` is a fixnum (`fixnump`).
+# Collect `air-fn-map` from verified AIR-L module items `xs`.
 # local
-def xav_a64_fixvec_elems_ok_p(v: list[Any], i: int, n: int) -> bool:
-    if (i >= n):
-        return True
-    elif (not al_truthy(fixnump(al_at(v, i)))):
-        return None
-    else:
-        return xav_a64_fixvec_elems_ok_p(v, al_wrap((i + 1)), n)
-
-# Collect `(values fixvec-data-names air-fn-map)` from verified AIR-L module items `xs`.
-# local
-def xav_a64_lmod_fixvecs(xs, fv: XaiStrSet, fmap: dict[Any, Any]) -> tuple[XaiStrSet, dict[Any, Any]]:
+def xav_a64_lmod_fmap(xs, fmap: dict[Any, Any]) -> dict[Any, Any]:
     if (not pairp(xs)):
-        return (fv, fmap)
+        return fmap
     else:
         it = head(xs)
-        if pairp(it):
-            tag = xav_air_id(head(it))
-            if (al_equal(tag, "data") and
-                (xav_list_len(it) >= 4) and
-                al_equal(xav_air_id(nth(2, it)), "vec") and
-                vecp(nth(3, it)) and
-                al_truthy(xav_a64_fixvec_elems_ok_p(nth(3, it), 0, al_len(nth(3, it))))):
-                return xav_a64_lmod_fixvecs(tail(xs), map_put(fv, xav_air_id(nth(1, it)), True), fmap)
-            elif (al_equal(tag, "func") and (xav_list_len(it) >= 5)):
-                return xav_a64_lmod_fixvecs(tail(xs), fv, map_put(fmap, xav_air_id(nth(1, it)), it))
-            else:
-                return xav_a64_lmod_fixvecs(tail(xs), fv, fmap)
-        else:
-            return xav_a64_lmod_fixvecs(tail(xs), fv, fmap)
+        return xav_a64_lmod_fmap(tail(xs), (
+            map_put(fmap, xav_air_id(nth(1, it)), it)
+            if (pairp(it) and al_equal(xav_air_id(head(it)), "func") and (xav_list_len(it) >= 5))
+            else fmap
+        ))
 
-# True when `insts` contains any `(adr-ldr-x _ "xq_*")` literal load.
+# True when `insts` contains any `(adr-ldr-x/adr-lbl/adr-lbl-add _ "xq_*")` literal reference.
 # local
 def xav_a64_insts_has_xq_p(insts: list[Any]) -> bool:
     if (insts is None):
         return None
     elif (pairp(head(insts)) and
-        al_eq(head(head(insts)), sym("adr-ldr-x")) and
+        (al_eq(head(head(insts)), sym("adr-ldr-x")) or
+            al_eq(head(head(insts)), sym("adr-lbl")) or
+            al_eq(head(head(insts)), sym("adr-lbl-add"))) and
         stringp(xav_i2(head(insts))) and
         al_truthy(xav_amir_user_ns_p(xav_i2(head(insts)), "xq_"))):
         return True
@@ -3641,16 +3630,17 @@ def xav_a64_fxv_loop(fents: list[Any], fv: XaiStrSet, fmap: dict[Any, Any], acc:
             else:
                 return xav_a64_fxv_loop(tail(fents), fv, fmap, xav_a64_scan_fxv_fn(nth(4, fe), 0, tail(tail(im)), xav_a64_air_fn_bvecs(afn), fv, acc))
 
-# Merge verified all-fixnum quote vector labels (bit 8 = `256`) into `lf` from `lmod` + `-v2` `imap` (no-op without `lmod`).
+# Merge verified-immutable all-fixnum quote vector labels (bit 8 = `256`) into `lf` from `lmod` + `-v2` `imap`.
 def xav_a64_gc_add_fixvecs(mir_fns: list[Any], lmod, lf: XaiStrIntMap) -> XaiStrIntMap:
     if ((lmod is None) or (not pairp(lmod)) or (not pairp(tail(lmod)))):
         return lf
     else:
-        fv, fmap = xav_a64_lmod_fixvecs(tail(tail(lmod)), {}, {})
-        if al_num_eq(al_len(fv), 0):
+        safe = xav_a64_csp_fix_vecs_gc(lmod, mir_fns)
+        if al_num_eq(al_len(safe), 0):
             return lf
         else:
-            found = xav_a64_fxv_loop(mir_fns, fv, fmap, {})
+            fv1 = al_map_fold((lambda m, k, _v: map_put(m, k, True)), {}, safe)
+            found = xav_a64_fxv_loop(mir_fns, fv1, xav_a64_lmod_fmap(tail(tail(lmod)), {}), {})
             return al_map_fold((lambda m, k, v: (map_put(m, k, (al_map_get_or(m, k, 0) | 256)) if al_num_eq(v, 256) else m)), lf, found)
 
 # Update `sp-off` summary upper bounds `500+d` and `cset` flag-bound `5000` for an `is-ro` function, reading source

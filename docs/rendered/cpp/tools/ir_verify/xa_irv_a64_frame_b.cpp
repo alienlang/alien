@@ -169,6 +169,7 @@ struct AlPair {
 using AlMap = std::unordered_map<AlVal, AlVal>;
 
 inline AlSym al_sym(std::string s) { return AlSym{std::move(s)}; }
+template <typename... Args> inline AlVal sexp(Args&&...) { return {}; }
 template <typename T> using al_list_decay_t = std::conditional_t<std::is_same_v<std::decay_t<T>, const char*>, std::string, std::decay_t<T>>;
 template <typename... Args> struct al_list_elem { using type = void; };
 template <typename T, typename... Rest> struct al_list_elem<T, Rest...> { using type = std::conditional_t<(std::is_same_v<al_list_decay_t<T>, al_list_decay_t<Rest>> && ...), al_list_decay_t<T>, void>; };
@@ -417,6 +418,12 @@ template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
   if constexpr (requires { a.insert(a.end(), b.begin(), b.end()); }) a.insert(a.end(), b.begin(), b.end());
   else { (void)b; }
   return a;
+}
+template <typename X, typename C> inline bool al_member(const X& x, const C& xs) {
+  if constexpr (requires { xs.begin(); xs.end(); } && !std::is_same_v<std::decay_t<C>, std::string>) {
+    for (const auto& e : xs) { if (al_equal(x, e)) return true; }
+    return false;
+  } else { (void)x; (void)xs; return false; }
 }
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
@@ -1423,23 +1430,24 @@ template <typename C> inline auto al_reverse(const C& xs) {
   const auto dbase = xav_a64_dyn_store_base(ins);
   if (dbase >= int64_t{0}) {
     const auto didx = xav_a64_dyn_index(ins);
-    const auto st_b = [&]() -> AlVal {
-      if ((dbase == int64_t{31}) ||
-        (dbase == int64_t{29}) ||
-        (dbase == int64_t{28}) ||
-        (!(((spm | tcm) & xav_a64_reg_bit(dbase, nullptr)) == int64_t{0}))) {
-        return int64_t{0};
-      } else {
-        return xav_a64_p_get(dbase, p0, p1, p2, p3, p4, p5);
-      }
-    }();
-    const auto st_i = al_if(((didx >= int64_t{0}) && (didx < int64_t{30})), [&]() { return xav_a64_p_get(didx, p0, p1, p2, p3, p4, p5); }, [&]() { return int64_t{0}; });
-    const auto st_m = (st_b | st_i);
-    const auto dp = al_if(al_truthy(xav_a64_fp_store_op_p(op)), [&]() { return xav_a64_fp_get(xav_i1(ins), fp0, fp1, fph); }, [&]() { return xav_a64_p_get(xav_i1(ins), p0, p1, p2, p3, p4, p5); });
     const auto is_sp = ((dbase == int64_t{31}) ||
       (dbase == int64_t{29}) ||
       (!((spm & xav_a64_reg_bit(dbase, nullptr)) == int64_t{0})));
     const auto is_tc = ((dbase == int64_t{28}) || (!((tcm & xav_a64_reg_bit(dbase, nullptr)) == int64_t{0})));
+    const auto st_b = al_if((al_truthy(is_sp) || al_truthy(is_tc)), [&]() { return int64_t{0}; }, [&]() { return xav_a64_p_get(dbase, p0, p1, p2, p3, p4, p5); });
+    const auto st_i0 = al_if(((didx >= int64_t{0}) && (didx < int64_t{30})), [&]() { return xav_a64_p_get(didx, p0, p1, p2, p3, p4, p5); }, [&]() { return int64_t{0}; });
+    const auto st_i = [&]() -> AlVal {
+      if ((!al_truthy(is_sp)) &&
+        (!al_truthy(is_tc)) &&
+        (!al_is_null(sp_off)) &&
+        al_has(sp_off, al_fx_add(int64_t{550}, didx))) {
+        return (st_i0 & int64_t{1024});
+      } else {
+        return st_i0;
+      }
+    }();
+    const auto st_m = (st_b | st_i);
+    const auto dp = al_if(al_truthy(xav_a64_fp_store_op_p(op)), [&]() { return xav_a64_fp_get(xav_i1(ins), fp0, fp1, fph); }, [&]() { return xav_a64_p_get(xav_i1(ins), p0, p1, p2, p3, p4, p5); });
     return std::make_tuple(sp_sa, al_if(al_truthy(is_sp), [&]() { return (sp_unk | dp); }, [&]() { return sp_unk; }), al_if(al_truthy(is_tc), [&]() { return xav_a64_sa_tc_or_unk(tc, dp); }, [&]() { return tc; }), (st_m & int64_t{3071}));
   } else {
     const auto [is_st, base, lo, _hi] = xav_a64_store_span(ins);
@@ -1608,7 +1616,14 @@ template <typename C> inline auto al_reverse(const C& xs) {
           } else {
             return int64_t{0};
           }
-        }() | (al_if(al_truthy(tc_p), [&]() { return (int64_t{512} | xav_a64_sa_tc_out(tc)); }, [&]() { return int64_t{0}; }) | (al_if(xstr_b, [&]() { return int64_t{0}; }, [&]() { return xav_a64_p_get(b, p0, p1, p2, p3, p4, p5); }) | xav_a64_p_get(di, p0, p1, p2, p3, p4, p5)))), (al_truthy(tc_p) ? int64_t{4294967296LL} : int64_t{0}));
+        }() | (al_if(al_truthy(tc_p), [&]() { return (int64_t{512} | xav_a64_sa_tc_out(tc)); }, [&]() { return int64_t{0}; }) | (al_if(xstr_b, [&]() { return int64_t{0}; }, [&]() { return xav_a64_p_get(b, p0, p1, p2, p3, p4, p5); }) | [&]() -> AlVal {
+          const auto dp0 = xav_a64_p_get(di, p0, p1, p2, p3, p4, p5);
+          if ((!al_is_null(sp_off)) && al_has(sp_off, al_fx_add(int64_t{550}, di))) {
+            return (dp0 & int64_t{1024});
+          } else {
+            return dp0;
+          }
+        }()))), (al_truthy(tc_p) ? int64_t{4294967296LL} : int64_t{0}));
       } else {
         return xav_a64_sa_loadw(
           b,
@@ -2816,7 +2831,12 @@ template <typename C> inline auto al_reverse(const C& xs) {
           return so1a;
         }
       }();
-      const auto so1b = al_if((al_eq(op, al_sym("mov-rr")) && al_equal(d, int64_t{1})), [&]() { return xav_a64_sa_alu1_spoff(op, imap, i, d, sr, so1r); }, [&]() { return so1r; });
+      const auto so1b = xav_a64_sa_step_u8idx(
+        op,
+        ins,
+        sp_off,
+        al_if((al_eq(op, al_sym("mov-rr")) && al_equal(d, int64_t{1})), [&]() { return xav_a64_sa_alu1_spoff(op, imap, i, d, sr, so1r); }, [&]() { return so1r; })
+      );
       const auto so1 = al_if(al_truthy(is_ro), [&]() { return xav_a64_sa_step_ro_ubnd(op, ins, imap, i, sp_off, so1b); }, [&]() { return so1b; });
       if (al_truthy(fixnump(d)) && (d >= int64_t{0}) && (d < int64_t{30})) {
         const auto db = xav_bit(d);
@@ -2935,7 +2955,12 @@ template <typename C> inline auto al_reverse(const C& xs) {
         const auto tcm1a = (((tcm & int64_t{1073741823}) & k) | (int64_t{268435456} | (tcm & int64_t{576460751229681664LL})));
         const auto xk1 = ((d == int64_t{0}) ? int64_t{-281474976710657LL} : x0k);
         const auto [so1a, spm1, tcm1] = xav_a64_sa_ld_spoff(op, ins, d, off, sp_off, spm1a, tcm1a, has_wr);
-        const auto so1 = al_if(al_truthy(is_ro), [&]() { return xav_a64_sa_step_ro_ubnd(op, ins, imap, i, sp_off, so1a); }, [&]() { return so1a; });
+        const auto so1 = xav_a64_sa_step_u8idx(
+          op,
+          ins,
+          sp_off,
+          al_if(al_truthy(is_ro), [&]() { return xav_a64_sa_step_ro_ubnd(op, ins, imap, i, sp_off, so1a); }, [&]() { return so1a; })
+        );
         const auto [v0, tr] = xav_a64_sa_loadw(
           xav_i2(ins),
           off,
@@ -3076,7 +3101,12 @@ template <typename C> inline auto al_reverse(const C& xs) {
       const auto st_m = ((st1 & int64_t{1023}) | (((st1 & int64_t{2048}) == int64_t{0}) ? int64_t{0} : int64_t{512}));
       const auto acc0 = al_if((st_m == int64_t{0}), [&]() { return acc; }, [&]() { return al_put(acc, int64_t{5}, (al_at_c<5>(acc) | st_m)); });
       const auto acc1 = al_if(((st1 & int64_t{2048}) == int64_t{0}), [&]() { return acc0; }, [&]() { return al_put(acc0, int64_t{7}, (al_at_c<7>(acc0) | int64_t{4294967296LL})); });
-      const auto so1 = xav_a64_sa_spoff_store(op, ins, sp_rel, sp_off, spm, tcm, p0, p1, p2, p3, p4, p5);
+      const auto so1 = xav_a64_sa_spoff_ub_store(
+        op,
+        ins,
+        sp_off,
+        xav_a64_sa_spoff_store(op, ins, sp_rel, sp_off, spm, tcm, p0, p1, p2, p3, p4, p5)
+      );
       return xav_a64_sa_blk_step(
         fctx,
         s,
@@ -3657,13 +3687,27 @@ template <typename C> inline auto al_reverse(const C& xs) {
         sp_rel,
         sp_off,
         al_at_c<6>(fctx),
-        al_truthy(xav_a64_sa_str_pay_ld_p(op, ins, imap, i, sp_off, al_at_c<8>(fctx)))
+        al_truthy(xav_a64_sa_str_pay_ld_p(
+          op,
+          ins,
+          imap,
+          i,
+          sp_off,
+          al_at_c<8>(fctx),
+          al_at_c<1>(fctx),
+          al_at_c<10>(fctx)
+        ))
       );
       const auto st_m = ((st1 & int64_t{1023}) | (((st1 & int64_t{2048}) == int64_t{0}) ? int64_t{0} : int64_t{512}));
       const auto tr_m = al_if(((st1 & int64_t{2048}) == int64_t{0}), [&]() { return tr1; }, [&]() { return (tr1 | int64_t{4294967296LL}); });
       const auto acc0 = al_if((st_m == int64_t{0}), [&]() { return acc; }, [&]() { return al_put(acc, int64_t{5}, (al_at_c<5>(acc) | st_m)); });
       const auto acc1 = al_if((tr_m == int64_t{0}), [&]() { return acc0; }, [&]() { return al_put(acc0, int64_t{7}, xav_a64_sa_tr_or(al_at_c<7>(acc0), tr_m)); });
-      const auto so1 = al_if(al_truthy(is_ro), [&]() { return xav_a64_sa_step_ro_ubnd(op, ins, imap, i, sp_off, al_at_c<15>(nv)); }, [&]() { return al_at_c<15>(nv); });
+      const auto so1 = xav_a64_sa_step_u8idx(
+        op,
+        ins,
+        sp_off,
+        al_if(al_truthy(is_ro), [&]() { return xav_a64_sa_step_ro_ubnd(op, ins, imap, i, sp_off, al_at_c<15>(nv)); }, [&]() { return al_at_c<15>(nv); })
+      );
       const auto xk1 = (((xav_a64_gpr_write_mask(ins) & int64_t{1}) == int64_t{0}) ? x0k : int64_t{-281474976710657LL});
       return xav_a64_sa_blk_step(
         fctx,
@@ -4279,6 +4323,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
                 al_fx_sub(al_tail(br), int64_t{1}),
                 true
               );
+            } else if (al_truthy(is_bc) && al_truthy(al_member(bcc, sexp("cs", "hs", "ae", "hi", "a")))) {
+              return xav_a64_sa_ult_small_clear(f2a, imap, al_head(br), al_fx_sub(al_tail(br), int64_t{1}));
             } else {
               return f2a;
             }
@@ -4355,6 +4401,13 @@ template <typename C> inline auto al_reverse(const C& xs) {
               al_fx_sub(al_tail(br), int64_t{1}),
               true
             );
+          } else if (al_truthy(is_bc) && al_truthy(al_member(bcc, sexp("cc", "lo", "b", "ls", "be")))) {
+            return xav_a64_sa_ult_small_clear(
+              st_tk1,
+              imap,
+              al_head(br),
+              al_fx_sub(al_tail(br), int64_t{1})
+            );
           } else {
             return st_tk1;
           }
@@ -4428,6 +4481,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
       clo_astin,
       xlens,
       fn_fl,
+      al_cons(al_nth(int64_t{4}, cfg), al_at_c<0>(al_nth(int64_t{5}, cfg))),
     };
     const auto acc0 = std::vector<AlVal>{
       int64_t{0},
@@ -4520,6 +4574,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
             clo_astin,
             xlens,
             fn_fl,
+            al_cons(al_nth(int64_t{4}, cfg), al_at_c<0>(al_nth(int64_t{5}, cfg))),
           };
           const auto acc2 = std::vector<AlVal>{
             int64_t{0},
@@ -4614,6 +4669,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
             clo_astin,
             xlens,
             fn_fl,
+            al_cons(al_nth(int64_t{4}, cfg), al_at_c<0>(al_nth(int64_t{5}, cfg))),
           };
           const auto acc3 = std::vector<AlVal>{
             int64_t{0},

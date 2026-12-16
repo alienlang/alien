@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 99 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 101 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3481,6 +3481,60 @@ function xavA64GcEntryFixGuards(blks, acc) {
     } else {
       return acc;
     }
+  }
+}
+
+/** Save spilled `500+r` unsigned upper bounds into `7000+off` (`6000..6999`) across `x29` frame stores (`-1000 <= off < 0`). */
+/** @param {string} op @param {readonly unknown[]} ins */
+function xavA64SaSpoffUbStore(op, ins, soIn, soOut) {
+  if ((soIn === null)) {
+    return soOut;
+  } else if (((al_eq(op, sym("stur-x")) || al_eq(op, sym("str-x"))) &&
+    al_equal(xavI2(ins), 29n) &&
+    (xavI3(ins) < 0n) &&
+    (xavI3(ins) >= -1000n) &&
+    al_truthy(fixnump(xavI1(ins))) &&
+    soIn.has(al_wrap((500n + xavI1(ins)))))) {
+    return mapPut(((soOut === null) ? new Map() : soOut), al_wrap((7000n + xavI3(ins))), (soIn.get(al_wrap((500n + xavI1(ins)))) ?? null));
+  } else if ((al_eq(op, sym("stp-off")) &&
+    al_equal(xavI3(ins), 29n) &&
+    al_truthy(fixnump(xavI4(ins))) &&
+    (xavI4(ins) < 0n) &&
+    (xavI4(ins) >= -125n))) {
+    const o1 = al_wrap((8n * xavI4(ins)));
+    const o2 = al_wrap((o1 + 8n));
+    const r1 = xavI1(ins);
+    const r2 = xavI2(ins);
+    const s1 = (
+      (al_truthy(fixnump(r1)) && soIn.has(al_wrap((500n + r1))))
+        ? mapPut(((soOut === null) ? new Map() : soOut), al_wrap((7000n + o1)), (soIn.get(al_wrap((500n + r1))) ?? null))
+        : soOut
+    );
+    if ((al_truthy(fixnump(r2)) && soIn.has(al_wrap((500n + r2))))) {
+      return mapPut(((s1 === null) ? new Map() : s1), al_wrap((7000n + o2)), (soIn.get(al_wrap((500n + r2))) ?? null));
+    } else {
+      return s1;
+    }
+  } else {
+    return soOut;
+  }
+}
+
+/** Record raw 1-byte unsigned load marker `550+d -> 1` (`0..255`, preserved only across `mov-rr`, cleared on any other op). */
+/** @param {string} op @param {readonly unknown[]} ins */
+function xavA64SaStepU8idx(op, ins, soIn, soOut) {
+  const d = xavI1(ins);
+  if ((!(al_truthy(fixnump(d)) && (d >= 0n) && (d < 30n)))) {
+    return soOut;
+  } else if ((al_eq(op, sym("ldr-b")) || al_eq(op, sym("ldur-b")) || al_eq(op, sym("ldr-rb")))) {
+    return mapPut(((soOut === null) ? new Map() : soOut), al_wrap((550n + d)), 1n);
+  } else if ((al_eq(op, sym("mov-rr")) &&
+    (!(soIn === null)) &&
+    al_truthy(fixnump(xavI2(ins))) &&
+    soIn.has(al_wrap((550n + xavI2(ins)))))) {
+    return mapPut(((soOut === null) ? new Map() : soOut), al_wrap((550n + d)), 1n);
+  } else {
+    return soOut;
   }
 }
 

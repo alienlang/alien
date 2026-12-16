@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 86 fns, 0 structs | 3 effectful]
+# [Alien pure view (python) | 95 fns, 0 structs | 3 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -574,6 +574,7 @@ def xav_a64_r703_fxv_dump(fname: str, tail_2: list[Any]) -> list[Any]:
         tail_2,
         [
             [sym("lbl"), ".Lskip"],
+            [sym("movz"), 0, 7, 0],
             [sym("ldur-x"), 19, 29, -16],
             [sym("mov-rr"), 31, 29],
             [sym("ldp-post"), 29, 30, 31, 2],
@@ -604,8 +605,13 @@ def xav_a64_r703_fxv_dump(fname: str, tail_2: list[Any]) -> list[Any]:
                     [sym("="), [sym("q"), sym("val")], [sym("h.const"), [sym("data"), sym("v_r703")]]],
                     [
                         sym("="),
+                        [sym("e"), sym("val")],
+                        [sym("l.load"), [sym("type"), sym("val")], sym("q"), [sym("i"), 11]]
+                    ],
+                    [
+                        sym("="),
                         [sym("r"), sym("val")],
-                        [sym("call.rt"), [sym("sym"), sym("rt_b_cons")], sym("q"), sym("b")]
+                        [sym("call.rt"), [sym("sym"), sym("rt_b_cons")], sym("e"), sym("b")]
                     ],
                     [sym("ret"), sym("r")]
                 ]
@@ -630,8 +636,9 @@ def xav_a64_r703_fxv_dump(fname: str, tail_2: list[Any]) -> list[Any]:
                             sym("imap"),
                             [sym("fn"), fname],
                             [0, 0, sym("main"), 8, 9],
-                            [0, 1, sym("main"), 9, ci],
-                            [0, 2, sym("main"), ci, ni]
+                            [0, 1, sym("main"), 9, al_wrap((ci - 1))],
+                            [0, 2, sym("main"), al_wrap((ci - 1)), ci],
+                            [0, 3, sym("main"), ci, ni]
                         ],
                         [
                             sym("def"),
@@ -641,7 +648,7 @@ def xav_a64_r703_fxv_dump(fname: str, tail_2: list[Any]) -> list[Any]:
                             ["r", [[sym("main"), al_wrap((ci - 1)), 0]], "x0"]
                         ],
                         [sym("use")],
-                        [sym("calls"), [al_wrap((ci - 1)), [sym("air"), 0, 1, sym("main")], 1]]
+                        [sym("calls"), [al_wrap((ci - 1)), [sym("air"), 0, 2, sym("main")], 1]]
                     ],
                     [sym("air-fn"), fname],
                     [
@@ -657,6 +664,70 @@ def xav_a64_r703_fxv_dump(fname: str, tail_2: list[Any]) -> list[Any]:
             ]
         ]
     ]
+
+# Build a GC-path twin of `xav-a64-r703-fxv-dump` adding a 1-arg companion function that returns `v_r703`,
+# pinning `strict-esc = t` in `xav-a64-csp-fix-vecs-gc`.
+# local
+def xav_a64_r703_fxv_gc_esc_dump(fname: str) -> list[Any]:
+    base = xav_a64_r703_fxv_dump(fname, [
+        [sym("ldur-x"), 2, 0, 3],
+        [sym("movz"), 16, 0, 0],
+        [sym("cmp-r-lsl"), 16, 2, 3],
+        [sym("bcond"), "cs", ".Lskip"],
+        [sym("add-r"), 16, 0, 16],
+        [sym("ldur-x"), 0, 16, 11],
+        [sym("add-i"), 19, 0, 8],
+        [sym("bl"), "rt_b_cons"]
+    ])
+    lmod = nth(3, base)
+    mirs = nth(4, base)
+    esc_air = [
+        sym("func"),
+        sym("fv_gc_esc"),
+        [[sym("x"), sym("val")]],
+        sym("->"),
+        [sym("val")],
+        [sym("attrs")],
+        [
+            sym("block"),
+            sym("entry"),
+            [[sym("x"), sym("val")]],
+            [sym("="), [sym("v0"), sym("val")], [sym("h.const"), [sym("data"), sym("v_r703")]]],
+            [sym("ret"), sym("v0")]
+        ]
+    ]
+    esc_mir = [
+        "xfn_r703_esc",
+        0,
+        0,
+        None,
+        [[sym("lbl"), "xfn_r703_esc"], [sym("adr-ldr-x"), 0, "xq_r703"], [sym("ret")]],
+        None,
+        [
+            sym("ev"),
+            1,
+            [
+                sym("csp-v1"),
+                0,
+                -1,
+                [sym("imap"), [sym("fn"), "fv_gc_esc"], [0, 0, sym("main"), 1, 2], [0, 1, sym("main"), 2, 3]],
+                [sym("def"), ["x", [[sym("main"), -2, 0]], "x0"], ["v0", [[sym("main"), 1, 0]], "x0"]],
+                [sym("use")],
+                [sym("calls")]
+            ],
+            [sym("air-fn"), "fv_gc_esc"],
+            [
+                sym("tier2-v1"),
+                [sym("sig"), [sym("params"), sym("val")], [sym("rets"), sym("val")], sym("legacy")],
+                [sym("layout"), [0, sym("val"), sym("gpr"), 0]],
+                0,
+                0,
+                [sym("entry-copy"), 0, 0],
+                [sym("calls")]
+            ]
+        ]
+    ]
+    return [nth(0, base), nth(1, base), nth(2, base), append(lmod, [esc_air]), append(mirs, [esc_mir])]
 
 # Build an AIR-bound 2-fn `-v2` dump testing GFP `raw-mv` fixnum return propagation into A-CSP (`x23` across safepoint).
 # local
@@ -4794,7 +4865,1909 @@ def xav_a64_csp_r1074_const_val_neg(fname: str) -> list[Any]:
         ]
     ]
 
-# Positive A-CSP fixtures for R1074 (slot-scoped constant edge-rename and empty-range `tj`-clamped watches).
+# Build an A-CSP dump exercising direct constant `(l.load (type val) fv (i off))` on a 4-element all-fixnum vector,
+# keeping `ev` live as a `val` in raw slot `-32` across a cold safepoint (legal only when `l.load` proves `ev` is `tag0`).
+# local
+def xav_a64_csp_fixvec_ld_dump(fname: str, off: int) -> list[Any]:
+    return [
+        sym("xa-air-a64-mir-dump-v2"),
+        "a64-fixvec-ld",
+        None,
+        [
+            sym("air-module"),
+            sym("m"),
+            [sym("data"), sym("vec_fv"), sym("vec"), [1, 2, 3, 4]],
+            [
+                sym("func"),
+                string_to_symbol(fname),
+                [[sym("a"), sym("val")]],
+                sym("->"),
+                [sym("val")],
+                [sym("attrs")],
+                [
+                    sym("block"),
+                    sym("entry"),
+                    [[sym("a"), sym("val")]],
+                    [
+                        sym("="),
+                        [sym("fv"), sym("val")],
+                        [sym("h.const"), [sym("data"), sym("vec_fv")]],
+                        [sym("facts"), [sym("kind"), sym("vec")]]
+                    ],
+                    [
+                        sym("="),
+                        [sym("ev"), sym("val")],
+                        [sym("l.load"), [sym("type"), sym("val")], sym("fv"), [sym("i"), off]]
+                    ],
+                    [sym("jump"), sym("bcold")]
+                ],
+                [
+                    sym("block"),
+                    sym("bcold"),
+                    None,
+                    [sym("attrs"), sym("cold")],
+                    [
+                        sym("="),
+                        [sym("r"), sym("val")],
+                        [sym("call.rt"), [sym("sym"), sym("rt_b_cons")], sym("a"), sym("a")]
+                    ],
+                    [sym("ret"), sym("ev")]
+                ]
+            ]
+        ],
+        [
+            [
+                fname,
+                2,
+                48,
+                True,
+                [
+                    [sym("lbl"), fname],
+                    [sym("stp-pre"), 29, 30, 31, -2],
+                    [sym("mov-rr"), 29, 31],
+                    [sym("sub-i"), 31, 31, 48],
+                    [sym("movz"), 16, 2, 0],
+                    [sym("stp-off"), 19, 16, 29, -2],
+                    [sym("movz"), 16, 7, 0],
+                    [sym("stur-x"), 16, 29, -24],
+                    [sym("mov-rr"), 19, 0],
+                    [sym("adr-ldr-x"), 2, "xq_fv"],
+                    [sym("ldur-x"), 0, 2, off],
+                    [sym("stur-x"), 0, 29, -32],
+                    [sym("mov-rr"), 0, 19],
+                    [sym("mov-rr"), 1, 19],
+                    [sym("bl"), "rt_b_cons"],
+                    [sym("ldur-x"), 0, 29, -32],
+                    [sym("ldur-x"), 19, 29, -16],
+                    [sym("mov-rr"), 31, 29],
+                    [sym("ldp-post"), 29, 30, 31, 2],
+                    [sym("ret")]
+                ],
+                None,
+                [
+                    sym("ev"),
+                    1,
+                    [
+                        sym("csp-v1"),
+                        2,
+                        7,
+                        [
+                            sym("imap"),
+                            [sym("fn"), fname],
+                            [0, 0, sym("main"), 8, 10],
+                            [0, 1, sym("main"), 10, 11],
+                            [0, 2, sym("main"), 11, 11],
+                            [1, 0, sym("main"), 11, 15],
+                            [1, 1, sym("main"), 15, 20]
+                        ],
+                        [
+                            sym("def"),
+                            ["a", [[sym("main"), -2, 0]], "x19"],
+                            ["fv", [[sym("main"), 9, 0]], "x2"],
+                            ["ev", [[sym("main"), 10, 0]], "x0"],
+                            ["r", [[sym("main"), 14, 0]], "x0"]
+                        ],
+                        [sym("use")],
+                        [sym("calls"), [14, [sym("air"), 1, 0, sym("main")], 1]],
+                        [sym("site"), 14, [sym("plan"), ["x0", sym("raw"), -32]]]
+                    ],
+                    [sym("air-fn"), fname],
+                    [
+                        sym("tier2-v1"),
+                        [sym("sig"), [sym("params"), sym("val")], [sym("rets"), sym("val")], sym("legacy")],
+                        [sym("layout"), [0, sym("val"), sym("gpr"), 0]],
+                        0,
+                        0,
+                        [sym("entry-copy"), 0, 0],
+                        [sym("calls")]
+                    ]
+                ]
+            ]
+        ]
+    ]
+
+# Build a 20-block backward AIR chain (`entry -> c19 -> ... -> c0` ending in `l.store`) exhausting the 16-sweep fixvec budget.
+# local
+def xav_a64_csp_fv_chain20_blks(k: int, acc: list[Any]) -> list[Any]:
+    if (k < 0):
+        return acc
+    else:
+        nm = string_to_symbol(("c" + str(k)))
+        pn = string_to_symbol(("p" + str(k)))
+        return xav_a64_csp_fv_chain20_blks(al_wrap((k - 1)), cons(
+            (
+                [
+                    sym("block"),
+                    nm,
+                    [[pn, sym("val")]],
+                    [sym("l.store"), [sym("type"), sym("val")], pn, [sym("i"), 11], sym("a")],
+                    [sym("ret"), sym("a")]
+                ]
+                if al_num_eq(k, 0)
+                else [
+                    sym("block"),
+                    nm,
+                    [[pn, sym("val")]],
+                    [sym("jump"), string_to_symbol(("c" + str(al_wrap((k - 1))))), pn]
+                ]
+            ),
+            acc
+        ))
+
+# Return `(values extra-air extra-mir)` companion functions for `xav-a64-csp-fixvec-dump` (FPR v16..v31, sp-reload, ret-escape pins).
+# local
+def xav_a64_csp_fv_extras_c(mode: str) -> tuple[list[Any], list[Any]]:
+    if al_eq(mode, sym("mir-v16-bl-leak")):
+        return ([
+            [
+                sym("func"),
+                sym("fv_v16_1"),
+                [[sym("x"), sym("val")]],
+                sym("->"),
+                [sym("val")],
+                [sym("attrs")],
+                [
+                    sym("block"),
+                    sym("entry"),
+                    [[sym("x"), sym("val")]],
+                    [
+                        sym("="),
+                        [sym("fv"), sym("val")],
+                        [sym("h.const"), [sym("data"), sym("vec_fv")]],
+                        [sym("facts"), [sym("kind"), sym("vec")]]
+                    ],
+                    [sym("="), [sym("r"), sym("val")], [sym("call"), [sym("sym"), sym("fv_v16_2")], sym("x")]],
+                    [sym("ret"), sym("r")]
+                ]
+            ],
+            [
+                sym("func"),
+                sym("fv_v16_2"),
+                [[sym("x"), sym("val")]],
+                sym("->"),
+                [sym("val")],
+                [sym("attrs")],
+                [sym("block"), sym("entry"), [[sym("x"), sym("val")]], [sym("ret"), sym("x")]]
+            ]
+        ], [
+            [
+                "xfn_fv_v16_1",
+                0,
+                32,
+                True,
+                [
+                    [sym("lbl"), "xfn_fv_v16_1"],
+                    [sym("stp-pre"), 29, 30, 31, -2],
+                    [sym("mov-rr"), 29, 31],
+                    [sym("adr-ldr-x"), 16, "xq_fv"],
+                    [sym("fmov-dx"), 16, 16],
+                    [sym("movz"), 16, 7, 0],
+                    [sym("bl"), "xfn_fv_v16_2"],
+                    [sym("mov-rr"), 31, 29],
+                    [sym("ldp-post"), 29, 30, 31, 2],
+                    [sym("ret")]
+                ],
+                None,
+                [
+                    sym("ev"),
+                    1,
+                    [
+                        sym("csp-v1"),
+                        0,
+                        -1,
+                        [
+                            sym("imap"),
+                            [sym("fn"), "fv_v16_1"],
+                            [0, 0, sym("main"), 3, 4],
+                            [0, 1, sym("main"), 4, 7],
+                            [0, 2, sym("main"), 7, 10]
+                        ],
+                        [
+                            sym("def"),
+                            ["x", [[sym("main"), -2, 0]], "x0"],
+                            ["fv", [[sym("main"), 3, 0]], "x16"],
+                            ["r", [[sym("main"), 6, 0]], "x0"]
+                        ],
+                        [sym("use")],
+                        [sym("calls"), [6, [sym("air"), 0, 1, sym("main")], 0]]
+                    ],
+                    [sym("air-fn"), "fv_v16_1"],
+                    [
+                        sym("tier2-v1"),
+                        [sym("sig"), [sym("params"), sym("val")], [sym("rets"), sym("val")], sym("legacy")],
+                        [sym("layout"), [0, sym("val"), sym("gpr"), 0]],
+                        0,
+                        0,
+                        [sym("entry-copy"), 0, 0],
+                        [sym("calls")]
+                    ]
+                ]
+            ],
+            [
+                "xfn_fv_v16_2",
+                0,
+                0,
+                None,
+                [
+                    [sym("lbl"), "xfn_fv_v16_2"],
+                    [sym("fmov-xd"), 16, 16],
+                    [sym("stur-x"), 0, 16, 11],
+                    [sym("movz"), 0, 7, 0],
+                    [sym("ret")]
+                ],
+                None,
+                [
+                    sym("ev"),
+                    1,
+                    [
+                        sym("csp-v1"),
+                        0,
+                        -1,
+                        [sym("imap"), [sym("fn"), "fv_v16_2"], [0, 0, sym("main"), 1, 5]],
+                        [sym("def"), ["x", [[sym("main"), -2, 0]], "x0"]],
+                        [sym("use")],
+                        [sym("calls")]
+                    ],
+                    [sym("air-fn"), "fv_v16_2"],
+                    [
+                        sym("tier2-v1"),
+                        [sym("sig"), [sym("params"), sym("val")], [sym("rets"), sym("val")], sym("legacy")],
+                        [sym("layout"), [0, sym("val"), sym("gpr"), 0]],
+                        0,
+                        0,
+                        [sym("entry-copy"), 0, 0],
+                        [sym("calls")]
+                    ]
+                ]
+            ]
+        ])
+    elif al_eq(mode, sym("mir-v20-tailb-leak")):
+        return ([
+            [
+                sym("func"),
+                sym("fv_v20_1"),
+                [[sym("x"), sym("val")]],
+                sym("->"),
+                [sym("val")],
+                [sym("attrs")],
+                [
+                    sym("block"),
+                    sym("entry"),
+                    [[sym("x"), sym("val")]],
+                    [
+                        sym("="),
+                        [sym("fv"), sym("val")],
+                        [sym("h.const"), [sym("data"), sym("vec_fv")]],
+                        [sym("facts"), [sym("kind"), sym("vec")]]
+                    ],
+                    [sym("tailcall"), [sym("sym"), sym("fv_v20_2")], sym("x")]
+                ]
+            ],
+            [
+                sym("func"),
+                sym("fv_v20_2"),
+                [[sym("x"), sym("val")]],
+                sym("->"),
+                [sym("val")],
+                [sym("attrs")],
+                [sym("block"), sym("entry"), [[sym("x"), sym("val")]], [sym("ret"), sym("x")]]
+            ]
+        ], [
+            [
+                "xfn_fv_v20_1",
+                0,
+                0,
+                None,
+                [
+                    [sym("lbl"), "xfn_fv_v20_1"],
+                    [sym("adr-ldr-x"), 16, "xq_fv"],
+                    [sym("fmov-dx"), 20, 16],
+                    [sym("movz"), 16, 7, 0],
+                    [sym("b"), "xfn_fv_v20_2"]
+                ],
+                None,
+                [
+                    sym("ev"),
+                    1,
+                    [
+                        sym("csp-v1"),
+                        0,
+                        -1,
+                        [sym("imap"), [sym("fn"), "fv_v20_1"], [0, 0, sym("main"), 1, 2], [0, 1, sym("main"), 2, 5]],
+                        [sym("def"), ["x", [[sym("main"), -2, 0]], "x0"], ["fv", [[sym("main"), 1, 0]], "x16"]],
+                        [sym("use")],
+                        [sym("calls")]
+                    ],
+                    [sym("air-fn"), "fv_v20_1"],
+                    [
+                        sym("tier2-v1"),
+                        [sym("sig"), [sym("params"), sym("val")], [sym("rets"), sym("val")], sym("legacy")],
+                        [sym("layout"), [0, sym("val"), sym("gpr"), 0]],
+                        0,
+                        0,
+                        [sym("entry-copy"), 0, 0],
+                        [sym("calls")]
+                    ]
+                ]
+            ],
+            [
+                "xfn_fv_v20_2",
+                0,
+                0,
+                None,
+                [
+                    [sym("lbl"), "xfn_fv_v20_2"],
+                    [sym("fmov-xd"), 16, 20],
+                    [sym("stur-x"), 0, 16, 11],
+                    [sym("movz"), 0, 7, 0],
+                    [sym("ret")]
+                ],
+                None,
+                [
+                    sym("ev"),
+                    1,
+                    [
+                        sym("csp-v1"),
+                        0,
+                        -1,
+                        [sym("imap"), [sym("fn"), "fv_v20_2"], [0, 0, sym("main"), 1, 5]],
+                        [sym("def"), ["x", [[sym("main"), -2, 0]], "x0"]],
+                        [sym("use")],
+                        [sym("calls")]
+                    ],
+                    [sym("air-fn"), "fv_v20_2"],
+                    [
+                        sym("tier2-v1"),
+                        [sym("sig"), [sym("params"), sym("val")], [sym("rets"), sym("val")], sym("legacy")],
+                        [sym("layout"), [0, sym("val"), sym("gpr"), 0]],
+                        0,
+                        0,
+                        [sym("entry-copy"), 0, 0],
+                        [sym("calls")]
+                    ]
+                ]
+            ]
+        ])
+    elif al_eq(mode, sym("mir-postcall-sp-leak")):
+        return ([
+            [
+                sym("func"),
+                sym("fv_sp_post1"),
+                [[sym("x"), sym("val")]],
+                sym("->"),
+                [sym("val")],
+                [sym("attrs")],
+                [
+                    sym("block"),
+                    sym("entry"),
+                    [[sym("x"), sym("val")]],
+                    [
+                        sym("="),
+                        [sym("fv"), sym("val")],
+                        [sym("h.const"), [sym("data"), sym("vec_fv")]],
+                        [sym("facts"), [sym("kind"), sym("vec")]]
+                    ],
+                    [sym("="), [sym("r0"), sym("val")], [sym("call"), [sym("sym"), sym("fv_sp_nop")], sym("x")]],
+                    [
+                        sym("="),
+                        [sym("r"), sym("val")],
+                        [sym("call.rt"), [sym("sym"), sym("rt_b_cons")], sym("r0"), sym("r0")]
+                    ],
+                    [sym("ret"), sym("r")]
+                ]
+            ],
+            [
+                sym("func"),
+                sym("fv_sp_nop"),
+                [[sym("x"), sym("val")]],
+                sym("->"),
+                [sym("val")],
+                [sym("attrs")],
+                [sym("block"), sym("entry"), [[sym("x"), sym("val")]], [sym("ret"), sym("x")]]
+            ]
+        ], [
+            [
+                "xfn_fv_sp_post1",
+                0,
+                32,
+                True,
+                [
+                    [sym("lbl"), "xfn_fv_sp_post1"],
+                    [sym("stp-pre"), 29, 30, 31, -2],
+                    [sym("mov-rr"), 29, 31],
+                    [sym("sub-i"), 31, 31, 32],
+                    [sym("adr-ldr-x"), 16, "xq_fv"],
+                    [sym("stur-x"), 16, 29, -32],
+                    [sym("movz"), 16, 7, 0],
+                    [sym("bl"), "xfn_fv_sp_nop"],
+                    [sym("ldur-x"), 0, 31, 0],
+                    [sym("mov-rr"), 1, 0],
+                    [sym("bl"), "rt_b_cons"],
+                    [sym("mov-rr"), 31, 29],
+                    [sym("ldp-post"), 29, 30, 31, 2],
+                    [sym("ret")]
+                ],
+                None,
+                [
+                    sym("ev"),
+                    1,
+                    [
+                        sym("csp-v1"),
+                        0,
+                        -1,
+                        [
+                            sym("imap"),
+                            [sym("fn"), "fv_sp_post1"],
+                            [0, 0, sym("main"), 4, 5],
+                            [0, 1, sym("main"), 5, 8],
+                            [0, 2, sym("main"), 8, 11],
+                            [0, 3, sym("main"), 11, 14]
+                        ],
+                        [
+                            sym("def"),
+                            ["x", [[sym("main"), -2, 0]], "x0"],
+                            ["fv", [[sym("main"), 4, 0]], "x16"],
+                            ["r0", [[sym("main"), 7, 0]], "x0"],
+                            ["r", [[sym("main"), 10, 0]], "x0"]
+                        ],
+                        [sym("use")],
+                        [sym("calls"), [7, [sym("air"), 0, 1, sym("main")], 0], [10, [sym("air"), 0, 2, sym("main")], 1]]
+                    ],
+                    [sym("air-fn"), "fv_sp_post1"],
+                    [
+                        sym("tier2-v1"),
+                        [sym("sig"), [sym("params"), sym("val")], [sym("rets"), sym("val")], sym("legacy")],
+                        [sym("layout"), [0, sym("val"), sym("gpr"), 0]],
+                        0,
+                        0,
+                        [sym("entry-copy"), 0, 0],
+                        [sym("calls")]
+                    ]
+                ]
+            ],
+            [
+                "xfn_fv_sp_nop",
+                0,
+                0,
+                None,
+                [[sym("lbl"), "xfn_fv_sp_nop"], [sym("ret")]],
+                None,
+                [
+                    sym("ev"),
+                    1,
+                    [
+                        sym("csp-v1"),
+                        0,
+                        -1,
+                        [sym("imap"), [sym("fn"), "fv_sp_nop"], [0, 0, sym("main"), 1, 2]],
+                        [sym("def"), ["x", [[sym("main"), -2, 0]], "x0"]],
+                        [sym("use")],
+                        [sym("calls")]
+                    ],
+                    [sym("air-fn"), "fv_sp_nop"],
+                    [
+                        sym("tier2-v1"),
+                        [sym("sig"), [sym("params"), sym("val")], [sym("rets"), sym("val")], sym("legacy")],
+                        [sym("layout"), [0, sym("val"), sym("gpr"), 0]],
+                        0,
+                        0,
+                        [sym("entry-copy"), 0, 0],
+                        [sym("calls")]
+                    ]
+                ]
+            ]
+        ])
+    elif al_eq(mode, sym("mir-ret-escape")):
+        return ([
+            [
+                sym("func"),
+                sym("fv_ret_g"),
+                [[sym("x"), sym("val")]],
+                sym("->"),
+                [sym("val")],
+                [sym("attrs")],
+                [
+                    sym("block"),
+                    sym("entry"),
+                    [[sym("x"), sym("val")]],
+                    [
+                        sym("="),
+                        [sym("fv"), sym("val")],
+                        [sym("h.const"), [sym("data"), sym("vec_fv")]],
+                        [sym("facts"), [sym("kind"), sym("vec")]]
+                    ],
+                    [sym("ret"), sym("x")]
+                ]
+            ],
+            [
+                sym("func"),
+                sym("fv_ret_c"),
+                [[sym("x"), sym("val")]],
+                sym("->"),
+                [sym("val")],
+                [sym("attrs")],
+                [
+                    sym("block"),
+                    sym("entry"),
+                    [[sym("x"), sym("val")]],
+                    [sym("="), [sym("r"), sym("val")], [sym("call"), [sym("sym"), sym("fv_ret_g")], sym("x")]],
+                    [sym("ret"), sym("r")]
+                ]
+            ]
+        ], [
+            [
+                "xfn_fv_ret_g",
+                0,
+                0,
+                None,
+                [[sym("lbl"), "xfn_fv_ret_g"], [sym("adr-ldr-x"), 0, "xq_fv"], [sym("ret")]],
+                None,
+                [
+                    sym("ev"),
+                    1,
+                    [
+                        sym("csp-v1"),
+                        0,
+                        -1,
+                        [sym("imap"), [sym("fn"), "fv_ret_g"], [0, 0, sym("main"), 1, 2], [0, 1, sym("main"), 2, 3]],
+                        [sym("def"), ["x", [[sym("main"), -2, 0]], "x0"], ["fv", [[sym("main"), 1, 0]], "x0"]],
+                        [sym("use")],
+                        [sym("calls")]
+                    ],
+                    [sym("air-fn"), "fv_ret_g"],
+                    [
+                        sym("tier2-v1"),
+                        [sym("sig"), [sym("params"), sym("val")], [sym("rets"), sym("val")], sym("legacy")],
+                        [sym("layout"), [0, sym("val"), sym("gpr"), 0]],
+                        0,
+                        0,
+                        [sym("entry-copy"), 0, 0],
+                        [sym("calls")]
+                    ]
+                ]
+            ],
+            [
+                "xfn_fv_ret_c",
+                0,
+                32,
+                True,
+                [
+                    [sym("lbl"), "xfn_fv_ret_c"],
+                    [sym("stp-pre"), 29, 30, 31, -2],
+                    [sym("mov-rr"), 29, 31],
+                    [sym("bl"), "xfn_fv_ret_g"],
+                    [sym("stur-x"), 0, 0, 11],
+                    [sym("mov-rr"), 31, 29],
+                    [sym("ldp-post"), 29, 30, 31, 2],
+                    [sym("ret")]
+                ],
+                None,
+                [
+                    sym("ev"),
+                    1,
+                    [
+                        sym("csp-v1"),
+                        0,
+                        -1,
+                        [sym("imap"), [sym("fn"), "fv_ret_c"], [0, 0, sym("main"), 3, 4], [0, 1, sym("main"), 4, 8]],
+                        [sym("def"), ["x", [[sym("main"), -2, 0]], "x0"], ["r", [[sym("main"), 3, 0]], "x0"]],
+                        [sym("use")],
+                        [sym("calls"), [3, [sym("air"), 0, 0, sym("main")], 0]]
+                    ],
+                    [sym("air-fn"), "fv_ret_c"],
+                    [
+                        sym("tier2-v1"),
+                        [sym("sig"), [sym("params"), sym("val")], [sym("rets"), sym("val")], sym("legacy")],
+                        [sym("layout"), [0, sym("val"), sym("gpr"), 0]],
+                        0,
+                        0,
+                        [sym("entry-copy"), 0, 0],
+                        [sym("calls")]
+                    ]
+                ]
+            ]
+        ])
+    else:
+        return (None, None)
+
+# Return `(values extra-air extra-mir)` companion functions for `xav-a64-csp-fixvec-dump` (HIGH-1 & MED-1 pins).
+# local
+def xav_a64_csp_fv_extras_b(mode: str) -> tuple[list[Any], list[Any]]:
+    if al_eq(mode, sym("mir-nonx29-store")):
+        return ([
+            [
+                sym("func"),
+                sym("fv_nonx29"),
+                [[sym("x"), sym("val")]],
+                sym("->"),
+                [sym("val")],
+                [sym("attrs")],
+                [
+                    sym("block"),
+                    sym("entry"),
+                    [[sym("x"), sym("val")]],
+                    [
+                        sym("="),
+                        [sym("fv"), sym("val")],
+                        [sym("h.const"), [sym("data"), sym("vec_fv")]],
+                        [sym("facts"), [sym("kind"), sym("vec")]]
+                    ],
+                    [sym("ret"), sym("x")]
+                ]
+            ]
+        ], [
+            [
+                "xfn_fv_nonx29",
+                0,
+                32,
+                True,
+                [
+                    [sym("lbl"), "xfn_fv_nonx29"],
+                    [sym("stp-pre"), 29, 30, 31, -2],
+                    [sym("mov-rr"), 29, 31],
+                    [sym("adr-ldr-x"), 16, "xq_fv"],
+                    [sym("stur-x"), 16, 0, 11],
+                    [sym("mov-rr"), 31, 29],
+                    [sym("ldp-post"), 29, 30, 31, 2],
+                    [sym("ret")]
+                ],
+                None,
+                [
+                    sym("ev"),
+                    1,
+                    [
+                        sym("csp-v1"),
+                        0,
+                        -1,
+                        [sym("imap"), [sym("fn"), "fv_nonx29"], [0, 0, sym("main"), 3, 4], [0, 1, sym("main"), 4, 8]],
+                        [sym("def"), ["x", [[sym("main"), -2, 0]], "x0"], ["fv", [[sym("main"), 3, 0]], "x16"]],
+                        [sym("use")],
+                        [sym("calls")]
+                    ],
+                    [sym("air-fn"), "fv_nonx29"],
+                    [
+                        sym("tier2-v1"),
+                        [sym("sig"), [sym("params"), sym("val")], [sym("rets"), sym("val")], sym("legacy")],
+                        [sym("layout"), [0, sym("val"), sym("gpr"), 0]],
+                        0,
+                        0,
+                        [sym("entry-copy"), 0, 0],
+                        [sym("calls")]
+                    ]
+                ]
+            ]
+        ])
+    elif al_eq(mode, sym("mir-cs-x19-leak")):
+        return ([
+            [
+                sym("func"),
+                sym("fv_cs1"),
+                [[sym("x"), sym("val")]],
+                sym("->"),
+                [sym("val")],
+                [sym("attrs")],
+                [
+                    sym("block"),
+                    sym("entry"),
+                    [[sym("x"), sym("val")]],
+                    [
+                        sym("="),
+                        [sym("fv"), sym("val")],
+                        [sym("h.const"), [sym("data"), sym("vec_fv")]],
+                        [sym("facts"), [sym("kind"), sym("vec")]]
+                    ],
+                    [sym("="), [sym("r"), sym("val")], [sym("call"), [sym("sym"), sym("fv_cs2")], sym("x")]],
+                    [sym("ret"), sym("r")]
+                ]
+            ],
+            [
+                sym("func"),
+                sym("fv_cs2"),
+                [[sym("x"), sym("val")]],
+                sym("->"),
+                [sym("val")],
+                [sym("attrs")],
+                [sym("block"), sym("entry"), [[sym("x"), sym("val")]], [sym("ret"), sym("x")]]
+            ]
+        ], [
+            [
+                "xfn_fv_cs1",
+                2,
+                32,
+                True,
+                [
+                    [sym("lbl"), "xfn_fv_cs1"],
+                    [sym("stp-pre"), 29, 30, 31, -2],
+                    [sym("mov-rr"), 29, 31],
+                    [sym("sub-i"), 31, 31, 32],
+                    [sym("movz"), 16, 2, 0],
+                    [sym("stp-off"), 19, 16, 29, -2],
+                    [sym("movz"), 16, 7, 0],
+                    [sym("stur-x"), 16, 29, -24],
+                    [sym("adr-ldr-x"), 19, "xq_fv"],
+                    [sym("bl"), "xfn_fv_cs2"],
+                    [sym("ldur-x"), 19, 29, -16],
+                    [sym("mov-rr"), 31, 29],
+                    [sym("ldp-post"), 29, 30, 31, 2],
+                    [sym("ret")]
+                ],
+                None,
+                [
+                    sym("ev"),
+                    1,
+                    [
+                        sym("csp-v1"),
+                        2,
+                        7,
+                        [
+                            sym("imap"),
+                            [sym("fn"), "fv_cs1"],
+                            [0, 0, sym("main"), 8, 9],
+                            [0, 1, sym("main"), 9, 10],
+                            [0, 2, sym("main"), 10, 14]
+                        ],
+                        [
+                            sym("def"),
+                            ["x", [[sym("main"), -2, 0]], "x0"],
+                            ["fv", [[sym("main"), 8, 0]], "x19"],
+                            ["r", [[sym("main"), 9, 0]], "x0"]
+                        ],
+                        [sym("use")],
+                        [sym("calls"), [9, [sym("air"), 0, 1, sym("main")], 0]]
+                    ],
+                    [sym("air-fn"), "fv_cs1"],
+                    [
+                        sym("tier2-v1"),
+                        [sym("sig"), [sym("params"), sym("val")], [sym("rets"), sym("val")], sym("legacy")],
+                        [sym("layout"), [0, sym("val"), sym("gpr"), 0]],
+                        0,
+                        0,
+                        [sym("entry-copy"), 0, 0],
+                        [sym("calls")]
+                    ]
+                ]
+            ],
+            [
+                "xfn_fv_cs2",
+                0,
+                0,
+                None,
+                [[sym("lbl"), "xfn_fv_cs2"], [sym("stur-x"), 0, 19, 11], [sym("movz"), 0, 7, 0], [sym("ret")]],
+                None,
+                [
+                    sym("ev"),
+                    1,
+                    [
+                        sym("csp-v1"),
+                        0,
+                        -1,
+                        [sym("imap"), [sym("fn"), "fv_cs2"], [0, 0, sym("main"), 1, 4]],
+                        [sym("def"), ["x", [[sym("main"), -2, 0]], "x0"]],
+                        [sym("use")],
+                        [sym("calls")]
+                    ],
+                    [sym("air-fn"), "fv_cs2"],
+                    [
+                        sym("tier2-v1"),
+                        [sym("sig"), [sym("params"), sym("val")], [sym("rets"), sym("val")], sym("legacy")],
+                        [sym("layout"), [0, sym("val"), sym("gpr"), 0]],
+                        0,
+                        0,
+                        [sym("entry-copy"), 0, 0],
+                        [sym("calls")]
+                    ]
+                ]
+            ]
+        ])
+    elif al_eq(mode, sym("mir-cs-v8-leak")):
+        return ([
+            [
+                sym("func"),
+                sym("fv_v8_1"),
+                [[sym("x"), sym("val")]],
+                sym("->"),
+                [sym("val")],
+                [sym("attrs")],
+                [
+                    sym("block"),
+                    sym("entry"),
+                    [[sym("x"), sym("val")]],
+                    [
+                        sym("="),
+                        [sym("fv"), sym("val")],
+                        [sym("h.const"), [sym("data"), sym("vec_fv")]],
+                        [sym("facts"), [sym("kind"), sym("vec")]]
+                    ],
+                    [sym("="), [sym("r"), sym("val")], [sym("call"), [sym("sym"), sym("fv_v8_2")], sym("x")]],
+                    [sym("ret"), sym("r")]
+                ]
+            ],
+            [
+                sym("func"),
+                sym("fv_v8_2"),
+                [[sym("x"), sym("val")]],
+                sym("->"),
+                [sym("val")],
+                [sym("attrs")],
+                [sym("block"), sym("entry"), [[sym("x"), sym("val")]], [sym("ret"), sym("x")]]
+            ]
+        ], [
+            [
+                "xfn_fv_v8_1",
+                0,
+                32,
+                True,
+                [
+                    [sym("lbl"), "xfn_fv_v8_1"],
+                    [sym("stp-pre"), 29, 30, 31, -2],
+                    [sym("mov-rr"), 29, 31],
+                    [sym("sub-i"), 31, 31, 32],
+                    [sym("stur-d"), 8, 29, -16],
+                    [sym("adr-ldr-x"), 16, "xq_fv"],
+                    [sym("fmov-dx"), 8, 16],
+                    [sym("movz"), 16, 7, 0],
+                    [sym("bl"), "xfn_fv_v8_2"],
+                    [sym("ldur-d"), 8, 29, -16],
+                    [sym("mov-rr"), 31, 29],
+                    [sym("ldp-post"), 29, 30, 31, 2],
+                    [sym("ret")]
+                ],
+                None,
+                [
+                    sym("ev"),
+                    1,
+                    [
+                        sym("csp-v1"),
+                        0,
+                        -1,
+                        [
+                            sym("imap"),
+                            [sym("fn"), "fv_v8_1"],
+                            [0, 0, sym("main"), 5, 6],
+                            [0, 1, sym("main"), 6, 9],
+                            [0, 2, sym("main"), 9, 13]
+                        ],
+                        [
+                            sym("def"),
+                            ["x", [[sym("main"), -2, 0]], "x0"],
+                            ["fv", [[sym("main"), 5, 0]], "x16"],
+                            ["r", [[sym("main"), 8, 0]], "x0"]
+                        ],
+                        [sym("use")],
+                        [sym("calls"), [8, [sym("air"), 0, 1, sym("main")], 0]]
+                    ],
+                    [sym("air-fn"), "fv_v8_1"],
+                    [
+                        sym("tier2-v1"),
+                        [sym("sig"), [sym("params"), sym("val")], [sym("rets"), sym("val")], sym("legacy")],
+                        [sym("layout"), [0, sym("val"), sym("gpr"), 0]],
+                        0,
+                        0,
+                        [sym("entry-copy"), 0, 0],
+                        [sym("calls")]
+                    ]
+                ]
+            ],
+            [
+                "xfn_fv_v8_2",
+                0,
+                0,
+                None,
+                [
+                    [sym("lbl"), "xfn_fv_v8_2"],
+                    [sym("fmov-xd"), 16, 8],
+                    [sym("stur-x"), 0, 16, 11],
+                    [sym("movz"), 0, 7, 0],
+                    [sym("ret")]
+                ],
+                None,
+                [
+                    sym("ev"),
+                    1,
+                    [
+                        sym("csp-v1"),
+                        0,
+                        -1,
+                        [sym("imap"), [sym("fn"), "fv_v8_2"], [0, 0, sym("main"), 1, 5]],
+                        [sym("def"), ["x", [[sym("main"), -2, 0]], "x0"]],
+                        [sym("use")],
+                        [sym("calls")]
+                    ],
+                    [sym("air-fn"), "fv_v8_2"],
+                    [
+                        sym("tier2-v1"),
+                        [sym("sig"), [sym("params"), sym("val")], [sym("rets"), sym("val")], sym("legacy")],
+                        [sym("layout"), [0, sym("val"), sym("gpr"), 0]],
+                        0,
+                        0,
+                        [sym("entry-copy"), 0, 0],
+                        [sym("calls")]
+                    ]
+                ]
+            ]
+        ])
+    elif al_eq(mode, sym("mir-fp-src-taint")):
+        return ([
+            [
+                sym("func"),
+                sym("fv_fpsrc"),
+                [[sym("x"), sym("val")]],
+                sym("->"),
+                [sym("val")],
+                [sym("attrs")],
+                [
+                    sym("block"),
+                    sym("entry"),
+                    [[sym("x"), sym("val")]],
+                    [
+                        sym("="),
+                        [sym("fv"), sym("val")],
+                        [sym("h.const"), [sym("data"), sym("vec_fv")]],
+                        [sym("facts"), [sym("kind"), sym("vec")]]
+                    ],
+                    [sym("ret"), sym("x")]
+                ]
+            ]
+        ], [
+            [
+                "xfn_fv_fpsrc",
+                0,
+                32,
+                True,
+                [
+                    [sym("lbl"), "xfn_fv_fpsrc"],
+                    [sym("stp-pre"), 29, 30, 31, -2],
+                    [sym("mov-rr"), 29, 31],
+                    [sym("adr-ldr-x"), 2, "xq_fv"],
+                    [sym("fmov-dx"), 0, 2],
+                    [sym("movz"), 2, 7, 0],
+                    [sym("fmov-xd"), 6, 0],
+                    [sym("fmov-dx"), 0, 2],
+                    [sym("stur-x"), 6, 0, 11],
+                    [sym("mov-rr"), 31, 29],
+                    [sym("ldp-post"), 29, 30, 31, 2],
+                    [sym("ret")]
+                ],
+                None,
+                [
+                    sym("ev"),
+                    1,
+                    [
+                        sym("csp-v1"),
+                        0,
+                        -1,
+                        [sym("imap"), [sym("fn"), "fv_fpsrc"], [0, 0, sym("main"), 3, 4], [0, 1, sym("main"), 4, 12]],
+                        [sym("def"), ["x", [[sym("main"), -2, 0]], "x0"], ["fv", [[sym("main"), 3, 0]], "x2"]],
+                        [sym("use")],
+                        [sym("calls")]
+                    ],
+                    [sym("air-fn"), "fv_fpsrc"],
+                    [
+                        sym("tier2-v1"),
+                        [sym("sig"), [sym("params"), sym("val")], [sym("rets"), sym("val")], sym("legacy")],
+                        [sym("layout"), [0, sym("val"), sym("gpr"), 0]],
+                        0,
+                        0,
+                        [sym("entry-copy"), 0, 0],
+                        [sym("calls")]
+                    ]
+                ]
+            ]
+        ])
+    elif al_eq(mode, sym("mir-x29-hi-pos")):
+        return ([
+            [
+                sym("func"),
+                sym("fv_x29hi"),
+                [[sym("x"), sym("val")]],
+                sym("->"),
+                [sym("val")],
+                [sym("attrs")],
+                [
+                    sym("block"),
+                    sym("entry"),
+                    [[sym("x"), sym("val")]],
+                    [
+                        sym("="),
+                        [sym("fv"), sym("val")],
+                        [sym("h.const"), [sym("data"), sym("vec_fv")]],
+                        [sym("facts"), [sym("kind"), sym("vec")]]
+                    ],
+                    [sym("ret"), sym("x")]
+                ]
+            ]
+        ], [
+            [
+                "xfn_fv_x29hi",
+                0,
+                32,
+                True,
+                [
+                    [sym("lbl"), "xfn_fv_x29hi"],
+                    [sym("stp-pre"), 29, 30, 31, -2],
+                    [sym("mov-rr"), 29, 31],
+                    [sym("sub-i"), 31, 31, 32],
+                    [sym("adr-ldr-x"), 16, "xq_fv"],
+                    [sym("stp-off"), 16, 16, 29, -1],
+                    [sym("mov-rr"), 31, 29],
+                    [sym("ldp-post"), 29, 30, 31, 2],
+                    [sym("ret")]
+                ],
+                None,
+                [
+                    sym("ev"),
+                    1,
+                    [
+                        sym("csp-v1"),
+                        0,
+                        -1,
+                        [sym("imap"), [sym("fn"), "fv_x29hi"], [0, 0, sym("main"), 4, 5], [0, 1, sym("main"), 5, 9]],
+                        [sym("def"), ["x", [[sym("main"), -2, 0]], "x0"], ["fv", [[sym("main"), 4, 0]], "x16"]],
+                        [sym("use")],
+                        [sym("calls")]
+                    ],
+                    [sym("air-fn"), "fv_x29hi"],
+                    [
+                        sym("tier2-v1"),
+                        [sym("sig"), [sym("params"), sym("val")], [sym("rets"), sym("val")], sym("legacy")],
+                        [sym("layout"), [0, sym("val"), sym("gpr"), 0]],
+                        0,
+                        0,
+                        [sym("entry-copy"), 0, 0],
+                        [sym("calls")]
+                    ]
+                ]
+            ]
+        ])
+    elif al_eq(mode, sym("air-chain20")):
+        return ([
+            append(
+                [
+                    sym("func"),
+                    sym("fv_chain20"),
+                    [[sym("a"), sym("val")]],
+                    sym("->"),
+                    [sym("val")],
+                    [sym("attrs")],
+                    [
+                        sym("block"),
+                        sym("entry"),
+                        [[sym("a"), sym("val")]],
+                        [
+                            sym("="),
+                            [sym("fv"), sym("val")],
+                            [sym("h.const"), [sym("data"), sym("vec_fv")]],
+                            [sym("facts"), [sym("kind"), sym("vec")]]
+                        ],
+                        [sym("jump"), sym("c19"), sym("fv")]
+                    ]
+                ],
+                xav_a64_csp_fv_chain20_blks(19, None)
+            )
+        ], None)
+    else:
+        return xav_a64_csp_fv_extras_c(mode)
+
+# Return `(values extra-air extra-mir)` companion functions for `xav-a64-csp-fixvec-dump` under `mode`.
+# local
+def xav_a64_csp_fv_extras(mode: str) -> tuple[list[Any], list[Any]]:
+    if al_eq(mode, sym("ok-dead-get")):
+        return ([
+            [
+                sym("func"),
+                sym("fv_dead_get"),
+                None,
+                sym("->"),
+                [sym("val")],
+                [sym("attrs")],
+                [
+                    sym("block"),
+                    sym("entry"),
+                    None,
+                    [
+                        sym("="),
+                        [sym("v0"), sym("val")],
+                        [sym("h.const"), [sym("data"), sym("vec_fv")]],
+                        [sym("facts"), [sym("kind"), sym("vec")]]
+                    ],
+                    [sym("ret"), sym("v0")]
+                ]
+            ]
+        ], [
+            [
+                "xfn_fv_dget",
+                0,
+                0,
+                None,
+                [[sym("lbl"), "xfn_fv_dget"], [sym("adr-ldr-x"), 0, "xq_fv"], [sym("ret")]],
+                None,
+                [
+                    sym("ev"),
+                    1,
+                    [
+                        sym("csp-v1"),
+                        0,
+                        -1,
+                        [sym("imap"), [sym("fn"), "fv_dead_get"], [0, 0, sym("main"), 1, 2], [0, 1, sym("main"), 2, 3]],
+                        [sym("def"), ["v0", [[sym("main"), 1, 0]], "x0"]],
+                        [sym("use")],
+                        [sym("calls")]
+                    ],
+                    [sym("air-fn"), "fv_dead_get"],
+                    [
+                        sym("tier2-v1"),
+                        [sym("sig"), [sym("params")], [sym("rets"), sym("val")], sym("legacy")],
+                        [sym("layout")],
+                        0,
+                        0,
+                        [sym("entry-copy"), 0, 0],
+                        [sym("calls")]
+                    ]
+                ]
+            ]
+        ])
+    elif al_eq(mode, sym("mir-leak")):
+        return ([
+            [
+                sym("func"),
+                sym("fv_leaker"),
+                [[sym("x"), sym("val")]],
+                sym("->"),
+                [sym("val")],
+                [sym("attrs")],
+                [
+                    sym("block"),
+                    sym("entry"),
+                    [[sym("x"), sym("val")]],
+                    [
+                        sym("="),
+                        [sym("fv"), sym("val")],
+                        [sym("h.const"), [sym("data"), sym("vec_fv")]],
+                        [sym("facts"), [sym("kind"), sym("vec")]]
+                    ],
+                    [
+                        sym("="),
+                        [sym("r"), sym("val")],
+                        [sym("call.rt"), [sym("sym"), sym("rt_b_cons")], sym("x"), sym("x")]
+                    ],
+                    [sym("ret"), sym("r")]
+                ]
+            ]
+        ], [
+            [
+                "xfn_fv_leak",
+                0,
+                32,
+                True,
+                [
+                    [sym("lbl"), "xfn_fv_leak"],
+                    [sym("stp-pre"), 29, 30, 31, -2],
+                    [sym("mov-rr"), 29, 31],
+                    [sym("adr-ldr-x"), 0, "xq_fv"],
+                    [sym("mov-rr"), 1, 0],
+                    [sym("bl"), "rt_b_cons"],
+                    [sym("mov-rr"), 31, 29],
+                    [sym("ldp-post"), 29, 30, 31, 2],
+                    [sym("ret")]
+                ],
+                None,
+                [
+                    sym("ev"),
+                    1,
+                    [
+                        sym("csp-v1"),
+                        0,
+                        -1,
+                        [
+                            sym("imap"),
+                            [sym("fn"), "fv_leaker"],
+                            [0, 0, sym("main"), 3, 4],
+                            [0, 1, sym("main"), 4, 6],
+                            [0, 2, sym("main"), 6, 9]
+                        ],
+                        [
+                            sym("def"),
+                            ["x", [[sym("main"), -2, 0]], "x0"],
+                            ["fv", [[sym("main"), 3, 0]], "x0"],
+                            ["r", [[sym("main"), 5, 0]], "x0"]
+                        ],
+                        [sym("use")],
+                        [sym("calls"), [5, [sym("air"), 0, 1, sym("main")], 1]]
+                    ],
+                    [sym("air-fn"), "fv_leaker"],
+                    [
+                        sym("tier2-v1"),
+                        [sym("sig"), [sym("params"), sym("val")], [sym("rets"), sym("val")], sym("legacy")],
+                        [sym("layout"), [0, sym("val"), sym("gpr"), 0]],
+                        0,
+                        0,
+                        [sym("entry-copy"), 0, 0],
+                        [sym("calls")]
+                    ]
+                ]
+            ]
+        ])
+    elif al_eq(mode, sym("mir-sturd-sp-leak")):
+        return ([
+            [
+                sym("func"),
+                sym("fv_spleak"),
+                [[sym("x"), sym("val")]],
+                sym("->"),
+                [sym("val")],
+                [sym("attrs")],
+                [
+                    sym("block"),
+                    sym("entry"),
+                    [[sym("x"), sym("val")]],
+                    [
+                        sym("="),
+                        [sym("fv"), sym("val")],
+                        [sym("h.const"), [sym("data"), sym("vec_fv")]],
+                        [sym("facts"), [sym("kind"), sym("vec")]]
+                    ],
+                    [sym("ret"), sym("x")]
+                ]
+            ]
+        ], [
+            [
+                "xfn_fv_spleak",
+                0,
+                32,
+                True,
+                [
+                    [sym("lbl"), "xfn_fv_spleak"],
+                    [sym("stp-pre"), 29, 30, 31, -2],
+                    [sym("mov-rr"), 29, 31],
+                    [sym("sub-i"), 31, 31, 16],
+                    [sym("adr-ldr-x"), 2, "xq_fv"],
+                    [sym("fmov-dx"), 0, 2],
+                    [sym("stur-d"), 0, 31, 0],
+                    [sym("movz"), 0, 7, 0],
+                    [sym("fmov-dx"), 0, 0],
+                    [sym("mov-rr"), 31, 29],
+                    [sym("ldp-post"), 29, 30, 31, 2],
+                    [sym("ret")]
+                ],
+                None,
+                [
+                    sym("ev"),
+                    1,
+                    [
+                        sym("csp-v1"),
+                        0,
+                        -1,
+                        [sym("imap"), [sym("fn"), "fv_spleak"], [0, 0, sym("main"), 4, 5], [0, 1, sym("main"), 5, 12]],
+                        [sym("def"), ["x", [[sym("main"), -2, 0]], "x0"], ["fv", [[sym("main"), 4, 0]], "x2"]],
+                        [sym("use")],
+                        [sym("calls")]
+                    ],
+                    [sym("air-fn"), "fv_spleak"],
+                    [
+                        sym("tier2-v1"),
+                        [sym("sig"), [sym("params"), sym("val")], [sym("rets"), sym("val")], sym("legacy")],
+                        [sym("layout"), [0, sym("val"), sym("gpr"), 0]],
+                        0,
+                        0,
+                        [sym("entry-copy"), 0, 0],
+                        [sym("calls")]
+                    ]
+                ]
+            ]
+        ])
+    elif al_eq(mode, sym("mir-jtbl-leak2")):
+        return ([
+            [
+                sym("func"),
+                sym("fv_jtleak"),
+                [[sym("x"), sym("val")]],
+                sym("->"),
+                [sym("val")],
+                [sym("attrs")],
+                [
+                    sym("block"),
+                    sym("entry"),
+                    [[sym("x"), sym("val")]],
+                    [
+                        sym("="),
+                        [sym("fv"), sym("val")],
+                        [sym("h.const"), [sym("data"), sym("vec_fv")]],
+                        [sym("facts"), [sym("kind"), sym("vec")]]
+                    ],
+                    [
+                        sym("="),
+                        [sym("r"), sym("val")],
+                        [sym("call.rt"), [sym("sym"), sym("rt_b_cons")], sym("x"), sym("x")]
+                    ],
+                    [sym("ret"), sym("r")]
+                ]
+            ]
+        ], [
+            [
+                "xfn_fv_jtleak",
+                0,
+                32,
+                True,
+                [
+                    [sym("lbl"), "xfn_fv_jtleak"],
+                    [sym("stp-pre"), 29, 30, 31, -2],
+                    [sym("mov-rr"), 29, 31],
+                    [sym("adr-ldr-x"), 2, "xq_fv"],
+                    [sym("and-bm"), 6, 0, 0, 0],
+                    [sym("adr-lbl"), 7, "xjtbl_fvl"],
+                    [sym("ldr-rx"), 7, 7, 6, 1],
+                    [sym("br"), 7],
+                    [sym("lbl"), ".Ljl0"],
+                    [sym("movz"), 0, 7, 0],
+                    [sym("mov-rr"), 31, 29],
+                    [sym("ldp-post"), 29, 30, 31, 2],
+                    [sym("ret")],
+                    [sym("lbl"), ".Ljl1"],
+                    [sym("mov-rr"), 0, 2],
+                    [sym("mov-rr"), 1, 2],
+                    [sym("bl"), "rt_b_cons"],
+                    [sym("mov-rr"), 31, 29],
+                    [sym("ldp-post"), 29, 30, 31, 2],
+                    [sym("ret")]
+                ],
+                [["xjtbl_fvl", ".Ljl0", ".Ljl1"]],
+                [
+                    sym("ev"),
+                    1,
+                    [
+                        sym("csp-v1"),
+                        0,
+                        -1,
+                        [
+                            sym("imap"),
+                            [sym("fn"), "fv_jtleak"],
+                            [0, 0, sym("main"), 3, 4],
+                            [0, 1, sym("main"), 4, 17],
+                            [0, 2, sym("main"), 17, 20]
+                        ],
+                        [
+                            sym("def"),
+                            ["x", [[sym("main"), -2, 0]], "x0"],
+                            ["fv", [[sym("main"), 3, 0]], "x2"],
+                            ["r", [[sym("main"), 16, 0]], "x0"]
+                        ],
+                        [sym("use")],
+                        [sym("calls"), [16, [sym("air"), 0, 1, sym("main")], 1]]
+                    ],
+                    [sym("air-fn"), "fv_jtleak"],
+                    [
+                        sym("tier2-v1"),
+                        [sym("sig"), [sym("params"), sym("val")], [sym("rets"), sym("val")], sym("legacy")],
+                        [sym("layout"), [0, sym("val"), sym("gpr"), 0]],
+                        0,
+                        0,
+                        [sym("entry-copy"), 0, 0],
+                        [sym("calls")]
+                    ]
+                ]
+            ]
+        ])
+    else:
+        return xav_a64_csp_fv_extras_b(mode)
+
+# Return the entry-block AIR body of `xav-a64-csp-fixvec-dump` for `mode`.
+# local
+def xav_a64_csp_fv_entry_body(mode: str) -> list[Any]:
+    if al_eq(mode, sym("ok-sc8")):
+        return [
+            [
+                sym("="),
+                [sym("fv"), sym("val")],
+                [sym("h.const"), [sym("data"), sym("vec_fv")]],
+                [sym("facts"), [sym("kind"), sym("vec")]]
+            ],
+            [sym("="), [sym("i0"), sym("i64")], [sym("l.add"), sym("k"), [sym("i"), 0]]],
+            [sym("="), [sym("i1"), sym("i64")], [sym("l.shl"), sym("k"), [sym("i"), 3]]],
+            [
+                sym("="),
+                [sym("ln"), sym("i64")],
+                [sym("l.load"), [sym("type"), sym("i64")], sym("fv"), [sym("i"), 3]]
+            ],
+            [sym("="), [sym("c"), sym("b1")], [sym("l.ult"), sym("i0"), sym("ln")]],
+            [sym("br"), sym("c"), sym("bfast"), sym("bcold")]
+        ]
+    elif al_eq(mode, sym("air-lstore")):
+        return [
+            [
+                sym("="),
+                [sym("fv"), sym("val")],
+                [sym("h.const"), [sym("data"), sym("vec_fv")]],
+                [sym("facts"), [sym("kind"), sym("vec")]]
+            ],
+            [sym("l.store"), [sym("type"), sym("val")], sym("fv"), [sym("i"), 11], sym("a")],
+            [sym("="), [sym("i0"), sym("i64")], [sym("l.shl"), sym("k"), [sym("i"), 3]]],
+            [sym("="), [sym("i1"), sym("i64")], [sym("l.add"), sym("i0"), [sym("i"), 8]]],
+            [
+                sym("="),
+                [sym("ln"), sym("i64")],
+                [sym("l.load"), [sym("type"), sym("i64")], sym("fv"), [sym("i"), 3]]
+            ],
+            [sym("="), [sym("lb"), sym("i64")], [sym("l.shl"), sym("ln"), [sym("i"), 3]]],
+            [sym("="), [sym("c"), sym("b1")], [sym("l.ult"), sym("i1"), sym("lb")]],
+            [sym("br"), sym("c"), sym("bfast"), sym("bcold")]
+        ]
+    elif al_eq(mode, sym("air-escape")):
+        return [
+            [
+                sym("="),
+                [sym("fv"), sym("val")],
+                [sym("h.const"), [sym("data"), sym("vec_fv")]],
+                [sym("facts"), [sym("kind"), sym("vec")]]
+            ],
+            [
+                sym("="),
+                [sym("esc"), sym("val")],
+                [sym("call.rt"), [sym("sym"), sym("rt_b_cons")], sym("fv"), sym("a")]
+            ],
+            [sym("="), [sym("i0"), sym("i64")], [sym("l.shl"), sym("k"), [sym("i"), 3]]],
+            [sym("="), [sym("i1"), sym("i64")], [sym("l.add"), sym("i0"), [sym("i"), 8]]],
+            [
+                sym("="),
+                [sym("ln"), sym("i64")],
+                [sym("l.load"), [sym("type"), sym("i64")], sym("fv"), [sym("i"), 3]]
+            ],
+            [sym("="), [sym("lb"), sym("i64")], [sym("l.shl"), sym("ln"), [sym("i"), 3]]],
+            [sym("="), [sym("c"), sym("b1")], [sym("l.ult"), sym("i1"), sym("lb")]],
+            [sym("br"), sym("c"), sym("bfast"), sym("bcold")]
+        ]
+    elif al_eq(mode, sym("diff-vec")):
+        return [
+            [
+                sym("="),
+                [sym("fv"), sym("val")],
+                [sym("h.const"), [sym("data"), sym("vec_fv")]],
+                [sym("facts"), [sym("kind"), sym("vec")]]
+            ],
+            [
+                sym("="),
+                [sym("fv2"), sym("val")],
+                [sym("h.const"), [sym("data"), sym("vec_fv2")]],
+                [sym("facts"), [sym("kind"), sym("vec")]]
+            ],
+            [sym("="), [sym("i0"), sym("i64")], [sym("l.shl"), sym("k"), [sym("i"), 3]]],
+            [sym("="), [sym("i1"), sym("i64")], [sym("l.add"), sym("i0"), [sym("i"), 8]]],
+            [
+                sym("="),
+                [sym("ln"), sym("i64")],
+                [sym("l.load"), [sym("type"), sym("i64")], sym("fv2"), [sym("i"), 3]]
+            ],
+            [sym("="), [sym("lb"), sym("i64")], [sym("l.shl"), sym("ln"), [sym("i"), 3]]],
+            [sym("="), [sym("c"), sym("b1")], [sym("l.ult"), sym("i1"), sym("lb")]],
+            [sym("br"), sym("c"), sym("bfast"), sym("bcold")]
+        ]
+    elif al_eq(mode, sym("nonfix-idx")):
+        return [
+            [
+                sym("="),
+                [sym("fv"), sym("val")],
+                [sym("h.const"), [sym("data"), sym("vec_fv")]],
+                [sym("facts"), [sym("kind"), sym("vec")]]
+            ],
+            [sym("="), [sym("i0"), sym("i64")], [sym("l.add"), sym("k"), [sym("i"), 1]]],
+            [sym("="), [sym("i1"), sym("i64")], [sym("l.add"), sym("i0"), [sym("i"), 8]]],
+            [
+                sym("="),
+                [sym("ln"), sym("i64")],
+                [sym("l.load"), [sym("type"), sym("i64")], sym("fv"), [sym("i"), 3]]
+            ],
+            [sym("="), [sym("lb"), sym("i64")], [sym("l.shl"), sym("ln"), [sym("i"), 3]]],
+            [sym("="), [sym("c"), sym("b1")], [sym("l.ult"), sym("i1"), sym("lb")]],
+            [sym("br"), sym("c"), sym("bfast"), sym("bcold")]
+        ]
+    elif al_eq(mode, sym("unalign-x")):
+        return [
+            [
+                sym("="),
+                [sym("fv"), sym("val")],
+                [sym("h.const"), [sym("data"), sym("vec_fv")]],
+                [sym("facts"), [sym("kind"), sym("vec")]]
+            ],
+            [sym("="), [sym("i0"), sym("i64")], [sym("l.shl"), sym("k"), [sym("i"), 3]]],
+            [sym("="), [sym("i1"), sym("i64")], [sym("l.add"), sym("i0"), [sym("i"), 4]]],
+            [
+                sym("="),
+                [sym("ln"), sym("i64")],
+                [sym("l.load"), [sym("type"), sym("i64")], sym("fv"), [sym("i"), 3]]
+            ],
+            [sym("="), [sym("lb"), sym("i64")], [sym("l.shl"), sym("ln"), [sym("i"), 3]]],
+            [sym("="), [sym("c"), sym("b1")], [sym("l.ult"), sym("i1"), sym("lb")]],
+            [sym("br"), sym("c"), sym("bfast"), sym("bcold")]
+        ]
+    elif al_eq(mode, sym("two-pred")):
+        return [
+            [
+                sym("="),
+                [sym("fv"), sym("val")],
+                [sym("h.const"), [sym("data"), sym("vec_fv")]],
+                [sym("facts"), [sym("kind"), sym("vec")]]
+            ],
+            [sym("="), [sym("i0"), sym("i64")], [sym("l.shl"), sym("k"), [sym("i"), 3]]],
+            [sym("="), [sym("i1"), sym("i64")], [sym("l.add"), sym("i0"), [sym("i"), 8]]],
+            [
+                sym("="),
+                [sym("ln"), sym("i64")],
+                [sym("l.load"), [sym("type"), sym("i64")], sym("fv"), [sym("i"), 3]]
+            ],
+            [sym("="), [sym("lb"), sym("i64")], [sym("l.shl"), sym("ln"), [sym("i"), 3]]],
+            [sym("="), [sym("c"), sym("b1")], [sym("l.ult"), sym("i1"), sym("lb")]],
+            [sym("br"), sym("c"), sym("bfast"), sym("b2")]
+        ]
+    else:
+        return [
+            [
+                sym("="),
+                [sym("fv"), sym("val")],
+                [sym("h.const"), [sym("data"), sym("vec_fv")]],
+                [sym("facts"), [sym("kind"), sym("vec")]]
+            ],
+            [sym("="), [sym("i0"), sym("i64")], [sym("l.shl"), sym("k"), [sym("i"), 3]]],
+            [sym("="), [sym("i1"), sym("i64")], [sym("l.add"), sym("i0"), [sym("i"), 8]]],
+            [
+                sym("="),
+                [sym("ln"), sym("i64")],
+                [sym("l.load"), [sym("type"), sym("i64")], sym("fv"), [sym("i"), 3]]
+            ],
+            [sym("="), [sym("lb"), sym("i64")], [sym("l.shl"), sym("ln"), [sym("i"), 3]]],
+            [sym("="), [sym("c"), sym("b1")], [sym("l.ult"), sym("i1"), sym("lb")]],
+            [sym("br"), sym("c"), sym("bfast"), sym("bcold")]
+        ]
+
+# Build an A-CSP dump exercising an immutable `(data fv vec ...)` diamond (`l.ult`-guarded `l.loadx` + cold
+# `rt_b_vec_ref` joined into `(v val (fix))`, unboxed via `l.val.bits` and spilled raw across a cold safepoint).
+# local
+def xav_a64_csp_fixvec_dump(fname: str, mode: str) -> list[Any]:
+    extra_air, extra_mir = xav_a64_csp_fv_extras(mode)
+    dv = ([1, "heap", 3, 4] if al_eq(mode, sym("mix")) else [1, 2, 3, 4])
+    lo = (27 if al_eq(mode, sym("bad-off")) else (11 if al_eq(mode, sym("ok-sc8")) else (15 if al_eq(mode, sym("unalign-x")) else 19)))
+    sc = (8 if al_eq(mode, sym("ok-sc8")) else 1)
+    datas = ([[sym("data"), sym("vec_fv"), sym("string"), "evil"], [sym("data"), sym("vec_fv"), sym("vec"), dv]] if al_eq(mode, sym("dup-data")) else ([
+        [sym("data"), sym("vec_fv"), sym("vec"), dv],
+        [sym("data"), sym("vec_fv2"), sym("vec"), [1, 2, 3, 4, 5, 6]]
+    ] if al_eq(mode, sym("diff-vec")) else [[sym("data"), sym("vec_fv"), sym("vec"), dv]]))
+    mid_blks = (
+        [[sym("block"), sym("b2"), None, [sym("br"), sym("c"), sym("bfast"), sym("bcold")]]]
+        if al_eq(mode, sym("two-pred"))
+        else None
+    )
+    air_fn = append(
+        [
+            sym("func"),
+            string_to_symbol(fname),
+            [[sym("a"), sym("val")], [sym("k"), sym("i64")]],
+            sym("->"),
+            [sym("val")],
+            [sym("attrs")],
+            append(
+                [sym("block"), sym("entry"), [[sym("a"), sym("val")], [sym("k"), sym("i64")]]],
+                xav_a64_csp_fv_entry_body(mode)
+            )
+        ],
+        mid_blks,
+        [
+            [
+                sym("block"),
+                sym("bfast"),
+                None,
+                [
+                    sym("="),
+                    [sym("e0"), sym("val")],
+                    [sym("l.loadx"), [sym("type"), sym("val")], sym("fv"), sym("i0"), [sym("i"), sc], [sym("i"), lo]]
+                ],
+                [sym("jump"), sym("mrg"), sym("e0")]
+            ],
+            [
+                sym("block"),
+                sym("bcold"),
+                None,
+                [sym("attrs"), sym("cold")],
+                [
+                    sym("="),
+                    [sym("kf"), sym("val")],
+                    [sym("l.fix.word"), sym("i1")],
+                    [sym("attr"), sym("tag0"), True]
+                ],
+                [
+                    sym("="),
+                    [sym("e1"), sym("val")],
+                    [sym("call.rt"), [sym("sym"), sym("rt_b_vec_ref")], sym("fv"), sym("kf")]
+                ],
+                [sym("jump"), sym("mrg"), sym("e1")]
+            ],
+            [
+                sym("block"),
+                sym("mrg"),
+                [[sym("ev"), sym("val"), [sym("fix")]]],
+                [sym("attrs"), sym("cold")],
+                [sym("="), [sym("eb"), sym("i64")], [sym("l.val.bits"), sym("ev")]],
+                [
+                    sym("="),
+                    [sym("r"), sym("val")],
+                    [sym("call.rt"), [sym("sym"), sym("rt_b_cons")], sym("a"), sym("a")]
+                ],
+                [sym("="), [sym("sh"), sym("i64")], [sym("l.shl"), sym("eb"), [sym("i"), 3]]],
+                [
+                    sym("="),
+                    [sym("res"), sym("val")],
+                    [sym("l.fix.word"), sym("sh")],
+                    [sym("attr"), sym("tag0"), True]
+                ],
+                [sym("ret"), sym("res")]
+            ]
+        ]
+    )
+    mir_pre = [
+        [sym("lbl"), fname],
+        [sym("stp-pre"), 29, 30, 31, -2],
+        [sym("mov-rr"), 29, 31],
+        [sym("sub-i"), 31, 31, 48],
+        [sym("movz"), 16, 2, 0],
+        [sym("stp-off"), 19, 16, 29, -2],
+        [sym("movz"), 16, 7, 0],
+        [sym("stur-x"), 16, 29, -24],
+        [sym("mov-rr"), 19, 0],
+        [sym("adr-ldr-x"), 2, "xq_fv"]
+    ]
+    mir_mid = ([
+        [sym("stur-x"), 19, 2, 11],
+        [sym("ubfm"), 4, 1, 61, 60],
+        [sym("add-i"), 3, 4, 8],
+        [sym("ldur-x"), 5, 2, 3],
+        [sym("cmp-r-lsl"), 3, 5, 3],
+        [sym("bcond"), "cs", ".Lcold"]
+    ] if al_eq(mode, sym("mir-sturx")) else ([
+        [sym("fmov-dx"), 0, 2],
+        [sym("fmov-xd"), 6, 0],
+        [sym("stur-x"), 19, 6, 11],
+        [sym("ubfm"), 4, 1, 61, 60],
+        [sym("add-i"), 3, 4, 8],
+        [sym("ldur-x"), 5, 2, 3],
+        [sym("cmp-r-lsl"), 3, 5, 3],
+        [sym("bcond"), "cs", ".Lcold"]
+    ] if al_eq(mode, sym("mir-fmov-sturx")) else ([
+        [sym("ubfm"), 6, 2, 0, 63],
+        [sym("stur-x"), 19, 6, 11],
+        [sym("ubfm"), 4, 1, 61, 60],
+        [sym("add-i"), 3, 4, 8],
+        [sym("ldur-x"), 5, 2, 3],
+        [sym("cmp-r-lsl"), 3, 5, 3],
+        [sym("bcond"), "cs", ".Lcold"]
+    ] if al_eq(mode, sym("mir-ubfm")) else ([
+        [sym("eor-bm"), 6, 2, 0, 0],
+        [sym("eor-bm"), 6, 6, 0, 0],
+        [sym("stur-x"), 19, 6, 11],
+        [sym("ubfm"), 4, 1, 61, 60],
+        [sym("add-i"), 3, 4, 8],
+        [sym("ldur-x"), 5, 2, 3],
+        [sym("cmp-r-lsl"), 3, 5, 3],
+        [sym("bcond"), "cs", ".Lcold"]
+    ] if al_eq(mode, sym("mir-eorbm")) else ([
+        [sym("movz"), 7, 1, 0],
+        [sym("mul"), 6, 2, 7],
+        [sym("stur-x"), 19, 6, 11],
+        [sym("ubfm"), 4, 1, 61, 60],
+        [sym("add-i"), 3, 4, 8],
+        [sym("ldur-x"), 5, 2, 3],
+        [sym("cmp-r-lsl"), 3, 5, 3],
+        [sym("bcond"), "cs", ".Lcold"]
+    ] if al_eq(mode, sym("mir-mul")) else ([
+        [sym("fmov-dx"), 0, 2],
+        [sym("v-umov-s"), 6, 0, 0],
+        [sym("stur-x"), 19, 6, 11],
+        [sym("ubfm"), 4, 1, 61, 60],
+        [sym("add-i"), 3, 4, 8],
+        [sym("ldur-x"), 5, 2, 3],
+        [sym("cmp-r-lsl"), 3, 5, 3],
+        [sym("bcond"), "cs", ".Lcold"]
+    ] if al_eq(mode, sym("mir-vumovs")) else ([
+        [sym("fmov-dx"), 0, 2],
+        [sym("stur-d"), 0, 31, 0],
+        [sym("ldur-x"), 6, 31, 0],
+        [sym("stur-x"), 19, 6, 11],
+        [sym("ubfm"), 4, 1, 61, 60],
+        [sym("add-i"), 3, 4, 8],
+        [sym("ldur-x"), 5, 2, 3],
+        [sym("cmp-r-lsl"), 3, 5, 3],
+        [sym("bcond"), "cs", ".Lcold"]
+    ] if al_eq(mode, sym("mir-sturd-sp")) else ([
+        [sym("and-bm"), 6, 1, 0, 0],
+        [sym("adr-lbl"), 7, "xjtbl_fv"],
+        [sym("ldr-rx"), 7, 7, 6, 1],
+        [sym("br"), 7],
+        [sym("lbl"), ".Ljt0"],
+        [sym("b"), ".Ljt_ok"],
+        [sym("lbl"), ".Ljt1"],
+        [sym("stur-x"), 19, 2, 11],
+        [sym("lbl"), ".Ljt_ok"],
+        [sym("ubfm"), 4, 1, 61, 60],
+        [sym("add-i"), 3, 4, 8],
+        [sym("ldur-x"), 5, 2, 3],
+        [sym("cmp-r-lsl"), 3, 5, 3],
+        [sym("bcond"), "cs", ".Lcold"]
+    ] if al_eq(mode, sym("mir-jtbl-slot2")) else ([
+        [sym("mov-rr"), 4, 1],
+        [sym("ubfm"), 3, 1, 61, 60],
+        [sym("ldur-x"), 5, 2, 3],
+        [sym("cmp-r"), 4, 5],
+        [sym("bcond"), "cs", ".Lcold"]
+    ] if al_eq(mode, sym("ok-sc8")) else [
+        [sym("ubfm"), 4, 1, 61, 60],
+        [sym("add-i"), 3, 4, 8],
+        [sym("ldur-x"), 5, 2, 3],
+        [sym("cmp-r-lsl"), 3, 5, 3],
+        [sym("bcond"), "cs", ".Lcold"]
+    ])))))))))
+    jtbls = ([["xjtbl_fv", ".Ljt0", ".Ljt1"]] if al_eq(mode, sym("mir-jtbl-slot2")) else None)
+    mir_post = [
+        [sym("add-i"), 16, 2, lo],
+        [sym("ldr-rx"), 0, 16, 4, (1 if al_eq(mode, sym("ok-sc8")) else 0)],
+        [sym("b"), ".Lmrg"],
+        [sym("lbl"), ".Lcold"],
+        [sym("mov-rr"), 0, 2],
+        [sym("mov-rr"), 1, 3],
+        [sym("bl"), "rt_b_vec_ref"],
+        [sym("lbl"), ".Lmrg"],
+        [sym("stur-x"), 0, 29, -32],
+        [sym("mov-rr"), 0, 19],
+        [sym("mov-rr"), 1, 19],
+        [sym("bl"), "rt_b_cons"],
+        [sym("ldur-x"), 0, 29, -32],
+        [sym("ubfm"), 0, 0, 61, 60],
+        [sym("ldur-x"), 19, 29, -16],
+        [sym("mov-rr"), 31, 29],
+        [sym("ldp-post"), 29, 30, 31, 2],
+        [sym("ret")]
+    ]
+    insts = append(mir_pre, append(mir_mid, mir_post))
+    d = al_wrap((xav_list_len(mir_mid) - 5))
+    c1 = al_wrap((21 + d))
+    c2 = al_wrap((26 + d))
+    eb_i = (1 if (al_eq(mode, sym("air-lstore")) or
+        al_eq(mode, sym("air-escape")) or
+        al_eq(mode, sym("diff-vec"))) else 0)
+    b0 = (2 if al_eq(mode, sym("two-pred")) else 1)
+    im = (
+        [
+            sym("imap"),
+            [sym("fn"), fname],
+            [0, 0, sym("main"), 8, 10],
+            [0, 1, sym("main"), 10, 11],
+            [0, 2, sym("main"), 11, 12],
+            [0, 3, sym("main"), 12, 13],
+            [0, 4, sym("main"), 13, 14],
+            [0, 5, sym("main"), 14, 15],
+            [1, 0, sym("main"), 15, 17],
+            [1, 1, sym("main"), 17, 18],
+            [2, 0, sym("main"), 18, 19],
+            [2, 1, sym("main"), 19, 22],
+            [2, 2, sym("main"), 22, 22],
+            [3, 0, sym("main"), 22, 23],
+            [3, 1, sym("main"), 23, 28],
+            [3, 2, sym("main"), 28, 29],
+            [3, 3, sym("main"), 29, 29],
+            [3, 4, sym("main"), 29, 33]
+        ]
+        if al_eq(mode, sym("ok-sc8"))
+        else append(
+            [sym("imap"), [sym("fn"), fname], [0, 0, sym("main"), 8, al_wrap((10 + d))]],
+            ([[0, 1, sym("main"), al_wrap((10 + d)), al_wrap((10 + d))]] if al_num_eq(eb_i, 1) else None),
+            [
+                [0, al_wrap((1 + eb_i)), sym("main"), al_wrap((10 + d)), al_wrap((11 + d))],
+                [0, al_wrap((2 + eb_i)), sym("main"), al_wrap((11 + d)), al_wrap((12 + d))],
+                [0, al_wrap((3 + eb_i)), sym("main"), al_wrap((12 + d)), al_wrap((13 + d))],
+                [0, al_wrap((4 + eb_i)), sym("main"), al_wrap((13 + d)), al_wrap((13 + d))],
+                [0, al_wrap((5 + eb_i)), sym("main"), al_wrap((13 + d)), al_wrap((14 + d))],
+                [0, al_wrap((6 + eb_i)), sym("main"), al_wrap((14 + d)), al_wrap((15 + d))]
+            ],
+            (
+                [[1, 0, sym("main"), al_wrap((15 + d)), al_wrap((15 + d))]]
+                if al_eq(mode, sym("two-pred"))
+                else None
+            ),
+            [
+                [b0, 0, sym("main"), al_wrap((15 + d)), al_wrap((17 + d))],
+                [b0, 1, sym("main"), al_wrap((17 + d)), al_wrap((18 + d))],
+                [al_wrap((b0 + 1)), 0, sym("main"), al_wrap((18 + d)), al_wrap((19 + d))],
+                [al_wrap((b0 + 1)), 1, sym("main"), al_wrap((19 + d)), al_wrap((22 + d))],
+                [al_wrap((b0 + 1)), 2, sym("main"), al_wrap((22 + d)), al_wrap((22 + d))],
+                [al_wrap((b0 + 2)), 0, sym("main"), al_wrap((22 + d)), al_wrap((23 + d))],
+                [al_wrap((b0 + 2)), 1, sym("main"), al_wrap((23 + d)), al_wrap((28 + d))],
+                [al_wrap((b0 + 2)), 2, sym("main"), al_wrap((28 + d)), al_wrap((29 + d))],
+                [al_wrap((b0 + 2)), 3, sym("main"), al_wrap((29 + d)), al_wrap((29 + d))],
+                [al_wrap((b0 + 2)), 4, sym("main"), al_wrap((29 + d)), al_wrap((33 + d))]
+            ]
+        )
+    )
+    main_mir = [
+        fname,
+        2,
+        48,
+        True,
+        insts,
+        jtbls,
+        [
+            sym("ev"),
+            1,
+            [
+                sym("csp-v1"),
+                2,
+                7,
+                im,
+                [
+                    sym("def"),
+                    ["a", [[sym("main"), -2, 0]], "x19"],
+                    ["k", [[sym("main"), -2, 0]], "x1"],
+                    ["fv", [[sym("main"), 9, 0]], "x2"],
+                    ["i0", [[sym("main"), al_wrap((10 + d)), 0]], "x4"],
+                    ["i1", [[sym("main"), al_wrap((11 + d)), 0]], "x3"],
+                    ["ln", [[sym("main"), al_wrap((12 + d)), 0]], "x5"],
+                    ["e0", [[sym("main"), al_wrap((16 + d)), 0]], "x0"],
+                    ["kf", [[sym("main"), -1, 0]], "=i1"],
+                    ["e1", [[sym("main"), c1, 0]], "x0"],
+                    ["ev", [[sym("main"), -2, 0]], "x0"],
+                    ["eb", [[sym("main"), -1, 0]], "=ev"],
+                    ["r", [[sym("main"), c2, 0]], "x0"],
+                    ["sh", [[sym("main"), al_wrap((28 + d)), 0]], "x0"],
+                    ["res", [[sym("main"), -1, 0]], "=sh"]
+                ],
+                [sym("use")],
+                [
+                    sym("calls"),
+                    [c1, [sym("air"), al_wrap((b0 + 1)), 1, sym("main")], 1],
+                    [c2, [sym("air"), al_wrap((b0 + 2)), 1, sym("main")], 1]
+                ],
+                [sym("site"), c1, [sym("plan")]],
+                [sym("site"), c2, [sym("plan"), ["x0", sym("raw"), -32]]]
+            ],
+            [sym("air-fn"), fname],
+            [
+                sym("tier2-v1"),
+                [sym("sig"), [sym("params"), sym("val"), sym("i64")], [sym("rets"), sym("val")], sym("legacy")],
+                [sym("layout"), [0, sym("val"), sym("gpr"), 0], [1, sym("i64"), sym("gpr"), 1]],
+                0,
+                0,
+                [sym("entry-copy"), 0, 0],
+                [sym("calls")]
+            ]
+        ]
+    ]
+    return [
+        sym("xa-air-a64-mir-dump-v2"),
+        "a64-fixvec",
+        None,
+        append([sym("air-module"), sym("m")], append(datas, append(extra_air, [air_fn]))),
+        (
+            cons(main_mir, extra_mir)
+            if al_eq(mode, sym("mir-x29-hi-pos"))
+            else append(extra_mir, [main_mir])
+        )
+    ]
+
+# Positive A-CSP fixtures (slot-scoped constant edge-rename, empty-range `tj`-clamped watches, and immutable fixvec loads).
 # local
 def xav_a64_csp_pos_r1074_cases() -> list[Any]:
     return [
@@ -4803,10 +6776,15 @@ def xav_a64_csp_pos_r1074_cases() -> list[Any]:
             "a64-csp-pos-r1074-empty-use-tj-clamp",
             None,
             xav_a64_csp_r1074_tj_clamp_dump("xfn_r1074tjp", None)
-        ]
+        ],
+        ["a64-csp-pos-fixvec-diamond", None, xav_a64_csp_fixvec_dump("xfn_fvp1", sym("ok"))],
+        ["a64-csp-pos-fixvec-loadx-sc8", None, xav_a64_csp_fixvec_dump("xfn_fvp2", sym("ok-sc8"))],
+        ["a64-csp-pos-fixvec-dead-getter", None, xav_a64_csp_fixvec_dump("xfn_fvp3", sym("ok-dead-get"))],
+        ["a64-csp-pos-fixvec-load-elem0", None, xav_a64_csp_fixvec_ld_dump("xfn_fvp4", 11)],
+        ["a64-csp-pos-fixvec-load-elem3", None, xav_a64_csp_fixvec_ld_dump("xfn_fvp5", 35)]
     ]
 
-# Negative A-CSP fixtures for R1074 (val-in-raw-slot still stale and clobbered value before `tj`-clamped watch).
+# Negative A-CSP fixtures (val-in-raw-slot, clobbered `tj`-clamped watch, and fixvec mutability/guard/alignment pins).
 # local
 def xav_a64_csp_neg_r1074_cases() -> list[Any]:
     return [
@@ -4821,6 +6799,270 @@ def xav_a64_csp_neg_r1074_cases() -> list[Any]:
             None,
             xav_a64_csp_r1074_tj_clamp_dump("xfn_r1074tjn", True),
             "no longer held anywhere"
+        ],
+        [
+            "a64-csp-neg-fixvec-mixed-data",
+            None,
+            xav_a64_csp_fixvec_dump("xfn_fvn1", sym("mix")),
+            "x0 read after a safepoint left it stale"
+        ],
+        [
+            "a64-csp-neg-fixvec-unguarded-loadx",
+            None,
+            xav_a64_csp_fixvec_dump("xfn_fvn2", sym("bad-off")),
+            "x0 read after a safepoint left it stale"
+        ],
+        [
+            "a64-csp-neg-fixvec-air-lstore",
+            None,
+            xav_a64_csp_fixvec_dump("xfn_fvn3", sym("air-lstore")),
+            "x0 read after a safepoint left it stale"
+        ],
+        [
+            "a64-csp-neg-fixvec-air-escape",
+            None,
+            xav_a64_csp_fixvec_dump("xfn_fvn4", sym("air-escape")),
+            "x0 read after a safepoint left it stale"
+        ],
+        [
+            "a64-csp-neg-fixvec-mir-sturx",
+            None,
+            xav_a64_csp_fixvec_dump("xfn_fvn5", sym("mir-sturx")),
+            "forbidden store through immutable static quote pointer x2"
+        ],
+        [
+            "a64-csp-neg-fixvec-mir-fmov-sturx",
+            None,
+            xav_a64_csp_fixvec_dump("xfn_fvn6", sym("mir-fmov-sturx")),
+            "forbidden store through immutable static quote pointer x6"
+        ],
+        [
+            "a64-csp-neg-fixvec-mir-ubfm",
+            None,
+            xav_a64_csp_fixvec_dump("xfn_fvn16", sym("mir-ubfm")),
+            "forbidden store through immutable static quote pointer x6"
+        ],
+        [
+            "a64-csp-neg-fixvec-mir-eorbm",
+            None,
+            xav_a64_csp_fixvec_dump("xfn_fvn17", sym("mir-eorbm")),
+            "forbidden store through immutable static quote pointer x6"
+        ],
+        [
+            "a64-csp-neg-fixvec-mir-mul",
+            None,
+            xav_a64_csp_fixvec_dump("xfn_fvn18", sym("mir-mul")),
+            "forbidden store through immutable static quote pointer x6"
+        ],
+        [
+            "a64-csp-neg-fixvec-mir-vumovs",
+            None,
+            xav_a64_csp_fixvec_dump("xfn_fvn19", sym("mir-vumovs")),
+            "forbidden store through immutable static quote pointer x6"
+        ],
+        [
+            "a64-csp-neg-fixvec-mir-sturd-sp",
+            None,
+            xav_a64_csp_fixvec_dump("xfn_fvn20", sym("mir-sturd-sp")),
+            "forbidden store through immutable static quote pointer x6"
+        ],
+        [
+            "a64-csp-neg-fixvec-mir-sturd-sp-leak",
+            None,
+            xav_a64_csp_fixvec_dump("xfn_fvn21", sym("mir-sturd-sp-leak")),
+            "x0 read after a safepoint left it stale"
+        ],
+        [
+            "a64-csp-neg-fixvec-jtbl-slot2",
+            None,
+            xav_a64_csp_fixvec_dump("xfn_fvn22", sym("mir-jtbl-slot2")),
+            "forbidden store through immutable static quote pointer x2"
+        ],
+        [
+            "a64-csp-neg-fixvec-mir-jtbl-leak-slot2",
+            None,
+            xav_a64_csp_fixvec_dump("xfn_fvn23", sym("mir-jtbl-leak2")),
+            "x0 read after a safepoint left it stale"
+        ],
+        [
+            "a64-csp-neg-fixvec-mir-leak-call",
+            None,
+            xav_a64_csp_fixvec_dump("xfn_fvn7", sym("mir-leak")),
+            "x0 read after a safepoint left it stale"
+        ],
+        [
+            "a64-csp-neg-fixvec-dup-data",
+            None,
+            xav_a64_csp_fixvec_dump("xfn_fvn8", sym("dup-data")),
+            "x0 read after a safepoint left it stale"
+        ],
+        [
+            "a64-csp-neg-fixvec-diff-vec-guard",
+            None,
+            xav_a64_csp_fixvec_dump("xfn_fvn9", sym("diff-vec")),
+            "x0 read after a safepoint left it stale"
+        ],
+        [
+            "a64-csp-neg-fixvec-two-pred-guard",
+            None,
+            xav_a64_csp_fixvec_dump("xfn_fvn10", sym("two-pred")),
+            "x0 read after a safepoint left it stale"
+        ],
+        [
+            "a64-csp-neg-fixvec-loadx-unaligned",
+            None,
+            xav_a64_csp_fixvec_dump("xfn_fvn11", sym("unalign-x")),
+            "x0 read after a safepoint left it stale"
+        ],
+        [
+            "a64-csp-neg-fixvec-loadx-nonfix-idx",
+            None,
+            xav_a64_csp_fixvec_dump("xfn_fvn12", sym("nonfix-idx")),
+            "x0 read after a safepoint left it stale"
+        ],
+        [
+            "a64-csp-neg-fixvec-load-oob",
+            None,
+            xav_a64_csp_fixvec_ld_dump("xfn_fvn13", 43),
+            "val ev live across a cold safepoint is in no root register or GC slot"
+        ],
+        [
+            "a64-csp-neg-fixvec-load-unaligned",
+            None,
+            xav_a64_csp_fixvec_ld_dump("xfn_fvn14", 15),
+            "val ev live across a cold safepoint is in no root register or GC slot"
+        ],
+        [
+            "a64-csp-neg-fixvec-mir-nonx29-store",
+            None,
+            xav_a64_csp_fixvec_dump("xfn_fvn24", sym("mir-nonx29-store")),
+            "x0 read after a safepoint left it stale"
+        ],
+        [
+            "a64-csp-neg-fixvec-mir-cs-x19-leak",
+            None,
+            xav_a64_csp_fixvec_dump("xfn_fvn25", sym("mir-cs-x19-leak")),
+            "x0 read after a safepoint left it stale"
+        ],
+        [
+            "a64-csp-neg-fixvec-mir-cs-v8-leak",
+            None,
+            xav_a64_csp_fixvec_dump("xfn_fvn26", sym("mir-cs-v8-leak")),
+            "x0 read after a safepoint left it stale"
+        ],
+        [
+            "a64-csp-neg-fixvec-mir-fp-src-taint",
+            None,
+            xav_a64_csp_fixvec_dump("xfn_fvn27", sym("mir-fp-src-taint")),
+            "x0 read after a safepoint left it stale"
+        ],
+        [
+            "a64-csp-neg-fixvec-mir-x29-hi-pos",
+            None,
+            xav_a64_csp_fixvec_dump("xfn_fvn28", sym("mir-x29-hi-pos")),
+            "x0 read after a safepoint left it stale"
+        ],
+        [
+            "a64-csp-neg-fixvec-air-chain20-exhaust",
+            None,
+            xav_a64_csp_fixvec_dump("xfn_fvn29", sym("air-chain20")),
+            "x0 read after a safepoint left it stale"
+        ],
+        [
+            "a64-csp-neg-fixvec-gc-strict-esc",
+            None,
+            xav_a64_r703_fxv_gc_esc_dump("xfn_fvn30"),
+            "R1 violation: raw unboxed value in callee-saved GC root reg x19"
+        ],
+        [
+            "a64-csp-neg-fixvec-mir-v16-bl-leak",
+            None,
+            xav_a64_csp_fixvec_dump("xfn_fvn31", sym("mir-v16-bl-leak")),
+            "x0 read after a safepoint left it stale"
+        ],
+        [
+            "a64-csp-neg-fixvec-mir-v20-tailb-leak",
+            None,
+            xav_a64_csp_fixvec_dump("xfn_fvn32", sym("mir-v20-tailb-leak")),
+            "x0 read after a safepoint left it stale"
+        ],
+        [
+            "a64-csp-neg-fixvec-mir-postcall-sp-leak",
+            None,
+            xav_a64_csp_fixvec_dump("xfn_fvn33", sym("mir-postcall-sp-leak")),
+            "x0 read after a safepoint left it stale"
+        ],
+        [
+            "a64-csp-neg-fixvec-mir-ret-escape",
+            None,
+            xav_a64_csp_fixvec_dump("xfn_fvn34", sym("mir-ret-escape")),
+            "x0 read after a safepoint left it stale"
+        ],
+        [
+            "a64-csp-neg-xq-x29-sp-reload",
+            None,
+            xav_a64_csp_t_dump("xfn_xq_29sp", 0, [
+                [sym("lbl"), "xfn_xq_29sp"],
+                [sym("stp-pre"), 29, 30, 31, -2],
+                [sym("mov-rr"), 29, 31],
+                [sym("sub-i"), 31, 31, 32],
+                [sym("adr-ldr-x"), 16, "xq_s"],
+                [sym("stur-x"), 16, 29, -32],
+                [sym("movz"), 16, 7, 0],
+                [sym("ldur-x"), 10, 31, 0],
+                [sym("stur-x"), 0, 10, 11],
+                [sym("mov-rr"), 31, 29],
+                [sym("ldp-post"), 29, 30, 31, 2],
+                [sym("ret")]
+            ]),
+            "forbidden store through immutable static quote pointer x10"
+        ],
+        [
+            "a64-csp-neg-xq-postcall-sp-reload",
+            None,
+            xav_a64_csp_t_dump("xfn_xq_pcsp", 0, [
+                [sym("lbl"), "xfn_xq_pcsp"],
+                [sym("stp-pre"), 29, 30, 31, -2],
+                [sym("mov-rr"), 29, 31],
+                [sym("sub-i"), 31, 31, 32],
+                [sym("adr-ldr-x"), 16, "xq_s"],
+                [sym("stur-x"), 16, 29, -32],
+                [sym("movz"), 16, 7, 0],
+                [sym("movz"), 0, 7, 0],
+                [sym("movz"), 1, 7, 0],
+                [sym("bl"), "rt_b_cons"],
+                [sym("ldur-x"), 10, 31, 0],
+                [sym("stur-x"), 0, 10, 11],
+                [sym("mov-rr"), 31, 29],
+                [sym("ldp-post"), 29, 30, 31, 2],
+                [sym("ret")]
+            ]),
+            "forbidden store through immutable static quote pointer x10"
+        ],
+        [
+            "a64-csp-neg-xq-sp-store-x29-reload",
+            None,
+            xav_a64_csp_t_dump("xfn_xq_sp29", 0, [
+                [sym("lbl"), "xfn_xq_sp29"],
+                [sym("stp-pre"), 29, 30, 31, -2],
+                [sym("mov-rr"), 29, 31],
+                [sym("sub-i"), 31, 31, 32],
+                [sym("adr-ldr-x"), 16, "xq_s"],
+                [sym("stur-x"), 16, 31, 0],
+                [sym("movz"), 16, 7, 0],
+                [sym("ldur-x"), 10, 29, -32],
+                [sym("stur-x"), 0, 10, 11],
+                [sym("mov-rr"), 31, 29],
+                [sym("ldp-post"), 29, 30, 31, 2],
+                [sym("ret")]
+            ]),
+            "forbidden store through immutable static quote pointer x10"
+        ],
+        [
+            "a64-csp-neg-fixvec-load-hdr",
+            None,
+            xav_a64_csp_fixvec_ld_dump("xfn_fvn15", 3),
+            "val ev live across a cold safepoint is in no root register or GC slot"
         ]
     ]
 
@@ -6622,6 +8864,11 @@ def xav_a64_csp_simd_vmov_src() -> str:
 def xav_a64_csp_sw_lanes_src() -> str:
     return ("(def- lanes-ok? ((v i64-vec) (i i64) (n i64) (acc i64)) -> bool\n" + "  (if (fx>= i n)\n" + "    (fx= (fxand acc -4294967296) 0)\n" + "    (let ((x0 (i64-vec-ref v i)) (x1 (i64-vec-ref v (fx+ i 1)))\n" + "          (x2 (i64-vec-ref v (fx+ i 2))) (x3 (i64-vec-ref v (fx+ i 3))))\n" + "      (if (and (fixnump x0) (fixnump x1) (fixnump x2) (fixnump x3))\n" + "        (lanes-ok? v (fx+ i 4) n (fxor acc (fxor (fxor x0 x1) (fxor x2 x3))))\n" + "        nil))))\n" + "(def check-lanes-a ((v i64-vec) (dim i64)) -> i64 (if (lanes-ok? v 0 (fx* dim 32) 0) 1 0))\n" + "(def check-lanes-b ((v i64-vec) (dim i64)) -> i64 (if (lanes-ok? v 0 (fx* dim 32) 0) 2 0))\n" + "(def main () -> i64 (let ((v (i64-vec-make 64 7))) (fx+ (check-lanes-a v 2) (check-lanes-b v 2))))\n" + "(main)\n")
 
+# Kernel exercising a real `case` jump table (`xjtbl_*`) combined with a quoted `#(...)` fixnum vector under [A-CSP].
+# local
+def xav_a64_csp_jtbl_fixvec_src() -> str:
+    return ("(def- lut () '#(11 23 37 53 71 89 101 127))\n" + "(def dispatch ((k i64) (i i64)) -> i64\n" + "  (let ((v (lut)))\n" + "    (case k\n" + "      (0 (fx+ (vec-ref v i) 1))\n" + "      (1 (fx+ (vec-ref v (fxand (fx+ i 1) 7)) 2))\n" + "      (2 (fx+ (vec-ref v (fxand (fx+ i 2) 7)) 3))\n" + "      (3 (fx+ (vec-ref v (fxand (fx+ i 3) 7)) 5))\n" + "      (4 (fx+ (vec-ref v (fxand (fx+ i 4) 7)) 7))\n" + "      (5 (fx+ (vec-ref v (fxand (fx+ i 5) 7)) 11))\n" + "      (else (vec-ref v (fxand i 7))))))\n" + "(def main () -> i64 (fx+ (dispatch 0 1) (dispatch 4 2)))\n" + "(main)\n")
+
 # Real-dump csp fixtures: `(pos negs strict-negs)` built from compiled `-v2` dumps, or a diagnostic string.
 # !caps: (!fs !exec !try)
 def xav_a64_csp_real_cases(comp: str, td: str) -> Any:
@@ -6632,6 +8879,7 @@ def xav_a64_csp_real_cases(comp: str, td: str) -> Any:
     fe = xav_a64_csp_real_dump(comp, td, "a64_csp_fused_sel", xav_a64_csp_fused_sel_chain_src(), True)
     ff = xav_a64_csp_real_dump(comp, td, "a64_csp_simd_vmov", xav_a64_csp_simd_vmov_src(), True)
     fg = xav_a64_csp_real_dump(comp, td, "a64_csp_sw_lanes", xav_a64_csp_sw_lanes_src(), True)
+    fh = xav_a64_csp_real_dump(comp, td, "a64_csp_jtbl_fv", xav_a64_csp_jtbl_fixvec_src(), True)
     if stringp(fa):
         return fa
     elif stringp(fb):
@@ -6646,6 +8894,8 @@ def xav_a64_csp_real_cases(comp: str, td: str) -> Any:
         return ff
     elif stringp(fg):
         return fg
+    elif stringp(fh):
+        return fh
     else:
         pick = xav_a64_csp_pick_site(nth(4, fa), 0)
         pfar = xav_a64_csp_pick_far(nth(4, fb), 0)
@@ -6666,7 +8916,10 @@ def xav_a64_csp_real_cases(comp: str, td: str) -> Any:
                                 ["a64-csp-real-fused-sel-chain-o2", None, fe],
                                 cons(
                                     ["a64-csp-real-simd-vmov-o2", None, ff],
-                                    cons(["a64-csp-real-sw-lanes-o2", None, fg], nth(0, far))
+                                    cons(
+                                        ["a64-csp-real-sw-lanes-o2", None, fg],
+                                        cons(["a64-csp-real-jtbl-fixvec-o2", None, fh], nth(0, far))
+                                    )
                                 )
                             )
                         )

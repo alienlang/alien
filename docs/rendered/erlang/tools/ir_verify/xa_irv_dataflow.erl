@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 186 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 185 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xav_fp_base_ea/4, xav_fp_mask/1, xav_fp_mask_loop/3, xav_fpm_del_reg/2, xav_fpm_del_mask_loop/3, xav_fpm_del_mask/2, xav_fpm_taint_mask/3, xav_fpm_tc_prov/2, xav_fpm_tc_kind/2, xav_tc_canon/1, xav_tc_canon_fpm/2, xav_fpm_drop_catch_facts/1, xav_tc_prov_add/2, xav_tc_join/2, xav_tc_any_p/3, xav_fpm_tc_taint_mask/3, xav_tc_clean_p/2, xav_tc_load_taint/3, xav_tc_gs_load_prov/2, xav_tc_gs_stack_load_p/2, xav_fpm_add_off/2, xav_step_fpm_core/6, xav_step_fpm/6, xav_fpm_catch_changed/1, xav_fpm_catch_changed_loop/2, xav_fpm_us/1, xav_fpm_us_put/2, xav_fpm_bare_p/1, xav_fpm_nz/1, xav_fpm_nz_put/2, xav_fpm_hp/1, xav_fpm_hp_put/2, xav_hp_join/2, xav_amir_hp_r12_ok_p/3, xav_amir_hp_step/6, xav_amir_hp_step_call/3, xav_amir_hp_prove_edge/6, xav_amir_mark_hp_edges/5, xav_us_add/4, xav_us_sub/4, xav_us_cut/3, xav_us_hit_p/3, xav_us_first_hit/3, xav_us_drop_below/2, xav_us_union/2, xav_fpm_merge/2, xav_fpm_eq_p/2, xav_flag_set/2, xav_flag_clr/2, xav_vk_get/2, xav_vk_set/3, xav_vk_rank/1, xav_vk_join1/2, xav_vk_join/2, xav_inst_rw_masks/1, xav_first_bit_loop/2, xav_a64_first_bit/2, xav_is_gc_slot_p/3, xav_align_down_8/1, xav_taint_gc_loop/3, xav_taint_store_loop/5, xav_taint_store_range/3, xav_uninit_range_loop/4, xav_frame_load_kind/4, xav_hi/1, xav_hi_set/2, xav_vsib_width/1, xav_mem_access_info/1, xav_static_data_tag_p/3, xav_rrip_nonfx_lbl_p/1, xav_rt_nonfx_ret_p/1, xav_update_vkind/13, xav_imm_mov_p/3, xav_imul_imm_kind/1, xav_gpr_write_superset/1, xav_vid_kill_mask/4, xav_vid_sim_loop/5, xav_vid_match_mask_loop/5, xav_eq_identity/0, xav_eq_to_vids/3, xav_eq_canon/4, xav_eq_meet_loop/5, xav_eq_meet/2, xav_impl_kill/3, xav_impl_add/4, xav_impl_get/2, xav_impl_meet/3, xav_impl_idiom_w/4, xav_slot_eq_match_list/2, xav_eqi_sim_loop/8, xav_slot_eq_sim/5, xav_eqi_identity/0, xav_eqi_meet/2, xav_eqi_transfer/4, xav_impl_guard_edge/6, xav_eq_addr_blks/5, xav_eq_has_fx_test_p/3, xav_eq_prop/5, xav_eq_wl/12, xav_eq_seed_roots/2, xav_amir_copy_eq/9, xav_fx_slot_skip_p/2, xav_fx_guard_pre_jcc/3, xav_fx_guard_slot/3, xav_fx_flag_slot_edge/5, xav_fx_guard_edge/6, xav_zero_guard_skip_xmm/3, xav_zero_guard_edge/6, xav_nonnil_guard_edge/5, xav_a64_sclo_mark_p/1, xav_a64_xstr_base_len/1, xav_a64_xstr_pay_rem/1, xav_a64_ro_mark_p/1, xav_a64_xstr_step_add/3, xav_a64_ro_load_bounded_p/3, xav_a64_ro_load_ok_p/4, xav_a64_ro_sa_load_ok_p/2, xav_a64_ubnd_alu_val/3, xav_a64_hp_pre_merge/2, xav_a64_hp_pre_step/6, xav_a64_consts_inval_cset/2, xav_a64_build_xstr_lens/3, xav_a64_gc_add_fixvecs/3, xav_a64_sa_step_ro_ubnd/6, xav_a64_sa_refine_ro_ubnd/5, xav_a64_sa_spoff_store/12, xav_a64_sa_prune_order/8, xav_a64_sa_imm_before/4, xav_a64_sa_sum_used8/1, xav_a64_sa_sum_eq_p/2, xav_a64_sa_sum_zero_p/1, xav_a64_sa_fp_bfs/4, xav_a64_sa_wl_enq/4, xav_a64_mv_flags_active_p/5, xav_a64_word_bit_overlap_p/4, xav_a64_load_width/1, xav_a64_load_off/1, xav_a64_code_lbl_mark/0, xav_a64_crec_field_ok_p/3, xav_a64_crec_store_ok_p/3, xav_a64_catch_top_src_ok_p/2, xav_a64_crec_install_src_p/2]).
 
@@ -3957,17 +3957,24 @@ xav_a64_ubnd_alu_val(Op, Ins, Sub0) ->
             true -> al_wrap((1 bsl (al_wrap((64 - Immr_1)) band 63)));
             false -> case ((Imms_1 >= Immr_1) andalso (al_wrap((Imms_1 - Immr_1)) =< 30)) of
                 true -> al_wrap((1 bsl (al_wrap((al_wrap((Imms_1 - Immr_1)) + 1)) band 63)));
-                false -> case ((Sub > 0) andalso
-                    (Immr_1 =:= al_wrap((Imms_1 + 1))) andalso
-                    (Immr_1 >= 34) andalso
-                    (Immr_1 =< 63)) of
-                    true -> Sh = al_wrap((64 - Immr_1)),
-                    Mx = al_wrap((Sub - 1)),
-                    case (Mx =< (2147483646 bsr (Sh band 63))) of
-                        true -> (2147483648 bor al_wrap((al_wrap((Mx bsl (Sh band 63))) + 1)));
+                false -> case ((Immr_1 > 0) andalso
+                    (Immr_1 < 64) andalso
+                    (Imms_1 >= 0) andalso
+                    (Imms_1 < Immr_1) andalso
+                    (al_wrap((al_wrap((64 - Immr_1)) + al_wrap((Imms_1 + 1)))) =< 31)) of
+                    true -> al_wrap((al_wrap((al_wrap((al_wrap((1 bsl (al_wrap((Imms_1 + 1)) band 63))) - 1)) bsl (al_wrap((64 - Immr_1)) band 63))) + 1));
+                    false -> case ((Sub > 0) andalso
+                        (Immr_1 =:= al_wrap((Imms_1 + 1))) andalso
+                        (Immr_1 >= 34) andalso
+                        (Immr_1 =< 63)) of
+                        true -> Sh = al_wrap((64 - Immr_1)),
+                        Mx = al_wrap((Sub - 1)),
+                        case (Mx =< (2147483646 bsr (Sh band 63))) of
+                            true -> (2147483648 bor al_wrap((al_wrap((Mx bsl (Sh band 63))) + 1)));
+                            false -> 0
+                        end;
                         false -> 0
-                    end;
-                    false -> 0
+                    end
                 end
             end
         end;
@@ -4426,52 +4433,35 @@ xav_a64_build_xstr_lens(MirFns, Lmod, RoSet) ->
             end
     end.
 
-%% True when every element of vector `v[i..n)` is a fixnum (`fixnump`).
+%% Collect `air-fn-map` from verified AIR-L module items `xs`.
 % local
-% -spec xav_a64_fixvec_elems_ok_p(list(), integer(), integer()) -> boolean().
-xav_a64_fixvec_elems_ok_p(V, I, N) ->
-    case (I >= N) of
-        true -> true;
-        false -> case (not al_truthy(fixnump(al_at(V, I)))) of
-            true -> nil;
-            false -> xav_a64_fixvec_elems_ok_p(V, al_wrap((I + 1)), N)
-        end
-    end.
-
-%% Collect `(values fixvec-data-names air-fn-map)` from verified AIR-L module items `xs`.
-% local
-% -spec xav_a64_lmod_fixvecs(any(), xai_str_set(), map()) -> {xai_str_set(), map()}.
-xav_a64_lmod_fixvecs(Xs, Fv, Fmap) ->
+% -spec xav_a64_lmod_fmap(any(), map()) -> map().
+xav_a64_lmod_fmap(Xs, Fmap) ->
     case (not (is_list(Xs) andalso Xs =/= [])) of
-        true -> {values, Fv, Fmap};
+        true -> Fmap;
         false ->
             It = al_car(Xs),
-            case (is_list(It) andalso It =/= []) of
-                true ->
-                    Tag = xav_air_id(al_car(It)),
-                    case ((Tag =:= "data") andalso
-                        (xav_list_len(It) >= 4) andalso
-                        (xav_air_id(al_nth(2, It)) =:= "vec") andalso
-                        al_vecp(al_nth(3, It)) andalso
-                        al_truthy(xav_a64_fixvec_elems_ok_p(al_nth(3, It), 0, al_len(al_nth(3, It))))) of
-                        true -> xav_a64_lmod_fixvecs(al_cdr(Xs), al_put(Fv, xav_air_id(al_nth(1, It)), true), Fmap);
-                        false -> case ((Tag =:= "func") andalso (xav_list_len(It) >= 5)) of
-                            true -> xav_a64_lmod_fixvecs(al_cdr(Xs), Fv, al_put(Fmap, xav_air_id(al_nth(1, It)), It));
-                            false -> xav_a64_lmod_fixvecs(al_cdr(Xs), Fv, Fmap)
-                        end
-                    end;
-                false -> xav_a64_lmod_fixvecs(al_cdr(Xs), Fv, Fmap)
-            end
+            xav_a64_lmod_fmap(
+                al_cdr(Xs),
+                case ((is_list(It) andalso It =/= []) andalso
+                    (xav_air_id(al_car(It)) =:= "func") andalso
+                    (xav_list_len(It) >= 5)) of
+                    true -> al_put(Fmap, xav_air_id(al_nth(1, It)), It);
+                    false -> Fmap
+                end
+            )
     end.
 
-%% True when `insts` contains any `(adr-ldr-x _ "xq_*")` literal load.
+%% True when `insts` contains any `(adr-ldr-x/adr-lbl/adr-lbl-add _ "xq_*")` literal reference.
 % local
 % -spec xav_a64_insts_has_xq_p(list()) -> boolean().
 xav_a64_insts_has_xq_p(Insts) ->
     case (Insts =:= nil orelse Insts =:= []) of
         true -> nil;
         false -> case (al_pairp(al_car(Insts)) andalso
-            (al_car(al_car(Insts)) =:= 'adr-ldr-x') andalso
+            ((al_car(al_car(Insts)) =:= 'adr-ldr-x') orelse
+                (al_car(al_car(Insts)) =:= 'adr-lbl') orelse
+                (al_car(al_car(Insts)) =:= 'adr-lbl-add')) andalso
             is_list(xav_i2(al_car(Insts))) andalso
             al_truthy(xav_amir_user_ns_p(xav_i2(al_car(Insts)), "xq_"))) of
             true -> true;
@@ -4603,7 +4593,7 @@ xav_a64_fxv_loop(Fents, Fv, Fmap, Acc) ->
             end
     end.
 
-%% Merge verified all-fixnum quote vector labels (bit 8 = `256`) into `lf` from `lmod` + `-v2` `imap` (no-op without `lmod`).
+%% Merge verified-immutable all-fixnum quote vector labels (bit 8 = `256`) into `lf` from `lmod` + `-v2` `imap`.
 % -spec xav_a64_gc_add_fixvecs(list(), any(), xai_str_int_map()) -> xai_str_int_map().
 xav_a64_gc_add_fixvecs(MirFns, Lmod, Lf) ->
     case ((Lmod =:= nil orelse Lmod =:= []) orelse
@@ -4611,14 +4601,15 @@ xav_a64_gc_add_fixvecs(MirFns, Lmod, Lf) ->
         (not al_pairp(al_cdr(Lmod)))) of
         true -> Lf;
         false ->
-            {values, Fv, Fmap} = xav_a64_lmod_fixvecs(al_cdr(al_cdr(Lmod)), #{}, #{}),
-            case (al_len(Fv) =:= 0) of
+            Safe = xav_a64_csp_fix_vecs_gc(Lmod, MirFns),
+            case (al_len(Safe) =:= 0) of
                 true -> Lf;
                 false ->
-                    Found = xav_a64_fxv_loop(MirFns, Fv, Fmap, #{}),
-                    al_map_fold(fun(M, K, V) -> case (V =:= 256) of
-        true -> al_put(M, K, (al_map_get_or(M, K, 0) bor 256));
-        false -> M
+                    Fv1 = al_map_fold(fun(M, K, _V) -> al_put(M, K, true) end, #{}, Safe),
+                    Found = xav_a64_fxv_loop(MirFns, Fv1, xav_a64_lmod_fmap(al_cdr(al_cdr(Lmod)), #{}), #{}),
+                    al_map_fold(fun(M_1, K_1, V) -> case (V =:= 256) of
+        true -> al_put(M_1, K_1, (al_map_get_or(M_1, K_1, 0) bor 256));
+        false -> M_1
     end end, Lf, Found)
             end
     end.
@@ -5344,7 +5335,4 @@ al_pairp(_) -> false.
 al_null(nil) -> true;
 al_null([]) -> true;
 al_null(_) -> false.
-
-al_vecp({al_vec, _}) -> true;
-al_vecp(_) -> false.
 
