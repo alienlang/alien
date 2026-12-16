@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 139 fns, 0 structs | 8 effectful]
+// [Alien pure view (go) | 140 fns, 0 structs | 8 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -363,6 +363,40 @@ func xaBeA64TrampolineIrShaken(cliMainP any, shaniP any, crc32cP any) any {
 // Share the low-level runtime trampolines while selecting the appropriate ELF startup dispatcher.
 func xaBeA64TrampolineIrOpts(cliMainP any) any {
 	return xaBeA64TrampolineIrShaken(cliMainP, true, true)
+}
+
+// Emit a compact GC-safe AArch64 startup loop interning contiguous `xsym_*` globals from packed `xsymp_<id0>`
+// (uses callee-saved raw `x23` = slot offset and `x24` = packed byte offset, saved/restored by caller).
+// local
+func xaBeA64InitSymsPacked(symord any, cmod any, acc any) any {
+	n := xaListLen(symord)
+	sid0 := alHead(alHead(symord))
+	slbl0 := xaObjSym("xsym_", sid0, cmod)
+	plbl0 := xaObjSym("xsymp_", sid0, cmod)
+	pfx := xaCmodXcmobjpfx(cmod)
+	lLp := alCat(".Lasi_lp_", pfx)
+	lDn := alCat(".Lasi_dn_", pfx)
+	endOff := alWrap((n * 8))
+	__th_1 := acc
+	__th_2 := alCons([]any{alSym("movz"), 23, 0, 0}, __th_1)
+	__th_3 := alCons([]any{alSym("movz"), 24, 0, 0}, __th_2)
+	__th_4 := alCons([]any{alSym("lbl"), lLp}, __th_3)
+	__th_5 := xaBeA64EmitImm64Onto(16, endOff, __th_4)
+	__th_6 := alCons([]any{alSym("cmp-r"), 23, 16}, __th_5)
+	__th_7 := alCons([]any{alSym("bcond"), "cs", lDn}, __th_6)
+	__th_8 := alCons([]any{alSym("adr-lbl"), 0, plbl0}, __th_7)
+	__th_9 := alCons([]any{alSym("add-r"), 0, 0, 24}, __th_8)
+	__th_10 := alCons([]any{alSym("ldr-b"), 1, 0, 0}, __th_9)
+	__th_11 := alCons([]any{alSym("add-i"), 0, 0, 1}, __th_10)
+	__th_12 := alCons([]any{alSym("add-i"), 16, 1, 2}, __th_11)
+	__th_13 := alCons([]any{alSym("add-r"), 24, 24, 16}, __th_12)
+	__th_14 := alCons([]any{alSym("bl"), "rt_intern_buf"}, __th_13)
+	__th_15 := alCons([]any{alSym("adr-lbl"), 16, slbl0}, __th_14)
+	__th_16 := alCons([]any{alSym("add-r"), 16, 16, 23}, __th_15)
+	__th_17 := alCons([]any{alSym("str-x"), 0, 16, 0}, __th_16)
+	__th_18 := alCons([]any{alSym("add-i"), 23, 23, 8}, __th_17)
+	__th_19 := alCons([]any{alSym("b"), lLp}, __th_18)
+	return alCons([]any{alSym("lbl"), lDn}, __th_19)
 }
 
 // Pure AArch64 initializer helpers (syms, bigs, quotes) without x86 codegen
@@ -764,15 +798,25 @@ func xaBeA64InitProgramCore(initlbl any, allowskip any, cmod any, rquos any, top
 	nq0 := nth(0, qr)
 	cmod1 := nth(1, qr)
 	quocodeRev := nth(2, qr)
+	rsyms := reverse(xaCmodXcmsymord(cmod1))
+	symLp := xaInitSymsLoopP(rsyms)
 	nslots := xaFrameSlotsCheck(func() any { if (alMod(alWrap((1 + nq0)), 2) == 1) { return alWrap((nq0 + 1)) }; return nq0 }())
-	totBelow := alWrap((8 * alWrap((1 + nslots))))
+	totGc := alWrap((8 * alWrap((1 + nslots))))
+	totBelow := func() any { if alTruthy(symLp) { return alWrap((totGc + 16)) }; return totGc }()
+	rawSv := func() any {
+		if alTruthy(symLp) {
+			return []any{
+				alCons("x23", alWrap((0 - alWrap((totGc + 8))))),
+				alCons("x24", alWrap((0 - alWrap((totGc + 16))))),
+			}
+		} else {
+			return nil
+		}
+	}()
 	sbP := xaCmodSandboxP(cmod1)
 	_sbFchk := func() any { if (alTruthy(sbP) && (totBelow > 32768)) { return func() any { panic("Sandbox frame size limit exceeded") }() }; return true }()
-	symbigRev := func() any {
-		__th_1 := nil
-		__th_2 := xaBeA64InitSymsLoop(reverse(xaCmodXcmsymord(cmod1)), cmod1, __th_1)
-		return xaBeA64InitBigsLoop(reverse(xaCmodXcmbigord(cmod1)), cmod1, __th_2)
-	}()
+	symRev := func() any { if alTruthy(symLp) { return xaBeA64InitSymsPacked(rsyms, cmod1, nil) }; return xaBeA64InitSymsLoop(rsyms, cmod1, nil) }()
+	symbigRev := xaBeA64InitBigsLoop(reverse(xaCmodXcmbigord(cmod1)), cmod1, symRev)
 	st0 := []any{nil, nil, cmod1}
 	st0a := xaBeA64Emit([]any{alSym("lbl"), initlbl}, st0)
 	st0b := func() any {
@@ -795,7 +839,8 @@ func xaBeA64InitProgramCore(initlbl any, allowskip any, cmod any, rquos any, top
 		__th_5 := xaBeA64EmitImm64(16, nslots, __th_4)
 		__th_6 := xaBeA64Emit([]any{alSym("stur-x"), 16, 29, -8}, __th_5)
 		__th_7 := xaBeA64Emit([]any{alSym("movz"), 16, 7, 0}, __th_6)
-		return xaBeA64InitNilSlotsLoop(0, nslots, __th_7)
+		__th_8 := xaBeA64InitNilSlotsLoop(0, nslots, __th_7)
+		return xaBeA64SaveRawPairs(alSym("x"), rawSv, __th_8)
 	}()
 	st2 := []any{
 		xaRevPrepend(reverse(quocodeRev), xaRevPrepend(reverse(symbigRev), nth(0, st1))),
@@ -814,9 +859,10 @@ func xaBeA64InitProgramCore(initlbl any, allowskip any, cmod any, rquos any, top
 		if alTruthy(splitXao) {
 			stEnd := func() any {
 				__th_1 := st2
-				__th_2 := xaBeA64Emit([]any{alSym("mov-rr"), 31, 29}, __th_1)
-				__th_3 := xaBeA64Emit([]any{alSym("ldp-post"), 29, 30, 31, 2}, __th_2)
-				return xaBeA64Emit([]any{alSym("ret")}, __th_3)
+				__th_2 := xaBeA64RestoreRawPairs(alSym("x"), rawSv, __th_1)
+				__th_3 := xaBeA64Emit([]any{alSym("mov-rr"), 31, 29}, __th_2)
+				__th_4 := xaBeA64Emit([]any{alSym("ldp-post"), 29, 30, 31, 2}, __th_3)
+				return xaBeA64Emit([]any{alSym("ret")}, __th_4)
 			}()
 			if alTruthy(hasTop) {
 				__th_1 := stEnd
@@ -866,9 +912,10 @@ func xaBeA64InitProgramCore(initlbl any, allowskip any, cmod any, rquos any, top
 				}
 			}()
 			__th_1 := st3
-			__th_2 := xaBeA64Emit([]any{alSym("mov-rr"), 31, 29}, __th_1)
-			__th_3 := xaBeA64Emit([]any{alSym("ldp-post"), 29, 30, 31, 2}, __th_2)
-			return xaBeA64Emit([]any{alSym("ret")}, __th_3)
+			__th_2 := xaBeA64RestoreRawPairs(alSym("x"), rawSv, __th_1)
+			__th_3 := xaBeA64Emit([]any{alSym("mov-rr"), 31, 29}, __th_2)
+			__th_4 := xaBeA64Emit([]any{alSym("ldp-post"), 29, 30, 31, 2}, __th_3)
+			return xaBeA64Emit([]any{alSym("ret")}, __th_4)
 		}
 	}()
 	return alCons(nth(2, st4), reverse(nth(0, st4)))

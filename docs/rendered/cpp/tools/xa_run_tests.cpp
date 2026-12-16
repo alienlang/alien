@@ -4587,6 +4587,18 @@ using XrtCfg = std::unordered_map<std::string, AlVal>;
     ),
     xrt_mk_job(
       al_sym("temp-cmd"),
+      "os-size-opt",
+      "",
+      std::vector<AlVal>{
+        repo,
+        need_cd,
+        "ossize",
+        xrt_aln_script(repo, "tests/compiler/os_size_opt_test.aln", nullptr),
+        env_s,
+      }
+    ),
+    xrt_mk_job(
+      al_sym("temp-cmd"),
       "p3-a64-static-quote",
       "",
       std::vector<AlVal>{

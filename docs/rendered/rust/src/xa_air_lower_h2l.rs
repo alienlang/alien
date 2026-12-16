@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 236 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 244 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -34,7 +34,7 @@ fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 /// 11: structurally tag-0 fixnum values (xa-air-h2l-note-fxw)
 /// 12: u64-unbox-map (boxed `val` -> raw unboxed `i64` SSA vreg)
 /// 13: elide-u64-set (u64-producing destinations whose `val` boxing is elided)
-/// 14: o2-p (non-nil for `-O2` non-compact functions enabling heavy inline HAMT lowerings)
+/// 14: opt-mode (`'size` for `-Os`/`--wasm-compact`, `t` for `-O2` non-compact, `nil` otherwise)
 pub fn xa_air_h2l_mk_st(used_vals: Val, used_blks: Val, subst: Val) -> Val {
     vec![
         0,
@@ -228,10 +228,15 @@ pub fn xa_air_h2l_st_set_elideu64(st: Val, m: Val) -> Val {
 
 /// Read whether heavy `-O2` inline H->L lowerings (e.g. fixnum/short-string HAMT map-get) are enabled.
 pub fn xa_air_h2l_st_o2_p(st: Val) -> Val {
-    st[5][14]
+    al_eq(st[5][14], true)
 }
 
-/// Enable or disable heavy `-O2` inline H->L lowerings for the current function.
+/// Read whether size-compact H->L lowering (`-Os` or `--wasm-compact`) is enabled for the current function.
+pub fn xa_air_h2l_st_sz_p(st: Val) -> Val {
+    al_eq(st[5][14], sym("size"))
+}
+
+/// Set the H->L optimization mode (`'size`, `t`, or `nil`) for the current function.
 pub fn xa_air_h2l_st_set_o2(st: Val, o2_p: Val) -> Val {
     let c = st[5];
     xa_air_h2l_st_with_cold(st, vec_set(c, 14, o2_p))
@@ -1481,8 +1486,131 @@ pub fn xa_air_h2l_finish_local_trap_blk(kind: Val, tblk: Val, src: Val, st: Val)
     }
 }
 
+/// Shared per-function parameterized trap block for value-carrying traps (kind `"i64"`).
+/// Records `(cons kind (cons tblk (cons src tval)))` in `traptype`; allocates a fresh local block on `'no-share`.
+pub fn xa_air_h2l_ensure_val_trap_blk(kind: Val, src: Val, st: Val) -> Val {
+    let cur = xa_air_h2l_st_traptype(st);
+    let ent = (if pairp(cur) { xa_air_h2l_trap_find(kind, cur) } else { None });
+    if pairp(ent) {
+        cons(head(tail(ent)), st)
+    } else if al_eq(cur, sym("no-share")) {
+        xa_air_h2l_fresh_blk(st)
+    } else {
+        let brt = xa_air_h2l_fresh_blk(st);
+        let tblk = head(brt);
+        let vr = xa_air_h2l_fresh_val(tail(brt));
+        let tval = head(vr);
+        cons(tblk, xa_air_h2l_st_set_traptype(tail(vr), cons(cons(kind, cons(tblk, cons(src, tval))), cur)))
+    }
+}
+
+/// Emit a shared parameterized cold trap block `bname((tval val)): (trap trap-kind tval)`.
+pub fn xa_air_h2l_emit_trap_blk_param(bname: Val, trap_kind: Val, tval: Val, src: Val, st: Val) -> Val {
+    let __th_1 = st;
+    let __th_2 = xa_air_h2l_open_blk(bname, vec![vec![tval, "val", None]], vec!["cold"], __th_1);
+    xa_air_h2l_close_blk(xa_air_mk_term("trap", vec![vec![sym("imm-sym"), trap_kind], vec![sym("var"), tval]], src, None), __th_2)
+}
+
+/// True when AIR-H blocks `blocks[b..nb)` contain at least 2 `h.check fix` instructions (counted via `cnt`).
+pub fn xa_air_h2l_multi_fix_chk_p(blocks: Val, b: Val, nb: Val, cnt: Val) -> Val {
+    if (cnt >= 2) {
+        true
+    } else if (b >= nb) {
+        None
+    } else {
+        xa_air_h2l_multi_fix_chk_insts(xa_air_blk_insts(al_vec_ref(blocks, b)), 0, blocks, b, nb, cnt)
+    }
+}
+
+/// Count `h.check fix` instructions across one block's instruction vector `insts`.
+// local
+fn xa_air_h2l_multi_fix_chk_insts(insts: Val, i: Val, blocks: Val, b: Val, nb: Val, cnt: Val) -> Val {
+    if (cnt >= 2) {
+        true
+    } else if (i >= insts.len()) {
+        xa_air_h2l_multi_fix_chk_p(blocks, al_wrap((b + 1)), nb, cnt)
+    } else {
+        let ins = al_vec_ref(insts, i);
+        let op = xa_air_inst_op(ins).to_string();
+        let hit = if (op == "h.check") {
+            {
+                let as_ = xa_air_inst_args(ins);
+                (pairp(as_) && (xa_air_v_op_arg1(head(as_)) == "fix"))
+            }
+        } else {
+            None
+        };
+        xa_air_h2l_multi_fix_chk_insts(insts, al_wrap((i + 1)), blocks, b, nb, (if al_truthy(&(hit)) { al_wrap((cnt + 1)) } else { cnt }))
+    }
+}
+
+/// Emit an `h.check fix` branch targeting the shared parameterized `"i64"` trap block when safe, else a local trap.
+pub fn xa_air_h2l_emit_check_i64(cvar: Val, oblk: Val, chk_op: Val, src: Val, st: Val) -> Val {
+    let tt = xa_air_h2l_st_traptype(st);
+    if ((!(al_eq(tt, sym("no-share")))) &&
+        ((!pairp(tt)) || (xa_air_h2l_trap_find("no-i64", tt)).is_none()) &&
+        al_eq(xa_air_v_op_tag(chk_op), sym("var")) &&
+        (xa_air_h2l_lookup_unboxed_f64(chk_op, st)).is_none() &&
+        (xa_word_u64_lookup(chk_op, st)).is_none()) {
+        let brt = xa_air_h2l_ensure_val_trap_blk("i64", src, st);
+        let tblk = head(brt);
+        let __th_1 = xa_air_h2l_close_blk(xa_air_h2l_br_term(cvar, oblk, None, tblk, vec![xa_air_v_op_arg1(chk_op)], src), tail(brt));
+        xa_air_h2l_open_blk(oblk, None, None, __th_1)
+    } else {
+        let brt = xa_air_h2l_fresh_blk(st);
+        let tblk = head(brt);
+        let __th_1 = xa_air_h2l_close_blk(xa_air_h2l_br_term(cvar, oblk, None, tblk, None, src), tail(brt));
+        let __th_2 = xa_air_h2l_emit_trap_blk_val(tblk, "i64", chk_op, src, __th_1);
+        xa_air_h2l_open_blk(oblk, None, None, __th_2)
+    }
+}
+
+/// Size-compact `-Os`/`--wasm-compact` lowering for `rt_fbip_*_vec_set`: emits a direct `call.rt` instead of
+/// expanding the 6-block inline writability/bounds fast path, re-boxing any elided `f64`/`u64` operand first.
+pub fn xa_air_h2l_emit_packed_set_direct(ek: Val, args: Val, dst: Val, st: Val) -> Val {
+    let v = nth(1, args);
+    let idx = nth(2, args);
+    let x = nth(3, args);
+    let uv_x = if al_truthy(&(xa_air_h2l_tvec_float_p(ek))) {
+        xa_air_h2l_lookup_unboxed_f64(x, st)
+    } else {
+        None
+    };
+    let u64_x = if (al_eq(ek, sym("i64")) &&
+            al_eq(xa_air_v_op_tag(x), sym("var")) &&
+            al_truthy(&(xa_sb_has_p(xa_air_v_op_arg1(x), xa_air_h2l_st_elideu64(st))))) {
+        xa_word_u64_lookup_signed(x, st)
+    } else {
+        None
+    };
+    if (!uv_x.is_none()) {
+        let bx = xa_air_h2l_box_f64_to(uv_x, None, None, None, st);
+        xa_air_h2l_emit_dst(dst, "val", "call.rt", vec![nth(0, args), v, idx, vec![sym("var"), head(bx)]], None, tail(bx))
+    } else if (!u64_x.is_none()) {
+        let bx = xa_air_h2l_emit_fresh("val", "call.rt", vec![vec![sym("imm-sym"), "rt_w1d_i64_to_val"], vec![sym("var"), u64_x]], st);
+        xa_air_h2l_emit_dst(dst, "val", "call.rt", vec![nth(0, args), v, idx, vec![sym("var"), head(bx)]], None, tail(bx))
+    } else {
+        xa_air_h2l_emit_dst(dst, "val", "call.rt", args, None, st)
+    }
+}
+
+/// True when a typed-vector read would take the multi-block join-call path and can stay a direct `call.rt` under `sz-p`.
+pub fn xa_air_h2l_tvec_ref_sz_p(ek: Val, rtn: Val, known: Val, attrs: Val, dst: Val, st: Val) -> Val {
+    if al_truthy(&(xa_air_h2l_st_sz_p(st))) {
+        (
+            (!(((!(al_eq(ek, sym("i64")))) ||
+                    (!((xa_air_v_get_attr(attrs, "fxuse")).is_none())) ||
+                    al_truthy(&(xa_sb_has_p(dst, xa_air_h2l_st_elideu64(st))))) &&
+                (al_truthy(&(known)) || (!(rtn == "rt_b_at"))))) &&
+            (!(al_truthy(&(xa_sb_has_p(dst, xa_air_h2l_st_elidebox(st))))))
+        )
+    } else {
+        None
+    }
+}
+
 /// Trap block carrying the offending value (kind "i64": typed-i64 guard failure needs the value's type for the message).
-/// Always emitted locally (the value is only in scope here), right after the branch that targets it.
+/// Used when trap sharing is disabled (`'no-share`) or the operand requires B3 boxing inside the local cold block.
 pub fn xa_air_h2l_emit_trap_blk_val(bname: Val, trap_kind: Val, vop: Val, src: Val, st: Val) -> Val {
     let __th_1 = st;
     let __th_2 = xa_air_h2l_open_blk(bname, None, vec!["cold"], __th_1);

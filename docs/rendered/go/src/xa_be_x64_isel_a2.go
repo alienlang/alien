@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 74 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 82 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -86,6 +86,7 @@ func alAt(v any, i int64) any {
 		return nil
 	}
 }
+func alVecRef(v any, i int64) any { return alAt(v, i) }
 func alLen(v any) int64 {
 	switch x := v.(type) {
 	case string:
@@ -149,6 +150,16 @@ func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
 func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
+func alPut(m any, k, v any) any {
+	if mp, ok := m.(map[any]any); ok {
+		out := make(map[any]any, len(mp)+1)
+		for mk, mv := range mp { out[mk] = mv }
+		out[k] = v
+		return out
+	}
+	return m
+}
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
 
 // Lower indexed `l.loadx` without forced zero-extension via `xa-be-x64-emit-loadx-ex`.
 func xaBeX64EmitLoadx(dstXloc any, args any, dty any, locMap any, vmap any, fr any, dataMap any, st any) any {
@@ -749,6 +760,233 @@ func xaBeX64EmitAllocHdr(rDst any, hdr any, st any) any {
 	}
 }
 
+// True when `ins` is a non-batched constant-size `l.alloc` eligible for x86-64 `-Os` direct `call rt_alloc`.
+// local
+func xaBeX64OsDaInstP(ins any) any {
+	return alAnd(
+		alEqual(alStr(xaAirInstOp(ins)), "l.alloc"),
+		func() any {
+			return func() any {
+				at := xaAirInstAttrs(ins)
+				args := xaAirInstArgs(ins)
+				return alAnd(
+					(!(alTruthy(xaBeX64AttrFlagP(at, "alloc-batch-member")))),
+					func() any {
+						return alAnd(
+							(xaAirVGetAttr(at, "alloc-batch-total") == nil),
+							func() any {
+								return alAnd(
+									(!(alTruthy(xaBeX64AttrFlagP(at, "alloc-direct")))),
+									func() any {
+										return alAnd(
+											pairp(args),
+											func() any {
+												return alAnd(
+													pairp(alTail(args)),
+													func() any {
+														return alAnd(
+															alEq(xaAirVOpTag(nth(0, args)), alSym("imm-i")),
+															func() any {
+																return alAnd(
+																	alEq(xaAirVOpTag(nth(1, args)), alSym("imm-i")),
+																	func() any {
+																		return func() any {
+																			sz := xaAirVOpArg1(nth(0, args))
+																			return alAnd(
+																				xaBeX64I32Fits(sz),
+																				func() any {
+																					return ((sz > 0) && (sz <= 536870912) && (alMod(sz, 8) == 0))
+																				},
+																			)
+																		}()
+																	},
+																)
+															},
+														)
+													},
+												)
+											},
+										)
+									},
+								)
+							},
+						)
+					},
+				)
+			}()
+		},
+	)
+}
+
+// True when any successor in `ss` of block `b` (RPO number `rb`) forms an irreducible retreating edge.
+// local
+func xaBeX64OsDaIrredS(ss any, b any, rb any, rn any, idom any) any {
+	if (ss == nil) {
+		return nil
+	} else if alTruthy(func() any {
+		rs := alGet(rn, alHead(ss))
+		return ((!(rs == nil)) && (rs <= rb) && (!(alTruthy(xaAirVDomP(alHead(ss), b, idom)))))
+	}()) {
+		return true
+	} else {
+		return xaBeX64OsDaIrredS(alTail(ss), b, rb, rn, idom)
+	}
+}
+
+// True when any reachable block in `rpo` has a non-dominating retreating edge (irreducible cycle).
+// local
+func xaBeX64OsDaIrredP(rpo any, blks any, blkidx any, rn any, idom any) any {
+	if (rpo == nil) {
+		return nil
+	} else if alTruthy(xaBeX64OsDaIrredS(
+		xaAirOptBlkSuccsOpt(alVecRef(blks, alHead(rpo)), blkidx, nil),
+		alHead(rpo),
+		alGet(rn, alHead(rpo)),
+		rn,
+		idom,
+	)) {
+		return true
+	} else {
+		return xaBeX64OsDaIrredP(alTail(rpo), blks, blkidx, rn, idom)
+	}
+}
+
+// Insert all block indices `ks` into loop-membership map `acc`.
+// local
+func xaBeX64OsDaUnion(ks any, acc any) any {
+	if (ks == nil) {
+		return acc
+	} else {
+		return xaBeX64OsDaUnion(alTail(ks), alPut(acc, alHead(ks), true))
+	}
+}
+
+// Compute the union of all natural loop bodies using a fresh visited map per header.
+// local
+func xaBeX64OsDaLoopSet(hdrs any, hm any, predsM any, rn any, acc any) any {
+	if (hdrs == nil) {
+		return acc
+	} else {
+		body := xaAirOptLicmBodyWl(
+			alGet(hm, alHead(hdrs)),
+			alPut(map[any]any{}, alHead(hdrs), true),
+			predsM,
+			rn,
+		)
+		return xaBeX64OsDaLoopSet(alTail(hdrs), hm, predsM, rn, xaBeX64OsDaUnion(mapKeys(body), acc))
+	}
+}
+
+// Stamp `"alloc-direct"` onto eligible `l.alloc` instructions in block vector `iv`; return `nil` if unchanged.
+// local
+func xaBeX64OsDaRwIv(iv any, i int64, n int64, acc any, chg any) any {
+	if (i >= n) {
+		if alTruthy(chg) {
+			return xaAirListToVec(reverse(acc))
+		} else {
+			return nil
+		}
+	} else {
+		ins := alVecRef(iv, i)
+		if alTruthy(xaBeX64OsDaInstP(ins)) {
+			ni := xaAirMkInst(
+				xaAirInstDsts(ins),
+				xaAirInstOp(ins),
+				xaAirInstArgs(ins),
+				xaAirInstFacts(ins),
+				xaAirInstSrc(ins),
+				xaAirOptAttrsSet(xaAirInstAttrs(ins), "alloc-direct", true),
+			)
+			return xaBeX64OsDaRwIv(iv, alWrap((i + 1)), n, alCons(ni, acc), true)
+		} else {
+			return xaBeX64OsDaRwIv(iv, alWrap((i + 1)), n, alCons(ins, acc), chg)
+		}
+	}
+}
+
+// Rewrite all non-loop blocks (absent from `lset`); return `nil` if no instruction changed.
+// local
+func xaBeX64OsDaRwBlks(blks any, i int64, nb int64, lset any, acc any, chg any) any {
+	if (i >= nb) {
+		if alTruthy(chg) {
+			return xaAirListToVec(reverse(acc))
+		} else {
+			return nil
+		}
+	} else {
+		blk := alVecRef(blks, i)
+		iv := xaAirBlkInsts(blk)
+		niv := func() any { if alHas(lset, i) { return nil }; return xaBeX64OsDaRwIv(iv, 0, alLen(iv), nil, nil) }()
+		nblk := func() any {
+			if (niv == nil) {
+				return blk
+			} else {
+				return xaAirMkBlk(
+					xaAirBlkId(blk),
+					xaAirBlkName(blk),
+					xaAirBlkParams(blk),
+					niv,
+					xaAirBlkTerm(blk),
+					xaAirBlkAttrs(blk),
+				)
+			}
+		}()
+		return xaBeX64OsDaRwBlks(
+			blks,
+			alWrap((i + 1)),
+			nb,
+			lset,
+			alCons(nblk, acc),
+			alOr(chg, func() any { return (!(niv == nil)) }),
+		)
+	}
+}
+
+// Mark non-loop, non-batched constant `l.alloc` instructions with `"alloc-direct"` under x86-64 `-Os`
+// (bails on handlers, `h.case`, or irreducible cycles).
+func xaBeX64MarkOsDirectAllocs(fn any) any {
+	at := xaAirFnAttrs(fn)
+	blocks := xaAirFnBlocks(fn)
+	nb := func() any { if vecp(blocks) { return alLen(blocks) }; return 0 }()
+	blkidx := xaAirFnBlkidx(fn)
+	if ((nb <= 0) ||
+		(blkidx == nil) ||
+		(!(alTruthy(xaAirVHasAttrP(at, "opt-size")))) ||
+		alTruthy(xaAirVHasAttrP(at, "isr"))) {
+		return fn
+	} else {
+		lset := func() any {
+			if (!(alTruthy(xaAirOptLicmHasRetreatP(blocks, 0, nb, blkidx)))) {
+				return map[any]any{}
+			} else if (alTruthy(xaAirOptHasHandlerP(blocks, 0, nb)) ||
+				alTruthy(xaAirOptRpoHasHcaseP(xaAirOptLicmIota(0, nb, nil), blocks))) {
+				return nil
+			} else {
+				pri := xaAirOptBlksPri(blocks, blkidx)
+				rpo := nth(1, pri)
+				idom := nth(2, pri)
+				rn := xaAirOptBuildRpoNum(rpo, 0, map[any]any{})
+				hm := xaAirOptLicmBackedges(rpo, blocks, blkidx, idom, map[any]any{})
+				if alTruthy(xaBeX64OsDaIrredP(rpo, blocks, blkidx, rn, idom)) {
+					return nil
+				} else {
+					return xaBeX64OsDaLoopSet(mapKeys(hm), hm, nth(0, pri), rn, map[any]any{})
+				}
+			}
+		}()
+		if (lset == nil) {
+			return fn
+		} else {
+			nblks := xaBeX64OsDaRwBlks(blocks, 0, nb, lset, nil, nil)
+			if (nblks == nil) {
+				return fn
+			} else {
+				return xaAirOptRebuildFn(fn, nblks)
+			}
+		}
+	}
+}
+
 // Emit fast bump-pointer allocation (r12/r13) for constant 8B-aligned sizes, supporting
 // batched nursery checks (alloc-batch-total / alloc-batch-member) and cold rt_alloc fallback.
 func xaBeX64EmitAllocConstFast(dstXloc any, n any, ntot any, hdr any, batchMemberP any, saves any, fr any, st any) any {
@@ -837,19 +1075,27 @@ func xaBeX64EmitAlloc(dstXloc any, args any, attrs any, fillP any, valtbl any, l
 		},
 	)
 	if alTruthy(constFastP) {
-		batchMemberP := xaBeX64AttrFlagP(attrs, "alloc-batch-member")
-		btH := xaAirVGetAttr(attrs, "alloc-batch-total")
-		ntot := func() any { if ((!(btH == nil)) && numberp(alTail(btH)) && (alTail(btH) >= immEffSz) && (alTail(btH) <= 32768)) { return alTail(btH) }; return immEffSz }()
-		return xaBeX64EmitAllocConstFast(
-			dstXloc,
-			immEffSz,
-			ntot,
-			xaAirVOpArg1(opHdr),
-			batchMemberP,
-			saves,
-			fr,
-			st,
-		)
+		if alTruthy(xaBeX64AttrFlagP(attrs, "alloc-direct")) {
+			__th_1 := st
+			__th_2 := xaBeX64Emit([]any{4, 7, immEffSz}, __th_1)
+			__th_3 := xaBeX64Emit([]any{9, "rt_alloc"}, __th_2)
+			__th_4 := xaBeX64EmitAllocHdr(0, xaAirVOpArg1(opHdr), __th_3)
+			return xaBeX64StoreGpr(dstXloc, 0, __th_4)
+		} else {
+			batchMemberP := xaBeX64AttrFlagP(attrs, "alloc-batch-member")
+			btH := xaAirVGetAttr(attrs, "alloc-batch-total")
+			ntot := func() any { if ((!(btH == nil)) && numberp(alTail(btH)) && (alTail(btH) >= immEffSz) && (alTail(btH) <= 32768)) { return alTail(btH) }; return immEffSz }()
+			return xaBeX64EmitAllocConstFast(
+				dstXloc,
+				immEffSz,
+				ntot,
+				xaAirVOpArg1(opHdr),
+				batchMemberP,
+				saves,
+				fr,
+				st,
+			)
+		}
 	} else {
 		opFill := func() any { if alTruthy(fillP) { return nth(2, args) }; return nil }()
 		valFillP := alAnd(

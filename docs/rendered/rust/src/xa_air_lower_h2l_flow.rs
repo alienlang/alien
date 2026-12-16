@@ -1981,7 +1981,20 @@ pub fn xa_air_h2l_emit_shared_trap_blks(ents: Val, st: Val) -> Val {
         st
     } else {
         let e = head(ents);
-        xa_air_h2l_emit_shared_trap_blks(tail(ents), xa_air_h2l_emit_trap_blk(head(tail(e)), head(e), tail(tail(e)), st))
+        let kind = head(e);
+        xa_air_h2l_emit_shared_trap_blks(tail(ents), if (kind == "no-i64") {
+            st
+        } else {
+            {
+                let tblk = head(tail(e));
+                let rest = tail(tail(e));
+                if (kind == "i64") {
+                    xa_air_h2l_emit_trap_blk_param(tblk, kind, tail(rest), head(rest), st)
+                } else {
+                    xa_air_h2l_emit_trap_blk(tblk, kind, rest, st)
+                }
+            }
+        })
     }
 }
 
@@ -4551,11 +4564,9 @@ pub fn xa_air_h2l_fn_core(fn_: Val, fn_base: Val, data_map: Val) -> Val {
     } else {
         xa_air_h2l_f64_elide_set(blocks, nb, valtbl, subst0, kmap1, conv0, bpm, finfo, nth(4, fsel))
     };
-    let o2_p = if al_truthy(&(xa_air_v_has_attr_p(xa_air_fn_attrs(fn_), "loop-opt"))) {
-        (!(al_truthy(&(xa_air_v_has_attr_p(xa_air_fn_attrs(fn_), "wasm-compact")))))
-    } else {
-        None
-    };
+    let fattrs = xa_air_fn_attrs(fn_);
+    let sz_p = al_or(xa_air_v_has_attr_p(fattrs, "opt-size"), || xa_air_v_has_attr_p(fattrs, "wasm-compact"));
+    let o2_p = (if al_truthy(&(sz_p)) { sym("size") } else { (if al_truthy(&(xa_air_v_has_attr_p(fattrs, "loop-opt"))) { true } else { None }) });
     let uvals0 = (if al_truthy(&(nth(6, sr))) { xa_air_h2l_reserve_params(fparams, valtbl) } else { None });
     let st0a = xa_air_h2l_st_set_o2(
         xa_air_h2l_st_set_elidebox(
@@ -4577,7 +4588,8 @@ pub fn xa_air_h2l_fn_core(fn_: Val, fn_base: Val, data_map: Val) -> Val {
             xa_air_h2l_vs_with(tail(vsr), 7, xa_air_h2l_fuse_blocks(blocks, nb, blkidx, head(escan), tail(escan)))
         )
     };
-    let st0b = (if al_truthy(&(has_reg)) { xa_air_h2l_st_set_traptype(st0v, sym("no-share")) } else { st0v });
+    let st0b = (if al_truthy(&(has_reg)) { xa_air_h2l_st_set_traptype(st0v, sym("no-share")) } else { (if (al_truthy(&(xa_air_v_has_attr_p(fattrs, "tgt-wasm"))) ||
+        (!(al_truthy(&(xa_air_h2l_multi_fix_chk_p(blocks, 0, nb, 0)))))) { xa_air_h2l_st_set_traptype(st0v, vec![cons("no-i64", None)]) } else { st0v }) });
     let fpn = if (conv0.len() == 0) {
         None
     } else {

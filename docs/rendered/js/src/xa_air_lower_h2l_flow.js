@@ -2021,7 +2021,20 @@ function xaAirH2lEmitSharedTrapBlks(ents, st) {
     return st;
   } else {
     const e = head(ents);
-    return xaAirH2lEmitSharedTrapBlks(tail(ents), xaAirH2lEmitTrapBlk(head(tail(e)), head(e), tail(tail(e)), st));
+    const kind = head(e);
+    return xaAirH2lEmitSharedTrapBlks(tail(ents), (
+      al_equal(kind, "no-i64")
+        ? st
+        : (() => {
+          const tblk = head(tail(e));
+          const rest = tail(tail(e));
+          if (al_equal(kind, "i64")) {
+            return xaAirH2lEmitTrapBlkParam(tblk, kind, tail(rest), head(rest), st);
+          } else {
+            return xaAirH2lEmitTrapBlk(tblk, kind, rest, st);
+          }
+        })()
+    ));
   }
 }
 
@@ -4582,11 +4595,9 @@ function xaAirH2lFnCore(fn, fnBase, dataMap) {
       ? em0
       : xaAirH2lF64ElideSet(blocks, nb, valtbl, subst0, kmap1, conv0, bpm, finfo, nth(4n, fsel))
   );
-  const o2P = (
-    al_truthy(xaAirVHasAttrP(xaAirFnAttrs(fn), "loop-opt"))
-      ? al_bool((!(al_truthy(xaAirVHasAttrP(xaAirFnAttrs(fn), "wasm-compact")))))
-      : null
-  );
+  const fattrs = xaAirFnAttrs(fn);
+  const szP = al_or(xaAirVHasAttrP(fattrs, "opt-size"), () => xaAirVHasAttrP(fattrs, "wasm-compact"));
+  const o2P = (al_truthy(szP) ? sym("size") : (al_truthy(xaAirVHasAttrP(fattrs, "loop-opt")) ? true : null));
   const uvals0 = (al_truthy(nth(6n, sr)) ? xaAirH2lReserveParams(fparams, valtbl) : null);
   const st0a = xaAirH2lStSetO2(
     xaAirH2lStSetElidebox(
@@ -4605,7 +4616,8 @@ function xaAirH2lFnCore(fn, fnBase, dataMap) {
         xaAirH2lVsWith(tail(vsr), 7n, xaAirH2lFuseBlocks(blocks, nb, blkidx, head(escan), tail(escan)))
       )
   );
-  const st0b = (al_truthy(hasReg) ? xaAirH2lStSetTraptype(st0v, sym("no-share")) : st0v);
+  const st0b = (al_truthy(hasReg) ? xaAirH2lStSetTraptype(st0v, sym("no-share")) : ((al_truthy(xaAirVHasAttrP(fattrs, "tgt-wasm")) ||
+    (!(al_truthy(xaAirH2lMultiFixChkP(blocks, 0n, nb, 0n))))) ? xaAirH2lStSetTraptype(st0v, [cons("no-i64", null)]) : st0v));
   const fpn = (
     (al_len(conv0) === 0n)
       ? null

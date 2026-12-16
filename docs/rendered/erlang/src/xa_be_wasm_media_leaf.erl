@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 129 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 132 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_be_wasm_media_leaf_rec/2, xa_be_wasm_gd_adt_slow_ok_p/13, xa_be_wasm_gd_pred_counts/4, xa_be_wasm_dm_load_jump/2, xa_be_wasm_dm_rt_jump/2, xa_be_wasm_gd_match2_blks/10, xa_be_wasm_diet_diamonds_fns/2, xa_be_wasm_gd_prune_merge/10, xa_be_wasm_lh_innermost_p/3, xa_be_wasm_lh_match_vpair/14, xa_be_wasm_lh_collect_all_blks/12, xa_be_wasm_lh_commit_v/9, xa_be_wasm_lh_plan_loop/24, xa_be_wasm_ghoist_emit_guard/4, xa_be_wasm_scfg_emit_guarded_loop/13, xa_be_wasm_slot_of/2, xa_be_wasm_slot_pre/3, xa_be_wasm_set_pre/5, xa_be_wasm_set_from_local/4, xa_be_wasm_edge_copy_opt/5, xa_be_wasm_post_color_peep/1, xa_be_wasm_peep_sleb/3, xa_be_wasm_peep_i64and_ne0/2, xa_be_wasm_peep_ext_z/2, xa_be_wasm_peep_if_br/3, xa_be_wasm_peep_brif0_br/4, xa_be_wasm_peep_dead_blocks/1, xa_be_wasm_mul_ovf_fast/4, xa_be_wasm_ovf_fast/5, xa_be_wasm_vlh_i64_ty_p/1, xa_be_wasm_vlh_plan/6, xa_be_wasm_vlh_emit_guard/4, xa_be_wasm_vmem_addr_unck/6, xa_be_wasm_vlh_merge_skip/3, xa_be_wasm_emit_vmem/7, xa_be_wasm_emit_slot_op/6, xa_be_wasm_f32_exact_bits/1]).
 
@@ -3726,6 +3726,143 @@ xa_be_wasm_dm_pass2(Blks, Bi, Nb, Entry, Bmap, Uc, InCnt, Vt, Nid, Acc) ->
             end
     end.
 
+%% True when `opnd` is constant fixnum `1` (literal `imm-i 1` or SSA var mapped to `1` in `icm`).
+% local
+xa_be_wasm_dm_const1_p(Opnd, Icm) ->
+    (((xa_air_v_op_tag(Opnd) =:= 'imm-i') andalso (xa_air_v_op_arg1(Opnd) =:= 1)) orelse
+        ((xa_air_v_op_tag(Opnd) =:= var) andalso (maps:get(xa_air_v_op_arg1(Opnd), Icm, nil) =:= 1))).
+
+%% Rewrite direct `(call.rt rt_b_vec_ref v 1)` instructions in `insts[i..n)` to `(call.rt rt_wasm_vref1 v)`.
+% local
+xa_be_wasm_dm_vref1_insts(Insts, I, N, Icm, Acc, Chg) ->
+    case (I >= N) of
+        true ->
+            case al_truthy(Chg) of
+                true -> xa_air_list_to_vec(lists:reverse(Acc));
+                false -> nil
+            end;
+        false ->
+            Ins = xa_air_v_inst_at(Insts, I),
+            A = xa_air_inst_args(Ins),
+            Hit = case (al_str(xa_air_inst_op(Ins)) =:= "call.rt") of
+                true ->
+                    case (xa_list_len(A) =:= 3) of
+                        true ->
+                            case (xa_air_v_op_tag(al_car(A)) =:= 'imm-sym') of
+                                true ->
+                                    case (al_str(xa_air_v_op_arg1(al_car(A))) =:= "rt_b_vec_ref") of
+                                        true ->
+                                            xa_be_wasm_dm_const1_p(al_nth(2, A), Icm);
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end,
+            xa_be_wasm_dm_vref1_insts(
+                Insts,
+                al_wrap((I + 1)),
+                N,
+                Icm,
+                al_cons(case al_truthy(Hit) of
+                    true ->
+                        xa_air_mk_inst(
+                            xa_air_inst_dsts(Ins),
+                            "call.rt",
+                            [['imm-sym', "rt_wasm_vref1"], al_nth(1, A)],
+                            xa_air_inst_facts(Ins),
+                            xa_air_inst_src(Ins),
+                            xa_air_inst_attrs(Ins)
+                        );
+                    false -> Ins
+                end, Acc),
+                case Chg of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> Hit end
+            )
+    end.
+
+%% Rewrite direct `call.rt`/`tailcall.rt` of `rt_b_vec_ref` with constant index `1` to `rt_wasm_vref1` across `blks`.
+% local
+xa_be_wasm_dm_fold_vref1_blks(Blks, Bi, Nb, Icm, Acc, Chg) ->
+    case (Bi >= Nb) of
+        true ->
+            case al_truthy(Chg) of
+                true -> xa_air_list_to_vec(lists:reverse(Acc));
+                false -> Blks
+            end;
+        false ->
+            B = xa_air_v_blk_at(Blks, Bi),
+            Is = xa_air_blk_insts(B),
+            Nis = xa_be_wasm_dm_vref1_insts(Is, 0, xa_air_v_ninsts(Is), Icm, nil, nil),
+            Tm = xa_air_blk_term(B),
+            Ta = case (Tm =:= nil orelse Tm =:= []) of
+                true -> nil;
+                false -> xa_air_term_args(Tm)
+            end,
+            Thit = case (not (Tm =:= nil orelse Tm =:= [])) of
+                true ->
+                    case (al_str(xa_air_term_op(Tm)) =:= "tailcall.rt") of
+                        true ->
+                            case (xa_list_len(Ta) =:= 3) of
+                                true ->
+                                    case (xa_air_v_op_tag(al_car(Ta)) =:= 'imm-sym') of
+                                        true ->
+                                            case (al_str(xa_air_v_op_arg1(al_car(Ta))) =:= "rt_b_vec_ref") of
+                                                true ->
+                                                    xa_be_wasm_dm_const1_p(al_nth(2, Ta), Icm);
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end,
+            Ntm = case al_truthy(Thit) of
+                true ->
+                    xa_air_mk_term(
+                        "tailcall.rt",
+                        [['imm-sym', "rt_wasm_vref1"], al_nth(1, Ta)],
+                        xa_air_term_src(Tm),
+                        xa_air_term_attrs(Tm)
+                    );
+                false -> Tm
+            end,
+            xa_be_wasm_dm_fold_vref1_blks(
+                Blks,
+                al_wrap((Bi + 1)),
+                Nb,
+                Icm,
+                al_cons(case ((not (Nis =:= nil orelse Nis =:= [])) orelse al_truthy(Thit)) of
+                    true ->
+                        xa_air_mk_blk(
+                            xa_air_blk_id(B),
+                            xa_air_blk_name(B),
+                            xa_air_blk_params(B),
+                            case (Nis =:= nil orelse Nis =:= []) of
+                                true -> Is;
+                                false -> Nis
+                            end,
+                            Ntm,
+                            xa_air_blk_attrs(B)
+                        );
+                    false -> B
+                end, Acc),
+                case Chg of
+                    AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                    _ ->
+                        case (not (Nis =:= nil orelse Nis =:= [])) of
+                            AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                            _ ->
+                                Thit
+                        end
+                end
+            )
+    end.
+
 %% Apply compact Wasm32 fast/slow diamond outlining across all functions in `fns`.
 xa_be_wasm_diet_diamonds_fns(Fns, Acc) ->
     case (Fns =:= nil orelse Fns =:= []) of
@@ -3734,63 +3871,95 @@ xa_be_wasm_diet_diamonds_fns(Fns, Acc) ->
             Fn = al_car(Fns),
             Blks0 = xa_air_fn_blocks(Fn),
             Nb = xa_air_v_nblks(Blks0),
+            WcP = xa_air_v_has_attr_p(xa_air_fn_attrs(Fn), "wasm-compact"),
             xa_be_wasm_diet_diamonds_fns(
                 al_cdr(Fns),
-                al_cons(case (Nb =< 1) of
+                al_cons(case (Nb =< 0) of
                     true -> Fn;
                     false ->
-                        Sc0 = xa_be_wasm_gd_scan_blks(Blks0, 0, Nb, #{}, #{}),
-                        Dm0 = xa_be_wasm_dm_scan_blks(Blks0, 0, Nb, #{}, #{}, #{}, #{}, #{}, #{}, #{}),
-                        Vt0 = begin
-                            V = xa_air_fn_valtbl(Fn),
-                            case (V =:= nil orelse V =:= []) of
-                                true -> #{};
-                                false -> V
-                            end
+                        Dm0 = case (al_truthy(WcP) orelse (Nb > 1)) of
+                            true -> xa_be_wasm_dm_scan_blks(Blks0, 0, Nb, #{}, #{}, #{}, #{}, #{}, #{}, #{});
+                            false -> nil
                         end,
-                        R1 = xa_be_wasm_dm_pass1(
-                            Blks0,
-                            0,
-                            Nb,
-                            al_car(Sc0),
-                            al_cdr(Sc0),
-                            al_nth(0, Dm0),
-                            al_nth(3, Dm0),
-                            al_nth(4, Dm0),
-                            al_nth(5, Dm0),
-                            al_nth(6, Dm0),
-                            Vt0,
-                            0,
-                            nil
-                        ),
-                        Blks1 = al_nth(0, R1),
-                        Sc1 = xa_be_wasm_gd_scan_blks(Blks1, 0, Nb, #{}, #{}),
-                        In1 = xa_be_wasm_gd_pred_counts(Blks1, 0, Nb, #{}),
-                        Entry = xa_air_blk_name(xa_air_v_blk_at(Blks1, 0)),
-                        R2 = xa_be_wasm_dm_pass2(
-                            Blks1,
-                            0,
-                            Nb,
-                            Entry,
-                            al_car(Sc1),
-                            al_cdr(Sc1),
-                            In1,
-                            al_nth(1, R1),
-                            al_nth(2, R1),
-                            nil
-                        ),
-                        xa_air_mk_fn(
-                            xa_air_fn_name(Fn),
-                            xa_air_fn_params(Fn),
-                            xa_air_fn_rets(Fn),
-                            xa_air_fn_effects(Fn),
-                            xa_air_fn_caps(Fn),
-                            al_nth(0, R2),
-                            al_nth(1, R2),
-                            xa_air_fn_valord(Fn),
-                            xa_air_fn_blkidx(Fn),
-                            xa_air_fn_attrs(Fn)
-                        )
+                        Icm0 = case (Dm0 =:= nil orelse Dm0 =:= []) of
+                            true -> nil;
+                            false -> al_nth(0, Dm0)
+                        end,
+                        BlksA = case al_truthy(WcP) of
+                            true -> xa_be_wasm_dm_fold_vref1_blks(Blks0, 0, Nb, Icm0, nil, nil);
+                            false -> Blks0
+                        end,
+                        case (Nb =< 1) of
+                            true ->
+                                case (BlksA =:= Blks0) of
+                                    true -> Fn;
+                                    false ->
+                                        xa_air_mk_fn(
+                                            xa_air_fn_name(Fn),
+                                            xa_air_fn_params(Fn),
+                                            xa_air_fn_rets(Fn),
+                                            xa_air_fn_effects(Fn),
+                                            xa_air_fn_caps(Fn),
+                                            BlksA,
+                                            xa_air_fn_valtbl(Fn),
+                                            xa_air_fn_valord(Fn),
+                                            xa_air_fn_blkidx(Fn),
+                                            xa_air_fn_attrs(Fn)
+                                        )
+                                end;
+                            false ->
+                                Sc0 = xa_be_wasm_gd_scan_blks(BlksA, 0, Nb, #{}, #{}),
+                                Vt0 = begin
+                                    V = xa_air_fn_valtbl(Fn),
+                                    case (V =:= nil orelse V =:= []) of
+                                        true -> #{};
+                                        false -> V
+                                    end
+                                end,
+                                R1 = xa_be_wasm_dm_pass1(
+                                    BlksA,
+                                    0,
+                                    Nb,
+                                    al_car(Sc0),
+                                    al_cdr(Sc0),
+                                    Icm0,
+                                    al_nth(3, Dm0),
+                                    al_nth(4, Dm0),
+                                    al_nth(5, Dm0),
+                                    al_nth(6, Dm0),
+                                    Vt0,
+                                    0,
+                                    nil
+                                ),
+                                Blks1 = al_nth(0, R1),
+                                Sc1 = xa_be_wasm_gd_scan_blks(Blks1, 0, Nb, #{}, #{}),
+                                In1 = xa_be_wasm_gd_pred_counts(Blks1, 0, Nb, #{}),
+                                Entry = xa_air_blk_name(xa_air_v_blk_at(Blks1, 0)),
+                                R2 = xa_be_wasm_dm_pass2(
+                                    Blks1,
+                                    0,
+                                    Nb,
+                                    Entry,
+                                    al_car(Sc1),
+                                    al_cdr(Sc1),
+                                    In1,
+                                    al_nth(1, R1),
+                                    al_nth(2, R1),
+                                    nil
+                                ),
+                                xa_air_mk_fn(
+                                    xa_air_fn_name(Fn),
+                                    xa_air_fn_params(Fn),
+                                    xa_air_fn_rets(Fn),
+                                    xa_air_fn_effects(Fn),
+                                    xa_air_fn_caps(Fn),
+                                    al_nth(0, R2),
+                                    al_nth(1, R2),
+                                    xa_air_fn_valord(Fn),
+                                    xa_air_fn_blkidx(Fn),
+                                    xa_air_fn_attrs(Fn)
+                                )
+                        end
                 end, Acc)
             )
     end.

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 129 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 132 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -3878,6 +3878,126 @@ fn xa_be_wasm_dm_pass2(blks: Val, bi: Val, nb: Val, entry: Val, bmap: Val, uc: V
     }
 }
 
+/// True when `opnd` is constant fixnum `1` (literal `imm-i 1` or SSA var mapped to `1` in `icm`).
+// local
+fn xa_be_wasm_dm_const1_p(opnd: Val, icm: Val) -> Val {
+    (
+        (al_eq(xa_air_v_op_tag(opnd), sym("imm-i")) && (xa_air_v_op_arg1(opnd) == 1)) ||
+        (al_eq(xa_air_v_op_tag(opnd), sym("var")) && (icm.get(xa_air_v_op_arg1(opnd)) == 1))
+    )
+}
+
+/// Rewrite direct `(call.rt rt_b_vec_ref v 1)` instructions in `insts[i..n)` to `(call.rt rt_wasm_vref1 v)`.
+// local
+fn xa_be_wasm_dm_vref1_insts(insts: Val, i: Val, n: Val, icm: Val, acc: Val, chg: Val) -> Val {
+    if (i >= n) {
+        if al_truthy(&(chg)) {
+            xa_air_list_to_vec(reverse(acc))
+        } else {
+            None
+        }
+    } else {
+        let ins = xa_air_v_inst_at(insts, i);
+        let a = xa_air_inst_args(ins);
+        let hit = if (xa_air_inst_op(ins).to_string() == "call.rt") {
+            if (xa_list_len(a) == 3) {
+                if al_eq(xa_air_v_op_tag(head(a)), sym("imm-sym")) {
+                    if (xa_air_v_op_arg1(head(a)).to_string() == "rt_b_vec_ref") {
+                        xa_be_wasm_dm_const1_p(nth(2, a), icm)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        xa_be_wasm_dm_vref1_insts(insts, al_wrap((i + 1)), n, icm, cons(
+            if al_truthy(&(hit)) {
+                xa_air_mk_inst(
+                    xa_air_inst_dsts(ins),
+                    "call.rt",
+                    vec![vec![sym("imm-sym"), "rt_wasm_vref1"], nth(1, a)],
+                    xa_air_inst_facts(ins),
+                    xa_air_inst_src(ins),
+                    xa_air_inst_attrs(ins)
+                )
+            } else {
+                ins
+            },
+            acc
+        ), (if al_truthy(&(chg)) { chg } else { hit }))
+    }
+}
+
+/// Rewrite direct `call.rt`/`tailcall.rt` of `rt_b_vec_ref` with constant index `1` to `rt_wasm_vref1` across `blks`.
+// local
+fn xa_be_wasm_dm_fold_vref1_blks(blks: Val, bi: Val, nb: Val, icm: Val, acc: Val, chg: Val) -> Val {
+    if (bi >= nb) {
+        if al_truthy(&(chg)) {
+            xa_air_list_to_vec(reverse(acc))
+        } else {
+            blks
+        }
+    } else {
+        let b = xa_air_v_blk_at(blks, bi);
+        let is = xa_air_blk_insts(b);
+        let nis = xa_be_wasm_dm_vref1_insts(is, 0, xa_air_v_ninsts(is), icm, None, None);
+        let tm = xa_air_blk_term(b);
+        let ta = (if tm.is_none() { None } else { xa_air_term_args(tm) });
+        let thit = if (!tm.is_none()) {
+            if (xa_air_term_op(tm).to_string() == "tailcall.rt") {
+                if (xa_list_len(ta) == 3) {
+                    if al_eq(xa_air_v_op_tag(head(ta)), sym("imm-sym")) {
+                        if (xa_air_v_op_arg1(head(ta)).to_string() == "rt_b_vec_ref") {
+                            xa_be_wasm_dm_const1_p(nth(2, ta), icm)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let ntm = if al_truthy(&(thit)) {
+            xa_air_mk_term(
+                "tailcall.rt",
+                vec![vec![sym("imm-sym"), "rt_wasm_vref1"], nth(1, ta)],
+                xa_air_term_src(tm),
+                xa_air_term_attrs(tm)
+            )
+        } else {
+            tm
+        };
+        xa_be_wasm_dm_fold_vref1_blks(blks, al_wrap((bi + 1)), nb, icm, cons(
+            if ((!nis.is_none()) || al_truthy(&(thit))) {
+                xa_air_mk_blk(
+                    xa_air_blk_id(b),
+                    xa_air_blk_name(b),
+                    xa_air_blk_params(b),
+                    (if nis.is_none() { is } else { nis }),
+                    ntm,
+                    xa_air_blk_attrs(b)
+                )
+            } else {
+                b
+            },
+            acc
+        ), (if al_truthy(&(chg)) { chg } else { (if (!nis.is_none()) { true } else { thit }) }))
+    }
+}
+
 /// Apply compact Wasm32 fast/slow diamond outlining across all functions in `fns`.
 pub fn xa_be_wasm_diet_diamonds_fns(fns: Val, acc: Val) -> Val {
     if fns.is_none() {
@@ -3886,39 +4006,69 @@ pub fn xa_be_wasm_diet_diamonds_fns(fns: Val, acc: Val) -> Val {
         let fn_ = head(fns);
         let blks0 = xa_air_fn_blocks(fn_);
         let nb = xa_air_v_nblks(blks0);
+        let wc_p = xa_air_v_has_attr_p(xa_air_fn_attrs(fn_), "wasm-compact");
         xa_be_wasm_diet_diamonds_fns(tail(fns), cons(
-            if (nb <= 1) {
+            if (nb <= 0) {
                 fn_
             } else {
                 {
-                    let sc0 = xa_be_wasm_gd_scan_blks(blks0, 0, nb, HashMap::new(), HashMap::new());
-                    let dm0 = xa_be_wasm_dm_scan_blks(blks0, 0, nb, HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new());
-                    let vt0 = {
-                        let v = xa_air_fn_valtbl(fn_);
-                        if v.is_none() {
-                            HashMap::new()
-                        } else {
-                            v
-                        }
+                    let dm0 = if (al_truthy(&(wc_p)) || (nb > 1)) {
+                        xa_be_wasm_dm_scan_blks(blks0, 0, nb, HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new())
+                    } else {
+                        None
                     };
-                    let r1 = xa_be_wasm_dm_pass1(blks0, 0, nb, head(sc0), tail(sc0), nth(0, dm0), nth(3, dm0), nth(4, dm0), nth(5, dm0), nth(6, dm0), vt0, 0, None);
-                    let blks1 = nth(0, r1);
-                    let sc1 = xa_be_wasm_gd_scan_blks(blks1, 0, nb, HashMap::new(), HashMap::new());
-                    let in1 = xa_be_wasm_gd_pred_counts(blks1, 0, nb, HashMap::new());
-                    let entry = xa_air_blk_name(xa_air_v_blk_at(blks1, 0));
-                    let r2 = xa_be_wasm_dm_pass2(blks1, 0, nb, entry, head(sc1), tail(sc1), in1, nth(1, r1), nth(2, r1), None);
-                    xa_air_mk_fn(
-                        xa_air_fn_name(fn_),
-                        xa_air_fn_params(fn_),
-                        xa_air_fn_rets(fn_),
-                        xa_air_fn_effects(fn_),
-                        xa_air_fn_caps(fn_),
-                        nth(0, r2),
-                        nth(1, r2),
-                        xa_air_fn_valord(fn_),
-                        xa_air_fn_blkidx(fn_),
-                        xa_air_fn_attrs(fn_)
-                    )
+                    let icm0 = (if dm0.is_none() { None } else { nth(0, dm0) });
+                    let blks_a = if al_truthy(&(wc_p)) {
+                        xa_be_wasm_dm_fold_vref1_blks(blks0, 0, nb, icm0, None, None)
+                    } else {
+                        blks0
+                    };
+                    if (nb <= 1) {
+                        if al_eq(blks_a, blks0) {
+                            fn_
+                        } else {
+                            xa_air_mk_fn(
+                                xa_air_fn_name(fn_),
+                                xa_air_fn_params(fn_),
+                                xa_air_fn_rets(fn_),
+                                xa_air_fn_effects(fn_),
+                                xa_air_fn_caps(fn_),
+                                blks_a,
+                                xa_air_fn_valtbl(fn_),
+                                xa_air_fn_valord(fn_),
+                                xa_air_fn_blkidx(fn_),
+                                xa_air_fn_attrs(fn_)
+                            )
+                        }
+                    } else {
+                        let sc0 = xa_be_wasm_gd_scan_blks(blks_a, 0, nb, HashMap::new(), HashMap::new());
+                        let vt0 = {
+                            let v = xa_air_fn_valtbl(fn_);
+                            if v.is_none() {
+                                HashMap::new()
+                            } else {
+                                v
+                            }
+                        };
+                        let r1 = xa_be_wasm_dm_pass1(blks_a, 0, nb, head(sc0), tail(sc0), icm0, nth(3, dm0), nth(4, dm0), nth(5, dm0), nth(6, dm0), vt0, 0, None);
+                        let blks1 = nth(0, r1);
+                        let sc1 = xa_be_wasm_gd_scan_blks(blks1, 0, nb, HashMap::new(), HashMap::new());
+                        let in1 = xa_be_wasm_gd_pred_counts(blks1, 0, nb, HashMap::new());
+                        let entry = xa_air_blk_name(xa_air_v_blk_at(blks1, 0));
+                        let r2 = xa_be_wasm_dm_pass2(blks1, 0, nb, entry, head(sc1), tail(sc1), in1, nth(1, r1), nth(2, r1), None);
+                        xa_air_mk_fn(
+                            xa_air_fn_name(fn_),
+                            xa_air_fn_params(fn_),
+                            xa_air_fn_rets(fn_),
+                            xa_air_fn_effects(fn_),
+                            xa_air_fn_caps(fn_),
+                            nth(0, r2),
+                            nth(1, r2),
+                            xa_air_fn_valord(fn_),
+                            xa_air_fn_blkidx(fn_),
+                            xa_air_fn_attrs(fn_)
+                        )
+                    }
                 }
             },
             acc

@@ -4215,23 +4215,30 @@ func xaBeA64ParMergePackedParts(_ codeChunks: Any?, _ dataForms: Any?, _ bssSize
     let codeEnd = nth(0, sh)
     let tbl1 = nth(1, sh)
     let placed = nth(2, sh)
-    let dseg = xaBeA64DataSegLayout(codeEnd, vbase)
+    let dseg0 = xaBeA64DataSegLayout(codeEnd, vbase)
+    let dlay0 = xaBeA64LayoutLoop(dataForms, 0, dseg0.1, nil, tbl1)
+    let dataSz0 = dlay0.0
+    let bssPad0 = xaBeA64AlignPad(dataSz0, 8)
+    let bssEnd0 = (dataSz0 + bssPad0) + bssSize
+    let rtBssOff0 = (rtBssSize == 0 ? bssEnd0 : xaBeA64AlignUp(bssEnd0, 16))
+    let dmemsz0 = rtBssOff0 + rtBssSize
+    let dseg = xaBeA64DataSegLayoutPg(codeEnd, vbase, dmemsz0)
     let dataOff = dseg.0
     let dataVaddr = dseg.1
-    let dlay = xaBeA64LayoutLoop(dataForms, 0, dataVaddr, nil, tbl1)
+    let dlay = (dataVaddr == dseg0.1 ? dlay0 : xaBeA64LayoutLoop(dataForms, 0, dataVaddr, nil, tbl1))
     let dataSz = dlay.0
     let tbl2 = dlay.1
     let bssPad = xaBeA64AlignPad(dataSz, 8)
     let bssVaddr = (dataVaddr + dataSz) + bssPad
     let bssEnd = (dataSz + bssPad) + bssSize
     let rtBssOff = (rtBssSize == 0 ? bssEnd : xaBeA64AlignUp(bssEnd, 16))
+    let dmemsz = rtBssOff + rtBssSize
     let tbl3 = xaBeA64BindBssLabels(
         rtBssLabels,
         dataVaddr + rtBssOff,
         tbl2.merging(["xa_bss_base": (bssVaddr, nil)]) { _, new in new }
     )
     let entry = xaBeA64LookupLbl("_start", tbl3, true)
-    let dmemsz = rtBssOff + rtBssSize
     let r0 = xaBeA64PushEhdr(entry, (jitNoteP != nil ? 3 : 2), nil)
     let r1 = xaBeA64PushPhdr(5, 0, vbase, codeEnd, codeEnd, 65536, r0)
     let r2 = xaBeA64PushPhdr(6, dataOff, dataVaddr, dataSz, dmemsz, 65536, r1)

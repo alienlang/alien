@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 74 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 82 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -39,6 +39,11 @@ function al_at(v: any, i: any): any { // at: string -> byte code; negative i cou
 function al_len(v: any): any { // len: nil -> 0n, strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
   if (v === null) return 0n;
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
+}
+function al_vec_ref(v: any, i: any): any { // negative i counts from the end; out of range is an error
+  const k = i < 0 ? v.length + al_idx(i) : al_idx(i);
+  if (k < 0 || k >= v.length) throw new Error("Index out of bounds");
+  return (v instanceof Uint8Array || v instanceof Int32Array) ? BigInt(v[k]) : v[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
 function al_mod(a: any, b: any): any { // integer floored modulo: result has the sign of b
   if (typeof a !== "bigint" || typeof b !== "bigint") throw new TypeError("mod expects integer operands");
@@ -628,6 +633,211 @@ export function xaBeX64EmitAllocHdr(rDst: unknown, hdr: unknown, st: unknown): u
   }
 }
 
+/** True when `ins` is a non-batched constant-size `l.alloc` eligible for x86-64 `-Os` direct `call rt_alloc`. */
+// local
+function xaBeX64OsDaInstP(ins: unknown): unknown {
+  return (
+    al_equal(al_str(xaAirInstOp(ins)), "l.alloc")
+      ? (() => {
+        const at = xaAirInstAttrs(ins);
+        const args = xaAirInstArgs(ins);
+        return (
+          (!(al_truthy(xaBeX64AttrFlagP(at, "alloc-batch-member"))))
+            ? (
+              (xaAirVGetAttr(at, "alloc-batch-total") === null)
+                ? (
+                  (!(al_truthy(xaBeX64AttrFlagP(at, "alloc-direct"))))
+                    ? (
+                      pairp(args)
+                        ? (
+                          pairp(tail(args))
+                            ? (
+                              al_eq(xaAirVOpTag(nth(0n, args)), sym("imm-i"))
+                                ? (
+                                  al_eq(xaAirVOpTag(nth(1n, args)), sym("imm-i"))
+                                    ? (() => {
+                                      const sz = xaAirVOpArg1(nth(0n, args));
+                                      return (
+                                        al_truthy(xaBeX64I32Fits(sz))
+                                          ? (al_bool((sz > 0n)) && (al_bool((sz <= 536870912n)) && al_bool((al_mod(sz, 8n) === 0n))))
+                                          : null
+                                      );
+                                    })()
+                                    : null
+                                )
+                                : null
+                            )
+                            : null
+                        )
+                        : null
+                    )
+                    : null
+                )
+                : null
+            )
+            : null
+        );
+      })()
+      : null
+  );
+}
+
+/** True when any successor in `ss` of block `b` (RPO number `rb`) forms an irreducible retreating edge. */
+// local
+function xaBeX64OsDaIrredS(ss: unknown, b: unknown, rb: unknown, rn: unknown, idom: unknown): unknown {
+  if ((ss === null)) {
+    return null;
+  } else if (al_truthy((() => {
+    const rs = (rn.get(head(ss)) ?? null);
+    return (
+      al_bool((!(rs === null))) &&
+      (al_bool((rs <= rb)) && al_bool((!(al_truthy(xaAirVDomP(head(ss), b, idom))))))
+    );
+  })())) {
+    return true;
+  } else {
+    return xaBeX64OsDaIrredS(tail(ss), b, rb, rn, idom);
+  }
+}
+
+/** True when any reachable block in `rpo` has a non-dominating retreating edge (irreducible cycle). */
+// local
+function xaBeX64OsDaIrredP(rpo: unknown, blks: unknown, blkidx: unknown, rn: unknown, idom: unknown): unknown {
+  if ((rpo === null)) {
+    return null;
+  } else if (al_truthy(xaBeX64OsDaIrredS(xaAirOptBlkSuccsOpt(al_vec_ref(blks, head(rpo)), blkidx, null), head(rpo), (rn.get(head(rpo)) ?? null), rn, idom))) {
+    return true;
+  } else {
+    return xaBeX64OsDaIrredP(tail(rpo), blks, blkidx, rn, idom);
+  }
+}
+
+/** Insert all block indices `ks` into loop-membership map `acc`. */
+// local
+function xaBeX64OsDaUnion(ks: unknown, acc: unknown): unknown {
+  if ((ks === null)) {
+    return acc;
+  } else {
+    return xaBeX64OsDaUnion(tail(ks), mapPut(acc, head(ks), true));
+  }
+}
+
+/** Compute the union of all natural loop bodies using a fresh visited map per header. */
+// local
+function xaBeX64OsDaLoopSet(hdrs: unknown, hm: unknown, predsM: unknown, rn: unknown, acc: unknown): unknown {
+  if ((hdrs === null)) {
+    return acc;
+  } else {
+    const body = xaAirOptLicmBodyWl((hm.get(head(hdrs)) ?? null), mapPut(new Map(), head(hdrs), true), predsM, rn);
+    return xaBeX64OsDaLoopSet(tail(hdrs), hm, predsM, rn, xaBeX64OsDaUnion(mapKeys(body), acc));
+  }
+}
+
+/** Stamp `"alloc-direct"` onto eligible `l.alloc` instructions in block vector `iv`; return `nil` if unchanged. */
+// local
+function xaBeX64OsDaRwIv(iv: unknown, i: bigint, n: bigint, acc: unknown, chg: unknown): unknown {
+  if ((i >= n)) {
+    if (al_truthy(chg)) {
+      return xaAirListToVec(reverse(acc));
+    } else {
+      return null;
+    }
+  } else {
+    const ins = al_vec_ref(iv, i);
+    if (al_truthy(xaBeX64OsDaInstP(ins))) {
+      const ni = xaAirMkInst(
+        xaAirInstDsts(ins),
+        xaAirInstOp(ins),
+        xaAirInstArgs(ins),
+        xaAirInstFacts(ins),
+        xaAirInstSrc(ins),
+        xaAirOptAttrsSet(xaAirInstAttrs(ins), "alloc-direct", true)
+      );
+      return xaBeX64OsDaRwIv(iv, al_wrap((i + 1n)), n, cons(ni, acc), true);
+    } else {
+      return xaBeX64OsDaRwIv(iv, al_wrap((i + 1n)), n, cons(ins, acc), chg);
+    }
+  }
+}
+
+/** Rewrite all non-loop blocks (absent from `lset`); return `nil` if no instruction changed. */
+// local
+function xaBeX64OsDaRwBlks(blks: unknown, i: bigint, nb: bigint, lset: unknown, acc: unknown, chg: unknown): unknown {
+  if ((i >= nb)) {
+    if (al_truthy(chg)) {
+      return xaAirListToVec(reverse(acc));
+    } else {
+      return null;
+    }
+  } else {
+    const blk = al_vec_ref(blks, i);
+    const iv = xaAirBlkInsts(blk);
+    const niv = (lset.has(i) ? null : xaBeX64OsDaRwIv(iv, 0n, al_len(iv), null, null));
+    const nblk = (
+      (niv === null)
+        ? blk
+        : xaAirMkBlk(
+          xaAirBlkId(blk),
+          xaAirBlkName(blk),
+          xaAirBlkParams(blk),
+          niv,
+          xaAirBlkTerm(blk),
+          xaAirBlkAttrs(blk)
+        )
+    );
+    return xaBeX64OsDaRwBlks(blks, al_wrap((i + 1n)), nb, lset, cons(nblk, acc), (al_truthy(chg) ? chg : al_bool((!(niv === null)))));
+  }
+}
+
+/**
+ * Mark non-loop, non-batched constant `l.alloc` instructions with `"alloc-direct"` under x86-64 `-Os`
+ * (bails on handlers, `h.case`, or irreducible cycles).
+ */
+export function xaBeX64MarkOsDirectAllocs(fn: unknown): unknown {
+  const at = xaAirFnAttrs(fn);
+  const blocks = xaAirFnBlocks(fn);
+  const nb = (vecp(blocks) ? al_len(blocks) : 0n);
+  const blkidx = xaAirFnBlkidx(fn);
+  if (((nb <= 0n) ||
+    (blkidx === null) ||
+    (!(al_truthy(xaAirVHasAttrP(at, "opt-size")))) ||
+    al_truthy(xaAirVHasAttrP(at, "isr")))) {
+    return fn;
+  } else {
+    const lset = (
+      (!(al_truthy(xaAirOptLicmHasRetreatP(blocks, 0n, nb, blkidx))))
+        ? new Map()
+        : (
+          (al_truthy(xaAirOptHasHandlerP(blocks, 0n, nb)) ||
+            al_truthy(xaAirOptRpoHasHcaseP(xaAirOptLicmIota(0n, nb, null), blocks)))
+            ? null
+            : (() => {
+              const pri = xaAirOptBlksPri(blocks, blkidx);
+              const rpo = nth(1n, pri);
+              const idom = nth(2n, pri);
+              const rn = xaAirOptBuildRpoNum(rpo, 0n, new Map());
+              const hm = xaAirOptLicmBackedges(rpo, blocks, blkidx, idom, new Map());
+              if (al_truthy(xaBeX64OsDaIrredP(rpo, blocks, blkidx, rn, idom))) {
+                return null;
+              } else {
+                return xaBeX64OsDaLoopSet(mapKeys(hm), hm, nth(0n, pri), rn, new Map());
+              }
+            })()
+        )
+    );
+    if ((lset === null)) {
+      return fn;
+    } else {
+      const nblks = xaBeX64OsDaRwBlks(blocks, 0n, nb, lset, null, null);
+      if ((nblks === null)) {
+        return fn;
+      } else {
+        return xaAirOptRebuildFn(fn, nblks);
+      }
+    }
+  }
+}
+
 /**
  * Emit fast bump-pointer allocation (r12/r13) for constant 8B-aligned sizes, supporting
  * batched nursery checks (alloc-batch-total / alloc-batch-member) and cold rt_alloc fallback.
@@ -713,14 +923,22 @@ export function xaBeX64EmitAlloc(dstXloc: unknown, args: unknown, attrs: unknown
       : null
   );
   if (al_truthy(constFastP)) {
-    const batchMemberP = xaBeX64AttrFlagP(attrs, "alloc-batch-member");
-    const btH = xaAirVGetAttr(attrs, "alloc-batch-total");
-    const ntot = (
-      ((!(btH === null)) && numberp(tail(btH)) && (tail(btH) >= immEffSz) && (tail(btH) <= 32768n))
-        ? tail(btH)
-        : immEffSz
-    );
-    return xaBeX64EmitAllocConstFast(dstXloc, immEffSz, ntot, xaAirVOpArg1(opHdr), batchMemberP, saves, fr, st);
+    if (al_truthy(xaBeX64AttrFlagP(attrs, "alloc-direct"))) {
+      const __th_1 = st;
+      const __th_2 = xaBeX64Emit([4n, 7n, immEffSz], __th_1);
+      const __th_3 = xaBeX64Emit([9n, "rt_alloc"], __th_2);
+      const __th_4 = xaBeX64EmitAllocHdr(0n, xaAirVOpArg1(opHdr), __th_3);
+      return xaBeX64StoreGpr(dstXloc, 0n, __th_4);
+    } else {
+      const batchMemberP = xaBeX64AttrFlagP(attrs, "alloc-batch-member");
+      const btH = xaAirVGetAttr(attrs, "alloc-batch-total");
+      const ntot = (
+        ((!(btH === null)) && numberp(tail(btH)) && (tail(btH) >= immEffSz) && (tail(btH) <= 32768n))
+          ? tail(btH)
+          : immEffSz
+      );
+      return xaBeX64EmitAllocConstFast(dstXloc, immEffSz, ntot, xaAirVOpArg1(opHdr), batchMemberP, saves, fr, st);
+    }
   } else {
     const opFill = (al_truthy(fillP) ? nth(2n, args) : null);
     const valFillP = (

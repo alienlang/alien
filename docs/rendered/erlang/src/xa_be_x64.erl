@@ -3099,7 +3099,20 @@ xa_be_x64_mir_inst_op(Ins, Opstr, C0, Vmap, VrepM, Target, AllCallerClobs, NogcF
             false -> 0
         end,
         AllocP = ((C2 =:= 97) andalso ((Opstr =:= "l.alloc") orelse (Opstr =:= "l.alloc.fill"))),
-        ColdAllocP = case al_truthy(AllocP) of true -> (Opstr =:= "l.alloc"); false -> nil end,
+        DirP = case al_truthy(AllocP) of
+            true ->
+                case (Opstr =:= "l.alloc") of
+                    true ->
+                        xa_be_x64_attr_flag_p(xa_air_inst_attrs(Ins), "alloc-direct");
+                    false -> nil
+                end;
+            false -> nil
+        end,
+        ColdAllocP = case al_truthy(AllocP) of
+            true ->
+                ((Opstr =:= "l.alloc") andalso (not al_truthy(DirP)));
+            false -> nil
+        end,
         Flags = case al_truthy(ColdAllocP) of
             true -> 257;
             false -> case al_truthy(AllocP) of
@@ -3109,7 +3122,10 @@ xa_be_x64_mir_inst_op(Ins, Opstr, C0, Vmap, VrepM, Target, AllCallerClobs, NogcF
         end,
         Con = xa_be_x64_mir_l_constraints(Opstr, C2),
         Ukind = (Con band 7),
-        Clobbers = xa_be_x64_mir_l_clobbers_con(Opstr, C2, Con, RawArgs, AllCallerClobs),
+        Clobbers = case al_truthy(DirP) of
+            true -> AllCallerClobs;
+            false -> xa_be_x64_mir_l_clobbers_con(Opstr, C2, Con, RawArgs, AllCallerClobs)
+        end,
         Uses = case (Ukind =:= 0) of
             true ->
                 case (VrepM =:= nil orelse VrepM =:= []) of

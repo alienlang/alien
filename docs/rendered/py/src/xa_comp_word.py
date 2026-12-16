@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 189 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 190 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1071,64 +1071,98 @@ def xa_air_h2l_word_emit_push(args, k, kf, float_2, ksb, dst, st):
     x_op = nth(2, args)
     uv = (xa_air_h2l_lookup_unboxed_f64(x_op, st) if al_truthy(float_2) else None)
     u64v = (xa_word_u64_lookup(x_op, st) if ((not al_truthy(float_2)) and al_num_eq(k, 8)) else None)
-    src = xa_air_h2l_st_src(st)
-    slow = xa_air_h2l_fresh_blk(st)
-    fail = head(slow)
-    join = xa_air_h2l_fresh_blk(tail(slow))
-    xr = (
-        cons(u64v, tail(join))
-        if (not (u64v is None))
-        else xa_air_h2l_word_push_val(x_op, float_2, kf, fail, src, tail(join))
-    )
-    sbm = xa_air_h2l_emit_fresh(
-        "i64",
-        "l.tc.load",
-        [[sym("imm-type"), "i64"], [sym("imm-sym"), "sandbox"]],
-        tail(xr)
-    )
-    s0 = xa_air_h2l_guard("l.ne", [[sym("var"), head(sbm)], [sym("imm-i"), 2]], fail, src, tail(sbm))
-    s1 = (s0 if al_truthy(ksb) else xa_air_h2l_emit_subtag_guard(sb_op, 208, fail, src, s0))
-    s3 = xa_air_h2l_word_owner_guard(sb_op, fail, src, s1)
-    nr = xa_air_h2l_emit_fresh("i64", "l.load", [[sym("imm-type"), "i64"], sb_op, [sym("imm-i"), 3]], s3)
-    capr = xa_air_h2l_emit_fresh(
-        "i64",
-        "l.load",
-        [[sym("imm-type"), "i64"], sb_op, [sym("imm-i"), 11]],
-        tail(nr)
-    )
-    endr = xa_air_h2l_emit_fresh(
-        "i64",
-        "l.add",
-        [[sym("var"), head(nr)], [sym("imm-i"), (8 if al_num_eq(k, 7) else k)]],
-        tail(capr)
-    )
-    s4 = xa_air_h2l_guard(
-        "l.ule",
-        [[sym("var"), head(endr)], [sym("var"), head(capr)]],
-        fail,
-        src,
-        tail(endr)
-    )
-    rw = (
-        cons([sym("var"), u64v], s4)
-        if (not (u64v is None))
-        else xa_air_h2l_word_push_raw(x_op, (k if al_truthy(float_2) else 0), head(xr), s4)
-    )
-    s5 = xa_air_h2l_word_push_store(sb_op, [sym("var"), head(nr)], head(rw), k, tail(rw))
-    n1 = xa_air_h2l_emit_fresh("i64", "l.add", [[sym("var"), head(nr)], [sym("imm-i"), k]], s5)
-    s6 = xa_air_h2l_emit_facts(
-        None,
-        "l.store",
-        [[sym("imm-type"), "i64"], sb_op, [sym("imm-i"), 3], [sym("var"), head(n1)]],
-        None,
-        None,
-        tail(n1)
-    )
-    s7 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(head(join), [xa_air_v_op_arg1(sb_op)], src), s6)
-    s8 = xa_air_h2l_open_blk(fail, None, ["cold"], s7)
-    ret = xa_air_h2l_word_push_cold(args, uv, u64v, s8)
-    s9 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(head(join), [head(ret)], src), tail(ret))
-    return xa_air_h2l_open_blk(head(join), [[dst, "val", None]], None, s9)
+    if al_truthy(xa_air_h2l_st_sz_p(st)):
+        return xa_air_h2l_word_push_direct(args, uv, u64v, dst, st)
+    else:
+        src = xa_air_h2l_st_src(st)
+        slow = xa_air_h2l_fresh_blk(st)
+        fail = head(slow)
+        join = xa_air_h2l_fresh_blk(tail(slow))
+        xr = (
+            cons(u64v, tail(join))
+            if (not (u64v is None))
+            else xa_air_h2l_word_push_val(x_op, float_2, kf, fail, src, tail(join))
+        )
+        sbm = xa_air_h2l_emit_fresh(
+            "i64",
+            "l.tc.load",
+            [[sym("imm-type"), "i64"], [sym("imm-sym"), "sandbox"]],
+            tail(xr)
+        )
+        s0 = xa_air_h2l_guard("l.ne", [[sym("var"), head(sbm)], [sym("imm-i"), 2]], fail, src, tail(sbm))
+        s1 = (s0 if al_truthy(ksb) else xa_air_h2l_emit_subtag_guard(sb_op, 208, fail, src, s0))
+        s3 = xa_air_h2l_word_owner_guard(sb_op, fail, src, s1)
+        nr = xa_air_h2l_emit_fresh("i64", "l.load", [[sym("imm-type"), "i64"], sb_op, [sym("imm-i"), 3]], s3)
+        capr = xa_air_h2l_emit_fresh(
+            "i64",
+            "l.load",
+            [[sym("imm-type"), "i64"], sb_op, [sym("imm-i"), 11]],
+            tail(nr)
+        )
+        endr = xa_air_h2l_emit_fresh(
+            "i64",
+            "l.add",
+            [[sym("var"), head(nr)], [sym("imm-i"), (8 if al_num_eq(k, 7) else k)]],
+            tail(capr)
+        )
+        s4 = xa_air_h2l_guard(
+            "l.ule",
+            [[sym("var"), head(endr)], [sym("var"), head(capr)]],
+            fail,
+            src,
+            tail(endr)
+        )
+        rw = (
+            cons([sym("var"), u64v], s4)
+            if (not (u64v is None))
+            else xa_air_h2l_word_push_raw(x_op, (k if al_truthy(float_2) else 0), head(xr), s4)
+        )
+        s5 = xa_air_h2l_word_push_store(sb_op, [sym("var"), head(nr)], head(rw), k, tail(rw))
+        n1 = xa_air_h2l_emit_fresh("i64", "l.add", [[sym("var"), head(nr)], [sym("imm-i"), k]], s5)
+        s6 = xa_air_h2l_emit_facts(
+            None,
+            "l.store",
+            [[sym("imm-type"), "i64"], sb_op, [sym("imm-i"), 3], [sym("var"), head(n1)]],
+            None,
+            None,
+            tail(n1)
+        )
+        s7 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(head(join), [xa_air_v_op_arg1(sb_op)], src), s6)
+        s8 = xa_air_h2l_open_blk(fail, None, ["cold"], s7)
+        ret = xa_air_h2l_word_push_cold(args, uv, u64v, s8)
+        s9 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(head(join), [head(ret)], src), tail(ret))
+        return xa_air_h2l_open_blk(head(join), [[dst, "val", None]], None, s9)
+
+# Size-compact `-Os`/`--wasm-compact` direct `call.rt` lowering for `rt_fbip_strbuf_push_*`, re-boxing elided f64/u64.
+# local
+def xa_air_h2l_word_push_direct(args, uv, u64v, dst, st):
+    if (not (uv is None)):
+        bx = xa_air_h2l_box_f64_to(uv, None, None, None, st)
+        return xa_air_h2l_emit_dst(
+            dst,
+            "val",
+            "call.rt",
+            [nth(0, args), nth(1, args), [sym("var"), head(bx)]],
+            None,
+            tail(bx)
+        )
+    elif (not (u64v is None)):
+        bx = xa_air_h2l_emit_fresh(
+            "val",
+            "call.rt",
+            [[sym("imm-sym"), "rt_w1d_u64_to_val"], [sym("var"), u64v]],
+            st
+        )
+        return xa_air_h2l_emit_dst(
+            dst,
+            "val",
+            "call.rt",
+            [nth(0, args), nth(1, args), [sym("var"), head(bx)]],
+            None,
+            tail(bx)
+        )
+    else:
+        return xa_air_h2l_emit_dst(dst, "val", "call.rt", args, None, st)
 
 # Value check of an inline append, as `(f64-var . state)`: the fixnum tag guard of an integer append (skipped when
 # `kf` proves it; no f64), or the unboxed f64 of a float append (the elided box's value, a proven f64's payload or a

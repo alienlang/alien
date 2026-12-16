@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 139 fns, 0 structs | 8 effectful]
+// [Alien pure view (ts) | 140 fns, 0 structs | 8 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -148,6 +148,42 @@ export function xaBeA64TrampolineIrShaken(cliMainP: unknown, shaniP: unknown, cr
 /** Share the low-level runtime trampolines while selecting the appropriate ELF startup dispatcher. */
 export function xaBeA64TrampolineIrOpts(cliMainP: unknown): unknown {
   return xaBeA64TrampolineIrShaken(cliMainP, true, true);
+}
+
+/**
+ * Emit a compact GC-safe AArch64 startup loop interning contiguous `xsym_*` globals from packed `xsymp_<id0>`
+ * (uses callee-saved raw `x23` = slot offset and `x24` = packed byte offset, saved/restored by caller).
+ */
+// local
+function xaBeA64InitSymsPacked(symord: unknown, cmod: unknown, acc: unknown): unknown {
+  const n = xaListLen(symord);
+  const sid0 = head(head(symord));
+  const slbl0 = xaObjSym("xsym_", sid0, cmod);
+  const plbl0 = xaObjSym("xsymp_", sid0, cmod);
+  const pfx = xaCmodXcmobjpfx(cmod);
+  const lLp = (".Lasi_lp_" + pfx);
+  const lDn = (".Lasi_dn_" + pfx);
+  const endOff = al_wrap((n * 8n));
+  const __th_1 = acc;
+  const __th_2 = cons([sym("movz"), 23n, 0n, 0n], __th_1);
+  const __th_3 = cons([sym("movz"), 24n, 0n, 0n], __th_2);
+  const __th_4 = cons([sym("lbl"), lLp], __th_3);
+  const __th_5 = xaBeA64EmitImm64Onto(16n, endOff, __th_4);
+  const __th_6 = cons([sym("cmp-r"), 23n, 16n], __th_5);
+  const __th_7 = cons([sym("bcond"), "cs", lDn], __th_6);
+  const __th_8 = cons([sym("adr-lbl"), 0n, plbl0], __th_7);
+  const __th_9 = cons([sym("add-r"), 0n, 0n, 24n], __th_8);
+  const __th_10 = cons([sym("ldr-b"), 1n, 0n, 0n], __th_9);
+  const __th_11 = cons([sym("add-i"), 0n, 0n, 1n], __th_10);
+  const __th_12 = cons([sym("add-i"), 16n, 1n, 2n], __th_11);
+  const __th_13 = cons([sym("add-r"), 24n, 24n, 16n], __th_12);
+  const __th_14 = cons([sym("bl"), "rt_intern_buf"], __th_13);
+  const __th_15 = cons([sym("adr-lbl"), 16n, slbl0], __th_14);
+  const __th_16 = cons([sym("add-r"), 16n, 16n, 23n], __th_15);
+  const __th_17 = cons([sym("str-x"), 0n, 16n, 0n], __th_16);
+  const __th_18 = cons([sym("add-i"), 23n, 23n, 8n], __th_17);
+  const __th_19 = cons([sym("b"), lLp], __th_18);
+  return cons([sym("lbl"), lDn], __th_19);
 }
 
 /**
@@ -473,19 +509,31 @@ export function xaBeA64InitProgramCore(initlbl: unknown, allowskip: unknown, cmo
   const nq0 = nth(0n, qr);
   const cmod1 = nth(1n, qr);
   const quocodeRev = nth(2n, qr);
+  const rsyms = reverse(xaCmodXcmsymord(cmod1));
+  const symLp = xaInitSymsLoopP(rsyms);
   const nslots = xaFrameSlotsCheck(((al_mod(al_wrap((1n + nq0)), 2n) === 1n) ? al_wrap((nq0 + 1n)) : nq0));
-  const totBelow = al_wrap((8n * al_wrap((1n + nslots))));
+  const totGc = al_wrap((8n * al_wrap((1n + nslots))));
+  const totBelow = (al_truthy(symLp) ? al_wrap((totGc + 16n)) : totGc);
+  const rawSv = (
+    al_truthy(symLp)
+      ? [
+        cons("x23", al_wrap((0n - al_wrap((totGc + 8n))))),
+        cons("x24", al_wrap((0n - al_wrap((totGc + 16n)))))
+      ]
+      : null
+  );
   const sbP = xaCmodSandboxP(cmod1);
   const _sbFchk = (
     (al_truthy(sbP) && (totBelow > 32768n))
       ? (() => { throw new Error("Sandbox frame size limit exceeded"); })()
       : true
   );
-  const symbigRev = (() => {
-    const __th_1 = null;
-    const __th_2 = xaBeA64InitSymsLoop(reverse(xaCmodXcmsymord(cmod1)), cmod1, __th_1);
-    return xaBeA64InitBigsLoop(reverse(xaCmodXcmbigord(cmod1)), cmod1, __th_2);
-  })();
+  const symRev = (
+    al_truthy(symLp)
+      ? xaBeA64InitSymsPacked(rsyms, cmod1, null)
+      : xaBeA64InitSymsLoop(rsyms, cmod1, null)
+  );
+  const symbigRev = xaBeA64InitBigsLoop(reverse(xaCmodXcmbigord(cmod1)), cmod1, symRev);
   const st0 = [null, null, cmod1];
   const st0a = xaBeA64Emit([sym("lbl"), initlbl], st0);
   const st0b = (
@@ -508,7 +556,8 @@ export function xaBeA64InitProgramCore(initlbl: unknown, allowskip: unknown, cmo
     const __th_5 = xaBeA64EmitImm64(16n, nslots, __th_4);
     const __th_6 = xaBeA64Emit([sym("stur-x"), 16n, 29n, -8n], __th_5);
     const __th_7 = xaBeA64Emit([sym("movz"), 16n, 7n, 0n], __th_6);
-    return xaBeA64InitNilSlotsLoop(0n, nslots, __th_7);
+    const __th_8 = xaBeA64InitNilSlotsLoop(0n, nslots, __th_7);
+    return xaBeA64SaveRawPairs(sym("x"), rawSv, __th_8);
   })();
   const st2 = [
     xaRevPrepend(reverse(quocodeRev), xaRevPrepend(reverse(symbigRev), nth(0n, st1))),
@@ -534,9 +583,10 @@ export function xaBeA64InitProgramCore(initlbl: unknown, allowskip: unknown, cmo
       ? (() => {
         const stEnd = (() => {
           const __th_1 = st2;
-          const __th_2 = xaBeA64Emit([sym("mov-rr"), 31n, 29n], __th_1);
-          const __th_3 = xaBeA64Emit([sym("ldp-post"), 29n, 30n, 31n, 2n], __th_2);
-          return xaBeA64Emit([sym("ret")], __th_3);
+          const __th_2 = xaBeA64RestoreRawPairs(sym("x"), rawSv, __th_1);
+          const __th_3 = xaBeA64Emit([sym("mov-rr"), 31n, 29n], __th_2);
+          const __th_4 = xaBeA64Emit([sym("ldp-post"), 29n, 30n, 31n, 2n], __th_3);
+          return xaBeA64Emit([sym("ret")], __th_4);
         })();
         if (al_truthy(hasTop)) {
           const __th_1 = stEnd;
@@ -579,9 +629,10 @@ export function xaBeA64InitProgramCore(initlbl: unknown, allowskip: unknown, cmo
             : st2b
         );
         const __th_1 = st3;
-        const __th_2 = xaBeA64Emit([sym("mov-rr"), 31n, 29n], __th_1);
-        const __th_3 = xaBeA64Emit([sym("ldp-post"), 29n, 30n, 31n, 2n], __th_2);
-        return xaBeA64Emit([sym("ret")], __th_3);
+        const __th_2 = xaBeA64RestoreRawPairs(sym("x"), rawSv, __th_1);
+        const __th_3 = xaBeA64Emit([sym("mov-rr"), 31n, 29n], __th_2);
+        const __th_4 = xaBeA64Emit([sym("ldp-post"), 29n, 30n, 31n, 2n], __th_3);
+        return xaBeA64Emit([sym("ret")], __th_4);
       })()
   );
   return cons(nth(2n, st4), reverse(nth(0n, st4)));

@@ -4449,8 +4449,9 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         return al_put(nogc_fns, fn0_name, true);
       }
     }();
+    const auto air_l_fn0a = al_if(al_truthy(fast_ra_p), [&]() { return air_l_fn0; }, [&]() { return xa_be_x64_mark_os_direct_allocs(air_l_fn0); });
     const auto rm = xa_be_x64_ra_remat_ipra(
-      air_l_fn0,
+      air_l_fn0a,
       fast_ra_p,
       check_p,
       target,

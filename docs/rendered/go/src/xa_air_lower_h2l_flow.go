@@ -2739,9 +2739,22 @@ func xaAirH2lEmitSharedTrapBlks(ents any, st any) any {
 		return st
 	} else {
 		e := alHead(ents)
+		kind := alHead(e)
 		return xaAirH2lEmitSharedTrapBlks(
 			alTail(ents),
-			xaAirH2lEmitTrapBlk(alHead(alTail(e)), alHead(e), alTail(alTail(e)), st),
+			func() any {
+				if alEqual(kind, "no-i64") {
+					return st
+				} else {
+					tblk := alHead(alTail(e))
+					rest := alTail(alTail(e))
+					if alEqual(kind, "i64") {
+						return xaAirH2lEmitTrapBlkParam(tblk, kind, alTail(rest), alHead(rest), st)
+					} else {
+						return xaAirH2lEmitTrapBlk(tblk, kind, rest, st)
+					}
+				}
+			}(),
 		)
 	}
 }
@@ -5608,12 +5621,22 @@ func xaAirH2lFnCore(fn any, fnBase any, dataMap any) any {
 	bpm := nth(2, fsel)
 	pbox := nth(2, finfo)
 	elideM := func() any { if (nth(1, finfo) == nil) { return em0 }; return xaAirH2lF64ElideSet(blocks, nb, valtbl, subst0, kmap1, conv0, bpm, finfo, nth(4, fsel)) }()
-	o2P := alAnd(
-		xaAirVHasAttrP(xaAirFnAttrs(fn), "loop-opt"),
+	fattrs := xaAirFnAttrs(fn)
+	szP := alOr(
+		xaAirVHasAttrP(fattrs, "opt-size"),
 		func() any {
-			return (!(alTruthy(xaAirVHasAttrP(xaAirFnAttrs(fn), "wasm-compact"))))
+			return xaAirVHasAttrP(fattrs, "wasm-compact")
 		},
 	)
+	o2P := func() any {
+		if alTruthy(szP) {
+			return alSym("size")
+		} else if alTruthy(xaAirVHasAttrP(fattrs, "loop-opt")) {
+			return true
+		} else {
+			return nil
+		}
+	}()
 	uvals0 := func() any { if alTruthy(nth(6, sr)) { return xaAirH2lReserveParams(fparams, valtbl) }; return nil }()
 	st0a := xaAirH2lStSetO2(
 		xaAirH2lStSetElidebox(
@@ -5641,7 +5664,16 @@ func xaAirH2lFnCore(fn any, fnBase any, dataMap any) any {
 			)
 		}
 	}()
-	st0b := func() any { if alTruthy(hasReg) { return xaAirH2lStSetTraptype(st0v, alSym("no-share")) }; return st0v }()
+	st0b := func() any {
+		if alTruthy(hasReg) {
+			return xaAirH2lStSetTraptype(st0v, alSym("no-share"))
+		} else if (alTruthy(xaAirVHasAttrP(fattrs, "tgt-wasm")) ||
+			(!(alTruthy(xaAirH2lMultiFixChkP(blocks, 0, nb, 0))))) {
+			return xaAirH2lStSetTraptype(st0v, []any{alCons("no-i64", nil)})
+		} else {
+			return st0v
+		}
+	}()
 	fpn := func() any { if (alLen(conv0) == 0) { return nil }; return xaAirH2lFpNames(mapKeys(conv0), nth(1, fsel), map[any]any{}, map[any]any{}, st0b) }()
 	fp := func() any { if (fpn == nil) { return nil }; return []any{alHead(alHead(fpn)), alTail(alHead(fpn)), bpm, nth(3, fsel)} }()
 	st0f := func() any { if (fpn == nil) { return st0b }; return alTail(fpn) }()

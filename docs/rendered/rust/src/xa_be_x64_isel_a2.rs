@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 74 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 82 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -15,6 +15,7 @@ impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> 
 macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
 alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
 fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
+fn al_vec_ref<T: Clone>(v: impl AsRef<[T]>, i: i64) -> T { let s = v.as_ref(); let k = if i < 0 { (s.len() as i64) + i } else { i }; s[k as usize].clone() }
 fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
@@ -617,6 +618,206 @@ pub fn xa_be_x64_emit_alloc_hdr(r_dst: Val, hdr: Val, st: Val) -> Val {
     }
 }
 
+/// True when `ins` is a non-batched constant-size `l.alloc` eligible for x86-64 `-Os` direct `call rt_alloc`.
+// local
+fn xa_be_x64_os_da_inst_p(ins: Val) -> Val {
+    if (xa_air_inst_op(ins).to_string() == "l.alloc") {
+        {
+            let at = xa_air_inst_attrs(ins);
+            let args = xa_air_inst_args(ins);
+            if (!(al_truthy(&(xa_be_x64_attr_flag_p(at, "alloc-batch-member"))))) {
+                if (xa_air_v_get_attr(at, "alloc-batch-total")).is_none() {
+                    if (!(al_truthy(&(xa_be_x64_attr_flag_p(at, "alloc-direct"))))) {
+                        if pairp(args) {
+                            if pairp(tail(args)) {
+                                if al_eq(xa_air_v_op_tag(nth(0, args)), sym("imm-i")) {
+                                    if al_eq(xa_air_v_op_tag(nth(1, args)), sym("imm-i")) {
+                                        {
+                                            let sz = xa_air_v_op_arg1(nth(0, args));
+                                            if al_truthy(&(xa_be_x64_i32_fits(sz))) {
+                                                ((sz > 0) && ((sz <= 536870912) && (al_mod(sz, 8) == 0)))
+                                            } else {
+                                                None
+                                            }
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
+    } else {
+        None
+    }
+}
+
+/// True when any successor in `ss` of block `b` (RPO number `rb`) forms an irreducible retreating edge.
+// local
+fn xa_be_x64_os_da_irred_s(ss: Val, b: Val, rb: Val, rn: Val, idom: Val) -> Val {
+    if ss.is_none() {
+        None
+    } else if al_truthy(&({
+        let rs = rn.get(head(ss));
+        ((!rs.is_none()) && ((rs <= rb) && (!(al_truthy(&(xa_air_v_dom_p(head(ss), b, idom)))))))
+    })) {
+        true
+    } else {
+        xa_be_x64_os_da_irred_s(tail(ss), b, rb, rn, idom)
+    }
+}
+
+/// True when any reachable block in `rpo` has a non-dominating retreating edge (irreducible cycle).
+// local
+fn xa_be_x64_os_da_irred_p(rpo: Val, blks: Val, blkidx: Val, rn: Val, idom: Val) -> Val {
+    if rpo.is_none() {
+        None
+    } else if al_truthy(&(xa_be_x64_os_da_irred_s(xa_air_opt_blk_succs_opt(al_vec_ref(blks, head(rpo)), blkidx, None), head(rpo), rn.get(head(rpo)), rn, idom))) {
+        true
+    } else {
+        xa_be_x64_os_da_irred_p(tail(rpo), blks, blkidx, rn, idom)
+    }
+}
+
+/// Insert all block indices `ks` into loop-membership map `acc`.
+// local
+fn xa_be_x64_os_da_union(ks: Val, acc: Val) -> Val {
+    if ks.is_none() {
+        acc
+    } else {
+        xa_be_x64_os_da_union(tail(ks), map_put(acc, head(ks), true))
+    }
+}
+
+/// Compute the union of all natural loop bodies using a fresh visited map per header.
+// local
+fn xa_be_x64_os_da_loop_set(hdrs: Val, hm: Val, preds_m: Val, rn: Val, acc: Val) -> Val {
+    if hdrs.is_none() {
+        acc
+    } else {
+        let body = xa_air_opt_licm_body_wl(hm.get(head(hdrs)), map_put(HashMap::new(), head(hdrs), true), preds_m, rn);
+        xa_be_x64_os_da_loop_set(tail(hdrs), hm, preds_m, rn, xa_be_x64_os_da_union(map_keys(body), acc))
+    }
+}
+
+/// Stamp `"alloc-direct"` onto eligible `l.alloc` instructions in block vector `iv`; return `nil` if unchanged.
+// local
+fn xa_be_x64_os_da_rw_iv(iv: Val, i: i64, n: i64, acc: Val, chg: Val) -> Val {
+    if (i >= n) {
+        if al_truthy(&(chg)) {
+            xa_air_list_to_vec(reverse(acc))
+        } else {
+            None
+        }
+    } else {
+        let ins = al_vec_ref(iv, i);
+        if al_truthy(&(xa_be_x64_os_da_inst_p(ins))) {
+            let ni = xa_air_mk_inst(
+                xa_air_inst_dsts(ins),
+                xa_air_inst_op(ins),
+                xa_air_inst_args(ins),
+                xa_air_inst_facts(ins),
+                xa_air_inst_src(ins),
+                xa_air_opt_attrs_set(xa_air_inst_attrs(ins), "alloc-direct", true)
+            );
+            xa_be_x64_os_da_rw_iv(iv, al_wrap((i + 1)), n, cons(ni, acc), true)
+        } else {
+            xa_be_x64_os_da_rw_iv(iv, al_wrap((i + 1)), n, cons(ins, acc), chg)
+        }
+    }
+}
+
+/// Rewrite all non-loop blocks (absent from `lset`); return `nil` if no instruction changed.
+// local
+fn xa_be_x64_os_da_rw_blks(blks: Val, i: i64, nb: i64, lset: Val, acc: Val, chg: Val) -> Val {
+    if (i >= nb) {
+        if al_truthy(&(chg)) {
+            xa_air_list_to_vec(reverse(acc))
+        } else {
+            None
+        }
+    } else {
+        let blk = al_vec_ref(blks, i);
+        let iv = xa_air_blk_insts(blk);
+        let niv = (if lset.contains_key(i) { None } else { xa_be_x64_os_da_rw_iv(iv, 0, iv.len(), None, None) });
+        let nblk = if niv.is_none() {
+            blk
+        } else {
+            xa_air_mk_blk(
+                xa_air_blk_id(blk),
+                xa_air_blk_name(blk),
+                xa_air_blk_params(blk),
+                niv,
+                xa_air_blk_term(blk),
+                xa_air_blk_attrs(blk)
+            )
+        };
+        xa_be_x64_os_da_rw_blks(blks, al_wrap((i + 1)), nb, lset, cons(nblk, acc), (if al_truthy(&(chg)) { chg } else { (!niv.is_none()) }))
+    }
+}
+
+/// Mark non-loop, non-batched constant `l.alloc` instructions with `"alloc-direct"` under x86-64 `-Os`
+/// (bails on handlers, `h.case`, or irreducible cycles).
+pub fn xa_be_x64_mark_os_direct_allocs(fn_: Val) -> Val {
+    let at = xa_air_fn_attrs(fn_);
+    let blocks = xa_air_fn_blocks(fn_);
+    let nb = (if vecp(blocks) { blocks.len() } else { 0 });
+    let blkidx = xa_air_fn_blkidx(fn_);
+    if ((nb <= 0) ||
+        blkidx.is_none() ||
+        (!(al_truthy(&(xa_air_v_has_attr_p(at, "opt-size"))))) ||
+        al_truthy(&(xa_air_v_has_attr_p(at, "isr")))) {
+        fn_
+    } else {
+        let lset = if (!(al_truthy(&(xa_air_opt_licm_has_retreat_p(blocks, 0, nb, blkidx))))) {
+            HashMap::new()
+        } else {
+            if (al_truthy(&(xa_air_opt_has_handler_p(blocks, 0, nb))) ||
+                    al_truthy(&(xa_air_opt_rpo_has_hcase_p(xa_air_opt_licm_iota(0, nb, None), blocks)))) {
+                None
+            } else {
+                {
+                    let pri = xa_air_opt_blks_pri(blocks, blkidx);
+                    let rpo = nth(1, pri);
+                    let idom = nth(2, pri);
+                    let rn = xa_air_opt_build_rpo_num(rpo, 0, HashMap::new());
+                    let hm = xa_air_opt_licm_backedges(rpo, blocks, blkidx, idom, HashMap::new());
+                    if al_truthy(&(xa_be_x64_os_da_irred_p(rpo, blocks, blkidx, rn, idom))) {
+                        None
+                    } else {
+                        xa_be_x64_os_da_loop_set(map_keys(hm), hm, nth(0, pri), rn, HashMap::new())
+                    }
+                }
+            }
+        };
+        if lset.is_none() {
+            fn_
+        } else {
+            let nblks = xa_be_x64_os_da_rw_blks(blocks, 0, nb, lset, None, None);
+            if nblks.is_none() {
+                fn_
+            } else {
+                xa_air_opt_rebuild_fn(fn_, nblks)
+            }
+        }
+    }
+}
+
 /// Emit fast bump-pointer allocation (r12/r13) for constant 8B-aligned sizes, supporting
 /// batched nursery checks (alloc-batch-total / alloc-batch-member) and cold rt_alloc fallback.
 pub fn xa_be_x64_emit_alloc_const_fast(dst_xloc: Val, n: Val, ntot: Val, hdr: Val, batch_member_p: Val, saves: Val, fr: Val, st: Val) -> Val {
@@ -702,17 +903,25 @@ pub fn xa_be_x64_emit_alloc(dst_xloc: Val, args: Val, attrs: Val, fill_p: Val, v
         None
     };
     if al_truthy(&(const_fast_p)) {
-        let batch_member_p = xa_be_x64_attr_flag_p(attrs, "alloc-batch-member");
-        let bt_h = xa_air_v_get_attr(attrs, "alloc-batch-total");
-        let ntot = if ((!bt_h.is_none()) &&
-                numberp(tail(bt_h)) &&
-                (tail(bt_h) >= imm_eff_sz) &&
-                (tail(bt_h) <= 32768)) {
-            tail(bt_h)
+        if al_truthy(&(xa_be_x64_attr_flag_p(attrs, "alloc-direct"))) {
+            let __th_1 = st;
+            let __th_2 = xa_be_x64_emit(vec![4, 7, imm_eff_sz], __th_1);
+            let __th_3 = xa_be_x64_emit(vec![9, "rt_alloc"], __th_2);
+            let __th_4 = xa_be_x64_emit_alloc_hdr(0, xa_air_v_op_arg1(op_hdr), __th_3);
+            xa_be_x64_store_gpr(dst_xloc, 0, __th_4)
         } else {
-            imm_eff_sz
-        };
-        xa_be_x64_emit_alloc_const_fast(dst_xloc, imm_eff_sz, ntot, xa_air_v_op_arg1(op_hdr), batch_member_p, saves, fr, st)
+            let batch_member_p = xa_be_x64_attr_flag_p(attrs, "alloc-batch-member");
+            let bt_h = xa_air_v_get_attr(attrs, "alloc-batch-total");
+            let ntot = if ((!bt_h.is_none()) &&
+                    numberp(tail(bt_h)) &&
+                    (tail(bt_h) >= imm_eff_sz) &&
+                    (tail(bt_h) <= 32768)) {
+                tail(bt_h)
+            } else {
+                imm_eff_sz
+            };
+            xa_be_x64_emit_alloc_const_fast(dst_xloc, imm_eff_sz, ntot, xa_air_v_op_arg1(op_hdr), batch_member_p, saves, fr, st)
+        }
     } else {
         let op_fill = (if al_truthy(&(fill_p)) { nth(2, args) } else { None });
         let val_fill_p = if al_truthy(&(fill_p)) {

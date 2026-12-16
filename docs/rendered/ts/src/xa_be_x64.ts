@@ -3242,11 +3242,20 @@ function xaBeX64MirInstOp(ins: unknown, opstr: unknown, c0: unknown, vmap: unkno
   if ((c0 === 108n)) {
     const c2 = ((al_len(opstr) > 2n) ? al_at(opstr, 2n) : 0n);
     const allocP = (al_bool((c2 === 97n)) && (al_equal(opstr, "l.alloc") || al_equal(opstr, "l.alloc.fill")));
-    const coldAllocP = (al_truthy(allocP) ? al_equal(opstr, "l.alloc") : null);
+    const dirP = (
+      al_truthy(allocP)
+        ? (al_equal(opstr, "l.alloc") ? xaBeX64AttrFlagP(xaAirInstAttrs(ins), "alloc-direct") : null)
+        : null
+    );
+    const coldAllocP = (al_truthy(allocP) ? (al_equal(opstr, "l.alloc") && al_bool((!al_truthy(dirP)))) : null);
     const flags = (al_truthy(coldAllocP) ? 257n : (al_truthy(allocP) ? 1n : 0n));
     const con = xaBeX64MirLConstraints(opstr, c2);
     const ukind = (con & 7n);
-    const clobbers = xaBeX64MirLClobbersCon(opstr, c2, con, rawArgs, allCallerClobs);
+    const clobbers = (
+      al_truthy(dirP)
+        ? allCallerClobs
+        : xaBeX64MirLClobbersCon(opstr, c2, con, rawArgs, allCallerClobs)
+    );
     const uses = (
       (ukind === 0n)
         ? (

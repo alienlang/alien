@@ -3607,9 +3607,22 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     return st;
   } else {
     const auto e = al_head(ents);
+    const auto kind = al_head(e);
     return xa_air_h2l_emit_shared_trap_blks(
       al_tail(ents),
-      xa_air_h2l_emit_trap_blk(al_head(al_tail(e)), al_head(e), al_tail(al_tail(e)), st)
+      [&]() -> AlVal {
+        if (al_equal(kind, "no-i64")) {
+          return st;
+        } else {
+          const auto tblk = al_head(al_tail(e));
+          const auto rest = al_tail(al_tail(e));
+          if (al_equal(kind, "i64")) {
+            return xa_air_h2l_emit_trap_blk_param(tblk, kind, al_tail(rest), al_head(rest), st);
+          } else {
+            return xa_air_h2l_emit_trap_blk(tblk, kind, rest, st);
+          }
+        }
+      }()
     );
   }
 }
@@ -6781,12 +6794,22 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       );
     }
   }();
-  const auto o2_p = al_and(
-    xa_air_v_has_attr_p(xa_air_fn_attrs(fn), "loop-opt"),
+  const auto fattrs = xa_air_fn_attrs(fn);
+  const auto sz_p = al_or(
+    xa_air_v_has_attr_p(fattrs, "opt-size"),
     [&]() -> AlVal {
-      return (!(al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(fn), "wasm-compact"))));
+      return xa_air_v_has_attr_p(fattrs, "wasm-compact");
     }
   );
+  const auto o2_p = [&]() -> AlVal {
+    if (al_truthy(sz_p)) {
+      return al_sym("size");
+    } else if (al_truthy(xa_air_v_has_attr_p(fattrs, "loop-opt"))) {
+      return true;
+    } else {
+      return nullptr;
+    }
+  }();
   const auto uvals0 = al_if(al_truthy(al_nth(int64_t{6}, sr)), [&]() { return xa_air_h2l_reserve_params(fparams, valtbl); }, [&]() { return nullptr; });
   const auto st0a = xa_air_h2l_st_set_o2(
     xa_air_h2l_st_set_elidebox(
@@ -6814,7 +6837,16 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       );
     }
   }();
-  const auto st0b = al_if(al_truthy(has_reg), [&]() { return xa_air_h2l_st_set_traptype(st0v, al_sym("no-share")); }, [&]() { return st0v; });
+  const auto st0b = [&]() -> AlVal {
+    if (al_truthy(has_reg)) {
+      return xa_air_h2l_st_set_traptype(st0v, al_sym("no-share"));
+    } else if (al_truthy(xa_air_v_has_attr_p(fattrs, "tgt-wasm")) ||
+      (!(al_truthy(xa_air_h2l_multi_fix_chk_p(blocks, int64_t{0}, nb, int64_t{0}))))) {
+      return xa_air_h2l_st_set_traptype(st0v, al_list(al_cons("no-i64", nullptr)));
+    } else {
+      return st0v;
+    }
+  }();
   const auto fpn = [&]() -> AlVal {
     if (al_len(conv0) == int64_t{0}) {
       return nullptr;

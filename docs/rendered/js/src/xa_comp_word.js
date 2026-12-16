@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 189 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 190 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1298,53 +1298,85 @@ function xaAirH2lWordEmitPush(args, k, kf, float_2, ksb, dst, st) {
   const xOp = nth(2n, args);
   const uv = (al_truthy(float_2) ? xaAirH2lLookupUnboxedF64(xOp, st) : null);
   const u64v = (((!al_truthy(float_2)) && (k === 8n)) ? xaWordU64Lookup(xOp, st) : null);
-  const src = xaAirH2lStSrc(st);
-  const slow = xaAirH2lFreshBlk(st);
-  const fail = head(slow);
-  const join = xaAirH2lFreshBlk(tail(slow));
-  const xr = (
-    (!(u64v === null))
-      ? cons(u64v, tail(join))
-      : xaAirH2lWordPushVal(xOp, float_2, kf, fail, src, tail(join))
-  );
-  const sbm = xaAirH2lEmitFresh(
-    "i64",
-    "l.tc.load",
-    [[sym("imm-type"), "i64"], [sym("imm-sym"), "sandbox"]],
-    tail(xr)
-  );
-  const s0 = xaAirH2lGuard("l.ne", [[sym("var"), head(sbm)], [sym("imm-i"), 2n]], fail, src, tail(sbm));
-  const s1 = (al_truthy(ksb) ? s0 : xaAirH2lEmitSubtagGuard(sbOp, 208n, fail, src, s0));
-  const s3 = xaAirH2lWordOwnerGuard(sbOp, fail, src, s1);
-  const nr = xaAirH2lEmitFresh("i64", "l.load", [[sym("imm-type"), "i64"], sbOp, [sym("imm-i"), 3n]], s3);
-  const capr = xaAirH2lEmitFresh("i64", "l.load", [[sym("imm-type"), "i64"], sbOp, [sym("imm-i"), 11n]], tail(nr));
-  const endr = xaAirH2lEmitFresh(
-    "i64",
-    "l.add",
-    [[sym("var"), head(nr)], [sym("imm-i"), ((k === 7n) ? 8n : k)]],
-    tail(capr)
-  );
-  const s4 = xaAirH2lGuard("l.ule", [[sym("var"), head(endr)], [sym("var"), head(capr)]], fail, src, tail(endr));
-  const rw = (
-    (!(u64v === null))
-      ? cons([sym("var"), u64v], s4)
-      : xaAirH2lWordPushRaw(xOp, (al_truthy(float_2) ? k : 0n), head(xr), s4)
-  );
-  const s5 = xaAirH2lWordPushStore(sbOp, [sym("var"), head(nr)], head(rw), k, tail(rw));
-  const n1 = xaAirH2lEmitFresh("i64", "l.add", [[sym("var"), head(nr)], [sym("imm-i"), k]], s5);
-  const s6 = xaAirH2lEmitFacts(
-    null,
-    "l.store",
-    [[sym("imm-type"), "i64"], sbOp, [sym("imm-i"), 3n], [sym("var"), head(n1)]],
-    null,
-    null,
-    tail(n1)
-  );
-  const s7 = xaAirH2lCloseBlk(xaAirH2lJumpTerm(head(join), [xaAirVOpArg1(sbOp)], src), s6);
-  const s8 = xaAirH2lOpenBlk(fail, null, ["cold"], s7);
-  const ret = xaAirH2lWordPushCold(args, uv, u64v, s8);
-  const s9 = xaAirH2lCloseBlk(xaAirH2lJumpTerm(head(join), [head(ret)], src), tail(ret));
-  return xaAirH2lOpenBlk(head(join), [[dst, "val", null]], null, s9);
+  if (al_truthy(xaAirH2lStSzP(st))) {
+    return xaAirH2lWordPushDirect(args, uv, u64v, dst, st);
+  } else {
+    const src = xaAirH2lStSrc(st);
+    const slow = xaAirH2lFreshBlk(st);
+    const fail = head(slow);
+    const join = xaAirH2lFreshBlk(tail(slow));
+    const xr = (
+      (!(u64v === null))
+        ? cons(u64v, tail(join))
+        : xaAirH2lWordPushVal(xOp, float_2, kf, fail, src, tail(join))
+    );
+    const sbm = xaAirH2lEmitFresh(
+      "i64",
+      "l.tc.load",
+      [[sym("imm-type"), "i64"], [sym("imm-sym"), "sandbox"]],
+      tail(xr)
+    );
+    const s0 = xaAirH2lGuard("l.ne", [[sym("var"), head(sbm)], [sym("imm-i"), 2n]], fail, src, tail(sbm));
+    const s1 = (al_truthy(ksb) ? s0 : xaAirH2lEmitSubtagGuard(sbOp, 208n, fail, src, s0));
+    const s3 = xaAirH2lWordOwnerGuard(sbOp, fail, src, s1);
+    const nr = xaAirH2lEmitFresh("i64", "l.load", [[sym("imm-type"), "i64"], sbOp, [sym("imm-i"), 3n]], s3);
+    const capr = xaAirH2lEmitFresh("i64", "l.load", [[sym("imm-type"), "i64"], sbOp, [sym("imm-i"), 11n]], tail(nr));
+    const endr = xaAirH2lEmitFresh(
+      "i64",
+      "l.add",
+      [[sym("var"), head(nr)], [sym("imm-i"), ((k === 7n) ? 8n : k)]],
+      tail(capr)
+    );
+    const s4 = xaAirH2lGuard("l.ule", [[sym("var"), head(endr)], [sym("var"), head(capr)]], fail, src, tail(endr));
+    const rw = (
+      (!(u64v === null))
+        ? cons([sym("var"), u64v], s4)
+        : xaAirH2lWordPushRaw(xOp, (al_truthy(float_2) ? k : 0n), head(xr), s4)
+    );
+    const s5 = xaAirH2lWordPushStore(sbOp, [sym("var"), head(nr)], head(rw), k, tail(rw));
+    const n1 = xaAirH2lEmitFresh("i64", "l.add", [[sym("var"), head(nr)], [sym("imm-i"), k]], s5);
+    const s6 = xaAirH2lEmitFacts(
+      null,
+      "l.store",
+      [[sym("imm-type"), "i64"], sbOp, [sym("imm-i"), 3n], [sym("var"), head(n1)]],
+      null,
+      null,
+      tail(n1)
+    );
+    const s7 = xaAirH2lCloseBlk(xaAirH2lJumpTerm(head(join), [xaAirVOpArg1(sbOp)], src), s6);
+    const s8 = xaAirH2lOpenBlk(fail, null, ["cold"], s7);
+    const ret = xaAirH2lWordPushCold(args, uv, u64v, s8);
+    const s9 = xaAirH2lCloseBlk(xaAirH2lJumpTerm(head(join), [head(ret)], src), tail(ret));
+    return xaAirH2lOpenBlk(head(join), [[dst, "val", null]], null, s9);
+  }
+}
+
+/** Size-compact `-Os`/`--wasm-compact` direct `call.rt` lowering for `rt_fbip_strbuf_push_*`, re-boxing elided f64/u64. */
+// local
+function xaAirH2lWordPushDirect(args, uv, u64v, dst, st) {
+  if ((!(uv === null))) {
+    const bx = xaAirH2lBoxF64To(uv, null, null, null, st);
+    return xaAirH2lEmitDst(
+      dst,
+      "val",
+      "call.rt",
+      [nth(0n, args), nth(1n, args), [sym("var"), head(bx)]],
+      null,
+      tail(bx)
+    );
+  } else if ((!(u64v === null))) {
+    const bx = xaAirH2lEmitFresh("val", "call.rt", [[sym("imm-sym"), "rt_w1d_u64_to_val"], [sym("var"), u64v]], st);
+    return xaAirH2lEmitDst(
+      dst,
+      "val",
+      "call.rt",
+      [nth(0n, args), nth(1n, args), [sym("var"), head(bx)]],
+      null,
+      tail(bx)
+    );
+  } else {
+    return xaAirH2lEmitDst(dst, "val", "call.rt", args, null, st);
+  }
 }
 
 /**
