@@ -2568,10 +2568,11 @@ end, al_nth(1, ColdFirst), true);
     SzP = xa_air_v_has_attr_p(xa_air_fn_attrs(AirLFn), "opt-size"),
     LeafCabiP = (not al_null(xa_be_leaf_ctx_of(DataMap))),
     MvRetP = (xa_be_x64_ret_gpr_count(xa_air_fn_rets(AirLFn), 0) >= 2),
+    NoStk11P = (is_map(DataMap) andalso maps:is_key('xa-leaf-no-stk11-fwd', DataMap)),
     IrPeep = case al_truthy(IsrP) of
         true -> IrRaw;
         false ->
-            xa_be_x64_peephole_sv_ex(
+            xa_be_x64_peephole_sv_ex2(
                 IrRaw,
                 Fr,
                 HasSw,
@@ -2581,7 +2582,8 @@ end, al_nth(1, ColdFirst), true);
                 ColdFirst,
                 CallArM,
                 SvM,
-                MvRetP
+                MvRetP,
+                NoStk11P
             )
     end,
     IrRcs = case (al_truthy(IsrP) orelse al_truthy(LeafCabiP)) of

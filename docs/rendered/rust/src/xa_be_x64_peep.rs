@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 141 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 144 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -244,10 +244,85 @@ fn xa_be_x64_peep_note_pred(m: Val, lbl: Val, fact: Val) -> Val {
     }
 }
 
+/// True when `ins` is a positive caller-stack load `[rbp + >=16]` into scratch register `r11`.
+// local
+fn xa_be_x64_peep_stk_r11_load_p(ins: Val) -> Val {
+    let op = head(ins);
+    (
+        ((op == 2) || ((op == 38) || (op == 135))) &&
+        ((nth(1, ins) == 11) && ((nth(2, ins) == 5) && (numberp(nth(3, ins)) && (nth(3, ins) >= 16))))
+    )
+}
+
+/// True when `ins` is a straight-line in-place `r11` tag-conversion op emitted between a caller-stack load
+/// `[rbp + >=16]` and its private spill store `(3 5 off 11)`.
+// local
+fn xa_be_x64_peep_stk_r11_conv_p(ins: Val) -> Val {
+    (
+        (ins == vec![34, 11, 3]) ||
+        (
+            (ins == vec![145, 32, 11, 11]) ||
+            (
+                (ins == vec![28, 11, 11]) ||
+                (
+                    (ins == vec![10, 11, 0]) ||
+                    ((ins == vec![140, "ne", 11]) || ((ins == vec![141, 11]) || (ins == vec![56, 11, 11])))
+                )
+            )
+        )
+    )
+}
+
+/// Step caller-stack `r11` tracker across `ins`: 1..5 holds remaining conversion fuel after a caller-stack load,
+/// -1 marks a caller-stack `(3 5 off 11)` store immediately preceding a jump, and 0 resets on any other op.
+// local
+fn xa_be_x64_peep_stk_r11_step(ins: Val, st: Val) -> Val {
+    let op = head(ins);
+    if ((op == 50) || (op == 51) || (op == 191) || (op == 267)) {
+        st
+    } else if al_truthy(&(xa_be_x64_peep_stk_r11_load_p(ins))) {
+        5
+    } else if ((st > 0) && (op == 3) && (head(tail(ins)) == 5) && (nth(2, ins) < 0) && (nth(3, ins) == 11)) {
+        -1
+    } else if ((st > 1) && al_truthy(&(xa_be_x64_peep_stk_r11_conv_p(ins)))) {
+        al_wrap((st - 1))
+    } else {
+        0
+    }
+}
+
+/// Track the unique negative `[rbp + off]` caller-stack `r11` spill slot with zero subsequent private stack stores
+/// or negative-rbp address-takes (`0` when none or blocked); used by `xa-be-x64-peep-run-ex-tail` to allow `r11`
+/// promotion only when no later private store would force `xa-be-leaf-promo-walk` to reject it.
+// local
+fn xa_be_x64_peep_stk11_upd(ins: Val, st1: Val, allow: Val) -> Val {
+    if (st1 == -1) {
+        let off = nth(2, ins);
+        if (allow == off) {
+            0
+        } else {
+            off
+        }
+    } else if (allow == 0) {
+        0
+    } else {
+        let op = head(ins);
+        if ((((op == 3) || (op == 39) || (op == 96) || (op == 136) || (op == 142) || (op == 144)) &&
+                (nth(1, ins) == 5) &&
+                numberp(nth(2, ins)) &&
+                (nth(2, ins) < 0)) ||
+            ((op == 14) && (nth(2, ins) == 5) && numberp(nth(3, ins)) && (nth(3, ins) < 0))) {
+            0
+        } else {
+            allow
+        }
+    }
+}
+
 /// A single predecessor can supply either a slot store or a register copy, never both.
 // local
-fn xa_be_x64_peep_pred_fact(ins: Val) -> Val {
-    if ins.is_none() {
+fn xa_be_x64_peep_pred_fact(ins: Val, stk11: Val) -> Val {
+    if (ins.is_none() || (stk11 == -1)) {
         sym("bad")
     } else if ((head(ins) == 3) && (head(tail(ins)) == 5) && (nth(2, ins) < 0) && (!(nth(3, ins) == 5))) {
         cons(sym("slot"), cons(nth(2, ins), nth(3, ins)))
@@ -271,11 +346,17 @@ fn xa_be_x64_peep_pred_fact(ins: Val) -> Val {
 pub fn xa_be_x64_peep_label_info_r2(xs: Val, ref_m: Val, flag_m: Val, seen: Val, back_m: Val, pred_m: Val, prev_ins: Val) -> Val {
     let rg = (if (seen.len() == 0) { xa_be_x64_peep_def_lbl_span(xs, 0, 0, None) } else { None });
     let res = if (rg.is_none() || (al_wrap((tail(rg) - head(rg))) > 65535)) {
-        xa_be_x64_peep_label_info_m(xs, ref_m, flag_m, seen, back_m, pred_m, prev_ins)
+        xa_be_x64_peep_label_info_m(xs, ref_m, flag_m, seen, back_m, pred_m, prev_ins, 0, 0)
     } else {
-        xa_be_x64_peep_label_info_bs(xs, ref_m, flag_m, vec![0; (al_wrap((al_wrap((tail(rg) - head(rg))) + 1))) as usize], head(rg), tail(rg), seen, back_m, pred_m, prev_ins)
+        xa_be_x64_peep_label_info_bs(xs, ref_m, flag_m, vec![0; (al_wrap((al_wrap((tail(rg) - head(rg))) + 1))) as usize], head(rg), tail(rg), seen, back_m, pred_m, prev_ins, 0, 0)
     };
-    vec![nth(0, res), nth(1, res), nth(2, res), xa_be_x64_peep_cold_clobs(xs, ref_m, nth(3, res))]
+    vec![
+        nth(0, res),
+        nth(1, res),
+        nth(2, res),
+        xa_be_x64_peep_cold_clobs(xs, ref_m, nth(3, res)),
+        nth(4, res)
+    ]
 }
 
 /// `(lo . hi)` of the fixnum labels that label instructions of `xs` define, or nil when there are none.
@@ -305,9 +386,9 @@ pub fn xa_be_x64_peep_def_lbl_span(xs: Val, lo: Val, hi: Val, found: Val) -> Val
 /// (other labels go to the `seen` map).
 // local
 // !unique: sb: !i64-vec
-fn xa_be_x64_peep_label_info_bs(xs: Val, ref_m: Val, flag_m: Val, sb: Vec<i64>, lo: i64, hi: i64, seen: Val, back_m: Val, pred_m: Val, prev_ins: Val) -> Val {
+fn xa_be_x64_peep_label_info_bs(xs: Val, ref_m: Val, flag_m: Val, sb: Vec<i64>, lo: i64, hi: i64, seen: Val, back_m: Val, pred_m: Val, prev_ins: Val, stk11: Val, stk_allow: Val) -> Val {
     if xs.is_none() {
-        vec![ref_m, flag_m, back_m, pred_m]
+        vec![ref_m, flag_m, back_m, pred_m, stk_allow]
     } else {
         let ins = head(xs);
         let rest = tail(xs);
@@ -320,16 +401,16 @@ fn xa_be_x64_peep_label_info_bs(xs: Val, ref_m: Val, flag_m: Val, sb: Vec<i64>, 
                     map_put(flag_m, l, true)
                 } else {
                     flag_m
-                }, (if al_truthy(&(in_p)) { i64_vec_set(sb, al_wrap((l - lo)), 1) } else { sb }), lo, hi, (if al_truthy(&(in_p)) { seen } else { map_put(seen, l, true) }), back_m, pred_m, None)
+                }, (if al_truthy(&(in_p)) { i64_vec_set(sb, al_wrap((l - lo)), 1) } else { sb }), lo, hi, (if al_truthy(&(in_p)) { seen } else { map_put(seen, l, true) }), back_m, pred_m, None, 0, stk_allow)
             }
             51 | 191 | 267 => {
-                xa_be_x64_peep_label_info_bs(rest, ref_m, flag_m, sb, lo, hi, seen, back_m, pred_m, prev_ins)
+                xa_be_x64_peep_label_info_bs(rest, ref_m, flag_m, sb, lo, hi, seen, back_m, pred_m, prev_ins, stk11, stk_allow)
             }
             5 | 6 | 7 | 8 => {
                 let jcc = (op <= 6);
                 let l = (if al_truthy(&(jcc)) { nth(2, ins) } else { head(tail(ins)) });
                 let pred1 = if al_truthy(&(xa_be_x64_peep_local_lbl_p(l))) {
-                    xa_be_x64_peep_note_pred(pred_m, l, (if al_truthy(&(jcc)) { sym("bad") } else { xa_be_x64_peep_pred_fact(prev_ins) }))
+                    xa_be_x64_peep_note_pred(pred_m, l, (if al_truthy(&(jcc)) { sym("bad") } else { xa_be_x64_peep_pred_fact(prev_ins, stk11) }))
                 } else {
                     pred_m
                 };
@@ -338,7 +419,7 @@ fn xa_be_x64_peep_label_info_bs(xs: Val, ref_m: Val, flag_m: Val, sb: Vec<i64>, 
                 } else {
                     seen.contains_key(l)
                 };
-                xa_be_x64_peep_label_info_bs(rest, (if ref_m.contains_key(l) { ref_m } else { map_put(ref_m, l, true) }), flag_m, sb, lo, hi, seen, (if al_truthy(&(seen_p)) { map_put(back_m, l, true) } else { back_m }), pred1, None)
+                xa_be_x64_peep_label_info_bs(rest, (if ref_m.contains_key(l) { ref_m } else { map_put(ref_m, l, true) }), flag_m, sb, lo, hi, seen, (if al_truthy(&(seen_p)) { map_put(back_m, l, true) } else { back_m }), pred1, None, 0, stk_allow)
             }
             15 | 16 | 17 | 47 => {
                 let l = (if (op <= 16) { nth(2, ins) } else { head(tail(ins)) });
@@ -347,10 +428,11 @@ fn xa_be_x64_peep_label_info_bs(xs: Val, ref_m: Val, flag_m: Val, sb: Vec<i64>, 
                 } else {
                     pred_m
                 };
-                xa_be_x64_peep_label_info_bs(rest, (if ref_m.contains_key(l) { ref_m } else { map_put(ref_m, l, true) }), flag_m, sb, lo, hi, seen, map_put(back_m, l, true), pred1, None)
+                xa_be_x64_peep_label_info_bs(rest, (if ref_m.contains_key(l) { ref_m } else { map_put(ref_m, l, true) }), flag_m, sb, lo, hi, seen, map_put(back_m, l, true), pred1, None, 0, 0)
             }
             _ => {
-                xa_be_x64_peep_label_info_bs(rest, ref_m, flag_m, sb, lo, hi, seen, back_m, pred_m, ins)
+                let st1 = xa_be_x64_peep_stk_r11_step(ins, stk11);
+                xa_be_x64_peep_label_info_bs(rest, ref_m, flag_m, sb, lo, hi, seen, back_m, pred_m, ins, st1, xa_be_x64_peep_stk11_upd(ins, st1, stk_allow))
             }
         }
     }
@@ -358,9 +440,9 @@ fn xa_be_x64_peep_label_info_bs(xs: Val, ref_m: Val, flag_m: Val, sb: Vec<i64>, 
 
 /// xa-be-x64-peep-label-info-r2 with every passed label in the `seen` map.
 // local
-fn xa_be_x64_peep_label_info_m(xs: Val, ref_m: Val, flag_m: Val, seen: Val, back_m: Val, pred_m: Val, prev_ins: Val) -> Val {
+fn xa_be_x64_peep_label_info_m(xs: Val, ref_m: Val, flag_m: Val, seen: Val, back_m: Val, pred_m: Val, prev_ins: Val, stk11: Val, stk_allow: Val) -> Val {
     if xs.is_none() {
-        vec![ref_m, flag_m, back_m, pred_m]
+        vec![ref_m, flag_m, back_m, pred_m, stk_allow]
     } else {
         let ins = head(xs);
         let rest = tail(xs);
@@ -372,20 +454,20 @@ fn xa_be_x64_peep_label_info_m(xs: Val, ref_m: Val, flag_m: Val, seen: Val, back
                     map_put(flag_m, l, true)
                 } else {
                     flag_m
-                }, map_put(seen, l, true), back_m, pred_m, None)
+                }, map_put(seen, l, true), back_m, pred_m, None, 0, stk_allow)
             }
             51 | 191 | 267 => {
-                xa_be_x64_peep_label_info_m(rest, ref_m, flag_m, seen, back_m, pred_m, prev_ins)
+                xa_be_x64_peep_label_info_m(rest, ref_m, flag_m, seen, back_m, pred_m, prev_ins, stk11, stk_allow)
             }
             5 | 6 | 7 | 8 => {
                 let jcc = (op <= 6);
                 let l = (if al_truthy(&(jcc)) { nth(2, ins) } else { head(tail(ins)) });
                 let pred1 = if al_truthy(&(xa_be_x64_peep_local_lbl_p(l))) {
-                    xa_be_x64_peep_note_pred(pred_m, l, (if al_truthy(&(jcc)) { sym("bad") } else { xa_be_x64_peep_pred_fact(prev_ins) }))
+                    xa_be_x64_peep_note_pred(pred_m, l, (if al_truthy(&(jcc)) { sym("bad") } else { xa_be_x64_peep_pred_fact(prev_ins, stk11) }))
                 } else {
                     pred_m
                 };
-                xa_be_x64_peep_label_info_m(rest, (if ref_m.contains_key(l) { ref_m } else { map_put(ref_m, l, true) }), flag_m, seen, (if seen.contains_key(l) { map_put(back_m, l, true) } else { back_m }), pred1, None)
+                xa_be_x64_peep_label_info_m(rest, (if ref_m.contains_key(l) { ref_m } else { map_put(ref_m, l, true) }), flag_m, seen, (if seen.contains_key(l) { map_put(back_m, l, true) } else { back_m }), pred1, None, 0, stk_allow)
             }
             15 | 16 | 17 | 47 => {
                 let l = (if (op <= 16) { nth(2, ins) } else { head(tail(ins)) });
@@ -394,10 +476,11 @@ fn xa_be_x64_peep_label_info_m(xs: Val, ref_m: Val, flag_m: Val, seen: Val, back
                 } else {
                     pred_m
                 };
-                xa_be_x64_peep_label_info_m(rest, (if ref_m.contains_key(l) { ref_m } else { map_put(ref_m, l, true) }), flag_m, seen, map_put(back_m, l, true), pred1, None)
+                xa_be_x64_peep_label_info_m(rest, (if ref_m.contains_key(l) { ref_m } else { map_put(ref_m, l, true) }), flag_m, seen, map_put(back_m, l, true), pred1, None, 0, 0)
             }
             _ => {
-                xa_be_x64_peep_label_info_m(rest, ref_m, flag_m, seen, back_m, pred_m, ins)
+                let st1 = xa_be_x64_peep_stk_r11_step(ins, stk11);
+                xa_be_x64_peep_label_info_m(rest, ref_m, flag_m, seen, back_m, pred_m, ins, st1, xa_be_x64_peep_stk11_upd(ins, st1, stk_allow))
             }
         }
     }
@@ -1291,45 +1374,25 @@ fn xa_be_x64_peep_feeds_fx_guard_p(d: i64, xs: Val, fuel: i64) -> Val {
 /// Forward streaming x86-64 peephole with constant-reg propagation (`const-m`), copy propagation (including
 /// exact intersection across forward-only local CFG edges via `back-m`/`edge-cm`), redundant cmp/test/mov/reload/store
 /// elimination, 3-op mov+add/lea+add -> lea/lea-sib, lea-sib+load -> SIB load, lea-rip+mov-rm -> mov-rrip, and branch cleanup.
-/// True when `r11` was just loaded from a positive caller-stack slot `[rbp + >=16]` within the last `steps` emitted ops
-/// AND the private spill slot `[rbp + off]` has >= 2 loads in `rem` (so the store stays alive and `r11` must stay dead
-/// after the store for Wave 4A-3 spilled-home verification, while single-use slots still promote cleanly to `r11`).
+/// True when `r11` holds a positive caller-stack load `[rbp + >=16]` (possibly followed by straight-line `r11`
+/// tag-conversion ops and debug/alignment markers) immediately before `(3 5 off 11)`. Suppressing `(off . 11)`
+/// from `slot-m` keeps `r11` dead after the spill store for Wave 4A-3 verification and prevents deleting
+/// `(3 5 off 11)` when `xa-be-leaf-remap-stk-desc-body-ex` (`xa-be-leaf-promo-walk`) rejects scratch promotion.
 // local
-fn xa_be_x64_peep_slot_multi_load_p(xs: Val, off: Val, cnt: Val) -> Val {
-    if (cnt >= 2) {
-        true
-    } else if xs.is_none() {
-        None
-    } else {
-        let x = head(xs);
-        let op = head(x);
-        if ((op == 2) && (nth(2, x) == 5) && (nth(3, x) == off)) {
-            xa_be_x64_peep_slot_multi_load_p(tail(xs), off, al_wrap((cnt + 1)))
-        } else {
-            xa_be_x64_peep_slot_multi_load_p(tail(xs), off, cnt)
-        }
-    }
-}
-
-// local
-fn xa_be_x64_peep_stk_r11_p(xs: Val, steps: Val, rem: Val, off: Val) -> Val {
+fn xa_be_x64_peep_stk_r11_p(xs: Val, steps: Val) -> Val {
     if (xs.is_none() || (steps <= 0)) {
         None
     } else {
         let x = head(xs);
         let op = head(x);
-        if (op == 50) {
-            xa_be_x64_peep_stk_r11_p(tail(xs), steps, rem, off)
-        } else if (((op == 2) || (op == 38) || (op == 135)) &&
-            (nth(1, x) == 11) &&
-            (nth(2, x) == 5) &&
-            numberp(nth(3, x)) &&
-            (nth(3, x) >= 16)) {
-            xa_be_x64_peep_slot_multi_load_p(rem, off, 0)
-        } else if ((op == 0) || (op == 5) || (op == 6) || (op == 7) || (op == 8)) {
-            None
+        if ((op == 50) || (op == 51) || (op == 191) || (op == 267)) {
+            xa_be_x64_peep_stk_r11_p(tail(xs), steps)
+        } else if al_truthy(&(xa_be_x64_peep_stk_r11_load_p(x))) {
+            true
+        } else if al_truthy(&(xa_be_x64_peep_stk_r11_conv_p(x))) {
+            xa_be_x64_peep_stk_r11_p(tail(xs), al_wrap((steps - 1)))
         } else {
-            xa_be_x64_peep_stk_r11_p(tail(xs), al_wrap((steps - 1)), rem, off)
+            None
         }
     }
 }
@@ -1430,11 +1493,16 @@ pub fn xa_be_x64_peep_run_ex_tail(ins: Val, op: Val, r1: Val, ref_m: Val, safe_s
                     xa_be_x64_peep_run_ex(r1, ref_m, safe_slot_min, has_jtbl_p, copy_m, and_m, slot_m, const_m, last_flags, back_m, edge_cm, acc)
                 } else {
                     let sm0 = (if slot_m.is_none() { None } else { xa_be_x64_peep_al_del_slot_overlap(off, 8, slot_m, None) });
-                    let sm1 = if ((r == 5) || ((r == 11) && al_truthy(&(xa_be_x64_peep_stk_r11_p(acc, 6, r1, off))))) {
-                        sm0
+                    let stk11_block = if (r == 11) {
+                        if al_truthy(&(xa_be_x64_peep_stk_r11_p(acc, 5))) {
+                            (!(vecp(back_m) && (back_m.len() > 5) && (off == back_m[5])))
+                        } else {
+                            None
+                        }
                     } else {
-                        cons(cons(off, r), sm0)
+                        None
                     };
+                    let sm1 = (if ((r == 5) || al_truthy(&(stk11_block))) { sm0 } else { cons(cons(off, r), sm0) });
                     xa_be_x64_peep_run_ex(r1, ref_m, safe_slot_min, has_jtbl_p, copy_m, and_m, sm1, const_m, last_flags, back_m, edge_cm, cons(ins, acc))
                 }
             } else {

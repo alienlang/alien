@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 141 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 144 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -494,8 +494,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 [[nodiscard]] AlVal xa_be_x64_peep_local_lbl_p(auto lbl);
 [[nodiscard]] AlVal xa_be_x64_peep_def_lbl_span(auto xs, auto lo, auto hi, auto found);
-[[nodiscard]] AlVal xa_be_x64_peep_label_info_bs(auto xs, auto ref_m, auto flag_m, std::vector<int64_t> sb, int64_t lo, int64_t hi, auto seen, auto back_m, auto pred_m, auto prev_ins);
-[[nodiscard]] AlVal xa_be_x64_peep_label_info_m(auto xs, auto ref_m, auto flag_m, auto seen, auto back_m, auto pred_m, auto prev_ins);
+[[nodiscard]] AlVal xa_be_x64_peep_label_info_bs(auto xs, auto ref_m, auto flag_m, std::vector<int64_t> sb, int64_t lo, int64_t hi, auto seen, auto back_m, auto pred_m, auto prev_ins, auto stk11, auto stk_allow);
+[[nodiscard]] AlVal xa_be_x64_peep_label_info_m(auto xs, auto ref_m, auto flag_m, auto seen, auto back_m, auto pred_m, auto prev_ins, auto stk11, auto stk_allow);
 [[nodiscard]] AlVal xa_be_x64_peep_flags_dead_next_p(auto rest, auto flag_m, auto fuel);
 [[nodiscard]] AlVal xa_be_x64_peep_tsc_rw(auto xs, auto cc, int64_t k, auto seen, auto acc);
 [[nodiscard]] AlVal xa_be_x64_peep_run_ex_tail(auto ins, auto op, auto r1, auto ref_m, auto safe_slot_min, auto has_jtbl_p, auto copy_m, auto and_m, auto slot_m, auto const_m, auto last_flags, auto back_m, auto edge_cm, auto acc);
@@ -773,10 +773,92 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
+/// True when `ins` is a positive caller-stack load `[rbp + >=16]` into scratch register `r11`.
+// local
+[[nodiscard]] AlVal xa_be_x64_peep_stk_r11_load_p(auto ins) {
+  const auto op = al_head(ins);
+  return (((op == int64_t{2}) || (op == int64_t{38}) || (op == int64_t{135})) &&
+    al_equal(al_nth(int64_t{1}, ins), int64_t{11}) &&
+    al_equal(al_nth(int64_t{2}, ins), int64_t{5}) &&
+    al_is_int(al_nth(int64_t{3}, ins)) &&
+    (al_nth(int64_t{3}, ins) >= int64_t{16}));
+}
+
+/// True when `ins` is a straight-line in-place `r11` tag-conversion op emitted between a caller-stack load
+/// `[rbp + >=16]` and its private spill store `(3 5 off 11)`.
+// local
+[[nodiscard]] AlVal xa_be_x64_peep_stk_r11_conv_p(auto ins) {
+  return (al_equal(ins, sexp(int64_t{34}, int64_t{11}, int64_t{3})) ||
+    al_equal(ins, sexp(int64_t{145}, int64_t{32}, int64_t{11}, int64_t{11})) ||
+    al_equal(ins, sexp(int64_t{28}, int64_t{11}, int64_t{11})) ||
+    al_equal(ins, sexp(int64_t{10}, int64_t{11}, int64_t{0})) ||
+    al_equal(ins, sexp(int64_t{140}, "ne", int64_t{11})) ||
+    al_equal(ins, sexp(int64_t{141}, int64_t{11})) ||
+    al_equal(ins, sexp(int64_t{56}, int64_t{11}, int64_t{11})));
+}
+
+/// Step caller-stack `r11` tracker across `ins`: 1..5 holds remaining conversion fuel after a caller-stack load,
+/// -1 marks a caller-stack `(3 5 off 11)` store immediately preceding a jump, and 0 resets on any other op.
+// local
+[[nodiscard]] AlVal xa_be_x64_peep_stk_r11_step(auto ins, auto st) {
+  const auto op = al_head(ins);
+  if ((op == int64_t{50}) || (op == int64_t{51}) || (op == int64_t{191}) || (op == int64_t{267})) {
+    return st;
+  } else if (al_truthy(xa_be_x64_peep_stk_r11_load_p(ins))) {
+    return int64_t{5};
+  } else if ((st > int64_t{0}) &&
+    (op == int64_t{3}) &&
+    (al_head(al_tail(ins)) == int64_t{5}) &&
+    (al_nth(int64_t{2}, ins) < int64_t{0}) &&
+    (al_nth(int64_t{3}, ins) == int64_t{11})) {
+    return int64_t{-1};
+  } else if ((st > int64_t{1}) && al_truthy(xa_be_x64_peep_stk_r11_conv_p(ins))) {
+    return al_fx_sub(st, int64_t{1});
+  } else {
+    return int64_t{0};
+  }
+}
+
+/// Track the unique negative `[rbp + off]` caller-stack `r11` spill slot with zero subsequent private stack stores
+/// or negative-rbp address-takes (`0` when none or blocked); used by `xa-be-x64-peep-run-ex-tail` to allow `r11`
+/// promotion only when no later private store would force `xa-be-leaf-promo-walk` to reject it.
+// local
+[[nodiscard]] AlVal xa_be_x64_peep_stk11_upd(auto ins, auto st1, auto allow) {
+  if (st1 == int64_t{-1}) {
+    const auto off = al_nth(int64_t{2}, ins);
+    if (allow == off) {
+      return int64_t{0};
+    } else {
+      return off;
+    }
+  } else if (allow == int64_t{0}) {
+    return int64_t{0};
+  } else {
+    const auto op = al_head(ins);
+    if ((((op == int64_t{3}) ||
+          (op == int64_t{39}) ||
+          (op == int64_t{96}) ||
+          (op == int64_t{136}) ||
+          (op == int64_t{142}) ||
+          (op == int64_t{144})) &&
+        al_equal(al_nth(int64_t{1}, ins), int64_t{5}) &&
+        al_is_int(al_nth(int64_t{2}, ins)) &&
+        (al_nth(int64_t{2}, ins) < int64_t{0})) ||
+      ((op == int64_t{14}) &&
+        al_equal(al_nth(int64_t{2}, ins), int64_t{5}) &&
+        al_is_int(al_nth(int64_t{3}, ins)) &&
+        (al_nth(int64_t{3}, ins) < int64_t{0}))) {
+      return int64_t{0};
+    } else {
+      return allow;
+    }
+  }
+}
+
 /// A single predecessor can supply either a slot store or a register copy, never both.
 // local
-[[nodiscard]] AlVal xa_be_x64_peep_pred_fact(auto ins) {
-  if (al_is_null(ins)) {
+[[nodiscard]] AlVal xa_be_x64_peep_pred_fact(auto ins, auto stk11) {
+  if (al_is_null(ins) || (stk11 == int64_t{-1})) {
     return al_sym("bad");
   } else if ((al_head(ins) == int64_t{3}) &&
     (al_head(al_tail(ins)) == int64_t{5}) &&
@@ -808,7 +890,17 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   const auto rg = al_if((al_len(seen) == int64_t{0}), [&]() { return xa_be_x64_peep_def_lbl_span(xs, int64_t{0}, int64_t{0}, nullptr); }, [&]() { return nullptr; });
   const auto res = [&]() -> AlVal {
     if (al_is_null(rg) || (al_fx_sub(al_tail(rg), al_head(rg)) > int64_t{65535})) {
-      return xa_be_x64_peep_label_info_m(xs, ref_m, flag_m, seen, back_m, pred_m, prev_ins);
+      return xa_be_x64_peep_label_info_m(
+        xs,
+        ref_m,
+        flag_m,
+        seen,
+        back_m,
+        pred_m,
+        prev_ins,
+        int64_t{0},
+        int64_t{0}
+      );
     } else {
       return xa_be_x64_peep_label_info_bs(
         xs,
@@ -820,7 +912,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         seen,
         back_m,
         pred_m,
-        prev_ins
+        prev_ins,
+        int64_t{0},
+        int64_t{0}
       );
     }
   }();
@@ -828,7 +922,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     al_nth(int64_t{0}, res),
     al_nth(int64_t{1}, res),
     al_nth(int64_t{2}, res),
-    xa_be_x64_peep_cold_clobs(xs, ref_m, al_nth(int64_t{3}, res))
+    xa_be_x64_peep_cold_clobs(xs, ref_m, al_nth(int64_t{3}, res)),
+    al_nth(int64_t{4}, res)
   );
 }
 
@@ -864,9 +959,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// (other labels go to the `seen` map).
 // local
 // !unique: sb: !i64-vec
-[[nodiscard]] AlVal xa_be_x64_peep_label_info_bs(auto xs, auto ref_m, auto flag_m, std::vector<int64_t> sb, int64_t lo, int64_t hi, auto seen, auto back_m, auto pred_m, auto prev_ins) {
+[[nodiscard]] AlVal xa_be_x64_peep_label_info_bs(auto xs, auto ref_m, auto flag_m, std::vector<int64_t> sb, int64_t lo, int64_t hi, auto seen, auto back_m, auto pred_m, auto prev_ins, auto stk11, auto stk_allow) {
   if (al_is_null(xs)) {
-    return al_list(ref_m, flag_m, back_m, pred_m);
+    return al_list(ref_m, flag_m, back_m, pred_m, stk_allow);
   } else {
     const auto ins = al_head(xs);
     const auto rest = al_tail(xs);
@@ -888,7 +983,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
             al_if(al_truthy(in_p), [&]() { return seen; }, [&]() { return al_put(seen, l, true); }),
             back_m,
             pred_m,
-            nullptr
+            nullptr,
+            int64_t{0},
+            stk_allow
           );
         }
         case int64_t{51}:
@@ -905,7 +1002,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
             seen,
             back_m,
             pred_m,
-            prev_ins
+            prev_ins,
+            stk11,
+            stk_allow
           );
         }
         case int64_t{5}:
@@ -920,7 +1019,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
               return xa_be_x64_peep_note_pred(
                 pred_m,
                 l,
-                al_if(al_truthy(jcc), [&]() { return al_sym("bad"); }, [&]() { return xa_be_x64_peep_pred_fact(prev_ins); })
+                al_if(al_truthy(jcc), [&]() { return al_sym("bad"); }, [&]() { return xa_be_x64_peep_pred_fact(prev_ins, stk11); })
               );
             } else {
               return pred_m;
@@ -937,7 +1036,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
             seen,
             al_if(al_truthy(seen_p), [&]() { return al_put(back_m, l, true); }, [&]() { return back_m; }),
             pred1,
-            nullptr
+            nullptr,
+            int64_t{0},
+            stk_allow
           );
         }
         case int64_t{15}:
@@ -957,21 +1058,37 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
             seen,
             al_put(back_m, l, true),
             pred1,
-            nullptr
+            nullptr,
+            int64_t{0},
+            int64_t{0}
           );
         }
         default: break;
       }
     }
-    return xa_be_x64_peep_label_info_bs(rest, ref_m, flag_m, sb, lo, hi, seen, back_m, pred_m, ins);
+    const auto st1 = xa_be_x64_peep_stk_r11_step(ins, stk11);
+    return xa_be_x64_peep_label_info_bs(
+      rest,
+      ref_m,
+      flag_m,
+      sb,
+      lo,
+      hi,
+      seen,
+      back_m,
+      pred_m,
+      ins,
+      st1,
+      xa_be_x64_peep_stk11_upd(ins, st1, stk_allow)
+    );
   }
 }
 
 /// xa-be-x64-peep-label-info-r2 with every passed label in the `seen` map.
 // local
-[[nodiscard]] AlVal xa_be_x64_peep_label_info_m(auto xs, auto ref_m, auto flag_m, auto seen, auto back_m, auto pred_m, auto prev_ins) {
+[[nodiscard]] AlVal xa_be_x64_peep_label_info_m(auto xs, auto ref_m, auto flag_m, auto seen, auto back_m, auto pred_m, auto prev_ins, auto stk11, auto stk_allow) {
   if (al_is_null(xs)) {
-    return al_list(ref_m, flag_m, back_m, pred_m);
+    return al_list(ref_m, flag_m, back_m, pred_m, stk_allow);
   } else {
     const auto ins = al_head(xs);
     const auto rest = al_tail(xs);
@@ -989,14 +1106,26 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
             al_put(seen, l, true),
             back_m,
             pred_m,
-            nullptr
+            nullptr,
+            int64_t{0},
+            stk_allow
           );
         }
         case int64_t{51}:
         case int64_t{191}:
         case int64_t{267}:
         {
-          return xa_be_x64_peep_label_info_m(rest, ref_m, flag_m, seen, back_m, pred_m, prev_ins);
+          return xa_be_x64_peep_label_info_m(
+            rest,
+            ref_m,
+            flag_m,
+            seen,
+            back_m,
+            pred_m,
+            prev_ins,
+            stk11,
+            stk_allow
+          );
         }
         case int64_t{5}:
         case int64_t{6}:
@@ -1010,7 +1139,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
               return xa_be_x64_peep_note_pred(
                 pred_m,
                 l,
-                al_if(al_truthy(jcc), [&]() { return al_sym("bad"); }, [&]() { return xa_be_x64_peep_pred_fact(prev_ins); })
+                al_if(al_truthy(jcc), [&]() { return al_sym("bad"); }, [&]() { return xa_be_x64_peep_pred_fact(prev_ins, stk11); })
               );
             } else {
               return pred_m;
@@ -1023,7 +1152,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
             seen,
             al_if(al_has(seen, l), [&]() { return al_put(back_m, l, true); }, [&]() { return back_m; }),
             pred1,
-            nullptr
+            nullptr,
+            int64_t{0},
+            stk_allow
           );
         }
         case int64_t{15}:
@@ -1040,13 +1171,26 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
             seen,
             al_put(back_m, l, true),
             pred1,
-            nullptr
+            nullptr,
+            int64_t{0},
+            int64_t{0}
           );
         }
         default: break;
       }
     }
-    return xa_be_x64_peep_label_info_m(rest, ref_m, flag_m, seen, back_m, pred_m, ins);
+    const auto st1 = xa_be_x64_peep_stk_r11_step(ins, stk11);
+    return xa_be_x64_peep_label_info_m(
+      rest,
+      ref_m,
+      flag_m,
+      seen,
+      back_m,
+      pred_m,
+      ins,
+      st1,
+      xa_be_x64_peep_stk11_upd(ins, st1, stk_allow)
+    );
   }
 }
 
@@ -2218,51 +2362,25 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// Forward streaming x86-64 peephole with constant-reg propagation (`const-m`), copy propagation (including
 /// exact intersection across forward-only local CFG edges via `back-m`/`edge-cm`), redundant cmp/test/mov/reload/store
 /// elimination, 3-op mov+add/lea+add -> lea/lea-sib, lea-sib+load -> SIB load, lea-rip+mov-rm -> mov-rrip, and branch cleanup.
-/// True when `r11` was just loaded from a positive caller-stack slot `[rbp + >=16]` within the last `steps` emitted ops
-/// AND the private spill slot `[rbp + off]` has >= 2 loads in `rem` (so the store stays alive and `r11` must stay dead
-/// after the store for Wave 4A-3 spilled-home verification, while single-use slots still promote cleanly to `r11`).
+/// True when `r11` holds a positive caller-stack load `[rbp + >=16]` (possibly followed by straight-line `r11`
+/// tag-conversion ops and debug/alignment markers) immediately before `(3 5 off 11)`. Suppressing `(off . 11)`
+/// from `slot-m` keeps `r11` dead after the spill store for Wave 4A-3 verification and prevents deleting
+/// `(3 5 off 11)` when `xa-be-leaf-remap-stk-desc-body-ex` (`xa-be-leaf-promo-walk`) rejects scratch promotion.
 // local
-[[nodiscard]] AlVal xa_be_x64_peep_slot_multi_load_p(auto xs, auto off, auto cnt) {
-  if (cnt >= int64_t{2}) {
-    return true;
-  } else if (al_is_null(xs)) {
-    return nullptr;
-  } else {
-    const auto x = al_head(xs);
-    const auto op = al_head(x);
-    if ((op == int64_t{2}) &&
-      al_equal(al_nth(int64_t{2}, x), int64_t{5}) &&
-      al_equal(al_nth(int64_t{3}, x), off)) {
-      return xa_be_x64_peep_slot_multi_load_p(al_tail(xs), off, al_fx_add(cnt, int64_t{1}));
-    } else {
-      return xa_be_x64_peep_slot_multi_load_p(al_tail(xs), off, cnt);
-    }
-  }
-}
-
-// local
-[[nodiscard]] AlVal xa_be_x64_peep_stk_r11_p(auto xs, auto steps, auto rem, auto off) {
+[[nodiscard]] AlVal xa_be_x64_peep_stk_r11_p(auto xs, auto steps) {
   if (al_is_null(xs) || (steps <= int64_t{0})) {
     return nullptr;
   } else {
     const auto x = al_head(xs);
     const auto op = al_head(x);
-    if (op == int64_t{50}) {
-      return xa_be_x64_peep_stk_r11_p(al_tail(xs), steps, rem, off);
-    } else if (((op == int64_t{2}) || (op == int64_t{38}) || (op == int64_t{135})) &&
-      al_equal(al_nth(int64_t{1}, x), int64_t{11}) &&
-      al_equal(al_nth(int64_t{2}, x), int64_t{5}) &&
-      al_is_int(al_nth(int64_t{3}, x)) &&
-      (al_nth(int64_t{3}, x) >= int64_t{16})) {
-      return xa_be_x64_peep_slot_multi_load_p(rem, off, int64_t{0});
-    } else if ((op == int64_t{0}) ||
-      (op == int64_t{5}) ||
-      (op == int64_t{6}) ||
-      (op == int64_t{7}) ||
-      (op == int64_t{8})) {
-      return nullptr;
+    if ((op == int64_t{50}) || (op == int64_t{51}) || (op == int64_t{191}) || (op == int64_t{267})) {
+      return xa_be_x64_peep_stk_r11_p(al_tail(xs), steps);
+    } else if (al_truthy(xa_be_x64_peep_stk_r11_load_p(x))) {
+      return true;
+    } else if (al_truthy(xa_be_x64_peep_stk_r11_conv_p(x))) {
+      return xa_be_x64_peep_stk_r11_p(al_tail(xs), al_fx_sub(steps, int64_t{1}));
     } else {
-      return xa_be_x64_peep_stk_r11_p(al_tail(xs), al_fx_sub(steps, int64_t{1}), rem, off);
+      return nullptr;
     }
   }
 }
@@ -2535,14 +2653,18 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
             );
           } else {
             const auto sm0 = al_if(al_is_null(slot_m), [&]() { return nullptr; }, [&]() { return xa_be_x64_peep_al_del_slot_overlap(off, int64_t{8}, slot_m, nullptr); });
-            const auto sm1 = [&]() -> AlVal {
-              if ((r == int64_t{5}) ||
-                ((r == int64_t{11}) && al_truthy(xa_be_x64_peep_stk_r11_p(acc, int64_t{6}, r1, off)))) {
-                return sm0;
-              } else {
-                return al_cons(al_cons(off, r), sm0);
+            const auto stk11_block = al_and(
+              (r == int64_t{11}),
+              [&]() -> AlVal {
+                return al_and(
+                  xa_be_x64_peep_stk_r11_p(acc, int64_t{5}),
+                  [&]() -> AlVal {
+                    return (!(al_is_vec(back_m) && (al_len(back_m) > int64_t{5}) && (off == al_at_c<5>(back_m))));
+                  }
+                );
               }
-            }();
+            );
+            const auto sm1 = al_if(((r == int64_t{5}) || al_truthy(stk11_block)), [&]() { return sm0; }, [&]() { return al_cons(al_cons(off, r), sm0); });
             return xa_be_x64_peep_run_ex(
               r1,
               ref_m,

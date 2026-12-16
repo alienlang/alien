@@ -542,14 +542,16 @@
             (t (xa-be-a64-peep-build-cmpbr r1 back-m m))))
         (xa-be-a64-peep-build-cmpbr r1 back-m m)))))
 
-;; Upgrade a 6-element `cfg` vector to an 8-element vector carrying `cmpbr-m` and `user-fn-p` (`xfn_*` entry) once at `peep-run-r6` entry.
+;; Upgrade a 6- or 7-element `cfg` vector to a 9-element vector carrying `cmpbr-m`, `user-fn-p` (`xfn_*` entry),
+;; and `stk16-allow` (`0` when absent or blocked) once at `peep-run-r6` entry.
 ;; Only `xfn_*` functions run strictly after `_start` and `xa_init_program` finish initializing `rt_val_t`/`rt_val_empty_str`/`xsym_*`/`xbig_*`.
 (def- xa-be-a64-peep-cfg-upgrade (xs cfg)
   (let ((user-fn-p (and (pairp xs) (eq (car (car xs)) 'lbl)
                         (stringp (cadr (car xs)))
-                        (xa-be-a64-str-pfx-p (cadr (car xs)) "xfn_"))))
+                        (xa-be-a64-str-pfx-p (cadr (car xs)) "xfn_")))
+        (stk16-allow (if (fx> (vec-len cfg) 6) (vec-ref cfg 6) 0)))
     (vec (vec-ref cfg 0) (vec-ref cfg 1) (vec-ref cfg 2) (vec-ref cfg 3) (vec-ref cfg 4) (vec-ref cfg 5)
-      (xa-be-a64-peep-build-cmpbr xs (vec-ref cfg 3) (map)) user-fn-p)))
+      (xa-be-a64-peep-build-cmpbr xs (vec-ref cfg 3) (map)) user-fn-p stk16-allow)))
 
 ;; Try statically threading an unconditional `(b tgt)` through a forward `cmp-i; bcond` or `cbz`/`cbnz` label using `kt`.
 (def- xa-be-a64-peep-thread-cmpbr (tgt kt cmpbr-m flag-m)
@@ -599,7 +601,7 @@
              (rm2 (if (xa-be-x64-peep-local-lbl-p new-tgt)
                     (put rm1 new-tgt (if (has rm1 new-tgt) 2 1))
                     rm1)))
-        (vec rm2 (vec-ref cfg 1) (vec-ref cfg 2) (vec-ref cfg 3) (vec-ref cfg 4) (vec-ref cfg 5) (vec-ref cfg 6) (vec-ref cfg 7))))))
+        (vec rm2 (vec-ref cfg 1) (vec-ref cfg 2) (vec-ref cfg 3) (vec-ref cfg 4) (vec-ref cfg 5) (vec-ref cfg 6) (vec-ref cfg 7) (vec-ref cfg 8))))))
 
 ;; Look up known low-3-bit tag `0..7` for GPR `r` (treating `xzr=31` as 0), or nil if unknown.
 (def- xa-be-a64-peep-reg-tag (r kt)
@@ -1060,7 +1062,7 @@
 (def xa-be-a64-peep-run-r6 (xs cfg safe-slot-min fpd-env fpd copy-m and-m slot-m0 qslot-m0 ext-m kt cmp-sig mvclr-p edge-m acc)
   (cond
     ((null xs) (reverse acc))
-    ((and (null acc) (fx= (vec-len cfg) 6))
+    ((and (null acc) (fx<= (vec-len cfg) 7))
      (xa-be-a64-peep-run-r6 xs (xa-be-a64-peep-cfg-upgrade xs cfg) safe-slot-min fpd-env fpd
        copy-m and-m slot-m0 qslot-m0 ext-m kt cmp-sig mvclr-p edge-m acc))
     (t
@@ -1541,6 +1543,64 @@
             (xa-be-a64-peep-run-r6 r1 cfg safe-slot-min fpd-env fpd1 cm1 am1 sm1 qslot-m em1 kt1 cs1 mvclr-p edge-m (cons ins acc)))))))
     (else (xa-be-a64-peep-run-r6-g5 cfg safe-slot-min fpd-env copy-m and-m ext-m kt cmp-sig mvclr-p edge-m acc ins r1 op slot-m qslot-m fpd1))))
 
+;; True when `ins` is a straight-line in-place `x16` tag-conversion op emitted between a caller-stack load
+;; `[x29, #>=16]` and its private spill store `(stur-x 16 29 off)`.
+(def- xa-be-a64-peep-stk-x16-conv-p (ins)
+  (let ((op (car ins)))
+    (or (and (or (eq op 'ubfm) (eq op 'sbfm)) (equal (nth 1 ins) 16) (equal (nth 2 ins) 16))
+        (equal ins '(tst-bm 16 0 7))
+        (equal ins '(cmp-i 16 0))
+        (equal ins '(cset 16 "ne")))))
+
+;; True when `x16` holds a positive caller-stack load `[x29, #>=16]` (possibly followed by straight-line `x16`
+;; tag-conversion ops and `nop` markers) immediately before `(stur-x 16 29 off)`. Suppressing `(off . 16)`
+;; from `slot-m` keeps `x16` dead after the spill store for Wave 4A-3 verification and prevents deleting
+;; `(stur-x 16 29 off)` when `xa-be-leaf-remap-stk-desc-body-ex` (`xa-be-leaf-promo-walk`) rejects promotion.
+(def- xa-be-a64-peep-stk-x16-p (xs steps)
+  (cond
+    ((or (null xs) (fx<= steps 0)) nil)
+    (t (let* ((x (car xs)) (op (car x)))
+         (cond
+           ((eq op 'nop) (xa-be-a64-peep-stk-x16-p (cdr xs) steps))
+           ((and (or (eq op 'ldr-x) (eq op 'ldrsw-x) (eq op 'ldr-w) (eq op 'ldr-b))
+                 (equal (nth 1 x) 16) (equal (nth 2 x) 29) (numberp (nth 3 x)) (fx>= (nth 3 x) 16))
+            t)
+           ((xa-be-a64-peep-stk-x16-conv-p x)
+            (xa-be-a64-peep-stk-x16-p (cdr xs) (fx- steps 1)))
+           (t nil))))))
+
+;; Single-pass O(n) scan returning the unique negative `[x29, #off]` caller-stack `x16` spill slot with zero
+;; subsequent private stack stores, negative-x29 address-takes, or calls (`0` when none or blocked).
+(def xa-be-a64-peep-stk16-allow-off (xs st allow)
+  (if (null xs)
+    allow
+    (let* ((ins (car xs)) (op (car ins))
+           (st1 (cond
+                  ((eq op 'nop) st)
+                  ((and (or (eq op 'ldr-x) (eq op 'ldrsw-x) (eq op 'ldr-w) (eq op 'ldr-b))
+                        (equal (nth 1 ins) 16) (equal (nth 2 ins) 29) (numberp (nth 3 ins)) (fx>= (nth 3 ins) 16))
+                   4)
+                  ((and (fx> st 0) (eq op 'stur-x) (equal (nth 1 ins) 16) (equal (nth 2 ins) 29)
+                        (numberp (nth 3 ins)) (fx< (nth 3 ins) 0))
+                   -1)
+                  ((and (fx> st 1) (xa-be-a64-peep-stk-x16-conv-p ins)) (fx- st 1))
+                  (t 0)))
+           (allow1
+             (cond
+               ((fx= st1 -1) (let ((off (nth 3 ins))) (if (fx= allow off) 0 off)))
+               ((fx= allow 0) 0)
+               ((or (eq op 'bl) (eq op 'blr) (eq op 'br)
+                    (and (or (eq op 'stur-x) (eq op 'stur-w) (eq op 'stur-h) (eq op 'stur-b) (eq op 'stur-d) (eq op 'stur-s) (eq op 'stur-q))
+                         (equal (nth 2 ins) 29) (numberp (nth 3 ins)) (fx< (nth 3 ins) 0))
+                    (and (or (eq op 'str-x) (eq op 'str-w) (eq op 'str-h) (eq op 'str-b) (eq op 'str-d) (eq op 'str-s) (eq op 'str-q))
+                         (or (equal (nth 2 ins) 29) (equal (nth 2 ins) 31)))
+                    (and (or (eq op 'stp-off) (eq op 'stp-pre) (eq op 'stp-d))
+                         (or (equal (nth 3 ins) 29) (equal (nth 3 ins) 31)))
+                    (and (eq op 'sub-i) (equal (nth 2 ins) 29) (numberp (nth 3 ins)) (fx> (nth 3 ins) 0)))
+                0)
+               (t allow))))
+      (xa-be-a64-peep-stk16-allow-off (cdr xs) st1 allow1))))
+
 ;; Dispatch group 5 of `xa-be-a64-peep-run-r6` covering the `and-bm and-bm0` through `cmp-sp cmp-r-asr63 ccmp-i fcmp-d fcmp-s` arms, split out to
 ;; respect the function size cap; unmatched keys fall through to `xa-be-a64-peep-run-r6-g6`.
 (def- xa-be-a64-peep-run-r6-g5 (cfg safe-slot-min fpd-env copy-m and-m ext-m kt cmp-sig mvclr-p edge-m acc ins r1 op slot-m qslot-m fpd1)
@@ -1643,7 +1703,11 @@
             (if (and (fx< rt 31) (not (null cached)) (fx= cached rt))
               (xa-be-a64-peep-run-r6 r1 cfg safe-slot-min fpd-env fpd1 copy-m and-m slot-m qslot-m ext-m kt cmp-sig mvclr-p edge-m acc)
               (let* ((sm0 (if (null slot-m) nil (xa-be-a64-peep-al-del-slot-overlap off 8 slot-m nil)))
-                     (sm1 (if (and (fx< rt 31) (not (fx= rt 29))) (cons (cons off rt) sm0) sm0)))
+                     (stk16-block (and (fx= rt 16) (xa-be-a64-peep-stk-x16-p acc 4)
+                                       (not (and (fx> (vec-len cfg) 8) (fx= off (vec-ref cfg 8))))))
+                     (sm1 (if (and (fx< rt 31) (not (fx= rt 29)) (not stk16-block))
+                            (cons (cons off rt) sm0)
+                            sm0)))
                 (xa-be-a64-peep-run-r6 r1 cfg safe-slot-min fpd-env fpd1 copy-m and-m sm1 nil ext-m kt cmp-sig mvclr-p edge-m (cons ins acc))))))
          (t (xa-be-a64-peep-run-r6 r1 cfg safe-slot-min fpd-env fpd1 copy-m and-m nil nil ext-m kt cmp-sig mvclr-p edge-m (cons ins acc))))))
     (ldur-q

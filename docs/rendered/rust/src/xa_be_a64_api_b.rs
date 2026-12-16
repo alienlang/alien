@@ -4153,10 +4153,20 @@ fn xa_be_a64_compile_air_fn_sv_ipra(air_l_fn0: Val, fn_lbl_map: Val, data_map: V
         let raw_mv_p = xa_air_int_fn_raw_mv_p(air_l_fn);
         let bp_lbls = xa_be_a64_bp_lbl_map(blks, 0, nblks, blk_lbl_map, HashMap::new());
         let ir_pre = (if al_truthy(&(isr_p)) { head(em) } else { xa_be_a64_peep_pre(head(em)) });
+        let no_stk16_p = (mapp(data_map) && data_map.contains_key(sym("xa-leaf-no-stk16-fwd")));
         let ir_peep = if al_truthy(&(isr_p)) {
             ir_pre
         } else {
-            xa_be_a64_peephole_core_sv_bp(ir_pre, safe_slot_min, has_sw, call_use_m, sv_m, raw_mv_p, bp_lbls)
+            xa_be_a64_peephole_core_sv_bp2(
+                ir_pre,
+                safe_slot_min,
+                has_sw,
+                call_use_m,
+                sv_m,
+                raw_mv_p,
+                bp_lbls,
+                no_stk16_p
+            )
         };
         let ir_tco = if (al_truthy(&(isr_p)) || al_truthy(&(raw_mv_p)) || al_truthy(&(leaf_cabi_p))) {
             ir_peep

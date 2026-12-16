@@ -2656,11 +2656,12 @@ func xaBeX64EmitFnBodySvTd(airLFn any, raRes any, locMap any, vmap any, fr any, 
 	szP := xaAirVHasAttrP(xaAirFnAttrs(airLFn), "opt-size")
 	leafCabiP := (!(xaBeLeafCtxOf(dataMap) == nil))
 	mvRetP := (xaBeX64RetGprCount(xaAirFnRets(airLFn), 0) >= 2)
+	noStk11P := (mapp(dataMap) && alHas(dataMap, alSym("xa-leaf-no-stk11-fwd")))
 	irPeep := func() any {
 		if alTruthy(isrP) {
 			return irRaw
 		} else {
-			return xaBeX64PeepholeSvEx(
+			return xaBeX64PeepholeSvEx2(
 				irRaw,
 				fr,
 				hasSw,
@@ -2671,6 +2672,7 @@ func xaBeX64EmitFnBodySvTd(airLFn any, raRes any, locMap any, vmap any, fr any, 
 				callArM,
 				svM,
 				mvRetP,
+				noStk11P,
 			)
 		}
 	}()

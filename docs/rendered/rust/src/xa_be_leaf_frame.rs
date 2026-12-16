@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 185 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 188 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -3017,6 +3017,12 @@ pub fn xa_be_x64_leaf_ra_tgt_cs(win64_p: Val) -> Val {
 /// Compile lfn under the explicit clone context of c-sym with optional `"leaf-c-abi"` plan and verified `.rodata` map:
 /// returns `(cons ir homes)` or nil (when `plan` is `(list 'plan-ro plan0 ro-names ro)`, enriches data-map with `.rodata`).
 pub fn xa_be_x64_leaf_u_compile_plan(lfn: Val, flbl: Val, c_sym: Val, ra_tgt: Val, td: Val, plan: Val) -> Val {
+    xa_be_x64_leaf_u_compile_plan_ex(lfn, flbl, c_sym, ra_tgt, td, plan, None)
+}
+
+/// Extended entry of `xa-be-x64-leaf-u-compile-plan` supporting `no-stk11-p` to suppress caller-stack `r11` spill
+/// forwarding when `xa-be-x64-leaf-u-assemble` rejects scratch promotion.
+pub fn xa_be_x64_leaf_u_compile_plan_ex(lfn: Val, flbl: Val, c_sym: Val, ra_tgt: Val, td: Val, plan: Val, no_stk11_p: Val) -> Val {
     let rp = (pairp(plan) && al_eq(head(plan), sym("plan-ro")));
     let p0 = (if al_truthy(&(rp)) { nth(1, plan) } else { plan });
     let rns = (if al_truthy(&(rp)) { nth(2, plan) } else { None });
@@ -3028,7 +3034,8 @@ pub fn xa_be_x64_leaf_u_compile_plan(lfn: Val, flbl: Val, c_sym: Val, ra_tgt: Va
     } else {
         xa_be_leaf_ctx_data_map(c_sym, p0)
     };
-    let dm = xa_be_leaf_ro_add_dm(dm0, rns, ro);
+    let dm1 = xa_be_leaf_ro_add_dm(dm0, rns, ro);
+    let dm = (if al_truthy(&(no_stk11_p)) { map_put(dm1, sym("xa-leaf-no-stk11-fwd"), true) } else { dm1 });
     let cr = xa_be_x64_compile_fn_ra_sv_td_nhr(
         xa_be_leaf_nojt_fn(lfn, None),
         fm,
@@ -3339,28 +3346,50 @@ pub fn xa_be_x64_leaf_u_try_opt_u(d: Val, flbl: Val, idx: Val, td: Val, untag_p:
                 } else {
                     xa_be_x64_leaf_ra_tgt_sysv()
                 };
-                let r0 = xa_be_x64_leaf_u_clone_checked_ex(xa_be_x64_leaf_u_compile_plan(lfn, flbl, c_sym, vtgt, td, plan), flbl, c_sym, fixr, win64_p, None, mem_p, None, wits);
-                let r1 = if r0.is_none() {
-                    xa_be_x64_leaf_u_clone_checked_ex(xa_be_x64_leaf_u_compile_plan(lfn, flbl, c_sym, xa_be_x64_leaf_ra_tgt_cs(win64_p), td, plan), flbl, c_sym, fixr, win64_p, true, mem_p, true, wits)
+                let stk_cls = (if al_truthy(&(has_stk_p)) { cls_list } else { None });
+                let a0 = xa_be_x64_leaf_u_try_stage(lfn, flbl, c_sym, vtgt, td, plan, fixr, win64_p, None, mem_p, None, wits, params, td0, tags, stk_cls);
+                let a1 = if a0.is_none() {
+                    xa_be_x64_leaf_u_try_stage(lfn, flbl, c_sym, xa_be_x64_leaf_ra_tgt_cs(win64_p), td, plan, fixr, win64_p, true, mem_p, true, wits, params, td0, tags, stk_cls)
                 } else {
-                    r0
+                    a0
                 };
-                let r2 = if r1.is_none() {
-                    xa_be_x64_leaf_u_clone_checked_ex(xa_be_x64_leaf_u_compile_plan(lfn, flbl, c_sym, vtgt, td, plan), flbl, c_sym, fixr, win64_p, None, mem_p, true, wits)
+                if a1.is_none() {
+                    xa_be_x64_leaf_u_try_stage(lfn, flbl, c_sym, vtgt, td, plan, fixr, win64_p, None, mem_p, true, wits, params, td0, tags, stk_cls)
                 } else {
-                    r1
-                };
-                if r2.is_none() {
-                    None
-                } else if (al_truthy(&(win64_p)) && (r2[1] == 2) && (!al_truthy(&(xa_be_leaf_win64_t2_p(td0))))) {
-                    sym("t2-refused")
-                } else {
-                    xa_be_x64_leaf_u_assemble(c_sym, params, r2, td0, tags, (if al_truthy(&(has_stk_p)) { cls_list } else { None }))
+                    a1
                 }
             }
         },
         xa_be_leaf_u_retry(u)
     )
+}
+
+/// Finish a checked x86-64 leaf clone `r` through Win64 Tier-2 opt-in and exact `xa-be-x64-leaf-u-assemble` acceptance.
+// local
+fn xa_be_x64_leaf_u_fin_r(r: Val, c_sym: Val, params: Val, td0: Val, tags: Val, stk_cls: Val, win64_p: Val) -> Val {
+    if r.is_none() {
+        None
+    } else if (al_truthy(&(win64_p)) && (r[1] == 2) && (!al_truthy(&(xa_be_leaf_win64_t2_p(td0))))) {
+        sym("t2-refused")
+    } else {
+        xa_be_x64_leaf_u_assemble(c_sym, params, r, td0, tags, stk_cls)
+    }
+}
+
+/// Run one x86-64 leaf RA stage (`r0`/`r1`/`r2`) through exact `xa-be-x64-leaf-u-assemble` acceptance; on a spilling
+/// caller-stack stage whose first attempt fails assembly (e.g. `xa-be-leaf-promo-walk` rejected `r11` promotion),
+/// retry that stage with caller-stack `r11` spill forwarding suppressed (`no-stk11-p = t`).
+// local
+fn xa_be_x64_leaf_u_try_stage(lfn: Val, flbl: Val, c_sym: Val, ra_tgt: Val, td: Val, plan: Val, fixr: Val, win64_p: Val, cs_p: Val, mem_p: Val, spill_p: Val, wits: Val, params: Val, td0: Val, tags: Val, stk_cls: Val) -> Val {
+    let r0 = xa_be_x64_leaf_u_clone_checked_ex(xa_be_x64_leaf_u_compile_plan_ex(lfn, flbl, c_sym, ra_tgt, td, plan, None), flbl, c_sym, fixr, win64_p, cs_p, mem_p, spill_p, wits);
+    let a0 = xa_be_x64_leaf_u_fin_r(r0, c_sym, params, td0, tags, stk_cls, win64_p);
+    if (!a0.is_none()) {
+        a0
+    } else if ((!stk_cls.is_none()) && al_truthy(&(spill_p))) {
+        xa_be_x64_leaf_u_fin_r(xa_be_x64_leaf_u_clone_checked_ex(xa_be_x64_leaf_u_compile_plan_ex(lfn, flbl, c_sym, ra_tgt, td, plan, true), flbl, c_sym, fixr, win64_p, cs_p, mem_p, spill_p, wits), c_sym, params, td0, tags, stk_cls, win64_p)
+    } else {
+        None
+    }
 }
 
 /// Win64 Tier-2 bailout leaves are opt-in (Section 7.7): true when the target descriptor's implementation chain carries

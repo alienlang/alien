@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 108 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 111 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -995,7 +995,8 @@ function xaBeA64PeepBuildCmpbr(xs: unknown, backM: unknown, m: unknown): unknown
 }
 
 /**
- * Upgrade a 6-element `cfg` vector to an 8-element vector carrying `cmpbr-m` and `user-fn-p` (`xfn_*` entry) once at `peep-run-r6` entry.
+ * Upgrade a 6- or 7-element `cfg` vector to a 9-element vector carrying `cmpbr-m`, `user-fn-p` (`xfn_*` entry),
+ * and `stk16-allow` (`0` when absent or blocked) once at `peep-run-r6` entry.
  * Only `xfn_*` functions run strictly after `_start` and `xa_init_program` finish initializing `rt_val_t`/`rt_val_empty_str`/`xsym_*`/`xbig_*`.
  */
 // local
@@ -1009,6 +1010,7 @@ function xaBeA64PeepCfgUpgrade(xs: unknown, cfg: unknown): unknown {
       )
       : null
   );
+  const stk16Allow = ((al_len(cfg) > 6n) ? al_vec_ref(cfg, 6n) : 0n);
   return [
     al_vec_ref(cfg, 0n),
     al_vec_ref(cfg, 1n),
@@ -1017,7 +1019,8 @@ function xaBeA64PeepCfgUpgrade(xs: unknown, cfg: unknown): unknown {
     al_vec_ref(cfg, 4n),
     al_vec_ref(cfg, 5n),
     xaBeA64PeepBuildCmpbr(xs, al_vec_ref(cfg, 3n), new Map()),
-    userFnP
+    userFnP,
+    stk16Allow
   ];
 }
 
@@ -1081,7 +1084,8 @@ function xaBeA64PeepCfgRetarget(cfg: unknown, oldTgt: unknown, newTgt: unknown):
       al_vec_ref(cfg, 4n),
       al_vec_ref(cfg, 5n),
       al_vec_ref(cfg, 6n),
-      al_vec_ref(cfg, 7n)
+      al_vec_ref(cfg, 7n),
+      al_vec_ref(cfg, 8n)
     ];
   }
 }
@@ -1935,7 +1939,7 @@ function xaBeA64PeepKtAndBm(op: unknown, d: unknown, rn: unknown, immr: unknown,
 export function xaBeA64PeepRunR6(xs: unknown, cfg: unknown, safeSlotMin: unknown, fpdEnv: unknown, fpd: unknown, copyM: unknown, andM: unknown, slotM0: unknown, qslotM0: unknown, extM: unknown, kt: unknown, cmpSig: unknown, mvclrP: unknown, edgeM: unknown, acc: unknown): unknown {
   if ((xs === null)) {
     return reverse(acc);
-  } else if (((acc === null) && (al_len(cfg) === 6n))) {
+  } else if (((acc === null) && (al_len(cfg) <= 7n))) {
     return xaBeA64PeepRunR6(xs, xaBeA64PeepCfgUpgrade(xs, cfg), safeSlotMin, fpdEnv, fpd, copyM, andM, slotM0, qslotM0, extM, kt, cmpSig, mvclrP, edgeM, acc);
   } else {
     const ins0 = head(xs);
@@ -2669,6 +2673,118 @@ function xaBeA64PeepRunR6G4(cfg: unknown, safeSlotMin: unknown, fpdEnv: unknown,
 }
 
 /**
+ * True when `ins` is a straight-line in-place `x16` tag-conversion op emitted between a caller-stack load
+ * `[x29, #>=16]` and its private spill store `(stur-x 16 29 off)`.
+ */
+// local
+function xaBeA64PeepStkX16ConvP(ins: unknown): unknown {
+  const op = head(ins);
+  return (
+    (
+      (al_eq(op, sym("ubfm")) || al_eq(op, sym("sbfm"))) &&
+      (al_equal(nth(1n, ins), 16n) && al_equal(nth(2n, ins), 16n))
+    ) ||
+    (
+      al_equal(ins, [sym("tst-bm"), 16n, 0n, 7n]) ||
+      (al_equal(ins, [sym("cmp-i"), 16n, 0n]) || al_equal(ins, [sym("cset"), 16n, "ne"]))
+    )
+  );
+}
+
+/**
+ * True when `x16` holds a positive caller-stack load `[x29, #>=16]` (possibly followed by straight-line `x16`
+ * tag-conversion ops and `nop` markers) immediately before `(stur-x 16 29 off)`. Suppressing `(off . 16)`
+ * from `slot-m` keeps `x16` dead after the spill store for Wave 4A-3 verification and prevents deleting
+ * `(stur-x 16 29 off)` when `xa-be-leaf-remap-stk-desc-body-ex` (`xa-be-leaf-promo-walk`) rejects promotion.
+ */
+// local
+function xaBeA64PeepStkX16P(xs: unknown, steps: unknown): unknown {
+  if (((xs === null) || (steps <= 0n))) {
+    return null;
+  } else {
+    const x = head(xs);
+    const op = head(x);
+    if (al_eq(op, sym("nop"))) {
+      return xaBeA64PeepStkX16P(tail(xs), steps);
+    } else if (((al_eq(op, sym("ldr-x")) ||
+        al_eq(op, sym("ldrsw-x")) ||
+        al_eq(op, sym("ldr-w")) ||
+        al_eq(op, sym("ldr-b"))) &&
+      al_equal(nth(1n, x), 16n) &&
+      al_equal(nth(2n, x), 29n) &&
+      numberp(nth(3n, x)) &&
+      (nth(3n, x) >= 16n))) {
+      return true;
+    } else if (al_truthy(xaBeA64PeepStkX16ConvP(x))) {
+      return xaBeA64PeepStkX16P(tail(xs), al_wrap((steps - 1n)));
+    } else {
+      return null;
+    }
+  }
+}
+
+/**
+ * Single-pass O(n) scan returning the unique negative `[x29, #off]` caller-stack `x16` spill slot with zero
+ * subsequent private stack stores, negative-x29 address-takes, or calls (`0` when none or blocked).
+ */
+export function xaBeA64PeepStk16AllowOff(xs: unknown, st: unknown, allow: unknown): unknown {
+  if ((xs === null)) {
+    return allow;
+  } else {
+    const ins = head(xs);
+    const op = head(ins);
+    const st1 = (al_eq(op, sym("nop")) ? st : (((al_eq(op, sym("ldr-x")) ||
+        al_eq(op, sym("ldrsw-x")) ||
+        al_eq(op, sym("ldr-w")) ||
+        al_eq(op, sym("ldr-b"))) &&
+      al_equal(nth(1n, ins), 16n) &&
+      al_equal(nth(2n, ins), 29n) &&
+      numberp(nth(3n, ins)) &&
+      (nth(3n, ins) >= 16n)) ? 4n : (((st > 0n) &&
+      al_eq(op, sym("stur-x")) &&
+      al_equal(nth(1n, ins), 16n) &&
+      al_equal(nth(2n, ins), 29n) &&
+      numberp(nth(3n, ins)) &&
+      (nth(3n, ins) < 0n)) ? -1n : (((st > 1n) && al_truthy(xaBeA64PeepStkX16ConvP(ins))) ? al_wrap((st - 1n)) : 0n))));
+    const allow1 = ((st1 === -1n) ? (() => {
+      const off = nth(3n, ins);
+      if ((allow === off)) {
+        return 0n;
+      } else {
+        return off;
+      }
+    })() : ((allow === 0n) ? 0n : ((al_eq(op, sym("bl")) ||
+      al_eq(op, sym("blr")) ||
+      al_eq(op, sym("br")) ||
+      ((al_eq(op, sym("stur-x")) ||
+          al_eq(op, sym("stur-w")) ||
+          al_eq(op, sym("stur-h")) ||
+          al_eq(op, sym("stur-b")) ||
+          al_eq(op, sym("stur-d")) ||
+          al_eq(op, sym("stur-s")) ||
+          al_eq(op, sym("stur-q"))) &&
+        al_equal(nth(2n, ins), 29n) &&
+        numberp(nth(3n, ins)) &&
+        (nth(3n, ins) < 0n)) ||
+      ((al_eq(op, sym("str-x")) ||
+          al_eq(op, sym("str-w")) ||
+          al_eq(op, sym("str-h")) ||
+          al_eq(op, sym("str-b")) ||
+          al_eq(op, sym("str-d")) ||
+          al_eq(op, sym("str-s")) ||
+          al_eq(op, sym("str-q"))) &&
+        (al_equal(nth(2n, ins), 29n) || al_equal(nth(2n, ins), 31n))) ||
+      ((al_eq(op, sym("stp-off")) || al_eq(op, sym("stp-pre")) || al_eq(op, sym("stp-d"))) &&
+        (al_equal(nth(3n, ins), 29n) || al_equal(nth(3n, ins), 31n))) ||
+      (al_eq(op, sym("sub-i")) &&
+        al_equal(nth(2n, ins), 29n) &&
+        numberp(nth(3n, ins)) &&
+        (nth(3n, ins) > 0n))) ? 0n : allow)));
+    return xaBeA64PeepStk16AllowOff(tail(xs), st1, allow1);
+  }
+}
+
+/**
  * Dispatch group 5 of `xa-be-a64-peep-run-r6` covering the `and-bm and-bm0` through `cmp-sp cmp-r-asr63 ccmp-i fcmp-d fcmp-s` arms, split out to
  * respect the function size cap; unmatched keys fall through to `xa-be-a64-peep-run-r6-g6`.
  */
@@ -2816,7 +2932,16 @@ function xaBeA64PeepRunR6G5(cfg: unknown, safeSlotMin: unknown, fpdEnv: unknown,
           return xaBeA64PeepRunR6(r1, cfg, safeSlotMin, fpdEnv, fpd1, copyM, andM, slotM, qslotM, extM, kt, cmpSig, mvclrP, edgeM, acc);
         } else {
           const sm0 = ((slotM === null) ? null : xaBeA64PeepAlDelSlotOverlap(off, 8n, slotM, null));
-          const sm1 = (((rt < 31n) && (!(rt === 29n))) ? cons(cons(off, rt), sm0) : sm0);
+          const stk16Block = (
+            (rt === 16n)
+              ? (
+                al_truthy(xaBeA64PeepStkX16P(acc, 4n))
+                  ? al_bool((!((al_len(cfg) > 8n) && (off === al_vec_ref(cfg, 8n)))))
+                  : null
+              )
+              : null
+          );
+          const sm1 = (((rt < 31n) && (!(rt === 29n)) && (!al_truthy(stk16Block))) ? cons(cons(off, rt), sm0) : sm0);
           return xaBeA64PeepRunR6(r1, cfg, safeSlotMin, fpdEnv, fpd1, copyM, andM, sm1, null, extM, kt, cmpSig, mvclrP, edgeM, cons(ins, acc));
         }
       } else {
