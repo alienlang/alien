@@ -2306,27 +2306,41 @@
       ((equal fname "rt_simd_batch_hw") (xa-x64-simd-batch-ir))
       (t (error (cat "xa-x64-media-leaf-ir: unknown x64-hw-leaf " fname))))))
 
-;; Shift every numeric local label (0=label, 5=jcc, 7=jmp) in a media leaf IR by `base` so labels stay unique across chunks.
-(def- xa-md-rebase-lbls (ir base acc)
+;; Validate numeric local label `n` lies inside `[0, lim)` for `x64-hw-leaf` `fname` and shift by `base`.
+(def- xa-md-rebase-num (n base lim fname)
+  (if (or (fx< n 0) (fx>= n lim))
+    (error (cat "xa-x64-compile-media-leaf: label " (cat (str n) (cat " out of reserved range in " fname))))
+    (fx+ base n)))
+
+;; Shift every numeric local label (0=label, 5=jcc, 6=jcc-s, 7=jmp, 8=jmp-s, 9=call) in a media leaf IR by `base`,
+;; rejecting out-of-range numeric labels (`[0, lim)`) and duplicate label definitions inside the leaf.
+(def xa-md-rebase-lbls (ir base lim fname seen acc)
   (if (null ir)
     (reverse acc)
     (let* ((ins (car ir))
            (op (car ins))
+           (seen1 (if (fx= op 0)
+                    (let ((lbl (nth 1 ins)))
+                      (if (and (not (null seen)) (has seen lbl))
+                        (error (cat "xa-x64-compile-media-leaf: duplicate label " (cat (str lbl) (cat " in " fname))))
+                        (put (if (null seen) (map) seen) lbl t)))
+                    seen))
            (ni (cond
-                 ((and (or (fx= op 0) (fx= op 7)) (numberp (nth 1 ins)))
-                  (list op (fx+ base (nth 1 ins))))
-                 ((and (fx= op 5) (numberp (nth 2 ins)))
-                  (list op (nth 1 ins) (fx+ base (nth 2 ins))))
+                 ((and (or (fx= op 0) (fx= op 7) (fx= op 8) (fx= op 9)) (numberp (nth 1 ins)))
+                  (list op (xa-md-rebase-num (nth 1 ins) base lim fname)))
+                 ((and (or (fx= op 5) (fx= op 6)) (numberp (nth 2 ins)))
+                  (list op (nth 1 ins) (xa-md-rebase-num (nth 2 ins) base lim fname)))
                  (t ins))))
-      (xa-md-rebase-lbls (cdr ir) base (cons ni acc)))))
+      (xa-md-rebase-lbls (cdr ir) base lim fname seen1 (cons ni acc)))))
 
 ;; Compile one `x64-hw-leaf` media routine, reserving 2048 unique numeric labels in `cmod` so XAO and .o bundles never collide.
 (def xa-x64-compile-media-leaf (fname cmod)
-  (let* ((bl (xa-be-x64-reserve-blk-lbls 2048 cmod))
+  (let* ((lim 2048)
+         (bl (xa-be-x64-reserve-blk-lbls lim cmod))
          (base (car bl))
          (cmod2 (cdr bl))
          (cmod3 (if (equal fname "rt_r5_vp8_lpf_hw") (xa-r5x-vp8-p4-shuf-data cmod2) cmod2))
-         (ir (xa-md-rebase-lbls (xa-x64-media-leaf-ir fname) base nil)))
+         (ir (xa-md-rebase-lbls (xa-x64-media-leaf-ir fname) base lim fname (map) nil)))
     (xa-air-ok (list ir cmod3 (list 0 0 0 'fast (list nil 0 t 0))))))
 
 ;;; ============================================================================
