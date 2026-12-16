@@ -2,6 +2,10 @@
 
 Bare-metal x86-64 `1280 x 800` graphical desktop executing live on Linux `/dev/kvm` via a dedicated zero-external-runtime-dependency C11 VMM ([`desktop_hw_vmm.c`](desktop_hw_vmm.c)) and freestanding 64-bit guest kernel ([`desktop_hw_guest.c`](desktop_hw_guest.c)), paired with the Appendix B.5 `T3-HW` profile vector ([`t3_hw_profile_vector.aln`](t3_hw_profile_vector.aln)) and pure hardware-adapter stack ([`lib/os_ui_hw.aln`](../../../lib/os_ui_hw.aln), [`lib/os_ui_access.aln`](../../../lib/os_ui_access.aln), [`lib/os_display_paint.aln`](../../../lib/os_display_paint.aln)).
 
+
+![AlienOS Bare-Metal /dev/kvm Boot & Hardware Desktop Capture](../../../docs/assets/alien-os-metal-boot-showcase.gif)
+
+*Reproduce or verify with `./build/alien-run --lib-dir lib examples/alien_os/desktop_hw/render_metal_boot_gif.aln --check` (metadata pinned in [`bench/alien_os/metal_boot_gif_meta.json`](../../../bench/alien_os/metal_boot_gif_meta.json)).*
 ## Architecture & Live `/dev/kvm` Scope
 
 All eight scenarios (A, B, C, D, E, F, G, and H) execute real x86-64 guest machine instructions inside `KVM_RUN` on a 32 MiB 64-bit guest VM (`image_kind = "bare_metal_t3_hw_1280x800"`) with freestanding Alien-compiled Ring-0 decision kernels (`desktop_hw_leaves.o`), hardware Ring-0 / Ring-3 CR3 page-table isolation, a PC Client PTP TPM 2.0 CRB MMIO device, VirtIO-GPU / VirtIO-Input MMIO, and VirtIO-Blk persistent storage:
