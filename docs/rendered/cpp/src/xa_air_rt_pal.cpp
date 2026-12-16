@@ -474,6 +474,12 @@ template <typename C> inline auto al_reverse(const C& xs) {
       "bytes",
       xa_air_rt_pal_zeros(int64_t{8192}, nullptr)
     ),
+    al_list(
+      al_sym("data"),
+      "rt_d_ffi_slab_state",
+      "raw",
+      xa_air_rt_pal_zeros(int64_t{120}, nullptr)
+    ),
     al_list(al_sym("data"), "rt_d_sym_t", "string", "t"),
     al_list(al_sym("data"), "rt_d_pal_no_avx2", "string", "ALIEN_NO_AVX2"),
     al_list(al_sym("data"), "rt_d_pal_no_fma3", "string", "ALIEN_FORCE_NO_FMA3"),

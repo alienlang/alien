@@ -194,7 +194,13 @@
          (arena-p (or par-p (xa-air-rt-refs-use-arena-p u-both) (xa-air-rt-refs-use-arena-p extra-roots)))
          (cli-args-p (or (xa-air-rt-in-list-p "rt_b_cli_args" u-both) (xa-air-rt-in-list-p "rt_clo_cli_args" u-both)))
          (all-zero-eff (and all-zero-p (not (xa-air-rt-in-list-p "rt_w2s_jit_cli_exec" extra-roots))))
-         (a0 (cons '("rt_w1n_fmt_u64_long" . "rt_w1n_fmt_u64_long_diet") (xa-air-rt-standalone-jit-alts)))
+         (a0 (cons '("rt_w1n_fmt_u64_long" . "rt_w1n_fmt_u64_long_diet")
+               (if (or (xa-air-rt-in-list-p "rt_ffi_alloc_buf" u-both)
+                       (xa-air-rt-in-list-p "rt_clo_ffi_alloc_buf" u-both)
+                       (xa-air-rt-in-list-p "rt_ffi_alloc_buf" extra-roots))
+                 (xa-air-rt-standalone-jit-alts)
+                 (cons '("rt_ffi_slab_shutdown" . "rt_lib_stop_threads_nopar")
+                   (cons '("rt_ffi_slab_free" . "rt_ffi_slab_free_none") (xa-air-rt-standalone-jit-alts))))))
          (a1 (if par-p
                a0
                (xa-append-fast
@@ -364,7 +370,13 @@
          (daemon-obj-p (and (not lib-p) (not (null cmod))
                             (xa-air-rt-in-list-p "xa-daemon-prefix" (xa-cmod-xcmfunord cmod))
                             (xa-air-rt-in-list-p "xa-daemon-compile" (xa-cmod-xcmfunord cmod))))
-         (a1b (if daemon-obj-p a1a (cons '("rt_w1s_compile_run_p" . "rt_lib_stop_threads_nopar") a1a)))
+         (a1b0 (if daemon-obj-p a1a (cons '("rt_w1s_compile_run_p" . "rt_lib_stop_threads_nopar") a1a)))
+         (a1b (if (or (xa-air-rt-in-list-p "rt_ffi_alloc_buf" u-refs)
+                      (xa-air-rt-in-list-p "rt_clo_ffi_alloc_buf" u-refs)
+                      (xa-air-rt-in-list-p "rt_ffi_alloc_buf" extra-roots))
+                a1b0
+                (cons '("rt_ffi_slab_shutdown" . "rt_lib_stop_threads_nopar")
+                  (cons '("rt_ffi_slab_free" . "rt_ffi_slab_free_none") a1b0))))
          (a1 (if (not lib-p) a1b
                (xa-append-fast
                  '(("rt_w1s_env_flag1" . "rt_lib_stop_threads_nopar")

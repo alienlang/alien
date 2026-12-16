@@ -2612,6 +2612,7 @@ private func xaAirRtPalWinShutdownAndError() -> Any? {
                 ],
                 ["store-rel", "i64", ["i64->ptr", ["sym-addr", "rt_const_frozen"]], 0, 0],
                 ["call-void", "rt_lib_free_perm_slabs"],
+                ["call-void", "rt_ffi_slab_shutdown"],
                 ["call-void", "rt_pal_futex_table_destroy"],
                 ["call-void", "rt_lib_lock_release"],
                 ["ret", 0]
@@ -2624,6 +2625,27 @@ private func xaAirRtPalWinShutdownAndError() -> Any? {
             "->",
             ["i64"],
             ["attrs", "noguard", "no-tc"],
+            [
+                "if",
+                ["==", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "rt_lib_init_state"]], 0], 1],
+                [
+                    "$x8",
+                    [
+                        "key",
+                        ["load", "i64", ["i64->ptr", ["sym-addr", "rt_lib_tc_key"]], 0],
+                        "tc",
+                        ["call-ext-raw", "TlsGetValue", 0, "key"]
+                    ],
+                    [
+                        "if",
+                        ["!=", "tc", 0],
+                        [
+                            "ret",
+                            ["if", ["!=", ["load", "i64", ["i64->ptr", ["+", "tc", 70048]], 0], 0], ["+", "tc", 65536], 0]
+                        ]
+                    ]
+                ]
+            ],
             ["call-void", "rt_lib_lock_acquire"],
             [
                 "$x9",

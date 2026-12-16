@@ -351,11 +351,11 @@ All `ffi-*` builtins require `!ffi` except the pure null-pointer helpers:
 - **`(ffi-alloc-buf n)`:**
   - **Signature:** `i64 -> int`
   - **Cap:** `!ffi`
-  - **Behavior:** PAL anonymous page-aligned raw buffer allocation outside the GC heap (`0 < n <= 256 MiB`); returns raw pointer `int`. Release with `ffi-free-buf`.
+  - **Behavior:** Zero-initialized raw buffer allocation outside the GC heap (`0 < n <= 1 GiB`); sizes `<= 1024 B` use a thread-safe 4 KiB sub-page slab allocator (`>= 16 B`-aligned power-of-2 classes `16..1024 B`, O(1) double-free bitmap for still-mapped live/cached slabs, `<= 1` cached empty slab per class), and sizes `> 1024 B` use page-aligned PAL anonymous `mmap`. Freeing an already-unmapped pointer is caller UB (matching `munmap(2)`). Release with `ffi-free-buf`.
 - **`(ffi-free-buf ptr n)`:**
   - **Signature:** `int i64 -> nil`
   - **Cap:** `!ffi`
-  - **Behavior:** PAL `munmap` of a page-aligned raw buffer allocated via `ffi-alloc-buf` or `ffi-secret-alloc`; returns `nil`.
+  - **Behavior:** Releases a raw buffer allocated via `ffi-alloc-buf` (sub-page slab slot or page-aligned mapping) or `ffi-secret-alloc` (page-aligned mapping); returns `nil`.
 - **`(ffi-secret-alloc n)`:**
   - **Signature:** `i64 -> int`
   - **Cap:** `!ffi`

@@ -254,7 +254,15 @@ func xaAirRtCompactElfAltsExt(_ uRefs: Any?, _ uAll: Any?, _ extraRoots: Any?, _
     let cliArgsP = ((xaAirRtInListP("rt_b_cli_args", uBoth)) != nil ||
         (xaAirRtInListP("rt_clo_cli_args", uBoth)) != nil)
     let allZeroEff = (allZeroP != nil && !((xaAirRtInListP("rt_w2s_jit_cli_exec", extraRoots)) != nil))
-    let a0 = (("rt_w1n_fmt_u64_long", "rt_w1n_fmt_u64_long_diet"), xaAirRtStandaloneJitAlts())
+    let a0 = (("rt_w1n_fmt_u64_long", "rt_w1n_fmt_u64_long_diet"), ({
+        if ((xaAirRtInListP("rt_ffi_alloc_buf", uBoth)) != nil ||
+            (xaAirRtInListP("rt_clo_ffi_alloc_buf", uBoth)) != nil ||
+            (xaAirRtInListP("rt_ffi_alloc_buf", extraRoots)) != nil) {
+            return xaAirRtStandaloneJitAlts()
+        } else {
+            return (("rt_ffi_slab_shutdown", "rt_lib_stop_threads_nopar"), (("rt_ffi_slab_free", "rt_ffi_slab_free_none"), xaAirRtStandaloneJitAlts()))
+        }
+    }()))
     let a1 = ({
         if parP != nil {
             return a0
@@ -471,7 +479,16 @@ func xaAirRtCompactObjAltsExt(_ uRefs: Any?, _ extraRoots: Any?, _ libP: Any?, _
         cmod != nil &&
         (xaAirRtInListP("xa-daemon-prefix", xaCmodXcmfunord(cmod))) != nil &&
         (xaAirRtInListP("xa-daemon-compile", xaCmodXcmfunord(cmod))) != nil)
-    let a1b = (daemonObjP != nil ? a1a : (("rt_w1s_compile_run_p", "rt_lib_stop_threads_nopar"), a1a))
+    let a1b0 = (daemonObjP != nil ? a1a : (("rt_w1s_compile_run_p", "rt_lib_stop_threads_nopar"), a1a))
+    let a1b = ({
+        if ((xaAirRtInListP("rt_ffi_alloc_buf", uRefs)) != nil ||
+            (xaAirRtInListP("rt_clo_ffi_alloc_buf", uRefs)) != nil ||
+            (xaAirRtInListP("rt_ffi_alloc_buf", extraRoots)) != nil) {
+            return a1b0
+        } else {
+            return (("rt_ffi_slab_shutdown", "rt_lib_stop_threads_nopar"), (("rt_ffi_slab_free", "rt_ffi_slab_free_none"), a1b0))
+        }
+    }())
     let a1 = ({
         if !(libP != nil) {
             return a1b
