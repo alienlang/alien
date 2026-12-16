@@ -1211,7 +1211,7 @@ xa_fev_thread_loop(Cur, Steps) ->
 xa_fev_bi_arity_ok_p(Hn, Argc) ->
     case xa_kv_code(
     Hn,
-    " list:* append:* cat:* string-append:* car:1 cdr:1 caar:1 cadr:1 cdar:1 cddr:1 reverse:1 null:1 not:1 pairp:1 symbolp:1 stringp:1 numberp:1 f64p:1 vecp:1 str:1 symbol-to-string:1 sym:1 string-to-symbol:1 string-downcase:1 len:1 length:1 string-length:1 bytes-concat:1 bytes-byte:1 bytes-u32:1 format-sexp:1 error:1 __xam_spl:1 xa-std-proper-list-p:1 cons:2 nth:2 eq:2 equal:2 member:2 assoc:2 char-code-at:2 at:2 byte:2 fx+:2 fx-:2 fx*:2 fx/:2 fxmod:2 fx=:2 fx<:2 fx>:2 fx<=:2 fx>=:2 -:2 /:2 mod:2 =:2 <:2 >:2 <=:2 >=:2 __xam_mg:2 __xam_len:2 __xam_drop:2 +:+ *:+ sub:3 substring:3 string-find:3 string-eq-at:3 "
+    " list:* __xa_b_list:* append:* __xa_b_append:* cat:* __xa_b_cat:* string-append:* car:1 cdr:1 caar:1 cadr:1 cdar:1 cddr:1 reverse:1 null:1 not:1 pairp:1 symbolp:1 stringp:1 numberp:1 f64p:1 vecp:1 str:1 symbol-to-string:1 sym:1 string-to-symbol:1 string-downcase:1 len:1 length:1 string-length:1 bytes-concat:1 bytes-byte:1 bytes-u32:1 format-sexp:1 __xa_b_format-sexp:1 error:1 __xa_b_error:1 __xam_spl:1 xa-std-proper-list-p:1 cons:2 __xa_b_cons:2 nth:2 eq:2 equal:2 member:2 assoc:2 char-code-at:2 at:2 byte:2 fx+:2 fx-:2 fx*:2 fx/:2 fxmod:2 fx=:2 fx<:2 fx>:2 fx<=:2 fx>=:2 -:2 /:2 mod:2 =:2 <:2 >:2 <=:2 >=:2 __xam_mg:2 __xam_len:2 __xam_drop:2 +:+ *:+ sub:3 substring:3 string-find:3 string-eq-at:3 "
 ) of
         42 -> true;
         49 -> (Argc =:= 1);
@@ -1428,16 +1428,21 @@ xa_fev_prep_ev(E, Lex, Harity, Kstk) ->
                                                                 end;
                                                             false -> nil
                                                         end;
-                                                        false -> case maps:is_key(Hn, Lex) of
+                                                        false -> case ((al_len(Hn) > 7) andalso
+                                                            al_truthy(string_eq_at(Hn, 0, "__xa_b_")) andalso
+                                                            al_truthy(xa_fev_bi_arity_ok_p(Hn, xa_fev_plen(Args, 0)))) of
                                                             true -> xa_fev_prep_list(Args, Lex, Harity, al_cons([1, Hd], Kstk));
-                                                            false -> case maps:is_key(Hn, Harity) of
-                                                                true -> case (xa_fev_plen(Args, 0) =:= maps:get(Hn, Harity, nil)) of
-                                                                    true -> xa_fev_prep_list(Args, Lex, Harity, al_cons([1, Hd], Kstk));
-                                                                    false -> nil
-                                                                end;
-                                                                false -> case al_truthy(xa_fev_bi_arity_ok_p(Hn, xa_fev_plen(Args, 0))) of
-                                                                    true -> xa_fev_prep_list(Args, Lex, Harity, al_cons([1, Hd], Kstk));
-                                                                    false -> nil
+                                                            false -> case maps:is_key(Hn, Lex) of
+                                                                true -> xa_fev_prep_list(Args, Lex, Harity, al_cons([1, Hd], Kstk));
+                                                                false -> case maps:is_key(Hn, Harity) of
+                                                                    true -> case (xa_fev_plen(Args, 0) =:= maps:get(Hn, Harity, nil)) of
+                                                                        true -> xa_fev_prep_list(Args, Lex, Harity, al_cons([1, Hd], Kstk));
+                                                                        false -> nil
+                                                                    end;
+                                                                    false -> case al_truthy(xa_fev_bi_arity_ok_p(Hn, xa_fev_plen(Args, 0))) of
+                                                                        true -> xa_fev_prep_list(Args, Lex, Harity, al_cons([1, Hd], Kstk));
+                                                                        false -> nil
+                                                                    end
                                                                 end
                                                             end
                                                         end
@@ -2005,9 +2010,13 @@ xa_fev_bi_list_acc(Hn, Ty) ->
         end
     end.
 
-%% Static type check + result type for builtin `hn` applied to `atys`; returns type string or `nil` on mismatch.
+%% Static type check + result type for builtin `hn0` applied to `atys`; strips `__xa_b_` prefix emitted by `xa-qq-expand-args`.
 % local
-xa_fev_bi_tchk(Hn, Atys) ->
+xa_fev_bi_tchk(Hn0, Atys) ->
+    Hn = case ((al_len(Hn0) > 7) andalso al_truthy(string_eq_at(Hn0, 0, "__xa_b_"))) of
+        true -> al_sub(Hn0, 7, al_len(Hn0));
+        false -> Hn0
+    end,
     case (Hn =:= "error") of
         true -> "bot";
         false -> case al_truthy(xa_str_in(Hn, "cat", "string-append", "string-downcase")) of
@@ -3160,7 +3169,15 @@ xa_fev_bind_cargs(Pnames, Vals, Env) ->
 %% Apply evaluated call `(hd . vals)` to a lexical closure, helper in `fn-map`, or pure builtin with tail-call frame reuse.
 % local
 xa_fev_apply_call(Hd, Vals, Env, FnMap, Fuel, Mem, Depth, Kstk) ->
-    Ehit = xa_fev_env_find(Hd, Env),
+    Ehit = case ((Hd =:= '__xa_b_list') orelse
+        (Hd =:= '__xa_b_append') orelse
+        (Hd =:= '__xa_b_cons') orelse
+        (Hd =:= '__xa_b_cat') orelse
+        (Hd =:= '__xa_b_format-sexp') orelse
+        (Hd =:= '__xa_b_error')) of
+        true -> nil;
+        false -> xa_fev_env_find(Hd, Env)
+    end,
     case (not (Ehit =:= nil orelse Ehit =:= [])) of
         true -> Clo = al_cdr(Ehit),
         case (not al_truthy(xa_fev_clo_p(Clo))) of

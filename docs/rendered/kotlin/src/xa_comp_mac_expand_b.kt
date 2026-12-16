@@ -1323,7 +1323,7 @@ private fun xaFevThreadLoop(cur: Any?, steps: Any?): Any? {
 private fun xaFevBiArityOkP(hn: Any?, argc: Any?): Any? {
     when (xaKvCode(
         hn,
-        " list:* append:* cat:* string-append:* car:1 cdr:1 caar:1 cadr:1 cdar:1 cddr:1 reverse:1 null:1 not:1 pairp:1 symbolp:1 stringp:1 numberp:1 f64p:1 vecp:1 str:1 symbol-to-string:1 sym:1 string-to-symbol:1 string-downcase:1 len:1 length:1 string-length:1 bytes-concat:1 bytes-byte:1 bytes-u32:1 format-sexp:1 error:1 __xam_spl:1 xa-std-proper-list-p:1 cons:2 nth:2 eq:2 equal:2 member:2 assoc:2 char-code-at:2 at:2 byte:2 fx+:2 fx-:2 fx*:2 fx/:2 fxmod:2 fx=:2 fx<:2 fx>:2 fx<=:2 fx>=:2 -:2 /:2 mod:2 =:2 <:2 >:2 <=:2 >=:2 __xam_mg:2 __xam_len:2 __xam_drop:2 +:+ *:+ sub:3 substring:3 string-find:3 string-eq-at:3 "
+        " list:* __xa_b_list:* append:* __xa_b_append:* cat:* __xa_b_cat:* string-append:* car:1 cdr:1 caar:1 cadr:1 cdar:1 cddr:1 reverse:1 null:1 not:1 pairp:1 symbolp:1 stringp:1 numberp:1 f64p:1 vecp:1 str:1 symbol-to-string:1 sym:1 string-to-symbol:1 string-downcase:1 len:1 length:1 string-length:1 bytes-concat:1 bytes-byte:1 bytes-u32:1 format-sexp:1 __xa_b_format-sexp:1 error:1 __xa_b_error:1 __xam_spl:1 xa-std-proper-list-p:1 cons:2 __xa_b_cons:2 nth:2 eq:2 equal:2 member:2 assoc:2 char-code-at:2 at:2 byte:2 fx+:2 fx-:2 fx*:2 fx/:2 fxmod:2 fx=:2 fx<:2 fx>:2 fx<=:2 fx>=:2 -:2 /:2 mod:2 =:2 <:2 >:2 <=:2 >=:2 __xam_mg:2 __xam_len:2 __xam_drop:2 +:+ *:+ sub:3 substring:3 string-find:3 string-eq-at:3 "
     )) {
         42L -> {
             return true
@@ -1575,6 +1575,11 @@ private fun xaFevPrepEv(e: Any?, lex: Any?, harity: Any?, kstk: Any?): Any? {
                     } else {
                         return null
                     }
+                }
+                (hn.length > 7L &&
+                    (stringEqAt(hn, 0L, "__xa_b_")) != null &&
+                    (xaFevBiArityOkP(hn, xaFevPlen(args, 0L))) != null) -> {
+                    return xaFevPrepList(args, lex, harity, Pair(listOf(1L, hd), kstk))
                 }
                 lex.containsKey(hn) -> {
                     return xaFevPrepList(args, lex, harity, Pair(listOf(1L, hd), kstk))
@@ -2124,8 +2129,9 @@ private fun xaFevBiListAcc(hn: Any?, ty: Any?): Any? {
     }
 }
 
-// Static type check + result type for builtin `hn` applied to `atys`; returns type string or `nil` on mismatch.
-private fun xaFevBiTchk(hn: Any?, atys: Any?): Any? {
+// Static type check + result type for builtin `hn0` applied to `atys`; strips `__xa_b_` prefix emitted by `xa-qq-expand-args`.
+private fun xaFevBiTchk(hn0: Any?, atys: Any?): Any? {
+    val hn = if (hn0.size > 7L && (stringEqAt(hn0, 0L, "__xa_b_")) != null) sub(hn0, 7L, hn0.size) else hn0
     when {
         hn == "error" -> {
             return "bot"
@@ -3352,7 +3358,18 @@ private fun xaFevBindCargs(pnames: Any?, vals: Any?, env: Any?): Any? {
 
 // Apply evaluated call `(hd . vals)` to a lexical closure, helper in `fn-map`, or pure builtin with tail-call frame reuse.
 private fun xaFevApplyCall(hd: Any?, vals: Any?, env: Any?, fnMap: Any?, fuel: Any?, mem: Any?, depth: Any?, kstk: Any?): Any? {
-    val ehit = xaFevEnvFind(hd, env)
+    val ehit = run {
+        if (hd == "__xa_b_list" ||
+            hd == "__xa_b_append" ||
+            hd == "__xa_b_cons" ||
+            hd == "__xa_b_cat" ||
+            hd == "__xa_b_format-sexp" ||
+            hd == "__xa_b_error") {
+            null
+        } else {
+            xaFevEnvFind(hd, env)
+        }
+    }
     when {
         ehit != null -> {
             val clo = ehit.second

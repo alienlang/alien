@@ -1203,7 +1203,7 @@ function xaFevThreadLoop(cur: unknown, steps: unknown): unknown {
 function xaFevBiArityOkP(hn: unknown, argc: unknown): unknown {
   switch (xaKvCode(
   hn,
-  " list:* append:* cat:* string-append:* car:1 cdr:1 caar:1 cadr:1 cdar:1 cddr:1 reverse:1 null:1 not:1 pairp:1 symbolp:1 stringp:1 numberp:1 f64p:1 vecp:1 str:1 symbol-to-string:1 sym:1 string-to-symbol:1 string-downcase:1 len:1 length:1 string-length:1 bytes-concat:1 bytes-byte:1 bytes-u32:1 format-sexp:1 error:1 __xam_spl:1 xa-std-proper-list-p:1 cons:2 nth:2 eq:2 equal:2 member:2 assoc:2 char-code-at:2 at:2 byte:2 fx+:2 fx-:2 fx*:2 fx/:2 fxmod:2 fx=:2 fx<:2 fx>:2 fx<=:2 fx>=:2 -:2 /:2 mod:2 =:2 <:2 >:2 <=:2 >=:2 __xam_mg:2 __xam_len:2 __xam_drop:2 +:+ *:+ sub:3 substring:3 string-find:3 string-eq-at:3 "
+  " list:* __xa_b_list:* append:* __xa_b_append:* cat:* __xa_b_cat:* string-append:* car:1 cdr:1 caar:1 cadr:1 cdar:1 cddr:1 reverse:1 null:1 not:1 pairp:1 symbolp:1 stringp:1 numberp:1 f64p:1 vecp:1 str:1 symbol-to-string:1 sym:1 string-to-symbol:1 string-downcase:1 len:1 length:1 string-length:1 bytes-concat:1 bytes-byte:1 bytes-u32:1 format-sexp:1 __xa_b_format-sexp:1 error:1 __xa_b_error:1 __xam_spl:1 xa-std-proper-list-p:1 cons:2 __xa_b_cons:2 nth:2 eq:2 equal:2 member:2 assoc:2 char-code-at:2 at:2 byte:2 fx+:2 fx-:2 fx*:2 fx/:2 fxmod:2 fx=:2 fx<:2 fx>:2 fx<=:2 fx>=:2 -:2 /:2 mod:2 =:2 <:2 >:2 <=:2 >=:2 __xam_mg:2 __xam_len:2 __xam_drop:2 +:+ *:+ sub:3 substring:3 string-find:3 string-eq-at:3 "
 )) {
     case 42n:
     {
@@ -1432,6 +1432,10 @@ function xaFevPrepEv(e: unknown, lex: unknown, harity: unknown, kstk: unknown): 
       } else {
         return null;
       }
+    } else if (((al_len(hn) > 7n) &&
+      al_truthy(stringEqAt(hn, 0n, "__xa_b_")) &&
+      al_truthy(xaFevBiArityOkP(hn, xaFevPlen(args, 0n))))) {
+      return xaFevPrepList(args, lex, harity, cons([1n, hd], kstk));
     } else if (lex.has(hn)) {
       return xaFevPrepList(args, lex, harity, cons([1n, hd], kstk));
     } else if (harity.has(hn)) {
@@ -1920,9 +1924,14 @@ function xaFevBiListAcc(hn: unknown, ty: unknown): unknown {
   }
 }
 
-/** Static type check + result type for builtin `hn` applied to `atys`; returns type string or `nil` on mismatch. */
+/** Static type check + result type for builtin `hn0` applied to `atys`; strips `__xa_b_` prefix emitted by `xa-qq-expand-args`. */
 // local
-function xaFevBiTchk(hn: unknown, atys: unknown): unknown {
+function xaFevBiTchk(hn0: unknown, atys: unknown): unknown {
+  const hn = (
+    ((al_len(hn0) > 7n) && al_truthy(stringEqAt(hn0, 0n, "__xa_b_")))
+      ? al_sub(hn0, 7n, al_len(hn0))
+      : hn0
+  );
   if (al_equal(hn, "error")) {
     return "bot";
   } else if (al_truthy(xaStrIn(hn, "cat", "string-append", "string-downcase"))) {
@@ -2806,7 +2815,16 @@ function xaFevBindCargs(pnames: unknown, vals: unknown, env: unknown): unknown {
 /** Apply evaluated call `(hd . vals)` to a lexical closure, helper in `fn-map`, or pure builtin with tail-call frame reuse. */
 // local
 function xaFevApplyCall(hd: unknown, vals: unknown, env: unknown, fnMap: unknown, fuel: unknown, mem: unknown, depth: unknown, kstk: unknown): unknown {
-  const ehit = xaFevEnvFind(hd, env);
+  const ehit = (
+    (al_eq(hd, sym("__xa_b_list")) ||
+      al_eq(hd, sym("__xa_b_append")) ||
+      al_eq(hd, sym("__xa_b_cons")) ||
+      al_eq(hd, sym("__xa_b_cat")) ||
+      al_eq(hd, sym("__xa_b_format-sexp")) ||
+      al_eq(hd, sym("__xa_b_error")))
+      ? null
+      : xaFevEnvFind(hd, env)
+  );
   if ((!(ehit === null))) {
     const clo = tail(ehit);
     if ((!al_truthy(xaFevCloP(clo)))) {

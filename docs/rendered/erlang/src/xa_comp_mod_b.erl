@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 122 fns, 0 structs | 11 effectful]
+% [Alien pure view (erlang) | 123 fns, 0 structs | 11 effectful]
 -module(alien_mod).
 -export([xa_par_pack_cacc/4, xa_push_nops/2, xa_par_unpack_pvec/7, xa_par_merge_intern_map/2, xa_par_push_vec/3, xa_par_preintern_case_key/2, xa_par_preintern_case_keys/2, xa_par_preintern_case_cls/3, xa_par_preintern_node/3, xa_par_preintern_loop/2, xa_par_preintern_defuns/2, xa_par_merge_chunks_range/18, xa_par_merge_chunks_opts/17, xa_o2_precheck_applies_p/1, xa_air_run_deferred_chk/1, xa_o2_precheck_types_with/2, xa_compile_air_a64_to_jit/3, xa_compile_air_a64_to_jit_sandbox/4, xa_compile_air_x64_to_jit/3, xa_compile_air_x64_to_jit_sandbox/4, xa_jit_host_kind/2, xa_jit_aln_std_roots/2, xa_jit_aln_demand_shake/3, xa_jit_aln_ffi_p/1, xa_jit_aln_scan_insts/4, xa_jit_aln_scan_blks/4, xa_jit_aln_scan_fns/2, xa_jit_aln_qtag/1, xa_jit_aln_qspine/2, xa_jit_aln_qmap_entries/2, xa_jit_aln_qv_ok_p/1, xa_jit_aln_tvec_loop/3, xa_jit_aln_data_ok_p/1, xa_jit_aln_whole_p/2, xa_jit_aln_compile_x64/4, xa_jit_aln_par_min/0, xa_jit_compile/3, xa_jit_compile_demand/4, xa_sbx_push_kids/8, xa_sbx_head_is/2, xa_sbx_arith_head_p/1, xa_sbx_msg_shape/0, xa_sbx_msg_cost/0, xa_sbx_step/7, xa_sbx_depth_loop/5, xa_sbx_check_depth/1, xa_jit_compile_sandbox/4, xa_jit_ext_table/2, xa_jit_x64_emit/6, xa_jit_x64_from_cmod/3, xa_jit_x64_compile/3, xa_jit_aln_fe_mod/1, xa_jit_aln_prep_fast/3, xa_jit_aln_chk_prep/1, xa_jit_aln_canon/5, xa_jit_aln_diag/2, xa_jit_aln_diag_chunk/5, xa_jit_aln_diag_whole_p/3, xa_jit_aln_diag_par/2, xa_jit_aln_chk_unique/1, xa_jit_aln_checked_compile/6, xa_jit_aln_mod_weight/4, xa_jit_aln_overlap_worth_p/2, xa_jit_aln_overlap/6, xa_umac_fw_bind_one/2, xa_umac_fw_bind_ps/2, xa_umac_fw_pat_lex/2, xa_umac_fmr_xr/3, xa_umac_fmr_out/4, xa_fev_plen_lim/3, xa_fev_plen/2, xa_fev_safe_equal/2, xa_fev_safe_member/3, xa_fev_clo_p/1, xa_fev_has_clo_p/1, xa_fev_apply_bi_sym/4, xa_fev_apply_bi/4, xa_umac_fw_mgc/3, xa_umac_fw_arg_ok_p/3, xa_umac_fchk_out_l/8, xa_umac_prescan_top/3, xa_umac_nt_desugar_fast/1, xa_umac_cmap_syms/2, xa_umac_syms_in_next/5]).
 
@@ -1919,32 +1919,48 @@ xa_fev_safe_nth(I, Xs, Fuel, Mem) ->
         end
     end.
 
-%% Tail-recursive safe `append` charging fuel and allocation bytes per copied element and requiring EVERY argument
-%% (including the last) to be a proper list; returns `(list t val rem-fuel rem-mem)` or `nil`.
+%% Untyped tail-recursive reverse-list concatenation for `xa-fev-safe-append-loop` so non-list final `acc` values
+%% (e.g. `(append '(1) 2)` -> `(1 . 2)`) match `rt_variadic_append` without hitting `xa-append-fast`'s `(ys list)` guard.
+% local
+xa_fev_concat_rev(Rparts, Acc) ->
+    case (Rparts =:= nil orelse Rparts =:= []) of
+        true -> Acc;
+        false -> xa_fev_concat_rev(al_cdr(Rparts), (al_car(Rparts) ++ Acc))
+    end.
+
+%% Tail-recursive safe `append` charging fuel and allocation bytes per copied element of proper prefix lists (falling
+%% back to sandbox JIT on dotted/non-list prefixes) and attaching the final argument in O(1) without scanning it
+%% (matching `rt_variadic_append` in `src/xa_air_rt_core.aln`); returns `(list t val rem-fuel rem-mem)` or `nil`.
 % local
 xa_fev_safe_append_loop(Args, RevLists, Fuel, Mem) ->
     case (Args =:= nil orelse Args =:= []) of
-        true -> [true, xa_air_rt_w1d_concat_rev(RevLists, nil), Fuel, Mem];
-        false ->
-            Pl = xa_fev_plen_lim(al_car(Args), 0, Fuel),
+        true -> [true, xa_fev_concat_rev(RevLists, nil), Fuel, Mem];
+        false -> case al_null(al_cdr(Args)) of
+            true -> case (Fuel =< 1) of
+                true -> nil;
+                false -> [true, xa_fev_concat_rev(RevLists, al_car(Args)), al_wrap((Fuel - 1)), Mem]
+            end;
+            false -> Pl = xa_fev_plen_lim(al_car(Args), 0, Fuel),
             case (Pl < 0) of
                 true -> nil;
                 false ->
                     F1 = al_wrap((Fuel - al_wrap((Pl + 1)))),
-                    case al_null(al_cdr(Args)) of
-                        true ->
-                            case (F1 =< 0) of
-                                true -> nil;
-                                false -> [true, xa_air_rt_w1d_concat_rev(RevLists, al_car(Args)), F1, Mem]
-                            end;
+                    M1 = al_wrap((Mem - al_wrap((Pl * 32)))),
+                    case ((F1 =< 0) orelse (M1 =< 0)) of
+                        true -> nil;
                         false ->
-                            M1 = al_wrap((Mem - al_wrap((Pl * 32)))),
-                            case ((F1 =< 0) orelse (M1 =< 0)) of
-                                true -> nil;
-                                false -> xa_fev_safe_append_loop(al_cdr(Args), al_cons(al_car(Args), RevLists), F1, M1)
-                            end
+                            xa_fev_safe_append_loop(
+                                al_cdr(Args),
+                                case (Pl > 0) of
+                                    true -> al_cons(al_car(Args), RevLists);
+                                    false -> RevLists
+                                end,
+                                F1,
+                                M1
+                            )
                     end
             end
+        end
     end.
 
 %% Safe `cat`/`string-append` over string arguments capped at 262,144 bytes and charged against both `fuel` and `mem`.
@@ -2455,7 +2471,7 @@ xa_fev_bi_str(Hn, Args, N, Fuel, Mem) ->
 xa_fev_apply_bi_sym(Hd, Args, Fuel, Mem) ->
     case ((Fuel =< 1) orelse (Mem =< 0)) of
         true -> nil;
-        false -> case (Hd =:= cons) of
+        false -> case ((Hd =:= cons) orelse (Hd =:= '__xa_b_cons')) of
             true -> case ((is_list(Args) andalso Args =/= []) andalso
                 al_pairp(al_cdr(Args)) andalso
                 al_null(al_cdr(al_cdr(Args))) andalso
@@ -2588,7 +2604,11 @@ xa_fev_apply_bi_sym(Hd, Args, Fuel, Mem) ->
 
 %% Apply a pure builtin `hn` to evaluated argument list `args` charging fuel & allocation bytes; returns
 %% `(list t val rem-fuel rem-mem)` or `nil` to fall back cleanly to the sandbox JIT.
-xa_fev_apply_bi(Hn, Args, Fuel, Mem) ->
+xa_fev_apply_bi(Hn0, Args, Fuel, Mem) ->
+    Hn = case ((al_len(Hn0) > 7) andalso al_truthy(string_eq_at(Hn0, 0, "__xa_b_"))) of
+        true -> al_sub(Hn0, 7, al_len(Hn0));
+        false -> Hn0
+    end,
     N = xa_fev_plen_lim(Args, 0, Fuel),
     case (N < 0) of
         true -> nil;

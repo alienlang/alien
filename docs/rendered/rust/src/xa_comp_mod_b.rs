@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 122 fns, 0 structs | 11 effectful]
+// [Alien pure view (rust) | 123 fns, 0 structs | 11 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1799,31 +1799,41 @@ fn xa_fev_safe_nth(i: Val, xs: Val, fuel: Val, mem: Val) -> Val {
     }
 }
 
-/// Tail-recursive safe `append` charging fuel and allocation bytes per copied element and requiring EVERY argument
-/// (including the last) to be a proper list; returns `(list t val rem-fuel rem-mem)` or `nil`.
+/// Untyped tail-recursive reverse-list concatenation for `xa-fev-safe-append-loop` so non-list final `acc` values
+/// (e.g. `(append '(1) 2)` -> `(1 . 2)`) match `rt_variadic_append` without hitting `xa-append-fast`'s `(ys list)` guard.
+// local
+fn xa_fev_concat_rev(rparts: Val, acc: Val) -> Val {
+    if rparts.is_none() {
+        acc
+    } else {
+        xa_fev_concat_rev(tail(rparts), append(head(rparts), acc))
+    }
+}
+
+/// Tail-recursive safe `append` charging fuel and allocation bytes per copied element of proper prefix lists (falling
+/// back to sandbox JIT on dotted/non-list prefixes) and attaching the final argument in O(1) without scanning it
+/// (matching `rt_variadic_append` in `src/xa_air_rt_core.aln`); returns `(list t val rem-fuel rem-mem)` or `nil`.
 // local
 fn xa_fev_safe_append_loop(args: Val, rev_lists: Val, fuel: Val, mem: Val) -> Val {
     if args.is_none() {
-        vec![true, xa_air_rt_w1d_concat_rev(rev_lists, None), fuel, mem]
+        vec![true, xa_fev_concat_rev(rev_lists, None), fuel, mem]
+    } else if tail(args).is_none() {
+        if (fuel <= 1) {
+            None
+        } else {
+            vec![true, xa_fev_concat_rev(rev_lists, head(args)), al_wrap((fuel - 1)), mem]
+        }
     } else {
         let pl = xa_fev_plen_lim(head(args), 0, fuel);
         if (pl < 0) {
             None
         } else {
             let f1 = al_wrap((fuel - al_wrap((pl + 1))));
-            if tail(args).is_none() {
-                if (f1 <= 0) {
-                    None
-                } else {
-                    vec![true, xa_air_rt_w1d_concat_rev(rev_lists, head(args)), f1, mem]
-                }
+            let m1 = al_wrap((mem - al_wrap((pl * 32))));
+            if ((f1 <= 0) || (m1 <= 0)) {
+                None
             } else {
-                let m1 = al_wrap((mem - al_wrap((pl * 32))));
-                if ((f1 <= 0) || (m1 <= 0)) {
-                    None
-                } else {
-                    xa_fev_safe_append_loop(tail(args), cons(head(args), rev_lists), f1, m1)
-                }
+                xa_fev_safe_append_loop(tail(args), (if (pl > 0) { cons(head(args), rev_lists) } else { rev_lists }), f1, m1)
             }
         }
     }
@@ -2314,7 +2324,7 @@ fn xa_fev_bi_str(hn: Val, args: Val, n: Val, fuel: Val, mem: Val) -> Val {
 pub fn xa_fev_apply_bi_sym(hd: Val, args: Val, fuel: Val, mem: Val) -> Val {
     if ((fuel <= 1) || (mem <= 0)) {
         None
-    } else if al_eq(hd, sym("cons")) {
+    } else if (al_eq(hd, sym("cons")) || al_eq(hd, sym("__xa_b_cons"))) {
         if (pairp(args) && pairp(tail(args)) && tail(tail(args)).is_none() && (mem > 32)) {
             vec![true, cons(head(args), head(tail(args))), al_wrap((fuel - 3)), al_wrap((mem - 32))]
         } else {
@@ -2442,7 +2452,12 @@ pub fn xa_fev_apply_bi_sym(hd: Val, args: Val, fuel: Val, mem: Val) -> Val {
 
 /// Apply a pure builtin `hn` to evaluated argument list `args` charging fuel & allocation bytes; returns
 /// `(list t val rem-fuel rem-mem)` or `nil` to fall back cleanly to the sandbox JIT.
-pub fn xa_fev_apply_bi(hn: Val, args: Val, fuel: Val, mem: Val) -> Val {
+pub fn xa_fev_apply_bi(hn0: Val, args: Val, fuel: Val, mem: Val) -> Val {
+    let hn = if ((hn0.len() > 7) && al_truthy(&(string_eq_at(hn0, 0, "__xa_b_")))) {
+        (&hn0[7..hn0.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+    } else {
+        hn0
+    };
     let n = xa_fev_plen_lim(args, 0, fuel);
     if (n < 0) {
         None

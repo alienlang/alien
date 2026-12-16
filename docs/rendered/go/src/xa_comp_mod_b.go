@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 122 fns, 0 structs | 11 effectful]
+// [Alien pure view (go) | 123 fns, 0 structs | 11 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2055,31 +2055,46 @@ func xaFevSafeNth(i any, xs any, fuel any, mem any) any {
 	}
 }
 
-// Tail-recursive safe `append` charging fuel and allocation bytes per copied element and requiring EVERY argument
-// (including the last) to be a proper list; returns `(list t val rem-fuel rem-mem)` or `nil`.
+// Untyped tail-recursive reverse-list concatenation for `xa-fev-safe-append-loop` so non-list final `acc` values
+// (e.g. `(append '(1) 2)` -> `(1 . 2)`) match `rt_variadic_append` without hitting `xa-append-fast`'s `(ys list)` guard.
+// local
+func xaFevConcatRev(rparts any, acc any) any {
+	if (rparts == nil) {
+		return acc
+	} else {
+		return xaFevConcatRev(alTail(rparts), append(alHead(rparts), acc))
+	}
+}
+
+// Tail-recursive safe `append` charging fuel and allocation bytes per copied element of proper prefix lists (falling
+// back to sandbox JIT on dotted/non-list prefixes) and attaching the final argument in O(1) without scanning it
+// (matching `rt_variadic_append` in `src/xa_air_rt_core.aln`); returns `(list t val rem-fuel rem-mem)` or `nil`.
 // local
 func xaFevSafeAppendLoop(args any, revLists any, fuel any, mem any) any {
 	if (args == nil) {
-		return []any{true, xaAirRtW1dConcatRev(revLists, nil), fuel, mem}
+		return []any{true, xaFevConcatRev(revLists, nil), fuel, mem}
+	} else if (alTail(args) == nil) {
+		if (fuel <= 1) {
+			return nil
+		} else {
+			return []any{true, xaFevConcatRev(revLists, alHead(args)), alWrap((fuel - 1)), mem}
+		}
 	} else {
 		pl := xaFevPlenLim(alHead(args), 0, fuel)
 		if (pl < 0) {
 			return nil
 		} else {
 			f1 := alWrap((fuel - alWrap((pl + 1))))
-			if (alTail(args) == nil) {
-				if (f1 <= 0) {
-					return nil
-				} else {
-					return []any{true, xaAirRtW1dConcatRev(revLists, alHead(args)), f1, mem}
-				}
+			m1 := alWrap((mem - alWrap((pl * 32))))
+			if ((f1 <= 0) || (m1 <= 0)) {
+				return nil
 			} else {
-				m1 := alWrap((mem - alWrap((pl * 32))))
-				if ((f1 <= 0) || (m1 <= 0)) {
-					return nil
-				} else {
-					return xaFevSafeAppendLoop(alTail(args), alCons(alHead(args), revLists), f1, m1)
-				}
+				return xaFevSafeAppendLoop(
+					alTail(args),
+					func() any { if (pl > 0) { return alCons(alHead(args), revLists) }; return revLists }(),
+					f1,
+					m1,
+				)
 			}
 		}
 	}
@@ -2581,7 +2596,7 @@ func xaFevBiStr(hn any, args any, n any, fuel any, mem any) any {
 func xaFevApplyBiSym(hd any, args any, fuel any, mem any) any {
 	if ((fuel <= 1) || (mem <= 0)) {
 		return nil
-	} else if alEq(hd, alSym("cons")) {
+	} else if (alEq(hd, alSym("cons")) || alEq(hd, alSym("__xa_b_cons"))) {
 		if (pairp(args) && pairp(alTail(args)) && (alTail(alTail(args)) == nil) && (mem > 32)) {
 			return []any{true, alCons(alHead(args), alHead(alTail(args))), alWrap((fuel - 3)), alWrap((mem - 32))}
 		} else {
@@ -2709,7 +2724,8 @@ func xaFevApplyBiSym(hd any, args any, fuel any, mem any) any {
 
 // Apply a pure builtin `hn` to evaluated argument list `args` charging fuel & allocation bytes; returns
 // `(list t val rem-fuel rem-mem)` or `nil` to fall back cleanly to the sandbox JIT.
-func xaFevApplyBi(hn any, args any, fuel any, mem any) any {
+func xaFevApplyBi(hn0 any, args any, fuel any, mem any) any {
+	hn := func() any { if ((alLen(hn0) > 7) && alTruthy(stringEqAt(hn0, 0, "__xa_b_"))) { return alSub(hn0, 7, alLen(hn0)) }; return hn0 }()
 	n := xaFevPlenLim(args, 0, fuel)
 	if (n < 0) {
 		return nil

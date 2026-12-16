@@ -1,0 +1,202 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Sub-quadratic runtime builtins parity regression (S8 Two-Way string-find with mutant-killing pins,
+;; S9 O(rn log m) f64-beam-sort) across -O1, -O2, GC64K, and AArch64.
+
+;; Repeat string s n times via binary doubling.
+(def- rep ((s str) (n i64) (acc str)) -> str
+  (if (fx<= n 0) acc
+    (let ((h (rep s (fxshr n 1) "")))
+      (if (fx= (fxand n 1) 1) (cat acc h h s) (cat acc h h)))))
+
+;; Naive linear oracle for string-find using string-eq-at.
+(def- naive-find-loop ((h str) (n str) (pos i64) (lim i64)) -> i64
+  (cond
+    ((fx> pos lim) -1)
+    ((string-eq-at h pos n) pos)
+    (t (naive-find-loop h n (fx+ pos 1) lim))))
+
+;; Reference string-find oracle handling negative starts, empty needles, and OOB starts.
+(def- naive-find ((h str) (n str) (st i64)) -> i64
+  (let* ((s (if (fx< st 0) 0 st))
+         (hl (len h))
+         (nl (len n)))
+    (cond
+      ((fx= nl 0) (if (fx> s hl) -1 s))
+      ((fx> (fx+ s nl) hl) -1)
+      (t (naive-find-loop h n s (fx- hl nl))))))
+
+;; Sweep start offsets from st to len(h)+2 by step, counting mismatches against naive-find.
+(def- check-sf-starts ((h str) (n str) (st i64) (step i64) (bad i64)) -> i64
+  (if (fx> st (fx+ (len h) 2)) bad
+    (check-sf-starts h n (fx+ st step) step
+      (if (fx= (string-find h n st) (naive-find h n st)) bad (fx+ bad 1)))))
+
+;; Run check-sf-starts over every needle in ns.
+(def- check-sf-needles ((h str) (ns (list str)) (step i64) (bad i64)) -> i64
+  (if (null ns) bad
+    (check-sf-needles h (cdr ns) step (check-sf-starts h (car ns) -2 step bad))))
+
+;; Build Fibonacci word of order k for periodic/non-periodic Two-Way stress.
+(def- fib-str ((k i64) (a str) (b str)) -> str
+  (if (fx<= k 0) a (fib-str (fx- k 1) b (cat a b))))
+
+;; Build a non-periodic needle u+"yz"+u of length 2*ulen+2 (ell=per=ulen+1, q=ulen+2, border=ulen=n-q).
+(def- make-nonper-needle ((ulen i64)) -> str
+  (let ((u (cat "c" (rep "b" (fx- ulen 2) "") "d")))
+    (cat u "yz" u)))
+
+;; Verify a match placed at exact offset pos after a cand=0 trigger forcing Two-Way entry at si=1.
+(def- check-window-hit ((needle str) (trigger str) (pos i64)) -> i64
+  (let* ((pad (rep "p" (fx- pos (len trigger)) ""))
+         (hay (cat trigger pad needle (rep "p" 64 ""))))
+    (if (and (fx= (string-find hay needle 0) pos)
+             (fx= (string-find hay needle (fx+ pos 1)) -1))
+      0
+      1)))
+
+;; Verify Two-Way mutant-killing pins: non-periodic q-shift border, exact max(8*nlen,4096) resume, and long bursts.
+(def- test-s8-mutants () -> i64
+  (let* ((n300 (make-nonper-needle 149))
+         (t300 (cat (sub n300 0 298) "q" (sub n300 299 300)))
+         ;; P=700, ell=150, q=151, border=149: right half matches at P, left half mismatches, occurrence at P+q=851.
+         (h-qshift (cat t300 (rep "p" 400 "") (rep "x" 150 "") (sub n300 150 300) (sub n300 149 300)))
+         (b-q (if (and (fx= (string-find h-qshift n300 0) 851)
+                       (fx= (string-find h-qshift n300 852) -1)) 0 1))
+         ;; Exact 4096 window boundary (nlen=300, si=1, wlim=4097, resume at 4098).
+         (b-w4k (fx+ (check-window-hit n300 t300 4096)
+                     (fx+ (check-window-hit n300 t300 4097)
+                          (check-window-hit n300 t300 4098))))
+         ;; Exact 8*nlen window boundary (nlen=600, span=4800, si=1, wlim=4801, resume at 4802).
+         (n600 (make-nonper-needle 299))
+         (t600 (cat (sub n600 0 598) "q" (sub n600 599 600)))
+         (b-w8n (fx+ (check-window-hit n600 t600 4800)
+                     (fx+ (check-window-hit n600 t600 4801)
+                          (check-window-hit n600 t600 4802))))
+         ;; SWAR/Two-Way adversarial resume and multi-window burst checks.
+         (n250 (cat (rep "a" 248 "") "ba"))
+         (r1 (string-find (rep "a" 10000 "") n250 0))
+         (r2 (string-find (cat (rep "a" 9998 "") "ba") n250 0))
+         (n102 (cat (rep "a" 100 "") "ba"))
+         (h-burst (cat (rep "a" 4096 "") (rep (cat "a" (rep "c" 100 "")) 2000 "") n102))
+         (r3 (string-find h-burst n102 0))
+         (b-adv (if (and (fx= r1 -1) (fx= r2 9750) (fx= r3 206096)) 0 1)))
+    (fx+ b-q (fx+ b-w4k (fx+ b-w8n b-adv)))))
+
+;; Verify S8 string-find across empty, 1-byte, binary/high-byte, periodic, Fibonacci, and adversarial needles.
+(def- test-s8 () -> i64
+  (let* ((a96 (rep "a" 96 ""))
+         (a4096 (rep "a" 4096 ""))
+         (bin-h (cat (rep (bytes-byte 255) 64 "") (bytes-byte 0) (bytes-byte 128) (rep (bytes-byte 255) 64 "") (bytes-byte 1) (bytes-byte 255)))
+         (per-h (cat (rep "aba" 60 "") "abx" (rep "aba" 60 "") "abb"))
+         (fib11 (fib-str 11 "a" "b"))
+         (fib8 (fib-str 8 "a" "b"))
+         (b0 (check-sf-needles (cat a96 "ba" a96)
+               (list "" "a" "b" "aa" "ba" "aba" "aaaba"
+                     (cat (rep "a" 48 "") "ba") (cat (rep "a" 48 "") "ca")
+                     (cat (rep "a" 96 "") "ba") (cat (rep "a" 97 "") "ba"))
+               5 0))
+         (b1 (check-sf-needles per-h
+               (list "ababa" "abababa" (cat (rep "aba" 20 "") "abx") (cat (rep "aba" 20 "") "abb") (cat (rep "aba" 20 "") "abc"))
+               7 b0))
+         (b2 (check-sf-needles fib11 (list fib8 (cat fib8 "z") (sub fib8 1 (len fib8))) 9 b1))
+         (b3 (check-sf-needles bin-h
+               (list (cat (rep (bytes-byte 255) 32 "") (bytes-byte 1) (bytes-byte 255))
+                     (cat (rep (bytes-byte 255) 32 "") (bytes-byte 0) (bytes-byte 128))
+                     (cat (rep (bytes-byte 255) 32 "") (bytes-byte 2) (bytes-byte 255)))
+               5 b2))
+         (m1 (string-find a4096 (cat (rep "a" 2046 "") "ba") 0))
+         (m2 (string-find (cat a4096 "ba") (cat (rep "a" 2046 "") "ba") 0))
+         (m3 (string-find (cat (rep (cat (rep "a" 31 "") "b") 100 "") (rep "a" 31 "") "cb")
+                          (cat (rep (cat (rep "a" 31 "") "b") 25 "") (rep "a" 31 "") "cb") 0))
+         (bm (test-s8-mutants)))
+    (fx+ bm (if (and (fx= m1 -1) (fx= m2 2050) (fx= m3 2400)) b3 (fx+ b3 100)))))
+
+;; MINSTD pseudorandom generator step.
+(def- rng ((x i64)) -> i64 (fxmod (fx* x 48271) 2147483647))
+
+;; Serialize one f64 into its exact 8 raw IEEE-754 bytes.
+(def- fb ((x f64)) -> str (strbuf-to-str (strbuf-push-f64! (strbuf-new 8) x)))
+
+;; Construct an f64 NaN from raw 32-bit hi and lo words.
+(def- nan-bits ((hi i64) (lo i64)) -> f64 (bytes-f64-at (cat (bytes-u32 lo) (bytes-u32 hi)) 0))
+
+;; Draw a test f64 key or payload covering finite values, +-inf, +-0.0, ties, and distinct NaN bit patterns.
+(def- val-of ((r i64) (mode i64)) -> f64
+  (if (fx= mode 0)
+    (f64/ (f64 (fxmod (fxshr r 3) 100000)) 13.0)
+    (let ((c (fxmod r 12)))
+      (cond
+        ((fx= c 0) (nan-bits 2146959360 0))
+        ((fx= c 1) (nan-bits 4294443008 1))
+        ((fx= c 2) (nan-bits 2146959360 7))
+        ((fx= c 3) (f64/ 1.0 0.0))
+        ((fx= c 4) (f64/ -1.0 0.0))
+        ((fx= c 5) 0.0)
+        ((fx= c 6) (f64* -1.0 0.0))
+        ((fx= c 7) 1.0)
+        ((fx= c 8) 2.0)
+        ((fx= c 9) (f64 (fxmod (fxshr r 4) 4)))
+        (t (f64/ (f64 (fxmod (fxshr r 4) 1000)) 7.0))))))
+
+;; Populate a beam block's rn result pairs and trailing (1e300, -1) sentinels.
+(def- fill-pairs ((v !f64-vec) (j i64) (rn i64) (k i64) (x i64) (mode i64)) -> !f64-vec
+  (cond
+    ((fx>= j k) v)
+    ((fx>= j rn)
+     (fill-pairs (f64-vec-set (f64-vec-set v (fx+ 20 (fx* 2 j)) 1.0e300) (fx+ 21 (fx* 2 j)) -1.0)
+                 (fx+ j 1) rn k x mode))
+    (t
+     (let* ((x1 (rng x)) (x2 (rng x1))
+            (kv (cond
+                  ((fx= mode 2) (f64 (fx+ j 1)))
+                  ((fx= mode 3) (f64 (fx- rn j)))
+                  ((fx= mode 4) (if (fx= j (fx- rn 1)) (f64 rn) (f64 (fx- rn j))))
+                  (t (val-of x1 mode))))
+            (pv (if (fx= mode 1) (val-of x2 1) (f64 j))))
+       (fill-pairs (f64-vec-set (f64-vec-set v (fx+ 20 (fx* 2 j)) kv) (fx+ 21 (fx* 2 j)) pv)
+                   (fx+ j 1) rn k x2 mode)))))
+
+;; Compare the first cnt (key, payload) pairs of a and b bit for bit.
+(def- eq-prefix ((a f64-vec) (b f64-vec) (j i64) (cnt i64)) -> bool
+  (cond
+    ((fx>= j cnt) t)
+    ((not (equal (cat (fb (f64-vec-ref a (fx+ 20 (fx* 2 j)))) (fb (f64-vec-ref a (fx+ 21 (fx* 2 j)))))
+                 (cat (fb (f64-vec-ref b (fx+ 20 (fx* 2 j)))) (fb (f64-vec-ref b (fx+ 21 (fx* 2 j))))))) nil)
+    (t (eq-prefix a b (fx+ j 1) cnt))))
+
+;; Verify trailing sentinels in slots j..k-1 remain untouched.
+(def- sent-ok ((s f64-vec) (j i64) (k i64)) -> bool
+  (cond
+    ((fx>= j k) t)
+    ((not (and (f64= (f64-vec-ref s (fx+ 20 (fx* 2 j))) 1.0e300) (f64= (f64-vec-ref s (fx+ 21 (fx* 2 j))) -1.0))) nil)
+    (t (sent-ok s (fx+ j 1) k))))
+
+;; Compare partial top-m beam sort against full heapsort (m = 0) bit for bit.
+(def- test-s9-one ((k i64) (rn i64) (m i64) (seed i64) (mode i64)) -> i64
+  (let* (((v0 !f64-vec) (fill-pairs (f64-vec-make (fx+ 20 (fx* 2 k)) 0.0) 0 rn k seed mode))
+         (s (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set v0 16 (f64 k)) 17 0.0) 18 0.0) 19 (f64 rn)))
+         (ref-out (f64-beam-sort s 16 0))
+         (got-out (f64-beam-sort s 16 m))
+         (cnt (if (and (fx> m 0) (fx<= (fx* 4 m) k)) (if (fx< m rn) m rn) rn)))
+    (if (and (eq-prefix got-out ref-out 0 cnt) (sent-ok got-out rn k)) 0 1)))
+
+;; Sweep 40 varied blocks hitting the O(rn log m) partial max-heap and tie/NaN fallback paths.
+(def- test-s9-loop ((i i64) (x i64) (bad i64)) -> i64
+  (if (fx>= i 40) bad
+    (let* ((x1 (rng x)) (x2 (rng x1)) (x3 (rng x2))
+           (k (fx+ 80 (fxmod x1 200)))
+           (rn (if (fx= (fxmod i 5) 0) (fxmod x2 (fx+ k 1)) k))
+           (span (fx- (fxshr k 2) 16))
+           (m (fx+ 17 (fxmod x3 (if (fx> span 1) span 1)))))
+      (test-s9-loop (fx+ i 1) x3 (fx+ bad (test-s9-one k rn m x3 (fxmod i 5)))))))
+
+;; Verify S9 f64-beam-sort across random, ascending, descending, almost-descending, and tie/NaN blocks.
+(def- test-s9 () -> i64
+  (fx+ (test-s9-loop 0 246813579 0)
+       (fx+ (test-s9-one 800 800 200 7 2)
+            (fx+ (test-s9-one 800 800 200 7 3)
+                 (test-s9-one 800 600 200 7 1)))))
+
+;; Return (s8-bad s9-bad); all zero on exact parity.
+(def main ()
+  (list (test-s8) (test-s9)))
