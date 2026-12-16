@@ -679,8 +679,22 @@
                                    (sub base-jpg 2 (len base-jpg))))))
          (e3 (chk (and (is-err? (mm/media-extract-meta j-dup-soi lim))
                        (is-err? (mm/media-inject-meta j-dup-soi m-xmp 'verbatim lim)))
-                  "jpeg-dup-soi-reject" e2)))
-    e3))
+                  "jpeg-dup-soi-reject" e2))
+         ;; VP8L non-zero version_number (RFC 9649 3.1) and image-less / ALPH-only WebP must be rejected on inject.
+         (vp8l-v1-c (mk-webp-chunk "VP8L" (cat (bytes-byte 47) (cat (u32le (fxshl 1 29)) (bytes-byte 0)))))
+         (vp8l-v1 (mk-webp-riff vp8l-v1-c))
+         (vp8l-v7 (mk-webp-riff (mk-webp-chunk "VP8L" (cat (bytes-byte 47) (cat (u32le (fxshl 7 29)) (bytes-byte 0))))))
+         (w-vp8x-v1 (mk-webp-riff (cat vp8x-ok vp8l-v1-c)))
+         (w-no-img (mk-webp-riff (mk-webp-chunk "EXIF" "abcd")))
+         (w-alph-only (mk-webp-riff (cat vp8x-ok (cat (mk-webp-chunk "ALPH" "abcd") (mk-webp-chunk "EXIF" "abcd")))))
+         (m-empty (mm/make-mediameta nil nil nil))
+         (e4 (chk (and (is-err? (mm/media-inject-meta vp8l-v1 m-xmp 'verbatim lim))
+                       (is-err? (mm/media-inject-meta vp8l-v7 m-xmp 'verbatim lim))
+                       (is-err? (mm/media-inject-meta w-vp8x-v1 m-xmp 'verbatim lim))
+                       (is-err? (mm/media-inject-meta w-no-img m-empty 'verbatim lim))
+                       (is-err? (mm/media-inject-meta w-alph-only m-xmp 'verbatim lim)))
+                  "webp-vp8l-version-and-empty-img-reject" e3)))
+    e4))
 
 ;; Encodes a Result Image str using encoder fn f, returning "" on any Err.
 (def- encode-res ((r (res/Result img/Image str)) (f (fn (img/Image) (res/Result str str)))) -> str
