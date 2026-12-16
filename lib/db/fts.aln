@@ -961,35 +961,35 @@
   (def- isort-slices ((xs (list TermSlice)) (acc (list TermSlice))) -> (list TermSlice)
     (if (null xs) acc (isort-slices (cdr xs) (insert-slice-sorted (car xs) acc))))
 
-  ;; Accumulate BM25 score of one TermSlice into flat score vector + touched-doc list.
-  (def- accum-slice ((posts i64-vec) (i i64) (end i64) (w f64) (dnorm f64-vec)
-                     (del u8-vec) (has-del? bool) (scores f64-vec) (hits i32-vec)
-                     (touched (list i64))) -> (tuple f64-vec i32-vec (list i64))
-    (if (fx>= i end)
-      (vec scores hits touched)
-      (let* ((p (i64-vec-ref posts i))
-             (d (post-doc p)))
-        (if (and has-del? (fx= (u8-vec-ref del d) 1))
-          (accum-slice posts (fx+ i 1) end w dnorm del has-del? scores hits touched)
-          (let* ((tf (f64 (post-tf p)))
-                 (add (f64/ (f64* w tf) (f64+ tf (f64-vec-ref dnorm d))))
-                 (c (i32-vec-ref hits d))
-                 (sc (f64+ (f64-vec-ref scores d) add)))
-            (accum-slice posts (fx+ i 1) end w dnorm del has-del?
-              (f64-vec-set scores d sc)
-              (i32-vec-set hits d (fx+ c 1))
-              (if (fx= c 0) (cons d touched) touched)))))))
-
-  ;; Accumulate all TermSlices into score/hit arrays.
-  (def- accum-all-slices ((slices (list TermSlice)) (dnorm f64-vec) (del u8-vec) (has-del? bool)
-                          (scores f64-vec) (hits i32-vec) (touched (list i64)))
-      -> (tuple f64-vec i32-vec (list i64))
-    (if (null slices)
-      (vec scores hits touched)
-      (let* ((sl (car slices))
-             (r (accum-slice (termslice-posts sl) (termslice-start sl) (termslice-end sl)
-                  (termslice-weight sl) dnorm del has-del? scores hits touched)))
-        (accum-all-slices (cdr slices) dnorm del has-del? (at r 0) (at r 1) (at r 2)))))
+  ;; Accumulate BM25 scores for all required TermSlices (and optional TermSlices if non-nil) in place (zero COW).
+  (def- accum-slices-loop ((slices (list TermSlice)) (posts i64-vec) (i i64) (end i64) (w f64)
+                           (dnorm f64-vec) (del u8-vec) (has-del? bool)
+                           (scores !f64-vec) (hits !i32-vec) (touched (list i64))
+                           (opt-slices (list TermSlice)) (req-m i64))
+      -> (values f64-vec i32-vec (list i64))
+    (cond
+      ((fx< i end)
+       (let* ((p (i64-vec-ref posts i))
+              (d (post-doc p)))
+         (if (and has-del? (fx= (u8-vec-ref del d) 1))
+           (accum-slices-loop slices posts (fx+ i 1) end w dnorm del has-del? scores hits touched opt-slices req-m)
+           (let* ((tf (f64 (post-tf p)))
+                  (add (f64/ (f64* w tf) (f64+ tf (f64-vec-ref dnorm d))))
+                  (c (i32-vec-ref hits d))
+                  (sc (f64+ (f64-vec-ref scores d) add)))
+             (accum-slices-loop slices posts (fx+ i 1) end w dnorm del has-del?
+               (f64-vec-set scores d sc)
+               (i32-vec-set hits d (fx+ c 1))
+               (if (fx= c 0) (cons d touched) touched)
+               opt-slices req-m)))))
+      ((null slices)
+       (if (null opt-slices)
+         (values scores hits touched)
+         (values (accum-opt-slices opt-slices dnorm hits req-m scores) hits touched)))
+      (t
+       (let ((sl (car slices)))
+         (accum-slices-loop (cdr slices) (termslice-posts sl) (termslice-start sl) (termslice-end sl)
+           (termslice-weight sl) dnorm del has-del? scores hits touched opt-slices req-m)))))
 
   ;; Extract top-k from touched doc list requiring hits[d] >= min-hits.
   (def- extract-touched-topk ((touched (list i64)) (scores f64-vec) (hits i32-vec) (min-hits i64)
@@ -1055,11 +1055,13 @@
                        (termslice-posts s1) (termslice-start s1) (termslice-end s1) (termslice-weight s1)
                        (ftsindex-doc-norm idx) (ftsindex-deleted idx) (ftsindex-has-deleted? idx)
                        (f64-vec-make (fxshl k 1) 0.0) 0 k))
-                   (let* ((nd (ftsindex-n-docs idx))
-                          (ac (accum-all-slices ss (ftsindex-doc-norm idx) (ftsindex-deleted idx)
-                                (ftsindex-has-deleted? idx) (f64-vec-make nd 0.0) (i32-vec-make nd 0) nil)))
-                     (extract-touched-topk (at ac 2) (at ac 0) (at ac 1) m
-                       (f64-vec-make (fxshl k 1) 0.0) 0 k)))))))))))
+                   (let ((nd (ftsindex-n-docs idx)))
+                     (bind (scores hits touched)
+                           (accum-slices-loop ss (i64-vec-make 0 0) 0 0 0.0 (ftsindex-doc-norm idx)
+                             (ftsindex-deleted idx) (ftsindex-has-deleted? idx)
+                             (f64-vec-make nd 0.0) (i32-vec-make nd 0) nil nil 0)
+                       (extract-touched-topk touched scores hits m
+                         (f64-vec-make (fxshl k 1) 0.0) 0 k))))))))))))
 
   ;; Multi-term AND BM25 search: document must contain every term in terms.
   (def fts-search-and ((idx FtsIndex) (raw-terms (list str)) (k i64)) -> (list (pair i64 f64))
@@ -1093,11 +1095,13 @@
                (ftsindex-doc-norm idx) (ftsindex-deleted idx) (ftsindex-has-deleted? idx)
                (f64-vec-make (fxshl k 1) 0.0) 0 k)))
           (t
-           (let* ((nd (ftsindex-n-docs idx))
-                  (ac (accum-all-slices slices (ftsindex-doc-norm idx) (ftsindex-deleted idx)
-                        (ftsindex-has-deleted? idx) (f64-vec-make nd 0.0) (i32-vec-make nd 0) nil)))
-             (extract-touched-topk (at ac 2) (at ac 0) (at ac 1) 1
-               (f64-vec-make (fxshl k 1) 0.0) 0 k)))))))
+           (let ((nd (ftsindex-n-docs idx)))
+             (bind (scores hits touched)
+                   (accum-slices-loop slices (i64-vec-make 0 0) 0 0 0.0 (ftsindex-doc-norm idx)
+                     (ftsindex-deleted idx) (ftsindex-has-deleted? idx)
+                     (f64-vec-make nd 0.0) (i32-vec-make nd 0) nil nil 0)
+               (extract-touched-topk touched scores hits 1
+                 (f64-vec-make (fxshl k 1) 0.0) 0 k))))))))
 
   ;; Multi-term OR BM25 search: document matches if it contains any term in terms.
   (def fts-search-or ((idx FtsIndex) (raw-terms (list str)) (k i64)) -> (list (pair i64 f64))
@@ -1232,9 +1236,9 @@
            (let ((cands (fts-search-and-norm idx ptoks (clamp-k idx (ftsindex-live-docs idx)))))
              (filter-phrase-cands idx (list (compile-phrase ptoks)) cands kk nil)))))))
 
-  ;; Add optional-term BM25 boost only to docs already matching all req-m required terms.
+  ;; Add optional-term BM25 boost in place only to docs already matching all req-m required terms.
   (def- accum-opt-slice ((posts i64-vec) (i i64) (end i64) (w f64) (dnorm f64-vec)
-                          (hits i32-vec) (req-m i64) (scores f64-vec)) -> f64-vec
+                          (hits &i32-vec) (req-m i64) (scores !f64-vec)) -> !f64-vec
     (if (fx>= i end)
       scores
       (let* ((p (i64-vec-ref posts i))
@@ -1246,9 +1250,9 @@
               (f64-vec-set scores d (f64+ (f64-vec-ref scores d) add))))
           (accum-opt-slice posts (fx+ i 1) end w dnorm hits req-m scores)))))
 
-  ;; Accumulate BM25 boosts for all optional TermSlices into scores for docs meeting req-m.
-  (def- accum-opt-slices ((slices (list TermSlice)) (dnorm f64-vec) (hits i32-vec)
-                           (req-m i64) (scores f64-vec)) -> f64-vec
+  ;; Accumulate BM25 boosts in place for all optional TermSlices into scores for docs meeting req-m.
+  (def- accum-opt-slices ((slices (list TermSlice)) (dnorm f64-vec) (hits &i32-vec)
+                           (req-m i64) (scores !f64-vec)) -> !f64-vec
     (if (null slices)
       scores
       (let ((sl (car slices)))
@@ -1276,13 +1280,14 @@
          (let ((req-sl (resolve-slices idx req-u nil)))
            (if (not (fx= (len req-sl) rm))
              nil
-             (let* ((nd (ftsindex-n-docs idx))
-                    (ac (accum-all-slices req-sl (ftsindex-doc-norm idx) (ftsindex-deleted idx)
-                          (ftsindex-has-deleted? idx) (f64-vec-make nd 0.0) (i32-vec-make nd 0) nil))
-                    (opt-sl (resolve-slices idx opt-u nil))
-                    (scores1 (accum-opt-slices opt-sl (ftsindex-doc-norm idx) (at ac 1) rm (at ac 0))))
-               (extract-touched-topk (at ac 2) scores1 (at ac 1) rm
-                 (f64-vec-make (fxshl k 1) 0.0) 0 k))))))))
+             (let ((nd (ftsindex-n-docs idx))
+                   (opt-sl (resolve-slices idx opt-u nil)))
+               (bind (scores1 hits touched)
+                     (accum-slices-loop req-sl (i64-vec-make 0 0) 0 0 0.0 (ftsindex-doc-norm idx)
+                       (ftsindex-deleted idx) (ftsindex-has-deleted? idx)
+                       (f64-vec-make nd 0.0) (i32-vec-make nd 0) nil opt-sl rm)
+                 (extract-touched-topk touched scores1 hits rm
+                   (f64-vec-make (fxshl k 1) 0.0) 0 k)))))))))
 
   ;; Unified BM25 search supporting OR, AND (+term), exact phrases ("..."), and prefixes (term*).
   (def fts-search-bm25 ((idx FtsIndex) (query str) (k i64)) -> (list (pair i64 f64))
@@ -1386,9 +1391,9 @@
   ;; 9. Hybrid Vector + BM25 Reciprocal Rank Fusion (RRF) & DbSnap Filtering
   ;; ---------------------------------------------------------------------------
 
-  ;; Accumulate weighted 1-indexed RRF contributions w / (rrf-k + rank) into score map.
-  (def- rrf-accum ((xs (list (pair i64 f64))) (rank i64) (w f64) (rrf-k f64) (m (map i64 f64)))
-      -> (map i64 f64)
+  ;; Accumulate weighted 1-indexed RRF contributions w / (rrf-k + rank) into affine score map.
+  (def- rrf-accum ((xs (list (pair i64 f64))) (rank i64) (w f64) (rrf-k f64) (m (!map i64 f64)))
+      -> (!map i64 f64)
     (if (null xs)
       m
       (let* ((doc-id (car (car xs)))
@@ -1397,58 +1402,58 @@
              (next (if (null prev) add (f64+ prev add))))
         (rrf-accum (cdr xs) (fx+ rank 1) w rrf-k (put m doc-id next)))))
 
-  ;; Sift down position i of an exact-i64-id RRF min-heap (scores in hs, 61-bit doc IDs in hd).
-  (def- rrf-heap-sift-down ((hs f64-vec) (hd i64-vec) (i i64) (sz i64) (sc f64) (d i64)) -> (values f64-vec i64-vec)
-    (let ((l (fx+ (fxshl i 1) 1)))
-      (if (fx>= l sz)
-        (values (f64-vec-set hs i sc) (i64-vec-set hd i d))
-        (let* ((r (fx+ l 1))
-               (ls (f64-vec-ref hs l))
-               (ch (if (and (fx< r sz) (f64< (f64-vec-ref hs r) ls)) r l))
-               (cs (f64-vec-ref hs ch)))
-          (if (f64< cs sc)
-            (rrf-heap-sift-down (f64-vec-set hs i cs) (i64-vec-set hd i (i64-vec-ref hd ch)) ch sz sc d)
-            (values (f64-vec-set hs i sc) (i64-vec-set hd i d)))))))
-
-  ;; Sift up position i of an exact-i64-id RRF min-heap (scores in hs, 61-bit doc IDs in hd).
-  (def- rrf-heap-sift-up ((hs f64-vec) (hd i64-vec) (i i64) (sc f64) (d i64)) -> (values f64-vec i64-vec)
-    (if (fx<= i 0)
-      (values (f64-vec-set hs 0 sc) (i64-vec-set hd 0 d))
-      (let* ((p (fxshr (fx- i 1) 1))
-             (ps (f64-vec-ref hs p)))
-        (if (f64< sc ps)
-          (rrf-heap-sift-up (f64-vec-set hs i ps) (i64-vec-set hd i (i64-vec-ref hd p)) p sc d)
-          (values (f64-vec-set hs i sc) (i64-vec-set hd i d))))))
-
-  ;; Drain exact-i64-id RRF min-heap of size sz into (doc_id . score) descending by score.
-  (def- rrf-heap-drain ((hs f64-vec) (hd i64-vec) (sz i64) (acc (list (pair i64 f64)))) -> (list (pair i64 f64))
-    (if (fx<= sz 0)
-      acc
-      (let* ((s0 (f64-vec-ref hs 0))
-             (d0 (i64-vec-ref hd 0))
-             (sz1 (fx- sz 1))
-             (acc1 (cons (cons d0 s0) acc)))
-        (if (fx= sz1 0)
-          acc1
-          (bind (hs1 hd1) (rrf-heap-sift-down hs hd 0 sz1 (f64-vec-ref hs sz1) (i64-vec-ref hd sz1))
-            (rrf-heap-drain hs1 hd1 sz1 acc1))))))
-
-  ;; Push all fused (doc_id, score) map entries into a top-k min-heap preserving exact 61-bit doc IDs.
-  (def- rrf-topk-loop ((ks (list i64)) (m (map i64 f64))
-                       (hs f64-vec) (hd i64-vec) (sz i64) (k i64)) -> (list (pair i64 f64))
-    (if (null ks)
-      (rrf-heap-drain hs hd sz nil)
-      (let* ((d (car ks))
-             (sc (get m d))
-             (scf (if (null sc) 0.0 sc)))
-        (cond
-          ((fx< sz k)
-           (bind (hs1 hd1) (rrf-heap-sift-up hs hd sz scf d)
-             (rrf-topk-loop (cdr ks) m hs1 hd1 (fx+ sz 1) k)))
-          ((f64> scf (f64-vec-ref hs 0))
-           (bind (hs1 hd1) (rrf-heap-sift-down hs hd 0 k scf d)
-             (rrf-topk-loop (cdr ks) m hs1 hd1 k k)))
-          (t (rrf-topk-loop (cdr ks) m hs hd sz k))))))
+  ;; Self-tail-recursive affine exact-i64-id RRF min-heap (scores in !f64-vec hs, 61-bit doc IDs in !i64-vec hd).
+  ;; Modes: 0=scan ks, 1=sift-up, 2=sift-down(ret->0), 3=drain, 4=sift-down(ret->3).
+  (def- rrf-heap-run ((mode i64) (ks (list i64)) (m (map i64 f64))
+                      (hs !f64-vec) (hd !i64-vec) (sz i64) (k i64)
+                      (pos i64) (sc f64) (d i64) (acc (list (pair i64 f64)))) -> (list (pair i64 f64))
+    (cond
+      ((fx= mode 0)
+       (if (null ks)
+         (rrf-heap-run 3 nil m hs hd sz k 0 0.0 0 acc)
+         (let* ((nd (car ks))
+                (raw (get m nd))
+                (scf (if (null raw) 0.0 raw)))
+           (cond
+             ((fx< sz k)
+              (rrf-heap-run 1 (cdr ks) m hs hd (fx+ sz 1) k sz scf nd acc))
+             ((f64> scf (f64-vec-ref hs 0))
+              (rrf-heap-run 2 (cdr ks) m hs hd sz k 0 scf nd acc))
+             (t (rrf-heap-run 0 (cdr ks) m hs hd sz k 0 0.0 0 acc))))))
+      ((fx= mode 1)
+       (if (fx<= pos 0)
+         (rrf-heap-run 0 ks m (f64-vec-set hs 0 sc) (i64-vec-set hd 0 d) sz k 0 0.0 0 acc)
+         (let* ((p (fxshr (fx- pos 1) 1))
+                (ps (f64-vec-ref hs p)))
+           (if (f64< sc ps)
+             (let ((pd (i64-vec-ref hd p)))
+               (rrf-heap-run 1 ks m (f64-vec-set hs pos ps) (i64-vec-set hd pos pd) sz k p sc d acc))
+             (rrf-heap-run 0 ks m (f64-vec-set hs pos sc) (i64-vec-set hd pos d) sz k 0 0.0 0 acc)))))
+      ((or (fx= mode 2) (fx= mode 4))
+       (let ((l (fx+ (fxshl pos 1) 1))
+             (ret (if (fx= mode 2) 0 3)))
+         (if (fx>= l sz)
+           (rrf-heap-run ret ks m (f64-vec-set hs pos sc) (i64-vec-set hd pos d) sz k 0 0.0 0 acc)
+           (let* ((r (fx+ l 1))
+                  (ls (f64-vec-ref hs l))
+                  (ch (if (and (fx< r sz) (f64< (f64-vec-ref hs r) ls)) r l))
+                  (cs (f64-vec-ref hs ch)))
+             (if (f64< cs sc)
+               (let ((cd (i64-vec-ref hd ch)))
+                 (rrf-heap-run mode ks m (f64-vec-set hs pos cs) (i64-vec-set hd pos cd) sz k ch sc d acc))
+               (rrf-heap-run ret ks m (f64-vec-set hs pos sc) (i64-vec-set hd pos d) sz k 0 0.0 0 acc))))))
+      (t
+       (if (fx<= sz 0)
+         acc
+         (let* ((s0 (f64-vec-ref hs 0))
+                (d0 (i64-vec-ref hd 0))
+                (sz1 (fx- sz 1))
+                (acc1 (cons (cons d0 s0) acc)))
+           (if (fx= sz1 0)
+             acc1
+             (let ((ls (f64-vec-ref hs sz1))
+                   (ld (i64-vec-ref hd sz1)))
+               (rrf-heap-run 4 nil m hs hd sz1 k 0 ls ld acc1))))))))
 
   ;; True when RRF parameters are finite with rrf-k > 0 and non-negative weights.
   (def- rrf-params-valid? ((rrf-k f64) (w-vec f64) (w-fts f64)) -> bool
@@ -1461,13 +1466,13 @@
                   (k i64) (rrf-k f64) (w-vec f64) (w-fts f64)) -> (list (pair i64 f64))
     (if (or (fx<= k 0) (not (rrf-params-valid? rrf-k w-vec w-fts)))
       nil
-      (let* ((m1 (rrf-accum vec-res 1 w-vec rrf-k (make-map)))
+      (let* (((m1 (!map i64 f64)) (rrf-accum vec-res 1 w-vec rrf-k (make-map)))
              (m2 (rrf-accum fts-res 1 w-fts rrf-k m1))
              (ks (map-keys m2))
-             (kk (imin k (len ks))))
+             (kk (imin k (len m2))))
         (if (fx<= kk 0)
           nil
-          (rrf-topk-loop ks m2 (f64-vec-make kk 0.0) (i64-vec-make kk 0) 0 kk)))))
+          (rrf-heap-run 0 ks m2 (f64-vec-make kk 0.0) (i64-vec-make kk 0) 0 kk 0 0.0 0 nil)))))
 
   ;; Hybrid HNSW Vector + FTS BM25 Reciprocal Rank Fusion search.
   (def fts-hybrid-rrf ((fts FtsIndex) (hnsw vec/HnswIndex) (q-text str) (q-vec f32-vec)
