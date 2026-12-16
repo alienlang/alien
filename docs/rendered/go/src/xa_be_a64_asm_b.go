@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 105 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 108 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3573,6 +3573,32 @@ func xaBeA64PeepRunR6G4(cfg any, safeSlotMin any, fpdEnv any, copyM any, andM an
 					acc,
 				)
 			}
+		} else if ((immr == 0) &&
+			(d < 31) &&
+			(rn < 31) &&
+			pairp(r1) &&
+			alEq(alHead(alHead(r1)), alSym("ubfm")) &&
+			alEqual(nth(1, alHead(r1)), d) &&
+			alEqual(nth(2, alHead(r1)), d) &&
+			alEqual(nth(3, alHead(r1)), 0) &&
+			(nth(4, alHead(r1)) <= imms)) {
+			return xaBeA64PeepRunR6(
+				alCons([]any{alSym("ubfm"), d, rn, 0, nth(4, alHead(r1))}, alTail(r1)),
+				cfg,
+				safeSlotMin,
+				fpdEnv,
+				fpd1,
+				copyM,
+				andM,
+				slotM,
+				qslotM,
+				extM,
+				kt,
+				cmpSig,
+				mvclrP,
+				edgeM,
+				acc,
+			)
 		} else if (alTruthy(isLsl) &&
 			(d < 31) &&
 			(rn < 31) &&
@@ -5033,6 +5059,82 @@ func xaBeA64PeepAlFindSig(sig any, al any) any {
 	}
 }
 
+// True when `ins` is a 4-field single-GPR load from `[d + imm]` overwriting `d`.
+// local
+func xaBeA64PeepLoadSameRegP(ins any, d any) any {
+	__xar_case_k := alHead(ins)
+	switch __xar_case_k {
+	case alSym("ldr-x"), alSym("ldur-x"), alSym("ldr-w"), alSym("ldur-w"), alSym("ldrsw-x"), alSym("ldursw-x"), alSym("ldr-h"), alSym("ldur-h"), alSym("ldrsh-x"), alSym("ldursh-x"), alSym("ldr-b"), alSym("ldur-b"), alSym("ldrsb-x"), alSym("ldursb-x"):
+		return (alEqual(nth(1, ins), d) && alEqual(nth(2, ins), d))
+	default:
+		return nil
+	}
+}
+
+// Deduplicate `add-i12`/`sub-i12` via `and-m` and share page-base GPR across adjacent `(add-i12 d rn hi); (ldr d [d, lo]); (add-i12 d2 rn hi)`.
+func xaBeA64PeepAdd12Cse(op any, ins any, r1 any, andM any) any {
+	d := nth(1, ins)
+	rn := nth(2, ins)
+	imm := nth(3, ins)
+	if ((d == rn) && (imm == 0)) {
+		return alCons(true, r1)
+	} else if ((d < 31) && (rn < 31) && (!(d == rn)) && (!(d == 29)) && (!(rn == 29))) {
+		sig := []any{rn, op, imm}
+		prevR := func() any { if (andM == nil) { return -1 }; return xaBeA64PeepAlFindSig(sig, andM) }()
+		if ((prevR >= 0) && (prevR == d)) {
+			return alCons(true, r1)
+		} else if ((prevR >= 0) && pairp(r1) && alTruthy(xaBeA64PeepLoadSameRegP(alHead(r1), d))) {
+			return alCons(true, alCons([]any{alHead(alHead(r1)), d, prevR, nth(3, alHead(r1))}, alTail(r1)))
+		} else if ((prevR < 0) &&
+			pairp(r1) &&
+			pairp(alTail(r1)) &&
+			alTruthy(xaBeA64PeepLoadSameRegP(alHead(r1), d))) {
+			i1 := alHead(r1)
+			i2 := alHead(alTail(r1))
+			if (alEq(alHead(i2), op) &&
+				alEqual(nth(2, i2), rn) &&
+				alEqual(nth(3, i2), imm) &&
+				(nth(1, i2) < 26) &&
+				(!(nth(1, i2) == d)) &&
+				(!(nth(1, i2) == rn))) {
+				d2 := nth(1, i2)
+				return alCons(true, alCons([]any{op, d2, rn, imm}, alCons([]any{alHead(i1), d, d2, nth(3, i1)}, alTail(alTail(r1)))))
+			} else {
+				return nil
+			}
+		} else {
+			return nil
+		}
+	} else {
+		return nil
+	}
+}
+
+// Late post-peephole local rewrites: `(movn 16 0 0); (sub-r d 16 s) -> (mvn-r d s)` and post-reload `add-i12`/`sub-i12` page-base sharing.
+func xaBeA64PeepPostRw(ins any, ins1 any, rest any) any {
+	op := alHead(ins)
+	if (alEq(op, alSym("movn")) &&
+		alEqual(nth(1, ins), 16) &&
+		alEqual(nth(2, ins), 0) &&
+		alEqual(nth(3, ins), 0) &&
+		alEq(alHead(ins1), alSym("sub-r")) &&
+		alEqual(nth(2, ins1), 16) &&
+		(nth(3, ins1) < 31) &&
+		(!(alEqual(nth(3, ins1), 16))) &&
+		(alEqual(nth(1, ins1), 16) || alTruthy(xaBeA64PeepGprDeadInP(alTail(rest), 16, 8)))) {
+		return alCons([]any{alSym("mvn-r"), nth(1, ins1), nth(3, ins1)}, alTail(rest))
+	} else if (alEq(op, alSym("add-i12")) || alEq(op, alSym("sub-i12"))) {
+		a12 := xaBeA64PeepAdd12Cse(op, ins, rest, nil)
+		if (a12 == nil) {
+			return nil
+		} else {
+			return alTail(a12)
+		}
+	} else {
+		return nil
+	}
+}
+
 // Dispatch group 7 of `xa-be-a64-peep-run-r6` covering `adr-ldr-x` CSE and the single-GPR-def catch-all arm.
 // local
 func xaBeA64PeepRunR6G7(cfg any, safeSlotMin any, fpdEnv any, copyM any, andM any, extM any, kt any, cmpSig any, mvclrP any, edgeM any, acc any, ins any, r1 any, op any, slotM any, qslotM any, fpd1 any) any {
@@ -5136,14 +5238,17 @@ func xaBeA64PeepRunR6G7(cfg any, safeSlotMin any, fpdEnv any, copyM any, andM an
 			)
 		}
 	case alSym("movk"), alSym("add-i12"), alSym("sub-i12"), alSym("adds-i"), alSym("subs-i"), alSym("adds-i12"), alSym("subs-i12"), alSym("sub-r"), alSym("adds-r"), alSym("subs-r"), alSym("add-r-lsr"), alSym("add-r-asr"), alSym("sub-r-lsl"), alSym("sub-r-lsr"), alSym("sub-r-asr"), alSym("and-r"), alSym("bic-r"), alSym("orr-r"), alSym("eor-r"), alSym("orn-r"), alSym("and-r-lsl"), alSym("and-r-lsr"), alSym("and-r-asr"), alSym("orr-r-lsl"), alSym("orr-r-lsr"), alSym("orr-r-asr"), alSym("eor-r-lsl"), alSym("eor-r-lsr"), alSym("eor-r-asr"), alSym("smulh"), alSym("umulh"), alSym("sdiv"), alSym("udiv"), alSym("udiv32"), alSym("madd"), alSym("msub"), alSym("orr-bm"), alSym("orr-bm0"), alSym("eor-bm"), alSym("eor-bm0"), alSym("lslv"), alSym("lsrv"), alSym("asrv"), alSym("rorv"), alSym("rorv32"), alSym("ror-i32"), alSym("ror-i64"), alSym("rbit"), alSym("clz"), alSym("rev"), alSym("rev32"), alSym("neg-r"), alSym("mvn-r"), alSym("cset"), alSym("csel"), alSym("csinc"), alSym("csinv"), alSym("csneg"), alSym("adr-lbl"), alSym("adr-lbl-add"), alSym("fmov-xd"), alSym("fmov-xs"), alSym("fcvtzs-xd"), alSym("v-umov-b"), alSym("v-umov-h"), alSym("v-umov-s"), alSym("v-umov-d"), alSym("v-smov-b"), alSym("v-smov-h"), alSym("v-smov-s"), alSym("ldr-x"), alSym("ldr-w"), alSym("ldur-w"), alSym("ldrsw-x"), alSym("ldursw-x"), alSym("ldr-h"), alSym("ldur-h"), alSym("ldrsh-x"), alSym("ldursh-x"), alSym("ldr-b"), alSym("ldur-b"), alSym("ldrsb-x"), alSym("ldursb-x"), alSym("ldr-rx"), alSym("ldr-rw"), alSym("ldrsw-rx"), alSym("ldr-rh"), alSym("ldrsh-rx"), alSym("ldr-rb"), alSym("ldrsb-rx"):
-		swr := func() any { if alEq(op, alSym("orr-bm")) { return xaBeA64PeepFoldSwidthRange(ins, r1, alVecRef(cfg, 1), alVecRef(cfg, 5), copyM) }; return nil }()
-		csb := func() any { if ((swr == nil) && alEq(op, alSym("cset")) && pairp(r1)) { return xaBeA64PeepFoldCsetBitop(ins, alHead(r1), alTail(r1), extM) }; return nil }()
-		csSame := ((swr == nil) &&
+		a12 := func() any { if (alEq(op, alSym("add-i12")) || alEq(op, alSym("sub-i12"))) { return xaBeA64PeepAdd12Cse(op, ins, r1, andM) }; return nil }()
+		swr := func() any { if ((a12 == nil) && alEq(op, alSym("orr-bm"))) { return xaBeA64PeepFoldSwidthRange(ins, r1, alVecRef(cfg, 1), alVecRef(cfg, 5), copyM) }; return nil }()
+		csb := func() any { if ((a12 == nil) && (swr == nil) && alEq(op, alSym("cset")) && pairp(r1)) { return xaBeA64PeepFoldCsetBitop(ins, alHead(r1), alTail(r1), extM) }; return nil }()
+		csSame := ((a12 == nil) &&
+			(swr == nil) &&
 			(csb == nil) &&
 			alEq(op, alSym("csel")) &&
 			alEqual(nth(2, ins), nth(3, ins)) &&
 			(nth(1, ins) < 29))
-		idBin := ((swr == nil) &&
+		idBin := ((a12 == nil) &&
+			(swr == nil) &&
 			(csb == nil) &&
 			(!alTruthy(csSame)) &&
 			(alEq(op, alSym("orr-r")) ||
@@ -5154,7 +5259,8 @@ func xaBeA64PeepRunR6G7(cfg any, safeSlotMin any, fpdEnv any, copyM any, andM an
 			(nth(1, ins) < 29) &&
 			(nth(2, ins) < 31))
 		retgt := func() any {
-			if ((!(swr == nil)) ||
+			if ((!(a12 == nil)) ||
+				(!(swr == nil)) ||
 				(!(csb == nil)) ||
 				alTruthy(csSame) ||
 				alTruthy(idBin) ||
@@ -5164,7 +5270,25 @@ func xaBeA64PeepRunR6G7(cfg any, safeSlotMin any, fpdEnv any, copyM any, andM an
 				return xaBeA64PeepTryRetarget(ins, r1)
 			}
 		}()
-		if (!(swr == nil)) {
+		if (!(a12 == nil)) {
+			return xaBeA64PeepRunR6(
+				alTail(a12),
+				cfg,
+				safeSlotMin,
+				fpdEnv,
+				fpd1,
+				copyM,
+				andM,
+				slotM,
+				qslotM,
+				extM,
+				kt,
+				cmpSig,
+				mvclrP,
+				edgeM,
+				acc,
+			)
+		} else if (!(swr == nil)) {
 			return xaBeA64PeepRunR6(
 				swr,
 				cfg,
@@ -5287,6 +5411,13 @@ func xaBeA64PeepRunR6G7(cfg any, safeSlotMin any, fpdEnv any, copyM any, andM an
 					(!(nth(2, ins) == d)) &&
 					(!(nth(3, ins) == d))) {
 					return alCons(alCons(d, []any{nth(2, ins), alSym("orr-r"), nth(3, ins)}), am0)
+				} else if ((alEq(op, alSym("add-i12")) || alEq(op, alSym("sub-i12"))) &&
+					(d < 31) &&
+					(!(d == 29)) &&
+					(nth(2, ins) < 31) &&
+					(!(nth(2, ins) == 29)) &&
+					(!(nth(2, ins) == d))) {
+					return alCons(alCons(d, []any{nth(2, ins), op, nth(3, ins)}), am0)
 				} else {
 					return am0
 				}
@@ -5554,7 +5685,7 @@ func xaBeA64PeepAligned8LblP(lbl any) any {
 				} else {
 					return xaSetHas(
 						lbl,
-						" rt_actor_lock rt_actor_buckets rt_arena_epoch_gen rt_cli_argc rt_cli_argv rt_cli_envp rt_conn_pend rt_cpend_next rt_const_frozen rt_cli_call_args rt_dead_thr_head rt_dead_thr_lock rt_ext_bytes_state rt_ext_bytes_reg_ptr rt_ext_bytes_default_reg rt_ffi_state_root rt_ffi_handle_next_gen rt_hs_next rt_hs_slots rt_hash_seed rt_has_sse42 rt_has_sha_ni rt_has_avx2_fma rt_jit_symtab rt_listen_fd rt_listen_port rt_mmap_tab rt_mon_fl_lock rt_mon_freelist rt_msg_slab_cnt rt_msg_slab_head rt_msg_slab_lock rt_mut_bytes_gen rt_main_stk_limit rt_media_hw_flags rt_multicore_active rt_node_id rt_nur_rsv_end rt_nur_rsv_base rt_next_local_id rt_opt_sbworker rt_perm_end rt_perm_ptr rt_proc_tab rt_peer_lock rt_perm_lock rt_pool_lock rt_proc_lock rt_pool_inited rt_pool_l0_gen rt_pool_l0_job rt_pool_l1_job rt_peer_buckets rt_pool_l0_done rt_pool_l0_lock rt_pool_l1_done rt_pool_l1_lock rt_pool_fut_head rt_pool_fut_lock rt_pool_fut_ring rt_pool_fut_tail rt_pool_nworkers rt_pool_wake_seq rt_pool_l0_scratch rt_pool_l1_helpers rt_proc_generation rt_pool_l0_inline_job rt_pool_l1_inline_job rt_remote_pend rt_rl_stdin_poison rt_shm_tab rt_sym_lock rt_semi_size rt_slab_pool rt_str_empty rt_sym_buckets rt_shm_generation rt_static_roots_end rt_static_roots_start rt_tcp_conn_cnt rt_uring_tab rt_ux_fd_lock rt_unix_fd_tab rt_user_cli_list rt_ux_fd_generation rt_val_t rt_val_empty_str rt_weak_swept rt_xf_blk_cnt rt_xf_blk_head rt_xf_blk_lock ",
+						" rt_actor_lock rt_actor_buckets rt_arena_epoch_gen rt_cli_argc rt_cli_argv rt_cli_envp rt_conn_pend rt_cpend_next rt_const_frozen rt_cli_call_args rt_dead_thr_head rt_dead_thr_lock rt_ext_bytes_state rt_ext_bytes_reg_ptr rt_ext_bytes_default_reg rt_ffi_state_root rt_ffi_handle_next_gen rt_hs_next rt_hs_slots rt_hash_seed rt_has_fsgsbase rt_has_sse42 rt_has_sha_ni rt_has_avx2_fma rt_jit_symtab rt_lib_err_active rt_lib_init_errbuf rt_lib_init_owner rt_lib_init_state rt_lib_lifecycle_lock rt_lib_orphan_msgs rt_lib_pool_thr rt_lib_stopping rt_lib_tc_count rt_lib_tc_key rt_lib_thr_live rt_listen_fd rt_listen_port rt_mmap_tab rt_mon_fl_lock rt_mon_freelist rt_msg_slab_cnt rt_msg_slab_head rt_msg_slab_lock rt_mut_bytes_gen rt_main_stk_limit rt_media_hw_flags rt_multicore_active rt_node_id rt_nur_rsv_end rt_nur_rsv_base rt_next_local_id rt_opt_sbworker rt_perm_chunk_head rt_perm_end rt_perm_ptr rt_pool_stop rt_proc_tab rt_peer_lock rt_perm_lock rt_pool_lock rt_proc_lock rt_pool_inited rt_pool_l0_gen rt_pool_l0_job rt_pool_l1_job rt_peer_buckets rt_pool_l0_done rt_pool_l0_lock rt_pool_l1_done rt_pool_l1_lock rt_pool_fut_head rt_pool_fut_lock rt_pool_fut_ring rt_pool_fut_tail rt_pool_nworkers rt_pool_wake_seq rt_pool_l0_scratch rt_pool_l1_helpers rt_proc_generation rt_pool_l0_inline_job rt_pool_l1_inline_job rt_remote_pend rt_rl_stdin_poison rt_shm_tab rt_sym_lock rt_semi_size rt_slab_pool rt_str_empty rt_sym_buckets rt_shm_generation rt_static_roots_end rt_static_roots_start rt_tcp_conn_cnt rt_uring_tab rt_ux_fd_lock rt_unix_fd_tab rt_user_cli_list rt_ux_fd_generation rt_val_t rt_val_empty_str rt_weak_swept rt_xf_blk_cnt rt_xf_blk_head rt_xf_blk_lock ",
 					)
 				}
 			default:

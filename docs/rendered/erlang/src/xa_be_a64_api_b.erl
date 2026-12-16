@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 148 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 150 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_be_a64_sw_rewrite_pfx/11, xa_be_a64_sw_dead_lbls/6, xa_be_a64_sw_drop_dead_exits/4, xa_be_a64_sw_scan_pure_loop/6, xa_be_a64_sw_find_lbl_tail/2, xa_be_a64_sw_classify_loop_tgts/9, xa_be_a64_sw_alloc_lbl_map/4, xa_be_a64_sw_clone_loop_insns/3, xa_be_a64_sw_emit_loop_exits/6, xa_be_a64_sw_emit_loop_frs/4, xa_be_a64_sw_try_pure_loop/7, xa_be_a64_tco_fn_ok_p/3, xa_be_a64_tco_match_epi/5, xa_be_a64_tco_collect_epis/2, xa_be_a64_tco_rewrite/4, xa_be_a64_peep_sibling_tco/4, xa_be_a64_ccsw_cold_callee_p/1, xa_be_a64_ccsw_reads_flags_p/1, xa_be_a64_ccsw_setup_ok_p/4, xa_be_a64_ccsw_parse_cold_blk/8, xa_be_a64_ccsw_match_hot_epi/2, xa_be_a64_ccsw_partition/5, xa_be_a64_ccsw_rt_arg_mask/1, xa_be_a64_ccsw_items_mask/3, xa_be_a64_ccsw_insns_mask/3, xa_be_a64_ccsw_entry_copies/2, xa_be_a64_ccsw_cs_list/3, xa_be_a64_ccsw_assign/5, xa_be_a64_ccsw_solve_cold_lives/6, xa_be_a64_ccsw_find_bl_live/3, xa_be_a64_ccsw_extract_bl_lives/7, xa_be_a64_ccsw_cold_lbl_set/2, xa_be_a64_ccsw_slot_pairs/5, xa_be_a64_ccsw_emit_saves/2, xa_be_a64_ccsw_emit_loads/2, xa_be_a64_ccsw_emit_nils/3, xa_be_a64_ccsw_subst_list/3, xa_be_a64_ccsw_emit_bridge_a/7, xa_be_a64_ccsw_bl/2, xa_be_a64_ccsw_emit_items/9, xa_be_a64_cold_call_sw_ex/7, xa_be_a64_shrink_wrap/5, xa_be_a64_jtbl_reg_bref/5, xa_be_a64_jtbl_reg_arms/5, xa_be_a64_collect_jtbl_blks/7, xa_be_a64_find_shared_epi/7, xa_be_a64_emit_fn_body_ex/17, xa_be_a64_sv_scan_blks/5, xa_be_a64_sv_init_loop/4, xa_be_a64_compute_sv_lbls/2, xa_be_a64_peep_sink_cold_mov/1, xa_be_a64_peep_final_reloads/3, xa_be_a64_pp_dead_after_p/9, xa_be_a64_compact_exit_trap_p/1, xa_be_a64_ra_remat_nhr_ipra/8, xa_be_a64_compile_fn_with_tgt_sv_nhr_ipra/10, xa_be_a64_compile_fn_ev/7, xa_be_a64_compile_fn_with_tgt_sv_nhr/9, xa_be_a64_compile_fn_with_tgt_ipra/9, xa_be_a64_compile_fn_with_tgt_sv/8, xa_be_a64_compile_fn_with_tgt/7, xa_be_a64_compile_fn_opts/6, xa_be_a64_compile_mod_loop_with_tgt/8, xa_be_a64_compile_mod_loop_opts/7, xa_be_a64_cmod_chunk_init/2, xa_be_a64_cmod_merge_final/10, xa_be_a64_par_take_drop/3, xa_be_a64_par_merge_intern/2, xa_be_a64_par_split_tasks_sv/14, xa_be_a64_par_split_tasks/13, xa_be_a64_par_compile_chunk/1, xa_be_a64_par_merge_res/14, xa_be_a64_ev_has_body_lbl_p/5, xa_be_a64_ev_sw_join_scan/4, xa_be_a64_ev_sw_join_p/3, xa_be_a64_ev_last_dup_loop/4, xa_be_a64_ev_hot_blks/4]).
 
@@ -65,8 +65,22 @@ xa_be_a64_sw_prune_restores(Rs, TargetXs, Acc) ->
         end
     end.
 
+%% Reuse or emit one shared `.Lswp_` prologue-and-restore stub `(pro; rm1; b tgt)`, keyed by `(list 'framed tgt rm1)` in `stub-lbl-m`.
+% local
+xa_be_a64_sw_pro_stub(Tgt, Rm1, Pro, StubLblM, Cmod, StubsAcc) ->
+    Key = [framed, Tgt, Rm1],
+    case maps:is_key(Key, StubLblM) of
+        true -> [maps:get(Key, StubLblM, nil), StubLblM, Cmod, StubsAcc];
+        false ->
+            Lp = xa_cmod_label(".Lswp_", Cmod),
+            Plbl = al_car(Lp),
+            Cmod1 = al_cdr(Lp),
+            St1 = al_cons([b, Tgt], xa_rev_prepend(Rm1, xa_rev_prepend(Pro, al_cons([lbl, Plbl], StubsAcc)))),
+            [Plbl, al_put(StubLblM, Key, Plbl), Cmod1, St1]
+    end.
+
 %% Emit rewritten hoisted prefix, shared `.Lsw_*` / `.Lswp_*` direct, split, 2-way, inverted-split, and framed stubs.
-%% If a `'framed` branch targets `rem-lbl` (with identical `restores`), it jumps directly to shared `fall-lbl` on `pro`.
+%% Identical framed/split/inv-split prologue stubs share one `.Lswp_` (or `fall-lbl` on `pro` when targeting `rem-lbl`).
 xa_be_a64_sw_rewrite_pfx(Xs, Pro, RemLbl, FallLbl, FallRestores, FullRest, StubLblM, HrefM, Cmod, PfxAcc, StubsAcc) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> [lists:reverse(PfxAcc), lists:reverse(StubsAcc), HrefM, Cmod];
@@ -91,65 +105,45 @@ xa_be_a64_sw_rewrite_pfx(Xs, Pro, RemLbl, FallLbl, FallRestores, FullRest, StubL
 end)
                     end,
                     case (Stag =:= framed) of
-                        true -> case ((not (RemLbl =:= nil orelse RemLbl =:= [])) andalso
+                        true -> Ftgt = al_nth(1, Stub),
+                        Rm1 = xa_be_a64_sw_prune_restores(al_nth(2, Stub), xa_be_a64_sw_find_lbl_tail(FullRest, Ftgt), nil),
+                        Ps = case ((not (RemLbl =:= nil orelse RemLbl =:= [])) andalso
                             (not (FallLbl =:= nil orelse FallLbl =:= [])) andalso
-                            (al_nth(1, Stub) =:= RemLbl) andalso
-                            (al_nth(2, Stub) =:= FallRestores)) of
-                            true ->
-                                xa_be_a64_sw_rewrite_pfx(
-                                    al_cdr(Xs),
-                                    Pro,
-                                    RemLbl,
-                                    FallLbl,
-                                    FallRestores,
-                                    FullRest,
-                                    StubLblM,
-                                    Href1,
-                                    Cmod,
-                                    al_cons(xa_be_a64_sw_retarget_br(BrIns, FallLbl), PfxAcc),
-                                    StubsAcc
-                                );
-                            false ->
-                                Lp = xa_cmod_label(".Lswp_", Cmod),
-                                Plbl = al_car(Lp),
-                                Cmod1 = al_cdr(Lp),
-                                Rm1 = xa_be_a64_sw_prune_restores(
-                                    al_nth(2, Stub),
-                                    xa_be_a64_sw_find_lbl_tail(FullRest, al_nth(1, Stub)),
-                                    nil
-                                ),
-                                St1 = al_cons([b, al_nth(1, Stub)], xa_rev_prepend(Rm1, xa_rev_prepend(Pro, al_cons([lbl, Plbl], StubsAcc)))),
-                                xa_be_a64_sw_rewrite_pfx(
-                                    al_cdr(Xs),
-                                    Pro,
-                                    RemLbl,
-                                    FallLbl,
-                                    FallRestores,
-                                    FullRest,
-                                    StubLblM,
-                                    Href1,
-                                    Cmod1,
-                                    al_cons(xa_be_a64_sw_retarget_br(BrIns, Plbl), PfxAcc),
-                                    St1
-                                )
-                        end;
+                            (Ftgt =:= RemLbl) andalso
+                            (Rm1 =:= FallRestores)) of
+                            true -> [FallLbl, StubLblM, Cmod, StubsAcc];
+                            false -> xa_be_a64_sw_pro_stub(Ftgt, Rm1, Pro, StubLblM, Cmod, StubsAcc)
+                        end,
+                        xa_be_a64_sw_rewrite_pfx(
+                            al_cdr(Xs),
+                            Pro,
+                            RemLbl,
+                            FallLbl,
+                            FallRestores,
+                            FullRest,
+                            al_nth(1, Ps),
+                            Href1,
+                            al_nth(2, Ps),
+                            al_cons(xa_be_a64_sw_retarget_br(BrIns, al_nth(0, Ps)), PfxAcc),
+                            al_nth(3, Ps)
+                        );
                         false -> case (Stag =:= split) of
-                            true -> Lp_1 = xa_cmod_label(".Lsw_", Cmod),
-                            Slbl = al_car(Lp_1),
-                            Cmod1_1 = al_cdr(Lp_1),
-                            Lp2 = xa_cmod_label(".Lswp_", Cmod1_1),
-                            Plbl_1 = al_car(Lp2),
-                            Cmod2 = al_cdr(Lp2),
-                            Rm1_1 = xa_be_a64_sw_prune_restores(
-                                al_nth(5, Stub),
-                                xa_be_a64_sw_find_lbl_tail(FullRest, al_nth(3, Stub)),
-                                nil
-                            ),
-                            St1_1 = xa_rev_prepend(
+                            true -> Lp = xa_cmod_label(".Lsw_", Cmod),
+                            Slbl = al_car(Lp),
+                            Cmod1 = al_cdr(Lp),
+                            Ftgt_1 = al_nth(3, Stub),
+                            Rm1_1 = xa_be_a64_sw_prune_restores(al_nth(5, Stub), xa_be_a64_sw_find_lbl_tail(FullRest, Ftgt_1), nil),
+                            Ps_1 = case ((not (RemLbl =:= nil orelse RemLbl =:= [])) andalso
+                                (not (FallLbl =:= nil orelse FallLbl =:= [])) andalso
+                                (Ftgt_1 =:= RemLbl) andalso
+                                (Rm1_1 =:= FallRestores)) of
+                                true -> [FallLbl, StubLblM, Cmod1, StubsAcc];
+                                false -> xa_be_a64_sw_pro_stub(Ftgt_1, Rm1_1, Pro, StubLblM, Cmod1, StubsAcc)
+                            end,
+                            St1 = xa_rev_prepend(
                                 al_nth(4, Stub),
-                                al_cons(xa_be_a64_sw_retarget_br(al_nth(2, Stub), Plbl_1), xa_rev_prepend(al_nth(1, Stub), al_cons([lbl, Slbl], StubsAcc)))
+                                al_cons(xa_be_a64_sw_retarget_br(al_nth(2, Stub), al_nth(0, Ps_1)), xa_rev_prepend(al_nth(1, Stub), al_cons([lbl, Slbl], al_nth(3, Ps_1))))
                             ),
-                            St2 = al_cons([b, al_nth(3, Stub)], xa_rev_prepend(Rm1_1, xa_rev_prepend(Pro, al_cons([lbl, Plbl_1], St1_1)))),
                             xa_be_a64_sw_rewrite_pfx(
                                 al_cdr(Xs),
                                 Pro,
@@ -157,19 +151,19 @@ end)
                                 FallLbl,
                                 FallRestores,
                                 FullRest,
-                                StubLblM,
+                                al_nth(1, Ps_1),
                                 Href1,
-                                Cmod2,
+                                al_nth(2, Ps_1),
                                 al_cons(xa_be_a64_sw_retarget_br(BrIns, Slbl), PfxAcc),
-                                St2
+                                St1
                             );
                             false -> case (Stag =:= exit2) of
-                                true -> Lp_2 = xa_cmod_label(".Lsw_", Cmod),
-                                Slbl_1 = al_car(Lp_2),
-                                Cmod1_2 = al_cdr(Lp_2),
-                                Em = xa_be_a64_sw_emit_steps(al_nth(1, Stub), Pro, Cmod1_2, #{}, [[lbl, Slbl_1]], StubsAcc),
-                                St1_2 = xa_rev_prepend(al_nth(2, Stub), al_nth(0, Em)),
-                                Sa1 = xa_append_fast(St1_2, al_nth(1, Em)),
+                                true -> Lp_1 = xa_cmod_label(".Lsw_", Cmod),
+                                Slbl_1 = al_car(Lp_1),
+                                Cmod1_1 = al_cdr(Lp_1),
+                                Em = xa_be_a64_sw_emit_steps(al_nth(1, Stub), Pro, Cmod1_1, #{}, [[lbl, Slbl_1]], StubsAcc),
+                                St1_1 = xa_rev_prepend(al_nth(2, Stub), al_nth(0, Em)),
+                                Sa1 = xa_append_fast(St1_1, al_nth(1, Em)),
                                 xa_be_a64_sw_rewrite_pfx(
                                     al_cdr(Xs),
                                     Pro,
@@ -184,21 +178,28 @@ end)
                                     Sa1
                                 );
                                 false -> case (Stag =:= 'inv-split') of
-                                    true -> Lp_3 = xa_cmod_label(".Lsw_", Cmod),
-                                    Slbl_2 = al_car(Lp_3),
-                                    Cmod1_3 = al_cdr(Lp_3),
-                                    Lp2_1 = xa_cmod_label(".Lswp_", Cmod1_3),
-                                    Plbl_2 = al_car(Lp2_1),
-                                    Cmod2_1 = al_cdr(Lp2_1),
-                                    Rm1_2 = xa_be_a64_sw_prune_restores(
-                                        al_nth(3, Stub),
-                                        xa_be_a64_sw_find_lbl_tail(FullRest, al_nth(1, Stub)),
-                                        nil
+                                    true -> Lp_2 = xa_cmod_label(".Lsw_", Cmod),
+                                    Slbl_2 = al_car(Lp_2),
+                                    Cmod1_2 = al_cdr(Lp_2),
+                                    Ftgt_2 = al_nth(1, Stub),
+                                    Rm1_2 = xa_be_a64_sw_prune_restores(al_nth(3, Stub), xa_be_a64_sw_find_lbl_tail(FullRest, Ftgt_2), nil),
+                                    Ps_2 = case ((not (RemLbl =:= nil orelse RemLbl =:= [])) andalso
+                                        (not (FallLbl =:= nil orelse FallLbl =:= [])) andalso
+                                        (Ftgt_2 =:= RemLbl) andalso
+                                        (Rm1_2 =:= FallRestores)) of
+                                        true -> [FallLbl, StubLblM, Cmod1_2, StubsAcc];
+                                        false -> xa_be_a64_sw_pro_stub(Ftgt_2, Rm1_2, Pro, StubLblM, Cmod1_2, StubsAcc)
+                                    end,
+                                    Em_1 = xa_be_a64_sw_emit_steps(
+                                        al_nth(2, Stub),
+                                        Pro,
+                                        al_nth(2, Ps_2),
+                                        #{},
+                                        [[lbl, Slbl_2]],
+                                        al_nth(3, Ps_2)
                                     ),
-                                    Em_1 = xa_be_a64_sw_emit_steps(al_nth(2, Stub), Pro, Cmod2_1, #{}, [[lbl, Slbl_2]], StubsAcc),
-                                    St1_3 = al_cons([b, Plbl_2], al_nth(0, Em_1)),
-                                    Sa1_1 = xa_append_fast(St1_3, al_nth(1, Em_1)),
-                                    Sa2 = al_cons([b, al_nth(1, Stub)], xa_rev_prepend(Rm1_2, xa_rev_prepend(Pro, al_cons([lbl, Plbl_2], Sa1_1)))),
+                                    St1_2 = al_cons([b, al_nth(0, Ps_2)], al_nth(0, Em_1)),
+                                    Sa1_1 = xa_append_fast(St1_2, al_nth(1, Em_1)),
                                     xa_be_a64_sw_rewrite_pfx(
                                         al_cdr(Xs),
                                         Pro,
@@ -206,11 +207,11 @@ end)
                                         FallLbl,
                                         FallRestores,
                                         FullRest,
-                                        StubLblM,
+                                        al_nth(1, Ps_2),
                                         Href1,
                                         al_nth(2, Em_1),
                                         al_cons(xa_be_a64_sw_retarget_br(BrIns, Slbl_2), PfxAcc),
-                                        Sa2
+                                        Sa1_1
                                     );
                                     false -> Key = al_cons(Tgt, Stub),
                                     case maps:is_key(Key, StubLblM) of
@@ -229,10 +230,10 @@ end)
                                                 StubsAcc
                                             );
                                         false ->
-                                            Lp_4 = xa_cmod_label(".Lsw_", Cmod),
-                                            Slbl_3 = al_car(Lp_4),
-                                            Cmod1_4 = al_cdr(Lp_4),
-                                            St1_4 = xa_rev_prepend(Stub, al_cons([lbl, Slbl_3], StubsAcc)),
+                                            Lp_3 = xa_cmod_label(".Lsw_", Cmod),
+                                            Slbl_3 = al_car(Lp_3),
+                                            Cmod1_3 = al_cdr(Lp_3),
+                                            St1_3 = xa_rev_prepend(Stub, al_cons([lbl, Slbl_3], StubsAcc)),
                                             xa_be_a64_sw_rewrite_pfx(
                                                 al_cdr(Xs),
                                                 Pro,
@@ -242,9 +243,9 @@ end)
                                                 FullRest,
                                                 al_put(StubLblM, Key, Slbl_3),
                                                 Href1,
-                                                Cmod1_4,
+                                                Cmod1_3,
                                                 al_cons(xa_be_a64_sw_retarget_br(BrIns, Slbl_3), PfxAcc),
-                                                St1_4
+                                                St1_3
                                             )
                                     end
                                 end
@@ -1680,6 +1681,31 @@ xa_be_a64_ccsw_emit_items(Items, Fr, Pro, AnyFp, CsGc, CsRaw, RemapM, ColdLiveM,
             end
     end.
 
+%% True when the hot-path instructions of partitioned `items` (skipping `'cold` and `'trap` stubs) contain a backward branch to an earlier local label.
+% local
+xa_be_a64_ccsw_has_loop_p(Items, Seen) ->
+    case (Items =:= nil orelse Items =:= []) of
+        true -> nil;
+        false ->
+            It = al_car(Items),
+            Op = al_car(It),
+            case ((Op =:= cold) orelse (Op =:= trap)) of
+                true -> xa_be_a64_ccsw_has_loop_p(al_cdr(Items), Seen);
+                false -> case ((Op =:= lbl) andalso al_truthy(xa_be_x64_peep_local_lbl_p(al_nth(1, It)))) of
+                    true -> xa_be_a64_ccsw_has_loop_p(al_cdr(Items), al_put(Seen, al_nth(1, It), true));
+                    false -> case al_truthy(case Op of
+                        AlCase_1 when AlCase_1 =:= b; AlCase_1 =:= 'b-far' -> maps:is_key(al_nth(1, It), Seen);
+                        AlCase_2 when AlCase_2 =:= bcond; AlCase_2 =:= 'bcond-far'; AlCase_2 =:= cbz; AlCase_2 =:= 'cbz-far'; AlCase_2 =:= cbnz; AlCase_2 =:= 'cbnz-far' -> maps:is_key(al_nth(2, It), Seen);
+                        AlCase_3 when AlCase_3 =:= tbz; AlCase_3 =:= 'tbz-far'; AlCase_3 =:= tbnz; AlCase_3 =:= 'tbnz-far' -> maps:is_key(al_nth(3, It), Seen);
+                        _ -> nil
+                    end) of
+                        true -> true;
+                        false -> xa_be_a64_ccsw_has_loop_p(al_cdr(Items), Seen)
+                    end
+                end
+            end
+    end.
+
 %% Cold-call frameless hot-path shrink-wrapping: when a framed function's ONLY calls are cold slow-path runtime helpers
 %% (`rt_b_vec_ref`, `rt_b_char_code_at`, `rt_alloc`, `rt_add2`, etc.) or noreturn traps and its hot path uses zero
 %% stack slots, strip the function prologue/epilogue completely, remap callee-saved `x19..x25` into free caller-saved
@@ -1705,16 +1731,25 @@ xa_be_a64_cold_call_sw_ex(Ir, Fr, CloSelfVids, HasFpGetP, CallUseM, RawMvP, Cmod
                     Pro = al_nth(1, Sp),
                     Rest = al_nth(2, Sp),
                     Part = xa_be_a64_ccsw_partition(Rest, nil, 0, nil, nil),
-                    Ue1617 = case al_truthy(al_nth(0, Part)) of
+                    MultiOk = case al_truthy(al_nth(0, Part)) of
+                        true ->
+                            case (al_nth(2, Part) =< 1) of
+                                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                                _ ->
+                                    xa_be_a64_ccsw_has_loop_p(al_nth(1, Part), #{})
+                            end;
+                        false -> nil
+                    end,
+                    Ue1617 = case al_truthy(MultiOk) of
                         true ->
                             case xa_be_a64_peep_reg_ue_p(Rest, 16, true) of
-                                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
                                 _ ->
                                     xa_be_a64_peep_reg_ue_p(Rest, 17, true)
                             end;
                         false -> true
                     end,
-                    case (al_truthy(Ue1617) orelse (not al_truthy(al_nth(0, Part)))) of
+                    case (al_truthy(Ue1617) orelse (not al_truthy(MultiOk))) of
                         true -> Ir;
                         false ->
                             Items = al_nth(1, Part),
@@ -1894,7 +1929,12 @@ xa_be_a64_shrink_wrap(Ir, Fr, NoguardP, HasFpGetP, Cmod) ->
                                                             JoinOrig = al_nth(4, Cut),
                                                             RemLbl = case ((is_list(Rem0) andalso Rem0 =/= []) andalso (al_car(al_car(Rem0)) =:= lbl)) of
                                                                 true -> al_nth(1, al_car(Rem0));
-                                                                false -> nil
+                                                                false -> case ((is_list(Rem0) andalso Rem0 =/= []) andalso
+                                                                    (al_car(al_car(Rem0)) =:= b) andalso
+                                                                    al_truthy(xa_be_x64_peep_local_lbl_p(al_nth(1, al_car(Rem0))))) of
+                                                                    true -> al_nth(1, al_car(Rem0));
+                                                                    false -> nil
+                                                                end
                                                             end,
                                                             Flp = case (not (RemLbl =:= nil orelse RemLbl =:= [])) of
                                                                 true -> xa_cmod_label(".Lswf_", Cmod);
@@ -1902,12 +1942,19 @@ xa_be_a64_shrink_wrap(Ir, Fr, NoguardP, HasFpGetP, Cmod) ->
                                                             end,
                                                             FallLbl = al_car(Flp),
                                                             Cmod0 = al_cdr(Flp),
+                                                            RemTail = case ((not (RemLbl =:= nil orelse RemLbl =:= [])) andalso
+                                                                (is_list(Rem0) andalso Rem0 =/= []) andalso
+                                                                (al_car(al_car(Rem0)) =:= b)) of
+                                                                true -> xa_be_a64_sw_find_lbl_tail(Rest, RemLbl);
+                                                                false -> Rem0
+                                                            end,
+                                                            Restores1 = xa_be_a64_sw_prune_restores(Restores, RemTail, nil),
                                                             Rw = xa_be_a64_sw_rewrite_pfx(
                                                                 lists:reverse(al_nth(0, Cut)),
                                                                 Pro,
                                                                 RemLbl,
                                                                 FallLbl,
-                                                                Restores,
+                                                                Restores1,
                                                                 Rest,
                                                                 #{},
                                                                 #{},
@@ -1923,7 +1970,6 @@ xa_be_a64_shrink_wrap(Ir, Fr, NoguardP, HasFpGetP, Cmod) ->
                                                                 true -> Pro;
                                                                 false -> al_cons([lbl, FallLbl], Pro)
                                                             end,
-                                                            Restores1 = xa_be_a64_sw_prune_restores(Restores, Rem0, nil),
                                                             case (not (JoinLbl =:= nil orelse JoinLbl =:= [])) of
                                                                 true ->
                                                                     Lp = xa_cmod_label(".Lswb_", Cmod1),

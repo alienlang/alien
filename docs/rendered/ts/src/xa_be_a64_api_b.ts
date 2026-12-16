@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 148 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 150 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -142,9 +142,24 @@ function xaBeA64SwPruneRestores(rs: unknown, targetXs: unknown, acc: unknown): u
   }
 }
 
+/** Reuse or emit one shared `.Lswp_` prologue-and-restore stub `(pro; rm1; b tgt)`, keyed by `(list 'framed tgt rm1)` in `stub-lbl-m`. */
+// local
+function xaBeA64SwProStub(tgt: unknown, rm1: unknown, pro: unknown, stubLblM: unknown, cmod: unknown, stubsAcc: unknown): unknown {
+  const key = [sym("framed"), tgt, rm1];
+  if (stubLblM.has(key)) {
+    return [(stubLblM.get(key) ?? null), stubLblM, cmod, stubsAcc];
+  } else {
+    const lp = xaCmodLabel(".Lswp_", cmod);
+    const plbl = head(lp);
+    const cmod1 = tail(lp);
+    const st1 = cons([sym("b"), tgt], xaRevPrepend(rm1, xaRevPrepend(pro, cons([sym("lbl"), plbl], stubsAcc))));
+    return [plbl, mapPut(stubLblM, key, plbl), cmod1, st1];
+  }
+}
+
 /**
  * Emit rewritten hoisted prefix, shared `.Lsw_*` / `.Lswp_*` direct, split, 2-way, inverted-split, and framed stubs.
- * If a `'framed` branch targets `rem-lbl` (with identical `restores`), it jumps directly to shared `fall-lbl` on `pro`.
+ * Identical framed/split/inv-split prologue stubs share one `.Lswp_` (or `fall-lbl` on `pro` when targeting `rem-lbl`).
  */
 export function xaBeA64SwRewritePfx(xs: unknown, pro: unknown, remLbl: unknown, fallLbl: unknown, fallRestores: unknown, fullRest: unknown, stubLblM: unknown, hrefM: unknown, cmod: unknown, pfxAcc: unknown, stubsAcc: unknown): unknown {
   if ((xs === null)) {
@@ -163,39 +178,39 @@ export function xaBeA64SwRewritePfx(xs: unknown, pro: unknown, remLbl: unknown, 
           : mapPut(hrefM, tgt, ((hc === null) ? 1n : al_wrap((hc + 1n))))
       );
       if (al_eq(stag, sym("framed"))) {
-        if (((!(remLbl === null)) &&
-          (!(fallLbl === null)) &&
-          al_equal(nth(1n, stub), remLbl) &&
-          al_equal(nth(2n, stub), fallRestores))) {
-          return xaBeA64SwRewritePfx(tail(xs), pro, remLbl, fallLbl, fallRestores, fullRest, stubLblM, href1, cmod, cons(xaBeA64SwRetargetBr(brIns, fallLbl), pfxAcc), stubsAcc);
-        } else {
-          const lp = xaCmodLabel(".Lswp_", cmod);
-          const plbl = head(lp);
-          const cmod1 = tail(lp);
-          const rm1 = xaBeA64SwPruneRestores(nth(2n, stub), xaBeA64SwFindLblTail(fullRest, nth(1n, stub)), null);
-          const st1 = cons(
-            [sym("b"), nth(1n, stub)],
-            xaRevPrepend(rm1, xaRevPrepend(pro, cons([sym("lbl"), plbl], stubsAcc)))
-          );
-          return xaBeA64SwRewritePfx(tail(xs), pro, remLbl, fallLbl, fallRestores, fullRest, stubLblM, href1, cmod1, cons(xaBeA64SwRetargetBr(brIns, plbl), pfxAcc), st1);
-        }
+        const ftgt = nth(1n, stub);
+        const rm1 = xaBeA64SwPruneRestores(nth(2n, stub), xaBeA64SwFindLblTail(fullRest, ftgt), null);
+        const ps = (
+          ((!(remLbl === null)) &&
+            (!(fallLbl === null)) &&
+            al_equal(ftgt, remLbl) &&
+            al_equal(rm1, fallRestores))
+            ? [fallLbl, stubLblM, cmod, stubsAcc]
+            : xaBeA64SwProStub(ftgt, rm1, pro, stubLblM, cmod, stubsAcc)
+        );
+        return xaBeA64SwRewritePfx(tail(xs), pro, remLbl, fallLbl, fallRestores, fullRest, nth(1n, ps), href1, nth(2n, ps), cons(xaBeA64SwRetargetBr(brIns, nth(0n, ps)), pfxAcc), nth(3n, ps));
       } else if (al_eq(stag, sym("split"))) {
         const lp = xaCmodLabel(".Lsw_", cmod);
         const slbl = head(lp);
         const cmod1 = tail(lp);
-        const lp2 = xaCmodLabel(".Lswp_", cmod1);
-        const plbl = head(lp2);
-        const cmod2 = tail(lp2);
-        const rm1 = xaBeA64SwPruneRestores(nth(5n, stub), xaBeA64SwFindLblTail(fullRest, nth(3n, stub)), null);
+        const ftgt = nth(3n, stub);
+        const rm1 = xaBeA64SwPruneRestores(nth(5n, stub), xaBeA64SwFindLblTail(fullRest, ftgt), null);
+        const ps = (
+          ((!(remLbl === null)) &&
+            (!(fallLbl === null)) &&
+            al_equal(ftgt, remLbl) &&
+            al_equal(rm1, fallRestores))
+            ? [fallLbl, stubLblM, cmod1, stubsAcc]
+            : xaBeA64SwProStub(ftgt, rm1, pro, stubLblM, cmod1, stubsAcc)
+        );
         const st1 = xaRevPrepend(
           nth(4n, stub),
           cons(
-            xaBeA64SwRetargetBr(nth(2n, stub), plbl),
-            xaRevPrepend(nth(1n, stub), cons([sym("lbl"), slbl], stubsAcc))
+            xaBeA64SwRetargetBr(nth(2n, stub), nth(0n, ps)),
+            xaRevPrepend(nth(1n, stub), cons([sym("lbl"), slbl], nth(3n, ps)))
           )
         );
-        const st2 = cons([sym("b"), nth(3n, stub)], xaRevPrepend(rm1, xaRevPrepend(pro, cons([sym("lbl"), plbl], st1))));
-        return xaBeA64SwRewritePfx(tail(xs), pro, remLbl, fallLbl, fallRestores, fullRest, stubLblM, href1, cmod2, cons(xaBeA64SwRetargetBr(brIns, slbl), pfxAcc), st2);
+        return xaBeA64SwRewritePfx(tail(xs), pro, remLbl, fallLbl, fallRestores, fullRest, nth(1n, ps), href1, nth(2n, ps), cons(xaBeA64SwRetargetBr(brIns, slbl), pfxAcc), st1);
       } else if (al_eq(stag, sym("exit2"))) {
         const lp = xaCmodLabel(".Lsw_", cmod);
         const slbl = head(lp);
@@ -208,15 +223,20 @@ export function xaBeA64SwRewritePfx(xs: unknown, pro: unknown, remLbl: unknown, 
         const lp = xaCmodLabel(".Lsw_", cmod);
         const slbl = head(lp);
         const cmod1 = tail(lp);
-        const lp2 = xaCmodLabel(".Lswp_", cmod1);
-        const plbl = head(lp2);
-        const cmod2 = tail(lp2);
-        const rm1 = xaBeA64SwPruneRestores(nth(3n, stub), xaBeA64SwFindLblTail(fullRest, nth(1n, stub)), null);
-        const em = xaBeA64SwEmitSteps(nth(2n, stub), pro, cmod2, new Map(), [[sym("lbl"), slbl]], stubsAcc);
-        const st1 = cons([sym("b"), plbl], nth(0n, em));
+        const ftgt = nth(1n, stub);
+        const rm1 = xaBeA64SwPruneRestores(nth(3n, stub), xaBeA64SwFindLblTail(fullRest, ftgt), null);
+        const ps = (
+          ((!(remLbl === null)) &&
+            (!(fallLbl === null)) &&
+            al_equal(ftgt, remLbl) &&
+            al_equal(rm1, fallRestores))
+            ? [fallLbl, stubLblM, cmod1, stubsAcc]
+            : xaBeA64SwProStub(ftgt, rm1, pro, stubLblM, cmod1, stubsAcc)
+        );
+        const em = xaBeA64SwEmitSteps(nth(2n, stub), pro, nth(2n, ps), new Map(), [[sym("lbl"), slbl]], nth(3n, ps));
+        const st1 = cons([sym("b"), nth(0n, ps)], nth(0n, em));
         const sa1 = xaAppendFast(st1, nth(1n, em));
-        const sa2 = cons([sym("b"), nth(1n, stub)], xaRevPrepend(rm1, xaRevPrepend(pro, cons([sym("lbl"), plbl], sa1))));
-        return xaBeA64SwRewritePfx(tail(xs), pro, remLbl, fallLbl, fallRestores, fullRest, stubLblM, href1, nth(2n, em), cons(xaBeA64SwRetargetBr(brIns, slbl), pfxAcc), sa2);
+        return xaBeA64SwRewritePfx(tail(xs), pro, remLbl, fallLbl, fallRestores, fullRest, nth(1n, ps), href1, nth(2n, em), cons(xaBeA64SwRetargetBr(brIns, slbl), pfxAcc), sa1);
       } else {
         const key = cons(tgt, stub);
         if (stubLblM.has(key)) {
@@ -1579,6 +1599,54 @@ export function xaBeA64CcswEmitItems(items: unknown, fr: unknown, pro: unknown, 
   }
 }
 
+/** True when the hot-path instructions of partitioned `items` (skipping `'cold` and `'trap` stubs) contain a backward branch to an earlier local label. */
+// local
+function xaBeA64CcswHasLoopP(items: unknown, seen: unknown): unknown {
+  if ((items === null)) {
+    return null;
+  } else {
+    const it = head(items);
+    const op = head(it);
+    if ((al_eq(op, sym("cold")) || al_eq(op, sym("trap")))) {
+      return xaBeA64CcswHasLoopP(tail(items), seen);
+    } else if ((al_eq(op, sym("lbl")) && al_truthy(xaBeX64PeepLocalLblP(nth(1n, it))))) {
+      return xaBeA64CcswHasLoopP(tail(items), mapPut(seen, nth(1n, it), true));
+    } else if (al_truthy((() => {
+      switch (op) {
+        case sym("b"):
+        case sym("b-far"):
+        {
+          return al_bool(seen.has(nth(1n, it)));
+        }
+        case sym("bcond"):
+        case sym("bcond-far"):
+        case sym("cbz"):
+        case sym("cbz-far"):
+        case sym("cbnz"):
+        case sym("cbnz-far"):
+        {
+          return al_bool(seen.has(nth(2n, it)));
+        }
+        case sym("tbz"):
+        case sym("tbz-far"):
+        case sym("tbnz"):
+        case sym("tbnz-far"):
+        {
+          return al_bool(seen.has(nth(3n, it)));
+        }
+        default:
+        {
+          return null;
+        }
+      }
+    })())) {
+      return true;
+    } else {
+      return xaBeA64CcswHasLoopP(tail(items), seen);
+    }
+  }
+}
+
 /**
  * Cold-call frameless hot-path shrink-wrapping: when a framed function's ONLY calls are cold slow-path runtime helpers
  * (`rt_b_vec_ref`, `rt_b_char_code_at`, `rt_alloc`, `rt_add2`, etc.) or noreturn traps and its hot path uses zero
@@ -1606,12 +1674,17 @@ export function xaBeA64ColdCallSwEx(ir: unknown, fr: unknown, cloSelfVids: unkno
       const pro = nth(1n, sp);
       const rest = nth(2n, sp);
       const part = xaBeA64CcswPartition(rest, null, 0n, null, null);
-      const ue1617 = (
+      const multiOk = (
         al_truthy(nth(0n, part))
+          ? ((nth(2n, part) <= 1n) ? true : xaBeA64CcswHasLoopP(nth(1n, part), new Map()))
+          : null
+      );
+      const ue1617 = (
+        al_truthy(multiOk)
           ? al_or(xaBeA64PeepRegUeP(rest, 16n, true), () => xaBeA64PeepRegUeP(rest, 17n, true))
           : true
       );
-      if ((al_truthy(ue1617) || (!(al_truthy(nth(0n, part)))))) {
+      if ((al_truthy(ue1617) || (!al_truthy(multiOk)))) {
         return ir;
       } else {
         const items = nth(1n, part);
@@ -1781,17 +1854,24 @@ export function xaBeA64ShrinkWrap(ir: unknown, fr: unknown, noguardP: unknown, h
                 const rem0 = nth(2n, cut);
                 const joinLbl = nth(3n, cut);
                 const joinOrig = nth(4n, cut);
-                const remLbl = ((pairp(rem0) && al_eq(head(head(rem0)), sym("lbl"))) ? nth(1n, head(rem0)) : null);
+                const remLbl = ((pairp(rem0) && al_eq(head(head(rem0)), sym("lbl"))) ? nth(1n, head(rem0)) : ((pairp(rem0) &&
+                  al_eq(head(head(rem0)), sym("b")) &&
+                  al_truthy(xaBeX64PeepLocalLblP(nth(1n, head(rem0))))) ? nth(1n, head(rem0)) : null));
                 const flp = ((!(remLbl === null)) ? xaCmodLabel(".Lswf_", cmod) : cons(null, cmod));
                 const fallLbl = head(flp);
                 const cmod0 = tail(flp);
-                const rw = xaBeA64SwRewritePfx(reverse(nth(0n, cut)), pro, remLbl, fallLbl, restores, rest, new Map(), new Map(), cmod0, null, null);
+                const remTail = (
+                  ((!(remLbl === null)) && pairp(rem0) && al_eq(head(head(rem0)), sym("b")))
+                    ? xaBeA64SwFindLblTail(rest, remLbl)
+                    : rem0
+                );
+                const restores1 = xaBeA64SwPruneRestores(restores, remTail, null);
+                const rw = xaBeA64SwRewritePfx(reverse(nth(0n, cut)), pro, remLbl, fallLbl, restores1, rest, new Map(), new Map(), cmod0, null, null);
                 const pfxRw = nth(0n, rw);
                 const stubs = nth(1n, rw);
                 const hrefM = nth(2n, rw);
                 const cmod1 = nth(3n, rw);
                 const proWithFl = ((fallLbl === null) ? pro : cons([sym("lbl"), fallLbl], pro));
-                const restores1 = xaBeA64SwPruneRestores(restores, rem0, null);
                 if ((!(joinLbl === null))) {
                   const lp = xaCmodLabel(".Lswb_", cmod1);
                   const blbl = head(lp);

@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 148 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 150 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -563,8 +563,26 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
+/// Reuse or emit one shared `.Lswp_` prologue-and-restore stub `(pro; rm1; b tgt)`, keyed by `(list 'framed tgt rm1)` in `stub-lbl-m`.
+// local
+[[nodiscard]] AlVal xa_be_a64_sw_pro_stub(auto tgt, auto rm1, auto pro, auto stub_lbl_m, auto cmod, auto stubs_acc) {
+  const auto key = al_list(al_sym("framed"), tgt, rm1);
+  if (al_has(stub_lbl_m, key)) {
+    return al_list(al_get(stub_lbl_m, key), stub_lbl_m, cmod, stubs_acc);
+  } else {
+    const auto lp = xa_cmod_label(".Lswp_", cmod);
+    const auto plbl = al_head(lp);
+    const auto cmod1 = al_tail(lp);
+    const auto st1 = al_cons(al_list(al_sym("b"), tgt), xa_rev_prepend(
+      rm1,
+      xa_rev_prepend(pro, al_cons(al_list(al_sym("lbl"), plbl), stubs_acc))
+    ));
+    return al_list(plbl, al_put(stub_lbl_m, key, plbl), cmod1, st1);
+  }
+}
+
 /// Emit rewritten hoisted prefix, shared `.Lsw_*` / `.Lswp_*` direct, split, 2-way, inverted-split, and framed stubs.
-/// If a `'framed` branch targets `rem-lbl` (with identical `restores`), it jumps directly to shared `fall-lbl` on `pro`.
+/// Identical framed/split/inv-split prologue stubs share one `.Lswp_` (or `fall-lbl` on `pro` when targeting `rem-lbl`).
 [[nodiscard]] AlVal xa_be_a64_sw_rewrite_pfx(auto xs, auto pro, auto rem_lbl, auto fall_lbl, auto fall_restores, auto full_rest, auto stub_lbl_m, auto href_m, auto cmod, auto pfx_acc, auto stubs_acc) {
   if (al_is_null(xs)) {
     return al_list(al_reverse(pfx_acc), al_reverse(stubs_acc), href_m, cmod);
@@ -578,70 +596,22 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       const auto hc = al_get(href_m, tgt);
       const auto href1 = al_if(al_eq(stag, al_sym("framed")), [&]() { return href_m; }, [&]() { return al_put(href_m, tgt, al_if(al_is_null(hc), [&]() { return int64_t{1}; }, [&]() { return al_fx_add(hc, int64_t{1}); })); });
       if (al_eq(stag, al_sym("framed"))) {
-        if ((!al_is_null(rem_lbl)) &&
-          (!al_is_null(fall_lbl)) &&
-          al_equal(al_nth(int64_t{1}, stub), rem_lbl) &&
-          al_equal(al_nth(int64_t{2}, stub), fall_restores)) {
-          return xa_be_a64_sw_rewrite_pfx(
-            al_tail(xs),
-            pro,
-            rem_lbl,
-            fall_lbl,
-            fall_restores,
-            full_rest,
-            stub_lbl_m,
-            href1,
-            cmod,
-            al_cons(xa_be_a64_sw_retarget_br(br_ins, fall_lbl), pfx_acc),
-            stubs_acc
-          );
-        } else {
-          const auto lp = xa_cmod_label(".Lswp_", cmod);
-          const auto plbl = al_head(lp);
-          const auto cmod1 = al_tail(lp);
-          const auto rm1 = xa_be_a64_sw_prune_restores(
-            al_nth(int64_t{2}, stub),
-            xa_be_a64_sw_find_lbl_tail(full_rest, al_nth(int64_t{1}, stub)),
-            nullptr
-          );
-          const auto st1 = al_cons(al_list(al_sym("b"), al_nth(int64_t{1}, stub)), xa_rev_prepend(
-            rm1,
-            xa_rev_prepend(pro, al_cons(al_list(al_sym("lbl"), plbl), stubs_acc))
-          ));
-          return xa_be_a64_sw_rewrite_pfx(
-            al_tail(xs),
-            pro,
-            rem_lbl,
-            fall_lbl,
-            fall_restores,
-            full_rest,
-            stub_lbl_m,
-            href1,
-            cmod1,
-            al_cons(xa_be_a64_sw_retarget_br(br_ins, plbl), pfx_acc),
-            st1
-          );
-        }
-      } else if (al_eq(stag, al_sym("split"))) {
-        const auto lp = xa_cmod_label(".Lsw_", cmod);
-        const auto slbl = al_head(lp);
-        const auto cmod1 = al_tail(lp);
-        const auto lp2 = xa_cmod_label(".Lswp_", cmod1);
-        const auto plbl = al_head(lp2);
-        const auto cmod2 = al_tail(lp2);
+        const auto ftgt = al_nth(int64_t{1}, stub);
         const auto rm1 = xa_be_a64_sw_prune_restores(
-          al_nth(int64_t{5}, stub),
-          xa_be_a64_sw_find_lbl_tail(full_rest, al_nth(int64_t{3}, stub)),
+          al_nth(int64_t{2}, stub),
+          xa_be_a64_sw_find_lbl_tail(full_rest, ftgt),
           nullptr
         );
-        const auto st1 = xa_rev_prepend(
-          al_nth(int64_t{4}, stub),
-          al_cons(xa_be_a64_sw_retarget_br(al_nth(int64_t{2}, stub), plbl), xa_rev_prepend(
-            al_nth(int64_t{1}, stub),
-            al_cons(al_list(al_sym("lbl"), slbl), stubs_acc)
-          ))
-        );
-        const auto st2 = al_cons(al_list(al_sym("b"), al_nth(int64_t{3}, stub)), xa_rev_prepend(rm1, xa_rev_prepend(pro, al_cons(al_list(al_sym("lbl"), plbl), st1))));
+        const auto ps = [&]() -> AlVal {
+          if ((!al_is_null(rem_lbl)) &&
+            (!al_is_null(fall_lbl)) &&
+            al_equal(ftgt, rem_lbl) &&
+            al_equal(rm1, fall_restores)) {
+            return al_list(fall_lbl, stub_lbl_m, cmod, stubs_acc);
+          } else {
+            return xa_be_a64_sw_pro_stub(ftgt, rm1, pro, stub_lbl_m, cmod, stubs_acc);
+          }
+        }();
         return xa_be_a64_sw_rewrite_pfx(
           al_tail(xs),
           pro,
@@ -649,11 +619,51 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
           fall_lbl,
           fall_restores,
           full_rest,
-          stub_lbl_m,
+          al_nth(int64_t{1}, ps),
           href1,
-          cmod2,
+          al_nth(int64_t{2}, ps),
+          al_cons(xa_be_a64_sw_retarget_br(br_ins, al_nth(int64_t{0}, ps)), pfx_acc),
+          al_nth(int64_t{3}, ps)
+        );
+      } else if (al_eq(stag, al_sym("split"))) {
+        const auto lp = xa_cmod_label(".Lsw_", cmod);
+        const auto slbl = al_head(lp);
+        const auto cmod1 = al_tail(lp);
+        const auto ftgt = al_nth(int64_t{3}, stub);
+        const auto rm1 = xa_be_a64_sw_prune_restores(
+          al_nth(int64_t{5}, stub),
+          xa_be_a64_sw_find_lbl_tail(full_rest, ftgt),
+          nullptr
+        );
+        const auto ps = [&]() -> AlVal {
+          if ((!al_is_null(rem_lbl)) &&
+            (!al_is_null(fall_lbl)) &&
+            al_equal(ftgt, rem_lbl) &&
+            al_equal(rm1, fall_restores)) {
+            return al_list(fall_lbl, stub_lbl_m, cmod1, stubs_acc);
+          } else {
+            return xa_be_a64_sw_pro_stub(ftgt, rm1, pro, stub_lbl_m, cmod1, stubs_acc);
+          }
+        }();
+        const auto st1 = xa_rev_prepend(
+          al_nth(int64_t{4}, stub),
+          al_cons(xa_be_a64_sw_retarget_br(al_nth(int64_t{2}, stub), al_nth(int64_t{0}, ps)), xa_rev_prepend(
+            al_nth(int64_t{1}, stub),
+            al_cons(al_list(al_sym("lbl"), slbl), al_nth(int64_t{3}, ps))
+          ))
+        );
+        return xa_be_a64_sw_rewrite_pfx(
+          al_tail(xs),
+          pro,
+          rem_lbl,
+          fall_lbl,
+          fall_restores,
+          full_rest,
+          al_nth(int64_t{1}, ps),
+          href1,
+          al_nth(int64_t{2}, ps),
           al_cons(xa_be_a64_sw_retarget_br(br_ins, slbl), pfx_acc),
-          st2
+          st1
         );
       } else if (al_eq(stag, al_sym("exit2"))) {
         const auto lp = xa_cmod_label(".Lsw_", cmod);
@@ -686,25 +696,32 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         const auto lp = xa_cmod_label(".Lsw_", cmod);
         const auto slbl = al_head(lp);
         const auto cmod1 = al_tail(lp);
-        const auto lp2 = xa_cmod_label(".Lswp_", cmod1);
-        const auto plbl = al_head(lp2);
-        const auto cmod2 = al_tail(lp2);
+        const auto ftgt = al_nth(int64_t{1}, stub);
         const auto rm1 = xa_be_a64_sw_prune_restores(
           al_nth(int64_t{3}, stub),
-          xa_be_a64_sw_find_lbl_tail(full_rest, al_nth(int64_t{1}, stub)),
+          xa_be_a64_sw_find_lbl_tail(full_rest, ftgt),
           nullptr
         );
+        const auto ps = [&]() -> AlVal {
+          if ((!al_is_null(rem_lbl)) &&
+            (!al_is_null(fall_lbl)) &&
+            al_equal(ftgt, rem_lbl) &&
+            al_equal(rm1, fall_restores)) {
+            return al_list(fall_lbl, stub_lbl_m, cmod1, stubs_acc);
+          } else {
+            return xa_be_a64_sw_pro_stub(ftgt, rm1, pro, stub_lbl_m, cmod1, stubs_acc);
+          }
+        }();
         const auto em = xa_be_a64_sw_emit_steps(
           al_nth(int64_t{2}, stub),
           pro,
-          cmod2,
+          al_nth(int64_t{2}, ps),
           AlMap{},
           al_list(al_list(al_sym("lbl"), slbl)),
-          stubs_acc
+          al_nth(int64_t{3}, ps)
         );
-        const auto st1 = al_cons(al_list(al_sym("b"), plbl), al_nth(int64_t{0}, em));
+        const auto st1 = al_cons(al_list(al_sym("b"), al_nth(int64_t{0}, ps)), al_nth(int64_t{0}, em));
         const auto sa1 = xa_append_fast(st1, al_nth(int64_t{1}, em));
-        const auto sa2 = al_cons(al_list(al_sym("b"), al_nth(int64_t{1}, stub)), xa_rev_prepend(rm1, xa_rev_prepend(pro, al_cons(al_list(al_sym("lbl"), plbl), sa1))));
         return xa_be_a64_sw_rewrite_pfx(
           al_tail(xs),
           pro,
@@ -712,11 +729,11 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
           fall_lbl,
           fall_restores,
           full_rest,
-          stub_lbl_m,
+          al_nth(int64_t{1}, ps),
           href1,
           al_nth(int64_t{2}, em),
           al_cons(xa_be_a64_sw_retarget_br(br_ins, slbl), pfx_acc),
-          sa2
+          sa1
         );
       } else {
         const auto key = al_cons(tgt, stub);
@@ -2462,6 +2479,37 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
+/// True when the hot-path instructions of partitioned `items` (skipping `'cold` and `'trap` stubs) contain a backward branch to an earlier local label.
+// local
+[[nodiscard]] AlVal xa_be_a64_ccsw_has_loop_p(auto items, auto seen) {
+  if (al_is_null(items)) {
+    return nullptr;
+  } else {
+    const auto it = al_head(items);
+    const auto op = al_head(it);
+    if (al_eq(op, al_sym("cold")) || al_eq(op, al_sym("trap"))) {
+      return xa_be_a64_ccsw_has_loop_p(al_tail(items), seen);
+    } else if (al_eq(op, al_sym("lbl")) && al_truthy(xa_be_x64_peep_local_lbl_p(al_nth(int64_t{1}, it)))) {
+      return xa_be_a64_ccsw_has_loop_p(al_tail(items), al_put(seen, al_nth(int64_t{1}, it), true));
+    } else if (al_truthy([&]() -> AlVal {
+      const auto xar_case_k = op;
+      if (al_equal(xar_case_k, al_sym("b")) || al_equal(xar_case_k, al_sym("b-far"))) {
+        return al_has(seen, al_nth(int64_t{1}, it));
+      } else if (al_equal(xar_case_k, al_sym("bcond")) || al_equal(xar_case_k, al_sym("bcond-far")) || al_equal(xar_case_k, al_sym("cbz")) || al_equal(xar_case_k, al_sym("cbz-far")) || al_equal(xar_case_k, al_sym("cbnz")) || al_equal(xar_case_k, al_sym("cbnz-far"))) {
+        return al_has(seen, al_nth(int64_t{2}, it));
+      } else if (al_equal(xar_case_k, al_sym("tbz")) || al_equal(xar_case_k, al_sym("tbz-far")) || al_equal(xar_case_k, al_sym("tbnz")) || al_equal(xar_case_k, al_sym("tbnz-far"))) {
+        return al_has(seen, al_nth(int64_t{3}, it));
+      } else {
+        return nullptr;
+      }
+    }())) {
+      return true;
+    } else {
+      return xa_be_a64_ccsw_has_loop_p(al_tail(items), seen);
+    }
+  }
+}
+
 /// Cold-call frameless hot-path shrink-wrapping: when a framed function's ONLY calls are cold slow-path runtime helpers
 /// (`rt_b_vec_ref`, `rt_b_char_code_at`, `rt_alloc`, `rt_add2`, etc.) or noreturn traps and its hot path uses zero
 /// stack slots, strip the function prologue/epilogue completely, remap callee-saved `x19..x25` into free caller-saved
@@ -2496,8 +2544,19 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       const auto pro = al_nth(int64_t{1}, sp);
       const auto rest = al_nth(int64_t{2}, sp);
       const auto part = xa_be_a64_ccsw_partition(rest, nullptr, int64_t{0}, nullptr, nullptr);
+      const auto multi_ok = al_and(
+        al_nth(int64_t{0}, part),
+        [&]() -> AlVal {
+          return al_or(
+            (al_nth(int64_t{2}, part) <= int64_t{1}),
+            [&]() -> AlVal {
+              return xa_be_a64_ccsw_has_loop_p(al_nth(int64_t{1}, part), AlMap{});
+            }
+          );
+        }
+      );
       const auto ue1617 = [&]() -> AlVal {
-        if (al_truthy(al_nth(int64_t{0}, part))) {
+        if (al_truthy(multi_ok)) {
           return al_or(
             xa_be_a64_peep_reg_ue_p(rest, int64_t{16}, true),
             [&]() -> AlVal {
@@ -2508,7 +2567,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
           return true;
         }
       }();
-      if (al_truthy(ue1617) || (!(al_truthy(al_nth(int64_t{0}, part))))) {
+      if (al_truthy(ue1617) || (!al_truthy(multi_ok))) {
         return ir;
       } else {
         const auto items = al_nth(int64_t{1}, part);
@@ -2745,16 +2804,28 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
                 const auto rem0 = al_nth(int64_t{2}, cut);
                 const auto join_lbl = al_nth(int64_t{3}, cut);
                 const auto join_orig = al_nth(int64_t{4}, cut);
-                const auto rem_lbl = al_if((al_is_pair(rem0) && al_eq(al_head(al_head(rem0)), al_sym("lbl"))), [&]() { return al_nth(int64_t{1}, al_head(rem0)); }, [&]() { return nullptr; });
+                const auto rem_lbl = [&]() -> AlVal {
+                  if (al_is_pair(rem0) && al_eq(al_head(al_head(rem0)), al_sym("lbl"))) {
+                    return al_nth(int64_t{1}, al_head(rem0));
+                  } else if (al_is_pair(rem0) &&
+                    al_eq(al_head(al_head(rem0)), al_sym("b")) &&
+                    al_truthy(xa_be_x64_peep_local_lbl_p(al_nth(int64_t{1}, al_head(rem0))))) {
+                    return al_nth(int64_t{1}, al_head(rem0));
+                  } else {
+                    return nullptr;
+                  }
+                }();
                 const auto flp = al_if((!al_is_null(rem_lbl)), [&]() { return xa_cmod_label(".Lswf_", cmod); }, [&]() { return al_cons(nullptr, cmod); });
                 const auto fall_lbl = al_head(flp);
                 const auto cmod0 = al_tail(flp);
+                const auto rem_tail = al_if(((!al_is_null(rem_lbl)) && al_is_pair(rem0) && al_eq(al_head(al_head(rem0)), al_sym("b"))), [&]() { return xa_be_a64_sw_find_lbl_tail(rest, rem_lbl); }, [&]() { return rem0; });
+                const auto restores1 = xa_be_a64_sw_prune_restores(restores, rem_tail, nullptr);
                 const auto rw = xa_be_a64_sw_rewrite_pfx(
                   al_reverse(al_nth(int64_t{0}, cut)),
                   pro,
                   rem_lbl,
                   fall_lbl,
-                  restores,
+                  restores1,
                   rest,
                   AlMap{},
                   AlMap{},
@@ -2767,7 +2838,6 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
                 const auto href_m = al_nth(int64_t{2}, rw);
                 const auto cmod1 = al_nth(int64_t{3}, rw);
                 const auto pro_with_fl = al_if(al_is_null(fall_lbl), [&]() { return pro; }, [&]() { return al_cons(al_list(al_sym("lbl"), fall_lbl), pro); });
-                const auto restores1 = xa_be_a64_sw_prune_restores(restores, rem0, nullptr);
                 if (!al_is_null(join_lbl)) {
                   const auto lp = xa_cmod_label(".Lswb_", cmod1);
                   const auto blbl = al_head(lp);

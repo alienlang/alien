@@ -1189,6 +1189,8 @@ function xaBeA64PeepPostLoopEx(xs, refM, flagM, backM, x16OkP, copyM, acc, chg) 
       return xaBeA64PeepPostLoopEx(cons(xaBeA64PeepFoldShiftAluEx(ins, ins1, tail(rest)), tail(rest)), refM, flagM, backM, x16OkP, copyM, acc, true);
     } else if ((!(xaBeA64PeepUnscaleNarrow(ins, rest) === null))) {
       return xaBeA64PeepPostLoopEx(xaBeA64PeepUnscaleNarrow(ins, rest), refM, flagM, backM, x16OkP, copyM, acc, true);
+    } else if ((!(xaBeA64PeepPostRw(ins, ins1, rest) === null))) {
+      return xaBeA64PeepPostLoopEx(xaBeA64PeepPostRw(ins, ins1, rest), refM, flagM, backM, x16OkP, copyM, acc, true);
     } else if (((!(al_eq(op, sym("movk")))) &&
       al_truthy(xaBeA64PeepSingleGprDefP(op)) &&
       (!(xaBeA64PeepTryRetarget(ins, rest) === null)))) {

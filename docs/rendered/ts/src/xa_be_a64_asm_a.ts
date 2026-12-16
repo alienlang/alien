@@ -2932,6 +2932,9 @@ export function xaBeA64PeepOpExt(op: unknown): unknown {
     case sym("ldur-w"):
     case sym("ldr-rw"):
     case sym("udiv32"):
+    case sym("rev32"):
+    case sym("ror-i32"):
+    case sym("rorv32"):
     {
       return cons(sym("zext"), 31n);
     }

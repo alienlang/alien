@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 105 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 108 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2565,6 +2565,16 @@ function xaBeA64PeepRunR6G4(cfg, safeSlotMin, fpdEnv, copyM, andM, extM, kt, cmp
         } else {
           return xaBeA64PeepRunR6(cons([sym("mov-rr"), d, rn], r1), cfg, safeSlotMin, fpdEnv, fpd1, copyM, andM, slotM, qslotM, extM, kt, cmpSig, mvclrP, edgeM, acc);
         }
+      } else if (((immr === 0n) &&
+        (d < 31n) &&
+        (rn < 31n) &&
+        pairp(r1) &&
+        al_eq(head(head(r1)), sym("ubfm")) &&
+        al_equal(nth(1n, head(r1)), d) &&
+        al_equal(nth(2n, head(r1)), d) &&
+        al_equal(nth(3n, head(r1)), 0n) &&
+        (nth(4n, head(r1)) <= imms))) {
+        return xaBeA64PeepRunR6(cons([sym("ubfm"), d, rn, 0n, nth(4n, head(r1))], tail(r1)), cfg, safeSlotMin, fpdEnv, fpd1, copyM, andM, slotM, qslotM, extM, kt, cmpSig, mvclrP, edgeM, acc);
       } else if ((al_truthy(isLsl) &&
         (d < 31n) &&
         (rn < 31n) &&
@@ -3222,6 +3232,98 @@ function xaBeA64PeepAlFindSig(sig, al) {
   }
 }
 
+/** True when `ins` is a 4-field single-GPR load from `[d + imm]` overwriting `d`. */
+// local
+function xaBeA64PeepLoadSameRegP(ins, d) {
+  switch (head(ins)) {
+    case sym("ldr-x"):
+    case sym("ldur-x"):
+    case sym("ldr-w"):
+    case sym("ldur-w"):
+    case sym("ldrsw-x"):
+    case sym("ldursw-x"):
+    case sym("ldr-h"):
+    case sym("ldur-h"):
+    case sym("ldrsh-x"):
+    case sym("ldursh-x"):
+    case sym("ldr-b"):
+    case sym("ldur-b"):
+    case sym("ldrsb-x"):
+    case sym("ldursb-x"):
+    {
+      return (al_equal(nth(1n, ins), d) && al_equal(nth(2n, ins), d));
+    }
+    default:
+    {
+      return null;
+    }
+  }
+}
+
+/** Deduplicate `add-i12`/`sub-i12` via `and-m` and share page-base GPR across adjacent `(add-i12 d rn hi); (ldr d [d, lo]); (add-i12 d2 rn hi)`. */
+function xaBeA64PeepAdd12Cse(op, ins, r1, andM) {
+  const d = nth(1n, ins);
+  const rn = nth(2n, ins);
+  const imm = nth(3n, ins);
+  if (((d === rn) && (imm === 0n))) {
+    return cons(true, r1);
+  } else if (((d < 31n) && (rn < 31n) && (!(d === rn)) && (!(d === 29n)) && (!(rn === 29n)))) {
+    const sig = [rn, op, imm];
+    const prevR = ((andM === null) ? -1n : xaBeA64PeepAlFindSig(sig, andM));
+    if (((prevR >= 0n) && (prevR === d))) {
+      return cons(true, r1);
+    } else if (((prevR >= 0n) && pairp(r1) && al_truthy(xaBeA64PeepLoadSameRegP(head(r1), d)))) {
+      return cons(true, cons([head(head(r1)), d, prevR, nth(3n, head(r1))], tail(r1)));
+    } else if (((prevR < 0n) &&
+      pairp(r1) &&
+      pairp(tail(r1)) &&
+      al_truthy(xaBeA64PeepLoadSameRegP(head(r1), d)))) {
+      const i1 = head(r1);
+      const i2 = head(tail(r1));
+      if ((al_eq(head(i2), op) &&
+        al_equal(nth(2n, i2), rn) &&
+        al_equal(nth(3n, i2), imm) &&
+        (nth(1n, i2) < 26n) &&
+        (!(nth(1n, i2) === d)) &&
+        (!(nth(1n, i2) === rn)))) {
+        const d2 = nth(1n, i2);
+        return cons(true, cons([op, d2, rn, imm], cons([head(i1), d, d2, nth(3n, i1)], tail(tail(r1)))));
+      } else {
+        return null;
+      }
+    } else {
+      return null;
+    }
+  } else {
+    return null;
+  }
+}
+
+/** Late post-peephole local rewrites: `(movn 16 0 0); (sub-r d 16 s) -> (mvn-r d s)` and post-reload `add-i12`/`sub-i12` page-base sharing. */
+function xaBeA64PeepPostRw(ins, ins1, rest) {
+  const op = head(ins);
+  if ((al_eq(op, sym("movn")) &&
+    al_equal(nth(1n, ins), 16n) &&
+    al_equal(nth(2n, ins), 0n) &&
+    al_equal(nth(3n, ins), 0n) &&
+    al_eq(head(ins1), sym("sub-r")) &&
+    al_equal(nth(2n, ins1), 16n) &&
+    (nth(3n, ins1) < 31n) &&
+    (!(al_equal(nth(3n, ins1), 16n))) &&
+    (al_equal(nth(1n, ins1), 16n) || al_truthy(xaBeA64PeepGprDeadInP(tail(rest), 16n, 8n))))) {
+    return cons([sym("mvn-r"), nth(1n, ins1), nth(3n, ins1)], tail(rest));
+  } else if ((al_eq(op, sym("add-i12")) || al_eq(op, sym("sub-i12")))) {
+    const a12 = xaBeA64PeepAdd12Cse(op, ins, rest, null);
+    if ((a12 === null)) {
+      return null;
+    } else {
+      return tail(a12);
+    }
+  } else {
+    return null;
+  }
+}
+
 /** Dispatch group 7 of `xa-be-a64-peep-run-r6` covering `adr-ldr-x` CSE and the single-GPR-def catch-all arm. */
 // local
 function xaBeA64PeepRunR6G7(cfg, safeSlotMin, fpdEnv, copyM, andM, extM, kt, cmpSig, mvclrP, edgeM, acc, ins, r1, op, slotM, qslotM, fpd1) {
@@ -3346,47 +3448,59 @@ function xaBeA64PeepRunR6G7(cfg, safeSlotMin, fpdEnv, copyM, andM, extM, kt, cmp
     case sym("ldr-rb"):
     case sym("ldrsb-rx"):
     {
+      const a12 = (
+        (al_eq(op, sym("add-i12")) || al_eq(op, sym("sub-i12")))
+          ? xaBeA64PeepAdd12Cse(op, ins, r1, andM)
+          : null
+      );
       const swr = (
-        al_eq(op, sym("orr-bm"))
+        ((a12 === null) && al_eq(op, sym("orr-bm")))
           ? xaBeA64PeepFoldSwidthRange(ins, r1, al_vec_ref(cfg, 1n), al_vec_ref(cfg, 5n), copyM)
           : null
       );
       const csb = (
-        ((swr === null) && al_eq(op, sym("cset")) && pairp(r1))
+        ((a12 === null) && (swr === null) && al_eq(op, sym("cset")) && pairp(r1))
           ? xaBeA64PeepFoldCsetBitop(ins, head(r1), tail(r1), extM)
           : null
       );
       const csSame = (
-        al_bool((swr === null)) &&
+        al_bool((a12 === null)) &&
         (
-          al_bool((csb === null)) &&
+          al_bool((swr === null)) &&
           (
-            al_eq(op, sym("csel")) &&
-            (al_equal(nth(2n, ins), nth(3n, ins)) && al_bool((nth(1n, ins) < 29n)))
+            al_bool((csb === null)) &&
+            (
+              al_eq(op, sym("csel")) &&
+              (al_equal(nth(2n, ins), nth(3n, ins)) && al_bool((nth(1n, ins) < 29n)))
+            )
           )
         )
       );
       const idBin = (
-        al_bool((swr === null)) &&
+        al_bool((a12 === null)) &&
         (
-          al_bool((csb === null)) &&
+          al_bool((swr === null)) &&
           (
-            al_bool((!al_truthy(csSame))) &&
+            al_bool((csb === null)) &&
             (
+              al_bool((!al_truthy(csSame))) &&
               (
-                al_eq(op, sym("orr-r")) ||
-                (al_eq(op, sym("and-r")) || (al_eq(op, sym("eor-r")) || al_eq(op, sym("sub-r"))))
-              ) &&
-              (
-                al_equal(nth(2n, ins), nth(3n, ins)) &&
-                (al_bool((nth(1n, ins) < 29n)) && al_bool((nth(2n, ins) < 31n)))
+                (
+                  al_eq(op, sym("orr-r")) ||
+                  (al_eq(op, sym("and-r")) || (al_eq(op, sym("eor-r")) || al_eq(op, sym("sub-r"))))
+                ) &&
+                (
+                  al_equal(nth(2n, ins), nth(3n, ins)) &&
+                  (al_bool((nth(1n, ins) < 29n)) && al_bool((nth(2n, ins) < 31n)))
+                )
               )
             )
           )
         )
       );
       const retgt = (
-        ((!(swr === null)) ||
+        ((!(a12 === null)) ||
+          (!(swr === null)) ||
           (!(csb === null)) ||
           al_truthy(csSame) ||
           al_truthy(idBin) ||
@@ -3394,7 +3508,9 @@ function xaBeA64PeepRunR6G7(cfg, safeSlotMin, fpdEnv, copyM, andM, extM, kt, cmp
           ? null
           : xaBeA64PeepTryRetarget(ins, r1)
       );
-      if ((!(swr === null))) {
+      if ((!(a12 === null))) {
+        return xaBeA64PeepRunR6(tail(a12), cfg, safeSlotMin, fpdEnv, fpd1, copyM, andM, slotM, qslotM, extM, kt, cmpSig, mvclrP, edgeM, acc);
+      } else if ((!(swr === null))) {
         return xaBeA64PeepRunR6(swr, cfg, safeSlotMin, fpdEnv, fpd1, copyM, andM, slotM, qslotM, extM, kt, cmpSig, mvclrP, edgeM, acc);
       } else if ((!(csb === null))) {
         return xaBeA64PeepRunR6(cons(csb, tail(r1)), cfg, safeSlotMin, fpdEnv, fpd1, copyM, andM, slotM, qslotM, extM, kt, cmpSig, mvclrP, edgeM, acc);
@@ -3412,17 +3528,18 @@ function xaBeA64PeepRunR6G7(cfg, safeSlotMin, fpdEnv, copyM, andM, extM, kt, cmp
         const d = nth(1n, ins);
         const cm1 = (((d < 31n) && (!(copyM === null))) ? xaBeA64PeepAlDelCopy(d, copyM, null) : copyM);
         const am0 = (((d < 31n) && (!(andM === null))) ? xaBeA64PeepAlDelAnd(d, andM, null) : andM);
-        const am1 = (
-          (al_eq(op, sym("orr-r")) &&
-            (d < 31n) &&
-            (!(d === 29n)) &&
-            (nth(2n, ins) < 31n) &&
-            (nth(3n, ins) < 31n) &&
-            (!(nth(2n, ins) === d)) &&
-            (!(nth(3n, ins) === d)))
-            ? cons(cons(d, [nth(2n, ins), sym("orr-r"), nth(3n, ins)]), am0)
-            : am0
-        );
+        const am1 = ((al_eq(op, sym("orr-r")) &&
+          (d < 31n) &&
+          (!(d === 29n)) &&
+          (nth(2n, ins) < 31n) &&
+          (nth(3n, ins) < 31n) &&
+          (!(nth(2n, ins) === d)) &&
+          (!(nth(3n, ins) === d))) ? cons(cons(d, [nth(2n, ins), sym("orr-r"), nth(3n, ins)]), am0) : (((al_eq(op, sym("add-i12")) || al_eq(op, sym("sub-i12"))) &&
+          (d < 31n) &&
+          (!(d === 29n)) &&
+          (nth(2n, ins) < 31n) &&
+          (!(nth(2n, ins) === 29n)) &&
+          (!(nth(2n, ins) === d))) ? cons(cons(d, [nth(2n, ins), op, nth(3n, ins)]), am0) : am0));
         const fpRef = al_or(
           (
             al_truthy((() => {
@@ -3631,7 +3748,7 @@ function xaBeA64PeepAligned8LblP(lbl) {
           } else {
             return xaSetHas(
               lbl,
-              " rt_actor_lock rt_actor_buckets rt_arena_epoch_gen rt_cli_argc rt_cli_argv rt_cli_envp rt_conn_pend rt_cpend_next rt_const_frozen rt_cli_call_args rt_dead_thr_head rt_dead_thr_lock rt_ext_bytes_state rt_ext_bytes_reg_ptr rt_ext_bytes_default_reg rt_ffi_state_root rt_ffi_handle_next_gen rt_hs_next rt_hs_slots rt_hash_seed rt_has_sse42 rt_has_sha_ni rt_has_avx2_fma rt_jit_symtab rt_listen_fd rt_listen_port rt_mmap_tab rt_mon_fl_lock rt_mon_freelist rt_msg_slab_cnt rt_msg_slab_head rt_msg_slab_lock rt_mut_bytes_gen rt_main_stk_limit rt_media_hw_flags rt_multicore_active rt_node_id rt_nur_rsv_end rt_nur_rsv_base rt_next_local_id rt_opt_sbworker rt_perm_end rt_perm_ptr rt_proc_tab rt_peer_lock rt_perm_lock rt_pool_lock rt_proc_lock rt_pool_inited rt_pool_l0_gen rt_pool_l0_job rt_pool_l1_job rt_peer_buckets rt_pool_l0_done rt_pool_l0_lock rt_pool_l1_done rt_pool_l1_lock rt_pool_fut_head rt_pool_fut_lock rt_pool_fut_ring rt_pool_fut_tail rt_pool_nworkers rt_pool_wake_seq rt_pool_l0_scratch rt_pool_l1_helpers rt_proc_generation rt_pool_l0_inline_job rt_pool_l1_inline_job rt_remote_pend rt_rl_stdin_poison rt_shm_tab rt_sym_lock rt_semi_size rt_slab_pool rt_str_empty rt_sym_buckets rt_shm_generation rt_static_roots_end rt_static_roots_start rt_tcp_conn_cnt rt_uring_tab rt_ux_fd_lock rt_unix_fd_tab rt_user_cli_list rt_ux_fd_generation rt_val_t rt_val_empty_str rt_weak_swept rt_xf_blk_cnt rt_xf_blk_head rt_xf_blk_lock "
+              " rt_actor_lock rt_actor_buckets rt_arena_epoch_gen rt_cli_argc rt_cli_argv rt_cli_envp rt_conn_pend rt_cpend_next rt_const_frozen rt_cli_call_args rt_dead_thr_head rt_dead_thr_lock rt_ext_bytes_state rt_ext_bytes_reg_ptr rt_ext_bytes_default_reg rt_ffi_state_root rt_ffi_handle_next_gen rt_hs_next rt_hs_slots rt_hash_seed rt_has_fsgsbase rt_has_sse42 rt_has_sha_ni rt_has_avx2_fma rt_jit_symtab rt_lib_err_active rt_lib_init_errbuf rt_lib_init_owner rt_lib_init_state rt_lib_lifecycle_lock rt_lib_orphan_msgs rt_lib_pool_thr rt_lib_stopping rt_lib_tc_count rt_lib_tc_key rt_lib_thr_live rt_listen_fd rt_listen_port rt_mmap_tab rt_mon_fl_lock rt_mon_freelist rt_msg_slab_cnt rt_msg_slab_head rt_msg_slab_lock rt_mut_bytes_gen rt_main_stk_limit rt_media_hw_flags rt_multicore_active rt_node_id rt_nur_rsv_end rt_nur_rsv_base rt_next_local_id rt_opt_sbworker rt_perm_chunk_head rt_perm_end rt_perm_ptr rt_pool_stop rt_proc_tab rt_peer_lock rt_perm_lock rt_pool_lock rt_proc_lock rt_pool_inited rt_pool_l0_gen rt_pool_l0_job rt_pool_l1_job rt_peer_buckets rt_pool_l0_done rt_pool_l0_lock rt_pool_l1_done rt_pool_l1_lock rt_pool_fut_head rt_pool_fut_lock rt_pool_fut_ring rt_pool_fut_tail rt_pool_nworkers rt_pool_wake_seq rt_pool_l0_scratch rt_pool_l1_helpers rt_proc_generation rt_pool_l0_inline_job rt_pool_l1_inline_job rt_remote_pend rt_rl_stdin_poison rt_shm_tab rt_sym_lock rt_semi_size rt_slab_pool rt_str_empty rt_sym_buckets rt_shm_generation rt_static_roots_end rt_static_roots_start rt_tcp_conn_cnt rt_uring_tab rt_ux_fd_lock rt_unix_fd_tab rt_user_cli_list rt_ux_fd_generation rt_val_t rt_val_empty_str rt_weak_swept rt_xf_blk_cnt rt_xf_blk_head rt_xf_blk_lock "
             );
           }
         }
