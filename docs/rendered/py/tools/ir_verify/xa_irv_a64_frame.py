@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 99 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 101 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2538,4 +2538,51 @@ def xav_a64_gc_entry_fix_guards(blks, acc: XaiStrSet) -> XaiStrSet:
             return xav_a64_gc_entry_guards_loop(bm, pc, entry, {}, 16, acc)
         else:
             return acc
+
+# Save spilled `500+r` unsigned upper bounds into `7000+off` (`6000..6999`) across `x29` frame stores (`-1000 <= off < 0`).
+def xav_a64_sa_spoff_ub_store(op: str, ins: list[Any], so_in, so_out):
+    if (so_in is None):
+        return so_out
+    elif ((al_eq(op, sym("stur-x")) or al_eq(op, sym("str-x"))) and
+        al_equal(xav_i2(ins), 29) and
+        (xav_i3(ins) < 0) and
+        (xav_i3(ins) >= -1000) and
+        al_truthy(fixnump(xav_i1(ins))) and
+        (al_wrap((500 + xav_i1(ins))) in so_in)):
+        return map_put(({} if (so_out is None) else so_out), al_wrap((7000 + xav_i3(ins))), so_in.get(al_wrap((500 + xav_i1(ins)))))
+    elif (al_eq(op, sym("stp-off")) and
+        al_equal(xav_i3(ins), 29) and
+        al_truthy(fixnump(xav_i4(ins))) and
+        (xav_i4(ins) < 0) and
+        (xav_i4(ins) >= -125)):
+        o1 = al_wrap((8 * xav_i4(ins)))
+        o2 = al_wrap((o1 + 8))
+        r1 = xav_i1(ins)
+        r2 = xav_i2(ins)
+        s1 = (
+            map_put(({} if (so_out is None) else so_out), al_wrap((7000 + o1)), so_in.get(al_wrap((500 + r1))))
+            if (al_truthy(fixnump(r1)) and (al_wrap((500 + r1)) in so_in))
+            else so_out
+        )
+        if (al_truthy(fixnump(r2)) and (al_wrap((500 + r2)) in so_in)):
+            return map_put(({} if (s1 is None) else s1), al_wrap((7000 + o2)), so_in.get(al_wrap((500 + r2))))
+        else:
+            return s1
+    else:
+        return so_out
+
+# Record raw 1-byte unsigned load marker `550+d -> 1` (`0..255`, preserved only across `mov-rr`, cleared on any other op).
+def xav_a64_sa_step_u8idx(op: str, ins: list[Any], so_in, so_out):
+    d = xav_i1(ins)
+    if (not (al_truthy(fixnump(d)) and (d >= 0) and (d < 30))):
+        return so_out
+    elif (al_eq(op, sym("ldr-b")) or al_eq(op, sym("ldur-b")) or al_eq(op, sym("ldr-rb"))):
+        return map_put(({} if (so_out is None) else so_out), al_wrap((550 + d)), 1)
+    elif (al_eq(op, sym("mov-rr")) and
+        (not (so_in is None)) and
+        al_truthy(fixnump(xav_i2(ins))) and
+        (al_wrap((550 + xav_i2(ins))) in so_in)):
+        return map_put(({} if (so_out is None) else so_out), al_wrap((550 + d)), 1)
+    else:
+        return so_out
 

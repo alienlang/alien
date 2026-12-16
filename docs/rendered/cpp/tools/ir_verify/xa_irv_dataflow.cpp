@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 186 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 185 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -5747,6 +5747,12 @@ template <typename C> inline auto al_reverse(const C& xs) {
       return al_shl(int64_t{1}, al_fx_sub(int64_t{64}, immr));
     } else if ((imms >= immr) && (al_fx_sub(imms, immr) <= int64_t{30})) {
       return al_shl(int64_t{1}, al_fx_add(al_fx_sub(imms, immr), int64_t{1}));
+    } else if ((immr > int64_t{0}) &&
+      (immr < int64_t{64}) &&
+      (imms >= int64_t{0}) &&
+      (imms < immr) &&
+      (al_fx_add(al_fx_sub(int64_t{64}, immr), al_fx_add(imms, int64_t{1})) <= int64_t{31})) {
+      return al_fx_add(al_shl(al_fx_sub(al_shl(int64_t{1}, al_fx_add(imms, int64_t{1})), int64_t{1}), al_fx_sub(int64_t{64}, immr)), int64_t{1});
     } else if ((sub > int64_t{0}) &&
       (immr == al_fx_add(imms, int64_t{1})) &&
       (immr >= int64_t{34}) &&
@@ -6245,63 +6251,37 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
-/// True when every element of vector `v[i..n)` is a fixnum (`fixnump`).
+/// Collect `air-fn-map` from verified AIR-L module items `xs`.
 // local
-[[nodiscard]] bool xav_a64_fixvec_elems_ok_p(std::vector<AlVal> v, int64_t i, int64_t n) {
-  if (i >= n) {
-    return true;
-  } else if (!(al_truthy(fixnump(al_at(v, i))))) {
-    return false;
-  } else {
-    return xav_a64_fixvec_elems_ok_p(v, al_fx_add(i, int64_t{1}), n);
-  }
-}
-
-/// Collect `(values fixvec-data-names air-fn-map)` from verified AIR-L module items `xs`.
-// local
-[[nodiscard]] std::tuple<XaiStrSet, AlMap> xav_a64_lmod_fixvecs(auto xs, XaiStrSet fv, AlMap fmap) {
+[[nodiscard]] AlMap xav_a64_lmod_fmap(auto xs, AlMap fmap) {
   if (!al_is_pair(xs)) {
-    return std::make_tuple(fv, fmap);
+    return fmap;
   } else {
     const auto it = al_head(xs);
-    if (al_is_pair(it)) {
-      const auto tag = xav_air_id(al_head(it));
-      if (al_equal(tag, "data") &&
-        (xav_list_len(it) >= int64_t{4}) &&
-        al_equal(xav_air_id(al_nth(int64_t{2}, it)), "vec") &&
-        al_is_vec(al_nth(int64_t{3}, it)) &&
-        xav_a64_fixvec_elems_ok_p(
-          al_nth(int64_t{3}, it),
-          int64_t{0},
-          al_len(al_nth(int64_t{3}, it))
-        )) {
-        return xav_a64_lmod_fixvecs(
-          al_tail(xs),
-          al_put(fv, xav_air_id(al_nth(int64_t{1}, it)), true),
-          fmap
-        );
-      } else if (al_equal(tag, "func") && (xav_list_len(it) >= int64_t{5})) {
-        return xav_a64_lmod_fixvecs(
-          al_tail(xs),
-          fv,
-          al_put(fmap, xav_air_id(al_nth(int64_t{1}, it)), it)
-        );
-      } else {
-        return xav_a64_lmod_fixvecs(al_tail(xs), fv, fmap);
-      }
-    } else {
-      return xav_a64_lmod_fixvecs(al_tail(xs), fv, fmap);
-    }
+    return xav_a64_lmod_fmap(
+      al_tail(xs),
+      [&]() -> AlVal {
+        if (al_is_pair(it) &&
+          al_equal(xav_air_id(al_head(it)), "func") &&
+          (xav_list_len(it) >= int64_t{5})) {
+          return al_put(fmap, xav_air_id(al_nth(int64_t{1}, it)), it);
+        } else {
+          return fmap;
+        }
+      }()
+    );
   }
 }
 
-/// True when `insts` contains any `(adr-ldr-x _ "xq_*")` literal load.
+/// True when `insts` contains any `(adr-ldr-x/adr-lbl/adr-lbl-add _ "xq_*")` literal reference.
 // local
 [[nodiscard]] bool xav_a64_insts_has_xq_p(std::vector<AlVal> insts) {
   if (al_list_empty(insts)) {
     return false;
   } else if (al_is_pair(al_head(insts)) &&
-    al_eq(al_head(al_head(insts)), al_sym("adr-ldr-x")) &&
+    (al_eq(al_head(al_head(insts)), al_sym("adr-ldr-x")) ||
+      al_eq(al_head(al_head(insts)), al_sym("adr-lbl")) ||
+      al_eq(al_head(al_head(insts)), al_sym("adr-lbl-add"))) &&
     al_is_str(xav_i2(al_head(insts))) &&
     al_truthy(xav_amir_user_ns_p(xav_i2(al_head(insts)), "xq_"))) {
     return true;
@@ -6448,16 +6428,19 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
-/// Merge verified all-fixnum quote vector labels (bit 8 = `256`) into `lf` from `lmod` + `-v2` `imap` (no-op without `lmod`).
+/// Merge verified-immutable all-fixnum quote vector labels (bit 8 = `256`) into `lf` from `lmod` + `-v2` `imap`.
 [[nodiscard]] XaiStrIntMap xav_a64_gc_add_fixvecs(std::vector<AlVal> mir_fns, auto lmod, XaiStrIntMap lf) {
   if (al_is_null(lmod) || (!al_is_pair(lmod)) || (!al_is_pair(al_tail(lmod)))) {
     return lf;
   } else {
-    const auto [fv, fmap] = xav_a64_lmod_fixvecs(al_tail(al_tail(lmod)), AlMap{}, {});
-    if (al_len(fv) == int64_t{0}) {
+    const auto safe = xav_a64_csp_fix_vecs_gc(lmod, mir_fns);
+    if (al_len(safe) == int64_t{0}) {
       return lf;
     } else {
-      const auto found = xav_a64_fxv_loop(mir_fns, fv, fmap, AlMap{});
+      const auto fv1 = al_map_fold([=](XaiStrSet m, std::string k, [[maybe_unused]] auto _v) -> XaiStrSet {
+        return al_put(m, k, true);
+      }, AlMap{}, safe);
+      const auto found = xav_a64_fxv_loop(mir_fns, fv1, xav_a64_lmod_fmap(al_tail(al_tail(lmod)), {}), AlMap{});
       return al_map_fold([=](XaiStrIntMap m, std::string k, int64_t v) -> XaiStrIntMap {
         if (v == int64_t{256}) {
           return al_put(m, k, (al_map_get_or(m, k, int64_t{0}) | int64_t{256}));

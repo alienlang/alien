@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 156 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 205 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2392,7 +2392,7 @@ def xav_a64_csp_tokens(prep: list[Any], af, v: list[Any], cm: dict[Any, Any], sm
     nb = al_len(al_at(cfg, 0))
     facts = al_map_fold((lambda m, j, r: map_put(m, j, xav_a64_csp_call_fact(af, r))), {}, cm)
     eqv = xav_a64_csp_eqv(af, al)
-    gcs = xav_a64_csp_gc_names(eqv, af, al_at(prep, 7))
+    gcs = xav_a64_csp_gc_names(eqv, af, al_at(prep, 7), (al_at(prep, 8) if (al_len(prep) >= 9) else {}))
     consts = (xav_a64_csp_consts(af) if vecp(af) else {})
     cdm0 = xav_a64_csp_canon_defs((map_del(dm, -2) if (-2 in dm) else dm), eqv)
     cdm = (xav_a64_csp_dup_val_defs(af, v, ov, eqv, cdm0, 0, n) if vecp(af) else cdm0)
@@ -2544,13 +2544,272 @@ def xav_a64_csp_call_tag0(eqv: dict[Any, Any], dsts: list[Any], i: int, cm: int,
         )
         return xav_a64_csp_call_tag0(eqv, tail(dsts), al_wrap((i + 1)), cm, (map_put(m, xav_a64_csp_root(eqv, head(d), 16), sym("tag0")) if al_truthy(hit) else m))
 
+# Extract `(i K)` immediate integer from AIR operand `op`, or `-1` when not a non-negative `(i K)`.
+# local
+def xav_a64_csp_fv_imm(op) -> int:
+    if (pairp(op) and
+        al_equal(xav_a64_csp_head(op), "i") and
+        al_truthy(fixnump(nth(1, op))) and
+        (nth(1, op) >= 0)):
+        return nth(1, op)
+    else:
+        return -1
+
+# True when `lhs-r` equals `idx-r + delta` (directly when `delta == 0`, or via `l.add` of `(i delta)` in `defs`).
+# local
+def xav_a64_csp_fv_idx_match_p(lhs_r: str, idx_r: str, delta: int, eqv: dict[Any, Any], defs: dict[Any, Any]) -> bool:
+    if al_num_eq(delta, 0):
+        return al_equal(lhs_r, idx_r)
+    else:
+        pi = al_map_get_or(defs, lhs_r, None)
+        return (
+            (
+                (
+                    (
+                        lambda a0, a1:
+                            (
+                                (
+                                    symbolp(a0) and
+                                    (
+                                        al_equal(xav_a64_csp_root(eqv, str(a0), 16), idx_r) and
+                                        al_bool(al_num_eq(xav_a64_csp_fv_imm(a1), delta))
+                                    )
+                                ) or
+                                (
+                                    symbolp(a1) and
+                                    (
+                                        al_equal(xav_a64_csp_root(eqv, str(a1), 16), idx_r) and
+                                        al_bool(al_num_eq(xav_a64_csp_fv_imm(a0), delta))
+                                    )
+                                )
+                            )
+                    )(nth(0, nth(2, pi)), nth(1, nth(2, pi)))
+                    if al_num_eq(xav_list_len(nth(2, pi)), 2)
+                    else None
+                )
+                if al_equal(nth(1, pi), "l.add")
+                else None
+            )
+            if pairp(pi)
+            else None
+        )
+
+# Extract `(list vec-root lhs-root scale)` if `cond-r` is `(l.ult lhs (l.load i64 v 3) [<< 3])` for `v` in `fv-vars`, else nil.
+# local
+def xav_a64_csp_fv_guard(cond_r: str, eqv: dict[Any, Any], defs: dict[Any, Any], fv_vars: dict[Any, Any]) -> list[Any]:
+    pi = al_map_get_or(defs, cond_r, None)
+    if (not (pairp(pi) and
+        al_equal(nth(1, pi), "l.ult") and
+        al_num_eq(xav_list_len(nth(2, pi)), 2) and
+        symbolp(nth(0, nth(2, pi))) and
+        symbolp(nth(1, nth(2, pi))))):
+        return None
+    else:
+        lhs_r = xav_a64_csp_root(eqv, str(nth(0, nth(2, pi))), 16)
+        rhs_r = xav_a64_csp_root(eqv, str(nth(1, nth(2, pi))), 16)
+        rp = al_map_get_or(defs, rhs_r, None)
+        sh3 = (
+            pairp(rp) and
+            (
+                al_equal(nth(1, rp), "l.shl") and
+                (
+                    al_bool(al_num_eq(xav_list_len(nth(2, rp)), 2)) and
+                    (symbolp(nth(0, nth(2, rp))) and al_bool(al_num_eq(xav_a64_csp_fv_imm(nth(1, nth(2, rp))), 3)))
+                )
+            )
+        )
+        lp = (
+            al_map_get_or(defs, xav_a64_csp_root(eqv, str(nth(0, nth(2, rp))), 16), None)
+            if al_truthy(sh3)
+            else rp
+        )
+        if (pairp(lp) and
+            al_equal(nth(1, lp), "l.load") and
+            al_num_eq(xav_list_len(nth(2, lp)), 3) and
+            al_equal(nth(0, nth(2, lp)), [sym("type"), sym("i64")]) and
+            symbolp(nth(1, nth(2, lp))) and
+            al_num_eq(xav_a64_csp_fv_imm(nth(2, nth(2, lp))), 3)):
+            vr = xav_a64_csp_root(eqv, str(nth(1, nth(2, lp))), 16)
+            if (vr in fv_vars):
+                return [vr, lhs_r, (1 if al_truthy(sh3) else 8)]
+            else:
+                return None
+        else:
+            return None
+
+# Mark proven elements of immutable all-fixnum `(data NAME vec #(...))` literals (`rt_b_vec_ref`, in-bounds `l.load`,
+# and unique-pred `l.ult`-guarded 8-byte-aligned `l.loadx`) as `tag0` in `m`.
+# local
+def xav_a64_csp_fv_tag0(af: list[Any], eqv: dict[Any, Any], fix_vecs: dict[Any, Any], m: dict[Any, Any]) -> dict[Any, Any]:
+    if al_num_eq(al_len(fix_vecs), 0):
+        return m
+    else:
+        fv_vars = xav_list_fold(
+            (lambda acc, b: xav_list_fold(
+                (lambda m2, pi: (
+                    lambda ds, args:
+                        (
+                            (
+                                lambda dn:
+                                    (
+                                        map_put(m2, xav_a64_csp_root(eqv, head(head(ds)), 16), fix_vecs.get(dn))
+                                        if (dn in fix_vecs)
+                                        else m2
+                                    )
+                            )(xav_a64_csp_atom(nth(1, head(args))))
+                            if (al_equal(nth(1, pi), "h.const") and
+                                pairp(ds) and
+                                (tail(ds) is None) and
+                                pairp(head(ds)) and
+                                al_equal(tail(head(ds)), "val") and
+                                al_num_eq(xav_list_len(args), 1) and
+                                pairp(head(args)) and
+                                al_equal(xav_a64_csp_head(head(args)), "data") and
+                                al_num_eq(xav_list_len(head(args)), 2))
+                            else m2
+                        )
+                )(nth(0, pi), nth(2, pi))),
+                acc,
+                al_at(b, 3)
+            )),
+            {},
+            al_at(af, 1)
+        )
+        if al_num_eq(al_len(fv_vars), 0):
+            return m
+        else:
+            defs = xav_list_fold(
+                (lambda acc, b: xav_list_fold(
+                    (lambda m2, pi: (
+                        lambda ds:
+                            (
+                                map_put(m2, head(head(ds)), pi)
+                                if (pairp(ds) and
+                                    (tail(ds) is None) and
+                                    pairp(head(ds)) and
+                                    al_equal(xav_a64_csp_root(eqv, head(head(ds)), 16), head(head(ds))))
+                                else m2
+                            )
+                    )(nth(0, pi))),
+                    acc,
+                    al_at(b, 3)
+                )),
+                {},
+                al_at(af, 1)
+            )
+            pcnt = xav_list_fold(
+                (lambda acc, b: xav_list_fold(
+                    (lambda m2, e: map_put(m2, head(e), al_wrap((al_map_get_or(m2, head(e), 0) + 1)))),
+                    acc,
+                    al_at(al_at(af, 7), al_at(b, 0))
+                )),
+                {},
+                al_at(af, 1)
+            )
+            tbr = xav_list_fold(
+                (lambda acc, b: (
+                    lambda term, es:
+                        (
+                            map_put(acc, head(nth(0, es)), xav_a64_csp_root(eqv, str(nth(0, nth(2, term))), 16))
+                            if (pairp(term) and
+                                al_equal(nth(1, term), "br") and
+                                al_num_eq(xav_list_len(es), 2) and
+                                pairp(nth(2, term)) and
+                                symbolp(nth(0, nth(2, term))) and
+                                (not al_num_eq(head(nth(0, es)), head(nth(1, es)))))
+                            else acc
+                        )
+                )(al_at(b, 4), al_at(al_at(af, 7), al_at(b, 0)))),
+                {},
+                al_at(af, 1)
+            )
+            return xav_list_fold(
+                (lambda acc, b: (
+                    lambda bid:
+                        (
+                            lambda gd:
+                                xav_list_fold(
+                                    (lambda m2, pi: (
+                                        lambda ds, op, args:
+                                            (
+                                                m2
+                                                if (not (pairp(ds) and (tail(ds) is None) and pairp(head(ds)) and al_equal(tail(head(ds)), "val")))
+                                                else (
+                                                    lambda dr:
+                                                        (map_put(m2, dr, sym("tag0")) if (al_equal(op, "call.rt") and
+                                                            al_equal(xav_a64_csp_callee(args), "rt_b_vec_ref") and
+                                                            al_num_eq(xav_list_len(args), 3) and
+                                                            symbolp(nth(1, args)) and
+                                                            (xav_a64_csp_root(eqv, str(nth(1, args)), 16) in fv_vars)) else ((
+                                                            lambda vr:
+                                                                (
+                                                                    lambda off:
+                                                                        (
+                                                                            map_put(m2, dr, sym("tag0"))
+                                                                            if ((vr in fv_vars) and
+                                                                                (off >= 11) and
+                                                                                al_num_eq((al_wrap((off - 11)) & 7), 0) and
+                                                                                ((al_wrap((off - 11)) >> 3) < fv_vars.get(vr)))
+                                                                            else m2
+                                                                        )
+                                                                )(xav_a64_csp_fv_imm(nth(2, args)))
+                                                        )(xav_a64_csp_root(eqv, str(nth(1, args)), 16)) if (al_equal(op, "l.load") and
+                                                            al_num_eq(xav_list_len(args), 3) and
+                                                            al_equal(nth(0, args), [sym("type"), sym("val")]) and
+                                                            symbolp(nth(1, args))) else ((
+                                                            lambda vr:
+                                                                (
+                                                                    lambda ir:
+                                                                        (
+                                                                            lambda sc:
+                                                                                (
+                                                                                    lambda off:
+                                                                                        (
+                                                                                            lambda dlt:
+                                                                                                (
+                                                                                                    map_put(m2, dr, sym("tag0"))
+                                                                                                    if (al_equal(vr, nth(0, gd)) and
+                                                                                                        al_num_eq(sc, nth(2, gd)) and
+                                                                                                        (off >= 11) and
+                                                                                                        al_num_eq((al_wrap((off - 11)) & 7), 0) and
+                                                                                                        (al_num_eq(sc, 8) or al_eq(al_map_get_or(m2, ir, None), sym("tag0"))) and
+                                                                                                        al_truthy(xav_a64_csp_fv_idx_match_p(nth(1, gd), ir, dlt, eqv, defs)))
+                                                                                                    else m2
+                                                                                                )
+                                                                                        )((al_wrap((off - 11)) if al_num_eq(sc, 1) else (al_wrap((off - 11)) >> 3)))
+                                                                                )(xav_a64_csp_fv_imm(nth(4, args)))
+                                                                        )(xav_a64_csp_fv_imm(nth(3, args)))
+                                                                )(xav_a64_csp_root(eqv, str(nth(2, args)), 16))
+                                                        )(xav_a64_csp_root(eqv, str(nth(1, args)), 16)) if (al_equal(op, "l.loadx") and
+                                                            pairp(gd) and
+                                                            al_num_eq(xav_list_len(args), 5) and
+                                                            al_equal(nth(0, args), [sym("type"), sym("val")]) and
+                                                            symbolp(nth(1, args)) and
+                                                            symbolp(nth(2, args))) else m2)))
+                                                )(xav_a64_csp_root(eqv, head(head(ds)), 16))
+                                            )
+                                    )(nth(0, pi), nth(1, pi), nth(2, pi))),
+                                    acc,
+                                    al_at(b, 3)
+                                )
+                        )((
+                                xav_a64_csp_fv_guard(tbr.get(bid), eqv, defs, fv_vars)
+                                if ((bid > 0) and al_num_eq(al_map_get_or(pcnt, bid, 0), 1) and (bid in tbr))
+                                else None
+                            ))
+                )(al_at(b, 0))),
+                m,
+                al_at(af, 1)
+            )
+
 # GC-safe value names of xav-a64-csp-gc-safe-p: the `val` identity-class roots (xav-a64-csp-val-roots), every `b1`
 # value (0, or 1: a tag-1 word into page 0, outside every heap; mapped to `b1`) and the root of every class holding an
-# `l.fix.word` of a tag-0 word, a verified-GFP fixnum call result (`air-fix`), or a declared fixnum (xav-a64-csp-fix-names).
+# `l.fix.word` of a tag-0 word, a verified-GFP fixnum call result (`air-fix`), a proven fixnum-vector element, or a
+# declared fixnum (xav-a64-csp-fix-names).
 # local
-def xav_a64_csp_gc_names(eqv: dict[Any, Any], af, air_fix: dict[Any, Any]) -> dict[Any, Any]:
+def xav_a64_csp_gc_names(eqv: dict[Any, Any], af, air_fix: dict[Any, Any], fix_vecs: dict[Any, Any]) -> dict[Any, Any]:
     if vecp(af):
-        return xav_a64_csp_tag0_prop(
+        m0 = xav_a64_csp_tag0_prop(
             af,
             eqv,
             xav_a64_csp_entry_fix_names(
@@ -2581,6 +2840,11 @@ def xav_a64_csp_gc_names(eqv: dict[Any, Any], af, air_fix: dict[Any, Any]) -> di
             ),
             3
         )
+        m1 = xav_a64_csp_fv_tag0(af, eqv, fix_vecs, m0)
+        if al_eq(m1, m0):
+            return m0
+        else:
+            return xav_a64_csp_tag0_prop(af, eqv, m1, 2)
     else:
         return {}
 
@@ -2723,11 +2987,1081 @@ def xav_a64_csp_bstarts(af: list[Any], hm: dict[Any, Any]) -> dict[Any, Any]:
         al_at(af, 1)
     )
 
-# Check one verified AArch64 MIR entry `fent` (instruction vector `imap`, liveness CFG `cfg` or nil) against the cold
-# safepoint rules under the prepared dump module `lmod` (xav-a64-csp-prep): (values ok msg). A `-v2` dump rejects an
-# entry without its 7th evidence element before this shard runs, and a `-v1` dump reaches it only with `--legacy-dump`.
+# True when `op` is any AArch64 FP/SIMD store opcode (fixed-offset, pair, or register-indexed).
+# local
+def xav_a64_xq_fp_st_p(op) -> bool:
+    return al_or(
+        xav_a64_fp_store_op_p(op),
+        lambda: (al_eq(op, sym("str-rd")) or (al_eq(op, sym("str-rs")) or al_eq(op, sym("str-rq"))))
+    )
+
+# Collect all jump-table target labels across every `(tbl-lbl tgt ...)` entry in `jtbls`.
+# local
+def xav_a64_jtbl_all_lbls(jtbls: list[Any]) -> list[Any]:
+    return xav_list_fold(
+        (lambda a, jt: (append(a, tail(jt)) if (pairp(jt) and pairp(tail(jt))) else a)),
+        None,
+        jtbls
+    )
+
+# Decode any AArch64 load instruction into `(values is-ld is-fp r1 r2 base lo hi)` (`lo > hi` for indexed/atomic loads).
+# local
+def xav_a64_xq_load_info(ins: list[Any]) -> tuple[bool, bool, int, int, int, int, int]:
+    op = head(ins)
+    __xar_case_k = op
+    if al_equal(__xar_case_k, sym("ldur-x")) or al_equal(__xar_case_k, sym("ldr-x")):
+        o = xav_i3(ins)
+        return (True, None, xav_i1(ins), -1, xav_i2(ins), o, al_wrap((o + 8)))
+    elif al_equal(__xar_case_k, sym("ldur-w")) or al_equal(__xar_case_k, sym("ldr-w")) or al_equal(__xar_case_k, sym("ldursw-x")) or al_equal(__xar_case_k, sym("ldrsw-x")):
+        o = xav_i3(ins)
+        return (True, None, xav_i1(ins), -1, xav_i2(ins), o, al_wrap((o + 4)))
+    elif al_equal(__xar_case_k, sym("ldur-h")) or al_equal(__xar_case_k, sym("ldr-h")) or al_equal(__xar_case_k, sym("ldursh-x")) or al_equal(__xar_case_k, sym("ldrsh-x")):
+        o = xav_i3(ins)
+        return (True, None, xav_i1(ins), -1, xav_i2(ins), o, al_wrap((o + 2)))
+    elif al_equal(__xar_case_k, sym("ldur-b")) or al_equal(__xar_case_k, sym("ldr-b")) or al_equal(__xar_case_k, sym("ldursb-x")) or al_equal(__xar_case_k, sym("ldrsb-x")):
+        o = xav_i3(ins)
+        return (True, None, xav_i1(ins), -1, xav_i2(ins), o, al_wrap((o + 1)))
+    elif al_equal(__xar_case_k, sym("ldp-off")) or al_equal(__xar_case_k, sym("ldp-post")):
+        o = al_wrap((8 * xav_i4(ins)))
+        return (True, None, xav_i1(ins), xav_i2(ins), xav_i3(ins), o, al_wrap((o + 16)))
+    elif al_equal(__xar_case_k, sym("ldur-d")) or al_equal(__xar_case_k, sym("ldr-d")):
+        o = xav_i3(ins)
+        return (True, True, xav_i1(ins), -1, xav_i2(ins), o, al_wrap((o + 8)))
+    elif al_equal(__xar_case_k, sym("ldur-s")) or al_equal(__xar_case_k, sym("ldr-s")):
+        o = xav_i3(ins)
+        return (True, True, xav_i1(ins), -1, xav_i2(ins), o, al_wrap((o + 4)))
+    elif al_equal(__xar_case_k, sym("ldur-q")) or al_equal(__xar_case_k, sym("ldr-q")):
+        o = xav_i3(ins)
+        return (True, True, xav_i1(ins), -1, xav_i2(ins), o, al_wrap((o + 16)))
+    elif al_equal(__xar_case_k, sym("ldp-d-off")):
+        o = al_wrap((8 * xav_i4(ins)))
+        return (True, True, xav_i1(ins), xav_i2(ins), xav_i3(ins), o, al_wrap((o + 16)))
+    elif al_equal(__xar_case_k, sym("ldp-q-off")):
+        o = al_wrap((16 * xav_i4(ins)))
+        return (True, True, xav_i1(ins), xav_i2(ins), xav_i3(ins), o, al_wrap((o + 32)))
+    elif al_equal(__xar_case_k, sym("ldr-rx")) or al_equal(__xar_case_k, sym("ldr-rw")) or al_equal(__xar_case_k, sym("ldrsw-rx")) or al_equal(__xar_case_k, sym("ldr-rh")) or al_equal(__xar_case_k, sym("ldrsh-rx")) or al_equal(__xar_case_k, sym("ldr-rb")) or al_equal(__xar_case_k, sym("ldrsb-rx")) or al_equal(__xar_case_k, sym("ldar-x")) or al_equal(__xar_case_k, sym("ldar-w")) or al_equal(__xar_case_k, sym("ldar-h")) or al_equal(__xar_case_k, sym("ldar-b")) or al_equal(__xar_case_k, sym("ldaxr-x")) or al_equal(__xar_case_k, sym("ldaxr-w")) or al_equal(__xar_case_k, sym("ldaxr-h")) or al_equal(__xar_case_k, sym("ldaxr-b")):
+        return (True, None, xav_i1(ins), -1, xav_i2(ins), 1, 0)
+    elif al_equal(__xar_case_k, sym("ldr-rd")) or al_equal(__xar_case_k, sym("ldr-rs")) or al_equal(__xar_case_k, sym("ldr-rq")):
+        return (True, True, xav_i1(ins), -1, xav_i2(ins), 1, 0)
+    else:
+        return (None, None, -1, -1, -1, 0, 0)
+
+# True when `ins` explicitly zeroes its GPR destination (`sub-r`/`eor-r` with identical sources).
+# local
+def xav_a64_xq_zero_g_p(ins: list[Any]) -> bool:
+    op = head(ins)
+    return ((al_eq(op, sym("sub-r")) or al_eq(op, sym("eor-r"))) and al_equal(xav_i2(ins), xav_i3(ins)))
+
+# True when `ins` explicitly zeroes its FP/SIMD destination (`v-eor` with identical sources).
+# local
+def xav_a64_xq_zero_f_p(ins: list[Any]) -> bool:
+    return (
+        (
+            al_equal(xav_i2(ins), xav_i3(ins))
+            if al_num_eq(xav_list_len(ins), 4)
+            else al_equal(xav_i3(ins), xav_i4(ins))
+        )
+        if al_eq(head(ins), sym("v-eor"))
+        else None
+    )
+
+# True when `vrm` reads `x29`, `sp`, or any GPR currently tracked in frame-alias map `fa`.
+# local
+def xav_a64_xq_fa_reads_p(vrm: int, fa: dict[Any, Any]) -> bool:
+    return (
+        True
+        if (not al_num_eq((vrm & 2684354560), 0))
+        else al_map_fold((lambda a, k, _v: (a if al_truthy(a) else al_bool((not al_num_eq((vrm & xav_bit(k)), 0))))), None, fa)
+    )
+
+# Set or delete every GPR `r .. 28` in `fa` whose bit appears in `gwm` (`unk` writes `99999900`, else deletes).
+# local
+def xav_a64_xq_fa_wmask(fa: dict[Any, Any], gwm: int, r: int, unk: bool) -> dict[Any, Any]:
+    if (al_num_eq(gwm, 0) or (r >= 29)):
+        return fa
+    elif (not al_num_eq((gwm & xav_bit(r)), 0)):
+        return xav_a64_xq_fa_wmask((map_put(fa, r, 99999900) if al_truthy(unk) else (map_del(fa, r) if (r in fa) else fa)), gwm, al_wrap((r + 1)), unk)
+    else:
+        return xav_a64_xq_fa_wmask(fa, gwm, al_wrap((r + 1)), unk)
+
+# Advance frame-alias map `fa` (`gpr -> exact x29 offset`, or `99999900` for unknown frame/sp alias) across `ins`.
+# local
+def xav_a64_xq_step_fa(ins: list[Any], fa: dict[Any, Any]) -> dict[Any, Any]:
+    op = head(ins)
+    if (al_eq(op, sym("bl")) or al_eq(op, sym("blr"))):
+        return al_map_fold((lambda m, k, v: (m if (k < 19) else map_put(m, k, v))), {}, fa)
+    elif (al_eq(op, sym("mov-rr")) and
+        al_truthy(fixnump(xav_i1(ins))) and
+        (xav_i1(ins) >= 0) and
+        (xav_i1(ins) < 29)):
+        rd = xav_i1(ins)
+        rs = xav_i2(ins)
+        if al_equal(rs, 29):
+            return map_put(fa, rd, 0)
+        elif al_equal(rs, 31):
+            return map_put(fa, rd, 99999900)
+        elif (al_truthy(fixnump(rs)) and (rs in fa)):
+            return map_put(fa, rd, fa.get(rs))
+        elif (rd in fa):
+            return map_del(fa, rd)
+        else:
+            return fa
+    elif (al_truthy((lambda __xar_k: (True if al_equal(__xar_k, sym("add-i")) or al_equal(__xar_k, sym("sub-i")) or al_equal(__xar_k, sym("add-i12")) or al_equal(__xar_k, sym("sub-i12")) else None))(op)) and
+        al_truthy(fixnump(xav_i1(ins))) and
+        (xav_i1(ins) >= 0) and
+        (xav_i1(ins) < 29) and
+        al_truthy(fixnump(xav_i3(ins)))):
+        rd = xav_i1(ins)
+        rs = xav_i2(ins)
+        raw = (
+            al_wrap((xav_i3(ins) << 12))
+            if (al_eq(op, sym("add-i12")) or al_eq(op, sym("sub-i12")))
+            else xav_i3(ins)
+        )
+        d = (al_wrap((0 - raw)) if (al_eq(op, sym("sub-i")) or al_eq(op, sym("sub-i12"))) else raw)
+        if al_equal(rs, 29):
+            return map_put(fa, rd, d)
+        elif al_equal(rs, 31):
+            return map_put(fa, rd, 99999900)
+        elif (al_truthy(fixnump(rs)) and (rs in fa)):
+            ov = fa.get(rs)
+            return map_put(fa, rd, (99999900 if al_num_eq(ov, 99999900) else al_wrap((ov + d))))
+        elif (rd in fa):
+            return map_del(fa, rd)
+        else:
+            return fa
+    else:
+        gwm = xav_a64_gpr_write_mask(ins)
+        if al_num_eq(gwm, 0):
+            return fa
+        else:
+            return xav_a64_xq_fa_wmask(fa, gwm, 0, xav_a64_xq_fa_reads_p(xav_a64_gpr_val_read_mask(ins), fa))
+
+# Monotone height-2 join of two frame-alias maps (`absent < exact-off < 99999900`), returning `(values changed? merged)`.
+# local
+def xav_a64_xq_fa_join(a: dict[Any, Any], b: dict[Any, Any]) -> tuple[bool, dict[Any, Any]]:
+    st = al_map_fold((lambda acc, k, v: (
+        lambda m:
+            (cons(map_put(m, k, v), True) if (not (k in m)) else (acc if al_num_eq(m.get(k), v) else (acc if al_num_eq(m.get(k), 99999900) else cons(map_put(m, k, 99999900), True))))
+    )(head(acc))), cons(a, None), b)
+    return (tail(st), head(st))
+
+# True when `imap[i..n)` loads or addresses any static quote symbol (`xq_*`).
+# local
+def xav_a64_xq_has_p(imap: list[Any], i: int, n: int) -> bool:
+    if (i >= n):
+        return None
+    else:
+        ins = al_at(imap, i)
+        op = head(ins)
+        if ((al_eq(op, sym("adr-ldr-x")) or al_eq(op, sym("adr-lbl")) or al_eq(op, sym("adr-lbl-add"))) and
+            stringp(xav_i2(ins)) and
+            al_truthy(xav_amir_user_ns_p(xav_i2(ins), "xq_"))):
+            return True
+        else:
+            return xav_a64_xq_has_p(imap, al_wrap((i + 1)), n)
+
+# Set or clear bit `r` (`0..29`) in static-quote GPR bitmask `g`.
+# local
+def xav_a64_xq_bset(g: int, r, on: bool) -> int:
+    if (not (al_truthy(fixnump(r)) and (r >= 0) and (r < 30))):
+        return g
+    elif al_truthy(on):
+        return (g | xav_bit(r))
+    else:
+        return (g & (xav_bit(r) ^ -1))
+
+# True when GPR `r` (`0..29`) is marked as holding an immutable `xq_*` pointer in `g`.
+# local
+def xav_a64_xq_bit_p(g: int, r) -> bool:
+    return (
+        (al_bool((r >= 0)) and (al_bool((r < 30)) and al_bool((not al_num_eq((g & xav_bit(r)), 0)))))
+        if al_truthy(fixnump(r))
+        else None
+    )
+
+# Set or clear bit `r` (`0..31`) in FP static-quote bitmask `f`.
+# local
+def xav_a64_xq_fset(f: int, r, on: bool) -> int:
+    if (not (al_truthy(fixnump(r)) and (r >= 0) and (r < 32))):
+        return f
+    elif al_truthy(on):
+        return (f | xav_bit(r))
+    else:
+        return (f & (xav_bit(r) ^ -1))
+
+# True when FP register `r` (`0..31`) is marked as holding an immutable `xq_*` pointer in `f`.
+# local
+def xav_a64_xq_fbit_p(f: int, r) -> bool:
+    return (
+        (al_bool((r >= 0)) and (al_bool((r < 32)) and al_bool((not al_num_eq((f & xav_bit(r)), 0)))))
+        if al_truthy(fixnump(r))
+        else None
+    )
+
+# Map `x29`/`x28`/`sp` base register to disjoint bucket band offset (`-1` for other bases).
+# local
+def xav_a64_xq_band(base: int) -> int:
+    if al_num_eq(base, 29):
+        return 0
+    elif al_num_eq(base, 28):
+        return 10000000
+    elif al_num_eq(base, 31):
+        return 20000000
+    else:
+        return -1
+
+# Map `x29`/`x28`/`sp` base register to its sticky wildcard taint key.
+# local
+def xav_a64_xq_sticky(base: int) -> int:
+    if al_num_eq(base, 29):
+        return 99999901
+    elif al_num_eq(base, 28):
+        return 99999902
+    elif al_num_eq(base, 31):
+        return 99999903
+    else:
+        return 0
+
+# Mark or fully-clear 8-byte aligned buckets in `s` overlapping `[lo, hi)` under band `adj`.
+# local
+def xav_a64_xq_bkt_put(s: dict[Any, Any], adj: int, lo: int, hi: int, bkt: int, end: int, on: bool) -> dict[Any, Any]:
+    if (bkt > end):
+        return s
+    else:
+        k = al_wrap((adj + bkt))
+        s1 = (map_put(s, k, True) if al_truthy(on) else (map_del(s, k) if ((lo <= bkt) and (hi >= al_wrap((bkt + 8))) and (k in s)) else s))
+        return xav_a64_xq_bkt_put(s1, adj, lo, hi, al_wrap((bkt + 8)), end, on)
+
+# True when any key in `s` falls in the band of `base` (`29`, `28`, or `31`) or its sticky wildcard.
+# local
+def xav_a64_xq_band_any_p(s: dict[Any, Any], base: int) -> bool:
+    st = xav_a64_xq_sticky(base)
+    lo = al_wrap((xav_a64_xq_band(base) - 1000000))
+    hi = al_wrap((xav_a64_xq_band(base) + 1000000))
+    return (
+        True
+        if (st in s)
+        else al_map_fold((lambda a, k, _v: (a if al_truthy(a) else (al_bool((k >= lo)) and al_bool((k < hi))))), None, s)
+    )
+
+# True when reading `[lo, hi)` (`lo > hi` for wildcard offset) from `base` (`29`/`28`/`31`) hits any tainted slot in `s`.
+# local
+def xav_a64_xq_bkt_hit_p(s: dict[Any, Any], base: int, lo: int, hi: int) -> bool:
+    adj = xav_a64_xq_band(base)
+    st = xav_a64_xq_sticky(base)
+    if ((adj < 0) or al_num_eq(al_len(s), 0)):
+        return None
+    elif (st in s):
+        return True
+    elif (lo > hi):
+        return xav_a64_xq_band_any_p(s, base)
+    else:
+        return xav_a64_xq_bkt_scan_p(s, adj, (lo & -8), (al_wrap((hi - 1)) & -8))
+
+# Loop checking buckets `bkt..end` (step 8) in `s` under band `adj`.
+# local
+def xav_a64_xq_bkt_scan_p(s: dict[Any, Any], adj: int, bkt: int, end: int) -> bool:
+    if (bkt > end):
+        return None
+    elif (al_wrap((adj + bkt)) in s):
+        return True
+    else:
+        return xav_a64_xq_bkt_scan_p(s, adj, al_wrap((bkt + 8)), end)
+
+# Update spilled `x29`/`x28`/`sp` static-quote slot set `s` across `ins` (preserving partial overwrites, exact `x29` aliases, and `sp` shifts).
+# local
+def xav_a64_xq_step_stk(ins: list[Any], g: int, f: int, fa: dict[Any, Any], s: dict[Any, Any]) -> dict[Any, Any]:
+    op = head(ins)
+    sp_mv = (
+        True
+        if al_eq(op, sym("stp-pre"))
+        else (
+            True
+            if al_eq(op, sym("ldp-post"))
+            else (
+                al_equal(xav_i1(ins), 31)
+                if al_truthy((lambda __xar_k: (True if al_equal(__xar_k, sym("add-i")) or al_equal(__xar_k, sym("sub-i")) or al_equal(__xar_k, sym("add-i12")) or al_equal(__xar_k, sym("sub-i12")) else None))(op))
+                else None
+            )
+        )
+    )
+    s0 = (
+        map_put(s, 99999903, True)
+        if (al_truthy(sp_mv) and al_truthy(xav_a64_xq_band_any_p(s, 31)))
+        else s
+    )
+    fp_st = xav_a64_xq_fp_st_p(op)
+    db = xav_a64_dyn_store_base(ins)
+    if (db >= 0):
+        vt = (
+            xav_a64_xq_fbit_p(f, xav_i1(ins))
+            if al_truthy(fp_st)
+            else al_bool((not al_num_eq((g & xav_a64_gpr_val_read_mask(ins)), 0)))
+        )
+        if (not al_truthy(vt)):
+            return s0
+        elif al_num_eq(db, 28):
+            return map_put(s0, 99999902, True)
+        elif al_num_eq(db, 31):
+            return map_put(s0, 99999903, True)
+        elif (al_num_eq(db, 29) or (db in fa)):
+            return map_put(map_put(s0, 99999901, True), 99999903, True)
+        else:
+            return s0
+    else:
+        is_st, base, lo, hi = xav_a64_store_span(ins)
+        if (not al_truthy(is_st)):
+            return s0
+        else:
+            adj0 = xav_a64_xq_band(base)
+            has_fa = (al_bool((adj0 < 0)) and al_bool((base in fa)))
+            fa_off = (fa.get(base) if al_truthy(has_fa) else 99999900)
+            adj = (0 if (al_truthy(has_fa) and (not al_num_eq(fa_off, 99999900))) else adj0)
+            lo1 = (al_wrap((lo + fa_off)) if (al_truthy(has_fa) and (not al_num_eq(fa_off, 99999900))) else lo)
+            hi1 = (al_wrap((hi + fa_off)) if (al_truthy(has_fa) and (not al_num_eq(fa_off, 99999900))) else hi)
+            is_pair = (
+                al_eq(op, sym("stp-off")) or
+                (al_eq(op, sym("stp-d-off")) or (al_eq(op, sym("stp-q-off")) or al_eq(op, sym("stp-pre"))))
+            )
+            h1 = (xav_a64_xq_fbit_p(f, xav_i1(ins)) if al_truthy(fp_st) else (xav_a64_xq_bit_p(g, xav_i1(ins)) if al_truthy(is_pair) else al_bool((not al_num_eq((g & xav_a64_gpr_val_read_mask(ins)), 0)))))
+            h2 = (None if (not al_truthy(is_pair)) else (xav_a64_xq_fbit_p(f, xav_i2(ins)) if al_truthy(fp_st) else xav_a64_xq_bit_p(g, xav_i2(ins))))
+            if (adj >= 0):
+                if (al_num_eq(adj, 0) and ((lo1 < -900000) or (hi1 >= 900000))):
+                    if (al_truthy(h1) or al_truthy(h2)):
+                        return map_put(s0, 99999901, True)
+                    else:
+                        return s0
+                elif al_truthy(is_pair):
+                    w = (16 if al_eq(op, sym("stp-q-off")) else 8)
+                    m = al_wrap((lo1 + w))
+                    s1 = xav_a64_xq_bkt_put(s0, adj, lo1, m, (lo1 & -8), (al_wrap((m - 1)) & -8), h1)
+                    return xav_a64_xq_bkt_put(s1, adj, m, hi1, (m & -8), (al_wrap((hi1 - 1)) & -8), h2)
+                else:
+                    return xav_a64_xq_bkt_put(s0, adj, lo1, hi1, (lo1 & -8), (al_wrap((hi1 - 1)) & -8), h1)
+            elif ((al_truthy(h1) or al_truthy(h2)) and al_truthy(has_fa)):
+                return map_put(map_put(s0, 99999901, True), 99999903, True)
+            else:
+                return s0
+
+# Check one instruction `ins` at `idx` for stores through `xq_*` pointers and advance `(values err g' f' fa' s')`.
+# local
+def xav_a64_xq_step_inst(ins: list[Any], g: int, f: int, fa: dict[Any, Any], s: dict[Any, Any], fn_name: str, idx: int) -> tuple[str | None, int, int, dict[Any, Any], dict[Any, Any]]:
+    db = xav_a64_dyn_store_base(ins)
+    di = xav_a64_dyn_index(ins)
+    if ((db >= 0) and al_truthy(xav_a64_xq_bit_p(g, db))):
+        return ((fn_name + "@" + str(idx) + ": forbidden store through immutable static quote pointer x" + str(db)), g, f, fa, s)
+    elif ((db >= 0) and (di >= 0) and al_truthy(xav_a64_xq_bit_p(g, di))):
+        return ((fn_name + "@" + str(idx) + ": forbidden store through immutable static quote pointer x" + str(di)), g, f, fa, s)
+    else:
+        is_st, base, _lo, _hi = xav_a64_store_span(ins)
+        if (al_truthy(is_st) and al_truthy(xav_a64_xq_bit_p(g, base))):
+            return ((fn_name + "@" + str(idx) + ": forbidden store through immutable static quote pointer x" + str(base)), g, f, fa, s)
+        else:
+            op = head(ins)
+            s1 = xav_a64_xq_step_stk(ins, g, f, fa, s)
+            fa1 = xav_a64_xq_step_fa(ins, fa)
+            if (al_eq(op, sym("adr-ldr-x")) or al_eq(op, sym("adr-lbl")) or al_eq(op, sym("adr-lbl-add"))):
+                return (None, xav_a64_xq_bset(g, xav_i1(ins), (xav_amir_user_ns_p(xav_i2(ins), "xq_") if stringp(xav_i2(ins)) else None)), f, fa1, s1)
+            elif (al_eq(op, sym("bl")) or al_eq(op, sym("blr"))):
+                return (None, (g & (524287 ^ -1)), (f & 65280), fa1, s1)
+            else:
+                is_ld, is_fp, r1, r2, lb, lo, hi = xav_a64_xq_load_info(ins)
+                if al_truthy(is_ld):
+                    w = (16 if al_eq(op, sym("ldp-q-off")) else 8)
+                    has_fa = (al_bool((xav_a64_xq_band(lb) < 0)) and al_bool((lb in fa)))
+                    fa_off = (fa.get(lb) if al_truthy(has_fa) else 99999900)
+                    fa_ex = (
+                        (al_bool((not al_num_eq(fa_off, 99999900))) and al_bool((lo <= hi)))
+                        if al_truthy(has_fa)
+                        else None
+                    )
+                    eb = (29 if al_truthy(fa_ex) else lb)
+                    elo = (al_wrap((lo + fa_off)) if al_truthy(fa_ex) else lo)
+                    ehi = (al_wrap((hi + fa_off)) if al_truthy(fa_ex) else hi)
+                    fa_unk = (
+                        (
+                            al_or(xav_a64_xq_band_any_p(s, 29), lambda: xav_a64_xq_band_any_p(s, 31))
+                            if al_truthy((
+                                True
+                                if al_num_eq(lb, 31)
+                                else (has_fa if al_truthy(has_fa) else (al_bool((di >= 0)) and al_bool((di in fa))))
+                            ))
+                            else None
+                        )
+                        if (not al_truthy(fa_ex))
+                        else None
+                    )
+                    h1 = (
+                        fa_unk
+                        if al_truthy(fa_unk)
+                        else al_or(
+                            (xav_a64_xq_band_any_p(s, 31) if al_num_eq(eb, 29) else None),
+                            lambda: (
+                                xav_a64_xq_bkt_hit_p(s, eb, elo, al_wrap((elo + w)))
+                                if (r2 >= 0)
+                                else xav_a64_xq_bkt_hit_p(s, eb, elo, ehi)
+                            )
+                        )
+                    )
+                    h2 = (
+                        None
+                        if (r2 < 0)
+                        else (
+                            fa_unk
+                            if al_truthy(fa_unk)
+                            else al_or(
+                                (xav_a64_xq_band_any_p(s, 31) if al_num_eq(eb, 29) else None),
+                                lambda: xav_a64_xq_bkt_hit_p(s, eb, al_wrap((elo + w)), ehi)
+                            )
+                        )
+                    )
+                    if al_truthy(is_fp):
+                        f1 = xav_a64_xq_fset(f, r1, h1)
+                        return (None, g, (xav_a64_xq_fset(f1, r2, h2) if (r2 >= 0) else f1), fa1, s1)
+                    else:
+                        g1 = xav_a64_xq_bset(g, r1, h1)
+                        return (None, (xav_a64_xq_bset(g1, r2, h2) if (r2 >= 0) else g1), f, fa1, s1)
+                else:
+                    vrm = xav_a64_gpr_val_read_mask(ins)
+                    fsm = xav_a64_fp_src_mask(ins)
+                    gwm = xav_a64_gpr_write_mask(ins)
+                    fdm = xav_a64_fp_dest_mask(ins)
+                    taint = (
+                        (al_bool((not al_truthy(xav_a64_xq_zero_g_p(ins)))) and al_bool((not al_num_eq((g & vrm), 0)))) or
+                        (al_bool((not al_truthy(xav_a64_xq_zero_f_p(ins)))) and al_bool((not al_num_eq((f & fsm), 0))))
+                    )
+                    g1 = (g if al_num_eq(gwm, 0) else ((g | (gwm & 1073741823)) if al_truthy(taint) else (g & (gwm ^ -1))))
+                    f1 = (f if al_num_eq(fdm, 0) else ((f | fdm) if al_truthy(taint) else (f & (fdm ^ -1))))
+                    return (None, g1, f1, fa1, s1)
+
+# Step `xav-a64-xq-step-inst` over block instructions `imap[i..e)`.
+# local
+def xav_a64_xq_step_blk(imap: list[Any], i: int, e: int, g: int, f: int, fa: dict[Any, Any], s: dict[Any, Any], fn_name: str) -> tuple[str | None, int, int, dict[Any, Any], dict[Any, Any]]:
+    if (i >= e):
+        return (None, g, f, fa, s)
+    else:
+        err, g1, f1, fa1, s1 = xav_a64_xq_step_inst(al_at(imap, i), g, f, fa, s, fn_name, i)
+        if (not (err is None)):
+            return (err, g1, f1, fa1, s1)
+        else:
+            return xav_a64_xq_step_blk(imap, al_wrap((i + 1)), e, g1, f1, fa1, s1, fn_name)
+
+# Join `(vec g f fa s)` into block `bi` of `in-m` and push onto worklist `wl` when widened.
+# local
+def xav_a64_xq_push(bi: int, g: int, f: int, fa: dict[Any, Any], s: dict[Any, Any], wl: list[Any], in_m: dict[Any, Any]) -> tuple[list[Any], dict[Any, Any]]:
+    if (not (bi in in_m)):
+        return (cons(bi, wl), map_put(in_m, bi, [g, f, fa, s]))
+    else:
+        old = in_m.get(bi)
+        og = al_at(old, 0)
+        of = al_at(old, 1)
+        ofa = al_at(old, 2)
+        os = al_at(old, 3)
+        ng = (og | g)
+        nf = (of | f)
+        ns = al_map_fold((lambda m, k, v: map_put(m, k, v)), os, s)
+        cfa, nfa = xav_a64_xq_fa_join(ofa, fa)
+        if (al_num_eq(ng, og) and
+            al_num_eq(nf, of) and
+            (not al_truthy(cfa)) and
+            al_num_eq(al_len(ns), al_len(os))):
+            return (wl, in_m)
+        else:
+            return (cons(bi, wl), map_put(in_m, bi, [ng, nf, nfa, ns]))
+
+# Push every label in `lbls` onto `wl`/`in-m` for static-quote CFG analysis.
+# local
+def xav_a64_xq_push_lbls(lbls: list[Any], g: int, f: int, fa: dict[Any, Any], s: dict[Any, Any], l2b: dict[Any, Any], wl: list[Any], in_m: dict[Any, Any]) -> tuple[list[Any], dict[Any, Any]]:
+    if (lbls is None):
+        return (wl, in_m)
+    else:
+        ti = al_map_get_or(l2b, xav_lbl_key(head(lbls)), -1)
+        if (ti >= 0):
+            w1, m1 = xav_a64_xq_push(ti, g, f, fa, s, wl, in_m)
+            return xav_a64_xq_push_lbls(tail(lbls), g, f, fa, s, l2b, w1, m1)
+        else:
+            return xav_a64_xq_push_lbls(tail(lbls), g, f, fa, s, l2b, wl, in_m)
+
+# Forward CFG worklist rejecting any store through a pointer derived from an immutable static quote (`xq_*`).
+# local
+def xav_a64_xq_wl(wl: list[Any], in_m: dict[Any, Any], bmap: list[Any], imap: list[Any], l2b: dict[Any, Any], jtbls: list[Any], fn_name: str, steps: int, lim: int) -> str | None:
+    if (wl is None):
+        return None
+    elif (steps > lim):
+        return (fn_name + ": static-quote store check exceeded worklist budget")
+    else:
+        bi = head(wl)
+        rest = tail(wl)
+        st = in_m.get(bi)
+        br = al_at(bmap, bi)
+        s = head(br)
+        e = tail(br)
+        err, g1, f1, fa1, s1 = xav_a64_xq_step_blk(imap, s, e, al_at(st, 0), al_at(st, 1), al_at(st, 2), al_at(st, 3), fn_name)
+        if (not (err is None)):
+            return err
+        elif (e <= s):
+            return xav_a64_xq_wl(rest, in_m, bmap, imap, l2b, jtbls, fn_name, al_wrap((steps + 1)), lim)
+        else:
+            last_ins = al_at(imap, al_wrap((e - 1)))
+            top = head(last_ins)
+            if (al_eq(top, sym("ret")) or al_eq(top, sym("brk"))):
+                return xav_a64_xq_wl(rest, in_m, bmap, imap, l2b, jtbls, fn_name, al_wrap((steps + 1)), lim)
+            elif (al_eq(top, sym("b")) or al_eq(top, sym("b-far"))):
+                ti = al_map_get_or(l2b, xav_lbl_key(xav_i1(last_ins)), -1)
+                if (ti >= 0):
+                    w1, m1 = xav_a64_xq_push(ti, g1, f1, fa1, s1, rest, in_m)
+                    return xav_a64_xq_wl(w1, m1, bmap, imap, l2b, jtbls, fn_name, al_wrap((steps + 1)), lim)
+                else:
+                    return xav_a64_xq_wl(rest, in_m, bmap, imap, l2b, jtbls, fn_name, al_wrap((steps + 1)), lim)
+            elif al_eq(top, sym("br")):
+                lbls = xav_a64_jtbl_all_lbls(jtbls)
+                if (lbls is None):
+                    return (fn_name + ": indirect br without jump-table metadata")
+                else:
+                    w1, m1 = xav_a64_xq_push_lbls(lbls, g1, f1, fa1, s1, l2b, rest, in_m)
+                    return xav_a64_xq_wl(w1, m1, bmap, imap, l2b, jtbls, fn_name, al_wrap((steps + 1)), lim)
+            elif al_truthy((lambda __xar_k: (True if al_equal(__xar_k, sym("bcond")) or al_equal(__xar_k, sym("bcond-far")) or al_equal(__xar_k, sym("cbz")) or al_equal(__xar_k, sym("cbnz")) or al_equal(__xar_k, sym("tbz")) or al_equal(__xar_k, sym("tbnz")) else None))(top)):
+                tgt = (xav_i3(last_ins) if (al_eq(top, sym("tbz")) or al_eq(top, sym("tbnz"))) else xav_i2(last_ins))
+                ti = al_map_get_or(l2b, xav_lbl_key(tgt), -1)
+                w1, m1 = (xav_a64_xq_push(ti, g1, f1, fa1, s1, rest, in_m) if (ti >= 0) else (rest, in_m))
+                w2, m2 = (
+    xav_a64_xq_push(al_wrap((bi + 1)), g1, f1, fa1, s1, w1, m1)
+    if (al_wrap((bi + 1)) < al_len(bmap))
+    else (w1, m1)
+)
+                return xav_a64_xq_wl(w2, m2, bmap, imap, l2b, jtbls, fn_name, al_wrap((steps + 1)), lim)
+            elif (al_wrap((bi + 1)) < al_len(bmap)):
+                w1, m1 = xav_a64_xq_push(al_wrap((bi + 1)), g1, f1, fa1, s1, rest, in_m)
+                return xav_a64_xq_wl(w1, m1, bmap, imap, l2b, jtbls, fn_name, al_wrap((steps + 1)), lim)
+            else:
+                return xav_a64_xq_wl(rest, in_m, bmap, imap, l2b, jtbls, fn_name, al_wrap((steps + 1)), lim)
+
+# Verify one AArch64 MIR function never stores through an immutable `xq_*` static quote pointer.
+# local
+def xav_a64_xq_store_err(fent: list[Any], imap: list[Any], cfg) -> str | None:
+    n = al_len(imap)
+    if (not al_truthy(xav_a64_xq_has_p(imap, 0, n))):
+        return None
+    else:
+        ix = (None if pairp(cfg) else xav_a64_index_loop(nth(4, fent), 0, 0, 0, None, None, {}, {}))
+        bmap = (nth(1, cfg) if pairp(cfg) else vec(*(nth(0, ix))))
+        l2b = (nth(3, cfg) if pairp(cfg) else nth(1, ix))
+        jtbls = (nth(5, fent) if (xav_list_len(fent) >= 6) else None)
+        nb = al_len(bmap)
+        return xav_a64_xq_wl([0], map_put({}, 0, [0, 0, {}, {}]), bmap, imap, l2b, jtbls, str(nth(0, fent)), 0, al_wrap((256 + al_wrap((nb * 32)))))
+
+# Add `"xq_*" -> data-name` mappings from one MIR function's `-v2` `imap`, marking unmapped `"xq_*"` loads in `bad`.
+# local
+def xav_a64_csp_fv_mir_map_fn(insts: list[Any], idx: int, entries: list[Any], af, cands: dict[Any, Any], st: tuple[Any, Any]) -> tuple[Any, Any]:
+    if (insts is None):
+        return st
+    else:
+        ins = head(insts)
+        if (pairp(ins) and
+            (al_eq(head(ins), sym("adr-ldr-x")) or
+                al_eq(head(ins), sym("adr-lbl")) or
+                al_eq(head(ins), sym("adr-lbl-add"))) and
+            stringp(xav_i2(ins)) and
+            al_truthy(xav_amir_user_ns_p(xav_i2(ins), "xq_"))):
+            lbl = xav_i2(ins)
+            loc = (xav_a64_imap_find(entries, idx) if vecp(af) else None)
+            dn = (
+                (
+                    lambda iv:
+                        (
+                            (
+                                lambda pi:
+                                    (
+                                        lambda args:
+                                            (
+                                                xav_a64_csp_atom(nth(1, head(args)))
+                                                if (al_equal(nth(1, pi), "h.const") and
+                                                    al_num_eq(xav_list_len(args), 1) and
+                                                    pairp(head(args)) and
+                                                    al_equal(xav_a64_csp_head(head(args)), "data") and
+                                                    al_num_eq(xav_list_len(head(args)), 2))
+                                                else ""
+                                            )
+                                    )(nth(2, pi))
+                            )(al_at(iv, tail(loc)))
+                            if ((tail(loc) >= 0) and (tail(loc) < al_len(iv)))
+                            else ""
+                        )
+                )(al_at(al_at(al_at(af, 10), head(loc)), 6))
+                if (pairp(loc) and
+                    al_truthy(fixnump(head(loc))) and
+                    al_truthy(fixnump(tail(loc))) and
+                    (head(loc) >= 0) and
+                    (head(loc) < al_at(af, 6)))
+                else ""
+            )
+            x2d = head(st)
+            bad = tail(st)
+            st1 = (
+                cons(map_put(x2d, lbl, map_put(al_map_get_or(x2d, lbl, {}), dn, True)), bad)
+                if ((not al_equal(dn, "")) and (dn in cands))
+                else cons(x2d, map_put(bad, lbl, True))
+            )
+            return xav_a64_csp_fv_mir_map_fn(tail(insts), al_wrap((idx + 1)), entries, af, cands, st1)
+        else:
+            return xav_a64_csp_fv_mir_map_fn(tail(insts), al_wrap((idx + 1)), entries, af, cands, st)
+
+# Mark all `"xq_*"` labels held in registers `r .. hi-1` of `rm` into `bad`.
+# local
+def xav_a64_csp_fv_mark_regs(rm: dict[Any, Any], r: int, hi: int, bad: dict[Any, Any]) -> dict[Any, Any]:
+    if (r >= hi):
+        return bad
+    else:
+        b1 = (al_map_fold((lambda m, k, _v: map_put(m, k, True)), bad, rm.get(r)) if (r in rm) else bad)
+        return xav_a64_csp_fv_mark_regs(rm, al_wrap((r + 1)), hi, b1)
+
+# Merge two `lbl -> t` sets.
+# local
+def xav_a64_csp_fv_set_u(a: dict[Any, Any], b: dict[Any, Any]) -> dict[Any, Any]:
+    return al_map_fold((lambda m, k, _v: map_put(m, k, True)), a, b)
+
+# Join register/stack `xq_*` maps `a` and `b` (`k -> (lbl -> t)`), returning `(values changed? merged)`.
+# local
+def xav_a64_csp_fv_rm_join(a: dict[Any, Any], b: dict[Any, Any]) -> tuple[bool, dict[Any, Any]]:
+    st = al_map_fold((lambda acc, k, vs: (
+        lambda m, ch:
+            (
+                cons(map_put(m, k, vs), True)
+                if (not (k in m))
+                else (
+                    lambda old:
+                        (
+                            lambda u:
+                                (acc if al_num_eq(al_len(u), al_len(old)) else cons(map_put(m, k, u), True))
+                        )(xav_a64_csp_fv_set_u(old, vs))
+                )(m.get(k))
+            )
+    )(head(acc), tail(acc))), cons(a, None), b)
+    return (tail(st), head(st))
+
+# Known argument register count for common runtime helpers (conservatively 8 for unknown callees).
+# local
+def xav_a64_csp_fv_call_arity(tgt: str, par: dict[Any, Any]) -> int:
+    if (tgt in par):
+        return par.get(tgt)
+    elif al_truthy(member(tgt, ["rt_w1d_vec_writable", "rt_b_car", "rt_b_cdr", "rt_b_vec_len", "rt_b_str_len"])):
+        return 1
+    elif al_truthy(member(
+        tgt,
+        [
+            "rt_b_cons",
+            "rt_b_eq",
+            "rt_b_equal",
+            "rt_b_f64_add",
+            "rt_b_f64_sub",
+            "rt_b_f64_mul",
+            "rt_b_f64_div"
+        ]
+    )):
+        return 2
+    elif al_truthy(member(
+        tgt,
+        [
+            "rt_fbip_i32_vec_set",
+            "rt_fbip_vec_set",
+            "rt_fbip_f64_vec_set",
+            "rt_fbip_i64_vec_set",
+            "rt_fbip_u8_vec_set",
+            "rt_b_i32_vec_set",
+            "rt_b_vec_set",
+            "rt_b_i64_vec_set",
+            "rt_b_f64_vec_set"
+        ]
+    )):
+        return 3
+    else:
+        return 8
+
+# Union all `xq_*` sets held in registers `r .. hi-1` of `m` whose bits appear in `mask`.
+# local
+def xav_a64_fv_read_mask(m: dict[Any, Any], mask: int, r: int, hi: int, acc: dict[Any, Any]) -> dict[Any, Any]:
+    if (al_num_eq(mask, 0) or (r >= hi) or al_num_eq(al_len(m), 0)):
+        return acc
+    elif ((not al_num_eq((mask & xav_bit(r)), 0)) and (r in m)):
+        return xav_a64_fv_read_mask(m, mask, al_wrap((r + 1)), hi, xav_a64_csp_fv_set_u(acc, m.get(r)))
+    else:
+        return xav_a64_fv_read_mask(m, mask, al_wrap((r + 1)), hi, acc)
+
+# Write `vs` (or delete when empty) into every register `r .. hi-1` of `m` whose bit appears in `mask`.
+# local
+def xav_a64_fv_write_mask(m: dict[Any, Any], mask: int, r: int, hi: int, vs: dict[Any, Any]) -> dict[Any, Any]:
+    if (al_num_eq(mask, 0) or (r >= hi)):
+        return m
+    elif (not al_num_eq((mask & xav_bit(r)), 0)):
+        m1 = (map_put(m, r, vs) if (al_len(vs) > 0) else (map_del(m, r) if (r in m) else m))
+        return xav_a64_fv_write_mask(m1, mask, al_wrap((r + 1)), hi, vs)
+    else:
+        return xav_a64_fv_write_mask(m, mask, al_wrap((r + 1)), hi, vs)
+
+# Update 8-byte aligned `x29` negative spill buckets overlapping `[lo, hi)` in `sm` with label set `vs`.
+# local
+def xav_a64_fv_sm_put(sm: dict[Any, Any], lo: int, hi: int, bkt: int, end: int, vs: dict[Any, Any]) -> dict[Any, Any]:
+    if (bkt > end):
+        return sm
+    else:
+        full = (al_bool((lo <= bkt)) and al_bool((hi >= al_wrap((bkt + 8)))))
+        sm1 = ((
+            map_put(sm, bkt, vs)
+            if al_truthy(full)
+            else map_put(sm, bkt, xav_a64_csp_fv_set_u(al_map_get_or(sm, bkt, {}), vs))
+        ) if (al_len(vs) > 0) else (map_del(sm, bkt) if (al_truthy(full) and (bkt in sm)) else sm))
+        return xav_a64_fv_sm_put(sm1, lo, hi, al_wrap((bkt + 8)), end, vs)
+
+# Union all `x29` spill buckets in `sm` overlapping `[lo, hi)` (`lo > hi` unions every slot in `sm`).
+# local
+def xav_a64_fv_sm_get(sm: dict[Any, Any], lo: int, hi: int) -> dict[Any, Any]:
+    if al_num_eq(al_len(sm), 0):
+        return {}
+    elif (lo > hi):
+        return al_map_fold((lambda a, _k, vs: xav_a64_csp_fv_set_u(a, vs)), {}, sm)
+    else:
+        return xav_a64_fv_sm_scan(sm, (lo & -8), (al_wrap((hi - 1)) & -8), {})
+
+# Loop collecting `sm` buckets `bkt..end` (step 8) into `acc`.
+# local
+def xav_a64_fv_sm_scan(sm: dict[Any, Any], bkt: int, end: int, acc: dict[Any, Any]) -> dict[Any, Any]:
+    if (bkt > end):
+        return acc
+    elif (bkt in sm):
+        return xav_a64_fv_sm_scan(sm, al_wrap((bkt + 8)), end, xav_a64_csp_fv_set_u(acc, sm.get(bkt)))
+    else:
+        return xav_a64_fv_sm_scan(sm, al_wrap((bkt + 8)), end, acc)
+
+# Update `sm` and `bm` across any store (`is-st`, `db >= 0`, or `adr-str-x`), disqualifying any tainted non-`x29` store.
+# local
+def xav_a64_csp_fv_mir_store(ins: list[Any], rm: dict[Any, Any], fm: dict[Any, Any], sm: dict[Any, Any], fa: dict[Any, Any], bm: dict[Any, Any]) -> tuple[dict[Any, Any], dict[Any, Any]]:
+    op = head(ins)
+    fp_st = xav_a64_xq_fp_st_p(op)
+    db = xav_a64_dyn_store_base(ins)
+    di = xav_a64_dyn_index(ins)
+    b0 = (xav_a64_csp_fv_set_u(bm, rm.get(db)) if ((db >= 0) and (db in rm)) else (xav_a64_csp_fv_set_u(bm, rm.get(di)) if ((db >= 0) and (di >= 0) and (di in rm)) else bm))
+    is_st, base, lo, hi = xav_a64_store_span(ins)
+    b1 = (xav_a64_csp_fv_set_u(b0, rm.get(base)) if (al_truthy(is_st) and (base in rm)) else b0)
+    is_pair = (
+        al_eq(op, sym("stp-off")) or
+        (al_eq(op, sym("stp-d-off")) or (al_eq(op, sym("stp-q-off")) or al_eq(op, sym("stp-pre"))))
+    )
+    v1 = (fm.get(xav_i1(ins)) if (al_truthy(fp_st) and al_truthy(fixnump(xav_i1(ins))) and (xav_i1(ins) in fm)) else ({} if al_truthy(fp_st) else ((rm.get(xav_i1(ins)) if (al_truthy(fixnump(xav_i1(ins))) and (xav_i1(ins) in rm)) else {}) if al_truthy(is_pair) else xav_a64_fv_read_mask(rm, xav_a64_gpr_val_read_mask(ins), 0, 30, {}))))
+    v2 = ({} if (not al_truthy(is_pair)) else (fm.get(xav_i2(ins)) if (al_truthy(fp_st) and al_truthy(fixnump(xav_i2(ins))) and (xav_i2(ins) in fm)) else (rm.get(xav_i2(ins)) if ((not al_truthy(fp_st)) and al_truthy(fixnump(xav_i2(ins))) and (xav_i2(ins) in rm)) else {})))
+    v_all = (v1 if al_num_eq(al_len(v2), 0) else xav_a64_csp_fv_set_u(v1, v2))
+    fa_ex = (
+        (
+            al_bool((not al_num_eq(base, 29))) and
+            (al_bool((base in fa)) and al_bool((not al_num_eq(fa.get(base), 99999900))))
+        )
+        if al_truthy(is_st)
+        else None
+    )
+    elo = (al_wrap((lo + fa.get(base))) if al_truthy(fa_ex) else lo)
+    ehi = (al_wrap((hi + fa.get(base))) if al_truthy(fa_ex) else hi)
+    loc_x29 = (
+        (
+            (al_bool((elo < 0)) and (al_bool((ehi <= 0)) and al_bool((not al_eq(op, sym("stp-pre"))))))
+            if al_truthy((True if al_num_eq(base, 29) else fa_ex))
+            else None
+        )
+        if al_truthy(is_st)
+        else None
+    )
+    if al_truthy(loc_x29):
+        sm1 = (
+            (
+                lambda w:
+                    (
+                        lambda m:
+                            (
+                                lambda s1:
+                                    xav_a64_fv_sm_put(s1, m, ehi, (m & -8), (al_wrap((ehi - 1)) & -8), v2)
+                            )(xav_a64_fv_sm_put(sm, elo, m, (elo & -8), (al_wrap((m - 1)) & -8), v1))
+                    )(al_wrap((elo + w)))
+            )((16 if al_eq(op, sym("stp-q-off")) else 8))
+            if al_truthy(is_pair)
+            else xav_a64_fv_sm_put(sm, elo, ehi, (elo & -8), (al_wrap((ehi - 1)) & -8), v1)
+        )
+        return (sm1, b1)
+    elif (al_truthy(is_st) or (db >= 0) or al_eq(op, sym("adr-str-x"))):
+        return (sm, (xav_a64_csp_fv_set_u(b1, v_all) if (al_len(v_all) > 0) else b1))
+    else:
+        return (sm, b1)
+
+# Step one MIR instruction `ins` for whole-module `xq_*` leak/mutation tracking with fail-closed GPR+FP taint propagation.
+# local
+def xav_a64_csp_fv_mir_step(ins: list[Any], rm: dict[Any, Any], fm: dict[Any, Any], sm: dict[Any, Any], fa: dict[Any, Any], bm: dict[Any, Any], x2d: dict[Any, Any], par: dict[Any, Any], nr: int, l2b: dict[Any, Any], chk_ret: bool) -> tuple[dict[Any, Any], dict[Any, Any], dict[Any, Any], dict[Any, Any], dict[Any, Any]]:
+    sm1, bm1 = xav_a64_csp_fv_mir_store(ins, rm, fm, sm, fa, bm)
+    op = head(ins)
+    fa1 = xav_a64_xq_step_fa(ins, fa)
+    bm2 = ((
+        lambda tgt:
+            (xav_a64_csp_fv_mark_regs(fm, 0, 8, xav_a64_csp_fv_mark_regs(rm, 1, 2, bm1)) if al_equal(tgt, "rt_b_vec_ref") else (bm1 if al_truthy(xav_a64_trap_lbl_p(tgt)) else xav_a64_csp_fv_mark_regs(rm, 19, 29, xav_a64_csp_fv_mark_regs(fm, 0, 32, xav_a64_csp_fv_mark_regs(rm, 0, xav_a64_csp_fv_call_arity(tgt, par), bm1)))))
+    )((xav_i1(ins) if stringp(xav_i1(ins)) else "")) if al_eq(op, sym("bl")) else (xav_a64_csp_fv_mark_regs(rm, 19, 29, xav_a64_csp_fv_mark_regs(fm, 0, 32, xav_a64_csp_fv_mark_regs(rm, 0, 8, bm1))) if al_eq(op, sym("blr")) else ((
+        lambda tgt:
+            (
+                bm1
+                if al_truthy(xav_a64_trap_lbl_p(tgt))
+                else xav_a64_csp_fv_mark_regs(rm, 19, 29, xav_a64_csp_fv_mark_regs(fm, 0, 32, xav_a64_csp_fv_mark_regs(rm, 0, xav_a64_csp_fv_call_arity(tgt, par), bm1)))
+            )
+    )((xav_i1(ins) if stringp(xav_i1(ins)) else "")) if ((al_eq(op, sym("b")) or al_eq(op, sym("b-far"))) and (not (xav_lbl_key(xav_i1(ins)) in l2b))) else (xav_a64_csp_fv_mark_regs(fm, 0, 8, xav_a64_csp_fv_mark_regs(rm, 0, nr, bm1)) if (al_truthy(chk_ret) and al_eq(op, sym("ret"))) else bm1))))
+    if ((al_eq(op, sym("adr-ldr-x")) or al_eq(op, sym("adr-lbl")) or al_eq(op, sym("adr-lbl-add"))) and
+        al_truthy(fixnump(xav_i1(ins)))):
+        rd = xav_i1(ins)
+        lb = xav_i2(ins)
+        rm1 = (map_put(rm, rd, map_put({}, lb, True)) if (stringp(lb) and (lb in x2d)) else (map_del(rm, rd) if (rd in rm) else rm))
+        return (rm1, fm, sm1, fa1, bm2)
+    elif (al_eq(op, sym("bl")) or al_eq(op, sym("blr"))):
+        return (al_map_fold((lambda m, k, v: (m if (k < 19) else map_put(m, k, v))), {}, rm), al_map_fold((lambda m, k, v: (map_put(m, k, v) if ((k >= 8) and (k <= 15)) else m)), {}, fm), sm1, fa1, bm2)
+    else:
+        is_ld, is_fp, r1, r2, lb, lo, hi = xav_a64_xq_load_info(ins)
+        if al_truthy(is_ld):
+            di = xav_a64_dyn_index(ins)
+            w = (16 if al_eq(op, sym("ldp-q-off")) else 8)
+            has_fa = (al_bool((not al_num_eq(lb, 29))) and al_bool((lb in fa)))
+            fa_off = (fa.get(lb) if al_truthy(has_fa) else 99999900)
+            fa_ex = (
+                (al_bool((not al_num_eq(fa_off, 99999900))) and al_bool((lo <= hi)))
+                if al_truthy(has_fa)
+                else None
+            )
+            elo = (al_wrap((lo + fa_off)) if al_truthy(fa_ex) else lo)
+            ehi = (al_wrap((hi + fa_off)) if al_truthy(fa_ex) else hi)
+            fa_unk = (
+                (
+                    True
+                    if al_num_eq(lb, 31)
+                    else (has_fa if al_truthy(has_fa) else (al_bool((di >= 0)) and al_bool((di in fa))))
+                )
+                if (not al_truthy(fa_ex))
+                else None
+            )
+            v1 = (xav_a64_fv_sm_get(sm, 1, 0) if al_truthy(fa_unk) else ((
+                xav_a64_fv_sm_get(sm, elo, al_wrap((elo + w)))
+                if (r2 >= 0)
+                else xav_a64_fv_sm_get(sm, elo, ehi)
+            ) if (al_num_eq(lb, 29) or al_truthy(fa_ex)) else {}))
+            v2 = ({} if (r2 < 0) else (xav_a64_fv_sm_get(sm, 1, 0) if al_truthy(fa_unk) else (xav_a64_fv_sm_get(sm, al_wrap((elo + w)), ehi) if (al_num_eq(lb, 29) or al_truthy(fa_ex)) else {})))
+            if al_truthy(is_fp):
+                f1 = (map_put(fm, r1, v1) if (al_len(v1) > 0) else (map_del(fm, r1) if (r1 in fm) else fm))
+                f2 = (f1 if (r2 < 0) else (map_put(f1, r2, v2) if (al_len(v2) > 0) else (map_del(f1, r2) if (r2 in f1) else f1)))
+                return (rm, f2, sm1, fa1, bm2)
+            else:
+                m1 = (map_put(rm, r1, v1) if (al_len(v1) > 0) else (map_del(rm, r1) if (r1 in rm) else rm))
+                m2 = (m1 if (r2 < 0) else (map_put(m1, r2, v2) if (al_len(v2) > 0) else (map_del(m1, r2) if (r2 in m1) else m1)))
+                return (m2, fm, sm1, fa1, bm2)
+        else:
+            gwm = xav_a64_gpr_write_mask(ins)
+            fdm = xav_a64_fp_dest_mask(ins)
+            sg = (
+                {}
+                if al_truthy(xav_a64_xq_zero_g_p(ins))
+                else xav_a64_fv_read_mask(rm, xav_a64_gpr_val_read_mask(ins), 0, 30, {})
+            )
+            sv = (
+                sg
+                if al_truthy(xav_a64_xq_zero_f_p(ins))
+                else xav_a64_fv_read_mask(fm, xav_a64_fp_src_mask(ins), 0, 32, sg)
+            )
+            return (xav_a64_fv_write_mask(rm, gwm, 0, 30, sv), xav_a64_fv_write_mask(fm, fdm, 0, 32, sv), sm1, fa1, bm2)
+
+# Step `xav-a64-csp-fv-mir-step` across block `imap[i..e)`.
+# local
+def xav_a64_csp_fv_mir_blk(imap: list[Any], i: int, e: int, rm: dict[Any, Any], fm: dict[Any, Any], sm: dict[Any, Any], fa: dict[Any, Any], bm: dict[Any, Any], x2d: dict[Any, Any], par: dict[Any, Any], nr: int, l2b: dict[Any, Any], chk_ret: bool) -> tuple[dict[Any, Any], dict[Any, Any], dict[Any, Any], dict[Any, Any], dict[Any, Any]]:
+    if (i >= e):
+        return (rm, fm, sm, fa, bm)
+    else:
+        r1, f1, s1, fa1, b1 = xav_a64_csp_fv_mir_step(al_at(imap, i), rm, fm, sm, fa, bm, x2d, par, nr, l2b, chk_ret)
+        return xav_a64_csp_fv_mir_blk(imap, al_wrap((i + 1)), e, r1, f1, s1, fa1, b1, x2d, par, nr, l2b, chk_ret)
+
+# Join `(vec rm fm sm fa)` into block `bi` of `in-m` for whole-module `xq_*` CFG tracking.
+# local
+def xav_a64_csp_fv_mir_push(bi: int, rm: dict[Any, Any], fm: dict[Any, Any], sm: dict[Any, Any], fa: dict[Any, Any], wl: list[Any], in_m: dict[Any, Any]) -> tuple[list[Any], dict[Any, Any]]:
+    if (not (bi in in_m)):
+        return (cons(bi, wl), map_put(in_m, bi, [rm, fm, sm, fa]))
+    else:
+        old = in_m.get(bi)
+        c1, nr = xav_a64_csp_fv_rm_join(al_at(old, 0), rm)
+        c2, nf = xav_a64_csp_fv_rm_join(al_at(old, 1), fm)
+        c3, ns = xav_a64_csp_fv_rm_join(al_at(old, 2), sm)
+        c4, nfa = xav_a64_xq_fa_join(al_at(old, 3), fa)
+        if (al_truthy(c1) or al_truthy(c2) or al_truthy(c3) or al_truthy(c4)):
+            return (cons(bi, wl), map_put(in_m, bi, [nr, nf, ns, nfa]))
+        else:
+            return (wl, in_m)
+
+# Push jump-table target labels onto `wl`/`in-m` for whole-module `xq_*` CFG tracking.
+# local
+def xav_a64_csp_fv_mir_push_lbls(lbls: list[Any], rm: dict[Any, Any], fm: dict[Any, Any], sm: dict[Any, Any], fa: dict[Any, Any], l2b: dict[Any, Any], wl: list[Any], in_m: dict[Any, Any]) -> tuple[list[Any], dict[Any, Any]]:
+    if (lbls is None):
+        return (wl, in_m)
+    else:
+        ti = al_map_get_or(l2b, xav_lbl_key(head(lbls)), -1)
+        if (ti >= 0):
+            w1, m1 = xav_a64_csp_fv_mir_push(ti, rm, fm, sm, fa, wl, in_m)
+            return xav_a64_csp_fv_mir_push_lbls(tail(lbls), rm, fm, sm, fa, l2b, w1, m1)
+        else:
+            return xav_a64_csp_fv_mir_push_lbls(tail(lbls), rm, fm, sm, fa, l2b, wl, in_m)
+
+# Forward CFG worklist over one MIR function accumulating `bad` `xq_*` labels on any store/leak.
+# local
+def xav_a64_csp_fv_mir_wl(wl: list[Any], in_m: dict[Any, Any], bmap: list[Any], imap: list[Any], l2b: dict[Any, Any], jtbls: list[Any], x2d: dict[Any, Any], par: dict[Any, Any], nr: int, chk_ret: bool, bm: dict[Any, Any], steps: int, lim: int) -> dict[Any, Any]:
+    if (wl is None):
+        return bm
+    elif (steps > lim):
+        return al_map_fold((lambda m, k, _v: map_put(m, k, True)), bm, x2d)
+    else:
+        bi = head(wl)
+        rest = tail(wl)
+        st = in_m.get(bi)
+        br = al_at(bmap, bi)
+        s = head(br)
+        e = tail(br)
+        r1, f1, s1, fa1, b1 = xav_a64_csp_fv_mir_blk(imap, s, e, al_at(st, 0), al_at(st, 1), al_at(st, 2), al_at(st, 3), bm, x2d, par, nr, l2b, chk_ret)
+        if (e <= s):
+            return xav_a64_csp_fv_mir_wl(rest, in_m, bmap, imap, l2b, jtbls, x2d, par, nr, chk_ret, b1, al_wrap((steps + 1)), lim)
+        else:
+            last_ins = al_at(imap, al_wrap((e - 1)))
+            top = head(last_ins)
+            if (al_eq(top, sym("ret")) or al_eq(top, sym("brk"))):
+                return xav_a64_csp_fv_mir_wl(rest, in_m, bmap, imap, l2b, jtbls, x2d, par, nr, chk_ret, b1, al_wrap((steps + 1)), lim)
+            elif (al_eq(top, sym("b")) or al_eq(top, sym("b-far"))):
+                ti = al_map_get_or(l2b, xav_lbl_key(xav_i1(last_ins)), -1)
+                if (ti >= 0):
+                    w1, m1 = xav_a64_csp_fv_mir_push(ti, r1, f1, s1, fa1, rest, in_m)
+                    return xav_a64_csp_fv_mir_wl(w1, m1, bmap, imap, l2b, jtbls, x2d, par, nr, chk_ret, b1, al_wrap((steps + 1)), lim)
+                else:
+                    return xav_a64_csp_fv_mir_wl(rest, in_m, bmap, imap, l2b, jtbls, x2d, par, nr, chk_ret, b1, al_wrap((steps + 1)), lim)
+            elif al_eq(top, sym("br")):
+                lbls = xav_a64_jtbl_all_lbls(jtbls)
+                if (lbls is None):
+                    return al_map_fold((lambda m, k, _v: map_put(m, k, True)), b1, x2d)
+                else:
+                    w1, m1 = xav_a64_csp_fv_mir_push_lbls(lbls, r1, f1, s1, fa1, l2b, rest, in_m)
+                    return xav_a64_csp_fv_mir_wl(w1, m1, bmap, imap, l2b, jtbls, x2d, par, nr, chk_ret, b1, al_wrap((steps + 1)), lim)
+            elif al_truthy((lambda __xar_k: (True if al_equal(__xar_k, sym("bcond")) or al_equal(__xar_k, sym("bcond-far")) or al_equal(__xar_k, sym("cbz")) or al_equal(__xar_k, sym("cbnz")) or al_equal(__xar_k, sym("tbz")) or al_equal(__xar_k, sym("tbnz")) else None))(top)):
+                tgt = (xav_i3(last_ins) if (al_eq(top, sym("tbz")) or al_eq(top, sym("tbnz"))) else xav_i2(last_ins))
+                ti = al_map_get_or(l2b, xav_lbl_key(tgt), -1)
+                w1, m1 = (xav_a64_csp_fv_mir_push(ti, r1, f1, s1, fa1, rest, in_m) if (ti >= 0) else (rest, in_m))
+                w2, m2 = (
+    xav_a64_csp_fv_mir_push(al_wrap((bi + 1)), r1, f1, s1, fa1, w1, m1)
+    if (al_wrap((bi + 1)) < al_len(bmap))
+    else (w1, m1)
+)
+                return xav_a64_csp_fv_mir_wl(w2, m2, bmap, imap, l2b, jtbls, x2d, par, nr, chk_ret, b1, al_wrap((steps + 1)), lim)
+            elif (al_wrap((bi + 1)) < al_len(bmap)):
+                w1, m1 = xav_a64_csp_fv_mir_push(al_wrap((bi + 1)), r1, f1, s1, fa1, rest, in_m)
+                return xav_a64_csp_fv_mir_wl(w1, m1, bmap, imap, l2b, jtbls, x2d, par, nr, chk_ret, b1, al_wrap((steps + 1)), lim)
+            else:
+                return xav_a64_csp_fv_mir_wl(rest, in_m, bmap, imap, l2b, jtbls, x2d, par, nr, chk_ret, b1, al_wrap((steps + 1)), lim)
+
+# CFG-aware MIR scan of one function `fe` for candidate `xq_*` stores/leaks, returning updated `bad` label set.
+# local
+def xav_a64_csp_fv_mir_scan_fn(fe: list[Any], x2d: dict[Any, Any], par: dict[Any, Any], retm: dict[Any, Any], chk_ret: bool, bad: dict[Any, Any]) -> dict[Any, Any]:
+    insts = nth(4, fe)
+    imap = vec(*insts)
+    ix = xav_a64_index_loop(insts, 0, 0, 0, None, None, {}, {})
+    bmap = vec(*(nth(0, ix)))
+    l2b = nth(1, ix)
+    jtbls = (nth(5, fe) if (xav_list_len(fe) >= 6) else None)
+    nb = al_len(bmap)
+    nr = al_map_get_or(retm, str(nth(0, fe)), 8)
+    return xav_a64_csp_fv_mir_wl([0], map_put({}, 0, [{}, {}, {}, {}]), bmap, imap, l2b, jtbls, x2d, par, nr, chk_ret, bad, 0, al_wrap((256 + al_wrap((nb * 32)))))
+
+# Whole-module MIR immutability filter: disqualify any `cands` data vector whose `xq_*` symbol is stored through,
+# loaded unmapped, or leaked into a call/non-frame-store/non-dead-getter return in any MIR function.
+# local
+def xav_a64_csp_fv_mir_filter(mir_fns: list[Any], fns: dict[Any, Any], labels: dict[Any, Any], cands: dict[Any, Any], dead_getters: dict[Any, Any], items: list[Any], strict_esc: bool) -> dict[Any, Any]:
+    if (al_num_eq(al_len(cands), 0) or (mir_fns is None)):
+        return cands
+    else:
+        par_ret = xav_list_fold(
+            (lambda pr, it: (
+                (
+                    lambda fnm:
+                        (
+                            lambda lb:
+                                (
+                                    lambda np:
+                                        (
+                                            lambda nr:
+                                                (
+                                                    pr
+                                                    if al_equal(lb, "")
+                                                    else cons(map_put(head(pr), lb, (8 if (np > 8) else np)), map_put(tail(pr), lb, (8 if (nr > 8) else nr)))
+                                                )
+                                        )((xav_list_len(nth(4, it)) if pairp(nth(4, it)) else 1))
+                                )(xav_list_len(nth(2, it)))
+                        )(al_map_get_or(labels, fnm, ""))
+                )(xav_a64_csp_atom(nth(1, it)))
+                if (pairp(it) and al_equal(xav_a64_csp_head(it), "func") and (xav_list_len(it) >= 5))
+                else pr
+            )),
+            cons({}, {}),
+            (items if pairp(items) else None)
+        )
+        m0 = xav_list_fold(
+            (lambda st, fe: (
+                st
+                if ((not pairp(fe)) or
+                    (xav_list_len(fe) < 5) or
+                    (not al_truthy(xav_a64_insts_has_xq_p(nth(4, fe)))))
+                else (
+                    lambda sec:
+                        (
+                            lambda im:
+                                (
+                                    lambda fnf:
+                                        (
+                                            lambda af:
+                                                xav_a64_csp_fv_mir_map_fn(nth(4, fe), 0, (tail(tail(im)) if pairp(im) else None), af, cands, st)
+                                        )((
+                                                al_map_get_or(fns, xav_a64_csp_atom(nth(1, fnf)), None)
+                                                if (pairp(fnf) and al_equal(xav_a64_csp_head(fnf), "fn") and pairp(tail(fnf)))
+                                                else None
+                                            ))
+                                )((nth(1, im) if (pairp(im) and pairp(tail(im))) else None))
+                        )((nth(3, sec) if (pairp(sec) and (xav_list_len(sec) >= 4)) else None))
+                )((
+                        xav_a64_csp_find_sec(tail(tail(nth(6, fe))), None)
+                        if (al_num_eq(xav_list_len(fe), 7) and pairp(nth(6, fe)))
+                        else None
+                    ))
+            )),
+            cons({}, {}),
+            mir_fns
+        )
+        x2d = head(m0)
+        bad0 = tail(m0)
+        dead_lbls = al_map_fold((lambda m, k, _v: (lambda lb: (m if al_equal(lb, "") else map_put(m, lb, True)))(al_map_get_or(labels, k, ""))), {}, dead_getters)
+        bad1 = xav_list_fold(
+            (lambda bm, fe: (
+                bm
+                if ((not pairp(fe)) or
+                    (xav_list_len(fe) < 5) or
+                    (not al_truthy(xav_a64_insts_has_xq_p(nth(4, fe)))) or
+                    (str(nth(0, fe)) in dead_lbls))
+                else xav_a64_csp_fv_mir_scan_fn(fe, x2d, head(par_ret), tail(par_ret), strict_esc, bm)
+            )),
+            bad0,
+            mir_fns
+        )
+        bad_dn = al_map_fold((lambda m, lb, _v: (xav_a64_csp_fv_set_u(m, x2d.get(lb)) if (lb in x2d) else m)), {}, bad1)
+        if al_num_eq(al_len(bad_dn), 0):
+            return cands
+        else:
+            return al_map_fold((lambda m, k, v: (m if (k in bad_dn) else map_put(m, k, v))), {}, cands)
+
+# Check one verified AArch64 MIR entry `fent` (instruction vector `imap`, liveness CFG `cfg` or nil) against static-quote
+# immutability and the cold safepoint rules under the prepared dump module `lmod` (xav-a64-csp-prep): (values ok msg).
 def xav_a64_csp_check(fent: list[Any], imap, cfg, lmod) -> tuple[bool, str]:
-    if (not al_num_eq(xav_list_len(fent), 7)):
+    iv = (imap if vecp(imap) else vec(*(nth(4, fent))))
+    xqe = xav_a64_xq_store_err(fent, iv, cfg)
+    if (not (xqe is None)):
+        return (None, xqe)
+    elif (not al_num_eq(xav_list_len(fent), 7)):
         return (True, "OK")
     else:
         prep = (
@@ -2742,7 +4076,7 @@ def xav_a64_csp_check(fent: list[Any], imap, cfg, lmod) -> tuple[bool, str]:
             al_equal(xav_a64_csp_find_sec(tail(tail(ev)), None), "evidence lacks its (csp-v1 ...) section")):
             return (True, "OK")
         else:
-            err = xav_a64_csp_check_ev(prep, fent, ev, (imap if vecp(imap) else vec(*(nth(4, fent)))))
+            err = xav_a64_csp_check_ev(prep, fent, ev, iv)
             if (err is None):
                 return (True, "OK")
             else:

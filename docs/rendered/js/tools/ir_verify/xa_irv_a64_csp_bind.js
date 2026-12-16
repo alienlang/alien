@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 190 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 191 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -5436,6 +5436,8 @@ function xavA64SaLdpSpoff(op, ins, so0, spOff) {
     const o2 = al_wrap((o1 + 8n));
     const k1 = al_wrap((4000n + o1));
     const k2 = al_wrap((4000n + o2));
+    const u1 = al_wrap((7000n + o1));
+    const u2 = al_wrap((7000n + o2));
     const r1 = xavI1(ins);
     const r2 = xavI2(ins);
     const s1 = (
@@ -5443,10 +5445,20 @@ function xavA64SaLdpSpoff(op, ins, so0, spOff) {
         ? mapPut(((so0 === null) ? new Map() : so0), al_wrap((300n + r1)), (spOff.get(k1) ?? null))
         : so0
     );
-    if ((al_truthy(fixnump(r2)) && (r2 >= 0n) && (r2 < 30n) && spOff.has(k2))) {
-      return mapPut(((s1 === null) ? new Map() : s1), al_wrap((300n + r2)), (spOff.get(k2) ?? null));
+    const s2 = (
+      (al_truthy(fixnump(r2)) && (r2 >= 0n) && (r2 < 30n) && spOff.has(k2))
+        ? mapPut(((s1 === null) ? new Map() : s1), al_wrap((300n + r2)), (spOff.get(k2) ?? null))
+        : s1
+    );
+    const s3 = (
+      (al_truthy(fixnump(r1)) && (r1 >= 0n) && (r1 < 30n) && spOff.has(u1))
+        ? mapPut(((s2 === null) ? new Map() : s2), al_wrap((500n + r1)), (spOff.get(u1) ?? null))
+        : s2
+    );
+    if ((al_truthy(fixnump(r2)) && (r2 >= 0n) && (r2 < 30n) && spOff.has(u2))) {
+      return mapPut(((s3 === null) ? new Map() : s3), al_wrap((500n + r2)), (spOff.get(u2) ?? null));
     } else {
-      return s1;
+      return s3;
     }
   } else {
     return so0;
@@ -5466,7 +5478,7 @@ function xavA64SaLdSpoff(op, ins, d, off, spOff, spm1a, tcm1a, hasWr) {
       ? mapPut(((so0 === null) ? new Map() : so0), al_wrap((100n + d)), off)
       : so0
   );
-  const so1 = (
+  const so1b = (
     (al_truthy(isX) &&
       (off < 0n) &&
       (off >= -1000n) &&
@@ -5474,6 +5486,15 @@ function xavA64SaLdSpoff(op, ins, d, off, spOff, spm1a, tcm1a, hasWr) {
       spOff.has(al_wrap((4000n + off))))
       ? mapPut(((so1a === null) ? new Map() : so1a), al_wrap((300n + d)), (spOff.get(al_wrap((4000n + off))) ?? null))
       : so1a
+  );
+  const so1 = (
+    (al_truthy(isX) &&
+      (off < 0n) &&
+      (off >= -1000n) &&
+      (!(spOff === null)) &&
+      spOff.has(al_wrap((7000n + off))))
+      ? mapPut(((so1b === null) ? new Map() : so1b), al_wrap((500n + d)), (spOff.get(al_wrap((7000n + off))) ?? null))
+      : so1b
   );
   const hit380 = (
     al_truthy(isX)
@@ -5610,7 +5631,8 @@ function xavA64SpoffDel(so, r) {
     return null;
   } else {
     const s0a = (so.has(al_wrap((300n + r))) ? mapDel(so, al_wrap((300n + r))) : so);
-    const s0b0 = (s0a.has(al_wrap((500n + r))) ? mapDel(s0a, al_wrap((500n + r))) : s0a);
+    const s0b0a = (s0a.has(al_wrap((500n + r))) ? mapDel(s0a, al_wrap((500n + r))) : s0a);
+    const s0b0 = (s0b0a.has(al_wrap((550n + r))) ? mapDel(s0b0a, al_wrap((550n + r))) : s0b0a);
     const s0b1 = (
       (!s0b0.has(5030n))
         ? s0b0
@@ -5679,6 +5701,10 @@ function xavA64SpoffInvalSlot(so, lo, hi, dropAll) {
         (k < 4000n) &&
         (al_truthy(dropAll) || ((al_wrap((k - 4000n)) < hi) && (al_wrap((k - 3992n)) > lo))))) {
         return mapDel(m, k);
+      } else if (((k >= 6000n) &&
+        (k < 7000n) &&
+        (al_truthy(dropAll) || ((al_wrap((k - 7000n)) < hi) && (al_wrap((k - 6992n)) > lo))))) {
+        return mapDel(m, k);
       } else if (((k >= 100n) &&
         (k < 210n) &&
         (v < 0n) &&
@@ -5722,6 +5748,8 @@ function xavA64SpoffJoin(a, b) {
         if ((vb === v)) {
           return mapPut(acc, k, v);
         } else if (((k >= 500n) && (k < 530n) && (v < 2147483648n) && (vb < 2147483648n))) {
+          return mapPut(acc, k, ((v > vb) ? v : vb));
+        } else if (((k >= 6000n) && (k < 7000n) && (v < 2147483648n) && (vb < 2147483648n))) {
           return mapPut(acc, k, ((v > vb) ? v : vb));
         } else {
           return acc;
@@ -5793,6 +5821,73 @@ function xavA64SaGenericSpoff(op, ins, spOff, tcm, p0, p1, p2, p3, p4, p5) {
     }
   } else {
     return spOff;
+  }
+}
+
+/**
+ * Clear caller-parameter provenance (preserving `gen` bit 10) of `r` on a constant unsigned-bounded `(cmp-i r k)` edge
+ * (`0 <= r <= k < 4096`), since a value in `[0, 4095]` cannot hold a static code/data label address.
+ */
+/** @param {readonly unknown[]} st @param {readonly unknown[]} imap @param {bigint} s @param {bigint} i0 @returns {readonly unknown[]} */
+function xavA64SaUltSmallClear(st, imap, s, i0) {
+  if ((i0 < al_wrap((s + 1n)))) {
+    return st;
+  } else {
+    const p1 = al_at(imap, al_wrap((i0 - 1n)));
+    if ((al_eq(head(p1), sym("cmp-i")) &&
+      al_truthy(fixnump(xavI1(p1))) &&
+      (xavI1(p1) >= 0n) &&
+      (xavI1(p1) < 30n) &&
+      al_truthy(fixnump(xavI2(p1))) &&
+      (xavI2(p1) >= 0n) &&
+      (xavI2(p1) < 4096n))) {
+      const r = xavI1(p1);
+      const ov = xavA64PGet(
+        r,
+        al_at(st, 0n),
+        al_at(st, 1n),
+        al_at(st, 2n),
+        al_at(st, 3n),
+        al_at(st, 4n),
+        al_at(st, 5n)
+      );
+      const nv = (ov & 1024n);
+      if ((nv === ov)) {
+        return st;
+      } else {
+        const [q0, q1, q2, q3, q4, q5] = xavA64PSet(
+  r,
+  nv,
+  al_at(st, 0n),
+  al_at(st, 1n),
+  al_at(st, 2n),
+  al_at(st, 3n),
+  al_at(st, 4n),
+  al_at(st, 5n)
+);
+        return [
+          q0,
+          q1,
+          q2,
+          q3,
+          q4,
+          q5,
+          al_at(st, 6n),
+          al_at(st, 7n),
+          al_at(st, 8n),
+          al_at(st, 9n),
+          al_at(st, 10n),
+          al_at(st, 11n),
+          al_at(st, 12n),
+          al_at(st, 13n),
+          al_at(st, 14n),
+          al_at(st, 15n),
+          al_at(st, 16n)
+        ];
+      }
+    } else {
+      return st;
+    }
   }
 }
 

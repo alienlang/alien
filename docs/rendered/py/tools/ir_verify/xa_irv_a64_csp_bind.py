@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 190 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 191 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -4536,6 +4536,8 @@ def xav_a64_sa_ldp_spoff(op: str, ins: list[Any], so0: Any, sp_off: Any):
         o2 = al_wrap((o1 + 8))
         k1 = al_wrap((4000 + o1))
         k2 = al_wrap((4000 + o2))
+        u1 = al_wrap((7000 + o1))
+        u2 = al_wrap((7000 + o2))
         r1 = xav_i1(ins)
         r2 = xav_i2(ins)
         s1 = (
@@ -4543,10 +4545,20 @@ def xav_a64_sa_ldp_spoff(op: str, ins: list[Any], so0: Any, sp_off: Any):
             if (al_truthy(fixnump(r1)) and (r1 >= 0) and (r1 < 30) and (k1 in sp_off))
             else so0
         )
-        if (al_truthy(fixnump(r2)) and (r2 >= 0) and (r2 < 30) and (k2 in sp_off)):
-            return map_put(({} if (s1 is None) else s1), al_wrap((300 + r2)), sp_off.get(k2))
+        s2 = (
+            map_put(({} if (s1 is None) else s1), al_wrap((300 + r2)), sp_off.get(k2))
+            if (al_truthy(fixnump(r2)) and (r2 >= 0) and (r2 < 30) and (k2 in sp_off))
+            else s1
+        )
+        s3 = (
+            map_put(({} if (s2 is None) else s2), al_wrap((500 + r1)), sp_off.get(u1))
+            if (al_truthy(fixnump(r1)) and (r1 >= 0) and (r1 < 30) and (u1 in sp_off))
+            else s2
+        )
+        if (al_truthy(fixnump(r2)) and (r2 >= 0) and (r2 < 30) and (u2 in sp_off)):
+            return map_put(({} if (s3 is None) else s3), al_wrap((500 + r2)), sp_off.get(u2))
         else:
-            return s1
+            return s3
     else:
         return so0
 
@@ -4560,7 +4572,7 @@ def xav_a64_sa_ld_spoff(op: str, ins: list[Any], d: int, off: int, sp_off, spm1a
         if (al_truthy(has_wr) and al_truthy(is_x) and (d < 19) and (off < 0))
         else so0
     )
-    so1 = (
+    so1b = (
         map_put(({} if (so1a is None) else so1a), al_wrap((300 + d)), sp_off.get(al_wrap((4000 + off))))
         if (al_truthy(is_x) and
             (off < 0) and
@@ -4568,6 +4580,15 @@ def xav_a64_sa_ld_spoff(op: str, ins: list[Any], d: int, off: int, sp_off, spm1a
             (not (sp_off is None)) and
             (al_wrap((4000 + off)) in sp_off))
         else so1a
+    )
+    so1 = (
+        map_put(({} if (so1b is None) else so1b), al_wrap((500 + d)), sp_off.get(al_wrap((7000 + off))))
+        if (al_truthy(is_x) and
+            (off < 0) and
+            (off >= -1000) and
+            (not (sp_off is None)) and
+            (al_wrap((7000 + off)) in sp_off))
+        else so1b
     )
     hit380 = (
         (
@@ -4685,7 +4706,8 @@ def xav_a64_spoff_del(so, r: int):
         return None
     else:
         s0a = (map_del(so, al_wrap((300 + r))) if (al_wrap((300 + r)) in so) else so)
-        s0b0 = (map_del(s0a, al_wrap((500 + r))) if (al_wrap((500 + r)) in s0a) else s0a)
+        s0b0a = (map_del(s0a, al_wrap((500 + r))) if (al_wrap((500 + r)) in s0a) else s0a)
+        s0b0 = (map_del(s0b0a, al_wrap((550 + r))) if (al_wrap((550 + r)) in s0b0a) else s0b0a)
         s0b1 = (
             s0b0
             if (not (5030 in s0b0))
@@ -4734,10 +4756,12 @@ def xav_a64_spoff_inval_slot(so, lo: int, hi: int, drop_all: bool):
     else:
         s1 = al_map_fold((lambda m, k, v: (map_del(m, k) if ((k >= 3000) and
             (k < 4000) and
-            (al_truthy(drop_all) or ((al_wrap((k - 4000)) < hi) and (al_wrap((k - 3992)) > lo)))) else (map_del(m, k) if ((k >= 100) and
+            (al_truthy(drop_all) or ((al_wrap((k - 4000)) < hi) and (al_wrap((k - 3992)) > lo)))) else (map_del(m, k) if ((k >= 6000) and
+            (k < 7000) and
+            (al_truthy(drop_all) or ((al_wrap((k - 7000)) < hi) and (al_wrap((k - 6992)) > lo)))) else (map_del(m, k) if ((k >= 100) and
             (k < 210) and
             (v < 0) and
-            (al_truthy(drop_all) or ((v < hi) and (al_wrap((v + 8)) > lo)))) else m))), so, so)
+            (al_truthy(drop_all) or ((v < hi) and (al_wrap((v + 8)) > lo)))) else m)))), so, so)
         if al_num_eq(al_len(s1), 0):
             return None
         else:
@@ -4763,7 +4787,7 @@ def xav_a64_spoff_join(a, b):
             if (not (k in b))
             else (
                 lambda vb:
-                    (map_put(acc, k, v) if al_num_eq(vb, v) else (map_put(acc, k, (v if (v > vb) else vb)) if ((k >= 500) and (k < 530) and (v < 2147483648) and (vb < 2147483648)) else acc))
+                    (map_put(acc, k, v) if al_num_eq(vb, v) else (map_put(acc, k, (v if (v > vb) else vb)) if ((k >= 500) and (k < 530) and (v < 2147483648) and (vb < 2147483648)) else (map_put(acc, k, (v if (v > vb) else vb)) if ((k >= 6000) and (k < 7000) and (v < 2147483648) and (vb < 2147483648)) else acc)))
             )(b.get(k))
         )), {}, a)
         if al_num_eq(al_len(m), 0):
@@ -4824,6 +4848,58 @@ def xav_a64_sa_generic_spoff(op: str, ins: list[Any], sp_off, tcm: int, p0: int,
             return sp_off
     else:
         return sp_off
+
+# Clear caller-parameter provenance (preserving `gen` bit 10) of `r` on a constant unsigned-bounded `(cmp-i r k)` edge
+# (`0 <= r <= k < 4096`), since a value in `[0, 4095]` cannot hold a static code/data label address.
+def xav_a64_sa_ult_small_clear(st: list[Any], imap: list[Any], s: int, i0: int) -> list[Any]:
+    if (i0 < al_wrap((s + 1))):
+        return st
+    else:
+        p1 = al_at(imap, al_wrap((i0 - 1)))
+        if (al_eq(head(p1), sym("cmp-i")) and
+            al_truthy(fixnump(xav_i1(p1))) and
+            (xav_i1(p1) >= 0) and
+            (xav_i1(p1) < 30) and
+            al_truthy(fixnump(xav_i2(p1))) and
+            (xav_i2(p1) >= 0) and
+            (xav_i2(p1) < 4096)):
+            r = xav_i1(p1)
+            ov = xav_a64_p_get(r, al_at(st, 0), al_at(st, 1), al_at(st, 2), al_at(st, 3), al_at(st, 4), al_at(st, 5))
+            nv = (ov & 1024)
+            if al_num_eq(nv, ov):
+                return st
+            else:
+                q0, q1, q2, q3, q4, q5 = xav_a64_p_set(
+    r,
+    nv,
+    al_at(st, 0),
+    al_at(st, 1),
+    al_at(st, 2),
+    al_at(st, 3),
+    al_at(st, 4),
+    al_at(st, 5)
+)
+                return [
+                    q0,
+                    q1,
+                    q2,
+                    q3,
+                    q4,
+                    q5,
+                    al_at(st, 6),
+                    al_at(st, 7),
+                    al_at(st, 8),
+                    al_at(st, 9),
+                    al_at(st, 10),
+                    al_at(st, 11),
+                    al_at(st, 12),
+                    al_at(st, 13),
+                    al_at(st, 14),
+                    al_at(st, 15),
+                    al_at(st, 16)
+                ]
+        else:
+            return st
 
 # When `eq-p` holds after `(cmp-i r k)` with `0 <= r < 30` and `0 <= k < 4096`, `r` equals small integer `k` and cannot
 # hold any static label or pointer: clear `r`'s provenance and set `tcm`'s unboxed `nt5` bit `30+r`.

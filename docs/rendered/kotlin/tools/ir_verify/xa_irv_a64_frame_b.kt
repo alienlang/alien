@@ -735,21 +735,13 @@ private fun xavA64SaStepStore(ins: List<Any?>, imap: Any?, idx: Long, p0: Long, 
     val dbase = xavA64DynStoreBase(ins)
     if (dbase >= 0L) {
         val didx = xavA64DynIndex(ins)
-        val stB = run {
-            if (dbase == 31L ||
-                dbase == 29L ||
-                dbase == 28L ||
-                !(((spm or tcm) and xavA64RegBit(dbase, null)) == 0L)) {
-                0L
-            } else {
-                xavA64PGet(dbase, p0, p1, p2, p3, p4, p5)
-            }
-        }
-        val stI = if (didx >= 0L && didx < 30L) xavA64PGet(didx, p0, p1, p2, p3, p4, p5) else 0L
-        val stM = stB or stI
-        val dp = if (xavA64FpStoreOpP(op) != null) xavA64FpGet(xavI1(ins), fp0, fp1, fph) else xavA64PGet(xavI1(ins), p0, p1, p2, p3, p4, p5)
         val isSp = (dbase == 31L || dbase == 29L || !((spm and xavA64RegBit(dbase, null)) == 0L))
         val isTc = (dbase == 28L || !((tcm and xavA64RegBit(dbase, null)) == 0L))
+        val stB = if (isSp != null || isTc != null) 0L else xavA64PGet(dbase, p0, p1, p2, p3, p4, p5)
+        val stI0 = if (didx >= 0L && didx < 30L) xavA64PGet(didx, p0, p1, p2, p3, p4, p5) else 0L
+        val stI = if (!(isSp != null) && !(isTc != null) && spOff != null && spOff.containsKey(550L + didx)) stI0 and 1024L else stI0
+        val stM = stB or stI
+        val dp = if (xavA64FpStoreOpP(op) != null) xavA64FpGet(xavI1(ins), fp0, fp1, fph) else xavA64PGet(xavI1(ins), p0, p1, p2, p3, p4, p5)
         return listOf(
             spSa,
             if (isSp != null) spUnk or dp else spUnk,
@@ -881,7 +873,14 @@ private fun xavA64SaStepGeneric(ins: List<Any?>, p0: Long, p1: Long, p2: Long, p
                             } else {
                                 0L
                             }
-                        } or ((if (tcP != null) 512L or xavA64SaTcOut(tc) else 0L) or ((if (xstrB) 0L else xavA64PGet(b, p0, p1, p2, p3, p4, p5)) or xavA64PGet(di, p0, p1, p2, p3, p4, p5))), if (tcP != null) 4294967296L else 0L)
+                        } or ((if (tcP != null) 512L or xavA64SaTcOut(tc) else 0L) or ((if (xstrB) 0L else xavA64PGet(b, p0, p1, p2, p3, p4, p5)) or run {
+                            val dp0 = xavA64PGet(di, p0, p1, p2, p3, p4, p5)
+                            if (spOff != null && spOff.containsKey(550L + di)) {
+                                dp0 and 1024L
+                            } else {
+                                dp0
+                            }
+                        })), if (tcP != null) 4294967296L else 0L)
                     }
                     else -> {
                         xavA64SaLoadw(
@@ -1833,7 +1832,12 @@ private fun xavA64SaBlkStep(fctx: List<Any?>, s: Long, i: Long, e: Long, p0: Lon
                         so1a
                     }
                 }
-                val so1b = if (op == "mov-rr" && d == 1L) xavA64SaAlu1Spoff(op, imap, i, d, sr, so1r) else so1r
+                val so1b = xavA64SaStepU8idx(
+                    op,
+                    ins,
+                    spOff,
+                    if (op == "mov-rr" && d == 1L) xavA64SaAlu1Spoff(op, imap, i, d, sr, so1r) else so1r
+                )
                 val so1 = if (isRo != null) xavA64SaStepRoUbnd(op, ins, imap, i, spOff, so1b) else so1b
                 if (fixnump(d) != null && d >= 0L && d < 30L) {
                     val db = xavBit(d)
@@ -1952,7 +1956,12 @@ private fun xavA64SaBlkStep(fctx: List<Any?>, s: Long, i: Long, e: Long, p0: Lon
                     val tcm1a = ((tcm and 1073741823L) and k) or (268435456L or (tcm and 576460751229681664L))
                     val xk1 = if (d == 0L) -281474976710657L else x0k
                     val (so1a, spm1, tcm1) = xavA64SaLdSpoff(op, ins, d, off, spOff, spm1a, tcm1a, hasWr)
-                    val so1 = if (isRo != null) xavA64SaStepRoUbnd(op, ins, imap, i, spOff, so1a) else so1a
+                    val so1 = xavA64SaStepU8idx(
+                        op,
+                        ins,
+                        spOff,
+                        if (isRo != null) xavA64SaStepRoUbnd(op, ins, imap, i, spOff, so1a) else so1a
+                    )
                     val (v0, tr) = xavA64SaLoadw(
                         xavI2(ins),
                         off,
@@ -2061,7 +2070,12 @@ private fun xavA64SaBlkStep(fctx: List<Any?>, s: Long, i: Long, e: Long, p0: Lon
                 val stM = (st1 and 1023L) or (if ((st1 and 2048L) == 0L) 0L else 512L)
                 val acc0 = if (stM == 0L) acc else (acc + (5L to acc[5] or stM))
                 val acc1 = if ((st1 and 2048L) == 0L) acc0 else (acc0 + (7L to acc0[7] or 4294967296L))
-                val so1 = xavA64SaSpoffStore(op, ins, spRel, spOff, spm, tcm, p0, p1, p2, p3, p4, p5)
+                val so1 = xavA64SaSpoffUbStore(
+                    op,
+                    ins,
+                    spOff,
+                    xavA64SaSpoffStore(op, ins, spRel, spOff, spm, tcm, p0, p1, p2, p3, p4, p5)
+                )
                 return xavA64SaBlkStep(
                     fctx,
                     s,
@@ -2496,13 +2510,18 @@ private fun xavA64SaBlkStep(fctx: List<Any?>, s: Long, i: Long, e: Long, p0: Lon
                     spRel,
                     spOff,
                     fctx[6],
-                    xavA64SaStrPayLdP(op, ins, imap, i, spOff, fctx[8])
+                    xavA64SaStrPayLdP(op, ins, imap, i, spOff, fctx[8], fctx[1], fctx[10])
                 )
                 val stM = (st1 and 1023L) or (if ((st1 and 2048L) == 0L) 0L else 512L)
                 val trM = if ((st1 and 2048L) == 0L) tr1 else tr1 or 4294967296L
                 val acc0 = if (stM == 0L) acc else (acc + (5L to acc[5] or stM))
                 val acc1 = if (trM == 0L) acc0 else (acc0 + (7L to xavA64SaTrOr(acc0[7], trM)))
-                val so1 = if (isRo != null) xavA64SaStepRoUbnd(op, ins, imap, i, spOff, nv[15]) else nv[15]
+                val so1 = xavA64SaStepU8idx(
+                    op,
+                    ins,
+                    spOff,
+                    if (isRo != null) xavA64SaStepRoUbnd(op, ins, imap, i, spOff, nv[15]) else nv[15]
+                )
                 val xk1 = if ((xavA64GprWriteMask(ins) and 1L) == 0L) x0k else -281474976710657L
                 return xavA64SaBlkStep(
                     fctx,
@@ -2979,7 +2998,19 @@ private fun xavA64SaSolve(inq: List<Any?>, inM: Map<Any?, Any?>, cfg: List<Any?>
                                 f1
                             }
                         }
-                        val f2b = if (isBc != null && hasGen != null && bcc == "ne") xavA64SaEqSmallClear(f2a, imap, br.first, br.second - 1L, true) else f2a
+                        val f2b = run {
+                            when {
+                                (isBc != null && hasGen != null && bcc == "ne") -> {
+                                    xavA64SaEqSmallClear(f2a, imap, br.first, br.second - 1L, true)
+                                }
+                                (isBc != null && (member(bcc, listOf("cs", "hs", "ae", "hi", "a"))) != null) -> {
+                                    xavA64SaUltSmallClear(f2a, imap, br.first, br.second - 1L)
+                                }
+                                else -> {
+                                    f2a
+                                }
+                            }
+                        }
                         val f2 = if (isBc != null && hasGen != null && bcc == "ne") xavA64SaMarkNt5(f2b, imap, br.first, br.second - 1L, true) else f2b
                         if (lop == "cbnz" && xavI1(lastIns) == 0L && (f2[9] and 2147483648L) == 0L) {
                             (f2 + (9L to f2[9] or 2147483648L))
@@ -3021,7 +3052,19 @@ private fun xavA64SaSolve(inq: List<Any?>, inM: Map<Any?, Any?>, cfg: List<Any?>
                             stTk0
                         }
                     }
-                    val stTk2 = if (isBc != null && hasGen != null && bcc == "eq") xavA64SaEqSmallClear(stTk1, imap, br.first, br.second - 1L, true) else stTk1
+                    val stTk2 = run {
+                        when {
+                            (isBc != null && hasGen != null && bcc == "eq") -> {
+                                xavA64SaEqSmallClear(stTk1, imap, br.first, br.second - 1L, true)
+                            }
+                            (isBc != null && (member(bcc, listOf("cc", "lo", "b", "ls", "be"))) != null) -> {
+                                xavA64SaUltSmallClear(stTk1, imap, br.first, br.second - 1L)
+                            }
+                            else -> {
+                                stTk1
+                            }
+                        }
+                    }
                     val stTk3 = if (isBc != null && hasGen != null && bcc == "eq") xavA64SaMarkNt5(stTk2, imap, br.first, br.second - 1L, true) else stTk2
                     val stTk = if (isRo != null) xavA64SaRefineRoUbnd(stTk3, imap, br.first, br.second - 1L, true) else stTk3
                     if ((!(stFt == stOut) || !(stTk == stOut)) && ft < nth(2L, cfg)) {
@@ -3063,7 +3106,19 @@ private fun xavA64SaEvalFn(cfg: List<Any?>, sums: Map<Any?, Any?>, cloGen: Long,
         val fp1 = if (hasFp) 17596482060544L else 0L
         val fph = if (hasFp) 4294901760L else 0L
         val spm0 = xavA64SpmPack(536870912L, 0L, 31L, 0L, 31L)
-        val fctx = listOf(nth(0L, cfg), nth(3L, cfg), sums, cloGen, retM, cloStin, 0L, cloAstin, xlens, fnFl)
+        val fctx = listOf(
+            nth(0L, cfg),
+            nth(3L, cfg),
+            sums,
+            cloGen,
+            retM,
+            cloStin,
+            0L,
+            cloAstin,
+            xlens,
+            fnFl,
+            Pair(nth(4L, cfg), (nth(5L, cfg))[0])
+        )
         val acc0 = listOf(0L, 0L, 0L, 0L, 0L, 0L, -281474976710658L, 0L)
         val tcm0 = 576460751498117120L
         val res = run {
@@ -3098,7 +3153,19 @@ private fun xavA64SaEvalFn(cfg: List<Any?>, sums: Map<Any?, Any?>, cloGen: Long,
                     ((res[1] or (res[2] or (res[3] or res[4]))) and 550293209600L) == 0L) {
                     thi or ((tr0 and 8589934336L) or 2199023255552L)
                 } else {
-                    val fctx2 = listOf(nth(0L, cfg), nth(3L, cfg), sums, cloGen, retM, cloStin, 1L, cloAstin, xlens, fnFl)
+                    val fctx2 = listOf(
+                        nth(0L, cfg),
+                        nth(3L, cfg),
+                        sums,
+                        cloGen,
+                        retM,
+                        cloStin,
+                        1L,
+                        cloAstin,
+                        xlens,
+                        fnFl,
+                        Pair(nth(4L, cfg), (nth(5L, cfg))[0])
+                    )
                     val acc2 = listOf(0L, 0L, 0L, 0L, 0L, 0L, -281474976710658L, 0L)
                     val pr = run {
                         if (nth(2L, cfg) == 1L) {
@@ -3137,7 +3204,19 @@ private fun xavA64SaEvalFn(cfg: List<Any?>, sums: Map<Any?, Any?>, cloGen: Long,
                 if ((res[5] and 512L) == 0L) {
                     tr1 or 1125899906842624L
                 } else {
-                    val fctx3 = listOf(nth(0L, cfg), nth(3L, cfg), sums, cloGen, retM, cloStin, 2L, cloAstin, xlens, fnFl)
+                    val fctx3 = listOf(
+                        nth(0L, cfg),
+                        nth(3L, cfg),
+                        sums,
+                        cloGen,
+                        retM,
+                        cloStin,
+                        2L,
+                        cloAstin,
+                        xlens,
+                        fnFl,
+                        Pair(nth(4L, cfg), (nth(5L, cfg))[0])
+                    )
                     val acc3 = listOf(0L, 0L, 0L, 0L, 0L, 0L, -281474976710658L, 0L)
                     val prh = run {
                         if (nth(2L, cfg) == 1L) {
