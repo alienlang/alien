@@ -2570,8 +2570,7 @@ func xaBeWasmInlineMemP(_ bi: Any?, _ fx_2: Any?, _ mc: Any?) -> Any? {
                 let ilb = fx_2["in-loop-blks"]
                 return (ilb != nil && ilb[bi] != nil)
             }()) ||
-            (!((xaBeWasmO(mc, "compact")) != nil) &&
-                fx_2["use-tlim8"] != nil &&
+            (fx_2["use-tlim8"] != nil &&
                 ({
                     let scfg = fx_2["scfg"]
                     return (scfg != nil &&

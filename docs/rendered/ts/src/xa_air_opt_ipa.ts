@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 220 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 221 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1260,10 +1260,33 @@ export function xaAirIpaInstsCloNewP(insts: unknown, i: bigint, n: bigint): unkn
   }
 }
 
-/** Specializes HOF call sites inside one `-O2` (`loop-opt`) caller function, skipping one-shot `__air_top_init`. */
+/** True when any function in `fns` is `-O2` (`loop-opt`) without `"opt-size"` or `"wasm-compact"`. */
+// local
+function xaAirIpaAnyHotLoopOptP(fns: unknown): unknown {
+  if ((fns === null)) {
+    return null;
+  } else if (al_truthy((() => {
+    const at = xaAirFnAttrs(head(fns));
+    return (
+      al_truthy(xaAirVHasAttrP(at, "loop-opt"))
+        ? (
+          al_bool((!(al_truthy(xaAirVHasAttrP(at, "opt-size"))))) &&
+          al_bool((!(al_truthy(xaAirVHasAttrP(at, "wasm-compact")))))
+        )
+        : null
+    );
+  })())) {
+    return true;
+  } else {
+    return xaAirIpaAnyHotLoopOptP(tail(fns));
+  }
+}
+
+/** Specializes HOF call sites inside one `-O2` (`loop-opt`) caller function, skipping one-shot `__air_top_init` and `"opt-size"`. */
 export function xaAirIpaHofCaller(fn: unknown, st: unknown): unknown {
   if (((!al_truthy(xaAirIpaLoopOptP(fn))) ||
     al_truthy(xaAirIpaTopInitP(fn)) ||
+    al_truthy(xaAirVHasAttrP(xaAirFnAttrs(fn), "opt-size")) ||
     (!(al_truthy(xaAirIpaBlksCloNewP(xaAirFnBlocks(fn), 0n, al_len(xaAirFnBlocks(fn)))))))) {
     return cons(fn, st);
   } else {
@@ -1307,10 +1330,7 @@ export function xaAirIpaSpecHofLoop(fs: unknown, orig: unknown, st: unknown, acc
 
 /** Pass A entry point: specializes HOF call sites in `-O2` (`loop-opt`) callers (up to 2 rounds, <= 24 HOF clones total). */
 export function xaAirIpaSpecHof(funcs: unknown, dataKinds: unknown): unknown {
-  if (((!al_truthy(xaAirOptParAnyLoopOptP(funcs))) ||
-    (pairp(funcs) &&
-      (al_truthy(xaAirVHasAttrP(xaAirFnAttrs(head(funcs)), "opt-size")) ||
-        al_truthy(xaAirVHasAttrP(xaAirFnAttrs(head(funcs)), "wasm-compact")))))) {
+  if ((!al_truthy(xaAirIpaAnyHotLoopOptP(funcs)))) {
     return funcs;
   } else {
     const fm = xaAirSroaFnMap(funcs, new Map());

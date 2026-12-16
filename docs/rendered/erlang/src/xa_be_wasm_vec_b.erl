@@ -1,6 +1,6 @@
 % [Alien pure view (erlang) | 142 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_be_wasm_push_cmp/6, xa_be_wasm_push_br_cond/5, xa_be_wasm_emit_tree/5, xa_be_wasm_parse_stubs_str/1, xa_be_wasm_diet_stub_specs/0, xa_be_wasm_slot_fidx_map/5, xa_be_wasm_diet_stub_body/2, xa_be_wasm_divrem_norm/4, xa_be_wasm_divrem_diet/5, xa_be_wasm_emit_loadx_diet/4, xa_be_wasm_fcmp_diet/4, xa_be_wasm_emit_storex_diet/4, xa_be_wasm_w256_fn/2, xa_be_wasm_vpair_plan/7, xa_be_wasm_emit_vpair/7, xa_be_wasm_nloops/4, xa_be_wasm_emit_nloop_br/5, xa_be_wasm_emit_nloop_back/5, xa_be_wasm_gd_scan_blks/5, xa_be_wasm_gd_tag_tail/2, xa_be_wasm_gd_err_str/1, xa_be_wasm_gd_prefix_rev/4, xa_be_wasm_gd_keep_tail/7, xa_be_wasm_gd_fresh/4, xa_be_wasm_diet_guards_mod/3, xa_be_wasm_verify_bin_opts/2, xa_be_wasm_v_max_slots/1, xa_be_wasm_v_avail_bytes/1, xa_be_wasm_verify_ir_mod/3, xa_be_wasm_adj_peers/3, xa_be_wasm_adj_set/3, xa_be_wasm_build_adj/3, xa_be_wasm_used_colors/3, xa_be_wasm_first_free_color/2, xa_be_wasm_color_loop/5, xa_be_wasm_slot_work_over_p/4, xa_be_wasm_slot_scan_assign_cap/5, xa_be_wasm_slot_scan_assign/4, xa_be_wasm_ssync_owners/3, xa_be_wasm_ssync_kill_clob/4]).
+-export([xa_be_wasm_push_cmp/6, xa_be_wasm_push_br_cond/5, xa_be_wasm_emit_tree/5, xa_be_wasm_parse_stubs_str/1, xa_be_wasm_diet_stub_specs/0, xa_be_wasm_slot_fidx_map/5, xa_be_wasm_diet_stub_body/2, xa_be_wasm_divrem_norm/4, xa_be_wasm_divrem_diet/5, xa_be_wasm_emit_loadx_diet/4, xa_be_wasm_fcmp_diet/4, xa_be_wasm_emit_storex_diet/4, xa_be_wasm_w256_fn/2, xa_be_wasm_vpair_plan/7, xa_be_wasm_emit_vpair/7, xa_be_wasm_nloops/4, xa_be_wasm_emit_nloop_br/5, xa_be_wasm_emit_nloop_back/5, xa_be_wasm_gd_scan_blks/5, xa_be_wasm_gd_tag_tail/2, xa_be_wasm_gd_err_str/1, xa_be_wasm_gd_prefix_rev/4, xa_be_wasm_gd_keep_tail/7, xa_be_wasm_gd_fresh/4, xa_be_wasm_diet_guards_mod/3, xa_be_wasm_verify_bin_opts/2, xa_be_wasm_v_shadow_one/4, xa_be_wasm_v_max_slots/1, xa_be_wasm_v_avail_bytes/1, xa_be_wasm_verify_ir_mod/3, xa_be_wasm_adj_peers/3, xa_be_wasm_adj_set/3, xa_be_wasm_build_adj/3, xa_be_wasm_used_colors/3, xa_be_wasm_first_free_color/2, xa_be_wasm_color_loop/5, xa_be_wasm_slot_work_over_p/4, xa_be_wasm_slot_scan_assign_cap/5, xa_be_wasm_slot_scan_assign/4, xa_be_wasm_ssync_owners/3, xa_be_wasm_ssync_kill_clob/4]).
 
 %% Push a pure unary op expression onto the Wasm stack; returns `(list acc mc valtype)`.
 % local
@@ -5261,11 +5261,27 @@ xa_be_wasm_v_count_vals(Ks, Vt, N) ->
     end.
 
 %% Verify one lowered AIR-L function `f` against `max-slots` and optional target total shadow-frame cap `avail-bytes`.
-% local
 xa_be_wasm_v_shadow_one(F, MaxSlots, AvailBytes, Mc) ->
-    Vt = xa_air_fn_valtbl(F),
+    Ns = case (not (Mc =:= nil orelse Mc =:= [])) of
+        true ->
+            xa_be_wasm_o(Mc, "no-simd");
+        false -> nil
+    end,
+    F0 = case (Mc =:= nil orelse Mc =:= []) of
+        true -> F;
+        false -> case al_truthy(Ns) of
+            true -> xa_air_opt_lv_avx2_strip_fn(F);
+            false -> xa_be_wasm_w256_fn(F, Mc)
+        end
+    end,
+    F1 = case al_truthy(Ns) of
+        true -> xa_be_wasm_nosimd_fn(F0);
+        false -> F0
+    end,
+    F2 = xa_be_wasm_prune_fn(F1),
+    Vt = xa_air_fn_valtbl(F2),
     Nv = xa_be_wasm_v_count_vals(maps:keys(Vt), Vt, 0),
-    Blks = xa_air_fn_blocks(F),
+    Blks = xa_air_fn_blocks(F2),
     Nb = xa_air_v_nblks(Blks),
     Nogc = case (Mc =:= nil orelse Mc =:= []) of
         true -> #{};
@@ -5279,10 +5295,10 @@ xa_be_wasm_v_shadow_one(F, MaxSlots, AvailBytes, Mc) ->
     FnRes = begin
         Info = case ((Mc =:= nil orelse Mc =:= []) orelse al_null(maps:get("fns", Mc, nil))) of
             true -> nil;
-            false -> xa_be_wasm_fn_info(xa_air_fn_name(F), Mc)
+            false -> xa_be_wasm_fn_info(xa_air_fn_name(F2), Mc)
         end,
         case (Info =:= nil orelse Info =:= []) of
-            true -> xa_be_wasm_res_vts(xa_air_fn_rets(F));
+            true -> xa_be_wasm_res_vts(xa_air_fn_rets(F2));
             false -> xa_be_wasm_info_rvts(Info)
         end
     end,
@@ -5302,39 +5318,100 @@ xa_be_wasm_v_shadow_one(F, MaxSlots, AvailBytes, Mc) ->
         true -> nil;
         false -> al_nth(4, Scan)
     end,
-    Nat = case (not al_truthy(HasCall)) of
-        true -> 0;
+    Fps = xa_air_fn_params(F2),
+    Np = xa_list_len(Fps),
+    Np3 = al_wrap((3 * Np)),
+    Al = case (not al_truthy(HasCall)) of
+        true -> nil;
         false ->
-            Fps = xa_air_fn_params(F),
-            Np = xa_list_len(Fps),
             Eps = case (Nb > 0) of
                 true -> xa_air_blk_params(xa_air_v_blk_at(Blks, 0));
                 false -> nil
             end,
             Sp = xa_be_wasm_seed_params(Fps, Eps, 0, #{}, #{}),
-            Al = xa_be_wasm_assign_locals(Blks, 0, Nb, al_car(Sp), al_cdr(Sp), Np, nil),
-            Ntemp = case (al_truthy(xa_be_wasm_has_v128_local_p(al_nth(3, Al))) orelse
-                al_truthy(xa_be_wasm_fn_has_sdot_p(Blks, 0, Nb)) orelse
-                al_truthy(xa_be_wasm_fn_has_f64_loadx_p(Blks, 0, Nb))) of
-                true -> 21;
-                false -> 17
-            end,
-            xa_be_wasm_native_reserve(al_wrap((Np + al_wrap((Ntemp + xa_list_len(al_nth(3, Al)))))))
+            xa_be_wasm_assign_locals(Blks, 0, Nb, al_car(Sp), al_cdr(Sp), Np, nil)
     end,
-    Rb = al_wrap((xa_be_wasm_align(R, 16) + Nat)),
-    WorstTot = al_wrap((al_wrap((8 * al_wrap((al_wrap((Nv + S)) + 2)))) + Rb)),
+    Ntemp = case (Al =:= nil orelse Al =:= []) of
+        true -> 0;
+        false -> case (al_truthy(xa_be_wasm_has_v128_local_p(al_nth(3, Al))) orelse
+            al_truthy(xa_be_wasm_fn_has_sdot_p(Blks, 0, Nb)) orelse
+            al_truthy(xa_be_wasm_fn_has_f64_loadx_p(Blks, 0, Nb))) of
+            true -> 21;
+            false -> 17
+        end
+    end,
+    NlocRaw = case (Al =:= nil orelse Al =:= []) of
+        true -> 0;
+        false -> xa_list_len(al_nth(3, Al))
+    end,
+    Nat = case (not al_truthy(HasCall)) of
+        true -> 0;
+        false -> xa_be_wasm_native_reserve(al_wrap((Np3 + al_wrap((Ntemp + NlocRaw)))))
+    end,
+    RAl = xa_be_wasm_align(R, 16),
+    Ssp384P = case al_truthy(HasCall) of
+        true ->
+            case (S =:= 0) of
+                true ->
+                    case (R =:= 0) of
+                        true ->
+                            case (not (Mc =:= nil orelse Mc =:= [])) of
+                                true ->
+                                    case (not al_null(maps:get("fns", Mc, nil))) of
+                                        true ->
+                                            begin
+                                                Ng = xa_air_v_has_attr_p(xa_air_fn_attrs(F2), "noguard"),
+                                                ((not al_null(xa_be_wasm_fn_info(
+                                                        case al_truthy(Ng) of
+                                                            true -> "__wasm_pro_ssp384_ng";
+                                                            false -> "__wasm_pro_ssp384"
+                                                        end,
+                                                        Mc
+                                                    ))) andalso
+                                                    (not al_null(xa_be_wasm_fn_info("__wasm_epi_ssp384", Mc))))
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end,
+    WorstTot0 = al_wrap((al_wrap((8 * al_wrap((al_wrap((Nv + S)) + 2)))) + al_wrap((RAl + Nat)))),
+    WorstTot = case (al_truthy(Ssp384P) andalso (WorstTot0 < 384)) of
+        true -> 384;
+        false -> WorstTot0
+    end,
     case ((Nv =< MaxSlots) andalso ((AvailBytes =< 0) orelse (WorstTot =< AvailBytes))) of
         true -> nil;
         false ->
             Cfg = xa_be_wasm_cfg_info(Blks, Vt),
             Livein = xa_be_wasm_live_fix(al_nth(2, Cfg), #{}, Nb),
             Across = xa_be_wasm_across_all(Blks, al_nth(2, Cfg), Livein, 0, Nb, Vt, Nogc, #{}),
-            K = al_cdr(xa_be_wasm_assign_slots(maps:keys(Across), Across, #{}, 0)),
-            Tot = al_wrap((al_wrap((8 * al_wrap((al_wrap((K + S)) + 2)))) + Rb)),
+            Sl = xa_be_wasm_assign_slots(maps:keys(Across), Across, #{}, 0),
+            K = al_cdr(Sl),
+            NatEst = case (not al_truthy(HasCall)) of
+                true -> 0;
+                false ->
+                    Kc = al_car(xa_be_wasm_kconst_map(Blks, Nb, al_nth(1, Al), nil)),
+                    _Th1 = xa_be_wasm_build_trees(Blks, Nb, Kc, #{}, al_car(Sl)),
+                    _Th2 = xa_be_wasm_est_nlocals(NlocRaw, Kc, #{}, _Th1),
+                    _Th3 = al_wrap((Ntemp + _Th2)),
+                    _Th4 = al_wrap((Np3 + _Th3)),
+                    xa_be_wasm_native_reserve(_Th4)
+            end,
+            Tot0 = al_wrap((al_wrap((8 * al_wrap((al_wrap((K + S)) + 2)))) + al_wrap((RAl + NatEst)))),
+            Tot = case (al_truthy(Ssp384P) andalso (K =:= 0) andalso (Tot0 < 384)) of
+                true -> 384;
+                false -> Tot0
+            end,
             case (K > MaxSlots) of
-                true -> ("function " ++ (al_str(xa_air_fn_name(F)) ++ (" requires " ++ (al_str(K) ++ (" shadow slots exceeding target cap " ++ al_str(MaxSlots))))));
+                true -> ("function " ++ (al_str(xa_air_fn_name(F2)) ++ (" requires " ++ (al_str(K) ++ (" shadow slots exceeding target cap " ++ al_str(MaxSlots))))));
                 false -> case ((AvailBytes > 0) andalso (Tot > AvailBytes)) of
-                    true -> ("function " ++ (al_str(xa_air_fn_name(F)) ++ (" requires " ++ (al_str(Tot) ++ (" shadow-frame bytes exceeding target cap " ++ al_str(AvailBytes))))));
+                    true -> ("function " ++ (al_str(xa_air_fn_name(F2)) ++ (" requires " ++ (al_str(Tot) ++ (" shadow-frame bytes exceeding target cap " ++ al_str(AvailBytes))))));
                     false -> nil
                 end
             end
