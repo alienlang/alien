@@ -653,10 +653,11 @@ pub fn xa_air_opt_kb_width(ty: Val) -> i64 {
     }
 }
 
-/// `(l.zext (type i64) x)` is in [0, 2^w - 1] and `(l.sext (type i64) x)` in [-2^(w-1), 2^(w-1) - 1] for the
-/// width w of x's type.
+/// `(l.zext (type i64) x)` (or 1-arg `(l.zext x)`) is in `[0, 2^w - 1]` and `(l.sext ... x)` in `[-2^(w-1), 2^(w-1) - 1]`.
 pub fn xa_air_opt_kb_ext(zext_p: Val, args: Val, valtbl: Val) -> Val {
-    let w = xa_air_opt_kb_width(xa_air_v_op_type(nth(1, args), valtbl));
+    let has_ty = (pairp(args) && al_eq(xa_air_v_op_tag(head(args)), sym("imm-type")));
+    let src = (if al_truthy(&(has_ty)) { (if pairp(tail(args)) { nth(1, args) } else { None }) } else { (if pairp(args) { head(args) } else { None }) });
+    let w = (if src.is_none() { 0 } else { xa_air_opt_kb_width(xa_air_v_op_type(src, valtbl)) });
     if (w == 0) {
         None
     } else if al_truthy(&(zext_p)) {

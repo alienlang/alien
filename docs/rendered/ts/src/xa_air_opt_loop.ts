@@ -3635,38 +3635,40 @@ export function xaAirOptLoopWfPlan(fx: unknown, lp: unknown, iv: unknown, cks: u
 export function xaAirOptLoopWfConds(wf: unknown, am: unknown, ms: unknown, terms: unknown, fx: unknown): unknown {
   const sb = xaAirOptLoopEmit(ms, "lv_sb", "i64", "l.tc.load", [[sym("imm-type"), "i64"], [sym("imm-sym"), "sandbox"]], fx);
   const cs = xaAirOptLoopEmit(tail(sb), "lv_sbok", "b1", "l.ne", [head(sb), [sym("imm-i"), 2n]], fx);
-  return xaAirOptLoopWrConds(nth(1n, wf), am, tail(cs), append(terms, [head(cs)]), fx);
+  const r = xaAirOptLoopWrCondsRec(nth(1n, wf), am, tail(cs), [head(cs)], null, fx);
+  return cons(xaAppendFast(terms, reverse(head(r))), tail(r));
 }
 
-/** Emit pairwise `vw != prev` disjointness terms so `lv-wdisp` never enters an unchecked multi-container clone on aliases. */
+/** Emit pairwise `vw != prev` disjointness terms onto reversed `rterms` in O(N) (zero quadratic `append`). */
 // local
-function xaAirOptLoopWrDisj(vw: unknown, prevs: unknown, ms: unknown, terms: unknown, fx: unknown): unknown {
+function xaAirOptLoopWrDisj(vw: unknown, prevs: unknown, ms: unknown, rterms: unknown, fx: unknown): unknown {
   if ((prevs === null)) {
-    return cons(terms, ms);
+    return cons(rterms, ms);
   } else {
     const dj = xaAirOptLoopEmit(ms, "lv_wdj", "b1", "l.ne", [vw, head(prevs)], fx);
-    return xaAirOptLoopWrDisj(vw, tail(prevs), tail(dj), append(terms, [head(dj)]), fx);
+    return xaAirOptLoopWrDisj(vw, tail(prevs), tail(dj), cons(head(dj), rterms), fx);
   }
 }
 
-/** Per-parameter ownership and pairwise disjointness probes over container parameter names `hps`. */
+/** Per-parameter ownership and pairwise disjointness probes over container parameter names `hps` onto reversed `rterms`. */
 // local
-function xaAirOptLoopWrCondsRec(hps: unknown, am: unknown, ms: unknown, terms: unknown, prevs: unknown, fx: unknown): unknown {
+function xaAirOptLoopWrCondsRec(hps: unknown, am: unknown, ms: unknown, rterms: unknown, prevs: unknown, fx: unknown): unknown {
   if ((hps === null)) {
-    return cons(terms, ms);
+    return cons(rterms, ms);
   } else {
     const vw = xaAirOptLoopEmit(ms, "lv_vw", "i64", "l.val.bits", [(am.get(head(hps)) ?? null)], fx);
     const ob = xaAirOptLoopEmit(tail(vw), "lv_ob", "i64", "l.sub", [head(vw), [sym("imm-i"), 5n]], fx);
     const ow = xaAirOptLoopEmit(tail(ob), "lv_ow", "i64", "call.rt", [[sym("imm-sym"), "rt_w1d_vec_writable"], head(ob)], fx);
     const cw = xaAirOptLoopEmit(tail(ow), "lv_wok", "b1", "l.ne", [head(ow), [sym("imm-i"), 0n]], fx);
-    const dj = xaAirOptLoopWrDisj(head(vw), prevs, tail(cw), append(terms, [head(cw)]), fx);
+    const dj = xaAirOptLoopWrDisj(head(vw), prevs, tail(cw), cons(head(cw), rterms), fx);
     return xaAirOptLoopWrCondsRec(tail(hps), am, tail(dj), head(dj), cons(head(vw), prevs), fx);
   }
 }
 
 /** Per-parameter ownership probes of xa-air-opt-loop-wf-conds over the container parameter names `hps`. */
 export function xaAirOptLoopWrConds(hps: unknown, am: unknown, ms: unknown, terms: unknown, fx: unknown): unknown {
-  return xaAirOptLoopWrCondsRec(hps, am, ms, terms, null, fx);
+  const r = xaAirOptLoopWrCondsRec(hps, am, ms, null, null, fx);
+  return cons(xaAppendFast(terms, reverse(head(r))), tail(r));
 }
 
 /** Build `(hmap . wmap)` indexing cloned check-block drop counts and probe-block names for O(N) `wf-force`. */

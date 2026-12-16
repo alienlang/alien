@@ -154,7 +154,7 @@
 ;; Atom partition of a manifest: each defined text symbol's `(offset owning-root role name)`.
 (def- q-partition (mf text)
   (let* ((cands (q-sort-uniq (q-append (list 0) (q-text-offs (q-append (q-mf-loc mf) (q-mf-glob mf)) (len text) nil))))
-         (roots (vec-ref (q-roots text cands (q-relo-map (q-mf-rel mf) (map))) 0)))
+         (roots (vec-ref (q-roots-ex text cands (q-relo-map (q-mf-rel mf) (map)) (q-mf-pads mf)) 0)))
     (q-part-loop (q-append (q-mf-loc mf) (q-mf-glob mf)) roots nil)))
 (def- q-part-loop (ss roots acc)
   (cond
@@ -1007,8 +1007,31 @@
                    (q-text-patch ao 12 3558866944 4) od dd fw nil nil))
              (s8 (q-neg s7 dir "elf-a64" "same-length plain non-NOP (mov x0,#0) patched into AArch64 interior nop alignment fill"
                    (q-text-patch ao 12 3531603968 4) od dd fw nil nil))
-             (s9 (q-neg s8 dir "elf-a64" "misaligned AArch64 interior nop-fill run (not ending on 32-byte boundary)" (q-o-bytes am) od dd fw nil nil)))
-        (q-neg s9 dir "elf-a64" "trailing unreachable run at the end of an AArch64 fast range" (q-o-bytes at) od dd fw nil nil)))))
+             (s9 (q-neg s8 dir "elf-a64" "misaligned AArch64 interior nop-fill run (not ending on 16/32-byte boundary)" (q-o-bytes am) od dd fw nil nil))
+             (s10 (q-neg s9 dir "elf-a64" "trailing unreachable run at the end of an AArch64 fast range" (q-o-bytes at) od dd fw nil nil))
+             (nw (q-bytes '(31 32 3 213)))
+             (rw (q-bytes '(192 3 95 214)))
+             (mw (q-bytes '(0 0 128 210)))
+             (n16 (cat nw nw nw nw))
+             (bad16 (cat nw nw (q-bytes '(0 0 32 212)) nw))
+             (pt-ok (cat rw nw nw nw rw))
+             (pt-bad (cat rw nw mw nw rw))
+             (s11 (q-chk s10 "self-test fill: AArch64 q-fill-p accepts 16-byte nop padding and rejects misaligned or non-NOP bytes"
+                    (and (q-fill-p n16 "aarch64" 4 16 nil) (q-fill-p n16 "aarch64" 4 16 t)
+                         (q-fill-p n16 "aarch64" 8 16 nil) (q-fill-p n16 "aarch64" 12 16 t)
+                         (not (q-fill-p (cat (q-bytes '(0)) n16) "aarch64" 1 16 nil)) (not (q-fill-p n16 "aarch64" 4 12 nil))
+                         (not (q-fill-p n16 "aarch64" 4 8 nil)) (not (q-fill-p n16 "aarch64" 4 8 t))
+                         (not (q-fill-p n16 "aarch64" 0 8 nil))
+                         (not (q-fill-p n16 "aarch64" 0 16 nil)) (not (q-fill-p bad16 "aarch64" 4 16 nil))))))
+        (q-chk s11 "self-test fill: Mach-O q-roots-ex honors verified pad-ends and stays conservative on unannotated or forged NOPs"
+          (and (equal (vec-ref (q-roots pt-ok '(0 16) (map)) 0) '(0))
+               (equal (vec-ref (q-roots-ex pt-ok '(0 16) (map) (put (map) 16 12)) 0) '(0 16))
+               (equal (vec-ref (q-roots-ex pt-ok '(0 16) (map) (put (map) 16 8)) 0) '(0))
+               (equal (vec-ref (q-roots-ex pt-ok '(0 8 16) (map) (put (map) 16 12)) 0) '(0))
+               (equal (vec-ref (q-roots-ex pt-ok '(0 4 16) (map) (put (map) 16 12)) 0) '(0 4))
+               (equal (vec-ref (q-roots-ex pt-ok '(0 16) (map) (put (map) 16 -4)) 0) '(0))
+               (equal (vec-ref (q-roots-ex pt-bad '(0 16) (map) (put (map) 16 12)) 0) '(0))
+               (equal (vec-ref (q-roots-ex pt-ok '(0 16) (map) (put (map) 16 10)) 0) '(0))))))))
 
 ;; ---- Two-export Apple negative control re-emitted from the alternate catch-depth branch (Test #12, Sol R9-1, R2-M4) ----
 
@@ -1085,7 +1108,7 @@
 (def- q-hb-roots (h)
   (let* ((mf (vec-ref h 2)) (text (q-o-text (vec-ref h 1)))
          (cands (q-sort-uniq (q-append (list 0) (q-text-offs (q-append (q-mf-loc mf) (q-mf-glob mf)) (len text) nil)))))
-    (vec-ref (q-roots text cands (q-relo-map (q-mf-rel mf) (map))) 0)))
+    (vec-ref (q-roots-ex text cands (q-relo-map (q-mf-rel mf) (map)) (q-mf-pads mf)) 0)))
 ;; n_desc of the Mach-O symbol at (sec, off) with binding bind, or -1.
 (def- q-hb-desc (o sec off bind) (q-hb-desc-loop (q-o-syms o) sec off bind))
 (def- q-hb-desc-loop (ys sec off bind)

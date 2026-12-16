@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 249 fns, 0 structs | 1 effectful]
+# [Alien pure view (python) | 252 fns, 0 structs | 1 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -44,6 +44,12 @@ def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vector
 def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
     if not isinstance(s, str): return s[i:j]
     return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
+def al_map_fold(fn, init, m):  # unordered fold calling fn(acc, k, v) for each entry
+    if not callable(fn): raise TypeError("map-fold: expected function")
+    if not isinstance(m, dict): raise TypeError("map-fold: expected map")
+    acc = init
+    for k, v in m.items(): acc = fn(acc, k, v)
+    return acc
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
 # Thread-context base address (TC slots of docs/AIR.md Appendix B, 128 KiB).
@@ -1324,16 +1330,16 @@ def xa_be_wasm_filter_vals(names, valtbl, acc):
     else:
         return xa_be_wasm_filter_vals(tail(names), valtbl, acc)
 
-# Remove a list of names from a set map.
+# Remove a list of names from a set map, short-circuiting empty maps in O(1).
 def xa_be_wasm_set_del_list(names, m):
-    if (names is None):
+    if ((names is None) or al_num_eq(al_len(m), 0)):
         return m
     else:
         return xa_be_wasm_set_del_list(tail(names), map_del(m, head(names)))
 
-# Union of set maps b into a.
+# Union of set maps `a` and `b` in O(min(|a|, |b|)), returning immediately on empty or `eq` sets.
 def xa_be_wasm_set_union(a, b):
-    return xa_obj_x64_str_set(map_keys(b), a)
+    return xa_be_wasm_set_union_fast(a, b)
 
 # Names of an instruction's destinations.
 def xa_be_wasm_dst_names(dsts, acc):
@@ -1432,9 +1438,9 @@ def xa_be_wasm_live_sweep(infos, livein, i, changed):
     else:
         inf = infos.get(i)
         out = xa_be_wasm_live_out(nth(0, inf), livein, {})
-        in_ = xa_be_wasm_set_union(nth(1, inf), xa_be_wasm_set_del_list(map_keys(nth(2, inf)), out))
+        in_ = xa_be_wasm_set_union(nth(1, inf), xa_be_wasm_set_diff(out, nth(2, inf)))
         old = xa_be_wasm_set_of(livein, i)
-        same = al_bool(al_num_eq(al_len(map_keys(in_)), al_len(map_keys(old))))
+        same = al_bool(al_num_eq(al_len(in_), al_len(old)))
         if al_truthy(same):
             return xa_be_wasm_live_sweep(infos, livein, al_wrap((i - 1)), changed)
         else:
@@ -1686,7 +1692,7 @@ def xa_be_wasm_ssync_meet(ps, outs, found, acc):
     elif (not al_truthy(found)):
         return xa_be_wasm_ssync_meet(tail(ps), outs, True, head(outs.get(head(ps))))
     else:
-        return xa_be_wasm_ssync_meet(tail(ps), outs, True, xa_be_wasm_ssync_inter(map_keys(acc), head(outs.get(head(ps))), {}))
+        return xa_be_wasm_ssync_meet(tail(ps), outs, True, xa_be_wasm_ssync_meet_pair(acc, head(outs.get(head(ps)))))
 
 # Entry sync set of block bi, or nil while every predecessor is still unknown (optimistic top). The function
 # entry block and blocks without predecessors start empty; block parameters are rewritten by edge copies.
@@ -4106,4 +4112,42 @@ def xa_be_wasm_globals(memlim, ffi_base, ffi_limit, mc):
         )
     else:
         return g1
+
+# Set difference `out \ kill` in O(min(|out|, |kill|)) via unordered `map-fold`, short-circuiting empty maps in O(1).
+# local
+def xa_be_wasm_set_diff(out, kill):
+    no = al_len(out)
+    nk = al_len(kill)
+    if (al_num_eq(no, 0) or al_num_eq(nk, 0)):
+        return out
+    elif (no <= nk):
+        return al_map_fold((lambda acc, k, _v: (acc if (k in kill) else map_put(acc, k, True))), {}, out)
+    else:
+        return al_map_fold((lambda acc, k, _v: map_del(acc, k)), out, kill)
+
+# Union of set maps `a` and `b` in O(min(|a|, |b|)) via unordered `map-fold`, returning immediately on empty or `eq` sets.
+# local
+def xa_be_wasm_set_union_fast(a, b):
+    if al_eq(a, b):
+        return a
+    elif al_num_eq(al_len(a), 0):
+        return b
+    elif al_num_eq(al_len(b), 0):
+        return a
+    elif (al_len(a) < al_len(b)):
+        return al_map_fold((lambda acc, k, _v: map_put(acc, k, True)), b, a)
+    else:
+        return al_map_fold((lambda acc, k, _v: map_put(acc, k, True)), a, b)
+
+# Intersect two sync sets `acc` and `p` in O(min(|acc|, |p|)) via unordered `map-fold`, short-circuiting `eq` or empty maps in O(1).
+# local
+def xa_be_wasm_ssync_meet_pair(acc, p):
+    if (al_eq(acc, p) or al_num_eq(al_len(acc), 0)):
+        return acc
+    elif al_num_eq(al_len(p), 0):
+        return p
+    elif (al_len(acc) <= al_len(p)):
+        return al_map_fold((lambda m, k, _v: (m if (p.get(k) is None) else map_put(m, k, True))), {}, acc)
+    else:
+        return al_map_fold((lambda m, k, _v: (m if (acc.get(k) is None) else map_put(m, k, True))), {}, p)
 

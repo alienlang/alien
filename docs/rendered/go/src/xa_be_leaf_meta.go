@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 38 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 39 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -563,9 +563,11 @@ func xaObjLeafTwinBytesP(b any) any {
 		(alEqual(alSub(b, 0, 4), xaDwcBytes([]any{70, 76, 69, 127})) || alEqual(alSub(b, 0, 4), "(ali")))
 }
 
-// Manifest text of bundle b: `(alien-leaf-manifest 1 (locals ...) (globals ...) (exts ...) (trelocs ...))`, each
-// symbol `("name" sec off kind)` and each relocation `(off kind skind "name" addend)`.
+// Manifest text of bundle b: `(alien-leaf-manifest 1 (locals ...) (globals ...) (exts ...) (trelocs ...) [(pad-ends ...)])`,
+// each symbol `("name" sec off kind)`, each relocation `(off kind skind "name" addend)`, and each compiler-proven
+// dead inter-function `(align16-pad)` entry `(entry_off pad_bytes)` sorted by `entry_off` (omitted when empty).
 func xaObjLeafManifest(b any) any {
+	pe := xaObjBPadEnds(b)
 	return bytesConcat(
 		[]any{
 			"(alien-leaf-manifest 1\n (locals",
@@ -576,9 +578,23 @@ func xaObjLeafManifest(b any) any {
 			xaObjLeafMfStrs(xaObjBExts(b), nil),
 			")\n (trelocs",
 			xaObjLeafMfRels(xaObjBTrelocs(b), nil),
-			"))\n",
+			")",
+			func() any { if ((pe == nil) || (alLen(pe) == 0)) { return "" }; return alCat("\n (pad-ends", xaObjLeafMfPads(xaMachoSortIntsAsc(mapKeys(pe)), pe, nil), ")") }(),
+			")\n",
 		},
 	)
+}
+
+func xaObjLeafMfPads(ks any, pe any, acc any) any {
+	if (ks == nil) {
+		return bytesConcat(reverse(acc))
+	} else {
+		return xaObjLeafMfPads(
+			alTail(ks),
+			pe,
+			alCons(alCat("\n  (", alStr(alHead(ks)), " ", alStr(alGet(pe, alHead(ks))), ")"), acc),
+		)
+	}
 }
 
 func xaObjLeafMfQ(s any) any {

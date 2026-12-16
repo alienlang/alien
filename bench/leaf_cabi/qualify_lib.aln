@@ -17,7 +17,8 @@
           q-r-coff q-r-clen q-r-foff q-r-flen q-r-soff q-r-slen q-meta-decode q-meta-recs q-meta-shape q-records
           q-meta-sec-bad q-elf-meta-sec-bad q-coff-meta-sec-bad q-macho-meta-sec-bad q-sym-by-idx
           q-cname q-globals q-filter-syms q-gval q-gval-loop q-tsym q-tsym-loop q-dot-p q-owner-offs q-owner-loop
-          q-sort-uniq q-sort q-ins q-uniq q-next-after q-any-inside q-disasm q-dis-rows q-dis-row q-join q-drop
+          q-sort-uniq q-rev-append q-wrap-runs q-merge-ints q-merge-int-runs q-sort-int-runs q-uniq q-sorted-asc-p
+          q-next-after q-any-inside q-disasm q-dis-rows q-dis-row q-join q-drop
           q-hexs-len q-strip-comment q-a64-imm-p q-dis-target q-bytes-ok-p q-x64-bytes-eq q-class q-rels-in
           q-rels-in-loop q-sym-at q-sym-at-loop q-canon q-rel-target q-a64-elf-field-ok-p q-pos q-ldst-size
           q-macho-rel-target q-nops q-nop-tbl q-fill-p q-nopw-p q-tile q-ctl-target q-last-nonaddend q-toff
@@ -29,8 +30,10 @@
           q-orphan-loop q-rec-owns q-coff-sec q-coff-sec-loop q-pdata q-pdata-loop q-pd-rel q-pd-rel-ok-p q-xdata
           q-xdata-loop q-codes q-predict-unw q-code-off q-flatten-codes q-pro-codes q-alloc-code q-reg-num
           q-check-pdata q-pdata-recs q-pdata-ranges q-pd-hits q-pd-one-ok q-manifest q-mf-loc q-mf-glob q-mf-ext
-          q-mf-rel q-macho-stream-bad q-macho-ntype-bad q-a64-term-p q-a64-tgt q-roots q-any-unaligned q-spans q-min
-          q-max q-roots-loop q-covered q-floor q-predict-macho q-text-offs q-relo-map q-gpos q-ord q-anchors q-sec-has
+          q-mf-rel q-mf-pads q-mf-pad-map q-macho-stream-bad q-macho-ntype-bad q-a64-term-p q-a64-tgt q-roots
+          q-roots-ex q-cands-set q-any-unaligned q-spans q-min q-max q-merge-spans q-merge-span-runs q-sort-span-runs
+          q-sort-spans q-adv-spans q-sweep-roots q-floor q-predict-macho q-text-offs q-relo-map q-gpos q-ord q-anchors
+          q-sec-has
           q-anc-prim q-anc-offsym q-slot-of q-root-p q-pred-locals q-pred-globals q-pred-exts q-uniq-strs q-sort-strs
           q-ssort q-sins q-str-cmp q-str-cmp-rev q-pred-b26 q-g-renames q-dw-subprograms q-paren-hex q-quoted
           q-proj-names q-gl-spell q-loc-spell q-g-ren-loop q-sub-at q-check-macho q-all-macho-fields-ok
@@ -570,10 +573,29 @@
       ((and (eq (q-s-sec (car ys)) 'text) (not (eq (q-s-bind (car ys)) 'undef)) (not (q-dot-p (q-s-name (car ys)))) (not (fx= (q-s-type (car ys)) 3)))
        (q-owner-loop (cdr ys) (cons (q-s-off (car ys)) acc)))
       (t (q-owner-loop (cdr ys) acc))))
-  (def q-sort-uniq (xs) (q-uniq (q-sort xs nil) nil))
-  (def q-sort (xs acc) (if (null xs) acc (q-sort (cdr xs) (q-ins (car xs) acc))))
-  (def q-ins (x xs) (cond ((null xs) (list x)) ((fx<= x (car xs)) (cons x xs)) (t (cons (car xs) (q-ins x (cdr xs))))))
+  ;; Tail-recursive reverse-append: `(append (reverse xs) acc)` in O(|xs|) time and O(1) stack.
+  (def q-rev-append (xs acc) (if (null xs) acc (q-rev-append (cdr xs) (cons (car xs) acc))))
+  ;; Wrap each element of xs into a singleton run for bottom-up merge sort.
+  (def q-wrap-runs (xs acc) (if (null xs) (reverse acc) (q-wrap-runs (cdr xs) (cons (list (car xs)) acc))))
+  ;; Merge two ascending integer lists in O(|a| + |b|) time and O(1) stack.
+  (def q-merge-ints (a b acc)
+    (cond
+      ((null a) (q-rev-append acc b))
+      ((null b) (q-rev-append acc a))
+      ((fx<= (car a) (car b)) (q-merge-ints (cdr a) b (cons (car a) acc)))
+      (t (q-merge-ints a (cdr b) (cons (car b) acc)))))
+  (def q-merge-int-runs (runs acc)
+    (cond
+      ((null runs) (reverse acc))
+      ((null (cdr runs)) (reverse (cons (car runs) acc)))
+      (t (q-merge-int-runs (cddr runs) (cons (q-merge-ints (car runs) (cadr runs) nil) acc)))))
+  (def q-sort-int-runs (runs)
+    (cond ((null runs) nil) ((null (cdr runs)) (car runs)) (t (q-sort-int-runs (q-merge-int-runs runs nil)))))
+  ;; Sort and deduplicate integers in O(n log n) time via bottom-up merge sort + O(n) linear dedup.
+  (def q-sort-uniq (xs) (q-uniq (q-sort-int-runs (q-wrap-runs xs nil)) nil))
   (def q-uniq (xs acc) (cond ((null xs) (reverse acc)) ((and (pairp acc) (fx= (car xs) (car acc))) (q-uniq (cdr xs) acc)) (t (q-uniq (cdr xs) (cons (car xs) acc)))))
+  (def q-sorted-asc-p (xs)
+    (cond ((or (null xs) (null (cdr xs))) t) ((fx<= (car xs) (cadr xs)) (q-sorted-asc-p (cdr xs))) (t nil)))
 
   ;; Smallest element of sorted xs that is > p (or >= p when ge), else lim.
   (def q-next-after (xs p lim ge) (cond ((null xs) lim) ((if ge (fx>= (car xs) p) (fx> (car xs) p)) (car xs)) (t (q-next-after (cdr xs) p lim ge))))
@@ -754,7 +776,8 @@
     '(() (144) (102 144) (15 31 0) (15 31 64 0) (15 31 68 0 0) (102 15 31 68 0 0) (15 31 128 0 0 0 0) (15 31 132 0 0 0 0 0) (102 15 31 132 0 0 0 0 0)))
 
   ;; True when text bytes [p, e) are exactly an alignment fill for position p (nop-only when nop-only). x86-64:
-  ;; `align16` / `align32` NOPs or `align8` zero bytes; AArch64: `align32` `nop` words or `align8` / `align16` zeros.
+  ;; `align16` / `align32` NOPs or `align8` zero bytes; AArch64: `align16` / `align32` `nop` words or `align8` /
+  ;; `align16` zeros.
   (def q-fill-p (text isa p e nop-only)
     (cond
       ((fx= p e) t)
@@ -763,7 +786,7 @@
        (or (and (or (fx= (q-up p 16) e) (fx= (q-up p 32) e)) (equal (sub text p e) (q-nops (fx- e p))))
            (and (not nop-only) (fx= (q-up p 8) e) (q-zero-p text p e))))
       (t
-       (or (and (fx= (q-up p 32) e) (q-nopw-p text p e))
+       (or (and (fx= (fxand p 3) 0) (or (fx= (q-up p 16) e) (fx= (q-up p 32) e)) (q-nopw-p text p e))
            (and (not nop-only) (or (fx= (q-up p 8) e) (fx= (q-up p 16) e)) (q-zero-p text p e))))))
   (def q-nopw-p (text p e) (cond ((fx>= p e) t) ((fx= (q-u text p 4) 3573751839) (q-nopw-p text (fx+ p 4) e)) (t nil)))
 
@@ -1235,16 +1258,19 @@
   ;; 9. Mach-O: relocation stream, raw symbol fields, twin, manifest, inventory, atom roles
   ;; ===============================================================================================================
 
-  ;; Manifest `#(locals globals exts trelocs)` parsed from the `--leaf-twin-manifest` output, or nil.
+  ;; Manifest `#(locals globals exts trelocs pad-ends)` parsed from `--leaf-twin-manifest` output, or nil.
   (def q-manifest (path) (!fs-ro)
     (let ((f (car (parse-lisp (read-file path)))))
       (if (and (pairp f) (equal (str (car f)) "alien-leaf-manifest") (equal (nth 1 f) 1))
-        (vec (cdr (nth 2 f)) (cdr (nth 3 f)) (cdr (nth 4 f)) (cdr (nth 5 f)))
+        (vec (cdr (nth 2 f)) (cdr (nth 3 f)) (cdr (nth 4 f)) (cdr (nth 5 f))
+          (q-mf-pad-map (if (and (fx> (len f) 6) (pairp (nth 6 f)) (equal (str (car (nth 6 f))) "pad-ends")) (cdr (nth 6 f)) nil) (map)))
         nil)))
+  (def q-mf-pad-map (ps m) (if (null ps) m (q-mf-pad-map (cdr ps) (put m (nth 0 (car ps)) (nth 1 (car ps))))))
   (def q-mf-loc (mf) (vec-ref mf 0))
   (def q-mf-glob (mf) (vec-ref mf 1))
   (def q-mf-ext (mf) (vec-ref mf 2))
   (def q-mf-rel (mf) (vec-ref mf 3))
+  (def q-mf-pads (mf) (if (fx> (vec-len mf) 4) (vec-ref mf 4) (map)))
 
   ;; Relocation stream rules: every r_address 4-aligned inside `__text`, at most one non-ADDEND relocation per address,
   ;; and each ADDEND nonzero and directly before a PAGE21 / PAGEOFF12 at its address. Reason or nil.
@@ -1291,31 +1317,71 @@
         ((fx= (fxand w 2667577344) 268435456) (cons 'c (fx+ pc (q-sx (fxor (fxshl (fxand (fxshr w 5) 524287) 2) (fxand (fxshr w 29) 3)) 21))))
         (t nil))))
 
-  ;; Roots of the twin text: `#(roots cands)` (sorted lists). Fail-closed alignment: only root 0.
-  (def q-roots (text cands relo)
+  ;; Build an O(1) lookup set from candidate text offsets.
+  (def q-cands-set (xs m) (if (null xs) m (q-cands-set (cdr xs) (put m (car xs) t))))
+  ;; Roots of the twin text with optional compiler-proven `pad-ends` map: `#(roots cands)` (sorted lists).
+  ;; Fail-closed alignment: only root 0. Strictly conservative on every NOP when `pads` is nil or absent.
+  (def q-roots-ex (text cands relo pads)
     (let ((tsz (len text)))
       (if (or (not (fx= (fxand tsz 3) 0)) (q-any-unaligned cands))
         (vec (list 0) cands)
-        (let ((spans (q-spans text 0 tsz cands relo nil)))
-          (vec (q-roots-loop cands spans nil) cands)))))
+        (let* ((cs (if (q-sorted-asc-p cands) cands (q-sort-uniq cands)))
+               (spans (q-sort-spans (q-spans text 0 tsz (q-cands-set cs (map)) relo pads 0 nil))))
+          (vec (q-sweep-roots cs spans -1 nil) cs)))))
+  (def q-roots (text cands relo) (q-roots-ex text cands relo nil))
   (def q-any-unaligned (xs) (cond ((null xs) nil) ((not (fx= (fxand (car xs) 3) 0)) t) (t (q-any-unaligned (cdr xs)))))
-  (def q-spans (text pc tsz cands relo acc)
+  (def q-spans (text pc tsz cset relo pads cur-start acc)
     (if (fx> (fx+ pc 4) tsz)
       acc
       (let* ((w (q-u text pc 4))
-             (a1 (if (and (fx> pc 0) (q-in pc cands) (not (q-a64-term-p (q-u text (fx- pc 4) 4)))) (cons (cons (fx- pc 4) pc) acc) acc))
+             (hit (and (fx> pc 0) (has cset pc)))
+             (pad-n (if (and hit (not (null pads))) (get pads pc) nil))
+             (pad-ok (and (numberp pad-n) (fx> pad-n 0) (fx= (fxand pad-n 3) 0)
+                          (fx> (fx- pc pad-n) cur-start) (fx>= pc (fx+ pad-n 4))
+                          (q-a64-term-p (q-u text (fx- pc (fx+ pad-n 4)) 4))
+                          (q-nopw-p text (fx- pc pad-n) pc)))
+             (a1 (if (and hit (not (q-a64-term-p (q-u text (fx- pc 4) 4))) (not pad-ok)) (cons (cons (fx- pc 4) pc) acc) acc))
+             (cur1 (if hit pc cur-start))
              (bt (if (has relo pc) nil (q-a64-tgt w pc)))
              (a2 (cond
                    ((null bt) a1)
                    ((or (fx< (cdr bt) 0) (fx>= (cdr bt) tsz)) a1)
-                   ((and (eq (car bt) 'b) (q-in (cdr bt) cands)) a1)
+                   ((and (eq (car bt) 'b) (has cset (cdr bt))) a1)
                    (t (cons (cons (q-min pc (cdr bt)) (q-max pc (cdr bt))) a1)))))
-        (q-spans text (fx+ pc 4) tsz cands relo a2))))
+        (q-spans text (fx+ pc 4) tsz cset relo pads cur1 a2))))
   (def q-min (a b) (if (fx< a b) a b))
   (def q-max (a b) (if (fx> a b) a b))
-  (def q-roots-loop (cands spans acc)
-    (cond ((null cands) (reverse acc)) ((or (fx= (car cands) 0) (not (q-covered spans (car cands)))) (q-roots-loop (cdr cands) spans (cons (car cands) acc))) (t (q-roots-loop (cdr cands) spans acc))))
-  (def q-covered (spans c) (cond ((null spans) nil) ((and (fx< (car (car spans)) c) (fx<= c (cdr (car spans)))) t) (t (q-covered (cdr spans) c))))
+  ;; Sort `(lo . hi)` merge spans ascending by `lo` in O(S log S) time and sweep sorted candidates in O(C + S) time,
+  ;; mirroring the compiler's `xa-macho-sort-spans-asc` / `xa-macho-sweep-roots`.
+  (def q-merge-spans (a b acc)
+    (cond
+      ((null a) (q-rev-append acc b))
+      ((null b) (q-rev-append acc a))
+      ((fx<= (car (car a)) (car (car b))) (q-merge-spans (cdr a) b (cons (car a) acc)))
+      (t (q-merge-spans a (cdr b) (cons (car b) acc)))))
+  (def q-merge-span-runs (runs acc)
+    (cond
+      ((null runs) (reverse acc))
+      ((null (cdr runs)) (reverse (cons (car runs) acc)))
+      (t (q-merge-span-runs (cddr runs) (cons (q-merge-spans (car runs) (cadr runs) nil) acc)))))
+  (def q-sort-span-runs (runs)
+    (cond ((null runs) nil) ((null (cdr runs)) (car runs)) (t (q-sort-span-runs (q-merge-span-runs runs nil)))))
+  (def q-sort-spans (xs) (q-sort-span-runs (q-wrap-runs xs nil)))
+  (def q-adv-spans (spans c max-hi)
+    (if (and (pairp spans) (fx< (car (car spans)) c))
+      (let ((hi (cdr (car spans))))
+        (q-adv-spans (cdr spans) c (if (fx> hi max-hi) hi max-hi)))
+      (cons spans max-hi)))
+  (def q-sweep-roots (cands spans max-hi acc)
+    (if (null cands)
+      (reverse acc)
+      (let* ((c (car cands))
+             (adv (q-adv-spans spans c max-hi))
+             (sp1 (car adv))
+             (mh1 (cdr adv)))
+        (if (or (fx= c 0) (fx> c mh1))
+          (q-sweep-roots (cdr cands) sp1 mh1 (cons c acc))
+          (q-sweep-roots (cdr cands) sp1 mh1 acc)))))
   (def q-floor (xs x best) (cond ((null xs) best) ((fx<= (car xs) x) (q-floor (cdr xs) x (car xs))) (t best)))
 
   ;; Predicted Mach-O symbol table of a manifest: list of `#(spelling ntype sect ndesc value manifest-name kind)`
@@ -1325,7 +1391,7 @@
     (let* ((locs (q-mf-loc mf)) (globs (q-mf-glob mf))
            (cands (q-sort-uniq (q-append (list 0) (q-text-offs (q-append locs globs) (len text) nil))))
            (relo (q-relo-map (q-mf-rel mf) (map)))
-           (rr (q-roots text cands relo)) (roots (vec-ref rr 0))
+           (rr (q-roots-ex text cands relo (q-mf-pads mf))) (roots (vec-ref rr 0))
            (need-b26 (fx> (len roots) 1))
            (gpos (q-gpos globs (map)))
            (anc (q-anchors 1 secsz bases (q-append locs globs) 0 nil))

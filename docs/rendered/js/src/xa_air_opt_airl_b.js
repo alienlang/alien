@@ -825,16 +825,31 @@ function xaAirOptGvnInsts(insts, i, n, av, cold, subst, tests, acc, chg, hi, val
       (al_truthy(one) &&
         ((facts === null) ||
           (!(al_truthy(xaAirOptTagsHasP(facts, "unique")) || al_truthy(xaAirOptTagsHasP(facts, "young"))))) &&
-        (!al_truthy(xaAirOptGvnSpecialAttrsP(attrs))))
+        ((attrs === null) || (!al_truthy(xaAirOptGvnSpecialAttrsP(attrs)))))
         ? (al_truthy(sbLoad) ? xaAirOptGvnSandboxKey(iargs, attrs) : (((vctx1 === null) || (al_len(nth(0n, vctx1)) === 0n)) ? xaAirOptGvnKey(op, iargs, attrs, hi, valtbl) : xaAirOptGvnKeyRef(op, iargs, attrs, hi, valtbl, nth(0n, vctx1))))
         : null
     );
-    const key = ((al_truthy(cold) && al_truthy(xaAirOptGvnArithKeyP(key0))) ? null : key0);
+    const key = ((al_truthy(cold) && (!(key0 === null)) && al_truthy(xaAirOptGvnArithKeyP(key0))) ? null : key0);
     const subChg = (al_truthy(chg) ? chg : al_bool((!(al_eq(orig, ins)))));
     if ((key === null)) {
-      const next = ((!al_truthy(avNonempty)) ? av : (al_equal(op, "h.arena.exit") ? xaAirOptGvnAvEmpty() : (((!al_truthy(hi)) && (attrs === null) && (al_equal(op, "l.store") || al_equal(op, "l.storex"))) ? xaAirOptGvnFilterStore(av, op, xaAirInstArgs(ins), valtbl) : (al_truthy(xaAirOptGvnBarrierP(op, attrs)) ? xaAirOptGvnOnBarrier(op, attrs, av, vctx1, valtbl) : av))));
+      const isAexit = al_equal(op, "h.arena.exit");
+      const isSt = (
+        al_bool((!al_truthy(hi))) &&
+        (al_bool((attrs === null)) && (al_equal(op, "l.store") || al_equal(op, "l.storex")))
+      );
+      const lb1Ne = al_bool((al_len(lb1) > 0n));
+      const barP = (
+        al_truthy((al_truthy(avNonempty) ? avNonempty : lb1Ne))
+          ? ((!al_truthy(isAexit)) ? ((!al_truthy(isSt)) ? xaAirOptGvnBarrierP(op, attrs) : null) : null)
+          : null
+      );
+      const next = ((!al_truthy(avNonempty)) ? av : (al_truthy(isAexit) ? xaAirOptGvnAvEmpty() : (al_truthy(isSt) ? xaAirOptGvnFilterStore(av, op, xaAirInstArgs(ins), valtbl) : (al_truthy(barP) ? xaAirOptGvnOnBarrier(op, attrs, av, vctx1, valtbl) : av))));
       const nacc = (al_truthy(chg) ? cons(ins, acc) : (al_truthy(subChg) ? cons(ins, xaAirOptGvnPrefix(insts, 0n, i, null)) : null));
-      return xaAirOptGvnInsts(insts, al_wrap((i + 1n)), n, next, cold, subst, tests, nacc, subChg, hi, valtbl, vctx1, xaAirOptGvnLb1Next(op, attrs, lb1));
+      return xaAirOptGvnInsts(insts, al_wrap((i + 1n)), n, next, cold, subst, tests, nacc, subChg, hi, valtbl, vctx1, (
+        (al_truthy(lb1Ne) && (al_truthy(isAexit) || al_truthy(isSt) || al_truthy(barP)))
+          ? new Map()
+          : lb1
+      ));
     } else {
       const dst = head(dsts);
       const name = xaAirVDstName(dst);

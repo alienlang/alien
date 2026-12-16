@@ -2616,7 +2616,7 @@ func xaDwlClipOuter(done any, nm any, innerS any, innerE any, acc any) any {
 // any overlapping earlier binding of the same name while preserving disjoint sibling-branch bindings.
 func xaDwlResolveShadows(raws any, seen any, done any) any {
 	if (raws == nil) {
-		return done
+		return reverse(done)
 	} else {
 		it := alHead(raws)
 		nm := alAt(it, 0)
@@ -2632,9 +2632,9 @@ func xaDwlResolveShadows(raws any, seen any, done any) any {
 				alAt(it, 6),
 				true,
 			}
-			return xaDwlResolveShadows(alTail(raws), seen, append(done1, []any{nit}))
+			return xaDwlResolveShadows(alTail(raws), seen, alCons(nit, done1))
 		} else {
-			return xaDwlResolveShadows(alTail(raws), alPut(seen, nm, true), append(done, []any{it}))
+			return xaDwlResolveShadows(alTail(raws), alPut(seen, nm, true), alCons(it, done))
 		}
 	}
 }

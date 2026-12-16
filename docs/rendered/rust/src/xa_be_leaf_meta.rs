@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 38 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 39 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -413,9 +413,11 @@ pub fn xa_obj_leaf_twin_bytes_p(b: Val) -> Val {
     )
 }
 
-/// Manifest text of bundle b: `(alien-leaf-manifest 1 (locals ...) (globals ...) (exts ...) (trelocs ...))`, each
-/// symbol `("name" sec off kind)` and each relocation `(off kind skind "name" addend)`.
+/// Manifest text of bundle b: `(alien-leaf-manifest 1 (locals ...) (globals ...) (exts ...) (trelocs ...) [(pad-ends ...)])`,
+/// each symbol `("name" sec off kind)`, each relocation `(off kind skind "name" addend)`, and each compiler-proven
+/// dead inter-function `(align16-pad)` entry `(entry_off pad_bytes)` sorted by `entry_off` (omitted when empty).
 pub fn xa_obj_leaf_manifest(b: Val) -> Val {
+    let pe = xa_obj_b_pad_ends(b);
     bytes_concat(
         vec![
             "(alien-leaf-manifest 1\n (locals",
@@ -426,9 +428,23 @@ pub fn xa_obj_leaf_manifest(b: Val) -> Val {
             xa_obj_leaf_mf_strs(xa_obj_b_exts(b), None),
             ")\n (trelocs",
             xa_obj_leaf_mf_rels(xa_obj_b_trelocs(b), None),
-            "))\n"
+            ")",
+            if (pe.is_none() || (pe.len() == 0)) {
+                ""
+            } else {
+                concat("\n (pad-ends", xa_obj_leaf_mf_pads(xa_macho_sort_ints_asc(map_keys(pe)), pe, None), ")")
+            },
+            ")\n"
         ]
     )
+}
+
+pub fn xa_obj_leaf_mf_pads(ks: Val, pe: Val, acc: Val) -> Val {
+    if ks.is_none() {
+        bytes_concat(reverse(acc))
+    } else {
+        xa_obj_leaf_mf_pads(tail(ks), pe, cons(concat("\n  (", head(ks).to_string(), " ", pe.get(head(ks)).to_string(), ")"), acc))
+    }
 }
 
 pub fn xa_obj_leaf_mf_q(s: Val) -> Val {

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 114 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 116 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1344,34 +1344,45 @@ func xaTrxuIfaceInh(forms any, ifm any, defs any) any {
 	return xaTrxuInhWalk(forms, forms, ifm, defs)
 }
 
-// Walk of `xa-trxu-iface-inh`.
-func xaTrxuInhWalk(fs any, forms any, ifm any, acc any) any {
+// Linear O(N) collector for `xa-trxu-inh-walk` accumulating inherited stubs in reverse before one append.
+// local
+func xaTrxuInhWalkRev(fs any, forms any, ifm any, addRev any) any {
 	if (pairp(fs) == nil) {
-		return acc
+		return addRev
 	} else {
 		f := alHead(fs)
 		ok := alAnd(xaTrmImplFormP(f), func() any { return (xaTrmpPimplFormP(f) == nil) })
 		h := func() any { if alTruthy(ok) { return xaTrmpImplHdr(f) }; return nil }()
 		tlow := func() any { if (pairp(h) && symbolp(alHead(h)) && (!(alHead(h) == nil)) && pairp(alTail(h))) { return stringDowncase(alStr(alHead(h))) }; return nil }()
 		tf := func() any { if (tlow == nil) { return nil }; return xaTrmpFindTraitForm(tlow, forms) }()
-		return xaTrxuInhWalk(
+		return xaTrxuInhWalkRev(
 			alTail(fs),
 			forms,
 			ifm,
 			func() any {
 				if (tlow == nil) {
-					return acc
+					return addRev
 				} else if alTruthy(tf) {
 					if alTruthy(xaTrmpIfaceMpImplP(f)) {
-						return acc
+						return addRev
 					} else {
-						return xaAppendFast(acc, xaTrmpInhStubs(f, h, tf))
+						return xaRevPrepend(xaTrmpInhStubs(f, h, tf), addRev)
 					}
 				} else {
-					return xaAppendFast(acc, xaTrxuXinhStubs(f, h, tlow, ifm))
+					return xaRevPrepend(xaTrxuXinhStubs(f, h, tlow, ifm), addRev)
 				}
 			}(),
 		)
+	}
+}
+
+// Walk of `xa-trxu-iface-inh` (O(N), zero quadratic copying of `acc`).
+func xaTrxuInhWalk(fs any, forms any, ifm any, acc any) any {
+	addRev := xaTrxuInhWalkRev(fs, forms, ifm, nil)
+	if (addRev == nil) {
+		return acc
+	} else {
+		return xaAppendFast(acc, reverse(addRev))
 	}
 }
 
@@ -1597,19 +1608,30 @@ func xaTrxuMangledPfx(e any) any {
 	}
 }
 
-// Appends `("<m>" "<prefix><m>")` for each defaulted method the list does not name.
-func xaTrxuAddInh(dms any, ms any, pfx any, acc any) any {
+// Linear O(N) collector for `xa-trxu-add-inh`.
+// local
+func xaTrxuAddInhRev(dms any, ms any, pfx any, addRev any) any {
 	if (dms == nil) {
-		return acc
+		return addRev
 	} else if alTruthy(xaTrmpMsHasP(alHead(dms), ms)) {
-		return xaTrxuAddInh(alTail(dms), ms, pfx, acc)
+		return xaTrxuAddInhRev(alTail(dms), ms, pfx, addRev)
 	} else {
-		return xaTrxuAddInh(
+		return xaTrxuAddInhRev(
 			alTail(dms),
 			ms,
 			pfx,
-			xaAppendFast(acc, []any{[]any{alHead(dms), alCat(pfx, xaTrZenc(alHead(dms)))}}),
+			alCons([]any{alHead(dms), alCat(pfx, xaTrZenc(alHead(dms)))}, addRev),
 		)
+	}
+}
+
+// Appends `("<m>" "<prefix><m>")` for each defaulted method the list does not name in O(N).
+func xaTrxuAddInh(dms any, ms any, pfx any, acc any) any {
+	addRev := xaTrxuAddInhRev(dms, ms, pfx, nil)
+	if (addRev == nil) {
+		return acc
+	} else {
+		return xaAppendFast(acc, reverse(addRev))
 	}
 }
 

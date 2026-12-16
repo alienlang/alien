@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 249 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 250 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1684,14 +1684,18 @@ pub fn xa_air_opt_licm_lv_exits(es: Val, bm: Val, blocks: Val, blkidx: Val, body
     }
 }
 
-/// Adds every key of `src` to the set `dst` unless `minus` holds it.
-pub fn xa_air_opt_licm_lv_union(ks: Val, src: Val, minus: Val, dst: Val) -> Val {
-    if ks.is_none() {
+/// Unions every key of `src` not in `minus` into `dst` via expected-O(|src|) unordered `map-fold` (zero `map-keys` sort).
+pub fn xa_air_opt_licm_lv_fold_diff(src: Val, minus: Val, dst: Val) -> Val {
+    if (src.is_none() || (src.len() == 0)) {
         dst
-    } else if (minus.contains_key(head(ks)) || dst.contains_key(head(ks))) {
-        xa_air_opt_licm_lv_union(tail(ks), src, minus, dst)
     } else {
-        xa_air_opt_licm_lv_union(tail(ks), src, minus, map_put(dst, head(ks), true))
+        al_map_fold((|d, k, _v| {
+            if (minus.contains_key(k) || d.contains_key(k)) {
+                d
+            } else {
+                map_put(d, k, true)
+            }
+        }), dst, src)
     }
 }
 
@@ -1699,18 +1703,10 @@ pub fn xa_air_opt_licm_lv_union(ks: Val, src: Val, minus: Val, dst: Val) -> Val 
 pub fn xa_air_opt_licm_lv_out(succs: Val, exits: Val, sums: Val, lin: Val, acc: Val) -> Val {
     if (!succs.is_none()) {
         let li = lin.get(head(succs));
-        xa_air_opt_licm_lv_out(tail(succs), exits, sums, lin, if li.is_none() {
-            acc
-        } else {
-            xa_air_opt_licm_lv_union(map_keys(li), li, HashMap::new(), acc)
-        })
+        xa_air_opt_licm_lv_out(tail(succs), exits, sums, lin, (if li.is_none() { acc } else { xa_air_opt_licm_lv_fold_diff(li, HashMap::new(), acc) }))
     } else if (!exits.is_none()) {
         let eu = sums.get(al_wrap((-1 - head(exits))));
-        xa_air_opt_licm_lv_out(None, tail(exits), sums, lin, if eu.is_none() {
-            acc
-        } else {
-            xa_air_opt_licm_lv_union(map_keys(eu), eu, HashMap::new(), acc)
-        })
+        xa_air_opt_licm_lv_out(None, tail(exits), sums, lin, (if eu.is_none() { acc } else { xa_air_opt_licm_lv_fold_diff(eu, HashMap::new(), acc) }))
     } else {
         acc
     }
@@ -1726,7 +1722,7 @@ pub fn xa_air_opt_licm_lv_pass(rbids: Val, sums: Val, lin: Val, chg: Val) -> Val
         let s = sums.get(b);
         let old = lin.get(b);
         let out = xa_air_opt_licm_lv_out(s[2], s[3], sums, lin, HashMap::new());
-        let li = xa_air_opt_licm_lv_union(map_keys(out), out, s[1], xa_air_opt_licm_lv_union(map_keys(s[0]), s[0], HashMap::new(), HashMap::new()));
+        let li = xa_air_opt_licm_lv_fold_diff(out, s[1], s[0]);
         let grew = (old.is_none() || (!(li.len() == old.len())));
         xa_air_opt_licm_lv_pass(tail(rbids), sums, map_put(lin, b, li), (if al_truthy(&(chg)) { chg } else { grew }))
     }
@@ -1812,6 +1808,29 @@ pub fn xa_air_opt_licm_pk_back(insts: Val, i: i64, hs: Val, msub: Val, valtbl: V
     }
 }
 
+/// Adds every live-out key of map `out` directly into pressure counters `pk` via unordered `map-fold` (zero `map-keys` sort).
+// local
+fn xa_air_opt_licm_pk_add_map(out: Val, valtbl: Val, pk: Val) -> Val {
+    if (out.is_none() || (out.len() == 0)) {
+        pk
+    } else {
+        al_map_fold((|cur, v, _val| {
+            if cur[0].contains_key(v) {
+                cur
+            } else {
+                let c = xa_air_opt_licm_rclass(xa_air_opt_licm_type_of(v, valtbl));
+                vec![
+                    map_put(cur[0], v, true),
+                    (if al_eq(c, sym("gp")) { al_wrap((cur[1] + 1)) } else { cur[1] }),
+                    (if al_eq(c, sym("fp")) { al_wrap((cur[2] + 1)) } else { cur[2] }),
+                    cur[3],
+                    cur[4]
+                ]
+            }
+        }), pk, out)
+    }
+}
+
 /// Peak GP/FP live counts `(gp . fp)` over the non-cold body blocks, from each block's live-out set backwards.
 pub fn xa_air_opt_licm_pk_blks(bids: Val, bm: Val, blocks: Val, sums: Val, lin: Val, hs: Val, msub: Val, valtbl: Val, gpk: i64, fpk: i64) -> Val {
     if bids.is_none() {
@@ -1825,7 +1844,7 @@ pub fn xa_air_opt_licm_pk_blks(bids: Val, bm: Val, blocks: Val, sums: Val, lin: 
             let s = sums.get(b);
             let out = xa_air_opt_licm_lv_out(s[2], s[3], sums, lin, HashMap::new());
             let term = xa_air_blk_term(blk);
-            let pk0 = xa_air_opt_licm_pk_mark(xa_air_opt_licm_pk_add(map_keys(out), HashMap::new(), valtbl, xa_air_opt_licm_pk_add((if term.is_none() { None } else { xa_air_opt_licm_term_vars(xa_air_term_args(term), None) }), msub, valtbl, vec![HashMap::new(), 0, 0, 0, 0])));
+            let pk0 = xa_air_opt_licm_pk_mark(xa_air_opt_licm_pk_add_map(out, valtbl, xa_air_opt_licm_pk_add((if term.is_none() { None } else { xa_air_opt_licm_term_vars(xa_air_term_args(term), None) }), msub, valtbl, vec![HashMap::new(), 0, 0, 0, 0])));
             let insts = bm.get(b);
             let pk = xa_air_opt_licm_pk_back(insts, al_wrap((insts.len() - 1)), hs, msub, valtbl, pk0);
             xa_air_opt_licm_pk_blks(tail(bids), bm, blocks, sums, lin, hs, msub, valtbl, (if (pk[3] > gpk) { pk[3] } else { gpk }), (if (pk[4] > fpk) { pk[4] } else { fpk }))

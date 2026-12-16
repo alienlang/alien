@@ -3462,6 +3462,7 @@ private func xaFfiCstrVerifyOne(_ fn: Any?, _ bsMask: Any?, _ strMask: Any?, _ f
     if (sm == "fail" ||
         bsm == "fail" ||
         fmLocal == "fail" ||
+        (nth(8, st)) == nil ||
         !((xaBeX64LeafAllFixP(nth(5, st), sm)) != nil)) {
         return "fail"
     } else {

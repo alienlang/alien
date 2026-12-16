@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 229 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 231 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_trmp_budget/0, xa_trmp_trec_tps/1, xa_trmp_trec_n/1, xa_trmp_trec_smaps/1, xa_trmp_ident_smaps/2, xa_trmp_trec_assocs/1, xa_trmp_trec/2, xa_trmp_mp_trec_p/1, xa_trmp_kw_p/1, xa_trmp_type_kw_p/1, xa_trmp_assoc_entry_p/1, xa_trmp_index_of/3, xa_trmp_pick/3, xa_trmp_join/3, xa_trmp_tuple_show/1, xa_trmp_tuple_ident/1, xa_trmp_keys/2, xa_trmp_tuple_comp/2, xa_trmp_chk_tparams/4, xa_trmp_trait_form_p/1, xa_trmp_has_assoc_p/1, xa_trmp_nonident_super_p/2, xa_trmp_nonident_loop/2, xa_trmp_super_entry/5, xa_trmp_chk_arity/3, xa_trmp_super_idxs/5, xa_trmp_super_names_close/2, xa_trmp_snc_loop/5, xa_trmp_super_entries/6, xa_trmp_entry_member_p/2, xa_trmp_ident_names/3, xa_trmp_split_assocs/3, xa_trmp_add_trait/2, xa_trmp_method_dets/5, xa_trmp_dets_of/7, xa_trmp_param_mention/4, xa_trmp_mentions_p/3, xa_trmp_mentions_loop/3, xa_trmp_subst_mode/2, xa_trmp_pimpl_form_p/1, xa_trmp_impl_hdr/1, xa_trmp_impl_targets/1, xa_trmp_chk_rec_targets/2, xa_trmp_chk_rec_targets_loop/3, xa_trmp_rec_ivars/2, xa_trmp_impl_form_p/2, xa_trmp_parse_pattern/5, xa_trmp_all_in_p/2, xa_trmp_parse_patterns/6, xa_trmp_pattern_vars/2, xa_trmp_chk_linear/3, xa_trmp_chk_used/3, xa_trmp_chk_anchor/2, xa_trmp_pattern_comp/1, xa_trmp_patterns_comp/2, xa_trmp_pat_overlap_p/2, xa_trmp_overlap_p/2, xa_trmp_ip_of/2, xa_trmp_chk_overlap/4, xa_trmp_note_ip/4, xa_trmp_impl_env/6, xa_trmp_lower_impl/2, xa_trmp_reg_impl/3, xa_trmp_reg_pimpl/2, xa_trmp_notes/1, xa_trmp_note_dc/3, xa_trmp_cons_of/3, xa_trmp_unary_cons/2, xa_trmp_unary_cons_1/3, xa_trmp_close_cons/2, xa_trmp_close_loop/5, xa_trmp_con_key/1, xa_trmp_super_insts/3, xa_trmp_chk_supers/2, xa_trmp_chk_assoc_bounds/3, xa_trmp_first_unmet/4, xa_trmp_super_ok_p/4, xa_trmp_entail_pcps/4, xa_trmp_entail_ty/4, xa_trmp_mentions_cps_p/2, xa_trmp_ty_mentions_p/2, xa_trmp_chk_super_list/3, xa_trmp_pp_of/2, xa_trmp_closed_tuple_p/1, xa_trmp_pats_match/3, xa_trmp_match_pimpl/2, xa_trmp_wild/0, xa_trmp_want_get/1, xa_trmp_want_put/2, xa_trmp_want_clear/1, xa_trmp_want_hyg/2, xa_trmp_want_hyg1/2, xa_trmp_wild_p/1, xa_trmp_ptys/2, xa_trmp_want_ctor/4, xa_trmp_map_wants/4, xa_trmp_want_fields/3, xa_trmp_want_owner_p/2, xa_trmp_unopt/1, xa_trmp_want_hyg_list/4, xa_trmp_note_fields/5, xa_trmp_field_tys/5, xa_trmp_field_ty_head_p/2, xa_trmp_rw_args_w/10, xa_trmp_want_hyg_unbound/3, xa_trmp_want_hyg_unbound1/3, xa_trmp_rw_call_args/6, xa_trmp_pair_tys/2, xa_trmp_match/5, xa_trmp_match_loop/4, xa_trmp_match_sym/6, xa_trmp_rec_pairs/3, xa_trmp_rec_pairs_loop/5, xa_trmp_match_args/7, xa_trmp_match_want/5, xa_trmp_opt_ty_p/1, xa_trmp_unbound/3, xa_trmp_scope_resolve/4, xa_trmp_scope_hits/5, xa_trmp_con_in_p/2, xa_trmp_agree_p/3, xa_trmp_tuple_of/4, xa_trmp_env_vals/3, xa_trmp_cur_fn/1, xa_trmp_tuple_open_p/2, xa_trmp_con_show/2, xa_trmp_chk_entailed/5, xa_trmp_entailed_p/5, xa_trmp_entail_tcps/5, xa_trmp_entail_traits/5, xa_trmp_entailed_p1/5, xa_trmp_entail_unary/5, xa_trmp_chk_proj_args/7, xa_trmp_inst_ptys/5, xa_trmp_rw_method/6, xa_trmp_rw_open_live/11, xa_trmp_erase_env/5, xa_trmp_open_c_p/3, xa_trmp_erase_loop/3, xa_trmp_pats_inst/3, xa_trmp_stub_call/4, xa_trmp_rw_conc/9, xa_trmp_no_impl/3, xa_trmp_has_impl_p/4, xa_trmp_chk_conc_supers/4, xa_trmp_split_where/1, xa_trmp_eq_con_p/1, xa_trmp_where_cons/7, xa_trmp_cons_vars/3, xa_trmp_vars_in/3, xa_trmp_merge_cps/5, xa_trmp_un_traits/3, xa_trmp_chk_hdr_determined/5, xa_trmp_chk_proj_entail/4, xa_trmp_chk_no_proj/4, xa_trmp_first_proj/2, xa_trmp_generic_cons/7, xa_trmp_generic_cons_1/7, xa_trmp_eq_types/2, xa_trmp_rw_if_args/5, xa_trmp_values_want/1, xa_trmp_nil_marks/2, xa_trmp_rw_keep/7, xa_trmp_match_gargs/7, xa_trmp_chk_gcons/6, xa_trmp_chk_gcons_mu/4, xa_trmp_fix_list/5, xa_trmp_chk_gcons_eq/5, xa_trmp_skolems_bound_p/2, xa_trmp_rw_generic/6, xa_trmp_ret_only_set/4, xa_trmp_scope_cons/3, xa_trmp_put_some/3, xa_trmp_def_tps/3, xa_trmp_eq_keys/4, xa_trmp_chk_tps/4, xa_trmp_cons_projs/3, xa_trmp_assoc_apps/3, xa_trmp_eq_rhs/2, xa_trmp_norm_list/4, xa_trmp_norm_prot/3, xa_trmp_tv_pfx/0, xa_trmp_tv_hide/2, xa_trmp_tv_hide1/2, xa_trmp_tv_unhide/1, xa_trmp_tv_unhide1/1, xa_trmp_fix_params/4, xa_trmp_spec_env/2, xa_trmp_spec_tps/5, xa_trmp_subst_cons/3, xa_trmp_subst_all/3, xa_trmp_meta2_trait/2, xa_trmp_meta2_methods/2, xa_trmp_meta2_assocs/2, xa_trmp_defaulted/2, xa_trmp_meta2_impl_p/2, xa_trmp_meta2_impl/2, xa_trmp_iface_inh_methods/5, xa_trmp_inh_loop/5, xa_trmp_ms_has_p/2, xa_trmp_iface_add_inherited/2, xa_trmp_inh_defs/3, xa_trmp_find_trait_form/2, xa_trmp_inh_stubs/3, xa_trmp_bind_env/2, xa_trmp_inh_stub_loop/7, xa_trmp_iface_ivars/2, xa_trmp_iface_pats/3, xa_trmp_iface_pcomp/2, xa_trmp_iface_methods/5, xa_trmp_iface_binds/2, xa_trmp_impl_meta_any/3, xa_trmp_trait_meta_any/2, xa_trmp_has_meta2_p/1, xa_trmp_seed_trait2/2, xa_trmp_seed_methods2/3, xa_trmp_seed_assocs/2, xa_trmp_unpub_pat/1, xa_trmp_unpub_pats/2, xa_trmp_pat_type/1, xa_trmp_pat_types/2, xa_trmp_seed_impl2/2, xa_trmp_super_spec_names/2, xa_trmp_super_spec_list/2, xa_trmp_seed_note_old/3, xa_trmp_seed_ivars/2, xa_trmp_seed_binds/2, xa_trmp_chk_not_seeded/4, xa_trmp_chk_seeded_defaults/5]).
 
@@ -3272,23 +3272,29 @@ xa_trmp_iface_inh_methods(Ms, Tlow, Comp, Pimpl, Ctx) ->
         false -> xa_trmp_inh_loop(xa_trmp_defaulted(al_nth(2, R), nil), Ms, Tlow, Comp, Ms)
     end.
 
-%% Appends `(name helper)` for each defaulted method name the method list lacks.
-xa_trmp_inh_loop(Dfs, Ms, Tlow, Comp, Acc) ->
+%% Collects `(name helper)` for each defaulted method the method list lacks in reverse, appending once in O(N).
+% local
+xa_trmp_inh_loop_rev(Dfs, Ms, Tlow, Comp, AddRev) ->
     case al_null((is_list(Dfs) andalso Dfs =/= [])) of
-        true -> Acc;
+        true -> AddRev;
         false -> case al_truthy(xa_trmp_ms_has_p(xa_tr_base_name(al_car(Dfs)), Ms)) of
-            true -> xa_trmp_inh_loop(al_cdr(Dfs), Ms, Tlow, Comp, Acc);
-            false -> xa_trmp_inh_loop(
+            true -> xa_trmp_inh_loop_rev(al_cdr(Dfs), Ms, Tlow, Comp, AddRev);
+            false -> xa_trmp_inh_loop_rev(
                 al_cdr(Dfs),
                 Ms,
                 Tlow,
                 Comp,
-                xa_append_fast(
-                    Acc,
-                    [[xa_tr_base_name(al_car(Dfs)), xa_tr_impl_name_c(Tlow, Comp, xa_tr_base_name(al_car(Dfs)))]]
-                )
+                al_cons([xa_tr_base_name(al_car(Dfs)), xa_tr_impl_name_c(Tlow, Comp, xa_tr_base_name(al_car(Dfs)))], AddRev)
             )
         end
+    end.
+
+%% Appends `(name helper)` for each defaulted method name the method list lacks in O(N).
+xa_trmp_inh_loop(Dfs, Ms, Tlow, Comp, Acc) ->
+    AddRev = xa_trmp_inh_loop_rev(Dfs, Ms, Tlow, Comp, nil),
+    case (AddRev =:= nil orelse AddRev =:= []) of
+        true -> Acc;
+        false -> xa_append_fast(Acc, lists:reverse(AddRev))
     end.
 
 %% Tests whether a published method list names a method.
@@ -3307,10 +3313,11 @@ xa_trmp_ms_has_p(Nm, Ms) ->
 xa_trmp_iface_add_inherited(Forms, Defs) ->
     xa_trmp_inh_defs(Forms, Forms, Defs).
 
-%% Walk of `xa-trmp-iface-add-inherited`.
-xa_trmp_inh_defs(Fs, Forms, Acc) ->
+%% Linear O(N) collector for `xa-trmp-inh-defs` accumulating inherited stubs in reverse before one append.
+% local
+xa_trmp_inh_defs_rev(Fs, Forms, AddRev) ->
     case al_null((is_list(Fs) andalso Fs =/= [])) of
-        true -> Acc;
+        true -> AddRev;
         false ->
             F = al_car(Fs),
             Ok = case al_truthy(xa_trm_impl_form_p(F)) of
@@ -3330,14 +3337,22 @@ xa_trmp_inh_defs(Fs, Forms, Acc) ->
                 true -> xa_trmp_find_trait_form(string:lowercase(al_str(al_car(H))), Forms);
                 false -> nil
             end,
-            xa_trmp_inh_defs(
+            xa_trmp_inh_defs_rev(
                 al_cdr(Fs),
                 Forms,
                 case (Tf =:= nil orelse Tf =:= []) of
-                    true -> Acc;
-                    false -> xa_append_fast(Acc, xa_trmp_inh_stubs(F, H, Tf))
+                    true -> AddRev;
+                    false -> xa_rev_prepend(xa_trmp_inh_stubs(F, H, Tf), AddRev)
                 end
             )
+    end.
+
+%% Walk of `xa-trmp-iface-add-inherited` (O(N), zero quadratic copying of `acc`).
+xa_trmp_inh_defs(Fs, Forms, Acc) ->
+    AddRev = xa_trmp_inh_defs_rev(Fs, Forms, nil),
+    case (AddRev =:= nil orelse AddRev =:= []) of
+        true -> Acc;
+        false -> xa_append_fast(Acc, lists:reverse(AddRev))
     end.
 
 %% The `(trait ...)` form of a unit declaring a trait, or nil.

@@ -2155,16 +2155,16 @@ def xa_air_ra_rpo_dfs_loop(stk, blks, cold_v, heads, nblks, vis, rpo):
             else:
                 return xa_air_ra_rpo_dfs_loop(nstk, blks, cold_v, heads, nblks, vis, rpo)
 
-# Appends RPO traversals of any unreachable blocks after reachable blocks so every block gets a linear span.
-def xa_air_ra_rpo_unreached_loop(i, nblks, blks, cold_v, heads, vis, acc):
+# Appends RPO traversals of any unreachable blocks onto reversed accumulator `acc-rev`, returning linear-time order.
+def xa_air_ra_rpo_unreached_loop(i, nblks, blks, cold_v, heads, vis, acc_rev):
     if (i >= nblks):
-        return acc
+        return reverse(acc_rev)
     elif (not al_truthy(xa_air_ra_bset_has(vis, i))):
         ssuccs = xa_air_ra_rpo_order_succs(i, blks, cold_v, heads, nblks)
         res = xa_air_ra_rpo_dfs_loop([cons(i, ssuccs)], blks, cold_v, heads, nblks, xa_air_ra_bset_add(vis, i), None)
-        return xa_air_ra_rpo_unreached_loop(al_wrap((i + 1)), nblks, blks, cold_v, heads, head(res), xa_append_fast(acc, tail(res)))
+        return xa_air_ra_rpo_unreached_loop(al_wrap((i + 1)), nblks, blks, cold_v, heads, head(res), xa_rev_prepend(tail(res), acc_rev))
     else:
-        return xa_air_ra_rpo_unreached_loop(al_wrap((i + 1)), nblks, blks, cold_v, heads, vis, acc)
+        return xa_air_ra_rpo_unreached_loop(al_wrap((i + 1)), nblks, blks, cold_v, heads, vis, acc_rev)
 
 # In-place block set of `nblks` (more than 60) blocks holding block 0.
 # local
@@ -2204,15 +2204,14 @@ def xa_air_ra_rpo_heads_loop_u(stk, blks, nblks, vis: list[int], onstk: list[int
                 return xa_air_ra_rpo_heads_loop_u(cons(cons(s, (al_vec_ref(blks, s))[5]), nstk), blks, nblks, i64_vec_set(vis, (s >> 5), (al_vec_ref(vis, (s >> 5)) | al_wrap((1 << ((s & 31) & 63))))), i64_vec_set(onstk, (s >> 5), (al_vec_ref(onstk, (s >> 5)) | al_wrap((1 << ((s & 31) & 63))))), heads)
 
 # xa-air-ra-rpo-dfs-loop then xa-air-ra-rpo-unreached-loop over an in-place visited set `vis` (more than 60 blocks):
-# a finished traversal `rpo` is appended to `acc`, then the next unvisited block from `i` on starts another; returns
-# the whole order.
+# each finished traversal `rpo` is rev-prepended onto `acc-rev`, then reversed once at the end in strictly O(B) time.
 # local
 # !unique: vis: !i64-vec
-def xa_air_ra_rpo_dfs_all_u(stk, i, blks, cold_v, heads, nblks, vis: list[int], rpo, acc):
+def xa_air_ra_rpo_dfs_all_u(stk, i, blks, cold_v, heads, nblks, vis: list[int], rpo, acc_rev):
     if (stk is None):
-        acc1 = (acc if (rpo is None) else xa_append_fast(acc, rpo))
+        acc1 = (acc_rev if (rpo is None) else xa_rev_prepend(rpo, acc_rev))
         if (i >= nblks):
-            return acc1
+            return reverse(acc1)
         elif al_num_eq((al_vec_ref(vis, (i >> 5)) & al_wrap((1 << ((i & 31) & 63)))), 0):
             return xa_air_ra_rpo_dfs_all_u([cons(i, xa_air_ra_rpo_order_succs(i, blks, cold_v, heads, nblks))], al_wrap((i + 1)), blks, cold_v, heads, nblks, i64_vec_set(vis, (i >> 5), (al_vec_ref(vis, (i >> 5)) | al_wrap((1 << ((i & 31) & 63))))), None, acc1)
         else:
@@ -2223,16 +2222,16 @@ def xa_air_ra_rpo_dfs_all_u(stk, i, blks, cold_v, heads, nblks, vis: list[int], 
         bid = head(top)
         rem_succs = tail(top)
         if (rem_succs is None):
-            return xa_air_ra_rpo_dfs_all_u(rem_stk, i, blks, cold_v, heads, nblks, vis, cons(bid, rpo), acc)
+            return xa_air_ra_rpo_dfs_all_u(rem_stk, i, blks, cold_v, heads, nblks, vis, cons(bid, rpo), acc_rev)
         else:
             s = head(rem_succs)
             nstk = cons(cons(bid, tail(rem_succs)), rem_stk)
             if ((s >= 0) and
                 (s < nblks) and
                 al_num_eq((al_vec_ref(vis, (s >> 5)) & al_wrap((1 << ((s & 31) & 63)))), 0)):
-                return xa_air_ra_rpo_dfs_all_u(cons(cons(s, xa_air_ra_rpo_order_succs(s, blks, cold_v, heads, nblks)), nstk), i, blks, cold_v, heads, nblks, i64_vec_set(vis, (s >> 5), (al_vec_ref(vis, (s >> 5)) | al_wrap((1 << ((s & 31) & 63))))), rpo, acc)
+                return xa_air_ra_rpo_dfs_all_u(cons(cons(s, xa_air_ra_rpo_order_succs(s, blks, cold_v, heads, nblks)), nstk), i, blks, cold_v, heads, nblks, i64_vec_set(vis, (s >> 5), (al_vec_ref(vis, (s >> 5)) | al_wrap((1 << ((s & 31) & 63))))), rpo, acc_rev)
             else:
-                return xa_air_ra_rpo_dfs_all_u(nstk, i, blks, cold_v, heads, nblks, vis, rpo, acc)
+                return xa_air_ra_rpo_dfs_all_u(nstk, i, blks, cold_v, heads, nblks, vis, rpo, acc_rev)
 
 # xa-air-ra-rpo-order with the per-block cold predicates `cold-v` already computed (in-place visited and on-stack
 # sets above 60 blocks).
@@ -2251,7 +2250,7 @@ def xa_air_ra_rpo_order_cv(mfn, cold_v):
         s0 = xa_air_ra_rpo_order_succs(0, blks, cold_v, heads, nblks)
         res0 = xa_air_ra_rpo_dfs_loop([cons(0, s0)], blks, cold_v, heads, nblks, s00, None)
         reach_rpo = tail(res0)
-        all_rpo = xa_air_ra_rpo_unreached_loop(1, nblks, blks, cold_v, heads, head(res0), reach_rpo)
+        all_rpo = xa_air_ra_rpo_unreached_loop(1, nblks, blks, cold_v, heads, head(res0), reverse(reach_rpo))
         return all_rpo
 
 # Fills `pv[b]` with the position of block `b` in the order `ord` (from position `k`); ids outside `pv` are skipped.

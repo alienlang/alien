@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 208 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 211 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2191,30 +2191,60 @@ pub fn xa_air_opt_lv_ms_gpairs(gs: Val, rest: Val, ps: Val) -> Val {
     }
 }
 
-/// Value trees of every lane group of `gs`, appended in group order.
-pub fn xa_air_opt_lv_ms_trees(gs: Val, acc: Val) -> Val {
+/// Value trees of every lane group of `gs`, collected in O(N) via `xa-rev-prepend` + `reverse`.
+// local
+fn xa_air_opt_lv_ms_trees_rev(gs: Val, rev_acc: Val) -> Val {
     if gs.is_none() {
+        reverse(rev_acc)
+    } else {
+        xa_air_opt_lv_ms_trees_rev(tail(gs), xa_rev_prepend(head(gs)[4], rev_acc))
+    }
+}
+
+pub fn xa_air_opt_lv_ms_trees(gs: Val, acc: Val) -> Val {
+    let ts = xa_air_opt_lv_ms_trees_rev(gs, None);
+    if acc.is_none() {
+        ts
+    } else {
+        xa_append_fast(acc, ts)
+    }
+}
+
+/// Adds `(nth 1 leaf)` for every load leaf in `lds` to set `m`.
+// local
+fn xa_air_opt_lv_ms_lds_put(lds: Val, m: Val) -> Val {
+    if lds.is_none() {
+        m
+    } else {
+        xa_air_opt_lv_ms_lds_put(tail(lds), map_put(m, nth(1, head(lds)), true))
+    }
+}
+
+/// Backward suffix walk for `xa-air-opt-lv-ms-early`: O(G) total tree visits instead of O(G^2).
+// local
+fn xa_air_opt_lv_ms_early_rev(rgs: Val, mode: Val, later: Val, acc: Val) -> Val {
+    if rgs.is_none() {
         acc
     } else {
-        xa_air_opt_lv_ms_trees(tail(gs), append(acc, head(gs)[4]))
+        let gr = head(rgs);
+        let ok = (al_eq(mode, sym("s")) && (!later.contains_key(gr[2])));
+        let later1 = if (al_eq(mode, sym("s")) && (!tail(rgs).is_none())) {
+            xa_air_opt_lv_ms_lds_put(head(xa_air_opt_lv_vt_leaves(gr[4], None, None)), later)
+        } else {
+            later
+        };
+        xa_air_opt_lv_ms_early_rev(tail(rgs), mode, later1, cons(vec![gr[0], gr[1], gr[2], gr[3], gr[4], gr[5], gr[6], ok], acc))
     }
 }
 
 /// Lane groups `gs` with field 7 set: true when a single-latch group's vector no later group's value trees load, so
 /// its stores may follow its own values at once (other vectors are proven distinct); two-latch groups store last.
 pub fn xa_air_opt_lv_ms_early(gs: Val, mode: Val, acc: Val) -> Val {
-    if gs.is_none() {
-        reverse(acc)
+    let res = xa_air_opt_lv_ms_early_rev(reverse(gs), mode, HashMap::new(), None);
+    if acc.is_none() {
+        res
     } else {
-        let gr = head(gs);
-        let ok = (
-            al_eq(mode, sym("s")) &&
-            (!(al_truthy(&(xa_air_opt_lv_mmt_ref_p(
-                head(xa_air_opt_lv_vt_leaves(xa_air_opt_lv_ms_trees(tail(gs), None), None, None)),
-                gr[2]
-            )))))
-        );
-        xa_air_opt_lv_ms_early(tail(gs), mode, cons(vec![gr[0], gr[1], gr[2], gr[3], gr[4], gr[5], gr[6], ok], acc))
+        xa_append_fast(reverse(acc), res)
     }
 }
 

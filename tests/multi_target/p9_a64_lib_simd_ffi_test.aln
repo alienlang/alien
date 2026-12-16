@@ -109,9 +109,17 @@
                      (cat "objdump hw " tgt))
                    (must-exec (list objdump "-d" "-r" obj) (cat "objdump all " tgt))))
          (dis-mc (if expect-auxval
-                   (must-exec (list objdump "-d" "-r" "--disassemble-symbols=rt_ffi_memcpy_raw,rt_ffi_read_bytes" obj)
+                   (must-exec (list objdump "-d" "-r" "--disassemble-symbols=rt_ffi_memcpy_raw" obj)
                      (cat "objdump mc " tgt))
                    dis-hw))
+         (dis-rb (if expect-auxval
+                   (must-exec (list objdump "-d" "-r" "--disassemble-symbols=rt_ffi_read_bytes" obj)
+                     (cat "objdump rb " tgt))
+                   ""))
+         (dis-avx (if expect-auxval
+                    (must-exec (list objdump "-d" "-r" "--disassemble-symbols=rt_w1f_u8_copy_avx_ret,rt_w1f_u8_copy_avx" obj)
+                      (cat "objdump avx " tgt))
+                    dis-hw))
          (f0 (if expect-auxval
                (fx+ (check (and (has-sub dis-hw "getauxval") (has-sub dis-hw "getenv"))
                       (cat tgt " --lib rt_w1f_media_hw_flags/rt_crc32c_raw call getauxval+getenv"))
@@ -121,12 +129,16 @@
                       (cat tgt " --lib probes ASIMD (bit 1), PMULL (bit 4), and CRC32 (bit 7)")))
                (check (not (has-sub dis-hw "getauxval"))
                  (cat tgt " --lib Mach-O uses static Apple HW baseline without getauxval"))))
-         (f1 (check (and (has-sub dis-mc "ldp\tq0, q1") (has-sub dis-mc "ldp\tq2, q3")
-                         (has-sub dis-mc "stp\tq0, q1") (has-sub dis-mc "stp\tq2, q3"))
-               (cat tgt " --lib rt_ffi_memcpy_raw emits 64B NEON ldp/stp q0..q3 loop")))
+         (f1 (check (and (has-sub dis-mc "ldp\tq0, q1") (has-sub dis-mc "stp\tq0, q1")
+                         (or (not expect-auxval)
+                             (and (has-sub dis-mc "<rt_w1f_u8_copy_avx_ret>")
+                                  (has-sub dis-avx "<rt_w1f_u8_copy_avx>")))
+                         (has-sub dis-avx "ldp\tq0, q1") (has-sub dis-avx "ldp\tq2, q3")
+                         (has-sub dis-avx "stp\tq0, q1") (has-sub dis-avx "stp\tq2, q3"))
+               (cat tgt " --lib rt_ffi_memcpy_raw routes >64B to 64B NEON ldp/stp q0..q3 rt_w1f_u8_copy_avx loop")))
          (f2 (if expect-auxval
-               (check (has-sub dis-mc "<rt_ffi_memcpy_raw>")
-                 (cat tgt " --lib rt_ffi_read_bytes delegates to 64B NEON rt_ffi_memcpy_raw"))
+               (check (or (has-sub dis-rb "<rt_w1f_u8_copy_avx_ret>") (has-sub dis-rb "<rt_ffi_memcpy_raw>"))
+                 (cat tgt " --lib rt_ffi_read_bytes delegates to 64B NEON copy path"))
                0)))
     (fx+ f0 (fx+ f1 f2))))
 

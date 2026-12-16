@@ -849,7 +849,53 @@
                "         (x3 (f16-bits->f32 h)) (b3 (cons x3 b2))\n"
                "         (x4 (f64-fma x2 x3 c)))\n"
                "    (cons x4 b3)))\n"
-               "(def main () (fma-box-batch 1.5 2.25 0.5 15360))\n"))))
+               "(def main () (fma-box-batch 1.5 2.25 0.5 15360))\n"))
+    (cons "a64 shrink-wrap prefix aligns peepholed csel (csp-v1 mesh_core line-end)"
+          (cat "(def line-end ((s str) (i i64) (n i64)) -> i64\n"
+               "  (let* ((hi (if (fx> n (len s)) (len s) n)) (lo (if (fx< i 0) 0 i)))\n"
+               "    (if (fx>= lo hi) (if (fx< hi 0) 0 hi)\n"
+               "      (let ((p (bytes-find-byte s lo 10))) (if (or (fx< p 0) (fx> p hi)) hi p)))))\n"
+               "(def next-line ((s str) (i i64) (n i64)) -> i64\n"
+               "  (let* ((hi (if (fx> n (len s)) (len s) n)) (e (line-end s i hi)))\n"
+               "    (if (fx>= e hi) (if (fx< hi 0) 0 hi) (fx+ e 1))))\n"
+               "(def main () -> i64 (fx+ (line-end \"abc\\ndef\" 0 7) (next-line \"xyz\\nw\" 0 10)))\n"))
+    (cons "a64 spilled l.mul.ovf fused into branch terminator def anchor (csp-v1 stoch)"
+          (cat "(def helper-call ((net (vec i64)) (v !i64-vec) (kr i64) (a i64) (b i64) (c i64) (d i64)) -> !i64-vec\n"
+               "  (if (fx<= a 0) (i64-vec-set v 0 (fx+ kr (fx+ b (fx+ c (fx+ d (len net))))))\n"
+               "    (helper-call net (i64-vec-set v 0 (fx+ kr b)) kr (fx- a 1) b c d)))\n"
+               "(def fill-step! ((v !i64-vec) (off i64) (x f64) (n i64)) -> !i64-vec\n"
+               "  (if (fx<= n 0) (i64-vec-set v (fx+ off 2) (if (f64< x 0.0) 0 3))\n"
+               "    (fill-step! (i64-vec-set v (fx+ off 1) n) off x (fx- n 1))))\n"
+               "(def spill-ovf-loop ((net (vec i64)) (v !i64-vec) (fw &f64-vec) (off &i64-vec) (r i64) (ns i64) (m i64) (tau f64) (acc i64)) -> !i64-vec\n"
+               "  (let* ((roff (fxshl ns 1)) (fslot (fx+ roff 11)))\n"
+               "    (if (fx>= r m) (i64-vec-set v fslot acc)\n"
+               "      (let ((ar (f64-vec-ref fw r)))\n"
+               "        (if (or (f64< ar 0.0) (f64= ar 0.0)) (spill-ovf-loop net v fw off (fx+ r 1) ns m tau acc)\n"
+               "          (let* (((w1 !i64-vec) (fill-step! v roff (f64* ar tau) 1)) (kr (i64-vec-ref w1 (fx+ roff 2))))\n"
+               "            (cond ((or (fx< kr 0) (fx> kr (fx- 1000000000000000 acc))) (i64-vec-set w1 fslot -1))\n"
+               "                  ((fx= kr 0) (spill-ovf-loop net w1 fw off (fx+ r 1) ns m tau acc))\n"
+               "                  (t (let* (((w2 !i64-vec) (helper-call net (i64-vec-set w1 fslot 0) kr (i64-vec-ref off r) (i64-vec-ref off (fx+ r 1)) ns fslot)))\n"
+               "                       (if (fx< (i64-vec-ref w2 fslot) 0) w2 (spill-ovf-loop net w2 fw off (fx+ r 1) ns m tau (fx+ acc kr))))))))))))\n"
+               "(def main () -> i64\n"
+               "  (let* (((v !i64-vec) (i64-vec-make 32 3)) (fw (f64-vec-make 8 2.0)) (off (i64-vec-make 8 1))\n"
+               "         (res (spill-ovf-loop (vec 1 2) v fw off 0 2 2 1.5 0))) (i64-vec-ref res 15)))\n"))
+    (cons "a64 fused l.and does not steal preceding l.val.bits nil constant def (csp-v1 msgpack)"
+          (cat "(data MFrame\n"
+               "  (MFA (rem i64) (n i64) (acc (list i64)) (b i64) (k i64) (d i64))\n"
+               "  (MFMK (rem i64) (n i64) (acc (list i64)) (b i64) (k i64) (d i64))\n"
+               "  (MFMV (rem i64) (n i64) (acc (list i64)) (b i64) (k i64) (d i64) (key i64) (kb i64) (kk i64) (kd i64)))\n"
+               "(def unroll-ret ((v i64) (vb i64) (vk i64) (vd i64) (ks (list MFrame))) -> (values (? i64) (list MFrame))\n"
+               "  (if (null ks) (values v nil)\n"
+               "    (let ((rest (cdr ks)))\n"
+               "      (match (car ks)\n"
+               "        ((MFA rem n acc b k d)\n"
+               "         (let ((acc1 (cons v acc)) (b1 (fx+ b vb)) (k1 (fx+ k vk)) (d1 (if (fx> vd d) vd d)))\n"
+               "           (if (fx= rem 1) (unroll-ret (len acc1) b1 k1 d1 rest) (values nil (cons (MFA (fx- rem 1) n acc1 b1 k1 d1) rest)))))\n"
+               "        ((MFMK rem n acc b k d) (values nil (cons (MFMV rem n acc b k d v vb vk vd) rest)))\n"
+               "        ((MFMV rem n acc b k d key kb kk kd)\n"
+               "         (let ((acc1 (cons (fx+ key v) acc)) (b1 (fx+ b (fx+ kb vb))) (k1 (fx+ k (fx+ kk vk))) (d1 (if (fx> vd d) vd d)))\n"
+               "           (if (fx= rem 1) (unroll-ret (len acc1) b1 k1 d1 rest) (values nil (cons (MFMK (fx- rem 1) n acc1 b1 k1 d1) rest)))))))))\n"
+               "(def main () -> i64 (bind (v ks) (unroll-ret 42 1 1 1 (list (MFMK 2 2 nil 0 0 0))) (if (null v) (len ks) 0)))\n"))))
 
 ;; `alien-ir-verify --file` (plus `--arch aarch64`) accepts each inline source of `cases`, written into `tmp`.
 (def- irvr-src-lane ((cases (list (pair str str))) (tmp str) (i i64)) -> bool (!io !fs !exec)
@@ -1104,8 +1150,11 @@
                    "    (print (str (i64-vec-ref v 7))) (print (str (len xs))) (print (if (null (use-pair \"A\" 1)) \"n\" \"y\")) 0))\n")))
          (r5 (sh/exec-cmd (list "./build/alien-ir-verify" "--arch" "aarch64" "--file" p3) ""))
          (c3 (irvr-check "R703 AArch64 -O1/-O2 IR-verify on orr-bm0, raw-mv fixnum x23, and join-lbl shrink-wrap loop"
-                         (fx= (at r5 0) 0))))
-    (and c1 c2 c3)))
+                         (fx= (at r5 0) 0)))
+         (r6 (sh/exec-cmd (list "./build/alien-ir-verify" "--arch" "aarch64" "--file" "lib/webp_encode_huff.aln") ""))
+         (c4 (irvr-check "AArch64 csp-v1 empty-range fused l.shl copy-pv guard (lib/webp_encode_huff.aln)"
+                         (and (fx= (at r6 0) 0) (s/contains (at r6 1) "IR-VERIFY PASS")))))
+    (and c1 c2 c3 c4)))
 
 ;; Runs every lane; exit status 0 when all pass.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)

@@ -757,6 +757,67 @@
           (fs-check "R17 bt-rr C99 -O1 == -O2 == ref parity"
             (and (fx= (at p1 0) 0) (fx= (at p2 0) 0) (equal (at p1 1) (at p2 1)))))))))
 
+;; Regression test for R8 SSA name freshness & entry-block hygiene (`xa-air-opt-r8-ifconv-inc-fn` and
+;; `xa-air-opt-r8-sink-extract-fn`): compiles `_r8ic_0`/`_r8ic_1` and `op_0_sk0`/`fl_1_sk0` parameter-name collisions
+;; under x86-64-none and aarch64-none with `--strict-unpriv` MIR verification and live C99 parity execution.
+(def- fs-test-r8-ssa-hygiene ((comp str) (irv str) (dir str)) -> bool (!io !fs !exec)
+  (let* ((d (cat dir "/r8_ssa"))
+         (_mk (sh/mkdir-p d))
+         (src (cat d "/r8_ssa.aln"))
+         (o1-o (cat d "/r8_x64_o1.o"))
+         (o1-m (cat d "/r8_x64_o1.mir"))
+         (o2-o (cat d "/r8_x64_o2.o"))
+         (o2-m (cat d "/r8_x64_o2.mir"))
+         (a1-o (cat d "/r8_a64_o1.o"))
+         (a1-m (cat d "/r8_a64_o1.mir"))
+         (gcc (sh/which "gcc")))
+    (write-file src
+      (cat "(def r8ic_clash ((x i64) (_r8ic_0 i64) (_r8ic_1 i64) (y i64) (z i64)) -> i64\n"
+           "  (let ((c i64 y))\n"
+           "    (if (= x 0) (set! c (+ c 1)))\n"
+           "    (if (= z 0) (set! c (+ c 1)))\n"
+           "    (return (+ c (+ _r8ic_0 _r8ic_1)))))\n"
+           "(def r8se_clash ((x i64) (y i64) (op_0_sk0 i64) (fl_1_sk0 i64)) -> i64\n"
+           "  (let* ((s i64 (shr x 8))\n"
+           "         (a i64 (bit-and s 255)))\n"
+           "    (if (= y 0) (return (+ a (+ op_0_sk0 fl_1_sk0))))\n"
+           "    (if (= y 1) (return 100))\n"
+           "    (return (+ y (+ op_0_sk0 fl_1_sk0)))))\n"))
+    (fs-expect-ok comp "R8 SSA hygiene: x86-64-none -O1"
+      (list "--target" "x86-64-none" "-O1" "--file" src "--out-obj" o1-o "--emit-mir" o1-m))
+    (fs-verify-mir irv "x86-64" o1-m "R8 SSA hygiene: x86-64-none -O1 MIR")
+    (fs-expect-ok comp "R8 SSA hygiene: x86-64-none -O2"
+      (list "--target" "x86-64-none" "-O2" "--file" src "--out-obj" o2-o "--emit-mir" o2-m))
+    (fs-verify-mir irv "x86-64" o2-m "R8 SSA hygiene: x86-64-none -O2 MIR")
+    (fs-expect-ok comp "R8 SSA hygiene: aarch64-none -O1"
+      (list "--target" "aarch64-none" "-O1" "--file" src "--out-obj" a1-o "--emit-mir" a1-m))
+    (fs-verify-mir irv "aarch64" a1-m "R8 SSA hygiene: aarch64-none -O1 MIR")
+    (if (not (stringp gcc))
+      (progn (print "[SKIP] R8 SSA hygiene live C99 check: gcc not found") t)
+      (let ((csrc (cat d "/chk.c"))
+            (e1 (cat d "/e1"))
+            (e2 (cat d "/e2")))
+        (write-file csrc
+          (cat "#include <stdint.h>\n#include <stdio.h>\n"
+               "extern int64_t r8ic_clash(int64_t x, int64_t p0, int64_t p1, int64_t y, int64_t z);\n"
+               "extern int64_t r8se_clash(int64_t x, int64_t y, int64_t p0, int64_t p1);\n"
+               "int main(void) {\n"
+               "  if (r8ic_clash(0, 100, 200, 5, 0) != 307) return 1;\n"
+               "  if (r8ic_clash(0, 100, 200, 5, 1) != 306) return 2;\n"
+               "  if (r8ic_clash(1, 100, 200, 5, 1) != 305) return 3;\n"
+               "  if (r8se_clash(0x1234, 0, 1000, 2000) != 3018) return 4;\n"
+               "  if (r8se_clash(0x1234, 1, 1000, 2000) != 100) return 5;\n"
+               "  if (r8se_clash(0x1234, 7, 1000, 2000) != 3007) return 6;\n"
+               "  printf(\"OK\\n\");\n  return 0;\n}\n"))
+        (fs-check "R8 SSA hygiene C99 -O1 link"
+          (fx= (at (sys-exec (list gcc "-std=c99" "-Wall" "-Wextra" "-Werror" csrc o1-o "-o" e1) "") 0) 0))
+        (fs-check "R8 SSA hygiene C99 -O2 link"
+          (fx= (at (sys-exec (list gcc "-std=c99" "-Wall" "-Wextra" "-Werror" csrc o2-o "-o" e2) "") 0) 0))
+        (let ((p1 (sys-exec (list e1) ""))
+              (p2 (sys-exec (list e2) "")))
+          (fs-check "R8 SSA hygiene C99 -O1 == -O2 == ref parity"
+            (and (fx= (at p1 0) 0) (fx= (at p2 0) 0) (equal (at p1 1) "OK\n") (equal (at p2 1) "OK\n"))))))))
+
 ;; Main test entrypoint invoked by `alien-run` or `alien-runner`.
 (def xa-cli-main () (!io !fs !exec !try)
   (let* ((comp (fs-bin "COMPILER" "build/alien-compiler"))
@@ -773,6 +834,7 @@
     (fs-test-r1-adversarial-regs comp irv dir)
     (fs-test-r1-hoist-and-irv-regs comp irv dir)
     (fs-test-r17-bt-rr comp irv dir)
+    (fs-test-r8-ssa-hygiene comp irv dir)
     (sh/rm-rf dir)
     (print "[OK] Wave 1 freestanding core test suite passed!")
     0))

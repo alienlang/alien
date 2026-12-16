@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 211 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 213 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -3948,7 +3948,7 @@ fn xa_r8ml_scz_apply(fn_: Val, blocks: Vec<Val>, al_i: i64, vi_i: i64, cz_i: i64
             xa_air_blk_term(al),
             xa_air_blk_attrs(al)
         );
-        let nvis = xa_r8ml_scz_merge_vi(vis, 0, al_wrap((nv - 2)), zis, 0, nz, ld_h, st_h, HashMap::new(), None);
+        let nvis = xa_r8ml_scz_merge_vi(vis, 0, al_wrap((nv - 2)), zis, 0, nz, ld_h, st_h, HashMap::new(), xa_air_fn_valtbl(fn_), HashMap::new(), None);
         let __th_1 = xa_air_mk_blk(
             xa_air_blk_id(vi),
             xa_air_blk_name(vi),
@@ -3963,17 +3963,47 @@ fn xa_r8ml_scz_apply(fn_: Val, blocks: Vec<Val>, al_i: i64, vi_i: i64, cz_i: i64
     }
 }
 
+/// Allocate a fresh SSA name `(cat pfx (str tag))` absent from `vt` and `taken`; returns `(list nm next-tag taken1)`.
+// local
+fn xa_r8_fresh_var(pfx: String, tag: i64, vt: Val, taken: Val) -> Val {
+    let cand = concat(pfx, tag.to_string());
+    if ((mapp(vt) && vt.contains_key(cand)) || taken.contains_key(cand)) {
+        xa_r8_fresh_var(pfx, al_wrap((tag + 1)), vt, taken)
+    } else {
+        vec![cand, al_wrap((tag + 1)), map_put(taken, cand, true)]
+    }
+}
+
+/// Pick the smallest `tag >= tag0` whose `mlc<tag>_` and `mlz<tag>_` prefixes are absent from `vt` and `bidx`.
+// local
+fn xa_r8ml_pick_tag(tag: i64, vt: Val, bidx: Val) -> i64 {
+    let s = tag.to_string();
+    let pc = concat("mlc", concat(s, "_"));
+    let pz = concat("mlz", concat(s, "_"));
+    if (((!mapp(vt)) ||
+            (al_truthy(&(xa_air_opt_bw_pfx_free_m(vt, pc))) &&
+                al_truthy(&(xa_air_opt_bw_pfx_free_m(vt, pz))))) &&
+        ((!mapp(bidx)) ||
+            (al_truthy(&(xa_air_opt_bw_pfx_free_m(bidx, pc))) &&
+                al_truthy(&(xa_air_opt_bw_pfx_free_m(bidx, pz)))))) {
+        tag
+    } else {
+        xa_r8ml_pick_tag(al_wrap((tag + 1)), vt, bidx)
+    }
+}
+
 /// Splice `vis[0..nv2)`, then freshly-named copy of `zis[0..nz)`, then `ld-h`, `st-h` into one instruction vector.
 // local
-fn xa_r8ml_scz_merge_vi(vis: Vec<Val>, i: i64, nv2: i64, zis: Vec<Val>, j: i64, nz: i64, ld_h: Val, st_h: Val, rmap: Val, acc: Val) -> Val {
+fn xa_r8ml_scz_merge_vi(vis: Vec<Val>, i: i64, nv2: i64, zis: Vec<Val>, j: i64, nz: i64, ld_h: Val, st_h: Val, rmap: Val, vt: Val, taken: Val, acc: Val) -> Val {
     if (i < nv2) {
-        xa_r8ml_scz_merge_vi(vis, al_wrap((i + 1)), nv2, zis, j, nz, ld_h, st_h, rmap, cons(al_vec_ref(vis, i), acc))
+        xa_r8ml_scz_merge_vi(vis, al_wrap((i + 1)), nv2, zis, j, nz, ld_h, st_h, rmap, vt, taken, cons(al_vec_ref(vis, i), acc))
     } else if (j < nz) {
         let zi = xa_air_opt_subst_inst(al_vec_ref(zis, j), rmap);
         let ds = xa_air_inst_dsts(zi);
         if (pairp(ds) && tail(ds).is_none()) {
             let old = xa_air_v_dst_name(head(ds));
-            let nw = concat("scz_", old);
+            let fr = xa_r8_fresh_var(concat("scz_", concat(old, "_")), 0, vt, taken);
+            let nw = nth(0, fr);
             let nzi = xa_air_mk_inst(
                 vec![vec![nw, xa_air_v_param_type(head(ds))]],
                 xa_air_inst_op(zi),
@@ -3982,9 +4012,9 @@ fn xa_r8ml_scz_merge_vi(vis: Vec<Val>, i: i64, nv2: i64, zis: Vec<Val>, j: i64, 
                 xa_air_inst_src(zi),
                 xa_air_inst_attrs(zi)
             );
-            xa_r8ml_scz_merge_vi(vis, i, nv2, zis, al_wrap((j + 1)), nz, ld_h, st_h, map_put(rmap, old, vec![sym("var"), nw]), cons(nzi, acc))
+            xa_r8ml_scz_merge_vi(vis, i, nv2, zis, al_wrap((j + 1)), nz, ld_h, st_h, map_put(rmap, old, vec![sym("var"), nw]), vt, nth(2, fr), cons(nzi, acc))
         } else {
-            xa_r8ml_scz_merge_vi(vis, i, nv2, zis, al_wrap((j + 1)), nz, ld_h, st_h, rmap, cons(zi, acc))
+            xa_r8ml_scz_merge_vi(vis, i, nv2, zis, al_wrap((j + 1)), nz, ld_h, st_h, rmap, vt, taken, cons(zi, acc))
         }
     } else {
         xa_air_list_to_vec(reverse(cons(st_h, cons(ld_h, acc))))
@@ -4004,7 +4034,8 @@ fn xa_r8ml_rounds(fn_: Val, tag: i64, rem: i64, chg: Val) -> Val {
         let blocks = xa_air_fn_blocks(fn_);
         let nb = blocks.len();
         let sc = xa_r8ml_scan_blks(blocks, 0, nb, HashMap::new(), HashMap::new());
-        let nf = xa_r8ml_scan_round(fn_, 0, tag, head(sc), tail(sc));
+        let tag1 = xa_r8ml_pick_tag(tag, xa_air_fn_valtbl(fn_), xa_air_fn_blkidx(fn_));
+        let nf = xa_r8ml_scan_round(fn_, 0, tag1, head(sc), tail(sc));
         if nf.is_none() {
             if al_truthy(&(chg)) {
                 xa_air_opt_l_fn_core(xa_air_opt_dce_fn(xa_r8ml_sched_copy_zero(fn_)))
@@ -4012,7 +4043,7 @@ fn xa_r8ml_rounds(fn_: Val, tag: i64, rem: i64, chg: Val) -> Val {
                 fn_
             }
         } else {
-            xa_r8ml_rounds(nf, al_wrap((tag + 1)), al_wrap((rem - 1)), true)
+            xa_r8ml_rounds(nf, al_wrap((tag1 + 1)), al_wrap((rem - 1)), true)
         }
     }
 }
@@ -4746,13 +4777,17 @@ fn xa_r8se_uses_insts(insts: Vec<Val>, i: i64, n: i64, vn: Val, c: i64) -> Val {
 }
 
 /// Prepend freshly-renamed copies of `(i-shr i-and)` into exclusive single-pred child `ub`, rewrite uses, and mark `cold`.
+/// Returns `(list blocks1 next-tag taken1)` with SSA names proven absent from `vt` and `taken`.
 // local
-fn xa_r8se_splice_into(blocks: Vec<Val>, ub: i64, i_shr: Val, i_and: Val, shr_nm: Val, and_nm: Val, tag: Val) -> Val {
+fn xa_r8se_splice_into(blocks: Vec<Val>, ub: i64, i_shr: Val, i_and: Val, shr_nm: Val, and_nm: Val, tag: i64, vt: Val, taken: Val) -> Val {
     let blk = al_vec_ref(blocks, ub);
     let iv = xa_air_blk_insts(blk);
     let tm = xa_air_blk_term(blk);
-    let ns = concat(shr_nm, concat("_sk", tag.to_string()));
-    let na = concat(and_nm, concat("_sk", tag.to_string()));
+    let fs = xa_r8_fresh_var(concat(shr_nm, "_sk"), tag, vt, taken);
+    let ns = nth(0, fs);
+    let fa = xa_r8_fresh_var(concat(and_nm, "_sk"), tag, vt, nth(2, fs));
+    let na = nth(0, fa);
+    let nt = (if (nth(1, fs) > nth(1, fa)) { nth(1, fs) } else { nth(1, fa) });
     let i1 = xa_air_mk_inst(vec![vec![ns, "i64"]], "l.shr", xa_air_inst_args(i_shr), None, None, None);
     let i2 = xa_air_mk_inst(
         vec![vec![na, "i64"]],
@@ -4767,11 +4802,15 @@ fn xa_r8se_splice_into(blocks: Vec<Val>, ub: i64, i_shr: Val, i_and: Val, shr_nm
     let ntm = (if tm.is_none() { None } else { xa_air_opt_subst_term(tm, sm) });
     let at = xa_air_blk_attrs(blk);
     let nat = (if al_truthy(&(xa_air_v_has_attr_p(at, "cold"))) { at } else { cons("cold", at) });
-    vec_set(
-        blocks,
-        ub,
-        xa_air_mk_blk(xa_air_blk_id(blk), xa_air_blk_name(blk), xa_air_blk_params(blk), niv, ntm, nat)
-    )
+    vec![
+        vec_set(
+            blocks,
+            ub,
+            xa_air_mk_blk(xa_air_blk_id(blk), xa_air_blk_name(blk), xa_air_blk_params(blk), niv, ntm, nat)
+        ),
+        nt,
+        nth(2, fa)
+    ]
 }
 
 /// Substitute `sm` across `insts[i..n)` onto reversed prefix `acc`.
@@ -4784,12 +4823,13 @@ fn xa_r8se_rw_insts(insts: Vec<Val>, i: i64, n: i64, sm: Val, acc: Val) -> Val {
     }
 }
 
-/// True when every block in `ubs` is a single-pred non-loop block distinct from `src-b` (and not a loop-header).
+/// True when every block in `ubs` is a non-entry single-pred non-loop block distinct from `src-b`.
 // local
 fn xa_r8se_ubs_ok_p(ubs: Val, src_b: i64, blocks: Vec<Val>, pc_m: Val) -> Val {
     if ubs.is_none() {
         true
-    } else if ((head(ubs) == src_b) ||
+    } else if ((head(ubs) <= 0) ||
+        (head(ubs) == src_b) ||
         al_truthy(&({
             let b = al_vec_ref(blocks, head(ubs));
             al_or(xa_r8ml_lh_p(b), || (!(xa_r8ml_pc(pc_m, xa_air_blk_name(b)) == 1)))
@@ -4887,22 +4927,23 @@ fn xa_r8se_scan(fn_: Val, blocks: Vec<Val>, b: i64, nb: i64, pc_m: Val, tag: i64
                             xa_air_blk_attrs(blk)
                         )
                     );
-                    let b1 = xa_r8se_splice_all(ubs, b0, i0, i1, sn, an, tag);
-                    let nfn = xa_air_opt_rebuild_fn(fn_, b1);
-                    xa_r8se_scan(nfn, xa_air_fn_blocks(nfn), al_wrap((b + 1)), nb, pc_m, al_wrap((tag + 2)))
+                    let sr = xa_r8se_splice_all(ubs, b0, i0, i1, sn, an, tag, xa_air_fn_valtbl(fn_), HashMap::new());
+                    let nfn = xa_air_opt_rebuild_fn(fn_, nth(0, sr));
+                    xa_r8se_scan(nfn, xa_air_fn_blocks(nfn), al_wrap((b + 1)), nb, pc_m, nth(1, sr))
                 }
             }
         }
     }
 }
 
-/// Splice `(i0, i1)` into each target block in `ubs`.
+/// Splice `(i0, i1)` into each target block in `ubs`; returns `(list blocks1 next-tag taken1)`.
 // local
-fn xa_r8se_splice_all(ubs: Val, blocks: Vec<Val>, i0: Val, i1: Val, sn: Val, an: Val, tag: i64) -> Val {
+fn xa_r8se_splice_all(ubs: Val, blocks: Vec<Val>, i0: Val, i1: Val, sn: Val, an: Val, tag: i64, vt: Val, taken: Val) -> Val {
     if ubs.is_none() {
-        blocks
+        vec![blocks, tag, taken]
     } else {
-        xa_r8se_splice_all(tail(ubs), xa_r8se_splice_into(blocks, head(ubs), i0, i1, sn, an, tag), i0, i1, sn, an, al_wrap((tag + 1)))
+        let r = xa_r8se_splice_into(blocks, head(ubs), i0, i1, sn, an, tag, vt, taken);
+        xa_r8se_splice_all(tail(ubs), nth(0, r), i0, i1, sn, an, nth(1, r), vt, nth(2, r))
     }
 }
 
@@ -5145,7 +5186,7 @@ fn xa_r8ic_match_arm(inc_blk: Val, jref: Val) -> Val {
 
 /// Scan blocks rewriting `(br cmp (blk-ref B_inc nil) (blk-ref B_join args-f))` into branchless `l.zext` + `l.add`.
 // local
-fn xa_r8ic_scan(blocks: Val, i: i64, n: i64, bidx: Val, pc_m: Val, drop_m: Val, tag: i64, acc: Val, chg: Val) -> Val {
+fn xa_r8ic_scan(blocks: Val, i: i64, n: i64, bidx: Val, pc_m: Val, vt: Val, drop_m: Val, tag: i64, taken: Val, acc: Val, chg: Val) -> Val {
     if (i >= n) {
         if al_truthy(&(chg)) {
             cons(xa_r8ic_prune(reverse(acc), drop_m, 0, None), true)
@@ -5157,7 +5198,7 @@ fn xa_r8ic_scan(blocks: Val, i: i64, n: i64, bidx: Val, pc_m: Val, drop_m: Val, 
         let bn = xa_air_blk_name(blk);
         let tm = xa_air_blk_term(blk);
         if (drop_m.contains_key(bn) || tm.is_none() || (!(xa_air_term_op(tm).to_string() == "br"))) {
-            xa_r8ic_scan(blocks, al_wrap((i + 1)), n, bidx, pc_m, drop_m, tag, cons(blk, acc), chg)
+            xa_r8ic_scan(blocks, al_wrap((i + 1)), n, bidx, pc_m, vt, drop_m, tag, taken, cons(blk, acc), chg)
         } else {
             let tas = xa_air_term_args(tm);
             let c_op = nth(0, tas);
@@ -5173,15 +5214,23 @@ fn xa_r8ic_scan(blocks: Val, i: i64, n: i64, bidx: Val, pc_m: Val, drop_m: Val, 
             } else {
                 -1
             };
-            let m = (if (tid >= 0) { xa_r8ic_match_arm(al_vec_ref(blocks, tid), fref) } else { None });
+            let m = (if (tid > 0) { xa_r8ic_match_arm(al_vec_ref(blocks, tid), fref) } else { None });
             if m.is_none() {
-                xa_r8ic_scan(blocks, al_wrap((i + 1)), n, bidx, pc_m, drop_m, tag, cons(blk, acc), chg)
+                xa_r8ic_scan(blocks, al_wrap((i + 1)), n, bidx, pc_m, vt, drop_m, tag, taken, cons(blk, acc), chg)
             } else {
                 let v1 = nth(0, m);
                 let v_op = nth(1, m);
                 let args_t = nth(2, m);
-                let vz = concat("_r8ic_", tag.to_string());
-                let i_z = xa_air_mk_inst(vec![vec![vz, "i64"]], "l.zext", vec![c_op], None, None, None);
+                let fr = xa_r8_fresh_var("_r8ic_", tag, vt, taken);
+                let vz = nth(0, fr);
+                let i_z = xa_air_mk_inst(
+                    vec![vec![vz, "i64"]],
+                    "l.zext",
+                    vec![vec![sym("imm-type"), "i64"], c_op],
+                    None,
+                    None,
+                    None
+                );
                 let i_a = xa_air_mk_inst(vec![vec![v1, "i64"]], "l.add", vec![v_op, vec![sym("var"), vz]], None, None, None);
                 let iv = xa_air_blk_insts(blk);
                 let niv = xa_air_opt_licm_vec_append(iv, 0, iv.len(), vec![i_z, i_a], None);
@@ -5192,7 +5241,7 @@ fn xa_r8ic_scan(blocks: Val, i: i64, n: i64, bidx: Val, pc_m: Val, drop_m: Val, 
                     xa_air_term_attrs(tm)
                 );
                 let nblk = xa_air_mk_blk(xa_air_blk_id(blk), bn, xa_air_blk_params(blk), niv, ntm, xa_air_blk_attrs(blk));
-                xa_r8ic_scan(blocks, al_wrap((i + 1)), n, bidx, pc_m, map_put(drop_m, tnm, true), al_wrap((tag + 1)), cons(nblk, acc), true)
+                xa_r8ic_scan(blocks, al_wrap((i + 1)), n, bidx, pc_m, vt, map_put(drop_m, tnm, true), nth(1, fr), nth(2, fr), cons(nblk, acc), true)
             }
         }
     }
@@ -5237,7 +5286,7 @@ pub fn xa_air_opt_r8_ifconv_inc_fn(fn_: Val) -> Val {
         fn_
     } else {
         let pc_m = tail(xa_r8ml_scan_blks(blocks, 0, nb, HashMap::new(), HashMap::new()));
-        let r = xa_r8ic_scan(blocks, 0, nb, bidx, pc_m, HashMap::new(), 0, None, None);
+        let r = xa_r8ic_scan(blocks, 0, nb, bidx, pc_m, xa_air_fn_valtbl(fn_), HashMap::new(), 0, HashMap::new(), None, None);
         if al_truthy(&(tail(r))) {
             xa_air_opt_rebuild_fn(fn_, head(r))
         } else {

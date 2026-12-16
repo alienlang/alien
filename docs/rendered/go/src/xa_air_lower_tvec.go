@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 281 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 282 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -5526,14 +5526,35 @@ func xaAirWproofAtomsSubP(as any, bs any) any {
 	}
 }
 
-// `acc` with every atom of `as` it lacks appended.
+// `acc` with every atom of `as` it lacks appended once in expected O(|acc| + |as|) using a seen-map (order preserved).
+// local
+func xaAirWproofAtomsUnionRev(acc any, seed any, as any, seen any, addRev any) any {
+	if (!(seed == nil)) {
+		return xaAirWproofAtomsUnionRev(acc, alTail(seed), as, alPut(seen, alHead(seed), true), addRev)
+	} else if (as == nil) {
+		if (addRev == nil) {
+			return acc
+		} else {
+			return xaAppendFast(acc, reverse(addRev))
+		}
+	} else if alHas(seen, alHead(as)) {
+		return xaAirWproofAtomsUnionRev(acc, nil, alTail(as), seen, addRev)
+	} else {
+		return xaAirWproofAtomsUnionRev(
+			acc,
+			nil,
+			alTail(as),
+			alPut(seen, alHead(as), true),
+			alCons(alHead(as), addRev),
+		)
+	}
+}
+
 func xaAirWproofAtomsUnion(acc any, as any) any {
 	if (as == nil) {
 		return acc
-	} else if alTruthy(xaAirH2lBceMemP(alHead(as), acc)) {
-		return xaAirWproofAtomsUnion(acc, alTail(as))
 	} else {
-		return xaAirWproofAtomsUnion(xaAppendFast(acc, []any{alHead(as)}), alTail(as))
+		return xaAirWproofAtomsUnionRev(acc, acc, as, map[any]any{}, nil)
 	}
 }
 

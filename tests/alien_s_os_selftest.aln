@@ -1706,10 +1706,89 @@
                       '(bl "s2_opt_e2e_dispatch") '(movz 8 93 0) '(svc 0))))
     (xa-os-s-emit-elf target m labels entry-x64 entry-a64 data out)))
 
+;; Direct AIR-L unit checks for R8 SSA name freshness, entry-block guards (`tid > 0` / `ub > 0`), canonical 2-operand
+;; `l.zext`, 1-arg `xa-air-opt-kb-ext`, and linear-time `xa-air-ra-rpo-order-cv` unreachable-block order preservation.
+(def- xa-os-s-s2o-check-r8-hygiene ()
+  (let* ((ic-b0 (xa-air-mk-blk 0 "b0" '(("x" "i64") ("_r8ic_0" "i64"))
+                  (vec (xa-air-mk-inst '(("c0" "b1")) "l.eq" '((var "x") (imm-i 0)) nil nil nil))
+                  (xa-air-mk-term "br" '((var "c0") (blk-ref "b1" nil) (blk-ref "b2" ((var "x")))) nil nil) nil))
+         (ic-b1 (xa-air-mk-blk 1 "b1" nil
+                  (vec (xa-air-mk-inst '(("x1" "i64")) "l.add" '((var "x") (imm-i 1)) nil nil nil))
+                  (xa-air-mk-term "jump" '((blk-ref "b2" ((var "x1")))) nil nil) nil))
+         (ic-b2 (xa-air-mk-blk 2 "b2" '(("r" "i64"))
+                  (vec (xa-air-mk-inst '(("o" "i64")) "l.add" '((var "r") (var "_r8ic_0")) nil nil nil))
+                  (xa-air-mk-term "ret" '((var "o")) nil nil) nil))
+         (ic-f0 (xa-air-opt-rebuild-fn
+                  (xa-air-mk-fn "r8ic_u" '(("x" "i64") ("_r8ic_0" "i64")) '("i64") 0 0 (vec ic-b0 ic-b1 ic-b2) nil nil nil '("noguard" "no-tc"))
+                  (vec ic-b0 ic-b1 ic-b2)))
+         (ic-f1 (xa-air-opt-r8-ifconv-inc-fn ic-f0))
+         (ic-v (xa-air-verify-mod-opts (xa-air-mk-mod "r8u" nil (list ic-f1) '("privileged")) t))
+         (_ic1 (if (not (car ic-v)) (error (cat "r8ic SSA clash verify failed: " (str (cdr ic-v)))) t))
+         (ic-z (vec-ref (xa-air-blk-insts (vec-ref (xa-air-fn-blocks ic-f1) 0)) 1))
+         (_ic2 (if (not (and (equal (str (xa-air-inst-op ic-z)) "l.zext")
+                             (fx= (xa-list-len (xa-air-inst-args ic-z)) 2)
+                             (equal (xa-air-v-dst-name (car (xa-air-inst-dsts ic-z))) "_r8ic_1")))
+                 (error "r8ic failed to emit fresh _r8ic_1 with canonical 2-operand l.zext") t))
+         ;; Entry block 0 with single backedge and no loop-header attr must NEVER be deleted by xa-air-opt-r8-ifconv-inc-fn.
+         (e0-b0 (xa-air-mk-blk 0 "b0" nil
+                  (vec (xa-air-mk-inst '(("v1" "i64")) "l.add" '((imm-i 1) (imm-i 1)) nil nil nil))
+                  (xa-air-mk-term "jump" '((blk-ref "b1" ((var "v1")))) nil nil) nil))
+         (e0-b1 (xa-air-mk-blk 1 "b1" '(("p" "i64"))
+                  (vec (xa-air-mk-inst '(("c" "b1")) "l.eq" '((var "p") (imm-i 0)) nil nil nil))
+                  (xa-air-mk-term "br" '((var "c") (blk-ref "b0" nil) (blk-ref "b1" ((imm-i 1)))) nil nil) nil))
+         (e0-b2 (xa-air-mk-blk 2 "b2" nil (vec) (xa-air-mk-term "ret" '((imm-i 0)) nil nil) nil))
+         (e0-f0 (xa-air-opt-rebuild-fn
+                  (xa-air-mk-fn "r8ic_e0" nil '("i64") 0 0 (vec e0-b0 e0-b1 e0-b2) nil nil nil '("noguard" "no-tc"))
+                  (vec e0-b0 e0-b1 e0-b2)))
+         (e0-f1 (xa-air-opt-r8-ifconv-inc-fn e0-f0))
+         (_ic3 (if (not (and (fx= (vec-len (xa-air-fn-blocks e0-f1)) 3)
+                             (equal (xa-air-blk-name (vec-ref (xa-air-fn-blocks e0-f1) 0)) "b0")))
+                 (error "r8ic deleted entry block 0") t))
+         ;; Sink-extract SSA collision with existing s0_sk0 and a0_sk0 params must allocate fresh names and verify cleanly.
+         (se-b0 (xa-air-mk-blk 0 "b0" '(("x" "i64") ("y" "i64") ("s0_sk0" "i64") ("a0_sk0" "i64"))
+                  (vec (xa-air-mk-inst '(("s0" "i64")) "l.shr" '((var "x") (imm-i 8)) nil nil nil)
+                       (xa-air-mk-inst '(("a0" "i64")) "l.and" '((var "s0") (imm-i 255)) nil nil nil)
+                       (xa-air-mk-inst '(("c0" "b1")) "l.eq" '((var "y") (imm-i 0)) nil nil nil))
+                  (xa-air-mk-term "br" '((var "c0") (blk-ref "b1" nil) (blk-ref "b2" nil)) nil nil) nil))
+         (se-b1 (xa-air-mk-blk 1 "b1" nil
+                  (vec (xa-air-mk-inst '(("t1" "i64")) "l.add" '((var "a0") (var "s0_sk0")) nil nil nil)
+                       (xa-air-mk-inst '(("t2" "i64")) "l.add" '((var "t1") (var "a0_sk0")) nil nil nil))
+                  (xa-air-mk-term "ret" '((var "t2")) nil nil) nil))
+         (se-b2 (xa-air-mk-blk 2 "b2" nil (vec) (xa-air-mk-term "ret" '((var "s0_sk0")) nil nil) nil))
+         (se-b3 (xa-air-mk-blk 3 "b3" nil (vec) (xa-air-mk-term "ret" '((var "a0_sk0")) nil nil) nil))
+         (se-f0 (xa-air-opt-rebuild-fn
+                  (xa-air-mk-fn "r8se_u" '(("x" "i64") ("y" "i64") ("s0_sk0" "i64") ("a0_sk0" "i64")) '("i64") 0 0
+                    (vec se-b0 se-b1 se-b2 se-b3) nil nil nil '("noguard" "no-tc"))
+                  (vec se-b0 se-b1 se-b2 se-b3)))
+         (se-f1 (xa-air-opt-r8-sink-extract-fn se-f0))
+         (se-v (xa-air-verify-mod-opts (xa-air-mk-mod "r8su" nil (list se-f1) '("privileged")) t))
+         (_se1 (if (not (car se-v)) (error (cat "r8se SSA clash verify failed: " (str (cdr se-v)))) t))
+         ;; Entry block 0 with pc-m == 1 must never be accepted by xa-r8se-ubs-ok-p.
+         (_se2 (if (xa-r8se-ubs-ok-p '(0) 1 (vec se-b0 se-b1 se-b2 se-b3) (put (map) "b0" 1))
+                 (error "xa-r8se-ubs-ok-p accepted entry block 0") t))
+         ;; xa-r8ml-pick-tag skips tags whose mlc<tag>_ or mlz<tag>_ prefix collides with valtbl or blkidx.
+         (_mlt (if (not (fx= (xa-r8ml-pick-tag 0 (put (map) "mlc0_vi" t) (put (map) "mlz1_chk" t)) 2))
+                 (error "xa-r8ml-pick-tag failed to skip colliding prefixes") t))
+         ;; kb-ext handles both 1-arg and 2-arg l.zext of b1 cleanly -> [0, 1].
+         (kb-vt (put (map) "b" (list "b" "b1" nil 0 0 "l.eq")))
+         (kb1 (xa-air-opt-kb-ext t '((var "b")) kb-vt))
+         (kb2 (xa-air-opt-kb-ext t '((imm-type "i64") (var "b")) kb-vt))
+         (_kb (if (not (and (not (null kb1)) (equal kb1 kb2) (equal (nth 3 kb1) 0) (equal (nth 4 kb1) 1)))
+                (error "xa-air-opt-kb-ext failed on 1-arg/2-arg l.zext b1") t))
+         ;; Linear-time xa-air-ra-rpo-order-cv preserves exact order across reachable + multiple unreachable blocks.
+         (rb0 (vec 0 "b0" nil nil nil '(1))) (rb1 (vec 1 "b1" nil nil nil nil))
+         (rb2 (vec 2 "b2" nil nil nil '(3))) (rb3 (vec 3 "b3" nil nil nil nil))
+         (rb4 (vec 4 "b4" nil nil nil nil))
+         (rord (xa-air-ra-rpo-order-cv (vec "f" nil nil (vec rb0 rb1 rb2 rb3 rb4)) (vec nil nil nil nil nil))))
+    (if (not (equal rord '(0 1 2 3 4)))
+      (error (cat "xa-air-ra-rpo-order-cv order mismatch: " (str rord)))
+      t)))
+
 ;; Check HIGH-1 (`xa-be-x64-tail-merge-mov-tramp` preserves `op 75` pause fallthrough and self-loops) and MEDIUM-3
 ;; (`xa-air-opt-r8-sink-extract-fn` survives unreachable blocks with 0 predecessors).
 (def- xa-os-s-s2o-check-h1-m3 ()
-  (let* ((ir-pause '((75) (0 10) (1 0 6) (7 20) (1 0 6) (0 20) (21)))
+  (let* ((_r8h (xa-os-s-s2o-check-r8-hygiene))
+         (ir-pause '((75) (0 10) (1 0 6) (7 20) (1 0 6) (0 20) (21)))
          (ir-self '((7 99) (0 10) (1 0 6) (7 10) (1 0 6) (0 10) (21)))
          (ir-merge '((7 99) (0 10) (1 0 6) (7 20) (1 0 6) (0 20) (21)))
          (ir-want '((7 99) (0 10) (1 0 6) (0 20) (21)))

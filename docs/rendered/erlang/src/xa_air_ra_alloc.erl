@@ -3640,7 +3640,7 @@ xa_air_ra_ae_exact_live_locs(Blks, Bid, IAe, LiveIn, CstkIn, LocMap, VrepM) ->
         true -> xa_air_ra_opnds_add_defs(al_at(al_at(Minsts, IAe), 2), #{});
         false -> #{}
     end,
-    xa_air_ra_chk_ae_live_locs(maps:keys(LiveAfter), Dset, LocMap, VrepM, #{}).
+    xa_air_ra_chk_ae_live_locs_map(LiveAfter, Dset, LocMap, VrepM).
 
 %% True when any `h.arena.exit` in `ae-list` resides in a block carrying abnormal catch edges (slot 9 present).
 xa_air_ra_ae_any_abn_p(AeList, Blks, OrdRem, BlkSpans) ->

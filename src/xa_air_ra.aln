@@ -1544,15 +1544,15 @@
               (xa-air-ra-rpo-dfs-loop (cons (cons s ssuccs) nstk) blks cold-v heads nblks (xa-air-ra-bset-add vis s) rpo))
             (xa-air-ra-rpo-dfs-loop nstk blks cold-v heads nblks vis rpo)))))))
 
-;; Appends RPO traversals of any unreachable blocks after reachable blocks so every block gets a linear span.
-(def xa-air-ra-rpo-unreached-loop (i nblks blks cold-v heads vis acc)
+;; Appends RPO traversals of any unreachable blocks onto reversed accumulator `acc-rev`, returning linear-time order.
+(def xa-air-ra-rpo-unreached-loop (i nblks blks cold-v heads vis acc-rev)
   (cond
-    ((fx>= i nblks) acc)
+    ((fx>= i nblks) (reverse acc-rev))
     ((not (xa-air-ra-bset-has vis i))
      (let* ((ssuccs (xa-air-ra-rpo-order-succs i blks cold-v heads nblks))
             (res (xa-air-ra-rpo-dfs-loop (list (cons i ssuccs)) blks cold-v heads nblks (xa-air-ra-bset-add vis i) nil)))
-       (xa-air-ra-rpo-unreached-loop (fx+ i 1) nblks blks cold-v heads (car res) (xa-append-fast acc (cdr res)))))
-    (t (xa-air-ra-rpo-unreached-loop (fx+ i 1) nblks blks cold-v heads vis acc))))
+       (xa-air-ra-rpo-unreached-loop (fx+ i 1) nblks blks cold-v heads (car res) (xa-rev-prepend (cdr res) acc-rev))))
+    (t (xa-air-ra-rpo-unreached-loop (fx+ i 1) nblks blks cold-v heads vis acc-rev))))
 
 ;; In-place block set of `nblks` (more than 60) blocks holding block 0.
 (def- xa-air-ra-bset-u0 (nblks) -> !i64-vec
@@ -1588,13 +1588,12 @@
                heads))))))))
 
 ;; xa-air-ra-rpo-dfs-loop then xa-air-ra-rpo-unreached-loop over an in-place visited set `vis` (more than 60 blocks):
-;; a finished traversal `rpo` is appended to `acc`, then the next unvisited block from `i` on starts another; returns
-;; the whole order.
-(def- xa-air-ra-rpo-dfs-all-u (stk i blks cold-v heads nblks (vis !i64-vec) rpo acc)
+;; each finished traversal `rpo` is rev-prepended onto `acc-rev`, then reversed once at the end in strictly O(B) time.
+(def- xa-air-ra-rpo-dfs-all-u (stk i blks cold-v heads nblks (vis !i64-vec) rpo acc-rev)
   (if (null stk)
-    (let ((acc1 (if (null rpo) acc (xa-append-fast acc rpo))))
+    (let ((acc1 (if (null rpo) acc-rev (xa-rev-prepend rpo acc-rev))))
       (cond
-        ((fx>= i nblks) acc1)
+        ((fx>= i nblks) (reverse acc1))
         ((fx= (fxand (i64-vec-ref vis (fxshr i 5)) (fxshl 1 (fxand i 31))) 0)
          (xa-air-ra-rpo-dfs-all-u (list (cons i (xa-air-ra-rpo-order-succs i blks cold-v heads nblks))) (fx+ i 1)
            blks cold-v heads nblks
@@ -1606,15 +1605,15 @@
            (bid (car top))
            (rem-succs (cdr top)))
       (if (null rem-succs)
-        (xa-air-ra-rpo-dfs-all-u rem-stk i blks cold-v heads nblks vis (cons bid rpo) acc)
+        (xa-air-ra-rpo-dfs-all-u rem-stk i blks cold-v heads nblks vis (cons bid rpo) acc-rev)
         (let* ((s (car rem-succs))
                (nstk (cons (cons bid (cdr rem-succs)) rem-stk)))
           (if (and (fx>= s 0) (fx< s nblks) (fx= (fxand (i64-vec-ref vis (fxshr s 5)) (fxshl 1 (fxand s 31))) 0))
             (xa-air-ra-rpo-dfs-all-u (cons (cons s (xa-air-ra-rpo-order-succs s blks cold-v heads nblks)) nstk) i
               blks cold-v heads nblks
               (i64-vec-set vis (fxshr s 5) (fxor (i64-vec-ref vis (fxshr s 5)) (fxshl 1 (fxand s 31))))
-              rpo acc)
-            (xa-air-ra-rpo-dfs-all-u nstk i blks cold-v heads nblks vis rpo acc)))))))
+              rpo acc-rev)
+            (xa-air-ra-rpo-dfs-all-u nstk i blks cold-v heads nblks vis rpo acc-rev)))))))
 
 ;; xa-air-ra-rpo-order with the per-block cold predicates `cold-v` already computed (in-place visited and on-stack
 ;; sets above 60 blocks).
@@ -1635,7 +1634,7 @@
               (s0 (xa-air-ra-rpo-order-succs 0 blks cold-v heads nblks))
               (res0 (xa-air-ra-rpo-dfs-loop (list (cons 0 s0)) blks cold-v heads nblks s00 nil))
               (reach-rpo (cdr res0))
-              (all-rpo (xa-air-ra-rpo-unreached-loop 1 nblks blks cold-v heads (car res0) reach-rpo)))
+              (all-rpo (xa-air-ra-rpo-unreached-loop 1 nblks blks cold-v heads (car res0) (reverse reach-rpo))))
          all-rpo)))))
 
 ;;; ----------------------------------------------------------------------------

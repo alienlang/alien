@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 229 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 231 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -4107,28 +4107,34 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Appends `(name helper)` for each defaulted method name the method list lacks.
-[[nodiscard]] AlVal xa_trmp_inh_loop(auto dfs, auto ms, auto tlow, auto comp, auto acc) {
+/// Collects `(name helper)` for each defaulted method the method list lacks in reverse, appending once in O(N).
+// local
+[[nodiscard]] AlVal xa_trmp_inh_loop_rev(auto dfs, auto ms, auto tlow, auto comp, auto add_rev) {
   if (al_is_null(al_is_pair(dfs))) {
-    return acc;
+    return add_rev;
   } else if (al_truthy(xa_trmp_ms_has_p(xa_tr_base_name(al_head(dfs)), ms))) {
-    return xa_trmp_inh_loop(al_tail(dfs), ms, tlow, comp, acc);
+    return xa_trmp_inh_loop_rev(al_tail(dfs), ms, tlow, comp, add_rev);
   } else {
-    return xa_trmp_inh_loop(
+    return xa_trmp_inh_loop_rev(
       al_tail(dfs),
       ms,
       tlow,
       comp,
-      xa_append_fast(
-        acc,
-        al_list(
-          al_list(
-            xa_tr_base_name(al_head(dfs)),
-            xa_tr_impl_name_c(tlow, comp, xa_tr_base_name(al_head(dfs)))
-          )
-        )
-      )
+      al_cons(al_list(
+        xa_tr_base_name(al_head(dfs)),
+        xa_tr_impl_name_c(tlow, comp, xa_tr_base_name(al_head(dfs)))
+      ), add_rev)
     );
+  }
+}
+
+/// Appends `(name helper)` for each defaulted method name the method list lacks in O(N).
+[[nodiscard]] AlVal xa_trmp_inh_loop(auto dfs, auto ms, auto tlow, auto comp, auto acc) {
+  const auto add_rev = xa_trmp_inh_loop_rev(dfs, ms, tlow, comp, nullptr);
+  if (al_is_null(add_rev)) {
+    return acc;
+  } else {
+    return xa_append_fast(acc, al_reverse(add_rev));
   }
 }
 
@@ -4150,10 +4156,11 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   return xa_trmp_inh_defs(forms, forms, defs);
 }
 
-/// Walk of `xa-trmp-iface-add-inherited`.
-[[nodiscard]] AlVal xa_trmp_inh_defs(auto fs, auto forms, auto acc) {
+/// Linear O(N) collector for `xa-trmp-inh-defs` accumulating inherited stubs in reverse before one append.
+// local
+[[nodiscard]] AlVal xa_trmp_inh_defs_rev(auto fs, auto forms, auto add_rev) {
   if (al_is_null(al_is_pair(fs))) {
-    return acc;
+    return add_rev;
   } else {
     const auto f = al_head(fs);
     const auto ok = al_and(
@@ -4169,11 +4176,21 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     );
     const auto h = al_if(al_truthy(ok), [&]() { return xa_trmp_impl_hdr(f); }, [&]() { return nullptr; });
     const auto tf = al_if((al_truthy(h) && al_is_sym(al_head(h))), [&]() { return xa_trmp_find_trait_form(al_string_downcase(al_str(al_head(h))), forms); }, [&]() { return nullptr; });
-    return xa_trmp_inh_defs(
+    return xa_trmp_inh_defs_rev(
       al_tail(fs),
       forms,
-      al_if(al_is_null(tf), [&]() { return acc; }, [&]() { return xa_append_fast(acc, xa_trmp_inh_stubs(f, h, tf)); })
+      al_if(al_is_null(tf), [&]() { return add_rev; }, [&]() { return xa_rev_prepend(xa_trmp_inh_stubs(f, h, tf), add_rev); })
     );
+  }
+}
+
+/// Walk of `xa-trmp-iface-add-inherited` (O(N), zero quadratic copying of `acc`).
+[[nodiscard]] AlVal xa_trmp_inh_defs(auto fs, auto forms, auto acc) {
+  const auto add_rev = xa_trmp_inh_defs_rev(fs, forms, nullptr);
+  if (al_is_null(add_rev)) {
+    return acc;
+  } else {
+    return xa_append_fast(acc, al_reverse(add_rev));
   }
 }
 

@@ -1851,13 +1851,18 @@
   (let ((r (if pimpl nil (xa-trmp-trec tlow ctx))))
     (if (null r) ms (xa-trmp-inh-loop (xa-trmp-defaulted (nth 2 r) nil) ms tlow comp ms))))
 
-;; Appends `(name helper)` for each defaulted method name the method list lacks.
-(def xa-trmp-inh-loop (dfs ms tlow comp acc)
+;; Collects `(name helper)` for each defaulted method the method list lacks in reverse, appending once in O(N).
+(def- xa-trmp-inh-loop-rev (dfs ms tlow comp add-rev)
   (cond
-    ((null (pairp dfs)) acc)
-    ((xa-trmp-ms-has-p (xa-tr-base-name (car dfs)) ms) (xa-trmp-inh-loop (cdr dfs) ms tlow comp acc))
-    (t (xa-trmp-inh-loop (cdr dfs) ms tlow comp
-         (xa-append-fast acc (list (list (xa-tr-base-name (car dfs)) (xa-tr-impl-name-c tlow comp (xa-tr-base-name (car dfs))))))))))
+    ((null (pairp dfs)) add-rev)
+    ((xa-trmp-ms-has-p (xa-tr-base-name (car dfs)) ms) (xa-trmp-inh-loop-rev (cdr dfs) ms tlow comp add-rev))
+    (t (xa-trmp-inh-loop-rev (cdr dfs) ms tlow comp
+         (cons (list (xa-tr-base-name (car dfs)) (xa-tr-impl-name-c tlow comp (xa-tr-base-name (car dfs)))) add-rev)))))
+
+;; Appends `(name helper)` for each defaulted method name the method list lacks in O(N).
+(def xa-trmp-inh-loop (dfs ms tlow comp acc)
+  (let ((add-rev (xa-trmp-inh-loop-rev dfs ms tlow comp nil)))
+    (if (null add-rev) acc (xa-append-fast acc (reverse add-rev)))))
 
 ;; Tests whether a published method list names a method.
 (def xa-trmp-ms-has-p (nm ms)
@@ -1872,16 +1877,21 @@
 (def xa-trmp-iface-add-inherited (forms defs)
   (xa-trmp-inh-defs forms forms defs))
 
-;; Walk of `xa-trmp-iface-add-inherited`.
-(def xa-trmp-inh-defs (fs forms acc)
+;; Linear O(N) collector for `xa-trmp-inh-defs` accumulating inherited stubs in reverse before one append.
+(def- xa-trmp-inh-defs-rev (fs forms add-rev)
   (if (null (pairp fs))
-    acc
+    add-rev
     (let* ((f (car fs))
            (ok (and (xa-trm-impl-form-p f) (xa-trmp-iface-mp-impl-p f) (null (xa-trmp-pimpl-form-p f))))
            (h (if ok (xa-trmp-impl-hdr f) nil))
            (tf (if (and h (symbolp (car h))) (xa-trmp-find-trait-form (string-downcase (str (car h))) forms) nil)))
-      (xa-trmp-inh-defs (cdr fs) forms
-        (if (null tf) acc (xa-append-fast acc (xa-trmp-inh-stubs f h tf)))))))
+      (xa-trmp-inh-defs-rev (cdr fs) forms
+        (if (null tf) add-rev (xa-rev-prepend (xa-trmp-inh-stubs f h tf) add-rev))))))
+
+;; Walk of `xa-trmp-iface-add-inherited` (O(N), zero quadratic copying of `acc`).
+(def xa-trmp-inh-defs (fs forms acc)
+  (let ((add-rev (xa-trmp-inh-defs-rev fs forms nil)))
+    (if (null add-rev) acc (xa-append-fast acc (reverse add-rev)))))
 
 ;; The `(trait ...)` form of a unit declaring a trait, or nil.
 (def xa-trmp-find-trait-form (tlow fs)

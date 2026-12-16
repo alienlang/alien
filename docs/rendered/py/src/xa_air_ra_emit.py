@@ -32,6 +32,12 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN,
 def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vectors/lists by element count
     return 0 if v is None else (len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v))
 def al_vec_ref(v, i): return v[i]  # negative i counts from the end; out of range is an error
+def al_map_fold(fn, init, m):  # unordered fold calling fn(acc, k, v) for each entry
+    if not callable(fn): raise TypeError("map-fold: expected function")
+    if not isinstance(m, dict): raise TypeError("map-fold: expected map")
+    acc = init
+    for k, v in m.items(): acc = fn(acc, k, v)
+    return acc
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
 # Marks all vregs participating in a block's edge copies as cross-block so the fast allocator assigns them slots.
@@ -893,38 +899,43 @@ def xa_air_ra_chk_plan_has_p(ents, loc, rk):
     else:
         return xa_air_ra_chk_plan_has_p(tail(ents), loc, rk)
 
-# Checks the vregs live across one checker-visited instruction (independent of the interval builder): across a call
-# or safepoint they need a location legal there (R1/R2 rules with both crossing flags set); across a cold safepoint a
-# caller-saved register must be saved by the plan (never a SIMD value); and no clobbered register may hold them.
-def xa_air_ra_chk_precise_vids(vids, defs, sp_p, call_p, csp_p, clobs, ents, loc_map, vrep_m, target, counted_p, ipos, errs):
-    if (vids is None):
+# Checks the vregs live across one checker-visited instruction via unordered `map-fold` (zero `map-keys` sort):
+# across a call or safepoint they need a location legal there (R1/R2 rules with both crossing flags set); across a
+# cold safepoint a caller-saved register must be saved by the plan (never a SIMD value); and no clobbered register
+# may hold them.
+def xa_air_ra_chk_precise_vids(live, defs, sp_p, call_p, csp_p, clobs, ents, loc_map, vrep_m, target, counted_p, ipos, errs):
+    if ((live is None) or al_num_eq(al_len(live), 0)):
         return errs
     else:
-        vid = head(vids)
-        loc = loc_map.get(vid)
-        rk = xa_air_ra_rep_kind(vrep_m.get(vid))
-        csave_p = (
-            (
-                al_or(xa_air_ra_tgt_is_scratch_p(target, loc), lambda: xa_air_ra_tgt_is_fp_p(target, loc))
-                if stringp(loc)
-                else None
-            )
-            if al_truthy(csp_p)
-            else None
-        )
-        errs1 = (errs if ((loc is None) or (vid in defs)) else (cons(
-            ("live-across violation on vreg " + (str(vid) + (" loc=" + (format_sexp(loc) + (" at pos " + str(ipos)))))),
-            errs
-        ) if ((al_truthy(sp_p) or al_truthy(call_p) or (al_truthy(csp_p) and (not al_truthy(csave_p)))) and
-            (not al_truthy(xa_air_ra_chk_loc_allowed_p(rk, (sp_p if al_truthy(sp_p) else csp_p), call_p, counted_p, loc, target)))) else (cons(
-            ("live-across clobber of vreg " + (str(vid) + (" reg=" + (loc + (" at pos " + str(ipos)))))),
-            errs
-        ) if (stringp(loc) and al_truthy(xa_air_ra_in_list_p(loc, clobs))) else (cons(
-            ("cold-safepoint save missing for vreg " + (str(vid) + (" reg=" + (loc + (" at pos " + str(ipos)))))),
-            errs
-        ) if (al_truthy(csave_p) and
-            (al_eq(rk, sym("simd")) or (not al_truthy(xa_air_ra_chk_plan_has_p(ents, loc, rk))))) else errs))))
-        return xa_air_ra_chk_precise_vids(tail(vids), defs, sp_p, call_p, csp_p, clobs, ents, loc_map, vrep_m, target, counted_p, ipos, errs1)
+        return al_map_fold((lambda es, vid, _v: (
+            lambda loc:
+                (
+                    lambda rk:
+                        (
+                            lambda csave_p:
+                                (es if ((loc is None) or (vid in defs)) else (cons(
+                                    ("live-across violation on vreg " + (str(vid) + (" loc=" + (format_sexp(loc) + (" at pos " + str(ipos)))))),
+                                    es
+                                ) if ((al_truthy(sp_p) or al_truthy(call_p) or (al_truthy(csp_p) and (not al_truthy(csave_p)))) and
+                                    (not al_truthy(xa_air_ra_chk_loc_allowed_p(rk, (sp_p if al_truthy(sp_p) else csp_p), call_p, counted_p, loc, target)))) else (cons(
+                                    ("live-across clobber of vreg " + (str(vid) + (" reg=" + (loc + (" at pos " + str(ipos)))))),
+                                    es
+                                ) if (stringp(loc) and al_truthy(xa_air_ra_in_list_p(loc, clobs))) else (cons(
+                                    ("cold-safepoint save missing for vreg " + (str(vid) + (" reg=" + (loc + (" at pos " + str(ipos)))))),
+                                    es
+                                ) if (al_truthy(csave_p) and
+                                    (al_eq(rk, sym("simd")) or (not al_truthy(xa_air_ra_chk_plan_has_p(ents, loc, rk))))) else es))))
+                        )((
+                                (
+                                    al_or(xa_air_ra_tgt_is_scratch_p(target, loc), lambda: xa_air_ra_tgt_is_fp_p(target, loc))
+                                    if stringp(loc)
+                                    else None
+                                )
+                                if al_truthy(csp_p)
+                                else None
+                            ))
+                )(xa_air_ra_rep_kind(vrep_m.get(vid)))
+        )(loc_map.get(vid))), errs, live)
 
 # Removes the vregs of `opnds` from the live set map.
 def xa_air_ra_chk_live_kill(opnds, live):
@@ -1147,20 +1158,23 @@ def xa_air_ra_chk_param_interf(params, live, occ, loc_map, ccm, seen, bstart, er
         return xa_air_ra_chk_param_interf(tail(params), live, occ, loc_map, ccm, (seen if (loc is None) else map_put(seen, loc, True)), bstart, errs1)
 
 # Reports locations holding two live vregs (pure copies of one value) across a call, safepoint, cold safepoint or
-# clobbering instruction, where save plans, scrubs and GC root updates assume one vreg per location.
-def xa_air_ra_chk_coloc(vids, live, occ, loc_map, ipos, errs):
-    if (vids is None):
+# clobbering instruction via unordered `map-fold` (zero `map-keys` sort), where save plans, scrubs and GC root
+# updates assume one vreg per location.
+def xa_air_ra_chk_coloc(live, live_after, occ, loc_map, ipos, errs):
+    if ((live is None) or al_num_eq(al_len(live), 0)):
         return errs
     else:
-        loc = loc_map.get(head(vids))
-        return xa_air_ra_chk_coloc(tail(vids), live, occ, loc_map, ipos, (
-            cons(
-                ("interference: co-located copies live across pos " + (str(ipos) + (" in " + format_sexp(loc)))),
-                errs
-            )
-            if ((not (loc is None)) and (xa_air_ra_chk_live_count(occ.get(loc), live, 0) > 1))
-            else errs
-        ))
+        return al_map_fold((lambda es, vid, _v: (
+            lambda loc:
+                (
+                    cons(
+                        ("interference: co-located copies live across pos " + (str(ipos) + (" in " + format_sexp(loc)))),
+                        es
+                    )
+                    if ((not (loc is None)) and (xa_air_ra_chk_live_count(occ.get(loc), live_after, 0) > 1))
+                    else es
+                )
+        )(loc_map.get(vid))), errs, live)
 
 # Checks one cold safepoint's save entries `((reg save-loc rk) ...)`: each register saved once and holding exactly one
 # vreg live across the instruction (live after, not defined by it), of kind `rk`, so no save slot gets a stale value.
@@ -1179,20 +1193,21 @@ def xa_air_ra_chk_plan_ents(ents, dset, live, occ, vrep_m, seen, ipos, errs):
             else cons(("cold-safepoint plan: " + (bad + (" (" + (str(reg) + (") at pos " + str(ipos)))))), errs)
         ))
 
-# Locations of the `val` vregs among `vids` that are not defined by the instruction (live across an arena exit).
-def xa_air_ra_chk_ae_live_locs(vids, dset, loc_map, vrep_m, m):
-    if (vids is None):
-        return m
+# Collects live `val` locations directly from `live` map via O(K) unordered `map-fold` (zero `map-keys` sort).
+def xa_air_ra_chk_ae_live_locs_map(live, dset, loc_map, vrep_m):
+    if ((live is None) or al_num_eq(al_len(live), 0)):
+        return {}
     else:
-        v = head(vids)
-        loc = loc_map.get(v)
-        return xa_air_ra_chk_ae_live_locs(tail(vids), dset, loc_map, vrep_m, (
-            map_put(m, loc, True)
-            if ((not (loc is None)) and
-                (not (v in dset)) and
-                al_eq(xa_air_ra_rep_kind(vrep_m.get(v)), sym("val")))
-            else m
-        ))
+        return al_map_fold((lambda m, v, _val: (
+            lambda loc:
+                (
+                    map_put(m, loc, True)
+                    if ((not (loc is None)) and
+                        (not (v in dset)) and
+                        al_eq(xa_air_ra_rep_kind(vrep_m.get(v)), sym("val")))
+                    else m
+                )
+        )(loc_map.get(v))), {}, live)
 
 # Backward per-instruction liveness over one block from its live-out set, checking every vreg live across each
 # non-tail call, safepoint, cold safepoint or clobbering instruction (calls and default safepoints clobber every
@@ -1221,6 +1236,7 @@ def xa_air_ra_chk_precise_insts(minsts, i, blk_start, live, occ, loc_map, vrep_m
         defs = mi[2]
         uses = mi[1]
         dset = xa_air_ra_opnds_add_defs(defs, {})
+        live1 = xa_air_ra_chk_live_kill(defs, live)
         special_p = (
             True
             if (not (clobs is None))
@@ -1242,12 +1258,12 @@ def xa_air_ra_chk_precise_insts(minsts, i, blk_start, live, occ, loc_map, vrep_m
         errs1a = (
             errs
             if (not al_truthy(special_p))
-            else xa_air_ra_chk_precise_vids(map_keys(live), dset, sp_p, call_p, csp_p, clobs, (plan_m.get(ipos) if al_truthy(csp_p) else None), loc_map, vrep_m, target, counted_p, ipos, errs)
+            else xa_air_ra_chk_precise_vids(live, dset, sp_p, call_p, csp_p, clobs, (plan_m.get(ipos) if al_truthy(csp_p) else None), loc_map, vrep_m, target, counted_p, ipos, errs)
         )
         errs1 = (
             errs1a
             if (not al_truthy(coloc_p))
-            else xa_air_ra_chk_coloc(map_keys(live), xa_air_ra_chk_live_kill(defs, live), occ, loc_map, ipos, errs1a)
+            else xa_air_ra_chk_coloc(live, live1, occ, loc_map, ipos, errs1a)
         )
         errs2 = (
             lambda __th_1:
@@ -1275,10 +1291,9 @@ def xa_air_ra_chk_precise_insts(minsts, i, blk_start, live, occ, loc_map, vrep_m
                     vrep_m
                 )
                 if (not (abn_ctx is None))
-                else xa_air_ra_chk_ae_live_locs(map_keys(live), dset, loc_map, vrep_m, {})
+                else xa_air_ra_chk_ae_live_locs_map(live, dset, loc_map, vrep_m)
             ))
         )
-        live1 = xa_air_ra_chk_live_kill(defs, live)
         live2 = xa_air_ra_opnds_add_defs(uses, live1)
         og = xa_air_ra_chk_occ_gen(xa_air_ra_liv_opnds_vids(uses, None), live2, xa_air_ra_chk_occ_kill(defs, occ, loc_map), loc_map, ccm, ipos, errs3)
         return xa_air_ra_chk_precise_insts(minsts, al_wrap((i - 1)), blk_start, live2, head(og), loc_map, vrep_m, target, counted_p, all_caller, plan_m, ccm, ae_m1, abn_ctx, tail(og))
