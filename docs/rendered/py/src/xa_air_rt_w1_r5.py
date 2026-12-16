@@ -5068,21 +5068,28 @@ def xa_air_rt_w1r5_jpeg_enc_row_ext_routine():
                         sym("while"),
                         [sym("<"), sym("k"), 2048],
                         [
-                            sym("if"),
+                            sym("let*"),
                             [
-                                sym("u>"),
                                 [
-                                    sym("shr"),
+                                    sym("w"),
+                                    sym("i64"),
                                     [
                                         sym("zext"),
                                         sym("i64"),
                                         [sym("load"), sym("i32"), [sym("i64->ptr"), sym("pp")], [sym("+"), 6144, [sym("shl"), sym("k"), 2]]]
-                                    ],
-                                    16
+                                    ]
                                 ],
-                                10
+                                [sym("nb"), sym("i64"), [sym("shr"), sym("w"), 16]]
                             ],
-                            [sym("set!"), sym("ok"), 0]
+                            [
+                                sym("if"),
+                                [
+                                    sym("or"),
+                                    [sym("u>"), sym("nb"), 10],
+                                    [sym("!="), [sym("shr"), [sym("and"), sym("w"), 65535], sym("nb")], 0]
+                                ],
+                                [sym("set!"), sym("ok"), 0]
+                            ]
                         ],
                         [sym("set!"), sym("k"), [sym("+"), sym("k"), 1]]
                     ],
@@ -5091,22 +5098,35 @@ def xa_air_rt_w1r5_jpeg_enc_row_ext_routine():
                         sym("while"),
                         [sym("<"), sym("k"), 512],
                         [
-                            sym("if"),
+                            sym("let*"),
                             [
-                                sym("u>"),
+                                [sym("off"), sym("i64"), [sym("+"), 14336, [sym("shl"), sym("k"), 3]]],
                                 [
-                                    sym("zext"),
+                                    sym("c"),
+                                    sym("i64"),
+                                    [sym("zext"), sym("i64"), [sym("load"), sym("i32"), [sym("i64->ptr"), sym("pp")], sym("off")]]
+                                ],
+                                [
+                                    sym("tl"),
                                     sym("i64"),
                                     [
-                                        sym("load"),
-                                        sym("i32"),
-                                        [sym("i64->ptr"), sym("pp")],
-                                        [sym("+"), 14340, [sym("shl"), sym("k"), 3]]
+                                        sym("zext"),
+                                        sym("i64"),
+                                        [sym("load"), sym("i32"), [sym("i64->ptr"), sym("pp")], [sym("+"), sym("off"), 4]]
                                     ]
                                 ],
-                                26
+                                [sym("nb"), sym("i64"), [sym("and"), sym("k"), 15]]
                             ],
-                            [sym("set!"), sym("ok"), 0]
+                            [
+                                sym("if"),
+                                [
+                                    sym("or"),
+                                    [sym("u>"), sym("tl"), 26],
+                                    [sym("and"), [sym("<="), sym("nb"), 10], [sym("<"), sym("tl"), sym("nb")]],
+                                    [sym("!="), [sym("shr"), sym("c"), sym("tl")], 0]
+                                ],
+                                [sym("set!"), sym("ok"), 0]
+                            ]
                         ],
                         [sym("set!"), sym("k"), [sym("+"), sym("k"), 1]]
                     ],
@@ -5115,17 +5135,35 @@ def xa_air_rt_w1r5_jpeg_enc_row_ext_routine():
                         sym("while"),
                         [sym("<"), sym("k"), 32],
                         [
-                            sym("if"),
+                            sym("let*"),
                             [
-                                sym("u>"),
+                                [sym("off"), sym("i64"), [sym("+"), 1792, [sym("shl"), sym("k"), 3]]],
                                 [
-                                    sym("zext"),
+                                    sym("c"),
                                     sym("i64"),
-                                    [sym("load"), sym("i32"), [sym("i64->ptr"), sym("pp")], [sym("+"), 1796, [sym("shl"), sym("k"), 3]]]
+                                    [sym("zext"), sym("i64"), [sym("load"), sym("i32"), [sym("i64->ptr"), sym("pp")], sym("off")]]
                                 ],
-                                27
+                                [
+                                    sym("tl"),
+                                    sym("i64"),
+                                    [
+                                        sym("zext"),
+                                        sym("i64"),
+                                        [sym("load"), sym("i32"), [sym("i64->ptr"), sym("pp")], [sym("+"), sym("off"), 4]]
+                                    ]
+                                ],
+                                [sym("cat"), sym("i64"), [sym("and"), sym("k"), 15]]
                             ],
-                            [sym("set!"), sym("ok"), 0]
+                            [
+                                sym("if"),
+                                [
+                                    sym("or"),
+                                    [sym("u>"), sym("tl"), 27],
+                                    [sym("and"), [sym("<="), sym("cat"), 11], [sym("<"), sym("tl"), sym("cat")]],
+                                    [sym("!="), [sym("shr"), sym("c"), sym("tl")], 0]
+                                ],
+                                [sym("set!"), sym("ok"), 0]
+                            ]
                         ],
                         [sym("set!"), sym("k"), [sym("+"), sym("k"), 1]]
                     ]
