@@ -2485,6 +2485,7 @@ xav_fp_known_stub_p(Nm) ->
         (Nm =:= "rt_sha1_blocks_shani") orelse
         (Nm =:= "rt_aead_hw_probe") orelse
         (Nm =:= "rt_aead_aes128_ecb_hw") orelse
+        (Nm =:= "rt_aead_aes256_ecb_hw") orelse
         (Nm =:= "rt_aead_aes_ecb_hw") orelse
         (Nm =:= "rt_aead_aes128_cbcmac_hw") orelse
         (Nm =:= "rt_aead_aes128_ctr_hw") orelse
@@ -2492,6 +2493,8 @@ xav_fp_known_stub_p(Nm) ->
         (Nm =:= "rt_aead_chacha20_xor_hw") orelse
         (Nm =:= "rt_aead_aes128_gcm_hw") orelse
         (Nm =:= "rt_aead_aes256_gcm_hw") orelse
+        (Nm =:= "rt_aead_aes128_gcm_fast_hw") orelse
+        (Nm =:= "rt_aead_aes256_gcm_fast_hw") orelse
         (Nm =:= "rt_adler32_hw") orelse
         (Nm =:= "rt_aead_aes256_gcm_siv_hw") orelse
         (Nm =:= "rt_argon2_fill_block_avx512") orelse
@@ -3743,6 +3746,7 @@ xav_fp_air_fn_targets(AirFn, UserLblM) ->
         "rt_gc_oom",
         "rt_err_i64_val",
         "rt_b_error",
+        "rt_b_error_str",
         "rt_prim_oob",
         "rt_prim_oob_val",
         "rt_err_user",

@@ -3493,6 +3493,7 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
     al_equal(nm, "rt_sha1_blocks_shani") ||
     al_equal(nm, "rt_aead_hw_probe") ||
     al_equal(nm, "rt_aead_aes128_ecb_hw") ||
+    al_equal(nm, "rt_aead_aes256_ecb_hw") ||
     al_equal(nm, "rt_aead_aes_ecb_hw") ||
     al_equal(nm, "rt_aead_aes128_cbcmac_hw") ||
     al_equal(nm, "rt_aead_aes128_ctr_hw") ||
@@ -3500,6 +3501,8 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
     al_equal(nm, "rt_aead_chacha20_xor_hw") ||
     al_equal(nm, "rt_aead_aes128_gcm_hw") ||
     al_equal(nm, "rt_aead_aes256_gcm_hw") ||
+    al_equal(nm, "rt_aead_aes128_gcm_fast_hw") ||
+    al_equal(nm, "rt_aead_aes256_gcm_fast_hw") ||
     al_equal(nm, "rt_adler32_hw") ||
     al_equal(nm, "rt_aead_aes256_gcm_siv_hw") ||
     al_equal(nm, "rt_argon2_fill_block_avx512") ||
@@ -4759,6 +4762,7 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
     "rt_gc_oom",
     "rt_err_i64_val",
     "rt_b_error",
+    "rt_b_error_str",
     "rt_prim_oob",
     "rt_prim_oob_val",
     "rt_err_user",

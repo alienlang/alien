@@ -2460,6 +2460,7 @@ func xavFpKnownStubP(nm string) bool {
 		alEqual(nm, "rt_sha1_blocks_shani") ||
 		alEqual(nm, "rt_aead_hw_probe") ||
 		alEqual(nm, "rt_aead_aes128_ecb_hw") ||
+		alEqual(nm, "rt_aead_aes256_ecb_hw") ||
 		alEqual(nm, "rt_aead_aes_ecb_hw") ||
 		alEqual(nm, "rt_aead_aes128_cbcmac_hw") ||
 		alEqual(nm, "rt_aead_aes128_ctr_hw") ||
@@ -2467,6 +2468,8 @@ func xavFpKnownStubP(nm string) bool {
 		alEqual(nm, "rt_aead_chacha20_xor_hw") ||
 		alEqual(nm, "rt_aead_aes128_gcm_hw") ||
 		alEqual(nm, "rt_aead_aes256_gcm_hw") ||
+		alEqual(nm, "rt_aead_aes128_gcm_fast_hw") ||
+		alEqual(nm, "rt_aead_aes256_gcm_fast_hw") ||
 		alEqual(nm, "rt_adler32_hw") ||
 		alEqual(nm, "rt_aead_aes256_gcm_siv_hw") ||
 		alEqual(nm, "rt_argon2_fill_block_avx512") ||
@@ -3582,6 +3585,7 @@ func xavFpAirFnTargets(airFn any, userLblM map[any]any) map[any]any {
 		"rt_gc_oom",
 		"rt_err_i64_val",
 		"rt_b_error",
+		"rt_b_error_str",
 		"rt_prim_oob",
 		"rt_prim_oob_val",
 		"rt_err_user",
