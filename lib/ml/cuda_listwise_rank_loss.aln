@@ -586,18 +586,18 @@
              (yd (if (f64= y 0.0) 0.0 (f64* y d))))
         (ln-pass2-cpu scores labels base (fx+ i 1) slen mx (f64+ z (mp/exp d)) (f64+ dot yd)))))
 
-  ;; Writes ListNet analytic gradients for one slate into ds.
-  (def- ln-pass3-cpu ((scores f64-vec) (labels f64-vec) (ds f64-vec) (base i64) (i i64) (slen i64)
-                      (mx f64) (sy f64) (inv-z f64) (scale f64)) -> f64-vec
+  ;; Writes ListNet analytic gradients for one slate into unique ds in place.
+  (def- ln-pass3-cpu ((scores f64-vec) (labels f64-vec) (ds !f64-vec) (base i64) (i i64) (slen i64)
+                      (mx f64) (sy f64) (inv-z f64) (scale f64)) -> !f64-vec
     (if (fx>= i slen) ds
       (let* ((idx (fx+ base i))
              (p (f64* (mp/exp (f64- (at scores idx) mx)) inv-z))
              (g (f64* (f64- (f64* p sy) (at labels idx)) scale)))
-        (ln-pass3-cpu scores labels (put ds idx g) base (fx+ i 1) slen mx sy inv-z scale))))
+        (ln-pass3-cpu scores labels (f64-vec-set ds idx g) base (fx+ i 1) slen mx sy inv-z scale))))
 
-  ;; Evaluates ListNet forward + analytic backward over slates b in [bi, b).
+  ;; Evaluates ListNet forward + analytic backward over slates b in [bi, b) with zero COW.
   (def- ln-cpu-loop ((scores f64-vec) (labels f64-vec) (slens i64-vec) (b i64) (l i64) (scale f64)
-                     (bi i64) (losses f64-vec) (ds f64-vec)) -> (pair f64-vec f64-vec)
+                     (bi i64) (losses !f64-vec) (ds !f64-vec)) -> (pair f64-vec f64-vec)
     (if (fx>= bi b)
       (cons losses ds)
       (let ((slen (at slens bi))
@@ -606,17 +606,18 @@
           ((or (fx< slen 0) (fx> slen l))
            (error (cat "listnet-ce-cpu-fp64-ref: invalid slate_lens[" (str bi) "]=" (str slen))))
           ((fx= slen 0)
-           (ln-cpu-loop scores labels slens b l scale (fx+ bi 1) (put losses bi 0.0) ds))
+           (ln-cpu-loop scores labels slens b l scale (fx+ bi 1) (f64-vec-set losses bi 0.0) ds))
           (t
            (let* ((p1 (ln-pass1-cpu scores labels base 0 slen 0.0 0.0))
                   (mx (car p1)) (sy (cdr p1)))
              (if (or (f64< sy 0.0) (f64= sy 0.0))
-               (ln-cpu-loop scores labels slens b l scale (fx+ bi 1) (put losses bi 0.0) ds)
+               (ln-cpu-loop scores labels slens b l scale (fx+ bi 1) (f64-vec-set losses bi 0.0) ds)
                (let* ((p2 (ln-pass2-cpu scores labels base 0 slen mx 0.0 0.0))
                       (z (car p2)) (dot (cdr p2))
                       (loss (f64- (f64* sy (mp/log z)) dot))
-                      (ds2 (ln-pass3-cpu scores labels ds base 0 slen mx sy (f64/ 1.0 z) scale)))
-                 (ln-cpu-loop scores labels slens b l scale (fx+ bi 1) (put losses bi loss) ds2)))))))))
+                      ((lo1 !f64-vec) (f64-vec-set losses bi loss))
+                      ((ds2 !f64-vec) (ln-pass3-cpu scores labels ds base 0 slen mx sy (f64/ 1.0 z) scale)))
+                 (ln-cpu-loop scores labels slens b l scale (fx+ bi 1) lo1 ds2)))))))))
 
   ;; Pure CPU FP64 reference for ListNet masked softmax-CE returning (cons losses d_scores).
   (def listnet-ce-cpu-fp64-ref ((scores f64-vec) (labels f64-vec) (slate-lens i64-vec)
@@ -652,24 +653,25 @@
           (t (let ((nan-d (f64- yi yj)))
                (lr-item-j scores labels base si yi (fx+ j 1) slen sigma (f64+ lo nan-d) (f64+ gr nan-d))))))))
 
-  ;; Outer i-loop for one LambdaRank slate, updating ds and returning total slate loss.
-  (def- lr-slate-i ((scores f64-vec) (labels f64-vec) (ds f64-vec) (base i64) (i i64) (slen i64)
-                    (sigma f64) (scale f64) (loss-acc f64)) -> (pair f64 f64-vec)
-    (if (fx>= i slen) (cons loss-acc ds)
-      (let* ((idx (fx+ base i))
-             (r (lr-item-j scores labels base (at scores idx) (at labels idx) 0 slen sigma 0.0 0.0)))
-        (lr-slate-i scores labels (put ds idx (f64* (cdr r) scale)) base (fx+ i 1) slen sigma scale
-                    (f64+ loss-acc (car r))))))
-
-  ;; Evaluates LambdaRank forward + analytic backward over slates b in [bi, b).
-  (def- lr-cpu-loop ((scores f64-vec) (labels f64-vec) (slens i64-vec) (b i64) (l i64)
-                     (sigma f64) (scale f64) (bi i64) (losses f64-vec) (ds f64-vec)) -> (pair f64-vec f64-vec)
-    (if (fx>= bi b) (cons losses ds)
-      (let ((slen (at slens bi)))
-        (if (or (fx< slen 0) (fx> slen l))
-          (error (cat "lambdarank-cpu-fp64-ref: invalid slate_lens[" (str bi) "]=" (str slen)))
-          (let ((r (lr-slate-i scores labels ds (fx* bi l) 0 slen sigma scale 0.0)))
-            (lr-cpu-loop scores labels slens b l sigma scale (fx+ bi 1) (put losses bi (car r)) (cdr r)))))))
+  ;; Fused slate/item LambdaRank CPU loop threading unique losses and ds with zero COW (slen = -1 starts slate bi).
+  (def- lr-cpu-go ((scores f64-vec) (labels f64-vec) (slens i64-vec) (b i64) (l i64)
+                   (sigma f64) (scale f64) (bi i64) (i i64) (slen i64) (loss-acc f64)
+                   (losses !f64-vec) (ds !f64-vec)) -> (pair f64-vec f64-vec)
+    (cond
+      ((fx>= bi b) (cons losses ds))
+      ((fx< slen 0)
+       (let ((sl (at slens bi)))
+         (if (or (fx< sl 0) (fx> sl l))
+           (error (cat "lambdarank-cpu-fp64-ref: invalid slate_lens[" (str bi) "]=" (str sl)))
+           (lr-cpu-go scores labels slens b l sigma scale bi 0 sl 0.0 losses ds))))
+      ((fx>= i slen)
+       (lr-cpu-go scores labels slens b l sigma scale (fx+ bi 1) 0 -1 0.0 (f64-vec-set losses bi loss-acc) ds))
+      (t
+       (let* ((base (fx* bi l))
+              (idx (fx+ base i))
+              (r (lr-item-j scores labels base (at scores idx) (at labels idx) 0 slen sigma 0.0 0.0)))
+         (lr-cpu-go scores labels slens b l sigma scale bi (fx+ i 1) slen (f64+ loss-acc (car r))
+                    losses (f64-vec-set ds idx (f64* (cdr r) scale)))))))
 
   ;; Pure CPU FP64 reference for LambdaRank pairwise loss returning (cons losses d_scores).
   (def lambdarank-cpu-fp64-ref ((scores f64-vec) (labels f64-vec) (slate-lens i64-vec)
@@ -677,7 +679,8 @@
     (let ((_ok (check-cpu-args! "lambdarank-cpu-fp64-ref" scores labels slate-lens b l scale))
           (_sg (if (and (finite-f64-p sigma) (f64> sigma 0.0)) t
                  (error "lambdarank-cpu-fp64-ref: sigma must be finite > 0"))))
-      (lr-cpu-loop scores labels slate-lens b l sigma scale 0 (f64-vec-make b 0.0) (f64-vec-make (fx* b l) 0.0))))
+      (lr-cpu-go scores labels slate-lens b l sigma scale 0 0 -1 0.0
+                 (f64-vec-make b 0.0) (f64-vec-make (fx* b l) 0.0))))
 
   ;; Sums elements of v[i..n) scaled by scale.
   (def- scaled-sum ((v f64-vec) (i i64) (n i64) (scale f64) (acc f64)) -> f64
