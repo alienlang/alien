@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 108 fns, 14 structs | 50 effectful]
+// [Alien pure view (cpp) | 121 fns, 15 structs | 54 effectful]
 // effects: spawn=3
 
 #include <any>
@@ -197,6 +197,8 @@ struct AlPair {
   template <typename A, typename B>
   operator std::pair<A, B>() const { return {static_cast<A>(head), static_cast<B>(tail)}; }
 };
+
+using AlMap = std::unordered_map<AlVal, AlVal>;
 
 inline AlSym al_sym(std::string s) { return AlSym{std::move(s)}; }
 template <typename... Args> inline AlVal sexp(Args&&...) { return {}; }
@@ -460,6 +462,65 @@ template <typename... Args> inline std::string al_cat(const Args&... args) {
   (out.append(al_str(args)), ...);
   return out;
 }
+template <typename M, typename K> inline auto al_get(const M& m, const K& k) {
+  using DM = std::decay_t<M>;
+  if constexpr (requires { typename DM::key_type; typename DM::mapped_type; }) {
+    auto it = m.find(static_cast<typename DM::key_type>(k));
+    return it != m.end() ? it->second : typename DM::mapped_type{};
+  } else if constexpr (std::is_same_v<DM, AlVal>) {
+    if (const auto* mp = m.template try_as<std::unordered_map<AlVal, AlVal>>()) return al_get(*mp, k);
+    return AlVal{};
+  } else { (void)m; (void)k; return AlVal{}; }
+}
+template <typename M, typename K, typename D> inline auto al_map_get_or(const M& m, const K& k, const D& d) {
+  using DM = std::decay_t<M>;
+  if constexpr (requires { typename DM::key_type; typename DM::mapped_type; }) {
+    auto it = m.find(static_cast<typename DM::key_type>(k));
+    return it != m.end() ? it->second : static_cast<typename DM::mapped_type>(d);
+  } else if constexpr (std::is_same_v<DM, AlVal>) {
+    if (const auto* mp = m.template try_as<std::unordered_map<AlVal, AlVal>>()) return al_map_get_or(*mp, k, d);
+    return AlVal(d);
+  } else { (void)m; (void)k; return AlVal(d); }
+}
+template <typename M, typename K, typename V> inline auto al_put(const M& m, const K& k, const V& v) {
+  using DM = std::decay_t<M>;
+  if constexpr (requires { typename DM::key_type; typename DM::mapped_type; }) {
+    DM r = m; r[static_cast<typename DM::key_type>(k)] = static_cast<typename DM::mapped_type>(v); return r;
+  } else if constexpr (std::is_same_v<DM, AlVal>) {
+    if (const auto* mp = m.template try_as<std::unordered_map<AlVal, AlVal>>()) return al_put(*mp, k, v);
+    return AlMap{{AlVal(k), AlVal(v)}};
+  } else if constexpr (requires { m.size(); m[std::size_t{0}]; typename DM::value_type; } && !std::is_same_v<DM, std::string>) {
+    DM r = m; const int64_t idx = al_int(k);
+    if (idx >= 0 && idx < static_cast<int64_t>(r.size())) r[static_cast<std::size_t>(idx)] = static_cast<typename DM::value_type>(v);
+    return r;
+  } else { (void)m; (void)k; (void)v; return AlMap{}; }
+}
+template <typename M, typename K> inline bool al_has(const M& m, const K& k) {
+  using DM = std::decay_t<M>;
+  if constexpr (requires { typename DM::key_type; m.find(static_cast<typename DM::key_type>(k)); }) {
+    return m.find(static_cast<typename DM::key_type>(k)) != m.end();
+  } else if constexpr (std::is_same_v<DM, AlVal>) {
+    if (const auto* mp = m.template try_as<std::unordered_map<AlVal, AlVal>>()) return al_has(*mp, k);
+    return false;
+  } else { (void)m; (void)k; return false; }
+}
+template <typename M, typename K> inline auto al_del(const M& m, const K& k) {
+  using DM = std::decay_t<M>;
+  if constexpr (requires { typename DM::key_type; typename DM::mapped_type; }) {
+    DM r = m; r.erase(static_cast<typename DM::key_type>(k)); return r;
+  } else if constexpr (std::is_same_v<DM, AlVal>) {
+    if (const auto* mp = m.template try_as<std::unordered_map<AlVal, AlVal>>()) return al_del(*mp, k);
+    return AlMap{};
+  } else { (void)m; (void)k; return AlMap{}; }
+}
+template <typename M> inline auto al_map_keys(const M& m) {
+  using DM = std::decay_t<M>;
+  if constexpr (requires { typename DM::key_type; }) {
+    std::vector<typename DM::key_type> out; out.reserve(m.size());
+    for (const auto& kv : m) out.push_back(kv.first);
+    return out;
+  } else { (void)m; return std::vector<AlVal>{}; }
+}
 inline void al_assert(bool ok, const char* kind) { if (!ok) throw std::runtime_error(kind); }
 inline AlVal al_recv() { return nullptr; }
 inline AlVal al_recv_timeout(const AlVal&) { return nullptr; }
@@ -528,10 +589,12 @@ using RedisConnReply = std::variant<RConnValReply, RConnPipeReply, RConnCloseRep
 struct RPoolConnReply;
 struct RPoolCancelAck;
 struct RPoolStatsReply;
+struct RPoolMonStatsReply;
+struct RPoolQStatsReply;
 struct RPoolStopReply;
-using RedisPoolReply = std::variant<RPoolConnReply, RPoolCancelAck, RPoolStatsReply, RPoolStopReply>;
+using RedisPoolReply = std::variant<RPoolConnReply, RPoolCancelAck, RPoolStatsReply, RPoolMonStatsReply, RPoolQStatsReply, RPoolStopReply>;
 
-// export: resp-max-depth, resp-max-bulk-len, resp-max-elems, resp-max-line-len, resp-max-push-skip, redis-max-timeout-ms, redis-pool-checkout-ms, respval, respsimple, resperror, respint, respbulk, respnull, respbool, respdouble, respbignum, respbloberror, respverbatim, resparray, respmap, respset, resppush, redisconn, make-redisconn, redisconn-p, redisconn-actor, redisconn-timeout-ms, redisconnmsg, rconncmd, rconnpipeline, rconnclose, rconnshutdown, redisconnreply, rconnvalreply, rconnpipereply, rconnclosereply, redispool, make-redispool, redispool-p, redispool-actor, redispoolmsg, rpoolcheckout, rpoolcheckin, rpooldrop, rpoolcancel, rpoolconnected, rpoolstats, rpoolstop, redispoolreply, rpoolconnreply, rpoolcancelack, rpoolstatsreply, rpoolstopreply, redispoolstats, make-redispoolstats, redispoolstats-p, redispoolstats-idle, redispoolstats-leased, redispoolstats-open, redispoolstats-waiters, redispoolstats-pending, redispoolstats-stopping, resp-encode, resp-encode-cmd, resp-decode-at, resp-decode, redis-connect, redis-cmd, redis-get, redis-set, redis-del, redis-incr, redis-pipeline, redis-close, redis-pool-start, redis-pool-checkout, redis-pool-checkin, redis-pool-drop, redis-pool-cmd, redis-pool-cmd-opts, redis-pool-stats, redis-pool-stop
+// export: resp-max-depth, resp-max-bulk-len, resp-max-elems, resp-max-line-len, resp-max-push-skip, redis-max-timeout-ms, redis-pool-checkout-ms, respval, respsimple, resperror, respint, respbulk, respnull, respbool, respdouble, respbignum, respbloberror, respverbatim, resparray, respmap, respset, resppush, redisconn, make-redisconn, redisconn-p, redisconn-actor, redisconn-timeout-ms, redisconnmsg, rconncmd, rconnpipeline, rconnclose, rconnshutdown, redisconnreply, rconnvalreply, rconnpipereply, rconnclosereply, redispool, make-redispool, redispool-p, redispool-actor, redispoolmsg, rpoolcheckout, rpoolcheckin, rpooldrop, rpoolcancel, rpoolconnected, rpoolstats, rpoolmonstats, rpoolqstats, rpoolstop, redispoolreply, rpoolconnreply, rpoolcancelack, rpoolstatsreply, rpoolmonstatsreply, rpoolqstatsreply, rpoolstopreply, redispoolstats, make-redispoolstats, redispoolstats-p, redispoolstats-idle, redispoolstats-leased, redispoolstats-open, redispoolstats-waiters, redispoolstats-pending, redispoolstats-stopping, redispoolqstats, make-redispoolqstats, redispoolqstats-p, redispoolqstats-wby-pid, redispoolqstats-qlen, redispoolqstats-wdead, redispoolqstats-wlive, redispoolqstats-mons, respscan, respscan-status, respscan-rem, respscan-depth, respscan-stack, respscan-skip, resp-scan-init, resp-scan-chunk, resp-encode, resp-encode-cmd, resp-decode-at, resp-decode, redis-connect, redis-cmd, redis-get, redis-set, redis-del, redis-incr, redis-pipeline, redis-close, redis-pool-start, redis-pool-checkout, redis-pool-checkin, redis-pool-drop, redis-pool-cmd, redis-pool-cmd-opts, redis-pool-stats, redis-pool-mon-stats, redis-pool-qstats, redis-pool-stop
 
 // namespace net = acr_net  (import acr_net)
 // namespace ref = acr_ref  (import acr_ref)
@@ -658,6 +721,19 @@ struct RedisPoolStats {
   return RedisPoolStats{std::move(idle), std::move(leased), std::move(open), std::move(waiters), std::move(pending), std::move(stopping)};
 }
 
+/// Snapshot of internal pool lazy-deletion queue and monitor bookkeeping.
+struct RedisPoolQStats {
+  int64_t wby_pid;
+  int64_t qlen;
+  int64_t wdead;
+  int64_t wlive;
+  int64_t mons;
+};
+
+[[nodiscard]] inline RedisPoolQStats make_redispoolqstats(int64_t wby_pid, int64_t qlen, int64_t wdead, int64_t wlive, int64_t mons) {
+  return RedisPoolQStats{std::move(wby_pid), std::move(qlen), std::move(wdead), std::move(wlive), std::move(mons)};
+}
+
 /// Typed request protocol sent to a Redis connection pool manager actor. RPoolConnected is sent
 /// only by the pool's own background connector actors.
 struct RPoolCheckout {
@@ -687,12 +763,23 @@ struct RPoolStats {
   int64_t ref;
 };
 
+struct RPoolMonStats {
+  AlPid<AlBox<RedisPoolReply>> reply;
+  int64_t ref;
+  AlPid<AlBox<RedisPoolReply>> target;
+};
+
+struct RPoolQStats {
+  AlPid<AlBox<RedisPoolReply>> reply;
+  int64_t ref;
+};
+
 struct RPoolStop {
   AlPid<AlBox<RedisPoolReply>> reply;
   int64_t ref;
 };
 
-using RedisPoolMsg = std::variant<RPoolCheckout, RPoolCheckin, RPoolDrop, RPoolCancel, RPoolConnected, RPoolStats, RPoolStop>;
+using RedisPoolMsg = std::variant<RPoolCheckout, RPoolCheckin, RPoolDrop, RPoolCancel, RPoolConnected, RPoolStats, RPoolMonStats, RPoolQStats, RPoolStop>;
 
 /// Typed response protocol returned by a Redis connection pool manager actor.
 struct RPoolConnReply {
@@ -707,6 +794,17 @@ struct RPoolCancelAck {
 struct RPoolStatsReply {
   int64_t ref;
   RedisPoolStats stats;
+};
+
+struct RPoolMonStatsReply {
+  int64_t ref;
+  int64_t mon_count;
+  int64_t target_waiters;
+};
+
+struct RPoolQStatsReply {
+  int64_t ref;
+  RedisPoolQStats stats;
 };
 
 struct RPoolStopReply {
@@ -745,17 +843,21 @@ using RespDecFrame = std::variant<DecSeq, DecMap, DecAttr>;
 
 /// Incremental O(N) RESP2/RESP3 frame-completion scanner for trickled reads (avoids O(N^2) buffer copy & re-parse).
 /// status: 0 = need more bytes, 1 = frame complete or malformed (join chunks once and run resp-decode-at).
+/// verb-pos: 0 = none, 1..4 = remaining body bytes until verbatim ':' separator, -1 = missing ':' detected.
 struct RespScan {
   int64_t status;
   int64_t rem;
+  int64_t depth;
+  std::vector<int64_t> stack;
   int64_t skip;
   std::vector<std::string> line_chunks;
   int64_t line_len;
   bool prev_cr;
+  int64_t verb_pos;
 };
 
-[[nodiscard]] inline RespScan make_respscan(int64_t status, int64_t rem, int64_t skip, std::vector<std::string> line_chunks, int64_t line_len, bool prev_cr) {
-  return RespScan{std::move(status), std::move(rem), std::move(skip), std::move(line_chunks), std::move(line_len), std::move(prev_cr)};
+[[nodiscard]] inline RespScan make_respscan(int64_t status, int64_t rem, int64_t depth, std::vector<int64_t> stack, int64_t skip, std::vector<std::string> line_chunks, int64_t line_len, bool prev_cr, int64_t verb_pos) {
+  return RespScan{std::move(status), std::move(rem), std::move(depth), std::move(stack), std::move(skip), std::move(line_chunks), std::move(line_len), std::move(prev_cr), std::move(verb_pos)};
 }
 
 /// Static pool configuration used by background connector actors.
@@ -792,23 +894,33 @@ struct PoolLease {
 }
 
 /// Pool manager state. open counts idle + leased + pending connects and never exceeds the pool size;
-/// waiters are newest-first; mons lists callers already monitored for crash cleanup.
+/// waiters (newest-first back) and waiters-out (oldest-first front) store monotonic waiter seqs for
+/// amortized O(1) FIFO wakeups with lazy deletion via wlive (seq -> PoolWaiter) and wby-pid
+/// (pid -> ref -> seq -> t), compacted in amortized O(1) when tombstones (wdead) exceed live + 64;
+/// mons maps each monitored live caller pid to its count of currently queued waiters (0 when idle/leased;
+/// removed on caller DOWN) so monitor checks and non-waiting caller exits stay O(1).
 struct PoolSt {
   std::vector<RedisConn> idle;
-  std::vector<PoolWaiter> waiters;
+  std::vector<int64_t> waiters;
+  std::vector<int64_t> waiters_out;
+  int64_t wseq;
+  int64_t wdead;
+  std::unordered_map<int64_t, PoolWaiter> wlive;
+  std::unordered_map<AlPid<RedisPoolReply>, std::unordered_map<int64_t, std::unordered_map<int64_t, bool>>> wby_pid;
   std::vector<PoolLease> leases;
   int64_t open;
   int64_t pending;
-  std::vector<AlPid<RedisPoolReply>> mons;
+  std::unordered_map<AlPid<RedisPoolReply>, int64_t> mons;
   bool stopping;
 };
 
-[[nodiscard]] inline PoolSt make_poolst(std::vector<RedisConn> idle, std::vector<PoolWaiter> waiters, std::vector<PoolLease> leases, int64_t open, int64_t pending, std::vector<AlPid<RedisPoolReply>> mons, bool stopping) {
-  return PoolSt{std::move(idle), std::move(waiters), std::move(leases), std::move(open), std::move(pending), std::move(mons), std::move(stopping)};
+[[nodiscard]] inline PoolSt make_poolst(std::vector<RedisConn> idle, std::vector<int64_t> waiters, std::vector<int64_t> waiters_out, int64_t wseq, int64_t wdead, std::unordered_map<int64_t, PoolWaiter> wlive, std::unordered_map<AlPid<RedisPoolReply>, std::unordered_map<int64_t, std::unordered_map<int64_t, bool>>> wby_pid, std::vector<PoolLease> leases, int64_t open, int64_t pending, std::unordered_map<AlPid<RedisPoolReply>, int64_t> mons, bool stopping) {
+  return PoolSt{std::move(idle), std::move(waiters), std::move(waiters_out), std::move(wseq), std::move(wdead), std::move(wlive), std::move(wby_pid), std::move(leases), std::move(open), std::move(pending), std::move(mons), std::move(stopping)};
 }
 
 struct RedisConn;
 struct RedisPoolStats;
+struct RedisPoolQStats;
 struct RedisPool;
 struct RespScan;
 struct PoolCfg;
@@ -1377,17 +1489,22 @@ template <typename M = AlVal>
   }
 }
 
+/// Validate a RESP3 BigNumber payload directly from s[lo..hi) with zero slicing.
+// local
+[[nodiscard]] bool valid_bignum_range(std::string s, int64_t lo, int64_t hi) {
+  if (lo >= hi) {
+    return false;
+  } else if ((al_at(s, lo) == int64_t{45}) || (al_at(s, lo) == int64_t{43})) {
+    return ((al_fx_sub(hi, lo) > int64_t{1}) && valid_bignum_loop(s, al_fx_add(lo, int64_t{1}), hi));
+  } else {
+    return valid_bignum_loop(s, lo, hi);
+  }
+}
+
 /// Validate a RESP3 BigNumber payload string.
 // local
 [[nodiscard]] bool valid_bignum_p(std::string s) {
-  const auto n = al_len(s);
-  if (n == int64_t{0}) {
-    return false;
-  } else if ((al_at_c<0>(s) == int64_t{45}) || (al_at_c<0>(s) == int64_t{43})) {
-    return ((n > int64_t{1}) && valid_bignum_loop(s, int64_t{1}, n));
-  } else {
-    return valid_bignum_loop(s, int64_t{0}, n);
-  }
+  return valid_bignum_range(s, int64_t{0}, al_len(s));
 }
 
 /// Return the index of the first non-digit byte in s at or after pos (n when all digits).
@@ -1415,19 +1532,31 @@ template <typename M = AlVal>
   }
 }
 
-/// Validate a finite RESP3 double `[+-]?digit+(.digit+)?([eE][+-]?digit+)?` before calling f64.
+/// Validate a finite RESP3 double `[+-]?digit+(.digit+)?([eE][+-]?digit+)?` in s[lo..hi).
 // local
-[[nodiscard]] bool valid_double_p(std::string s) {
-  const auto n = al_len(s);
-  const auto p0 = (((n > int64_t{0}) && ((al_at_c<0>(s) == int64_t{45}) || (al_at_c<0>(s) == int64_t{43}))) ? int64_t{1} : int64_t{0});
-  const auto p1 = skip_digits(s, p0, n);
+[[nodiscard]] bool valid_finite_double_range(std::string s, int64_t lo, int64_t hi) {
+  const auto p0 = al_if(((lo < hi) && ((al_at(s, lo) == int64_t{45}) || (al_at(s, lo) == int64_t{43}))), [&]() { return al_fx_add(lo, int64_t{1}); }, [&]() { return lo; });
+  const auto p1 = skip_digits(s, p0, hi);
   if (p1 == p0) {
     return false;
-  } else if ((p1 < n) && (al_at(s, p1) == int64_t{46})) {
-    const auto p2 = skip_digits(s, al_fx_add(p1, int64_t{1}), n);
-    return ((p2 > al_fx_add(p1, int64_t{1})) && valid_double_exp(s, p2, n));
+  } else if ((p1 < hi) && (al_at(s, p1) == int64_t{46})) {
+    const auto p2 = skip_digits(s, al_fx_add(p1, int64_t{1}), hi);
+    return ((p2 > al_fx_add(p1, int64_t{1})) && valid_double_exp(s, p2, hi));
   } else {
-    return valid_double_exp(s, p1, n);
+    return valid_double_exp(s, p1, hi);
+  }
+}
+
+/// Validate any RESP3 double literal (inf, +inf, -inf, nan, or finite) directly in s[lo..hi) with zero slicing.
+// local
+[[nodiscard]] bool valid_resp_double_range(std::string s, int64_t lo, int64_t hi) {
+  const auto n = al_fx_sub(hi, lo);
+  if ((n == int64_t{3}) && (al_string_eq_at(s, lo, "inf") || al_string_eq_at(s, lo, "nan"))) {
+    return true;
+  } else if ((n == int64_t{4}) && (al_string_eq_at(s, lo, "+inf") || al_string_eq_at(s, lo, "-inf"))) {
+    return true;
+  } else {
+    return valid_finite_double_range(s, lo, hi);
   }
 }
 
@@ -1440,29 +1569,32 @@ template <typename M = AlVal>
     return ok(al_f64("-inf"));
   } else if (al_equal(s, "nan")) {
     return ok(al_f64("nan"));
-  } else if (valid_double_p(s)) {
+  } else if (valid_finite_double_range(s, int64_t{0}, al_len(s))) {
     return ok(al_f64(s));
   } else {
     return err("protocol: invalid RESP3 double literal");
   }
 }
 
-/// Decode a length-prefixed bulk payload starting after the header CRLF.
+/// Decode a length-prefixed bulk payload starting after the header CRLF, rejecting a bad first trailer byte immediately.
 // local
 [[nodiscard]] Result<std::pair<std::string, int64_t>, std::string> decode_bulk_payload(std::string buf, int64_t n, int64_t body_start, int64_t blen) {
   if (blen > int64_t{16777216}) {
     return err("limit: RESP bulk length exceeds 16 MiB");
   } else if (blen < int64_t{0}) {
     return err("protocol: invalid negative RESP bulk length");
-  } else if (al_fx_add(al_fx_add(body_start, blen), int64_t{2}) > n) {
-    return err("incomplete: bulk payload truncated");
   } else {
     const auto end = al_fx_add(body_start, blen);
-    if ((al_at(buf, end) == int64_t{13}) &&
-      (al_at(buf, al_fx_add(end, int64_t{1})) == int64_t{10})) {
-      return ok(al_cons(al_sub(buf, body_start, end), al_fx_add(end, int64_t{2})));
-    } else {
+    if (end >= n) {
+      return err("incomplete: bulk payload truncated");
+    } else if (!(al_at(buf, end) == int64_t{13})) {
       return err("protocol: missing CRLF after RESP bulk payload");
+    } else if (al_fx_add(end, int64_t{1}) >= n) {
+      return err("incomplete: bulk payload truncated");
+    } else if (!(al_at(buf, al_fx_add(end, int64_t{1})) == int64_t{10})) {
+      return err("protocol: missing CRLF after RESP bulk payload");
+    } else {
+      return ok(al_cons(al_sub(buf, body_start, end), al_fx_add(end, int64_t{2})));
     }
   }
 }
@@ -1516,7 +1648,7 @@ template <typename M = AlVal>
   );
 }
 
-/// Emit an inline bounds + CRLF check for a fast-path RESP bulk string slice.
+/// Emit an inline bounds + CRLF check for a fast-path RESP bulk string slice, rejecting a bad first trailer byte immediately.
 // macro
 [[nodiscard]] AlVal decode_bulk_slice(auto buf, auto n, auto bstart, auto blen) {
   return al_list(
@@ -1529,19 +1661,33 @@ template <typename M = AlVal>
     al_list(
       al_sym("cond"),
       al_list(
-        al_list(al_sym("fx>"), sexp(al_sym("fx+"), al_sym("__end"), int64_t{2}), n),
+        al_list(al_sym("fx>="), al_sym("__end"), n),
         al_list(al_sym("err"), "incomplete: bulk payload truncated")
       ),
       al_list(
         al_list(
-          al_sym("and"),
-          al_list(al_sym("fx="), al_list(al_sym("byte"), buf, al_sym("__end")), int64_t{13}),
+          al_sym("not"),
+          al_list(al_sym("fx="), al_list(al_sym("byte"), buf, al_sym("__end")), int64_t{13})
+        ),
+        al_list(al_sym("err"), "protocol: missing CRLF after RESP bulk payload")
+      ),
+      al_list(
+        al_list(al_sym("fx>="), sexp(al_sym("fx+"), al_sym("__end"), int64_t{1}), n),
+        al_list(al_sym("err"), "incomplete: bulk payload truncated")
+      ),
+      al_list(
+        al_list(
+          al_sym("not"),
           al_list(
             al_sym("fx="),
             al_list(al_sym("byte"), buf, sexp(al_sym("fx+"), al_sym("__end"), int64_t{1})),
             int64_t{10}
           )
         ),
+        al_list(al_sym("err"), "protocol: missing CRLF after RESP bulk payload")
+      ),
+      al_list(
+        true,
         al_list(
           al_sym("ok"),
           al_list(
@@ -1553,8 +1699,7 @@ template <typename M = AlVal>
             sexp(al_sym("fx+"), al_sym("__end"), int64_t{2})
           )
         )
-      ),
-      al_list(true, al_list(al_sym("err"), "protocol: missing CRLF after RESP bulk payload"))
+      )
     )
   );
 }
@@ -1757,7 +1902,9 @@ template <typename M = AlVal>
   } else {
     const auto prefix = al_at(buf, pos);
     const auto lstart = al_fx_add(pos, int64_t{1});
-    if (prefix == int64_t{36}) {
+    if ((prefix == int64_t{13}) || (prefix == int64_t{10})) {
+      return err("protocol: bare CR or LF in RESP header line");
+    } else if (prefix == int64_t{36}) {
       return let_ok(
         (p(decode_bulk_fast(buf, n, lstart)))(),
         [&]() -> AlVal {
@@ -1954,25 +2101,118 @@ template <typename M = AlVal>
   }
 }
 
-/// Join a newest-first chunk list into one buffer with a single copy.
+/// Join a newest-first chunk list into one buffer with a single copy (empty list returns "").
 // local
 [[nodiscard]] std::string join_chunks(std::vector<std::string> chunks) {
-  if (al_list_empty(al_tail(chunks))) {
+  if (al_list_empty(chunks)) {
+    return "";
+  } else if (al_list_empty(al_tail(chunks))) {
     return al_head(chunks);
   } else {
     return al_bytes_concat(al_reverse(chunks));
   }
 }
 
+/// Construct an initial RespScan awaiting one root RESP frame at nesting depth 0.
+[[nodiscard]] RespScan resp_scan_init() {
+  return make_respscan(
+    int64_t{0},
+    int64_t{1},
+    int64_t{0},
+    al_list(int64_t{1}),
+    int64_t{0},
+    nullptr,
+    int64_t{0},
+    nullptr,
+    int64_t{0}
+  );
+}
+
 /// Construct a terminal RespScan signaling resp-fill to join once and run resp-decode-at.
 // local
 [[nodiscard]] RespScan resp_scan_done() {
-  return make_respscan(int64_t{1}, int64_t{0}, int64_t{0}, nullptr, int64_t{0}, nullptr);
+  return make_respscan(
+    int64_t{1},
+    int64_t{0},
+    int64_t{0},
+    nullptr,
+    int64_t{0},
+    nullptr,
+    int64_t{0},
+    nullptr,
+    int64_t{0}
+  );
 }
 
-/// Advance RespScan over one complete CRLF-terminated header line s[lo..hi).
+/// Pop completed 0-count frames from stack, decrementing depth for each exited aggregate level.
 // local
-[[nodiscard]] RespScan resp_scan_line_range(std::string s, int64_t lo, int64_t hi, int64_t rem) {
+[[nodiscard]] RespScan resp_scan_unwind(int64_t rem, int64_t depth, std::vector<int64_t> stk) {
+  if (al_list_empty(stk)) {
+    return resp_scan_done();
+  } else if (al_head(stk) <= int64_t{0}) {
+    if (al_list_empty(al_tail(stk))) {
+      return resp_scan_done();
+    } else {
+      return resp_scan_unwind(rem, al_fx_sub(depth, int64_t{1}), al_tail(stk));
+    }
+  } else {
+    return make_respscan(
+      int64_t{0},
+      rem,
+      depth,
+      stk,
+      int64_t{0},
+      nullptr,
+      int64_t{0},
+      nullptr,
+      int64_t{0}
+    );
+  }
+}
+
+/// Complete one leaf or bulk RESP value on top of stack and unwind finished aggregates.
+// local
+[[nodiscard]] RespScan resp_scan_finish_item(int64_t rem, int64_t depth, std::vector<int64_t> stk) {
+  const auto rem1 = al_fx_sub(rem, int64_t{1});
+  if ((rem1 <= int64_t{0}) || al_list_empty(stk)) {
+    return resp_scan_done();
+  } else {
+    return resp_scan_unwind(
+      rem1,
+      depth,
+      al_cons(al_fx_sub(al_head(stk), int64_t{1}), al_tail(stk))
+    );
+  }
+}
+
+/// Enter a nested aggregate frame expecting child-cnt items, failing fast if depth > 64 or rem exceeds cap.
+// local
+[[nodiscard]] RespScan resp_scan_open_agg(int64_t rem, int64_t depth, std::vector<int64_t> stk, int64_t child_cnt) {
+  const auto depth1 = al_fx_add(depth, int64_t{1});
+  const auto rem1 = al_fx_add(al_fx_sub(rem, int64_t{1}), child_cnt);
+  if ((depth1 > int64_t{64}) ||
+    (rem1 <= int64_t{0}) ||
+    (rem1 > int64_t{16842768}) ||
+    al_list_empty(stk)) {
+    return resp_scan_done();
+  } else {
+    return make_respscan(
+      int64_t{0},
+      rem1,
+      depth1,
+      al_cons(child_cnt, al_cons(al_fx_sub(al_head(stk), int64_t{1}), al_tail(stk))),
+      int64_t{0},
+      nullptr,
+      int64_t{0},
+      nullptr,
+      int64_t{0}
+    );
+  }
+}
+
+/// Advance RespScan over one complete CRLF-terminated header line s[lo..hi), validating all scalar leaf grammars.
+// local
+[[nodiscard]] RespScan resp_scan_line_range(std::string s, int64_t lo, int64_t hi, int64_t rem, int64_t depth, std::vector<int64_t> stk) {
   if (lo >= hi) {
     return resp_scan_done();
   } else {
@@ -1985,22 +2225,22 @@ template <typename M = AlVal>
       }
       if (false) {
         if ((prefix == int64_t{36}) && (blen == int64_t{-1})) {
-          const auto rem1 = al_fx_sub(rem, int64_t{1});
-          if (rem1 <= int64_t{0}) {
-            return resp_scan_done();
-          } else {
-            return make_respscan(int64_t{0}, rem1, int64_t{0}, nullptr, int64_t{0}, nullptr);
-          }
-        } else if ((blen < int64_t{0}) || (blen > int64_t{16777216})) {
+          return resp_scan_finish_item(rem, depth, stk);
+        } else if ((blen < int64_t{0}) ||
+          (blen > int64_t{16777216}) ||
+          ((prefix == int64_t{61}) && (blen < int64_t{4}))) {
           return resp_scan_done();
         } else {
           return make_respscan(
             int64_t{0},
             rem,
+            depth,
+            stk,
             al_fx_add(blen, int64_t{2}),
             nullptr,
             int64_t{0},
-            nullptr
+            nullptr,
+            ((prefix == int64_t{61}) ? int64_t{4} : int64_t{0})
           );
         }
       }
@@ -2011,22 +2251,12 @@ template <typename M = AlVal>
         return resp_scan_done();
       }
       if (false) {
-        if ((prefix == int64_t{42}) && (cnt == int64_t{-1})) {
-          const auto rem1 = al_fx_sub(rem, int64_t{1});
-          if (rem1 <= int64_t{0}) {
-            return resp_scan_done();
-          } else {
-            return make_respscan(int64_t{0}, rem1, int64_t{0}, nullptr, int64_t{0}, nullptr);
-          }
+        if (((prefix == int64_t{42}) && (cnt == int64_t{-1})) || (cnt == int64_t{0})) {
+          return resp_scan_finish_item(rem, depth, stk);
         } else if ((cnt < int64_t{0}) || (cnt > int64_t{65536})) {
           return resp_scan_done();
         } else {
-          const auto rem1 = al_fx_add(al_fx_sub(rem, int64_t{1}), cnt);
-          if ((rem1 <= int64_t{0}) || (rem1 > int64_t{16842768})) {
-            return resp_scan_done();
-          } else {
-            return make_respscan(int64_t{0}, rem1, int64_t{0}, nullptr, int64_t{0}, nullptr);
-          }
+          return resp_scan_open_agg(rem, depth, stk, cnt);
         }
       }
       return {};
@@ -2038,28 +2268,53 @@ template <typename M = AlVal>
       if (false) {
         if ((cnt < int64_t{0}) || (cnt > int64_t{65536})) {
           return resp_scan_done();
+        } else if ((prefix == int64_t{37}) && (cnt == int64_t{0})) {
+          return resp_scan_finish_item(rem, depth, stk);
         } else {
-          const auto rem1 = al_fx_add(al_if((prefix == int64_t{37}), [&]() { return al_fx_sub(rem, int64_t{1}); }, [&]() { return rem; }), al_shl(cnt, int64_t{1}));
-          if ((rem1 <= int64_t{0}) || (rem1 > int64_t{16842768})) {
-            return resp_scan_done();
-          } else {
-            return make_respscan(int64_t{0}, rem1, int64_t{0}, nullptr, int64_t{0}, nullptr);
-          }
+          return resp_scan_open_agg(
+            rem,
+            depth,
+            stk,
+            al_if((prefix == int64_t{37}), [&]() { return al_shl(cnt, int64_t{1}); }, [&]() { return al_fx_add(al_shl(cnt, int64_t{1}), int64_t{1}); })
+          );
         }
       }
       return {};
-    } else if ((prefix == int64_t{43}) ||
-      (prefix == int64_t{45}) ||
-      (prefix == int64_t{58}) ||
-      (prefix == int64_t{95}) ||
-      (prefix == int64_t{35}) ||
-      (prefix == int64_t{44}) ||
-      (prefix == int64_t{40})) {
-      const auto rem1 = al_fx_sub(rem, int64_t{1});
-      if (rem1 <= int64_t{0}) {
+    } else if ((prefix == int64_t{43}) || (prefix == int64_t{45})) {
+      return resp_scan_finish_item(rem, depth, stk);
+    } else if (prefix == int64_t{58}) {
+      (void)(parse_strict_int_range(s, lstart, hi));
+      if (false) {
         return resp_scan_done();
+      }
+      if (false) {
+        return resp_scan_finish_item(rem, depth, stk);
+      }
+      return {};
+    } else if (prefix == int64_t{95}) {
+      if (hi == lstart) {
+        return resp_scan_finish_item(rem, depth, stk);
       } else {
-        return make_respscan(int64_t{0}, rem1, int64_t{0}, nullptr, int64_t{0}, nullptr);
+        return resp_scan_done();
+      }
+    } else if (prefix == int64_t{35}) {
+      if ((al_fx_sub(hi, lstart) == int64_t{1}) &&
+        ((al_at(s, lstart) == int64_t{116}) || (al_at(s, lstart) == int64_t{102}))) {
+        return resp_scan_finish_item(rem, depth, stk);
+      } else {
+        return resp_scan_done();
+      }
+    } else if (prefix == int64_t{44}) {
+      if (valid_resp_double_range(s, lstart, hi)) {
+        return resp_scan_finish_item(rem, depth, stk);
+      } else {
+        return resp_scan_done();
+      }
+    } else if (prefix == int64_t{40}) {
+      if (valid_bignum_range(s, lstart, hi)) {
+        return resp_scan_finish_item(rem, depth, stk);
+      } else {
+        return resp_scan_done();
       }
     } else {
       return resp_scan_done();
@@ -2067,87 +2322,111 @@ template <typename M = AlVal>
   }
 }
 
-/// Incrementally scan newly arrived chunk[pos..n) in O(|chunk|), skipping bulk payloads in O(1).
-// local
+/// Incrementally scan newly arrived chunk[pos..n) in O(|chunk|), skipping bulk payloads in O(1)
+/// while failing fast on >64 KiB header lines, bare CR/LF, corrupt bulk trailers, malformed leaves,
+/// verbatim errors, and depth > 64.
 [[nodiscard]] RespScan resp_scan_chunk(RespScan sc, std::string chunk, int64_t pos, int64_t n) {
   if ((!(sc.status == int64_t{0})) || (pos >= n)) {
     return sc;
   } else if (sc.skip > int64_t{0}) {
     const auto avail = al_fx_sub(n, pos);
     const auto sk = sc.skip;
-    if (avail < sk) {
-      return respscan_with_skip(sc, al_fx_sub(sk, avail));
-    } else {
-      const auto rem1 = al_fx_sub(sc.rem, int64_t{1});
-      if (rem1 <= int64_t{0}) {
-        return resp_scan_done();
-      } else {
+    if (sk > int64_t{2}) {
+      const auto body_rem = al_fx_sub(sk, int64_t{2});
+      const auto k = al_if((avail < body_rem), [&]() { return avail; }, [&]() { return body_rem; });
+      const auto vp = sc.verb_pos;
+      const auto sc1 = respscan_with_skip(sc, al_fx_sub(sk, k));
+      const auto sc2 = [&]() -> AlVal {
+        if (vp <= int64_t{0}) {
+          return sc1;
+        } else if (k < vp) {
+          return respscan_with_verb_pos(sc1, al_fx_sub(vp, k));
+        } else if (al_at(chunk, al_fx_add(pos, al_fx_sub(vp, int64_t{1}))) == int64_t{58}) {
+          return respscan_with_verb_pos(sc1, int64_t{0});
+        } else {
+          return respscan_with_verb_pos(sc1, int64_t{-1});
+        }
+      }();
+      return resp_scan_chunk(sc2, chunk, al_fx_add(pos, k), n);
+    } else if (sk == int64_t{2}) {
+      if (al_at(chunk, pos) == int64_t{13}) {
         return resp_scan_chunk(
-          make_respscan(int64_t{0}, rem1, int64_t{0}, nullptr, int64_t{0}, nullptr),
+          respscan_with_skip(sc, int64_t{1}),
           chunk,
-          al_fx_add(pos, sk),
+          al_fx_add(pos, int64_t{1}),
           n
         );
+      } else {
+        return resp_scan_done();
+      }
+    } else {
+      if ((al_at(chunk, pos) == int64_t{10}) && (sc.verb_pos >= int64_t{0})) {
+        return resp_scan_chunk(
+          resp_scan_finish_item(sc.rem, sc.depth, sc.stack),
+          chunk,
+          al_fx_add(pos, int64_t{1}),
+          n
+        );
+      } else {
+        return resp_scan_done();
       }
     }
-  } else if (al_truthy(sc.prev_cr) && (al_at(chunk, pos) == int64_t{10})) {
-    const auto raw = join_chunks(sc.line_chunks);
-    const auto rlen = al_len(raw);
-    const auto sc1 = resp_scan_line_range(
-      raw,
-      int64_t{0},
-      al_if((rlen > int64_t{0}), [&]() { return al_fx_sub(rlen, int64_t{1}); }, [&]() { return int64_t{0}; }),
-      sc.rem
-    );
-    return resp_scan_chunk(sc1, chunk, al_fx_add(pos, int64_t{1}), n);
+  } else if (al_truthy(sc.prev_cr)) {
+    if (al_at(chunk, pos) == int64_t{10}) {
+      const auto raw = join_chunks(sc.line_chunks);
+      const auto rlen = al_len(raw);
+      const auto sc1 = resp_scan_line_range(
+        raw,
+        int64_t{0},
+        al_if((rlen > int64_t{0}), [&]() { return al_fx_sub(rlen, int64_t{1}); }, [&]() { return int64_t{0}; }),
+        sc.rem,
+        sc.depth,
+        sc.stack
+      );
+      return resp_scan_chunk(sc1, chunk, al_fx_add(pos, int64_t{1}), n);
+    } else {
+      return resp_scan_done();
+    }
   } else {
     const auto lf = al_bytes_find_byte(chunk, pos, int64_t{10});
     const auto lcs = sc.line_chunks;
     const auto llen = sc.line_len;
     if (lf < int64_t{0}) {
       const auto nl = al_fx_add(llen, al_fx_sub(n, pos));
-      if (nl > int64_t{65538}) {
+      const auto cr = al_bytes_find_byte(chunk, pos, int64_t{13});
+      const auto max_nl = ((cr == al_fx_sub(n, int64_t{1})) ? int64_t{65538} : int64_t{65537});
+      if ((nl > max_nl) ||
+        ((cr >= int64_t{0}) &&
+          ((cr < al_fx_sub(n, int64_t{1})) || ((llen == int64_t{0}) && (cr == pos))))) {
         return resp_scan_done();
       } else {
         const auto seg = al_if((pos == int64_t{0}), [&]() { return chunk; }, [&]() { return al_sub(chunk, pos, n); });
         return make_respscan(
           int64_t{0},
           sc.rem,
+          sc.depth,
+          sc.stack,
           int64_t{0},
           al_cons(seg, lcs),
           nl,
-          (al_at(chunk, al_fx_sub(n, int64_t{1})) == int64_t{13})
+          (cr == al_fx_sub(n, int64_t{1})),
+          int64_t{0}
         );
       }
-    } else if ((lf > pos) && (al_at(chunk, al_fx_sub(lf, int64_t{1})) == int64_t{13})) {
+    } else if ((lf > pos) &&
+      (bytes_find_byte_in(chunk, pos, lf, int64_t{13}) == al_fx_sub(lf, int64_t{1})) &&
+      (al_fx_add(llen, al_fx_sub(al_fx_sub(lf, int64_t{1}), pos)) <= int64_t{65537})) {
       const auto sc1 = [&]() -> AlVal {
         if (al_is_null(lcs)) {
-          return resp_scan_line_range(chunk, pos, al_fx_sub(lf, int64_t{1}), sc.rem);
+          return resp_scan_line_range(chunk, pos, al_fx_sub(lf, int64_t{1}), sc.rem, sc.depth, sc.stack);
         } else {
           const auto line = join_chunks(al_cons(al_sub(chunk, pos, al_fx_sub(lf, int64_t{1})), lcs));
-          return resp_scan_line_range(line, int64_t{0}, al_len(line), sc.rem);
+          return resp_scan_line_range(line, int64_t{0}, al_len(line), sc.rem, sc.depth, sc.stack);
         }
       }();
       return resp_scan_chunk(sc1, chunk, al_fx_add(lf, int64_t{1}), n);
     } else {
-      const auto nl = al_fx_add(llen, al_fx_sub(al_fx_add(lf, int64_t{1}), pos));
-      if (nl > int64_t{65538}) {
-        return resp_scan_done();
-      } else {
-        return resp_scan_chunk(
-          make_respscan(
-            int64_t{0},
-            sc.rem,
-            int64_t{0},
-            al_cons(al_sub(chunk, pos, al_fx_add(lf, int64_t{1})), lcs),
-            nl,
-            nullptr
-          ),
-          chunk,
-          al_fx_add(lf, int64_t{1}),
-          n
-        );
-      }
+      return resp_scan_done();
     }
   }
 }
@@ -2220,12 +2499,7 @@ template <typename M = AlVal>
         if (total >= int64_t{16842768}) {
           return err("limit: RESP frame buffer exceeded 16 MiB");
         } else {
-          const auto sc2 = resp_scan_chunk(
-            make_respscan(int64_t{0}, int64_t{1}, int64_t{0}, nullptr, int64_t{0}, nullptr),
-            joined,
-            int64_t{0},
-            total
-          );
+          const auto sc2 = resp_scan_chunk(resp_scan_init(), joined, int64_t{0}, total);
           return resp_fill_read(fd, std::vector<std::string>{joined}, total, sc2, deadline, true);
         }
       } else {
@@ -2253,12 +2527,7 @@ template <typename M = AlVal>
     if (err_incomplete_p(e)) {
       const auto rest = al_if((pos == int64_t{0}), [&]() { return buf; }, [&]() { return al_sub(buf, pos, al_len(buf)); });
       const auto rlen = al_len(rest);
-      const auto sc0 = resp_scan_chunk(
-        make_respscan(int64_t{0}, int64_t{1}, int64_t{0}, nullptr, int64_t{0}, nullptr),
-        rest,
-        int64_t{0},
-        rlen
-      );
+      const auto sc0 = resp_scan_chunk(resp_scan_init(), rest, int64_t{0}, rlen);
       return resp_fill(
         fd,
         al_if((rlen == int64_t{0}), [&]() { return nullptr; }, [&]() { return al_list(rest); }),
@@ -2879,30 +3148,6 @@ template <typename M = AlVal>
   return al_equal(a.actor, b.actor);
 }
 
-/// Return t iff pid p appears in xs.
-// local
-[[nodiscard]] bool pid_member_p(std::vector<AlPid<RedisPoolReply>> xs, AlPid<RedisPoolReply> p) {
-  if (al_list_empty(xs)) {
-    return false;
-  } else if (al_equal(al_head(xs), p)) {
-    return true;
-  } else {
-    return pid_member_p(al_tail(xs), p);
-  }
-}
-
-/// Remove every occurrence of pid p from xs.
-// local
-[[nodiscard]] std::vector<AlPid<RedisPoolReply>> pid_remove(std::vector<AlPid<RedisPoolReply>> xs, AlPid<RedisPoolReply> p, std::vector<AlPid<RedisPoolReply>> acc) {
-  if (al_list_empty(xs)) {
-    return al_reverse(acc);
-  } else if (al_equal(al_head(xs), p)) {
-    return pid_remove(al_tail(xs), p, acc);
-  } else {
-    return pid_remove(al_tail(xs), p, al_cons(al_head(xs), acc));
-  }
-}
-
 /// Find the lease holding conn, or nil when conn is not currently leased (stale or duplicate return).
 // local
 [[nodiscard]] std::optional<PoolLease> find_lease_conn(std::vector<PoolLease> ls, RedisConn conn) {
@@ -2939,39 +3184,134 @@ template <typename M = AlVal>
   }
 }
 
-/// Return t iff a waiter (reply, ref) is queued.
+/// Record waiter seq under wby-pid[reply][ref] in O(1).
 // local
-[[nodiscard]] bool waiter_member_p(std::vector<PoolWaiter> ws, AlPid<RedisPoolReply> reply, int64_t ref) {
-  if (al_list_empty(ws)) {
-    return false;
-  } else if ((al_head(ws).ref == ref) && al_equal(al_head(ws).reply, reply)) {
-    return true;
+[[nodiscard]] std::unordered_map<AlPid<RedisPoolReply>, std::unordered_map<int64_t, std::unordered_map<int64_t, bool>>> wby_pid_add(std::unordered_map<AlPid<RedisPoolReply>, std::unordered_map<int64_t, std::unordered_map<int64_t, bool>>> wbyp, AlPid<RedisPoolReply> reply, int64_t ref, int64_t seq) {
+  const auto rmap = al_map_get_or(wbyp, reply, AlMap{});
+  const auto smap = al_map_get_or(rmap, ref, AlMap{});
+  return al_put(wbyp, reply, al_put(rmap, ref, al_put(smap, seq, true)));
+}
+
+/// Remove a single served waiter seq from wby-pid[reply][ref] in O(1), pruning empty inner maps.
+// local
+[[nodiscard]] std::unordered_map<AlPid<RedisPoolReply>, std::unordered_map<int64_t, std::unordered_map<int64_t, bool>>> wby_pid_del_seq(std::unordered_map<AlPid<RedisPoolReply>, std::unordered_map<int64_t, std::unordered_map<int64_t, bool>>> wbyp, AlPid<RedisPoolReply> reply, int64_t ref, int64_t seq) {
+  if (!(al_has(wbyp, reply))) {
+    return wbyp;
   } else {
-    return waiter_member_p(al_tail(ws), reply, ref);
+    const auto rmap = al_get(wbyp, reply);
+    if (!(al_has(rmap, ref))) {
+      return wbyp;
+    } else {
+      const auto smap1 = al_del(al_get(rmap, ref), seq);
+      const auto rmap1 = al_if((al_len(smap1) == int64_t{0}), [&]() { return al_del(rmap, ref); }, [&]() { return al_put(rmap, ref, smap1); });
+      if (al_len(rmap1) == int64_t{0}) {
+        return al_del(wbyp, reply);
+      } else {
+        return al_put(wbyp, reply, rmap1);
+      }
+    }
   }
 }
 
-/// Remove the queued waiter (reply, ref), preserving queue order.
+/// Delete every seq in seqs from wlive, returning (values wlive1 removed-count).
 // local
-[[nodiscard]] std::vector<PoolWaiter> waiter_remove(std::vector<PoolWaiter> ws, AlPid<RedisPoolReply> reply, int64_t ref, std::vector<PoolWaiter> acc) {
-  if (al_list_empty(ws)) {
-    return al_reverse(acc);
-  } else if ((al_head(ws).ref == ref) && al_equal(al_head(ws).reply, reply)) {
-    return waiter_remove(al_tail(ws), reply, ref, acc);
+[[nodiscard]] std::tuple<std::unordered_map<int64_t, PoolWaiter>, int64_t> wlive_del_seqs(std::vector<int64_t> seqs, std::unordered_map<int64_t, PoolWaiter> wlive, int64_t removed) {
+  if (al_list_empty(seqs)) {
+    return std::make_tuple(wlive, removed);
   } else {
-    return waiter_remove(al_tail(ws), reply, ref, al_cons(al_head(ws), acc));
+    const auto s = al_head(seqs);
+    if (al_has(wlive, s)) {
+      return wlive_del_seqs(al_tail(seqs), al_del(wlive, s), al_fx_add(removed, int64_t{1}));
+    } else {
+      return wlive_del_seqs(al_tail(seqs), wlive, removed);
+    }
   }
 }
 
-/// Remove every queued waiter belonging to caller p (used when p exits).
+/// Delete every waiter seq owned by one caller (across all its refs in rmap) from wlive.
 // local
-[[nodiscard]] std::vector<PoolWaiter> waiters_without(std::vector<PoolWaiter> ws, AlPid<RedisPoolReply> p, std::vector<PoolWaiter> acc) {
-  if (al_list_empty(ws)) {
-    return al_reverse(acc);
-  } else if (al_equal(al_head(ws).reply, p)) {
-    return waiters_without(al_tail(ws), p, acc);
+[[nodiscard]] std::tuple<std::unordered_map<int64_t, PoolWaiter>, int64_t> wlive_del_rmap(std::vector<int64_t> refs, std::unordered_map<int64_t, std::unordered_map<int64_t, bool>> rmap, std::unordered_map<int64_t, PoolWaiter> wlive, int64_t removed) {
+  if (al_list_empty(refs)) {
+    return std::make_tuple(wlive, removed);
   } else {
-    return waiters_without(al_tail(ws), p, al_cons(al_head(ws), acc));
+    const auto smap = al_get(rmap, al_head(refs));
+    const auto [wlive1, rem1] = wlive_del_seqs(al_map_keys(smap), wlive, removed);
+    return wlive_del_rmap(al_tail(refs), rmap, wlive1, rem1);
+  }
+}
+
+/// Keep only seqs still present in wlive, preserving original list order.
+// local
+[[nodiscard]] std::vector<int64_t> filter_live_seqs(std::vector<int64_t> xs, std::unordered_map<int64_t, PoolWaiter> wlive, std::vector<int64_t> acc) {
+  if (al_list_empty(xs)) {
+    return al_reverse(acc);
+  } else if (al_has(wlive, al_head(xs))) {
+    return filter_live_seqs(al_tail(xs), wlive, al_cons(al_head(xs), acc));
+  } else {
+    return filter_live_seqs(al_tail(xs), wlive, acc);
+  }
+}
+
+/// Compact tombstoned seqs from waiters/waiters-out when empty (O(1)) or wdead > live + 64 (amortized O(1)).
+// local
+[[nodiscard]] std::tuple<std::vector<int64_t>, std::vector<int64_t>, int64_t> pool_maybe_compact(std::vector<int64_t> wb, std::vector<int64_t> wf, std::unordered_map<int64_t, PoolWaiter> wlive, int64_t wdead) {
+  const auto live = al_len(wlive);
+  if (live == int64_t{0}) {
+    return std::make_tuple({}, {}, int64_t{0});
+  } else if (wdead > al_fx_add(live, int64_t{64})) {
+    return std::make_tuple(filter_live_seqs(wb, wlive, {}), filter_live_seqs(wf, wlive, {}), int64_t{0});
+  } else {
+    return std::make_tuple(wb, wf, wdead);
+  }
+}
+
+/// Pop the oldest live waiter from (wb, wf), skipping tombstones in amortized O(1) FIFO order.
+// local
+[[nodiscard]] std::tuple<std::optional<std::pair<int64_t, PoolWaiter>>, std::vector<int64_t>, std::vector<int64_t>, int64_t> pool_pop_live(std::vector<int64_t> wb, std::vector<int64_t> wf, std::unordered_map<int64_t, PoolWaiter> wlive, int64_t wdead) {
+  if (!al_list_empty(wf)) {
+    const auto s = al_head(wf);
+    const auto wf1 = al_tail(wf);
+    if (al_has(wlive, s)) {
+      return std::make_tuple(al_cons(s, al_get(wlive, s)), wb, wf1, wdead);
+    } else {
+      return pool_pop_live(
+        wb,
+        wf1,
+        wlive,
+        al_if((wdead > int64_t{0}), [&]() { return al_fx_sub(wdead, int64_t{1}); }, [&]() { return int64_t{0}; })
+      );
+    }
+  } else if (!al_list_empty(wb)) {
+    return pool_pop_live({}, al_reverse(wb), wlive, wdead);
+  } else {
+    return std::make_tuple(std::nullopt, {}, {}, int64_t{0});
+  }
+}
+
+/// Monitor caller p once if not yet monitored and add delta (0=immediate lease, 1=queued waiter) to mons[p].
+// local
+// effects: !actors
+[[nodiscard]] std::unordered_map<AlPid<RedisPoolReply>, int64_t> mons_monitor_add(std::unordered_map<AlPid<RedisPoolReply>, int64_t> ms, AlPid<RedisPoolReply> p, int64_t delta) {
+  if (al_has(ms, p)) {
+    if (delta == int64_t{0}) {
+      return ms;
+    } else {
+      return al_put(ms, p, al_fx_add(al_map_get_or(ms, p, int64_t{0}), delta));
+    }
+  } else {
+    (void)(al_monitor(p));
+    return al_put(ms, p, delta);
+  }
+}
+
+/// Decrement caller p's queued-waiter count in mons by n (clamped >= 0, keeping monitor key until DOWN).
+// local
+[[nodiscard]] std::unordered_map<AlPid<RedisPoolReply>, int64_t> mons_dec(std::unordered_map<AlPid<RedisPoolReply>, int64_t> ms, AlPid<RedisPoolReply> p, int64_t n) {
+  const auto c = al_map_get_or(ms, p, int64_t{0});
+  if (c <= int64_t{0}) {
+    return ms;
+  } else {
+    return al_put(ms, p, al_if((c > n), [&]() { return al_fx_sub(c, n); }, [&]() { return int64_t{0}; }));
   }
 }
 
@@ -2989,40 +3329,81 @@ template <typename M = AlVal>
   }
 }
 
-/// Notify all queued checkout waiters (oldest first) of failure why.
+/// Notify all live queued checkout waiters in seqs (oldest first) of failure why and zero their mons counts.
 // local
 // effects: !actors
-[[nodiscard]] bool fail_waiters(std::vector<PoolWaiter> ws, std::string why) {
-  if (al_list_empty(ws)) {
-    return true;
+[[nodiscard]] std::unordered_map<AlPid<RedisPoolReply>, int64_t> fail_waiters(std::vector<int64_t> seqs, std::unordered_map<int64_t, PoolWaiter> wlive, std::string why, std::unordered_map<AlPid<RedisPoolReply>, int64_t> ms) {
+  if (al_list_empty(seqs)) {
+    return ms;
   } else {
-    const auto w = al_head(ws);
-    (void)(al_send(w.reply, RPoolConnReply{w.ref, err(why)}));
-    return fail_waiters(al_tail(ws), why);
+    const auto s = al_head(seqs);
+    if (!(al_has(wlive, s))) {
+      return fail_waiters(al_tail(seqs), wlive, why, ms);
+    } else {
+      const auto w = al_get(wlive, s);
+      const auto reply = w.reply;
+      (void)(al_send(reply, RPoolConnReply{w.ref, err(why)}));
+      return fail_waiters(
+        al_tail(seqs),
+        wlive,
+        why,
+        al_if((al_map_get_or(ms, reply, int64_t{0}) > int64_t{0}), [&]() { return al_put(ms, reply, int64_t{0}); }, [&]() { return ms; })
+      );
+    }
   }
 }
 
-/// Lease conn to waiter w and record the lease.
-// local
-// effects: !actors
-[[nodiscard]] PoolSt pool_grant(PoolSt st, PoolWaiter w, RedisConn conn) {
-  (void)(al_send(w.reply, RPoolConnReply{w.ref, ok(conn)}));
-  return poolst_with_leases(st, al_cons(make_poollease(w.reply, w.ref, conn), st.leases));
-}
-
 /// Return a healthy unleased conn to service: shut it down while stopping, hand it to the oldest
-/// waiter, or park it idle.
+/// live waiter in amortized O(1) FIFO order, or park it idle.
 // local
 // effects: !actors
 [[nodiscard]] PoolSt pool_release(PoolSt st, RedisConn conn) {
   if (al_truthy(st.stopping)) {
     (void)(shutdown_conn(conn));
     return poolst_with_open(st, al_fx_sub(st.open, int64_t{1}));
-  } else if (!al_is_null(st.waiters)) {
-    const auto rev = al_reverse(st.waiters);
-    return pool_grant(poolst_with_waiters(st, al_reverse(al_tail(rev))), al_head(rev), conn);
-  } else {
+  } else if (al_len(st.wlive) <= int64_t{0}) {
     return poolst_with_idle(st, al_cons(conn, st.idle));
+  } else {
+    const auto [hit, wb1, wf1, wd1] = pool_pop_live(st.waiters, st.waiters_out, st.wlive, st.wdead);
+    if (al_is_null(hit)) {
+      return make_poolst(
+        al_cons(conn, st.idle),
+        nullptr,
+        nullptr,
+        st.wseq,
+        int64_t{0},
+        st.wlive,
+        st.wby_pid,
+        st.leases,
+        st.open,
+        st.pending,
+        st.mons,
+        st.stopping
+      );
+    } else {
+      const auto seq = al_head(hit);
+      const auto w = al_tail(hit);
+      const auto reply = w.reply;
+      const auto ref_2 = w.ref;
+      const auto wlive1 = al_del(st.wlive, seq);
+      const auto wby1 = wby_pid_del_seq(st.wby_pid, reply, ref_2, seq);
+      (void)(al_send(reply, RPoolConnReply{ref_2, ok(conn)}));
+      const auto [wb2, wf2, wd2] = pool_maybe_compact(wb1, wf1, wlive1, wd1);
+      return make_poolst(
+        st.idle,
+        wb2,
+        wf2,
+        st.wseq,
+        wd2,
+        wlive1,
+        wby1,
+        al_cons(make_poollease(reply, ref_2, conn), st.leases),
+        st.open,
+        st.pending,
+        mons_dec(st.mons, reply, int64_t{1}),
+        st.stopping
+      );
+    }
   }
 }
 
@@ -3031,7 +3412,7 @@ template <typename M = AlVal>
 // local
 // effects: (!io !actors)
 [[nodiscard]] PoolSt pool_ensure_connects(PoolCfg cfg, PoolSt st, AlPid<RedisPoolMsg> pself) {
-  if ((!al_truthy(st.stopping)) && (st.pending < al_len(st.waiters)) && (st.open < cfg.size)) {
+  if ((!al_truthy(st.stopping)) && (st.pending < al_len(st.wlive)) && (st.open < cfg.size)) {
     const auto host = cfg.host;
     const auto port = cfg.port;
     const auto tmo = cfg.timeout_ms;
@@ -3051,18 +3432,6 @@ template <typename M = AlVal>
   }
 }
 
-/// Monitor caller p once so its leases and queued waiters are reclaimed if it exits.
-// local
-// effects: !actors
-[[nodiscard]] PoolSt pool_monitor(PoolSt st, AlPid<RedisPoolReply> p) {
-  if (pid_member_p(st.mons, p)) {
-    return st;
-  } else {
-    (void)(al_monitor(p));
-    return poolst_with_mons(st, al_cons(p, st.mons));
-  }
-}
-
 /// Snapshot pool accounting for redis-pool-stats.
 // local
 [[nodiscard]] RedisPoolStats pool_stats_of(PoolSt st) {
@@ -3070,27 +3439,60 @@ template <typename M = AlVal>
     al_len(st.idle),
     al_len(st.leases),
     st.open,
-    al_len(st.waiters),
+    al_len(st.wlive),
     st.pending,
     st.stopping
   );
 }
 
-/// Handle a checkout: refuse while stopping, lease an idle conn, or queue and connect lazily.
+/// Handle a checkout: refuse while stopping, lease an idle conn, or queue and connect lazily in O(1).
 // local
 // effects: (!io !actors)
 [[nodiscard]] PoolSt pool_on_checkout(PoolCfg cfg, PoolSt st, AlPid<RedisPoolMsg> pself, AlPid<RedisPoolReply> reply, int64_t ref) {
   if (al_truthy(st.stopping)) {
     (void)(al_send(reply, RPoolConnReply{ref, err("pool: stopped")}));
     return st;
+  } else if (!al_is_null(st.idle)) {
+    const auto ms1 = mons_monitor_add(st.mons, reply, int64_t{0});
+    const auto conn = al_head(st.idle);
+    (void)(al_send(reply, RPoolConnReply{ref, ok(conn)}));
+    return make_poolst(
+      al_tail(st.idle),
+      st.waiters,
+      st.waiters_out,
+      st.wseq,
+      st.wdead,
+      st.wlive,
+      st.wby_pid,
+      al_cons(make_poollease(reply, ref, conn), st.leases),
+      st.open,
+      st.pending,
+      ms1,
+      st.stopping
+    );
   } else {
-    const auto st1 = pool_monitor(st, reply);
-    const auto w = make_poolwaiter(reply, ref);
-    if (!al_is_null(st1.idle)) {
-      return pool_grant(poolst_with_idle(st1, al_tail(st1.idle)), w, al_head(st1.idle));
-    } else {
-      return pool_ensure_connects(cfg, poolst_with_waiters(st1, al_cons(w, st1.waiters)), pself);
-    }
+    const auto seq = st.wseq;
+    const auto wlive1 = al_put(st.wlive, seq, make_poolwaiter(reply, ref));
+    const auto wby1 = wby_pid_add(st.wby_pid, reply, ref, seq);
+    const auto ms1 = mons_monitor_add(st.mons, reply, int64_t{1});
+    return pool_ensure_connects(
+      cfg,
+      make_poolst(
+        nullptr,
+        al_cons(seq, st.waiters),
+        st.waiters_out,
+        al_fx_add(seq, int64_t{1}),
+        st.wdead,
+        wlive1,
+        wby1,
+        st.leases,
+        st.open,
+        st.pending,
+        ms1,
+        st.stopping
+      ),
+      pself
+    );
   }
 }
 
@@ -3106,8 +3508,24 @@ template <typename M = AlVal>
   if (false) {
     const auto st2 = poolst_with_open(st1, al_fx_sub(st1.open, int64_t{1}));
     if (al_is_null(st2.leases) && (st2.pending == int64_t{0})) {
-      (void)(fail_waiters(al_reverse(st2.waiters), al_cat("pool: reconnect failed: ", e)));
-      return poolst_with_waiters(st2, nullptr);
+      const auto why = al_cat("pool: reconnect failed: ", e);
+      const auto wl = st2.wlive;
+      const auto ms1 = fail_waiters(st2.waiters_out, wl, why, st2.mons);
+      const auto ms2 = fail_waiters(al_reverse(st2.waiters), wl, why, ms1);
+      return make_poolst(
+        st2.idle,
+        nullptr,
+        nullptr,
+        st2.wseq,
+        int64_t{0},
+        AlMap{},
+        AlMap{},
+        st2.leases,
+        st2.open,
+        st2.pending,
+        ms2,
+        st2.stopping
+      );
     } else {
       return st2;
     }
@@ -3115,37 +3533,101 @@ template <typename M = AlVal>
   return {};
 }
 
-/// Handle a caller exit notice: drop its waiters, shut down its leased conns, and refill capacity.
+/// Handle a caller exit notice: skip waiter maps in O(1) when caller has no queued waiters,
+/// lazily remove only p's queued waiters in O(waiters(p)) when wq > 0, shut down its leased
+/// conns, delete its monitor entry, and refill capacity.
 // local
 // effects: (!io !actors)
 [[nodiscard]] PoolSt pool_on_down(PoolCfg cfg, PoolSt st, AlPid<RedisPoolMsg> pself, AlPid<RedisPoolReply> p) {
   const auto reaped = reap_holder(st.leases, p, {}, int64_t{0});
-  const auto st1 = make_poolst(
-    st.idle,
-    waiters_without(st.waiters, p, {}),
-    al_head(reaped),
-    al_fx_sub(st.open, al_tail(reaped)),
-    st.pending,
-    pid_remove(st.mons, p, {}),
-    st.stopping
-  );
+  const auto wq = al_map_get_or(st.mons, p, int64_t{0});
+  const auto mons1 = al_del(st.mons, p);
+  const auto st1 = [&]() -> AlVal {
+    if ((wq == int64_t{0}) || (!(al_has(st.wby_pid, p)))) {
+      return make_poolst(
+        st.idle,
+        st.waiters,
+        st.waiters_out,
+        st.wseq,
+        st.wdead,
+        st.wlive,
+        st.wby_pid,
+        al_head(reaped),
+        al_fx_sub(st.open, al_tail(reaped)),
+        st.pending,
+        mons1,
+        st.stopping
+      );
+    } else {
+      const auto rmap = al_get(st.wby_pid, p);
+      const auto [wlive1, removed] = wlive_del_rmap(al_map_keys(rmap), rmap, st.wlive, int64_t{0});
+      const auto [wb1, wf1, wd1] = pool_maybe_compact(st.waiters, st.waiters_out, wlive1, al_fx_add(st.wdead, removed));
+      return make_poolst(
+        st.idle,
+        wb1,
+        wf1,
+        st.wseq,
+        wd1,
+        wlive1,
+        al_del(st.wby_pid, p),
+        al_head(reaped),
+        al_fx_sub(st.open, al_tail(reaped)),
+        st.pending,
+        mons1,
+        st.stopping
+      );
+    }
+  }();
   return pool_ensure_connects(cfg, st1, pself);
 }
 
-/// Handle a checkout cancel: dequeue the waiter, or reclaim a lease granted just before the cancel.
+/// Reclaim a lease granted to (reply, ref) just before a cancel arrived, if still active.
+// local
+// effects: !actors
+[[nodiscard]] PoolSt pool_cancel_lease(PoolSt st, AlPid<RedisPoolReply> reply, int64_t ref) {
+  const auto l = find_lease_ref(st.leases, reply, ref);
+  if (al_is_null(l)) {
+    return st;
+  } else {
+    return pool_release(poolst_with_leases(st, remove_lease_conn(st.leases, l.conn, {})), l.conn);
+  }
+}
+
+/// Handle a checkout cancel: lazily remove all matching (reply, ref) waiters in amortized O(1)
+/// with exact wlive/wby-pid/mons accounting, or reclaim a lease granted just before the cancel.
 // local
 // effects: !actors
 [[nodiscard]] PoolSt pool_on_cancel(PoolSt st, AlPid<RedisPoolReply> reply, int64_t ref) {
+  const auto wq = al_map_get_or(st.mons, reply, int64_t{0});
+  const auto wbyp = st.wby_pid;
   const auto st1 = [&]() -> AlVal {
-    if (waiter_member_p(st.waiters, reply, ref)) {
-      return poolst_with_waiters(st, waiter_remove(st.waiters, reply, ref, {}));
-    } else {
-      const auto l = find_lease_ref(st.leases, reply, ref);
-      if (al_is_null(l)) {
-        return st;
+    if ((wq > int64_t{0}) && al_has(wbyp, reply)) {
+      const auto rmap = al_get(wbyp, reply);
+      if (!(al_has(rmap, ref))) {
+        return pool_cancel_lease(st, reply, ref);
       } else {
-        return pool_release(poolst_with_leases(st, remove_lease_conn(st.leases, l.conn, {})), l.conn);
+        const auto smap = al_get(rmap, ref);
+        const auto [wlive1, removed] = wlive_del_seqs(al_map_keys(smap), st.wlive, int64_t{0});
+        const auto rmap1 = al_del(rmap, ref);
+        const auto wby1 = al_if((al_len(rmap1) == int64_t{0}), [&]() { return al_del(wbyp, reply); }, [&]() { return al_put(wbyp, reply, rmap1); });
+        const auto [wb1, wf1, wd1] = pool_maybe_compact(st.waiters, st.waiters_out, wlive1, al_fx_add(st.wdead, removed));
+        return make_poolst(
+          st.idle,
+          wb1,
+          wf1,
+          st.wseq,
+          wd1,
+          wlive1,
+          wby1,
+          st.leases,
+          st.open,
+          st.pending,
+          mons_dec(st.mons, reply, removed),
+          st.stopping
+        );
       }
+    } else {
+      return pool_cancel_lease(st, reply, ref);
     }
   }();
   (void)(al_send(reply, RPoolCancelAck{ref}));
@@ -3201,19 +3683,46 @@ template <typename M = AlVal>
     (void)(al_send(reply, RPoolStatsReply{ref_2, pool_stats_of(st)}));
     return st;
   }
+  if (const auto* xar_v = al_get_if<RPoolMonStats>(xar_msg)) {
+    const auto reply = xar_v->reply;
+    const auto ref_2 = xar_v->ref;
+    const auto target = xar_v->target;
+    const auto ms = st.mons;
+    (void)(al_send(reply, RPoolMonStatsReply{ref_2, al_len(ms), al_if(al_has(ms, target), [&]() { return al_get(ms, target); }, [&]() { return int64_t{-1}; })}));
+    return st;
+  }
+  if (const auto* xar_v = al_get_if<RPoolQStats>(xar_msg)) {
+    const auto reply = xar_v->reply;
+    const auto ref_2 = xar_v->ref;
+    (void)(al_send(reply, RPoolQStatsReply{ref_2, make_redispoolqstats(
+      al_len(st.wby_pid),
+      al_fx_add(al_len(st.waiters), al_len(st.waiters_out)),
+      st.wdead,
+      al_len(st.wlive),
+      al_len(st.mons)
+    )}));
+    return st;
+  }
   if (const auto* xar_v = al_get_if<RPoolStop>(xar_msg)) {
     const auto reply = xar_v->reply;
     const auto ref_2 = xar_v->ref;
     (void)(shutdown_conn_list(st.idle));
-    (void)(fail_waiters(al_reverse(st.waiters), "pool: stopped"));
+    const auto wl = st.wlive;
+    const auto ms1 = fail_waiters(st.waiters_out, wl, "pool: stopped", st.mons);
+    const auto ms2 = fail_waiters(al_reverse(st.waiters), wl, "pool: stopped", ms1);
     (void)(al_send(reply, RPoolStopReply{ref_2, true}));
     return make_poolst(
       nullptr,
       nullptr,
+      nullptr,
+      st.wseq,
+      int64_t{0},
+      AlMap{},
+      AlMap{},
       st.leases,
       al_fx_sub(st.open, al_len(st.idle)),
       st.pending,
-      st.mons,
+      ms2,
       true
     );
   }
@@ -3253,7 +3762,20 @@ template <typename M = AlVal>
     }
     if (false) {
       const auto cfg = make_poolcfg(host, port, timeout_ms, pool_size);
-      const auto st = make_poolst(conns, nullptr, nullptr, pool_size, int64_t{0}, nullptr, nullptr);
+      const auto st = make_poolst(
+        conns,
+        nullptr,
+        nullptr,
+        int64_t{0},
+        int64_t{0},
+        AlMap{},
+        AlMap{},
+        nullptr,
+        pool_size,
+        int64_t{0},
+        AlMap{},
+        nullptr
+      );
       const auto actor = al_spawn([=]() -> AlVal {
         return redis_pool_loop(cfg, st);
       }, nullptr);
@@ -3283,6 +3805,14 @@ template <typename M = AlVal>
         return true;
       }
       if (const auto* xar_v = al_get_if<RPoolStatsReply>(xar_m)) {
+        (void)xar_v;
+        return true;
+      }
+      if (const auto* xar_v = al_get_if<RPoolMonStatsReply>(xar_m)) {
+        (void)xar_v;
+        return true;
+      }
+      if (const auto* xar_v = al_get_if<RPoolQStatsReply>(xar_m)) {
         (void)xar_v;
         return true;
       }
@@ -3432,8 +3962,8 @@ template <typename M = AlVal>
     const auto ref_2 = fresh_ref();
     const auto me = al_self();
     (void)(al_send(pactor, RPoolCheckout{me, ref_2}));
-    [[maybe_unused]] const auto _x_xar_t18_tmp475 = await_rpool_conn(pactor, ref_2, int64_t{25}, timeout_ms);
-    if (al_is_null(_x_xar_t18_tmp475)) {
+    [[maybe_unused]] const auto _x_xar_t18_tmp562 = await_rpool_conn(pactor, ref_2, int64_t{25}, timeout_ms);
+    if (al_is_null(_x_xar_t18_tmp562)) {
       if (_x_acr_rt_pid_alive(pactor)) {
         (void)(al_send(pactor, RPoolCancel{me, ref_2}));
         (void)(await_rpool_cancel(pactor, ref_2, int64_t{25}, int64_t{5000}));
@@ -3445,7 +3975,7 @@ template <typename M = AlVal>
         return err("pool: stopped");
       }
     } else {
-      const auto res = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp475);
+      const auto res = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp562);
       return res;
     }
   }
@@ -3640,10 +4170,148 @@ template <typename M = AlVal>
   );
 }
 
+/// Await RPoolMonStatsReply matching ref from pactor up to rem ms, fast-failing if pactor exits.
+// local
+// effects: !actors
+[[nodiscard]] std::optional<std::pair<int64_t, int64_t>> await_rpool_mon_stats(AlPid<RedisPoolMsg> pactor, int64_t ref, int64_t slice, int64_t rem) {
+  const auto w = [&]() -> AlVal {
+    if (rem <= int64_t{0}) {
+      return int64_t{0};
+    } else if (rem < slice) {
+      return rem;
+    } else {
+      return slice;
+    }
+  }();
+  const auto got = [&]() -> AlVal {
+    const auto xar_msg = al_recv_timeout(w); // recv-match
+    if (al_is_null(xar_msg)) {
+      return nullptr;
+    } else {
+      const auto xar_m = al_at_c<1>(xar_msg);
+      if (const auto* xar_v = al_get_if<RPoolMonStatsReply>(xar_m)) {
+        const auto r = xar_v->ref;
+        const auto mc = xar_v->mon_count;
+        const auto tw = xar_v->target_waiters;
+        if (r == ref) {
+          return al_cons(mc, tw);
+        }
+      }
+      return nullptr;
+    }
+  }();
+  if (!al_is_null(got)) {
+    return got;
+  } else if (al_fx_sub(rem, w) <= int64_t{0}) {
+    return std::nullopt;
+  } else if (_x_acr_rt_pid_alive(pactor)) {
+    return await_rpool_mon_stats(
+      pactor,
+      ref,
+      al_if((slice < int64_t{250}), [&]() { return al_fx_mul(slice, int64_t{2}); }, [&]() { return int64_t{250}; }),
+      al_fx_sub(rem, w)
+    );
+  } else {
+    const auto xar_msg = al_recv_timeout(int64_t{0}); // recv-match
+    if (al_is_null(xar_msg)) {
+      return std::nullopt;
+    } else {
+      const auto xar_m = al_at_c<1>(xar_msg);
+      if (const auto* xar_v = al_get_if<RPoolMonStatsReply>(xar_m)) {
+        const auto r = xar_v->ref;
+        const auto mc = xar_v->mon_count;
+        const auto tw = xar_v->target_waiters;
+        if (r == ref) {
+          return al_cons(mc, tw);
+        }
+      }
+      return std::nullopt;
+    }
+  }
+}
+
 /// Query pool accounting, returning nil if the pool does not answer within 5 seconds.
 // effects: (!io !actors)
 [[nodiscard]] std::optional<RedisPoolStats> redis_pool_stats(RedisPool pool) {
   return pool_rpc(pool, rpoolstats, await_rpool_stats, int64_t{5000});
+}
+
+/// Await RPoolQStatsReply matching ref from pactor up to rem ms, fast-failing if pactor exits.
+// local
+// effects: !actors
+[[nodiscard]] std::optional<RedisPoolQStats> await_rpool_qstats(AlPid<RedisPoolMsg> pactor, int64_t ref, int64_t slice, int64_t rem) {
+  const auto w = [&]() -> AlVal {
+    if (rem <= int64_t{0}) {
+      return int64_t{0};
+    } else if (rem < slice) {
+      return rem;
+    } else {
+      return slice;
+    }
+  }();
+  const auto got = [&]() -> AlVal {
+    const auto xar_msg = al_recv_timeout(w); // recv-match
+    if (al_is_null(xar_msg)) {
+      return nullptr;
+    } else {
+      const auto xar_m = al_at_c<1>(xar_msg);
+      if (const auto* xar_v = al_get_if<RPoolQStatsReply>(xar_m)) {
+        const auto r = xar_v->ref;
+        const auto val = xar_v->stats;
+        if (r == ref) {
+          return val;
+        }
+      }
+      return nullptr;
+    }
+  }();
+  if (!al_is_null(got)) {
+    return got;
+  } else if (al_fx_sub(rem, w) <= int64_t{0}) {
+    return std::nullopt;
+  } else if (_x_acr_rt_pid_alive(pactor)) {
+    return await_rpool_qstats(
+      pactor,
+      ref,
+      al_if((slice < int64_t{250}), [&]() { return al_fx_mul(slice, int64_t{2}); }, [&]() { return int64_t{250}; }),
+      al_fx_sub(rem, w)
+    );
+  } else {
+    const auto xar_msg = al_recv_timeout(int64_t{0}); // recv-match
+    if (al_is_null(xar_msg)) {
+      return std::nullopt;
+    } else {
+      const auto xar_m = al_at_c<1>(xar_msg);
+      if (const auto* xar_v = al_get_if<RPoolQStatsReply>(xar_m)) {
+        const auto r = xar_v->ref;
+        const auto val = xar_v->stats;
+        if (r == ref) {
+          return val;
+        }
+      }
+      return std::nullopt;
+    }
+  }
+}
+
+/// Query pool monitor accounting as (cons total-monitored-pids target-queued-waiters-or-neg1).
+// effects: (!io !actors)
+[[nodiscard]] std::optional<std::pair<int64_t, int64_t>> redis_pool_mon_stats(RedisPool pool, AlPid<RedisPoolReply> target) {
+  const auto pactor = pool.actor;
+  if (!_x_acr_rt_pid_alive(pactor)) {
+    return std::nullopt;
+  } else {
+    (void)(drain_pool_replies());
+    const auto ref_2 = fresh_ref();
+    (void)(al_send(pactor, RPoolMonStats{al_self(), ref_2, target}));
+    return await_rpool_mon_stats(pactor, ref_2, int64_t{25}, int64_t{5000});
+  }
+}
+
+/// Query internal pool lazy-deletion queue and monitor bookkeeping, returning nil if pool is stopped.
+// effects: (!io !actors)
+[[nodiscard]] std::optional<RedisPoolQStats> redis_pool_qstats(RedisPool pool) {
+  return pool_rpc(pool, rpoolqstats, await_rpool_qstats, int64_t{5000});
 }
 
 /// Stop a Redis connection pool: reject new checkouts, fail queued waiters, shut down idle conns now,
