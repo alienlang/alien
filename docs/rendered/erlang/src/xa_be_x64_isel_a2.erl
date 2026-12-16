@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 74 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 82 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_be_x64_emit_loadx/8, xa_be_x64_emit_storex/7, xa_be_x64_emit_store_wb/6, xa_be_x64_csp_saves/2, xa_be_x64_pairs_max_raw/2, xa_be_x64_plan_max_raw/2, xa_be_x64_emit_csp_saves_cold/3, xa_be_x64_emit_csp_restores_cold/3, xa_be_x64_emit_in/3, xa_be_x64_emit_csp_saves_in/4, xa_be_x64_emit_csp_restores_in/4, xa_be_x64_lower_inst_op_c/19, xa_be_x64_try_fpx_alloca_call/7, xa_be_x64_try_fpx_scratch_call/7, xa_be_x64_emit_alloc_hdr/3, xa_be_x64_emit_alloc_const_fast/8, xa_be_x64_emit_alloc/11, xa_be_x64_emit_alloc_fill_post/10, xa_be_x64_emit_alloc_fill_wb/7, xa_be_x64_emit_fill_clo_env/4, xa_be_x64_stage_args_loop/8, xa_be_x64_stage_argv_loop/8, xa_be_x64_scrub_stage_slots/3, xa_be_x64_scrub_stage_slots_loop/4, xa_be_x64_emit_clo_new/8, xa_be_x64_split_call_args/10, xa_be_x64_store_extra_call_args/7, xa_be_x64_store_extra_call_args_loop/8, xa_be_x64_load_imm_call_args/6, xa_be_x64_emit_fixed_args_setup/8, xa_be_x64_mv_reg_for_idx/1, xa_be_x64_emit_recv_fill_nil_xlocs/3, xa_be_x64_mv_build_parcopy_123/4, xa_be_x64_mv_off_ok_p/1, xa_be_x64_fp_ret_count_ok_p/1, xa_be_x64_emit_recv_mv_extra_4plus/5, xa_be_x64_drop_first_n/2, xa_be_x64_emit_mv_gpr_recv_core/6, xa_be_x64_vname_live_p/3, xa_be_x64_split_recv_dsts/9, xa_be_x64_emit_recv_results/5, xa_be_x64_dsts_unused_p/2, xa_be_x64_mv_live_dsts/2, xa_be_x64_mv_post_clear/3, xa_be_x64_emit_recv_exact/5, xa_be_x64_emit_recv_exact_4plus/4, xa_be_x64_args_all_gpr_p/2, xa_be_x64_emit_call_clo/8, xa_be_x64_emit_wr_probe_br/10, xa_be_x64_emit_call_rt/8, xa_be_x64_count_c_args/4, xa_be_x64_emit_recv_c_ret/5, xa_be_x64_classify_c_args_loop/8, xa_be_x64_c_gpr_name/2, xa_be_x64_win64_gpr_id/1, xa_be_x64_c_fpr_name/1, xa_be_x64_store_c_stack_args/7, xa_be_x64_split_c_reg_args/6, xa_be_x64_win64_dup_var_floats/3, xa_be_x64_emit_c_reg_args/8, xa_be_x64_emit_call_ext_raw_td/9, xa_be_x64_emit_call_ext_td/9, xa_be_x64_emit_call_ext/8, xa_be_x64_emit_fminmax/8]).
+-export([xa_be_x64_emit_loadx/8, xa_be_x64_emit_storex/7, xa_be_x64_emit_store_wb/6, xa_be_x64_csp_saves/2, xa_be_x64_pairs_max_raw/2, xa_be_x64_plan_max_raw/2, xa_be_x64_emit_csp_saves_cold/3, xa_be_x64_emit_csp_restores_cold/3, xa_be_x64_emit_in/3, xa_be_x64_emit_csp_saves_in/4, xa_be_x64_emit_csp_restores_in/4, xa_be_x64_lower_inst_op_c/19, xa_be_x64_try_fpx_alloca_call/7, xa_be_x64_try_fpx_scratch_call/7, xa_be_x64_emit_alloc_hdr/3, xa_be_x64_mark_os_direct_allocs/1, xa_be_x64_emit_alloc_const_fast/8, xa_be_x64_emit_alloc/11, xa_be_x64_emit_alloc_fill_post/10, xa_be_x64_emit_alloc_fill_wb/7, xa_be_x64_emit_fill_clo_env/4, xa_be_x64_stage_args_loop/8, xa_be_x64_stage_argv_loop/8, xa_be_x64_scrub_stage_slots/3, xa_be_x64_scrub_stage_slots_loop/4, xa_be_x64_emit_clo_new/8, xa_be_x64_split_call_args/10, xa_be_x64_store_extra_call_args/7, xa_be_x64_store_extra_call_args_loop/8, xa_be_x64_load_imm_call_args/6, xa_be_x64_emit_fixed_args_setup/8, xa_be_x64_mv_reg_for_idx/1, xa_be_x64_emit_recv_fill_nil_xlocs/3, xa_be_x64_mv_build_parcopy_123/4, xa_be_x64_mv_off_ok_p/1, xa_be_x64_fp_ret_count_ok_p/1, xa_be_x64_emit_recv_mv_extra_4plus/5, xa_be_x64_drop_first_n/2, xa_be_x64_emit_mv_gpr_recv_core/6, xa_be_x64_vname_live_p/3, xa_be_x64_split_recv_dsts/9, xa_be_x64_emit_recv_results/5, xa_be_x64_dsts_unused_p/2, xa_be_x64_mv_live_dsts/2, xa_be_x64_mv_post_clear/3, xa_be_x64_emit_recv_exact/5, xa_be_x64_emit_recv_exact_4plus/4, xa_be_x64_args_all_gpr_p/2, xa_be_x64_emit_call_clo/8, xa_be_x64_emit_wr_probe_br/10, xa_be_x64_emit_call_rt/8, xa_be_x64_count_c_args/4, xa_be_x64_emit_recv_c_ret/5, xa_be_x64_classify_c_args_loop/8, xa_be_x64_c_gpr_name/2, xa_be_x64_win64_gpr_id/1, xa_be_x64_c_fpr_name/1, xa_be_x64_store_c_stack_args/7, xa_be_x64_split_c_reg_args/6, xa_be_x64_win64_dup_var_floats/3, xa_be_x64_emit_c_reg_args/8, xa_be_x64_emit_call_ext_raw_td/9, xa_be_x64_emit_call_ext_td/9, xa_be_x64_emit_call_ext/8, xa_be_x64_emit_fminmax/8]).
 
 %% Lower indexed `l.loadx` without forced zero-extension via `xa-be-x64-emit-loadx-ex`.
 xa_be_x64_emit_loadx(DstXloc, Args, Dty, LocMap, Vmap, Fr, DataMap, St) ->
@@ -668,6 +668,225 @@ xa_be_x64_emit_alloc_hdr(RDst, Hdr, St) ->
             xa_be_x64_emit([3, RDst, 0, 11], _Th2)
     end.
 
+%% True when `ins` is a non-batched constant-size `l.alloc` eligible for x86-64 `-Os` direct `call rt_alloc`.
+% local
+xa_be_x64_os_da_inst_p(Ins) ->
+    case (al_str(xa_air_inst_op(Ins)) =:= "l.alloc") of
+        true ->
+            begin
+                At = xa_air_inst_attrs(Ins),
+                Args = xa_air_inst_args(Ins),
+                case (not al_truthy(xa_be_x64_attr_flag_p(At, "alloc-batch-member"))) of
+                    true ->
+                        case al_null(xa_air_v_get_attr(At, "alloc-batch-total")) of
+                            true ->
+                                case (not al_truthy(xa_be_x64_attr_flag_p(At, "alloc-direct"))) of
+                                    true ->
+                                        case (is_list(Args) andalso Args =/= []) of
+                                            true ->
+                                                case al_pairp(al_cdr(Args)) of
+                                                    true ->
+                                                        case (xa_air_v_op_tag(al_nth(0, Args)) =:= 'imm-i') of
+                                                            true ->
+                                                                case (xa_air_v_op_tag(al_nth(1, Args)) =:= 'imm-i') of
+                                                                    true ->
+                                                                        begin
+                                                                            Sz = xa_air_v_op_arg1(al_nth(0, Args)),
+                                                                            case al_truthy(xa_be_x64_i32_fits(Sz)) of
+                                                                                true ->
+                                                                                    ((Sz > 0) andalso (Sz =< 536870912) andalso (al_mod(Sz, 8) =:= 0));
+                                                                                false -> nil
+                                                                            end
+                                                                        end;
+                                                                    false -> nil
+                                                                end;
+                                                            false -> nil
+                                                        end;
+                                                    false -> nil
+                                                end;
+                                            false -> nil
+                                        end;
+                                    false -> nil
+                                end;
+                            false -> nil
+                        end;
+                    false -> nil
+                end
+            end;
+        false -> nil
+    end.
+
+%% True when any successor in `ss` of block `b` (RPO number `rb`) forms an irreducible retreating edge.
+% local
+xa_be_x64_os_da_irred_s(Ss, B, Rb, Rn, Idom) ->
+    case (Ss =:= nil orelse Ss =:= []) of
+        true -> nil;
+        false -> case al_truthy(begin
+            Rs = maps:get(al_car(Ss), Rn, nil),
+            ((not (Rs =:= nil orelse Rs =:= [])) andalso
+                (Rs =< Rb) andalso
+                (not al_truthy(xa_air_v_dom_p(al_car(Ss), B, Idom))))
+        end) of
+            true -> true;
+            false -> xa_be_x64_os_da_irred_s(al_cdr(Ss), B, Rb, Rn, Idom)
+        end
+    end.
+
+%% True when any reachable block in `rpo` has a non-dominating retreating edge (irreducible cycle).
+% local
+xa_be_x64_os_da_irred_p(Rpo, Blks, Blkidx, Rn, Idom) ->
+    case (Rpo =:= nil orelse Rpo =:= []) of
+        true -> nil;
+        false -> case al_truthy(xa_be_x64_os_da_irred_s(
+            xa_air_opt_blk_succs_opt(al_at(Blks, al_car(Rpo)), Blkidx, nil),
+            al_car(Rpo),
+            maps:get(al_car(Rpo), Rn, nil),
+            Rn,
+            Idom
+        )) of
+            true -> true;
+            false -> xa_be_x64_os_da_irred_p(al_cdr(Rpo), Blks, Blkidx, Rn, Idom)
+        end
+    end.
+
+%% Insert all block indices `ks` into loop-membership map `acc`.
+% local
+xa_be_x64_os_da_union(Ks, Acc) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> Acc;
+        false -> xa_be_x64_os_da_union(al_cdr(Ks), al_put(Acc, al_car(Ks), true))
+    end.
+
+%% Compute the union of all natural loop bodies using a fresh visited map per header.
+% local
+xa_be_x64_os_da_loop_set(Hdrs, Hm, PredsM, Rn, Acc) ->
+    case (Hdrs =:= nil orelse Hdrs =:= []) of
+        true -> Acc;
+        false ->
+            Body = xa_air_opt_licm_body_wl(
+                maps:get(al_car(Hdrs), Hm, nil),
+                al_put(#{}, al_car(Hdrs), true),
+                PredsM,
+                Rn
+            ),
+            xa_be_x64_os_da_loop_set(al_cdr(Hdrs), Hm, PredsM, Rn, xa_be_x64_os_da_union(maps:keys(Body), Acc))
+    end.
+
+%% Stamp `"alloc-direct"` onto eligible `l.alloc` instructions in block vector `iv`; return `nil` if unchanged.
+% local
+% -spec xa_be_x64_os_da_rw_iv(any(), integer(), integer(), any(), any()) -> any().
+xa_be_x64_os_da_rw_iv(Iv, I, N, Acc, Chg) ->
+    case (I >= N) of
+        true ->
+            case al_truthy(Chg) of
+                true -> xa_air_list_to_vec(lists:reverse(Acc));
+                false -> nil
+            end;
+        false ->
+            Ins = al_at(Iv, I),
+            case al_truthy(xa_be_x64_os_da_inst_p(Ins)) of
+                true ->
+                    Ni = xa_air_mk_inst(
+                        xa_air_inst_dsts(Ins),
+                        xa_air_inst_op(Ins),
+                        xa_air_inst_args(Ins),
+                        xa_air_inst_facts(Ins),
+                        xa_air_inst_src(Ins),
+                        xa_air_opt_attrs_set(xa_air_inst_attrs(Ins), "alloc-direct", true)
+                    ),
+                    xa_be_x64_os_da_rw_iv(Iv, al_wrap((I + 1)), N, al_cons(Ni, Acc), true);
+                false -> xa_be_x64_os_da_rw_iv(Iv, al_wrap((I + 1)), N, al_cons(Ins, Acc), Chg)
+            end
+    end.
+
+%% Rewrite all non-loop blocks (absent from `lset`); return `nil` if no instruction changed.
+% local
+% -spec xa_be_x64_os_da_rw_blks(any(), integer(), integer(), any(), any(), any()) -> any().
+xa_be_x64_os_da_rw_blks(Blks, I, Nb, Lset, Acc, Chg) ->
+    case (I >= Nb) of
+        true ->
+            case al_truthy(Chg) of
+                true -> xa_air_list_to_vec(lists:reverse(Acc));
+                false -> nil
+            end;
+        false ->
+            Blk = al_at(Blks, I),
+            Iv = xa_air_blk_insts(Blk),
+            Niv = case maps:is_key(I, Lset) of
+                true -> nil;
+                false -> xa_be_x64_os_da_rw_iv(Iv, 0, al_len(Iv), nil, nil)
+            end,
+            Nblk = case (Niv =:= nil orelse Niv =:= []) of
+                true -> Blk;
+                false ->
+                    xa_air_mk_blk(
+                        xa_air_blk_id(Blk),
+                        xa_air_blk_name(Blk),
+                        xa_air_blk_params(Blk),
+                        Niv,
+                        xa_air_blk_term(Blk),
+                        xa_air_blk_attrs(Blk)
+                    )
+            end,
+            xa_be_x64_os_da_rw_blks(
+                Blks,
+                al_wrap((I + 1)),
+                Nb,
+                Lset,
+                al_cons(Nblk, Acc),
+                case Chg of
+                    AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                    _ ->
+                        (not (Niv =:= nil orelse Niv =:= []))
+                end
+            )
+    end.
+
+%% Mark non-loop, non-batched constant `l.alloc` instructions with `"alloc-direct"` under x86-64 `-Os`
+%% (bails on handlers, `h.case`, or irreducible cycles).
+xa_be_x64_mark_os_direct_allocs(Fn) ->
+    At = xa_air_fn_attrs(Fn),
+    Blocks = xa_air_fn_blocks(Fn),
+    Nb = case (is_tuple(Blocks) andalso element(1, Blocks) =:= al_vec) of
+        true -> al_len(Blocks);
+        false -> 0
+    end,
+    Blkidx = xa_air_fn_blkidx(Fn),
+    case ((Nb =< 0) orelse
+        (Blkidx =:= nil orelse Blkidx =:= []) orelse
+        (not al_truthy(xa_air_v_has_attr_p(At, "opt-size"))) orelse
+        al_truthy(xa_air_v_has_attr_p(At, "isr"))) of
+        true -> Fn;
+        false ->
+            Lset = case (not al_truthy(xa_air_opt_licm_has_retreat_p(Blocks, 0, Nb, Blkidx))) of
+                true -> #{};
+                false ->
+                    case (al_truthy(xa_air_opt_has_handler_p(Blocks, 0, Nb)) orelse
+                        al_truthy(xa_air_opt_rpo_has_hcase_p(xa_air_opt_licm_iota(0, Nb, nil), Blocks))) of
+                        true -> nil;
+                        false ->
+                            Pri = xa_air_opt_blks_pri(Blocks, Blkidx),
+                            Rpo = al_nth(1, Pri),
+                            Idom = al_nth(2, Pri),
+                            Rn = xa_air_opt_build_rpo_num(Rpo, 0, #{}),
+                            Hm = xa_air_opt_licm_backedges(Rpo, Blocks, Blkidx, Idom, #{}),
+                            case al_truthy(xa_be_x64_os_da_irred_p(Rpo, Blocks, Blkidx, Rn, Idom)) of
+                                true -> nil;
+                                false -> xa_be_x64_os_da_loop_set(maps:keys(Hm), Hm, al_nth(0, Pri), Rn, #{})
+                            end
+                    end
+            end,
+            case (Lset =:= nil orelse Lset =:= []) of
+                true -> Fn;
+                false ->
+                    Nblks = xa_be_x64_os_da_rw_blks(Blocks, 0, Nb, Lset, nil, nil),
+                    case (Nblks =:= nil orelse Nblks =:= []) of
+                        true -> Fn;
+                        false -> xa_air_opt_rebuild_fn(Fn, Nblks)
+                    end
+            end
+    end.
+
 %% Emit fast bump-pointer allocation (r12/r13) for constant 8B-aligned sizes, supporting
 %% batched nursery checks (alloc-batch-total / alloc-batch-member) and cold rt_alloc fallback.
 xa_be_x64_emit_alloc_const_fast(DstXloc, N, Ntot, Hdr, BatchMemberP, Saves, Fr, St) ->
@@ -770,25 +989,34 @@ xa_be_x64_emit_alloc(DstXloc, Args, Attrs, FillP, Valtbl, LocMap, Vmap, Fr, Data
     end,
     case al_truthy(ConstFastP) of
         true ->
-            BatchMemberP = xa_be_x64_attr_flag_p(Attrs, "alloc-batch-member"),
-            BtH = xa_air_v_get_attr(Attrs, "alloc-batch-total"),
-            Ntot = case ((not (BtH =:= nil orelse BtH =:= [])) andalso
-                is_number(al_cdr(BtH)) andalso
-                (al_cdr(BtH) >= ImmEffSz) andalso
-                (al_cdr(BtH) =< 32768)) of
-                true -> al_cdr(BtH);
-                false -> ImmEffSz
-            end,
-            xa_be_x64_emit_alloc_const_fast(
-                DstXloc,
-                ImmEffSz,
-                Ntot,
-                xa_air_v_op_arg1(OpHdr),
-                BatchMemberP,
-                Saves,
-                Fr,
-                St
-            );
+            case al_truthy(xa_be_x64_attr_flag_p(Attrs, "alloc-direct")) of
+                true ->
+                    _Th1 = St,
+                    _Th2 = xa_be_x64_emit([4, 7, ImmEffSz], _Th1),
+                    _Th3 = xa_be_x64_emit([9, "rt_alloc"], _Th2),
+                    _Th4 = xa_be_x64_emit_alloc_hdr(0, xa_air_v_op_arg1(OpHdr), _Th3),
+                    xa_be_x64_store_gpr(DstXloc, 0, _Th4);
+                false ->
+                    BatchMemberP = xa_be_x64_attr_flag_p(Attrs, "alloc-batch-member"),
+                    BtH = xa_air_v_get_attr(Attrs, "alloc-batch-total"),
+                    Ntot = case ((not (BtH =:= nil orelse BtH =:= [])) andalso
+                        is_number(al_cdr(BtH)) andalso
+                        (al_cdr(BtH) >= ImmEffSz) andalso
+                        (al_cdr(BtH) =< 32768)) of
+                        true -> al_cdr(BtH);
+                        false -> ImmEffSz
+                    end,
+                    xa_be_x64_emit_alloc_const_fast(
+                        DstXloc,
+                        ImmEffSz,
+                        Ntot,
+                        xa_air_v_op_arg1(OpHdr),
+                        BatchMemberP,
+                        Saves,
+                        Fr,
+                        St
+                    )
+            end;
         false ->
             OpFill = case al_truthy(FillP) of
                 true -> al_nth(2, Args);
@@ -828,38 +1056,38 @@ xa_be_x64_emit_alloc(DstXloc, Args, Attrs, FillP, Valtbl, LocMap, Vmap, Fr, Data
                 false -> Tmp2
             end,
             St1 = begin
-                _Th1 = St0,
-                _Th2 = xa_be_x64_load_op_gpr(OpSz, 11, LocMap, Vmap, Fr, nil, DataMap, _Th1),
-                _Th3 = xa_be_x64_emit([3, 5, Tmp0, 11], _Th2),
-                _Th4 = xa_be_x64_load_op_gpr(OpHdr, 11, LocMap, Vmap, Fr, nil, DataMap, _Th3),
-                xa_be_x64_emit([3, 5, Tmp1, 11], _Th4)
+                _Th1_1 = St0,
+                _Th2_1 = xa_be_x64_load_op_gpr(OpSz, 11, LocMap, Vmap, Fr, nil, DataMap, _Th1_1),
+                _Th3_1 = xa_be_x64_emit([3, 5, Tmp0, 11], _Th2_1),
+                _Th4_1 = xa_be_x64_load_op_gpr(OpHdr, 11, LocMap, Vmap, Fr, nil, DataMap, _Th3_1),
+                xa_be_x64_emit([3, 5, Tmp1, 11], _Th4_1)
             end,
             St2a = case al_truthy(FillP) of
                 true ->
-                    _Th1_1 = St1,
-                    _Th2_1 = xa_be_x64_load_op_gpr(OpFill, 11, LocMap, Vmap, Fr, ValFillP, DataMap, _Th1_1),
-                    xa_be_x64_emit([3, 5, FillSlot, 11], _Th2_1);
+                    _Th1_2 = St1,
+                    _Th2_2 = xa_be_x64_load_op_gpr(OpFill, 11, LocMap, Vmap, Fr, ValFillP, DataMap, _Th1_2),
+                    xa_be_x64_emit([3, 5, FillSlot, 11], _Th2_2);
                 false -> St1
             end,
             St2 = begin
-                _Th1_2 = St2a,
-                _Th2_2 = xa_be_x64_emit([2, 0, 5, Tmp0], _Th1_2),
-                xa_be_x64_emit([2, 1, 5, Tmp1], _Th2_2)
+                _Th1_3 = St2a,
+                _Th2_3 = xa_be_x64_emit([2, 0, 5, Tmp0], _Th1_3),
+                xa_be_x64_emit([2, 1, 5, Tmp1], _Th2_3)
             end,
             St3 = case al_truthy(ImmOob) of
                 true -> xa_be_x64_emit([7, Lslow], St2);
                 false -> case al_truthy(SzImmP) of
-                    true -> _Th1_3 = St2,
-                    _Th2_3 = xa_be_x64_emit([4, 11, ImmEffSz], _Th1_3),
-                    _Th3_1 = xa_be_x64_emit([3, 5, Tmp0, 11], _Th2_3),
-                    xa_be_x64_emit([14, 11, 12, ImmEffSz], _Th3_1);
+                    true -> _Th1_4 = St2,
+                    _Th2_4 = xa_be_x64_emit([4, 11, ImmEffSz], _Th1_4),
+                    _Th3_2 = xa_be_x64_emit([3, 5, Tmp0, 11], _Th2_4),
+                    xa_be_x64_emit([14, 11, 12, ImmEffSz], _Th3_2);
                     false -> LnzR = xa_be_x64_new_lbl(".Laln0_", St2),
                     Lnz = al_car(LnzR),
-                    _Th1_4 = al_cdr(LnzR),
-                    _Th2_4 = xa_be_x64_emit([10, 0, 536870912], _Th1_4),
-                    _Th3_2 = xa_be_x64_emit([5, "a", Lslow], _Th2_4),
-                    _Th4_1 = xa_be_x64_emit([10, 0, 0], _Th3_2),
-                    _Th5 = xa_be_x64_emit([5, "g", Lnz], _Th4_1),
+                    _Th1_5 = al_cdr(LnzR),
+                    _Th2_5 = xa_be_x64_emit([10, 0, 536870912], _Th1_5),
+                    _Th3_3 = xa_be_x64_emit([5, "a", Lslow], _Th2_5),
+                    _Th4_2 = xa_be_x64_emit([10, 0, 0], _Th3_3),
+                    _Th5 = xa_be_x64_emit([5, "g", Lnz], _Th4_2),
                     _Th6 = xa_be_x64_emit([4, 0, 8], _Th5),
                     _Th7 = xa_be_x64_emit([0, Lnz], _Th6),
                     _Th8 = xa_be_x64_emit([11, 0, 7], _Th7),
@@ -872,19 +1100,19 @@ xa_be_x64_emit_alloc(DstXloc, Args, Attrs, FillP, Valtbl, LocMap, Vmap, Fr, Data
             St4 = case al_truthy(ImmOob) of
                 true -> St3;
                 false ->
-                    _Th1_5 = St3,
-                    _Th2_5 = xa_be_x64_emit([22, 11, 13], _Th1_5),
-                    _Th3_3 = xa_be_x64_emit([5, "a", Lslow], _Th2_5),
-                    _Th4_2 = xa_be_x64_emit([1, 0, 12], _Th3_3),
-                    _Th5_1 = xa_be_x64_emit([1, 12, 11], _Th4_2),
+                    _Th1_6 = St3,
+                    _Th2_6 = xa_be_x64_emit([22, 11, 13], _Th1_6),
+                    _Th3_4 = xa_be_x64_emit([5, "a", Lslow], _Th2_6),
+                    _Th4_3 = xa_be_x64_emit([1, 0, 12], _Th3_4),
+                    _Th5_1 = xa_be_x64_emit([1, 12, 11], _Th4_3),
                     xa_be_x64_emit([3, 0, 0, 1], _Th5_1)
             end,
             St5 = begin
-                _Th1_6 = St4,
-                _Th2_6 = xa_be_x64_emit_cold([0, Lslow], _Th1_6),
-                _Th3_4 = xa_be_x64_emit_csp_saves_cold(Saves, Fr, _Th2_6),
-                _Th4_3 = xa_be_x64_emit_cold([2, 7, 5, Tmp0], _Th3_4),
-                _Th5_2 = xa_be_x64_emit_cold([9, "rt_alloc"], _Th4_3),
+                _Th1_7 = St4,
+                _Th2_7 = xa_be_x64_emit_cold([0, Lslow], _Th1_7),
+                _Th3_5 = xa_be_x64_emit_csp_saves_cold(Saves, Fr, _Th2_7),
+                _Th4_4 = xa_be_x64_emit_cold([2, 7, 5, Tmp0], _Th3_5),
+                _Th5_2 = xa_be_x64_emit_cold([9, "rt_alloc"], _Th4_4),
                 _Th6_1 = xa_be_x64_emit_csp_restores_cold(Saves, Fr, _Th5_2),
                 _Th7_1 = xa_be_x64_emit_cold([2, 1, 5, Tmp1], _Th6_1),
                 _Th8_1 = xa_be_x64_emit_cold([3, 0, 0, 1], _Th7_1),
@@ -2685,6 +2913,13 @@ al_at(L, I) when is_list(L) ->
     Len = length(L),
     K = case I < 0 of true -> Len + I; false -> I end,
     lists:nth(K + 1, L).
+
+al_put(M, K, V) when is_map(M) -> maps:put(K, V, M);
+al_put({al_vec, L}, I, V) ->
+    Len = length(L),
+    K = case I < 0 of true -> Len + I; false -> I end,
+    {Prefix, [_ | Suffix]} = lists:split(K, L),
+    {al_vec, Prefix ++ [V | Suffix]}.
 
 al_len(nil) -> 0;
 al_len({al_vec, L}) -> length(L);

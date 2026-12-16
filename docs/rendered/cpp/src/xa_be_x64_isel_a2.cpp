@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 74 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 82 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -166,6 +166,8 @@ struct AlPair {
   operator std::pair<A, B>() const { return {static_cast<A>(head), static_cast<B>(tail)}; }
 };
 
+using AlMap = std::unordered_map<AlVal, AlVal>;
+
 inline AlSym al_sym(std::string s) { return AlSym{std::move(s)}; }
 template <typename... Args> inline AlVal sexp(Args&&...) { return {}; }
 template <typename T> using al_list_decay_t = std::conditional_t<std::is_same_v<std::decay_t<T>, const char*>, std::string, std::decay_t<T>>;
@@ -308,6 +310,12 @@ template <typename T> inline bool al_is_pair(const T& x) {
   else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_pair(*x);
   else { (void)x; return false; }
 }
+template <typename T> inline bool al_is_vec(const T& x) {
+  using D = std::decay_t<T>;
+  if constexpr (requires { x.size(); x.data(); } && !std::is_same_v<D, std::string>) { (void)x; return true; }
+  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_vec(*x);
+  else { (void)x; return false; }
+}
 template <typename T> inline bool al_is_int(const T& x) {
   using D = std::decay_t<T>;
   if constexpr (std::is_integral_v<D> && !std::is_same_v<D, bool>) { (void)x; return true; }
@@ -361,6 +369,7 @@ template <std::size_t I, typename C> inline auto al_at_c(const C& c) {
   } else { return al_at(c, static_cast<int64_t>(I)); }
 }
 template <typename C, typename I> inline auto al_nth(const C& c, const I& i) { return al_at(c, i); }
+template <typename C, typename I> inline auto al_vec_ref(const C& c, const I& i) { return al_at(c, i); }
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
   if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());
@@ -390,6 +399,36 @@ template <typename M, typename K> inline auto al_get(const M& m, const K& k) {
     if (const auto* mp = m.template try_as<std::unordered_map<AlVal, AlVal>>()) return al_get(*mp, k);
     return AlVal{};
   } else { (void)m; (void)k; return AlVal{}; }
+}
+template <typename M, typename K, typename V> inline auto al_put(const M& m, const K& k, const V& v) {
+  using DM = std::decay_t<M>;
+  if constexpr (requires { typename DM::key_type; typename DM::mapped_type; }) {
+    DM r = m; r[static_cast<typename DM::key_type>(k)] = static_cast<typename DM::mapped_type>(v); return r;
+  } else if constexpr (std::is_same_v<DM, AlVal>) {
+    if (const auto* mp = m.template try_as<std::unordered_map<AlVal, AlVal>>()) return al_put(*mp, k, v);
+    return AlMap{{AlVal(k), AlVal(v)}};
+  } else if constexpr (requires { m.size(); m[std::size_t{0}]; typename DM::value_type; } && !std::is_same_v<DM, std::string>) {
+    DM r = m; const int64_t idx = al_int(k);
+    if (idx >= 0 && idx < static_cast<int64_t>(r.size())) r[static_cast<std::size_t>(idx)] = static_cast<typename DM::value_type>(v);
+    return r;
+  } else { (void)m; (void)k; (void)v; return AlMap{}; }
+}
+template <typename M, typename K> inline bool al_has(const M& m, const K& k) {
+  using DM = std::decay_t<M>;
+  if constexpr (requires { typename DM::key_type; m.find(static_cast<typename DM::key_type>(k)); }) {
+    return m.find(static_cast<typename DM::key_type>(k)) != m.end();
+  } else if constexpr (std::is_same_v<DM, AlVal>) {
+    if (const auto* mp = m.template try_as<std::unordered_map<AlVal, AlVal>>()) return al_has(*mp, k);
+    return false;
+  } else { (void)m; (void)k; return false; }
+}
+template <typename M> inline auto al_map_keys(const M& m) {
+  using DM = std::decay_t<M>;
+  if constexpr (requires { typename DM::key_type; }) {
+    std::vector<typename DM::key_type> out; out.reserve(m.size());
+    for (const auto& kv : m) out.push_back(kv.first);
+    return out;
+  } else { (void)m; return std::vector<AlVal>{}; }
 }
 template <typename C> inline auto al_reverse(const C& xs) {
   using D = std::decay_t<C>;
@@ -1168,6 +1207,239 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
+/// True when `ins` is a non-batched constant-size `l.alloc` eligible for x86-64 `-Os` direct `call rt_alloc`.
+// local
+[[nodiscard]] AlVal xa_be_x64_os_da_inst_p(auto ins) {
+  return al_and(
+    al_equal(al_str(xa_air_inst_op(ins)), "l.alloc"),
+    [&]() -> AlVal {
+      return [&]() -> AlVal {
+        const auto at = xa_air_inst_attrs(ins);
+        const auto args = xa_air_inst_args(ins);
+        return al_and(
+          (!(al_truthy(xa_be_x64_attr_flag_p(at, "alloc-batch-member")))),
+          [&]() -> AlVal {
+            return al_and(
+              al_is_null(xa_air_v_get_attr(at, "alloc-batch-total")),
+              [&]() -> AlVal {
+                return al_and(
+                  (!(al_truthy(xa_be_x64_attr_flag_p(at, "alloc-direct")))),
+                  [&]() -> AlVal {
+                    return al_and(
+                      al_is_pair(args),
+                      [&]() -> AlVal {
+                        return al_and(
+                          al_is_pair(al_tail(args)),
+                          [&]() -> AlVal {
+                            return al_and(
+                              al_eq(xa_air_v_op_tag(al_nth(int64_t{0}, args)), al_sym("imm-i")),
+                              [&]() -> AlVal {
+                                return al_and(
+                                  al_eq(xa_air_v_op_tag(al_nth(int64_t{1}, args)), al_sym("imm-i")),
+                                  [&]() -> AlVal {
+                                    return [&]() -> AlVal {
+                                      const auto sz = xa_air_v_op_arg1(al_nth(int64_t{0}, args));
+                                      return al_and(
+                                        xa_be_x64_i32_fits(sz),
+                                        [&]() -> AlVal {
+                                          return ((sz > int64_t{0}) && (sz <= int64_t{536870912}) && (al_mod(sz, int64_t{8}) == int64_t{0}));
+                                        }
+                                      );
+                                    }();
+                                  }
+                                );
+                              }
+                            );
+                          }
+                        );
+                      }
+                    );
+                  }
+                );
+              }
+            );
+          }
+        );
+      }();
+    }
+  );
+}
+
+/// True when any successor in `ss` of block `b` (RPO number `rb`) forms an irreducible retreating edge.
+// local
+[[nodiscard]] AlVal xa_be_x64_os_da_irred_s(auto ss, auto b, auto rb, auto rn, auto idom) {
+  if (al_is_null(ss)) {
+    return nullptr;
+  } else if (al_truthy([&]() -> AlVal {
+    const auto rs = al_get(rn, al_head(ss));
+    return ((!al_is_null(rs)) && (rs <= rb) && (!(al_truthy(xa_air_v_dom_p(al_head(ss), b, idom)))));
+  }())) {
+    return true;
+  } else {
+    return xa_be_x64_os_da_irred_s(al_tail(ss), b, rb, rn, idom);
+  }
+}
+
+/// True when any reachable block in `rpo` has a non-dominating retreating edge (irreducible cycle).
+// local
+[[nodiscard]] AlVal xa_be_x64_os_da_irred_p(auto rpo, auto blks, auto blkidx, auto rn, auto idom) {
+  if (al_is_null(rpo)) {
+    return nullptr;
+  } else if (al_truthy(xa_be_x64_os_da_irred_s(
+    xa_air_opt_blk_succs_opt(al_vec_ref(blks, al_head(rpo)), blkidx, nullptr),
+    al_head(rpo),
+    al_get(rn, al_head(rpo)),
+    rn,
+    idom
+  ))) {
+    return true;
+  } else {
+    return xa_be_x64_os_da_irred_p(al_tail(rpo), blks, blkidx, rn, idom);
+  }
+}
+
+/// Insert all block indices `ks` into loop-membership map `acc`.
+// local
+[[nodiscard]] AlVal xa_be_x64_os_da_union(auto ks, auto acc) {
+  if (al_is_null(ks)) {
+    return acc;
+  } else {
+    return xa_be_x64_os_da_union(al_tail(ks), al_put(acc, al_head(ks), true));
+  }
+}
+
+/// Compute the union of all natural loop bodies using a fresh visited map per header.
+// local
+[[nodiscard]] AlVal xa_be_x64_os_da_loop_set(auto hdrs, auto hm, auto preds_m, auto rn, auto acc) {
+  if (al_is_null(hdrs)) {
+    return acc;
+  } else {
+    const auto body = xa_air_opt_licm_body_wl(
+      al_get(hm, al_head(hdrs)),
+      al_put(AlMap{}, al_head(hdrs), true),
+      preds_m,
+      rn
+    );
+    return xa_be_x64_os_da_loop_set(
+      al_tail(hdrs),
+      hm,
+      preds_m,
+      rn,
+      xa_be_x64_os_da_union(al_map_keys(body), acc)
+    );
+  }
+}
+
+/// Stamp `"alloc-direct"` onto eligible `l.alloc` instructions in block vector `iv`; return `nil` if unchanged.
+// local
+[[nodiscard]] AlVal xa_be_x64_os_da_rw_iv(auto iv, int64_t i, int64_t n, auto acc, auto chg) {
+  if (i >= n) {
+    if (al_truthy(chg)) {
+      return xa_air_list_to_vec(al_reverse(acc));
+    } else {
+      return nullptr;
+    }
+  } else {
+    const auto ins = al_vec_ref(iv, i);
+    if (al_truthy(xa_be_x64_os_da_inst_p(ins))) {
+      const auto ni = xa_air_mk_inst(
+        xa_air_inst_dsts(ins),
+        xa_air_inst_op(ins),
+        xa_air_inst_args(ins),
+        xa_air_inst_facts(ins),
+        xa_air_inst_src(ins),
+        xa_air_opt_attrs_set(xa_air_inst_attrs(ins), "alloc-direct", true)
+      );
+      return xa_be_x64_os_da_rw_iv(iv, al_fx_add(i, int64_t{1}), n, al_cons(ni, acc), true);
+    } else {
+      return xa_be_x64_os_da_rw_iv(iv, al_fx_add(i, int64_t{1}), n, al_cons(ins, acc), chg);
+    }
+  }
+}
+
+/// Rewrite all non-loop blocks (absent from `lset`); return `nil` if no instruction changed.
+// local
+[[nodiscard]] AlVal xa_be_x64_os_da_rw_blks(auto blks, int64_t i, int64_t nb, auto lset, auto acc, auto chg) {
+  if (i >= nb) {
+    if (al_truthy(chg)) {
+      return xa_air_list_to_vec(al_reverse(acc));
+    } else {
+      return nullptr;
+    }
+  } else {
+    const auto blk = al_vec_ref(blks, i);
+    const auto iv = xa_air_blk_insts(blk);
+    const auto niv = al_if(al_has(lset, i), [&]() { return nullptr; }, [&]() { return xa_be_x64_os_da_rw_iv(iv, int64_t{0}, al_len(iv), nullptr, nullptr); });
+    const auto nblk = [&]() -> AlVal {
+      if (al_is_null(niv)) {
+        return blk;
+      } else {
+        return xa_air_mk_blk(
+          xa_air_blk_id(blk),
+          xa_air_blk_name(blk),
+          xa_air_blk_params(blk),
+          niv,
+          xa_air_blk_term(blk),
+          xa_air_blk_attrs(blk)
+        );
+      }
+    }();
+    return xa_be_x64_os_da_rw_blks(
+      blks,
+      al_fx_add(i, int64_t{1}),
+      nb,
+      lset,
+      al_cons(nblk, acc),
+      al_or(chg, [&]() -> AlVal { return (!al_is_null(niv)); })
+    );
+  }
+}
+
+/// Mark non-loop, non-batched constant `l.alloc` instructions with `"alloc-direct"` under x86-64 `-Os`
+/// (bails on handlers, `h.case`, or irreducible cycles).
+[[nodiscard]] AlVal xa_be_x64_mark_os_direct_allocs(auto fn) {
+  const auto at = xa_air_fn_attrs(fn);
+  const auto blocks = xa_air_fn_blocks(fn);
+  const auto nb = (al_is_vec(blocks) ? al_len(blocks) : int64_t{0});
+  const auto blkidx = xa_air_fn_blkidx(fn);
+  if ((nb <= int64_t{0}) ||
+    al_is_null(blkidx) ||
+    (!(al_truthy(xa_air_v_has_attr_p(at, "opt-size")))) ||
+    al_truthy(xa_air_v_has_attr_p(at, "isr"))) {
+    return fn;
+  } else {
+    const auto lset = [&]() -> AlVal {
+      if (!(al_truthy(xa_air_opt_licm_has_retreat_p(blocks, int64_t{0}, nb, blkidx)))) {
+        return AlMap{};
+      } else if (al_truthy(xa_air_opt_has_handler_p(blocks, int64_t{0}, nb)) ||
+        al_truthy(xa_air_opt_rpo_has_hcase_p(xa_air_opt_licm_iota(int64_t{0}, nb, nullptr), blocks))) {
+        return nullptr;
+      } else {
+        const auto pri = xa_air_opt_blks_pri(blocks, blkidx);
+        const auto rpo = al_nth(int64_t{1}, pri);
+        const auto idom = al_nth(int64_t{2}, pri);
+        const auto rn = xa_air_opt_build_rpo_num(rpo, int64_t{0}, AlMap{});
+        const auto hm = xa_air_opt_licm_backedges(rpo, blocks, blkidx, idom, AlMap{});
+        if (al_truthy(xa_be_x64_os_da_irred_p(rpo, blocks, blkidx, rn, idom))) {
+          return nullptr;
+        } else {
+          return xa_be_x64_os_da_loop_set(al_map_keys(hm), hm, al_nth(int64_t{0}, pri), rn, AlMap{});
+        }
+      }
+    }();
+    if (al_is_null(lset)) {
+      return fn;
+    } else {
+      const auto nblks = xa_be_x64_os_da_rw_blks(blocks, int64_t{0}, nb, lset, nullptr, nullptr);
+      if (al_is_null(nblks)) {
+        return fn;
+      } else {
+        return xa_air_opt_rebuild_fn(fn, nblks);
+      }
+    }
+  }
+}
+
 /// Emit fast bump-pointer allocation (r12/r13) for constant 8B-aligned sizes, supporting
 /// batched nursery checks (alloc-batch-total / alloc-batch-member) and cold rt_alloc fallback.
 [[nodiscard]] AlVal xa_be_x64_emit_alloc_const_fast(auto dst_xloc, auto n, auto ntot, auto hdr, auto batch_member_p, auto saves, auto fr, auto st) {
@@ -1261,28 +1533,36 @@ template <typename C> inline auto al_reverse(const C& xs) {
     }
   );
   if (al_truthy(const_fast_p)) {
-    const auto batch_member_p = xa_be_x64_attr_flag_p(attrs, "alloc-batch-member");
-    const auto bt_h = xa_air_v_get_attr(attrs, "alloc-batch-total");
-    const auto ntot = [&]() -> AlVal {
-      if ((!al_is_null(bt_h)) &&
-        al_is_int(al_tail(bt_h)) &&
-        (al_tail(bt_h) >= imm_eff_sz) &&
-        (al_tail(bt_h) <= int64_t{32768})) {
-        return al_tail(bt_h);
-      } else {
-        return imm_eff_sz;
-      }
-    }();
-    return xa_be_x64_emit_alloc_const_fast(
-      dst_xloc,
-      imm_eff_sz,
-      ntot,
-      xa_air_v_op_arg1(op_hdr),
-      batch_member_p,
-      saves,
-      fr,
-      st
-    );
+    if (al_truthy(xa_be_x64_attr_flag_p(attrs, "alloc-direct"))) {
+      [[maybe_unused]] const auto _x_th_1 = st;
+      [[maybe_unused]] const auto _x_th_2 = xa_be_x64_emit(al_list(int64_t{4}, int64_t{7}, imm_eff_sz), _x_th_1);
+      [[maybe_unused]] const auto _x_th_3 = xa_be_x64_emit(al_list(int64_t{9}, "rt_alloc"), _x_th_2);
+      [[maybe_unused]] const auto _x_th_4 = xa_be_x64_emit_alloc_hdr(int64_t{0}, xa_air_v_op_arg1(op_hdr), _x_th_3);
+      return xa_be_x64_store_gpr(dst_xloc, int64_t{0}, _x_th_4);
+    } else {
+      const auto batch_member_p = xa_be_x64_attr_flag_p(attrs, "alloc-batch-member");
+      const auto bt_h = xa_air_v_get_attr(attrs, "alloc-batch-total");
+      const auto ntot = [&]() -> AlVal {
+        if ((!al_is_null(bt_h)) &&
+          al_is_int(al_tail(bt_h)) &&
+          (al_tail(bt_h) >= imm_eff_sz) &&
+          (al_tail(bt_h) <= int64_t{32768})) {
+          return al_tail(bt_h);
+        } else {
+          return imm_eff_sz;
+        }
+      }();
+      return xa_be_x64_emit_alloc_const_fast(
+        dst_xloc,
+        imm_eff_sz,
+        ntot,
+        xa_air_v_op_arg1(op_hdr),
+        batch_member_p,
+        saves,
+        fr,
+        st
+      );
+    }
   } else {
     const auto op_fill = al_if(al_truthy(fill_p), [&]() { return al_nth(int64_t{2}, args); }, [&]() { return nullptr; });
     const auto val_fill_p = al_and(

@@ -1738,7 +1738,19 @@ def xa_air_h2l_emit_shared_trap_blks(ents, st):
         return st
     else:
         e = head(ents)
-        return xa_air_h2l_emit_shared_trap_blks(tail(ents), xa_air_h2l_emit_trap_blk(head(tail(e)), head(e), tail(tail(e)), st))
+        kind = head(e)
+        return xa_air_h2l_emit_shared_trap_blks(tail(ents), (
+            st
+            if al_equal(kind, "no-i64")
+            else (
+                lambda tblk, rest:
+                    (
+                        xa_air_h2l_emit_trap_blk_param(tblk, kind, tail(rest), head(rest), st)
+                        if al_equal(kind, "i64")
+                        else xa_air_h2l_emit_trap_blk(tblk, kind, rest, st)
+                    )
+            )(head(tail(e)), tail(tail(e)))
+        ))
 
 # Root SSA name of a `var` operand through the refine/check substitution map, else nil.
 def xa_air_h2l_vs_root(op, subst):
@@ -3884,11 +3896,12 @@ def xa_air_h2l_fn_core(fn, fn_base, data_map):
         if (nth(1, finfo) is None)
         else xa_air_h2l_f64_elide_set(blocks, nb, valtbl, subst0, kmap1, conv0, bpm, finfo, nth(4, fsel))
     )
-    o2_p = (
-        al_bool((not al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(fn), "wasm-compact"))))
-        if al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(fn), "loop-opt"))
-        else None
+    fattrs = xa_air_fn_attrs(fn)
+    sz_p = al_or(
+        xa_air_v_has_attr_p(fattrs, "opt-size"),
+        lambda: xa_air_v_has_attr_p(fattrs, "wasm-compact")
     )
+    o2_p = (sym("size") if al_truthy(sz_p) else (True if al_truthy(xa_air_v_has_attr_p(fattrs, "loop-opt")) else None))
     uvals0 = (xa_air_h2l_reserve_params(fparams, valtbl) if al_truthy(nth(6, sr)) else None)
     st0a = xa_air_h2l_st_set_o2(
         xa_air_h2l_st_set_elidebox(
@@ -3910,7 +3923,8 @@ def xa_air_h2l_fn_core(fn, fn_base, data_map):
             xa_air_h2l_vs_with(tail(vsr), 7, xa_air_h2l_fuse_blocks(blocks, nb, blkidx, head(escan), tail(escan)))
         )
     )
-    st0b = (xa_air_h2l_st_set_traptype(st0v, sym("no-share")) if al_truthy(has_reg) else st0v)
+    st0b = (xa_air_h2l_st_set_traptype(st0v, sym("no-share")) if al_truthy(has_reg) else (xa_air_h2l_st_set_traptype(st0v, [cons("no-i64", None)]) if (al_truthy(xa_air_v_has_attr_p(fattrs, "tgt-wasm")) or
+        (not al_truthy(xa_air_h2l_multi_fix_chk_p(blocks, 0, nb, 0)))) else st0v))
     fpn = (
         None
         if al_num_eq(al_len(conv0), 0)

@@ -2999,7 +2999,8 @@ private func xaBeX64CompileFnLegalizedB(_ airLFn0: Any?, _ fnLblMap: Any?, _ dat
                 return nogcFns.merging([fn0Name: true]) { _, new in new }
             }
         }())
-        let rm = xaBeX64RaRematIpra(airLFn0, fastRaP, checkP, target, effNogc, ipraM, fnLblMap)
+        let airLFn0a = (fastRaP != nil ? airLFn0 : xaBeX64MarkOsDirectAllocs(airLFn0))
+        let rm = xaBeX64RaRematIpra(airLFn0a, fastRaP, checkP, target, effNogc, ipraM, fnLblMap)
         let airLFn = nth(0, rm)
         let mirRes = nth(1, rm)
         let mfn = nth(0, mirRes)

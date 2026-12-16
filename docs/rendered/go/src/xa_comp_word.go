@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 189 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 190 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1420,91 +1420,128 @@ func xaAirH2lWordEmitPush(args any, k any, kf any, float any, ksb any, dst any, 
 	xOp := nth(2, args)
 	uv := func() any { if alTruthy(float) { return xaAirH2lLookupUnboxedF64(xOp, st) }; return nil }()
 	u64v := func() any { if ((!alTruthy(float)) && (k == 8)) { return xaWordU64Lookup(xOp, st) }; return nil }()
-	src := xaAirH2lStSrc(st)
-	slow := xaAirH2lFreshBlk(st)
-	fail := alHead(slow)
-	join := xaAirH2lFreshBlk(alTail(slow))
-	xr := func() any { if (!(u64v == nil)) { return alCons(u64v, alTail(join)) }; return xaAirH2lWordPushVal(xOp, float, kf, fail, src, alTail(join)) }()
-	sbm := xaAirH2lEmitFresh(
-		"i64",
-		"l.tc.load",
-		[]any{[]any{alSym("imm-type"), "i64"}, []any{alSym("imm-sym"), "sandbox"}},
-		alTail(xr),
-	)
-	s0 := xaAirH2lGuard(
-		"l.ne",
-		[]any{[]any{alSym("var"), alHead(sbm)}, []any{alSym("imm-i"), 2}},
-		fail,
-		src,
-		alTail(sbm),
-	)
-	s1 := func() any { if alTruthy(ksb) { return s0 }; return xaAirH2lEmitSubtagGuard(sbOp, 208, fail, src, s0) }()
-	s3 := xaAirH2lWordOwnerGuard(sbOp, fail, src, s1)
-	nr := xaAirH2lEmitFresh(
-		"i64",
-		"l.load",
-		[]any{[]any{alSym("imm-type"), "i64"}, sbOp, []any{alSym("imm-i"), 3}},
-		s3,
-	)
-	capr := xaAirH2lEmitFresh(
-		"i64",
-		"l.load",
-		[]any{[]any{alSym("imm-type"), "i64"}, sbOp, []any{alSym("imm-i"), 11}},
-		alTail(nr),
-	)
-	endr := xaAirH2lEmitFresh(
-		"i64",
-		"l.add",
-		[]any{
-			[]any{alSym("var"), alHead(nr)},
-			[]any{alSym("imm-i"), func() any { if (k == 7) { return 8 }; return k }()},
-		},
-		alTail(capr),
-	)
-	s4 := xaAirH2lGuard(
-		"l.ule",
-		[]any{[]any{alSym("var"), alHead(endr)}, []any{alSym("var"), alHead(capr)}},
-		fail,
-		src,
-		alTail(endr),
-	)
-	rw := func() any {
-		if (!(u64v == nil)) {
-			return alCons([]any{alSym("var"), u64v}, s4)
-		} else {
-			return xaAirH2lWordPushRaw(
-				xOp,
-				func() any { if alTruthy(float) { return k }; return 0 }(),
-				alHead(xr),
-				s4,
-			)
-		}
-	}()
-	s5 := xaAirH2lWordPushStore(sbOp, []any{alSym("var"), alHead(nr)}, alHead(rw), k, alTail(rw))
-	n1 := xaAirH2lEmitFresh(
-		"i64",
-		"l.add",
-		[]any{[]any{alSym("var"), alHead(nr)}, []any{alSym("imm-i"), k}},
-		s5,
-	)
-	s6 := xaAirH2lEmitFacts(
-		nil,
-		"l.store",
-		[]any{
-			[]any{alSym("imm-type"), "i64"},
-			sbOp,
-			[]any{alSym("imm-i"), 3},
-			[]any{alSym("var"), alHead(n1)},
-		},
-		nil,
-		nil,
-		alTail(n1),
-	)
-	s7 := xaAirH2lCloseBlk(xaAirH2lJumpTerm(alHead(join), []any{xaAirVOpArg1(sbOp)}, src), s6)
-	s8 := xaAirH2lOpenBlk(fail, nil, []any{"cold"}, s7)
-	ret := xaAirH2lWordPushCold(args, uv, u64v, s8)
-	s9 := xaAirH2lCloseBlk(xaAirH2lJumpTerm(alHead(join), []any{alHead(ret)}, src), alTail(ret))
-	return xaAirH2lOpenBlk(alHead(join), []any{[]any{dst, "val", nil}}, nil, s9)
+	if alTruthy(xaAirH2lStSzP(st)) {
+		return xaAirH2lWordPushDirect(args, uv, u64v, dst, st)
+	} else {
+		src := xaAirH2lStSrc(st)
+		slow := xaAirH2lFreshBlk(st)
+		fail := alHead(slow)
+		join := xaAirH2lFreshBlk(alTail(slow))
+		xr := func() any { if (!(u64v == nil)) { return alCons(u64v, alTail(join)) }; return xaAirH2lWordPushVal(xOp, float, kf, fail, src, alTail(join)) }()
+		sbm := xaAirH2lEmitFresh(
+			"i64",
+			"l.tc.load",
+			[]any{[]any{alSym("imm-type"), "i64"}, []any{alSym("imm-sym"), "sandbox"}},
+			alTail(xr),
+		)
+		s0 := xaAirH2lGuard(
+			"l.ne",
+			[]any{[]any{alSym("var"), alHead(sbm)}, []any{alSym("imm-i"), 2}},
+			fail,
+			src,
+			alTail(sbm),
+		)
+		s1 := func() any { if alTruthy(ksb) { return s0 }; return xaAirH2lEmitSubtagGuard(sbOp, 208, fail, src, s0) }()
+		s3 := xaAirH2lWordOwnerGuard(sbOp, fail, src, s1)
+		nr := xaAirH2lEmitFresh(
+			"i64",
+			"l.load",
+			[]any{[]any{alSym("imm-type"), "i64"}, sbOp, []any{alSym("imm-i"), 3}},
+			s3,
+		)
+		capr := xaAirH2lEmitFresh(
+			"i64",
+			"l.load",
+			[]any{[]any{alSym("imm-type"), "i64"}, sbOp, []any{alSym("imm-i"), 11}},
+			alTail(nr),
+		)
+		endr := xaAirH2lEmitFresh(
+			"i64",
+			"l.add",
+			[]any{
+				[]any{alSym("var"), alHead(nr)},
+				[]any{alSym("imm-i"), func() any { if (k == 7) { return 8 }; return k }()},
+			},
+			alTail(capr),
+		)
+		s4 := xaAirH2lGuard(
+			"l.ule",
+			[]any{[]any{alSym("var"), alHead(endr)}, []any{alSym("var"), alHead(capr)}},
+			fail,
+			src,
+			alTail(endr),
+		)
+		rw := func() any {
+			if (!(u64v == nil)) {
+				return alCons([]any{alSym("var"), u64v}, s4)
+			} else {
+				return xaAirH2lWordPushRaw(
+					xOp,
+					func() any { if alTruthy(float) { return k }; return 0 }(),
+					alHead(xr),
+					s4,
+				)
+			}
+		}()
+		s5 := xaAirH2lWordPushStore(sbOp, []any{alSym("var"), alHead(nr)}, alHead(rw), k, alTail(rw))
+		n1 := xaAirH2lEmitFresh(
+			"i64",
+			"l.add",
+			[]any{[]any{alSym("var"), alHead(nr)}, []any{alSym("imm-i"), k}},
+			s5,
+		)
+		s6 := xaAirH2lEmitFacts(
+			nil,
+			"l.store",
+			[]any{
+				[]any{alSym("imm-type"), "i64"},
+				sbOp,
+				[]any{alSym("imm-i"), 3},
+				[]any{alSym("var"), alHead(n1)},
+			},
+			nil,
+			nil,
+			alTail(n1),
+		)
+		s7 := xaAirH2lCloseBlk(xaAirH2lJumpTerm(alHead(join), []any{xaAirVOpArg1(sbOp)}, src), s6)
+		s8 := xaAirH2lOpenBlk(fail, nil, []any{"cold"}, s7)
+		ret := xaAirH2lWordPushCold(args, uv, u64v, s8)
+		s9 := xaAirH2lCloseBlk(xaAirH2lJumpTerm(alHead(join), []any{alHead(ret)}, src), alTail(ret))
+		return xaAirH2lOpenBlk(alHead(join), []any{[]any{dst, "val", nil}}, nil, s9)
+	}
+}
+
+// Size-compact `-Os`/`--wasm-compact` direct `call.rt` lowering for `rt_fbip_strbuf_push_*`, re-boxing elided f64/u64.
+// local
+func xaAirH2lWordPushDirect(args any, uv any, u64v any, dst any, st any) any {
+	if (!(uv == nil)) {
+		bx := xaAirH2lBoxF64To(uv, nil, nil, nil, st)
+		return xaAirH2lEmitDst(
+			dst,
+			"val",
+			"call.rt",
+			[]any{nth(0, args), nth(1, args), []any{alSym("var"), alHead(bx)}},
+			nil,
+			alTail(bx),
+		)
+	} else if (!(u64v == nil)) {
+		bx := xaAirH2lEmitFresh(
+			"val",
+			"call.rt",
+			[]any{[]any{alSym("imm-sym"), "rt_w1d_u64_to_val"}, []any{alSym("var"), u64v}},
+			st,
+		)
+		return xaAirH2lEmitDst(
+			dst,
+			"val",
+			"call.rt",
+			[]any{nth(0, args), nth(1, args), []any{alSym("var"), alHead(bx)}},
+			nil,
+			alTail(bx),
+		)
+	} else {
+		return xaAirH2lEmitDst(dst, "val", "call.rt", args, nil, st)
+	}
 }
 
 // Value check of an inline append, as `(f64-var . state)`: the fixnum tag guard of an integer append (skipped when

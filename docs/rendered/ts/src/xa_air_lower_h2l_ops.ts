@@ -843,6 +843,8 @@ export function xaAirH2lEmitTvecLen(xOp: unknown, sub: unknown, known: unknown, 
     const lr = xaAirH2lEmitFresh("i64", "l.load", [[sym("imm-type"), "i64"], xOp, [sym("imm-i"), 3n]], st);
     const shr = xaAirH2lEmitFresh("i64", "l.shl", [[sym("var"), head(lr)], [sym("imm-i"), 3n]], tail(lr));
     return xaAirH2lEmitDst(dst, "val", "l.fix.word", [[sym("var"), head(shr)]], [["tag0", true]], tail(shr));
+  } else if (al_truthy(xaAirH2lStSzP(st))) {
+    return xaAirH2lEmitDst(dst, "val", "call.rt", [[sym("imm-sym"), rtn], xOp], null, st);
   } else {
     const src = xaAirH2lStSrc(st);
     const brs = xaAirH2lFreshBlk(st);
@@ -1082,6 +1084,8 @@ export function xaAirH2lEmitVecLen(vOp: unknown, dst: unknown, knownVecNew: unkn
     const fwr0 = xaAirH2lEmitFresh("val", "l.fix.word", [[sym("var"), head(sub8)]], tail(sub8));
     const st5 = xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, [head(fwr0)], src), tail(fwr0));
     return xaAirH2lOpenBlk(jblk, [[dst, "val", null]], null, st5);
+  } else if (al_truthy(xaAirH2lStSzP(st))) {
+    return xaAirH2lEmitDst(dst, "val", "call.rt", [[sym("imm-sym"), "rt_b_vec_len"], vOp], null, st);
   } else {
     const src = xaAirH2lStSrc(st);
     const wr = xaAirH2lEmitFresh("i64", "l.val.bits", [vOp], st);
@@ -1292,6 +1296,11 @@ export function xaAirH2lEmitVecRef(vOp: unknown, idxOp: unknown, isI64Idx: unkno
       null,
       tail(uir)
     );
+  } else if ((al_truthy(xaAirH2lStSzP(st)) &&
+    (!al_truthy(knownVecNew)) &&
+    (!al_truthy(isI64Idx)) &&
+    (!(al_truthy(knownVec) && (!(constK === null)) && (constK === 0n))))) {
+    return xaAirH2lEmitDst(dst, "val", "call.rt", [[sym("imm-sym"), "rt_b_vec_ref"], vOp, idxOp], null, st);
   } else {
     const src = xaAirH2lStSrc(st);
     const hasConstK = al_bool((!(constK === null)));
@@ -1460,6 +1469,8 @@ export function xaAirH2lEmitStrLen(sOp: unknown, dst: unknown, knownStr: unknown
     const lr = xaAirH2lEmitFresh("i64", "l.load", [[sym("imm-type"), "i64"], sOp, [sym("imm-i"), 6n]], st);
     const shr = xaAirH2lEmitFresh("i64", "l.shl", [[sym("var"), head(lr)], [sym("imm-i"), 3n]], tail(lr));
     return xaAirH2lEmitDst(dst, "val", "l.fix.word", [[sym("var"), head(shr)]], [["tag0", true]], tail(shr));
+  } else if (al_truthy(xaAirH2lStSzP(st))) {
+    return xaAirH2lEmitDst(dst, "val", "call.rt", [[sym("imm-sym"), "rt_b_string_length"], sOp], null, st);
   } else {
     const src = xaAirH2lStSrc(st);
     const wr = xaAirH2lEmitFresh("i64", "l.val.bits", [sOp], st);
@@ -2601,7 +2612,8 @@ export function xaAirH2lGetorCallee(args: unknown, dsts: unknown, attrs: unknown
       ? al_str(xaAirVOpArg1(head(args)))
       : ""
   );
-  if (((al_equal(cn, "get-or") || al_equal(cn, "map-get-or")) &&
+  if (((!al_truthy(xaAirH2lStSzP(st))) &&
+    (al_equal(cn, "get-or") || al_equal(cn, "map-get-or")) &&
     (xaListLen(args) === 4n) &&
     pairp(dsts) &&
     (tail(dsts) === null) &&
@@ -3587,20 +3599,12 @@ function xaAirH2lInstH(ins: unknown, op0: unknown, op: unknown, dsts: unknown, o
     const bro = xaAirH2lFreshBlk(tail(ir));
     const oblk = head(bro);
     const i64P = al_equal(kind, "fix");
-    const brt = (
-      al_truthy(i64P)
-        ? xaAirH2lFreshBlk(tail(bro))
-        : xaAirH2lEnsureTypeTrapBlk("type", src, tail(bro))
-    );
-    const tblk = head(brt);
     const st1 = (
       al_truthy(i64P)
-        ? (() => {
-          const __th_1 = xaAirH2lCloseBlk(xaAirH2lBrTerm(cvar, oblk, null, tblk, null, src), tail(brt));
-          const __th_2 = xaAirH2lEmitTrapBlkVal(tblk, "i64", chkOp, src, __th_1);
-          return xaAirH2lOpenBlk(oblk, null, null, __th_2);
-        })()
+        ? xaAirH2lEmitCheckI64(cvar, oblk, chkOp, src, tail(bro))
         : (() => {
+          const brt = xaAirH2lEnsureTypeTrapBlk("type", src, tail(bro));
+          const tblk = head(brt);
           const __th_1 = xaAirH2lCloseBlk(xaAirH2lBrTerm(cvar, oblk, null, tblk, null, src), tail(brt));
           const __th_2 = xaAirH2lFinishLocalTrapBlk("type", tblk, src, __th_1);
           return xaAirH2lOpenBlk(oblk, null, null, __th_2);
@@ -3881,7 +3885,16 @@ function xaAirH2lLowerMapGetOp(origArgs: unknown, args: unknown, valtbl: unknown
       )
       : null
   );
-  if (al_truthy(ksym)) {
+  if (al_truthy(xaAirH2lStSzP(st0))) {
+    return xaAirH2lEmitDst(
+      dst,
+      "val",
+      "call.rt",
+      [[sym("imm-sym"), "rt_b_map_get_raw"], nth(0n, args), a1],
+      null,
+      st0
+    );
+  } else if (al_truthy(ksym)) {
     return xaAirH2lEmitMapGet(nth(0n, args), a1, true, dst, st0);
   } else if (al_truthy(kfix)) {
     return xaAirH2lEmitMapGetFix(nth(0n, args), a1, dst, st0);
@@ -3982,7 +3995,18 @@ function xaAirH2lLowerRtTvecRef(origArgs: unknown, args: unknown, facts: unknown
   );
   const vinb = xaAirH2lVsInbP(dst, st0);
   const inb = ((!(ck === null)) ? vinb : (al_truthy(vinb) ? sym("var") : null));
-  return xaAirH2lEmitTvecRef(tvk, cname, nth(1n, args), a1, known, ck, kf2, inb, dst, facts, attrs, st0);
+  if (al_truthy(xaAirH2lTvecRefSzP(tvk, cname, known, attrs, dst, st0))) {
+    return xaAirH2lEmitFacts(
+      [[dst, "val"]],
+      "call.rt",
+      [[sym("imm-sym"), cname], nth(1n, args), a1],
+      facts,
+      attrs,
+      st0
+    );
+  } else {
+    return xaAirH2lEmitTvecRef(tvk, cname, nth(1n, args), a1, known, ck, kf2, inb, dst, facts, attrs, st0);
+  }
 }
 
 /** Dispatch polymorphic len using known string, vector, or typed-vector facts. */
@@ -4089,7 +4113,8 @@ function xaAirH2lLowerRtAt(ins: unknown, dsts: unknown, origArgs: unknown, args:
     );
     const cviFix = ((!(cvi === null)) ? tail(cvi) : null);
     return xaAirH2lEmitVecRef(a0, a1, null, kf2, xaAirH2lIdxNonnegP(a1, ck, valtbl), kvn1, true, ck, cviInb, cviFix, dst, st0);
-  } else if ((al_eq(xaAirVOpTag(a0), sym("var")) &&
+  } else if (((!al_truthy(xaAirH2lStSzP(st0))) &&
+    al_eq(xaAirVOpTag(a0), sym("var")) &&
     al_eq(xaAirVOpTag(a1), sym("var")) &&
     (!(dst === null)) &&
     al_truthy(xaAirH2lOpMayBeKindP(a0, kmap, valtbl, blocks, "vec")))) {
@@ -4463,7 +4488,8 @@ function xaAirH2lLowerRtAccess(ins: unknown, dsts: unknown, origArgs: unknown, a
     return xaAirH2lEmitF64vRed(cname, args, dst, facts, attrs, st0);
   } else if ((!(xaAirH2lF64vScSite(cname, args, dst, valtbl) === null))) {
     return xaAirH2lEmitF64vSc(xaAirH2lF64vScSite(cname, args, dst, valtbl), ins, dsts, origArgs, args, facts, src, attrs, kmap, st0);
-  } else if ((al_equal(cname, "rt_b_map_has") &&
+  } else if (((!al_truthy(xaAirH2lStSzP(st0))) &&
+    al_equal(cname, "rt_b_map_has") &&
     (xaListLen(args) === 3n) &&
     (!(dst === null)) &&
     al_eq(xaAirVOpTag(nth(1n, args)), sym("var")) &&
@@ -4531,8 +4557,13 @@ function xaAirH2lLowerRtAccess(ins: unknown, dsts: unknown, origArgs: unknown, a
         ? xaAirH2lArgKindP(3n, null, origArgs, args, kmap, "f64")
         : xaAirH2lArgFixP(3n, null, origArgs, args, kmap, valtbl, blocks)
     );
-    return xaAirH2lEmitPackedSet(ek, args, kv, ki, kx, dst, st0);
-  } else if (((!(dst === null)) &&
+    if (al_truthy(xaAirH2lStSzP(st0))) {
+      return xaAirH2lEmitPackedSetDirect(ek, args, dst, st0);
+    } else {
+      return xaAirH2lEmitPackedSet(ek, args, kv, ki, kx, dst, st0);
+    }
+  } else if (((!al_truthy(xaAirH2lStSzP(st0))) &&
+    (!(dst === null)) &&
     (xaWordU8setWidth(cname) > 0n) &&
     (xaListLen(args) === 4n) &&
     al_eq(xaAirVOpTag(nth(1n, args)), sym("var")) &&
@@ -4545,7 +4576,8 @@ function xaAirH2lLowerRtAccess(ins: unknown, dsts: unknown, origArgs: unknown, a
     const ki = ((!(ck === null)) ? true : xaAirH2lArgFixP(2n, ak2, origArgs, args, kmap, valtbl, blocks));
     const kx = xaAirH2lArgFixP(3n, null, origArgs, args, kmap, valtbl, blocks);
     return xaAirH2lWordEmitU8set(w, args, kv, ki, kx, ck, dst, st0);
-  } else if ((al_equal(cname, "rt_fbip_strbuf_push_byte") &&
+  } else if (((!al_truthy(xaAirH2lStSzP(st0))) &&
+    al_equal(cname, "rt_fbip_strbuf_push_byte") &&
     (!(dst === null)) &&
     (xaListLen(args) === 3n) &&
     al_eq(xaAirVOpTag(nth(1n, args)), sym("var")) &&
@@ -4577,7 +4609,8 @@ function xaAirH2lLowerRtAccess(ins: unknown, dsts: unknown, origArgs: unknown, a
     return xaAirH2lWordEmit(cname, args, origArgs, ak1, ak2, kmap, valtbl, blocks, dst, st0);
   } else if (al_truthy(xaWordU64CallP(cname, args, dst, valtbl))) {
     return xaWordU64Emit(cname, args, origArgs, kmap, valtbl, blocks, dst, st0);
-  } else if ((al_equal(cname, "rt_b_bytes_skip_ws") &&
+  } else if (((!al_truthy(xaAirH2lStSzP(st0))) &&
+    al_equal(cname, "rt_b_bytes_skip_ws") &&
     (xaListLen(args) === 3n) &&
     al_eq(xaAirVOpTag(nth(1n, args)), sym("var")) &&
     al_eq(xaAirVOpTag(nth(2n, args)), sym("var")) &&

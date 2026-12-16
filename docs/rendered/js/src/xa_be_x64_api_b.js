@@ -3354,7 +3354,8 @@ function xaBeX64CompileFnLegalizedB(airLFn0, fnLblMap, dataMap, cmod, fastRaP, c
     const r15bP = (al_truthy(r15bOk) ? xaBeX64R15bCandP(airLFn0, target1, td, cmod, dataMap) : null);
     const target = (al_truthy(r15bP) ? xaBeX64R15bTarget(target1) : target1);
     const effNogc = ((!al_truthy(isNhr)) ? nogcFns : ((nogcFns === null) ? (al_truthy(xaCmodMapP(nhrTag)) ? nhrTag : mapPut(new Map(), fn0Name, true)) : (al_truthy(xaCmodMapP(nhrTag)) ? xaObjX64StrSet(mapKeys(nhrTag), nogcFns) : (nogcFns.has(fn0Name) ? nogcFns : mapPut(nogcFns, fn0Name, true)))));
-    const rm = xaBeX64RaRematIpra(airLFn0, fastRaP, checkP, target, effNogc, ipraM, fnLblMap);
+    const airLFn0a = (al_truthy(fastRaP) ? airLFn0 : xaBeX64MarkOsDirectAllocs(airLFn0));
+    const rm = xaBeX64RaRematIpra(airLFn0a, fastRaP, checkP, target, effNogc, ipraM, fnLblMap);
     const airLFn = nth(0n, rm);
     const mirRes = nth(1n, rm);
     const mfn = nth(0n, mirRes);

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 139 fns, 0 structs | 8 effectful]
+// [Alien pure view (rust) | 140 fns, 0 structs | 8 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -105,6 +105,40 @@ pub fn xa_be_a64_trampoline_ir_shaken(cli_main_p: Val, shani_p: Val, crc32c_p: V
 /// Share the low-level runtime trampolines while selecting the appropriate ELF startup dispatcher.
 pub fn xa_be_a64_trampoline_ir_opts(cli_main_p: Val) -> Val {
     xa_be_a64_trampoline_ir_shaken(cli_main_p, true, true)
+}
+
+/// Emit a compact GC-safe AArch64 startup loop interning contiguous `xsym_*` globals from packed `xsymp_<id0>`
+/// (uses callee-saved raw `x23` = slot offset and `x24` = packed byte offset, saved/restored by caller).
+// local
+fn xa_be_a64_init_syms_packed(symord: Val, cmod: Val, acc: Val) -> Val {
+    let n = xa_list_len(symord);
+    let sid0 = head(head(symord));
+    let slbl0 = xa_obj_sym("xsym_", sid0, cmod);
+    let plbl0 = xa_obj_sym("xsymp_", sid0, cmod);
+    let pfx = xa_cmod_xcmobjpfx(cmod);
+    let l_lp = concat(".Lasi_lp_", pfx);
+    let l_dn = concat(".Lasi_dn_", pfx);
+    let end_off = al_wrap((n * 8));
+    let __th_1 = acc;
+    let __th_2 = cons(vec![sym("movz"), 23, 0, 0], __th_1);
+    let __th_3 = cons(vec![sym("movz"), 24, 0, 0], __th_2);
+    let __th_4 = cons(vec![sym("lbl"), l_lp], __th_3);
+    let __th_5 = xa_be_a64_emit_imm64_onto(16, end_off, __th_4);
+    let __th_6 = cons(vec![sym("cmp-r"), 23, 16], __th_5);
+    let __th_7 = cons(vec![sym("bcond"), "cs", l_dn], __th_6);
+    let __th_8 = cons(vec![sym("adr-lbl"), 0, plbl0], __th_7);
+    let __th_9 = cons(vec![sym("add-r"), 0, 0, 24], __th_8);
+    let __th_10 = cons(vec![sym("ldr-b"), 1, 0, 0], __th_9);
+    let __th_11 = cons(vec![sym("add-i"), 0, 0, 1], __th_10);
+    let __th_12 = cons(vec![sym("add-i"), 16, 1, 2], __th_11);
+    let __th_13 = cons(vec![sym("add-r"), 24, 24, 16], __th_12);
+    let __th_14 = cons(vec![sym("bl"), "rt_intern_buf"], __th_13);
+    let __th_15 = cons(vec![sym("adr-lbl"), 16, slbl0], __th_14);
+    let __th_16 = cons(vec![sym("add-r"), 16, 16, 23], __th_15);
+    let __th_17 = cons(vec![sym("str-x"), 0, 16, 0], __th_16);
+    let __th_18 = cons(vec![sym("add-i"), 23, 23, 8], __th_17);
+    let __th_19 = cons(vec![sym("b"), l_lp], __th_18);
+    cons(vec![sym("lbl"), l_dn], __th_19)
 }
 
 /// Pure AArch64 initializer helpers (syms, bigs, quotes) without x86 codegen
@@ -426,19 +460,31 @@ pub fn xa_be_a64_init_program_core(initlbl: Val, allowskip: Val, cmod: Val, rquo
     let nq0 = nth(0, qr);
     let cmod1 = nth(1, qr);
     let quocode_rev = nth(2, qr);
+    let rsyms = reverse(xa_cmod_xcmsymord(cmod1));
+    let sym_lp = xa_init_syms_loop_p(rsyms);
     let nslots = xa_frame_slots_check((if (al_mod(al_wrap((1 + nq0)), 2) == 1) { al_wrap((nq0 + 1)) } else { nq0 }));
-    let tot_below = al_wrap((8 * al_wrap((1 + nslots))));
+    let tot_gc = al_wrap((8 * al_wrap((1 + nslots))));
+    let tot_below = (if al_truthy(&(sym_lp)) { al_wrap((tot_gc + 16)) } else { tot_gc });
+    let raw_sv = if al_truthy(&(sym_lp)) {
+        vec![
+            cons("x23", al_wrap((0 - al_wrap((tot_gc + 8))))),
+            cons("x24", al_wrap((0 - al_wrap((tot_gc + 16)))))
+        ]
+    } else {
+        None
+    };
     let sb_p = xa_cmod_sandbox_p(cmod1);
     let _sb_fchk = if (al_truthy(&(sb_p)) && (tot_below > 32768)) {
         panic!("{}", "Sandbox frame size limit exceeded")
     } else {
         true
     };
-    let symbig_rev = {
-        let __th_1 = None;
-        let __th_2 = xa_be_a64_init_syms_loop(reverse(xa_cmod_xcmsymord(cmod1)), cmod1, __th_1);
-        xa_be_a64_init_bigs_loop(reverse(xa_cmod_xcmbigord(cmod1)), cmod1, __th_2)
+    let sym_rev = if al_truthy(&(sym_lp)) {
+        xa_be_a64_init_syms_packed(rsyms, cmod1, None)
+    } else {
+        xa_be_a64_init_syms_loop(rsyms, cmod1, None)
     };
+    let symbig_rev = xa_be_a64_init_bigs_loop(reverse(xa_cmod_xcmbigord(cmod1)), cmod1, sym_rev);
     let st0 = vec![None, None, cmod1];
     let st0a = xa_be_a64_emit(vec![sym("lbl"), initlbl], st0);
     let st0b = if (al_truthy(&(sb_p)) || allowskip.is_none()) {
@@ -461,7 +507,8 @@ pub fn xa_be_a64_init_program_core(initlbl: Val, allowskip: Val, cmod: Val, rquo
         let __th_5 = xa_be_a64_emit_imm64(16, nslots, __th_4);
         let __th_6 = xa_be_a64_emit(vec![sym("stur-x"), 16, 29, -8], __th_5);
         let __th_7 = xa_be_a64_emit(vec![sym("movz"), 16, 7, 0], __th_6);
-        xa_be_a64_init_nil_slots_loop(0, nslots, __th_7)
+        let __th_8 = xa_be_a64_init_nil_slots_loop(0, nslots, __th_7);
+        xa_be_a64_save_raw_pairs(sym("x"), raw_sv, __th_8)
     };
     let st2 = vec![
         xa_rev_prepend(reverse(quocode_rev), xa_rev_prepend(reverse(symbig_rev), nth(0, st1))),
@@ -486,9 +533,10 @@ pub fn xa_be_a64_init_program_core(initlbl: Val, allowskip: Val, cmod: Val, rquo
         {
             let st_end = {
                 let __th_1 = st2;
-                let __th_2 = xa_be_a64_emit(vec![sym("mov-rr"), 31, 29], __th_1);
-                let __th_3 = xa_be_a64_emit(vec![sym("ldp-post"), 29, 30, 31, 2], __th_2);
-                xa_be_a64_emit(vec![sym("ret")], __th_3)
+                let __th_2 = xa_be_a64_restore_raw_pairs(sym("x"), raw_sv, __th_1);
+                let __th_3 = xa_be_a64_emit(vec![sym("mov-rr"), 31, 29], __th_2);
+                let __th_4 = xa_be_a64_emit(vec![sym("ldp-post"), 29, 30, 31, 2], __th_3);
+                xa_be_a64_emit(vec![sym("ret")], __th_4)
             };
             if al_truthy(&(has_top)) {
                 let __th_1 = st_end;
@@ -532,9 +580,10 @@ pub fn xa_be_a64_init_program_core(initlbl: Val, allowskip: Val, cmod: Val, rquo
                 st2b
             };
             let __th_1 = st3;
-            let __th_2 = xa_be_a64_emit(vec![sym("mov-rr"), 31, 29], __th_1);
-            let __th_3 = xa_be_a64_emit(vec![sym("ldp-post"), 29, 30, 31, 2], __th_2);
-            xa_be_a64_emit(vec![sym("ret")], __th_3)
+            let __th_2 = xa_be_a64_restore_raw_pairs(sym("x"), raw_sv, __th_1);
+            let __th_3 = xa_be_a64_emit(vec![sym("mov-rr"), 31, 29], __th_2);
+            let __th_4 = xa_be_a64_emit(vec![sym("ldp-post"), 29, 30, 31, 2], __th_3);
+            xa_be_a64_emit(vec![sym("ret")], __th_4)
         }
     };
     cons(nth(2, st4), reverse(nth(0, st4)))

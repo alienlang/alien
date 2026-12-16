@@ -4837,10 +4837,23 @@ xa_be_a64_par_merge_packed_parts(CodeChunks, DataForms, BssSize, JitNoteP, RtBss
     CodeEnd = al_nth(0, Sh),
     Tbl1 = al_nth(1, Sh),
     Placed = al_nth(2, Sh),
-    Dseg = xa_be_a64_data_seg_layout(CodeEnd, Vbase),
+    Dseg0 = xa_be_a64_data_seg_layout(CodeEnd, Vbase),
+    Dlay0 = xa_be_a64_layout_loop(DataForms, 0, al_cdr(Dseg0), nil, Tbl1),
+    DataSz0 = al_car(Dlay0),
+    BssPad0 = xa_be_a64_align_pad(DataSz0, 8),
+    BssEnd0 = ((DataSz0 + BssPad0) + BssSize),
+    RtBssOff0 = case (RtBssSize =:= 0) of
+        true -> BssEnd0;
+        false -> xa_be_a64_align_up(BssEnd0, 16)
+    end,
+    Dmemsz0 = (RtBssOff0 + RtBssSize),
+    Dseg = xa_be_a64_data_seg_layout_pg(CodeEnd, Vbase, Dmemsz0),
     DataOff = al_car(Dseg),
     DataVaddr = al_cdr(Dseg),
-    Dlay = xa_be_a64_layout_loop(DataForms, 0, DataVaddr, nil, Tbl1),
+    Dlay = case (DataVaddr == al_cdr(Dseg0)) of
+        true -> Dlay0;
+        false -> xa_be_a64_layout_loop(DataForms, 0, DataVaddr, nil, Tbl1)
+    end,
     DataSz = al_car(Dlay),
     Tbl2 = al_cdr(Dlay),
     BssPad = xa_be_a64_align_pad(DataSz, 8),
@@ -4850,13 +4863,13 @@ xa_be_a64_par_merge_packed_parts(CodeChunks, DataForms, BssSize, JitNoteP, RtBss
         true -> BssEnd;
         false -> xa_be_a64_align_up(BssEnd, 16)
     end,
+    Dmemsz = (RtBssOff + RtBssSize),
     Tbl3 = xa_be_a64_bind_bss_labels(
         RtBssLabels,
         (DataVaddr + RtBssOff),
         al_put(Tbl2, "xa_bss_base", [BssVaddr])
     ),
     Entry = xa_be_a64_lookup_lbl("_start", Tbl3, true),
-    Dmemsz = (RtBssOff + RtBssSize),
     R0 = xa_be_a64_push_ehdr(
         Entry,
         case al_truthy(JitNoteP) of

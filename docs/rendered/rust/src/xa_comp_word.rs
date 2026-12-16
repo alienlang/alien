@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 189 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 190 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1214,75 +1214,112 @@ pub fn xa_air_h2l_word_emit_push(args: Val, k: Val, kf: Val, float_2: Val, ksb: 
     let x_op = nth(2, args);
     let uv = (if al_truthy(&(float_2)) { xa_air_h2l_lookup_unboxed_f64(x_op, st) } else { None });
     let u64v = (if ((!al_truthy(&(float_2))) && (k == 8)) { xa_word_u64_lookup(x_op, st) } else { None });
-    let src = xa_air_h2l_st_src(st);
-    let slow = xa_air_h2l_fresh_blk(st);
-    let fail = head(slow);
-    let join = xa_air_h2l_fresh_blk(tail(slow));
-    let xr = if (!u64v.is_none()) {
-        cons(u64v, tail(join))
+    if al_truthy(&(xa_air_h2l_st_sz_p(st))) {
+        xa_air_h2l_word_push_direct(args, uv, u64v, dst, st)
     } else {
-        xa_air_h2l_word_push_val(x_op, float_2, kf, fail, src, tail(join))
-    };
-    let sbm = xa_air_h2l_emit_fresh(
-        "i64",
-        "l.tc.load",
-        vec![vec![sym("imm-type"), "i64"], vec![sym("imm-sym"), "sandbox"]],
-        tail(xr)
-    );
-    let s0 = xa_air_h2l_guard(
-        "l.ne",
-        vec![vec![sym("var"), head(sbm)], vec![sym("imm-i"), 2]],
-        fail,
-        src,
-        tail(sbm)
-    );
-    let s1 = (if al_truthy(&(ksb)) { s0 } else { xa_air_h2l_emit_subtag_guard(sb_op, 208, fail, src, s0) });
-    let s3 = xa_air_h2l_word_owner_guard(sb_op, fail, src, s1);
-    let nr = xa_air_h2l_emit_fresh(
-        "i64",
-        "l.load",
-        vec![vec![sym("imm-type"), "i64"], sb_op, vec![sym("imm-i"), 3]],
-        s3
-    );
-    let capr = xa_air_h2l_emit_fresh(
-        "i64",
-        "l.load",
-        vec![vec![sym("imm-type"), "i64"], sb_op, vec![sym("imm-i"), 11]],
-        tail(nr)
-    );
-    let endr = xa_air_h2l_emit_fresh(
-        "i64",
-        "l.add",
-        vec![vec![sym("var"), head(nr)], vec![sym("imm-i"), (if (k == 7) { 8 } else { k })]],
-        tail(capr)
-    );
-    let s4 = xa_air_h2l_guard(
-        "l.ule",
-        vec![vec![sym("var"), head(endr)], vec![sym("var"), head(capr)]],
-        fail,
-        src,
-        tail(endr)
-    );
-    let rw = if (!u64v.is_none()) {
-        cons(vec![sym("var"), u64v], s4)
+        let src = xa_air_h2l_st_src(st);
+        let slow = xa_air_h2l_fresh_blk(st);
+        let fail = head(slow);
+        let join = xa_air_h2l_fresh_blk(tail(slow));
+        let xr = if (!u64v.is_none()) {
+            cons(u64v, tail(join))
+        } else {
+            xa_air_h2l_word_push_val(x_op, float_2, kf, fail, src, tail(join))
+        };
+        let sbm = xa_air_h2l_emit_fresh(
+            "i64",
+            "l.tc.load",
+            vec![vec![sym("imm-type"), "i64"], vec![sym("imm-sym"), "sandbox"]],
+            tail(xr)
+        );
+        let s0 = xa_air_h2l_guard(
+            "l.ne",
+            vec![vec![sym("var"), head(sbm)], vec![sym("imm-i"), 2]],
+            fail,
+            src,
+            tail(sbm)
+        );
+        let s1 = (if al_truthy(&(ksb)) { s0 } else { xa_air_h2l_emit_subtag_guard(sb_op, 208, fail, src, s0) });
+        let s3 = xa_air_h2l_word_owner_guard(sb_op, fail, src, s1);
+        let nr = xa_air_h2l_emit_fresh(
+            "i64",
+            "l.load",
+            vec![vec![sym("imm-type"), "i64"], sb_op, vec![sym("imm-i"), 3]],
+            s3
+        );
+        let capr = xa_air_h2l_emit_fresh(
+            "i64",
+            "l.load",
+            vec![vec![sym("imm-type"), "i64"], sb_op, vec![sym("imm-i"), 11]],
+            tail(nr)
+        );
+        let endr = xa_air_h2l_emit_fresh(
+            "i64",
+            "l.add",
+            vec![vec![sym("var"), head(nr)], vec![sym("imm-i"), (if (k == 7) { 8 } else { k })]],
+            tail(capr)
+        );
+        let s4 = xa_air_h2l_guard(
+            "l.ule",
+            vec![vec![sym("var"), head(endr)], vec![sym("var"), head(capr)]],
+            fail,
+            src,
+            tail(endr)
+        );
+        let rw = if (!u64v.is_none()) {
+            cons(vec![sym("var"), u64v], s4)
+        } else {
+            xa_air_h2l_word_push_raw(x_op, (if al_truthy(&(float_2)) { k } else { 0 }), head(xr), s4)
+        };
+        let s5 = xa_air_h2l_word_push_store(sb_op, vec![sym("var"), head(nr)], head(rw), k, tail(rw));
+        let n1 = xa_air_h2l_emit_fresh("i64", "l.add", vec![vec![sym("var"), head(nr)], vec![sym("imm-i"), k]], s5);
+        let s6 = xa_air_h2l_emit_facts(
+            None,
+            "l.store",
+            vec![vec![sym("imm-type"), "i64"], sb_op, vec![sym("imm-i"), 3], vec![sym("var"), head(n1)]],
+            None,
+            None,
+            tail(n1)
+        );
+        let s7 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(head(join), vec![xa_air_v_op_arg1(sb_op)], src), s6);
+        let s8 = xa_air_h2l_open_blk(fail, None, vec!["cold"], s7);
+        let ret = xa_air_h2l_word_push_cold(args, uv, u64v, s8);
+        let s9 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(head(join), vec![head(ret)], src), tail(ret));
+        xa_air_h2l_open_blk(head(join), vec![vec![dst, "val", None]], None, s9)
+    }
+}
+
+/// Size-compact `-Os`/`--wasm-compact` direct `call.rt` lowering for `rt_fbip_strbuf_push_*`, re-boxing elided f64/u64.
+// local
+fn xa_air_h2l_word_push_direct(args: Val, uv: Val, u64v: Val, dst: Val, st: Val) -> Val {
+    if (!uv.is_none()) {
+        let bx = xa_air_h2l_box_f64_to(uv, None, None, None, st);
+        xa_air_h2l_emit_dst(
+            dst,
+            "val",
+            "call.rt",
+            vec![nth(0, args), nth(1, args), vec![sym("var"), head(bx)]],
+            None,
+            tail(bx)
+        )
+    } else if (!u64v.is_none()) {
+        let bx = xa_air_h2l_emit_fresh(
+            "val",
+            "call.rt",
+            vec![vec![sym("imm-sym"), "rt_w1d_u64_to_val"], vec![sym("var"), u64v]],
+            st
+        );
+        xa_air_h2l_emit_dst(
+            dst,
+            "val",
+            "call.rt",
+            vec![nth(0, args), nth(1, args), vec![sym("var"), head(bx)]],
+            None,
+            tail(bx)
+        )
     } else {
-        xa_air_h2l_word_push_raw(x_op, (if al_truthy(&(float_2)) { k } else { 0 }), head(xr), s4)
-    };
-    let s5 = xa_air_h2l_word_push_store(sb_op, vec![sym("var"), head(nr)], head(rw), k, tail(rw));
-    let n1 = xa_air_h2l_emit_fresh("i64", "l.add", vec![vec![sym("var"), head(nr)], vec![sym("imm-i"), k]], s5);
-    let s6 = xa_air_h2l_emit_facts(
-        None,
-        "l.store",
-        vec![vec![sym("imm-type"), "i64"], sb_op, vec![sym("imm-i"), 3], vec![sym("var"), head(n1)]],
-        None,
-        None,
-        tail(n1)
-    );
-    let s7 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(head(join), vec![xa_air_v_op_arg1(sb_op)], src), s6);
-    let s8 = xa_air_h2l_open_blk(fail, None, vec!["cold"], s7);
-    let ret = xa_air_h2l_word_push_cold(args, uv, u64v, s8);
-    let s9 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(head(join), vec![head(ret)], src), tail(ret));
-    xa_air_h2l_open_blk(head(join), vec![vec![dst, "val", None]], None, s9)
+        xa_air_h2l_emit_dst(dst, "val", "call.rt", args, None, st)
+    }
 }
 
 /// Value check of an inline append, as `(f64-var . state)`: the fixnum tag guard of an integer append (skipped when

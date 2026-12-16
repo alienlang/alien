@@ -599,7 +599,6 @@ def xa_init_syms_len_ok_p(symord) -> bool:
         return None
 
 # True when `symord` uses the compact length-prefixed startup intern loop (`>= 4` symbols, all `<= 255` bytes).
-# local
 def xa_init_syms_loop_p(symord) -> bool:
     n = xa_list_len(symord)
     return (

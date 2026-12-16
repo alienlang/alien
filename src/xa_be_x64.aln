@@ -1834,13 +1834,17 @@
       ((fx= c0 108) ;; 'l': low-level ops (85%+ of all AIR-L instructions!)
        (let* ((c2 (if (fx> (len opstr) 2) (byte opstr 2) 0))
               (alloc-p (and (fx= c2 97) (or (equal opstr "l.alloc") (equal opstr "l.alloc.fill"))))
+              (dir-p (and alloc-p (equal opstr "l.alloc")
+                          (xa-be-x64-attr-flag-p (xa-air-inst-attrs ins) "alloc-direct")))
               ;; Plain l.alloc is a cold safepoint (flag 256): its bump fast path clobbers only rax/rcx (r11 is
               ;; reserved) and its out-of-line rt_alloc slow path saves the live caller-saved registers (RA save plan).
-              (cold-alloc-p (and alloc-p (equal opstr "l.alloc")))
+              ;; `-Os` non-loop `"alloc-direct"` l.alloc calls `rt_alloc` directly as a standard GC safepoint (flag 1).
+              (cold-alloc-p (and alloc-p (equal opstr "l.alloc") (not dir-p)))
               (flags (cond (cold-alloc-p 257) (alloc-p 1) (t 0)))
               (con (xa-be-x64-mir-l-constraints opstr c2))
               (ukind (fxand con 7))
-              (clobbers (xa-be-x64-mir-l-clobbers-con opstr c2 con raw-args all-caller-clobs))
+              (clobbers (if dir-p all-caller-clobs
+                          (xa-be-x64-mir-l-clobbers-con opstr c2 con raw-args all-caller-clobs)))
               (uses (if (fx= ukind 0)
                       (if (null vrep-m)
                         (xa-be-x64-mir-add-uses-nofixed-int raw-args vmap nil)
