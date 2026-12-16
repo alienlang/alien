@@ -958,22 +958,6 @@
                    ((p2 !u8-vec) (idct-row-add! p1 o2 t20 t21 t22 t23)))
               (idct-row-add! p2 o3 t30 t31 t32 t33)))))))
 
-  ;; Adds constant delta to rem 4-pixel rows starting at off (step st) via packed u32 read-modify-write.
-  (def- idct-dc-rows! ((pl !u8-vec) (off i64) (st i64) (delta i64) (rem i64)) -> !u8-vec
-    (if (fx<= rem 0)
-      pl
-      (let* ((w (u8-vec-u32-at pl off))
-             (p0 (u8-clip-inl (fx+ (fxand w 255) delta)))
-             (p1 (u8-clip-inl (fx+ (fxand (fxshr w 8) 255) delta)))
-             (p2 (u8-clip-inl (fx+ (fxand (fxshr w 16) 255) delta)))
-             (p3 (u8-clip-inl (fx+ (fxshr w 24) delta))))
-        (idct-dc-rows! (u8-vec-set-u32 pl off (pack4-inl p0 p1 p2 p3)) (fx+ off st) st delta (fx- rem 1)))))
-
-  ;; Module-private closed-world DC-only 4x4 IDCT add (zero runtime entry type-tag guards!).
-  (def- idct-dc-add-fast! ((dc i64) (pl !u8-vec) (off i64) (st i64)) -> !u8-vec
-    (let ((delta (fxshr (fx+ dc 4) 3)))
-      (if (fx= delta 0) pl (idct-dc-rows! pl off st delta 4))))
-
   ;; Inline 2-tap RFC 6386 filter (a + b + 1) >> 1.
   (defmacro avg2-inl (a b)
     `(fxshr (fx+ (fx+ ,a ,b) 1) 1))
@@ -1126,7 +1110,7 @@
     (let ((dc0 (i64-vec-ref mbst coff)))
       (cond
         ((fx> nz 1) (idct-add-16-fast! mbst coff pl boff st))
-        ((not (fx= dc0 0)) (idct-dc-add-fast! dc0 pl boff st))
+        ((not (fx= dc0 0)) (pred/vp8-idct-dc-add! dc0 pl boff st))
         (t pl))))
 
   ;; Reconstructs 16 Y residual subblocks for an I16x16 macroblock (compact loop, 6 register params).

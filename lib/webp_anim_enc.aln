@@ -569,7 +569,7 @@
               (if (or (fx< rem-b 65536) (fx< eff-vp8-out 1024)
                       (fx> (veg/vp8-enc-working-peak fw eff-vp8-out) rem-b))
                 (res/Err "webp-anim: working memory budget exceeded")
-                (let ((vopts (wvp8/vp8-enc-opts qual -1 0 eff-vp8-out (min2 rem-b 268435456))))
+                (let ((vopts (wvp8/vp8-enc-opts qual -1 -1 eff-vp8-out (min2 rem-b 268435456))))
                   (match (wvp8/webp-encode-vp8-opts vp8-im vopts)
                     ((res/Err e) (res/Err e))
                     ((res/Ok raw)
