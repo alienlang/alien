@@ -233,7 +233,7 @@
                          ((fx< max-out 1024) 1024)
                          ((fx> max-out 67108864) 67108864)
                          (t max-out)))
-                     (vopts (vp8e/vp8-enc-opts quality -1 0 emout 268435456)))
+                     (vopts (vp8e/vp8-enc-opts quality -1 -1 emout 268435456)))
                 (vp8e/webp-encode-vp8-opts im vopts)))
              (t
               (let* ((emout
