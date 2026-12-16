@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 50 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 51 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_rt_w2p_append/2, xa_air_rt_w2p_concat_rev/2, xa_air_rt_w2p_concat/1, xa_air_rt_w2p_lc256_rev/2, xa_air_rt_w2p_mask8_entry_rev/3, xa_air_rt_w2p_mask8_rev/2, xa_air_rt_w2p_data/0, xa_air_rt_w2p_lc_binds/3, xa_air_rt_w2p_cls_binds/3, xa_air_rt_w2p_sym_probe_opt/3, xa_air_rt_w2p_sym_probe/2, xa_air_rt_w2p_up_binds/3, xa_air_rt_w2p_cls_miss/4, xa_air_rt_w2p_sym_lookup_short/6, xa_air_rt_w2p_sym_lookup/5, xa_air_rt_w2p_sym_match/2, xa_air_rt_w2p_intern_short_classes/3, xa_air_rt_w2p_intern_ptr_routine/1, xa_air_rt_w2p_intern_str_short_routine/0, xa_air_rt_w2p_srsym_routine/0, xa_air_rt_w2p_intern_long_routine/1, xa_air_rt_w2p_sym_hash_tail/0, xa_air_rt_w2p_sym_hash_let/2, xa_air_rt_w2p_sym_hash_routine/0, xa_air_rt_w2p_intern_xlong_core_routine/0, xa_air_rt_w2p_raw_miss_routines/0, xa_air_rt_w2p_intern_xlong_routine/0, xa_air_rt_w2p_intern_xlong_fold_routine/0, xa_air_rt_w2p_sym_tail_routines/0, xa_air_rt_w2p_sym_routines/0, xa_air_rt_w2p_actor_routines/0, xa_air_rt_w2p_sym_sweep_routines/0, xa_air_rt_w2p_routines/0]).
+-export([xa_air_rt_w2p_append/2, xa_air_rt_w2p_concat_rev/2, xa_air_rt_w2p_concat/1, xa_air_rt_w2p_lc256_rev/2, xa_air_rt_w2p_mask8_entry_rev/3, xa_air_rt_w2p_mask8_rev/2, xa_air_rt_w2p_data/0, xa_air_rt_w2p_lc_binds/3, xa_air_rt_w2p_cls_binds/3, xa_air_rt_w2p_sym_probe_opt/3, xa_air_rt_w2p_sym_probe/2, xa_air_rt_w2p_up_binds/3, xa_air_rt_w2p_cls_miss/4, xa_air_rt_w2p_sym_lookup_short/6, xa_air_rt_w2p_sym_lookup/5, xa_air_rt_w2p_sym_match/2, xa_air_rt_w2p_intern_short_classes/3, xa_air_rt_w2p_intern_ptr_routine/1, xa_air_rt_w2p_intern_str_short_routine/0, xa_air_rt_w2p_srsym_routine/0, xa_air_rt_w2p_intern_long_routine/1, xa_air_rt_w2p_sym_hash_tail/0, xa_air_rt_w2p_sym_hash_let/2, xa_air_rt_w2p_sym_hash_routine/0, xa_air_rt_w2p_intern_xlong_core_routine/0, xa_air_rt_w2p_raw_miss_routines/0, xa_air_rt_w2p_intern_xlong_routine/0, xa_air_rt_w2p_intern_xlong_fold_routine/0, xa_air_rt_w2p_sym_tail_routines/0, xa_air_rt_w2p_sym_routines/0, xa_air_rt_w2p_actor_routines/0, xa_air_rt_w2p_sym_sweep_routines/0, xa_air_rt_w2p_routines/0, xa_air_rt_w2p_routines_lazy/0]).
 
 %% Stage-0 tail-recursive list append preserving element order without stack growth.
 xa_air_rt_w2p_append(Xs, Ys) ->
@@ -4185,6 +4185,22 @@ xa_air_rt_w2p_routines() ->
             xa_air_rt_w2p_actor_routines(),
             xa_air_rt_w2p_tcp_routines(),
             xa_air_rt_w2p_pool_grow_routines(),
+            xa_air_rt_w2p_sym_sweep_routines(),
+            xa_air_rt_w2p_st_sym_core()
+        ]
+    ).
+
+%% Lazy Wave 2 Parallel routine aggregator keeping lock/xfer/pool/tcp/grow bodies unexpanded until reachable.
+xa_air_rt_w2p_routines_lazy() ->
+    xa_air_rt_w2p_concat(
+        [
+            xa_air_rt_w2p_lock_codec_routines_lazy(),
+            xa_air_rt_w2p_xfer_routines_lazy(),
+            xa_air_rt_w2p_sym_routines(),
+            xa_air_rt_w2p_pool_routines_lazy(),
+            xa_air_rt_w2p_actor_routines(),
+            xa_air_rt_w2p_tcp_routines_lazy(),
+            xa_air_rt_w2p_pool_grow_routines_lazy(),
             xa_air_rt_w2p_sym_sweep_routines(),
             xa_air_rt_w2p_st_sym_core()
         ]

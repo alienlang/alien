@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 50 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 51 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -5823,6 +5823,20 @@ def xa_air_rt_w2p_routines():
         xa_air_rt_w2p_actor_routines(),
         xa_air_rt_w2p_tcp_routines(),
         xa_air_rt_w2p_pool_grow_routines(),
+        xa_air_rt_w2p_sym_sweep_routines(),
+        xa_air_rt_w2p_st_sym_core()
+    ])
+
+# Lazy Wave 2 Parallel routine aggregator keeping lock/xfer/pool/tcp/grow bodies unexpanded until reachable.
+def xa_air_rt_w2p_routines_lazy():
+    return xa_air_rt_w2p_concat([
+        xa_air_rt_w2p_lock_codec_routines_lazy(),
+        xa_air_rt_w2p_xfer_routines_lazy(),
+        xa_air_rt_w2p_sym_routines(),
+        xa_air_rt_w2p_pool_routines_lazy(),
+        xa_air_rt_w2p_actor_routines(),
+        xa_air_rt_w2p_tcp_routines_lazy(),
+        xa_air_rt_w2p_pool_grow_routines_lazy(),
         xa_air_rt_w2p_sym_sweep_routines(),
         xa_air_rt_w2p_st_sym_core()
     ])

@@ -993,7 +993,22 @@ fun xaAirRtW1nLazyList(rs: Any?, kind: Any?, ntbl: Any?, acc: Any?): Any? {
 fun xaAirRtW1nExpandLazyTag(ltag: Any?): Any? {
     val kind = ltag.second.first
     val it = ltag.second.second.first
-    val ntbl = if (kind == "w1n") xaAirRtW1nNtbl() else xaAirRtW1dBytesNtbl()
+    val ntbl = run {
+        when {
+            kind == "w1n" -> {
+                xaAirRtW1nNtbl()
+            }
+            kind == "w1d" -> {
+                xaAirRtW1dBytesNtbl()
+            }
+            kind == "w2p" -> {
+                null
+            }
+            else -> {
+                error("xa-air-rt-w1n: unknown lazy routine kind")
+            }
+        }
+    }
     val nvec = xaAirRtW1nFillNmap(ntbl, emptyMap())
     val smap = xaAirRtW1nMakeSmap(xaAirRtW1nStmpl())
     return xaAirRtW1nExpandOne(it, nvec, smap)
