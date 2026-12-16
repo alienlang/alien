@@ -2396,11 +2396,15 @@ export function xaBeWasmStubSpecs(): unknown {
   );
 }
 
-/** Append bytes [lsrc, lsrc+ln) into a capped linear-memory buffer whose i32 length lives at len-addr, optionally NUL-terminating. */
+/**
+ * Append bytes [lsrc, lsrc+ln) into a capped linear-memory buffer whose i32 length lives at len-addr, optionally NUL-terminating.
+ * Uses `lt` and `(+ lt 1)` as i32 scratch locals so `len-addr` is loaded once instead of four times.
+ */
 export function xaBeWasmBufAppend(buf: unknown, cap: unknown, lenAddr: unknown, lsrc: unknown, ln: unknown, lt: unknown, nulTermP: unknown, acc: unknown): unknown {
-  const base = xaBeWasmAsm(acc, i32(cap), i32(lenAddr), mem(40n, 2n, 0n), op(107n), lget(ln), op(167n), ltee(lt), i32(cap), i32(lenAddr), mem(40n, 2n, 0n), op(107n), lget(lt), op(73n), select(), lset(lt), i32(buf), i32(lenAddr), mem(40n, 2n, 0n), op(106n), lget(lsrc), op(167n), lget(lt), mcopy(), i32(lenAddr), i32(lenAddr), mem(40n, 2n, 0n), lget(lt), op(106n));
+  const ll = al_wrap((lt + 1n));
+  const base = xaBeWasmAsm(acc, i32(cap), i32(lenAddr), mem(40n, 2n, 0n), ltee(ll), op(107n), lget(ln), op(167n), ltee(lt), i32(cap), lget(ll), op(107n), lget(lt), op(73n), select(), lset(lt), i32(buf), lget(ll), op(106n), lget(lsrc), op(167n), lget(lt), mcopy(), i32(lenAddr), lget(ll), lget(lt), op(106n));
   if (al_truthy(nulTermP)) {
-    return xaBeWasmAsm(base, ltee(lt), mem(54n, 2n, 0n), i32(buf), lget(lt), op(106n), i32(0n), mem(58n, 0n, 0n));
+    return xaBeWasmAsm(base, ltee(lt), mem(54n, 2n, 0n), lget(lt), i32(0n), mem(58n, 0n, buf));
   } else {
     return xaObjWasmMem(54n, 2n, 0n, base);
   }
@@ -2433,7 +2437,7 @@ export function xaBeWasmCallVectorBody(mc: unknown): unknown {
 /** Emit a WASI preview1 fd_write/fd_read call using one ciovec at scratch+16 and nwritten/nread at scratch+32. */
 export function xaBeWasmWasiFdIo(scr: unknown, wasiFn: unknown, mc: unknown, pre: unknown): unknown {
   return [
-    [127n],
+    [127n, 127n],
     xaBeWasmAsm(pre, i32((scr + 16n)), lget(1n), op(167n), mem(54n, 2n, 0n), i32((scr + 20n)), lget(2n), op(167n), mem(54n, 2n, 0n), lget(0n), op(167n), i32((scr + 16n)), i32(1n), i32((scr + 32n)), callFn(wasiFn, mc), ltee(3n), if_(126n), i64(0n), lget(3n), op(173n), op(125n), else_(), i32((scr + 32n)), mem(53n, 2n, 0n), end())
   ];
 }
@@ -2483,7 +2487,7 @@ export function xaBeWasmStubBody(nm: unknown, mc: unknown): unknown {
         return xaBeWasmWasiFdIo(scr, "wasi_fd_write", mc, pre);
       } else {
         return [
-          [127n],
+          [127n, 127n],
           xaBeWasmAsm(pre, lget(0n), i64(1n), op(81n), lget(0n), i64(2n), op(81n), op(114n), op(69n), if_(64n), i64(-9n), ret(), end(), xaBeWasmBufAppend(xaBeWasmOutbuf(mc), xaBeWasmOutbufCap(mc), scr, 1n, 2n, 3n, null), lget(2n))
         ];
       }

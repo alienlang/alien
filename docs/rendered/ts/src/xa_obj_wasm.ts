@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 185 fns, 0 structs | 2 effectful]
+// [Alien pure view (ts) | 186 fns, 0 structs | 2 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1225,9 +1225,23 @@ export function xaObjWasmPpRwGet(xs: unknown, v: unknown, lp: unknown, d: unknow
   }
 }
 
+/** True when the first non-dbg item in `xs` is raw opcode 11 (`end`), in O(1) extra space. */
+// local
+function xaObjWasmPpNextEndP(xs: unknown): unknown {
+  if ((xs === null)) {
+    return null;
+  } else if ((pairp(head(xs)) && al_eq(head(head(xs)), sym("dbg")))) {
+    return xaObjWasmPpNextEndP(tail(xs));
+  } else {
+    return (al_bool((!pairp(head(xs)))) && al_bool((head(xs) === 11n)));
+  }
+}
+
 /** Rewrite one non-local instruction op (immediates in xs) for xa-obj-wasm-pp-rw. */
 export function xaObjWasmPpRwOp(op: unknown, xs: unknown, lp: unknown, d: unknown, w: unknown, cs: unknown, acc: unknown): unknown {
-  if (((op === 12n) || (op === 13n))) {
+  if (((op === 5n) && al_truthy(xaObjWasmPpNextEndP(xs)))) {
+    return xaObjWasmPpRw(xs, lp, d, w, -1n, 0n, cs, acc);
+  } else if (((op === 12n) || (op === 13n))) {
     const r = xaObjWasmPpUleb(xs, 0n, 1n);
     return xaObjWasmPpRw(tail(r), lp, d, w, -1n, 0n, cs, xaObjWasmUleb(xaObjWasmPpLbl(head(r), d, w), cons(op, acc)));
   } else if ((op === 14n)) {

@@ -2015,13 +2015,15 @@ xa_be_wasm_stub_specs() ->
     ).
 
 %% Append bytes [lsrc, lsrc+ln) into a capped linear-memory buffer whose i32 length lives at len-addr, optionally NUL-terminating.
+%% Uses `lt` and `(+ lt 1)` as i32 scratch locals so `len-addr` is loaded once instead of four times.
 xa_be_wasm_buf_append(Buf, Cap, LenAddr, Lsrc, Ln, Lt, NulTermP, Acc) ->
+    Ll = al_wrap((Lt + 1)),
     Base = xa_be_wasm_asm(
         Acc,
-        [i32(Cap), i32(LenAddr), mem(40, 2, 0), op(107), lget(Ln), op(167), ltee(Lt), i32(Cap), i32(LenAddr), mem(40, 2, 0), op(107), lget(Lt), op(73), select(), lset(Lt), i32(Buf), i32(LenAddr), mem(40, 2, 0), op(106), lget(Lsrc), op(167), lget(Lt), mcopy(), i32(LenAddr), i32(LenAddr), mem(40, 2, 0), lget(Lt), op(106)]
+        [i32(Cap), i32(LenAddr), mem(40, 2, 0), ltee(Ll), op(107), lget(Ln), op(167), ltee(Lt), i32(Cap), lget(Ll), op(107), lget(Lt), op(73), select(), lset(Lt), i32(Buf), lget(Ll), op(106), lget(Lsrc), op(167), lget(Lt), mcopy(), i32(LenAddr), lget(Ll), lget(Lt), op(106)]
     ),
     case al_truthy(NulTermP) of
-        true -> xa_be_wasm_asm(Base, [ltee(Lt), mem(54, 2, 0), i32(Buf), lget(Lt), op(106), i32(0), mem(58, 0, 0)]);
+        true -> xa_be_wasm_asm(Base, [ltee(Lt), mem(54, 2, 0), lget(Lt), i32(0), mem(58, 0, Buf)]);
         false -> xa_obj_wasm_mem(54, 2, 0, Base)
     end.
 
@@ -2053,7 +2055,7 @@ xa_be_wasm_call_vector_body(Mc) ->
 %% Emit a WASI preview1 fd_write/fd_read call using one ciovec at scratch+16 and nwritten/nread at scratch+32.
 xa_be_wasm_wasi_fd_io(Scr, WasiFn, Mc, Pre) ->
     [
-        [127],
+        [127, 127],
         xa_be_wasm_asm(
             Pre,
             [i32((Scr + 16)), lget(1), op(167), mem(54, 2, 0), i32((Scr + 20)), lget(2), op(167), mem(54, 2, 0), lget(0), op(167), i32((Scr + 16)), i32(1), i32((Scr + 32)), call_fn(WasiFn, Mc), ltee(3), nil, i64(0), lget(3), op(173), op(125), else_(), i32((Scr + 32)), mem(53, 2, 0), end_()]
@@ -2109,7 +2111,7 @@ xa_be_wasm_stub_body(Nm, Mc) ->
                 true -> xa_be_wasm_wasi_fd_io(Scr, "wasi_fd_write", Mc, Pre);
                 false ->
                     [
-                        [127],
+                        [127, 127],
                         xa_be_wasm_asm(
                             Pre,
                             [lget(0), i64(1), op(81), lget(0), i64(2), op(81), op(114), op(69), nil, i64(-9), ret(), end_(), xa_be_wasm_buf_append(xa_be_wasm_outbuf(Mc), xa_be_wasm_outbuf_cap(Mc), Scr, 1, 2, 3, nil), lget(2)]

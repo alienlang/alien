@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 185 fns, 0 structs | 2 effectful]
+// [Alien pure view (go) | 186 fns, 0 structs | 2 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1495,9 +1495,23 @@ func xaObjWasmPpRwGet(xs any, v any, lp any, d any, w any, pend any, lc any, cs 
 	}
 }
 
+// True when the first non-dbg item in `xs` is raw opcode 11 (`end`), in O(1) extra space.
+// local
+func xaObjWasmPpNextEndP(xs any) any {
+	if (xs == nil) {
+		return nil
+	} else if (pairp(alHead(xs)) && alEq(alHead(alHead(xs)), alSym("dbg"))) {
+		return xaObjWasmPpNextEndP(alTail(xs))
+	} else {
+		return ((!pairp(alHead(xs))) && (alHead(xs) == 11))
+	}
+}
+
 // Rewrite one non-local instruction op (immediates in xs) for xa-obj-wasm-pp-rw.
 func xaObjWasmPpRwOp(op any, xs any, lp any, d any, w any, cs any, acc any) any {
-	if ((op == 12) || (op == 13)) {
+	if ((op == 5) && alTruthy(xaObjWasmPpNextEndP(xs))) {
+		return xaObjWasmPpRw(xs, lp, d, w, -1, 0, cs, acc)
+	} else if ((op == 12) || (op == 13)) {
 		r := xaObjWasmPpUleb(xs, 0, 1)
 		return xaObjWasmPpRw(
 			alTail(r),
