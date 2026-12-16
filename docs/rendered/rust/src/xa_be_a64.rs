@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 124 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 125 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -2452,6 +2452,26 @@ pub fn xa_be_a64_data_seg_layout(code_end: i64, vbase: i64) -> Val {
     cons(off, ((vbase + xa_be_a64_align_up(code_end, 65536)) + (off & 65535)))
 }
 
+/// Page-aware RW data segment layout: promotes `data-off` to the next 4 KiB page boundary when doing so eliminates
+/// a straddling writable 4 KiB RAM page (`(off & 4095) + ((dmemsz - 1) & 4095) >= 4096`) at <= 0.8% image-size cost.
+pub fn xa_be_a64_data_seg_layout_pg(code_end: i64, vbase: i64, dmemsz: i64) -> Val {
+    let off0 = xa_be_a64_align_up(code_end, 16);
+    let r = (off0 & 4095);
+    let pad = (if (r == 0) { 0 } else { al_wrap((4096 - r)) });
+    let align_p = (
+        (dmemsz > 0) &&
+        (
+            (pad > 0) &&
+            (
+                (al_wrap((r + (al_wrap((dmemsz - 1)) & 4095))) >= 4096) &&
+                (pad <= (al_wrap((code_end + dmemsz)) >> 7))
+            )
+        )
+    );
+    let off = (if al_truthy(&(align_p)) { al_wrap((off0 + pad)) } else { off0 });
+    cons(off, ((vbase + xa_be_a64_align_up(code_end, 65536)) + (off & 65535)))
+}
+
 /// Two-segment static Linux AArch64 ELF64 writer:
 /// Segment 0 (RX): ELF header + 2 Phdrs (176B) + 16B zero pad (32B aligned, 0x4000c0) + code-forms
 /// Segment 1 (RW): data-forms + bss, unpadded in the file and 64 KiB page-congruent in memory
@@ -2462,17 +2482,26 @@ pub fn xa_be_a64_emit_elf(code_forms: Val, data_forms: Val, bss_size: Val) -> Va
     let code_end = nth(0, cinfo);
     let tbl1 = nth(1, cinfo);
     let wcode = nth(2, cinfo);
-    let dseg = xa_be_a64_data_seg_layout(code_end, vbase);
+    let dseg0 = xa_be_a64_data_seg_layout(code_end, vbase);
+    let dlay0 = xa_be_a64_layout_loop(data_forms, 0, tail(dseg0), None, tbl1);
+    let data_sz0 = head(dlay0);
+    let bss_pad0 = xa_be_a64_align_pad(data_sz0, 8);
+    let dmemsz0 = ((data_sz0 + bss_pad0) + bss_size);
+    let dseg = xa_be_a64_data_seg_layout_pg(code_end, vbase, dmemsz0);
     let data_off = head(dseg);
     let data_vaddr = tail(dseg);
-    let dlay = xa_be_a64_layout_loop(data_forms, 0, data_vaddr, None, tbl1);
+    let dlay = if (data_vaddr == tail(dseg0)) {
+        dlay0
+    } else {
+        xa_be_a64_layout_loop(data_forms, 0, data_vaddr, None, tbl1)
+    };
     let data_sz = head(dlay);
     let tbl2 = tail(dlay);
     let bss_pad = xa_be_a64_align_pad(data_sz, 8);
     let bss_vaddr = ((data_vaddr + data_sz) + bss_pad);
+    let dmemsz = ((data_sz + bss_pad) + bss_size);
     let tbl3 = map_put(tbl2, "xa_bss_base", cons(bss_vaddr, None));
     let entry = xa_be_a64_lookup_lbl("_start", tbl3, true);
-    let dmemsz = ((data_sz + bss_pad) + bss_size);
     let r0 = xa_be_a64_push_ehdr(entry, 2, None);
     let r1 = xa_be_a64_push_phdr(5, 0, vbase, code_end, code_end, 65536, r0);
     let r2 = xa_be_a64_push_phdr(6, data_off, data_vaddr, data_sz, dmemsz, 65536, r1);

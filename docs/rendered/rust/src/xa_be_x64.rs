@@ -3049,11 +3049,24 @@ fn xa_be_x64_mir_inst_op(ins: Val, opstr: Val, c0: Val, vmap: Val, vrep_m: Val, 
     if (c0 == 108) {
         let c2 = (if (opstr.len() > 2) { al_at(opstr, 2) } else { 0 });
         let alloc_p = ((c2 == 97) && ((opstr == "l.alloc") || (opstr == "l.alloc.fill")));
-        let cold_alloc_p = (if al_truthy(&(alloc_p)) { (opstr == "l.alloc") } else { None });
+        let dir_p = if al_truthy(&(alloc_p)) {
+            if (opstr == "l.alloc") {
+                xa_be_x64_attr_flag_p(xa_air_inst_attrs(ins), "alloc-direct")
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let cold_alloc_p = (if al_truthy(&(alloc_p)) { ((opstr == "l.alloc") && (!al_truthy(&(dir_p)))) } else { None });
         let flags = (if al_truthy(&(cold_alloc_p)) { 257 } else { (if al_truthy(&(alloc_p)) { 1 } else { 0 }) });
         let con = xa_be_x64_mir_l_constraints(opstr, c2);
         let ukind = (con & 7);
-        let clobbers = xa_be_x64_mir_l_clobbers_con(opstr, c2, con, raw_args, all_caller_clobs);
+        let clobbers = if al_truthy(&(dir_p)) {
+            all_caller_clobs
+        } else {
+            xa_be_x64_mir_l_clobbers_con(opstr, c2, con, raw_args, all_caller_clobs)
+        };
         let uses = if (ukind == 0) {
             if vrep_m.is_none() {
                 xa_be_x64_mir_add_uses_nofixed_int(raw_args, vmap, None)

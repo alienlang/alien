@@ -4009,7 +4009,23 @@ template <typename A = AlVal>
   if (c0 == int64_t{108}) {
     const auto c2 = al_if((al_len(opstr) > int64_t{2}), [&]() { return al_at_c<2>(opstr); }, [&]() { return int64_t{0}; });
     const auto alloc_p = ((c2 == int64_t{97}) && (al_equal(opstr, "l.alloc") || al_equal(opstr, "l.alloc.fill")));
-    const auto cold_alloc_p = al_and(alloc_p, [&]() -> AlVal { return al_equal(opstr, "l.alloc"); });
+    const auto dir_p = al_and(
+      alloc_p,
+      [&]() -> AlVal {
+        return al_and(
+          al_equal(opstr, "l.alloc"),
+          [&]() -> AlVal {
+            return xa_be_x64_attr_flag_p(xa_air_inst_attrs(ins), "alloc-direct");
+          }
+        );
+      }
+    );
+    const auto cold_alloc_p = al_and(
+      alloc_p,
+      [&]() -> AlVal {
+        return (al_equal(opstr, "l.alloc") && (!al_truthy(dir_p)));
+      }
+    );
     const auto flags = [&]() -> AlVal {
       if (al_truthy(cold_alloc_p)) {
         return int64_t{257};
@@ -4021,7 +4037,7 @@ template <typename A = AlVal>
     }();
     const auto con = xa_be_x64_mir_l_constraints(opstr, c2);
     const auto ukind = (con & int64_t{7});
-    const auto clobbers = xa_be_x64_mir_l_clobbers_con(opstr, c2, con, raw_args, all_caller_clobs);
+    const auto clobbers = al_if(al_truthy(dir_p), [&]() { return all_caller_clobs; }, [&]() { return xa_be_x64_mir_l_clobbers_con(opstr, c2, con, raw_args, all_caller_clobs); });
     const auto uses = [&]() -> AlVal {
       if (ukind == int64_t{0}) {
         if (al_is_null(vrep_m)) {

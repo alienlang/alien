@@ -3252,7 +3252,10 @@ private fun xaBeX64MirInstOp(ins: Any?, opstr: Any?, c0: Any?, vmap: Any?, vrepM
         c0 == 108L -> {
             val c2 = if (opstr.size > 2L) byte(opstr, 2L) else 0L
             val allocP = (c2 == 97L && (opstr == "l.alloc" || opstr == "l.alloc.fill"))
-            val coldAllocP = (allocP != null && opstr == "l.alloc")
+            val dirP = (allocP != null &&
+                opstr == "l.alloc" &&
+                (xaBeX64AttrFlagP(xaAirInstAttrs(ins), "alloc-direct")) != null)
+            val coldAllocP = (allocP != null && opstr == "l.alloc" && !(dirP != null))
             val flags = run {
                 when {
                     coldAllocP != null -> {
@@ -3268,7 +3271,7 @@ private fun xaBeX64MirInstOp(ins: Any?, opstr: Any?, c0: Any?, vmap: Any?, vrepM
             }
             val con = xaBeX64MirLConstraints(opstr, c2)
             val ukind = con and 7L
-            val clobbers = xaBeX64MirLClobbersCon(opstr, c2, con, rawArgs, allCallerClobs)
+            val clobbers = if (dirP != null) allCallerClobs else xaBeX64MirLClobbersCon(opstr, c2, con, rawArgs, allCallerClobs)
             val uses = run {
                 if (ukind == 0L) {
                     if (vrepM == null) {

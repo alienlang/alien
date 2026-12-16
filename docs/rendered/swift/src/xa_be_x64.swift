@@ -2858,7 +2858,10 @@ private func xaBeX64MirInstOp(_ ins: Any?, _ opstr: Any?, _ c0: Any?, _ vmap: An
     if c0 == 108 {
         let c2 = (Int64(opstr.count) > 2 ? byte(opstr, 2) : 0)
         let allocP = (c2 == 97 && (opstr == "l.alloc" || opstr == "l.alloc.fill"))
-        let coldAllocP = (allocP != nil && opstr == "l.alloc")
+        let dirP = (allocP != nil &&
+            opstr == "l.alloc" &&
+            (xaBeX64AttrFlagP(xaAirInstAttrs(ins), "alloc-direct")) != nil)
+        let coldAllocP = (allocP != nil && opstr == "l.alloc" && !(dirP != nil))
         let flags = ({
             if coldAllocP != nil {
                 return 257
@@ -2870,7 +2873,7 @@ private func xaBeX64MirInstOp(_ ins: Any?, _ opstr: Any?, _ c0: Any?, _ vmap: An
         }())
         let con = xaBeX64MirLConstraints(opstr, c2)
         let ukind = con & 7
-        let clobbers = xaBeX64MirLClobbersCon(opstr, c2, con, rawArgs, allCallerClobs)
+        let clobbers = (dirP != nil ? allCallerClobs : xaBeX64MirLClobbersCon(opstr, c2, con, rawArgs, allCallerClobs))
         let uses = ({
             if ukind == 0 {
                 if vrepM == nil {

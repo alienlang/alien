@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 189 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 190 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -511,6 +511,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 [[nodiscard]] AlVal xa_air_h2l_word_pushf_p(auto cname, auto args, auto valtbl, auto dst);
 [[nodiscard]] AlVal xa_air_h2l_word_emit_mulhi(auto a_op, auto b_op, auto a_fix, auto b_fix, auto a_const, auto b_const, auto dst, auto st);
 [[nodiscard]] AlVal xa_air_h2l_word_emit_push(auto args, auto k, auto kf, auto float_, auto ksb, auto dst, auto st);
+[[nodiscard]] AlVal xa_air_h2l_word_push_direct(auto args, auto uv, auto u64v, auto dst, auto st);
 [[nodiscard]] AlVal xa_air_h2l_word_push_val(auto x_op, auto float_, auto kf, auto fail, auto src, auto st);
 [[nodiscard]] AlVal xa_air_h2l_word_push_raw(auto x_op, auto fk, auto fv, auto st);
 [[nodiscard]] AlVal xa_air_h2l_word_push_cold(auto args, auto uv, auto u64v, auto st);
@@ -1887,110 +1888,155 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   const auto x_op = al_nth(int64_t{2}, args);
   const auto uv = al_if(al_truthy(float_), [&]() { return xa_air_h2l_lookup_unboxed_f64(x_op, st); }, [&]() { return nullptr; });
   const auto u64v = al_if(((!al_truthy(float_)) && (k == int64_t{8})), [&]() { return xa_word_u64_lookup(x_op, st); }, [&]() { return nullptr; });
-  const auto src = xa_air_h2l_st_src(st);
-  const auto slow = xa_air_h2l_fresh_blk(st);
-  const auto fail = al_head(slow);
-  const auto join = xa_air_h2l_fresh_blk(al_tail(slow));
-  const auto xr = al_if((!al_is_null(u64v)), [&]() { return al_cons(u64v, al_tail(join)); }, [&]() { return xa_air_h2l_word_push_val(x_op, float_, kf, fail, src, al_tail(join)); });
-  const auto sbm = xa_air_h2l_emit_fresh(
-    "i64",
-    "l.tc.load",
-    al_list(al_list(al_sym("imm-type"), "i64"), al_list(al_sym("imm-sym"), "sandbox")),
-    al_tail(xr)
-  );
-  const auto s0 = xa_air_h2l_guard(
-    "l.ne",
-    al_list(al_list(al_sym("var"), al_head(sbm)), al_list(al_sym("imm-i"), int64_t{2})),
-    fail,
-    src,
-    al_tail(sbm)
-  );
-  const auto s1 = al_if(al_truthy(ksb), [&]() { return s0; }, [&]() { return xa_air_h2l_emit_subtag_guard(sb_op, int64_t{208}, fail, src, s0); });
-  const auto s3 = xa_air_h2l_word_owner_guard(sb_op, fail, src, s1);
-  const auto nr = xa_air_h2l_emit_fresh(
-    "i64",
-    "l.load",
-    al_list(al_list(al_sym("imm-type"), "i64"), sb_op, al_list(al_sym("imm-i"), int64_t{3})),
-    s3
-  );
-  const auto capr = xa_air_h2l_emit_fresh(
-    "i64",
-    "l.load",
-    al_list(
-      al_list(al_sym("imm-type"), "i64"),
-      sb_op,
-      al_list(al_sym("imm-i"), int64_t{11})
-    ),
-    al_tail(nr)
-  );
-  const auto endr = xa_air_h2l_emit_fresh(
-    "i64",
-    "l.add",
-    al_list(
-      al_list(al_sym("var"), al_head(nr)),
+  if (al_truthy(xa_air_h2l_st_sz_p(st))) {
+    return xa_air_h2l_word_push_direct(args, uv, u64v, dst, st);
+  } else {
+    const auto src = xa_air_h2l_st_src(st);
+    const auto slow = xa_air_h2l_fresh_blk(st);
+    const auto fail = al_head(slow);
+    const auto join = xa_air_h2l_fresh_blk(al_tail(slow));
+    const auto xr = al_if((!al_is_null(u64v)), [&]() { return al_cons(u64v, al_tail(join)); }, [&]() { return xa_air_h2l_word_push_val(x_op, float_, kf, fail, src, al_tail(join)); });
+    const auto sbm = xa_air_h2l_emit_fresh(
+      "i64",
+      "l.tc.load",
+      al_list(al_list(al_sym("imm-type"), "i64"), al_list(al_sym("imm-sym"), "sandbox")),
+      al_tail(xr)
+    );
+    const auto s0 = xa_air_h2l_guard(
+      "l.ne",
+      al_list(al_list(al_sym("var"), al_head(sbm)), al_list(al_sym("imm-i"), int64_t{2})),
+      fail,
+      src,
+      al_tail(sbm)
+    );
+    const auto s1 = al_if(al_truthy(ksb), [&]() { return s0; }, [&]() { return xa_air_h2l_emit_subtag_guard(sb_op, int64_t{208}, fail, src, s0); });
+    const auto s3 = xa_air_h2l_word_owner_guard(sb_op, fail, src, s1);
+    const auto nr = xa_air_h2l_emit_fresh(
+      "i64",
+      "l.load",
+      al_list(al_list(al_sym("imm-type"), "i64"), sb_op, al_list(al_sym("imm-i"), int64_t{3})),
+      s3
+    );
+    const auto capr = xa_air_h2l_emit_fresh(
+      "i64",
+      "l.load",
       al_list(
-        al_sym("imm-i"),
-        al_if((k == int64_t{7}), [&]() { return int64_t{8}; }, [&]() { return k; })
-      )
-    ),
-    al_tail(capr)
-  );
-  const auto s4 = xa_air_h2l_guard(
-    "l.ule",
-    al_list(al_list(al_sym("var"), al_head(endr)), al_list(al_sym("var"), al_head(capr))),
-    fail,
-    src,
-    al_tail(endr)
-  );
-  const auto rw = [&]() -> AlVal {
-    if (!al_is_null(u64v)) {
-      return al_cons(al_list(al_sym("var"), u64v), s4);
-    } else {
-      return xa_air_h2l_word_push_raw(
-        x_op,
-        al_if(al_truthy(float_), [&]() { return k; }, [&]() { return int64_t{0}; }),
-        al_head(xr),
-        s4
-      );
-    }
-  }();
-  const auto s5 = xa_air_h2l_word_push_store(
-    sb_op,
-    al_list(al_sym("var"), al_head(nr)),
-    al_head(rw),
-    k,
-    al_tail(rw)
-  );
-  const auto n1 = xa_air_h2l_emit_fresh(
-    "i64",
-    "l.add",
-    al_list(al_list(al_sym("var"), al_head(nr)), al_list(al_sym("imm-i"), k)),
-    s5
-  );
-  const auto s6 = xa_air_h2l_emit_facts(
-    nullptr,
-    "l.store",
-    al_list(
-      al_list(al_sym("imm-type"), "i64"),
+        al_list(al_sym("imm-type"), "i64"),
+        sb_op,
+        al_list(al_sym("imm-i"), int64_t{11})
+      ),
+      al_tail(nr)
+    );
+    const auto endr = xa_air_h2l_emit_fresh(
+      "i64",
+      "l.add",
+      al_list(
+        al_list(al_sym("var"), al_head(nr)),
+        al_list(
+          al_sym("imm-i"),
+          al_if((k == int64_t{7}), [&]() { return int64_t{8}; }, [&]() { return k; })
+        )
+      ),
+      al_tail(capr)
+    );
+    const auto s4 = xa_air_h2l_guard(
+      "l.ule",
+      al_list(al_list(al_sym("var"), al_head(endr)), al_list(al_sym("var"), al_head(capr))),
+      fail,
+      src,
+      al_tail(endr)
+    );
+    const auto rw = [&]() -> AlVal {
+      if (!al_is_null(u64v)) {
+        return al_cons(al_list(al_sym("var"), u64v), s4);
+      } else {
+        return xa_air_h2l_word_push_raw(
+          x_op,
+          al_if(al_truthy(float_), [&]() { return k; }, [&]() { return int64_t{0}; }),
+          al_head(xr),
+          s4
+        );
+      }
+    }();
+    const auto s5 = xa_air_h2l_word_push_store(
       sb_op,
-      al_list(al_sym("imm-i"), int64_t{3}),
-      al_list(al_sym("var"), al_head(n1))
-    ),
-    nullptr,
-    nullptr,
-    al_tail(n1)
-  );
-  const auto s7 = xa_air_h2l_close_blk(
-    xa_air_h2l_jump_term(al_head(join), al_list(xa_air_v_op_arg1(sb_op)), src),
-    s6
-  );
-  const auto s8 = xa_air_h2l_open_blk(fail, nullptr, al_list("cold"), s7);
-  const auto ret = xa_air_h2l_word_push_cold(args, uv, u64v, s8);
-  const auto s9 = xa_air_h2l_close_blk(
-    xa_air_h2l_jump_term(al_head(join), al_list(al_head(ret)), src),
-    al_tail(ret)
-  );
-  return xa_air_h2l_open_blk(al_head(join), al_list(al_list(dst, "val", nullptr)), nullptr, s9);
+      al_list(al_sym("var"), al_head(nr)),
+      al_head(rw),
+      k,
+      al_tail(rw)
+    );
+    const auto n1 = xa_air_h2l_emit_fresh(
+      "i64",
+      "l.add",
+      al_list(al_list(al_sym("var"), al_head(nr)), al_list(al_sym("imm-i"), k)),
+      s5
+    );
+    const auto s6 = xa_air_h2l_emit_facts(
+      nullptr,
+      "l.store",
+      al_list(
+        al_list(al_sym("imm-type"), "i64"),
+        sb_op,
+        al_list(al_sym("imm-i"), int64_t{3}),
+        al_list(al_sym("var"), al_head(n1))
+      ),
+      nullptr,
+      nullptr,
+      al_tail(n1)
+    );
+    const auto s7 = xa_air_h2l_close_blk(
+      xa_air_h2l_jump_term(al_head(join), al_list(xa_air_v_op_arg1(sb_op)), src),
+      s6
+    );
+    const auto s8 = xa_air_h2l_open_blk(fail, nullptr, al_list("cold"), s7);
+    const auto ret = xa_air_h2l_word_push_cold(args, uv, u64v, s8);
+    const auto s9 = xa_air_h2l_close_blk(
+      xa_air_h2l_jump_term(al_head(join), al_list(al_head(ret)), src),
+      al_tail(ret)
+    );
+    return xa_air_h2l_open_blk(al_head(join), al_list(al_list(dst, "val", nullptr)), nullptr, s9);
+  }
+}
+
+/// Size-compact `-Os`/`--wasm-compact` direct `call.rt` lowering for `rt_fbip_strbuf_push_*`, re-boxing elided f64/u64.
+// local
+[[nodiscard]] AlVal xa_air_h2l_word_push_direct(auto args, auto uv, auto u64v, auto dst, auto st) {
+  if (!al_is_null(uv)) {
+    const auto bx = xa_air_h2l_box_f64_to(uv, nullptr, nullptr, nullptr, st);
+    return xa_air_h2l_emit_dst(
+      dst,
+      "val",
+      "call.rt",
+      al_list(
+        al_nth(int64_t{0}, args),
+        al_nth(int64_t{1}, args),
+        al_list(al_sym("var"), al_head(bx))
+      ),
+      nullptr,
+      al_tail(bx)
+    );
+  } else if (!al_is_null(u64v)) {
+    const auto bx = xa_air_h2l_emit_fresh(
+      "val",
+      "call.rt",
+      al_list(al_list(al_sym("imm-sym"), "rt_w1d_u64_to_val"), al_list(al_sym("var"), u64v)),
+      st
+    );
+    return xa_air_h2l_emit_dst(
+      dst,
+      "val",
+      "call.rt",
+      al_list(
+        al_nth(int64_t{0}, args),
+        al_nth(int64_t{1}, args),
+        al_list(al_sym("var"), al_head(bx))
+      ),
+      nullptr,
+      al_tail(bx)
+    );
+  } else {
+    return xa_air_h2l_emit_dst(dst, "val", "call.rt", args, nullptr, st);
+  }
 }
 
 /// Value check of an inline append, as `(f64-var . state)`: the fixnum tag guard of an integer append (skipped when

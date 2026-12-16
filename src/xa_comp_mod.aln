@@ -461,7 +461,7 @@
     (t nil)))
 
 ;; True when `symord` uses the compact length-prefixed startup intern loop (`>= 4` symbols, all `<= 255` bytes).
-(def- xa-init-syms-loop-p (symord) -> bool
+(def xa-init-syms-loop-p (symord) -> bool
   (let ((n (xa-list-len symord)))
     (and (fx>= n 4) (fx<= (fx* n 8) 2147483640) (xa-init-syms-len-ok-p symord))))
 

@@ -1943,6 +1943,8 @@
       (vec repo need-cd "p2bdiet" (xrt-aln-script repo "tests/compiler/p2b_native_diet_test.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "rodata-const-section" ""
       (vec repo need-cd "rodata" (xrt-aln-script repo "tests/compiler/rodata_const_section_test.aln" nil) env-s))
+    (xrt-mk-job 'temp-cmd "os-size-opt" ""
+      (vec repo need-cd "ossize" (xrt-aln-script repo "tests/compiler/os_size_opt_test.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "p3-a64-static-quote" ""
       (vec repo need-cd "p3a64qs" (xrt-aln-script repo "tests/compiler/p3_a64_static_quote_test.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "w13b-layout-sites" ""
