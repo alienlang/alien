@@ -806,36 +806,30 @@ def xa_ffi_validate_externs_loop(exts, isa, sym_pfx, funs, tbl):
 def xa_ffi_cli_obj_val_flag_p(a):
     return xa_set_has(
         a,
-        " --target --out-obj --gc-size --lib-prefix --emit-header --emit-modulemap --minos --sdk-version --caps --file --aln-manifest --wasm-min-pages --wasm-max-pages --wasm-stack-size --debug-comp-dir --debug-src --debug-rt --debug-rt-root "
+        " --target --out-obj --gc-size --lib-prefix --lib-tc --emit-header --emit-modulemap --minos --sdk-version --caps --file --aln-manifest --mod-cache --mod-cache-comp-fp --wasm-min-pages --wasm-max-pages --wasm-stack-size --debug-comp-dir --debug-src --debug-rt --debug-rt-root --debug-map "
     )
 
-# Scan compiler argv after `--` for `--strict-c-abi`, skipping values of value-taking object flags.
-def xa_ffi_cli_strict_c_abi_after_dd_p(argv, seen_dd):
+# Scan delimited post-`--` object-CLI argv for `--strict-c-abi`, skipping values of value-taking object flags.
+def xa_ffi_cli_strict_c_abi_after_dd_p(argv):
     if (not pairp(argv)):
         return None
     else:
         a = head(argv)
         rest = tail(argv)
-        if (not al_truthy(seen_dd)):
-            return xa_ffi_cli_strict_c_abi_after_dd_p(rest, al_equal(a, "--"))
-        elif al_equal(a, "--strict-c-abi"):
+        if al_equal(a, "--strict-c-abi"):
             return True
         elif al_truthy(xa_ffi_cli_obj_val_flag_p(a)):
             if pairp(rest):
-                return xa_ffi_cli_strict_c_abi_after_dd_p(tail(rest), True)
+                return xa_ffi_cli_strict_c_abi_after_dd_p(tail(rest))
             else:
                 return None
         else:
-            return xa_ffi_cli_strict_c_abi_after_dd_p(rest, True)
+            return xa_ffi_cli_strict_c_abi_after_dd_p(rest)
 
 # Return true when `--strict-c-abi` was passed after `--` in the compiler process argv (nil under Stage-0 VM).
 # !caps: (!io !try)
 def xa_ffi_cli_strict_c_abi_p():
-    r = xa_try((lambda : sys_argv()))
-    if (al_eq(r[0], sym("ok")) and pairp(r[1])):
-        return xa_ffi_cli_strict_c_abi_after_dd_p(tail(r[1]), None)
-    else:
-        return None
+    return xa_ffi_cli_strict_c_abi_after_dd_p(xa_cli_argv_after_dd())
 
 # Return true when C FFI parameter type `fty` is `i64` (int64_t) targeting a narrow 61-bit Alien `i64`/`fixnum` param.
 def xa_ffi_strict_i64_narrow_p(fty, nty, raw_ty):
@@ -2406,6 +2400,7 @@ def xa_ffi_cstr_rt_bail_p(nm):
                         "rt_prim_oob_val",
                         "rt_div_zero",
                         "rt_b_error",
+                        "rt_b_error_str",
                         "rt_sb_stack_err",
                         "rt_b_char_code_at",
                         "rt_b_string_length",

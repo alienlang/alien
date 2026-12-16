@@ -1,6 +1,6 @@
 % [Alien pure view (erlang) | 103 fns, 0 structs | 2 effectful]
 -module(alien_mod).
--export([xa_be_a64_emit_sp_addr/3, xa_be_a64_ffi_norm_ty/1, xa_be_a64_ffi_param_ty/1, xa_be_a64_ffi_canon_params_loop/3, xa_be_a64_find_extern_params/2, xa_be_a64_ext_arg_tys_loop/4, xa_be_a64_classify_args/3, xa_be_a64_stack_arg_bytes_loop/3, xa_be_a64_emit_ext_stack_args_loop/10, xa_be_a64_ext_reg_pairs_loop/6, xa_be_a64_emit_ext_reg_args/7, xa_be_a64_emit_call_ext/11, xa_be_a64_emit_scrub_list/3, xa_be_a64_move_stage_to_dsts/7, xa_be_a64_emit_arena_exit/9, xa_be_a64_emit_catch_enter/4, xa_be_a64_emit_fpr_binop/11, xa_be_a64_op_fpr_reg/4, xa_be_a64_emit_fma_op/11, xa_be_a64_emit_fma/10, xa_be_a64_emit_fcvt/9, xa_be_a64_emit_fcmp_flags/7, xa_be_a64_fcmp_single_cc/1, xa_be_a64_emit_fcmp/8, xa_be_a64_minos_major/1, xa_be_a64_mt_opts_with_lse/2, xa_be_a64_mt_opts_with_dotprod/2, xa_be_a64_cmod_with_dotprod/2, xa_be_a64_cmod_with_lse/2, xa_be_a64_use_lse_p/1, xa_be_a64_cli_lse_after_dd_p/3, xa_be_a64_cli_lse_p/0, xa_be_a64_cli_dotprod_p/0, xa_be_a64_use_dotprod_p/1, xa_be_a64_emit_atomic/9, xa_be_a64_v_arr_of/1, xa_be_a64_v_mem_wk/1, xa_be_a64_v_src/7, xa_be_a64_v_dst_reg/2, xa_be_a64_v_put/4, xa_be_a64_op_gpr_reg/4, xa_be_a64_v_addr/7, xa_be_a64_emit_v_load/8, xa_be_a64_emit_v_store/7, xa_be_a64_emit_v_pack/10, xa_be_a64_emit_v_broadcast/8, xa_be_a64_simd_lane_step/7, xa_be_a64_simd_lane_loop/8, xa_be_a64_emit_v_lane_op/11, xa_be_a64_v_chk_inst/4, xa_be_a64_v_wide_ty_p/1, xa_be_a64_v_wide_ops_p/2, xa_be_a64_v_neon_mn/2, xa_be_a64_v_op_arr/2, xa_be_a64_emit_v_neon_minmax/10, xa_be_a64_emit_v_neon_bin/10, xa_be_a64_emit_v_neon_un/9, xa_be_a64_emit_v_neon_fma/11, xa_be_a64_emit_v_widen/8, xa_be_a64_emit_v_extract/10, xa_be_a64_v_mask_fold_loop/4, xa_be_a64_emit_v_movemask/8, xa_be_a64_emit_v_neon_reduce/8, xa_be_a64_simd_red_float_step/5, xa_be_a64_simd_red_float_loop/8, xa_be_a64_simd_red_int_loop/8, xa_be_a64_emit_v_reduce/8, xa_be_a64_sys_num/1, xa_be_a64_cmp_op_cc/1, xa_be_a64_emit_select_csel/11, xa_be_a64_emit_select_fcsel/9, xa_be_a64_sel_arm_kind/4, xa_be_a64_emit_memcpy_unroll/3, xa_be_a64_fold_trunc_imm/2, xa_be_a64_lower_inst_op/7, xa_be_a64_imm_pow2_k62/1, xa_be_a64_emit_mul_ovf_core/14]).
+-export([xa_be_a64_emit_sp_addr/3, xa_be_a64_ffi_norm_ty/1, xa_be_a64_ffi_param_ty/1, xa_be_a64_ffi_canon_params_loop/3, xa_be_a64_find_extern_params/2, xa_be_a64_ext_arg_tys_loop/4, xa_be_a64_classify_args/3, xa_be_a64_stack_arg_bytes_loop/3, xa_be_a64_emit_ext_stack_args_loop/10, xa_be_a64_ext_reg_pairs_loop/6, xa_be_a64_emit_ext_reg_args/7, xa_be_a64_emit_call_ext/11, xa_be_a64_emit_scrub_list/3, xa_be_a64_move_stage_to_dsts/7, xa_be_a64_emit_arena_exit/9, xa_be_a64_emit_catch_enter/4, xa_be_a64_emit_fpr_binop/11, xa_be_a64_op_fpr_reg/4, xa_be_a64_emit_fma_op/11, xa_be_a64_emit_fma/10, xa_be_a64_emit_fcvt/9, xa_be_a64_emit_fcmp_flags/7, xa_be_a64_fcmp_single_cc/1, xa_be_a64_emit_fcmp/8, xa_be_a64_minos_major/1, xa_be_a64_mt_opts_with_lse/2, xa_be_a64_mt_opts_with_dotprod/2, xa_be_a64_cmod_with_dotprod/2, xa_be_a64_cmod_with_lse/2, xa_be_a64_use_lse_p/1, xa_be_a64_cli_lse_after_dd_p/2, xa_be_a64_cli_lse_p/0, xa_be_a64_cli_dotprod_p/0, xa_be_a64_use_dotprod_p/1, xa_be_a64_emit_atomic/9, xa_be_a64_v_arr_of/1, xa_be_a64_v_mem_wk/1, xa_be_a64_v_src/7, xa_be_a64_v_dst_reg/2, xa_be_a64_v_put/4, xa_be_a64_op_gpr_reg/4, xa_be_a64_v_addr/7, xa_be_a64_emit_v_load/8, xa_be_a64_emit_v_store/7, xa_be_a64_emit_v_pack/10, xa_be_a64_emit_v_broadcast/8, xa_be_a64_simd_lane_step/7, xa_be_a64_simd_lane_loop/8, xa_be_a64_emit_v_lane_op/11, xa_be_a64_v_chk_inst/4, xa_be_a64_v_wide_ty_p/1, xa_be_a64_v_wide_ops_p/2, xa_be_a64_v_neon_mn/2, xa_be_a64_v_op_arr/2, xa_be_a64_emit_v_neon_minmax/10, xa_be_a64_emit_v_neon_bin/10, xa_be_a64_emit_v_neon_un/9, xa_be_a64_emit_v_neon_fma/11, xa_be_a64_emit_v_widen/8, xa_be_a64_emit_v_extract/10, xa_be_a64_v_mask_fold_loop/4, xa_be_a64_emit_v_movemask/8, xa_be_a64_emit_v_neon_reduce/8, xa_be_a64_simd_red_float_step/5, xa_be_a64_simd_red_float_loop/8, xa_be_a64_simd_red_int_loop/8, xa_be_a64_emit_v_reduce/8, xa_be_a64_sys_num/1, xa_be_a64_cmp_op_cc/1, xa_be_a64_emit_select_csel/11, xa_be_a64_emit_select_fcsel/9, xa_be_a64_sel_arm_kind/4, xa_be_a64_emit_memcpy_unroll/3, xa_be_a64_fold_trunc_imm/2, xa_be_a64_lower_inst_op/7, xa_be_a64_imm_pow2_k62/1, xa_be_a64_emit_mul_ovf_core/14]).
 
 %% Materialize `sp + off` into GPR rd (using `add rd, sp, #0` for off 0 since `mov` from sp needs the add form).
 xa_be_a64_emit_sp_addr(Rd, Off, St) ->
@@ -1005,25 +1005,22 @@ xa_be_a64_use_lse_p(Cmod) ->
 
 %% Scan argv tail after `--` for `--a64-lse` (`'on`) / `--no-a64-lse` (`'off`), skipping value-taking object flags;
 %% last flag wins, else `nil`.
-xa_be_a64_cli_lse_after_dd_p(Argv, SeenDd, Mode) ->
+xa_be_a64_cli_lse_after_dd_p(Argv, Mode) ->
     case (not (is_list(Argv) andalso Argv =/= [])) of
         true -> Mode;
         false ->
             A = al_car(Argv),
             Rest = al_cdr(Argv),
-            case (not al_truthy(SeenDd)) of
-                true -> xa_be_a64_cli_lse_after_dd_p(Rest, (A =:= "--"), Mode);
-                false -> case (A =:= "--a64-lse") of
-                    true -> xa_be_a64_cli_lse_after_dd_p(Rest, true, on);
-                    false -> case (A =:= "--no-a64-lse") of
-                        true -> xa_be_a64_cli_lse_after_dd_p(Rest, true, off);
-                        false -> case al_truthy(xa_ffi_cli_obj_val_flag_p(A)) of
-                            true -> case (is_list(Rest) andalso Rest =/= []) of
-                                true -> xa_be_a64_cli_lse_after_dd_p(al_cdr(Rest), true, Mode);
-                                false -> Mode
-                            end;
-                            false -> xa_be_a64_cli_lse_after_dd_p(Rest, true, Mode)
-                        end
+            case (A =:= "--a64-lse") of
+                true -> xa_be_a64_cli_lse_after_dd_p(Rest, on);
+                false -> case (A =:= "--no-a64-lse") of
+                    true -> xa_be_a64_cli_lse_after_dd_p(Rest, off);
+                    false -> case al_truthy(xa_ffi_cli_obj_val_flag_p(A)) of
+                        true -> case (is_list(Rest) andalso Rest =/= []) of
+                            true -> xa_be_a64_cli_lse_after_dd_p(al_cdr(Rest), Mode);
+                            false -> Mode
+                        end;
+                        false -> xa_be_a64_cli_lse_after_dd_p(Rest, Mode)
                     end
                 end
             end
@@ -1032,33 +1029,26 @@ xa_be_a64_cli_lse_after_dd_p(Argv, SeenDd, Mode) ->
 %% Return `'on`, `'off`, or `nil` based on `--a64-lse` / `--no-a64-lse` after `--` in compiler process argv.
 % !caps: (!io !try)
 xa_be_a64_cli_lse_p() ->
-    R = al_try(fun() -> sys_argv() end),
-    case ((al_at(R, 0) =:= ok) andalso al_pairp(al_at(R, 1))) of
-        true -> xa_be_a64_cli_lse_after_dd_p(al_cdr(al_at(R, 1)), nil, nil);
-        false -> nil
-    end.
+    xa_be_a64_cli_lse_after_dd_p(xa_cli_argv_after_dd(), nil).
 
-%% Scan argv tail after `--` for `--a64-dotprod` (`'on`) / `--no-a64-dotprod` (`'off`), skipping value flags.
+%% Scan delimited post-`--` argv for `--a64-dotprod` (`'on`) / `--no-a64-dotprod` (`'off`), skipping value flags.
 % local
-xa_be_a64_cli_dp_after_dd_p(Argv, SeenDd, Mode) ->
+xa_be_a64_cli_dp_after_dd_p(Argv, Mode) ->
     case (not (is_list(Argv) andalso Argv =/= [])) of
         true -> Mode;
         false ->
             A = al_car(Argv),
             Rest = al_cdr(Argv),
-            case (not al_truthy(SeenDd)) of
-                true -> xa_be_a64_cli_dp_after_dd_p(Rest, (A =:= "--"), Mode);
-                false -> case (A =:= "--a64-dotprod") of
-                    true -> xa_be_a64_cli_dp_after_dd_p(Rest, true, on);
-                    false -> case (A =:= "--no-a64-dotprod") of
-                        true -> xa_be_a64_cli_dp_after_dd_p(Rest, true, off);
-                        false -> case al_truthy(xa_ffi_cli_obj_val_flag_p(A)) of
-                            true -> case (is_list(Rest) andalso Rest =/= []) of
-                                true -> xa_be_a64_cli_dp_after_dd_p(al_cdr(Rest), true, Mode);
-                                false -> Mode
-                            end;
-                            false -> xa_be_a64_cli_dp_after_dd_p(Rest, true, Mode)
-                        end
+            case (A =:= "--a64-dotprod") of
+                true -> xa_be_a64_cli_dp_after_dd_p(Rest, on);
+                false -> case (A =:= "--no-a64-dotprod") of
+                    true -> xa_be_a64_cli_dp_after_dd_p(Rest, off);
+                    false -> case al_truthy(xa_ffi_cli_obj_val_flag_p(A)) of
+                        true -> case (is_list(Rest) andalso Rest =/= []) of
+                            true -> xa_be_a64_cli_dp_after_dd_p(al_cdr(Rest), Mode);
+                            false -> Mode
+                        end;
+                        false -> xa_be_a64_cli_dp_after_dd_p(Rest, Mode)
                     end
                 end
             end
@@ -1067,11 +1057,7 @@ xa_be_a64_cli_dp_after_dd_p(Argv, SeenDd, Mode) ->
 %% Return `'on`, `'off`, or `nil` based on `--a64-dotprod` / `--no-a64-dotprod` after `--` in compiler process argv.
 % !caps: (!io !try)
 xa_be_a64_cli_dotprod_p() ->
-    R = al_try(fun() -> sys_argv() end),
-    case ((al_at(R, 0) =:= ok) andalso al_pairp(al_at(R, 1))) of
-        true -> xa_be_a64_cli_dp_after_dd_p(al_cdr(al_at(R, 1)), nil, nil);
-        false -> nil
-    end.
+    xa_be_a64_cli_dp_after_dd_p(xa_cli_argv_after_dd(), nil).
 
 %% Return true when AArch64 ARMv8.2-A `+dotprod` `sdot` should be emitted (pure: OFF by default on every AArch64
 %% target, including Apple iOS/macOS, enabled only when explicit `--a64-dotprod` sets `mt-opts` slot 8).
@@ -5371,11 +5357,6 @@ al_str(X) when is_float(X) -> float_to_list(X, [{decimals, 16}, compact]);
 al_str(X) when is_atom(X) -> atom_to_list(X);
 al_str(X) when is_list(X) -> X;
 al_str(X) -> lists:flatten(io_lib:format("~p", [X])).
-
-al_try(Thunk) ->
-    try {al_vec, [ok, Thunk()]}
-    catch _:Reason -> {al_vec, [err, Reason]}
-    end.
 
 al_pairp([_ | _]) -> true;
 al_pairp(_) -> false.

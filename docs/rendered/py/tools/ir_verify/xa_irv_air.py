@@ -1951,6 +1951,7 @@ def xav_air_builtin_clo_names() -> XaiStrList:
         "sys-getcwd",
         "sys-lstat",
         "sys-mkdir",
+        "sys-random-bytes",
         "sys-readdir",
         "sys-readlink",
         "sys-rename",

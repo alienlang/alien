@@ -123,7 +123,7 @@
                                     "  if (instance.exports.bv_sum(p, 16) !== exp) process.exit(3);"
                                     "}")
                                   "\n")))
-                         (_rn (must-run (list node-bin "--experimental-wasm-return_call" js) "run wasm32 cbv")))
+                         (_rn (must-run (list node-bin js) "run wasm32 cbv")))
                     "ok")
                   (progn (print "[SKIP] node unavailable; skipping live wasm32 c-bytes-view check") "skip"))))
     nil))

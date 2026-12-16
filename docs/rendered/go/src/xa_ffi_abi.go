@@ -86,7 +86,6 @@ func alAt(v any, i int64) any {
 		return nil
 	}
 }
-func alVecRef(v any, i int64) any { return alAt(v, i) }
 func alLen(v any) int64 {
 	switch x := v.(type) {
 	case string:
@@ -1023,29 +1022,27 @@ func xaFfiValidateExternsLoop(exts any, isa any, symPfx any, funs any, tbl any) 
 func xaFfiCliObjValFlagP(a any) any {
 	return xaSetHas(
 		a,
-		" --target --out-obj --gc-size --lib-prefix --emit-header --emit-modulemap --minos --sdk-version --caps --file --aln-manifest --wasm-min-pages --wasm-max-pages --wasm-stack-size --debug-comp-dir --debug-src --debug-rt --debug-rt-root ",
+		" --target --out-obj --gc-size --lib-prefix --lib-tc --emit-header --emit-modulemap --minos --sdk-version --caps --file --aln-manifest --mod-cache --mod-cache-comp-fp --wasm-min-pages --wasm-max-pages --wasm-stack-size --debug-comp-dir --debug-src --debug-rt --debug-rt-root --debug-map ",
 	)
 }
 
-// Scan compiler argv after `--` for `--strict-c-abi`, skipping values of value-taking object flags.
-func xaFfiCliStrictCAbiAfterDdP(argv any, seenDd any) any {
+// Scan delimited post-`--` object-CLI argv for `--strict-c-abi`, skipping values of value-taking object flags.
+func xaFfiCliStrictCAbiAfterDdP(argv any) any {
 	if (!pairp(argv)) {
 		return nil
 	} else {
 		a := alHead(argv)
 		rest := alTail(argv)
-		if (!alTruthy(seenDd)) {
-			return xaFfiCliStrictCAbiAfterDdP(rest, alEqual(a, "--"))
-		} else if alEqual(a, "--strict-c-abi") {
+		if alEqual(a, "--strict-c-abi") {
 			return true
 		} else if alTruthy(xaFfiCliObjValFlagP(a)) {
 			if pairp(rest) {
-				return xaFfiCliStrictCAbiAfterDdP(alTail(rest), true)
+				return xaFfiCliStrictCAbiAfterDdP(alTail(rest))
 			} else {
 				return nil
 			}
 		} else {
-			return xaFfiCliStrictCAbiAfterDdP(rest, true)
+			return xaFfiCliStrictCAbiAfterDdP(rest)
 		}
 	}
 }
@@ -1053,16 +1050,7 @@ func xaFfiCliStrictCAbiAfterDdP(argv any, seenDd any) any {
 // Return true when `--strict-c-abi` was passed after `--` in the compiler process argv (nil under Stage-0 VM).
 // !caps: (!io !try)
 func xaFfiCliStrictCAbiP() any {
-	r := xaTry(
-		func() any {
-			return sysArgv()
-		},
-	)
-	if (alEq(alVecRef(r, 0), alSym("ok")) && pairp(alVecRef(r, 1))) {
-		return xaFfiCliStrictCAbiAfterDdP(alTail(alVecRef(r, 1)), nil)
-	} else {
-		return nil
-	}
+	return xaFfiCliStrictCAbiAfterDdP(xaCliArgvAfterDd())
 }
 
 // Return true when C FFI parameter type `fty` is `i64` (int64_t) targeting a narrow 61-bit Alien `i64`/`fixnum` param.
@@ -2993,6 +2981,7 @@ func xaFfiCstrRtBailP(nm any) any {
 									"rt_prim_oob_val",
 									"rt_div_zero",
 									"rt_b_error",
+									"rt_b_error_str",
 									"rt_sb_stack_err",
 									"rt_b_char_code_at",
 									"rt_b_string_length",

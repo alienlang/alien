@@ -7,14 +7,18 @@
 
 ;; Return true when `av` names a freestanding target (`--target x86-64-none` / `aarch64-none` or alias).
 (def xa-fs-argv-freestanding-p (av)
-  (cond
-    ((null av) nil)
-    ((and (equal (car av) "--target") (pairp (cdr av)))
-     (let ((td (xa-tgt-lookup (car (cdr av)))))
-       (if (and (pairp td) (xa-tgt-freestanding-p td))
-         t
-         (xa-fs-argv-freestanding-p (cdr (cdr av))))))
-    (t (xa-fs-argv-freestanding-p (cdr av)))))
+  (if (not (pairp av))
+    nil
+    (let ((a (car av)) (rest (cdr av)))
+      (cond
+        ((and (equal a "--target") (pairp rest))
+         (let ((td (xa-tgt-lookup (car rest))))
+           (if (and (pairp td) (xa-tgt-freestanding-p td))
+             t
+             (xa-fs-argv-freestanding-p (cdr rest)))))
+        ((xa-ffi-cli-obj-val-flag-p a)
+         (if (pairp rest) (xa-fs-argv-freestanding-p (cdr rest)) nil))
+        (t (xa-fs-argv-freestanding-p rest))))))
 
 ;; True when string `s` starts with prefix `pfx`.
 (def- xa-fs-pfx-p (s pfx)

@@ -795,65 +795,53 @@ def xa_be_a64_use_lse_p(cmod):
 
 # Scan argv tail after `--` for `--a64-lse` (`'on`) / `--no-a64-lse` (`'off`), skipping value-taking object flags;
 # last flag wins, else `nil`.
-def xa_be_a64_cli_lse_after_dd_p(argv, seen_dd, mode):
+def xa_be_a64_cli_lse_after_dd_p(argv, mode):
     if (not pairp(argv)):
         return mode
     else:
         a = head(argv)
         rest = tail(argv)
-        if (not al_truthy(seen_dd)):
-            return xa_be_a64_cli_lse_after_dd_p(rest, al_equal(a, "--"), mode)
-        elif al_equal(a, "--a64-lse"):
-            return xa_be_a64_cli_lse_after_dd_p(rest, True, sym("on"))
+        if al_equal(a, "--a64-lse"):
+            return xa_be_a64_cli_lse_after_dd_p(rest, sym("on"))
         elif al_equal(a, "--no-a64-lse"):
-            return xa_be_a64_cli_lse_after_dd_p(rest, True, sym("off"))
+            return xa_be_a64_cli_lse_after_dd_p(rest, sym("off"))
         elif al_truthy(xa_ffi_cli_obj_val_flag_p(a)):
             if pairp(rest):
-                return xa_be_a64_cli_lse_after_dd_p(tail(rest), True, mode)
+                return xa_be_a64_cli_lse_after_dd_p(tail(rest), mode)
             else:
                 return mode
         else:
-            return xa_be_a64_cli_lse_after_dd_p(rest, True, mode)
+            return xa_be_a64_cli_lse_after_dd_p(rest, mode)
 
 # Return `'on`, `'off`, or `nil` based on `--a64-lse` / `--no-a64-lse` after `--` in compiler process argv.
 # !caps: (!io !try)
 def xa_be_a64_cli_lse_p():
-    r = xa_try((lambda : sys_argv()))
-    if (al_eq(r[0], sym("ok")) and pairp(r[1])):
-        return xa_be_a64_cli_lse_after_dd_p(tail(r[1]), None, None)
-    else:
-        return None
+    return xa_be_a64_cli_lse_after_dd_p(xa_cli_argv_after_dd(), None)
 
-# Scan argv tail after `--` for `--a64-dotprod` (`'on`) / `--no-a64-dotprod` (`'off`), skipping value flags.
+# Scan delimited post-`--` argv for `--a64-dotprod` (`'on`) / `--no-a64-dotprod` (`'off`), skipping value flags.
 # local
-def xa_be_a64_cli_dp_after_dd_p(argv, seen_dd, mode):
+def xa_be_a64_cli_dp_after_dd_p(argv, mode):
     if (not pairp(argv)):
         return mode
     else:
         a = head(argv)
         rest = tail(argv)
-        if (not al_truthy(seen_dd)):
-            return xa_be_a64_cli_dp_after_dd_p(rest, al_equal(a, "--"), mode)
-        elif al_equal(a, "--a64-dotprod"):
-            return xa_be_a64_cli_dp_after_dd_p(rest, True, sym("on"))
+        if al_equal(a, "--a64-dotprod"):
+            return xa_be_a64_cli_dp_after_dd_p(rest, sym("on"))
         elif al_equal(a, "--no-a64-dotprod"):
-            return xa_be_a64_cli_dp_after_dd_p(rest, True, sym("off"))
+            return xa_be_a64_cli_dp_after_dd_p(rest, sym("off"))
         elif al_truthy(xa_ffi_cli_obj_val_flag_p(a)):
             if pairp(rest):
-                return xa_be_a64_cli_dp_after_dd_p(tail(rest), True, mode)
+                return xa_be_a64_cli_dp_after_dd_p(tail(rest), mode)
             else:
                 return mode
         else:
-            return xa_be_a64_cli_dp_after_dd_p(rest, True, mode)
+            return xa_be_a64_cli_dp_after_dd_p(rest, mode)
 
 # Return `'on`, `'off`, or `nil` based on `--a64-dotprod` / `--no-a64-dotprod` after `--` in compiler process argv.
 # !caps: (!io !try)
 def xa_be_a64_cli_dotprod_p():
-    r = xa_try((lambda : sys_argv()))
-    if (al_eq(r[0], sym("ok")) and pairp(r[1])):
-        return xa_be_a64_cli_dp_after_dd_p(tail(r[1]), None, None)
-    else:
-        return None
+    return xa_be_a64_cli_dp_after_dd_p(xa_cli_argv_after_dd(), None)
 
 # Return true when AArch64 ARMv8.2-A `+dotprod` `sdot` should be emitted (pure: OFF by default on every AArch64
 # target, including Apple iOS/macOS, enabled only when explicit `--a64-dotprod` sets `mt-opts` slot 8).

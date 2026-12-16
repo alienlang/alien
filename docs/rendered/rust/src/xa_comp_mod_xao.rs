@@ -2906,28 +2906,29 @@ pub fn xa_compile_xao7_a64(forms: Val, objid: Val, extforms: Val) -> Val {
 /// Stage-0, where sys-argv is unavailable).
 // !caps: (!io !try)
 pub fn xa_cli_fp_contract() -> Val {
-    let r = xa_try(
-        (|| {
-            sys_argv()
-        })
-    );
-    if (al_eq(al_at(r, 0), sym("ok")) && pairp(al_at(r, 1))) {
-        xa_cli_fp_contract_loop(xa_obj_cli_after_dd(tail(al_at(r, 1))), None)
-    } else {
-        None
-    }
+    xa_cli_fp_contract_loop(xa_cli_argv_after_dd(), None)
 }
 
-/// Last `--fp-contract=` value among the delimited driver flags `av`, or `v`.
+/// Last `--fp-contract=` value among the delimited driver flags `av`, skipping values of value-taking object flags.
 pub fn xa_cli_fp_contract_loop(av: Val, v: Val) -> Val {
-    if av.is_none() {
+    if (!pairp(av)) {
         v
-    } else if (head(av) == "--fp-contract=fast") {
-        xa_cli_fp_contract_loop(tail(av), "fast")
-    } else if (head(av) == "--fp-contract=off") {
-        xa_cli_fp_contract_loop(tail(av), "off")
     } else {
-        xa_cli_fp_contract_loop(tail(av), v)
+        let a = head(av);
+        let rest = tail(av);
+        if (a == "--fp-contract=fast") {
+            xa_cli_fp_contract_loop(rest, "fast")
+        } else if (a == "--fp-contract=off") {
+            xa_cli_fp_contract_loop(rest, "off")
+        } else if al_truthy(&(xa_ffi_cli_obj_val_flag_p(a))) {
+            if pairp(rest) {
+                xa_cli_fp_contract_loop(tail(rest), v)
+            } else {
+                v
+            }
+        } else {
+            xa_cli_fp_contract_loop(rest, v)
+        }
     }
 }
 

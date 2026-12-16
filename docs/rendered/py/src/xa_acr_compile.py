@@ -2506,7 +2506,7 @@ def xa_acr_compile_x64_obj_td_fpc(forms, td, o2_p, preempt_p, lib_p, lib_pfx, nu
 # Bionic pthreads); --gc-size sets the executable's main nursery.
 # !caps: (!io !fs !try !jit)
 def xa_acr_compile_x64_obj_cli():
-    av = xa_obj_cli_after_dd(sys_argv())
+    av = xa_cli_sys_argv_after_dd()
     defaults = map_put(map_put({}, "target", "x86-64-linux-android"), "lib-prefix", "")
     opts = xa_obj_cli_parse(av, defaults)
     tgt = opts.get("target")
@@ -2536,7 +2536,7 @@ def xa_acr_compile_x64_obj_cli():
         else True
     )
     forms = xa_obj_read_forms_loop([file_path], None)
-    return xa_acr_obj_write_outputs(opts, out_obj, xa_acr_compile_x64_obj_td_fpc(forms, tgt, o2, True, lib_p, lib_pfx, xa_obj_main_nursery_bytes_td(opts.get("gc-size"), xa_tgt_lookup(tgt)), opts.get("fp-contract")))
+    return xa_acr_obj_write_outputs(opts, out_obj, xa_acr_compile_x64_obj_td_fpc(forms, tgt, o2, True, lib_p, lib_pfx, xa_obj_main_nursery_bytes_td(opts.get("gc-size"), xa_tgt_lookup(tgt)), (lambda fpc: (fpc if stringp(fpc) else "off"))(opts.get("fp-contract"))))
 
 # Write an ACR object result (bytes . ffi) plus the optional --emit-header / --emit-modulemap outputs; returns out-obj.
 # !caps: (!io !fs !try)

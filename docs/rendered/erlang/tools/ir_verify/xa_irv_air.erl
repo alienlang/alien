@@ -2208,6 +2208,7 @@ xav_air_builtin_clo_names() ->
         "sys-getcwd",
         "sys-lstat",
         "sys-mkdir",
+        "sys-random-bytes",
         "sys-readdir",
         "sys-readlink",
         "sys-rename",

@@ -1509,6 +1509,50 @@ template <typename C> inline auto al_reverse(const C& xs) {
     ),
     sexp(
       al_sym("routine"),
+      "rt_ffi_null_ptr",
+      nullptr,
+      al_sym("->"),
+      sexp(al_sym("val")),
+      sexp(al_sym("attrs"), al_sym("noguard")),
+      sexp(al_sym("ret"), sexp(al_sym("i64->val"), int64_t{0}))
+    ),
+    sexp(
+      al_sym("routine"),
+      "rt_ffi_ptr_null_p",
+      sexp(sexp(al_sym("pv"), al_sym("val"))),
+      al_sym("->"),
+      sexp(al_sym("val")),
+      sexp(al_sym("attrs"), al_sym("noguard")),
+      sexp(
+        al_sym("$x8"),
+        sexp(
+          al_sym("w"),
+          sexp(al_sym("val->i64"), al_sym("pv")),
+          al_sym("tg"),
+          sexp(al_sym("and"), al_sym("w"), int64_t{7})
+        ),
+        sexp(
+          al_sym("if"),
+          sexp(
+            al_sym("and"),
+            sexp(al_sym("!="), al_sym("tg"), int64_t{0}),
+            sexp(al_sym("!="), al_sym("tg"), int64_t{6})
+          ),
+          sexp(al_sym("tailcall"), "rt_err_not_num_val")
+        ),
+        sexp(
+          al_sym("ret"),
+          sexp(
+            al_sym("if"),
+            sexp(al_sym("=="), al_sym("w"), int64_t{0}),
+            sexp(al_sym("true")),
+            sexp(nullptr)
+          )
+        )
+      )
+    ),
+    sexp(
+      al_sym("routine"),
       "rt_ffi_ptr_add",
       sexp(sexp(al_sym("pv"), al_sym("val")), sexp(al_sym("offv"), al_sym("val"))),
       al_sym("val"),

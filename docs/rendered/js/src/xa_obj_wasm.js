@@ -2734,7 +2734,7 @@ function xaObjWasmSelftestBytes() {
 /** CLI entry (`alien-compiler --call xa-obj-wasm-selftest-cli -- <out.wasm>`) writing the encoder self-test module. */
 /** @caps (!io !fs) */
 function xaObjWasmSelftestCli() {
-  const av = xaObjCliAfterDd(sysArgv());
+  const av = xaCliSysArgvAfterDd();
   const out = (pairp(av) ? head(av) : "selftest.wasm");
   xaObjWriteFile(out, xaObjWasmSelftestBytes());
   return 0n;

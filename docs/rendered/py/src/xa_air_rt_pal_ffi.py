@@ -893,6 +893,33 @@ def xa_air_rt_pal_ffi_errors_and_pointers():
         ],
         [
             sym("routine"),
+            "rt_ffi_null_ptr",
+            None,
+            sym("->"),
+            [sym("val")],
+            [sym("attrs"), sym("noguard")],
+            [sym("ret"), [sym("i64->val"), 0]]
+        ],
+        [
+            sym("routine"),
+            "rt_ffi_ptr_null_p",
+            [[sym("pv"), sym("val")]],
+            sym("->"),
+            [sym("val")],
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("$x8"),
+                [sym("w"), [sym("val->i64"), sym("pv")], sym("tg"), [sym("and"), sym("w"), 7]],
+                [
+                    sym("if"),
+                    [sym("and"), [sym("!="), sym("tg"), 0], [sym("!="), sym("tg"), 6]],
+                    [sym("tailcall"), "rt_err_not_num_val"]
+                ],
+                [sym("ret"), [sym("if"), [sym("=="), sym("w"), 0], [sym("true")], [None]]]
+            ]
+        ],
+        [
+            sym("routine"),
             "rt_ffi_ptr_add",
             [[sym("pv"), sym("val")], [sym("offv"), sym("val")]],
             sym("val"),

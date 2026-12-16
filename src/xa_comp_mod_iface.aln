@@ -21,32 +21,32 @@
 
 ;; Read `-O2` or `--O2` after the compiler's `--` delimiter (nil in Stage-0 where sys-argv is unavailable).
 (def- xa-cli-o2-loop (av)
-  (cond
-    ((null av) nil)
-    ((or (equal (car av) "-O2") (equal (car av) "--O2")) t)
-    (t (xa-cli-o2-loop (cdr av)))))
+  (if (not (pairp av))
+    nil
+    (let ((a (car av)) (rest (cdr av)))
+      (cond
+        ((or (equal a "-O2") (equal a "--O2")) t)
+        ((xa-ffi-cli-obj-val-flag-p a) (if (pairp rest) (xa-cli-o2-loop (cdr rest)) nil))
+        (t (xa-cli-o2-loop rest))))))
 
 ;; True when `-O2` or `--O2` was passed after `--` to the native compiler process.
 (def xa-cli-o2-p () (!io !try)
-  (let ((r (xa-try (lambda () (sys-argv)))))
-    (if (and (eq (at r 0) 'ok) (pairp (at r 1)))
-      (xa-cli-o2-loop (xa-obj-cli-after-dd (cdr (at r 1))))
-      nil)))
+  (xa-cli-o2-loop (xa-cli-argv-after-dd)))
 
 ;; Scan post-`--` driver flags for `--acr` (preemptive) or `--acr-coop` (cooperative), returning `'acr`, `'acr-coop`, or `nil`.
 (def- xa-cli-acr-loop (av mode)
-  (cond
-    ((null av) mode)
-    ((equal (car av) "--acr-coop") (xa-cli-acr-loop (cdr av) 'acr-coop))
-    ((equal (car av) "--acr") (xa-cli-acr-loop (cdr av) (if (eq mode 'acr-coop) mode 'acr)))
-    (t (xa-cli-acr-loop (cdr av) mode))))
+  (if (not (pairp av))
+    mode
+    (let ((a (car av)) (rest (cdr av)))
+      (cond
+        ((equal a "--acr-coop") (xa-cli-acr-loop rest 'acr-coop))
+        ((equal a "--acr") (xa-cli-acr-loop rest (if (eq mode 'acr-coop) mode 'acr)))
+        ((xa-ffi-cli-obj-val-flag-p a) (if (pairp rest) (xa-cli-acr-loop (cdr rest) mode) mode))
+        (t (xa-cli-acr-loop rest mode))))))
 
 ;; Read the opt-in ACR mode (`'acr`, `'acr-coop`, or `nil`) after `--` (nil in Stage-0 where sys-argv is unavailable).
-(def- xa-cli-acr-mode () (!io !try)
-  (let ((r (xa-try (lambda () (sys-argv)))))
-    (if (and (eq (at r 0) 'ok) (pairp (at r 1)))
-      (xa-cli-acr-loop (xa-obj-cli-after-dd (cdr (at r 1))) nil)
-      nil)))
+(def xa-cli-acr-mode () (!io !try)
+  (xa-cli-acr-loop (xa-cli-argv-after-dd) nil))
 
 ;; Build `n` synthetic `val` parameter specs `((p0 val) ...)` and populate `valtbl`/`valord` for an external AIR stub.
 (def- xa-xao-acr-stub-params (i n ps vt vo)

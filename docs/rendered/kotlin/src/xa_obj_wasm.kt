@@ -3020,7 +3020,7 @@ fun xaObjWasmSelftestBytes(): Any? {
 // CLI entry (`alien-compiler --call xa-obj-wasm-selftest-cli -- <out.wasm>`) writing the encoder self-test module.
 // !caps: (!io !fs)
 fun xaObjWasmSelftestCli(): Any? {
-    val av = xaObjCliAfterDd(sysArgv())
+    val av = xaCliSysArgvAfterDd()
     val out = if (pairp(av)) av.first else "selftest.wasm"
     xaObjWriteFile(out, xaObjWasmSelftestBytes())
     return 0L
