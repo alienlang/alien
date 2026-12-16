@@ -1101,7 +1101,7 @@
       (progn (print "[SKIP] sdk_c_test: gcc not found") (list 0 1))
       (let* ((wdir (sh/path-join tmp "sdk_c"))
              (_ (sh/mkdir-p wdir))
-             (all-m (list "" "s2" "s3" "s4" "s4_td" "s5" "s6"))
+             (all-m (list "" "s2" "s3" "s4" "s4_td" "s5" "s6" "s7"))
              (f0 (sdk-c-check-profile alien gcc wdir "0" "lib/media_ffi_decode_native.aln" "p0" (list "-DAMM_TESTING") all-m))
              (f1 (sdk-c-check-profile alien gcc wdir "1" "lib/media_ffi_full_native.aln" "p1" (list "-DAMM_TESTING") all-m))
              (f2 (sdk-c-check-profile alien gcc wdir "1" "lib/media_ffi_full_native.aln" "p1_se" (list "-DAMM_TESTING" "-fshort-enums") all-m))

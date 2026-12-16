@@ -827,6 +827,10 @@ AmmError amm_exif_orientation(const uint8_t *in, size_t in_len, uint8_t *out_ori
         amm_set_tls_err("amm: invalid input span");
         return AMM_ERR_INVALID_ARG;
     }
+    if ((uint64_t)in_len > AMM_W12_INPUT_CAP) {
+        amm_set_tls_err("amm: input exceeds 64 MiB exif_orientation limit");
+        return AMM_ERR_LIMIT_EXCEEDED;
+    }
     AmmRequest req;
     memset(&req, 0, sizeof(req));
     req.kind = AMM_CMD_EXIF;
@@ -867,8 +871,11 @@ AmmError amm_decode(const uint8_t *in, size_t in_len, const AmmLimits *limits, A
         amm_set_tls_err("amm: invalid input span");
         return AMM_ERR_INVALID_ARG;
     }
-    if ((uint64_t)in_len > (uint64_t)eff.max_input_bytes) {
-        amm_set_tls_err("amm: input exceeds max_input_bytes");
+    uint64_t eff_max_input = ((uint64_t)eff.max_input_bytes < AMM_W12_INPUT_CAP)
+                                 ? (uint64_t)eff.max_input_bytes
+                                 : AMM_W12_INPUT_CAP;
+    if ((uint64_t)in_len > eff_max_input) {
+        amm_set_tls_err("amm: input exceeds effective max_input_bytes");
         return AMM_ERR_LIMIT_EXCEEDED;
     }
 
