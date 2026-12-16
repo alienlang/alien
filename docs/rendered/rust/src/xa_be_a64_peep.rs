@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 234 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 239 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1796,27 +1796,19 @@ pub fn xa_be_a64_mark_os_direct_allocs(fn_: Val) -> Val {
         al_truthy(&(xa_air_v_has_attr_p(at, "isr")))) {
         fn_
     } else {
-        let lset = if (!(al_truthy(&(xa_air_opt_licm_has_retreat_p(blocks, 0, nb, blkidx))))) {
-            HashMap::new()
-        } else {
-            if (al_truthy(&(xa_air_opt_has_handler_p(blocks, 0, nb))) ||
-                    al_truthy(&(xa_air_opt_rpo_has_hcase_p(xa_air_opt_licm_iota(0, nb, None), blocks)))) {
+        let lset = (if (!(al_truthy(&(xa_air_opt_licm_has_retreat_p(blocks, 0, nb, blkidx))))) { HashMap::new() } else { (if (al_truthy(&(xa_air_opt_has_handler_p(blocks, 0, nb))) ||
+            al_truthy(&(xa_air_opt_rpo_has_hcase_p(xa_air_opt_licm_iota(0, nb, None), blocks)))) { None } else { {
+            let pri = xa_air_opt_blks_pri(blocks, blkidx);
+            let rpo = nth(1, pri);
+            let idom = nth(2, pri);
+            let rn = xa_air_opt_build_rpo_num(rpo, 0, HashMap::new());
+            let hm = xa_air_opt_licm_backedges(rpo, blocks, blkidx, idom, HashMap::new());
+            if al_truthy(&(xa_be_a64_os_da_irred_p(rpo, blocks, blkidx, rn, idom))) {
                 None
             } else {
-                {
-                    let pri = xa_air_opt_blks_pri(blocks, blkidx);
-                    let rpo = nth(1, pri);
-                    let idom = nth(2, pri);
-                    let rn = xa_air_opt_build_rpo_num(rpo, 0, HashMap::new());
-                    let hm = xa_air_opt_licm_backedges(rpo, blocks, blkidx, idom, HashMap::new());
-                    if al_truthy(&(xa_be_a64_os_da_irred_p(rpo, blocks, blkidx, rn, idom))) {
-                        None
-                    } else {
-                        xa_be_a64_os_da_loop_set(map_keys(hm), hm, nth(0, pri), rn, HashMap::new())
-                    }
-                }
+                xa_be_a64_os_da_loop_set(map_keys(hm), hm, nth(0, pri), rn, HashMap::new())
             }
-        };
+        } }) });
         if lset.is_none() {
             fn_
         } else {
@@ -4720,7 +4712,8 @@ pub fn xa_be_a64_ev_defs_loop(hr: Val, hs: Val, v: Val, afn: Val, bound: Val, ac
         let dsa = if (d0.is_none() ||
                 al_truthy(&(xa_be_a64_ev_call_op_p(op))) ||
                 (!xa_be_a64_ev_copy_src(ins).is_none()) ||
-                (pass == 1)) {
+                ((pass == 1) &&
+                    (!(al_truthy(&(xa_be_a64_ev_ovf_br_fused_p(afn, hs, al_at(o, 0), al_at(o, 1)))))))) {
             None
         } else {
             {
@@ -4767,32 +4760,45 @@ pub fn xa_be_a64_ev_dup_texts(ds: Val, acc: Val) -> Val {
 
 /// Map `(bid . idx) -> ((J . REG) ...)` of the duplicate runs of the final owners own[j, n) (`(vec bid idx nil K)`,
 /// K > 0): the last register write of each run that is no x29 address computation (the copy's computed value), REG
-/// the register it writes; runs of no instruction with a result get none.
-pub fn xa_be_a64_ev_dup_anchors(v: Val, own: Val, afn: Val, j: Val, n: Val, m: Val) -> Val {
+/// the register it writes; runs of a terminator with a fused preceding `l.*.ovf`/`l.*.c` anchor that instruction's dst0.
+pub fn xa_be_a64_ev_dup_anchors(v: Val, own: Val, afn: Val, hs: Val, bind: Val, j: Val, n: Val, m: Val) -> Val {
     if (j >= n) {
         m
     } else {
         let o = al_at(own, j);
         if (al_truthy(&(xa_be_a64_ev_dup_p(o))) && (al_at(o, 3) > 0)) {
             let e = xa_be_a64_ev_same_run(own, j, n, o);
-            let ins = xa_be_a64_ev_air_ins(afn, al_at(o, 0), al_at(o, 1));
+            let bid = al_at(o, 0);
+            let idx = al_at(o, 1);
+            let term_p = xa_be_a64_ev_term_p(afn, bid, idx);
+            let ovf_p = if al_truthy(&(term_p)) {
+                (if (idx > 0) { xa_be_a64_ev_ovf_br_fused_p(afn, hs, bid, al_wrap((idx - 1))) } else { None })
+            } else {
+                None
+            };
+            let ins = xa_be_a64_ev_air_ins(afn, bid, (if al_truthy(&(ovf_p)) { al_wrap((idx - 1)) } else { idx }));
             let ds = if (ins.is_none() ||
-                    al_truthy(&(xa_be_a64_ev_term_p(afn, al_at(o, 0), al_at(o, 1)))) ||
+                    (al_truthy(&(term_p)) && (!al_truthy(&(ovf_p)))) ||
                     (!xa_be_a64_ev_copy_src(ins).is_none())) {
                 None
             } else {
                 xa_air_inst_dsts(ins)
             };
-            let ja = (if pairp(ds) { xa_be_a64_ev_last_dup_loop(v, j, e, -1) } else { -1 });
-            let r = (if (ja >= 0) { xa_be_a64_ev_anchor_reg(al_at(v, ja), "") } else { "" });
-            let k = cons(al_at(o, 0), al_at(o, 1));
-            xa_be_a64_ev_dup_anchors(v, own, afn, e, n, if ((ja < 0) || (r == "") || al_truthy(&(member(r, vec!["x16", "x17"])))) {
+            let prl = if (al_truthy(&(ovf_p)) && pairp(ds)) {
+                xa_be_a64_ev_ra_reg(bind, xa_air_v_dst_name(head(ds)))
+            } else {
+                ""
+            };
+            let ja = (if (!pairp(ds)) { -1 } else { (if (al_truthy(&(ovf_p)) && (!(prl == ""))) { xa_be_a64_ev_first_def(v, j, e, prl) } else { xa_be_a64_ev_last_dup_loop(v, j, e, -1) }) });
+            let r = (if (ja >= 0) { xa_be_a64_ev_anchor_reg(al_at(v, ja), prl) } else { "" });
+            let k = cons(bid, (if al_truthy(&(ovf_p)) { al_wrap((idx - 1)) } else { idx }));
+            xa_be_a64_ev_dup_anchors(v, own, afn, hs, bind, e, n, if ((ja < 0) || (r == "") || al_truthy(&(member(r, vec!["x16", "x17"])))) {
                 m
             } else {
                 map_put(m, k, cons(cons(ja, r), (if m.contains_key(k) { m.get(k) } else { None })))
             })
         } else {
-            xa_be_a64_ev_dup_anchors(v, own, afn, al_wrap((j + 1)), n, m)
+            xa_be_a64_ev_dup_anchors(v, own, afn, hs, bind, al_wrap((j + 1)), n, m)
         }
     }
 }
@@ -4899,6 +4905,24 @@ pub fn xa_be_a64_ev_param_defs(afn: Val, b: Val, bind: Val, acc: Val) -> Val {
     }
 }
 
+/// Frame offset (`<= -16`, 8-byte aligned) of `nm`'s RA stack slot (`gc-slot`/`raw-slot`), or 0 when not frame-allocated.
+pub fn xa_be_a64_ev_ra_slot_off(bind: Val, nm: Val) -> Val {
+    let vid = xa_air_ra_vmap_get(al_at(bind, 7), nm);
+    let loc = (if vid.is_none() { None } else { xa_be_a64_ra_loc(al_at(bind, 8), vid) });
+    if (pairp(loc) && al_eq(head(loc), sym("gc-slot")) && numberp(nth(1, loc)) && (nth(1, loc) >= 0)) {
+        al_wrap((-16 - al_wrap((8 * nth(1, loc)))))
+    } else if (pairp(loc) && al_eq(head(loc), sym("raw-slot")) && numberp(nth(1, loc)) && (nth(1, loc) >= 0)) {
+        let off = (xa_be_a64_fr_raw_map(al_at(bind, 12))).get(nth(1, loc));
+        if (numberp(off) && (off <= -16) && ((al_wrap((0 - off)) & 7) == 0)) {
+            off
+        } else {
+            0
+        }
+    } else {
+        0
+    }
+}
+
 /// xa-be-a64-ev-param-defs over one block's parameter list `ps` (records register or GC-slot RA location).
 pub fn xa_be_a64_ev_param_defs_loop(ps: Val, bind: Val, acc: Val) -> Val {
     if ps.is_none() {
@@ -4910,17 +4934,9 @@ pub fn xa_be_a64_ev_param_defs_loop(ps: Val, bind: Val, acc: Val) -> Val {
             r0
         } else {
             {
-                let vid = xa_air_ra_vmap_get(al_at(bind, 7), nm);
-                let loc = (if vid.is_none() { None } else { xa_be_a64_ra_loc(al_at(bind, 8), vid) });
-                if (pairp(loc) && al_eq(head(loc), sym("gc-slot")) && numberp(nth(1, loc)) && (nth(1, loc) >= 0)) {
-                    concat("g", (al_wrap((-16 - al_wrap((8 * nth(1, loc)))))).to_string())
-                } else if (pairp(loc) && al_eq(head(loc), sym("raw-slot")) && numberp(nth(1, loc)) && (nth(1, loc) >= 0)) {
-                    let off = (xa_be_a64_fr_raw_map(al_at(bind, 12))).get(nth(1, loc));
-                    if (numberp(off) && (off <= -16) && ((al_wrap((0 - off)) & 7) == 0)) {
-                        concat("g", off.to_string())
-                    } else {
-                        ""
-                    }
+                let off = xa_be_a64_ev_ra_slot_off(bind, nm);
+                if (off <= -16) {
+                    concat("g", off.to_string())
                 } else {
                     ""
                 }
@@ -4937,12 +4953,150 @@ pub fn xa_be_a64_ev_param_defs_loop(ps: Val, bind: Val, acc: Val) -> Val {
     }
 }
 
+/// True when any operand in AIR argument list `args` is variable `nm`.
+pub fn xa_be_a64_ev_args_var_p(args: Val, nm: Val) -> Val {
+    if args.is_none() {
+        None
+    } else if (al_eq(xa_air_v_op_tag(head(args)), sym("var")) && (xa_air_v_op_arg1(head(args)) == nm)) {
+        true
+    } else {
+        xa_be_a64_ev_args_var_p(tail(args), nm)
+    }
+}
+
+/// True when store `v[k]` inside `v[s, e)` writes to frame slot offset `soff <= -16` (direct `stur-x`, `sp`-relative, or deep `sub-i`).
+pub fn xa_be_a64_ev_store_to_slot_p(v: Val, s: Val, k: Val, soff: Val, fr: Val) -> Val {
+    if ((k < s) || (soff > -16)) {
+        None
+    } else {
+        let ins = al_at(v, k);
+        let op = head(ins);
+        let abs_off = al_wrap((0 - soff));
+        if (al_eq(op, sym("stur-x")) && (nth(2, ins) == 29) && (nth(3, ins) == soff)) {
+            true
+        } else {
+            if (al_eq(op, sym("str-x")) &&
+                    (nth(2, ins) == 31) &&
+                    (soff < -256) &&
+                    (nth(3, ins) == al_wrap((xa_be_a64_fr_tot_below(fr) + soff)))) {
+                true
+            } else {
+                if al_eq(op, sym("str-x")) {
+                    if al_truthy(&(member(nth(2, ins), vec![16, 17]))) {
+                        if (nth(3, ins) == 0) {
+                            if (soff < -256) {
+                                if (k > s) {
+                                    {
+                                        let b = nth(2, ins);
+                                        let p = al_at(v, al_wrap((k - 1)));
+                                        if (al_eq(head(p), sym("sub-i")) &&
+                                                (nth(1, p) == b) &&
+                                                (nth(2, p) == 29) &&
+                                                (nth(3, p) == abs_off)) {
+                                            true
+                                        } else {
+                                            if (al_eq(head(p), sym("sub-i12")) &&
+                                                    (nth(1, p) == b) &&
+                                                    (nth(2, p) == 29) &&
+                                                    ((abs_off & 4095) == 0) &&
+                                                    (nth(3, p) == (abs_off >> 12))) {
+                                                true
+                                            } else {
+                                                if (al_wrap((k - 1)) > s) {
+                                                    if al_eq(head(p), sym("sub-i")) {
+                                                        if (nth(1, p) == b) {
+                                                            if (nth(2, p) == b) {
+                                                                if (nth(3, p) == (abs_off & 4095)) {
+                                                                    {
+                                                                        let p2 = al_at(v, al_wrap((k - 2)));
+                                                                        (
+                                                                            al_eq(head(p2), sym("sub-i12")) &&
+                                                                            ((nth(1, p2) == b) && ((nth(2, p2) == 29) && (nth(3, p2) == (abs_off >> 12))))
+                                                                        )
+                                                                    }
+                                                                } else {
+                                                                    None
+                                                                }
+                                                            } else {
+                                                                None
+                                                            }
+                                                        } else {
+                                                            None
+                                                        }
+                                                    } else {
+                                                        None
+                                                    }
+                                                } else {
+                                                    None
+                                                }
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+        }
+    }
+}
+
+/// True for two-result overflow/carry ops that `xa-be-a64-match-br-fusion` can fuse forwards into the block terminator.
+pub fn xa_be_a64_ev_ovf_op_p(op: Val) -> Val {
+    (
+        (op == "l.add.ovf") ||
+        ((op == "l.sub.ovf") || ((op == "l.mul.ovf") || ((op == "l.add.c") || (op == "l.sub.c"))))
+    )
+}
+
+/// True when `(bid, idx)` is an empty-range `l.*.ovf`/`l.*.c` fused forwards into the non-empty block terminator `(bid, idx+1)`.
+pub fn xa_be_a64_ev_ovf_br_fused_p(afn: Val, hs: Val, bid: Val, idx: Val) -> Val {
+    let ins = xa_be_a64_ev_air_ins(afn, bid, idx);
+    let r = (if ins.is_none() { None } else { xa_be_a64_ev_run_at(hs, bid, idx) });
+    let tr = if (pairp(r) &&
+            (nth(1, r) >= nth(2, r)) &&
+            al_truthy(&(xa_be_a64_ev_term_p(afn, bid, al_wrap((idx + 1)))))) {
+        xa_be_a64_ev_run_at(hs, bid, al_wrap((idx + 1)))
+    } else {
+        None
+    };
+    if (!ins.is_none()) {
+        if (!(al_truthy(&(xa_be_a64_ev_term_p(afn, bid, idx))))) {
+            if al_truthy(&(xa_be_a64_ev_ovf_op_p(xa_be_a64_op_str(xa_air_inst_op(ins))))) {
+                (pairp(xa_air_inst_dsts(ins)) && (pairp(tr) && (nth(1, tr) < nth(2, tr))))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
 /// True when the AIR instruction after owner `o` in its block has an empty hot range among the runs `hs`, is no identity
-/// copy or call, and its first destination's RA register `rn` is the one `o`'s range `h` computes: `rn` is `o`'s own
-/// register `rloc`, or the range writes `rn` after its last write of `rloc` (the lowering of `o` emitted the fused
-/// instruction of its user, such as a shift folded into a shifted-operand `orr` or a multiply into a `madd`, whose
-/// value is the user's).
+/// copy or call, is not fused forwards into the block terminator, and its first destination's RA location (register `rn`
+/// or spill slot `soff`) is what `o`'s range `h` computes (the lowering of `o` emitted the fused instruction of its user,
+/// such as a shift folded into a shifted-operand `add`/`orr` or a multiply into a `madd`, whose value is the user's).
 pub fn xa_be_a64_ev_fused_next_p(afn: Val, hs: Val, bind: Val, o: Val, rloc: Val, v: Val, h: Val) -> Val {
+    let cur = xa_be_a64_ev_air_ins(afn, al_at(o, 0), al_at(o, 1));
+    let cds = if (cur.is_none() || al_truthy(&(xa_be_a64_ev_term_p(afn, al_at(o, 0), al_at(o, 1))))) {
+        None
+    } else {
+        xa_air_inst_dsts(cur)
+    };
     let nx = xa_be_a64_ev_air_ins(afn, al_at(o, 0), al_wrap((al_at(o, 1) + 1)));
     let r = xa_be_a64_ev_run_at(hs, al_at(o, 0), al_wrap((al_at(o, 1) + 1)));
     let ds = if (nx.is_none() ||
@@ -4951,43 +5105,80 @@ pub fn xa_be_a64_ev_fused_next_p(afn: Val, hs: Val, bind: Val, o: Val, rloc: Val
     } else {
         xa_air_inst_dsts(nx)
     };
-    let rn = (if pairp(ds) { xa_be_a64_ev_ra_reg(bind, xa_air_v_dst_name(head(ds))) } else { "" });
+    let dnm = (if pairp(ds) { xa_air_v_dst_name(head(ds)) } else { "" });
+    let rn = (if pairp(ds) { xa_be_a64_ev_ra_reg(bind, dnm) } else { "" });
+    let soff = (if (pairp(ds) && (rn == "")) { xa_be_a64_ev_ra_slot_off(bind, dnm) } else { 0 });
     if pairp(r) {
         if (nth(1, r) >= nth(2, r)) {
             if pairp(ds) {
                 if xa_be_a64_ev_copy_src(nx).is_none() {
-                    if (!(xa_air_v_param_type(head(ds)).to_string() == "b1")) {
-                        if (!al_truthy(&(xa_be_a64_ev_call_op_p(xa_be_a64_op_str(xa_air_inst_op(nx)))))) {
-                            if ((!(rn == "")) && (rn == rloc)) {
-                                true
-                            } else {
-                                if ((!(rn == "")) &&
-                                        (xa_be_a64_ev_last_def(v, nth(1, h), nth(2, h), rn) > (if (rloc == "") { -1 } else { xa_be_a64_ev_last_def(v, nth(1, h), nth(2, h), rloc) }))) {
+                    if (!(al_truthy(&(xa_be_a64_ev_ovf_br_fused_p(afn, hs, al_at(o, 0), al_wrap((al_at(o, 1) + 1))))))) {
+                        if (!(xa_air_v_param_type(head(ds)).to_string() == "b1")) {
+                            if (!al_truthy(&(xa_be_a64_ev_call_op_p(xa_be_a64_op_str(xa_air_inst_op(nx)))))) {
+                                if ((!(rn == "")) && (rn == rloc)) {
                                     true
                                 } else {
-                                    {
-                                        let jw = xa_be_a64_ev_last_def(v, nth(1, h), nth(2, h), "");
-                                        (
-                                            (!(rloc == "")) &&
-                                            (
-                                                (xa_be_a64_ev_last_def(v, nth(1, h), nth(2, h), rloc) < 0) &&
+                                    if ((!(rn == "")) &&
+                                            (xa_be_a64_ev_last_def(v, nth(1, h), nth(2, h), rn) > (if (rloc == "") { -1 } else { xa_be_a64_ev_last_def(v, nth(1, h), nth(2, h), rloc) }))) {
+                                        true
+                                    } else {
+                                        al_or(
+                                            if (soff <= -16) {
+                                                if pairp(cds) {
+                                                    if al_truthy(&(xa_be_a64_ev_args_var_p(xa_air_inst_args(nx), xa_air_v_dst_name(head(cds))))) {
+                                                        if ((rloc == "") || (xa_be_a64_ev_last_def(v, nth(1, h), nth(2, h), rloc) < 0)) {
+                                                            if (!(al_truthy(&(xa_be_a64_ev_has_call_p(v, nth(1, h), nth(2, h)))))) {
+                                                                if (!al_truthy(&(xa_be_a64_ev_call_op_p(xa_be_a64_op_str(xa_air_inst_op(cur)))))) {
+                                                                    if al_truthy(&(xa_be_a64_ev_store_to_slot_p(v, nth(1, h), xa_be_a64_ev_last_store(v, nth(1, h), nth(2, h)), soff, al_at(bind, 12)))) {
+                                                                        (xa_be_a64_ev_spill_def(v, nth(1, h), nth(2, h)) >= 0)
+                                                                    } else {
+                                                                        None
+                                                                    }
+                                                                } else {
+                                                                    None
+                                                                }
+                                                            } else {
+                                                                None
+                                                            }
+                                                        } else {
+                                                            None
+                                                        }
+                                                    } else {
+                                                        None
+                                                    }
+                                                } else {
+                                                    None
+                                                }
+                                            } else {
+                                                None
+                                            },
+                                            || {
+                                                let jw = xa_be_a64_ev_last_def(v, nth(1, h), nth(2, h), "");
                                                 (
-                                                    (jw >= 0) &&
+                                                    (!(rloc == "")) &&
                                                     (
-                                                        (jw == al_wrap((nth(2, h) - 1))) &&
+                                                        (xa_be_a64_ev_last_def(v, nth(1, h), nth(2, h), rloc) < 0) &&
                                                         (
-                                                            (!(al_truthy(&(member(xa_be_a64_ev_anchor_reg(al_at(v, jw), ""), vec!["x16", "x17"]))))) &&
+                                                            (jw >= 0) &&
                                                             (
-                                                                (!(al_truthy(&(xa_be_a64_ev_has_call_p(v, nth(1, h), nth(2, h)))))) &&
-                                                                (!(al_truthy(&(xa_be_a64_ev_call_op_p(xa_be_a64_op_str(xa_air_inst_op(xa_be_a64_ev_air_ins(afn, al_at(o, 0), al_at(o, 1)))))))))
+                                                                (jw == al_wrap((nth(2, h) - 1))) &&
+                                                                (
+                                                                    (!(al_truthy(&(member(xa_be_a64_ev_anchor_reg(al_at(v, jw), ""), vec!["x16", "x17"]))))) &&
+                                                                    (
+                                                                        (!(al_truthy(&(xa_be_a64_ev_has_call_p(v, nth(1, h), nth(2, h)))))) &&
+                                                                        (!al_truthy(&(xa_be_a64_ev_call_op_p(xa_be_a64_op_str(xa_air_inst_op(cur))))))
+                                                                    )
+                                                                )
                                                             )
                                                         )
                                                     )
                                                 )
-                                            )
+                                            }
                                         )
                                     }
                                 }
+                            } else {
+                                None
                             }
                         } else {
                             None
@@ -5021,8 +5212,8 @@ pub fn xa_be_a64_ev_has_call_p(v: Val, s: Val, e: Val) -> Val {
 }
 
 /// Anchor index in the range of the AIR instruction just before owner `o` when `o` (an empty range) is the user that
-/// instruction's lowering computed (xa-be-a64-ev-fused-next-p): the range's last register write (into `o`'s register,
-/// or the register its edge argument goes to); else -1.
+/// instruction's lowering computed (xa-be-a64-ev-fused-next-p): the spill-store's source write when `o` is spilled, else
+/// the range's last register write (into `o`'s register, or the register its edge argument goes to); else -1.
 pub fn xa_be_a64_ev_fused_prev(afn: Val, hs: Val, bind: Val, o: Val, v: Val) -> Val {
     let po = if (al_at(o, 1) > 0) {
         vec![al_at(o, 0), al_wrap((al_at(o, 1) - 1)), al_at(o, 2)]
@@ -5033,11 +5224,23 @@ pub fn xa_be_a64_ev_fused_prev(afn: Val, hs: Val, bind: Val, o: Val, v: Val) -> 
     let pi = (if po.is_none() { None } else { xa_be_a64_ev_air_ins(afn, al_at(po, 0), al_at(po, 1)) });
     let pd = (if pi.is_none() { None } else { xa_air_inst_dsts(pi) });
     let prl = (if pairp(pd) { xa_be_a64_ev_ra_reg(bind, xa_air_v_dst_name(head(pd))) } else { "" });
+    let oi = xa_be_a64_ev_air_ins(afn, al_at(o, 0), al_at(o, 1));
+    let od = (if oi.is_none() { None } else { xa_air_inst_dsts(oi) });
+    let orl = (if pairp(od) { xa_be_a64_ev_ra_reg(bind, xa_air_v_dst_name(head(od))) } else { "" });
+    let osoff = if (pairp(od) && (orl == "")) {
+        xa_be_a64_ev_ra_slot_off(bind, xa_air_v_dst_name(head(od)))
+    } else {
+        0
+    };
     if (pairp(ph) &&
         (nth(1, ph) < nth(2, ph)) &&
-        (!(prl == "")) &&
+        ((!(prl == "")) || (osoff <= -16)) &&
         al_truthy(&(xa_be_a64_ev_fused_next_p(afn, hs, bind, po, prl, v, ph)))) {
-        xa_be_a64_ev_last_def(v, nth(1, ph), nth(2, ph), "")
+        if (osoff <= -16) {
+            xa_be_a64_ev_spill_def(v, nth(1, ph), nth(2, ph))
+        } else {
+            xa_be_a64_ev_last_def(v, nth(1, ph), nth(2, ph), "")
+        }
     } else {
         -1
     }
@@ -5120,12 +5323,13 @@ pub fn xa_be_a64_csp_bind_ev(ir_list: Val, bind: Val, xcmdata: Val) -> Val {
         None,
         xa_be_a64_ev_ordinary(tail(cr), HashMap::new())
     ));
+    let hs = xa_be_a64_ev_sel_runs(seq, None, None);
     let csp = xa_cat5(
         xa_cat4("(csp-v1 ", head(fp).to_string(), " ", tail(fp).to_string()),
         xa_cat4(" (imap (fn ", xa_ir_sexp_esc(xa_air_fn_name(afn).to_string()), ")", xa_join_rev(imap)),
         xa_cat3(
             ") (def",
-            xa_join_rev(xa_be_a64_ev_param_defs(afn, 0, bind, xa_be_a64_ev_defs(xa_be_a64_ev_sel_runs(seq, None, None), v, afn, tail(cr), None, map_put(bind, 11, xa_be_a64_ev_dup_anchors(v, own, afn, 0, n, HashMap::new()))))),
+            xa_join_rev(xa_be_a64_ev_param_defs(afn, 0, bind, xa_be_a64_ev_defs(hs, v, afn, tail(cr), None, map_put(bind, 11, xa_be_a64_ev_dup_anchors(v, own, afn, hs, bind, 0, n, HashMap::new()))))),
             ") (use) (calls"
         ),
         xa_join_chunks(head(cr)),

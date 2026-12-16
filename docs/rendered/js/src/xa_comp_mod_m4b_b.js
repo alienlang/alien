@@ -140,6 +140,7 @@ function xaAirM4bSelectRtRawPrep(uRefs, cmod0b, usesJitP, bcloRefs0, hasQuosP, b
       "rt_w2s_qs_prefault",
       "rt_w2s_qs_pf_kick",
       "rt_w2p_alloc_vec_nil",
+      "rt_rem_slot",
       "rt_b_cons",
       "rt_b_map_from_pairs",
       "rt_f64_box",

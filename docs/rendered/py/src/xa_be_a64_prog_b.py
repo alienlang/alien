@@ -1798,6 +1798,7 @@ def xa_be_a64_enc_text_xao_tbz_far(is_nz, rt, bit, sym_2, pos, tbl, chs, rels):
         ]
 
 # Encode AArch64 code forms into XAO1 `.text` chunks, collecting string symbol defs and CALL26/JUMP26/ADR21 relocs.
+# Emits AArch64 `nop` (`0xd503201f`) padding for `align8`/`align16`/`align32` matching Pass-1 layout offsets.
 def xa_be_a64_enc_text_xao_loop(forms, pos, tbl, chs, defs, rels):
     if (forms is None):
         return [pos, reverse(chs), reverse(defs), reverse(rels)]
@@ -1807,7 +1808,20 @@ def xa_be_a64_enc_text_xao_loop(forms, pos, tbl, chs, defs, rels):
         rem = tail(forms)
         if al_eq(op, sym("lbl")):
             nm = nth(1, ins)
-            return xa_be_a64_enc_text_xao_loop(rem, pos, tbl, chs, (cons(cons(nm, pos), defs) if stringp(nm) else defs), rels)
+            return xa_be_a64_enc_text_xao_loop(rem, pos, tbl, chs, (
+                (lambda info: cons(cons(nm, (head(info) if pairp(info) else pos)), defs))(tbl.get(nm))
+                if stringp(nm)
+                else defs
+            ), rels)
+        elif (al_eq(op, sym("align8")) or al_eq(op, sym("align16")) or al_eq(op, sym("align32"))):
+            pad = xa_be_a64_align_pad(
+                pos,
+                (32 if al_eq(op, sym("align32")) else (16 if al_eq(op, sym("align16")) else 8))
+            )
+            if (not al_num_eq((pad & 3), 0)):
+                raise RuntimeError(("Unaligned AArch64 XAO1 code alignment pad: " + str(pad)))
+            else:
+                return xa_be_a64_enc_text_xao_loop(rem, al_wrap((pos + pad)), tbl, xa_be_a64_push_nops_enc((pad >> 2), chs), defs, rels)
         elif (al_eq(op, sym("bl")) and (not (nth(1, ins) in tbl))):
             return xa_be_a64_enc_text_xao_loop(rem, (pos + 4), tbl, cons(xa_pk_u32(2483027968), chs), defs, cons(["TEXT_REL_A64_CALL26", pos, nth(1, ins)], rels))
         elif (al_eq(op, sym("b")) and (not (nth(1, ins) in tbl))):
@@ -2859,11 +2873,11 @@ def xa_be_a64_tramp_sh_catch_o2(acc):
 # Emit once-per-object `-O1`/`-O2` shared AArch64 export-c helpers (preserving fast 4-slot non-reentrant host path).
 def xa_be_a64_tramp_shared_helpers_o2(lib_p, tgt_desc, lse_p):
     specs = xa_be_a64_tramp_tc_specs()
-    a0 = xa_be_a64_tramp_rest_tc_x9(specs, [[sym("lbl"), "__xa_a64_tramp_tc_rest"]])
-    a1 = xa_be_a64_tramp_sh_entry_o2(specs, lib_p, tgt_desc, lse_p, a0)
-    a2 = xa_be_a64_tramp_sh_exit_o2(lib_p, lse_p, a1)
-    a3 = xa_be_a64_tramp_sh_catch_o2(a2)
-    return reverse(a3)
+    __th_1 = xa_be_a64_tramp_rest_tc_x9(specs, [[sym("lbl"), "__xa_a64_tramp_tc_rest"]])
+    __th_2 = xa_be_a64_tramp_sh_entry_o2(specs, lib_p, tgt_desc, lse_p, __th_1)
+    __th_3 = xa_be_a64_tramp_sh_exit_o2(lib_p, lse_p, __th_2)
+    __th_4 = xa_be_a64_tramp_sh_catch_o2(__th_3)
+    return reverse(__th_4)
 
 # Emit AArch64 fast (4-slot, TC[70040]==TC[70072]==TC[70064]==0) vs reentrant (15-slot) TC entry and catch barrier.
 # When `out-p == 'size` (`-Os`), calls `__xa_a64_tramp_enter_os`; when `out-p` is truthy (`-O1`/`-O2`), calls

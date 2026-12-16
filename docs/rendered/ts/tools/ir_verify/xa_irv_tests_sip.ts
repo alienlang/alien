@@ -1116,7 +1116,7 @@ function xavRunRtClobUnitTests(): [boolean, string | null] {
     ["rt_b_f64_vec_len", 4038n, 0n],
     ["rt_b_slice_len", 4038n, 0n],
     ["rt_sandbox_tick", 4038n, 0n],
-    ["rt_b_string_ref", 4038n, 0n],
+    ["rt_b_string_ref", 4038n, 1n],
     ["rt_b_car", 0n, 0n],
     ["rt_b_char_code_at", 70n, 0n],
     ["rt_b_f64_sqrt", 4038n, 15n]

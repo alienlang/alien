@@ -984,7 +984,7 @@ xa_air_rt_qval_push_map(Ks, M, Slot, Stk) ->
 
 %% Walk quote-root worklist `stk` of `(slot . datum)` pairs, accumulating a 5-bit requirement bitmask:
 %% 1=f64 (`rt_b_f64`), 2=bigint (`rt_cstr_to_num`), 4=map (`rt_b_map_from_pairs`),
-%% 8=wide-vec (`rt_w2p_alloc_vec_nil`), 16=cons (`rt_b_cons`).
+%% 8=wide-vec (`rt_w2p_alloc_vec_nil`, `rt_rem_slot`), 16=cons (`rt_b_cons`).
 % local
 xa_air_rt_scan_qval_loop(Stk, Flags) ->
     case (Stk =:= nil orelse Stk =:= []) of
@@ -1108,7 +1108,7 @@ end, A00);
         false -> A1
     end,
     A3 = case (not ((Flags band 8) =:= 0)) of
-        true -> al_cons("rt_w2p_alloc_vec_nil", A2);
+        true -> ["rt_w2p_alloc_vec_nil" | al_cons("rt_rem_slot", A2)];
         false -> A2
     end,
     A4 = case (not ((Flags band 64) =:= 0)) of

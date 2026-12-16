@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 215 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 216 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2103,17 +2103,17 @@ func xavA64CspDefSites(af []any) map[any]any {
 // local
 func xavA64CspAnchorErr(af []any, v []any, ov []any, bound map[any]any, sp []any, nm string, ds []any, a []any, loc string, hm map[any]any, cm map[any]any) *string {
 	if alTruthy(xavA64CspDupAnchorP(a)) {
-		return xavA64CspDupAnchorErr(af, v, ov, nm, ds, a)
+		return xavA64CspDupAnchorErr(af, v, ov, nm, ds, a, hm)
 	} else {
 		return xavA64CspMainAnchorErr(af, v, ov, bound, sp, nm, ds, a, loc, hm, cm)
 	}
 }
 
 // Diagnostic for a duplicate-range anchor `(dup J POS LOC)` of value `nm` at `(bid idx pos)`, or nil: index J lies in
-// a duplicate range of the value's AIR instruction, which is no call or identity copy, result position 0, and writes
-// register LOC.
+// a duplicate range of the value's AIR instruction (or of the immediately following block terminator when `pi` is an
+// `l.*.ovf`/`l.*.c` fused into it), which is no call or identity copy, result position 0, and writes register LOC.
 // local
-func xavA64CspDupAnchorErr(af []any, v []any, ov []any, nm string, ds []any, a []any) *string {
+func xavA64CspDupAnchorErr(af []any, v []any, ov []any, nm string, ds []any, a []any, hm map[any]any) *string {
 	j := nth(1, a)
 	ow := func() any { if ((j >= 0) && (j < alLen(v))) { return alAt(ov, j) }; return nil }()
 	pi := xavA64CspAirIns(af, nth(0, ds), nth(1, ds))
@@ -2121,7 +2121,12 @@ func xavA64CspDupAnchorErr(af []any, v []any, ov []any, nm string, ds []any, a [
 	if (!(vecp(ow) &&
 		alEqual(alAt(ow, 2), "dup") &&
 		(alAt(ow, 0) == nth(0, ds)) &&
-		(alAt(ow, 1) == nth(1, ds)))) {
+		((alAt(ow, 1) == nth(1, ds)) ||
+			(pairp(pi) &&
+				alTruthy(member(nth(1, pi), []any{"l.add.ovf", "l.sub.ovf", "l.mul.ovf", "l.add.c", "l.sub.c"})) &&
+				(alAt(ow, 1) == alWrap((nth(1, ds) + 1))) &&
+				(alAt(ow, 1) == alLen(alAt(alAt(alAt(af, 10), nth(0, ds)), 6))) &&
+				alTruthy(xavA64CspFusedIntoP(hm, v, nth(0, ds), nth(1, ds), alAt(ow, 1))))))) {
 		return alCat("duplicate def anchor of ", nm, " lies outside the duplicates of its AIR instruction")
 	} else if ((pi == nil) ||
 		alTruthy(xavA64CspCallOpP(nth(1, pi))) ||
@@ -2935,22 +2940,41 @@ func xavA64CspRawRoots(af []any, cm map[any]any, ov []any, eqv map[any]any, gcs 
 	}, map[any]any{}, cm)
 }
 
-// Spec list `((v . root) ...)` / `((k . word) ...)` for one `l.select` arm `arg`, or `'skip` for non-scalar constants.
+// Group scalar constant values in `consts` (`nm -> fixnum-word`) by exact machine word `cw -> ((v . root) ...)`
+// so CSE-shared identical `h.const` registers (`nil`, `t`, fixnum) match equivalent constant `l.select` arms.
 // local
-func xavA64CspLselArmSpecs(arg any, eqv map[any]any, consts map[any]any) any {
+func xavA64CspConstGroups(consts map[any]any, eqv map[any]any) map[any]any {
+	return alMapFold(func(m map[any]any, nm string, cw any) map[any]any {
+		if alTruthy(fixnump(cw)) {
+			it := alCons(alSym("v"), xavA64CspRoot(eqv, nm, 16))
+			cur := alMapGetOr(m, cw, nil)
+			if alTruthy(member(it, cur)) {
+				return m
+			} else {
+				return alNarrow[map[any]any](alPut(m, cw, alCons(it, cur)))
+			}
+		} else {
+			return m
+		}
+	}, map[any]any{}, consts)
+}
+
+// Spec list `((v . root) ...)` / `((k . word) ...)` for one `l.select` arm `arg`, or nil for non-scalar constants.
+// local
+func xavA64CspLselArmSpecs(arg any, eqv map[any]any, consts map[any]any, cgrp map[any]any) []any {
 	if (arg == nil) {
-		return []any{alCons(alSym("k"), 7)}
+		return alCons(alCons(alSym("k"), 7), alMapGetOr(cgrp, 7, nil))
 	} else if alEq(arg, true) {
-		return []any{alCons(alSym("k"), 15)}
+		return alCons(alCons(alSym("k"), 15), alMapGetOr(cgrp, 15, nil))
 	} else if symbolp(arg) {
 		v := xavA64CspAtom(arg)
 		r := xavA64CspRoot(eqv, v, 16)
 		if alHas(consts, v) {
 			cw := alGet(consts, v)
 			if alTruthy(fixnump(cw)) {
-				return []any{alCons(alSym("v"), r), alCons(alSym("k"), cw)}
+				return alCons(alCons(alSym("k"), cw), alMapGetOr(cgrp, cw, []any{alCons(alSym("v"), r)}))
 			} else {
-				return alSym("skip")
+				panic("non-exhaustive")
 			}
 		} else {
 			return []any{alCons(alSym("v"), r)}
@@ -2960,15 +2984,17 @@ func xavA64CspLselArmSpecs(arg any, eqv map[any]any, consts map[any]any) any {
 		alTruthy(fixnump(nth(1, arg))) &&
 		(nth(1, arg) >= -35184372088832) &&
 		(nth(1, arg) <= 35184372088831)) {
-		return []any{alCons(alSym("k"), alWrap(alShl(nth(1, arg), 3)))}
+		cw := alWrap(alShl(nth(1, arg), 3))
+		return alCons(alCons(alSym("k"), cw), alMapGetOr(cgrp, cw, nil))
 	} else {
-		return alSym("skip")
+		return nil
 	}
 }
 
 // Map `root -> arm-specs` for heap-pointer `val`-typed `l.select` instructions in `af` with trackable arm operands.
 // local
 func xavA64CspLselMap(af []any, eqv map[any]any, gcs map[any]any, consts map[any]any) map[any]any {
+	cgrp := xavA64CspConstGroups(consts, eqv)
 	return xavListFold(
 		func(m map[any]any, b any) map[any]any {
 			return xavListFold(
@@ -2980,9 +3006,9 @@ func xavA64CspLselMap(af []any, eqv map[any]any, gcs map[any]any, consts map[any
 						if (!(alTruthy(member(alMapGetOr(gcs, rt, nil), []any{true, alSym("tag0")})))) {
 							return m2
 						} else {
-							s1 := xavA64CspLselArmSpecs(nth(1, args), eqv, consts)
-							s2 := xavA64CspLselArmSpecs(nth(2, args), eqv, consts)
-							if (alEq(s1, alSym("skip")) || alEq(s2, alSym("skip"))) {
+							s1 := xavA64CspLselArmSpecs(nth(1, args), eqv, consts, cgrp)
+							s2 := xavA64CspLselArmSpecs(nth(2, args), eqv, consts, cgrp)
+							if ((s1 == nil) || (s2 == nil)) {
 								return m2
 							} else {
 								return alNarrow[map[any]any](alPut(m2, rt, append(s1, s2)))

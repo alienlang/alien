@@ -1772,7 +1772,7 @@ private fun xaAirRtW1dBgrp1(): Any? {
                                 listOf("load-acq", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_bss_str_cache")), 0L)
                             )
                         ),
-                        listOf("if", listOf("==", "tbl", 0L), listOf("tailcall", "rt_w1d_byte_str_init_get", "b")),
+                        listOf("if", listOf("==", "tbl", 0L), listOf("tailcall", "rt_w1d_byte_str_init_ng", "b")),
                         listOf(
                             "ret",
                             listOf(
@@ -1823,7 +1823,7 @@ private fun xaAirRtW1dBgrp1(): Any? {
                                     listOf("load-acq", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_bss_str_cache")), 0L)
                                 )
                             ),
-                            listOf("if", listOf("==", "tbl", 0L), listOf("tailcall", "rt_w1d_byte_str_init_get", "b")),
+                            listOf("if", listOf("==", "tbl", 0L), listOf("tailcall", "rt_w1d_byte_str_init_ng", "b")),
                             listOf(
                                 "ret",
                                 listOf(

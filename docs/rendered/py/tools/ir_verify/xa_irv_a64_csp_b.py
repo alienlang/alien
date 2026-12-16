@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 215 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 216 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1579,15 +1579,15 @@ def xav_a64_csp_def_sites(af: list[Any]) -> dict[Any, Any]:
 # local
 def xav_a64_csp_anchor_err(af: list[Any], v: list[Any], ov: list[Any], bound: dict[Any, Any], sp: list[Any], nm: str, ds: list[Any], a: list[Any], loc: str, hm: dict[Any, Any], cm: dict[Any, Any]) -> str | None:
     if al_truthy(xav_a64_csp_dup_anchor_p(a)):
-        return xav_a64_csp_dup_anchor_err(af, v, ov, nm, ds, a)
+        return xav_a64_csp_dup_anchor_err(af, v, ov, nm, ds, a, hm)
     else:
         return xav_a64_csp_main_anchor_err(af, v, ov, bound, sp, nm, ds, a, loc, hm, cm)
 
 # Diagnostic for a duplicate-range anchor `(dup J POS LOC)` of value `nm` at `(bid idx pos)`, or nil: index J lies in
-# a duplicate range of the value's AIR instruction, which is no call or identity copy, result position 0, and writes
-# register LOC.
+# a duplicate range of the value's AIR instruction (or of the immediately following block terminator when `pi` is an
+# `l.*.ovf`/`l.*.c` fused into it), which is no call or identity copy, result position 0, and writes register LOC.
 # local
-def xav_a64_csp_dup_anchor_err(af: list[Any], v: list[Any], ov: list[Any], nm: str, ds: list[Any], a: list[Any]) -> str | None:
+def xav_a64_csp_dup_anchor_err(af: list[Any], v: list[Any], ov: list[Any], nm: str, ds: list[Any], a: list[Any], hm: dict[Any, Any]) -> str | None:
     j = nth(1, a)
     ow = (al_at(ov, j) if ((j >= 0) and (j < al_len(v))) else None)
     pi = xav_a64_csp_air_ins(af, nth(0, ds), nth(1, ds))
@@ -1595,7 +1595,12 @@ def xav_a64_csp_dup_anchor_err(af: list[Any], v: list[Any], ov: list[Any], nm: s
     if (not (vecp(ow) and
         al_equal(al_at(ow, 2), "dup") and
         al_num_eq(al_at(ow, 0), nth(0, ds)) and
-        al_num_eq(al_at(ow, 1), nth(1, ds)))):
+        (al_num_eq(al_at(ow, 1), nth(1, ds)) or
+            (pairp(pi) and
+                al_truthy(member(nth(1, pi), ["l.add.ovf", "l.sub.ovf", "l.mul.ovf", "l.add.c", "l.sub.c"])) and
+                al_num_eq(al_at(ow, 1), al_wrap((nth(1, ds) + 1))) and
+                al_num_eq(al_at(ow, 1), al_len(al_at(al_at(al_at(af, 10), nth(0, ds)), 6))) and
+                al_truthy(xav_a64_csp_fused_into_p(hm, v, nth(0, ds), nth(1, ds), al_at(ow, 1))))))):
         return ("duplicate def anchor of " + nm + " lies outside the duplicates of its AIR instruction")
     elif ((pi is None) or
         al_truthy(xav_a64_csp_call_op_p(nth(1, pi))) or
@@ -2220,22 +2225,38 @@ def xav_a64_csp_raw_roots(af: list[Any], cm: dict[Any, Any], ov: list[Any], eqv:
             )
     )((al_at(ov, j) if ((j >= 0) and (j < al_len(ov))) else None))), {}, cm)
 
-# Spec list `((v . root) ...)` / `((k . word) ...)` for one `l.select` arm `arg`, or `'skip` for non-scalar constants.
+# Group scalar constant values in `consts` (`nm -> fixnum-word`) by exact machine word `cw -> ((v . root) ...)`
+# so CSE-shared identical `h.const` registers (`nil`, `t`, fixnum) match equivalent constant `l.select` arms.
 # local
-def xav_a64_csp_lsel_arm_specs(arg, eqv: dict[Any, Any], consts: dict[Any, Any]) -> Any:
+def xav_a64_csp_const_groups(consts: dict[Any, Any], eqv: dict[Any, Any]) -> dict[Any, Any]:
+    return al_map_fold((lambda m, nm, cw: (
+        (
+            lambda it:
+                (
+                    lambda cur:
+                        (m if al_truthy(member(it, cur)) else map_put(m, cw, cons(it, cur)))
+                )(al_map_get_or(m, cw, None))
+        )(cons(sym("v"), xav_a64_csp_root(eqv, nm, 16)))
+        if al_truthy(fixnump(cw))
+        else m
+    )), {}, consts)
+
+# Spec list `((v . root) ...)` / `((k . word) ...)` for one `l.select` arm `arg`, or nil for non-scalar constants.
+# local
+def xav_a64_csp_lsel_arm_specs(arg, eqv: dict[Any, Any], consts: dict[Any, Any], cgrp: dict[Any, Any]) -> list[Any]:
     if (arg is None):
-        return [cons(sym("k"), 7)]
+        return cons(cons(sym("k"), 7), al_map_get_or(cgrp, 7, None))
     elif al_eq(arg, True):
-        return [cons(sym("k"), 15)]
+        return cons(cons(sym("k"), 15), al_map_get_or(cgrp, 15, None))
     elif symbolp(arg):
         v = xav_a64_csp_atom(arg)
         r = xav_a64_csp_root(eqv, v, 16)
         if (v in consts):
             cw = consts.get(v)
             if al_truthy(fixnump(cw)):
-                return [cons(sym("v"), r), cons(sym("k"), cw)]
+                return cons(cons(sym("k"), cw), al_map_get_or(cgrp, cw, [cons(sym("v"), r)]))
             else:
-                return sym("skip")
+                return None
         else:
             return [cons(sym("v"), r)]
     elif (pairp(arg) and
@@ -2243,13 +2264,15 @@ def xav_a64_csp_lsel_arm_specs(arg, eqv: dict[Any, Any], consts: dict[Any, Any])
         al_truthy(fixnump(nth(1, arg))) and
         (nth(1, arg) >= -35184372088832) and
         (nth(1, arg) <= 35184372088831)):
-        return [cons(sym("k"), al_wrap((nth(1, arg) << 3)))]
+        cw = al_wrap((nth(1, arg) << 3))
+        return cons(cons(sym("k"), cw), al_map_get_or(cgrp, cw, None))
     else:
-        return sym("skip")
+        return None
 
 # Map `root -> arm-specs` for heap-pointer `val`-typed `l.select` instructions in `af` with trackable arm operands.
 # local
 def xav_a64_csp_lsel_map(af: list[Any], eqv: dict[Any, Any], gcs: dict[Any, Any], consts: dict[Any, Any]) -> dict[Any, Any]:
+    cgrp = xav_a64_csp_const_groups(consts, eqv)
     return xav_list_fold(
         (lambda m, b: xav_list_fold(
             (lambda m2, pi: (
@@ -2262,8 +2285,8 @@ def xav_a64_csp_lsel_map(af: list[Any], eqv: dict[Any, Any], gcs: dict[Any, Any]
                                     if (not al_truthy(member(al_map_get_or(gcs, rt, None), [True, sym("tag0")])))
                                     else (
                                         lambda s1, s2:
-                                            (m2 if (al_eq(s1, sym("skip")) or al_eq(s2, sym("skip"))) else map_put(m2, rt, append(s1, s2)))
-                                    )(xav_a64_csp_lsel_arm_specs(nth(1, args), eqv, consts), xav_a64_csp_lsel_arm_specs(nth(2, args), eqv, consts))
+                                            (m2 if ((s1 is None) or (s2 is None)) else map_put(m2, rt, append(s1, s2)))
+                                    )(xav_a64_csp_lsel_arm_specs(nth(1, args), eqv, consts, cgrp), xav_a64_csp_lsel_arm_specs(nth(2, args), eqv, consts, cgrp))
                                 )
                         )(xav_a64_csp_root(eqv, head(head(ds)), 16))
                         if (al_equal(nth(1, pi), "l.select") and

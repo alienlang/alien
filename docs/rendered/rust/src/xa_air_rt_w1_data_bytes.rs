@@ -2127,7 +2127,7 @@ fn xa_air_rt_w1d_bgrp_1() -> Val {
                         vec![
                             sym("if"),
                             vec![sym("=="), sym("tbl"), 0],
-                            vec![sym("tailcall"), "rt_w1d_byte_str_init_get", sym("b")]
+                            vec![sym("tailcall"), "rt_w1d_byte_str_init_ng", sym("b")]
                         ],
                         vec![
                             sym("ret"),
@@ -2196,7 +2196,7 @@ fn xa_air_rt_w1d_bgrp_1() -> Val {
                             vec![
                                 sym("if"),
                                 vec![sym("=="), sym("tbl"), 0],
-                                vec![sym("tailcall"), "rt_w1d_byte_str_init_get", sym("b")]
+                                vec![sym("tailcall"), "rt_w1d_byte_str_init_ng", sym("b")]
                             ],
                             vec![
                                 sym("ret"),

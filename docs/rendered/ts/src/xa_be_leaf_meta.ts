@@ -6,7 +6,6 @@ const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned b
 const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
-const al_or = (a: any, b: any) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
 const al_eq = (a: any, b: any): any => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
 function al_equal(a: any, b: any): any { // equal: structural (NaN != NaN even in shared containers); returns true or null
   if (a === null || typeof a !== "object") return a === b ? true : null;
@@ -127,20 +126,17 @@ export function xaBeLeafGmNopwP(text: unknown, p: unknown, b: unknown): unknown 
 }
 
 /**
- * True when words [p, b) are exactly an AArch64 alignment fill for position p: `align32` `nop` words, or
- * `align8` / `align16` zero words. A zero-length gap is fill.
+ * True when words [p, b) are exactly an AArch64 alignment fill for position p: `align8`/`align16`/`align32`
+ * `nop` words. A zero-length gap is fill.
  */
 export function xaBeLeafGmA64FillP(text: unknown, p: unknown, b: unknown): unknown {
   return (
     (p === b)
       ? true
-      : al_or(
-        ((xaBeLeafGmUp(p, 32n) === b) ? xaBeLeafGmNopwP(text, p, b) : null),
-        () => (
-          ((xaBeLeafGmUp(p, 8n) === b) || (xaBeLeafGmUp(p, 16n) === b))
-            ? xaBeLeafGmZerosP(text, p, b)
-            : null
-        )
+      : (
+        ((xaBeLeafGmUp(p, 8n) === b) || (xaBeLeafGmUp(p, 16n) === b) || (xaBeLeafGmUp(p, 32n) === b))
+          ? xaBeLeafGmNopwP(text, p, b)
+          : null
       )
   );
 }

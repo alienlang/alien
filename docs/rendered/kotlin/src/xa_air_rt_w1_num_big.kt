@@ -3446,6 +3446,11 @@ private fun xaAirRtW1nBigPart10(): Any? {
                     listOf(
                         "let",
                         listOf(listOf("tbl", "i64", listOf("call", "rt_str_cache_ensure"))),
+                        listOf(
+                            "if",
+                            listOf("==", "tbl", 0L),
+                            listOf("tailcall", "rt_w1n_fmt_u64", listOf("shr", "w", 3L), 0L)
+                        ),
                         listOf("ret", listOf("i64->val", listOf("or", listOf("+", "tbl", listOf("*", "w", 3L)), 2L)))
                     )
                 )

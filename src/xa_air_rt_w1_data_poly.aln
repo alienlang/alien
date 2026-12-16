@@ -878,12 +878,29 @@
           (tailcall "rt_w1d_eq_bytes_val" (+ wa 14) la (+ wb 14) lb))))
 
     ;; Cold initializer wrapper for the mmap-backed 1-byte string cache (`rt_bss_str_cache[2400..8543]`).
+    ;; Falls back to a normal 1-byte heap string when `mmap` is unavailable under tight VA limits.
     (routine "rt_w1d_byte_str_init_get" ((b i64)) -> (val)
       (attrs noguard)
       (impl
         (wasm32 (ret (i64->val (or (+ (val->i64 (data "rt_d_byte_strs")) (* b 24)) 2))))
         (portable
           (let ((tbl i64 (call "rt_str_cache_ensure")))
+            (if (== tbl 0)
+              (let ((s val (call "rt_str_alloc" 1)))
+                (store i8 (i64->ptr (- (val->i64 s) 2)) 16 (trunc i8 b))
+                (ret s)))
+            (ret (i64->val (or (+ (+ tbl 2400) (* b 24)) 2)))))))
+
+    ;; No-GC cold initializer wrapper for `rt_b_bytes_byte` (whitelisted no-heap-regs; never touches `r12`/`r13`).
+    ;; Raises `rt_gc_oom` on `mmap` ENOMEM so borrowed heap registers are restored cleanly without allocating.
+    (routine "rt_w1d_byte_str_init_ng" ((b i64)) -> (val)
+      (attrs noguard)
+      (impl
+        (wasm32 (ret (i64->val (or (+ (val->i64 (data "rt_d_byte_strs")) (* b 24)) 2))))
+        (portable
+          (let ((tbl i64 (call "rt_str_cache_ensure")))
+            (if (== tbl 0)
+              (progn (call-void "rt_gc_oom") (ret (nil))))
             (ret (i64->val (or (+ (+ tbl 2400) (* b 24)) 2)))))))))
 
 ;; Part 4 of the Group G polymorphic routine bundle assembled by xa-air-rt-w1d-poly-routines:
@@ -1520,75 +1537,75 @@
 ;; Part 9 of the Group G polymorphic routine bundle assembled by xa-air-rt-w1d-poly-routines:
 ;; `rt_w1d_join_fill_nosep` .. `rt_b_string_join` (7 routines), verbatim in template order.
 (def- xa-air-rt-w1d-poly-part-09 ()
-  (let ((sep1-let '(let ((sep1 val (call "rt_w1d_byte_str_init_get" sepb))) __TC__)))
-    (list
-      (xa-air-rt-pal-ffi-sub
-        '(routine "rt_w1d_join_fill_nosep" ((cur i64) (lw i64)) -> (val)
-           (attrs noguard)
-           (let ((dst ptr (i64->ptr (+ cur 16)))
-                 (c2 i64 lw))
-             (while (!= c2 7)
-               (let* ((we i64 (val->i64 (load val (i64->ptr c2) 7)))
-                      (elen i64 (load i64 (i64->ptr we) 6)))
-                 (if (> elen 0)
-                   (let ((sp ptr (i64->ptr (+ we 14))))
-                     __CPE__
-                     (set! dst (ptr+ dst elen)))))
-               (set! c2 (val->i64 (load val (i64->ptr c2) 15))))
-             (ret (i64->val (or cur 2)))))
-        (list (cons '__CPE__ (xa-air-rt-w1d-copy-le32 'dst 'sp 'elen 1))))
-      (xa-air-rt-w1d-join-driver
-        "rt_w1d_join_nosep" '((lst val)) '((lw i64 (val->i64 lst))) nil
-        0 '(+ tot elen) 'u> '((if (== tot 0) (ret (data "rt_d_empty"))))
-        '(tailcall "rt_w1d_string_join_slow" (i64->val lw) (data "rt_d_empty") tot)
-        '(or (!= big 0) (u> tot 1024))
-        '(tailcall "rt_w1d_join_copy_long" cur (i64->val lw) (data "rt_d_empty") 0)
-        '(tailcall "rt_w1d_join_fill_nosep" cur lw))
-      (xa-air-rt-w1d-join-fill-sep
-        "rt_w1d_join_fill_sep1" '((cur i64) (lw i64) (sepb i64))
-        '((store i8 dst 0 (trunc i8 sepb)) (set! dst (ptr+ dst 1))))
-      (xa-air-rt-w1d-join-driver
-        "rt_w1d_join_sep1" '((lst val) (sepb i64)) '((lw i64 (val->i64 lst))) nil
-        -1 '(+ (+ tot elen) 1) 'u> nil
-        (xa-air-rt-pal-ffi-sub sep1-let '((__TC__ . (tailcall "rt_w1d_string_join_slow" (i64->val lw) sep1 tot))))
-        '(or (!= big 0) (u> tot 1024))
-        (xa-air-rt-pal-ffi-sub sep1-let '((__TC__ . (tailcall "rt_w1d_join_copy_long" cur (i64->val lw) sep1 1))))
-        '(tailcall "rt_w1d_join_fill_sep1" cur lw sepb))
-      (xa-air-rt-w1d-join-fill-sep
-        "rt_w1d_join_fill_sepN" '((cur i64) (lw i64) (wsep i64) (seplen i64))
-        '((let ((ssp ptr (i64->ptr (+ wsep 14))))
-            (if (>= seplen 8)
-              (let ((so8 i64 (- seplen 8)))
-                (store i64 dst 0 (load i64 ssp 0))
-                (store i64 dst so8 (load i64 ssp so8)))
-              (if (>= seplen 4)
-                (let ((so4 i64 (- seplen 4)))
-                  (store i32 dst 0 (load i32 ssp 0))
-                  (store i32 dst so4 (load i32 ssp so4)))
-                (progn
-                  (store i8 dst 0 (load i8 ssp 0))
-                  (store i8 dst 1 (load i8 ssp 1))
-                  (if (> seplen 2) (store i8 dst 2 (load i8 ssp 2)))))))
-          (set! dst (ptr+ dst seplen))))
-      (xa-air-rt-w1d-join-driver
-        "rt_w1d_join_sepN" '((lst val) (sep val) (seplen i64))
-        '((lw i64 (val->i64 lst)) (wsep i64 (val->i64 sep)))
-        '((if (u> seplen 67108864) (tailcall "rt_err_str_big_val")))
-        '(- 0 seplen) '(+ (+ tot elen) seplen) '> nil
-        '(tailcall "rt_w1d_string_join_slow" (i64->val lw) (i64->val wsep) tot)
-        '(or (!= big 0) (u> tot 1024) (u> seplen 16))
-        '(tailcall "rt_w1d_join_copy_long" cur (i64->val lw) (i64->val wsep) seplen)
-        '(tailcall "rt_w1d_join_fill_sepN" cur lw wsep seplen))
-      '(routine "rt_b_string_join" ((lst val) (sep val)) -> (val)
+  (list
+    (xa-air-rt-pal-ffi-sub
+      '(routine "rt_w1d_join_fill_nosep" ((cur i64) (lw i64)) -> (val)
          (attrs noguard)
-         (let ((wsep i64 (val->i64 sep)))
-           (if (!= (and wsep 7) 2) (tailcall "rt_w1d_err_not_str_val"))
-           (if (== (tc-load sandbox) 2) (tailcall "rt_w1d_string_join_sb" lst sep))
-           (let ((seplen i64 (load i64 (i64->ptr wsep) 6)))
-             (if (== seplen 0) (tailcall "rt_w1d_join_nosep" lst))
-             (if (== seplen 1)
-               (tailcall "rt_w1d_join_sep1" lst (zext i64 (load i8 (i64->ptr wsep) 14))))
-             (tailcall "rt_w1d_join_sepN" lst sep seplen)))))))
+         (let ((dst ptr (i64->ptr (+ cur 16)))
+               (c2 i64 lw))
+           (while (!= c2 7)
+             (let* ((we i64 (val->i64 (load val (i64->ptr c2) 7)))
+                    (elen i64 (load i64 (i64->ptr we) 6)))
+               (if (> elen 0)
+                 (let ((sp ptr (i64->ptr (+ we 14))))
+                   __CPE__
+                   (set! dst (ptr+ dst elen)))))
+             (set! c2 (val->i64 (load val (i64->ptr c2) 15))))
+           (ret (i64->val (or cur 2)))))
+      (list (cons '__CPE__ (xa-air-rt-w1d-copy-le32 'dst 'sp 'elen 1))))
+    (xa-air-rt-w1d-join-driver
+      "rt_w1d_join_nosep" '((lst val)) '((lw i64 (val->i64 lst))) nil
+      0 '(+ tot elen) 'u> '((if (== tot 0) (ret (data "rt_d_empty"))))
+      '(tailcall "rt_w1d_string_join_slow" (i64->val lw) (data "rt_d_empty") tot)
+      '(or (!= big 0) (u> tot 1024))
+      '(tailcall "rt_w1d_join_copy_long" cur (i64->val lw) (data "rt_d_empty") 0)
+      '(tailcall "rt_w1d_join_fill_nosep" cur lw))
+    (xa-air-rt-w1d-join-fill-sep
+      "rt_w1d_join_fill_sep1" '((cur i64) (lw i64) (sepb i64))
+      '((store i8 dst 0 (trunc i8 sepb)) (set! dst (ptr+ dst 1))))
+    (xa-air-rt-w1d-join-driver
+      "rt_w1d_join_sep1" '((lst val) (sep val) (sepb i64))
+      '((lw i64 (val->i64 lst)) (wsep i64 (val->i64 sep))) nil
+      -1 '(+ (+ tot elen) 1) 'u> nil
+      '(tailcall "rt_w1d_string_join_slow" (i64->val lw) (i64->val wsep) tot)
+      '(or (!= big 0) (u> tot 1024))
+      '(tailcall "rt_w1d_join_copy_long" cur (i64->val lw) (i64->val wsep) 1)
+      '(tailcall "rt_w1d_join_fill_sep1" cur lw sepb))
+    (xa-air-rt-w1d-join-fill-sep
+      "rt_w1d_join_fill_sepN" '((cur i64) (lw i64) (wsep i64) (seplen i64))
+      '((let ((ssp ptr (i64->ptr (+ wsep 14))))
+          (if (>= seplen 8)
+            (let ((so8 i64 (- seplen 8)))
+              (store i64 dst 0 (load i64 ssp 0))
+              (store i64 dst so8 (load i64 ssp so8)))
+            (if (>= seplen 4)
+              (let ((so4 i64 (- seplen 4)))
+                (store i32 dst 0 (load i32 ssp 0))
+                (store i32 dst so4 (load i32 ssp so4)))
+              (progn
+                (store i8 dst 0 (load i8 ssp 0))
+                (store i8 dst 1 (load i8 ssp 1))
+                (if (> seplen 2) (store i8 dst 2 (load i8 ssp 2)))))))
+        (set! dst (ptr+ dst seplen))))
+    (xa-air-rt-w1d-join-driver
+      "rt_w1d_join_sepN" '((lst val) (sep val) (seplen i64))
+      '((lw i64 (val->i64 lst)) (wsep i64 (val->i64 sep)))
+      '((if (u> seplen 67108864) (tailcall "rt_err_str_big_val")))
+      '(- 0 seplen) '(+ (+ tot elen) seplen) '> nil
+      '(tailcall "rt_w1d_string_join_slow" (i64->val lw) (i64->val wsep) tot)
+      '(or (!= big 0) (u> tot 1024) (u> seplen 16))
+      '(tailcall "rt_w1d_join_copy_long" cur (i64->val lw) (i64->val wsep) seplen)
+      '(tailcall "rt_w1d_join_fill_sepN" cur lw wsep seplen))
+    '(routine "rt_b_string_join" ((lst val) (sep val)) -> (val)
+       (attrs noguard)
+       (let ((wsep i64 (val->i64 sep)))
+         (if (!= (and wsep 7) 2) (tailcall "rt_w1d_err_not_str_val"))
+         (if (== (tc-load sandbox) 2) (tailcall "rt_w1d_string_join_sb" lst sep))
+         (let ((seplen i64 (load i64 (i64->ptr wsep) 6)))
+           (if (== seplen 0) (tailcall "rt_w1d_join_nosep" lst))
+           (if (== seplen 1)
+             (tailcall "rt_w1d_join_sep1" lst sep (zext i64 (load i8 (i64->ptr wsep) 14))))
+           (tailcall "rt_w1d_join_sepN" lst sep seplen))))))
 
 ;; Part 12 of the Group G polymorphic routine bundle assembled by xa-air-rt-w1d-poly-routines:
 ;; `rt_w1d_vec_set_slow` .. `rt_w1d_nth_sb` (5 routines), verbatim in template order.

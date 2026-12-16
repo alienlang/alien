@@ -4887,6 +4887,85 @@ template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
             al_sym("let"),
             sexp(sexp(al_sym("tbl"), al_sym("i64"), sexp(al_sym("call"), "rt_str_cache_ensure"))),
             sexp(
+              al_sym("if"),
+              sexp(al_sym("=="), al_sym("tbl"), int64_t{0}),
+              sexp(
+                al_sym("let"),
+                sexp(sexp(al_sym("s"), al_sym("val"), sexp(al_sym("call"), "rt_str_alloc", int64_t{1}))),
+                sexp(
+                  al_sym("store"),
+                  al_sym("i8"),
+                  sexp(
+                    al_sym("i64->ptr"),
+                    sexp(al_sym("-"), sexp(al_sym("val->i64"), al_sym("s")), int64_t{2})
+                  ),
+                  int64_t{16},
+                  sexp(al_sym("trunc"), al_sym("i8"), al_sym("b"))
+                ),
+                sexp(al_sym("ret"), al_sym("s"))
+              )
+            ),
+            sexp(
+              al_sym("ret"),
+              sexp(
+                al_sym("i64->val"),
+                sexp(
+                  al_sym("or"),
+                  sexp(
+                    al_sym("+"),
+                    sexp(al_sym("+"), al_sym("tbl"), int64_t{2400}),
+                    sexp(al_sym("*"), al_sym("b"), int64_t{24})
+                  ),
+                  int64_t{2}
+                )
+              )
+            )
+          )
+        )
+      )
+    ),
+    sexp(
+      al_sym("routine"),
+      "rt_w1d_byte_str_init_ng",
+      sexp(sexp(al_sym("b"), al_sym("i64"))),
+      al_sym("->"),
+      sexp(al_sym("val")),
+      sexp(al_sym("attrs"), al_sym("noguard")),
+      sexp(
+        al_sym("impl"),
+        sexp(
+          al_sym("wasm32"),
+          sexp(
+            al_sym("ret"),
+            sexp(
+              al_sym("i64->val"),
+              sexp(
+                al_sym("or"),
+                sexp(
+                  al_sym("+"),
+                  sexp(al_sym("val->i64"), sexp(al_sym("data"), "rt_d_byte_strs")),
+                  sexp(al_sym("*"), al_sym("b"), int64_t{24})
+                ),
+                int64_t{2}
+              )
+            )
+          )
+        ),
+        sexp(
+          al_sym("portable"),
+          sexp(
+            al_sym("let"),
+            sexp(sexp(al_sym("tbl"), al_sym("i64"), sexp(al_sym("call"), "rt_str_cache_ensure"))),
+            sexp(
+              al_sym("if"),
+              sexp(al_sym("=="), al_sym("tbl"), int64_t{0}),
+              sexp(
+                al_sym("progn"),
+                sexp(al_sym("call-void"), "rt_gc_oom"),
+                sexp(al_sym("ret"), sexp(nullptr))
+              )
+            ),
+            sexp(
               al_sym("ret"),
               sexp(
                 al_sym("i64->val"),
@@ -8269,17 +8348,6 @@ template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
 /// `rt_w1d_join_fill_nosep` .. `rt_b_string_join` (7 routines), verbatim in template order.
 // local
 [[nodiscard]] AlVal xa_air_rt_w1d_poly_part_09() {
-  const auto sep1_let = sexp(
-    al_sym("let"),
-    sexp(
-      sexp(
-        al_sym("sep1"),
-        al_sym("val"),
-        sexp(al_sym("call"), "rt_w1d_byte_str_init_get", al_sym("sepb"))
-      )
-    ),
-    al_sym("__tc__")
-  );
   return al_list(
     xa_air_rt_pal_ffi_sub(
       sexp(
@@ -8410,44 +8478,39 @@ template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
     ),
     xa_air_rt_w1d_join_driver(
       "rt_w1d_join_sep1",
-      sexp(sexp(al_sym("lst"), al_sym("val")), sexp(al_sym("sepb"), al_sym("i64"))),
-      sexp(sexp(al_sym("lw"), al_sym("i64"), sexp(al_sym("val->i64"), al_sym("lst")))),
+      sexp(
+        sexp(al_sym("lst"), al_sym("val")),
+        sexp(al_sym("sep"), al_sym("val")),
+        sexp(al_sym("sepb"), al_sym("i64"))
+      ),
+      sexp(
+        sexp(al_sym("lw"), al_sym("i64"), sexp(al_sym("val->i64"), al_sym("lst"))),
+        sexp(al_sym("wsep"), al_sym("i64"), sexp(al_sym("val->i64"), al_sym("sep")))
+      ),
       nullptr,
       int64_t{-1},
       sexp(al_sym("+"), sexp(al_sym("+"), al_sym("tot"), al_sym("elen")), int64_t{1}),
       al_sym("u>"),
       nullptr,
-      xa_air_rt_pal_ffi_sub(
-        sep1_let,
-        sexp(
-          sexp(
-            al_sym("__tc__"),
-            al_sym("tailcall"),
-            "rt_w1d_string_join_slow",
-            sexp(al_sym("i64->val"), al_sym("lw")),
-            al_sym("sep1"),
-            al_sym("tot")
-          )
-        )
+      sexp(
+        al_sym("tailcall"),
+        "rt_w1d_string_join_slow",
+        sexp(al_sym("i64->val"), al_sym("lw")),
+        sexp(al_sym("i64->val"), al_sym("wsep")),
+        al_sym("tot")
       ),
       sexp(
         al_sym("or"),
         sexp(al_sym("!="), al_sym("big"), int64_t{0}),
         sexp(al_sym("u>"), al_sym("tot"), int64_t{1024})
       ),
-      xa_air_rt_pal_ffi_sub(
-        sep1_let,
-        sexp(
-          sexp(
-            al_sym("__tc__"),
-            al_sym("tailcall"),
-            "rt_w1d_join_copy_long",
-            al_sym("cur"),
-            sexp(al_sym("i64->val"), al_sym("lw")),
-            al_sym("sep1"),
-            int64_t{1}
-          )
-        )
+      sexp(
+        al_sym("tailcall"),
+        "rt_w1d_join_copy_long",
+        al_sym("cur"),
+        sexp(al_sym("i64->val"), al_sym("lw")),
+        sexp(al_sym("i64->val"), al_sym("wsep")),
+        int64_t{1}
       ),
       sexp(
         al_sym("tailcall"),
@@ -8653,6 +8716,7 @@ template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
               al_sym("tailcall"),
               "rt_w1d_join_sep1",
               al_sym("lst"),
+              al_sym("sep"),
               sexp(
                 al_sym("zext"),
                 al_sym("i64"),

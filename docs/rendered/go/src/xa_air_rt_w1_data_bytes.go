@@ -2506,7 +2506,7 @@ func xaAirRtW1dBgrp1() any {
 						[]any{
 							alSym("if"),
 							[]any{alSym("=="), alSym("tbl"), 0},
-							[]any{alSym("tailcall"), "rt_w1d_byte_str_init_get", alSym("b")},
+							[]any{alSym("tailcall"), "rt_w1d_byte_str_init_ng", alSym("b")},
 						},
 						[]any{
 							alSym("ret"),
@@ -2579,7 +2579,7 @@ func xaAirRtW1dBgrp1() any {
 							[]any{
 								alSym("if"),
 								[]any{alSym("=="), alSym("tbl"), 0},
-								[]any{alSym("tailcall"), "rt_w1d_byte_str_init_get", alSym("b")},
+								[]any{alSym("tailcall"), "rt_w1d_byte_str_init_ng", alSym("b")},
 							},
 							[]any{
 								alSym("ret"),

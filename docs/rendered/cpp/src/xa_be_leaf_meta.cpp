@@ -524,26 +524,18 @@ template <typename C> inline std::string al_bytes_concat(const C& xs) {
   }
 }
 
-/// True when words [p, b) are exactly an AArch64 alignment fill for position p: `align32` `nop` words, or
-/// `align8` / `align16` zero words. A zero-length gap is fill.
+/// True when words [p, b) are exactly an AArch64 alignment fill for position p: `align8`/`align16`/`align32`
+/// `nop` words. A zero-length gap is fill.
 [[nodiscard]] AlVal xa_be_leaf_gm_a64_fill_p(auto text, auto p, auto b) {
   return al_or(
     (p == b),
     [&]() -> AlVal {
-      return al_or(
-        al_and(
-          (xa_be_leaf_gm_up(p, int64_t{32}) == b),
-          [&]() -> AlVal {
-            return xa_be_leaf_gm_nopw_p(text, p, b);
-          }
-        ),
+      return al_and(
+        ((xa_be_leaf_gm_up(p, int64_t{8}) == b) ||
+          (xa_be_leaf_gm_up(p, int64_t{16}) == b) ||
+          (xa_be_leaf_gm_up(p, int64_t{32}) == b)),
         [&]() -> AlVal {
-          return al_and(
-            ((xa_be_leaf_gm_up(p, int64_t{8}) == b) || (xa_be_leaf_gm_up(p, int64_t{16}) == b)),
-            [&]() -> AlVal {
-              return xa_be_leaf_gm_zeros_p(text, p, b);
-            }
-          );
+          return xa_be_leaf_gm_nopw_p(text, p, b);
         }
       );
     }

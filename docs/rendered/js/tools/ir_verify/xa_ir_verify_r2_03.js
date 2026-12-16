@@ -2085,10 +2085,14 @@ function xavAirMirPosNilm() {
           [
             "xfn_nilm_pos_2",
             0n,
-            0n,
+            16n,
             true,
             [
               [0n, "xfn_nilm_pos_2"],
+              [18n, 5n],
+              [1n, 5n, 4n],
+              [20n, 0n],
+              [12n, 4n, 8n],
               [1n, 0n, 2n],
               [36n, 7n, 3n],
               [4n, 6n, 7n],
@@ -2111,6 +2115,8 @@ function xavAirMirPosNilm() {
               [11n, 7n, 2n],
               [1n, 6n, 0n],
               [9n, "rt_b_string_ref"],
+              [1n, 4n, 5n],
+              [19n, 5n],
               [21n]
             ]
           ]

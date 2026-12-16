@@ -4799,19 +4799,35 @@ inline int64_t al_sys_mkdir(const std::string&) { return 0; }
                                                                   qemu
                                                                 ),
                                                                 [&]() -> AlVal {
-                                                                  return xal_st_xif_build_on(
-                                                                    comp,
-                                                                    "r16 concrete effect fn param + alias + funcall/apply",
-                                                                    al_list(
-                                                                      "(type IoFn (fn (i64) i64 !io))",
-                                                                      "(def run-io ((f IoFn) (x i64)) -> i64 !io (funcall f x))\n           (def (apply1 !e) ((f (fn (i64) i64 !e)) (x i64)) -> i64 !e (funcall f x))",
-                                                                      "(def bump-io ((x i64)) -> i64 !io (if nil (print x) nil) (+ x 1))",
-                                                                      "(def main () -> (list i64) !io (list (run-io bump-io 41) (funcall apply1 bump-io 41) (apply apply1 bump-io (list 41)) (funcall run-io bump-io 41)))"
+                                                                  return al_or(
+                                                                    xal_st_xif_build_on(
+                                                                      comp,
+                                                                      "r16 concrete effect fn param + alias + funcall/apply",
+                                                                      al_list(
+                                                                        "(type IoFn (fn (i64) i64 !io))",
+                                                                        "(def run-io ((f IoFn) (x i64)) -> i64 !io (funcall f x))\n           (def (apply1 !e) ((f (fn (i64) i64 !e)) (x i64)) -> i64 !e (funcall f x))",
+                                                                        "(def bump-io ((x i64)) -> i64 !io (if nil (print x) nil) (+ x 1))",
+                                                                        "(def main () -> (list i64) !io (list (run-io bump-io 41) (funcall apply1 bump-io 41) (apply apply1 bump-io (list 41)) (funcall run-io bump-io 41)))"
+                                                                      ),
+                                                                      "(42 42 42 42)",
+                                                                      false,
+                                                                      tgts,
+                                                                      qemu
                                                                     ),
-                                                                    "(42 42 42 42)",
-                                                                    false,
-                                                                    tgts,
-                                                                    qemu
+                                                                    [&]() -> AlVal {
+                                                                      return xal_st_xif_build_on(
+                                                                        comp,
+                                                                        "XAO multi-unit raw leaves with align32 padding",
+                                                                        al_list(
+                                                                          "(def- leaf-a ((x i64) (y i64)) -> i64 (if (< x y) (+ (* x 3) y) (- (* x 5) y)))\n               (def- leaf-b ((n i64) (acc i64)) -> i64 (if (<= n 0) acc (leaf-b (- n 1) (+ acc (leaf-a n 3)))))\n               (def run-leaves ((n i64)) -> i64 (+ (leaf-a n 7) (leaf-b n 0)))",
+                                                                          "(def main () -> i64 (+ (run-leaves 6) (run-leaves 10)))"
+                                                                        ),
+                                                                        "412",
+                                                                        false,
+                                                                        tgts,
+                                                                        qemu
+                                                                      );
+                                                                    }
                                                                   );
                                                                 }
                                                               );
@@ -4878,7 +4894,7 @@ inline int64_t al_sys_mkdir(const std::string&) { return 0; }
     const auto paths = xal_st_xif_write_units(
       td,
       al_list(
-        al_cat("(def bump ((x i64)) -> i64 (+ x 1)) (def through (f) f)", "(def read-len ((v (&vec i64))) -> i64 !io (print (len v)) (len v))"),
+        al_cat("(def- leaf-step ((x i64) (y i64)) -> i64 (+ (* x 3) y))", "(def bump ((x i64)) -> i64 (- (leaf-step x 1) (* x 2))) (def through (f) f)", "(def read-len ((v (&vec i64))) -> i64 !io (print (len v)) (len v))"),
         al_cat("(def main () (let ((f (through bump))) (funcall f 41)))", "(def borrow-demo () -> i64 !io (let (((v (!vec i64)) (vec 1 2 3))) (read-len v)))")
       ),
       int64_t{0},

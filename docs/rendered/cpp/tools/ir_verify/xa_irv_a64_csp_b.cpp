@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 215 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 216 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -577,7 +577,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 [[nodiscard]] std::optional<std::string> xav_a64_csp_check_run(std::vector<AlVal> v, int64_t j, int64_t e, std::vector<AlVal> st, std::vector<AlVal> cx, std::vector<AlVal> ax, AlMap bstart, std::vector<AlVal> k, int64_t s);
 [[nodiscard]] std::vector<AlVal> xav_a64_csp_range(int64_t s, int64_t e, std::vector<AlVal> acc);
 [[nodiscard]] bool xav_a64_csp_addr_chain_p(std::vector<AlVal> v, int64_t j, int64_t ri, int64_t r);
-[[nodiscard]] std::optional<std::string> xav_a64_csp_dup_anchor_err(std::vector<AlVal> af, std::vector<AlVal> v, std::vector<AlVal> ov, std::string nm, std::vector<AlVal> ds, std::vector<AlVal> a);
+[[nodiscard]] std::optional<std::string> xav_a64_csp_dup_anchor_err(std::vector<AlVal> af, std::vector<AlVal> v, std::vector<AlVal> ov, std::string nm, std::vector<AlVal> ds, std::vector<AlVal> a, AlMap hm);
 [[nodiscard]] std::optional<std::string> xav_a64_csp_main_anchor_err(std::vector<AlVal> af, std::vector<AlVal> v, std::vector<AlVal> ov, AlMap bound, std::vector<AlVal> sp, std::string nm, std::vector<AlVal> ds, std::vector<AlVal> a, std::string loc, AlMap hm, AlMap cm);
 [[nodiscard]] std::string xav_a64_csp_abi_res(std::vector<AlVal> ds, int64_t pos, int64_t i, int64_t g, int64_t f);
 [[nodiscard]] bool xav_a64_csp_copy_op_p(std::string op);
@@ -2637,17 +2637,17 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 // local
 [[nodiscard]] std::optional<std::string> xav_a64_csp_anchor_err(std::vector<AlVal> af, std::vector<AlVal> v, std::vector<AlVal> ov, AlMap bound, std::vector<AlVal> sp, std::string nm, std::vector<AlVal> ds, std::vector<AlVal> a, std::string loc, AlMap hm, AlMap cm) {
   if (al_truthy(xav_a64_csp_dup_anchor_p(a))) {
-    return xav_a64_csp_dup_anchor_err(af, v, ov, nm, ds, a);
+    return xav_a64_csp_dup_anchor_err(af, v, ov, nm, ds, a, hm);
   } else {
     return xav_a64_csp_main_anchor_err(af, v, ov, bound, sp, nm, ds, a, loc, hm, cm);
   }
 }
 
 /// Diagnostic for a duplicate-range anchor `(dup J POS LOC)` of value `nm` at `(bid idx pos)`, or nil: index J lies in
-/// a duplicate range of the value's AIR instruction, which is no call or identity copy, result position 0, and writes
-/// register LOC.
+/// a duplicate range of the value's AIR instruction (or of the immediately following block terminator when `pi` is an
+/// `l.*.ovf`/`l.*.c` fused into it), which is no call or identity copy, result position 0, and writes register LOC.
 // local
-[[nodiscard]] std::optional<std::string> xav_a64_csp_dup_anchor_err(std::vector<AlVal> af, std::vector<AlVal> v, std::vector<AlVal> ov, std::string nm, std::vector<AlVal> ds, std::vector<AlVal> a) {
+[[nodiscard]] std::optional<std::string> xav_a64_csp_dup_anchor_err(std::vector<AlVal> af, std::vector<AlVal> v, std::vector<AlVal> ov, std::string nm, std::vector<AlVal> ds, std::vector<AlVal> a, AlMap hm) {
   const auto j = al_nth(int64_t{1}, a);
   const auto ow = al_if(((j >= int64_t{0}) && (j < al_len(v))), [&]() { return al_at(ov, j); }, [&]() { return nullptr; });
   const auto pi = xav_a64_csp_air_ins(af, al_nth(int64_t{0}, ds), al_nth(int64_t{1}, ds));
@@ -2655,7 +2655,18 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   if (!(al_is_vec(ow) &&
     al_equal(al_at_c<2>(ow), "dup") &&
     (al_at_c<0>(ow) == al_nth(int64_t{0}, ds)) &&
-    (al_at_c<1>(ow) == al_nth(int64_t{1}, ds)))) {
+    ((al_at_c<1>(ow) == al_nth(int64_t{1}, ds)) ||
+      (al_is_pair(pi) &&
+        al_truthy(al_member(al_nth(int64_t{1}, pi), sexp("l.add.ovf", "l.sub.ovf", "l.mul.ovf", "l.add.c", "l.sub.c"))) &&
+        (al_at_c<1>(ow) == al_fx_add(al_nth(int64_t{1}, ds), int64_t{1})) &&
+        (al_at_c<1>(ow) == al_len(al_at_c<6>(al_at(al_at_c<10>(af), al_nth(int64_t{0}, ds))))) &&
+        xav_a64_csp_fused_into_p(
+          hm,
+          v,
+          al_nth(int64_t{0}, ds),
+          al_nth(int64_t{1}, ds),
+          al_at_c<1>(ow)
+        ))))) {
     return al_cat("duplicate def anchor of ", nm, " lies outside the duplicates of its AIR instruction");
   } else if (al_is_null(pi) ||
     al_truthy(xav_a64_csp_call_op_p(al_nth(int64_t{1}, pi))) ||
@@ -3558,40 +3569,61 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }, AlMap{}, cm);
 }
 
-/// Spec list `((v . root) ...)` / `((k . word) ...)` for one `l.select` arm `arg`, or `'skip` for non-scalar constants.
+/// Group scalar constant values in `consts` (`nm -> fixnum-word`) by exact machine word `cw -> ((v . root) ...)`
+/// so CSE-shared identical `h.const` registers (`nil`, `t`, fixnum) match equivalent constant `l.select` arms.
 // local
-[[nodiscard]] AlVal xav_a64_csp_lsel_arm_specs(auto arg, AlMap eqv, AlMap consts) {
+[[nodiscard]] AlMap xav_a64_csp_const_groups(AlMap consts, AlMap eqv) {
+  return al_map_fold([=](AlMap m, std::string nm, auto cw) -> AlMap {
+    if (al_truthy(fixnump(cw))) {
+      const auto it = al_cons(al_sym("v"), xav_a64_csp_root(eqv, nm, int64_t{16}));
+      const auto cur = al_map_get_or(m, cw, nullptr);
+      if (al_truthy(al_member(it, cur))) {
+        return m;
+      } else {
+        return al_put(m, cw, al_cons(it, cur));
+      }
+    } else {
+      return m;
+    }
+  }, AlMap{}, consts);
+}
+
+/// Spec list `((v . root) ...)` / `((k . word) ...)` for one `l.select` arm `arg`, or nil for non-scalar constants.
+// local
+[[nodiscard]] std::vector<AlVal> xav_a64_csp_lsel_arm_specs(auto arg, AlMap eqv, AlMap consts, AlMap cgrp) {
   if (al_is_null(arg)) {
-    return al_list(al_cons(al_sym("k"), int64_t{7}));
+    return al_cons(al_cons(al_sym("k"), int64_t{7}), al_map_get_or(cgrp, int64_t{7}, nullptr));
   } else if (al_eq(arg, true)) {
-    return al_list(al_cons(al_sym("k"), int64_t{15}));
+    return al_cons(al_cons(al_sym("k"), int64_t{15}), al_map_get_or(cgrp, int64_t{15}, nullptr));
   } else if (al_is_sym(arg)) {
     const auto v = xav_a64_csp_atom(arg);
     const auto r = xav_a64_csp_root(eqv, v, int64_t{16});
     if (al_has(consts, v)) {
       const auto cw = al_get(consts, v);
       if (al_truthy(fixnump(cw))) {
-        return al_list(al_cons(al_sym("v"), r), al_cons(al_sym("k"), cw));
+        return al_cons(al_cons(al_sym("k"), cw), al_map_get_or(cgrp, cw, al_list(al_cons(al_sym("v"), r))));
       } else {
-        return al_sym("skip");
+        return {};
       }
     } else {
-      return al_list(al_cons(al_sym("v"), r));
+      return std::vector<AlVal>{al_cons(al_sym("v"), r)};
     }
   } else if (al_is_pair(arg) &&
     al_equal(xav_a64_csp_head(arg), "i") &&
     al_truthy(fixnump(al_nth(int64_t{1}, arg))) &&
     (al_nth(int64_t{1}, arg) >= int64_t{-35184372088832LL}) &&
     (al_nth(int64_t{1}, arg) <= int64_t{35184372088831LL})) {
-    return al_list(al_cons(al_sym("k"), al_shl(al_nth(int64_t{1}, arg), int64_t{3})));
+    const auto cw = al_shl(al_nth(int64_t{1}, arg), int64_t{3});
+    return al_cons(al_cons(al_sym("k"), cw), al_map_get_or(cgrp, cw, nullptr));
   } else {
-    return al_sym("skip");
+    return {};
   }
 }
 
 /// Map `root -> arm-specs` for heap-pointer `val`-typed `l.select` instructions in `af` with trackable arm operands.
 // local
 [[nodiscard]] AlMap xav_a64_csp_lsel_map(std::vector<AlVal> af, AlMap eqv, AlMap gcs, AlMap consts) {
+  const auto cgrp = xav_a64_csp_const_groups(consts, eqv);
   return xav_list_fold(
     [=](AlMap m, auto b) -> AlMap {
       return xav_list_fold(
@@ -3606,9 +3638,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
             if (!(al_truthy(al_member(al_map_get_or(gcs, rt, nullptr), sexp(true, al_sym("tag0")))))) {
               return m2;
             } else {
-              const auto s1 = xav_a64_csp_lsel_arm_specs(al_nth(int64_t{1}, args), eqv, consts);
-              const auto s2 = xav_a64_csp_lsel_arm_specs(al_nth(int64_t{2}, args), eqv, consts);
-              if (al_eq(s1, al_sym("skip")) || al_eq(s2, al_sym("skip"))) {
+              const auto s1 = xav_a64_csp_lsel_arm_specs(al_nth(int64_t{1}, args), eqv, consts, cgrp);
+              const auto s2 = xav_a64_csp_lsel_arm_specs(al_nth(int64_t{2}, args), eqv, consts, cgrp);
+              if (al_list_empty(s1) || al_list_empty(s2)) {
                 return m2;
               } else {
                 return al_put(m2, rt, al_append(s1, s2));

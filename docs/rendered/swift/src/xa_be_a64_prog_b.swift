@@ -1807,6 +1807,7 @@ func xaBeA64EncTextXaoTbzFar(_ isNz: Any?, _ rt: Any?, _ bit: Any?, _ sym: Any?,
 }
 
 /// Encode AArch64 code forms into XAO1 `.text` chunks, collecting string symbol defs and CALL26/JUMP26/ADR21 relocs.
+/// Emits AArch64 `nop` (`0xd503201f`) padding for `align8`/`align16`/`align32` matching Pass-1 layout offsets.
 func xaBeA64EncTextXaoLoop(_ forms: Any?, _ pos: Any?, _ tbl: Any?, _ chs: Any?, _ defs: Any?, _ rels: Any?) -> Any? {
     if forms == nil {
         return [pos, reverse(chs), reverse(defs), reverse(rels)]
@@ -1816,7 +1817,39 @@ func xaBeA64EncTextXaoLoop(_ forms: Any?, _ pos: Any?, _ tbl: Any?, _ chs: Any?,
         let rem = forms.1
         if op == "lbl" {
             let nm = nth(1, ins)
-            return xaBeA64EncTextXaoLoop(rem, pos, tbl, chs, (stringp(nm) ? ((nm, pos), defs) : defs), rels)
+            return xaBeA64EncTextXaoLoop(
+                rem,
+                pos,
+                tbl,
+                chs,
+                ({
+                    if stringp(nm) {
+                        let info = tbl[nm]
+                        return ((nm, (pairp(info) ? info.0 : pos)), defs)
+                    } else {
+                        return defs
+                    }
+                }()),
+                rels
+            )
+        } else if (op == "align8" || op == "align16" || op == "align32") {
+            let pad = xaBeA64AlignPad(
+                pos,
+                ({
+                    if op == "align32" {
+                        return 32
+                    } else if op == "align16" {
+                        return 16
+                    } else {
+                        return 8
+                    }
+                }())
+            )
+            if !((pad & 3) == 0) {
+                fatalError("Unaligned AArch64 XAO1 code alignment pad: " + String(pad))
+            } else {
+                return xaBeA64EncTextXaoLoop(rem, pos + pad, tbl, xaBeA64PushNopsEnc(pad >> 2, chs), defs, rels)
+            }
         } else if (op == "bl" && !(tbl.index(forKey: nth(1, ins)) != nil)) {
             return xaBeA64EncTextXaoLoop(
                 rem,
@@ -2681,11 +2714,11 @@ private func xaBeA64TrampShCatchO2(_ acc: Any?) -> Any? {
 /// Emit once-per-object `-O1`/`-O2` shared AArch64 export-c helpers (preserving fast 4-slot non-reentrant host path).
 func xaBeA64TrampSharedHelpersO2(_ libP: Any?, _ tgtDesc: Any?, _ lseP: Any?) -> Any? {
     let specs = xaBeA64TrampTcSpecs()
-    let a0 = xaBeA64TrampRestTcX9(specs, [["lbl", "__xa_a64_tramp_tc_rest"]])
-    let a1 = xaBeA64TrampShEntryO2(specs, libP, tgtDesc, lseP, a0)
-    let a2 = xaBeA64TrampShExitO2(libP, lseP, a1)
-    let a3 = xaBeA64TrampShCatchO2(a2)
-    return reverse(a3)
+    let __th_1 = xaBeA64TrampRestTcX9(specs, [["lbl", "__xa_a64_tramp_tc_rest"]])
+    let __th_2 = xaBeA64TrampShEntryO2(specs, libP, tgtDesc, lseP, __th_1)
+    let __th_3 = xaBeA64TrampShExitO2(libP, lseP, __th_2)
+    let __th_4 = xaBeA64TrampShCatchO2(__th_3)
+    return reverse(__th_4)
 }
 
 /// Emit AArch64 fast (4-slot, TC[70040]==TC[70072]==TC[70064]==0) vs reentrant (15-slot) TC entry and catch barrier.

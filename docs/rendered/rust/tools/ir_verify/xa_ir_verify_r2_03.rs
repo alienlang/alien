@@ -1762,10 +1762,14 @@ pub fn xav_air_mir_pos_nilm() -> Vec<Val> {
                     vec![
                         "xfn_nilm_pos_2",
                         0,
-                        0,
+                        16,
                         true,
                         vec![
                             vec![0, "xfn_nilm_pos_2"],
+                            vec![18, 5],
+                            vec![1, 5, 4],
+                            vec![20, 0],
+                            vec![12, 4, 8],
                             vec![1, 0, 2],
                             vec![36, 7, 3],
                             vec![4, 6, 7],
@@ -1788,6 +1792,8 @@ pub fn xav_air_mir_pos_nilm() -> Vec<Val> {
                             vec![11, 7, 2],
                             vec![1, 6, 0],
                             vec![9, "rt_b_string_ref"],
+                            vec![1, 4, 5],
+                            vec![19, 5],
                             vec![21]
                         ]
                     ]
