@@ -394,6 +394,40 @@
       ((not (fx= (at h-tan 2) 0)) 834)
       (t 0))))
 
+;; Verify linear O(n) draw-list encoding order, 1,600-circle fidelity, 4,096-cmd cap, and persistent branching.
+(def- push-n-circles ((db gdraw/AgDrawBuf) (i i64) (n i64)) -> gdraw/AgDrawBuf
+  (if (fx>= i n) db
+    (push-n-circles (gdraw/agdl-circle db (fxand i 1) (f64 i) (f64 (fx* i 2)) 4.5 (fx+ 1000 i) 255) (fx+ i 1) n)))
+
+(def- push-n-clears ((db gdraw/AgDrawBuf) (i i64) (n i64)) -> gdraw/AgDrawBuf
+  (if (fx>= i n) db
+    (push-n-clears (gdraw/agdl-clear db i) (fx+ i 1) n)))
+
+(def- check-draw-linear-and-bounds () -> i64
+  (let* ((db1600 (push-n-circles (gdraw/agdl-begin 360 640 32768 42 7 3 1024) 0 1600))
+         (raw1600 (gdraw/agdl-finish db1600))
+         (db4096 (push-n-clears (gdraw/agdl-begin 360 640 0 1 1 0 1024) 0 4096))
+         (raw4096 (gdraw/agdl-finish db4096))
+         (raw4097 (gdraw/agdl-finish (gdraw/agdl-clear db4096 9999)))
+         ;; Persistent branching from shared mid-buffer must stay independent
+         (db-mid (gdraw/agdl-clear (gdraw/agdl-begin 360 640 0 1 1 0 1024) 111))
+         (raw-a (gdraw/agdl-finish (gdraw/agdl-clear db-mid 222)))
+         (raw-b (gdraw/agdl-finish (gdraw/agdl-clear db-mid 333))))
+    (cond
+      ((not (fx= (len raw1600) 38440)) 840)
+      ((not (fx= (bytes-u32-at raw1600 8) 1600)) 841)
+      ((not (fx= (bytes-u32-at raw1600 12) 38440)) 842)
+      ;; First circle (i=0) at offset 40 has rgba=1000 at offset 56; last circle (i=1599) at 40+1599*24=38416 has rgba=2599 at 38432
+      ((not (fx= (bytes-u32-at raw1600 56) 1000)) 843)
+      ((not (fx= (bytes-u32-at raw1600 38432) 2599)) 844)
+      ;; 4,096 commands allowed; 4,097th overflows cleanly to ""
+      ((not (fx= (len raw4096) (fx+ 40 (fx* 4096 8)))) 845)
+      ((not (fx= (len raw4097) 0)) 846)
+      ;; Branched buffers preserve independent records
+      ((or (not (fx= (len raw-a) 56)) (not (fx= (len raw-b) 56))) 847)
+      ((or (not (fx= (bytes-u32-at raw-a 52) 222)) (not (fx= (bytes-u32-at raw-b 52) 333))) 848)
+      (t 0))))
+
 (def main () -> i64
   (let ((r1 (check-core-step)))
     (if (not (fx= r1 0)) r1
@@ -412,4 +446,6 @@
                               (let ((r8 (check-extreme-scale-collision-and-soa)))
                                 (if (not (fx= r8 0)) r8
                                   (let ((r9 (check-gate-boundary-pins)))
-                                    (if (not (fx= r9 0)) r9 (check-underflow-miss-pins))))))))))))))))))))
+                                    (if (not (fx= r9 0)) r9
+                                      (let ((r10 (check-underflow-miss-pins)))
+                                        (if (not (fx= r10 0)) r10 (check-draw-linear-and-bounds))))))))))))))))))))))
