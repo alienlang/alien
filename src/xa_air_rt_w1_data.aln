@@ -842,34 +842,51 @@
          (xa-air-rt-w1d-x64-subst-walk
            (cons (cons (cdr pending) (cons (if (eq x from) to x) done)) (cdr stk)) from to))))))
 
-;; Returns the generated x86-64 elementwise kernels (AVX2 and SSE2 variants) behind the f64/f32/i32 vector add/mul/
-;; scale lane routines.
+;; Static parameter specs for the 12 generated x86-64 elementwise SIMD kernels.
+(def- xa-air-rt-w1d-x64-ew-specs ()
+  '(
+    ("rt_w1x_f64_add_avx" vadd (vec f64 4) 32 4 2 3 8 nil (store f64 d 0 (fadd (load f64 x 0) (load f64 y 0))) t)
+    ("rt_w1x_f64_add_sse" vadd (vec f64 2) 16 3 1 1 8 nil (store f64 d 0 (fadd (load f64 x 0) (load f64 y 0))) t)
+    ("rt_w1x_f64_mul_avx" vmul (vec f64 4) 32 4 2 3 8 nil (store f64 d 0 (fmul (load f64 x 0) (load f64 y 0))) t)
+    ("rt_w1x_f64_mul_sse" vmul (vec f64 2) 16 3 1 1 8 nil (store f64 d 0 (fmul (load f64 x 0) (load f64 y 0))) t)
+    ("rt_w1x_f64_scale_avx" vmul (vec f64 4) 32 4 2 3 8 sc (store f64 d 0 (fmul (load f64 x 0) sc)) nil)
+    ("rt_w1x_f64_scale_sse" vmul (vec f64 2) 16 3 1 1 8 sc (store f64 d 0 (fmul (load f64 x 0) sc)) nil)
+    ("rt_w1x_f32_add_avx" vadd (vec f32 8) 32 5 3 7 4 nil (store f32 d 0 (f32-add (load f32 x 0) (load f32 y 0))) t)
+    ("rt_w1x_f32_add_sse" vadd (vec f32 4) 16 4 2 3 4 nil (store f32 d 0 (f32-add (load f32 x 0) (load f32 y 0))) t)
+    ("rt_w1x_f32_scale_avx" vmul (vec f32 8) 32 5 3 7 4 (f64->f32 sc) (store f32 d 0 (f32-mul (load f32 x 0) (f64->f32 sc))) t)
+    ("rt_w1x_f32_scale_sse" vmul (vec f32 4) 16 4 2 3 4 (f64->f32 sc) (store f32 d 0 (f32-mul (load f32 x 0) (f64->f32 sc))) t)
+    ("rt_w1x_i32_add_avx" vadd (vec i32 8) 32 5 3 7 4 nil (store i32 d 0 (trunc i32 (+ (sext i64 (load i32 x 0)) (sext i64 (load i32 y 0))))) t)
+    ("rt_w1x_i32_add_sse" vadd (vec i32 4) 16 4 2 3 4 nil (store i32 d 0 (trunc i32 (+ (sext i64 (load i32 x 0)) (sext i64 (load i32 y 0))))) t)))
+
+;; Public helper expanding one x86-64 elementwise SIMD kernel spec on demand.
+(def xa-air-rt-w1d-x64-ew-expand-one (s)
+  (xa-air-rt-w1d-x64-ew-routine (nth 0 s) (nth 1 s) (nth 2 s) (nth 3 s) (nth 4 s)
+    (nth 5 s) (nth 6 s) (nth 7 s) (nth 8 s) (nth 9 s) (nth 10 s)))
+
+;; Eagerly expand x86-64 elementwise kernel specs into AIR routines.
+(def- xa-air-rt-w1d-x64-ew-loop (xs acc)
+  (if (null xs) (reverse acc)
+    (xa-air-rt-w1d-x64-ew-loop (cdr xs) (cons (xa-air-rt-w1d-x64-ew-expand-one (car xs)) acc))))
+
+;; Wrap x86-64 elementwise kernel specs as lazy `'x64-ew` routine shells preserving exact ABI headers.
+(def- xa-air-rt-w1d-x64-ew-lazy-loop (xs acc)
+  (if (null xs) (reverse acc)
+    (let* ((s (car xs))
+           (bcast (nth 8 s))
+           (ret-res (nth 10 s))
+           (base-ps (if bcast '((dp i64) (xp i64) (n i64) (sc f64)) '((dp i64) (xp i64) (yp i64) (n i64))))
+           (ps (if ret-res (append base-ps '((res val))) base-ps))
+           (rets (if ret-res '(val) '())))
+      (xa-air-rt-w1d-x64-ew-lazy-loop (cdr xs)
+        (cons (list 'routine (car s) ps '-> rets '(attrs noguard) (list 'xa-lazy-rt 'x64-ew s)) acc)))))
+
+;; Returns the generated x86-64 elementwise kernels (AVX2 and SSE2 variants) eagerly expanded.
 (def xa-air-rt-w1d-x64-ew-routines ()
-  (list
-    (xa-air-rt-w1d-x64-ew-routine "rt_w1x_f64_add_avx" 'vadd '(vec f64 4) 32 4 2 3 8 nil
-      '(store f64 d 0 (fadd (load f64 x 0) (load f64 y 0))) t)
-    (xa-air-rt-w1d-x64-ew-routine "rt_w1x_f64_add_sse" 'vadd '(vec f64 2) 16 3 1 1 8 nil
-      '(store f64 d 0 (fadd (load f64 x 0) (load f64 y 0))) t)
-    (xa-air-rt-w1d-x64-ew-routine "rt_w1x_f64_mul_avx" 'vmul '(vec f64 4) 32 4 2 3 8 nil
-      '(store f64 d 0 (fmul (load f64 x 0) (load f64 y 0))) t)
-    (xa-air-rt-w1d-x64-ew-routine "rt_w1x_f64_mul_sse" 'vmul '(vec f64 2) 16 3 1 1 8 nil
-      '(store f64 d 0 (fmul (load f64 x 0) (load f64 y 0))) t)
-    (xa-air-rt-w1d-x64-ew-routine "rt_w1x_f64_scale_avx" 'vmul '(vec f64 4) 32 4 2 3 8 'sc
-      '(store f64 d 0 (fmul (load f64 x 0) sc)) nil)
-    (xa-air-rt-w1d-x64-ew-routine "rt_w1x_f64_scale_sse" 'vmul '(vec f64 2) 16 3 1 1 8 'sc
-      '(store f64 d 0 (fmul (load f64 x 0) sc)) nil)
-    (xa-air-rt-w1d-x64-ew-routine "rt_w1x_f32_add_avx" 'vadd '(vec f32 8) 32 5 3 7 4 nil
-      '(store f32 d 0 (f32-add (load f32 x 0) (load f32 y 0))) t)
-    (xa-air-rt-w1d-x64-ew-routine "rt_w1x_f32_add_sse" 'vadd '(vec f32 4) 16 4 2 3 4 nil
-      '(store f32 d 0 (f32-add (load f32 x 0) (load f32 y 0))) t)
-    (xa-air-rt-w1d-x64-ew-routine "rt_w1x_f32_scale_avx" 'vmul '(vec f32 8) 32 5 3 7 4 '(f64->f32 sc)
-      '(store f32 d 0 (f32-mul (load f32 x 0) (f64->f32 sc))) t)
-    (xa-air-rt-w1d-x64-ew-routine "rt_w1x_f32_scale_sse" 'vmul '(vec f32 4) 16 4 2 3 4 '(f64->f32 sc)
-      '(store f32 d 0 (f32-mul (load f32 x 0) (f64->f32 sc))) t)
-    (xa-air-rt-w1d-x64-ew-routine "rt_w1x_i32_add_avx" 'vadd '(vec i32 8) 32 5 3 7 4 nil
-      '(store i32 d 0 (trunc i32 (+ (sext i64 (load i32 x 0)) (sext i64 (load i32 y 0))))) t)
-    (xa-air-rt-w1d-x64-ew-routine "rt_w1x_i32_add_sse" 'vadd '(vec i32 4) 16 4 2 3 4 nil
-      '(store i32 d 0 (trunc i32 (+ (sext i64 (load i32 x 0)) (sext i64 (load i32 y 0))))) t)))
+  (xa-air-rt-w1d-x64-ew-loop (xa-air-rt-w1d-x64-ew-specs) nil))
+
+;; Lazy x86-64 elementwise kernels deferring kernel construction until actually reachable.
+(def xa-air-rt-w1d-x64-ew-routines-lazy ()
+  (xa-air-rt-w1d-x64-ew-lazy-loop (xa-air-rt-w1d-x64-ew-specs) nil))
 
 ;; Names of the 16-byte SSE2 kernels whose x86-64 body is also their AArch64 (NEON) arm, unchanged.
 (def xa-air-rt-w1d-a64-shared ()
@@ -1813,8 +1830,8 @@
         (portable (ret))))))
 
 ;; Assembles all register-resident SIMD kernels behind the vector, equality, fill, and byte-scan primitives.
-;; Raw compacted x64 SIMD tail routines (after share-x64-arms).
-(def- xa-air-rt-w1d-x64-simd-tail-raw ()
+;; Raw compacted x64 SIMD prefix routines before mask-f64 (after share-x64-arms).
+(def- xa-air-rt-w1d-x64-simd-head-raw ()
   (xa-air-rt-w1d-share-x64-arms (xa-air-rt-w1d-a64-shared)
     (xa-air-rt-w1d-concat
       (list
@@ -1826,21 +1843,30 @@
         (xa-air-rt-w1d-simd-part-09)
         (xa-air-rt-w1d-simd-filter-i32)
         (xa-air-rt-w1d-simd-cmp-bytes)
-        (xa-air-rt-w1d-simd-filter-i32b)
-        (xa-air-rt-w1d-simd-mask-f64)
-        (xa-air-rt-w1d-simd-extra-a)
-        (xa-air-rt-w1d-simd-extra-b)))
+        (xa-air-rt-w1d-simd-filter-i32b)))
     nil))
 
-;; Public export assembling x64 SIMD routines (eagerly expanded).
-(def xa-air-rt-w1d-x64-simd-routines ()
-  (xa-append-fast (xa-air-rt-w1d-x64-ew-routines)
-    (xa-air-rt-w1n-expand-list (xa-air-rt-w1d-x64-simd-tail-raw) nil (xa-air-rt-w1n-stmpl) nil)))
+;; Raw compacted x64 SIMD suffix routines after mask-f64.
+(def- xa-air-rt-w1d-x64-simd-extra-raw ()
+  (xa-append-fast (xa-air-rt-w1d-simd-extra-a) (xa-air-rt-w1d-simd-extra-b)))
 
-;; Lazy x64 SIMD routines keeping compacted tail bodies unexpanded until reachable.
+;; Public export assembling x64 SIMD routines in exact template order (eagerly expanded).
+(def xa-air-rt-w1d-x64-simd-routines ()
+  (xa-air-rt-w1d-concat
+    (list
+      (xa-air-rt-w1d-x64-ew-routines)
+      (xa-air-rt-w1n-expand-list (xa-air-rt-w1d-x64-simd-head-raw) nil (xa-air-rt-w1n-stmpl) nil)
+      (xa-air-rt-w1d-simd-mask-f64)
+      (xa-air-rt-w1n-expand-list (xa-air-rt-w1d-x64-simd-extra-raw) nil (xa-air-rt-w1n-stmpl) nil))))
+
+;; Lazy x64 SIMD routines keeping ew, head, mask-f64, and extra bodies unexpanded until reachable (exact order).
 (def xa-air-rt-w1d-x64-simd-routines-lazy ()
-  (xa-append-fast (xa-air-rt-w1d-x64-ew-routines)
-    (xa-air-rt-w1n-lazy-list (xa-air-rt-w1d-x64-simd-tail-raw) 'w2p nil nil)))
+  (xa-air-rt-w1d-concat
+    (list
+      (xa-air-rt-w1d-x64-ew-routines-lazy)
+      (xa-air-rt-w1n-lazy-list (xa-air-rt-w1d-x64-simd-head-raw) 'w2p nil nil)
+      (xa-air-rt-w1n-lazy-list (xa-air-rt-w1d-simd-mask-f64-raw) 'w1d (xa-air-rt-w1d-bytes-ntbl) nil)
+      (xa-air-rt-w1n-lazy-list (xa-air-rt-w1d-x64-simd-extra-raw) 'w2p nil nil))))
 
 ;;; ----------------------------------------------------------------------------
 ;;; f64 beam blocks: f64-beam-reset / f64-beam-merge / f64-beam-pop / f64-beam-sort
@@ -2110,13 +2136,13 @@
       cs-rs)))
 
 ;; Internal helper assembling Wave 1 Data routines with caller-supplied eager or lazy groups.
-(def- xa-air-rt-w1d-routines-with (hlp-rs map-rs slice-rs vec-rs u8-2d-rs simd-rs bytes-rs beam-rs crypto-rs aead-rs)
+(def- xa-air-rt-w1d-routines-with (hlp-rs map-rs slice-rs vec-rs pvec-rs u8-2d-rs simd-rs bytes-rs beam-rs crypto-rs aead-rs)
   (->> hlp-rs
     (xa-append-fast map-rs)
     (xa-append-fast slice-rs)
     (xa-append-fast vec-rs)
     (xa-append-fast (xa-air-rt-w1d-strbuf-freeze-routines))
-    (xa-append-fast (xa-air-rt-w1d-pvec-routines))
+    (xa-append-fast pvec-rs)
     (xa-append-fast u8-2d-rs)
     (xa-append-fast simd-rs)
     (xa-append-fast bytes-rs)
@@ -2136,7 +2162,7 @@
 ;; Public export assembling all Wave 1 Data Alien-S v2 routine groups for AIR runtime lowering.
 (def xa-air-rt-w1d-routines ()
   (xa-air-rt-w1d-routines-with (xa-air-rt-w1d-helper-routines) (xa-air-rt-w1d-map-routines) (xa-air-rt-w1d-slice-routines)
-    (xa-air-rt-w1d-vec-make-routines) (xa-air-rt-w1d-u8-2d-routines) (xa-air-rt-w1d-x64-simd-routines) (xa-air-rt-w1d-bytes-routines)
+    (xa-air-rt-w1d-vec-make-routines) (xa-air-rt-w1d-pvec-routines) (xa-air-rt-w1d-u8-2d-routines) (xa-air-rt-w1d-x64-simd-routines) (xa-air-rt-w1d-bytes-routines)
     (xa-air-rt-w1d-beam-with (xa-air-rt-w1n-expand-list (xa-air-rt-w1d-beam-run) nil (xa-air-rt-w1n-stmpl) nil)
       (xa-air-rt-w1d-beam-search-routines) (xa-air-rt-w1d-code-scan-routines))
     (xa-air-rt-w1d-crypto-routines) (xa-air-rt-w1d-aead-routines)))
@@ -2144,7 +2170,7 @@
 ;; Lazy Wave 1 Data routines keeping compacted routine bodies unexpanded until actually reachable.
 (def xa-air-rt-w1d-routines-lazy ()
   (xa-air-rt-w1d-routines-with (xa-air-rt-w1d-helper-routines-lazy) (xa-air-rt-w1d-map-routines-lazy) (xa-air-rt-w1d-slice-routines-lazy)
-    (xa-air-rt-w1d-vec-make-routines-lazy) (xa-air-rt-w1d-u8-2d-routines-lazy) (xa-air-rt-w1d-x64-simd-routines-lazy) (xa-air-rt-w1d-bytes-routines-lazy)
+    (xa-air-rt-w1d-vec-make-routines-lazy) (xa-air-rt-w1d-pvec-routines-lazy) (xa-air-rt-w1d-u8-2d-routines-lazy) (xa-air-rt-w1d-x64-simd-routines-lazy) (xa-air-rt-w1d-bytes-routines-lazy)
     (xa-air-rt-w1d-beam-with (xa-air-rt-w1n-lazy-list (xa-air-rt-w1d-beam-run) 'w2p nil nil)
       (xa-air-rt-w1d-beam-search-routines-lazy) (xa-air-rt-w1d-code-scan-routines-lazy))
     (xa-air-rt-w1d-crypto-routines-lazy) (xa-air-rt-w1d-aead-routines-lazy)))

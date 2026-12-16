@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 91 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 97 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 from typing import Annotated
 # Alien semantics helpers used below
@@ -2122,111 +2122,304 @@ def xa_air_rt_w1d_x64_subst_walk(stk, from_, to):
         x = head(pending)
         return xa_air_rt_w1d_x64_subst_walk(cons(cons(tail(pending), cons((to if al_eq(x, from_) else x), done)), tail(stk)), from_, to)
 
-# Returns the generated x86-64 elementwise kernels (AVX2 and SSE2 variants) behind the f64/f32/i32 vector add/mul/
-# scale lane routines.
-def xa_air_rt_w1d_x64_ew_routines():
+# Static parameter specs for the 12 generated x86-64 elementwise SIMD kernels.
+# local
+def xa_air_rt_w1d_x64_ew_specs():
     return [
-        xa_air_rt_w1d_x64_ew_routine("rt_w1x_f64_add_avx", sym("vadd"), [sym("vec"), sym("f64"), 4], 32, 4, 2, 3, 8, None, [
-            sym("store"),
-            sym("f64"),
-            sym("d"),
-            0,
-            [sym("fadd"), [sym("load"), sym("f64"), sym("x"), 0], [sym("load"), sym("f64"), sym("y"), 0]]
-        ], True),
-        xa_air_rt_w1d_x64_ew_routine("rt_w1x_f64_add_sse", sym("vadd"), [sym("vec"), sym("f64"), 2], 16, 3, 1, 1, 8, None, [
-            sym("store"),
-            sym("f64"),
-            sym("d"),
-            0,
-            [sym("fadd"), [sym("load"), sym("f64"), sym("x"), 0], [sym("load"), sym("f64"), sym("y"), 0]]
-        ], True),
-        xa_air_rt_w1d_x64_ew_routine("rt_w1x_f64_mul_avx", sym("vmul"), [sym("vec"), sym("f64"), 4], 32, 4, 2, 3, 8, None, [
-            sym("store"),
-            sym("f64"),
-            sym("d"),
-            0,
-            [sym("fmul"), [sym("load"), sym("f64"), sym("x"), 0], [sym("load"), sym("f64"), sym("y"), 0]]
-        ], True),
-        xa_air_rt_w1d_x64_ew_routine("rt_w1x_f64_mul_sse", sym("vmul"), [sym("vec"), sym("f64"), 2], 16, 3, 1, 1, 8, None, [
-            sym("store"),
-            sym("f64"),
-            sym("d"),
-            0,
-            [sym("fmul"), [sym("load"), sym("f64"), sym("x"), 0], [sym("load"), sym("f64"), sym("y"), 0]]
-        ], True),
-        xa_air_rt_w1d_x64_ew_routine("rt_w1x_f64_scale_avx", sym("vmul"), [sym("vec"), sym("f64"), 4], 32, 4, 2, 3, 8, sym("sc"), [
-            sym("store"),
-            sym("f64"),
-            sym("d"),
-            0,
-            [sym("fmul"), [sym("load"), sym("f64"), sym("x"), 0], sym("sc")]
-        ], None),
-        xa_air_rt_w1d_x64_ew_routine("rt_w1x_f64_scale_sse", sym("vmul"), [sym("vec"), sym("f64"), 2], 16, 3, 1, 1, 8, sym("sc"), [
-            sym("store"),
-            sym("f64"),
-            sym("d"),
-            0,
-            [sym("fmul"), [sym("load"), sym("f64"), sym("x"), 0], sym("sc")]
-        ], None),
-        xa_air_rt_w1d_x64_ew_routine("rt_w1x_f32_add_avx", sym("vadd"), [sym("vec"), sym("f32"), 8], 32, 5, 3, 7, 4, None, [
-            sym("store"),
-            sym("f32"),
-            sym("d"),
-            0,
-            [sym("f32-add"), [sym("load"), sym("f32"), sym("x"), 0], [sym("load"), sym("f32"), sym("y"), 0]]
-        ], True),
-        xa_air_rt_w1d_x64_ew_routine("rt_w1x_f32_add_sse", sym("vadd"), [sym("vec"), sym("f32"), 4], 16, 4, 2, 3, 4, None, [
-            sym("store"),
-            sym("f32"),
-            sym("d"),
-            0,
-            [sym("f32-add"), [sym("load"), sym("f32"), sym("x"), 0], [sym("load"), sym("f32"), sym("y"), 0]]
-        ], True),
-        xa_air_rt_w1d_x64_ew_routine("rt_w1x_f32_scale_avx", sym("vmul"), [sym("vec"), sym("f32"), 8], 32, 5, 3, 7, 4, [sym("f64->f32"), sym("sc")], [
-            sym("store"),
-            sym("f32"),
-            sym("d"),
-            0,
-            [sym("f32-mul"), [sym("load"), sym("f32"), sym("x"), 0], [sym("f64->f32"), sym("sc")]]
-        ], True),
-        xa_air_rt_w1d_x64_ew_routine("rt_w1x_f32_scale_sse", sym("vmul"), [sym("vec"), sym("f32"), 4], 16, 4, 2, 3, 4, [sym("f64->f32"), sym("sc")], [
-            sym("store"),
-            sym("f32"),
-            sym("d"),
-            0,
-            [sym("f32-mul"), [sym("load"), sym("f32"), sym("x"), 0], [sym("f64->f32"), sym("sc")]]
-        ], True),
-        xa_air_rt_w1d_x64_ew_routine("rt_w1x_i32_add_avx", sym("vadd"), [sym("vec"), sym("i32"), 8], 32, 5, 3, 7, 4, None, [
-            sym("store"),
-            sym("i32"),
-            sym("d"),
-            0,
+        [
+            "rt_w1x_f64_add_avx",
+            sym("vadd"),
+            [sym("vec"), sym("f64"), 4],
+            32,
+            4,
+            2,
+            3,
+            8,
+            None,
             [
-                sym("trunc"),
-                sym("i32"),
-                [
-                    sym("+"),
-                    [sym("sext"), sym("i64"), [sym("load"), sym("i32"), sym("x"), 0]],
-                    [sym("sext"), sym("i64"), [sym("load"), sym("i32"), sym("y"), 0]]
-                ]
-            ]
-        ], True),
-        xa_air_rt_w1d_x64_ew_routine("rt_w1x_i32_add_sse", sym("vadd"), [sym("vec"), sym("i32"), 4], 16, 4, 2, 3, 4, None, [
-            sym("store"),
-            sym("i32"),
-            sym("d"),
-            0,
+                sym("store"),
+                sym("f64"),
+                sym("d"),
+                0,
+                [sym("fadd"), [sym("load"), sym("f64"), sym("x"), 0], [sym("load"), sym("f64"), sym("y"), 0]]
+            ],
+            True
+        ],
+        [
+            "rt_w1x_f64_add_sse",
+            sym("vadd"),
+            [sym("vec"), sym("f64"), 2],
+            16,
+            3,
+            1,
+            1,
+            8,
+            None,
             [
-                sym("trunc"),
+                sym("store"),
+                sym("f64"),
+                sym("d"),
+                0,
+                [sym("fadd"), [sym("load"), sym("f64"), sym("x"), 0], [sym("load"), sym("f64"), sym("y"), 0]]
+            ],
+            True
+        ],
+        [
+            "rt_w1x_f64_mul_avx",
+            sym("vmul"),
+            [sym("vec"), sym("f64"), 4],
+            32,
+            4,
+            2,
+            3,
+            8,
+            None,
+            [
+                sym("store"),
+                sym("f64"),
+                sym("d"),
+                0,
+                [sym("fmul"), [sym("load"), sym("f64"), sym("x"), 0], [sym("load"), sym("f64"), sym("y"), 0]]
+            ],
+            True
+        ],
+        [
+            "rt_w1x_f64_mul_sse",
+            sym("vmul"),
+            [sym("vec"), sym("f64"), 2],
+            16,
+            3,
+            1,
+            1,
+            8,
+            None,
+            [
+                sym("store"),
+                sym("f64"),
+                sym("d"),
+                0,
+                [sym("fmul"), [sym("load"), sym("f64"), sym("x"), 0], [sym("load"), sym("f64"), sym("y"), 0]]
+            ],
+            True
+        ],
+        [
+            "rt_w1x_f64_scale_avx",
+            sym("vmul"),
+            [sym("vec"), sym("f64"), 4],
+            32,
+            4,
+            2,
+            3,
+            8,
+            sym("sc"),
+            [
+                sym("store"),
+                sym("f64"),
+                sym("d"),
+                0,
+                [sym("fmul"), [sym("load"), sym("f64"), sym("x"), 0], sym("sc")]
+            ],
+            None
+        ],
+        [
+            "rt_w1x_f64_scale_sse",
+            sym("vmul"),
+            [sym("vec"), sym("f64"), 2],
+            16,
+            3,
+            1,
+            1,
+            8,
+            sym("sc"),
+            [
+                sym("store"),
+                sym("f64"),
+                sym("d"),
+                0,
+                [sym("fmul"), [sym("load"), sym("f64"), sym("x"), 0], sym("sc")]
+            ],
+            None
+        ],
+        [
+            "rt_w1x_f32_add_avx",
+            sym("vadd"),
+            [sym("vec"), sym("f32"), 8],
+            32,
+            5,
+            3,
+            7,
+            4,
+            None,
+            [
+                sym("store"),
+                sym("f32"),
+                sym("d"),
+                0,
+                [sym("f32-add"), [sym("load"), sym("f32"), sym("x"), 0], [sym("load"), sym("f32"), sym("y"), 0]]
+            ],
+            True
+        ],
+        [
+            "rt_w1x_f32_add_sse",
+            sym("vadd"),
+            [sym("vec"), sym("f32"), 4],
+            16,
+            4,
+            2,
+            3,
+            4,
+            None,
+            [
+                sym("store"),
+                sym("f32"),
+                sym("d"),
+                0,
+                [sym("f32-add"), [sym("load"), sym("f32"), sym("x"), 0], [sym("load"), sym("f32"), sym("y"), 0]]
+            ],
+            True
+        ],
+        [
+            "rt_w1x_f32_scale_avx",
+            sym("vmul"),
+            [sym("vec"), sym("f32"), 8],
+            32,
+            5,
+            3,
+            7,
+            4,
+            [sym("f64->f32"), sym("sc")],
+            [
+                sym("store"),
+                sym("f32"),
+                sym("d"),
+                0,
+                [sym("f32-mul"), [sym("load"), sym("f32"), sym("x"), 0], [sym("f64->f32"), sym("sc")]]
+            ],
+            True
+        ],
+        [
+            "rt_w1x_f32_scale_sse",
+            sym("vmul"),
+            [sym("vec"), sym("f32"), 4],
+            16,
+            4,
+            2,
+            3,
+            4,
+            [sym("f64->f32"), sym("sc")],
+            [
+                sym("store"),
+                sym("f32"),
+                sym("d"),
+                0,
+                [sym("f32-mul"), [sym("load"), sym("f32"), sym("x"), 0], [sym("f64->f32"), sym("sc")]]
+            ],
+            True
+        ],
+        [
+            "rt_w1x_i32_add_avx",
+            sym("vadd"),
+            [sym("vec"), sym("i32"), 8],
+            32,
+            5,
+            3,
+            7,
+            4,
+            None,
+            [
+                sym("store"),
                 sym("i32"),
+                sym("d"),
+                0,
                 [
-                    sym("+"),
-                    [sym("sext"), sym("i64"), [sym("load"), sym("i32"), sym("x"), 0]],
-                    [sym("sext"), sym("i64"), [sym("load"), sym("i32"), sym("y"), 0]]
+                    sym("trunc"),
+                    sym("i32"),
+                    [
+                        sym("+"),
+                        [sym("sext"), sym("i64"), [sym("load"), sym("i32"), sym("x"), 0]],
+                        [sym("sext"), sym("i64"), [sym("load"), sym("i32"), sym("y"), 0]]
+                    ]
                 ]
-            ]
-        ], True)
+            ],
+            True
+        ],
+        [
+            "rt_w1x_i32_add_sse",
+            sym("vadd"),
+            [sym("vec"), sym("i32"), 4],
+            16,
+            4,
+            2,
+            3,
+            4,
+            None,
+            [
+                sym("store"),
+                sym("i32"),
+                sym("d"),
+                0,
+                [
+                    sym("trunc"),
+                    sym("i32"),
+                    [
+                        sym("+"),
+                        [sym("sext"), sym("i64"), [sym("load"), sym("i32"), sym("x"), 0]],
+                        [sym("sext"), sym("i64"), [sym("load"), sym("i32"), sym("y"), 0]]
+                    ]
+                ]
+            ],
+            True
+        ]
     ]
+
+# Public helper expanding one x86-64 elementwise SIMD kernel spec on demand.
+def xa_air_rt_w1d_x64_ew_expand_one(s):
+    return xa_air_rt_w1d_x64_ew_routine(nth(0, s), nth(1, s), nth(2, s), nth(3, s), nth(4, s), nth(5, s), nth(6, s), nth(7, s), nth(8, s), nth(9, s), nth(10, s))
+
+# Eagerly expand x86-64 elementwise kernel specs into AIR routines.
+# local
+def xa_air_rt_w1d_x64_ew_loop(xs, acc):
+    if (xs is None):
+        return reverse(acc)
+    else:
+        return xa_air_rt_w1d_x64_ew_loop(tail(xs), cons(xa_air_rt_w1d_x64_ew_expand_one(head(xs)), acc))
+
+# Wrap x86-64 elementwise kernel specs as lazy `'x64-ew` routine shells preserving exact ABI headers.
+# local
+def xa_air_rt_w1d_x64_ew_lazy_loop(xs, acc):
+    if (xs is None):
+        return reverse(acc)
+    else:
+        s = head(xs)
+        bcast = nth(8, s)
+        ret_res = nth(10, s)
+        base_ps = (
+            [[sym("dp"), sym("i64")], [sym("xp"), sym("i64")], [sym("n"), sym("i64")], [sym("sc"), sym("f64")]]
+            if al_truthy(bcast)
+            else [[sym("dp"), sym("i64")], [sym("xp"), sym("i64")], [sym("yp"), sym("i64")], [sym("n"), sym("i64")]]
+        )
+        ps = (append(base_ps, [[sym("res"), sym("val")]]) if al_truthy(ret_res) else base_ps)
+        rets = ([sym("val")] if al_truthy(ret_res) else None)
+        return xa_air_rt_w1d_x64_ew_lazy_loop(tail(xs), cons(
+            [
+                sym("routine"),
+                head(s),
+                ps,
+                sym("->"),
+                rets,
+                [sym("attrs"), sym("noguard")],
+                [sym("xa-lazy-rt"), sym("x64-ew"), s]
+            ],
+            acc
+        ))
+
+# Returns the generated x86-64 elementwise kernels (AVX2 and SSE2 variants) eagerly expanded.
+def xa_air_rt_w1d_x64_ew_routines():
+    return xa_air_rt_w1d_x64_ew_loop(xa_air_rt_w1d_x64_ew_specs(), None)
+
+# Lazy x86-64 elementwise kernels deferring kernel construction until actually reachable.
+def xa_air_rt_w1d_x64_ew_routines_lazy():
+    return xa_air_rt_w1d_x64_ew_lazy_loop(xa_air_rt_w1d_x64_ew_specs(), None)
 
 # Names of the 16-byte SSE2 kernels whose x86-64 body is also their AArch64 (NEON) arm, unchanged.
 def xa_air_rt_w1d_a64_shared():
@@ -5731,9 +5924,9 @@ def xa_air_rt_w1d_simd_filter_i32b():
     ]]
 
 # Assembles all register-resident SIMD kernels behind the vector, equality, fill, and byte-scan primitives.
-# Raw compacted x64 SIMD tail routines (after share-x64-arms).
+# Raw compacted x64 SIMD prefix routines before mask-f64 (after share-x64-arms).
 # local
-def xa_air_rt_w1d_x64_simd_tail_raw():
+def xa_air_rt_w1d_x64_simd_head_raw():
     return xa_air_rt_w1d_share_x64_arms(xa_air_rt_w1d_a64_shared(), xa_air_rt_w1d_concat([
         xa_air_rt_w1d_simd_part_01_06(),
         xa_air_rt_w1d_simd_part_07(),
@@ -5743,25 +5936,36 @@ def xa_air_rt_w1d_x64_simd_tail_raw():
         xa_air_rt_w1d_simd_part_09(),
         xa_air_rt_w1d_simd_filter_i32(),
         xa_air_rt_w1d_simd_cmp_bytes(),
-        xa_air_rt_w1d_simd_filter_i32b(),
-        xa_air_rt_w1d_simd_mask_f64(),
-        xa_air_rt_w1d_simd_extra_a(),
-        xa_air_rt_w1d_simd_extra_b()
+        xa_air_rt_w1d_simd_filter_i32b()
     ]), None)
 
-# Public export assembling x64 SIMD routines (eagerly expanded).
-def xa_air_rt_w1d_x64_simd_routines():
-    return xa_append_fast(
-        xa_air_rt_w1d_x64_ew_routines(),
-        xa_air_rt_w1n_expand_list(xa_air_rt_w1d_x64_simd_tail_raw(), None, xa_air_rt_w1n_stmpl(), None)
-    )
+# Raw compacted x64 SIMD suffix routines after mask-f64.
+# local
+def xa_air_rt_w1d_x64_simd_extra_raw():
+    return xa_append_fast(xa_air_rt_w1d_simd_extra_a(), xa_air_rt_w1d_simd_extra_b())
 
-# Lazy x64 SIMD routines keeping compacted tail bodies unexpanded until reachable.
-def xa_air_rt_w1d_x64_simd_routines_lazy():
-    return xa_append_fast(
+# Public export assembling x64 SIMD routines in exact template order (eagerly expanded).
+def xa_air_rt_w1d_x64_simd_routines():
+    return xa_air_rt_w1d_concat([
         xa_air_rt_w1d_x64_ew_routines(),
-        xa_air_rt_w1n_lazy_list(xa_air_rt_w1d_x64_simd_tail_raw(), sym("w2p"), None, None)
-    )
+        xa_air_rt_w1n_expand_list(xa_air_rt_w1d_x64_simd_head_raw(), None, xa_air_rt_w1n_stmpl(), None),
+        xa_air_rt_w1d_simd_mask_f64(),
+        xa_air_rt_w1n_expand_list(xa_air_rt_w1d_x64_simd_extra_raw(), None, xa_air_rt_w1n_stmpl(), None)
+    ])
+
+# Lazy x64 SIMD routines keeping ew, head, mask-f64, and extra bodies unexpanded until reachable (exact order).
+def xa_air_rt_w1d_x64_simd_routines_lazy():
+    return xa_air_rt_w1d_concat([
+        xa_air_rt_w1d_x64_ew_routines_lazy(),
+        xa_air_rt_w1n_lazy_list(xa_air_rt_w1d_x64_simd_head_raw(), sym("w2p"), None, None),
+        xa_air_rt_w1n_lazy_list(
+            xa_air_rt_w1d_simd_mask_f64_raw(),
+            sym("w1d"),
+            xa_air_rt_w1d_bytes_ntbl(),
+            None
+        ),
+        xa_air_rt_w1n_lazy_list(xa_air_rt_w1d_x64_simd_extra_raw(), sym("w2p"), None, None)
+    ])
 
 # Maps f64 symbol `v` to its signed-orderable raw bit representation (NaN last).
 # local
@@ -6832,13 +7036,13 @@ def xa_air_rt_w1d_beam_with(br_rs, bs_rs, cs_rs):
 
 # Internal helper assembling Wave 1 Data routines with caller-supplied eager or lazy groups.
 # local
-def xa_air_rt_w1d_routines_with(hlp_rs, map_rs, slice_rs, vec_rs, u8_2d_rs, simd_rs, bytes_rs, beam_rs, crypto_rs, aead_rs):
+def xa_air_rt_w1d_routines_with(hlp_rs, map_rs, slice_rs, vec_rs, pvec_rs, u8_2d_rs, simd_rs, bytes_rs, beam_rs, crypto_rs, aead_rs):
     __th_1 = hlp_rs
     __th_2 = xa_append_fast(map_rs, __th_1)
     __th_3 = xa_append_fast(slice_rs, __th_2)
     __th_4 = xa_append_fast(vec_rs, __th_3)
     __th_5 = xa_append_fast(xa_air_rt_w1d_strbuf_freeze_routines(), __th_4)
-    __th_6 = xa_append_fast(xa_air_rt_w1d_pvec_routines(), __th_5)
+    __th_6 = xa_append_fast(pvec_rs, __th_5)
     __th_7 = xa_append_fast(u8_2d_rs, __th_6)
     __th_8 = xa_append_fast(simd_rs, __th_7)
     __th_9 = xa_append_fast(bytes_rs, __th_8)
@@ -6861,9 +7065,9 @@ def xa_air_rt_w1d_routines_with(hlp_rs, map_rs, slice_rs, vec_rs, u8_2d_rs, simd
 
 # Public export assembling all Wave 1 Data Alien-S v2 routine groups for AIR runtime lowering.
 def xa_air_rt_w1d_routines():
-    return xa_air_rt_w1d_routines_with(xa_air_rt_w1d_helper_routines(), xa_air_rt_w1d_map_routines(), xa_air_rt_w1d_slice_routines(), xa_air_rt_w1d_vec_make_routines(), xa_air_rt_w1d_u8_2d_routines(), xa_air_rt_w1d_x64_simd_routines(), xa_air_rt_w1d_bytes_routines(), xa_air_rt_w1d_beam_with(xa_air_rt_w1n_expand_list(xa_air_rt_w1d_beam_run(), None, xa_air_rt_w1n_stmpl(), None), xa_air_rt_w1d_beam_search_routines(), xa_air_rt_w1d_code_scan_routines()), xa_air_rt_w1d_crypto_routines(), xa_air_rt_w1d_aead_routines())
+    return xa_air_rt_w1d_routines_with(xa_air_rt_w1d_helper_routines(), xa_air_rt_w1d_map_routines(), xa_air_rt_w1d_slice_routines(), xa_air_rt_w1d_vec_make_routines(), xa_air_rt_w1d_pvec_routines(), xa_air_rt_w1d_u8_2d_routines(), xa_air_rt_w1d_x64_simd_routines(), xa_air_rt_w1d_bytes_routines(), xa_air_rt_w1d_beam_with(xa_air_rt_w1n_expand_list(xa_air_rt_w1d_beam_run(), None, xa_air_rt_w1n_stmpl(), None), xa_air_rt_w1d_beam_search_routines(), xa_air_rt_w1d_code_scan_routines()), xa_air_rt_w1d_crypto_routines(), xa_air_rt_w1d_aead_routines())
 
 # Lazy Wave 1 Data routines keeping compacted routine bodies unexpanded until actually reachable.
 def xa_air_rt_w1d_routines_lazy():
-    return xa_air_rt_w1d_routines_with(xa_air_rt_w1d_helper_routines_lazy(), xa_air_rt_w1d_map_routines_lazy(), xa_air_rt_w1d_slice_routines_lazy(), xa_air_rt_w1d_vec_make_routines_lazy(), xa_air_rt_w1d_u8_2d_routines_lazy(), xa_air_rt_w1d_x64_simd_routines_lazy(), xa_air_rt_w1d_bytes_routines_lazy(), xa_air_rt_w1d_beam_with(xa_air_rt_w1n_lazy_list(xa_air_rt_w1d_beam_run(), sym("w2p"), None, None), xa_air_rt_w1d_beam_search_routines_lazy(), xa_air_rt_w1d_code_scan_routines_lazy()), xa_air_rt_w1d_crypto_routines_lazy(), xa_air_rt_w1d_aead_routines_lazy())
+    return xa_air_rt_w1d_routines_with(xa_air_rt_w1d_helper_routines_lazy(), xa_air_rt_w1d_map_routines_lazy(), xa_air_rt_w1d_slice_routines_lazy(), xa_air_rt_w1d_vec_make_routines_lazy(), xa_air_rt_w1d_pvec_routines_lazy(), xa_air_rt_w1d_u8_2d_routines_lazy(), xa_air_rt_w1d_x64_simd_routines_lazy(), xa_air_rt_w1d_bytes_routines_lazy(), xa_air_rt_w1d_beam_with(xa_air_rt_w1n_lazy_list(xa_air_rt_w1d_beam_run(), sym("w2p"), None, None), xa_air_rt_w1d_beam_search_routines_lazy(), xa_air_rt_w1d_code_scan_routines_lazy()), xa_air_rt_w1d_crypto_routines_lazy(), xa_air_rt_w1d_aead_routines_lazy())
 

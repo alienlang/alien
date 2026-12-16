@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 79 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 83 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1049,37 +1049,147 @@ function xaAirRtW1nLazyList(rs, kind, ntbl, acc) {
   return xaAirRtW1nLazyLoop(rs, kind, nvec, acc);
 }
 
+/** Index an alist of `(key ...)` template entries into an expected O(1) symbol-keyed map. */
+function xaAirRtW1nIndexTmpls(xs, m) {
+  if ((xs === null)) {
+    return m;
+  } else {
+    return xaAirRtW1nIndexTmpls(tail(xs), mapPut(m, head(head(xs)), head(xs)));
+  }
+}
+
+/** Build a lazy routine shell preserving exact `params`, `rets`, and optional `(attrs ...)`. */
+// local
+function xaAirRtW1nMakeShell(nm, params, rets, attrs, kind, it) {
+  const tag = [sym("xa-lazy-rt"), kind, it];
+  if ((attrs === null)) {
+    return [sym("routine"), nm, params, sym("->"), rets, tag];
+  } else {
+    return [sym("routine"), nm, params, sym("->"), rets, attrs, tag];
+  }
+}
+
 /**
- * Expand a single (xa-lazy-rt kind it) marker with an immutable 5-tuple cache `(smap w1n-nv w1d-nv empty-nv w1f-tmpls)`.
- * Returns `(expanded-form . updated-cache)`, building each table at most once on demand.
+ * Public helper wrapping template-based routine parts (hamt-a, hamt-b, pvec) as lazy AIR shells
+ * with exact `(params -> rets)` and `(attrs ...)` preserved from `hdr-m` (or from `it` when `hdr-m` is nil).
+ */
+function xaAirRtW1nLazyTmplParts(parts, items, kind, hdrM, acc) {
+  if ((!(items === null))) {
+    const it = head(items);
+    const r = (
+      al_eq(nth(3n, it), sym("->"))
+        ? (
+          (hdrM === null)
+            ? (() => {
+              const r5 = tail(tail(tail(tail(tail(it)))));
+              const at = ((pairp(r5) && pairp(head(r5)) && al_eq(head(head(r5)), sym("attrs"))) ? head(r5) : null);
+              return xaAirRtW1nMakeShell(nth(1n, it), nth(2n, it), nth(4n, it), at, kind, it);
+            })()
+            : it
+        )
+        : (() => {
+          const h = (hdrM.get(nth(2n, it)) ?? null);
+          const _ = (
+            (h === null)
+              ? (() => { throw new Error("xa-air-rt-w1n-lazy-tmpl-parts: unknown template"); })()
+              : null
+          );
+          const p0 = nth(1n, h);
+          const ps = (al_eq(p0, sym("arg0")) ? nth(3n, it) : ((pairp(p0) && al_eq(head(p0), sym("app-p3"))) ? append(tail(p0), [nth(3n, it)]) : ((pairp(p0) && al_eq(head(p0), sym("app-ev"))) ? append(tail(p0), [[nth(3n, it), sym("val")]]) : p0)));
+          return xaAirRtW1nMakeShell(nth(1n, it), ps, nth(2n, h), nth(3n, h), kind, it);
+        })()
+    );
+    return xaAirRtW1nLazyTmplParts(parts, tail(items), kind, hdrM, cons(r, acc));
+  } else if ((parts === null)) {
+    return reverse(acc);
+  } else {
+    return xaAirRtW1nLazyTmplParts(tail(parts), head(parts), kind, hdrM, acc);
+  }
+}
+
+/** Expand a single `(xa-lazy-rt kind it)` for `$x*` / `ffi` kinds with expected O(1) map cache (zero hit pair allocs). */
+// local
+function xaAirRtW1nExpandXCached(kind, it, cm) {
+  const s0 = (cm.get("smap") ?? null);
+  const smap1 = ((s0 === null) ? xaAirRtW1nMakeSmap(xaAirRtW1nStmpl()) : s0);
+  const cm1 = ((s0 === null) ? mapPut(cm, "smap", smap1) : cm);
+  const src = (al_eq(kind, sym("ffi")) ? xaAirRtPalFfiExpand(it) : it);
+  if (al_eq(kind, sym("w1n"))) {
+    const v0 = (cm1.get("w1n") ?? null);
+    if ((v0 === null)) {
+      const v1 = xaAirRtW1nFillNmap(xaAirRtW1nNtbl(), new Map());
+      return cons(xaAirRtW1nExpandOne(src, v1, smap1), mapPut(cm1, "w1n", v1));
+    } else {
+      return cons(xaAirRtW1nExpandOne(src, v0, smap1), cm1);
+    }
+  } else if (al_eq(kind, sym("w1d"))) {
+    const v0 = (cm1.get("w1d") ?? null);
+    if ((v0 === null)) {
+      const v1 = xaAirRtW1nFillNmap(xaAirRtW1dBytesNtbl(), new Map());
+      return cons(xaAirRtW1nExpandOne(src, v1, smap1), mapPut(cm1, "w1d", v1));
+    } else {
+      return cons(xaAirRtW1nExpandOne(src, v0, smap1), cm1);
+    }
+  } else if ((al_eq(kind, sym("w2p")) || al_eq(kind, sym("ffi")))) {
+    const v0 = (cm1.get("emp") ?? null);
+    if ((v0 === null)) {
+      const v1 = new Map();
+      return cons(xaAirRtW1nExpandOne(src, v1, smap1), mapPut(cm1, "emp", v1));
+    } else {
+      return cons(xaAirRtW1nExpandOne(src, v0, smap1), cm1);
+    }
+  } else {
+    throw new Error("xa-air-rt-w1n: unknown lazy routine kind");
+  }
+}
+
+/**
+ * Expand a single (xa-lazy-rt kind it) marker with an immutable map cache.
+ * Returns `(expanded-form . updated-cache)`, indexing each lookup table at most once (zero throwaway pairs on hits).
  */
 function xaAirRtW1nExpandLazyTagCached(ltag, cache) {
   const kind = head(tail(ltag));
   const it = head(tail(tail(ltag)));
-  const smap0 = ((cache === null) ? null : head(cache));
-  const w1n0 = ((cache === null) ? null : head(tail(cache)));
-  const w1d0 = ((cache === null) ? null : head(tail(tail(cache))));
-  const emp0 = ((cache === null) ? null : head(tail(tail(tail(cache)))));
-  const w1f0 = ((cache === null) ? null : head(tail(tail(tail(tail(cache))))));
+  const cm = ((cache === null) ? new Map() : cache);
   if (al_eq(kind, sym("w1f"))) {
-    const w1f1 = ((w1f0 === null) ? xaAirRtW1fTmpls() : w1f0);
-    return cons(xaAirRtW1fExpandOne(it, w1f1), [smap0, w1n0, w1d0, emp0, w1f1]);
+    const v0 = (cm.get("w1f") ?? null);
+    if ((v0 === null)) {
+      const v1 = xaAirRtW1fTmpls();
+      return cons(xaAirRtW1fExpandOne(it, v1), mapPut(cm, "w1f", v1));
+    } else {
+      return cons(xaAirRtW1fExpandOne(it, v0), cm);
+    }
+  } else if ((al_eq(kind, sym("hamt-a")) || al_eq(kind, sym("hamt-a3")))) {
+    const v0 = (cm.get("hamt-a") ?? null);
+    const p3 = al_eq(kind, sym("hamt-a3"));
+    if ((v0 === null)) {
+      const v1 = xaAirRtW1dHamtATmplsCtx();
+      return cons(xaAirRtW1dHamtAExpandOne(it, v1, p3), mapPut(cm, "hamt-a", v1));
+    } else {
+      return cons(xaAirRtW1dHamtAExpandOne(it, v0, p3), cm);
+    }
+  } else if (al_eq(kind, sym("hamt-b"))) {
+    const v0 = (cm.get("hamt-b") ?? null);
+    if ((v0 === null)) {
+      const v1 = xaAirRtW1dHamtBTmpls();
+      return cons(xaAirRtW1dHamtBExpandOne(it, v1), mapPut(cm, "hamt-b", v1));
+    } else {
+      return cons(xaAirRtW1dHamtBExpandOne(it, v0), cm);
+    }
+  } else if (al_eq(kind, sym("pvec"))) {
+    const v0 = (cm.get("pvec") ?? null);
+    if ((v0 === null)) {
+      const v1 = xaAirRtW1dPvecTmpls();
+      return cons(xaAirRtW1dPvecExpandOne(it, v1), mapPut(cm, "pvec", v1));
+    } else {
+      return cons(xaAirRtW1dPvecExpandOne(it, v0), cm);
+    }
+  } else if (al_eq(kind, sym("parse-one"))) {
+    return cons(head(xaStdParseLisp(it)), cm);
+  } else if (al_eq(kind, sym("x64-ew"))) {
+    return cons(xaAirRtW1dX64EwExpandOne(it), cm);
   } else {
-    const smap1 = ((smap0 === null) ? xaAirRtW1nMakeSmap(xaAirRtW1nStmpl()) : smap0);
-    const w1n1 = (
-      (al_eq(kind, sym("w1n")) && (w1n0 === null))
-        ? xaAirRtW1nFillNmap(xaAirRtW1nNtbl(), new Map())
-        : w1n0
-    );
-    const w1d1 = (
-      (al_eq(kind, sym("w1d")) && (w1d0 === null))
-        ? xaAirRtW1nFillNmap(xaAirRtW1dBytesNtbl(), new Map())
-        : w1d0
-    );
-    const emp1 = (((al_eq(kind, sym("w2p")) || al_eq(kind, sym("ffi"))) && (emp0 === null)) ? new Map() : emp0);
-    const nvec = (al_eq(kind, sym("w1n")) ? w1n1 : (al_eq(kind, sym("w1d")) ? w1d1 : ((al_eq(kind, sym("w2p")) || al_eq(kind, sym("ffi"))) ? emp1 : (() => { throw new Error("xa-air-rt-w1n: unknown lazy routine kind"); })())));
-    const src = (al_eq(kind, sym("ffi")) ? xaAirRtPalFfiExpand(it) : it);
-    return cons(xaAirRtW1nExpandOne(src, nvec, smap1), [smap1, w1n1, w1d1, emp1, w1f0]);
+    return xaAirRtW1nExpandXCached(kind, it, cm);
   }
 }
 

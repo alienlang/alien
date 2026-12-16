@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 35 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 36 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -14581,6 +14581,11 @@ func xaAirRtW1dBgrpAll() any {
 			),
 		),
 	)
+}
+
+// Raw compacted SIMD f64 mask routines exported to xa-air-rt-w1d-x64-simd-routines-lazy.
+func xaAirRtW1dSimdMaskF64Raw() any {
+	return xaAirRtW1dMgrp1()
 }
 
 // SIMD f64 mask routines exported to xa-air-rt-w1d-routines.

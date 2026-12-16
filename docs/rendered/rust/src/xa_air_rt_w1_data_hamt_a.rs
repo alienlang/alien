@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 28 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 31 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -7689,14 +7689,148 @@ fn xa_air_rt_w1d_hamt_a_with(p01: Val, p16: Val) -> Val {
     )
 }
 
+/// Exact ABI header map `{tmpl-sym -> (params-or-arg0 rets attrs)}` for HAMT-A lazy shells.
+// local
+fn xa_air_rt_w1d_hamt_a_hdr_map() -> Val {
+    xa_air_rt_w1n_index_tmpls(
+        vec![
+            vec![sym("alloc-s"), sym("arg0"), vec![sym("val")], vec![sym("attrs"), sym("noguard")]],
+            vec![sym("alloc-f"), sym("arg0"), vec![sym("val")], vec![sym("attrs"), sym("noguard")]],
+            vec![sym("str-leaf"), sym("arg0"), vec![sym("val")], vec![sym("attrs"), sym("noguard")]],
+            vec![
+                sym("map-str"),
+                vec![vec![sym("root"), sym("val")], vec![sym("k"), sym("val")]],
+                vec![sym("val")],
+                vec![sym("attrs"), sym("noguard")]
+            ],
+            vec![
+                sym("map-str-sub"),
+                vec![vec![sym("node"), sym("val")], vec![sym("k"), sym("val")], vec![sym("h0"), sym("i64")]],
+                vec![sym("val")],
+                vec![sym("attrs"), sym("noguard")]
+            ],
+            vec![
+                sym("no-nan"),
+                vec![vec![sym("hn"), sym("val")]],
+                vec![sym("i64")],
+                vec![sym("attrs"), sym("noguard")]
+            ],
+            vec![
+                sym("no-nan-sb"),
+                vec![vec![sym("hn"), sym("val")]],
+                vec![sym("i64")],
+                vec![sym("attrs"), sym("noguard")]
+            ],
+            vec![
+                sym("hnode-eq"),
+                vec![
+                    vec![sym("hn1"), sym("val")],
+                    vec![sym("hn2"), sym("val")],
+                    vec![sym("rem"), sym("i64")],
+                    vec![sym("slim"), sym("i64")]
+                ],
+                vec![sym("i64")],
+                vec![sym("attrs"), sym("noguard")]
+            ],
+            vec![
+                sym("hnode-eq-sb"),
+                vec![
+                    vec![sym("hn1"), sym("val")],
+                    vec![sym("hn2"), sym("val")],
+                    vec![sym("rem"), sym("i64")],
+                    vec![sym("slim"), sym("i64")]
+                ],
+                vec![sym("i64")],
+                vec![sym("attrs"), sym("noguard")]
+            ],
+            vec![
+                sym("map-raw"),
+                vec![vec![sym("m"), sym("val")], vec![sym("k"), sym("val")]],
+                vec![sym("val")],
+                vec![sym("attrs"), sym("noguard")]
+            ],
+            vec![
+                sym("map-chk"),
+                vec![vec![sym("m"), sym("val")], vec![sym("k"), sym("val")]],
+                vec![sym("val")],
+                vec![sym("attrs"), sym("noguard")]
+            ],
+            vec![
+                sym("map-sym"),
+                vec![vec![sym("m"), sym("val")], vec![sym("k"), sym("val")]],
+                vec![sym("val")],
+                vec![sym("attrs"), sym("noguard")]
+            ],
+            vec![
+                sym("map-id-sub"),
+                vec![vec![sym("node"), sym("val")], vec![sym("k"), sym("val")], vec![sym("h0"), sym("i64")]],
+                vec![sym("val")],
+                vec![sym("attrs"), sym("noguard")]
+            ]
+        ],
+        HashMap::new()
+    )
+}
+
+/// Public helper building the HAMT-A indexed template context `(list tmpls-map fk fv)` on demand.
+pub fn xa_air_rt_w1d_hamt_a_tmpls_ctx() -> Val {
+    let fg = xa_air_rt_w1d_hamt_a_frags();
+    let fk = head(fg);
+    let fv = vec![tail(fg)];
+    let t0 = xa_air_rt_w1d_concat(vec![xa_air_rt_w1d_hamt_a_tmpls_1(), xa_air_rt_w1d_hamt_a_tmpls_2()]);
+    let t1 = head(xa_air_rt_sub_rows(t0, fk, fv, None));
+    let tmpls = head(xa_air_rt_sub_rows(t1, fk, fv, None));
+    vec![xa_air_rt_w1n_index_tmpls(tmpls, HashMap::new()), fk, fv]
+}
+
+/// Public helper expanding a single HAMT-A routine item (expected O(1) template map lookup).
+pub fn xa_air_rt_w1d_hamt_a_expand_one(it: Val, ctx: Val, is_p03: Val) -> Val {
+    let it1 = if al_truthy(&(is_p03)) {
+        head(xa_air_rt_sub_rows(it, nth(1, ctx), nth(2, ctx), None))
+    } else {
+        it
+    };
+    if al_eq(nth(3, it1), sym("->")) {
+        it1
+    } else {
+        let e = (nth(0, ctx)).get(nth(2, it1));
+        if e.is_none() {
+            panic!("{}", "xa-air-rt-w1d-hamt-a-find: unknown template");
+        }
+        head(xa_air_rt_sub_rows(nth(2, e), nth(1, e), vec![cons(nth(1, it1), tail(tail(tail(it1))))], None))
+    }
+}
+
 /// Returns the first half of the Group B persistent HAMT map routine bundle (eagerly expanded).
 pub fn xa_air_rt_w1d_hamt_a_routines() -> Val {
     xa_air_rt_w1d_hamt_a_with(xa_air_rt_w1n_expand_list(xa_air_rt_w1d_hamt_part_01(), None, xa_air_rt_w1n_stmpl(), None), xa_air_rt_w1n_expand_list(xa_air_rt_w1d_hamt_part_16(), None, xa_air_rt_w1n_stmpl(), None))
 }
 
-/// Lazy first half of the Group B persistent HAMT map routine bundle keeping part-01 and part-16 compact until reachable.
+/// Lazy first half of the Group B persistent HAMT map routine bundle keeping all compacted and templated parts lazy.
 pub fn xa_air_rt_w1d_hamt_a_routines_lazy() -> Val {
-    xa_air_rt_w1d_hamt_a_with(xa_air_rt_w1n_lazy_list(xa_air_rt_w1d_hamt_part_01(), sym("w2p"), None, None), xa_air_rt_w1n_lazy_list(xa_air_rt_w1d_hamt_part_16(), sym("w2p"), None, None))
+    let hm = xa_air_rt_w1d_hamt_a_hdr_map();
+    xa_air_rt_w1d_concat(
+        vec![
+            xa_air_rt_w1n_lazy_list(xa_air_rt_w1d_hamt_part_01(), sym("w2p"), None, None),
+            vec![xa_air_rt_w1d_hash_d_form(), xa_air_rt_w1d_hash_d_pack_form()],
+            xa_air_rt_w1n_lazy_tmpl_parts(vec![xa_air_rt_w1d_hamt_part_02()], None, sym("hamt-a"), hm, None),
+            xa_air_rt_w1n_lazy_tmpl_parts(vec![xa_air_rt_w1d_hamt_part_03()], None, sym("hamt-a3"), None, None),
+            xa_air_rt_w1n_lazy_tmpl_parts(
+                vec![
+                    xa_air_rt_w1d_hamt_part_05(),
+                    xa_air_rt_w1d_hamt_part_06(),
+                    xa_air_rt_w1d_hamt_part_08(),
+                    xa_air_rt_w1d_hamt_part_11(),
+                    xa_air_rt_w1d_hamt_part_12()
+                ],
+                None,
+                sym("hamt-a"),
+                hm,
+                None
+            ),
+            xa_air_rt_w1n_lazy_list(xa_air_rt_w1d_hamt_part_16(), sym("w2p"), None, None)
+        ]
+    )
 }
 
 /// Pure 4-arg `(ext-bytes-f32-beam-search q eb meta s)` copying & FBIP in-place builtin entrypoints.

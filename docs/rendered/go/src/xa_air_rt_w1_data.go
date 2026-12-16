@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 91 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 97 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3082,11 +3082,11 @@ func xaAirRtW1dX64SubstWalk(stk any, from any, to_2 any) any {
 	}
 }
 
-// Returns the generated x86-64 elementwise kernels (AVX2 and SSE2 variants) behind the f64/f32/i32 vector add/mul/
-// scale lane routines.
-func xaAirRtW1dX64EwRoutines() any {
+// Static parameter specs for the 12 generated x86-64 elementwise SIMD kernels.
+// local
+func xaAirRtW1dX64EwSpecs() any {
 	return []any{
-		xaAirRtW1dX64EwRoutine(
+		[]any{
 			"rt_w1x_f64_add_avx",
 			alSym("vadd"),
 			[]any{alSym("vec"), alSym("f64"), 4},
@@ -3108,8 +3108,8 @@ func xaAirRtW1dX64EwRoutines() any {
 				},
 			},
 			true,
-		),
-		xaAirRtW1dX64EwRoutine(
+		},
+		[]any{
 			"rt_w1x_f64_add_sse",
 			alSym("vadd"),
 			[]any{alSym("vec"), alSym("f64"), 2},
@@ -3131,8 +3131,8 @@ func xaAirRtW1dX64EwRoutines() any {
 				},
 			},
 			true,
-		),
-		xaAirRtW1dX64EwRoutine(
+		},
+		[]any{
 			"rt_w1x_f64_mul_avx",
 			alSym("vmul"),
 			[]any{alSym("vec"), alSym("f64"), 4},
@@ -3154,8 +3154,8 @@ func xaAirRtW1dX64EwRoutines() any {
 				},
 			},
 			true,
-		),
-		xaAirRtW1dX64EwRoutine(
+		},
+		[]any{
 			"rt_w1x_f64_mul_sse",
 			alSym("vmul"),
 			[]any{alSym("vec"), alSym("f64"), 2},
@@ -3177,8 +3177,8 @@ func xaAirRtW1dX64EwRoutines() any {
 				},
 			},
 			true,
-		),
-		xaAirRtW1dX64EwRoutine(
+		},
+		[]any{
 			"rt_w1x_f64_scale_avx",
 			alSym("vmul"),
 			[]any{alSym("vec"), alSym("f64"), 4},
@@ -3196,8 +3196,8 @@ func xaAirRtW1dX64EwRoutines() any {
 				[]any{alSym("fmul"), []any{alSym("load"), alSym("f64"), alSym("x"), 0}, alSym("sc")},
 			},
 			nil,
-		),
-		xaAirRtW1dX64EwRoutine(
+		},
+		[]any{
 			"rt_w1x_f64_scale_sse",
 			alSym("vmul"),
 			[]any{alSym("vec"), alSym("f64"), 2},
@@ -3215,8 +3215,8 @@ func xaAirRtW1dX64EwRoutines() any {
 				[]any{alSym("fmul"), []any{alSym("load"), alSym("f64"), alSym("x"), 0}, alSym("sc")},
 			},
 			nil,
-		),
-		xaAirRtW1dX64EwRoutine(
+		},
+		[]any{
 			"rt_w1x_f32_add_avx",
 			alSym("vadd"),
 			[]any{alSym("vec"), alSym("f32"), 8},
@@ -3238,8 +3238,8 @@ func xaAirRtW1dX64EwRoutines() any {
 				},
 			},
 			true,
-		),
-		xaAirRtW1dX64EwRoutine(
+		},
+		[]any{
 			"rt_w1x_f32_add_sse",
 			alSym("vadd"),
 			[]any{alSym("vec"), alSym("f32"), 4},
@@ -3261,8 +3261,8 @@ func xaAirRtW1dX64EwRoutines() any {
 				},
 			},
 			true,
-		),
-		xaAirRtW1dX64EwRoutine(
+		},
+		[]any{
 			"rt_w1x_f32_scale_avx",
 			alSym("vmul"),
 			[]any{alSym("vec"), alSym("f32"), 8},
@@ -3284,8 +3284,8 @@ func xaAirRtW1dX64EwRoutines() any {
 				},
 			},
 			true,
-		),
-		xaAirRtW1dX64EwRoutine(
+		},
+		[]any{
 			"rt_w1x_f32_scale_sse",
 			alSym("vmul"),
 			[]any{alSym("vec"), alSym("f32"), 4},
@@ -3307,8 +3307,8 @@ func xaAirRtW1dX64EwRoutines() any {
 				},
 			},
 			true,
-		),
-		xaAirRtW1dX64EwRoutine(
+		},
+		[]any{
 			"rt_w1x_i32_add_avx",
 			alSym("vadd"),
 			[]any{alSym("vec"), alSym("i32"), 8},
@@ -3334,8 +3334,8 @@ func xaAirRtW1dX64EwRoutines() any {
 				},
 			},
 			true,
-		),
-		xaAirRtW1dX64EwRoutine(
+		},
+		[]any{
 			"rt_w1x_i32_add_sse",
 			alSym("vadd"),
 			[]any{alSym("vec"), alSym("i32"), 4},
@@ -3361,8 +3361,88 @@ func xaAirRtW1dX64EwRoutines() any {
 				},
 			},
 			true,
-		),
+		},
 	}
+}
+
+// Public helper expanding one x86-64 elementwise SIMD kernel spec on demand.
+func xaAirRtW1dX64EwExpandOne(s any) any {
+	return xaAirRtW1dX64EwRoutine(
+		nth(0, s),
+		nth(1, s),
+		nth(2, s),
+		nth(3, s),
+		nth(4, s),
+		nth(5, s),
+		nth(6, s),
+		nth(7, s),
+		nth(8, s),
+		nth(9, s),
+		nth(10, s),
+	)
+}
+
+// Eagerly expand x86-64 elementwise kernel specs into AIR routines.
+// local
+func xaAirRtW1dX64EwLoop(xs any, acc any) any {
+	if (xs == nil) {
+		return reverse(acc)
+	} else {
+		return xaAirRtW1dX64EwLoop(alTail(xs), alCons(xaAirRtW1dX64EwExpandOne(alHead(xs)), acc))
+	}
+}
+
+// Wrap x86-64 elementwise kernel specs as lazy `'x64-ew` routine shells preserving exact ABI headers.
+// local
+func xaAirRtW1dX64EwLazyLoop(xs any, acc any) any {
+	if (xs == nil) {
+		return reverse(acc)
+	} else {
+		s := alHead(xs)
+		bcast := nth(8, s)
+		retRes := nth(10, s)
+		basePs := func() any {
+			if alTruthy(bcast) {
+				return []any{
+					[]any{alSym("dp"), alSym("i64")},
+					[]any{alSym("xp"), alSym("i64")},
+					[]any{alSym("n"), alSym("i64")},
+					[]any{alSym("sc"), alSym("f64")},
+				}
+			} else {
+				return []any{
+					[]any{alSym("dp"), alSym("i64")},
+					[]any{alSym("xp"), alSym("i64")},
+					[]any{alSym("yp"), alSym("i64")},
+					[]any{alSym("n"), alSym("i64")},
+				}
+			}
+		}()
+		ps := func() any { if alTruthy(retRes) { return append(basePs, []any{[]any{alSym("res"), alSym("val")}}) }; return basePs }()
+		rets := func() any { if alTruthy(retRes) { return []any{alSym("val")} }; return nil }()
+		return xaAirRtW1dX64EwLazyLoop(
+			alTail(xs),
+			alCons([]any{
+				alSym("routine"),
+				alHead(s),
+				ps,
+				alSym("->"),
+				rets,
+				[]any{alSym("attrs"), alSym("noguard")},
+				[]any{alSym("xa-lazy-rt"), alSym("x64-ew"), s},
+			}, acc),
+		)
+	}
+}
+
+// Returns the generated x86-64 elementwise kernels (AVX2 and SSE2 variants) eagerly expanded.
+func xaAirRtW1dX64EwRoutines() any {
+	return xaAirRtW1dX64EwLoop(xaAirRtW1dX64EwSpecs(), nil)
+}
+
+// Lazy x86-64 elementwise kernels deferring kernel construction until actually reachable.
+func xaAirRtW1dX64EwRoutinesLazy() any {
+	return xaAirRtW1dX64EwLazyLoop(xaAirRtW1dX64EwSpecs(), nil)
 }
 
 // Names of the 16-byte SSE2 kernels whose x86-64 body is also their AArch64 (NEON) arm, unchanged.
@@ -8421,9 +8501,9 @@ func xaAirRtW1dSimdFilterI32b() any {
 }
 
 // Assembles all register-resident SIMD kernels behind the vector, equality, fill, and byte-scan primitives.
-// Raw compacted x64 SIMD tail routines (after share-x64-arms).
+// Raw compacted x64 SIMD prefix routines before mask-f64 (after share-x64-arms).
 // local
-func xaAirRtW1dX64SimdTailRaw() any {
+func xaAirRtW1dX64SimdHeadRaw() any {
 	return xaAirRtW1dShareX64Arms(
 		xaAirRtW1dA64Shared(),
 		xaAirRtW1dConcat(
@@ -8437,28 +8517,39 @@ func xaAirRtW1dX64SimdTailRaw() any {
 				xaAirRtW1dSimdFilterI32(),
 				xaAirRtW1dSimdCmpBytes(),
 				xaAirRtW1dSimdFilterI32b(),
-				xaAirRtW1dSimdMaskF64(),
-				xaAirRtW1dSimdExtraA(),
-				xaAirRtW1dSimdExtraB(),
 			},
 		),
 		nil,
 	)
 }
 
-// Public export assembling x64 SIMD routines (eagerly expanded).
+// Raw compacted x64 SIMD suffix routines after mask-f64.
+// local
+func xaAirRtW1dX64SimdExtraRaw() any {
+	return xaAppendFast(xaAirRtW1dSimdExtraA(), xaAirRtW1dSimdExtraB())
+}
+
+// Public export assembling x64 SIMD routines in exact template order (eagerly expanded).
 func xaAirRtW1dX64SimdRoutines() any {
-	return xaAppendFast(
-		xaAirRtW1dX64EwRoutines(),
-		xaAirRtW1nExpandList(xaAirRtW1dX64SimdTailRaw(), nil, xaAirRtW1nStmpl(), nil),
+	return xaAirRtW1dConcat(
+		[]any{
+			xaAirRtW1dX64EwRoutines(),
+			xaAirRtW1nExpandList(xaAirRtW1dX64SimdHeadRaw(), nil, xaAirRtW1nStmpl(), nil),
+			xaAirRtW1dSimdMaskF64(),
+			xaAirRtW1nExpandList(xaAirRtW1dX64SimdExtraRaw(), nil, xaAirRtW1nStmpl(), nil),
+		},
 	)
 }
 
-// Lazy x64 SIMD routines keeping compacted tail bodies unexpanded until reachable.
+// Lazy x64 SIMD routines keeping ew, head, mask-f64, and extra bodies unexpanded until reachable (exact order).
 func xaAirRtW1dX64SimdRoutinesLazy() any {
-	return xaAppendFast(
-		xaAirRtW1dX64EwRoutines(),
-		xaAirRtW1nLazyList(xaAirRtW1dX64SimdTailRaw(), alSym("w2p"), nil, nil),
+	return xaAirRtW1dConcat(
+		[]any{
+			xaAirRtW1dX64EwRoutinesLazy(),
+			xaAirRtW1nLazyList(xaAirRtW1dX64SimdHeadRaw(), alSym("w2p"), nil, nil),
+			xaAirRtW1nLazyList(xaAirRtW1dSimdMaskF64Raw(), alSym("w1d"), xaAirRtW1dBytesNtbl(), nil),
+			xaAirRtW1nLazyList(xaAirRtW1dX64SimdExtraRaw(), alSym("w2p"), nil, nil),
+		},
 	)
 }
 
@@ -9971,13 +10062,13 @@ func xaAirRtW1dBeamWith(brRs any, bsRs any, csRs any) any {
 
 // Internal helper assembling Wave 1 Data routines with caller-supplied eager or lazy groups.
 // local
-func xaAirRtW1dRoutinesWith(hlpRs any, mapRs any, sliceRs any, vecRs any, u82dRs any, simdRs any, bytesRs any, beamRs any, cryptoRs any, aeadRs any) any {
+func xaAirRtW1dRoutinesWith(hlpRs any, mapRs any, sliceRs any, vecRs any, pvecRs any, u82dRs any, simdRs any, bytesRs any, beamRs any, cryptoRs any, aeadRs any) any {
 	__th_1 := hlpRs
 	__th_2 := xaAppendFast(mapRs, __th_1)
 	__th_3 := xaAppendFast(sliceRs, __th_2)
 	__th_4 := xaAppendFast(vecRs, __th_3)
 	__th_5 := xaAppendFast(xaAirRtW1dStrbufFreezeRoutines(), __th_4)
-	__th_6 := xaAppendFast(xaAirRtW1dPvecRoutines(), __th_5)
+	__th_6 := xaAppendFast(pvecRs, __th_5)
 	__th_7 := xaAppendFast(u82dRs, __th_6)
 	__th_8 := xaAppendFast(simdRs, __th_7)
 	__th_9 := xaAppendFast(bytesRs, __th_8)
@@ -10018,6 +10109,7 @@ func xaAirRtW1dRoutines() any {
 		xaAirRtW1dMapRoutines(),
 		xaAirRtW1dSliceRoutines(),
 		xaAirRtW1dVecMakeRoutines(),
+		xaAirRtW1dPvecRoutines(),
 		xaAirRtW1dU82dRoutines(),
 		xaAirRtW1dX64SimdRoutines(),
 		xaAirRtW1dBytesRoutines(),
@@ -10038,6 +10130,7 @@ func xaAirRtW1dRoutinesLazy() any {
 		xaAirRtW1dMapRoutinesLazy(),
 		xaAirRtW1dSliceRoutinesLazy(),
 		xaAirRtW1dVecMakeRoutinesLazy(),
+		xaAirRtW1dPvecRoutinesLazy(),
 		xaAirRtW1dU82dRoutinesLazy(),
 		xaAirRtW1dX64SimdRoutinesLazy(),
 		xaAirRtW1dBytesRoutinesLazy(),

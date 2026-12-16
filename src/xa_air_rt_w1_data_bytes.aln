@@ -2878,6 +2878,10 @@
       (append (xa-air-rt-w1d-bgrp-22)
       (xa-air-rt-w1d-bgrp-23))))))))))))))))))))))))
 
+;; Raw compacted SIMD f64 mask routines exported to xa-air-rt-w1d-x64-simd-routines-lazy.
+(def xa-air-rt-w1d-simd-mask-f64-raw ()
+  (xa-air-rt-w1d-mgrp-1))
+
 ;; SIMD f64 mask routines exported to xa-air-rt-w1d-routines.
 (def xa-air-rt-w1d-simd-mask-f64 ()
   (xa-air-rt-w1n-expand-list (xa-air-rt-w1d-mgrp-1)

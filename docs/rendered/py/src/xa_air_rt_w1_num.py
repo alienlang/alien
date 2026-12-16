@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 79 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 83 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -981,35 +981,132 @@ def xa_air_rt_w1n_lazy_list(rs, kind, ntbl, acc):
     nvec = (None if (ntbl is None) else xa_air_rt_w1n_fill_nmap(ntbl, {}))
     return xa_air_rt_w1n_lazy_loop(rs, kind, nvec, acc)
 
-# Expand a single (xa-lazy-rt kind it) marker with an immutable 5-tuple cache `(smap w1n-nv w1d-nv empty-nv w1f-tmpls)`.
-# Returns `(expanded-form . updated-cache)`, building each table at most once on demand.
+# Index an alist of `(key ...)` template entries into an expected O(1) symbol-keyed map.
+def xa_air_rt_w1n_index_tmpls(xs, m):
+    if (xs is None):
+        return m
+    else:
+        return xa_air_rt_w1n_index_tmpls(tail(xs), map_put(m, head(head(xs)), head(xs)))
+
+# Build a lazy routine shell preserving exact `params`, `rets`, and optional `(attrs ...)`.
+# local
+def xa_air_rt_w1n_make_shell(nm, params, rets, attrs, kind, it):
+    tag = [sym("xa-lazy-rt"), kind, it]
+    if (attrs is None):
+        return [sym("routine"), nm, params, sym("->"), rets, tag]
+    else:
+        return [sym("routine"), nm, params, sym("->"), rets, attrs, tag]
+
+# Public helper wrapping template-based routine parts (hamt-a, hamt-b, pvec) as lazy AIR shells
+# with exact `(params -> rets)` and `(attrs ...)` preserved from `hdr-m` (or from `it` when `hdr-m` is nil).
+def xa_air_rt_w1n_lazy_tmpl_parts(parts, items, kind, hdr_m, acc):
+    if (not (items is None)):
+        it = head(items)
+        r = (
+            (
+                (
+                    lambda r5:
+                        (
+                            lambda at:
+                                xa_air_rt_w1n_make_shell(nth(1, it), nth(2, it), nth(4, it), at, kind, it)
+                        )((head(r5) if (pairp(r5) and pairp(head(r5)) and al_eq(head(head(r5)), sym("attrs"))) else None))
+                )(tail(tail(tail(tail(tail(it))))))
+                if (hdr_m is None)
+                else it
+            )
+            if al_eq(nth(3, it), sym("->"))
+            else (
+                lambda h:
+                    (
+                        lambda _:
+                            (
+                                lambda p0:
+                                    (
+                                        lambda ps:
+                                            xa_air_rt_w1n_make_shell(nth(1, it), ps, nth(2, h), nth(3, h), kind, it)
+                                    )((nth(3, it) if al_eq(p0, sym("arg0")) else (append(tail(p0), [nth(3, it)]) if (pairp(p0) and al_eq(head(p0), sym("app-p3"))) else (append(tail(p0), [[nth(3, it), sym("val")]]) if (pairp(p0) and al_eq(head(p0), sym("app-ev"))) else p0))))
+                            )(nth(1, h))
+                    )((raise_err("xa-air-rt-w1n-lazy-tmpl-parts: unknown template") if (h is None) else None))
+            )(hdr_m.get(nth(2, it)))
+        )
+        return xa_air_rt_w1n_lazy_tmpl_parts(parts, tail(items), kind, hdr_m, cons(r, acc))
+    elif (parts is None):
+        return reverse(acc)
+    else:
+        return xa_air_rt_w1n_lazy_tmpl_parts(tail(parts), head(parts), kind, hdr_m, acc)
+
+# Expand a single `(xa-lazy-rt kind it)` for `$x*` / `ffi` kinds with expected O(1) map cache (zero hit pair allocs).
+# local
+def xa_air_rt_w1n_expand_x_cached(kind, it, cm):
+    s0 = cm.get("smap")
+    smap1 = (xa_air_rt_w1n_make_smap(xa_air_rt_w1n_stmpl()) if (s0 is None) else s0)
+    cm1 = (map_put(cm, "smap", smap1) if (s0 is None) else cm)
+    src = (xa_air_rt_pal_ffi_expand(it) if al_eq(kind, sym("ffi")) else it)
+    if al_eq(kind, sym("w1n")):
+        v0 = cm1.get("w1n")
+        if (v0 is None):
+            v1 = xa_air_rt_w1n_fill_nmap(xa_air_rt_w1n_ntbl(), {})
+            return cons(xa_air_rt_w1n_expand_one(src, v1, smap1), map_put(cm1, "w1n", v1))
+        else:
+            return cons(xa_air_rt_w1n_expand_one(src, v0, smap1), cm1)
+    elif al_eq(kind, sym("w1d")):
+        v0 = cm1.get("w1d")
+        if (v0 is None):
+            v1 = xa_air_rt_w1n_fill_nmap(xa_air_rt_w1d_bytes_ntbl(), {})
+            return cons(xa_air_rt_w1n_expand_one(src, v1, smap1), map_put(cm1, "w1d", v1))
+        else:
+            return cons(xa_air_rt_w1n_expand_one(src, v0, smap1), cm1)
+    elif (al_eq(kind, sym("w2p")) or al_eq(kind, sym("ffi"))):
+        v0 = cm1.get("emp")
+        if (v0 is None):
+            v1 = {}
+            return cons(xa_air_rt_w1n_expand_one(src, v1, smap1), map_put(cm1, "emp", v1))
+        else:
+            return cons(xa_air_rt_w1n_expand_one(src, v0, smap1), cm1)
+    else:
+        raise RuntimeError("xa-air-rt-w1n: unknown lazy routine kind")
+
+# Expand a single (xa-lazy-rt kind it) marker with an immutable map cache.
+# Returns `(expanded-form . updated-cache)`, indexing each lookup table at most once (zero throwaway pairs on hits).
 def xa_air_rt_w1n_expand_lazy_tag_cached(ltag, cache):
     kind = head(tail(ltag))
     it = head(tail(tail(ltag)))
-    smap0 = (None if (cache is None) else head(cache))
-    w1n0 = (None if (cache is None) else head(tail(cache)))
-    w1d0 = (None if (cache is None) else head(tail(tail(cache))))
-    emp0 = (None if (cache is None) else head(tail(tail(tail(cache)))))
-    w1f0 = (None if (cache is None) else head(tail(tail(tail(tail(cache))))))
+    cm = ({} if (cache is None) else cache)
     if al_eq(kind, sym("w1f")):
-        w1f1 = (xa_air_rt_w1f_tmpls() if (w1f0 is None) else w1f0)
-        return cons(xa_air_rt_w1f_expand_one(it, w1f1), [smap0, w1n0, w1d0, emp0, w1f1])
+        v0 = cm.get("w1f")
+        if (v0 is None):
+            v1 = xa_air_rt_w1f_tmpls()
+            return cons(xa_air_rt_w1f_expand_one(it, v1), map_put(cm, "w1f", v1))
+        else:
+            return cons(xa_air_rt_w1f_expand_one(it, v0), cm)
+    elif (al_eq(kind, sym("hamt-a")) or al_eq(kind, sym("hamt-a3"))):
+        v0 = cm.get("hamt-a")
+        p3 = al_eq(kind, sym("hamt-a3"))
+        if (v0 is None):
+            v1 = xa_air_rt_w1d_hamt_a_tmpls_ctx()
+            return cons(xa_air_rt_w1d_hamt_a_expand_one(it, v1, p3), map_put(cm, "hamt-a", v1))
+        else:
+            return cons(xa_air_rt_w1d_hamt_a_expand_one(it, v0, p3), cm)
+    elif al_eq(kind, sym("hamt-b")):
+        v0 = cm.get("hamt-b")
+        if (v0 is None):
+            v1 = xa_air_rt_w1d_hamt_b_tmpls()
+            return cons(xa_air_rt_w1d_hamt_b_expand_one(it, v1), map_put(cm, "hamt-b", v1))
+        else:
+            return cons(xa_air_rt_w1d_hamt_b_expand_one(it, v0), cm)
+    elif al_eq(kind, sym("pvec")):
+        v0 = cm.get("pvec")
+        if (v0 is None):
+            v1 = xa_air_rt_w1d_pvec_tmpls()
+            return cons(xa_air_rt_w1d_pvec_expand_one(it, v1), map_put(cm, "pvec", v1))
+        else:
+            return cons(xa_air_rt_w1d_pvec_expand_one(it, v0), cm)
+    elif al_eq(kind, sym("parse-one")):
+        return cons(head(xa_std_parse_lisp(it)), cm)
+    elif al_eq(kind, sym("x64-ew")):
+        return cons(xa_air_rt_w1d_x64_ew_expand_one(it), cm)
     else:
-        smap1 = (xa_air_rt_w1n_make_smap(xa_air_rt_w1n_stmpl()) if (smap0 is None) else smap0)
-        w1n1 = (
-            xa_air_rt_w1n_fill_nmap(xa_air_rt_w1n_ntbl(), {})
-            if (al_eq(kind, sym("w1n")) and (w1n0 is None))
-            else w1n0
-        )
-        w1d1 = (
-            xa_air_rt_w1n_fill_nmap(xa_air_rt_w1d_bytes_ntbl(), {})
-            if (al_eq(kind, sym("w1d")) and (w1d0 is None))
-            else w1d0
-        )
-        emp1 = ({} if ((al_eq(kind, sym("w2p")) or al_eq(kind, sym("ffi"))) and (emp0 is None)) else emp0)
-        nvec = (w1n1 if al_eq(kind, sym("w1n")) else (w1d1 if al_eq(kind, sym("w1d")) else (emp1 if (al_eq(kind, sym("w2p")) or al_eq(kind, sym("ffi"))) else raise_err("xa-air-rt-w1n: unknown lazy routine kind"))))
-        src = (xa_air_rt_pal_ffi_expand(it) if al_eq(kind, sym("ffi")) else it)
-        return cons(xa_air_rt_w1n_expand_one(src, nvec, smap1), [smap1, w1n1, w1d1, emp1, w1f0])
+        return xa_air_rt_w1n_expand_x_cached(kind, it, cm)
 
 # Expand a single (xa-lazy-rt kind it) marker into its full AIR routine form.
 def xa_air_rt_w1n_expand_lazy_tag(ltag):
