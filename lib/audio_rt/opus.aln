@@ -18,6 +18,7 @@
     opus-decode-packet opus-decode-plc opus-encode-packet opus-decode-ogg opus-encode-ogg)
 
   (import result :as res)
+  (import ml.math_pure :as mp)
   (import audio_rt.opus_toc :as toc)
   (import audio_rt.opus_rc :as rc)
   (import audio_rt.opus_celt_tables :as ct)
@@ -455,7 +456,10 @@
                       (match (decode-ogg-window-pkts dec0 all-pkts (f64-vec-make (fx* kept ch) 0.0) 0 s0 e0 ch)
                         ((res/Err e) (res/Err e))
                         ((res/Ok trimmed)
-                         (res/Ok (make-opusoggaudio trimmed kept ch 48000 hd tg))))))))))))))))
+                         (let* ((gain (ogg/opushead-output-gain hd))
+                                (scaled (if (fx= gain 0) trimmed
+                                          (f64-vec-scale trimmed (mp/exp2 (f64* (f64 gain) 0.0006488140810326879))))))
+                           (res/Ok (make-opusoggaudio scaled kept ch 48000 hd tg)))))))))))))))))
 
   ;; Slice 20 ms (`960`-frame) chunks from `[0..pre-skip)` leading prefix + `[pre-skip..pre-skip+tot-fr)` source PCM
   ;; (zero-padding trailing partial packet), so RFC 7845 §4.2 pre-skip trimming returns exact source audio `[0..tot-fr)`.

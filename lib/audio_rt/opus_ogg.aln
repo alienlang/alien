@@ -308,6 +308,8 @@
                          (res/Ok (make-demuxst 2 serial next-seq 0 nil 0 (demuxst-head st) tg nil 0)))))))
                 (t
                  (cond
+                   ((and (fx= ncomp 0) (not (fx= granule -1)))
+                    (res/Err "opus_ogg: granule must be -1 on audio page completing no packets"))
                    ((and (fx= granule -1) (fx> ncomp 0))
                     (res/Err "opus_ogg: granule -1 forbidden on page completing an audio packet"))
                    ((and (fx>= granule 0) (fx< granule (demuxst-last-granule st)))
