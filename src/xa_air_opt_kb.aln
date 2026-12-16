@@ -1159,7 +1159,7 @@
 ;; bounds check may fold; a link fed by another link, so a chain may fold; or a comparison its operands' local values
 ;; decide), 2 for an `h.case` or `h.catch.enter`, whose targets the RPO must follow.
 (def xa-air-opt-kb-scan-insts ((insts vec) (i i64) (n i64) valtbl blocks (flags i64)) -> i64
-  (if (fx>= i n)
+  (if (or (fx>= i n) (fx= flags 3))
     flags
     (let* ((ins (vec-ref insts i))
            (op (xa-air-inst-op ins))
@@ -1172,14 +1172,14 @@
               (or (and (fx= c2 108) (equal opstr "l.load") (xa-air-opt-kb-const-len-load-p (xa-air-inst-args ins) valtbl blocks))
                   (and (or (fx= c2 97) (fx= c2 115)) (xa-air-opt-kb-link-shape-p opstr (xa-air-inst-args ins))
                        (xa-air-opt-kb-chain-p insts i (xa-air-inst-args ins)))
-                  (xa-air-opt-r2-kb-mul-trig-p opstr c2 ins valtbl blocks)
+                  (and (fx= c2 109) (xa-air-opt-r2-kb-mul-trig-p opstr c2 ins valtbl blocks))
                   (and (xa-air-opt-kb-cmp-op-p opstr c2) (xa-air-opt-kb-cmp-decided-p opstr insts i valtbl blocks))))
          (xa-air-opt-kb-scan-insts insts (fx+ i 1) n valtbl blocks (fxor flags 1)))
         (t (xa-air-opt-kb-scan-insts insts (fx+ i 1) n valtbl blocks flags))))))
 
 ;; xa-air-opt-kb-scan-insts over blocks[b..nb).
 (def xa-air-opt-kb-scan ((blocks vec) (b i64) (nb i64) valtbl (flags i64)) -> i64
-  (if (fx>= b nb)
+  (if (or (fx>= b nb) (fx= flags 3))
     flags
     (let ((insts (xa-air-blk-insts (vec-ref blocks b))))
       (xa-air-opt-kb-scan blocks (fx+ b 1) nb valtbl (xa-air-opt-kb-scan-insts insts 0 (vec-len insts) valtbl blocks flags)))))
