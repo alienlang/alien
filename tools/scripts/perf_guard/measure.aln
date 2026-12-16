@@ -8,8 +8,10 @@
 (module perf_guard.measure
   (export perf-ok-p valgrind-ok-p host-id host-id-from mem-available-kb combine-mem-headroom-kb cg-avail-from-pair cg-find-root-mount cg-walk-kb cg-lines-avail-kb cgroup-avail-from-text resolve-explicit-cpus
           quiet-cpus select-quiet-cpus pick-cpus all-phys-cpus parse-cpu-list cpu-syntax-p one-per-core
-          parse-perf-v3 parse-perf parse-cachegrind perf-events-str perf-sample-ok-p parse-rss-kb
-          run-dynamic-pool run-solo-task stage2-out-path stage2-rep-count stage2-pin-ready-p stage2-task-spec run-stage2-solo run-cachegrind-tasks
+          parse-perf-v3 parse-perf parse-cachegrind perf-events-str perf-sample-ok-p insns-stable-p parse-rss-kb
+          run-dynamic-pool run-solo-task can-backfill-builds-p band-cost split-rep-compiles
+          stage2-out-path stage2-rep-count stage2-pin-ready-p stage2-task-spec
+          stage2-use-3core-p stage2-needs-solo-confirm-p run-stage2-solo run-stage2-phase run-cachegrind-tasks
           result-field verified-p gc-field gc-lines
           scan-uint scan-digits secs-to-us tail-text
           cold-env single-compile-env par-compile-env warm-env clean-env-argv compile-env-argv
@@ -1049,6 +1051,14 @@
          (or (not (get cfg "perf-full"))
              (and (fx> (at p 1) 0) (fx> (at p 2) 0) (fx>= (at p 3) 0)))))
 
+  ;; True when non-negative instruction counts xs have <= 10% spread (max * 10 <= min * 11).
+  ;; Allows all-zero deltas such as (0 0 0) for runtime.leaf_cabi.insns while rejecting (0 0 1) and negative counts.
+  ;; Shared by stage2-3core-pmu-det-ok-p and check_perf_guard:check-stable so solo-confirm never erases a spread failure.
+  (def insns-stable-p ((xs (list i64))) -> bool
+    (let ((lo (s/min-i64 xs))
+          (hi (s/max-i64 xs)))
+      (and (fixnump lo) (fixnump hi) (fx>= lo 0) (fx<= (fx* hi 10) (fx* lo 11)))))
+
   ;; Canonical output ELF path for stage2_self repetition rep (shared by stage2-task-spec and check_perf_guard).
   (def stage2-out-path ((cfg any) (rep i64)) -> str
     (cat (get cfg "work") "/stage2_self.r" (str rep) ".elf"))
@@ -1124,6 +1134,146 @@
          (vec (add-err st msg) (make-map) 0 msg)))
       (t (let ((rr (run-stage2-solo-loop cfg 1 (stage2-rep-count cfg) (make-map))))
            (vec st (at rr 0) (at rr 1) (at rr 2))))))
+
+  ;; True when every element of xs is a fixnum (used to verify all 3 cores for quiet 3-core stage2_self).
+  (def- all-fixnums-p ((xs (list any))) -> bool
+    (cond ((null xs) t) ((fixnump (car xs)) (all-fixnums-p (cdr xs))) (t nil)))
+
+  ;; True when unmeasured Phase-1 build-tasks can safely backfill idle pinned cores (requires non-empty
+  ;; measured compiles AND active single-CPU pinning so builds never share a core with measured compiles).
+  (def can-backfill-builds-p ((cfg any) (ct1 (list any))) -> bool
+    (and (pairp ct1) (stage2-pin-ready-p cfg)))
+
+  ;; Maps raw estimated compile cost (us) into a strict priority band:
+  ;; Band 2 (10^9 + c1) for rep-1 compiles & full1 RSS, Band 1 (1 + c1) for non-RSS backfill, Band 0 (0) for builds.
+  (def band-cost ((raw-cost i64) (band i64)) -> i64
+    (let ((c1 (cond ((fx> raw-cost 999999999) 999999999) ((fx< raw-cost 1) 1) (t raw-cost))))
+      (fx+ band c1)))
+
+  ;; Partitions repeating compiles (all except full1/heavy1) into #(nonrss-compiles rss-compiles) with zero overlap.
+  (def- split-rep-loop ((cs (list any)) (rss-ids (list str)) (nr (list any)) (rs (list any))) -> (vec any)
+    (if (null cs)
+      (vec (reverse nr) (reverse rs))
+      (let* ((c (car cs))
+             (tier (at c 1)))
+        (cond
+          ((or (equal tier "full1") (equal tier "heavy1")) (split-rep-loop (cdr cs) rss-ids nr rs))
+          ((member-str (at c 0) rss-ids) (split-rep-loop (cdr cs) rss-ids nr (cons c rs)))
+          (t (split-rep-loop (cdr cs) rss-ids (cons c nr) rs))))))
+
+  ;; Partitions repeating compiles (all except full1/heavy1) into #(nonrss-compiles rss-compiles) with zero overlap.
+  (def split-rep-compiles ((cs (list any)) (rss-ids (list str))) -> (vec any)
+    (split-rep-loop cs rss-ids nil nil))
+
+  ;; True when cfg is eligible for the quiet 3-core stage2_self fast path:
+  ;; budgeted host (stage2-rss-budget > 0), normal run (neither --ratchet, --baseline, nor --stage2-solo),
+  ;; >= 32 GiB headroom (p1-par-rss), maxrss active (3 reps), taskset available, and >= 3 distinct physical CPUs.
+  (def stage2-use-3core-p ((cfg any)) -> bool
+    (let ((bud (if (fixnump (get cfg "stage2-rss-budget")) (get cfg "stage2-rss-budget") -1)))
+      (and (stage2-pin-ready-p cfg)
+           (fx> bud 0)
+           (not (get cfg "ratchet"))
+           (not (get cfg "has-baseline"))
+           (not (get cfg "stage2-solo"))
+           (get cfg "p1-par-rss")
+           (fx>= (stage2-rep-count cfg) 3)
+           (fx>= (len (get cfg "cpus")) 3)
+           (all-fixnums-p (take-n (get cfg "cpus") 3 nil)))))
+
+  ;; True when a 3-core stage2_self RSS median requires strict solo re-confirmation:
+  ;; unbudgeted (bud <= 0), would FAIL (> limit), or IMPROVED beyond the RSS ratchet floor (< tight).
+  (def stage2-needs-solo-confirm-p ((cfg any) (rss-med i64)) -> bool
+    (let ((bud (if (fixnump (get cfg "stage2-rss-budget")) (get cfg "stage2-rss-budget") -1))
+          (lim (if (fixnump (get cfg "stage2-rss-limit")) (get cfg "stage2-rss-limit") -1))
+          (tight (if (fixnump (get cfg "stage2-rss-tight")) (get cfg "stage2-rss-tight") -1)))
+      (or (fx<= bud 0) (fx<= lim 0) (fx<= rss-med 0) (fx> rss-med lim) (fx< rss-med tight))))
+
+  ;; Removes stage2_self output and telemetry files for reps rep..max-rep before solo re-confirmation
+  ;; and verifies every path is absent afterward (fail-closed: returns nil if any stale file survives).
+  (def- clean-stage2-files ((cfg any) (rep i64) (max-rep i64)) -> bool (!io !fs-ro !fs !exec !try)
+    (if (fx> rep max-rep)
+      t
+      (let* ((tid (cat "c:stage2_self:" (str rep)))
+             (out (stage2-out-path cfg rep))
+             (rf (rss-file cfg tid))
+             (pf (perf-file cfg tid))
+             (nf (ns-file cfg tid))
+             (_r (progn (sh/rm-rf out) (sh/rm-rf rf) (sh/rm-rf pf) (sh/rm-rf nf))))
+        (if (or (sh/exists-p out) (sh/exists-p rf) (sh/exists-p pf) (sh/exists-p nf))
+          nil
+          (clean-stage2-files cfg (fx+ rep 1) max-rep)))))
+
+  ;; Validates reps rep..max-rep in a 3-core res map, returning "" if all pass or the first error string.
+  (def- stage2-3core-err ((cfg any) (res any) (rep i64) (max-rep i64)) -> str (!fs-ro !try)
+    (if (fx> rep max-rep)
+      ""
+      (let* ((tid (cat "c:stage2_self:" (str rep)))
+             (r (get res tid))
+             (err (if (null r) (cat "compile stage2_self rep " (str rep) ": no result") (stage2-rep-err cfg r rep))))
+        (if (equal err "") (stage2-3core-err cfg res (fx+ rep 1) max-rep) err))))
+
+  ;; Median of 3 positive i64 values, or -1 if any is <= 0.
+  (def- median3-pos ((a i64) (b i64) (c i64)) -> i64
+    (cond
+      ((or (fx<= a 0) (fx<= b 0) (fx<= c 0)) -1)
+      ((or (and (fx<= a b) (fx<= b c)) (and (fx<= c b) (fx<= b a))) b)
+      ((or (and (fx<= b a) (fx<= a c)) (and (fx<= c a) (fx<= a b))) a)
+      (t c)))
+
+  ;; Computes the 3-rep median peak RSS in KiB from c_stage2_self_{1,2,3}.rss, or -1 if any is invalid.
+  (def- stage2-3core-rss-median ((cfg any)) -> i64 (!fs-ro !try)
+    (median3-pos (parse-rss-kb (read-file-or-empty (rss-file cfg "c:stage2_self:1")))
+                 (parse-rss-kb (read-file-or-empty (rss-file cfg "c:stage2_self:2")))
+                 (parse-rss-kb (read-file-or-empty (rss-file cfg "c:stage2_self:3")))))
+
+  ;; True when 3-core deterministic PMU samples pass stability (<= 10% insns spread) and budget limits
+  ;; (instructions, and branches when perf-full). Prevents RSS solo-confirm from discarding a deterministic PMU failure.
+  (def- stage2-3core-pmu-det-ok-p ((cfg any)) -> bool (!fs-ro !try)
+    (if (not (get cfg "perf"))
+      t
+      (let* ((p1 (parse-perf-v3 (read-file-or-empty (perf-file cfg "c:stage2_self:1"))))
+             (p2 (parse-perf-v3 (read-file-or-empty (perf-file cfg "c:stage2_self:2"))))
+             (p3 (parse-perf-v3 (read-file-or-empty (perf-file cfg "c:stage2_self:3"))))
+             (is-ok (and (fx> (at p1 0) 0) (fx> (at p2 0) 0) (fx> (at p3 0) 0)
+                         (insns-stable-p (list (at p1 0) (at p2 0) (at p3 0)))))
+             (i-med (median3-pos (at p1 0) (at p2 0) (at p3 0)))
+             (b-med (median3-pos (at p1 2) (at p2 2) (at p3 2)))
+             (i-lim (if (fixnump (get cfg "stage2-insns-limit")) (get cfg "stage2-insns-limit") -1))
+             (b-lim (if (fixnump (get cfg "stage2-branches-limit")) (get cfg "stage2-branches-limit") -1))
+             (i-ok (or (fx<= i-lim 0) (and (fx> i-med 0) (fx<= i-med i-lim))))
+             (b-ok (or (not (get cfg "perf-full")) (fx<= b-lim 0) (and (fx> b-med 0) (fx<= b-med b-lim)))))
+        (and is-ok i-ok b-ok))))
+
+  ;; Dedicated stage2_self phase (v3.0.6): returns #(st res-map reps-ran stop-err mode-label).
+  ;; Under --ratchet, --baseline, --stage2-solo, unbudgeted host, low RAM, < 3 cores, or no maxrss, runs strict solo ("solo").
+  ;; Otherwise runs a dedicated quiet 3-core batch (only the 3 stage2_self reps on 3 distinct pinned physical cores);
+  ;; if all 3 reps succeed, match build/alien-compiler (fixed point intact), pass deterministic PMU budgets (insns/branches),
+  ;; and the RSS median would FAIL (> limit) or beat the ratchet floor (< tight),
+  ;; verifies artifact cleanup (fail-closed) and automatically re-runs strictly solo ("solo-confirm").
+  (def run-stage2-phase ((cfg any) (st any)) -> (vec any) (!io !fs-ro !fs !exec !actors !try)
+    (cond
+      ((not (get cfg "stage2")) (vec st (make-map) 0 "" ""))
+      ((not (stage2-use-3core-p cfg))
+       (let ((sr (run-stage2-solo cfg st)))
+         (vec (at sr 0) (at sr 1) (at sr 2) (at sr 3) "solo")))
+      (t
+       (let* ((c3 (take-n (get cfg "cpus") 3 nil))
+              (cfg3 (put (put cfg "cpus" c3) "jobs" 3))
+              (ts3 (list (stage2-task-spec cfg 1) (stage2-task-spec cfg 2) (stage2-task-spec cfg 3)))
+              (res3 (run-dynamic-pool cfg3 ts3))
+              (err3 (stage2-3core-err cfg res3 1 3)))
+         (if (not (equal err3 ""))
+           (vec st res3 3 err3 "3-core")
+           (let ((fp-ok (sh/files-equal-p (stage2-out-path cfg 1) (get cfg "compiler")))
+                 (pmu-ok (stage2-3core-pmu-det-ok-p cfg))
+                 (med (stage2-3core-rss-median cfg)))
+             (if (and fp-ok pmu-ok (stage2-needs-solo-confirm-p cfg med))
+               (if (not (clean-stage2-files cfg 1 3))
+                 (let ((cmsg "stage2_self: failed to clean 3-core artifacts before solo confirmation"))
+                   (vec (add-err st cmsg) res3 3 cmsg "3-core"))
+                 (let ((sr (run-stage2-solo cfg st)))
+                   (vec (at sr 0) (at sr 1) (at sr 2) (at sr 3) "solo-confirm")))
+               (vec st res3 3 "" "3-core"))))))))
 
   ;; Worker actor loop permanently bound to physical CPU cpu, executing tasks until it receives nil.
   (def- dyn-worker-loop ((parent any) (wcfg any) (cpu any)) -> bool (!io !fs-ro !exec !actors !try)

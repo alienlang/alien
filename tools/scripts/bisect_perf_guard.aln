@@ -147,6 +147,10 @@
                        (equal (js/jget-str (cdr d) "status" "") "FAIL"))
                    (or (not (has (cdr d) "errors"))
                        (and (vecp (get (cdr d) "errors")) (fx= (len (get (cdr d) "errors")) 0)))
+                   (or (not (equal metric "mem.stage2_self.max_rss_kb"))
+                       (not (has (cdr d) "stage2_rss_mode"))
+                       (let ((mv (get (cdr d) "stage2_rss_mode")))
+                         (and (stringp mv) (or (equal mv "solo") (equal mv "solo-confirm")))))
                    (vecp (get (cdr d) "rows")))
             (find-row-val (get (cdr d) "rows") metric 0)
             -1))))))
@@ -161,11 +165,12 @@
         (find-row-val rows metric (fx+ i 1))))))
 
 ;; Builds argv for check_perf_guard.aln for one bisect evaluation step.
-;; Passes --allow-unbudgeted --skip-workload-check so bisect works cleanly across v2->v3 commit boundaries.
+;; Passes --allow-unbudgeted --skip-workload-check so bisect works cleanly across v2->v3 commit boundaries,
+;; and --stage2-solo whenever heavy is set so bisecting Stage-2 RSS never mixes 3-core and solo measurements.
 (def- guard-argv ((gscript str) (mode str) (heavy bool) (only str) (json-out str)) -> (list str)
   (let* ((base (list "./build/alien-run" "--lib-dir" "lib" gscript (cat "--" mode)
                      "--allow-unbudgeted" "--skip-workload-check"))
-         (with-h (if heavy (append base (list "--heavy")) base))
+         (with-h (if heavy (append base (list "--heavy" "--stage2-solo")) base))
          (with-only (if (equal only "") with-h (append with-h (list "--only" only)))))
     (append with-only (list "--json-out" json-out))))
 

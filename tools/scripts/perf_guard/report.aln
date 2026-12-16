@@ -242,6 +242,7 @@
                        (errs (list str)) (rows (list any)) (app-row-fn any)) -> str
     (let* ((p (if (mapp prov) prov (make-map)))
            (fl (if (has p "flags") (get p "flags") nil))
+           (s2m (js/jget-str p "stage2_rss_mode" ""))
            (ordered (append (filter-rows rows t app-row-fn nil) (filter-rows rows nil app-row-fn nil))))
       (cat "{\"schema\":\"alien-perf-guard-report/v2\""
            ",\"run_id\":" (jstr (js/jget-str p "run_id" ""))
@@ -252,6 +253,7 @@
            ",\"mode\":" (jstr mode)
            ",\"host\":" (jstr (js/jget-str p "host" ""))
            ",\"perf\":" (if perf-ok "true" "false")
+           (if (equal s2m "") "" (cat ",\"stage2_rss_mode\":" (jstr s2m)))
            ",\"flags\":" (emit-str-vec (if (pairp fl) fl nil) "")
            ",\"expected_count\":" (str (js/jget-int p "expected_count" 0))
            ",\"measured_count\":" (str (js/jget-int p "measured_count" (len rows)))
@@ -293,6 +295,11 @@
               ((not (or (equal (js/jget-str (cdr d) "schema" "") "alien-perf-guard-report/v1")
                         (equal (js/jget-str (cdr d) "schema" "") "alien-perf-guard-report/v2")))
                (map "error" (cat path ": unsupported report schema")))
+              ((and (has (cdr d) "stage2_rss_mode")
+                    (let ((mv (get (cdr d) "stage2_rss_mode")))
+                      (not (and (stringp mv)
+                                (or (equal mv "3-core") (equal mv "solo") (equal mv "solo-confirm"))))))
+               (map "error" (cat path ": malformed or unknown stage2_rss_mode")))
               ((not (or (equal (js/jget-str (cdr d) "status" "") "PASS")
                         (equal (js/jget-str (cdr d) "status" "") "FAIL")))
                (map "error" (cat path ": cannot compare report with status "
@@ -306,7 +313,8 @@
                    (cond
                      ((has m "error") m)
                      ((fx= (map-len m) 0) (map "error" (cat path ": report has zero non-INFO comparable rows")))
-                     (t (map "vals" m "perf" (js/jget-bool (cdr d) "perf" nil))))))))))))
+                     (t (map "vals" m "perf" (js/jget-bool (cdr d) "perf" nil)
+                             "stage2-mode" (if (has (cdr d) "stage2_rss_mode") (get (cdr d) "stage2_rss_mode") ""))))))))))))
 
   ;; Folds non-INFO report rows into a map id -> #(value samples), rejecting malformed, negative, or duplicate IDs
   ;; (tracking ALL seen IDs including INFO rows so duplicates after INFO rows are still caught).
@@ -417,12 +425,23 @@
                               news miss)))))))
 
   ;; Compares two v1/v2 report JSON files, prints diffs and returns 0 (clean), 1 (regressions) or 2 (error).
+  ;; Rejects incompatible stage2_rss_mode comparisons (3-core vs solo/solo-confirm) when both carry stage2 RSS.
   (def compare-reports ((base-path str) (head-path str)) -> i64 (!io !fs-ro !try)
     (let* ((br (load-report-vals base-path))
            (hr (load-report-vals head-path)))
       (cond
         ((has br "error") (progn (print (cat "[ERROR] " (get br "error"))) 2))
         ((has hr "error") (progn (print (cat "[ERROR] " (get hr "error"))) 2))
+        ((and (has (get br "vals") "mem.stage2_self.max_rss_kb")
+              (has (get hr "vals") "mem.stage2_self.max_rss_kb")
+              (not (equal (equal (get br "stage2-mode") "3-core") (equal (get hr "stage2-mode") "3-core"))))
+         (progn
+           (print (cat "[ERROR] compare-reports: incompatible stage2_rss_mode ("
+                       (if (equal (get br "stage2-mode") "") "solo/legacy" (get br "stage2-mode"))
+                       " vs "
+                       (if (equal (get hr "stage2-mode") "") "solo/legacy" (get hr "stage2-mode"))
+                       "); re-generate with --stage2-solo for comparable Stage-2 RSS"))
+           2))
         (t (let* ((bm (get br "vals"))
                   (hm (get hr "vals"))
                   (both-perf (and (get br "perf") (get hr "perf")))
