@@ -383,7 +383,7 @@ def xa_obj_leaf_apple_emit(pb, td):
     if al_eq(m, sym("elf")):
         return xa_obj_elf_emit(pb)
     elif al_eq(m, sym("manifest")):
-        return xa_obj_leaf_manifest(pb)
+        return xa_obj_leaf_manifest(tail(xa_obj_split_rodata_bundle(xa_obj_prune_bss_bundle(pb))))
     else:
         return xa_obj_macho_emit(pb)
 

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 120 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 124 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3693,6 +3693,98 @@ export function xaBeA64ObjCollectDefs(forms: unknown, sec: unknown, lbls: unknow
   }
 }
 
+/** True when `forms` contains an `align32` directive (exceeding 16B `.data`/`.rodata` section alignment). */
+// local
+function xaBeA64HasA32P(forms: unknown): unknown {
+  if ((forms === null)) {
+    return null;
+  } else if ((pairp(head(forms)) && al_eq(head(head(forms)), sym("align32")))) {
+    return true;
+  } else {
+    return xaBeA64HasA32P(tail(forms));
+  }
+}
+
+/** Sum exact payload bytes following a label up to an explicit `lbl`/`align8`/`align16` terminator; unknown forms fail closed to 0. */
+// local
+function xaBeA64DataPayloadSz(forms: unknown, acc: unknown): unknown {
+  if ((forms === null)) {
+    return acc;
+  } else if ((!pairp(head(forms)))) {
+    return 0n;
+  } else {
+    const f = head(forms);
+    switch (head(f)) {
+      case sym("lbl"):
+      case sym("align8"):
+      case sym("align16"):
+      {
+        return acc;
+      }
+      case sym("u64"):
+      case sym("u64-lbl"):
+      case sym("addr"):
+      {
+        return xaBeA64DataPayloadSz(tail(forms), al_wrap((acc + 8n)));
+      }
+      case sym("bytes"):
+      {
+        return xaBeA64DataPayloadSz(tail(forms), al_wrap((acc + al_len(nth(1n, f)))));
+      }
+      case sym("zeros"):
+      {
+        const n = nth(1n, f);
+        if ((numberp(n) && (!f64p(n)) && (n >= 0n))) {
+          return xaBeA64DataPayloadSz(tail(forms), al_wrap((acc + n)));
+        } else {
+          return 0n;
+        }
+      }
+      default:
+      {
+        return 0n;
+      }
+    }
+  }
+}
+
+/** Emit `(nm 'data off psz 'obj)` records for all alias labels in `grp` onto reversed `acc`. */
+// local
+function xaBeA64ObjFlushDgrp(grp: unknown, psz: unknown, acc: unknown): unknown {
+  if ((grp === null)) {
+    return acc;
+  } else {
+    return xaBeA64ObjFlushDgrp(tail(grp), psz, cons(xaObjMkSym(head(head(grp)), sym("data"), tail(head(grp)), psz, sym("obj")), acc));
+  }
+}
+
+/** Collect `.data` symbol defs with producer-emitted payload extents from `data-forms` (excluding `align*` fill). */
+export function xaBeA64ObjDataDefs(forms: unknown, lbls: unknown, seen: unknown, grp: unknown, acc: unknown): unknown {
+  if ((forms === null)) {
+    return reverse(((grp === null) ? acc : xaBeA64ObjFlushDgrp(reverse(grp), 0n, acc)));
+  } else {
+    const form = head(forms);
+    if ((pairp(form) && al_eq(head(form), sym("lbl")))) {
+      const nm = nth(1n, form);
+      if (((!stringp(nm)) || seen.has(nm))) {
+        return xaBeA64ObjDataDefs(tail(forms), lbls, seen, grp, acc);
+      } else {
+        const info = (lbls.get(nm) ?? null);
+        const off = (pairp(info) ? head(info) : info);
+        if ((!numberp(off))) {
+          throw new Error(("xa-be-a64-obj-data-defs: undefined data label: " + nm));
+        } else {
+          return xaBeA64ObjDataDefs(tail(forms), lbls, mapPut(seen, nm, true), cons(cons(nm, off), grp), acc);
+        }
+      }
+    } else if ((grp === null)) {
+      return xaBeA64ObjDataDefs(tail(forms), lbls, seen, null, acc);
+    } else {
+      return xaBeA64ObjDataDefs(tail(forms), lbls, seen, null, xaBeA64ObjFlushDgrp(reverse(grp), xaBeA64DataPayloadSz(forms, 0n), acc));
+    }
+  }
+}
+
 /** Collect .bss local-def records from (name . off) pairs plus xa_bss_base. */
 export function xaBeA64ObjCollectBssDefs(pairs: unknown, seen: unknown, acc: unknown): unknown {
   if ((pairs === null)) {
@@ -4223,7 +4315,11 @@ export function xaBeA64EmitObjBundle(codeForms0: unknown, dataForms0: unknown, b
   const textRelocs = nth(0n, tmap);
   const dataRelocs = nth(0n, dmap);
   const tDefs = xaBeA64ObjCollectDefs(wcode, sym("text"), textLbls, sym("func"), new Map(), null);
-  const dDefs = xaBeA64ObjCollectDefs(dataForms, sym("data"), dataLbls, sym("obj"), new Map(), null);
+  const dDefs = (
+    al_truthy(xaBeA64HasA32P(dataForms))
+      ? xaBeA64ObjCollectDefs(dataForms, sym("data"), dataLbls, sym("obj"), new Map(), null)
+      : xaBeA64ObjDataDefs(dataForms, dataLbls, new Map(), null, null)
+  );
   const bDefs = xaBeA64ObjCollectBssDefs(bssPairs, new Map(), null);
   const localDefs = xaAppendFast(tDefs, xaAppendFast(dDefs, xaAppendFast(bDefs, reverse(nth(1n, dmap)))));
   const resolvedGlobals = xaBeA64ObjResolveGlobals(globalDefs, textLbls, dataLbls, bssLbls, null);

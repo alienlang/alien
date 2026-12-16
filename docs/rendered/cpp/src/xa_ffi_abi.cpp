@@ -629,6 +629,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
       "xclo_",
       "xstr_",
       "xsym_",
+      "xsymp_",
       "xsymn_",
       "xbig_",
       "xbign_",

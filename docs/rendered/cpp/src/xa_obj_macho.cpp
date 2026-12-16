@@ -523,27 +523,33 @@ inline std::string al_bytes_u64(int64_t) { return std::string(8, '\0'); }
   }
 }
 
-/// Map an ObjBundle section symbol (text, data, bss) to its 1-based Mach-O section ordinal.
-[[nodiscard]] AlVal xa_macho_sec_ord(auto sec) {
+/// Map an ObjBundle section symbol (text, rodata, data, bss) to its 1-based Mach-O section ordinal.
+[[nodiscard]] AlVal xa_macho_sec_ord(auto sec, auto has_ro) {
   if (al_eq(sec, al_sym("text"))) {
     return int64_t{1};
-  } else if (al_eq(sec, al_sym("data"))) {
+  } else if (al_eq(sec, al_sym("rodata")) && al_truthy(has_ro)) {
     return int64_t{2};
+  } else if (al_eq(sec, al_sym("data"))) {
+    if (al_truthy(has_ro)) {
+      return int64_t{3};
+    } else {
+      return int64_t{2};
+    }
   } else if (al_eq(sec, al_sym("bss"))) {
-    return int64_t{3};
+    if (al_truthy(has_ro)) {
+      return int64_t{4};
+    } else {
+      return int64_t{3};
+    }
   } else {
     throw std::runtime_error(al_str(al_cat("xa-obj-macho-emit: invalid section: ", al_str(sec))));
   }
 }
 
 /// Return the segment-relative virtual address base of a 1-based Mach-O section ordinal.
-[[nodiscard]] AlVal xa_macho_sec_base(auto ord, auto data_addr, auto bss_addr) {
-  if (ord == int64_t{1}) {
-    return int64_t{0};
-  } else if (ord == int64_t{2}) {
-    return data_addr;
-  } else if (ord == int64_t{3}) {
-    return bss_addr;
+[[nodiscard]] AlVal xa_macho_sec_base(auto ord, auto sec_addrs) {
+  if ((ord >= int64_t{1}) && (ord <= al_len(sec_addrs))) {
+    return al_at(sec_addrs, al_fx_sub(ord, int64_t{1}));
   } else {
     throw std::runtime_error(al_str(al_cat("xa-obj-macho-emit: invalid section ordinal: ", al_str(ord))));
   }
@@ -1417,23 +1423,23 @@ inline std::string al_bytes_u64(int64_t) { return std::string(8, '\0'); }
   }
 }
 
-/// Encode a (section-ordinal, section-offset) pair into a unique non-negative integer key.
+/// Encode a (section-ordinal, section-offset) pair into a unique non-negative integer key (3 bits for ord 1..4).
 [[nodiscard]] AlVal xa_macho_pos_key(auto ord, auto off) {
-  return al_fx_add(al_shl(off, int64_t{2}), ord);
+  return al_fx_add(al_shl(off, int64_t{3}), ord);
 }
 
 /// Scan symbol definitions to record which sections have symbols, whether offset 0 is defined, and global positions.
-[[nodiscard]] AlVal xa_macho_scan_sym_defs(auto defs, auto is_glob, auto gpos, auto has_sym, auto has_zero) {
+[[nodiscard]] AlVal xa_macho_scan_sym_defs(auto defs, auto is_glob, auto has_ro, auto gpos, auto has_sym, auto has_zero) {
   if (al_is_null(defs)) {
     return al_list(gpos, has_sym, has_zero);
   } else {
     const auto d = al_head(defs);
-    const auto ord = xa_macho_sec_ord(xa_obj_sym_sec(d));
+    const auto ord = xa_macho_sec_ord(xa_obj_sym_sec(d), has_ro);
     const auto off = xa_obj_sym_off(d);
     const auto gpos1 = al_if(al_truthy(is_glob), [&]() { return al_put(gpos, xa_macho_pos_key(ord, off), true); }, [&]() { return gpos; });
     const auto hs1 = al_put(has_sym, ord, true);
     const auto hz1 = al_if((off == int64_t{0}), [&]() { return al_put(has_zero, ord, true); }, [&]() { return has_zero; });
-    return xa_macho_scan_sym_defs(al_tail(defs), is_glob, gpos1, hs1, hz1);
+    return xa_macho_scan_sym_defs(al_tail(defs), is_glob, has_ro, gpos1, hs1, hz1);
   }
 }
 
@@ -1451,21 +1457,20 @@ inline std::string al_bytes_u64(int64_t) { return std::string(8, '\0'); }
 }
 
 /// Synthesize offset-0 local anchor symbols for non-empty sections that have symbols only at off > 0.
-[[nodiscard]] AlVal xa_macho_add_anchors(auto ord, auto idx, auto data_addr, auto bss_addr, auto sec_szs, auto has_sym, auto has_zero, auto need_b26, auto prim_used, auto off_sym, auto syms_acc) {
-  if (ord > int64_t{3}) {
+[[nodiscard]] AlVal xa_macho_add_anchors(auto ord, auto idx, auto sec_addrs, auto sec_szs, auto has_sym, auto has_zero, auto need_b26, auto prim_used, auto off_sym, auto syms_acc) {
+  if (ord > al_len(sec_szs)) {
     return al_list(idx, prim_used, off_sym, syms_acc);
   } else {
     const auto sz = xa_macho_sec_size(ord, sec_szs);
     if ((sz > int64_t{0}) && al_has(has_sym, ord) && (!(al_has(has_zero, ord)))) {
-      const auto val = xa_macho_sec_base(ord, data_addr, bss_addr);
+      const auto val = xa_macho_sec_base(ord, sec_addrs);
       const auto mname = al_cat("l_xa_", al_str(idx));
       const auto pk = xa_macho_pos_key(ord, int64_t{0});
       const auto os1 = al_if((al_truthy(need_b26) && (ord == int64_t{1})), [&]() { return al_put(off_sym, int64_t{0}, idx); }, [&]() { return off_sym; });
       return xa_macho_add_anchors(
         al_fx_add(ord, int64_t{1}),
         al_fx_add(idx, int64_t{1}),
-        data_addr,
-        bss_addr,
+        sec_addrs,
         sec_szs,
         has_sym,
         has_zero,
@@ -1478,8 +1483,7 @@ inline std::string al_bytes_u64(int64_t) { return std::string(8, '\0'); }
       return xa_macho_add_anchors(
         al_fx_add(ord, int64_t{1}),
         idx,
-        data_addr,
-        bss_addr,
+        sec_addrs,
         sec_szs,
         has_sym,
         has_zero,
@@ -1492,20 +1496,14 @@ inline std::string al_bytes_u64(int64_t) { return std::string(8, '\0'); }
   }
 }
 
-/// Return the byte size of the Mach-O section identified by ordinal (1=.text, 2=.data, 3=.bss).
+/// Return the byte size of the Mach-O section identified by 1-based ordinal.
 [[nodiscard]] AlVal xa_macho_sec_size(auto ord, auto sec_szs) {
-  if (ord == int64_t{1}) {
-    return al_nth(int64_t{0}, sec_szs);
-  } else if (ord == int64_t{2}) {
-    return al_nth(int64_t{1}, sec_szs);
-  } else {
-    return al_nth(int64_t{2}, sec_szs);
-  }
+  return al_at(sec_szs, al_fx_sub(ord, int64_t{1}));
 }
 
 /// Build local N_SECT symbol entries, name -> (sym-idx sec-ord off) map, and text offset -> sym-idx map,
 /// marking non-root or shadowed local symbols with N_ALT_ENTRY (0x0200) for MH_SUBSECTIONS_VIA_SYMBOLS safety.
-[[nodiscard]] AlVal xa_macho_build_locals(auto locals, auto idx, auto data_addr, auto bss_addr, auto sec_szs, auto roots_vec, auto need_b26, auto gpos, auto prim_used, auto off_sym, auto loc_map, auto syms_acc) {
+[[nodiscard]] AlVal xa_macho_build_locals(auto locals, auto idx, auto has_ro, auto sec_addrs, auto sec_szs, auto roots_vec, auto need_b26, auto gpos, auto prim_used, auto off_sym, auto loc_map, auto syms_acc) {
   if (al_is_null(locals)) {
     return al_list(idx, loc_map, prim_used, off_sym, al_reverse(syms_acc));
   } else {
@@ -1513,13 +1511,13 @@ inline std::string al_bytes_u64(int64_t) { return std::string(8, '\0'); }
     const auto nm = xa_obj_sym_name(d);
     const auto sec = xa_obj_sym_sec(d);
     const auto off = xa_obj_sym_off(d);
-    const auto ord = xa_macho_sec_ord(sec);
+    const auto ord = xa_macho_sec_ord(sec, has_ro);
     const auto sec_sz = xa_macho_sec_size(ord, sec_szs);
-    const auto val = al_fx_add(xa_macho_sec_base(ord, data_addr, bss_addr), off);
+    const auto val = al_fx_add(xa_macho_sec_base(ord, sec_addrs), off);
     const auto mname = al_cat("l_xa_", al_str(idx));
     const auto pk = xa_macho_pos_key(ord, off);
     const auto is_prim = al_and(
-      xa_macho_atom_root_p(ord, off, roots_vec, al_nth(int64_t{0}, sec_szs)),
+      xa_macho_atom_root_p(ord, off, roots_vec, al_at_c<0>(sec_szs)),
       [&]() -> AlVal {
         return ((!(al_has(gpos, pk))) && (!(al_has(prim_used, pk))));
       }
@@ -1535,8 +1533,8 @@ inline std::string al_bytes_u64(int64_t) { return std::string(8, '\0'); }
       return xa_macho_build_locals(
         al_tail(locals),
         al_fx_add(idx, int64_t{1}),
-        data_addr,
-        bss_addr,
+        has_ro,
+        sec_addrs,
         sec_szs,
         roots_vec,
         need_b26,
@@ -1552,7 +1550,7 @@ inline std::string al_bytes_u64(int64_t) { return std::string(8, '\0'); }
 
 /// Build external defined N_SECT|N_EXT symbol entries (with leading '_') and reject duplicate global symbols,
 /// marking non-root or duplicate-offset global symbols with N_ALT_ENTRY (0x0200).
-[[nodiscard]] AlVal xa_macho_build_globals(auto globals, auto idx, auto data_addr, auto bss_addr, auto sec_szs, auto roots_vec, auto need_b26, auto prim_used, auto off_sym, auto glob_seen, auto syms_acc) {
+[[nodiscard]] AlVal xa_macho_build_globals(auto globals, auto idx, auto has_ro, auto sec_addrs, auto sec_szs, auto roots_vec, auto need_b26, auto prim_used, auto off_sym, auto glob_seen, auto syms_acc) {
   if (al_is_null(globals)) {
     return al_list(idx, glob_seen, off_sym, al_reverse(syms_acc));
   } else {
@@ -1560,13 +1558,13 @@ inline std::string al_bytes_u64(int64_t) { return std::string(8, '\0'); }
     const auto nm = xa_obj_sym_name(d);
     const auto sec = xa_obj_sym_sec(d);
     const auto off = xa_obj_sym_off(d);
-    const auto ord = xa_macho_sec_ord(sec);
+    const auto ord = xa_macho_sec_ord(sec, has_ro);
     const auto sec_sz = xa_macho_sec_size(ord, sec_szs);
-    const auto val = al_fx_add(xa_macho_sec_base(ord, data_addr, bss_addr), off);
+    const auto val = al_fx_add(xa_macho_sec_base(ord, sec_addrs), off);
     const auto mname = al_cat("_", nm);
     const auto pk = xa_macho_pos_key(ord, off);
     const auto is_prim = al_and(
-      xa_macho_atom_root_p(ord, off, roots_vec, al_nth(int64_t{0}, sec_szs)),
+      xa_macho_atom_root_p(ord, off, roots_vec, al_at_c<0>(sec_szs)),
       [&]() -> AlVal {
         return (!(al_has(prim_used, pk)));
       }
@@ -1590,8 +1588,8 @@ inline std::string al_bytes_u64(int64_t) { return std::string(8, '\0'); }
       return xa_macho_build_globals(
         al_tail(globals),
         al_fx_add(idx, int64_t{1}),
-        data_addr,
-        bss_addr,
+        has_ro,
+        sec_addrs,
         sec_szs,
         roots_vec,
         need_b26,
@@ -1644,7 +1642,7 @@ inline std::string al_bytes_u64(int64_t) { return std::string(8, '\0'); }
 }
 
 /// Resolve a relocation target (sym-kind, sym-name) to (sym-idx . base-off), failing closed if missing.
-[[nodiscard]] AlVal xa_macho_resolve_target(auto skind, auto sname, auto loc_map, auto ext_map) {
+[[nodiscard]] AlVal xa_macho_resolve_target(auto skind, auto sname, auto has_ro, auto loc_map, auto ext_map) {
   if (al_eq(skind, al_sym("ext"))) {
     const auto eidx = al_get(ext_map, sname);
     if (al_is_null(eidx)) {
@@ -1653,13 +1651,14 @@ inline std::string al_bytes_u64(int64_t) { return std::string(8, '\0'); }
       return al_cons(eidx, int64_t{0});
     }
   } else if (al_eq(skind, al_sym("text")) ||
+    al_eq(skind, al_sym("rodata")) ||
     al_eq(skind, al_sym("data")) ||
     al_eq(skind, al_sym("bss"))) {
     const auto linfo = al_get(loc_map, sname);
     if (al_is_null(linfo)) {
       throw std::runtime_error(al_str(al_cat("xa-obj-macho-emit: internal reloc target missing from local-defs: ", al_str(sname))));
     } else {
-      const auto want_ord = xa_macho_sec_ord(skind);
+      const auto want_ord = xa_macho_sec_ord(skind, has_ro);
       if (!(al_nth(int64_t{1}, linfo) == want_ord)) {
         throw std::runtime_error(al_str(al_cat("xa-obj-macho-emit: local symbol section mismatch for ", al_str(sname))));
       } else {
@@ -1672,7 +1671,7 @@ inline std::string al_bytes_u64(int64_t) { return std::string(8, '\0'); }
 }
 
 /// Encode all .text relocations into Mach-O relocation_info pairs, validating ranges and alignments.
-[[nodiscard]] AlVal xa_macho_encode_trelocs(auto trelocs, auto text_sz, auto loc_map, auto ext_map, auto acc) {
+[[nodiscard]] AlVal xa_macho_encode_trelocs(auto trelocs, auto text_sz, auto has_ro, auto loc_map, auto ext_map, auto acc) {
   if (al_is_null(trelocs)) {
     return xa_macho_sort_relocs_desc(al_reverse(acc));
   } else {
@@ -1687,7 +1686,7 @@ inline std::string al_bytes_u64(int64_t) { return std::string(8, '\0'); }
       (!((off & int64_t{3}) == int64_t{0}))) {
       throw std::runtime_error(al_str(al_cat("xa-obj-macho-emit: invalid .text reloc offset ", al_str(off), " for ", al_str(sname))));
     } else {
-      const auto tgt = xa_macho_resolve_target(skind, sname, loc_map, ext_map);
+      const auto tgt = xa_macho_resolve_target(skind, sname, has_ro, loc_map, ext_map);
       const auto sidx = al_head(tgt);
       const auto base_off = al_tail(tgt);
       if (al_eq(kind, al_sym("a64-call26")) || al_eq(kind, al_sym("a64-jump26"))) {
@@ -1698,6 +1697,7 @@ inline std::string al_bytes_u64(int64_t) { return std::string(8, '\0'); }
           return xa_macho_encode_trelocs(
             al_tail(trelocs),
             text_sz,
+            has_ro,
             loc_map,
             ext_map,
             al_cons(al_cons(off, w1), acc)
@@ -1716,6 +1716,7 @@ inline std::string al_bytes_u64(int64_t) { return std::string(8, '\0'); }
         return xa_macho_encode_trelocs(
           al_tail(trelocs),
           text_sz,
+          has_ro,
           loc_map,
           ext_map,
           al_cons(al_cons(off, w_pg), acc1)
@@ -1761,6 +1762,7 @@ inline std::string al_bytes_u64(int64_t) { return std::string(8, '\0'); }
         return xa_macho_encode_trelocs(
           al_tail(trelocs),
           text_sz,
+          has_ro,
           loc_map,
           ext_map,
           al_cons(al_cons(off, w_lo), acc1)
@@ -1774,7 +1776,7 @@ inline std::string al_bytes_u64(int64_t) { return std::string(8, '\0'); }
 
 /// Encode all .data 64-bit pointer relocations into ARM64_RELOC_UNSIGNED pairs and collect (off . addend) patches;
 /// returns (ascending-patches . descending-relocs).
-[[nodiscard]] AlVal xa_macho_encode_drelocs(auto drelocs, auto data_sz, auto loc_map, auto ext_map, auto pm, auto acc) {
+[[nodiscard]] AlVal xa_macho_encode_drelocs(auto drelocs, auto data_sz, auto has_ro, auto loc_map, auto ext_map, auto pm, auto acc) {
   if (al_is_null(drelocs)) {
     return al_cons(al_reverse(xa_macho_sort_relocs_desc(al_reverse(pm))), xa_macho_sort_relocs_desc(al_reverse(acc)));
   } else {
@@ -1786,13 +1788,14 @@ inline std::string al_bytes_u64(int64_t) { return std::string(8, '\0'); }
     if ((off < int64_t{0}) || ((off + int64_t{8}) > data_sz)) {
       throw std::runtime_error(al_str(al_cat("xa-obj-macho-emit: invalid .data reloc offset ", al_str(off), " for ", al_str(sname))));
     } else {
-      const auto tgt = xa_macho_resolve_target(skind, sname, loc_map, ext_map);
+      const auto tgt = xa_macho_resolve_target(skind, sname, has_ro, loc_map, ext_map);
       const auto sidx = al_head(tgt);
       const auto pm1 = al_cons(al_cons(off, addend), pm);
       const auto w1 = xa_macho_reloc_word1(sidx, int64_t{0}, int64_t{3}, int64_t{1}, int64_t{0});
       return xa_macho_encode_drelocs(
         al_tail(drelocs),
         data_sz,
+        has_ro,
         loc_map,
         ext_map,
         pm1,
@@ -1890,11 +1893,11 @@ inline std::string al_bytes_u64(int64_t) { return std::string(8, '\0'); }
   }
 }
 
-/// Emit the Mach-O 64-bit header, load commands (with MH_SUBSECTIONS_VIA_SYMBOLS), and 8-byte pad: 480 bytes, or 560
-/// when `leaf` is `#(addr size off)` of the Wave 4A-1 `__ALIEN,__leaf` metadata section (a fourth `section_64` after
-/// `__bss`, `S_REGULAR | S_ATTR_DEBUG`, alignment 2^2, no relocations; Section 6.3).
-[[nodiscard]] AlVal xa_macho_build_header(auto plat, auto minos, auto sdk, auto text_sz, auto data_addr, auto data_sz, auto data_off, auto bss_addr, auto bss_sz, auto vmsize, auto filesize, auto trel_off, auto n_trel, auto drel_off, auto n_drel, auto sym_off, auto nsyms, auto str_off, auto str_sz, auto n_loc, auto n_extdef, auto after_glob, auto n_undef, auto leaf) {
-  const auto fo = (al_is_null(leaf) ? int64_t{480} : int64_t{560});
+/// Emit the Mach-O 64-bit header, load commands (with MH_SUBSECTIONS_VIA_SYMBOLS), and 8-byte pad:
+/// 480 bytes base, +80 with `__TEXT,__const` (`ro = #(addr size off)`), +80 with `__ALIEN,__leaf` (`leaf`).
+[[nodiscard]] AlVal xa_macho_build_header(auto plat, auto minos, auto sdk, auto text_sz, auto ro, auto data_addr, auto data_sz, auto data_off, auto bss_addr, auto bss_sz, auto vmsize, auto filesize, auto trel_off, auto n_trel, auto drel_off, auto n_drel, auto sym_off, auto nsyms, auto str_off, auto str_sz, auto n_loc, auto n_extdef, auto after_glob, auto n_undef, auto leaf) {
+  const auto nsects = al_fx_add(al_fx_add(int64_t{3}, (al_is_null(ro) ? int64_t{0} : int64_t{1})), (al_is_null(leaf) ? int64_t{0} : int64_t{1}));
+  const auto fo = al_fx_add(int64_t{240}, al_fx_mul(nsects, int64_t{80}));
   const auto a0 = [&]() -> AlVal {
     [[maybe_unused]] const auto _x_th_1 = nullptr;
     [[maybe_unused]] const auto _x_th_2 = xa_macho_push_u32(int64_t{4277009103LL}, _x_th_1);
@@ -1917,24 +1920,42 @@ inline std::string al_bytes_u64(int64_t) { return std::string(8, '\0'); }
     [[maybe_unused]] const auto _x_th_8 = xa_macho_push_u64(filesize, _x_th_7);
     [[maybe_unused]] const auto _x_th_9 = xa_macho_push_u32(int64_t{7}, _x_th_8);
     [[maybe_unused]] const auto _x_th_10 = xa_macho_push_u32(int64_t{7}, _x_th_9);
-    [[maybe_unused]] const auto _x_th_11 = xa_macho_push_u32((al_is_null(leaf) ? int64_t{3} : int64_t{4}), _x_th_10);
+    [[maybe_unused]] const auto _x_th_11 = xa_macho_push_u32(nsects, _x_th_10);
     return xa_macho_push_u32(int64_t{0}, _x_th_11);
   }();
+  const auto a2t = xa_macho_push_sect64(
+    "__text",
+    "__TEXT",
+    int64_t{0},
+    text_sz,
+    fo,
+    int64_t{4},
+    trel_off,
+    n_trel,
+    int64_t{2147484672LL},
+    a1
+  );
+  const auto a2r = [&]() -> AlVal {
+    if (al_is_null(ro)) {
+      return a2t;
+    } else {
+      return xa_macho_push_sect64(
+        "__const",
+        "__TEXT",
+        al_at_c<0>(ro),
+        al_at_c<1>(ro),
+        al_at_c<2>(ro),
+        int64_t{4},
+        int64_t{0},
+        int64_t{0},
+        int64_t{0},
+        a2t
+      );
+    }
+  }();
   const auto a2b = [&]() -> AlVal {
-    [[maybe_unused]] const auto _x_th_1 = a1;
+    [[maybe_unused]] const auto _x_th_1 = a2r;
     [[maybe_unused]] const auto _x_th_2 = xa_macho_push_sect64(
-      "__text",
-      "__TEXT",
-      int64_t{0},
-      text_sz,
-      fo,
-      int64_t{4},
-      trel_off,
-      n_trel,
-      int64_t{2147484672LL},
-      _x_th_1
-    );
-    [[maybe_unused]] const auto _x_th_3 = xa_macho_push_sect64(
       "__data",
       "__DATA",
       data_addr,
@@ -1944,7 +1965,7 @@ inline std::string al_bytes_u64(int64_t) { return std::string(8, '\0'); }
       drel_off,
       n_drel,
       int64_t{0},
-      _x_th_2
+      _x_th_1
     );
     return xa_macho_push_sect64(
       "__bss",
@@ -1956,7 +1977,7 @@ inline std::string al_bytes_u64(int64_t) { return std::string(8, '\0'); }
       int64_t{0},
       int64_t{0},
       int64_t{1},
-      _x_th_3
+      _x_th_2
     );
   }();
   const auto a2 = [&]() -> AlVal {
@@ -2018,7 +2039,11 @@ inline std::string al_bytes_u64(int64_t) { return std::string(8, '\0'); }
 /// Emit a standard Mach-O 64-bit ARM64 relocatable object (MH_OBJECT) with MH_SUBSECTIONS_VIA_SYMBOLS from an ObjBundle
 /// as one flat byte string (sections are packed into bounded string blocks, never one cons cell per output byte).
 [[nodiscard]] AlVal xa_obj_macho_emit(auto bundle0) {
-  const auto bundle = xa_obj_prune_bss_bundle(bundle0);
+  const auto rsp = xa_obj_split_rodata_bundle(xa_obj_prune_bss_bundle(bundle0));
+  const auto ro_str = al_head(rsp);
+  const auto ro_sz = al_len(ro_str);
+  const auto has_ro = (ro_sz > int64_t{0});
+  const auto bundle = al_tail(rsp);
   const auto arch = xa_obj_b_arch(bundle);
   const auto os = xa_obj_b_os(bundle);
   [[maybe_unused]] const auto _chk_arch = [&]() -> AlVal {
@@ -2044,6 +2069,7 @@ inline std::string al_bytes_u64(int64_t) { return std::string(8, '\0'); }
     if ((!al_is_int(bss_raw)) ||
       (bss_raw < int64_t{0}) ||
       (text_sz > int64_t{2147483647}) ||
+      (ro_sz > int64_t{2147483647}) ||
       (data_sz > int64_t{2147483647}) ||
       (bss_raw > int64_t{2147483647}) ||
       (leaf_sz > int64_t{2147483647})) {
@@ -2053,9 +2079,12 @@ inline std::string al_bytes_u64(int64_t) { return std::string(8, '\0'); }
     }
   }();
   const auto bss_sz = bss_raw;
-  const auto fileoff = (al_is_null(leaf_str) ? int64_t{480} : int64_t{560});
-  const auto data_addr = xa_macho_align_up(text_sz, int64_t{16});
-  const auto text_pad = al_fx_sub(data_addr, text_sz);
+  const auto fileoff = al_fx_add(al_fx_add(int64_t{480}, (al_truthy(has_ro) ? int64_t{80} : int64_t{0})), (al_is_null(leaf_str) ? int64_t{0} : int64_t{80}));
+  const auto ro_addr = xa_macho_align_up(text_sz, int64_t{16});
+  const auto text_pad = al_fx_sub(ro_addr, text_sz);
+  const auto ro_off = al_fx_add(fileoff, ro_addr);
+  const auto data_addr = al_if(al_truthy(has_ro), [&]() { return xa_macho_align_up(al_fx_add(ro_addr, ro_sz), int64_t{16}); }, [&]() { return ro_addr; });
+  const auto ro_pad = al_if(al_truthy(has_ro), [&]() { return al_fx_sub(data_addr, al_fx_add(ro_addr, ro_sz)); }, [&]() { return int64_t{0}; });
   const auto data_off = al_fx_add(fileoff, data_addr);
   const auto leaf_addr = xa_macho_align_up(al_fx_add(data_addr, data_sz), int64_t{4});
   const auto leaf_pad = al_if(al_is_null(leaf_str), [&]() { return int64_t{0}; }, [&]() { return al_fx_sub(leaf_addr, al_fx_add(data_addr, data_sz)); });
@@ -2068,16 +2097,18 @@ inline std::string al_bytes_u64(int64_t) { return std::string(8, '\0'); }
   const auto locals_in = xa_obj_b_locals(bundle);
   const auto globals_in = xa_obj_b_globals(bundle);
   const auto trelocs_in = xa_obj_b_trelocs(bundle);
-  const auto sec_szs = al_list(text_sz, data_sz, bss_sz);
+  const auto sec_addrs = al_if(al_truthy(has_ro), [&]() { return std::vector<AlVal>{int64_t{0}, ro_addr, data_addr, bss_addr}; }, [&]() { return std::vector<AlVal>{int64_t{0}, data_addr, bss_addr}; });
+  const auto sec_szs = al_if(al_truthy(has_ro), [&]() { return std::vector<AlVal>{text_sz, ro_sz, data_sz, bss_sz}; }, [&]() { return std::vector<AlVal>{text_sz, data_sz, bss_sz}; });
   const auto t_ana = xa_macho_analyze_text(text_str, text_sz, locals_in, globals_in, trelocs_in);
   const auto roots_vec = al_head(t_ana);
   const auto cands_vec = al_tail(t_ana);
   const auto rlen = al_len(roots_vec);
   const auto need_b26 = (rlen > int64_t{1});
-  const auto si0 = xa_macho_scan_sym_defs(globals_in, true, AlMap{}, AlMap{}, AlMap{});
+  const auto si0 = xa_macho_scan_sym_defs(globals_in, true, has_ro, AlMap{}, AlMap{}, AlMap{});
   const auto si1 = xa_macho_scan_sym_defs(
     locals_in,
     nullptr,
+    has_ro,
     al_nth(int64_t{0}, si0),
     al_nth(int64_t{1}, si0),
     al_nth(int64_t{2}, si0)
@@ -2086,8 +2117,7 @@ inline std::string al_bytes_u64(int64_t) { return std::string(8, '\0'); }
   const auto anc_res = xa_macho_add_anchors(
     int64_t{1},
     int64_t{0},
-    data_addr,
-    bss_addr,
+    sec_addrs,
     sec_szs,
     al_nth(int64_t{1}, si1),
     al_nth(int64_t{2}, si1),
@@ -2099,8 +2129,8 @@ inline std::string al_bytes_u64(int64_t) { return std::string(8, '\0'); }
   const auto loc_res = xa_macho_build_locals(
     locals_in,
     al_nth(int64_t{0}, anc_res),
-    data_addr,
-    bss_addr,
+    has_ro,
+    sec_addrs,
     sec_szs,
     roots_vec,
     need_b26,
@@ -2116,8 +2146,8 @@ inline std::string al_bytes_u64(int64_t) { return std::string(8, '\0'); }
   const auto glob_res = xa_macho_build_globals(
     globals_in,
     n_loc,
-    data_addr,
-    bss_addr,
+    has_ro,
+    sec_addrs,
     sec_szs,
     roots_vec,
     need_b26,
@@ -2138,7 +2168,7 @@ inline std::string al_bytes_u64(int64_t) { return std::string(8, '\0'); }
   const auto ext_syms = al_nth(int64_t{2}, ext_res);
   const auto n_undef = al_fx_sub(nsyms, after_glob);
   const auto all_syms = xa_append_fast(loc_syms, xa_append_fast(glob_syms, ext_syms));
-  const auto trel_base = xa_macho_encode_trelocs(trelocs_in, text_sz, loc_map, ext_map, nullptr);
+  const auto trel_base = xa_macho_encode_trelocs(trelocs_in, text_sz, has_ro, loc_map, ext_map, nullptr);
   const auto trel_res = [&]() -> AlVal {
     if (al_truthy(need_b26)) {
       return xa_macho_stream_b26_back(
@@ -2173,6 +2203,7 @@ inline std::string al_bytes_u64(int64_t) { return std::string(8, '\0'); }
   const auto drel_res = xa_macho_encode_drelocs(
     xa_obj_b_drelocs(bundle),
     data_sz,
+    has_ro,
     loc_map,
     ext_map,
     nullptr,
@@ -2208,6 +2239,7 @@ inline std::string al_bytes_u64(int64_t) { return std::string(8, '\0'); }
     minos,
     sdk,
     text_sz,
+    al_if(al_truthy(has_ro), [&]() { return std::vector<AlVal>{ro_addr, ro_sz, ro_off}; }, [&]() { return nullptr; }),
     data_addr,
     data_sz,
     data_off,
@@ -2233,6 +2265,8 @@ inline std::string al_bytes_u64(int64_t) { return std::string(8, '\0'); }
     hdr_str,
     text_str2,
     xa_macho_zeros_str(text_pad),
+    ro_str,
+    xa_macho_zeros_str(ro_pad),
     xa_macho_patch_data_str(data_str, int64_t{0}, data_pats, nullptr),
     xa_macho_zeros_str(leaf_pad),
     al_if(al_is_null(leaf_str), [&]() { return ""; }, [&]() { return leaf_str; }),

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 181 fns, 0 structs | 25 effectful]
+// [Alien pure view (go) | 182 fns, 0 structs | 25 effectful]
 // effects: sys-exec=3
 package alien
 
@@ -3057,6 +3057,20 @@ func xatIrvpBiPairs(todo any, acc any) any {
 	}
 }
 
+// Parse `"sfx:arity[:flbl] "` entries from a flat `xa-air-rt-bclo-table-{a,b}` string into `"rt_clo_<sfx>"` keys.
+// local
+func xatIrvpBcloFlat(s any, i int64, n int64, acc any) any {
+	if (i >= n) {
+		return acc
+	} else {
+		sp := stringFind(s, " ", i)
+		end := func() any { if (sp < 0) { return n }; return sp }()
+		co := stringFind(s, ":", i)
+		acc1 := func() any { if ((co > i) && (co < end)) { return alPut(acc, alCat("rt_clo_", alSub(s, i, co)), true) }; return acc }()
+		return xatIrvpBcloFlat(s, alWrap((end + 1)), n, acc1)
+	}
+}
+
 // Collect `"rt_clo_<name>"` keys from `xa-air-rt-bclo-table-{a,b}` descriptors in worklist `todo`.
 // local
 func xatIrvpBcloDescs(todo any, acc any) any {
@@ -3065,7 +3079,9 @@ func xatIrvpBcloDescs(todo any, acc any) any {
 	} else {
 		x := alHead(todo)
 		r := alTail(todo)
-		if (!pairp(x)) {
+		if (stringp(x) && (stringFind(x, ":", 0) >= 0) && (stringFind(x, " ", 0) >= 0)) {
+			return xatIrvpBcloDescs(r, xatIrvpBcloFlat(x, 0, alLen(x), acc))
+		} else if (!pairp(x)) {
 			return xatIrvpBcloDescs(r, acc)
 		} else {
 			acc1 := func() any { if (stringp(alHead(x)) && pairp(alTail(x)) && numberp(alHead(alTail(x)))) { return alPut(acc, alCat("rt_clo_", alHead(x)), true) }; return acc }()

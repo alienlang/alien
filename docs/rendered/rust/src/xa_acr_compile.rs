@@ -3453,20 +3453,22 @@ pub fn xa_acr_compile_x64_obj_td_fpc(forms: Val, td: Val, o2_p: Val, preempt_p: 
             };
             cons(
                 xa_obj_elf_emit(
-                    xa_emit_x64_obj_bundle_opts(
-                        ncode,
-                        ndata,
-                        head(tail(rt_split)),
-                        gdefs,
-                        ext_syms,
-                        vec![
-                            cons(sym("lib-p"), lib_p),
-                            cons(sym("lib-pfx"), pfx),
-                            cons(sym("rt-bss-labels"), rt_bss_labels),
-                            cons(sym("tc-r15"), true),
-                            cons(sym("win64"), None),
-                            cons(sym("target"), td1)
-                        ]
+                    xa_obj_mark_ro_ok(
+                        xa_emit_x64_obj_bundle_opts(
+                            ncode,
+                            ndata,
+                            head(tail(rt_split)),
+                            gdefs,
+                            ext_syms,
+                            vec![
+                                cons(sym("lib-p"), lib_p),
+                                cons(sym("lib-pfx"), pfx),
+                                cons(sym("rt-bss-labels"), rt_bss_labels),
+                                cons(sym("tc-r15"), true),
+                                cons(sym("win64"), None),
+                                cons(sym("target"), td1)
+                            ]
+                        )
                     )
                 ),
                 ffi

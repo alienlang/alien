@@ -2330,7 +2330,7 @@ def xa_obj_emit_x64_freestanding(lmod1, cmod0, top_fn, exps, exts, cbs, lib_pfx,
         cons(sym("win64"), None),
         cons(sym("target"), tgt_desc)
     ]
-    bundle = xa_emit_x64_obj_bundle_opts(ncode, ndata, 0, gdefs, None, bopts)
+    bundle = xa_obj_mark_ro_ok(xa_emit_x64_obj_bundle_opts(ncode, ndata, 0, gdefs, None, bopts))
     return xa_obj_emit_elf_with_dbg(bundle, cmod0, tgt_desc)
 
 # Emit AArch64 freestanding error return sequence for return type `ret-ty` and sentinel `on-err`.

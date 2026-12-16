@@ -3758,6 +3758,18 @@ private fun xrtWave1CoreJobs(repo: Any?, needCd: Any?, wd: Any?, selfExe: Any?, 
         ),
         xrtMkJob(
             "temp-cmd",
+            "rodata-const-section",
+            "",
+            listOf(
+                repo,
+                needCd,
+                "rodata",
+                xrtAlnScript(repo, "tests/compiler/rodata_const_section_test.aln", null),
+                envS
+            )
+        ),
+        xrtMkJob(
+            "temp-cmd",
             "p3-a64-static-quote",
             "",
             listOf(

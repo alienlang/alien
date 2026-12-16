@@ -360,10 +360,12 @@ pub fn xa_obj_coff_build_unwind_loop(entries: Val, xrev: Val, xoff: Val, prev: V
     }
 }
 
-/// Map logical section symbol (text/data/bss) to COFF section number (1=.text, 3=.data, 4=.bss).
+/// Map logical section symbol (text/rodata/data/bss) to COFF section number (1=.text, 2=.rdata, 3=.data, 4=.bss).
 pub fn xa_obj_coff_sec_num(sec: Val) -> Val {
     if (al_eq(sec, sym("text")) || (sec == "text")) {
         1
+    } else if (al_eq(sec, sym("rodata")) || (sec == "rodata")) {
+        2
     } else if (al_eq(sec, sym("data")) || (sec == "data")) {
         3
     } else if (al_eq(sec, sym("bss")) || (sec == "bss")) {
@@ -373,10 +375,12 @@ pub fn xa_obj_coff_sec_num(sec: Val) -> Val {
     }
 }
 
-/// Map logical section symbol (text/data/bss) to its COFF section symbol table index (0, 4, 6).
+/// Map logical section symbol (text/rodata/data/bss) to its COFF section symbol table index (0, 2, 4, 6).
 pub fn xa_obj_coff_sec_sym_idx(sec: Val) -> Val {
     if (al_eq(sec, sym("text")) || (sec == "text")) {
         0
+    } else if (al_eq(sec, sym("rodata")) || (sec == "rodata")) {
+        2
     } else if (al_eq(sec, sym("data")) || (sec == "data")) {
         4
     } else if (al_eq(sec, sym("bss")) || (sec == "bss")) {
@@ -386,11 +390,13 @@ pub fn xa_obj_coff_sec_sym_idx(sec: Val) -> Val {
     }
 }
 
-/// Return the byte length of logical section `sec` (text/data/bss), failing closed on unknown section kinds.
+/// Return the byte length of logical section `sec` (text/rodata/data/bss), failing closed on unknown section kinds.
 // local
-fn xa_obj_coff_sec_sz(sec: Val, text_sz: Val, data_sz: Val, bss_sz: Val) -> Val {
+fn xa_obj_coff_sec_sz(sec: Val, text_sz: Val, ro_sz: Val, data_sz: Val, bss_sz: Val) -> Val {
     if (al_eq(sec, sym("text")) || (sec == "text")) {
         text_sz
+    } else if (al_eq(sec, sym("rodata")) || (sec == "rodata")) {
+        ro_sz
     } else if (al_eq(sec, sym("data")) || (sec == "data")) {
         data_sz
     } else if (al_eq(sec, sym("bss")) || (sec == "bss")) {
@@ -402,17 +408,19 @@ fn xa_obj_coff_sec_sz(sec: Val, text_sz: Val, data_sz: Val, bss_sz: Val) -> Val 
 
 /// Validate defined symbol names, section kinds, offset/size bounds, and (when `dup-p`) duplicate global names.
 // local
-fn xa_obj_coff_check_syms(syms: Val, text_sz: Val, data_sz: Val, bss_sz: Val, dup_p: Val, seen: Val) -> Val {
+fn xa_obj_coff_check_syms(syms: Val, text_sz: Val, ro_sz: Val, data_sz: Val, bss_sz: Val, dup_p: Val, seen: Val) -> Val {
     if syms.is_none() {
         seen
     } else {
         let s = head(syms);
         let nm = xa_obj_sym_name(s);
-        let lim = xa_obj_coff_sec_sz(xa_obj_sym_sec(s), text_sz, data_sz, bss_sz);
+        let lim = xa_obj_coff_sec_sz(xa_obj_sym_sec(s), text_sz, ro_sz, data_sz, bss_sz);
         let off = xa_obj_sym_off(s);
         let sz = xa_obj_sym_size(s);
         if xa_obj_sym_name_valid_p(nm).is_none() {
             panic!("{}", "xa-obj-coff-emit: symbol name must be non-empty and contain no NUL bytes");
+        } else if (al_truthy(&(xa_obj_rodata_sec_p(xa_obj_sym_sec(s)))) && (ro_sz <= 0)) {
+            panic!("{}", concat("xa-obj-coff-emit: rodata symbol without .rdata payload: ", nm));
         } else if (al_truthy(&(dup_p)) && seen.contains_key(nm)) {
             panic!("{}", concat("xa-obj-coff-emit: duplicate global symbol: ", nm));
         } else if ((!numberp(off)) ||
@@ -425,7 +433,7 @@ fn xa_obj_coff_check_syms(syms: Val, text_sz: Val, data_sz: Val, bss_sz: Val, du
             ((off + sz) > lim)) {
             panic!("{}", concat("xa-obj-coff-emit: symbol out of section bounds: ", nm));
         } else {
-            xa_obj_coff_check_syms(tail(syms), text_sz, data_sz, bss_sz, dup_p, (if al_truthy(&(dup_p)) { map_put(seen, nm, true) } else { seen }))
+            xa_obj_coff_check_syms(tail(syms), text_sz, ro_sz, data_sz, bss_sz, dup_p, (if al_truthy(&(dup_p)) { map_put(seen, nm, true) } else { seen }))
         }
     }
 }
@@ -620,19 +628,21 @@ pub fn xa_obj_coff_reloc_tbl_sz(nrels: Val) -> Val {
     }
 }
 
-/// Emit a complete PE/COFF AMD64 .obj byte list from an already-pruned x86-64 ObjBundle and optional DWARF 4 section
-/// list `dsecs`. Keeps `.text`, `.rdata`, `.data`, `.bss`, `.xdata`, and `.pdata` section bytes identical whether
-/// `dsecs` is nil or not.
+/// Emit a complete PE/COFF AMD64 .obj byte list from an already-pruned/split x86-64 ObjBundle, read-only `.rdata`
+/// payload `ro-str`, and optional DWARF 4 section list `dsecs`. Keeps `.text`, `.rdata`, `.data`, `.bss`, `.xdata`,
+/// and `.pdata` section bytes identical whether `dsecs` is nil or not.
 // local
-fn xa_obj_coff_emit_with_dsecs(bundle: Val, dsecs: Val) -> Val {
+fn xa_obj_coff_emit_with_dsecs(bundle: Val, ro_str: Val, dsecs: Val) -> Val {
     let text_payload = xa_obj_b_text(bundle);
     let text_sz = xa_obj_coff_payload_len(text_payload);
+    let ro_sz = ro_str.len();
     let data_payload = xa_obj_b_data(bundle);
     let data_sz = xa_obj_coff_payload_len(data_payload);
     let bss_sz = xa_obj_b_bss(bundle);
     let _schk = if ((!numberp(bss_sz)) ||
             (bss_sz < 0) ||
             (text_sz > 2147483647) ||
+            (ro_sz > 2147483647) ||
             (data_sz > 2147483647) ||
             (bss_sz > 2147483647)) {
         panic!("{}", "xa-obj-coff-emit: section size out of 32-bit COFF range")
@@ -655,8 +665,8 @@ fn xa_obj_coff_emit_with_dsecs(bundle: Val, dsecs: Val) -> Val {
     let np_rels = xa_list_len(prelocs);
     let ndw = xa_list_len(dsecs);
     let nsec = al_wrap((6 + ndw));
-    let _lchk = xa_obj_coff_check_syms(locals_in, text_sz, data_sz, bss_sz, None, HashMap::new());
-    let gset = xa_obj_coff_check_syms(globals_in, text_sz, data_sz, bss_sz, true, HashMap::new());
+    let _lchk = xa_obj_coff_check_syms(locals_in, text_sz, ro_sz, data_sz, bss_sz, None, HashMap::new());
+    let gset = xa_obj_coff_check_syms(globals_in, text_sz, ro_sz, data_sz, bss_sz, true, HashMap::new());
     let local_m = xa_obj_coff_index_locals(locals_in, HashMap::new());
     let flocals = xa_obj_coff_filter_locals(locals_in, gset, None);
     let nt_rels = xa_list_len(trelocs_in);
@@ -664,7 +674,7 @@ fn xa_obj_coff_emit_with_dsecs(bundle: Val, dsecs: Val) -> Val {
     let sr0 = xa_obj_coff_push_sym(".text", 0, 1, 0, 3, 1, None, 4, None);
     let sa0 = xa_obj_coff_push_aux_sec(text_sz, nt_rels, 1, nth(0, sr0));
     let sr1 = xa_obj_coff_push_sym(".rdata", 0, 2, 0, 3, 1, nth(1, sr0), nth(2, sr0), sa0);
-    let sa1 = xa_obj_coff_push_aux_sec(0, 0, 2, nth(0, sr1));
+    let sa1 = xa_obj_coff_push_aux_sec(ro_sz, 0, 2, nth(0, sr1));
     let sr2 = xa_obj_coff_push_sym(".data", 0, 3, 0, 3, 1, nth(1, sr1), nth(2, sr1), sa1);
     let sa2 = xa_obj_coff_push_aux_sec(data_sz, nd_rels, 3, nth(0, sr2));
     let sr3 = xa_obj_coff_push_sym(".bss", 0, 4, 0, 3, 1, nth(1, sr2), nth(2, sr2), sa2);
@@ -695,8 +705,12 @@ fn xa_obj_coff_emit_with_dsecs(bundle: Val, dsecs: Val) -> Val {
     let after_text = al_wrap((hdr_end + text_sz));
     let trel_ptr = (if (nt_rels > 0) { after_text } else { 0 });
     let after_trel = al_wrap((after_text + xa_obj_coff_reloc_tbl_sz(nt_rels)));
-    let data_off = xa_obj_elf_align(after_trel, 4);
-    let pad_data = al_wrap((data_off - after_trel));
+    let rdata_off = (if (ro_sz > 0) { xa_obj_elf_align(after_trel, 16) } else { after_trel });
+    let pad_rdata = al_wrap((rdata_off - after_trel));
+    let rdata_ptr = (if (ro_sz > 0) { rdata_off } else { 0 });
+    let after_rdata = al_wrap((rdata_off + ro_sz));
+    let data_off = xa_obj_elf_align(after_rdata, 4);
+    let pad_data = al_wrap((data_off - after_rdata));
     let data_ptr = (if (data_sz > 0) { data_off } else { 0 });
     let after_data = al_wrap((data_off + data_sz));
     let drel_ptr = (if (nd_rels > 0) { after_data } else { 0 });
@@ -723,7 +737,7 @@ fn xa_obj_coff_emit_with_dsecs(bundle: Val, dsecs: Val) -> Val {
         let __th_1 = None;
         let __th_2 = xa_obj_coff_push_fhdr(nsec, sym_ptr, nsyms, __th_1);
         let __th_3 = xa_obj_coff_push_shdr(".text", text_sz, text_ptr, trel_ptr, nt_rels, 1617952800, __th_2);
-        let __th_4 = xa_obj_coff_push_shdr(".rdata", 0, 0, 0, 0, 1077936192, __th_3);
+        let __th_4 = xa_obj_coff_push_shdr(".rdata", ro_sz, rdata_ptr, 0, 0, 1078984768, __th_3);
         let __th_5 = xa_obj_coff_push_shdr(".data", data_sz, data_ptr, drel_ptr, nd_rels, 3226468416, __th_4);
         let __th_6 = xa_obj_coff_push_shdr(".bss", bss_sz, 0, 0, 0, 3226468480, __th_5);
         let __th_7 = xa_obj_coff_push_shdr(".xdata", xdata_sz, xdata_ptr, 0, 0, 1076887616, __th_6);
@@ -731,26 +745,28 @@ fn xa_obj_coff_emit_with_dsecs(bundle: Val, dsecs: Val) -> Val {
         let __th_9 = xa_obj_coff_push_dw_shdrs(dw_shnames, dw_lays, __th_8);
         let __th_10 = xa_obj_coff_push_payload_patched(text_payload, tpatch_m, __th_9);
         let __th_11 = xa_obj_coff_push_reloc_tbl(trelocs, nt_rels, __th_10);
-        let __th_12 = xa_gcd_zeros(pad_data, __th_11);
-        let __th_13 = xa_obj_coff_push_payload_patched(data_payload, dpatch_m, __th_12);
-        let __th_14 = xa_obj_coff_push_reloc_tbl(drelocs, nd_rels, __th_13);
-        let __th_15 = xa_gcd_zeros(pad_xdata, __th_14);
-        let __th_16 = xa_obj_elf_push_bytes_list(xdata_bytes, __th_15);
-        let __th_17 = xa_gcd_zeros(pad_pdata, __th_16);
-        let __th_18 = xa_obj_elf_push_bytes_list(pdata_bytes, __th_17);
-        let __th_19 = xa_obj_coff_push_reloc_tbl(prelocs, np_rels, __th_18);
-        let __th_20 = xa_obj_coff_push_dw_bodies(dsecs, dw_lays, __th_19);
-        let __th_21 = xa_obj_elf_push_bytes_list(sym_bytes, __th_20);
-        let __th_22 = xa_obj_elf_push_u32(str_sz, __th_21);
-        xa_obj_elf_push_bytes_list(reverse(str_rev), __th_22)
+        let __th_12 = xa_gcd_zeros(pad_rdata, __th_11);
+        let __th_13 = xa_obj_coff_push_payload_patched(ro_str, HashMap::new(), __th_12);
+        let __th_14 = xa_gcd_zeros(pad_data, __th_13);
+        let __th_15 = xa_obj_coff_push_payload_patched(data_payload, dpatch_m, __th_14);
+        let __th_16 = xa_obj_coff_push_reloc_tbl(drelocs, nd_rels, __th_15);
+        let __th_17 = xa_gcd_zeros(pad_xdata, __th_16);
+        let __th_18 = xa_obj_elf_push_bytes_list(xdata_bytes, __th_17);
+        let __th_19 = xa_gcd_zeros(pad_pdata, __th_18);
+        let __th_20 = xa_obj_elf_push_bytes_list(pdata_bytes, __th_19);
+        let __th_21 = xa_obj_coff_push_reloc_tbl(prelocs, np_rels, __th_20);
+        let __th_22 = xa_obj_coff_push_dw_bodies(dsecs, dw_lays, __th_21);
+        let __th_23 = xa_obj_elf_push_bytes_list(sym_bytes, __th_22);
+        let __th_24 = xa_obj_elf_push_u32(str_sz, __th_23);
+        xa_obj_elf_push_bytes_list(reverse(str_rev), __th_24)
     };
     reverse(out_rev)
 }
 
 /// Emit a complete PE/COFF AMD64 .obj byte list from an x86-64 ObjBundle (with optional 16th unwind field).
 pub fn xa_obj_coff_emit(bundle0: Val) -> Val {
-    let b = xa_obj_prune_bss_bundle(bundle0);
-    xa_obj_coff_emit_with_dsecs(b, xa_obj_leaf_coff_dsecs(b, None))
+    let rsp = xa_obj_split_rodata_bundle(xa_obj_prune_bss_bundle(bundle0));
+    xa_obj_coff_emit_with_dsecs(tail(rsp), head(rsp), xa_obj_leaf_coff_dsecs(tail(rsp), None))
 }
 
 /// Win64-safe `xa_qs_chk` / `xa_qs_slow` / `xa_qs_fix` routines (forward IR): pure user-space x86-64 with
@@ -928,13 +944,13 @@ fn xa_obj_coff_proc_dw_rels(rels: Val, sec_sz: Val, patch_m: Val, acc: Val) -> V
     }
 }
 
-/// Build all 8 DWARF 4 section records for Win64 COFF from assembled `.text`/`.data`, ObjBundle symbols, `-g` spec
+/// Build all 8 DWARF 4 section records for Win64 COFF from assembled `.text`/`.data`/`.rdata`, ObjBundle symbols, `-g` spec
 /// and optional `extra` (`#(xdbg-tbl dctx funs ftypes)` for locals, statement lines, inlined frames and structs).
 /// Returns a list of 8 records `(name payload patch-map relocs align-chars)` for `.debug_abbrev`..`.debug_str`.
 // local
 // !caps: (!fs-ro !try)
-fn xa_obj_coff_build_dwarf(text_s: Val, data_s: Val, locals: Val, globals: Val, dbg: Val, extra: Val) -> Val {
-    let bs = xa_dwo_m_bundle_syms(append(locals, globals), data_s, HashMap::new(), HashMap::new(), None);
+fn xa_obj_coff_build_dwarf(text_s: Val, data_s: Val, ro_s: Val, locals: Val, globals: Val, dbg: Val, extra: Val) -> Val {
+    let bs = xa_dwo_m_bundle_syms(append(locals, globals), data_s, ro_s, HashMap::new(), HashMap::new(), None);
     let lmap = al_at(bs, 0);
     let usrcs = nth(1, dbg);
     let rsrcs = nth(2, dbg);
@@ -1083,12 +1099,14 @@ fn xa_obj_coff_push_dw_bodies(dsecs: Val, lays: Val, acc: Val) -> Val {
 }
 
 /// Emit a PE/COFF AMD64 .obj byte list with DWARF 4 debug sections (`.debug_abbrev`..`.debug_str`) and 0-byte
-/// `.text`/`.data`/`.bss`/`.xdata`/`.pdata` section drift vs `xa-obj-coff-emit`.
+/// `.text`/`.rdata`/`.data`/`.bss`/`.xdata`/`.pdata` section drift vs `xa-obj-coff-emit`.
 // !caps: (!fs-ro !try)
 pub fn xa_obj_coff_emit_dbg(bundle0: Val, dbg: Val, extra: Val) -> Val {
-    let bundle = xa_obj_prune_bss_bundle(bundle0);
-    let dsecs = xa_obj_coff_build_dwarf(xa_obj_coff_as_str(xa_obj_b_text(bundle)), xa_obj_coff_as_str(xa_obj_b_data(bundle)), xa_obj_b_locals(bundle), xa_obj_b_globals(bundle), dbg, extra);
-    xa_obj_coff_emit_with_dsecs(bundle, xa_obj_leaf_coff_dsecs(bundle, dsecs))
+    let rsp = xa_obj_split_rodata_bundle(xa_obj_prune_bss_bundle(bundle0));
+    let ro_str = head(rsp);
+    let bundle = tail(rsp);
+    let dsecs = xa_obj_coff_build_dwarf(xa_obj_coff_as_str(xa_obj_b_text(bundle)), xa_obj_coff_as_str(xa_obj_b_data(bundle)), ro_str, xa_obj_b_locals(bundle), xa_obj_b_globals(bundle), dbg, extra);
+    xa_obj_coff_emit_with_dsecs(bundle, ro_str, xa_obj_leaf_coff_dsecs(bundle, dsecs))
 }
 
 /// True when any FFI parameter descriptor in `params` has C type `"f64"`.

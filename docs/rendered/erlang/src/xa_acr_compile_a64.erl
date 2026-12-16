@@ -1811,7 +1811,7 @@ xa_acr_compile_a64_obj_td_fpc(Forms, Td, O2P, PreemptP, LibP, LibPfx, NurseryByt
                         [sdk],
                         al_cons('bss-lbls', al_cdr(al_cdr(RtSplit)))
                     ],
-                    Bundle = xa_be_a64_emit_obj_bundle(CodeAll, DataAll, al_car(al_cdr(RtSplit)), Gdefs, nil, Td1, Opts),
+                    Bundle = xa_obj_mark_ro_ok(xa_be_a64_emit_obj_bundle(CodeAll, DataAll, al_car(al_cdr(RtSplit)), Gdefs, nil, Td1, Opts)),
                     AcrExts = xa_air_rt_pal_ext_names_loop(OptRforms0, ["madvise", "_exit"]),
                     _Xchk = xa_obj_check_exts(
                         xa_obj_b_exts(Bundle),

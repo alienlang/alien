@@ -463,6 +463,7 @@
 (def- xa-be-wasm-imm-lbl-p (nm)
   (and (stringp nm)
        (or (string-eq-at nm 0 "xstr_")
+           (string-eq-at nm 0 "xsymp_")
            (string-eq-at nm 0 "xsymn_")
            (string-eq-at nm 0 "xbign_")
            (string-eq-at nm 0 "xen_")

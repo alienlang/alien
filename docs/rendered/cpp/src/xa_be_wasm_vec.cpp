@@ -1535,6 +1535,7 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     al_is_str(nm),
     [&]() -> AlVal {
       return (al_string_eq_at(nm, int64_t{0}, "xstr_") ||
+        al_string_eq_at(nm, int64_t{0}, "xsymp_") ||
         al_string_eq_at(nm, int64_t{0}, "xsymn_") ||
         al_string_eq_at(nm, int64_t{0}, "xbign_") ||
         al_string_eq_at(nm, int64_t{0}, "xen_") ||

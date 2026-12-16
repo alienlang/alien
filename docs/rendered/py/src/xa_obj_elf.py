@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 136 fns, 0 structs | 1 effectful]
+# [Alien pure view (python) | 167 fns, 0 structs | 1 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -398,7 +398,7 @@ def xa_obj_elf_align(n, align):
     mask = al_wrap((align - 1))
     return (al_wrap((n + mask)) & al_wrap((0 - align)))
 
-# Map logical section symbol (text, data, bss) to its ELF64 section header index (1, 2, 3).
+# Map logical section symbol (text, data, bss, rodata) to its ELF64 section header index (1, 2, 3, 4).
 def xa_obj_elf_sec_shndx(sec):
     if (al_eq(sec, sym("text")) or al_equal(sec, "text")):
         return 1
@@ -406,6 +406,8 @@ def xa_obj_elf_sec_shndx(sec):
         return 2
     elif (al_eq(sec, sym("bss")) or al_equal(sec, "bss")):
         return 3
+    elif (al_eq(sec, sym("rodata")) or al_equal(sec, "rodata")):
+        return 4
     else:
         raise RuntimeError(("xa-obj-elf-emit: invalid section " + str(sec)))
 
@@ -860,9 +862,941 @@ def xa_obj_prune_bss_bundle(bundle):
                         tail_2
                     )
 
+# Pad `xs` to length `n` with `nil` and set field `n` to `v`.
+# local
+def xa_obj_set_field(xs, n, v, i, acc):
+    if al_num_eq(i, n):
+        return xa_rev_prepend(acc, cons(v, (tail(xs) if pairp(xs) else None)))
+    elif (xs is None):
+        return xa_obj_set_field(None, n, v, al_wrap((i + 1)), cons(None, acc))
+    else:
+        return xa_obj_set_field(tail(xs), n, v, al_wrap((i + 1)), cons(head(xs), acc))
+
+# Mark a compiler-lowered ObjBundle (field 18 = `'ro-split-ok`) as obeying Alien's whole-bundle `.data` layout contract.
+def xa_obj_mark_ro_ok(b):
+    return xa_obj_set_field(b, 18, sym("ro-split-ok"), 0, None)
+
+# Sum exact x86-64 `.data` payload bytes up to an explicit label/align terminator (op 0/50/51); unknown opcodes fail closed to 0.
+# local
+def xa_obj_x64_data_payload_sz(insts, acc):
+    if (insts is None):
+        return acc
+    elif (not pairp(head(insts))):
+        return 0
+    else:
+        ins = head(insts)
+        __xar_case_k = head(ins)
+        if al_equal(__xar_case_k, 0) or al_equal(__xar_case_k, 50) or al_equal(__xar_case_k, 51):
+            return acc
+        elif al_equal(__xar_case_k, 46) or al_equal(__xar_case_k, 47):
+            return xa_obj_x64_data_payload_sz(tail(insts), al_wrap((acc + 8)))
+        elif al_equal(__xar_case_k, 48):
+            return xa_obj_x64_data_payload_sz(tail(insts), al_wrap((acc + al_len(nth(1, ins)))))
+        elif al_equal(__xar_case_k, 49):
+            n = nth(1, ins)
+            if (numberp(n) and (not f64p(n)) and (n >= 0)):
+                return xa_obj_x64_data_payload_sz(tail(insts), al_wrap((acc + n)))
+            else:
+                return 0
+        else:
+            return 0
+
+# Emit `(nm 'data off sz 'obj)` for alias group `grp` (dot labels keep size 0).
+# local
+def xa_obj_x64_flush_dgrp(grp, psz, acc):
+    if (grp is None):
+        return acc
+    else:
+        nm = head(head(grp))
+        off = tail(head(grp))
+        return xa_obj_x64_flush_dgrp(tail(grp), psz, cons([nm, sym("data"), off, (0 if al_truthy(xa_obj_dot_lbl_p(nm)) else psz), sym("obj")], acc))
+
+# Derive exact x86-64 `.data` symbol definitions and producer-emitted payload extents directly from normalized `ndata`.
+def xa_obj_x64_data_defs(insts, data_m, grp, acc):
+    if (insts is None):
+        return reverse((acc if (grp is None) else xa_obj_x64_flush_dgrp(reverse(grp), 0, acc)))
+    else:
+        ins = head(insts)
+        if (pairp(ins) and al_num_eq(head(ins), 0)):
+            nm = nth(1, ins)
+            if (not stringp(nm)):
+                return xa_obj_x64_data_defs(tail(insts), data_m, grp, acc)
+            else:
+                off = data_m.get(nm)
+                if (not numberp(off)):
+                    raise RuntimeError(("undef " + nm))
+                else:
+                    return xa_obj_x64_data_defs(tail(insts), data_m, cons(cons(nm, off), grp), acc)
+        elif (grp is None):
+            return xa_obj_x64_data_defs(tail(insts), data_m, None, acc)
+        else:
+            return xa_obj_x64_data_defs(tail(insts), data_m, None, xa_obj_x64_flush_dgrp(reverse(grp), xa_obj_x64_data_payload_sz(insts, 0), acc))
+
+# Strict allowlist of proven-immutable AIR-RT `(data name "raw" byte-list)` constant tables (mutable/unlisted fail closed to `.data`).
+def xa_air_raw_data_ro_p(nm):
+    return (
+        stringp(nm) and
+        (
+            al_equal(nm, "rt_d_aes_rcon") or
+            (
+                al_equal(nm, "rt_d_bit32") or
+                (
+                    al_equal(nm, "rt_d_blake2b_iv") or
+                    (
+                        al_equal(nm, "rt_d_byte_strs") or
+                        (
+                            al_equal(nm, "rt_d_crc32c_s8") or
+                            (
+                                al_equal(nm, "rt_d_empty_map_raw") or
+                                (
+                                    al_equal(nm, "rt_d_f64_pow10") or
+                                    (
+                                        al_equal(nm, "rt_d_hmac_consts") or
+                                        (
+                                            al_equal(nm, "rt_d_keccak_rc") or
+                                            (
+                                                al_equal(nm, "rt_d_lut_delim") or
+                                                (
+                                                    al_equal(nm, "rt_d_lut_ws") or
+                                                    (
+                                                        al_equal(nm, "rt_d_mask8_idx") or
+                                                        (
+                                                            al_equal(nm, "rt_d_mldsa_zeta") or
+                                                            (
+                                                                al_equal(nm, "rt_d_mlkem_zeta") or
+                                                                (
+                                                                    al_equal(nm, "rt_d_pow10_16") or
+                                                                    (
+                                                                        al_equal(nm, "rt_d_pq_mul_zeta") or
+                                                                        (
+                                                                            al_equal(nm, "rt_d_pq_ntt_aux") or
+                                                                            (
+                                                                                al_equal(nm, "rt_d_ryu_binv") or
+                                                                                (
+                                                                                    al_equal(nm, "rt_d_ryu_bsp") or
+                                                                                    (
+                                                                                        al_equal(nm, "rt_d_ryu_cinv") or
+                                                                                        (
+                                                                                            al_equal(nm, "rt_d_ryu_csp") or
+                                                                                            (
+                                                                                                al_equal(nm, "rt_d_ryu_p5") or
+                                                                                                (
+                                                                                                    al_equal(nm, "rt_d_ryu_pow10_u64") or
+                                                                                                    (
+                                                                                                        al_equal(nm, "rt_d_sha1_iv") or
+                                                                                                        (
+                                                                                                            al_equal(nm, "rt_d_sha384_iv") or
+                                                                                                            (
+                                                                                                                al_equal(nm, "rt_d_sha512_iv") or
+                                                                                                                (
+                                                                                                                    al_equal(nm, "rt_d_sha512_k") or
+                                                                                                                    (
+                                                                                                                        al_equal(nm, "rt_d_sha_h0") or
+                                                                                                                        (
+                                                                                                                            al_equal(nm, "rt_d_sha_k") or
+                                                                                                                            (
+                                                                                                                                al_equal(nm, "rt_d_sha_k64") or
+                                                                                                                                (
+                                                                                                                                    al_equal(nm, "rt_d_simd_atom_k") or
+                                                                                                                                    (
+                                                                                                                                        al_equal(nm, "rt_d_simd_delim") or
+                                                                                                                                        (
+                                                                                                                                            al_equal(nm, "rt_d_simd_hmask") or
+                                                                                                                                            (
+                                                                                                                                                al_equal(nm, "rt_d_simd_html") or
+                                                                                                                                                (
+                                                                                                                                                    al_equal(nm, "rt_d_simd_ws") or
+                                                                                                                                                    (
+                                                                                                                                                        al_equal(nm, "rt_d_w1f_crc32_ieee_s8") or
+                                                                                                                                                        (
+                                                                                                                                                            al_equal(nm, "rt_d_w1f_crc32_ieee_t0") or
+                                                                                                                                                            (
+                                                                                                                                                                al_equal(nm, "rt_d_w1f_crc32c_tab") or
+                                                                                                                                                                (
+                                                                                                                                                                    al_equal(nm, "rt_d_w1n_i100_strs") or
+                                                                                                                                                                    (
+                                                                                                                                                                        al_equal(nm, "rt_d_w1n_p5div") or
+                                                                                                                                                                        (
+                                                                                                                                                                            al_equal(nm, "rt_d_w1n_ryu_hot_inv") or
+                                                                                                                                                                            (
+                                                                                                                                                                                al_equal(nm, "rt_d_w1n_ryu_hot_pos") or
+                                                                                                                                                                                (
+                                                                                                                                                                                    al_equal(nm, "rt_d_w1r5_qrecip") or
+                                                                                                                                                                                    (
+                                                                                                                                                                                        al_equal(nm, "rt_d_w1s_pl_delim") or
+                                                                                                                                                                                        (
+                                                                                                                                                                                            al_equal(nm, "rt_d_w2p_lc256") or
+                                                                                                                                                                                            (
+                                                                                                                                                                                                al_equal(nm, "rt_d_w2p_mask8") or
+                                                                                                                                                                                                (
+                                                                                                                                                                                                    al_equal(nm, "rt_d_w2p_nsec_lbl_c") or
+                                                                                                                                                                                                    (
+                                                                                                                                                                                                        al_equal(nm, "rt_d_w2p_nsec_lbl_s") or
+                                                                                                                                                                                                        (
+                                                                                                                                                                                                            al_equal(nm, "rt_d_w2p_nsec_magic") or
+                                                                                                                                                                                                            (
+                                                                                                                                                                                                                al_equal(nm, "acr_d_down_error") or
+                                                                                                                                                                                                                (
+                                                                                                                                                                                                                    al_equal(nm, "acr_d_down_normal") or
+                                                                                                                                                                                                                    (
+                                                                                                                                                                                                                        al_equal(nm, "acr_d_node_lbl_c") or
+                                                                                                                                                                                                                        (
+                                                                                                                                                                                                                            al_equal(nm, "acr_d_node_lbl_s") or
+                                                                                                                                                                                                                            (al_equal(nm, "acr_d_node_magic") or al_equal(nm, "acr_d_probe_bytes"))
+                                                                                                                                                                                                                        )
+                                                                                                                                                                                                                    )
+                                                                                                                                                                                                                )
+                                                                                                                                                                                                            )
+                                                                                                                                                                                                        )
+                                                                                                                                                                                                    )
+                                                                                                                                                                                                )
+                                                                                                                                                                                            )
+                                                                                                                                                                                        )
+                                                                                                                                                                                    )
+                                                                                                                                                                                )
+                                                                                                                                                                            )
+                                                                                                                                                                        )
+                                                                                                                                                                    )
+                                                                                                                                                                )
+                                                                                                                                                            )
+                                                                                                                                                        )
+                                                                                                                                                    )
+                                                                                                                                                )
+                                                                                                                                            )
+                                                                                                                                        )
+                                                                                                                                    )
+                                                                                                                                )
+                                                                                                                            )
+                                                                                                                        )
+                                                                                                                    )
+                                                                                                                )
+                                                                                                            )
+                                                                                                        )
+                                                                                                    )
+                                                                                                )
+                                                                                            )
+                                                                                        )
+                                                                                    )
+                                                                                )
+                                                                            )
+                                                                        )
+                                                                    )
+                                                                )
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+
+# True when a symbol/reloc section tag denotes `.rodata`.
+def xa_obj_rodata_sec_p(sec):
+    return (al_eq(sec, sym("rodata")) or al_equal(sec, "rodata"))
+
+# Strict read-only symbol classifier: 0 (mutable/unlisted), 1 (1B), 2 (preserve align), 8 (8B), or 16 (16B).
+# local
+def xa_obj_ro_sym_cls(nm):
+    if (not stringp(nm)):
+        return 0
+    else:
+        n = al_len(nm)
+        if (((n >= 6) and
+                (al_truthy(string_eq_at(nm, 0, "xsymp_")) or
+                    al_truthy(string_eq_at(nm, 0, "xsymn_")) or
+                    al_truthy(string_eq_at(nm, 0, "xbign_")) or
+                    al_truthy(string_eq_at(nm, 0, "rt_js_")))) or
+            ((n >= 4) and al_truthy(string_eq_at(nm, 0, "xen_"))) or
+            ((n >= 7) and al_truthy(string_eq_at(nm, 0, "m4b_fl_"))) or
+            ((n >= 8) and
+                (al_truthy(string_eq_at(nm, 0, "m4b_str_")) or
+                    al_truthy(string_eq_at(nm, 0, "m4b_env_")) or
+                    al_truthy(string_eq_at(nm, 0, "a64_str_")))) or
+            ((n >= 9) and al_truthy(string_eq_at(nm, 0, "m4b_cstr_")))):
+            return 1
+        elif (((n >= 10) and al_truthy(string_eq_at(nm, 0, "m4b_shani_"))) or
+            (al_equal(nm, "a64_sha256_k64") or
+                al_equal(nm, "Lr5pf_shuf") or
+                al_equal(nm, "Lr5v_lpf_consts") or
+                al_equal(nm, "Lr5vf_fl16") or
+                al_equal(nm, "Lr5v_ntu_tab"))):
+            return 16
+        elif (((n >= 5) and al_truthy(string_eq_at(nm, 0, "xstr_"))) or
+            ((n >= 8) and
+                (al_truthy(string_eq_at(nm, 0, "xbx_dfk_")) or
+                    al_truthy(string_eq_at(nm, 0, "xba_dfk_")) or
+                    al_truthy(string_eq_at(nm, 0, "m4b_msg_")))) or
+            ((n >= 9) and
+                (al_truthy(string_eq_at(nm, 0, "xbx_df64_")) or
+                    al_truthy(string_eq_at(nm, 0, "xba_df64_")) or
+                    al_truthy(string_eq_at(nm, 0, "xbx_vb16_")))) or
+            ((n >= 10) and al_truthy(string_eq_at(nm, 0, "a64_d_msg_"))) or
+            al_equal(nm, "rt_str_empty")):
+            return 8
+        elif ((n >= 7) and
+            (al_truthy(string_eq_at(nm, 0, "xbx_dr_")) or al_truthy(string_eq_at(nm, 0, "xba_dr_")))):
+            return 2
+        else:
+            return 0
+
+# Maximum required alignment across all alias symbols sharing a `.rodata` span at `orig-off`.
+# local
+def xa_obj_ro_span_align(nms, orig_off, cur):
+    if (nms is None):
+        return cur
+    else:
+        oa = (16 if al_num_eq((orig_off & 15), 0) else (8 if al_num_eq((orig_off & 7), 0) else (4 if al_num_eq((orig_off & 3), 0) else (2 if al_num_eq((orig_off & 1), 0) else 1))))
+        c = xa_obj_ro_sym_cls(head(nms))
+        a = (1 if al_num_eq(c, 1) else (16 if al_num_eq(c, 16) else ((oa if (oa > 8) else 8) if al_num_eq(c, 8) else oa)))
+        return xa_obj_ro_span_align(tail(nms), orig_off, (a if (a > cur) else cur))
+
+# Scan local-defs for `'data` offset groups `off -> (non-ro-p . names)`, `sym-off-m`, max declared end `sz-end-m`, and `end-p`.
+# local
+def xa_obj_ro_scan_locals(defs, data_sz, off_m, sym_off_m, sz_end_m, offs, any_ro, end_p):
+    if (defs is None):
+        if al_truthy(any_ro):
+            return [off_m, sym_off_m, sz_end_m, offs, end_p]
+        else:
+            return None
+    else:
+        d = head(defs)
+        nm = xa_obj_sym_name(d)
+        sec = xa_obj_sym_sec(d)
+        off = xa_obj_sym_off(d)
+        sz = xa_obj_sym_size(d)
+        if al_truthy(xa_obj_rodata_sec_p(sec)):
+            return None
+        elif (not (al_eq(sec, sym("data")) or al_equal(sec, "data"))):
+            return xa_obj_ro_scan_locals(tail(defs), data_sz, off_m, sym_off_m, sz_end_m, offs, any_ro, end_p)
+        elif ((not stringp(nm)) or
+            (not numberp(off)) or
+            f64p(off) or
+            (not numberp(sz)) or
+            f64p(sz) or
+            (off < 0) or
+            (off > data_sz) or
+            (sz < 0) or
+            ((off + sz) > data_sz)):
+            return None
+        elif ((nm in sym_off_m) and (not al_num_eq(sym_off_m.get(nm), off))):
+            return None
+        elif al_num_eq(off, data_sz):
+            return xa_obj_ro_scan_locals(tail(defs), data_sz, off_m, map_put(sym_off_m, nm, off), sz_end_m, offs, any_ro, True)
+        else:
+            ro_p = (al_bool((xa_obj_ro_sym_cls(nm) > 0)) and al_bool((sz > 0)))
+            prev = off_m.get(off)
+            non_ro = (True if (not al_truthy(ro_p)) else (head(prev) if pairp(prev) else None))
+            nms = cons(nm, (tail(prev) if pairp(prev) else None))
+            offs1 = (offs if pairp(prev) else cons(off, offs))
+            pe = sz_end_m.get(off)
+            ee = (al_wrap((off + sz)) if (sz > 0) else 0)
+            se1 = (map_put(sz_end_m, off, ee) if ((ee > 0) and ((pe is None) or (ee > pe))) else sz_end_m)
+            return xa_obj_ro_scan_locals(tail(defs), data_sz, map_put(off_m, off, cons(non_ro, nms)), map_put(sym_off_m, nm, off), se1, offs1, (any_ro if al_truthy(any_ro) else ro_p), end_p)
+
+# Pin `'data` global-defs and index global names into `rng-m` for boundary-range pinning.
+# local
+def xa_obj_ro_scan_globals(gdefs, data_sz, off_m, offs, end_p, rng_m):
+    if (gdefs is None):
+        return [off_m, offs, end_p, rng_m]
+    else:
+        d = head(gdefs)
+        nm = xa_obj_sym_name(d)
+        sec = xa_obj_sym_sec(d)
+        off = xa_obj_sym_off(d)
+        sz = xa_obj_sym_size(d)
+        if al_truthy(xa_obj_rodata_sec_p(sec)):
+            return None
+        elif (not (al_eq(sec, sym("data")) or al_equal(sec, "data"))):
+            return xa_obj_ro_scan_globals(tail(gdefs), data_sz, off_m, offs, end_p, rng_m)
+        elif ((not stringp(nm)) or
+            (not numberp(off)) or
+            f64p(off) or
+            (not numberp(sz)) or
+            f64p(sz) or
+            (off < 0) or
+            (off > data_sz) or
+            (sz < 0) or
+            ((off + sz) > data_sz)):
+            return None
+        elif ((nm in rng_m) and (not al_num_eq(rng_m.get(nm), off))):
+            return None
+        elif al_num_eq(off, data_sz):
+            return xa_obj_ro_scan_globals(tail(gdefs), data_sz, off_m, offs, True, map_put(rng_m, nm, off))
+        else:
+            prev = off_m.get(off)
+            nms = (tail(prev) if pairp(prev) else None)
+            return xa_obj_ro_scan_globals(tail(gdefs), data_sz, map_put(off_m, off, cons(True, nms)), (offs if pairp(prev) else cons(off, offs)), end_p, map_put(rng_m, nm, off))
+
+# Build contiguous spans `#(off nxt ro-ok names)` over `[0, data-sz)` requiring certified `de > off`; unlabeled `[de, nxt)` stays in `.data`.
+# local
+def xa_obj_ro_build_spans(offs, data_sz, off_m, sz_end_m, end_m, acc):
+    if (offs is None):
+        return cons(reverse(acc), end_m)
+    else:
+        off = head(offs)
+        nxt = (head(tail(offs)) if pairp(tail(offs)) else data_sz)
+        grp = off_m.get(off)
+        ro0 = (pairp(grp) and (al_bool((not al_truthy(head(grp)))) and pairp(tail(grp))))
+        nms = (tail(grp) if pairp(grp) else None)
+        de = (sz_end_m.get(off) if al_truthy(ro0) else None)
+        has_ext = (numberp(de) and al_bool((de > off)))
+        if (al_truthy(ro0) and al_truthy(has_ext) and (de < nxt)):
+            return xa_obj_ro_build_spans(tail(offs), data_sz, off_m, sz_end_m, map_put(map_put(end_m, off, de), de, nxt), cons([de, nxt, None, None], cons([off, de, True, nms], acc)))
+        else:
+            return xa_obj_ro_build_spans(tail(offs), data_sz, off_m, sz_end_m, map_put(end_m, off, nxt), cons([off, nxt, (has_ext if al_truthy(ro0) else None), nms], acc))
+
+# Collect sorted ascending `.data` reloc site offsets with bounds check, or `'bad`.
+# local
+def xa_obj_ro_drel_offs(drelocs, data_sz, acc):
+    if (drelocs is None):
+        return xa_obj_elf_sort_ints(acc)
+    else:
+        off = xa_obj_dr_off(head(drelocs))
+        if ((not numberp(off)) or f64p(off) or (off < 0) or ((off + 8) > data_sz)):
+            return sym("bad")
+        else:
+            return xa_obj_ro_drel_offs(tail(drelocs), data_sz, cons(off, acc))
+
+# Collect pinned `[off, off + sz)` intervals for `'data` symbols spanning past `nxt`.
+# local
+def xa_obj_ro_pin_syms(defs, end_m, data_sz, pins):
+    if (defs is None):
+        return pins
+    else:
+        d = head(defs)
+        sec = xa_obj_sym_sec(d)
+        if (not (al_eq(sec, sym("data")) or al_equal(sec, "data"))):
+            return xa_obj_ro_pin_syms(tail(defs), end_m, data_sz, pins)
+        else:
+            off = xa_obj_sym_off(d)
+            sz = xa_obj_sym_size(d)
+            nxt = (end_m.get(off) if (off < data_sz) else data_sz)
+            return xa_obj_ro_pin_syms(tail(defs), end_m, data_sz, (
+                cons(cons(off, al_wrap((off + sz))), pins)
+                if ((sz > 0) and (al_wrap((off + sz)) > nxt))
+                else pins
+            ))
+
+# Pin `[start, end)` for one strict `(s1 s2 e1 e2)` boundary marker pair in `rng-m`; fails closed on unmatched side.
+# local
+def xa_obj_ro_pin_one(s1, s2, e1, e2, rng_m, pins):
+    if al_eq(pins, sym("bad")):
+        return sym("bad")
+    else:
+        hs1 = al_bool((s1 in rng_m))
+        hs2 = (stringp(s2) and al_bool((s2 in rng_m)))
+        hs = (hs1 if al_truthy(hs1) else hs2)
+        he1 = al_bool((e1 in rng_m))
+        he2 = (stringp(e2) and al_bool((e2 in rng_m)))
+        he = (he1 if al_truthy(he1) else he2)
+        if ((not al_truthy(hs)) and (not al_truthy(he))):
+            return pins
+        elif ((not al_truthy(hs)) or (not al_truthy(he))):
+            return sym("bad")
+        else:
+            os1 = (rng_m.get(s1) if al_truthy(hs1) else None)
+            os2 = (rng_m.get(s2) if al_truthy(hs2) else None)
+            so = ((os1 if (os1 < os2) else os2) if (al_truthy(hs1) and al_truthy(hs2)) else (os1 if al_truthy(hs1) else os2))
+            oe1 = (rng_m.get(e1) if al_truthy(he1) else None)
+            oe2 = (rng_m.get(e2) if al_truthy(he2) else None)
+            eo = ((oe1 if (oe1 > oe2) else oe2) if (al_truthy(he1) and al_truthy(he2)) else (oe1 if al_truthy(he1) else oe2))
+            if (so > eo):
+                return sym("bad")
+            elif (so < eo):
+                return cons(cons(so, eo), pins)
+            else:
+                return pins
+
+# Byte access width for a `.text` reloc (`+w` load, `-w` store, `1` addr-only, `0` unknown/fail-closed).
+# local
+def xa_obj_ro_trel_w(r, ts):
+    rk = xa_obj_tr_kind(r)
+    off = xa_obj_tr_off(r)
+    d = (0 if (al_eq(rk, sym("x64-pc32")) or al_equal(rk, "x64-pc32")) else (1 if (al_eq(rk, sym("a64-adrp")) or
+        al_equal(rk, "a64-adrp") or
+        al_eq(rk, sym("a64-add-lo12")) or
+        al_equal(rk, "a64-add-lo12")) else (16 if (al_eq(rk, sym("a64-ldst128-lo12")) or al_equal(rk, "a64-ldst128-lo12")) else (8 if (al_eq(rk, sym("a64-ldst64-lo12")) or al_equal(rk, "a64-ldst64-lo12")) else (4 if (al_eq(rk, sym("a64-ldst32-lo12")) or al_equal(rk, "a64-ldst32-lo12")) else (2 if (al_eq(rk, sym("a64-ldst16-lo12")) or al_equal(rk, "a64-ldst16-lo12")) else (9 if (al_eq(rk, sym("a64-ldst8-lo12")) or al_equal(rk, "a64-ldst8-lo12")) else -1)))))))
+    if (d < 0):
+        return 0
+    elif al_num_eq(d, 0):
+        if ((not stringp(ts)) or
+            (not numberp(off)) or
+            f64p(off) or
+            (off < 3) or
+            (al_wrap((off + 4)) > al_len(ts))):
+            return 0
+        else:
+            b1 = al_at(ts, al_wrap((off - 1)))
+            b2 = al_at(ts, al_wrap((off - 2)))
+            b3 = al_at(ts, al_wrap((off - 3)))
+            if (not al_num_eq((b1 & 199), 5)):
+                return 0
+            elif (al_num_eq(b2, 141) and (al_num_eq(b3, 72) or al_num_eq(b3, 76))):
+                return 1
+            elif (al_num_eq(b2, 139) and (al_num_eq(b3, 72) or al_num_eq(b3, 76))):
+                return 8
+            elif (al_num_eq(b2, 137) and (al_num_eq(b3, 72) or al_num_eq(b3, 76))):
+                return -8
+            elif (al_num_eq(b2, 111) and
+                al_num_eq(b3, 15) and
+                (off >= 4) and
+                (al_num_eq(al_at(ts, al_wrap((off - 4))), 243) or
+                    ((off >= 5) and
+                        al_num_eq(al_at(ts, al_wrap((off - 4))), 68) and
+                        al_num_eq(al_at(ts, al_wrap((off - 5))), 243)))):
+                return 16
+            else:
+                return 0
+    elif al_num_eq(d, 1):
+        return 1
+    else:
+        w = (1 if al_num_eq(d, 9) else d)
+        if ((not stringp(ts)) or
+            (not numberp(off)) or
+            f64p(off) or
+            (off < 0) or
+            (not al_num_eq((off & 3), 0)) or
+            (al_wrap((off + 4)) > al_len(ts))):
+            return 0
+        else:
+            b2 = al_at(ts, al_wrap((off + 2)))
+            b3 = al_at(ts, al_wrap((off + 3)))
+            opc = (b2 >> 6)
+            if (al_num_eq(w, 16) and al_num_eq(b3, 61)):
+                if al_num_eq(opc, 3):
+                    return 16
+                elif al_num_eq(opc, 2):
+                    return -16
+                else:
+                    return 0
+            elif (al_num_eq(w, 8) and (al_num_eq(b3, 249) or al_num_eq(b3, 253))):
+                if al_num_eq(opc, 0):
+                    return -8
+                elif al_num_eq(opc, 1):
+                    return 8
+                else:
+                    return 0
+            elif (al_num_eq(w, 4) and (al_num_eq(b3, 185) or al_num_eq(b3, 189))):
+                if al_num_eq(opc, 0):
+                    return -4
+                elif (al_num_eq(opc, 1) or (al_num_eq(b3, 185) and al_num_eq(opc, 2))):
+                    return 4
+                else:
+                    return 0
+            elif (al_num_eq(w, 2) and (al_num_eq(b3, 121) or al_num_eq(b3, 125))):
+                if al_num_eq(opc, 0):
+                    return -2
+                elif (al_num_eq(opc, 1) or (al_num_eq(b3, 121) and (opc >= 2))):
+                    return 2
+                else:
+                    return 0
+            elif (al_num_eq(w, 1) and (al_num_eq(b3, 57) or al_num_eq(b3, 61))):
+                if al_num_eq(opc, 0):
+                    return -1
+                elif (al_num_eq(opc, 1) or (al_num_eq(b3, 57) and (opc >= 2))):
+                    return 1
+                else:
+                    return 0
+            else:
+                return 0
+
+# Collect out-of-span/write `'data` reloc pins (checking full load/store access width) and mark mod-16 offsets in `mod16-m`.
+# local
+def xa_obj_ro_pin_rels(rels, is_trel, ts, sym_off_m, end_m, data_sz, pins, mod16_m):
+    if (rels is None):
+        return cons(pins, mod16_m)
+    else:
+        r = head(rels)
+        skind = (xa_obj_tr_skind(r) if al_truthy(is_trel) else xa_obj_dr_skind(r))
+        if (not (al_eq(skind, sym("data")) or al_equal(skind, "data"))):
+            return xa_obj_ro_pin_rels(tail(rels), is_trel, ts, sym_off_m, end_m, data_sz, pins, mod16_m)
+        else:
+            sname = (xa_obj_tr_sname(r) if al_truthy(is_trel) else xa_obj_dr_sname(r))
+            add = (xa_obj_tr_addend(r) if al_truthy(is_trel) else xa_obj_dr_addend(r))
+            soff = sym_off_m.get(sname)
+            raw_w = (xa_obj_ro_trel_w(r, ts) if al_truthy(is_trel) else 1)
+            if ((soff is None) or
+                al_num_eq(raw_w, 0) or
+                (not numberp(add)) or
+                f64p(add) or
+                (add < -2147483648) or
+                (add > 2147483647)):
+                return sym("bad")
+            else:
+                send = (end_m.get(soff) if (soff < data_sz) else data_sz)
+                slen = al_wrap((send - soff))
+                wr_p = al_bool((raw_w < 0))
+                acc_w = (al_wrap((0 - raw_w)) if al_truthy(wr_p) else raw_w)
+                m1 = (
+                    map_put(mod16_m, soff, True)
+                    if ((not al_num_eq(add, 0)) or ((not al_truthy(wr_p)) and (acc_w > 1)))
+                    else mod16_m
+                )
+                if ((not al_truthy(wr_p)) and
+                    ((al_num_eq(add, 0) and al_num_eq(acc_w, 1)) or
+                        ((add >= 0) and (al_wrap((add + acc_w)) <= slen)))):
+                    return xa_obj_ro_pin_rels(tail(rels), is_trel, ts, sym_off_m, end_m, data_sz, pins, m1)
+                else:
+                    tgt = al_wrap((soff + add))
+                    lo0 = (tgt if (tgt < soff) else soff)
+                    lo = (0 if (lo0 < 0) else lo0)
+                    hi0 = al_wrap((tgt + acc_w))
+                    hi1 = (hi0 if (hi0 > send) else send)
+                    hi = (data_sz if (hi1 > data_sz) else hi1)
+                    return xa_obj_ro_pin_rels(tail(rels), is_trel, ts, sym_off_m, end_m, data_sz, (cons(cons(lo, hi), pins) if (lo < hi) else pins), m1)
+
+# Merge two ascending `(lo . hi)` pin interval lists.
+# local
+def xa_obj_ro_merge_pins(a, b, acc):
+    if (a is None):
+        return xa_rev_prepend(acc, b)
+    elif (b is None):
+        return xa_rev_prepend(acc, a)
+    elif (head(head(a)) <= head(head(b))):
+        return xa_obj_ro_merge_pins(tail(a), b, cons(head(a), acc))
+    else:
+        return xa_obj_ro_merge_pins(a, tail(b), cons(head(b), acc))
+
+# Pairwise merge pass over sorted `(lo . hi)` pin interval runs.
+# local
+def xa_obj_ro_merge_pin_runs(runs, acc):
+    if (runs is None):
+        return reverse(acc)
+    elif (tail(runs) is None):
+        return reverse(cons(head(runs), acc))
+    else:
+        return xa_obj_ro_merge_pin_runs(tail(tail(runs)), cons(xa_obj_ro_merge_pins(head(runs), head(tail(runs)), None), acc))
+
+# Bottom-up O(P log P) merge sort of `(lo . hi)` pin intervals ascending by `lo`.
+# local
+def xa_obj_ro_sort_pins(runs):
+    if (runs is None):
+        return None
+    elif (tail(runs) is None):
+        return head(runs)
+    else:
+        return xa_obj_ro_sort_pins(xa_obj_ro_merge_pin_runs(runs, None))
+
+# True when `nms` contains any `xsymp_` (or `xsymn_` when `pfx-only` is nil) packed symbol-table label.
+# local
+def xa_obj_ro_symrun_nms_p(nms, pfx_only):
+    if (nms is None):
+        return None
+    elif (stringp(head(nms)) and
+        (al_len(head(nms)) >= 6) and
+        al_truthy(string_eq_at(head(nms), 0, "xsymp_"))):
+        return True
+    elif ((not al_truthy(pfx_only)) and
+        stringp(head(nms)) and
+        (al_len(head(nms)) >= 6) and
+        al_truthy(string_eq_at(head(nms), 0, "xsymn_"))):
+        return True
+    else:
+        return xa_obj_ro_symrun_nms_p(tail(nms), pfx_only)
+
+# Find `[lo, hi)` bounding the packed `xsymp_*..xsymn_*` run when `xsymp_` is present (`nil` otherwise).
+# local
+def xa_obj_ro_symrun_bounds(spans, has_p, lo, hi):
+    if (spans is None):
+        if (al_truthy(has_p) and (lo >= 0) and (lo < hi)):
+            return cons(lo, hi)
+        else:
+            return None
+    else:
+        sp = head(spans)
+        off = al_at(sp, 0)
+        nxt = al_at(sp, 1)
+        nms = al_at(sp, 3)
+        is_p = xa_obj_ro_symrun_nms_p(nms, True)
+        is_s = (is_p if al_truthy(is_p) else xa_obj_ro_symrun_nms_p(nms, None))
+        return xa_obj_ro_symrun_bounds(tail(spans), (has_p if al_truthy(has_p) else is_p), (off if (al_truthy(is_s) and ((lo < 0) or (off < lo))) else lo), (nxt if (al_truthy(is_s) and (nxt > hi)) else hi))
+
+# True when every span intersecting `[lo, hi)` moves atomically to `.rodata` with 0 inter-span alignment padding.
+# local
+def xa_obj_ro_symrun_ok_p(spans, lo, hi, droffs, pins, pin_hi, mod16_m, first_p):
+    if (spans is None):
+        return True
+    else:
+        sp = head(spans)
+        off = al_at(sp, 0)
+        nxt = al_at(sp, 1)
+        ro0 = al_at(sp, 2)
+        nms = al_at(sp, 3)
+        dr1 = xa_obj_ro_adv_droffs(droffs, off)
+        ap = xa_obj_ro_adv_pins(pins, nxt, pin_hi)
+        pins1 = head(ap)
+        pin_hi1 = tail(ap)
+        if (nxt <= lo):
+            return xa_obj_ro_symrun_ok_p(tail(spans), lo, hi, dr1, pins1, pin_hi1, mod16_m, first_p)
+        elif (off >= hi):
+            return True
+        elif (al_truthy(ro0) and
+            (not (pairp(dr1) and (head(dr1) < nxt))) and
+            (not (pin_hi1 > off)) and
+            (al_truthy(first_p) or
+                ((not (off in mod16_m)) and al_num_eq(xa_obj_ro_span_align(nms, off, 1), 1)))):
+            return xa_obj_ro_symrun_ok_p(tail(spans), lo, hi, dr1, pins1, pin_hi1, mod16_m, None)
+        else:
+            return None
+
+# Advance sorted ascending `(lo . hi)` pin intervals with `lo < nxt`, updating running `pin-hi`.
+# local
+def xa_obj_ro_adv_pins(pins, nxt, pin_hi):
+    if (pairp(pins) and (head(head(pins)) < nxt)):
+        hi = tail(head(pins))
+        return xa_obj_ro_adv_pins(tail(pins), nxt, (hi if (hi > pin_hi) else pin_hi))
+    else:
+        return cons(pins, pin_hi)
+
+# Advance sorted ascending `.data` relocation site offsets past entries ending at or before `off`.
+# local
+def xa_obj_ro_adv_droffs(droffs, off):
+    if (pairp(droffs) and (al_wrap((head(droffs) + 8)) <= off)):
+        return xa_obj_ro_adv_droffs(tail(droffs), off)
+    else:
+        return droffs
+
+# Partition spans into `.rodata` and `.data` chunks in one O(N + R + P) sweep with mod-16 congruence & required alignment.
+# local
+def xa_obj_ro_partition(spans, data_str, droffs, pins, pin_hi, mod16_m, ro_pos, da_pos, ro_ch, da_ch, moved_m, kept_m, kept_ivs, end_p, data_sz):
+    if (spans is None):
+        end_pad = ((al_wrap((al_wrap(((data_sz & 15) - (da_pos & 15))) + 16)) & 15) if al_truthy(end_p) else 0)
+        da_ch1 = (cons(xa_obj_elf_zeros_str(end_pad), da_ch) if (end_pad > 0) else da_ch)
+        return [
+            ("" if (ro_ch is None) else bytes_concat(reverse(ro_ch))),
+            ("" if (da_ch1 is None) else bytes_concat(reverse(da_ch1))),
+            al_wrap((da_pos + end_pad)),
+            moved_m,
+            kept_m,
+            vec(*reverse(kept_ivs))
+        ]
+    else:
+        sp = head(spans)
+        off = al_at(sp, 0)
+        nxt = al_at(sp, 1)
+        ro0 = al_at(sp, 2)
+        nms = al_at(sp, 3)
+        dr1 = xa_obj_ro_adv_droffs(droffs, off)
+        ap = xa_obj_ro_adv_pins(pins, nxt, pin_hi)
+        pins1 = head(ap)
+        pin_hi1 = tail(ap)
+        slen = al_wrap((nxt - off))
+        slice = al_sub(data_str, off, nxt)
+        move_p = (
+            (al_bool((not (pairp(dr1) and (head(dr1) < nxt)))) and al_bool((not (pin_hi1 > off))))
+            if al_truthy(ro0)
+            else None
+        )
+        if al_truthy(move_p):
+            ro_al = (
+                al_wrap((ro_pos + (al_wrap((al_wrap(((off & 15) - (ro_pos & 15))) + 16)) & 15)))
+                if (off in mod16_m)
+                else xa_obj_elf_align(ro_pos, xa_obj_ro_span_align(nms, off, 1))
+            )
+            pad = al_wrap((ro_al - ro_pos))
+            ch1 = (cons(slice, cons(xa_obj_elf_zeros_str(pad), ro_ch)) if (pad > 0) else cons(slice, ro_ch))
+            return xa_obj_ro_partition(tail(spans), data_str, dr1, pins1, pin_hi1, mod16_m, al_wrap((ro_al + slen)), da_pos, ch1, da_ch, map_put(moved_m, off, ro_al), kept_m, kept_ivs, end_p, data_sz)
+        else:
+            pad = (al_wrap((al_wrap(((off & 15) - (da_pos & 15))) + 16)) & 15)
+            da_al = al_wrap((da_pos + pad))
+            ch1 = (cons(slice, cons(xa_obj_elf_zeros_str(pad), da_ch)) if (pad > 0) else cons(slice, da_ch))
+            return xa_obj_ro_partition(tail(spans), data_str, dr1, pins1, pin_hi1, mod16_m, ro_pos, al_wrap((da_al + slen)), ro_ch, ch1, moved_m, map_put(kept_m, off, da_al), cons([off, nxt, da_al], kept_ivs), end_p, data_sz)
+
+# Rewrite `'data` symbol definitions to `'rodata` or remapped `'data` offsets and collect moved symbol names.
+# local
+def xa_obj_ro_remap_syms(defs, data_sz, da_sz, moved_m, kept_m, ro_set, acc):
+    if (defs is None):
+        return cons(reverse(acc), ro_set)
+    else:
+        d = head(defs)
+        sec = xa_obj_sym_sec(d)
+        if (not (al_eq(sec, sym("data")) or al_equal(sec, "data"))):
+            return xa_obj_ro_remap_syms(tail(defs), data_sz, da_sz, moved_m, kept_m, ro_set, cons(d, acc))
+        else:
+            nm = xa_obj_sym_name(d)
+            off = xa_obj_sym_off(d)
+            sz = xa_obj_sym_size(d)
+            tail_2 = xa_obj_bss_drop(d, 4)
+            if al_num_eq(off, data_sz):
+                return xa_obj_ro_remap_syms(tail(defs), data_sz, da_sz, moved_m, kept_m, ro_set, cons(cons(nm, cons(sym("data"), cons(da_sz, cons(0, tail_2)))), acc))
+            elif (off in moved_m):
+                return xa_obj_ro_remap_syms(tail(defs), data_sz, da_sz, moved_m, kept_m, map_put(ro_set, nm, True), cons(cons(nm, cons(sym("rodata"), cons(moved_m.get(off), cons(sz, tail_2)))), acc))
+            else:
+                return xa_obj_ro_remap_syms(tail(defs), data_sz, da_sz, moved_m, kept_m, ro_set, cons(cons(nm, cons(sym("data"), cons(kept_m.get(off), cons(sz, tail_2)))), acc))
+
+# Rewrite `.text` relocation section kinds from `'data` -> `'rodata` for moved targets.
+# local
+def xa_obj_ro_remap_trels(trels, ro_set, acc):
+    if (trels is None):
+        return reverse(acc)
+    else:
+        r = head(trels)
+        skind = xa_obj_tr_skind(r)
+        sname = xa_obj_tr_sname(r)
+        return xa_obj_ro_remap_trels(tail(trels), ro_set, cons(
+            (
+                xa_obj_mk_treloc(xa_obj_tr_off(r), xa_obj_tr_kind(r), sym("rodata"), sname, xa_obj_tr_addend(r), xa_obj_tr_nextoff(r))
+                if ((al_eq(skind, sym("data")) or al_equal(skind, "data")) and (sname in ro_set))
+                else r
+            ),
+            acc
+        ))
+
+# Binary search `kept-ivs` (`#(orig-off orig-nxt new-da-off)`) for the kept `.data` span containing `off`.
+# local
+def xa_obj_ro_find_iv(ivs, off, lo, hi):
+    if (lo > hi):
+        raise RuntimeError(("ro-split: unmapped drel " + str(off)))
+    else:
+        mid = (al_wrap((lo + hi)) >> 1)
+        iv = al_at(ivs, mid)
+        if (off < al_at(iv, 0)):
+            return xa_obj_ro_find_iv(ivs, off, lo, al_wrap((mid - 1)))
+        elif (off >= al_at(iv, 1)):
+            return xa_obj_ro_find_iv(ivs, off, al_wrap((mid + 1)), hi)
+        else:
+            return iv
+
+# Remap `.data` relocation site offsets into compacted `.data` and update moved target `skind` to `'rodata`.
+# local
+def xa_obj_ro_remap_drels(drels, kept_ivs, n_ivs, ro_set, acc):
+    if (drels is None):
+        return reverse(acc)
+    else:
+        r = head(drels)
+        off = xa_obj_dr_off(r)
+        iv = xa_obj_ro_find_iv(kept_ivs, off, 0, al_wrap((n_ivs - 1)))
+        noff = al_wrap((al_at(iv, 2) + al_wrap((off - al_at(iv, 0)))))
+        skind = xa_obj_dr_skind(r)
+        sname = xa_obj_dr_sname(r)
+        nskind = (
+            sym("rodata")
+            if ((al_eq(skind, sym("data")) or al_equal(skind, "data")) and (sname in ro_set))
+            else skind
+        )
+        return xa_obj_ro_remap_drels(tail(drels), kept_ivs, n_ivs, ro_set, cons(xa_obj_mk_dreloc(noff, nskind, sname, xa_obj_dr_addend(r)), acc))
+
+# Partition provably immutable, relocation-free static data into `(rodata-str . new-bundle)` for ELF64/Mach-O64/PE-COFF
+# in O(N log N + D log K + P log P); one-shot pass requiring whole-bundle `'ro-split-ok` (field 18) from trusted lowering.
+def xa_obj_split_rodata_bundle(bundle):
+    data_str = xa_obj_elf_payload_str(xa_obj_b_data(bundle))
+    data_sz = al_len(data_str)
+    if ((data_sz <= 0) or
+        (not ((xa_list_len(bundle) > 18) and al_eq(nth(18, bundle), sym("ro-split-ok"))))):
+        return cons("", bundle)
+    else:
+        locals = xa_obj_b_locals(bundle)
+        globals = xa_obj_b_globals(bundle)
+        trelocs = xa_obj_b_trelocs(bundle)
+        drelocs = xa_obj_b_drelocs(bundle)
+        sc = xa_obj_ro_scan_locals(locals, data_sz, {}, {}, {}, None, None, None)
+        if (sc is None):
+            return cons("", bundle)
+        else:
+            gc = xa_obj_ro_scan_globals(globals, data_sz, nth(0, sc), nth(3, sc), nth(4, sc), nth(1, sc))
+            if (gc is None):
+                return cons("", bundle)
+            else:
+                offs0 = xa_obj_elf_sort_ints(nth(1, gc))
+                offs = (cons(0, offs0) if (pairp(offs0) and (head(offs0) > 0)) else offs0)
+                sp_res = xa_obj_ro_build_spans(offs, data_sz, nth(0, gc), nth(2, sc), {}, None)
+                spans = head(sp_res)
+                end_m = tail(sp_res)
+                droffs = xa_obj_ro_drel_offs(drelocs, data_sz, None)
+                sym_off_m = nth(1, sc)
+                p0 = (
+                    sym("bad")
+                    if al_eq(droffs, sym("bad"))
+                    else (
+                        lambda rm, ps:
+                            (
+                                lambda __th_1:
+                                    (
+                                        lambda __th_2:
+                                            (
+                                                lambda __th_3:
+                                                    (
+                                                        lambda __th_4:
+                                                            (
+                                                                lambda __th_5:
+                                                                    xa_obj_ro_pin_one("rt_cli_argc", None, "rt_peer_lock", "rt_semi_size", rm, __th_5)
+                                                            )(xa_obj_ro_pin_one("xa_mut_globals_start", None, "xa_mut_globals_end", None, rm, __th_4))
+                                                    )(xa_obj_ro_pin_one("xa_const_globals_start", None, "xa_const_globals_end", None, rm, __th_3))
+                                            )(xa_obj_ro_pin_one("xa_user_globals_start", None, "xa_user_globals_end", None, rm, __th_2))
+                                    )(xa_obj_ro_pin_one("rt_static_roots_start", "a64_static_roots_start", "rt_static_roots_end", None, rm, __th_1))
+                            )(ps)
+                    )(nth(3, gc), xa_obj_ro_pin_syms(globals, end_m, data_sz, xa_obj_ro_pin_syms(locals, end_m, data_sz, None)))
+                )
+                text_str = ("" if (trelocs is None) else xa_obj_elf_payload_str(xa_obj_b_text(bundle)))
+                r1 = (
+                    sym("bad")
+                    if al_eq(p0, sym("bad"))
+                    else xa_obj_ro_pin_rels(trelocs, True, text_str, sym_off_m, end_m, data_sz, p0, {})
+                )
+                r2 = (
+                    sym("bad")
+                    if al_eq(r1, sym("bad"))
+                    else xa_obj_ro_pin_rels(drelocs, None, "", sym_off_m, end_m, data_sz, head(r1), tail(r1))
+                )
+                if al_eq(r2, sym("bad")):
+                    return cons("", bundle)
+                else:
+                    pins0 = xa_obj_ro_sort_pins(xa_obj_elf_singletons(head(r2), None))
+                    sr = xa_obj_ro_symrun_bounds(spans, None, -1, 0)
+                    pins = (
+                        xa_obj_ro_sort_pins(xa_obj_elf_singletons(cons(sr, head(r2)), None))
+                        if (pairp(sr) and
+                            (not al_truthy(xa_obj_ro_symrun_ok_p(spans, head(sr), tail(sr), droffs, pins0, 0, tail(r2), True))))
+                        else pins0
+                    )
+                    pr = xa_obj_ro_partition(spans, data_str, droffs, pins, 0, tail(r2), 0, 0, None, None, {}, {}, None, nth(2, gc), data_sz)
+                    ro_str = nth(0, pr)
+                    da_str = nth(1, pr)
+                    if al_num_eq(al_len(ro_str), 0):
+                        return cons("", bundle)
+                    else:
+                        da_sz = nth(2, pr)
+                        moved_m = nth(3, pr)
+                        kept_m = nth(4, pr)
+                        kept_ivs = nth(5, pr)
+                        lr = xa_obj_ro_remap_syms(locals, data_sz, da_sz, moved_m, kept_m, {}, None)
+                        gr = xa_obj_ro_remap_syms(globals, data_sz, da_sz, moved_m, kept_m, tail(lr), None)
+                        ro_set = tail(gr)
+                        trels1 = xa_obj_ro_remap_trels(trelocs, ro_set, None)
+                        drels1 = (
+                            None
+                            if (drelocs is None)
+                            else xa_obj_ro_remap_drels(drelocs, kept_ivs, al_len(kept_ivs), ro_set, None)
+                        )
+                        tail0 = xa_obj_bss_drop(bundle, 15)
+                        nb = xa_append_fast(
+                            xa_obj_mk_bundle(xa_obj_b_arch(bundle), xa_obj_b_os(bundle), xa_obj_b_fmt(bundle), xa_obj_b_lib_p(bundle), xa_obj_b_lib_pfx(bundle), xa_obj_b_minos(bundle), xa_obj_b_sdk(bundle), xa_obj_b_text(bundle), da_str, xa_obj_b_bss(bundle), trels1, drels1, head(lr), head(gr), xa_obj_b_exts(bundle)),
+                            (
+                                cons(
+                                    head(tail0),
+                                    (
+                                        cons(head(tail(tail0)), ([head(tail(tail(tail0)))] if pairp(tail(tail(tail0))) else None))
+                                        if pairp(tail(tail0))
+                                        else None
+                                    )
+                                )
+                                if pairp(tail0)
+                                else None
+                            )
+                        )
+                        return cons(ro_str, nb)
+
 # Build `.shstrtab` bytes and section-name offset table for executable section `text-sec-name` (default `".text"`).
 # local
-def xa_obj_elf_build_shstr(text_sec_name, leaf_p):
+def xa_obj_elf_build_shstr(text_sec_name, ro_p, leaf_p):
     rt_name = (".rela" + text_sec_name)
     o_text = 1
     o_data = al_wrap((o_text + al_wrap((al_len(text_sec_name) + 1))))
@@ -873,7 +1807,9 @@ def xa_obj_elf_build_shstr(text_sec_name, leaf_p):
     o_str = al_wrap((o_sym + 8))
     o_shstr = al_wrap((o_str + 8))
     o_gnu = al_wrap((o_shstr + 10))
-    shstr_rev = (
+    o_ro = al_wrap((o_gnu + 16))
+    o_leaf = (al_wrap((o_ro + 8)) if al_truthy(ro_p) else o_ro)
+    r0 = (
         lambda __th_1:
             (
                 lambda __th_2:
@@ -901,9 +1837,10 @@ def xa_obj_elf_build_shstr(text_sec_name, leaf_p):
                     )(xa_obj_elf_push_cstr(".data", __th_2))
             )(xa_obj_elf_push_cstr(text_sec_name, __th_1))
     )([0])
-    o_leaf = al_wrap((o_gnu + 16))
-    shstr_str = xa_obj_elf_blist_str_loop(reverse((xa_obj_elf_push_cstr(".note.alien.leaf", shstr_rev) if al_truthy(leaf_p) else shstr_rev)), None, 0, None)
-    return [shstr_str, o_text, o_data, o_bss, o_rt, o_rd, o_sym, o_str, o_shstr, o_gnu, o_leaf]
+    r1 = (xa_obj_elf_push_cstr(".rodata", r0) if al_truthy(ro_p) else r0)
+    r2 = (xa_obj_elf_push_cstr(".note.alien.leaf", r1) if al_truthy(leaf_p) else r1)
+    shstr_str = xa_obj_elf_blist_str_loop(reverse(r2), None, 0, None)
+    return [shstr_str, o_text, o_data, o_bss, o_rt, o_rd, o_sym, o_str, o_shstr, o_gnu, o_leaf, o_ro]
 
 # Extract optional tail metadata slot `(text-sec-name text-align explicit-sizes-map)` from `bundle`, defaulting to `(".text" 64 nil)`.
 # local
@@ -915,19 +1852,23 @@ def xa_obj_elf_tail_meta(bundle):
     szm = (nth(2, m) if (pairp(m) and pairp(tail(m)) and pairp(tail(tail(m)))) else None)
     return [sec, al, szm]
 
-# Map ELF64 section index (1, 2, 3) back to its logical section name for mismatch diagnostics.
+# Map ELF64 section index (1, 2, 3, 4) back to its logical section name for mismatch diagnostics.
 # local
 def xa_obj_elf_shndx_name(shndx):
     if al_num_eq(shndx, 1):
         return "text"
     elif al_num_eq(shndx, 2):
         return "data"
-    else:
+    elif al_num_eq(shndx, 3):
         return "bss"
+    elif al_num_eq(shndx, 4):
+        return "rodata"
+    else:
+        return str(shndx)
 
 # Single-pass local symbol indexer: validates bounds, stores `name -> (shndx . off)` in `m`, and collects code-entry func offsets.
 # local
-def xa_obj_elf_index_locals_fast(defs, text_sz, data_sz, bss_sz, m, foffs):
+def xa_obj_elf_index_locals_fast(defs, text_sz, data_sz, bss_sz, ro_sz, m, foffs):
     if (defs is None):
         return cons(m, foffs)
     else:
@@ -941,9 +1882,11 @@ def xa_obj_elf_index_locals_fast(defs, text_sz, data_sz, bss_sz, m, foffs):
         sz = head(r3)
         kind = head(tail(r3))
         shndx = xa_obj_elf_sec_shndx(sec)
-        lim = (text_sz if al_num_eq(shndx, 1) else (data_sz if al_num_eq(shndx, 2) else bss_sz))
+        lim = (text_sz if al_num_eq(shndx, 1) else (data_sz if al_num_eq(shndx, 2) else (bss_sz if al_num_eq(shndx, 3) else ro_sz)))
         if (xa_obj_sym_name_valid_p(nm) is None):
             raise RuntimeError("xa-obj-elf-emit: local symbol name must be non-empty and contain no NUL bytes")
+        elif (al_num_eq(shndx, 4) and (ro_sz <= 0)):
+            raise RuntimeError(("xa-obj-elf-emit: rodata symbol without .rodata payload: " + nm))
         elif ((off < 0) or (off > lim) or (sz < 0) or ((off + sz) > lim)):
             raise RuntimeError(("xa-obj-elf-emit: local symbol out of section bounds: " + nm))
         else:
@@ -954,11 +1897,11 @@ def xa_obj_elf_index_locals_fast(defs, text_sz, data_sz, bss_sz, m, foffs):
                     (not ((al_len(nm) >= 1) and al_num_eq(al_at(nm, 0), 46))))
                 else foffs
             )
-            return xa_obj_elf_index_locals_fast(tail(defs), text_sz, data_sz, bss_sz, map_put(m, nm, cons(shndx, off)), foffs1)
+            return xa_obj_elf_index_locals_fast(tail(defs), text_sz, data_sz, bss_sz, ro_sz, map_put(m, nm, cons(shndx, off)), foffs1)
 
 # Single-pass global symbol validator: checks duplicates/bounds and collects code-entry func offsets into `foffs`.
 # local
-def xa_obj_elf_check_globals_fast(defs, text_sz, data_sz, bss_sz, seen, foffs):
+def xa_obj_elf_check_globals_fast(defs, text_sz, data_sz, bss_sz, ro_sz, seen, foffs):
     if (defs is None):
         return cons(seen, foffs)
     else:
@@ -972,11 +1915,13 @@ def xa_obj_elf_check_globals_fast(defs, text_sz, data_sz, bss_sz, seen, foffs):
         sz = head(r3)
         kind = head(tail(r3))
         shndx = xa_obj_elf_sec_shndx(sec)
-        lim = (text_sz if al_num_eq(shndx, 1) else (data_sz if al_num_eq(shndx, 2) else bss_sz))
+        lim = (text_sz if al_num_eq(shndx, 1) else (data_sz if al_num_eq(shndx, 2) else (bss_sz if al_num_eq(shndx, 3) else ro_sz)))
         if (xa_obj_sym_name_valid_p(nm) is None):
             raise RuntimeError("xa-obj-elf-emit: global symbol name must be non-empty and contain no NUL bytes")
         elif (nm in seen):
             raise RuntimeError(("xa-obj-elf-emit: duplicate global symbol: " + nm))
+        elif (al_num_eq(shndx, 4) and (ro_sz <= 0)):
+            raise RuntimeError(("xa-obj-elf-emit: rodata global symbol without .rodata payload: " + nm))
         elif ((off < 0) or (off > lim) or (sz < 0) or ((off + sz) > lim)):
             raise RuntimeError(("xa-obj-elf-emit: global symbol out of section bounds: " + nm))
         else:
@@ -987,7 +1932,7 @@ def xa_obj_elf_check_globals_fast(defs, text_sz, data_sz, bss_sz, seen, foffs):
                     (not ((al_len(nm) >= 1) and al_num_eq(al_at(nm, 0), 46))))
                 else foffs
             )
-            return xa_obj_elf_check_globals_fast(tail(defs), text_sz, data_sz, bss_sz, map_put(seen, nm, True), foffs1)
+            return xa_obj_elf_check_globals_fast(tail(defs), text_sz, data_sz, bss_sz, ro_sz, map_put(seen, nm, True), foffs1)
 
 # Fused single-pass defined-symbol emitter: optionally filters locals, sizes zero-size entry funcs (honoring explicit-sz-m),
 # interns names into `.strtab`, and packs 24-byte `Elf64_Sym` chunks without intermediate list or state-tuple allocations.
@@ -1195,7 +2140,12 @@ def xa_obj_elf_emit_drelocs_fast(drelocs, rtype_s, data_sz, local_m, ext_idx_m, 
 # Emit a standard ELF64 relocatable object (ET_REL) as one flat byte string from an ObjBundle (x86-64 or AArch64).
 # Sections, relocations, symbols, and strings stream into bounded string blocks to avoid per-byte cons OOM on large objects.
 def xa_obj_elf_emit(bundle0):
-    bundle = xa_obj_prune_bss_bundle(bundle0)
+    rsp = xa_obj_split_rodata_bundle(xa_obj_prune_bss_bundle(bundle0))
+    ro_str = head(rsp)
+    ro_sz = al_len(ro_str)
+    has_ro = al_bool((ro_sz > 0))
+    ro_d = (1 if al_truthy(has_ro) else 0)
+    bundle = tail(rsp)
     tmeta = xa_obj_elf_tail_meta(bundle)
     text_sec_name = nth(0, tmeta)
     text_align = nth(1, tmeta)
@@ -1218,20 +2168,24 @@ def xa_obj_elf_emit(bundle0):
     data_sz = al_len(data_str)
     _ = (
         raise_err("xa-obj-elf-emit: section size exceeds small-PIC 2 GiB limit")
-        if ((bss_sz < 0) or (text_sz > 2147483647) or (data_sz > 2147483647) or (bss_sz > 2147483647))
+        if ((bss_sz < 0) or
+            (text_sz > 2147483647) or
+            (data_sz > 2147483647) or
+            (ro_sz > 2147483647) or
+            (bss_sz > 2147483647))
         else True
     )
     ext_syms = xa_obj_elf_sort_unique_strs(raw_exts, None)
-    gpair = xa_obj_elf_check_globals_fast(global_defs, text_sz, data_sz, bss_sz, {}, None)
+    gpair = xa_obj_elf_check_globals_fast(global_defs, text_sz, data_sz, bss_sz, ro_sz, {}, None)
     gseen = head(gpair)
-    lpair = xa_obj_elf_index_locals_fast(local_defs, text_sz, data_sz, bss_sz, {}, tail(gpair))
+    lpair = xa_obj_elf_index_locals_fast(local_defs, text_sz, data_sz, bss_sz, ro_sz, {}, tail(gpair))
     local_m = head(lpair)
     __2 = xa_obj_elf_check_exts(ext_syms, gseen)
     nxt = xa_obj_elf_next_map(xa_obj_elf_sort_ints(tail(lpair)), text_sz, {})
     nul = bytes_byte(0)
     z8 = bytes_u64(0)
     z4 = bytes_u32(0)
-    sym0_blk = [
+    sym0_base = [
         z8,
         z8,
         bytes_u32(196611),
@@ -1249,8 +2203,14 @@ def xa_obj_elf_emit(bundle0):
         z4,
         z4
     ]
-    loc_r = xa_obj_elf_emit_syms_fast(local_defs, 0, gseen, nxt, explicit_sz_m, True, {}, 1, [nul], 1, None, sym0_blk, 4, None, 0, nul)
-    first_global = al_wrap((4 + head(loc_r)))
+    sym0_blk = (
+        cons(z8, cons(z8, cons(bytes_u32(262147), cons(z4, sym0_base))))
+        if al_truthy(has_ro)
+        else sym0_base
+    )
+    head_n = al_wrap((4 + ro_d))
+    loc_r = xa_obj_elf_emit_syms_fast(local_defs, 0, gseen, nxt, explicit_sz_m, True, {}, 1, [nul], 1, None, sym0_blk, head_n, None, 0, nul)
+    first_global = al_wrap((head_n + head(loc_r)))
     glob_r = xa_obj_elf_emit_syms_fast(global_defs, 1, gseen, nxt, explicit_sz_m, None, nth(1, loc_r), nth(2, loc_r), nth(3, loc_r), nth(4, loc_r), nth(5, loc_r), nth(6, loc_r), nth(7, loc_r), nth(8, loc_r), 0, nul)
     ext_start = al_wrap((first_global + head(glob_r)))
     ext_r = xa_obj_elf_emit_exts_fast(ext_syms, ext_start, {}, nth(1, glob_r), nth(2, glob_r), nth(3, glob_r), nth(4, glob_r), nth(5, glob_r), nth(6, glob_r), nth(7, glob_r), nth(8, glob_r), nul)
@@ -1268,7 +2228,7 @@ def xa_obj_elf_emit(bundle0):
     rt_sz = al_len(rt_str)
     rd_sz = al_len(rd_str)
     leaf_note = (lambda m: (None if (m is None) else xa_obj_leaf_elf_note(m)))(xa_obj_b_leaf_meta(bundle))
-    shs = xa_obj_elf_build_shstr(text_sec_name, al_bool((not (leaf_note is None))))
+    shs = xa_obj_elf_build_shstr(text_sec_name, has_ro, al_bool((not (leaf_note is None))))
     shstr_str = nth(0, shs)
     shstr_sz = al_len(shstr_str)
     _uchk = (
@@ -1288,9 +2248,12 @@ def xa_obj_elf_emit(bundle0):
     data_off = xa_obj_elf_align(al_wrap((text_off + text_sz)), 16)
     pad_text = al_wrap((data_off - al_wrap((text_off + text_sz))))
     after_data = al_wrap((data_off + data_sz))
-    bss_off = xa_obj_elf_align(after_data, 16)
-    rt_off = xa_obj_elf_align(after_data, 8)
-    pad_rt = al_wrap((rt_off - after_data))
+    ro_off = (xa_obj_elf_align(after_data, 16) if al_truthy(has_ro) else after_data)
+    pad_ro = al_wrap((ro_off - after_data))
+    after_ro = al_wrap((ro_off + ro_sz))
+    bss_off = xa_obj_elf_align(after_ro, 16)
+    rt_off = xa_obj_elf_align(after_ro, 8)
+    pad_rt = al_wrap((rt_off - after_ro))
     rd_off = al_wrap((rt_off + rt_sz))
     sym_off = al_wrap((rd_off + rd_sz))
     str_off = al_wrap((sym_off + sym_sz))
@@ -1300,7 +2263,29 @@ def xa_obj_elf_emit(bundle0):
     leaf_end = (gnustack_off if (leaf_note is None) else al_wrap((leaf_off + al_len(leaf_note))))
     shdr_off = xa_obj_elf_align(leaf_end, 8)
     pad_shdr = al_wrap((shdr_off - leaf_end))
-    ehdr_str = xa_obj_elf_blist_str_loop(reverse(xa_obj_elf_push_ehdr(e_machine, shdr_off, (10 if (leaf_note is None) else 11), 8, None)), None, 0, None)
+    sh_sym = al_wrap((6 + ro_d))
+    sh_str = al_wrap((7 + ro_d))
+    sh_shstr = al_wrap((8 + ro_d))
+    shnum = al_wrap((al_wrap((10 + ro_d)) + (0 if (leaf_note is None) else 1)))
+    ehdr_str = xa_obj_elf_blist_str_loop(reverse(xa_obj_elf_push_ehdr(e_machine, shdr_off, shnum, sh_shstr, None)), None, 0, None)
+    sh0 = (
+        lambda __th_1:
+            (
+                lambda __th_2:
+                    (
+                        lambda __th_3:
+                            (
+                                lambda __th_4:
+                                    xa_obj_elf_push_shdr(nth(3, shs), 8, 3, 0, bss_off, bss_sz, 0, 0, 16, 0, __th_4)
+                            )(xa_obj_elf_push_shdr(nth(2, shs), 1, 3, 0, data_off, data_sz, 0, 0, 16, 0, __th_3))
+                    )(xa_obj_elf_push_shdr(nth(1, shs), 1, 6, 0, text_off, text_sz, 0, 0, text_align, 0, __th_2))
+            )(xa_obj_elf_push_shdr(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, __th_1))
+    )(None)
+    sh1 = (
+        xa_obj_elf_push_shdr(nth(11, shs), 1, 2, 0, ro_off, ro_sz, 0, 0, 16, 0, sh0)
+        if al_truthy(has_ro)
+        else sh0
+    )
     shdr_rev = (
         lambda __th_1:
             (
@@ -1315,26 +2300,14 @@ def xa_obj_elf_emit(bundle0):
                                                 lambda __th_6:
                                                     (
                                                         lambda __th_7:
-                                                            (
-                                                                lambda __th_8:
-                                                                    (
-                                                                        lambda __th_9:
-                                                                            (
-                                                                                lambda __th_10:
-                                                                                    (
-                                                                                        lambda __th_11:
-                                                                                            xa_be_leaf_elf_note_shdr(leaf_note, nth(10, shs), leaf_off, __th_11)
-                                                                                    )(xa_obj_elf_push_shdr(nth(9, shs), 1, 0, 0, gnustack_off, 0, 0, 0, 1, 0, __th_10))
-                                                                            )(xa_obj_elf_push_shdr(nth(8, shs), 3, 0, 0, shstr_off, shstr_sz, 0, 0, 1, 0, __th_9))
-                                                                    )(xa_obj_elf_push_shdr(nth(7, shs), 3, 0, 0, str_off, str_sz, 0, 0, 1, 0, __th_8))
-                                                            )(xa_obj_elf_push_shdr(nth(6, shs), 2, 0, 0, sym_off, sym_sz, 7, first_global, 8, 24, __th_7))
-                                                    )(xa_obj_elf_push_shdr(nth(5, shs), 4, 64, 0, rd_off, rd_sz, 6, 2, 8, 24, __th_6))
-                                            )(xa_obj_elf_push_shdr(nth(4, shs), 4, 64, 0, rt_off, rt_sz, 6, 1, 8, 24, __th_5))
-                                    )(xa_obj_elf_push_shdr(nth(3, shs), 8, 3, 0, bss_off, bss_sz, 0, 0, 16, 0, __th_4))
-                            )(xa_obj_elf_push_shdr(nth(2, shs), 1, 3, 0, data_off, data_sz, 0, 0, 16, 0, __th_3))
-                    )(xa_obj_elf_push_shdr(nth(1, shs), 1, 6, 0, text_off, text_sz, 0, 0, text_align, 0, __th_2))
-            )(xa_obj_elf_push_shdr(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, __th_1))
-    )(None)
+                                                            xa_be_leaf_elf_note_shdr(leaf_note, nth(10, shs), leaf_off, __th_7)
+                                                    )(xa_obj_elf_push_shdr(nth(9, shs), 1, 0, 0, gnustack_off, 0, 0, 0, 1, 0, __th_6))
+                                            )(xa_obj_elf_push_shdr(nth(8, shs), 3, 0, 0, shstr_off, shstr_sz, 0, 0, 1, 0, __th_5))
+                                    )(xa_obj_elf_push_shdr(nth(7, shs), 3, 0, 0, str_off, str_sz, 0, 0, 1, 0, __th_4))
+                            )(xa_obj_elf_push_shdr(nth(6, shs), 2, 0, 0, sym_off, sym_sz, sh_str, first_global, 8, 24, __th_3))
+                    )(xa_obj_elf_push_shdr(nth(5, shs), 4, 64, 0, rd_off, rd_sz, sh_sym, 2, 8, 24, __th_2))
+            )(xa_obj_elf_push_shdr(nth(4, shs), 4, 64, 0, rt_off, rt_sz, sh_sym, 1, 8, 24, __th_1))
+    )(sh1)
     shdr_str = xa_obj_elf_blist_str_loop(reverse(shdr_rev), None, 0, None)
     return bytes_concat(
         [
@@ -1343,6 +2316,8 @@ def xa_obj_elf_emit(bundle0):
             text_str,
             xa_obj_elf_zeros_str(pad_text),
             data_str,
+            xa_obj_elf_zeros_str(pad_ro),
+            ro_str,
             xa_obj_elf_zeros_str(pad_rt),
             rt_str,
             rd_str,

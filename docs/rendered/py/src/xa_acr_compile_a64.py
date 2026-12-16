@@ -1382,7 +1382,7 @@ def xa_acr_compile_a64_obj_td_fpc(forms, td, o2_p, preempt_p, lib_p, lib_pfx, nu
                 cons(sym("sdk"), None),
                 cons(sym("bss-lbls"), tail(tail(rt_split)))
             ]
-            bundle = xa_be_a64_emit_obj_bundle(code_all, data_all, head(tail(rt_split)), gdefs, None, td1, opts)
+            bundle = xa_obj_mark_ro_ok(xa_be_a64_emit_obj_bundle(code_all, data_all, head(tail(rt_split)), gdefs, None, td1, opts))
             acr_exts = xa_air_rt_pal_ext_names_loop(opt_rforms0, ["madvise", "_exit"])
             _xchk = xa_obj_check_exts(
                 xa_obj_b_exts(bundle),

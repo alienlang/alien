@@ -55,27 +55,33 @@ pub fn xa_macho_default_minos(os: Val) -> Val {
     }
 }
 
-/// Map an ObjBundle section symbol (text, data, bss) to its 1-based Mach-O section ordinal.
-pub fn xa_macho_sec_ord(sec: Val) -> Val {
+/// Map an ObjBundle section symbol (text, rodata, data, bss) to its 1-based Mach-O section ordinal.
+pub fn xa_macho_sec_ord(sec: Val, has_ro: Val) -> Val {
     if al_eq(sec, sym("text")) {
         1
-    } else if al_eq(sec, sym("data")) {
+    } else if (al_eq(sec, sym("rodata")) && al_truthy(&(has_ro))) {
         2
+    } else if al_eq(sec, sym("data")) {
+        if al_truthy(&(has_ro)) {
+            3
+        } else {
+            2
+        }
     } else if al_eq(sec, sym("bss")) {
-        3
+        if al_truthy(&(has_ro)) {
+            4
+        } else {
+            3
+        }
     } else {
         panic!("{}", concat("xa-obj-macho-emit: invalid section: ", sec.to_string()));
     }
 }
 
 /// Return the segment-relative virtual address base of a 1-based Mach-O section ordinal.
-pub fn xa_macho_sec_base(ord: Val, data_addr: Val, bss_addr: Val) -> Val {
-    if (ord == 1) {
-        0
-    } else if (ord == 2) {
-        data_addr
-    } else if (ord == 3) {
-        bss_addr
+pub fn xa_macho_sec_base(ord: Val, sec_addrs: Val) -> Val {
+    if ((ord >= 1) && (ord <= sec_addrs.len())) {
+        al_at(sec_addrs, al_wrap((ord - 1)))
     } else {
         panic!("{}", concat("xa-obj-macho-emit: invalid section ordinal: ", ord.to_string()));
     }
@@ -782,23 +788,23 @@ pub fn xa_macho_analyze_text(text_str: Val, text_sz: Val, locals: Val, globals: 
     }
 }
 
-/// Encode a (section-ordinal, section-offset) pair into a unique non-negative integer key.
+/// Encode a (section-ordinal, section-offset) pair into a unique non-negative integer key (3 bits for ord 1..4).
 pub fn xa_macho_pos_key(ord: Val, off: Val) -> Val {
-    al_wrap((al_wrap((off << 2)) + ord))
+    al_wrap((al_wrap((off << 3)) + ord))
 }
 
 /// Scan symbol definitions to record which sections have symbols, whether offset 0 is defined, and global positions.
-pub fn xa_macho_scan_sym_defs(defs: Val, is_glob: Val, gpos: Val, has_sym: Val, has_zero: Val) -> Val {
+pub fn xa_macho_scan_sym_defs(defs: Val, is_glob: Val, has_ro: Val, gpos: Val, has_sym: Val, has_zero: Val) -> Val {
     if defs.is_none() {
         vec![gpos, has_sym, has_zero]
     } else {
         let d = head(defs);
-        let ord = xa_macho_sec_ord(xa_obj_sym_sec(d));
+        let ord = xa_macho_sec_ord(xa_obj_sym_sec(d), has_ro);
         let off = xa_obj_sym_off(d);
         let gpos1 = (if al_truthy(&(is_glob)) { map_put(gpos, xa_macho_pos_key(ord, off), true) } else { gpos });
         let hs1 = map_put(has_sym, ord, true);
         let hz1 = (if (off == 0) { map_put(has_zero, ord, true) } else { has_zero });
-        xa_macho_scan_sym_defs(tail(defs), is_glob, gpos1, hs1, hz1)
+        xa_macho_scan_sym_defs(tail(defs), is_glob, has_ro, gpos1, hs1, hz1)
     }
 }
 
@@ -816,37 +822,31 @@ pub fn xa_macho_atom_root_p(ord: Val, off: Val, roots_vec: Val, text_sz: Val) ->
 }
 
 /// Synthesize offset-0 local anchor symbols for non-empty sections that have symbols only at off > 0.
-pub fn xa_macho_add_anchors(ord: Val, idx: Val, data_addr: Val, bss_addr: Val, sec_szs: Val, has_sym: Val, has_zero: Val, need_b26: Val, prim_used: Val, off_sym: Val, syms_acc: Val) -> Val {
-    if (ord > 3) {
+pub fn xa_macho_add_anchors(ord: Val, idx: Val, sec_addrs: Val, sec_szs: Val, has_sym: Val, has_zero: Val, need_b26: Val, prim_used: Val, off_sym: Val, syms_acc: Val) -> Val {
+    if (ord > sec_szs.len()) {
         vec![idx, prim_used, off_sym, syms_acc]
     } else {
         let sz = xa_macho_sec_size(ord, sec_szs);
         if ((sz > 0) && has_sym.contains_key(ord) && (!has_zero.contains_key(ord))) {
-            let val = xa_macho_sec_base(ord, data_addr, bss_addr);
+            let val = xa_macho_sec_base(ord, sec_addrs);
             let mname = concat("l_xa_", idx.to_string());
             let pk = xa_macho_pos_key(ord, 0);
             let os1 = (if (al_truthy(&(need_b26)) && (ord == 1)) { map_put(off_sym, 0, idx) } else { off_sym });
-            xa_macho_add_anchors(al_wrap((ord + 1)), al_wrap((idx + 1)), data_addr, bss_addr, sec_szs, has_sym, has_zero, need_b26, map_put(prim_used, pk, true), os1, cons(vec![mname, 14, ord, 0, val], syms_acc))
+            xa_macho_add_anchors(al_wrap((ord + 1)), al_wrap((idx + 1)), sec_addrs, sec_szs, has_sym, has_zero, need_b26, map_put(prim_used, pk, true), os1, cons(vec![mname, 14, ord, 0, val], syms_acc))
         } else {
-            xa_macho_add_anchors(al_wrap((ord + 1)), idx, data_addr, bss_addr, sec_szs, has_sym, has_zero, need_b26, prim_used, off_sym, syms_acc)
+            xa_macho_add_anchors(al_wrap((ord + 1)), idx, sec_addrs, sec_szs, has_sym, has_zero, need_b26, prim_used, off_sym, syms_acc)
         }
     }
 }
 
-/// Return the byte size of the Mach-O section identified by ordinal (1=.text, 2=.data, 3=.bss).
+/// Return the byte size of the Mach-O section identified by 1-based ordinal.
 pub fn xa_macho_sec_size(ord: Val, sec_szs: Val) -> Val {
-    if (ord == 1) {
-        nth(0, sec_szs)
-    } else if (ord == 2) {
-        nth(1, sec_szs)
-    } else {
-        nth(2, sec_szs)
-    }
+    al_at(sec_szs, al_wrap((ord - 1)))
 }
 
 /// Build local N_SECT symbol entries, name -> (sym-idx sec-ord off) map, and text offset -> sym-idx map,
 /// marking non-root or shadowed local symbols with N_ALT_ENTRY (0x0200) for MH_SUBSECTIONS_VIA_SYMBOLS safety.
-pub fn xa_macho_build_locals(locals: Val, idx: Val, data_addr: Val, bss_addr: Val, sec_szs: Val, roots_vec: Val, need_b26: Val, gpos: Val, prim_used: Val, off_sym: Val, loc_map: Val, syms_acc: Val) -> Val {
+pub fn xa_macho_build_locals(locals: Val, idx: Val, has_ro: Val, sec_addrs: Val, sec_szs: Val, roots_vec: Val, need_b26: Val, gpos: Val, prim_used: Val, off_sym: Val, loc_map: Val, syms_acc: Val) -> Val {
     if locals.is_none() {
         vec![idx, loc_map, prim_used, off_sym, reverse(syms_acc)]
     } else {
@@ -854,12 +854,12 @@ pub fn xa_macho_build_locals(locals: Val, idx: Val, data_addr: Val, bss_addr: Va
         let nm = xa_obj_sym_name(d);
         let sec = xa_obj_sym_sec(d);
         let off = xa_obj_sym_off(d);
-        let ord = xa_macho_sec_ord(sec);
+        let ord = xa_macho_sec_ord(sec, has_ro);
         let sec_sz = xa_macho_sec_size(ord, sec_szs);
-        let val = al_wrap((xa_macho_sec_base(ord, data_addr, bss_addr) + off));
+        let val = al_wrap((xa_macho_sec_base(ord, sec_addrs) + off));
         let mname = concat("l_xa_", idx.to_string());
         let pk = xa_macho_pos_key(ord, off);
-        let is_prim = if al_truthy(&(xa_macho_atom_root_p(ord, off, roots_vec, nth(0, sec_szs)))) {
+        let is_prim = if al_truthy(&(xa_macho_atom_root_p(ord, off, roots_vec, al_at(sec_szs, 0)))) {
             ((!gpos.contains_key(pk)) && (!prim_used.contains_key(pk)))
         } else {
             None
@@ -876,14 +876,14 @@ pub fn xa_macho_build_locals(locals: Val, idx: Val, data_addr: Val, bss_addr: Va
         } else if loc_map.contains_key(nm) {
             panic!("{}", concat("xa-obj-macho-emit: duplicate local symbol: ", nm.to_string()));
         } else {
-            xa_macho_build_locals(tail(locals), al_wrap((idx + 1)), data_addr, bss_addr, sec_szs, roots_vec, need_b26, gpos, pu1, os1, map_put(loc_map, nm, vec![idx, ord, off]), cons(vec![mname, 14, ord, ndesc, val], syms_acc))
+            xa_macho_build_locals(tail(locals), al_wrap((idx + 1)), has_ro, sec_addrs, sec_szs, roots_vec, need_b26, gpos, pu1, os1, map_put(loc_map, nm, vec![idx, ord, off]), cons(vec![mname, 14, ord, ndesc, val], syms_acc))
         }
     }
 }
 
 /// Build external defined N_SECT|N_EXT symbol entries (with leading '_') and reject duplicate global symbols,
 /// marking non-root or duplicate-offset global symbols with N_ALT_ENTRY (0x0200).
-pub fn xa_macho_build_globals(globals: Val, idx: Val, data_addr: Val, bss_addr: Val, sec_szs: Val, roots_vec: Val, need_b26: Val, prim_used: Val, off_sym: Val, glob_seen: Val, syms_acc: Val) -> Val {
+pub fn xa_macho_build_globals(globals: Val, idx: Val, has_ro: Val, sec_addrs: Val, sec_szs: Val, roots_vec: Val, need_b26: Val, prim_used: Val, off_sym: Val, glob_seen: Val, syms_acc: Val) -> Val {
     if globals.is_none() {
         vec![idx, glob_seen, off_sym, reverse(syms_acc)]
     } else {
@@ -891,12 +891,12 @@ pub fn xa_macho_build_globals(globals: Val, idx: Val, data_addr: Val, bss_addr: 
         let nm = xa_obj_sym_name(d);
         let sec = xa_obj_sym_sec(d);
         let off = xa_obj_sym_off(d);
-        let ord = xa_macho_sec_ord(sec);
+        let ord = xa_macho_sec_ord(sec, has_ro);
         let sec_sz = xa_macho_sec_size(ord, sec_szs);
-        let val = al_wrap((xa_macho_sec_base(ord, data_addr, bss_addr) + off));
+        let val = al_wrap((xa_macho_sec_base(ord, sec_addrs) + off));
         let mname = concat("_", nm);
         let pk = xa_macho_pos_key(ord, off);
-        let is_prim = if al_truthy(&(xa_macho_atom_root_p(ord, off, roots_vec, nth(0, sec_szs)))) {
+        let is_prim = if al_truthy(&(xa_macho_atom_root_p(ord, off, roots_vec, al_at(sec_szs, 0)))) {
             (!prim_used.contains_key(pk))
         } else {
             None
@@ -915,7 +915,7 @@ pub fn xa_macho_build_globals(globals: Val, idx: Val, data_addr: Val, bss_addr: 
         } else if glob_seen.contains_key(nm) {
             panic!("{}", concat("xa-obj-macho-emit: duplicate global symbol: ", nm.to_string()));
         } else {
-            xa_macho_build_globals(tail(globals), al_wrap((idx + 1)), data_addr, bss_addr, sec_szs, roots_vec, need_b26, pu1, os1, map_put(glob_seen, nm, idx), cons(vec![mname, 15, ord, ndesc, val], syms_acc))
+            xa_macho_build_globals(tail(globals), al_wrap((idx + 1)), has_ro, sec_addrs, sec_szs, roots_vec, need_b26, pu1, os1, map_put(glob_seen, nm, idx), cons(vec![mname, 15, ord, ndesc, val], syms_acc))
         }
     }
 }
@@ -954,7 +954,7 @@ pub fn xa_macho_chk_addend24(addend: Val, sym_name: Val) -> Val {
 }
 
 /// Resolve a relocation target (sym-kind, sym-name) to (sym-idx . base-off), failing closed if missing.
-pub fn xa_macho_resolve_target(skind: Val, sname: Val, loc_map: Val, ext_map: Val) -> Val {
+pub fn xa_macho_resolve_target(skind: Val, sname: Val, has_ro: Val, loc_map: Val, ext_map: Val) -> Val {
     if al_eq(skind, sym("ext")) {
         let eidx = ext_map.get(sname);
         if eidx.is_none() {
@@ -962,12 +962,15 @@ pub fn xa_macho_resolve_target(skind: Val, sname: Val, loc_map: Val, ext_map: Va
         } else {
             cons(eidx, 0)
         }
-    } else if (al_eq(skind, sym("text")) || al_eq(skind, sym("data")) || al_eq(skind, sym("bss"))) {
+    } else if (al_eq(skind, sym("text")) ||
+        al_eq(skind, sym("rodata")) ||
+        al_eq(skind, sym("data")) ||
+        al_eq(skind, sym("bss"))) {
         let linfo = loc_map.get(sname);
         if linfo.is_none() {
             panic!("{}", concat("xa-obj-macho-emit: internal reloc target missing from local-defs: ", sname.to_string()));
         } else {
-            let want_ord = xa_macho_sec_ord(skind);
+            let want_ord = xa_macho_sec_ord(skind, has_ro);
             if (!(nth(1, linfo) == want_ord)) {
                 panic!("{}", concat("xa-obj-macho-emit: local symbol section mismatch for ", sname.to_string()));
             } else {
@@ -980,7 +983,7 @@ pub fn xa_macho_resolve_target(skind: Val, sname: Val, loc_map: Val, ext_map: Va
 }
 
 /// Encode all .text relocations into Mach-O relocation_info pairs, validating ranges and alignments.
-pub fn xa_macho_encode_trelocs(trelocs: Val, text_sz: Val, loc_map: Val, ext_map: Val, acc: Val) -> Val {
+pub fn xa_macho_encode_trelocs(trelocs: Val, text_sz: Val, has_ro: Val, loc_map: Val, ext_map: Val, acc: Val) -> Val {
     if trelocs.is_none() {
         xa_macho_sort_relocs_desc(reverse(acc))
     } else {
@@ -993,7 +996,7 @@ pub fn xa_macho_encode_trelocs(trelocs: Val, text_sz: Val, loc_map: Val, ext_map
         if ((off < 0) || ((off + 4) > text_sz) || (!((off & 3) == 0))) {
             panic!("{}", concat("xa-obj-macho-emit: invalid .text reloc offset ", off.to_string(), " for ", sname.to_string()));
         } else {
-            let tgt = xa_macho_resolve_target(skind, sname, loc_map, ext_map);
+            let tgt = xa_macho_resolve_target(skind, sname, has_ro, loc_map, ext_map);
             let sidx = head(tgt);
             let base_off = tail(tgt);
             if (al_eq(kind, sym("a64-call26")) || al_eq(kind, sym("a64-jump26"))) {
@@ -1001,7 +1004,7 @@ pub fn xa_macho_encode_trelocs(trelocs: Val, text_sz: Val, loc_map: Val, ext_map
                     panic!("{}", concat("xa-obj-macho-emit: non-zero addend on branch26 for ", sname.to_string()));
                 } else {
                     let w1 = xa_macho_reloc_word1(sidx, 1, 2, 1, 2);
-                    xa_macho_encode_trelocs(tail(trelocs), text_sz, loc_map, ext_map, cons(cons(off, w1), acc))
+                    xa_macho_encode_trelocs(tail(trelocs), text_sz, has_ro, loc_map, ext_map, cons(cons(off, w1), acc))
                 }
             } else if al_eq(kind, sym("a64-adrp")) {
                 let w_pg = xa_macho_reloc_word1(sidx, 1, 2, 1, 3);
@@ -1013,7 +1016,7 @@ pub fn xa_macho_encode_trelocs(trelocs: Val, text_sz: Val, loc_map: Val, ext_map
                         cons(cons(off, xa_macho_reloc_word1(a24, 0, 2, 0, 10)), acc)
                     }
                 };
-                xa_macho_encode_trelocs(tail(trelocs), text_sz, loc_map, ext_map, cons(cons(off, w_pg), acc1))
+                xa_macho_encode_trelocs(tail(trelocs), text_sz, has_ro, loc_map, ext_map, cons(cons(off, w_pg), acc1))
             } else if (al_eq(kind, sym("a64-add-lo12")) ||
                 al_eq(kind, sym("a64-ldst64-lo12")) ||
                 al_eq(kind, sym("a64-ldst32-lo12")) ||
@@ -1042,7 +1045,7 @@ pub fn xa_macho_encode_trelocs(trelocs: Val, text_sz: Val, loc_map: Val, ext_map
                         cons(cons(off, xa_macho_reloc_word1(a24, 0, 2, 0, 10)), acc)
                     }
                 };
-                xa_macho_encode_trelocs(tail(trelocs), text_sz, loc_map, ext_map, cons(cons(off, w_lo), acc1))
+                xa_macho_encode_trelocs(tail(trelocs), text_sz, has_ro, loc_map, ext_map, cons(cons(off, w_lo), acc1))
             } else {
                 panic!("{}", concat("xa-obj-macho-emit: unsupported AArch64 text reloc kind: ", kind.to_string()));
             }
@@ -1052,7 +1055,7 @@ pub fn xa_macho_encode_trelocs(trelocs: Val, text_sz: Val, loc_map: Val, ext_map
 
 /// Encode all .data 64-bit pointer relocations into ARM64_RELOC_UNSIGNED pairs and collect (off . addend) patches;
 /// returns (ascending-patches . descending-relocs).
-pub fn xa_macho_encode_drelocs(drelocs: Val, data_sz: Val, loc_map: Val, ext_map: Val, pm: Val, acc: Val) -> Val {
+pub fn xa_macho_encode_drelocs(drelocs: Val, data_sz: Val, has_ro: Val, loc_map: Val, ext_map: Val, pm: Val, acc: Val) -> Val {
     if drelocs.is_none() {
         cons(reverse(xa_macho_sort_relocs_desc(reverse(pm))), xa_macho_sort_relocs_desc(reverse(acc)))
     } else {
@@ -1064,11 +1067,11 @@ pub fn xa_macho_encode_drelocs(drelocs: Val, data_sz: Val, loc_map: Val, ext_map
         if ((off < 0) || ((off + 8) > data_sz)) {
             panic!("{}", concat("xa-obj-macho-emit: invalid .data reloc offset ", off.to_string(), " for ", sname.to_string()));
         } else {
-            let tgt = xa_macho_resolve_target(skind, sname, loc_map, ext_map);
+            let tgt = xa_macho_resolve_target(skind, sname, has_ro, loc_map, ext_map);
             let sidx = head(tgt);
             let pm1 = cons(cons(off, addend), pm);
             let w1 = xa_macho_reloc_word1(sidx, 0, 3, 1, 0);
-            xa_macho_encode_drelocs(tail(drelocs), data_sz, loc_map, ext_map, pm1, cons(cons(off, w1), acc))
+            xa_macho_encode_drelocs(tail(drelocs), data_sz, has_ro, loc_map, ext_map, pm1, cons(cons(off, w1), acc))
         }
     }
 }
@@ -1152,11 +1155,11 @@ pub fn xa_macho_nlists_str_loop(nlists: Val, blk: Val, nblk: Val, done: Val) -> 
     }
 }
 
-/// Emit the Mach-O 64-bit header, load commands (with MH_SUBSECTIONS_VIA_SYMBOLS), and 8-byte pad: 480 bytes, or 560
-/// when `leaf` is `#(addr size off)` of the Wave 4A-1 `__ALIEN,__leaf` metadata section (a fourth `section_64` after
-/// `__bss`, `S_REGULAR | S_ATTR_DEBUG`, alignment 2^2, no relocations; Section 6.3).
-pub fn xa_macho_build_header(plat: Val, minos: Val, sdk: Val, text_sz: Val, data_addr: Val, data_sz: Val, data_off: Val, bss_addr: Val, bss_sz: Val, vmsize: Val, filesize: Val, trel_off: Val, n_trel: Val, drel_off: Val, n_drel: Val, sym_off: Val, nsyms: Val, str_off: Val, str_sz: Val, n_loc: Val, n_extdef: Val, after_glob: Val, n_undef: Val, leaf: Val) -> Val {
-    let fo = (if leaf.is_none() { 480 } else { 560 });
+/// Emit the Mach-O 64-bit header, load commands (with MH_SUBSECTIONS_VIA_SYMBOLS), and 8-byte pad:
+/// 480 bytes base, +80 with `__TEXT,__const` (`ro = #(addr size off)`), +80 with `__ALIEN,__leaf` (`leaf`).
+pub fn xa_macho_build_header(plat: Val, minos: Val, sdk: Val, text_sz: Val, ro: Val, data_addr: Val, data_sz: Val, data_off: Val, bss_addr: Val, bss_sz: Val, vmsize: Val, filesize: Val, trel_off: Val, n_trel: Val, drel_off: Val, n_drel: Val, sym_off: Val, nsyms: Val, str_off: Val, str_sz: Val, n_loc: Val, n_extdef: Val, after_glob: Val, n_undef: Val, leaf: Val) -> Val {
+    let nsects = al_wrap((al_wrap((3 + (if ro.is_none() { 0 } else { 1 }))) + (if leaf.is_none() { 0 } else { 1 })));
+    let fo = al_wrap((240 + al_wrap((nsects * 80))));
     let a0 = {
         let __th_1 = None;
         let __th_2 = xa_macho_push_u32(4277009103, __th_1);
@@ -1179,14 +1182,19 @@ pub fn xa_macho_build_header(plat: Val, minos: Val, sdk: Val, text_sz: Val, data
         let __th_8 = xa_macho_push_u64(filesize, __th_7);
         let __th_9 = xa_macho_push_u32(7, __th_8);
         let __th_10 = xa_macho_push_u32(7, __th_9);
-        let __th_11 = xa_macho_push_u32((if leaf.is_none() { 3 } else { 4 }), __th_10);
+        let __th_11 = xa_macho_push_u32(nsects, __th_10);
         xa_macho_push_u32(0, __th_11)
     };
+    let a2t = xa_macho_push_sect64("__text", "__TEXT", 0, text_sz, fo, 4, trel_off, n_trel, 2147484672, a1);
+    let a2r = if ro.is_none() {
+        a2t
+    } else {
+        xa_macho_push_sect64("__const", "__TEXT", al_at(ro, 0), al_at(ro, 1), al_at(ro, 2), 4, 0, 0, 0, a2t)
+    };
     let a2b = {
-        let __th_1 = a1;
-        let __th_2 = xa_macho_push_sect64("__text", "__TEXT", 0, text_sz, fo, 4, trel_off, n_trel, 2147484672, __th_1);
-        let __th_3 = xa_macho_push_sect64("__data", "__DATA", data_addr, data_sz, data_off, 4, drel_off, n_drel, 0, __th_2);
-        xa_macho_push_sect64("__bss", "__DATA", bss_addr, bss_sz, 0, 4, 0, 0, 1, __th_3)
+        let __th_1 = a2r;
+        let __th_2 = xa_macho_push_sect64("__data", "__DATA", data_addr, data_sz, data_off, 4, drel_off, n_drel, 0, __th_1);
+        xa_macho_push_sect64("__bss", "__DATA", bss_addr, bss_sz, 0, 4, 0, 0, 1, __th_2)
     };
     let a2 = if leaf.is_none() {
         a2b
@@ -1229,7 +1237,11 @@ pub fn xa_macho_build_header(plat: Val, minos: Val, sdk: Val, text_sz: Val, data
 /// Emit a standard Mach-O 64-bit ARM64 relocatable object (MH_OBJECT) with MH_SUBSECTIONS_VIA_SYMBOLS from an ObjBundle
 /// as one flat byte string (sections are packed into bounded string blocks, never one cons cell per output byte).
 pub fn xa_obj_macho_emit(bundle0: Val) -> Val {
-    let bundle = xa_obj_prune_bss_bundle(bundle0);
+    let rsp = xa_obj_split_rodata_bundle(xa_obj_prune_bss_bundle(bundle0));
+    let ro_str = head(rsp);
+    let ro_sz = ro_str.len();
+    let has_ro = (ro_sz > 0);
+    let bundle = tail(rsp);
     let arch = xa_obj_b_arch(bundle);
     let os = xa_obj_b_os(bundle);
     let _chk_arch = if (arch == "aarch64") {
@@ -1252,6 +1264,7 @@ pub fn xa_obj_macho_emit(bundle0: Val) -> Val {
     let _schk = if ((!numberp(bss_raw)) ||
             (bss_raw < 0) ||
             (text_sz > 2147483647) ||
+            (ro_sz > 2147483647) ||
             (data_sz > 2147483647) ||
             (bss_raw > 2147483647) ||
             (leaf_sz > 2147483647)) {
@@ -1260,9 +1273,12 @@ pub fn xa_obj_macho_emit(bundle0: Val) -> Val {
         true
     };
     let bss_sz = bss_raw;
-    let fileoff = (if leaf_str.is_none() { 480 } else { 560 });
-    let data_addr = xa_macho_align_up(text_sz, 16);
-    let text_pad = al_wrap((data_addr - text_sz));
+    let fileoff = al_wrap((al_wrap((480 + (if al_truthy(&(has_ro)) { 80 } else { 0 }))) + (if leaf_str.is_none() { 0 } else { 80 })));
+    let ro_addr = xa_macho_align_up(text_sz, 16);
+    let text_pad = al_wrap((ro_addr - text_sz));
+    let ro_off = al_wrap((fileoff + ro_addr));
+    let data_addr = (if al_truthy(&(has_ro)) { xa_macho_align_up(al_wrap((ro_addr + ro_sz)), 16) } else { ro_addr });
+    let ro_pad = (if al_truthy(&(has_ro)) { al_wrap((data_addr - al_wrap((ro_addr + ro_sz)))) } else { 0 });
     let data_off = al_wrap((fileoff + data_addr));
     let leaf_addr = xa_macho_align_up(al_wrap((data_addr + data_sz)), 4);
     let leaf_pad = (if leaf_str.is_none() { 0 } else { al_wrap((leaf_addr - al_wrap((data_addr + data_sz)))) });
@@ -1272,21 +1288,30 @@ pub fn xa_obj_macho_emit(bundle0: Val) -> Val {
     let locals_in = xa_obj_b_locals(bundle);
     let globals_in = xa_obj_b_globals(bundle);
     let trelocs_in = xa_obj_b_trelocs(bundle);
-    let sec_szs = vec![text_sz, data_sz, bss_sz];
+    let sec_addrs = if al_truthy(&(has_ro)) {
+        vec![0, ro_addr, data_addr, bss_addr]
+    } else {
+        vec![0, data_addr, bss_addr]
+    };
+    let sec_szs = if al_truthy(&(has_ro)) {
+        vec![text_sz, ro_sz, data_sz, bss_sz]
+    } else {
+        vec![text_sz, data_sz, bss_sz]
+    };
     let t_ana = xa_macho_analyze_text(text_str, text_sz, locals_in, globals_in, trelocs_in);
     let roots_vec = head(t_ana);
     let cands_vec = tail(t_ana);
     let rlen = roots_vec.len();
     let need_b26 = (rlen > 1);
-    let si0 = xa_macho_scan_sym_defs(globals_in, true, HashMap::new(), HashMap::new(), HashMap::new());
-    let si1 = xa_macho_scan_sym_defs(locals_in, None, nth(0, si0), nth(1, si0), nth(2, si0));
+    let si0 = xa_macho_scan_sym_defs(globals_in, true, has_ro, HashMap::new(), HashMap::new(), HashMap::new());
+    let si1 = xa_macho_scan_sym_defs(locals_in, None, has_ro, nth(0, si0), nth(1, si0), nth(2, si0));
     let gpos = nth(0, si1);
-    let anc_res = xa_macho_add_anchors(1, 0, data_addr, bss_addr, sec_szs, nth(1, si1), nth(2, si1), need_b26, HashMap::new(), HashMap::new(), None);
-    let loc_res = xa_macho_build_locals(locals_in, nth(0, anc_res), data_addr, bss_addr, sec_szs, roots_vec, need_b26, gpos, nth(1, anc_res), nth(2, anc_res), HashMap::new(), nth(3, anc_res));
+    let anc_res = xa_macho_add_anchors(1, 0, sec_addrs, sec_szs, nth(1, si1), nth(2, si1), need_b26, HashMap::new(), HashMap::new(), None);
+    let loc_res = xa_macho_build_locals(locals_in, nth(0, anc_res), has_ro, sec_addrs, sec_szs, roots_vec, need_b26, gpos, nth(1, anc_res), nth(2, anc_res), HashMap::new(), nth(3, anc_res));
     let n_loc = nth(0, loc_res);
     let loc_map = nth(1, loc_res);
     let loc_syms = nth(4, loc_res);
-    let glob_res = xa_macho_build_globals(globals_in, n_loc, data_addr, bss_addr, sec_szs, roots_vec, need_b26, nth(2, loc_res), nth(3, loc_res), HashMap::new(), None);
+    let glob_res = xa_macho_build_globals(globals_in, n_loc, has_ro, sec_addrs, sec_szs, roots_vec, need_b26, nth(2, loc_res), nth(3, loc_res), HashMap::new(), None);
     let after_glob = nth(0, glob_res);
     let glob_seen = nth(1, glob_res);
     let off_sym = nth(2, glob_res);
@@ -1299,7 +1324,7 @@ pub fn xa_obj_macho_emit(bundle0: Val) -> Val {
     let ext_syms = nth(2, ext_res);
     let n_undef = al_wrap((nsyms - after_glob));
     let all_syms = xa_append_fast(loc_syms, xa_append_fast(glob_syms, ext_syms));
-    let trel_base = xa_macho_encode_trelocs(trelocs_in, text_sz, loc_map, ext_map, None);
+    let trel_base = xa_macho_encode_trelocs(trelocs_in, text_sz, has_ro, loc_map, ext_map, None);
     let trel_res = if al_truthy(&(need_b26)) {
         xa_macho_stream_b26_back(text_str, al_wrap((text_sz - 4)), text_sz, trel_base, roots_vec, al_wrap((rlen - 1)), cands_vec, off_sym, text_sz, None, 0, None, 0, None, 0, None)
     } else {
@@ -1308,7 +1333,7 @@ pub fn xa_obj_macho_emit(bundle0: Val) -> Val {
     let text_str2 = nth(0, trel_res);
     let n_trel = nth(1, trel_res);
     let trel_str = nth(2, trel_res);
-    let drel_res = xa_macho_encode_drelocs(xa_obj_b_drelocs(bundle), data_sz, loc_map, ext_map, None, None);
+    let drel_res = xa_macho_encode_drelocs(xa_obj_b_drelocs(bundle), data_sz, has_ro, loc_map, ext_map, None, None);
     let data_pats = head(drel_res);
     let drel_enc = tail(drel_res);
     let n_drel = xa_list_len(drel_enc);
@@ -1332,7 +1357,7 @@ pub fn xa_obj_macho_emit(bundle0: Val) -> Val {
     };
     let str_bytes = nth(1, st_res);
     let nlists = nth(2, st_res);
-    let hdr_str = xa_macho_build_header(plat, minos, sdk, text_sz, data_addr, data_sz, data_off, bss_addr, bss_sz, vmsize, filesize, trel_off, n_trel, drel_off, n_drel, sym_off, nsyms, str_off, str_sz, n_loc, n_extdef, after_glob, n_undef, if leaf_str.is_none() {
+    let hdr_str = xa_macho_build_header(plat, minos, sdk, text_sz, (if al_truthy(&(has_ro)) { vec![ro_addr, ro_sz, ro_off] } else { None }), data_addr, data_sz, data_off, bss_addr, bss_sz, vmsize, filesize, trel_off, n_trel, drel_off, n_drel, sym_off, nsyms, str_off, str_sz, n_loc, n_extdef, after_glob, n_undef, if leaf_str.is_none() {
         None
     } else {
         vec![leaf_addr, leaf_sz, al_wrap((fileoff + leaf_addr))]
@@ -1342,6 +1367,8 @@ pub fn xa_obj_macho_emit(bundle0: Val) -> Val {
             hdr_str,
             text_str2,
             xa_macho_zeros_str(text_pad),
+            ro_str,
+            xa_macho_zeros_str(ro_pad),
             xa_macho_patch_data_str(data_str, 0, data_pats, None),
             xa_macho_zeros_str(leaf_pad),
             (if leaf_str.is_none() { "" } else { leaf_str }),

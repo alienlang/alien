@@ -1733,6 +1733,45 @@
                 (cons (xa-obj-mk-sym nm sec off 0 kind) acc)))))
         (xa-be-a64-obj-collect-defs (cdr forms) sec lbls kind seen acc)))))
 
+;; True when `forms` contains an `align32` directive (exceeding 16B `.data`/`.rodata` section alignment).
+(def- xa-be-a64-has-a32-p (forms)
+  (cond ((null forms) nil)
+        ((and (pairp (car forms)) (eq (car (car forms)) 'align32)) t)
+        (t (xa-be-a64-has-a32-p (cdr forms)))))
+
+;; Sum exact payload bytes following a label up to an explicit `lbl`/`align8`/`align16` terminator; unknown forms fail closed to 0.
+(def- xa-be-a64-data-payload-sz (forms acc)
+  (if (null forms) acc
+    (if (not (pairp (car forms))) 0
+      (let ((f (car forms)))
+        (case (car f)
+          ((lbl align8 align16) acc)
+          ((u64 u64-lbl addr) (xa-be-a64-data-payload-sz (cdr forms) (fx+ acc 8)))
+          (bytes (xa-be-a64-data-payload-sz (cdr forms) (fx+ acc (len (nth 1 f)))))
+          (zeros (let ((n (nth 1 f))) (if (and (numberp n) (not (f64p n)) (fx>= n 0)) (xa-be-a64-data-payload-sz (cdr forms) (fx+ acc n)) 0)))
+          (else 0))))))
+
+;; Emit `(nm 'data off psz 'obj)` records for all alias labels in `grp` onto reversed `acc`.
+(def- xa-be-a64-obj-flush-dgrp (grp psz acc)
+  (if (null grp) acc
+    (xa-be-a64-obj-flush-dgrp (cdr grp) psz (cons (xa-obj-mk-sym (car (car grp)) 'data (cdr (car grp)) psz 'obj) acc))))
+
+;; Collect `.data` symbol defs with producer-emitted payload extents from `data-forms` (excluding `align*` fill).
+(def xa-be-a64-obj-data-defs (forms lbls seen grp acc)
+  (if (null forms)
+    (reverse (if (null grp) acc (xa-be-a64-obj-flush-dgrp (reverse grp) 0 acc)))
+    (let ((form (car forms)))
+      (if (and (pairp form) (eq (car form) 'lbl))
+        (let ((nm (nth 1 form)))
+          (if (or (not (stringp nm)) (has seen nm))
+            (xa-be-a64-obj-data-defs (cdr forms) lbls seen grp acc)
+            (let* ((info (get lbls nm)) (off (if (pairp info) (car info) info)))
+              (if (not (numberp off)) (error (cat "xa-be-a64-obj-data-defs: undefined data label: " nm))
+                (xa-be-a64-obj-data-defs (cdr forms) lbls (put seen nm t) (cons (cons nm off) grp) acc)))))
+        (if (null grp) (xa-be-a64-obj-data-defs (cdr forms) lbls seen nil acc)
+          (xa-be-a64-obj-data-defs (cdr forms) lbls seen nil
+            (xa-be-a64-obj-flush-dgrp (reverse grp) (xa-be-a64-data-payload-sz forms 0) acc)))))))
+
 ;; Collect .bss local-def records from (name . off) pairs plus xa_bss_base.
 (def xa-be-a64-obj-collect-bss-defs (pairs seen acc)
   (if (null pairs)
@@ -2186,7 +2225,9 @@
          (text-relocs (nth 0 tmap))
          (data-relocs (nth 0 dmap))
          (t-defs (xa-be-a64-obj-collect-defs wcode 'text text-lbls 'func (map) nil))
-         (d-defs (xa-be-a64-obj-collect-defs data-forms 'data data-lbls 'obj (map) nil))
+         (d-defs (if (xa-be-a64-has-a32-p data-forms)
+                   (xa-be-a64-obj-collect-defs data-forms 'data data-lbls 'obj (map) nil)
+                   (xa-be-a64-obj-data-defs data-forms data-lbls (map) nil nil)))
          (b-defs (xa-be-a64-obj-collect-bss-defs bss-pairs (map) nil))
          (local-defs (xa-append-fast t-defs (xa-append-fast d-defs (xa-append-fast b-defs (reverse (nth 1 dmap))))))
          (resolved-globals (xa-be-a64-obj-resolve-globals global-defs text-lbls data-lbls bss-lbls nil))

@@ -3226,7 +3226,7 @@ pub fn xa_be_x64_load_const_reg(op: Val, reg: Val, box_int_p: Val, data_map: Val
                     let cm1 = xa_be_x64_emit_raw_str_data(lbl, payload, nth(2, st1));
                     xa_be_x64_emit(vec![15, reg, lbl], vec![nth(0, st1), nth(1, st1), cm1])
                 } else if (pairp(payload) || vecp(payload)) {
-                    let lp = xa_be_x64_new_data_lbl("xbx_dr_", st);
+                    let lp = xa_be_x64_new_data_lbl((if al_truthy(&(xa_air_raw_data_ro_p(a1))) { "xbx_dr_" } else { "xbx_dm_" }), st);
                     let lbl = head(lp);
                     let st1 = tail(lp);
                     let bs = xa_be_x64_vec_to_list(payload);

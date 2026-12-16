@@ -38,27 +38,33 @@ func xaMachoDefaultMinos(_ os: Any?) -> Any? {
     }
 }
 
-/// Map an ObjBundle section symbol (text, data, bss) to its 1-based Mach-O section ordinal.
-func xaMachoSecOrd(_ sec: Any?) -> Any? {
+/// Map an ObjBundle section symbol (text, rodata, data, bss) to its 1-based Mach-O section ordinal.
+func xaMachoSecOrd(_ sec: Any?, _ hasRo: Any?) -> Any? {
     if sec == "text" {
         return 1
-    } else if sec == "data" {
+    } else if (sec == "rodata" && hasRo != nil) {
         return 2
+    } else if sec == "data" {
+        if hasRo != nil {
+            return 3
+        } else {
+            return 2
+        }
     } else if sec == "bss" {
-        return 3
+        if hasRo != nil {
+            return 4
+        } else {
+            return 3
+        }
     } else {
         fatalError("xa-obj-macho-emit: invalid section: " + String(sec))
     }
 }
 
 /// Return the segment-relative virtual address base of a 1-based Mach-O section ordinal.
-func xaMachoSecBase(_ ord: Any?, _ dataAddr: Any?, _ bssAddr: Any?) -> Any? {
-    if ord == 1 {
-        return 0
-    } else if ord == 2 {
-        return dataAddr
-    } else if ord == 3 {
-        return bssAddr
+func xaMachoSecBase(_ ord: Any?, _ secAddrs: Any?) -> Any? {
+    if (ord >= 1 && ord <= Int64(secAddrs.count)) {
+        return secAddrs[Int(ord - 1)]
     } else {
         fatalError("xa-obj-macho-emit: invalid section ordinal: " + String(ord))
     }
@@ -830,23 +836,23 @@ func xaMachoAnalyzeText(_ textStr: Any?, _ textSz: Any?, _ locals: Any?, _ globa
     }
 }
 
-/// Encode a (section-ordinal, section-offset) pair into a unique non-negative integer key.
+/// Encode a (section-ordinal, section-offset) pair into a unique non-negative integer key (3 bits for ord 1..4).
 func xaMachoPosKey(_ ord: Any?, _ off: Any?) -> Any? {
-    return (off << 2) + ord
+    return (off << 3) + ord
 }
 
 /// Scan symbol definitions to record which sections have symbols, whether offset 0 is defined, and global positions.
-func xaMachoScanSymDefs(_ defs: Any?, _ isGlob: Any?, _ gpos: Any?, _ hasSym: Any?, _ hasZero: Any?) -> Any? {
+func xaMachoScanSymDefs(_ defs: Any?, _ isGlob: Any?, _ hasRo: Any?, _ gpos: Any?, _ hasSym: Any?, _ hasZero: Any?) -> Any? {
     if defs == nil {
         return [gpos, hasSym, hasZero]
     } else {
         let d = defs.0
-        let ord = xaMachoSecOrd(xaObjSymSec(d))
+        let ord = xaMachoSecOrd(xaObjSymSec(d), hasRo)
         let off = xaObjSymOff(d)
         let gpos1 = (isGlob != nil ? gpos.merging([xaMachoPosKey(ord, off): true]) { _, new in new } : gpos)
         let hs1 = hasSym.merging([ord: true]) { _, new in new }
         let hz1 = (off == 0 ? hasZero.merging([ord: true]) { _, new in new } : hasZero)
-        return xaMachoScanSymDefs(defs.1, isGlob, gpos1, hs1, hz1)
+        return xaMachoScanSymDefs(defs.1, isGlob, hasRo, gpos1, hs1, hz1)
     }
 }
 
@@ -864,21 +870,20 @@ func xaMachoAtomRootP(_ ord: Any?, _ off: Any?, _ rootsVec: Any?, _ textSz: Any?
 }
 
 /// Synthesize offset-0 local anchor symbols for non-empty sections that have symbols only at off > 0.
-func xaMachoAddAnchors(_ ord: Any?, _ idx: Any?, _ dataAddr: Any?, _ bssAddr: Any?, _ secSzs: Any?, _ hasSym: Any?, _ hasZero: Any?, _ needB26: Any?, _ primUsed: Any?, _ offSym: Any?, _ symsAcc: Any?) -> Any? {
-    if ord > 3 {
+func xaMachoAddAnchors(_ ord: Any?, _ idx: Any?, _ secAddrs: Any?, _ secSzs: Any?, _ hasSym: Any?, _ hasZero: Any?, _ needB26: Any?, _ primUsed: Any?, _ offSym: Any?, _ symsAcc: Any?) -> Any? {
+    if ord > Int64(secSzs.count) {
         return [idx, primUsed, offSym, symsAcc]
     } else {
         let sz = xaMachoSecSize(ord, secSzs)
         if (sz > 0 && (hasSym.index(forKey: ord) != nil) && !(hasZero.index(forKey: ord) != nil)) {
-            let val = xaMachoSecBase(ord, dataAddr, bssAddr)
+            let val = xaMachoSecBase(ord, secAddrs)
             let mname = "l_xa_" + String(idx)
             let pk = xaMachoPosKey(ord, 0)
             let os1 = ((needB26 != nil && ord == 1) ? offSym.merging([0: idx]) { _, new in new } : offSym)
             return xaMachoAddAnchors(
                 ord + 1,
                 idx + 1,
-                dataAddr,
-                bssAddr,
+                secAddrs,
                 secSzs,
                 hasSym,
                 hasZero,
@@ -891,8 +896,7 @@ func xaMachoAddAnchors(_ ord: Any?, _ idx: Any?, _ dataAddr: Any?, _ bssAddr: An
             return xaMachoAddAnchors(
                 ord + 1,
                 idx,
-                dataAddr,
-                bssAddr,
+                secAddrs,
                 secSzs,
                 hasSym,
                 hasZero,
@@ -905,20 +909,14 @@ func xaMachoAddAnchors(_ ord: Any?, _ idx: Any?, _ dataAddr: Any?, _ bssAddr: An
     }
 }
 
-/// Return the byte size of the Mach-O section identified by ordinal (1=.text, 2=.data, 3=.bss).
+/// Return the byte size of the Mach-O section identified by 1-based ordinal.
 func xaMachoSecSize(_ ord: Any?, _ secSzs: Any?) -> Any? {
-    if ord == 1 {
-        return nth(0, secSzs)
-    } else if ord == 2 {
-        return nth(1, secSzs)
-    } else {
-        return nth(2, secSzs)
-    }
+    return secSzs[Int(ord - 1)]
 }
 
 /// Build local N_SECT symbol entries, name -> (sym-idx sec-ord off) map, and text offset -> sym-idx map,
 /// marking non-root or shadowed local symbols with N_ALT_ENTRY (0x0200) for MH_SUBSECTIONS_VIA_SYMBOLS safety.
-func xaMachoBuildLocals(_ locals: Any?, _ idx: Any?, _ dataAddr: Any?, _ bssAddr: Any?, _ secSzs: Any?, _ rootsVec: Any?, _ needB26: Any?, _ gpos: Any?, _ primUsed: Any?, _ offSym: Any?, _ locMap: Any?, _ symsAcc: Any?) -> Any? {
+func xaMachoBuildLocals(_ locals: Any?, _ idx: Any?, _ hasRo: Any?, _ secAddrs: Any?, _ secSzs: Any?, _ rootsVec: Any?, _ needB26: Any?, _ gpos: Any?, _ primUsed: Any?, _ offSym: Any?, _ locMap: Any?, _ symsAcc: Any?) -> Any? {
     if locals == nil {
         return [idx, locMap, primUsed, offSym, reverse(symsAcc)]
     } else {
@@ -926,12 +924,12 @@ func xaMachoBuildLocals(_ locals: Any?, _ idx: Any?, _ dataAddr: Any?, _ bssAddr
         let nm = xaObjSymName(d)
         let sec = xaObjSymSec(d)
         let off = xaObjSymOff(d)
-        let ord = xaMachoSecOrd(sec)
+        let ord = xaMachoSecOrd(sec, hasRo)
         let secSz = xaMachoSecSize(ord, secSzs)
-        let val = xaMachoSecBase(ord, dataAddr, bssAddr) + off
+        let val = xaMachoSecBase(ord, secAddrs) + off
         let mname = "l_xa_" + String(idx)
         let pk = xaMachoPosKey(ord, off)
-        let isPrim = ((xaMachoAtomRootP(ord, off, rootsVec, nth(0, secSzs))) != nil &&
+        let isPrim = ((xaMachoAtomRootP(ord, off, rootsVec, secSzs[0])) != nil &&
             !(gpos.index(forKey: pk) != nil) &&
             !(primUsed.index(forKey: pk) != nil))
         let ndesc = (isPrim != nil ? 0 : 512)
@@ -945,8 +943,8 @@ func xaMachoBuildLocals(_ locals: Any?, _ idx: Any?, _ dataAddr: Any?, _ bssAddr
             return xaMachoBuildLocals(
                 locals.1,
                 idx + 1,
-                dataAddr,
-                bssAddr,
+                hasRo,
+                secAddrs,
                 secSzs,
                 rootsVec,
                 needB26,
@@ -962,7 +960,7 @@ func xaMachoBuildLocals(_ locals: Any?, _ idx: Any?, _ dataAddr: Any?, _ bssAddr
 
 /// Build external defined N_SECT|N_EXT symbol entries (with leading '_') and reject duplicate global symbols,
 /// marking non-root or duplicate-offset global symbols with N_ALT_ENTRY (0x0200).
-func xaMachoBuildGlobals(_ globals: Any?, _ idx: Any?, _ dataAddr: Any?, _ bssAddr: Any?, _ secSzs: Any?, _ rootsVec: Any?, _ needB26: Any?, _ primUsed: Any?, _ offSym: Any?, _ globSeen: Any?, _ symsAcc: Any?) -> Any? {
+func xaMachoBuildGlobals(_ globals: Any?, _ idx: Any?, _ hasRo: Any?, _ secAddrs: Any?, _ secSzs: Any?, _ rootsVec: Any?, _ needB26: Any?, _ primUsed: Any?, _ offSym: Any?, _ globSeen: Any?, _ symsAcc: Any?) -> Any? {
     if globals == nil {
         return [idx, globSeen, offSym, reverse(symsAcc)]
     } else {
@@ -970,12 +968,12 @@ func xaMachoBuildGlobals(_ globals: Any?, _ idx: Any?, _ dataAddr: Any?, _ bssAd
         let nm = xaObjSymName(d)
         let sec = xaObjSymSec(d)
         let off = xaObjSymOff(d)
-        let ord = xaMachoSecOrd(sec)
+        let ord = xaMachoSecOrd(sec, hasRo)
         let secSz = xaMachoSecSize(ord, secSzs)
-        let val = xaMachoSecBase(ord, dataAddr, bssAddr) + off
+        let val = xaMachoSecBase(ord, secAddrs) + off
         let mname = "_" + nm
         let pk = xaMachoPosKey(ord, off)
-        let isPrim = ((xaMachoAtomRootP(ord, off, rootsVec, nth(0, secSzs))) != nil &&
+        let isPrim = ((xaMachoAtomRootP(ord, off, rootsVec, secSzs[0])) != nil &&
             !(primUsed.index(forKey: pk) != nil))
         let ndesc = (isPrim != nil ? 0 : 512)
         let pu1 = (isPrim != nil ? primUsed.merging([pk: true]) { _, new in new } : primUsed)
@@ -988,8 +986,8 @@ func xaMachoBuildGlobals(_ globals: Any?, _ idx: Any?, _ dataAddr: Any?, _ bssAd
             return xaMachoBuildGlobals(
                 globals.1,
                 idx + 1,
-                dataAddr,
-                bssAddr,
+                hasRo,
+                secAddrs,
                 secSzs,
                 rootsVec,
                 needB26,
@@ -1042,7 +1040,7 @@ func xaMachoChkAddend24(_ addend: Any?, _ symName: Any?) -> Any? {
 }
 
 /// Resolve a relocation target (sym-kind, sym-name) to (sym-idx . base-off), failing closed if missing.
-func xaMachoResolveTarget(_ skind: Any?, _ sname: Any?, _ locMap: Any?, _ extMap: Any?) -> Any? {
+func xaMachoResolveTarget(_ skind: Any?, _ sname: Any?, _ hasRo: Any?, _ locMap: Any?, _ extMap: Any?) -> Any? {
     if skind == "ext" {
         let eidx = extMap[sname]
         if eidx == nil {
@@ -1050,12 +1048,12 @@ func xaMachoResolveTarget(_ skind: Any?, _ sname: Any?, _ locMap: Any?, _ extMap
         } else {
             return (eidx, 0)
         }
-    } else if (skind == "text" || skind == "data" || skind == "bss") {
+    } else if (skind == "text" || skind == "rodata" || skind == "data" || skind == "bss") {
         let linfo = locMap[sname]
         if linfo == nil {
             fatalError("xa-obj-macho-emit: internal reloc target missing from local-defs: " + String(sname))
         } else {
-            let wantOrd = xaMachoSecOrd(skind)
+            let wantOrd = xaMachoSecOrd(skind, hasRo)
             if !(nth(1, linfo) == wantOrd) {
                 fatalError("xa-obj-macho-emit: local symbol section mismatch for " + String(sname))
             } else {
@@ -1068,7 +1066,7 @@ func xaMachoResolveTarget(_ skind: Any?, _ sname: Any?, _ locMap: Any?, _ extMap
 }
 
 /// Encode all .text relocations into Mach-O relocation_info pairs, validating ranges and alignments.
-func xaMachoEncodeTrelocs(_ trelocs: Any?, _ textSz: Any?, _ locMap: Any?, _ extMap: Any?, _ acc: Any?) -> Any? {
+func xaMachoEncodeTrelocs(_ trelocs: Any?, _ textSz: Any?, _ hasRo: Any?, _ locMap: Any?, _ extMap: Any?, _ acc: Any?) -> Any? {
     if trelocs == nil {
         return xaMachoSortRelocsDesc(reverse(acc))
     } else {
@@ -1081,7 +1079,7 @@ func xaMachoEncodeTrelocs(_ trelocs: Any?, _ textSz: Any?, _ locMap: Any?, _ ext
         if (off < 0 || (off + 4) > textSz || !((off & 3) == 0)) {
             fatalError("xa-obj-macho-emit: invalid .text reloc offset " + String(off) + " for " + String(sname))
         } else {
-            let tgt = xaMachoResolveTarget(skind, sname, locMap, extMap)
+            let tgt = xaMachoResolveTarget(skind, sname, hasRo, locMap, extMap)
             let sidx = tgt.0
             let baseOff = tgt.1
             if (kind == "a64-call26" || kind == "a64-jump26") {
@@ -1089,7 +1087,7 @@ func xaMachoEncodeTrelocs(_ trelocs: Any?, _ textSz: Any?, _ locMap: Any?, _ ext
                     fatalError("xa-obj-macho-emit: non-zero addend on branch26 for " + String(sname))
                 } else {
                     let w1 = xaMachoRelocWord1(sidx, 1, 2, 1, 2)
-                    return xaMachoEncodeTrelocs(trelocs.1, textSz, locMap, extMap, ((off, w1), acc))
+                    return xaMachoEncodeTrelocs(trelocs.1, textSz, hasRo, locMap, extMap, ((off, w1), acc))
                 }
             } else if kind == "a64-adrp" {
                 let wPg = xaMachoRelocWord1(sidx, 1, 2, 1, 3)
@@ -1101,7 +1099,7 @@ func xaMachoEncodeTrelocs(_ trelocs: Any?, _ textSz: Any?, _ locMap: Any?, _ ext
                         return ((off, xaMachoRelocWord1(a24, 0, 2, 0, 10)), acc)
                     }
                 }())
-                return xaMachoEncodeTrelocs(trelocs.1, textSz, locMap, extMap, ((off, wPg), acc1))
+                return xaMachoEncodeTrelocs(trelocs.1, textSz, hasRo, locMap, extMap, ((off, wPg), acc1))
             } else if (kind == "a64-add-lo12" ||
                 kind == "a64-ldst64-lo12" ||
                 kind == "a64-ldst32-lo12" ||
@@ -1140,7 +1138,7 @@ func xaMachoEncodeTrelocs(_ trelocs: Any?, _ textSz: Any?, _ locMap: Any?, _ ext
                         return ((off, xaMachoRelocWord1(a24, 0, 2, 0, 10)), acc)
                     }
                 }())
-                return xaMachoEncodeTrelocs(trelocs.1, textSz, locMap, extMap, ((off, wLo), acc1))
+                return xaMachoEncodeTrelocs(trelocs.1, textSz, hasRo, locMap, extMap, ((off, wLo), acc1))
             } else {
                 fatalError("xa-obj-macho-emit: unsupported AArch64 text reloc kind: " + String(kind))
             }
@@ -1150,7 +1148,7 @@ func xaMachoEncodeTrelocs(_ trelocs: Any?, _ textSz: Any?, _ locMap: Any?, _ ext
 
 /// Encode all .data 64-bit pointer relocations into ARM64_RELOC_UNSIGNED pairs and collect (off . addend) patches;
 /// returns (ascending-patches . descending-relocs).
-func xaMachoEncodeDrelocs(_ drelocs: Any?, _ dataSz: Any?, _ locMap: Any?, _ extMap: Any?, _ pm: Any?, _ acc: Any?) -> Any? {
+func xaMachoEncodeDrelocs(_ drelocs: Any?, _ dataSz: Any?, _ hasRo: Any?, _ locMap: Any?, _ extMap: Any?, _ pm: Any?, _ acc: Any?) -> Any? {
     if drelocs == nil {
         return (reverse(xaMachoSortRelocsDesc(reverse(pm))), xaMachoSortRelocsDesc(reverse(acc)))
     } else {
@@ -1162,11 +1160,11 @@ func xaMachoEncodeDrelocs(_ drelocs: Any?, _ dataSz: Any?, _ locMap: Any?, _ ext
         if (off < 0 || (off + 8) > dataSz) {
             fatalError("xa-obj-macho-emit: invalid .data reloc offset " + String(off) + " for " + String(sname))
         } else {
-            let tgt = xaMachoResolveTarget(skind, sname, locMap, extMap)
+            let tgt = xaMachoResolveTarget(skind, sname, hasRo, locMap, extMap)
             let sidx = tgt.0
             let pm1 = ((off, addend), pm)
             let w1 = xaMachoRelocWord1(sidx, 0, 3, 1, 0)
-            return xaMachoEncodeDrelocs(drelocs.1, dataSz, locMap, extMap, pm1, ((off, w1), acc))
+            return xaMachoEncodeDrelocs(drelocs.1, dataSz, hasRo, locMap, extMap, pm1, ((off, w1), acc))
         }
     }
 }
@@ -1244,11 +1242,11 @@ func xaMachoNlistsStrLoop(_ nlists: Any?, _ blk: Any?, _ nblk: Any?, _ done: Any
     }
 }
 
-/// Emit the Mach-O 64-bit header, load commands (with MH_SUBSECTIONS_VIA_SYMBOLS), and 8-byte pad: 480 bytes, or 560
-/// when `leaf` is `#(addr size off)` of the Wave 4A-1 `__ALIEN,__leaf` metadata section (a fourth `section_64` after
-/// `__bss`, `S_REGULAR | S_ATTR_DEBUG`, alignment 2^2, no relocations; Section 6.3).
-func xaMachoBuildHeader(_ plat: Any?, _ minos: Any?, _ sdk: Any?, _ textSz: Any?, _ dataAddr: Any?, _ dataSz: Any?, _ dataOff: Any?, _ bssAddr: Any?, _ bssSz: Any?, _ vmsize: Any?, _ filesize: Any?, _ trelOff: Any?, _ nTrel: Any?, _ drelOff: Any?, _ nDrel: Any?, _ symOff: Any?, _ nsyms: Any?, _ strOff: Any?, _ strSz: Any?, _ nLoc: Any?, _ nExtdef: Any?, _ afterGlob: Any?, _ nUndef: Any?, _ leaf: Any?) -> Any? {
-    let fo = (leaf == nil ? 480 : 560)
+/// Emit the Mach-O 64-bit header, load commands (with MH_SUBSECTIONS_VIA_SYMBOLS), and 8-byte pad:
+/// 480 bytes base, +80 with `__TEXT,__const` (`ro = #(addr size off)`), +80 with `__ALIEN,__leaf` (`leaf`).
+func xaMachoBuildHeader(_ plat: Any?, _ minos: Any?, _ sdk: Any?, _ textSz: Any?, _ ro: Any?, _ dataAddr: Any?, _ dataSz: Any?, _ dataOff: Any?, _ bssAddr: Any?, _ bssSz: Any?, _ vmsize: Any?, _ filesize: Any?, _ trelOff: Any?, _ nTrel: Any?, _ drelOff: Any?, _ nDrel: Any?, _ symOff: Any?, _ nsyms: Any?, _ strOff: Any?, _ strSz: Any?, _ nLoc: Any?, _ nExtdef: Any?, _ afterGlob: Any?, _ nUndef: Any?, _ leaf: Any?) -> Any? {
+    let nsects = (3 + ((ro == nil ? 0 : 1))) + ((leaf == nil ? 0 : 1))
+    let fo = 240 + (nsects * 80)
     let a0 = ({
         let __th_1 = nil
         let __th_2 = xaMachoPushU32(4277009103, __th_1)
@@ -1271,14 +1269,15 @@ func xaMachoBuildHeader(_ plat: Any?, _ minos: Any?, _ sdk: Any?, _ textSz: Any?
         let __th_8 = xaMachoPushU64(filesize, __th_7)
         let __th_9 = xaMachoPushU32(7, __th_8)
         let __th_10 = xaMachoPushU32(7, __th_9)
-        let __th_11 = xaMachoPushU32((leaf == nil ? 3 : 4), __th_10)
+        let __th_11 = xaMachoPushU32(nsects, __th_10)
         return xaMachoPushU32(0, __th_11)
     }())
+    let a2t = xaMachoPushSect64("__text", "__TEXT", 0, textSz, fo, 4, trelOff, nTrel, 2147484672, a1)
+    let a2r = (ro == nil ? a2t : xaMachoPushSect64("__const", "__TEXT", ro[0], ro[1], ro[2], 4, 0, 0, 0, a2t))
     let a2b = ({
-        let __th_1 = a1
-        let __th_2 = xaMachoPushSect64("__text", "__TEXT", 0, textSz, fo, 4, trelOff, nTrel, 2147484672, __th_1)
-        let __th_3 = xaMachoPushSect64("__data", "__DATA", dataAddr, dataSz, dataOff, 4, drelOff, nDrel, 0, __th_2)
-        return xaMachoPushSect64("__bss", "__DATA", bssAddr, bssSz, 0, 4, 0, 0, 1, __th_3)
+        let __th_1 = a2r
+        let __th_2 = xaMachoPushSect64("__data", "__DATA", dataAddr, dataSz, dataOff, 4, drelOff, nDrel, 0, __th_1)
+        return xaMachoPushSect64("__bss", "__DATA", bssAddr, bssSz, 0, 4, 0, 0, 1, __th_2)
     }())
     let a2 = (leaf == nil ? a2b : xaMachoPushSect64("__leaf", "__ALIEN", leaf[0], leaf[1], leaf[2], 2, 0, 0, 33554432, a2b))
     let a3 = ({
@@ -1317,7 +1316,11 @@ func xaMachoBuildHeader(_ plat: Any?, _ minos: Any?, _ sdk: Any?, _ textSz: Any?
 /// Emit a standard Mach-O 64-bit ARM64 relocatable object (MH_OBJECT) with MH_SUBSECTIONS_VIA_SYMBOLS from an ObjBundle
 /// as one flat byte string (sections are packed into bounded string blocks, never one cons cell per output byte).
 func xaObjMachoEmit(_ bundle0: Any?) -> Any? {
-    let bundle = xaObjPruneBssBundle(bundle0)
+    let rsp = xaObjSplitRodataBundle(xaObjPruneBssBundle(bundle0))
+    let roStr = rsp.0
+    let roSz = Int64(roStr.count)
+    let hasRo = roSz > 0
+    let bundle = rsp.1
     let arch = xaObjBArch(bundle)
     let os = xaObjBOs(bundle)
     let _chkArch = (arch == "aarch64" ? true : fatalError("xa-obj-macho-emit: unsupported arch: " + String(arch)))
@@ -1337,6 +1340,7 @@ func xaObjMachoEmit(_ bundle0: Any?) -> Any? {
         if (!numberp(bssRaw) ||
             bssRaw < 0 ||
             textSz > 2147483647 ||
+            roSz > 2147483647 ||
             dataSz > 2147483647 ||
             bssRaw > 2147483647 ||
             leafSz > 2147483647) {
@@ -1346,9 +1350,12 @@ func xaObjMachoEmit(_ bundle0: Any?) -> Any? {
         }
     }())
     let bssSz = bssRaw
-    let fileoff = (leafStr == nil ? 480 : 560)
-    let dataAddr = xaMachoAlignUp(textSz, 16)
-    let textPad = dataAddr - textSz
+    let fileoff = (480 + ((hasRo != nil ? 80 : 0))) + ((leafStr == nil ? 0 : 80))
+    let roAddr = xaMachoAlignUp(textSz, 16)
+    let textPad = roAddr - textSz
+    let roOff = fileoff + roAddr
+    let dataAddr = (hasRo != nil ? xaMachoAlignUp(roAddr + roSz, 16) : roAddr)
+    let roPad = (hasRo != nil ? dataAddr - (roAddr + roSz) : 0)
     let dataOff = fileoff + dataAddr
     let leafAddr = xaMachoAlignUp(dataAddr + dataSz, 4)
     let leafPad = (leafStr == nil ? 0 : leafAddr - (dataAddr + dataSz))
@@ -1358,33 +1365,22 @@ func xaObjMachoEmit(_ bundle0: Any?) -> Any? {
     let localsIn = xaObjBLocals(bundle)
     let globalsIn = xaObjBGlobals(bundle)
     let trelocsIn = xaObjBTrelocs(bundle)
-    let secSzs = [textSz, dataSz, bssSz]
+    let secAddrs = (hasRo != nil ? [0, roAddr, dataAddr, bssAddr] : [0, dataAddr, bssAddr])
+    let secSzs = (hasRo != nil ? [textSz, roSz, dataSz, bssSz] : [textSz, dataSz, bssSz])
     let tAna = xaMachoAnalyzeText(textStr, textSz, localsIn, globalsIn, trelocsIn)
     let rootsVec = tAna.0
     let candsVec = tAna.1
     let rlen = Int64(rootsVec.count)
     let needB26 = rlen > 1
-    let si0 = xaMachoScanSymDefs(globalsIn, true, [:], [:], [:])
-    let si1 = xaMachoScanSymDefs(localsIn, nil, nth(0, si0), nth(1, si0), nth(2, si0))
+    let si0 = xaMachoScanSymDefs(globalsIn, true, hasRo, [:], [:], [:])
+    let si1 = xaMachoScanSymDefs(localsIn, nil, hasRo, nth(0, si0), nth(1, si0), nth(2, si0))
     let gpos = nth(0, si1)
-    let ancRes = xaMachoAddAnchors(
-        1,
-        0,
-        dataAddr,
-        bssAddr,
-        secSzs,
-        nth(1, si1),
-        nth(2, si1),
-        needB26,
-        [:],
-        [:],
-        nil
-    )
+    let ancRes = xaMachoAddAnchors(1, 0, secAddrs, secSzs, nth(1, si1), nth(2, si1), needB26, [:], [:], nil)
     let locRes = xaMachoBuildLocals(
         localsIn,
         nth(0, ancRes),
-        dataAddr,
-        bssAddr,
+        hasRo,
+        secAddrs,
         secSzs,
         rootsVec,
         needB26,
@@ -1400,8 +1396,8 @@ func xaObjMachoEmit(_ bundle0: Any?) -> Any? {
     let globRes = xaMachoBuildGlobals(
         globalsIn,
         nLoc,
-        dataAddr,
-        bssAddr,
+        hasRo,
+        secAddrs,
         secSzs,
         rootsVec,
         needB26,
@@ -1422,7 +1418,7 @@ func xaObjMachoEmit(_ bundle0: Any?) -> Any? {
     let extSyms = nth(2, extRes)
     let nUndef = nsyms - afterGlob
     let allSyms = xaAppendFast(locSyms, xaAppendFast(globSyms, extSyms))
-    let trelBase = xaMachoEncodeTrelocs(trelocsIn, textSz, locMap, extMap, nil)
+    let trelBase = xaMachoEncodeTrelocs(trelocsIn, textSz, hasRo, locMap, extMap, nil)
     let trelRes = ({
         if needB26 != nil {
             return xaMachoStreamB26Back(
@@ -1450,7 +1446,7 @@ func xaObjMachoEmit(_ bundle0: Any?) -> Any? {
     let textStr2 = nth(0, trelRes)
     let nTrel = nth(1, trelRes)
     let trelStr = nth(2, trelRes)
-    let drelRes = xaMachoEncodeDrelocs(xaObjBDrelocs(bundle), dataSz, locMap, extMap, nil, nil)
+    let drelRes = xaMachoEncodeDrelocs(xaObjBDrelocs(bundle), dataSz, hasRo, locMap, extMap, nil, nil)
     let dataPats = drelRes.0
     let drelEnc = drelRes.1
     let nDrel = xaListLen(drelEnc)
@@ -1472,6 +1468,7 @@ func xaObjMachoEmit(_ bundle0: Any?) -> Any? {
         minos,
         sdk,
         textSz,
+        (hasRo != nil ? [roAddr, roSz, roOff] : nil),
         dataAddr,
         dataSz,
         dataOff,
@@ -1498,6 +1495,8 @@ func xaObjMachoEmit(_ bundle0: Any?) -> Any? {
             hdrStr,
             textStr2,
             xaMachoZerosStr(textPad),
+            roStr,
+            xaMachoZerosStr(roPad),
             xaMachoPatchDataStr(dataStr, 0, dataPats, nil),
             xaMachoZerosStr(leafPad),
             (leafStr == nil ? "" : leafStr),

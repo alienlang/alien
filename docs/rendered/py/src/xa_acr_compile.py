@@ -2678,20 +2678,22 @@ def xa_acr_compile_x64_obj_td_fpc(forms, td, o2_p, preempt_p, lib_p, lib_pfx, nu
             )
             return cons(
                 xa_obj_elf_emit(
-                    xa_emit_x64_obj_bundle_opts(
-                        ncode,
-                        ndata,
-                        head(tail(rt_split)),
-                        gdefs,
-                        ext_syms,
-                        [
-                            cons(sym("lib-p"), lib_p),
-                            cons(sym("lib-pfx"), pfx),
-                            cons(sym("rt-bss-labels"), rt_bss_labels),
-                            cons(sym("tc-r15"), True),
-                            cons(sym("win64"), None),
-                            cons(sym("target"), td1)
-                        ]
+                    xa_obj_mark_ro_ok(
+                        xa_emit_x64_obj_bundle_opts(
+                            ncode,
+                            ndata,
+                            head(tail(rt_split)),
+                            gdefs,
+                            ext_syms,
+                            [
+                                cons(sym("lib-p"), lib_p),
+                                cons(sym("lib-pfx"), pfx),
+                                cons(sym("rt-bss-labels"), rt_bss_labels),
+                                cons(sym("tc-r15"), True),
+                                cons(sym("win64"), None),
+                                cons(sym("target"), td1)
+                            ]
+                        )
                     )
                 ),
                 ffi

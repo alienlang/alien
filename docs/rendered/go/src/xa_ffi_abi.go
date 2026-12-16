@@ -300,6 +300,7 @@ func xaFfiCheckCSymbolNamespace(s any) any {
 			"xclo_",
 			"xstr_",
 			"xsym_",
+			"xsymp_",
 			"xsymn_",
 			"xbig_",
 			"xbign_",

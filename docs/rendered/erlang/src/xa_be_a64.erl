@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 120 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 124 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_be_a64_fixnum_fits/1, xa_be_a64_i32_fits/1, xa_be_a64_align_up/2, xa_be_a64_max2/2, xa_be_a64_op_str/1, xa_be_a64_in_list_p/2, xa_be_a64_join_errs/1, xa_be_a64_u64_to_i64/1, xa_be_a64_parse_hex_i64/1, xa_be_a64_norm_qval_map_alist/3, xa_be_a64_norm_qval_loop/2, xa_be_a64_norm_qval_take/4, xa_be_a64_norm_qval/1, xa_be_a64_fn_lbl/2, xa_be_a64_vec_to_list_loop/4, xa_be_a64_vec_to_list/1, xa_be_a64_cc_code/1, xa_be_a64_invert_cc/1, xa_be_a64_chk_reg31/2, xa_be_a64_chk_u/3, xa_be_a64_chk_s/4, xa_be_a64_u32/1, xa_be_a64_movw_word/4, xa_be_a64_dproc2_word/4, xa_be_a64_dproc2_sh_word/5, xa_be_a64_dproc3_word/5, xa_be_a64_imm12_word/4, xa_be_a64_bitm_word/6, xa_be_a64_ldst_unscaled_word/4, xa_be_a64_ldst_reg_word/5, xa_be_a64_ldst_scaled_word/5, xa_be_a64_pair_word/5, xa_be_a64_v_arr_bits/2, xa_be_a64_v_fp_arr_bits/1, xa_be_a64_v_arr_ebits/1, xa_be_a64_v_across_bits/1, xa_be_a64_v_shr_word/5, xa_be_a64_v_imm5/2, xa_be_a64_v_copy_word/5, xa_be_a64_lookup_lbl/3, xa_be_a64_adrp_words_addr/3, xa_be_a64_adrp_words/4, xa_be_a64_adrp_add_words_addr/4, xa_be_a64_adrp_add_words/5, xa_be_a64_adrp_ldr_words_addr/3, xa_be_a64_adrp_ldr_words/4, xa_be_a64_adrp_str_words_addr/4, xa_be_a64_adrp_str_words/5, xa_be_a64_branch_delta_word/3, xa_be_a64_branch_word/4, xa_be_a64_bcond_word/4, xa_be_a64_bcond_far_words/4, xa_be_a64_cbz_word/5, xa_be_a64_cbz_far_words/5, xa_be_a64_tbz_word/6, xa_be_a64_tbz_far_words/6, xa_be_a64_inst_word/3, xa_be_a64_u64_chunks/1, xa_be_a64_count_eq/3, xa_be_a64_emit_imm64_movk_loop/6, xa_be_a64_emit_imm64_onto/3, xa_be_a64_fx_ctz_shift/2, xa_be_a64_encode_bm_u32/1, xa_be_a64_encode_bm_neg32/1, xa_be_a64_bitmask_match_loop/2, xa_be_a64_count_ones_u64/2, xa_be_a64_encode_bitmask_sub_one/4, xa_be_a64_encode_bitmask_sub/2, xa_be_a64_encode_bitmask/1, xa_be_a64_bm0_op/1, xa_be_a64_emit_bitm_op_onto/7, xa_be_a64_emit_add_off_onto/5, xa_be_a64_ld_unscaled_op/1, xa_be_a64_st_unscaled_op/1, xa_be_a64_ld_scaled_op/1, xa_be_a64_st_scaled_op/1, xa_be_a64_wk_scale/1, xa_be_a64_off_direct_p/2, xa_be_a64_emit_load_off_onto/6, xa_be_a64_emit_store_off_onto/6, xa_be_a64_align_pad/2, xa_be_a64_push_nops_enc/2, xa_be_a64_bind_pending/4, xa_be_a64_form_size/2, xa_be_a64_layout_loop/5, xa_be_a64_widen_bcond_loop/6, xa_be_a64_has_oob_tbz_p/4, xa_be_a64_layout_code_fixpoint/3, xa_be_a64_encode_loop_ex/6, xa_be_a64_encode_loop/5, xa_be_a64_push_ehdr/3, xa_be_a64_push_phdr/7, xa_be_a64_data_seg_layout/2, xa_be_a64_emit_elf/3, xa_be_a64_obj_opt/3, xa_be_a64_obj_sym_kind/5, xa_be_a64_obj_ldst_info/2, xa_be_a64_obj_collect_defs/6, xa_be_a64_obj_collect_bss_defs/3, xa_be_a64_obj_resolve_globals/5, xa_be_a64_obj_encode_code/10, xa_be_a64_obj_encode_data/8, xa_be_a64_qs_routines_ir/0, xa_be_a64_qs_roots_set/3, xa_be_a64_qs_shift_bss_pairs/3, xa_be_a64_init_program_ir_as/5, xa_be_a64_init_program_qs_dispatch/3, xa_be_a64_init_program_qs/4, xa_be_a64_emit_obj_bundle/7]).
+-export([xa_be_a64_fixnum_fits/1, xa_be_a64_i32_fits/1, xa_be_a64_align_up/2, xa_be_a64_max2/2, xa_be_a64_op_str/1, xa_be_a64_in_list_p/2, xa_be_a64_join_errs/1, xa_be_a64_u64_to_i64/1, xa_be_a64_parse_hex_i64/1, xa_be_a64_norm_qval_map_alist/3, xa_be_a64_norm_qval_loop/2, xa_be_a64_norm_qval_take/4, xa_be_a64_norm_qval/1, xa_be_a64_fn_lbl/2, xa_be_a64_vec_to_list_loop/4, xa_be_a64_vec_to_list/1, xa_be_a64_cc_code/1, xa_be_a64_invert_cc/1, xa_be_a64_chk_reg31/2, xa_be_a64_chk_u/3, xa_be_a64_chk_s/4, xa_be_a64_u32/1, xa_be_a64_movw_word/4, xa_be_a64_dproc2_word/4, xa_be_a64_dproc2_sh_word/5, xa_be_a64_dproc3_word/5, xa_be_a64_imm12_word/4, xa_be_a64_bitm_word/6, xa_be_a64_ldst_unscaled_word/4, xa_be_a64_ldst_reg_word/5, xa_be_a64_ldst_scaled_word/5, xa_be_a64_pair_word/5, xa_be_a64_v_arr_bits/2, xa_be_a64_v_fp_arr_bits/1, xa_be_a64_v_arr_ebits/1, xa_be_a64_v_across_bits/1, xa_be_a64_v_shr_word/5, xa_be_a64_v_imm5/2, xa_be_a64_v_copy_word/5, xa_be_a64_lookup_lbl/3, xa_be_a64_adrp_words_addr/3, xa_be_a64_adrp_words/4, xa_be_a64_adrp_add_words_addr/4, xa_be_a64_adrp_add_words/5, xa_be_a64_adrp_ldr_words_addr/3, xa_be_a64_adrp_ldr_words/4, xa_be_a64_adrp_str_words_addr/4, xa_be_a64_adrp_str_words/5, xa_be_a64_branch_delta_word/3, xa_be_a64_branch_word/4, xa_be_a64_bcond_word/4, xa_be_a64_bcond_far_words/4, xa_be_a64_cbz_word/5, xa_be_a64_cbz_far_words/5, xa_be_a64_tbz_word/6, xa_be_a64_tbz_far_words/6, xa_be_a64_inst_word/3, xa_be_a64_u64_chunks/1, xa_be_a64_count_eq/3, xa_be_a64_emit_imm64_movk_loop/6, xa_be_a64_emit_imm64_onto/3, xa_be_a64_fx_ctz_shift/2, xa_be_a64_encode_bm_u32/1, xa_be_a64_encode_bm_neg32/1, xa_be_a64_bitmask_match_loop/2, xa_be_a64_count_ones_u64/2, xa_be_a64_encode_bitmask_sub_one/4, xa_be_a64_encode_bitmask_sub/2, xa_be_a64_encode_bitmask/1, xa_be_a64_bm0_op/1, xa_be_a64_emit_bitm_op_onto/7, xa_be_a64_emit_add_off_onto/5, xa_be_a64_ld_unscaled_op/1, xa_be_a64_st_unscaled_op/1, xa_be_a64_ld_scaled_op/1, xa_be_a64_st_scaled_op/1, xa_be_a64_wk_scale/1, xa_be_a64_off_direct_p/2, xa_be_a64_emit_load_off_onto/6, xa_be_a64_emit_store_off_onto/6, xa_be_a64_align_pad/2, xa_be_a64_push_nops_enc/2, xa_be_a64_bind_pending/4, xa_be_a64_form_size/2, xa_be_a64_layout_loop/5, xa_be_a64_widen_bcond_loop/6, xa_be_a64_has_oob_tbz_p/4, xa_be_a64_layout_code_fixpoint/3, xa_be_a64_encode_loop_ex/6, xa_be_a64_encode_loop/5, xa_be_a64_push_ehdr/3, xa_be_a64_push_phdr/7, xa_be_a64_data_seg_layout/2, xa_be_a64_emit_elf/3, xa_be_a64_obj_opt/3, xa_be_a64_obj_sym_kind/5, xa_be_a64_obj_ldst_info/2, xa_be_a64_obj_collect_defs/6, xa_be_a64_obj_data_defs/5, xa_be_a64_obj_collect_bss_defs/3, xa_be_a64_obj_resolve_globals/5, xa_be_a64_obj_encode_code/10, xa_be_a64_obj_encode_data/8, xa_be_a64_qs_routines_ir/0, xa_be_a64_qs_roots_set/3, xa_be_a64_qs_shift_bss_pairs/3, xa_be_a64_init_program_ir_as/5, xa_be_a64_init_program_qs_dispatch/3, xa_be_a64_init_program_qs/4, xa_be_a64_emit_obj_bundle/7]).
 -export_type([xa_be_a64_str_list/0, xa_be_a64_i64_list/0, xa_be_a64_i64_pair/0, xa_be_a64_slot_map/0, xa_be_a64_reg_off_list/0, xa_be_a64_reg_pair_list/0, xa_be_a64_alist/2]).
 
 %% List of AArch64 register names, labels, or symbol strings.
@@ -2233,6 +2233,102 @@ xa_be_a64_obj_collect_defs(Forms, Sec, Lbls, Kind, Seen, Acc) ->
             end
     end.
 
+%% True when `forms` contains an `align32` directive (exceeding 16B `.data`/`.rodata` section alignment).
+% local
+xa_be_a64_has_a32_p(Forms) ->
+    case (Forms =:= nil orelse Forms =:= []) of
+        true -> nil;
+        false -> case (al_pairp(al_car(Forms)) andalso (al_car(al_car(Forms)) =:= align32)) of
+            true -> true;
+            false -> xa_be_a64_has_a32_p(al_cdr(Forms))
+        end
+    end.
+
+%% Sum exact payload bytes following a label up to an explicit `lbl`/`align8`/`align16` terminator; unknown forms fail closed to 0.
+% local
+xa_be_a64_data_payload_sz(Forms, Acc) ->
+    case (Forms =:= nil orelse Forms =:= []) of
+        true -> Acc;
+        false ->
+            case (not al_pairp(al_car(Forms))) of
+                true -> 0;
+                false ->
+                    F = al_car(Forms),
+                    case al_car(F) of
+                        AlCase_1 when AlCase_1 =:= lbl; AlCase_1 =:= align8; AlCase_1 =:= align16 -> Acc;
+                        AlCase_2 when AlCase_2 =:= u64; AlCase_2 =:= 'u64-lbl'; AlCase_2 =:= addr -> xa_be_a64_data_payload_sz(al_cdr(Forms), al_wrap((Acc + 8)));
+                        bytes -> xa_be_a64_data_payload_sz(al_cdr(Forms), al_wrap((Acc + al_len(al_nth(1, F)))));
+                        zeros -> N = al_nth(1, F),
+                        case (is_number(N) andalso (not is_float(N)) andalso (N >= 0)) of
+                            true -> xa_be_a64_data_payload_sz(al_cdr(Forms), al_wrap((Acc + N)));
+                            false -> 0
+                        end;
+                        _ -> 0
+                    end
+            end
+    end.
+
+%% Emit `(nm 'data off psz 'obj)` records for all alias labels in `grp` onto reversed `acc`.
+% local
+xa_be_a64_obj_flush_dgrp(Grp, Psz, Acc) ->
+    case (Grp =:= nil orelse Grp =:= []) of
+        true -> Acc;
+        false ->
+            xa_be_a64_obj_flush_dgrp(
+                al_cdr(Grp),
+                Psz,
+                al_cons(xa_obj_mk_sym(al_car(al_car(Grp)), data, al_cdr(al_car(Grp)), Psz, obj), Acc)
+            )
+    end.
+
+%% Collect `.data` symbol defs with producer-emitted payload extents from `data-forms` (excluding `align*` fill).
+xa_be_a64_obj_data_defs(Forms, Lbls, Seen, Grp, Acc) ->
+    case (Forms =:= nil orelse Forms =:= []) of
+        true ->
+            lists:reverse(case (Grp =:= nil orelse Grp =:= []) of
+    true -> Acc;
+    false -> xa_be_a64_obj_flush_dgrp(lists:reverse(Grp), 0, Acc)
+end);
+        false ->
+            Form = al_car(Forms),
+            case ((is_list(Form) andalso Form =/= []) andalso (al_car(Form) =:= lbl)) of
+                true ->
+                    Nm = al_nth(1, Form),
+                    case ((not is_list(Nm)) orelse maps:is_key(Nm, Seen)) of
+                        true -> xa_be_a64_obj_data_defs(al_cdr(Forms), Lbls, Seen, Grp, Acc);
+                        false ->
+                            Info = maps:get(Nm, Lbls, nil),
+                            Off = case (is_list(Info) andalso Info =/= []) of
+                                true -> al_car(Info);
+                                false -> Info
+                            end,
+                            case (not is_number(Off)) of
+                                true -> error(("xa-be-a64-obj-data-defs: undefined data label: " ++ Nm));
+                                false ->
+                                    xa_be_a64_obj_data_defs(
+                                        al_cdr(Forms),
+                                        Lbls,
+                                        al_put(Seen, Nm, true),
+                                        al_cons(al_cons(Nm, Off), Grp),
+                                        Acc
+                                    )
+                            end
+                    end;
+                false ->
+                    case (Grp =:= nil orelse Grp =:= []) of
+                        true -> xa_be_a64_obj_data_defs(al_cdr(Forms), Lbls, Seen, nil, Acc);
+                        false ->
+                            xa_be_a64_obj_data_defs(
+                                al_cdr(Forms),
+                                Lbls,
+                                Seen,
+                                nil,
+                                xa_be_a64_obj_flush_dgrp(lists:reverse(Grp), xa_be_a64_data_payload_sz(Forms, 0), Acc)
+                            )
+                    end
+            end
+    end.
+
 %% Collect .bss local-def records from (name . off) pairs plus xa_bss_base.
 xa_be_a64_obj_collect_bss_defs(Pairs, Seen, Acc) ->
     case (Pairs =:= nil orelse Pairs =:= []) of
@@ -2974,7 +3070,10 @@ xa_be_a64_emit_obj_bundle(CodeForms0, DataForms0, BssSize0, GlobalDefs, ExtSyms,
     TextRelocs = al_nth(0, Tmap),
     DataRelocs = al_nth(0, Dmap),
     TDefs = xa_be_a64_obj_collect_defs(Wcode, text, TextLbls, func, #{}, nil),
-    DDefs = xa_be_a64_obj_collect_defs(DataForms, data, DataLbls, obj, #{}, nil),
+    DDefs = case al_truthy(xa_be_a64_has_a32_p(DataForms)) of
+        true -> xa_be_a64_obj_collect_defs(DataForms, data, DataLbls, obj, #{}, nil);
+        false -> xa_be_a64_obj_data_defs(DataForms, DataLbls, #{}, nil, nil)
+    end,
     BDefs = xa_be_a64_obj_collect_bss_defs(BssPairs, #{}, nil),
     LocalDefs = xa_append_fast(TDefs, xa_append_fast(DDefs, xa_append_fast(BDefs, lists:reverse(al_nth(1, Dmap))))),
     ResolvedGlobals = xa_be_a64_obj_resolve_globals(GlobalDefs, TextLbls, DataLbls, BssLbls, nil),

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 120 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 124 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2232,6 +2232,71 @@ def xa_be_a64_obj_collect_defs(forms, sec, lbls, kind, seen, acc):
         else:
             return xa_be_a64_obj_collect_defs(tail(forms), sec, lbls, kind, seen, acc)
 
+# True when `forms` contains an `align32` directive (exceeding 16B `.data`/`.rodata` section alignment).
+# local
+def xa_be_a64_has_a32_p(forms):
+    if (forms is None):
+        return None
+    elif (pairp(head(forms)) and al_eq(head(head(forms)), sym("align32"))):
+        return True
+    else:
+        return xa_be_a64_has_a32_p(tail(forms))
+
+# Sum exact payload bytes following a label up to an explicit `lbl`/`align8`/`align16` terminator; unknown forms fail closed to 0.
+# local
+def xa_be_a64_data_payload_sz(forms, acc):
+    if (forms is None):
+        return acc
+    elif (not pairp(head(forms))):
+        return 0
+    else:
+        f = head(forms)
+        __xar_case_k = head(f)
+        if al_equal(__xar_case_k, sym("lbl")) or al_equal(__xar_case_k, sym("align8")) or al_equal(__xar_case_k, sym("align16")):
+            return acc
+        elif al_equal(__xar_case_k, sym("u64")) or al_equal(__xar_case_k, sym("u64-lbl")) or al_equal(__xar_case_k, sym("addr")):
+            return xa_be_a64_data_payload_sz(tail(forms), al_wrap((acc + 8)))
+        elif al_equal(__xar_case_k, sym("bytes")):
+            return xa_be_a64_data_payload_sz(tail(forms), al_wrap((acc + al_len(nth(1, f)))))
+        elif al_equal(__xar_case_k, sym("zeros")):
+            n = nth(1, f)
+            if (numberp(n) and (not f64p(n)) and (n >= 0)):
+                return xa_be_a64_data_payload_sz(tail(forms), al_wrap((acc + n)))
+            else:
+                return 0
+        else:
+            return 0
+
+# Emit `(nm 'data off psz 'obj)` records for all alias labels in `grp` onto reversed `acc`.
+# local
+def xa_be_a64_obj_flush_dgrp(grp, psz, acc):
+    if (grp is None):
+        return acc
+    else:
+        return xa_be_a64_obj_flush_dgrp(tail(grp), psz, cons(xa_obj_mk_sym(head(head(grp)), sym("data"), tail(head(grp)), psz, sym("obj")), acc))
+
+# Collect `.data` symbol defs with producer-emitted payload extents from `data-forms` (excluding `align*` fill).
+def xa_be_a64_obj_data_defs(forms, lbls, seen, grp, acc):
+    if (forms is None):
+        return reverse((acc if (grp is None) else xa_be_a64_obj_flush_dgrp(reverse(grp), 0, acc)))
+    else:
+        form = head(forms)
+        if (pairp(form) and al_eq(head(form), sym("lbl"))):
+            nm = nth(1, form)
+            if ((not stringp(nm)) or (nm in seen)):
+                return xa_be_a64_obj_data_defs(tail(forms), lbls, seen, grp, acc)
+            else:
+                info = lbls.get(nm)
+                off = (head(info) if pairp(info) else info)
+                if (not numberp(off)):
+                    raise RuntimeError(("xa-be-a64-obj-data-defs: undefined data label: " + nm))
+                else:
+                    return xa_be_a64_obj_data_defs(tail(forms), lbls, map_put(seen, nm, True), cons(cons(nm, off), grp), acc)
+        elif (grp is None):
+            return xa_be_a64_obj_data_defs(tail(forms), lbls, seen, None, acc)
+        else:
+            return xa_be_a64_obj_data_defs(tail(forms), lbls, seen, None, xa_be_a64_obj_flush_dgrp(reverse(grp), xa_be_a64_data_payload_sz(forms, 0), acc))
+
 # Collect .bss local-def records from (name . off) pairs plus xa_bss_base.
 def xa_be_a64_obj_collect_bss_defs(pairs, seen, acc):
     if (pairs is None):
@@ -2679,7 +2744,11 @@ def xa_be_a64_emit_obj_bundle(code_forms0, data_forms0, bss_size0, global_defs, 
     text_relocs = nth(0, tmap)
     data_relocs = nth(0, dmap)
     t_defs = xa_be_a64_obj_collect_defs(wcode, sym("text"), text_lbls, sym("func"), {}, None)
-    d_defs = xa_be_a64_obj_collect_defs(data_forms, sym("data"), data_lbls, sym("obj"), {}, None)
+    d_defs = (
+        xa_be_a64_obj_collect_defs(data_forms, sym("data"), data_lbls, sym("obj"), {}, None)
+        if al_truthy(xa_be_a64_has_a32_p(data_forms))
+        else xa_be_a64_obj_data_defs(data_forms, data_lbls, {}, None, None)
+    )
     b_defs = xa_be_a64_obj_collect_bss_defs(bss_pairs, {}, None)
     local_defs = xa_append_fast(t_defs, xa_append_fast(d_defs, xa_append_fast(b_defs, reverse(nth(1, dmap)))))
     resolved_globals = xa_be_a64_obj_resolve_globals(global_defs, text_lbls, data_lbls, bss_lbls, None)

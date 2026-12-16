@@ -2445,7 +2445,7 @@ func xaObjEmitX64Freestanding(_ lmod1: Any?, _ cmod0: Any?, _ topFn: Any?, _ exp
         ("win64", nil),
         ("target", tgtDesc)
     ]
-    let bundle = xaEmitX64ObjBundleOpts(ncode, ndata, 0, gdefs, nil, bopts)
+    let bundle = xaObjMarkRoOk(xaEmitX64ObjBundleOpts(ncode, ndata, 0, gdefs, nil, bopts))
     return xaObjEmitElfWithDbg(bundle, cmod0, tgtDesc)
 }
 

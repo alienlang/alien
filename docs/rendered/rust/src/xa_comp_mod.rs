@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 163 fns, 0 structs | 5 effectful]
+// [Alien pure view (rust) | 164 fns, 0 structs | 5 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -713,7 +713,7 @@ pub fn xa_init_syms_buf(symord: Val, objpfx: Val, buf: Val) -> Val {
         let n = xa_list_len(symord);
         let id0 = head(head(symord)).to_string();
         let slbl0 = (if (objpfx.len() == 0) { concat("xsym_", id0) } else { xa_cat3(objpfx, "xsym_", id0) });
-        let nlbl0 = (if (objpfx.len() == 0) { concat("xsymn_", id0) } else { xa_cat3(objpfx, "xsymn_", id0) });
+        let plbl0 = (if (objpfx.len() == 0) { concat("xsymp_", id0) } else { xa_cat3(objpfx, "xsymp_", id0) });
         let l_lp = concat(".Lsi_lp_", objpfx);
         let l_dn = concat(".Lsi_dn_", objpfx);
         xa_asm(
@@ -723,11 +723,12 @@ pub fn xa_init_syms_buf(symord: Val, objpfx: Val, buf: Val) -> Val {
             label(l_lp),
             cmp_ri(3, al_wrap((n * 8))),
             jcc("ae", l_dn),
-            lea_rip(7, nlbl0),
+            lea_rip(7, plbl0),
             mov_rr(10, 14),
             shr_ri(10, 3),
             add_rr(7, 10),
-            movzx_rm8(6, 7, -1),
+            movzx_rm8(6, 7, 0),
+            add_ri(7, 1),
             lea_rm(11, 6, 2),
             shl_ri(11, 3),
             add_rr(14, 11),
@@ -1361,7 +1362,13 @@ pub fn xa_emit_data_symstrs(symord: Val, mod_: Val, acc: Val) -> Val {
     if symord.is_none() {
         acc
     } else {
-        xa_emit_data_symstrs_loop(symord, mod_, xa_init_syms_loop_p(symord), acc)
+        let pfx_p = xa_init_syms_loop_p(symord);
+        let acc1 = if al_truthy(&(pfx_p)) {
+            xa_asm(acc, label(xa_obj_sym("xsymp_", head(head(symord)), mod_)))
+        } else {
+            acc
+        };
+        xa_emit_data_symstrs_loop(symord, mod_, pfx_p, acc1)
     }
 }
 
@@ -1866,21 +1873,12 @@ pub fn xa_air_pool_raw_data(xs: Val) -> Val {
     }
 }
 
-/// Emit the shared user `.data` globals, strings, and constant-pool prefix (through `d8b`) for `mod`.
+/// Emit immutable constant pools (`symstrs`, `bigstrs`, `strs`, `xcmdata`) for `mod` ahead of mutable user globals.
 // local
 fn xa_emit_user_data_prefix(mod_: Val, pool_p: Val) -> Val {
     let rbigs = reverse(xa_cmod_xcmbigord(mod_));
     let rsyms = reverse(xa_cmod_xcmsymord(mod_));
-    let d0 = xa_asm(None, label("xa_user_globals_start"), label("xa_const_globals_start"));
-    let d4 = {
-        let __th_1 = d0;
-        let __th_2 = xa_emit_data_bigslots(rbigs, mod_, __th_1);
-        let __th_3 = xa_emit_data_quoslots(reverse(xa_cmod_xcmquos(mod_)), mod_, __th_2);
-        xa_emit_data_symslots(rsyms, mod_, __th_3)
-    };
-    let d4d = xa_emit_data_globs(reverse(xa_cmod_xcmglobord(mod_)), mod_, xa_asm(d4, label("xa_const_globals_end"), label("xa_mut_globals_start")));
-    let d5 = xa_asm(d4d, label("xa_mut_globals_end"), label("xa_user_globals_end"));
-    let __th_1 = d5;
+    let __th_1 = None;
     let __th_2 = xa_emit_data_symstrs(rsyms, mod_, __th_1);
     let __th_3 = xa_emit_data_bigstrs(rbigs, mod_, __th_2);
     let __th_4 = xa_emit_data_strs(reverse(xa_cmod_xcmstrord(mod_)), mod_, __th_3);
@@ -1892,6 +1890,22 @@ fn xa_emit_user_data_prefix(mod_: Val, pool_p: Val) -> Val {
         },
         __th_4
     )
+}
+
+/// Append mutable user global slots (`xa_user_globals_start..end`) after closures/tables so end markers never alias RO pools.
+// local
+fn xa_emit_user_data_globals(mod_: Val, acc: Val) -> Val {
+    let rbigs = reverse(xa_cmod_xcmbigord(mod_));
+    let rsyms = reverse(xa_cmod_xcmsymord(mod_));
+    let d0 = xa_asm(acc, align8(), label("xa_user_globals_start"), label("xa_const_globals_start"));
+    let d4 = {
+        let __th_1 = d0;
+        let __th_2 = xa_emit_data_bigslots(rbigs, mod_, __th_1);
+        let __th_3 = xa_emit_data_quoslots(reverse(xa_cmod_xcmquos(mod_)), mod_, __th_2);
+        xa_emit_data_symslots(rsyms, mod_, __th_3)
+    };
+    let d4d = xa_emit_data_globs(reverse(xa_cmod_xcmglobord(mod_)), mod_, xa_asm(d4, label("xa_const_globals_end"), label("xa_mut_globals_start")));
+    xa_asm(d4d, label("xa_mut_globals_end"), label("xa_user_globals_end"))
 }
 
 /// Build user `.data` with optional constant pooling, `BTBL2`, and closure shaking (`live-m`).
@@ -1908,7 +1922,8 @@ pub fn xa_build_user_data_opts_live(mod_: Val, pool_p: Val, btbl_p: Val, live_m:
     };
     let __th_1 = d12;
     let __th_2 = xa_emit_data_prof_table(mod_, __th_1);
-    reverse(__th_2)
+    let __th_3 = xa_emit_user_data_globals(mod_, __th_2);
+    reverse(__th_3)
 }
 
 /// Build user `.data` with optional constant pooling and `BTBL2` backtrace table (retains all closures for JIT/legacy).
@@ -2165,11 +2180,11 @@ pub fn xa_build_user_data_shaken_fns_opts(mod_: Val, live_m: Val, kept_fns: Val,
             xa_emit_exports_term_onto(d11)
         };
         reverse(
-            if al_truthy(&(xa_sb_has_p("xa_prof_table", live_m))) {
+            xa_emit_user_data_globals(mod2, if al_truthy(&(xa_sb_has_p("xa_prof_table", live_m))) {
                 xa_emit_data_prof_table(mod2, d12)
             } else {
                 d12
-            }
+            })
         )
     }
 }
@@ -2191,7 +2206,7 @@ pub fn xa_build_user_data_shaken(mod_: Val, live_m: Val) -> Val {
         } else {
             d9
         };
-        reverse(d10)
+        reverse(xa_emit_user_data_globals(mod_, d10))
     }
 }
 

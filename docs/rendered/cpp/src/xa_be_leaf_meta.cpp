@@ -892,7 +892,7 @@ template <typename C> inline std::string al_bytes_concat(const C& xs) {
   if (al_eq(m, al_sym("elf"))) {
     return xa_obj_elf_emit(pb);
   } else if (al_eq(m, al_sym("manifest"))) {
-    return xa_obj_leaf_manifest(pb);
+    return xa_obj_leaf_manifest(al_tail(xa_obj_split_rodata_bundle(xa_obj_prune_bss_bundle(pb))));
   } else {
     return xa_obj_macho_emit(pb);
   }

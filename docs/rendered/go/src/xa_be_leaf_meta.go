@@ -555,7 +555,7 @@ func xaObjLeafAppleEmit(pb any, td any) any {
 	if alEq(m, alSym("elf")) {
 		return xaObjElfEmit(pb)
 	} else if alEq(m, alSym("manifest")) {
-		return xaObjLeafManifest(pb)
+		return xaObjLeafManifest(alTail(xaObjSplitRodataBundle(xaObjPruneBssBundle(pb))))
 	} else {
 		return xaObjMachoEmit(pb)
 	}

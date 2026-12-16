@@ -868,10 +868,12 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
   }
 }
 
-/// Map logical section symbol (text/data/bss) to COFF section number (1=.text, 3=.data, 4=.bss).
+/// Map logical section symbol (text/rodata/data/bss) to COFF section number (1=.text, 2=.rdata, 3=.data, 4=.bss).
 [[nodiscard]] AlVal xa_obj_coff_sec_num(auto sec) {
   if (al_eq(sec, al_sym("text")) || al_equal(sec, "text")) {
     return int64_t{1};
+  } else if (al_eq(sec, al_sym("rodata")) || al_equal(sec, "rodata")) {
+    return int64_t{2};
   } else if (al_eq(sec, al_sym("data")) || al_equal(sec, "data")) {
     return int64_t{3};
   } else if (al_eq(sec, al_sym("bss")) || al_equal(sec, "bss")) {
@@ -881,10 +883,12 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
   }
 }
 
-/// Map logical section symbol (text/data/bss) to its COFF section symbol table index (0, 4, 6).
+/// Map logical section symbol (text/rodata/data/bss) to its COFF section symbol table index (0, 2, 4, 6).
 [[nodiscard]] AlVal xa_obj_coff_sec_sym_idx(auto sec) {
   if (al_eq(sec, al_sym("text")) || al_equal(sec, "text")) {
     return int64_t{0};
+  } else if (al_eq(sec, al_sym("rodata")) || al_equal(sec, "rodata")) {
+    return int64_t{2};
   } else if (al_eq(sec, al_sym("data")) || al_equal(sec, "data")) {
     return int64_t{4};
   } else if (al_eq(sec, al_sym("bss")) || al_equal(sec, "bss")) {
@@ -894,11 +898,13 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
   }
 }
 
-/// Return the byte length of logical section `sec` (text/data/bss), failing closed on unknown section kinds.
+/// Return the byte length of logical section `sec` (text/rodata/data/bss), failing closed on unknown section kinds.
 // local
-[[nodiscard]] AlVal xa_obj_coff_sec_sz(auto sec, auto text_sz, auto data_sz, auto bss_sz) {
+[[nodiscard]] AlVal xa_obj_coff_sec_sz(auto sec, auto text_sz, auto ro_sz, auto data_sz, auto bss_sz) {
   if (al_eq(sec, al_sym("text")) || al_equal(sec, "text")) {
     return text_sz;
+  } else if (al_eq(sec, al_sym("rodata")) || al_equal(sec, "rodata")) {
+    return ro_sz;
   } else if (al_eq(sec, al_sym("data")) || al_equal(sec, "data")) {
     return data_sz;
   } else if (al_eq(sec, al_sym("bss")) || al_equal(sec, "bss")) {
@@ -910,17 +916,19 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
 
 /// Validate defined symbol names, section kinds, offset/size bounds, and (when `dup-p`) duplicate global names.
 // local
-[[nodiscard]] AlVal xa_obj_coff_check_syms(auto syms, auto text_sz, auto data_sz, auto bss_sz, auto dup_p, auto seen) {
+[[nodiscard]] AlVal xa_obj_coff_check_syms(auto syms, auto text_sz, auto ro_sz, auto data_sz, auto bss_sz, auto dup_p, auto seen) {
   if (al_is_null(syms)) {
     return seen;
   } else {
     const auto s = al_head(syms);
     const auto nm = xa_obj_sym_name(s);
-    const auto lim = xa_obj_coff_sec_sz(xa_obj_sym_sec(s), text_sz, data_sz, bss_sz);
+    const auto lim = xa_obj_coff_sec_sz(xa_obj_sym_sec(s), text_sz, ro_sz, data_sz, bss_sz);
     const auto off = xa_obj_sym_off(s);
     const auto sz = xa_obj_sym_size(s);
     if (al_is_null(xa_obj_sym_name_valid_p(nm))) {
       throw std::runtime_error(al_str("xa-obj-coff-emit: symbol name must be non-empty and contain no NUL bytes"));
+    } else if (al_truthy(xa_obj_rodata_sec_p(xa_obj_sym_sec(s))) && (ro_sz <= int64_t{0})) {
+      throw std::runtime_error(al_str(al_cat("xa-obj-coff-emit: rodata symbol without .rdata payload: ", nm)));
     } else if (al_truthy(dup_p) && al_has(seen, nm)) {
       throw std::runtime_error(al_str(al_cat("xa-obj-coff-emit: duplicate global symbol: ", nm)));
     } else if ((!al_is_int(off)) ||
@@ -936,6 +944,7 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
       return xa_obj_coff_check_syms(
         al_tail(syms),
         text_sz,
+        ro_sz,
         data_sz,
         bss_sz,
         dup_p,
@@ -1198,13 +1207,14 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
   }
 }
 
-/// Emit a complete PE/COFF AMD64 .obj byte list from an already-pruned x86-64 ObjBundle and optional DWARF 4 section
-/// list `dsecs`. Keeps `.text`, `.rdata`, `.data`, `.bss`, `.xdata`, and `.pdata` section bytes identical whether
-/// `dsecs` is nil or not.
+/// Emit a complete PE/COFF AMD64 .obj byte list from an already-pruned/split x86-64 ObjBundle, read-only `.rdata`
+/// payload `ro-str`, and optional DWARF 4 section list `dsecs`. Keeps `.text`, `.rdata`, `.data`, `.bss`, `.xdata`,
+/// and `.pdata` section bytes identical whether `dsecs` is nil or not.
 // local
-[[nodiscard]] AlVal xa_obj_coff_emit_with_dsecs(auto bundle, auto dsecs) {
+[[nodiscard]] AlVal xa_obj_coff_emit_with_dsecs(auto bundle, auto ro_str, auto dsecs) {
   const auto text_payload = xa_obj_b_text(bundle);
   const auto text_sz = xa_obj_coff_payload_len(text_payload);
+  const auto ro_sz = al_len(ro_str);
   const auto data_payload = xa_obj_b_data(bundle);
   const auto data_sz = xa_obj_coff_payload_len(data_payload);
   const auto bss_sz = xa_obj_b_bss(bundle);
@@ -1212,6 +1222,7 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     if ((!al_is_int(bss_sz)) ||
       (bss_sz < int64_t{0}) ||
       (text_sz > int64_t{2147483647}) ||
+      (ro_sz > int64_t{2147483647}) ||
       (data_sz > int64_t{2147483647}) ||
       (bss_sz > int64_t{2147483647})) {
       throw std::runtime_error(al_str("xa-obj-coff-emit: section size out of 32-bit COFF range"));
@@ -1235,8 +1246,8 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
   const auto np_rels = xa_list_len(prelocs);
   const auto ndw = xa_list_len(dsecs);
   const auto nsec = al_fx_add(int64_t{6}, ndw);
-  [[maybe_unused]] const auto _lchk = xa_obj_coff_check_syms(locals_in, text_sz, data_sz, bss_sz, nullptr, AlMap{});
-  const auto gset = xa_obj_coff_check_syms(globals_in, text_sz, data_sz, bss_sz, true, AlMap{});
+  [[maybe_unused]] const auto _lchk = xa_obj_coff_check_syms(locals_in, text_sz, ro_sz, data_sz, bss_sz, nullptr, AlMap{});
+  const auto gset = xa_obj_coff_check_syms(globals_in, text_sz, ro_sz, data_sz, bss_sz, true, AlMap{});
   const auto local_m = xa_obj_coff_index_locals(locals_in, AlMap{});
   const auto flocals = xa_obj_coff_filter_locals(locals_in, gset, nullptr);
   const auto nt_rels = xa_list_len(trelocs_in);
@@ -1264,7 +1275,7 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     al_nth(int64_t{2}, sr0),
     sa0
   );
-  const auto sa1 = xa_obj_coff_push_aux_sec(int64_t{0}, int64_t{0}, int64_t{2}, al_nth(int64_t{0}, sr1));
+  const auto sa1 = xa_obj_coff_push_aux_sec(ro_sz, int64_t{0}, int64_t{2}, al_nth(int64_t{0}, sr1));
   const auto sr2 = xa_obj_coff_push_sym(
     ".data",
     int64_t{0},
@@ -1373,8 +1384,12 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
   const auto after_text = al_fx_add(hdr_end, text_sz);
   const auto trel_ptr = al_if((nt_rels > int64_t{0}), [&]() { return after_text; }, [&]() { return int64_t{0}; });
   const auto after_trel = al_fx_add(after_text, xa_obj_coff_reloc_tbl_sz(nt_rels));
-  const auto data_off = xa_obj_elf_align(after_trel, int64_t{4});
-  const auto pad_data = al_fx_sub(data_off, after_trel);
+  const auto rdata_off = al_if((ro_sz > int64_t{0}), [&]() { return xa_obj_elf_align(after_trel, int64_t{16}); }, [&]() { return after_trel; });
+  const auto pad_rdata = al_fx_sub(rdata_off, after_trel);
+  const auto rdata_ptr = al_if((ro_sz > int64_t{0}), [&]() { return rdata_off; }, [&]() { return int64_t{0}; });
+  const auto after_rdata = al_fx_add(rdata_off, ro_sz);
+  const auto data_off = xa_obj_elf_align(after_rdata, int64_t{4});
+  const auto pad_data = al_fx_sub(data_off, after_rdata);
   const auto data_ptr = al_if((data_sz > int64_t{0}), [&]() { return data_off; }, [&]() { return int64_t{0}; });
   const auto after_data = al_fx_add(data_off, data_sz);
   const auto drel_ptr = al_if((nd_rels > int64_t{0}), [&]() { return after_data; }, [&]() { return int64_t{0}; });
@@ -1415,11 +1430,11 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     );
     [[maybe_unused]] const auto _x_th_4 = xa_obj_coff_push_shdr(
       ".rdata",
+      ro_sz,
+      rdata_ptr,
       int64_t{0},
       int64_t{0},
-      int64_t{0},
-      int64_t{0},
-      int64_t{1077936192},
+      int64_t{1078984768},
       _x_th_3
     );
     [[maybe_unused]] const auto _x_th_5 = xa_obj_coff_push_shdr(
@@ -1461,26 +1476,32 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     [[maybe_unused]] const auto _x_th_9 = xa_obj_coff_push_dw_shdrs(dw_shnames, dw_lays, _x_th_8);
     [[maybe_unused]] const auto _x_th_10 = xa_obj_coff_push_payload_patched(text_payload, tpatch_m, _x_th_9);
     [[maybe_unused]] const auto _x_th_11 = xa_obj_coff_push_reloc_tbl(trelocs, nt_rels, _x_th_10);
-    [[maybe_unused]] const auto _x_th_12 = xa_gcd_zeros(pad_data, _x_th_11);
-    [[maybe_unused]] const auto _x_th_13 = xa_obj_coff_push_payload_patched(data_payload, dpatch_m, _x_th_12);
-    [[maybe_unused]] const auto _x_th_14 = xa_obj_coff_push_reloc_tbl(drelocs, nd_rels, _x_th_13);
-    [[maybe_unused]] const auto _x_th_15 = xa_gcd_zeros(pad_xdata, _x_th_14);
-    [[maybe_unused]] const auto _x_th_16 = xa_obj_elf_push_bytes_list(xdata_bytes, _x_th_15);
-    [[maybe_unused]] const auto _x_th_17 = xa_gcd_zeros(pad_pdata, _x_th_16);
-    [[maybe_unused]] const auto _x_th_18 = xa_obj_elf_push_bytes_list(pdata_bytes, _x_th_17);
-    [[maybe_unused]] const auto _x_th_19 = xa_obj_coff_push_reloc_tbl(prelocs, np_rels, _x_th_18);
-    [[maybe_unused]] const auto _x_th_20 = xa_obj_coff_push_dw_bodies(dsecs, dw_lays, _x_th_19);
-    [[maybe_unused]] const auto _x_th_21 = xa_obj_elf_push_bytes_list(sym_bytes, _x_th_20);
-    [[maybe_unused]] const auto _x_th_22 = xa_obj_elf_push_u32(str_sz, _x_th_21);
-    return xa_obj_elf_push_bytes_list(al_reverse(str_rev), _x_th_22);
+    [[maybe_unused]] const auto _x_th_12 = xa_gcd_zeros(pad_rdata, _x_th_11);
+    [[maybe_unused]] const auto _x_th_13 = xa_obj_coff_push_payload_patched(ro_str, AlMap{}, _x_th_12);
+    [[maybe_unused]] const auto _x_th_14 = xa_gcd_zeros(pad_data, _x_th_13);
+    [[maybe_unused]] const auto _x_th_15 = xa_obj_coff_push_payload_patched(data_payload, dpatch_m, _x_th_14);
+    [[maybe_unused]] const auto _x_th_16 = xa_obj_coff_push_reloc_tbl(drelocs, nd_rels, _x_th_15);
+    [[maybe_unused]] const auto _x_th_17 = xa_gcd_zeros(pad_xdata, _x_th_16);
+    [[maybe_unused]] const auto _x_th_18 = xa_obj_elf_push_bytes_list(xdata_bytes, _x_th_17);
+    [[maybe_unused]] const auto _x_th_19 = xa_gcd_zeros(pad_pdata, _x_th_18);
+    [[maybe_unused]] const auto _x_th_20 = xa_obj_elf_push_bytes_list(pdata_bytes, _x_th_19);
+    [[maybe_unused]] const auto _x_th_21 = xa_obj_coff_push_reloc_tbl(prelocs, np_rels, _x_th_20);
+    [[maybe_unused]] const auto _x_th_22 = xa_obj_coff_push_dw_bodies(dsecs, dw_lays, _x_th_21);
+    [[maybe_unused]] const auto _x_th_23 = xa_obj_elf_push_bytes_list(sym_bytes, _x_th_22);
+    [[maybe_unused]] const auto _x_th_24 = xa_obj_elf_push_u32(str_sz, _x_th_23);
+    return xa_obj_elf_push_bytes_list(al_reverse(str_rev), _x_th_24);
   }();
   return al_reverse(out_rev);
 }
 
 /// Emit a complete PE/COFF AMD64 .obj byte list from an x86-64 ObjBundle (with optional 16th unwind field).
 [[nodiscard]] AlVal xa_obj_coff_emit(auto bundle0) {
-  const auto b = xa_obj_prune_bss_bundle(bundle0);
-  return xa_obj_coff_emit_with_dsecs(b, xa_obj_leaf_coff_dsecs(b, nullptr));
+  const auto rsp = xa_obj_split_rodata_bundle(xa_obj_prune_bss_bundle(bundle0));
+  return xa_obj_coff_emit_with_dsecs(
+    al_tail(rsp),
+    al_head(rsp),
+    xa_obj_leaf_coff_dsecs(al_tail(rsp), nullptr)
+  );
 }
 
 /// Win64-safe `xa_qs_chk` / `xa_qs_slow` / `xa_qs_fix` routines (forward IR): pure user-space x86-64 with
@@ -1676,13 +1697,20 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
   }
 }
 
-/// Build all 8 DWARF 4 section records for Win64 COFF from assembled `.text`/`.data`, ObjBundle symbols, `-g` spec
+/// Build all 8 DWARF 4 section records for Win64 COFF from assembled `.text`/`.data`/`.rdata`, ObjBundle symbols, `-g` spec
 /// and optional `extra` (`#(xdbg-tbl dctx funs ftypes)` for locals, statement lines, inlined frames and structs).
 /// Returns a list of 8 records `(name payload patch-map relocs align-chars)` for `.debug_abbrev`..`.debug_str`.
 // local
 // effects: (!fs-ro !try)
-[[nodiscard]] AlVal xa_obj_coff_build_dwarf(auto text_s, auto data_s, auto locals, auto globals, auto dbg, auto extra) {
-  const auto bs = xa_dwo_m_bundle_syms(al_append(locals, globals), data_s, AlMap{}, AlMap{}, nullptr);
+[[nodiscard]] AlVal xa_obj_coff_build_dwarf(auto text_s, auto data_s, auto ro_s, auto locals, auto globals, auto dbg, auto extra) {
+  const auto bs = xa_dwo_m_bundle_syms(
+    al_append(locals, globals),
+    data_s,
+    ro_s,
+    AlMap{},
+    AlMap{},
+    nullptr
+  );
   const auto lmap = al_at_c<0>(bs);
   const auto usrcs = al_nth(int64_t{1}, dbg);
   const auto rsrcs = al_nth(int64_t{2}, dbg);
@@ -1900,19 +1928,22 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
 }
 
 /// Emit a PE/COFF AMD64 .obj byte list with DWARF 4 debug sections (`.debug_abbrev`..`.debug_str`) and 0-byte
-/// `.text`/`.data`/`.bss`/`.xdata`/`.pdata` section drift vs `xa-obj-coff-emit`.
+/// `.text`/`.rdata`/`.data`/`.bss`/`.xdata`/`.pdata` section drift vs `xa-obj-coff-emit`.
 // effects: (!fs-ro !try)
 [[nodiscard]] AlVal xa_obj_coff_emit_dbg(auto bundle0, auto dbg, auto extra) {
-  const auto bundle = xa_obj_prune_bss_bundle(bundle0);
+  const auto rsp = xa_obj_split_rodata_bundle(xa_obj_prune_bss_bundle(bundle0));
+  const auto ro_str = al_head(rsp);
+  const auto bundle = al_tail(rsp);
   const auto dsecs = xa_obj_coff_build_dwarf(
     xa_obj_coff_as_str(xa_obj_b_text(bundle)),
     xa_obj_coff_as_str(xa_obj_b_data(bundle)),
+    ro_str,
     xa_obj_b_locals(bundle),
     xa_obj_b_globals(bundle),
     dbg,
     extra
   );
-  return xa_obj_coff_emit_with_dsecs(bundle, xa_obj_leaf_coff_dsecs(bundle, dsecs));
+  return xa_obj_coff_emit_with_dsecs(bundle, ro_str, xa_obj_leaf_coff_dsecs(bundle, dsecs));
 }
 
 /// True when any FFI parameter descriptor in `params` has C type `"f64"`.

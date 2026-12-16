@@ -2870,7 +2870,10 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
             al_list(al_nth(int64_t{0}, st1), al_nth(int64_t{1}, st1), cm1)
           );
         } else if (al_is_pair(payload) || al_is_vec(payload)) {
-          const auto lp = xa_be_a64_new_data_lbl("xba_dr_", st);
+          const auto lp = xa_be_a64_new_data_lbl(
+            (al_truthy(xa_air_raw_data_ro_p(a1)) ? "xba_dr_" : "xba_dm_"),
+            st
+          );
           const auto lbl = al_head(lp);
           const auto st1 = al_tail(lp);
           const auto bs = xa_be_a64_vec_to_list(payload);
